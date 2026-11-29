@@ -614,7 +614,10 @@ async fn retrieve_projects_the_bridge_state() {
     stub.set_state(
         &failed,
         "failed",
-        Some(json!({ "code": "start_failed", "message": "bwrap exited" })),
+        Some(json!({
+            "code": "start_failed",
+            "message": "EACCES: permission denied, mkdir '/var/lib/peri-sandbox/s/sbx_secret/workspace'"
+        })),
     );
 
     let (status, value) = harness
@@ -659,7 +662,16 @@ async fn retrieve_projects_the_bridge_state() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_eq!(value["status"], json!("failed"));
     assert_eq!(value["error"]["code"], json!("start_failed"));
-    assert_eq!(value["error"]["message"], json!("bwrap exited"));
+    // The bridge message carries a workspace path; the public projection keeps
+    // the code and replaces the text with a fixed reason.
+    assert_eq!(
+        value["error"]["message"],
+        json!("sandbox provider reported a failure")
+    );
+    assert!(
+        !value.to_string().contains("/var/lib/peri-sandbox"),
+        "{value}"
+    );
 
     let observes = stub.observes.lock().clone();
     assert!(observes.len() >= 4);

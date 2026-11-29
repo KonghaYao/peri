@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -78,9 +78,33 @@ async fn observe_stub(State(stub): State<Arc<Stub>>, headers: HeaderMap) -> Resp
         .into_response()
 }
 
+async fn delete_stub(State(stub): State<Arc<Stub>>, headers: HeaderMap, uri: Uri) -> Response {
+    stub.seen.lock().expect("stub lock").push((
+        format!(
+            "DELETE {}",
+            uri.path_and_query()
+                .map_or("", axum::http::uri::PathAndQuery::as_str)
+        ),
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    ));
+    let status = StatusCode::from_u16(stub.status).unwrap_or(StatusCode::OK);
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        stub.body.to_string(),
+    )
+        .into_response()
+}
+
 async fn start_stub(stub: Arc<Stub>) -> String {
     let router = Router::new()
-        .route("/v1/sandboxes/{logicalEnvId}", get(observe_stub))
+        .route(
+            "/v1/sandboxes/{logicalEnvId}",
+            get(observe_stub).delete(delete_stub),
+        )
         .with_state(stub);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -162,6 +186,38 @@ async fn observe_keeps_the_bridge_code_on_a_5xx_rejection() {
         other => panic!("expected a rejected response, got {other:?}"),
     }
     assert!(!error.to_string().contains(OUTER_TOKEN));
+}
+
+#[tokio::test]
+async fn delete_releases_the_reservation_with_the_outer_bearer() {
+    let stub = Arc::new(Stub::new(
+        200,
+        json!({"logicalEnvId": "env_test", "closed": false, "deletedData": true}),
+    ));
+    let base_url = start_stub(Arc::clone(&stub)).await;
+    let client = BunSandboxClient::new(config(&base_url));
+
+    client.delete("env_test", true).await.expect("delete");
+
+    let seen = stub.seen.lock().expect("stub lock").clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "DELETE /v1/sandboxes/env_test?deleteData=true");
+    assert_eq!(seen[0].1, Some(format!("Bearer {OUTER_TOKEN}")));
+}
+
+#[tokio::test]
+async fn delete_maps_404_to_not_found() {
+    let stub = Arc::new(Stub::new(
+        404,
+        json!({"error": {"code": "sandbox_not_found"}}),
+    ));
+    let base_url = start_stub(stub).await;
+    let client = BunSandboxClient::new(config(&base_url));
+
+    assert!(matches!(
+        client.delete("env_test", true).await,
+        Err(SandboxClientError::NotFound)
+    ));
 }
 
 #[tokio::test]

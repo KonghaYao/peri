@@ -59,10 +59,21 @@ pub async fn create(
             .last_used_at
             .unwrap_or_else(peri_time::now_utc_rfc3339),
     };
-    store
-        .swarm_put_binding(binding)
-        .await
-        .map_err(|error| store_failure("put_binding", error))?;
+    if let Err(error) = store.swarm_put_binding(binding).await {
+        // The caller never receives `logical_env_id`, so a failed write must
+        // not leave an unreachable bridge reservation behind. Release it with
+        // `deleteData=true`: nothing has started yet, only the empty partition
+        // exists. A failed release is logged, never substituted for the store
+        // error the caller needs to see.
+        if let Err(cleanup) = client.delete(&logical_env_id, true).await {
+            tracing::warn!(
+                logical_env_id = %logical_env_id,
+                error = %cleanup,
+                "failed to release the bridge reservation after a binding write failure"
+            );
+        }
+        return Err(store_failure("put_binding", error));
+    }
     Ok(OfficialEnvironment::new(
         &logical_env_id,
         official_status(reservation.state),
@@ -164,7 +175,18 @@ fn from_observation(environment_id: &str, observation: &SandboxObservation) -> O
                     "sandbox provider reported a failure without an error record",
                 )
             },
-            |failure| EnvironmentError::new(&failure.code, &failure.message),
+            |failure| {
+                // Provider text can embed sandbox paths and OS error detail.
+                // The public projection keeps the bridge code but uses a fixed
+                // message; the raw text stays in the operator log only.
+                tracing::warn!(
+                    environment_id,
+                    code = %failure.code,
+                    provider_message = %failure.message,
+                    "sandbox provider reported a failure"
+                );
+                EnvironmentError::new(&failure.code, "sandbox provider reported a failure")
+            },
         )
     });
     OfficialEnvironment::new(environment_id, status, error)

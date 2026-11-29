@@ -508,7 +508,9 @@ impl SwarmStore for MemorySwarmStore {
         if order == ItemOrder::Desc {
             ids.reverse();
         }
-        if let Some(cursor) = after {
+        // An empty cursor means "no cursor", matching the PostgreSQL store;
+        // otherwise `?after=` would page past every id in descending order.
+        if let Some(cursor) = after.filter(|cursor| !cursor.is_empty()) {
             ids.retain(|id| match order {
                 ItemOrder::Asc => id.as_str() > cursor,
                 ItemOrder::Desc => id.as_str() < cursor,

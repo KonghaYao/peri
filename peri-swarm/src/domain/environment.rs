@@ -74,8 +74,10 @@ impl EnvironmentStatus {
 
 /// Failure attached to a `failed` environment.
 ///
-/// The code is repository-controlled (`sandbox_not_found`, `sandbox_failed`);
-/// the message never echoes a token, URL or provider payload.
+/// The code is repository-controlled (`sandbox_not_found`, `sandbox_failed`) or
+/// a bridge error code; the message is always a fixed public string. Provider
+/// detail (paths, hosts, OS errors) is logged internally and never projected,
+/// so the public error body never carries a token, URL or workspace path.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EnvironmentError {
     pub code: String,

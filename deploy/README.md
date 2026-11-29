@@ -98,12 +98,13 @@ docker compose up -d --build
 | 对外入口 | `${PERI_SWARM_PORT:-8080}` + `${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}` | nginx 发布，正常客户端只用这个 |
 | 副本直连 | `${PERI_SWARM_REPLICA_PORT_RANGE:-8100-8199}` | Docker 给每个副本分配一个空闲宿主端口，仅调试用 |
 | OpenObserve UI/API | `${OPENOBSERVE_PUBLISH_HOST:-127.0.0.1}:${OPENOBSERVE_PORT:-5080}` | OTLP 接收与查询；只发布 loopback，禁止公开暴露 |
-| `peri-sandbox` | `8081`（仅容器网络） | 不发布宿主端口；只允许 Compose 内网的 `peri-swarm` 访问 |
+| `peri-sandbox` | `8081`（仅容器网络） | 不发布宿主端口；正常访问只来自 Compose 内网的 `peri-swarm` |
 
 副本不发布固定端口，否则 `--scale` 会互相抢端口；范围由 Docker 逐个分配。
 `docker compose ps` 的 PORTS 列就是各副本实际拿到的端口。正常流量走 nginx 的
 容器网络，不经过这些宿主端口。`peri-sandbox` 的 8081 故意只写在 `expose`，
-`ports` 为空；宿主和其他网络都连不进来。
+`ports` 为空：它没有发布宿主端口，但这不是网络隔离——Linux 上宿主仍可以通过容器
+IP 直接访问 8081，所以仍然只靠 `PERI_SWARM_BUN_TOKEN` 防护。
 
 ## 检查
 
@@ -161,9 +162,16 @@ docker compose exec peri-sandbox sh -c \
 工作区持久化（卷 `peri-sandbox-data`，容器重启后仍在）：
 
 ```bash
-# 用上一步预留返回的 sandboxId / workspacePath。
+# 懒预留不创建 workspace：先发第一个 tools/call，让代理拉起进程并在工作区写标记。
 docker compose exec peri-sandbox sh -c \
-  'printf persisted > /var/lib/peri-sandbox/s/<sandboxId>/workspace/marker'
+  'curl -fsS -X POST http://127.0.0.1:8081/sandboxes/env_ops_probe/mcp \
+     -H "Authorization: Bearer $PERI_SWARM_BUN_TOKEN" \
+     -H "Content-Type: application/json" \
+     -H "Accept: application/json, text/event-stream" \
+     -H "MCP-Protocol-Version: 2026-07-28" \
+     -H "Mcp-Method: tools/call" -H "Mcp-Name: Bash" \
+     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}},\"name\":\"Bash\",\"arguments\":{\"command\":\"printf persisted > marker\"}}}"'
+# 返回 exit_code=0；用预留返回的 sandboxId 定位工作区。
 docker compose restart peri-sandbox
 docker compose exec peri-sandbox cat \
   /var/lib/peri-sandbox/s/<sandboxId>/workspace/marker   # persisted
@@ -186,8 +194,8 @@ docker compose exec peri-sandbox sh -c \
      -H "Authorization: Bearer $PERI_SWARM_BUN_TOKEN"'
 ```
 
-这条 `docker exec` 写入只用于验证卷，不是 agent 的工具路径；agent 只能经
-`/sandboxes/<logicalEnvId>/mcp` 代理执行工具。
+这里的 `docker compose exec` 只用于读卷验证；agent 的工具路径只有
+`/sandboxes/<logicalEnvId>/mcp` 代理。
 
 ### OpenObserve
 
@@ -348,8 +356,9 @@ docker compose exec --index=1 peri-swarm sh -c \
 - 镜像内置 `HEALTHCHECK`，Compose 也用 `curl -fsS http://127.0.0.1:8081/healthz`
   做 healthcheck（该路径不需要 Bearer）。
 - 安全边界：
-  - 8081 只 `expose`，没有 `ports`，宿主和外部网络都不可达；访问只来自
-    Compose 网络内的 `peri-swarm`。
+  - 8081 只 `expose`，没有 `ports`，即不发布宿主端口；正常访问只来自
+    Compose 网络内的 `peri-swarm`。Linux 上宿主仍可经容器 IP 直连 8081，
+    因此这层边界靠 `PERI_SWARM_BUN_TOKEN`，不是靠网络隔离。
   - `PERI_SWARM_BUN_TOKEN` 是唯一的前置鉴权；`/healthz` 例外。token 只通过
     `.env`/Compose 环境注入，日志只打印 `auth: true|false`，不打印值。
   - 非 loopback 绑定要求 `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK=1` **和**非空
@@ -382,7 +391,9 @@ docker compose exec --index=1 peri-swarm sh -c \
   `127.0.0.1`；启动日志里的 non-loopback WARN 是预期。`peri-sandbox` 的
   `0.0.0.0:8081` 没有端口映射，只暴露在 Compose 网络。
 - `PERI_SANDBOX_TOKEN` 必须与 `peri-swarm` 的 `PERI_SWARM_BUN_TOKEN` 是同一个值；
-  两者由 Compose 从同一变量注入。轮换时同时重启两个服务，否则网关会拿到 401。
+  两者由 Compose 从同一变量注入。轮换时用更新后的配置重建两个服务
+  （`docker compose up -d --force-recreate peri-sandbox peri-swarm`，命名卷保留）：
+  只 `restart` 不会重新读取 `.env`，两个服务会继续使用旧 token。
 - 不要给 `peri-sandbox` 增加 `ports`、`network_mode: host` 或第二个副本。它没有
   集群协调，两个实例写同一个卷会破坏 bindings 与 workspace 归属。
 - 沙箱镜像必须用 Bun（`Bun.serve` + 直接跑 TypeScript 源码），不能用 Node 替代；

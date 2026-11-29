@@ -459,6 +459,17 @@ async fn binding_page_walks_logical_env_ids_in_both_orders() {
     // `limit + 1` rows let the caller derive `has_more` without a second query.
     let ids: Vec<&str> = desc.iter().map(|row| row.logical_env_id.as_str()).collect();
     assert_eq!(ids, ["env-c", "env-b", "env-a"]);
+
+    // `?after=` (an empty cursor) means "first page", matching PostgreSQL.
+    let empty_cursor = store
+        .swarm_list_bindings(Some(""), crate::domain::ItemOrder::Desc, 2)
+        .await
+        .expect("empty cursor");
+    let ids: Vec<&str> = empty_cursor
+        .iter()
+        .map(|row| row.logical_env_id.as_str())
+        .collect();
+    assert_eq!(ids, ["env-c", "env-b", "env-a"]);
 }
 
 #[tokio::test]

@@ -290,6 +290,30 @@ impl BunSandboxClient {
         self.validate_reservation(logical_env_id, parsed.sandbox)
     }
 
+    /// Release one logical environment at the bridge.
+    ///
+    /// `delete_data` also removes the sandbox workspace. The create flow uses
+    /// it to compensate a reservation whose binding row could not be written:
+    /// the caller never learns the generated id, so nothing else could release
+    /// that reservation later.
+    pub async fn delete(
+        &self,
+        logical_env_id: &str,
+        delete_data: bool,
+    ) -> Result<(), SandboxClientError> {
+        if !is_valid_logical_env_id(logical_env_id) {
+            return Err(SandboxClientError::Invalid(format!(
+                "logicalEnvId does not match [A-Za-z0-9][A-Za-z0-9._-]{{0,127}}: {logical_env_id}"
+            )));
+        }
+        let url = format!(
+            "{}/v1/sandboxes/{logical_env_id}?deleteData={delete_data}",
+            self.config.base_url.as_str().trim_end_matches('/')
+        );
+        self.send(self.http.delete(url)).await?;
+        Ok(())
+    }
+
     /// Observe one known logical environment.
     ///
     /// This is the only live-state read: a reserved environment is `reserved`,

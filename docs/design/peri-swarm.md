@@ -731,13 +731,17 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
   `201` **直接**返回官方 `EnvironmentInfo`（不是包装对象）：`{id,
   object:"agent.environment",status,type:"openai_hosted",files:[],plugins:[],
   skills:[]}`；`sandboxId`、`workspacePath`、`runId`、`mcpUrl` 等桥内部事实永不
-  进入该投影。状态取自预留响应（lazy 预留为 `pending`）。
+  进入该投影。状态取自预留响应（lazy 预留为 `pending`）。绑定行写入失败时，
+  网关用 `DELETE /v1/sandboxes/{id}?deleteData=true` 释放刚取得的预留（调用方
+  从未拿到该 id，否则无人能回收）；释放失败只记日志，仍返回原存储错误。
 - **状态映射**：绑定行只是身份，`status` 来自 Bun
   `GET /v1/sandboxes/{logical_env_id}`。本网关固定使用一个映射：
   `reserved`/`starting` → `pending`，`ready` → `ready`，
   `stopping`/`stopped` → `suspended`，`failed` → `failed`，无法识别的桥值 →
   `pending`（前向兼容，不猜测）。`error` 是网关扩展（官方 `EnvironmentInfo`
-  没有该字段），只在 `failed` 时出现：桥的 `{code,message}` 原样投影；桥回答 404
+  没有该字段），只在 `failed` 时出现：`code` 取自桥的 `{code}`，`message` 用固定
+  公开文案（`sandbox provider reported a failure`），不投影桥的原文；桥的
+  `message` 可能带 workspace 路径与 OS 错误，只写内部日志。桥回答 404
   时投影 `sandbox_not_found`。官方还定义 `connected`/`disconnected`/`expired`，
   本部署没有对应运行时事实，不伪造。
 - **读取**：`GET /v1/agents/environments/{environmentId}` 先查绑定行；本部署从未

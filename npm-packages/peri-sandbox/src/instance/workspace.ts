@@ -99,6 +99,34 @@ function processAlive(pid: number, description: string): boolean {
   }
 }
 
+/**
+ * Whether any process of the recorded detached group still exists.
+ *
+ * `backendPid` is the leader of the detached SRT process group. The leader can
+ * exit while bwrap/socat/peri members keep running on the same workspace, so a
+ * pid-only liveness check would release a lock that still protects live data.
+ */
+function processGroupAlive(pgid: number): boolean {
+  // Detached process groups are a POSIX concept; the providers only start on
+  // linux/darwin, and a lock written elsewhere must not be judged here.
+  if (process.platform === 'win32') return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') return false;
+    if (code === 'EPERM') return true;
+    throw new SandboxError('conflict', `Cannot verify sandbox process group ${pgid}.`, { cause: error });
+  }
+}
+
+/** The recorded backend is the leader of a group that may still have members. */
+function backendGroupAlive(record: LockRecord): boolean {
+  const pid = record.backendPid;
+  return typeof pid === 'number' && Number.isSafeInteger(pid) && processGroupAlive(pid);
+}
+
 function writeRecord(descriptor: number, record: LockRecord): void {
   const text = `${JSON.stringify(record)}\n`;
   ftruncateSync(descriptor, 0);
@@ -158,8 +186,10 @@ export function acquireLock(sandboxRoot: string): SandboxLock {
         (pid): pid is number => typeof pid === 'number' && Number.isSafeInteger(pid),
       );
       const alive = pids.filter((pid) => processAlive(pid, 'sandbox lock owner'));
-      if (alive.length > 0)
-        throw new SandboxError('conflict', `Sandbox is already in use (pids: ${alive.join(', ')}).`);
+      if (alive.length > 0 || backendGroupAlive(record)) {
+        const owners = alive.length > 0 ? `pids: ${alive.join(', ')}` : `process group: ${record.backendPid}`;
+        throw new SandboxError('conflict', `Sandbox is already in use (${owners}).`);
+      }
       try {
         unlinkSync(path);
       } catch (unlinkError) {
@@ -237,7 +267,7 @@ export function findStaleLocks(sandboxesRoot: string): string[] {
       const alive = [record.ownerPid, record.backendPid].some(
         (pid) => typeof pid === 'number' && Number.isSafeInteger(pid) && processAlive(pid, 'sandbox lock owner'),
       );
-      if (!alive) stale.push(lock);
+      if (!alive && !backendGroupAlive(record)) stale.push(lock);
     } catch {
       stale.push(lock);
     }
