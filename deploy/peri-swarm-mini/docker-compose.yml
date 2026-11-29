@@ -1,0 +1,52 @@
+# peri-swarm-mini：单容器单机部署。
+#
+# 一个容器同时承载：
+#   * peri-swarm 网关（本地拉起 Rivet engine，PostgreSQL 作为会话库 + 状态库）
+#   * pgx 提供的嵌入式 PostgreSQL 17（安装包内嵌在二进制里）
+#
+# 只发布 8080；5432（PostgreSQL）和 6420（Rivet）只监听容器内 loopback，
+# 不对外暴露。hosted 沙箱不在 mini 范围内，见 README 的限制说明。
+name: peri-swarm-mini
+
+services:
+  peri-swarm-mini:
+    image: peri-swarm-mini:local
+    build:
+      context: ../..
+      dockerfile: deploy/peri-swarm-mini/Dockerfile
+    # PERI_SWARM_API_KEY 与可选的端口/沙箱设置从本目录 .env 注入。
+    env_file: .env
+    environment:
+      # 容器内必须绑 0.0.0.0 才能被宿主机端口映射访问；Bearer 仍是唯一鉴权。
+      PERI_SWARM_BIND: 0.0.0.0:8080
+      PERI_SWARM_BIND_ALLOW_NON_LOOPBACK: "1"
+    ports:
+      # 只发布到宿主机 loopback；TLS 和对外入口交给更外层。
+      - "${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}:${PERI_SWARM_PORT:-8080}:8080"
+    volumes:
+      # PostgreSQL 数据、密码文件、machine-id、工作区和 Rivet 状态都在这个
+      # 卷里；删卷等于清空整个 mini 实例。
+      - peri-swarm-mini-data:/var/lib/peri-swarm-mini
+    secrets:
+      # entrypoint 复制到 $HOME/.peri/settings.json；源文件不要提交。
+      - swarm_settings
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      # 只有网关就绪后才算健康；PostgreSQL 由 entrypoint 先行等待。
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 120s
+    # entrypoint 先排空网关，再停止 PostgreSQL；给两步留出上限。
+    stop_grace_period: 100s
+    restart: unless-stopped
+
+secrets:
+  swarm_settings:
+    # 默认指向 config/settings.json（已被 .gitignore 与 .dockerignore 忽略）。
+    file: ${PERI_SWARM_SETTINGS_FILE:-./config/settings.json}
+
+volumes:
+  peri-swarm-mini-data:

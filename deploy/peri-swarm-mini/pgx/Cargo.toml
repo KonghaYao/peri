@@ -1,0 +1,30 @@
+[package]
+name = "pgx-mini"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Single-binary embedded PostgreSQL runner for the peri-swarm-mini container"
+publish = false
+
+# Standalone package: the peri workspace must not pay for this binary's
+# dependency graph, and the container build only needs this directory.
+[workspace]
+
+[[bin]]
+name = "pgx"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+# `bundled` embeds the PostgreSQL installation archive into this binary at
+# build time; `tokio` enables the async setup/start/database helpers.
+postgresql_embedded = { version = "0.22.0", default-features = false, features = [
+    "bundled",
+    "tokio",
+] }
+tokio = { version = "1.53", features = ["macros", "rt", "signal"] }
+
+[profile.release]
+strip = "symbols"
