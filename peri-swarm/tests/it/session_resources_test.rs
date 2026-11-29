@@ -1510,6 +1510,14 @@ async fn a_failed_turn_persists_its_customer_safe_error() {
         ) -> Result<Option<SwarmBindingRow>, StoreError> {
             self.inner.swarm_get_binding(logical_env_id).await
         }
+        async fn swarm_list_bindings(
+            &self,
+            after: Option<&str>,
+            order: ItemOrder,
+            limit: u32,
+        ) -> Result<Vec<SwarmBindingRow>, StoreError> {
+            self.inner.swarm_list_bindings(after, order, limit).await
+        }
         async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {
             self.inner.swarm_upsert_turn(row).await
         }

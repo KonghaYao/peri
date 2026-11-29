@@ -113,40 +113,145 @@ fn bind_opt_in_is_the_only_way_to_a_non_loopback_address() {
     assert!(error.to_string().contains("host:port"));
 }
 
+fn bun_env(workspace: &TempDir, value: &str) -> HashMap<String, String> {
+    let mut env = base_env(workspace);
+    env.insert(BUN_BASE_URL_ENV.to_owned(), value.to_owned());
+    env
+}
+
 #[test]
-fn rejects_non_loopback_or_non_http_bun_base() {
+fn a_loopback_bun_base_url_is_the_token_free_default() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    for value in [
+        "http://127.0.0.1:9000",
+        "http://localhost:9000",
+        "http://[::1]:9000",
+    ] {
+        let config =
+            parse(bun_env(&workspace, value)).unwrap_or_else(|error| panic!("{value}: {error}"));
+        assert_eq!(
+            config.bun.base_url.expect("url").as_str(),
+            format!("{value}/"),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn a_non_loopback_bun_base_url_needs_the_explicit_opt_in() {
     let workspace = tempfile::tempdir().expect("workspace");
 
-    let mut env = base_env(&workspace);
-    env.insert(
-        BUN_BASE_URL_ENV.to_owned(),
-        "http://10.0.0.5:9000".to_owned(),
-    );
-    let error = parse(env).expect_err("remote bun host");
-    assert!(error.to_string().contains("loopback"));
+    for value in ["http://10.0.0.5:9000", "http://peri-sandbox:8081"] {
+        let error = parse(bun_env(&workspace, value)).expect_err(value);
+        let message = error.to_string();
+        assert!(message.contains("loopback"), "{value}: {message}");
+        // The error must name the opt-in that is missing.
+        assert!(
+            message.contains(BUN_ALLOW_NON_LOOPBACK_ENV),
+            "{value}: {message}"
+        );
+    }
 
-    let mut env = base_env(&workspace);
-    env.insert(
-        BUN_BASE_URL_ENV.to_owned(),
-        "https://127.0.0.1:9000".to_owned(),
-    );
-    let error = parse(env).expect_err("https bun host");
-    assert!(error.to_string().contains("HTTP"));
+    for disabled in ["0", "false", "no", "off"] {
+        let mut env = bun_env(&workspace, "http://peri-sandbox:8081");
+        env.insert(BUN_ALLOW_NON_LOOPBACK_ENV.to_owned(), disabled.to_owned());
+        let error = parse(env).expect_err(disabled);
+        assert!(
+            error.to_string().contains("loopback"),
+            "{disabled}: {error}"
+        );
+    }
+}
 
-    let mut env = base_env(&workspace);
-    env.insert(BUN_BASE_URL_ENV.to_owned(), "http://127.0.0.1".to_owned());
-    let error = parse(env).expect_err("missing port");
-    assert!(error.to_string().contains("port"));
+#[test]
+fn the_bun_opt_in_accepts_a_private_literal_or_a_dns_name() {
+    let workspace = tempfile::tempdir().expect("workspace");
 
-    let mut env = base_env(&workspace);
-    env.insert(
-        BUN_BASE_URL_ENV.to_owned(),
-        "http://127.0.0.1:9000".to_owned(),
-    );
-    let config = parse(env).expect("loopback bun");
+    for value in [
+        "http://peri-sandbox:8081",
+        "http://10.20.30.40:8081",
+        "http://172.16.0.1:8081",
+        "http://192.168.1.2:8081",
+        "http://169.254.1.1:8081",
+        "http://[fd00::1]:8081",
+    ] {
+        for enabled in ["1", "true", " TRUE "] {
+            let mut env = bun_env(&workspace, value);
+            env.insert(BUN_ALLOW_NON_LOOPBACK_ENV.to_owned(), enabled.to_owned());
+            let config = parse(env).unwrap_or_else(|error| panic!("{value}: {error}"));
+            assert_eq!(
+                config.bun.base_url.expect("url").as_str(),
+                format!("{value}/"),
+                "{value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_opted_in_bun_bridge_still_rejects_unspecified_and_public_literals() {
+    let workspace = tempfile::tempdir().expect("workspace");
+
+    for (value, expected) in [
+        ("http://0.0.0.0:8081", "unspecified address"),
+        ("http://[::]:8081", "unspecified address"),
+        ("http://8.8.8.8:8081", "public address"),
+        ("http://192.0.2.1:8081", "public address"),
+        ("http://224.0.0.1:8081", "multicast address"),
+        ("http://[2001:db8::1]:8081", "public address"),
+    ] {
+        let mut env = bun_env(&workspace, value);
+        env.insert(BUN_ALLOW_NON_LOOPBACK_ENV.to_owned(), "1".to_owned());
+        let error = parse(env).expect_err(value);
+        let message = error.to_string();
+        assert!(message.contains(expected), "{value}: {message}");
+        assert!(message.contains(BUN_BASE_URL_ENV), "{value}: {message}");
+        assert!(message.contains(value), "{value}: {message}");
+    }
+}
+
+#[test]
+fn bun_base_url_keeps_its_http_and_shape_rules() {
+    let workspace = tempfile::tempdir().expect("workspace");
+
+    for (value, expected) in [
+        ("http://127.0.0.1", "explicit port"),
+        ("https://127.0.0.1:9000", "plaintext http"),
+        ("http://user:pass@127.0.0.1:9000", "embedded credentials"),
+        ("http://127.0.0.1:9000/?a=1", "query and fragment"),
+        ("http://127.0.0.1:9000/#frag", "query and fragment"),
+        ("not-a-url", "expected a URL"),
+    ] {
+        let error = parse(bun_env(&workspace, value)).expect_err(value);
+        assert!(error.to_string().contains(expected), "{value}: {error}");
+    }
+
+    // A written default port is still an explicit port.
+    let config = parse(bun_env(&workspace, "http://127.0.0.1:80")).expect("written port");
     assert_eq!(
-        config.bun.base_url.expect("url").as_str(),
-        "http://127.0.0.1:9000/"
+        config.bun.base_url.expect("url").port_or_known_default(),
+        Some(80)
+    );
+}
+
+#[test]
+fn the_bun_opt_in_switch_rejects_unknown_values() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let mut env = bun_env(&workspace, "http://peri-sandbox:8081");
+    env.insert(BUN_ALLOW_NON_LOOPBACK_ENV.to_owned(), "maybe".to_owned());
+    let error = parse(env).expect_err("unknown switch value");
+    let message = error.to_string();
+    assert!(message.contains(BUN_ALLOW_NON_LOOPBACK_ENV), "{message}");
+    assert!(message.contains("1/true/yes/on"), "{message}");
+
+    // The switch is parsed even when no Bun URL is configured: a typo is an
+    // operator error, not a silently ignored variable.
+    let mut env = base_env(&workspace);
+    env.insert(BUN_ALLOW_NON_LOOPBACK_ENV.to_owned(), "maybe".to_owned());
+    let error = parse(env).expect_err("switch without a URL");
+    assert!(
+        error.to_string().contains(BUN_ALLOW_NON_LOOPBACK_ENV),
+        "{error}"
     );
 }
 

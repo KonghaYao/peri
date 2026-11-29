@@ -13,8 +13,8 @@ use super::codec::{
     decode_turn, decode_turn_usage, encode,
 };
 use super::sql::{
-    CLOSE_OPEN_TURNS_SQL, HAS_OPEN_TURN_SQL, INSERT_INPUT_SQL, RECORD_TURN_USAGE_SQL,
-    SELECT_BINDING_SQL, SELECT_INPUT_SQL, SELECT_SESSION_USAGE_TURNS_SQL,
+    binding_list_sql, CLOSE_OPEN_TURNS_SQL, HAS_OPEN_TURN_SQL, INSERT_INPUT_SQL,
+    RECORD_TURN_USAGE_SQL, SELECT_BINDING_SQL, SELECT_INPUT_SQL, SELECT_SESSION_USAGE_TURNS_SQL,
     SELECT_TURNS_ASC_AFTER_SQL, SELECT_TURNS_ASC_SQL, SELECT_TURNS_DESC_AFTER_SQL,
     SELECT_TURNS_DESC_SQL, SELECT_TURN_SQL, SELECT_TURN_USAGE_WINDOW_SQL, UPSERT_BINDING_SQL,
     UPSERT_TURN_SQL,
@@ -23,6 +23,7 @@ use super::SwarmStateStore;
 use crate::domain::{ItemOrder, TurnStatus, TurnsWindow};
 use crate::store::{
     InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmTurnRow, SwarmTurnUsageRow,
+    MAX_BINDING_PAGE,
 };
 
 impl SwarmStateStore {
@@ -99,6 +100,27 @@ impl SwarmStateStore {
             [row] => decode_binding(row).map(Some),
             rows => Err(unexpected_row_count("get_binding", rows.len())),
         }
+    }
+
+    pub(super) async fn list_bindings(
+        &self,
+        after: Option<&str>,
+        order: ItemOrder,
+        limit: u32,
+    ) -> Result<Vec<SwarmBindingRow>, StoreError> {
+        // The caller derives `has_more` from one extra row; the public page
+        // bound is still `MAX_BINDING_PAGE`.
+        let limit = limit.clamp(1, MAX_BINDING_PAGE).saturating_add(1);
+        let statement = binding_list_sql(order);
+        let rows = within_budget(
+            "list_bindings",
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .bind(after.unwrap_or_default().to_owned())
+                .bind(i64::from(limit))
+                .fetch_all(self.pool()),
+        )
+        .await?;
+        rows.iter().map(decode_binding).collect()
     }
 
     pub(super) async fn upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {

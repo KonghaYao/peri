@@ -270,6 +270,39 @@ fn workspace_binding_becomes_the_first_single_http_server() {
 }
 
 #[test]
+fn the_workspace_entry_addresses_the_configured_bridge_url_with_the_outer_bearer() {
+    // The compose-network spelling: the gateway reaches the sandbox service by
+    // DNS name, never through a host path.
+    let binding = SandboxMcpBinding {
+        logical_env_id: "env_01".to_owned(),
+        sandbox_id: "sbx_0123456789abcdef0123456789abcdef".to_owned(),
+        workspace_path: std::path::PathBuf::from("/srv/peri-swarm/sandboxes/env_01/workspace"),
+        mcp_url: "http://peri-sandbox:8081/sandboxes/env_01/mcp".to_owned(),
+        token: Some("outer-secret".to_owned()),
+    };
+    let params = session_new_params("/srv/peri-swarm", json!({}), Some(&binding), &[]);
+
+    assert_eq!(
+        params["mcpServers"],
+        json!([{
+            "type": "http",
+            "name": "workspace",
+            "url": "http://peri-sandbox:8081/sandboxes/env_01/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer outer-secret"}],
+            "_meta": {"peri.swarmSandbox": true},
+        }])
+    );
+
+    // No host-path fallback: the reservation's workspace path is routing
+    // metadata for the gateway, never a directory the agent is pointed at.
+    let entry = &params["mcpServers"][0];
+    assert_eq!(entry["url"], json!(binding.mcp_url));
+    assert!(entry.get("cwd").is_none(), "{entry}");
+    assert!(entry.get("workspacePath").is_none(), "{entry}");
+    assert!(!entry.to_string().contains("/srv/peri-swarm"), "{entry}");
+}
+
+#[test]
 fn a_workspace_binding_without_outer_token_omits_authorization() {
     let binding = SandboxMcpBinding {
         logical_env_id: "env_02".to_owned(),

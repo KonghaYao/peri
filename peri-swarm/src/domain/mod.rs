@@ -2,6 +2,7 @@
 
 pub mod approval;
 pub mod cursor;
+pub mod environment;
 pub mod error;
 pub mod event;
 pub mod identity;
@@ -22,6 +23,10 @@ pub use approval::{
     APPROVAL_ID_PREFIX, MCP_APPROVAL_REQUEST, MCP_TOOL_CALL,
 };
 pub use cursor::{Cursor, EventCursor};
+pub use environment::{
+    EnvironmentError, EnvironmentPage, EnvironmentStatus, EnvironmentsWindow, OfficialEnvironment,
+    ENVIRONMENT_OBJECT, OPENAI_HOSTED_ENVIRONMENT,
+};
 pub use error::{ErrorCode, ErrorKind, SwarmError};
 pub use event::{StreamEvent, TurnEvent, TurnFailure};
 pub use identity::{new_root_session_id, ActorKey, LogicalId};

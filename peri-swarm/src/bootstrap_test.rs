@@ -17,9 +17,9 @@ use super::{
     STATE_STORE_ENV, STORE_ENGINE_ENV,
 };
 use crate::config::{
-    ConfigError, API_KEY_ENV, BIND_ALLOW_NON_LOOPBACK_ENV, BIND_ENV, BUN_BASE_URL_ENV,
-    BUN_BEARER_ENV, BUN_TOKEN_ENV, BUN_URL_ALIAS_ENV, DEFAULT_SSE_HEARTBEAT_MS, MODEL_ENV,
-    SSE_HEARTBEAT_MS_ENV, WORKSPACE_ROOT_ENV,
+    ConfigError, API_KEY_ENV, BIND_ALLOW_NON_LOOPBACK_ENV, BIND_ENV, BUN_ALLOW_NON_LOOPBACK_ENV,
+    BUN_BASE_URL_ENV, BUN_BEARER_ENV, BUN_TOKEN_ENV, BUN_URL_ALIAS_ENV, DEFAULT_SSE_HEARTBEAT_MS,
+    MODEL_ENV, SSE_HEARTBEAT_MS_ENV, WORKSPACE_ROOT_ENV,
 };
 
 /// A named variable for the Bun bearer-token indirection.
@@ -29,6 +29,9 @@ const RIVET_TOKEN_ENV_NAME: &str = "PERI_TEST_ENGINE_TOKEN";
 const RIVET_TOKEN_VALUE: &str = "engine-secret-value";
 /// A private plaintext address: syntactically valid but not loopback.
 const EXTERNAL_ENDPOINT: &str = "http://10.20.30.40:6420";
+/// The compose-network spelling of the sandbox service: a DNS name on a
+/// non-loopback host.
+const NON_LOOPBACK_BUN_URL: &str = "http://peri-sandbox:8081";
 const MACHINE_ID: &str = "0192f0c4-0000-7000-8000-0000000000aa";
 const ROOT_NAME: &str = "peri-swarm-bootstrap-test";
 /// Platform-absolute workspace root; `/tmp/...` is not absolute on Windows.
@@ -235,6 +238,78 @@ fn invalid_bun_token_configuration_fails_the_start() {
         BUN_TOKEN_ENV,
     );
     assert!(reason.contains(BUN_BEARER_ENV), "{reason}");
+
+    // The named token variable must be set.
+    let reason = expect_invalid(
+        parse(&[
+            (BUN_BASE_URL_ENV, Some("http://127.0.0.1:8081")),
+            (BUN_BEARER_ENV, Some("PERI_TEST_MISSING_OUTER_TOKEN")),
+        ]),
+        BUN_BEARER_ENV,
+    );
+    assert!(reason.contains("PERI_TEST_MISSING_OUTER_TOKEN"), "{reason}");
+}
+
+#[test]
+fn a_non_loopback_bun_bridge_requires_the_outer_token() {
+    // Without the opt-in the URL itself is rejected, before the token rule.
+    let reason = expect_invalid(
+        parse(&[(BUN_BASE_URL_ENV, Some(NON_LOOPBACK_BUN_URL))]),
+        BUN_BASE_URL_ENV,
+    );
+    assert!(reason.contains(BUN_ALLOW_NON_LOOPBACK_ENV), "{reason}");
+
+    // An opted-in bridge without a token would be an unauthenticated sandbox
+    // executor: the outer Bearer is the only credential the bridge verifies.
+    let reason = expect_invalid(
+        parse(&[
+            (BUN_BASE_URL_ENV, Some(NON_LOOPBACK_BUN_URL)),
+            (BUN_ALLOW_NON_LOOPBACK_ENV, Some("1")),
+        ]),
+        BUN_TOKEN_ENV,
+    );
+    assert!(reason.contains(NON_LOOPBACK_BUN_URL), "{reason}");
+    assert!(reason.contains(BUN_TOKEN_ENV), "{reason}");
+    assert!(reason.contains(BUN_BEARER_ENV), "{reason}");
+}
+
+#[test]
+fn an_opted_in_non_loopback_bun_bridge_carries_the_token_without_rendering_it() {
+    for token_overrides in [
+        vec![(BUN_TOKEN_ENV, Some("outer-secret"))],
+        vec![
+            (BUN_BEARER_ENV, Some(NAMED_TOKEN_ENV)),
+            (NAMED_TOKEN_ENV, Some(NAMED_TOKEN_VALUE)),
+        ],
+    ] {
+        let mut overrides = vec![
+            (BUN_BASE_URL_ENV, Some(NON_LOOPBACK_BUN_URL)),
+            (BUN_ALLOW_NON_LOOPBACK_ENV, Some("1")),
+        ];
+        overrides.extend(token_overrides);
+
+        let config = parse(&overrides).expect("opted-in bridge");
+        let sandbox = config.sandbox.as_ref().expect("sandbox bridge");
+        assert_eq!(
+            sandbox.base_url.as_str(),
+            format!("{NON_LOOPBACK_BUN_URL}/")
+        );
+        assert!(sandbox.token.is_some());
+        let rendered = format!("{sandbox:?} {config:?}");
+        assert!(!rendered.contains("outer-secret"), "{rendered}");
+        assert!(!rendered.contains(NAMED_TOKEN_VALUE), "{rendered}");
+    }
+}
+
+#[test]
+fn a_loopback_bun_bridge_still_starts_without_a_token() {
+    // Loopback keeps the historical shape: the bridge is only reachable from
+    // this host, so the token stays optional.
+    let config =
+        parse(&[(BUN_BASE_URL_ENV, Some("http://127.0.0.1:8081"))]).expect("loopback bridge");
+    let sandbox = config.sandbox.as_ref().expect("sandbox bridge");
+    assert!(sandbox.token.is_none());
+    assert_eq!(sandbox.base_url.as_str(), "http://127.0.0.1:8081/");
 }
 
 #[test]

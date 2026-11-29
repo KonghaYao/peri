@@ -4,14 +4,51 @@ import { createSwarmRequestHandler } from './server.js';
 
 const DEFAULT_BIND = '127.0.0.1:8081';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+const ALLOW_NON_LOOPBACK_ENV = 'PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK';
 
 export interface SwarmBindAddress {
   readonly hostname: string;
   readonly port: number;
 }
 
-/** Parse `PERI_SWARM_BUN_BIND`; the service is loopback-only by construction. */
-export function parseSwarmBind(value: string): SwarmBindAddress {
+export interface SwarmBindPolicy {
+  /** `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK` opt-in; defaults to false. */
+  allowNonLoopback?: boolean;
+  /** Outer Bearer token; required for a non-loopback bind. */
+  token?: string;
+}
+
+/**
+ * `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK`: `1/true/yes/on` or `0/false/no/off`.
+ * Any other value fails the start instead of guessing.
+ */
+export function parseAllowNonLoopback(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  switch (value.trim().toLowerCase()) {
+    case '1':
+    case 'true':
+    case 'yes':
+    case 'on':
+      return true;
+    case '0':
+    case 'false':
+    case 'no':
+    case 'off':
+      return false;
+    default:
+      throw new SwarmError(
+        'invalid_config',
+        `${ALLOW_NON_LOOPBACK_ENV} must be one of 1/true/yes/on or 0/false/no/off: ${value}`,
+      );
+  }
+}
+
+/**
+ * Parse `PERI_SWARM_BUN_BIND`. Loopback stays the default; a non-loopback
+ * host needs the explicit opt-in **and** the outer Bearer token, because the
+ * token is the only authentication in front of the service.
+ */
+export function parseSwarmBind(value: string, policy: SwarmBindPolicy = {}): SwarmBindAddress {
   const trimmed = value.trim();
   let hostname: string;
   let portText: string;
@@ -27,8 +64,19 @@ export function parseSwarmBind(value: string): SwarmBindAddress {
     hostname = trimmed.slice(0, separator);
     portText = trimmed.slice(separator + 1);
   }
-  if (!LOOPBACK_HOSTS.has(hostname))
-    throw new SwarmError('invalid_config', `PERI_SWARM_BUN_BIND host must be loopback: ${hostname}`);
+  if (!LOOPBACK_HOSTS.has(hostname)) {
+    if (policy.allowNonLoopback !== true)
+      throw new SwarmError(
+        'invalid_config',
+        `PERI_SWARM_BUN_BIND host must be loopback; set ${ALLOW_NON_LOOPBACK_ENV}=1 only behind a trusted ` +
+          `ingress and with PERI_SWARM_BUN_TOKEN set: ${hostname}`,
+      );
+    if (policy.token === undefined || policy.token.length === 0)
+      throw new SwarmError(
+        'invalid_config',
+        `non-loopback PERI_SWARM_BUN_BIND requires a non-empty PERI_SWARM_BUN_TOKEN: ${hostname}`,
+      );
+  }
   if (!/^\d{1,5}$/.test(portText))
     throw new SwarmError('invalid_config', `PERI_SWARM_BUN_BIND port must be an integer: ${value}`);
   const port = Number(portText);
@@ -51,8 +99,12 @@ function tokenFromEnv(value: string | undefined): string | undefined {
  * `startSandbox()`; this entrypoint only adds the HTTP surface and bindings.
  */
 export async function main(): Promise<void> {
-  const bind = parseSwarmBind(process.env.PERI_SWARM_BUN_BIND ?? DEFAULT_BIND);
+  const allowNonLoopback = parseAllowNonLoopback(process.env.PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK);
   const token = tokenFromEnv(process.env.PERI_SWARM_BUN_TOKEN);
+  const bind = parseSwarmBind(process.env.PERI_SWARM_BUN_BIND ?? DEFAULT_BIND, {
+    allowNonLoopback,
+    ...(token === undefined ? {} : { token }),
+  });
   const root = resolveSwarmSandboxesRoot(process.env.PERI_SWARM_SANDBOXES_ROOT);
   const idleMs = resolveSwarmIdleMs(process.env.PERI_SWARM_IDLE_MS);
   const manager = new SwarmManager({ root, idleMs });

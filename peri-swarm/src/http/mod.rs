@@ -105,6 +105,22 @@ pub fn build_router(state: AppState) -> Router {
         // Cross-session token report for the Agent metrics page; registered in
         // the auth-guarded router like every other data route.
         .route("/v1/agents/metrics", get(handlers::get_agent_metrics))
+        // Official environments surface: create/retrieve/list only. There is
+        // no official standalone DELETE; `files` is registered to keep a
+        // diagnosable `501 unsupported_contract`.
+        .route(
+            "/v1/agents/environments",
+            get(handlers::list_environments).post(handlers::create_environment),
+        )
+        .route(
+            "/v1/agents/environments/{environment_id}",
+            get(handlers::get_environment),
+        )
+        .route(
+            "/v1/agents/environments/{environment_id}/files",
+            get(handlers::unsupported_environment_files)
+                .post(handlers::unsupported_environment_files),
+        )
         .route(
             "/v1/agents/sessions/{logical_id}",
             get(handlers::get_session)

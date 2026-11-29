@@ -89,6 +89,26 @@ fn every_statement_binds_a_contiguous_parameter_range() {
 }
 
 #[test]
+fn binding_list_statements_bind_a_contiguous_parameter_range() {
+    for (order, direction) in [(ItemOrder::Asc, "ASC"), (ItemOrder::Desc, "DESC")] {
+        let sql = binding_list_sql(order);
+        let mut indices = placeholders(&sql);
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(indices, vec![1, 2], "{direction} binding page placeholders");
+        assert!(
+            sql.contains(&format!("ORDER BY b.logical_env_id {direction}")),
+            "{direction} binding page order: {sql}"
+        );
+    }
+}
+
+#[test]
+fn the_dangling_binding_cleanup_keeps_the_standalone_sentinel() {
+    assert!(DELETE_DANGLING_BINDING_SQL.contains("b.logical_id <> ''"));
+}
+
+#[test]
 fn no_statement_keeps_a_sqlite_ism() {
     for (name, sql, _) in statements() {
         for forbidden in [

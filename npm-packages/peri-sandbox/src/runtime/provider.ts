@@ -1,5 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { SandboxError, type SandboxProfile } from '../instance/types.js';
+import { SandboxError, type SandboxProfile, type SandboxProviderKind } from '../instance/types.js';
+import { LinuxProcessGroupProvider } from './linux-process-group-provider.js';
 import { MacProvider } from './mac-provider.js';
 import { SystemdProvider } from './systemd-provider.js';
 
@@ -16,8 +17,8 @@ export interface ProviderStartOptions {
 }
 
 export interface ProviderHandle {
-  readonly provider: 'macos-process-group' | 'systemd-user-unit';
-  /** Transient systemd unit; null on macOS. */
+  readonly provider: SandboxProviderKind;
+  /** Transient systemd unit; null for process-group providers. */
   readonly unit: string | null;
   readonly process: ChildProcessWithoutNullStreams;
   /** Stop this unit/process group and confirm it exited. */
@@ -34,7 +35,7 @@ export interface DoctorOptions {
 }
 
 export interface Provider {
-  readonly kind: 'macos-process-group' | 'systemd-user-unit';
+  readonly kind: SandboxProviderKind;
   /** Environment check; the full isolation probe runs only when options are supplied. */
   doctor(options?: DoctorOptions): Promise<void>;
   start(options: ProviderStartOptions): Promise<ProviderHandle>;
@@ -47,10 +48,41 @@ export interface Provider {
 export interface ProviderOptions {
   unitPrefix?: string;
   stopTimeoutMs?: number;
+  /** `PERI_SANDBOX_PROVIDER` equivalent; defaults to the environment. */
+  selection?: string;
 }
 
+/**
+ * `PERI_SANDBOX_PROVIDER`: `auto` keeps the platform default (macOS →
+ * `macos-process-group`, Linux → `systemd-user-unit`). `systemd` and
+ * `process-group` are explicit Linux selections; any other value fails
+ * instead of guessing.
+ */
 export function providerFor(platform: NodeJS.Platform = process.platform, options: ProviderOptions = {}): Provider {
-  if (platform === 'darwin') return new MacProvider(options);
-  if (platform === 'linux') return new SystemdProvider(options);
-  throw new SandboxError('unsupported_environment', `Unsupported platform: ${platform}`);
+  const selection = (options.selection ?? process.env.PERI_SANDBOX_PROVIDER ?? 'auto').trim();
+  switch (selection) {
+    case 'auto':
+      if (platform === 'darwin') return new MacProvider(options);
+      if (platform === 'linux') return new SystemdProvider(options);
+      throw new SandboxError('unsupported_environment', `Unsupported platform: ${platform}`);
+    case 'systemd':
+      if (platform !== 'linux')
+        throw new SandboxError(
+          'unsupported_environment',
+          `PERI_SANDBOX_PROVIDER=systemd requires linux, not ${platform}`,
+        );
+      return new SystemdProvider(options);
+    case 'process-group':
+      if (platform !== 'linux')
+        throw new SandboxError(
+          'unsupported_environment',
+          `PERI_SANDBOX_PROVIDER=process-group requires linux, not ${platform}`,
+        );
+      return new LinuxProcessGroupProvider(options);
+    default:
+      throw new SandboxError(
+        'invalid_options',
+        `PERI_SANDBOX_PROVIDER must be auto, systemd or process-group: ${selection}`,
+      );
+  }
 }

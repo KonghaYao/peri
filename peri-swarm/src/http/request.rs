@@ -9,10 +9,11 @@ use super::{MAX_INSTRUCTIONS_BYTES, MAX_MODEL_BYTES, MAX_TEXT_BYTES};
 use crate::domain::input::OFFICIAL_CANCEL_EVENT;
 use crate::domain::input_id::input_id_for_key;
 use crate::domain::{
-    ContentBlock, Cursor, EnvironmentKind, ErrorCode, ErrorKind, EventCursor, InputKind, InputMode,
-    InputSubmission, ItemOrder, ItemsWindow, LogicalId, McpHeader, McpToolSpec, MetricsWindow,
-    PromptCacheOptions, PromptCacheTtl, SessionsWindow, SubagentsWindow, SwarmError, TurnsWindow,
-    MAX_METADATA_KEY_CHARS, MAX_METADATA_PAIRS, MAX_METADATA_VALUE_CHARS,
+    ContentBlock, Cursor, EnvironmentKind, EnvironmentsWindow, ErrorCode, ErrorKind, EventCursor,
+    InputKind, InputMode, InputSubmission, ItemOrder, ItemsWindow, LogicalId, McpHeader,
+    McpToolSpec, MetricsWindow, PromptCacheOptions, PromptCacheTtl, SessionsWindow,
+    SubagentsWindow, SwarmError, TurnsWindow, MAX_METADATA_KEY_CHARS, MAX_METADATA_PAIRS,
+    MAX_METADATA_VALUE_CHARS, OPENAI_HOSTED_ENVIRONMENT,
 };
 use crate::service::{SessionUpdateCommand, UpdateField};
 
@@ -307,6 +308,47 @@ pub struct MetricsQuery {
 /// Raw `sessions.list` query. `metadata[key]=value` has dynamic keys, so the
 /// map is validated by [`resolve_sessions_window`] instead of serde.
 pub type SessionsQuery = HashMap<String, String>;
+
+/// Raw `environments.list` query.
+pub type EnvironmentsQuery = HashMap<String, String>;
+
+/// Official `POST /v1/agents/environments` body (`{environment: {...}}`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateEnvironmentBody {
+    pub environment: EnvironmentCreateBody,
+}
+
+/// Official environment create fields.
+///
+/// `type` is the only field with behavior. Every other recognized field is
+/// accepted only when empty (`[]`, `{}` or `null`); a populated value is an
+/// explicit `422 unsupported_environment_field`, and a key this gateway does
+/// not recognize is a `400 unknown_field`. Unknown keys are collected instead
+/// of rejected so the error names the field path.
+#[derive(Debug, Deserialize)]
+pub struct EnvironmentCreateBody {
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
+}
+
+/// Known create fields that are no-ops when empty.
+const ENVIRONMENT_CREATE_FIELDS: &[&str] = &[
+    "files",
+    "setup_commands",
+    "packages",
+    "network",
+    "env",
+    "skills",
+    "plugins",
+    "vault_ids",
+    "capability_directories",
+    "desktop",
+    "environment_template_id",
+    "container_size",
+];
 
 /// `POST /sessions/{id}` body (`SessionUpdateParams`).
 ///
@@ -821,6 +863,104 @@ pub fn resolve_environment(
         )),
         other => Err(SwarmError::unsupported_environment(other)),
     }
+}
+
+/// Validate the official environment create body.
+///
+/// This deployment can reserve an `openai_hosted` environment and nothing
+/// else. Empty official collections are accepted as no-ops so an SDK that
+/// always sends `files: []` / `plugins: []` / `skills: []` works; a populated
+/// value is a stated contract gap, not silently dropped.
+pub fn resolve_create_environment(body: CreateEnvironmentBody) -> Result<(), SwarmError> {
+    let Some(kind) = body.environment.kind.as_deref() else {
+        return Err(SwarmError::new(
+            ErrorKind::BadRequest,
+            ErrorCode::InvalidRequest,
+            "environment.type is required",
+        )
+        .with_details(json!({ "field": "environment.type" })));
+    };
+    if kind != "openai_hosted" {
+        return Err(SwarmError::unsupported_environment(kind));
+    }
+    for (field, value) in &body.environment.fields {
+        if !ENVIRONMENT_CREATE_FIELDS.contains(&field.as_str()) {
+            let path = format!("environment.{field}");
+            return Err(SwarmError::new(
+                ErrorKind::BadRequest,
+                ErrorCode::UnknownField,
+                "unknown environment field",
+            )
+            .with_details(json!({ "field": path, "received": value })));
+        }
+        if !is_empty_environment_value(value) {
+            return Err(SwarmError::unsupported_environment_field(field));
+        }
+    }
+    Ok(())
+}
+
+/// `[]`, `{}` and `null` are the official "nothing to apply" spellings.
+fn is_empty_environment_value(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(values) => values.is_empty(),
+        Value::Object(values) => values.is_empty(),
+        Value::String(_) | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// Resolve `GET /v1/agents/environments` (`after`, `order`, `limit`, `type`).
+///
+/// `type` is the official hosting filter; this deployment only implements
+/// `openai_hosted`, so any other value is the same stated contract gap as
+/// create.
+pub fn resolve_environments_window(
+    query: &EnvironmentsQuery,
+) -> Result<EnvironmentsWindow, SwarmError> {
+    let mut after = None;
+    let mut limit = None;
+    let mut order = None;
+    for (name, value) in query {
+        match name.as_str() {
+            "after" => after = Some(value.clone()),
+            "limit" => {
+                limit = Some(value.parse::<u32>().map_err(|_| {
+                    SwarmError::invalid_query("limit must be a positive integer")
+                        .with_details(json!({ "field": "limit", "received": value }))
+                })?);
+            }
+            "order" => order = Some(value.clone()),
+            "type" => {
+                if value != OPENAI_HOSTED_ENVIRONMENT {
+                    return Err(SwarmError::unsupported_environment(value));
+                }
+            }
+            other => {
+                return Err(SwarmError::invalid_query(format!(
+                    "unknown query parameter `{other}`"
+                ))
+                .with_details(json!({ "field": other })));
+            }
+        }
+    }
+    let limit = limit.unwrap_or(EnvironmentsWindow::DEFAULT_LIMIT);
+    if limit == 0 || limit > EnvironmentsWindow::MAX_LIMIT {
+        return Err(SwarmError::invalid_query(format!(
+            "limit must be within 1..={}",
+            EnvironmentsWindow::MAX_LIMIT
+        ))
+        .with_details(json!({ "field": "limit", "received": limit })));
+    }
+    let order = match order.as_deref() {
+        Some(value) => ItemOrder::parse(value)?,
+        None => ItemOrder::Desc,
+    };
+    Ok(EnvironmentsWindow {
+        order,
+        after,
+        limit,
+    })
 }
 
 /// Resolve `POST /events` into either a turn input or an approval answer.

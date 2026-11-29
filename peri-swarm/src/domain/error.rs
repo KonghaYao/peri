@@ -35,6 +35,9 @@ pub enum ErrorCode {
     ItemsScanLimit,
     McpModeUnsupported,
     UnsupportedEnvironment,
+    UnsupportedEnvironmentField,
+    UnknownEnvironment,
+    SandboxBridgeUnavailable,
     UnsupportedTool,
     SeqConflict,
     UnknownRequiredAction,
@@ -76,6 +79,9 @@ impl ErrorCode {
             Self::ItemsScanLimit => "items_scan_limit",
             Self::McpModeUnsupported => "mcp_mode_unsupported",
             Self::UnsupportedEnvironment => "unsupported_environment",
+            Self::UnsupportedEnvironmentField => "unsupported_environment_field",
+            Self::UnknownEnvironment => "unknown_environment",
+            Self::SandboxBridgeUnavailable => "sandbox_bridge_unavailable",
             Self::UnsupportedTool => "unsupported_tool",
             Self::SeqConflict => "seq_conflict",
             Self::UnknownRequiredAction => "unknown_required_action",
@@ -96,6 +102,7 @@ pub enum ErrorKind {
     PayloadTooLarge,
     UnsupportedMediaType,
     Unprocessable,
+    NotImplemented,
     Unavailable,
     BadGateway,
 }
@@ -344,6 +351,68 @@ impl SwarmError {
         .with_details(
             serde_json::json!({ "received": kind, "supported": ["none", "openai_hosted"] }),
         )
+    }
+
+    /// One create field this deployment cannot honor.
+    ///
+    /// The path is the official `environment.<field>` spelling so a caller can
+    /// drop exactly that field. A non-empty value is a stated gap, not a
+    /// silently ignored option.
+    #[must_use]
+    pub fn unsupported_environment_field(field: &str) -> Self {
+        let path = format!("environment.{field}");
+        Self::new(
+            ErrorKind::Unprocessable,
+            ErrorCode::UnsupportedEnvironmentField,
+            "environment field is not implemented by this deployment",
+        )
+        .with_details(serde_json::json!({
+            "param": path,
+            "field": format!("environment.{field}"),
+            "supported": false,
+        }))
+    }
+
+    /// An environment id this deployment never reserved.
+    #[must_use]
+    pub fn unknown_environment(environment_id: &str) -> Self {
+        Self::new(
+            ErrorKind::NotFound,
+            ErrorCode::UnknownEnvironment,
+            "unknown hosted environment",
+        )
+        .with_details(serde_json::json!({
+            "field": "environment_id",
+            "received": environment_id,
+        }))
+    }
+
+    /// The official `environments.files` resource this gateway does not map.
+    ///
+    /// Registered explicitly so the Bearer gate still runs; `501` states the
+    /// contract gap instead of a misleading `404` that suggests a missing file.
+    #[must_use]
+    pub fn unsupported_environment_files() -> Self {
+        Self::new(
+            ErrorKind::NotImplemented,
+            ErrorCode::UnsupportedContract,
+            "official resource `environments.files` is not supported by this gateway",
+        )
+        .with_details(serde_json::json!({
+            "resource": "environments.files",
+            "supported": false,
+        }))
+    }
+
+    /// The Bun sandbox bridge is required but no observation can be made.
+    #[must_use]
+    pub fn sandbox_bridge_unavailable(operation: &str) -> Self {
+        Self::new(
+            ErrorKind::Unavailable,
+            ErrorCode::SandboxBridgeUnavailable,
+            "sandbox bridge is unavailable; the environment state cannot be observed",
+        )
+        .with_details(serde_json::json!({ "operation": operation }))
     }
 
     #[must_use]
