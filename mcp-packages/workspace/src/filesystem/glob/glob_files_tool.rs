@@ -159,6 +159,43 @@ pub(super) fn narrow_root(base: &Path, plan: &WalkPlan) -> Option<(PathBuf, usiz
     Some((root, prefix_dirs.len()))
 }
 
+/// confined 模式下校验收窄后的实际遍历根仍在工作区内。
+///
+/// `narrow_root` 把 pattern 的静态前缀段直接拼到 canonical base 上，前缀段可能
+/// 是指向工作区外的 symlink；`WalkDir` 即使 `follow_links(false)` 也会跟随**根
+/// 路径本身**的 symlink，因此收窄后必须重新校验包含性。
+///
+/// - 解析到边界外：返回 `WorkspacePathError::Outside`（与路径解析同一约束文案），
+///   不静默返回空结果。
+/// - `NotFound`：前缀目录不存在（或规划与遍历之间被删除），回退从 canonical base
+///   全量遍历；`walkdir` 不跟随内部 symlink，遍历仍在边界内，结果与旧行为一致。
+/// - 其它 canonicalize 错误：无法证明遍历根在边界内，不比越界更宽松，返回
+///   `Unresolved`（同属工作区约束错误）。
+///
+/// 校验通过时保留未 canonicalize 的 `walk_root`：遍历/匹配仍以 symlink 前缀路径
+/// 呈现（`link_inside/*.rs` 仍输出 `link_inside/...`），只有包含性判定使用真实路径。
+fn confine_walk_root(
+    base: &Path,
+    walk_root: PathBuf,
+    consumed: usize,
+    boundary: Option<&Path>,
+) -> Result<(PathBuf, usize), super::super::WorkspacePathError> {
+    let Some(boundary) = boundary else {
+        return Ok((walk_root, consumed));
+    };
+    match walk_root.canonicalize() {
+        Ok(canonical) if canonical.starts_with(boundary) => Ok((walk_root, consumed)),
+        Ok(_) => Err(super::super::WorkspacePathError::Outside {
+            root: boundary.to_path_buf(),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((base.to_path_buf(), 0)),
+        Err(source) => Err(super::super::WorkspacePathError::Unresolved {
+            root: boundary.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 /// 收集匹配文件（同步，在 spawn_blocking 中运行）。
 ///
 /// 返回是否因超过 MAX_RESULTS 提前停止。`cancelled` 置位后最多再处理 256 个条目
@@ -234,16 +271,23 @@ pub(super) fn collect_files(
 }
 
 /// 排序 + 组装输出（同步，与 collect_files 一起在 spawn_blocking 中运行）。
+///
+/// `boundary` 为 confined 模式下的 canonical 搜索根：收窄遍历根后重新校验包含性，
+/// 越界时返回工作区约束错误。非 confined 传 `None`，行为与旧实现一致。
 pub(super) fn run_glob(
     base: &Path,
     patterns: &[glob::Pattern],
     plan: &WalkPlan,
     cancelled: &AtomicBool,
-) -> String {
+    boundary: Option<&Path>,
+) -> Result<String, super::super::WorkspacePathError> {
     let mut results: Vec<(Option<SystemTime>, String)> = Vec::new();
     // root 收窄：静态字面前缀目录链存在时直接从 base+前缀起步（如 `src/**/*.rs`
     // → root=base/src），跳过 base 整层列举与 stat；不可收窄时退回全遍历。
-    let (walk_root, consumed) = narrow_root(base, plan).unwrap_or_else(|| (base.to_path_buf(), 0));
+    let (walk_root, consumed) = match narrow_root(base, plan) {
+        Some((walk_root, consumed)) => confine_walk_root(base, walk_root, consumed, boundary)?,
+        None => (base.to_path_buf(), 0),
+    };
     let early_stopped = collect_files(
         base,
         &walk_root,
@@ -260,10 +304,10 @@ pub(super) fn run_glob(
     results.sort_by_key(|b| std::cmp::Reverse(b.0));
 
     if results.is_empty() {
-        return "No files found.".to_string();
+        return Ok("No files found.".to_string());
     }
 
-    if results.len() > MAX_RESULTS {
+    Ok(if results.len() > MAX_RESULTS {
         let full = results
             .iter()
             .map(|(_, p)| p.as_str())
@@ -316,7 +360,7 @@ pub(super) fn run_glob(
         } else {
             joined
         }
-    }
+    })
 }
 
 #[async_trait::async_trait]
@@ -417,7 +461,18 @@ impl BaseTool for GlobFilesTool {
         // （spawn_blocking 无法强制 kill，协作停止是真实保护）。
         let scan = tokio::task::spawn_blocking({
             let cancelled = Arc::clone(&cancelled);
-            move || run_glob(&search_root, &compiled, &plan, &cancelled)
+            // confined 模式下 search_root 已是 canonical 根：收窄后的遍历根若经
+            // symlink 解析到边界外，必须返回工作区约束错误而不是静默空结果。
+            let boundary = self.confined.then(|| search_root.clone());
+            move || {
+                run_glob(
+                    &search_root,
+                    &compiled,
+                    &plan,
+                    &cancelled,
+                    boundary.as_deref(),
+                )
+            }
         });
 
         let body = match peri_time::timeout(SCAN_TIMEOUT, scan).await {
@@ -432,7 +487,8 @@ impl BaseTool for GlobFilesTool {
                 .into());
             }
             Ok(Err(e)) => return Err(format!("Error: {e}").into()),
-            Ok(Ok(body)) => body,
+            Ok(Ok(Ok(body))) => body,
+            Ok(Ok(Err(error))) => return Err(error.into()),
         };
 
         if let Some(warn) = pattern_warn {

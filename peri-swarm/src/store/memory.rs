@@ -27,6 +27,19 @@ pub struct MemorySwarmStore {
     append_failures: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     binding_write_failure: std::sync::atomic::AtomicBool,
+    /// Test-only: the next hosted create persists its rows and then reports an
+    /// error, modelling a COMMIT whose result was lost.
+    #[cfg(test)]
+    binding_write_after_commit: std::sync::atomic::AtomicBool,
+    /// Test-only: `Some(n)` lets the next `n` session reads succeed and then
+    /// fails every read until the test ends.
+    #[cfg(test)]
+    session_read_fault: Mutex<Option<usize>>,
+    /// Test-only: session row + binding re-inserted right after the next
+    /// session delete, modelling a concurrent same-id replacement create whose
+    /// UPSERT lands after the delete transaction committed.
+    #[cfg(test)]
+    replacement_after_delete: Mutex<Option<(SwarmSessionRow, SwarmBindingRow)>>,
 }
 
 #[derive(Debug, Default)]
@@ -72,6 +85,57 @@ impl MemorySwarmStore {
     pub(crate) fn fail_next_binding_write(&self) {
         self.binding_write_failure
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: persist the next hosted create, then return an error, as when
+    /// the COMMIT lands but the response is lost.
+    #[cfg(test)]
+    pub(crate) fn fail_next_binding_write_after_commit(&self) {
+        self.binding_write_after_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: let the next `skips` session reads succeed, then fail every
+    /// read (used to exercise an unreadable post-failure recheck).
+    #[cfg(test)]
+    pub(crate) fn fail_session_reads_after(&self, skips: usize) {
+        *self
+            .session_read_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(skips);
+    }
+
+    /// Test-only: re-insert this session row and binding immediately after the
+    /// next session delete, modelling a same-id replacement create racing the
+    /// deletion.
+    #[cfg(test)]
+    pub(crate) fn replace_session_after_next_delete(
+        &self,
+        row: SwarmSessionRow,
+        binding: SwarmBindingRow,
+    ) {
+        *self
+            .replacement_after_delete
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((row, binding));
+    }
+
+    #[cfg(test)]
+    fn check_session_read(&self) -> Result<(), StoreError> {
+        let mut fault = self
+            .session_read_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match *fault {
+            Some(0) => Err(StoreError::Unavailable(
+                "injected session read failure".to_owned(),
+            )),
+            Some(skips) => {
+                *fault = Some(skips - 1);
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     #[cfg(test)]
@@ -148,6 +212,15 @@ impl SwarmStore for MemorySwarmStore {
         state
             .bindings
             .insert(binding.logical_env_id.clone(), binding);
+        #[cfg(test)]
+        if self
+            .binding_write_after_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Unavailable(
+                "injected failure after the hosted session commit".to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -155,6 +228,8 @@ impl SwarmStore for MemorySwarmStore {
         &self,
         logical_id: &str,
     ) -> Result<Option<SwarmSessionRow>, StoreError> {
+        #[cfg(test)]
+        self.check_session_read()?;
         Ok(self.lock().sessions.get(logical_id).cloned())
     }
 
@@ -248,6 +323,12 @@ impl SwarmStore for MemorySwarmStore {
     }
 
     async fn swarm_delete_session(&self, logical_id: &str) -> Result<(), StoreError> {
+        #[cfg(test)]
+        let replacement = self
+            .replacement_after_delete
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let mut state = self.lock();
         state.sessions.remove(logical_id);
         state.items.remove(logical_id);
@@ -271,6 +352,13 @@ impl SwarmStore for MemorySwarmStore {
                 false
             }
         });
+        #[cfg(test)]
+        if let Some((row, binding)) = replacement {
+            state.sessions.insert(row.logical_id.clone(), row);
+            state
+                .bindings
+                .insert(binding.logical_env_id.clone(), binding);
+        }
         Ok(())
     }
 

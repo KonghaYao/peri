@@ -1818,9 +1818,33 @@ impl SwarmService for AcpSwarmService {
         if let Err(error) = persisted {
             if command.environment_id.is_none() {
                 if let (Some(client), Some(workspace)) = (&self.config.sandbox, &workspace) {
-                    client
-                        .close_best_effort(&workspace.logical_env_id, "create_session_cleanup")
-                        .await;
+                    // The hosted create is a transaction whose COMMIT result can
+                    // be unknown (connection drop, timeout, lost response): the
+                    // row and its binding may already be durable. Closing the
+                    // sandbox here would leave the persisted `Creating` row
+                    // pointing at a stopped sandbox. Re-read the row first and
+                    // only stop the sandbox once its absence is confirmed; an
+                    // unreadable result keeps the sandbox rather than risk
+                    // breaking a session that may exist.
+                    match self.store.swarm_get_session(command.logical_id.as_str()).await {
+                        Ok(Some(_)) => tracing::warn!(
+                            logical_id = command.logical_id.as_str(),
+                            "hosted session create reported failure but the row is persisted; keeping the sandbox for the retry"
+                        ),
+                        Ok(None) => {
+                            client
+                                .close_best_effort(
+                                    &workspace.logical_env_id,
+                                    "create_session_cleanup",
+                                )
+                                .await;
+                        }
+                        Err(recheck) => tracing::warn!(
+                            logical_id = command.logical_id.as_str(),
+                            error = %recheck,
+                            "could not verify whether the hosted session create persisted; sandbox not stopped"
+                        ),
+                    }
                 }
             }
             return Err(match error {
@@ -2054,17 +2078,19 @@ impl SwarmService for AcpSwarmService {
         if let (EnvironmentKind::OpenAiHosted, Some(environment_id), Some(client)) =
             (kind, id.as_deref(), &self.config.sandbox)
         {
+            // The delete transaction removes an unreferenced binding and
+            // reassigns a shared one to a surviving session. A binding still
+            // present under this `logical_id` can only come from a concurrent
+            // same-id replacement create (its UPSERT overwrote the owner), so
+            // the environment is live again and must not be stopped. Only a
+            // confirmed absent binding means the last reference is gone.
             match self.store.swarm_get_binding(environment_id).await {
-                Ok(binding)
-                    if binding
-                        .as_ref()
-                        .is_none_or(|binding| binding.logical_id == logical_id.as_str()) =>
-                {
+                Ok(None) => {
                     client
                         .close_best_effort(environment_id, "delete_session")
                         .await;
                 }
-                Ok(_) => {} // 另一会话仍拥有该 binding。
+                Ok(Some(_)) => {}
                 Err(_) => tracing::warn!(
                     logical_id = logical_id.as_str(),
                     "could not recheck the binding after session deletion; sandbox not stopped"

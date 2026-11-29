@@ -263,6 +263,16 @@ hosted 会话的环境块原先按会话 `cwd`（网关宿主路径）渲染，�
 三者逐字符相等，会话 `cwd` 仍为 `/var/lib/peri-swarm/workspace/<id>`；证据与
 残余见 [验收记录](swarm-sandbox-prompt-cwd-2026-11-29.md)。
 
+### PR #632 CodeRabbit 修复（2026-11-29）
+
+在 `feat/sandbox-confinement-lifecycle`（基线 `4fda10d7a`）上修复三条评审问题：
+
+1. **Glob 符号链接前缀越界**：[Glob 工具](../../mcp-packages/workspace/src/filesystem/glob/glob_files_tool.rs) 在 confined 模式下对收窄后的实际遍历根重新 `canonicalize` 并校验仍以 canonical 搜索根为前缀；越界返回既有 `path is outside the workspace root …` 约束错误，遍历根不存在时回退全遍历，其它解析错误返回 `Unresolved`。非 confined 行为不变，工作区内 symlink 前缀仍可收窄。回归用例在 [glob_more_test.rs](../../mcp-packages/workspace/src/filesystem/glob_more_test.rs)：`test_glob_confined_rejects_symlink_prefix_escape`（覆盖不传 `path` 与 `path="."`）、`test_glob_confined_allows_symlink_prefix_inside_workspace`、`test_glob_unconfined_traverses_symlink_prefix_outside`。
+2. **create_session 持久化结果未知时保留沙箱**：[service.rs](../../peri-swarm/src/actor/service.rs) 在新预留的 hosted create 报错后先读回会话行：行存在或复核读失败均不关闭沙箱，仅确认行不存在才清理；错误映射不变。用例 `test_create_session_keeps_sandbox_when_the_hosted_commit_landed_despite_an_error`、`test_create_session_keeps_sandbox_when_the_recheck_read_fails`、`test_create_session_closes_sandbox_when_the_hosted_row_was_not_persisted`。
+3. **delete_session 仅在 binding 不存在时关闭沙箱**：删除事务后 `Ok(Some(_))` 一律不关闭（含同 id 替换会话并发 create 重新占用 binding），`Err(_)` 告警且不关闭。用例 `test_delete_session_stops_the_sandbox_when_the_binding_is_gone`、`test_delete_session_keeps_the_sandbox_when_the_binding_moved_to_another_session`、`test_delete_session_keeps_the_sandbox_when_a_same_id_replacement_reoccupied_the_binding`，均在同一 [cleanup 测试文件](../../peri-swarm/src/service/environments_cleanup_test.rs) 用假 store/client 记录停机调用。
+
+验证（本地 macOS arm64，未重跑真实 Compose/PostgreSQL/桥）：`cargo fmt --all -- --check` 通过；`./scripts/cargo-rmcp-patched.sh clippy -p peri-mcp-workspace -p peri-swarm --all-targets -- -D warnings` 通过；`test -p peri-mcp-workspace` 503 passed / 2 ignored（glob 过滤 77 passed）；`test -p peri-swarm` 519 lib passed / 22 ignored + 156 integration passed / 8 ignored。残余：同 id 替换竞争由 store 钩子模拟状态，未跑多副本真实竞争；PostgreSQL 契约与真实桥启停未在本轮执行。
+
 ### PR #614 Swarm 补充验收
 
 基线为 `bca78fb1b` 加本次补丁。以下均用本地 fixture，未重跑真实 Compose / Rivet 链路。
