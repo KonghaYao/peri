@@ -127,7 +127,7 @@ docker compose exec peri-swarm-mini sh -lc '
 2026-11-29，本地 arm64（macOS + OrbStack），宿主端口用 `8090`（本机 `8080`
 被完整 Compose 占用）：
 
-- `docker compose up -d --wait` 后两个容器都在约 6 秒内达到 `healthy`；
+- `docker compose up -d --wait` 返回时两个容器都已 `healthy`；
   `GET /healthz` 返回 `{"status":"ok"}`，网关容器内 `pgx`、`postgres`、
   `peri-swarm`、`rivet-engine` 在运行，沙箱容器内 `Bun.serve` 监听 8081；
 - `POST /v1/agents/environments`（`{"environment":{"type":"openai_hosted"}}`）
