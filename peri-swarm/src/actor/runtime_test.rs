@@ -243,7 +243,9 @@ fn workspace_binding_becomes_the_first_single_http_server() {
     let binding = SandboxMcpBinding {
         logical_env_id: "env_01".to_owned(),
         sandbox_id: "sbx_0123456789abcdef0123456789abcdef".to_owned(),
-        workspace_path: std::path::PathBuf::from("/tmp/sandbox/workspace"),
+        workspace_path: PathBuf::from(
+            "/var/lib/peri-sandbox/s/sbx_0123456789abcdef0123456789abcdef/workspace",
+        ),
         mcp_url: "http://127.0.0.1:8081/sandboxes/env_01/mcp".to_owned(),
         token: Some("outer-secret".to_owned()),
     };
@@ -262,7 +264,10 @@ fn workspace_binding_becomes_the_first_single_http_server() {
             "name": "workspace",
             "url": "http://127.0.0.1:8081/sandboxes/env_01/mcp",
             "headers": [{"name": "Authorization", "value": "Bearer outer-secret"}],
-            "_meta": {"peri.swarmSandbox": true},
+            "_meta": {
+                "peri.swarmSandbox": true,
+                "peri.workspacePath": "/var/lib/peri-sandbox/s/sbx_0123456789abcdef0123456789abcdef/workspace",
+            },
         })
     );
     assert_eq!(servers[1]["name"], json!("deepwiki"));
@@ -276,7 +281,9 @@ fn the_workspace_entry_addresses_the_configured_bridge_url_with_the_outer_bearer
     let binding = SandboxMcpBinding {
         logical_env_id: "env_01".to_owned(),
         sandbox_id: "sbx_0123456789abcdef0123456789abcdef".to_owned(),
-        workspace_path: std::path::PathBuf::from("/srv/peri-swarm/sandboxes/env_01/workspace"),
+        workspace_path: PathBuf::from(
+            "/var/lib/peri-sandbox/s/sbx_0123456789abcdef0123456789abcdef/workspace",
+        ),
         mcp_url: "http://peri-sandbox:8081/sandboxes/env_01/mcp".to_owned(),
         token: Some("outer-secret".to_owned()),
     };
@@ -289,14 +296,22 @@ fn the_workspace_entry_addresses_the_configured_bridge_url_with_the_outer_bearer
             "name": "workspace",
             "url": "http://peri-sandbox:8081/sandboxes/env_01/mcp",
             "headers": [{"name": "Authorization", "value": "Bearer outer-secret"}],
-            "_meta": {"peri.swarmSandbox": true},
+            "_meta": {
+                "peri.swarmSandbox": true,
+                "peri.workspacePath": "/var/lib/peri-sandbox/s/sbx_0123456789abcdef0123456789abcdef/workspace",
+            },
         }])
     );
 
-    // No host-path fallback: the reservation's workspace path is routing
-    // metadata for the gateway, never a directory the agent is pointed at.
+    // The binding path rides only in `_meta` as the sandbox-visible root: the
+    // entry carries no top-level cwd/workspacePath, and no gateway host path.
     let entry = &params["mcpServers"][0];
     assert_eq!(entry["url"], json!(binding.mcp_url));
+    assert_eq!(
+        entry["_meta"]["peri.workspacePath"],
+        json!(binding.workspace_path.display().to_string()),
+        "the host must receive the binding path verbatim"
+    );
     assert!(entry.get("cwd").is_none(), "{entry}");
     assert!(entry.get("workspacePath").is_none(), "{entry}");
     assert!(!entry.to_string().contains("/srv/peri-swarm"), "{entry}");
@@ -307,7 +322,9 @@ fn a_workspace_binding_without_outer_token_omits_authorization() {
     let binding = SandboxMcpBinding {
         logical_env_id: "env_02".to_owned(),
         sandbox_id: "sbx_0123456789abcdef0123456789abcdef".to_owned(),
-        workspace_path: std::path::PathBuf::from("/tmp/sandbox/workspace"),
+        workspace_path: PathBuf::from(
+            "/var/lib/peri-sandbox/s/sbx_0123456789abcdef0123456789abcdef/workspace",
+        ),
         mcp_url: "http://127.0.0.1:8081/sandboxes/env_02/mcp".to_owned(),
         token: None,
     };
@@ -319,7 +336,10 @@ fn a_workspace_binding_without_outer_token_omits_authorization() {
             "name": "workspace",
             "url": "http://127.0.0.1:8081/sandboxes/env_02/mcp",
             "headers": [],
-            "_meta": {"peri.swarmSandbox": true},
+            "_meta": {
+                "peri.swarmSandbox": true,
+                "peri.workspacePath": "/var/lib/peri-sandbox/s/sbx_0123456789abcdef0123456789abcdef/workspace",
+            },
         }])
     );
 }
@@ -331,7 +351,9 @@ fn reattach_loads_the_persisted_id_with_the_same_servers_and_no_new_meta() {
     let binding = SandboxMcpBinding {
         logical_env_id: "env_03".to_owned(),
         sandbox_id: "sbx_0123456789abcdef0123456789abcdef".to_owned(),
-        workspace_path: std::path::PathBuf::from("/tmp/sandbox/workspace"),
+        workspace_path: PathBuf::from(
+            "/var/lib/peri-sandbox/s/sbx_0123456789abcdef0123456789abcdef/workspace",
+        ),
         mcp_url: "http://127.0.0.1:8081/sandboxes/env_03/mcp".to_owned(),
         token: Some("outer-secret".to_owned()),
     };
@@ -358,7 +380,10 @@ fn reattach_loads_the_persisted_id_with_the_same_servers_and_no_new_meta() {
     assert_eq!(servers[0]["name"], json!("workspace"));
     assert_eq!(
         servers[0]["_meta"],
-        json!({"peri.swarmSandbox": true}),
+        json!({
+            "peri.swarmSandbox": true,
+            "peri.workspacePath": "/var/lib/peri-sandbox/s/sbx_0123456789abcdef0123456789abcdef/workspace",
+        }),
         "the internal workspace entry is rebuilt identically"
     );
     assert_eq!(servers[1]["name"], json!("deepwiki"));

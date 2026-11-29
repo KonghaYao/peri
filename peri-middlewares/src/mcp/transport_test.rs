@@ -21,6 +21,7 @@ fn test_config() -> McpServerConfig {
         system_mcp: None,
         system_mcp_tools: None,
         system_mcp_timeout: None,
+        workspace_path: None,
         source: None,
     }
 }

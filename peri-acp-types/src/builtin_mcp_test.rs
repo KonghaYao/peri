@@ -40,6 +40,7 @@ fn empty_config() -> McpServerConfig {
         system_mcp_tools: None,
         system_mcp_timeout: None,
         source: None,
+        workspace_path: None,
     }
 }
 

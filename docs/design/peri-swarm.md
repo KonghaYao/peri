@@ -822,9 +822,13 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
 
 Bun 沙箱以内部 MCP 条目注入：名称固定 `workspace`，URL 为
 `<bun>/sandboxes/<logicalEnvId>/mcp`，`Authorization` 只在内存中拼装，条目带
-`_meta.peri.swarmSandbox=true`。Peri 将「`workspace` + http url」识别为
+`_meta.peri.swarmSandbox=true` 与 `_meta["peri.workspacePath"]=<绑定
+sandbox.workspacePath>`。该路径是桥报告的**沙箱内**工作区根，网关只把它转交给
+agent 可见的环境块（`Working directory`），绝不当作宿主目录使用；会话操作 `cwd`
+仍是网关工作目录。Peri 将「`workspace` + http url」识别为
 `WorkspaceRemote` 系统 MCP；条目顺序为 workspace 在前、调用方声明随后，空集合时
-省略 `mcpServers` 键。
+省略 `mcpServers` 键。只有非空绝对路径被接受，缺失或非法时环境块回落会话 `cwd`，
+且不拒绝会话；已冻结到持久快照中的旧环境块不会因该值改变而重写。
 
 宿主装配固定 `bare=false` 且关闭 builtin MCP、stdio MCP、cron、plugins 与 settings
 hooks；远程 workspace 与调用方声明的 server 是唯一的 MCP 面。宿主同时显式声明

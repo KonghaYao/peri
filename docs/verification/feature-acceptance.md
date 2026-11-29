@@ -254,6 +254,15 @@ Repair round 1（基线 `a5170b1c4` 加本次工作树修复）：hosted/environ
 
 Live acceptance（基线 `a5170b1c4` 加本次工作树变更，2026-11-29）：以 `--no-cache` 重建 `rust-build-peri` 阶段、重建 `peri-sandbox:local` 并强制重建 `peri-sandbox` 容器后执行。镜像内 `/usr/local/bin/peri mcp-start --help` 含 `--confine-to-workspace`，容器内运行进程的命令行确认为 `peri mcp-start peri --capability workspace --stdio --confine-to-workspace --workspace …`。在容器内用真实 MCP 协议调用 workspace 工具：`Write /tmp/peri-confine-escape.txt`、`Write ../escape-rel.txt`、经 `link -> /tmp` 符号链接写入以及 `Read /etc/hostname` 均返回 `path is outside the workspace root … use a relative path`，且目标文件不存在；相对路径 `rel.txt` 与工作区内含 `sub/../` 的绝对路径均成功。经 peri-chat（`POST /api/conversations`、`POST /api/conversations/{id}/messages`）的真实 turn 中，模型对 `/tmp/peri-escape-live.txt` 的 Write 返回同一错误，`rel-live.txt` 写入并读回 `ok-live`；网关 `GET /v1/agents/sessions/{id}` 采样到 `cold → starting → ready`（`runId run_3dd2f0f7…`），浏览器中沙箱面板的状态值渲染为 `就绪`、Run ID、sandboxId 与 workspacePath。会话 DELETE 后，桥内匹配进程数 13 → 0，workspace 文件仍保留；store 事务会 reassign 或删除绑定，因此随后环境 GET/DELETE 为 404 属预期（纠正早前“会话删除保留绑定”的记述）。环境 DELETE 实时路径：有会话引用时 409 `environment_in_use`，会话删除后 404，预留未启动且无引用时 200 `{deleted:true}`；两条 `logical-env-state-*` 历史绑定已按此清理，环境列表归零。peri-chat 创建失败清理用隔离 mock 上游验证：environment 201、session 500（SDK 重试两次）、随后 `DELETE /v1/agents/environments/env_mock_1` 200，接口返回 502 且未持久化会话。清理后桥 `bindings.json` 为空、本地会话 6 + 2 hidden、上游列表 206 不变。未验证：真实 SRT/systemd/macOS provider 的非容器启动、amd64、registry/TLS、多副本同 id 竞争、环境 DELETE 的 TOCTOU 窗口、`observe_detail` 响应体上限与降级告警的完整口径；Grep 与 Bash 不受工作区约束。
 
+### 沙箱环境块工作目录修复（2026-11-29）
+
+hosted 会话的环境块原先按会话 `cwd`（网关宿主路径）渲染，与 workspace 工具实际
+执行的沙箱根不一致。网关现在在内部 `workspace` 条目的
+`_meta["peri.workspacePath"]` 携带绑定路径，ACP 只把它用于环境块渲染；会话 `cwd`
+与 MCP 流量不变。真实 peri-chat turn 中环境块、`pwd` 与 `sandbox.workspacePath`
+三者逐字符相等，会话 `cwd` 仍为 `/var/lib/peri-swarm/workspace/<id>`；证据与
+残余见 [验收记录](swarm-sandbox-prompt-cwd-2026-11-29.md)。
+
 ### PR #614 Swarm 补充验收
 
 基线为 `bca78fb1b` 加本次补丁。以下均用本地 fixture，未重跑真实 Compose / Rivet 链路。

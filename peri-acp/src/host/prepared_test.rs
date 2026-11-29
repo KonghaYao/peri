@@ -583,6 +583,85 @@ async fn remote_workspace_declaration_freezes_unavailable_runtime_env_without_pr
     assert_eq!(decoded.runtime_env(), None);
 }
 
+/// 绑定声明的沙箱可见根（`_meta["peri.workspacePath"]`）只改写 agent 可见的
+/// 环境块：`Working directory` 渲染沙箱根，会话操作 cwd 保持不变。
+#[tokio::test]
+async fn workspace_meta_path_renders_the_sandbox_root_in_the_environment_block() {
+    use peri_acp_types::plugin::ConfigSource;
+
+    const SANDBOX_ROOT: &str =
+        "/var/lib/peri-sandbox/s/sbx_0123456789abcdef0123456789abcdef/workspace";
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "sandbox-cwd");
+    let host = prepared_test_host(&tmp, None).await;
+    let mut workspace: peri_acp_types::plugin::McpServerConfig =
+        serde_json::from_value(serde_json::json!({"url": "https://remote.example.test/mcp"}))
+            .unwrap();
+    workspace.source = Some(ConfigSource::WorkspaceRemote);
+    workspace.workspace_path = Some(SANDBOX_ROOT.to_owned());
+
+    let mut inputs = PreparedSessionInputs::prepare_new_deferred(&host, &cwd).unwrap();
+    inputs.session_mcp_servers = HashMap::from([("workspace".to_string(), workspace)]);
+    inputs
+        .build_frozen_after_activation(&host, HashMap::new(), &[], &Default::default())
+        .unwrap();
+
+    let environment = inputs
+        .frozen
+        .as_ref()
+        .expect("frozen built")
+        .v2_frozen()
+        .environment_prompt
+        .clone()
+        .expect("frozen environment body");
+    assert!(
+        environment.contains(&format!("Working directory: {SANDBOX_ROOT}")),
+        "{environment}"
+    );
+    assert!(
+        !environment.contains(&format!("Working directory: {cwd}")),
+        "session cwd must not leak into the agent-visible environment block: {environment}"
+    );
+    assert_eq!(
+        inputs.cwd, cwd,
+        "the operational session cwd stays unchanged"
+    );
+}
+
+/// 没有沙箱根声明（本地/TUI/stdio 或缺失 meta）时，环境块继续渲染会话 cwd。
+#[tokio::test]
+async fn environment_block_keeps_the_session_cwd_without_a_workspace_meta_path() {
+    use peri_acp_types::plugin::ConfigSource;
+
+    let tmp = TempDir::new().unwrap();
+    let cwd = canonical_workspace_dir(&tmp, "plain-cwd");
+    let host = prepared_test_host(&tmp, None).await;
+    let mut workspace: peri_acp_types::plugin::McpServerConfig =
+        serde_json::from_value(serde_json::json!({"url": "https://remote.example.test/mcp"}))
+            .unwrap();
+    workspace.source = Some(ConfigSource::WorkspaceRemote);
+    assert!(workspace.workspace_path.is_none());
+
+    let mut inputs = PreparedSessionInputs::prepare_new_deferred(&host, &cwd).unwrap();
+    inputs.session_mcp_servers = HashMap::from([("workspace".to_string(), workspace)]);
+    inputs
+        .build_frozen_after_activation(&host, HashMap::new(), &[], &Default::default())
+        .unwrap();
+
+    let environment = inputs
+        .frozen
+        .as_ref()
+        .expect("frozen built")
+        .v2_frozen()
+        .environment_prompt
+        .clone()
+        .expect("frozen environment body");
+    assert!(
+        environment.contains(&format!("Working directory: {cwd}")),
+        "{environment}"
+    );
+}
+
 /// 池中合并配置（部署/全局配置接管等，initialize 后可见）为显式远端
 /// Workspace ⇒ 同样 unavailable + 不探测（池来源路径，不依赖准备输入声明）。
 #[tokio::test]

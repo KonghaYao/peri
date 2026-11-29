@@ -290,6 +290,8 @@ pub(crate) fn expand_server_config_with_context(
         disabled: config.disabled,
         dynamic: config.dynamic,
         source: config.source.clone(),
+        // 沙箱可见工作区根是运行时事实，原样复制（不走 `expand`）。
+        workspace_path: config.workspace_path.clone(),
         subscriptions: config.subscriptions.clone(),
         // System key 原样复制：工具名数组是字面量，不得走 `expand`（否则 `${VAR}`
         // 形态的工具名会被替换），`Some([])` 与 `None` 必须保持可区分。
@@ -933,6 +935,7 @@ fn test_config() -> McpServerConfig {
         system_mcp: None,
         system_mcp_tools: None,
         system_mcp_timeout: None,
+        workspace_path: None,
         source: None,
     }
 }

@@ -586,6 +586,7 @@ fn apply_v5_single_exit(
             source: Some(ConfigSource::Builtin {
                 instance: builtin_mcp::BUILTIN_V5_SERVER_NAME.to_string(),
             }),
+            workspace_path: None,
         },
     );
 }
@@ -676,6 +677,7 @@ pub(super) fn builtin_default_entry(instance: &BuiltinMcpInstance) -> McpServerC
         source: Some(ConfigSource::Builtin {
             instance: instance.instance.to_string(),
         }),
+        workspace_path: None,
     }
 }
 
