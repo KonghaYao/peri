@@ -35,43 +35,54 @@ pub type ReadImageResponse = Result<ImageData, ImageReadError>;
 pub(crate) async fn handle_read_image(
     cwd: &str,
     request: CustomRequest,
+    confined: bool,
 ) -> Result<CustomResult, rmcp::ErrorData> {
     let params: ReadImageRequest = serde_json::from_value(request.params.ok_or_else(|| {
         rmcp::ErrorData::invalid_params("image/read requires path and max_size", None)
     })?)
     .map_err(|_| rmcp::ErrorData::invalid_params("invalid image/read parameters", None))?;
     let cwd = cwd.to_owned();
-    let result = tokio::task::spawn_blocking(move || load_image(&cwd, params))
-        .await
-        .map_err(|_| rmcp::ErrorData::internal_error("image read failed", None))?;
+    let result = tokio::task::spawn_blocking(move || {
+        read_image_data(&cwd, &params.path, params.max_size, confined)
+    })
+    .await
+    .map_err(|_| rmcp::ErrorData::internal_error("image read failed", None))?
+    .map_err(|error| rmcp::ErrorData::invalid_params(error.to_string(), None))?;
     let value = serde_json::to_value(result)
         .map_err(|_| rmcp::ErrorData::internal_error("image response encoding failed", None))?;
     Ok(CustomResult::new(value))
 }
 
-/// Read 工具与 `image/read` 自定义请求共用同一读取规则（magic 判定、大小上限）。
-pub(crate) fn read_image_data(cwd: &str, path: &str, max_size: usize) -> ReadImageResponse {
-    load_image(
-        cwd,
-        ReadImageRequest {
-            path: path.to_owned(),
-            max_size,
-        },
-    )
+/// Read 工具与 `image/read` 自定义请求共用同一读取规则（路径解析、magic 判定、大小上限）。
+pub(crate) fn read_image_data(
+    cwd: &str,
+    path: &str,
+    max_size: usize,
+    confined: bool,
+) -> Result<ReadImageResponse, crate::filesystem::WorkspacePathError> {
+    let expanded = if path == "~" || path.starts_with("~/") {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            return Ok(Err(ImageReadError::CannotRead));
+        };
+        std::path::PathBuf::from(home).join(path.strip_prefix("~/").unwrap_or(""))
+    } else {
+        std::path::PathBuf::from(path)
+    };
+    let path =
+        crate::filesystem::resolve_path_with_policy(cwd, &expanded.to_string_lossy(), confined)?;
+    Ok(load_resolved_image(&path, max_size))
 }
 
+#[cfg(test)]
 fn load_image(cwd: &str, request: ReadImageRequest) -> ReadImageResponse {
-    let expanded = if request.path == "~" || request.path.starts_with("~/") {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .ok_or(ImageReadError::CannotRead)?;
-        std::path::PathBuf::from(home).join(request.path.strip_prefix("~/").unwrap_or(""))
-    } else {
-        std::path::PathBuf::from(&request.path)
-    };
-    let path = crate::filesystem::resolve_path(cwd, &expanded.to_string_lossy());
-    let limit = request.max_size.min(MAX_IMAGE_BYTES);
-    let metadata = std::fs::metadata(&path).map_err(read_error)?;
+    read_image_data(cwd, &request.path, request.max_size, false)
+        .expect("default path resolution is infallible")
+}
+
+fn load_resolved_image(path: &std::path::Path, max_size: usize) -> ReadImageResponse {
+    let limit = max_size.min(MAX_IMAGE_BYTES);
+    let metadata = std::fs::metadata(path).map_err(read_error)?;
     if !metadata.is_file() {
         return Err(ImageReadError::NotFile);
     }

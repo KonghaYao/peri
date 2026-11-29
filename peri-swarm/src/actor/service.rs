@@ -722,14 +722,8 @@ impl AcpSwarmService {
         )
     }
 
-    /// Project the booked Bun environment without contacting Bun.
-    ///
-    /// `swarm_bindings` is the authority for the sandbox identity and workspace
-    /// path; a missing row keeps `sandbox: null` instead of failing the read.
-    /// `runId` is the last run Bun reported at reservation time. `state` stays
-    /// `null`: only the reservation response carries Bun's SRT lifecycle
-    /// (`reserved`/`ready`) and the binding row does not persist it, so there is
-    /// no durable fact to project (`design §4.1`).
+    /// 仅从 binding 投影 `sandbox`；找不到 binding 时返回 `null`。
+    /// GET retrieve 在此基础上补充桥的实时状态，其它路径保持持久投影。
     async fn sandbox_view(&self, row: &SwarmSessionRow) -> Result<Option<SandboxView>, SwarmError> {
         crate::service::sandbox_view(self.store.as_ref(), row).await
     }
@@ -1822,6 +1816,13 @@ impl SwarmService for AcpSwarmService {
             None => (None, self.store.swarm_upsert_session(row.clone()).await),
         };
         if let Err(error) = persisted {
+            if command.environment_id.is_none() {
+                if let (Some(client), Some(workspace)) = (&self.config.sandbox, &workspace) {
+                    client
+                        .close_best_effort(&workspace.logical_env_id, "create_session_cleanup")
+                        .await;
+                }
+            }
             return Err(match error {
                 crate::store::StoreError::Conflict(_) => SwarmError::new(
                     ErrorKind::Conflict,
@@ -1906,6 +1907,14 @@ impl SwarmService for AcpSwarmService {
 
     async fn get_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
         self.view_by_id(logical_id).await
+    }
+
+    async fn retrieve_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
+        let session = self.get_session(logical_id).await?;
+        Ok(
+            crate::service::environments::with_live_sandbox(self.config.sandbox.as_ref(), session)
+                .await,
+        )
     }
 
     async fn list_sessions(&self, window: SessionsWindow) -> Result<SessionPage, SwarmError> {
@@ -2029,6 +2038,7 @@ impl SwarmService for AcpSwarmService {
             // meant to surface.
             return Err(SwarmError::upstream_unavailable("session_resume_required"));
         }
+        let EnvironmentRef { kind, id } = row.environment;
         self.store
             .swarm_delete_session(logical_id.as_str())
             .await
@@ -2041,6 +2051,26 @@ impl SwarmService for AcpSwarmService {
             );
         }
         self.channels.lock().remove(logical_id.as_str());
+        if let (EnvironmentKind::OpenAiHosted, Some(environment_id), Some(client)) =
+            (kind, id.as_deref(), &self.config.sandbox)
+        {
+            match self.store.swarm_get_binding(environment_id).await {
+                Ok(binding)
+                    if binding
+                        .as_ref()
+                        .is_none_or(|binding| binding.logical_id == logical_id.as_str()) =>
+                {
+                    client
+                        .close_best_effort(environment_id, "delete_session")
+                        .await;
+                }
+                Ok(_) => {} // 另一会话仍拥有该 binding。
+                Err(_) => tracing::warn!(
+                    logical_id = logical_id.as_str(),
+                    "could not recheck the binding after session deletion; sandbox not stopped"
+                ),
+            }
+        }
         Ok(())
     }
 
@@ -2337,6 +2367,15 @@ impl SwarmService for AcpSwarmService {
         .await
     }
 
+    async fn delete_environment(&self, environment_id: &str) -> Result<(), SwarmError> {
+        crate::service::environments::delete(
+            self.store.as_ref(),
+            self.config.sandbox.as_ref(),
+            environment_id,
+        )
+        .await
+    }
+
     async fn list_environments(
         &self,
         window: EnvironmentsWindow,
@@ -2436,7 +2475,7 @@ fn environment_not_bound_error() -> SwarmError {
 /// Map a Bun bridge failure to the HTTP contract without echoing credentials or
 /// the bridge response body.
 fn sandbox_bridge_error(error: SandboxClientError) -> SwarmError {
-    tracing::warn!(error = %error, "bun sandbox bridge call failed");
+    error.warn("reserve_session_environment", None);
     let (status, upstream_code, reason) = match error {
         SandboxClientError::Unavailable(_) => (None, None, "unreachable"),
         SandboxClientError::NotFound => {

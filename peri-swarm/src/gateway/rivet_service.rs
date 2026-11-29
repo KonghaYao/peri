@@ -44,10 +44,8 @@ use crate::store::{store_failure, SwarmStore};
 #[derive(Clone, Debug)]
 pub struct RivetServiceConfig {
     pub channel_capacity: usize,
-    /// Deployment-level Bun bridge for the standalone `environments` surface.
-    /// It is not actor-owned: every environment call is a store read plus one
-    /// bridge observation. `None` keeps the diagnosable
-    /// `503 sandbox_bridge_unavailable` instead of a fabricated state.
+    /// Deployment-level bridge for `environments` and the live overlay on
+    /// `sessions.retrieve`. 没有配置时，环境操作按现有桥失败契约返回。
     pub sandbox: Option<BunSandboxClient>,
 }
 
@@ -308,6 +306,14 @@ impl SwarmService for RivetSwarmService {
         envelope.into_result()
     }
 
+    async fn retrieve_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
+        let session = self.get_session(logical_id).await?;
+        Ok(
+            crate::service::environments::with_live_sandbox(self.config.sandbox.as_ref(), session)
+                .await,
+        )
+    }
+
     async fn list_sessions(&self, window: SessionsWindow) -> Result<SessionPage, SwarmError> {
         // `sessions.list` is cross-session: no actor owns the result set, so
         // the gateway reads the same store the actors write.
@@ -332,6 +338,15 @@ impl SwarmService for RivetSwarmService {
         environment_id: &str,
     ) -> Result<OfficialEnvironment, SwarmError> {
         crate::service::environments::get(
+            self.store.as_ref(),
+            self.config.sandbox.as_ref(),
+            environment_id,
+        )
+        .await
+    }
+
+    async fn delete_environment(&self, environment_id: &str) -> Result<(), SwarmError> {
+        crate::service::environments::delete(
             self.store.as_ref(),
             self.config.sandbox.as_ref(),
             environment_id,

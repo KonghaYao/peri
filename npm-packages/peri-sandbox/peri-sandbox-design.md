@@ -26,7 +26,7 @@ Host process (SDK / CLI / 测试)
     └─ SandboxAdapter.start()          ← createPeriSandboxAdapter()
          └─ startSandbox()
               ├─ settings/profile → random token → workspace lock
-              ├─ Provider.start() ──> SRT CLI ──> peri mcp-start peri --capability workspace --stdio
+              ├─ Provider.start() ──> SRT CLI ──> peri mcp-start peri --capability workspace --stdio --confine-to-workspace
               ├─ PeriBackend (MCP stdio client; capability mirror, request/notification relay, Bash limits, runId)
               └─ HTTP MCP server 127.0.0.1:<ephemeral>/mcp (Bearer, Host/Origin)
                    └─ ChatSessionInit.mcpServers
@@ -35,7 +35,7 @@ Host process (SDK / CLI / 测试)
 
 1. HTTP server 运行在宿主进程内；sandbox 内只有 SRT 包裹的 Peri backend。
 2. 每实例独立端口，`mcpUrl = http://127.0.0.1:<port>/mcp`，不带 sandboxId 路径。
-3. `ChatSessionInit.path` 必须是宿主可见的 `<sandboxRoot>/workspace`，否则 Agent 的绝对路径会落到 SRT 拒绝的区域。
+3. 所有 provider 都传 `--workspace <物理路径> --confine-to-workspace`。Read（含图片）、Write、Edit、Glob 和 `folder_operations` 按规范化后的物理根判断路径；越界请求返回相对路径建议，写入不会创建外部目录。本地 `ChatSessionInit.path` 仍是宿主可见的 `<sandboxRoot>/workspace`；Peri Swarm 的 session cwd 仍是网关路径，文件工具应优先用相对路径。Grep 和 Bash 不经过该解析器，仍取决于实际部署的 SRT/OS 策略。
 4. `SandboxManager` 是宿主级资源注册表，不按会话划分；宿主决定哪个 chat 绑定哪个 handle。SDK 只定义 adapter 契约，`peri-sandbox` 不反向依赖 SDK 类型。
 5. Adapter 的 token 只出现在 `mcpServer.headers.Authorization`；`close()` 停止实例，`deleteData(sandboxId)` 单独删除数据。
 

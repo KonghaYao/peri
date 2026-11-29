@@ -2,6 +2,20 @@
 
 > 本文件只记录**实际执行过**的命令与结果。旧版 daemon/registry/control socket 的验收数字已作废，不再沿用。
 
+## Workspace MCP 路径约束
+
+三个 sandbox provider 都要求支持 `peri mcp-start --confine-to-workspace` 的 Peri 二进制；
+旧版不识别此开关，无法启动，不会退回非隔离模式。该开关约束 Read（含图片）、Write、
+Edit、Glob 和 `folder_operations` 的路径。Grep 和 Bash 不经过该解析器，仍取决于实际部署的 SRT/OS 策略。
+
+验证基线：`a5170b1c4` 加本次改动，macOS 本地执行，未运行容器或真实 SRT provider。
+
+| 命令 | 结果 |
+| --- | --- |
+| `./scripts/cargo-rmcp-patched.sh test --locked -p peri-mcp-workspace` | 500 通过、0 失败、2 忽略；含默认兼容、越界拒绝与文件工具回归 |
+| `bun test tests/linux-process-group-provider.test.ts tests/provider-selection.test.ts` | 10 通过、0 失败；覆盖启动参数与 provider 选择 |
+| `bun run snapshot:workspace-tools:check --peri ../../target/debug/peri` | 真实 Peri 二进制列出 7 个工具；快照一致，工具 schema 未变 |
+
 ## 2026-10-27：MCP 透明代理（capabilities / resources / skills / 通知）
 
 环境：Apple Silicon macOS，Node `v24.18.0`，Bun `1.4.3`，`@anthropic-ai/sandbox-runtime` `0.0.81`，真实 Peri `~/.peri/peri`（4.4.1）。

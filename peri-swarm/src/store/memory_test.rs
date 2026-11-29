@@ -6,6 +6,8 @@ use crate::domain::{
     SessionState,
 };
 
+#[path = "memory_test_environments.rs"]
+mod environments;
 #[path = "memory_test_usage.rs"]
 mod usage;
 

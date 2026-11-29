@@ -98,6 +98,19 @@ pub(super) const SELECT_SESSION_ENV_ID_SQL: &str =
 pub(super) const LOCK_BINDING_SQL: &str =
     "SELECT 1 FROM swarm_bindings WHERE logical_env_id = $1 FOR UPDATE";
 
+pub(super) const ENVIRONMENT_IN_USE_SQL: &str = "SELECT EXISTS (
+    SELECT 1 FROM swarm_sessions
+    WHERE (environment_json::jsonb ->> 'type') = 'openai_hosted'
+      AND (environment_json::jsonb ->> 'id') = $1
+)";
+
+pub(super) const DELETE_UNREFERENCED_BINDING_SQL: &str = "DELETE FROM swarm_bindings
+    WHERE logical_env_id = $1 AND NOT EXISTS (
+        SELECT 1 FROM swarm_sessions
+        WHERE (environment_json::jsonb ->> 'type') = 'openai_hosted'
+          AND (environment_json::jsonb ->> 'id') = $1
+    )";
+
 /// Remove a binding of this environment whose owner session no longer exists.
 ///
 /// The hand-over above keeps the binding on a live session; a binding left

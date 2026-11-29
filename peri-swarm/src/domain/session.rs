@@ -309,11 +309,9 @@ impl SandboxState {
     }
 }
 
-/// Bound Bun environment projected from `swarm_bindings`.
-///
-/// The gateway does not observe Bun's live SRT lifecycle, so `state` stays
-/// `null`; the binding identity and `workspacePath` are what the session can
-/// report. Use `GET <bun>/v1/sandboxes/{logicalEnvId}` for the live state.
+/// 沙箱身份和工作区来自 `swarm_bindings`。仅 `sessions.retrieve` 从桥刷新
+/// `state` 和 `runId`；持久投影（包括 `sessions.list`）仍返回 `state: null`
+/// 和上次 reserve 的 `runId`，不访问桥。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxView {

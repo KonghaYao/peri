@@ -112,6 +112,26 @@ fn image_supported_mime_types_preserve_existing_allowlist() {
 }
 
 #[tokio::test]
+async fn image_custom_request_rejects_outside_paths_when_confined() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().canonicalize().unwrap();
+    let root = parent.join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let path = parent.join("outside.png");
+    image::RgbImage::new(1, 1).save(&path).unwrap();
+    let request = CustomRequest::new(
+        READ_IMAGE_METHOD,
+        Some(serde_json::json!({ "path": path, "max_size": 1024 })),
+    );
+    let error = crate::image::handle_read_image(root.to_str().unwrap(), request, true)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert!(error.message.contains(root.to_str().unwrap()));
+    assert!(error.message.contains("use a relative path"));
+}
+
+#[tokio::test]
 async fn image_custom_request_uses_wire_without_adding_model_tools() {
     use rmcp::model::ClientRequest;
     use rmcp::model::ServerResult;

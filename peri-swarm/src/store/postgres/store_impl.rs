@@ -133,6 +133,17 @@ impl SwarmStore for SwarmStateStore {
         self.get_binding(logical_env_id).await
     }
 
+    async fn swarm_environment_in_use(&self, logical_env_id: &str) -> Result<bool, StoreError> {
+        self.environment_in_use(logical_env_id).await
+    }
+
+    async fn swarm_delete_binding_if_unreferenced(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<bool, StoreError> {
+        self.delete_binding_if_unreferenced(logical_env_id).await
+    }
+
     async fn swarm_list_bindings(
         &self,
         after: Option<&str>,

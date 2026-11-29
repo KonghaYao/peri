@@ -37,6 +37,7 @@ pub enum ErrorCode {
     UnsupportedEnvironment,
     UnsupportedEnvironmentField,
     UnknownEnvironment,
+    EnvironmentInUse,
     SandboxBridgeUnavailable,
     UnsupportedTool,
     SeqConflict,
@@ -81,6 +82,7 @@ impl ErrorCode {
             Self::UnsupportedEnvironment => "unsupported_environment",
             Self::UnsupportedEnvironmentField => "unsupported_environment_field",
             Self::UnknownEnvironment => "unknown_environment",
+            Self::EnvironmentInUse => "environment_in_use",
             Self::SandboxBridgeUnavailable => "sandbox_bridge_unavailable",
             Self::UnsupportedTool => "unsupported_tool",
             Self::SeqConflict => "seq_conflict",
@@ -373,7 +375,7 @@ impl SwarmError {
         }))
     }
 
-    /// An environment id this deployment never reserved.
+    /// 部署中没有该环境的绑定（未知或已删除）。
     #[must_use]
     pub fn unknown_environment(environment_id: &str) -> Self {
         Self::new(
@@ -385,6 +387,17 @@ impl SwarmError {
             "field": "environment_id",
             "received": environment_id,
         }))
+    }
+
+    /// 环境仍被 hosted session 引用，不能删除。
+    #[must_use]
+    pub fn environment_in_use(environment_id: &str) -> Self {
+        Self::new(
+            ErrorKind::Conflict,
+            ErrorCode::EnvironmentInUse,
+            "hosted environment is in use by a session",
+        )
+        .with_details(serde_json::json!({ "environment_id": environment_id }))
     }
 
     /// The official `environments.files` resource this gateway does not map.

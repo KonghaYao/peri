@@ -13,11 +13,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Router;
+use axum::{Json, Router};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -71,6 +71,8 @@ struct BunStub {
     reserves: Mutex<Vec<ReserveCall>>,
     observes: Mutex<Vec<ObserveCall>>,
     deletes: Mutex<Vec<String>>,
+    closes: Mutex<Vec<Uri>>,
+    close_error: Mutex<Option<StatusCode>>,
     mcp: Mutex<Vec<String>>,
     root: PathBuf,
 }
@@ -190,17 +192,39 @@ async fn observe(State(stub): State<Arc<BunStub>>, headers: HeaderMap, uri: Uri)
         .into_response()
 }
 
-async fn delete(State(stub): State<Arc<BunStub>>, uri: Uri) -> Response {
-    stub.deletes.lock().push(
-        uri.path_and_query()
-            .map_or_else(String::new, |value| value.as_str().to_owned()),
-    );
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        json!({"logicalEnvId": "", "closed": true, "deletedData": true}).to_string(),
-    )
-        .into_response()
+async fn delete_or_close(
+    State(stub): State<Arc<BunStub>>,
+    Path(env_id): Path<String>,
+    uri: Uri,
+) -> Response {
+    let delete_data = uri
+        .query()
+        .is_some_and(|query| query.split('&').any(|pair| pair == "deleteData=true"));
+    if delete_data {
+        stub.deletes.lock().push(
+            uri.path_and_query()
+                .map_or_else(String::new, |value| value.as_str().to_owned()),
+        );
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({"logicalEnvId": "", "closed": true, "deletedData": true}).to_string(),
+        )
+            .into_response();
+    }
+    stub.closes.lock().push(uri);
+    if let Some(status) = *stub.close_error.lock() {
+        return status.into_response();
+    }
+    if stub.missing.lock().contains(&env_id) || !stub.reserved.lock().contains_key(&env_id) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "code": "sandbox_not_found" } })),
+        )
+            .into_response();
+    }
+    stub.set_state(&env_id, "stopped", None);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn mcp(State(stub): State<Arc<BunStub>>, body: Bytes) -> Response {
@@ -268,7 +292,10 @@ async fn start_bun_stub(root: PathBuf) -> (String, Arc<BunStub>) {
     });
     let router = Router::new()
         .route("/v1/sandboxes", post(reserve))
-        .route("/v1/sandboxes/{logicalEnvId}", get(observe).delete(delete))
+        .route(
+            "/v1/sandboxes/{logicalEnvId}",
+            get(observe).delete(delete_or_close),
+        )
         .route("/sandboxes/{logicalEnvId}/mcp", post(mcp))
         .with_state(Arc::clone(&stub));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -554,6 +581,19 @@ impl SwarmStore for BindingFaultStore {
         logical_env_id: &str,
     ) -> Result<Option<SwarmBindingRow>, StoreError> {
         self.inner.swarm_get_binding(logical_env_id).await
+    }
+
+    async fn swarm_environment_in_use(&self, logical_env_id: &str) -> Result<bool, StoreError> {
+        self.inner.swarm_environment_in_use(logical_env_id).await
+    }
+
+    async fn swarm_delete_binding_if_unreferenced(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .swarm_delete_binding_if_unreferenced(logical_env_id)
+            .await
     }
 
     async fn swarm_list_bindings(
@@ -1177,7 +1217,7 @@ async fn a_lost_bridge_environment_is_failed_with_sandbox_not_found() {
 }
 
 #[tokio::test]
-async fn an_unreachable_bridge_is_503_for_retrieve_and_list() {
+async fn an_unreachable_bridge_is_503_for_retrieve_list_and_delete() {
     let harness = Harness::new(Some("http://127.0.0.1:9"));
     let env_id = format!("env_{}", Uuid::now_v7());
     let binding = peri_swarm::store::SwarmBindingRow {
@@ -1212,10 +1252,29 @@ async fn an_unreachable_bridge_is_503_for_retrieve_and_list() {
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
     assert_eq!(value["error"]["code"], json!("sandbox_bridge_unavailable"));
+
+    let (status, value) = harness
+        .request(
+            Method::DELETE,
+            &format!("/v1/agents/environments/{env_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(value["error"]["code"], "sandbox_bridge_unavailable");
+    assert!(harness
+        .store
+        .swarm_get_binding(&env_id)
+        .await
+        .unwrap()
+        .is_some());
 }
 
+#[path = "openai_environments_delete_test.rs"]
+mod delete_tests;
+
 #[tokio::test]
-async fn environment_files_are_501_and_delete_is_405() {
+async fn environment_files_are_501() {
     let root = tempfile::tempdir().expect("sandbox root");
     let (bun_url, _stub) = start_bun_stub(root.path().to_path_buf()).await;
     let harness = Harness::new(Some(&bun_url));
@@ -1231,9 +1290,4 @@ async fn environment_files_are_501_and_delete_is_405() {
             json!("environments.files")
         );
     }
-
-    let (status, _value) = harness
-        .request(Method::DELETE, "/v1/agents/environments/env_x", None)
-        .await;
-    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 }

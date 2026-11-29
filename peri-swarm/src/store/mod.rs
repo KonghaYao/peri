@@ -453,6 +453,13 @@ pub trait SwarmStore: Send + Sync {
         &self,
         logical_env_id: &str,
     ) -> Result<Option<SwarmBindingRow>, StoreError>;
+    /// 是否有任一 hosted session 引用该环境，与 binding 的属主无关。
+    async fn swarm_environment_in_use(&self, logical_env_id: &str) -> Result<bool, StoreError>;
+    /// 如果 binding 存在且没有 hosted session 引用，则原子删除。
+    async fn swarm_delete_binding_if_unreferenced(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<bool, StoreError>;
     /// One keyset page over `logical_env_id` (the public environment id).
     ///
     /// `after` is exclusive in the selected order. Implementations clamp

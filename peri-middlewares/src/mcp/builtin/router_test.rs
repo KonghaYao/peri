@@ -441,7 +441,7 @@ fn subscription_filter_uses_enabled_defaults() {
 
 #[test]
 fn unknown_capability_is_a_typed_build_error() {
-    let error = match RouterTemplate::new(&["sandbox".to_owned()], std::env::temp_dir()) {
+    let error = match RouterTemplate::new(&["sandbox".to_owned()], std::env::temp_dir(), false) {
         Ok(_) => panic!("unknown capability must be rejected"),
         Err(error) => error,
     };
@@ -578,8 +578,8 @@ async fn get_task_routes_by_capability_prefix() {
 
 #[test]
 fn router_without_workspace_has_no_cleanup_handle() {
-    let template =
-        RouterTemplate::new(&["web".to_owned()], std::env::temp_dir()).expect("web-only template");
+    let template = RouterTemplate::new(&["web".to_owned()], std::env::temp_dir(), false)
+        .expect("web-only template");
     assert!(template.workspace_handle().is_none());
     let router = template.create().expect("web-only router");
     assert_eq!(router.effective_capabilities(), vec!["web"]);

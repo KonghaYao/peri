@@ -4,12 +4,20 @@ use super::{async_tasks, folder, BaseTool, RawToolResult, ToolFailure, ToolOutpu
 #[derive(Debug)]
 pub struct ReadFileTool {
     pub cwd: String,
+    confined: bool,
 }
 
 impl ReadFileTool {
     #[must_use]
     pub fn new(cwd: impl Into<String>) -> Self {
-        Self { cwd: cwd.into() }
+        Self::with_policy(cwd, false)
+    }
+
+    pub(crate) fn with_policy(cwd: impl Into<String>, confined: bool) -> Self {
+        Self {
+            cwd: cwd.into(),
+            confined,
+        }
     }
 
     /// 图片读取：请求路径或解析目标命中图片扩展名时返回带 image 内容块的 MCP 风格结果。
@@ -21,7 +29,8 @@ impl ReadFileTool {
         input: &Value,
     ) -> Result<Option<ToolOutput>, Box<dyn std::error::Error + Send + Sync>> {
         let request = parse_read_request(input)?;
-        let resolved = super::super::resolve_path(&self.cwd, request.file_path);
+        let resolved =
+            super::super::resolve_path_with_policy(&self.cwd, request.file_path, self.confined)?;
         // 同时看请求名与解析目标：`photo.png -> target` 的 symlink 不能因
         // canonicalize 丢失请求侧扩展名，反向链接也保持可用。
         let is_image = has_image_extension(std::path::Path::new(request.file_path))
@@ -31,8 +40,9 @@ impl ReadFileTool {
         }
         let cwd = self.cwd.clone();
         let request_path = request.file_path.to_owned();
+        let confined = self.confined;
         let image = tokio::task::spawn_blocking(move || {
-            crate::image::read_image_data(&cwd, &request_path, READ_IMAGE_MAX_BYTES)
+            crate::image::read_image_data(&cwd, &request_path, READ_IMAGE_MAX_BYTES, confined)
         })
         .await
         .map_err(|_| {
@@ -40,7 +50,7 @@ impl ReadFileTool {
                 "Image read failed. Retry the Read call.",
                 "Error: Image read task failed",
             )
-        })?;
+        })??;
         let image = match image {
             Ok(image) => image,
             Err(crate::image::ImageReadError::TooLarge) => {
@@ -299,7 +309,7 @@ impl BaseTool for ReadFileTool {
         let offset = request.offset;
         let limit = request.limit;
         let file_path = request.file_path;
-        let resolved = super::super::resolve_path(&self.cwd, file_path);
+        let resolved = super::super::resolve_path_with_policy(&self.cwd, file_path, self.confined)?;
 
         if let Some(ext) = resolved.extension().and_then(|e| e.to_str()) {
             if is_binary_extension(&ext.to_lowercase()) {

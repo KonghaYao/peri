@@ -48,6 +48,20 @@ pub async fn get_environment(
     Ok(Json(environment).into_response())
 }
 
+/// Peri 扩展：停止未被引用的环境，保留工作区数据。
+pub async fn delete_environment(
+    State(state): State<AppState>,
+    Path(environment_id): Path<String>,
+) -> Result<Response, SwarmError> {
+    state.service().delete_environment(&environment_id).await?;
+    Ok(Json(serde_json::json!({
+        "id": environment_id,
+        "object": "agent.environment.deleted",
+        "deleted": true,
+    }))
+    .into_response())
+}
+
 /// Official `environments.list`: one bounded id-keyset page.
 pub async fn list_environments(
     State(state): State<AppState>,
@@ -170,7 +184,7 @@ pub async fn get_session(
     Path(logical_id): Path<String>,
 ) -> Result<Response, SwarmError> {
     let logical_id = LogicalId::parse(&logical_id)?;
-    let session = state.service().get_session(&logical_id).await?;
+    let session = state.service().retrieve_session(&logical_id).await?;
     Ok(Json(session).into_response())
 }
 

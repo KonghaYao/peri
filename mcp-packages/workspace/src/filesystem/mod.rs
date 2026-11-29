@@ -32,5 +32,6 @@ mod tests;
 mod filesystem;
 pub use filesystem::parse_json_input;
 pub use filesystem::resolve_path;
-pub(crate) use filesystem::should_skip_dir;
-pub(crate) use filesystem::SearchCancellation;
+pub(crate) use filesystem::{
+    resolve_path_with_policy, should_skip_dir, SearchCancellation, WorkspacePathError,
+};
