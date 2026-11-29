@@ -54,11 +54,19 @@ if [ ! -s "$MACHINE_ID_FILE" ]; then
     tmp="$MACHINE_ID_FILE.tmp.$$"
     if cat /proc/sys/kernel/random/uuid > "$tmp"; then
         chmod 600 "$tmp"
+        # Flush the complete file before it becomes visible under its final
+        # name, so a power loss cannot publish a half-written id. Durability is
+        # best effort: a filesystem without directory fsync must not block
+        # startup, and the id is regenerable.
+        sync "$tmp" 2>/dev/null || true
         # Hard-link instead of rename: it creates the target only when it is
-        # still missing, so a valid id is never replaced.
+        # still missing, so a valid id is never replaced. A zero-length file
+        # left by a power loss is not valid; drop it so linking can proceed.
+        rm -f "$MACHINE_ID_FILE"
         ln "$tmp" "$MACHINE_ID_FILE" 2>/dev/null || true
     fi
     rm -f "$tmp"
+    sync "$HOME_DIR" 2>/dev/null || true
 fi
 MACHINE_ID=$(tr -d '[:space:]' < "$MACHINE_ID_FILE")
 case "$MACHINE_ID" in

@@ -128,11 +128,21 @@ async fn main() -> Result<()> {
     // crashed server can leave a stale pid file behind. Track the pid itself so
     // the entrypoint notices an unexpected exit and stops the stack.
     let mut monitor = tokio::time::interval(Duration::from_secs(2));
+    // Poll one shutdown future for the whole loop. Recreating it after a
+    // monitor tick would rebuild the signal receivers and could drop a
+    // signal that arrived in the same poll.
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            _ = shutdown_signal() => break,
+            _ = &mut shutdown => break,
             _ = monitor.tick() => {
                 if !postgres_running(&data_dir) {
+                    // The server is already gone. `PostgreSQL`'s drop would
+                    // run `pg_ctl stop --wait`, which waits forever for a dead
+                    // postmaster that only we could reap. Drop the stale pid
+                    // file so it sees a stopped server and the error returns.
+                    let _ = fs::remove_file(data_dir.join("postmaster.pid"));
                     bail!("PostgreSQL stopped unexpectedly");
                 }
             }
@@ -217,6 +227,19 @@ fn load_or_create_password(password_file: &Path, data_dir: &Path) -> Result<Stri
         let _ = fs::remove_file(&tmp);
         return Err(error)
             .with_context(|| format!("publish password file {}", password_file.display()));
+    }
+    // The rename itself is only durable once the directory entry is flushed.
+    // Directory fsync is not supported on every filesystem, so a failure here
+    // is reported but must not keep an otherwise ready server from starting.
+    let parent = password_file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+        eprintln!(
+            "pgx: warning: cannot sync password directory {}: {error}",
+            parent.display()
+        );
     }
     Ok(password)
 }

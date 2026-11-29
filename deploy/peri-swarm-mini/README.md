@@ -112,7 +112,7 @@ docker compose exec peri-swarm-mini sh -lc '
 2026-11-29，本地 arm64（macOS + OrbStack），宿主端口用 `8090`（本机 `8080`
 被完整 Compose 占用）：
 
-- 首次 `docker compose up -d --no-build` 后约 8 秒容器达到 `healthy`，
+- 首次 `docker compose up -d --wait` 后约 5 秒容器达到 `healthy`，
   `GET /healthz` 返回 `{"status":"ok"}`；
 - 日志出现 `pgx: PostgreSQL ready`、`peri-swarm gateway is listening`；
   容器内进程包含 `pgx`、`postgres ... -c fsync=on`、`peri-swarm` 和
@@ -125,7 +125,11 @@ docker compose exec peri-swarm-mini sh -lc '
   `GET /v1/agents/sessions` 仍返回同一会话，machine-id 不变；
 - `docker compose stop` 退出码为 0，日志出现 `shutdown signal received` 与
   `pgx: stopping PostgreSQL`；
-- 杀掉 postmaster 后 `pgx` 报 `PostgreSQL stopped unexpectedly`，entrypoint
-  停止整个栈，容器按 `restart: unless-stopped` 重启并恢复 `/healthz`。
+- 杀掉 postmaster 后 `pgx` 在 5 秒内以退出码 1 报
+  `PostgreSQL stopped unexpectedly`，entrypoint 停止整个栈；容器按
+  `restart: unless-stopped` 重启（`RestartCount=1`），8 秒后恢复 `healthy`，
+  `/healthz` 正常；
+- 把卷内 `machine-id` 截断为空文件后重新启动，entrypoint 重新生成合法 id 并
+  正常启动。
 
 hosted 沙箱与遥测不在上述验收范围内。
