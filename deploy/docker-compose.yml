@@ -5,6 +5,9 @@
 # rivet-init：一次性创建 peri-swarm node pool
 # openobserve：单节点 OpenObserve，接收 OTLP 并提供查询 UI/API
 # openobserve-init：一次性创建 OTLP 与查询用的专用 admin 账号
+# llm-gateway：LLM 网关（Respan），只走内网，上游凭据只在这里
+# llm-gateway-config：一次性把 upstreams.json 渲染成 gateway.toml 与 settings.json
+# mock-upstream：自检用的假 OpenAI 上游，只在 tools profile 下运行
 # peri-swarm：网关二进制（HTTP API + 进程内 ACP Host），默认 2 个副本
 # peri-sandbox：独立、单副本的沙箱执行服务（Bun + SRT/bwrap），只走内网
 # nginx：副本组前面的入口，负责 HTTP 负载转发与 SSE 透传
@@ -127,6 +130,54 @@ services:
       - no-new-privileges:true
     restart: "no"
 
+  # LLM 网关（Respan）。peri-swarm 只经 Compose 内网访问它；它不发布宿主端口，
+  # 上游 provider 凭据只存在于本容器，peri-swarm 只持有 client key。
+  llm-gateway:
+    image: ghcr.io/respanai/respan-gateway:${LLM_GATEWAY_TAG:-latest}
+    # 配置由 llm-gateway-config 渲染；--watch 每 2 秒轮询，原子替换即可热重载。
+    command: ["-c", "/etc/llm-gateway/gateway.toml", "--watch"]
+    env_file:
+      # 上游 key 与 client key 都在这里；缺失时不阻塞 compose 解析，
+      # 但 env: 引用无法解析，容器会拒绝启动。
+      - path: ./config/llm-gateway/gateway.env
+        required: false
+    volumes:
+      # 只读挂载 gateway.toml；渲染器写到宿主侧同一目录。
+      - ./config/llm-gateway:/etc/llm-gateway:ro
+    expose:
+      - "8080"
+    # 镜像无 shell/HTTP 客户端，做不了真实探活；故意不写 healthcheck，
+    # 网关不可用时 peri-swarm 侧显式失败，不直连上游。
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # 一次性配置编译：读 upstreams.json 与 gateway.env，原子写出 gateway.toml 和
+  # settings.json。只在显式 --profile tools 下运行，不参与正常启动。
+  llm-gateway-config:
+    profiles: ["tools"]
+    image: python:3.12-slim
+    entrypoint: ["python3", "/tools/render-gateway-config.py"]
+    volumes:
+      # 脚本只读；两个配置目录必须可写，产物直接落在部署目录。
+      - ./tools:/tools:ro
+      - ./config/llm-gateway:/work/llm-gateway
+      - ./config/peri-swarm:/work/peri-swarm
+    restart: "no"
+
+  # 自检上游：固定返回 OpenAI Chat Completions 响应，不需要真实 key。
+  # 只用于 tools profile，正常部署不启动。
+  mock-upstream:
+    profiles: ["tools"]
+    image: python:3.12-slim
+    entrypoint: ["python3", "/tools/mock-upstream.py"]
+    volumes:
+      - ./tools:/tools:ro
+    expose:
+      - "9099"
+    restart: "no"
+
   peri-swarm:
     image: peri-swarm:local
     build:
@@ -204,6 +255,10 @@ services:
       # 环境创建走 Bun 桥，桥不稳定时 openai_hosted 会 503；先等沙箱服务健康。
       peri-sandbox:
         condition: service_healthy
+      # 网关镜像没有 shell/HTTP 客户端，做不了 healthcheck，只能等它启动。
+      # 真正不可达时 peri-swarm 的推理请求显式失败，不回退直连上游。
+      llm-gateway:
+        condition: service_started
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
       interval: 5s

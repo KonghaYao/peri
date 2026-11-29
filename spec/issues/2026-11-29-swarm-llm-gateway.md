@@ -1,0 +1,77 @@
+# Peri Swarm LLM Gateway 目标设计跟踪
+
+状态：目标设计已裁决（2026-11-29）；部署层接入已实施（2026-11-29），注册面未实现。
+
+设计：[peri-swarm-llm-gateway.md](../../docs/design/peri-swarm-llm-gateway.md)
+
+## 已裁决
+
+- 单租户信任域：tenant 只作注册记账，不是鉴权或配额边界。
+- 范围：完整 Compose；`peri-swarm-mini` 保持两容器直连，暂不接入。
+- 模型选择：外部调用方只提交 profile 别名，route 名不对外。
+
+## 本轮实施（部署层，2026-11-29）
+
+已落地：
+
+- `deploy/docker-compose.yml` 新增 `llm-gateway`（Respan，`expose 8080`，不发布宿主端口）、
+  `llm-gateway-config`（`--profile tools` 渲染器）与 `mock-upstream`（`--profile tools`
+  自检上游）；`peri-swarm` 用 `service_started` 依赖网关。
+- 单一事实源 `deploy/config/llm-gateway/upstreams.json`；`deploy/tools/render-gateway-config.py`
+  编译出 `gateway.toml`（网关配置）与 `config/peri-swarm/settings.json`（Compose secret）。
+- `settings.json` 只有一个 provider `llm-gateway`（`baseUrl=http://llm-gateway:8080/v1`，
+  `apiKey`=client key）；profile 的 `model` 等于别名，别名同时是 route 名。
+- 上游凭据与 client key 只在 `deploy/config/llm-gateway/gateway.env`（`0600`，gitignored）；
+  `.env`、`settings.json` 与 PG 都不含上游凭据。
+- 生效与校验：`gateway.toml` 原子替换后由 `--watch` 约 2 秒热重载，非法配置保留旧路由；
+  渲染后可用 `respan-gateway check` 离线校验。
+
+与目标设计的差异（本轮边界，不是设计变更）：
+
+- 注册面 API（`/v1/llm/*`）、`expected_version`/`409`、client key 签发与吊销均未实现；
+  本轮 `upstreams.json` 就是注册存储，按部署文件做版本管理，PG 不是配置权威。
+- provider/model/route 的 `extensions`、非 fallback 策略、租户记账字段未实现。
+- 网关没有 healthcheck：镜像 distroless 且无 shell/HTTP 客户端，只能 `service_started`。
+- 未匹配 model 会被 Respan 透传到默认 provider；「只提交 profile 别名」不依赖网关侧
+  白名单。
+- provider 必须声明 `credentialEnv`：Respan 在缺少 `key` 时会把客户端凭据透传给上游，
+  渲染器因此强制该字段。
+
+## 验证（2026-11-29，隔离 project `peri-gw-e2e`）
+
+- `docker compose config -q` 通过；三个新服务均无 `ports`。
+- 渲染器正例与五个负例（缺 client key、未知 model id、protocol 拼错、activeAlias 不存在、
+  缺 `credentialEnv`）均按预期；负例不写任何文件。
+- `respan-gateway check` 通过渲染产物。
+- 完整栈（postgres / rivet / peri-swarm ×2 / nginx / llm-gateway / mock-upstream）：
+  `POST /v1/agents/sessions` + 一条 `agent.session.input.message` 后，session items 出现
+  `output_text: "mock reply"`；网关日志 `model=sonnet provider=mock client=peri-swarm status=200`。
+- 凭据隔离：peri-swarm 容器环境里没有上游 key 与 client key；`settings.json` 为
+  `10001:10001 0600`，只含 client key。
+- 热生效：删除 `haiku` 后重新渲染，约 4 秒内 `/v1/models` 不再列出该 route，网关
+  `RestartCount=0`。
+- 故障演练：停掉网关后 turn 按 transport 错误重试（`max_attempts=10`，指数退避），
+  没有直连上游；在重试窗口内恢复网关，该 turn 正常完成。
+
+## 未决
+
+- 适配器能力下限（fallback 之外）。
+- `extensions` 的稳定性承诺。
+- 外部入口/TLS 与注册面运维入口归属。
+- 注册面认证与凭据持久载体。
+- 网关观测是否出网。
+- client key 迁移/受控轮换。
+- 同一 profile 下 route target 的容量兼容要求。
+
+## 验收缺口
+
+- `agent.model` 尚未按 profile 别名收紧：未设置 `PERI_SWARM_MODEL` 时接受任意 model
+  字符串；目标允许集合待实现。
+- 功能目录与验收映射尚未登记（候选 `F-SWARM-020..022`，待批准）。
+- 未做真实上游推理（只到 mock 上游）、真实上游回退、吊销与适配器替换演练。
+- 未验证跨上游协议翻译（`anthropic-messages` / `gemini` 只过了 `respan-gateway check`）。
+- 网关无 healthcheck，启动瞬间的就绪性未覆盖。
+
+## 边界
+
+- 不含多租户、mini 接入、沙箱内独立推理。

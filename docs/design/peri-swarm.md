@@ -924,6 +924,9 @@ Bun：
 - 部署级模型来自 `PERI_SWARM_MODEL` 与 `PERI_SWARM_SETTINGS_JSON`（可信 settings
   文档：`config.active_alias` + providers/profiles）。`session/new` 的 `model` 参数
   没有宿主消费点，因此同一 actor 内所有会话共用进程级模型；多模型需要多 actor。
+- 完整 Compose 部署的模型出口是 Compose 内的 `llm-gateway` 服务：settings 只持有网关
+  地址与 client key，上游 provider 凭据只在网关容器。契约与边界见
+  [LLM 网关](peri-swarm-llm-gateway.md)。
 - 本地验收使用确定性 stub 模型；真实供应商与工具选择质量未验收。
 
 ## 7. 恢复边界
