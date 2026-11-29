@@ -1,14 +1,16 @@
 # Peri WASM 生态接入调查
 
-> 状态：非权威生态探索，未批准设计；不代表集成已实现或部署已验收。
+> 状态：历史研究，失效边界为 2026-11-24（Emscripten/WASM 构建链与 `peri-wasm` 已从仓库移除，见 #613）。
+> 本文的 WASM 宿主目标、宿主路径与部署形态不再成立，只保留候选能力的调研结论；文中“现状”“已有路径”
+> 等现时表述均指退役前。非权威生态探索，未批准设计，不代表集成已实现或部署已验收。
 > 官方资料核查日期：2026-10-05。基础设施能力与 Peri 实现分别列出，候选顺序不构成实施承诺。
-> 现状入口：[peri-wasm 代码索引](../code-index/peri-wasm.md)；权威契约：
-> [Session 异步任务](../design/session-async-tasks.md)、[架构边界](../standards/architecture-contracts.md)。
+> 权威契约：[Session 异步任务](../design/session-async-tasks.md)、[架构边界](../standards/architecture-contracts.md)；
+> 退役前的目标设计见[Serverless 执行环境身份](../design/serverless-execution-identity.md)（已标历史）。
 
 ## 范围与已有基础
 
 - 在外部 MCP、Langfuse、Turso 之外，考察协调、认证、实时视图、对象存储、推理网关和任务唤醒；不替换 RCRA、ACP、Session Store 或任务 owner。
-- 本文讨论 `wasm32-unknown-emscripten` 与 JS/TS host，不是原生 WASI 支持。代码索引记录本地 `workerd` probe；Hosted Workers 尚未部署验收，不能称为生产就绪 Workers Peri。
+- 本文讨论 `wasm32-unknown-emscripten` 与 JS/TS host，不是原生 WASI 支持。退役前的代码索引记录过本地 `workerd` probe（该索引随 `peri-wasm` 删除，见 Git 历史）；Hosted Workers 从未部署验收，不能称为生产就绪 Workers Peri。
 - 已有路径是 TS SDK → ACP 原始帧桥 → Rust Agent/模型/Store；工具能力由 MCP 消费。Workers binding 属于 TS host，不能因 binding 可用就推断 Rust 已接入。
 - [SDK 依赖](../../npm-packages/@peri-sdk/package.json)已有 Hono/Yjs；[SessionDocSync](../../npm-packages/@peri-sdk/src/sync/session-doc-sync.ts)已有只读复制。新增候选是认证/传输 adapter，不是引入替代框架。
 - 下列“建议”均为推断；官方文档证明服务能力，不证明 Peri 的协调、授权、R2、模型或 Queues adapter 已实现。

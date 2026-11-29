@@ -1,6 +1,6 @@
 # #446 权威文档盘点与处置
 
-状态：本轮静态审计记录，不是能力运行验收或新增规范。
+状态：本轮静态审计记录，不是能力运行验收或新增规范。本记录是 #446 基线的静态快照；`peri-wasm` 条目已随 #613 删除，下表保留当时的处置结论。
 基线：`cee019f34337e420178be0c2671c98f8c23c4083`（2026-11-18）。
 
 范围：基线跟踪的根 Markdown、全部 docs Markdown、npm 包文档、两层内 crate/MCP README 与构建指引；
@@ -42,7 +42,7 @@
 | [docs/code-index/peri-time.md](../code-index/peri-time.md) | 保留 | 「peri-time 代码索引」仅定位实现入口，不授予新增控制权威。 |
 | [docs/code-index/peri-ts-sdk.md](../code-index/peri-ts-sdk.md) | 保留 | 「Peri TS SDK 代码索引」仅定位实现入口，不授予新增控制权威。 |
 | [docs/code-index/peri-tui.md](../code-index/peri-tui.md) | 保留 | 「peri-tui 代码索引」仅定位实现入口，不授予新增控制权威。 |
-| [docs/code-index/peri-wasm.md](../code-index/peri-wasm.md) | 保留 | 「peri-wasm 代码索引」仅定位实现入口，不授予新增控制权威。 |
+| `docs/code-index/peri-wasm.md`（#613 后已删除） | 保留 | 「peri-wasm 代码索引」仅定位实现入口，不授予新增控制权威。 |
 | [docs/code-index/peri-workflow.md](../code-index/peri-workflow.md) | 保留 | 「peri-workflow 代码索引」仅定位实现入口，不授予新增控制权威。 |
 | [docs/design/README.md](../design/README.md) | 改写 | 补 Session Durability 与专用装配路由，限定旧执行恢复边界。 |
 | [docs/design/acp-mcp-control.md](../design/acp-mcp-control.md) | 保留 | 保留「ACP MCP 运行控制」领域设计；状态与未落地边界不由登记改成已验证。 |
@@ -151,7 +151,7 @@
 | [patches/README.md](../../patches/README.md) | 保留 | 「固定第三方补丁」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [peri-agent/README.md](../../peri-agent/README.md) | 保留 | 「peri-agent」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [peri-tui-components/README.md](../../peri-tui-components/README.md) | 保留 | 「Terminal components」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
-| [peri-wasm/README.md](../../peri-wasm/README.md) | 保留 | 「peri-wasm」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
+| `peri-wasm/README.md`（#613 后已删除） | 保留 | 「peri-wasm」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [side-projects/agent-defect-analyzer/README.md](../../side-projects/agent-defect-analyzer/README.md) | 保留 | 「Agent Defect Analyzer」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [side-projects/daytona/README.md](../../side-projects/daytona/README.md) | 保留 | 「peri-sandbox」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [side-projects/peri-db-viewer/README.md](../../side-projects/peri-db-viewer/README.md) | 保留 | 「Peri DB Viewer」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
