@@ -27,6 +27,30 @@ pub(super) async fn test_pool() -> PgPool {
     pool
 }
 
+/// 当前契约的隔离库：临时 schema、会话 DDL、存储身份与账本一次建好。
+pub(super) async fn store_pool(store_id: &str) -> PgPool {
+    let pool = test_pool().await;
+    for statement in super::session_schema::initialization_plan() {
+        sqlx::query(statement.sql).execute(&pool).await.unwrap();
+    }
+    sqlx::query(super::schema::CREATE_STORE_META_SQL)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(super::ledger::CREATE_OP_LEDGER_SQL)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO peri_store_meta VALUES (0, $1, $2, $3, 'now')")
+        .bind(super::schema::REMOTE_SCHEMA_VERSION)
+        .bind(store_id)
+        .bind(super::schema::STORE_CONTRACT)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool
+}
+
 pub(super) struct PgTestTransport {
     pub(super) pool: PgPool,
     inner: PgTransport,

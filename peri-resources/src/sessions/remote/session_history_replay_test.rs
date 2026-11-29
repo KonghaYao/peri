@@ -18,8 +18,8 @@ use peri_acp_types::workspace::{ProjectId, ResolvedWorkspace, SessionBinding, Wo
 
 use super::generation::{ConnectionFactory, ConnectionGate};
 use super::mutation::{RemoteStore, StoreAccess};
-use super::postgres_fixture::PgTestTransport;
-use super::schema::{self, StoreId};
+use super::postgres_fixture::{store_pool, PgTestTransport};
+use super::schema::StoreId;
 use super::session_data::RemoteSessionData;
 use crate::sessions::data::SessionDataPort;
 
@@ -108,24 +108,7 @@ async fn remote_with_history(history: &[PersistedPayload]) -> RemoteSessionData 
 /// 模拟尚未持久化快照的 legacy 会话。
 async fn remote_fixture(frozen: Option<&str>, history: &[PersistedPayload]) -> RemoteSessionData {
     // 单连接足够：每个测试自己顺序使用这条夹具，不必与全量测试集的并行度抢连接。
-    let pool = crate::sessions::remote::postgres_fixture::test_pool().await;
-    for statement in super::session_schema::initialization_plan() {
-        sqlx::query(statement.sql).execute(&pool).await.unwrap();
-    }
-    sqlx::query(schema::CREATE_STORE_META_SQL)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(super::ledger::CREATE_OP_LEDGER_SQL)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO peri_store_meta VALUES (0, $1, 'history-page-test', $2, 'now')")
-        .bind(schema::REMOTE_SCHEMA_VERSION)
-        .bind(schema::STORE_CONTRACT)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let pool = store_pool("history-page-test").await;
     // legacy 夹具在建会话后要直改列：先留一条连接，传输面仍拿到同一个池。
     let fixture_pool = pool.clone();
     let data = remote_data(&Arc::new(PgTestTransport::for_test(pool)));
