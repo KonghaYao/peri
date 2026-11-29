@@ -3788,6 +3788,7 @@ dependencies = [
  "peri-mcp-core",
  "peri-process",
  "peri-time",
+ "reqwest 0.13.4",
  "rmcp",
  "serde_json",
  "tempfile",
