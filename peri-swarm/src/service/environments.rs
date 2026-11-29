@@ -60,17 +60,43 @@ pub async fn create(
             .unwrap_or_else(peri_time::now_utc_rfc3339),
     };
     if let Err(error) = store.swarm_put_binding(binding).await {
-        // The caller never receives `logical_env_id`, so a failed write must
-        // not leave an unreachable bridge reservation behind. Release it with
-        // `deleteData=true`: nothing has started yet, only the empty partition
-        // exists. A failed release is logged, never substituted for the store
-        // error the caller needs to see.
-        if let Err(cleanup) = client.delete(&logical_env_id, true).await {
-            tracing::warn!(
-                logical_env_id = %logical_env_id,
-                error = %cleanup,
-                "failed to release the bridge reservation after a binding write failure"
-            );
+        // The error can arrive after the upsert committed (statement timeout,
+        // lost acknowledgement). Reconcile before touching the bridge: a
+        // committed binding must keep its reservation, and only a confirmed
+        // missing row allows releasing it.
+        match store.swarm_get_binding(&logical_env_id).await {
+            Ok(Some(_)) => {
+                tracing::warn!(
+                    logical_env_id = %logical_env_id,
+                    error = %error,
+                    "binding write reported an error but the row is durable"
+                );
+                return Ok(OfficialEnvironment::new(
+                    &logical_env_id,
+                    EnvironmentStatus::Pending,
+                    None,
+                ));
+            }
+            Ok(None) => {
+                // The caller never receives `logical_env_id`, so nothing else
+                // could release this reservation later. Nothing has started,
+                // only the empty partition exists, hence `deleteData=true`.
+                if let Err(cleanup) = client.delete(&logical_env_id, true).await {
+                    tracing::warn!(
+                        logical_env_id = %logical_env_id,
+                        error = %cleanup,
+                        "failed to release the bridge reservation after a binding write failure"
+                    );
+                }
+            }
+            Err(reconcile) => {
+                tracing::warn!(
+                    logical_env_id = %logical_env_id,
+                    error = %error,
+                    reconcile_error = %reconcile,
+                    "binding write outcome is unknown; keeping the reservation"
+                );
+            }
         }
         return Err(store_failure("put_binding", error));
     }

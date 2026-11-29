@@ -731,9 +731,10 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
   `201` **直接**返回官方 `EnvironmentInfo`（不是包装对象）：`{id,
   object:"agent.environment",status,type:"openai_hosted",files:[],plugins:[],
   skills:[]}`；`sandboxId`、`workspacePath`、`runId`、`mcpUrl` 等桥内部事实永不
-  进入该投影。状态取自预留响应（lazy 预留为 `pending`）。绑定行写入失败时，
-  网关用 `DELETE /v1/sandboxes/{id}?deleteData=true` 释放刚取得的预留（调用方
-  从未拿到该 id，否则无人能回收）；释放失败只记日志，仍返回原存储错误。
+  进入该投影。状态取自预留响应（lazy 预留为 `pending`）。绑定行写入报错时先核对
+  `swarm_get_binding`：行已存在说明 upsert 已落库，仍按创建成功返回；确认不存在
+  才用 `DELETE /v1/sandboxes/{id}?deleteData=true` 释放刚取得的预留（调用方从未
+  拿到该 id，否则无人能回收）；核对本身失败时保留预留，只记日志并返回原存储错误。
 - **状态映射**：绑定行只是身份，`status` 来自 Bun
   `GET /v1/sandboxes/{logical_env_id}`。本网关固定使用一个映射：
   `reserved`/`starting` → `pending`，`ready` → `ready`，

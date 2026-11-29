@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, Method, Request, StatusCode, Uri};
@@ -26,9 +27,14 @@ use uuid::Uuid;
 
 use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
 use peri_swarm::config::{SwarmConfig, API_KEY_ENV, WORKSPACE_ROOT_ENV};
+use peri_swarm::domain::{ItemOrder, SessionsWindow, TurnsWindow};
 use peri_swarm::http::{build_router, AppState};
 use peri_swarm::sandbox::{BunSandboxClient, SandboxClientConfig};
-use peri_swarm::store::{MemorySwarmStore, SwarmStore};
+use peri_swarm::store::{
+    InputPut, MemorySwarmStore, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage,
+    SwarmItemRow, SwarmSessionPatch, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
+    SwarmTurnUsageRow,
+};
 
 const TOKEN: &str = "test-deployment-key";
 const OUTER_TOKEN: &str = "outer-bun-token";
@@ -64,6 +70,7 @@ struct BunStub {
     missing: Mutex<HashSet<String>>,
     reserves: Mutex<Vec<ReserveCall>>,
     observes: Mutex<Vec<ObserveCall>>,
+    deletes: Mutex<Vec<String>>,
     mcp: Mutex<Vec<String>>,
     root: PathBuf,
 }
@@ -183,6 +190,19 @@ async fn observe(State(stub): State<Arc<BunStub>>, headers: HeaderMap, uri: Uri)
         .into_response()
 }
 
+async fn delete(State(stub): State<Arc<BunStub>>, uri: Uri) -> Response {
+    stub.deletes.lock().push(
+        uri.path_and_query()
+            .map_or_else(String::new, |value| value.as_str().to_owned()),
+    );
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        json!({"logicalEnvId": "", "closed": true, "deletedData": true}).to_string(),
+    )
+        .into_response()
+}
+
 async fn mcp(State(stub): State<Arc<BunStub>>, body: Bytes) -> Response {
     let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let method = message["method"].as_str().unwrap_or_default().to_owned();
@@ -248,7 +268,7 @@ async fn start_bun_stub(root: PathBuf) -> (String, Arc<BunStub>) {
     });
     let router = Router::new()
         .route("/v1/sandboxes", post(reserve))
-        .route("/v1/sandboxes/{logicalEnvId}", get(observe))
+        .route("/v1/sandboxes/{logicalEnvId}", get(observe).delete(delete))
         .route("/sandboxes/{logicalEnvId}/mcp", post(mcp))
         .with_state(Arc::clone(&stub));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -296,13 +316,21 @@ fn clear_telemetry_env() {
 
 struct Harness {
     router: Router,
-    store: Arc<MemorySwarmStore>,
+    store: Arc<dyn SwarmStore>,
     workspace: tempfile::TempDir,
     _store_dir: tempfile::TempDir,
 }
 
 impl Harness {
     fn new(bun: Option<&str>) -> Self {
+        Self::build(bun, Arc::new(MemorySwarmStore::new()))
+    }
+
+    fn with_store(bun: Option<&str>, store: Arc<dyn SwarmStore>) -> Self {
+        Self::build(bun, store)
+    }
+
+    fn build(bun: Option<&str>, store: Arc<dyn SwarmStore>) -> Self {
         clear_telemetry_env();
         let workspace = tempfile::tempdir().expect("workspace");
         let store_dir = tempfile::tempdir().expect("store dir");
@@ -315,7 +343,6 @@ impl Harness {
         ]);
         let config =
             Arc::new(SwarmConfig::from_env_map(|name| env.get(name).cloned()).expect("config"));
-        let store = Arc::new(MemorySwarmStore::new());
         let sandbox = bun.map(|base_url| {
             BunSandboxClient::new(SandboxClientConfig {
                 base_url: Url::parse(base_url).expect("Bun URL"),
@@ -389,6 +416,223 @@ impl Harness {
         body["cwd"] = json!(self.workspace.path().to_string_lossy());
         self.request(Method::POST, "/v1/agents/sessions", Some(body))
             .await
+    }
+}
+
+/// A store whose binding upsert reports an error either after committing
+/// (`store_then_fail`) or without storing anything.
+///
+/// `create` must reconcile those two cases with `swarm_get_binding`: the first
+/// keeps the reservation and succeeds, the second releases it and returns 503.
+struct BindingFaultStore {
+    inner: MemorySwarmStore,
+    store_then_fail: bool,
+}
+
+#[async_trait]
+impl SwarmStore for BindingFaultStore {
+    async fn swarm_upsert_session(&self, row: SwarmSessionRow) -> Result<(), StoreError> {
+        self.inner.swarm_upsert_session(row).await
+    }
+
+    async fn swarm_create_hosted_session(
+        &self,
+        row: SwarmSessionRow,
+        binding: SwarmBindingRow,
+        require_existing: bool,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .swarm_create_hosted_session(row, binding, require_existing)
+            .await
+    }
+
+    async fn swarm_get_session(
+        &self,
+        logical_id: &str,
+    ) -> Result<Option<SwarmSessionRow>, StoreError> {
+        self.inner.swarm_get_session(logical_id).await
+    }
+
+    async fn swarm_update_session(&self, update: SwarmSessionUpdate) -> Result<(), StoreError> {
+        self.inner.swarm_update_session(update).await
+    }
+
+    async fn swarm_patch_session(&self, patch: SwarmSessionPatch) -> Result<(), StoreError> {
+        self.inner.swarm_patch_session(patch).await
+    }
+
+    async fn swarm_list_sessions(
+        &self,
+        window: &SessionsWindow,
+    ) -> Result<Vec<SwarmSessionRow>, StoreError> {
+        self.inner.swarm_list_sessions(window).await
+    }
+
+    async fn swarm_delete_session(&self, logical_id: &str) -> Result<(), StoreError> {
+        self.inner.swarm_delete_session(logical_id).await
+    }
+
+    async fn swarm_append_item(&self, row: SwarmItemRow) -> Result<(), StoreError> {
+        self.inner.swarm_append_item(row).await
+    }
+
+    async fn swarm_append_items(
+        &self,
+        rows: &[SwarmItemRow],
+        progress: Option<SwarmSessionUpdate>,
+    ) -> Result<(), StoreError> {
+        self.inner.swarm_append_items(rows, progress).await
+    }
+
+    async fn swarm_items_after(
+        &self,
+        logical_id: &str,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<SwarmItemRow>, StoreError> {
+        self.inner.swarm_items_after(logical_id, after, limit).await
+    }
+
+    async fn swarm_items_before(
+        &self,
+        logical_id: &str,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<SwarmItemRow>, StoreError> {
+        self.inner
+            .swarm_items_before(logical_id, before, limit)
+            .await
+    }
+
+    async fn swarm_item_page(
+        &self,
+        logical_id: &str,
+        order: ItemOrder,
+        after: Option<u64>,
+        limit: u32,
+    ) -> Result<SwarmItemPage, StoreError> {
+        self.inner
+            .swarm_item_page(logical_id, order, after, limit)
+            .await
+    }
+
+    async fn swarm_last_seq(&self, logical_id: &str) -> Result<u64, StoreError> {
+        self.inner.swarm_last_seq(logical_id).await
+    }
+
+    async fn swarm_get_item(
+        &self,
+        logical_id: &str,
+        item_id: &str,
+    ) -> Result<Option<SwarmItemRow>, StoreError> {
+        self.inner.swarm_get_item(logical_id, item_id).await
+    }
+
+    async fn swarm_put_input(&self, row: SwarmInputRow) -> Result<InputPut, StoreError> {
+        self.inner.swarm_put_input(row).await
+    }
+
+    async fn swarm_get_input(
+        &self,
+        logical_id: &str,
+        input_id: &str,
+    ) -> Result<Option<SwarmInputRow>, StoreError> {
+        self.inner.swarm_get_input(logical_id, input_id).await
+    }
+
+    async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError> {
+        if self.store_then_fail {
+            self.inner.swarm_put_binding(row).await?;
+        }
+        Err(StoreError::Unavailable(
+            "binding write outcome lost".to_owned(),
+        ))
+    }
+
+    async fn swarm_get_binding(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<Option<SwarmBindingRow>, StoreError> {
+        self.inner.swarm_get_binding(logical_env_id).await
+    }
+
+    async fn swarm_list_bindings(
+        &self,
+        after: Option<&str>,
+        order: ItemOrder,
+        limit: u32,
+    ) -> Result<Vec<SwarmBindingRow>, StoreError> {
+        self.inner.swarm_list_bindings(after, order, limit).await
+    }
+
+    async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {
+        self.inner.swarm_upsert_turn(row).await
+    }
+
+    async fn swarm_record_turn_usage(
+        &self,
+        logical_id: &str,
+        turn_id: &str,
+        created_at: i64,
+        started_at: Option<i64>,
+        usage: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .swarm_record_turn_usage(logical_id, turn_id, created_at, started_at, usage)
+            .await
+    }
+
+    async fn swarm_get_turn(
+        &self,
+        logical_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<SwarmTurnRow>, StoreError> {
+        self.inner.swarm_get_turn(logical_id, turn_id).await
+    }
+
+    async fn swarm_turn_page(
+        &self,
+        logical_id: &str,
+        window: &TurnsWindow,
+    ) -> Result<Vec<SwarmTurnRow>, StoreError> {
+        self.inner.swarm_turn_page(logical_id, window).await
+    }
+
+    async fn swarm_session_usage_turns(
+        &self,
+        logical_id: &str,
+        limit: u32,
+    ) -> Result<Vec<SwarmTurnUsageRow>, StoreError> {
+        self.inner
+            .swarm_session_usage_turns(logical_id, limit)
+            .await
+    }
+
+    async fn swarm_turn_usage_window(
+        &self,
+        start_at: i64,
+        end_at: i64,
+        limit: u32,
+    ) -> Result<Vec<SwarmTurnUsageRow>, StoreError> {
+        self.inner
+            .swarm_turn_usage_window(start_at, end_at, limit)
+            .await
+    }
+
+    async fn swarm_close_open_turns(
+        &self,
+        logical_id: &str,
+        status: peri_swarm::domain::TurnStatus,
+        completed_at: i64,
+        error: Option<Value>,
+    ) -> Result<u64, StoreError> {
+        self.inner
+            .swarm_close_open_turns(logical_id, status, completed_at, error)
+            .await
+    }
+
+    async fn swarm_has_open_turn(&self, logical_id: &str) -> Result<bool, StoreError> {
+        self.inner.swarm_has_open_turn(logical_id).await
     }
 }
 
@@ -479,6 +723,71 @@ async fn create_environment_returns_the_official_shape_and_persists_the_identity
             .into_owned()
     );
     assert!(!binding.last_used_at.is_empty());
+}
+
+#[tokio::test]
+async fn a_committed_binding_survives_a_lost_write_acknowledgement() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let store = Arc::new(BindingFaultStore {
+        inner: MemorySwarmStore::new(),
+        store_then_fail: true,
+    });
+    let harness = Harness::with_store(Some(&bun_url), store.clone());
+
+    let (status, value) = harness
+        .create_environment(json!({ "environment": { "type": "openai_hosted" } }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let env_id = value["id"].as_str().expect("environment id");
+    assert!(
+        store
+            .inner
+            .swarm_get_binding(env_id)
+            .await
+            .expect("get binding")
+            .is_some(),
+        "the row committed before the error"
+    );
+    assert!(
+        stub.deletes.lock().is_empty(),
+        "a committed binding must keep its reservation"
+    );
+}
+
+#[tokio::test]
+async fn a_binding_that_never_committed_releases_the_reservation() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let store = Arc::new(BindingFaultStore {
+        inner: MemorySwarmStore::new(),
+        store_then_fail: false,
+    });
+    let harness = Harness::with_store(Some(&bun_url), store.clone());
+
+    let (status, value) = harness
+        .create_environment(json!({ "environment": { "type": "openai_hosted" } }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{value}");
+    assert_eq!(value["error"]["code"], json!("upstream_unavailable"));
+
+    let deletes = stub.deletes.lock().clone();
+    assert_eq!(deletes.len(), 1, "{deletes:?}");
+    assert!(
+        deletes[0].starts_with("/v1/sandboxes/env_"),
+        "{}",
+        deletes[0]
+    );
+    assert!(deletes[0].ends_with("?deleteData=true"), "{}", deletes[0]);
+    assert!(
+        store
+            .inner
+            .swarm_list_bindings(None, ItemOrder::Asc, 10)
+            .await
+            .expect("list bindings")
+            .is_empty(),
+        "nothing was stored"
+    );
 }
 
 #[tokio::test]
