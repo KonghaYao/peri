@@ -122,14 +122,53 @@ A1–A8 的操作步骤；第二轮判定仍对应 sha256 `75fb16…`，修订�
 - 再次启动返回 `409 conflict`，消息列出 `pids: 6`——6 是 Bun 服务自身的 pid；
 - 原因是失败路径没有释放 `<sandboxRoot>/.lock`，而锁的 `ownerPid` 记录的是服务进程，
   只要服务还活着，这把锁永远不会被判定为 stale；
-- 当前恢复方式是 `DELETE`（可带 `deleteData`）后重新预留，已写入用户文档的失败说明。
+- 当时的恢复方式是 `DELETE`（可带 `deleteData`）后重新预留；用户文档的失败说明已随修复更新。
 
-该缺陷尚未修复，属于失败路径的健壮性问题，不影响正常路径与 dogfood 判定。
+该缺陷属于失败路径的健壮性问题，不影响正常路径与 dogfood 判定。修复与复验见
+「启动失败锁修复复验」。
+
+## 启动失败锁修复复验（2026-11-29）
+
+修复位置：`npm-packages/peri-sandbox/src/runtime/linux-process-group-provider.ts`。
+
+- 进程组存活性只统计非 `Z`/`X` 成员：未回收的退出 leader 不再让 `stop` 等待或拒绝。
+- leader 已退出（zombie 或已被回收）时，只要组内仍有成员就继续按该组停止。非空进程组
+  的组 id 在最后一个成员离开前不会被复用，因此该组仍属于本实例。
+- 仍存活的 leader 继续用 pid + start time + SRT argv 确认归属；只有确认失败（pid 复用
+  或已不是该 SRT）才返回 `stop_incomplete`。
+
+复验场景与修复前相同：去掉 `seccomp=unconfined`，保留 `systempaths=unconfined` 与
+`no-new-privileges`，全新卷，最终镜像 `peri-sandbox:local` = `55a9706935c5`
+（修复过程中还验证过 `ab96e6b753e1`，结论一致）。
+
+| 步骤 | 修复前 | 修复后 |
+| --- | --- | --- |
+| 首次 `tools/call` | `500 stop_incomplete`，`.lock` 留在沙箱根 | `502 start_failed`，`.lock` 不存在 |
+| 再次 `POST /v1/sandboxes`（不带 `lazy`，立即拉起） | `409 conflict (pids: 6)` | `502 start_failed`（bwrap 仍不可用），`.lock` 不存在 |
+| 再次 `POST /v1/sandboxes`（`lazy:true`） | 未测；锁仍在，下一次启动会冲突 | `200`，`state=reserved`，同一 `sandboxId` |
+| 再次 `tools/call` | — | `502 start_failed`，`.lock` 不存在 |
+
+正常路径回归（三项 `security-opt` 齐全）：
+
+- Bash `200`、`uid 10001`、workspace 写入文件；
+- `docker restart` 后 `state=stopped`、`mcpUrl=null`、文件保留；
+- 再 `POST`（`lazy:true`）+ Bash `200` 读到同一文件；
+- `DELETE` `200`（`closed:true, deletedData:false`），锁释放，再 `POST` `200`。
+
+测试：`bun test ./tests/linux-process-group-provider.test.ts ./tests/provider-selection.test.ts
+./tests/swarm/bind.test.ts` → 15 pass / 0 fail（新增两个 `/proc` fixture 用例）；
+`bun run test`（tsc + `node --test`）→ 89 pass / 0 fail；`bun run typecheck` 通过；
+`biome format` 无改动。
+
+残余边界：本轮只验证 Linux 容器路径。若 `detached` 未生效、子进程没有进入独立进程组，
+`stop` 会因找不到该组而直接返回（锁释放，但子进程可能残留）；该环境异常未复现。macOS
+provider 的同类判断未改动。
 
 ## 未验证
 
 - 空闲回收的 30 分钟默认值未实际等待；已验证 2 秒阈值下的回收、持久化与唤醒语义。
-- 启动失败后的自动恢复/重试尚未实现（见上节），只能 `DELETE` 重建。
+- 启动失败后的自动重试尚未实现；失败路径会释放锁，可直接重新 `POST` 预留（见
+  「启动失败锁修复复验」）。
 - amd64 / 其他容器运行时；镜像未发布 registry。
 - 多副本并发创建同一 `logicalEnvId`：客户端 API 不接收调用方自定义 id，该竞争在当前
   契约下不可达；已验证并发创建 6 个不同环境全部成功。

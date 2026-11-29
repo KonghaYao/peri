@@ -163,9 +163,10 @@ curl -sS http://127.0.0.1:8081/v1/sandboxes/env_demo \
 `state` 取值：`reserved`、`starting`、`ready`、`stopping`、`stopped`、`failed`。
 不存在的环境返回 `404 sandbox_not_found`。
 
-启动失败会把环境置为 `failed`。当前版本不会自动重试，且在清除该环境前再次启动会返回
-`409 conflict`；请先 `DELETE`（`deleteData=true` 会同时清数据）再重新预留。失败根因
-目前只出现在服务日志里（`docker logs <容器名>`），API 只返回一条通用失败信息。
+启动失败会把环境置为 `failed`。清理能确认时 API 返回 `502 start_failed`，并释放该沙箱的
+workspace 锁，因此可以直接用同一 `logicalEnvId` 再 `POST` 一次重新预留并重试，不需要先
+`DELETE`；清理无法确认时返回 `500 stop_incomplete` 并保留锁（说明失败进程可能仍在运行）。
+服务不会自动重试。失败根因仍只出现在服务日志里（`docker logs <容器名>`）。
 
 ### 关闭并清理
 

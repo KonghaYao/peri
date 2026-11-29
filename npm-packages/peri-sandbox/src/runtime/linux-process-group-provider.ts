@@ -41,32 +41,86 @@ function executableOnPath(name: string): string | null {
   return null;
 }
 
-/** Field 5 (pgrp) and field 22 (start time) of `/proc/<pid>/stat`. */
-function processStat(pid: number): { pgrp: number; started: string } | null {
+const DEFAULT_PROC_ROOT = '/proc';
+
+/** Field 3 (state), 5 (pgrp) and 22 (start time) of `/proc/<pid>/stat`. */
+function processStat(
+  pid: number,
+  procRoot = DEFAULT_PROC_ROOT,
+): { state: string; pgrp: number; started: string } | null {
   try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const stat = readFileSync(`${procRoot}/${pid}/stat`, 'utf8');
     const close = stat.lastIndexOf(')');
     if (close < 0) return null;
     const fields = stat.slice(close + 2).split(' ');
+    const state = fields[0];
     const pgrp = Number(fields[2]);
     const started = fields[19];
-    if (!Number.isSafeInteger(pgrp) || pgrp < 1 || started === undefined) return null;
-    return { pgrp, started };
+    if (!state || !Number.isSafeInteger(pgrp) || pgrp < 1 || started === undefined) return null;
+    return { state, pgrp, started };
   } catch {
     return null;
   }
 }
 
-/** A live process with its raw argv; used to confirm the owned group leader. */
-function processInfo(pid: number): { started: string; argv: string[] } | null {
-  const stat = processStat(pid);
-  if (stat === null) return null;
+/** `Z` (zombie) and `X` (dead) are not running, so they do not keep a group alive. */
+function liveState(state: string): boolean {
+  return state !== 'Z' && state !== 'X';
+}
+
+/**
+ * True when the group still has a running member. A leader that exited but has
+ * not been reaped yet is a zombie: it must not make `stop` wait or refuse,
+ * otherwise a failed start keeps the sandbox lock forever.
+ */
+export function liveProcessGroupMember(procRoot: string, pid: number): boolean {
+  let entries: string[];
   try {
-    const argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
-    return { started: stat.started, argv };
+    entries = readdirSync(procRoot);
+  } catch (error) {
+    throw new SandboxError('stop_incomplete', 'cannot inspect Linux process groups', { cause: error });
+  }
+  return entries.some((entry) => {
+    if (!/^\d+$/.test(entry)) return false;
+    const stat = processStat(Number(entry), procRoot);
+    return stat !== null && stat.pgrp === pid && liveState(stat.state);
+  });
+}
+
+/** A live process with its raw argv; used to confirm the owned group leader. */
+function processArgv(pid: number, procRoot = DEFAULT_PROC_ROOT): string[] | null {
+  try {
+    return readFileSync(`${procRoot}/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
   } catch {
     return null;
   }
+}
+
+/**
+ * Decide whether a process-group id still belongs to the SRT leader we spawned.
+ *
+ * `owned`: the live leader still runs SRT with our policy file. `exited`: the
+ * leader is gone or a zombie; a non-empty group keeps its id allocated, and a
+ * zombie still matches the captured start time, so the group remains ours.
+ * `foreign`: the pid was reused or now runs something else; its group must not
+ * be signalled.
+ */
+export function groupLeaderOwnership(
+  pid: number,
+  started: string,
+  expected: { cli: string; policyPath: string },
+  procRoot = DEFAULT_PROC_ROOT,
+): 'owned' | 'exited' | 'foreign' {
+  // Read argv before the stat fields: a leader that exits in between is then
+  // still classified from its real argv, and the start time decides whether the
+  // pid still belongs to our child.
+  const argv = processArgv(pid, procRoot);
+  const stat = processStat(pid, procRoot);
+  if (stat === null) return 'exited';
+  if (!started || stat.started !== started) return 'foreign';
+  if (!liveState(stat.state)) return 'exited';
+  if (argv === null) return 'foreign';
+  return argv.includes(expected.cli) && argv.includes(expected.policyPath) ? 'owned' : 'foreign';
 }
 
 export function linuxProcessGroupSpawnOptions(options: ProviderStartOptions) {
@@ -151,28 +205,19 @@ export class LinuxProcessGroupProvider implements Provider {
   }
 
   private groupAlive(pid: number): boolean {
-    let entries: string[];
-    try {
-      entries = readdirSync('/proc');
-    } catch (error) {
-      throw new SandboxError('stop_incomplete', 'cannot inspect Linux process groups', { cause: error });
-    }
-    return entries.some((entry) => /^\d+$/.test(entry) && processStat(Number(entry))?.pgrp === pid);
+    return liveProcessGroupMember(DEFAULT_PROC_ROOT, pid);
   }
 
   private started(pid: number): string {
-    return processInfo(pid)?.started ?? '';
+    return processStat(pid)?.started ?? '';
   }
 
   private confirmLeader(pid: number, started: string, options: ProviderStartOptions): void {
-    const info = processInfo(pid);
-    if (
-      !started ||
-      info === null ||
-      info.started !== started ||
-      !info.argv.includes(srtRuntime().cli) ||
-      !info.argv.includes(options.policyPath)
-    )
+    const ownership = groupLeaderOwnership(pid, started, {
+      cli: srtRuntime().cli,
+      policyPath: options.policyPath,
+    });
+    if (ownership === 'foreign')
       throw new SandboxError('stop_incomplete', `cannot confirm owned Linux process group: ${pid}`);
   }
 
