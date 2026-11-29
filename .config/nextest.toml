@@ -81,8 +81,10 @@ test-group = 'process-isolation'
 # CI 专用 profile：继承 [profile.default] 的 default-filter、overrides 与 test-groups，
 # 只追加挂起防护。单个测试超过 period=60s 标记 slow，再跑满 terminate-after=2 个
 # period（约 120s）后被终止，随后留 grace-period=10s 收集输出并关闭进程树
-# （Windows 不支持 grace，按 120s 计）。整轮 50m 封顶，job 的 timeout-minutes: 60
-# 仍是最后兜底。retries=0 避免重试掩盖 flake；fail-fast=false 让一次挂起不遮挡其余
+# （Windows 不支持 grace，按 120s 计）。global-timeout=50m 是单次 nextest 运行的上限：
+# CI 每个 job 依次启动五次 nextest，各自独立计时；Linux 的 PostgreSQL 契约步骤用
+# cargo test，不受此上限约束。job 的 timeout-minutes: 60 覆盖整个 job，才是最后兜底。
+# retries=0 避免重试掩盖 flake；fail-fast=false 让一次挂起不遮挡其余
 # 用例的失败，评审能看到完整失败面。
 [profile.ci]
 slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }
