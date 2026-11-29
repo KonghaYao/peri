@@ -71,12 +71,14 @@ export PERI_SWARM_BUN_TOKEN="$(cat peri-sandbox.token)"
 - `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK=1`：显式承认非 loopback 绑定。绑定
   `0.0.0.0` 或容器网络地址时缺一不可。
 
-`--security-opt` 的三项在 OrbStack/Docker 上是实测必需，不是可选项：
+`--security-opt` 的前两项在 OrbStack/Docker 上实测必需，不是可选项：
 
 - `seccomp=unconfined`：bwrap 需要 `unshare(CLONE_NEWUSER)`，默认 seccomp 会拒绝；
 - `systempaths=unconfined`：SRT 在 PID 命名空间里挂载新的 `/proc`，Docker 默认的
-  masked paths 会让这次 mount 返回 EPERM（`bwrap: Can't mount proc on /proc`）；
-- `no-new-privileges:true`：仍然生效，保留。
+  masked paths 会让这次 mount 返回 EPERM（`bwrap: Can't mount proc on /proc`）。
+
+`no-new-privileges:true` 是额外加固：A/B 实测去掉后 Bash 仍可运行，但保留它没有额外
+使用成本。
 
 这不是 `--privileged`，也不需要 `SYS_ADMIN`。不要为了省事换成 privileged。
 
@@ -160,6 +162,10 @@ curl -sS http://127.0.0.1:8081/v1/sandboxes/env_demo \
 
 `state` 取值：`reserved`、`starting`、`ready`、`stopping`、`stopped`、`failed`。
 不存在的环境返回 `404 sandbox_not_found`。
+
+启动失败会把环境置为 `failed`。当前版本不会自动重试，且在清除该环境前再次启动会返回
+`409 conflict`；请先 `DELETE`（`deleteData=true` 会同时清数据）再重新预留。失败根因
+目前只出现在服务日志里（`docker logs <容器名>`），API 只返回一条通用失败信息。
 
 ### 关闭并清理
 

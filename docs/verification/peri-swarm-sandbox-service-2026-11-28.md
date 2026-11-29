@@ -96,17 +96,45 @@ tarball 与 `deploy/peri-sandbox-image.md` 副本从零操作。
 
 第二轮提出的 4 条观察中，3 条属于核对方法或验收约束（固定资源名、`security-opt` 的
 inspect 表示、命名卷无宿主路径），1 条是环境局限（本机已有同 ID 镜像，首次导入未独立
-证明）；均不构成用户路径缺陷，未改发布物。
+证明）；均不构成用户路径缺陷，未因此改发布物。
+
+第二轮之后，又按提交后验证的证据修订了 `deploy/peri-sandbox-image.md` 的两处表述：
+`no-new-privileges` 不是必需项（A/B 实测），以及启动失败后的恢复方式。这两处不属于
+A1–A8 的操作步骤；第二轮判定仍对应 sha256 `75fb16…`，修订后为 `2f08ed85…`。
+
+## 提交后继续验证（2026-11-28）
+
+| 项目 | 方法 | 结果 |
+| --- | --- | --- |
+| idle 回收 | 临时容器 `PERI_SWARM_IDLE_MS=2000`（扫描周期 500ms） | `ready` → `reserved`；日志 `swarm_sandbox_reclaimed` + `swarm_idle_sweep`；workspace 文件保留；再次调用以新 `runId` 拉起 |
+| `seccomp=unconfined` 必需性 | 去掉该项、保留其余两项 | Bash `500 stop_incomplete`；日志 `bwrap: No permissions to create a new namespace` |
+| `systempaths=unconfined` 必需性 | 去掉该项、保留其余两项 | Bash 失败；日志 `bwrap: Can't mount proc on /proc: Operation not permitted` |
+| `no-new-privileges` 必需性 | 去掉该项、保留其余两项 | Bash `200`，`exit_code=0`；该项是额外加固，不是必需 |
+| 官方 OpenAI SDK | `openai` 3.60.0 的 HTTP 层（SDK 无 environments typed resource） | create `201` 72.4ms；get 3.0ms；list 9.9ms；不支持字段 `422`；files `501`；测试环境已桥删除 + 状态库行删除，GET 404 |
+| 镜像首次导入 | `docker rmi` 后从 tarball `docker load`，再 compose 恢复 | 1.99s 导入，镜像 ID 仍为 `d1e1…`；healthz 正常；网关 list 200 |
+| 多副本并发创建 | 经 nginx 并发 6 次 `POST /v1/agents/environments` | 6×`201`、6 个不同 id；清理后状态库无残留、沙箱根只剩 `bindings.json` |
+
+**新发现：启动失败会留下不可重试的锁。** 用缺少 `seccomp=unconfined` 的容器触发启动
+失败时：
+
+- API 返回 `500 stop_incomplete`（"Sandbox startup failed and cleanup was not
+  confirmed."），环境进入 `failed`，真实根因只在容器日志里；
+- 再次启动返回 `409 conflict`，消息列出 `pids: 6`——6 是 Bun 服务自身的 pid；
+- 原因是失败路径没有释放 `<sandboxRoot>/.lock`，而锁的 `ownerPid` 记录的是服务进程，
+  只要服务还活着，这把锁永远不会被判定为 stale；
+- 当前恢复方式是 `DELETE`（可带 `deleteData`）后重新预留，已写入用户文档的失败说明。
+
+该缺陷尚未修复，属于失败路径的健壮性问题，不影响正常路径与 dogfood 判定。
 
 ## 未验证
 
-- 真实官方 OpenAI SDK 调用 `environments`（仅 curl 与 SDD 记录的形状）。
-- idle 回收（`PERI_SWARM_IDLE_MS`）在真实容器中的时间行为。
+- 空闲回收的 30 分钟默认值未实际等待；已验证 2 秒阈值下的回收、持久化与唤醒语义。
+- 启动失败后的自动恢复/重试尚未实现（见上节），只能 `DELETE` 重建。
 - amd64 / 其他容器运行时；镜像未发布 registry。
-- 多副本并发创建同一 `logicalEnvId` 的竞争。
-- TLS 终止与公开暴露：dogfood 两轮已验证 `-p 127.0.0.1:8081:8081` 的宿主 loopback
-  访问，未验证任何公开入口。
-- 空白 Docker daemon 上的首次导入：本机已有同 ID 镜像，`docker load` 幂等，无法区分。
-- 三项 `--security-opt` 各自是否严格必需：只验证三项齐备时 Bash 可用，未做 A/B。
+- 多副本并发创建同一 `logicalEnvId`：客户端 API 不接收调用方自定义 id，该竞争在当前
+  契约下不可达；已验证并发创建 6 个不同环境全部成功。
+- TLS 终止与公开暴露：已验证宿主 loopback 发布，未验证任何公开入口。
+- 内层 token 只在 Bun 进程内存：只验证了外层 Bearer 不在工具进程环境里。
+- `mcpUrl` 的 `Host` 矩阵只测了 `127.0.0.1:8081` 与 `peri-sandbox:8081` 两个值。
 
 未验证项不构成验收。
