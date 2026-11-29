@@ -1,8 +1,8 @@
 # SDK WASM Agent 容量基准（1 GiB 宿主 RSS）
 
-> 状态：现行基准规程。本文规定如何复测 `npm-packages/@peri-sdk` 在 Bun + WASM 后端下，1 GiB 宿主 RSS 内可同时存活的空转 Agent 数；历史数字见第 6 节，不代表其他主机、Bun 版本或真实对话负载的容量承诺。本文不记录单次执行的通过标记；每轮原始 JSON 放在仓库外，只有方法和汇总基线进入本文。
+> 状态：历史基准规程（2026-11-24 起 Emscripten/WASM 构建链与 `peri-wasm` 已移除，本文的构建与复测步骤不再可执行）。本文记录退役前如何复测 `npm-packages/@peri-sdk` 在 Bun + WASM 后端下，1 GiB 宿主 RSS 内可同时存活的空转 Agent 数；历史数字见第 6 节，不代表其他主机、Bun 版本或真实对话负载的容量承诺。本文不记录单次执行的通过标记；每轮原始 JSON 放在仓库外，只有方法和汇总基线进入本文。
 >
-> 入口：[SDK 构建与示例](../../../npm-packages/@peri-sdk/README.md)、WASM 产物缓存 [`artifact-cache.ts`](../../../npm-packages/@peri-sdk/src/wasm/artifact-cache.ts)、共享实例注入 [`loader.ts`](../../../npm-packages/@peri-sdk/src/wasm/loader.ts)。测试证据规则以[测试规范](../../standards/testing.md)为准；本文不复制测试规范。
+> 退役前入口：[SDK 构建与示例](../../../npm-packages/@peri-sdk/README.md)、WASM 产物缓存 `artifact-cache.ts`、共享实例注入 `loader.ts`（后两者已随 #613 删除）。测试证据规则以[测试规范](../../standards/testing.md)为准；本文不复制测试规范。
 >
 > 触发方式：本基准是**手动触发的容量复测规程**，**不纳入 CI，不作为 PR 门禁**。仅在用户或维护者明确要求复核容量时运行；常规开发、提交和代码评审不需要执行它。
 

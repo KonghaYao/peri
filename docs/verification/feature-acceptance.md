@@ -19,12 +19,6 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
   ./scripts/cargo-rmcp-patched.sh test --locked -p peri-resources --lib -- --ignored sessions::remote::
 ```
 
-在 PostgreSQL 19 上，SDK 已分别通过 TCP 和 Neon 兼容 HTTP 验证。两个独立 Bun 进程运行完整 WASM ACP，
-前一进程通过 `session/new` 创建会话，后一进程通过 `session/load` 恢复了相同 ID。
-完整 WASM ACP 的会话与生命周期 smoke 均通过，覆盖两个连接独立取消、正常关闭及重启后的回复回放。
-打包 SDK 的 WASM 集成测试通过 2 项、24 个断言。
-空投递队列的 WASM 修正也经过原生 `peri-agent --lib` 验证，1,603 项通过、5 项忽略。
-
 | ID | 实现状态 | 契约 | 证据或缺口 | 验证状态 |
 | --- | --- | --- | --- | --- |
 | F-CORE-001 | 源码存在 | [契约](../design/architecture.md) | [源码](../../peri-agent/src/agent/stages/react_loop.rs)；[相关测试](../../peri-agent/src/agent/stages/loop_lifecycle_test.rs)；缺口：RCRA 循环：已有相关测试入口；精确断言覆盖和外置场景需对账 | 未复验 |
@@ -512,3 +506,13 @@ dashboard 分别为 240/290/333 passed、各 1 ignored，fmt/clippy 通过。以
 账号可写；`openobserve-init` 不轮换密码、默认保留策略未配置；两副本
 `service.instance.id` 未在真实 Compose 下核对；OTel 5 秒 shutdown 上限不完全可靠。
 以上缺口不构成验收。
+
+### 历史验收：WASM ACP（已退役）
+
+以下结果产生于 `peri-wasm` 与 Emscripten/WASM 构建链移除前（2026-11-24），只作历史证据；当前仓库不含该构建链，不能据此声称现行为仍通过。原验收基线由 Git 历史保留。
+
+在 PostgreSQL 19 上，SDK 已分别通过 TCP 和 Neon 兼容 HTTP 验证。两个独立 Bun 进程运行完整 WASM ACP，
+前一进程通过 `session/new` 创建会话，后一进程通过 `session/load` 恢复了相同 ID。
+完整 WASM ACP 的会话与生命周期 smoke 均通过，覆盖两个连接独立取消、正常关闭及重启后的回复回放。
+打包 SDK 的 WASM 集成测试通过 2 项、24 个断言。
+空投递队列的 WASM 修正也经过原生 `peri-agent --lib` 验证，1,603 项通过、5 项忽略。
