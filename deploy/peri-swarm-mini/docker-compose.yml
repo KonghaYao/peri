@@ -1,11 +1,14 @@
-# peri-swarm-mini：单容器单机部署。
+# peri-swarm-mini：单机部署（两个容器）。
 #
-# 一个容器同时承载：
+# peri-swarm-mini 容器同时承载：
 #   * peri-swarm 网关（本地拉起 Rivet engine，PostgreSQL 作为会话库 + 状态库）
 #   * pgx 提供的嵌入式 PostgreSQL 17（安装包内嵌在二进制里）
 #
-# 只发布 8080；5432（PostgreSQL）和 6420（Rivet）只监听容器内 loopback，
-# 不对外暴露。hosted 沙箱不在 mini 范围内，见 README 的限制说明。
+# peri-sandbox 容器承载 hosted（openai_hosted）会话的沙箱执行服务：
+# Bun + Peri + SRT/bwrap，通过 Compose 内网 + 内部 Bearer 访问。
+#
+# 只发布 8080；5432（PostgreSQL）、6420（Rivet）和 8081（沙箱）只监听容器内
+# 网络，不对外暴露。
 name: peri-swarm-mini
 
 services:
@@ -20,6 +23,10 @@ services:
       # 容器内必须绑 0.0.0.0 才能被宿主机端口映射访问；Bearer 仍是唯一鉴权。
       PERI_SWARM_BIND: 0.0.0.0:8080
       PERI_SWARM_BIND_ALLOW_NON_LOOPBACK: "1"
+      # hosted 会话的沙箱服务地址；Compose 内网 + 内部 Bearer。
+      PERI_SWARM_BUN_BASE_URL: http://peri-sandbox:8081
+      PERI_SWARM_BUN_ALLOW_NON_LOOPBACK: "1"
+      PERI_SWARM_BUN_TOKEN: ${PERI_SANDBOX_TOKEN:?set PERI_SANDBOX_TOKEN in .env}
     ports:
       # 只发布到宿主机 loopback；TLS 和对外入口交给更外层。
       - "${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}:${PERI_SWARM_PORT:-8080}:8080"
@@ -32,6 +39,10 @@ services:
       - swarm_settings
     security_opt:
       - no-new-privileges:true
+    depends_on:
+      # 环境创建走 Bun 桥；桥未就绪时 hosted 会话会 503。
+      peri-sandbox:
+        condition: service_healthy
     healthcheck:
       # 只有网关就绪后才算健康；PostgreSQL 由 entrypoint 先行等待。
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
@@ -43,6 +54,48 @@ services:
     stop_grace_period: 100s
     restart: unless-stopped
 
+  # 独立沙箱执行服务：一个容器托管多个沙箱，每个逻辑环境独占
+  # <sandboxesRoot>/<sandboxId>/{workspace,home}。不复用网关的卷。
+  peri-sandbox:
+    image: peri-sandbox:mini
+    build:
+      context: ../..
+      dockerfile: deploy/images/Dockerfile
+      target: peri-sandbox
+    environment:
+      # 容器内必须绑 0.0.0.0，否则 Compose 网络里的网关连不上。
+      PERI_SWARM_BUN_BIND: 0.0.0.0:8081
+      # 非 loopback 绑定的两个条件：显式 opt-in + 非空 token。
+      PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK: "1"
+      # 与网关的 PERI_SWARM_BUN_TOKEN 相同；这是 MCP 代理的 outer Bearer。
+      PERI_SWARM_BUN_TOKEN: ${PERI_SANDBOX_TOKEN:?set PERI_SANDBOX_TOKEN in .env}
+      # 普通用户下的 Linux process-group provider；不依赖 systemd/cgroup。
+      PERI_SANDBOX_PROVIDER: process-group
+      # 沙箱根在持久卷里；单字母 `s` 是 SRT 的 AF_UNIX 路径长度要求。
+      PERI_SWARM_SANDBOXES_ROOT: /var/lib/peri-sandbox/s
+      # 30 分钟没有代理请求就回收沙箱进程；工作区与绑定保留（0 关闭回收）。
+      PERI_SWARM_IDLE_MS: ${PERI_SANDBOX_IDLE_MS:-1800000}
+    volumes:
+      # HOME、bindings.json 和 <sandboxesRoot>/<sandboxId>/{workspace,home}。
+      - peri-sandbox-data:/var/lib/peri-sandbox
+    expose:
+      # 只给 Compose 内网；故意不写 ports，8081 不发布到宿主。
+      - "8081"
+    security_opt:
+      # bwrap 需要 unshare(CLONE_NEWUSER)；SRT 还要在 PID 命名空间里挂载
+      # /proc，Docker 默认掩码会拒绝。两项只放宽沙箱容器，网关不受影响。
+      - seccomp=unconfined
+      - systempaths=unconfined
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
 secrets:
   swarm_settings:
     # 默认指向 config/settings.json（已被 .gitignore 与 .dockerignore 忽略）。
@@ -50,3 +103,4 @@ secrets:
 
 volumes:
   peri-swarm-mini-data:
+  peri-sandbox-data:
