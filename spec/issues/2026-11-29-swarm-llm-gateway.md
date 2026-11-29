@@ -53,6 +53,21 @@
 - 故障演练：停掉网关后 turn 按 transport 错误重试（`max_attempts=10`，指数退避），
   没有直连上游；在重试窗口内恢复网关，该 turn 正常完成。
 
+## 真实上游验证与 usage 修复（2026-11-29）
+
+- 官方 DeepSeek（`deepseek-flash`）与 `inferences.moelove.info`
+  （`group/deepseek-v4-1-flash-1017`）经网关直连均返回 200；两者在客户端请求
+  `stream_options.include_usage` 时都返回 usage 尾帧，未请求时都不返回。
+- 完整会话（重建镜像后）：`sonnet` → 官方 DeepSeek，usage
+  `input=5244 output=3 total=13567`；`opus` → moe，usage
+  `input=13562 output=67 total=13629`；两者回答均为 `pong`。
+- 修复前会话 usage 全为 0。根因：`peri-model/src/openai_compatible/request.rs`
+  只在模型名含 `qwen` 时请求 `include_usage`；Respan 按 OpenAI 流式契约隐藏客户端
+  未请求的 usage（其源码 `openai/mod.rs` 的 `prepare_call` 明确注释）。
+- 修复：所有 OpenAI 兼容流式请求统一发送
+  `stream_options: {"include_usage": true}`，并补非 qwen 回归测试；
+  `cargo test -p peri-model` 274 passed。
+
 ## 未决
 
 - 适配器能力下限（fallback 之外）。
@@ -68,7 +83,8 @@
 - `agent.model` 尚未按 profile 别名收紧：未设置 `PERI_SWARM_MODEL` 时接受任意 model
   字符串；目标允许集合待实现。
 - 功能目录与验收映射尚未登记（候选 `F-SWARM-020..022`，待批准）。
-- 未做真实上游推理（只到 mock 上游）、真实上游回退、吊销与适配器替换演练。
+- 真实上游回退、吊销与适配器替换演练未做；真实上游推理已覆盖官方 DeepSeek 与一个
+  OpenAI 兼容第三方上游（经网关、真实会话）。
 - 未验证跨上游协议翻译（`anthropic-messages` / `gemini` 只过了 `respan-gateway check`）。
 - 网关无 healthcheck，启动瞬间的就绪性未覆盖。
 - 网关错误未归一：route 的所有 target 都失败时实测返回 `502`，响应体是
