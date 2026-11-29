@@ -450,6 +450,31 @@ async fn test_glob_confined_allows_symlink_prefix_inside_workspace() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn test_glob_confined_symlink_prefix_from_subdirectory_stays_inside_workspace() {
+    use std::os::unix::fs;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("real")).unwrap();
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("real/inner.rs"), "").unwrap();
+    // 搜索根是工作区子目录，前缀 symlink 指向工作区内另一个目录：
+    // 边界必须是 canonical 工作区根，而不是 search_root。
+    fs::symlink("../real", dir.path().join("sub/link")).unwrap();
+    let tool = GlobFilesTool::with_policy(dir.path().to_str().unwrap(), true);
+    let result = tool
+        .invoke(
+            serde_json::json!({"pattern": "link/*.rs", "path": "sub"}),
+            peri_agent::tools::ToolContext::new(&[], "."),
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.contains("link/inner.rs"),
+        "工作区内跨子目录的 symlink 前缀不应被判越界: {result}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn test_glob_unconfined_traverses_symlink_prefix_outside() {
     use std::os::unix::fs;
     let dir = tempfile::tempdir().unwrap();

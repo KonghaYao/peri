@@ -161,14 +161,18 @@ pub(super) fn narrow_root(base: &Path, plan: &WalkPlan) -> Option<(PathBuf, usiz
 
 /// confined 模式下校验收窄后的实际遍历根仍在工作区内。
 ///
-/// `narrow_root` 把 pattern 的静态前缀段直接拼到 canonical base 上，前缀段可能
-/// 是指向工作区外的 symlink；`WalkDir` 即使 `follow_links(false)` 也会跟随**根
-/// 路径本身**的 symlink，因此收窄后必须重新校验包含性。
+/// `narrow_root` 把 pattern 的静态前缀段直接拼到 canonical `base`（搜索根）上，
+/// 前缀段可能是指向工作区外的 symlink；`WalkDir` 即使 `follow_links(false)` 也会
+/// 跟随**根路径本身**的 symlink，因此收窄后必须重新校验包含性。
 ///
-/// - 解析到边界外：返回 `WorkspacePathError::Outside`（与路径解析同一约束文案），
+/// `boundary` 是 canonical **工作区根**而不是搜索根：搜索根可能只是工作区的子目录，
+/// 而 symlink 前缀可以解析到工作区内的其它目录（如 `sub/link -> ../real`），以搜索
+/// 根为边界会把这种合法收窄误判为越界。
+///
+/// - 解析到工作区外：返回 `WorkspacePathError::Outside`（与路径解析同一约束文案），
 ///   不静默返回空结果。
-/// - `NotFound`：前缀目录不存在（或规划与遍历之间被删除），回退从 canonical base
-///   全量遍历；`walkdir` 不跟随内部 symlink，遍历仍在边界内，结果与旧行为一致。
+/// - `NotFound`：前缀目录不存在（或规划与遍历之间被删除），回退从 `base` 全量遍历；
+///   `walkdir` 不跟随内部 symlink，遍历仍在边界内，结果与旧行为一致。
 /// - 其它 canonicalize 错误：无法证明遍历根在边界内，不比越界更宽松，返回
 ///   `Unresolved`（同属工作区约束错误）。
 ///
@@ -272,8 +276,8 @@ pub(super) fn collect_files(
 
 /// 排序 + 组装输出（同步，与 collect_files 一起在 spawn_blocking 中运行）。
 ///
-/// `boundary` 为 confined 模式下的 canonical 搜索根：收窄遍历根后重新校验包含性，
-/// 越界时返回工作区约束错误。非 confined 传 `None`，行为与旧实现一致。
+/// `boundary` 为 confined 模式下的 canonical 工作区根：收窄遍历根后重新校验
+/// 包含性，越界时返回工作区约束错误。非 confined 传 `None`，行为与旧实现一致。
 pub(super) fn run_glob(
     base: &Path,
     patterns: &[glob::Pattern],
@@ -459,11 +463,18 @@ impl BaseTool for GlobFilesTool {
         // 扫描是同步阻塞链（遍历 + 排序 + 落盘），必须移入 blocking pool，不能占用
         // async runtime worker。超时后置位 cancelled，线程在下一个检查点协作退出
         // （spawn_blocking 无法强制 kill，协作停止是真实保护）。
+        // confined 模式的边界是 canonical 工作区根，而不是 `search_root`：`path`
+        // 可能把搜索限定在工作区子目录，symlink 前缀仍可合法指向工作区内其它目录。
+        // 越界仍必须返回工作区约束错误，而不是静默空结果。
+        let boundary = if self.confined {
+            Some(super::super::resolve_path_with_policy(
+                &self.cwd, ".", true,
+            )?)
+        } else {
+            None
+        };
         let scan = tokio::task::spawn_blocking({
             let cancelled = Arc::clone(&cancelled);
-            // confined 模式下 search_root 已是 canonical 根：收窄后的遍历根若经
-            // symlink 解析到边界外，必须返回工作区约束错误而不是静默空结果。
-            let boundary = self.confined.then(|| search_root.clone());
             move || {
                 run_glob(
                     &search_root,

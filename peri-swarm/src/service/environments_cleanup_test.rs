@@ -98,7 +98,7 @@ async fn test_create_environment_cleans_up_a_reservation_after_a_binding_write_f
 }
 
 #[tokio::test]
-async fn test_create_session_closes_sandbox_when_the_hosted_row_was_not_persisted() {
+async fn test_create_session_keeps_sandbox_when_absence_cannot_prove_the_commit_rolled_back() {
     let (client, calls) = start_bridge().await;
     let store = Arc::new(MemorySwarmStore::new());
     store.fail_next_binding_write();
@@ -113,25 +113,16 @@ async fn test_create_session_closes_sandbox_when_the_hosted_row_was_not_persiste
     let id = LogicalId::parse("agent-reservation-cleanup").unwrap();
 
     let error = service
-        .create_session(CreateSessionCommand {
-            logical_id: id.clone(),
-            cwd: workspace.path().to_owned(),
-            model: None,
-            instructions: None,
-            mcp_tools: Vec::new(),
-            metadata: UpdateField::Keep,
-            prompt_cache_options: UpdateField::Keep,
-            initial_input: None,
-            environment: EnvironmentKind::OpenAiHosted,
-            environment_id: None,
-            root_session_id: None,
-            defer_initial_turn: false,
-        })
+        .create_session(hosted_create_command(&id, workspace.path().to_owned()))
         .await
         .unwrap_err();
 
     assert_store_error(error, "upsert_session");
-    assert_reservation_cleanup(&store, &calls, false).await;
+    // 复核读走另一条连接、不等进行中的 COMMIT：Ok(None) 不能证明回滚。
+    assert!(
+        calls.deletes.lock().is_empty(),
+        "无法证明 COMMIT 回滚时不得关闭沙箱"
+    );
     assert!(store
         .swarm_get_session(id.as_str())
         .await
@@ -218,15 +209,19 @@ async fn test_create_session_keeps_sandbox_when_the_hosted_commit_landed_despite
         .unwrap_err();
 
     assert_store_error(error, "upsert_session");
-    assert!(
+    let environment_id = calls.reservations.lock()[0].clone();
+    assert_eq!(
         store
             .swarm_get_session(id.as_str())
             .await
             .unwrap()
-            .is_some(),
-        "已提交的 Creating 行必须保留"
+            .unwrap()
+            .environment
+            .id
+            .as_deref(),
+        Some(environment_id.as_str()),
+        "已提交的 Creating 行必须引用本次预留的环境"
     );
-    let environment_id = calls.reservations.lock()[0].clone();
     assert!(
         store
             .swarm_get_binding(&environment_id)
@@ -265,6 +260,73 @@ async fn test_create_session_keeps_sandbox_when_the_recheck_read_fails() {
     assert!(
         store.swarm_get_session(id.as_str()).await.is_err(),
         "复核读故障是本用例的前提"
+    );
+}
+
+#[tokio::test]
+async fn test_create_session_releases_the_reservation_when_the_visible_row_belongs_to_another_environment(
+) {
+    let (client, calls) = start_bridge().await;
+    let store = Arc::new(MemorySwarmStore::new());
+    let id = LogicalId::parse("agent-foreign-row").unwrap();
+    // 同一 logicalId 的赢家行引用另一个环境：本次预留没有持久化。
+    store.fail_next_binding_write_with_foreign_commit(
+        hosted_row(id.as_str(), "env_winner"),
+        hosted_binding("env_winner", id.as_str()),
+    );
+    let service = hosted_service(&store, client);
+    let workspace = tempfile::tempdir().unwrap();
+
+    let error = service
+        .create_session(hosted_create_command(&id, workspace.path().to_owned()))
+        .await
+        .unwrap_err();
+
+    assert_store_error(error, "upsert_session");
+    let environment_id = calls.reservations.lock()[0].clone();
+    assert_eq!(
+        calls.deletes.lock().as_slice(),
+        &[format!("/v1/sandboxes/{environment_id}")
+            .parse::<Uri>()
+            .unwrap()],
+        "行引用其它环境时本次预留必须释放"
+    );
+    assert_eq!(
+        store
+            .swarm_get_session(id.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .environment
+            .id
+            .as_deref(),
+        Some("env_winner")
+    );
+}
+
+#[tokio::test]
+async fn test_create_session_releases_the_reservation_after_a_deterministic_conflict() {
+    let (client, calls) = start_bridge().await;
+    let store = Arc::new(MemorySwarmStore::new());
+    store.fail_next_binding_write_with_conflict();
+    let service = hosted_service(&store, client);
+    let workspace = tempfile::tempdir().unwrap();
+    let id = LogicalId::parse("agent-conflict-reservation").unwrap();
+
+    let error = service
+        .create_session(hosted_create_command(&id, workspace.path().to_owned()))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Conflict);
+    assert_eq!(error.code(), ErrorCode::IdentityConflict);
+    let environment_id = calls.reservations.lock()[0].clone();
+    assert_eq!(
+        calls.deletes.lock().as_slice(),
+        &[format!("/v1/sandboxes/{environment_id}")
+            .parse::<Uri>()
+            .unwrap()],
+        "确定性回滚必须释放本次预留"
     );
 }
 

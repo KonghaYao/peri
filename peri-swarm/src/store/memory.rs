@@ -31,6 +31,14 @@ pub struct MemorySwarmStore {
     /// error, modelling a COMMIT whose result was lost.
     #[cfg(test)]
     binding_write_after_commit: std::sync::atomic::AtomicBool,
+    /// Test-only: the next hosted create fails with a deterministic conflict
+    /// before writing anything.
+    #[cfg(test)]
+    binding_write_conflict: std::sync::atomic::AtomicBool,
+    /// Test-only: the next hosted create persists this foreign row + binding
+    /// (the identity race winner) and reports an error.
+    #[cfg(test)]
+    foreign_commit: Mutex<Option<(SwarmSessionRow, SwarmBindingRow)>>,
     /// Test-only: `Some(n)` lets the next `n` session reads succeed and then
     /// fails every read until the test ends.
     #[cfg(test)]
@@ -93,6 +101,28 @@ impl MemorySwarmStore {
     pub(crate) fn fail_next_binding_write_after_commit(&self) {
         self.binding_write_after_commit
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: make the next hosted create fail with a deterministic
+    /// conflict before any row is written.
+    #[cfg(test)]
+    pub(crate) fn fail_next_binding_write_with_conflict(&self) {
+        self.binding_write_conflict
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: make the next hosted create persist this other session's row
+    /// and binding, then fail — the identity race winner's state.
+    #[cfg(test)]
+    pub(crate) fn fail_next_binding_write_with_foreign_commit(
+        &self,
+        row: SwarmSessionRow,
+        binding: SwarmBindingRow,
+    ) {
+        *self
+            .foreign_commit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((row, binding));
     }
 
     /// Test-only: let the next `skips` session reads succeed, then fail every
@@ -180,6 +210,31 @@ impl SwarmStore for MemorySwarmStore {
     ) -> Result<(), StoreError> {
         #[cfg(test)]
         self.check_binding_write()?;
+        #[cfg(test)]
+        if self
+            .binding_write_conflict
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Conflict(
+                "injected concurrent identity conflict".to_owned(),
+            ));
+        }
+        #[cfg(test)]
+        if let Some((row, binding)) = self
+            .foreign_commit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let mut state = self.lock();
+            state.sessions.insert(row.logical_id.clone(), row);
+            state
+                .bindings
+                .insert(binding.logical_env_id.clone(), binding);
+            return Err(StoreError::Unavailable(
+                "injected foreign commit failure".to_owned(),
+            ));
+        }
         let mut state = self.lock();
         if state.sessions.contains_key(&row.logical_id)
             || state

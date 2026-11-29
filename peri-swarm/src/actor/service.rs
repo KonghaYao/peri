@@ -1818,32 +1818,55 @@ impl SwarmService for AcpSwarmService {
         if let Err(error) = persisted {
             if command.environment_id.is_none() {
                 if let (Some(client), Some(workspace)) = (&self.config.sandbox, &workspace) {
-                    // The hosted create is a transaction whose COMMIT result can
-                    // be unknown (connection drop, timeout, lost response): the
-                    // row and its binding may already be durable. Closing the
-                    // sandbox here would leave the persisted `Creating` row
-                    // pointing at a stopped sandbox. Re-read the row first and
-                    // only stop the sandbox once its absence is confirmed; an
-                    // unreadable result keeps the sandbox rather than risk
-                    // breaking a session that may exist.
-                    match self.store.swarm_get_session(command.logical_id.as_str()).await {
-                        Ok(Some(_)) => tracing::warn!(
-                            logical_id = command.logical_id.as_str(),
-                            "hosted session create reported failure but the row is persisted; keeping the sandbox for the retry"
-                        ),
-                        Ok(None) => {
-                            client
-                                .close_best_effort(
-                                    &workspace.logical_env_id,
-                                    "create_session_cleanup",
-                                )
-                                .await;
+                    // Cleanup policy for a reservation whose persistence failed:
+                    //
+                    // - `Conflict` is a deterministic rollback (another create won
+                    //   the same logical id): this transaction did not commit and
+                    //   the winner only references its own environment.
+                    // - Every other error leaves the COMMIT result unknown. The
+                    //   recheck runs on another connection and does not wait for
+                    //   an in-flight COMMIT, so `Ok(None)` cannot prove a rollback
+                    //   either; a row landing later would point at a stopped
+                    //   sandbox. Release the reservation only when the visible row
+                    //   belongs to another environment; keep it when the row
+                    //   references this reservation or the outcome is unknown.
+                    if matches!(error, crate::store::StoreError::Conflict(_)) {
+                        client
+                            .close_best_effort(&workspace.logical_env_id, "create_session_cleanup")
+                            .await;
+                    } else {
+                        match self.store.swarm_get_session(command.logical_id.as_str()).await {
+                            Ok(Some(row))
+                                if row.environment.id.as_deref()
+                                    == Some(workspace.logical_env_id.as_str()) =>
+                            {
+                                tracing::warn!(
+                                    logical_id = command.logical_id.as_str(),
+                                    "hosted session create reported failure but its own row is persisted; keeping the sandbox for the retry"
+                                );
+                            }
+                            Ok(Some(_)) => {
+                                tracing::warn!(
+                                    logical_id = command.logical_id.as_str(),
+                                    "hosted session create lost the identity race to another environment; releasing this reservation"
+                                );
+                                client
+                                    .close_best_effort(
+                                        &workspace.logical_env_id,
+                                        "create_session_cleanup",
+                                    )
+                                    .await;
+                            }
+                            Ok(None) => tracing::warn!(
+                                logical_id = command.logical_id.as_str(),
+                                "hosted session create failed and its COMMIT result is unknown; sandbox kept"
+                            ),
+                            Err(recheck) => tracing::warn!(
+                                logical_id = command.logical_id.as_str(),
+                                error = %recheck,
+                                "could not verify whether the hosted session create persisted; sandbox not stopped"
+                            ),
                         }
-                        Err(recheck) => tracing::warn!(
-                            logical_id = command.logical_id.as_str(),
-                            error = %recheck,
-                            "could not verify whether the hosted session create persisted; sandbox not stopped"
-                        ),
                     }
                 }
             }
