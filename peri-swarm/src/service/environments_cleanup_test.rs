@@ -53,15 +53,26 @@ async fn start_bridge() -> (BunSandboxClient, Arc<BridgeCalls>) {
     (client, calls)
 }
 
-async fn assert_reservation_cleanup(store: &MemorySwarmStore, calls: &BridgeCalls) {
+async fn assert_reservation_cleanup(
+    store: &MemorySwarmStore,
+    calls: &BridgeCalls,
+    delete_data: bool,
+) {
     let id = {
         let reservations = calls.reservations.lock();
         assert_eq!(reservations.len(), 1);
         reservations[0].clone()
     };
+    // Environment creation compensates by deleting the empty partition;
+    // session creation only stops and keeps the workspace.
+    let path = if delete_data {
+        format!("/v1/sandboxes/{id}?deleteData=true")
+    } else {
+        format!("/v1/sandboxes/{id}")
+    };
     assert_eq!(
         calls.deletes.lock().as_slice(),
-        &[format!("/v1/sandboxes/{id}").parse::<Uri>().unwrap()]
+        &[path.parse::<Uri>().unwrap()]
     );
     assert!(store.swarm_get_binding(&id).await.unwrap().is_none());
 }
@@ -81,7 +92,7 @@ async fn test_create_environment_cleans_up_a_reservation_after_a_binding_write_f
     let error = super::create(&store, Some(&client)).await.unwrap_err();
 
     assert_store_error(error, "put_binding");
-    assert_reservation_cleanup(&store, &calls).await;
+    assert_reservation_cleanup(&store, &calls, true).await;
 }
 
 #[tokio::test]
@@ -118,7 +129,7 @@ async fn test_create_session_cleans_up_a_reservation_after_the_first_write_fails
         .unwrap_err();
 
     assert_store_error(error, "upsert_session");
-    assert_reservation_cleanup(&store, &calls).await;
+    assert_reservation_cleanup(&store, &calls, false).await;
     assert!(store
         .swarm_get_session(id.as_str())
         .await

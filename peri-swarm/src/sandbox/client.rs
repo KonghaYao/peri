@@ -341,7 +341,7 @@ impl BunSandboxClient {
             "{}/v1/sandboxes/{logical_env_id}?deleteData={delete_data}",
             self.config.base_url.as_str().trim_end_matches('/')
         );
-        self.send(self.http.delete(url)).await?;
+        self.send(self.http.delete(url), true).await?;
         Ok(())
     }
 

@@ -226,7 +226,6 @@ async fn delete_or_close(
     stub.set_state(&env_id, "stopped", None);
     StatusCode::NO_CONTENT.into_response()
 }
-}
 
 async fn mcp(State(stub): State<Arc<BunStub>>, body: Bytes) -> Response {
     let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -582,6 +581,19 @@ impl SwarmStore for BindingFaultStore {
         logical_env_id: &str,
     ) -> Result<Option<SwarmBindingRow>, StoreError> {
         self.inner.swarm_get_binding(logical_env_id).await
+    }
+
+    async fn swarm_environment_in_use(&self, logical_env_id: &str) -> Result<bool, StoreError> {
+        self.inner.swarm_environment_in_use(logical_env_id).await
+    }
+
+    async fn swarm_delete_binding_if_unreferenced(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .swarm_delete_binding_if_unreferenced(logical_env_id)
+            .await
     }
 
     async fn swarm_list_bindings(
