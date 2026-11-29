@@ -71,6 +71,12 @@
 - 未做真实上游推理（只到 mock 上游）、真实上游回退、吊销与适配器替换演练。
 - 未验证跨上游协议翻译（`anthropic-messages` / `gemini` 只过了 `respan-gateway check`）。
 - 网关无 healthcheck，启动瞬间的就绪性未覆盖。
+- 网关错误未归一：route 的所有 target 都失败时实测返回 `502`，响应体是
+  `{"error":{"message":"provider 'dead' at 127.0.0.1:1 could not be reached: Connection refused (os error 111)","type":"upstream","param":null,"code":"upstream"}}`；
+  没有 `upstream_failed` 归一码，也没有 correlation id，并把 provider 名、内部地址与
+  原始 cause 返回给调用方。影响面：当前唯一调用方是 Compose 内网的 peri-swarm，且网关
+  不发布宿主端口，所以不构成对外可读错误契约；但设计 §6、§14 的归一/相关性 id 目标
+  未实现，实现前不能按「外部只见归一错误」验收。
 
 ## 边界
 

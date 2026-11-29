@@ -9,6 +9,9 @@ gateway.toml，settings.json 只在 peri-swarm 启动时读取。
 只用 Python 3.12 标准库；容器内以 `python3 /tools/render-gateway-config.py` 运行。
 凭据只按 env 名引用，不写进 gateway.toml；`--print` 输出的 settings.json 会把
 apiKey 脱敏，只有写入文件时才是真实值，日志与终端里不会出现凭据。
+
+example 里的 `REPLACE-WITH` / `replace-with` 哨兵会被拒绝并报出 JSON 路径，避免
+占位模型名被渲染进网关配置、直到第一次真实请求才失败。
 """
 
 from __future__ import annotations
@@ -34,6 +37,8 @@ PROTOCOL_FORMATS = {
 
 ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+# example 里的哨兵；只拒绝这两个固定串，不限制合法的上游模型名。
+PLACEHOLDER_MARKERS = ("REPLACE-WITH", "replace-with")
 
 CLIENT_KEY_ENV = "LLM_GATEWAY_CLIENT_KEY"
 GATEWAY_PROVIDER_ID = "llm-gateway"
@@ -85,6 +90,13 @@ def is_http_url(value: object) -> bool:
         return False
     parsed = urlparse(value)
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def placeholder_marker(value: object) -> str | None:
+    """返回命中的占位哨兵；非字符串或没有哨兵时返回 None。"""
+    if not isinstance(value, str):
+        return None
+    return next((marker for marker in PLACEHOLDER_MARKERS if marker in value), None)
 
 
 def load_upstreams(path: str) -> dict:
@@ -140,6 +152,13 @@ def validate(doc: dict, env: dict[str, str]) -> None:
                 f"{where}.endpoint 必须是 http(s) URL（当前: {provider.get('endpoint')!r}）"
             )
 
+        for field in ("id", "endpoint"):
+            marker = placeholder_marker(provider.get(field))
+            if marker is not None:
+                errors.append(
+                    f"{where}.{field} 仍是占位值（包含 {marker}）；请替换成真实值"
+                )
+
         credential_env = provider.get("credentialEnv")
         if not isinstance(credential_env, str) or not ENV_RE.fullmatch(credential_env):
             errors.append(
@@ -177,6 +196,13 @@ def validate(doc: dict, env: dict[str, str]) -> None:
 
         if not is_nonempty_str(model.get("upstreamModel")):
             errors.append(f"{where}.upstreamModel 必填")
+
+        for field in ("id", "upstreamModel"):
+            marker = placeholder_marker(model.get(field))
+            if marker is not None:
+                errors.append(
+                    f"{where}.{field} 仍是占位值（包含 {marker}）；请替换成真实值"
+                )
 
     profiles = doc.get("profiles")
     profile_names: set[str] = set()

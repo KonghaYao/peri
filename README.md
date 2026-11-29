@@ -130,6 +130,9 @@ peri -p "Summarize this project" # Run a non-interactive task and exit
 peri update                     # Update a script-managed installation
 ```
 
+To self-host the swarm backend, see [Docker Compose single-host deployment](deploy/README.md):
+peri-swarm replicas behind nginx with PostgreSQL, OpenObserve, a sandbox service, and an LLM gateway.
+
 Without an explicit permission mode, the default is Bypass. Headless `-p` does not show approval prompts. Permission modes are not OS sandboxing; use an isolated workspace when running untrusted projects.
 
 <details>

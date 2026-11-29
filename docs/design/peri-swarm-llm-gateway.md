@@ -6,7 +6,8 @@
 > 暂不接入；外部调用方只提交 profile 别名。
 >
 > 范围：peri-swarm 部署架构中的 LLM 网关抽象、注册面、内部地址与信任边界。
-> 本文只描述逻辑拓扑与契约边界，不记录实施进度、批次或验收结论。
+> 本文只描述逻辑拓扑与契约边界，不记录实施批次或验收结论；契约条目标为
+> 「目标（未实现）」时附当前适配器的观测形状，用来区分目标与现状，不代表目标调整。
 >
 > 事实源：契约面由本文定义，不依赖任何网关厂商。Respan Gateway 只作为首个适配器，
 > 其专有配置只出现在第 16 节；peri-swarm 的 provider/profile 形状以代码与
@@ -205,8 +206,11 @@ sequenceDiagram
 | `extensions` | 厂商特有能力 | 不保证 |
 
 - 未知 `extensions` 必须被忽略或显式拒绝，不能静默改变语义。
-- 响应不返回网关实现名、版本或上游原始错误文本。
-- 错误码归一：`invalid_credential` / `unreachable_upstream` / `validation_failed` / `conflict` / `not_found` / `rate_limited` / `upstream_failed`。
+- 目标（未实现）：响应不返回网关实现名、版本或上游原始错误文本。当前 Respan 适配器
+  在 502 里直接返回 provider 名、内部地址和原始 cause，观测形状见第 14 节。
+- 目标（未实现）：错误码归一为 `invalid_credential` / `unreachable_upstream` /
+  `validation_failed` / `conflict` / `not_found` / `rate_limited` / `upstream_failed`，
+  并附 correlation id。当前适配器只透传自己的 `type`/`code`，没有 correlation id。
 - 写 route/provider 必须带 `expected_version`；冲突返回 `409 conflict`，不允许后写覆盖先写。
 
 ### 6.1 凭据与配置落盘
@@ -407,13 +411,25 @@ tenant 只作注册记账，不产生按租户的鉴权、配额或故障隔离�
 ```mermaid
 flowchart LR
     F1["网关不可达"] --> D1["peri-swarm 显式失败<br/>不直连上游"]
-    F2["route 全部 target 失败"] --> D2["错误归一<br/>upstream_failed / rate_limited"]
+    F2["route 全部 target 失败"] --> D2["目标：错误归一<br/>upstream_failed / rate_limited<br/>当前：502 + 原始 cause"]
     F3["注册面不可用"] --> D3["旧配置继续服务"]
     F4["activate 失败"] --> D4["保留上一版本<br/>告警"]
     F5["client key 吊销"] --> D5["401<br/>invalid_credential"]
 ```
 
-所有路径都 fail closed；部署里没有“绕过网关照常调用”的旁路。外部响应只给归一错误码与 correlation id，原始 cause 保留在网关日志；这是 ARC-SECRET-001 对多方可读外部契约的显式例外。
+所有路径都 fail closed；部署里没有“绕过网关照常调用”的旁路。
+
+目标是外部响应只给归一错误码与 correlation id，原始 cause 保留在网关日志（ARC-SECRET-001
+对多方可读外部契约的显式例外）；**当前 Respan 适配器未实现这一层**。实测 route 的所有
+target 都失败时，网关返回 `502`，响应体是 OpenAI 错误形状，直接暴露 provider 名、内部
+地址和原始 cause，也没有 correlation id：
+
+```json
+{"error":{"message":"provider 'dead' at 127.0.0.1:1 could not be reached: Connection refused (os error 111)","type":"upstream","param":null,"code":"upstream"}}
+```
+
+当前唯一调用方是 Compose 内网的 peri-swarm，网关不发布宿主端口，错误文本不会越过网关
+成为对外契约；但在实现归一与 correlation id 之前，不能按外部可读契约验收。
 
 ## 15. 适配器替换路径
 
