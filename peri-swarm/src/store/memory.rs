@@ -9,7 +9,7 @@ use crate::domain::{EnvironmentKind, ItemOrder, SessionsWindow, TurnStatus, Turn
 use super::{
     grouped_item_page, InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage,
     SwarmItemRow, SwarmSessionPatch, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
-    SwarmTurnUsageRow,
+    SwarmTurnUsageRow, MAX_BINDING_PAGE,
 };
 
 /// In-memory fake for the S3 ports. Semantics mirror the future remote store:
@@ -493,6 +493,32 @@ impl SwarmStore for MemorySwarmStore {
         logical_env_id: &str,
     ) -> Result<Option<SwarmBindingRow>, StoreError> {
         Ok(self.lock().bindings.get(logical_env_id).cloned())
+    }
+
+    async fn swarm_list_bindings(
+        &self,
+        after: Option<&str>,
+        order: ItemOrder,
+        limit: u32,
+    ) -> Result<Vec<SwarmBindingRow>, StoreError> {
+        let limit = limit.clamp(1, MAX_BINDING_PAGE) as usize;
+        let state = self.lock();
+        let mut ids: Vec<&String> = state.bindings.keys().collect();
+        ids.sort_unstable();
+        if order == ItemOrder::Desc {
+            ids.reverse();
+        }
+        if let Some(cursor) = after {
+            ids.retain(|id| match order {
+                ItemOrder::Asc => id.as_str() > cursor,
+                ItemOrder::Desc => id.as_str() < cursor,
+            });
+        }
+        ids.truncate(limit.saturating_add(1));
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| state.bindings.get(id).cloned())
+            .collect())
     }
 
     async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {

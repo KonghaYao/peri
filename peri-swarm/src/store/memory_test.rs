@@ -427,6 +427,104 @@ async fn bindings_roundtrip_without_token_values() {
 }
 
 #[tokio::test]
+async fn binding_page_walks_logical_env_ids_in_both_orders() {
+    let store = MemorySwarmStore::new();
+    for id in ["env-a", "env-b", "env-c"] {
+        let mut row = binding_for(id);
+        row.logical_env_id = id.to_owned();
+        store.swarm_put_binding(row).await.expect("put");
+    }
+
+    let all_asc = store
+        .swarm_list_bindings(None, crate::domain::ItemOrder::Asc, 10)
+        .await
+        .expect("asc page");
+    let ids: Vec<&str> = all_asc
+        .iter()
+        .map(|row| row.logical_env_id.as_str())
+        .collect();
+    assert_eq!(ids, ["env-a", "env-b", "env-c"]);
+
+    let after_b = store
+        .swarm_list_bindings(Some("env-b"), crate::domain::ItemOrder::Asc, 10)
+        .await
+        .expect("asc after");
+    assert_eq!(after_b.len(), 1);
+    assert_eq!(after_b[0].logical_env_id, "env-c");
+
+    let desc = store
+        .swarm_list_bindings(None, crate::domain::ItemOrder::Desc, 2)
+        .await
+        .expect("desc page");
+    // `limit + 1` rows let the caller derive `has_more` without a second query.
+    let ids: Vec<&str> = desc.iter().map(|row| row.logical_env_id.as_str()).collect();
+    assert_eq!(ids, ["env-c", "env-b", "env-a"]);
+}
+
+#[tokio::test]
+async fn binding_page_clamps_the_limit_to_one_hundred() {
+    let store = MemorySwarmStore::new();
+    for index in 0..105 {
+        let id = format!("env-{index:03}");
+        let mut row = binding_for(&id);
+        row.logical_env_id = id;
+        store.swarm_put_binding(row).await.expect("put");
+    }
+
+    let page = store
+        .swarm_list_bindings(None, crate::domain::ItemOrder::Asc, 500)
+        .await
+        .expect("page");
+    assert_eq!(page.len(), 101);
+    assert_eq!(
+        page.first().map(|row| row.logical_env_id.as_str()),
+        Some("env-000")
+    );
+
+    let zero = store
+        .swarm_list_bindings(None, crate::domain::ItemOrder::Asc, 0)
+        .await
+        .expect("page");
+    assert_eq!(zero.len(), 2);
+}
+
+#[tokio::test]
+async fn a_standalone_sentinel_binding_attaches_to_the_first_session() {
+    let store = MemorySwarmStore::new();
+    let mut standalone = binding_for("standalone");
+    standalone.logical_env_id = "env_standalone".to_owned();
+    standalone.logical_id = String::new();
+    standalone.last_used_at = "2026-01-01T00:00:00Z".to_owned();
+    store
+        .swarm_put_binding(standalone)
+        .await
+        .expect("standalone");
+
+    let mut row = session_row("agent-attach", "/work");
+    row.root_session_id = "root-attach".to_owned();
+    row.environment = EnvironmentRef {
+        kind: EnvironmentKind::OpenAiHosted,
+        id: Some("env_standalone".to_owned()),
+    };
+    let mut attaching = binding_for("agent-attach");
+    attaching.logical_env_id = "env_standalone".to_owned();
+    attaching.last_used_at = "2026-01-01T00:00:05Z".to_owned();
+    store
+        .swarm_create_hosted_session(row, attaching, true)
+        .await
+        .expect("attach");
+
+    let attached = store
+        .swarm_get_binding("env_standalone")
+        .await
+        .expect("get")
+        .expect("binding");
+    assert_eq!(attached.logical_id, "agent-attach");
+    assert_eq!(attached.sandbox_id, "sandbox-1");
+    assert_eq!(attached.last_used_at, "2026-01-01T00:00:05Z");
+}
+
+#[tokio::test]
 async fn item_page_spends_limit_as_an_aggregate_row_budget() {
     let store = MemorySwarmStore::new();
     for (seq, item_id) in [(1, "itim_a"), (2, "itim_a"), (3, "itim_a"), (4, "itim_b")] {

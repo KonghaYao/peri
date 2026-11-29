@@ -6,6 +6,7 @@
 # openobserve：单节点 OpenObserve，接收 OTLP 并提供查询 UI/API
 # openobserve-init：一次性创建 OTLP 与查询用的专用 admin 账号
 # peri-swarm：网关二进制（HTTP API + 进程内 ACP Host），默认 2 个副本
+# peri-sandbox：独立、单副本的沙箱执行服务（Bun + SRT/bwrap），只走内网
 # nginx：副本组前面的入口，负责 HTTP 负载转发与 SSE 透传
 
 name: ${COMPOSE_PROJECT_NAME:-peri-swarm}
@@ -174,6 +175,12 @@ services:
       OTEL_METRIC_EXPORT_INTERVAL: "15000"
       OTEL_BSP_SCHEDULE_DELAY: "5000"
       OTEL_BLRP_SCHEDULE_DELAY: "5000"
+      # 独立沙箱服务的容器网络地址；非 loopback，必须显式端口且使用 http。
+      PERI_SWARM_BUN_BASE_URL: http://peri-sandbox:8081
+      # 显式承认非 loopback 的沙箱服务；只用于这个 Compose 内网。
+      PERI_SWARM_BUN_ALLOW_NON_LOOPBACK: "1"
+      # 与 peri-sandbox 的 PERI_SWARM_BUN_TOKEN 相同；这是 MCP 代理的 outer Bearer。
+      PERI_SWARM_BUN_TOKEN: ${PERI_SANDBOX_TOKEN:?set PERI_SANDBOX_TOKEN in deploy/.env}
     # 容器内固定 8080；宿主侧用端口范围，Docker 会给每个副本分配一个空闲
     # 端口，所以 --scale 不会互相抢端口。正常流量仍走 nginx 的容器网络。
     expose:
@@ -194,6 +201,9 @@ services:
         condition: service_healthy
       rivet-init:
         condition: service_completed_successfully
+      # 环境创建走 Bun 桥，桥不稳定时 openai_hosted 会 503；先等沙箱服务健康。
+      peri-sandbox:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
       interval: 5s
@@ -202,6 +212,58 @@ services:
       start_period: 10s
     security_opt:
       - no-new-privileges:true
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # 独立沙箱服务：一个容器托管多个沙箱，每个逻辑环境独占
+  # <sandboxesRoot>/<sandboxId>/{workspace,home}。它不是 peri-swarm 的副本，
+  # 也不发布宿主端口；peri-swarm 通过 Compose 内网 + outer Bearer 访问它。
+  # 单副本、有状态：不要 --scale，也不要多宿主机共享同一个卷。
+  peri-sandbox:
+    image: peri-sandbox:local
+    build:
+      context: ..
+      dockerfile: deploy/images/Dockerfile
+      target: peri-sandbox
+    environment:
+      # 容器内必须绑 0.0.0.0，否则 Compose 网络里的 peri-swarm 连不上。
+      PERI_SWARM_BUN_BIND: 0.0.0.0:8081
+      # 非 loopback 绑定的两个条件：显式 opt-in + 非空 token。
+      PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK: "1"
+      # 内部服务 token；peri-swarm 用同一个值作为 outer Bearer。
+      PERI_SWARM_BUN_TOKEN: ${PERI_SANDBOX_TOKEN:?set PERI_SANDBOX_TOKEN in deploy/.env}
+      # 普通用户下的 Linux process-group provider；不依赖 systemd/cgroup。
+      PERI_SANDBOX_PROVIDER: process-group
+      # HOME 与沙箱根都在下面的持久卷里。根目录只用单字母 `s`：SRT 的代理
+      # socket 放在 <root>/<sandboxId>/home/tmp，路径超过 108 字节时 AF_UNIX
+      # 绑定失败，沙箱无法启动。
+      HOME: /var/lib/peri-sandbox
+      PERI_PATH: /usr/local/bin/peri
+      PERI_SWARM_SANDBOXES_ROOT: /var/lib/peri-sandbox/s
+      # 30 分钟没有代理请求就回收沙箱进程；工作区和绑定保留（0 关闭回收）。
+      PERI_SWARM_IDLE_MS: ${PERI_SANDBOX_IDLE_MS:-1800000}
+    volumes:
+      # HOME、bindings.json 和 <sandboxesRoot>/<sandboxId>/{workspace,home}。
+      - peri-sandbox-data:/var/lib/peri-sandbox
+    expose:
+      # 只给 Compose 内网；故意不写 ports，8081 不发布到宿主。
+      - "8081"
+    security_opt:
+      # bwrap 必须能 unshare(CLONE_NEWUSER)；OrbStack/Docker 默认 seccomp 会
+      # 拒绝，seccomp=unconfined 是实测所需的最小放宽。
+      - seccomp=unconfined
+      # SRT 在 PID 命名空间里挂载新的 /proc；Docker 默认的 masked paths 会
+      # 让这次 mount 返回 EPERM（bwrap: Can't mount proc on /proc）。解除
+      # systempaths 掩码后实测可以挂载。仍然不是 privileged，也没有 SYS_ADMIN。
+      - systempaths=unconfined
+      - no-new-privileges:true
+    healthcheck:
+      # /healthz 不需要 Bearer，且不触碰沙箱状态。
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
     stop_grace_period: 30s
     restart: unless-stopped
 
@@ -228,4 +290,5 @@ volumes:
   rivet-log:
   rivet-objects:
   peri-swarm-data:
+  peri-sandbox-data:
   openobserve-data:

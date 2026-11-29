@@ -1,0 +1,918 @@
+//! Official Agents API environments surface (`POST|GET /v1/agents/environments`).
+//!
+//! The Bun bridge is a local Axum fixture implementing the contract the gateway
+//! consumes: lazy reservation, the `GET /v1/sandboxes/{logicalEnvId}` observation
+//! and the MCP endpoint an attached session's injected `workspace` entry points
+//! at. The assertions cover the official response shape, the durable binding
+//! (including the empty `logical_id` sentinel), status projection, pagination,
+//! attach through a real `AcpSwarmService`, and the two bridge failure classes.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, Method, Request, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+use url::Url;
+use uuid::Uuid;
+
+use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
+use peri_swarm::config::{SwarmConfig, API_KEY_ENV, WORKSPACE_ROOT_ENV};
+use peri_swarm::http::{build_router, AppState};
+use peri_swarm::sandbox::{BunSandboxClient, SandboxClientConfig};
+use peri_swarm::store::{MemorySwarmStore, SwarmStore};
+
+const TOKEN: &str = "test-deployment-key";
+const OUTER_TOKEN: &str = "outer-bun-token";
+const UNREACHABLE_MODEL: &str = "http://127.0.0.1:9/v1";
+
+// ── Bun bridge fixture ──────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+struct Description {
+    sandbox_id: String,
+    workspace_path: String,
+    state: String,
+    run_id: Option<String>,
+    last_error: Option<Value>,
+}
+
+#[derive(Clone, Debug)]
+struct ReserveCall {
+    body: Value,
+    authorization: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ObserveCall {
+    path: String,
+    authorization: Option<String>,
+}
+
+#[derive(Default)]
+struct BunStub {
+    reserved: Mutex<HashMap<String, Description>>,
+    overrides: Mutex<HashMap<String, Description>>,
+    missing: Mutex<HashSet<String>>,
+    reserves: Mutex<Vec<ReserveCall>>,
+    observes: Mutex<Vec<ObserveCall>>,
+    mcp: Mutex<Vec<String>>,
+    root: PathBuf,
+}
+
+impl BunStub {
+    fn sandbox_id_for(logical_env_id: &str) -> String {
+        let digest = Sha256::digest(logical_env_id.as_bytes());
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("sbx_{}", &hex[..32])
+    }
+
+    fn description(&self, logical_env_id: &str) -> Description {
+        let sandbox_id = Self::sandbox_id_for(logical_env_id);
+        Description {
+            sandbox_id: sandbox_id.clone(),
+            workspace_path: self
+                .root
+                .join(&sandbox_id)
+                .join("workspace")
+                .to_string_lossy()
+                .into_owned(),
+            state: "reserved".to_owned(),
+            run_id: None,
+            last_error: None,
+        }
+    }
+
+    fn set_state(&self, logical_env_id: &str, state: &str, last_error: Option<Value>) {
+        let mut description = self.description(logical_env_id);
+        description.state = state.to_owned();
+        description.last_error = last_error;
+        self.overrides
+            .lock()
+            .insert(logical_env_id.to_owned(), description);
+    }
+
+    fn lose(&self, logical_env_id: &str) {
+        self.missing.lock().insert(logical_env_id.to_owned());
+    }
+}
+
+fn view_of(logical_env_id: &str, description: &Description) -> Value {
+    json!({
+        "logicalEnvId": logical_env_id,
+        "sandboxId": description.sandbox_id,
+        "state": description.state,
+        "runId": description.run_id,
+        "workspacePath": description.workspace_path,
+        "mcpUrl": format!("/sandboxes/{logical_env_id}/mcp"),
+        "lastUsedAt": "2026-11-28T00:00:00Z",
+        "lastError": description.last_error,
+        "providerVersion": "0.0.81",
+    })
+}
+
+async fn reserve(State(stub): State<Arc<BunStub>>, headers: HeaderMap, body: Bytes) -> Response {
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    stub.reserves.lock().push(ReserveCall {
+        body: body.clone(),
+        authorization: headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    });
+    let logical_env_id = body["logicalEnvId"].as_str().unwrap_or_default().to_owned();
+    let description = stub.description(&logical_env_id);
+    stub.reserved
+        .lock()
+        .insert(logical_env_id.clone(), description.clone());
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        json!({ "sandbox": view_of(&logical_env_id, &description) }).to_string(),
+    )
+        .into_response()
+}
+
+async fn observe(State(stub): State<Arc<BunStub>>, headers: HeaderMap, uri: Uri) -> Response {
+    let path = uri.path().to_owned();
+    stub.observes.lock().push(ObserveCall {
+        path: path.clone(),
+        authorization: headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    });
+    let logical_env_id = path.rsplit('/').next().unwrap_or_default().to_owned();
+    if stub.missing.lock().contains(&logical_env_id) {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({ "error": { "code": "sandbox_not_found", "message": "sandbox is not running." } })
+                .to_string(),
+        )
+            .into_response();
+    }
+    let description = stub
+        .overrides
+        .lock()
+        .get(&logical_env_id)
+        .cloned()
+        .or_else(|| stub.reserved.lock().get(&logical_env_id).cloned());
+    let Some(description) = description else {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({ "error": { "code": "sandbox_not_found", "message": "sandbox is not running." } })
+                .to_string(),
+        )
+            .into_response();
+    };
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        json!({ "sandbox": view_of(&logical_env_id, &description) }).to_string(),
+    )
+        .into_response()
+}
+
+async fn mcp(State(stub): State<Arc<BunStub>>, body: Bytes) -> Response {
+    let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let method = message["method"].as_str().unwrap_or_default().to_owned();
+    stub.mcp.lock().push(method.clone());
+    if message.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let id = message["id"].clone();
+    let response = match method.as_str() {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": message["params"]["protocolVersion"]
+                    .as_str()
+                    .unwrap_or("2026-07-28"),
+                "capabilities": {"tools": {}, "resources": {}},
+                "serverInfo": {"name": "bun-workspace-fixture", "version": "1.0.0"}
+            }
+        }),
+        "server/discover" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {"tools": {}, "resources": {}},
+                "serverInfo": {"name": "bun-workspace-fixture", "version": "1.0.0"},
+                "ttlMs": 0,
+                "cacheScope": "private"
+            }
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {"tools": [{
+                "name": "lookup",
+                "description": "Bun workspace lookup",
+                "inputSchema": {"type": "object", "properties": {}}
+            }]}
+        }),
+        "resources/list" => json!({"jsonrpc": "2.0", "id": id, "result": {"resources": []}}),
+        "prompts/list" => json!({"jsonrpc": "2.0", "id": id, "result": {"prompts": []}}),
+        "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": "Method not found"}
+        }),
+    };
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        response.to_string(),
+    )
+        .into_response()
+}
+
+async fn start_bun_stub(root: PathBuf) -> (String, Arc<BunStub>) {
+    let stub = Arc::new(BunStub {
+        root,
+        ..BunStub::default()
+    });
+    let router = Router::new()
+        .route("/v1/sandboxes", post(reserve))
+        .route("/v1/sandboxes/{logicalEnvId}", get(observe))
+        .route("/sandboxes/{logicalEnvId}/mcp", post(mcp))
+        .with_state(Arc::clone(&stub));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind Bun fixture");
+    let addr = listener.local_addr().expect("Bun fixture addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), stub)
+}
+
+// ── harness ─────────────────────────────────────────────────────────────────
+
+fn settings_json(base_url: &str) -> String {
+    json!({
+        "config": {
+            "active_alias": "sonnet",
+            "providers": [{
+                "id": "local-stub",
+                "type": "openai",
+                "apiKey": "test-key-not-a-credential",
+                "baseUrl": base_url,
+            }],
+            "profiles": {
+                "sonnet": { "provider": "local-stub", "model": "stub-model" }
+            }
+        }
+    })
+    .to_string()
+}
+
+fn clear_telemetry_env() {
+    for key in [
+        "LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY",
+        "LANGFUSE_HOST",
+        "LANGFUSE_BASE_URL",
+        "LANGFUSE_USER_ID",
+        "LANGFUSE_TRACE_SAMPLING",
+    ] {
+        std::env::remove_var(key);
+    }
+}
+
+struct Harness {
+    router: Router,
+    store: Arc<MemorySwarmStore>,
+    workspace: tempfile::TempDir,
+    _store_dir: tempfile::TempDir,
+}
+
+impl Harness {
+    fn new(bun: Option<&str>) -> Self {
+        clear_telemetry_env();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let store_dir = tempfile::tempdir().expect("store dir");
+        let env = HashMap::from([
+            (API_KEY_ENV.to_owned(), TOKEN.to_owned()),
+            (
+                WORKSPACE_ROOT_ENV.to_owned(),
+                workspace.path().to_string_lossy().into_owned(),
+            ),
+        ]);
+        let config =
+            Arc::new(SwarmConfig::from_env_map(|name| env.get(name).cloned()).expect("config"));
+        let store = Arc::new(MemorySwarmStore::new());
+        let sandbox = bun.map(|base_url| {
+            BunSandboxClient::new(SandboxClientConfig {
+                base_url: Url::parse(base_url).expect("Bun URL"),
+                token: Some(OUTER_TOKEN.to_owned()),
+            })
+        });
+        let service = Arc::new(AcpSwarmService::new(
+            store.clone(),
+            ActorServiceConfig {
+                settings_json: Some(settings_json(UNREACHABLE_MODEL)),
+                session_store_path: Some(store_dir.path().join("threads.db")),
+                session_store: None,
+                machine_id: None,
+                workspace_root: None,
+                model: None,
+                channel_capacity: 256,
+                sandbox,
+            },
+        ));
+        Self {
+            router: build_router(AppState::new(service, config)),
+            store,
+            workspace,
+            _store_dir: store_dir,
+        }
+    }
+
+    async fn request(&self, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("openai-beta", "agents=v1");
+        let body = match body {
+            Some(body) => {
+                builder = builder.header("content-type", "application/json");
+                axum::body::Body::from(body.to_string())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(builder.body(body).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    async fn create_environment(&self, body: Value) -> (StatusCode, Value) {
+        self.request(Method::POST, "/v1/agents/environments", Some(body))
+            .await
+    }
+
+    async fn create_default_environment(&self) -> String {
+        let (status, value) = self
+            .create_environment(json!({ "environment": { "type": "openai_hosted" } }))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        value["id"].as_str().expect("environment id").to_owned()
+    }
+
+    async fn create_session(&self, logical_id: &str, body: Value) -> (StatusCode, Value) {
+        let mut body = body;
+        body["logicalId"] = json!(logical_id);
+        body["cwd"] = json!(self.workspace.path().to_string_lossy());
+        self.request(Method::POST, "/v1/agents/sessions", Some(body))
+            .await
+    }
+}
+
+fn assert_no_private_fields(value: &Value) {
+    match value {
+        Value::Object(object) => {
+            for (key, nested) in object {
+                for private in [
+                    "workspacePath",
+                    "sandboxId",
+                    "runId",
+                    "mcpUrl",
+                    "workspace_path",
+                    "sandbox_id",
+                    "logicalEnvId",
+                ] {
+                    assert_ne!(key, private, "official response leaked {private}: {value}");
+                }
+                assert_no_private_fields(nested);
+            }
+        }
+        Value::Array(values) => {
+            for nested in values {
+                assert_no_private_fields(nested);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ── tests ───────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn create_environment_returns_the_official_shape_and_persists_the_identity() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+
+    let (status, value) = harness
+        .create_environment(json!({ "environment": { "type": "openai_hosted" } }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let environment = &value;
+    let env_id = environment["id"].as_str().expect("environment id");
+    assert_eq!(environment["object"], json!("agent.environment"));
+    assert_eq!(environment["type"], json!("openai_hosted"));
+    assert_eq!(environment["status"], json!("pending"));
+    assert_eq!(environment["files"], json!([]));
+    assert_eq!(environment["plugins"], json!([]));
+    assert_eq!(environment["skills"], json!([]));
+    assert!(environment.get("error").is_none(), "{environment}");
+    assert_no_private_fields(&value);
+
+    let suffix = env_id.strip_prefix("env_").expect("env_ prefix");
+    Uuid::parse_str(suffix).expect("environment id is a UUID");
+
+    let reserves = stub.reserves.lock().clone();
+    assert_eq!(reserves.len(), 1, "{reserves:?}");
+    assert_eq!(reserves[0].body["logicalEnvId"], json!(env_id));
+    assert_eq!(reserves[0].body["lazy"], json!(true));
+    assert_eq!(
+        reserves[0].authorization,
+        Some(format!("Bearer {OUTER_TOKEN}"))
+    );
+
+    let binding = harness
+        .store
+        .swarm_get_binding(env_id)
+        .await
+        .expect("get binding")
+        .expect("binding row");
+    assert_eq!(binding.logical_id, "");
+    assert_eq!(binding.sandbox_id, BunStub::sandbox_id_for(env_id));
+    assert_eq!(
+        binding.workspace_path,
+        root.path()
+            .join(&binding.sandbox_id)
+            .join("workspace")
+            .to_string_lossy()
+            .into_owned()
+    );
+    assert_eq!(
+        binding.sandbox_root,
+        PathBuf::from(&binding.workspace_path)
+            .parent()
+            .expect("parent")
+            .to_string_lossy()
+            .into_owned()
+    );
+    assert!(!binding.last_used_at.is_empty());
+}
+
+#[tokio::test]
+async fn empty_official_collections_are_no_ops() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+
+    let (status, value) = harness
+        .create_environment(json!({
+            "environment": {
+                "type": "openai_hosted",
+                "files": [],
+                "setup_commands": [],
+                "packages": [],
+                "network": {},
+                "env": {},
+                "skills": [],
+                "plugins": [],
+                "vault_ids": [],
+                "capability_directories": [],
+                "desktop": {},
+                "environment_template_id": null,
+                "container_size": null
+            }
+        }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(stub.reserves.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn populated_official_fields_are_refused_with_the_field_path() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+
+    let fields = [
+        ("files", json!(["a.txt"])),
+        ("setup_commands", json!(["npm install"])),
+        ("packages", json!(["ripgrep"])),
+        ("network", json!({ "allow": ["example.com"] })),
+        ("env", json!({ "KEY": "value" })),
+        ("skills", json!([{ "name": "skill" }])),
+        ("plugins", json!([{ "name": "plugin" }])),
+        ("vault_ids", json!(["vault_1"])),
+        ("capability_directories", json!(["/caps"])),
+        ("desktop", json!({ "width": 1280 })),
+        ("environment_template_id", json!("tpl_1")),
+        ("container_size", json!("large")),
+    ];
+    for (field, value) in fields {
+        let (status, body) = harness
+            .create_environment(json!({
+                "environment": { "type": "openai_hosted", field: value }
+            }))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {body}");
+        assert_eq!(
+            body["error"]["code"],
+            json!("unsupported_environment_field")
+        );
+        assert_eq!(
+            body["error"]["details"]["param"],
+            json!(format!("environment.{field}"))
+        );
+    }
+    assert_eq!(stub.reserves.lock().len(), 0, "no reservation leaked");
+
+    let (status, body) = harness
+        .create_environment(json!({
+            "environment": { "type": "openai_hosted", "unknown": true }
+        }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], json!("unknown_field"));
+    assert_eq!(
+        body["error"]["details"]["field"],
+        json!("environment.unknown")
+    );
+
+    let (status, body) = harness
+        .create_environment(json!({
+            "environment": { "type": "openai_hosted" },
+            "extra": true
+        }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], json!("unknown_field"));
+}
+
+#[tokio::test]
+async fn a_self_hosted_environment_is_refused() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+
+    let (status, value) = harness
+        .create_environment(json!({ "environment": { "type": "self_hosted" } }))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["error"]["code"], json!("unsupported_environment"));
+    assert_eq!(value["error"]["details"]["received"], json!("self_hosted"));
+    assert_eq!(stub.reserves.lock().len(), 0);
+}
+
+#[tokio::test]
+async fn an_unknown_environment_is_404() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, _stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+
+    let (status, value) = harness
+        .request(Method::GET, "/v1/agents/environments/env_missing", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    assert_eq!(value["error"]["code"], json!("unknown_environment"));
+    assert_eq!(value["error"]["details"]["received"], json!("env_missing"));
+}
+
+#[tokio::test]
+async fn retrieve_projects_the_bridge_state() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+
+    let reserved = harness.create_default_environment().await;
+    let ready = harness.create_default_environment().await;
+    let stopped = harness.create_default_environment().await;
+    let failed = harness.create_default_environment().await;
+    stub.set_state(&ready, "ready", None);
+    stub.set_state(&stopped, "stopped", None);
+    stub.set_state(
+        &failed,
+        "failed",
+        Some(json!({ "code": "start_failed", "message": "bwrap exited" })),
+    );
+
+    let (status, value) = harness
+        .request(
+            Method::GET,
+            &format!("/v1/agents/environments/{reserved}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["status"], json!("pending"));
+    assert!(value.get("error").is_none(), "{value}");
+
+    let (status, value) = harness
+        .request(
+            Method::GET,
+            &format!("/v1/agents/environments/{ready}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["status"], json!("ready"));
+    assert_no_private_fields(&value);
+
+    let (status, value) = harness
+        .request(
+            Method::GET,
+            &format!("/v1/agents/environments/{stopped}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["status"], json!("suspended"));
+
+    let (status, value) = harness
+        .request(
+            Method::GET,
+            &format!("/v1/agents/environments/{failed}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["status"], json!("failed"));
+    assert_eq!(value["error"]["code"], json!("start_failed"));
+    assert_eq!(value["error"]["message"], json!("bwrap exited"));
+
+    let observes = stub.observes.lock().clone();
+    assert!(observes.len() >= 4);
+    assert!(observes
+        .iter()
+        .all(|call| call.authorization == Some(format!("Bearer {OUTER_TOKEN}"))));
+    for call in &observes {
+        let (prefix, observed_id) = call.path.rsplit_once('/').expect("observation path");
+        assert_eq!(prefix, "/v1/sandboxes");
+        assert!(
+            [
+                reserved.as_str(),
+                ready.as_str(),
+                stopped.as_str(),
+                failed.as_str()
+            ]
+            .contains(&observed_id),
+            "unexpected observation {observed_id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn list_paginates_in_the_requested_order() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, _stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+
+    let mut created = Vec::new();
+    for _ in 0..3 {
+        created.push(harness.create_default_environment().await);
+    }
+    created.sort();
+
+    let (status, value) = harness
+        .request(
+            Method::GET,
+            "/v1/agents/environments?limit=2&order=asc",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["object"], json!("list"));
+    let ids: Vec<&str> = value["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, created[..2]);
+    assert_eq!(value["first_id"], json!(created[0]));
+    assert_eq!(value["last_id"], json!(created[1]));
+    assert_eq!(value["has_more"], json!(true));
+    assert_no_private_fields(&value);
+
+    let (status, value) = harness
+        .request(
+            Method::GET,
+            &format!(
+                "/v1/agents/environments?limit=2&order=asc&after={}",
+                created[1]
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let ids: Vec<&str> = value["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, created[2..]);
+    assert_eq!(value["has_more"], json!(false));
+
+    let mut descending = created.clone();
+    descending.reverse();
+    let (status, value) = harness
+        .request(
+            Method::GET,
+            "/v1/agents/environments?limit=2&order=desc",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let ids: Vec<&str> = value["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, descending[..2]);
+}
+
+#[tokio::test]
+async fn list_accepts_the_official_hosting_filter_and_rejects_a_bad_window() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, _stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+
+    let (status, value) = harness
+        .request(
+            Method::GET,
+            "/v1/agents/environments?type=openai_hosted",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["object"], json!("list"));
+
+    let (status, value) = harness
+        .request(
+            Method::GET,
+            "/v1/agents/environments?type=self_hosted",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["error"]["code"], json!("unsupported_environment"));
+
+    for query in ["limit=0", "limit=101", "order=sideways", "cursor=abc"] {
+        let (status, value) = harness
+            .request(
+                Method::GET,
+                &format!("/v1/agents/environments?{query}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {value}");
+        assert_eq!(value["error"]["code"], json!("invalid_query"), "{query}");
+    }
+}
+
+#[tokio::test]
+async fn a_prewarmed_environment_attaches_to_a_session() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+
+    let env_id = harness.create_default_environment().await;
+    let (status, value) = harness
+        .create_session(
+            "agent-attach",
+            json!({
+                "environment": {
+                    "type": "openai_hosted",
+                    "environment_id": env_id
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(value["environment"]["id"], json!(env_id));
+
+    let binding = harness
+        .store
+        .swarm_get_binding(&env_id)
+        .await
+        .expect("get binding")
+        .expect("binding row");
+    assert_eq!(binding.logical_id, "agent-attach");
+    assert_eq!(stub.reserves.lock().len(), 2, "create + attach reserve");
+}
+
+#[tokio::test]
+async fn a_lost_bridge_environment_is_failed_with_sandbox_not_found() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+
+    let env_id = harness.create_default_environment().await;
+    stub.lose(&env_id);
+
+    let (status, value) = harness
+        .request(
+            Method::GET,
+            &format!("/v1/agents/environments/{env_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["status"], json!("failed"));
+    assert_eq!(value["error"]["code"], json!("sandbox_not_found"));
+
+    let (status, value) = harness
+        .request(Method::GET, "/v1/agents/environments?limit=10", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["data"][0]["status"], json!("failed"));
+    assert_eq!(
+        value["data"][0]["error"]["code"],
+        json!("sandbox_not_found")
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_bridge_is_503_for_retrieve_and_list() {
+    let harness = Harness::new(Some("http://127.0.0.1:9"));
+    let env_id = format!("env_{}", Uuid::now_v7());
+    let binding = peri_swarm::store::SwarmBindingRow {
+        logical_env_id: env_id.clone(),
+        logical_id: String::new(),
+        sandbox_id: "sbx_0123456789abcdef0123456789abcdef".to_owned(),
+        workspace_path: "/tmp/sandboxes/sbx_test/workspace".to_owned(),
+        sandbox_root: "/tmp/sandboxes/sbx_test".to_owned(),
+        settings_profile: None,
+        token_file: None,
+        last_run_id: None,
+        last_used_at: "2026-11-28T00:00:00Z".to_owned(),
+    };
+    harness
+        .store
+        .swarm_put_binding(binding)
+        .await
+        .expect("seed binding");
+
+    let (status, value) = harness
+        .request(
+            Method::GET,
+            &format!("/v1/agents/environments/{env_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(value["error"]["code"], json!("sandbox_bridge_unavailable"));
+
+    let (status, value) = harness
+        .request(Method::GET, "/v1/agents/environments?limit=10", None)
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(value["error"]["code"], json!("sandbox_bridge_unavailable"));
+}
+
+#[tokio::test]
+async fn environment_files_are_501_and_delete_is_405() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, _stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+
+    for method in [Method::GET, Method::POST] {
+        let (status, value) = harness
+            .request(method, "/v1/agents/environments/env_x/files", None)
+            .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{value}");
+        assert_eq!(value["error"]["code"], json!("unsupported_contract"));
+        assert_eq!(
+            value["error"]["details"]["resource"],
+            json!("environments.files")
+        );
+    }
+
+    let (status, _value) = harness
+        .request(Method::DELETE, "/v1/agents/environments/env_x", None)
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+}

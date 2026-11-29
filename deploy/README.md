@@ -8,10 +8,15 @@
 - `openobserve`：单节点 OpenObserve v1.2.0，接收 OTLP 并提供查询 UI/API
 - `openobserve-init`：一次性创建 OTLP 与查询用的两个专用 admin 账号
 - `peri-swarm`：网关二进制（HTTP API + 进程内 ACP Host），默认 2 个副本
+- `peri-sandbox`：独立、单副本、有状态的沙箱执行服务（Bun + SRT/bwrap）
 - `nginx`：副本组前面的入口，负责 HTTP 转发与 SSE 透传
 
 > 本机已按下面步骤启动并完成检查（2 副本 + nginx + 一次建/删会话）；
 > OpenObserve 的健康、账号与写入检查见「检查」。
+> `peri-sandbox` 是独立镜像：healthz、预留、真实启动、经 MCP 代理的 Bash/文件工具、
+> 容器重启持久化都已验证；本轮还把整个栈拉起来跑通了
+> 网关 `environments.create` → 会话 attach → agent 在沙箱内执行 Bash 的完整链路。
+> 只运行沙箱服务（不启整个栈）的说明见 [peri-sandbox-image.md](peri-sandbox-image.md)。
 
 ## 前置
 
@@ -29,6 +34,7 @@ cp .env.example .env
 openssl rand -hex 24   # POSTGRES_PASSWORD
 openssl rand -hex 32   # PERI_SWARM_API_KEY
 openssl rand -hex 32   # RIVET_ADMIN_TOKEN
+openssl rand -hex 32   # PERI_SANDBOX_TOKEN（peri-swarm 与 peri-sandbox 的内部 Bearer）
 printf '%sAa1!' "$(openssl rand -hex 12)"   # OpenObserve root/ingest/dashboard（各跑一次）
 ```
 
@@ -92,10 +98,12 @@ docker compose up -d --build
 | 对外入口 | `${PERI_SWARM_PORT:-8080}` + `${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}` | nginx 发布，正常客户端只用这个 |
 | 副本直连 | `${PERI_SWARM_REPLICA_PORT_RANGE:-8100-8199}` | Docker 给每个副本分配一个空闲宿主端口，仅调试用 |
 | OpenObserve UI/API | `${OPENOBSERVE_PUBLISH_HOST:-127.0.0.1}:${OPENOBSERVE_PORT:-5080}` | OTLP 接收与查询；只发布 loopback，禁止公开暴露 |
+| `peri-sandbox` | `8081`（仅容器网络） | 不发布宿主端口；只允许 Compose 内网的 `peri-swarm` 访问 |
 
 副本不发布固定端口，否则 `--scale` 会互相抢端口；范围由 Docker 逐个分配。
 `docker compose ps` 的 PORTS 列就是各副本实际拿到的端口。正常流量走 nginx 的
-容器网络，不经过这些宿主端口。
+容器网络，不经过这些宿主端口。`peri-sandbox` 的 8081 故意只写在 `expose`，
+`ports` 为空；宿主和其他网络都连不进来。
 
 ## 检查
 
@@ -117,6 +125,69 @@ docker compose exec --index=1 peri-swarm sh -c \
 docker compose exec --index=1 peri-swarm cat /var/lib/peri-swarm/machine-id
 docker compose exec --index=2 peri-swarm cat /var/lib/peri-swarm/machine-id
 ```
+
+### Sandbox 服务
+
+`peri-sandbox` 也可以脱离整个栈单独运行（加载镜像 tar、持久卷、管理 API 与 MCP
+代理的完整说明见 [peri-sandbox-image.md](peri-sandbox-image.md)）。下面的命令验证
+它在当前 Compose 内网里的位置。
+
+8081 服务只在内网；下面的命令都从容器内部发起，不需要也不应该发布宿主端口。
+
+```bash
+docker compose ps peri-sandbox        # 应为 healthy
+docker compose exec peri-sandbox curl -fsS http://127.0.0.1:8081/healthz
+# {"status":"ok"}
+
+# 真正的调用方是内网里的另一个容器：用 Compose DNS 名验证，而不是 exec 进服务本身。
+docker compose exec --index=1 peri-swarm sh -c \
+  'curl -fsS http://peri-sandbox:8081/healthz'
+
+# healthz 以外的 /v1 与 /sandboxes 都需要内部 Bearer；容器里已有变量。
+docker compose exec peri-sandbox sh -c \
+  'curl -fsS http://127.0.0.1:8081/v1/sandboxes/env_ops_probe \
+     -H "Authorization: Bearer $PERI_SWARM_BUN_TOKEN"'
+# 首次返回 404 sandbox_not_found；先 POST 预留：
+
+docker compose exec peri-sandbox sh -c \
+  'curl -fsS -X POST http://127.0.0.1:8081/v1/sandboxes \
+     -H "Authorization: Bearer $PERI_SWARM_BUN_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d "{\"logicalEnvId\":\"env_ops_probe\",\"lazy\":true}"'
+# 200，sandbox.state=reserved，sandbox.workspacePath=
+# /var/lib/peri-sandbox/s/sbx_<32hex>/workspace
+```
+
+工作区持久化（卷 `peri-sandbox-data`，容器重启后仍在）：
+
+```bash
+# 用上一步预留返回的 sandboxId / workspacePath。
+docker compose exec peri-sandbox sh -c \
+  'printf persisted > /var/lib/peri-sandbox/s/<sandboxId>/workspace/marker'
+docker compose restart peri-sandbox
+docker compose exec peri-sandbox cat \
+  /var/lib/peri-sandbox/s/<sandboxId>/workspace/marker   # persisted
+
+# 重启后状态是 stopped，代理不会自动重启；用同一 logicalEnvId 再 reserve 一次。
+docker compose exec peri-sandbox sh -c \
+  'curl -fsS -X POST http://127.0.0.1:8081/v1/sandboxes \
+     -H "Authorization: Bearer $PERI_SWARM_BUN_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d "{\"logicalEnvId\":\"env_ops_probe\",\"lazy\":true}"'
+# 返回同一个 sandboxId / workspacePath；再发一次代理请求即可拉起进程。
+```
+
+清理这个探针环境：去掉 `deleteData=true` 只停进程并保留工作区；带上它会删除
+workspace、home 和绑定。
+
+```bash
+docker compose exec peri-sandbox sh -c \
+  'curl -fsS -X DELETE "http://127.0.0.1:8081/v1/sandboxes/env_ops_probe?deleteData=true" \
+     -H "Authorization: Bearer $PERI_SWARM_BUN_TOKEN"'
+```
+
+这条 `docker exec` 写入只用于验证卷，不是 agent 的工具路径；agent 只能经
+`/sandboxes/<logicalEnvId>/mcp` 代理执行工具。
 
 ### OpenObserve
 
@@ -152,8 +223,89 @@ curl -fsS -u "$OPENOBSERVE_DASHBOARD_EMAIL:$OPENOBSERVE_DASHBOARD_PASSWORD" \
 客户端用 OpenAI 兼容 SDK 指向 `http://127.0.0.1:8080/v1`，Bearer 为
 `PERI_SWARM_API_KEY`（示例见 `../peri-swarm/README.md` 的 Node SDK 一节）。
 
-`environment.type=none` 可直接用；`openai_hosted` 本期没有 sandbox，会在创建时
-显式失败（未配置 Bun 桥的既有语义）。
+`environment.type=none` 直接使用网关宿主的工作区；`openai_hosted` 由独立的
+`peri-sandbox` 服务承载。网关需要 `PERI_SWARM_BUN_BASE_URL=http://peri-sandbox:8081`、
+`PERI_SWARM_BUN_ALLOW_NON_LOOPBACK=1` 和 `PERI_SWARM_BUN_TOKEN` 三项同时存在；
+bridge 未配置或不可达时，环境创建返回 `503 sandbox_bridge_unavailable`，workspace
+工具失败，**不会**回退到网关宿主的文件系统。
+
+### 沙箱 MCP 链路
+
+agent 在 `session/new.mcpServers` 里只拿到一个内部条目 `workspace`：
+
+```json
+{
+  "name": "workspace",
+  "type": "http",
+  "url": "http://peri-sandbox:8081/sandboxes/<logicalEnvId>/mcp",
+  "headers": [{ "name": "Authorization", "value": "Bearer <outer Bun token>" }],
+  "_meta": { "peri": { "swarmSandbox": true } }
+}
+```
+
+URL 由 `PERI_SWARM_BUN_BASE_URL` 推导，不硬编码 loopback。工具调用经
+`peri-sandbox` 反向代理：代理剥掉 outer `Authorization`/`Host`/`Origin`，注入该
+沙箱的 inner token，工具在 `<sandboxesRoot>/<sandboxId>/workspace` 内执行。agent
+自己完成 `initialize` + `tools/list`，网关不代替它握手。
+
+## 环境（OpenAI Agents API）
+
+网关实现官方 `agents/environments` 的 create/retrieve/list；形状按官方 Agents API，
+而不是内部 Bun 桥的 `/v1/sandboxes`。下面的命令经网关容器发起：
+
+```bash
+ENV_ID=$(docker compose exec -T --index=1 peri-swarm sh -c '
+  curl -fsS -X POST http://127.0.0.1:8080/v1/agents/environments \
+    -H "Authorization: Bearer $PERI_SWARM_API_KEY" \
+    -H "Content-Type: application/json" \
+    -d "{\"environment\":{\"type\":\"openai_hosted\"}}" ' \
+  | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+
+docker compose exec --index=1 peri-swarm sh -c \
+  "curl -fsS http://127.0.0.1:8080/v1/agents/environments/$ENV_ID \
+     -H \"Authorization: Bearer \$PERI_SWARM_API_KEY\""
+
+docker compose exec --index=1 peri-swarm sh -c \
+  'curl -fsS "http://127.0.0.1:8080/v1/agents/environments?limit=20&order=desc&type=openai_hosted" \
+     -H "Authorization: Bearer $PERI_SWARM_API_KEY"'
+```
+
+`POST` 返回 `201` 和未包装的 `EnvironmentInfo`：
+
+```json
+{"id":"env_...","object":"agent.environment","status":"pending","type":"openai_hosted","files":[],"plugins":[],"skills":[]}
+```
+
+创建是**惰性预留**：只分配 logical env、sandboxId 和
+`<root>/<sandboxId>/{workspace,home}` 的路径，不创建目录、不启动 SRT，所以初始
+`status=pending`。
+只有会话附着并真正使用该环境后，桥观察到的 `ready` 才会出现。状态映射：
+`pending`（reserved/starting）、`ready`（运行中）、`suspended`（停止中/已停止）、
+`failed`（provider 失败或桥已不认识该 id）。`error` 字段是网关扩展，只在
+`failed` 时出现。
+
+已注册的创建字段 `files`、`setup_commands`、`packages`、`network`、`env`、
+`skills`、`plugins`、`vault_ids`、`capability_directories`、`desktop`、
+`environment_template_id`、`container_size` 只接受空值（`[]`/`{}`/`null`）。
+有内容时返回 `422 unsupported_environment_field`，`details.field`/`details.param`
+给出 `environment.<field>`；未知键返回 `400 unknown_field`；其它 `type` 返回
+`422 unsupported_environment`。
+
+列表是 `logical_env_id` keyset 分页：`limit` 1..=100（默认 20），`after` 取上一页的
+`last_id`，`order` 为 `asc`/`desc`，返回
+`{"object":"list","data":[...],"first_id":...,"last_id":...,"has_more":false}`。
+每个 item 都要实时观察一次 Bun 桥，所以是有界 N+1；桥不可达时整页 `503`，
+不会伪造状态。
+
+本期明确的契约缺口：
+
+- 没有官方独立 `DELETE /v1/agents/environments/{id}`，也没有新增。停止/清理只能用
+  Bun 私有的 `DELETE /v1/sandboxes/{logicalEnvId}`（见「Sandbox 服务」），且它不会
+  删除网关的 `swarm_bindings` 行；之后该环境会显示 `failed` + `sandbox_not_found`。
+- `GET|POST /v1/agents/environments/{id}/files` 返回 `501 unsupported_contract`，
+  `details.resource="environments.files"`。
+- 未知 `environment_id` 返回 `404 unknown_environment`；bridge 未配置或不可达返回
+  `503 sandbox_bridge_unavailable`。
 
 ## 副本行为
 
@@ -167,6 +319,55 @@ curl -fsS -u "$OPENOBSERVE_DASHBOARD_EMAIL:$OPENOBSERVE_DASHBOARD_PASSWORD" \
 - 在途 turn 的跨实例接管是设计非目标：杀掉承载 actor 的副本，该 turn 会 502，
   行保持 `running`；下一次输入触发只读恢复 + `session/load`。网络分区下的双写
   没有 fencing，不能按高可用验收。
+- `peri-sandbox` 是**单副本有状态**服务，不能 `--scale`。两个网关副本共用它；
+  同一个 logical environment 在它内部只对应一个 sandbox 进程。
+
+## 沙箱与持久化
+
+- 卷 `peri-sandbox-data` 挂到 `/var/lib/peri-sandbox`，镜像里该目录属于
+  `10001:10001` 且为 `0700`。卷内布局：
+  - `/var/lib/peri-sandbox/s/bindings.json`：logical env → sandbox 身份，`0600`；
+  - `/var/lib/peri-sandbox/s/<sandboxId>/workspace`：workspace 工具唯一可写的
+    项目目录；
+  - `/var/lib/peri-sandbox/s/<sandboxId>/home`：该沙箱的 HOME、
+    `TMPDIR`/`CLAUDE_CODE_TMPDIR`、git template；每个沙箱独占，互不可见。
+- 沙箱根目录故意只有一个字母 `s`。SRT 把代理 socket 放在
+  `<root>/<sandboxId>/home/tmp`，AF_UNIX 路径上限是 108 字节；用
+  `/var/lib/peri-sandbox/sandboxes` 时实测路径到 111 字节，启动以
+  “Failed to create bridge sockets” 失败。不要把它改回长名字。
+- 进程与工作区分离：`docker compose restart peri-sandbox`（或容器崩溃）会停止
+  SRT/Peri 进程，但 `bindings.json` 和两个目录都在卷里。实测重启后该 logical env
+  的状态是 `stopped`、`mcpUrl` 为 `null`，代理请求返回
+  `sandbox_not_found: sandbox is not running.`，**不会**隐式重启。用同一
+  `logicalEnvId` 再 POST 一次 `/v1/sandboxes` 可以恢复原来的 sandboxId 和
+  workspace（`sandboxId` 不变），下一次代理请求再拉起进程。网关只在创建
+  environment 时 reserve，没有独立的 resume API，因此网关侧的既有 hosted
+  environment 在沙箱服务重启后需要重新创建；workspace 数据仍在卷里，不会丢失。
+- `PERI_SWARM_IDLE_MS`（默认 `1800000`，即 30 分钟；`0` 关闭）没有任何代理请求
+  的沙箱进程会被回收。回收只停进程，不删工作区、不删绑定；下次请求重新拉起。
+- 镜像内置 `HEALTHCHECK`，Compose 也用 `curl -fsS http://127.0.0.1:8081/healthz`
+  做 healthcheck（该路径不需要 Bearer）。
+- 安全边界：
+  - 8081 只 `expose`，没有 `ports`，宿主和外部网络都不可达；访问只来自
+    Compose 网络内的 `peri-swarm`。
+  - `PERI_SWARM_BUN_TOKEN` 是唯一的前置鉴权；`/healthz` 例外。token 只通过
+    `.env`/Compose 环境注入，日志只打印 `auth: true|false`，不打印值。
+  - 非 loopback 绑定要求 `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK=1` **和**非空
+    token；两者缺一，服务启动即失败。网关侧对非 loopback 的
+    `PERI_SWARM_BUN_BASE_URL` 也做同样的双条件校验。
+  - `security_opt` 需要 `seccomp=unconfined` **和** `systempaths=unconfined`，
+    再加 `no-new-privileges:true`。前者是因为 bwrap 需要
+    `unshare(CLONE_NEWUSER)`，OrbStack/Docker 的默认 seccomp 会拒绝；后者是因为
+    SRT 在 PID 命名空间里挂载新的 `/proc`，Docker 默认的 masked paths 让这次
+    mount 返回 EPERM（`bwrap: Can't mount proc on /proc`）。两者都实测必需，但
+    仍然**不是** `privileged`，也没有 `SYS_ADMIN`；不要为了省事加这两个权限。
+  - 沙箱内的工具进程是非 root 的 10001，SRT 再叠加 bwrap 文件系统/网络策略；
+    唯一的跨边界入口是带 inner token 的 MCP 代理。
+- Bash 工具已在沙箱内可用（实测：工具进程 uid 10001，`pwd` 为
+  `<PERI_SWARM_SANDBOXES_ROOT>/<sandboxId>/workspace`）。此前的失败原因是
+  `peri-process` 在 SRT 的 PID 命名空间里把 `getpgrp()` 返回的 0 当成可继承的进程组：
+  子进程先成为组长，随后的 `setsid()` 必然 EPERM。现在只有 `getpgrp() > 0` 时才
+  `setpgid`，会话检查也跳过 0。这是源码修复，不需要放宽 PID 命名空间或 SRT 策略。
 
 ## 注意
 
@@ -174,10 +375,19 @@ curl -fsS -u "$OPENOBSERVE_DASHBOARD_EMAIL:$OPENOBSERVE_DASHBOARD_PASSWORD" \
   `peri_session`，否则启动会报「这是 Peri 会话库」。
 - 状态库首次启动必须是空的；网关会自己建表并写 `swarm_meta`。
 - `docker compose down -v` 会同时清空两个数据库、Rivet 的
-  `rivet-log`/`rivet-objects`、`peri-swarm-data` 和 `openobserve-data`。
+  `rivet-log`/`rivet-objects`、`peri-swarm-data`、`peri-sandbox-data` 和
+  `openobserve-data`。`peri-sandbox-data` 里是所有沙箱 workspace，删除不可恢复。
   `rivet-log` 里有尚未落到对象存储的写入，**有数据时不要单独删它**。
 - `peri-swarm` 在容器内绑 `0.0.0.0:8080`（端口映射需要），对外只发布
-  `127.0.0.1`；启动日志里的 non-loopback WARN 是预期。
+  `127.0.0.1`；启动日志里的 non-loopback WARN 是预期。`peri-sandbox` 的
+  `0.0.0.0:8081` 没有端口映射，只暴露在 Compose 网络。
+- `PERI_SANDBOX_TOKEN` 必须与 `peri-swarm` 的 `PERI_SWARM_BUN_TOKEN` 是同一个值；
+  两者由 Compose 从同一变量注入。轮换时同时重启两个服务，否则网关会拿到 401。
+- 不要给 `peri-sandbox` 增加 `ports`、`network_mode: host` 或第二个副本。它没有
+  集群协调，两个实例写同一个卷会破坏 bindings 与 workspace 归属。
+- 沙箱镜像必须用 Bun（`Bun.serve` + 直接跑 TypeScript 源码），不能用 Node 替代；
+  `bun.lock` 固定 `@anthropic-ai/sandbox-runtime` 0.0.81，镜像内的 frozen install
+  是运行时要求，不是风格选择。
 - 模型 key 只在 `config/peri-swarm/settings.json`（Compose secret）里；不要把它
   写进 `.env` 或提交。`settings.json` 仍是占位值时网关能启动，但第一次真实会话
   会因 key/model 无效失败。
@@ -211,7 +421,10 @@ curl -fsS -u "$OPENOBSERVE_DASHBOARD_EMAIL:$OPENOBSERVE_DASHBOARD_PASSWORD" \
   ```bash
   docker buildx build --network=host --pull=false \
     -f images/Dockerfile --target peri-swarm -t peri-swarm:local ..
+  docker buildx build --network=host --pull=false \
+    -f images/Dockerfile --target peri-sandbox -t peri-sandbox:local ..
   docker compose up -d --no-build
   ```
-- 没有 sandbox：不设置 `PERI_SWARM_BUN_URL`，`type=none` 正常，
-  `openai_hosted` 创建时失败。
+- 没有 `peri-sandbox` 时 `PERI_SWARM_BUN_BASE_URL` 未设置，`openai_hosted`
+  创建会返回 `503 sandbox_bridge_unavailable`；这是有意的失败，不是回退到宿主
+  文件系统。`type=none` 不受影响。

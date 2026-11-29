@@ -7,6 +7,7 @@ mod actor_runtime_test;
 mod http_contract_test;
 mod items_pagination_test;
 mod mcp_injection_test;
+mod openai_environments_test;
 mod openai_hosted_test;
 mod rivet_actor_test;
 mod session_resources_test;

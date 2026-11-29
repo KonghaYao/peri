@@ -1,0 +1,260 @@
+//! Official `agents/environments` surface (`design §4.6`).
+//!
+//! A standalone environment is the same durable fact as a session-attached
+//! hosted environment: one `swarm_bindings` row keyed by `logical_env_id`.
+//! Create reserves through the Bun bridge (`lazy: true`), which allocates the
+//! sandbox identity, the per-sandbox workspace partition and the MCP proxy path
+//! without starting SRT. The row is written with the empty `logical_id`
+//! sentinel because no session owns it yet; the first session that attaches
+//! replaces the sentinel atomically.
+//!
+//! Retrieve and list observe each known environment through the bridge. That is
+//! a bounded N+1 read (`limit <= 100`): the binding row is only identity, while
+//! `reserved`/`ready`/`stopped`/`failed` are live facts that must not be
+//! invented. If the bridge is unreachable the whole list fails with `503`,
+//! never with a fabricated state.
+
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::domain::{
+    EnvironmentError, EnvironmentPage, EnvironmentStatus, EnvironmentsWindow, OfficialEnvironment,
+};
+use crate::sandbox::{
+    BunSandboxClient, SandboxBridgeState, SandboxClientError, SandboxObservation,
+};
+use crate::store::{store_failure, SwarmBindingRow, SwarmStore, MAX_BINDING_PAGE};
+
+/// Reserve one standalone environment without starting the sandbox.
+pub async fn create(
+    store: &dyn SwarmStore,
+    client: Option<&BunSandboxClient>,
+) -> Result<OfficialEnvironment, crate::domain::SwarmError> {
+    let client = require_client(client, "create_environment")?;
+    let logical_env_id = format!("env_{}", Uuid::now_v7());
+    let reservation = client
+        .reserve(&logical_env_id)
+        .await
+        .map_err(|error| bridge_unavailable("create_environment", error))?;
+    let sandbox_root = reservation
+        .binding
+        .workspace_path
+        .parent()
+        .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+    let binding = SwarmBindingRow {
+        logical_env_id: logical_env_id.clone(),
+        // Documented sentinel: a standalone environment has no owning session.
+        logical_id: String::new(),
+        sandbox_id: reservation.binding.sandbox_id,
+        workspace_path: reservation
+            .binding
+            .workspace_path
+            .to_string_lossy()
+            .into_owned(),
+        sandbox_root,
+        settings_profile: None,
+        token_file: None,
+        last_run_id: reservation.run_id,
+        last_used_at: reservation
+            .last_used_at
+            .unwrap_or_else(peri_time::now_utc_rfc3339),
+    };
+    store
+        .swarm_put_binding(binding)
+        .await
+        .map_err(|error| store_failure("put_binding", error))?;
+    Ok(OfficialEnvironment::new(
+        &logical_env_id,
+        official_status(reservation.state),
+        None,
+    ))
+}
+
+/// Read one environment by its public id.
+pub async fn get(
+    store: &dyn SwarmStore,
+    client: Option<&BunSandboxClient>,
+    environment_id: &str,
+) -> Result<OfficialEnvironment, crate::domain::SwarmError> {
+    let known = store
+        .swarm_get_binding(environment_id)
+        .await
+        .map_err(|error| store_failure("get_binding", error))?;
+    if known.is_none() {
+        return Err(crate::domain::SwarmError::unknown_environment(
+            environment_id,
+        ));
+    }
+    let client = require_client(client, "get_environment")?;
+    match client.observe(environment_id).await {
+        Ok(observation) => Ok(from_observation(environment_id, &observation)),
+        Err(SandboxClientError::NotFound) => Ok(missing_environment(environment_id)),
+        Err(error) => Err(bridge_unavailable("get_environment", error)),
+    }
+}
+
+/// One bounded page of environments, in binding-id order.
+pub async fn list(
+    store: &dyn SwarmStore,
+    client: Option<&BunSandboxClient>,
+    window: &EnvironmentsWindow,
+) -> Result<EnvironmentPage, crate::domain::SwarmError> {
+    let limit = window.limit.clamp(1, MAX_BINDING_PAGE);
+    let rows = store
+        .swarm_list_bindings(window.after.as_deref(), window.order, limit)
+        .await
+        .map_err(|error| store_failure("list_bindings", error))?;
+    let has_more = rows.len() > limit as usize;
+    let rows = &rows[..rows.len().min(limit as usize)];
+    if rows.is_empty() {
+        return Ok(EnvironmentPage::new(Vec::new(), false));
+    }
+    let client = require_client(client, "list_environments")?;
+    let mut data = Vec::with_capacity(rows.len());
+    for row in rows {
+        match client.observe(&row.logical_env_id).await {
+            Ok(observation) => data.push(from_observation(&row.logical_env_id, &observation)),
+            // A single lost environment is a failed item, not a failed page;
+            // the identity the caller can still act on is preserved.
+            Err(SandboxClientError::NotFound) => {
+                data.push(missing_environment(&row.logical_env_id))
+            }
+            // A transport/5xx failure means no item can be observed truthfully.
+            Err(error) => return Err(bridge_unavailable("list_environments", error)),
+        }
+    }
+    Ok(EnvironmentPage::new(data, has_more))
+}
+
+fn require_client<'a>(
+    client: Option<&'a BunSandboxClient>,
+    operation: &str,
+) -> Result<&'a BunSandboxClient, crate::domain::SwarmError> {
+    client.ok_or_else(|| {
+        crate::domain::SwarmError::sandbox_bridge_unavailable(operation).with_details(json!({
+            "operation": operation,
+            "reason": "unconfigured",
+            "variable": "PERI_SWARM_BUN_BASE_URL",
+        }))
+    })
+}
+
+/// Map the bridge state to the one official status vocabulary this gateway
+/// uses.
+fn official_status(state: SandboxBridgeState) -> EnvironmentStatus {
+    match state {
+        SandboxBridgeState::Reserved | SandboxBridgeState::Starting => EnvironmentStatus::Pending,
+        SandboxBridgeState::Ready => EnvironmentStatus::Ready,
+        SandboxBridgeState::Stopping | SandboxBridgeState::Stopped => EnvironmentStatus::Suspended,
+        SandboxBridgeState::Failed => EnvironmentStatus::Failed,
+        // The bridge added a state this build does not know. `pending` states
+        // exactly what is true: the environment exists but readiness is not
+        // confirmed.
+        SandboxBridgeState::Unknown => EnvironmentStatus::Pending,
+    }
+}
+
+fn from_observation(environment_id: &str, observation: &SandboxObservation) -> OfficialEnvironment {
+    let status = official_status(observation.state);
+    let error = (status == EnvironmentStatus::Failed).then(|| {
+        observation.last_error.as_ref().map_or_else(
+            || {
+                EnvironmentError::new(
+                    "sandbox_failed",
+                    "sandbox provider reported a failure without an error record",
+                )
+            },
+            |failure| EnvironmentError::new(&failure.code, &failure.message),
+        )
+    });
+    OfficialEnvironment::new(environment_id, status, error)
+}
+
+/// A binding exists but the bridge no longer knows the environment. The
+/// official item is `failed`; the next session create cannot attach it silently.
+fn missing_environment(environment_id: &str) -> OfficialEnvironment {
+    OfficialEnvironment::new(
+        environment_id,
+        EnvironmentStatus::Failed,
+        Some(EnvironmentError::new(
+            "sandbox_not_found",
+            "sandbox is not running",
+        )),
+    )
+}
+
+fn bridge_unavailable(operation: &str, error: SandboxClientError) -> crate::domain::SwarmError {
+    tracing::warn!(operation, error = %error, "bun sandbox observation failed");
+    let mut details = json!({ "operation": operation });
+    match error {
+        SandboxClientError::Unavailable(_) => details["reason"] = json!("unreachable"),
+        SandboxClientError::NotFound => details["reason"] = json!("not_found"),
+        SandboxClientError::Rejected {
+            status,
+            code,
+            message: _,
+        } => {
+            details["reason"] = json!("rejected");
+            details["upstreamStatus"] = json!(status);
+            details["upstreamCode"] = json!(code);
+        }
+        SandboxClientError::Invalid(_) => details["reason"] = json!("invalid_response"),
+    }
+    crate::domain::SwarmError::sandbox_bridge_unavailable(operation).with_details(details)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_states_project_to_the_official_statuses() {
+        assert_eq!(
+            official_status(SandboxBridgeState::Reserved),
+            EnvironmentStatus::Pending
+        );
+        assert_eq!(
+            official_status(SandboxBridgeState::Starting),
+            EnvironmentStatus::Pending
+        );
+        assert_eq!(
+            official_status(SandboxBridgeState::Ready),
+            EnvironmentStatus::Ready
+        );
+        assert_eq!(
+            official_status(SandboxBridgeState::Stopping),
+            EnvironmentStatus::Suspended
+        );
+        assert_eq!(
+            official_status(SandboxBridgeState::Stopped),
+            EnvironmentStatus::Suspended
+        );
+        assert_eq!(
+            official_status(SandboxBridgeState::Failed),
+            EnvironmentStatus::Failed
+        );
+        assert_eq!(
+            official_status(SandboxBridgeState::Unknown),
+            EnvironmentStatus::Pending
+        );
+    }
+
+    #[test]
+    fn a_failed_observation_without_a_record_gets_a_stable_code() {
+        let observation = SandboxObservation {
+            logical_env_id: "env_test".to_owned(),
+            sandbox_id: "sbx_00000000000000000000000000000000".to_owned(),
+            state: SandboxBridgeState::Failed,
+            run_id: None,
+            workspace_path: std::path::PathBuf::from("/tmp/sandbox/workspace"),
+            last_error: None,
+        };
+        let environment = from_observation("env_test", &observation);
+        assert_eq!(environment.status, EnvironmentStatus::Failed);
+        assert_eq!(
+            environment.error.as_ref().map(|error| error.code.as_str()),
+            Some("sandbox_failed")
+        );
+        assert!(environment.files.is_empty());
+    }
+}

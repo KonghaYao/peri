@@ -133,6 +133,15 @@ impl SwarmStore for SwarmStateStore {
         self.get_binding(logical_env_id).await
     }
 
+    async fn swarm_list_bindings(
+        &self,
+        after: Option<&str>,
+        order: ItemOrder,
+        limit: u32,
+    ) -> Result<Vec<SwarmBindingRow>, StoreError> {
+        self.list_bindings(after, order, limit).await
+    }
+
     async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {
         self.upsert_turn(row).await
     }

@@ -104,8 +104,13 @@ pub(super) const LOCK_BINDING_SQL: &str =
 /// pointing at a deleted session (out-of-band `DELETE`, restored dump) would
 /// otherwise survive forever. Scoped to the environment the delete already
 /// locked.
+///
+/// The empty `logical_id` sentinel is deliberately **not** dangling: it marks a
+/// standalone environment with no owning session, and deleting it here would
+/// lose the identity of an environment that is still listed.
 pub(super) const DELETE_DANGLING_BINDING_SQL: &str = "DELETE FROM swarm_bindings b
       WHERE b.logical_env_id = $1
+        AND b.logical_id <> ''
         AND NOT EXISTS (SELECT 1 FROM swarm_sessions s WHERE s.logical_id = b.logical_id)";
 
 pub(super) const DELETE_SESSION_SQL: &str = "DELETE FROM swarm_sessions WHERE logical_id = $1";
@@ -300,6 +305,34 @@ pub(super) const SELECT_BINDING_SQL: &str =
     "SELECT logical_env_id, logical_id, sandbox_id, workspace_path,
     sandbox_root, settings_profile, token_file, last_run_id, last_used_at
     FROM swarm_bindings WHERE logical_env_id = $1";
+
+/// `GET /v1/agents/environments` keyset page. `$1` is the exclusive id cursor
+/// (`''` = none), `$2` is `limit + 1`. The order is over the public environment
+/// id, which is unique.
+const BINDING_LIST_ASC_SQL_PREFIX: &str =
+    "SELECT logical_env_id, logical_id, sandbox_id, workspace_path,
+    sandbox_root, settings_profile, token_file, last_run_id, last_used_at
+    FROM swarm_bindings b
+    WHERE ($1 = '' OR b.logical_env_id > $1)";
+
+const BINDING_LIST_DESC_SQL_PREFIX: &str =
+    "SELECT logical_env_id, logical_id, sandbox_id, workspace_path,
+    sandbox_root, settings_profile, token_file, last_run_id, last_used_at
+    FROM swarm_bindings b
+    WHERE ($1 = '' OR b.logical_env_id < $1)";
+
+const BINDING_LIST_ASC_SQL_SUFFIX: &str = " ORDER BY b.logical_env_id ASC LIMIT $2";
+const BINDING_LIST_DESC_SQL_SUFFIX: &str = " ORDER BY b.logical_env_id DESC LIMIT $2";
+
+/// Statement for one binding page in the requested order.
+#[must_use]
+pub(super) fn binding_list_sql(order: ItemOrder) -> String {
+    let (prefix, suffix) = match order {
+        ItemOrder::Asc => (BINDING_LIST_ASC_SQL_PREFIX, BINDING_LIST_ASC_SQL_SUFFIX),
+        ItemOrder::Desc => (BINDING_LIST_DESC_SQL_PREFIX, BINDING_LIST_DESC_SQL_SUFFIX),
+    };
+    format!("{prefix}{suffix}")
+}
 
 /// `sessions.list` with one metadata predicate per `(key, value)` pair.
 ///

@@ -41,9 +41,10 @@
 //! | `PERI_SWARM_WORKSPACE_ROOT` | absolute, normalized virtual workspace root |
 //! | `PERI_SWARM_MODEL` | optional deployment model |
 //! | `PERI_SWARM_SETTINGS_JSON` | optional trusted settings document (JSON) |
-//! | `PERI_SWARM_BUN_BASE_URL` | optional Bun sandbox bridge (`http://127.0.0.1:<port>`) |
+//! | `PERI_SWARM_BUN_BASE_URL` | optional Bun sandbox bridge, loopback `http://127.0.0.1:<port>` by default |
 //! | `PERI_SWARM_BUN_URL` | alias for the Bun base URL |
-//! | `PERI_SWARM_BUN_TOKEN` | optional Bun outer bearer token (value; not rendered) |
+//! | `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK` | opt-in switch for a non-loopback bridge host, default off |
+//! | `PERI_SWARM_BUN_TOKEN` | Bun outer bearer token (value; not rendered); required for a non-loopback bridge |
 //! | `PERI_SWARM_BUN_BEARER_ENV` | alternative: **name** of the variable holding that token |
 //! | `PERI_SWARM_SSE_HEARTBEAT_MS` | SSE heartbeat in milliseconds, default `15000` |
 //! | `PERI_SWARM_RIVET_ENDPOINT` | engine endpoint, default `http://127.0.0.1:6420` (plaintext `http` only) |
@@ -73,11 +74,12 @@ use crate::actor::service::ActorServiceConfig;
 use crate::actor::swarm;
 use crate::config::{
     is_env_var_name, is_loopback_endpoint, optional_non_empty, parse_bind,
-    parse_bind_allow_non_loopback, parse_sse_heartbeat, validate_bun_url, validate_rivet_endpoint,
-    validate_rivet_identity, validate_state_store_locator, BunConfig, ConfigError,
-    DeploymentApiKey, ModelConfig, PostgresLocator, SessionStoreConfig, StoreAccess, SwarmConfig,
-    API_KEY_ENV, BIND_ENV, BUN_BASE_URL_ENV, BUN_BEARER_ENV, BUN_TOKEN_ENV, BUN_URL_ALIAS_ENV,
-    MODEL_ENV, WORKSPACE_ROOT_ENV,
+    parse_bind_allow_non_loopback, parse_bun_allow_non_loopback, parse_sse_heartbeat,
+    validate_bun_url, validate_rivet_endpoint, validate_rivet_identity,
+    validate_state_store_locator, BunConfig, ConfigError, DeploymentApiKey, ModelConfig,
+    PostgresLocator, SessionStoreConfig, StoreAccess, SwarmConfig, API_KEY_ENV, BIND_ENV,
+    BUN_BASE_URL_ENV, BUN_BEARER_ENV, BUN_TOKEN_ENV, BUN_URL_ALIAS_ENV, MODEL_ENV,
+    WORKSPACE_ROOT_ENV,
 };
 use crate::gateway::{RivetServiceConfig, RivetSwarmService};
 use crate::http::{build_router, AppState};
@@ -399,8 +401,13 @@ impl BootstrapConfig {
             Some(value) => (BUN_BASE_URL_ENV, Some(value)),
             None => (BUN_URL_ALIAS_ENV, lookup(BUN_URL_ALIAS_ENV)),
         };
+        let bun_allow_non_loopback = parse_bun_allow_non_loopback(&lookup)?;
         let bun_base_url = match bun_base_url_value {
-            Some(value) => Some(validate_bun_url(&value, bun_base_url_variable)?),
+            Some(value) => Some(validate_bun_url(
+                &value,
+                bun_base_url_variable,
+                bun_allow_non_loopback,
+            )?),
             None => None,
         };
         let bun_bearer_env =
@@ -435,6 +442,23 @@ impl BootstrapConfig {
             return Err(ConfigError::Invalid {
                 variable: BUN_TOKEN_ENV,
                 reason: format!("requires {BUN_BASE_URL_ENV}"),
+            });
+        }
+        // A reachable-from-the-network bridge without a token is an open
+        // sandbox executor: the outer Bearer is the only authentication it
+        // verifies, so a non-loopback base URL makes the token mandatory. The
+        // error names the URL and the variables, never the token value.
+        if let Some(base_url) = bun_base_url
+            .as_ref()
+            .filter(|url| !is_loopback_endpoint(url))
+            .filter(|_| bun_token.is_none())
+        {
+            return Err(ConfigError::Invalid {
+                variable: BUN_TOKEN_ENV,
+                reason: format!(
+                    "is required for the non-loopback {BUN_BASE_URL_ENV} {base_url}; set \
+                     {BUN_TOKEN_ENV} or {BUN_BEARER_ENV}"
+                ),
             });
         }
         let sandbox = bun_base_url.clone().map(|base_url| SandboxClientConfig {
@@ -716,7 +740,15 @@ pub async fn run_with_telemetry(
     let service = Arc::new(RivetSwarmService::new(
         client,
         store,
-        RivetServiceConfig::default(),
+        RivetServiceConfig {
+            // The standalone environments surface is not actor-owned; the
+            // gateway needs the same bridge the actors use.
+            sandbox: config
+                .sandbox
+                .clone()
+                .map(crate::sandbox::BunSandboxClient::new),
+            ..RivetServiceConfig::default()
+        },
     ));
     let router = build_router(
         AppState::new(service, Arc::new(config.swarm_config())).with_optional_telemetry(telemetry),

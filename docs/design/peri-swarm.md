@@ -118,6 +118,10 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
 | `GET` | `/v1/agents/sessions/{logicalId}/turns/{turnId}` | 官方 `sessions.turns.retrieve`；turn 不属于该会话时 `404 unknown_agent` |
 | `GET` | `/v1/agents/sessions/{logicalId}/subagents` | 官方 `sessions.subagents.list`：按 `(opened_at, id)` 的 keyset 分页（`order` 默认 `desc`，`limit` 默认 20、上限 500）；数据来自 Peri 会话树的全部子线程（含 nested 与 closed，不含 root），`session_id` 是 `logicalId` |
 | `GET` | `/v1/agents/sessions/{logicalId}/subagents/{subagentId}` | 官方 `sessions.subagents.retrieve`；subagent 不属于该会话时 `404 unknown_agent`；`instructions` 恒 `null` |
+| `POST` | `/v1/agents/environments` | 官方 `environments.create`：只接受 `type=openai_hosted` 的空配置；经 Bun 懒预留后写入空 `logical_id` 哨兵绑定；`201` 返回 `EnvironmentInfo`（§4.6） |
+| `GET` | `/v1/agents/environments` | 官方 `environments.list`：按 `logical_env_id` 的 keyset 分页（`after` 排他、`order` 默认 `desc`、`limit` 默认 20、上限 100）；逐项经 Bun 观察状态（§4.6） |
+| `GET` | `/v1/agents/environments/{environmentId}` | 官方 `environments.retrieve`：本部署未预留的 id → `404 unknown_environment`；桥 404 投影为 `failed` 项，桥不可达 → `503`（§4.6） |
+| `GET`/`POST` | `/v1/agents/environments/{environmentId}/files` | 官方资源但未映射：`501 unsupported_contract`（`details.resource="environments.files"`）；没有独立环境 `DELETE`，`DELETE` → `405`（§4.6） |
 | `GET` | `/v1/agents/metrics` | 网关扩展：按会话聚合窗口内 turn 的 token 用量。`start_time`/`end_time` 是 Unix 微秒（默认最近 24 小时；窗口上限 31 天，`start_time > end_time` → `400 invalid_query`），`limit` 1..=500（默认 50）。只返回至少一个带 usage 事实的 turn 的会话，按 `total_tokens` 倒序；`totals` 覆盖整个窗口，扫描上限 5 万行，超出时 `truncated:true` |
 | `GET` | `.../turns/{turnId}/items`、`.../subagents/{id}/items`、`.../subagents/{id}/turns[/{turnId}][/items]`、`.../traces`、`.../artifacts[/{id}][/content]` | 无法映射的官方资源；注册路由并以网关 JSON 错误返回 `404 unsupported_contract`，消息指出资源名 |
 
@@ -658,8 +662,8 @@ logicalEnvId。早期持久行即使为 `none` 存过 logical id，投影时也�
 `swarm_bindings`：`logicalEnvId`、`sandboxId`、`runId`、`workspacePath`。`runId`
 在绑定记录后如实填充；`state` 固定为 `null`：网关只持久化绑定，不跟踪 Bun 的实时
 SRT 启停，表里也没有该列，所以不伪造 `reserved`/`running`。实时状态以 Bun
-`GET /v1/sandboxes/{logicalEnvId}` 为准。会话 `cwd` 是网关工作目录，不是工具执行
-目录；工具在 `sandbox.workspacePath` 下执行。
+`GET /v1/sandboxes/{logicalEnvId}` 为准，由独立的官方环境面读取（§4.6）。会话
+`cwd` 是网关工作目录，不是工具执行目录；工具在 `sandbox.workspacePath` 下执行。
 
 `status` 由会话行、进程内在途 turn 与**当前有效待办**投影：有当前待办为
 `requires_action`；否则有在途 turn（含已受理未开始）为 `in_progress`；行状态
@@ -706,6 +710,71 @@ key 1..=64 字符、value ≤512 字符；`prompt_cache_options.ttl` 只接受 `
 string；显式 `null` 返回 `400 invalid_request`（`details.field="agent.model"`），
 不作为省略处理。`agent.tools: null` 仍是合法的清空声明。
 
+
+### 4.6 官方 environments 面
+
+`/v1/agents/environments` 实现官方 Agents API 的独立环境资源。独立环境与会话
+attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `logical_env_id` 为键；
+两条入口不会产生第二份身份。Bun 桥仍是唯一的状态事实源。
+
+- **创建**：`POST /v1/agents/environments` 的请求体是
+  `{environment:{type:"openai_hosted",...}}`。`type` 缺失 → `400 invalid_request`，
+  非 `openai_hosted`（如 `self_hosted`）→ `422 unsupported_environment`。本部署只
+  实现空配置：`files`、`setup_commands`、`packages`、`network`、`env`、`skills`、
+  `plugins`、`vault_ids`、`capability_directories`、`desktop`、
+  `environment_template_id`、`container_size` 仅在 `[]`/`{}`/`null` 时可接受
+  （客户端显式发送的空集合因此可用）；有值 → `422
+  unsupported_environment_field`，`details.param` 指向 `environment.<field>`；
+  未知键 → `400 unknown_field`。网关生成 `env_<uuidv7>`，以 `lazy:true` 调用
+  Bun `POST /v1/sandboxes`，只取得 sandbox 身份与每 sandbox 的 workspace 分区，
+  不启动 SRT。绑定行以空 `logical_id` 哨兵写入，表示尚未有属主会话。成功响应
+  `201` **直接**返回官方 `EnvironmentInfo`（不是包装对象）：`{id,
+  object:"agent.environment",status,type:"openai_hosted",files:[],plugins:[],
+  skills:[]}`；`sandboxId`、`workspacePath`、`runId`、`mcpUrl` 等桥内部事实永不
+  进入该投影。状态取自预留响应（lazy 预留为 `pending`）。
+- **状态映射**：绑定行只是身份，`status` 来自 Bun
+  `GET /v1/sandboxes/{logical_env_id}`。本网关固定使用一个映射：
+  `reserved`/`starting` → `pending`，`ready` → `ready`，
+  `stopping`/`stopped` → `suspended`，`failed` → `failed`，无法识别的桥值 →
+  `pending`（前向兼容，不猜测）。`error` 是网关扩展（官方 `EnvironmentInfo`
+  没有该字段），只在 `failed` 时出现：桥的 `{code,message}` 原样投影；桥回答 404
+  时投影 `sandbox_not_found`。官方还定义 `connected`/`disconnected`/`expired`，
+  本部署没有对应运行时事实，不伪造。
+- **读取**：`GET /v1/agents/environments/{environmentId}` 先查绑定行；本部署从未
+  预留的 id → `404 unknown_environment`。桥 404 → `200` 的 `failed` 项（身份仍在，
+  工作区已丢失）；桥不可达、超时或 5xx → `503 sandbox_bridge_unavailable`
+  （`details.operation` 指明入口），不返回编造的状态。
+- **重启后的恢复**：桥（独立 `peri-sandbox` 服务）重启后，已预留环境在读取时是
+  `failed` + `sandbox_not_found`，网关**不**自动重预留。恢复路径是创建/附着一个
+  引用该 `environment_id` 的会话：附着会以同一 `logicalEnvId` 重新 POST 桥预留，
+  复用同一 sandboxId 与 workspace。独立环境没有旁路状态，也不需要迁移。
+- **列表**：`GET /v1/agents/environments` 按 `logical_env_id` keyset 分页，
+  `after` 在所选顺序上排他，`order` 默认 `desc`，`limit` 1..=100、默认 20——
+  每个环境需要一次桥观察，页大小因此独立有界（N+1 是设计，不是意外）。`type`
+  只接受 `openai_hosted`，其他值 `422 unsupported_environment`；未知查询参数、
+  越界 limit、非法 order → `400 invalid_query`。页型是官方
+  `CursorPage<EnvironmentInfo>`：`{object:"list",data,first_id,last_id,has_more}`，
+  空页的 `first_id`/`last_id` 为 `null`。单个环境的桥 404 投影为 `failed` 项；
+  任一环境的传输/5xx 失败使整页 `503`，不把失败页混成本地状态。
+- **附着**：`POST /v1/agents/sessions` 用
+  `environment:{type:"openai_hosted",environment_id:"env_..."}` 引用。id 必须已在
+  本部署绑定，否则 `400 invalid_input`（`details.reason="not_bound"`），不会隐式
+  创建新环境。附着复用同一绑定，首个会话把空 `logical_id` 原子替换为自己的
+  `logicalId`；同一环境随后可被多会话顺序复用。会话投影仍只是 `{type,id}`
+  （§4.5），不新增官方字段。
+- **不支持面**：`GET|POST /v1/agents/environments/{id}/files` 在 Bearer 门禁之后
+  返回 `501 unsupported_contract`（`details.resource="environments.files"`）；
+  官方没有独立环境 `DELETE`，网关也不注册，`DELETE` → `405`。会话删除沿用既有
+  绑定清理规则：最后一个引用会话删除后绑定行被删除，该环境不再列出；只有从未
+  被 attach 的独立环境由 `logical_id=""` 哨兵保留。本部署没有 schema 迁移，也
+  没有属主标记来区分「独立创建」与「匿名会话环境」，因此不承诺会话删除后环境
+  仍然存在。
+- **安全边界**：官方投影与错误体不包含 sandbox 身份、workspace 路径、内部 MCP
+  URL 或任何凭据；外层 Bun Bearer 只存在于部署配置和桥请求头。桥必须只对内部
+  网络开放，不构成第二个公开入口；跨容器地址需要部署显式开启
+  `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK` 并配置外层 token，网关仍拒绝
+  `0.0.0.0`/`::` 与公网字面地址。独立环境的 MCP 仍由会话 attach 后经内部
+  `workspace` 条目使用。
 
 ## 5. MCP 注入
 

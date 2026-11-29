@@ -40,11 +40,11 @@ use super::runtime::{
 };
 use crate::domain::{
     new_root_session_id, turn_id_for_item, ActorKey, AgentMetrics, ApprovalDecision, Disposition,
-    EnvironmentKind, EnvironmentRef, ErrorCode, ErrorKind, EventCursor, InputKind, InputMode,
-    InputOutcome, InputState, InputSubmission, ItemPage, ItemsWindow, LogicalId, McpToolSpec,
-    MetricsWindow, OfficialSubagent, OfficialTurn, SandboxView, SessionPage, SessionState,
-    SessionView, SessionsWindow, StreamEvent, SubagentPage, SubagentRecord, SubagentsWindow,
-    SwarmError, TurnPage, TurnView, TurnsWindow,
+    EnvironmentKind, EnvironmentPage, EnvironmentRef, EnvironmentsWindow, ErrorCode, ErrorKind,
+    EventCursor, InputKind, InputMode, InputOutcome, InputState, InputSubmission, ItemPage,
+    ItemsWindow, LogicalId, McpToolSpec, MetricsWindow, OfficialEnvironment, OfficialSubagent,
+    OfficialTurn, SandboxView, SessionPage, SessionState, SessionView, SessionsWindow, StreamEvent,
+    SubagentPage, SubagentRecord, SubagentsWindow, SwarmError, TurnPage, TurnView, TurnsWindow,
 };
 use crate::sandbox::{BunSandboxClient, SandboxClientError, SandboxMcpBinding};
 use crate::service::official_items::item_page;
@@ -646,14 +646,14 @@ impl AcpSwarmService {
             return Ok(None);
         }
         let Some(env_id) = row.environment.id.as_deref() else {
-            return Err(SwarmError::upstream_unavailable("sandbox_binding_missing"));
+            return Err(environment_not_bound_error());
         };
         let bound = self
             .store
             .swarm_get_binding(env_id)
             .await
             .map_err(|error| store_failure("get_binding", error))?
-            .ok_or_else(|| SwarmError::upstream_unavailable("sandbox_binding_missing"))?;
+            .ok_or_else(environment_not_bound_error)?;
         let client = self.config.sandbox.as_ref().ok_or_else(|| {
             SwarmError::new(
                 ErrorKind::Unavailable,
@@ -2319,6 +2319,35 @@ impl SwarmService for AcpSwarmService {
         let live = hub.sender.subscribe();
         EventSubscription::new(Vec::new(), live, hub.tail)
     }
+
+    async fn create_environment(&self) -> Result<OfficialEnvironment, SwarmError> {
+        crate::service::environments::create(self.store.as_ref(), self.config.sandbox.as_ref())
+            .await
+    }
+
+    async fn get_environment(
+        &self,
+        environment_id: &str,
+    ) -> Result<OfficialEnvironment, SwarmError> {
+        crate::service::environments::get(
+            self.store.as_ref(),
+            self.config.sandbox.as_ref(),
+            environment_id,
+        )
+        .await
+    }
+
+    async fn list_environments(
+        &self,
+        window: EnvironmentsWindow,
+    ) -> Result<EnvironmentPage, SwarmError> {
+        crate::service::environments::list(
+            self.store.as_ref(),
+            self.config.sandbox.as_ref(),
+            &window,
+        )
+        .await
+    }
 }
 
 /// A caller-reserved root id must be the shape Peri accepts (UUIDv7).
@@ -2387,12 +2416,32 @@ fn check_environment_identity(
     Ok(())
 }
 
+/// A reattach must never mint a fresh environment for an existing session.
+///
+/// A hosted session whose stored environment id is absent, or whose binding no
+/// longer exists, is a `404`: the workspace identity is gone and silently
+/// reserving a new one would move the session onto a different filesystem.
+fn environment_not_bound_error() -> SwarmError {
+    SwarmError::new(
+        ErrorKind::NotFound,
+        ErrorCode::UnknownEnvironment,
+        "the session environment is not bound in this deployment",
+    )
+    .with_details(json!({
+        "field": "environment.environment_id",
+        "reason": "not_bound",
+    }))
+}
+
 /// Map a Bun bridge failure to the HTTP contract without echoing credentials or
 /// the bridge response body.
 fn sandbox_bridge_error(error: SandboxClientError) -> SwarmError {
     tracing::warn!(error = %error, "bun sandbox bridge call failed");
     let (status, upstream_code, reason) = match error {
         SandboxClientError::Unavailable(_) => (None, None, "unreachable"),
+        SandboxClientError::NotFound => {
+            (Some(404), Some("sandbox_not_found".to_owned()), "not_found")
+        }
         SandboxClientError::Rejected {
             status,
             code,

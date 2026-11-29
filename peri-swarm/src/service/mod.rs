@@ -4,6 +4,7 @@
 //! with an ACP-backed actor service that implements the same trait; the HTTP
 //! layer never branches on which implementation is present.
 
+pub(crate) mod environments;
 mod in_memory;
 pub(crate) mod official_items;
 pub(crate) mod subagents;
@@ -24,11 +25,12 @@ use tokio::sync::broadcast;
 pub use crate::actor::reader::ApprovalReceipt;
 
 use crate::domain::{
-    AgentMetrics, EnvironmentKind, EventCursor, InputOutcome, InputSubmission, ItemPage,
-    ItemsWindow, LogicalId, McpToolSpec, MetricsWindow, OfficialEvent, OfficialMessageItem,
-    OfficialSession, OfficialSubagent, OfficialTurn, PromptCacheOptions, SessionPage, SessionState,
-    SessionStatus, SessionView, SessionsWindow, StreamEvent, SubagentPage, SubagentsWindow,
-    SwarmError, TurnPage, TurnStatus, TurnsWindow,
+    AgentMetrics, EnvironmentKind, EnvironmentPage, EnvironmentsWindow, EventCursor, InputOutcome,
+    InputSubmission, ItemPage, ItemsWindow, LogicalId, McpToolSpec, MetricsWindow,
+    OfficialEnvironment, OfficialEvent, OfficialMessageItem, OfficialSession, OfficialSubagent,
+    OfficialTurn, PromptCacheOptions, SessionPage, SessionState, SessionStatus, SessionView,
+    SessionsWindow, StreamEvent, SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnStatus,
+    TurnsWindow,
 };
 use crate::store::{store_failure, SwarmSessionRow, SwarmStore};
 
@@ -1513,6 +1515,38 @@ pub trait SwarmService: Send + Sync {
         decision: crate::domain::ApprovalDecision,
         input_id: Option<String>,
     ) -> Result<ApprovalReceipt, SwarmError>;
+
+    /// Official `environments.create`: reserve one standalone hosted
+    /// environment (`env_<uuidv7>`) without starting SRT.
+    ///
+    /// The default refuses with `503 sandbox_bridge_unavailable`: the
+    /// in-memory fake owns no Bun bridge, and an environment must never be
+    /// invented without the bridge that hosts its workspace.
+    async fn create_environment(&self) -> Result<OfficialEnvironment, SwarmError> {
+        Err(SwarmError::sandbox_bridge_unavailable("create_environment"))
+    }
+
+    /// Official `environments.retrieve`: observe one known environment.
+    ///
+    /// An unknown id is `404 unknown_environment`; an existing binding whose
+    /// bridge entry is gone projects as `failed` (`sandbox_not_found`).
+    async fn get_environment(
+        &self,
+        _environment_id: &str,
+    ) -> Result<OfficialEnvironment, SwarmError> {
+        Err(SwarmError::sandbox_bridge_unavailable("get_environment"))
+    }
+
+    /// Official `environments.list`: one id-keyset page.
+    ///
+    /// Every item is observed through the bridge, so a bridge failure fails the
+    /// page with `503` instead of returning a partly invented status.
+    async fn list_environments(
+        &self,
+        _window: EnvironmentsWindow,
+    ) -> Result<EnvironmentPage, SwarmError> {
+        Err(SwarmError::sandbox_bridge_unavailable("list_environments"))
+    }
 }
 
 #[cfg(test)]
