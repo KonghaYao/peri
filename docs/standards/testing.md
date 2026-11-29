@@ -455,10 +455,10 @@ worldDrift 压到 0。通用 re-anchor 脚本已被 ref + source-anchored 取代
 
 ### 8.4 CI nextest profile 与超时护栏
 
-CI 的 Rust 测试是「一次主调用（`--workspace --profile ci`，排除 Compact 四套对抗）+ 四次逐 binary 门禁」；配置在 [.config/nextest.toml](../../.config/nextest.toml)，执行范围由 `scripts/ci-test-inventory.sh --check` 与 workflow 双向核对。`[profile.ci]` 继承 `[profile.default]` 的 `default-filter`、`overrides` 与 `test-groups`，只追加护栏：
+CI 的 Rust 测试由五次 nextest 调用（一次主调用 `--workspace --profile ci`，排除 Compact 四套对抗；再加四次逐 binary 门禁）与 Linux 的 PostgreSQL 契约步骤（`cargo test --ignored`，不经 nextest profile）组成；配置在 [.config/nextest.toml](../../.config/nextest.toml)，执行范围由 `scripts/ci-test-inventory.sh --check` 与 workflow 双向核对。`[profile.ci]` 继承 `[profile.default]` 的 `default-filter`、`overrides` 与 `test-groups`，只追加护栏：
 
 - `slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }`：单测试超过 60s 标记 slow，累计约 120s 后终止，再留 10s 收集输出（Windows 忽略 grace）。挂起用例按失败暴露，不等到 job 的 `timeout-minutes`。
-- `global-timeout = "50m"`：整轮测试上限；job 的 60 分钟仍是最后兜底。
+- `global-timeout = "50m"`：**单次 nextest 运行**的上限。每个 job 依次启动的这五次 nextest 各自独立计时、互不累加；Linux 的 PostgreSQL 契约步骤用 `cargo test`，也在此上限之外。job 的 `timeout-minutes: 60` 覆盖整个 job（含上述全部步骤），才是最后兜底。
 - `retries = 0`、`fail-fast = false`：不用重试掩盖 flake，一次挂起也不遮蔽其余用例的失败。
 
 已确认超过 120s 的用例在 `[[profile.ci.overrides]]` 放宽到 2×120s，按测试名精确匹配（`#[path]` 引入的模块名不等于文件名，例如 `kit::steer_consumer::tests`）。新增 override 前先确认过滤器实际命中的测试，不要按包整体放宽。
