@@ -124,7 +124,20 @@ async fn main() -> Result<()> {
     println!("pgx: data directory {}.", data_dir.display());
     let _ = std::io::stdout().flush();
 
-    shutdown_signal().await;
+    // `PostgreSQL::status()` only checks that postmaster.pid exists, and a
+    // crashed server can leave a stale pid file behind. Track the pid itself so
+    // the entrypoint notices an unexpected exit and stops the stack.
+    let mut monitor = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        tokio::select! {
+            _ = shutdown_signal() => break,
+            _ = monitor.tick() => {
+                if !postgres_running(&data_dir) {
+                    bail!("PostgreSQL stopped unexpectedly");
+                }
+            }
+        }
+    }
     eprintln!("pgx: stopping PostgreSQL");
     postgres.stop().await.context("stop embedded PostgreSQL")?;
     Ok(())
@@ -179,14 +192,32 @@ fn load_or_create_password(password_file: &Path, data_dir: &Path) -> Result<Stri
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let password = random_hex(32)?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(password_file)
-        .with_context(|| format!("create password file {}", password_file.display()))?;
-    file.write_all(password.as_bytes())
-        .with_context(|| format!("write password file {}", password_file.display()))?;
+    // Publish a complete file under a private temporary name. A failed or
+    // interrupted write must not leave an empty password file behind: the next
+    // start would reject it even though no cluster was initialized.
+    let tmp = password_file.with_extension(format!("tmp.{}", std::process::id()));
+    let write = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("create password file {}", tmp.display()))?;
+        file.write_all(password.as_bytes())
+            .with_context(|| format!("write password file {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync password file {}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = write {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp, password_file) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error)
+            .with_context(|| format!("publish password file {}", password_file.display()));
+    }
     Ok(password)
 }
 
@@ -213,6 +244,28 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(&tmp, path)
         .with_context(|| format!("rename {} to {}", tmp.display(), path.display()))?;
     Ok(())
+}
+
+/// Check the pid from `postmaster.pid` against `/proc`; a stale pid file left
+/// by a crashed server must not look like a live server. A killed postgres can
+/// linger as a zombie until it is reaped, so a zombie state counts as stopped.
+fn postgres_running(data_dir: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(data_dir.join("postmaster.pid")) else {
+        return false;
+    };
+    let Some(pid) = contents
+        .lines()
+        .next()
+        .and_then(|line| line.trim().parse::<u32>().ok())
+    else {
+        return false;
+    };
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    stat.rsplit_once(") ")
+        .and_then(|(_, rest)| rest.chars().next())
+        .is_some_and(|state| state != 'Z')
 }
 
 #[cfg(unix)]

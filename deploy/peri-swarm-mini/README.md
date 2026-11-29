@@ -26,17 +26,20 @@
 ```bash
 cd deploy/peri-swarm-mini
 cp .env.example .env
+chmod 600 .env                    # 里面有 API key
+chmod 700 config                  # 其他本机用户不能进入这个目录
 cp config/settings.example.json config/settings.json
 # 编辑 .env 的 PERI_SWARM_API_KEY，编辑 config/settings.json 的 provider / model / key
-chmod 644 config/settings.json   # 容器以 UID 10001 读取这个 secret 文件
+chmod 644 config/settings.json    # 容器以 UID 10001 读取 secret；目录已限制遍历
 
-docker compose up -d --build
+docker compose up -d --build --wait
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-`/healthz` 不需要鉴权；其余 `/v1/*` 请求必须带
-`Authorization: Bearer <PERI_SWARM_API_KEY>`。宿主 `8080` 已被占用时，在
-`.env` 里改 `PERI_SWARM_PORT`。
+`config/settings.json` 在宿主上是 Compose secret 的 bind-mount 源，Compose 不会
+收紧它；用 `config` 目录的 `0700` 权限阻止其他本机用户读取。`/healthz` 不需要
+鉴权；其余 `/v1/*` 请求必须带 `Authorization: Bearer <PERI_SWARM_API_KEY>`。
+宿主 `8080` 已被占用时，在 `.env` 里改 `PERI_SWARM_PORT`。
 
 首次启动会从网关卷里解出内嵌的 PostgreSQL 安装包，并初始化
 `peri_session` / `peri_swarm_state` 两个空库。之后重启直接复用卷里的数据。
@@ -120,6 +123,9 @@ docker compose exec peri-swarm-mini sh -lc '
   （`0600`）；
 - `POST /v1/agents/sessions`（`environment.type=none`）返回 201；重启后
   `GET /v1/agents/sessions` 仍返回同一会话，machine-id 不变；
-- `docker compose stop` 退出码为 0，日志出现 `pgx: stopping PostgreSQL`。
+- `docker compose stop` 退出码为 0，日志出现 `shutdown signal received` 与
+  `pgx: stopping PostgreSQL`；
+- 杀掉 postmaster 后 `pgx` 报 `PostgreSQL stopped unexpectedly`，entrypoint
+  停止整个栈，容器按 `restart: unless-stopped` 重启并恢复 `/healthz`。
 
 hosted 沙箱与遥测不在上述验收范围内。

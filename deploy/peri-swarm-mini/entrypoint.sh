@@ -47,10 +47,18 @@ chmod 600 "$BUILD_TMP"
 mv "$BUILD_TMP" "$SETTINGS_PATH"
 
 # The gateway requires a stable machine id; mini runs exactly one replica, but
-# the id still has to survive restarts.
+# the id still has to survive restarts. Publish a complete file: an interrupted
+# first start must not leave an empty machine-id that every later start rejects.
 MACHINE_ID_FILE="$HOME_DIR/machine-id"
 if [ ! -s "$MACHINE_ID_FILE" ]; then
-    (set -C; cat /proc/sys/kernel/random/uuid > "$MACHINE_ID_FILE") 2>/dev/null || true
+    tmp="$MACHINE_ID_FILE.tmp.$$"
+    if cat /proc/sys/kernel/random/uuid > "$tmp"; then
+        chmod 600 "$tmp"
+        # Hard-link instead of rename: it creates the target only when it is
+        # still missing, so a valid id is never replaced.
+        ln "$tmp" "$MACHINE_ID_FILE" 2>/dev/null || true
+    fi
+    rm -f "$tmp"
 fi
 MACHINE_ID=$(tr -d '[:space:]' < "$MACHINE_ID_FILE")
 case "$MACHINE_ID" in
@@ -66,9 +74,9 @@ SWARM_PID=""
 PGX_PID=""
 
 stop_child() {
-    local pid="$1"
+    local pid="$1" signal="${2:-TERM}"
     [ -n "$pid" ] || return 0
-    if ! kill -TERM "$pid" 2>/dev/null; then
+    if ! kill -"$signal" "$pid" 2>/dev/null; then
         wait "$pid" 2>/dev/null || true
         return 0
     fi
@@ -98,8 +106,10 @@ stop_child() {
 
 cleanup() {
     trap - TERM INT EXIT
-    stop_child "$SWARM_PID"
-    stop_child "$PGX_PID"
+    # The gateway only runs its drain-and-close path for SIGINT
+    # (tokio::signal::ctrl_c); SIGTERM would kill it without closing the stores.
+    stop_child "$SWARM_PID" INT
+    stop_child "$PGX_PID" TERM
 }
 trap cleanup EXIT
 trap 'cleanup; exit 0' TERM INT
