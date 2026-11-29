@@ -88,7 +88,7 @@ mod session_shape_tests;
 #[path = "session_history_page_test.rs"]
 mod session_history_page_tests;
 
-// History V2 的完整回放与 frozen 读取夹具；与 V1 分页测试并存。
+// History V2 的完整回放与 frozen 读取夹具；分页与边界读取见 session_history_page_test.rs。
 #[cfg(test)]
 #[path = "session_history_replay_test.rs"]
 mod session_history_replay_tests;
