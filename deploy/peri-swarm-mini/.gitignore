@@ -1,0 +1,6 @@
+# Compose 环境文件；从 .env.example 复制。
+.env
+# 允许提交模板（根 .gitignore 忽略了 .env.*）。
+!.env.example
+# 模型 provider 配置；从 config/settings.example.json 复制。
+config/settings.json
