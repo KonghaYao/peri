@@ -392,6 +392,110 @@ async fn test_glob_symlink_loop_terminates() {
     assert!(result.contains("a.rs"), "应找到 a.rs: {result}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn test_glob_confined_rejects_symlink_prefix_escape() {
+    use std::os::unix::fs;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("real")).unwrap();
+    std::fs::write(dir.path().join("real/inner.rs"), "").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "").unwrap();
+    fs::symlink(outside.path(), dir.path().join("link_outside")).unwrap();
+    let tool = GlobFilesTool::with_policy(dir.path().to_str().unwrap(), true);
+
+    // pattern 静态前缀 `link_outside` 是指向工作区外的 symlink：收窄后的遍历根
+    // 会被 walkdir 当作根路径跟随，必须在遍历前用 canonical 路径拒绝。
+    for input in [
+        serde_json::json!({"pattern": "link_outside/*.txt"}),
+        serde_json::json!({"pattern": "link_outside/*.txt", "path": "."}),
+    ] {
+        let error = tool
+            .invoke(input.clone(), peri_agent::tools::ToolContext::new(&[], "."))
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("path is outside the workspace root"),
+            "应返回工作区约束错误: {message}"
+        );
+        assert!(
+            !message.contains("secret.txt"),
+            "错误信息不得泄漏外部文件: {message}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_glob_confined_allows_symlink_prefix_inside_workspace() {
+    use std::os::unix::fs;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("real")).unwrap();
+    std::fs::write(dir.path().join("real/inner.rs"), "").unwrap();
+    fs::symlink(dir.path().join("real"), dir.path().join("link_inside")).unwrap();
+    let tool = GlobFilesTool::with_policy(dir.path().to_str().unwrap(), true);
+    let result = tool
+        .invoke(
+            serde_json::json!({"pattern": "link_inside/*.rs"}),
+            peri_agent::tools::ToolContext::new(&[], "."),
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.contains("link_inside/inner.rs"),
+        "工作区内 symlink 前缀仍应可收窄遍历: {result}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_glob_confined_symlink_prefix_from_subdirectory_stays_inside_workspace() {
+    use std::os::unix::fs;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("real")).unwrap();
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("real/inner.rs"), "").unwrap();
+    // 搜索根是工作区子目录，前缀 symlink 指向工作区内另一个目录：
+    // 边界必须是 canonical 工作区根，而不是 search_root。
+    fs::symlink("../real", dir.path().join("sub/link")).unwrap();
+    let tool = GlobFilesTool::with_policy(dir.path().to_str().unwrap(), true);
+    let result = tool
+        .invoke(
+            serde_json::json!({"pattern": "link/*.rs", "path": "sub"}),
+            peri_agent::tools::ToolContext::new(&[], "."),
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.contains("link/inner.rs"),
+        "工作区内跨子目录的 symlink 前缀不应被判越界: {result}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_glob_unconfined_traverses_symlink_prefix_outside() {
+    use std::os::unix::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("outside.txt"), "").unwrap();
+    fs::symlink(outside.path(), dir.path().join("link_outside")).unwrap();
+    // 非 confined 保持历史行为：不校验 symlink 前缀边界（该逃逸只由沙箱模式兜底）。
+    let tool = GlobFilesTool::new(dir.path().to_str().unwrap());
+    let result = tool
+        .invoke(
+            serde_json::json!({"pattern": "link_outside/*.txt"}),
+            peri_agent::tools::ToolContext::new(&[], "."),
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.contains("link_outside/outside.txt"),
+        "unconfined 应保留旧行为: {result}"
+    );
+}
+
 // ─── 排序与截断（确定性，显式 mtime，不依赖墙钟）────────────────
 
 #[tokio::test]

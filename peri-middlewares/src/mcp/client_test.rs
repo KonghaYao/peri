@@ -644,6 +644,7 @@ fn test_persistent_cache_is_disabled_for_authenticated_servers() {
         system_mcp: None,
         system_mcp_tools: None,
         system_mcp_timeout: None,
+        workspace_path: None,
         source: None,
     };
     let pool = McpClientPool::new_empty();
@@ -726,6 +727,7 @@ fn test_tools_cache_eligible_requires_version_and_allowed_policy() {
         system_mcp: None,
         system_mcp_tools: None,
         system_mcp_timeout: None,
+        workspace_path: None,
         source: None,
     };
     let pool = McpClientPool::new_empty();

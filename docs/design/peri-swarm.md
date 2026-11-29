@@ -785,11 +785,17 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
   新属主标记。两条遗留的 `logical-env-state-*` 绑定由运营使用此 DELETE 清理，前提是
   逐条核实没有会话引用且桥返回 `404 sandbox_not_found`；不由升级自动清理。
 - **会话删除**：最后一个引用会话删除后绑定行被移除。ACP child 关闭后重新读取绑定，
-  仅当绑定不存在或仍指向被删会话时尽力停止 hosted 沙箱；有其他属主或环境为 `none`
-  时不停止。停止失败只告警，不改变 `200 SessionDeleted`。独立创建与匿名会话环境
+  仅当绑定不存在时尽力停止 hosted 沙箱；绑定仍存在（属主为其它会话，或同 id 替换会话
+  的并发 create 重新占用）或复核读失败时不停止。停止失败只告警，不改变
+  `200 SessionDeleted`。独立创建与匿名会话环境
   attach 后不可区分，因此不承诺最后一个会话删除后仍能列出该环境。
-- **预留失败清理与竞态**：独立创建写绑定失败，或匿名 hosted 会话预留后首次持久化失败，
-  都尽力停止预留；停机失败只告警，返回原存储错误。已持久化的 `creating` 行仍走原恢复路径。
+- **预留失败清理与竞态**：独立环境创建失败按上文的绑定核对规则处理（绑定已存在 → 按
+  成功返回；确认不存在才 `deleteData` 释放；核对失败 → 保留并返回原存储错误），不受本
+  条覆盖。匿名 hosted 会话预留后的首次持久化失败：`Conflict` 是确定性回滚（同一
+  `logicalId` 并发创建失败），释放本次预留；其它错误复核会话行——行引用本次预留的环境
+  → 保留，行引用其它环境 → 释放本次预留；复核不存在或读失败（`COMMIT` 结果未知，
+  不能证明回滚）→ 保留沙箱。停机失败只告警，返回原存储错误。已持久化的 `creating`
+  行仍走原恢复路径。
   桥与数据库不在同一个事务里：环境 DELETE 的检查与停机之间有并发 attach 窗口，
   最终条件删除会保留新增引用的绑定，但不能撤销已发出的停机；会话 DELETE 的重查与
   桥停机之间也不持有跨进程锁。没有 fencing 或跨系统补偿。
@@ -822,9 +828,13 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
 
 Bun 沙箱以内部 MCP 条目注入：名称固定 `workspace`，URL 为
 `<bun>/sandboxes/<logicalEnvId>/mcp`，`Authorization` 只在内存中拼装，条目带
-`_meta.peri.swarmSandbox=true`。Peri 将「`workspace` + http url」识别为
+`_meta.peri.swarmSandbox=true` 与 `_meta["peri.workspacePath"]=<绑定
+sandbox.workspacePath>`。该路径是桥报告的**沙箱内**工作区根，网关只把它转交给
+agent 可见的环境块（`Working directory`），绝不当作宿主目录使用；会话操作 `cwd`
+仍是网关工作目录。Peri 将「`workspace` + http url」识别为
 `WorkspaceRemote` 系统 MCP；条目顺序为 workspace 在前、调用方声明随后，空集合时
-省略 `mcpServers` 键。
+省略 `mcpServers` 键。只有非空绝对路径被接受，缺失或非法时环境块回落会话 `cwd`，
+且不拒绝会话；已冻结到持久快照中的旧环境块不会因该值改变而重写。
 
 宿主装配固定 `bare=false` 且关闭 builtin MCP、stdio MCP、cron、plugins 与 settings
 hooks；远程 workspace 与调用方声明的 server 是唯一的 MCP 面。宿主同时显式声明

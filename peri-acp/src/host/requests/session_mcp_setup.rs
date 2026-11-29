@@ -14,11 +14,26 @@ use crate::transport::types::AcpError;
 /// 键名沿用 ACP 消息中 peri 扩展的点号命名（如 `peri.instructions`）。
 const SUBSCRIPTIONS_META_KEY: &str = "peri.subscriptions";
 
+/// ACP `_meta` 中的沙箱可见工作区根（网关 `workspace` 条目携带）。
+///
+/// 该值是沙箱内的路径，只用于渲染 agent 可见的环境块；网关宿主路径仍取会话
+/// `cwd`。缺失或非法时忽略，不影响会话。
+const WORKSPACE_PATH_META_KEY: &str = "peri.workspacePath";
+
 fn with_meta_subscriptions(meta: Option<&Map<String, Value>>, mut entry: Value) -> Value {
     if let Some(subscriptions) = meta.and_then(|meta| meta.get(SUBSCRIPTIONS_META_KEY)) {
         entry["subscriptions"] = subscriptions.clone();
     }
     entry
+}
+
+/// 读取 `_meta["peri.workspacePath"]`：只接受**非空绝对路径**。
+///
+/// 空串、相对路径与非字符串一律返回 `None`（回落会话 cwd），不报错——这是
+/// 渲染提示，不是会话准入条件。
+fn workspace_path_from_meta(meta: Option<&Map<String, Value>>) -> Option<String> {
+    let path = meta?.get(WORKSPACE_PATH_META_KEY)?.as_str()?;
+    (!path.is_empty() && path.starts_with('/')).then(|| path.to_owned())
 }
 
 pub(super) fn session_mcp_servers(
@@ -34,7 +49,7 @@ pub(super) fn session_mcp_servers(
     for entry in entries {
         let server: McpServer = serde_json::from_value(entry.clone())
             .map_err(|error| AcpError::new(-32602, format!("Invalid mcpServers entry: {error}")))?;
-        let (name, mut config) = match server {
+        let (name, mut config, meta) = match server {
             McpServer::Http(http) => {
                 if !http.url.starts_with("https://") && !http.url.starts_with("http://") {
                     return Err(AcpError::new(-32602, "HTTP MCP URL must use http or https"));
@@ -44,25 +59,27 @@ pub(super) fn session_mcp_servers(
                     .into_iter()
                     .map(|h| (h.name, h.value))
                     .collect();
+                let meta = http.meta;
                 let config: McpServerConfig = serde_json::from_value(with_meta_subscriptions(
-                    http.meta.as_ref(),
+                    meta.as_ref(),
                     serde_json::json!({"url": http.url, "headers": headers}),
                 ))
                 .map_err(|error| {
                     AcpError::new(-32602, format!("Invalid HTTP MCP server: {error}"))
                 })?;
-                (http.name, config)
+                (http.name, config, meta)
             }
             McpServer::Stdio(stdio) => {
                 let env: HashMap<_, _> = stdio.env.into_iter().map(|e| (e.name, e.value)).collect();
+                let meta = stdio.meta;
                 let config: McpServerConfig = serde_json::from_value(with_meta_subscriptions(
-                    stdio.meta.as_ref(),
+                    meta.as_ref(),
                     serde_json::json!({"command": stdio.command, "args": stdio.args, "env": env}),
                 ))
                 .map_err(|error| {
                     AcpError::new(-32602, format!("Invalid stdio MCP server: {error}"))
                 })?;
-                (stdio.name, config)
+                (stdio.name, config, meta)
             }
             McpServer::Acp(_) => continue,
             _ => return Err(AcpError::new(-32602, "Unsupported MCP transport")),
@@ -82,6 +99,8 @@ pub(super) fn session_mcp_servers(
         if name == "workspace" {
             config.source = Some(ConfigSource::WorkspaceRemote);
             config.system_mcp = Some(true);
+            // 沙箱可见工作区根：只影响 agent 可见的环境块，不改变会话 cwd。
+            config.workspace_path = workspace_path_from_meta(meta.as_ref());
         }
         if servers.insert(name.clone(), config).is_some() {
             return Err(AcpError::new(
@@ -176,6 +195,72 @@ mod acp_setup_tests {
         ]}))
         .unwrap();
         assert!(servers["im"].subscriptions.is_none());
+    }
+
+    #[test]
+    fn workspace_meta_path_is_captured_for_the_workspace_entry() {
+        let servers = session_mcp_servers(&serde_json::json!({"mcpServers": [
+            {
+                "type": "http",
+                "name": "workspace",
+                "url": "https://example.test/mcp",
+                "headers": [],
+                "_meta": {
+                    "peri.swarmSandbox": true,
+                    "peri.workspacePath": "/var/lib/peri-sandbox/s/sbx_0123456789abcdef/workspace"
+                }
+            }
+        ]}))
+        .unwrap();
+        assert_eq!(
+            servers["workspace"].workspace_path.as_deref(),
+            Some("/var/lib/peri-sandbox/s/sbx_0123456789abcdef/workspace")
+        );
+        // 运行期事实：不得出现在序列化（wire）视图里。
+        let wire = serde_json::to_value(&servers["workspace"]).unwrap();
+        assert!(wire.get("workspace_path").is_none(), "{wire}");
+        assert!(wire.get("workspacePath").is_none(), "{wire}");
+    }
+
+    #[test]
+    fn workspace_meta_path_is_ignored_for_non_workspace_entries() {
+        let servers = session_mcp_servers(&serde_json::json!({"mcpServers": [
+            {
+                "type": "http",
+                "name": "im",
+                "url": "https://im.test/mcp",
+                "headers": [],
+                "_meta": {"peri.workspacePath": "/var/lib/peri-sandbox/s/sbx_0123/workspace"}
+            }
+        ]}))
+        .unwrap();
+        assert!(servers["im"].workspace_path.is_none());
+    }
+
+    #[test]
+    fn empty_or_relative_workspace_meta_path_is_ignored_without_failing() {
+        for hint in [
+            serde_json::json!(""),
+            serde_json::json!("relative/workspace"),
+            serde_json::json!(42),
+            serde_json::json!({"path": "/var/lib/peri-sandbox/workspace"}),
+            serde_json::Value::Null,
+        ] {
+            let servers = session_mcp_servers(&serde_json::json!({"mcpServers": [
+                {
+                    "type": "http",
+                    "name": "workspace",
+                    "url": "https://example.test/mcp",
+                    "headers": [],
+                    "_meta": {"peri.workspacePath": hint}
+                }
+            ]}))
+            .expect("invalid hint must not fail the session");
+            assert!(
+                servers["workspace"].workspace_path.is_none(),
+                "hint {hint} must fall back to the session cwd"
+            );
+        }
     }
 
     #[test]

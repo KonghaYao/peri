@@ -68,6 +68,12 @@ const META_EXTRA: &str = "peri.openai.extra";
 pub const WORKSPACE_MCP_SERVER_NAME: &str = "workspace";
 /// Marks the internally injected entry; caller entries never carry it.
 const META_SWARM_SANDBOX: &str = "peri.swarmSandbox";
+/// Sandbox-visible workspace root of the bound environment.
+///
+/// It is the bridge's `workspacePath` as seen **inside** the sandbox, so the host
+/// can point the agent-visible environment block at the directory its tools
+/// actually run in. It is never a gateway host path.
+const META_WORKSPACE_PATH: &str = "peri.workspacePath";
 
 /// Everything one child needs that the service already validated.
 #[derive(Clone)]
@@ -236,6 +242,11 @@ fn mcp_server_entry(tool: &McpToolSpec) -> Value {
 /// The URL is the Bun bridge proxy (`<bun>/sandboxes/<logicalEnvId>/mcp`); the
 /// `Authorization` value is the deployment's outer Bun token and is only
 /// assembled in memory. `_meta.peri.swarmSandbox` marks the entry as internal.
+///
+/// `_meta["peri.workspacePath"]` carries the binding's workspace path. That value
+/// is the **sandbox-visible** root the bridge reports; the gateway must never use
+/// it as a host directory. The host forwards it to the agent's environment block
+/// so the reported working directory matches where the sandbox tools execute.
 fn workspace_mcp_entry(binding: &SandboxMcpBinding) -> Value {
     let mut headers = Vec::new();
     if let Some(token) = binding.token.as_deref() {
@@ -247,7 +258,10 @@ fn workspace_mcp_entry(binding: &SandboxMcpBinding) -> Value {
         "url": binding.mcp_url,
         "headers": headers,
     });
-    entry["_meta"] = json!({ META_SWARM_SANDBOX: true });
+    entry["_meta"] = json!({
+        META_SWARM_SANDBOX: true,
+        META_WORKSPACE_PATH: binding.workspace_path.display().to_string(),
+    });
     entry
 }
 

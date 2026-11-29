@@ -237,6 +237,7 @@ fn builtin_entry(instance: &BuiltinMcpInstance) -> McpServerConfig {
         system_mcp: Some(true),
         system_mcp_tools: Some(declared_direct_original_names(instance)),
         system_mcp_timeout: None,
+        workspace_path: None,
         source: Some(ConfigSource::Builtin {
             instance: instance.instance.to_string(),
         }),
