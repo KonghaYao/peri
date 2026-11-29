@@ -212,7 +212,11 @@ pub const AGENT_COL_TURNS: &str = "Turns";
 pub const AGENT_COL_LAST_ACTIVE: &str = "Last active";
 
 /// Exact truncation notice required by the gateway contract.
-pub const AGENT_METRICS_TRUNCATED: &str = "Window truncated; totals cover the newest 500 sessions.";
+///
+/// The gateway caps a scan at its newest 50,000 turns (`MAX_METRIC_TURNS`),
+/// counts only turns whose usage decodes, then returns the top sessions by
+/// total tokens; the 500 here is the requested session `limit`, not the window.
+pub const AGENT_METRICS_TRUNCATED: &str = "Scan truncated to the newest 50,000 turns; totals cover usage-decodable turns in that scan; the table shows up to 500 sessions ranked by total tokens.";
 
 /// `1 session` / `N sessions`.
 #[must_use]
@@ -472,4 +476,41 @@ pub fn query_cell(value: Option<&Value>) -> String {
     let mut truncated: String = cleaned.chars().take(QUERY_CELL_MAX_CHARS).collect();
     truncated.push('…');
     truncated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::AGENT_METRICS_LIMIT;
+
+    #[test]
+    fn metrics_truncation_notice_states_the_scan_window_not_a_session_count() {
+        assert_eq!(
+            AGENT_METRICS_TRUNCATED,
+            "Scan truncated to the newest 50,000 turns; totals cover usage-decodable turns in that scan; the table shows up to 500 sessions ranked by total tokens."
+        );
+        assert!(!AGENT_METRICS_TRUNCATED.contains("newest 500 sessions"));
+    }
+
+    #[test]
+    fn metrics_truncation_notice_names_turn_cap_decode_scope_limit_and_order() {
+        let notice = AGENT_METRICS_TRUNCATED;
+        assert!(
+            notice.contains("newest 50,000 turns"),
+            "the notice must state the turn cap: {notice}"
+        );
+        assert!(
+            notice.contains("usage-decodable"),
+            "the notice must state the decodable usage scope: {notice}"
+        );
+        assert!(
+            notice.contains("ranked by total tokens"),
+            "the notice must state the session order: {notice}"
+        );
+        assert_eq!(AGENT_METRICS_LIMIT, 500);
+        assert!(
+            notice.contains(&format!("up to {AGENT_METRICS_LIMIT} sessions")),
+            "the notice must match the requested session limit: {notice}"
+        );
+    }
 }

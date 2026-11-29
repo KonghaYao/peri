@@ -254,7 +254,9 @@ fn agent_metrics_renders_totals_table_and_truncation() {
     assert!(text.contains(text::AGENT_COL_TURNS));
     assert!(text.contains(text::AGENT_COL_LAST_ACTIVE));
     assert!(text.contains("sess_000"));
-    assert!(text.contains(text::AGENT_METRICS_TRUNCATED));
+    // The notice wraps inside the page; the text test covers the full wording.
+    assert!(text.contains("Scan truncated to the newest 50,000 turns"));
+    assert!(text.contains("up to 500 sessions ranked by total tokens"));
     assert!(text.contains("Page 1 / 3"));
     assert!(!text.contains(APP_KEY));
     assert!(hits
