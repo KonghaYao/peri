@@ -21,6 +21,7 @@ use super::{McpClientPool, McpServiceWrapper, SUBSCRIPTION_LISTEN_TIMEOUT};
 
 #[path = "subscription_tasks.rs"]
 mod tasks;
+pub(crate) use tasks::{ManagedTaskSubscription, TaskInteraction};
 
 #[cfg(test)]
 #[path = "subscription_test.rs"]

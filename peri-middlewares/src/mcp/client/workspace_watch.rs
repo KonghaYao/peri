@@ -4,7 +4,9 @@
 //! connections. It only adopts tasks the peripheral still reports as live and
 //! then observes them through the existing `tasks/get` subscription, so a
 //! terminal result settles through the normal `settle_external` → owner inbox
-//! path. There is deliberately no protocol-level `subscriptions/listen` here.
+//! path. Discovery itself sends no `subscriptions/listen`; the observation loop
+//! opens its per-task notification stream once polling proves the adopted id
+//! observable.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -15,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::mcp::task_scope::TaskAdmissionError;
 
+use super::ManagedTaskSubscription;
 use super::McpClientPool;
 
 /// The configured instance name of the trusted Workspace owner.
@@ -212,15 +215,18 @@ impl McpClientPool {
             }
             Err(error) => return Err(error),
         };
-        match self.spawn_managed_task_subscription(
-            WORKSPACE_INSTANCE.to_owned(),
-            session_id.to_owned(),
-            raw_task_id.to_owned(),
+        match self.spawn_managed_task_subscription(ManagedTaskSubscription {
+            server: WORKSPACE_INSTANCE.to_owned(),
+            session_id: session_id.to_owned(),
+            raw_task_id: raw_task_id.to_owned(),
             ticket,
             owner_scoped,
-            true,
-            peer,
-        ) {
+            is_workspace_shell: true,
+            initial_peer: peer,
+            // Recovery only observes: an adopted task has no tool invocation
+            // left to own an interaction surface.
+            interaction: None,
+        }) {
             Ok(()) => Ok(AdoptionOutcome::Adopted),
             Err(TaskAdmissionError::DuplicateKey) => Ok(AdoptionOutcome::AlreadyMonitored),
             Err(TaskAdmissionError::OwnerClosed) => {

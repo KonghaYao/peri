@@ -1,9 +1,35 @@
-use super::{
-    monitor, monitor_alert, Arc, BackgroundTaskResult, DetailedTask, Duration, GetTaskParams,
-    Instant, McpClientPool, MetaObject, MonitorAlertAction, MonitorAlertState, Peer, RoleClient,
-    TaskManager, TaskPayload, TaskRegistrationTicket,
-};
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+
+use peri_acp_types::event::BackgroundTaskResult;
+use peri_acp_types::monitor;
+use peri_acp_types::tasks::TaskManager;
+use peri_acp_types::tasks::TaskRegistrationTicket;
+use rmcp::model::DetailedTask;
+use rmcp::model::GetTaskParams;
+use rmcp::model::MetaObject;
+use rmcp::model::TaskPayload;
+use rmcp::model::TaskStatus;
+use rmcp::service::Peer;
+use rmcp::service::RoleClient;
+use rmcp::service::Subscription;
+
+use super::task_input::TaskInputState;
+use super::task_input::TaskInteraction;
+use super::task_notifications;
+use super::task_notifications::NotifyDecision;
+use super::task_notifications::NotifyOpen;
+use super::task_notifications::TaskWakeup;
+use super::task_notifications::TASK_NOTIFY_REOPEN_LIMIT;
+use super::task_poll::lost_budget_exceeded;
+use super::task_poll::next_poll_delay;
+use crate::mcp::client::monitor_alert;
+use crate::mcp::client::monitor_alert::MonitorAlertAction;
+use crate::mcp::client::monitor_alert::MonitorAlertState;
 use crate::mcp::client::monitor_identity;
+use crate::mcp::client::McpClientPool;
+use crate::mcp::task_scope::TaskAdmissionError;
 
 /// One `tasks/get` observation: the protocol task plus its result metadata.
 ///
@@ -15,19 +41,14 @@ pub(super) struct ObservedTask {
     pub(super) meta: Option<MetaObject>,
 }
 
-/// After this many consecutive failed status queries, attempt to settle an
-/// unobservable owner as unresolved. Settlement itself can still fail, and a
-/// known terminal result must never be replaced by an unresolved reminder.
-pub(super) const LOST_ABANDON_ATTEMPTS: usize = 300;
-
 /// One settlement budget shared by every external task owned by a closing
 /// session. Per-task waits consume the remaining budget; they never add up.
 pub(super) const EXTERNAL_TASK_CLOSE_BUDGET: Duration = Duration::from_secs(20);
 
-pub(super) fn lost_owner_retry_due(attempts: &mut usize) -> bool {
-    *attempts = attempts.saturating_add(1);
-    *attempts >= LOST_ABANDON_ATTEMPTS
-}
+/// Terminal delivery is retried on its own fixed cadence: the cached snapshot
+/// is already final, so the server-suggested polling interval no longer
+/// applies.
+const TERMINAL_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 impl McpClientPool {
     /// Cancel every external task the session TaskManager knows about and wait
@@ -68,18 +89,38 @@ impl McpClientPool {
             Err(failures.join("; "))
         }
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
+/// Everything one managed external task needs at observation admission time.
+pub(crate) struct ManagedTaskSubscription {
+    pub(crate) server: String,
+    pub(crate) session_id: String,
+    pub(crate) raw_task_id: String,
+    pub(crate) ticket: TaskRegistrationTicket,
+    pub(crate) owner_scoped: bool,
+    pub(crate) is_workspace_shell: bool,
+    pub(crate) initial_peer: Peer<RoleClient>,
+    /// Interaction ownership of the task. Only a task created by a host tool
+    /// call has one; recovery-adopted tasks observe without answering
+    /// `input_required` on their own.
+    pub(crate) interaction: Option<TaskInteraction>,
+}
+
+impl McpClientPool {
     pub(crate) fn spawn_managed_task_subscription(
         self: &Arc<Self>,
-        server: String,
-        session_id: String,
-        raw_task_id: String,
-        ticket: TaskRegistrationTicket,
-        owner_scoped: bool,
-        is_workspace_shell: bool,
-        initial_peer: Peer<RoleClient>,
-    ) -> Result<(), crate::mcp::task_scope::TaskAdmissionError> {
+        subscription: ManagedTaskSubscription,
+    ) -> Result<(), TaskAdmissionError> {
+        let ManagedTaskSubscription {
+            server,
+            session_id,
+            raw_task_id,
+            ticket,
+            owner_scoped,
+            is_workspace_shell,
+            initial_peer,
+            interaction,
+        } = subscription;
         let task_id = ticket.task_id().to_owned();
         let weak_pool = Arc::downgrade(self);
         let manager = self.session_bindings.read().manager(&session_id);
@@ -89,12 +130,28 @@ impl McpClientPool {
         };
         self.task_spawner.spawn(key, async move {
             let mut peer = initial_peer;
-            let mut lost_owner_attempts: usize = 0;
-            let mut terminal_delivery_failures: usize = 0;
             let mut known_terminal: Option<ObservedTask> = None;
+            let mut terminal_delivery_failures: usize = 0;
             let mut monitor_alerts = MonitorAlertState::default();
             let mut monitor_meta_warned = false;
             let mut terminal_note: Option<String> = None;
+            // A terminal `notifications/tasks` snapshot is delivered without a
+            // second `tasks/get`.
+            let mut pending_terminal: Option<DetailedTask> = None;
+            let mut input_state = TaskInputState::default();
+            let mut warned_without_interaction = false;
+            // Wall-clock start of an unobservable owner; any success clears it.
+            let mut lost_since: Option<Instant> = None;
+            let mut consecutive_errors: u32 = 0;
+            let mut poll_interval_ms: Option<u64> = None;
+            // `tasks/get` remains authoritative; the per-task stream only wakes
+            // the loop earlier.
+            let mut notifications: Option<Subscription> = None;
+            let mut observed_once = false;
+            let mut notify_unsupported = false;
+            let mut notify_open_failures: u32 = 0;
+            let mut notify_dead_streams: u32 = 0;
+            let mut last_notification: Option<(TaskStatus, String)> = None;
             loop {
                 let Some(pool) = weak_pool.upgrade() else {
                     break;
@@ -102,16 +159,19 @@ impl McpClientPool {
                 let Some(manager) = manager.as_ref() else {
                     break;
                 };
-                let mut params = GetTaskParams::new(&raw_task_id);
-                if owner_scoped {
-                    params.meta = pool.task_owner_meta_for(&server, &session_id);
-                }
-                let observed = match known_terminal.as_ref() {
-                    Some(observed) => Ok(observed.clone()),
-                    None => peer.get_task(params).await.map(|snapshot| ObservedTask {
+                let observed = if let Some(task) = pending_terminal.take() {
+                    Ok(ObservedTask { task, meta: None })
+                } else if let Some(cached) = known_terminal.as_ref() {
+                    Ok(cached.clone())
+                } else {
+                    let mut params = GetTaskParams::new(&raw_task_id);
+                    if owner_scoped {
+                        params.meta = pool.task_owner_meta_for(&server, &session_id);
+                    }
+                    peer.get_task(params).await.map(|snapshot| ObservedTask {
                         task: snapshot.task,
                         meta: snapshot.meta,
-                    }),
+                    })
                 };
                 match observed {
                     Ok(observed) if observed.task.status().is_terminal() => {
@@ -159,6 +219,11 @@ impl McpClientPool {
                         }
                     }
                     Ok(observed) => {
+                        // Any observable state proves the owner is alive.
+                        consecutive_errors = 0;
+                        lost_since = None;
+                        observed_once = true;
+                        poll_interval_ms = observed.task.task.poll_interval_ms;
                         pool.observe_monitor_alert(
                             &session_id,
                             &server,
@@ -168,8 +233,42 @@ impl McpClientPool {
                             &mut monitor_meta_warned,
                         )
                         .await;
-                        lost_owner_attempts = 0;
                         manager.mark_external_running(&task_id);
+                        if let TaskPayload::InputRequired { input_requests } = &observed.task.payload {
+                            match interaction.as_ref() {
+                                Some(interaction) => {
+                                    let meta = owner_scoped
+                                        .then(|| pool.task_owner_meta_for(&server, &session_id))
+                                        .flatten();
+                                    if let Some(reason) = interaction
+                                        .answer(
+                                            &peer,
+                                            &raw_task_id,
+                                            meta,
+                                            input_requests,
+                                            &mut input_state,
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!(server = %server, session_id = %session_id,
+                                            task_id = %raw_task_id, %reason,
+                                            "MCP task input request left outstanding; the task stays unsettled");
+                                    }
+                                }
+                                None => {
+                                    // Never fabricate an answer: an observer
+                                    // without interaction ownership reports
+                                    // once and keeps polling.
+                                    if !warned_without_interaction {
+                                        warned_without_interaction = true;
+                                        tracing::warn!(server = %server, session_id = %session_id,
+                                            task_id = %raw_task_id,
+                                            "MCP task requires input but this observer has no \
+                                             interaction owner; leaving the request unanswered");
+                                    }
+                                }
+                            }
+                        }
                     }
                     Err(error) => {
                         manager.mark_external_lost(&task_id);
@@ -200,34 +299,116 @@ impl McpClientPool {
                                         "MCP task abandon pending reconciliation");
                                 }
                             }
-                        } else if lost_owner_retry_due(&mut lost_owner_attempts) {
-                            match manager
-                                .abandon_external(
-                                    &ticket,
-                                    &format!("task status unavailable: {error}"),
-                                )
-                                .await
-                            {
-                                Ok(true) => break,
-                                Ok(false) => {
-                                    tracing::warn!(server = %server, session_id = %session_id,
-                                        task_id = %raw_task_id, lost_owner_attempts,
-                                        "MCP task abandon not yet committed");
-                                }
-                                Err(abandon_error) => {
-                                    tracing::warn!(server = %server, session_id = %session_id,
-                                        task_id = %raw_task_id, lost_owner_attempts,
-                                        %abandon_error, "MCP task abandon pending reconciliation");
+                        } else {
+                            consecutive_errors = consecutive_errors.saturating_add(1);
+                            let since = *lost_since.get_or_insert_with(Instant::now);
+                            if lost_budget_exceeded(since, Instant::now()) {
+                                let attempts = consecutive_errors;
+                                match manager
+                                    .abandon_external(
+                                        &ticket,
+                                        &format!("task status unavailable: {error}"),
+                                    )
+                                    .await
+                                {
+                                    Ok(true) => break,
+                                    Ok(false) => {
+                                        tracing::warn!(server = %server, session_id = %session_id,
+                                            task_id = %raw_task_id, attempts,
+                                            "MCP task abandon not yet committed");
+                                    }
+                                    Err(abandon_error) => {
+                                        tracing::warn!(server = %server, session_id = %session_id,
+                                            task_id = %raw_task_id, attempts,
+                                            %abandon_error, "MCP task abandon pending reconciliation");
+                                    }
                                 }
                             }
                         }
                         tracing::warn!(server = %server, session_id = %session_id,
-                            task_id = %raw_task_id, lost_owner_attempts, %error,
+                            task_id = %raw_task_id, consecutive_errors, %error,
                             "MCP task status unavailable; retrying");
                     }
                 }
+                if observed_once
+                    && notifications.is_none()
+                    && !notify_unsupported
+                    && notify_open_failures < TASK_NOTIFY_REOPEN_LIMIT
+                    && known_terminal.is_none()
+                {
+                    match task_notifications::open(&peer, &raw_task_id).await {
+                        NotifyOpen::Opened(stream) => {
+                            notifications = Some(*stream);
+                            notify_open_failures = 0;
+                        }
+                        NotifyOpen::Rejected(reason) => {
+                            // The server answered: retrying the same request
+                            // cannot succeed. Polling is complete on its own.
+                            notify_unsupported = true;
+                            tracing::debug!(server = %server, session_id = %session_id,
+                                task_id = %raw_task_id, reason,
+                                "task status notifications unavailable; polling only");
+                        }
+                        NotifyOpen::Unavailable(reason) => {
+                            notify_open_failures = notify_open_failures.saturating_add(1);
+                            tracing::debug!(server = %server, session_id = %session_id,
+                                task_id = %raw_task_id, notify_open_failures, reason,
+                                "task status notification stream not established");
+                        }
+                    }
+                }
+                let is_monitor = pool.is_monitor_server(&server);
                 drop(pool);
-                peri_time::sleep(Duration::from_secs(2)).await;
+                // A terminal retry keeps its own fixed cadence: the cached
+                // snapshot is already the final state.
+                let delay = if known_terminal.is_some() {
+                    TERMINAL_RETRY_INTERVAL
+                } else {
+                    next_poll_delay(poll_interval_ms, consecutive_errors)
+                };
+                // Stay inside this wait until the deadline or a notification
+                // that wakes the next observation. A stale/duplicate
+                // notification only consumes its own processing: the poll
+                // deadline is not restarted, so a chatty server cannot postpone
+                // the next authoritative `tasks/get`.
+                let deadline = peri_time::monotonic_now() + delay;
+                loop {
+                    let remaining =
+                        deadline.saturating_duration_since(peri_time::monotonic_now());
+                    match task_notifications::wait(&mut notifications, remaining).await {
+                        TaskWakeup::Timer => break,
+                        TaskWakeup::Ended => {
+                            // A stream that ends without delivering degrades to
+                            // polling after repeated attempts; a reconnect still
+                            // rebuilds it on the next round.
+                            notify_dead_streams = notify_dead_streams.saturating_add(1);
+                            if notify_dead_streams >= TASK_NOTIFY_REOPEN_LIMIT {
+                                notify_unsupported = true;
+                                tracing::debug!(server = %server, session_id = %session_id,
+                                    task_id = %raw_task_id, notify_dead_streams,
+                                    "task status notifications ended repeatedly; polling only");
+                            }
+                            break;
+                        }
+                        TaskWakeup::Notification(params) => {
+                            notify_dead_streams = 0;
+                            match task_notifications::classify(
+                                &params,
+                                &raw_task_id,
+                                is_monitor,
+                                known_terminal.is_some(),
+                                &mut last_notification,
+                            ) {
+                                NotifyDecision::Ignore => continue,
+                                NotifyDecision::PollNow => break,
+                                NotifyDecision::Terminal(task) => {
+                                    pending_terminal = Some(*task);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(pool) = weak_pool.upgrade() {
                     // Task servers are named by capability (`monitor`); the v5
                     // single-exit connection is keyed by `peri`. Resolve the

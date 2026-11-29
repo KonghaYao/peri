@@ -280,15 +280,16 @@ async fn terminal_monitor_fixture(
             "2026-11-01T00:00:00Z",
         )
         .expect("external task registration");
-    pool.spawn_managed_task_subscription(
-        "monitor".into(),
-        "session".into(),
-        "mon-1".into(),
+    pool.spawn_managed_task_subscription(crate::mcp::client::ManagedTaskSubscription {
+        server: "monitor".into(),
+        session_id: "session".into(),
+        raw_task_id: "mon-1".into(),
         ticket,
-        false,
-        false,
-        wire.client.peer().clone(),
-    )
+        owner_scoped: false,
+        is_workspace_shell: false,
+        initial_peer: wire.client.peer().clone(),
+        interaction: None,
+    })
     .expect("subscription admission");
     TerminalMonitorFixture {
         wire,

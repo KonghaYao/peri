@@ -20,9 +20,37 @@ use rmcp::service::RoleClient;
 use rmcp::ServiceError;
 use std::time::Duration;
 
+use super::client::ElicitationChannelFailure;
 use super::client::InteractionRoute;
 
 const CANCEL_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// 单个 `inputRequests` 条目的作答结果。
+pub(super) enum InputAnswer {
+    /// 已得到可回填的值（序列化后的 `ElicitResult`）。
+    Responded(serde_json::Value),
+    /// sampling / roots 不在当前交互能力内：调用方显式失败，不伪造答案。
+    Unsupported,
+}
+
+/// 把一条 server→client 输入请求接到既有的交互入口上。
+///
+/// MRTR 续调（`tools/call` 的 `inputRequests`）与任务内 `tasks/update` 共用这
+/// 一份映射，elicitation 语义不会在两个入口漂移。
+pub(super) async fn answer_one(
+    interaction: &InteractionRoute,
+    request: &InputRequest,
+) -> Result<InputAnswer, ElicitationChannelFailure> {
+    let InputRequest::Elicitation(request) = request else {
+        return Ok(InputAnswer::Unsupported);
+    };
+    let mapped = interaction.ask(&request.params).await?;
+    let value =
+        serde_json::to_value(mapped.into_result()).map_err(|error| ElicitationChannelFailure {
+            detail: format!("failed to serialize elicitation result: {error}"),
+        })?;
+    Ok(InputAnswer::Responded(value))
+}
 
 struct PendingRequest {
     peer: Peer<RoleClient>,
@@ -100,32 +128,23 @@ pub(super) async fn call_tool(
                 };
                 let mut responses = input_responses.take().unwrap_or_default();
                 for (key, request) in requests {
-                    match request {
-                        InputRequest::Elicitation(request) => {
-                            let mapped =
-                                interaction.ask(&request.params).await.map_err(|failure| {
-                                    ServiceError::McpError(McpError::internal_error(
-                                        "MCP elicitation channel failed",
-                                        Some(serde_json::json!({ "detail": failure.detail })),
-                                    ))
-                                })?;
+                    match answer_one(interaction, &request).await.map_err(|failure| {
+                        ServiceError::McpError(McpError::internal_error(
+                            "MCP elicitation channel failed",
+                            Some(serde_json::json!({ "detail": failure.detail })),
+                        ))
+                    })? {
+                        InputAnswer::Responded(value) => {
                             // 工具调用整体取消：立即停止续调，不再发送下一轮 tools/call。
                             if interaction.cancellation.is_cancelled() {
                                 return Err(ServiceError::Cancelled {
                                     reason: Some("tool invocation cancelled".to_string()),
                                 });
                             }
-                            let value =
-                                serde_json::to_value(mapped.into_result()).map_err(|error| {
-                                    ServiceError::McpError(McpError::internal_error(
-                                        "failed to serialize elicitation result",
-                                        Some(serde_json::json!({ "detail": error.to_string() })),
-                                    ))
-                                })?;
                             responses.insert(key, value);
                         }
                         // sampling / roots 不在本 PR 的交互能力内：显式失败，不伪造答案。
-                        _ => {
+                        InputAnswer::Unsupported => {
                             return Err(ServiceError::McpError(McpError::invalid_params(
                                 "unsupported input request: sampling/roots",
                                 None,
