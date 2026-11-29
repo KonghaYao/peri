@@ -37,6 +37,132 @@ fn server_in(dir: &tempfile::TempDir) -> WorkspaceMcpServer {
     WorkspaceMcpServer::new(dir.path().to_string_lossy().to_string(), None)
 }
 
+async fn call(server: &WorkspaceMcpServer, name: &str, args: Value) -> CallToolResult {
+    complete(
+        peri_mcp_common::invoke_tool_call(server.tools(), &server.cwd, &request(name, args))
+            .await
+            .expect("工具级错误应作为 MCP 结果返回"),
+    )
+}
+
+fn assert_outside_workspace(result: &CallToolResult, root: &std::path::Path) {
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    let text = first_text(result).unwrap();
+    assert!(
+        text.contains("path is outside the workspace root"),
+        "{text}"
+    );
+    assert!(text.contains(root.to_str().unwrap()), "{text}");
+    assert!(
+        text.contains("use a relative path such as \"hello.txt\""),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn confined_write_only_creates_paths_inside_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().canonicalize().unwrap();
+    let root = parent.join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let cwd = root.to_str().unwrap();
+    let confined = WorkspaceMcpServer::standalone_with_policy(cwd, true);
+    let inside = root.join("subdir/hello.txt");
+    let outside = parent.join("not-created/nested/hello.txt");
+    let args = |path: &std::path::Path| json!({"file_path": path, "content": "hello\n"});
+
+    let result = call(&confined, "Write", args(&inside)).await;
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert_eq!(std::fs::read_to_string(inside).unwrap(), "hello\n");
+
+    let result = call(&confined, "Write", args(&outside)).await;
+    assert_outside_workspace(&result, &root);
+    assert!(!outside.exists());
+    assert!(!parent.join("not-created").exists());
+    assert!(super::workspace_mcp_server::rewind_snapshot_target(
+        &request("Write", args(&outside)),
+        cwd,
+        true
+    )
+    .is_none());
+
+    let result = call(
+        &confined,
+        "Write",
+        json!({"file_path": "../escape/hello.txt", "content": "hello\n"}),
+    )
+    .await;
+    assert_outside_workspace(&result, &root);
+    assert!(!parent.join("escape").exists());
+
+    let default = WorkspaceMcpServer::standalone(cwd);
+    let result = call(&default, "Write", args(&outside)).await;
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "hello\n");
+}
+
+#[tokio::test]
+async fn confined_file_tools_reject_out_of_workspace_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().canonicalize().unwrap();
+    let root = parent.join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let file = parent.join("outside.txt");
+    std::fs::write(&file, "unchanged").unwrap();
+    let png = parent.join("outside.png");
+    image::RgbImage::new(1, 1).save(&png).unwrap();
+    std::fs::copy(&png, root.join("inside.png")).unwrap();
+    let server = WorkspaceMcpServer::standalone_with_policy(root.to_str().unwrap(), true);
+    let folder = parent.join("not-created");
+
+    for (name, args) in [
+        ("Read", json!({"file_path": file})),
+        ("Read", json!({"file_path": png})),
+        (
+            "Edit",
+            json!({"file_path": file, "old_string": "unchanged", "new_string": "edited"}),
+        ),
+        ("Glob", json!({"path": parent, "pattern": "*.txt"})),
+        (
+            "folder_operations",
+            json!({"folder_path": folder, "operation": "create"}),
+        ),
+    ] {
+        assert_outside_workspace(&call(&server, name, args).await, &root);
+    }
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "unchanged");
+    assert!(!folder.exists());
+
+    let image = call(&server, "Read", json!({"file_path": "inside.png"})).await;
+    assert_ne!(image.is_error, Some(true), "{image:?}");
+    assert!(image
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Image(_))));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_write_rejects_symlink_escapes_before_creating_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().canonicalize().unwrap();
+    let root = parent.join("workspace");
+    let outside = parent.join("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+    let server = WorkspaceMcpServer::standalone_with_policy(root.to_str().unwrap(), true);
+
+    let result = call(
+        &server,
+        "Write",
+        json!({"file_path": "link/missing/nested/hello.txt", "content": "hello\n"}),
+    )
+    .await;
+    assert_outside_workspace(&result, &root);
+    assert!(!outside.join("missing").exists());
+}
+
 #[tokio::test]
 async fn unknown_tool_is_invalid_params() {
     let dir = tempfile::tempdir().expect("临时目录夹具必须可创建");

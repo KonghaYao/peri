@@ -4,7 +4,7 @@
 // The snapshot must describe the tools that `mcp-packages/workspace` serves in
 // this checkout. Instead of parsing Rust sources, this script starts the
 // provider the same way the sandbox backend does
-// (`peri mcp-start peri --capability workspace --stdio`) against a throwaway
+// (`peri mcp-start peri --capability workspace --stdio --confine-to-workspace`) against a throwaway
 // workspace and records the `tools/list` result. Nothing is sandboxed and no
 // SRT process is involved.
 //
@@ -26,7 +26,8 @@ const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repositoryRoot = resolve(packageRoot, '..', '..');
 const outputPath = join(packageRoot, 'src', 'swarm', 'cold-tools.generated.ts');
 const protocolVersion = '2026-07-28';
-const providerCommand = 'peri mcp-start peri --capability workspace --stdio';
+const providerArgs = ['mcp-start', 'peri', '--capability', 'workspace', '--stdio', '--confine-to-workspace'];
+const providerCommand = ['peri', ...providerArgs].join(' ');
 
 function parseArgs(argv) {
   const options = { check: false, periPath: undefined };
@@ -94,7 +95,7 @@ function requestToolsList(periPath) {
     const workspace = mkdtempSync(join(tmpdir(), 'peri-tool-snapshot-'));
     const child = spawn(
       periPath,
-      ['mcp-start', 'peri', '--capability', 'workspace', '--stdio', '--workspace', workspace],
+      [...providerArgs, '--workspace', workspace],
       { stdio: ['pipe', 'pipe', 'pipe'] },
     );
     let stdout = '';

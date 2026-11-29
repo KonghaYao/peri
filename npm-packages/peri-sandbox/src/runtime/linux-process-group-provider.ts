@@ -153,6 +153,7 @@ export function linuxProcessGroupArgs(options: ProviderStartOptions): string[] {
     '--capability',
     'workspace',
     '--stdio',
+    '--confine-to-workspace',
     '--workspace',
     options.workspacePath,
   ];

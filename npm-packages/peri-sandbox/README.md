@@ -6,6 +6,11 @@
 
 > 开发预览。macOS 使用 SRT + 进程组；Linux 默认使用 `systemd-run` transient unit 保留 cgroup 的 CPU/内存/进程数限制，也可用 `PERI_SANDBOX_PROVIDER=process-group` 在容器内以进程组运行（无 cgroup 限制）。适用于本机开发隔离，不是生产级多租户安全边界。
 
+Sandbox provider 启动 workspace MCP 时会传入 `--workspace <物理路径> --confine-to-workspace`。
+Read（含图片）、Write、Edit、Glob 和 `folder_operations` 应使用 workspace 相对路径（例如 `hello.txt`）；
+只有规范化后仍在物理根内的绝对路径才可用。
+此开关不改变 Peri session 的 cwd，也不约束 Grep 或 Bash；它们仍受实际部署的 SRT/OS 策略限制。
+
 ## 适合什么场景
 
 | 适合 | 不适合 |
@@ -19,7 +24,7 @@
 
 1. Node.js >= 22.12.0，macOS 或 Linux（非 root）。
 2. Linux 默认需要可用的 systemd user session（`systemd-run --user`）；容器部署改用 `PERI_SANDBOX_PROVIDER=process-group`（需要 `bwrap`、`socat`、`bash`）且不需要 systemd/cgroup。macOS 需要系统自带的 `sandbox-exec`。
-3. 本机已安装 Peri（默认 `~/.peri/peri`，可用 `PERI_PATH` 指定）。
+3. 本机已安装支持 `mcp-start --confine-to-workspace` 的 Peri（默认 `~/.peri/peri`，可用 `PERI_PATH` 指定）。
 4. SRT 随 npm 依赖安装（`@anthropic-ai/sandbox-runtime` 0.0.81），无需单独安装。
 
 ## 安装

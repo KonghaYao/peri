@@ -14,11 +14,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use axum::Router;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -54,6 +54,11 @@ struct McpCall {
 #[derive(Default)]
 struct BunStub {
     reserves: Mutex<Vec<ReserveCall>>,
+    sandboxes: Mutex<HashMap<String, Value>>,
+    observes: Mutex<Vec<String>>,
+    observation_error: Mutex<Option<StatusCode>>,
+    closes: Mutex<Vec<Uri>>,
+    close_error: Mutex<Option<StatusCode>>,
     mcp: Mutex<Vec<McpCall>>,
     root: PathBuf,
 }
@@ -119,12 +124,42 @@ async fn reserve(State(stub): State<Arc<BunStub>>, headers: HeaderMap, body: Byt
             "lastError": null,
         }
     });
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        response.to_string(),
-    )
-        .into_response()
+    stub.sandboxes
+        .lock()
+        .insert(logical_env_id, response.clone());
+    Json(response).into_response()
+}
+
+async fn observe(State(stub): State<Arc<BunStub>>, Path(env_id): Path<String>) -> Response {
+    stub.observes.lock().push(env_id.clone());
+    if let Some(status) = *stub.observation_error.lock() {
+        return status.into_response();
+    }
+    match stub.sandboxes.lock().get(&env_id).cloned() {
+        Some(view) => Json(view).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "code": "sandbox_not_found" } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn close(
+    State(stub): State<Arc<BunStub>>,
+    Path(env_id): Path<String>,
+    uri: Uri,
+) -> StatusCode {
+    stub.closes.lock().push(uri);
+    if let Some(status) = *stub.close_error.lock() {
+        return status;
+    }
+    if let Some(view) = stub.sandboxes.lock().get_mut(&env_id) {
+        view["sandbox"]["state"] = json!("stopped");
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
 }
 
 async fn mcp(
@@ -204,6 +239,7 @@ async fn start_bun_stub(root: PathBuf) -> (String, Arc<BunStub>) {
     });
     let router = Router::new()
         .route("/v1/sandboxes", post(reserve))
+        .route("/v1/sandboxes/{logicalEnvId}", get(observe).delete(close))
         .route("/sandboxes/{logicalEnvId}/mcp", post(mcp))
         .route("/caller/mcp", post(mcp))
         .with_state(Arc::clone(&stub));
@@ -325,10 +361,26 @@ impl Harness {
         (status, value)
     }
 
+    async fn create_hosted(&self, logical_id: &str) -> String {
+        let (status, value) = self
+            .create_session(
+                logical_id,
+                json!({ "environment": { "type": "openai_hosted" } }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        value["environment"]["id"].as_str().unwrap().to_owned()
+    }
+
     async fn get_session(&self, logical_id: &str) -> (StatusCode, Value) {
+        self.request(Method::GET, &format!("/v1/agents/sessions/{logical_id}"))
+            .await
+    }
+
+    async fn request(&self, method: Method, path: &str) -> (StatusCode, Value) {
         let request = Request::builder()
-            .method(Method::GET)
-            .uri(format!("/v1/agents/sessions/{logical_id}"))
+            .method(method)
+            .uri(path)
             .header("authorization", format!("Bearer {TOKEN}"))
             .body(axum::body::Body::empty())
             .expect("request");
@@ -432,6 +484,7 @@ async fn an_anonymous_hosted_session_reserves_a_bun_workspace() {
 
     let (status, fetched) = harness.get_session("agent-hosted").await;
     assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["sandbox"]["state"], "cold");
     assert_eq!(fetched["sandbox"]["sandboxId"], json!(binding.sandbox_id));
     assert_eq!(
         fetched["sandbox"]["workspacePath"],
@@ -614,10 +667,21 @@ async fn a_none_environment_never_calls_the_bun_bridge() {
         json!({ "type": "none" }),
         "a `none` environment carries no id: {value}"
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(stub.reserves.lock().len(), 0);
-    assert!(stub.mcp.lock().is_empty(), "{:?}", stub.mcp.lock());
+    let (status, fetched) = harness.get_session("agent-none").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched["sandbox"], Value::Null);
+    assert!(stub.observes.lock().is_empty());
+
+    let (status, deleted) = harness.delete_session("agent-none").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(deleted["deleted"], true);
+    assert!(stub.closes.lock().is_empty());
+    assert!(stub.reserves.lock().is_empty());
+    assert!(stub.mcp.lock().is_empty());
 }
+
+#[path = "openai_hosted_lifecycle_test.rs"]
+mod lifecycle_tests;
 
 #[tokio::test]
 async fn a_bridge_rejection_is_mapped_to_upstream_unavailable() {

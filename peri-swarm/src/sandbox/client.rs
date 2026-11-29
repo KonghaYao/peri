@@ -25,6 +25,7 @@ use serde_json::json;
 use url::Url;
 
 const RESERVE_TIMEOUT: Duration = Duration::from_secs(10);
+const RETRIEVE_TIMEOUT: Duration = Duration::from_millis(1500);
 const SANDBOX_ID_HEX_LEN: usize = 32;
 
 /// Live state reported by the Bun bridge.
@@ -167,6 +168,30 @@ pub enum SandboxClientError {
     Invalid(String),
 }
 
+impl SandboxClientError {
+    fn transport(error: reqwest::Error) -> Self {
+        Self::Unavailable(error.without_url().to_string())
+    }
+
+    pub(crate) fn warn(&self, operation: &str, environment_id: Option<&str>) {
+        // 不记录桥返回的正文或 reqwest 错误内容：可能含凭证或 URL。
+        let (reason, upstream_status) = match self {
+            Self::Unavailable(_) => ("unreachable", None),
+            Self::NotFound => ("not_found", Some(404)),
+            Self::Rejected { status, .. } => ("rejected", Some(*status)),
+            Self::Invalid(_) => ("invalid_response", None),
+        };
+        let environment_id = environment_id.filter(|id| is_valid_logical_env_id(id));
+        tracing::warn!(
+            operation,
+            environment_id,
+            reason,
+            upstream_status,
+            "sandbox bridge request failed"
+        );
+    }
+}
+
 /// Logical environment ids are exactly the Bun service's path/segment pattern.
 #[must_use]
 pub fn is_valid_logical_env_id(value: &str) -> bool {
@@ -198,14 +223,22 @@ struct SandboxView {
     sandbox_id: String,
     #[serde(default)]
     state: Option<String>,
-    #[serde(default)]
-    run_id: Option<String>,
+    // 外层区分键缺失和显式 null；只有会话 retrieve 要求该键存在。
+    #[serde(default, deserialize_with = "present_run_id")]
+    run_id: Option<Option<String>>,
     workspace_path: String,
     #[serde(default)]
     last_used_at: Option<String>,
     /// Present on the bridge's `GET` projection; `null` for a healthy entry.
     #[serde(default)]
     last_error: Option<SandboxFailureView>,
+}
+
+fn present_run_id<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -284,10 +317,8 @@ impl BunSandboxClient {
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(json!({ "logicalEnvId": logical_env_id, "lazy": true }).to_string());
-        let bytes = self.send(request).await?;
-        let parsed: ReserveResponse = serde_json::from_slice(&bytes)
-            .map_err(|error| SandboxClientError::Invalid(error.to_string()))?;
-        self.validate_reservation(logical_env_id, parsed.sandbox)
+        let view = self.read_sandbox(request, false).await?;
+        self.validate_reservation(logical_env_id, view)
     }
 
     /// Release one logical environment at the bridge.
@@ -324,19 +355,32 @@ impl BunSandboxClient {
         &self,
         logical_env_id: &str,
     ) -> Result<SandboxObservation, SandboxClientError> {
-        if !is_valid_logical_env_id(logical_env_id) {
-            return Err(SandboxClientError::Invalid(format!(
-                "logicalEnvId does not match [A-Za-z0-9][A-Za-z0-9._-]{{0,127}}: {logical_env_id}"
-            )));
+        self.observe_request(logical_env_id, None).await
+    }
+
+    /// 只接受属于持久绑定的完整观察，用于会话 retrieve。
+    pub(crate) async fn observe_detail(
+        &self,
+        logical_env_id: &str,
+        sandbox_id: &str,
+        workspace_path: &str,
+    ) -> Result<SandboxObservation, SandboxClientError> {
+        self.observe_request(logical_env_id, Some((sandbox_id, workspace_path)))
+            .await
+    }
+
+    async fn observe_request(
+        &self,
+        logical_env_id: &str,
+        expected_identity: Option<(&str, &str)>,
+    ) -> Result<SandboxObservation, SandboxClientError> {
+        let mut request = self.http.get(self.environment_url(logical_env_id)?);
+        if expected_identity.is_some() {
+            request = request.timeout(RETRIEVE_TIMEOUT);
         }
-        let url = format!(
-            "{}/v1/sandboxes/{logical_env_id}",
-            self.config.base_url.as_str().trim_end_matches('/')
-        );
-        let bytes = self.send(self.http.get(url)).await?;
-        let parsed: ReserveResponse = serde_json::from_slice(&bytes)
-            .map_err(|error| SandboxClientError::Invalid(error.to_string()))?;
-        let view = parsed.sandbox;
+        let view = self
+            .read_sandbox(request, expected_identity.is_some())
+            .await?;
         if view.logical_env_id != logical_env_id {
             return Err(SandboxClientError::Invalid(format!(
                 "observation returned logicalEnvId {} instead of {logical_env_id}",
@@ -349,11 +393,23 @@ impl BunSandboxClient {
                 view.sandbox_id
             )));
         }
+        if let Some((sandbox_id, workspace_path)) = expected_identity {
+            if view.sandbox_id != sandbox_id || view.workspace_path != workspace_path {
+                return Err(SandboxClientError::Invalid(
+                    "observation does not match the persisted sandbox identity".to_owned(),
+                ));
+            }
+            if view.run_id.is_none() {
+                return Err(SandboxClientError::Invalid(
+                    "observation is missing runId".to_owned(),
+                ));
+            }
+        }
         Ok(SandboxObservation {
             logical_env_id: logical_env_id.to_owned(),
             sandbox_id: view.sandbox_id,
             state: SandboxBridgeState::parse(view.state.as_deref()),
-            run_id: view.run_id,
+            run_id: view.run_id.flatten(),
             workspace_path: PathBuf::from(view.workspace_path),
             last_error: view.last_error.map(|error| SandboxBridgeFailure {
                 code: error.code,
@@ -362,49 +418,95 @@ impl BunSandboxClient {
         })
     }
 
-    /// Send one authenticated request and classify the bridge response.
-    ///
-    /// A transport error is [`SandboxClientError::Unavailable`] because no
-    /// observation exists. A `404` is the bridge's explicit "no such
-    /// environment". Every other non-success response keeps the bridge's
-    /// machine code and stays [`SandboxClientError::Rejected`], including a
-    /// `5xx` whose envelope names the failed step.
+    /// 只停止环境，不请求删除工作区数据。
+    pub async fn close(&self, logical_env_id: &str) -> Result<(), SandboxClientError> {
+        let request = self
+            .http
+            .delete(self.environment_url(logical_env_id)?)
+            .timeout(Duration::from_secs(2));
+        self.send(request, true).await.map(|_| ())
+    }
+
+    pub(crate) async fn close_best_effort(&self, logical_env_id: &str, operation: &str) {
+        if let Err(error) = self.close(logical_env_id).await {
+            error.warn(operation, Some(logical_env_id));
+        }
+    }
+
+    fn environment_url(&self, logical_env_id: &str) -> Result<Url, SandboxClientError> {
+        if !is_valid_logical_env_id(logical_env_id) {
+            return Err(SandboxClientError::Invalid(
+                "logicalEnvId does not match [A-Za-z0-9][A-Za-z0-9._-]{0,127}".to_owned(),
+            ));
+        }
+        let mut url = self.config.base_url.clone();
+        let path = format!(
+            "{}/v1/sandboxes/{logical_env_id}",
+            url.path().trim_end_matches('/')
+        );
+        url.set_path(&path);
+        url.set_query(None);
+        url.set_fragment(None);
+        Ok(url)
+    }
+
+    async fn read_sandbox(
+        &self,
+        request: reqwest::RequestBuilder,
+        require_not_found_code: bool,
+    ) -> Result<SandboxView, SandboxClientError> {
+        let bytes = self
+            .send(request, require_not_found_code)
+            .await?
+            .bytes()
+            .await
+            .map_err(SandboxClientError::transport)?;
+        serde_json::from_slice::<ReserveResponse>(&bytes)
+            .map(|parsed| parsed.sandbox)
+            .map_err(|error| SandboxClientError::Invalid(error.to_string()))
+    }
+
+    /// 发送已配置认证的请求；retrieve 和 close 需要桥的错误码来确认 404。
     async fn send(
         &self,
         mut request: reqwest::RequestBuilder,
-    ) -> Result<Vec<u8>, SandboxClientError> {
+        require_not_found_code: bool,
+    ) -> Result<reqwest::Response, SandboxClientError> {
         if let Some(token) = self.config.token.as_deref() {
             request = request.bearer_auth(token);
         }
         let response = request
             .send()
             .await
-            .map_err(|error| SandboxClientError::Unavailable(error.to_string()))?;
+            .map_err(SandboxClientError::transport)?;
         let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND && !require_not_found_code {
+            return Err(SandboxClientError::NotFound);
+        }
         let bytes = response
             .bytes()
             .await
-            .map_err(|error| SandboxClientError::Unavailable(error.to_string()))?;
-        if status == reqwest::StatusCode::NOT_FOUND {
+            .map_err(SandboxClientError::transport)?;
+        let (code, message) = serde_json::from_slice::<ErrorEnvelope>(&bytes).map_or_else(
+            |_| {
+                (
+                    "unknown".to_owned(),
+                    "sandbox bridge rejected the request".to_owned(),
+                )
+            },
+            |envelope| (envelope.error.code, envelope.error.message),
+        );
+        if status == reqwest::StatusCode::NOT_FOUND && code == "sandbox_not_found" {
             return Err(SandboxClientError::NotFound);
         }
-        if !status.is_success() {
-            let (code, message) = serde_json::from_slice::<ErrorEnvelope>(&bytes).map_or_else(
-                |_| {
-                    (
-                        "unknown".to_owned(),
-                        "sandbox bridge rejected the request".to_owned(),
-                    )
-                },
-                |envelope| (envelope.error.code, envelope.error.message),
-            );
-            return Err(SandboxClientError::Rejected {
-                status: status.as_u16(),
-                code,
-                message,
-            });
-        }
-        Ok(bytes.to_vec())
+        Err(SandboxClientError::Rejected {
+            status: status.as_u16(),
+            code,
+            message,
+        })
     }
 
     fn validate_reservation(
@@ -445,7 +547,7 @@ impl BunSandboxClient {
                 mcp_url,
                 token: self.config.token.clone(),
             },
-            run_id: view.run_id,
+            run_id: view.run_id.flatten(),
             last_used_at: view.last_used_at,
             state,
         })

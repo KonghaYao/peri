@@ -2,6 +2,7 @@
 //! actor path is exercised by `tests/it/openai_environments_test.rs`.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode, Uri};
@@ -48,6 +49,7 @@ fn debug_never_renders_the_outer_token() {
 struct Stub {
     status: u16,
     body: Value,
+    hang: bool,
     seen: Mutex<Vec<(String, Option<String>)>>,
 }
 
@@ -56,7 +58,7 @@ impl Stub {
         Self {
             status,
             body,
-            seen: Mutex::new(Vec::new()),
+            ..Self::default()
         }
     }
 }
@@ -69,6 +71,9 @@ async fn observe_stub(State(stub): State<Arc<Stub>>, headers: HeaderMap) -> Resp
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned),
     ));
+    if stub.hang {
+        std::future::pending::<()>().await;
+    }
     let status = StatusCode::from_u16(stub.status).unwrap_or(StatusCode::OK);
     (
         status,
@@ -90,6 +95,9 @@ async fn delete_stub(State(stub): State<Arc<Stub>>, headers: HeaderMap, uri: Uri
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned),
     ));
+    if stub.hang {
+        std::future::pending::<()>().await;
+    }
     let status = StatusCode::from_u16(stub.status).unwrap_or(StatusCode::OK);
     (
         status,
@@ -233,4 +241,95 @@ async fn observe_reads_the_bridge_last_error() {
     let failure = observation.last_error.expect("last error");
     assert_eq!(failure.code, "start_failed");
     assert_eq!(failure.message, "bwrap exited");
+}
+
+#[tokio::test]
+async fn test_observe_detail_has_a_1500_ms_request_budget() {
+    let stub = Arc::new(Stub {
+        hang: true,
+        ..Stub::default()
+    });
+    let base_url = start_stub(Arc::clone(&stub)).await;
+    let client = BunSandboxClient::new(config(&base_url));
+    let error = tokio::time::timeout(
+        Duration::from_millis(1900),
+        client.observe_detail(
+            "env_test",
+            "sbx_0123456789abcdef0123456789abcdef",
+            "/workspace",
+        ),
+    )
+    .await
+    .expect("retrieve 观察没有在自己的预算内结束")
+    .expect_err("桥未响应");
+    assert!(matches!(error, SandboxClientError::Unavailable(_)));
+    assert_eq!(stub.seen.lock().unwrap().len(), 1);
+    assert!(!error.to_string().contains(&base_url));
+    assert!(!error.to_string().contains(OUTER_TOKEN));
+}
+
+#[tokio::test]
+async fn test_close_sends_authenticated_stop_only_delete() {
+    let stub = Arc::new(Stub::new(204, Value::Null));
+    let base_url = start_stub(Arc::clone(&stub)).await;
+    let client = BunSandboxClient::new(config(&base_url));
+    client.close("env_test").await.expect("停止失败");
+    let seen = stub.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "DELETE /v1/sandboxes/env_test");
+    assert_eq!(seen[0].1, Some(format!("Bearer {OUTER_TOKEN}")));
+    assert!(
+        !seen[0].0.contains("deleteData"),
+        "close 不得请求删除数据: {}",
+        seen[0].0
+    );
+}
+
+#[tokio::test]
+async fn test_close_maps_only_typed_404_to_not_found() {
+    let body = json!({"error": {"code": "sandbox_not_found"}});
+    let base_url = start_stub(Arc::new(Stub::new(404, body))).await;
+    let client = BunSandboxClient::new(config(&base_url));
+    assert!(matches!(
+        client.close("env_test").await,
+        Err(SandboxClientError::NotFound)
+    ));
+
+    for body in [Value::Null, json!({"error": {"code": "route_not_found"}})] {
+        let base_url = start_stub(Arc::new(Stub::new(404, body))).await;
+        let client = BunSandboxClient::new(config(&base_url));
+        assert!(matches!(
+            client.close("env_test").await,
+            Err(SandboxClientError::Rejected { status: 404, .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn test_close_retains_the_rejection_class() {
+    let base_url = start_stub(Arc::new(Stub::new(
+        500,
+        json!({"error": {"code": "stop_failed"}}),
+    )))
+    .await;
+    let client = BunSandboxClient::new(config(&base_url));
+    assert!(matches!(
+        client.close("env_test").await,
+        Err(SandboxClientError::Rejected { status: 500, code, .. }) if code == "stop_failed"
+    ));
+}
+
+#[tokio::test]
+async fn test_close_has_a_two_second_request_budget() {
+    let stub = Arc::new(Stub {
+        hang: true,
+        ..Stub::default()
+    });
+    let base_url = start_stub(Arc::clone(&stub)).await;
+    let client = BunSandboxClient::new(config(&base_url));
+    let result = tokio::time::timeout(Duration::from_secs(4), client.close("env_test"))
+        .await
+        .expect("停止请求没有在自己的预算内结束");
+    assert!(matches!(result, Err(SandboxClientError::Unavailable(_))));
+    assert_eq!(stub.seen.lock().unwrap().len(), 1);
 }

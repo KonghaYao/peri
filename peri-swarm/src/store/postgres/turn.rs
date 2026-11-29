@@ -7,19 +7,20 @@
 
 use serde_json::Value;
 
-use super::budget::{unexpected_row_count, unexplained, within_budget};
+use super::budget::{classify, unexpected_row_count, unexplained, within_batch, within_budget};
 use super::codec::{
     bind_binding, bind_input, bind_turn, bind_turn_usage, decode_binding, decode_input,
     decode_turn, decode_turn_usage, encode,
 };
 use super::sql::{
-    binding_list_sql, CLOSE_OPEN_TURNS_SQL, HAS_OPEN_TURN_SQL, INSERT_INPUT_SQL,
+    binding_list_sql, CLOSE_OPEN_TURNS_SQL, DELETE_UNREFERENCED_BINDING_SQL,
+    ENVIRONMENT_IN_USE_SQL, HAS_OPEN_TURN_SQL, INSERT_INPUT_SQL, LOCK_BINDING_SQL,
     RECORD_TURN_USAGE_SQL, SELECT_BINDING_SQL, SELECT_INPUT_SQL, SELECT_SESSION_USAGE_TURNS_SQL,
     SELECT_TURNS_ASC_AFTER_SQL, SELECT_TURNS_ASC_SQL, SELECT_TURNS_DESC_AFTER_SQL,
     SELECT_TURNS_DESC_SQL, SELECT_TURN_SQL, SELECT_TURN_USAGE_WINDOW_SQL, UPSERT_BINDING_SQL,
     UPSERT_TURN_SQL,
 };
-use super::SwarmStateStore;
+use super::{commit, SwarmStateStore};
 use crate::domain::{ItemOrder, TurnStatus, TurnsWindow};
 use crate::store::{
     InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmTurnRow, SwarmTurnUsageRow,
@@ -100,6 +101,49 @@ impl SwarmStateStore {
             [row] => decode_binding(row).map(Some),
             rows => Err(unexpected_row_count("get_binding", rows.len())),
         }
+    }
+
+    pub(super) async fn environment_in_use(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<bool, StoreError> {
+        within_budget(
+            "environment_in_use",
+            sqlx::query_scalar(ENVIRONMENT_IN_USE_SQL)
+                .bind(logical_env_id.to_owned())
+                .fetch_one(self.pool()),
+        )
+        .await
+    }
+
+    pub(super) async fn delete_binding_if_unreferenced(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<bool, StoreError> {
+        let operation = "delete_binding_if_unreferenced";
+        let (transaction, removed) = within_batch(operation, 2, async {
+            let mut transaction = self.begin(operation).await?;
+            // 与 attach 使用同一把行锁。等待 attach 后，下一条语句的
+            // READ COMMITTED 快照才能看到它刚写入的 session。
+            let binding = sqlx::query_scalar::<_, i32>(LOCK_BINDING_SQL)
+                .bind(logical_env_id.to_owned())
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(|error| classify(operation, error))?;
+            if binding.is_none() {
+                return Ok((transaction, false));
+            }
+            let removed = sqlx::query(DELETE_UNREFERENCED_BINDING_SQL)
+                .bind(logical_env_id.to_owned())
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| classify(operation, error))?
+                .rows_affected();
+            Ok((transaction, removed == 1))
+        })
+        .await?;
+        commit(operation, transaction).await?;
+        Ok(removed)
     }
 
     pub(super) async fn list_bindings(

@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::domain::{
     EnvironmentError, EnvironmentPage, EnvironmentStatus, EnvironmentsWindow, OfficialEnvironment,
+    SandboxState, SessionView, SwarmError,
 };
 use crate::sandbox::{
     BunSandboxClient, SandboxBridgeState, SandboxClientError, SandboxObservation,
@@ -163,6 +164,98 @@ pub async fn list(
     Ok(EnvironmentPage::new(data, has_more))
 }
 
+/// 停止未被 hosted session 引用的环境。桥失败时保留 binding，供稍后重试。
+pub async fn delete(
+    store: &dyn SwarmStore,
+    client: Option<&BunSandboxClient>,
+    environment_id: &str,
+) -> Result<(), SwarmError> {
+    const OPERATION: &str = "delete_environment";
+    let binding = store
+        .swarm_get_binding(environment_id)
+        .await
+        .map_err(|error| store_failure("get_binding", error))?;
+    if binding.is_none() {
+        return Err(SwarmError::unknown_environment(environment_id));
+    }
+    if environment_in_use(store, environment_id).await? {
+        return Err(SwarmError::environment_in_use(environment_id));
+    }
+    let client = require_client(client, OPERATION)?;
+    match client.close(environment_id).await {
+        Ok(()) | Err(SandboxClientError::NotFound) => {}
+        Err(error) => {
+            error.warn(OPERATION, Some(environment_id));
+            return Err(SwarmError::sandbox_bridge_unavailable(OPERATION));
+        }
+    }
+    if store
+        .swarm_delete_binding_if_unreferenced(environment_id)
+        .await
+        .map_err(|error| store_failure("delete_binding_if_unreferenced", error))?
+    {
+        return Ok(());
+    }
+    // 桥调用期间可能有新引用，或另一个删除请求已经移除了 binding。
+    if store
+        .swarm_get_binding(environment_id)
+        .await
+        .map_err(|error| store_failure("get_binding", error))?
+        .is_some()
+    {
+        Err(SwarmError::environment_in_use(environment_id))
+    } else {
+        Err(SwarmError::unknown_environment(environment_id))
+    }
+}
+
+async fn environment_in_use(
+    store: &dyn SwarmStore,
+    environment_id: &str,
+) -> Result<bool, SwarmError> {
+    store
+        .swarm_environment_in_use(environment_id)
+        .await
+        .map_err(|error| store_failure("environment_in_use", error))
+}
+
+/// 仅用于会话 retrieve：保留 binding 身份，尽力补充桥的实时状态。
+pub(crate) async fn with_live_sandbox(
+    client: Option<&BunSandboxClient>,
+    mut session: SessionView,
+) -> SessionView {
+    let (Some(client), Some(sandbox)) = (client, session.sandbox.as_mut()) else {
+        return session;
+    };
+    let (Some(sandbox_id), Some(workspace_path)) = (
+        sandbox.sandbox_id.as_deref(),
+        sandbox.workspace_path.as_deref(),
+    ) else {
+        return session;
+    };
+    match client
+        .observe_detail(&sandbox.logical_env_id, sandbox_id, workspace_path)
+        .await
+    {
+        Ok(observation) => {
+            sandbox.run_id = observation.run_id;
+            sandbox.state = match observation.state {
+                SandboxBridgeState::Reserved => Some(SandboxState::Cold),
+                SandboxBridgeState::Starting => Some(SandboxState::Starting),
+                SandboxBridgeState::Ready => Some(SandboxState::Ready),
+                SandboxBridgeState::Stopping | SandboxBridgeState::Stopped => {
+                    Some(SandboxState::Stopped)
+                }
+                SandboxBridgeState::Failed => Some(SandboxState::Failed),
+                SandboxBridgeState::Unknown => None,
+            };
+        }
+        Err(SandboxClientError::NotFound) => sandbox.state = Some(SandboxState::Failed),
+        Err(error) => error.warn("retrieve_session", Some(&sandbox.logical_env_id)),
+    }
+    session
+}
+
 fn require_client<'a>(
     client: Option<&'a BunSandboxClient>,
     operation: &str,
@@ -232,7 +325,7 @@ fn missing_environment(environment_id: &str) -> OfficialEnvironment {
 }
 
 fn bridge_unavailable(operation: &str, error: SandboxClientError) -> crate::domain::SwarmError {
-    tracing::warn!(operation, error = %error, "bun sandbox observation failed");
+    error.warn(operation, None);
     let mut details = json!({ "operation": operation });
     match error {
         SandboxClientError::Unavailable(_) => details["reason"] = json!("unreachable"),
@@ -250,6 +343,10 @@ fn bridge_unavailable(operation: &str, error: SandboxClientError) -> crate::doma
     }
     crate::domain::SwarmError::sandbox_bridge_unavailable(operation).with_details(details)
 }
+
+#[cfg(test)]
+#[path = "environments_cleanup_test.rs"]
+mod cleanup_tests;
 
 #[cfg(test)]
 mod tests {

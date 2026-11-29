@@ -1187,6 +1187,19 @@ impl SwarmStore for FailingStore {
         self.inner.swarm_get_binding(logical_env_id).await
     }
 
+    async fn swarm_environment_in_use(&self, logical_env_id: &str) -> Result<bool, StoreError> {
+        self.inner.swarm_environment_in_use(logical_env_id).await
+    }
+
+    async fn swarm_delete_binding_if_unreferenced(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .swarm_delete_binding_if_unreferenced(logical_env_id)
+            .await
+    }
+
     async fn swarm_list_bindings(
         &self,
         after: Option<&str>,

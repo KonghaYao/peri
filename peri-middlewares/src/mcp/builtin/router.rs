@@ -176,8 +176,12 @@ pub(crate) struct RouterTemplate {
 
 impl RouterTemplate {
     /// 由能力开关构建 in-process 能力集；单能力初始化失败只降级该能力。
-    pub(crate) fn new(enabled: &[String], workspace: PathBuf) -> Result<Self, RouterBuildError> {
-        Self::build(enabled, workspace, None)
+    pub(crate) fn new(
+        enabled: &[String],
+        workspace: PathBuf,
+        confined: bool,
+    ) -> Result<Self, RouterBuildError> {
+        Self::build(enabled, workspace, None, confined)
     }
 
     /// 宿主路径的能力集：配置标记 ∩ 会话关闭集；缺失标记时退回全部能力。
@@ -218,13 +222,14 @@ impl RouterTemplate {
         workspace: PathBuf,
         proxy: UpstreamProxy,
     ) -> Result<Self, RouterBuildError> {
-        Self::build(enabled, workspace, Some(proxy))
+        Self::build(enabled, workspace, Some(proxy), false)
     }
 
     fn build(
         enabled: &[String],
         workspace: PathBuf,
         workspace_proxy: Option<UpstreamProxy>,
+        confined: bool,
     ) -> Result<Self, RouterBuildError> {
         let selected = selected_capabilities(enabled)?;
         let requested: BTreeSet<&'static str> =
@@ -235,7 +240,7 @@ impl RouterTemplate {
             let source = if declared.name == "workspace" {
                 match &workspace_proxy {
                     Some(proxy) => SelectionSource::Upstream(proxy.clone()),
-                    None => match build_factory(declared, &workspace) {
+                    None => match build_factory(declared, &workspace, confined) {
                         Ok(factory) => {
                             workspace_handle = factory.workspace_handle();
                             SelectionSource::Builtin(Box::new(factory))
@@ -247,7 +252,7 @@ impl RouterTemplate {
                     },
                 }
             } else {
-                match build_factory(declared, &workspace) {
+                match build_factory(declared, &workspace, confined) {
                     Ok(factory) => SelectionSource::Builtin(Box::new(factory)),
                     Err(reason) => {
                         degrade(declared, &reason);
@@ -426,9 +431,10 @@ pub(crate) fn build_host_router(
 fn build_factory(
     declared: &'static BuiltinCapability,
     workspace: &Path,
+    confined: bool,
 ) -> Result<StandaloneFactory, String> {
     catch_build(declared.name, || {
-        StandaloneFactory::try_new(declared.legacy_instance, workspace.to_path_buf())
+        StandaloneFactory::try_new(declared.legacy_instance, workspace.to_path_buf(), confined)
             .map_err(|error| error.to_string())
     })
 }

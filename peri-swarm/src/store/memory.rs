@@ -25,6 +25,8 @@ pub struct MemorySwarmStore {
     /// Fault injection for unit tests: item batches rejected before any write.
     #[cfg(test)]
     append_failures: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    binding_write_failure: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -35,6 +37,15 @@ struct MemoryState {
     bindings: HashMap<String, SwarmBindingRow>,
     /// `(created_at, turn_id)` is the stable total order used by `turns.list`.
     turns: BTreeMap<String, BTreeMap<(i64, String), SwarmTurnRow>>,
+}
+
+impl MemoryState {
+    fn environment_in_use(&self, logical_env_id: &str) -> bool {
+        self.sessions.values().any(|row| {
+            row.environment.kind == EnvironmentKind::OpenAiHosted
+                && row.environment.id.as_deref() == Some(logical_env_id)
+        })
+    }
 }
 
 impl MemorySwarmStore {
@@ -55,6 +66,25 @@ impl MemorySwarmStore {
     pub(crate) fn fail_next_appends(&self, count: usize) {
         self.append_failures
             .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_binding_write(&self) {
+        self.binding_write_failure
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn check_binding_write(&self) -> Result<(), StoreError> {
+        if self
+            .binding_write_failure
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Unavailable(
+                "injected binding write failure".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, MemoryState> {
@@ -84,6 +114,8 @@ impl SwarmStore for MemorySwarmStore {
         binding: SwarmBindingRow,
         require_existing: bool,
     ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        self.check_binding_write()?;
         let mut state = self.lock();
         if state.sessions.contains_key(&row.logical_id)
             || state
@@ -483,6 +515,8 @@ impl SwarmStore for MemorySwarmStore {
     }
 
     async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError> {
+        #[cfg(test)]
+        self.check_binding_write()?;
         let mut state = self.lock();
         state.bindings.insert(row.logical_env_id.clone(), row);
         Ok(())
@@ -493,6 +527,21 @@ impl SwarmStore for MemorySwarmStore {
         logical_env_id: &str,
     ) -> Result<Option<SwarmBindingRow>, StoreError> {
         Ok(self.lock().bindings.get(logical_env_id).cloned())
+    }
+
+    async fn swarm_environment_in_use(&self, logical_env_id: &str) -> Result<bool, StoreError> {
+        Ok(self.lock().environment_in_use(logical_env_id))
+    }
+
+    async fn swarm_delete_binding_if_unreferenced(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<bool, StoreError> {
+        let mut state = self.lock();
+        if state.environment_in_use(logical_env_id) {
+            return Ok(false);
+        }
+        Ok(state.bindings.remove(logical_env_id).is_some())
     }
 
     async fn swarm_list_bindings(

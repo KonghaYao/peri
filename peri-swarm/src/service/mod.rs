@@ -1405,6 +1405,11 @@ pub trait SwarmService: Send + Sync {
 
     async fn get_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError>;
 
+    /// HTTP retrieve 可补充有界的沙箱实时状态，其它会话投影不访问桥。
+    async fn retrieve_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
+        self.get_session(logical_id).await
+    }
+
     /// `sessions.list`: one id-keyset page with optional metadata/agent filters.
     async fn list_sessions(&self, window: SessionsWindow) -> Result<SessionPage, SwarmError>;
 
@@ -1535,6 +1540,11 @@ pub trait SwarmService: Send + Sync {
         _environment_id: &str,
     ) -> Result<OfficialEnvironment, SwarmError> {
         Err(SwarmError::sandbox_bridge_unavailable("get_environment"))
+    }
+
+    /// Peri 扩展：停止并移除没有 hosted session 引用的环境。
+    async fn delete_environment(&self, environment_id: &str) -> Result<(), SwarmError> {
+        Err(SwarmError::unknown_environment(environment_id))
     }
 
     /// Official `environments.list`: one id-keyset page.

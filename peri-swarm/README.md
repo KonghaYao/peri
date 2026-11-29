@@ -336,7 +336,7 @@ SELECT logical_id, MIN(seq), MAX(seq), COUNT(*) FROM swarm_items GROUP BY logica
 | P1 | `sessions.update` 未支持字段 | `agent.reasoning`、`agent.service_tier`、`review`，以及 `agent.tools` 中的函数/内置工具 | 这些字段 → `400 invalid_request`；函数/内置工具 → `422 unsupported_tool`；`agent.model:null` → `400` | 本地没有 reasoning、service tier 与 review 的执行语义；`agent.tools` 只有 MCP 注入通道，没有函数或内置工具运行时 |
 | P1 | items 形状 | `AgentSessionItem` 联合包含消息、推理、多种工具与 subagent 调用 | `data` 投影 `message`、`reasoning`、`function_call`、`function_call_output`；`items` 保留原始行（新数据每条目一行，历史数据可能包含逐帧 delta）。原始页无投影时继续扫描，`items` 与原始游标一起前进到首个有投影的页或末尾 | 不伪造审批、子 agent 等条目；MCP 调用与结果以 `call_id` 关联，不发 `mcp_call`。完整的原始行遍历应使用 `nextCursor`，不要用 SDK 的 `data` 游标 |
 | P1 | 官方事件覆盖 | `AgentSessionEvent` 共 33 种；`turn.item.done` 是官方 SDK 读取最终文本的来源 | 发 16 种：`turn.created` / `turn.in_progress` / `turn.item.added` / `turn.item.done` / `turn.completed` / `turn.failed` / `content_part.added` / `content_part.done` / `output_text.delta` / `output_text.done` / `session.created`（仅 create 流）/ `session.in_progress` / `session.idle` / `session.failed` / `error` / `requires_action`（仅当前 MCP 待办）；取消在 live 折叠为 `turn.completed(status="cancelled")`，回放固定为 `completed`；`turn.subagent_id` 恒 `null` | 仍缺 17 种：8 种环境生命周期、工具输出增量、subagent 3 种、`turn.cancelled`、reasoning 4 种；文本 delta 已实现但**不持久化**：实时逐 chunk，回放只有一条全文，事件 id 跨投递不一致；reasoning delta 尚未实现；环境与工具增量没有运行时事实 |
-| P1 | 环境投影 | `Environment.EnvironmentResourceOpenAIHosted` 必需字段含 `capability_directories`、`files`、`network`、`packages`、`plugins`、`skills`（`container_size`、`desktop` 可选）；`AgentSession.environment` 必填 | 会话里的 hosted 只有 `{type,id}`（`id` 是 logicalEnvId）；独立资源 `/v1/agents/environments` 已实现 create/retrieve/list（`EnvironmentInfo` + 观察到的 `status`，`files`/`plugins`/`skills` 恒空，`files` 子资源 `501`、无 DELETE）。顶层 `sandbox` 只有 `logicalEnvId` / `sandboxId` / `runId` / `state` / `workspacePath`：`state` 恒 `null`，`runId` 来自绑定记录的 `last_run_id`（可能是上次预留值，与当前 state 不一致）；SSE `agent.session.*` 的 `OfficialSession` 携带同一 `{type,id}` 投影（未知环境为 `{"type":"none"}`，不造 id） | 会话投影不跟踪 Bun SRT 实时状态（只有独立环境 retrieve/list 观察）；hosted 的 `capability_directories` / `files` / `network` / `packages` / `plugins` / `skills` 没有同步通道；环境无独立 DELETE，最后引用会话删除后绑定被清理 |
+| P1 | 环境投影 | `Environment.EnvironmentResourceOpenAIHosted` 必需字段含 `capability_directories`、`files`、`network`、`packages`、`plugins`、`skills`（`container_size`、`desktop` 可选）；`AgentSession.environment` 必填 | hosted 会话及 SSE 的 `environment` 是 `{type,id}`，`id` 为 logicalEnvId；`none` 不造 id。会话 GET retrieve 尽力观察 `sandbox.state`/`runId`，list 等持久投影的 `state` 仍为 `null`。独立资源提供官方 create/retrieve/list，Peri 扩展 DELETE 仅停止无引用环境并移除绑定 | hosted 诸配置无同步通道；`files` 子资源 `501`；最后一个引用会话删除后不保留其环境绑定 |
 | P1 | turn 用量与错误 | `Turn.usage` 是 `TokenUsage` 或 `null`；`error` 持久化，`turns.retrieve` 与事件回放一致 | `usage` 是按 turn 累计的网关对象：`input_tokens`/`output_tokens`/`cache_read_tokens`/`cache_creation_tokens`/`total_tokens`/`context_used`/`context_size`/`model`/`request_id`/`calls`；`input_tokens = inputTokens - cacheReadTokens - cacheCreationTokens`（饱和减），`total_tokens` 为四项之和；每次非 replay 的 `usage_update` 累加并立即 upsert，turn 终止写同一累计值，实时 `turn.completed`/`turn.failed` 与 `turns.retrieve` 一致；缺 `_meta` 时只写 `context_used`/`context_size`，不伪造 token；失败 turn 实时发 `error`；回放只在最后一 turn 且会话 `failed` 时发 `error`（`message` 为空），其余已关闭 turn 回放为 `completed`；`turns.retrieve` 读持久 turn 行 | 只记录宿主上报的 token，不做计价；宿主未协商 `token_stats` 或从未上报时 `usage` 仍为 `null`；回放层不读 turn 行，只能重建 `code` / `type`；失败文本只在实时帧与持久 turn 行 |
 | P1 | 未映射资源 | `turns/{id}/items`、`subagents/{id}/items`、`subagents/{id}/turns*`、`traces`、`artifacts` 都可用 | 这些路由返回 `404 unsupported_contract`（`details.resource` 指资源名）；`subagents` 的 list/retrieve 已按官方页型实现，`subagents/{id}` 的 items/turns 仍不可用 | 官方 item 的 `turn_id` 是必需字段，而子 agent 的逐轮 turn 没有持久化；traces/artifacts 没有产生源；turns items 也没有官方结构映射 |
 | P2 | MCP 工具形状 | `agent.tools[].transport`：`{type:"http", server_url, headers?, authorization?}` 或 `{type:"stdio", command, cwd, ...}`；`allowed_tools` 在调用侧过滤工具 | 接受官方 `transport` 形状：`transport.type="http"` 映射为内部 `server_url`/`headers`，`transport.authorization` 在缺少同名 `Authorization` 头时写入该头——值没有 auth scheme 前缀时补 `Bearer`，已带 `Bearer`/`Basic` 等前缀则原样使用（不会出现 `Bearer Bearer`），空值 → `400 invalid_input`；平铺 `server_url`/`headers` 保留为 deprecated alias（两种形状的 URL 不一致 → `400 invalid_input`，`details.field` 指向 `transport`；一致则接受）。`transport.type="stdio"` 与未知类型 → `422 unsupported_tool`（`details.field` 指向 `transport.type`，`details.value` 是收到的类型）。`require_approval` 经宿主审批通道强制执行（产生 `requires_action`）；`allowed_tools` 只记录在 ACP `_meta`，未在调用侧强制过滤 | 本部署没有 stdio 进程运行时；`allowed_tools` 没有消费方，不能当作安全边界 |
@@ -389,7 +389,7 @@ const body = /** @type {any} */ (page).body; // TypeScript 中 body 是 protecte
 | --- | --- | --- |
 | `GET` | `/v1/agents/sessions` | `sessions.list`：`after`（上一页末项 `logicalId`，排他）、`order`（默认 `desc`）、`limit`（1..=500，默认 20）、`agent_id`（仅 `root`）、`metadata[key]=value`（≤16 对，精确匹配）；响应 `{object:"list",data,has_more,hasMore,nextCursor}`，`nextCursor` 仅在 `has_more` 时给出；`cursor` → `400 invalid_query` |
 | `POST` | `/v1/agents/sessions/{logicalId}` | `sessions.update`（官方 SDK 用 POST；`PATCH` → 405）：`agent.model`、`agent.tools`（仅 MCP）、`metadata`、`prompt_cache_options`；`metadata` 省略保持、`null`/`{}` 清空；`prompt_cache_options` 省略保持、`null` 清空、`{}` 等于 `{"ttl":"30m"}`；值整体替换；无 body 或 JSON `null` 是 no-op；`agent.model:null` 与未映射字段 → `400` |
-| `DELETE` | `/v1/agents/sessions/{logicalId}` | `sessions.delete` → `{id,object:"agent.session.deleted",deleted:true}`；级联 items/inputs/turns/bindings |
+| `DELETE` | `/v1/agents/sessions/{logicalId}` | `sessions.delete` → `{id,object:"agent.session.deleted",deleted:true}`；级联 items/inputs/turns，最后一个 hosted 引用释放后移除绑定并尽力停止沙箱 |
 | `GET` | `/v1/agents/sessions/{logicalId}/turns` | `turns.list`：`order`（默认 `desc`）、`limit`（1..=500，默认 20）、`after`（必须是本会话的 turn id，排他；无效 → `400 invalid_query`）；响应同上 |
 | `GET` | `/v1/agents/sessions/{logicalId}/turns/{turnId}` | `turns.retrieve`：官方 Turn JSON；不属于该会话 → 404 |
 | `GET` | `/v1/agents/metrics` | 网关扩展（非官方）：按会话聚合窗口内 turn 的 token 用量。`start_time`/`end_time` 是 Unix 微秒（默认最近 24 小时；窗口上限 31 天；`start_time > end_time` → `400 invalid_query`），`limit` 1..=500（默认 50）；返回 `{start_time,end_time,sessions:[{session_id,agent_id,model,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,total_tokens,turns,calls,last_active_at}],totals,truncated}`，按 `total_tokens` 倒序，只含至少一个带 usage 事实的 turn 的会话 |
@@ -449,7 +449,8 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
 | `POST` | `/v1/agents/environments` | 官方 `environments.create`：`{environment:{type:"openai_hosted",...}}`；只接受空配置，其他 `type` → `422 unsupported_environment`，有值的官方字段 → `422 unsupported_environment_field`（`details.param="environment.<field>"`），未知键 → `400 unknown_field`。经 Bun `lazy:true` 预留（不启动 SRT），生成 `env_<uuidv7>`，返回 `201 EnvironmentInfo`（没有包装字段） |
 | `GET` | `/v1/agents/environments` | 官方 `environments.list`：`after`（上一页末项 `id`，排他）、`order`（默认 `desc`）、`limit`（1..=100，默认 20）、`type`（只接受 `openai_hosted`）；响应 `CursorPage<EnvironmentInfo>`：`{object:"list",data,first_id,last_id,has_more}`；未知 query → `400 invalid_query` |
 | `GET` | `/v1/agents/environments/{environmentId}` | 官方 `environments.retrieve`：`EnvironmentInfo`；本部署未预留 → `404 unknown_environment` |
-| `GET`/`POST` | `/v1/agents/environments/{environmentId}/files` | 未映射：`501 unsupported_contract`（`details.resource="environments.files"`）；没有独立环境 `DELETE`（`405`） |
+| `DELETE` | `/v1/agents/environments/{environmentId}` | Peri 扩展：仅停止未被 hosted session 引用的环境并移除绑定，保留数据；`200 {id,object:"agent.environment.deleted",deleted:true}`；未知或已删除 → `404 unknown_environment`，有引用 → `409 environment_in_use`，桥失败 → `503 sandbox_bridge_unavailable` |
+| `GET`/`POST` | `/v1/agents/environments/{environmentId}/files` | 未映射：`501 unsupported_contract`（`details.resource="environments.files"`） |
 
 - 状态直接来自 Bun `GET /v1/sandboxes/{logicalEnvId}`：`reserved`/`starting` →
   `pending`，`ready` → `ready`，`stopping`/`stopped` → `suspended`，`failed` →
@@ -460,6 +461,9 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   `environment:{type:"openai_hosted",environment_id:"env_..."}` 复用，id 未绑定时
   `400 invalid_input`（`details.reason="not_bound"`）。独立创建时绑定行以空
   `logical_id` 哨兵表示无属主会话，首个 attach 的会话原子接管。
+- 环境 DELETE 的桥请求上限为 2s，不传 `deleteData`；仅 `404 sandbox_not_found`
+  视为已停止，其他 404 或桥失败返回 503，保留绑定供重试。独立创建或匿名会话创建
+  在预留后首次写入失败时，尽力停止预留并返回原错误。
 - 官方投影只含 `id`/`object`/`status`/`type`/`files`/`plugins`/`skills`；失败时
   额外带 `error`（网关扩展，官方 `EnvironmentInfo` 没有该字段）。不暴露 sandbox
   id、workspace 路径、run id 或内部 MCP URL。
@@ -576,12 +580,14 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
 | --- | --- | --- |
 | `environment.type=none` | `environment` 只有 `{"type":"none"}`；顶层 `sandbox` 为 `null` | 用 session id / logicalId 识别会话，不要从 `environment` 取 id |
 | `environment.type=openai_hosted` | `environment.id` 等于 `sandbox.logicalEnvId` | 用它复用逻辑环境 |
-| `sandbox.state` | 恒 `null` | 查 Bun `GET /v1/sandboxes/{logicalEnvId}` |
-| `sandbox.runId` | 预留时 Bun 返回值；后续运行不回填 | 查 Bun 的 `runId`/`state` |
+| `sandbox.state` | 会话 GET retrieve 观察实时状态：`reserved` → `cold`，`starting` → `starting`，`ready` → `ready`，`stopping`/`stopped` → `stopped`，`failed` 或 `404 sandbox_not_found` → `failed`；未知值 → `null` | `sessions.list` 及 create/update/cancel 仍投影 `state:null`，不为投影调用桥 |
+| `sandbox.runId` | 会话 retrieve 只接受身份与绑定精确相符、且显式包含 `runId`（字符串或 `null`）的实时观察；观察失败时保留上次预留值 | `sandboxId`、`workspacePath` 始终来自绑定；不回写实时状态 |
 | `cwd` | 网关会话工作目录 | 工具在 `sandbox.workspacePath` 下执行 |
 | `tool_result.output` | 只有退出摘要，没有文件内容 | 读 workspace 或 Bun 状态接口 |
 
-共享环境的绑定在创建时与会话行一起提交。删除会话时由其余引用者保留绑定，最后一个会话删除后才移除绑定。
+共享环境的绑定在创建时与会话行一起提交。删除会话时由其余引用者保留绑定，不停止
+共享沙箱；最后一个会话删除并关闭 ACP child 后，网关重查绑定并尽力停止沙箱。停止
+失败只记警告，仍返回 `200 SessionDeleted`；不会删除工作区数据。
 
 `swarm_bindings` 是绑定权威，Bun 侧 `bindings.json` 只是派生缓存；恢复时先读状态库
 绑定，缺失即失败，`sandboxId`/`workspacePath` 变化按 `sandbox_binding_changed` 拒绝。
@@ -632,12 +638,13 @@ stateDiagram-v2
   停止的环境须重新预留；不承诺 Bun 重启后恢复在途任务。
 - SDK 探针中的取消在完成边界收到 `completed/end_turn`；真实模型生成中断、
   跨故障域恢复与无 fencing 条件下的双宿主接管没有验收。
-- `sandbox.state` 在会话投影中固定为 `null`；`sandbox.runId` 只反映预留时 Bun 返回的值，
-  不随后续运行更新；实时状态以 Bun 为准。
-- 独立环境 API 只实现 create/retrieve/list；`files` 子资源是 `501`，没有环境
-  `DELETE`，也没有字段迁移或属主标记。列表逐项观察 Bun（页上限 100）；环境在首个
-  会话 attach 后与匿名会话环境不可区分，删除最后一个引用会话会一并删除绑定，
-  该环境不再列出。
+- hosted 会话 GET retrieve 观察桥的单次请求上限为 1500ms。`404 sandbox_not_found`
+  只将 `state` 置为 `failed`；其他 404、超时、传输、5xx 或无效响应保留持久投影，
+  不因此返回 503。`sessions.list` 仍投影 `state=null` 和上次预留的 `runId`，不访问桥。
+- `environments.files` 仍返回 `501`，环境列表逐项观察 Bun（页上限 100）。环境 DELETE
+  与桥停机不是原子操作：最终检查可保留新 attach 的绑定，但无法撤销停机。现有两条
+  `logical-env-state-*` 遗留绑定由运营分别核实无会话引用、且桥返回 `404 sandbox_not_found`
+  后，再用新 DELETE 清理；本变更不直接修改部署数据。
 - `peri-swarm` 默认只绑定 loopback，非 loopback 需显式开关；只有单 Bearer，自身不做
   TLS，入口依赖外部 Nginx/Gateway。外部 engine 配置面已实现，但未在活体 engine 上验收；
   Bun 桥默认只接受 loopback，跨容器需显式 `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK=1` 并配置

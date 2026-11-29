@@ -7,12 +7,20 @@ use super::{
 #[derive(Debug)]
 pub struct GlobFilesTool {
     pub cwd: String,
+    confined: bool,
 }
 
 impl GlobFilesTool {
     #[must_use]
     pub fn new(cwd: impl Into<String>) -> Self {
-        Self { cwd: cwd.into() }
+        Self::with_policy(cwd, false)
+    }
+
+    pub(crate) fn with_policy(cwd: impl Into<String>, confined: bool) -> Self {
+        Self {
+            cwd: cwd.into(),
+            confined,
+        }
     }
 }
 
@@ -382,10 +390,10 @@ impl BaseTool for GlobFilesTool {
         // Pattern soft-warn — record the hint; we still execute so the LLM can see the output size and self-correct.
         let pattern_warn = soft_warn_pattern(pattern);
 
-        let search_root = if let Some(p) = input["path"].as_str() {
-            super::super::resolve_path(&self.cwd, p)
-        } else {
-            Path::new(&self.cwd).to_path_buf()
+        let search_root = match input["path"].as_str() {
+            Some(path) => super::super::resolve_path_with_policy(&self.cwd, path, self.confined)?,
+            None if self.confined => super::super::resolve_path_with_policy(&self.cwd, ".", true)?,
+            None => Path::new(&self.cwd).to_path_buf(),
         };
 
         if !search_root.exists() {

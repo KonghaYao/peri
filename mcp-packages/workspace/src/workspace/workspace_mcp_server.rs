@@ -36,6 +36,7 @@ pub struct WorkspaceMcpServer {
     pub(super) bash: Arc<BashTool>,
     /// 工具面共享的 host cwd（文件工具相对路径解析 + Bash `current_dir`）。
     pub(super) cwd: String,
+    confined: bool,
     /// git ref 采样状态机（`workspace://git/ref` 资源正文 + 变化判定）。
     pub(super) git: Arc<GitWatchState>,
     /// 活跃订阅 sink 表（键 = `subscriptions/listen` 请求 id）。
@@ -82,6 +83,14 @@ impl WorkspaceMcpServer {
     /// 缺省不在本构造注入（只经 [`Self::standalone`]，见 `input.rs`），此处恒为前台缺省。
     #[must_use]
     pub fn new(cwd: impl Into<String>, input: Option<WorkspaceInstanceInput>) -> Self {
+        Self::with_policy(cwd, input, false)
+    }
+
+    fn with_policy(
+        cwd: impl Into<String>,
+        input: Option<WorkspaceInstanceInput>,
+        confined: bool,
+    ) -> Self {
         let cwd = cwd.into();
         let mut bash = BashTool::new(cwd.as_str());
         if let Some(input) = input {
@@ -94,18 +103,19 @@ impl WorkspaceMcpServer {
         }
         let bash = Arc::new(bash);
         let tools: Vec<Arc<dyn BaseTool>> = vec![
-            Arc::new(ReadFileTool::new(cwd.as_str())),
-            Arc::new(WriteFileTool::new(cwd.as_str())),
-            Arc::new(EditFileTool::new(cwd.as_str())),
-            Arc::new(GlobFilesTool::new(cwd.as_str())),
+            Arc::new(ReadFileTool::with_policy(cwd.as_str(), confined)),
+            Arc::new(WriteFileTool::with_policy(cwd.as_str(), confined)),
+            Arc::new(EditFileTool::with_policy(cwd.as_str(), confined)),
+            Arc::new(GlobFilesTool::with_policy(cwd.as_str(), confined)),
             Arc::new(GrepTool::new(cwd.as_str())),
-            Arc::new(FolderOperationsTool::new(cwd.as_str())),
+            Arc::new(FolderOperationsTool::with_policy(cwd.as_str(), confined)),
             bash.clone(),
         ];
         Self {
             tools,
             bash,
             cwd,
+            confined,
             git: Arc::new(GitWatchState::new()),
             sinks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             resources: None,
@@ -119,7 +129,13 @@ impl WorkspaceMcpServer {
     /// Clones share the same task registry, including HTTP connections.
     #[must_use]
     pub fn standalone(cwd: impl Into<String>) -> Self {
-        let mut server = Self::new(cwd, None);
+        Self::standalone_with_policy(cwd, false)
+    }
+
+    /// 独立 CLI 可选将采用 workspace 解析器的工具限制在 workspace 内；不约束 Bash。
+    #[must_use]
+    pub fn standalone_with_policy(cwd: impl Into<String>, confined: bool) -> Self {
+        let mut server = Self::with_policy(cwd, None, confined);
         let tasks = ShellTasks::new();
         let cwd = server.cwd.clone();
         let bash = Arc::new(
@@ -533,7 +549,7 @@ impl ServerHandler for WorkspaceMcpServer {
             return tokio::select! {
                 biased;
                 _ = context.ct.cancelled() => Err(McpError::internal_error("image read cancelled", None)),
-                result = crate::image::handle_read_image(&self.cwd, request) => result,
+                result = crate::image::handle_read_image(&self.cwd, request, self.confined) => result,
             };
         }
         let method = request.method.clone();
@@ -715,7 +731,7 @@ impl ServerHandler for WorkspaceMcpServer {
             peri_mcp_common::invocation::tool_call_id_from_meta(&context.meta);
         let rewind_target = rewind_tool_call_id
             .as_ref()
-            .and_then(|_| rewind_snapshot_target(&request, &self.cwd));
+            .and_then(|_| rewind_snapshot_target(&request, &self.cwd, self.confined));
         // 传实例冻结的 host cwd（不走 `web` / `cron` 的空串形态）。**注意**：本参
         // 只落进 `ToolContext`，而本波 7 个工具都忽略 `ToolContext`（`invoke` 的 `_ctx`），
         // 真正生效的 cwd 绑定点是 [`Self::new`] 注入各工具的 `cwd` 字段——不得据本行推断
@@ -853,16 +869,17 @@ pub(super) fn map_resource_read_error(error: ResourceError) -> McpError {
     }
 }
 
-/// Resolved target for a reversible file mutation, or `None` for other tools.
+/// 返回可回退的文件目标；解析失败时不采集快照，由工具调用返回实际错误。
 pub(super) fn rewind_snapshot_target(
     request: &CallToolRequestParams,
     cwd: &str,
+    confined: bool,
 ) -> Option<std::path::PathBuf> {
     if !matches!(request.name.as_ref(), "Write" | "Edit") {
         return None;
     }
     let file_path = request.arguments.as_ref()?.get("file_path")?.as_str()?;
-    Some(crate::filesystem::resolve_path(cwd, file_path))
+    crate::filesystem::resolve_path_with_policy(cwd, file_path, confined).ok()
 }
 
 /// `skills/*` 的错误映射（MCPP 约定：未知 `skills/get` URI 一律 `-32602`）。

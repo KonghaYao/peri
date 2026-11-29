@@ -2,13 +2,15 @@
 //! a second tool schema or execution path. `peri-mcp-common` owns tools/list conversion,
 //! tools/call mapping, and safe failure projection.
 //!
-//! Construction freezes one host cwd and gives it to all seven tools. This does not create a
-//! capability root: filesystem tools can still address absolute paths outside cwd, and Bash is
-//! not a sandbox. Do not infer stronger isolation from cwd binding.
+//! Construction freezes one host cwd and gives it to all seven tools. In default mode cwd is
+//! not a capability root: file tools can address absolute paths outside cwd. Standalone CLI
+//! callers can opt in to confining Read (including images), Write, Edit, Glob and
+//! folder_operations to the canonical workspace root. Bash does not use this resolver;
+//! the opt-in is not an OS sandbox.
 //!
-//! Production uses `standalone`: Workspace owns background Bash tasks and publishes their state
-//! over MCP Tasks. The direct `new` constructor retains its injected-manager seam for legacy
-//! tool tests; the builtin dispatcher and independent CLI do not use it.
+//! Production uses `standalone` or `standalone_with_policy`: Workspace owns background Bash
+//! tasks and publishes their state over MCP Tasks. The non-confined `new` constructor retains
+//! its injected-manager seam for legacy tool tests.
 //!
 //! The handler does not override `discover`; besides the seven tools it exposes the git ref
 //! resource (`workspace://git/ref`) and the 2026-07-28 subscription surface

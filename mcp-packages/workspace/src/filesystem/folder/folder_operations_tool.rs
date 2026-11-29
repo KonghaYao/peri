@@ -5,12 +5,20 @@ use chrono::TimeZone;
 #[derive(Debug)]
 pub struct FolderOperationsTool {
     pub cwd: String,
+    confined: bool,
 }
 
 impl FolderOperationsTool {
     #[must_use]
     pub fn new(cwd: impl Into<String>) -> Self {
-        Self { cwd: cwd.into() }
+        Self::with_policy(cwd, false)
+    }
+
+    pub(crate) fn with_policy(cwd: impl Into<String>, confined: bool) -> Self {
+        Self {
+            cwd: cwd.into(),
+            confined,
+        }
     }
 }
 
@@ -382,7 +390,8 @@ impl BaseTool for FolderOperationsTool {
         })?;
         let recursive = input["recursive"].as_bool().unwrap_or(true);
 
-        let resolved = super::super::resolve_path(&self.cwd, folder_path);
+        let resolved =
+            super::super::resolve_path_with_policy(&self.cwd, folder_path, self.confined)?;
 
         match operation {
             "create" => {

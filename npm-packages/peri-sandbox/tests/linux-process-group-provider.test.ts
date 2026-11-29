@@ -43,6 +43,7 @@ test('Linux process-group launch uses SRT with the sandbox profile and workspace
     '--capability',
     'workspace',
     '--stdio',
+    '--confine-to-workspace',
     '--workspace',
     options.workspacePath,
   ]);

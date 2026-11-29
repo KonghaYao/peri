@@ -38,6 +38,12 @@ fn statements() -> Vec<(&'static str, &'static str, usize)> {
         ("PATCH_SESSION", PATCH_SESSION_SQL, 11),
         ("SELECT_SESSION_ENV_ID", SELECT_SESSION_ENV_ID_SQL, 1),
         ("LOCK_BINDING", LOCK_BINDING_SQL, 1),
+        ("ENVIRONMENT_IN_USE", ENVIRONMENT_IN_USE_SQL, 1),
+        (
+            "DELETE_UNREFERENCED_BINDING",
+            DELETE_UNREFERENCED_BINDING_SQL,
+            1,
+        ),
         ("DELETE_DANGLING_BINDING", DELETE_DANGLING_BINDING_SQL, 1),
         ("DELETE_SESSION", DELETE_SESSION_SQL, 1),
         ("DELETE_ITEMS", DELETE_ITEMS_SQL, 1),

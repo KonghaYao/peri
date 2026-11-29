@@ -58,9 +58,12 @@ struct Args {
     #[arg(long = "allowed-host", value_name = "HOST")]
     allowed_host: Vec<String>,
     /// Working directory for the served instance (default: current directory).
-    /// This is not an OS sandbox.
+    /// Confinement is opt-in via --confine-to-workspace; this is not an OS sandbox.
     #[arg(long)]
     workspace: Option<PathBuf>,
+    /// Confine Read, Write, Edit, Glob and folder_operations to the workspace; not Bash.
+    #[arg(long)]
+    confine_to_workspace: bool,
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<()> {
@@ -136,6 +139,7 @@ fn resolve_options(args: Args) -> Result<Options> {
         target,
         transport,
         workspace,
+        confine_to_workspace: args.confine_to_workspace,
     })
 }
 
