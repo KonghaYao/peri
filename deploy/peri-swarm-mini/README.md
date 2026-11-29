@@ -127,7 +127,7 @@ docker compose exec peri-swarm-mini sh -lc '
 2026-11-29，本地 arm64（macOS + OrbStack），宿主端口用 `8090`（本机 `8080`
 被完整 Compose 占用）：
 
-- `docker compose up -d --wait` 返回时两个容器都已 `healthy`；
+- `docker compose up -d --wait` 返回时两个容器都已 `healthy`（首次约 12 秒）；
   `GET /healthz` 返回 `{"status":"ok"}`，网关容器内 `pgx`、`postgres`、
   `peri-swarm`、`rivet-engine` 在运行，沙箱容器内 `Bun.serve` 监听 8081；
 - `POST /v1/agents/environments`（`{"environment":{"type":"openai_hosted"}}`）
@@ -137,11 +137,11 @@ docker compose exec peri-swarm-mini sh -lc '
   `environment_id`）返回 201，`sandbox.workspacePath` 指向沙箱容器内的
   `/var/lib/peri-sandbox/s/<sandboxId>/workspace`；
 - `docker compose restart` 两个服务：6 秒内恢复 `healthy`；`bindings.json`
-  的 SHA-256 前后一致（`a091f72d…`），workspace 里的 `marker.txt` 仍在；
+  的 SHA-256 前后一致（本次 `cf953aad…`），workspace 里的 `marker.txt` 仍在；
   网关把环境投影为 `suspended`，沙箱容器里只剩 `tini` 与 `bun`，没有
   bwrap/SRT 进程；重新附着会话后为 `pending`，第一个 `tools/call` 拉起同一
   `sandboxId` 并读到 `marker.txt` 内容；
-- `docker compose stop` 退出码 0，两个容器 `ExitCode=0`；网关日志出现
+- `docker compose stop` 约 2 秒完成、退出码 0，两个容器 `ExitCode=0`；网关日志出现
   `shutdown signal received`、`remote Peri session store closed`、
   `swarm state store closed` 与 `pgx: stopping PostgreSQL`；沙箱日志出现
   `swarm_server_stopping signal=SIGTERM`；
