@@ -4,6 +4,7 @@
 //! deliberately has no session callback: completion stays with the Workspace
 //! service and can be queried after a client disconnects.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
@@ -23,10 +24,13 @@ use rmcp::model::CallToolResult;
 use rmcp::model::ContentBlock;
 use rmcp::model::DetailedTask;
 use rmcp::model::GetTaskResult;
+use rmcp::model::InputResponses;
 use rmcp::model::Task;
 use rmcp::model::TaskPayload;
 use rmcp::model::TaskStatus;
 use rmcp::ErrorData as McpError;
+
+mod input_requests;
 
 #[derive(Default)]
 struct ShellState {
@@ -43,6 +47,13 @@ struct ShellState {
     /// Completion instants for terminal records. Records and their identity
     /// indexes are released when `TERMINAL_RETENTION` elapses.
     terminal_at: HashMap<String, peri_time::Instant>,
+    /// Keys of `inputRequests` this task surfaced through `tasks/get` and that
+    /// the client has not answered yet (SEP-2663 `tasks/update`).
+    pending_inputs: HashMap<String, BTreeSet<String>>,
+    /// Keys already answered. Kept until the record expires so a repeated
+    /// `tasks/update` for the same key is an idempotent no-op instead of an
+    /// error (the value itself is never re-interpreted).
+    answered_inputs: HashMap<String, BTreeSet<String>>,
 }
 
 impl ShellState {
@@ -66,6 +77,8 @@ impl ShellState {
             self.records.remove(&task_id);
             self.owners.remove(&task_id);
             self.thread_owners.remove(&task_id);
+            self.pending_inputs.remove(&task_id);
+            self.answered_inputs.remove(&task_id);
         }
     }
 
@@ -460,6 +473,9 @@ impl ShellTasks {
             record.task.ttl_ms = Some(ttl_ms);
             let detail = record.clone();
             state.tracked.remove(&result.task_id);
+            // A terminal task can never accept more input.
+            state.pending_inputs.remove(&result.task_id);
+            state.answered_inputs.remove(&result.task_id);
             state
                 .terminal_at
                 .insert(result.task_id.clone(), peri_time::monotonic_now());
@@ -753,14 +769,8 @@ impl ShellTasks {
         cancelled.map_err(|_| McpError::internal_error("shell task cancellation failed", None))
     }
 
-    pub(crate) fn update(&self, task_id: &str) -> Result<(), McpError> {
-        let mut state = self.state.lock();
-        state.prune_expired(self.retention);
-        state
-            .records
-            .contains_key(task_id)
-            .then_some(())
-            .ok_or_else(|| McpError::invalid_params("unknown task", None))
+    pub(crate) fn update(&self, task_id: &str, responses: &InputResponses) -> Result<(), McpError> {
+        self.consume_input_responses(task_id, None, responses)
     }
 
     pub(crate) fn get_owned(&self, id: &str, owner: &str) -> Result<GetTaskResult, McpError> {
@@ -785,11 +795,13 @@ impl ShellTasks {
         self.cancel_inner(id, Some(owner))
     }
 
-    pub(crate) fn update_owned(&self, id: &str, owner: &str) -> Result<(), McpError> {
-        if !self.state.lock().owned_by(id, owner) {
-            return Err(McpError::invalid_params("unknown task", None));
-        }
-        self.update(id)
+    pub(crate) fn update_owned(
+        &self,
+        id: &str,
+        owner: &str,
+        responses: &InputResponses,
+    ) -> Result<(), McpError> {
+        self.consume_input_responses(id, Some(owner), responses)
     }
 
     pub(crate) async fn shutdown(&self) -> TaskShutdownReport {

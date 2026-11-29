@@ -691,3 +691,4 @@ async fn background_invalid_timeout_is_rejected_before_spawn() {
 }
 
 include!("workspace_tasks_wire_test/task_owner_listing.rs");
+include!("workspace_tasks_wire_test/tasks_update.rs");
