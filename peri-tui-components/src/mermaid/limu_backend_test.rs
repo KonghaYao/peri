@@ -1,6 +1,6 @@
 //! limu 后端的行为测试：首批三类图型的帧内容、图型限制、窄列与空输入。
 
-use super::{LimuRenderError, render_limu};
+use super::{LimuErrorCode, LimuRenderError, render_limu};
 
 const FLOWCHART: &str = include_str!("testdata/flowchart.mmd");
 const SEQUENCE: &str = include_str!("testdata/sequence.mmd");
@@ -44,9 +44,45 @@ fn flowchart_frame_keeps_nodes_groups_and_edge_labels() {
     ] {
         assert!(frame.contains(needle), "{needle} 丢失:\n{frame}");
     }
-    // 分组边框、节点边框、实心箭头与纵向连线都要真正画出来。
-    for glyph in ['╭', '╰', '│', '▼'] {
+    // 分组边框、节点边框与横向箭头都要真正画出来。
+    for glyph in ['╭', '╰', '│', '▶', '◀'] {
         assert!(frame.contains(glyph), "缺少 {glyph}:\n{frame}");
+    }
+}
+
+/// flowchart 保持作者写的 LR 方向：任何列宽都不自动转纵向，超宽交给调用方横滚。
+#[test]
+fn flowchart_keeps_the_authored_lr_direction_at_every_width() {
+    // 以 80 列为基准：limu 会在超宽时使用紧凑间距，所有列宽都应得到同一张横向图。
+    let base = frame(FLOWCHART, 80);
+    let base_lines = base.trim_end().lines().count();
+    let base_width = base
+        .lines()
+        .map(unicode_width::UnicodeWidthStr::width)
+        .max()
+        .expect("frame has lines");
+    for width in [80u16, 30, 24] {
+        let frame = frame(FLOWCHART, width);
+        assert!(
+            frame.contains('▶') && frame.contains('◀'),
+            "{width} 列下必须仍是横向布局:\n{frame}"
+        );
+        assert!(
+            !frame.contains('▼'),
+            "{width} 列下不得改成纵向重排:\n{frame}"
+        );
+        let lines = frame.trim_end().lines().count();
+        let widest = frame
+            .lines()
+            .map(unicode_width::UnicodeWidthStr::width)
+            .max()
+            .expect("frame has lines");
+        assert_eq!(lines, base_lines, "{width} 列不应改变行数");
+        assert_eq!(widest, base_width, "{width} 列不应缩窄布局");
+        assert!(
+            widest > usize::from(width),
+            "{width} 列下仍应超宽（由调用方横滚），实际 {widest}"
+        );
     }
 }
 
@@ -76,13 +112,33 @@ fn sequence_frame_keeps_participants_and_message_order() {
     for branch in ["Payment approved", "Payment declined"] {
         assert!(frame.contains(branch), "{branch} 丢失:\n{frame}");
     }
-    // 返回消息用虚线，不能画成实线。
+    // 返回消息用虚线，不能画成实线；同步消息使用实心右箭头。
     assert!(frame.contains('╌'), "缺少虚线消息:\n{frame}");
+    assert!(frame.contains('▶'), "缺少实心箭头消息:\n{frame}");
+}
+
+/// sequence 帧在窄列下允许超宽（limu 不截断），由视口横滚。
+#[test]
+fn narrow_sequence_frame_overflows_instead_of_truncating() {
+    for width in [24u16, 32] {
+        let frame = frame(SEQUENCE, width);
+        let widest = frame
+            .lines()
+            .map(unicode_width::UnicodeWidthStr::width)
+            .max()
+            .expect("frame has lines");
+        assert!(
+            widest > usize::from(width),
+            "{width} 列下 sequence 应超宽交给横滚，实际 {widest}"
+        );
+        assert!(frame.contains("Customer"), "超宽不得截断参与者:\n{frame}");
+    }
 }
 
 #[test]
 fn block_frame_keeps_labels_and_directed_edges() {
     let frame = frame(BLOCK, 80);
+    // 夹具恰好 6 个中文标签 + 6 条有向边；边数按箭头总数核对，防止漏画。
     for label in [
         "请求入口",
         "鉴权服务",
@@ -93,6 +149,11 @@ fn block_frame_keeps_labels_and_directed_edges() {
     ] {
         assert!(frame.contains(label), "{label} 丢失:\n{frame}");
     }
+    let arrows = frame
+        .chars()
+        .filter(|glyph| matches!(glyph, '▶' | '◀' | '▼' | '▲'))
+        .count();
+    assert_eq!(arrows, 6, "6 条边必须各画一个箭头:\n{frame}");
     for glyph in ['╭', '╰', '▶', '◀', '▼'] {
         assert!(frame.contains(glyph), "缺少 {glyph}:\n{frame}");
     }
@@ -136,7 +197,7 @@ fn ascii_unsupported_maps_to_the_same_variant() {
 
 #[test]
 fn narrow_widths_render_without_panicking() {
-    for width in [80u16, 40, 30] {
+    for width in [80u16, 40, 32, 30, 24] {
         for (name, source) in SAMPLES {
             let frame = render_limu(source, width)
                 .unwrap_or_else(|error| panic!("{name} @ {width} 列失败: {error}"));
@@ -161,11 +222,28 @@ fn empty_source_has_a_deterministic_error() {
                 line,
                 column,
             }) => {
-                assert_eq!(code, "unsupported-diagram", "输入 {source:?}");
+                assert_eq!(code, LimuErrorCode::Unsupported, "输入 {source:?}");
                 assert!(!message.is_empty(), "输入 {source:?}");
                 assert_eq!((line, column), (0, 0), "输入 {source:?}");
             }
             other => panic!("输入 {source:?} 返回 {other:?}"),
         }
+    }
+}
+
+#[test]
+fn frontmatter_is_parsed_before_the_diagram_header() {
+    let source = "---\ntitle: Orders\n---\nflowchart TD\n  A[\"下单\"] --> B[\"发货\"]\n";
+    let frame = frame(source, 80);
+    assert!(frame.contains("下单") && frame.contains("发货"), "{frame}");
+}
+
+#[test]
+fn comment_only_input_is_not_drawn() {
+    match render_limu("%% just a comment\n", 80) {
+        Err(LimuRenderError::Source { code, .. }) => {
+            assert_eq!(code, LimuErrorCode::Unsupported);
+        }
+        other => panic!("仅注释的输入应有确定错误: {other:?}"),
     }
 }

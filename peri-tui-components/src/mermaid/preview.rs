@@ -10,12 +10,22 @@ use std::time::{Duration, Instant};
 
 use super::fence::{MermaidFence, MermaidFenceKey, MermaidMessageIdentity};
 
-use super::frame::{RenderFailure, RenderOutput, render_final, render_source};
+use super::engine::{self, EnginePolicy, RenderEngine};
+use super::frame::{FailureKind, RenderFailure, RenderOutput};
 use super::layout::{
     GeometryCache, LayoutKey, LayoutKind, MAX_LAYOUT_OUTPUT_BYTES, MAX_LAYOUT_SOURCE_BYTES,
-    MAX_PENDING_JOBS, geometry_bytes,
+    MAX_PENDING_JOBS, cacheable, geometry_bytes,
 };
-use super::stream::{DiagramMode, MermaidStream, detect_mode};
+use super::stream::DiagramMode;
+
+mod history;
+mod state;
+mod types;
+
+pub use history::{HistoryReplay, rebuild_history};
+use state::{FenceState, FrameState, RunningJob};
+pub(crate) use types::failure_notice;
+pub use types::{PreviewContent, PreviewNotice, PreviewView};
 
 /// 连续输入时最多每 80ms 提交一次新的可信前缀。
 pub const COALESCE: Duration = Duration::from_millis(80);
@@ -33,372 +43,20 @@ pub struct RenderJob {
     pub key: MermaidFenceKey,
     pub kind: JobKind,
     pub mode: DiagramMode,
+    pub engine: RenderEngine,
     pub source: Arc<String>,
     pub width: usize,
     version: u64,
     epoch: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PreviewNotice {
-    Unclosed,
-    Interrupted(String),
-    Failed(String),
-    UnknownStatement,
-    /// 图型没有可用的字符图布局（如 `block`/`block-beta`）：只给简短原因，
-    /// 完整源码由详情面板回退。
-    Unsupported(String),
-    /// 源码或排版结果超过几何预算：只给简短原因，源码由详情面板回退。
-    TooLarge {
-        bytes: usize,
-    },
-    OpenScope {
-        label: String,
-        statements: usize,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub enum PreviewContent {
-    /// 没有可用帧：详情面板回退完整源码，消息区只显示占位或短原因。
-    Source,
-    Frame {
-        lines: Arc<Vec<String>>,
-        /// 尚未确认的源码尾部；只有详情面板显示在图下方，消息区不追加。
-        tail: String,
-        layout_bytes: usize,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub struct PreviewView {
-    pub content: PreviewContent,
-    pub notice: Option<PreviewNotice>,
-}
-
-#[derive(Debug, Clone)]
-struct FrameState {
-    lines: Arc<Vec<String>>,
-    width: usize,
-    source: Arc<String>,
-    bytes: usize,
-}
-
-impl FrameState {
-    fn with_bytes(
-        lines: Arc<Vec<String>>,
-        width: usize,
-        source: Arc<String>,
-        bytes: usize,
-    ) -> Self {
-        Self {
-            bytes,
-            lines,
-            width,
-            source,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct PendingJob {
-    due: Instant,
-    kind: JobKind,
-    mode: DiagramMode,
-    source: Arc<String>,
-    width: usize,
-    version: u64,
-    epoch: u64,
-}
-
-#[derive(Debug)]
-struct RunningJob {
-    kind: JobKind,
-    version: u64,
-    epoch: u64,
-}
-
-#[derive(Debug)]
-struct FenceState {
-    accessed: u64,
-    mode: DiagramMode,
-    stream: MermaidStream,
-    source_seen: String,
-    width: usize,
-    closed: bool,
-    frozen: bool,
-    epoch: u64,
-    version: u64,
-    trusted: String,
-    trusted_end: usize,
-    drawable: bool,
-    paused: Option<String>,
-    open_scope: Option<(String, usize)>,
-    over_budget: bool,
-    frame: Option<FrameState>,
-    final_frame: Option<FrameState>,
-    pending: Option<PendingJob>,
-    running: Option<RunningJob>,
-    last_commit: Option<Instant>,
-    final_input: Option<(usize, String)>,
-    error: Option<String>,
-    error_input: Option<(usize, String)>,
-}
-
-impl Default for FenceState {
-    fn default() -> Self {
-        Self {
-            accessed: 0,
-            mode: DiagramMode::Unknown,
-            stream: MermaidStream::new(),
-            source_seen: String::new(),
-            width: 0,
-            closed: false,
-            frozen: false,
-            epoch: 0,
-            version: 0,
-            trusted: String::new(),
-            trusted_end: 0,
-            drawable: false,
-            paused: None,
-            open_scope: None,
-            over_budget: false,
-            frame: None,
-            final_frame: None,
-            pending: None,
-            running: None,
-            last_commit: None,
-            final_input: None,
-            error: None,
-            error_input: None,
-        }
-    }
-}
-
-/// 一次观察前后可展示内容是否变化；用于只让其所属消息失效。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ViewDigest {
-    version: u64,
-    trusted_end: usize,
-    width: usize,
-    error: Option<String>,
-    paused: bool,
-    open_scope: Option<(String, usize)>,
-    has_frame: bool,
-    has_final: bool,
-    over_budget: bool,
-    closed: bool,
-    frozen: bool,
-}
-
-impl FenceState {
-    fn digest(&self) -> ViewDigest {
-        ViewDigest {
-            version: self.version,
-            trusted_end: self.trusted_end,
-            width: self.width,
-            error: self.error.clone(),
-            paused: self.paused.is_some(),
-            open_scope: self.open_scope.clone(),
-            has_frame: self.frame.is_some(),
-            has_final: self.final_frame.is_some(),
-            over_budget: self.over_budget,
-            closed: self.closed,
-            frozen: self.frozen,
-        }
-    }
-
-    fn reset(&mut self, epoch: u64) {
-        let accessed = self.accessed;
-        *self = Self {
-            accessed,
-            epoch,
-            ..Self::default()
-        };
-    }
-
-    fn clear_pending(&mut self) {
-        self.pending = None;
-    }
-
-    /// 滚动离开会撤销尚未开始的任务；回到视口时源码与列宽都可能没变，
-    /// 仍需在缺少对应帧与任务时补排一次，否则预览会一直停留在源码。
-    fn needs_preview_job(&self, source: &str, width: usize) -> bool {
-        if self.running.is_some() {
-            return false;
-        }
-        if self
-            .error_input
-            .as_ref()
-            .is_some_and(|(error_width, error_source)| {
-                *error_width == width && error_source == source
-            })
-        {
-            return false;
-        }
-        if self
-            .frame
-            .as_ref()
-            .is_some_and(|frame| frame.width == width && frame.source.as_str() == source)
-        {
-            return false;
-        }
-        !self.pending.as_ref().is_some_and(|pending| {
-            pending.kind == JobKind::Preview
-                && pending.width == width
-                && pending.source.as_str() == source
-        })
-    }
-
-    fn schedule_preview(&mut self, source: &str, width: usize, now: Instant, queue_full: bool) {
-        let source = Arc::new(source.to_string());
-        if source.len() > MAX_LAYOUT_SOURCE_BYTES {
-            self.pending = None;
-            return;
-        }
-        if self
-            .frame
-            .as_ref()
-            .is_some_and(|frame| frame.width == width && frame.source == source)
-        {
-            self.pending = None;
-            return;
-        }
-        if queue_full {
-            self.pending = None;
-            return;
-        }
-        let due = self.last_commit.map_or(now, |last| {
-            last.checked_add(COALESCE).unwrap_or(now).max(now)
-        });
-        self.pending = Some(PendingJob {
-            due,
-            kind: JobKind::Preview,
-            mode: self.mode,
-            source,
-            width,
-            version: self.version,
-            epoch: self.epoch,
-        });
-    }
-
-    fn schedule_final(&mut self, source: &str, width: usize, now: Instant, queue_full: bool) {
-        let source = Arc::new(source.to_string());
-        if source.len() > MAX_LAYOUT_SOURCE_BYTES {
-            self.pending = None;
-            return;
-        }
-        if self
-            .final_frame
-            .as_ref()
-            .is_some_and(|frame| frame.width == width && frame.source.as_str() == source.as_str())
-        {
-            self.pending = None;
-            return;
-        }
-        if queue_full {
-            self.pending = None;
-            return;
-        }
-        self.pending = Some(PendingJob {
-            due: now,
-            kind: JobKind::Final,
-            mode: self.mode,
-            source,
-            width,
-            version: self.version,
-            epoch: self.epoch,
-        });
-    }
-
-    fn clear_stale_error(&mut self, input: &str, width: usize) {
-        if self
-            .error_input
-            .as_ref()
-            .is_some_and(|(error_width, error_source)| {
-                *error_width == width && error_source == input
-            })
-        {
-            return;
-        }
-        self.error = None;
-        self.error_input = None;
-    }
-
-    fn set_error(&mut self, reason: String, width: usize, source: &str) {
-        self.error = Some(reason);
-        self.error_input = Some((width, source.to_string()));
-    }
-
-    fn view(&self, source: &str) -> PreviewView {
-        self.view_with(source, true)
-    }
-
-    /// `include_tail == false`：帧只展示已确认部分。消息区渲染先于观察，
-    /// 追加 chunk 或 resize 时复用上一张可信帧，未确认尾部不再内联源码。
-    fn view_with(&self, source: &str, include_tail: bool) -> PreviewView {
-        let content = if let Some(frame) = &self.final_frame {
-            PreviewContent::Frame {
-                lines: Arc::clone(&frame.lines),
-                tail: String::new(),
-                layout_bytes: frame.bytes,
-            }
-        } else if let Some(frame) = &self.frame {
-            let tail = if include_tail && self.trusted_end <= source.len() {
-                source[self.trusted_end..].to_string()
-            } else {
-                String::new()
-            };
-            PreviewContent::Frame {
-                lines: Arc::clone(&frame.lines),
-                tail,
-                layout_bytes: frame.bytes,
-            }
-        } else {
-            PreviewContent::Source
-        };
-        PreviewView {
-            content,
-            notice: self.notice(source),
-        }
-    }
-
-    /// 提示口径由 `view` 与 `view_with` 共用，避免两条展示路径给出不同原因。
-    fn notice(&self, source: &str) -> Option<PreviewNotice> {
-        if let Some(reason) = &self.error {
-            Some(PreviewNotice::Failed(reason.clone()))
-        } else if self.over_budget {
-            Some(PreviewNotice::TooLarge {
-                bytes: source.len(),
-            })
-        } else if self.paused.is_some() {
-            Some(PreviewNotice::UnknownStatement)
-        } else if self.closed && !self.mode.renders_when_closed() {
-            Some(PreviewNotice::Unsupported(
-                "diagram type is not drawn inline".to_string(),
-            ))
-        } else if !self.closed && self.frozen {
-            Some(PreviewNotice::Unclosed)
-        } else {
-            self.open_scope
-                .as_ref()
-                .map(|(label, statements)| PreviewNotice::OpenScope {
-                    label: label.clone(),
-                    statements: *statements,
-                })
-        }
-    }
-
-    /// 源码是已观察前缀、且手上还有可用帧：`peek` 可以复用旧帧。
-    fn has_reusable_frame(&self, source: &str) -> bool {
-        source.starts_with(self.source_seen.as_str())
-            && (self.frame.is_some() || self.final_frame.is_some())
-    }
-}
-
 /// 预览状态机。测试可直接用注入的 `Instant` 驱动它，不依赖线程与真实时间。
-#[derive(Debug, Default)]
+///
+/// 构造时对进程策略拍快照（`Copy`）：提交任务、验收结果与图型识别都读同一份，
+/// 不受环境变量在运行期变化影响；测试用 [`Self::with_policy`] 注入显式策略。
+#[derive(Debug)]
 pub struct PreviewEngine {
+    policy: EnginePolicy,
     states: HashMap<MermaidFenceKey, FenceState>,
     geometry: GeometryCache,
     message_revisions: HashMap<MermaidMessageIdentity, u64>,
@@ -408,10 +66,39 @@ pub struct PreviewEngine {
     layouts: u64,
 }
 
+impl Default for PreviewEngine {
+    /// 生产默认：启动后第一次调用时读取进程策略。
+    fn default() -> Self {
+        Self::with_policy(engine::policy())
+    }
+}
+
 impl PreviewEngine {
+    /// 生产入口：启动后第一次调用时读取进程策略。
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 显式策略入口：测试与诊断用，隔离宿主环境变量。
+    #[must_use]
+    pub fn with_policy(policy: EnginePolicy) -> Self {
+        Self {
+            policy,
+            states: HashMap::new(),
+            geometry: GeometryCache::default(),
+            message_revisions: HashMap::new(),
+            current_session: None,
+            clock: 0,
+            revision: 0,
+            layouts: 0,
+        }
+    }
+
+    /// 本状态机遵守的引擎策略快照。
+    #[must_use]
+    pub fn policy(&self) -> EnginePolicy {
+        self.policy
     }
 
     #[cfg(test)]
@@ -472,14 +159,18 @@ impl PreviewEngine {
     fn geometry_for(
         &mut self,
         kind: LayoutKind,
+        engine: RenderEngine,
         source: &Arc<String>,
         width: usize,
     ) -> Option<FrameState> {
-        let key = LayoutKey::new(kind, Arc::clone(source), width);
+        let key = LayoutKey::new(kind, engine, Arc::clone(source), width);
         let (lines, bytes) = self.geometry.get_with_bytes(&key)?;
-        Some(FrameState::with_bytes(
+        Some(FrameState::new(
             lines,
             width,
+            engine,
+            engine,
+            true,
             Arc::clone(source),
             bytes,
         ))
@@ -497,9 +188,11 @@ impl PreviewEngine {
         for key in removed {
             for state in self.states.values_mut() {
                 let matches = |frame: &Option<FrameState>| {
-                    frame
-                        .as_ref()
-                        .is_some_and(|frame| frame.width == key.width && frame.source == key.source)
+                    frame.as_ref().is_some_and(|frame| {
+                        frame.width == key.width
+                            && frame.dispatch == key.engine
+                            && frame.source == key.source
+                    })
                 };
                 if key.kind == LayoutKind::Final && matches(&state.final_frame) {
                     state.final_frame = None;
@@ -520,6 +213,7 @@ impl PreviewEngine {
         frozen: bool,
         now: Instant,
     ) -> PreviewView {
+        let policy = self.policy;
         self.enter_session(&key.message.session_id);
         self.clock = self.clock.wrapping_add(1);
         if self.states.len() >= MAX_STATES && !self.states.contains_key(&key) {
@@ -553,12 +247,14 @@ impl PreviewEngine {
             // 暂定闭合被后续 token 延长时，上一张终稿仍是最后可信帧。
             state.frame = state.final_frame.take().or_else(|| state.frame.take());
             state.final_input = None;
+            // 与一次性输入同一口径：重开后旧失败不再代表当前前缀。
             state.error = None;
+            state.error_kind = None;
             state.error_input = None;
             state.version = state.version.wrapping_add(1);
         }
         if state.mode == DiagramMode::Unknown {
-            state.mode = detect_mode(source, closed);
+            state.mode = policy.detect_mode(source, closed);
         }
         let width_changed = state.width != width;
         state.width = width;
@@ -582,7 +278,13 @@ impl PreviewEngine {
                         state.version = state.version.wrapping_add(1);
                         state.final_input = Some((width, source.to_string()));
                     }
-                    state.schedule_final(source, width, now, queue_full);
+                    state.schedule_final(
+                        policy.engine_for(state.mode),
+                        source,
+                        width,
+                        now,
+                        queue_full,
+                    );
                 }
             } else {
                 let update = state.stream.observe(source, false);
@@ -594,22 +296,39 @@ impl PreviewEngine {
                     .open_scope
                     .map(|scope| (scope.label.to_string(), scope.statements));
                 let is_paused = update.paused.is_some();
-                let trusted_changed = trusted != state.trusted || drawable != state.drawable;
+                let source_changed = trusted != state.trusted;
+                let trusted_changed = source_changed || drawable != state.drawable;
                 state.trusted = trusted;
                 state.trusted_end = trusted_end;
                 state.drawable = drawable;
                 state.paused = paused;
                 state.open_scope = open_scope;
                 let trusted_input = state.trusted.clone();
+                if source_changed || width_changed {
+                    // 输入变了：上一次失败不再代表当前前缀，允许重新尝试。
+                    state.failed_preview = None;
+                }
                 state.clear_stale_error(&trusted_input, width);
                 if is_paused {
                     state.clear_pending();
                 } else if (trusted_changed || width_changed) && state.drawable {
                     state.version = state.version.wrapping_add(1);
-                    state.schedule_preview(&trusted_input, width, now, queue_full);
+                    state.schedule_preview(
+                        policy.engine_for(state.mode),
+                        &trusted_input,
+                        width,
+                        now,
+                        queue_full,
+                    );
                 } else if state.drawable && state.needs_preview_job(&trusted_input, width) {
                     // 队列满或任务被撤销时不能留下空档：下一帧仍会重试。
-                    state.schedule_preview(&trusted_input, width, now, queue_full);
+                    state.schedule_preview(
+                        policy.engine_for(state.mode),
+                        &trusted_input,
+                        width,
+                        now,
+                        queue_full,
+                    );
                 }
             }
         } else if state.mode.renders_when_closed() && closed {
@@ -626,7 +345,13 @@ impl PreviewEngine {
                     state.version = state.version.wrapping_add(1);
                     state.final_input = Some((width, source.to_string()));
                 }
-                state.schedule_final(source, width, now, queue_full);
+                state.schedule_final(
+                    policy.engine_for(state.mode),
+                    source,
+                    width,
+                    now,
+                    queue_full,
+                );
             }
         } else {
             state.clear_pending();
@@ -660,18 +385,31 @@ impl PreviewEngine {
         {
             return state.view(source);
         }
-        if fence.closed()
-            && let Some(frame) =
-                self.geometry_for(LayoutKind::Final, &Arc::new(source.to_string()), width)
-        {
-            return PreviewView {
-                content: PreviewContent::Frame {
-                    lines: frame.lines,
-                    tail: String::new(),
-                    layout_bytes: frame.bytes,
-                },
-                notice: None,
+        if fence.closed() {
+            let policy = self.policy;
+            let mode = match self.states.get(key) {
+                Some(state) if state.mode != DiagramMode::Unknown => state.mode,
+                _ => policy.detect_mode(source, true),
             };
+            let engine = policy.engine_for(mode);
+            if let Some(frame) = self.geometry_for(
+                LayoutKind::Final,
+                engine,
+                &Arc::new(source.to_string()),
+                width,
+            ) {
+                return PreviewView {
+                    content: PreviewContent::Frame {
+                        lines: frame.lines,
+                        tail: String::new(),
+                        layout_bytes: frame.bytes,
+                        layout_width: frame.width,
+                        frame_width: frame.frame_width,
+                        engine: frame.engine,
+                    },
+                    notice: None,
+                };
+            }
         }
         if let Some(state) = self.states.get(key)
             && state.has_reusable_frame(source)
@@ -684,15 +422,20 @@ impl PreviewEngine {
         }
     }
 
-    /// 运行前查几何缓存：相同源码/列宽的图只排版一次。
+    /// 运行前查几何缓存：相同源码/列宽/后端只排版一次。
     #[must_use]
     pub fn cached_output(&mut self, job: &RenderJob) -> Option<RenderOutput> {
         let kind = match job.kind {
             JobKind::Preview => LayoutKind::Preview,
             JobKind::Final => LayoutKind::Final,
         };
-        let key = LayoutKey::new(kind, Arc::clone(&job.source), job.width);
-        self.geometry.get(&key).map(RenderOutput::from_lines)
+        if !cacheable(kind, job.engine) {
+            return None;
+        }
+        let key = LayoutKey::new(kind, job.engine, Arc::clone(&job.source), job.width);
+        self.geometry
+            .get(&key)
+            .map(|lines| RenderOutput::from_lines(lines, job.engine))
     }
 
     /// 快速滚动后取消未开始的离屏任务；运行中的结果仍由版本校验丢弃。
@@ -735,6 +478,7 @@ impl PreviewEngine {
             .expect("the selected state has a pending job");
         state.running = Some(RunningJob {
             kind: pending.kind,
+            engine: pending.engine,
             version: pending.version,
             epoch: pending.epoch,
         });
@@ -742,6 +486,7 @@ impl PreviewEngine {
             key,
             kind: pending.kind,
             mode: pending.mode,
+            engine: pending.engine,
             source: pending.source,
             width: pending.width,
             version: pending.version,
@@ -776,7 +521,10 @@ impl PreviewEngine {
         let Some(running) = state.running.as_ref() else {
             return false;
         };
-        if running.version != job.version || running.epoch != job.epoch || running.kind != job.kind
+        if running.version != job.version
+            || running.epoch != job.epoch
+            || running.kind != job.kind
+            || running.engine != job.engine
         {
             return false;
         }
@@ -784,6 +532,7 @@ impl PreviewEngine {
         let current = state.epoch == job.epoch
             && state.width == job.width
             && state.version == job.version
+            && job.engine == self.policy.engine_for(state.mode)
             && match job.kind {
                 JobKind::Preview => !state.closed,
                 JobKind::Final => state.closed && state.source_seen.as_str() == job.source.as_str(),
@@ -795,35 +544,53 @@ impl PreviewEngine {
             Ok(output) => {
                 let bytes = geometry_bytes(output.lines());
                 if bytes > MAX_LAYOUT_OUTPUT_BYTES {
-                    let reason = RenderFailure::new("rendered diagram exceeds the layout budget");
+                    let reason = RenderFailure::with_kind(
+                        FailureKind::Budget,
+                        "rendered diagram exceeds the layout budget",
+                    );
                     if job.kind == JobKind::Final {
                         state.frame = None;
                         state.final_frame = None;
                         state.clear_pending();
                     }
-                    state.set_error(reason.reason().to_string(), job.width, job.source.as_str());
+                    state.set_error(
+                        reason.kind(),
+                        reason.reason().to_string(),
+                        job.width,
+                        job.source.as_str(),
+                    );
                     self.revision = self.revision.wrapping_add(1);
                     self.bump_message(&job.key);
                     return true;
                 }
+                let producer = output.engine();
                 let lines = output.into_lines();
                 let kind = match job.kind {
                     JobKind::Preview => LayoutKind::Preview,
                     JobKind::Final => LayoutKind::Final,
                 };
-                let (inserted, evicted) = self.geometry.insert(
-                    LayoutKey::new(kind, Arc::clone(&job.source), job.width),
-                    Arc::clone(&lines),
-                );
-                if inserted {
+                let cached = cacheable(kind, job.engine);
+                let (inserted, evicted) = if cached {
+                    self.geometry.insert(
+                        LayoutKey::new(kind, job.engine, Arc::clone(&job.source), job.width),
+                        Arc::clone(&lines),
+                    )
+                } else {
+                    (false, Vec::new())
+                };
+                if inserted || !cached {
+                    // 不缓存的后端（limu Preview）每次都是真实排版。
                     self.layouts = self.layouts.wrapping_add(1);
                 }
-                let frame = FrameState {
-                    bytes,
+                let frame = FrameState::new(
                     lines,
-                    width: job.width,
-                    source: Arc::clone(&job.source),
-                };
+                    job.width,
+                    producer,
+                    job.engine,
+                    cached,
+                    Arc::clone(&job.source),
+                    bytes,
+                );
                 match job.kind {
                     JobKind::Preview => {
                         state.frame = Some(frame);
@@ -841,7 +608,9 @@ impl PreviewEngine {
                     }
                 }
                 state.error = None;
+                state.error_kind = None;
                 state.error_input = None;
+                state.failed_preview = None;
                 self.release_evicted_frames(&evicted);
                 self.revision = self.revision.wrapping_add(1);
                 self.bump_message(&job.key);
@@ -849,12 +618,30 @@ impl PreviewEngine {
             }
             Err(error) => {
                 let reason = error.reason().to_string();
+                let kind = error.kind();
                 if job.kind == JobKind::Final {
                     state.frame = None;
                     state.final_frame = None;
                     state.clear_pending();
+                    state.set_error(kind, reason, job.width, job.source.as_str());
+                    self.revision = self.revision.wrapping_add(1);
+                    self.bump_message(&job.key);
+                    return true;
                 }
-                state.set_error(reason, job.width, job.source.as_str());
+                if job.engine == RenderEngine::Limu
+                    && matches!(kind, FailureKind::Syntax | FailureKind::Empty)
+                {
+                    // 流式前缀上的 limu 解析/布局失败：保留上一张成功帧、不闪错误；
+                    // 同一输入记下来，避免每帧重复排队。
+                    tracing::debug!(
+                        target: "mermaid",
+                        reason = %reason,
+                        "limu preview failed; keeping the last frame"
+                    );
+                    state.failed_preview = Some((job.width, job.source.to_string()));
+                    return false;
+                }
+                state.set_error(kind, reason, job.width, job.source.as_str());
                 self.revision = self.revision.wrapping_add(1);
                 self.bump_message(&job.key);
                 true
@@ -882,84 +669,6 @@ impl PreviewEngine {
     }
 }
 
-/// 历史重建：闭合正文复用实时终稿的纯函数；前半段重建最后可信帧并标记未闭合。
-pub struct HistoryReplay {
-    #[cfg(test)]
-    pub mode: DiagramMode,
-    pub content: PreviewContent,
-    pub notice: Option<PreviewNotice>,
-}
-
-pub fn rebuild_history(
-    fence: &MermaidFence,
-    width: usize,
-    interrupted: Option<&str>,
-) -> HistoryReplay {
-    let source = fence.source.as_str();
-    let mode = detect_mode(source, fence.closed());
-    let mut replay = HistoryReplay {
-        #[cfg(test)]
-        mode,
-        content: PreviewContent::Source,
-        notice: None,
-    };
-    if !mode.renders_when_closed() {
-        if fence.closed() {
-            replay.notice = Some(PreviewNotice::Unsupported(
-                "diagram type is not drawn inline".to_string(),
-            ));
-        }
-        return replay;
-    }
-    if fence.closed() {
-        match render_final(source, mode, width) {
-            Ok(output) => {
-                let lines = output.into_lines();
-                replay.content = PreviewContent::Frame {
-                    layout_bytes: geometry_bytes(&lines),
-                    lines,
-                    tail: String::new(),
-                };
-            }
-            Err(error) => {
-                replay.notice = Some(PreviewNotice::Failed(error.reason().to_string()));
-            }
-        }
-        return replay;
-    }
-    if !mode.streams() {
-        return replay;
-    }
-    let mut stream = MermaidStream::new();
-    let update = stream.observe(source, false);
-    replay.notice = Some(match interrupted {
-        Some(reason) => PreviewNotice::Interrupted(reason.to_string()),
-        None => PreviewNotice::Unclosed,
-    });
-    if update.paused.is_some() {
-        replay.notice = Some(PreviewNotice::UnknownStatement);
-        return replay;
-    }
-    if !update.drawable {
-        return replay;
-    }
-    match render_source(update.trusted, width) {
-        Ok(output) => {
-            let tail = source[update.trusted_end..].to_string();
-            let lines = output.into_lines();
-            replay.content = PreviewContent::Frame {
-                layout_bytes: geometry_bytes(&lines),
-                lines,
-                tail,
-            };
-        }
-        Err(error) => {
-            replay.notice = Some(PreviewNotice::Failed(error.reason().to_string()));
-        }
-    }
-    replay
-}
-
 #[cfg(test)]
-#[path = "preview_test.rs"]
+#[path = "preview_test/mod.rs"]
 mod tests;

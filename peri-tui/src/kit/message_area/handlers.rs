@@ -730,7 +730,14 @@ pub(super) fn register_keyboard_nav(
                     if let Some((fence_key, h_view)) = target {
                         let delta = mermaid_arrow_delta(key.code)
                             .expect("the match arm only handles Left/Right");
-                        scroll_step(&fence_key, delta, h_view.viewport, h_view.max_offset);
+                        scroll_step(
+                            &fence_key,
+                            delta,
+                            h_view.viewport,
+                            h_view.max_offset,
+                            h_view.layout_width,
+                            h_view.offset_policy,
+                        );
                         let next = h_tick_state.read().wrapping_add(1);
                         *h_tick_state.write() = next;
                         return EventResult::Consumed;

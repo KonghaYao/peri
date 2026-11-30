@@ -190,6 +190,10 @@ pub(super) struct MermaidHScrollHit {
     pub(super) key: crate::kit::markdown::MermaidFenceKey,
     pub(super) viewport: usize,
     pub(super) max_offset: usize,
+    /// 本次排版的请求列宽；重排世代，滚动写入时回传给偏移状态。
+    pub(super) layout_width: usize,
+    /// 重排后偏移策略（limu 归零、mermaid-text 保留）。
+    pub(super) offset_policy: crate::kit::mermaid::OffsetPolicy,
     pub(super) bar: Option<peri_tui_components::scrollbar::HorizontalBar>,
     pub(super) bar_row: Option<u16>,
 }
@@ -297,6 +301,8 @@ pub(super) fn build_mermaid_hscroll_hits(
                 key: span.key.clone(),
                 viewport: view.viewport,
                 max_offset: view.max_offset,
+                layout_width: view.layout_width,
+                offset_policy: view.offset_policy,
                 bar: view.bar,
                 bar_row,
             });

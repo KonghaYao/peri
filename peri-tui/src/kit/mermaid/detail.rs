@@ -13,12 +13,15 @@ use crate::kit::markdown::{MermaidFence, MermaidFenceKey};
 use crate::kit::tui_render_unit::TuiAssistantBubble;
 
 use super::overview::{self, Overview};
+use peri_tui_components::mermaid::stream::DiagramMode;
 
 #[derive(Debug, Clone)]
 pub(crate) struct MermaidDetail {
     pub(crate) key: MermaidFenceKey,
     pub(crate) source: String,
     pub(crate) width: usize,
+    /// 打开时确定的图型：全图入口据此选择后端。
+    pub(crate) mode: DiagramMode,
     pub(crate) overview: Option<Arc<Overview>>,
     pub(crate) overview_error: Option<String>,
     /// 打开详情的消息 slot 与稳定身份；仅在 Esc 返回时校验。
@@ -54,10 +57,13 @@ pub(crate) fn open_detail(
         Ok(overview) => (Some(Arc::new(overview)), None),
         Err(error) => (None, Some(error.reason().to_string())),
     };
+    // 与消息区同一份策略快照：默认策略下 block 按未知图型处理，只展示源码。
+    let mode = super::policy().detect_mode(&source, fence.closed());
     *MERMAID_DETAIL.state().write() = Some(MermaidDetail {
         key,
         source,
         width,
+        mode,
         overview,
         overview_error,
         slot,

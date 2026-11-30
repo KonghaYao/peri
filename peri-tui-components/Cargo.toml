@@ -8,7 +8,8 @@ description = "Business-independent terminal primitives and Mermaid layout pipel
 [dependencies]
 # Mermaid 字符图布局；组件只接收已确认源码，流式识别由同一模块持有。
 mermaid-text = "=0.58.0"
-# 第二后端：limu 解析/布局 + limu-ascii 字符绘制。默认引擎仍是 mermaid-text。
+# 第二后端：limu 解析/布局 + limu-ascii 字符绘制；分派规则见 mermaid/engine.rs。
+# 只编译 flowchart/sequence/block 三类；PR3 的 `limu-all` feature 在这里逐项转发其余图型。
 limu = { version = "=0.2.1", default-features = false, features = ["block", "flowchart", "sequence"] }
 limu-ascii = "=0.2.1"
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info", "unstable-widget-ref"] }

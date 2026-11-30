@@ -2,9 +2,12 @@
 //!
 //! 静态 fixture 取自 mermaid 官方示例（https://mermaid.js.org/syntax/all-examples.html），
 //! 只把 mermaid-text 0.58 不接受的写法做等价改写；`block-beta` 因标签解析丢字不设样例。
+//!
+//! storybook 是**显式选择 limu** 的展示页：进程默认策略仍是 mermaid-text（逐类
+//! 切换留到 PR3 验收之后），这里用本地策略把首批三类指向 limu 以对照两个后端。
 
-use peri_tui_components::mermaid::frame::{render_final, render_source};
-use peri_tui_components::mermaid::stream::{MermaidStream, detect_mode};
+use peri_tui_components::mermaid::engine::{EnginePolicy, RenderEngine};
+use peri_tui_components::mermaid::stream::{DiagramMode, MermaidStream};
 use ratatui::style::Style;
 use ratatui::text::Line;
 
@@ -29,6 +32,14 @@ const XYCHART: &str = include_str!("../../../mermaid/testdata/xychart.mmd");
 const ARCHITECTURE: &str = include_str!("../../../mermaid/testdata/architecture.mmd");
 const PACKET: &str = include_str!("../../../mermaid/testdata/packet.mmd");
 const STREAMING: &str = include_str!("../../../mermaid/testdata/streaming.mmd");
+
+/// storybook 页面显式使用的策略：首批三类走 limu，其余保持 mermaid-text。
+pub(crate) fn story_policy() -> EnginePolicy {
+    EnginePolicy::defaults()
+        .with_override(DiagramMode::Flowchart, RenderEngine::Limu)
+        .with_override(DiagramMode::Sequence, RenderEngine::Limu)
+        .with_override(DiagramMode::Block, RenderEngine::Limu)
+}
 
 fn completed(source: &'static str) -> DocumentContent<'static> {
     DocumentContent::Mermaid {
@@ -136,8 +147,10 @@ fn styled_rows<'a>(
 pub(super) fn lines(source: &str, terminal: bool, width: usize) -> Vec<Line<'static>> {
     let mut tail = "";
     let mut notice = None;
+    let policy = story_policy();
     let frame = if terminal {
-        Some(render_final(source, detect_mode(source, true), width))
+        let mode = policy.detect_mode(source, true);
+        Some(policy.render_final(source, mode, width))
     } else {
         // 每次从当前前缀重建识别状态，往回拖动与直达同一位置的结果完全相同。
         let mut stream = MermaidStream::new();
@@ -149,7 +162,8 @@ pub(super) fn lines(source: &str, terminal: bool, width: usize) -> Vec<Line<'sta
         });
         if update.drawable {
             tail = &source[update.trusted_end..];
-            Some(render_source(update.trusted, width))
+            let mode = policy.detect_mode(update.trusted, false);
+            Some(policy.render_inline(update.trusted, mode, width))
         } else {
             notice.get_or_insert_with(|| "等待完整 Mermaid 语句".to_owned());
             None

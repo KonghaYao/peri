@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::kit::markdown::{MermaidFence, MermaidFenceKey};
 
-use super::frame;
+use super::engine::{self, EnginePolicy};
 use super::preview::{PreviewEngine, PreviewView};
 
 struct PreviewHub {
@@ -75,6 +75,12 @@ pub(crate) fn message_revision(message: &crate::kit::markdown::MermaidMessageIde
     engine.message_revision(message)
 }
 
+/// 后台状态机持有的引擎策略快照；消息区展示（历史重建、详情）读同一份。
+#[must_use]
+pub(crate) fn policy() -> EnginePolicy {
+    lock_engine(hub()).policy()
+}
+
 /// 全进程实际排版次数（缓存命中不计）。验收与诊断使用。
 #[cfg(test)]
 #[must_use]
@@ -124,12 +130,18 @@ fn run_worker(hub: Arc<PreviewHub>) {
             let result = match cached {
                 Some(output) => Ok(output),
                 None => match job.kind {
-                    super::preview::JobKind::Preview => {
-                        frame::render_source(job.source.as_str(), job.width)
-                    }
-                    super::preview::JobKind::Final => {
-                        frame::render_final(job.source.as_str(), job.mode, job.width)
-                    }
+                    super::preview::JobKind::Preview => engine::render_inline_with(
+                        job.engine,
+                        job.source.as_str(),
+                        job.mode,
+                        job.width,
+                    ),
+                    super::preview::JobKind::Final => engine::render_final_with(
+                        job.engine,
+                        job.source.as_str(),
+                        job.mode,
+                        job.width,
+                    ),
                 },
             };
             engine = lock_engine(&hub);
@@ -181,10 +193,10 @@ pub(crate) fn drain_preview_jobs_now() {
             Some(output) => Ok(output),
             None => match job.kind {
                 super::preview::JobKind::Preview => {
-                    frame::render_source(job.source.as_str(), job.width)
+                    engine::render_inline_with(job.engine, job.source.as_str(), job.mode, job.width)
                 }
                 super::preview::JobKind::Final => {
-                    frame::render_final(job.source.as_str(), job.mode, job.width)
+                    engine::render_final_with(job.engine, job.source.as_str(), job.mode, job.width)
                 }
             },
         };
@@ -196,11 +208,22 @@ pub(crate) fn drain_preview_jobs_now() {
     }
 }
 
+/// 测试专用：替换后台状态机的引擎策略，隔离宿主环境变量。
+#[cfg(test)]
+pub(crate) fn set_policy_for_test(policy: EnginePolicy) {
+    let hub = hub();
+    *lock_engine(hub) = PreviewEngine::with_policy(policy);
+}
+
 /// 测试专用：清空全局状态，避免用例之间共享图实例与版本。
+///
+/// 复位到**默认策略**（全 mermaid-text）而不是进程策略：用例不应随宿主的
+/// `PERI_MERMAID_ENGINE*` 漂移；需要 limu 时显式调用
+/// [`crate::kit::mermaid::select_limu_policy_for_test`]。
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     let hub = hub();
-    *lock_engine(hub) = PreviewEngine::new();
+    *lock_engine(hub) = PreviewEngine::with_policy(EnginePolicy::defaults());
     hub.revision.store(0, Ordering::Relaxed);
     *super::MERMAID_ACTION_SELECTED.state().write() = None;
     super::MERMAID_ACTION_REVISION.set(0);

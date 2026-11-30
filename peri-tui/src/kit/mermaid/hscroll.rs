@@ -2,7 +2,12 @@
 //!
 //! 偏移不属于预览状态机——同一份已发布帧可以在不同列被读取，不需要重新
 //! 排版。版本号只用于让所属消息的行缓存失效，不参与几何缓存键。
-//! 流式变窄、变宽与 resize 一样只按当前最大值 clamp：阅读列不因内容变化丢失。
+//!
+//! 两个后端对「重排」的语义不同：
+//! - mermaid-text 方向稳定：流式变窄、变宽与 resize 一样只按当前最大值 clamp，
+//!   阅读列不因内容变化丢失；
+//! - limu 可能换向（LR→TB）或整体变窄/变宽，旧阅读列已无意义：请求列宽
+//!   （`layout_width`）变化时把偏移归零。策略由帧的引擎决定，hscroll 本身不感知后端。
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -17,9 +22,20 @@ use crate::kit::markdown::MermaidFenceKey;
 /// 偏移只是阅读位置，丢弃后重新打开回到最左列，不影响图内容。
 const MAX_ENTRIES: usize = 128;
 
+/// 重排后的偏移处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OffsetPolicy {
+    /// 保留阅读列，只按新上界 clamp（mermaid-text）。
+    Keep,
+    /// 请求列宽变化时归零（limu 可能换向）。
+    ResetOnReflow,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Stored {
     offset: usize,
+    /// 上次读取/写入时的请求列宽，用于识别重排世代。
+    layout_width: usize,
 }
 
 fn offsets() -> &'static Mutex<HashMap<MermaidFenceKey, Stored>> {
@@ -51,7 +67,13 @@ fn entry<'a>(
                 map.clear();
             }
         }
-        map.insert(key.clone(), Stored { offset: 0 });
+        map.insert(
+            key.clone(),
+            Stored {
+                offset: 0,
+                layout_width: 0,
+            },
+        );
     }
     map.get_mut(key)
         .expect("the entry was inserted above when the key was absent")
@@ -61,16 +83,27 @@ fn entry<'a>(
 ///
 /// 渲染路径读取，不递增版本——命中退化的偏移直接按本帧值绘制，不会自激。
 #[must_use]
-pub(crate) fn offset_for(key: &MermaidFenceKey, viewport: usize, content: usize) -> usize {
+pub(crate) fn offset_for(
+    key: &MermaidFenceKey,
+    viewport: usize,
+    content: usize,
+    layout_width: usize,
+    policy: OffsetPolicy,
+) -> usize {
     let mut map = offsets().lock();
     if content <= viewport {
         // 图整体可见：清掉旧列，之后变宽从最左列重新开始。
         if let Some(stored) = map.get_mut(key) {
             stored.offset = 0;
+            stored.layout_width = layout_width;
         }
         return 0;
     }
     let stored = entry(&mut map, key);
+    if policy == OffsetPolicy::ResetOnReflow && stored.layout_width != layout_width {
+        stored.offset = 0;
+    }
+    stored.layout_width = layout_width;
     stored.offset = stored.offset.min(content.saturating_sub(viewport));
     stored.offset
 }
@@ -81,12 +114,15 @@ pub(crate) fn set_offset(
     offset: usize,
     viewport: usize,
     content: usize,
+    layout_width: usize,
+    policy: OffsetPolicy,
 ) -> bool {
     let max_offset = content.saturating_sub(viewport);
     let next = offset.min(max_offset);
     let mut map = offsets().lock();
     if max_offset == 0 {
         if let Some(stored) = map.get_mut(key) {
+            stored.layout_width = layout_width;
             let changed = stored.offset != 0;
             stored.offset = 0;
             if changed {
@@ -97,6 +133,10 @@ pub(crate) fn set_offset(
         return false;
     }
     let stored = entry(&mut map, key);
+    if policy == OffsetPolicy::ResetOnReflow && stored.layout_width != layout_width {
+        stored.offset = 0;
+    }
+    stored.layout_width = layout_width;
     let changed = stored.offset != next;
     stored.offset = next;
     if changed {
@@ -111,10 +151,12 @@ pub(crate) fn scroll_by(
     delta: i32,
     viewport: usize,
     content: usize,
+    layout_width: usize,
+    policy: OffsetPolicy,
 ) -> bool {
-    let current = offset_for(key, viewport, content);
+    let current = offset_for(key, viewport, content, layout_width, policy);
     let next = bounded_offset(current, delta, content.saturating_sub(viewport));
-    set_offset(key, next, viewport, content)
+    set_offset(key, next, viewport, content, layout_width, policy)
 }
 
 #[cfg(test)]

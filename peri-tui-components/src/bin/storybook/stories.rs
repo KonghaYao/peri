@@ -18,6 +18,8 @@ mod image;
 mod list_items;
 mod markdown;
 mod mermaid;
+#[cfg(test)]
+pub(crate) use self::mermaid::story_policy;
 mod mermaid_compare;
 pub(crate) mod overlay;
 pub(crate) mod spinner;

@@ -202,7 +202,7 @@ fn assistant_bubble_with_text(text: &str, hash: u64) -> TuiRenderUnit {
     )
 }
 
-#[path = "render_markdown_layout_test.rs"]
+#[path = "render_markdown_layout_test/mod.rs"]
 mod markdown_layout_tests;
 
 fn pending_permission_block() -> TuiAskUserBlock {

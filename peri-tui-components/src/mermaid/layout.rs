@@ -6,10 +6,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// 上游库版本或排版选项语义变化时递增，使旧几何失效。
-pub(crate) const ENGINE_VERSION: u32 = 1;
-/// `RenderOptions` 的紧凑参数标识；修改参数时递增。
-pub(crate) const LAYOUT_PARAMS: u32 = 2;
+use super::engine::RenderEngine;
+
+/// mermaid-text 的上游版本或排版选项语义变化时递增，使旧几何失效。
+pub(crate) const MERMAID_TEXT_ENGINE_VERSION: u32 = 1;
+/// limu / limu-ascii 的版本或排版选项语义变化时递增。
+pub(crate) const LIMU_ENGINE_VERSION: u32 = 1;
+/// mermaid-text `RenderOptions` 的紧凑参数标识；修改参数时递增。
+pub(crate) const MERMAID_TEXT_LAYOUT_PARAMS: u32 = 2;
+/// limu `layout::Options` / `limu_ascii::Options` 的参数标识。
+pub(crate) const LIMU_LAYOUT_PARAMS: u32 = 1;
 
 /// 单张图源码上限：超过后不排队完整排版，保留源码（概览由第 4 部分承接）。
 pub(crate) const MAX_LAYOUT_SOURCE_BYTES: usize = 128 * 1024;
@@ -26,25 +32,48 @@ pub(crate) enum LayoutKind {
     Final,
 }
 
+/// 该帧是否进入共享几何缓存。
+///
+/// limu 的流式前缀是一次性内容，跨消息几乎不复用；一帧几十 KB 会迅速挤占
+/// 6 MiB。预览帧只保留在实例状态里，终稿仍进缓存供历史重开与详情共享。
+#[must_use]
+pub(crate) fn cacheable(kind: LayoutKind, engine: RenderEngine) -> bool {
+    match engine {
+        RenderEngine::MermaidText => true,
+        RenderEngine::Limu => kind == LayoutKind::Final,
+    }
+}
+
 /// 几何键。`source` 共享 `Arc`，插入与查询不复制整份源码。
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub(crate) struct LayoutKey {
     pub(crate) kind: LayoutKind,
+    pub(crate) engine: RenderEngine,
     pub(crate) source: Arc<String>,
     pub(crate) width: usize,
-    engine: u32,
+    engine_version: u32,
     params: u32,
 }
 
 impl LayoutKey {
     #[must_use]
-    pub(crate) fn new(kind: LayoutKind, source: Arc<String>, width: usize) -> Self {
+    pub(crate) fn new(
+        kind: LayoutKind,
+        engine: RenderEngine,
+        source: Arc<String>,
+        width: usize,
+    ) -> Self {
+        let (engine_version, params) = match engine {
+            RenderEngine::MermaidText => (MERMAID_TEXT_ENGINE_VERSION, MERMAID_TEXT_LAYOUT_PARAMS),
+            RenderEngine::Limu => (LIMU_ENGINE_VERSION, LIMU_LAYOUT_PARAMS),
+        };
         Self {
             kind,
+            engine,
             source,
             width,
-            engine: ENGINE_VERSION,
-            params: LAYOUT_PARAMS,
+            engine_version,
+            params,
         }
     }
 }
@@ -151,29 +180,77 @@ mod tests {
 
     #[test]
     fn geometry_key_is_exact_on_source_width_engine_and_params() {
-        let base = LayoutKey::new(LayoutKind::Final, source("graph TD\nA-->B"), 80);
+        let base = LayoutKey::new(
+            LayoutKind::Final,
+            RenderEngine::MermaidText,
+            source("graph TD\nA-->B"),
+            80,
+        );
         assert_eq!(
             base,
-            LayoutKey::new(LayoutKind::Final, source("graph TD\nA-->B"), 80)
+            LayoutKey::new(
+                LayoutKind::Final,
+                RenderEngine::MermaidText,
+                source("graph TD\nA-->B"),
+                80,
+            )
         );
         assert_ne!(
             base,
-            LayoutKey::new(LayoutKind::Final, source("graph TD\nA-->B"), 40)
+            LayoutKey::new(
+                LayoutKind::Final,
+                RenderEngine::MermaidText,
+                source("graph TD\nA-->B"),
+                40,
+            )
         );
         assert_ne!(
             base,
-            LayoutKey::new(LayoutKind::Final, source("graph TD\nA-->C"), 80)
+            LayoutKey::new(
+                LayoutKind::Final,
+                RenderEngine::MermaidText,
+                source("graph TD\nA-->C"),
+                80,
+            )
         );
         assert_ne!(
             base,
-            LayoutKey::new(LayoutKind::Preview, source("graph TD\nA-->B"), 80)
+            LayoutKey::new(
+                LayoutKind::Preview,
+                RenderEngine::MermaidText,
+                source("graph TD\nA-->B"),
+                80,
+            )
         );
+        assert_ne!(
+            base,
+            LayoutKey::new(
+                LayoutKind::Final,
+                RenderEngine::Limu,
+                source("graph TD\nA-->B"),
+                80,
+            ),
+            "同一源码在两个后端各自成键"
+        );
+    }
+
+    #[test]
+    fn only_limu_final_frames_are_cacheable() {
+        assert!(cacheable(LayoutKind::Preview, RenderEngine::MermaidText));
+        assert!(cacheable(LayoutKind::Final, RenderEngine::MermaidText));
+        assert!(!cacheable(LayoutKind::Preview, RenderEngine::Limu));
+        assert!(cacheable(LayoutKind::Final, RenderEngine::Limu));
     }
 
     #[test]
     fn identical_layouts_are_stored_once_and_evicted_as_a_unit() {
         let mut cache = GeometryCache::default();
-        let key = LayoutKey::new(LayoutKind::Final, source("graph TD\nA-->B"), 80);
+        let key = LayoutKey::new(
+            LayoutKind::Final,
+            RenderEngine::MermaidText,
+            source("graph TD\nA-->B"),
+            80,
+        );
         let lines = Arc::new(vec!["┌───┐".to_string(), "└───┘".to_string()]);
         assert!(cache.insert(key.clone(), Arc::clone(&lines)).0);
         assert!(!cache.insert(key.clone(), Arc::clone(&lines)).0);
@@ -191,6 +268,7 @@ mod tests {
         for index in 0..5 {
             let key = LayoutKey::new(
                 LayoutKind::Final,
+                RenderEngine::MermaidText,
                 source(&format!("graph TD\nA{index}-->B")),
                 80,
             );

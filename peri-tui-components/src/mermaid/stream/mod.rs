@@ -6,7 +6,7 @@
 //! 在最外层闭合后才整组进入已确认前缀。
 
 /// 首行声明的图型。只有流图与时序图支持边生成边预览；其余类型在围栏闭合后
-/// 整份渲染。`SourceOnly` 只留给库能画但当前不接入的类型（`block`）和未知类型。
+/// 整份渲染。`SourceOnly` 只留给库能画但当前不接入的未知类型。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DiagramMode {
     /// 首行还不完整，无法判断类型。
@@ -29,11 +29,23 @@ pub enum DiagramMode {
     XyChart,
     Architecture,
     Packet,
-    /// 其他类型（含 `block` / `block-beta`）保留源码。
+    /// `block` / `block-beta`：由 limu 后端绘制，闭合后才排终稿。
+    ///
+    /// 只有 `EnginePolicy` 选中 limu 时才出现；默认策略下按 [`Self::SourceOnly`]
+    /// 处理（与 main 相同：只展示源码，不画图、不报能力错误）。
+    Block,
+    /// 其他未知类型保留源码。
     SourceOnly,
 }
 
 impl DiagramMode {
+    /// 变体数量；引擎策略用定长数组存放按图型覆盖。
+    pub(crate) const COUNT: usize = Self::SourceOnly as usize + 1;
+
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+
     #[must_use]
     pub fn streams(self) -> bool {
         matches!(self, Self::Flowchart | Self::Sequence)
@@ -60,14 +72,24 @@ impl DiagramMode {
                 | Self::XyChart
                 | Self::Architecture
                 | Self::Packet
+                | Self::Block
         )
     }
 }
 
 /// 只检查首行是否已经完整到达；未完整的行仍可能被下一个 token 改写。
+///
+/// 起始的 YAML frontmatter（`---` … `---`）会被跳过再判断图型。两个后端都不直接
+/// 消费原文：渲染入口统一用 [`strip_frontmatter`] 去头后再解析，因此所有图型都能
+/// 识别 frontmatter。frontmatter 尚未闭合时无法判断类型。
 #[must_use]
 pub fn detect_mode(source: &str, terminal: bool) -> DiagramMode {
-    let Some(line) = first_content_line(source, terminal) else {
+    let content_start = match scan_frontmatter(source, terminal) {
+        Frontmatter::None => 0,
+        Frontmatter::Closed(end) => end,
+        Frontmatter::Open => return DiagramMode::Unknown,
+    };
+    let Some(line) = first_content_line(&source[content_start..], terminal) else {
         return DiagramMode::Unknown;
     };
     let keyword = line
@@ -93,7 +115,81 @@ pub fn detect_mode(source: &str, terminal: bool) -> DiagramMode {
         "xychart" | "xychart-beta" => DiagramMode::XyChart,
         "architecture" | "architecture-beta" => DiagramMode::Architecture,
         "packet" | "packet-beta" => DiagramMode::Packet,
+        "block" | "block-beta" => DiagramMode::Block,
         _ => DiagramMode::SourceOnly,
+    }
+}
+
+/// 渲染用规范源码：去掉开头闭合的 YAML frontmatter。
+///
+/// 只影响解析、布局与概览；消息区展示、尾部切片与复制仍使用原文。frontmatter
+/// 不存在或未闭合时原样返回，让解析器给出确定的错误，而不是静默丢弃正文。
+#[must_use]
+pub fn strip_frontmatter(source: &str) -> &str {
+    match scan_frontmatter(source, true) {
+        Frontmatter::Closed(end) => &source[end..],
+        Frontmatter::None | Frontmatter::Open => source,
+    }
+}
+
+/// 首个内容行之前的 YAML frontmatter 扫描结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Frontmatter {
+    /// 没有 frontmatter。
+    None,
+    /// 闭合 frontmatter 在 `end`（闭合行之后）结束。
+    Closed(usize),
+    /// 起始 `---` 已出现但还没有闭合行。
+    Open,
+}
+
+fn scan_frontmatter(source: &str, terminal: bool) -> Frontmatter {
+    let Some(start) = first_content_offset(source, terminal) else {
+        return Frontmatter::None;
+    };
+    let Some((mut cursor, line)) = line_at(source, start, terminal) else {
+        return Frontmatter::None;
+    };
+    let opening = line.trim_end();
+    let indent = &opening[..opening.len() - opening.trim_start().len()];
+    if opening.trim_start() != "---" {
+        return Frontmatter::None;
+    }
+    // 闭合行必须与开头同缩进：YAML 块标量里缩进的 `---` 只是内容。
+    while let Some((next, line)) = line_at(source, cursor, terminal) {
+        cursor = next;
+        if line.trim_end().strip_prefix(indent) == Some("---") {
+            return Frontmatter::Closed(cursor);
+        }
+    }
+    Frontmatter::Open
+}
+
+/// 首个非空、非 `%%` 注释内容行的起始字节；未完整到达的行不参与判断。
+fn first_content_offset(source: &str, terminal: bool) -> Option<usize> {
+    let mut cursor = 0;
+    while let Some((next, line)) = line_at(source, cursor, terminal) {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("%%") {
+            return Some(cursor);
+        }
+        cursor = next;
+    }
+    None
+}
+
+/// 读取 `start` 起的一整行；返回 (下一行起点, 去掉行尾 CR 的文本)。
+/// 最后一行没有换行且未 terminal 时返回 `None`。
+fn line_at(source: &str, start: usize, terminal: bool) -> Option<(usize, &str)> {
+    if start >= source.len() {
+        return None;
+    }
+    match source[start..].find('\n') {
+        Some(index) => {
+            let end = start + index;
+            Some((end + 1, source[start..end].trim_end_matches('\r')))
+        }
+        None => terminal.then_some((source.len(), source[start..].trim_end_matches('\r'))),
     }
 }
 
@@ -172,6 +268,7 @@ pub struct MermaidStream {
     paused: Option<String>,
     incomplete: Option<String>,
     final_issue: Option<String>,
+    frontmatter_committed: bool,
     scopes: Vec<Scope>,
 }
 
@@ -244,7 +341,24 @@ impl MermaidStream {
             self.mode = detect_mode(source, terminal);
         }
         if self.mode.streams() && self.paused.is_none() {
-            self.scan(source, terminal);
+            if self.frontmatter_committed {
+                self.scan(source, terminal);
+            } else {
+                match scan_frontmatter(source, terminal) {
+                    Frontmatter::None => {
+                        self.frontmatter_committed = true;
+                        self.scan(source, terminal);
+                    }
+                    Frontmatter::Closed(end) => {
+                        // frontmatter 是图配置而不是可画语句：整段进入可信前缀，
+                        // 让 limu 收到完整源码，同时避免 tail 重复出现。
+                        self.commit_frontmatter(source, end);
+                        self.scan(source, terminal);
+                    }
+                    // 未闭合时 `detect_mode` 仍返回 Unknown，不会走到这里。
+                    Frontmatter::Open => {}
+                }
+            }
         }
         self.final_issue = if terminal && self.mode.streams() && self.paused.is_none() {
             self.terminal_issue(source)
@@ -517,6 +631,18 @@ impl MermaidStream {
         }
         self.statements += 1;
         self.drawable |= drawable;
+    }
+
+    fn commit_frontmatter(&mut self, source: &str, end: usize) {
+        if self.trusted.is_empty() {
+            self.trusted.push_str(&source[..end]);
+            if !self.trusted.ends_with('\n') {
+                self.trusted.push('\n');
+            }
+        }
+        self.trusted_end = end;
+        self.scanned = end;
+        self.frontmatter_committed = true;
     }
 
     fn commit(&mut self, statement: &str, consumed_end: usize, drawable: bool) {

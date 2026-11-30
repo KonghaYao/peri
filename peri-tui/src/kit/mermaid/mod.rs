@@ -8,13 +8,12 @@ mod display;
 mod hscroll;
 mod store;
 
-pub(crate) use peri_tui_components::mermaid::{frame, overview, preview};
+pub(crate) use peri_tui_components::mermaid::{engine, overview, preview};
 
 pub(crate) use detail::{
     DetailMode, MERMAID_DETAIL, MermaidDetail, close_detail_and_restore, copy_to_clipboard,
     next_action, open_detail, view_lines,
 };
-pub(crate) use frame::render_full;
 
 use ratatui_kit::prelude::Atom as AtomStatic;
 
@@ -45,10 +44,10 @@ pub(crate) use display::{
 };
 #[cfg(test)]
 pub(crate) use hscroll::offset_for as h_offset_for;
-pub(crate) use hscroll::{scroll_by as scroll_h, set_offset as set_h};
+pub(crate) use hscroll::{OffsetPolicy, scroll_by as scroll_h, set_offset as set_h};
 #[cfg(test)]
 pub(crate) use store::{drain_preview_jobs_now, reset_for_test};
-pub(crate) use store::{evict_geometry_to, init_preview_worker, retract_unseen};
+pub(crate) use store::{evict_geometry_to, init_preview_worker, policy, retract_unseen};
 #[cfg(test)]
 pub(crate) use store::{layout_count, retained_geometry_bytes};
 
@@ -77,6 +76,23 @@ pub(crate) fn message_revision_for_vm(
             .wrapping_mul(31)
             .wrapping_add(hscroll::revision()),
     )
+}
+
+/// 测试专用：把后台状态机切到「首批三类走 limu」的显式策略。
+///
+/// 默认策略已回退 mermaid-text；需要 limu 帧的用例（block 网格、limu 横滚语义）
+/// 必须显式选择，避免依赖宿主环境变量。
+#[cfg(test)]
+pub(crate) fn select_limu_policy_for_test() {
+    use peri_tui_components::mermaid::engine::{EnginePolicy, RenderEngine};
+    use peri_tui_components::mermaid::stream::DiagramMode;
+
+    store::set_policy_for_test(
+        EnginePolicy::defaults()
+            .with_override(DiagramMode::Flowchart, RenderEngine::Limu)
+            .with_override(DiagramMode::Sequence, RenderEngine::Limu)
+            .with_override(DiagramMode::Block, RenderEngine::Limu),
+    );
 }
 
 /// 可见围栏调度：只对与视口相交的围栏发起排版。
