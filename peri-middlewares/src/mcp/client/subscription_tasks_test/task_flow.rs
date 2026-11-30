@@ -470,4 +470,3 @@ async fn input_required_without_interaction_never_answers() {
     );
     shutdown(fixture).await;
 }
-
