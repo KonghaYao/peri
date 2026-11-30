@@ -63,6 +63,44 @@ and its release notes normally remain stages of one deliverable. An independent 
 or training document may remain a separate task with explicit artifact dependencies.
 Mechanical aggregation belongs in the script or Main, not an additional agent.
 
+For a multi-part build, plan one independently checkable outcome per assignment.
+Name its owner, entry points and writable paths, direct inputs and their versions,
+local acceptance, and the evidence its consumer needs. Identify the first ready
+packages. A phase is a progress label and may contain several packages. Keep
+tightly coupled diagnosis, edits and local tests with one owner when handing them
+off would require reconstructing the same investigation. Keep a small change small.
+
+Start independent, resource-compatible work together. For similar packages with
+local successors, use `pipeline(items, ...stages)`. For different dependency
+chains, put each successor inside the branch that produces its input. Await all
+branches together only where the consumer actually needs all their results.
+Use the codemode `tool()` hook for repeatable collection, filtering and checks.
+Bound scripted tool batches to the downstream resource limit; `maxConcurrency`
+limits agents. Send only work that needs judgment to an agent. Keep a result
+for every required input, including failures.
+Before dispatching a consumer, match its input ID, exact expected revision and
+artifact identity to the producer's evidence. At a batch join, require exactly
+one matching result for every expected ID. Conflicting or duplicate verdicts
+leave that item unresolved. Taking the first match can turn a failed check into
+a pass. Keep valid siblings and block overall acceptance until every required
+item has a current, unambiguous result.
+
+Before launch, trace the generated script with one fast package and one still
+building. The fast package's local check must already be callable. In particular,
+`const builds = await parallel(allBuilds)` followed by any loop over `builds`
+forces every check to wait for the slowest build. This holds for a local
+`tool()` command as well as a verifier. Keep the build and its check inside the
+same branch, or put them in successive stages of one per-item pipeline. A
+dashboard's Build and Check labels describe progress. Only a consumer of all
+outputs, such as the release decision, needs the final join. Compute a shared
+frozen prerequisite once and pass its result into each branch.
+
+Use new evidence to decide when to replan. Keep the existing owner for a live
+reproduction or running check. If calls repeat without changing any evidence,
+reuse the recorded result or change the approach. Hand back current artifacts,
+checks, blockers and remaining work when the scope changes; replan only affected
+packages. A tool-call count alone does not establish a useful split.
+
 A shared worktree, index/HEAD, repository-wide baseline, mutable fixture, or port can
 conflict even for different files. The `isolation` option does not currently prove that
 a separate worktree/cwd was created. Serialize conflicting work unless actual isolation
@@ -132,59 +170,61 @@ artifact must not feed a dependent stage or be reported as success. The engine c
 null for dead/skipped agents and failed parallel branches; process exit/completed alone is
 not business acceptance. Preserve a concrete blocker and available evidence.
 
-### Example: execution with optional independent verification
+### Build example
+
+A single independently acceptable change needs one coder brief with its local
+check. For a larger deliverable, pass one self-contained brief per package. This
+example assumes nonempty packages with unique IDs, stable input revisions and
+exclusive output paths. Each brief names its entry points, write scope and local
+checks. Set `independentCheck` only when the acceptance or risk calls for it.
 
 ```javascript
-export const meta = {
-  name: 'bounded-task',
-  description: 'Implement one task and verify only when its acceptance requires it'
-}
+export const meta = { name: 'build-packages', description: 'Build and check ready packages' }
 
-function requiredReport(value, stage) {
-  if (value == null) throw new Error(`${stage} returned no usable result`)
-  return typeof value === 'string' ? JSON.parse(value) : value
-}
-
-phase('Implementation')
-const implementation = requiredReport(await agent(
-  `${args.goal}\nReturn JSON with status, summary, and artifacts. Report actual checks and unresolved blockers.`,
-  {
-    agentType: 'coder', label: 'implementation',
-    schema: { type: 'object', required: ['status', 'summary', 'artifacts'], properties: {
-      status: { type: 'string' }, summary: { type: 'string' }, artifacts: { type: 'array' }
-    } }
+async function runPackage(role, pkg, brief) {
+  const raw = await agent(
+    `${brief}\nAcceptance: ${pkg.acceptance}\nTarget: ${pkg.id} at ${pkg.revision}, output ${pkg.artifact}.\n` +
+    'Return JSON with id, revision, artifact, status (passed or blocked), evidence (references to actual checks), and reason if blocked.',
+    { agentType: role, label: `${role}/${pkg.id}` }
+  )
+  let receipt = raw
+  if (typeof raw === 'string') {
+    try { receipt = JSON.parse(raw) } catch { receipt = null }
   }
-), 'implementation')
-if (implementation.status !== 'completed') throw new Error(implementation.summary)
-
-let verification = null
-if (args.requireVerification === true) {
-  phase('Verification')
-  verification = requiredReport(await agent(
-    `Independently verify this task against its original acceptance: ${args.goal}\nImplementation evidence: ${JSON.stringify(implementation)}\nReturn JSON with status (passed/failed/partial), summary, and evidence. Do not modify files.`,
-    {
-      agentType: 'verification', label: 'verification',
-      schema: { type: 'object', required: ['status', 'summary', 'evidence'], properties: {
-        status: { type: 'string' }, summary: { type: 'string' }, evidence: { type: 'array' }
-      } }
-    }
-  ), 'verification')
-  if (verification.status !== 'passed') throw new Error(verification.summary)
+  if (receipt?.id === pkg.id && receipt.revision === pkg.revision &&
+      receipt.artifact === pkg.artifact && receipt.status === 'passed' &&
+      Array.isArray(receipt.evidence) && receipt.evidence.some(ref => typeof ref === 'string' && ref.trim())) {
+    return receipt
+  }
+  return { id: pkg.id, status: 'blocked', reason: receipt?.reason || 'Missing current acceptance evidence' }
 }
 
+phase('Build')
+const packages = args.packages
+if (!Array.isArray(packages) || !packages.length) throw new Error('Expected at least one build package')
+if (new Set(packages.map(pkg => pkg.id)).size !== packages.length) {
+  throw new Error('Expected unique package IDs')
+}
+const rows = await pipeline(packages,
+  pkg => runPackage('coder', pkg, pkg.brief),
+  async (build, pkg) => {
+    if (build?.status !== 'passed' || !pkg.independentCheck) return build
+    const verdict = await runPackage('verification', pkg,
+      `Independently check the delivered artifact. Build evidence: ${JSON.stringify(build)}`)
+    return { ...verdict, build }
+  }
+)
+const results = packages.map((pkg, i) =>
+  rows[i] ?? { id: pkg.id, status: 'blocked', reason: 'No usable branch result' })
 return {
   taskId: args.taskId, goalRevision: args.goalRevision,
-  summary: implementation.summary, artifacts: implementation.artifacts,
-  verificationBasis: verification ? 'independent_verification' : 'execution_self_check',
-  verification
+  status: results.every(r => r.status === 'passed') ? 'passed' : 'blocked', results
 }
 ```
 
-The contract must provide the original acceptance and real artifact identities. The
-example's control flow does not prove that an agent's reported checks are true. Do not
-upgrade self-checks to independent verification or use old validation for new artifacts.
-Use planning only when material design is unresolved; independent investigations can
-use `parallel([() => agent(...), () => agent(...)])` before their actual dependents.
+Match receipts against the original acceptance and the actual artifact before
+delivery. A worker's reported local checks are self-checks. The verification
+assignment supplies independent evidence only for the package it inspected.
 
 ### Validate a saved script
 

@@ -410,4 +410,13 @@ continue. The policies use actual task/run/artifact identities and distinguish e
 acceptance, settlement and external delivery. They do not implement durable recovery,
 worktree isolation or transport idempotency. No database migration is introduced.
 
+For a multi-package build, Plan records each write owner, the exact prerequisite
+artifact and revision, and the local evidence needed by the next consumer.
+Main schedules ready packages within the available resource limits. A package's
+local check can start as soon as its own artifact is ready. The release decision
+consumes one current, unambiguous receipt per required package. Fixed checks and
+aggregation can run directly in the script. Shared mutable resources and live
+debugging state remain with a single owner until they can be safely handed off.
+[Planning and dispatch acceptance](../verification/ultracode-plan-2026-11-30.md)
+
 子作用域关闭失败通过 `scopeCloseIncomplete` 独立传播，不覆盖首个失败的 reason/detail；运行时发布结果前据此 fence 受影响 run。正式 assignment report 从本会话 own transcript 条目读取，不受 compact 的 model-visible 标记影响；没有正式报告时仍回退到最新可见 assistant 消息。
