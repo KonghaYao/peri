@@ -8,10 +8,12 @@ use std::sync::Arc;
 use ratatui_kit::prelude::Atom as AtomStatic;
 
 use crate::app::panel_types::PanelKind;
+use crate::i18n;
 use crate::kit::atoms::{FOCUSED_ENTRY, VIEW_MODELS};
 use crate::kit::markdown::{MermaidFence, MermaidFenceKey};
 use crate::kit::tui_render_unit::TuiAssistantBubble;
 
+use super::full::{self, FullState};
 use super::overview::{self, Overview};
 use peri_tui_components::mermaid::stream::DiagramMode;
 
@@ -53,6 +55,8 @@ pub(crate) fn open_detail(
         session = %key.message.session_id,
         "opening diagram detail"
     );
+    // 换图/重开：上一张图的全图任务与结果立即失效。
+    full::invalidate();
     let (overview, overview_error) = match overview::build(&source) {
         Ok(overview) => (Some(Arc::new(overview)), None),
         Err(error) => (None, Some(error.reason().to_string())),
@@ -77,6 +81,8 @@ pub(crate) fn close_detail_and_restore() {
     let detail = MERMAID_DETAIL.state().read().clone();
     crate::kit::panel_registry::close_panel(PanelKind::MermaidDiagram);
     *MERMAID_DETAIL.state().write() = None;
+    // 关闭/切会话：释放全图行并让在跑结果过期。
+    full::invalidate();
     let Some(detail) = detail else {
         return;
     };
@@ -139,7 +145,7 @@ pub(crate) fn view_lines(
     mode: DetailMode,
     selected_group: usize,
     expanded: &[String],
-    full: Option<&Arc<Vec<String>>>,
+    full: &FullState,
     width: usize,
 ) -> Vec<String> {
     let width = width.max(1);
@@ -152,8 +158,24 @@ pub(crate) fn view_lines(
         DetailMode::Full => {
             let mut lines = vec!["Mermaid 全图（←/→ 水平滚动）".to_string(), String::new()];
             match full {
-                Some(full) => lines.extend(full.iter().cloned()),
-                None => lines.push("按 f 生成全图".to_string()),
+                FullState::Ready {
+                    lines: rendered,
+                    width: rendered_width,
+                    ..
+                } => {
+                    lines.extend(rendered.iter().cloned());
+                    if *rendered_width != width {
+                        // 宽度变化不自动重排：旧帧可横滚，底部提示按当前宽度重排。
+                        lines.push(String::new());
+                        lines.push(i18n::tr("mermaid-full-width-changed"));
+                    }
+                }
+                FullState::Pending { .. } => lines.push(i18n::tr("mermaid-full-generating")),
+                FullState::Failed { reason, .. } => lines.push(i18n::tr_args(
+                    "mermaid-full-failed",
+                    &[("reason".to_string(), reason.clone().into())],
+                )),
+                FullState::Idle => lines.push("按 f 生成全图".to_string()),
             }
             lines
         }
