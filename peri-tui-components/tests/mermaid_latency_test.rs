@@ -169,6 +169,10 @@ fn limu_width_table() {
     }
 }
 
+/// 父进程为隔离子进程设置的专用 marker：宿主环境即使带着引擎开关，
+/// 直接 `--ignored` 也不会让子进程用例误跑。
+const ROLLBACK_CHILD_MARKER: &str = "PERI_MERMAID_ROLLBACK_CHILD";
+
 /// 进程级回退开关的端到端检查：环境变量在进程启动时只读一次，必须用隔离子进程验证。
 /// 子进程不带按图型覆盖，避免「全局 mermaid-text + FLOWCHART=limu」这类合法组合干扰。
 #[test]
@@ -179,6 +183,7 @@ fn rollback_env_selects_the_requested_backend() {
         let status = std::process::Command::new(&exe)
             .args(["--exact", "rollback_env_child", "--ignored", "--nocapture"])
             .env(engine::ENGINE_ENV, value)
+            .env(ROLLBACK_CHILD_MARKER, "1")
             .env_remove(engine::FLOWCHART_ENGINE_ENV)
             .env_remove(engine::SEQUENCE_ENGINE_ENV)
             .env_remove(engine::BLOCK_ENGINE_ENV)
@@ -197,11 +202,12 @@ fn rollback_env_selects_the_requested_backend() {
 #[test]
 #[ignore = "child of rollback_env_selects_the_requested_backend"]
 fn rollback_env_child() {
-    // 直接以 `--ignored` 运行时没有父进程设置变量：跳过，避免误报。
-    let Ok(requested) = std::env::var(engine::ENGINE_ENV) else {
-        println!("{} 未设置，跳过子进程检查", engine::ENGINE_ENV);
+    // 没有父进程设置的 marker（直接 `--ignored` 或宿主环境变量）时跳过，避免误报。
+    if std::env::var_os(ROLLBACK_CHILD_MARKER).is_none() {
+        println!("{ROLLBACK_CHILD_MARKER} 未设置，跳过子进程检查");
         return;
-    };
+    }
+    let requested = std::env::var(engine::ENGINE_ENV).expect("父进程必须设置引擎开关");
     let expected = match requested.as_str() {
         "mermaid-text" => RenderEngine::MermaidText,
         "limu" => RenderEngine::Limu,

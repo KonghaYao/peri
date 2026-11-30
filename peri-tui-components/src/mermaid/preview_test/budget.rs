@@ -96,6 +96,7 @@ fn identical_sources_share_one_layout_and_one_geometry_entry() {
     let output = render_job(&first).expect("render succeeds");
     assert!(engine.complete(first, Ok(output), now));
     assert_eq!(engine.layouts(), 1);
+    let retained_after_first = engine.retained_geometry_bytes();
 
     let mut second_key = key("m2");
     second_key.message.message = MermaidMessageRef::Persistent("m2".to_string());
@@ -108,7 +109,8 @@ fn identical_sources_share_one_layout_and_one_geometry_entry() {
     assert_eq!(engine.layouts(), 1, "shared geometry is counted once");
     assert_eq!(
         engine.retained_geometry_bytes(),
-        engine.retained_geometry_bytes()
+        retained_after_first,
+        "reusing shared geometry must not retain a second copy"
     );
 }
 

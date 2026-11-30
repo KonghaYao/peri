@@ -150,12 +150,15 @@ fn scan_frontmatter(source: &str, terminal: bool) -> Frontmatter {
     let Some((mut cursor, line)) = line_at(source, start, terminal) else {
         return Frontmatter::None;
     };
-    if line.trim() != "---" {
+    let opening = line.trim_end();
+    let indent = &opening[..opening.len() - opening.trim_start().len()];
+    if opening.trim_start() != "---" {
         return Frontmatter::None;
     }
+    // 闭合行必须与开头同缩进：YAML 块标量里缩进的 `---` 只是内容。
     while let Some((next, line)) = line_at(source, cursor, terminal) {
         cursor = next;
-        if line.trim() == "---" {
+        if line.trim_end().strip_prefix(indent) == Some("---") {
             return Frontmatter::Closed(cursor);
         }
     }

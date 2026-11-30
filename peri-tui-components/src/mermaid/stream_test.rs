@@ -498,6 +498,26 @@ fn frontmatter_is_skipped_before_detecting_the_diagram_type() {
     );
 }
 
+/// YAML 块标量里的缩进 `---` 是内容，不是闭合行；闭合行必须与开头同缩进。
+#[test]
+fn frontmatter_block_scalar_keeps_indented_separators() {
+    let source = "---\ntitle: |\n  ---\n---\nflowchart LR\nA-->B\n";
+    assert_eq!(detect_mode(source, true), DiagramMode::Flowchart);
+    assert_eq!(
+        strip_frontmatter(source),
+        "flowchart LR\nA-->B\n",
+        "`title: |` 下的缩进 `---` 必须保留在 frontmatter 内容里"
+    );
+
+    let mut stream = MermaidStream::new();
+    let update = stream.observe(source, false);
+    assert_eq!(update.mode, DiagramMode::Flowchart);
+    assert_eq!(
+        update.trusted, source,
+        "整段 frontmatter（含块标量内容）进入可信前缀"
+    );
+}
+
 #[test]
 fn frontmatter_enters_the_trusted_prefix_once() {
     let source = "---\ntitle: Orders\n---\nflowchart TD\nA-->B\n";

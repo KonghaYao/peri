@@ -133,7 +133,9 @@ fn test_mermaid_block_fence_draws_only_after_closure() {
     );
 
     // 未闭合：同一身份只保留占位/源码尾部，不画图。
+    // 仍选 limu 策略，才能证明是闭合门控而不是默认 mermaid-text 挡住了绘制。
     crate::kit::mermaid::reset_for_test();
+    crate::kit::mermaid::select_limu_policy_for_test();
     let open_text = format!("```mermaid\n{BLOCK}\n  G[");
     let open_vm = TuiRenderUnit::TuiAssistantBubble(
         TuiAssistantBubble {
