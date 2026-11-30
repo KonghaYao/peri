@@ -44,7 +44,7 @@ MCP Tasks 的执行适配在 `src/mcp/tool_bridge/task_start.rs`（`tools/call` 
 `client/subscription_task_binding.rs` 封装任务登记、取消及终态投递：提醒经发起会话的
 `TaskTerminalDelivery` 原子提交到其 canonical transcript（稳定投递 ID，幂等、可重投），当前任务投递使用可信 session 归属；通用 MCP 任务不在加载历史或进程启动时发现、接管旧调用。
 Workspace Shell 是显式例外：会话任务绑定后由 `client/workspace_watch.rs` 按 owner 查询 live Shell 并建立当前 `tasks/get` 订阅；它不恢复旧连接、旧进程或旧调用，adopted 任务没有交互归属，`input_required` 只告警不代答。
-`tasks/get` 是权威状态来源；`notifications/tasks` 只是加速信号：非终态通知（含 `input_required`）触发一次即时读取，非 monitor 的终态通知直接投递，monitor 终态仍需读取以合取告警计数。状态读取处于错误退避期间，非终态通知不抢占退避期限（`task_notifications::coalesce`）。每个任务单独一条 listen 流（服务端 ack 前逐个鉴权 id），未知 id 通知忽略；建流超时与传输失败按可重试的不可用处理，服务端显式拒绝（不支持或未授权）才降级纯轮询，流多次结束同样降级，重连后重建，资源订阅不受影响。`input_required` 的作答在任务侧并发运行（同一任务最多一个 in-flight prompt），观察循环继续轮询与接收通知；终态快照到达时经 broker 的 cancellation token 撤回 prompt 并直接结算，撤销后的作答不再上传。持久 invocation/owner 恢复已撤销，当前 task subscription/通知、cancel 与结果投递保留。
+`tasks/get` 是权威状态来源；`notifications/tasks` 只是加速信号：非终态通知（含 `input_required`）触发一次即时读取，非 monitor 的终态通知直接投递，monitor 终态仍需读取以合取告警计数。状态读取处于错误退避期间，非终态通知不抢占退避期限（`task_notifications::coalesce`）。每个任务单独一条 listen 流（服务端 ack 前逐个鉴权 id），未知 id 通知忽略；建流超时与传输失败按可重试的不可用处理，服务端显式拒绝（不支持或未授权）才降级纯轮询，流多次结束同样降级，重连后重建，资源订阅不受影响。`input_required` 的作答在任务侧并发运行（同一任务最多一个 in-flight prompt），观察循环继续轮询与接收通知；终态快照到达时经 broker 的 cancellation token 撤回 prompt 并直接结算，撤销后的作答不再上传。任务提问经 `UserInteractionBroker::request_task` 携带任务身份：创建轮次结束后按同 session 唯一在线 endpoint 投递，零/多 endpoint 或身份不符仍不投递。持久 invocation/owner 恢复已撤销，当前 task subscription/通知、cancel 与结果投递保留。
 MCP Apps 的**记录是纯数据**（`McpAppRecord`：`incarnation`/`qualification`
 （`Interactive` 有界白名单或 `DisplayOnly` 零 callback 资格）/`effective_input`/
 `initial_result: Arc<RawToolResult>`（多 View 共享不复制）/`model: ModelAssociation`/

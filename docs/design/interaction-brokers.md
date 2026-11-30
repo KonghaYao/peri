@@ -27,10 +27,24 @@ pub trait UserInteractionBroker: Send + Sync {
         owner: TrustedInteractionOwner,
         ctx: InteractionContext,
     ) -> InteractionResponse;
+
+    // 任务作用域入口；默认实现委托 request。
+    async fn request_task(
+        &self,
+        owner: TrustedInteractionOwner,
+        ctx: InteractionContext,
+        task_ref: TaskInteractionRef,
+    ) -> InteractionResponse;
 }
 ```
 
 `owner` 由调用方从真实执行事实铸造；无法给出可信归属的调用方必须显式拒绝，不得传入伪造归属。生产实现为 `AcpTransportBroker`，TUI 与 stdio 宿主共用同一交互语义。
+
+`request_task` 用于外部 MCP 任务在创建它的轮次结束后发起提问：`TaskInteractionRef`
+携带任务所属 session 与 task id（内部路由事实，不新增 wire 字段）。默认实现委托
+`request`，不放宽普通归属规则；只有 session 交互路由在 `model_turn` 已清除、任务
+session 与本 session 一致且恰有一个在线 endpoint 时投递，零/多 endpoint、session
+不符或普通迟到 elicitation 仍按 `Unanswered` fail-closed。
 
 #### 统一交互类型
 

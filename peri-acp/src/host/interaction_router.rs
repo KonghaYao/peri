@@ -23,6 +23,11 @@
 //! - [`UnansweredCause::AttachmentDetached`]：附件与纪元都成立，但该 View 已
 //!   detach（页面卸载 / 连接退休），有界窗口内未重挂接。
 //!
+//! 任务作用域（[`UserInteractionBroker::request_task`]）是唯一的轮末例外：任务
+//! 在创建它的轮次结束后仍可提问，此时 `model_turn` 已清除；仅当任务身份属于本
+//! session 且本端**恰有一个在线 endpoint** 时按唯一性投递。普通 `request` 路径
+//! 不放宽，零/多 endpoint、session 不符或普通迟到 elicitation 仍 fail-closed。
+//!
 //! 三者都不得降级为 `PermissionMiddleware::disabled()`、不得自动批准、不得伪造成
 //! 「用户拒绝」。
 //!
@@ -43,7 +48,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use peri_acp_types::interaction::{
-    AttachmentId, ConnectionEpoch, InteractionContext, InteractionResponse,
+    AttachmentId, ConnectionEpoch, InteractionContext, InteractionResponse, TaskInteractionRef,
     TrustedInteractionOwner, UnansweredCause, UserInteractionBroker,
 };
 use peri_acp_types::mcp_apps_facade::{
@@ -689,11 +694,27 @@ impl SessionInteractionRouter {
     }
 
     /// 归属 → 在线 endpoint；失败给出与事实相符的 [`UnansweredCause`]。
-    fn route(
+    ///
+    /// 任务作用域入口允许在轮末按同 session 唯一在线 endpoint 投递；普通
+    /// `request` 入口传 `None`，归属规则完全不变。
+    fn route_with(
         &self,
         owner: &TrustedInteractionOwner,
+        task_ref: Option<&TaskInteractionRef>,
     ) -> Result<Arc<dyn AcpTransport>, UnansweredCause> {
         let state = self.state.read();
+        if let Some(task_ref) = task_ref {
+            if task_ref.session_id() != self.session_id.as_str() {
+                // 任务身份不属于本 session：不投递（fail-closed）。
+                tracing::warn!(
+                    router_session = %self.session_id,
+                    task_session = %task_ref.session_id(),
+                    task_id = %task_ref.task_id(),
+                    "task interaction attribution does not belong to this session router"
+                );
+                return Err(state.unmatched_cause());
+            }
+        }
         let resolved: Option<&SessionInteractionEndpoint> = match owner {
             TrustedInteractionOwner::Model { session_id, .. } => {
                 if session_id != &self.session_id {
@@ -704,11 +725,18 @@ impl SessionInteractionRouter {
                         "model interaction attribution does not belong to this session router"
                     );
                     None
+                } else if let Some((connection_id, _)) = state.model_turn.as_ref() {
+                    // 轮次进行中：行为不变，只投本轮发布的 endpoint。
+                    state.endpoints.get(connection_id)
+                } else if task_ref.is_some() {
+                    // 轮末：任务可能仍在运行。仅任务作用域允许按同 session 唯一
+                    // 在线 endpoint 投递；零/多 endpoint 保持 fail-closed。
+                    match state.unique_online_endpoint() {
+                        Some(endpoint) => Some(endpoint),
+                        None => return Err(state.unmatched_cause()),
+                    }
                 } else {
-                    state
-                        .model_turn
-                        .as_ref()
-                        .and_then(|(connection_id, _)| state.endpoints.get(connection_id))
+                    None
                 }
             }
             TrustedInteractionOwner::App {
@@ -777,6 +805,17 @@ impl SessionInteractionRouter {
 }
 
 impl RouterState {
+    /// 恰好一个在线 endpoint 时返回它；零个或多个都返回 `None`，由调用方用
+    /// [`Self::unmatched_cause`] 区分事实。
+    fn unique_online_endpoint(&self) -> Option<&SessionInteractionEndpoint> {
+        let mut online = self
+            .endpoints
+            .values()
+            .filter(|endpoint| endpoint.is_online());
+        let only = online.next()?;
+        online.next().is_none().then_some(only)
+    }
+
     /// 本端**一个在线 endpoint 都没有** ⇒ `NoOnlineEndpoint`；否则在线 endpoint
     /// **存在**，只是没有一个符合本次归属 ⇒ `OwnerUnmatched`（中 2 的诚实性要求：
     /// 不得让「没有任何在线 endpoint」承载「有 endpoint 但不匹配」的事实）。
@@ -811,7 +850,28 @@ impl UserInteractionBroker for SessionInteractionRouter {
         owner: TrustedInteractionOwner,
         context: InteractionContext,
     ) -> InteractionResponse {
-        let transport = match self.route(&owner) {
+        self.dispatch(owner, context, None).await
+    }
+
+    async fn request_task(
+        &self,
+        owner: TrustedInteractionOwner,
+        context: InteractionContext,
+        task_ref: TaskInteractionRef,
+    ) -> InteractionResponse {
+        self.dispatch(owner, context, Some(&task_ref)).await
+    }
+}
+
+impl SessionInteractionRouter {
+    /// 路由并转发一次交互；`task_ref` 只在任务作用域入口为 `Some`。
+    async fn dispatch(
+        &self,
+        owner: TrustedInteractionOwner,
+        context: InteractionContext,
+        task_ref: Option<&TaskInteractionRef>,
+    ) -> InteractionResponse {
+        let transport = match self.route_with(&owner, task_ref) {
             Ok(transport) => transport,
             Err(cause) => {
                 // 本端事实：无法把这次交互投递给任何 endpoint ⇒ 不可能是用户拒绝，
@@ -821,6 +881,7 @@ impl UserInteractionBroker for SessionInteractionRouter {
                     session_id = %self.session_id,
                     owner = %owner,
                     owner_kind = owner.kind(),
+                    task_id = task_ref.map(TaskInteractionRef::task_id).unwrap_or(""),
                     ?cause,
                     reason = cause.reason_text(),
                     "interaction left unanswered"

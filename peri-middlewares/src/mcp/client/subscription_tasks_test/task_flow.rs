@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use peri_acp_types::interaction::ElicitationDecision;
 use peri_acp_types::interaction::InteractionContext;
 use peri_acp_types::interaction::InteractionResponse;
+use peri_acp_types::interaction::TaskInteractionRef;
 use peri_acp_types::interaction::TrustedInteractionOwner;
 use peri_acp_types::interaction::UserInteractionBroker;
 use rmcp::model::ElicitRequest;
@@ -268,13 +269,17 @@ fn interaction<B>(broker: Arc<B>) -> TaskInteraction
 where
     B: UserInteractionBroker + 'static,
 {
-    TaskInteraction::from_route(&InteractionRoute {
-        server: "flow".to_owned(),
-        tool: "tool".to_owned(),
-        owner: TrustedInteractionOwner::host("peri/test", 1),
-        broker: broker as Arc<dyn UserInteractionBroker>,
-        cancellation: CancellationToken::new(),
-    })
+    TaskInteraction::from_route(
+        &InteractionRoute {
+            server: "flow".to_owned(),
+            tool: "tool".to_owned(),
+            owner: TrustedInteractionOwner::host("peri/test", 1),
+            broker: broker as Arc<dyn UserInteractionBroker>,
+            cancellation: CancellationToken::new(),
+            task: None,
+        },
+        TaskInteractionRef::new("session", FLOW_TASK_ID),
+    )
 }
 
 struct FlowFixture {

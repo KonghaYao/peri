@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use peri_acp_types::interaction::ElicitationDecision;
 use peri_acp_types::interaction::InteractionContext;
 use peri_acp_types::interaction::InteractionResponse;
+use peri_acp_types::interaction::TaskInteractionRef;
 use peri_acp_types::interaction::TrustedInteractionOwner;
 use peri_acp_types::interaction::UserInteractionBroker;
 use rmcp::model::ElicitRequest;
@@ -76,6 +77,9 @@ impl ServerHandler for InputServer {
 }
 
 /// Answers every elicitation with the same accepted content.
+///
+/// Task answers must use the task-scoped entry: `request` would lose the task
+/// identity and could not route after the initiating turn ends.
 struct AnswerBroker {
     prompts: AtomicUsize,
 }
@@ -85,9 +89,20 @@ impl UserInteractionBroker for AnswerBroker {
     async fn request(
         &self,
         _owner: TrustedInteractionOwner,
+        _context: InteractionContext,
+    ) -> InteractionResponse {
+        panic!("task elicitation must use request_task, not request");
+    }
+
+    async fn request_task(
+        &self,
+        _owner: TrustedInteractionOwner,
         context: InteractionContext,
+        task_ref: TaskInteractionRef,
     ) -> InteractionResponse {
         assert!(matches!(context, InteractionContext::Elicitation { .. }));
+        assert_eq!(task_ref.session_id(), "session-1");
+        assert_eq!(task_ref.task_id(), "task-1");
         self.prompts.fetch_add(1, Ordering::SeqCst);
         InteractionResponse::Elicitation(ElicitationDecision::Accept {
             content: serde_json::json!({ "approve": true }),
@@ -102,8 +117,9 @@ fn interaction(broker: Arc<AnswerBroker>) -> TaskInteraction {
         owner: TrustedInteractionOwner::host("peri/test", 1),
         broker: broker as Arc<dyn UserInteractionBroker>,
         cancellation: CancellationToken::new(),
+        task: None,
     };
-    TaskInteraction::from_route(&route)
+    TaskInteraction::from_route(&route, TaskInteractionRef::new("session-1", "task-1"))
 }
 
 fn elicitation_requests(keys: &[&str]) -> InputRequests {

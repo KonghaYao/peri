@@ -116,6 +116,8 @@ pub(super) fn start(task: TaskStart<'_>) -> TaskStartResult {
         }
     };
     let public_id = ticket.task_id().to_owned();
+    let task_ref =
+        peri_acp_types::interaction::TaskInteractionRef::new(session_id, task_id.clone());
     if let Err(error) =
         pool.spawn_managed_task_subscription(crate::mcp::client::ManagedTaskSubscription {
             server: task_server,
@@ -125,7 +127,7 @@ pub(super) fn start(task: TaskStart<'_>) -> TaskStartResult {
             owner_scoped,
             is_workspace_shell: is_shell,
             initial_peer: peer.clone(),
-            interaction: interaction.map(TaskInteraction::from_route),
+            interaction: interaction.map(|route| TaskInteraction::from_route(route, task_ref)),
         })
     {
         if error != crate::mcp::task_scope::TaskAdmissionError::DuplicateKey {

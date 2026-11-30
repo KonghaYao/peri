@@ -6,7 +6,9 @@
 //! [`UserInteractionBroker`](peri_acp_types::interaction::UserInteractionBroker)
 //! exactly like an MRTR `tools/call` input request, so the existing elicitation
 //! semantics (accept / decline / cancel, unavailable cause, timeout) and the
-//! TUI/HITL surface are reused unchanged.
+//! TUI/HITL surface are reused unchanged. Task questions use
+//! [`UserInteractionBroker::request_task`] with the registered task identity so
+//! they can still reach a live session endpoint after the initiating turn ends.
 //!
 //! Answering is idempotent per key: a key is prompted at most once, a failed
 //! upload is retried with the same value, and a server rejection drops the
@@ -17,6 +19,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use peri_acp_types::interaction::TaskInteractionRef;
 use peri_acp_types::interaction::TrustedInteractionOwner;
 use peri_acp_types::interaction::UserInteractionBroker;
 use rmcp::model::ErrorCode;
@@ -40,25 +43,29 @@ const TASK_UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Interaction ownership of one external task.
 ///
 /// The broker/owner/server/tool come from the tool invocation that created the
-/// task. The cancellation token is deliberately fresh: the tool call already
-/// finished, and reusing `ctx.cancellation` would mark every later question as
-/// cancelled before the user can answer.
+/// task; `task_ref` carries that task's session and server-side id so answers
+/// can still reach the user after the initiating turn ends. The cancellation
+/// token is deliberately fresh: the tool call already finished, and reusing
+/// `ctx.cancellation` would mark every later question as cancelled before the
+/// user can answer.
 #[derive(Clone)]
 pub(crate) struct TaskInteraction {
     broker: Arc<dyn UserInteractionBroker>,
     owner: TrustedInteractionOwner,
     server: String,
     tool: String,
+    task_ref: TaskInteractionRef,
     cancellation: CancellationToken,
 }
 
 impl TaskInteraction {
-    pub(crate) fn from_route(route: &InteractionRoute) -> Self {
+    pub(crate) fn from_route(route: &InteractionRoute, task_ref: TaskInteractionRef) -> Self {
         Self {
             broker: Arc::clone(&route.broker),
             owner: route.owner.clone(),
             server: route.server.clone(),
             tool: route.tool.clone(),
+            task_ref,
             cancellation: CancellationToken::new(),
         }
     }
@@ -70,6 +77,7 @@ impl TaskInteraction {
             owner: self.owner.clone(),
             broker: Arc::clone(&self.broker),
             cancellation: self.cancellation.clone(),
+            task: Some(self.task_ref.clone()),
         }
     }
 

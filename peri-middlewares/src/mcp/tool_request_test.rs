@@ -394,6 +394,7 @@ fn route(
         owner: owner(),
         broker,
         cancellation,
+        task: None,
     }
 }
 

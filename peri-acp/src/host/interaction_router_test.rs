@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use peri_acp_types::identity::AttemptId;
 use peri_acp_types::interaction::{
-    ApprovalDecision, ApprovalItem, AttachmentId, ConnectionEpoch, InteractionContext,
-    InteractionResponse, QuestionItem, TrustedInteractionOwner, UnansweredCause,
-    UserInteractionBroker,
+    ApprovalDecision, ApprovalItem, AttachmentId, ConnectionEpoch, ElicitationDecision,
+    ElicitationRequest, InteractionContext, InteractionResponse, QuestionItem, TaskInteractionRef,
+    TrustedInteractionOwner, UnansweredCause, UserInteractionBroker,
 };
 use peri_acp_types::mcp_apps_facade::{
     AttachmentDetachReason, ClientViewId, DETACH_REATTACH_WINDOW_MS, MAX_ATTACHMENTS_PER_SESSION,
@@ -119,6 +119,28 @@ fn approval() -> InteractionContext {
             mcp_origin: None,
         }],
     }
+}
+
+fn elicitation() -> InteractionContext {
+    InteractionContext::Elicitation {
+        request: ElicitationRequest::Form {
+            server: "srv".to_string(),
+            tool: "tool".to_string(),
+            message: "confirm?".to_string(),
+            requested_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "approve": { "type": "boolean" } },
+                "required": ["approve"],
+            }),
+        },
+    }
+}
+
+fn is_elicitation_cancel(response: &InteractionResponse) -> bool {
+    matches!(
+        response,
+        InteractionResponse::Elicitation(ElicitationDecision::Cancel)
+    )
 }
 
 fn is_approve(response: &InteractionResponse) -> bool {
@@ -284,6 +306,154 @@ async fn clear_model_turn_only_clears_its_own_publish() {
     assert!(router.model_turn_connection().is_some());
     router.clear_model_turn(second);
     assert!(router.model_turn_connection().is_none());
+}
+
+// ─── 任务作用域：轮末按同 session 唯一在线 endpoint 投递 ────────────────────
+
+#[tokio::test]
+async fn task_interaction_survives_the_end_of_its_initiating_turn() {
+    let router = router();
+    let transport = FrameTransport::with_choice("allow_once");
+    router
+        .register_connection("conn-1", transport.clone())
+        .expect("注册");
+    let token = router
+        .publish_model_turn_for_transport(&erased(&transport))
+        .expect("发布");
+    router.clear_model_turn(token);
+
+    // 普通迟到 elicitation：轮末没有本轮 endpoint ⇒ 保持 fail-closed。
+    let late = router.request(model_owner(), elicitation()).await;
+    assert!(
+        is_unanswered(&late, UnansweredCause::OwnerUnmatched),
+        "普通 request 不得因任务兜底而放宽，实际: {late:?}"
+    );
+    assert!(transport.frames().is_empty(), "未投递 ⇒ 零帧");
+
+    // 任务作用域：同 session + 唯一在线 endpoint ⇒ 投递到该 endpoint。
+    let delivered = router
+        .request_task(
+            model_owner(),
+            elicitation(),
+            TaskInteractionRef::new("session-1", "task-1"),
+        )
+        .await;
+    assert!(
+        is_elicitation_cancel(&delivered),
+        "任务提问必须送达唯一在线 endpoint，实际: {delivered:?}"
+    );
+    assert_eq!(transport.frames().len(), 1);
+    assert_eq!(transport.frames()[0].0, "elicitation/create");
+}
+
+#[tokio::test]
+async fn task_interaction_stays_fail_closed_without_one_matching_endpoint() {
+    // 零 endpoint：无人可答。
+    let router = router();
+    let zero = router
+        .request_task(
+            model_owner(),
+            elicitation(),
+            TaskInteractionRef::new("session-1", "task-1"),
+        )
+        .await;
+    assert!(
+        is_no_online_endpoint(&zero),
+        "零 endpoint ⇒ NoOnlineEndpoint，实际: {zero:?}"
+    );
+
+    // 唯一 endpoint，但任务身份不属于本 session。
+    let first = FrameTransport::with_choice("allow_once");
+    router
+        .register_connection("conn-1", first.clone())
+        .expect("注册");
+    let foreign_task = router
+        .request_task(
+            model_owner(),
+            elicitation(),
+            TaskInteractionRef::new("session-other", "task-1"),
+        )
+        .await;
+    assert!(
+        is_unanswered(&foreign_task, UnansweredCause::OwnerUnmatched),
+        "跨 session 的任务身份不得投递，实际: {foreign_task:?}"
+    );
+    assert!(first.frames().is_empty());
+
+    // owner 与任务身份都来自别的 session：同样 fail-closed。
+    let foreign_owner = TrustedInteractionOwner::model(
+        "session-other",
+        peri_acp_types::session::ExecutionBinding {
+            turn_id: TurnId::new(),
+            attempt_id: AttemptId::new(),
+        },
+    );
+    let foreign_owner_response = router
+        .request_task(
+            foreign_owner,
+            elicitation(),
+            TaskInteractionRef::new("session-other", "task-1"),
+        )
+        .await;
+    assert!(
+        is_unanswered(&foreign_owner_response, UnansweredCause::OwnerUnmatched),
+        "跨 session 的 owner 不得投递，实际: {foreign_owner_response:?}"
+    );
+    assert!(first.frames().is_empty());
+
+    // 多 endpoint：唯一性不成立，不猜归属。
+    let second = FrameTransport::with_choice("allow_once");
+    router
+        .register_connection("conn-2", second.clone())
+        .expect("注册");
+    let ambiguous = router
+        .request_task(
+            model_owner(),
+            elicitation(),
+            TaskInteractionRef::new("session-1", "task-1"),
+        )
+        .await;
+    assert!(
+        is_unanswered(&ambiguous, UnansweredCause::OwnerUnmatched),
+        "多 endpoint 歧义必须 fail-closed，实际: {ambiguous:?}"
+    );
+    assert!(first.frames().is_empty());
+    assert!(second.frames().is_empty());
+}
+
+#[tokio::test]
+async fn task_interaction_during_a_turn_uses_the_published_endpoint() {
+    let router = router();
+    let first = FrameTransport::with_choice("allow_once");
+    let second = FrameTransport::with_choice("allow_once");
+    router
+        .register_connection("conn-1", first.clone())
+        .expect("注册 conn-1");
+    router
+        .register_connection("conn-2", second.clone())
+        .expect("注册 conn-2");
+    let token = router
+        .publish_model_turn_for_transport(&erased(&first))
+        .expect("模型轮 = conn-1");
+
+    // 轮内行为不变：任务作用域也只投本轮发布的 endpoint（即使有多个在线）。
+    let task_response = router
+        .request_task(
+            model_owner(),
+            elicitation(),
+            TaskInteractionRef::new("session-1", "task-1"),
+        )
+        .await;
+    assert!(
+        is_elicitation_cancel(&task_response),
+        "实际: {task_response:?}"
+    );
+    let plain = router.request(model_owner(), approval()).await;
+    assert!(is_approve(&plain), "实际: {plain:?}");
+    assert_eq!(first.frames().len(), 2);
+    assert!(second.frames().is_empty());
+
+    router.clear_model_turn(token);
 }
 
 // ─── App 归属：attachment 路由与纪元 ────────────────────────────────────────

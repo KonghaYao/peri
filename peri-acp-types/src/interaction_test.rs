@@ -6,11 +6,14 @@ use crate::interaction::ElicitationRequest;
 use crate::interaction::InteractionAttribution;
 use crate::interaction::InteractionContext;
 use crate::interaction::InteractionResponse;
+use crate::interaction::TaskInteractionRef;
 use crate::interaction::TrustedInteractionOwner;
 use crate::interaction::UnansweredCause;
+use crate::interaction::UserInteractionBroker;
 use crate::interaction::ELICITATION_UNANSWERED_META_KEY;
 use crate::session::ExecutionBinding;
 use crate::session::TurnId;
+use async_trait::async_trait;
 
 fn binding() -> ExecutionBinding {
     ExecutionBinding {
@@ -404,4 +407,46 @@ fn mcp_elicitation_decisions_keep_three_actions_distinct() {
             (expected, other) => panic!("expected {expected}, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn task_interaction_ref_carries_session_and_task_identity() {
+    let task_ref = TaskInteractionRef::new("session-1", "task-1");
+    assert_eq!(task_ref.session_id(), "session-1");
+    assert_eq!(task_ref.task_id(), "task-1");
+}
+
+/// 只实现 `request` 的 broker 必须保持可用：任务入口默认委托到普通入口，
+/// 不在 trait 层放宽归属规则。
+struct OrdinaryOnlyBroker;
+
+#[async_trait]
+impl UserInteractionBroker for OrdinaryOnlyBroker {
+    async fn request(
+        &self,
+        _owner: TrustedInteractionOwner,
+        _ctx: InteractionContext,
+    ) -> InteractionResponse {
+        InteractionResponse::Unanswered {
+            cause: UnansweredCause::NoOnlineEndpoint,
+        }
+    }
+}
+
+#[tokio::test]
+async fn request_task_defaults_to_the_ordinary_request_path() {
+    let task_ref = TaskInteractionRef::new("session-1", "task-1");
+    let response = OrdinaryOnlyBroker
+        .request_task(
+            TrustedInteractionOwner::model("session-1", binding()),
+            InteractionContext::Approval { items: Vec::new() },
+            task_ref,
+        )
+        .await;
+    assert!(matches!(
+        response,
+        InteractionResponse::Unanswered {
+            cause: UnansweredCause::NoOnlineEndpoint
+        }
+    ));
 }

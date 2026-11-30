@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use peri_acp_types::interaction::{
     ElicitationDecision, ElicitationRequest, InteractionContext, InteractionFailure,
-    InteractionResponse, TrustedInteractionOwner, UnansweredCause, UserInteractionBroker,
+    InteractionResponse, TaskInteractionRef, TrustedInteractionOwner, UnansweredCause,
+    UserInteractionBroker,
 };
 use rmcp::model::{ElicitRequestParams, ElicitResult, ElicitationAction, MetaObject};
 use tokio_util::sync::CancellationToken;
@@ -26,6 +27,8 @@ pub(crate) struct InteractionRoute {
     pub(crate) owner: TrustedInteractionOwner,
     pub(crate) broker: Arc<dyn UserInteractionBroker>,
     pub(crate) cancellation: CancellationToken,
+    /// 任务作用域身份；`None` = 轮内 MRTR 请求（普通 `request` 路径）。
+    pub(crate) task: Option<TaskInteractionRef>,
 }
 
 impl InteractionRoute {
@@ -36,6 +39,7 @@ impl InteractionRoute {
         ask_elicitation(
             &*self.broker,
             self.owner.clone(),
+            self.task.as_ref(),
             &self.server,
             &self.tool,
             params,
@@ -61,9 +65,13 @@ pub(crate) struct ElicitationChannelFailure {
 }
 
 /// 把 MCP elicitation 参数交给统一交互入口。
+///
+/// `task` 为 `Some` 时走任务作用域入口（轮末仍可投递到同 session 的唯一在线
+/// endpoint）；轮内 MRTR 请求保持普通 `request` 路径。
 pub(crate) async fn ask_elicitation(
     broker: &dyn UserInteractionBroker,
     owner: TrustedInteractionOwner,
+    task: Option<&TaskInteractionRef>,
     server: &str,
     tool: &str,
     params: &ElicitRequestParams,
@@ -98,11 +106,14 @@ pub(crate) async fn ask_elicitation(
         }
     };
 
+    let context = InteractionContext::Elicitation { request };
     let response = tokio::select! {
-        response = broker.request(
-            owner,
-            InteractionContext::Elicitation { request },
-        ) => response,
+        response = async {
+            match task {
+                Some(task) => broker.request_task(owner, context, task.clone()).await,
+                None => broker.request(owner, context).await,
+            }
+        } => response,
         _ = cancellation.cancelled() => {
             return Ok(MappedElicitation {
                 decision: ElicitationDecision::Cancel,
@@ -224,6 +235,7 @@ mod tests {
             owner: owner(),
             broker: broker as Arc<dyn UserInteractionBroker>,
             cancellation,
+            task: None,
         }
     }
 
@@ -383,6 +395,7 @@ mod tests {
             owner: owner(),
             broker: Arc::new(HangingBroker),
             cancellation: cancel.clone(),
+            task: None,
         };
         let task = tokio::spawn(async move { route.ask(&form_params()).await });
         cancel.cancel();

@@ -423,6 +423,7 @@ impl BaseTool for McpToolBridge {
                     owner,
                     broker: Arc::clone(broker),
                     cancellation: ctx.cancellation.clone(),
+                    task: None,
                 }
             })
         });
