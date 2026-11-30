@@ -1,0 +1,78 @@
+//! limu 第二后端的 Storybook 对照页：只展示首批 flowchart / sequence / block。
+//!
+//! 默认 Mermaid story 仍然走 mermaid-text；这里把同一批样图交给
+//! [`render_limu`] 排版，用来目视核对端点、箭头方向、标签归属与组边界。
+//! 排版失败时退回源码并附一行原因，和 Mermaid story 的失败展示一致。
+
+use peri_tui_components::mermaid::limu_backend::render_limu;
+use ratatui::text::{Line, Span};
+
+use super::document::DocumentContent;
+use super::{StoryState, accent_style, muted_style, normal_style};
+
+const FLOWCHART: &str = include_str!("../../../mermaid/testdata/flowchart.mmd");
+const SEQUENCE: &str = include_str!("../../../mermaid/testdata/sequence.mmd");
+const BLOCK: &str = include_str!("../../../mermaid/testdata/block_nested_anonymous.mmd");
+
+fn limu_story(source: &'static str) -> StoryState {
+    StoryState::Document {
+        content: DocumentContent::MermaidLimu { source },
+        scroll: 0,
+        h_scroll: 0,
+        pressed_button: None,
+        h_drag: None,
+        layout: None,
+    }
+}
+
+fn flowchart_initial() -> StoryState {
+    limu_story(FLOWCHART)
+}
+
+fn sequence_initial() -> StoryState {
+    limu_story(SEQUENCE)
+}
+
+fn block_initial() -> StoryState {
+    limu_story(BLOCK)
+}
+
+pub(super) const VARIANTS: &[super::Variant] = &[
+    super::Variant {
+        key: "flowchart",
+        note: "limu：子图、判定分支与 Yes/No 边标签。",
+        initial: flowchart_initial,
+    },
+    super::Variant {
+        key: "sequence",
+        note: "limu：参与者、autonumber、activate 与 alt 分支。",
+        initial: sequence_initial,
+    },
+    super::Variant {
+        key: "block",
+        note: "limu：嵌套 block 分组与跨组边。",
+        initial: block_initial,
+    },
+];
+
+/// 文档行：limu 帧保持渲染器原始宽度，超宽由底部横向滚动条查看。
+pub(super) fn lines(source: &str, width: usize) -> Vec<Line<'static>> {
+    let width = u16::try_from(width).unwrap_or(u16::MAX);
+    match render_limu(source, width) {
+        Ok(frame) => frame
+            .lines()
+            .map(|row| Line::styled(row.to_owned(), normal_style()))
+            .collect(),
+        Err(error) => {
+            let mut rows: Vec<Line<'static>> = source
+                .lines()
+                .map(|row| Line::styled(row.to_owned(), muted_style()))
+                .collect();
+            rows.push(Line::from(Span::styled(
+                format!("limu: {error}"),
+                accent_style(),
+            )));
+            rows
+        }
+    }
+}

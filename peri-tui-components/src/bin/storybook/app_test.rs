@@ -960,6 +960,42 @@ fn mermaid_static_variants_render_diagrams() {
     assert_eq!(static_variants, 17, "静态图型覆盖");
 }
 
+#[test]
+fn mermaid_compare_story_renders_limu_frames() {
+    let story = story_index("mermaid-compare");
+    assert_eq!(STORIES[story].variants.len(), 3, "limu 首批图型覆盖");
+    for (index, variant) in STORIES[story].variants.iter().enumerate() {
+        let mut app = App::new(story);
+        app.select_variant(index);
+        let StoryState::Document {
+            content: DocumentContent::MermaidLimu { source },
+            ..
+        } = &app.state
+        else {
+            panic!("{} 不是 limu 文档", variant.key);
+        };
+        assert!(!source.is_empty(), "{} 没有源码", variant.key);
+        let screen = dump_screen(&mut app, 100, 40);
+        assert!(
+            screen.contains('╭'),
+            "{} 没有画出 limu 帧:\n{screen}",
+            variant.key
+        );
+        // limu 帧不能退化成源码：只出现在源码里的语句不应出现在屏幕上。
+        let source_only = match variant.key {
+            "flowchart" => "subgraph dev[Development]",
+            "sequence" => "participant Shop as Web Shop",
+            "block" => "A[\"请求入口\"]",
+            other => panic!("未知变体 {other}"),
+        };
+        assert!(
+            !screen.contains(source_only),
+            "{} 退回了源码:\n{screen}",
+            variant.key
+        );
+    }
+}
+
 /// 从已完成文档里取 Mermaid 原文。
 fn mermaid_source(state: &StoryState) -> &'static str {
     match state {
@@ -2076,7 +2112,8 @@ fn minimum_size_reaches_variants_with_the_wheel() {
     let _ = dump_screen(&mut app, 40, 10);
     assert_eq!(app.metrics.variant_rows.height, 0);
     let nav = app.metrics.nav_area;
-    for _ in 0..3 {
+    // story 数量决定需要滚多少行；滚到底部再断言，避免写死次数。
+    for _ in 0..STORIES.len() {
         handle_mouse(
             &mut app,
             mouse(MouseEventKind::ScrollDown, nav.x + 1, nav.y + 1),

@@ -26,6 +26,9 @@ ALLOWED_PACKAGES = {
     # CommonMark fence scanning and Mermaid layout are presentation-only.
     "pulldown-cmark",
     "mermaid-text",
+    # Mermaid second backend: limu layout + limu-ascii terminal drawing.
+    "limu",
+    "limu-ascii",
     "syntect",
     "tui-chart",
     "unicode-width",

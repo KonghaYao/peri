@@ -18,6 +18,7 @@ mod image;
 mod list_items;
 mod markdown;
 mod mermaid;
+mod mermaid_compare;
 pub(crate) mod overlay;
 pub(crate) mod spinner;
 pub(crate) mod streaming;
@@ -868,6 +869,11 @@ pub(crate) const STORIES: &[Story] = &[
         key: "mermaid",
         title: "Mermaid",
         variants: MERMAID_VARIANTS,
+    },
+    Story {
+        key: "mermaid-compare",
+        title: "Mermaid · limu",
+        variants: mermaid_compare::VARIANTS,
     },
     Story {
         key: "overlay",
