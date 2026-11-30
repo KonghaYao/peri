@@ -12,12 +12,20 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use serde::Deserialize;
+use serde::Serialize;
+
 use crate::session::InboxHandle;
 
 /// Peri extension on an MCP notification's `_meta`: queue scheduling intent.
 pub const MCP_MESSAGE_KIND_META_KEY: &str = "peri/messageKind";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 通知到达时的消费侧调度意图（`defer` 唤醒 / `info` 仅注入）。
+///
+/// 既用于通知 `_meta` 的 Peri 扩展，也用于配置里的事件订阅 `kind`：两处是同一
+/// 词表，配置解析必须在同一处拒绝未知值，避免配置接受一个运行时不认识的词。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum McpNotificationMessageKind {
     Defer,
     Info,

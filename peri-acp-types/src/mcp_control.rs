@@ -134,6 +134,7 @@ impl McpRegistrationConfig {
     }
     pub fn into_server_config(self) -> McpServerConfig {
         let mut config = McpServerConfig {
+            events: None,
             command: None,
             args: None,
             env: None,

@@ -107,6 +107,7 @@ fn spawn_gate_peer(server: DuplexStream) -> tokio::task::JoinHandle<()> {
 
 fn system_config(required_tools: Option<Vec<String>>, timeout_ms: Option<u64>) -> McpServerConfig {
     McpServerConfig {
+            events: None,
         command: Some("mcp-gate-fixture".to_string()),
         args: None,
         env: None,
@@ -125,6 +126,7 @@ fn system_config(required_tools: Option<Vec<String>>, timeout_ms: Option<u64>) -
 
 fn ordinary_config() -> McpServerConfig {
     McpServerConfig {
+            events: None,
         system_mcp: None,
         system_mcp_tools: None,
         system_mcp_timeout: None,
@@ -379,6 +381,7 @@ async fn system_mcp_absent_or_false_does_not_block_startup() {
     for config in [
         ordinary_config(),
         McpServerConfig {
+            events: None,
             system_mcp: Some(false),
             ..system_config(None, None)
         },

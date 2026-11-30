@@ -571,6 +571,7 @@ fn apply_v5_single_exit(
     servers.insert(
         builtin_mcp::BUILTIN_V5_SERVER_NAME.to_string(),
         McpServerConfig {
+            events: None,
             command: None,
             args: None,
             env: Some(env),
@@ -659,6 +660,7 @@ pub(super) fn disabled_with_system_mcp(
 /// 规则 1 的完整 builtin 条目。
 pub(super) fn builtin_default_entry(instance: &BuiltinMcpInstance) -> McpServerConfig {
     McpServerConfig {
+        events: None,
         command: None,
         args: None,
         env: None,

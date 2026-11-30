@@ -171,6 +171,7 @@ fn make_system(
 
 fn make_default_mcp_server() -> McpServerConfig {
     McpServerConfig {
+        events: None,
         command: None,
         args: None,
         env: None,

@@ -86,6 +86,7 @@ fn fixture_transport(client: DuplexStream) -> FixtureTransport {
 
 fn system_config(required_tools: Option<Vec<String>>, timeout_ms: Option<u64>) -> McpServerConfig {
     McpServerConfig {
+        events: None,
         command: Some("readiness-fixture".to_string()),
         args: None,
         env: None,
@@ -104,6 +105,7 @@ fn system_config(required_tools: Option<Vec<String>>, timeout_ms: Option<u64>) -
 
 fn ordinary_config() -> McpServerConfig {
     McpServerConfig {
+        events: None,
         system_mcp: None,
         system_mcp_tools: None,
         system_mcp_timeout: None,

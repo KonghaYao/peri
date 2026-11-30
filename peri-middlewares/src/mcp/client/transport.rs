@@ -28,6 +28,7 @@ where
     let handler = PeriClientHandler::new(
         super::mcpp_client_info_for_profile(capability_profile),
         None,
+        None,
     );
     serve_client_auto_with_handler(handler, transport, timeout).await
 }
@@ -47,6 +48,10 @@ where
     let handler = PeriClientHandler::new(
         super::mcpp_client_info_for_profile(&pool.capability_profile),
         Some(Arc::new(NotificationTap::new(pool, server))),
+        Some(Arc::new(super::events::router::EventNotificationSink::new(
+            Arc::clone(&pool.events_router),
+            server,
+        ))),
     );
     serve_client_auto_with_handler(handler, transport, timeout).await
 }

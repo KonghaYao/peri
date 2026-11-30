@@ -75,6 +75,12 @@ pub struct McpServerConfig {
     /// subscriptions/listen 订阅配置（2026-07-28 协议；仅负责连接后建立订阅）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscriptions: Option<McpSubscriptionsConfig>,
+    /// MCP Events 扩展订阅配置（`io.modelcontextprotocol/events`，Beta）。
+    ///
+    /// 缺失或 `subscriptions` 为空 ⇒ 完全关闭：不声明订阅、不发任何 `events/*`、
+    /// 不改动既有连接行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<McpEventsConfig>,
     /// 启动依赖标识（System MCP）：react loop 启动前必须完成 transport / initialize /
     /// 能力协商。缺省 `None`，消费判定固定为 `== Some(true)`；`false`/`None` 是普通 MCP。
     /// 写回可省略 `false`/`None`。
@@ -137,6 +143,8 @@ struct McpServerConfigWire {
     dynamic: bool,
     #[serde(default)]
     subscriptions: Option<McpSubscriptionsConfig>,
+    #[serde(default)]
+    events: Option<McpEventsConfig>,
     #[serde(
         default,
         rename = "system_mcp",
@@ -201,6 +209,7 @@ impl<'de> Deserialize<'de> for McpServerConfig {
             disabled: wire.disabled,
             dynamic: wire.dynamic,
             subscriptions: wire.subscriptions,
+            events: wire.events,
             system_mcp: wire.system_mcp,
             system_mcp_tools: wire.system_mcp_tools,
             system_mcp_timeout: wire.system_mcp_timeout,
@@ -264,6 +273,9 @@ impl McpServerConfig {
                 return Err(McpServerConfigValidationError::SystemMcpTimeoutOutOfRange);
             }
         }
+        if let Some(events) = self.events.as_ref() {
+            events.validate()?;
+        }
         Ok(())
     }
 }
@@ -286,6 +298,24 @@ pub enum McpServerConfigValidationError {
     /// `system_mcp_timeout` 超出合法区间。
     #[error("system_mcp_timeout must be within 1..=600000 milliseconds")]
     SystemMcpTimeoutOutOfRange,
+    /// 事件订阅名字为空。
+    #[error("events subscription name must not be empty")]
+    EventsNameEmpty,
+    /// 同一 server 内事件订阅名字重复。
+    #[error("events subscription names must be unique")]
+    EventsNameNotUnique,
+    /// 事件订阅参数不是 JSON object。
+    #[error("events arguments must be a JSON object")]
+    EventsArgumentsNotObject,
+    /// `maxEvents` 超出合法区间。
+    #[error("events maxEvents must be within 1..=200")]
+    EventsMaxEventsOutOfRange,
+    /// `minPollIntervalMs` 超出合法区间。
+    #[error("events minPollIntervalMs must be within 100..=60000 milliseconds")]
+    EventsPollIntervalOutOfRange,
+    /// `maxAgeMs` 超出合法区间。
+    #[error("events maxAgeMs must be within 1..=86400000 milliseconds")]
+    EventsMaxAgeOutOfRange,
 }
 
 /// `subscriptions/listen` 订阅配置（2026-07-28 协议）
@@ -328,6 +358,136 @@ fn is_false(v: &Option<bool>) -> bool {
 // 同名字段为普通 bool：`false` 与缺失等价，均不写回。
 fn is_false_bool(v: &bool) -> bool {
     !*v
+}
+
+// MCP Events 订阅配置（`io.modelcontextprotocol/events`，SEP-3415 Beta）。
+//
+// v1 只覆盖 `poll` 与 `push`（配置名 `stream`）两种投递：`webhook` 需要入站
+// HTTPS 端点与签名校验，不在客户端进程职责内，配置层直接不提供该选项。
+// 空配置（`subscriptions` 为空）与缺失等价：零请求、零行为变化。
+
+/// `mcpServers.<name>.events`：事件订阅集合。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpEventsConfig {
+    /// 事件订阅列表；空 ⇒ 未启用（与 `McpSubscriptionsConfig::is_empty` 同语义）。
+    #[serde(default)]
+    pub subscriptions: Vec<McpEventSubscriptionConfig>,
+}
+
+impl McpEventsConfig {
+    /// 是否为空配置（空配置视为未启用 events）。
+    pub fn is_empty(&self) -> bool {
+        self.subscriptions.is_empty()
+    }
+
+    /// 订阅集合的纯数据校验：名字非空且唯一、参数形状、三类数值区间。
+    ///
+    /// 只做**配置可判定**的规则：事件名是否存在、投递方式是否被该事件支持、
+    /// 参数是否符合 `inputSchema` 都取决于 server，留给连接后门控处理。
+    fn validate(&self) -> Result<(), McpServerConfigValidationError> {
+        for (index, subscription) in self.subscriptions.iter().enumerate() {
+            if subscription.name.is_empty() {
+                return Err(McpServerConfigValidationError::EventsNameEmpty);
+            }
+            if self.subscriptions[..index]
+                .iter()
+                .any(|earlier| earlier.name == subscription.name)
+            {
+                return Err(McpServerConfigValidationError::EventsNameNotUnique);
+            }
+            if subscription
+                .arguments
+                .as_ref()
+                .is_some_and(|arguments| !arguments.is_object())
+            {
+                return Err(McpServerConfigValidationError::EventsArgumentsNotObject);
+            }
+            if let Some(max_events) = subscription.max_events {
+                if !(McpEventSubscriptionConfig::MIN_MAX_EVENTS
+                    ..=McpEventSubscriptionConfig::MAX_MAX_EVENTS)
+                    .contains(&max_events)
+                {
+                    return Err(McpServerConfigValidationError::EventsMaxEventsOutOfRange);
+                }
+            }
+            if let Some(interval) = subscription.min_poll_interval_ms {
+                if !(McpEventSubscriptionConfig::MIN_POLL_INTERVAL_MS
+                    ..=McpEventSubscriptionConfig::MAX_POLL_INTERVAL_MS)
+                    .contains(&interval)
+                {
+                    return Err(McpServerConfigValidationError::EventsPollIntervalOutOfRange);
+                }
+            }
+            if let Some(max_age) = subscription.max_age_ms {
+                if !(McpEventSubscriptionConfig::MIN_MAX_AGE_MS
+                    ..=McpEventSubscriptionConfig::MAX_MAX_AGE_MS)
+                    .contains(&max_age)
+                {
+                    return Err(McpServerConfigValidationError::EventsMaxAgeOutOfRange);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 单条事件订阅：事件名 + 订阅参数 + 投递方式与节奏。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpEventSubscriptionConfig {
+    /// 事件类型名（`events/list` 返回的 `name`；精确匹配，不做通配）。
+    pub name: String,
+    /// 订阅参数；缺省按空对象发送。必须是 JSON object（解析期校验）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<serde_json::Value>,
+    /// 投递方式；缺省 `poll`。
+    #[serde(default, skip_serializing_if = "McpEventDelivery::is_poll")]
+    pub delivery: McpEventDelivery,
+    /// 单批事件条数上限（`events/poll` 的 `maxEvents`），1..=200。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_events: Option<u32>,
+    /// 轮询下限（毫秒，客户端 floor），100..=60000。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_poll_interval_ms: Option<u64>,
+    /// 允许回放的最大时间跨度（毫秒，`maxAgeMs`），1..=86400000。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_ms: Option<u64>,
+    /// 到达事件的调度意图；缺省 `defer`（与 `subscriptions/listen` 通知同默认）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::mcp::McpNotificationMessageKind>,
+}
+
+impl McpEventSubscriptionConfig {
+    /// `maxEvents` 合法区间。
+    pub const MIN_MAX_EVENTS: u32 = 1;
+    pub const MAX_MAX_EVENTS: u32 = 200;
+    /// `minPollIntervalMs` 合法区间。
+    pub const MIN_POLL_INTERVAL_MS: u64 = 100;
+    pub const MAX_POLL_INTERVAL_MS: u64 = 60_000;
+    /// `maxAgeMs` 合法区间（下界 1 ms，上界 24 小时）。
+    pub const MIN_MAX_AGE_MS: u64 = 1;
+    pub const MAX_MAX_AGE_MS: u64 = 86_400_000;
+}
+
+/// 事件投递方式。
+///
+/// 规范三种投递是 `poll` / `push` / `webhook` 的非空子集；配置面用 `stream`
+/// 表示 push（读者视角是"长连接流"），其余两种不在 v1 支持范围。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpEventDelivery {
+    /// 周期轮询（`events/poll`）。
+    #[default]
+    Poll,
+    /// 长连接推送（`events/stream` + `notifications/events/*`）。
+    Stream,
+}
+
+impl McpEventDelivery {
+    fn is_poll(&self) -> bool {
+        matches!(self, Self::Poll)
+    }
 }
 
 /// MCP 服务器 OAuth 2.0 配置

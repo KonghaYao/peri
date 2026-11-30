@@ -884,6 +884,8 @@ impl ClientHandler for UpstreamProxyClient {
 }
 
 /// 只声明代理真正转发的面：tools/resources/tasks；prompts/skills 等不转发即不声明。
+/// `io.modelcontextprotocol/events` 也不声明：代理不转发 `events/*` 请求与
+/// `notifications/events/*`，声明会让下游误以为可以订阅。
 fn forwarded_capabilities(upstream: &ServerCapabilities) -> ServerCapabilities {
     let mut capabilities = ServerCapabilities::default();
     capabilities.tools = upstream.tools.clone();

@@ -749,6 +749,12 @@ impl McpClientPool {
                                 );
                             }
                         }
+                        // MCP Events 扩展（Beta）：默认关闭；门控（传输 / 版本 / 能力声明）
+                        // 与 `events/list` 发现都在 `setup_events` 内，任何一步失败只记
+                        // 诊断，连接本身保持可用。
+                        if let Some(events) = server_config.events.as_ref() {
+                            client::setup_events(&pool, &rs, name, events, kind).await;
+                        }
                         let peer = rs.peer().clone();
                         pool.configure_peer_cache(&peer).await;
                         let cache_version = pool.install_peer_cache_version(name, &peer);

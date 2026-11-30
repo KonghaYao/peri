@@ -128,6 +128,13 @@ pub struct McpClientPool {
     pub(crate) session_bindings: parking_lot::RwLock<session_bindings::SessionBindings>,
     /// 跨进程的 MCP Resource Cache；是否写入由响应 scope 与安全上下文共同决定。
     pub(crate) resource_cache: super::super::resource_cache::McpResourceCache,
+    /// MCP Events 扩展的通知路由（部署级一份）：`events/stream` 的
+    /// `notifications/events/*` 按 `(server, subscriptionId)` 分发。
+    pub(crate) events_router: Arc<super::events::EventNotificationRouter>,
+    /// 各 server 最近一次 `events/list` 的目录（只服务诊断与装配，不参与门控）。
+    pub(crate) event_catalogs: parking_lot::RwLock<HashMap<String, super::events::EventCatalog>>,
+    /// Events cursor + `eventId` 去重环的跨进程存储。
+    pub(crate) events_state: super::events::McpEventStateStore,
     /// 进程启动时冻结的 deployment capability profile；初始连接和重连复用。
     pub(crate) capability_profile: super::super::apps::McpCapabilityProfile,
     /// 初始模型 MCP tool invocation 签发、`peri/mcp/open` 单次消费的租约。
@@ -304,6 +311,9 @@ impl McpClientPool {
             active_oauth_flows: parking_lot::Mutex::new(HashMap::new()),
             session_bindings: parking_lot::RwLock::new(session_bindings::SessionBindings::default()),
             resource_cache: super::super::resource_cache::McpResourceCache::new(),
+            events_router: Arc::new(super::events::EventNotificationRouter::new()),
+            event_catalogs: parking_lot::RwLock::new(HashMap::new()),
+            events_state: super::events::McpEventStateStore::new(),
             capability_profile,
             app_binding_leases: Arc::new(super::super::apps::McpAppBindingRegistry::default()),
             system_readiness: SystemReadinessTracker::new(),
@@ -372,6 +382,7 @@ impl McpClientPool {
             .unwrap();
         pool.bind_cache_policy(policy).unwrap();
         pool.resource_cache = super::super::resource_cache::McpResourceCache::isolated_for_test();
+        pool.events_state = super::events::McpEventStateStore::isolated_for_test();
         pool
     }
 

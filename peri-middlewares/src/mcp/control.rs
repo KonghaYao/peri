@@ -558,6 +558,7 @@ impl McpClientPool {
         }
         self.stop_background(&McpTaskKey::Subscription(name.into()))
             .await;
+        self.stop_events(name).await;
         self.task_spawner.stop_server_discovery(name).await;
         self.task_spawner
             .stop_instance_resource_subscriptions(name)

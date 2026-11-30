@@ -97,6 +97,7 @@ mod tests {
     /// 仅含缺省字段的 typed 配置（`McpServerConfig` 没有 `Default`）。
     fn empty_config() -> McpServerConfig {
         McpServerConfig {
+            events: None,
             command: None,
             args: None,
             env: None,
@@ -143,6 +144,7 @@ mod tests {
         }
 
         let typed = McpServerConfig {
+            events: None,
             disabled: Some(true),
             system_mcp: Some(true),
             ..empty_config()
@@ -154,6 +156,7 @@ mod tests {
 
         // 只写其中一个开关仍然合法：唯一合法的用户关闭写法是只写 disabled。
         assert!(McpServerConfig {
+            events: None,
             disabled: Some(true),
             ..empty_config()
         }

@@ -225,6 +225,9 @@ impl McpClientPool {
             server_name.to_string(),
         ))
         .await;
+        // 事件订阅与 `subscriptions/listen` 同序收口：`events/stream` 也是长请求，
+        // 必须先于连接关闭停止，避免 server 侧留下无法结束的订阅。
+        self.stop_events(server_name).await;
         // 宿主面资源订阅（`subscribe_instance_resource`）同样持有 Subscription 并
         // 保活连接：必须先于 service 关闭收口。
         self.task_spawner
@@ -364,6 +367,7 @@ impl McpClientPool {
             server_name.to_string(),
         ))
         .await;
+        self.stop_events(server_name).await;
         // 宿主面资源订阅先于连接收口（同 `remove_server` 的理由）。
         self.task_spawner
             .stop_instance_resource_subscriptions(server_name)
@@ -508,6 +512,7 @@ impl McpClientPool {
                     name.clone(),
                 ))
                 .await;
+                self.stop_events(name).await;
                 self.task_spawner
                     .stop_instance_resource_subscriptions(name)
                     .await;

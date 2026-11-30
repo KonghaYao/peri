@@ -9,6 +9,7 @@ use super::BUILTIN_CONNECT_TIMEOUT;
 
 fn test_config() -> McpServerConfig {
     McpServerConfig {
+        events: None,
         command: None,
         args: None,
         env: None,
@@ -27,6 +28,7 @@ fn test_config() -> McpServerConfig {
 
 fn stdio_config() -> McpServerConfig {
     McpServerConfig {
+        events: None,
         command: Some("echo".to_string()),
         args: Some(vec!["hello".to_string()]),
         env: Some(HashMap::from([("KEY".to_string(), "val".to_string())])),
@@ -36,6 +38,7 @@ fn stdio_config() -> McpServerConfig {
 
 fn http_config() -> McpServerConfig {
     McpServerConfig {
+        events: None,
         url: Some("https://example.com/mcp".to_string()),
         headers: Some(HashMap::from([(
             "Auth".to_string(),
@@ -87,6 +90,7 @@ fn test_try_from_empty_config() {
 #[test]
 fn test_try_from_stdio_priority_over_url() {
     let config = McpServerConfig {
+        events: None,
         command: Some("npx".to_string()),
         url: Some("https://example.com".to_string()),
         ..test_config()
@@ -98,6 +102,7 @@ fn test_try_from_stdio_priority_over_url() {
 #[test]
 fn test_try_from_defaults() {
     let config = McpServerConfig {
+        events: None,
         command: Some("cat".to_string()),
         ..test_config()
     };
@@ -128,6 +133,7 @@ fn test_build_transport_invalid() {
 #[test]
 fn test_oauth_field_populated_when_enabled() {
     let config = McpServerConfig {
+        events: None,
         url: Some("https://example.com".into()),
         oauth: Some(super::super::config::OAuthConfig {
             client_id: Some("app".into()),
@@ -147,6 +153,7 @@ fn test_oauth_field_populated_when_enabled() {
 #[test]
 fn test_oauth_field_skipped_when_disabled() {
     let config = McpServerConfig {
+        events: None,
         url: Some("https://example.com".into()),
         oauth: Some(super::super::config::OAuthConfig {
             enabled: Some(false),
@@ -168,6 +175,7 @@ fn test_system_mcp_transport_rejects_invalid_typed_config() {
     // 公开 struct 可手工构造：Deserialize 不是唯一闸门，建传输前同样要过契约校验。
     for tools in [Some(Vec::new()), Some(vec!["search".to_string()])] {
         let config = McpServerConfig {
+            events: None,
             command: Some("npx".to_string()),
             system_mcp: Some(false),
             system_mcp_tools: tools,
@@ -187,6 +195,7 @@ fn test_system_mcp_transport_rejects_invalid_typed_config() {
 
     // 合法组合不受影响。
     let valid = McpServerConfig {
+        events: None,
         command: Some("npx".to_string()),
         system_mcp: Some(true),
         system_mcp_tools: Some(Vec::new()),
@@ -200,6 +209,7 @@ fn test_system_mcp_transport_rejects_invalid_typed_config() {
 /// builtin 身份唯一来源 = `source`（运行时标记），且优先于 command / url 判定。
 fn builtin_config(instance: &str) -> McpServerConfig {
     McpServerConfig {
+        events: None,
         source: Some(ConfigSource::Builtin {
             instance: instance.to_string(),
         }),
@@ -219,6 +229,7 @@ fn test_try_from_builtin_source_marker() {
 
     // 声明了 command / url 也不改变判定：source 是身份的单一事实源。
     let config = McpServerConfig {
+        events: None,
         command: Some("npx".to_string()),
         url: Some("https://example.com/mcp".to_string()),
         ..builtin_config("artifact")

@@ -5,6 +5,7 @@ use super::*;
 /// 仅含缺省字段的 typed 配置（`McpServerConfig` 没有 `Default`）。
 fn empty_config() -> McpServerConfig {
     McpServerConfig {
+        events: None,
         command: None,
         args: None,
         env: None,
@@ -65,6 +66,7 @@ fn test_system_mcp_tools_requires_true() {
     }
 
     let typed = McpServerConfig {
+        events: None,
         system_mcp: Some(false),
         system_mcp_tools: Some(vec![]),
         ..empty_config()
@@ -74,6 +76,7 @@ fn test_system_mcp_tools_requires_true() {
         McpServerConfigValidationError::SystemMcpToolsRequiresSystemMcp
     );
     let missing = McpServerConfig {
+        events: None,
         system_mcp_tools: Some(vec!["Read".to_string()]),
         ..empty_config()
     };
@@ -236,6 +239,7 @@ fn test_system_mcp_timeout_requires_true() {
     }
 
     let typed = McpServerConfig {
+        events: None,
         system_mcp: Some(false),
         system_mcp_timeout: Some(1000),
         ..empty_config()
@@ -271,6 +275,7 @@ fn test_system_mcp_timeout_range_and_roundtrip() {
             "固定规则正文必须保留: {err}"
         );
         let typed = McpServerConfig {
+            events: None,
             system_mcp: Some(true),
             system_mcp_timeout: Some(ms),
             ..empty_config()
@@ -357,6 +362,7 @@ fn test_dynamic_conflicts_with_system_mcp() {
     );
 
     let typed = McpServerConfig {
+        events: None,
         dynamic: true,
         system_mcp: Some(true),
         ..empty_config()
@@ -368,6 +374,7 @@ fn test_dynamic_conflicts_with_system_mcp() {
 
     // 既有优先级不变：同时触发两种冲突时先报 disabled 组合。
     let both = McpServerConfig {
+        events: None,
         dynamic: true,
         disabled: Some(true),
         system_mcp: Some(true),
@@ -379,9 +386,203 @@ fn test_dynamic_conflicts_with_system_mcp() {
     );
 
     let lazy_disabled = McpServerConfig {
+        events: None,
         dynamic: true,
         disabled: Some(true),
         ..empty_config()
     };
     assert_eq!(lazy_disabled.validate(), Ok(()), "dynamic + disabled 合法");
+}
+
+// ─── Events 扩展（`io.modelcontextprotocol/events`，Beta）配置契约 ────────────
+
+/// 旧 JSON 不因新增字段改变语义：`events` 缺省为 `None` 且不写回。
+#[test]
+fn test_events_legacy_defaults() {
+    let cfg = parse(r#"{"command":"npx"}"#).expect("既有 JSON 必须仍可解析");
+    assert!(cfg.events.is_none());
+    let json = serde_json::to_value(&cfg).unwrap();
+    assert!(
+        json.get("events").is_none(),
+        "缺省不得序列化 events: {json}"
+    );
+}
+
+/// 空订阅集合与缺失等价（默认关闭），且 `delivery` 缺省 `poll` 不写回。
+#[test]
+fn test_events_empty_sets_and_defaults() {
+    let cfg =
+        parse(r#"{"command":"npx","events":{"subscriptions":[]}}"#).expect("空订阅集合必须可解析");
+    assert!(cfg.events.as_ref().expect("events 已声明").is_empty());
+    assert!(cfg.validate().is_ok());
+
+    let cfg = parse(
+        r#"{"command":"npx","events":{"subscriptions":[{"name":"email.received","arguments":{"from":"*"},"maxEvents":50,"minPollIntervalMs":250,"maxAgeMs":60000,"kind":"info"}]}}"#,
+    )
+    .expect("完整订阅必须可解析");
+    let events = cfg.events.as_ref().expect("events 已声明");
+    let subscription = &events.subscriptions[0];
+    assert_eq!(subscription.name, "email.received");
+    assert_eq!(subscription.delivery, McpEventDelivery::Poll, "缺省 poll");
+    assert_eq!(subscription.max_events, Some(50));
+    assert_eq!(subscription.min_poll_interval_ms, Some(250));
+    assert_eq!(subscription.max_age_ms, Some(60_000));
+    assert_eq!(
+        subscription.kind,
+        Some(crate::mcp::McpNotificationMessageKind::Info)
+    );
+    assert!(cfg.validate().is_ok());
+
+    let json = serde_json::to_value(&cfg).unwrap();
+    let serialized = &json["events"]["subscriptions"][0];
+    assert!(
+        serialized.get("delivery").is_none(),
+        "缺省投递方式不写回: {serialized}"
+    );
+    assert_eq!(serialized["kind"], "info");
+}
+
+/// `stream` 是合法投递方式；未知值在解析期拒绝（不降级成 `poll`）。
+#[test]
+fn test_events_delivery_parsing() {
+    let cfg = parse(
+        r#"{"command":"npx","events":{"subscriptions":[{"name":"incident.created","delivery":"stream"}]}}"#,
+    )
+    .expect("stream 必须可解析");
+    assert_eq!(
+        cfg.events.as_ref().unwrap().subscriptions[0].delivery,
+        McpEventDelivery::Stream
+    );
+
+    for wire in ["push", "webhook", "eventual"] {
+        let error = parse(&format!(
+            r#"{{"command":"npx","events":{{"subscriptions":[{{"name":"x","delivery":"{wire}"}}]}}}}"#
+        ))
+        .expect_err("未支持的投递方式必须解析失败");
+        assert!(
+            error.to_string().contains("unknown variant"),
+            "错误必须指出未知枚举值: {wire} -> {error}"
+        );
+    }
+}
+
+/// 校验矩阵：每条规则一个固定错误变体，正文不含配置内容。
+#[test]
+fn test_events_validation_matrix() {
+    /// wire 解析期规则：错误正文是固定契约文本（不含配置内容）。
+    fn wire_error(subscriptions: serde_json::Value) -> String {
+        let value = serde_json::json!({
+            "command": "npx",
+            "events": {"subscriptions": subscriptions},
+        });
+        serde_json::from_value::<McpServerConfig>(value)
+            .expect_err("结构与数值非法必须在解析期按固定文本拒绝")
+            .to_string()
+    }
+
+    /// typed 构造：`validate()` 必须给出同一个固定错误变体。
+    fn typed(subscriptions: Vec<McpEventSubscriptionConfig>) -> McpServerConfig {
+        McpServerConfig {
+            events: Some(McpEventsConfig { subscriptions }),
+            ..empty_config()
+        }
+    }
+
+    fn subscription(name: &str) -> McpEventSubscriptionConfig {
+        McpEventSubscriptionConfig {
+            name: name.to_string(),
+            arguments: None,
+            delivery: McpEventDelivery::Poll,
+            max_events: None,
+            min_poll_interval_ms: None,
+            max_age_ms: None,
+            kind: None,
+        }
+    }
+
+    for (subscription, text, expected) in [
+        (
+            serde_json::json!({"name": ""}),
+            "events subscription name must not be empty",
+            McpServerConfigValidationError::EventsNameEmpty,
+        ),
+        (
+            serde_json::json!({"name": "a", "arguments": ["not", "object"]}),
+            "events arguments must be a JSON object",
+            McpServerConfigValidationError::EventsArgumentsNotObject,
+        ),
+        (
+            serde_json::json!({"name": "a", "maxEvents": 0}),
+            "events maxEvents must be within 1..=200",
+            McpServerConfigValidationError::EventsMaxEventsOutOfRange,
+        ),
+        (
+            serde_json::json!({"name": "a", "maxEvents": 201}),
+            "events maxEvents must be within 1..=200",
+            McpServerConfigValidationError::EventsMaxEventsOutOfRange,
+        ),
+        (
+            serde_json::json!({"name": "a", "minPollIntervalMs": 99}),
+            "events minPollIntervalMs must be within 100..=60000",
+            McpServerConfigValidationError::EventsPollIntervalOutOfRange,
+        ),
+        (
+            serde_json::json!({"name": "a", "minPollIntervalMs": 60_001}),
+            "events minPollIntervalMs must be within 100..=60000",
+            McpServerConfigValidationError::EventsPollIntervalOutOfRange,
+        ),
+        (
+            serde_json::json!({"name": "a", "maxAgeMs": 0}),
+            "events maxAgeMs must be within 1..=86400000",
+            McpServerConfigValidationError::EventsMaxAgeOutOfRange,
+        ),
+        (
+            serde_json::json!({"name": "a", "maxAgeMs": 86_400_001}),
+            "events maxAgeMs must be within 1..=86400000",
+            McpServerConfigValidationError::EventsMaxAgeOutOfRange,
+        ),
+    ] {
+        let error = wire_error(serde_json::json!([subscription]));
+        assert!(
+            error.contains(text),
+            "解析期必须给出固定规则: {subscription} -> {error}"
+        );
+        // 同一规则在 typed 面必须命中对应变体（validate 是配置写入前的准入）。
+        let invalid = subscription;
+        let config = typed(vec![McpEventSubscriptionConfig {
+            name: invalid["name"].as_str().unwrap_or_default().to_string(),
+            arguments: invalid.get("arguments").cloned(),
+            delivery: McpEventDelivery::Poll,
+            max_events: invalid["maxEvents"].as_u64().map(|value| value as u32),
+            min_poll_interval_ms: invalid["minPollIntervalMs"].as_u64(),
+            max_age_ms: invalid["maxAgeMs"].as_u64(),
+            kind: None,
+        }]);
+        assert_eq!(config.validate(), Err(expected), "typed 面同一规则");
+    }
+
+    let duplicate_error = wire_error(serde_json::json!([
+        {"name": "same"},
+        {"name": "same", "delivery": "stream"},
+    ]));
+    assert!(
+        duplicate_error.contains("events subscription names must be unique"),
+        "{duplicate_error}"
+    );
+    assert_eq!(
+        typed(vec![subscription("same"), subscription("same")]).validate(),
+        Err(McpServerConfigValidationError::EventsNameNotUnique)
+    );
+
+    let boundary = serde_json::from_value::<McpServerConfig>(serde_json::json!({
+        "command": "npx",
+        "events": {"subscriptions": [{
+            "name": "ok",
+            "maxEvents": 200,
+            "minPollIntervalMs": 60_000,
+            "maxAgeMs": 86_400_000,
+        }]},
+    }))
+    .expect("区间端点必须可解析");
+    assert_eq!(boundary.validate(), Ok(()), "区间端点必须合法");
 }

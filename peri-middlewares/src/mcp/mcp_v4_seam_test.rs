@@ -103,6 +103,7 @@ fn spawn_fake_peer(server: DuplexStream) -> tokio::task::JoinHandle<()> {
 
 fn system_config(required_tools: Option<Vec<String>>, timeout_ms: Option<u64>) -> McpServerConfig {
     McpServerConfig {
+        events: None,
         command: Some("mcp-seam-fixture".to_string()),
         args: None,
         env: None,
@@ -121,6 +122,7 @@ fn system_config(required_tools: Option<Vec<String>>, timeout_ms: Option<u64>) -
 
 fn ordinary_config() -> McpServerConfig {
     McpServerConfig {
+        events: None,
         system_mcp: None,
         system_mcp_tools: None,
         system_mcp_timeout: None,

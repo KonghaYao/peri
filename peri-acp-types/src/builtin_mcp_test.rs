@@ -27,6 +27,7 @@ fn is_legal_component(name: &str) -> bool {
 /// 仅含缺省字段的 typed 配置（`McpServerConfig` 没有 `Default`）。
 fn empty_config() -> McpServerConfig {
     McpServerConfig {
+        events: None,
         command: None,
         args: None,
         env: None,

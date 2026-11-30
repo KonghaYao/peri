@@ -214,6 +214,7 @@ impl Wire {
                     &crate::mcp::apps::McpCapabilityProfile::disabled(),
                 ),
                 None,
+                None,
             )
             .serve(client_io),
         )

@@ -291,6 +291,9 @@ pub(crate) fn expand_server_config_with_context(
         dynamic: config.dynamic,
         source: config.source.clone(),
         subscriptions: config.subscriptions.clone(),
+        // events 整块原样复制：`arguments` 是 JSON 数据而不是模板，不能走 `expand`；
+        // 但这里若丢字段，配置在环境变量展开后会静默失效。
+        events: config.events.clone(),
         // System key 原样复制：工具名数组是字面量，不得走 `expand`（否则 `${VAR}`
         // 形态的工具名会被替换），`Some([])` 与 `None` 必须保持可区分。
         system_mcp: config.system_mcp,
@@ -921,6 +924,7 @@ pub(crate) fn set_server_disabled_with_paths(
 #[cfg(test)]
 fn test_config() -> McpServerConfig {
     McpServerConfig {
+        events: None,
         command: None,
         args: None,
         env: None,

@@ -267,6 +267,7 @@ async fn test_list_invalidation_stales_all_cursors() {
 #[test]
 fn test_cache_origin_does_not_expose_endpoint() {
     let config = McpServerConfig {
+        events: None,
         command: None,
         args: None,
         env: None,
@@ -339,6 +340,7 @@ async fn test_method_invalidation_rejects_inflight_pagination_response() {
 #[test]
 fn test_stdio_cache_origin_changes_with_config_identity() {
     let first = McpServerConfig {
+        events: None,
         command: Some("first-server".to_string()),
         args: Some(vec!["--project-a".to_string()]),
         env: Some(HashMap::from([(String::from("MODE"), String::from("one"))])),
@@ -355,6 +357,7 @@ fn test_stdio_cache_origin_changes_with_config_identity() {
         source: None,
     };
     let second = McpServerConfig {
+        events: None,
         command: Some("second-server".to_string()),
         ..first.clone()
     };
@@ -364,6 +367,7 @@ fn test_stdio_cache_origin_changes_with_config_identity() {
         "command + url 同存时仍以实际 stdio 配置隔离磁盘缓存"
     );
     let stdio_without_url = McpServerConfig {
+        events: None,
         url: None,
         ..first.clone()
     };

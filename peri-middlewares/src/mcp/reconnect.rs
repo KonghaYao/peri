@@ -424,6 +424,11 @@ impl McpClientPool {
                         );
                     }
                 }
+                // MCP Events 扩展（Beta）：与 initialize 同一装配入口与门控；
+                // 默认关闭，失败只记诊断。
+                if let Some(events) = server_config.events.as_ref() {
+                    client::setup_events(self, &rs, server_name, events, kind).await;
+                }
                 let peer = rs.peer().clone();
                 self.configure_peer_cache(&peer).await;
                 let cache_version = self.install_peer_cache_version(server_name, &peer);
