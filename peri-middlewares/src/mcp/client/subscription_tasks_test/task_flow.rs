@@ -312,6 +312,7 @@ async fn connect_modern(handler: impl ServerHandler) -> FlowWire {
         PeriClientHandler::new(
             mcpp_client_info_for_profile(&crate::mcp::apps::McpCapabilityProfile::disabled()),
             None,
+            None,
         ),
         tokio::io::split(client_io),
         ClientLifecycleMode::Auto {
