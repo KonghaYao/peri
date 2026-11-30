@@ -237,6 +237,9 @@ impl McpClientPool {
                     PeriClientHandler::new(
                         super::client::mcpp_client_info_for_profile(&self.capability_profile),
                         Some(Arc::new(NotificationTap::new(self, server_name))),
+                        // Streamable HTTP 不装配 events 路由：v1 不在 HTTP 上启用
+                        // events（规范要求的 `Mcp-Name` 头 vendored rmcp 不发）。
+                        None,
                     ),
                     client::build_authed_transport(&url, &headers, auth_manager),
                 ),

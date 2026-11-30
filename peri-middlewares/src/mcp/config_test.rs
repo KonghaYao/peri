@@ -208,6 +208,7 @@ fn test_mcp_server_config_oauth_default() {
 fn test_expand_server_config_oauth_client_secret() {
     std::env::set_var("TEST_OAUTH_SECRET", "secret123");
     let config = McpServerConfig {
+        events: None,
         oauth: Some(OAuthConfig {
             client_secret: Some("${TEST_OAUTH_SECRET}".into()),
             ..Default::default()
@@ -223,11 +224,39 @@ fn test_expand_server_config_oauth_client_secret() {
 }
 
 #[test]
+fn test_expand_server_config_keeps_events_subscriptions() {
+    use peri_acp_types::plugin::{McpEventDelivery, McpEventSubscriptionConfig, McpEventsConfig};
+    let config = McpServerConfig {
+        events: Some(McpEventsConfig {
+            subscriptions: vec![McpEventSubscriptionConfig {
+                name: "email.received".into(),
+                arguments: Some(serde_json::json!({"mailbox": "INBOX"})),
+                delivery: McpEventDelivery::Poll,
+                max_events: None,
+                min_poll_interval_ms: None,
+                max_age_ms: None,
+                kind: None,
+            }],
+        }),
+        ..super::test_config()
+    };
+    let expanded = super::expand_server_config(&config);
+    let events = expanded.events.expect("环境变量展开不得丢弃 events");
+    assert_eq!(events.subscriptions[0].name, "email.received");
+    assert_eq!(
+        events.subscriptions[0].arguments,
+        Some(serde_json::json!({"mailbox": "INBOX"})),
+        "arguments 是数据，原样保留"
+    );
+}
+
+#[test]
 fn test_merge_project_overrides_global() {
     let mut global = McpConfigFile::default();
     global.mcp_servers.insert(
         "fs".to_string(),
         McpServerConfig {
+            events: None,
             command: Some("npx".into()),
             ..super::test_config()
         },
@@ -236,6 +265,7 @@ fn test_merge_project_overrides_global() {
     project.mcp_servers.insert(
         "fs".to_string(),
         McpServerConfig {
+            events: None,
             command: Some("uvx".into()),
             ..super::test_config()
         },
@@ -253,6 +283,7 @@ fn test_merge_project_adds_new_server() {
     global.mcp_servers.insert(
         "fs".to_string(),
         McpServerConfig {
+            events: None,
             command: Some("npx".into()),
             ..super::test_config()
         },
@@ -261,6 +292,7 @@ fn test_merge_project_adds_new_server() {
     project.mcp_servers.insert(
         "gh".to_string(),
         McpServerConfig {
+            events: None,
             url: Some("https://api.github.com".into()),
             ..super::test_config()
         },
@@ -366,6 +398,7 @@ fn test_remove_server_nonexistent_is_idempotent() {
 #[test]
 fn test_server_config_hash_deterministic() {
     let cfg = McpServerConfig {
+        events: None,
         command: Some("node".into()),
         args: Some(vec!["server.js".into()]),
         env: Some(HashMap::from([("KEY".into(), "val".into())])),
@@ -379,10 +412,12 @@ fn test_server_config_hash_deterministic() {
 #[test]
 fn test_server_config_hash_differs_on_command() {
     let a = McpServerConfig {
+        events: None,
         command: Some("node".into()),
         ..super::test_config()
     };
     let b = McpServerConfig {
+        events: None,
         command: Some("python".into()),
         ..super::test_config()
     };
@@ -392,11 +427,13 @@ fn test_server_config_hash_differs_on_command() {
 #[test]
 fn test_server_config_hash_differs_on_args() {
     let a = McpServerConfig {
+        events: None,
         command: Some("node".into()),
         args: Some(vec!["a.js".into()]),
         ..super::test_config()
     };
     let b = McpServerConfig {
+        events: None,
         command: Some("node".into()),
         args: Some(vec!["b.js".into()]),
         ..super::test_config()

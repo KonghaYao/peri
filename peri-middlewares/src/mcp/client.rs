@@ -8,6 +8,7 @@ mod cache;
 #[path = "client/cache_policy_test.rs"]
 mod cache_policy_tests;
 pub(crate) mod elicitation;
+mod events;
 mod instance_face;
 mod lifecycle;
 mod monitor_alert;
@@ -61,6 +62,10 @@ use std::sync::Arc;
 pub(crate) use cache::cache_scope_allows_persistence;
 pub(crate) use cache::ConnectionResourceCache;
 pub(crate) use elicitation::InteractionRoute;
+pub(crate) use events::setup_events;
+/// 扩展标识只在测试断言里经 `client` 面引用；生产代码从 `events` 模块内取。
+#[cfg(test)]
+pub(crate) use events::EVENTS_EXTENSION_ID;
 pub(crate) use notification_tap::{
     pending_notification_reminder, NotificationTap, PendingMcpNotification,
 };
@@ -102,6 +107,34 @@ mod tests;
 #[cfg(test)]
 #[path = "client_instance_face_test.rs"]
 mod instance_face_tests;
+
+#[cfg(test)]
+#[path = "client/events_protocol_test.rs"]
+mod events_protocol_tests;
+
+#[cfg(test)]
+#[path = "client/events_state_test.rs"]
+mod events_state_tests;
+
+#[cfg(test)]
+#[path = "client/events_poll_test.rs"]
+mod events_poll_tests;
+
+#[cfg(test)]
+#[path = "client/events_stream_test.rs"]
+mod events_stream_tests;
+
+#[cfg(test)]
+#[path = "client/events_delivery_test.rs"]
+mod events_delivery_tests;
+
+#[cfg(test)]
+#[path = "client/events_gate_test.rs"]
+mod events_gate_tests;
+
+#[cfg(test)]
+#[path = "client/events_wire_test.rs"]
+mod events_wire_tests;
 
 #[path = "client/mcp_client_pool.rs"]
 mod mcp_client_pool;

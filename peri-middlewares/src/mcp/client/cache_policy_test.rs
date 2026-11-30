@@ -536,6 +536,7 @@ fn acp_cache_identity_fails_closed_and_excludes_credentials() {
         .insert("acp-srv".into(), "session-a".into());
     let with_credentials = {
         let config = McpServerConfig {
+            events: None,
             command: None,
             args: None,
             env: None,

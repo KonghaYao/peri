@@ -166,6 +166,14 @@ async fn capability_snapshot_omits_unforwarded_surfaces() {
         info.capabilities.skills().is_none(),
         "skills 未转发不得声明"
     );
+    assert!(
+        info.capabilities
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.get(crate::mcp::client::EVENTS_EXTENSION_ID))
+            .is_none(),
+        "events 未转发不得声明"
+    );
     assert!(info.capabilities.supports_tasks(), "tasks 必须保留");
     assert!(info.capabilities.tools.is_some());
     assert!(info.capabilities.resources.is_some());

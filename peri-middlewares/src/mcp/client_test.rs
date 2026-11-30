@@ -632,6 +632,7 @@ async fn test_oauth_preflight_failure_emits_one_exact_terminal_event() {
 #[test]
 fn test_persistent_cache_is_disabled_for_authenticated_servers() {
     let config = || McpServerConfig {
+        events: None,
         command: None,
         args: None,
         env: None,
@@ -651,6 +652,7 @@ fn test_persistent_cache_is_disabled_for_authenticated_servers() {
     pool.configs.write().insert(
         "oauth".to_string(),
         McpServerConfig {
+            events: None,
             oauth: Some(Default::default()),
             ..config()
         },
@@ -658,6 +660,7 @@ fn test_persistent_cache_is_disabled_for_authenticated_servers() {
     pool.configs.write().insert(
         "header".to_string(),
         McpServerConfig {
+            events: None,
             headers: Some(std::collections::HashMap::from([(
                 "X-Test-Header".to_string(),
                 "present".to_string(),
@@ -669,6 +672,7 @@ fn test_persistent_cache_is_disabled_for_authenticated_servers() {
     pool.configs.write().insert(
         "custom-header".to_string(),
         McpServerConfig {
+            events: None,
             headers: Some(std::collections::HashMap::from([(
                 "X-Client-Label".to_string(),
                 "test".to_string(),
@@ -680,6 +684,7 @@ fn test_persistent_cache_is_disabled_for_authenticated_servers() {
     pool.configs.write().insert(
         "query".to_string(),
         McpServerConfig {
+            events: None,
             url: Some("https://example.test/mcp?mode=test".to_string()),
             ..config()
         },
@@ -687,6 +692,7 @@ fn test_persistent_cache_is_disabled_for_authenticated_servers() {
     pool.configs.write().insert(
         "env".to_string(),
         McpServerConfig {
+            events: None,
             env: Some(std::collections::HashMap::from([(
                 "MCP_TEST_MODE".to_string(),
                 "enabled".to_string(),
@@ -715,6 +721,7 @@ fn test_persistent_cache_is_disabled_for_authenticated_servers() {
 #[test]
 fn test_tools_cache_eligible_requires_version_and_allowed_policy() {
     let config = || McpServerConfig {
+        events: None,
         command: None,
         args: None,
         env: None,
@@ -734,6 +741,7 @@ fn test_tools_cache_eligible_requires_version_and_allowed_policy() {
     pool.configs.write().insert(
         "oauth".to_string(),
         McpServerConfig {
+            events: None,
             oauth: Some(Default::default()),
             ..config()
         },

@@ -227,7 +227,9 @@ pub(crate) fn pending_notification_reminder(
 }
 
 /// 按 UTF-8 边界截断，并追加固定标记；总长不超过 `max_bytes`。
-fn truncate_utf8(mut text: String, max_bytes: usize) -> String {
+///
+/// `pub(super)`：events 正文（不可信 payload）复用同一条截断规则，避免两套边界语义。
+pub(super) fn truncate_utf8(mut text: String, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text;
     }

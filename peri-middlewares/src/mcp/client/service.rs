@@ -40,6 +40,8 @@ use rmcp::service::RunningService;
 #[allow(deprecated)]
 use rmcp::ClientHandler;
 
+use super::events::router::EventNotificationSink;
+use super::events::EVENTS_EXTENSION_ID;
 use super::NotificationTap;
 
 /// Shared with the session pool until the original protocol worker has joined.
@@ -100,14 +102,22 @@ impl Drop for McpServiceOwner {
 ///
 /// 回调运行在连接内串行的 service loop 上：tap 只做同步入缓冲，任何 await 都会
 /// 阻塞该连接的全部请求。未装配 tap（ACP 声明 / 测试直连）时仅留 debug。
+///
+/// events 通知（`notifications/events/*`）先交给 [`EventNotificationSink`]：它是
+/// 长请求 `events/stream` 的唯一送达路径，被消费后不得再生成通知诊断。
 pub(crate) struct PeriClientHandler {
     info: InitializeRequestParams,
     tap: Option<Arc<NotificationTap>>,
+    events: Option<Arc<EventNotificationSink>>,
 }
 
 impl PeriClientHandler {
-    pub(crate) fn new(info: InitializeRequestParams, tap: Option<Arc<NotificationTap>>) -> Self {
-        Self { info, tap }
+    pub(crate) fn new(
+        info: InitializeRequestParams,
+        tap: Option<Arc<NotificationTap>>,
+        events: Option<Arc<EventNotificationSink>>,
+    ) -> Self {
+        Self { info, tap, events }
     }
 }
 
@@ -170,11 +180,30 @@ impl ClientHandler for PeriClientHandler {
 
     /// 非订阅通知统一交给 tap；2026-07-28 的 elicitation 不再有独立的
     /// server → client 完成通知通道。
+    ///
+    /// events 面先走路由：`events/stream` 的通知必须回到它自己的流任务，且
+    /// `active` / `heartbeat` 属于协议控制帧，不应进入通知诊断缓冲。
     fn on_custom_notification(
         &self,
         notification: CustomNotification,
-        _context: NotificationContext<RoleClient>,
+        context: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
+        // rmcp 的通知上下文先换出 extensions 再换 meta，`context.meta` 因而是空对象；
+        // 真实 `_meta`（含 subscriptionId）只保留在 `context.extensions` 的 typed 值里。
+        let subscription_id = context
+            .extensions
+            .get::<rmcp::model::NotificationMetaObject>()
+            .and_then(rmcp::model::NotificationMetaObject::subscription_id);
+        let routed = self.events.as_ref().is_some_and(|sink| {
+            sink.route(
+                &notification.method,
+                notification.params.as_ref(),
+                subscription_id,
+            )
+        });
+        if routed {
+            return std::future::ready(());
+        }
         match &self.tap {
             Some(tap) => tap.on_custom_notification(notification),
             None => tracing::debug!(
@@ -314,6 +343,21 @@ impl McpServiceWrapper {
             }
         }
     }
+
+    /// 当前代的 peer（关闭中 / 已关闭 / 测试替身返回 `None`，不 panic）。
+    ///
+    /// events 循环在重试与重连路径上需要「连接可能已换代」的只读探测；这条路径
+    /// 不该把「连接已关闭」升级成 panic。
+    #[must_use]
+    pub fn try_peer(&self) -> Option<&Peer<RoleClient>> {
+        match self {
+            McpServiceWrapper::Default(svc) => Some(svc.peer()),
+            McpServiceWrapper::Shared(service) => Some(&service.peer),
+            McpServiceWrapper::Closing(_) | McpServiceWrapper::Closed => None,
+            #[cfg(test)]
+            McpServiceWrapper::Controlled(_) => None,
+        }
+    }
 }
 
 pub(crate) const SERVER_CACHE_VERSION_EXTENSION: &str = "io.mcpp/server-cache-version";
@@ -331,6 +375,11 @@ fn base_client_capabilities(
         extensions.insert(crate::mcp::apps::MCP_UI_EXTENSION.to_string(), extension);
     }
     extensions.insert(TASKS_EXTENSION_ID.to_string(), serde_json::Map::new());
+    // Events 扩展（SEP-3415 Beta）：规范允许客户端在每请求 `_meta` 里以空对象声明。
+    // 声明本身不触发任何 server 行为；是否发 `events/*` 完全由配置 + 门控决定，
+    // 因此这里与 `TASKS_EXTENSION_ID` 一样无条件携带，避免把 per-server 配置
+    // 塞进 pool 级 capability profile。
+    extensions.insert(EVENTS_EXTENSION_ID.to_string(), serde_json::Map::new());
     let mut capabilities = ClientCapabilities::default();
     capabilities.extensions = Some(extensions);
     capabilities

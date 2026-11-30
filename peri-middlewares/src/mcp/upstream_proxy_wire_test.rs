@@ -333,6 +333,13 @@ fn capabilities() -> ServerCapabilities {
             rmcp::model::JsonObject::new(),
         );
     capabilities
+        .extensions
+        .get_or_insert_with(ExtensionCapabilities::new)
+        .insert(
+            crate::mcp::client::EVENTS_EXTENSION_ID.to_owned(),
+            rmcp::model::JsonObject::new(),
+        );
+    capabilities
 }
 
 fn task_of(id: &str, status: TaskStatus) -> Task {

@@ -424,6 +424,11 @@ impl McpClientPool {
                         );
                     }
                 }
+                // MCP Events 扩展（Beta）：与 initialize 同一装配入口与门控；
+                // 默认关闭，失败只记诊断。
+                if let Some(events) = server_config.events.as_ref() {
+                    client::setup_events(self, &rs, server_name, events, kind).await;
+                }
                 let peer = rs.peer().clone();
                 self.configure_peer_cache(&peer).await;
                 let cache_version = self.install_peer_cache_version(server_name, &peer);
@@ -441,7 +446,10 @@ impl McpClientPool {
                     Ok(tools) => tools,
                     Err(error) => {
                         // 未提交连接必须当场收口：失败 attempt 不得留下半开 transport
-                        // 或让后续重复加载累积 service/process。
+                        // 或让后续重复加载累积 service/process。事件订阅先于连接关闭
+                        // 停止（`events/stream` 取消需要连接仍开着才能发
+                        // `notifications/cancelled`），与正常关闭路径同序。
+                        self.stop_events(server_name).await;
                         let mut service = rs;
                         let _ = service.close_with_timeout(SHUTDOWN_TIMEOUT).await;
                         self.release_stopped_resources(server_name);
@@ -463,6 +471,8 @@ impl McpClientPool {
                             server_config.source,
                             Some(super::config::ConfigSource::WorkspaceRemote)
                         ) {
+                            // 与 tools/list 失败同序：事件订阅先停，再关闭连接。
+                            self.stop_events(server_name).await;
                             let mut service = rs;
                             let _ = service.close_with_timeout(SHUTDOWN_TIMEOUT).await;
                             self.release_stopped_resources(server_name);
@@ -562,7 +572,9 @@ impl McpClientPool {
             service,
             admit,
         ) {
-            // 提交被拒：关闭新获得的资源，不把旧结果挂回已停止的服务器。
+            // 提交被拒：先停事件订阅（流取消需要连接仍打开），再关闭新获得的资源，
+            // 不把旧结果挂回已停止的服务器。
+            self.stop_events(server_name).await;
             let _ = service.close_with_timeout(SHUTDOWN_TIMEOUT).await;
             self.release_stopped_resources(server_name);
             self.clear_discovery_evidence(server_name);

@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 
 use peri_acp_types::builtin_mcp::{BUILTIN_MCP_INSTANCES, BUILTIN_RESERVED_INSTANCE_NAMES};
-use peri_acp_types::plugin::ConfigSource;
+use peri_acp_types::plugin::{ConfigSource, McpEventDelivery};
 
 use crate::mcp::builtin;
 use crate::mcp::builtin::BuiltinInjectionPolicy;
@@ -330,6 +330,27 @@ fn v5_web_credentials_survive_legacy_instance_removal() {
     assert_eq!(env.get("WEB_TOKEN").map(String::as_str), Some("legacy"));
     assert_eq!(env.get("OTHER_TOKEN").map(String::as_str), Some("current"));
     assert!(!merged.mcp_servers.contains_key("web"));
+}
+
+#[test]
+fn v5_overlay_preserves_configured_events() {
+    let (_dir, cwd, claude_home, global_path) = project_with_servers(
+        r#"{"peri":{"events":{"subscriptions":[{"name":"email.received","delivery":"stream"}]}}}"#,
+    );
+    let merged = load(
+        &cwd,
+        &claude_home,
+        &global_path,
+        &BuiltinInjectionPolicy::all(),
+    )
+    .unwrap();
+    let events = merged.mcp_servers["peri"]
+        .events
+        .as_ref()
+        .expect("v5 overlay 重建 `peri` 时必须保留用户 events");
+    assert_eq!(events.subscriptions.len(), 1);
+    assert_eq!(events.subscriptions[0].name, "email.received");
+    assert_eq!(events.subscriptions[0].delivery, McpEventDelivery::Stream);
 }
 
 #[test]

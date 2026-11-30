@@ -227,7 +227,10 @@ const RULE_BOOLEAN: &str = "must be a boolean";
 /// draft 的元 schema 校验或 instance validation，也不解析 `$ref`。annotation、
 /// vendor extension 以及 `default` / `examples` / `enum` / `const` 中的普通数据不按
 /// schema 递归。失败只返回「固定规则 + 字段路径」，不返回 schema 值。
-fn validate_input_schema(schema: &Value) -> Result<(), String> {
+///
+/// `pub(crate)`：events 发现期复用同一条结构规则（事件 `inputSchema` 与工具
+/// `inputSchema` 是同一类不可信输入），不复制第二份判定。
+pub(crate) fn validate_input_schema(schema: &Value) -> Result<(), String> {
     let Some(root) = schema.as_object() else {
         return Err(invalid("/", RULE_ROOT_OBJECT));
     };

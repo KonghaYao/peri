@@ -194,6 +194,7 @@ fn test_system_mcp_typed_validation_includes_disabled() {
         servers.insert(
             "sys".to_string(),
             McpServerConfig {
+                events: None,
                 disabled,
                 system_mcp: Some(false),
                 system_mcp_tools: Some(Vec::new()),
@@ -428,6 +429,7 @@ fn test_system_mcp_dedup_preserves_required_namespaces() {
 
     // hash 必须覆盖 System 字段：变更它们视为不同服务器。
     let base = McpServerConfig {
+        events: None,
         command: Some("node".into()),
         system_mcp: Some(true),
         system_mcp_tools: Some(vec!["t".into()]),

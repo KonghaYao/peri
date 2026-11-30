@@ -858,10 +858,12 @@ async fn legacy_initialize_has_no_elicitation_and_normal_tools_still_work() {
     } = transport;
     let info = crate::mcp::client::mcpp_client_info_for_profile(&McpCapabilityProfile::disabled())
         .with_protocol_version(ProtocolVersion::V_2025_11_25);
-    let service =
-        rmcp::service::serve_client(crate::mcp::client::PeriClientHandler::new(info, None), io)
-            .await
-            .expect("legacy handshake");
+    let service = rmcp::service::serve_client(
+        crate::mcp::client::PeriClientHandler::new(info, None, None),
+        io,
+    )
+    .await
+    .expect("legacy handshake");
     let peer = service.peer().clone();
 
     let result = call_tool(

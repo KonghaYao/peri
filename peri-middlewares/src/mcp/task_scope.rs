@@ -38,6 +38,14 @@ pub enum McpTaskKey {
         uri: String,
         sequence: u64,
     },
+    /// MCP Events 扩展的一条订阅循环（`poll` 或 `stream`，`events/stream` 是长请求）。
+    ///
+    /// 键不含 `arguments` / 投递方式：配置校验保证同一 server 内事件名唯一，
+    /// 重连时 `setup_events` 会先按 server 前缀收口上一代任务。
+    EventSubscription {
+        server: String,
+        name: String,
+    },
     TaskStatus {
         server: String,
         task_id: String,
@@ -417,6 +425,27 @@ impl McpTaskSpawner {
                     McpTaskKey::InstanceStateSubscription { instance: name, .. } if name == instance
                 )
             })
+            .cloned()
+            .collect();
+        for key in keys {
+            self.stop_key(&key).await;
+        }
+    }
+
+    /// 停止某 server 的全部事件订阅循环（连接停止 / 关闭 / 重连前调用）。
+    pub(crate) async fn stop_server_event_subscriptions(&self, server: &str) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let keys: Vec<McpTaskKey> = inner
+            .state
+            .lock()
+            .expect("MCP task state poisoned")
+            .records
+            .keys()
+            .filter(
+                |key| matches!(key, McpTaskKey::EventSubscription { server: name, .. } if name == server),
+            )
             .cloned()
             .collect();
         for key in keys {

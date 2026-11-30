@@ -516,6 +516,7 @@ pub(super) fn insert_skill_handle(
                 rmcp::model::Implementation::from_build_env(),
             ),
             None,
+            None,
         ),
         client_io,
         None::<rmcp::model::ServerPeerInfo>,

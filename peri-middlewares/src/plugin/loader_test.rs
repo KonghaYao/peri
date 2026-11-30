@@ -440,6 +440,7 @@ fn test_extract_mcp_servers() {
     servers.insert(
         "s1".into(),
         McpServerEntry::Config(Box::new(McpServerConfig {
+            events: None,
             command: Some("node".into()),
             args: None,
             env: None,
@@ -564,6 +565,7 @@ fn test_extract_mcp_servers_manifest_has_priority_over_fallback() {
     servers.insert(
         "inline".into(),
         McpServerEntry::Config(Box::new(McpServerConfig {
+            events: None,
             command: Some("inline-cmd".into()),
             args: None,
             env: None,
@@ -658,6 +660,7 @@ fn test_merge_plugin_mcp_servers() {
     p1.mcp_servers.insert(
         "db".into(),
         McpServerConfig {
+            events: None,
             command: Some("pg".into()),
             args: None,
             env: None,
@@ -692,6 +695,7 @@ fn test_merge_plugin_mcp_servers() {
     p2.mcp_servers.insert(
         "db".into(),
         McpServerConfig {
+            events: None,
             command: Some("mongo".into()),
             args: None,
             env: None,
