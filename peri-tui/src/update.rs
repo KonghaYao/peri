@@ -6,6 +6,8 @@
 //! Delegates all update logic (download, checksum, extract, symlink)
 //! to the remote install scripts.
 
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result};
@@ -212,17 +214,42 @@ async fn stream_output(child: &mut tokio::process::Child) -> Result<()> {
     Ok(())
 }
 
-fn read_installed_version() -> Result<String> {
-    let version_file = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".peri")
-        .join("current-version.txt");
-    let tag = std::fs::read_to_string(&version_file)
+/// Version file written by both install scripts after a successful install.
+///
+/// The scripts resolve the install directory as `PERI_INSTALL_DIR` when it is
+/// set and non-empty, otherwise `~/.peri` (bash `:-` and PowerShell truthiness
+/// both treat an empty value as unset). The read-back must follow the same
+/// rule, otherwise a custom install directory reports `unknown` after update.
+///
+/// `home = None` keeps the previous behaviour of resolving relative to the
+/// current directory.
+#[must_use]
+fn version_file_path(install_dir: Option<&OsStr>, home: Option<&Path>) -> PathBuf {
+    let dir = match install_dir {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".peri"),
+    };
+
+    dir.join("current-version.txt")
+}
+
+/// Installed tag, or `unknown` when the install script left no readable file.
+fn read_version_file(version_file: &Path) -> String {
+    std::fs::read_to_string(version_file)
         .ok()
         .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
+        .unwrap_or_else(|| "unknown".to_string())
+}
 
-    Ok(tag)
+fn read_installed_version() -> Result<String> {
+    let install_dir = std::env::var_os("PERI_INSTALL_DIR");
+    let home = dirs::home_dir();
+    let version_file = version_file_path(install_dir.as_deref(), home.as_deref());
+
+    Ok(read_version_file(&version_file))
 }
 
 #[cfg(test)]
