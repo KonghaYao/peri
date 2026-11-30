@@ -86,7 +86,11 @@ pub fn MermaidDiagramPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 if full.read().is_none()
                     && let Some(detail) = detail.as_ref()
                 {
-                    match mermaid::render_full(&detail.source, detail.width.max(1)) {
+                    match mermaid::engine::render_full(
+                        &detail.source,
+                        detail.mode,
+                        detail.width.max(1),
+                    ) {
                         Ok(output) => {
                             *full.write() = Some(std::sync::Arc::new(output.lines().to_vec()))
                         }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::kit::markdown::{MermaidFence, MermaidFenceKey};
 
-use super::frame;
+use super::engine;
 use super::preview::{PreviewEngine, PreviewView};
 
 struct PreviewHub {
@@ -125,10 +125,10 @@ fn run_worker(hub: Arc<PreviewHub>) {
                 Some(output) => Ok(output),
                 None => match job.kind {
                     super::preview::JobKind::Preview => {
-                        frame::render_source(job.source.as_str(), job.width)
+                        engine::render_inline(job.source.as_str(), job.mode, job.width)
                     }
                     super::preview::JobKind::Final => {
-                        frame::render_final(job.source.as_str(), job.mode, job.width)
+                        engine::render_final(job.source.as_str(), job.mode, job.width)
                     }
                 },
             };
@@ -181,10 +181,10 @@ pub(crate) fn drain_preview_jobs_now() {
             Some(output) => Ok(output),
             None => match job.kind {
                 super::preview::JobKind::Preview => {
-                    frame::render_source(job.source.as_str(), job.width)
+                    engine::render_inline(job.source.as_str(), job.mode, job.width)
                 }
                 super::preview::JobKind::Final => {
-                    frame::render_final(job.source.as_str(), job.mode, job.width)
+                    engine::render_final(job.source.as_str(), job.mode, job.width)
                 }
             },
         };

@@ -4,6 +4,7 @@
 //! 持有。`stream/` 只确认完整语句，`frame.rs` 负责字符图布局，`overview.rs`
 //! 派生大图摘要，`preview.rs` 维护可信前缀与节流状态，`layout.rs` 共享几何缓存。
 
+pub mod engine;
 pub mod fence;
 pub mod frame;
 pub mod layout;

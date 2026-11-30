@@ -668,6 +668,64 @@ fn test_mermaid_terminal_parse_shows_the_final_diagram() {
     );
 }
 
+/// block 闭合后由 limu 画出网格；未闭合只显示占位，不内联源码。
+#[test]
+#[serial_test::serial]
+fn test_mermaid_block_fence_draws_only_after_closure() {
+    const BLOCK: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../peri-tui-components/src/mermaid/testdata/block_nested_anonymous.mmd"
+    ));
+    crate::kit::mermaid::reset_for_test();
+    let text = format!("```mermaid\n{BLOCK}\n```");
+    let vm = TuiRenderUnit::TuiAssistantBubble(
+        TuiAssistantBubble {
+            started_at: None,
+            duration_ms: None,
+            text: text.clone(),
+            reasoning: None,
+            message_id: Some("block-mermaid".to_string()),
+            content_hash: 93,
+        }
+        .into(),
+    );
+    let grid = GridSpec::grid_for(80);
+    let mut md_cache = crate::kit::markdown::MarkdownRenderCache::default();
+    let _ = render::vm_to_lines_cached(&vm, &grid, &mut md_cache, false);
+    crate::kit::mermaid::drain_preview_jobs_now();
+    let (second, ..) = render::vm_to_lines_cached(&vm, &grid, &mut md_cache, false);
+    let rendered = super::all_text(&second);
+    for label in ["请求入口", "鉴权服务", "交付出口"] {
+        assert!(rendered.contains(label), "{label} 丢失，实际 {rendered:?}");
+    }
+    assert!(
+        !rendered.contains("columns 3"),
+        "闭合 block 不应退回源码，实际 {rendered:?}"
+    );
+
+    // 未闭合：同一身份只保留占位/源码尾部，不画图。
+    crate::kit::mermaid::reset_for_test();
+    let open_text = format!("```mermaid\n{BLOCK}\n  G[");
+    let open_vm = TuiRenderUnit::TuiAssistantBubble(
+        TuiAssistantBubble {
+            started_at: None,
+            duration_ms: None,
+            text: open_text,
+            reasoning: None,
+            message_id: Some("block-open".to_string()),
+            content_hash: 94,
+        }
+        .into(),
+    );
+    let mut open_cache = crate::kit::markdown::MarkdownRenderCache::default();
+    let (open_lines, ..) = render::vm_to_lines_cached(&open_vm, &grid, &mut open_cache, false);
+    let open_rendered = super::all_text(&open_lines);
+    assert!(
+        !open_rendered.contains("请求入口"),
+        "未闭合 block 不画图，实际 {open_rendered:?}"
+    );
+}
+
 // ── 消息区内联图片（终端像素协议）────────────────────────────────────────
 
 fn write_red_png(path: &std::path::Path) {

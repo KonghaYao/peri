@@ -1,0 +1,60 @@
+//! 预览状态机对外暴露的视图类型：内容、提示与失败口径。
+//!
+//! 拆出 `preview.rs` 以控制状态机文件规模；类型与映射逻辑不依赖状态机内部字段。
+
+use std::sync::Arc;
+
+use crate::mermaid::engine::RenderEngine;
+use crate::mermaid::frame::{FailureKind, RenderFailure};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewNotice {
+    Unclosed,
+    Interrupted(String),
+    Failed(String),
+    UnknownStatement,
+    /// 图型没有可用的字符图布局（例如回退到 mermaid-text 的 `block`）：
+    /// 只给简短原因，完整源码由详情面板回退。
+    Unsupported(String),
+    /// 源码或排版结果超过几何预算：只给简短原因，源码由详情面板回退。
+    TooLarge {
+        bytes: usize,
+    },
+    OpenScope {
+        label: String,
+        statements: usize,
+    },
+}
+
+/// 终稿失败的直接展示口径：能力边界用 `Unsupported`，其余用 `Failed`。
+#[must_use]
+pub(crate) fn failure_notice(error: &RenderFailure) -> PreviewNotice {
+    if error.kind() == FailureKind::Unsupported {
+        PreviewNotice::Unsupported(error.reason().to_string())
+    } else {
+        PreviewNotice::Failed(error.reason().to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PreviewContent {
+    /// 没有可用帧：详情面板回退完整源码，消息区只显示占位或短原因。
+    Source,
+    Frame {
+        lines: Arc<Vec<String>>,
+        /// 尚未确认的源码尾部；只有详情面板显示在图下方，消息区不追加。
+        tail: String,
+        layout_bytes: usize,
+        /// 本次排版的请求列宽，也是重排世代。
+        layout_width: usize,
+        /// 帧的最大显示列宽（CJK 按两列），横向滚动上界。
+        frame_width: usize,
+        engine: RenderEngine,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewView {
+    pub content: PreviewContent,
+    pub notice: Option<PreviewNotice>,
+}

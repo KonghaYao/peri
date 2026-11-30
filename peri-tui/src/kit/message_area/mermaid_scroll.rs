@@ -11,6 +11,7 @@ use ratatui_kit::prelude::*;
 
 use super::hits::MermaidHScrollHit;
 use crate::kit::markdown::MermaidFenceKey;
+use crate::kit::mermaid::OffsetPolicy;
 use crate::kit::mouse_router;
 
 #[derive(Debug, Clone)]
@@ -21,6 +22,8 @@ pub(super) struct MermaidBarDrag {
     grab: usize,
     viewport: usize,
     max_offset: usize,
+    layout_width: usize,
+    offset_policy: OffsetPolicy,
 }
 
 /// 定位入口：`set_h` 的末参数是**内容宽**，调用点统一由
@@ -30,8 +33,17 @@ pub(super) fn set_position(
     offset: usize,
     viewport: usize,
     max_offset: usize,
+    layout_width: usize,
+    offset_policy: OffsetPolicy,
 ) -> bool {
-    crate::kit::mermaid::set_h(key, offset, viewport, viewport.saturating_add(max_offset))
+    crate::kit::mermaid::set_h(
+        key,
+        offset,
+        viewport,
+        viewport.saturating_add(max_offset),
+        layout_width,
+        offset_policy,
+    )
 }
 
 /// 相对平移入口；参数口径同 [`set_position`]。
@@ -40,8 +52,17 @@ pub(super) fn scroll_step(
     delta: i32,
     viewport: usize,
     max_offset: usize,
+    layout_width: usize,
+    offset_policy: OffsetPolicy,
 ) -> bool {
-    crate::kit::mermaid::scroll_h(key, delta, viewport, viewport.saturating_add(max_offset))
+    crate::kit::mermaid::scroll_h(
+        key,
+        delta,
+        viewport,
+        viewport.saturating_add(max_offset),
+        layout_width,
+        offset_policy,
+    )
 }
 
 /// 滚轮 → 横向步长：横向滚轮直接平移；纵向滚轮仅在 Shift 下平移。
@@ -122,9 +143,18 @@ pub(super) fn register_mermaid_hscroll_events(
                 grab,
                 viewport: hit.viewport,
                 max_offset: hit.max_offset,
+                layout_width: hit.layout_width,
+                offset_policy: hit.offset_policy,
             });
             if let Some(offset) = offset
-                && set_position(&hit.key, offset, hit.viewport, hit.max_offset)
+                && set_position(
+                    &hit.key,
+                    offset,
+                    hit.viewport,
+                    hit.max_offset,
+                    hit.layout_width,
+                    hit.offset_policy,
+                )
             {
                 // [TRAP] 先读后写：同一 parking_lot 状态的 read guard 不能跨 write。
                 let next = tick_state.read().wrapping_add(1);
@@ -143,7 +173,14 @@ pub(super) fn register_mermaid_hscroll_events(
                     .saturating_sub(active.x_start.saturating_add(1)),
             );
             let offset = active.bar.offset_for(cell.saturating_sub(active.grab));
-            if set_position(&active.key, offset, active.viewport, active.max_offset) {
+            if set_position(
+                &active.key,
+                offset,
+                active.viewport,
+                active.max_offset,
+                active.layout_width,
+                active.offset_policy,
+            ) {
                 let next = tick_state.read().wrapping_add(1);
                 *tick_state.write() = next;
             }
@@ -161,7 +198,14 @@ pub(super) fn register_mermaid_hscroll_events(
         else {
             return EventResult::Ignored;
         };
-        if scroll_step(&hit.key, delta, hit.viewport, hit.max_offset) {
+        if scroll_step(
+            &hit.key,
+            delta,
+            hit.viewport,
+            hit.max_offset,
+            hit.layout_width,
+            hit.offset_policy,
+        ) {
             let next = tick_state.read().wrapping_add(1);
             *tick_state.write() = next;
         }

@@ -15,6 +15,21 @@
 use limu::layout::Options;
 use limu_ascii::{Cells, Options as AsciiOptions};
 
+use super::stream::DiagramMode;
+
+/// `limu-ascii` 后端当前能绘制的图型。
+///
+/// 与 `Cargo.toml` 的 feature 保持一致：只编译 `flowchart`、`sequence`、
+/// `block` 三类解析器。其余图型必须继续走 mermaid-text/概览，不能按覆盖值
+/// 误派到 limu（否则会在 parse 阶段报 `unsupported-diagram`）。
+#[must_use]
+pub fn supported(mode: DiagramMode) -> bool {
+    matches!(
+        mode,
+        DiagramMode::Flowchart | DiagramMode::Sequence | DiagramMode::Block
+    )
+}
+
 /// limu 后端渲染失败。
 ///
 /// 三种失败分别对应不同的恢复动作：源码或布局有错时展示短原因；图型不支持字符

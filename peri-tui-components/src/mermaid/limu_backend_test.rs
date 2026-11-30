@@ -136,7 +136,7 @@ fn ascii_unsupported_maps_to_the_same_variant() {
 
 #[test]
 fn narrow_widths_render_without_panicking() {
-    for width in [80u16, 40, 30] {
+    for width in [80u16, 40, 32, 30, 24] {
         for (name, source) in SAMPLES {
             let frame = render_limu(source, width)
                 .unwrap_or_else(|error| panic!("{name} @ {width} 列失败: {error}"));
@@ -167,5 +167,22 @@ fn empty_source_has_a_deterministic_error() {
             }
             other => panic!("输入 {source:?} 返回 {other:?}"),
         }
+    }
+}
+
+#[test]
+fn frontmatter_is_parsed_before_the_diagram_header() {
+    let source = "---\ntitle: Orders\n---\nflowchart TD\n  A[\"下单\"] --> B[\"发货\"]\n";
+    let frame = frame(source, 80);
+    assert!(frame.contains("下单") && frame.contains("发货"), "{frame}");
+}
+
+#[test]
+fn comment_only_input_is_not_drawn() {
+    match render_limu("%% just a comment\n", 80) {
+        Err(LimuRenderError::Source { code, .. }) => {
+            assert_eq!(code, "unsupported-diagram");
+        }
+        other => panic!("仅注释的输入应有确定错误: {other:?}"),
     }
 }

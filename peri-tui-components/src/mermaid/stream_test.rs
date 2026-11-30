@@ -304,7 +304,7 @@ fn mode_detection_requires_a_complete_header_line() {
         DiagramMode::Architecture
     );
     assert_eq!(detect_mode("packet-beta\n", false), DiagramMode::Packet);
-    assert_eq!(detect_mode("block-beta\n", false), DiagramMode::SourceOnly);
+    assert_eq!(detect_mode("block-beta\n", false), DiagramMode::Block);
     assert_eq!(detect_mode("radar-beta\n", false), DiagramMode::SourceOnly);
     for mode in [
         DiagramMode::State,
@@ -442,4 +442,72 @@ fn a_multiline_quoted_label_stays_one_statement() {
         update.paused
     );
     assert_eq!(update.trusted, body);
+}
+
+#[test]
+fn block_and_block_beta_are_recognized_without_streaming() {
+    for header in ["block\n", "block-beta\n", "Block\n"] {
+        let mode = detect_mode(header, false);
+        assert_eq!(mode, DiagramMode::Block, "header {header:?}");
+        assert!(!mode.streams(), "block 只能闭合后整份排版");
+        assert!(mode.renders_when_closed(), "block 闭合后应排终稿");
+    }
+    assert_eq!(
+        detect_mode("bloc\n", false),
+        DiagramMode::SourceOnly,
+        "未识别的关键字保持源码"
+    );
+}
+
+#[test]
+fn frontmatter_is_skipped_before_detecting_the_diagram_type() {
+    let source = "---\ntitle: Orders\n---\nflowchart TD\nA-->B\n";
+    assert_eq!(detect_mode(source, false), DiagramMode::Flowchart);
+    assert_eq!(
+        detect_mode("---\ntitle: Orders\n---\n", false),
+        DiagramMode::Unknown,
+        "frontmatter 之后还没有图型头"
+    );
+    assert_eq!(
+        detect_mode("---\ntitle: Orders\nflowchart TD\n", false),
+        DiagramMode::Unknown,
+        "未闭合 frontmatter 不能猜图型"
+    );
+    assert_eq!(
+        detect_mode(
+            "---\ntitle: Orders\n---\nstateDiagram-v2\n[*] --> A\n",
+            true
+        ),
+        DiagramMode::Unknown,
+        "mermaid-text 图型带 frontmatter 时保持改前的源码回退"
+    );
+}
+
+#[test]
+fn frontmatter_enters_the_trusted_prefix_once() {
+    let source = "---\ntitle: Orders\n---\nflowchart TD\nA-->B\n";
+    let mut stream = MermaidStream::new();
+    let partial = stream.observe("---\ntitle: Orders\n", false);
+    assert_eq!(partial.mode, DiagramMode::Unknown);
+    assert!(partial.trusted.is_empty());
+
+    let update = stream.observe(source, false);
+    assert_eq!(update.mode, DiagramMode::Flowchart);
+    assert_eq!(update.trusted, source);
+    assert_eq!(update.trusted_end, source.len());
+    assert!(update.drawable);
+
+    // 同一份源码重复观察不能把 frontmatter 再提交一次。
+    let again = stream.observe(source, false);
+    assert_eq!(again.trusted, source);
+}
+
+#[test]
+fn block_frontmatter_is_fully_closed_before_it_is_trusted() {
+    let source = "---\ntitle: Groups\n---\nblock\n  A B\n";
+    let mut stream = MermaidStream::new();
+    let update = stream.observe(source, false);
+    // block 不流式：流状态仍识别类型，但可信前缀保持为空，由闭合终稿整份渲染。
+    assert_eq!(update.mode, DiagramMode::Block);
+    assert!(update.trusted.is_empty());
 }

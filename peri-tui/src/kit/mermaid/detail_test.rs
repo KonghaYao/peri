@@ -8,6 +8,7 @@ use crate::kit::markdown::{
     FenceClose, FenceKind, MermaidFence, MermaidFenceKey, MermaidMessageIdentity, MermaidMessageRef,
 };
 use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit};
+use peri_tui_components::mermaid::stream::DiagramMode;
 
 use super::{
     DetailMode, MERMAID_DETAIL, close_detail_and_restore, copy_text, next_action, open_detail,
@@ -86,6 +87,7 @@ fn copy_uses_the_original_fence_source() {
         key: key("m1"),
         source: source.to_string(),
         width: 40,
+        mode: DiagramMode::Flowchart,
         overview: None,
         overview_error: None,
         slot: None,
@@ -153,6 +155,7 @@ fn overview_view_exposes_groups_cross_edges_and_expanded_intra_edges() {
         key: key("m1"),
         source: DENSE.to_string(),
         width: 80,
+        mode: DiagramMode::Flowchart,
         overview: Some(Arc::new(super::super::overview::build(DENSE).unwrap())),
         overview_error: None,
         slot: None,
@@ -194,6 +197,7 @@ fn source_view_keeps_every_original_line_and_fallback_reason() {
         key: key("m1"),
         source: DENSE.to_string(),
         width: 80,
+        mode: DiagramMode::Flowchart,
         overview: None,
         overview_error: Some("diagram type has no semantic overview".to_string()),
         slot: None,
@@ -215,4 +219,39 @@ fn source_view_keeps_every_original_line_and_fallback_reason() {
         fallback.join("\n").contains("G01N01"),
         "回退仍需展示完整源码"
     );
+}
+
+#[test]
+#[serial_test::serial]
+fn block_detail_defaults_to_source_and_full_uses_limu() {
+    const BLOCK: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../peri-tui-components/src/mermaid/testdata/block_nested_anonymous.mmd"
+    ));
+    let text = format!("```mermaid\n{BLOCK}\n```");
+    let vm_hash = install_vm(&text);
+    open_detail(key("m1"), &fence(BLOCK), 40, Some(0), Some(vm_hash));
+    let detail = MERMAID_DETAIL
+        .state()
+        .read()
+        .clone()
+        .expect("detail opened");
+    assert_eq!(detail.mode, DiagramMode::Block);
+    assert!(
+        detail.overview.is_none(),
+        "block 没有语义概览，默认展示源码"
+    );
+
+    let source_lines = view_lines(&detail, DetailMode::Source, 0, &[], None, 40);
+    assert!(
+        source_lines.iter().any(|line| line.contains("block")),
+        "默认源码视图必须保留原文"
+    );
+
+    let full = crate::kit::mermaid::engine::render_full(&detail.source, detail.mode, 40)
+        .expect("f 键全图由 limu 提供");
+    let rendered = full.lines().join("\n");
+    for label in ["请求入口", "鉴权服务", "交付出口"] {
+        assert!(rendered.contains(label), "{label} 丢失:\n{rendered}");
+    }
 }

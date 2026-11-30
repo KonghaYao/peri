@@ -63,6 +63,8 @@ GLOBAL_STATE_ALLOWED = {
         "thread-local parser counters; no cross-thread or session state",
     "peri-tui-components/src/markdown/parser.rs":
         "thread-local image scan counters (test instrumentation)",
+    "peri-tui-components/src/mermaid/engine.rs":
+        "immutable OnceLock for the process-wide Mermaid engine policy (env read once at startup)",
 }
 
 

@@ -8,13 +8,12 @@ mod display;
 mod hscroll;
 mod store;
 
-pub(crate) use peri_tui_components::mermaid::{frame, overview, preview};
+pub(crate) use peri_tui_components::mermaid::{engine, overview, preview};
 
 pub(crate) use detail::{
     DetailMode, MERMAID_DETAIL, MermaidDetail, close_detail_and_restore, copy_to_clipboard,
     next_action, open_detail, view_lines,
 };
-pub(crate) use frame::render_full;
 
 use ratatui_kit::prelude::Atom as AtomStatic;
 
@@ -45,7 +44,7 @@ pub(crate) use display::{
 };
 #[cfg(test)]
 pub(crate) use hscroll::offset_for as h_offset_for;
-pub(crate) use hscroll::{scroll_by as scroll_h, set_offset as set_h};
+pub(crate) use hscroll::{OffsetPolicy, scroll_by as scroll_h, set_offset as set_h};
 #[cfg(test)]
 pub(crate) use store::{drain_preview_jobs_now, reset_for_test};
 pub(crate) use store::{evict_geometry_to, init_preview_worker, retract_unseen};

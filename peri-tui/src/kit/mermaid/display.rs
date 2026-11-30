@@ -3,7 +3,8 @@
 use std::time::Instant;
 
 use peri_theme::atoms::THEME_ATOM;
-use peri_tui_components::h_viewport::{HorizontalViewport, content_width};
+use peri_tui_components::h_viewport::HorizontalViewport;
+use peri_tui_components::mermaid::engine::RenderEngine;
 use peri_tui_components::scrollbar::{HorizontalBar, horizontal_scrollbar_line};
 use peri_tui_components::text::slice_by_width;
 use ratatui_kit::ratatui::style::{Color, Modifier, Style};
@@ -13,16 +14,9 @@ use crate::i18n;
 use crate::kit::markdown::{MermaidFence, MermaidFenceKey, MermaidMessageRef, MermaidSegment};
 use crate::kit::tui_render_unit::TuiRenderUnit;
 
-use super::hscroll;
+use super::hscroll::{self, OffsetPolicy};
 use super::preview::{PreviewContent, PreviewNotice, rebuild_history};
 use super::store;
-
-/// 围栏所在的展示面：消息区（chat）不内联源码，详情面板保留源码回退与尾部。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MermaidSurface {
-    Chat,
-    Detail,
-}
 
 /// 帧的横向视口元数据：绘制滚动条与命中换算共用同一组数字。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +28,24 @@ pub(crate) struct MermaidHView {
     /// 滚动条行相对围栏首行的逻辑偏移；`None` 表示视口太窄放不下条。
     pub(crate) bar_line: Option<usize>,
     pub(crate) bar: Option<HorizontalBar>,
+    /// 本次排版的请求列宽（重排世代），resize 命中按它识别。
+    pub(crate) layout_width: usize,
+    /// 重排后偏移策略，由帧的引擎决定。
+    pub(crate) offset_policy: OffsetPolicy,
+}
+
+fn offset_policy(engine: RenderEngine) -> OffsetPolicy {
+    match engine {
+        RenderEngine::MermaidText => OffsetPolicy::Keep,
+        RenderEngine::Limu => OffsetPolicy::ResetOnReflow,
+    }
+}
+
+/// 围栏所在的展示面：消息区（chat）不内联源码，详情面板保留源码回退与尾部。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MermaidSurface {
+    Chat,
+    Detail,
 }
 
 /// 一处围栏的渲染结果：行 + 横向视口。
@@ -222,11 +234,25 @@ fn render_content(
             };
         }
         PreviewContent::Source => segment.lines.clone(),
-        PreviewContent::Frame { lines, tail, .. } => {
-            let viewport = HorizontalViewport::new(width, content_width(&lines));
+        PreviewContent::Frame {
+            lines,
+            tail,
+            layout_width,
+            frame_width,
+            engine,
+            ..
+        } => {
+            let viewport = HorizontalViewport::new(width, frame_width);
+            let policy = offset_policy(engine);
             // 不溢出时也要读一次：`offset_for` 在该分支返回 0 并清掉旧列，
             // 否则帧变窄再变宽会从陈旧列恢复。
-            let offset = hscroll::offset_for(key, viewport.viewport(), viewport.content());
+            let offset = hscroll::offset_for(
+                key,
+                viewport.viewport(),
+                viewport.content(),
+                layout_width,
+                policy,
+            );
             let mut rendered = frame_lines(&lines, foreground, viewport, offset);
             let bar = viewport.bar(u16::try_from(width).unwrap_or(u16::MAX), offset);
             let bar_line = bar.map(|bar| {
@@ -241,6 +267,8 @@ fn render_content(
                     rows: rendered.len(),
                     bar_line,
                     bar,
+                    layout_width,
+                    offset_policy: policy,
                 });
             }
             if !chat && !tail.is_empty() {
