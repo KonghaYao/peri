@@ -96,6 +96,9 @@ fn test_mermaid_terminal_parse_shows_the_final_diagram() {
 }
 
 /// block 闭合后由 limu 画出网格；未闭合只显示占位，不内联源码。
+///
+/// 未闭合分支使用「围栏未收尾 + 图表语法完整」，这样断言失败只可能来自闭合
+/// 门控被绕过，而不会与 limu 的语法失败混淆。
 #[test]
 #[serial_test::serial]
 fn test_mermaid_block_fence_draws_only_after_closure() {
@@ -133,10 +136,13 @@ fn test_mermaid_block_fence_draws_only_after_closure() {
     );
 
     // 未闭合：同一身份只保留占位/源码尾部，不画图。
+    // 正文必须是**完整合法语法**，只有围栏缺收尾：若闭合门控失效，limu 会直接
+    // 画出「请求入口」，断言才会失败；带半截语法（如 `G[`）会先报 Syntax 错误、
+    // 聊天面只剩占位，无法区分「门控失效」与「解析失败」。
     // 仍选 limu 策略，才能证明是闭合门控而不是默认 mermaid-text 挡住了绘制。
     crate::kit::mermaid::reset_for_test();
     crate::kit::mermaid::select_limu_policy_for_test();
-    let open_text = format!("```mermaid\n{BLOCK}\n  G[");
+    let open_text = format!("```mermaid\n{BLOCK}\n");
     let open_vm = TuiRenderUnit::TuiAssistantBubble(
         TuiAssistantBubble {
             started_at: None,
@@ -149,6 +155,10 @@ fn test_mermaid_block_fence_draws_only_after_closure() {
         .into(),
     );
     let mut open_cache = crate::kit::markdown::MarkdownRenderCache::default();
+    // 先渲染并排空任务：无论走历史同步重建还是后台预览，闭合门控一旦失效，
+    // limu 都已有机会产出帧；只在排空后断言，避免首帧占位掩盖真实结果。
+    let _ = render::vm_to_lines_cached(&open_vm, &grid, &mut open_cache, false);
+    crate::kit::mermaid::drain_preview_jobs_now();
     let (open_lines, ..) = render::vm_to_lines_cached(&open_vm, &grid, &mut open_cache, false);
     let open_rendered = super::all_text(&open_lines);
     assert!(
