@@ -411,7 +411,8 @@ canonical `Info` 提醒，受众仅 `Tui` / `Diagnostics`（不进模型上下�
 `(server, method)` 合并，单条 payload 截断 2 KiB，缓冲上限 32 条。ACP 会话级连接的通知
 不进入部署级提醒缓冲，仅记 `tracing::debug!`（生产路径 `serve_client_auto` 不装配 tap）；
 `acp_owners` 作为防御层跳过。
-`subscriptions/listen` 流不承载自定义 / 日志通知（rmcp `SubscriptionSink` 拒绝）。
+`subscriptions/listen` 流不承载自定义 / 日志通知（rmcp `SubscriptionSink` 拒绝）；
+任务状态通知在任务观察循环内消费（`taskIds` 流只唤醒该任务），资源订阅流不承载。
 `notifications/message` 仅在请求 `_meta` 携带 `io.modelcontextprotocol/logLevel` 时处理，
 否则 debug 后忽略；Peri 不主动声明该键，且当前门控按 server 粘性保存（不随请求结束
 清除、重连不清理），因此生产路径实际恒被忽略。
