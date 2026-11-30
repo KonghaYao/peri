@@ -232,6 +232,9 @@ services:
       PERI_SWARM_BUN_ALLOW_NON_LOOPBACK: "1"
       # 与 peri-sandbox 的 PERI_SWARM_BUN_TOKEN 相同；这是 MCP 代理的 outer Bearer。
       PERI_SWARM_BUN_TOKEN: ${PERI_SANDBOX_TOKEN:?set PERI_SANDBOX_TOKEN in deploy/.env}
+      # 对外暴露 OpenAI 兼容透传（/v1/chat/completions、/v1/models）；
+      # 上游只有内网 llm-gateway，客户端只提交 profile 别名。
+      PERI_SWARM_OPENAI_PASSTHROUGH: "1"
     # 容器内固定 8080；宿主侧用端口范围，Docker 会给每个副本分配一个空闲
     # 端口，所以 --scale 不会互相抢端口。正常流量仍走 nginx 的容器网络。
     expose:

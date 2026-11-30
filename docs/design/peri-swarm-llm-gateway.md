@@ -70,7 +70,7 @@ flowchart LR
     FUT -.-> LLM
 ```
 
-外部只依赖左侧契约层；适配器选择是部署配置（`gateway.adapter`），不出现在任何外部 API 中。
+外部只依赖左侧契约层；适配器选择是部署配置（`gateway.adapter`），不出现在任何外部 API 中。`/v1/chat/completions` 与 `/v1/models` 是同一层的直通数据面；会话路径仍经 Agent。
 
 ## 2. 角色
 
@@ -270,6 +270,25 @@ sequenceDiagram
 
 调用方只提交 profile 别名，默认取 `active_alias`；route 名只在 `settings.json` 与注册面出现。`usage.model` 对外返回别名，route 与上游模型只进内部遥测。
 
+外部应用也可以不经过 Agent，把同一别名直接用于 Chat Completions 直通：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 外部 OpenAI SDK
+    participant S as peri-swarm
+    participant G as Gateway
+    C->>S: POST /v1/chat/completions<br/>model = sonnet（profile 别名）
+    S->>S: 别名 → route（settings.json）
+    S->>G: chat/completions（model = route 名 + client key）
+    G-->>S: SSE / JSON
+    S-->>C: 原样流式回传（不缓冲）
+```
+
+两条路径共用别名、route 与同一个网关；直通不创建会话，也不经过 Agent 的工具、
+记忆或 items/turns。外部仍然只需要 peri-swarm 的部署 Bearer，route 名与 client key
+都不出内网。
+
 ## 8. 配置数据模型
 
 ```mermaid
@@ -322,6 +341,8 @@ flowchart LR
 ```
 
 接入改动只落在 provider 的 `baseUrl` / `apiKey` 与 profile 的 `model`；Agent、Session、沙箱与 MCP 契约不变。容量（`contextWindow` / `max_tokens`）仍由 profile 决定，route 切换不改变 Peri 侧容量。
+
+同一份 settings 文档也供 peri-swarm 的 `/v1/chat/completions` 直通读取（`PERI_SWARM_OPENAI_PASSTHROUGH` 开启时）：provider 必须是全部 profile 引用的唯一 `type=openai` 条目，profile 的 `model` 就是转发给网关的 route 名。
 
 ## 10. 信任边界
 
@@ -428,8 +449,11 @@ target 都失败时，网关返回 `502`，响应体是 OpenAI 错误形状，�
 {"error":{"message":"provider 'dead' at 127.0.0.1:1 could not be reached: Connection refused (os error 111)","type":"upstream","param":null,"code":"upstream"}}
 ```
 
-当前唯一调用方是 Compose 内网的 peri-swarm，网关不发布宿主端口，错误文本不会越过网关
-成为对外契约；但在实现归一与 correlation id 之前，不能按外部可读契约验收。
+当前网关自身仍未归一。外部 OpenAI 直通（`/v1/chat/completions`）在 peri-swarm 边界
+拦截这一泄漏：非 2xx 的 body 不转发，`429` 保留状态与 `Retry-After`，`400/413/422`
+保留状态并返回通用 `invalid_input`，其余返回 `502 upstream_unavailable`；原始 cause 只
+留在内部日志。会话路径仍在 Compose 内网，能看到原始 cause 但不越过信任边界。在网关
+自身实现归一与 correlation id 之前，仍不能把网关直接发布给外部调用方。
 
 ## 15. 适配器替换路径
 

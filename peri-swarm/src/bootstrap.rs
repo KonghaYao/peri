@@ -41,6 +41,8 @@
 //! | `PERI_SWARM_WORKSPACE_ROOT` | absolute, normalized virtual workspace root |
 //! | `PERI_SWARM_MODEL` | optional deployment model |
 //! | `PERI_SWARM_SETTINGS_JSON` | optional trusted settings document (JSON) |
+//! | `PERI_SWARM_SETTINGS_PATH` | optional settings document path; wins over `PERI_SWARM_SETTINGS_JSON` |
+//! | `PERI_SWARM_OPENAI_PASSTHROUGH` | opt-in switch for `/v1/chat/completions` and `/v1/models`, default off |
 //! | `PERI_SWARM_BUN_BASE_URL` | optional Bun sandbox bridge, loopback `http://127.0.0.1:<port>` by default |
 //! | `PERI_SWARM_BUN_URL` | alias for the Bun base URL |
 //! | `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK` | opt-in switch for a non-loopback bridge host, default off |
@@ -82,6 +84,7 @@ use crate::config::{
     WORKSPACE_ROOT_ENV,
 };
 use crate::gateway::{RivetServiceConfig, RivetSwarmService};
+use crate::http::openai::OpenAiPassthrough;
 use crate::http::{build_router, AppState};
 use crate::sandbox::SandboxClientConfig;
 use crate::store::{SwarmStateStore, SwarmStateStoreConfig, SwarmStore};
@@ -303,6 +306,9 @@ pub struct BootstrapConfig {
     pub workspace_root: PathBuf,
     pub model: Option<String>,
     pub settings_json: Option<String>,
+    /// Resolved OpenAI-compatible passthrough (opt-in). `None` registers the
+    /// two routes but answers `404 passthrough_disabled`.
+    pub openai_passthrough: Option<OpenAiPassthrough>,
     pub sse_heartbeat: Duration,
     /// Bun bridge base URL and outer token name (S8a3a). Not a credential by
     /// itself; the token is resolved into [`Self::sandbox`].
@@ -394,6 +400,10 @@ impl BootstrapConfig {
             None => None,
         };
 
+        // The passthrough is opt-in. When enabled, an incomplete or unreadable
+        // settings document is a startup error; it never degrades to "off".
+        let openai_passthrough = OpenAiPassthrough::from_env_map(&lookup)?;
+
         // S8a3a: the Bun sandbox bridge is optional. A hosted environment is
         // rejected at session creation when it is missing, so a `none`
         // deployment keeps working unchanged.
@@ -477,6 +487,7 @@ impl BootstrapConfig {
             workspace_root,
             model,
             settings_json,
+            openai_passthrough,
             sse_heartbeat: parse_sse_heartbeat(&lookup)?,
             bun: BunConfig {
                 base_url: bun_base_url,
@@ -750,9 +761,12 @@ pub async fn run_with_telemetry(
             ..RivetServiceConfig::default()
         },
     ));
-    let router = build_router(
-        AppState::new(service, Arc::new(config.swarm_config())).with_optional_telemetry(telemetry),
-    );
+    let mut state =
+        AppState::new(service, Arc::new(config.swarm_config())).with_optional_telemetry(telemetry);
+    if let Some(passthrough) = config.openai_passthrough.clone() {
+        state = state.with_openai_passthrough(passthrough);
+    }
+    let router = build_router(state);
 
     // Bind before the registry starts so an address conflict fails fast and
     // does not leave an engine-backed registry behind.

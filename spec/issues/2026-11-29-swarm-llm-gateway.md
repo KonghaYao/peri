@@ -68,6 +68,24 @@
   `stream_options: {"include_usage": true}`，并补非 qwen 回归测试；
   `cargo test -p peri-model` 274 passed。
 
+## 外部 OpenAI 兼容直通（2026-11-29）
+
+- `peri-swarm` 新增 opt-in 的 `POST /v1/chat/completions` 与 `GET /v1/models`。外部用
+  同一部署 Bearer；`model` 只接受 profile 别名，转发前改写为
+  `profiles[alias].model`（route 名），客户端 `Authorization` 不转发。
+- 2xx 的 SSE/JSON 逐块回传，不缓冲、不落盘；非 2xx body 不转发：`429` 保留状态与
+  `Retry-After`（`rate_limited`），`400/413/422` 保留状态并返回通用 `invalid_input`，
+  其余 `502 upstream_unavailable`。网关连接失败同样 `502`，不直连上游。
+- 配置：`PERI_SWARM_OPENAI_PASSTHROUGH=1` + `PERI_SWARM_SETTINGS_PATH`（entrypoint
+  导出 `$HOME/.peri/settings.json`）。开启但 settings 缺失/无效时启动失败；关闭时两个
+  路由返回 `404 passthrough_disabled`。
+- 验证：`cargo test -p peri-swarm --lib` 514 passed；`--test it openai_compat`
+  22 passed；`clippy -D warnings`、`fmt --check`、`check-changed.sh` 通过。覆盖别名隔离、
+  model 改写与 client key、SSE 字节一致、非流式、401/404/400/429/5xx 归一、不可达 502。
+- 未验证：真实 Respan 网关 + nginx + Compose 端到端；官方 OpenAI SDK 实跑；客户端
+  断开后的取消时序；多副本 settings 轮换；`/v1/responses`、embeddings 与
+  `GET /v1/models/{id}` 未实现。
+
 ## 未决
 
 - 适配器能力下限（fallback 之外）。
@@ -82,7 +100,8 @@
 
 - `agent.model` 尚未按 profile 别名收紧：未设置 `PERI_SWARM_MODEL` 时接受任意 model
   字符串；目标允许集合待实现。
-- 功能目录与验收映射尚未登记（候选 `F-SWARM-020..022`，待批准）。
+- 功能目录与验收映射：`F-SWARM-020`（OpenAI Chat Completions 直通）已登记；注册面与
+  热生效相关候选 `F-SWARM-021..022` 仍待批准。
 - 真实上游回退、吊销与适配器替换演练未做；真实上游推理已覆盖官方 DeepSeek 与一个
   OpenAI 兼容第三方上游（经网关、真实会话）。
 - 未验证跨上游协议翻译（`anthropic-messages` / `gemini` 只过了 `respan-gateway check`）。
@@ -90,9 +109,10 @@
 - 网关错误未归一：route 的所有 target 都失败时实测返回 `502`，响应体是
   `{"error":{"message":"provider 'dead' at 127.0.0.1:1 could not be reached: Connection refused (os error 111)","type":"upstream","param":null,"code":"upstream"}}`；
   没有 `upstream_failed` 归一码，也没有 correlation id，并把 provider 名、内部地址与
-  原始 cause 返回给调用方。影响面：当前唯一调用方是 Compose 内网的 peri-swarm，且网关
-  不发布宿主端口，所以不构成对外可读错误契约；但设计 §6、§14 的归一/相关性 id 目标
-  未实现，实现前不能按「外部只见归一错误」验收。
+  原始 cause 返回给调用方。影响面：网关不发布宿主端口；外部 OpenAI 直通已在 peri-swarm
+  边界丢弃非 2xx body 并映射为归一错误，但网关自身仍未归一，会话路径的内部调用方仍能
+  看到原始 cause。设计 §6、§14 的网关侧归一/相关性 id 目标未实现，实现前不能把网关直接
+  发布给外部调用方。
 
 ## 边界
 

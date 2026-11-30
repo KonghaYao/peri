@@ -27,6 +27,9 @@ cp "$SETTINGS_SECRET" "$SETTINGS_TMP"
 chmod 600 "$SETTINGS_TMP"
 mv "$SETTINGS_TMP" "$SETTINGS_PATH"
 
+# OpenAI 兼容透传读取同一份文档；这里只导出路径，密钥不进入环境变量。
+export PERI_SWARM_SETTINGS_PATH="$SETTINGS_PATH"
+
 # PERI_SWARM_MACHINE_ID must be a UUID that stays the same across restarts and
 # is shared by every replica. Noclobber makes the create exclusive on Linux.
 MACHINE_ID_FILE="$HOME/machine-id"

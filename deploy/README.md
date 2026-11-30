@@ -584,8 +584,8 @@ curl -fsS -u "$OPENOBSERVE_DASHBOARD_EMAIL:$OPENOBSERVE_DASHBOARD_PASSWORD" \
 客户端用 OpenAI 兼容 SDK 指向
 `http://${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}:${PERI_SWARM_PORT:-8080}/v1`（默认值；
 多栈机器以 `.env` 为准，不要写死 `8080`），Bearer 为
-`PERI_SWARM_API_KEY`（追问示例见 `../peri-swarm/README.md` 的 Node SDK 一节；
-创建见下面的 curl 闭环）。
+`PERI_SWARM_API_KEY`（Agents API；追问示例见 `../peri-swarm/README.md` 的 Node SDK
+一节，Chat Completions 直通见下一节）。
 
 `environment.type=none` 直接使用网关宿主的工作区；`openai_hosted` 由独立的
 `peri-sandbox` 服务承载。网关需要 `PERI_SWARM_BUN_BASE_URL=http://peri-sandbox:8081`、
@@ -628,6 +628,57 @@ curl -fsS "$BASE/v1/agents/sessions/$SESSION_ID/items?order=asc" \
 `items` 响应顶层同时给出 `hasMore` 与 `has_more`（同值，两个名字等价）；`nextCursor`
 在还有条目时是页尾条目的最大 `seq`，否则为 `null`（字段仍在）。没有 `hasNextPage`。
 `data` / `items` 是同一页的两种投影；分页字段按原始条目计，两个别名任选其一即可。
+
+### OpenAI Chat Completions 直通
+
+部署默认开启 `PERI_SWARM_OPENAI_PASSTHROUGH=1`，外部应用可以不经会话直接调用模型：
+
+```python
+import os
+from openai import OpenAI
+
+base = os.environ.get("PERI_SWARM_BASE", "http://127.0.0.1:8080")
+client = OpenAI(base_url=f"{base}/v1", api_key=os.environ["PERI_SWARM_API_KEY"])
+
+print([model.id for model in client.models.list()])   # fable / opus / sonnet / haiku
+
+stream = client.chat.completions.create(
+    model="sonnet",                                   # 只能是 profile 别名
+    messages=[{"role": "user", "content": "只回复 pong"}],
+    stream=True,
+    stream_options={"include_usage": True},           # 流式要 usage 必须显式请求
+)
+for chunk in stream:
+    if chunk.choices and chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="")
+```
+
+或只用 curl 验证：
+
+```bash
+set -a; . ./.env; set +a
+BASE="http://${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}:${PERI_SWARM_PORT:-8080}"
+curl -fsS "$BASE/v1/models" -H "Authorization: Bearer $PERI_SWARM_API_KEY"
+curl -fsS "$BASE/v1/chat/completions" \
+  -H "Authorization: Bearer $PERI_SWARM_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"sonnet","messages":[{"role":"user","content":"只回复 pong"}],"stream":false}'
+```
+
+- `model` 只填别名；网关 route 名与上游模型名不会出现在响应里。未知别名返回
+  `404 model_not_found`。
+- 上游是内网 `llm-gateway`；client key 只存在于 `gateway.env` 和生成的
+  `settings.json`，不发给外部。外部只持有 `PERI_SWARM_API_KEY`。
+- 网关非 2xx 的响应体不会转发：`429` 保留 `Retry-After`，`400/413/422` 保留状态并返回
+  通用 `invalid_input`，其余返回 `502 upstream_unavailable`。错误里不会出现 provider
+  名、内部地址或上游模型名。
+- 关闭直通：把 compose 里的 `PERI_SWARM_OPENAI_PASSTHROUGH` 设为 `0`，两个路由返回
+  `404 passthrough_disabled`。settings 只在启动时读取，轮换 key 或增删别名需要重启网关。
+- 只实现 `POST /v1/chat/completions` 与 `GET /v1/models`；`/v1/responses`、embeddings
+  与模型 retrieve 未提供。单租户：持有部署 Bearer 就能使用全部别名，没有按调用方的
+  配额或隔离。
+- 对外暴露范围仍由 `PERI_SWARM_PUBLISH_HOST` 或外层入口决定；TLS 与集群级鉴权在更外层
+  ingress 完成。
 
 ### 沙箱 MCP 链路
 
