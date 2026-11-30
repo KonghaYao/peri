@@ -5,6 +5,7 @@
 
 mod detail;
 mod display;
+mod full;
 mod hscroll;
 mod store;
 
@@ -14,6 +15,9 @@ pub(crate) use detail::{
     DetailMode, MERMAID_DETAIL, MermaidDetail, close_detail_and_restore, copy_to_clipboard,
     next_action, open_detail, view_lines,
 };
+pub(crate) use full::{MERMAID_FULL, request as request_full};
+#[cfg(test)]
+pub(crate) use full::{drain_full_jobs_now, invalidate as invalidate_full, state as full_state};
 
 use ratatui_kit::prelude::Atom as AtomStatic;
 

@@ -40,17 +40,20 @@ pub(crate) const UNCACHED_FRAME_BUDGET: usize = 4 * 1024 * 1024;
 pub(crate) enum LayoutKind {
     Preview,
     Final,
+    /// 详情面板全图：按键区分引擎/列宽，与聊天内联帧互不串用。
+    Full,
 }
 
 /// 该帧是否进入共享几何缓存。
 ///
 /// limu 的流式前缀是一次性内容，跨消息几乎不复用；一帧几十 KB 会迅速挤占
-/// 6 MiB。预览帧只保留在实例状态里，终稿仍进缓存供历史重开与详情共享。
+/// 6 MiB。预览帧只保留在实例状态里，终稿与详情全图仍进缓存供历史重开与
+/// 详情共享。
 #[must_use]
 pub(crate) fn cacheable(kind: LayoutKind, engine: RenderEngine) -> bool {
     match engine {
         RenderEngine::MermaidText => true,
-        RenderEngine::Limu => kind == LayoutKind::Final,
+        RenderEngine::Limu => matches!(kind, LayoutKind::Final | LayoutKind::Full),
     }
 }
 
@@ -235,6 +238,16 @@ mod tests {
         assert_ne!(
             base,
             LayoutKey::new(
+                LayoutKind::Full,
+                RenderEngine::MermaidText,
+                source("graph TD\nA-->B"),
+                80,
+            ),
+            "详情全图与聊天终稿各自成键"
+        );
+        assert_ne!(
+            base,
+            LayoutKey::new(
                 LayoutKind::Final,
                 RenderEngine::Limu,
                 source("graph TD\nA-->B"),
@@ -245,11 +258,13 @@ mod tests {
     }
 
     #[test]
-    fn only_limu_final_frames_are_cacheable() {
+    fn only_shared_frame_kinds_are_cacheable_for_limu() {
         assert!(cacheable(LayoutKind::Preview, RenderEngine::MermaidText));
         assert!(cacheable(LayoutKind::Final, RenderEngine::MermaidText));
+        assert!(cacheable(LayoutKind::Full, RenderEngine::MermaidText));
         assert!(!cacheable(LayoutKind::Preview, RenderEngine::Limu));
         assert!(cacheable(LayoutKind::Final, RenderEngine::Limu));
+        assert!(cacheable(LayoutKind::Full, RenderEngine::Limu));
     }
 
     #[test]

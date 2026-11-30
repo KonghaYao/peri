@@ -99,6 +99,30 @@ pub(crate) fn evict_geometry_to(budget: usize) {
     lock_engine(hub()).evict_geometry_to(budget);
 }
 
+/// 详情全图命中共享几何：不建任务、不计入预览排版次数。
+pub(crate) fn cached_full(
+    engine: engine::RenderEngine,
+    source: &Arc<String>,
+    width: usize,
+) -> Option<Arc<Vec<String>>> {
+    lock_engine(hub()).cached_full_frame(engine, source, width)
+}
+
+/// 存入详情全图几何；与聊天终稿共享 6 MiB 预算。
+pub(crate) fn store_full(
+    engine: engine::RenderEngine,
+    source: Arc<String>,
+    width: usize,
+    lines: Arc<Vec<String>>,
+) {
+    lock_engine(hub()).store_full_frame(engine, source, width, lines);
+}
+
+/// 唤醒渲染循环：后台结果（全图/预览）发布后由调用线程触发。
+pub(crate) fn notify_render() {
+    publish(hub());
+}
+
 /// 后台排版线程是否已启动。无 TUI 的调用方据此走同步历史重建。
 #[must_use]
 pub(crate) fn worker_running() -> bool {

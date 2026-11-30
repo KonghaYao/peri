@@ -479,6 +479,33 @@ impl PreviewEngine {
             .map(|lines| RenderOutput::from_lines(lines, job.engine))
     }
 
+    /// 详情全图的几何命中：不建任务、不计入 `layouts`（预览排版次数）。
+    #[must_use]
+    pub fn cached_full_frame(
+        &mut self,
+        engine: RenderEngine,
+        source: &Arc<String>,
+        width: usize,
+    ) -> Option<Arc<Vec<String>>> {
+        let key = LayoutKey::new(LayoutKind::Full, engine, Arc::clone(source), width);
+        self.geometry.get(&key)
+    }
+
+    /// 存入详情全图的几何；与聊天终稿共享几何预算，不计入 `layouts`。
+    ///
+    /// 插入触发的淘汰可能移除聊天终稿帧，按既有规则释放实例引用。
+    pub fn store_full_frame(
+        &mut self,
+        engine: RenderEngine,
+        source: Arc<String>,
+        width: usize,
+        lines: Arc<Vec<String>>,
+    ) {
+        let key = LayoutKey::new(LayoutKind::Full, engine, source, width);
+        let (_, evicted) = self.geometry.insert(key, lines);
+        self.release_evicted_frames(&evicted);
+    }
+
     /// 快速滚动后取消未开始的离屏任务；运行中的结果仍由版本校验丢弃。
     pub fn retract_unseen(
         &mut self,
