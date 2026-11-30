@@ -25,6 +25,16 @@ pub(crate) const MAX_LAYOUT_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_PENDING_JOBS: usize = 16;
 /// 几何硬预算。transcript 的 8 MiB 统计另外只按当前引用计价。
 pub(crate) const GEOMETRY_BUDGET: usize = 6 * 1024 * 1024;
+/// 单张不可缓存预览帧的上限：超过时丢弃新帧、保留上一张成功帧。
+///
+/// limu 的流式前缀帧不进几何缓存，无法由 `evict_geometry_to` 释放；单帧过大
+/// 直接不装入，避免一张帧就吃掉整个独立池。
+pub(crate) const MAX_UNCACHED_FRAME_BYTES: usize = 512 * 1024;
+/// 全部不可缓存预览帧的合计上限；超过时按最久未访问淘汰预览帧。
+///
+/// 独立池，不并入 `GEOMETRY_BUDGET` 或 transcript 的 8 MiB：两类内存的释放
+/// 路径不同（几何淘汰无法回收不可缓存帧），并入会让淘汰路径跨模块协调。
+pub(crate) const UNCACHED_FRAME_BUDGET: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum LayoutKind {

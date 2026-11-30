@@ -30,6 +30,7 @@ mod final_render;
 mod history;
 mod peek;
 mod scheduling;
+mod uncached;
 
 fn fence(body: &str, closed: bool) -> MermaidFence {
     MermaidFence {

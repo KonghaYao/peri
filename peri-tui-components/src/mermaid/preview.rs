@@ -14,7 +14,7 @@ use super::engine::{self, EnginePolicy, RenderEngine};
 use super::frame::{FailureKind, RenderFailure, RenderOutput};
 use super::layout::{
     GeometryCache, LayoutKey, LayoutKind, MAX_LAYOUT_OUTPUT_BYTES, MAX_LAYOUT_SOURCE_BYTES,
-    MAX_PENDING_JOBS, cacheable, geometry_bytes,
+    MAX_PENDING_JOBS, MAX_UNCACHED_FRAME_BYTES, UNCACHED_FRAME_BUDGET, cacheable, geometry_bytes,
 };
 use super::stream::DiagramMode;
 
@@ -133,6 +133,17 @@ impl PreviewEngine {
         self.geometry.retained_bytes()
     }
 
+    /// 全部不可缓存预览帧的合计字节；验收与诊断使用。
+    #[must_use]
+    pub fn uncached_frame_bytes(&self) -> usize {
+        self.states
+            .values()
+            .filter_map(|state| state.frame.as_ref())
+            .filter(|frame| !frame.accounted)
+            .map(|frame| frame.bytes)
+            .sum()
+    }
+
     fn bump_message(&mut self, key: &MermaidFenceKey) {
         let revision = self
             .message_revisions
@@ -201,6 +212,35 @@ impl PreviewEngine {
                     state.frame = None;
                 }
             }
+        }
+    }
+
+    /// 淘汰不可缓存预览帧到独立预算内；终稿帧与可缓存几何不参与。
+    ///
+    /// 只看 `accessed` 近似可见性：可见围栏每帧都会 `observe` 刷新 `accessed`，
+    /// 离屏围栏只被 `peek`；不可见项自然最旧。运行中的实例跳过（其帧刚装入或
+    /// 即将更新），全部在跑时本轮放弃，下次装入再试。帧被清掉后由
+    /// `needs_preview_job` 在下次观察时自然重排。
+    fn evict_uncached_frames(&mut self) {
+        let mut total = self.uncached_frame_bytes();
+        while total > UNCACHED_FRAME_BUDGET {
+            let victim = self
+                .states
+                .iter()
+                .filter(|(_, state)| state.running.is_none())
+                .filter(|(_, state)| state.frame.as_ref().is_some_and(|frame| !frame.accounted))
+                .min_by_key(|(_, state)| state.accessed)
+                .map(|(key, _)| key.clone());
+            let Some(key) = victim else {
+                break;
+            };
+            let Some(state) = self.states.get_mut(&key) else {
+                break;
+            };
+            let Some(frame) = state.frame.take() else {
+                break;
+            };
+            total = total.saturating_sub(frame.bytes);
         }
     }
 
@@ -570,6 +610,18 @@ impl PreviewEngine {
                     JobKind::Final => LayoutKind::Final,
                 };
                 let cached = cacheable(kind, job.engine);
+                if !cached && job.kind == JobKind::Preview && bytes > MAX_UNCACHED_FRAME_BYTES {
+                    // 不可缓存的预览帧没有几何淘汰路径；单帧过大时丢弃新帧、保留
+                    // 上一张成功帧，并记下同一输入避免每帧重复排队。
+                    tracing::debug!(
+                        target: "mermaid",
+                        bytes,
+                        limit = MAX_UNCACHED_FRAME_BYTES,
+                        "limu preview frame exceeds the uncached frame budget; keeping the last frame"
+                    );
+                    state.failed_preview = Some((job.width, job.source.to_string()));
+                    return false;
+                }
                 let (inserted, evicted) = if cached {
                     self.geometry.insert(
                         LayoutKey::new(kind, job.engine, Arc::clone(&job.source), job.width),
@@ -612,6 +664,10 @@ impl PreviewEngine {
                 state.error_input = None;
                 state.failed_preview = None;
                 self.release_evicted_frames(&evicted);
+                if !cached && job.kind == JobKind::Preview {
+                    // 独立池只收不可缓存预览帧；终稿帧仍在几何预算内。
+                    self.evict_uncached_frames();
+                }
                 self.revision = self.revision.wrapping_add(1);
                 self.bump_message(&job.key);
                 true
@@ -629,9 +685,12 @@ impl PreviewEngine {
                     return true;
                 }
                 if job.engine == RenderEngine::Limu
-                    && matches!(kind, FailureKind::Syntax | FailureKind::Empty)
+                    && matches!(
+                        kind,
+                        FailureKind::Syntax | FailureKind::Empty | FailureKind::Budget
+                    )
                 {
-                    // 流式前缀上的 limu 解析/布局失败：保留上一张成功帧、不闪错误；
+                    // 流式前缀上的 limu 解析/布局/预算失败：保留上一张成功帧、不闪错误；
                     // 同一输入记下来，避免每帧重复排队。
                     tracing::debug!(
                         target: "mermaid",
