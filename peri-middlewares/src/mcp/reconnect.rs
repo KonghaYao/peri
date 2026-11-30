@@ -446,7 +446,10 @@ impl McpClientPool {
                     Ok(tools) => tools,
                     Err(error) => {
                         // 未提交连接必须当场收口：失败 attempt 不得留下半开 transport
-                        // 或让后续重复加载累积 service/process。
+                        // 或让后续重复加载累积 service/process。事件订阅先于连接关闭
+                        // 停止（`events/stream` 取消需要连接仍开着才能发
+                        // `notifications/cancelled`），与正常关闭路径同序。
+                        self.stop_events(server_name).await;
                         let mut service = rs;
                         let _ = service.close_with_timeout(SHUTDOWN_TIMEOUT).await;
                         self.release_stopped_resources(server_name);
