@@ -1,18 +1,18 @@
 //! 引擎分派：UI 与预览状态机唯一的渲染入口。
 //!
 //! 两个后端保持纯函数、互不调用：
-//! - mermaid-text（[`super::frame`]）：全图型字符图与语义概览的来源；
-//! - limu（[`super::limu_backend`]）：首批 flowchart / sequence / block，仅在策略
-//!   选中时参与绘制。
+//! - mermaid-text（[`super::frame`]）：limu-ascii 拒绝的图型与语义概览的来源；
+//! - limu（[`super::limu_backend`]）：limu-ascii 能画的 25 类，默认参与绘制。
 //!
-//! 选择规则只在 [`EnginePolicy`] 一处实现。**默认全部走 mermaid-text**：PR2 只负责
-//! 把 limu 接通，逐类切换默认留到 PR3 验收之后。`PERI_MERMAID_ENGINE` 与按图型
-//! 覆盖变量可在进程启动时选择 limu；limu 未编译的图型即使被覆盖也按 mermaid-text
-//! 处理，避免在 parse 阶段报 `unsupported-diagram`。
+//! 选择规则只在 [`EnginePolicy`] 一处实现。**默认表按图型分流**：limu-ascii 能画
+//! 的 25 类走 limu，8 类被拒绝的图型（pie/gantt/xychart/gitGraph/sankey/packet 与
+//! Peri 未接入的 radar/treeView）仍是 mermaid-text / 源码。`PERI_MERMAID_ENGINE`
+//! 与按图型覆盖变量可在进程启动时整体回退；limu 未编译的图型即使被覆盖也按
+//! mermaid-text 处理，避免在 parse 阶段报 `unsupported-diagram`。
 //!
-//! `block` / `block-beta` 是唯一的策略相关图型：mermaid-text 会跳过嵌套分组，画出
-//! 来的共享边框无法表达归属，因此只有策略选中 limu 时才识别为 [`DiagramMode::Block`]；
-//! 默认策略下按未知图型处理（与 main 一致：只展示源码、不画图、不报错）。
+//! `block` / `block-beta` 是唯一的上游能力差异图型：mermaid-text 会跳过嵌套分组，
+//! 画出来的共享边框无法表达归属，因此 block 只由 limu 绘制；按图型回退
+//! mermaid-text 时按未知图型处理（只展示源码、不画图、不报错）。
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -24,10 +24,72 @@ use super::stream::{DiagramMode, strip_frontmatter, validate_final};
 
 /// 进程级环境变量：全局默认后端。
 pub const ENGINE_ENV: &str = "PERI_MERMAID_ENGINE";
-/// 按图型覆盖的变量名。PR2 只暴露首批三类；PR3 逐类切换时再扩展。
+/// 按图型覆盖的变量名；值优先于全局变量，启动期只读一次。
 pub const FLOWCHART_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_FLOWCHART";
 pub const SEQUENCE_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_SEQUENCE";
+pub const STATE_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_STATE";
+pub const CLASS_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_CLASS";
+pub const ER_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_ER";
+pub const MINDMAP_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_MINDMAP";
+pub const ARCHITECTURE_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_ARCHITECTURE";
+pub const JOURNEY_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_JOURNEY";
+pub const TIMELINE_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_TIMELINE";
+pub const QUADRANT_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_QUADRANT";
+pub const REQUIREMENT_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_REQUIREMENT";
 pub const BLOCK_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_BLOCK";
+pub const KANBAN_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_KANBAN";
+pub const C4_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_C4";
+pub const AGENTFLOW_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_AGENTFLOW";
+pub const CYNEFIN_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_CYNEFIN";
+pub const EVENTMODELING_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_EVENTMODELING";
+pub const INFO_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_INFO";
+pub const ISHIKAWA_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_ISHIKAWA";
+pub const RAILROAD_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_RAILROAD";
+pub const SWIMLANE_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_SWIMLANE";
+pub const TREEMAP_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_TREEMAP";
+pub const USECASE_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_USECASE";
+pub const VENN_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_VENN";
+pub const WARDLEY_ENGINE_ENV: &str = "PERI_MERMAID_ENGINE_WARDLEY";
+
+/// 图型对应的按图型覆盖变量；不支持绘制与未知类型没有开关。
+#[must_use]
+pub fn engine_env(mode: DiagramMode) -> Option<&'static str> {
+    match mode {
+        DiagramMode::Flowchart => Some(FLOWCHART_ENGINE_ENV),
+        DiagramMode::Sequence => Some(SEQUENCE_ENGINE_ENV),
+        DiagramMode::State => Some(STATE_ENGINE_ENV),
+        DiagramMode::Class => Some(CLASS_ENGINE_ENV),
+        DiagramMode::Er => Some(ER_ENGINE_ENV),
+        DiagramMode::Mindmap => Some(MINDMAP_ENGINE_ENV),
+        DiagramMode::Architecture => Some(ARCHITECTURE_ENGINE_ENV),
+        DiagramMode::Journey => Some(JOURNEY_ENGINE_ENV),
+        DiagramMode::Timeline => Some(TIMELINE_ENGINE_ENV),
+        DiagramMode::Quadrant => Some(QUADRANT_ENGINE_ENV),
+        DiagramMode::Requirement => Some(REQUIREMENT_ENGINE_ENV),
+        DiagramMode::Block => Some(BLOCK_ENGINE_ENV),
+        DiagramMode::Kanban => Some(KANBAN_ENGINE_ENV),
+        DiagramMode::C4 => Some(C4_ENGINE_ENV),
+        DiagramMode::AgentFlow => Some(AGENTFLOW_ENGINE_ENV),
+        DiagramMode::Cynefin => Some(CYNEFIN_ENGINE_ENV),
+        DiagramMode::EventModeling => Some(EVENTMODELING_ENGINE_ENV),
+        DiagramMode::Info => Some(INFO_ENGINE_ENV),
+        DiagramMode::Ishikawa => Some(ISHIKAWA_ENGINE_ENV),
+        DiagramMode::Railroad => Some(RAILROAD_ENGINE_ENV),
+        DiagramMode::Swimlane => Some(SWIMLANE_ENGINE_ENV),
+        DiagramMode::Treemap => Some(TREEMAP_ENGINE_ENV),
+        DiagramMode::UseCase => Some(USECASE_ENGINE_ENV),
+        DiagramMode::Venn => Some(VENN_ENGINE_ENV),
+        DiagramMode::Wardley => Some(WARDLEY_ENGINE_ENV),
+        DiagramMode::Unknown
+        | DiagramMode::Pie
+        | DiagramMode::Gantt
+        | DiagramMode::XyChart
+        | DiagramMode::GitGraph
+        | DiagramMode::Sankey
+        | DiagramMode::Packet
+        | DiagramMode::SourceOnly => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenderEngine {
@@ -55,8 +117,8 @@ impl RenderEngine {
 
 /// 默认表 + 全局覆盖 + 按图型覆盖。`Copy`，可在测试里构造后直接传给渲染函数。
 ///
-/// 三层优先级：按图型覆盖 > 全局覆盖 > 默认表。默认表全部是 mermaid-text，
-/// 因此环境变量只用于**显式选择** limu；按图型变量优先于全局变量。
+/// 三层优先级：按图型覆盖 > 全局覆盖 > 默认表。默认表让 limu-ascii 能画的
+/// 25 类走 limu，其余图型保持 mermaid-text；环境变量可整体回退。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnginePolicy {
     defaults: [RenderEngine; DiagramMode::COUNT],
@@ -71,9 +133,25 @@ impl Default for EnginePolicy {
 }
 
 impl EnginePolicy {
-    /// PR2 默认：全部 mermaid-text。逐类切换默认在 PR3 验收之后进行。
+    /// 生产默认表：limu-ascii 能画的 25 类走 limu，其余 mermaid-text。
     #[must_use]
     pub fn defaults() -> Self {
+        let mut defaults = [RenderEngine::MermaidText; DiagramMode::COUNT];
+        for mode in DiagramMode::ALL {
+            if limu_backend::supported(mode) {
+                defaults[mode.index()] = RenderEngine::Limu;
+            }
+        }
+        Self {
+            defaults,
+            global: None,
+            overrides: [None; DiagramMode::COUNT],
+        }
+    }
+
+    /// 全 mermaid-text：测试基线、旧路径对照与显式回退使用。
+    #[must_use]
+    pub fn mermaid_text_only() -> Self {
         Self {
             defaults: [RenderEngine::MermaidText; DiagramMode::COUNT],
             global: None,
@@ -95,12 +173,10 @@ impl EnginePolicy {
     fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let mut policy = Self::defaults();
         policy.global = read_setting(&lookup, ENGINE_ENV);
-        for (mode, key) in [
-            (DiagramMode::Flowchart, FLOWCHART_ENGINE_ENV),
-            (DiagramMode::Sequence, SEQUENCE_ENGINE_ENV),
-            (DiagramMode::Block, BLOCK_ENGINE_ENV),
-        ] {
-            if let Some(engine) = read_setting(&lookup, key) {
+        for mode in DiagramMode::ALL {
+            if let Some(key) = engine_env(mode)
+                && let Some(engine) = read_setting(&lookup, key)
+            {
                 policy.overrides[mode.index()] = Some(engine);
             }
         }
@@ -121,9 +197,9 @@ impl EnginePolicy {
 
     /// 策略边界上的图型识别。
     ///
-    /// `block` / `block-beta` 只在选中 limu 时才是 [`DiagramMode::Block`]；其余情况
-    /// 与 main 一致地落到 [`DiagramMode::SourceOnly`]：消息区只展示源码，不排队、
-    /// 不报能力错误。判决只依赖策略与首行，可确定性测试。
+    /// `block` / `block-beta` 只在选中 limu 时才是 [`DiagramMode::Block`]；按图型
+    /// 回退 mermaid-text 时与 main 一致地落到 [`DiagramMode::SourceOnly`]：消息区
+    /// 只展示源码，不排队、不报能力错误。判决只依赖策略与首行，可确定性测试。
     #[must_use]
     pub fn detect_mode(&self, source: &str, terminal: bool) -> DiagramMode {
         let mode = super::stream::detect_mode(source, terminal);

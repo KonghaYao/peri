@@ -9,8 +9,36 @@ description = "Business-independent terminal primitives and Mermaid layout pipel
 # Mermaid 字符图布局；组件只接收已确认源码，流式识别由同一模块持有。
 mermaid-text = "=0.58.0"
 # 第二后端：limu 解析/布局 + limu-ascii 字符绘制；分派规则见 mermaid/engine.rs。
-# 只编译 flowchart/sequence/block 三类；PR3 的 `limu-all` feature 在这里逐项转发其余图型。
-limu = { version = "=0.2.1", default-features = false, features = ["block", "flowchart", "sequence"] }
+# 编译 limu-ascii 能画的 25 类解析器；8 类被 limu-ascii 拒绝的图型
+# （pie/gantt/xychart/gitGraph/sankey/packet/radar/treeView）不在此列，
+# 继续由 mermaid-text 或源码回退处理。
+limu = { version = "=0.2.1", default-features = false, features = [
+    "agentflow",
+    "architecture",
+    "block",
+    "c4",
+    "class",
+    "cynefin",
+    "er",
+    "eventmodeling",
+    "flowchart",
+    "info",
+    "ishikawa",
+    "journey",
+    "kanban",
+    "mindmap",
+    "quadrant",
+    "railroad",
+    "requirement",
+    "sequence",
+    "state",
+    "swimlane",
+    "timeline",
+    "treemap",
+    "usecase",
+    "venn",
+    "wardley",
+] }
 limu-ascii = "=0.2.1"
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info", "unstable-widget-ref"] }
 ratatui-kit = { version = "0.12.0", default-features = false }

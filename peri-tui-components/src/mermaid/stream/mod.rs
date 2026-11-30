@@ -31,16 +31,79 @@ pub enum DiagramMode {
     Packet,
     /// `block` / `block-beta`：由 limu 后端绘制，闭合后才排终稿。
     ///
-    /// 只有 `EnginePolicy` 选中 limu 时才出现；默认策略下按 [`Self::SourceOnly`]
-    /// 处理（与 main 相同：只展示源码，不画图、不报能力错误）。
+    /// 只有 `EnginePolicy` 选中 limu 时才出现；按图型回退 mermaid-text 时按
+    /// [`Self::SourceOnly`] 处理（只展示源码，不画图、不报能力错误）。
     Block,
+    /// `kanban`：limu-ascii 可画，闭合后整份渲染。
+    Kanban,
+    /// `C4Context` / `C4Container` / `C4Component` / `C4Dynamic` / `C4Deployment`。
+    C4,
+    /// `agentflow-beta`。
+    AgentFlow,
+    /// `cynefin-beta`（可带 `:` 前缀分隔）。
+    Cynefin,
+    /// `eventmodeling`。
+    EventModeling,
+    /// `info`。
+    Info,
+    /// `ishikawa` / `ishikawa-beta`。
+    Ishikawa,
+    /// `railroad-beta` 及其 EBNF/ABNF/PEG 方言。
+    Railroad,
+    /// `swimlane-beta`。
+    Swimlane,
+    /// `treemap`。
+    Treemap,
+    /// `usecase-beta`。
+    UseCase,
+    /// `venn-beta`。
+    Venn,
+    /// `wardley-beta`。
+    Wardley,
     /// 其他未知类型保留源码。
     SourceOnly,
 }
 
 impl DiagramMode {
     /// 变体数量；引擎策略用定长数组存放按图型覆盖。
-    pub(crate) const COUNT: usize = Self::SourceOnly as usize + 1;
+    pub(crate) const COUNT: usize = 33;
+
+    /// 全部图型，按声明顺序；默认表、env 覆盖与逐类断言共用。
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Unknown,
+        Self::Flowchart,
+        Self::Sequence,
+        Self::State,
+        Self::Class,
+        Self::Er,
+        Self::Pie,
+        Self::Journey,
+        Self::Gantt,
+        Self::Timeline,
+        Self::GitGraph,
+        Self::Mindmap,
+        Self::Quadrant,
+        Self::Requirement,
+        Self::Sankey,
+        Self::XyChart,
+        Self::Architecture,
+        Self::Packet,
+        Self::Block,
+        Self::Kanban,
+        Self::C4,
+        Self::AgentFlow,
+        Self::Cynefin,
+        Self::EventModeling,
+        Self::Info,
+        Self::Ishikawa,
+        Self::Railroad,
+        Self::Swimlane,
+        Self::Treemap,
+        Self::UseCase,
+        Self::Venn,
+        Self::Wardley,
+        Self::SourceOnly,
+    ];
 
     pub(crate) fn index(self) -> usize {
         self as usize
@@ -73,6 +136,19 @@ impl DiagramMode {
                 | Self::Architecture
                 | Self::Packet
                 | Self::Block
+                | Self::Kanban
+                | Self::C4
+                | Self::AgentFlow
+                | Self::Cynefin
+                | Self::EventModeling
+                | Self::Info
+                | Self::Ishikawa
+                | Self::Railroad
+                | Self::Swimlane
+                | Self::Treemap
+                | Self::UseCase
+                | Self::Venn
+                | Self::Wardley
         )
     }
 }
@@ -116,6 +192,25 @@ pub fn detect_mode(source: &str, terminal: bool) -> DiagramMode {
         "architecture" | "architecture-beta" => DiagramMode::Architecture,
         "packet" | "packet-beta" => DiagramMode::Packet,
         "block" | "block-beta" => DiagramMode::Block,
+        // limu 0.2.1 的 detect 规则：C4 关键字大小写敏感，其余 beta 图型按
+        // `*-beta` 前缀识别；这里在已小写的首词上匹配同样的形式。
+        "kanban" => DiagramMode::Kanban,
+        "c4context" | "c4container" | "c4component" | "c4dynamic" | "c4deployment" => {
+            DiagramMode::C4
+        }
+        "agentflow-beta" => DiagramMode::AgentFlow,
+        "cynefin-beta" | "cynefin-beta:" => DiagramMode::Cynefin,
+        "eventmodeling" => DiagramMode::EventModeling,
+        "info" => DiagramMode::Info,
+        "ishikawa" | "ishikawa-beta" => DiagramMode::Ishikawa,
+        "railroad-beta" | "railroad-ebnf-beta" | "railroad-abnf-beta" | "railroad-peg-beta" => {
+            DiagramMode::Railroad
+        }
+        "swimlane-beta" => DiagramMode::Swimlane,
+        "treemap" => DiagramMode::Treemap,
+        "usecase-beta" => DiagramMode::UseCase,
+        "venn-beta" => DiagramMode::Venn,
+        "wardley-beta" => DiagramMode::Wardley,
         _ => DiagramMode::SourceOnly,
     }
 }

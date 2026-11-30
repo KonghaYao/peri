@@ -1,8 +1,8 @@
 //! limu 后端：`limu` 解析与布局，`limu-ascii` 把场景画成字符图。
 //!
 //! 与 [`super::frame`] 的 mermaid-text 路径并列的**第二后端**，只负责单张整图的
-//! 排版；流式识别、几何缓存与消息区调度仍由既有模块持有。默认策略仍是
-//! mermaid-text，本后端只在 `EnginePolicy` 选中 limu（环境变量或显式注入）时使用，
+//! 排版；流式识别、几何缓存与消息区调度仍由既有模块持有。limu-ascii 能画的
+//! 25 类是默认后端，8 类被拒绝的图型仍走 mermaid-text；按图型环境变量可回退，
 //! 分派见 [`super::engine`]。
 //!
 //! `limu` 的 `layout::Options::max_width` 以布局单位（像素）计，终端列宽先按
@@ -65,14 +65,39 @@ impl Default for LimuBudget {
 
 /// `limu-ascii` 后端当前能绘制的图型。
 ///
-/// 与 `Cargo.toml` 的 feature 保持一致：只编译 `flowchart`、`sequence`、
-/// `block` 三类解析器。其余图型必须继续走 mermaid-text/概览，不能按覆盖值
-/// 误派到 limu（否则会在 parse 阶段报 `unsupported-diagram`）。
+/// 与 `Cargo.toml` 的 feature 保持一致：编译 limu-ascii 能画的 25 类解析器。
+/// 其余图型必须继续走 mermaid-text（pie/gantt/xychart/gitGraph/sankey/packet
+/// 及 limu-ascii 拒绝的 radar/treeView），不能按覆盖值误派到 limu（否则会在
+/// parse 阶段报 `unsupported-diagram`）。
 #[must_use]
 pub fn supported(mode: DiagramMode) -> bool {
     matches!(
         mode,
-        DiagramMode::Flowchart | DiagramMode::Sequence | DiagramMode::Block
+        DiagramMode::Flowchart
+            | DiagramMode::Sequence
+            | DiagramMode::Block
+            | DiagramMode::State
+            | DiagramMode::Class
+            | DiagramMode::Er
+            | DiagramMode::Mindmap
+            | DiagramMode::Architecture
+            | DiagramMode::Journey
+            | DiagramMode::Timeline
+            | DiagramMode::Quadrant
+            | DiagramMode::Requirement
+            | DiagramMode::Kanban
+            | DiagramMode::C4
+            | DiagramMode::AgentFlow
+            | DiagramMode::Cynefin
+            | DiagramMode::EventModeling
+            | DiagramMode::Info
+            | DiagramMode::Ishikawa
+            | DiagramMode::Railroad
+            | DiagramMode::Swimlane
+            | DiagramMode::Treemap
+            | DiagramMode::UseCase
+            | DiagramMode::Venn
+            | DiagramMode::Wardley
     )
 }
 
@@ -132,9 +157,9 @@ pub enum LimuRenderError {
     },
     /// 图型能排版，但 limu-ascii 不画它：字符输出会误导。
     ///
-    /// 本后端只编译 `flowchart`、`sequence`、`block` 三类图型，其余类型在 limu
-    /// 解析阶段就以 `unsupported-diagram` 拒绝，同样归到这里；文本没有识别出图型
-    /// （`diagram` 为空）仍算 [`Self::Source`]。
+    /// limu-ascii 拒绝 pie/gantt/xychart/gitGraph/sankey/packet/radar/treeView；
+    /// 这里编译的 25 类之外的类型在 limu 解析阶段就以 `unsupported-diagram`
+    /// 拒绝，同样归到这里；文本没有识别出图型（`diagram` 为空）仍算 [`Self::Source`]。
     Unsupported {
         /// 图型名：limu-ascii 的场景名，或 limu 识别出的 Mermaid 类型名。
         diagram: String,

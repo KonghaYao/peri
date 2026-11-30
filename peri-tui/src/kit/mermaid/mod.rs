@@ -82,21 +82,23 @@ pub(crate) fn message_revision_for_vm(
     )
 }
 
-/// 测试专用：把后台状态机切到「首批三类走 limu」的显式策略。
+/// 测试专用：把后台状态机切到生产默认（limu-ascii 能画的图型走 limu）。
 ///
-/// 默认策略已回退 mermaid-text；需要 limu 帧的用例（block 网格、limu 横滚语义）
-/// 必须显式选择，避免依赖宿主环境变量。
+/// 与 [`store::reset_for_test`] 的默认一致；保留显式入口，让需要 limu 帧的用例
+/// 不依赖「reset 恰好等于 limu」这一事实。
 #[cfg(test)]
 pub(crate) fn select_limu_policy_for_test() {
-    use peri_tui_components::mermaid::engine::{EnginePolicy, RenderEngine};
-    use peri_tui_components::mermaid::stream::DiagramMode;
+    use peri_tui_components::mermaid::engine::EnginePolicy;
 
-    store::set_policy_for_test(
-        EnginePolicy::defaults()
-            .with_override(DiagramMode::Flowchart, RenderEngine::Limu)
-            .with_override(DiagramMode::Sequence, RenderEngine::Limu)
-            .with_override(DiagramMode::Block, RenderEngine::Limu),
-    );
+    store::set_policy_for_test(EnginePolicy::defaults());
+}
+
+/// 测试专用：显式选择全 mermaid-text（旧路径对照 / 基线断言）。
+#[cfg(test)]
+pub(crate) fn select_mermaid_text_policy_for_test() {
+    use peri_tui_components::mermaid::engine::EnginePolicy;
+
+    store::set_policy_for_test(EnginePolicy::mermaid_text_only());
 }
 
 /// 可见围栏调度：只对与视口相交的围栏发起排版。

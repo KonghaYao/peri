@@ -65,17 +65,14 @@ fn key(name: &str) -> MermaidFenceKey {
     }
 }
 
-/// 默认策略：所有图型走 mermaid-text。
+/// mermaid-text 基线：显式全 mermaid-text，旧路径对照。
 fn text_policy() -> EnginePolicy {
-    EnginePolicy::defaults()
+    EnginePolicy::mermaid_text_only()
 }
 
-/// 首批三类显式选择 limu；其余图型仍是 mermaid-text。
+/// 生产默认：limu-ascii 能画的图型走 limu，其余 mermaid-text。
 fn limu_policy() -> EnginePolicy {
     EnginePolicy::defaults()
-        .with_override(DiagramMode::Flowchart, RenderEngine::Limu)
-        .with_override(DiagramMode::Sequence, RenderEngine::Limu)
-        .with_override(DiagramMode::Block, RenderEngine::Limu)
 }
 
 fn text_engine() -> PreviewEngine {

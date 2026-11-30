@@ -241,9 +241,9 @@ pub(crate) fn set_policy_for_test(policy: EnginePolicy) {
 
 /// 测试专用：清空全局状态，避免用例之间共享图实例与版本。
 ///
-/// 复位到**默认策略**（全 mermaid-text）而不是进程策略：用例不应随宿主的
-/// `PERI_MERMAID_ENGINE*` 漂移；需要 limu 时显式调用
-/// [`crate::kit::mermaid::select_limu_policy_for_test`]。
+/// 复位到**生产默认策略**（limu-ascii 能画的图型走 limu），让用例覆盖新默认
+/// 路径；需要旧 mermaid-text 路径时显式调用
+/// [`crate::kit::mermaid::select_mermaid_text_policy_for_test`]。
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     let hub = hub();

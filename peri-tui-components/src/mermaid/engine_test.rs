@@ -18,47 +18,84 @@ fn frame_text(output: &crate::mermaid::frame::RenderOutput) -> String {
     output.lines().join("\n")
 }
 
-/// 首批三类显式选择 limu 的策略；默认表保持 mermaid-text。
+/// 生产默认策略：limu-ascii 能画的 25 类走 limu。
 fn limu_policy() -> EnginePolicy {
     EnginePolicy::defaults()
-        .with_override(DiagramMode::Flowchart, RenderEngine::Limu)
-        .with_override(DiagramMode::Sequence, RenderEngine::Limu)
-        .with_override(DiagramMode::Block, RenderEngine::Limu)
 }
 
 fn text_policy() -> EnginePolicy {
-    EnginePolicy::defaults()
+    EnginePolicy::mermaid_text_only()
 }
 
+const LIMU_MODES: [DiagramMode; 25] = [
+    DiagramMode::Flowchart,
+    DiagramMode::Sequence,
+    DiagramMode::State,
+    DiagramMode::Class,
+    DiagramMode::Er,
+    DiagramMode::Mindmap,
+    DiagramMode::Architecture,
+    DiagramMode::Journey,
+    DiagramMode::Timeline,
+    DiagramMode::Quadrant,
+    DiagramMode::Requirement,
+    DiagramMode::Block,
+    DiagramMode::Kanban,
+    DiagramMode::C4,
+    DiagramMode::AgentFlow,
+    DiagramMode::Cynefin,
+    DiagramMode::EventModeling,
+    DiagramMode::Info,
+    DiagramMode::Ishikawa,
+    DiagramMode::Railroad,
+    DiagramMode::Swimlane,
+    DiagramMode::Treemap,
+    DiagramMode::UseCase,
+    DiagramMode::Venn,
+    DiagramMode::Wardley,
+];
+
 #[test]
-fn defaults_route_every_diagram_to_mermaid_text() {
+fn the_default_table_follows_the_limu_ascii_capability_table() {
     let policy = EnginePolicy::defaults();
+    for mode in LIMU_MODES {
+        assert_eq!(
+            policy.engine_for(mode),
+            RenderEngine::Limu,
+            "{mode:?} 属于 limu-ascii 可画图型，默认必须走 limu"
+        );
+    }
     for mode in [
         DiagramMode::Unknown,
-        DiagramMode::Flowchart,
-        DiagramMode::Sequence,
-        DiagramMode::State,
-        DiagramMode::Class,
-        DiagramMode::Er,
         DiagramMode::Pie,
-        DiagramMode::Journey,
         DiagramMode::Gantt,
-        DiagramMode::Timeline,
-        DiagramMode::GitGraph,
-        DiagramMode::Mindmap,
-        DiagramMode::Quadrant,
-        DiagramMode::Requirement,
-        DiagramMode::Sankey,
         DiagramMode::XyChart,
-        DiagramMode::Architecture,
+        DiagramMode::GitGraph,
+        DiagramMode::Sankey,
         DiagramMode::Packet,
-        DiagramMode::Block,
         DiagramMode::SourceOnly,
     ] {
         assert_eq!(
             policy.engine_for(mode),
             RenderEngine::MermaidText,
-            "{mode:?} 必须默认走 mermaid-text"
+            "{mode:?} 不被 limu-ascii 绘制，默认必须保持 mermaid-text/源码"
+        );
+    }
+    assert_eq!(
+        DiagramMode::ALL.len(),
+        DiagramMode::COUNT,
+        "默认表覆盖全部变体"
+    );
+}
+
+#[test]
+fn mermaid_text_only_routes_every_diagram_to_mermaid_text() {
+    let policy = EnginePolicy::mermaid_text_only();
+    for mode in DiagramMode::ALL {
+        assert_eq!(
+            policy.engine_for(mode),
+            RenderEngine::MermaidText,
+            "{mode:?} 在显式基线里必须走 mermaid-text"
         );
     }
 }
@@ -67,17 +104,17 @@ fn defaults_route_every_diagram_to_mermaid_text() {
 fn block_is_only_detected_when_limu_is_selected() {
     let source = "block-beta\n  A B\n";
     assert_eq!(
-        text_policy().detect_mode(source, true),
-        DiagramMode::SourceOnly,
-        "默认策略下 block 与 main 一致：按未知图型只展示源码"
+        EnginePolicy::defaults().detect_mode(source, true),
+        DiagramMode::Block,
+        "默认走 limu：block 闭合后绘制"
     );
     assert_eq!(
-        limu_policy().detect_mode(source, true),
-        DiagramMode::Block,
-        "选中 limu 后 block 才能闭合后绘制"
+        text_policy().detect_mode(source, true),
+        DiagramMode::SourceOnly,
+        "回退 mermaid-text 后 block 与 main 一致：按未知图型只展示源码"
     );
     // 其他图型不受 block 降级影响。
-    for policy in [text_policy(), limu_policy()] {
+    for policy in [text_policy(), EnginePolicy::defaults()] {
         assert_eq!(
             policy.detect_mode("flowchart LR\nA-->B\n", true),
             DiagramMode::Flowchart
@@ -90,49 +127,46 @@ fn block_is_only_detected_when_limu_is_selected() {
 }
 
 #[test]
-fn global_and_per_type_overrides_select_limu_explicitly() {
+fn global_and_per_type_overrides_can_roll_back_to_mermaid_text() {
     let rollback = EnginePolicy::defaults().with_global_override(RenderEngine::MermaidText);
-    for mode in [
-        DiagramMode::Flowchart,
-        DiagramMode::Sequence,
-        DiagramMode::Block,
-    ] {
+    for mode in LIMU_MODES {
         assert_eq!(
             rollback.engine_for(mode),
             RenderEngine::MermaidText,
-            "全局 mermaid-text 与默认表一致"
+            "全局 mermaid-text 必须回退 {mode:?}"
         );
     }
 
-    let all_limu = EnginePolicy::defaults().with_global_override(RenderEngine::Limu);
+    let all_limu = EnginePolicy::mermaid_text_only().with_global_override(RenderEngine::Limu);
     assert_eq!(
         all_limu.engine_for(DiagramMode::Flowchart),
         RenderEngine::Limu
     );
     assert_eq!(
-        all_limu.engine_for(DiagramMode::State),
+        all_limu.engine_for(DiagramMode::Gantt),
         RenderEngine::MermaidText,
-        "limu 未编译的图型不能被全局覆盖误派"
+        "limu 不支持的图型不能被全局覆盖误派"
     );
     assert_eq!(
         all_limu.engine_for(DiagramMode::SourceOnly),
         RenderEngine::MermaidText
     );
 
-    let per_type = all_limu.with_override(DiagramMode::Flowchart, RenderEngine::MermaidText);
+    let per_type =
+        EnginePolicy::defaults().with_override(DiagramMode::Flowchart, RenderEngine::MermaidText);
     assert_eq!(
         per_type.engine_for(DiagramMode::Flowchart),
         RenderEngine::MermaidText,
-        "按图型覆盖优先于全局覆盖"
+        "按图型覆盖优先于全局/默认"
     );
     assert_eq!(
         per_type.engine_for(DiagramMode::Sequence),
         RenderEngine::Limu
     );
     assert_eq!(
-        per_type
-            .with_override(DiagramMode::Class, RenderEngine::Limu)
-            .engine_for(DiagramMode::Class),
+        EnginePolicy::defaults()
+            .with_override(DiagramMode::Pie, RenderEngine::Limu)
+            .engine_for(DiagramMode::Pie),
         RenderEngine::MermaidText,
         "不支持的图型即使显式覆盖也不派给 limu"
     );
@@ -162,11 +196,16 @@ fn env_switches_are_parsed_with_per_type_priority() {
         RenderEngine::MermaidText,
         "按图型的 BLOCK 变量覆盖全局/默认"
     );
+    assert_eq!(
+        policy.engine_for(DiagramMode::Kanban),
+        RenderEngine::MermaidText,
+        "未覆盖的图型跟随全局回退"
+    );
 
     let invalid = EnginePolicy::from_lookup(|key| (key == ENGINE_ENV).then(|| "bogus".to_string()));
     assert_eq!(
         invalid.engine_for(DiagramMode::Flowchart),
-        RenderEngine::MermaidText,
+        RenderEngine::Limu,
         "非法值保持默认表"
     );
 
@@ -176,12 +215,9 @@ fn env_switches_are_parsed_with_per_type_priority() {
         FLOWCHART_ENGINE_ENV => Some("  ".to_string()),
         _ => None,
     });
-    assert_eq!(
-        empty.engine_for(DiagramMode::Flowchart),
-        RenderEngine::MermaidText
-    );
+    assert_eq!(empty.engine_for(DiagramMode::Flowchart), RenderEngine::Limu);
 
-    // 全局 limu 只影响支持图型；未编译图型仍夹回 mermaid-text。
+    // 全局 limu 只影响支持图型；不支持图型仍夹回 mermaid-text。
     let all_limu = EnginePolicy::from_lookup(|key| (key == ENGINE_ENV).then(|| "limu".to_string()));
     assert_eq!(
         all_limu.engine_for(DiagramMode::Flowchart),
@@ -373,13 +409,7 @@ fn frontmatter_dense_flowchart_uses_the_overview_gate() {
 fn engine_for_agrees_with_the_process_policy_snapshot() {
     // 不假设宿主环境变量：进程级入口必须与它自己的策略快照逐项一致。
     let policy = super::policy();
-    for mode in [
-        DiagramMode::Flowchart,
-        DiagramMode::Sequence,
-        DiagramMode::Block,
-        DiagramMode::State,
-        DiagramMode::Pie,
-    ] {
+    for mode in DiagramMode::ALL {
         assert_eq!(engine_for(mode), policy.engine_for(mode), "{mode:?}");
     }
 }
