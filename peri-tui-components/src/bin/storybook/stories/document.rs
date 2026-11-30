@@ -14,18 +14,27 @@ use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, ScrollbarState, StatefulWidget, Widget};
 use ratatui_kit::{ComponentTheme, components::TableTheme};
 
-use super::{MUTED, WHEEL_COLS, WHEEL_ROWS, mermaid, muted_style, rect_contains};
+use super::{MUTED, WHEEL_COLS, WHEEL_ROWS, mermaid, mermaid_compare, muted_style, rect_contains};
 
 #[derive(Clone, Copy)]
 pub(crate) enum DocumentContent<'a> {
     Markdown(&'a str),
-    Mermaid { source: &'a str, terminal: bool },
+    Mermaid {
+        source: &'a str,
+        terminal: bool,
+    },
+    /// 整份 Mermaid 源码交给 limu 第二后端排版，不走 mermaid-text。
+    MermaidLimu {
+        source: &'a str,
+    },
 }
 
 impl<'a> DocumentContent<'a> {
     pub(super) fn text(self) -> &'a str {
         match self {
-            Self::Markdown(source) | Self::Mermaid { source, .. } => source,
+            Self::Markdown(source)
+            | Self::Mermaid { source, .. }
+            | Self::MermaidLimu { source } => source,
         }
     }
 
@@ -35,6 +44,9 @@ impl<'a> DocumentContent<'a> {
             Self::Mermaid { source, terminal } => Self::Mermaid {
                 source: &source[..cursor],
                 terminal: terminal && cursor == source.len(),
+            },
+            Self::MermaidLimu { source } => Self::MermaidLimu {
+                source: &source[..cursor],
             },
         }
     }
@@ -87,6 +99,9 @@ impl DocumentLayout {
             DocumentContent::Markdown(source) => layout_lines(source, width),
             DocumentContent::Mermaid { source, terminal } => {
                 (mermaid::lines(source, terminal, width), Vec::new())
+            }
+            DocumentContent::MermaidLimu { source } => {
+                (mermaid_compare::lines(source, width), Vec::new())
             }
         };
         let mut content_width = width.max(1);

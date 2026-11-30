@@ -2898,6 +2898,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "limu"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d772f75c00ace019ab37de5b2957fede57f4108050d64e27551246bcdb8ef06e"
+dependencies = [
+ "limu-scene",
+]
+
+[[package]]
+name = "limu-ascii"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19d0b83d6cb0df7654108c0f0551011e2b28a26235582d896214a4e7a853e50d"
+dependencies = [
+ "limu-scene",
+ "unicode-width 0.2.2",
+]
+
+[[package]]
+name = "limu-scene"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0ef98422626b58004c49b1175cf428a2a99842a56f7687a8b15e51c55b7456c"
+
+[[package]]
 name = "line-clipping"
 version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4221,6 +4246,8 @@ dependencies = [
 name = "peri-tui-components"
 version = "0.2.0"
 dependencies = [
+ "limu",
+ "limu-ascii",
  "mermaid-text",
  "parking_lot",
  "peri-genui",

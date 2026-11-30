@@ -1,0 +1,141 @@
+//! limu 后端：`limu` 解析与布局，`limu-ascii` 把场景画成字符图。
+//!
+//! 与 [`super::frame`] 的 mermaid-text 路径并列的**第二后端**，只负责单张整图的
+//! 排版；流式识别、几何缓存与消息区调度仍由既有模块持有，默认渲染路径不经过这里。
+//!
+//! `limu` 的 `layout::Options::max_width` 以布局单位（像素）计，终端列宽先按
+//! [`limu_ascii::Cells`] 的单元格宽度换算；`limu-ascii` 要求布局与绘制用同一组
+//! `Cells`，否则行高与列宽对不上。
+//!
+//! 方向断点（`direction_breakpoint`）设为无穷，等于允许 limu 在横向图放不下时改用
+//! 纵向重排——它只在纵向确实更窄时才换，这也是 `limu-ascii` 给终端的示例配置。
+//! 代价是同一张 `flowchart LR` 在 80 列下可能变成纵向图，与 mermaid-text 保持原
+//! 方向的输出不同；需要保持原方向时由调用方改用 `keep_direction`，并承担横向溢出。
+
+use limu::layout::Options;
+use limu_ascii::{Cells, Options as AsciiOptions};
+
+/// limu 后端渲染失败。
+///
+/// 三种失败分别对应不同的恢复动作：源码或布局有错时展示短原因；图型不支持字符
+/// 绘制时保留 mermaid-text 或概览路径；输出为空时继续当作无帧处理。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LimuRenderError {
+    /// 解析或布局失败，保留 limu 的错误码、消息与位置（无位置时行列都是 0）。
+    Source {
+        /// limu 的错误码，如 `syntax`、`unsupported-diagram`。
+        code: &'static str,
+        /// limu 给出的错误说明。
+        message: String,
+        /// 出错的行，从 1 开始；0 表示没有位置。
+        line: usize,
+        /// 出错的列，从 1 开始，按 UTF-16 码元计；0 表示没有位置。
+        column: usize,
+    },
+    /// 图型能排版，但 limu-ascii 不画它：字符输出会误导。
+    ///
+    /// 本后端只编译 `flowchart`、`sequence`、`block` 三类图型，其余类型在 limu
+    /// 解析阶段就以 `unsupported-diagram` 拒绝，同样归到这里；文本没有识别出图型
+    /// （`diagram` 为空）仍算 [`Self::Source`]。
+    Unsupported {
+        /// 图型名：limu-ascii 的场景名，或 limu 识别出的 Mermaid 类型名。
+        diagram: String,
+    },
+    /// 布局成功但没有任何可画的字符。
+    Empty,
+}
+
+impl LimuRenderError {
+    fn from_limu(error: limu::Error) -> Self {
+        if error.code == limu::ErrorCode::UnsupportedDiagram
+            && let Some(diagram) = error.mermaid_type
+        {
+            return Self::Unsupported {
+                diagram: diagram.to_owned(),
+            };
+        }
+        Self::Source {
+            code: error.code.as_str(),
+            message: error.message,
+            line: error.line,
+            column: error.column,
+        }
+    }
+}
+
+impl From<limu_ascii::Unsupported> for LimuRenderError {
+    fn from(unsupported: limu_ascii::Unsupported) -> Self {
+        Self::Unsupported {
+            diagram: unsupported.diagram,
+        }
+    }
+}
+
+impl std::fmt::Display for LimuRenderError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Source {
+                code,
+                message,
+                line,
+                column,
+            } => {
+                if *line == 0 {
+                    write!(formatter, "limu {code}: {message}")
+                } else {
+                    write!(
+                        formatter,
+                        "limu {code}（第 {line} 行第 {column} 列）：{message}"
+                    )
+                }
+            }
+            Self::Unsupported { diagram } => {
+                write!(formatter, "limu-ascii 不支持 {diagram} 图")
+            }
+            Self::Empty => formatter.write_str("limu 排版结果为空"),
+        }
+    }
+}
+
+impl std::error::Error for LimuRenderError {}
+
+/// 把整份 Mermaid 源码按 `width` 列排版成字符图，行尾不留空格。
+///
+/// `width` 为 0 时不设宽度上限，与 [`super::frame::render_source`] 对 0 的处理一致；
+/// 图比 `width` 更宽时 limu 不会截断，调用方按横向滚动处理。返回值保留
+/// limu-ascii 的结尾换行。
+pub fn render_limu(source: &str, width: u16) -> Result<String, LimuRenderError> {
+    let cells = Cells::default();
+    let options = Options {
+        measurer: &cells,
+        font_size: cells.font_size(),
+        snap: Some(cells.grid()),
+        max_width: if width == 0 {
+            f64::INFINITY
+        } else {
+            f64::from(width) * cells.width
+        },
+        // 允许 limu 在横向排不下时改用纵向重排：断点无穷表示任何宽度下都允许，
+        // 但只有纵向确实更窄时才真的换向；宽度本身仍是软约束，不截断。
+        direction_breakpoint: f64::INFINITY,
+        ..Options::default()
+    };
+    let diagram =
+        limu::parse(source, &limu::ParseOptions::default()).map_err(LimuRenderError::from_limu)?;
+    let scene = diagram
+        .layout(&options)
+        .map_err(LimuRenderError::from_limu)?;
+    // 绘制选项保持 limu-ascii 默认（Unicode 框线、compact）。实测 block 的嵌套
+    // 分组在 compact=false 下仍以共享边框呈现，只是整体从 52×11 放大到 109×18，
+    // 可读性没有提升，所以不为 block 特判。
+    let rendered =
+        limu_ascii::render(&scene, &AsciiOptions::default()).map_err(LimuRenderError::from)?;
+    if rendered.trim().is_empty() {
+        return Err(LimuRenderError::Empty);
+    }
+    Ok(rendered)
+}
+
+#[cfg(test)]
+#[path = "limu_backend_test.rs"]
+mod tests;

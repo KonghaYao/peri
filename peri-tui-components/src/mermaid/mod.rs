@@ -7,6 +7,7 @@
 pub mod fence;
 pub mod frame;
 pub mod layout;
+pub mod limu_backend;
 pub mod overview;
 pub mod preview;
 pub mod stream;
