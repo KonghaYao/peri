@@ -36,8 +36,9 @@ pub(super) const TASK_NOTIFY_LISTEN_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const TASK_NOTIFY_CAPACITY: usize = 32;
 
 /// Consecutive transport-level failures before this task stops trying to
-/// reopen its notification stream. A successful `tasks/get` resets the count,
-/// so a reconnected peer can rebuild the subscription.
+/// reopen its notification stream. A notification received on a live stream
+/// resets the count, so a single transport drop still reopens the stream after
+/// the next `tasks/get` swaps in the reconnected peer.
 pub(super) const TASK_NOTIFY_REOPEN_LIMIT: u32 = 3;
 
 /// Outcome of opening the per-task notification stream.

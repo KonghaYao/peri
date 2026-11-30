@@ -735,3 +735,4 @@ async fn monitor_instance_alias_terminal_settlement_wakes_the_owner_once() {
     assert_eq!(status, "completed");
 }
 include!("subscription_tasks_test/terminal_monitor.rs");
+include!("subscription_tasks_test/task_flow.rs");
