@@ -322,7 +322,7 @@ sequenceDiagram
     participant C as MCP Client（peri-agent）
     participant S as MCP Server
 
-    C->>S: subscriptions/listen (id=1)<br/>notifications 过滤器：{toolsListChanged:true, resourcesListChanged:true, resourceSubscriptions:[uri]}
+    C->>S: subscriptions/listen (id=1)<br/>notifications 过滤器：{toolsListChanged:true, resourcesListChanged:true, resourceSubscriptions:[uri]}<br/>taskIds:[taskId]
     Note over S: 回显同意支持的子集<br/>不支持的类别省略
     S-->>C: notifications/subscriptions/acknowledged<br/>_meta["io.modelcontextprotocol/subscriptionId"] = 1
     Note over C,S: 该订阅的确认必须先于其后续通知；其他订阅可交错
@@ -330,6 +330,7 @@ sequenceDiagram
     S-->>C: notifications/tools/list_changed<br/>_meta["io.modelcontextprotocol/subscriptionId"] = 1
     S-->>C: notifications/resources/updated<br/>_meta["io.modelcontextprotocol/subscriptionId"] = 1, uri
     S-->>C: notifications/resources/list_changed<br/>_meta["io.modelcontextprotocol/subscriptionId"] = 1
+    S-->>C: notifications/tasks<br/>_meta["io.modelcontextprotocol/subscriptionId"] = 1, taskId
 
     alt client 取消
         C->>S: notifications/cancelled（stdio）或关闭流（HTTP）
@@ -356,6 +357,8 @@ stateDiagram-v2
 2. **先确认、后推送**：`acknowledged` 必须先于该订阅的其他通知，不限制其他订阅消息的顺序。
 3. **订阅 ID 多路复用**：订阅消息的 `_meta["io.modelcontextprotocol/subscriptionId"]` 等于对应 `subscriptions/listen` 请求的 JSON-RPC id；stdio 单通道据此关联。要在断线后继续接收通知，应新建订阅，不能依赖旧流重放。
 
+**Tasks 任务通知**（SEP-2663，`capabilities.extensions["io.modelcontextprotocol/tasks"]`）：过滤器增加 `taskIds` 后，server 推送 `notifications/tasks`，载荷是完整 `DetailedTask`（含 `status` 与 `lastUpdatedAt`）。server 在 ack 前逐个校验被订阅的 task id，因此 Peri 为每个任务单独建立一条流，避免共享流中一个过期 id 使整条 listen 失败。该通知只是加速信号：`tasks/get` 始终是权威状态来源，客户端对非终态通知立即补一次读取；终态通知可直接使用其快照。`input_required` 的答复走 `tasks/update`（`inputResponses`），与 MRTR 的 `tools/call` 多轮输入共用宿主交互面。
+
 ### 5.2 2025-11-25：`resources/subscribe` 单点订阅
 
 旧版没有统一订阅通道，通知分两路：
@@ -380,6 +383,7 @@ flowchart LR
 | 关联性 | 通知不带订阅标识 | 订阅流的通知 `_meta` 带 `io.modelcontextprotocol/subscriptionId`（= listen 请求 id），stdio 上据此多路复用 |
 | 确认机制 | 无 | `notifications/subscriptions/acknowledged` 先确认（回显同意子集）后推送 |
 | 资源通知 | `notifications/resources/updated`（`params.uri`） | 同名同构，追加 `io.modelcontextprotocol/subscriptionId` |
+| 任务通知 | 无（客户端仅 `tasks/get` 轮询） | `taskIds` 订阅后发送 `notifications/tasks`（完整 `DetailedTask`，`tasks/get` 仍为权威来源） |
 | list_changed | 直接发送 | 仅发往订阅了对应类型的流 |
 | 取消 | `resources/unsubscribe` | `notifications/cancelled`（stdio）/ 关流（HTTP） |
 | 重连 | 订阅随连接丢失，需重建 | 同左，且 client **必须**重发 `subscriptions/listen`（server 无跨连接订阅状态） |
@@ -392,6 +396,7 @@ flowchart LR
 | `notifications/resources/list_changed` | `resources.listChanged` | 直接发送 | 订阅 `resourcesListChanged` 后发送 | 资源列表变化 |
 | `notifications/prompts/list_changed` | `prompts.listChanged` | 直接发送 | 订阅 `promptsListChanged` 后发送 | prompt 列表变化 |
 | `notifications/resources/updated` | `resources.subscribe` | `resources/subscribe` 后发送 | `resourceSubscriptions` 订阅后发送 | 订阅的某 URI 内容变化 |
+| `notifications/tasks` | `tasks` 扩展 | 无 | `taskIds` 订阅后发送，`_meta` 带 subscriptionId 与 taskId | 任务状态变化；载荷为完整 `DetailedTask`，`tasks/get` 仍为权威来源 |
 | `notifications/subscriptions/acknowledged` | — | 无 | 新增（订阅确认） | 先于该订阅的其他通知，不约束其他订阅 |
 | `notifications/progress` | — | 有 | 保留（request-scoped，走请求自身响应流） | 请求进度 |
 | `notifications/message` | `logging` | 有 | **废弃**（SEP-2577） | 日志；2026-07-28 起仅当请求 `_meta` 带 `io.modelcontextprotocol/logLevel` 才可发 |
@@ -407,7 +412,8 @@ canonical `Info` 提醒，受众仅 `Tui` / `Diagnostics`（不进模型上下�
 `(server, method)` 合并，单条 payload 截断 2 KiB，缓冲上限 32 条。ACP 会话级连接的通知
 不进入部署级提醒缓冲，仅记 `tracing::debug!`（生产路径 `serve_client_auto` 不装配 tap）；
 `acp_owners` 作为防御层跳过。
-`subscriptions/listen` 流不承载自定义 / 日志通知（rmcp `SubscriptionSink` 拒绝）。
+`subscriptions/listen` 流不承载自定义 / 日志通知（rmcp `SubscriptionSink` 拒绝）；
+任务状态通知在任务观察循环内消费（`taskIds` 流只唤醒该任务），资源订阅流不承载。
 `notifications/message` 仅在请求 `_meta` 携带 `io.modelcontextprotocol/logLevel` 时处理，
 否则 debug 后忽略；Peri 不主动声明该键，且当前门控按 server 粘性保存（不随请求结束
 清除、重连不清理），因此生产路径实际恒被忽略。

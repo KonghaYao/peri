@@ -30,9 +30,13 @@
 
 Workspace MCP 默认是通用 MCP 服务：不发送任何 `peri/*` 元数据的客户端走 generic 模式，基础文件与终端工具照常可用，后台任务不参与 session 隔离。Peri 宿主只为 builtin workspace 与 `WorkspaceRemote` 注入 `_meta["peri/taskOwner"] = 直接发起会话的 session id`；其他 MCP server 不接收该字段。
 
-owner 是纯身份，不是秘密或 capability：不存在 per-session token、签发/解析表或调用一致性校验，远程部署的信任来自连接级认证（loopback 或部署认证）。服务端每次请求从 `_meta` 读取可选 owner；后台 Bash、`tasks/get|cancel` 与 `subscriptions/listen` 的任务事件在 owner 存在时按 owner 过滤，owner A 不能读取或取消 owner B 的任务。模型不能通过工具参数伪造 owner，宿主在工具桥接层注入。
+owner 是纯身份，不是秘密或 capability：不存在 per-session token、签发/解析表或调用一致性校验，远程部署的信任来自连接级认证（loopback 或部署认证）。服务端每次请求从 `_meta` 读取可选 owner；后台 Bash、`tasks/get|update|cancel` 与 `subscriptions/listen` 的任务事件在 owner 存在时按 owner 过滤，owner A 不能读取、更新或取消 owner B 的任务。模型不能通过工具参数伪造 owner，宿主在工具桥接层注入。
 
-任务事件订阅使用 MCP 2026-07-28 标准 `subscriptions/listen`。不存在 `workspace/taskOpen|taskClose|taskSnapshot|taskChanges` 自定义生命周期，也没有 epoch、close barrier 或连接重建后的 owner 恢复；旧客户端调用这些方法得到标准 method-not-found。`workspace/rewindFiles` 保留非标准能力：客户端计算变更集，服务端校验并应用；Write 只能用 Workspace 在成功调用时记录的 pre-image 反向恢复，缺失或调用后内容已变化时拒绝，owner 可选。
+任务事件订阅使用 MCP 2026-07-28 标准 `subscriptions/listen` 的 `taskIds` 过滤器，每个被观察任务单独一条流：服务端在 ack 前逐个鉴权 id，共享一条流时任一过期 id 会让整条 listen 失败。`notifications/tasks` 只是加速信号，`tasks/get` 始终是状态的权威来源：非终态通知（含 `input_required`）触发一次即时 `tasks/get`；终态通知在非 monitor 任务上携带完整 `DetailedTask`，可直接投递，monitor 终态仍需一次 `tasks/get` 以合取 `_meta` 中的告警计数。`tasks/get` 处于失败退避期间，非终态通知不再抢占退避期限（终态快照仍直接结算）。建流超时或传输失败按可重试的不可用处理，服务端显式拒绝（不支持 `subscriptions/listen` 或未授权该 id）才降级纯轮询；流多次结束同样降级，重连后重建；`resourceSubscriptions` 的资源订阅不受影响，未知 task id 的通知被忽略。
+
+轮询按 `tasks/get` 返回的 `pollIntervalMs` 调度（上下限 250ms–30s，缺省 2s），连续失败按指数退避；非 monitor 任务在同一 owner 连续不可观察满 10 分钟墙钟后才按未结清结算，取代固定尝试次数。monitor 的 transport 关闭或 `tasks/get` 返回 unknown task 是确定性丢失，立即按未结清结算，不等预算。Workspace 与 Monitor 声明 `pollIntervalMs=1000`，因此实际轮询节奏由历史的固定 2s 变为 1s，这是尊重服务端建议值的直接结果。`input_required` 复用既有 elicitation 交互面，通过 `tasks/update` 回填答案，不新增第二套交互通道；任务提问经 `request_task` 携带创建时的 session 与任务身份：创建轮次结束后，仅当该 session 恰有一个在线 endpoint 时投递，零/多 endpoint 或身份不符仍按未投递处理（不伪造答案）。作答不阻塞观察：一个任务同时只有一个进行中的 prompt，观察循环继续轮询并接收通知，终态快照到达时经 broker 的取消路径撤回 prompt 并直接结算，不等待用户作答；sampling/roots 没有可作答方时只告警一次，不伪造答案。
+
+不存在 `workspace/taskOpen|taskClose|taskSnapshot|taskChanges` 自定义生命周期，也没有 epoch、close barrier 或连接重建后的 owner 恢复；旧客户端调用这些方法得到标准 method-not-found。`workspace/rewindFiles` 保留非标准能力：客户端计算变更集，服务端校验并应用；Write 只能用 Workspace 在成功调用时记录的 pre-image 反向恢复，缺失或调用后内容已变化时拒绝，owner 可选。
 
 模型 tool-call ID 用于工具卡及子 Agent 展示归属；当前 invocation/task ID 用于当前调用关联。当前运行可保留可信绑定和去重，但不持久化 task binding、owner declaration、恢复 locator 或 terminal delivery ACK 账本。
 
@@ -78,7 +82,7 @@ MQ pending 标记是后续处理提示，不作为排队请求的准入锁。重
 
 不在 session/load/resume、新输入或进程重启时扫描旧 task owner、重建旧 invocation、接管旧 owner 或仅凭旧任务记录自动续跑 child。进入会话后按持久 `work_state` 新建运行的契约只由 [Session Durability](session-durability.md) 维护；这不恢复旧 TaskManager 或调用身份。缺少旧 callback/任务身份不写 Work quarantine，不阻塞新的普通执行。
 
-历史状态可显示，但不是当前 running。重启后不保证外部后台结果再次送达；外部任务可能继续存在，显式工具查询或人工处理不等于恢复旧 Agent 执行。
+历史状态可显示，但不是当前 running。重启后不保证外部后台结果再次送达；外部任务可能继续存在，显式工具查询或人工处理不等于恢复旧 Agent 执行。通用 MCP 任务的原始 task id 与 `taskIds` 通知订阅不持久化：重启后不重建 `subscriptions/listen`，也不知道旧 id 列表，`tasks/get` 只能由人工提供 id 显式调用。Workspace Shell 是例外：`client/workspace_watch.rs` 按 owner（直接发起会话 id）调用 `shell_task_list` 查询该会话仍存活的 Shell 任务并为它们新开 `tasks/get` 订阅观察，但它不重建旧连接、不补播停机期间的事件，也不恢复旧 Agent 执行。这是已文档化的跨进程缺口，不是待实现的恢复路径。
 
 ## 5. 取消与关闭
 

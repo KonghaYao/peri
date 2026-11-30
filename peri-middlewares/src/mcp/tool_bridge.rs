@@ -11,6 +11,8 @@ use thiserror::Error;
 use super::client::output_store;
 use super::client::{McpClientHandle, McpClientPool};
 
+mod task_start;
+
 /// MCP 工具调用错误
 #[derive(Debug, Error)]
 pub enum ToolCallError {
@@ -421,6 +423,7 @@ impl BaseTool for McpToolBridge {
                     owner,
                     broker: Arc::clone(broker),
                     cancellation: ctx.cancellation.clone(),
+                    task: None,
                 }
             })
         });
@@ -477,125 +480,17 @@ impl BaseTool for McpToolBridge {
                 result
             }
             rmcp::model::CallToolResponse::Task(created) => {
-                let task_created_at = created.task.created_at;
-                let task_id = created.task.task_id;
-                let capability_source = super::client::task_owner_metadata::tool_capability(
-                    self.client.source.as_ref(),
-                    &self.tool_name,
-                );
-                let owner_scoped = capability_source
-                    .is_some_and(|capability| capability.host_injection.task_owner_scoped)
-                    || (capability_source.is_none()
-                        && super::client::task_owner_metadata::source_uses_task_owner(
-                            self.client.source.as_ref(),
-                        ));
-                let is_shell = self.tool_name == "Bash"
-                    && (capability_source.is_some_and(|capability| capability.name == "workspace")
-                        || matches!(
-                            self.client.source.as_ref(),
-                            Some(super::config::ConfigSource::Builtin { instance })
-                                if instance == "workspace"
-                        )
-                        || matches!(
-                            self.client.source.as_ref(),
-                            Some(super::config::ConfigSource::WorkspaceRemote)
-                        ));
-                // 任务面板与终态语义按能力身份（workspace/monitor）而不是出口名。
-                let task_server = capability_source
-                    .map(|capability| capability.legacy_instance.to_string())
-                    .unwrap_or_else(|| self.server_name.clone());
-                let summary = if is_shell {
-                    input
-                        .get("command")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("Bash")
-                } else {
-                    self.tool_name.as_str()
-                };
-                let kind = if is_shell {
-                    peri_acp_types::tasks::BgTaskKind::Shell
-                } else {
-                    peri_acp_types::tasks::BgTaskKind::Mcp
-                };
-                let (manager, registration) = pool.external_task_registration(
+                return task_start::start(task_start::TaskStart {
+                    bridge: self,
+                    pool: &pool,
                     session_id,
-                    Some(session_id),
-                    delivery.clone(),
-                    &task_server,
-                    &task_id,
-                    kind,
-                    summary,
-                    owner_scoped,
-                    &task_created_at,
-                )?;
-                let ticket = match manager.register_external(registration) {
-                    Ok(ticket) => {
-                        execution_guard.confirm_stopped();
-                        ticket
-                    }
-                    Err(reason) => {
-                        return Err(Box::new(ToolCallError::CallFailed {
-                            server: self.server_name.clone(),
-                            tool: self.tool_name.clone(),
-                            reason: format!("{reason}; remote task {task_id} started but local registration failed; do not repeat the invocation"),
-                        }));
-                    }
-                };
-                let public_id = ticket.task_id().to_owned();
-                if let Err(error) = pool.spawn_managed_task_subscription(
-                    task_server,
-                    session_id.to_owned(),
-                    task_id.clone(),
-                    ticket,
-                    owner_scoped,
-                    is_shell,
-                    peer.clone(),
-                ) {
-                    if error != super::task_scope::TaskAdmissionError::DuplicateKey {
-                        return Err(Box::new(ToolCallError::CallFailed {
-                                    server: self.server_name.clone(),
-                                    tool: self.tool_name.clone(),
-                                    reason: format!(
-                                        "background task {public_id} exists, but its monitor was not admitted: {error}; completion delivery is not guaranteed; do not repeat the command"
-                                    ),
-                                }));
-                    }
-                }
-                // Monitor reminders are driven by the task subscription's
-                // `tasks/get` polling: alert hits wake while the task runs, and
-                // the terminal state always wakes the initiator once (with any
-                // unreported hits merged into it). The receipt below must still
-                // not promise resumable delivery.
-                // v5 单出口按能力身份判定；迁移期仍按实例名。
-                let is_monitor = capability_source
-                    .is_some_and(|capability| capability.name == "monitor")
-                    || (capability_source.is_none()
-                        && matches!(
-                            self.client.source.as_ref(),
-                            Some(super::config::ConfigSource::Builtin { instance }) if instance == "monitor"
-                        ));
-                if is_monitor {
-                    // The model sees the receipt, not the raw `CreateTaskResult`.
-                    // Expose both ids: `public_id` is the host task id (host task
-                    // management and the Tasks panel only), while the server task id
-                    // is what `monitor_read`/`monitor_stop`/`monitor_list` and MCP
-                    // `tasks/get` accept.
-                    return Ok(super::tool_execution::monitor_started(public_id, &task_id));
-                }
-                // 回执只承诺可达的投递：有 canonical 路由 = 结果到达时持久记录；
-                // 否则只声称活跃期送达。结果尚未产生，不得提前声称已写入 transcript，
-                // 也不承诺进程重启后恢复后台执行。
-                let delivery_note = if delivery.is_some() {
-                    "Its completion result will be delivered to the initiating session when it \
-                     arrives; the delivered result is recorded at that point."
-                } else {
-                    "Its completion result will be delivered to the initiating session \
-                     while that session is live."
-                };
-                return Ok(super::tool_execution::task_started(
-                    public_id,
-                    delivery_note,
-                ));
+                    input: &input,
+                    delivery,
+                    execution_guard,
+                    peer,
+                    interaction: interaction.as_ref(),
+                    created,
+                });
             }
             _ => {
                 return Err(Box::new(ToolCallError::CallFailed {

@@ -583,3 +583,92 @@ fn promoted_task_starts_retention_sweep_without_spawn() {
         .expect("sweep starts even when the promoted task is the first activity");
     });
 }
+
+/// `input_required` 是唯一会（通过夹具）出现的中间状态：进入与恢复各广播一次
+/// 完整状态，终态后未决/已答 key 一并清理。
+#[tokio::test]
+async fn input_required_broadcasts_and_transitions_back_to_working() {
+    let owner = ShellTasks::new();
+    let mut updates = owner.subscribe();
+    let requests: rmcp::model::InputRequests = [(
+        "confirm".to_owned(),
+        rmcp::model::InputRequest::Elicitation(rmcp::model::ElicitRequest::new(
+            rmcp::model::ElicitRequestParams::FormElicitationParams {
+                meta: None,
+                message: "confirm?".into(),
+                requested_schema: serde_json::from_value(serde_json::json!({
+                    "type": "object",
+                    "properties": { "ok": { "type": "boolean" } }
+                }))
+                .expect("schema"),
+            },
+        )),
+    )]
+    .into_iter()
+    .collect();
+    owner.insert_input_required_for_test("input-broadcast", Some("session-a"), requests);
+
+    let entering = updates.try_recv().expect("input_required is broadcast");
+    assert_eq!(entering.task.task_id, "input-broadcast");
+    assert_eq!(entering.status(), TaskStatus::InputRequired);
+    let rmcp::model::TaskPayload::InputRequired { input_requests } = &entering.payload else {
+        panic!("fixture record must carry inputRequests")
+    };
+    assert!(input_requests.contains_key("confirm"));
+
+    let mut responses = rmcp::model::InputResponses::new();
+    responses.insert("confirm".into(), serde_json::json!({ "action": "accept" }));
+    owner
+        .update_owned("input-broadcast", "session-a", &responses)
+        .expect("owner answers the request");
+
+    let resumed = updates.try_recv().expect("resuming working is broadcast");
+    assert_eq!(resumed.status(), TaskStatus::Working);
+    assert!(
+        matches!(resumed.payload, rmcp::model::TaskPayload::Working),
+        "a resumed task carries no inputRequests"
+    );
+    assert!(
+        owner
+            .get_owned("input-broadcast", "session-a")
+            .expect("task still queryable")
+            .task
+            .task
+            .status_message
+            .as_deref()
+            == Some("Input responses received; task resumed.")
+    );
+
+    let callback = owner.completion_callback_for_scope(Some("session-a".into()), None);
+    callback(
+        &BackgroundTaskResult {
+            task_id: "input-broadcast".into(),
+            agent_name: "shell".into(),
+            prompt_summary: "fixture".into(),
+            success: true,
+            output: "done".into(),
+            tool_calls_count: 0,
+            duration_ms: 1,
+            timed_out: false,
+            child_thread_id: None,
+            subagent_failure: None,
+            shell_output: None,
+        },
+        BgTaskKind::Shell,
+    )
+    .expect("terminal result recorded");
+    assert!(matches!(
+        owner
+            .get("input-broadcast")
+            .expect("terminal record")
+            .task
+            .payload,
+        rmcp::model::TaskPayload::Completed { .. }
+    ));
+    assert_eq!(
+        owner.input_key_counts("input-broadcast"),
+        (0, 0),
+        "terminal records release pending and answered input keys"
+    );
+    assert_eq!(owner.shutdown().await, TaskShutdownReport::Complete);
+}

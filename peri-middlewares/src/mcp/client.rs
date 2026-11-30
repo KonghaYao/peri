@@ -61,6 +61,7 @@ use std::sync::Arc;
 
 pub(crate) use cache::cache_scope_allows_persistence;
 pub(crate) use cache::ConnectionResourceCache;
+pub(crate) use elicitation::ElicitationChannelFailure;
 pub(crate) use elicitation::InteractionRoute;
 pub(crate) use events::setup_events;
 /// 扩展标识只在测试断言里经 `client` 面引用；生产代码从 `events` 模块内取。
@@ -88,6 +89,7 @@ use status::{mcp_error_summary, mcp_status_label};
 #[cfg(test)]
 pub(crate) use subscription::build_subscription_filter;
 pub(crate) use subscription::setup_subscription;
+pub(crate) use subscription::{ManagedTaskSubscription, TaskInteraction};
 pub(crate) use transport::{
     build_authed_transport, build_http_transport, serve_client_auto, serve_client_auto_for_server,
 };

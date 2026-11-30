@@ -1,4 +1,4 @@
-use super::McpClientPool;
+use crate::mcp::client::McpClientPool;
 use peri_acp_types::event::BackgroundTaskResult;
 use peri_acp_types::session::{MessageKind, MessageSource};
 use peri_acp_types::system_reminder::{

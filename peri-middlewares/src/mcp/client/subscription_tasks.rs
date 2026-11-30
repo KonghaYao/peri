@@ -1,21 +1,8 @@
-use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
-
-use peri_acp_types::event::BackgroundTaskResult;
-use peri_acp_types::monitor;
-use peri_acp_types::tasks::{TaskManager, TaskRegistrationTicket};
-use rmcp::model::DetailedTask;
-use rmcp::model::GetTaskParams;
-use rmcp::model::MetaObject;
-use rmcp::model::TaskPayload;
-use rmcp::service::Peer;
-use rmcp::service::RoleClient;
-
-use super::super::monitor_alert;
-use super::super::monitor_alert::MonitorAlertAction;
-use super::super::monitor_alert::MonitorAlertState;
-use super::super::McpClientPool;
+//! External MCP task observation.
+//!
+//! One module per responsibility: task creation hand-off
+//! (`task_subscription`), input requests (`task_input`), notification streams
+//! (`task_notifications`), and the polling cadence (`task_poll`).
 
 #[path = "subscription_task_binding.rs"]
 mod binding;
@@ -28,9 +15,14 @@ mod tests;
 #[path = "monitor_subscription_test.rs"]
 mod monitor_subscription_tests;
 
+#[path = "subscription_tasks/task_input.rs"]
+mod task_input;
+#[path = "subscription_tasks/task_notifications.rs"]
+mod task_notifications;
+#[path = "subscription_tasks/task_poll.rs"]
+mod task_poll;
 #[path = "subscription_tasks/task_subscription.rs"]
 mod task_subscription;
-#[cfg(test)]
-use task_subscription::lost_owner_retry_due;
-#[cfg(test)]
-use task_subscription::LOST_ABANDON_ATTEMPTS;
+
+pub(crate) use task_input::TaskInteraction;
+pub(crate) use task_subscription::ManagedTaskSubscription;

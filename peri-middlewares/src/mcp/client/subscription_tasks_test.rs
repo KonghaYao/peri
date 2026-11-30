@@ -1,5 +1,4 @@
-use super::McpClientPool;
-use super::LOST_ABANDON_ATTEMPTS;
+use crate::mcp::client::McpClientPool;
 use peri_acp_types::event::BackgroundTaskResult;
 use peri_acp_types::event::ShellOutput;
 use peri_acp_types::mcp::McpSubscriptionPort;
@@ -45,27 +44,6 @@ use std::time::Duration;
 use crate::mcp::client::output_store::tests::Wire;
 use crate::mcp::McpTaskOwner;
 use peri_acp_types::tasks::ExternalTaskOwner;
-
-#[test]
-fn unobservable_owner_reaches_retry_limit_and_resets_after_recovery() {
-    let mut attempts = 0;
-    for _ in 1..LOST_ABANDON_ATTEMPTS {
-        assert!(!super::lost_owner_retry_due(&mut attempts));
-    }
-    assert!(super::lost_owner_retry_due(&mut attempts));
-    assert_eq!(attempts, LOST_ABANDON_ATTEMPTS);
-
-    attempts = 0;
-    assert!(!super::lost_owner_retry_due(&mut attempts));
-    assert_eq!(attempts, 1);
-}
-
-#[test]
-fn unobservable_owner_retry_counter_saturates() {
-    let mut attempts = usize::MAX;
-    assert!(super::lost_owner_retry_due(&mut attempts));
-    assert_eq!(attempts, usize::MAX);
-}
 
 #[tokio::test]
 async fn test_unavailable_terminal_settlement_is_retryable() {
@@ -757,3 +735,4 @@ async fn monitor_instance_alias_terminal_settlement_wakes_the_owner_once() {
     assert_eq!(status, "completed");
 }
 include!("subscription_tasks_test/terminal_monitor.rs");
+include!("subscription_tasks_test/task_flow.rs");

@@ -180,6 +180,20 @@ impl WorkspaceMcpServer {
         }
     }
 
+    /// 测试夹具：登记一条 `input_required` 任务，验证 `tasks/update` 的
+    /// wire 语义。生产执行器不产生该状态（见 `shell_tasks/input_requests.rs`）。
+    #[cfg(test)]
+    pub(crate) fn insert_input_required_task_for_test(
+        &self,
+        task_id: &str,
+        owner: Option<&str>,
+        input_requests: rmcp::model::InputRequests,
+    ) {
+        if let Some(tasks) = self.shell_tasks.as_ref() {
+            tasks.insert_input_required_for_test(task_id, owner, input_requests);
+        }
+    }
+
     pub(super) async fn call_owned_bash(
         &self,
         request: &CallToolRequestParams,
@@ -828,8 +842,8 @@ impl ServerHandler for WorkspaceMcpServer {
             .as_ref()
             .ok_or_else(|| McpError::invalid_params("unknown task", None))?;
         match self.task_owner(&context)? {
-            Some(owner) => tasks.update_owned(&request.task_id, &owner),
-            None => tasks.update(&request.task_id),
+            Some(owner) => tasks.update_owned(&request.task_id, &owner, &request.input_responses),
+            None => tasks.update(&request.task_id, &request.input_responses),
         }
     }
 

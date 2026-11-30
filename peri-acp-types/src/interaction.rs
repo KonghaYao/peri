@@ -810,6 +810,46 @@ impl std::fmt::Display for TrustedInteractionOwner {
     }
 }
 
+// ─── TaskInteractionRef ────────────────────────────────────────────────────────
+
+/// 任务作用域交互的任务身份（路由提示，不进入 wire）。
+///
+/// 任务在创建它的 `tools/call` 结束后仍可能通过 `tasks/get` 的
+/// `input_requests` 请求用户输入；此时创建它的模型轮已经结束，普通
+/// [`UserInteractionBroker::request`] 的 `Model` 归属只能命中活动轮，会
+/// fail-closed。携带本类型的 [`UserInteractionBroker::request_task`] 允许
+/// session 路由在**同 session 唯一在线 endpoint** 时投递。
+///
+/// 本类型只承载路由事实，不是新的协议字段：session 与 task id 都来自真实
+/// 任务登记，不从请求参数自述推断。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TaskInteractionRef {
+    session_id: String,
+    task_id: String,
+}
+
+impl TaskInteractionRef {
+    #[must_use]
+    pub fn new(session_id: impl Into<String>, task_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            task_id: task_id.into(),
+        }
+    }
+
+    /// 任务所属 session（任务登记时的真实归属）。
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// 服务端任务 ID（`tools/call` 返回的任务身份）。
+    #[must_use]
+    pub fn task_id(&self) -> &str {
+        &self.task_id
+    }
+}
+
 // ─── UserInteractionBroker ─────────────────────────────────────────────────────
 
 /// 统一人机交互 broker trait
@@ -850,6 +890,22 @@ pub trait UserInteractionBroker: Send + Sync {
         owner: TrustedInteractionOwner,
         ctx: InteractionContext,
     ) -> InteractionResponse;
+
+    /// 发起一次**任务作用域**的人机交互（`tasks/get` 的 `input_requests`）。
+    ///
+    /// 任务可能在创建它的轮次结束后才提问；`task_ref` 携带任务所属 session
+    /// 与任务身份。默认实现等价于 [`Self::request`]，即**不放宽**普通交互的
+    /// 归属规则；只有明确实现任务路由的 broker（session 交互路由）才在轮末
+    /// 按同 session 唯一在线 endpoint 投递，其余情形保持 fail-closed。
+    async fn request_task(
+        &self,
+        owner: TrustedInteractionOwner,
+        ctx: InteractionContext,
+        task_ref: TaskInteractionRef,
+    ) -> InteractionResponse {
+        let _ = task_ref;
+        self.request(owner, ctx).await
+    }
 }
 
 #[cfg(test)]
