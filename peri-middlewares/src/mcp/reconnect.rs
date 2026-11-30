@@ -471,6 +471,8 @@ impl McpClientPool {
                             server_config.source,
                             Some(super::config::ConfigSource::WorkspaceRemote)
                         ) {
+                            // 与 tools/list 失败同序：事件订阅先停，再关闭连接。
+                            self.stop_events(server_name).await;
                             let mut service = rs;
                             let _ = service.close_with_timeout(SHUTDOWN_TIMEOUT).await;
                             self.release_stopped_resources(server_name);
@@ -570,7 +572,9 @@ impl McpClientPool {
             service,
             admit,
         ) {
-            // 提交被拒：关闭新获得的资源，不把旧结果挂回已停止的服务器。
+            // 提交被拒：先停事件订阅（流取消需要连接仍打开），再关闭新获得的资源，
+            // 不把旧结果挂回已停止的服务器。
+            self.stop_events(server_name).await;
             let _ = service.close_with_timeout(SHUTDOWN_TIMEOUT).await;
             self.release_stopped_resources(server_name);
             self.clear_discovery_evidence(server_name);

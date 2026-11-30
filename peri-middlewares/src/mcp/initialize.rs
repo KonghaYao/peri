@@ -763,6 +763,9 @@ impl McpClientPool {
                             {
                                 Ok(startup) => startup,
                                 Err(error) => {
+                                    // 未提交连接收口：事件订阅先停（流取消需要连接仍打开），
+                                    // 再关闭 service；与重连路径的失败分支同序。
+                                    pool.stop_events(name).await;
                                     let mut service = rs;
                                     let _ = service.close_with_timeout(SHUTDOWN_TIMEOUT).await;
                                     fail_tool_discovery(&pool, name, &error.to_string());
@@ -777,6 +780,7 @@ impl McpClientPool {
                             match list_discovered_tools(&pool, name, &peer, server_config).await {
                                 Ok(tools) => tools,
                                 Err(error) => {
+                                    pool.stop_events(name).await;
                                     let mut service = rs;
                                     let _ = service.close_with_timeout(SHUTDOWN_TIMEOUT).await;
                                     fail_tool_discovery(&pool, name, &error.to_string());
@@ -806,6 +810,7 @@ impl McpClientPool {
                                         server_config.source,
                                         Some(ConfigSource::WorkspaceRemote)
                                     ) {
+                                        pool.stop_events(name).await;
                                         let mut service = rs;
                                         let _ = service.close_with_timeout(SHUTDOWN_TIMEOUT).await;
                                         fail_workspace_resource_discovery(
@@ -846,6 +851,7 @@ impl McpClientPool {
                         });
                         let committed = Arc::clone(&handle);
                         if pool.require_cache_connection_current(&startup).is_err() {
+                            pool.stop_events(name).await;
                             let mut service = rs;
                             let _ = service.close_with_timeout(SHUTDOWN_TIMEOUT).await;
                             continue;
@@ -853,6 +859,7 @@ impl McpClientPool {
                         if let Err(mut service) =
                             pool.try_commit_connection(name.clone(), handle, rs)
                         {
+                            pool.stop_events(name).await;
                             let _ = service.close_with_timeout(SHUTDOWN_TIMEOUT).await;
                             // 提交被拒（pool 关闭）：不留任何可被读成成功的证据。
                             pool.clear_discovery_evidence(name);
