@@ -104,9 +104,11 @@ curl -fsSL https://raw.githubusercontent.com/konghayao/peri/main/scripts/install
 If direct GitHub downloads fail, this optional mirror supplies both the download and release API endpoints (中国大陆用户可选)：
 
 ```bash
+# The mirror is third-party; do not forward GitHub credentials to it.
 curl -fsSL https://github-proxy-5ad00a.netlify.app/konghayao/peri/raw/main/scripts/install.sh \
   | GITHUB_PROXY=https://github-proxy-5ad00a.netlify.app \
     GITHUB_API_PROXY=https://github-proxy-5ad00a.netlify.app/api \
+    GITHUB_TOKEN= \
     bash
 ```
 
@@ -119,9 +121,10 @@ irm https://raw.githubusercontent.com/konghayao/peri/main/scripts/install.ps1 | 
 If direct GitHub downloads fail, the same optional mirror applies on Windows (中国大陆用户可选)：
 
 ```powershell
-# Optional mirror when direct GitHub access fails (中国大陆用户可选)
+# The mirror is third-party; do not forward GitHub credentials to it.
 $env:GITHUB_PROXY = "https://github-proxy-5ad00a.netlify.app"
 $env:GITHUB_API_PROXY = "https://github-proxy-5ad00a.netlify.app/api"
+Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
 irm https://github-proxy-5ad00a.netlify.app/konghayao/peri/raw/main/scripts/install.ps1 | iex
 ```
 
