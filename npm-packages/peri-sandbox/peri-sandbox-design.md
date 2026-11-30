@@ -9,7 +9,7 @@
 1. `startSandbox(options)` 在调用者进程内启动一个 SRT/Peri backend，返回一个 `SandboxInstance`。
 2. 每个实例提供 `127.0.0.1` 随机端口的 `/mcp` HTTP MCP 端点；token 每实例独立，默认只在内存。
 3. workspace 默认固定为 `<sandboxesRoot>/<sandboxId>/{workspace,home}`；显式 `workspacePath` 只替换工作目录（host 授权的 0700 真实目录，与 `sandboxesRoot` 不重叠），`home` 仍在 `<sandboxRoot>`。`close()` 后保留，`close({deleteData:true})` 只删除托管目录。
-4. Linux 保留 `systemd-run` transient unit（cgroup 隔离）；macOS 保留 SRT + detached 进程组。
+4. Linux 默认保留 `systemd-run` transient unit（cgroup 隔离）；也可用 `PERI_SANDBOX_PROVIDER=process-group` 在容器内以 detached 进程组运行（无 cgroup 限制）；macOS 保留 SRT + detached 进程组。
 5. 与 Agent 的唯一交界是 `ChatSessionInit.mcpServers`（HTTP descriptor + Bearer）；不改 ACP/Rust。
 
 **非目标**
@@ -26,7 +26,7 @@ Host process (SDK / CLI / 测试)
     └─ SandboxAdapter.start()          ← createPeriSandboxAdapter()
          └─ startSandbox()
               ├─ settings/profile → random token → workspace lock
-              ├─ Provider.start() ──> SRT CLI ──> peri mcp-start peri --capability workspace --stdio
+              ├─ Provider.start() ──> SRT CLI ──> peri mcp-start peri --capability workspace --stdio --confine-to-workspace
               ├─ PeriBackend (MCP stdio client; capability mirror, request/notification relay, Bash limits, runId)
               └─ HTTP MCP server 127.0.0.1:<ephemeral>/mcp (Bearer, Host/Origin)
                    └─ ChatSessionInit.mcpServers
@@ -35,7 +35,7 @@ Host process (SDK / CLI / 测试)
 
 1. HTTP server 运行在宿主进程内；sandbox 内只有 SRT 包裹的 Peri backend。
 2. 每实例独立端口，`mcpUrl = http://127.0.0.1:<port>/mcp`，不带 sandboxId 路径。
-3. `ChatSessionInit.path` 必须是宿主可见的 `<sandboxRoot>/workspace`，否则 Agent 的绝对路径会落到 SRT 拒绝的区域。
+3. 所有 provider 都传 `--workspace <物理路径> --confine-to-workspace`。Read（含图片）、Write、Edit、Glob 和 `folder_operations` 按规范化后的物理根判断路径；越界请求返回相对路径建议，写入不会创建外部目录。本地 `ChatSessionInit.path` 仍是宿主可见的 `<sandboxRoot>/workspace`；Peri Swarm 的 session cwd 仍是网关路径，文件工具应优先用相对路径。Grep 和 Bash 不经过该解析器，仍取决于实际部署的 SRT/OS 策略。
 4. `SandboxManager` 是宿主级资源注册表，不按会话划分；宿主决定哪个 chat 绑定哪个 handle。SDK 只定义 adapter 契约，`peri-sandbox` 不反向依赖 SDK 类型。
 5. Adapter 的 token 只出现在 `mcpServer.headers.Authorization`；`close()` 停止实例，`deleteData(sandboxId)` 单独删除数据。
 
@@ -57,8 +57,9 @@ Host process (SDK / CLI / 测试)
 | `src/swarm/forward.ts` | `/sandboxes/{id}/mcp` 反向代理：剥离外层鉴权、注入内层 Bearer、流式透传 |
 | `src/swarm/server.ts` | swarm HTTP 路由、稳定 JSON 错误、可选 Bearer 鉴权 |
 | `src/swarm/main.ts` | `Bun.serve` 入口、env 解析、SIGINT/SIGTERM 关闭 |
-| `src/runtime/provider.ts` | Provider 接口 + `providerFor(platform)` |
+| `src/runtime/provider.ts` | Provider 接口 + `providerFor(platform, selection)`（`PERI_SANDBOX_PROVIDER`） |
 | `src/runtime/systemd-provider.ts` | Linux transient unit 的 start/stop/inspect |
+| `src/runtime/linux-process-group-provider.ts` | 容器模式的 Linux detached 进程组 start/stop/leader 校验 |
 | `src/runtime/mac-provider.ts` | macOS 进程组 start/stop/leader 校验 |
 | `src/runtime/policy.ts` | SRT `policy.json` 生成、路径/symlink 校验 |
 | `src/runtime/doctor.ts` | cgroup/seccomp/SRT 探针、transient unit 属性 |
@@ -125,7 +126,7 @@ starting -> ready -> stopping -> closed
 ```
 
 - `sandboxId`：显式 `sbx_[a-f0-9]{32}`；或 `sessionKey` 经 `sha256("peri-sandbox-session:" + key)` 取前 32 hex；否则随机生成一次。它只是状态目录/进程/锁的运行句柄，不是 workspace 业务身份；适配器不得从 workspace URI 派生，也不得用它做 workspace 查找、授权或恢复。
-- macOS 临时目录 `/private/tmp/peri-<id前16位>`；Linux 由 `PrivateTmp=yes` 提供。
+- macOS 临时目录 `/private/tmp/peri-<id前16位>`；Linux systemd provider 由 `PrivateTmp=yes` 提供；Linux 进程组 provider 使用 `<sandboxRoot>/home/tmp`（`TMPDIR`）与 `home/tmp/claude`（`CLAUDE_CODE_TMPDIR`）。
 - lock 不写在 workspace 内，避免 Agent 误删；删除数据时在停止确认后、持锁状态下进行。
 
 ## 7. HTTP MCP（透明代理）
@@ -143,6 +144,17 @@ starting -> ready -> stopping -> closed
 
 ## 8. Provider
 
+| 选择 | 平台 | 解析到的 provider | 资源限制 |
+| --- | --- | --- | --- |
+| `auto`（默认） | darwin | `macos-process-group` | 无 cgroup 等价硬限制 |
+| `auto`（默认） | linux | `systemd-user-unit` | cgroup `MemoryMax`/`TasksMax`/`CPUQuota` |
+| `systemd` | linux | `systemd-user-unit` | 同上 |
+| `process-group` | linux | `linux-process-group` | 无 cgroup 硬限制（已批准取舍） |
+
+`PERI_SANDBOX_PROVIDER` 选择 provider：`auto`（默认；darwin → `macos-process-group`，linux →
+`systemd-user-unit`）、`systemd`、`process-group`。显式选择与平台不匹配、或取值未知时启动失败，
+不静默回退到平台默认。
+
 ### Linux（`systemd-user-unit`）
 
 - `systemd-run --user --pipe --wait --quiet --unit=<prefix><id>-<runId>.service`。
@@ -150,6 +162,15 @@ starting -> ready -> stopping -> closed
 - 不再有 `BindsTo=/After=` API unit；没有 daemon 可绑定。
 - `stop`：`systemctl --user stop` → 等 unit inactive + cgroup `populated 0` → 超时后 `kill --signal=SIGKILL` → 再等；失败 `stop_incomplete`。
 - `findActiveUnit` 只用 `systemctl list-units` 做同 id 冲突/doctor 报告，不自动 stop。
+
+### Linux（`linux-process-group`，容器模式）
+
+- `spawn(node|bun, [srt.cli, '--settings', policy, '--', peri, 'mcp-start', 'peri', '--capability', 'workspace', ...], { detached: true })`；不经过 systemd。
+- 子进程环境不继承宿主：固定 `PATH`，只设置 `HOME`、`XDG_CONFIG_HOME`、`GIT_TEMPLATE_DIR`、`TMPDIR=<home>/tmp`、`CLAUDE_CODE_TMPDIR=<home>/tmp/claude`、`LANG=C.UTF-8`。
+- `stop`：`/proc` 校验 leader 的 pgrp/启动时间/argv（含 SRT CLI 与 policy 路径）后，对进程组 SIGTERM/SIGKILL，等待组消失；没有 unit，也不依赖 procps。
+- `doctor`：Linux 非 root、`srtRuntime()`、seccomp helper、`bwrap`/`socat`/`bash` 可执行、Peri hash；不检查 systemd 或 cgroup。
+- 已批准的取舍：该 provider 不提供 `MemoryMax`/`TasksMax`/`CPUQuota` 等 cgroup 硬限制；它面向“一个容器承载多个 sandbox”的部署，单副本、有状态。
+- 容器模式是受支持的部署方式；容器需要可用的 user namespace（实测 OrbStack 上需 `seccomp=unconfined`，不需要 `SYS_ADMIN`）。
 
 ### macOS（`macos-process-group`）
 
@@ -162,8 +183,8 @@ starting -> ready -> stopping -> closed
 1. 正常 `close()`：见 §5。
 2. SIGINT/SIGTERM：CLI `run` 捕获并 `close()`；库本身不劫持全局信号。
 3. SIGKILL/宿主崩溃：
-   - macOS：stdin 管道关闭 → Peri EOF 退出 → SRT wrapper 退出；逃逸进程组可能残留（旧限制）。
-   - Linux：`systemd-run --pipe` 连接 stdio；宿主死亡 → Peri EOF → unit 主进程退出 → `--collect` 卸载。若 unit 仍活，没有 registry 可对账。
+   - macOS / Linux 进程组：stdin 管道关闭 → Peri EOF 退出 → SRT wrapper 退出；逃逸进程组可能残留（旧限制）。
+   - Linux systemd：`systemd-run --pipe` 连接 stdio；宿主死亡 → Peri EOF → unit 主进程退出 → `--collect` 卸载。若 unit 仍活，没有 registry 可对账。
 4. 下次启动：陈旧 lock 按 pid 清理；Linux 发现同 id active unit → `conflict`，由人工处理；`doctor` 只报告。
 
 不提供：`recover()`、receipt 重放、tombstone、PID 自动认领。
@@ -179,6 +200,7 @@ starting -> ready -> stopping -> closed
 | backend 静默死亡 | transport close + process exit → `backend_exited`，HTTP 503；不自动重启 |
 | macOS 进程组逃逸 | 文档标注为未验证，不承诺生产隔离 |
 | Linux unit 残留 | `CollectMode`、`KillMode=control-group`、停后 cgroup 空确认、doctor 报告 |
+| Linux 进程组无资源上限 | 已知取舍：容器模式不提供 memory/CPU/pid 硬限制；需要时改用 systemd provider 或外部配额 |
 
 ## 11. 文件布局
 
@@ -189,7 +211,7 @@ src/
   instance/{types,options,settings,workspace,instance,start}.ts
   server/{http,mcp-handler}.ts
   swarm/{main,manager,bindings,forward,server,errors}.ts
-  runtime/{provider,systemd-provider,mac-provider,policy,doctor,diagnostics,backend,srt}.ts
+  runtime/{provider,systemd-provider,linux-process-group-provider,mac-provider,policy,doctor,diagnostics,backend,srt}.ts
   util/timeout.ts
 tests/
   *.test.ts               # 不启动真实 SRT 的单元测试

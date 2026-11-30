@@ -115,6 +115,12 @@ pub struct McpServerConfig {
     /// 配置来源（运行时标记，不序列化）
     #[serde(skip)]
     pub source: Option<ConfigSource>,
+    /// 沙箱可见工作区根（运行时标记，不序列化）。
+    ///
+    /// 只由 ACP `workspace` MCP 条目的 `_meta["peri.workspacePath"]` 填充，
+    /// 用于渲染 agent 可见的环境块；不是网关宿主路径，也不改变会话执行目录。
+    #[serde(skip)]
+    pub workspace_path: Option<String>,
 }
 
 /// `McpServerConfig` 的私有 wire helper。
@@ -214,6 +220,8 @@ impl<'de> Deserialize<'de> for McpServerConfig {
             system_mcp_tools: wire.system_mcp_tools,
             system_mcp_timeout: wire.system_mcp_timeout,
             source: None,
+            // `_meta` 的 workspace 路径不属于 `.mcp.json` wire：反序列化一律为空。
+            workspace_path: None,
         };
         // 非法组合在解析期拒绝，错误正文为固定契约文本。
         config.validate_wire().map_err(serde::de::Error::custom)?;

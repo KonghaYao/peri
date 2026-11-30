@@ -10,6 +10,7 @@
 mod client;
 
 pub use client::{
-    is_valid_logical_env_id, BunSandboxClient, SandboxClientConfig, SandboxClientError,
-    SandboxMcpBinding, SandboxReservation,
+    is_valid_logical_env_id, BunSandboxClient, SandboxBridgeFailure, SandboxBridgeState,
+    SandboxClientConfig, SandboxClientError, SandboxMcpBinding, SandboxObservation,
+    SandboxReservation,
 };

@@ -26,12 +26,13 @@ use crate::actor::swarm::{
     RespondRequiredAction, Submit, Subscribe, SubscribeOutcome, SwarmActor, Update, ACTOR_NAME,
 };
 use crate::domain::{
-    new_root_session_id, ActorKey, AgentMetrics, Cursor, EventCursor, InputOutcome,
-    InputSubmission, ItemPage, ItemsWindow, LogicalId, MetricsWindow, OfficialSubagent,
-    OfficialTurn, SessionPage, SessionView, SessionsWindow, StreamEvent, SubagentPage,
-    SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
+    new_root_session_id, ActorKey, AgentMetrics, Cursor, EnvironmentPage, EnvironmentsWindow,
+    EventCursor, InputOutcome, InputSubmission, ItemPage, ItemsWindow, LogicalId, MetricsWindow,
+    OfficialEnvironment, OfficialSubagent, OfficialTurn, SessionPage, SessionView, SessionsWindow,
+    StreamEvent, SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameParser;
+use crate::sandbox::BunSandboxClient;
 use crate::service::{
     ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
     SessionUpdateCommand, SwarmService,
@@ -43,12 +44,16 @@ use crate::store::{store_failure, SwarmStore};
 #[derive(Clone, Debug)]
 pub struct RivetServiceConfig {
     pub channel_capacity: usize,
+    /// Deployment-level bridge for `environments` and the live overlay on
+    /// `sessions.retrieve`. 没有配置时，环境操作按现有桥失败契约返回。
+    pub sandbox: Option<BunSandboxClient>,
 }
 
 impl Default for RivetServiceConfig {
     fn default() -> Self {
         Self {
             channel_capacity: 256,
+            sandbox: None,
         }
     }
 }
@@ -301,6 +306,14 @@ impl SwarmService for RivetSwarmService {
         envelope.into_result()
     }
 
+    async fn retrieve_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
+        let session = self.get_session(logical_id).await?;
+        Ok(
+            crate::service::environments::with_live_sandbox(self.config.sandbox.as_ref(), session)
+                .await,
+        )
+    }
+
     async fn list_sessions(&self, window: SessionsWindow) -> Result<SessionPage, SwarmError> {
         // `sessions.list` is cross-session: no actor owns the result set, so
         // the gateway reads the same store the actors write.
@@ -311,6 +324,46 @@ impl SwarmService for RivetSwarmService {
         // No actor owns a cross-session report: the gateway reads the store the
         // actors persist their turns into.
         crate::service::usage::agent_metrics(self.store.as_ref(), &window).await
+    }
+
+    async fn create_environment(&self) -> Result<OfficialEnvironment, SwarmError> {
+        // Standalone environments have no owning actor yet, so the gateway
+        // reserves directly through the same bridge and store the actors use.
+        crate::service::environments::create(self.store.as_ref(), self.config.sandbox.as_ref())
+            .await
+    }
+
+    async fn get_environment(
+        &self,
+        environment_id: &str,
+    ) -> Result<OfficialEnvironment, SwarmError> {
+        crate::service::environments::get(
+            self.store.as_ref(),
+            self.config.sandbox.as_ref(),
+            environment_id,
+        )
+        .await
+    }
+
+    async fn delete_environment(&self, environment_id: &str) -> Result<(), SwarmError> {
+        crate::service::environments::delete(
+            self.store.as_ref(),
+            self.config.sandbox.as_ref(),
+            environment_id,
+        )
+        .await
+    }
+
+    async fn list_environments(
+        &self,
+        window: EnvironmentsWindow,
+    ) -> Result<EnvironmentPage, SwarmError> {
+        crate::service::environments::list(
+            self.store.as_ref(),
+            self.config.sandbox.as_ref(),
+            &window,
+        )
+        .await
     }
 
     async fn update_session(
@@ -537,6 +590,32 @@ impl RivetSwarmService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn environment_surface_delegates_instead_of_falling_back_to_the_trait_default() {
+        use crate::domain::ErrorCode;
+        use crate::store::MemorySwarmStore;
+        use rivetkit::client::ClientConfig;
+
+        // The trait default answers every environment call with a bare 503 that
+        // names only the operation. The production adapter delegates to
+        // `service::environments`, which names the missing deployment variable.
+        let store: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
+        let service = RivetSwarmService::new(
+            Client::new(ClientConfig::new("http://127.0.0.1:1")),
+            store,
+            RivetServiceConfig::default(),
+        );
+
+        let error = service.create_environment().await.expect_err("no bridge");
+        assert_eq!(error.code(), ErrorCode::SandboxBridgeUnavailable);
+        assert_eq!(error.details()["reason"], "unconfigured");
+        assert_eq!(
+            error.details()["variable"],
+            "PERI_SWARM_BUN_BASE_URL",
+            "the delegation must reach the bridge-precondition error, not the trait default"
+        );
+    }
 
     #[tokio::test]
     async fn idle_sse_stops_upstream_when_last_viewer_leaves() {

@@ -105,6 +105,21 @@ pub fn build_router(state: AppState) -> Router {
         // Cross-session token report for the Agent metrics page; registered in
         // the auth-guarded router like every other data route.
         .route("/v1/agents/metrics", get(handlers::get_agent_metrics))
+        // 官方 environments 支持 create/retrieve/list；Peri 扩展 DELETE 仅停止沙箱。
+        // `files` 返回明确的 `501 unsupported_contract`。
+        .route(
+            "/v1/agents/environments",
+            get(handlers::list_environments).post(handlers::create_environment),
+        )
+        .route(
+            "/v1/agents/environments/{environment_id}",
+            get(handlers::get_environment).delete(handlers::delete_environment),
+        )
+        .route(
+            "/v1/agents/environments/{environment_id}/files",
+            get(handlers::unsupported_environment_files)
+                .post(handlers::unsupported_environment_files),
+        )
         .route(
             "/v1/agents/sessions/{logical_id}",
             get(handlers::get_session)

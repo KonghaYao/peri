@@ -21,6 +21,10 @@ pub const BUN_BEARER_ENV: &str = "PERI_SWARM_BUN_BEARER_ENV";
 /// Direct Bun bridge token (S8a3a). Mutually exclusive with
 /// [`BUN_BEARER_ENV`], which names another variable instead.
 pub const BUN_TOKEN_ENV: &str = "PERI_SWARM_BUN_TOKEN";
+/// Explicit opt-in for a non-loopback Bun bridge base URL. The bridge is an
+/// internal deployment service (the compose network), so a non-loopback host is
+/// only meaningful there; a token is still mandatory for it.
+pub const BUN_ALLOW_NON_LOOPBACK_ENV: &str = "PERI_SWARM_BUN_ALLOW_NON_LOOPBACK";
 pub const MODEL_ENV: &str = "PERI_SWARM_MODEL";
 pub const MODEL_CREDENTIAL_ENV: &str = "PERI_SWARM_MODEL_CREDENTIAL_ENV";
 pub const SSE_HEARTBEAT_MS_ENV: &str = "PERI_SWARM_SSE_HEARTBEAT_MS";
@@ -234,9 +238,16 @@ impl SwarmConfig {
             access: StoreAccess::ReadWrite,
         };
 
+        // The opt-in is parsed even when no bridge is configured: a typo is an
+        // operator error, not a silently ignored variable.
+        let bun_allow_non_loopback = parse_bun_allow_non_loopback(&lookup)?;
         let bun = BunConfig {
             base_url: match lookup(BUN_BASE_URL_ENV) {
-                Some(value) => Some(validate_bun_url(&value, BUN_BASE_URL_ENV)?),
+                Some(value) => Some(validate_bun_url(
+                    &value,
+                    BUN_BASE_URL_ENV,
+                    bun_allow_non_loopback,
+                )?),
                 None => None,
             },
             bearer_env: optional_env_name(lookup(BUN_BEARER_ENV), BUN_BEARER_ENV)?,
@@ -316,20 +327,37 @@ pub(crate) fn parse_bind(
     Ok(bind_addr)
 }
 
-/// `PERI_SWARM_BIND_ALLOW_NON_LOOPBACK`: `1/true/yes/on` or `0/false/no/off`.
-/// Any other value fails the start instead of guessing.
+/// `PERI_SWARM_BIND_ALLOW_NON_LOOPBACK`, see [`parse_env_switch`].
 pub(crate) fn parse_bind_allow_non_loopback<F>(lookup: &F) -> Result<bool, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let Some(value) = lookup(BIND_ALLOW_NON_LOOPBACK_ENV) else {
+    parse_env_switch(lookup, BIND_ALLOW_NON_LOOPBACK_ENV)
+}
+
+/// `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK`, see [`parse_env_switch`].
+pub(crate) fn parse_bun_allow_non_loopback<F>(lookup: &F) -> Result<bool, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    parse_env_switch(lookup, BUN_ALLOW_NON_LOOPBACK_ENV)
+}
+
+/// The one boolean-switch rule shared by both non-loopback opt-ins:
+/// `1/true/yes/on` or `0/false/no/off`. Any other value fails the start instead
+/// of guessing.
+fn parse_env_switch<F>(lookup: &F, variable: &'static str) -> Result<bool, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(value) = lookup(variable) else {
         return Ok(false);
     };
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
         _ => Err(ConfigError::invalid(
-            BIND_ALLOW_NON_LOOPBACK_ENV,
+            variable,
             "expected one of 1/true/yes/on or 0/false/no/off",
         )),
     }
@@ -429,7 +457,7 @@ pub(crate) fn validate_rivet_endpoint(
             "query and fragment are not allowed",
         ));
     }
-    ensure_private_engine_host(&url, variable)?;
+    ensure_private_service_host(&url, variable, "engine endpoint")?;
     // `Url::port()` is not enough here: it reports `None` for the scheme's
     // default port, so a written-out `http://host:80` would be mistaken for a
     // missing port. Ask the raw authority instead.
@@ -442,13 +470,18 @@ pub(crate) fn validate_rivet_endpoint(
     Ok(url)
 }
 
-/// Accept a literal engine address only when it cannot be a public host.
+/// Accept a literal service address only when it cannot be a public host.
 ///
-/// A domain is deliberately accepted without resolution: refusing it would
-/// either require DNS at parse time or reject every deployment using an
-/// internal name. The documented contract puts that guarantee on the
-/// deployment.
-fn ensure_private_engine_host(url: &Url, variable: &'static str) -> Result<(), ConfigError> {
+/// Shared by the Rivet engine endpoint and the opted-in non-loopback Bun bridge
+/// (`label` names the service in the error). A domain is accepted without
+/// resolution: refusing it would either require DNS at parse time or reject
+/// every deployment using an internal name. The documented contract puts that
+/// guarantee on the deployment.
+fn ensure_private_service_host(
+    url: &Url,
+    variable: &'static str,
+    label: &str,
+) -> Result<(), ConfigError> {
     let Some(host) = url.host() else {
         return Err(ConfigError::invalid(variable, "host is required"));
     };
@@ -484,7 +517,7 @@ fn ensure_private_engine_host(url: &Url, variable: &'static str) -> Result<(), C
     Err(ConfigError::invalid(
         variable,
         format!(
-            "engine endpoint {url} host {host} is {rejection}; use a loopback, RFC1918, ULA or \
+            "{label} {url} host {host} is {rejection}; use a loopback, RFC1918, ULA or \
              link-local literal, or a domain that the deployment points at a private network"
         ),
     ))
@@ -552,12 +585,28 @@ pub(crate) fn is_loopback_endpoint(url: &Url) -> bool {
     }
 }
 
-pub(crate) fn validate_bun_url(value: &str, variable: &'static str) -> Result<Url, ConfigError> {
+/// The Bun bridge base URL.
+///
+/// Loopback HTTP (`127.0.0.0/8`, `::1`, `localhost`) with an explicit port is
+/// the default shape and needs no opt-in. A non-loopback host is only accepted
+/// with [`BUN_ALLOW_NON_LOOPBACK_ENV`] (the compose network addresses the
+/// sandbox service by name); it must still be plaintext `http` with an explicit
+/// port, no userinfo/query/fragment, and a loopback, RFC1918, ULA or link-local
+/// literal or a DNS name. `0.0.0.0`, `::` and public literals are rejected: the
+/// outer Bearer token rides on every request. A non-loopback URL additionally
+/// requires that token, which `bootstrap` enforces because the value is resolved
+/// there.
+pub(crate) fn validate_bun_url(
+    value: &str,
+    variable: &'static str,
+    allow_non_loopback: bool,
+) -> Result<Url, ConfigError> {
     let url = Url::parse(value).map_err(|_| ConfigError::invalid(variable, "expected a URL"))?;
     if url.scheme() != "http" {
         return Err(ConfigError::invalid(
             variable,
-            "Bun bridge must be loopback HTTP",
+            "Bun bridge must use plaintext http; TLS termination belongs to the deployment \
+             network in front of it",
         ));
     }
     if !url.username().is_empty() || url.password().is_some() {
@@ -572,14 +621,25 @@ pub(crate) fn validate_bun_url(value: &str, variable: &'static str) -> Result<Ur
             "query and fragment are not allowed",
         ));
     }
-    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "::1" | "localhost"));
-    if !loopback {
-        return Err(ConfigError::invalid(
-            variable,
-            "host must be loopback (127.0.0.1, ::1 or localhost)",
-        ));
+    if !is_loopback_endpoint(&url) {
+        if !allow_non_loopback {
+            return Err(ConfigError::invalid(
+                variable,
+                format!(
+                    "host must be loopback (127.0.0.0/8, ::1 or localhost); set \
+                     {BUN_ALLOW_NON_LOOPBACK_ENV}=1 only on a trusted internal network, because \
+                     the outer Bearer token is the only authentication the bridge verifies"
+                ),
+            ));
+        }
+        // An opted-in deployment still cannot name an address that nothing can
+        // dial (`0.0.0.0`, `::`) or a public host: the outer token travels on
+        // every request.
+        ensure_private_service_host(&url, variable, "Bun bridge")?;
     }
-    if url.port().is_none() {
+    // `Url::port()` reports `None` for a written default port (`:80`), so ask
+    // the raw authority the same way the engine endpoint does.
+    if !has_explicit_port(value) {
         return Err(ConfigError::invalid(variable, "explicit port is required"));
     }
     Ok(url)

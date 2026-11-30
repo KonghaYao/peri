@@ -6,12 +6,20 @@ pub(super) const EDIT_FILE_DESCRIPTION: &str = include_str!("../descriptions/edi
 #[derive(Debug)]
 pub struct EditFileTool {
     pub cwd: String,
+    confined: bool,
 }
 
 impl EditFileTool {
     #[must_use]
     pub fn new(cwd: impl Into<String>) -> Self {
-        Self { cwd: cwd.into() }
+        Self::with_policy(cwd, false)
+    }
+
+    pub(crate) fn with_policy(cwd: impl Into<String>, confined: bool) -> Self {
+        Self {
+            cwd: cwd.into(),
+            confined,
+        }
     }
 }
 
@@ -167,7 +175,7 @@ impl BaseTool for EditFileTool {
             .into());
         }
 
-        let resolved = super::super::resolve_path(&self.cwd, file_path);
+        let resolved = super::super::resolve_path_with_policy(&self.cwd, file_path, self.confined)?;
 
         transaction::with_target_lock(&resolved, |locked| {
             let pre = match locked.read_pre() {

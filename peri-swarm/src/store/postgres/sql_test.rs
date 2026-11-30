@@ -38,6 +38,12 @@ fn statements() -> Vec<(&'static str, &'static str, usize)> {
         ("PATCH_SESSION", PATCH_SESSION_SQL, 11),
         ("SELECT_SESSION_ENV_ID", SELECT_SESSION_ENV_ID_SQL, 1),
         ("LOCK_BINDING", LOCK_BINDING_SQL, 1),
+        ("ENVIRONMENT_IN_USE", ENVIRONMENT_IN_USE_SQL, 1),
+        (
+            "DELETE_UNREFERENCED_BINDING",
+            DELETE_UNREFERENCED_BINDING_SQL,
+            1,
+        ),
         ("DELETE_DANGLING_BINDING", DELETE_DANGLING_BINDING_SQL, 1),
         ("DELETE_SESSION", DELETE_SESSION_SQL, 1),
         ("DELETE_ITEMS", DELETE_ITEMS_SQL, 1),
@@ -86,6 +92,26 @@ fn every_statement_binds_a_contiguous_parameter_range() {
         let expected: Vec<u32> = (1..=binds as u32).collect();
         assert_eq!(indices, expected, "{name} placeholders");
     }
+}
+
+#[test]
+fn binding_list_statements_bind_a_contiguous_parameter_range() {
+    for (order, direction) in [(ItemOrder::Asc, "ASC"), (ItemOrder::Desc, "DESC")] {
+        let sql = binding_list_sql(order);
+        let mut indices = placeholders(&sql);
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(indices, vec![1, 2], "{direction} binding page placeholders");
+        assert!(
+            sql.contains(&format!("ORDER BY b.logical_env_id {direction}")),
+            "{direction} binding page order: {sql}"
+        );
+    }
+}
+
+#[test]
+fn the_dangling_binding_cleanup_keeps_the_standalone_sentinel() {
+    assert!(DELETE_DANGLING_BINDING_SQL.contains("b.logical_id <> ''"));
 }
 
 #[test]

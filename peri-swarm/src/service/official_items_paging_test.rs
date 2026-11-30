@@ -236,6 +236,31 @@ impl crate::store::SwarmStore for CountingStore {
         self.inner.swarm_get_binding(logical_env_id).await
     }
 
+    async fn swarm_environment_in_use(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<bool, crate::store::StoreError> {
+        self.inner.swarm_environment_in_use(logical_env_id).await
+    }
+
+    async fn swarm_delete_binding_if_unreferenced(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<bool, crate::store::StoreError> {
+        self.inner
+            .swarm_delete_binding_if_unreferenced(logical_env_id)
+            .await
+    }
+
+    async fn swarm_list_bindings(
+        &self,
+        after: Option<&str>,
+        order: crate::domain::ItemOrder,
+        limit: u32,
+    ) -> Result<Vec<crate::store::SwarmBindingRow>, crate::store::StoreError> {
+        self.inner.swarm_list_bindings(after, order, limit).await
+    }
+
     async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), crate::store::StoreError> {
         self.inner.swarm_upsert_turn(row).await
     }

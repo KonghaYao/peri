@@ -7,8 +7,8 @@ use axum::Json;
 
 use super::error::{from_bytes_rejection, from_json_rejection, from_query_rejection};
 use super::request::{
-    self, CreateSessionBody, EventsQuery, ItemsQuery, MetricsQuery, SessionsQuery, SubagentsQuery,
-    SubmitEventBody, TurnsQuery,
+    self, CreateEnvironmentBody, CreateSessionBody, EnvironmentsQuery, EventsQuery, ItemsQuery,
+    MetricsQuery, SessionsQuery, SubagentsQuery, SubmitEventBody, TurnsQuery,
 };
 use super::{sse, AppState};
 use crate::domain::{resolve_cwd, CreateSessionResponse, LogicalId, SessionDeleted, SwarmError};
@@ -19,6 +19,66 @@ use crate::service::{CreateSessionCommand, UpdateField};
 /// not "the upstream deployment works".
 pub async fn healthz() -> (StatusCode, Json<serde_json::Value>) {
     (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
+}
+
+/// Official `environments.create`: `201 EnvironmentInfo`.
+///
+/// Creation is lazy: it reserves the identity and workspace partition but does
+/// not start the sandbox. The request is wrapped in `environment`; the response
+/// is the environment object itself. Unsupported fields are refused by the
+/// resolver before any bridge reservation.
+pub async fn create_environment(
+    State(state): State<AppState>,
+    body: Result<Json<CreateEnvironmentBody>, JsonRejection>,
+) -> Result<Response, SwarmError> {
+    let Json(body) = body.map_err(from_json_rejection)?;
+    request::resolve_create_environment(body)?;
+    let environment = state.service().create_environment().await?;
+    // Official `environments.create` returns the `EnvironmentInfo` object
+    // itself; the request is the wrapped side.
+    Ok((StatusCode::CREATED, Json(environment)).into_response())
+}
+
+/// Official `environments.retrieve`: `200 EnvironmentInfo`.
+pub async fn get_environment(
+    State(state): State<AppState>,
+    Path(environment_id): Path<String>,
+) -> Result<Response, SwarmError> {
+    let environment = state.service().get_environment(&environment_id).await?;
+    Ok(Json(environment).into_response())
+}
+
+/// Peri 扩展：停止未被引用的环境，保留工作区数据。
+pub async fn delete_environment(
+    State(state): State<AppState>,
+    Path(environment_id): Path<String>,
+) -> Result<Response, SwarmError> {
+    state.service().delete_environment(&environment_id).await?;
+    Ok(Json(serde_json::json!({
+        "id": environment_id,
+        "object": "agent.environment.deleted",
+        "deleted": true,
+    }))
+    .into_response())
+}
+
+/// Official `environments.list`: one bounded id-keyset page.
+pub async fn list_environments(
+    State(state): State<AppState>,
+    query: Result<Query<EnvironmentsQuery>, QueryRejection>,
+) -> Result<Response, SwarmError> {
+    let Query(query) = query.map_err(from_query_rejection)?;
+    let window = request::resolve_environments_window(&query)?;
+    let page = state.service().list_environments(window).await?;
+    Ok(Json(page).into_response())
+}
+
+/// Official `environments.files` exists but is not mapped by this gateway.
+///
+/// Registered (instead of letting axum answer `405`) so the error is a gateway
+/// envelope and the Bearer gate still runs.
+pub async fn unsupported_environment_files() -> Result<Response, SwarmError> {
+    Err(SwarmError::unsupported_environment_files())
 }
 
 pub async fn create_session(
@@ -124,7 +184,7 @@ pub async fn get_session(
     Path(logical_id): Path<String>,
 ) -> Result<Response, SwarmError> {
     let logical_id = LogicalId::parse(&logical_id)?;
-    let session = state.service().get_session(&logical_id).await?;
+    let session = state.service().retrieve_session(&logical_id).await?;
     Ok(Json(session).into_response())
 }
 

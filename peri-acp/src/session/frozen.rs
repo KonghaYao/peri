@@ -87,11 +87,15 @@ impl SessionManager {
 
     /// Freeze deployment absence alongside MetaHarness policy so cold restore cannot
     /// resurrect a capability that was missing when this session was created.
+    ///
+    /// `prompt_cwd` is the directory rendered in the agent-visible environment
+    /// block only (sandbox-visible root for hosted sessions, session cwd
+    /// otherwise); it is not the session's operational working directory.
     #[allow(clippy::too_many_arguments)] // Mirrors the existing freeze inputs plus one immutable deployment fact.
     pub(crate) fn build_frozen_data_with_deployment_closure(
         &self,
         config: &crate::provider::PeriConfig,
-        cwd: &str,
+        prompt_cwd: &str,
         runtime_env: Option<&crate::prompt::PromptRuntimeEnv>,
         beta_flags: &peri_acp_types::beta_flags::BetaFlags,
         docs: HashMap<String, String>,
@@ -144,7 +148,8 @@ impl SessionManager {
         // ——显式远端 Workspace 为 `None`（unavailable，不冒充），此后重渲染只
         // 消费该快照。
         let frozen_runtime_env = runtime_env.map(crate::prompt::PromptRuntimeEnv::freeze);
-        let env = crate::prompt::PromptEnv::frozen(cwd, &frozen_date, frozen_runtime_env.as_ref());
+        let env =
+            crate::prompt::PromptEnv::frozen(prompt_cwd, &frozen_date, frozen_runtime_env.as_ref());
         let system_prompt = template.render(&env, self.inner.agent_catalog.as_ref());
 
         // 16_workflow 已删除（C2）：`FrozenSessionData` 无子面向字段（C5 移除），

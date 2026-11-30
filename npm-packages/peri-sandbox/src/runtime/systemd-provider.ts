@@ -116,6 +116,7 @@ export class SystemdProvider implements Provider {
       '--capability',
       'workspace',
       '--stdio',
+      '--confine-to-workspace',
       '--workspace',
       options.workspacePath,
     ];

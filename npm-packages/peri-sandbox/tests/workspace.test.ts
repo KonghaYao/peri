@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
@@ -78,6 +79,51 @@ test('live locks are reported as in use, not stale', () => {
     assert.deepEqual(findStaleLocks(root), []);
     lock.release();
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a lock stays in use while its recorded process group still has members', async () => {
+  const root = tempRoot();
+  const leader = spawn(
+    process.execPath,
+    ['-e', "require('node:child_process').spawn('sleep', ['30'], { stdio: 'ignore' }).unref();"],
+    { detached: true, stdio: 'ignore' },
+  );
+  const pgid = leader.pid;
+  assert.ok(pgid !== undefined, 'detached leader pid');
+  try {
+    const base = join(root, id);
+    mkdirSync(base);
+    await new Promise<void>((resolve) => leader.once('exit', () => resolve()));
+    let groupAlive = false;
+    for (const deadline = Date.now() + 5000; Date.now() < deadline; ) {
+      try {
+        process.kill(-pgid, 0);
+        groupAlive = true;
+        break;
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }
+    assert.equal(groupAlive, true, 'the detached child keeps the process group alive');
+
+    writeFileSync(
+      join(base, '.lock'),
+      JSON.stringify({ ownerPid: deadPid, backendPid: pgid }),
+      { mode: 0o600 },
+    );
+    assert.throws(
+      () => acquireLock(base),
+      (error: unknown) => error instanceof SandboxError && error.code === 'conflict',
+    );
+    assert.deepEqual(findStaleLocks(root), []);
+  } finally {
+    try {
+      process.kill(-pgid, 'SIGKILL');
+    } catch {
+      // The group exited on its own.
+    }
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -45,7 +45,7 @@ pub(crate) struct StandaloneFactory {
 }
 
 impl StandaloneFactory {
-    pub(crate) fn try_new(instance: &str, workspace: PathBuf) -> Result<Self> {
+    pub(crate) fn try_new(instance: &str, workspace: PathBuf, confined: bool) -> Result<Self> {
         if !BUILTIN_RESERVED_INSTANCE_NAMES.contains(&instance) {
             bail!(
                 "unknown builtin MCP instance: {instance} (expected one of: {})",
@@ -70,7 +70,7 @@ impl StandaloneFactory {
             }
             "workspace" => {
                 workspace_server = Some(
-                    WorkspaceMcpServer::standalone(cwd)
+                    WorkspaceMcpServer::standalone_with_policy(cwd, confined)
                         .with_resources(default_workspace_resources(&workspace)),
                 );
             }

@@ -37,9 +37,12 @@ export interface SandboxProfile {
   cpuQuota: string;
 }
 
+/** How one sandbox's Peri backend is supervised. */
+export type SandboxProviderKind = 'macos-process-group' | 'systemd-user-unit' | 'linux-process-group';
+
 export interface SandboxRuntimeInfo {
-  readonly provider: 'macos-process-group' | 'systemd-user-unit';
-  /** Transient systemd unit on Linux; null on macOS. */
+  readonly provider: SandboxProviderKind;
+  /** Transient systemd unit on Linux; null for process-group providers. */
   readonly unit: string | null;
   /** Launcher/backend pid when known. */
   readonly pid: number | null;

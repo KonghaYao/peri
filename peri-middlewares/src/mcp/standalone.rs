@@ -46,20 +46,30 @@ pub struct Options {
     pub transport: Transport,
     /// Working directory for the served instance. Not an OS sandbox.
     pub workspace: PathBuf,
+    /// Opt in to confining path resolution for Read, Write, Edit, Glob and folder_operations.
+    /// This does not apply to Bash.
+    pub confine_to_workspace: bool,
 }
 
 /// Serve `options.target` until the transport closes.
 pub async fn run(options: Options) -> Result<()> {
     let Target::Capabilities(capabilities) = options.target;
-    run_router(capabilities, options.transport, options.workspace).await
+    run_router(
+        capabilities,
+        options.transport,
+        options.workspace,
+        options.confine_to_workspace,
+    )
+    .await
 }
 
 async fn run_router(
     capabilities: Vec<String>,
     transport: Transport,
     workspace: PathBuf,
+    confine_to_workspace: bool,
 ) -> Result<()> {
-    let template = RouterTemplate::new(&capabilities, workspace)?;
+    let template = RouterTemplate::new(&capabilities, workspace, confine_to_workspace)?;
     let workspace_handle = template.workspace_handle();
     let served = match transport {
         Transport::Stdio => {

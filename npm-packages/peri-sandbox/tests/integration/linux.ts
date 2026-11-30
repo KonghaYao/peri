@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { z } from 'zod';
 import { loadSettings, startSandbox, type SandboxInstance } from '../../src/index.js';
 
+// The provider comes from PERI_SANDBOX_PROVIDER (`auto` → systemd on Linux).
+// Run twice to cover both: systemd-only assertions are guarded by runtime.provider,
+// and `process-group` requires bwrap/socat/bash instead of a systemd user manager.
 const settingsPath = process.argv[2];
 if (!settingsPath) throw new Error('Usage: node dist/tests/integration/linux.js /absolute/settings.json');
 const settings = loadSettings(settingsPath);
@@ -70,6 +73,36 @@ function cgroupRoot(instance: SandboxInstance): string {
   return `/sys/fs/cgroup${group}`;
 }
 
+/**
+ * Live Peri backends launched for one workspace, read through `/proc`.
+ *
+ * SRT starts bwrap with `--new-session`, so the backend is not in the
+ * launcher's process group; the workspace argument is the stable identifier.
+ */
+function periProcessesFor(workspacePath: string, periPath: string): { pid: number; command: string }[] {
+  return readdirSync('/proc').flatMap((entry) => {
+    if (!/^\d+$/.test(entry)) return [];
+    try {
+      const argv = readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0').filter(Boolean);
+      if (argv[0] !== periPath || argv[1] !== 'mcp-start' || !argv.includes(workspacePath)) return [];
+      return [{ pid: Number(entry), command: argv.join(' ') }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** Field 5 (pgrp) of `/proc/<pid>/stat`. */
+function processGroupOf(pid: number): number | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const close = stat.lastIndexOf(')');
+    return close < 0 ? null : Number(stat.slice(close + 2).split(' ')[2]);
+  } catch {
+    return null;
+  }
+}
+
 try {
   const first = await startSandbox({ settingsPath, sandboxId: sandboxId(), minFreeBytes: 0 });
   const second = await startSandbox({ settingsPath, sandboxId: sandboxId(), minFreeBytes: 0 });
@@ -77,12 +110,27 @@ try {
   assert.equal(first.state, 'ready');
   assert.notEqual(first.mcpUrl, second.mcpUrl);
 
-  const firstRoot = cgroupRoot(first);
-  const processes = readFileSync(`${firstRoot}/cgroup.procs`, 'utf8').trim().split('\n');
-  const commands = processes.map((pid) => [pid, readFileSync(`/proc/${pid}/cmdline`, 'utf8').replaceAll('\0', ' ')]);
-  const periProcesses = commands.filter(([, command]) => command.startsWith(`${settings.periPath} mcp-start `));
-  assert.equal(periProcesses.length, 1, `expected one Peri backend per unit: ${JSON.stringify(commands)}`);
-  report.push('A02: exactly one live Peri backend in the instance cgroup');
+  if (first.runtime.provider === 'systemd-user-unit') {
+    const firstRoot = cgroupRoot(first);
+    const processes = readFileSync(`${firstRoot}/cgroup.procs`, 'utf8').trim().split('\n');
+    const commands = processes.map((pid) => [pid, readFileSync(`/proc/${pid}/cmdline`, 'utf8').replaceAll('\0', ' ')]);
+    const periProcesses = commands.filter(([, command]) => command.startsWith(`${settings.periPath} mcp-start `));
+    assert.equal(periProcesses.length, 1, `expected one Peri backend per unit: ${JSON.stringify(commands)}`);
+    report.push('A02: exactly one live Peri backend in the instance cgroup');
+  } else {
+    assert.equal(first.runtime.provider, 'linux-process-group');
+    assert.equal(first.runtime.unit, null);
+    assert(first.workspacePath.startsWith(`${first.sandboxRoot}/`), first.workspacePath);
+    assert(first.runtime.pid, 'process-group instance must expose its leader pid');
+    assert.equal(processGroupOf(first.runtime.pid), first.runtime.pid, 'detached provider must lead its process group');
+    const periProcesses = periProcessesFor(first.workspacePath, settings.periPath);
+    assert.equal(
+      periProcesses.length,
+      1,
+      `expected one Peri backend for the workspace: ${JSON.stringify(periProcesses)}`,
+    );
+    report.push('A02-pg: detached leader group with exactly one live Peri backend for the workspace');
+  }
 
   const client = await connect(first);
   const tools = await client.listTools();
@@ -190,18 +238,37 @@ try {
   await assert.rejects(call(nextClient, 'tasks/get', { taskId: background.taskId }), /unknown|task/i);
   report.push('A03: workspace persists, new runId, stale task rejected, URL may change');
 
-  const restartedRoot = cgroupRoot(restarted);
-  const pids = readFileSync(`${restartedRoot}/cgroup.procs`, 'utf8').trim().split('\n');
-  const periPid = pids.find((pid) =>
-    readFileSync(`/proc/${pid}/cmdline`, 'utf8').replaceAll('\0', ' ').startsWith(`${settings.periPath} mcp-start `),
-  );
+  const systemdRestart = restarted.runtime.provider === 'systemd-user-unit';
+  const restartedRoot = systemdRestart ? cgroupRoot(restarted) : null;
+  let periPid: number | undefined;
+  if (restartedRoot !== null) {
+    const pids = readFileSync(`${restartedRoot}/cgroup.procs`, 'utf8').trim().split('\n');
+    const found = pids.find((pid) =>
+      readFileSync(`/proc/${pid}/cmdline`, 'utf8').replaceAll('\0', ' ').startsWith(`${settings.periPath} mcp-start `),
+    );
+    periPid = found === undefined ? undefined : Number(found);
+  } else {
+    assert.equal(restarted.runtime.provider, 'linux-process-group');
+    const restartedProcesses = periProcessesFor(restarted.workspacePath, settings.periPath);
+    assert.equal(
+      restartedProcesses.length,
+      1,
+      `expected one Peri backend for the restarted workspace: ${JSON.stringify(restartedProcesses)}`,
+    );
+    periPid = restartedProcesses[0]?.pid;
+  }
   assert(periPid, 'Peri process missing before crash probe');
-  process.kill(Number(periPid), 'SIGKILL');
+  process.kill(periPid, 'SIGKILL');
   await waitFor(() => restarted.state === 'failed');
   assert.equal(restarted.status().lastError?.code, 'backend_exited');
-  await waitFor(() => !existsSync(restartedRoot));
+  if (restartedRoot !== null) await waitFor(() => !existsSync(restartedRoot));
   await restarted.close();
-  report.push('A12: SIGKILL of Peri marks the instance failed and the cgroup disappears');
+  if (restartedRoot === null) {
+    await waitFor(() => periProcessesFor(restarted.workspacePath, settings.periPath).length === 0);
+    report.push('A12-pg: SIGKILL of Peri marks the instance failed and close reaps the process group');
+  } else {
+    report.push('A12: SIGKILL of Peri marks the instance failed and the cgroup disappears');
+  }
 
   await second.close();
   await second.close({ deleteData: true });
@@ -210,7 +277,15 @@ try {
 
   console.log(
     JSON.stringify(
-      { passed: report, environment: { platform: process.platform, srt: '0.0.81', mcpSdk: '2.4.0' } },
+      {
+        passed: report,
+        environment: {
+          platform: process.platform,
+          provider: first.runtime.provider,
+          srt: '0.0.81',
+          mcpSdk: '2.4.0',
+        },
+      },
       null,
       2,
     ),

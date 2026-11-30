@@ -193,6 +193,15 @@ impl PreparedSessionInputs {
         }
         let runtime_env =
             super::workspace::frozen_runtime_env(host, &self.session_mcp_servers, &self.cwd);
+        // Agent 可见的环境块必须指向工具真正执行的位置：绑定声明的沙箱根
+        // （`workspace` MCP 条目的 `_meta["peri.workspacePath"]`）优先；没有该声明
+        // （本地/TUI/stdio）时保持会话 cwd。运行环境探测与其它所有路径仍用
+        // `self.cwd`——会话的执行目录不因此改变。
+        let prompt_cwd = self
+            .session_mcp_servers
+            .get("workspace")
+            .and_then(|server| server.workspace_path.as_deref())
+            .unwrap_or(&self.cwd);
         let deployment_closed = self.deployment_capabilities.frozen_closures();
         // beta flag 投影：从本次选中的配置来源（快照）派生一次，随冻结载体传播
         // ——此后本会话（含 SubAgent）只消费该冻结值，执行路径不重读配置；生效项与
@@ -202,7 +211,7 @@ impl PreparedSessionInputs {
             .session_manager
             .build_frozen_data_with_deployment_closure(
                 &self.configuration.config,
-                &self.cwd,
+                prompt_cwd,
                 runtime_env.as_ref(),
                 &beta_flags,
                 docs,

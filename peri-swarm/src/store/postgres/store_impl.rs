@@ -133,6 +133,26 @@ impl SwarmStore for SwarmStateStore {
         self.get_binding(logical_env_id).await
     }
 
+    async fn swarm_environment_in_use(&self, logical_env_id: &str) -> Result<bool, StoreError> {
+        self.environment_in_use(logical_env_id).await
+    }
+
+    async fn swarm_delete_binding_if_unreferenced(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<bool, StoreError> {
+        self.delete_binding_if_unreferenced(logical_env_id).await
+    }
+
+    async fn swarm_list_bindings(
+        &self,
+        after: Option<&str>,
+        order: ItemOrder,
+        limit: u32,
+    ) -> Result<Vec<SwarmBindingRow>, StoreError> {
+        self.list_bindings(after, order, limit).await
+    }
+
     async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {
         self.upsert_turn(row).await
     }

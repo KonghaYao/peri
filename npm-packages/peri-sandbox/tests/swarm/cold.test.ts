@@ -314,7 +314,7 @@ test('the generated snapshot contains exactly seven tools with non-empty schemas
     EXPECTED_TOOL_NAMES,
   );
   assert.ok(COLD_WORKSPACE_PROVIDER_VERSION.length > 0);
-  assert.match(COLD_WORKSPACE_SNAPSHOT.sourceCommand, /peri mcp-start .*--capability workspace/);
+  assert.match(COLD_WORKSPACE_SNAPSHOT.sourceCommand, /peri mcp-start .*--capability workspace .*--confine-to-workspace/);
   assert.match(COLD_WORKSPACE_SNAPSHOT.toolsDigest, /^sha256:[0-9a-f]{64}$/);
   for (const tool of COLD_WORKSPACE_SNAPSHOT.tools) {
     assert.ok(tool.name.length > 0);
@@ -403,7 +403,7 @@ function listRealProviderTools(
   return new Promise((resolvePromise, reject) => {
     const child = spawn(
       periPath,
-      ['mcp-start', 'peri', '--capability', 'workspace', '--stdio', '--workspace', workspace],
+      ['mcp-start', 'peri', '--capability', 'workspace', '--stdio', '--confine-to-workspace', '--workspace', workspace],
       {
         stdio: ['pipe', 'pipe', 'pipe'],
       },

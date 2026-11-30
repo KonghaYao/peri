@@ -40,11 +40,11 @@ use super::runtime::{
 };
 use crate::domain::{
     new_root_session_id, turn_id_for_item, ActorKey, AgentMetrics, ApprovalDecision, Disposition,
-    EnvironmentKind, EnvironmentRef, ErrorCode, ErrorKind, EventCursor, InputKind, InputMode,
-    InputOutcome, InputState, InputSubmission, ItemPage, ItemsWindow, LogicalId, McpToolSpec,
-    MetricsWindow, OfficialSubagent, OfficialTurn, SandboxView, SessionPage, SessionState,
-    SessionView, SessionsWindow, StreamEvent, SubagentPage, SubagentRecord, SubagentsWindow,
-    SwarmError, TurnPage, TurnView, TurnsWindow,
+    EnvironmentKind, EnvironmentPage, EnvironmentRef, EnvironmentsWindow, ErrorCode, ErrorKind,
+    EventCursor, InputKind, InputMode, InputOutcome, InputState, InputSubmission, ItemPage,
+    ItemsWindow, LogicalId, McpToolSpec, MetricsWindow, OfficialEnvironment, OfficialSubagent,
+    OfficialTurn, SandboxView, SessionPage, SessionState, SessionView, SessionsWindow, StreamEvent,
+    SubagentPage, SubagentRecord, SubagentsWindow, SwarmError, TurnPage, TurnView, TurnsWindow,
 };
 use crate::sandbox::{BunSandboxClient, SandboxClientError, SandboxMcpBinding};
 use crate::service::official_items::item_page;
@@ -646,14 +646,14 @@ impl AcpSwarmService {
             return Ok(None);
         }
         let Some(env_id) = row.environment.id.as_deref() else {
-            return Err(SwarmError::upstream_unavailable("sandbox_binding_missing"));
+            return Err(environment_not_bound_error());
         };
         let bound = self
             .store
             .swarm_get_binding(env_id)
             .await
             .map_err(|error| store_failure("get_binding", error))?
-            .ok_or_else(|| SwarmError::upstream_unavailable("sandbox_binding_missing"))?;
+            .ok_or_else(environment_not_bound_error)?;
         let client = self.config.sandbox.as_ref().ok_or_else(|| {
             SwarmError::new(
                 ErrorKind::Unavailable,
@@ -722,14 +722,8 @@ impl AcpSwarmService {
         )
     }
 
-    /// Project the booked Bun environment without contacting Bun.
-    ///
-    /// `swarm_bindings` is the authority for the sandbox identity and workspace
-    /// path; a missing row keeps `sandbox: null` instead of failing the read.
-    /// `runId` is the last run Bun reported at reservation time. `state` stays
-    /// `null`: only the reservation response carries Bun's SRT lifecycle
-    /// (`reserved`/`ready`) and the binding row does not persist it, so there is
-    /// no durable fact to project (`design §4.1`).
+    /// 仅从 binding 投影 `sandbox`；找不到 binding 时返回 `null`。
+    /// GET retrieve 在此基础上补充桥的实时状态，其它路径保持持久投影。
     async fn sandbox_view(&self, row: &SwarmSessionRow) -> Result<Option<SandboxView>, SwarmError> {
         crate::service::sandbox_view(self.store.as_ref(), row).await
     }
@@ -1822,6 +1816,60 @@ impl SwarmService for AcpSwarmService {
             None => (None, self.store.swarm_upsert_session(row.clone()).await),
         };
         if let Err(error) = persisted {
+            if command.environment_id.is_none() {
+                if let (Some(client), Some(workspace)) = (&self.config.sandbox, &workspace) {
+                    // Cleanup policy for a reservation whose persistence failed:
+                    //
+                    // - `Conflict` is a deterministic rollback (another create won
+                    //   the same logical id): this transaction did not commit and
+                    //   the winner only references its own environment.
+                    // - Every other error leaves the COMMIT result unknown. The
+                    //   recheck runs on another connection and does not wait for
+                    //   an in-flight COMMIT, so `Ok(None)` cannot prove a rollback
+                    //   either; a row landing later would point at a stopped
+                    //   sandbox. Release the reservation only when the visible row
+                    //   belongs to another environment; keep it when the row
+                    //   references this reservation or the outcome is unknown.
+                    if matches!(error, crate::store::StoreError::Conflict(_)) {
+                        client
+                            .close_best_effort(&workspace.logical_env_id, "create_session_cleanup")
+                            .await;
+                    } else {
+                        match self.store.swarm_get_session(command.logical_id.as_str()).await {
+                            Ok(Some(row))
+                                if row.environment.id.as_deref()
+                                    == Some(workspace.logical_env_id.as_str()) =>
+                            {
+                                tracing::warn!(
+                                    logical_id = command.logical_id.as_str(),
+                                    "hosted session create reported failure but its own row is persisted; keeping the sandbox for the retry"
+                                );
+                            }
+                            Ok(Some(_)) => {
+                                tracing::warn!(
+                                    logical_id = command.logical_id.as_str(),
+                                    "hosted session create lost the identity race to another environment; releasing this reservation"
+                                );
+                                client
+                                    .close_best_effort(
+                                        &workspace.logical_env_id,
+                                        "create_session_cleanup",
+                                    )
+                                    .await;
+                            }
+                            Ok(None) => tracing::warn!(
+                                logical_id = command.logical_id.as_str(),
+                                "hosted session create failed and its COMMIT result is unknown; sandbox kept"
+                            ),
+                            Err(recheck) => tracing::warn!(
+                                logical_id = command.logical_id.as_str(),
+                                error = %recheck,
+                                "could not verify whether the hosted session create persisted; sandbox not stopped"
+                            ),
+                        }
+                    }
+                }
+            }
             return Err(match error {
                 crate::store::StoreError::Conflict(_) => SwarmError::new(
                     ErrorKind::Conflict,
@@ -1906,6 +1954,14 @@ impl SwarmService for AcpSwarmService {
 
     async fn get_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
         self.view_by_id(logical_id).await
+    }
+
+    async fn retrieve_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
+        let session = self.get_session(logical_id).await?;
+        Ok(
+            crate::service::environments::with_live_sandbox(self.config.sandbox.as_ref(), session)
+                .await,
+        )
     }
 
     async fn list_sessions(&self, window: SessionsWindow) -> Result<SessionPage, SwarmError> {
@@ -2029,6 +2085,7 @@ impl SwarmService for AcpSwarmService {
             // meant to surface.
             return Err(SwarmError::upstream_unavailable("session_resume_required"));
         }
+        let EnvironmentRef { kind, id } = row.environment;
         self.store
             .swarm_delete_session(logical_id.as_str())
             .await
@@ -2041,6 +2098,28 @@ impl SwarmService for AcpSwarmService {
             );
         }
         self.channels.lock().remove(logical_id.as_str());
+        if let (EnvironmentKind::OpenAiHosted, Some(environment_id), Some(client)) =
+            (kind, id.as_deref(), &self.config.sandbox)
+        {
+            // The delete transaction removes an unreferenced binding and
+            // reassigns a shared one to a surviving session. A binding still
+            // present under this `logical_id` can only come from a concurrent
+            // same-id replacement create (its UPSERT overwrote the owner), so
+            // the environment is live again and must not be stopped. Only a
+            // confirmed absent binding means the last reference is gone.
+            match self.store.swarm_get_binding(environment_id).await {
+                Ok(None) => {
+                    client
+                        .close_best_effort(environment_id, "delete_session")
+                        .await;
+                }
+                Ok(Some(_)) => {}
+                Err(_) => tracing::warn!(
+                    logical_id = logical_id.as_str(),
+                    "could not recheck the binding after session deletion; sandbox not stopped"
+                ),
+            }
+        }
         Ok(())
     }
 
@@ -2319,6 +2398,44 @@ impl SwarmService for AcpSwarmService {
         let live = hub.sender.subscribe();
         EventSubscription::new(Vec::new(), live, hub.tail)
     }
+
+    async fn create_environment(&self) -> Result<OfficialEnvironment, SwarmError> {
+        crate::service::environments::create(self.store.as_ref(), self.config.sandbox.as_ref())
+            .await
+    }
+
+    async fn get_environment(
+        &self,
+        environment_id: &str,
+    ) -> Result<OfficialEnvironment, SwarmError> {
+        crate::service::environments::get(
+            self.store.as_ref(),
+            self.config.sandbox.as_ref(),
+            environment_id,
+        )
+        .await
+    }
+
+    async fn delete_environment(&self, environment_id: &str) -> Result<(), SwarmError> {
+        crate::service::environments::delete(
+            self.store.as_ref(),
+            self.config.sandbox.as_ref(),
+            environment_id,
+        )
+        .await
+    }
+
+    async fn list_environments(
+        &self,
+        window: EnvironmentsWindow,
+    ) -> Result<EnvironmentPage, SwarmError> {
+        crate::service::environments::list(
+            self.store.as_ref(),
+            self.config.sandbox.as_ref(),
+            &window,
+        )
+        .await
+    }
 }
 
 /// A caller-reserved root id must be the shape Peri accepts (UUIDv7).
@@ -2387,12 +2504,32 @@ fn check_environment_identity(
     Ok(())
 }
 
+/// A reattach must never mint a fresh environment for an existing session.
+///
+/// A hosted session whose stored environment id is absent, or whose binding no
+/// longer exists, is a `404`: the workspace identity is gone and silently
+/// reserving a new one would move the session onto a different filesystem.
+fn environment_not_bound_error() -> SwarmError {
+    SwarmError::new(
+        ErrorKind::NotFound,
+        ErrorCode::UnknownEnvironment,
+        "the session environment is not bound in this deployment",
+    )
+    .with_details(json!({
+        "field": "environment.environment_id",
+        "reason": "not_bound",
+    }))
+}
+
 /// Map a Bun bridge failure to the HTTP contract without echoing credentials or
 /// the bridge response body.
 fn sandbox_bridge_error(error: SandboxClientError) -> SwarmError {
-    tracing::warn!(error = %error, "bun sandbox bridge call failed");
+    error.warn("reserve_session_environment", None);
     let (status, upstream_code, reason) = match error {
         SandboxClientError::Unavailable(_) => (None, None, "unreachable"),
+        SandboxClientError::NotFound => {
+            (Some(404), Some("sandbox_not_found".to_owned()), "not_found")
+        }
         SandboxClientError::Rejected {
             status,
             code,

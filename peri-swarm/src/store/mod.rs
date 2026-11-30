@@ -26,6 +26,12 @@ use crate::domain::{
     TurnsWindow,
 };
 
+/// Upper bound of one `swarm_list_bindings` page.
+///
+/// Every listed environment needs one bridge observation, so the page is
+/// bounded independently of the caller's request.
+pub const MAX_BINDING_PAGE: u32 = 100;
+
 /// Failure classes of the store port. `Unavailable` and `Conflict` are reported,
 /// never retried silently.
 #[derive(Clone, Debug, thiserror::Error)]
@@ -313,6 +319,17 @@ pub struct SwarmItemPage {
     pub next_cursor: Option<u64>,
 }
 
+/// One logical environment binding (`swarm_bindings`).
+///
+/// The binding is keyed by the public environment id and records the most
+/// recent session that attached to it.
+///
+/// [`Self::logical_id`] is the **owning session id**. The empty string is the
+/// documented sentinel for an environment with no owning session: a standalone
+/// `POST /v1/agents/environments` environment is created with its identity and
+/// workspace only. No session may use `""` as its `logical_id`; the sentinel is
+/// never treated as a dangling binding and the first attaching session replaces
+/// it atomically (`swarm_create_hosted_session(require_existing = true)`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SwarmBindingRow {
     pub logical_env_id: String,
@@ -436,6 +453,24 @@ pub trait SwarmStore: Send + Sync {
         &self,
         logical_env_id: &str,
     ) -> Result<Option<SwarmBindingRow>, StoreError>;
+    /// 是否有任一 hosted session 引用该环境，与 binding 的属主无关。
+    async fn swarm_environment_in_use(&self, logical_env_id: &str) -> Result<bool, StoreError>;
+    /// 如果 binding 存在且没有 hosted session 引用，则原子删除。
+    async fn swarm_delete_binding_if_unreferenced(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<bool, StoreError>;
+    /// One keyset page over `logical_env_id` (the public environment id).
+    ///
+    /// `after` is exclusive in the selected order. Implementations clamp
+    /// `limit` to `1..=MAX_BINDING_PAGE` and return at most `limit + 1` rows so
+    /// the caller can derive `has_more` without a second query.
+    async fn swarm_list_bindings(
+        &self,
+        after: Option<&str>,
+        order: ItemOrder,
+        limit: u32,
+    ) -> Result<Vec<SwarmBindingRow>, StoreError>;
 
     /// Insert or replace one turn row.
     ///

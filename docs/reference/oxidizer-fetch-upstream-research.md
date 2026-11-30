@@ -1,6 +1,6 @@
 # Oxidizer `fetch` 上游核查
 
-状态：参考资料，不构成 Peri 的设计或工程规则。Peri 的现状与边界以代码、`docs/standards/` 和 `docs/design/` 为准。核查基于 Microsoft/oxidizer `main` 的提交 [`fa0cfd9`](https://github.com/microsoft/oxidizer/commit/fa0cfd9258f8469bafd1dcf423b2acff8ed3c4c0)（2026-10-04 读取）；发布版本与后续提交需重新核对。
+状态：历史研究，失效边界为 2026-11-24（Emscripten/WASM 构建链与 `peri-wasm` 已移除，见 #613），远程 Store 已迁移到 PostgreSQL（#597）。参考资料，不构成 Peri 的设计或工程规则。文中“Peri 当前请求边界”保留核查时的事实；涉及 `peri-wasm` 与 `turso_serverless` 的表述只作历史依据，现状以代码、`docs/standards/` 和 `docs/design/` 为准。核查基于 Microsoft/oxidizer `main` 的提交 [`fa0cfd9`](https://github.com/microsoft/oxidizer/commit/fa0cfd9258f8469bafd1dcf423b2acff8ed3c4c0)（2026-10-04 读取）；发布版本与后续提交需重新核对。
 
 ## 可确认的能力
 
@@ -26,12 +26,12 @@
 | ACP 请求/响应 | [`RequestRouter`](../../peri-acp/src/transport/request_router.rs)、[ACP 契约](../design/peri-acp-protocol.md) | pending、响应匹配、调用者 drop 和 transport close 是连接内状态；router 通过 owner token 防止旧句柄删除复用 ID 的新请求，不负责 Agent 执行结果。 |
 | Agent/turn 执行 | [`AgentStatus`](../../peri-acp-types/src/thread/types.rs)、[`TurnStatus`](../../peri-acp-types/src/event.rs)、[执行身份设计](../design/serverless-execution-identity.md) | 活跃、完成、取消、错误及执行接管由 Agent、Store 与协议层各自持有；HTTP 200 或 SSE EOF 不构成执行完成证据。 |
 
-其他 HTTP 消费方也没有一套同构语义：远程 MCP 在 [`rmcp` transport](../../peri-middlewares/src/mcp/client/transport.rs) 上显式使用 `reqwest::Client` 和 OAuth 包装；[Web 工具](../../mcp-packages/web/src/web_fetch.rs)、[artifact](../../mcp-packages/artifact/src/client.rs) 与 [Langfuse](../../langfuse-client/src/client.rs) 各有请求协议。远程 Store 生产路径使用 [`turso_serverless`](../../peri-resources/Cargo.toml)；该 crate 的 `reqwest` 仅为云端探测测试的 dev dependency，不能靠替换 Peri 自己的 HTTP client 覆盖其内部传输。
+其他 HTTP 消费方也没有一套同构语义：远程 MCP 在 [`rmcp` transport](../../peri-middlewares/src/mcp/client/transport.rs) 上显式使用 `reqwest::Client` 和 OAuth 包装；[Web 工具](../../mcp-packages/web/src/web_fetch.rs)、[artifact](../../mcp-packages/artifact/src/client.rs) 与 [Langfuse](../../langfuse-client/src/client.rs) 各有请求协议。退役前的远程 Store 生产路径使用 [`turso_serverless`](../../peri-resources/Cargo.toml)，该路径其后已迁移到 PostgreSQL（见 [peri-resources 代码索引](../code-index/peri-resources.md)）；该 crate 的 `reqwest` 仅为云端探测测试的 dev dependency，不能靠替换 Peri 自己的 HTTP client 覆盖其内部传输。
 
-本仓库包含 `peri-wasm`（`wasm32-unknown-emscripten`）；[Serverless 执行环境身份](../design/serverless-execution-identity.md) 描述其 Node/Bun/workerd 宿主路径，并明确普通浏览器不直接使用这条 Node socket 路线。故 Browser Fetch 与 WASI Preview 2 属于潜在后续目标，不是这条已批准目标路径的直接替换后端。`peri-wasm` 的构建结果和依赖闭包以该 crate 的实际构建验证为准，本文没有替它宣称编译通过。
+退役前本仓库包含 `peri-wasm`（`wasm32-unknown-emscripten`，已随 #613 移除）；[Serverless 执行环境身份](../design/serverless-execution-identity.md)（历史设计）描述其 Node/Bun/workerd 宿主路径，并明确普通浏览器不直接使用这条 Node socket 路线。故 Browser Fetch 与 WASI Preview 2 属于潜在后续目标，不是这条已批准目标路径的直接替换后端。该 crate 的构建结果和依赖闭包以其退役前的实际构建验证为准，本文没有替它宣称编译通过。
 
 ## 判断与建议
 
-**现在不宜只为「统一请求状态」建立 `peri-request`。** `fetch` 的类型和 pipeline 表达 HTTP 请求，不表达 ACP pending、模型流完成、Agent 终态或执行恢复；把这些状态装进一个包会跨越现有所有权边界。把所有 HTTP 消费方一次迁到 `fetch` 也不能解决 `rmcp` 与 `turso_serverless` 的具体传输依赖，反而会把上游的时钟、pool、pipeline 和错误策略引进模型核心。
+**现在不宜只为「统一请求状态」建立 `peri-request`。** `fetch` 的类型和 pipeline 表达 HTTP 请求，不表达 ACP pending、模型流完成、Agent 终态或执行恢复；把这些状态装进一个包会跨越现有所有权边界。把所有 HTTP 消费方一次迁到 `fetch` 也不能解决当时 `rmcp` 与 `turso_serverless` 的具体传输依赖，反而会把上游的时钟、pool、pipeline 和错误策略引进模型核心。
 
 若近期目标是让模型 HTTP/SSE 在另一个 Wasm 宿主运行，先在 `peri-model` 现有 seam 上做一个最小垂直切片：把请求 DTO 改为与 `reqwest` 无关的 method、URL、headers、body，并保持凭据只在 transport/adapter 边界可见；注入目标后端，验证真正的流式响应、取消、错误映射、重试后重建请求、SSE 完成与中断。随后按真实第二个生产消费方（例如远程 MCP）评估是否提取仅承载 HTTP request/response stream 的独立 crate；若提取，业务状态仍归各自模块。浏览器目标须先解决 `Send` future；WASI 目标须先验证宿主提供的 HTTP 能力与依赖树。`fetch` 可作为此切片的候选实现，现有证据不足以直接选为 Peri 的统一底座。

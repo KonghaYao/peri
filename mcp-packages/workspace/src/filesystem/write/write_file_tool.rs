@@ -17,6 +17,7 @@ pub(super) const DRAFT_TARGET_MISMATCH: &str =
 #[derive(Debug)]
 pub struct WriteFileTool {
     pub cwd: String,
+    confined: bool,
     /// 失败草稿存储（进程级内存）。
     pub(super) drafts: Option<Arc<Mutex<DraftStore>>>,
 }
@@ -27,10 +28,18 @@ impl WriteFileTool {
         Self::with_draft(cwd, true)
     }
 
+    pub(crate) fn with_policy(cwd: impl Into<String>, confined: bool) -> Self {
+        Self {
+            confined,
+            ..Self::new(cwd)
+        }
+    }
+
     /// 测试注入构造:enabled=false 时完全禁用草稿(不创建 store)
     pub(crate) fn with_draft(cwd: impl Into<String>, enabled: bool) -> Self {
         Self {
             cwd: cwd.into(),
+            confined: false,
             drafts: enabled.then(|| Arc::new(Mutex::new(DraftStore::new()))),
         }
     }
@@ -217,7 +226,7 @@ impl BaseTool for WriteFileTool {
                 "The 'file_path' parameter is required for the Write tool.",
             )
         })?;
-        let target = super::super::resolve_path(&self.cwd, file_path);
+        let target = super::super::resolve_path_with_policy(&self.cwd, file_path, self.confined)?;
         let target_id = target.to_string_lossy().to_string();
         let content = input["content"]
             .as_str()

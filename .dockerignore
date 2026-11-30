@@ -13,3 +13,5 @@ spec/
 .env
 .env.*
 deploy/config/peri-swarm/settings.json
+deploy/peri-swarm-mini/.env
+deploy/peri-swarm-mini/config/settings.json

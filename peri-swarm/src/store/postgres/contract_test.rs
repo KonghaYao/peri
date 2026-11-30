@@ -508,6 +508,49 @@ async fn usage_observations_touch_only_usage_json() {
     fixture.close().await;
 }
 
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn environment_delete_preserves_hosted_references_and_removes_an_unreferenced_binding_once() {
+    let Some(fixture) = TestSchema::create().await else {
+        return;
+    };
+    let store = fixture.store().await;
+    let id = "env-standalone";
+    let binding = binding(id, "");
+    store.swarm_put_binding(binding.clone()).await.unwrap();
+    let mut reference = session("another-session", "/workspace");
+    reference.environment = EnvironmentRef {
+        kind: EnvironmentKind::OpenAiHosted,
+        id: Some(id.to_owned()),
+    };
+    store.swarm_upsert_session(reference.clone()).await.unwrap();
+
+    assert!(store.swarm_environment_in_use(id).await.unwrap());
+    assert!(!store.swarm_environment_in_use("env-other").await.unwrap());
+    assert!(!store
+        .swarm_delete_binding_if_unreferenced(id)
+        .await
+        .unwrap());
+    assert_eq!(store.swarm_get_binding(id).await.unwrap(), Some(binding));
+
+    // 同一个 id 的非 hosted 行不算引用。
+    reference.environment.kind = EnvironmentKind::None;
+    store.swarm_upsert_session(reference).await.unwrap();
+    assert!(!store.swarm_environment_in_use(id).await.unwrap());
+    assert!(store
+        .swarm_delete_binding_if_unreferenced(id)
+        .await
+        .unwrap());
+    assert!(store.swarm_get_binding(id).await.unwrap().is_none());
+    assert!(!store
+        .swarm_delete_binding_if_unreferenced(id)
+        .await
+        .unwrap());
+
+    store.close().await.expect("close");
+    fixture.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn delete_session_is_atomic_and_reassigns_bindings() {

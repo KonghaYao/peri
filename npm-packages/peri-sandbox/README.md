@@ -4,7 +4,12 @@
 
 `peri-sandbox` 同时是 `@peri-code/sdk/sandbox` 的官方 adapter 实现。`createPeriSandboxAdapter()` 返回结构化满足 `SandboxAdapter` 契约的对象，由宿主注入 `SandboxManager`；`peri-sandbox` 不 import SDK 类型，兼容性由 SDK 侧测试保证。adapter 是 SDK 与具体 sandbox 实现之间的交界：SDK 只定义契约与按 `sandboxId` 的资源注册表，进程、workspace 与 MCP descriptor 由本包产生。
 
-> 开发预览。macOS 使用 SRT + 进程组；Linux 使用 `systemd-run` transient unit 保留 cgroup 的 CPU/内存/进程数限制。适用于本机开发隔离，不是生产级多租户安全边界。
+> 开发预览。macOS 使用 SRT + 进程组；Linux 默认使用 `systemd-run` transient unit 保留 cgroup 的 CPU/内存/进程数限制，也可用 `PERI_SANDBOX_PROVIDER=process-group` 在容器内以进程组运行（无 cgroup 限制）。适用于本机开发隔离，不是生产级多租户安全边界。
+
+Sandbox provider 启动 workspace MCP 时会传入 `--workspace <物理路径> --confine-to-workspace`。
+Read（含图片）、Write、Edit、Glob 和 `folder_operations` 应使用 workspace 相对路径（例如 `hello.txt`）；
+只有规范化后仍在物理根内的绝对路径才可用。
+此开关不改变 Peri session 的 cwd，也不约束 Grep 或 Bash；它们仍受实际部署的 SRT/OS 策略限制。
 
 ## 适合什么场景
 
@@ -18,8 +23,8 @@
 ## 要求
 
 1. Node.js >= 22.12.0，macOS 或 Linux（非 root）。
-2. Linux 需要可用的 systemd user session（`systemd-run --user`）；macOS 需要系统自带的 `sandbox-exec`。
-3. 本机已安装 Peri（默认 `~/.peri/peri`，可用 `PERI_PATH` 指定）。
+2. Linux 默认需要可用的 systemd user session（`systemd-run --user`）；容器部署改用 `PERI_SANDBOX_PROVIDER=process-group`（需要 `bwrap`、`socat`、`bash`）且不需要 systemd/cgroup。macOS 需要系统自带的 `sandbox-exec`。
+3. 本机已安装支持 `mcp-start --confine-to-workspace` 的 Peri（默认 `~/.peri/peri`，可用 `PERI_PATH` 指定）。
 4. SRT 随 npm 依赖安装（`@anthropic-ai/sandbox-runtime` 0.0.81），无需单独安装。
 
 ## 安装
@@ -75,7 +80,7 @@ await sandbox.close({ deleteData: true }); // 停止并删除 <sandboxRoot>
 
 ## 本地 swarm 服务（dev:swarm）
 
-`peri-sandbox` 自带一个 loopback HTTP 服务，把「逻辑环境 → 沙箱」的映射、懒启动、
+`peri-sandbox` 自带一个默认 loopback 的 HTTP 服务，把「逻辑环境 → 沙箱」的映射、懒启动、
 MCP 反向代理和空闲回收放在一个进程里，供 `peri-swarm` 网关使用。单实例 API 仍是
 权威：本服务只加路由与生命周期编排。
 
@@ -99,11 +104,16 @@ bun run dev:swarm
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `PERI_SWARM_BUN_BIND` | `127.0.0.1:8081` | `host:port`，只接受 loopback |
-| `PERI_SWARM_BUN_TOKEN` | 未设置 | 设置后 `/v1/*` 与 `/sandboxes/*` 要求 `Bearer` |
+| `PERI_SWARM_BUN_BIND` | `127.0.0.1:8081` | `host:port`；默认只接受 loopback |
+| `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK` | 未设置 | `1/true/yes/on` 时才允许非 loopback；其他值启动失败 |
+| `PERI_SWARM_BUN_TOKEN` | 未设置 | 设置后 `/v1/*` 与 `/sandboxes/*` 要求 `Bearer`；非 loopback 绑定时必填 |
+| `PERI_SANDBOX_PROVIDER` | `auto` | `auto`（darwin=进程组、linux=systemd）\| `systemd` \| `process-group` |
 | `PERI_SWARM_SANDBOXES_ROOT` | `~/.peri-swarm/sandboxes` | 绝对路径，启动时创建/校验 0700 |
 | `PERI_SWARM_IDLE_MS` | 1800000（30 分钟） | 空闲回收阈值；`0` 关闭 |
 | `PERI_PATH` / `PERI_SANDBOX_SETTINGS` | 沿用既有语义 | 沙箱内 Peri 路径与 settings |
+
+非 loopback 绑定必须同时满足两个条件：显式 opt-in 与非空 token。外层 Bearer 是唯一鉴权，
+TLS 由前面的可信 ingress 终止；不要直接把服务暴露到不可信网络。
 
 | 路由 | 行为 |
 | --- | --- |
@@ -134,6 +144,42 @@ bun run dev:swarm
 
 与网关的接线、双 Loom 库与恢复边界见
 [Peri Swarm 本地开发宿主](../../docs/design/peri-swarm.md)。
+
+## 容器模式（单镜像）
+
+`dev:swarm` 可以原样打进独立容器：一个容器（单副本、有状态）承载多个 sandbox，每个逻辑环境在
+`<PERI_SWARM_SANDBOXES_ROOT>/<sandboxId>/` 下拥有 `workspace/` 与 `home/`，服务重启后复用目录。
+容器内没有 systemd user manager 与 cgroup 委派，必须显式选择进程组 provider：
+
+```bash
+PERI_SANDBOX_PROVIDER=process-group
+PERI_SWARM_BUN_BIND=0.0.0.0:8081
+PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK=1
+PERI_SWARM_BUN_TOKEN=<outer token>
+PERI_SWARM_SANDBOXES_ROOT=/var/lib/peri-sandbox/s
+```
+
+- 沙箱根目录越短越好：SRT 把代理 socket 放在 `<sandbox home>/tmp`，AF_UNIX 路径上限
+  108 字节；`/var/lib/peri-sandbox/sandboxes` 实测到 111 字节，容器启动即以
+  “Failed to create bridge sockets” 失败。
+
+- 入口是 Bun（`Bun.serve`），镜像需要 `bwrap`、`socat`、`bash` 与 Peri 二进制；进程组 provider
+  的 `doctor` 会检查这四项。bwrap 需要非 root 用户与可用的 user namespace。建议同时安装
+  `ripgrep`：SRT 在 Linux 上用它扫描子目录中的 deny path，缺失时只告警并缩小 deny 覆盖。
+- 每个 sandbox 的 `TMPDIR` 为 `<sandbox home>/tmp`，`CLAUDE_CODE_TMPDIR` 为
+  `<sandbox home>/tmp/claude`；停止实例时 workspace/home 按既有语义保留。
+- 持久卷应覆盖 `PERI_SWARM_SANDBOXES_ROOT` 与 `HOME`；容器重建不丢 workspace。
+- MCP 端点仍走服务自身的 `/sandboxes/{logicalEnvId}/mcp` 反向代理；外层 Bearer 由网关持有，
+  代理会剥离它并注入该 sandbox 的内层 token。
+- 只支持单副本：bindings、进程组与内存中的内层 token 都是进程内状态，多副本会分裂同一逻辑环境。
+
+已知限制：
+
+| 限制 | 说明 |
+| --- | --- |
+| 无 cgroup 限制 | `profile.memoryMax`、`tasksMax`、`cpuQuota` 在进程组 provider 下不生效；需要硬限制时用 systemd provider 或宿主机外部配额 |
+| 共享 `/tmp` 可见性 | Linux policy 仍允许读 `/tmp`、写 `/tmp/claude`；同一容器内的 sandbox 共享该路径的可见性，敏感数据不要放共享 `/tmp` |
+| 单服务实例 | 有状态、不可水平扩容；空闲回收只在当前 Bun 进程内保留冷态路由 |
 
 ## 与 SDK 集成
 
@@ -440,7 +486,7 @@ profile 内必填 `runtimeReadPaths`、`memoryMax`、`tasksMax`、`cpuQuota`；`
 2. 公共 policy 不自动放行 Peri 的父目录。需要 `sandbox-exec` 搜索 `<dir>/peri` 的调用方通过 `StartSandboxOptions.allowPeriBinaryDirectory` 或 profile 的 `runtimeReadPaths` 显式请求；目录级放行会让其中其他文件对沙箱可读，因此只应把二进制放在专用目录：本地开发用 `<repo>/target/debug/peri`，生产部署用专用 bin 目录。开启该选项时，默认布局 `~/.peri/peri` 会使 `~/.peri` 对沙箱可读；若该目录保存 `settings.json` 等配置，请把二进制移到专用目录。
 3. `<sandboxRoot>` 下的 `policy.json`、`token`、`.lock`、`diagnostics/` 不在 `allowRead` 中；宿主进程本身仍能读取。
 4. 网络：按域名严格 allowlist，`strictAllowlist: true`，不允许 URL 或通配符，Unix socket 默认拒绝。
-5. Linux 用 cgroup 提供 CPU/内存/进程数硬限制；macOS 没有等价硬限制，double-fork/setsid 后代可能逃逸进程组。
+5. Linux 的 systemd provider 用 cgroup 提供 CPU/内存/进程数硬限制；进程组 provider（容器模式）没有等价硬限制；macOS 同样没有，且 double-fork/setsid 后代可能逃逸进程组。
 6. token 默认只在内存；不要写入日志、提交到 Git 或交给不可信租户。
 7. 本包提供本机开发隔离，不承诺生产级多租户安全边界；需要强隔离时使用独立 VM 或容器。
 
@@ -449,9 +495,11 @@ profile 内必填 `runtimeReadPaths`、`memoryMax`、`tasksMax`、`cpuQuota`；`
 | 平台 | 机制 | 已知限制 |
 | --- | --- | --- |
 | macOS | SRT + `sandbox-exec` + detached 进程组 | 没有 cgroup 等价的 CPU/内存/进程数硬限制；后代可能逃逸进程组 |
-| Linux | `systemd-run --user` transient unit（`KillMode=control-group`、`PrivateTmp=yes`、`CollectMode=inactive-or-failed`），按 profile 设置 cgroup 限制 | 宿主被 SIGKILL 后 unit 依赖 stdio EOF 退出；若 unit 仍存活，下次启动返回 `conflict`，需人工 `systemctl --user stop` |
+| Linux（默认） | `systemd-run --user` transient unit（`KillMode=control-group`、`PrivateTmp=yes`、`CollectMode=inactive-or-failed`），按 profile 设置 cgroup 限制 | 宿主被 SIGKILL 后 unit 依赖 stdio EOF 退出；若 unit 仍存活，下次启动返回 `conflict`，需人工 `systemctl --user stop` |
+| Linux（`process-group`） | SRT CLI + detached 进程组，`HOME`/`TMPDIR` 位于 sandbox 目录内 | 无 cgroup 硬限制；宿主被 SIGKILL 后可能残留进程组，下次启动按 `.lock` 的 pid 校验处理 |
 
-`doctor` 只报告残留 `peri-sbx-*` unit 与陈旧 `.lock`，不自动清理。Windows 不支持。
+`doctor` 只报告残留 `peri-sbx-*` unit 与陈旧 `.lock`，不自动清理。进程组模式的 `doctor` 检查
+Linux 非 root、SRT 版本/seccomp helper、`bwrap`/`socat`/`bash` 可执行与 Peri hash。Windows 不支持。
 
 ## CLI（附录）
 
@@ -460,7 +508,7 @@ CLI 是同一套 API 的薄封装；正常集成优先使用编程式 API。
 | 命令 | 作用 |
 | --- | --- |
 | `peri-sandbox init [--settings /absolute/settings.json]` | 写入 settings（0600）与 `sandboxes/`（0700），固化 Peri 路径与 SHA-256 |
-| `peri-sandbox doctor [--settings /absolute/settings.json]` | 检查平台、Peri hash、SRT/seccomp、cgroup 或 `sandbox-exec`；只报告，不清理 |
+| `peri-sandbox doctor [--settings /absolute/settings.json]` | 检查平台、Peri hash、SRT/seccomp、cgroup 或 `sandbox-exec`（进程组模式检查 `bwrap`/`socat`/`bash`）；只报告，不清理 |
 | `peri-sandbox run [--settings ...] [--sandbox-id sbx_... \| --session-key key] [--port n] [--profile name]` | 启动一个实例，写 `<sandboxRoot>/token`（0600），打印 `{ id, mcpUrl, workspacePath, tokenFile }`，前台等待 SIGTERM/SIGINT |
 
 `run` 是唯一默认把 token 写入文件的入口；编程式 API 只有显式传 `tokenFile` 才落盘。

@@ -48,18 +48,7 @@ where
         .await
         .with_context(|| format!("cannot bind MCP HTTP listener at {host}:{port}"))?;
     let shutdown = CancellationToken::new();
-    let mut config = StreamableHttpServerConfig::default();
-    config.legacy_session_mode = true;
-    config.cancellation_token = shutdown.clone();
-    if allowed_hosts.iter().any(|value| value == "*") {
-        config = config.disable_allowed_hosts();
-    } else if !allowed_hosts.is_empty() {
-        let hosts = ["localhost", "127.0.0.1", "::1"]
-            .into_iter()
-            .map(str::to_owned)
-            .chain(allowed_hosts.iter().cloned());
-        config = config.with_allowed_hosts(hosts);
-    }
+    let config = http_server_config(allowed_hosts, shutdown.clone());
     let service: StreamableHttpService<S, LocalSessionManager> =
         StreamableHttpService::new(factory, Default::default(), config);
     let router = axum::Router::new().nest_service("/mcp", service);
@@ -70,6 +59,27 @@ where
         })
         .await
         .context("MCP HTTP server failed")
+}
+
+/// Standalone transport 的 Streamable HTTP 配置；测试经同一入口启动服务，
+/// 避免回归用例与生产配置漂移。
+fn http_server_config(
+    allowed_hosts: &[String],
+    cancellation_token: CancellationToken,
+) -> StreamableHttpServerConfig {
+    let mut config = StreamableHttpServerConfig::default();
+    config.legacy_session_mode = true;
+    config.cancellation_token = cancellation_token;
+    if allowed_hosts.iter().any(|value| value == "*") {
+        config = config.disable_allowed_hosts();
+    } else if !allowed_hosts.is_empty() {
+        let hosts = ["localhost", "127.0.0.1", "::1"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(allowed_hosts.iter().cloned());
+        config = config.with_allowed_hosts(hosts);
+    }
+    config
 }
 
 async fn shutdown_signal() {
@@ -87,3 +97,7 @@ async fn shutdown_signal() {
     }
     let _ = tokio::signal::ctrl_c().await;
 }
+
+#[cfg(test)]
+#[path = "standalone_test.rs"]
+mod tests;

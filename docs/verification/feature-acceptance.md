@@ -19,12 +19,6 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
   ./scripts/cargo-rmcp-patched.sh test --locked -p peri-resources --lib -- --ignored sessions::remote::
 ```
 
-在 PostgreSQL 19 上，SDK 已分别通过 TCP 和 Neon 兼容 HTTP 验证。两个独立 Bun 进程运行完整 WASM ACP，
-前一进程通过 `session/new` 创建会话，后一进程通过 `session/load` 恢复了相同 ID。
-完整 WASM ACP 的会话与生命周期 smoke 均通过，覆盖两个连接独立取消、正常关闭及重启后的回复回放。
-打包 SDK 的 WASM 集成测试通过 2 项、24 个断言。
-空投递队列的 WASM 修正也经过原生 `peri-agent --lib` 验证，1,603 项通过、5 项忽略。
-
 | ID | 实现状态 | 契约 | 证据或缺口 | 验证状态 |
 | --- | --- | --- | --- | --- |
 | F-CORE-001 | 源码存在 | [契约](../design/architecture.md) | [源码](../../peri-agent/src/agent/stages/react_loop.rs)；[相关测试](../../peri-agent/src/agent/stages/loop_lifecycle_test.rs)；缺口：RCRA 循环：已有相关测试入口；精确断言覆盖和外置场景需对账 | 未复验 |
@@ -244,6 +238,34 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-SWARM-016 | 源码存在 | [契约](../design/peri-swarm.md) | [源码](../../peri-swarm/src/domain/official.rs)、[实时](../../peri-swarm/src/actor/reader.rs)、[回放](../../peri-swarm/src/service/mod.rs)；[测试](../../peri-swarm/src/actor/reader_test.rs)、[回放用例](../../peri-swarm/src/service/in_memory_test.rs)、[历史多行](../../peri-swarm/src/actor/service_test.rs)；[证据](peri-swarm-official-text-delta-2026-11-26.md)；缺口：reasoning delta 未实现；回放无 chunk 边界；历史同 itemId 多条 complete 行未测；added 首段去重未用真实客户端验证；关闭-广播窄竞态未复现 | 实时 85 chunk / 回放 1 条 336 字符全文 delta 在本地 Compose 单 turn 实测；`72c10cfe9` 上 lib 421 / it 115 / 27 ignored 与 PG 20 通过；未验证项不构成验收 |
 | F-SWARM-017 | 源码存在 | [契约](../design/peri-swarm-dashboard.md) | [源码](../../peri-swarm/dashboard/src/main.rs)、[状态机](../../peri-swarm/dashboard/src/app.rs)、[HTTP 客户端](../../peri-swarm/dashboard/src/api.rs)；[测试](../../peri-swarm/dashboard/src/app_test.rs)、[配置](../../peri-swarm/dashboard/src/config_test.rs)、[API](../../peri-swarm/dashboard/src/api_test.rs)、[鼠标命中](../../peri-swarm/dashboard/src/ui/mouse_test.rs)、[live smoke（ignored）](../../peri-swarm/dashboard/tests/live_gateway.rs)；缺口：人工 TUI 走查未覆盖发送、审批、退出登录；自动 live smoke 只覆盖只读 health + 列表；无像素快照；500 条上限与长时间轮询未压测；真实 401/409/502 信封未验证；Session log 分页器仅在本地 stub 数据源上做过 pty 点击验证，未在真实网关验证；固定宽度分页器与本地排序已在本地 120 条 stub 上完成 pty 验证，未在真实网关验证。观测与查询见 F-SWARM-018 | crate check/test/clippy/fmt 与静态门通过；组件 548 + 74、dashboard 333 passed / 0 failed / 1 ignored（观测页加入后的当前全量）；真实网关只读 live smoke 通过；真实 pty 人工走查列表/设置/详情/标签点击与一次 create/edit/delete 通过，发现并修复详情页标签点击偏移（回归测试覆盖）；按钮改为 Primary 填充块 / Secondary·Danger 纯文字，抓屏不再出现方括号按钮；Session log 的 `Load more` 已替换为客户端分页器（每页 10 条，末页 `Next ›` 按 50 条步长追加至 500）；分页控件改为固定字符宽度（页码带预留最宽窗口，翻页时 `Next ›` 不移动），列表改为按 `last_active_at` 降序、同值 `created_at` 降序稳定排序，二者由单元/渲染命中测试覆盖；固定宽度分页器与本地排序另在本地 120 条 stub 上完成 pty 走查（12 页时 `Next ›` 同列、最新在前、末页不追加） |
 | F-SWARM-018 | 源码存在 | [dashboard 契约](../design/peri-swarm-dashboard.md)、[网关用量契约](../design/peri-swarm.md) | [usage 领域](../../peri-swarm/src/domain/usage.rs)、[usage 聚合](../../peri-swarm/src/service/usage.rs)、[usage 投影](../../peri-swarm/src/actor/reader.rs)、[OTel](../../peri-swarm/src/telemetry.rs)、[HTTP 遥测](../../peri-swarm/src/http/telemetry.rs)、[部署 compose](../../deploy/docker-compose.yml)、[OpenObserve 初始化](../../deploy/init/openobserve-users.sh)、[dashboard 观测客户端](../../peri-swarm/dashboard/src/observability.rs)、[查询规则](../../peri-swarm/dashboard/src/query.rs)；[测试](../../peri-swarm/src/domain/usage_test.rs)、[遥测配置](../../peri-swarm/src/telemetry_test.rs)、[访问日志](../../peri-swarm/src/http/telemetry_test.rs)、[观测客户端](../../peri-swarm/dashboard/src/observability_test.rs)、[指标页状态](../../peri-swarm/dashboard/src/app/metrics_test.rs)、[查询页状态](../../peri-swarm/dashboard/src/app/query_test.rs)；缺口：Agent metrics 未对真实网关做端到端页面验证；Query 未对真实 OpenObserve 做端到端页面验证；完整 Compose 栈未跑；观测页无人工 TTY 走查；Postgres usage SQL 未对真实数据库运行；p95 为 histogram 桶内近似；OSS dashboard 账号可写；`openobserve-init` 不轮换密码、默认保留策略未配置；两副本 `service.instance.id` 未验证；5s shutdown 上限不完全可靠 | 阶段 2 网关 460 unit + 127 integration passed / 29 ignored；阶段 3 480 unit + 128 integration（608 passed）/ 29 ignored，OTLP stub 收到三类信号且无敏感泄漏；阶段 5a/5b/6a dashboard 240/290/333 passed / 1 ignored；隔离 compose project 验证 OpenObserve healthy、初始化幂等、OTLP 写入 200 可搜、dashboard 账号写入探针 200；未验证项不构成验收 |
+| F-SWARM-019 | 源码存在 | [契约](../design/peri-swarm.md) | [源码](../../peri-swarm/src/http/handlers.rs)、[路由](../../peri-swarm/src/http/mod.rs)、[服务](../../peri-swarm/src/service/environments.rs)、[生产适配器](../../peri-swarm/src/gateway/rivet_service.rs)、[Bun 客户端](../../peri-swarm/src/sandbox/client.rs)、[响应领域](../../peri-swarm/src/domain/environment.rs)、[绑定哨兵](../../peri-swarm/src/store/mod.rs)；[测试](../../peri-swarm/tests/it/openai_environments_test.rs)、[Bun 客户端](../../peri-swarm/src/sandbox/client_test.rs)、[状态映射](../../peri-swarm/src/service/environments.rs)、[内存分页](../../peri-swarm/src/store/memory_test.rs)、[SQL 哨兵](../../peri-swarm/src/store/postgres/sql_test.rs)；缺口：未用真实官方 SDK 调用 environments；`files` 仍返回 501；会话删除后无独立属主标记；idle 回收、多副本同 id 竞争与 amd64 未验证 | 历史基线（本行结尾新增 Part B 范围说明）：lib 502 passed / 21 ignored、it 140 passed / 8 ignored（openai_environments 12 项覆盖官方形状、422 字段路径、分页与 `type` 过滤、状态投影、attach 与桥失败）；PG 契约 21 passed（真实 Compose PostgreSQL，含新增 keyset）；新增 `RivetSwarmService` 委派回归（此前真实栈落到 trait 默认裸 503）；真实 Compose 栈实测 201 pending → 桥 reserved → 会话复用同一 sandboxId → agent 经 MCP 执行 Bash（uid 10001，workspace 写入 `GATEWAY_MCP_OK`），items 记录 tool_call/tool_result，字段 422 / 空集合 201 / `files` 501；独立镜像跨容器验证 healthz、冷快照、真实 Bash、重启持久化、同 id 复用与 `deleteData` 后 404；[证据](peri-swarm-sandbox-service-2026-11-28.md)；未验证项不构成验收 |
+
+Part B（基线 `a5170b1c4` 加本次工作树变更）：[会话生命周期用例](../../peri-swarm/tests/it/openai_hosted_lifecycle_test.rs)覆盖 hosted GET 的实时状态和运行 ID、桥失败降级、`sessions.list` 仍为 `state=null`、空 update 无桥请求，以及单会话和共享会话删除。[环境删除用例](../../peri-swarm/tests/it/openai_environments_delete_test.rs)覆盖哨兵、重复 404、引用 409、桥失败保留绑定及桥 404；[内存 store 用例](../../peri-swarm/src/store/memory_test_environments.rs)核对引用而非属主。本地 `peri-swarm` 全套为 510 单测、150 集成通过，29 条 ignored；其中两组环境/hosted 集成 29 条、桥客户端 11 条也分别通过。真实 PostgreSQL 删除与真实桥的启停未在本轮执行。历史记录中的两条 `logical-env-state-*` 绑定尚未在本轮处理：上线后由运营确认无会话引用且桥返回 `404 sandbox_not_found`，再用新 DELETE 清理。
+
+Repair round 1（基线 `a5170b1c4` 加本次工作树修复）：hosted/environment HTTP 集成 33 条通过，覆盖身份或 `runId` 无效时的降级、DELETE 的两类 404、未配置桥时保留绑定、会话停机失败仍删除以及删除非属主。桥客户端、内存引用与两条预留后写入失败的清理检查共 16 条通过。`peri-swarm` 全套为 512 单测、154 集成通过，0 失败、30 条 ignored。新增的 [PostgreSQL 条件删除契约](../../peri-swarm/src/store/postgres/contract_test.rs) 已编译；因未配置 `PERI_TEST_POSTGRES_URL`，未连接真实数据库执行。
+
+独立复验补充（同一基线）：在真实 Compose PostgreSQL 的私有 schema 上执行了条件删除契约（hosted 引用保留绑定、非 hosted 不计数、无引用删除一次、第二次返回 false，fixture 已 `DROP`）；A–E 检查通过。真实 Bun 桥启停、真实 SRT、浏览器 UI 与镜像重建仍留待上线验收。
+
+Live acceptance（基线 `a5170b1c4` 加本次工作树变更，2026-11-29）：以 `--no-cache` 重建 `rust-build-peri` 阶段、重建 `peri-sandbox:local` 并强制重建 `peri-sandbox` 容器后执行。镜像内 `/usr/local/bin/peri mcp-start --help` 含 `--confine-to-workspace`，容器内运行进程的命令行确认为 `peri mcp-start peri --capability workspace --stdio --confine-to-workspace --workspace …`。在容器内用真实 MCP 协议调用 workspace 工具：`Write /tmp/peri-confine-escape.txt`、`Write ../escape-rel.txt`、经 `link -> /tmp` 符号链接写入以及 `Read /etc/hostname` 均返回 `path is outside the workspace root … use a relative path`，且目标文件不存在；相对路径 `rel.txt` 与工作区内含 `sub/../` 的绝对路径均成功。经 peri-chat（`POST /api/conversations`、`POST /api/conversations/{id}/messages`）的真实 turn 中，模型对 `/tmp/peri-escape-live.txt` 的 Write 返回同一错误，`rel-live.txt` 写入并读回 `ok-live`；网关 `GET /v1/agents/sessions/{id}` 采样到 `cold → starting → ready`（`runId run_3dd2f0f7…`），浏览器中沙箱面板的状态值渲染为 `就绪`、Run ID、sandboxId 与 workspacePath。会话 DELETE 后，桥内匹配进程数 13 → 0，workspace 文件仍保留；store 事务会 reassign 或删除绑定，因此随后环境 GET/DELETE 为 404 属预期（纠正早前“会话删除保留绑定”的记述）。环境 DELETE 实时路径：有会话引用时 409 `environment_in_use`，会话删除后 404，预留未启动且无引用时 200 `{deleted:true}`；两条 `logical-env-state-*` 历史绑定已按此清理，环境列表归零。peri-chat 创建失败清理用隔离 mock 上游验证：environment 201、session 500（SDK 重试两次）、随后 `DELETE /v1/agents/environments/env_mock_1` 200，接口返回 502 且未持久化会话。清理后桥 `bindings.json` 为空、本地会话 6 + 2 hidden、上游列表 206 不变。未验证：真实 SRT/systemd/macOS provider 的非容器启动、amd64、registry/TLS、多副本同 id 竞争、环境 DELETE 的 TOCTOU 窗口、`observe_detail` 响应体上限与降级告警的完整口径；Grep 与 Bash 不受工作区约束。
+
+### 沙箱环境块工作目录修复（2026-11-29）
+
+hosted 会话的环境块原先按会话 `cwd`（网关宿主路径）渲染，与 workspace 工具实际
+执行的沙箱根不一致。网关现在在内部 `workspace` 条目的
+`_meta["peri.workspacePath"]` 携带绑定路径，ACP 只把它用于环境块渲染；会话 `cwd`
+与 MCP 流量不变。真实 peri-chat turn 中环境块、`pwd` 与 `sandbox.workspacePath`
+三者逐字符相等，会话 `cwd` 仍为 `/var/lib/peri-swarm/workspace/<id>`；证据与
+残余见 [验收记录](swarm-sandbox-prompt-cwd-2026-11-29.md)。
+
+### PR #632 CodeRabbit 修复（2026-11-29）
+
+在 `feat/sandbox-confinement-lifecycle` 上分两轮修复评审问题：
+
+1. **Glob 符号链接前缀越界**：[Glob 工具](../../mcp-packages/workspace/src/filesystem/glob/glob_files_tool.rs) 在 confined 模式下对收窄后的实际遍历根重新 `canonicalize`，并校验仍以 canonical **工作区根**（而非搜索根 `search_root`）为前缀；越界返回既有 `path is outside the workspace root …` 约束错误，遍历根不存在时回退全遍历，其它解析错误返回 `Unresolved`。非 confined 行为不变，工作区内 symlink 前缀（含跨子目录）仍可收窄。回归用例在 [glob_more_test.rs](../../mcp-packages/workspace/src/filesystem/glob_more_test.rs)：`test_glob_confined_rejects_symlink_prefix_escape`（覆盖不传 `path` 与 `path="."`）、`test_glob_confined_allows_symlink_prefix_inside_workspace`、`test_glob_confined_symlink_prefix_from_subdirectory_stays_inside_workspace`、`test_glob_unconfined_traverses_symlink_prefix_outside`。
+2. **create_session 持久化失败后的清理策略**：[service.rs](../../peri-swarm/src/actor/service.rs) 在新预留的 hosted create 报错后分类处理：`Conflict`（确定性回滚）直接释放本次预留；其它错误复核会话行——行引用本次预留的环境则保留，引用其它环境则释放本次预留，复核不存在或读失败（`COMMIT` 结果未知）保留沙箱；错误映射不变。用例 `test_create_session_keeps_sandbox_when_the_hosted_commit_landed_despite_an_error`、`test_create_session_releases_the_reservation_when_the_visible_row_belongs_to_another_environment`、`test_create_session_releases_the_reservation_after_a_deterministic_conflict`、`test_create_session_keeps_sandbox_when_absence_cannot_prove_the_commit_rolled_back`、`test_create_session_keeps_sandbox_when_the_recheck_read_fails`。
+3. **delete_session 仅在 binding 不存在时关闭沙箱**：删除事务后 `Ok(Some(_))` 一律不关闭（含同 id 替换会话并发 create 重新占用 binding），`Err(_)` 告警且不关闭。用例 `test_delete_session_stops_the_sandbox_when_the_binding_is_gone`、`test_delete_session_keeps_the_sandbox_when_the_binding_moved_to_another_session`、`test_delete_session_keeps_the_sandbox_when_a_same_id_replacement_reoccupied_the_binding`，均在同一 [cleanup 测试文件](../../peri-swarm/src/service/environments_cleanup_test.rs) 用假 store/client 记录停机调用。
+
+验证（本地 macOS arm64，未重跑真实 Compose/PostgreSQL/桥）：`cargo fmt --all -- --check` 通过；`./scripts/cargo-rmcp-patched.sh clippy -p peri-mcp-workspace -p peri-swarm --all-targets -- -D warnings` 通过；`test -p peri-mcp-workspace` 504 passed / 2 ignored（glob 过滤 78 passed）；`test -p peri-swarm` 521 lib passed / 22 ignored + 156 integration passed / 8 ignored。残余：同 id 替换竞争由 store 钩子模拟状态，未跑多副本真实竞争；PostgreSQL 契约与真实桥启停未在本轮执行。
 
 ### PR #614 Swarm 补充验收
 
@@ -484,3 +506,13 @@ dashboard 分别为 240/290/333 passed、各 1 ignored，fmt/clippy 通过。以
 账号可写；`openobserve-init` 不轮换密码、默认保留策略未配置；两副本
 `service.instance.id` 未在真实 Compose 下核对；OTel 5 秒 shutdown 上限不完全可靠。
 以上缺口不构成验收。
+
+### 历史验收：WASM ACP（已退役）
+
+以下结果产生于 `peri-wasm` 与 Emscripten/WASM 构建链移除前（2026-11-24），只作历史证据；当前仓库不含该构建链，不能据此声称现行为仍通过。原验收基线由 Git 历史保留。
+
+在 PostgreSQL 19 上，SDK 已分别通过 TCP 和 Neon 兼容 HTTP 验证。两个独立 Bun 进程运行完整 WASM ACP，
+前一进程通过 `session/new` 创建会话，后一进程通过 `session/load` 恢复了相同 ID。
+完整 WASM ACP 的会话与生命周期 smoke 均通过，覆盖两个连接独立取消、正常关闭及重启后的回复回放。
+打包 SDK 的 WASM 集成测试通过 2 项、24 个断言。
+空投递队列的 WASM 修正也经过原生 `peri-agent --lib` 验证，1,603 项通过、5 项忽略。

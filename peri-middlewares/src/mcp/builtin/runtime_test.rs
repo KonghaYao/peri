@@ -686,6 +686,7 @@ fn builtin_config(instance: &str) -> McpServerConfig {
         system_mcp: Some(true),
         system_mcp_tools: Some(Vec::new()),
         system_mcp_timeout: None,
+        workspace_path: None,
         source: builtin_source(instance),
     }
 }

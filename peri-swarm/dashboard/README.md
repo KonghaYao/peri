@@ -90,7 +90,8 @@ Core metrics、Agent metrics、Request log 与 Query 均已实现；Sandbox metr
 - **Agent metrics**：来自网关 `GET /v1/agents/metrics`，不依赖 OpenObserve。固定请求
   窗口内最多 500 个会话（`limit=500`），客户端每页 10 条（窗口 15m/1h/24h，默认 15m）；
   总计行使用响应的 `totals`。`truncated=true` 时显示
-  “Window truncated; totals cover the newest 500 sessions.”。缺失的 token 字段显示
+  “Scan truncated to the newest 50,000 turns; totals cover usage-decodable turns in
+  that scan; the table shows up to 500 sessions ranked by total tokens.”。缺失的 token 字段显示
   `—`；Cache 列展示 `cache_read_tokens + cache_creation_tokens`。
 - **Request log**：直连 OpenObserve，SQL 查询 `peri_swarm_logs`。SQL 固定以下形状：
   `SELECT * FROM "peri_swarm_logs" WHERE _timestamp >= ? AND _timestamp < ? ORDER BY _timestamp DESC LIMIT 11 OFFSET ?`；
@@ -191,8 +192,8 @@ Core metrics、Agent metrics、Request log 与 Query 均已实现；Sandbox metr
   只显示当前页码；访问日志不含 query string、headers 或 body。
 - Query 最多读取 100 行（5 页 × 20 行）；`Next` 依赖当前页满页，`total` 不参与判断。
   本地 SELECT-only 校验只防误操作，不是权限或安全边界。
-- Agent metrics 只请求窗口内最多 500 个会话；响应 `truncated=true` 时总计覆盖扫描到的
-  最新行，不是整个窗口的完整总计。
+- Agent metrics 只请求窗口内最多 500 个会话；网关扫描窗截断在最新 50,000 个 turn，
+  响应 `truncated=true` 时总计只覆盖该扫描窗内可解码 usage 的 turn，不是整个窗口的完整总计。
 - Sandbox metrics、Agents、Artifacts、Vaults、MCP、Automations、Nodes 在本构建中
   仍为空页，文案说明为什么为空；Sandbox metrics 明确说明没有 CPU/内存/资源指标。
 - 编辑不发送 `instructions`：网关更新端点只接受 `agent.model`、`metadata`、

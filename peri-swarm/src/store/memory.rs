@@ -9,7 +9,7 @@ use crate::domain::{EnvironmentKind, ItemOrder, SessionsWindow, TurnStatus, Turn
 use super::{
     grouped_item_page, InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage,
     SwarmItemRow, SwarmSessionPatch, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
-    SwarmTurnUsageRow,
+    SwarmTurnUsageRow, MAX_BINDING_PAGE,
 };
 
 /// In-memory fake for the S3 ports. Semantics mirror the future remote store:
@@ -25,6 +25,29 @@ pub struct MemorySwarmStore {
     /// Fault injection for unit tests: item batches rejected before any write.
     #[cfg(test)]
     append_failures: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    binding_write_failure: std::sync::atomic::AtomicBool,
+    /// Test-only: the next hosted create persists its rows and then reports an
+    /// error, modelling a COMMIT whose result was lost.
+    #[cfg(test)]
+    binding_write_after_commit: std::sync::atomic::AtomicBool,
+    /// Test-only: the next hosted create fails with a deterministic conflict
+    /// before writing anything.
+    #[cfg(test)]
+    binding_write_conflict: std::sync::atomic::AtomicBool,
+    /// Test-only: the next hosted create persists this foreign row + binding
+    /// (the identity race winner) and reports an error.
+    #[cfg(test)]
+    foreign_commit: Mutex<Option<(SwarmSessionRow, SwarmBindingRow)>>,
+    /// Test-only: `Some(n)` lets the next `n` session reads succeed and then
+    /// fails every read until the test ends.
+    #[cfg(test)]
+    session_read_fault: Mutex<Option<usize>>,
+    /// Test-only: session row + binding re-inserted right after the next
+    /// session delete, modelling a concurrent same-id replacement create whose
+    /// UPSERT lands after the delete transaction committed.
+    #[cfg(test)]
+    replacement_after_delete: Mutex<Option<(SwarmSessionRow, SwarmBindingRow)>>,
 }
 
 #[derive(Debug, Default)]
@@ -35,6 +58,15 @@ struct MemoryState {
     bindings: HashMap<String, SwarmBindingRow>,
     /// `(created_at, turn_id)` is the stable total order used by `turns.list`.
     turns: BTreeMap<String, BTreeMap<(i64, String), SwarmTurnRow>>,
+}
+
+impl MemoryState {
+    fn environment_in_use(&self, logical_env_id: &str) -> bool {
+        self.sessions.values().any(|row| {
+            row.environment.kind == EnvironmentKind::OpenAiHosted
+                && row.environment.id.as_deref() == Some(logical_env_id)
+        })
+    }
 }
 
 impl MemorySwarmStore {
@@ -55,6 +87,98 @@ impl MemorySwarmStore {
     pub(crate) fn fail_next_appends(&self, count: usize) {
         self.append_failures
             .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_binding_write(&self) {
+        self.binding_write_failure
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: persist the next hosted create, then return an error, as when
+    /// the COMMIT lands but the response is lost.
+    #[cfg(test)]
+    pub(crate) fn fail_next_binding_write_after_commit(&self) {
+        self.binding_write_after_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: make the next hosted create fail with a deterministic
+    /// conflict before any row is written.
+    #[cfg(test)]
+    pub(crate) fn fail_next_binding_write_with_conflict(&self) {
+        self.binding_write_conflict
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: make the next hosted create persist this other session's row
+    /// and binding, then fail — the identity race winner's state.
+    #[cfg(test)]
+    pub(crate) fn fail_next_binding_write_with_foreign_commit(
+        &self,
+        row: SwarmSessionRow,
+        binding: SwarmBindingRow,
+    ) {
+        *self
+            .foreign_commit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((row, binding));
+    }
+
+    /// Test-only: let the next `skips` session reads succeed, then fail every
+    /// read (used to exercise an unreadable post-failure recheck).
+    #[cfg(test)]
+    pub(crate) fn fail_session_reads_after(&self, skips: usize) {
+        *self
+            .session_read_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(skips);
+    }
+
+    /// Test-only: re-insert this session row and binding immediately after the
+    /// next session delete, modelling a same-id replacement create racing the
+    /// deletion.
+    #[cfg(test)]
+    pub(crate) fn replace_session_after_next_delete(
+        &self,
+        row: SwarmSessionRow,
+        binding: SwarmBindingRow,
+    ) {
+        *self
+            .replacement_after_delete
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((row, binding));
+    }
+
+    #[cfg(test)]
+    fn check_session_read(&self) -> Result<(), StoreError> {
+        let mut fault = self
+            .session_read_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match *fault {
+            Some(0) => Err(StoreError::Unavailable(
+                "injected session read failure".to_owned(),
+            )),
+            Some(skips) => {
+                *fault = Some(skips - 1);
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    fn check_binding_write(&self) -> Result<(), StoreError> {
+        if self
+            .binding_write_failure
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Unavailable(
+                "injected binding write failure".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, MemoryState> {
@@ -84,6 +208,33 @@ impl SwarmStore for MemorySwarmStore {
         binding: SwarmBindingRow,
         require_existing: bool,
     ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        self.check_binding_write()?;
+        #[cfg(test)]
+        if self
+            .binding_write_conflict
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Conflict(
+                "injected concurrent identity conflict".to_owned(),
+            ));
+        }
+        #[cfg(test)]
+        if let Some((row, binding)) = self
+            .foreign_commit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let mut state = self.lock();
+            state.sessions.insert(row.logical_id.clone(), row);
+            state
+                .bindings
+                .insert(binding.logical_env_id.clone(), binding);
+            return Err(StoreError::Unavailable(
+                "injected foreign commit failure".to_owned(),
+            ));
+        }
         let mut state = self.lock();
         if state.sessions.contains_key(&row.logical_id)
             || state
@@ -116,6 +267,15 @@ impl SwarmStore for MemorySwarmStore {
         state
             .bindings
             .insert(binding.logical_env_id.clone(), binding);
+        #[cfg(test)]
+        if self
+            .binding_write_after_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Unavailable(
+                "injected failure after the hosted session commit".to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -123,6 +283,8 @@ impl SwarmStore for MemorySwarmStore {
         &self,
         logical_id: &str,
     ) -> Result<Option<SwarmSessionRow>, StoreError> {
+        #[cfg(test)]
+        self.check_session_read()?;
         Ok(self.lock().sessions.get(logical_id).cloned())
     }
 
@@ -216,6 +378,12 @@ impl SwarmStore for MemorySwarmStore {
     }
 
     async fn swarm_delete_session(&self, logical_id: &str) -> Result<(), StoreError> {
+        #[cfg(test)]
+        let replacement = self
+            .replacement_after_delete
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let mut state = self.lock();
         state.sessions.remove(logical_id);
         state.items.remove(logical_id);
@@ -239,6 +407,13 @@ impl SwarmStore for MemorySwarmStore {
                 false
             }
         });
+        #[cfg(test)]
+        if let Some((row, binding)) = replacement {
+            state.sessions.insert(row.logical_id.clone(), row);
+            state
+                .bindings
+                .insert(binding.logical_env_id.clone(), binding);
+        }
         Ok(())
     }
 
@@ -483,6 +658,8 @@ impl SwarmStore for MemorySwarmStore {
     }
 
     async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError> {
+        #[cfg(test)]
+        self.check_binding_write()?;
         let mut state = self.lock();
         state.bindings.insert(row.logical_env_id.clone(), row);
         Ok(())
@@ -493,6 +670,49 @@ impl SwarmStore for MemorySwarmStore {
         logical_env_id: &str,
     ) -> Result<Option<SwarmBindingRow>, StoreError> {
         Ok(self.lock().bindings.get(logical_env_id).cloned())
+    }
+
+    async fn swarm_environment_in_use(&self, logical_env_id: &str) -> Result<bool, StoreError> {
+        Ok(self.lock().environment_in_use(logical_env_id))
+    }
+
+    async fn swarm_delete_binding_if_unreferenced(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<bool, StoreError> {
+        let mut state = self.lock();
+        if state.environment_in_use(logical_env_id) {
+            return Ok(false);
+        }
+        Ok(state.bindings.remove(logical_env_id).is_some())
+    }
+
+    async fn swarm_list_bindings(
+        &self,
+        after: Option<&str>,
+        order: ItemOrder,
+        limit: u32,
+    ) -> Result<Vec<SwarmBindingRow>, StoreError> {
+        let limit = limit.clamp(1, MAX_BINDING_PAGE) as usize;
+        let state = self.lock();
+        let mut ids: Vec<&String> = state.bindings.keys().collect();
+        ids.sort_unstable();
+        if order == ItemOrder::Desc {
+            ids.reverse();
+        }
+        // An empty cursor means "no cursor", matching the PostgreSQL store;
+        // otherwise `?after=` would page past every id in descending order.
+        if let Some(cursor) = after.filter(|cursor| !cursor.is_empty()) {
+            ids.retain(|id| match order {
+                ItemOrder::Asc => id.as_str() > cursor,
+                ItemOrder::Desc => id.as_str() < cursor,
+            });
+        }
+        ids.truncate(limit.saturating_add(1));
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| state.bindings.get(id).cloned())
+            .collect())
     }
 
     async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {

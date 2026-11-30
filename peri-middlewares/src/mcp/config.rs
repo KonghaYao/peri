@@ -290,6 +290,8 @@ pub(crate) fn expand_server_config_with_context(
         disabled: config.disabled,
         dynamic: config.dynamic,
         source: config.source.clone(),
+        // 沙箱可见工作区根是运行时事实，原样复制（不走 `expand`）。
+        workspace_path: config.workspace_path.clone(),
         subscriptions: config.subscriptions.clone(),
         // events 整块原样复制：`arguments` 是 JSON 数据而不是模板，不能走 `expand`；
         // 但这里若丢字段，配置在环境变量展开后会静默失效。
@@ -937,6 +939,7 @@ fn test_config() -> McpServerConfig {
         system_mcp: None,
         system_mcp_tools: None,
         system_mcp_timeout: None,
+        workspace_path: None,
         source: None,
     }
 }

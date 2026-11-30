@@ -27,8 +27,8 @@ use sqlx::PgPool;
 
 use super::generation::{ConnectionFactory, ConnectionGate};
 use super::mutation::{RemoteStore, StoreAccess};
-use super::postgres_fixture::PgTestTransport;
-use super::schema::{self, StoreId};
+use super::postgres_fixture::{store_pool, PgTestTransport};
+use super::schema::StoreId;
 use super::session_data::RemoteSessionData;
 use crate::sessions::data::SessionDataPort;
 
@@ -136,24 +136,7 @@ async fn remote_with_history(
     history: &[PersistedPayload],
 ) -> (Arc<PgTestTransport>, RemoteSessionData) {
     // 单连接足够：每个测试自己顺序使用这条夹具，不必与全量测试集的并行度抢连接。
-    let pool = crate::sessions::remote::postgres_fixture::test_pool().await;
-    for statement in super::session_schema::initialization_plan() {
-        sqlx::query(statement.sql).execute(&pool).await.unwrap();
-    }
-    sqlx::query(schema::CREATE_STORE_META_SQL)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(super::ledger::CREATE_OP_LEDGER_SQL)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO peri_store_meta VALUES (0, $1, 'history-rewind-test', $2, 'now')")
-        .bind(schema::REMOTE_SCHEMA_VERSION)
-        .bind(schema::STORE_CONTRACT)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let pool = store_pool("history-rewind-test").await;
     let transport = Arc::new(PgTestTransport::for_test(pool));
     let data = rewind_data(&transport, StoreAccess::ReadWrite);
     let id: ThreadId = REWIND_SESSION.to_owned();

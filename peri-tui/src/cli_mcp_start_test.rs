@@ -75,6 +75,22 @@ fn http_accepts_host_port_and_workspace() {
 }
 
 #[test]
+fn workspace_confinement_is_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = [
+        "workspace",
+        "--stdio",
+        "--workspace",
+        workspace_arg(dir.path()),
+    ];
+    assert!(!resolve_options(parse(&args)).unwrap().confine_to_workspace);
+
+    let mut args = args.to_vec();
+    args.push("--confine-to-workspace");
+    assert!(resolve_options(parse(&args)).unwrap().confine_to_workspace);
+}
+
+#[test]
 fn allowed_host_parses_repeatedly() {
     let args = parse(&[
         "workspace",

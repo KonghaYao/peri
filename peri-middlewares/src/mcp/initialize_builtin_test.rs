@@ -22,6 +22,7 @@ fn builtin_server_config(instance: &str) -> crate::mcp::config::McpServerConfig 
         system_mcp: Some(true),
         system_mcp_tools: Some(Vec::new()),
         system_mcp_timeout: None,
+        workspace_path: None,
         source: Some(peri_acp_types::plugin::ConfigSource::Builtin {
             instance: instance.to_string(),
         }),
