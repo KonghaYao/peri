@@ -28,6 +28,10 @@ pub const BUN_ALLOW_NON_LOOPBACK_ENV: &str = "PERI_SWARM_BUN_ALLOW_NON_LOOPBACK"
 pub const MODEL_ENV: &str = "PERI_SWARM_MODEL";
 pub const MODEL_CREDENTIAL_ENV: &str = "PERI_SWARM_MODEL_CREDENTIAL_ENV";
 pub const SSE_HEARTBEAT_MS_ENV: &str = "PERI_SWARM_SSE_HEARTBEAT_MS";
+/// Path of the settings document handed to every child host. For the OpenAI
+/// passthrough it takes precedence over `PERI_SWARM_SETTINGS_JSON`. The value
+/// is a path, never a secret.
+pub const SETTINGS_PATH_ENV: &str = "PERI_SWARM_SETTINGS_PATH";
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8787";
 pub const DEFAULT_SSE_HEARTBEAT_MS: u64 = 15_000;
@@ -50,7 +54,7 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
-    fn invalid(variable: &'static str, reason: impl Into<String>) -> Self {
+    pub(crate) fn invalid(variable: &'static str, reason: impl Into<String>) -> Self {
         Self::Invalid {
             variable,
             reason: reason.into(),
@@ -69,6 +73,14 @@ impl DeploymentApiKey {
             return Err(ConfigError::invalid(API_KEY_ENV, "must not be empty"));
         }
         Ok(Self(value))
+    }
+
+    /// The raw value, **only** for constructing an outbound `Authorization`
+    /// header towards the internal LLM gateway. Never log it, serialize it or
+    /// include it in an error message or a test assertion.
+    #[must_use]
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
     }
 
     /// Constant-time comparison for the `Authorization: Bearer` value.
@@ -346,7 +358,7 @@ where
 /// The one boolean-switch rule shared by both non-loopback opt-ins:
 /// `1/true/yes/on` or `0/false/no/off`. Any other value fails the start instead
 /// of guessing.
-fn parse_env_switch<F>(lookup: &F, variable: &'static str) -> Result<bool, ConfigError>
+pub(crate) fn parse_env_switch<F>(lookup: &F, variable: &'static str) -> Result<bool, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
 {

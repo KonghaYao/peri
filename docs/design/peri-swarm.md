@@ -124,6 +124,8 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
 | `DELETE` | `/v1/agents/environments/{environmentId}` | Peri 扩展：仅停止未被 hosted session 引用的环境并移除绑定，保留工作区；`200 agent.environment.deleted`（§4.6） |
 | `GET`/`POST` | `/v1/agents/environments/{environmentId}/files` | 官方资源但未映射：`501 unsupported_contract`（`details.resource="environments.files"`） |
 | `GET` | `/v1/agents/metrics` | 网关扩展：按会话聚合窗口内 turn 的 token 用量。`start_time`/`end_time` 是 Unix 微秒（默认最近 24 小时；窗口上限 31 天，`start_time > end_time` → `400 invalid_query`），`limit` 1..=500（默认 50）。只返回至少一个带 usage 事实的 turn 的会话，按 `total_tokens` 倒序；`totals` 覆盖整个窗口，扫描上限 5 万行，超出时 `truncated:true` |
+| `POST` | `/v1/chat/completions` | OpenAI 兼容直通（opt-in）：Bearer 后校验 `model` 是 profile 别名，按 settings 的别名→route 映射改写后转发内网网关；2xx 的 status、描述性响应头与 body 原样流式回传，非 2xx 错误归一（§4.7） |
+| `GET` | `/v1/models` | 只列已配置的 profile 别名（`object:"list"`、`owned_by:"peri-swarm"`）；不返回 route 名或上游模型名（§4.7） |
 | `GET` | `.../turns/{turnId}/items`、`.../subagents/{id}/items`、`.../subagents/{id}/turns[/{turnId}][/items]`、`.../traces`、`.../artifacts[/{id}][/content]` | 无法映射的官方资源；注册路由并以网关 JSON 错误返回 `404 unsupported_contract`，消息指出资源名 |
 
 约定：
@@ -808,6 +810,40 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
   `0.0.0.0`/`::` 与公网字面地址。独立环境的 MCP 仍由会话 attach 后经内部
   `workspace` 条目使用。
 
+### 4.7 OpenAI Chat Completions 直通
+
+对外入口在 Agents 会话面之外直接提供 OpenAI Chat Completions 数据面；LLM 网关仍
+不发布宿主端口，外部只经 nginx → peri-swarm。
+
+- **开关**：`PERI_SWARM_OPENAI_PASSTHROUGH=1/true/yes/on` 才启用，默认关。开启时
+  settings 文档来自 `PERI_SWARM_SETTINGS_PATH`（优先）或
+  `PERI_SWARM_SETTINGS_JSON`；两者都缺、路径不可读、JSON 无效或 provider/profile
+  不完整都是启动失败，不降级为关闭。关闭时两条路由经同一 Bearer 门禁后返回
+  `404 passthrough_disabled`。
+- **凭据**：外部只用部署 Bearer。网关 client key 来自 settings 中被全部 profile
+  引用的唯一 `type=openai` provider；客户端的 `Authorization` 不转发，只向网关发
+  `content-type: application/json` 与客户端的 `accept`（缺省 `application/json`）。
+- **别名**：`config.profiles` 的键是唯一对外模型名。请求 `model` 必须是其中之一，
+  转发前替换为 `profiles[alias].model`（route 名）；未知别名 `404 model_not_found`，
+  缺少或非字符串 `model` 返回 `400 invalid_input`。错误体只回显调用方提交的别名。
+- **透传**：只处理 `POST /v1/chat/completions`。上游 `baseUrl` 只接受明文 `http`，
+  拒绝 query/fragment；连接超时 10s，无总超时。2xx 只复制 status、`content-type`、
+  `cache-control`、`retry-after`、`x-request-id`，body 以流返回，不缓冲、不落盘、
+  不另起后台任务，客户端断开即取消上游。
+- **错误边界**：网关的非 2xx body 一律不转发（可能含 provider 名、内部地址或上游
+  模型名）。`429` 保留状态与 `Retry-After`（`rate_limited`）；`400/413/422` 保留
+  状态并返回 `invalid_input` 的通用消息；其余（含 `401/403/404/5xx`）返回
+  `502 upstream_unavailable`（`details.operation="llm_gateway"`）。连接失败同样返回
+  `502`，不直连上游。
+- **模型列表**：`GET /v1/models` 返回
+  `{"object":"list","data":[{"id":alias,"object":"model","created":0,"owned_by":"peri-swarm"}]}`；
+  别名按稳定顺序输出，不含 route 名、provider id 或上游模型名。
+- **边界**：单租户；持有部署 Bearer 的调用方可以使用全部别名，没有按调用方的配额
+  或隔离。直通是一次无状态的模型调用，不创建会话、不执行工具、不写 items/turns；
+  取消语义只来自 HTTP 连接关闭。`/v1/responses`、embeddings 与
+  `GET /v1/models/{id}` 未提供。
+- **配置热更新**：settings 只在启动时读取；轮换 client key 或增删别名需要重启网关。
+
 ## 5. MCP 注入
 
 ### 5.1 调用方声明
@@ -934,6 +970,9 @@ Bun：
 - 部署级模型来自 `PERI_SWARM_MODEL` 与 `PERI_SWARM_SETTINGS_JSON`（可信 settings
   文档：`config.active_alias` + providers/profiles）。`session/new` 的 `model` 参数
   没有宿主消费点，因此同一 actor 内所有会话共用进程级模型；多模型需要多 actor。
+- 完整 Compose 部署的模型出口是 Compose 内的 `llm-gateway` 服务：settings 只持有网关
+  地址与 client key，上游 provider 凭据只在网关容器。契约与边界见
+  [LLM 网关](peri-swarm-llm-gateway.md)。
 - 本地验收使用确定性 stub 模型；真实供应商与工具选择质量未验收。
 
 ## 7. 恢复边界
@@ -1015,6 +1054,9 @@ Bun：
 16. **输入受理与恢复**：receipt、user item 和 turn 不是一个原子提交；不能从同键重试的
     202 推断已执行。无 owner/lease/fencing 时不得让多个宿主同时服务同一 logicalId；
     即使部署支持节点放置，也未证明旧宿主已停止。
+17. **OpenAI 直通**：真实网关、官方 OpenAI SDK、nginx 与 Compose 组合未做端到端验收；
+    客户端断开的取消时序没有直接观测；多副本下 settings 轮换需逐个重启；直通没有
+    独立配额、限流或按调用方的审计，`/v1/responses`、embeddings 与模型 retrieve 未实现。
 
 ## 9. 已批准目标：事件日志粒度与回放置位（已实施）
 

@@ -58,9 +58,10 @@ pub(super) fn build_request(
         "max_tokens": request.max_tokens.unwrap_or(config.max_tokens),
     });
 
-    if config.model.to_ascii_lowercase().contains("qwen") {
-        body["stream_options"] = json!({ "include_usage": true });
-    }
+    // OpenAI 流式契约：usage 只在客户端显式请求时作为 `[DONE]` 前的独立尾帧返回。
+    // 所有 OpenAI 兼容 provider 都要发，不能依赖上游“默认带 usage”的非契约行为；
+    // 网关也会按该字段决定是否把内部统计的 usage 透给客户端。
+    body["stream_options"] = json!({ "include_usage": true });
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(request.tools.iter().map(tool_to_openai).collect());
         body["tool_choice"] = json!("auto");

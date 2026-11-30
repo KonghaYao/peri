@@ -1,12 +1,15 @@
-//! HTTP contract: five `/v1/agents/sessions` routes, auth, errors, and SSE.
+//! HTTP contract: the `/v1/agents` routes, the opt-in OpenAI-compatible
+//! passthrough, auth, errors, and SSE. The passthrough lives in [`openai`].
 //!
-//! The router only knows [`SwarmService`] and [`crate::config::SwarmConfig`].
+//! The router only knows [`SwarmService`], [`crate::config::SwarmConfig`] and
+//! the resolved passthrough configuration.
 //! It never constructs a fake or branches on implementation type; S4 plugs in
 //! the actor-backed service through [`AppState`].
 
 mod auth;
 mod error;
 mod handlers;
+pub mod openai;
 pub mod request;
 mod sse;
 mod telemetry;
@@ -38,6 +41,9 @@ pub struct AppState {
     service: Arc<dyn SwarmService>,
     config: Arc<SwarmConfig>,
     telemetry: Option<HttpTelemetry>,
+    /// Opt-in OpenAI-compatible passthrough (`PERI_SWARM_OPENAI_PASSTHROUGH`).
+    /// `None` keeps both routes at a stated `404 passthrough_disabled`.
+    openai_passthrough: Option<Arc<openai::OpenAiPassthrough>>,
 }
 
 impl AppState {
@@ -47,7 +53,17 @@ impl AppState {
             service,
             config,
             telemetry: None,
+            openai_passthrough: None,
         }
+    }
+
+    /// Attach the resolved OpenAI-compatible passthrough. Without it the two
+    /// routes answer `404 passthrough_disabled`; the rest of the router does
+    /// not change.
+    #[must_use]
+    pub fn with_openai_passthrough(mut self, passthrough: openai::OpenAiPassthrough) -> Self {
+        self.openai_passthrough = Some(Arc::new(passthrough));
+        self
     }
 
     /// Attach the HTTP telemetry handle. Without one the router is byte-for-byte
@@ -80,6 +96,11 @@ impl AppState {
     pub fn telemetry(&self) -> Option<&HttpTelemetry> {
         self.telemetry.as_ref()
     }
+
+    #[must_use]
+    pub fn openai_passthrough(&self) -> Option<&openai::OpenAiPassthrough> {
+        self.openai_passthrough.as_deref()
+    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -87,6 +108,7 @@ impl std::fmt::Debug for AppState {
         f.debug_struct("AppState")
             .field("bind_addr", &self.config.bind_addr)
             .field("telemetry", &self.telemetry.is_some())
+            .field("openai_passthrough", &self.openai_passthrough.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -190,10 +212,19 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), auth::guard));
+    // OpenAI-compatible passthrough (opt-in): the same Bearer gate as every
+    // data route. The handlers answer `404 passthrough_disabled` when the
+    // deployment did not attach a configuration. No other path is proxied.
+    let openai_compat = Router::new()
+        .route("/v1/chat/completions", post(openai::chat_completions))
+        .route("/v1/models", get(openai::list_models))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(state.clone(), auth::guard));
     let layer_state = state.clone();
     let router = Router::new()
         .route("/healthz", get(handlers::healthz))
         .merge(sessions)
+        .merge(openai_compat)
         .with_state(state);
     if layer_state.telemetry().is_some() {
         // Outermost layer: it observes unmatched paths and auth rejections too,

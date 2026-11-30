@@ -44,6 +44,12 @@ pub enum ErrorCode {
     UnknownRequiredAction,
     RequiredActionSettled,
     RequiredActionSettlementFailed,
+    /// The caller named a profile alias this gateway does not configure.
+    ModelNotFound,
+    /// The OpenAI-compatible passthrough routes are not enabled here.
+    PassthroughDisabled,
+    /// The model gateway is rate limiting the deployment.
+    RateLimited,
 }
 
 impl ErrorCode {
@@ -89,6 +95,9 @@ impl ErrorCode {
             Self::UnknownRequiredAction => "unknown_required_action",
             Self::RequiredActionSettled => "required_action_settled",
             Self::RequiredActionSettlementFailed => "required_action_settlement_failed",
+            Self::ModelNotFound => "model_not_found",
+            Self::PassthroughDisabled => "passthrough_disabled",
+            Self::RateLimited => "rate_limited",
         }
     }
 }
@@ -107,6 +116,7 @@ pub enum ErrorKind {
     NotImplemented,
     Unavailable,
     BadGateway,
+    TooManyRequests,
 }
 
 /// One Swarm failure. Messages are repository-controlled and never echo credentials.
@@ -569,6 +579,42 @@ impl SwarmError {
             "swarm upstream is unavailable",
         )
         .with_details(serde_json::json!({ "operation": operation }))
+    }
+
+    /// The caller named a profile alias outside the configured set.
+    ///
+    /// Only the caller-supplied alias is echoed; upstream route names never
+    /// appear in a client-visible error.
+    #[must_use]
+    pub fn model_not_found(alias: &str) -> Self {
+        Self::new(
+            ErrorKind::NotFound,
+            ErrorCode::ModelNotFound,
+            "model is not configured on this gateway",
+        )
+        .with_details(serde_json::json!({ "model": alias }))
+    }
+
+    /// The OpenAI-compatible routes are registered but this deployment did not
+    /// enable the passthrough (`PERI_SWARM_OPENAI_PASSTHROUGH`).
+    #[must_use]
+    pub fn passthrough_disabled() -> Self {
+        Self::new(
+            ErrorKind::NotFound,
+            ErrorCode::PassthroughDisabled,
+            "OpenAI-compatible passthrough is not enabled on this gateway",
+        )
+    }
+
+    /// The model gateway asked the deployment to slow down. The HTTP layer
+    /// copies the gateway's `Retry-After` header; no upstream body is relayed.
+    #[must_use]
+    pub fn rate_limited() -> Self {
+        Self::new(
+            ErrorKind::TooManyRequests,
+            ErrorCode::RateLimited,
+            "the model gateway is rate limited",
+        )
     }
 
     /// Map an ACP JSON-RPC error code to the HTTP contract (`design §2.7`).

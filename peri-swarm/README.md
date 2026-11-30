@@ -55,6 +55,8 @@ Rust 二进制必须经补丁脚本构建；直接 `cargo run -p peri-swarm` 会
 | `PERI_SWARM_WORKSPACE_ROOT` | 是 | `src/bootstrap.rs`；`src/domain/workspace.rs::resolve_cwd`（`src/http/handlers.rs` 调用）；`src/actor/runtime.rs` | 绝对、规范化目录；macOS 用 `/private/tmp` |
 | `PERI_SWARM_MODEL` | 否 | `src/bootstrap.rs` → `src/actor/service.rs::ActorServiceConfig.model` | 部署级默认模型 |
 | `PERI_SWARM_SETTINGS_JSON` | 否 | `src/bootstrap.rs` 校验 JSON → `src/actor/service.rs::ActorServiceConfig.settings_json`；`src/actor/runtime.rs` | providers/profiles 与 `config.active_alias` |
+| `PERI_SWARM_SETTINGS_PATH` | 否 | `src/http/openai.rs::OpenAiPassthrough::from_env_map` | settings 文档路径；仅 OpenAI 直通读取，优先于 `PERI_SWARM_SETTINGS_JSON`。开启直通但路径不可读时启动失败 |
+| `PERI_SWARM_OPENAI_PASSTHROUGH` | 否 | `src/http/openai.rs` | 默认关；开启后注册 `/v1/chat/completions` 与 `/v1/models`，关闭时两条路由返回 `404 passthrough_disabled` |
 | `PERI_SWARM_BUN_BASE_URL` | 否 | `src/bootstrap.rs` → `SandboxClientConfig`；`src/sandbox/client.rs` | Bun 桥正式地址 |
 | `PERI_SWARM_BUN_URL` | 否 | `src/bootstrap.rs` → `SandboxClientConfig`；`src/sandbox/client.rs` | 别名；与上一项同时设置时上一项优先 |
 | `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK` | 否 | `src/bootstrap.rs` → `src/config.rs::parse_bun_allow_non_loopback` → `validate_bun_url` | 默认关；跨容器/Compose 服务名需要开启。开启后仍只接受 `http`、显式端口、loopback/RFC1918/ULA/link-local 字面地址或内部域名；`0.0.0.0`、`::` 与公网字面地址拒绝 |
@@ -616,6 +618,9 @@ stateDiagram-v2
 
 - 模型侧没有内置真实供应商；本地验收使用确定性 stub。真实模型需要
   `PERI_SWARM_SETTINGS_JSON` 中的 provider/profile 配置。
+- OpenAI 直通（`PERI_SWARM_OPENAI_PASSTHROUGH`）只实现 `/v1/chat/completions` 与
+  `/v1/models`；settings 只在启动时读取，轮换 client key 或增删别名需要重启；没有
+  按调用方的配额、限流或审计隔离。
 - 宿主在 turn 中退出后，历史查询返回已存状态。下一条新用户输入触发原会话恢复；同步中断的旧 turn 记录为失败，Peri 按持久 MQ 恢复待处理工作。
 - 新写入的回放不保留原始 chunk 边界：assistant 只有 turn 终止时的合并行，回放由该行
   合成一条全文官方 `output_text.delta`；实时仍逐 chunk。`delta` 的自定义 `item` 帧仅

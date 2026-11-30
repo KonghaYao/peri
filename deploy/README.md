@@ -1,12 +1,15 @@
 # Peri Swarm（单机 Compose）
 
-一个 compose 拉起 Peri Swarm core 和 OpenObserve 遥测栈：
+一个 compose 拉起 Peri Swarm core、OpenObserve 遥测栈和 LLM 网关：
 
 - `postgres`：`peri_session`（Peri 会话库）+ `peri_swarm_state`（Swarm 状态库）
 - `rivet-engine`：独立运行的 Rivet 3.x 控制面，filesystem 存储
 - `rivet-init`：一次性创建 `peri-swarm` node pool
 - `openobserve`：单节点 OpenObserve v1.2.0，接收 OTLP 并提供查询 UI/API
 - `openobserve-init`：一次性创建 OTLP 与查询用的两个专用 admin 账号
+- `llm-gateway`：Respan LLM 网关，只走 Compose 内网；上游 key 只在这个容器里
+- `llm-gateway-config`：一次性把 `upstreams.json` 渲染成网关与 Peri 配置（`--profile tools`）
+- `mock-upstream`：自检用的假 OpenAI 上游（`--profile tools`）
 - `peri-swarm`：网关二进制（HTTP API + 进程内 ACP Host），默认 2 个副本
 - `peri-sandbox`：独立、单副本、有状态的沙箱执行服务（Bun + SRT/bwrap）
 - `nginx`：副本组前面的入口，负责 HTTP 转发与 SSE 透传
@@ -22,7 +25,7 @@
 
 - Docker + Docker Compose v2
 - 磁盘至少 4 GiB 空闲，且保留 10% 以上（Rivet engine 的硬性要求）
-- 一个模型 provider 的 API key
+- 一个上游模型 provider 的 API key；只用 `mock-upstream` 自检时不需要
 
 ## 准备
 
@@ -40,8 +43,10 @@ printf '%sAa1!' "$(openssl rand -hex 12)"   # OpenObserve root/ingest/dashboard�
 
 把值填进 `.env`；`POSTGRES_PASSWORD` 只用 URL 安全字符，因为它会拼进两个 DSN。
 OpenObserve 密码要求 8–128 位，且包含大写、小写、数字和特殊字符；root、ingest、
-dashboard 各用一个独立值。不要把 `replace-with-*` 占位值直接用于启动；root 密码
-不满足策略会导致 OpenObserve 启动失败。生成 ingest 的 Basic auth：
+dashboard 各用一个独立值。不要把 `replace-with-*` 占位值直接用于启动：
+`OPENOBSERVE_ROOT_EMAIL` 必须换成合法邮箱地址（OpenObserve 把它用作 root 登录名，
+保留 `replace-with-root-email` 会导致 `openobserve-init` 失败）；root 密码不满足策略
+会导致 OpenObserve 启动失败。生成 ingest 的 Basic auth：
 
 ```bash
 printf '%s:%s' "$OPENOBSERVE_INGEST_EMAIL" "$OPENOBSERVE_INGEST_PASSWORD" \
@@ -50,35 +55,64 @@ printf '%s:%s' "$OPENOBSERVE_INGEST_EMAIL" "$OPENOBSERVE_INGEST_PASSWORD" \
 
 把结果填到 `OPENOBSERVE_INGEST_AUTH`；ingest 密码变化后必须重新生成。
 
-2. 填写模型配置：
+2. 填写模型网关配置：
 
-`config/peri-swarm/settings.json` 已按 `settings.example.json` 预置了占位内容
-（`REPLACE-WITH-PROVIDER-KEY` / `REPLACE-WITH-MODEL-ID`），它是 Compose secret，
-已被 `.gitignore` 忽略。直接编辑它：
-
-```bash
-chmod 600 config/peri-swarm/settings.json
-$EDITOR config/peri-swarm/settings.json
-```
-
-如果文件被删了，先从示例复制，再按上面步骤编辑：
+模型上游、model 与 profile 别名都写进 `config/llm-gateway/upstreams.json`，它是唯一
+事实源；`gateway.toml`（网关配置）和 `config/peri-swarm/settings.json`（peri-swarm 的
+模型配置）都由渲染器生成，**不要手改这两个产物**。
 
 ```bash
-cp config/peri-swarm/settings.example.json config/peri-swarm/settings.json
+cd config/llm-gateway
+cp upstreams.example.json upstreams.json
+cp gateway.env.example gateway.env
+chmod 600 gateway.env
+printf 'sk-gw-%s\n' "$(openssl rand -hex 24)"   # LLM_GATEWAY_CLIENT_KEY
+$EDITOR upstreams.json gateway.env
+cd ../..
+
+docker compose --profile tools run --rm llm-gateway-config
 ```
 
-在未启用用户命名空间重映射的 rootful Linux 上，Compose 将这个文件型 secret 绑定挂载进
-容器，保留宿主文件的属主和权限。先确认宿主 UID `10001` 没有分配给无关账号；编辑完成
-后、启动之前，将文件属主改为网关的 UID/GID `10001:10001`，保持 `0600`，不要放宽为
-全员可读：
+`upstreams.json` 的每个 provider 都必须写 `credentialEnv`，且该键在 `gateway.env` 中
+有非空值；键名不一致、缺少 `LLM_GATEWAY_CLIENT_KEY` 或 JSON 不合法时渲染器直接失败，
+一个文件都不写。`LLM_GATEWAY_CLIENT_KEY` 会同时渲染进 `settings.json`，peri-swarm 用它
+访问网关。渲染成功只打印两个产物路径和各对象数量，不打印凭据值；只校验不写文件用
+`docker compose --profile tools run --rm llm-gateway-config --check`，只打印产物用
+`--print`（其中 `settings.json` 的 `apiKey` 会脱敏，写文件时才是真实值）。生成的
+`gateway.toml` 是 `0644`（网关以非 root uid 读取），`settings.json` 是 `0600`。
+
+只想先跑通链路、暂时没有真实上游 key 时，不必先渲染默认 `upstreams.json`：直接按
+「自检」用 `--upstreams` 指向 `upstreams.selfcheck.json`，它的 provider 只引用
+`MOCK_UPSTREAM_KEY`（`gateway.env.example` 里已是 `dummy`）。若坚持先渲染默认配置，
+`OPENAI_API_KEY` 必须填任意非空占位值（例如 `sk-not-a-real-key`），并且要把
+`models[].upstreamModel` 的 `REPLACE-WITH-UPSTREAM-MODEL` 换成任意非空字符串：
+渲染器只校验非空和哨兵，不校验真实性，这样能渲染成功，但真实请求仍会失败。渲染器
+对空值的 fail-closed 校验不变，不会因为这段说明放宽。
+
+`models[].id` / `models[].upstreamModel` 以及 `providers[].id` / `providers[].endpoint`
+里出现 `REPLACE-WITH` 或 `replace-with` 哨兵时，渲染器报出对应 JSON 路径并退出，
+不写任何产物——example 里的模型占位值必须替换成真实值。直接对未修改的
+`upstreams.example.json` 和刚复制的 `gateway.env` 跑 `--check`，会因两个模型占位值和
+为空的 `OPENAI_API_KEY` 一起失败，3 条错误一次列出，这是预期行为。
+`upstreams.selfcheck.json` 不含哨兵，自检不受影响。
+
+在未启用用户命名空间重映射的 rootful Linux 上，Compose 将 `settings.json` 作为文件型
+secret 绑定挂载进容器，保留宿主文件的属主和权限。`llm-gateway-config` 默认以 root
+运行，渲染器会把生成的 `settings.json` 设为 `0600` 并尝试 `chown 10001:10001`
+（peri-swarm 的 UID/GID）；chown 失败或容器不是以 root 运行时，需要手工补上。先确认
+宿主 UID `10001` 没有分配给无关账号：
 
 ```bash
 sudo chmod 600 config/peri-swarm/settings.json
 sudo chown 10001:10001 config/peri-swarm/settings.json
 ```
 
-否则两个副本都可能报 `settings secret not readable`。后续更新若替换了文件，重新设置
-属主和权限再重建容器。
+macOS / OrbStack 下不需要上面这两条：宿主侧 `config/peri-swarm/settings.json` 的属主
+仍是当前宿主用户（bind mount 的 UID 不映射），entrypoint 复制到容器内
+`$HOME/.peri/settings.json` 后仍是 `0600 10001:10001`，服务正常。`sudo chown` 只用于
+未启用用户命名空间重映射的 rootful Linux。
+
+手工编辑过 `settings.json` 就要重新渲染，不要绕过渲染器直接改。
 
 3. 启动：
 
@@ -99,25 +133,342 @@ docker compose up -d --build
 | 副本直连 | `${PERI_SWARM_REPLICA_PORT_RANGE:-8100-8199}` | Docker 给每个副本分配一个空闲宿主端口，仅调试用 |
 | OpenObserve UI/API | `${OPENOBSERVE_PUBLISH_HOST:-127.0.0.1}:${OPENOBSERVE_PORT:-5080}` | OTLP 接收与查询；只发布 loopback，禁止公开暴露 |
 | `peri-sandbox` | `8081`（仅容器网络） | 不发布宿主端口；正常访问只来自 Compose 内网的 `peri-swarm` |
+| `llm-gateway` | `8080`（仅容器网络） | 不发布宿主端口，只有 `peri-swarm` 访问 |
 
 副本不发布固定端口，否则 `--scale` 会互相抢端口；范围由 Docker 逐个分配。
 `docker compose ps` 的 PORTS 列就是各副本实际拿到的端口。正常流量走 nginx 的
 容器网络，不经过这些宿主端口。`peri-sandbox` 的 8081 故意只写在 `expose`，
 `ports` 为空：它没有发布宿主端口，但这不是网络隔离——Linux 上宿主仍可以通过容器
-IP 直接访问 8081，所以仍然只靠 `PERI_SWARM_BUN_TOKEN` 防护。
+IP 直接访问 8081，所以仍然只靠 `PERI_SWARM_BUN_TOKEN` 防护。`llm-gateway` 的
+8080 同理只 `expose`；它的唯一前置鉴权是 client key。
+
+## 模型网关（llm-gateway）
+
+```text
+外部调用方 → peri-swarm:8080 → http://llm-gateway:8080/v1 → 上游 LLM
+```
+
+- 网关只 `expose: 8080`，不写 `ports:`：宿主不发布网关端口，只有 Compose 内网的
+  `peri-swarm` 访问它。上游 provider 的 key 只注入网关容器；peri-swarm 的
+  `settings.json` 里只有 client key（`apiKey`）和网关内部地址。
+- peri-swarm 用一条 `type=openai` 的 provider 指向网关，四个 profile 的 `model`
+  就是 route 名，也等于 profile 别名（`fable`/`opus`/`sonnet`/`haiku`）。外部调用方
+  只提交 profile 别名，route 名与上游模型不对外。
+- 网关不可达时 peri-swarm 的推理请求显式失败，不会退回直连上游；部署里没有旁路。
+
+### 单一事实源与生效
+
+`upstreams.json` 是唯一事实源，渲染器产出两个投影：
+
+| 输入 | 产物 | 读取方 |
+| --- | --- | --- |
+| `config/llm-gateway/upstreams.json` + `gateway.env` | `config/llm-gateway/gateway.toml` | `llm-gateway` |
+| 同上 | `config/peri-swarm/settings.json` | `peri-swarm`（启动时） |
+
+profile 别名 = `[routes.<alias>]` 名 = `settings.json` 里的 `model`，靠命名保持一致，
+没有额外映射表。`profiles.<alias>` 还可带可选的 `contextWindow`、`maxTokens`、`effort`；
+它们只写进 `settings.json` 的对应 profile（未提供就不输出）。容量仍归 profile 所有，
+切换 `profiles.<alias>.targets` 不改变 peri-swarm 侧的容量。
+
+改 `upstreams.json` 或 `gateway.env` 后重新渲染：
+
+```bash
+docker compose --profile tools run --rm llm-gateway-config
+```
+
+`llm-gateway` 以 `--watch` 每 2 秒轮询配置；渲染器用同目录临时文件 + `os.replace`
+原子替换，网关会自动重载。新配置非法时网关拒绝重载并继续服务旧路由（日志 warn），
+进程不退出。只改 `profiles` / `targets`（重新渲染生成新的 `routes`）不需要重建
+peri-swarm；client key 变了才会改变 `settings.json`，必须重建 peri-swarm 才生效。
+
+### 校验
+
+渲染器先校验 `upstreams.json` 结构与 env 引用；`gateway.toml` 的语法、未知字段和
+`env:` 引用再由 Respan 自带的离线检查确认：
+
+```bash
+docker compose run --rm --no-deps --entrypoint respan-gateway llm-gateway \
+  check -c /etc/llm-gateway/gateway.toml
+```
+
+### 自检（不需要真实上游 key）
+
+```bash
+# 如果 gateway.env 里还没有自检用的占位 key，先加一行 MOCK_UPSTREAM_KEY=dummy
+docker compose --profile tools run --rm llm-gateway-config \
+  --upstreams /work/llm-gateway/upstreams.selfcheck.json
+docker compose --profile tools up -d mock-upstream llm-gateway
+```
+
+这里用 `--upstreams` 指向自检文件，不覆盖 `upstreams.json`，但会覆盖渲染产物
+`gateway.toml` / `settings.json`。自检结束后怎么继续取决于是否有真实上游 key，见本节末尾。
+
+用户只编辑 `upstreams.json` 的 `profiles` / `targets`；`gateway.toml` 里的
+`[routes.<alias>]` 是渲染器生成的产物，不要手改。
+
+从同一网络发起请求（不发布宿主端口；用渲染器容器的 Python 标准库）：
+
+```bash
+docker compose --profile tools run --rm -T --no-deps --entrypoint python3 \
+  llm-gateway-config - <<'PY'
+import json, pathlib, urllib.request
+
+env = dict(
+    line.split("=", 1)
+    for line in pathlib.Path("/work/llm-gateway/gateway.env").read_text().splitlines()
+    if line and not line.startswith("#")
+)
+req = urllib.request.Request(
+    "http://llm-gateway:8080/v1/chat/completions",
+    data=json.dumps(
+        {"model": "sonnet", "messages": [{"role": "user", "content": "ping"}]}
+    ).encode(),
+    headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + env["LLM_GATEWAY_CLIENT_KEY"],
+    },
+)
+with urllib.request.urlopen(req) as resp:
+    print(json.load(resp)["choices"][0]["message"]["content"])
+PY
+# mock reply
+```
+
+整个栈已启动时，也可以从 peri-swarm 容器验证网关健康：
+
+```bash
+docker compose exec --index=1 peri-swarm curl -fsS http://llm-gateway:8080/healthz
+```
+
+自检只验证链路与回复。mock turn 仍会持久化 `usage` 对象（实测 `turns=1, calls=1`），
+只是 `input_tokens` / `output_tokens` 等计数全为 0；真实计数要等接上真实上游才会出现。
+
+#### 仅 mock 时验证失败语义
+
+要验证「route 的所有 target 都失败返回 502」，不需要真实上游：从
+`upstreams.selfcheck.json` 复制一份临时配置，增加一个必然连不上的 provider 和一个
+model，只把 `haiku` 的 target 换成它，其余 profile 保持 `mock-model`。先复制文件：
+
+```bash
+cd config/llm-gateway
+cp upstreams.selfcheck.json upstreams.routecheck.json
+cd ../..
+```
+
+把 `upstreams.routecheck.json` 的内容改成下面这份（与 selfcheck 的差异只有三处：
+`providers` 增加 `dead`，`models` 增加 `dead-model`，`profiles.haiku.targets` 改成
+`["dead-model"]`）。它仍只引用 `gateway.env` 里已有的 `MOCK_UPSTREAM_KEY`：
+
+```json
+{
+  "version": 1,
+  "gatewayBaseUrl": "http://llm-gateway:8080/v1",
+  "activeAlias": "sonnet",
+  "providers": [
+    {
+      "id": "mock",
+      "protocol": "openai-chat",
+      "endpoint": "http://mock-upstream:9099/v1",
+      "credentialEnv": "MOCK_UPSTREAM_KEY"
+    },
+    {
+      "id": "dead",
+      "protocol": "openai-chat",
+      "endpoint": "http://127.0.0.1:1/v1",
+      "credentialEnv": "MOCK_UPSTREAM_KEY"
+    }
+  ],
+  "models": [
+    {
+      "id": "mock-model",
+      "provider": "mock",
+      "upstreamModel": "mock-model"
+    },
+    {
+      "id": "dead-model",
+      "provider": "dead",
+      "upstreamModel": "dead-model"
+    }
+  ],
+  "profiles": {
+    "fable": {
+      "targets": ["mock-model"]
+    },
+    "opus": {
+      "targets": ["mock-model"]
+    },
+    "sonnet": {
+      "targets": ["mock-model"]
+    },
+    "haiku": {
+      "targets": ["dead-model"]
+    }
+  }
+}
+```
+
+用临时文件渲染（`--watch` 约 2 秒内热重载；`haiku` 会解析到 `dead`，`sonnet` 仍是
+`mock-model`）：
+
+```bash
+docker compose --profile tools run --rm llm-gateway-config \
+  --upstreams /work/llm-gateway/upstreams.routecheck.json
+```
+
+从同一网络请求两个 profile，断言 `haiku` 返回 `502`、`sonnet` 仍返回 `200`：
+
+```bash
+docker compose --profile tools run --rm -T --no-deps --entrypoint python3 \
+  llm-gateway-config - <<'PY'
+import json, pathlib, urllib.error, urllib.request
+
+env = dict(
+    line.split("=", 1)
+    for line in pathlib.Path("/work/llm-gateway/gateway.env").read_text().splitlines()
+    if line and not line.startswith("#")
+)
+
+def status(model):
+    req = urllib.request.Request(
+        "http://llm-gateway:8080/v1/chat/completions",
+        data=json.dumps(
+            {"model": model, "messages": [{"role": "user", "content": "ping"}]}
+        ).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + env["LLM_GATEWAY_CLIENT_KEY"],
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+
+haiku, sonnet = status("haiku"), status("sonnet")
+print(f"haiku={haiku} sonnet={sonnet}")
+assert haiku == 502, "haiku 应因 route 全部 target 失败返回 502"
+assert sonnet == 200, "sonnet 应继续走 mock-model"
+PY
+# haiku=502 sonnet=200
+```
+
+`haiku` 的响应体是「故障语义」里那条 OpenAI 错误形状，`message` 带 provider `dead`
+和 `127.0.0.1:1` 的 connection refused。验证完立即恢复 selfcheck 渲染并删除临时文件：
+
+```bash
+docker compose --profile tools run --rm llm-gateway-config \
+  --upstreams /work/llm-gateway/upstreams.selfcheck.json
+rm config/llm-gateway/upstreams.routecheck.json
+```
+
+`upstreams.routecheck.json` 只用于这次验证，不要留在工作区或提交。
+
+自检之后按有没有真实上游 key 二选一：
+
+- **有真实上游 key**：恢复默认渲染，停掉 mock，再进入「会话」：
+
+  ```bash
+  docker compose --profile tools run --rm llm-gateway-config
+  docker compose --profile tools rm -sf mock-upstream
+  ```
+
+- **只有 mock**：**保留** `mock-upstream` 容器和 selfcheck 渲染结果，直接完成「会话」
+  「环境」的验证；全部验证完再停 mock 并清理：
+
+  ```bash
+  docker compose --profile tools rm -sf mock-upstream
+  ```
+
+  这条路径不要执行默认渲染：`upstreams.json` 还没有可用的真实配置（`credentialEnv`
+  为空或 `upstreamModel` 仍是占位值），渲染器会按设计退出 1，所以此时不存在“恢复默认
+  渲染”这一步。其余服务照「准备」第 3 步启动（`docker compose up -d --build`）；不带
+  `--profile tools` 的 `up` 不会停掉已运行的 `mock-upstream`。之后要接真实上游，先按
+  「准备」填好 `upstreams.json` 与 `gateway.env` 并重新渲染；`settings.json` 只在
+  peri-swarm 启动时读取，需要重建 peri-swarm 才生效。重新渲染前，停掉 mock 后网关仍
+  指向它，真实推理会失败。
+
+### 故障语义
+
+- 网关不可达或未启动：peri-swarm 的推理请求按 transport 错误重试
+  （`max_attempts=10`，指数退避），最终显式失败；不会直连上游，也没有旁路。
+  在重试窗口内恢复网关，进行中的 turn 会正常完成。
+- client key 错误，或已轮换但未重建 peri-swarm：网关返回 `401`。
+- route 的所有 target 都失败：网关实测返回 `502`，响应体是 OpenAI 错误形状，没有
+  归一错误码，也没有 correlation id；`message` 直接带 provider 名、内部地址和原始
+  cause，例如：
+
+  ```json
+  {"error":{"message":"provider 'dead' at 127.0.0.1:1 could not be reached: Connection refused (os error 111)","type":"upstream","param":null,"code":"upstream"}}
+  ```
+
+  当前唯一调用方是 Compose 内网的 peri-swarm，网关也不发布宿主端口，所以这段文本
+  不构成外部契约；错误归一与 correlation id 是目标设计，尚未实现。
+- `gateway.toml` 被改成非法内容：`--watch` 拒绝重载，继续用上一版路由。
+
+### 轮换
+
+- 上游 key：改 `gateway.env` 后 `docker compose up -d llm-gateway`。`env_file` 不会
+  热加载，重建容器才会读到新值；`gateway.toml` 不变，不用重渲染。
+- client key：改 `gateway.env` → 重新渲染（`settings.json` 同时更新）→
+  `docker compose up -d --force-recreate peri-swarm`。
+- 上游 endpoint / model / profile targets：改 `upstreams.json` → 重新渲染；网关约
+  2 秒内热重载，peri-swarm 不用重启（profile 别名和 `model` 名没变）。
+
+### 当前实现边界
+
+- 注册面 API（`/v1/llm/*`）尚未实现；`upstreams.json` 就是注册存储，validate 由渲染
+  器与 `respan-gateway check` 承担，activate 是原子替换 + `--watch`。
+- 网关没有模型白名单：未匹配的 model 会走默认 provider 透传，不是 404。外部只提交
+  profile 别名的约束在 peri-swarm 侧，不依赖网关。
+- 错误码归一与 correlation id 未实现：route 全部 target 失败时，网关 `502` 会把
+  provider 名、内部地址和原始 cause 返回给唯一调用方 peri-swarm（形状见「故障语义」），
+  没有 `upstream_failed` 归一码。该响应不越过 Compose 内网，但在实现前不能按
+  「外部只见归一错误」验收。
+- route 名不是安全边界；当前只有一把 client key，没有按 route 分 scope。
+- `peri-swarm-mini` 不接入网关，仍是两容器直连上游。
 
 ## 检查
 
+`docker compose config` 不带 `-q` 会打印变量展开后的完整配置：实测
+`PERI_SWARM_API_KEY`、`PERI_SWARM_RIVET_TOKEN`、`PERI_SWARM_BUN_TOKEN` 是明文
+（只有 DSN 里的密码被 Compose 显示为 `***`）。结构校验只用 `-q`；不要把原始输出
+贴到 issue、CI 日志或聊天里，必须查看时先自行脱敏。
+
 ```bash
-docker compose config               # 先看变量展开是否正确（不启动容器）
-docker compose ps                   # 2 个 peri-swarm 副本；rivet-init 应为 Exited (0)
-curl -fsS http://127.0.0.1:8080/healthz
+set -a; . ./.env; set +a
+BASE="http://${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}:${PERI_SWARM_PORT:-8080}"
+
+docker compose config -q            # 只校验结构与变量展开（不启动容器）
+docker compose ps -a                # -a 才列出已退出的一次性容器；默认只显示运行中
+curl -fsS "$BASE/healthz"
 docker compose exec postgres psql -U peri -d peri_swarm_state -c '\dt'
 docker compose exec --index=1 peri-swarm curl -fsS http://rivet-engine:6420/health
 docker compose exec --index=1 peri-swarm sh -c \
   'curl -fsS -H "Authorization: Bearer $PERI_SWARM_RIVET_TOKEN" \
    "http://rivet-engine:6420/pools/peri-swarm/nodes?namespace=default"'
 ```
+
+`docker compose ps -a` 里只有配置了 healthcheck 的 4 个服务会显示 `healthy`：
+`postgres`、`openobserve`、`peri-swarm`（两个副本各一行）、`peri-sandbox`，合计 5 行
+`healthy`；`rivet-engine`、`nginx`、`llm-gateway` 没有 healthcheck，只显示 `Up`。
+`llm-gateway` 是刻意不配：镜像 distroless，没有 shell/curl/wget，容器内无法探活；
+网关不可达由 peri-swarm 的请求显式失败，不直连上游。`rivet-init`、`openobserve-init`
+是一次性容器，应为 `Exited (0)`，只有 `-a` 才看得到。不要把「全部 healthy」当验收
+条件——没有 healthcheck 的容器不会出现 `healthy`。
+
+多栈提示：`8080` 只是 `.env` 的默认值。同一台机器上跑多套栈时，下面这些变量必须
+逐栈错开，否则会抢端口、抢容器名或共用卷：
+
+| 变量 | 隔离什么 | 冲突后果 |
+| --- | --- | --- |
+| `COMPOSE_PROJECT_NAME` | Compose project 名，也是容器名前缀、默认网络和命名卷的前缀 | 同名时两套栈共用 `postgres-data`、`peri-swarm-data`、`peri-sandbox-data`、`openobserve-data` 等卷（互相写对方数据），容器名与默认网络也会冲突 |
+| `PERI_SWARM_PORT` / `PERI_SWARM_PUBLISH_HOST` | nginx 宿主入口的端口和绑定地址 | 同端口时后启动的栈绑定失败；宿主侧拼入口照抄 `127.0.0.1:8080` 可能把请求发给别的栈 |
+| `POSTGRES_PUBLISH_PORT` | Postgres 调试直连的宿主端口（默认 `5432`） | 同端口时后启动的栈绑定失败 |
+| `OPENOBSERVE_PORT`（配合 `OPENOBSERVE_PUBLISH_HOST`） | OpenObserve UI/API 的宿主端口（默认 `5080`） | 同端口时后启动的栈绑定失败，查询可能打到别的栈 |
+| `PERI_SWARM_REPLICA_PORT_RANGE` | 每个副本分配宿主调试端口的范围（默认 `8100-8199`） | 范围重叠时两套栈共用同一个端口池，副本的调试端口会落进对方的范围；池被占满或与固定端口冲突时副本启动失败。范围长度还必须不小于副本数 |
+
+容器内命令里的 `127.0.0.1:8080` 是容器自己的监听，不能改。
 
 `\dt` 应看到 6 张 `swarm_*` 表（含 `swarm_meta`）；节点列表应看到 **2 个**
 `connected: true` 的 node。两个副本应读到同一个 machine-id：
@@ -155,8 +506,8 @@ docker compose exec peri-sandbox sh -c \
      -H "Authorization: Bearer $PERI_SWARM_BUN_TOKEN" \
      -H "Content-Type: application/json" \
      -d "{\"logicalEnvId\":\"env_ops_probe\",\"lazy\":true}"'
-# 200，sandbox.state=reserved，sandbox.workspacePath=
-# /var/lib/peri-sandbox/s/sbx_<32hex>/workspace
+# 200 {"sandbox":{"logicalEnvId":"env_ops_probe","sandboxId":"sbx_<32hex>","state":"reserved","workspacePath":"/var/lib/peri-sandbox/s/sbx_<32hex>/workspace",...}}
+# 顶层只有 sandbox；state / workspacePath 在它内部。
 ```
 
 工作区持久化（卷 `peri-sandbox-data`，容器重启后仍在）：
@@ -171,7 +522,9 @@ docker compose exec peri-sandbox sh -c \
      -H "MCP-Protocol-Version: 2026-07-28" \
      -H "Mcp-Method: tools/call" -H "Mcp-Name: Bash" \
      -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}},\"name\":\"Bash\",\"arguments\":{\"command\":\"printf persisted > marker\"}}}"'
-# 返回 exit_code=0；用预留返回的 sandboxId 定位工作区。
+# result: {"content":[...],"isError":false,"_meta":{"peri.dev/tool-execution-v1":{"status":"completed","exit_code":0,...}}}
+# isError 在 result 顶层；exit_code 在 result._meta["peri.dev/tool-execution-v1"].exit_code，不在顶层。
+# 用预留返回的 sandboxId 定位工作区。
 docker compose restart peri-sandbox
 docker compose exec peri-sandbox cat \
   /var/lib/peri-sandbox/s/<sandboxId>/workspace/marker   # persisted
@@ -228,14 +581,104 @@ curl -fsS -u "$OPENOBSERVE_DASHBOARD_EMAIL:$OPENOBSERVE_DASHBOARD_PASSWORD" \
 
 ## 会话
 
-客户端用 OpenAI 兼容 SDK 指向 `http://127.0.0.1:8080/v1`，Bearer 为
-`PERI_SWARM_API_KEY`（示例见 `../peri-swarm/README.md` 的 Node SDK 一节）。
+客户端用 OpenAI 兼容 SDK 指向
+`http://${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}:${PERI_SWARM_PORT:-8080}/v1`（默认值；
+多栈机器以 `.env` 为准，不要写死 `8080`），Bearer 为
+`PERI_SWARM_API_KEY`（Agents API；追问示例见 `../peri-swarm/README.md` 的 Node SDK
+一节，Chat Completions 直通见下一节）。
 
 `environment.type=none` 直接使用网关宿主的工作区；`openai_hosted` 由独立的
 `peri-sandbox` 服务承载。网关需要 `PERI_SWARM_BUN_BASE_URL=http://peri-sandbox:8081`、
 `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK=1` 和 `PERI_SWARM_BUN_TOKEN` 三项同时存在；
 bridge 未配置或不可达时，环境创建返回 `503 sandbox_bridge_unavailable`，workspace
 工具失败，**不会**回退到网关宿主的文件系统。
+
+最小闭环（在 `deploy` 目录执行）：
+
+```bash
+set -a; . ./.env; set +a
+BASE="http://${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}:${PERI_SWARM_PORT:-8080}"
+SESSION_ID="agent-$(openssl rand -hex 4)"
+IDEMPOTENCY_KEY="$(openssl rand -hex 16)"
+
+# 创建：logicalId 是调用方给的会话身份；重复同一个值是 attach（200），不是新建。
+# agent.model 只填 profile 别名（fable/opus/sonnet/haiku），不要写上游模型名；省略时用 active_alias。
+curl -fsS -X POST "$BASE/v1/agents/sessions" \
+  -H "Authorization: Bearer $PERI_SWARM_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"logicalId\":\"$SESSION_ID\",\"agent\":{\"model\":\"sonnet\"},\"environment\":{\"type\":\"none\"}}"
+# 201，返回 session 对象（含 logicalId、created:true）
+
+# 发消息：202 只是受理回执，turn 在后台运行。
+curl -fsS -X POST "$BASE/v1/agents/sessions/$SESSION_ID/events" \
+  -H "Authorization: Bearer $PERI_SWARM_API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+  -d '{"events":[{"type":"agent.session.input.message","input":[{"role":"user","content":[{"type":"input_text","text":"只回复 pong"}]}]}]}'
+# 202 {"inputId":"...","accepted":true,"disposition":"inserted","mode":"turn","lastItemSeq":1}
+
+# 读结果：asc 按时间顺序；data 是官方投影，items 是原始行。
+curl -fsS "$BASE/v1/agents/sessions/$SESSION_ID/items?order=asc" \
+  -H "Authorization: Bearer $PERI_SWARM_API_KEY"
+```
+
+`202` 只表示输入已受理并持久化，不代表 turn 已结束；需要终态就轮询
+`GET /v1/agents/sessions/{id}`，或先开 `GET /v1/agents/sessions/{id}/events` 流再发消息。
+
+`items` 响应顶层同时给出 `hasMore` 与 `has_more`（同值，两个名字等价）；`nextCursor`
+在还有条目时是页尾条目的最大 `seq`，否则为 `null`（字段仍在）。没有 `hasNextPage`。
+`data` / `items` 是同一页的两种投影；分页字段按原始条目计，两个别名任选其一即可。
+
+### OpenAI Chat Completions 直通
+
+部署默认开启 `PERI_SWARM_OPENAI_PASSTHROUGH=1`，外部应用可以不经会话直接调用模型：
+
+```python
+import os
+from openai import OpenAI
+
+base = os.environ.get("PERI_SWARM_BASE", "http://127.0.0.1:8080")
+client = OpenAI(base_url=f"{base}/v1", api_key=os.environ["PERI_SWARM_API_KEY"])
+
+print([model.id for model in client.models.list()])   # fable / opus / sonnet / haiku
+
+stream = client.chat.completions.create(
+    model="sonnet",                                   # 只能是 profile 别名
+    messages=[{"role": "user", "content": "只回复 pong"}],
+    stream=True,
+    stream_options={"include_usage": True},           # 流式要 usage 必须显式请求
+)
+for chunk in stream:
+    if chunk.choices and chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="")
+```
+
+或只用 curl 验证：
+
+```bash
+set -a; . ./.env; set +a
+BASE="http://${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}:${PERI_SWARM_PORT:-8080}"
+curl -fsS "$BASE/v1/models" -H "Authorization: Bearer $PERI_SWARM_API_KEY"
+curl -fsS "$BASE/v1/chat/completions" \
+  -H "Authorization: Bearer $PERI_SWARM_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"sonnet","messages":[{"role":"user","content":"只回复 pong"}],"stream":false}'
+```
+
+- `model` 只填别名；网关 route 名与上游模型名不会出现在响应里。未知别名返回
+  `404 model_not_found`。
+- 上游是内网 `llm-gateway`；client key 只存在于 `gateway.env` 和生成的
+  `settings.json`，不发给外部。外部只持有 `PERI_SWARM_API_KEY`。
+- 网关非 2xx 的响应体不会转发：`429` 保留 `Retry-After`，`400/413/422` 保留状态并返回
+  通用 `invalid_input`，其余返回 `502 upstream_unavailable`。错误里不会出现 provider
+  名、内部地址或上游模型名。
+- 关闭直通：把 compose 里的 `PERI_SWARM_OPENAI_PASSTHROUGH` 设为 `0`，两个路由返回
+  `404 passthrough_disabled`。settings 只在启动时读取，轮换 key 或增删别名需要重启网关。
+- 只实现 `POST /v1/chat/completions` 与 `GET /v1/models`；`/v1/responses`、embeddings
+  与模型 retrieve 未提供。单租户：持有部署 Bearer 就能使用全部别名，没有按调用方的
+  配额或隔离。
+- 对外暴露范围仍由 `PERI_SWARM_PUBLISH_HOST` 或外层入口决定；TLS 与集群级鉴权在更外层
+  ingress 完成。
 
 ### 沙箱 MCP 链路
 
@@ -258,8 +701,9 @@ URL 由 `PERI_SWARM_BUN_BASE_URL` 推导，不硬编码 loopback。工具调用�
 
 ## 环境（OpenAI Agents API）
 
-网关实现官方 `agents/environments` 的 create/retrieve/list；形状按官方 Agents API，
-而不是内部 Bun 桥的 `/v1/sandboxes`。下面的命令经网关容器发起：
+网关实现官方 `agents/environments` 的 create/retrieve/list，并额外提供 Peri 扩展的
+DELETE；形状按官方 Agents API，而不是内部 Bun 桥的 `/v1/sandboxes`。下面的命令经
+网关容器发起：
 
 ```bash
 ENV_ID=$(docker compose exec -T --index=1 peri-swarm sh -c '
@@ -276,6 +720,11 @@ docker compose exec --index=1 peri-swarm sh -c \
 docker compose exec --index=1 peri-swarm sh -c \
   'curl -fsS "http://127.0.0.1:8080/v1/agents/environments?limit=20&order=desc&type=openai_hosted" \
      -H "Authorization: Bearer $PERI_SWARM_API_KEY"'
+
+# 停止并移除网关绑定（Peri 扩展；保留 workspace 数据）；语义见下。
+docker compose exec -T --index=1 peri-swarm sh -c \
+  "curl -fsS -X DELETE http://127.0.0.1:8080/v1/agents/environments/$ENV_ID \
+     -H \"Authorization: Bearer \$PERI_SWARM_API_KEY\""
 ```
 
 `POST` 返回 `201` 和未包装的 `EnvironmentInfo`：
@@ -305,11 +754,21 @@ docker compose exec --index=1 peri-swarm sh -c \
 每个 item 都要实时观察一次 Bun 桥，所以是有界 N+1；桥不可达时整页 `503`，
 不会伪造状态。
 
+环境的停止与删除：
+
+- 网关扩展 `DELETE /v1/agents/environments/{id}` 可用：只停止未被 hosted session
+  引用的环境并移除网关绑定，保留 workspace 数据。成功
+  `200 {id,object:"agent.environment.deleted",deleted:true}`；未知或已删除
+  `404 unknown_environment`，有引用 `409 environment_in_use`，桥失败
+  `503 sandbox_bridge_unavailable`。
+- 对单个环境要真正删除数据，只能用 Bun 私有的
+  `DELETE /v1/sandboxes/{logicalEnvId}?deleteData=true`（见「Sandbox 服务」）；
+  不带 `deleteData=true` 时也只停进程并保留数据。它不会清理网关的
+  `swarm_bindings` 行，之后该环境仍能 retrieve，但显示 `failed` +
+  `sandbox_not_found`。
+
 本期明确的契约缺口：
 
-- 没有官方独立 `DELETE /v1/agents/environments/{id}`，也没有新增。停止/清理只能用
-  Bun 私有的 `DELETE /v1/sandboxes/{logicalEnvId}`（见「Sandbox 服务」），且它不会
-  删除网关的 `swarm_bindings` 行；之后该环境会显示 `failed` + `sandbox_not_found`。
 - `GET|POST /v1/agents/environments/{id}/files` 返回 `501 unsupported_contract`，
   `details.resource="environments.files"`。
 - 未知 `environment_id` 返回 `404 unknown_environment`；bridge 未配置或不可达返回
@@ -387,6 +846,13 @@ docker compose exec --index=1 peri-swarm sh -c \
   `rivet-log`/`rivet-objects`、`peri-swarm-data`、`peri-sandbox-data` 和
   `openobserve-data`。`peri-sandbox-data` 里是所有沙箱 workspace，删除不可恢复。
   `rivet-log` 里有尚未落到对象存储的写入，**有数据时不要单独删它**。
+  跑过 `--profile tools` 的 `mock-upstream` 时，要再执行
+  `docker compose --profile tools down -v --remove-orphans`，否则
+  `mock-upstream` 容器和默认网络会残留（`Network ... Resource is still in use`）。
+  不带 `--profile tools` 的 `down -v` 即使返回 `0` 也可能留下这些残留（实测 mock
+  运行时仍留下 `mock-upstream` 容器和默认网络），不要把退出码当作清理成功的判据；
+  要用 `docker compose ps -a`、`docker volume ls`、`docker network ls` 复核，或直接
+  执行上面带 `--profile tools` 的 `down -v --remove-orphans`。
 - `peri-swarm` 在容器内绑 `0.0.0.0:8080`（端口映射需要），对外只发布
   `127.0.0.1`；启动日志里的 non-loopback WARN 是预期。`peri-sandbox` 的
   `0.0.0.0:8081` 没有端口映射，只暴露在 Compose 网络。
@@ -399,9 +865,17 @@ docker compose exec --index=1 peri-swarm sh -c \
 - 沙箱镜像必须用 Bun（`Bun.serve` + 直接跑 TypeScript 源码），不能用 Node 替代；
   `bun.lock` 固定 `@anthropic-ai/sandbox-runtime` 0.0.81，镜像内的 frozen install
   是运行时要求，不是风格选择。
-- 模型 key 只在 `config/peri-swarm/settings.json`（Compose secret）里；不要把它
-  写进 `.env` 或提交。`settings.json` 仍是占位值时网关能启动，但第一次真实会话
-  会因 key/model 无效失败。
+- 上游模型 key 与网关 client key 只在 `config/llm-gateway/gateway.env`（`0600`，
+  已被 `.gitignore`）；`settings.json` 只含 client key，且是渲染产物；`.env` 不含任何
+  模型凭据。`settings.json` 仍是占位 client key 时 peri-swarm 能启动，但第一次推理
+  会因 401 失败。
+- `llm-gateway` 故意没有 healthcheck：镜像 distroless 且没有 shell/curl/wget，容器内
+  无法探活，`depends_on` 只能用 `service_started`。网关真正不可达时由 peri-swarm 的
+  请求显式失败，不直连上游。
+- `gateway.env` 通过 `env_file` 注入，修改后不会热加载：上游 key 轮换要
+  `docker compose up -d llm-gateway` 重建容器；只有 `gateway.toml` 由 `--watch` 热重载。
+- `--profile tools` 的 `llm-gateway-config` 与 `mock-upstream` 不参与正常运行：不带
+  profile 的 `docker compose up -d` 不会启动它们；`mock-upstream` 不是生产上游。
 - nginx 只做 HTTP 转发和 SSE 透传；TLS 与统一鉴权应由更外层入口负责。
 - OpenObserve 镜像没有 shell/curl/wget；`openobserve` 的 healthcheck 使用镜像内的
   `/openobserve node metrics`，不要改成 curl。
