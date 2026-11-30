@@ -39,6 +39,19 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const OBSERVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A command that emits the alert line shortly after start and then exits.
+///
+/// The host polls a monitor task immediately and then every server-declared
+/// `pollIntervalMs` (1000ms for the monitor). The hit must land inside that
+/// first interval and stay clear of the 1s boundary, so the next poll reads the
+/// terminal snapshot carrying it and the round has no separate running alert.
+/// Windows PowerShell 5.1 sleeps whole seconds only (`Start-Sleep -Seconds`),
+/// so it expresses the same delay in milliseconds.
+#[cfg(windows)]
+const DELAYED_ALERT_COMMAND: &str = "Start-Sleep -Milliseconds 200; echo ERROR boom";
+#[cfg(not(windows))]
+const DELAYED_ALERT_COMMAND: &str = "sleep 0.2; echo ERROR boom";
+
 fn owner_meta(owner: &str) -> RequestMetaObject {
     let mut fields = serde_json::Map::new();
     fields.insert(
@@ -452,15 +465,18 @@ async fn completed_monitor_merges_its_alert_into_the_terminal_reminder() {
     let pool = pool_with_monitor(&link, spawner);
     let (queue, manager) = register_bridge_session(&pool, "session-a");
 
-    // The hit lands after the first poll (which runs immediately) and the
-    // terminal state is observed on the next poll, so the round has no
-    // separate running alert to deliver.
+    // The hit must be observed together with the terminal state: a running
+    // observation that already saw the hit would deliver a separate alert.
+    // The subscription polls immediately and then every `pollIntervalMs`
+    // (1000ms for the monitor), so a hit ~200ms after start lands clear of the
+    // 1s boundary; the poll a second later reads the terminal snapshot
+    // carrying the hit, and the round has no separate running alert.
     let receipt = start_monitor_via_bridge(
         &pool,
         &link,
         "session-a",
         json!({
-            "command": "sleep 1; echo ERROR boom",
+            "command": DELAYED_ALERT_COMMAND,
             "alert": "ERROR",
             "label": "build"
         }),
@@ -543,11 +559,14 @@ async fn alert_goes_only_to_the_initiating_session() {
     let (queue_a, manager_a) = register_bridge_session(&pool, "session-a");
     let (queue_b, _manager_b) = register_bridge_session(&pool, "session-b");
 
+    // Same sampling constraint as the merged-reminder test above: the hit must
+    // land inside the first polling interval so no running observation reports
+    // it before the terminal snapshot does.
     let receipt = start_monitor_via_bridge(
         &pool,
         &link,
         "session-a",
-        json!({ "command": "sleep 1; echo ERROR boom", "alert": "ERROR" }),
+        json!({ "command": DELAYED_ALERT_COMMAND, "alert": "ERROR" }),
     )
     .await;
     let monitor_id = receipt_field(&receipt, "monitor_id");
