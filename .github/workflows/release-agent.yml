@@ -9,7 +9,7 @@ env:
     CARGO_TERM_COLOR: always
 
 jobs:
-    # sidecar 生成前置（与 pre-release 共用同一份实现）。失败即矩阵整体不启动：
+    # sidecar 生成前置。失败即矩阵整体不启动：
     # 基线 v4.0.2 的失败点是六平台 Rust 编译全部完成之后才在打包阶段发现
     # npm-packages/@peri-workflow/dist/peri-workflow.js 不存在。
     sidecar:
