@@ -228,6 +228,8 @@ fn block_detail_defaults_to_source_and_full_uses_limu() {
         env!("CARGO_MANIFEST_DIR"),
         "/../peri-tui-components/src/mermaid/testdata/block_nested_anonymous.mmd"
     ));
+    crate::kit::mermaid::reset_for_test();
+    crate::kit::mermaid::select_limu_policy_for_test();
     let text = format!("```mermaid\n{BLOCK}\n```");
     let vm_hash = install_vm(&text);
     open_detail(key("m1"), &fence(BLOCK), 40, Some(0), Some(vm_hash));
@@ -248,7 +250,8 @@ fn block_detail_defaults_to_source_and_full_uses_limu() {
         "默认源码视图必须保留原文"
     );
 
-    let full = crate::kit::mermaid::engine::render_full(&detail.source, detail.mode, 40)
+    let full = crate::kit::mermaid::policy()
+        .render_full(&detail.source, detail.mode, 40)
         .expect("f 键全图由 limu 提供");
     let rendered = full.lines().join("\n");
     for label in ["请求入口", "鉴权服务", "交付出口"] {

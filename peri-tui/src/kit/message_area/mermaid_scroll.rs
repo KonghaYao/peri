@@ -14,6 +14,39 @@ use crate::kit::markdown::MermaidFenceKey;
 use crate::kit::mermaid::OffsetPolicy;
 use crate::kit::mouse_router;
 
+/// 拖拽写入实际采用的几何：条形与抓取偏移用按下时的快照，写入参数按当前 hit 取。
+///
+/// 缩放会重排帧并产生新的 `layout_width`；沿用按下时的旧世代写入时，limu 的
+/// `ResetOnReflow` 会把偏移归零，滑块因此卡在起点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MermaidDragGeometry {
+    pub(super) viewport: usize,
+    pub(super) max_offset: usize,
+    pub(super) layout_width: usize,
+    pub(super) offset_policy: OffsetPolicy,
+}
+
+/// 按当前可见 hit 解析拖拽写入参数；hit 已消失（滚出视口）时退回按下时的快照。
+pub(super) fn drag_geometry(
+    active: &MermaidBarDrag,
+    hits: &[MermaidHScrollHit],
+) -> MermaidDragGeometry {
+    hits.iter().find(|hit| hit.key == active.key).map_or(
+        MermaidDragGeometry {
+            viewport: active.viewport,
+            max_offset: active.max_offset,
+            layout_width: active.layout_width,
+            offset_policy: active.offset_policy,
+        },
+        |hit| MermaidDragGeometry {
+            viewport: hit.viewport,
+            max_offset: hit.max_offset,
+            layout_width: hit.layout_width,
+            offset_policy: hit.offset_policy,
+        },
+    )
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct MermaidBarDrag {
     key: MermaidFenceKey,
@@ -26,8 +59,10 @@ pub(super) struct MermaidBarDrag {
     offset_policy: OffsetPolicy,
 }
 
-/// 定位入口：`set_h` 的末参数是**内容宽**，调用点统一由
-/// `viewport + max_offset` 换算——把最大偏移直接当内容宽会让偏移恒被 clamp 到 0。
+/// 定位入口：`set_h` 的 `content` 参数是**内容总宽**（不是最大偏移），调用点
+/// 统一由 `viewport + max_offset` 换算——把最大偏移直接当内容宽会让偏移恒被
+/// clamp 到 0。写入同时带 `layout_width`（重排世代）与 `offset_policy`：偏移状态
+/// 据此决定重排后保留阅读列（mermaid-text）还是归零（limu）。
 pub(super) fn set_position(
     key: &MermaidFenceKey,
     offset: usize,
@@ -172,14 +207,19 @@ pub(super) fn register_mermaid_hscroll_events(
                     .column
                     .saturating_sub(active.x_start.saturating_add(1)),
             );
+            // 轨道几何与抓取偏移来自按下时的快照：指针与 thumb 的相对抓取关系不变。
             let offset = active.bar.offset_for(cell.saturating_sub(active.grab));
+            // 缩放会重排帧并更换 layout_width / 上界：写入必须用**当前 hit** 的口径，
+            // 否则 limu 的 `ResetOnReflow` 会把旧世代的写入归零、滑块卡在起点。
+            let current = hits_state.read();
+            let geometry = drag_geometry(&active, &current);
             if set_position(
                 &active.key,
                 offset,
-                active.viewport,
-                active.max_offset,
-                active.layout_width,
-                active.offset_policy,
+                geometry.viewport,
+                geometry.max_offset,
+                geometry.layout_width,
+                geometry.offset_policy,
             ) {
                 let next = tick_state.read().wrapping_add(1);
                 *tick_state.write() = next;
@@ -212,3 +252,7 @@ pub(super) fn register_mermaid_hscroll_events(
         EventResult::Consumed
     });
 }
+
+#[cfg(test)]
+#[path = "mermaid_scroll_test.rs"]
+mod tests;

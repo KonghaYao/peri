@@ -1,7 +1,7 @@
 use super::DiagramMode;
 use super::MermaidStream;
 use super::StreamUpdate;
-use super::detect_mode;
+use super::{detect_mode, strip_frontmatter};
 
 use crate::mermaid::frame::render_source;
 
@@ -473,13 +473,28 @@ fn frontmatter_is_skipped_before_detecting_the_diagram_type() {
         DiagramMode::Unknown,
         "未闭合 frontmatter 不能猜图型"
     );
+    // 渲染入口统一用 `strip_frontmatter` 去头后再解析，因此所有图型都能识别
+    // frontmatter；不再是「只有 limu 支持的图型才识别」的旧口径。
     assert_eq!(
         detect_mode(
             "---\ntitle: Orders\n---\nstateDiagram-v2\n[*] --> A\n",
             true
         ),
-        DiagramMode::Unknown,
-        "mermaid-text 图型带 frontmatter 时保持改前的源码回退"
+        DiagramMode::State
+    );
+    assert_eq!(
+        strip_frontmatter("---\ntitle: Orders\n---\nstateDiagram-v2\n[*] --> A\n"),
+        "stateDiagram-v2\n[*] --> A\n"
+    );
+    assert_eq!(
+        strip_frontmatter("graph TD\nA-->B\n"),
+        "graph TD\nA-->B\n",
+        "没有 frontmatter 时原样返回"
+    );
+    assert_eq!(
+        strip_frontmatter("---\ntitle: Orders\nflowchart TD\n"),
+        "---\ntitle: Orders\nflowchart TD\n",
+        "未闭合 frontmatter 不丢正文，交给解析器报错"
     );
 }
 

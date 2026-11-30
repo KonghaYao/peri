@@ -503,7 +503,11 @@ pub fn build(source: &str) -> Result<Overview, OverviewError> {
 
 /// 流式可信前缀可能还没有真实闭合的围栏，但语句本身已经完整；预览排版
 /// 只需要可解析的 Graph，不重复做终稿作用域验收。
+///
+/// 带 YAML frontmatter 的图先去掉头部再判断/解析：否则首个非空行是 `---`，
+/// 概览会以「没有语义概览」失败，消息区失去大图门控。
 pub fn build_unchecked(source: &str) -> Result<Overview, OverviewError> {
+    let source = super::stream::strip_frontmatter(source);
     let keyword = source
         .lines()
         .map(str::trim)

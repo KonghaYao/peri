@@ -30,6 +30,9 @@ pub enum DiagramMode {
     Architecture,
     Packet,
     /// `block` / `block-beta`：由 limu 后端绘制，闭合后才排终稿。
+    ///
+    /// 只有 `EnginePolicy` 选中 limu 时才出现；默认策略下按 [`Self::SourceOnly`]
+    /// 处理（与 main 相同：只展示源码，不画图、不报能力错误）。
     Block,
     /// 其他未知类型保留源码。
     SourceOnly,
@@ -76,10 +79,9 @@ impl DiagramMode {
 
 /// 只检查首行是否已经完整到达；未完整的行仍可能被下一个 token 改写。
 ///
-/// 起始的 YAML frontmatter（`---` … `---`）会被跳过再判断图型：limu 能解析
-/// frontmatter，而 mermaid-text 0.58 会把 `---` 当未知图型。为不改变既有图型的
-/// 展示行为，只有 limu 支持的三类在带 frontmatter 时被识别；其余仍视为未知并
-/// 保留源码。frontmatter 尚未闭合时无法判断类型。
+/// 起始的 YAML frontmatter（`---` … `---`）会被跳过再判断图型。两个后端都不直接
+/// 消费原文：渲染入口统一用 [`strip_frontmatter`] 去头后再解析，因此所有图型都能
+/// 识别 frontmatter。frontmatter 尚未闭合时无法判断类型。
 #[must_use]
 pub fn detect_mode(source: &str, terminal: bool) -> DiagramMode {
     let content_start = match scan_frontmatter(source, terminal) {
@@ -95,7 +97,7 @@ pub fn detect_mode(source: &str, terminal: bool) -> DiagramMode {
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let mode = match keyword.as_str() {
+    match keyword.as_str() {
         "graph" | "flowchart" => DiagramMode::Flowchart,
         "sequencediagram" => DiagramMode::Sequence,
         "statediagram" | "statediagram-v2" => DiagramMode::State,
@@ -115,12 +117,19 @@ pub fn detect_mode(source: &str, terminal: bool) -> DiagramMode {
         "packet" | "packet-beta" => DiagramMode::Packet,
         "block" | "block-beta" => DiagramMode::Block,
         _ => DiagramMode::SourceOnly,
-    };
-    if content_start > 0 && !super::limu_backend::supported(mode) {
-        // 非 limu 图型带 frontmatter 时保持改前行为：无法识别的类型只显示源码。
-        return DiagramMode::Unknown;
     }
-    mode
+}
+
+/// 渲染用规范源码：去掉开头闭合的 YAML frontmatter。
+///
+/// 只影响解析、布局与概览；消息区展示、尾部切片与复制仍使用原文。frontmatter
+/// 不存在或未闭合时原样返回，让解析器给出确定的错误，而不是静默丢弃正文。
+#[must_use]
+pub fn strip_frontmatter(source: &str) -> &str {
+    match scan_frontmatter(source, true) {
+        Frontmatter::Closed(end) => &source[end..],
+        Frontmatter::None | Frontmatter::Open => source,
+    }
 }
 
 /// 首个内容行之前的 YAML frontmatter 扫描结果。

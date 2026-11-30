@@ -1,16 +1,17 @@
 //! limu 后端：`limu` 解析与布局，`limu-ascii` 把场景画成字符图。
 //!
 //! 与 [`super::frame`] 的 mermaid-text 路径并列的**第二后端**，只负责单张整图的
-//! 排版；流式识别、几何缓存与消息区调度仍由既有模块持有，默认渲染路径不经过这里。
+//! 排版；流式识别、几何缓存与消息区调度仍由既有模块持有。默认策略仍是
+//! mermaid-text，本后端只在 `EnginePolicy` 选中 limu（环境变量或显式注入）时使用，
+//! 分派见 [`super::engine`]。
 //!
 //! `limu` 的 `layout::Options::max_width` 以布局单位（像素）计，终端列宽先按
 //! [`limu_ascii::Cells`] 的单元格宽度换算；`limu-ascii` 要求布局与绘制用同一组
 //! `Cells`，否则行高与列宽对不上。
 //!
-//! 方向断点（`direction_breakpoint`）设为无穷，等于允许 limu 在横向图放不下时改用
-//! 纵向重排——它只在纵向确实更窄时才换，这也是 `limu-ascii` 给终端的示例配置。
-//! 代价是同一张 `flowchart LR` 在 80 列下可能变成纵向图，与 mermaid-text 保持原
-//! 方向的输出不同；需要保持原方向时由调用方改用 `keep_direction`，并承担横向溢出。
+//! 方向始终按作者声明：`keep_direction` 关掉 limu 的「横向放不下就改纵向重排」。
+//! `flowchart LR` 在任何列宽下都保持横向；limu 不截断输出，超出请求列宽的部分由
+//! 调用方按实际字符宽横向滚动。
 
 use limu::layout::Options;
 use limu_ascii::{Cells, Options as AsciiOptions};
@@ -30,6 +31,43 @@ pub fn supported(mode: DiagramMode) -> bool {
     )
 }
 
+/// limu 错误码的类型化镜像。
+///
+/// 失败类别只在这里判断一次，不依赖展示文本或字符串比较。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimuErrorCode {
+    /// 未知或未编译的图型。
+    Unsupported,
+    /// 文本无法解析。
+    Syntax,
+    /// 能解析但语义不成立。
+    Semantic,
+    /// 超出 limu 的长度/规模上限。
+    Limit,
+}
+
+impl LimuErrorCode {
+    /// limu 自己写出的错误码文本，如 `unsupported-diagram`。
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported-diagram",
+            Self::Syntax => "syntax",
+            Self::Semantic => "semantic",
+            Self::Limit => "limit",
+        }
+    }
+
+    fn from_limu(code: limu::ErrorCode) -> Self {
+        match code {
+            limu::ErrorCode::UnsupportedDiagram => Self::Unsupported,
+            limu::ErrorCode::Syntax => Self::Syntax,
+            limu::ErrorCode::Semantic => Self::Semantic,
+            limu::ErrorCode::Limit => Self::Limit,
+        }
+    }
+}
+
 /// limu 后端渲染失败。
 ///
 /// 三种失败分别对应不同的恢复动作：源码或布局有错时展示短原因；图型不支持字符
@@ -38,8 +76,8 @@ pub fn supported(mode: DiagramMode) -> bool {
 pub enum LimuRenderError {
     /// 解析或布局失败，保留 limu 的错误码、消息与位置（无位置时行列都是 0）。
     Source {
-        /// limu 的错误码，如 `syntax`、`unsupported-diagram`。
-        code: &'static str,
+        /// 类型化的 limu 错误码。
+        code: LimuErrorCode,
         /// limu 给出的错误说明。
         message: String,
         /// 出错的行，从 1 开始；0 表示没有位置。
@@ -70,7 +108,7 @@ impl LimuRenderError {
             };
         }
         Self::Source {
-            code: error.code.as_str(),
+            code: LimuErrorCode::from_limu(error.code),
             message: error.message,
             line: error.line,
             column: error.column,
@@ -95,6 +133,7 @@ impl std::fmt::Display for LimuRenderError {
                 line,
                 column,
             } => {
+                let code = code.as_str();
                 if *line == 0 {
                     write!(formatter, "limu {code}: {message}")
                 } else {
@@ -117,8 +156,8 @@ impl std::error::Error for LimuRenderError {}
 /// 把整份 Mermaid 源码按 `width` 列排版成字符图，行尾不留空格。
 ///
 /// `width` 为 0 时不设宽度上限，与 [`super::frame::render_source`] 对 0 的处理一致；
-/// 图比 `width` 更宽时 limu 不会截断，调用方按横向滚动处理。返回值保留
-/// limu-ascii 的结尾换行。
+/// 图比 `width` 更宽时 limu 不会截断，也不会自动换向，调用方按实际字符宽横向滚动。
+/// 返回值保留 limu-ascii 的结尾换行。
 pub fn render_limu(source: &str, width: u16) -> Result<String, LimuRenderError> {
     let cells = Cells::default();
     let options = Options {
@@ -130,9 +169,9 @@ pub fn render_limu(source: &str, width: u16) -> Result<String, LimuRenderError> 
         } else {
             f64::from(width) * cells.width
         },
-        // 允许 limu 在横向排不下时改用纵向重排：断点无穷表示任何宽度下都允许，
-        // 但只有纵向确实更窄时才真的换向；宽度本身仍是软约束，不截断。
-        direction_breakpoint: f64::INFINITY,
+        // 保持作者声明的方向：横向图放不下时 limu 仍按横向排版，超宽部分由调用方
+        // 横向滚动。自动转纵向会改变 `flowchart LR` 的语义布局，不作为渲染选项。
+        keep_direction: true,
         ..Options::default()
     };
     let diagram =

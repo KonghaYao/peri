@@ -1,11 +1,11 @@
-//! 引擎分派测试：默认表、回退开关、概览门控、两个后端的一致性与能力边界。
+//! 引擎分派测试：默认表、显式选择 limu、概览门控、两个后端的一致性与能力边界。
 
 use super::{
-    BLOCK_ENGINE_ENV, ENGINE_ENV, EnginePolicy, FLOWCHART_ENGINE_ENV, RenderEngine, Surface,
-    engine_for, render_final, render_with,
+    BLOCK_ENGINE_ENV, ENGINE_ENV, EnginePolicy, FLOWCHART_ENGINE_ENV, RenderEngine,
+    SEQUENCE_ENGINE_ENV, Surface, engine_for, render_with,
 };
 use crate::mermaid::frame::{FailureKind, render_source};
-use crate::mermaid::overview::OVERVIEW_ROW_BUDGET;
+use crate::mermaid::overview::{self, OVERVIEW_ROW_BUDGET};
 use crate::mermaid::stream::DiagramMode;
 
 const FLOWCHART: &str = include_str!("testdata/flowchart.mmd");
@@ -18,22 +18,25 @@ fn frame_text(output: &crate::mermaid::frame::RenderOutput) -> String {
     output.lines().join("\n")
 }
 
+/// 首批三类显式选择 limu 的策略；默认表保持 mermaid-text。
+fn limu_policy() -> EnginePolicy {
+    EnginePolicy::defaults()
+        .with_override(DiagramMode::Flowchart, RenderEngine::Limu)
+        .with_override(DiagramMode::Sequence, RenderEngine::Limu)
+        .with_override(DiagramMode::Block, RenderEngine::Limu)
+}
+
+fn text_policy() -> EnginePolicy {
+    EnginePolicy::defaults()
+}
+
 #[test]
-fn defaults_route_the_first_batch_to_limu() {
+fn defaults_route_every_diagram_to_mermaid_text() {
     let policy = EnginePolicy::defaults();
     for mode in [
+        DiagramMode::Unknown,
         DiagramMode::Flowchart,
         DiagramMode::Sequence,
-        DiagramMode::Block,
-    ] {
-        assert_eq!(
-            policy.engine_for(mode),
-            RenderEngine::Limu,
-            "{mode:?} 应默认走 limu"
-        );
-    }
-    for mode in [
-        DiagramMode::Unknown,
         DiagramMode::State,
         DiagramMode::Class,
         DiagramMode::Er,
@@ -49,18 +52,45 @@ fn defaults_route_the_first_batch_to_limu() {
         DiagramMode::XyChart,
         DiagramMode::Architecture,
         DiagramMode::Packet,
+        DiagramMode::Block,
         DiagramMode::SourceOnly,
     ] {
         assert_eq!(
             policy.engine_for(mode),
             RenderEngine::MermaidText,
-            "{mode:?} 必须保持 mermaid-text"
+            "{mode:?} 必须默认走 mermaid-text"
         );
     }
 }
 
 #[test]
-fn global_and_per_type_overrides_roll_back_the_first_batch() {
+fn block_is_only_detected_when_limu_is_selected() {
+    let source = "block-beta\n  A B\n";
+    assert_eq!(
+        text_policy().detect_mode(source, true),
+        DiagramMode::SourceOnly,
+        "默认策略下 block 与 main 一致：按未知图型只展示源码"
+    );
+    assert_eq!(
+        limu_policy().detect_mode(source, true),
+        DiagramMode::Block,
+        "选中 limu 后 block 才能闭合后绘制"
+    );
+    // 其他图型不受 block 降级影响。
+    for policy in [text_policy(), limu_policy()] {
+        assert_eq!(
+            policy.detect_mode("flowchart LR\nA-->B\n", true),
+            DiagramMode::Flowchart
+        );
+        assert_eq!(
+            policy.detect_mode("sequencediagram\nA->>B: hi\n", true),
+            DiagramMode::Sequence
+        );
+    }
+}
+
+#[test]
+fn global_and_per_type_overrides_select_limu_explicitly() {
     let rollback = EnginePolicy::defaults().with_global_override(RenderEngine::MermaidText);
     for mode in [
         DiagramMode::Flowchart,
@@ -70,7 +100,7 @@ fn global_and_per_type_overrides_roll_back_the_first_batch() {
         assert_eq!(
             rollback.engine_for(mode),
             RenderEngine::MermaidText,
-            "全局回退必须覆盖 PR2 默认表"
+            "全局 mermaid-text 与默认表一致"
         );
     }
 
@@ -113,6 +143,7 @@ fn env_switches_are_parsed_with_per_type_priority() {
     let policy = EnginePolicy::from_lookup(|key| match key {
         ENGINE_ENV => Some("mermaid-text".to_string()),
         FLOWCHART_ENGINE_ENV => Some("limu".to_string()),
+        SEQUENCE_ENGINE_ENV => Some("limu".to_string()),
         BLOCK_ENGINE_ENV => Some("mermaid-text".to_string()),
         _ => None,
     });
@@ -123,18 +154,31 @@ fn env_switches_are_parsed_with_per_type_priority() {
     );
     assert_eq!(
         policy.engine_for(DiagramMode::Sequence),
-        RenderEngine::MermaidText
+        RenderEngine::Limu,
+        "按图型的 SEQUENCE 变量同样生效"
     );
     assert_eq!(
         policy.engine_for(DiagramMode::Block),
-        RenderEngine::MermaidText
+        RenderEngine::MermaidText,
+        "按图型的 BLOCK 变量覆盖全局/默认"
     );
 
     let invalid = EnginePolicy::from_lookup(|key| (key == ENGINE_ENV).then(|| "bogus".to_string()));
     assert_eq!(
         invalid.engine_for(DiagramMode::Flowchart),
-        RenderEngine::Limu,
+        RenderEngine::MermaidText,
         "非法值保持默认表"
+    );
+
+    // 空值等价于未设置：不触发告警，也不改变默认表。
+    let empty = EnginePolicy::from_lookup(|key| match key {
+        ENGINE_ENV => Some(String::new()),
+        FLOWCHART_ENGINE_ENV => Some("  ".to_string()),
+        _ => None,
+    });
+    assert_eq!(
+        empty.engine_for(DiagramMode::Flowchart),
+        RenderEngine::MermaidText
     );
 
     // 全局 limu 只影响支持图型；未编译图型仍夹回 mermaid-text。
@@ -239,6 +283,7 @@ fn block_is_limu_only() {
         Surface::Inline,
     )
     .expect("limu renders block");
+    assert_eq!(frame.engine(), RenderEngine::Limu);
     let text = frame_text(&frame);
     for label in [
         "请求入口",
@@ -261,44 +306,101 @@ fn block_is_limu_only() {
     )
     .expect_err("mermaid-text 不承担 block 的内联绘制");
     assert_eq!(error.kind(), FailureKind::Unsupported);
+    assert!(
+        error.reason().is_ascii(),
+        "面向用户的失败文案保持英文/类型化: {}",
+        error.reason()
+    );
 }
 
 #[test]
 fn block_final_failure_is_a_short_syntax_reason() {
     let broken = "block-beta\n  A -->\n";
-    let error = render_final(broken, DiagramMode::Block, 80).expect_err("limu rejects the columns");
+    let error = limu_policy()
+        .render_final(broken, DiagramMode::Block, 80)
+        .expect_err("limu rejects the columns");
     assert_eq!(error.kind(), FailureKind::Syntax);
     assert!(!error.reason().contains('\n'));
     assert!(error.reason().chars().count() <= 161);
 }
 
 #[test]
-fn frontmatter_flowchart_renders_through_limu() {
+fn frontmatter_flowchart_renders_on_both_backends() {
     let source = "---\ntitle: Orders\n---\nflowchart TD\n  A[\"下单\"] --> B[\"发货\"]\n";
-    let output = render_final(source, DiagramMode::Flowchart, 80).expect("limu parses frontmatter");
-    let text = frame_text(&output);
-    assert!(text.contains("下单") && text.contains("发货"), "{text}");
-
-    // mermaid-text 0.58 把 `---` 当作未知图型；回退开关下这类源码只给短原因，
-    // 这是能力边界而不是回归（默认路径走 limu）。
-    let error = render_with(
-        RenderEngine::MermaidText,
-        source,
-        DiagramMode::Flowchart,
-        80,
-        Surface::Inline,
-    )
-    .expect_err("mermaid-text cannot parse frontmatter");
-    assert_eq!(error.kind(), FailureKind::Unsupported);
+    for policy in [text_policy(), limu_policy()] {
+        let output = policy
+            .render_final(source, DiagramMode::Flowchart, 80)
+            .expect("frontmatter 被规范化后再解析");
+        let text = frame_text(&output);
+        assert!(text.contains("下单") && text.contains("发货"), "{text}");
+    }
 }
 
 #[test]
-fn engine_for_agrees_with_the_dispatch_table() {
-    let policy = EnginePolicy::defaults();
-    assert_eq!(
-        engine_for(DiagramMode::Flowchart),
-        policy.engine_for(DiagramMode::Flowchart),
-        "进程级入口必须委托同一个策略实现"
-    );
-    assert_eq!(engine_for(DiagramMode::State), RenderEngine::MermaidText);
+fn frontmatter_dense_flowchart_uses_the_overview_gate() {
+    let source = format!("---\ntitle: Orders\n---\n{DENSE}");
+    for policy in [text_policy(), limu_policy()] {
+        let inline = policy
+            .render_inline(&source, DiagramMode::Flowchart, 80)
+            .expect("inline renders");
+        assert!(
+            inline.lines().len() <= OVERVIEW_ROW_BUDGET,
+            "带 frontmatter 的大图必须先走概览: {} 行",
+            inline.lines().len()
+        );
+        let text = frame_text(&inline);
+        assert!(
+            text.contains("144") && text.contains("175"),
+            "概览需保留节点/边计数: {text}"
+        );
+
+        let full = policy
+            .render_full(&source, DiagramMode::Flowchart, 80)
+            .expect("full renders");
+        assert!(
+            full.lines().len() > inline.lines().len(),
+            "详情全图不能被概览裁剪"
+        );
+    }
+
+    // 详情面板的概览来源与聊天同一口径：能构建，且判定为大图。
+    let overview = overview::build(&source).expect("frontmatter 不影响概览构建");
+    assert!(overview.prefers_overview());
+    assert!(!overview.lines(80, OVERVIEW_ROW_BUDGET).is_empty());
+}
+
+#[test]
+fn engine_for_agrees_with_the_process_policy_snapshot() {
+    // 不假设宿主环境变量：进程级入口必须与它自己的策略快照逐项一致。
+    let policy = super::policy();
+    for mode in [
+        DiagramMode::Flowchart,
+        DiagramMode::Sequence,
+        DiagramMode::Block,
+        DiagramMode::State,
+        DiagramMode::Pie,
+    ] {
+        assert_eq!(engine_for(mode), policy.engine_for(mode), "{mode:?}");
+    }
+}
+
+#[test]
+fn limit_errors_are_budget_failures_without_string_comparison() {
+    use crate::mermaid::limu_backend::LimuErrorCode;
+
+    let failure = super::limu_failure(super::LimuRenderError::Source {
+        code: LimuErrorCode::Limit,
+        message: "too many edges".to_string(),
+        line: 0,
+        column: 0,
+    });
+    assert_eq!(failure.kind(), FailureKind::Budget);
+
+    let failure = super::limu_failure(super::LimuRenderError::Source {
+        code: LimuErrorCode::Syntax,
+        message: "bad".to_string(),
+        line: 1,
+        column: 2,
+    });
+    assert_eq!(failure.kind(), FailureKind::Syntax);
 }

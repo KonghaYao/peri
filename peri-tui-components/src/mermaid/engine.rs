@@ -2,12 +2,17 @@
 //!
 //! 两个后端保持纯函数、互不调用：
 //! - mermaid-text（[`super::frame`]）：全图型字符图与语义概览的来源；
-//! - limu（[`super::limu_backend`]）：首批 flowchart / sequence / block。
+//! - limu（[`super::limu_backend`]）：首批 flowchart / sequence / block，仅在策略
+//!   选中时参与绘制。
 //!
-//! 选择规则只在 [`EnginePolicy`] 一处实现。默认表在 PR2 把首批三类切到 limu，
-//! 其余图型继续 mermaid-text；`PERI_MERMAID_ENGINE` 与按图型覆盖变量可在进程
-//! 启动时一键回退。limu 未编译的图型即使被覆盖也按 mermaid-text 处理，避免
-//! 在 parse 阶段报 `unsupported-diagram`。
+//! 选择规则只在 [`EnginePolicy`] 一处实现。**默认全部走 mermaid-text**：PR2 只负责
+//! 把 limu 接通，逐类切换默认留到 PR3 验收之后。`PERI_MERMAID_ENGINE` 与按图型
+//! 覆盖变量可在进程启动时选择 limu；limu 未编译的图型即使被覆盖也按 mermaid-text
+//! 处理，避免在 parse 阶段报 `unsupported-diagram`。
+//!
+//! `block` / `block-beta` 是唯一的策略相关图型：mermaid-text 会跳过嵌套分组，画出
+//! 来的共享边框无法表达归属，因此只有策略选中 limu 时才识别为 [`DiagramMode::Block`]；
+//! 默认策略下按未知图型处理（与 main 一致：只展示源码、不画图、不报错）。
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -15,7 +20,7 @@ use std::sync::OnceLock;
 
 use super::frame::{FailureKind, OverviewGate, RenderFailure, RenderOutput};
 use super::limu_backend::{self, LimuRenderError};
-use super::stream::{DiagramMode, validate_final};
+use super::stream::{DiagramMode, strip_frontmatter, validate_final};
 
 /// 进程级环境变量：全局默认后端。
 pub const ENGINE_ENV: &str = "PERI_MERMAID_ENGINE";
@@ -31,7 +36,8 @@ pub enum RenderEngine {
 }
 
 impl RenderEngine {
-    fn label(self) -> &'static str {
+    #[must_use]
+    pub fn label(self) -> &'static str {
         match self {
             Self::MermaidText => "mermaid-text",
             Self::Limu => "limu",
@@ -49,8 +55,8 @@ impl RenderEngine {
 
 /// 默认表 + 全局覆盖 + 按图型覆盖。`Copy`，可在测试里构造后直接传给渲染函数。
 ///
-/// 三层优先级：按图型覆盖 > 全局覆盖 > PR2 默认表。全局变量因此能一键把首批
-/// 三类退回 mermaid-text，而按图型变量仍可单独再覆盖。
+/// 三层优先级：按图型覆盖 > 全局覆盖 > 默认表。默认表全部是 mermaid-text，
+/// 因此环境变量只用于**显式选择** limu；按图型变量优先于全局变量。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnginePolicy {
     defaults: [RenderEngine; DiagramMode::COUNT],
@@ -65,28 +71,24 @@ impl Default for EnginePolicy {
 }
 
 impl EnginePolicy {
-    /// PR2 默认：flowchart / sequence / block 走 limu，其余 mermaid-text。
+    /// PR2 默认：全部 mermaid-text。逐类切换默认在 PR3 验收之后进行。
     #[must_use]
     pub fn defaults() -> Self {
-        let mut policy = Self {
+        Self {
             defaults: [RenderEngine::MermaidText; DiagramMode::COUNT],
             global: None,
             overrides: [None; DiagramMode::COUNT],
-        };
-        for mode in [
-            DiagramMode::Flowchart,
-            DiagramMode::Sequence,
-            DiagramMode::Block,
-        ] {
-            policy.defaults[mode.index()] = RenderEngine::Limu;
         }
-        policy
     }
 
-    /// 启动期读取一次环境变量；非法值 `tracing::warn` 后保持默认。
+    /// 启动期读取一次环境变量；空值与非法值都按未设置处理（非法值附加 `tracing::warn`）。
     #[must_use]
     pub fn from_env() -> Self {
-        Self::from_lookup(|key| std::env::var(key).ok())
+        Self::from_lookup(|key| {
+            // 非 UTF-8 的变量值无法参与解析，按未设置处理，避免整份覆盖被静默丢弃。
+            let value = std::env::var_os(key)?.into_string().ok()?;
+            (!value.trim().is_empty()).then_some(value)
+        })
     }
 
     /// 纯解析层：测试用闭包注入变量，生产由 [`Self::from_env`] 读取进程环境。
@@ -117,6 +119,20 @@ impl EnginePolicy {
         engine
     }
 
+    /// 策略边界上的图型识别。
+    ///
+    /// `block` / `block-beta` 只在选中 limu 时才是 [`DiagramMode::Block`]；其余情况
+    /// 与 main 一致地落到 [`DiagramMode::SourceOnly`]：消息区只展示源码，不排队、
+    /// 不报能力错误。判决只依赖策略与首行，可确定性测试。
+    #[must_use]
+    pub fn detect_mode(&self, source: &str, terminal: bool) -> DiagramMode {
+        let mode = super::stream::detect_mode(source, terminal);
+        if mode == DiagramMode::Block && self.engine_for(mode) != RenderEngine::Limu {
+            return DiagramMode::SourceOnly;
+        }
+        mode
+    }
+
     #[must_use]
     pub fn with_override(mut self, mode: DiagramMode, engine: RenderEngine) -> Self {
         self.overrides[mode.index()] = Some(engine);
@@ -128,10 +144,44 @@ impl EnginePolicy {
         self.global = Some(engine);
         self
     }
+
+    /// 聊天内联渲染（流式预览与历史未闭合前缀共用）。
+    pub fn render_inline(
+        self,
+        source: &str,
+        mode: DiagramMode,
+        width: usize,
+    ) -> Result<RenderOutput, RenderFailure> {
+        render_with(self.engine_for(mode), source, mode, width, Surface::Inline)
+    }
+
+    /// 闭合终稿：先按图型验收完整语义，再按内联口径排版。
+    pub fn render_final(
+        self,
+        source: &str,
+        mode: DiagramMode,
+        width: usize,
+    ) -> Result<RenderOutput, RenderFailure> {
+        render_final_with(self.engine_for(mode), source, mode, width)
+    }
+
+    /// 详情面板全图：不经过概览裁剪。
+    pub fn render_full(
+        self,
+        source: &str,
+        mode: DiagramMode,
+        width: usize,
+    ) -> Result<RenderOutput, RenderFailure> {
+        render_with(self.engine_for(mode), source, mode, width, Surface::Full)
+    }
 }
 
 fn read_setting(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<RenderEngine> {
     let value = lookup(key)?;
+    if value.trim().is_empty() {
+        // 空值等价于未设置：部署脚本里 `VAR=` 不应触发告警。
+        return None;
+    }
     match RenderEngine::parse(&value) {
         Some(engine) => Some(engine),
         None => {
@@ -146,16 +196,23 @@ fn read_setting(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<R
     }
 }
 
-/// 进程级策略。环境变量只在这里读取一次。
-fn process_policy() -> &'static EnginePolicy {
+/// 进程级策略快照。环境变量只在这里读取一次；`Copy`，可安全持有。
+#[must_use]
+pub fn policy() -> EnginePolicy {
     static POLICY: OnceLock<EnginePolicy> = OnceLock::new();
-    POLICY.get_or_init(EnginePolicy::from_env)
+    *POLICY.get_or_init(EnginePolicy::from_env)
 }
 
 /// 当前图型应使用的后端。分派与缓存键都以它为准。
 #[must_use]
 pub fn engine_for(mode: DiagramMode) -> RenderEngine {
-    process_policy().engine_for(mode)
+    policy().engine_for(mode)
+}
+
+/// 策略边界上的图型识别（进程策略）。
+#[must_use]
+pub fn detect_mode(source: &str, terminal: bool) -> DiagramMode {
+    policy().detect_mode(source, terminal)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,35 +223,67 @@ enum Surface {
     Full,
 }
 
-/// 聊天内联渲染（流式预览与历史未闭合前缀共用）。
+/// 聊天内联渲染（进程策略）。
 pub fn render_inline(
     source: &str,
     mode: DiagramMode,
     width: usize,
 ) -> Result<RenderOutput, RenderFailure> {
-    render_with(engine_for(mode), source, mode, width, Surface::Inline)
+    policy().render_inline(source, mode, width)
 }
 
-/// 闭合终稿：先按图型验收完整语义，再按内联口径排版。
+/// 闭合终稿（进程策略）。
 pub fn render_final(
     source: &str,
     mode: DiagramMode,
     width: usize,
 ) -> Result<RenderOutput, RenderFailure> {
-    validate_final(source, mode).map_err(RenderFailure::new)?;
-    render_with(engine_for(mode), source, mode, width, Surface::Inline)
+    policy().render_final(source, mode, width)
 }
 
-/// 详情面板全图：不经过概览裁剪。
+/// 详情面板全图（进程策略）。
 pub fn render_full(
     source: &str,
     mode: DiagramMode,
     width: usize,
 ) -> Result<RenderOutput, RenderFailure> {
-    render_with(engine_for(mode), source, mode, width, Surface::Full)
+    policy().render_full(source, mode, width)
 }
 
-/// 显式后端入口；只供单元测试验证两个后端的输出与回退，不参与 UI 分派。
+/// 按显式后端做内联排版。
+///
+/// 后台任务用它在提交时选定的后端上执行，与进程策略后续变化解耦；测试也用它
+/// 直接验证两个后端的输出与回退。
+pub fn render_inline_with(
+    engine: RenderEngine,
+    source: &str,
+    mode: DiagramMode,
+    width: usize,
+) -> Result<RenderOutput, RenderFailure> {
+    render_with(engine, source, mode, width, Surface::Inline)
+}
+
+/// 按显式后端做闭合终稿验收与内联排版。
+pub fn render_final_with(
+    engine: RenderEngine,
+    source: &str,
+    mode: DiagramMode,
+    width: usize,
+) -> Result<RenderOutput, RenderFailure> {
+    validate_final(source, mode).map_err(RenderFailure::new)?;
+    render_with(engine, source, mode, width, Surface::Inline)
+}
+
+/// 按显式后端做详情全图排版。
+pub fn render_full_with(
+    engine: RenderEngine,
+    source: &str,
+    mode: DiagramMode,
+    width: usize,
+) -> Result<RenderOutput, RenderFailure> {
+    render_with(engine, source, mode, width, Surface::Full)
+}
+
 fn render_with(
     engine: RenderEngine,
     source: &str,
@@ -215,10 +304,11 @@ fn render_mermaid_text(
     surface: Surface,
 ) -> Result<RenderOutput, RenderFailure> {
     if mode == DiagramMode::Block {
-        // block 的内联/全图只由 limu 提供：mermaid-text 会跳过嵌套，画出来会误导。
+        // mermaid-text 会跳过嵌套分组，共享边框无法表达归属；block 只由 limu 绘制。
+        // 默认策略下 block 在 `EnginePolicy::detect_mode` 就被降级，走不到这里。
         return Err(RenderFailure::with_kind(
             FailureKind::Unsupported,
-            "block 图需要 limu 后端",
+            "block diagrams are drawn by the limu backend only",
         ));
     }
     match surface {
@@ -233,6 +323,9 @@ fn render_limu(
     layout_width: usize,
     surface: Surface,
 ) -> Result<RenderOutput, RenderFailure> {
+    // frontmatter 是图配置而不是可绘制语句；概览与 limu 解析共用去头后的规范源码，
+    // 展示与复制仍由调用方使用原文。
+    let source = strip_frontmatter(source);
     let gate = (surface == Surface::Inline).then(|| OverviewGate::new(source));
     if let Some(overview) = gate.as_ref().and_then(|gate| gate.preferred(layout_width)) {
         return Ok(overview);
@@ -273,7 +366,10 @@ fn render_limu(
     {
         return Ok(overview);
     }
-    Ok(RenderOutput::from_lines(Arc::new(lines)))
+    Ok(RenderOutput::from_lines(
+        Arc::new(lines),
+        RenderEngine::Limu,
+    ))
 }
 
 fn limu_failure(error: LimuRenderError) -> RenderFailure {
@@ -281,7 +377,7 @@ fn limu_failure(error: LimuRenderError) -> RenderFailure {
         LimuRenderError::Unsupported { .. } => FailureKind::Unsupported,
         LimuRenderError::Empty => FailureKind::Empty,
         LimuRenderError::Source { code, .. } => {
-            if *code == "limit" {
+            if *code == limu_backend::LimuErrorCode::Limit {
                 FailureKind::Budget
             } else {
                 FailureKind::Syntax

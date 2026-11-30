@@ -11,8 +11,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 
-use peri_tui_components::mermaid::frame::{render_final, render_source};
-use peri_tui_components::mermaid::stream::detect_mode;
+use crate::stories::story_policy;
 
 fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
     MouseEvent {
@@ -927,13 +926,15 @@ fn mermaid_static_variants_render_diagrams() {
         };
         static_variants += 1;
         // 每个静态变体都必须画出字符图：既不能退回源码，也不能走大图概览。
-        let mode = detect_mode(source, true);
+        let policy = story_policy();
+        let mode = policy.detect_mode(source, true);
         assert!(
             mode.renders_when_closed(),
             "{} 的图型 {mode:?} 不可渲染",
             variant.key
         );
-        let lines = render_source(source, 200)
+        let lines = policy
+            .render_inline(source, mode, 200)
             .unwrap_or_else(|error| panic!("{}: {error}", variant.key))
             .into_lines();
         assert!(
@@ -1040,7 +1041,10 @@ fn mermaid_diagrams_keep_their_rendered_width_instead_of_wrapping() {
         };
         // 足够高，纵向滚动条不会参与；行数只能来自渲染器本身。
         let (width, height) = (80, 200);
-        let frame = render_final(source, detect_mode(source, true), width)
+        let policy = story_policy();
+        let mode = policy.detect_mode(source, true);
+        let frame = policy
+            .render_final(source, mode, width)
             .unwrap_or_else(|error| panic!("{}: {error}", variant.key));
         assert_eq!(
             document_line_count(content, width, height),

@@ -13,8 +13,7 @@ pub enum PreviewNotice {
     Interrupted(String),
     Failed(String),
     UnknownStatement,
-    /// 图型没有可用的字符图布局（例如回退到 mermaid-text 的 `block`）：
-    /// 只给简短原因，完整源码由详情面板回退。
+    /// 图型没有可用的字符图布局：只给简短原因，完整源码由详情面板回退。
     Unsupported(String),
     /// 源码或排版结果超过几何预算：只给简短原因，源码由详情面板回退。
     TooLarge {
@@ -44,11 +43,14 @@ pub enum PreviewContent {
         lines: Arc<Vec<String>>,
         /// 尚未确认的源码尾部；只有详情面板显示在图下方，消息区不追加。
         tail: String,
+        /// 可被共享几何缓存淘汰释放的字节；非缓存帧为 0。transcript 的
+        /// `mermaid_bytes` 只统计可回收内存，避免预算被永远无法释放的帧压缩。
         layout_bytes: usize,
         /// 本次排版的请求列宽，也是重排世代。
         layout_width: usize,
         /// 帧的最大显示列宽（CJK 按两列），横向滚动上界。
         frame_width: usize,
+        /// 帧内容的实际生产者；limu 回退 mermaid-text 时按 mermaid-text 处理。
         engine: RenderEngine,
     },
 }

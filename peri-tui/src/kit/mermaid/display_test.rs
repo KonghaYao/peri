@@ -337,6 +337,7 @@ fn failed_final_shows_reason_and_view_source() {
 #[serial_test::serial]
 fn block_diagram_renders_after_closure() {
     crate::kit::mermaid::reset_for_test();
+    crate::kit::mermaid::select_limu_policy_for_test();
     crate::i18n::init(Some("en"));
     let scope = PreviewScope::for_bubble("session", Some("msg-block"), None, 14);
     let closed = segment("```mermaid\nblock-beta\n A B\n```");
@@ -518,6 +519,7 @@ fn bar_text(line: &Line<'static>) -> String {
 #[serial_test::serial]
 fn wide_block_diagram_clips_to_the_viewport_and_shows_a_bar() {
     crate::kit::mermaid::reset_for_test();
+    crate::kit::mermaid::select_limu_policy_for_test();
     crate::i18n::init(Some("en"));
     let segment = segment(&wide_markdown());
     let scope = PreviewScope::for_bubble("session", Some("msg-wide"), None, 71);
@@ -566,6 +568,7 @@ fn normal_width_diagram_keeps_todays_layout_without_a_bar() {
 #[serial_test::serial]
 fn horizontal_offset_slices_the_frame_and_survives_rerender() {
     crate::kit::mermaid::reset_for_test();
+    crate::kit::mermaid::select_limu_policy_for_test();
     let segment = segment(&wide_markdown());
     let scope = PreviewScope::for_bubble("session", Some("msg-scroll"), None, 73);
     let key = scope.key(segment.fence.open_start);
@@ -609,6 +612,7 @@ fn horizontal_offset_slices_the_frame_and_survives_rerender() {
 #[serial_test::serial]
 fn narrow_viewport_reaches_the_rightmost_column() {
     crate::kit::mermaid::reset_for_test();
+    crate::kit::mermaid::select_limu_policy_for_test();
     let segment = segment(&wide_markdown());
     let scope = PreviewScope::for_bubble("session", Some("msg-narrow-right"), None, 78);
     let key = scope.key(segment.fence.open_start);
@@ -633,12 +637,13 @@ fn narrow_viewport_reaches_the_rightmost_column() {
     );
 
     // 右侧关键列可达：最宽行的末端窗口完整出现。
-    let full = crate::kit::mermaid::engine::render_inline(
-        WIDE_BLOCK_SOURCE,
-        peri_tui_components::mermaid::stream::DiagramMode::Block,
-        40,
-    )
-    .expect("block source renders");
+    let full = crate::kit::mermaid::policy()
+        .render_inline(
+            WIDE_BLOCK_SOURCE,
+            peri_tui_components::mermaid::stream::DiagramMode::Block,
+            40,
+        )
+        .expect("block source renders");
     let widest = full
         .lines()
         .iter()
@@ -717,6 +722,7 @@ fn fitting_frame_clears_a_stale_horizontal_offset() {
 #[serial_test::serial]
 fn resize_to_a_fitting_width_clears_the_limu_offset() {
     crate::kit::mermaid::reset_for_test();
+    crate::kit::mermaid::select_limu_policy_for_test();
     let segment = segment(&wide_markdown());
     let scope = PreviewScope::for_bubble("session", Some("msg-resize"), None, 74);
     let key = scope.key(segment.fence.open_start);

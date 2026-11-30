@@ -13,7 +13,7 @@ use crate::kit::markdown::{MermaidFence, MermaidFenceKey};
 use crate::kit::tui_render_unit::TuiAssistantBubble;
 
 use super::overview::{self, Overview};
-use peri_tui_components::mermaid::stream::{DiagramMode, detect_mode};
+use peri_tui_components::mermaid::stream::DiagramMode;
 
 #[derive(Debug, Clone)]
 pub(crate) struct MermaidDetail {
@@ -57,7 +57,8 @@ pub(crate) fn open_detail(
         Ok(overview) => (Some(Arc::new(overview)), None),
         Err(error) => (None, Some(error.reason().to_string())),
     };
-    let mode = detect_mode(&source, fence.closed());
+    // 与消息区同一份策略快照：默认策略下 block 按未知图型处理，只展示源码。
+    let mode = super::policy().detect_mode(&source, fence.closed());
     *MERMAID_DETAIL.state().write() = Some(MermaidDetail {
         key,
         source,

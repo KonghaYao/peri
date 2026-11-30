@@ -136,3 +136,34 @@ fn fitting_diagrams_do_not_allocate_state() {
         "no visible movement, no revision"
     );
 }
+
+/// 两条策略在同一组输入下必须给出不同结果：Keep 保留阅读列，ResetOnReflow 归零。
+#[test]
+#[serial_test::serial]
+fn keep_and_reset_policies_diverge_on_the_same_reflow() {
+    reset_for_test();
+    let kept = key("policy-keep");
+    let reset = key("policy-reset");
+    for target in [&kept, &reset] {
+        assert!(set_offset(target, 30, 20, 100, 20, OffsetPolicy::Keep));
+    }
+
+    // 同一重排：请求列宽 20 → 40。
+    assert_eq!(
+        offset_for(&kept, 20, 100, 40, OffsetPolicy::Keep),
+        30,
+        "mermaid-text 保留阅读列"
+    );
+    assert_eq!(
+        offset_for(&reset, 20, 100, 40, OffsetPolicy::ResetOnReflow),
+        0,
+        "limu 在重排后归零"
+    );
+
+    // 回到原列宽：Keep 仍在原列，ResetOnReflow 不从旧列恢复。
+    assert_eq!(offset_for(&kept, 20, 100, 20, OffsetPolicy::Keep), 30);
+    assert_eq!(
+        offset_for(&reset, 20, 100, 20, OffsetPolicy::ResetOnReflow),
+        0
+    );
+}

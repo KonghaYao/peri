@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use mermaid_text::RenderOptions;
 
-use super::stream::{DiagramMode, validate_final};
+use super::engine::RenderEngine;
+use super::stream::{DiagramMode, strip_frontmatter, validate_final};
 
 /// 排版失败类别。调用方据此决定展示方式：预览阶段的 limu 语法失败保留上一帧，
 /// 终稿失败给出短原因；`Unsupported` 是能力边界，不是语法错误。
@@ -59,9 +60,13 @@ impl std::fmt::Display for RenderFailure {
 }
 
 /// 一份可发布的字符图。行文本保持上游输出，不做额外着色。
+///
+/// `engine` 是**实际生产者**：limu 在 `Unsupported` 时透明回退 mermaid-text，
+/// 帧仍要按 mermaid-text 处理（横滚策略与诊断都以它为准）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderOutput {
     lines: Arc<Vec<String>>,
+    engine: RenderEngine,
 }
 
 impl RenderOutput {
@@ -71,8 +76,13 @@ impl RenderOutput {
     }
 
     #[must_use]
-    pub fn from_lines(lines: Arc<Vec<String>>) -> Self {
-        Self { lines }
+    pub fn from_lines(lines: Arc<Vec<String>>, engine: RenderEngine) -> Self {
+        Self { lines, engine }
+    }
+
+    #[must_use]
+    pub fn engine(&self) -> RenderEngine {
+        self.engine
     }
 
     #[must_use]
@@ -84,6 +94,9 @@ impl RenderOutput {
 /// 渲染整份 Mermaid 源码。小图先用紧凑间距与严格列宽，超宽时退回常规压缩
 /// 一次；大图先给语义概览，避免先排一遍注定放不下的全图。
 pub fn render_source(source: &str, width: usize) -> Result<RenderOutput, RenderFailure> {
+    // 解析/布局/概览统一使用去掉 frontmatter 的规范源码；mermaid-text 0.58 会把
+    // `---` 当未知图型，展示与复制仍由调用方保留原文。
+    let source = strip_frontmatter(source);
     let gate = OverviewGate::new(source);
     if let Some(overview) = gate.preferred(width) {
         return Ok(overview);
@@ -132,9 +145,11 @@ impl OverviewGate {
 }
 
 fn overview_output(overview: &super::overview::Overview, width: usize) -> RenderOutput {
-    RenderOutput {
-        lines: Arc::new(overview.lines(width, super::overview::OVERVIEW_ROW_BUDGET)),
-    }
+    // 概览始终由 mermaid-text 的 Graph 派生（limu 0.2.1 没有公开语义视图）。
+    RenderOutput::from_lines(
+        Arc::new(overview.lines(width, super::overview::OVERVIEW_ROW_BUDGET)),
+        RenderEngine::MermaidText,
+    )
 }
 
 fn render_layout(source: &str, width: usize) -> Result<RenderOutput, RenderFailure> {
@@ -167,9 +182,10 @@ fn render_layout(source: &str, width: usize) -> Result<RenderOutput, RenderFailu
             "rendered diagram is empty",
         ));
     }
-    Ok(RenderOutput {
-        lines: Arc::new(lines),
-    })
+    Ok(RenderOutput::from_lines(
+        Arc::new(lines),
+        RenderEngine::MermaidText,
+    ))
 }
 
 fn failure_from_mermaid_text(error: &mermaid_text::Error) -> RenderFailure {
@@ -195,7 +211,7 @@ pub fn render_final(
 
 /// 详情面板用的完整布局：不经过概览裁剪，保留原始宽高供双轴滚动。
 pub fn render_full(source: &str, width: usize) -> Result<RenderOutput, RenderFailure> {
-    render_layout(source, width)
+    render_layout(strip_frontmatter(source), width)
 }
 
 fn truncate_reason(reason: &str) -> String {

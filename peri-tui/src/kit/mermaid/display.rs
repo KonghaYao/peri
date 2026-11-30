@@ -144,7 +144,8 @@ pub(crate) fn display_lines(
     if frozen && !store::worker_running() {
         // 无后台线程（CLI/测试）时，历史消息直接按同一纯函数重建，
         // 避免留下永不发布的待排版任务。
-        let replay = rebuild_history(&segment.fence, width, None);
+        // 历史重放与实时终稿共用后台状态机的策略快照，避免两处各自读环境变量。
+        let replay = rebuild_history(store::policy(), &segment.fence, width, None);
         return render_content(
             segment,
             &key,
