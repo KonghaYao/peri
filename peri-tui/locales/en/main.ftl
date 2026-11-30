@@ -1519,6 +1519,7 @@ mermaid-interrupted = Mermaid block interrupted: { $reason }
 mermaid-render-failed = Mermaid preview unavailable: { $reason }
 mermaid-unknown-statement = Unrecognized Mermaid statement; the preview stops here. Source is in the diagram view.
 mermaid-too-large = Diagram is too large to draw inline ({ $bytes } bytes). Source is in the diagram view.
+mermaid-clipped = Truncated: { $total } rows in total; press f in the diagram view for the full diagram.
 mermaid-open-scope = Group { $label } · { $count } statements confirmed
 mermaid-unsupported = Diagram is not drawn inline: { $reason }. Source is in the diagram view.
 mermaid-open-diagram = View diagram

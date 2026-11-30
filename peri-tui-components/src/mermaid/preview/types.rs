@@ -19,6 +19,11 @@ pub enum PreviewNotice {
     TooLarge {
         bytes: usize,
     },
+    /// 内联帧超出消息区行预算：显示前 `shown` 行，`total` 是完整行数。
+    Clipped {
+        shown: usize,
+        total: usize,
+    },
     OpenScope {
         label: String,
         statements: usize,
@@ -52,6 +57,8 @@ pub enum PreviewContent {
         frame_width: usize,
         /// 帧内容的实际生产者；limu 回退 mermaid-text 时按 mermaid-text 处理。
         engine: RenderEngine,
+        /// 裁剪前的总行数；`None` 表示帧完整。
+        clipped: Option<usize>,
     },
 }
 

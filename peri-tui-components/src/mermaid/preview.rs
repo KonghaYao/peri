@@ -446,6 +446,7 @@ impl PreviewEngine {
                         layout_width: frame.width,
                         frame_width: frame.frame_width,
                         engine: frame.engine,
+                        clipped: None,
                     },
                     notice: None,
                 };
@@ -604,6 +605,7 @@ impl PreviewEngine {
                     return true;
                 }
                 let producer = output.engine();
+                let clipped = output.clipped();
                 let lines = output.into_lines();
                 let kind = match job.kind {
                     JobKind::Preview => LayoutKind::Preview,
@@ -642,7 +644,8 @@ impl PreviewEngine {
                     cached,
                     Arc::clone(&job.source),
                     bytes,
-                );
+                )
+                .with_clipped(clipped);
                 match job.kind {
                     JobKind::Preview => {
                         state.frame = Some(frame);

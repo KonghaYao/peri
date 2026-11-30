@@ -359,17 +359,29 @@ fn render_limu(
             return Err(failure);
         }
     };
-    let lines = limu_lines(&rendered);
+    let mut lines = limu_lines(&rendered);
     if let Some(overview) = gate
         .as_ref()
         .and_then(|gate| gate.tall(lines.len(), layout_width))
     {
         return Ok(overview);
     }
-    Ok(RenderOutput::from_lines(
-        Arc::new(lines),
-        RenderEngine::Limu,
-    ))
+    // 非 flowchart 的 limu 图没有语义概览：超过消息区行预算时只保留前 20 行，
+    // 末行由消息区替换为「已截断：共 N 行」提示；详情全图不受影响。
+    let clipped = if surface == Surface::Inline
+        && mode != DiagramMode::Flowchart
+        && lines.len() > super::overview::OVERVIEW_ROW_BUDGET
+    {
+        let total = lines.len();
+        lines.truncate(super::overview::OVERVIEW_ROW_BUDGET - 1);
+        Some(total)
+    } else {
+        None
+    };
+    Ok(match clipped {
+        Some(total) => RenderOutput::from_clipped_lines(Arc::new(lines), RenderEngine::Limu, total),
+        None => RenderOutput::from_lines(Arc::new(lines), RenderEngine::Limu),
+    })
 }
 
 pub(crate) fn limu_failure(error: LimuRenderError) -> RenderFailure {

@@ -24,6 +24,7 @@ use super::{
 
 mod block;
 mod budget;
+mod clip;
 mod dispatch;
 mod failures;
 mod final_render;

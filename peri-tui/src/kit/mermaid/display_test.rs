@@ -679,6 +679,7 @@ fn fitting_frame_clears_a_stale_horizontal_offset() {
         layout_width: 60,
         frame_width: columns,
         engine: peri_tui_components::mermaid::engine::RenderEngine::MermaidText,
+        clipped: None,
     };
     let render = |columns: usize| {
         super::render_content(
@@ -794,6 +795,7 @@ fn mermaid_text_reflow_keeps_the_reading_column() {
         layout_width,
         frame_width: 120,
         engine: peri_tui_components::mermaid::engine::RenderEngine::MermaidText,
+        clipped: None,
     };
     let render = |layout_width: usize| {
         super::render_content(

@@ -67,6 +67,7 @@ impl std::fmt::Display for RenderFailure {
 pub struct RenderOutput {
     lines: Arc<Vec<String>>,
     engine: RenderEngine,
+    clipped: Option<usize>,
 }
 
 impl RenderOutput {
@@ -77,12 +78,32 @@ impl RenderOutput {
 
     #[must_use]
     pub fn from_lines(lines: Arc<Vec<String>>, engine: RenderEngine) -> Self {
-        Self { lines, engine }
+        Self {
+            lines,
+            engine,
+            clipped: None,
+        }
+    }
+
+    /// 内联裁剪后的帧：`lines` 已截到行预算，`total` 是裁剪前的总行数。
+    #[must_use]
+    pub fn from_clipped_lines(lines: Arc<Vec<String>>, engine: RenderEngine, total: usize) -> Self {
+        Self {
+            lines,
+            engine,
+            clipped: Some(total),
+        }
     }
 
     #[must_use]
     pub fn engine(&self) -> RenderEngine {
         self.engine
+    }
+
+    /// 裁剪前的总行数；`None` 表示未裁剪。
+    #[must_use]
+    pub fn clipped(&self) -> Option<usize> {
+        self.clipped
     }
 
     #[must_use]

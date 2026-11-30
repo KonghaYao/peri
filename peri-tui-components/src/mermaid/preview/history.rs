@@ -49,8 +49,10 @@ pub fn rebuild_history(
         match policy.render_final(source, mode, width) {
             Ok(output) => {
                 let engine = output.engine();
+                let clipped = output.clipped();
                 let lines = output.into_lines();
-                replay.content = frame_content(lines, String::new(), width, engine);
+                replay.notice = clipped_notice(clipped, lines.len());
+                replay.content = frame_content(lines, String::new(), width, engine, clipped);
             }
             Err(error) => {
                 replay.notice = Some(failure_notice(&error));
@@ -83,14 +85,20 @@ pub fn rebuild_history(
         Ok(output) => {
             let tail = source[update.trusted_end..].to_string();
             let engine = output.engine();
+            let clipped = output.clipped();
             let lines = output.into_lines();
-            replay.content = frame_content(lines, tail, width, engine);
+            // 未闭合提示优先于裁剪提示：历史重放需要先说明正文不完整。
+            replay.content = frame_content(lines, tail, width, engine, clipped);
         }
         Err(error) => {
             replay.notice = Some(failure_notice(&error));
         }
     }
     replay
+}
+
+fn clipped_notice(clipped: Option<usize>, shown: usize) -> Option<PreviewNotice> {
+    clipped.map(|total| PreviewNotice::Clipped { shown, total })
 }
 
 /// 历史帧同步渲染、没有几何缓存外的引用方：内容就是一次性渲染结果，
@@ -100,6 +108,7 @@ fn frame_content(
     tail: String,
     width: usize,
     engine: RenderEngine,
+    clipped: Option<usize>,
 ) -> PreviewContent {
     PreviewContent::Frame {
         frame_width: crate::h_viewport::content_width(&lines),
@@ -108,5 +117,6 @@ fn frame_content(
         engine,
         lines,
         tail,
+        clipped,
     }
 }

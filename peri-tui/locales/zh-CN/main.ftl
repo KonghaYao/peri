@@ -1516,6 +1516,7 @@ mermaid-interrupted = Mermaid 块中断：{ $reason }
 mermaid-render-failed = Mermaid 预览不可用：{ $reason }
 mermaid-unknown-statement = 存在无法识别的 Mermaid 语句，预览已暂停；源码可在图详情查看。
 mermaid-too-large = 图源码过大，无法内联绘制（{ $bytes } 字节）；源码可在图详情查看。
+mermaid-clipped = 已截断：共 { $total } 行，按 f 查看全图
 mermaid-open-scope = 分组 { $label } · 已确认 { $count } 条语句
 mermaid-unsupported = 图未内联绘制：{ $reason }。源码可在图详情查看。
 mermaid-open-diagram = 查看图
