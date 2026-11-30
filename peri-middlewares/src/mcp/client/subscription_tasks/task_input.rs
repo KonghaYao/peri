@@ -43,6 +43,7 @@ const TASK_UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
 /// task. The cancellation token is deliberately fresh: the tool call already
 /// finished, and reusing `ctx.cancellation` would mark every later question as
 /// cancelled before the user can answer.
+#[derive(Clone)]
 pub(crate) struct TaskInteraction {
     broker: Arc<dyn UserInteractionBroker>,
     owner: TrustedInteractionOwner,
@@ -72,6 +73,28 @@ impl TaskInteraction {
         }
     }
 
+    /// Withdraw the pending prompt through the broker's cancellation path.
+    ///
+    /// `ask_elicitation` races this token against `broker.request`, so the
+    /// observer can settle a task whose answer will never be accepted without
+    /// waiting for the user.
+    pub(super) fn cancel_prompt(&self) {
+        self.cancellation.cancel();
+    }
+
+    /// Cancel a still-open prompt whenever the observer stops.
+    ///
+    /// Covers exits that do not observe a terminal state (pool/session
+    /// shutdown, tracked-task abort) where no explicit [`Self::cancel_prompt`]
+    /// call runs.
+    pub(super) fn close_on_drop(&self) -> TaskPromptGuard {
+        TaskPromptGuard(self.cancellation.clone())
+    }
+
+    fn withdrawn(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
     /// Answer every outstanding request and upload the responses.
     ///
     /// Returns `Some(reason)` when the caller should log one warning (channel
@@ -86,6 +109,12 @@ impl TaskInteraction {
         input_requests: &InputRequests,
         state: &mut TaskInputState,
     ) -> Option<String> {
+        // A withdrawn prompt means the task settled or was abandoned while the
+        // user was deciding: no outstanding or retried answer may reach the
+        // server, and the cached batch is dropped with the interaction.
+        if self.withdrawn() {
+            return None;
+        }
         // Retry the previous batch first: a previous upload may have failed at
         // the transport level while the answers themselves are final.
         if !state.pending_upload.is_empty() {
@@ -104,6 +133,9 @@ impl TaskInteraction {
             }
             match answer_one(&route, request).await {
                 Ok(InputAnswer::Responded(value)) => {
+                    if self.withdrawn() {
+                        return None;
+                    }
                     state.answered.insert(key.clone());
                     state.pending_upload.insert(key.clone(), value);
                 }
@@ -130,7 +162,7 @@ impl TaskInteraction {
                 }
             }
         }
-        if !state.pending_upload.is_empty() {
+        if !state.pending_upload.is_empty() && !self.withdrawn() {
             if let Err(reason) = self.upload(peer, raw_task_id, owner_meta, state).await {
                 return Some(reason);
             }
@@ -171,6 +203,15 @@ impl TaskInteraction {
     }
 }
 
+/// Cancels the task's still-open prompt when the observing loop stops.
+pub(super) struct TaskPromptGuard(CancellationToken);
+
+impl Drop for TaskPromptGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Per-task answer bookkeeping.
 #[derive(Default)]
 pub(super) struct TaskInputState {
@@ -180,6 +221,19 @@ pub(super) struct TaskInputState {
     pending_upload: InputResponses,
     warned_unsupported: bool,
     warned_channel: bool,
+}
+
+impl TaskInputState {
+    /// Whether answering `input_requests` has anything left to do.
+    ///
+    /// A task that still reports already-answered keys must not spawn another
+    /// prompt round on every observation.
+    pub(super) fn has_pending_work(&self, input_requests: &InputRequests) -> bool {
+        !self.pending_upload.is_empty()
+            || input_requests
+                .keys()
+                .any(|key| !self.answered.contains(key))
+    }
 }
 
 #[cfg(test)]

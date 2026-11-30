@@ -292,6 +292,56 @@ async fn unsupported_request_kind_does_not_block_outstanding_answers() {
 }
 
 #[tokio::test]
+async fn withdrawn_prompt_never_answers_or_uploads() {
+    let state = Arc::new(InputState::default());
+    let wire = Wire::connect(InputServer::new(Arc::clone(&state))).await;
+    let broker = broker();
+    let interaction = interaction(Arc::clone(&broker));
+    let requests = elicitation_requests(&["a"]);
+    let mut task_state = TaskInputState::default();
+
+    // The observer cancels the prompt when the task settles or is abandoned.
+    interaction.cancel_prompt();
+    let outcome = interaction
+        .answer(
+            wire.client.peer(),
+            "task-1",
+            None,
+            &requests,
+            &mut task_state,
+        )
+        .await;
+    assert_eq!(outcome, None);
+    assert_eq!(
+        broker.prompts.load(Ordering::SeqCst),
+        0,
+        "a withdrawn prompt must not reach the user"
+    );
+    assert!(
+        state.updates.lock().is_empty(),
+        "a withdrawn prompt must not upload an answer"
+    );
+
+    wire.close().await;
+}
+
+#[test]
+fn pending_work_covers_new_keys_and_unaccepted_uploads() {
+    let requests = elicitation_requests(&["a"]);
+    let mut state = TaskInputState::default();
+    assert!(state.has_pending_work(&requests));
+    state.answered.insert("a".to_owned());
+    assert!(!state.has_pending_work(&requests));
+    state
+        .pending_upload
+        .insert("a".to_owned(), serde_json::json!({ "action": "accept" }));
+    assert!(
+        state.has_pending_work(&requests),
+        "a retryable upload keeps the round alive"
+    );
+}
+
+#[tokio::test]
 async fn server_rejection_drops_the_batch_without_reprompting() {
     let state = Arc::new(InputState::default());
     state.reject_as_invalid_params.store(true, Ordering::SeqCst);

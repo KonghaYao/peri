@@ -47,7 +47,8 @@ pub(super) enum NotifyOpen {
     /// The server does not support or accept task notifications for this id.
     /// Retrying cannot help: keep polling only.
     Rejected(String),
-    /// Transport-level failure (disconnected, unavailable). Retryable.
+    /// Transport-level failure or a listen timeout (disconnected,
+    /// unavailable, no answer). Retryable within [`TASK_NOTIFY_REOPEN_LIMIT`].
     Unavailable(String),
 }
 
@@ -83,7 +84,9 @@ pub(super) async fn open(peer: &Peer<RoleClient>, raw_task_id: &str) -> NotifyOp
             }
         }
         Ok(Err(error)) => classify_open_error(error),
-        Err(_) => NotifyOpen::Rejected(format!(
+        // A listen that never answered is a transient transport state, not the
+        // server declining the request: a later peer may answer promptly.
+        Err(_) => NotifyOpen::Unavailable(format!(
             "subscriptions/listen did not answer within {}s",
             TASK_NOTIFY_LISTEN_TIMEOUT.as_secs()
         )),
@@ -97,8 +100,10 @@ fn classify_open_error(error: ServiceError) -> NotifyOpen {
         ServiceError::McpError(error) => {
             NotifyOpen::Rejected(format!("server rejected task notifications: {error}"))
         }
+        // No answer within the request deadline is retryable, unlike an
+        // explicit rejection.
         ServiceError::Timeout { .. } => {
-            NotifyOpen::Rejected("subscriptions/listen timed out".to_owned())
+            NotifyOpen::Unavailable("subscriptions/listen timed out".to_owned())
         }
         other => NotifyOpen::Unavailable(format!("task notification stream unavailable: {other}")),
     }
@@ -145,6 +150,18 @@ pub(super) fn classify(
         return NotifyDecision::Terminal(Box::new(task.clone()));
     }
     NotifyDecision::PollNow
+}
+
+/// Coalesce notification-triggered reads while `tasks/get` is backing off.
+///
+/// The loop computed an exponential retry delay after status errors; letting a
+/// nonterminal notification break that wait would turn a chatty server into a
+/// notification-rate retry stream. Terminal snapshots stay direct.
+pub(super) fn coalesce(decision: NotifyDecision, consecutive_errors: u32) -> NotifyDecision {
+    match decision {
+        NotifyDecision::PollNow if consecutive_errors > 0 => NotifyDecision::Ignore,
+        other => other,
+    }
 }
 
 /// One wake-up of the observation loop while a notification stream is open.

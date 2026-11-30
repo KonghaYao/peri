@@ -45,6 +45,8 @@ enum FlowMode {
     TerminalNotification,
     /// `input_required` until answered, then Working and finally Completed.
     InputRequired,
+    /// `input_required` with an open prompt until the test requests terminal.
+    TerminalWhilePrompting,
 }
 
 struct FlowServer {
@@ -61,6 +63,13 @@ struct FlowState {
     completed: AtomicBool,
     resumed_polls: AtomicUsize,
     listen_requests: AtomicUsize,
+    /// Signalled after the first `tasks/get`; keeps the terminal notification
+    /// behind the initial Working snapshot.
+    initial_read: tokio::sync::Notify,
+    /// Released by the test to publish the terminal snapshot.
+    terminal_now: tokio::sync::Notify,
+    /// `tasks/get` count at the moment the terminal snapshot was published.
+    polls_at_terminal: AtomicUsize,
 }
 
 impl FlowServer {
@@ -75,7 +84,7 @@ impl FlowServer {
     fn snapshot(&self, status: TaskStatus, payload: TaskPayload) -> DetailedTask {
         let poll_interval_ms = match self.mode {
             FlowMode::TerminalNotification => FLOW_SLOW_POLL_MS,
-            FlowMode::InputRequired => FLOW_POLL_MS,
+            FlowMode::InputRequired | FlowMode::TerminalWhilePrompting => FLOW_POLL_MS,
         };
         DetailedTask::new(
             Task::new(
@@ -147,10 +156,23 @@ impl ServerHandler for FlowServer {
 
     async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
         self.state.listen_requests.fetch_add(1, Ordering::SeqCst);
-        if self.mode == FlowMode::TerminalNotification {
-            // Terminal state is final: publish the whole snapshot once.
-            self.state.completed.store(true, Ordering::SeqCst);
-            let _ = context.sink().notify_task_status(self.completed()).await;
+        match self.mode {
+            FlowMode::TerminalNotification => {
+                // Publish only after the initial Working read, so the settled
+                // task cannot be explained by a second `tasks/get`.
+                self.state.initial_read.notified().await;
+                self.state.polls_at_terminal.store(self.state.polls.load(Ordering::SeqCst), Ordering::SeqCst);
+                self.state.completed.store(true, Ordering::SeqCst);
+                let _ = context.sink().notify_task_status(self.completed()).await;
+            }
+            FlowMode::TerminalWhilePrompting => {
+                self.state.initial_read.notified().await;
+                self.state.terminal_now.notified().await;
+                self.state.polls_at_terminal.store(self.state.polls.load(Ordering::SeqCst), Ordering::SeqCst);
+                self.state.completed.store(true, Ordering::SeqCst);
+                let _ = context.sink().notify_task_status(self.completed()).await;
+            }
+            FlowMode::InputRequired => {}
         }
         context.cancelled().await;
         Ok(())
@@ -161,7 +183,9 @@ impl ServerHandler for FlowServer {
         _: GetTaskParams,
         _: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
-        self.state.polls.fetch_add(1, Ordering::SeqCst);
+        if self.state.polls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.state.initial_read.notify_one();
+        }
         let detail = match self.mode {
             FlowMode::TerminalNotification => {
                 if self.state.completed.load(Ordering::SeqCst) {
@@ -170,10 +194,12 @@ impl ServerHandler for FlowServer {
                     self.snapshot(TaskStatus::Working, TaskPayload::Working)
                 }
             }
-            FlowMode::InputRequired => {
+            FlowMode::InputRequired | FlowMode::TerminalWhilePrompting => {
                 if self.state.completed.load(Ordering::SeqCst) {
                     self.completed()
-                } else if !self.state.answered.load(Ordering::SeqCst) {
+                } else if self.mode == FlowMode::TerminalWhilePrompting
+                    || !self.state.answered.load(Ordering::SeqCst)
+                {
                     self.input_required()
                 } else if self.state.resumed_polls.fetch_add(1, Ordering::SeqCst) == 0 {
                     self.snapshot(TaskStatus::Working, TaskPayload::Working)
@@ -191,7 +217,7 @@ impl ServerHandler for FlowServer {
         request: UpdateTaskParams,
         _: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
-        if self.mode != FlowMode::InputRequired {
+        if self.mode == FlowMode::TerminalNotification {
             return Err(ErrorData::invalid_params("no pending input requests", None));
         }
         self.state.updates.lock().push(request);
@@ -220,7 +246,28 @@ impl UserInteractionBroker for PromptBroker {
     }
 }
 
-fn interaction(broker: Arc<PromptBroker>) -> TaskInteraction {
+/// Keeps the elicitation open until the observer withdraws it; never answers.
+struct BlockingBroker {
+    prompts: AtomicUsize,
+}
+
+#[async_trait]
+impl UserInteractionBroker for BlockingBroker {
+    async fn request(
+        &self,
+        _owner: TrustedInteractionOwner,
+        context: InteractionContext,
+    ) -> InteractionResponse {
+        assert!(matches!(context, InteractionContext::Elicitation { .. }));
+        self.prompts.fetch_add(1, Ordering::SeqCst);
+        std::future::pending::<InteractionResponse>().await
+    }
+}
+
+fn interaction<B>(broker: Arc<B>) -> TaskInteraction
+where
+    B: UserInteractionBroker + 'static,
+{
     TaskInteraction::from_route(&InteractionRoute {
         server: "flow".to_owned(),
         tool: "tool".to_owned(),
@@ -400,9 +447,10 @@ async fn terminal_notification_settles_before_next_poll() {
         1,
         "exactly one per-task notification stream is opened"
     );
-    assert!(
-        polls <= 2,
-        "the terminal snapshot must not trigger another tasks/get: {polls} polls"
+    assert_eq!(
+        polls,
+        fixture.state.polls_at_terminal.load(Ordering::SeqCst),
+        "settlement must come from the terminal snapshot, not another tasks/get"
     );
     shutdown(fixture).await;
 }
@@ -444,6 +492,44 @@ async fn input_required_prompts_updates_and_settles() {
             "action": "accept",
             "content": { "approve": true },
         }))
+    );
+    shutdown(fixture).await;
+}
+
+/// A terminal snapshot settles the task while the prompt is still open: the
+/// observer keeps polling and reading notifications, then withdraws the prompt
+/// instead of waiting for the user.
+#[tokio::test]
+async fn terminal_while_prompting_settles_without_an_answer() {
+    let server = FlowServer::new(FlowMode::TerminalWhilePrompting, true);
+    let state = Arc::clone(&server.state);
+    let broker = Arc::new(BlockingBroker {
+        prompts: AtomicUsize::new(0),
+    });
+    let fixture = flow_fixture(server, Some(interaction(Arc::clone(&broker)))).await;
+
+    assert!(
+        wait_until(|| {
+            broker.prompts.load(Ordering::SeqCst) == 1
+                && state.polls.load(Ordering::SeqCst) >= 2
+                && state.listen_requests.load(Ordering::SeqCst) == 1
+        })
+        .await,
+        "the observer must keep polling and open notifications while the prompt is open \
+         (polls={}, listens={}, prompts={})",
+        state.polls.load(Ordering::SeqCst),
+        state.listen_requests.load(Ordering::SeqCst),
+        broker.prompts.load(Ordering::SeqCst),
+    );
+
+    state.terminal_now.notify_one();
+    assert!(
+        wait_until(|| !fixture.manager.has_unsettled_external()).await,
+        "the terminal notification must settle the task without an answer"
+    );
+    assert!(
+        state.updates.lock().is_empty(),
+        "a withdrawn prompt must not upload an answer"
     );
     shutdown(fixture).await;
 }

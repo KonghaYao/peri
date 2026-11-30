@@ -45,6 +45,16 @@ pub(super) struct ObservedTask {
 /// session. Per-task waits consume the remaining budget; they never add up.
 pub(super) const EXTERNAL_TASK_CLOSE_BUDGET: Duration = Duration::from_secs(20);
 
+/// One task-owned interaction in flight while the observation loop keeps
+/// running.
+///
+/// The prompt and its `tasks/update` run off the loop so a terminal snapshot is
+/// still read while the user is deciding. The answer bookkeeping travels with
+/// the task and is restored when it finishes.
+struct InFlightInput {
+    handle: tokio::task::JoinHandle<(TaskInputState, Option<String>)>,
+}
+
 /// Terminal delivery is retried on its own fixed cadence: the cached snapshot
 /// is already final, so the server-suggested polling interval no longer
 /// applies.
@@ -139,6 +149,10 @@ impl McpClientPool {
             // second `tasks/get`.
             let mut pending_terminal: Option<DetailedTask> = None;
             let mut input_state = TaskInputState::default();
+            let mut in_flight_input: Option<InFlightInput> = None;
+            // Any loop exit closes a still-open prompt: the observer is its
+            // only owner, and session shutdown must not leave a form waiting.
+            let _prompt_guard = interaction.as_ref().map(TaskInteraction::close_on_drop);
             let mut warned_without_interaction = false;
             // Wall-clock start of an unobservable owner; any success clears it.
             let mut lost_since: Option<Instant> = None;
@@ -159,6 +173,27 @@ impl McpClientPool {
                 let Some(manager) = manager.as_ref() else {
                     break;
                 };
+                if in_flight_input
+                    .as_ref()
+                    .is_some_and(|flight| flight.handle.is_finished())
+                {
+                    let flight = in_flight_input.take().expect("finished input answer");
+                    match flight.handle.await {
+                        Ok((restored, warning)) => {
+                            input_state = restored;
+                            if let Some(reason) = warning {
+                                tracing::warn!(server = %server, session_id = %session_id,
+                                    task_id = %raw_task_id, %reason,
+                                    "MCP task input request left outstanding; the task stays unsettled");
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(server = %server, session_id = %session_id,
+                                task_id = %raw_task_id, %error,
+                                "MCP task input answer ended without returning its state");
+                        }
+                    }
+                }
                 let observed = if let Some(task) = pending_terminal.take() {
                     Ok(ObservedTask { task, meta: None })
                 } else if let Some(cached) = known_terminal.as_ref() {
@@ -175,6 +210,13 @@ impl McpClientPool {
                 };
                 match observed {
                     Ok(observed) if observed.task.status().is_terminal() => {
+                        // The terminal snapshot proves no answer can be
+                        // accepted: withdraw the open prompt through the
+                        // broker's cancellation path and settle without
+                        // waiting for the user.
+                        if let Some(interaction) = interaction.as_ref() {
+                            interaction.cancel_prompt();
+                        }
                         // A terminal task wakes its initiator exactly once.
                         // Hits without an earlier alert reminder are merged
                         // into that reminder, so the terminal round never
@@ -237,22 +279,35 @@ impl McpClientPool {
                         if let TaskPayload::InputRequired { input_requests } = &observed.task.payload {
                             match interaction.as_ref() {
                                 Some(interaction) => {
-                                    let meta = owner_scoped
-                                        .then(|| pool.task_owner_meta_for(&server, &session_id))
-                                        .flatten();
-                                    if let Some(reason) = interaction
-                                        .answer(
-                                            &peer,
-                                            &raw_task_id,
-                                            meta,
-                                            input_requests,
-                                            &mut input_state,
-                                        )
-                                        .await
+                                    // One task-owned interaction at a time: the
+                                    // answer runs beside the observation loop so
+                                    // a terminal snapshot is still read while
+                                    // the user is deciding.
+                                    if in_flight_input.is_none()
+                                        && input_state.has_pending_work(input_requests)
                                     {
-                                        tracing::warn!(server = %server, session_id = %session_id,
-                                            task_id = %raw_task_id, %reason,
-                                            "MCP task input request left outstanding; the task stays unsettled");
+                                        let meta = owner_scoped
+                                            .then(|| pool.task_owner_meta_for(&server, &session_id))
+                                            .flatten();
+                                        let task_interaction = interaction.clone();
+                                        let answer_peer = peer.clone();
+                                        let answer_task_id = raw_task_id.clone();
+                                        let answer_requests = input_requests.clone();
+                                        let mut answer_state = std::mem::take(&mut input_state);
+                                        in_flight_input = Some(InFlightInput {
+                                            handle: tokio::spawn(async move {
+                                                let warning = task_interaction
+                                                    .answer(
+                                                        &answer_peer,
+                                                        &answer_task_id,
+                                                        meta,
+                                                        &answer_requests,
+                                                        &mut answer_state,
+                                                    )
+                                                    .await;
+                                                (answer_state, warning)
+                                            }),
+                                        });
                                     }
                                 }
                                 None => {
@@ -392,12 +447,15 @@ impl McpClientPool {
                         }
                         TaskWakeup::Notification(params) => {
                             notify_dead_streams = 0;
-                            match task_notifications::classify(
-                                &params,
-                                &raw_task_id,
-                                is_monitor,
-                                known_terminal.is_some(),
-                                &mut last_notification,
+                            match task_notifications::coalesce(
+                                task_notifications::classify(
+                                    &params,
+                                    &raw_task_id,
+                                    is_monitor,
+                                    known_terminal.is_some(),
+                                    &mut last_notification,
+                                ),
+                                consecutive_errors,
                             ) {
                                 NotifyDecision::Ignore => continue,
                                 NotifyDecision::PollNow => break,

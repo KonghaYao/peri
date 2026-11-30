@@ -1,14 +1,19 @@
 //! `notifications/tasks` classification: ids, dedupe, terminal fast path.
 
 use rmcp::model::DetailedTask;
+use rmcp::model::ErrorData;
 use rmcp::model::InputRequests;
 use rmcp::model::Task;
 use rmcp::model::TaskPayload;
 use rmcp::model::TaskStatus;
 use rmcp::model::TaskStatusNotificationParams;
+use rmcp::ServiceError;
 
 use super::classify;
+use super::classify_open_error;
+use super::coalesce;
 use super::NotifyDecision;
+use super::NotifyOpen;
 
 fn snapshot(task_id: &str, status: TaskStatus, updated: &str) -> DetailedTask {
     let payload = match status {
@@ -160,4 +165,45 @@ fn terminal_notification_after_known_terminal_state_just_polls() {
         &mut last,
     );
     assert!(matches!(decision, NotifyDecision::PollNow));
+}
+
+#[test]
+fn listen_timeouts_stay_retryable() {
+    assert!(matches!(
+        classify_open_error(ServiceError::Timeout {
+            timeout: std::time::Duration::from_secs(5),
+        }),
+        NotifyOpen::Unavailable(_)
+    ));
+    assert!(matches!(
+        classify_open_error(ServiceError::TransportClosed),
+        NotifyOpen::Unavailable(_)
+    ));
+    // An explicit protocol answer is definitive: polling only, no retries.
+    assert!(matches!(
+        classify_open_error(ServiceError::McpError(ErrorData::invalid_request(
+            "no tasks capability",
+            None
+        ))),
+        NotifyOpen::Rejected(_)
+    ));
+}
+
+#[test]
+fn notification_reads_coalesce_behind_status_backoff() {
+    assert!(matches!(
+        coalesce(NotifyDecision::PollNow, 1),
+        NotifyDecision::Ignore
+    ));
+    assert!(matches!(
+        coalesce(NotifyDecision::PollNow, 0),
+        NotifyDecision::PollNow
+    ));
+    assert!(matches!(
+        coalesce(
+            NotifyDecision::Terminal(Box::new(snapshot("task-1", TaskStatus::Completed, "t1"))),
+            3,
+        ),
+        NotifyDecision::Terminal(_)
+    ));
 }
