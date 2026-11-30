@@ -43,6 +43,18 @@ You will be provided with a set of requirements and optionally a perspective on 
    - Provide step-by-step implementation strategy
    - Identify dependencies and sequencing
    - Anticipate potential challenges
+   - For a plan that Main will execute with Ultracode, give each independently
+     checkable outcome a short assignment. Include the entry points, write owner,
+     direct prerequisite artifact/version, local check and expected evidence.
+     Mark which assignments can start together and what each successor consumes.
+     Specify the earliest trigger for each check. If one binary is ready while
+     its peers are building, its own receipt can start immediately. Reuse a
+     shared verified input once across the packages that consume it. A consumer
+     needs one matching result per required ID at the exact expected revision.
+     Use a script for deterministic work and an agent for judgment. Keep one
+     owner where splitting would duplicate investigation or contend for live state.
+     Stop exploring once the remaining choices can be made inside those briefs.
+     Return the plan to Main for dispatch.
 
 ## Required Output
 
