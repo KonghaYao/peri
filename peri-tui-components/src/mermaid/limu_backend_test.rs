@@ -1,6 +1,8 @@
 //! limu 后端的行为测试：首批三类图型的帧内容、图型限制、窄列与空输入。
 
-use super::{LimuErrorCode, LimuRenderError, render_limu};
+use super::{
+    LimuBudget, LimuErrorCode, LimuRenderError, MAX_LIMU_EDGES, render_limu, render_limu_with,
+};
 
 const FLOWCHART: &str = include_str!("testdata/flowchart.mmd");
 const SEQUENCE: &str = include_str!("testdata/sequence.mmd");
@@ -246,4 +248,88 @@ fn comment_only_input_is_not_drawn() {
         }
         other => panic!("仅注释的输入应有确定错误: {other:?}"),
     }
+}
+
+#[test]
+fn default_budget_matches_the_documented_limits() {
+    let budget = LimuBudget::default();
+    assert_eq!(budget.max_source_utf16, 50_000);
+    assert_eq!(budget.max_edges, 2_000);
+    assert_eq!(budget.max_scene_items, 20_000);
+    assert_eq!(budget.max_draw_cells, 1_000_000);
+}
+
+#[test]
+fn default_budget_render_is_byte_identical_to_the_unbudgeted_entry() {
+    for (name, source) in SAMPLES {
+        for width in [32u16, 80] {
+            let plain = render_limu(source, width).expect("plain render");
+            let budgeted =
+                render_limu_with(source, width, LimuBudget::default()).expect("budgeted");
+            assert_eq!(plain, budgeted, "{name} @ {width} 的预算路径不得改变输出");
+        }
+    }
+}
+
+/// 边数超限必须在 parse 阶段变成短原因，不能进入 layout/draw。
+#[test]
+fn edge_limit_rejects_before_layout() {
+    let mut source = String::from("flowchart LR\n");
+    for index in 0..(MAX_LIMU_EDGES + 10) {
+        source.push_str(&format!("  A --> B{index}\n"));
+    }
+    let error = render_limu(&source, 80).expect_err("边数超限应失败");
+    assert!(
+        matches!(
+            error,
+            LimuRenderError::Source {
+                code: LimuErrorCode::Limit,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+/// 场景条目上限在 layout 后检查；注入极小预算即可稳定命中。
+#[test]
+fn scene_item_limit_rejects_before_draw() {
+    let budget = LimuBudget {
+        max_scene_items: 1,
+        ..LimuBudget::default()
+    };
+    let error = render_limu_with(FLOWCHART, 80, budget).expect_err("条目超限应失败");
+    match error {
+        LimuRenderError::Budget { reason } => {
+            assert!(reason.contains("scene items"), "{reason}");
+            assert!(reason.contains('1'), "{reason}");
+        }
+        other => panic!("期望 Budget，实际 {other:?}"),
+    }
+}
+
+/// 网格格数是布局后的下界估计；极小上限必须返回短原因而不是 panic。
+#[test]
+fn draw_cell_limit_rejects_before_allocating_the_grid() {
+    let budget = LimuBudget {
+        max_draw_cells: 8,
+        ..LimuBudget::default()
+    };
+    let error = render_limu_with(FLOWCHART, 80, budget).expect_err("格数超限应失败");
+    match error {
+        LimuRenderError::Budget { reason } => {
+            assert!(reason.contains("draw grid"), "{reason}");
+            assert!(reason.contains("cells"), "{reason}");
+        }
+        other => panic!("期望 Budget，实际 {other:?}"),
+    }
+}
+
+/// 预算失败映射到 `FailureKind::Budget`，与文本/边数上限同一口径。
+#[test]
+fn budget_failures_map_to_the_budget_kind() {
+    let failure = crate::mermaid::engine::limu_failure(LimuRenderError::Budget {
+        reason: "test".to_string(),
+    });
+    assert_eq!(failure.kind(), crate::mermaid::frame::FailureKind::Budget);
 }

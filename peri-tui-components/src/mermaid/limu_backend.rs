@@ -18,6 +18,51 @@ use limu_ascii::{Cells, Options as AsciiOptions};
 
 use super::stream::DiagramMode;
 
+/// limu 文本上限：沿用上游默认（UTF-16 码元），不因 128 KiB 的字节门而放宽。
+///
+/// 纯 ASCII 源码 128 KiB = 13.1 万码元，会先由 limu 的 `limit` 拒绝；CJK 源码
+/// 约 3 B/字，128 KiB ≈ 4.3 万字，由 [`super::layout::MAX_LAYOUT_SOURCE_BYTES`]
+/// 先挡。两者取更严者，不额外增加解析内存。
+pub const MAX_LIMU_SOURCE_UTF16: usize = limu::DEFAULT_LIMIT;
+/// limu 解析的边数上限：dense 样图 175 条的 11 倍，收紧自上游默认 5000。
+///
+/// `A & B --> C & D` 会按扇出乘出边，上游放开 5000 是为了大图；终端字符图
+/// 不需要那么密的边，收紧后仍覆盖真实样图。
+pub const MAX_LIMU_EDGES: usize = 2_000;
+/// 单张场景的条目上限（节点 / 边 / 组 / 文本 / 标记合计），layout 后、draw 前检查。
+pub const MAX_SCENE_ITEMS: usize = 20_000;
+/// 绘制网格的格子上限（`cols × rows`，按 limu-ascii 口径各 +1）。
+///
+/// limu-ascii 在 draw 入口一次性分配 `cols×rows` 的 `Cell` 网格（约 12 B/格），
+/// 上限 1M 格约 12 MiB 峰值；超出部分本应由绘制后的输出上限兜底，这里提前
+/// 用下界估计拒绝，避免先分配再发现放不下。
+pub const MAX_DRAW_CELLS: usize = 1_000_000;
+
+/// 一次 limu 渲染的内存预算。常量集中在 [`super::layout`] 与本节，测试可注入更严
+/// 的取值验证降级路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimuBudget {
+    /// 解析文本上限（UTF-16 码元）。
+    pub max_source_utf16: usize,
+    /// 解析边数上限。
+    pub max_edges: usize,
+    /// 场景条目上限。
+    pub max_scene_items: usize,
+    /// 绘制网格上限。
+    pub max_draw_cells: usize,
+}
+
+impl Default for LimuBudget {
+    fn default() -> Self {
+        Self {
+            max_source_utf16: MAX_LIMU_SOURCE_UTF16,
+            max_edges: MAX_LIMU_EDGES,
+            max_scene_items: MAX_SCENE_ITEMS,
+            max_draw_cells: MAX_DRAW_CELLS,
+        }
+    }
+}
+
 /// `limu-ascii` 后端当前能绘制的图型。
 ///
 /// 与 `Cargo.toml` 的 feature 保持一致：只编译 `flowchart`、`sequence`、
@@ -94,6 +139,13 @@ pub enum LimuRenderError {
         /// 图型名：limu-ascii 的场景名，或 limu 识别出的 Mermaid 类型名。
         diagram: String,
     },
+    /// 场景超出绘制前预算：条目或格数超过 [`LimuBudget`]。
+    ///
+    /// 短原因直接展示给用户；不 panic，也不进入绘制。
+    Budget {
+        /// 越界项与上限，如 `scene items 25000 > 20000`。
+        reason: String,
+    },
     /// 布局成功但没有任何可画的字符。
     Empty,
 }
@@ -146,6 +198,9 @@ impl std::fmt::Display for LimuRenderError {
             Self::Unsupported { diagram } => {
                 write!(formatter, "limu-ascii 不支持 {diagram} 图")
             }
+            Self::Budget { reason } => {
+                write!(formatter, "limu 场景超出绘制预算：{reason}")
+            }
             Self::Empty => formatter.write_str("limu 排版结果为空"),
         }
     }
@@ -159,6 +214,25 @@ impl std::error::Error for LimuRenderError {}
 /// 图比 `width` 更宽时 limu 不会截断，也不会自动换向，调用方按实际字符宽横向滚动。
 /// 返回值保留 limu-ascii 的结尾换行。
 pub fn render_limu(source: &str, width: u16) -> Result<String, LimuRenderError> {
+    render_limu_with(source, width, LimuBudget::default())
+}
+
+/// 带显式预算的整图渲染：预算门在 layout 后、draw 前检查场景条目与网格规模。
+pub fn render_limu_with(
+    source: &str,
+    width: u16,
+    budget: LimuBudget,
+) -> Result<String, LimuRenderError> {
+    let scene = layout_scene(source, width, budget)?;
+    draw_scene(&scene, budget)
+}
+
+/// 解析并布局，返回场景；场景条目超过预算时直接失败，不进入绘制。
+pub fn layout_scene(
+    source: &str,
+    width: u16,
+    budget: LimuBudget,
+) -> Result<limu::scene::Scene, LimuRenderError> {
     let cells = Cells::default();
     let options = Options {
         measurer: &cells,
@@ -174,16 +248,53 @@ pub fn render_limu(source: &str, width: u16) -> Result<String, LimuRenderError> 
         keep_direction: true,
         ..Options::default()
     };
-    let diagram =
-        limu::parse(source, &limu::ParseOptions::default()).map_err(LimuRenderError::from_limu)?;
+    let parse_options = limu::ParseOptions {
+        limit: Some(budget.max_source_utf16),
+        max_edges: Some(budget.max_edges),
+        ..limu::ParseOptions::default()
+    };
+    let diagram = limu::parse(source, &parse_options).map_err(LimuRenderError::from_limu)?;
     let scene = diagram
         .layout(&options)
         .map_err(LimuRenderError::from_limu)?;
+    if scene.items.len() > budget.max_scene_items {
+        return Err(LimuRenderError::Budget {
+            reason: format!(
+                "scene items {} > {}",
+                scene.items.len(),
+                budget.max_scene_items
+            ),
+        });
+    }
+    Ok(scene)
+}
+
+/// 把已经排版好的场景画成字符图；网格格数超过预算时直接失败。
+///
+/// limu-ascii 在 draw 入口一次性分配 `cols×rows` 网格，这里用同一口径估算
+/// 下界（各自 +1）后再调用绘制。绘制中为超宽标签补列、为多行标签插行的
+/// 额外开销由调用方输出字节上限兜底。
+pub fn draw_scene(
+    scene: &limu::scene::Scene,
+    budget: LimuBudget,
+) -> Result<String, LimuRenderError> {
+    let cells = Cells::default();
+    let cols = (scene.width / cells.width).round().max(0.0) as usize + 1;
+    let rows = (scene.height / cells.height).round().max(0.0) as usize + 1;
+    let grid_cells = cols.saturating_mul(rows);
+    if grid_cells > budget.max_draw_cells {
+        return Err(LimuRenderError::Budget {
+            reason: format!(
+                "draw grid {cols}x{rows} = {grid_cells} cells > {}",
+                budget.max_draw_cells
+            ),
+        });
+    }
     // 绘制选项保持 limu-ascii 默认（Unicode 框线、compact）。实测 block 的嵌套
     // 分组在 compact=false 下仍以共享边框呈现，只是整体从 52×11 放大到 109×18，
     // 可读性没有提升，所以不为 block 特判。
     let rendered =
-        limu_ascii::render(&scene, &AsciiOptions::default()).map_err(LimuRenderError::from)?;
+        limu_ascii::render(scene, &AsciiOptions::default()).map_err(LimuRenderError::from)?;
     if rendered.trim().is_empty() {
         return Err(LimuRenderError::Empty);
     }

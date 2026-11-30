@@ -372,9 +372,10 @@ fn render_limu(
     ))
 }
 
-fn limu_failure(error: LimuRenderError) -> RenderFailure {
+pub(crate) fn limu_failure(error: LimuRenderError) -> RenderFailure {
     let kind = match &error {
         LimuRenderError::Unsupported { .. } => FailureKind::Unsupported,
+        LimuRenderError::Budget { .. } => FailureKind::Budget,
         LimuRenderError::Empty => FailureKind::Empty,
         LimuRenderError::Source { code, .. } => {
             if *code == limu_backend::LimuErrorCode::Limit {
