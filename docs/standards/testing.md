@@ -303,11 +303,11 @@ impl ReactLLM for EchoLLM {
 
 ### TEST-GATES-001
 
-- **Scope**：本地提交、普通 PR／分支 CI、Peri Agent 预发布与正式发布。
+- **Scope**：本地提交、普通 PR／分支 CI、Peri Agent 正式发布。
 - **Rule**：
   - **本地提交**：按 [Lefthook 配置](../../lefthook.yml) 运行 `lefthook run pre-commit`。格式检查和 `cargo check --locked` 仅由 Rust 文件 glob 触发，类型检查仍采用 Cargo 默认包与目标范围。只有 Clippy 按暂存路径选择直接涉及的 crate，共享构建输入变更时改查整个 workspace；macOS/Linux 用 `--all-targets`，Windows 用 `--lib --bins`，均用 `-D warnings`。Cargo 读取工作树；若局部暂存使工作树与拟提交内容不同，按 [GIT-COMMIT-001](git.md#git-commit-001) 另行验证暂存快照。本地 hook 可跳过，不能代替远端检查。
   - **普通 CI**：以 [CI workflow](../../.github/workflows/ci.yml) 的同一提交运行和汇总检查 `CI result` 为准。保留静态检查、三平台 Rust 测试与 doctest、Linux 真实二进制的离线 E2E，以及 Workflow sidecar 构建与身份校验（不上传供发布的 sidecar）；不额外运行 workspace 全目标 Build 或 Clippy。仅按 workflow 允许的策略跳过；分类失败或应运行的检查失败、取消、意外跳过均不能当通过。汇总通过不等于启用了 GitHub required check；启用时保持检查名称稳定，核对分支保护。
-  - **发布验证**：以 [Agent release](../../.github/workflows/release-agent.yml) 和 [pre-release](../../.github/workflows/pre-release.yml) 对候选提交的运行和实际产物为准；普通 CI 绿灯、本地 `--release` 构建均不能替代发布平台矩阵、归档内容及校验和检查。Workflow sidecar 构建和身份校验失败时，不得进入发布构建；校验归档时仍须核对 sidecar 内容身份。发布只编译各流程指定的交付目标，不等同于 workspace 全目标构建；若变更需要验证例程、基准等常规目标的独立编译与链接，手动运行下面的全目标命令。
+  - **发布验证**：以 [Agent release](../../.github/workflows/release-agent.yml) 对候选提交的运行和实际产物为准；普通 CI 绿灯、本地 `--release` 构建均不能替代发布平台矩阵、归档内容及校验和检查。Workflow sidecar 构建和身份校验失败时，不得进入发布构建；校验归档时仍须核对 sidecar 内容身份。发布只编译各流程指定的交付目标，不等同于 workspace 全目标构建；若变更需要验证例程、基准等常规目标的独立编译与链接，手动运行下面的全目标命令。
 - **Verify**：交付报告分别列出本地命令与终态、普通 CI 的提交与汇总结果、发布候选的 tag／提交与产物结果；未执行或未纳入范围的阶段明确标注，不写成已通过。
 
 ### 8.1 根 workspace

@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Workflow sidecar 的生成前置：安装依赖 → 构建 → 身份校验 → 落盘标准布局。
 #
-# 正式发布（release-agent）与预发布（pre-release）共用本脚本，二者不再各自维护一套
-# 生成规则；两边的 build 矩阵都依赖同一个前置任务，因此任何生成/身份问题都在 Rust
+# 发布（release-agent）使用本脚本；build 矩阵依赖同一个前置任务，因此任何生成/身份问题都在 Rust
 # 编译之前失败，而不是等六个平台编译完再在打包阶段炸掉。
 #
 # 产物不入库（`npm-packages/@peri-workflow/dist/` 由 `bun run build` 生成，仓库只保存

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 发行归档的 workflow sidecar 内容身份校验（release-agent / pre-release 的发布门）。
+# 发行归档的 workflow sidecar 内容身份校验（release-agent 的发布门）。
 #
 # 用法: verify-workflow-sidecar.sh <archive> <binary-member>
 #   <archive>         peri-<platform>.tar.gz / .zip 或 peri-beta-<platform>.tar.gz
