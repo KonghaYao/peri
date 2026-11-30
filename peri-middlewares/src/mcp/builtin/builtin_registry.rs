@@ -567,11 +567,14 @@ fn apply_v5_single_exit(
                 .then(|| super::default_subscriptions_for("workspace"))
                 .flatten()
         });
+    // 规则 7：用户显式 `events` 与 `subscriptions` 一样原样保留，
+    // 不得被 v5 重建条目覆盖成「未启用」。
+    let events = existing.as_ref().and_then(|entry| entry.events.clone());
     let direct_tools = direct_tool_names_for(&enabled);
     servers.insert(
         builtin_mcp::BUILTIN_V5_SERVER_NAME.to_string(),
         McpServerConfig {
-            events: None,
+            events,
             command: None,
             args: None,
             env: Some(env),
