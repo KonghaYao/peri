@@ -257,24 +257,57 @@ impl McpEventStateStore {
             recent_event_ids: state.recent.ids().map(str::to_string).collect(),
             updated_at: Some(peri_time::now_utc_rfc3339()),
         };
-        let payload = match serde_json::to_vec(&file) {
-            Ok(payload) => payload,
-            Err(error) => {
-                tracing::warn!(%error, "MCP events 状态序列化失败");
-                return;
-            }
+        let payload = self.serialize_within_limit(&path, file);
+        let Some(payload) = payload else {
+            return;
         };
-        if payload.len() > MAX_STATE_FILE_BYTES {
+        if let Err(error) = self.write_atomically(&path, &payload) {
+            tracing::warn!(%error, "MCP events 状态写入失败");
+        }
+    }
+
+    /// 序列化状态；超出 [`MAX_STATE_FILE_BYTES`] 时按 cursor 语义处理。
+    ///
+    /// - `cursor: Some(..)`：普通快照，保持「拒绝写入、旧文件不动」的既有行为；
+    /// - `cursor: None`：清空游标的契约优先于去重历史——裁剪最旧 `eventId` 到预算内，
+    ///   避免旧 cursor 因超限保存失败而在重启后复活。全裁完仍超限（只剩
+    ///   `cursor:null`）时删除文件，与空状态等价。
+    fn serialize_within_limit(&self, path: &PathBuf, mut file: EventStateFile) -> Option<Vec<u8>> {
+        let mut payload = serialize_state(&file)?;
+        if payload.len() <= MAX_STATE_FILE_BYTES {
+            return Some(payload);
+        }
+        if file.cursor.is_some() {
             tracing::warn!(
                 bytes = payload.len(),
                 limit = MAX_STATE_FILE_BYTES,
                 "MCP events 状态超限，拒绝写入"
             );
-            return;
+            return None;
         }
-        if let Err(error) = self.write_atomically(&path, &payload) {
-            tracing::warn!(%error, "MCP events 状态写入失败");
+        let retained = file.recent_event_ids.len();
+        while payload.len() > MAX_STATE_FILE_BYTES && !file.recent_event_ids.is_empty() {
+            file.recent_event_ids.remove(0);
+            payload = serialize_state(&file)?;
         }
+        if payload.len() > MAX_STATE_FILE_BYTES {
+            // 只剩 `cursor:null` 与空环：删除旧文件，绝不恢复旧 cursor。
+            if let Err(error) = fs::remove_file(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, "MCP events 状态清理失败");
+                }
+            }
+            return None;
+        }
+        if file.recent_event_ids.len() != retained {
+            tracing::warn!(
+                bytes = payload.len(),
+                retained = file.recent_event_ids.len(),
+                trimmed = retained - file.recent_event_ids.len(),
+                "MCP events 清空 cursor 时去重环超限，已裁剪最旧条目"
+            );
+        }
+        Some(payload)
     }
 
     fn write_atomically(&self, path: &PathBuf, payload: &[u8]) -> std::io::Result<()> {
@@ -291,6 +324,17 @@ impl McpEventStateStore {
         ));
         fs::write(&temporary, payload)?;
         fs::rename(&temporary, path)
+    }
+}
+
+/// 状态文件序列化（失败只告警，不 panic）。
+fn serialize_state(file: &EventStateFile) -> Option<Vec<u8>> {
+    match serde_json::to_vec(file) {
+        Ok(payload) => Some(payload),
+        Err(error) => {
+            tracing::warn!(%error, "MCP events 状态序列化失败");
+            None
+        }
     }
 }
 

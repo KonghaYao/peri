@@ -520,15 +520,19 @@ v1 的其他明确边界：
   cursor（缺失 ≡ null）。
 - `eventId` 去重按订阅生效、跨重启保留（有界 256 条环形缓存）：同一订阅重复投递只
   进入 inbox 一次；不同订阅的同名事件各自投递。
-- `truncated: true` 是**唯一**的缺口信号（绝不是 JSON-RPC error）：Peri 持久化 server
+- `truncated: true` 是 **server 声明**的缺口信号（绝不是 JSON-RPC error）：Peri 持久化 server
   给出的新 cursor 并发一条 `mcp_events_truncated` 诊断，**不**重连、**不**重订阅；
   缺口内的事件无法补发。
+- 客户端通知缓冲（`events/stream` 路由，64 帧）满时该条通知被丢弃，后续帧仍会推进
+  cursor：Peri 发一条 `mcp_events_gap`（`stream_buffer_overflow`）诊断告知事件已丢失、
+  需要回读权威状态；该缺口不会在重连时重放。
 - poll 节奏：`hasMore: true` 立即用新 cursor 续拉（仍受客户端 floor 节流，默认 1000 ms）；
   否则 `clamp(nextPollMs, floor, 300s)`。
   连续可重试失败按 1s/2s/4s…上限 30s 退避，5 次后退出并诊断；`InvalidParams` /
   `NotFound` / `Unsupported` / `Forbidden` 属于配置或授权错误，不重试。
 - stream 会话：以 `notifications/events/active` 的授予心跳为准，自该消息起 `3 ×
-  heartbeatMs` 无任何消息视为死流，用最后 cursor + 抖动退避重连；`error` 只表示单条
+  heartbeatMs` 无任何消息视为死流，用最后 cursor + 抖动退避重连；授予值先按
+  `1s..24h` 限幅再计算阈值（上限只为避免时间运算溢出）。`error` 只表示单条
   事件失败（流保持），`terminated` 结束订阅且不重连。停止订阅时显式发送
   `notifications/cancelled`（drop 不会发）。
 

@@ -9,14 +9,14 @@ use serde_json::json;
 
 use super::events::protocol::{DeliveryMode, EventDescriptor};
 use super::events::{
-    check_arguments, gate_reason, message_kind, prepare_subscription, EventCatalog,
-    SKIP_ARGUMENTS_NOT_OBJECT, SKIP_BUILTIN_CLOSED, SKIP_DELIVERY_NOT_OFFERED, SKIP_INVALID_SCHEMA,
-    SKIP_NOT_ADVERTISED, SKIP_PROTOCOL_TOO_OLD, SKIP_TRANSPORT_UNSUPPORTED, SKIP_UNKNOWN_ARGUMENT,
-    SKIP_UNKNOWN_EVENT,
+    check_arguments, gate_reason, message_kind, prepare_subscription, transport_identity,
+    EventCatalog, SKIP_ARGUMENTS_NOT_OBJECT, SKIP_BUILTIN_CLOSED, SKIP_DELIVERY_NOT_OFFERED,
+    SKIP_INVALID_SCHEMA, SKIP_NOT_ADVERTISED, SKIP_PROTOCOL_TOO_OLD, SKIP_TRANSPORT_UNSUPPORTED,
+    SKIP_UNKNOWN_ARGUMENT, SKIP_UNKNOWN_EVENT,
 };
 use crate::mcp::transport::TransportKind;
 use peri_acp_types::mcp::McpNotificationMessageKind;
-use peri_acp_types::plugin::{McpEventDelivery, McpEventSubscriptionConfig};
+use peri_acp_types::plugin::{McpEventDelivery, McpEventSubscriptionConfig, McpServerConfig};
 use peri_acp_types::session::MessageKind;
 use rmcp::model::ProtocolVersion;
 
@@ -205,6 +205,57 @@ fn undeclared_additional_properties_are_tolerated() {
         Ok(()),
         "缺失 inputSchema 时不施加约束"
     );
+}
+
+fn server_config(
+    command: Option<&str>,
+    args: Option<Vec<&str>>,
+    url: Option<&str>,
+) -> McpServerConfig {
+    McpServerConfig {
+        events: None,
+        command: command.map(str::to_string),
+        args: args.map(|args| args.into_iter().map(str::to_string).collect()),
+        env: None,
+        url: url.map(str::to_string),
+        headers: None,
+        oauth: None,
+        disabled: None,
+        dynamic: false,
+        subscriptions: None,
+        system_mcp: None,
+        system_mcp_tools: None,
+        system_mcp_timeout: None,
+        workspace_path: None,
+        source: None,
+    }
+}
+
+/// 状态文件身份必须按**实际选中的传输**生成（`TransportConfig` 优先 stdio），
+/// 且 argv 编码无歧义。
+#[test]
+fn transport_fingerprint_follows_the_selected_transport() {
+    let http = server_config(None, None, Some("https://events.test/mcp"));
+    assert_eq!(transport_identity(&http), "http:https://events.test/mcp");
+
+    // 同时给 command 与 url：实际选 stdio，指纹不得用 URL。
+    let both = server_config(Some("events-server"), None, Some("https://events.test/mcp"));
+    let stdio = server_config(Some("events-server"), None, None);
+    assert_eq!(transport_identity(&both), transport_identity(&stdio));
+    assert_ne!(transport_identity(&both), transport_identity(&http));
+    assert_eq!(transport_identity(&stdio), "stdio:[\"events-server\",[]]");
+
+    // `["a,b"]` 与 `["a","b"]` 不得撞成同一指纹。
+    let joined = server_config(Some("events-server"), Some(vec!["a,b"]), None);
+    let split = server_config(Some("events-server"), Some(vec!["a", "b"]), None);
+    assert_ne!(transport_identity(&joined), transport_identity(&split));
+
+    // None 与空参等价。
+    let empty = server_config(Some("events-server"), Some(Vec::new()), None);
+    assert_eq!(transport_identity(&empty), transport_identity(&stdio));
+
+    let builtin = server_config(None, None, None);
+    assert_eq!(transport_identity(&builtin), "builtin");
 }
 
 #[test]

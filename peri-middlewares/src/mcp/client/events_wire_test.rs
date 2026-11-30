@@ -344,7 +344,8 @@ impl Fixture {
     }
 
     fn state(&self, event: &str, arguments: Option<&Value>) -> Option<EventCursorState> {
-        let key = EventStateKey::new(SERVER, "stdio:inbox-mcp,", event, arguments);
+        // 与 `transport_identity` 一致：stdio 的 command + argv 以 JSON 编码。
+        let key = EventStateKey::new(SERVER, "stdio:[\"inbox-mcp\",[]]", event, arguments);
         self.pool.events_state.load(&key)
     }
 
@@ -871,6 +872,90 @@ async fn null_poll_cursor_is_never_persisted_or_replayed() {
             .state("email.received", None)
             .is_some_and(|state| state.cursor.is_none()),
         "cursor:null 不得落盘"
+    );
+
+    fixture.close().await;
+}
+
+// ─── T9：cursor 未变时仍持久化去重环 ─────────────────────────────────────────
+
+#[tokio::test]
+async fn stream_persists_dedup_even_when_the_cursor_is_unchanged() {
+    let script = Script {
+        extensions: Some(events_extensions()),
+        descriptors: vec![descriptor("incident.created")],
+        stream_frames: vec![
+            json!({"jsonrpc": "2.0", "method": "notifications/events/active",
+                   "params": {"cursor": "s1", "truncated": false, "heartbeatMs": 15_000}}),
+            // 事件 cursor 与 `active` 相同：去重环变化但 cursor 不变。
+            json!({"jsonrpc": "2.0", "method": "notifications/events/event",
+                   "params": occurrence("evt_same_cursor", "incident.created", Some("s1"))}),
+        ],
+        ..Script::default()
+    };
+    let fixture = Fixture::connect(script).await;
+    fixture
+        .setup(
+            &events_config(vec![subscription(
+                "incident.created",
+                McpEventDelivery::Stream,
+            )]),
+            TransportKind::Stdio,
+        )
+        .await;
+
+    wait_for(
+        || {
+            fixture
+                .state("incident.created", None)
+                .is_some_and(|state| {
+                    state.cursor.as_deref() == Some("s1")
+                        && state.recent.contains("evt_same_cursor")
+                })
+        },
+        Duration::from_secs(3),
+        "cursor 未变时事件去重环仍须落盘（重启后不得重放）",
+    )
+    .await;
+    assert_eq!(fixture.drain_classified().stream.len(), 1);
+
+    fixture.close().await;
+}
+
+// ─── T10：停止后晚到的 setup 不得复活事件任务 ───────────────────────────────
+
+#[tokio::test]
+async fn stopped_server_does_not_register_late_event_tasks() {
+    let script = Script {
+        extensions: Some(events_extensions()),
+        descriptors: vec![descriptor("email.received")],
+        ..Script::default()
+    };
+    let fixture = Fixture::connect(script).await;
+    // 模拟 `remove_server` / `close_server_connection` 已置 stopped 的状态；
+    // `setup_events` 的发现阶段仍在 await，准入步骤必须重查并放弃登记。
+    fixture
+        .pool
+        .server_slot(SERVER)
+        .stopped
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    fixture
+        .setup(
+            &events_config(vec![subscription("email.received", McpEventDelivery::Poll)]),
+            TransportKind::Stdio,
+        )
+        .await;
+    peri_time::sleep(Duration::from_millis(200)).await;
+
+    assert!(
+        fixture.pool.event_catalogs.read().get(SERVER).is_none(),
+        "已停止的 server 不得恢复事件目录"
+    );
+    assert!(
+        fixture.log.lock().methods("events/poll").is_empty(),
+        "已停止的 server 不得启动 poll 任务: {:?}",
+        fixture.log.lock().requests
     );
 
     fixture.close().await;

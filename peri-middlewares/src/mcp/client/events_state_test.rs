@@ -135,6 +135,63 @@ fn restored_ring_evicts_oldest_first() {
     assert_eq!(ring.ids().next(), Some("evt_4"), "保留最后 CAPACITY 条");
 }
 
+#[test]
+fn cleared_cursor_is_not_resurrected_by_an_oversized_dedup_snapshot() {
+    let store = McpEventStateStore::isolated_for_test();
+    let key = key("tick", None);
+    store.save(&key, &state(Some("c1"), &["evt_old"]));
+    assert_eq!(
+        store.load(&key).and_then(|state| state.cursor),
+        Some("c1".to_string())
+    );
+
+    // 下一页：`cursor: null` + server 给出的超长 eventId，快照超过 64 KiB。
+    let mut cleared = state(None, &[]);
+    let oversized = "x".repeat(65_536);
+    assert!(cleared.recent.insert(&oversized));
+    store.save(&key, &cleared);
+
+    let loaded = store.load(&key);
+    assert!(
+        loaded
+            .as_ref()
+            .and_then(|state| state.cursor.as_deref())
+            .is_none(),
+        "清空 cursor 的语义优先：不得恢复旧位置: {loaded:?}"
+    );
+}
+
+#[test]
+fn oversized_cleared_snapshot_trims_oldest_ids_into_the_budget() {
+    let store = McpEventStateStore::isolated_for_test();
+    let key = key("email.received", None);
+    store.save(&key, &state(Some("c1"), &["evt_old"]));
+
+    let mut cleared = state(None, &[]);
+    for index in 0..MAX_RECENT_EVENT_IDS {
+        // 256 × 512 B ≈ 131 KiB：必须裁剪到 64 KiB 预算内。
+        assert!(cleared
+            .recent
+            .insert(&format!("evt_{index}_{}", "y".repeat(512))));
+    }
+    store.save(&key, &cleared);
+
+    let loaded = store.load(&key).expect("裁剪后的快照必须可读");
+    assert_eq!(loaded.cursor, None, "不得恢复旧 cursor");
+    assert!(
+        !loaded.recent.is_empty(),
+        "预算内仍应保留最近去重 id（不是整份丢弃）"
+    );
+    assert!(
+        loaded.recent.contains(&format!(
+            "evt_{}_{}",
+            MAX_RECENT_EVENT_IDS - 1,
+            "y".repeat(512)
+        )),
+        "必须保留最新的 eventId"
+    );
+}
+
 /// 隔离根：状态文件不得落在真实 `~/.peri`。
 fn store_root(store: &McpEventStateStore) -> std::path::PathBuf {
     store

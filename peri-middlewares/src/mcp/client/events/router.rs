@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -22,7 +23,7 @@ use tokio::sync::mpsc;
 use super::protocol::{is_events_notification, parse_stream_frame, StreamFrame};
 
 /// 单条流的通知缓冲上限（正常一条流每秒至多数条）。
-const STREAM_CHANNEL_CAPACITY: usize = 64;
+pub(crate) const STREAM_CHANNEL_CAPACITY: usize = 64;
 /// 每个 server 在注册前最多缓存的通知条数。
 const MAX_PENDING_FRAMES: usize = 32;
 
@@ -32,10 +33,33 @@ struct PendingFrame {
     frame: StreamFrame,
 }
 
+/// 一条已注册流的发送端与「有通知被丢弃」标记。
+#[derive(Clone)]
+struct StreamSlot {
+    sender: mpsc::Sender<StreamFrame>,
+    overflowed: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct RouterState {
-    streams: HashMap<String, HashMap<RequestId, mpsc::Sender<StreamFrame>>>,
+    streams: HashMap<String, HashMap<RequestId, StreamSlot>>,
     pending: HashMap<String, VecDeque<PendingFrame>>,
+}
+
+/// 一条流的路由句柄：接收端 + 缓冲溢出标记。
+///
+/// 缓冲满时通知会被丢弃，而后续 accepted 帧仍会推进 cursor；流任务必须通过
+/// [`Self::take_overflow`] 观察并报告缺口，不能只留 debug 日志。
+pub(crate) struct StreamRoute {
+    pub(crate) frames: mpsc::Receiver<StreamFrame>,
+    overflowed: Arc<AtomicBool>,
+}
+
+impl StreamRoute {
+    /// 自上次检查以来是否有通知因缓冲满被丢弃（读取即清零）。
+    pub(crate) fn take_overflow(&self) -> bool {
+        self.overflowed.swap(false, Ordering::AcqRel)
+    }
 }
 
 /// 进程内 events 通知路由（部署级，一个 pool 一份）。
@@ -50,20 +74,23 @@ impl EventNotificationRouter {
     }
 
     /// 为一条新建的 `events/stream` 请求注册接收端，并收养注册前已到达的帧。
-    pub(crate) fn register(&self, server: &str, id: &RequestId) -> mpsc::Receiver<StreamFrame> {
-        let (sender, receiver) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+    pub(crate) fn register(&self, server: &str, id: &RequestId) -> StreamRoute {
+        let (sender, frames) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let overflowed = Arc::new(AtomicBool::new(false));
         let mut state = self.state.lock();
-        state
-            .streams
-            .entry(server.to_string())
-            .or_default()
-            .insert(id.clone(), sender.clone());
+        state.streams.entry(server.to_string()).or_default().insert(
+            id.clone(),
+            StreamSlot {
+                sender,
+                overflowed: Arc::clone(&overflowed),
+            },
+        );
         let adopted = take_matching(&mut state, server, id);
         if adopted > 0 {
             tracing::debug!(server, adopted, "MCP events 流已收养注册前到达的通知");
         }
         drop(state);
-        receiver
+        StreamRoute { frames, overflowed }
     }
 
     /// 注销并丢弃该流的待投递帧（流结束 / 取消后调用）。
@@ -96,14 +123,27 @@ impl EventNotificationRouter {
             return false;
         };
         let mut state = self.state.lock();
-        if let Some(sender) = subscription_id.and_then(|id| {
+        if let Some(slot) = subscription_id.and_then(|id| {
             state
                 .streams
                 .get(server)
                 .and_then(|streams| streams.get(id))
         }) {
-            if sender.try_send(frame).is_err() {
-                tracing::debug!(server, method, "MCP events 流缓冲已满或被关闭，丢弃该通知");
+            match slot.sender.try_send(frame) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // 通知已丢：标记溢出，让流任务经既有诊断路径报告 gap
+                    // （后续 accepted 帧仍会推进 cursor，重连不会重放）。
+                    slot.overflowed.store(true, Ordering::Release);
+                    tracing::warn!(
+                        server,
+                        method,
+                        "MCP events 流缓冲已满，丢弃该通知并标记缺口"
+                    );
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    tracing::debug!(server, method, "MCP events 流接收端已关闭，丢弃该通知");
+                }
             }
             return true;
         }
@@ -178,7 +218,7 @@ fn push_pending(state: &mut RouterState, server: &str, pending: PendingFrame) {
 
 /// 收养与 `id` 匹配的待处理帧（其余保留给各自的流）。
 fn take_matching(state: &mut RouterState, server: &str, id: &RequestId) -> usize {
-    let Some(sender) = state
+    let Some(slot) = state
         .streams
         .get(server)
         .and_then(|streams| streams.get(id))
@@ -193,8 +233,10 @@ fn take_matching(state: &mut RouterState, server: &str, id: &RequestId) -> usize
     let mut retained = VecDeque::with_capacity(queue.len());
     while let Some(pending) = queue.pop_front() {
         if pending.subscription_id.as_ref() == Some(id) {
-            if sender.try_send(pending.frame).is_ok() {
+            if slot.sender.try_send(pending.frame).is_ok() {
                 adopted += 1;
+            } else {
+                slot.overflowed.store(true, Ordering::Release);
             }
         } else {
             retained.push_back(pending);

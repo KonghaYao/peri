@@ -10,8 +10,9 @@ use std::sync::Arc;
 use serde_json::json;
 
 use super::events::delivery::{
-    occurrence_reminder, skipped_reminder, terminated_reminder, truncated_reminder, DeliveryLabel,
-    MAX_EVENTS_PER_BATCH, MAX_EVENT_PAYLOAD_BYTES, UNTRUSTED_HEADER,
+    occurrence_reminder, skipped_reminder, stream_overflow_reminder, terminated_reminder,
+    truncated_reminder, DeliveryLabel, MAX_EVENTS_PER_BATCH, MAX_EVENT_PAYLOAD_BYTES,
+    UNTRUSTED_HEADER,
 };
 use super::events::protocol::Occurrence;
 use super::events::state::EventCursorState;
@@ -40,7 +41,8 @@ fn drain(inbox: &SessionInbox) -> Vec<peri_acp_types::session::QueuedMessage> {
 
 #[test]
 fn occurrence_reminder_keeps_the_external_event_contract() {
-    let reminder = occurrence_reminder("inbox", &occurrence("evt_001"), DeliveryLabel::Poll);
+    let reminder = occurrence_reminder("inbox", &occurrence("evt_001"), DeliveryLabel::Poll)
+        .expect("正常事件必须能构造提醒");
     let reminder = reminder.as_reminder();
 
     assert_eq!(reminder.version, SYSTEM_REMINDER_VERSION);
@@ -89,7 +91,8 @@ fn oversized_payload_is_truncated_on_a_utf8_boundary() {
     let mut entry = occurrence("evt_big");
     // 多字节字符跨过边界：截断必须回退到 char boundary。
     entry.data = json!({"blob": "事".repeat(MAX_EVENT_PAYLOAD_BYTES)});
-    let reminder = occurrence_reminder("inbox", &entry, DeliveryLabel::Stream);
+    let reminder = occurrence_reminder("inbox", &entry, DeliveryLabel::Stream)
+        .expect("超长 payload 只截断，不得构造失败");
     let body = &reminder.as_reminder().body;
     assert!(body.contains("…（已截断）"), "超长 payload 必须带截断标记");
     assert!(
@@ -97,6 +100,28 @@ fn oversized_payload_is_truncated_on_a_utf8_boundary() {
         "正文不得随 payload 无界增长: {} bytes",
         body.len()
     );
+}
+
+#[test]
+fn oversized_cursor_is_omitted_from_metadata_without_panicking() {
+    let mut entry = occurrence("evt_big_cursor");
+    // server 可以给出远超 metadata 预算的不透明 cursor；提醒构造不得 panic。
+    entry.cursor = Some("c".repeat(128 * 1024));
+    let reminder = occurrence_reminder("inbox", &entry, DeliveryLabel::Stream)
+        .expect("超长 cursor 不得让提醒构造失败");
+    let metadata = &reminder.as_reminder().metadata;
+    assert!(
+        metadata.get("cursor").is_none(),
+        "超长 cursor 必须从 metadata 省略: {:?}",
+        metadata
+    );
+    assert_eq!(metadata["event_id"], "evt_big_cursor");
+    assert_eq!(metadata["delivery"], "stream");
+
+    // 限内 cursor 仍保留（元数据是诊断信息，续传由订阅状态负责）。
+    let normal = occurrence_reminder("inbox", &occurrence("evt_001"), DeliveryLabel::Poll)
+        .expect("正常 cursor 必须保留");
+    assert_eq!(normal.as_reminder().metadata["cursor"], "c1");
 }
 
 #[test]
@@ -129,6 +154,14 @@ fn gap_and_skip_diagnostics_carry_fixed_reasons_only() {
     assert_eq!(terminated.kind, "mcp_events_terminated");
     assert!(terminated.body.contains("-32024"));
     assert_eq!(terminated.metadata["code"], -32024);
+
+    let overflow_draft = stream_overflow_reminder("inbox", "incident.created");
+    let overflow = overflow_draft.as_reminder();
+    assert_eq!(overflow.category, ReminderCategory::Diagnostic);
+    assert_eq!(overflow.kind, "mcp_events_gap");
+    assert_eq!(overflow.severity, ReminderSeverity::Warning);
+    assert!(overflow.body.contains("stream_buffer_overflow"));
+    assert_eq!(overflow.metadata["reason"], "stream_buffer_overflow");
 }
 
 #[tokio::test]

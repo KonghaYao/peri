@@ -18,8 +18,11 @@ use rmcp::model::{ClientRequest, CustomRequest};
 use rmcp::service::{Peer, PeerRequestOptions, RoleClient};
 use serde_json::{json, Map, Value};
 
-use super::delivery::{terminated_reminder, truncated_reminder, DeliveryLabel};
+use super::delivery::{
+    stream_overflow_reminder, terminated_reminder, truncated_reminder, DeliveryLabel,
+};
 use super::protocol::{StreamFrame, EVENTS_STREAM_METHOD};
+use super::router::StreamRoute;
 use super::state::{EventCursorState, EventStateKey};
 use super::{current_peer, jitter_ms, retry_delay, MAX_RETRIES};
 use crate::mcp::client::McpClientPool;
@@ -28,6 +31,9 @@ use crate::mcp::client::McpClientPool;
 pub(crate) const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(30);
 /// 客户端建议的心跳间隔（server 可以收缩 / 放宽，授予值优先）。
 pub(crate) const SUGGESTED_HEARTBEAT_MS: u64 = 15_000;
+/// 授予心跳的上限：只用于避免 `Instant + 3 × 心跳` 溢出；真实 server 不会授予
+/// 超过一天的心跳。上界先于死流阈值计算执行（见 `docs/reference/mcp-ecosystem.md` §5.6）。
+const MAX_GRANTED_HEARTBEAT: Duration = Duration::from_secs(86_400);
 /// 死流判定：3 × 授予心跳。
 const DEAD_STREAM_HEARTBEATS: u32 = 3;
 
@@ -57,9 +63,14 @@ pub(crate) fn stream_params(loop_config: &StreamLoop, cursor: Option<&str>) -> V
     Value::Object(params)
 }
 
-/// 死流阈值：授予心跳 × 3。
+/// 死流阈值：授予心跳 × 3（饱和乘法，避免病态授予值溢出）。
 pub(crate) fn dead_stream_timeout(heartbeat: Duration) -> Duration {
-    heartbeat * DEAD_STREAM_HEARTBEATS
+    heartbeat.saturating_mul(DEAD_STREAM_HEARTBEATS)
+}
+
+/// `active` 授予的心跳 → 活性间隔：下限 1s，上限只防止时间运算溢出。
+pub(crate) fn granted_heartbeat(granted_ms: u64) -> Duration {
+    Duration::from_millis(granted_ms.max(1_000)).min(MAX_GRANTED_HEARTBEAT)
 }
 
 /// 一次 `events/stream` 会话的结束方式。
@@ -112,13 +123,18 @@ pub(crate) async fn run(
             }
         };
         let subscription_id = handle.id.clone();
-        let mut frames = pool
+        let mut route = pool
             .events_router
             .register(&loop_config.server, &subscription_id);
         let (outcome, frames_received) =
-            session(&pool, &loop_config, &mut state, &mut frames, &mut handle).await;
+            session(&pool, &loop_config, &mut state, &mut route, &mut handle).await;
         pool.events_router
             .unregister(&loop_config.server, &subscription_id);
+        // 会话结束后再查一次：最后一次溢出可能没有后续帧可消费。
+        // 生命周期停止不需要再发缺口诊断（订阅已被主动收口）。
+        if outcome != SessionOutcome::Stopped {
+            report_stream_overflow(&pool, &loop_config, &route).await;
+        }
         // 规范：连续重试指「无任何消息」的连续次数。本次会话收到过任意帧 ⇒ 重置计数，
         // 长期订阅不会因为跨天的偶发断流累积到上限。
         if frames_received {
@@ -177,7 +193,7 @@ async fn session(
     pool: &Arc<McpClientPool>,
     loop_config: &StreamLoop,
     state: &mut EventCursorState,
-    frames: &mut tokio::sync::mpsc::Receiver<StreamFrame>,
+    route: &mut StreamRoute,
     handle: &mut rmcp::service::RequestHandle<RoleClient>,
 ) -> (SessionOutcome, bool) {
     let mut heartbeat = DEFAULT_HEARTBEAT;
@@ -186,7 +202,7 @@ async fn session(
     loop {
         let deadline = last_message + dead_stream_timeout(heartbeat);
         tokio::select! {
-            frame = frames.recv() => {
+            frame = route.frames.recv() => {
                 let Some(frame) = frame else {
                     tracing::debug!(
                         server = %loop_config.server,
@@ -197,6 +213,7 @@ async fn session(
                 };
                 received = true;
                 last_message = peri_time::Instant::now();
+                report_stream_overflow(pool, loop_config, route).await;
                 if let Some(outcome) =
                     apply_frame(pool, loop_config, state, &mut heartbeat, frame).await
                 {
@@ -207,7 +224,7 @@ async fn session(
                 return match result {
                     Ok(Ok(_)) => {
                         let (outcome, drained) =
-                            drain_before_graceful_end(pool, loop_config, state, &mut heartbeat, frames)
+                            drain_before_graceful_end(pool, loop_config, state, &mut heartbeat, route)
                                 .await;
                         (outcome, received || drained)
                     }
@@ -251,9 +268,9 @@ async fn apply_frame(
             heartbeat_ms,
         } => {
             if let Some(granted) = heartbeat_ms {
-                *heartbeat = Duration::from_millis(granted.clamp(1_000, 300_000));
+                *heartbeat = granted_heartbeat(granted);
             }
-            update_cursor(pool, loop_config, state, cursor);
+            update_cursor(pool, loop_config, state, cursor, false);
             if truncated {
                 let reminder = truncated_reminder(
                     &loop_config.server,
@@ -287,10 +304,10 @@ async fn apply_frame(
                 vec![occurrence],
             )
             .await;
-            update_cursor(pool, loop_config, state, cursor);
+            update_cursor(pool, loop_config, state, cursor, true);
         }
         StreamFrame::Heartbeat { cursor } => {
-            update_cursor(pool, loop_config, state, cursor);
+            update_cursor(pool, loop_config, state, cursor, false);
         }
         StreamFrame::Error { code, .. } => {
             tracing::debug!(
@@ -343,7 +360,7 @@ async fn drain_before_graceful_end(
     loop_config: &StreamLoop,
     state: &mut EventCursorState,
     heartbeat: &mut Duration,
-    frames: &mut tokio::sync::mpsc::Receiver<StreamFrame>,
+    route: &mut StreamRoute,
 ) -> (SessionOutcome, bool) {
     const QUIET: Duration = Duration::from_millis(10);
     const MAX_WAIT: Duration = Duration::from_millis(100);
@@ -351,9 +368,10 @@ async fn drain_before_graceful_end(
     let mut quiet_since: Option<peri_time::Instant> = None;
     let mut received = false;
     loop {
-        while let Ok(frame) = frames.try_recv() {
+        while let Ok(frame) = route.frames.try_recv() {
             received = true;
             quiet_since = None;
+            report_stream_overflow(pool, loop_config, route).await;
             if let Some(outcome) = apply_frame(pool, loop_config, state, heartbeat, frame).await {
                 return (outcome, received);
             }
@@ -374,17 +392,43 @@ async fn drain_before_graceful_end(
 }
 
 /// 更新并持久化 cursor（`null` 清空：不支持 replay 的类型不得保留旧位置）。
+///
+/// `persist_when_unchanged` 用于事件投递：`state.recent` 的去重环可能已变化，
+/// 即使 cursor 未变也必须落盘，避免重启后重放已投递事件。心跳 / `active`
+/// 保持「cursor 未变则不写」的优化。
 fn update_cursor(
     pool: &McpClientPool,
     loop_config: &StreamLoop,
     state: &mut EventCursorState,
     cursor: Option<String>,
+    persist_when_unchanged: bool,
 ) {
-    if state.cursor == cursor {
+    if state.cursor == cursor && !persist_when_unchanged {
         return;
     }
     state.cursor = cursor;
     pool.events_state.save(&loop_config.state_key, state);
+}
+
+/// 缓冲溢出 ⇒ 缺口诊断（走与 `truncated` 相同的 inbox 诊断路径）。
+///
+/// 一次溢出只报一条：`take_overflow` 读取即清零；后续再次溢出会重新报告。
+pub(crate) async fn report_stream_overflow(
+    pool: &Arc<McpClientPool>,
+    loop_config: &StreamLoop,
+    route: &StreamRoute,
+) {
+    if !route.take_overflow() {
+        return;
+    }
+    tracing::warn!(
+        server = %loop_config.server,
+        event = %loop_config.event,
+        "MCP events 推送缓冲溢出，部分通知已丢弃（cursor 可能越过它们）"
+    );
+    let reminder = stream_overflow_reminder(&loop_config.server, &loop_config.event);
+    pool.broadcast_event_reminder(&loop_config.server, "gap", MessageKind::Info, reminder)
+        .await;
 }
 
 /// 退避一次；重试耗尽返回 `false`（调用方退出循环）。

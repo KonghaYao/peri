@@ -25,11 +25,14 @@ pub(crate) mod state;
 pub(crate) mod stream;
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use peri_acp_types::mcp::McpNotificationMessageKind;
-use peri_acp_types::plugin::{McpEventDelivery, McpEventSubscriptionConfig, McpEventsConfig};
+use peri_acp_types::plugin::{
+    McpEventDelivery, McpEventSubscriptionConfig, McpEventsConfig, McpServerConfig,
+};
 use peri_acp_types::session::MessageKind;
 use rmcp::model::{ClientRequest, CustomRequest, ProtocolVersion, ServerResult};
 use rmcp::service::{Peer, PeerRequestOptions, RoleClient};
@@ -224,17 +227,13 @@ pub(crate) async fn setup_events(
             return;
         }
     };
-    pool.event_catalogs
-        .write()
-        .insert(server.to_string(), catalog.clone());
     let fingerprint = transport_fingerprint(pool, server);
+    // 先把可装配的订阅整理成纯数据：静态核对失败只发诊断，不影响其他订阅。
+    let mut prepared = Vec::new();
     for subscription in &config.subscriptions {
-        match prepare_subscription(&catalog, subscription) {
-            Ok(()) => {}
-            Err(reason) => {
-                skip(pool, server, Some(&subscription.name), reason).await;
-                continue;
-            }
+        if let Err(reason) = prepare_subscription(&catalog, subscription) {
+            skip(pool, server, Some(&subscription.name), reason).await;
+            continue;
         }
         let state_key = EventStateKey::new(
             server,
@@ -244,67 +243,95 @@ pub(crate) async fn setup_events(
         );
         let arguments = subscription.arguments.clone().unwrap_or_else(|| json!({}));
         let kind = message_kind(subscription.kind);
-        let key = McpTaskKey::EventSubscription {
-            server: server.to_string(),
-            name: subscription.name.clone(),
+        let delivery = match subscription.delivery {
+            McpEventDelivery::Poll => PreparedDelivery::Poll(poll::PollLoop {
+                server: server.to_string(),
+                event: subscription.name.clone(),
+                arguments,
+                max_events: subscription.max_events.unwrap_or(poll::DEFAULT_MAX_EVENTS),
+                min_poll_interval_ms: subscription
+                    .min_poll_interval_ms
+                    .unwrap_or(poll::DEFAULT_POLL_FLOOR_MS),
+                max_age_ms: Some(subscription.max_age_ms.unwrap_or(poll::DEFAULT_MAX_AGE_MS)),
+                kind,
+                state_key,
+            }),
+            McpEventDelivery::Stream => PreparedDelivery::Stream(stream::StreamLoop {
+                server: server.to_string(),
+                event: subscription.name.clone(),
+                arguments,
+                max_age_ms: Some(subscription.max_age_ms.unwrap_or(poll::DEFAULT_MAX_AGE_MS)),
+                kind,
+                state_key,
+            }),
         };
-        let spawner: McpTaskSpawner = pool.task_spawner.clone();
-        // 每条任务持各自的 peer 克隆：重连换代后由 `current_peer` 重新取。
-        let task_peer = peer.clone();
-        match subscription.delivery {
-            McpEventDelivery::Poll => {
-                let loop_config = poll::PollLoop {
-                    server: server.to_string(),
-                    event: subscription.name.clone(),
-                    arguments,
-                    max_events: subscription.max_events.unwrap_or(poll::DEFAULT_MAX_EVENTS),
-                    min_poll_interval_ms: subscription
-                        .min_poll_interval_ms
-                        .unwrap_or(poll::DEFAULT_POLL_FLOOR_MS),
-                    max_age_ms: Some(subscription.max_age_ms.unwrap_or(poll::DEFAULT_MAX_AGE_MS)),
-                    kind,
-                    state_key,
-                };
-                let pool = Arc::clone(pool);
-                if spawner
-                    .spawn(
-                        key,
-                        async move { poll::run(pool, loop_config, task_peer).await },
-                    )
-                    .is_err()
-                {
-                    tracing::debug!(
-                        server,
-                        event = %subscription.name,
-                        "MCP events poll 任务未登记（同 key 已在运行或 owner 已关闭）"
-                    );
-                }
-            }
-            McpEventDelivery::Stream => {
-                let loop_config = stream::StreamLoop {
-                    server: server.to_string(),
-                    event: subscription.name.clone(),
-                    arguments,
-                    max_age_ms: Some(subscription.max_age_ms.unwrap_or(poll::DEFAULT_MAX_AGE_MS)),
-                    kind,
-                    state_key,
-                };
-                let pool = Arc::clone(pool);
-                if spawner
-                    .spawn(key, async move {
-                        stream::run(pool, loop_config, task_peer).await
-                    })
-                    .is_err()
-                {
-                    tracing::debug!(
-                        server,
-                        event = %subscription.name,
-                        "MCP events stream 任务未登记（同 key 已在运行或 owner 已关闭）"
-                    );
-                }
-            }
-        }
+        prepared.push(PreparedSubscription {
+            key: McpTaskKey::EventSubscription {
+                server: server.to_string(),
+                name: subscription.name.clone(),
+            },
+            event: subscription.name.clone(),
+            delivery,
+        });
     }
+    // 目录写入与任务启动必须与 stopped 检查处于**同一准入步骤**：
+    // `remove_server` / `close_server_connection` 在 `lifecycle_registration`
+    // 下置 stopped 并在之后调用 `stop_events`。这里持同一把锁写目录、起任务：
+    // 若停止先完成则看到 stopped 直接放弃；若注册先完成则随后的 `stop_events`
+    // 收口本代任务，晚到的注册不会「复活」已移除的 server。
+    let admitted = {
+        let _admission = pool.lifecycle_registration.lock();
+        if !pool.is_open() || pool.server_slot(server).stopped.load(Ordering::Acquire) {
+            false
+        } else {
+            pool.event_catalogs
+                .write()
+                .insert(server.to_string(), catalog);
+            for prepared in prepared {
+                let PreparedSubscription {
+                    key,
+                    event,
+                    delivery,
+                } = prepared;
+                let spawner: McpTaskSpawner = pool.task_spawner.clone();
+                let task_pool = Arc::clone(pool);
+                // 每条任务持各自的 peer 克隆：重连换代后由 `current_peer` 重新取。
+                let task_peer = peer.clone();
+                let spawned = match delivery {
+                    PreparedDelivery::Poll(loop_config) => spawner.spawn(key, async move {
+                        poll::run(task_pool, loop_config, task_peer).await
+                    }),
+                    PreparedDelivery::Stream(loop_config) => spawner.spawn(key, async move {
+                        stream::run(task_pool, loop_config, task_peer).await
+                    }),
+                };
+                if spawned.is_err() {
+                    tracing::debug!(
+                        server,
+                        event = %event,
+                        "MCP events 任务未登记（同 key 已在运行或 owner 已关闭）"
+                    );
+                }
+            }
+            true
+        }
+    };
+    if !admitted {
+        tracing::debug!(server, "server 已被移除或禁用，跳过 MCP events 订阅登记");
+    }
+}
+
+/// 已通过静态核对的订阅（准入步骤前只做纯数据准备）。
+struct PreparedSubscription {
+    key: McpTaskKey,
+    event: String,
+    delivery: PreparedDelivery,
+}
+
+/// 两条互斥投递循环的装配参数。
+enum PreparedDelivery {
+    Poll(poll::PollLoop),
+    Stream(stream::StreamLoop),
 }
 
 pub(super) fn message_kind(declared: Option<McpNotificationMessageKind>) -> MessageKind {
@@ -313,19 +340,32 @@ pub(super) fn message_kind(declared: Option<McpNotificationMessageKind>) -> Mess
         .unwrap_or(MessageKind::Defer)
 }
 
-/// 传输指纹：换 transport ⇒ 换状态文件（旧 cursor 不复用）。
+/// 传输指纹：按**实际选中的传输**生成（`TransportConfig` 优先 stdio），
+/// 换 transport ⇒ 换状态文件（旧 cursor 不复用）。
 fn transport_fingerprint(pool: &McpClientPool, server: &str) -> String {
     let configs = pool.configs.read();
-    let Some(config) = configs.get(server) else {
-        return "unknown".to_string();
-    };
-    match (&config.command, &config.url) {
-        (_, Some(url)) => format!("http:{url}"),
-        (Some(command), None) => {
-            let args = config.args.clone().unwrap_or_default().join(",");
-            format!("stdio:{command},{args}")
-        }
-        (None, None) => "builtin".to_string(),
+    match configs.get(server) {
+        Some(config) => transport_identity(config),
+        None => "unknown".to_string(),
+    }
+}
+
+/// 传输身份（纯函数，便于单测）。
+///
+/// command + argv 用 JSON 序列化编码：`["a,b"]` 与 `["a","b"]` 不再撞成同一指纹；
+/// `args: None` 与 `Some(vec![])` 都序列化为 `[]`（等价）。只有没有 command 的
+/// 才是真正的 HTTP（`TransportConfig` 同序选择）。
+pub(super) fn transport_identity(config: &McpServerConfig) -> String {
+    if let Some(command) = &config.command {
+        let args = config.args.clone().unwrap_or_default();
+        return format!(
+            "stdio:{}",
+            serde_json::to_string(&(command, args)).unwrap_or_default()
+        );
+    }
+    match &config.url {
+        Some(url) => format!("http:{url}"),
+        None => "builtin".to_string(),
     }
 }
 
