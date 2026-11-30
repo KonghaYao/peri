@@ -104,19 +104,36 @@ curl -fsSL https://raw.githubusercontent.com/konghayao/peri/main/scripts/install
 If direct GitHub downloads fail, this optional mirror supplies both the download and release API endpoints (中国大陆用户可选)：
 
 ```bash
+# The mirror is third-party; do not forward GitHub credentials to it.
 curl -fsSL https://github-proxy-5ad00a.netlify.app/konghayao/peri/raw/main/scripts/install.sh \
   | GITHUB_PROXY=https://github-proxy-5ad00a.netlify.app \
     GITHUB_API_PROXY=https://github-proxy-5ad00a.netlify.app/api \
+    GITHUB_TOKEN= \
     bash
 ```
-
-For a script-managed install, `peri update --use-proxy` updates through this same mirror. With mise, use mise to manage updates.
 
 **Windows PowerShell**
 
 ```powershell
 irm https://raw.githubusercontent.com/konghayao/peri/main/scripts/install.ps1 | iex
 ```
+
+If direct GitHub downloads fail, the same optional mirror applies on Windows (中国大陆用户可选). The mirror variables are cleared after the install, so a later `peri update` cannot inherit them and forward credentials to the mirror.
+
+```powershell
+# The mirror is third-party; do not forward GitHub credentials to it.
+$env:GITHUB_PROXY = "https://github-proxy-5ad00a.netlify.app"
+$env:GITHUB_API_PROXY = "https://github-proxy-5ad00a.netlify.app/api"
+Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+try {
+  irm https://github-proxy-5ad00a.netlify.app/konghayao/peri/raw/main/scripts/install.ps1 | iex
+} finally {
+  # Keep the session clean so a later `peri update` cannot inherit the mirror.
+  Remove-Item Env:GITHUB_PROXY, Env:GITHUB_API_PROXY -ErrorAction SilentlyContinue
+}
+```
+
+For a script-managed install, `peri update --use-proxy` (cross-platform) updates through this same mirror on macOS, Linux, and Windows. With mise, use mise to manage updates.
 
 Also installable with [mise](https://mise.jdx.dev/) through the `github:KonghaYao/peri` tool;
 set `version_prefix = "agent-v"` to strip the release tag prefix.
