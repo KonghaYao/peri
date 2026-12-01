@@ -15,9 +15,11 @@ pub(crate) use detail::{
     DetailMode, MERMAID_DETAIL, MermaidDetail, close_detail_and_restore, copy_to_clipboard,
     next_action, open_detail, view_lines,
 };
+pub(crate) use full::{
+    FullState, MERMAID_FULL, invalidate as invalidate_full, request as request_full,
+};
 #[cfg(test)]
-pub(crate) use full::{FullState, drain_full_jobs_now, state as full_state};
-pub(crate) use full::{MERMAID_FULL, invalidate as invalidate_full, request as request_full};
+pub(crate) use full::{drain_full_jobs_now, state as full_state};
 
 use ratatui_kit::prelude::Atom as AtomStatic;
 

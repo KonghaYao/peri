@@ -4,7 +4,7 @@
 //! 方向键继续交给 ScrollView，保持与其他详情面板一致。
 
 use crate::app::panel_types::PanelKind;
-use crate::kit::mermaid::{self, DetailMode, MERMAID_DETAIL, MERMAID_FULL};
+use crate::kit::mermaid::{self, DetailMode, FullState, MERMAID_DETAIL, MERMAID_FULL};
 use peri_theme::atoms::THEME_ATOM;
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyCode;
@@ -79,6 +79,16 @@ pub fn MermaidDiagramPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             }
             KeyCode::Char('f') if key.modifiers == KeyModifiers::NONE => {
                 if *mode.read() == DetailMode::Full {
+                    // 宽度已变化的 Full 帧：按当前面板宽度重排，仍停留在全图；
+                    // 否则 `f` 只在全图/概览之间切换。
+                    let full = MERMAID_FULL.state().read().clone();
+                    if let Some(detail) = detail
+                        .as_ref()
+                        .filter(|_| full_frame_is_outdated(&full, content_width))
+                    {
+                        mermaid::request_full(detail, content_width);
+                        return EventResult::Consumed;
+                    }
                     *mode.write() = DetailMode::Overview;
                     return EventResult::Consumed;
                 }
@@ -177,4 +187,38 @@ fn selected_group_id(detail: Option<&mermaid::MermaidDetail>, selected: usize) -
         .and_then(|detail| detail.overview.as_ref())
         .and_then(|overview| overview.groups.get(selected))
         .map(|group| group.id.clone())
+}
+
+/// Full 帧的渲染宽度与当前面板不一致：`f` 应按新宽度重排，而不是切回概览。
+fn full_frame_is_outdated(full: &FullState, width: usize) -> bool {
+    matches!(full, FullState::Ready { width: rendered, .. } if *rendered != width)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use peri_tui_components::mermaid::engine::RenderEngine;
+
+    use super::{FullState, full_frame_is_outdated};
+
+    #[test]
+    fn outdated_full_frames_request_a_rerender() {
+        let ready = FullState::Ready {
+            lines: Arc::new(Vec::new()),
+            width: 80,
+            engine: RenderEngine::Limu,
+        };
+        assert!(full_frame_is_outdated(&ready, 120), "宽度变化后 f 应重排");
+        assert!(!full_frame_is_outdated(&ready, 80), "宽度一致时保持切换");
+        let pending = FullState::Pending {
+            width: 80,
+            engine: RenderEngine::Limu,
+        };
+        assert!(
+            !full_frame_is_outdated(&pending, 120),
+            "生成中/失败/空闲维持原有切换行为"
+        );
+        assert!(!full_frame_is_outdated(&FullState::Idle, 120));
+    }
 }
