@@ -45,6 +45,9 @@ fn activate(detail: &MermaidDetail) {
 }
 
 fn reset() {
+    // 几何缓存跨用例共享；先复位后台状态机，避免上一条用例的终稿命中影响
+    // “本条必须重新排版/启动 worker”的断言。
+    crate::kit::mermaid::reset_for_test();
     select_limu_policy_for_test();
     invalidate_full();
     *MERMAID_DETAIL.state().write() = None;
@@ -55,6 +58,10 @@ fn ready_lines(state: FullState) -> Arc<Vec<String>> {
         FullState::Ready { lines, .. } => lines,
         other => panic!("expected Ready, got {other:?}"),
     }
+}
+
+fn take_job() -> super::FullJob {
+    super::take_pending_for_test().expect("a full job is queued")
 }
 
 #[test]
@@ -143,6 +150,123 @@ fn invalidating_a_pending_request_leaves_the_panel_idle() {
 
 #[test]
 #[serial_test::serial]
+fn cache_hit_invalidates_the_in_flight_job() {
+    reset();
+    let detail = detail("m1", FLOWCHART, DiagramMode::Flowchart);
+    activate(&detail);
+
+    // 80 列先进入几何缓存。
+    request(&detail, 80);
+    super::run_job(take_job());
+    assert!(matches!(full_state(), FullState::Ready { width: 80, .. }));
+
+    // 40 列入队并视为在跑；随后 80 列缓存命中，必须让 40 列任务失效。
+    request(&detail, 40);
+    let stale = take_job();
+    request(&detail, 80);
+    assert!(
+        matches!(full_state(), FullState::Ready { width: 80, .. }),
+        "缓存命中保持同步 Ready"
+    );
+    super::run_job(stale);
+    match full_state() {
+        FullState::Ready { width, .. } => assert_eq!(width, 80, "旧宽度任务不得覆盖缓存命中结果"),
+        other => panic!("expected Ready 80, got {other:?}"),
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn pending_is_published_before_the_worker_takes_the_job() {
+    reset();
+    let detail = detail("m1", FLOWCHART, DiagramMode::Flowchart);
+    activate(&detail);
+
+    request(&detail, 80);
+    // worker 与 request 共用 hub 锁：取到任务时状态必须已经是 Pending。
+    let job = take_job();
+    assert!(
+        matches!(
+            full_state(),
+            FullState::Pending {
+                width: 80,
+                engine: RenderEngine::Limu
+            }
+        ),
+        "worker 取走任务前必须已发布 Pending"
+    );
+    super::run_job(job);
+    assert!(matches!(full_state(), FullState::Ready { width: 80, .. }));
+}
+
+#[test]
+#[serial_test::serial]
+fn worker_start_failure_publishes_failed_and_can_retry() {
+    reset();
+    let detail = detail("m1", FLOWCHART, DiagramMode::Flowchart);
+    activate(&detail);
+
+    super::fail_next_worker_start_for_test();
+    request(&detail, 80);
+    match full_state() {
+        FullState::Failed { reason, width } => {
+            assert_eq!(width, 80);
+            assert!(!reason.contains('\n'), "失败原因必须是单行: {reason}");
+            assert!(reason.chars().count() <= 161, "失败原因过长: {reason}");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(
+        super::take_pending_for_test().is_none(),
+        "启动失败必须清空本次排队"
+    );
+
+    // 标志已复位：下一次请求可重试。
+    request(&detail, 80);
+    assert!(matches!(full_state(), FullState::Pending { .. }));
+    super::run_job(take_job());
+    assert!(matches!(full_state(), FullState::Ready { width: 80, .. }));
+}
+
+#[test]
+#[serial_test::serial]
+fn invalidate_discards_an_in_flight_job() {
+    reset();
+    let detail = detail("m1", FLOWCHART, DiagramMode::Flowchart);
+    activate(&detail);
+
+    request(&detail, 80);
+    let job = take_job();
+    invalidate_full();
+    assert!(matches!(full_state(), FullState::Idle));
+    super::run_job(job);
+    assert!(
+        matches!(full_state(), FullState::Idle),
+        "取消后在跑任务不得发布"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn an_in_flight_job_with_an_older_width_is_discarded() {
+    reset();
+    let detail = detail("m1", FLOWCHART, DiagramMode::Flowchart);
+    activate(&detail);
+
+    request(&detail, 40);
+    let stale = take_job();
+    request(&detail, 120);
+    super::run_job(stale);
+    assert!(
+        matches!(full_state(), FullState::Pending { width: 120, .. }),
+        "旧宽度结果不得发布"
+    );
+    drain_full_jobs_now();
+    assert!(matches!(full_state(), FullState::Ready { width: 120, .. }));
+}
+
+#[test]
+#[serial_test::serial]
 fn a_newer_width_supersedes_the_older_request() {
     reset();
     let detail = detail("m1", FLOWCHART, DiagramMode::Flowchart);
@@ -178,6 +302,39 @@ fn budget_failures_become_a_short_failed_reason() {
         }
         other => panic!("expected Failed, got {other:?}"),
     }
+    assert!(
+        crate::kit::mermaid::store::cached_full(RenderEngine::Limu, &Arc::new(source), 80)
+            .is_none(),
+        "预算失败不得进入几何缓存"
+    );
+}
+
+/// 详情全图同样执行 128 KiB 源码门：失败只给短原因，不发布、不入缓存。
+#[test]
+#[serial_test::serial]
+fn oversized_full_sources_fail_without_caching() {
+    reset();
+    let mut source = String::from("flowchart LR\n");
+    source.push_str(&"A-->B\n".repeat(22_000));
+    assert!(source.len() > 128 * 1024, "样例必须超过源码门");
+    let detail = detail("m1", &source, DiagramMode::Flowchart);
+    activate(&detail);
+
+    request(&detail, 80);
+    drain_full_jobs_now();
+    match full_state() {
+        FullState::Failed { reason, width } => {
+            assert_eq!(width, 80);
+            assert!(!reason.contains('\n'));
+            assert!(reason.chars().count() <= 161, "{reason}");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(
+        crate::kit::mermaid::store::cached_full(RenderEngine::Limu, &Arc::new(source), 80)
+            .is_none(),
+        "超预算源码不得进入几何缓存"
+    );
 }
 
 #[test]
