@@ -876,13 +876,20 @@ Bun 桥把字节写进绑定里的物理工作区。
   不透明游标（网关原样透传，不解析）。未知 query → `400 invalid_query`。
 - 响应是 `TokenPage`：`{data,has_more,next}`；`next` 只在 `has_more` 时给出，
   作为下一次请求的 `page`。条目字段与 create 相同，`environment_id` 由网关填。
-- 只列普通文件；符号链接既不返回也不跟随，其他特殊文件跳过。过滤目录不存在返回
-  空页；过滤目录是符号链接或非目录 → `400 invalid_request`。桥对单次 list 有
-  50,000 条目扫描预算，超出 → `413 request_too_large`，`details.field="page"`、
-  `details.reason="scan_budget_exceeded"`（不带 `maxBytes`，避免与 create 的 4 MiB
-  文件上限混淆；不返回部分页）。list 是 **best-effort 快照**：扫描期间被并发删除
-  或被替换为非目录的目录不贡献条目，页不保证与并发写入线性一致；符号链接按扫描时
-  `lstat` 的观察跳过。
+- 只返回普通文件条目；条目本身是符号链接时不返回、不跟随，其他特殊文件跳过。
+  过滤目录不存在返回空页；过滤目录是符号链接或非目录 → `400 invalid_request`。桥对
+  单次 list 有 50,000 条目扫描预算，超出 → `413 request_too_large`，
+  `details.field="page"`、`details.reason="scan_budget_exceeded"`（不带 `maxBytes`，
+  避免与 create 的 4 MiB 文件上限混淆；不返回部分页）。list 是 **best-effort 快照**：
+  扫描期间被并发删除或被替换为普通文件的目录不贡献条目，页不保证与并发写入线性一致。
+- 已知限制（并发 symlink 替换，未修复）：最终组件是 symlink 时按扫描时的 `lstat`
+  跳过；但扫描期间父目录被替换为指向 workspace 外的 symlink 时，`readdir`/`lstat`
+  会沿路径跟随，list 可返回 workspace 外的文件名与大小。确定性探针在 `beforeRead`
+  钩子中把 `/workspace/target` 换为外部目录的 symlink，返回
+  `/workspace/target/secret-host.txt`（6 字节）；并发探测中指向外部目录 182/200
+  返回 `200`、18/200 返回 500（`EINVAL`），自指环 25/200 返回 500（`ELOOP`）。
+  list 的读路径没有像写入子进程那样的目录句柄级无跟随隔离，属于待决策的已知
+  读取越界风险。
 
 **路径规则**（网关与桥各自实现同一张表）：
 

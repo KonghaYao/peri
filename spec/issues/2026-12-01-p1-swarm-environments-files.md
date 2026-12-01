@@ -1,7 +1,8 @@
 # P1：`environments.files` 固定 501，原始附件无法进入沙箱
 
 **状态**：已修复。PR #655（已 rebase 到 main；两轮独立验证：首轮 F1–F6；第二轮
-F5 残留 + F6 措辞）；完整验证记录见
+F5 残留 + F6 措辞，最终复验 PASS；list 在扫描期间父目录被替换为 symlink 时可返回
+workspace 外条目，属未修复的已知读取越界风险）；完整验证记录见
 [swarm-issue-651-2026-12-01.md](../../docs/verification/swarm-issue-651-2026-12-01.md)。
 **优先级**：P1。
 **类型**：能力缺口 / 契约未映射。
@@ -67,8 +68,16 @@ F5 残留 + F6 措辞）；完整验证记录见
 - 独立验证发现并已修复：F1 写入 TOCTOU（改独立子进程 + `O_NOFOLLOW`/`(dev,ino)`
   复核）、F2 保留目录大小写绕过（ASCII 折叠）、F3 临时名超长（固定短随机名）、
   F4 list 413 语义（`scan_budget_exceeded`）、F5 list 并发删除 500/503 与替换为
-  非目录时逐条 `lstat` 的 `ENOTDIR`（best-effort 快照）、F6 文档同步（第二轮更正
+  普通文件时逐条 `lstat` 的 `ENOTDIR`（best-effort 快照）、F6 文档同步（第二轮更正
   三处过度声明）。逐项证据与残留限制见验证记录 §4。
+- 第二轮最终复验（head `18cce0ff5`）F5/F6 PASS：修复前 dist 负向对照复现
+  `ENOTDIR` 500（自建 harness 32/300、原始 harness 38/600）；修复后
+  replace-with-file 3000 次、rename-away 600 次、delete 240 次、filter 120 次，
+  合计 3960 次 list 请求 0 个 500；replace-with-file 与 rename-away 攻击前后静态
+  list 均为 200 / 100 条 / hasMore=true，`.peri-*.tmp` 残留 0；新测试换回旧
+  `files.ts` 后以 `ENOTDIR` 失败，有区分力；`bun run test:swarm` 为
+  65 tests / 64 passed / 1 skipped / 0 failed。EACCES 仍 500（有意），`ESTALE` 未
+  实测；Rust 本轮无改动（NOT_RUN）。
 - TS（`npm-packages/peri-sandbox`）：`bun run typecheck` 通过；`bun run test:swarm`
   首轮 63 passed / 1 skipped；第二轮补修后 64 passed / 1 skipped / 0 failed
   （65 tests）；首轮的 5 个改动文件单独 `bunx biome check` 通过；
@@ -93,3 +102,11 @@ F5 残留 + F6 措辞）；完整验证记录见
   发现并回滚，最后一次复核之后目录才被移出时请求仍为 `200`，文件随目录离开
   workspace；写入成功后沙箱仍可移动文件；子进程超时被 kill 时父进程无法回滚已提交
   的写入（窗口极小）。
+- 已知限制（第二轮，未修复，读取越界）：最终组件是 symlink 时 list 按扫描时的
+  `lstat` 跳过；但扫描期间父目录被替换为指向 workspace 外的 symlink 时，
+  `readdir`/`lstat` 会沿路径跟随，list 可返回 workspace 外的文件名与大小。确定性
+  探针复现 `/workspace/target/secret-host.txt`（6 字节）；并发探测指向外部目录
+  182/200 返回 `200`、18/200 返回 500（`EINVAL`），自指环 25/200 返回 500
+  （`ELOOP`）。读路径没有目录句柄级的无跟随隔离，属待决策的已知读取越界风险，本轮
+  未修复；保留目录的 Unicode 折叠别名（APFS 上 `ſ` → `s`）仍可写入物理保留目录，
+  只文档化、不拦截。

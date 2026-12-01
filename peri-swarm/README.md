@@ -576,9 +576,16 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   桥 400/409 → `400 invalid_request`；桥 413 → `413 request_too_large`。list 的
   50,000 条目扫描预算超出时是 `413` + `details.field="page"` +
   `details.reason="scan_budget_exceeded"`（不带 `maxBytes`），与 create 的 4 MiB
-  文件上限区分。list 只列普通文件，符号链接既不返回也不跟随；过滤目录不存在返回
-  空页。list 是 **best-effort 快照**：扫描期间被并发删除或被替换为非目录的目录
-  不贡献条目，不保证与写入线性一致；符号链接按扫描时的 `lstat` 判定。
+  文件上限区分。list 只返回普通文件条目；条目本身是符号链接时不返回，扫描也不会
+  主动跟随条目链接；过滤目录不存在返回空页。list 是 **best-effort 快照**：扫描期间
+  被并发删除或被替换为普通文件的目录不贡献条目，不保证与写入线性一致。
+- 已知限制（list，未修复）：最终组件是符号链接时按扫描时的 `lstat` 跳过；但扫描
+  期间父目录被替换为指向 workspace 外的符号链接时，`readdir`/`lstat` 会沿路径跟随，
+  list 可返回 workspace 外的文件名与大小。确定性探针在 `beforeRead` 钩子中把
+  `/workspace/target` 换成外部目录的 symlink，返回
+  `/workspace/target/secret-host.txt`（6 字节）；并发探测中指向外部目录 182/200
+  返回 `200`、18/200 返回 500（`EINVAL`），自指环 25/200 返回 500（`ELOOP`）。读
+  路径没有目录句柄级的无跟随隔离，属于待决策的已知读取越界风险，本轮未修复。
 - 公开 `cwd` 是工具实际执行目录：hosted 会话有绑定时等于 `sandbox.workspacePath`；
   `environment=none` 或无绑定时回落网关工作目录。存储行 `cwd`（`session/new.cwd`
   与重复 create 的冲突判定）仍是网关工作目录，不随投影改变。
