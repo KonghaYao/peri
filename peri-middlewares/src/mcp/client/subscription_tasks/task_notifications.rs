@@ -10,7 +10,7 @@
 //!
 //! One subscription per task, not one subscription for the whole task set: the
 //! server authorizes every accepted id before acknowledging (repository patch
-//! `rmcp-3.9.0-task-subscriptions.patch`), so a single expired id inside a
+//! `rmcp-3.12.0-task-subscriptions.patch`), so a single expired id inside a
 //! shared stream would reject the whole listen. Resource subscriptions are
 //! untouched — this module never builds or relistens a resource filter.
 
