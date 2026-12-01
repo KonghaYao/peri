@@ -363,6 +363,12 @@ pub fn scope_note(app: &App) -> String {
             app.query().applied_page(),
             app.query().manual_limit(),
         ),
+        crate::app::Screen::Main if app.page() == Page::Vaults => match app.vaults().detail() {
+            Some(detail) => {
+                text::credentials_scope(detail.vault(), detail.page(), detail.credentials().len())
+            }
+            None => text::vaults_scope(app.vaults().page(), app.vaults().vaults().len()),
+        },
         crate::app::Screen::Main => text::SCOPE_EMPTY.to_owned(),
     }
 }

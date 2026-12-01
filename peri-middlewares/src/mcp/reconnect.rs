@@ -144,6 +144,10 @@ impl McpClientPool {
         interactive_oauth: bool,
         admit: &(dyn Fn() -> bool + Sync),
     ) -> Result<ConnectOutcome, McpPoolError> {
+        // 只有宿主安装的 connector 能覆盖 workspace；重连不采用调用方配置。
+        let vault_workspace = self.vault_workspace_for(server_name);
+        let trusted_config = vault_workspace.map(|connector| connector.declaration());
+        let server_config = trusted_config.as_ref().unwrap_or(server_config);
         if matches!(
             server_config.source,
             Some(super::config::ConfigSource::Builtin { .. })
@@ -169,7 +173,7 @@ impl McpClientPool {
         // 三分类（IF-D1）：超时与日志字段同源；`is_http` 仅用于 AuthRequired 判定。
         let kind = tc.kind();
         let timeout = initialize::connect_timeout(kind);
-        let is_http = matches!(kind, TransportKind::Http);
+        let is_http = vault_workspace.is_none() && matches!(kind, TransportKind::Http);
         // lifecycle 自动协商；subscriptions 只负责连接后订阅。
         let subscriptions = server_config
             .subscriptions
@@ -255,6 +259,12 @@ impl McpClientPool {
                         });
                     }
                 }
+            }
+            TransportConfig::StreamableHttp { .. } if vault_workspace.is_some() => {
+                vault_workspace
+                    .expect("guarded connector")
+                    .connect(self, timeout)
+                    .await
             }
             TransportConfig::StreamableHttp {
                 url,

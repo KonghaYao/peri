@@ -1,6 +1,27 @@
+import { resolveVaultDeploymentProfile } from '../instance/settings.js';
+import { startOrdinarySandboxWithVaultSettings, startSandboxWith } from '../instance/start.js';
+import { lockVaultBoot } from './vault-boot-lock.js';
+import { providerFor } from '../runtime/provider.js';
+import { srtVaultStatus } from '../vault/srt-patch.js';
+import { removeStoppedVaultCaRuns, requireVaultCaRoot } from '../vault/ca-directory.js';
+import { VaultRuntime } from '../vault/runtime.js';
+import { providerBootProof } from '../vault/boot-proof.js';
 import { SwarmError } from './errors.js';
-import { idleSweepIntervalMs, resolveSwarmIdleMs, resolveSwarmSandboxesRoot, SwarmManager } from './manager.js';
+import {
+  idleSweepIntervalMs,
+  prepareSwarmRoot,
+  resolveSwarmIdleMs,
+  resolveSwarmSandboxesRoot,
+  SwarmManager,
+} from './manager.js';
 import { createSwarmRequestHandler } from './server.js';
+import {
+  DEFAULT_VAULT_SOCKET_PATH,
+  resolveVaultSocketPath,
+  startVaultServer,
+  vaultSocketParentExists,
+  type VaultServer,
+} from './vault-server.js';
 
 const DEFAULT_BIND = '127.0.0.1:8081';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
@@ -92,6 +113,111 @@ function tokenFromEnv(value: string | undefined): string | undefined {
   return value;
 }
 
+export interface SwarmVaultHandle {
+  readonly runtime: VaultRuntime | null;
+  readonly server: VaultServer | null;
+  readonly socketPath: string | null;
+  close(): Promise<void>;
+}
+
+/**
+ * Start the private vault listener when the deployment configured it.
+ *
+ * An explicit `PERI_SWARM_BUN_VAULT_SOCKET` is authoritative: every failure is
+ * fatal. Without it the default path is used only when its private directory
+ * already exists (the Compose overlay pre-creates it), so an ordinary
+ * non-vault deployment keeps working. The listener never starts without the
+ * bridge Bearer.
+ */
+export async function startSwarmVault(options: {
+  readonly root: string;
+  readonly idleMs?: number;
+  readonly token?: string;
+  readonly env?: NodeJS.ProcessEnv;
+}): Promise<SwarmVaultHandle> {
+  const env = options.env ?? process.env;
+  const configured = env.PERI_SWARM_BUN_VAULT_SOCKET;
+  const explicit = configured !== undefined && configured.trim().length > 0;
+  const socketPath = resolveVaultSocketPath(explicit ? configured : undefined);
+  const enabled = explicit || (options.token !== undefined && vaultSocketParentExists(socketPath));
+  if (!enabled) {
+    console.log(JSON.stringify({ event: 'vault_listener_disabled', socketPath: DEFAULT_VAULT_SOCKET_PATH }));
+    return { runtime: null, server: null, socketPath: null, close: async () => {} };
+  }
+  if (options.token === undefined)
+    throw new SwarmError('invalid_config', 'the vault listener requires PERI_SWARM_BUN_TOKEN.');
+  const profile = resolveVaultDeploymentProfile();
+  const provider = providerFor(process.platform, { selection: env.PERI_SANDBOX_PROVIDER });
+  const root = prepareSwarmRoot(options.root);
+  const unlock = await lockVaultBoot(root);
+  let runtime: VaultRuntime;
+  let server: VaultServer;
+  try {
+    // 从读预留、检查旧 scope 到监听建立始终持锁；旧 owner 不可能迟到启动。
+    const scopes = provider.vaultScopes?.(root);
+    let caAvailable = false;
+    if (provider.supportsCredentialEnv && scopes !== undefined) {
+      try {
+        requireVaultCaRoot();
+        caAvailable = true;
+      } catch {
+        // 仍可响应握手，但不能签发 Vault 启动许可。
+      }
+    }
+    const confirmBoot = providerBootProof(scopes);
+    runtime = new VaultRuntime({
+      root,
+      idleMs: options.idleMs,
+      deployment: {
+        allowedDomains: profile.allowedDomains,
+        credentialHosts: profile.vaultCredentialHosts ?? [],
+      },
+      srt: srtVaultStatus(),
+      provider: {
+        kind: provider.kind,
+        supported: caAvailable,
+        bootProof: (bootRoot, reservations) => {
+          if (!confirmBoot(bootRoot, reservations)) return false;
+          try {
+            removeStoppedVaultCaRuns(requireVaultCaRoot(), bootRoot);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        scopes,
+      },
+      startSandbox: (options) => startSandboxWith(options, { provider }),
+    });
+    server = await startVaultServer({ runtime, token: options.token, socketPath });
+  } catch (error) {
+    unlock();
+    throw error;
+  }
+  console.log(
+    JSON.stringify({
+      event: 'vault_listener_listening',
+      socketPath: server.socketPath,
+      provider: runtime.providerKind,
+      providerSupported: runtime.providerSupported,
+      bootConfirmed: runtime.bootConfirmed,
+      srtAvailable: runtime.srtStatus.available,
+      srtFingerprint: runtime.srtStatus.fingerprint,
+      bootId: runtime.bootId,
+    }),
+  );
+  return {
+    runtime,
+    server,
+    socketPath: server.socketPath,
+    close: async () => {
+      server.stop();
+      await runtime.closeAll();
+      unlock();
+    },
+  };
+}
+
 /**
  * Start the local swarm sandbox HTTP service.
  *
@@ -107,26 +233,38 @@ export async function main(): Promise<void> {
   });
   const root = resolveSwarmSandboxesRoot(process.env.PERI_SWARM_SANDBOXES_ROOT);
   const idleMs = resolveSwarmIdleMs(process.env.PERI_SWARM_IDLE_MS);
-  const manager = new SwarmManager({ root, idleMs });
-  const handler = createSwarmRequestHandler({ manager, ...(token === undefined ? {} : { token }) });
+  const vault = await startSwarmVault({ root, idleMs, ...(token === undefined ? {} : { token }) });
 
-  const server = Bun.serve({
-    hostname: bind.hostname,
-    port: bind.port,
-    // Long MCP calls and `subscriptions/listen` streams must survive idle windows.
-    idleTimeout: 255,
-    fetch: (request) => handler(request),
-  });
+  let manager: SwarmManager;
+  let server: ReturnType<typeof Bun.serve>;
+  try {
+    manager = new SwarmManager({
+      root,
+      idleMs,
+      ...(vault.runtime === null ? {} : { startSandbox: startOrdinarySandboxWithVaultSettings }),
+    });
+    const handler = createSwarmRequestHandler({ manager, ...(token === undefined ? {} : { token }) });
+    server = Bun.serve({
+      hostname: bind.hostname,
+      port: bind.port,
+      // Long MCP calls and `subscriptions/listen` streams must survive idle windows.
+      idleTimeout: 255,
+      fetch: (request) => handler(request),
+    });
+  } catch (error) {
+    await vault.close().catch(() => undefined);
+    throw error;
+  }
 
   // Coalesce timer ticks while a provider is stopping. Zero disables the sweep.
-  const sweepIntervalMs = idleSweepIntervalMs(idleMs);
+  const sweepIntervalMs = idleSweepIntervalMs(idleMs) || (vault.runtime === null ? 0 : 30_000);
   let activeSweep: Promise<void> | undefined;
   const sweepTimer =
     sweepIntervalMs === 0
       ? null
       : setInterval(() => {
           if (activeSweep) return;
-          activeSweep = manager
+          const swarmSweep = manager
             .sweepIdle()
             .then((result) => {
               if (result.reclaimed.length > 0 || result.inFlight.length > 0)
@@ -141,10 +279,13 @@ export async function main(): Promise<void> {
             })
             .catch((error: unknown) => {
               console.error('swarm idle sweep failed', error);
-            })
-            .finally(() => {
-              activeSweep = undefined;
             });
+          const vaultSweep = vault.runtime?.sweepIdle().catch(() => {
+            console.error(JSON.stringify({ event: 'vault_idle_stop_unconfirmed' }));
+          });
+          activeSweep = Promise.all([swarmSweep, vaultSweep]).then(() => {
+            activeSweep = undefined;
+          });
         }, sweepIntervalMs);
   sweepTimer?.unref();
 
@@ -154,6 +295,7 @@ export async function main(): Promise<void> {
       url: `http://${bind.hostname}:${server.port}`,
       sandboxesRoot: manager.root,
       auth: token !== undefined,
+      vaultSocket: vault.socketPath,
       idleMs,
       idleSweepIntervalMs: sweepIntervalMs,
       pid: process.pid,
@@ -166,6 +308,13 @@ export async function main(): Promise<void> {
     shuttingDown = true;
     console.log(JSON.stringify({ event: 'swarm_server_stopping', signal }));
     if (sweepTimer !== null) clearInterval(sweepTimer);
+    let exitCode = 0;
+    try {
+      await vault.close();
+    } catch {
+      exitCode = 1;
+      console.error(JSON.stringify({ event: 'vault_shutdown_stop_unconfirmed' }));
+    }
     await activeSweep;
     server.stop(true);
     try {
@@ -173,7 +322,7 @@ export async function main(): Promise<void> {
     } catch (error) {
       console.error('swarm shutdown did not close every sandbox', error);
     }
-    process.exit(0);
+    process.exit(exitCode);
   };
   process.once('SIGINT', () => void shutdown('SIGINT'));
   process.once('SIGTERM', () => void shutdown('SIGTERM'));

@@ -428,6 +428,16 @@ rm config/llm-gateway/upstreams.routecheck.json
 - route 名不是安全边界；当前只有一把 client key，没有按 route 分 scope。
 - `peri-swarm-mini` 不接入网关，仍是两容器直连上游。
 
+### Vaults HTTPS 入口（候选，未部署）
+
+- [Vaults overlay](docker-compose.vaults.yml) 与 `docker-compose.yml` 一起使用，要求 Docker Compose 2.24.4+。网关要求从环境显式开启 `PERI_SWARM_VAULTS_ENABLED`（`1/true/yes/on`）；不加 overlay 时沿用上面的端口与 HTTP 入口。启用前核对[部署约束与 TLS 要求](../peri-swarm/README.md#vault-部署-overlay-与-tls候选未部署)。
+- 从受控环境注入 `PERI_SWARM_VAULT_KEY_ENV` 指定的变量；未指定时只注入 `PERI_SWARM_VAULT_KEY`。不要用实际凭据渲染或打印 Compose 模型。
+- `PERI_SWARM_VAULT_TLS_DIR` 指向构建上下文之外的绝对目录。`ingress.crt` / `ingress.key` 供 nginx 对外提供 HTTPS；`gateway.crt` / `gateway.key` 供网关 listener 使用。网关启动只接受单一 `DNS:peri-swarm` SAN；`gateway-ca.crt` 对应的专用 CA 只签发这种网关证书，不用于入口或出站。Compose 不挂载 CA 签名私钥；本地文件 secret 保留宿主文件权限，确保 Swarm UID `10001` 和 nginx master 分别可读自己的私钥，不得放宽为所有用户可读。
+- `${PERI_SWARM_PORT:-8080}` 只接受 HTTPS，不发布网关副本端口。两个副本与单个 sandbox 在同一 Docker 主机共享本地 tmpfs 命名卷 `vault-socket`（UID/GID `10001`、目录 `0700`）；Swarm 只读，Bun 创建 `0600` socket。离线排空期间保留 sandbox 和卷挂载，保持父目录 inode 不变。普通 sandbox 请求仍用既有桥；Vault 材料不走 TCP。
+- 出站 TLS 的临时 CA 使用仅挂到 `peri-sandbox` 的 `/run/peri-vault-ca` 专用 tmpfs（`nodev,nosuid,noexec`，UID/GID `10001:10001`、目录 `0700`），不进入 `peri-sandbox-data` 或私桥卷。Bun 验证实际挂载；缺失、不受支持或权限不符时 Vault 不可执行，不回退到磁盘。带凭据的每个 run 使用独立目录，确认停止后清理；沙箱只读信任包。
+- CA 校验的 `/healthz` 只检查网关 HTTPS，不等于 Vault 就绪。Linux Vault 执行还须通过委派 cgroup v2（含 `cgroup.kill`）、SRT 和停止证明门禁；overlay 不引入宿主全局特权，也不替宿主完成 cgroup 委派。参见 [Vault 运维边界](../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放)，勿在生产启用。
+- [隔离验收 overlay](docker-compose.vaults-test.yml) 作为第三个 `-f` 文件使用。用 `-p` 显式指定独立项目（避免继承已有 `COMPOSE_PROJECT_NAME`），另选未占用的 loopback HTTPS 端口和已构建的候选镜像。Swarm settings 指向 `http://model-stub:9496/v1`，sandbox settings 只允许经批准的独立 HTTPS fixture。验收者另行准备 fixture、证书和隔离 settings，不复用部署配置或凭据；发布包保留 model stub 的相对路径。
+
 ## 检查
 
 `docker compose config` 不带 `-q` 会打印变量展开后的完整配置：实测
@@ -439,7 +449,7 @@ rm config/llm-gateway/upstreams.routecheck.json
 set -a; . ./.env; set +a
 BASE="http://${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}:${PERI_SWARM_PORT:-8080}"
 
-docker compose config -q            # 只校验结构与变量展开（不启动容器）
+docker compose config -q            # 只校验结构与变量展开（-q 不打印环境变量值；不启动容器）
 docker compose ps -a                # -a 才列出已退出的一次性容器；默认只显示运行中
 curl -fsS "$BASE/healthz"
 docker compose exec postgres psql -U peri -d peri_swarm_state -c '\dt'
@@ -788,6 +798,8 @@ docker compose exec -T --index=1 peri-swarm sh -c \
   没有 fencing，不能按高可用验收。
 - `peri-sandbox` 是**单副本有状态**服务，不能 `--scale`。两个网关副本共用它；
   同一个 logical environment 在它内部只对应一个 sandbox 进程。
+- 上述自动恢复只适用于普通会话。Vault 候选跨 actor 实例不继承 ACP 停止确认；
+  停用、故障与 Bun 重启后请按 [Vault 离线排空说明](../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放) 核对，勿直接启用生产开关。
 
 ## 沙箱与持久化
 
@@ -876,7 +888,7 @@ docker compose exec -T --index=1 peri-swarm sh -c \
   `docker compose up -d llm-gateway` 重建容器；只有 `gateway.toml` 由 `--watch` 热重载。
 - `--profile tools` 的 `llm-gateway-config` 与 `mock-upstream` 不参与正常运行：不带
   profile 的 `docker compose up -d` 不会启动它们；`mock-upstream` 不是生产上游。
-- nginx 只做 HTTP 转发和 SSE 透传；TLS 与统一鉴权应由更外层入口负责。
+- nginx 只做 HTTP 转发和 SSE 透传；TLS 与统一鉴权应由更外层入口负责。Vaults 候选使用上文的两跳 HTTPS 入口。
 - OpenObserve 镜像没有 shell/curl/wget；`openobserve` 的 healthcheck 使用镜像内的
   `/openobserve node metrics`，不要改成 curl。
 - OSS v1.2.0 不能创建 viewer/editor；`openobserve-init` 创建的

@@ -38,25 +38,37 @@ async fn first_open_creates_the_owned_schema() {
             "swarm_inputs",
             "swarm_items",
             "swarm_meta",
+            "swarm_session_vault_mounts",
             "swarm_sessions",
             "swarm_turns",
+            "swarm_vault_credentials",
+            "swarm_vaults",
         ],
-        "the state schema owns exactly the six Swarm tables"
+        "状态库只拥有九张 Swarm 表"
     );
 
-    let indexes: Vec<String> = fixture
-        .relations()
-        .await
-        .into_iter()
-        .filter(|(kind, _)| kind == "i" || kind == "I")
-        .map(|(_, name)| name)
-        .collect();
-    for index in ["swarm_items_by_id", "swarm_turns_by_created"] {
-        assert!(
-            indexes.iter().any(|present| present == index),
-            "missing index {index}: {indexes:?}"
-        );
-    }
+    let pool = fixture.pool().await;
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT idx.relname::text FROM pg_catalog.pg_index i
+         JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
+         WHERE idx.relnamespace = current_schema()::regnamespace
+           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
+                WHERE c.conindid = i.indexrelid AND c.conrelid = i.indrelid
+                  AND c.contype IN ('p', 'u', 'x'))
+         ORDER BY idx.relname",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("显式索引");
+    assert_eq!(
+        indexes,
+        [
+            "swarm_items_by_id",
+            "swarm_turns_by_created",
+            "swarm_vault_credentials_by_vault"
+        ]
+    );
+    pool.close().await;
 
     assert_eq!(
         fixture.meta().await,
@@ -167,17 +179,17 @@ async fn a_newer_schema_version_fails_closed() {
     };
     let store = fixture.store().await;
     store.close().await.expect("close");
-    fixture.execute("UPDATE swarm_meta SET version = 2").await;
+    fixture.execute("UPDATE swarm_meta SET version = 3").await;
 
     let error = SwarmStateStore::open(&fixture.config())
         .await
-        .expect_err("version 2 must not be accepted");
+        .expect_err("version 3 must not be accepted");
     assert!(
         matches!(
             error,
             SwarmStateError::SchemaVersion {
-                found: 2,
-                expected: 1
+                found: 3,
+                expected: 2
             }
         ),
         "{error:?}"
@@ -189,7 +201,7 @@ async fn a_newer_schema_version_fails_closed() {
     assert_eq!(
         fixture.meta().await,
         vec![(
-            2,
+            3,
             "postgres".to_owned(),
             "peri.swarm.postgres/v1".to_owned()
         )],

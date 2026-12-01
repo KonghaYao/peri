@@ -53,7 +53,8 @@ pub(super) const SELECT_SESSION_SQL: &str =
     FROM swarm_sessions WHERE logical_id = $1";
 
 pub(super) const UPDATE_SESSION_SQL: &str = "UPDATE swarm_sessions
-    SET state = $2, last_item_seq = $3, last_activity_at = $4 WHERE logical_id = $1";
+    SET state = CASE WHEN state IN ('vault_stop_unconfirmed', 'vault_mutating', 'vault_opening') THEN state ELSE $2 END,
+        last_item_seq = $3, last_activity_at = $4 WHERE logical_id = $1";
 
 /// `sessions.update`. Each boolean decides whether the paired value replaces
 /// the stored one; the two fields whose official spelling can also "clear"
@@ -292,6 +293,11 @@ pub(super) const INSERT_INPUT_SQL: &str = "INSERT INTO swarm_inputs
 pub(super) const SELECT_INPUT_SQL: &str =
     "SELECT logical_id, input_id, fingerprint, state, created_at
     FROM swarm_inputs WHERE logical_id = $1 AND input_id = $2";
+
+pub(super) const INSERT_BINDING_SQL: &str = "INSERT INTO swarm_bindings
+    (logical_env_id, logical_id, sandbox_id, workspace_path, sandbox_root,
+     settings_profile, token_file, last_run_id, last_used_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)";
 
 pub(super) const UPSERT_BINDING_SQL: &str = "INSERT INTO swarm_bindings
     (logical_env_id, logical_id, sandbox_id, workspace_path, sandbox_root,

@@ -52,6 +52,12 @@ pub use host_capabilities::assemble_server_config_with_capabilities;
 
 pub use host_capabilities::assemble_server_config_with_mcp_apps;
 
+pub(crate) use vault_workspace::VaultWorkspaceBinding;
+pub use vault_workspace::VaultWorkspaceConnector;
+
+#[path = "assemble/vault_workspace.rs"]
+mod vault_workspace;
+
 pub(crate) use host_capabilities::assemble_server_config_with_mcp_profile;
 
 #[cfg(test)]

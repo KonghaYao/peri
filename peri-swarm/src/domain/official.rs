@@ -427,6 +427,7 @@ pub struct OfficialSession {
     pub prompt_cache_options: Option<PromptCacheOptions>,
     pub required_actions: Vec<Value>,
     pub usage: Option<Value>,
+    #[serde(default)]
     pub vault_ids: Vec<String>,
 }
 
@@ -473,6 +474,13 @@ impl OfficialSession {
     #[must_use]
     pub fn with_environment(mut self, environment: EnvironmentRef) -> Self {
         self.environment = environment;
+        self
+    }
+
+    /// 填入持久挂载的公开 Vault ID（不代表对应资源仍存在）。
+    #[must_use]
+    pub fn with_vault_ids(mut self, vault_ids: Vec<String>) -> Self {
+        self.vault_ids = vault_ids;
         self
     }
 

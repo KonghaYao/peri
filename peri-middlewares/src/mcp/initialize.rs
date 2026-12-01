@@ -405,6 +405,11 @@ impl McpClientPool {
         // `run_initialize`），配置校验与目录绑定都已越过「注入窗口」的边界；两处封口都是
         // 幂等的，任一路径进入都会让此后的首次注入被 typed 拒绝。
         pool.seal_builtin_context();
+        if let Some(connector) = pool.vault_workspace.get() {
+            config
+                .mcp_servers
+                .insert(super::VAULT_WORKSPACE_NAME.into(), connector.declaration());
+        }
         // P5（用户裁决 2026-10-11）：命中关闭集的 builtin 实例**不 spawn**。
         //
         // ARC-CAPABILITY-CLOSURE-001 的既有语义是「非物理投影关闭」（实例照常
@@ -585,7 +590,8 @@ impl McpClientPool {
                 // 「是否 AuthRequired」判定（HTTP 专属，builtin 无 URL / 无凭据恒 false）。
                 let kind = transport_config.kind();
                 let timeout = connect_timeout(kind);
-                let is_http = matches!(kind, TransportKind::Http);
+                let vault_workspace = pool.vault_workspace_for(name);
+                let is_http = vault_workspace.is_none() && matches!(kind, TransportKind::Http);
                 // lifecycle 统一自动协商；subscriptions 只负责连接后订阅。
                 // v5：订阅按会话关闭集过滤（workspace 关闭时不再订阅 git ref）。
                 let subscriptions = server_config
@@ -669,6 +675,12 @@ impl McpClientPool {
                             }
                         },
                     },
+                    TransportConfig::StreamableHttp { .. } if vault_workspace.is_some() => {
+                        vault_workspace
+                            .expect("guarded connector")
+                            .connect(&pool, timeout)
+                            .await
+                    }
                     TransportConfig::StreamableHttp {
                         ref url,
                         ref headers,

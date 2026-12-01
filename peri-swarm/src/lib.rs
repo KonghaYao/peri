@@ -25,6 +25,7 @@ pub mod sandbox;
 pub mod service;
 pub mod store;
 pub mod telemetry;
+pub mod vaults;
 
 pub use config::{ConfigError, SwarmConfig};
 pub use domain::{ErrorCode, ItemPage, ItemView, LogicalId, SessionView, StreamEvent, SwarmError};

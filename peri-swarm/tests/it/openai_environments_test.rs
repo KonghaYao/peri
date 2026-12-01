@@ -387,6 +387,7 @@ impl Harness {
                 model: None,
                 channel_capacity: 256,
                 sandbox,
+                vaults: Default::default(),
             },
         ));
         Self {

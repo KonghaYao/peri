@@ -146,6 +146,11 @@ fn run_loop(
             execute(metrics_effects, worker);
             dirty = true;
         }
+        let vault_effects = app.vaults_due(Instant::now());
+        if !vault_effects.is_empty() {
+            execute(vault_effects, worker);
+            dirty = true;
+        }
         let detail_effects = app.detail_due(Instant::now());
         if !detail_effects.is_empty() {
             execute(detail_effects, worker);
@@ -310,6 +315,30 @@ fn execute(effects: Vec<Effect>, worker: &WorkerHandle) {
                 epoch,
                 generation,
                 session_id,
+            }),
+            Effect::ListVaults {
+                epoch,
+                generation,
+                limit,
+                after,
+            } => worker.send(Command::ListVaults {
+                epoch,
+                generation,
+                limit,
+                after,
+            }),
+            Effect::ListVaultCredentials {
+                epoch,
+                generation,
+                vault_id,
+                limit,
+                after,
+            } => worker.send(Command::ListVaultCredentials {
+                epoch,
+                generation,
+                vault_id,
+                limit,
+                after,
             }),
             Effect::ListItems {
                 epoch,

@@ -331,6 +331,15 @@ impl SessionEnvironment {
         );
         let plan = AssemblyPlan::new(&disabled_middlewares, ExecutionProfile::Main);
         let mcp_enabled = plan.contains(ChainSlot::Mcp);
+        let vault_workspace = host.vault_workspace.clone();
+        if let Some(binding) = &vault_workspace {
+            if binding.root_id != session_id
+                || !mcp_enabled
+                || session_mcp_servers.contains_key(peri_middlewares::mcp::VAULT_WORKSPACE_NAME)
+            {
+                return Err(AcpError::new(-32010, "Vault workspace binding rejected"));
+            }
+        }
         let builtin_closed =
             peri_middlewares::assembly::builtin_closed_instances(&disabled_middlewares);
         // ── beta flag（设计 §消费契约）──
@@ -406,6 +415,7 @@ impl SessionEnvironment {
             true,
             Some(activation.clone()),
             capabilities,
+            vault_workspace,
         )
         .await;
         cfg.session_manager
@@ -622,6 +632,26 @@ impl SessionEnvironment {
 
     pub(crate) fn activate(&self) {
         self.activation.cancel();
+    }
+
+    pub(crate) async fn await_vault_workspace(&self, root_id: &str) -> std::io::Result<()> {
+        let unavailable = || std::io::Error::other("Vault workspace is not available");
+        self.cfg
+            .vault_workspace
+            .as_ref()
+            .filter(|binding| binding.root_id == root_id)
+            .ok_or_else(unavailable)?;
+        let pool = self
+            .cfg
+            .mcp_pool
+            .as_ref()
+            .and_then(|port| {
+                Arc::clone(port)
+                    .downcast_arc::<peri_middlewares::mcp::McpClientPool>()
+                    .ok()
+            })
+            .ok_or_else(unavailable)?;
+        pool.await_vault_workspace(&self.session_lifetime).await
     }
 
     /// session-owned 交互门（`SessionState.interaction_gate` 借用同一 `Arc`）。
@@ -878,6 +908,9 @@ pub(crate) fn frozen_runtime_env(
     cwd: &str,
 ) -> Option<crate::prompt::PromptRuntimeEnv> {
     use peri_acp_types::plugin::ConfigSource;
+    if host.vault_workspace.is_some() {
+        return None;
+    }
     let remote = matches!(
         session_mcp_servers
             .get("workspace")

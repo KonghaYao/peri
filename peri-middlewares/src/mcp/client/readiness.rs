@@ -455,6 +455,54 @@ impl McpClientPool {
         }
     }
 
+    /// 只等待受信连接的 workspace，不把普通同名 MCP 或旧发现缓存算作证据。
+    pub(in crate::mcp) async fn await_vault_connections(
+        &self,
+        cancel: &AgentCancellationToken,
+    ) -> Result<(), SystemReadinessError> {
+        let server = crate::mcp::VAULT_WORKSPACE_NAME;
+        if self.vault_workspace_for(server).is_none() {
+            return Err(SystemReadinessError::ConfigurationFailed);
+        }
+        let timeout = system_bootstrap_timeout();
+        let requirement = SystemMcpRequirement {
+            server: server.to_owned(),
+            required_tools: Vec::new(),
+            timeout,
+        };
+        let deadline = peri_time::monotonic_now() + timeout;
+        let mut waiter = self.system_readiness.subscribe();
+        loop {
+            if cancel.is_cancelled() {
+                return Err(SystemReadinessError::Cancelled);
+            }
+            if !self.is_open() {
+                return Err(SystemReadinessError::PoolClosed);
+            }
+            match self.system_manifest() {
+                SystemMcpManifest::Failed => return Err(SystemReadinessError::ConfigurationFailed),
+                SystemMcpManifest::Loaded => {
+                    if let Some(ready) = self.evaluate_system_requirement(&requirement)? {
+                        if current_generation(self, server) == Some(ready.generation) {
+                            return Ok(());
+                        }
+                        return Err(SystemReadinessError::ConnectionChanged {
+                            server: server.to_owned(),
+                        });
+                    }
+                }
+                SystemMcpManifest::Pending => {}
+            }
+            if peri_time::monotonic_now() >= deadline {
+                return Err(SystemReadinessError::Timeout {
+                    server: server.to_owned(),
+                    timeout_ms: requirement.timeout_ms(),
+                });
+            }
+            wait_for_readiness_change(&mut waiter, cancel, deadline).await?;
+        }
+    }
+
     /// 单台 System server 的 readiness 事实判定。
     ///
     /// `Ok(None)` = 尚未完成（等各自 deadline）；`Ok(Some(_))` = 本代协商完成；

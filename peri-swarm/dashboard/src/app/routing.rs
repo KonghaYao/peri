@@ -273,6 +273,14 @@ impl App {
             Intent::RunQuery => self.run_query(),
             Intent::QueryPagePrev => self.query_page_prev(),
             Intent::QueryPageNext => self.query_page_next(),
+            intent @ (Intent::RefreshVaults
+            | Intent::OpenVault(_)
+            | Intent::CloseVault
+            | Intent::VaultsPagePrev
+            | Intent::VaultsPageNext
+            | Intent::CredentialPagePrev
+            | Intent::CredentialPageNext
+            | Intent::SelectCredentialRow(_)) => self.apply_vaults_intent(intent),
             Intent::SelectDetailTab(tab) => {
                 self.detail_tab = tab;
                 self.content_scroll = 0;
@@ -468,6 +476,17 @@ impl App {
                 Focus::Action(ActionId::RefreshSessions),
                 Focus::Content,
             ],
+            Screen::Main if self.page == Page::Vaults => {
+                let mut cycle = vec![
+                    Focus::Sidebar,
+                    Focus::Action(ActionId::RefreshVaults),
+                    Focus::Content,
+                ];
+                if self.vaults.detail().is_some() {
+                    cycle.insert(2, Focus::Action(ActionId::Back));
+                }
+                cycle
+            }
             Screen::Main if self.page == Page::Query => vec![
                 Focus::Sidebar,
                 Focus::Field(FieldId::QuerySql),
@@ -602,6 +621,13 @@ impl App {
                 self.content_scroll = 0;
             }
             Screen::Onboarding | Screen::Main => {
+                if self.screen == Screen::Main
+                    && self.page == Page::Vaults
+                    && self.vaults.detail().is_some()
+                {
+                    self.close_vault();
+                    return;
+                }
                 self.focus = Focus::Content;
             }
         }
@@ -883,6 +909,39 @@ impl App {
                         }
                         None => Vec::new(),
                     }
+                }
+                KeyCode::Up if self.screen == Screen::Main && self.page == Page::Vaults => {
+                    self.move_vault_selection(-1);
+                    Vec::new()
+                }
+                KeyCode::Down if self.screen == Screen::Main && self.page == Page::Vaults => {
+                    self.move_vault_selection(1);
+                    Vec::new()
+                }
+                KeyCode::PageUp if self.screen == Screen::Main && self.page == Page::Vaults => {
+                    if self.vaults.detail().is_some() {
+                        self.credential_page_prev();
+                    } else {
+                        self.vaults_page_prev();
+                    }
+                    Vec::new()
+                }
+                KeyCode::PageDown if self.screen == Screen::Main && self.page == Page::Vaults => {
+                    if self.vaults.detail().is_some() {
+                        self.credential_page_next();
+                    } else {
+                        self.vaults_page_next();
+                    }
+                    Vec::new()
+                }
+                KeyCode::Enter if self.screen == Screen::Main && self.page == Page::Vaults => {
+                    if self.vaults.detail().is_none() {
+                        if let Some(vault) = self.vaults.selected() {
+                            let id = vault.id.clone();
+                            self.open_vault(&id);
+                        }
+                    }
+                    Vec::new()
                 }
                 _ => Vec::new(),
             },

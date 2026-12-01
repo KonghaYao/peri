@@ -11,8 +11,11 @@ mod error;
 mod handlers;
 pub mod openai;
 pub mod request;
+mod session_vaults;
 mod sse;
 mod telemetry;
+mod vault_request;
+mod vaults;
 
 use std::sync::Arc;
 
@@ -24,6 +27,7 @@ use axum::Router;
 use crate::config::SwarmConfig;
 use crate::service::SwarmService;
 use crate::telemetry::HttpTelemetry;
+use crate::vaults::VaultService;
 
 pub const CONTRACT_VERSION: &str = "1";
 pub const CONTRACT_HEADER: &str = "x-peri-swarm-contract";
@@ -44,6 +48,7 @@ pub struct AppState {
     /// Opt-in OpenAI-compatible passthrough (`PERI_SWARM_OPENAI_PASSTHROUGH`).
     /// `None` keeps both routes at a stated `404 passthrough_disabled`.
     openai_passthrough: Option<Arc<openai::OpenAiPassthrough>>,
+    vaults: Option<Arc<VaultService>>,
 }
 
 impl AppState {
@@ -54,6 +59,7 @@ impl AppState {
             config,
             telemetry: None,
             openai_passthrough: None,
+            vaults: None,
         }
     }
 
@@ -63,6 +69,14 @@ impl AppState {
     #[must_use]
     pub fn with_openai_passthrough(mut self, passthrough: openai::OpenAiPassthrough) -> Self {
         self.openai_passthrough = Some(Arc::new(passthrough));
+        self
+    }
+
+    /// Attach the deployment-level Vault service. Without one every Vault route
+    /// fails closed with `503 vaults_disabled`; the session contract is unchanged.
+    #[must_use]
+    pub fn with_vaults(mut self, vaults: Arc<VaultService>) -> Self {
+        self.vaults = Some(vaults);
         self
     }
 
@@ -101,6 +115,13 @@ impl AppState {
     pub fn openai_passthrough(&self) -> Option<&openai::OpenAiPassthrough> {
         self.openai_passthrough.as_deref()
     }
+
+    /// `None` means the process did not attach a Vault service; all Vault routes
+    /// report `503 vaults_disabled`.
+    #[must_use]
+    pub fn vaults(&self) -> Option<&Arc<VaultService>> {
+        self.vaults.as_ref()
+    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -109,6 +130,7 @@ impl std::fmt::Debug for AppState {
             .field("bind_addr", &self.config.bind_addr)
             .field("telemetry", &self.telemetry.is_some())
             .field("openai_passthrough", &self.openai_passthrough.is_some())
+            .field("vaults", &self.vaults.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -119,7 +141,38 @@ impl std::fmt::Debug for AppState {
 /// must be able to probe the listener without a deployment secret, and the
 /// response is a constant that contains no session fact (S6b).
 pub fn build_router(state: AppState) -> Router {
+    // Vault REST 子树：十个官方操作。体上限更小（256 KiB）；未支持方法也返回
+    // 固定 JSON 信封。子树在 `auth::guard` 覆盖范围内，门禁先于提取发生。
+    let vault_routes: Router<AppState> = Router::new()
+        .route(
+            "/v1/vaults",
+            get(vaults::list_vaults)
+                .post(vaults::create_vault)
+                .fallback(vaults::method_not_allowed),
+        )
+        .route(
+            "/v1/vaults/{vault_id}",
+            get(vaults::get_vault)
+                .post(vaults::update_vault)
+                .delete(vaults::delete_vault)
+                .fallback(vaults::method_not_allowed),
+        )
+        .route(
+            "/v1/vaults/{vault_id}/credentials",
+            get(vaults::list_credentials)
+                .post(vaults::create_credential)
+                .fallback(vaults::method_not_allowed),
+        )
+        .route(
+            "/v1/vaults/{vault_id}/credentials/{credential_id}",
+            get(vaults::get_credential)
+                .post(vaults::update_credential)
+                .delete(vaults::delete_credential)
+                .fallback(vaults::method_not_allowed),
+        )
+        .layer(DefaultBodyLimit::max(vaults::MAX_BODY_BYTES));
     let sessions = Router::new()
+        .merge(vault_routes)
         .route(
             "/v1/agents/sessions",
             get(handlers::list_sessions).post(handlers::create_session),

@@ -1,15 +1,14 @@
 //! Owned schema, version metadata and the fail-closed initializer.
 //!
 //! `swarm_meta` is a single-row identity table. It records the logical schema
-//! version (`1`), the storage engine (`postgres`) and the contract
+//! version, the storage engine (`postgres`) and the contract
 //! (`peri.swarm.postgres/v1`). A database is only initialized when it carries
 //! **no relation at all**; anything else without this build's `swarm_meta` is
 //! refused, so a misdirected DSN can never adopt the Peri session store.
 //!
 //! Every future schema change must bump [`SWARM_STATE_SCHEMA_VERSION`], run its
 //! additive migration and update the version row **in the same transaction that
-//! holds the advisory lock**. There is no downgrade path: an unknown (higher)
-//! version fails closed, and this build never rewrites an identity row.
+//! holds the advisory lock**. 未知版本拒绝启动，不支持降级；迁移只更新原身份行的版本号。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,7 +22,11 @@ use crate::store::StoreError;
 /// Logical schema version recorded in `swarm_meta.version`.
 ///
 /// Bump only together with an explicit, additive migration.
-pub const SWARM_STATE_SCHEMA_VERSION: i64 = 1;
+pub const SWARM_STATE_SCHEMA_VERSION: i64 = 2;
+const LEGACY_SCHEMA_VERSION: i64 = 1;
+
+#[path = "vault_schema.rs"]
+mod vault_schema;
 
 /// Storage engine recorded in `swarm_meta.engine`. A PostgreSQL database can
 /// never be a Loom/SQLite database, so this makes a hand-copied file obvious.
@@ -35,7 +38,10 @@ pub(super) const SWARM_STATE_CONTRACT: &str = "peri.swarm.postgres/v1";
 /// Serializes initialization between replicas of one schema. The first key
 /// differs from the session store's (`1346720329`), so the two initializers
 /// never block each other.
-const LOCK_SCHEMA_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(1346720330, \
+pub(super) const LOCK_SCHEMA_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(1346720330, \
+     pg_catalog.hashtext(pg_catalog.current_schema()))";
+pub(super) const LOCK_VAULTS_SHARED_SQL: &str =
+    "SELECT pg_catalog.pg_advisory_xact_lock_shared(1346720330, \
      pg_catalog.hashtext(pg_catalog.current_schema()))";
 
 /// Every relation in the schema this connection writes to. Any relation means
@@ -56,8 +62,7 @@ const COLUMNS_SQL: &str = "SELECT table_name::text, column_name::text
     FROM information_schema.columns
     WHERE table_schema = current_schema() ORDER BY table_name, ordinal_position";
 
-const SELECT_META_SQL: &str =
-    "SELECT version, engine, contract FROM swarm_meta WHERE singleton = 0";
+const SELECT_META_SQL: &str = "SELECT singleton, version, engine, contract FROM swarm_meta";
 
 const PIN_VERSION_SQL: &str =
     "INSERT INTO swarm_meta (singleton, version, engine, contract, created_at)
@@ -142,7 +147,7 @@ const CREATE_INDEX_SQL: [&str; 2] = [
 
 /// Columns this build reads and writes. Subset semantics: an additive column
 /// from a later build is tolerated, a missing one is not.
-const EXPECTED_COLUMNS: [(&str, &[&str]); 6] = [
+const EXPECTED_V1_COLUMNS: [(&str, &[&str]); 6] = [
     (
         "swarm_meta",
         &["singleton", "version", "engine", "contract", "created_at"],
@@ -219,6 +224,8 @@ const EXPECTED_COLUMNS: [(&str, &[&str]); 6] = [
     ),
 ];
 
+use vault_schema::EXPECTED_COLUMNS;
+
 /// Version identity read back from `swarm_meta`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct MetaRow {
@@ -250,17 +257,58 @@ pub(super) async fn ensure_schema(
     if relations.iter().any(|name| name == "swarm_meta") {
         let meta = read_meta(transaction).await?;
         require_supported_meta(&meta)?;
-        // Same version: authoritative tables must already be there; only the
-        // derived indexes are repaired. The identity row is never rewritten.
-        verify_authoritative_tables(transaction).await?;
-        repair_derived_objects(transaction).await?;
+        if meta.version == LEGACY_SCHEMA_VERSION {
+            verify_shape(transaction, false).await?;
+            vault_schema::refuse_existing_names(transaction).await?;
+            vault_schema::create(transaction).await?;
+            verify_shape(transaction, true).await?;
+            verify_indexes(transaction, true, true).await?;
+            migrate_version(transaction).await
+        } else {
+            verify_shape(transaction, true).await?;
+            verify_indexes(transaction, true, true).await
+        }
     } else if !relations.is_empty() {
-        return Err(adopt_refusal(&relations));
+        Err(adopt_refusal(&relations))
     } else {
-        create_authoritative_schema(transaction).await?;
-        pin_version(transaction).await?;
+        create_v1_schema(transaction).await?;
+        vault_schema::create(transaction).await?;
+        verify_shape(transaction, true).await?;
+        verify_indexes(transaction, true, false).await?;
+        pin_version(transaction).await
     }
-    verify_shape(transaction).await
+}
+
+/// 已持有同一个 schema/维护锁；只核验，不在恢复或重封路径上执行 DDL。
+pub(super) async fn require_current_schema(
+    transaction: &mut sqlx::Transaction<'_, Postgres>,
+) -> Result<(), SwarmStateError> {
+    let meta = read_meta(transaction).await?;
+    require_supported_meta(&meta)?;
+    if meta.version != SWARM_STATE_SCHEMA_VERSION {
+        return Err(SwarmStateError::SchemaVersion {
+            found: meta.version,
+            expected: SWARM_STATE_SCHEMA_VERSION,
+        });
+    }
+    verify_shape(transaction, true).await?;
+    verify_indexes(transaction, true, false).await
+}
+
+pub(super) async fn verify_after_commit_error(
+    transaction: &mut sqlx::Transaction<'_, Postgres>,
+) -> Result<(), SwarmStateError> {
+    let meta = read_meta(transaction).await?;
+    require_supported_meta(&meta)?;
+    if meta.version == SWARM_STATE_SCHEMA_VERSION {
+        return require_current_schema(transaction).await;
+    }
+    verify_shape(transaction, false).await?;
+    vault_schema::refuse_existing_names(transaction).await?;
+    verify_indexes(transaction, false, false).await?;
+    Err(SwarmStateError::Schema(
+        "schema advance did not commit; intact v1 found, restart to retry".into(),
+    ))
 }
 
 /// Fail closed on any identity this build does not own.
@@ -273,7 +321,10 @@ fn require_supported_meta(meta: &MetaRow) -> Result<(), SwarmStateError> {
             meta.engine, meta.contract, SWARM_STATE_ENGINE, SWARM_STATE_CONTRACT
         )));
     }
-    if meta.version != SWARM_STATE_SCHEMA_VERSION {
+    if !matches!(
+        meta.version,
+        LEGACY_SCHEMA_VERSION | SWARM_STATE_SCHEMA_VERSION
+    ) {
         return Err(SwarmStateError::SchemaVersion {
             found: meta.version,
             expected: SWARM_STATE_SCHEMA_VERSION,
@@ -310,18 +361,27 @@ fn relation_list(relations: &[String]) -> String {
 }
 
 /// Authoritative tables the catalog does not own, in declaration order.
-fn missing_tables(tables: &[String]) -> Vec<&'static str> {
-    EXPECTED_COLUMNS
-        .iter()
-        .map(|(table, _)| *table)
+fn missing_tables(tables: &[String], v2: bool) -> Vec<&'static str> {
+    expected_columns(v2)
+        .map(|(table, _)| table)
         .filter(|table| !tables.iter().any(|present| present == table))
         .collect()
 }
 
 /// Columns this build requires but `actual` lacks, one `table.column` per entry.
-fn missing_columns(actual: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
+fn expected_columns(v2: bool) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    EXPECTED_V1_COLUMNS
+        .into_iter()
+        .chain(
+            EXPECTED_COLUMNS
+                .into_iter()
+                .take(if v2 { EXPECTED_COLUMNS.len() } else { 0 }),
+        )
+}
+
+fn missing_columns(actual: &BTreeMap<String, BTreeSet<String>>, v2: bool) -> Vec<String> {
     let mut missing = Vec::new();
-    for (table, columns) in EXPECTED_COLUMNS {
+    for (table, columns) in expected_columns(v2) {
         let present = actual.get(table);
         for column in columns {
             if !present.is_some_and(|present| present.contains(*column)) {
@@ -371,6 +431,14 @@ async fn read_meta(
                 )))
             }
         };
+    let singleton: i16 = row
+        .try_get("singleton")
+        .map_err(|error| schema_failure("read identity marker", error))?;
+    if singleton != 0 {
+        return Err(SwarmStateError::Schema(
+            "swarm_meta must have singleton = 0".into(),
+        ));
+    }
     Ok(MetaRow {
         version: row
             .try_get("version")
@@ -385,7 +453,7 @@ async fn read_meta(
 }
 
 /// Create the whole owned schema. Only a relation-free database reaches here.
-async fn create_authoritative_schema(
+async fn create_v1_schema(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
 ) -> Result<(), SwarmStateError> {
     let mut statements = Vec::with_capacity(1 + CREATE_TABLE_SQL.len() + CREATE_INDEX_SQL.len());
@@ -395,14 +463,59 @@ async fn create_authoritative_schema(
     run_ddl(transaction, statements).await
 }
 
-/// Re-create only derived objects (indexes) of an already initialized database.
-///
-/// Authoritative tables are never re-created here: an empty `swarm_inputs`
-/// would drop every idempotency receipt while looking healthy.
-async fn repair_derived_objects(
+async fn verify_indexes(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
+    v2: bool,
+    repair: bool,
 ) -> Result<(), SwarmStateError> {
-    run_ddl(transaction, CREATE_INDEX_SQL.to_vec()).await
+    let indexes = [
+        (
+            "swarm_items_by_id",
+            "swarm_items",
+            "logical_id, item_id",
+            CREATE_INDEX_SQL[0],
+        ),
+        (
+            "swarm_turns_by_created",
+            "swarm_turns",
+            "logical_id, created_at, turn_id",
+            CREATE_INDEX_SQL[1],
+        ),
+        vault_schema::INDEX,
+    ];
+    for (name, table, columns, ddl) in indexes.into_iter().take(if v2 {
+        indexes.len()
+    } else {
+        CREATE_INDEX_SQL.len()
+    }) {
+        let correct = sqlx::query_scalar::<_, bool>(
+            "SELECT COALESCE(i.indisvalid AND i.indisready AND NOT i.indisunique
+                 AND parent.relname = $2 AND parent.relnamespace = idx.relnamespace
+                 AND pg_catalog.split_part(pg_catalog.pg_get_indexdef(idx.oid), ' USING ', 2)
+                     = 'btree (' || $3 || ')', false)
+             FROM pg_catalog.pg_class idx
+             LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = idx.oid
+             LEFT JOIN pg_catalog.pg_class parent ON parent.oid = i.indrelid
+             WHERE idx.relnamespace = pg_catalog.current_schema()::regnamespace
+               AND idx.relname = $1",
+        )
+        .bind(name)
+        .bind(table)
+        .bind(columns)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(|error| schema_failure("verify index", error))?;
+        match correct {
+            Some(true) => {}
+            None if repair => run_ddl(transaction, vec![ddl]).await?,
+            _ => {
+                return Err(SwarmStateError::Schema(format!(
+                    "missing or invalid index: {name}"
+                )))
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn run_ddl(
@@ -418,27 +531,27 @@ async fn run_ddl(
     Ok(())
 }
 
-/// An initialized database must still own every authoritative table.
-///
-/// A missing table means rows were lost outside this build; re-creating it
-/// empty would silently accept a state database with no receipts or no item
-/// log, so this fails closed with the restore path instead.
-async fn verify_authoritative_tables(
+async fn migrate_version(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
 ) -> Result<(), SwarmStateError> {
-    let tables = relation_names(transaction, TABLES_SQL).await?;
-    let missing = missing_tables(&tables);
-    if missing.is_empty() {
-        return Ok(());
+    let affected = sqlx::query(
+        "UPDATE swarm_meta SET version = $1
+         WHERE singleton = 0 AND version = $2 AND engine = $3 AND contract = $4",
+    )
+    .bind(SWARM_STATE_SCHEMA_VERSION)
+    .bind(LEGACY_SCHEMA_VERSION)
+    .bind(SWARM_STATE_ENGINE)
+    .bind(SWARM_STATE_CONTRACT)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|error| schema_failure("advance schema version", error))?
+    .rows_affected();
+    if affected != 1 {
+        return Err(SwarmStateError::Schema(
+            "schema version advance must affect one identity row".into(),
+        ));
     }
-    Err(SwarmStateError::Schema(format!(
-        "swarm_meta says this database is initialized, but the authoritative table(s) {} are \
-         missing; this build never re-creates them empty because that would drop the persisted \
-         rows (items, idempotency receipts, turns, bindings). Restore the Swarm state database \
-         from a backup, or point PERI_SWARM_STATE_STORE at a fresh empty database and re-import \
-         (see peri-swarm/README.md#升级与回退状态库)",
-        missing.join(", ")
-    )))
+    Ok(())
 }
 
 async fn pin_version(
@@ -455,17 +568,14 @@ async fn pin_version(
     Ok(())
 }
 
-/// The six owned tables and the columns this build needs must exist; otherwise
-/// the database was modified outside this build and the process must not start
-/// against it.
+/// 权威表或列缺失时拒绝启动，不用空表掩盖数据丢失。
 async fn verify_shape(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
+    v2: bool,
 ) -> Result<(), SwarmStateError> {
     let tables = relation_names(transaction, TABLES_SQL).await?;
-    let mut problems: Vec<String> = EXPECTED_COLUMNS
-        .iter()
-        .map(|(table, _)| *table)
-        .filter(|table| !tables.iter().any(|present| present == table))
+    let mut problems: Vec<String> = missing_tables(&tables, v2)
+        .into_iter()
         .map(|table| format!("{table} (table)"))
         .collect();
     let rows = sqlx::query(COLUMNS_SQL)
@@ -482,9 +592,13 @@ async fn verify_shape(
             .map_err(|error| SwarmStateError::Schema(format!("column name: {error}")))?;
         actual.entry(table).or_default().insert(column);
     }
-    problems.extend(missing_columns(&actual));
+    problems.extend(missing_columns(&actual, v2));
     if problems.is_empty() {
-        return Ok(());
+        return if v2 {
+            vault_schema::verify_constraints(transaction).await
+        } else {
+            Ok(())
+        };
     }
     Err(SwarmStateError::Schema(format!(
         "swarm state schema is incomplete (missing: {}); the database was modified outside this \

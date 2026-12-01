@@ -161,6 +161,7 @@ async fn make_server_config_with(
         lazy_workspace: false,
         model_transport_route: None,
         workspace_assembly: None,
+        vault_workspace: None,
         host_task_owner: Some(host_task_owner),
         host_task_spawner,
         mcp_task_owner: Some(Box::new(mcp_task_owner)),

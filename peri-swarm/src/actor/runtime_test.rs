@@ -12,7 +12,8 @@ use peri_acp_types::session_resources::SessionResources;
 use peri_resources::Resources;
 use uuid::Uuid;
 
-use super::{resolve_session_resources, ChildConfig, ChildError, SessionStoreDeployment};
+use super::session_open::resolve_session_resources;
+use super::{ChildConfig, ChildError, SessionStoreDeployment};
 
 fn config(
     machine_id: Option<Uuid>,

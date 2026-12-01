@@ -20,6 +20,7 @@ pub mod session_log;
 pub mod settings;
 pub mod shell;
 pub mod text;
+pub mod vaults;
 pub mod widgets;
 
 pub use screen::render;

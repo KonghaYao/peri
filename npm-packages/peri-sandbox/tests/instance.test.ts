@@ -21,6 +21,7 @@ const id = `sbx_${'a'.repeat(32)}`;
 
 class FakeProvider implements Provider {
   readonly kind = 'macos-process-group' as const;
+  readonly supportsCredentialEnv = true;
   readonly process: ChildProcessWithoutNullStreams;
   readonly starts: ProviderStartOptions[] = [];
   stopCalls = 0;

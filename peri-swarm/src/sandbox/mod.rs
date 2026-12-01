@@ -8,6 +8,10 @@
 //! client only keeps the deployment's outer bearer token.
 
 mod client;
+#[cfg(unix)]
+pub(crate) mod vault;
+#[cfg(unix)]
+mod vault_wire;
 
 pub use client::{
     is_valid_logical_env_id, BunSandboxClient, SandboxBridgeFailure, SandboxBridgeState,

@@ -21,14 +21,20 @@ use crate::config::{self, Config};
 pub const CONTRACT_HEADER: &str = "x-peri-swarm-contract";
 /// Gateway header that opts into the strict contract.
 pub const EXPECT_HEADER: &str = "x-peri-swarm-expect";
+/// OpenAI Agents beta opt-in header required by every Vault request.
+pub const BETA_HEADER: &str = "OpenAI-Beta";
+/// Beta value the gateway accepts for Vault requests.
+pub const BETA_VALUE: &str = "agents=v1";
 /// Contract version this client speaks.
 pub const CONTRACT_VERSION: &str = "1";
 /// Header that makes write retries idempotent.
 pub const IDEMPOTENCY_HEADER: &str = "Idempotency-Key";
 /// Every request is bounded; polling adds its own backoff.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// Largest page the gateway accepts.
+/// Largest page the gateway accepts for sessions.
 pub const MAX_PAGE_LIMIT: u32 = 500;
+/// Largest page the gateway accepts for Vault lists.
+pub const MAX_VAULT_PAGE_LIMIT: u32 = 100;
 
 // DTOs live in a submodule to keep this file within the repository size budget.
 pub mod dto;
@@ -446,6 +452,17 @@ pub trait SwarmApi: Send + Sync {
     /// Retrieve one session.
     async fn get_session(&self, session_id: &str) -> Result<Session, ApiError>;
 
+    /// List Vaults (`GET /v1/vaults`, beta required).
+    async fn list_vaults(&self, limit: u32, after: Option<&str>) -> Result<VaultPage, ApiError>;
+
+    /// List one Vault's credentials (`GET /v1/vaults/{id}/credentials`).
+    async fn list_vault_credentials(
+        &self,
+        vault_id: &str,
+        limit: u32,
+        after: Option<&str>,
+    ) -> Result<CredentialPage, ApiError>;
+
     /// List turns for one session.
     async fn list_turns(
         &self,
@@ -611,10 +628,49 @@ impl HttpSwarmApi {
         Ok(url)
     }
 
+    /// `/v1/vaults[/{vault_id}/credentials]` with a descending keyset page.
+    fn vault_page_url(
+        &self,
+        tail: &[&str],
+        limit: u32,
+        after: Option<&str>,
+    ) -> Result<Url, ApiError> {
+        if limit == 0 || limit > MAX_VAULT_PAGE_LIMIT {
+            return Err(ApiError::local(format!(
+                "limit must be within 1..={MAX_VAULT_PAGE_LIMIT}"
+            )));
+        }
+        let mut url = self.base_url.clone();
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| ApiError::local("base URL cannot be used as an API request base"))?;
+            segments.clear();
+            segments.push("v1").push("vaults");
+            for segment in tail {
+                segments.push(segment);
+            }
+        }
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("limit", &limit.to_string());
+            query.append_pair("order", "desc");
+            if let Some(after) = after.filter(|value| !value.is_empty()) {
+                query.append_pair("after", after);
+            }
+        }
+        Ok(url)
+    }
+
     fn authorized(&self, builder: RequestBuilder) -> RequestBuilder {
         builder
             .bearer_auth(&self.api_key)
             .header(EXPECT_HEADER, CONTRACT_VERSION)
+    }
+
+    /// Vault reads additionally require the Agents beta opt-in.
+    fn vault_request(&self, builder: RequestBuilder) -> RequestBuilder {
+        self.authorized(builder).header(BETA_HEADER, BETA_VALUE)
     }
 
     async fn send_json<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, ApiError> {
@@ -740,6 +796,23 @@ impl SwarmApi for HttpSwarmApi {
     async fn get_session(&self, session_id: &str) -> Result<Session, ApiError> {
         let url = self.api_url(&[session_id])?;
         self.send_json(self.authorized(self.client.get(url))).await
+    }
+
+    async fn list_vaults(&self, limit: u32, after: Option<&str>) -> Result<VaultPage, ApiError> {
+        let url = self.vault_page_url(&[], limit, after)?;
+        self.send_json(self.vault_request(self.client.get(url)))
+            .await
+    }
+
+    async fn list_vault_credentials(
+        &self,
+        vault_id: &str,
+        limit: u32,
+        after: Option<&str>,
+    ) -> Result<CredentialPage, ApiError> {
+        let url = self.vault_page_url(&[vault_id, "credentials"], limit, after)?;
+        self.send_json(self.vault_request(self.client.get(url)))
+            .await
     }
 
     async fn list_turns(

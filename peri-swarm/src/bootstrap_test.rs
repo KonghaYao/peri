@@ -93,6 +93,33 @@ fn expect_missing(result: Result<BootstrapConfig, ConfigError>, variable: &str) 
     }
 }
 
+#[tokio::test]
+async fn disabled_vault_runtime_preserves_the_actor_ordinary_bridge() {
+    let config = parse(&[(BUN_BASE_URL_ENV, Some("http://127.0.0.1:8081"))]).unwrap();
+    let (vaults, tls) = super::vaults::runtime_config(&config).await.unwrap();
+    assert!(tls.is_none());
+    let actor = config.actor_config(vaults);
+    assert!(actor.sandbox.is_some());
+    assert!(format!("{:?}", actor.vaults).contains("bridge: false"));
+}
+
+#[test]
+fn bootstrap_does_not_let_rivet_use_the_vault_key_variable() {
+    let encoded = crate::vaults::test_support::fresh_key_env();
+    let result = parse(&[
+        ("PERI_SWARM_VAULTS_ENABLED", Some("true")),
+        ("PERI_SWARM_VAULT_KEY", Some(encoded.as_str())),
+        (RIVET_TOKEN_ENV, Some("PERI_SWARM_VAULT_KEY")),
+    ]);
+    assert!(matches!(
+        result,
+        Err(ConfigError::Invalid {
+            variable: RIVET_TOKEN_ENV,
+            ..
+        })
+    ));
+}
+
 // ── complete configuration ──────────────────────────────────────────────────
 
 #[test]
@@ -184,7 +211,7 @@ fn a_configured_bun_bridge_carries_the_url_and_outer_token() {
         config.bun.base_url.as_ref().map(url::Url::as_str),
         Some("http://127.0.0.1:8081/")
     );
-    let actor = config.actor_config();
+    let actor = config.actor_config(Default::default());
     assert!(actor.sandbox.is_some());
     let rendered = format!("{actor:?}");
     assert!(!rendered.contains("outer-secret"), "{rendered}");
@@ -209,7 +236,7 @@ fn the_bun_url_alias_and_named_token_variable_are_accepted() {
 fn an_unconfigured_bridge_leaves_hosted_requests_to_fail_at_session_creation() {
     let config = parse(&[]).expect("configuration");
     assert!(config.sandbox.is_none());
-    assert!(config.actor_config().sandbox.is_none());
+    assert!(config.actor_config(Default::default()).sandbox.is_none());
 }
 
 #[test]
@@ -315,7 +342,7 @@ fn a_loopback_bun_bridge_still_starts_without_a_token() {
 #[test]
 fn actor_configuration_carries_the_remote_deployment() {
     let config = parse(&[]).expect("configuration");
-    let actor = config.actor_config();
+    let actor = config.actor_config(Default::default());
     assert!(actor.session_store_path.is_none());
     let deployment = actor.session_store.expect("remote deployment");
     assert_eq!(deployment.engine_name(), Some(DEFAULT_STORE_ENGINE));

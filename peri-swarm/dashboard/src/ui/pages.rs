@@ -15,7 +15,7 @@ use crate::ui::widgets::Rows;
 
 use super::{
     empty, metrics, onboarding, query, request_log, session_detail, session_form, session_log,
-    settings,
+    settings, vaults,
 };
 
 /// Extra scratch rows above the viewport used to draw a block that starts just
@@ -81,12 +81,12 @@ pub fn render(
             Page::AgentMetrics => metrics::render_agent(buf, &mut rows, app, hits),
             Page::RequestLog => request_log::render(buf, &mut rows, app, hits),
             Page::Query => query::render(buf, &mut rows, app, hits),
+            Page::Vaults => vaults::render(buf, &mut rows, app, hits),
             // Placeholder pages are reachable but have no data source yet; each
             // renders an honest empty state until a later stage implements it.
             Page::SandboxMetrics
             | Page::Agents
             | Page::Artifacts
-            | Page::Vaults
             | Page::Mcp
             | Page::Automations
             | Page::Nodes => {

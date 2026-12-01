@@ -12,6 +12,11 @@ spec/
 **/node_modules/
 .env
 .env.*
+deploy/.env
+deploy/.env.*
+**/*.crt
+**/*.key
+**/*.pem
 deploy/config/peri-swarm/settings.json
 deploy/peri-swarm-mini/.env
 deploy/peri-swarm-mini/config/settings.json

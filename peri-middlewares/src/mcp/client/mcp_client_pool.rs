@@ -29,6 +29,7 @@ pub struct McpClientPool {
     pub(in crate::mcp) frozen_builtin_mode:
         std::sync::OnceLock<peri_acp_types::builtin_mcp::BuiltinAssemblyMode>,
     pub(in crate::mcp) session_servers: std::sync::OnceLock<HashMap<String, McpServerConfig>>,
+    pub(in crate::mcp) vault_workspace: std::sync::OnceLock<super::super::VaultWorkspaceConnector>,
     pub(super) credential_client:
         std::sync::OnceLock<super::super::auth_store::OAuthCredentialClient>,
     pub(in crate::mcp) builtin_available: std::sync::atomic::AtomicBool,
@@ -270,6 +271,7 @@ impl McpClientPool {
             configuration_snapshot: std::sync::OnceLock::new(),
             frozen_builtin_mode: std::sync::OnceLock::new(),
             session_servers: std::sync::OnceLock::new(),
+            vault_workspace: std::sync::OnceLock::new(),
             credential_client: std::sync::OnceLock::new(),
             builtin_available: std::sync::atomic::AtomicBool::new(true),
             stdio_available: std::sync::atomic::AtomicBool::new(crate::platform::STDIO_TRANSPORT),

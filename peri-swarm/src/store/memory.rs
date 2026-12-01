@@ -12,6 +12,9 @@ use super::{
     SwarmTurnUsageRow, MAX_BINDING_PAGE,
 };
 
+#[path = "memory_vaults.rs"]
+mod vaults;
+
 /// In-memory fake for the S3 ports. Semantics mirror the future remote store:
 /// `(logical_id, seq)` is unique, inputs are insert-if-absent, and rows are
 /// returned in deterministic order.
@@ -58,6 +61,51 @@ struct MemoryState {
     bindings: HashMap<String, SwarmBindingRow>,
     /// `(created_at, turn_id)` is the stable total order used by `turns.list`.
     turns: BTreeMap<String, BTreeMap<(i64, String), SwarmTurnRow>>,
+    vaults: vaults::MemoryVaults,
+}
+
+fn delete_session_rows(state: &mut MemoryState, logical_id: &str) {
+    state.sessions.remove(logical_id);
+    state.vaults.remove_mount(logical_id);
+    state.items.remove(logical_id);
+    state.turns.remove(logical_id);
+    state.inputs.retain(|(session, _), _| session != logical_id);
+    let MemoryState {
+        bindings, sessions, ..
+    } = state;
+    bindings.retain(|env_id, binding| {
+        if binding.logical_id != logical_id {
+            return true;
+        }
+        let survivor = sessions.values().find(|session| {
+            session.environment.kind == EnvironmentKind::OpenAiHosted
+                && session.environment.id.as_ref() == Some(env_id)
+        });
+        if let Some(session) = survivor {
+            binding.logical_id.clone_from(&session.logical_id);
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn apply_session_patch(session: &mut SwarmSessionRow, patch: SwarmSessionPatch) {
+    if let Some(model) = patch.model {
+        session.model = Some(model);
+    }
+    if let Some(mcp_tools) = patch.mcp_tools {
+        session.mcp_tools = mcp_tools;
+    }
+    if let Some(metadata) = patch.metadata {
+        session.metadata = metadata;
+    }
+    if let Some(prompt_cache_options) = patch.prompt_cache_options {
+        session.prompt_cache_options = prompt_cache_options;
+    }
+    if let Some(last_activity_at) = patch.last_activity_at {
+        session.last_activity_at = last_activity_at;
+    }
 }
 
 impl MemoryState {
@@ -188,6 +236,10 @@ impl MemorySwarmStore {
 
 #[async_trait]
 impl SwarmStore for MemorySwarmStore {
+    fn swarm_vaults(&self) -> Result<&dyn super::VaultStore, crate::vaults::VaultError> {
+        Ok(self)
+    }
+
     async fn swarm_upsert_session(&self, row: SwarmSessionRow) -> Result<(), StoreError> {
         let mut state = self.lock();
         if let Some(existing) = state.sessions.get(&row.logical_id) {
@@ -294,7 +346,14 @@ impl SwarmStore for MemorySwarmStore {
             .sessions
             .get_mut(&update.logical_id)
             .ok_or_else(|| StoreError::NotFound(format!("session {}", update.logical_id)))?;
-        session.state = update.state;
+        if !matches!(
+            session.state,
+            crate::domain::SessionState::VaultStopUnconfirmed
+                | crate::domain::SessionState::VaultMutating
+                | crate::domain::SessionState::VaultOpening
+        ) {
+            session.state = update.state;
+        }
         session.last_item_seq = update.last_item_seq;
         session.last_activity_at = update.last_activity_at;
         Ok(())
@@ -306,21 +365,7 @@ impl SwarmStore for MemorySwarmStore {
             .sessions
             .get_mut(&patch.logical_id)
             .ok_or_else(|| StoreError::NotFound(format!("session {}", patch.logical_id)))?;
-        if let Some(model) = patch.model {
-            session.model = Some(model);
-        }
-        if let Some(mcp_tools) = patch.mcp_tools {
-            session.mcp_tools = mcp_tools;
-        }
-        if let Some(metadata) = patch.metadata {
-            session.metadata = metadata;
-        }
-        if let Some(prompt_cache_options) = patch.prompt_cache_options {
-            session.prompt_cache_options = prompt_cache_options;
-        }
-        if let Some(last_activity_at) = patch.last_activity_at {
-            session.last_activity_at = last_activity_at;
-        }
+        apply_session_patch(session, patch);
         Ok(())
     }
 
@@ -385,28 +430,7 @@ impl SwarmStore for MemorySwarmStore {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let mut state = self.lock();
-        state.sessions.remove(logical_id);
-        state.items.remove(logical_id);
-        state.turns.remove(logical_id);
-        state.inputs.retain(|(session, _), _| session != logical_id);
-        let MemoryState {
-            bindings, sessions, ..
-        } = &mut *state;
-        bindings.retain(|env_id, binding| {
-            if binding.logical_id != logical_id {
-                return true;
-            }
-            let survivor = sessions.values().find(|session| {
-                session.environment.kind == EnvironmentKind::OpenAiHosted
-                    && session.environment.id.as_ref() == Some(env_id)
-            });
-            if let Some(session) = survivor {
-                binding.logical_id.clone_from(&session.logical_id);
-                true
-            } else {
-                false
-            }
-        });
+        delete_session_rows(&mut state, logical_id);
         #[cfg(test)]
         if let Some((row, binding)) = replacement {
             state.sessions.insert(row.logical_id.clone(), row);
@@ -529,7 +553,14 @@ impl SwarmStore for MemorySwarmStore {
                 .sessions
                 .get_mut(&update.logical_id)
                 .ok_or_else(|| StoreError::NotFound(format!("session {}", update.logical_id)))?;
-            session.state = update.state;
+            if !matches!(
+                session.state,
+                crate::domain::SessionState::VaultStopUnconfirmed
+                    | crate::domain::SessionState::VaultMutating
+                    | crate::domain::SessionState::VaultOpening
+            ) {
+                session.state = update.state;
+            }
             session.last_item_seq = update.last_item_seq;
             session.last_activity_at = update.last_activity_at;
         }

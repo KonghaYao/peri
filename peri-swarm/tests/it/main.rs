@@ -5,6 +5,7 @@
 
 mod actor_runtime_test;
 mod http_contract_test;
+mod http_vaults_test;
 mod items_pagination_test;
 mod mcp_injection_test;
 mod openai_compat_test;
@@ -12,10 +13,12 @@ mod openai_environments_test;
 mod openai_hosted_test;
 mod rivet_actor_test;
 mod session_resources_test;
+mod session_vaults;
 mod state_store_failure_test;
 mod state_store_none_delete_test;
 mod state_store_support;
 mod state_store_test;
+mod state_store_vaults_test;
 mod streaming_test;
 mod subagents_test;
 mod telemetry_test;

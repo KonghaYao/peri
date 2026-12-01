@@ -353,6 +353,7 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
             model: None,
             channel_capacity: 512,
             sandbox: None,
+            vaults: Default::default(),
         },
     ));
     let store: Arc<dyn SwarmStore> = deployment.store();
@@ -431,6 +432,8 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
             initial_input: Some("hello".to_owned()),
             environment: EnvironmentKind::None,
             environment_id: None,
+            vault_ids: peri_swarm::vaults::session::VaultIds::Keep,
+            vault_allowed_domains: None,
             root_session_id: None,
             defer_initial_turn: false,
         })
@@ -495,6 +498,8 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
             initial_input: None,
             environment: EnvironmentKind::None,
             environment_id: None,
+            vault_ids: peri_swarm::vaults::session::VaultIds::Keep,
+            vault_allowed_domains: None,
             root_session_id: Some(reserved.clone()),
             defer_initial_turn: false,
         })
@@ -519,6 +524,8 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
             initial_input: None,
             environment: EnvironmentKind::None,
             environment_id: None,
+            vault_ids: peri_swarm::vaults::session::VaultIds::Keep,
+            vault_allowed_domains: None,
             root_session_id: None,
             defer_initial_turn: false,
         })
@@ -549,6 +556,8 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
             initial_input: None,
             environment: EnvironmentKind::None,
             environment_id: None,
+            vault_ids: peri_swarm::vaults::session::VaultIds::Keep,
+            vault_allowed_domains: None,
             root_session_id: None,
             defer_initial_turn: false,
         })
@@ -861,6 +870,7 @@ async fn an_attaching_registry_recovers_actors_started_by_the_spawning_registry(
             model: None,
             channel_capacity: 512,
             sandbox: None,
+            vaults: Default::default(),
         },
     ));
     let store: Arc<dyn SwarmStore> = deployment.store();
@@ -892,6 +902,8 @@ async fn an_attaching_registry_recovers_actors_started_by_the_spawning_registry(
             initial_input: Some("hello".to_owned()),
             environment: EnvironmentKind::None,
             environment_id: None,
+            vault_ids: peri_swarm::vaults::session::VaultIds::Keep,
+            vault_allowed_domains: None,
             root_session_id: None,
             defer_initial_turn: false,
         })

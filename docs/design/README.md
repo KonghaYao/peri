@@ -52,7 +52,7 @@ draft、proposal、可行性探查、审计报告和未采纳方案不进入本�
 | System Reminder | [system-reminder.md](system-reminder.md) | canonical DTO、可信生产、队列/持久化、ACP/TUI 投影与 legacy fallback |
 | Beta Flag 系统 | [beta-flags.md](beta-flags.md) | 注册表、`config.betas` 配置面投影与装配期消费注入；不做远程下发、灰度与会话内热生效，安全与兼容语义不使用 flag；验收记录与剩余跟进项见 [2026-10-08 实施 issue](../../spec/issues/2026-10-08-beta-flags-implementation.md) |
 | Peri SDK Chat | [peri-sdk-chat.md](peri-sdk-chat.md) | `ChatManager`/`ChatService`/`ChatUserAction`/`PeriInstance`/`ChatView` 与 `ChatReplica` 的职责、事实/同步、宿主与关闭边界；公开入口见 [TS SDK 索引](../code-index/peri-ts-sdk.md) |
-| Swarm 管理 TUI | [peri-swarm-dashboard.md](peri-swarm-dashboard.md) | 单网关 HTTP 客户端的终端管理面：凭据引导、会话日志/详情与动作、设置、Observability 配置与 Core/Agent/Request/Query 观测页；13 页中 Sandbox metrics 与资源类页面为有意空页 |
+| Swarm 管理 TUI | [peri-swarm-dashboard.md](peri-swarm-dashboard.md) | 单网关 HTTP 客户端的终端管理面：凭据引导、会话日志/详情与动作、设置、Observability 配置、Core/Agent/Request/Query 观测页与只读 Vaults 页；Sandbox metrics、Agents、Artifacts、MCP、Automations、Nodes 仍是带能力说明的空页 |
 
 ## 已批准目标设计
 
@@ -73,6 +73,7 @@ draft、proposal、可行性探查、审计报告和未采纳方案不进入本�
 | Swarm 事件日志粒度 | [peri-swarm.md §9](peri-swarm.md#9-已批准目标事件日志粒度与回放置位已实施) | 文本/推理按 item 合并落库、`tool`/`approval` 保持逐帧、实时 delta 帧不带 seq、回放真源固定 PostgreSQL 且不引入 Redis；已实施，验收见 [active spec](../../spec/issues/2026-11-26-swarm-event-log-granularity.md) |
 | Peri Swarm 本地开发宿主 | [peri-swarm.md](peri-swarm.md) | 五路由 HTTP 面、Rivet actor、Peri 会话库与独立 Swarm 状态库（均为 PostgreSQL）、Bun 沙箱与 MCP 注入、仅杀 Rust 的 reattach；副本组与外部 engine 配置（默认 loopback，显式非 loopback 开关）；本地验收见[验收记录](../verification/peri-swarm-local-dev.md)与[状态库迁移](../verification/peri-swarm-postgres-state-2026-11-24.md)，跨机、TLS、单 engine 多副本与规模未验收 |
 | LLM 网关与注册面 | [peri-swarm-llm-gateway.md](peri-swarm-llm-gateway.md) | 单租户信任域；完整 Compose 范围，`peri-swarm-mini` 暂不接入；契约面 / 适配器面分离；外部只选 profile 别名；Respan 仅为首个适配器；部署层已接入，注册面 API 未实现，进度与差异见 [active issue](../../spec/issues/2026-11-29-swarm-llm-gateway.md) |
+| Peri Swarm Vaults | [peri-swarm.md §4.8](peri-swarm.md#48-vault-公开面) | 只支持 `environment_variable`；凭据与挂载快照 AES-256-GCM、离线 `vault-rekey`、私有 UDS 注入、会话 `vault_ids` 装配与只读 Dashboard；本机实现与契约测试完成，未部署/未做 Linux、TLS、真实 provider 或 dogfood 验收 |
 
 ## 维护要求
 

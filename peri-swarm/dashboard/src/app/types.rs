@@ -108,6 +108,7 @@ impl Page {
                 | Page::SessionLog
                 | Page::RequestLog
                 | Page::Query
+                | Page::Vaults
                 | Page::Settings
         )
     }
@@ -398,6 +399,8 @@ pub enum ActionId {
     RefreshAgentMetrics,
     /// Request log: refetch the current page.
     RefreshRequestLog,
+    /// Vaults: refetch the visible page.
+    RefreshVaults,
     /// Query page: run the statement in the editor.
     RunQuery,
 }
@@ -537,6 +540,22 @@ pub enum Intent {
     QueryPagePrev,
     /// Query page: show the next result page.
     QueryPageNext,
+    /// Vaults: refetch the visible list or credential page.
+    RefreshVaults,
+    /// Vaults: open one vault's read-only detail.
+    OpenVault(String),
+    /// Vaults: leave the detail and return to the list.
+    CloseVault,
+    /// Vaults: show the previous list page.
+    VaultsPagePrev,
+    /// Vaults: show the next list page.
+    VaultsPageNext,
+    /// Vaults detail: show the previous credential page.
+    CredentialPagePrev,
+    /// Vaults detail: show the next credential page.
+    CredentialPageNext,
+    /// Vaults detail: select one credential row.
+    SelectCredentialRow(String),
     /// Session detail: select a tab.
     SelectDetailTab(DetailTab),
     /// Create form: append a metadata row.
@@ -771,6 +790,30 @@ pub enum Effect {
         generation: u64,
         /// Session id.
         session_id: String,
+    },
+    /// Fetch one Vault-list page.
+    ListVaults {
+        /// UI epoch.
+        epoch: u64,
+        /// Vaults generation; responses from older generations are discarded.
+        generation: u64,
+        /// Page size.
+        limit: u32,
+        /// Cursor; `None` fetches the first page.
+        after: Option<String>,
+    },
+    /// Fetch one credential-list page for a Vault.
+    ListVaultCredentials {
+        /// UI epoch.
+        epoch: u64,
+        /// Credentials generation.
+        generation: u64,
+        /// Vault id.
+        vault_id: String,
+        /// Page size.
+        limit: u32,
+        /// Cursor; `None` fetches the first page.
+        after: Option<String>,
     },
     /// Fetch one items page for the detail timeline.
     ListItems {

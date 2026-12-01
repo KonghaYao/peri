@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 
 use super::*;
 
+#[path = "api_test/vaults.rs"]
+mod vaults;
+
 // ---------------------------------------------------------------------------
 // Minimal one-request-per-connection HTTP gateway for wire-level assertions.
 // ---------------------------------------------------------------------------

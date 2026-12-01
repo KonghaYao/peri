@@ -4,6 +4,11 @@ use std::time::Duration;
 
 use url::Url;
 
+#[path = "config_vaults.rs"]
+mod vaults;
+pub(crate) use vaults::load_rekey_keys;
+pub use vaults::VaultConfig;
+
 pub const API_KEY_ENV: &str = "PERI_SWARM_API_KEY";
 pub const BIND_ENV: &str = "PERI_SWARM_BIND";
 /// Explicit opt-in for a non-loopback gateway bind (M1). Bearer is still the

@@ -49,6 +49,19 @@ EXPOSE 8080
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/peri-swarm-entrypoint.sh"]
 
+# 只有 Vaults overlay 使用此目标；普通镜像不准备私桥目录或读取 TLS 文件。
+FROM peri-swarm AS peri-swarm-vaults
+
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssl \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0700 -o 10001 -g 10001 /run/peri-vault
+COPY --chmod=0755 deploy/images/peri-swarm-vaults-entrypoint.sh /usr/local/bin/peri-swarm-vaults-entrypoint.sh
+
+USER 10001:10001
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/peri-swarm-vaults-entrypoint.sh"]
+
 # ---------------------------------------------------------------------------
 # peri-sandbox: the standalone sandbox executor (Bun swarm service + Peri).
 #
@@ -142,3 +155,14 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=12 \
 
 # tini is PID 1 so the Bun service gets SIGTERM and can close every sandbox.
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/bun", "run", "/app/src/swarm/main.ts"]
+
+# 安装候选 Vault SRT patch；预置私桥与出站 CA 的独立挂载点。
+FROM peri-sandbox AS peri-sandbox-vaults
+
+USER root
+RUN install -d -m 0700 -o 10001 -g 10001 /run/peri-vault /run/peri-vault-ca \
+    && bun scripts/patch-srt-vault.mjs
+USER 10001:10001
+
+# 保持未传 --target 时的默认产物为普通 sandbox 镜像。
+FROM peri-sandbox AS default

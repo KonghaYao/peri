@@ -12,11 +12,15 @@
 
 mod memory;
 mod postgres;
+mod vaults;
+
+pub use vaults::VaultStore;
 
 use async_trait::async_trait;
 pub use memory::MemorySwarmStore;
 pub use postgres::{
-    SwarmStateError, SwarmStateStore, SwarmStateStoreConfig, SWARM_STATE_SCHEMA_VERSION,
+    SwarmStateError, SwarmStateStore, SwarmStateStoreConfig, VaultRekeyError, VaultRekeyOutcome,
+    SWARM_STATE_SCHEMA_VERSION,
 };
 use serde_json::Value;
 
@@ -345,13 +349,15 @@ pub struct SwarmBindingRow {
 
 /// Async storage port consumed by the actor-side service (S4+) and S6.
 ///
-/// Every method is scoped by `logical_id` except
-/// [`SwarmStore::swarm_turn_usage_window`], the one bounded cross-session read
-/// the Agent-metrics report needs. There is no generic SQL surface.
-/// Implementations must surface conflicts instead of renumbering or
-/// overwriting rows.
+/// Session writes are scoped by `logical_id`. Deployment-level Vaults use
+/// the narrow [`VaultStore`] view over the same state and transactions.
+/// Implementations must surface conflicts instead of silently overwriting rows.
 #[async_trait]
 pub trait SwarmStore: Send + Sync {
+    fn swarm_vaults(&self) -> Result<&dyn VaultStore, crate::vaults::VaultError> {
+        Err(crate::vaults::VaultError::Unavailable)
+    }
+
     async fn swarm_upsert_session(&self, row: SwarmSessionRow) -> Result<(), StoreError>;
     /// Atomically claim a new hosted session identity and attach its environment.
     /// An identity conflict must leave the existing environment binding intact.
@@ -380,7 +386,7 @@ pub trait SwarmStore: Send + Sync {
     /// Delete every Swarm-owned row of one session.
     ///
     /// The implementation must delete `swarm_sessions`, `swarm_items`,
-    /// `swarm_inputs`, `swarm_turns` and `swarm_bindings` as one unit: a
+    /// `swarm_inputs`, `swarm_turns`, `swarm_bindings` and any Vault mount as one unit: a
     /// partial delete that reports success is a contract violation.
     async fn swarm_delete_session(&self, logical_id: &str) -> Result<(), StoreError>;
 

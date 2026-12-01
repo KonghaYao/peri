@@ -50,6 +50,28 @@ pub enum ErrorCode {
     PassthroughDisabled,
     /// The model gateway is rate limiting the deployment.
     RateLimited,
+    // Vault REST 契约。未知代码不在旧信封里出现；Vault 投影只输出这些固定值。
+    UnknownVault,
+    UnknownCredential,
+    UnknownSession,
+    UnsupportedCredentialAuth,
+    VaultQuotaExceeded,
+    VaultsDisabled,
+    VaultKeyUnavailable,
+    VaultCredentialUnavailable,
+    VaultSnapshotUnavailable,
+    VaultStorageUnavailable,
+    VaultRequiresHostedEnvironment,
+    VaultNetworkUnsupported,
+    VaultHostNotAllowed,
+    VaultSecretNameConflict,
+    VaultEnvironmentInUse,
+    VaultRuntimeUnavailable,
+    VaultSandboxStartFailed,
+    MethodNotAllowed,
+    BodyTooLarge,
+    QueryTooLarge,
+    UnsupportedMediaType,
 }
 
 impl ErrorCode {
@@ -98,6 +120,27 @@ impl ErrorCode {
             Self::ModelNotFound => "model_not_found",
             Self::PassthroughDisabled => "passthrough_disabled",
             Self::RateLimited => "rate_limited",
+            Self::UnknownVault => "unknown_vault",
+            Self::UnknownCredential => "unknown_credential",
+            Self::UnknownSession => "unknown_session",
+            Self::UnsupportedCredentialAuth => "unsupported_credential_auth",
+            Self::VaultQuotaExceeded => "vault_quota_exceeded",
+            Self::VaultsDisabled => "vaults_disabled",
+            Self::VaultKeyUnavailable => "vault_key_unavailable",
+            Self::VaultCredentialUnavailable => "vault_credential_unavailable",
+            Self::VaultSnapshotUnavailable => "vault_snapshot_unavailable",
+            Self::VaultStorageUnavailable => "vault_storage_unavailable",
+            Self::VaultRequiresHostedEnvironment => "vault_requires_hosted_environment",
+            Self::VaultNetworkUnsupported => "vault_network_unsupported",
+            Self::VaultHostNotAllowed => "vault_host_not_allowed",
+            Self::VaultSecretNameConflict => "vault_secret_name_conflict",
+            Self::VaultEnvironmentInUse => "vault_environment_in_use",
+            Self::VaultRuntimeUnavailable => "vault_runtime_unavailable",
+            Self::VaultSandboxStartFailed => "vault_sandbox_start_failed",
+            Self::MethodNotAllowed => "method_not_allowed",
+            Self::BodyTooLarge => "body_too_large",
+            Self::QueryTooLarge => "query_too_large",
+            Self::UnsupportedMediaType => "unsupported_media_type",
         }
     }
 }
@@ -110,7 +153,9 @@ pub enum ErrorKind {
     Unauthorized,
     NotFound,
     Conflict,
+    MethodNotAllowed,
     PayloadTooLarge,
+    UriTooLong,
     UnsupportedMediaType,
     Unprocessable,
     NotImplemented,
@@ -176,13 +221,12 @@ impl SwarmError {
     }
 
     #[must_use]
-    pub fn unsupported_beta(value: &str) -> Self {
+    pub fn unsupported_beta() -> Self {
         Self::new(
             ErrorKind::BadRequest,
             ErrorCode::UnsupportedBeta,
             "OpenAI-Beta must be agents=v1",
         )
-        .with_details(serde_json::json!({ "received": value }))
     }
 
     #[must_use]
@@ -355,14 +399,19 @@ impl SwarmError {
 
     #[must_use]
     pub fn unsupported_environment(kind: &str) -> Self {
+        let received = match kind {
+            "self_hosted" => Some("self_hosted"),
+            "none with environment_id" => Some("none with environment_id"),
+            _ => None,
+        };
         Self::new(
             ErrorKind::Unprocessable,
             ErrorCode::UnsupportedEnvironment,
             "environment type is outside this deployment's supported range",
         )
-        .with_details(
-            serde_json::json!({ "received": kind, "supported": ["none", "openai_hosted"] }),
-        )
+        .with_details(serde_json::json!({
+            "field": "environment.type", "received": received, "supported": ["none", "openai_hosted"]
+        }))
     }
 
     /// One create field this deployment cannot honor.

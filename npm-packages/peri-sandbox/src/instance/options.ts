@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
+import { normalizeVaultHost } from '../vault/credentials.js';
 import { SandboxError, type SandboxProfile, type SandboxSettings, type StartSandboxOptions } from './types.js';
 
 export const sandboxIdPattern = /^sbx_[a-f0-9]{32}$/;
@@ -9,17 +10,51 @@ export const sandboxIdPattern = /^sbx_[a-f0-9]{32}$/;
 const absolute = z
   .string()
   .refine((path) => isAbsolute(path) && resolve(path) === path, 'must be a normalized absolute path');
-const domain = z
-  .string()
-  .regex(/^(?=.{1,253}$)[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?)*$/i);
+const domainName = /^(?=.{1,253}$)[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?)*$/i;
+function isVaultDomainPattern(value: string): boolean {
+  const [pattern, port, extra] = value.split(':');
+  const host = pattern.startsWith('*.') ? pattern.slice(2) : pattern;
+  return (
+    value === value.trim() &&
+    extra === undefined &&
+    domainName.test(host) &&
+    (port === undefined || (/^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65_535))
+  );
+}
+const exactVaultHost = z.string().refine((value) => {
+  try {
+    normalizeVaultHost(value, 'vaultCredentialHosts entry');
+    return true;
+  } catch {
+    return false;
+  }
+}, 'must be an exact DNS name or IPv4 address without wildcard, port or scheme');
 
 export const profileSchema = z.strictObject({
-  allowedDomains: z.array(domain).default([]),
+  allowedDomains: z.array(z.string().regex(domainName)).default([]),
   runtimeReadPaths: z.array(absolute),
   memoryMax: z.string().regex(/^[1-9]\d*[KMGT]$/),
   tasksMax: z.number().int().positive().safe(),
   cpuQuota: z.string().regex(/^[1-9]\d*%$/),
+  vaultCredentialHosts: z
+    .array(exactVaultHost)
+    .max(64)
+    .refine((hosts) => new Set(hosts.map((host) => host.toLowerCase())).size === hosts.length, 'duplicate host')
+    .optional(),
 });
+
+// Vault 部署规则只作为编译上限；普通 profile 仍只接受域名。
+const vaultProfileSchema = profileSchema.extend({
+  allowedDomains: z
+    .array(z.string().refine(isVaultDomainPattern, 'must be a domain or strict subdomain pattern with an optional port'))
+    .default([]),
+});
+
+function profilesSchema(profile: typeof profileSchema) {
+  return z
+    .record(z.string().min(1), profile)
+    .refine((profiles) => Object.keys(profiles).length > 0, 'at least one profile required');
+}
 
 export const settingsSchema = z.strictObject({
   sandboxesRoot: absolute,
@@ -30,12 +65,12 @@ export const settingsSchema = z.strictObject({
     .string()
     .regex(/^[a-z][a-z0-9-]*-$/)
     .optional(),
-  profiles: z
-    .record(z.string().min(1), profileSchema)
-    .refine((profiles) => Object.keys(profiles).length > 0, 'at least one profile required'),
+  profiles: profilesSchema(profileSchema),
   startupTimeoutMs: z.number().int().positive().optional(),
   stopTimeoutMs: z.number().int().positive().optional(),
 });
+
+const vaultSettingsSchema = settingsSchema.extend({ profiles: profilesSchema(vaultProfileSchema) });
 
 export const DEFAULT_STARTUP_TIMEOUT_MS = 45_000;
 export const DEFAULT_STOP_TIMEOUT_MS = 15_000;
@@ -68,9 +103,19 @@ export function parseProfile(value: unknown, description = 'profile'): SandboxPr
   }
 }
 
-export function parseSettings(value: unknown): SandboxSettings {
+export type SettingsProfileMode = 'ordinary' | 'vault' | 'swarm-with-vault';
+
+export function parseSettings(value: unknown, mode: SettingsProfileMode = 'ordinary'): SandboxSettings {
   try {
-    return settingsSchema.parse(value);
+    if (mode === 'ordinary') return settingsSchema.parse(value);
+    const settings = vaultSettingsSchema.parse(value);
+    if (mode === 'swarm-with-vault') {
+      // 共享设置里的 Vault 上限不能扩张普通 TCP sandbox 的出网策略。
+      for (const profile of Object.values(settings.profiles)) {
+        profile.allowedDomains = profile.allowedDomains.filter((domain) => domainName.test(domain));
+      }
+    }
+    return settings;
   } catch (error) {
     throw invalidOptions('sandbox settings', error);
   }
