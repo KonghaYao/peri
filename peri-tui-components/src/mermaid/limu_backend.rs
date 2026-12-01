@@ -46,7 +46,11 @@ pub struct LimuBudget {
     pub max_source_utf16: usize,
     /// 解析边数上限。
     pub max_edges: usize,
-    /// 场景条目上限。
+    /// 场景条目上限：layout 完成后、draw 之前的门。
+    ///
+    /// 它限制绘制阶段的条目规模，不约束 layout 时间或内存——layout 的输入
+    /// 规模由 [`Self::max_source_utf16`] 与 [`Self::max_edges`] 在 parse 阶段
+    /// 收紧。dense 非 flowchart 图的 layout 成本见 release 延迟验收。
     pub max_scene_items: usize,
     /// 绘制网格上限。
     pub max_draw_cells: usize,
@@ -242,7 +246,8 @@ pub fn render_limu(source: &str, width: u16) -> Result<String, LimuRenderError> 
     render_limu_with(source, width, LimuBudget::default())
 }
 
-/// 带显式预算的整图渲染：预算门在 layout 后、draw 前检查场景条目与网格规模。
+/// 带显式预算的整图渲染：parse 阶段收紧文本/边数，layout 后、draw 前检查
+/// 场景条目与网格规模。layout 不在条目门之前重复执行。
 pub fn render_limu_with(
     source: &str,
     width: u16,
@@ -252,7 +257,9 @@ pub fn render_limu_with(
     draw_scene(&scene, budget)
 }
 
-/// 解析并布局，返回场景；场景条目超过预算时直接失败，不进入绘制。
+/// 解析并布局，返回场景。parse 阶段由文本/边数上限约束输入规模；layout 会
+/// 完整执行，`max_scene_items` 只在返回前决定是否继续进入绘制，不限制 layout
+/// 本身的耗时或内存。
 pub fn layout_scene(
     source: &str,
     width: u16,

@@ -242,7 +242,7 @@ fn every_default_limu_diagram_first_frame_p95_stays_under_150ms() {
     assert_eq!(TYPES.len(), 25, "limu-ascii 可画的 25 类逐类采样");
     for (name, source, mode) in TYPES {
         assert_eq!(
-            engine::policy().engine_for(*mode),
+            limu_policy().engine_for(*mode),
             RenderEngine::Limu,
             "{name} 默认后端不是 limu"
         );

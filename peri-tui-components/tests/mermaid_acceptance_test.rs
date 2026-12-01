@@ -144,17 +144,36 @@ fn all_samples_render_at_all_widths_with_their_labels() {
                 "{} @{width} 是空帧",
                 sample.name
             );
-            if let Some(total) = inline.clipped() {
-                assert_eq!(
-                    inline.lines().len(),
-                    overview::OVERVIEW_ROW_BUDGET - 1,
-                    "{} @{width} 裁剪帧必须保留 20 行（总 {total} 行）",
-                    sample.name
-                );
-            }
+            // 详情全图不裁剪；内联是否裁剪由「全图高度 + 图型」独立判定，
+            // 不依赖 `inline.clipped()` 自身，避免裁剪与元数据一起回归时漏检。
             let full = policy
                 .render_full(sample.source, mode, width)
                 .unwrap_or_else(|error| panic!("{} full @{width}: {error}", sample.name));
+            let expect_clipped = expected == RenderEngine::Limu
+                && mode != DiagramMode::Flowchart
+                && full.lines().len() > overview::OVERVIEW_ROW_BUDGET;
+            match (inline.clipped(), expect_clipped) {
+                (Some(total), true) => {
+                    assert_eq!(
+                        total,
+                        full.lines().len(),
+                        "{} @{width} 裁剪总数必须等于全图行数",
+                        sample.name
+                    );
+                    assert_eq!(
+                        inline.lines().len(),
+                        overview::OVERVIEW_ROW_BUDGET - 1,
+                        "{} @{width} 裁剪帧必须保留 20 行（总 {total} 行）",
+                        sample.name
+                    );
+                }
+                (None, false) => {}
+                (clipped, _) => panic!(
+                    "{} @{width} 的裁剪状态与全图高度不符: clipped={clipped:?}, full={} 行",
+                    sample.name,
+                    full.lines().len()
+                ),
+            }
             // 详情全图不裁剪；标签在窄列可能折行，按去空白后的字符序列核对。
             let text = full.lines().join("\n");
             let flat = flattened(&text);
