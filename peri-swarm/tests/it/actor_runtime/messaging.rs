@@ -22,6 +22,7 @@ async fn in_process_acp_session_projects_turns_steering_cancel_and_paging() {
             model: None,
             channel_capacity: 512,
             sandbox: None,
+            vaults: Default::default(),
         },
     ));
     let logical = LogicalId::parse("agent-s4-e2e").expect("logical id");
@@ -42,6 +43,8 @@ async fn in_process_acp_session_projects_turns_steering_cancel_and_paging() {
             initial_input: Some("hello".to_owned()),
             environment: EnvironmentKind::None,
             environment_id: None,
+            vault_ids: peri_swarm::vaults::session::VaultIds::Keep,
+            vault_allowed_domains: None,
             root_session_id: None,
             defer_initial_turn: false,
         })
@@ -549,6 +552,7 @@ async fn model_unavailable_is_a_diagnosable_error() {
             model: None,
             channel_capacity: 16,
             sandbox: None,
+            vaults: Default::default(),
         },
     );
     let logical = LogicalId::parse("agent-s4-no-model").expect("logical id");
@@ -564,6 +568,8 @@ async fn model_unavailable_is_a_diagnosable_error() {
             initial_input: None,
             environment: EnvironmentKind::None,
             environment_id: None,
+            vault_ids: peri_swarm::vaults::session::VaultIds::Keep,
+            vault_allowed_domains: None,
             root_session_id: None,
             defer_initial_turn: false,
         })
