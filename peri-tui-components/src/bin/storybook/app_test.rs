@@ -407,14 +407,18 @@ fn narrow_sidebar_rows_stay_inside_the_border_and_keep_the_variant_count() {
     }
 
     // 滚轮滚出 variant 行后，这些行同样截断在边框内。
+    // story 数量随 Storybook 增长，滚到 variant 段为止而不是固定次数。
     let nav = app.metrics.nav_area;
-    for _ in 0..3 {
+    for _ in 0..STORIES.len() {
         handle_mouse(
             &mut app,
             mouse(MouseEventKind::ScrollDown, nav.x + 1, nav.y + 1),
         );
+        let _ = dump_screen(&mut app, 40, 10);
+        if app.metrics.variant_rows.height > 0 {
+            break;
+        }
     }
-    let _ = dump_screen(&mut app, 40, 10);
     let rows = app.metrics.variant_rows;
     assert!(rows.height > 0, "滚轮后显示 variant 行");
     let buffer = dump_buffer(&mut app, 40, 10);
