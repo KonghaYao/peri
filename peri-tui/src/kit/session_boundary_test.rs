@@ -183,3 +183,50 @@ fn session_boundary_resets_stale_program_status() {
     *atoms::ACTIVE_SESSION_ID.state().write() = old_active;
     atoms::PROGRAM_STATUS.set(old_status);
 }
+
+#[test]
+#[serial]
+fn session_boundary_clears_the_mermaid_detail_and_full_state() {
+    use peri_tui_components::mermaid::engine::RenderEngine;
+    use peri_tui_components::mermaid::stream::DiagramMode;
+
+    use crate::kit::markdown::{MermaidFenceKey, MermaidMessageIdentity, MermaidMessageRef};
+    use crate::kit::mermaid::{FullState, MERMAID_DETAIL, MERMAID_FULL, MermaidDetail};
+
+    let old_active = atoms::ACTIVE_SESSION_ID.state().read().clone();
+    *atoms::ACTIVE_SESSION_ID.state().write() = "old-session".to_string();
+    let key = MermaidFenceKey {
+        message: MermaidMessageIdentity {
+            session_id: "old-session".to_string(),
+            message: MermaidMessageRef::Persistent("m1".to_string()),
+        },
+        open_start: 0,
+    };
+    *MERMAID_DETAIL.state().write() = Some(MermaidDetail {
+        key,
+        source: "flowchart LR\nA-->B\n".to_string(),
+        width: 80,
+        mode: DiagramMode::Flowchart,
+        overview: None,
+        overview_error: None,
+        slot: None,
+        vm_hash: None,
+    });
+    *MERMAID_FULL.state().write() = FullState::Pending {
+        width: 80,
+        engine: RenderEngine::Limu,
+    };
+
+    super::project_session_boundary(Some("next-session"));
+
+    assert!(
+        MERMAID_DETAIL.state().read().is_none(),
+        "切会话必须清空图详情身份"
+    );
+    assert!(
+        matches!(*MERMAID_FULL.state().read(), FullState::Idle),
+        "切会话必须让在跑/排队的全图任务失效"
+    );
+
+    *atoms::ACTIVE_SESSION_ID.state().write() = old_active;
+}

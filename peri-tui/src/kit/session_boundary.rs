@@ -119,6 +119,8 @@ fn project_session_boundary_inner(target_session_id: Option<&str>, retire_histor
         panel_registry::close_panel(PanelKind::Workflow);
         panel_registry::close_panel(PanelKind::MermaidDiagram);
         *crate::kit::mermaid::MERMAID_DETAIL.state().write() = None;
+        // 详情身份清空后全图任务必须同步失效：在跑的旧结果不能跨会话发布。
+        crate::kit::mermaid::invalidate_full();
         crate::kit::mermaid::select_action(None);
     }
     input_history::reset_history_cursor();

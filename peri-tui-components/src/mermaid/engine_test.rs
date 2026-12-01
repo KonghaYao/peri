@@ -5,6 +5,7 @@ use super::{
     SEQUENCE_ENGINE_ENV, Surface, engine_for, render_with,
 };
 use crate::mermaid::frame::{FailureKind, render_source};
+use crate::mermaid::layout::{MAX_LAYOUT_OUTPUT_BYTES, MAX_LAYOUT_SOURCE_BYTES};
 use crate::mermaid::overview::{self, OVERVIEW_ROW_BUDGET};
 use crate::mermaid::stream::DiagramMode;
 
@@ -124,6 +125,37 @@ fn block_is_only_detected_when_limu_is_selected() {
             DiagramMode::Sequence
         );
     }
+}
+
+#[test]
+fn full_surface_rejects_oversized_sources_before_rendering() {
+    // 128 KiB 以上源码在解析前由全图门拒绝；两个后端同一口径。
+    let mut source = String::from("flowchart LR\n");
+    source.push_str(&"A-->B\n".repeat(MAX_LAYOUT_SOURCE_BYTES / 6 + 8));
+    assert!(source.len() > MAX_LAYOUT_SOURCE_BYTES);
+    for engine in [RenderEngine::Limu, RenderEngine::MermaidText] {
+        let error = render_with(engine, &source, DiagramMode::Flowchart, 80, Surface::Full)
+            .expect_err("全图不得渲染超预算源码");
+        assert_eq!(error.kind(), FailureKind::Budget, "{engine:?}");
+        assert!(!error.reason().contains('\n'), "{engine:?}");
+    }
+}
+
+#[test]
+fn full_surface_output_gate_maps_to_a_short_budget_reason() {
+    assert!(super::enforce_full_source_budget(MAX_LAYOUT_SOURCE_BYTES).is_ok());
+    let error =
+        super::enforce_full_source_budget(MAX_LAYOUT_SOURCE_BYTES + 1).expect_err("超出源码上限");
+    assert_eq!(error.kind(), FailureKind::Budget);
+    assert!(!error.reason().contains('\n'));
+
+    // 2 MiB 输出在 limu 的 1M 格绘制门内实际不可达；直接核对输出门本身，
+    // 保证两个后端共用同一上限、失败仍是短 `Budget` 原因。
+    assert!(super::enforce_full_output_budget(MAX_LAYOUT_OUTPUT_BYTES).is_ok());
+    let error =
+        super::enforce_full_output_budget(MAX_LAYOUT_OUTPUT_BYTES + 1).expect_err("超出输出上限");
+    assert_eq!(error.kind(), FailureKind::Budget);
+    assert!(!error.reason().contains('\n'));
 }
 
 #[test]

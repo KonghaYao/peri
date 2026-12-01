@@ -367,10 +367,41 @@ fn render_with(
     width: usize,
     surface: Surface,
 ) -> Result<RenderOutput, RenderFailure> {
-    match engine {
+    // 详情全图与聊天内联遵守同一组几何预算（A2/§4.3）：源码上限在解析前、
+    // 输出上限在排版后。超限只回短 `Budget` 原因，不交给 UI 缓存。
+    if surface == Surface::Full {
+        enforce_full_source_budget(source.len())?;
+    }
+    let output = match engine {
         RenderEngine::MermaidText => render_mermaid_text(source, mode, width, surface),
         RenderEngine::Limu => render_limu(source, mode, width, surface),
+    }?;
+    if surface == Surface::Full {
+        enforce_full_output_budget(super::layout::geometry_bytes(output.lines()))?;
     }
+    Ok(output)
+}
+
+/// 详情全图源码上限：与预览调度使用同一个 `MAX_LAYOUT_SOURCE_BYTES`。
+fn enforce_full_source_budget(bytes: usize) -> Result<(), RenderFailure> {
+    if bytes > super::layout::MAX_LAYOUT_SOURCE_BYTES {
+        return Err(RenderFailure::with_kind(
+            FailureKind::Budget,
+            "diagram source exceeds the layout budget",
+        ));
+    }
+    Ok(())
+}
+
+/// 详情全图输出上限：与预览 `complete` 使用同一个 `MAX_LAYOUT_OUTPUT_BYTES`。
+fn enforce_full_output_budget(bytes: usize) -> Result<(), RenderFailure> {
+    if bytes > super::layout::MAX_LAYOUT_OUTPUT_BYTES {
+        return Err(RenderFailure::with_kind(
+            FailureKind::Budget,
+            "rendered diagram exceeds the layout budget",
+        ));
+    }
+    Ok(())
 }
 
 fn render_mermaid_text(
