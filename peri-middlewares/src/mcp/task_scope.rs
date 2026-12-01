@@ -113,7 +113,9 @@ impl Completion {
 struct TaskRecord {
     generation: u64,
     phase: TaskPhase,
-    abort: AbortHandle,
+    /// `None` only while the record is a placeholder: the admission path
+    /// registers the task before `TaskTracker::spawn` hands out a handle.
+    abort: Option<AbortHandle>,
     completion: Arc<Completion>,
 }
 
@@ -121,11 +123,18 @@ struct McpTaskState {
     phase: OwnerPhase,
     next_generation: u64,
     records: HashMap<McpTaskKey, Vec<TaskRecord>>,
+    /// Admissions that published a placeholder record but have not finished
+    /// spawning/backfilling yet. `shutdown` waits for this to reach zero before
+    /// closing the tracker, otherwise `tracker.wait()` could return before such
+    /// a task exists and the task would never be joined.
+    pending_admissions: usize,
 }
 
 struct McpTaskInner {
     state: Mutex<McpTaskState>,
     tracker: TaskTracker,
+    /// Wakes `shutdown` when `pending_admissions` drops to zero.
+    admissions_idle: Notify,
 }
 
 /// Sole deployment-held owner. Intentionally not Clone.
@@ -202,6 +211,36 @@ impl Drop for CompletionGuard {
     }
 }
 
+/// Counts an admission from placeholder registration until `spawn` returns.
+///
+/// The task does not exist in the tracker for the whole span, so `shutdown`
+/// must not treat an empty tracker as "everything joined": it waits for
+/// `pending_admissions` to reach zero before `tracker.close()`/`wait()`. The
+/// guard lives until the abort handle is backfilled and is dropped on
+/// unwinding too, so a panicking admission cannot strand `shutdown`.
+struct AdmissionGuard {
+    inner: Arc<McpTaskInner>,
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        let idle = {
+            let mut state = self.inner.state.lock().expect("MCP task state poisoned");
+            debug_assert!(
+                state.pending_admissions > 0,
+                "MCP admission counter underflow"
+            );
+            state.pending_admissions -= 1;
+            state.pending_admissions == 0
+        };
+        // `notify_waiters` does not need the state lock; waiting shutdown
+        // re-checks the counter after being woken.
+        if idle {
+            self.inner.admissions_idle.notify_waiters();
+        }
+    }
+}
+
 impl McpTaskOwner {
     #[must_use]
     pub fn new() -> (Self, McpTaskSpawner) {
@@ -210,8 +249,10 @@ impl McpTaskOwner {
                 phase: OwnerPhase::Open,
                 next_generation: 1,
                 records: HashMap::new(),
+                pending_admissions: 0,
             }),
             tracker: TaskTracker::new(),
+            admissions_idle: Notify::new(),
         });
         (
             Self {
@@ -238,6 +279,25 @@ impl McpTaskOwner {
         };
         self.begin_shutdown();
         abort_all(&inner);
+        // An admission that passed the phase check before `begin_shutdown` may
+        // still be between publishing its placeholder record and spawning the
+        // task. Closing the tracker first would let `wait()` return before that
+        // task exists; the backfill would abort it later, but with `shutdown()`
+        // already past the join point the task would never be joined. Wait for
+        // in-flight admissions to finish spawning and aborting before closing.
+        loop {
+            let notified = inner.admissions_idle.notified();
+            if inner
+                .state
+                .lock()
+                .expect("MCP task state poisoned")
+                .pending_admissions
+                == 0
+            {
+                break;
+            }
+            notified.await;
+        }
         inner.tracker.close();
         inner.tracker.wait().await;
         let mut state = inner.state.lock().expect("MCP task state poisoned");
@@ -266,6 +326,10 @@ impl McpTaskOwner {
 
 impl Drop for McpTaskOwner {
     fn drop(&mut self) {
+        // Best-effort fallback only: synchronous `Drop` aborts records already
+        // registered in the tracker, but cannot wait for in-flight admissions or
+        // join the aborted tasks. `shutdown()` is the complete contract path:
+        // it waits for admissions and for `tracker.wait()` before reporting.
         if let Some(inner) = self.inner.take() {
             {
                 let mut state = inner.state.lock().expect("MCP task state poisoned");
@@ -303,37 +367,87 @@ impl McpTaskSpawner {
             .inner
             .upgrade()
             .ok_or(TaskAdmissionError::OwnerClosed)?;
-        let mut state = inner.state.lock().expect("MCP task state poisoned");
-        if state.phase != OwnerPhase::Open {
-            return Err(TaskAdmissionError::OwnerClosed);
-        }
-        // Completed generations are deregistered by their guard, so any record
-        // still under this key represents an in-flight task.
-        if state.records.contains_key(&key) {
-            return Err(TaskAdmissionError::DuplicateKey);
-        }
-        let generation = state.next_generation;
-        state.next_generation = state.next_generation.wrapping_add(1).max(1);
-        let completion = Arc::new(Completion::new());
+        // Admission is a two-step registration: publish a placeholder record
+        // (without an abort handle) so the key already reads as in-flight to
+        // `abort_all` / `stop_key`, then backfill the handle after spawning.
+        let (generation, completion) = {
+            let mut state = inner.state.lock().expect("MCP task state poisoned");
+            if state.phase != OwnerPhase::Open {
+                return Err(TaskAdmissionError::OwnerClosed);
+            }
+            // Completed generations are deregistered by their guard, so any record
+            // still under this key represents an in-flight task.
+            if state.records.contains_key(&key) {
+                return Err(TaskAdmissionError::DuplicateKey);
+            }
+            let generation = state.next_generation;
+            state.next_generation = state.next_generation.wrapping_add(1).max(1);
+            let completion = Arc::new(Completion::new());
+            state
+                .records
+                .entry(key.clone())
+                .or_default()
+                .push(TaskRecord {
+                    generation,
+                    phase: TaskPhase::Running,
+                    abort: None,
+                    completion: completion.clone(),
+                });
+            // Registered under the same lock as the phase check: once
+            // `shutdown` observes `Closing`, every admission it must wait for
+            // is already counted.
+            state.pending_admissions += 1;
+            (generation, completion)
+        };
         // Constructed synchronously before spawn and captured initialized. An
         // abort before first poll still drops it and settles completion.
         let guard = CompletionGuard {
             key: key.clone(),
             generation,
-            completion: completion.clone(),
+            completion,
             inner: Arc::downgrade(&inner),
         };
+        // The admission stays pending until the abort handle is backfilled, so
+        // `shutdown` cannot close the tracker between placeholder registration
+        // and `tracker.spawn` and then skip joining this task. Unwinding also
+        // releases it through `Drop`.
+        let _admission = AdmissionGuard {
+            inner: inner.clone(),
+        };
+        #[cfg(test)]
+        admission_pause::park_if_installed();
+        // Never hold `state` across this call: during runtime shutdown
+        // `Handle::spawn` cancels the new task synchronously on *this* thread and
+        // drops the future inline, so `CompletionGuard::drop` re-enters the same
+        // mutex and would deadlock forever.
         let join = inner.tracker.spawn(async move {
             let _completion_guard = guard;
             future.await;
         });
-        state.records.entry(key).or_default().push(TaskRecord {
-            generation,
-            phase: TaskPhase::Running,
-            abort: join.abort_handle(),
-            completion,
-        });
+        let abort = join.abort_handle();
         drop(join);
+        // Backfill the abort handle. The record is looked up by generation because
+        // the task may already have finished (guard removed the placeholder) or a
+        // concurrent shutdown may have cleared the registry; both cases must abort
+        // so the task cannot escape `abort_all` / `tracker.close()`.
+        let stopping = {
+            let mut state = inner.state.lock().expect("MCP task state poisoned");
+            let record = state.records.get_mut(&key).and_then(|records| {
+                records
+                    .iter_mut()
+                    .find(|record| record.generation == generation)
+            });
+            match record {
+                Some(record) => {
+                    record.abort = Some(abort.clone());
+                    record.phase == TaskPhase::Stopping
+                }
+                None => true,
+            }
+        };
+        if stopping {
+            abort.abort();
+        }
         Ok(())
     }
 
@@ -355,8 +469,13 @@ impl McpTaskSpawner {
                 .collect()
         };
         for (abort, _) in &controls {
-            abort.abort();
+            if let Some(abort) = abort {
+                abort.abort();
+            }
         }
+        // Placeholder records have no abort handle yet, but their completion is
+        // already created: the admission path settles it once the task is spawned
+        // and aborted, so waiting here cannot miss a generation.
         for (_, completion) in controls {
             completion.wait().await;
         }
@@ -468,8 +587,60 @@ fn abort_all(inner: &McpTaskInner) {
             record.abort.clone()
         })
         .collect();
-    for abort in aborts {
+    for abort in aborts.into_iter().flatten() {
         abort.abort();
+    }
+}
+
+#[cfg(test)]
+mod admission_pause {
+    //! Test-only rendezvous between placeholder registration and `tracker.spawn`.
+    //!
+    //! Installed per thread, so parallel tests cannot affect each other and the
+    //! release build carries no hook at all.
+
+    use std::sync::{Arc, Condvar, Mutex};
+
+    pub(super) struct Pause {
+        released: Mutex<bool>,
+        wake: Condvar,
+    }
+
+    impl Pause {
+        pub(super) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                released: Mutex::new(false),
+                wake: Condvar::new(),
+            })
+        }
+
+        pub(super) fn release(&self) {
+            *self.released.lock().expect("admission pause poisoned") = true;
+            self.wake.notify_all();
+        }
+
+        fn park(&self) {
+            let mut released = self.released.lock().expect("admission pause poisoned");
+            while !*released {
+                released = self.wake.wait(released).expect("admission pause poisoned");
+            }
+        }
+    }
+
+    thread_local! {
+        static INSTALLED: std::cell::RefCell<Option<Arc<Pause>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn install(pause: Option<Arc<Pause>>) {
+        INSTALLED.with(|slot| *slot.borrow_mut() = pause);
+    }
+
+    pub(super) fn park_if_installed() {
+        let pause = INSTALLED.with(|slot| slot.borrow().clone());
+        if let Some(pause) = pause {
+            pause.park();
+        }
     }
 }
 

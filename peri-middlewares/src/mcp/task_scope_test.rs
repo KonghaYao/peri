@@ -2,9 +2,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use super::{
-    Completion, CompletionGuard, McpTaskKey, McpTaskOwner, McpTaskShutdownReport,
+    admission_pause, Completion, CompletionGuard, McpTaskKey, McpTaskOwner, McpTaskShutdownReport,
     TaskAdmissionError, TaskPhase, TaskRecord,
 };
 
@@ -414,13 +415,13 @@ async fn stale_generation_guard_keeps_newer_registration() {
                 TaskRecord {
                     generation: 1,
                     phase: TaskPhase::Running,
-                    abort: abort_stale,
+                    abort: Some(abort_stale),
                     completion: stale_completion.clone(),
                 },
                 TaskRecord {
                     generation: 2,
                     phase: TaskPhase::Running,
-                    abort: abort_current,
+                    abort: Some(abort_current),
                     completion: current_completion.clone(),
                 },
             ],
@@ -447,4 +448,140 @@ async fn stale_generation_guard_keeps_newer_registration() {
         assert_eq!(records[0].generation, 2);
     }
     assert_eq!(owner.shutdown().await, McpTaskShutdownReport::Complete);
+}
+
+/// Runtime 已关闭时 `spawn` 必须返回，而不是死锁。
+///
+/// 关闭后的 runtime 上 `Handle::spawn` 会同步取消新任务并在同一线程析构 future，
+/// `CompletionGuard::drop` 因此会重入登记表的锁。看门狗限定 5s，只验证 `spawn`
+/// 返回；任务可能已被取消并注销，也可能仍由 guard 持有，故不断言 `active_count`。
+#[test]
+fn spawn_after_runtime_shutdown_does_not_deadlock() {
+    let (owner, spawner) = McpTaskOwner::new();
+    // Keep the owner alive for the whole test. It is leaked on purpose: if
+    // admission deadlocked, unwinding would drop the owner and block on the same
+    // registry mutex, turning the 5s watchdog panic into a stuck test process.
+    std::mem::forget(owner);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = runtime.handle().clone();
+    drop(runtime);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _entered = handle.enter();
+        let outcome = spawner.spawn(McpTaskKey::Initialize, std::future::pending::<()>());
+        let _ = tx.send(outcome.is_ok());
+    });
+    let admitted = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("spawn must not deadlock when the runtime is already shut down");
+    assert!(admitted);
+}
+
+fn wait_for_pending_admissions(owner: &McpTaskOwner, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let pending = owner
+            .inner
+            .as_ref()
+            .expect("owner must retain its state")
+            .state
+            .lock()
+            .expect("MCP task state poisoned")
+            .pending_admissions;
+        if pending == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "admission did not register in time: pending_admissions={pending}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// `shutdown` 必须等待已登记但尚未 `tracker.spawn` 的准入。
+///
+/// 占位 record 发布后、任务进入 tracker 前，若 shutdown 先完成
+/// `close()`/`wait()`，该任务虽会被回填路径 abort，却不会有人 join。
+/// 测试把准入线程停在钩子里，确定性地制造这个窗口。
+#[test]
+fn shutdown_waits_for_inflight_admission_before_closing_tracker() {
+    let (mut owner, spawner) = McpTaskOwner::new();
+    let first_poll = Arc::new(AtomicBool::new(false));
+    let pause = admission_pause::Pause::new();
+    let release = pause.clone();
+    let key = McpTaskKey::Control("inflight-admission".into());
+
+    // The admitted task lives in this current-thread runtime, driven only by
+    // the test thread. It is not driven while the admission is in flight, so
+    // the task cannot be polled before shutdown's abort reaches it.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let admission_runtime = runtime.handle().clone();
+    let admission_first_poll = first_poll.clone();
+    let admission = std::thread::spawn(move || {
+        let _entered = admission_runtime.enter();
+        admission_pause::install(Some(pause));
+        spawner.spawn(key, async move {
+            admission_first_poll.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        })
+    });
+
+    wait_for_pending_admissions(&owner, 1);
+
+    let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+    let shutdown = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let report = runtime.block_on(owner.shutdown());
+        let _ = shutdown_tx.send(report);
+    });
+
+    assert!(
+        shutdown_rx
+            .recv_timeout(Duration::from_millis(100))
+            .is_err(),
+        "shutdown must not complete while an admission has not spawned its task yet"
+    );
+
+    release.release();
+    admission
+        .join()
+        .expect("admission thread must not panic")
+        .expect("admission must succeed while the owner is only closing");
+
+    // The abort was issued before the task entered the scheduler; driving the
+    // runtime now cancels it without a first poll and releases the tracker.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let report = loop {
+        match shutdown_rx.try_recv() {
+            Ok(report) => break report,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "shutdown must complete once the in-flight admission settles"
+                );
+                runtime.block_on(async {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                });
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                panic!("shutdown thread exited without a report")
+            }
+        }
+    };
+    shutdown.join().expect("shutdown thread must not panic");
+    assert_eq!(report, McpTaskShutdownReport::Complete);
+    assert!(
+        !first_poll.load(Ordering::SeqCst),
+        "the admitted task must be aborted before its first poll"
+    );
 }
