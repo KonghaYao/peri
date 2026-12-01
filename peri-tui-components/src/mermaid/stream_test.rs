@@ -482,6 +482,7 @@ fn limu_only_diagrams_are_recognized_by_their_keywords() {
         ("railroad-peg-beta\n", DiagramMode::Railroad),
         ("swimlane-beta LR\n", DiagramMode::Swimlane),
         ("treemap\n", DiagramMode::Treemap),
+        ("treemap-beta\n", DiagramMode::Treemap),
         ("usecase-beta\n", DiagramMode::UseCase),
         ("venn-beta\n", DiagramMode::Venn),
         ("wardley-beta\n", DiagramMode::Wardley),
@@ -497,6 +498,41 @@ fn limu_only_diagrams_are_recognized_by_their_keywords() {
     // limu 只接受带 -beta 的 agentflow；裸关键字不能误判为可绘制。
     assert_eq!(detect_mode("agentflow\n", false), DiagramMode::SourceOnly);
     assert_eq!(detect_mode("treemaps\n", false), DiagramMode::SourceOnly);
+}
+
+#[test]
+fn limu_only_keywords_keep_their_source_only_case_variants() {
+    // limu 0.2.1 的 detector 大小写敏感；这些输入在识别改宽之前只展示源码。
+    for header in [
+        "KANBAN\n",
+        "c4context\n",
+        "TREEMAP-BETA\n",
+        "AgentFlow-beta\n",
+        "Cynefin-Beta\n",
+        "EVENTMODELING\n",
+        "Info\n",
+        "ISHIKAWA\n",
+        "Railroad-Beta\n",
+        "Swimlane-Beta\n",
+        "UseCase-Beta\n",
+        "Venn-Beta\n",
+        "Wardley-Beta\n",
+    ] {
+        assert_eq!(
+            detect_mode(header, false),
+            DiagramMode::SourceOnly,
+            "大小写变体必须保持源码视图: {header:?}"
+        );
+    }
+    // 原有 20 类主路径仍按 main 的宽松大小写识别。
+    for (header, expected) in [
+        ("GRAPH TD\n", DiagramMode::Flowchart),
+        ("SEQUENCEDIAGRAM\n", DiagramMode::Sequence),
+        ("Block\n", DiagramMode::Block),
+        ("Architecture-Beta\n", DiagramMode::Architecture),
+    ] {
+        assert_eq!(detect_mode(header, false), expected, "header {header:?}");
+    }
 }
 
 #[test]

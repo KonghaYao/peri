@@ -52,7 +52,7 @@ pub enum DiagramMode {
     Railroad,
     /// `swimlane-beta`。
     Swimlane,
-    /// `treemap`。
+    /// `treemap` / `treemap-beta`。
     Treemap,
     /// `usecase-beta`。
     UseCase,
@@ -114,6 +114,31 @@ impl DiagramMode {
         matches!(self, Self::Flowchart | Self::Sequence)
     }
 
+    /// 只有 limu 后端能画的图型：`block` 与 13 类 limu-only 图型。
+    ///
+    /// 这些图型没有等价的 mermaid-text 渲染器；按图型回退时只展示源码，
+    /// 不排队排版，也不产生能力错误。
+    #[must_use]
+    pub(crate) fn limu_only(self) -> bool {
+        matches!(
+            self,
+            Self::Block
+                | Self::Kanban
+                | Self::C4
+                | Self::AgentFlow
+                | Self::Cynefin
+                | Self::EventModeling
+                | Self::Info
+                | Self::Ishikawa
+                | Self::Railroad
+                | Self::Swimlane
+                | Self::Treemap
+                | Self::UseCase
+                | Self::Venn
+                | Self::Wardley
+        )
+    }
+
     #[must_use]
     pub fn renders_when_closed(self) -> bool {
         matches!(
@@ -168,34 +193,66 @@ pub fn detect_mode(source: &str, terminal: bool) -> DiagramMode {
     let Some(line) = first_content_line(&source[content_start..], terminal) else {
         return DiagramMode::Unknown;
     };
-    let keyword = line
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match keyword.as_str() {
-        "graph" | "flowchart" => DiagramMode::Flowchart,
-        "sequencediagram" => DiagramMode::Sequence,
-        "statediagram" | "statediagram-v2" => DiagramMode::State,
-        "classdiagram" => DiagramMode::Class,
-        "erdiagram" => DiagramMode::Er,
-        "pie" => DiagramMode::Pie,
-        "journey" => DiagramMode::Journey,
-        "gantt" => DiagramMode::Gantt,
-        "timeline" => DiagramMode::Timeline,
-        "gitgraph" => DiagramMode::GitGraph,
-        "mindmap" => DiagramMode::Mindmap,
-        "quadrantchart" => DiagramMode::Quadrant,
-        "requirementdiagram" => DiagramMode::Requirement,
-        "sankey" | "sankey-beta" => DiagramMode::Sankey,
-        "xychart" | "xychart-beta" => DiagramMode::XyChart,
-        "architecture" | "architecture-beta" => DiagramMode::Architecture,
-        "packet" | "packet-beta" => DiagramMode::Packet,
-        "block" | "block-beta" => DiagramMode::Block,
-        // limu 0.2.1 的 detect 规则：C4 关键字大小写敏感，其余 beta 图型按
-        // `*-beta` 前缀识别；这里在已小写的首词上匹配同样的形式。
+    let raw = line.split_whitespace().next().unwrap_or_default();
+    match raw {
+        // 原有 20 类沿用 main 的宽松识别：首词不分大小写，主路径行为不变。
+        keyword if keyword.eq_ignore_ascii_case("graph") => DiagramMode::Flowchart,
+        keyword if keyword.eq_ignore_ascii_case("flowchart") => DiagramMode::Flowchart,
+        keyword if keyword.eq_ignore_ascii_case("sequencediagram") => DiagramMode::Sequence,
+        keyword
+            if keyword.eq_ignore_ascii_case("statediagram")
+                || keyword.eq_ignore_ascii_case("statediagram-v2") =>
+        {
+            DiagramMode::State
+        }
+        keyword if keyword.eq_ignore_ascii_case("classdiagram") => DiagramMode::Class,
+        keyword if keyword.eq_ignore_ascii_case("erdiagram") => DiagramMode::Er,
+        keyword if keyword.eq_ignore_ascii_case("pie") => DiagramMode::Pie,
+        keyword if keyword.eq_ignore_ascii_case("journey") => DiagramMode::Journey,
+        keyword if keyword.eq_ignore_ascii_case("gantt") => DiagramMode::Gantt,
+        keyword if keyword.eq_ignore_ascii_case("timeline") => DiagramMode::Timeline,
+        keyword if keyword.eq_ignore_ascii_case("gitgraph") => DiagramMode::GitGraph,
+        keyword if keyword.eq_ignore_ascii_case("mindmap") => DiagramMode::Mindmap,
+        keyword if keyword.eq_ignore_ascii_case("quadrantchart") => DiagramMode::Quadrant,
+        keyword if keyword.eq_ignore_ascii_case("requirementdiagram") => DiagramMode::Requirement,
+        keyword
+            if keyword.eq_ignore_ascii_case("sankey")
+                || keyword.eq_ignore_ascii_case("sankey-beta") =>
+        {
+            DiagramMode::Sankey
+        }
+        keyword
+            if keyword.eq_ignore_ascii_case("xychart")
+                || keyword.eq_ignore_ascii_case("xychart-beta") =>
+        {
+            DiagramMode::XyChart
+        }
+        keyword
+            if keyword.eq_ignore_ascii_case("architecture")
+                || keyword.eq_ignore_ascii_case("architecture-beta") =>
+        {
+            DiagramMode::Architecture
+        }
+        keyword
+            if keyword.eq_ignore_ascii_case("packet")
+                || keyword.eq_ignore_ascii_case("packet-beta") =>
+        {
+            DiagramMode::Packet
+        }
+        keyword
+            if keyword.eq_ignore_ascii_case("block")
+                || keyword.eq_ignore_ascii_case("block-beta") =>
+        {
+            DiagramMode::Block
+        }
+        // 13 类 limu-only 图型只按原始首词大小写敏感匹配：limu 0.2.1 的 detector
+        // 只接受这些原样写法，大小写变体（`KANBAN`、`c4context`）在改动前一直是
+        // 源码视图；若先小写再匹配，它们会进入 limu 并得到 `Unsupported`。
+        // 别名逐条对照 0.2.1 的 detector 与 parser：parser 实际接受的首行写法
+        // （含全部 `*-beta`）。注意 ishikawa/railroad/wardley 的 parser 自身折叠
+        // 大小写，但 detector 不折叠；Peri 跟随 detector，保持改动前的回退口径。
         "kanban" => DiagramMode::Kanban,
-        "c4context" | "c4container" | "c4component" | "c4dynamic" | "c4deployment" => {
+        "C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment" => {
             DiagramMode::C4
         }
         "agentflow-beta" => DiagramMode::AgentFlow,
@@ -207,7 +264,7 @@ pub fn detect_mode(source: &str, terminal: bool) -> DiagramMode {
             DiagramMode::Railroad
         }
         "swimlane-beta" => DiagramMode::Swimlane,
-        "treemap" => DiagramMode::Treemap,
+        "treemap" | "treemap-beta" => DiagramMode::Treemap,
         "usecase-beta" => DiagramMode::UseCase,
         "venn-beta" => DiagramMode::Venn,
         "wardley-beta" => DiagramMode::Wardley,

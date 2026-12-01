@@ -10,9 +10,9 @@
 //! 与按图型覆盖变量可在进程启动时整体回退；limu 未编译的图型即使被覆盖也按
 //! mermaid-text 处理，避免在 parse 阶段报 `unsupported-diagram`。
 //!
-//! `block` / `block-beta` 是唯一的上游能力差异图型：mermaid-text 会跳过嵌套分组，
-//! 画出来的共享边框无法表达归属，因此 block 只由 limu 绘制；按图型回退
-//! mermaid-text 时按未知图型处理（只展示源码、不画图、不报错）。
+//! `block` / `block-beta` 与 13 类 limu-only 图型没有等价的 mermaid-text 渲染器：
+//! block 的嵌套分组还会被 mermaid-text 跳过，共享边框无法表达归属。它们只由 limu
+//! 绘制；按图型回退 mermaid-text 时按未知图型处理（只展示源码、不画图、不报错）。
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -197,13 +197,13 @@ impl EnginePolicy {
 
     /// 策略边界上的图型识别。
     ///
-    /// `block` / `block-beta` 只在选中 limu 时才是 [`DiagramMode::Block`]；按图型
-    /// 回退 mermaid-text 时与 main 一致地落到 [`DiagramMode::SourceOnly`]：消息区
-    /// 只展示源码，不排队、不报能力错误。判决只依赖策略与首行，可确定性测试。
+    /// `block` 与 13 类 limu-only 图型只在选中 limu 时保留自身模式；按图型回退
+    /// mermaid-text 时与 main 一致地落到 [`DiagramMode::SourceOnly`]：消息区只展示
+    /// 源码，不排队、不报能力错误。判决只依赖策略与首行，可确定性测试。
     #[must_use]
     pub fn detect_mode(&self, source: &str, terminal: bool) -> DiagramMode {
         let mode = super::stream::detect_mode(source, terminal);
-        if mode == DiagramMode::Block && self.engine_for(mode) != RenderEngine::Limu {
+        if mode.limu_only() && self.engine_for(mode) != RenderEngine::Limu {
             return DiagramMode::SourceOnly;
         }
         mode
@@ -379,12 +379,12 @@ fn render_mermaid_text(
     width: usize,
     surface: Surface,
 ) -> Result<RenderOutput, RenderFailure> {
-    if mode == DiagramMode::Block {
-        // mermaid-text 会跳过嵌套分组，共享边框无法表达归属；block 只由 limu 绘制。
-        // 默认策略下 block 在 `EnginePolicy::detect_mode` 就被降级，走不到这里。
+    if mode.limu_only() {
+        // block 与 13 类 limu-only 图型没有等价的 mermaid-text 渲染器。默认策略下
+        // 它们在 `EnginePolicy::detect_mode` 就被降级为源码；这里防御显式调用。
         return Err(RenderFailure::with_kind(
             FailureKind::Unsupported,
-            "block diagrams are drawn by the limu backend only",
+            "this diagram type is drawn by the limu backend only",
         ));
     }
     match surface {
@@ -428,8 +428,8 @@ fn render_limu(
         Ok(rendered) => rendered,
         Err(failure) => {
             // limu-ascii 拒绝某张它声称支持的图：按策略回退 mermaid-text 一次。
-            // 回退是同步的，不存在重试循环；block 没有 mermaid-text 后端。
-            if failure.kind() == FailureKind::Unsupported && mode != DiagramMode::Block {
+            // 回退是同步的，不存在重试循环；limu-only 图型没有 mermaid-text 后端。
+            if failure.kind() == FailureKind::Unsupported && !mode.limu_only() {
                 return render_mermaid_text(source, mode, layout_width, surface);
             }
             return Err(failure);
@@ -443,7 +443,8 @@ fn render_limu(
         return Ok(overview);
     }
     // 非 flowchart 的 limu 图没有语义概览：超过消息区行预算时只保留前 20 行，
-    // 末行由消息区替换为「已截断：共 N 行」提示；详情全图不受影响。
+    // 总行数通过独立的 `Clipped` 元数据上报（消息区在帧底追加提示行，不替换
+    // 已有行）；详情全图不受影响。
     let clipped = if surface == Surface::Inline
         && mode != DiagramMode::Flowchart
         && lines.len() > super::overview::OVERVIEW_ROW_BUDGET

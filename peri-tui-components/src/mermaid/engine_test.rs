@@ -127,6 +127,113 @@ fn block_is_only_detected_when_limu_is_selected() {
 }
 
 #[test]
+fn limu_only_env_rollbacks_fall_back_to_the_source_view() {
+    // 13 类 limu-only 图型与 block 同口径：按图型回退 mermaid-text 时只展示源码，
+    // 不排队、不报能力错误。key 与首行一起核对，避免变量名与实际图型脱节。
+    const CASES: [(DiagramMode, &str, &str); 13] = [
+        (
+            DiagramMode::Kanban,
+            "PERI_MERMAID_ENGINE_KANBAN",
+            "kanban\n",
+        ),
+        (DiagramMode::C4, "PERI_MERMAID_ENGINE_C4", "C4Context\n"),
+        (
+            DiagramMode::AgentFlow,
+            "PERI_MERMAID_ENGINE_AGENTFLOW",
+            "agentflow-beta\n",
+        ),
+        (
+            DiagramMode::Cynefin,
+            "PERI_MERMAID_ENGINE_CYNEFIN",
+            "cynefin-beta\n",
+        ),
+        (
+            DiagramMode::EventModeling,
+            "PERI_MERMAID_ENGINE_EVENTMODELING",
+            "eventmodeling\n",
+        ),
+        (DiagramMode::Info, "PERI_MERMAID_ENGINE_INFO", "info\n"),
+        (
+            DiagramMode::Ishikawa,
+            "PERI_MERMAID_ENGINE_ISHIKAWA",
+            "ishikawa\n",
+        ),
+        (
+            DiagramMode::Railroad,
+            "PERI_MERMAID_ENGINE_RAILROAD",
+            "railroad-ebnf-beta\n",
+        ),
+        (
+            DiagramMode::Swimlane,
+            "PERI_MERMAID_ENGINE_SWIMLANE",
+            "swimlane-beta\n",
+        ),
+        (
+            DiagramMode::Treemap,
+            "PERI_MERMAID_ENGINE_TREEMAP",
+            "treemap-beta\n",
+        ),
+        (
+            DiagramMode::UseCase,
+            "PERI_MERMAID_ENGINE_USECASE",
+            "usecase-beta\n",
+        ),
+        (DiagramMode::Venn, "PERI_MERMAID_ENGINE_VENN", "venn-beta\n"),
+        (
+            DiagramMode::Wardley,
+            "PERI_MERMAID_ENGINE_WARDLEY",
+            "wardley-beta\n",
+        ),
+    ];
+    for (mode, key, header) in CASES {
+        assert_eq!(
+            super::engine_env(mode),
+            Some(key),
+            "{mode:?} 的按图型变量名"
+        );
+        let policy =
+            EnginePolicy::from_lookup(|lookup| (lookup == key).then(|| "mermaid-text".to_string()));
+        assert_eq!(
+            policy.engine_for(mode),
+            RenderEngine::MermaidText,
+            "{key} 必须回退 {mode:?}"
+        );
+        assert_eq!(
+            policy.detect_mode(header, true),
+            DiagramMode::SourceOnly,
+            "{key} 让 {mode:?} 回到源码视图"
+        );
+        // 未被覆盖的另一个 limu-only 图型仍走默认 limu。
+        let other = if mode == DiagramMode::Kanban {
+            DiagramMode::C4
+        } else {
+            DiagramMode::Kanban
+        };
+        assert_eq!(
+            policy.engine_for(other),
+            RenderEngine::Limu,
+            "{key} 只影响自身图型"
+        );
+    }
+
+    // 全局回退把 13 类一起降级；默认表下它们仍可绘制。
+    let global = EnginePolicy::defaults().with_global_override(RenderEngine::MermaidText);
+    let defaults = EnginePolicy::defaults();
+    for (mode, _, header) in CASES {
+        assert_eq!(
+            global.detect_mode(header, true),
+            DiagramMode::SourceOnly,
+            "全局回退：{mode:?} 只展示源码"
+        );
+        assert_eq!(
+            defaults.detect_mode(header, true),
+            mode,
+            "默认策略：{mode:?} 仍保留自身模式"
+        );
+    }
+}
+
+#[test]
 fn global_and_per_type_overrides_can_roll_back_to_mermaid_text() {
     let rollback = EnginePolicy::defaults().with_global_override(RenderEngine::MermaidText);
     for mode in LIMU_MODES {
