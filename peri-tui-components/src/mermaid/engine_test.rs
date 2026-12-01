@@ -129,9 +129,12 @@ fn block_is_only_detected_when_limu_is_selected() {
 
 #[test]
 fn full_surface_rejects_oversized_sources_before_rendering() {
-    // 128 KiB 以上源码在解析前由全图门拒绝；两个后端同一口径。
-    let mut source = String::from("flowchart LR\n");
-    source.push_str(&"A-->B\n".repeat(MAX_LAYOUT_SOURCE_BYTES / 6 + 8));
+    // 45,000 个 CJK 字符的注释约 135 KiB：超过 128 KiB 字节门，但仍在 limu
+    // 50k UTF-16 解析上限内。旧实现的 Full 路径会继续解析/排版并成功，
+    // 新门在解析前拒绝；两个后端同一口径。
+    let mut source = String::from("flowchart LR\n  A[\"下单\"] --> B[\"发货\"]\n%% ");
+    source.push_str(&"注".repeat(45_000));
+    source.push('\n');
     assert!(source.len() > MAX_LAYOUT_SOURCE_BYTES);
     for engine in [RenderEngine::Limu, RenderEngine::MermaidText] {
         let error = render_with(engine, &source, DiagramMode::Flowchart, 80, Surface::Full)

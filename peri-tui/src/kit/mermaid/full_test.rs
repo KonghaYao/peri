@@ -314,8 +314,12 @@ fn budget_failures_become_a_short_failed_reason() {
 #[serial_test::serial]
 fn oversized_full_sources_fail_without_caching() {
     reset();
-    let mut source = String::from("flowchart LR\n");
-    source.push_str(&"A-->B\n".repeat(22_000));
+    // CJK 注释约 135 KiB：超过字节门但仍低于 limu 50k UTF-16 上限，
+    // 旧实现会正常渲染并缓存，确保该用例验证的是新门而不是 limu 的解析上限。
+    let source = format!(
+        "flowchart LR\n  A[\"下单\"] --> B[\"发货\"]\n%% {}\n",
+        "注".repeat(45_000)
+    );
     assert!(source.len() > 128 * 1024, "样例必须超过源码门");
     let detail = detail("m1", &source, DiagramMode::Flowchart);
     activate(&detail);
