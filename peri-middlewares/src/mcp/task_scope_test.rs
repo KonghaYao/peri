@@ -5,8 +5,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use super::{
-    admission_pause, Completion, CompletionGuard, McpTaskKey, McpTaskOwner, McpTaskShutdownReport,
-    TaskAdmissionError, TaskPhase, TaskRecord,
+    admission_pause, Completion, CompletionGuard, McpTaskInner, McpTaskKey, McpTaskOwner,
+    McpTaskShutdownReport, TaskAdmissionError, TaskPhase, TaskRecord,
 };
 
 fn retained_records(owner: &McpTaskOwner) -> usize {
@@ -502,6 +502,38 @@ fn wait_for_pending_admissions(owner: &McpTaskOwner, expected: usize) {
     }
 }
 
+/// Waits until `shutdown` has marked every record of `key` as `Stopping`.
+///
+/// `abort_all` runs inside `shutdown()` before the pending-admission wait loop,
+/// so observing `Stopping` proves shutdown reached that point. A wall-clock
+/// timeout on the report would not: the shutdown thread may simply not have
+/// been scheduled yet.
+fn wait_for_admission_stopping(shared: &Arc<McpTaskInner>, key: &McpTaskKey) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let stopping = shared
+            .state
+            .lock()
+            .expect("MCP task state poisoned")
+            .records
+            .get(key)
+            .is_some_and(|records| {
+                !records.is_empty()
+                    && records
+                        .iter()
+                        .all(|record| record.phase == TaskPhase::Stopping)
+            });
+        if stopping {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shutdown did not mark the in-flight admission as Stopping; it may have returned early"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// `shutdown` 必须等待已登记但尚未 `tracker.spawn` 的准入。
 ///
 /// 占位 record 发布后、任务进入 tracker 前，若 shutdown 先完成
@@ -524,10 +556,11 @@ fn shutdown_waits_for_inflight_admission_before_closing_tracker() {
         .unwrap();
     let admission_runtime = runtime.handle().clone();
     let admission_first_poll = first_poll.clone();
+    let admitted_key = key.clone();
     let admission = std::thread::spawn(move || {
         let _entered = admission_runtime.enter();
         admission_pause::install(Some(pause));
-        spawner.spawn(key, async move {
+        spawner.spawn(admitted_key, async move {
             admission_first_poll.store(true, Ordering::SeqCst);
             std::future::pending::<()>().await;
         })
@@ -535,6 +568,13 @@ fn shutdown_waits_for_inflight_admission_before_closing_tracker() {
 
     wait_for_pending_admissions(&owner, 1);
 
+    // Clone the shared state before `owner` moves into the shutdown thread so
+    // the test can observe shutdown's progress deterministically.
+    let shared = owner
+        .inner
+        .as_ref()
+        .expect("owner must retain its state")
+        .clone();
     let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
     let shutdown = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -545,12 +585,19 @@ fn shutdown_waits_for_inflight_admission_before_closing_tracker() {
         let _ = shutdown_tx.send(report);
     });
 
+    // Negative check only: shutdown must not report while the admission is in
+    // flight. It no longer orders the test; `Stopping` below does.
     assert!(
         shutdown_rx
             .recv_timeout(Duration::from_millis(100))
             .is_err(),
         "shutdown must not complete while an admission has not spawned its task yet"
     );
+
+    // Deterministic ordering: once every record is `Stopping`, `abort_all` has
+    // run and shutdown is inside the pending-admission wait loop, so the
+    // backfill path will abort the task before its first poll.
+    wait_for_admission_stopping(&shared, &key);
 
     release.release();
     admission
