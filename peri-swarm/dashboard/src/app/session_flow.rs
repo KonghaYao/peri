@@ -57,6 +57,11 @@ impl App {
             effects.extend(self.refresh_detail_now());
             return effects;
         }
+        if self.screen == Screen::Main && self.page == Page::Vaults {
+            let mut effects = self.request_health();
+            effects.extend(self.refresh_vaults_now());
+            return effects;
+        }
         if self.screen == Screen::Main
             && matches!(
                 self.page,

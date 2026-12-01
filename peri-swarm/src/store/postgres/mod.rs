@@ -14,9 +14,8 @@
 //! Opening is fail closed: an unparseable DSN, an unreachable server, a
 //! non-empty database without this build's `swarm_meta`, or an unknown schema
 //! version aborts the process instead of falling back to a local file or
-//! silently reusing the session store. A known version with missing objects is
-//! repaired by re-running the idempotent DDL; the identity row is never
-//! rewritten.
+//! silently reusing the session store. 只有缺失的派生索引可修复；权威对象不重建。
+//! v1 仅在持有 schema 锁的事务内新增 Vault 对象并更新版本号。
 //!
 //! ## Statement shape
 //!
@@ -59,11 +58,15 @@ mod session;
 mod sql;
 mod store_impl;
 mod turn;
+mod vault_mounts;
+mod vault_rekey;
+mod vaults;
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 
 pub use schema::SWARM_STATE_SCHEMA_VERSION;
+pub use vault_rekey::{VaultRekeyError, VaultRekeyOutcome};
 
 use super::StoreError;
 use crate::config::PostgresLocator;
@@ -96,7 +99,7 @@ pub enum SwarmStateError {
     Connect(String),
     #[error(
         "swarm state store schema version {found} is not supported by this build (expected {expected}): \
-         this build never upgrades or rewrites an existing swarm schema. Deploy the build that owns \
+         this operation cannot use that schema version. Deploy the build that owns \
          version {found}, or provision an empty PostgreSQL database for PERI_SWARM_STATE_STORE \
          (see peri-swarm/README.md#升级与回退)"
     )]
@@ -127,6 +130,29 @@ impl SwarmStateStore {
     ///
     /// The DSN is never rendered: failures name `postgres://host:port/db`.
     pub async fn open(config: &SwarmStateStoreConfig) -> Result<Self, SwarmStateError> {
+        let store = Self::connect(config).await?;
+        store.ensure_schema().await?;
+        Ok(store)
+    }
+
+    /// 维护排空只能连接并验证 v2，不允许初始化或迁移。
+    pub(crate) async fn open_existing_v2(
+        config: &SwarmStateStoreConfig,
+    ) -> Result<Self, SwarmStateError> {
+        let store = Self::connect(config).await?;
+        let mut tx = store
+            .pool
+            .begin()
+            .await
+            .map_err(|_| SwarmStateError::Schema("cannot verify existing v2 schema".into()))?;
+        schema::require_current_schema(&mut tx).await?;
+        tx.rollback()
+            .await
+            .map_err(|_| SwarmStateError::Schema("cannot finish v2 schema check".into()))?;
+        Ok(store)
+    }
+
+    async fn connect(config: &SwarmStateStoreConfig) -> Result<Self, SwarmStateError> {
         let target = config.locator.target();
         let options: PgConnectOptions = config.locator.as_str().parse().map_err(|error| {
             SwarmStateError::Connect(format!("{target}: unusable PostgreSQL DSN: {error}"))
@@ -150,9 +176,7 @@ impl SwarmStateStore {
             .connect_with(options)
             .await
             .map_err(|error| SwarmStateError::Connect(format!("{target}: {error}")))?;
-        let store = Self { pool };
-        store.ensure_schema().await?;
-        Ok(store)
+        Ok(Self { pool })
     }
 
     /// Close the pool. `Ok` only proves every pooled connection was closed.
@@ -200,14 +224,32 @@ impl SwarmStateStore {
         }
         let mut transaction = self
             .pool
-            .begin()
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await
             .map_err(|error| schema::schema_failure("begin schema check", error))?;
         schema::ensure_schema(&mut transaction).await?;
-        transaction
-            .commit()
+        if matches!(
+            peri_time::timeout(REQUEST_BUDGET, transaction.commit()).await,
+            Ok(Ok(()))
+        ) {
+            return Ok(());
+        }
+
+        // 只对账，不重放 DDL。连接池重取事务，并等待可能仍在执行的 COMMIT 释放锁。
+        let mut probe = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await
-            .map_err(|error| schema::schema_failure("commit schema check", error))
+            .map_err(|_| {
+                SwarmStateError::Schema("schema COMMIT outcome could not be confirmed".into())
+            })?;
+        sqlx::query(schema::LOCK_SCHEMA_SQL)
+            .execute(&mut *probe)
+            .await
+            .map_err(|_| {
+                SwarmStateError::Schema("schema COMMIT outcome could not be confirmed".into())
+            })?;
+        schema::verify_after_commit_error(&mut probe).await
     }
 }
 

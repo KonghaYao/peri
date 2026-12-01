@@ -100,6 +100,7 @@ fn navigation_lists_all_thirteen_pages_in_three_groups() {
     assert!(Page::AgentMetrics.is_implemented());
     assert!(Page::RequestLog.is_implemented());
     assert!(Page::Query.is_implemented());
+    assert!(Page::Vaults.is_implemented());
     for page in Page::ALL {
         if page != Page::SessionLog
             && page != Page::Settings
@@ -107,6 +108,7 @@ fn navigation_lists_all_thirteen_pages_in_three_groups() {
             && page != Page::AgentMetrics
             && page != Page::RequestLog
             && page != Page::Query
+            && page != Page::Vaults
         {
             assert!(!page.is_implemented(), "{page:?}");
         }

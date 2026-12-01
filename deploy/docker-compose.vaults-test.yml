@@ -1,0 +1,51 @@
+# 仅用于隔离验收，叠在 docker-compose.yml 和 docker-compose.vaults.yml 之后。
+name: ${PERI_SWARM_VAULT_TEST_PROJECT:?set a dedicated Vaults test project}
+
+services:
+  postgres:
+    # 复用基础初始化的两个数据库，但使用此项目独立的卷且不发布端口。
+    ports: !reset []
+  openobserve:
+    ports: !reset []
+
+  peri-swarm:
+    image: ${PERI_SWARM_VAULT_TEST_SWARM_IMAGE:?set the built Vaults Swarm candidate image}
+    build: !reset null
+    pull_policy: never
+    depends_on:
+      model-stub:
+        condition: service_started
+
+  peri-sandbox:
+    image: ${PERI_SWARM_VAULT_TEST_SANDBOX_IMAGE:?set the built Vaults sandbox candidate image}
+    build: !reset null
+    pull_policy: never
+    environment:
+      PERI_SWARM_IDLE_MS: ${PERI_SWARM_VAULT_TEST_IDLE_MS:-5000}
+      PERI_SANDBOX_SETTINGS: /run/secrets/vault_test_sandbox_settings
+    secrets:
+      - vault_test_sandbox_settings
+
+  nginx:
+    ports: !override
+      - "127.0.0.1:${PERI_SWARM_VAULT_TEST_PORT:?set an unused Vaults test HTTPS port}:443"
+
+  model-stub:
+    image: node:24-alpine
+    command: ["node", "/opt/local_model_stub.mjs"]
+    environment:
+      PERI_STUB_HOST: 0.0.0.0
+      PERI_STUB_COMMANDS: ${PERI_STUB_COMMANDS:-}
+    volumes:
+      - type: bind
+        source: ../peri-swarm/scripts/local_model_stub.mjs
+        target: /opt/local_model_stub.mjs
+        read_only: true
+        bind:
+          create_host_path: false
+
+secrets:
+  swarm_settings:
+    file: ${PERI_SWARM_VAULT_TEST_SWARM_SETTINGS:?set isolated Swarm settings for the model stub}
+  vault_test_sandbox_settings:
+    file: ${PERI_SWARM_VAULT_TEST_SANDBOX_SETTINGS:?set isolated sandbox settings for the HTTPS fixture}

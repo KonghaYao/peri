@@ -40,6 +40,7 @@ impl AcpHostShutdownReport {
 /// Owns the actual host task. Call shutdown after closing client admission/transport.
 /// Cancelling a waiter retains the task; Incomplete retains the resource context for retry.
 pub struct AcpHostHandle {
+    vault_sessions: Option<SharedSessions>,
     task: Option<JoinHandle<ExitRound>>,
     retry: Option<HostExitContext>,
     terminal: Option<AcpHostShutdownReport>,
@@ -62,6 +63,7 @@ pub(super) fn spawn_with_sessions(
     sessions: SharedSessions,
 ) -> AcpHostHandle {
     AcpHostHandle {
+        vault_sessions: cfg.vault_workspace.as_ref().map(|_| Arc::clone(&sessions)),
         task: Some(tokio::spawn(async move {
             crate::host::acp_server_config::run_acp_server_inner(transport, cfg, sessions)
                 .await
@@ -74,6 +76,20 @@ pub(super) fn spawn_with_sessions(
 }
 
 impl AcpHostHandle {
+    /// 只接受已发布、可执行且绑定当前私有 connector 的根会话。
+    pub async fn await_vault_workspace(&self, root_id: &str) -> std::io::Result<()> {
+        let unavailable = || std::io::Error::other("Vault workspace is not available");
+        let sessions = self.vault_sessions.as_ref().ok_or_else(unavailable)?;
+        let environment = sessions
+            .lock()
+            .await
+            .get(root_id)
+            .filter(|state| !state.closing && !state.is_view_only() && state.thread_id == root_id)
+            .and_then(|state| state.environment.clone())
+            .ok_or_else(unavailable)?;
+        environment.await_vault_workspace(root_id).await
+    }
+
     /// Wait for real host/resource/telemetry completion; repeated terminal observations are stable.
     ///
     /// 未收敛的报告（`Incomplete` 与仍持任务/清理 owner 的遥测 `Pending`）保留原上下文，

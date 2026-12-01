@@ -253,3 +253,11 @@ peri
 
 # 内部工作证据与原始留档（不入版本控制）
 .recon/
+
+# LLM 网关的部署实例文件：gateway.toml 由渲染器生成，upstreams.json 按示例填写。
+# gateway.env 与 settings.json 已由上面的 *.env / settings.json 规则覆盖。
+deploy/config/llm-gateway/gateway.toml
+deploy/config/llm-gateway/upstreams.json
+
+# deploy/tools 下是自检工具源码，不是本地产物；上面有全局 *.py 忽略。
+!deploy/tools/*.py

@@ -15,6 +15,9 @@ pub mod reader;
 pub mod runtime;
 pub mod service;
 pub mod swarm;
+pub mod vault_drain;
+mod vault_host;
+pub mod vault_mount;
 
 pub use deployment::{install_deployment, ActorDeployment, StaticDeployment};
 pub use reader::ItemLog;

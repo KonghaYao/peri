@@ -67,7 +67,7 @@ function loadBindings(path: string): Map<string, SwarmBinding> {
 }
 
 /** Write through a private temp file so readers never observe a partial bindings file. */
-function writeAtomic(path: string, text: string): void {
+export function writeAtomic(path: string, text: string): void {
   const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
   let descriptor: number | undefined;
   try {
@@ -76,8 +76,8 @@ function writeAtomic(path: string, text: string): void {
     fsyncSync(descriptor);
     closeSync(descriptor);
     descriptor = undefined;
+    chmodSync(temporary, 0o600);
     renameSync(temporary, path);
-    chmodSync(path, 0o600);
   } catch (error) {
     if (descriptor !== undefined) {
       try {

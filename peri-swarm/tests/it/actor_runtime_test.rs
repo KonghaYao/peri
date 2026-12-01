@@ -410,6 +410,7 @@ async fn in_process_acp_session_projects_turns_steering_cancel_and_paging() {
             model: None,
             channel_capacity: 512,
             sandbox: None,
+            vaults: Default::default(),
         },
     ));
     let logical = LogicalId::parse("agent-s4-e2e").expect("logical id");
@@ -430,6 +431,8 @@ async fn in_process_acp_session_projects_turns_steering_cancel_and_paging() {
             initial_input: Some("hello".to_owned()),
             environment: EnvironmentKind::None,
             environment_id: None,
+            vault_ids: peri_swarm::vaults::session::VaultIds::Keep,
+            vault_allowed_domains: None,
             root_session_id: None,
             defer_initial_turn: false,
         })
@@ -937,6 +940,7 @@ async fn model_unavailable_is_a_diagnosable_error() {
             model: None,
             channel_capacity: 16,
             sandbox: None,
+            vaults: Default::default(),
         },
     );
     let logical = LogicalId::parse("agent-s4-no-model").expect("logical id");
@@ -952,6 +956,8 @@ async fn model_unavailable_is_a_diagnosable_error() {
             initial_input: None,
             environment: EnvironmentKind::None,
             environment_id: None,
+            vault_ids: peri_swarm::vaults::session::VaultIds::Keep,
+            vault_allowed_domains: None,
             root_session_id: None,
             defer_initial_turn: false,
         })
@@ -1039,6 +1045,8 @@ fn create_command(
         initial_input: initial_input.map(str::to_owned),
         environment: EnvironmentKind::None,
         environment_id: None,
+        vault_ids: peri_swarm::vaults::session::VaultIds::Keep,
+        vault_allowed_domains: None,
         root_session_id: None,
         defer_initial_turn: false,
     }
@@ -2174,6 +2182,7 @@ async fn turns_update_and_delete_round_trip_through_the_actor_service() {
             SessionUpdateCommand {
                 model: None,
                 mcp_tools: None,
+                vault_ids: peri_swarm::vaults::session::VaultIds::Keep,
                 metadata: peri_swarm::service::UpdateField::Set(
                     [("team".to_owned(), "swarm".to_owned())]
                         .into_iter()
@@ -2287,6 +2296,7 @@ async fn a_persisted_unfinished_turn_refuses_update_and_delete_without_a_runtime
             .update_session(
                 &logical,
                 SessionUpdateCommand {
+                    vault_ids: peri_swarm::vaults::session::VaultIds::Keep,
                     metadata: UpdateField::Set(
                         [("attempt".to_owned(), "mutated".to_owned())]
                             .into_iter()

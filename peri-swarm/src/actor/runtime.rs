@@ -21,27 +21,23 @@
 //!    handle would only detach the host task.
 
 mod history;
+mod host_open;
 mod session_open;
+mod spawn_guard;
 mod subagents;
 
-use session_open::resolve_session_resources;
 pub(crate) use subagents::{records_from, SubagentReader};
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::RwLock;
-use peri_acp::host::assemble::{
-    assemble_server_config_with_capabilities, HostAssemblyInput, HostCapabilities,
-};
-use peri_acp::host::{spawn_acp_server, AcpHostHandle};
-use peri_acp::provider::{ConfigSource, LlmProvider};
-use peri_acp::transport::mpsc::{mpsc_transport_pair, MpscClientTransport};
+use peri_acp::host::AcpHostHandle;
+use peri_acp::provider::ConfigSource;
+use peri_acp::transport::mpsc::MpscClientTransport;
 use peri_acp::transport::types::{AcpError, IncomingMessage};
 use peri_acp::transport::AcpTransport;
-use peri_acp_types::permission::{PermissionMode, SharedPermissionMode};
-use peri_acp_types::session_resources::{SessionResources, SessionStoreShutdownPort};
+use peri_acp_types::session_resources::SessionResources;
 pub use peri_acp_types::session_store::SessionStoreDeployment;
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
@@ -49,7 +45,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::reader::{ItemLog, PermissionStart};
-use crate::domain::{escalation_servers, ApprovalDecision, McpToolSpec};
+use crate::domain::{ApprovalDecision, McpToolSpec};
 use crate::sandbox::SandboxMcpBinding;
 
 /// `_meta` keys carrying the caller's OpenAI tool declaration on one ACP
@@ -321,6 +317,7 @@ enum SessionEntry {
     New,
     Load,
     Interrupted,
+    RecoverCreating,
 }
 
 /// One spawned host + negotiated session + its reader task.
@@ -383,7 +380,7 @@ impl AcpChild {
     /// `_meta["peri.rootSessionId"]`; the host therefore owns the identity the
     /// Swarm row was written with (S1).
     pub async fn spawn(config: ChildConfig, log: Arc<ItemLog>) -> Result<Self, ChildError> {
-        Self::build(config, log, SessionEntry::New).await
+        Self::build(config, log, SessionEntry::New, None).await
     }
 
     /// Assemble a host and attach it to the **persisted** session id (S9a4b).
@@ -393,7 +390,7 @@ impl AcpChild {
     /// Swarm never resubmits the original input, and replayed notifications
     /// are discarded by [`super::projection`].
     pub async fn attach(config: ChildConfig, log: Arc<ItemLog>) -> Result<Self, ChildError> {
-        Self::build(config, log, SessionEntry::Load).await
+        Self::build(config, log, SessionEntry::Load, None).await
     }
 
     /// Restore a root whose Swarm turn lost its host. Only durable outstanding
@@ -402,7 +399,7 @@ impl AcpChild {
         config: ChildConfig,
         log: Arc<ItemLog>,
     ) -> Result<Self, ChildError> {
-        Self::build(config, log, SessionEntry::Interrupted).await
+        Self::build(config, log, SessionEntry::Interrupted, None).await
     }
 
     pub(super) fn recovering(&self) -> bool {
@@ -439,198 +436,6 @@ impl AcpChild {
                 Ok(false)
             }
         }
-    }
-
-    async fn build(
-        config: ChildConfig,
-        log: Arc<ItemLog>,
-        entry: SessionEntry,
-    ) -> Result<Self, ChildError> {
-        let cwd = config.cwd.to_string_lossy().into_owned();
-        let source = build_config_source(&config)?;
-        let peri_config = source.loaded_merged();
-        let provider = LlmProvider::from_source(&source).ok_or(ChildError::ProviderUnavailable)?;
-        let provider = match config.model.as_deref() {
-            Some(model) if model != provider.model_name() => {
-                provider.with_model_name(model.to_owned())
-            }
-            _ => provider,
-        };
-
-        let resolved = resolve_session_resources(&config).await?;
-        let session_resources = resolved.resources;
-        let session_store_shutdown = resolved.shutdown;
-        // Keep one clone before the host takes ownership: the actor needs the
-        // same facade to read child-thread metadata (`sessions.subagents`).
-        let child_session_resources = Some(Arc::clone(&session_resources));
-        if entry == SessionEntry::Interrupted {
-            // Ordinary prompts also set working before calling the model. A
-            // dead synchronous attempt has no owner to settle it. This store
-            // transaction preserves stopped and pending EnsureProcessing MQ
-            // work, including a result which arrives concurrently.
-            let settlement = async {
-                session_resources
-                    .settle_work_state_after_turn(&config.root_session_id)
-                    .await
-                    .map_err(|error| {
-                        ChildError::Local(format!("settle interrupted root: {error}"))
-                    })?;
-                log.settle_interrupted_turn().await.map_err(|error| {
-                    ChildError::Local(format!("persist interrupted turn: {error}"))
-                })
-            }
-            .await;
-            if let Err(error) = settlement {
-                if let Some(shutdown) = session_store_shutdown.as_ref() {
-                    if let Err(close_error) = shutdown.shutdown().await {
-                        tracing::warn!(
-                            %close_error,
-                            "failed closing interrupted session resources"
-                        );
-                    }
-                }
-                return Err(error);
-            }
-        }
-
-        // The session-wide mode stays `Bypass`; only the declared MCP bindings
-        // are scoped into the approval channel. An empty set is observably the
-        // pre-approval behavior.
-        let permission_mode = SharedPermissionMode::new(PermissionMode::Bypass);
-        permission_mode.set_mcp_approval_servers(escalation_servers(&config.mcp_tools));
-
-        let host_config = assemble_server_config_with_capabilities(
-            HostAssemblyInput {
-                provider,
-                peri_config: Arc::new(RwLock::new(peri_config)),
-                config_source: source,
-                permission_mode,
-                session_resources,
-                workspace_id: None,
-                // HARD CONTRACT: an injected shared handle carries no close
-                // right. Passing `Some` here would let the first child that
-                // exits close the process-wide pool for every other session.
-                session_store_shutdown: session_store_shutdown
-                    .map(|shutdown| Box::new(shutdown) as Box<dyn SessionStoreShutdownPort>),
-                cwd: cwd.clone(),
-                // `design §0.4-5`: bare would only take over `workspace`, which
-                // blocks the future remote workspace injection. The host is
-                // observably bare because every optional capability below is off.
-                bare: false,
-                // S9a3a: the Bun cold proxy only declares the tool surface at
-                // startup. This is the only deployment that opts into deferring
-                // the remote workspace probes until the first real tool call.
-                lazy_workspace: true,
-                drive_cron_tick: false,
-                builtin_assembly_mode: None,
-                workspace_input: None,
-                workspace_resources: None,
-                workflow_input: None,
-                builtin_closed: Default::default(),
-                skills_face_closed: false,
-                plugin_face_closed: false,
-                prepared_plugins: None,
-                session_mcp_servers: None,
-                // S1 deployment opt-in: this host is trusted by the Swarm gateway.
-                reserved_root_session_id: true,
-            },
-            HostCapabilities {
-                builtin_mcp: false,
-                stdio_mcp: false,
-                cron: false,
-                plugins: false,
-                settings_hooks: false,
-            },
-        )
-        .await;
-
-        let (client_transport, server_transport) = mpsc_transport_pair();
-        let client = Arc::new(client_transport);
-        let host = spawn_acp_server(Arc::new(server_transport), host_config);
-
-        let reader_client = Arc::clone(&client);
-        let root = config.root_session_id.clone();
-        let (root_done, terminal) = watch::channel(false);
-        let (entry_result, recovered_root) = oneshot::channel();
-        let reader = tokio::spawn(async move {
-            read_loop(reader_client, log, &root, root_done, recovered_root).await;
-        });
-
-        let child = Self {
-            client: Arc::clone(&client),
-            host: AsyncMutex::new(Some(host)),
-            reader: AsyncMutex::new(Some(reader)),
-            recovery_terminal: None,
-            retry_recovery: AsyncMutex::new(false),
-            shutdown: AsyncMutex::new(None),
-            session_id: String::new(),
-            session_resources: child_session_resources,
-        };
-
-        if let Err(error) = child.initialize().await {
-            let shutdown = child.finish(Err(error)).await;
-            return Err(shutdown);
-        }
-
-        let attach = entry != SessionEntry::New;
-        let (method, params) = if attach {
-            (
-                if entry == SessionEntry::Interrupted {
-                    "session/resume"
-                } else {
-                    "session/load"
-                },
-                session_load_params(
-                    &cwd,
-                    &config.root_session_id,
-                    config.workspace.as_ref(),
-                    &config.mcp_tools,
-                ),
-            )
-        } else {
-            let mut meta = json!({ "peri.rootSessionId": config.root_session_id });
-            if let Some(instructions) = config.instructions.as_deref() {
-                meta["peri.instructions"] = json!(instructions);
-            }
-            (
-                "session/new",
-                session_new_params(&cwd, meta, config.workspace.as_ref(), &config.mcp_tools),
-            )
-        };
-        let response = match client.send_request(method, params).await {
-            Ok(response) => response,
-            Err(error) => return Err(child.finish(Err(ChildError::rpc(error))).await),
-        };
-        let session_id = match response.get("sessionId").and_then(Value::as_str) {
-            Some(session_id) => session_id.to_owned(),
-            None if attach => config.root_session_id.clone(),
-            None => {
-                return Err(child
-                    .finish(Err(ChildError::Local(format!(
-                        "{method} returned no sessionId"
-                    ))))
-                    .await)
-            }
-        };
-        if attach && session_id != config.root_session_id {
-            return Err(child
-                .finish(Err(ChildError::Local(format!(
-                    "{method} returned session id {session_id} instead of the persisted {}",
-                    config.root_session_id
-                ))))
-                .await);
-        }
-        let mut child = child;
-        match check_recovery_result(&response) {
-            Ok(Some(recovery)) if recovery.recovered.contains(&session_id) => {
-                child.recovery_terminal = Some(terminal);
-            }
-            Ok(_) => {}
-            Err(error) => return Err(child.finish(Err(error)).await),
-        }
-        let _ = entry_result.send(child.recovery_terminal.is_some());
-        child.session_id = session_id;
-        Ok(child)
     }
 
     #[must_use]
@@ -811,48 +616,63 @@ impl AcpChild {
             .map_err(ChildError::rpc)
     }
 
-    /// Close client admission, join the reader, and consume the host shutdown.
-    /// Repeated calls return the cached first report (the host report itself is
-    /// stable after its own terminal observation).
+    /// 先关闭入口，再确认 reader 和 ACP host 均已退出。未确认时保留原 owner 供重试。
     pub async fn shutdown(&self) -> ChildShutdown {
-        let session_id = self.session_id.clone();
         let mut cached = self.shutdown.lock().await;
         if let Some(report) = cached.as_ref() {
             return report.clone();
         }
         let report = self.close_and_drain().await;
-        let report = ChildShutdown {
-            session_id,
-            ..report
-        };
-        *cached = Some(report.clone());
+        if report.complete {
+            *cached = Some(report.clone());
+        }
         report
     }
 
-    async fn close_and_drain(&self) -> ChildShutdown {
+    pub(super) fn close_admission(&self) {
         self.client.close();
-        if let Some(reader) = self.reader.lock().await.take() {
-            if tokio::time::timeout(Duration::from_secs(5), reader)
-                .await
-                .is_err()
-            {
-                tracing::warn!("swarm ACP reader did not stop within 5s");
+    }
+
+    async fn close_and_drain(&self) -> ChildShutdown {
+        self.close_admission();
+        let reader_stopped = {
+            let mut reader = self.reader.lock().await;
+            if let Some(task) = reader.as_mut() {
+                if tokio::time::timeout(Duration::from_secs(5), task)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("swarm ACP reader did not stop within 5s");
+                    false
+                } else {
+                    reader.take();
+                    true
+                }
+            } else {
+                true
             }
-        }
+        };
         let mut host = self.host.lock().await;
-        let Some(mut handle) = host.take() else {
+        let Some(handle) = host.as_mut() else {
             return ChildShutdown {
                 session_id: self.session_id.clone(),
                 complete: false,
                 report: "already_shutdown",
             };
         };
-        let report = handle.shutdown().await;
-        let (complete, tag) = describe_shutdown(&report);
+        let (host_stopped, tag) = describe_shutdown(&handle.shutdown().await);
+        let complete = reader_stopped && host_stopped;
+        if complete {
+            host.take();
+        }
         ChildShutdown {
             session_id: self.session_id.clone(),
             complete,
-            report: tag,
+            report: if host_stopped && !reader_stopped {
+                "reader_incomplete"
+            } else {
+                tag
+            },
         }
     }
 

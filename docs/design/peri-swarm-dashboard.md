@@ -2,10 +2,11 @@
 
 > 状态：**现行设计**。`peri-swarm/dashboard` 已实现单网关 HTTP 客户端的引导、会话日志、
 > 会话详情与动作、创建/编辑和设置，以及直连 OpenObserve 的 Core metrics、Agent metrics、
-> Request log 与只读 Query 页面。侧栏 13 项（Monitor 6 / Resources 4 / Platform 3）；
-> Sandbox metrics 与资源类页面仍是带能力说明的有意空页。观测数据由网关 OTel 导出到
-> OpenObserve，dashboard 用专用 admin 账号直连查询。门禁结果与未验证项见 §14。本文只
-> 描述稳定结构与契约，不把单元测试当作端到端验收。
+> Request log 与只读 Query 页面，和只读 Vaults 页。侧栏 13 项（Monitor 6 / Resources 4 /
+> Platform 3）；Sandbox metrics、Agents、Artifacts、MCP、Automations、Nodes 仍是带能力
+> 说明的有意空页。观测数据由网关 OTel 导出到 OpenObserve，dashboard 用专用 admin 账号
+> 直连查询。门禁结果与未验证项见 §14。本文只描述稳定结构与契约，不把单元测试当作端到端
+> 验收。
 
 `peri-swarm-dashboard` 是 Peri Swarm 网关的终端管理面。它只作为 HTTP 客户端工作，不依赖
 `peri-swarm` 业务 crate，也不与网关共享 DTO 类型：所有 wire 类型都是本地投影，契约以
@@ -31,10 +32,13 @@
   `limit=500`、每页 10 条。
 - Request log：OpenObserve SQL 查询 `peri_swarm_logs`；15 秒轮询，服务端分页每页 10 条。
 - Query：手动的只读 SQL 页面，SELECT-only 校验，20 行/页、最多 100 行。
+- Vaults：只读列表、Vault 详情与 credential 公开字段，ID 游标分页；所有 Vault 请求
+  发送 `OpenAI-Beta: agents=v1`；没有 create/delete/rotate/reveal 表单，也不渲染
+  secret、nonce 或密文。
 - Getting started 帮助覆盖层。
 
 空页（全部可进入，只说明“为什么为空”和网关实际支持什么）：
-Sandbox metrics、Agents、Artifacts、Vaults、MCP、Automations、Nodes。Sandbox metrics 是
+Sandbox metrics、Agents、Artifacts、MCP、Automations、Nodes。Sandbox metrics 是
 有意空页：网关只报告会话上的 sandbox 类型/id，没有 CPU、内存或资源级指标。没有 Overview
 页面，也不在侧栏出现；没有 SSE，也没有 demo/mock 数据。
 
@@ -78,7 +82,7 @@ flowchart LR
 | Monitor | Query | 已实现 | 手动只读 SQL；SELECT-only 校验，20 行/页、最多 100 行，不轮询 |
 | Resources | Agents | 空页 | 不把 agent 作为独立资源管理 |
 | Resources | Artifacts | 空页 | 本构建未实现；网关无 artifact 端点 |
-| Resources | Vaults | 空页 | 网关 API 未暴露 |
+| Resources | Vaults | 已实现（只读） | 列表、详情与 credential 公开字段；beta 头、ID 游标分页、空态与错误；无写/轮换/删除/reveal |
 | Resources | MCP | 空页 | 本构建未实现；网关无 MCP 管理端点 |
 | Platform | Automations | 空页 | 本构建未实现；网关无自动化端点 |
 | Platform | Nodes | 空页 | 单网关；不做多节点聚合 |
@@ -264,6 +268,26 @@ instructions**；编辑页的 instructions 只读，并在页面上说明原因�
 | 其他 5xx / 网络 / 解码 | 横幅或表单内错误 |
 
 错误消息只包含网关 code/message 和本地描述，不包含请求头、URL 凭据或 API key。
+
+### 5.4 Vaults（只读）
+
+| 操作 | 请求 |
+| --- | --- |
+| Vault 列表 | `GET /v1/vaults?limit=20&order=desc[&after=]` |
+| Credential 列表 | `GET /v1/vaults/{vaultId}/credentials?limit=20&order=desc[&after=]` |
+
+- 两条请求都与会话请求一样带 Bearer 与 `x-peri-swarm-expect: 1`，并额外要求
+  `OpenAI-Beta: agents=v1`；缺头或 422/503 只显示错误，不自动改为无 beta 重试。
+- 本地 DTO 只映射网关公开投影：Vault 的 `id/object/created_at/name/metadata`，
+  credential 的 `id/object/vault_id/created_at/updated_at/name/metadata/auth`
+  及 `auth.secret_name`/`auth.networking`。DTO 没有 `secret_value` 字段，因此任何响应
+  中的额外秘密材料都不会被保留或渲染。
+- 列表按 `last_id` 做前进游标、按历史栈返回上一页；`has_more` 才启用 `Next`。打开
+  Vault 后单独请求 credential 页，关闭详情不影响已加载的 Vault 列表。
+- 页面没有 create/update/delete/rotate/reveal 控件；失败不按 tick 自动重试，`r` 或
+  `Refresh` 显式刷新。401 与会话页共用暂停轮询与重新认证路径。
+- 未实现：`status=archived` 过滤（首版没有归档实体）、session 详情里的 Vault 关联跳转、
+  live gateway 页面验证。
 
 ## 6. Observability 数据链路
 
@@ -512,7 +536,8 @@ instructions**；编辑页的 instructions 只读，并在页面上说明原因�
 - 多 profile、凭据库、i18n 切换、剪贴板、不安全 TLS。
 - 创建时发送首条消息。
 - 通过编辑表单更新 tools/environment/instructions。
-- Agents、Artifacts、Vaults、MCP、Automations、Nodes 的资源管理；跨节点/多副本聚合。
+- Agents、Artifacts、MCP、Automations、Nodes 的资源管理；跨节点/多副本聚合。
+- Vault/credential 的创建、更新、删除、轮换或 reveal；Dashboard 只读公开投影。
 - 生产 TLS 终止、多租户隔离或规模承诺。
 
 ## 14. 验证与缺口
@@ -539,6 +564,10 @@ instructions**；编辑页的 instructions 只读，并在页面上说明原因�
 - **阶段 5b**（Core/Agent/Request 页面）：dashboard 290 passed / 0 failed / 1 ignored；
   `fmt`/clippy 通过；真实 OpenObserve 探针结论见 §14.2。
 - **阶段 6a**（Query 页）：dashboard 333 passed / 0 failed / 1 ignored；`fmt`/clippy 通过。
+- **阶段 5c**（只读 Vaults 页）：dashboard 370 passed / 0 failed / 1 ignored；
+  `fmt`/clippy 通过；新增 API wire 断言（beta 头、游标、公开投影不含 secret）、
+  App 状态（generation/游标/陈旧响应/401）与 TestBackend 渲染/命中测试。未做真实网关
+  或 TTY 走查。
 
 对应的主要命令：
 
@@ -570,6 +599,8 @@ instructions**；编辑页的 instructions 只读，并在页面上说明原因�
 
 - Postgres usage SQL 未对真实数据库运行；`usage_update` 合并进 root turn 的边角未单测。
 - Agent metrics 未对真实网关做端到端页面验证；Query 未对真实 OpenObserve 做端到端页面验证。
+- Vaults 未对真实网关或 live beta 契约做页面验证；只读页无人工 TTY 走查，渲染只在
+  TestBackend 下覆盖，没有像素快照；`tests/live_gateway.rs` 仍只覆盖 health + 会话列表。
 - 完整 Compose 栈未在观测阶段启动；默认 5080 与保留策略未验证。
 - 观测页没有真实 TTY 人工走查；渲染只在 TestBackend 的 60/100/140 列下覆盖，没有像素快照。
 - 两个副本的 `service.instance.id` 未在真实 Compose 双副本下核对。

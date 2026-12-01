@@ -202,6 +202,7 @@ pub(in crate::host) async fn build_server_config(
         reserved_root_session_id: false,
         lazy_workspace: false,
         workspace_assembly: None,
+        vault_workspace: None,
         host_task_owner: Some(host_task_owner),
         host_task_spawner,
         mcp_task_owner: Some(Box::new(mcp_task_owner)),

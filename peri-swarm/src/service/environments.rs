@@ -178,7 +178,9 @@ pub async fn delete(
     if binding.is_none() {
         return Err(SwarmError::unknown_environment(environment_id));
     }
-    if environment_in_use(store, environment_id).await? {
+    if environment_in_use(store, environment_id).await?
+        || crate::vaults::session::dedicated(environment_id)
+    {
         return Err(SwarmError::environment_in_use(environment_id));
     }
     let client = require_client(client, OPERATION)?;
@@ -227,6 +229,9 @@ pub(crate) async fn with_live_sandbox(
     let (Some(client), Some(sandbox)) = (client, session.sandbox.as_mut()) else {
         return session;
     };
+    if crate::vaults::session::dedicated(&sandbox.logical_env_id) {
+        return session;
+    }
     let (Some(sandbox_id), Some(workspace_path)) = (
         sandbox.sandbox_id.as_deref(),
         sandbox.workspace_path.as_deref(),

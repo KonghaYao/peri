@@ -230,7 +230,14 @@ impl InMemorySwarmService {
             EnvironmentKind::OpenAiHosted => None,
         };
 
-        Ok(super::project_session(&row, turn, sandbox, Vec::new()))
+        let vault_ids = super::session_vaults::public_mount(self.store.as_ref(), &row).await;
+        Ok(super::project_session(
+            &row,
+            turn,
+            sandbox,
+            Vec::new(),
+            vault_ids,
+        ))
     }
 
     /// Minimal official session snapshot for `agent.session.idle/failed`.
@@ -241,6 +248,7 @@ impl InMemorySwarmService {
         error: Option<String>,
     ) -> Result<OfficialSession, SwarmError> {
         let row = self.require_session(logical_id).await?;
+        let vault_ids = super::session_vaults::public_mount(self.store.as_ref(), &row).await;
         Ok(OfficialSession::new(
             logical_id.as_str(),
             status,
@@ -252,7 +260,8 @@ impl InMemorySwarmService {
         )
         .with_environment(row.environment.clone().normalized())
         .with_metadata(row.metadata)
-        .with_prompt_cache_options(row.prompt_cache_options))
+        .with_prompt_cache_options(row.prompt_cache_options)
+        .with_vault_ids(vault_ids))
     }
 
     async fn view_by_id(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
@@ -906,6 +915,7 @@ impl InMemorySwarmService {
                 logical_id: logical_id.clone(),
                 text: text.to_owned(),
                 turn_id,
+                vault_hold: None,
             }));
         }
         self.run_turn(logical_id, text, &turn_id).await?;
@@ -1327,6 +1337,7 @@ impl SwarmService for InMemorySwarmService {
                     logical_id: logical_id.clone(),
                     text: submission.effective_text(),
                     turn_id,
+                    vault_hold: None,
                 }),
             });
         }

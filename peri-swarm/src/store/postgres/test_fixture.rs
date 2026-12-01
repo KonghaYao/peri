@@ -30,6 +30,10 @@ pub(super) struct TestSchema {
 
 impl TestSchema {
     pub(super) async fn create() -> Option<Self> {
+        Self::create_with_options(None).await
+    }
+
+    pub(super) async fn create_with_options(options: Option<&str>) -> Option<Self> {
         let base = match std::env::var(TEST_POSTGRES_ENV) {
             Ok(value) if !value.trim().is_empty() => value,
             _ => {
@@ -56,8 +60,13 @@ impl TestSchema {
         admin.close().await;
 
         let mut url = Url::parse(&base).expect("valid test DSN");
+        let mut startup_options = format!("-c search_path={schema}");
+        if let Some(options) = options {
+            startup_options.push(' ');
+            startup_options.push_str(options);
+        }
         url.query_pairs_mut()
-            .append_pair("options", &format!("-c search_path={schema}"));
+            .append_pair("options", &startup_options);
         let fixture = Self {
             schema,
             dsn: url.to_string(),

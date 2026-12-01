@@ -142,6 +142,8 @@ fn hosted_create_command(logical_id: &LogicalId, cwd: std::path::PathBuf) -> Cre
         initial_input: None,
         environment: EnvironmentKind::OpenAiHosted,
         environment_id: None,
+        vault_ids: crate::vaults::session::VaultIds::Keep,
+        vault_allowed_domains: None,
         root_session_id: None,
         defer_initial_turn: false,
     }

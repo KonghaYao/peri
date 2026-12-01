@@ -1,5 +1,11 @@
 /** Stable error codes for the local swarm sandbox service. */
-export type SwarmErrorCode = 'invalid_config' | 'invalid_logical_env_id' | 'bindings_invalid' | 'bindings_insecure';
+export type SwarmErrorCode =
+  | 'invalid_config'
+  | 'invalid_logical_env_id'
+  | 'bindings_invalid'
+  | 'bindings_insecure'
+  | 'unsupported_environment'
+  | 'conflict';
 
 export class SwarmError extends Error {
   readonly code: SwarmErrorCode;

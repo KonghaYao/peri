@@ -68,7 +68,10 @@ tracing-opentelemetry = { version = "0.29", default-features = false }
 rivetkit = "=3.1.1"
 # `rivetkit-client` 3.1.1 exposes `ActorHandle::fetch` with reqwest 0.12 types;
 # the workspace pins 0.13 for other crates, so the actor transport names its own.
-reqwest = { version = "0.12", default-features = false, features = ["stream"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["stream"] }
+bytes = "=1.12.1"
+rustls = { version = "=0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -82,6 +85,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
+base64 = "=0.22.1"
+ring = "=0.17.14"
+zeroize = "=1.9.0"
 
 [dev-dependencies]
 tempfile.workspace = true

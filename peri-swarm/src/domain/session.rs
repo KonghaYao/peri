@@ -155,6 +155,14 @@ pub enum SessionState {
     Recovering,
     Stopped,
     Failed,
+    /// 专用预留已登记，但未提交过启动授权；也用于已显式排空的原 root。
+    VaultCreating,
+    /// 已授权打开专用 run；缺原 actor 句柄时不得当作 VaultCreating 接手。
+    VaultOpening,
+    /// 专用 fence/close 与持久变更互斥。
+    VaultMutating,
+    /// 仅由显式维护排空解除；不是停止证明。
+    VaultStopUnconfirmed,
 }
 
 impl SessionState {
@@ -167,7 +175,26 @@ impl SessionState {
             Self::Recovering => "recovering",
             Self::Stopped => "stopped",
             Self::Failed => "failed",
+            Self::VaultCreating => "vault_creating",
+            Self::VaultOpening => "vault_opening",
+            Self::VaultMutating => "vault_mutating",
+            Self::VaultStopUnconfirmed => "vault_stop_unconfirmed",
         }
+    }
+
+    pub(crate) fn blocks_vault_admission(self) -> bool {
+        matches!(
+            self,
+            Self::Stopped | Self::VaultMutating | Self::VaultStopUnconfirmed
+        )
+    }
+
+    pub(crate) fn blocks_vault_input(self) -> bool {
+        self.blocks_vault_admission()
+            || matches!(
+                self,
+                Self::Creating | Self::VaultCreating | Self::VaultOpening
+            )
     }
 }
 
@@ -205,7 +232,14 @@ impl SessionStatus {
     /// official states and project as `idle`.
     #[must_use]
     pub fn project(state: SessionState, turn_active: bool, requires_action: bool) -> Self {
-        if requires_action {
+        if matches!(
+            state,
+            SessionState::VaultStopUnconfirmed
+                | SessionState::VaultOpening
+                | SessionState::VaultMutating
+        ) {
+            Self::Failed
+        } else if requires_action {
             Self::RequiresAction
         } else if turn_active || state == SessionState::Running {
             Self::InProgress
@@ -355,7 +389,7 @@ pub struct SessionView {
     /// `sessions.list`.
     #[serde(rename = "required_actions", default)]
     pub required_actions: Vec<Value>,
-    /// Official `AgentSession.vault_ids`; the gateway exposes no vaults.
+    /// 持久挂载的公开 Vault ID；不代表这些 Vault 仍存在。
     #[serde(rename = "vault_ids", default)]
     pub vault_ids: Vec<String>,
     /// Official `AgentSession.usage`: the session's aggregated turn usage on

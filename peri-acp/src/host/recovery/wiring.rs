@@ -54,6 +54,10 @@ pub(crate) async fn enter_recovery(
     sessions: &SharedSessions,
     session_id: &str,
 ) -> Result<Option<EnteredRecovery>, RecoveryError> {
+    if recovery.cfg.vault_workspace.is_some() {
+        // Vault 的新 run 不执行旧 run 遗留的自动续跑，load 只恢复会话装配与历史。
+        return Ok(None);
+    }
     let thread_id = {
         let states = sessions.lock().await;
         states.get(session_id).map(|state| state.thread_id.clone())

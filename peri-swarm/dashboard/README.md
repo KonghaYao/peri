@@ -124,7 +124,8 @@ Core metrics、Agent metrics、Request log 与 Query 均已实现；Sandbox metr
   `SELECT`、指标只发 PromQL 查询，但客户端校验不是安全边界；必须内网部署、专用账号、
   保护并轮换密码。
 - HTTP 客户端禁用自动重定向，`Authorization` 只发往配置的 origin；`/healthz` 不发
-  Bearer。
+  Bearer。Vaults 页只发送 `GET`，额外带 `OpenAI-Beta: agents=v1`，DTO 不包含 secret、
+  nonce 或密文字段。
 - 启用 rustls 证书校验，没有“忽略证书”选项。
 - 请求超时 10 秒；写操作使用 `Idempotency-Key`（UUID v7），不自动重试。轮询失败按
   3→6→12→24→30 秒退避并保留最后一份数据标记为 stale。
@@ -145,7 +146,8 @@ Core metrics、Agent metrics、Request log 与 Query 均已实现；Sandbox metr
 | Monitor | Session log | 已实现（默认页） |
 | Monitor | Request log | 已实现（OpenObserve `peri_swarm_logs`） |
 | Monitor | Query | 已实现（只读 SQL） |
-| Resources | Agents / Artifacts / Vaults / MCP | 空页，说明能力边界或“本构建未实现” |
+| Resources | Agents / Artifacts / MCP | 空页，说明能力边界或“本构建未实现” |
+| Resources | Vaults | 已实现（只读列表、Vault 详情与 credential 公开字段） |
 | Platform | Automations / Nodes | 空页，说明能力边界或“本构建未实现” |
 | Platform | Settings | 已实现 |
 
@@ -171,6 +173,9 @@ Core metrics、Agent metrics、Request log 与 Query 均已实现；Sandbox metr
   每页 10 条的服务端分页；`PgUp`/`PgDn` 同效。
 - Query：SQL 编辑器、窗口 chips、`Run`、结果表格与 Prev/Next；`Ctrl-Enter` 运行，
   `PgUp`/`PgDn` 翻页，`Run` 总是回到第 1 页。没有自动刷新。
+- Vaults（只读）：Vault 列表与 ID 游标分页，详情展示 name/ID/created/metadata，并列出
+  credential 的 name/secret name/networking/allowed hosts/时间；所有请求带
+  `OpenAI-Beta: agents=v1`。没有 create/delete/rotate/reveal 控件，也不显示 secret 值。
 - 空页会给出“为什么为空”和“网关实际支持什么”，从不编造数据。
 
 ## 限制
@@ -194,8 +199,11 @@ Core metrics、Agent metrics、Request log 与 Query 均已实现；Sandbox metr
   本地 SELECT-only 校验只防误操作，不是权限或安全边界。
 - Agent metrics 只请求窗口内最多 500 个会话；网关扫描窗截断在最新 50,000 个 turn，
   响应 `truncated=true` 时总计只覆盖该扫描窗内可解码 usage 的 turn，不是整个窗口的完整总计。
-- Sandbox metrics、Agents、Artifacts、Vaults、MCP、Automations、Nodes 在本构建中
+- Sandbox metrics、Agents、Artifacts、MCP、Automations、Nodes 在本构建中
   仍为空页，文案说明为什么为空；Sandbox metrics 明确说明没有 CPU/内存/资源指标。
+- Vaults 页只读：没有 create/update/delete/rotate/reveal，也不接入秘密表单；网关
+  关闭 Vaults 时显示 `vaults_disabled` 错误。首版没有归档视图，session 详情不提供
+  Vault 跳转。
 - 编辑不发送 `instructions`：网关更新端点只接受 `agent.model`、`metadata`、
   `prompt_cache_options`（`deny_unknown_fields`），表单中 instructions 只读。创建表单也不
   发送首条消息。
@@ -210,9 +218,10 @@ Core metrics、Agent metrics、Request log 与 Query 均已实现；Sandbox metr
 ./scripts/cargo-rmcp-patched.sh clippy --locked -p peri-swarm-dashboard --all-targets -- -D warnings
 ```
 
-当前 crate 为 333 passed / 0 failed / 1 ignored（`tests/live_gateway.rs` 需真实网关）；
-阶段 6a 记录的 fmt/clippy 通过。测试包含配置/API/view-model/poll/app 单测，以及 60、100、
-140 列等 TestBackend 断点下的渲染与鼠标命中测试。`tests/live_gateway.rs` 默认 `#[ignore]`，
+当前 crate 为 370 passed / 0 failed / 1 ignored（`tests/live_gateway.rs` 需真实网关）；
+Vaults 阶段记录的 fmt/clippy/check 通过。测试包含配置/API/view-model/poll/app 单测，
+以及 60、100、140 列等 TestBackend 断点下的渲染与鼠标命中测试；Vaults 另覆盖 beta 头、
+游标分页、陈旧响应丢弃、401 与只读渲染。`tests/live_gateway.rs` 默认 `#[ignore]`，
 只有显式提供 `PERI_SWARM_DASHBOARD_IT_BASE_URL` 与 `PERI_SWARM_DASHBOARD_IT_API_KEY`
 时才连接真实网关：
 

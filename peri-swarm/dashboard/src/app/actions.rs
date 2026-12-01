@@ -130,6 +130,19 @@ impl App {
                 session_id,
                 result,
             } => self.handle_session_loaded(epoch, generation, session_id, result),
+            WorkerEvent::VaultsLoaded {
+                epoch,
+                generation,
+                after,
+                result,
+            } => self.handle_vaults_loaded(epoch, generation, after, result),
+            WorkerEvent::VaultCredentialsLoaded {
+                epoch,
+                generation,
+                vault_id,
+                after,
+                result,
+            } => self.handle_credentials_loaded(epoch, generation, vault_id, after, result),
             WorkerEvent::ItemsLoaded {
                 epoch,
                 generation,
@@ -232,7 +245,11 @@ impl App {
             ActionId::RefreshSessions => self.refresh_sessions_now(),
             ActionId::RefreshCoreMetrics
             | ActionId::RefreshAgentMetrics
-            | ActionId::RefreshRequestLog => self.metrics_action(action),
+            | ActionId::RefreshRequestLog
+            | ActionId::RefreshVaults => match action {
+                ActionId::RefreshVaults => self.vaults_action(action),
+                _ => self.metrics_action(action),
+            },
             ActionId::RunQuery => self.run_query(),
             ActionId::CreateSubmit => self.submit_create(),
             ActionId::AddMetadata => {
@@ -572,6 +589,7 @@ impl App {
         self.create = super::CreateFormState::default();
         self.reset_detail_routes();
         self.reset_metrics_routes();
+        self.reset_vaults();
         self.banner = None;
         self.paused = false;
         self.config_warning = None;
@@ -624,6 +642,7 @@ impl App {
         self.create = super::CreateFormState::default();
         self.reset_detail_routes();
         self.reset_metrics_routes();
+        self.reset_vaults();
         self.banner = None;
         self.paused = false;
         self.settings_status = Some(SettingsStatus::Ok(text::CREDENTIALS_SAVED.to_owned()));

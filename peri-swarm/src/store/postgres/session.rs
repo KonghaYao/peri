@@ -172,12 +172,21 @@ impl SwarmStateStore {
         rows.iter().map(decode_session).collect()
     }
 
-    pub(super) async fn delete_session(&self, logical_id: &str) -> Result<(), StoreError> {
+    pub(super) async fn delete_session(
+        &self,
+        logical_id: &str,
+        vault: Option<&SwarmSessionRow>,
+    ) -> Result<(), StoreError> {
         // One transaction: a partial delete can never be reported as success.
         // Statements are ordered child-first for readability; the transaction is
         // what makes the set atomic.
-        let transaction = within_batch("delete_session", 9, async {
+        let transaction = within_batch("delete_session", 10, async {
             let mut transaction = self.begin("delete_session").await?;
+            // session 的 FK 级联删除 Vault 快照，须先和离线换钥互斥。
+            sqlx::query(super::schema::LOCK_VAULTS_SHARED_SQL)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| classify("lock_mount_maintenance", error))?;
             // Serialize binding hand-over per hosted environment: without this
             // lock two concurrent deletes of one environment can hand the binding
             // to a session the other transaction is about to delete.
@@ -200,6 +209,16 @@ impl SwarmStateStore {
                     .execute(&mut *transaction)
                     .await
                     .map_err(|error| classify("lock_binding", error))?;
+            }
+            if let Some(vault) = vault {
+                let current = sqlx::query_scalar::<_, String>(
+                    "SELECT state FROM swarm_sessions WHERE logical_id = $1 AND root_session_id = $2
+                     AND environment_json::jsonb ->> 'id' = $3 FOR UPDATE",
+                ).bind(logical_id).bind(&vault.root_session_id).bind(vault.environment.id.as_deref())
+                    .fetch_optional(&mut *transaction).await.map_err(|error| classify("lock_vault_session", error))?;
+                if current.as_deref() != Some(crate::domain::SessionState::VaultMutating.as_str()) {
+                    return Err(StoreError::Conflict("dedicated session changed before delete".into()));
+                }
             }
             for (operation, sql) in [
                 ("delete_items", DELETE_ITEMS_SQL),

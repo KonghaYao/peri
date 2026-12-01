@@ -10,7 +10,7 @@ use super::request::{
     self, CreateEnvironmentBody, CreateSessionBody, EnvironmentsQuery, EventsQuery, ItemsQuery,
     MetricsQuery, SessionsQuery, SubagentsQuery, SubmitEventBody, TurnsQuery,
 };
-use super::{sse, AppState};
+use super::{auth, session_vaults, sse, AppState};
 use crate::domain::{resolve_cwd, CreateSessionResponse, LogicalId, SessionDeleted, SwarmError};
 use crate::service::{CreateSessionCommand, UpdateField};
 
@@ -87,7 +87,37 @@ pub async fn create_session(
     body: Result<Json<CreateSessionBody>, JsonRejection>,
 ) -> Result<Response, SwarmError> {
     let Json(body) = body.map_err(from_json_rejection)?;
-    let logical_id = request::resolve_logical_id(&body, &headers)?;
+    let vault_intent = session_vaults::has_create_intent(&body);
+    if vault_intent {
+        if let Err(error) = auth::require_vault_beta(&headers) {
+            return Ok(error.into_response());
+        }
+    }
+    let result = create_session_inner(&state, &headers, body).await;
+    match result {
+        Err(error) if vault_intent => Ok(super::error::session_vault_response(error)),
+        result => result,
+    }
+}
+
+async fn create_session_inner(
+    state: &AppState,
+    headers: &HeaderMap,
+    mut body: CreateSessionBody,
+) -> Result<Response, SwarmError> {
+    let vault_ids = session_vaults::resolve_ids(std::mem::take(&mut body.vault_ids))?;
+    let vault_allowed_domains = session_vaults::resolve_network(&body)?;
+    if (vault_allowed_domains.is_some()
+        || matches!(&vault_ids, crate::vaults::session::VaultIds::Replace(ids) if !ids.is_empty()))
+        && body
+            .environment
+            .as_ref()
+            .and_then(|env| env.kind.as_deref())
+            == Some("self_hosted")
+    {
+        return Err(crate::vaults::session::requires_hosted());
+    }
+    let logical_id = request::resolve_logical_id(&body, headers)?;
     let cwd = resolve_cwd(
         body.cwd.as_deref(),
         state.config().workspace_root(),
@@ -125,6 +155,8 @@ pub async fn create_session(
         initial_input,
         environment: environment.0,
         environment_id: environment.1,
+        vault_ids,
+        vault_allowed_domains,
         root_session_id: None,
         defer_initial_turn: false,
     };
@@ -227,9 +259,22 @@ pub async fn update_session(
         let session = state.service().get_session(&logical_id).await?;
         return Ok(Json(session).into_response());
     };
-    let command = request::resolve_update(body)?;
-    let session = state.service().update_session(&logical_id, command).await?;
-    Ok(Json(session).into_response())
+    let vault_intent = !body.vault_ids.is_keep();
+    if vault_intent {
+        if let Err(error) = auth::require_vault_beta(&headers) {
+            return Ok(error.into_response());
+        }
+    }
+    let result = async {
+        let command = request::resolve_update(body)?;
+        let session = state.service().update_session(&logical_id, command).await?;
+        Ok(Json(session).into_response())
+    }
+    .await;
+    match result {
+        Err(error) if vault_intent => Ok(super::error::session_vault_response(error)),
+        result => result,
+    }
 }
 
 pub async fn delete_session(

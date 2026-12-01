@@ -16,6 +16,7 @@ fn running(request_id: &str) -> Option<TurnSlot> {
     Some(TurnSlot {
         request_id: request_id.to_owned(),
         started_at: "2026-01-01T00:00:00Z".to_owned(),
+        steer_holds: Vec::new(),
     })
 }
 
@@ -26,6 +27,7 @@ async fn cancel_sends_acp_notification_and_the_terminal_settles_pending_approval
     fixture.runtime.turn.send_replace(Some(TurnSlot {
         request_id: "prompt-1".to_owned(),
         started_at: "2026-01-01T00:00:00Z".to_owned(),
+        steer_holds: Vec::new(),
     }));
     let mut events = fixture.runtime.channel.subscribe();
     let mut control = steer_submission("0192f0c5-0000-7000-8000-000000000071", "cancel");

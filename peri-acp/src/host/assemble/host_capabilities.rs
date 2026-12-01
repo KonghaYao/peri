@@ -23,6 +23,7 @@ use super::SettingsHooksPort;
 use super::SharedPermissionMode;
 use super::SkillRoot;
 use super::ToolSearchPort;
+use super::VaultWorkspaceBinding;
 
 /// host 装配输入：调用方（cli/TUI/print/stdio）持有的轻量输入。
 ///
@@ -372,6 +373,7 @@ pub async fn assemble_server_config_with_capabilities(
         false,
         None,
         capabilities,
+        None,
     )
     .await
 }
@@ -388,6 +390,7 @@ pub async fn assemble_server_config_with_mcp_apps(
         false,
         None,
         HostCapabilities::default(),
+        None,
     )
     .await
 }
@@ -400,6 +403,7 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
     session_scoped: bool,
     activation: Option<tokio_util::sync::CancellationToken>,
     capabilities: HostCapabilities,
+    vault_workspace: Option<VaultWorkspaceBinding>,
 ) -> AcpServerConfig {
     let (host_task_owner, host_task_spawner) = HostTaskOwner::new();
     let (mcp_task_owner, mcp_task_spawner) = peri_middlewares::mcp::McpTaskOwner::new();
@@ -503,6 +507,10 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
             workspace_id,
             &session_resources,
         );
+        if let Some(binding) = &vault_workspace {
+            pool.set_vault_workspace(binding.connector.clone())
+                .expect("Vault workspace must bind to a new pending pool");
+        }
         if let Some(mode) = builtin_assembly_mode {
             pool.set_frozen_builtin_mode(mode)
                 .expect("frozen builtin assembly mode must bind before initialization");
@@ -852,6 +860,7 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
     }
 
     AcpServerConfig {
+        vault_workspace,
         workspace_assembly: (!session_scoped).then(|| WorkspaceAssembly {
             startup_cwd: cwd.clone(),
             bare,

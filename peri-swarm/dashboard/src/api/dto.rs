@@ -414,6 +414,122 @@ pub struct AgentMetricsTotals {
     pub model: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// Vaults (read-only projection)
+// ---------------------------------------------------------------------------
+
+/// One public Vault projection (`GET /v1/vaults`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Vault {
+    /// Opaque `vault_…` id.
+    pub id: String,
+    /// Always `vault`.
+    pub object: String,
+    /// Creation time in Unix seconds.
+    pub created_at: i64,
+    /// Caller-facing name; `null` when unset.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Caller metadata exactly as persisted.
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// One public credential projection.
+///
+/// The gateway never returns `secret_value` or any other secret material, so
+/// this DTO deliberately has no field for it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct VaultCredential {
+    /// Opaque `cred_…` id.
+    pub id: String,
+    /// Always `vault.credential`.
+    pub object: String,
+    /// Owning vault id.
+    pub vault_id: String,
+    /// Creation time in Unix seconds.
+    pub created_at: i64,
+    /// Last rotation or metadata update in Unix seconds.
+    pub updated_at: i64,
+    /// Caller-facing name.
+    pub name: String,
+    /// Caller metadata exactly as persisted.
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+    /// Public auth projection.
+    pub auth: CredentialAuth,
+}
+
+/// Public `auth` union.
+///
+/// Only `environment_variable` exists in this release; the deferred
+/// `static_bearer` / `mcp_oauth` types are fixed `422` server-side and are never
+/// stored or projected.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CredentialAuth {
+    /// Environment-variable credential.
+    EnvironmentVariable {
+        /// Environment variable name.
+        secret_name: String,
+        /// Where the proxy may inject it.
+        networking: Networking,
+    },
+}
+
+/// `auth.networking` union.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Networking {
+    /// Exact-host allowlist.
+    Limited {
+        /// Lowercase hostnames without scheme, port or wildcard.
+        allowed_hosts: Vec<String>,
+    },
+    /// Any destination allowed by the environment's restricted allowlist.
+    Unrestricted,
+}
+
+/// One `{object:"list",data,…}` Vault page.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct VaultPage {
+    /// Object discriminator (`list`).
+    #[serde(default)]
+    pub object: Option<String>,
+    /// Vaults in gateway order.
+    #[serde(default)]
+    pub data: Vec<Vault>,
+    /// First id in the page; `null` for an empty page.
+    #[serde(default)]
+    pub first_id: Option<String>,
+    /// Last id in the page; also the `after` cursor for the next page.
+    #[serde(default)]
+    pub last_id: Option<String>,
+    /// Whether more rows exist.
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// One `{object:"list",data,…}` credential page.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct CredentialPage {
+    /// Object discriminator (`list`).
+    #[serde(default)]
+    pub object: Option<String>,
+    /// Credentials in gateway order.
+    #[serde(default)]
+    pub data: Vec<VaultCredential>,
+    /// First id in the page; `null` for an empty page.
+    #[serde(default)]
+    pub first_id: Option<String>,
+    /// Last id in the page; also the `after` cursor for the next page.
+    #[serde(default)]
+    pub last_id: Option<String>,
+    /// Whether more rows exist.
+    #[serde(default)]
+    pub has_more: bool,
+}
+
 /// `POST /events` acceptance receipt.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]

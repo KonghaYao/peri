@@ -44,7 +44,7 @@ Rust 二进制必须经补丁脚本构建；直接 `cargo run -p peri-swarm` 会
 | `PERI_SWARM_BIND` | 否 | `src/bootstrap.rs` → `src/config.rs::parse_bind` | 默认 `127.0.0.1:8080`；非 loopback 需同时开 `PERI_SWARM_BIND_ALLOW_NON_LOOPBACK` |
 | `PERI_SWARM_BIND_ALLOW_NON_LOOPBACK` | 否 | `src/config.rs::parse_bind_allow_non_loopback` → `parse_bind`（`BootstrapConfig` 与 `SwarmConfig` 共用）；启动日志 | 默认关；`1/true/yes/on` / `0/false/no/off`，其他值启动失败；开启后 WARN：Bearer 是唯一鉴权、TLS 由入口终止 |
 | `PERI_SWARM_SESSION_STORE` | 是 | `src/bootstrap.rs` → `src/actor/runtime.rs::SessionStoreDeployment` | PostgreSQL DSN，可包含用户名、密码和 TLS 参数 |
-| `PERI_SWARM_STATE_STORE` | 是 | `src/bootstrap.rs` → `src/store/postgres/mod.rs::SwarmStateStore` | Swarm 状态库 PostgreSQL DSN；必须与会话库指向**不同数据库**（同实例允许）；库须为空或已是本 build 的 `swarm_meta` schema，否则启动失败 |
+| `PERI_SWARM_STATE_STORE` | 是 | `src/bootstrap.rs` → `src/store/postgres/mod.rs::SwarmStateStore` | Swarm 状态库 PostgreSQL DSN；必须与会话库指向**不同数据库**（同实例允许）；库须为空或具有可识别的 `swarm_meta` 状态库 v1/v2，否则启动失败 |
 | `PERI_SWARM_STORE_ENGINE` | 否 | `src/bootstrap.rs` → `src/actor/runtime.rs::SessionStoreDeployment` | 默认 `postgres`；只影响会话库 |
 | `PERI_SWARM_RIVET_ENDPOINT` | 否 | `src/bootstrap.rs::rivet_config` → `rivetkit::ServeConfig.endpoint` | 默认 `http://127.0.0.1:6420`；只接受明文 `http`、显式端口（写出的默认端口如 `:80` 也算），无 userinfo/query/fragment，path 为空或 `/`；字面 IP 只接受环回/RFC1918/ULA/link-local，域名不解析；`https` 拒绝 |
 | `PERI_SWARM_RIVET_TOKEN_ENV` | 视 endpoint | `src/bootstrap.rs::rivet_config` 校验变量名；`RivetConfig::resolve_token`（`run()` 一次取值）→ `ServeConfig.token` | **变量名**，不是 token 值；非 loopback endpoint 必填 |
@@ -55,12 +55,20 @@ Rust 二进制必须经补丁脚本构建；直接 `cargo run -p peri-swarm` 会
 | `PERI_SWARM_WORKSPACE_ROOT` | 是 | `src/bootstrap.rs`；`src/domain/workspace.rs::resolve_cwd`（`src/http/handlers.rs` 调用）；`src/actor/runtime.rs` | 绝对、规范化目录；macOS 用 `/private/tmp` |
 | `PERI_SWARM_MODEL` | 否 | `src/bootstrap.rs` → `src/actor/service.rs::ActorServiceConfig.model` | 部署级默认模型 |
 | `PERI_SWARM_SETTINGS_JSON` | 否 | `src/bootstrap.rs` 校验 JSON → `src/actor/service.rs::ActorServiceConfig.settings_json`；`src/actor/runtime.rs` | providers/profiles 与 `config.active_alias` |
+| `PERI_SWARM_SETTINGS_PATH` | 否 | `src/http/openai.rs::OpenAiPassthrough::from_env_map` | settings 文档路径；仅 OpenAI 直通读取，优先于 `PERI_SWARM_SETTINGS_JSON`。开启直通但路径不可读时启动失败 |
+| `PERI_SWARM_OPENAI_PASSTHROUGH` | 否 | `src/http/openai.rs` | 默认关；开启后注册 `/v1/chat/completions` 与 `/v1/models`，关闭时两条路由返回 `404 passthrough_disabled` |
 | `PERI_SWARM_BUN_BASE_URL` | 否 | `src/bootstrap.rs` → `SandboxClientConfig`；`src/sandbox/client.rs` | Bun 桥正式地址 |
 | `PERI_SWARM_BUN_URL` | 否 | `src/bootstrap.rs` → `SandboxClientConfig`；`src/sandbox/client.rs` | 别名；与上一项同时设置时上一项优先 |
 | `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK` | 否 | `src/bootstrap.rs` → `src/config.rs::parse_bun_allow_non_loopback` → `validate_bun_url` | 默认关；跨容器/Compose 服务名需要开启。开启后仍只接受 `http`、显式端口、loopback/RFC1918/ULA/link-local 字面地址或内部域名；`0.0.0.0`、`::` 与公网字面地址拒绝 |
 | `PERI_SWARM_BUN_TOKEN` | 否 | `src/bootstrap.rs` → `SandboxClientConfig.token`；`src/sandbox/client.rs` | Bun 外层 Bearer 值；非 loopback 桥必填 |
 | `PERI_SWARM_BUN_BEARER_ENV` | 否 | `src/bootstrap.rs` 校验变量名并取值 → `SandboxClientConfig.token`；`src/sandbox/client.rs` 使用 | 变量名；与 `PERI_SWARM_BUN_TOKEN` 互斥；非 loopback 桥必填（两种形式任一） |
 | `PERI_SWARM_SSE_HEARTBEAT_MS` | 否 | `src/config.rs::parse_sse_heartbeat`（bootstrap 调用）→ `src/http/handlers.rs` / `src/http/sse.rs` | `1..=600000`，默认 `15000`；非法值启动失败 |
+
+Vaults 另读 `PERI_SWARM_VAULTS_ENABLED`、`PERI_SWARM_VAULT_KEY_ENV`、
+`PERI_SWARM_BUN_VAULT_SOCKET` 与 `PERI_SWARM_VAULT_TLS_CERT_FILE`/`_KEY_FILE`；离线维护
+另用 `PERI_SWARM_VAULT_NEXT_KEY_ENV`。有效值、默认名与消费入口以
+[环境变量标准](../docs/standards/environment-variables.md#swarm-vaults) 为准；密钥值
+只注入维护进程或网关，不写入本文、Compose 渲染结果或诊断输出。
 
 - `PERI_SWARM_STORE_TOKEN_ENV`（Loom 时代的状态库 token 变量）已删除；旧部署残留的
   同名变量不会被读取，可原样保留以便回退。
@@ -115,18 +123,16 @@ export PERI_SWARM_STATE_STORE='postgresql://peri:peri@127.0.0.1:55432/peri_swarm
 
 状态库的要求：
 
-- **空库**：首次启动由网关建 6 张表（`swarm_meta`、`swarm_sessions`、`swarm_items`、
-  `swarm_inputs`、`swarm_bindings`、`swarm_turns`）与 2 个索引，并写入
-  `swarm_meta(version=1, engine='postgres', contract='peri.swarm.postgres/v1')`。
-- **非空但没有 `swarm_meta`**：拒绝初始化（fail closed）。误把会话库填进
+- **空库**：首次启动建 9 张表与 3 个显式索引，并写入
+  `swarm_meta(version=2, engine='postgres', contract='peri.swarm.postgres/v1')`。
+- **已有 v1**：保持原六张表语义，只新增三张 Vault 表和一个索引；形状检查、DDL 和版本更新在同一事务内，功能关闭时也升级。切换前须按下文停写、备份，不可滚升。
+- **非空但没有 `swarm_meta`**：拒绝初始化。误把会话库填进
   `PERI_SWARM_STATE_STORE` 会得到「这是 Peri 会话库」的专门错误。
-- **版本/引擎/契约不匹配**：启动失败，不自动升级或重写身份行。已知版本只重建派生对象（索引）；
-  **缺少权威表或列一律 fail closed**（重建空表会悄悄丢掉 items、幂等收据、turn 与绑定），
-  提示改用备份恢复或换空库重新导入。
+- **已有 v2**：只补缺失派生索引；缺权威表、必需列或关键 Vault 约束、索引定义不符、版本未知或引擎/契约不符均拒绝启动，不能用空表接管原库。
 - DSN 的 `search_path` 必须解析到已存在的 schema（默认 `public`）；表建在 `current_schema()`。
 
-账号权限：会话库需要可建表/读写；状态库需要 `CREATE`（首次）以及表的读写权限。
-两个库的 DSN 都不要写进日志或工单。
+账号权限：会话库需要可建表/读写；状态库初始化或 v1 升级需可建表/索引并更新 `swarm_meta`，
+运行时需要表的读写权限。两个库的 DSN 都不要写进日志或工单。
 
 ### 2. Rivet
 
@@ -195,9 +201,92 @@ export PERI_SWARM_BUN_TOKEN='<与 Bun 相同的 token>'
 
 ## 升级与回退（状态库）
 
+### PostgreSQL v1 → v2
+
+停写、排空并停下所有旧版 gateway/actor 与专用 runs，先演练会话库、状态库及工作区的一致备份；如已有 Vault 密文，主密钥另行受控保管。新版首次打开独立状态库时自动迁移，功能关闭也会迁移。确认 `swarm_meta.version=2` 后再启动其他同版进程，不允许混用 v1/v2 二进制。
+
+迁移未提交，完整 v1 可由旧版继续使用。v2 已提交则优先同版禁用 Vaults 并前向修复；回 v1 只能在获批后恢复配对的 v1 备份和旧版二进制，会丢失备份点后的提交。不要删除新表或手改版本号降级。
+
+### Vault 主密钥维护
+
+开关和密钥选择器见[环境变量控制表](../docs/standards/environment-variables.md#swarm-vaults)。开启时，缺失、非法或与状态库任一非空密文不匹配的主密钥都会阻止启动。请勿将密钥写入 `name`、`metadata`、业务输入或诊断输出。
+
+1. 停所有写入，排空并停止专用 runs；留存配对备份与旧密钥。只给维护进程注入状态库定位与当前、下一把密钥，不注入网关或会话库配置。
+2. 运行 `peri-swarm vault-rekey`（无参数）。命令要求现存 v2，只打开 Swarm 状态库，在同一维护锁和事务内重封凭据与挂载快照，不改变内容 revision 或挂载 generation。
+3. 确认成功后，所有副本统一切换到新密钥再恢复写入。若库没有密文，命令明确报告无需重封，只切换部署配置；结果确认未应用时保留旧配置。若报告 COMMIT 结果不能确认，不重试或切换，先隔离并核对状态。
+
+旧密钥隔离保存到相关备份过期。回退使用反向换钥或恢复成对的备份与密钥；遗失密钥无法恢复原值。按所有副本合计在 `2^24` 次 seal 前换钥（含失败尝试）。
+
+### Vault 凭据、配额与帧上限
+
+以下上限是网关与状态库的当前固定值；超限返回显式错误，不静默截断或淘汰。
+
+| 项 | 上限 |
+| --- | --- |
+| Vault REST body / 请求目标 | 256 KiB（`413`）/ 16 KiB（`414`） |
+| Vault name / metadata | 256 B / 16 对，key ≤64 字符，value ≤512 字符 |
+| credential name / `secret_name` | 256 B / 128 B；`secret_name` 必须是合法且非保留的环境变量名 |
+| secret value | 8192 B 明文；数据库 `ciphertext` 为 17..=8208 B（含 16 B tag） |
+| `allowed_hosts` | 1..=16 个精确 host；`unrestricted` 必须为空 |
+| 部署配额 | 100 Vault、每 Vault 16 credential、合计 1000 credential |
+| 会话挂载 | 每会话 16 Vault、32 credential、32 个 `allowed_domains`；挂载 manifest ≤512 KiB，数据库快照 `ciphertext` 17..=524304 B |
+| 主密钥 | 32 字节 CSPRNG 的 base64url（无 padding）；`key_id` 是内部 SHA-256 派生值，不是密钥 |
+
+首版 credential `auth.type` 只接受 `environment_variable`；`static_bearer` 与 `mcp_oauth` 固定 `422 unsupported_credential_auth`，没有 MCP 刷新或共享/环境级 Vault 装配。没有归档实体，`status=archived` 是空页。挂载快照持久化后不随 credential 更新热轮换；删除 Vault 不删除既有会话快照，删除会话才级联快照。
+
+备份/回退：状态库、会话库、Bun 工作区与主密钥分别成对备份；密文备份不能脱离对应密钥恢复。v2 已提交后不 DROP 新表或手改版本号降级；需要回退 v1 时按[升级与回退](#postgresql-v1--v2)恢复成对备份和旧二进制，接受备份点之后的数据丢失。
+
+### Vault 部署 overlay 与 TLS（候选，未部署）
+
+候选编排只验证过 Compose 静态解析（[overlay](../deploy/docker-compose.vaults.yml)、
+[nginx 入口](../deploy/config/nginx/vaults.conf)、
+[网关 entrypoint](../deploy/images/peri-swarm-vaults-entrypoint.sh)）；未构建镜像、未启动容器，
+未做真实 TLS 或 Linux 运行验收。部署步骤与文件布局以
+[deploy/README.md 的 Vaults HTTPS 入口](../deploy/README.md#vaults-https-入口候选未部署) 为准，
+本节只列启用前必须核对的约束。
+
+- 与 `docker-compose.yml` 叠加使用，要求 Docker Compose 2.24.4+；必须显式设置
+  `PERI_SWARM_VAULTS_ENABLED`，缺失时 Compose 拒绝解析，不会静默启用。
+- 主密钥从受控环境注入 `PERI_SWARM_VAULT_KEY_ENV` 指定的变量（缺省
+  `PERI_SWARM_VAULT_KEY`），不要渲染或打印含真实值的 Compose 模型；维护流程见
+  [Vault 主密钥维护](#vault-主密钥维护)。
+- `PERI_SWARM_VAULT_TLS_DIR` 必须是构建上下文之外的绝对目录，提供 `ingress.crt/key`
+  （nginx 对外 HTTPS）与 `gateway.crt/key`（网关 listener）。网关只接受单一
+  `DNS:peri-swarm` SAN；`gateway-ca.crt` 对应的专用 CA 只签发网关证书，Compose 不挂载
+  签名私钥。宿主文件权限只授予 UID `10001` 与 nginx master，不要放宽为全局可读。
+- 对外只发布 `${PERI_SWARM_PORT:-8080}` 的 HTTPS，网关副本不发布宿主端口。两个网关副本
+  与单个 Bun 沙箱共享 tmpfs 命名卷 `vault-socket`（UID/GID `10001`、目录 `0700`）；
+  Swarm 只读挂载，Bun 创建 `0600` socket。离线排空期间保留沙箱和卷挂载，确保父目录
+  inode 不变；Vault 材料只走该私桥，不经过 TCP。
+- CA 校验的 `/healthz` 只证明入口 HTTPS 可用，不等于 Vault 就绪。Linux Vault 执行还需
+  宿主委派 cgroup v2（含 `cgroup.kill`）、SRT 与停止证明门禁；overlay 不引入宿主全局
+  特权，也不替宿主完成 cgroup 委派。
+- 隔离验收把 [docker-compose.vaults-test.yml](../deploy/docker-compose.vaults-test.yml)
+  作为第三个 `-f` 文件，显式 `-p` 指定独立项目、未占用的 loopback HTTPS 端口和已构建的
+  候选镜像；模型走本地 stub，sandbox 只允许经批准的独立 HTTPS fixture，不复用部署配置
+  或凭据。
+- 未完成：镜像构建、容器启动、隔离 PostgreSQL、真实 provider/SRT、两跳 TLS/nginx 与
+  dogfood。**公开入口和 Linux 生产范围未验收，勿在生产启用。**
+
+### Vault 专用会话停用与满表恢复（尚未开放）
+
+启用候选先核验 TLS 配置和私桥，再打开数据库；专用会话的创建、更新、删除和 workspace MCP 只走同宿主私有 Unix socket，不回退到普通桥。关闭开关时网关不读取 Vault TLS 文件、不访问私桥，既有普通 hosted 路径不变。**公开入口和 Linux 生产运行范围尚未验收，勿在生产启用 `PERI_SWARM_VAULTS_ENABLED`。**
+
+**D3 跨 owner**：跨 actor 实例（即使在同一进程）不继承旧实例的 ACP 停止确认。旧实例可能打开过 ACP 而未确认停止时，会话保持错误态；新 owner 不能启动 run、推进或提交下一挂载代。Bun 返回 stopped、Rivet hook 返回、收到 abort 或看不到本地句柄都不能单独解锁。
+
+离线排空步骤：
+
+1. 冻结写入和自动重启，确认所有 Swarm 网关、副本及拥有该会话的 actor/宿主进程均已退出，旧 ACP host 和 reader 无存活句柄。不要混跑旧版或其他不参加锁协议的进程。保留 Bun 私桥、原预留、工作区和 v2 状态库；从停写到命令结束，所有参与者必须看到同一稳定的 socket 父目录 inode，不更换目录或卷。目录锁只排斥使用同一 inode 的合规 writers，不能代替进程退出核验。
+2. 在可访问私桥的同 UID 维护进程中，注入 `PERI_SWARM_STATE_STORE`、`PERI_SWARM_BUN_TOKEN` 和与 Bun 一致的 `PERI_SWARM_BUN_VAULT_SOCKET`，运行 `peri-swarm vault-drain <logical-id>`。命令不启动网关、Rivet 或 ACP，不需要主密钥、会话库或普通 TCP 桥地址，也不迁移库。
+3. 命令在独占目录锁内撤销旧许可，按原预留回读同 boot 的停止状态，确认没有 run、未终态操作或活动代理/hold；再结清孤儿审批，把未结 turn 写为失败终态并回读。只有确认后才把会话恢复到可重新装配的状态；原 root、工作区和挂载 `generation` 不变。收到成功确认后才恢复受理；若报错、结果不明、私桥不能证明上一 boot 停止或原预留已非 Live，保持停写和隔离，先核对状态，不手改记录、删除工作区或改走普通 sandbox。
+
+**D4 Bun 重启后的平台证明**：`bootId` 是操作登记周期，`fenceEpoch` 在周期内撤销旧许可但不清表，`generation` 是状态库中的挂载代。Bun 重启后的空表不证明旧 run 已停；必须同时保留同一 sandbox 根的 `vault-scope` 与 `vault-reservations.json`，并由 provider 确认全部旧范围已停止，才能重新受理。缺失其一、范围变更或仍有存活进程时，不要伪造身份文件或新建预留绕过停用。当前仅 Linux process-group provider 可用受委派的 cgroup v2 确认（须支持 `cgroup.kill`）；macOS 的普通 detached 进程组不能证明所有后代已退出，故与 systemd、无可信范围的平台一样禁用 Vault 执行，不回退。
+
+**D1 满表与换代恢复**：同一周期已受理的 `operationId`（含终态）占用 512 条预算，不淘汰、不复用。满表时拒绝新的 reserve/prepare/start；旧操作仍可查，未知 start 只查原操作，不换 ID 或重送材料。停用或恢复容量前，保持停写并核对每个专用环境的 Bun 与 ACP 都已停止；只有全部操作已终态才可显式 reconcile，核对 `bootId`、`fenceEpoch` 和成功回包后再恢复受理。Bun 对账只确认 sandbox 一侧，不能代替上述离线排空；换登记周期不改变挂载代。关闭开关不会撤销运行中进程的权限，也不能代替排空。
+
 ### 从 Loom 割接
 
-本版本**不做自动迁移**：网关不连接旧库，也没有 Loom/Hrana 运行时依赖。割接有两条路，
+网关**不会自动迁移 Loom**：不连接旧库，也没有 Loom/Hrana 运行时依赖。割接有两条路，
 按是否需要保留旧 Swarm 状态选择。
 
 **A. 不要旧状态（空库启动）**
@@ -207,7 +296,7 @@ export PERI_SWARM_BUN_TOKEN='<与 Bun 相同的 token>'
    `createdb peri_swarm_state`，或 `psql "$PG_ADMIN_DSN" -c 'CREATE DATABASE peri_swarm_state'`。
 3. 用新镜像 + `PERI_SWARM_STATE_STORE=<新库 DSN>` 启动。启动日志出现
    `opening the independent swarm state store` / `postgres://host:port/peri_swarm_state`；
-   库内出现 `swarm_meta(version=1, engine=postgres, contract=peri.swarm.postgres/v1)`。
+   库内出现 `swarm_meta(version=2, engine=postgres, contract=peri.swarm.postgres/v1)`。
 4. 旧 Loom 库原样保留（只读，供事后核对）。新 build 从不连接它。
 
 影响：旧 Loom 会话对新部署不可见（`sessions.list` 从空开始，旧 `logicalId` 的 `GET`
@@ -239,7 +328,7 @@ turns / bindings 游标）。
    python3 peri-swarm/scripts/import_loom_state.py export \
      --snapshot snapshot.db --out-dir out/
    ```
-   产出 `01-schema.sql`（新 schema + `swarm_meta` 身份行，镜像 `schema.rs` 的 DDL）、
+   产出 `01-schema.sql`（PostgreSQL v1 schema + `swarm_meta` 身份行）、
    `02-data.sql`（按主键顺序的 INSERT，单事务）、`03-verify.sql`（对账查询）、
    `expected.json`（期望值 + manifest）。目标 schema 非空时，生成的 SQL 在执行阶段
    直接 `RAISE EXCEPTION`（不会覆盖已有数据）。
@@ -254,7 +343,7 @@ turns / bindings 游标）。
    对账项：五表行数、`swarm_meta` 身份、`last_item_seq = MAX(seq)`、`seq` 从 1 起且无洞、
    重复 `(logical_id, seq)` / 重复 `inputId` / 重复 `root_session_id`、悬挂行、枚举与
    JSON 可解码、JSON/TEXT 字节总量。
-5. **启动新 build**。首次打开会走「已初始化」分支：只校验身份与列形状，不重写数据；
+5. **启动新 build**。首次打开按前述流程把导入的 v1 状态库迁移到 v2；只新增 Vault 对象并推进版本，不重写导入行。
    旧 `rootSessionId`、items、`lastItemSeq`、`inputId` 收据和 SSE 游标都按原值恢复。
 
 列映射由旧 DDL（`9332fae19:peri-swarm/src/store/turso.rs`）推导，工具内置同一份 DDL
@@ -310,9 +399,7 @@ SELECT logical_id, MIN(seq), MAX(seq), COUNT(*) FROM swarm_items GROUP BY logica
   `PERI_SWARM_STATE_STORE`（Loom locator）与 `PERI_SWARM_STORE_TOKEN_ENV`/token。
   新 build 从未写过 Loom，旧库内容与割接前一致（离线导入只读快照）；割接窗口内产生的
   新会话只存在于 PostgreSQL，不会回灌。
-- **回退 PostgreSQL 内的一次升级**（未来）：升级前 `pg_dump -Fc peri_swarm_state >
-  peri_swarm_state.dump`；回退 = 旧镜像 + `pg_restore`。`swarm_meta.version` 比当前
-  build 高时进程会 fail closed，不会静默降级。
+- **回退 PostgreSQL v2**：按上文的备份恢复流程；旧二进制会拒绝已升级的状态库。
 - **不确定时**：停进程即可，两个库都只读不写；重新指向正确的 DSN 再启动。实现层面
   不会把有数据的库当空库初始化（非空且无 `swarm_meta` 直接拒绝）。
 
@@ -616,6 +703,9 @@ stateDiagram-v2
 
 - 模型侧没有内置真实供应商；本地验收使用确定性 stub。真实模型需要
   `PERI_SWARM_SETTINGS_JSON` 中的 provider/profile 配置。
+- OpenAI 直通（`PERI_SWARM_OPENAI_PASSTHROUGH`）只实现 `/v1/chat/completions` 与
+  `/v1/models`；settings 只在启动时读取，轮换 client key 或增删别名需要重启；没有
+  按调用方的配额、限流或审计隔离。
 - 宿主在 turn 中退出后，历史查询返回已存状态。下一条新用户输入触发原会话恢复；同步中断的旧 turn 记录为失败，Peri 按持久 MQ 恢复待处理工作。
 - 新写入的回放不保留原始 chunk 边界：assistant 只有 turn 终止时的合并行，回放由该行
   合成一条全文官方 `output_text.delta`；实时仍逐 chunk。`delta` 的自定义 `item` 帧仅
@@ -650,6 +740,12 @@ stateDiagram-v2
   Bun 桥默认只接受 loopback，跨容器需显式 `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK=1` 并配置
   外层 token，真实 Compose 网络下的可达性、多副本部署、跨机调度、多租户、1000 Agent
   规模、Linux SRT 与真实第三方 MCP 未验收。
+- Vaults 只在本机单元/契约测试与本机 Bun 上通过：未构建或启动 Vaults Compose overlay，
+  未连隔离 PostgreSQL，未跑真实 Linux provider/SRT 出站、两跳 TLS/NGINX 或 dogfood；
+  生产开关保持关闭。首版只支持 `environment_variable`，`static_bearer`/`mcp_oauth` 固定
+  422；没有归档、跨主机/跨副本执行或在线 key ring；macOS 的普通进程组不能证明后代停止，
+  因此禁用 Vault 执行（不影响普通 sandbox）。`binary_gateway_and_offline_drain_keep_vault_owner_boundaries`
+  未运行，`vault-drain`/`vault-rekey` 目前只有替身 provider 与本机 store 证据。
 
 ## 生产部署拓扑（目标）
 

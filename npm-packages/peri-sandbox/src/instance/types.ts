@@ -13,7 +13,17 @@ export type SandboxErrorCode =
   | 'backend_exited'
   | 'delete_incomplete'
   | 'limit_exceeded'
-  | 'closed';
+  | 'closed'
+  /** Vault plan (names/hosts/domains) failed validation. Never carries a value. */
+  | 'vault_plan_invalid'
+  /** The selected provider cannot carry credentials without exposing them. */
+  | 'vault_provider_unsupported'
+  /** The reviewed SRT vault patch manifest is absent. */
+  | 'vault_patch_missing'
+  /** Patched SRT files or the recorded fingerprint differ from the manifest. */
+  | 'vault_patch_mismatch'
+  /** A declared credential has no value in the owner-provided material. */
+  | 'credential_unavailable';
 
 /** Failure raised by the single-instance sandbox API. */
 export class SandboxError extends Error {
@@ -35,6 +45,42 @@ export interface SandboxProfile {
   tasksMax: number;
   /** Linux CPU quota, e.g. "100%". */
   cpuQuota: string;
+  /**
+   * Exact destination hosts this deployment approves for vault credential
+   * injection. Defaults to none: a profile without this list can still host
+   * ordinary sandboxes, but a vault plan cannot inject anywhere.
+   *
+   * Names only — this list never carries a credential value.
+   */
+  vaultCredentialHosts?: string[];
+}
+
+/**
+ * One credential declaration for a vault run. Only the environment variable
+ * name and the exact injection hosts are configurable; the value travels
+ * through an in-memory start channel and is never part of policy or options
+ * that get serialized.
+ */
+export interface VaultCredentialSpec {
+  readonly name: string;
+  readonly injectHosts: readonly string[];
+}
+
+/**
+ * Vault-only start material.
+ *
+ * `credentials` and `allowedDomains` are metadata that may be written to the
+ * policy file. `credentialEnv` is the already-decoded, in-memory value map:
+ * `startSandbox` turns it into one bounded frame written to the SRT parent's
+ * inherited pipe FD. It must never be serialized, logged, written to disk, or
+ * placed in argv or a spawn environment.
+ */
+export interface VaultStartOptions {
+  readonly credentials: readonly VaultCredentialSpec[];
+  /** Compiled exact `host:443` / `host:8443` entries; never wildcards. */
+  readonly allowedDomains: readonly string[];
+  /** @internal Owner-provided values; in-memory only. */
+  readonly credentialEnv?: Readonly<Record<string, string>>;
 }
 
 /** How one sandbox's Peri backend is supervised. */
@@ -52,7 +98,18 @@ export interface SandboxStatus {
   readonly id: string;
   readonly runId: string;
   readonly state: SandboxState;
+  /**
+   * Historical endpoint URL. It is connectable only while `endpointActive` is
+   * true; after `close()` this value is kept for diagnostics, not for reuse.
+   */
   readonly mcpUrl: string;
+  /**
+   * Whether `mcpUrl` currently accepts requests (state is `ready`).
+   *
+   * Optional only so structural implementers of `SandboxStatus` keep
+   * compiling; `ManagedSandboxInstance` always provides it.
+   */
+  readonly endpointActive?: boolean;
   readonly workspacePath: string;
   readonly sandboxRoot: string;
   readonly runtime: SandboxRuntimeInfo;
@@ -111,6 +168,12 @@ export interface StartSandboxOptions {
   stopTimeoutMs?: number;
   minFreeBytes?: number;
   signal?: AbortSignal;
+  /**
+   * Vault-only material for a dedicated run. Ordinary sandboxes leave this
+   * undefined; a vault run supplies names/hosts in the policy and values only
+   * through the in-memory `credentialEnv` map.
+   */
+  vault?: VaultStartOptions;
 }
 
 export interface SandboxSettings {
