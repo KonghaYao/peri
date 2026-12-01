@@ -4,6 +4,7 @@ import {
   closeSync,
   fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -41,6 +42,11 @@ export interface ConfinedWriteHooks {
    * before the entry is moved to a private name for the second check.
    */
   beforeCommittedRollback?: () => void;
+  /**
+   * After the moved entry was found to belong to another writer, before the
+   * rollback tries to restore it to the target.
+   */
+  beforeCommittedRollbackRestore?: () => void;
 }
 
 export interface ConfinedWriteOptions {
@@ -222,10 +228,12 @@ function allocateQuarantineName(): string | undefined {
  * by inode, so deleting by path right after the check would remove a file that
  * another writer renamed over the target in between. Only an inode this
  * process wrote is ever unlinked. A replacement that slipped in after the
- * ownership check is moved aside, detected by the second check, and renamed
- * back unchanged; when the target was recreated meanwhile the entry stays
- * under the private name and is never deleted. A crash between the move and
- * the decision can leave the entry behind under that private name.
+ * ownership check is moved aside, detected by the second check, and restored
+ * with a hard link, whose `EEXIST` semantics never replace a target another
+ * writer created meanwhile. When the target already exists or the filesystem
+ * cannot link, the entry stays under the private name and is never deleted; a
+ * crash between the move and the restore, or after the link and before the
+ * private name is removed, can leave the entry behind under that name.
  */
 function rollback(committed: boolean, target: string, temporary: TemporaryFile, hooks: ConfinedWriteHooks): void {
   try {
@@ -248,11 +256,18 @@ function rollback(committed: boolean, target: string, temporary: TemporaryFile, 
       unlinkSync(quarantine);
       return;
     }
+    hooks.beforeCommittedRollbackRestore?.();
     try {
-      renameSync(quarantine, target);
+      linkSync(quarantine, target);
     } catch {
-      // The target was recreated meanwhile: the foreign entry stays under the
-      // private name and is never deleted.
+      // target exists, or this filesystem cannot link: keep the entry under
+      // the private name; never replace or delete another writer's file.
+      return;
+    }
+    try {
+      unlinkSync(quarantine);
+    } catch {
+      // Both names now refer to the same inode; the private name is harmless.
     }
   } catch {
     // Best effort; the conflict below is the primary outcome.
@@ -277,9 +292,10 @@ function rollback(committed: boolean, target: string, temporary: TemporaryFile, 
  * The recheck window is best effort. When the recheck fails, the rollback only
  * deletes an inode this process wrote: the target is moved to a private
  * temporary name and re-checked there, and a replacement found at that point is
- * renamed back unchanged. The previous content is not restored (the commit
- * already replaced it), and a crash can leave the moved entry under that
- * private name.
+ * restored with a hard link that never overwrites a newer target. The previous
+ * content is not restored (the commit already replaced it), and a crash can
+ * leave the moved entry under that private name — after a successful link, as a
+ * second name for the same inode.
  *
  * Only run this in a dedicated process: it changes the process cwd.
  */

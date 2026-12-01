@@ -390,6 +390,53 @@ test('a rollback puts a target replaced after the ownership check back unchanged
   }
 });
 
+test('a rollback never replaces a target created while restoring a foreign entry', (t) => {
+  const anchor = mkdtempSync(join(tmpdir(), 'peri-confined-anchor-'));
+  const outside = mkdtempSync(join(tmpdir(), 'peri-confined-outside-'));
+  const original = process.cwd();
+  t.after(() => {
+    process.chdir(original);
+    rmSync(anchor, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  const moved = join(outside, 'sub');
+  try {
+    assert.throws(
+      () =>
+        writeConfined({
+          anchor,
+          components: ['sub', 'keep.txt'],
+          bytes: Buffer.from('first'),
+          hooks: {
+            // The directory leaves the workspace so this write's post-commit
+            // recheck fails.
+            afterCommit: () => renameSync(process.cwd(), moved),
+            beforeCommittedRollback: () => {
+              // Writer B replaces the target after the rollback already
+              // confirmed the inode; the rollback moves it aside.
+              writeFileSync('third.tmp', 'third');
+              renameSync('third.tmp', 'keep.txt');
+            },
+            beforeCommittedRollbackRestore: () => {
+              // Writer C commits a new target after B's entry was quarantined;
+              // restoring with `rename` would overwrite it.
+              writeFileSync('keep.txt', 'fourth');
+            },
+          },
+        }),
+      isFileConflict,
+    );
+    assert.equal(readFileSync(join(moved, 'keep.txt'), 'utf8'), 'fourth');
+    const leftovers = readdirSync(moved).filter((name) => name !== 'keep.txt');
+    assert.equal(leftovers.length, 1, `unexpected leftovers: ${leftovers.join(', ')}`);
+    const [quarantine] = leftovers as [string];
+    assert.match(quarantine, /^\.peri-[a-f0-9]{24}\.tmp$/);
+    assert.equal(readFileSync(join(moved, quarantine), 'utf8'), 'third');
+  } finally {
+    process.chdir(original);
+  }
+});
+
 test('writeConfined creates private directories and a regular file without leftovers', (t) => {
   const anchor = mkdtempSync(join(tmpdir(), 'peri-confined-anchor-'));
   const original = process.cwd();

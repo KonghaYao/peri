@@ -76,7 +76,7 @@ PR #656 复核修复见验证记录 §7.7。
 7. list 不返回 workspace 外条目：静态 symlink 父级不跟随；扫描窗口内替换被跳过或丢弃；`chdir` 成功但身份不符时 409 中止；目录在最后一次复核之后被移出时，已读条目仍返回（同一 inode，不跟随攻击者指定的 symlink）。
 8. 写路径准入与队列：超过 64 个在途写请求或 64 MiB 声明字节 → `503 write_queue_full`；同目标第 9 个在途写 → `503 write_queue_full`；不同目标不共享目标 FIFO，但所有写请求共享全局准入（64 请求 / 64 MiB 声明字节）与 4 个 confined 写子进程槽位，4 个槽位占满时第 5 个不同目标的写入也会等待；15s 超时 → `503 write_outcome_unknown`。
 9. 桥 `DELETE ?deleteData=true` 与 `closeAll` 屏障：在途写完成前不删除数据；delete 先赢时写复查得 404，写先赢时 delete 等写完成后删除且不重建目录。
-10. 回滚所有权：提交后复核失败时，先用 `(dev,ino)` 判断目标是否仍是本次临时文件，不是则原样保留；是则把该目录项原子移动到同目录的 `.peri-<24 hex>.tmp` 私有名，复核移动后的 inode 仍属于本次写入才删除；所有权检查之后才落地的替换被移动到私有名复核，确认不是本次写入后放回原名，放回失败（目标已被重建等）时保留在私有名下，绝不删除。
+10. 回滚所有权：提交后复核失败时，先用 `(dev,ino)` 判断目标是否仍是本次临时文件，不是则原样保留；是则把该目录项原子移动到同目录的 `.peri-<24 hex>.tmp` 私有名，复核移动后的 inode 仍属于本次写入才删除；所有权检查之后才落地的替换被移动到私有名复核，确认不是本次写入后用硬链接放回原名：`link` 在目标已存在时失败，成功后再删除私有名；目标已被重建或文件系统不支持硬链接时保留在私有名下，绝不覆盖或删除他人文件。
 11. 桥在 HTTP 层看到 `content-length` > 12 MiB → 413 且不读取 body；网关对桥 409 返回 `400 invalid_request`，对桥 `write_queue_full`/`write_outcome_unknown` 返回 `503 sandbox_bridge_unavailable` 并保留 `details.upstreamStatus`/`upstreamCode`。
 
 ## 验证记录
@@ -131,16 +131,22 @@ PR #656 复核修复见验证记录 §7.7。
 - 第四轮（PR #656 复核，head `9c46dc41f`，第三轮提交 cherry-pick 到 `main`
   `bc2d33cf7` 之上）：处理 CodeRabbit 10 条（1 Major 回滚 `unlink` 检查-删除竞态 +
   9 Minor quick wins）。回滚改为 `(dev,ino)` 确认后原子移动到同目录
-  `.peri-<24 hex>.tmp` 私有名、复核移动后的 inode 才删除；竞态替换放回原名，放回
-  失败/崩溃保留私有名。cursor 上界 32,778 字符；写队列第 9 请求 5s 上界与 `finally`
-  顺序、manager lease `finally` 顺序、Rust `wait_for_mcp_ready` 的
-  `timeout_at`/`mcp/list timed out`。新增回滚竞态确定性用例与 cursor 最长键/+1 用例；
-  `test:swarm` 5 次一致 85/84/1/0，typecheck 0，4 个改动 TS 文件 biome 通过，
-  `mcp_injection_test` 6 passed / 0 failed / 222 filtered out，fmt 0，clippy 无警告。
-  负向对照把 `rename(target, quarantine)` 改成 `unlink(target)` 后新用例失败
-  （`keep.txt` ENOENT），还原后恢复 85/84/1/0。未测项与残留见验证记录 §7.7；Windows
-  首次 Build 的 `caller_mcp_servers_are_initialized_by_the_session_host` 120s 超时
-  以重跑后的 PR checks 为准。
+  `.peri-<24 hex>.tmp` 私有名、复核移动后的 inode 才删除；竞态替换用 no-replace
+  硬链接放回（`link` 在目标已存在时失败），失败/崩溃保留私有名，绝不覆盖他人文件。
+  cursor 上界 32,778 字符；写队列第 9 请求 5s 上界与 `finally` 顺序、manager lease
+  `finally` 顺序、Rust `wait_for_mcp_ready` 的
+  `timeout_at`/`mcp/list timed out`。新增用例：所有权检查后替换的目标原样保留（旧按名
+  `unlink` 会删除）、放回前由写者 C 新建的目标不被覆盖（旧 `rename` 会覆盖），以及
+  cursor 最长键/+1 用例；`test:swarm` 在 `b96fc80cf` 上 5 次 85/84/1/0，no-replace
+  修复后的新 head 5 次（coder 3 + 协调者 2）86/85/1/0；typecheck 0，4 个改动 TS 文件
+  biome 通过，`mcp_injection_test` 6 passed / 0 failed / 222 filtered out，fmt 0，
+  clippy 无警告。负向对照两次：`rename(target, quarantine)` → `unlink(target)` 后新
+  用例失败（`keep.txt` ENOENT），还原后 85/84/1/0；`linkSync(quarantine, target)`
+  → `renameSync` 后单跑失败（`keep.txt` 为 `third` 而非 `fourth`），还原
+  （sha256 `49f5e18ad9817c0b573b21b57962a626986920d57125c8491cd236c82b48659a`）
+  后 86/85/1/0。未测项与残留见验证记录 §7.7；Windows 首次 Build 的
+  `caller_mcp_servers_are_initialized_by_the_session_host` 120s 超时以重跑后的
+  PR checks 为准。
 - TS（`npm-packages/peri-sandbox`）：`bun run typecheck` 通过；`bun run test:swarm`
   首轮 63 passed / 1 skipped；第二轮补修后 64 passed / 1 skipped / 0 failed
   （65 tests）；首轮的 5 个改动文件单独 `bunx biome check` 通过；
@@ -162,12 +168,13 @@ PR #656 复核修复见验证记录 §7.7。
   目标分支为 `main`；远端 CI/CodeRabbit 结果以包含对应提交的 PR checks 为准。
 - 残留风险：路径与目标类型检查是检查时判定；写路径同目标 FIFO 只覆盖本桥进程，
   最终 last-rename-wins，外部写者/多副本不协调；回滚不恢复原内容，所有权检查之后
-  落地的替换可能被移动到 `.peri-<24 hex>.tmp` 私有名——放回失败或进程在移动与放回
-  之间崩溃时，条目留在私有名下；目录（写入或读取）在最后一次复核之后才被移出
-  workspace 时，请求仍可能返回 200 与已写/已读数据（读路径返回同一 inode 的内容，
-  不跟随攻击者指定的 symlink）；写入成功后沙箱仍可移动文件；写子进程超时被 kill
-  时父进程无法回滚已提交写入；读路径
-  `ESTALE` 未实测、`chdir` 后身份不符窗口无确定性钩子、Windows 不支持；EACCES
-  仍返回 500（代码声明的有意行为）；`Bun.serve` 的 12 MiB 上限没有被 Node 测试
+  落地的替换可能被移动到 `.peri-<24 hex>.tmp` 私有名——放回用硬链接，目标已存在或
+  文件系统不支持硬链接时条目留在私有名下，绝不覆盖或删除他人文件；进程在移动与放回
+  之间崩溃时条目留在私有名下，硬链接成功但删除私有名前崩溃会留下两个名字指向同一
+  inode；目录（写入或读取）在最后一次复核之后才被移出 workspace 时，请求仍可能返回
+  200 与已写/已读数据（读路径返回同一 inode 的内容，不跟随攻击者指定的 symlink）；
+  写入成功后沙箱仍可移动文件；写子进程超时被 kill 时父进程无法回滚已提交写入；
+  读路径 `ESTALE` 未实测、`chdir` 后身份不符窗口无确定性钩子、Windows 不支持；
+  EACCES 仍返回 500（代码声明的有意行为）；`Bun.serve` 的 12 MiB 上限没有被 Node 测试
   真实经过；跨进程/重启不协调（FIFO、准入、lease 均为进程内状态）。保留目录的
   Unicode 折叠别名（APFS 上 `ſ` → `s`）仍可写入物理保留目录，只文档化、不拦截。
