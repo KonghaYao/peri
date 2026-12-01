@@ -1,7 +1,7 @@
 # P1：`environments.files` 固定 501，原始附件无法进入沙箱
 
-**状态**：已修复。提交 `dd956981f`、`4a1627214` 与本次修复（两轮独立验证：首轮
-F1–F6；第二轮 F5 残留 + F6 措辞，PR #655）；完整验证记录见
+**状态**：已修复。PR #655（已 rebase 到 main；两轮独立验证：首轮 F1–F6；第二轮
+F5 残留 + F6 措辞）；完整验证记录见
 [swarm-issue-651-2026-12-01.md](../../docs/verification/swarm-issue-651-2026-12-01.md)。
 **优先级**：P1。
 **类型**：能力缺口 / 契约未映射。
@@ -60,9 +60,9 @@ F1–F6；第二轮 F5 残留 + F6 措辞，PR #655）；完整验证记录见
 
 ## 验证记录
 
-- 2026-12-01，基线与提交：`origin/feat/sandbox-confinement-lifecycle` =
-  `b5d152f6e`，实现提交 `dd956981f`、`4a1627214`，加本次修复（两轮独立验证
-  F1–F6 + 第二轮 F5/F6 补修，PR #655）。完整记录见
+- 2026-12-01，原始基线 `origin/feat/sandbox-confinement-lifecycle` =
+  `b5d152f6e`；PR #655 已由用户 rebase 到 `origin/main` = `07984045f`，目标分支
+  为 `main`。实现与两轮修复（F1–F6 + 第二轮 F5/F6）见 PR #655 的提交。完整记录见
   [swarm-issue-651-2026-12-01.md](../../docs/verification/swarm-issue-651-2026-12-01.md)。
 - 独立验证发现并已修复：F1 写入 TOCTOU（改独立子进程 + `O_NOFOLLOW`/`(dev,ino)`
   复核）、F2 保留目录大小写绕过（ASCII 折叠）、F3 临时名超长（固定短随机名）、
@@ -86,8 +86,8 @@ F1–F6；第二轮 F5 残留 + F6 措辞，PR #655）；完整验证记录见
   （不是文件 4 MiB 的 `maxBytes`），不返回部分页。
 - 未验证：真实 sandbox 内 `Read` 读取、真实官方 SDK 调用 files、真实 bridge 冷/热
   切换、文件下载/删除、`file_id`、多副本；Rust 集成使用 BunStub，不是真实 sandbox
-  E2E；MCP direct 首轮就绪依赖 server 已连接；环境状态依赖桥 `runId` 语义。PR base
-  是 feature 分支而非 `main`，本轮未声称远端 CI/CodeRabbit 结果。
+  E2E；MCP direct 首轮就绪依赖 server 已连接；环境状态依赖桥 `runId` 语义。PR
+  目标分支为 `main`；远端 CI/CodeRabbit 结果以 PR #655 的 checks 为准。
 - 残留风险：路径与目标类型检查是检查时判定；并发写同一目标按 `rename` 顺序生效
   （最后写入者胜），不产生半写文件；目录被移出 workspace 时，桥只能在复核窗口内
   发现并回滚，最后一次复核之后目录才被移出时请求仍为 `200`，文件随目录离开
