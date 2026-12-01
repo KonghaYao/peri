@@ -21,6 +21,7 @@ mod mermaid;
 #[cfg(test)]
 pub(crate) use self::mermaid::story_policy;
 mod mermaid_compare;
+mod mermaid_matrix;
 pub(crate) mod overlay;
 pub(crate) mod spinner;
 pub(crate) mod streaming;
@@ -876,6 +877,16 @@ pub(crate) const STORIES: &[Story] = &[
         key: "mermaid-compare",
         title: "Mermaid · limu",
         variants: mermaid_compare::VARIANTS,
+    },
+    Story {
+        key: "mermaid-matrix",
+        title: "Mermaid · Matrix",
+        variants: mermaid_matrix::LIMU_VARIANTS,
+    },
+    Story {
+        key: "mermaid-unsupported",
+        title: "Mermaid · Unsupported",
+        variants: mermaid_matrix::UNSUPPORTED_VARIANTS,
     },
     Story {
         key: "overlay",

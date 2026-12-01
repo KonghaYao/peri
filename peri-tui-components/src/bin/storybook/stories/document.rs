@@ -14,7 +14,10 @@ use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, ScrollbarState, StatefulWidget, Widget};
 use ratatui_kit::{ComponentTheme, components::TableTheme};
 
-use super::{MUTED, WHEEL_COLS, WHEEL_ROWS, mermaid, mermaid_compare, muted_style, rect_contains};
+use super::{
+    MUTED, WHEEL_COLS, WHEEL_ROWS, mermaid, mermaid_compare, mermaid_matrix, muted_style,
+    rect_contains,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum DocumentContent<'a> {
@@ -27,6 +30,11 @@ pub(crate) enum DocumentContent<'a> {
     MermaidLimu {
         source: &'a str,
     },
+    /// 全图型矩阵：limu 可画类型按固定 80/40 列排版，被拒绝类型展示真实回退。
+    MermaidMatrix {
+        source: &'a str,
+        meta: mermaid_matrix::MatrixMeta,
+    },
 }
 
 impl<'a> DocumentContent<'a> {
@@ -34,7 +42,8 @@ impl<'a> DocumentContent<'a> {
         match self {
             Self::Markdown(source)
             | Self::Mermaid { source, .. }
-            | Self::MermaidLimu { source } => source,
+            | Self::MermaidLimu { source }
+            | Self::MermaidMatrix { source, .. } => source,
         }
     }
 
@@ -47,6 +56,10 @@ impl<'a> DocumentContent<'a> {
             },
             Self::MermaidLimu { source } => Self::MermaidLimu {
                 source: &source[..cursor],
+            },
+            Self::MermaidMatrix { source, meta } => Self::MermaidMatrix {
+                source: &source[..cursor],
+                meta,
             },
         }
     }
@@ -102,6 +115,9 @@ impl DocumentLayout {
             }
             DocumentContent::MermaidLimu { source } => {
                 (mermaid_compare::lines(source, width), Vec::new())
+            }
+            DocumentContent::MermaidMatrix { source, meta } => {
+                (mermaid_matrix::lines(source, meta, width), Vec::new())
             }
         };
         let mut content_width = width.max(1);
