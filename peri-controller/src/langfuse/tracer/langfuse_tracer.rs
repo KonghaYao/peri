@@ -91,6 +91,29 @@ impl LangfuseTracer {
 
     // ── Turn 生命周期 ──────────────────────────────────────────────────────
 
+    /// trace 级 metadata：内部字段优先，`LANGFUSE_METADATA` 只补充未被占用的键。
+    ///
+    /// 配置来自环境且不解释内容，因此不允许它静默覆盖 Peri 自己的字段（例如未采样
+    /// 错误 trace 的 `synthetic_error`/`error_class`）。两侧都为空时保持 `None`。
+    pub(crate) fn trace_metadata(
+        &self,
+        internal: serde_json::Map<String, serde_json::Value>,
+    ) -> Option<serde_json::Value> {
+        if internal.is_empty() && self.config.metadata.is_empty() {
+            return None;
+        }
+        let mut metadata = internal;
+        for (key, value) in &self.config.metadata {
+            metadata.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        Some(serde_json::Value::Object(metadata))
+    }
+
+    /// trace 级 tags：配置为空时保持 `None`，不上报空数组。
+    pub(crate) fn trace_tags(&self) -> Option<Vec<String>> {
+        (!self.config.tags.is_empty()).then(|| self.config.tags.clone())
+    }
+
     /// TurnError 事件：仅捕获稳定枚举分类，避免将 provider/tool 错误正文上报。
     pub fn on_turn_error(&mut self, reason: TurnErrorReason) {
         self.last_error_class = Some(reason);

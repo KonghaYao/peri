@@ -14,6 +14,8 @@ pub const ENVIRONMENT_KEYS: &[&str] = &[
     "LANGFUSE_BATCH_MAX_QUEUE_BYTES",
     "LANGFUSE_BATCH_FLUSH_INTERVAL",
     "LANGFUSE_USER_ID",
+    "LANGFUSE_METADATA",
+    "LANGFUSE_TAGS",
     spool::SPOOL_ENABLED.environment,
     spool::COMPRESSION.environment,
     spool::INPUT_SPOOL_THRESHOLD_BYTES.environment,
@@ -72,6 +74,10 @@ pub struct LangfuseConfig {
     pub batch_max_queue_bytes: usize,
     pub batch_flush_interval_secs: u64,
     pub user_id: Option<String>,
+    /// trace 级自定义 metadata，只由 `LANGFUSE_METADATA` 提供；原样透传、不解释内容。
+    pub metadata: BTreeMap<String, serde_json::Value>,
+    /// trace 级自定义 tags，只由 `LANGFUSE_TAGS` 提供（逗号分隔，已去空白）。
+    pub tags: Vec<String>,
     /// 磁盘暂存开关；false 时只使用有界内存路径。
     pub spool_enabled: bool,
     /// 上报正文内容编码。
@@ -112,6 +118,8 @@ impl Default for LangfuseConfig {
             batch_max_queue_bytes: 16 * 1024 * 1024,
             batch_flush_interval_secs: 10,
             user_id: None,
+            metadata: BTreeMap::new(),
+            tags: Vec::new(),
             spool_enabled: true,
             compression: LangfuseCompression::Gzip,
             input_spool_threshold_bytes: 256 * 1024,
@@ -252,8 +260,46 @@ pub fn resolve(
 
     // 新键的胜出值非法时整体失败：不隐退回退，也不发布部分结果。
     spool::resolve_into(&mut config, langfuse, environment)?;
+    resolve_trace_attrs(environment, &mut config)?;
 
     Ok(config)
+}
+
+const TRACE_METADATA_REASON: &str = "must be a JSON object";
+
+/// 环境入口的 tags 是逗号分隔文本，逐项去空白并丢弃空段。
+fn parse_trace_tags_text(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// trace 级自定义 metadata/tags：只有环境变量入口，settings 不提供对应键。
+///
+/// metadata 原样透传，Peri 不推断键或值，也不与任何内部字段做键级合并（合并语义由
+/// tracer 决定）。`LANGFUSE_METADATA` 要求可解析为 JSON 对象的文本，`LANGFUSE_TAGS`
+/// 为逗号分隔文本（空串得到空列表）。非法值只报键名、来源与原因，不回显原值。
+fn resolve_trace_attrs(
+    environment: &BTreeMap<String, String>,
+    config: &mut LangfuseConfig,
+) -> Result<(), LangfuseConfigError> {
+    if let Some(text) = environment.get("LANGFUSE_METADATA") {
+        let fields = serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|value| value.as_object().cloned())
+            .ok_or(LangfuseConfigError::Invalid {
+                key: "LANGFUSE_METADATA",
+                origin: ConfigValueSource::Environment,
+                reason: TRACE_METADATA_REASON,
+            })?;
+        config.metadata = fields.into_iter().collect();
+    }
+    if let Some(text) = environment.get("LANGFUSE_TAGS") {
+        config.tags = parse_trace_tags_text(text);
+    }
+    Ok(())
 }
 
 pub(super) fn collect_environment() -> BTreeMap<String, String> {
