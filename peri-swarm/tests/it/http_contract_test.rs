@@ -264,6 +264,12 @@ async fn create_returns_the_documented_shape_and_sdk_aliases() {
     assert!(uuid::Uuid::parse_str(root_session_id).is_ok());
     let cwd = value["cwd"].as_str().expect("cwd");
     assert!(std::path::Path::new(cwd).is_absolute());
+    // C：`none` 环境没有沙箱绑定，公开 cwd 就是网关运行目录
+    // （`<workspaceRoot>/<logicalId>`，`resolve_cwd` 规范化后）。
+    let expected = std::fs::canonicalize(harness.workspace.path())
+        .expect("canonical workspace")
+        .join("agent-01");
+    assert_eq!(cwd, expected.to_string_lossy());
 }
 
 #[tokio::test]
@@ -405,6 +411,90 @@ async fn instructions_and_model_limits_are_enforced() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(value["error"]["code"], json!("model_not_supported"));
+}
+
+#[tokio::test]
+async fn create_identity_includes_instructions() {
+    let harness = harness();
+    let (status, first) = create_session(
+        &harness,
+        json!({ "logicalId": "agent-01", "instructions": "A" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    assert_eq!(first["agent"]["instructions"], json!("A"));
+
+    let (status, conflict) = create_session(
+        &harness,
+        json!({ "logicalId": "agent-01", "instructions": "B" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["code"], json!("identity_conflict"));
+    assert_eq!(conflict["error"]["details"]["field"], json!("instructions"));
+
+    let (status, reused) = create_session(
+        &harness,
+        json!({ "logicalId": "agent-01", "instructions": "A" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reused}");
+    assert_eq!(reused["created"], json!(false));
+    assert_eq!(reused["agent"]["instructions"], json!("A"));
+}
+
+#[tokio::test]
+async fn instructions_updates_are_422_and_models_still_update() {
+    let harness = harness();
+    create_session(&harness, json!({ "logicalId": "agent-01" })).await;
+
+    for instructions in [json!("be terse"), Value::Null, json!({ "text": "x" })] {
+        let (status, _, value) = send(
+            &harness.router,
+            Method::POST,
+            "/v1/agents/sessions/agent-01",
+            Some(json!({ "agent": { "instructions": instructions } })),
+            Some(TOKEN),
+            &[("openai-beta", "agents=v1")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+        assert_eq!(value["error"]["code"], json!("unsupported_contract"));
+        assert_eq!(
+            value["error"]["details"]["field"],
+            json!("agent.instructions")
+        );
+        assert_eq!(
+            value["error"]["details"]["reason"],
+            json!("frozen_at_session_create")
+        );
+    }
+
+    // `agent.model` 不受连坐，仍是可更新字段。
+    let (status, _, value) = send(
+        &harness.router,
+        Method::POST,
+        "/v1/agents/sessions/agent-01",
+        Some(json!({ "agent": { "model": "model-b" } })),
+        Some(TOKEN),
+        &[("openai-beta", "agents=v1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["agent"]["model"], json!("model-b"));
+
+    // `deny_unknown_fields` 仍然生效：未知 agent 字段是 400，不是 422。
+    let (status, _, value) = send(
+        &harness.router,
+        Method::POST,
+        "/v1/agents/sessions/agent-01",
+        Some(json!({ "agent": { "model": "model-b", "extra": true } })),
+        Some(TOKEN),
+        &[("openai-beta", "agents=v1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], json!("unknown_field"));
 }
 
 #[tokio::test]

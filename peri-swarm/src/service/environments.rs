@@ -18,11 +18,12 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::domain::{
-    EnvironmentError, EnvironmentPage, EnvironmentStatus, EnvironmentsWindow, OfficialEnvironment,
-    SandboxState, SessionView, SwarmError,
+    EnvironmentError, EnvironmentFilePage, EnvironmentFileRequest, EnvironmentFilesWindow,
+    EnvironmentPage, EnvironmentStatus, EnvironmentsWindow, ErrorCode, ErrorKind,
+    OfficialEnvironment, OfficialEnvironmentFile, SandboxState, SessionView, SwarmError,
 };
 use crate::sandbox::{
-    BunSandboxClient, SandboxBridgeState, SandboxClientError, SandboxObservation,
+    BunSandboxClient, SandboxBridgeState, SandboxClientError, SandboxFileEntry, SandboxObservation,
 };
 use crate::store::{store_failure, SwarmBindingRow, SwarmStore, MAX_BINDING_PAGE};
 
@@ -42,6 +43,8 @@ pub async fn create(
         .workspace_path
         .parent()
         .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+    // `run_id` 先投影状态再移入持久行：创建路径恒为 `None` → `pending`。
+    let status = official_status(reservation.state, reservation.run_id.as_deref());
     let binding = SwarmBindingRow {
         logical_env_id: logical_env_id.clone(),
         // Documented sentinel: a standalone environment has no owning session.
@@ -101,11 +104,7 @@ pub async fn create(
         }
         return Err(store_failure("put_binding", error));
     }
-    Ok(OfficialEnvironment::new(
-        &logical_env_id,
-        official_status(reservation.state),
-        None,
-    ))
+    Ok(OfficialEnvironment::new(&logical_env_id, status, None))
 }
 
 /// Read one environment by its public id.
@@ -221,6 +220,139 @@ async fn environment_in_use(
         .map_err(|error| store_failure("environment_in_use", error))
 }
 
+/// 官方 `environments.files.create`（仅 `type:"inline"`）。
+///
+/// 先确认部署里有绑定（未知环境是 `404 unknown_environment`，不会先打桥），
+/// 再让桥把字节写进 `<sandbox.workspacePath>` 并回显官方逻辑路径。
+pub async fn create_file(
+    store: &dyn SwarmStore,
+    client: Option<&BunSandboxClient>,
+    environment_id: &str,
+    request: EnvironmentFileRequest,
+) -> Result<OfficialEnvironmentFile, SwarmError> {
+    const OPERATION: &str = "create_environment_file";
+    require_binding(store, environment_id).await?;
+    let client = require_client(client, OPERATION)?;
+    let entry = client
+        .write_file(environment_id, &request.path, &request.data)
+        .await
+        .map_err(|error| files_bridge_error(OPERATION, environment_id, "path", error))?;
+    Ok(official_file(environment_id, entry))
+}
+
+/// 官方 `environments.files.list`：一次有界游标页。
+pub async fn list_files(
+    store: &dyn SwarmStore,
+    client: Option<&BunSandboxClient>,
+    environment_id: &str,
+    window: &EnvironmentFilesWindow,
+) -> Result<EnvironmentFilePage, SwarmError> {
+    const OPERATION: &str = "list_environment_files";
+    require_binding(store, environment_id).await?;
+    let client = require_client(client, OPERATION)?;
+    let page = client
+        .list_files(environment_id, window)
+        .await
+        .map_err(|error| files_bridge_error(OPERATION, environment_id, "page", error))?;
+    Ok(EnvironmentFilePage {
+        data: page
+            .data
+            .into_iter()
+            .map(|entry| official_file(environment_id, entry))
+            .collect(),
+        has_more: page.has_more,
+        next: page.next,
+    })
+}
+
+/// `environment_id` 必须是已知绑定；否则与 retrieve 同一个 `404`。
+async fn require_binding(store: &dyn SwarmStore, environment_id: &str) -> Result<(), SwarmError> {
+    let known = store
+        .swarm_get_binding(environment_id)
+        .await
+        .map_err(|error| store_failure("get_binding", error))?;
+    if known.is_none() {
+        return Err(SwarmError::unknown_environment(environment_id));
+    }
+    Ok(())
+}
+
+fn official_file(environment_id: &str, entry: SandboxFileEntry) -> OfficialEnvironmentFile {
+    // 桥只返回逻辑路径；`environment_id` 由 service 填，桥不知道也不会编造。
+    OfficialEnvironmentFile::new(environment_id, entry.path, entry.size_bytes)
+}
+
+/// 文件面的桥错误映射。
+///
+/// - 不可达 → `503 sandbox_bridge_unavailable`
+/// - 桥丢了沙箱 → `404 unknown_environment`（`reason:"sandbox_not_found"`）
+/// - 路径/冲突（400 `invalid_file_path`、409 `file_conflict`，或 400 的窗口
+///   错误）→ `400 invalid_request`
+/// - 桥预算/大小超限（413）→ `413 request_too_large`：create（`default_field
+///   = "path"`）报内联字节上限（`details.maxBytes`），list（`"page"`）报
+///   扫描预算（`details.reason="scan_budget_exceeded"`，没有 `maxBytes`）
+/// - 其它 → `503`，附上游 status/code，但不回传桥的 message
+fn files_bridge_error(
+    operation: &str,
+    environment_id: &str,
+    default_field: &str,
+    error: SandboxClientError,
+) -> SwarmError {
+    if !matches!(error, SandboxClientError::NotFound) {
+        error.warn(operation, Some(environment_id));
+    }
+    match error {
+        SandboxClientError::Unavailable(_) => SwarmError::sandbox_bridge_unavailable(operation)
+            .with_details(json!({ "operation": operation, "reason": "unreachable" })),
+        SandboxClientError::NotFound => SwarmError::environment_files_missing(environment_id),
+        SandboxClientError::Rejected {
+            status: 400 | 409,
+            code,
+            message: _,
+        } => {
+            let field = if matches!(code.as_str(), "invalid_file_path" | "file_conflict") {
+                "path"
+            } else {
+                default_field
+            };
+            SwarmError::new(
+                ErrorKind::BadRequest,
+                ErrorCode::InvalidRequest,
+                "the sandbox bridge rejected the file request",
+            )
+            .with_details(json!({ "field": field, "reason": code }))
+        }
+        SandboxClientError::Rejected { status: 413, .. } => {
+            // 两种 413 语义不同：create 是解码后的字节上限（4 MiB），list 是
+            // 50,000 条目扫描预算。list 不能复用 maxBytes，否则会把扫描预算
+            // 误报成“文件超过 4 MiB”。
+            if default_field == "path" {
+                SwarmError::environment_file_too_large(
+                    "data",
+                    crate::domain::MAX_ENVIRONMENT_FILE_BYTES,
+                )
+            } else {
+                SwarmError::environment_list_too_large()
+            }
+        }
+        SandboxClientError::Rejected {
+            status,
+            code,
+            message: _,
+        } => SwarmError::sandbox_bridge_unavailable(operation).with_details(json!({
+            "operation": operation,
+            "reason": "rejected",
+            "upstreamStatus": status,
+            "upstreamCode": code,
+        })),
+        SandboxClientError::Invalid(_) => SwarmError::sandbox_bridge_unavailable(operation)
+            .with_details(json!({
+                "operation": operation,
+                "reason": "invalid_response",
+            })),
+    }
+}
+
 /// 仅用于会话 retrieve：保留 binding 身份，尽力补充桥的实时状态。
 pub(crate) async fn with_live_sandbox(
     client: Option<&BunSandboxClient>,
@@ -276,9 +408,18 @@ fn require_client<'a>(
 
 /// Map the bridge state to the one official status vocabulary this gateway
 /// uses.
-fn official_status(state: SandboxBridgeState) -> EnvironmentStatus {
+///
+/// `run_id` is the only reliable "this environment has been started" signal,
+/// because the bridge keeps `lastRunId` across idle reclaim and only resets the
+/// reservation state to `reserved`. A reservation that never ran therefore has
+/// no `run_id` and is `pending`; one that ran and is now idle is `suspended`.
+/// A bridge that does not report `runId` falls back to `pending` (fail safe:
+/// never claim a reclaim that was not observed).
+fn official_status(state: SandboxBridgeState, run_id: Option<&str>) -> EnvironmentStatus {
     match state {
-        SandboxBridgeState::Reserved | SandboxBridgeState::Starting => EnvironmentStatus::Pending,
+        SandboxBridgeState::Reserved if run_id.is_none() => EnvironmentStatus::Pending,
+        SandboxBridgeState::Reserved => EnvironmentStatus::Suspended,
+        SandboxBridgeState::Starting => EnvironmentStatus::Pending,
         SandboxBridgeState::Ready => EnvironmentStatus::Ready,
         SandboxBridgeState::Stopping | SandboxBridgeState::Stopped => EnvironmentStatus::Suspended,
         SandboxBridgeState::Failed => EnvironmentStatus::Failed,
@@ -290,7 +431,7 @@ fn official_status(state: SandboxBridgeState) -> EnvironmentStatus {
 }
 
 fn from_observation(environment_id: &str, observation: &SandboxObservation) -> OfficialEnvironment {
-    let status = official_status(observation.state);
+    let status = official_status(observation.state, observation.run_id.as_deref());
     let error = (status == EnvironmentStatus::Failed).then(|| {
         observation.last_error.as_ref().map_or_else(
             || {
@@ -359,33 +500,91 @@ mod tests {
 
     #[test]
     fn bridge_states_project_to_the_official_statuses() {
+        // 预留但从未启动 → 未启动；预留且启动过（空闲回收）→ 已回收。
         assert_eq!(
-            official_status(SandboxBridgeState::Reserved),
+            official_status(SandboxBridgeState::Reserved, None),
             EnvironmentStatus::Pending
         );
         assert_eq!(
-            official_status(SandboxBridgeState::Starting),
+            official_status(SandboxBridgeState::Reserved, Some("run_1")),
+            EnvironmentStatus::Suspended
+        );
+        assert_eq!(
+            official_status(SandboxBridgeState::Starting, None),
             EnvironmentStatus::Pending
         );
         assert_eq!(
-            official_status(SandboxBridgeState::Ready),
+            official_status(SandboxBridgeState::Starting, Some("run_1")),
+            EnvironmentStatus::Pending
+        );
+        assert_eq!(
+            official_status(SandboxBridgeState::Ready, Some("run_1")),
             EnvironmentStatus::Ready
         );
         assert_eq!(
-            official_status(SandboxBridgeState::Stopping),
+            official_status(SandboxBridgeState::Stopping, Some("run_1")),
             EnvironmentStatus::Suspended
         );
         assert_eq!(
-            official_status(SandboxBridgeState::Stopped),
+            official_status(SandboxBridgeState::Stopped, Some("run_1")),
             EnvironmentStatus::Suspended
         );
         assert_eq!(
-            official_status(SandboxBridgeState::Failed),
+            official_status(SandboxBridgeState::Failed, Some("run_1")),
             EnvironmentStatus::Failed
         );
         assert_eq!(
-            official_status(SandboxBridgeState::Unknown),
+            official_status(SandboxBridgeState::Unknown, None),
             EnvironmentStatus::Pending
+        );
+    }
+
+    #[test]
+    fn a_reserved_observation_with_a_run_id_is_a_reclaimed_environment() {
+        let observation = SandboxObservation {
+            logical_env_id: "env_test".to_owned(),
+            sandbox_id: "sbx_00000000000000000000000000000000".to_owned(),
+            state: SandboxBridgeState::Reserved,
+            run_id: Some("run_018f".to_owned()),
+            workspace_path: std::path::PathBuf::from("/tmp/sandbox/workspace"),
+            last_error: None,
+        };
+        let environment = from_observation("env_test", &observation);
+        assert_eq!(environment.status, EnvironmentStatus::Suspended);
+        assert!(
+            environment.error.is_none(),
+            "回收不是失败，不能伪造 error: {environment:?}"
+        );
+    }
+
+    #[test]
+    fn bridge_413_distinguishes_the_inline_limit_from_the_list_scan_budget() {
+        use serde_json::json;
+
+        let rejected = || SandboxClientError::Rejected {
+            status: 413,
+            code: "file_too_large".to_owned(),
+            message: "list visits more than 50000 entries".to_owned(),
+        };
+
+        let create =
+            files_bridge_error("environments.files.create", "env_test", "path", rejected());
+        assert_eq!(create.kind(), crate::domain::ErrorKind::PayloadTooLarge);
+        assert_eq!(create.code(), crate::domain::ErrorCode::RequestTooLarge);
+        assert_eq!(create.details()["field"], json!("data"));
+        assert_eq!(
+            create.details()["maxBytes"],
+            json!(crate::domain::MAX_ENVIRONMENT_FILE_BYTES)
+        );
+
+        let list = files_bridge_error("environments.files.list", "env_test", "page", rejected());
+        assert_eq!(list.kind(), crate::domain::ErrorKind::PayloadTooLarge);
+        assert_eq!(list.code(), crate::domain::ErrorCode::RequestTooLarge);
+        assert_eq!(list.details()["field"], json!("page"));
+        assert_eq!(list.details()["reason"], json!("scan_budget_exceeded"));
+        assert!(
+            list.details().get("maxBytes").is_none(),
+            "list 413 不能复用文件大小详情: {list:?}"
         );
     }
 

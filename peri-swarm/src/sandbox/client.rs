@@ -24,8 +24,12 @@ use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
+use crate::domain::{EnvironmentFilesWindow, OFFICIAL_WORKSPACE_ROOT};
+
 const RESERVE_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRIEVE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// 文件写入与列表的独立上限：列表要在桥内扫描，不能沿用 retrieve 的短超时。
+const FILE_TIMEOUT: Duration = Duration::from_secs(10);
 const SANDBOX_ID_HEX_LEN: usize = 32;
 
 /// Live state reported by the Bun bridge.
@@ -149,6 +153,24 @@ pub struct SandboxObservation {
     pub last_error: Option<SandboxBridgeFailure>,
 }
 
+/// One file the bridge wrote or listed inside the environment workspace.
+///
+/// `path` is the official logical namespace (`/workspace/...`), never the
+/// physical path under `workspacePath`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxFileEntry {
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+/// One `TokenPage`-shaped page from `GET /v1/sandboxes/{id}/files`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxFilePage {
+    pub data: Vec<SandboxFileEntry>,
+    pub has_more: bool,
+    pub next: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxClientError {
     /// Transport failure or timeout: no observation exists and the bridge must
@@ -265,6 +287,28 @@ struct ErrorBody {
     code: String,
     #[serde(default)]
     message: String,
+}
+
+/// 桥的 files 线协议视图（§1.2 冻结形状）。字段名沿用桥的 camelCase。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SandboxFileView {
+    path: String,
+    size_bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SandboxFilePageView {
+    data: Vec<SandboxFileView>,
+    has_more: bool,
+    #[serde(default)]
+    next: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SandboxFileEnvelope {
+    file: SandboxFileView,
 }
 
 /// Client for the local Bun sandbox service.
@@ -431,6 +475,92 @@ impl BunSandboxClient {
         if let Err(error) = self.close(logical_env_id).await {
             error.warn(operation, Some(logical_env_id));
         }
+    }
+
+    /// 写入（或覆盖）一个环境内文件。
+    ///
+    /// 线协议见设计 §1.2：`POST /v1/sandboxes/{id}/files` 的请求与响应都用
+    /// 官方逻辑路径（`/workspace/...`）。桥负责路径校验、符号链接拒绝与原子
+    /// 替换；网关不再跟随或重写路径。
+    pub async fn write_file(
+        &self,
+        logical_env_id: &str,
+        path: &str,
+        data: &str,
+    ) -> Result<SandboxFileEntry, SandboxClientError> {
+        let request = self
+            .http
+            .post(self.files_url(logical_env_id)?)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .timeout(FILE_TIMEOUT)
+            .body(json!({ "path": path, "data": data }).to_string());
+        let bytes = self
+            .send(request, true)
+            .await?
+            .bytes()
+            .await
+            .map_err(SandboxClientError::transport)?;
+        let envelope = serde_json::from_slice::<SandboxFileEnvelope>(&bytes)
+            .map_err(|error| SandboxClientError::Invalid(error.to_string()))?;
+        if envelope.file.path != path {
+            return Err(SandboxClientError::Invalid(format!(
+                "file write returned path {} instead of {path}",
+                envelope.file.path
+            )));
+        }
+        Ok(SandboxFileEntry {
+            path: envelope.file.path,
+            size_bytes: envelope.file.size_bytes,
+        })
+    }
+
+    /// 列出环境工作区内的普通文件（不透明游标由桥编码）。
+    pub async fn list_files(
+        &self,
+        logical_env_id: &str,
+        window: &EnvironmentFilesWindow,
+    ) -> Result<SandboxFilePage, SandboxClientError> {
+        let mut url = self.files_url(logical_env_id)?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair(
+                "path",
+                window.path.as_deref().unwrap_or(OFFICIAL_WORKSPACE_ROOT),
+            );
+            query.append_pair("limit", &window.limit.to_string());
+            query.append_pair("order", window.order.as_str());
+            if let Some(page) = window.page.as_deref() {
+                query.append_pair("page", page);
+            }
+        }
+        let request = self.http.get(url).timeout(FILE_TIMEOUT);
+        let bytes = self
+            .send(request, true)
+            .await?
+            .bytes()
+            .await
+            .map_err(SandboxClientError::transport)?;
+        let page = serde_json::from_slice::<SandboxFilePageView>(&bytes)
+            .map_err(|error| SandboxClientError::Invalid(error.to_string()))?;
+        Ok(SandboxFilePage {
+            data: page
+                .data
+                .into_iter()
+                .map(|file| SandboxFileEntry {
+                    path: file.path,
+                    size_bytes: file.size_bytes,
+                })
+                .collect(),
+            has_more: page.has_more,
+            next: page.next,
+        })
+    }
+
+    fn files_url(&self, logical_env_id: &str) -> Result<Url, SandboxClientError> {
+        let mut url = self.environment_url(logical_env_id)?;
+        let path = format!("{}/files", url.path().trim_end_matches('/'));
+        url.set_path(&path);
+        Ok(url)
     }
 
     fn environment_url(&self, logical_env_id: &str) -> Result<Url, SandboxClientError> {

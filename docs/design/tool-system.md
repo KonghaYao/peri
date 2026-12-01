@@ -88,6 +88,8 @@ Skills 不是工具——它们通过 System Prompt 注入行为指令，不走�
 
 **Deferred 工具来源**：builtin `cron` 实例（`mcp__cron__cron_register` / `mcp__cron__cron_list` / `mcp__cron__cron_remove` / `mcp__cron__cron_toggle`）、MCP 外部服务（`mcp__{server}__{tool}`）、Plugin 插件（`plugin:{name}:{server}` 前缀命名空间）、Workflow 工具等；是否进入 Deferred 最终仍由各工具的 `is_direct()` 决定，但 builtin 一等工具例外——其 Direct / Deferred 身份由声明表 `peri-acp-types/src/builtin_mcp.rs` 的逐工具 `direct` 声明决定，判定入口为 `peri-middlewares/src/mcp/builtin/mod.rs::is_declared_direct`。
 
+宿主注入的外部 MCP server 还可用 server 级 `defer_loading` 声明 direct（Peri 扩展）：`false` 把该 server 全部工具提升为 direct，省略/`true` 保持 deferred，模型可见名仍是 `mcp__{server}__{tool}`。该字段的语义、`_meta` 权威位置与首轮就绪边界以 [Peri Swarm §5.1](peri-swarm.md#51-调用方声明) 为唯一事实源，本文件不复制。
+
 ### 2.3 工具执行生命周期
 
 - **审批**：编辑类工具执行前走 HITL，通过 `before_tools_batch` 批量处理接口一次性收集所有需审批的项，弹出一个多工具审批弹窗（而非逐个阻断）。只读工具跳过。拒绝不跳过——生成结果记录一同提交。

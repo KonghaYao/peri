@@ -8,7 +8,16 @@ import {
   coldInitializeResult,
   coldToolsListResult,
 } from './cold-tools.js';
-import { assertLogicalEnvId, SwarmError } from './errors.js';
+import { assertLogicalEnvId, SwarmError, swarmErrorStatus } from './errors.js';
+import {
+  decodeCursor,
+  listWorkspaceFiles,
+  parseFileLimit,
+  parseFileOrder,
+  resolveWorkspace,
+  WORKSPACE_ROOT,
+  writeWorkspaceFile,
+} from './files.js';
 import { forwardSandboxMcp, trackResponseBody } from './forward.js';
 import type { SwarmManager, SwarmSandboxDescription, SwarmSandboxEntry } from './manager.js';
 import { probeWorkspaceProviderVersion } from './provider-probe.js';
@@ -103,8 +112,7 @@ function viewOf(
 
 function mapError(error: unknown): Response {
   if (error instanceof SwarmError) {
-    const status = error.code === 'invalid_logical_env_id' || error.code === 'invalid_config' ? 400 : 500;
-    return errorResponse(status, error.code, error.message);
+    return errorResponse(swarmErrorStatus(error.code), error.code, error.message);
   }
   if (error instanceof SandboxError) {
     switch (error.code) {
@@ -127,7 +135,8 @@ function mapError(error: unknown): Response {
  * Build the swarm HTTP handler.
  *
  * Routes: `GET /healthz`, `POST /v1/sandboxes`,
- * `GET|DELETE /v1/sandboxes/{logicalEnvId}`, and
+ * `GET|DELETE /v1/sandboxes/{logicalEnvId}`,
+ * `GET|POST /v1/sandboxes/{logicalEnvId}/files`, and
  * `POST|GET|DELETE /sandboxes/{logicalEnvId}/mcp` (reverse proxy).
  */
 export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmRequestHandler {
@@ -258,6 +267,38 @@ export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmReq
     return jsonResponse(200, {
       sandbox: viewOf(description, url.origin, observedProviderVersion(logicalEnvId)),
     });
+  }
+
+  async function createFile(request: Request, logicalEnvId: string): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return errorResponse(400, 'invalid_request', 'request body must be JSON.');
+    }
+    if (body === null || typeof body !== 'object' || Array.isArray(body))
+      return errorResponse(400, 'invalid_request', 'request body must be a JSON object.');
+    const record = body as Record<string, unknown>;
+    if (typeof record.path !== 'string' || typeof record.data !== 'string')
+      return errorResponse(400, 'invalid_request', 'path and data must be strings.');
+    const file = await writeWorkspaceFile(manager, logicalEnvId, record.path, record.data);
+    return jsonResponse(200, { file });
+  }
+
+  function listFiles(url: URL, logicalEnvId: string): Response {
+    // A cold environment may already have files; never start it just to list.
+    const workspaceRoot = resolveWorkspace(manager, logicalEnvId);
+    const order = parseFileOrder(url.searchParams.get('order'));
+    const limit = parseFileLimit(url.searchParams.get('limit'));
+    const page = url.searchParams.get('page');
+    const after = page === null ? null : decodeCursor(page, order);
+    const result = listWorkspaceFiles(workspaceRoot, {
+      dir: url.searchParams.get('path') ?? WORKSPACE_ROOT,
+      order,
+      limit,
+      after,
+    });
+    return jsonResponse(200, result);
   }
 
   async function deleteSandbox(url: URL, logicalEnvId: string): Promise<Response> {
@@ -399,6 +440,18 @@ export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmReq
       assertLogicalEnvId(logicalEnvId);
       if (isVaultLogicalEnvId(logicalEnvId)) return vaultRefusal();
       return await proxyMcp(logicalEnvId, request);
+    }
+
+    const files = /^\/v1\/sandboxes\/([^/]+)\/files$/.exec(path);
+    if (files !== null) {
+      if (request.method !== 'GET' && request.method !== 'POST')
+        return errorResponse(405, 'method_not_allowed', 'method not allowed.', { allow: 'GET, POST' });
+      const logicalEnvId = decodeSegment(files[1] ?? '');
+      if (logicalEnvId === null)
+        return errorResponse(400, 'invalid_request', 'logicalEnvId is not valid URL encoding.');
+      assertLogicalEnvId(logicalEnvId);
+      if (isVaultLogicalEnvId(logicalEnvId)) return vaultRefusal();
+      return request.method === 'GET' ? listFiles(url, logicalEnvId) : await createFile(request, logicalEnvId);
     }
 
     return errorResponse(404, 'not_found', 'route not found.');

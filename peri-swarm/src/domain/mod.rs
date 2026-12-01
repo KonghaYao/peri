@@ -24,8 +24,10 @@ pub use approval::{
 };
 pub use cursor::{Cursor, EventCursor};
 pub use environment::{
-    EnvironmentError, EnvironmentPage, EnvironmentStatus, EnvironmentsWindow, OfficialEnvironment,
-    ENVIRONMENT_OBJECT, OPENAI_HOSTED_ENVIRONMENT,
+    EnvironmentError, EnvironmentFilePage, EnvironmentFileRequest, EnvironmentFilesWindow,
+    EnvironmentPage, EnvironmentStatus, EnvironmentsWindow, OfficialEnvironment,
+    OfficialEnvironmentFile, ENVIRONMENT_FILE_OBJECT, ENVIRONMENT_OBJECT,
+    MAX_ENVIRONMENT_FILE_BYTES, OFFICIAL_WORKSPACE_ROOT, OPENAI_HOSTED_ENVIRONMENT,
 };
 pub use error::{ErrorCode, ErrorKind, SwarmError};
 pub use event::{StreamEvent, TurnEvent, TurnFailure};

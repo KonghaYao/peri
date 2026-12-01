@@ -983,3 +983,88 @@ async fn image_content_keeps_text_marker_and_structured_block() {
 }
 
 include!("tool_bridge_test/description_budgets.rs");
+
+// ── 调用方声明的 `defer_loading`（Peri 扩展）────────────────────────────────
+
+/// 声明条目：只关心 direct 开关，其余字段保持缺省。
+fn declared_server_config(defer_loading: Option<bool>) -> crate::mcp::config::McpServerConfig {
+    crate::mcp::config::McpServerConfig {
+        command: None,
+        args: None,
+        env: None,
+        url: Some("https://declared.test/mcp".to_string()),
+        headers: None,
+        oauth: None,
+        disabled: None,
+        dynamic: false,
+        subscriptions: None,
+        events: None,
+        defer_loading,
+        system_mcp: None,
+        system_mcp_tools: None,
+        system_mcp_timeout: None,
+        source: None,
+        workspace_path: None,
+    }
+}
+
+/// 连接 `alpha` 的 `lookup` 工具，并把声明写进 `pool.configs`（`initialize.rs`
+/// 在真实链路上做同一件事）。
+fn declared_pool(defer_loading: Option<bool>) -> Arc<McpClientPool> {
+    let pool = Arc::new(McpClientPool::new_pending());
+    let mut handle = (*make_disconnected_handle("alpha")).clone();
+    handle.status = ClientStatus::Connected;
+    handle.tools = vec![make_tool("lookup", Some("Fixture lookup"))];
+    pool.clients
+        .write()
+        .insert("alpha".to_string(), Arc::new(handle));
+    pool.configs
+        .write()
+        .insert("alpha".to_string(), declared_server_config(defer_loading));
+    pool
+}
+
+#[test]
+fn declared_defer_loading_false_promotes_every_tool_without_renaming() {
+    let pool = declared_pool(Some(false));
+    let bridges = super::build_typed_tool_bridges(&pool);
+    assert_eq!(bridges.len(), 1);
+    assert!(
+        bridges[0].is_direct(),
+        "defer_loading:false 的 server 的全部工具必须 direct"
+    );
+    assert_eq!(
+        bridges[0].name(),
+        "mcp__alpha__lookup",
+        "direct 提升不得改用 with_system_direct 的改名路径"
+    );
+    assert_eq!(bridges[0].mcp_server_name(), Some("alpha"));
+    assert_eq!(bridges[0].mcp_tool_name(), Some("lookup"));
+    assert!(
+        bridges[0].visible_to_model(),
+        "direct 不绕过 model visibility"
+    );
+
+    // public builder 强制 deferred（IF-D13）：声明不影响它。
+    let boxed = super::build_tool_bridges(&pool);
+    assert_eq!(boxed.len(), 1);
+    assert!(
+        !boxed[0].is_direct(),
+        "未类型化的 public builder 不参与 direct 提升"
+    );
+    assert_eq!(boxed[0].name(), "mcp__alpha__lookup");
+}
+
+#[test]
+fn omitted_or_true_defer_loading_keeps_tools_deferred() {
+    for defer_loading in [None, Some(true)] {
+        let pool = declared_pool(defer_loading);
+        let bridges = super::build_typed_tool_bridges(&pool);
+        assert_eq!(bridges.len(), 1);
+        assert!(
+            !bridges[0].is_direct(),
+            "省略 / true 必须保持 deferred（默认不扩大模型工具面）"
+        );
+        assert_eq!(bridges[0].name(), "mcp__alpha__lookup");
+    }
+}

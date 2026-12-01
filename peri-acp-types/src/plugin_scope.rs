@@ -110,6 +110,7 @@ mod tests {
             system_mcp: None,
             system_mcp_tools: None,
             system_mcp_timeout: None,
+            defer_loading: None,
             source: None,
             workspace_path: None,
         }

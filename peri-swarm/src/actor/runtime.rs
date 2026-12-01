@@ -58,6 +58,16 @@ const META_REQUIRE_APPROVAL: &str = "peri.openai.require_approval";
 const META_ALLOWED_TOOLS: &str = "peri.openai.allowed_tools";
 const META_EXTRA: &str = "peri.openai.extra";
 
+/// Explicit carrier for the caller's `defer_loading` on that entry.
+///
+/// `defer_loading` is a **Peri extension** on MCP tool declarations (the official
+/// `AgentToolResourceMcp` has no such field; only `function` tools do), so the
+/// host must not infer it from `peri.openai.extra`. The explicit key is the
+/// authority: `false` promotes every tool of that server to direct, omitted or
+/// `true` keeps the deferred default. `peri.openai.extra` stays byte-faithful
+/// (including a copy of the same field) for canonical-JSON round trips.
+const META_DEFER_LOADING: &str = "peri.openai.defer_loading";
+
 /// Internal workspace MCP binding (S8a3a). ACP grants this name
 /// `WorkspaceRemote`/system-server semantics, so the session waits for the
 /// sandbox MCP before the first turn.
@@ -220,6 +230,13 @@ fn mcp_server_entry(tool: &McpToolSpec) -> Value {
     }
     if !tool.extra.is_empty() {
         meta.insert(META_EXTRA.to_owned(), Value::Object(tool.extra.clone()));
+    }
+    // 显式键是权威；extra 内的同名字段只保留为 canonical 保真，宿主不解析它。
+    // 只有 bool 才转发（HTTP 层已拒绝非法类型；旧会话行可能带任意 extra）。
+    if let Some(value) = tool.extra.get("defer_loading") {
+        if value.is_boolean() {
+            meta.insert(META_DEFER_LOADING.to_owned(), value.clone());
+        }
     }
     let mut entry = json!({
         "type": "http",

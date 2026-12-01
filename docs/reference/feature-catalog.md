@@ -216,7 +216,7 @@
 | F-SWARM-003 | L1 | 事件续读；无游标只送实时（不读行）、显式回放；lookback 播种与末尾终态；官方 `agent.session.*` 帧；items 分页默认 `desc`、行预算 | [契约](../design/peri-swarm.md) |
 | F-SWARM-004 | L1 | 输入幂等；任意非空 ASCII `Idempotency-Key` 派生 UUIDv5，同键同文复用、异文 409；官方信封单条 message；受理后 202 | [契约](../design/peri-swarm.md) |
 | F-SWARM-005 | L2 | 双库归属；会话事实与 Swarm 事实互不建表 | [契约](../design/peri-swarm.md) |
-| F-SWARM-006 | L2 | MCP 注入；agent.tools 官方 `transport` 形状与平铺别名映射 ACP 会话声明 | [契约](../design/peri-swarm.md) |
+| F-SWARM-006 | L2 | MCP 注入；agent.tools 官方 `transport` 与平铺别名映射 ACP 声明，`defer_loading` 可提升 direct | [契约](../design/peri-swarm.md) |
 | F-SWARM-007 | L2 | 宿主沙箱；Bun 懒预留与 workspace 代理，retrieve 观察实时状态、list 为 `state:null`，最后引用删除后停机保留数据 | [契约](../design/peri-swarm.md) |
 | F-SWARM-008 | L2 | 空闲回收；请求与后台 MCP 任务保活，保留工作区并按需唤醒 | [契约](../design/peri-swarm.md) |
 | F-SWARM-009 | L2 | 宿主恢复；按交互重新挂接，持久 MQ 恢复，同步中断可继续追问 | [契约](../design/peri-swarm.md) |
@@ -229,7 +229,7 @@
 | F-SWARM-016 | L1 | 官方文本 delta；实时逐 chunk、回放单条全文，chunk 不落库 | [契约](../design/peri-swarm.md) |
 | F-SWARM-017 | L3 | Swarm 管理 TUI；onboarding、sessions、actions、settings 四类入口 | [设计](../design/peri-swarm-dashboard.md) |
 | F-SWARM-018 | L3 | 观测与查询；usage 记账、OTel 三信号、OpenObserve 部署与 dashboard 观测页 | [dashboard 契约](../design/peri-swarm-dashboard.md)、[网关用量契约](../design/peri-swarm.md) |
-| F-SWARM-019 | L1 | 官方环境面；创建/读取/列表与状态观察，不支持字段 422、files 501；Peri 扩展 DELETE 停止并清理无引用绑定，保留数据 | [契约](../design/peri-swarm.md) |
+| F-SWARM-019 | L1 | 官方环境面；创建/读取/列表与状态观察，不支持字段 422、files inline 写入/列举；Peri 扩展 DELETE 停止并清理无引用绑定，保留数据 | [契约](../design/peri-swarm.md) |
 | F-SWARM-020 | L1 | OpenAI Chat Completions 直通；SSE/JSON 透传与别名列表，外部只见 profile 别名、错误归一 | [契约](../design/peri-swarm.md) |
 | F-SWARM-023 | L2 | Vault CRUD；公开投影、ID 游标分页、配额与只写 secret，无归档 | [契约](../design/peri-swarm.md#48-vault-公开面) |
 | F-SWARM-024 | L1 | Credential 加密生命周期；AES-256-GCM、只写 secret、离线主密钥换钥 | [契约](../design/peri-swarm.md#48-vault-公开面) |

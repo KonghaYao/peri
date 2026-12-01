@@ -1,6 +1,9 @@
 //! Session actor 对 SwarmService 的实现。
 
 use super::*;
+use crate::domain::{
+    EnvironmentFilePage, EnvironmentFileRequest, EnvironmentFilesWindow, OfficialEnvironmentFile,
+};
 
 #[async_trait]
 impl SwarmService for AcpSwarmService {
@@ -869,6 +872,34 @@ impl SwarmService for AcpSwarmService {
         crate::service::environments::list(
             self.store.as_ref(),
             self.config.sandbox.as_ref(),
+            &window,
+        )
+        .await
+    }
+
+    async fn create_environment_file(
+        &self,
+        environment_id: &str,
+        request: EnvironmentFileRequest,
+    ) -> Result<OfficialEnvironmentFile, SwarmError> {
+        crate::service::environments::create_file(
+            self.store.as_ref(),
+            self.config.sandbox.as_ref(),
+            environment_id,
+            request,
+        )
+        .await
+    }
+
+    async fn list_environment_files(
+        &self,
+        environment_id: &str,
+        window: EnvironmentFilesWindow,
+    ) -> Result<EnvironmentFilePage, SwarmError> {
+        crate::service::environments::list_files(
+            self.store.as_ref(),
+            self.config.sandbox.as_ref(),
+            environment_id,
             &window,
         )
         .await

@@ -245,6 +245,17 @@ impl McpToolBridge {
         self.with_system_direct()
     }
 
+    /// 调用方声明 `defer_loading: false` 的 server：**只**置 direct，不改模型可见名。
+    ///
+    /// 与 [`Self::with_system_direct`] 的分歧是有意的：system/builtin 工具对外是原始
+    /// 工具名（`Read`、`Bash`），而第三方 server 的公开名是 `mcp__{server}__{tool}`。
+    /// 给调用方声明的 server 改名会破坏模型可见契约，并新增与 core 工具的同名冲突面，
+    /// 因此 direct 提升严格是“进入每轮 tools 数组”的增量动作，冲突面与 deferred 时一致。
+    pub(crate) fn with_declared_direct(mut self) -> Self {
+        self.direct = true;
+        self
+    }
+
     /// MCP 声明的原始工具名（未净化、未加 server 前缀）。
     ///
     /// effective name 的净化不可逆（分隔符与 `__` 都可能出现在分量内），
@@ -694,6 +705,10 @@ pub(crate) fn format_contents(contents: &[ContentBlock]) -> String {
 /// 「声明 direct 集合 == `system_mcp_tools` 集合」的断言锁死，不得冲突）。其余一律
 /// 保持 deferred。判定只走 `builtin::is_declared_direct`（未实现 / 未知名恒 false），
 /// 不在本文件硬编码任何 `mcp__*` 字面量或实例名。
+///
+/// 调用方声明的 MCP server（`pool.configs` 里 `defer_loading == Some(false)`）走
+/// [`McpToolBridge::with_declared_direct`]：同样 direct，但**不改名**。这是 Peri 扩展
+/// 字段（官方 `mcp` 工具声明没有 `defer_loading`），省略 / `true` 保持 deferred。
 /// 与本会话交互 broker 同批构造的 typed bridge 集合（会话装配唯一入口）。
 pub(crate) fn build_typed_tool_bridges_visible_to_with_broker(
     pool: &Arc<McpClientPool>,
@@ -728,6 +743,16 @@ fn build_bridges(
     clients.sort_by(|left, right| left.name.cmp(&right.name));
     for client in clients {
         let generation = pool.handle_generation(&client);
+        // 调用方声明的 `defer_loading: false`：server 级 opt-in，全部工具 direct，但保留
+        // `mcp__{server}__{tool}` 模型可见名（见 `with_declared_direct`）。读 `pool.configs`
+        // 而不是 client 上的第二个 side-set：`initialize.rs` 把合并后的 `mcp_servers`
+        // （含会话声明）一次写进这里，是唯一合并事实。
+        let declared_direct = apply_declared_direct
+            && pool
+                .configs
+                .read()
+                .get(&client.name)
+                .is_some_and(|config| config.defer_loading == Some(false));
         for tool in &client.tools {
             let mut bridge = McpToolBridge::new(&client.name, tool, Arc::clone(&client))
                 .with_server_generation(generation)
@@ -749,6 +774,8 @@ fn build_bridges(
                 && super::builtin::is_declared_direct(&client.name, tool.name.as_ref())
             {
                 bridge = bridge.with_system_direct();
+            } else if declared_direct {
+                bridge = bridge.with_declared_direct();
             }
             bridges.push(bridge);
         }

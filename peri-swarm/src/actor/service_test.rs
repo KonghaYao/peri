@@ -1671,3 +1671,40 @@ async fn subagent_reads_use_the_shared_facade_instead_of_opening_per_actor() {
         .expect("the shared facade answers without opening the configured store");
     assert!(records.is_empty(), "the empty shared store has no children");
 }
+
+/// Actor 层的 create 身份包含 `instructions`：同一 logical id 换指令是
+/// `409 identity_conflict`，`details.field` 指向 `instructions`。
+#[tokio::test]
+async fn create_identity_includes_instructions_on_the_actor_path() {
+    let store = Arc::new(MemorySwarmStore::new());
+    let mut row = session_row(Vec::new());
+    row.instructions = Some("A".to_owned());
+    store.swarm_upsert_session(row).await.expect("seed row");
+    let service = AcpSwarmService::new(
+        Arc::clone(&store) as Arc<dyn SwarmStore>,
+        ActorServiceConfig::default(),
+    );
+
+    let command = crate::service::CreateSessionCommand {
+        logical_id: logical_id(),
+        cwd: std::path::PathBuf::from("/tmp"),
+        model: None,
+        instructions: Some("B".to_owned()),
+        mcp_tools: Vec::new(),
+        metadata: Default::default(),
+        prompt_cache_options: Default::default(),
+        initial_input: None,
+        environment: crate::domain::EnvironmentKind::None,
+        environment_id: None,
+        vault_ids: crate::vaults::session::VaultIds::Keep,
+        vault_allowed_domains: None,
+        root_session_id: None,
+        defer_initial_turn: false,
+    };
+    let error = service
+        .create_session(command)
+        .await
+        .expect_err("conflicting instructions");
+    assert_eq!(error.code(), ErrorCode::IdentityConflict);
+    assert_eq!(error.details()["field"], json!("instructions"));
+}

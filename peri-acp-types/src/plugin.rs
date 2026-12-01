@@ -44,8 +44,8 @@ pub enum ConfigSource {
 
 /// 单个 MCP 服务器配置
 ///
-/// `Deserialize` 由手写实现提供（见 `McpServerConfigWire`）：System 三个字段
-/// 拒绝显式 `null`，非法组合在解析期即按 [`McpServerConfigValidationError`] 拒绝。
+/// `Deserialize` 由手写实现提供（见 `McpServerConfigWire`）：System 三个字段与
+/// `defer_loading` 拒绝显式 `null`，非法组合在解析期即按 [`McpServerConfigValidationError`] 拒绝。
 #[derive(Debug, Clone, Serialize)]
 pub struct McpServerConfig {
     /// stdio 传输的可执行命令（如 "npx"）
@@ -81,6 +81,25 @@ pub struct McpServerConfig {
     /// 不改动既有连接行为。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<McpEventsConfig>,
+    /// **Peri 扩展**：是否把该 server 的全部工具直接放进每轮模型的 tools 数组。
+    ///
+    /// 官方 OpenAI `mcp` 工具声明（`AgentToolResourceMcp`）没有这个字段——它只存在于
+    /// `function` 工具上，所以宿主注入的 MCP server 携带 `defer_loading` 属于 Peri
+    /// 扩展，语义由本字段唯一定义：
+    ///
+    /// - `Some(false)` → 该 server 的全部工具 direct（模型可见名仍是
+    ///   `mcp__{server}__{tool}`，不改名）；
+    /// - `None` / `Some(true)` → 保持 deferred（现状：只能经 ToolSearch/ToolInvoke）。
+    ///
+    /// server 级字段：一条声明覆盖它列出的所有工具。显式 `null` / 非布尔在解析期
+    /// 拒绝（与 `dynamic`、`system_mcp` 同一 wire 严格性），不做“当作缺省”的宽容。
+    #[serde(
+        default,
+        rename = "defer_loading",
+        alias = "deferLoading",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub defer_loading: Option<bool>,
     /// 启动依赖标识（System MCP）：react loop 启动前必须完成 transport / initialize /
     /// 能力协商。缺省 `None`，消费判定固定为 `== Some(true)`；`false`/`None` 是普通 MCP。
     /// 写回可省略 `false`/`None`。
@@ -153,6 +172,13 @@ struct McpServerConfigWire {
     events: Option<McpEventsConfig>,
     #[serde(
         default,
+        rename = "defer_loading",
+        alias = "deferLoading",
+        deserialize_with = "deserialize_present_defer_loading"
+    )]
+    defer_loading: Option<bool>,
+    #[serde(
+        default,
         rename = "system_mcp",
         alias = "systemMcp",
         deserialize_with = "deserialize_present_system_mcp"
@@ -202,6 +228,14 @@ fn deserialize_present_dynamic<'de, D: serde::Deserializer<'de>>(
     bool::deserialize(deserializer)
 }
 
+/// `defer_loading` 的 wire 反序列化：显式 `null`、非布尔均拒绝；缺失由 `default`
+/// 落到 `None`（保持 deferred）。
+fn deserialize_present_defer_loading<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
+}
+
 impl<'de> Deserialize<'de> for McpServerConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = McpServerConfigWire::deserialize(deserializer)?;
@@ -216,6 +250,7 @@ impl<'de> Deserialize<'de> for McpServerConfig {
             dynamic: wire.dynamic,
             subscriptions: wire.subscriptions,
             events: wire.events,
+            defer_loading: wire.defer_loading,
             system_mcp: wire.system_mcp,
             system_mcp_tools: wire.system_mcp_tools,
             system_mcp_timeout: wire.system_mcp_timeout,
