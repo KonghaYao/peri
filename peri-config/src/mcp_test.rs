@@ -263,3 +263,47 @@ fn dynamic_plugin_config_is_not_deduplicated_against_eager_manual_server() {
     );
     assert!(merged.mcp_servers["plugin:sample:lazy"].dynamic);
 }
+
+fn hash_config(value: serde_json::Value) -> peri_acp_types::plugin::McpServerConfig {
+    serde_json::from_value(value).expect("测试配置必须可解析")
+}
+
+/// 字段名 tag 让不同字段上的裸布尔值不再产生相同 hash 流：
+/// `system_mcp: false`、`defer_loading: false` 与 `dynamic: true` 三者互不相同。
+#[test]
+fn hash_tags_distinguish_boolean_fields() {
+    let system_mcp = super::server_config_hash(&hash_config(
+        serde_json::json!({"command": "echo", "system_mcp": false}),
+    ));
+    let defer_loading = super::server_config_hash(&hash_config(
+        serde_json::json!({"command": "echo", "defer_loading": false}),
+    ));
+    let dynamic = super::server_config_hash(&hash_config(
+        serde_json::json!({"command": "echo", "dynamic": true}),
+    ));
+
+    assert_ne!(
+        system_mcp, defer_loading,
+        "system_mcp = false 与 defer_loading = false 必须得到不同 hash"
+    );
+    assert_ne!(
+        dynamic, defer_loading,
+        "dynamic = true 与 defer_loading = false 必须得到不同 hash"
+    );
+    assert_ne!(
+        system_mcp, dynamic,
+        "system_mcp = false 与 dynamic = true 必须得到不同 hash"
+    );
+}
+
+/// 相同 `defer_loading: false` 的配置仍按内容去重（字段 tag 不改变重复判定）。
+#[test]
+fn hash_still_deduplicates_identical_defer_loading_false_configs() {
+    let first = super::server_config_hash(&hash_config(
+        serde_json::json!({"command": "echo", "defer_loading": false}),
+    ));
+    let second = super::server_config_hash(&hash_config(
+        serde_json::json!({"command": "echo", "defer_loading": false}),
+    ));
+    assert_eq!(first, second, "相同配置必须保持 hash 相等");
+}
