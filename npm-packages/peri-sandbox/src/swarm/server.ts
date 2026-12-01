@@ -285,14 +285,14 @@ export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmReq
     return jsonResponse(200, { file });
   }
 
-  function listFiles(url: URL, logicalEnvId: string): Response {
+  async function listFiles(url: URL, logicalEnvId: string): Promise<Response> {
     // A cold environment may already have files; never start it just to list.
     const workspaceRoot = resolveWorkspace(manager, logicalEnvId);
     const order = parseFileOrder(url.searchParams.get('order'));
     const limit = parseFileLimit(url.searchParams.get('limit'));
     const page = url.searchParams.get('page');
     const after = page === null ? null : decodeCursor(page, order);
-    const result = listWorkspaceFiles(workspaceRoot, {
+    const result = await listWorkspaceFiles(workspaceRoot, {
       dir: url.searchParams.get('path') ?? WORKSPACE_ROOT,
       order,
       limit,
@@ -451,7 +451,7 @@ export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmReq
         return errorResponse(400, 'invalid_request', 'logicalEnvId is not valid URL encoding.');
       assertLogicalEnvId(logicalEnvId);
       if (isVaultLogicalEnvId(logicalEnvId)) return vaultRefusal();
-      return request.method === 'GET' ? listFiles(url, logicalEnvId) : await createFile(request, logicalEnvId);
+      return request.method === 'GET' ? await listFiles(url, logicalEnvId) : await createFile(request, logicalEnvId);
     }
 
     return errorResponse(404, 'not_found', 'route not found.');

@@ -1,8 +1,15 @@
 import { spawn } from 'node:child_process';
-import { type Dirent, existsSync, lstatSync, readdirSync, type Stats } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sandboxIdPattern } from '../instance/options.js';
+import { MAX_WORKSPACE_SEGMENTS } from './confined-path.js';
+import {
+  type ConfinedReadEntry,
+  type ConfinedReadHooks,
+  type ConfinedReadResult,
+  readConfined,
+} from './confined-read.js';
 import { SwarmError } from './errors.js';
 import type { SwarmManager } from './manager.js';
 
@@ -14,7 +21,7 @@ export const MAX_FILE_BYTES = 8 * 1024 * 1024;
 /** Directory entries one list call may visit; exceeding it is `413 file_too_large`. */
 export const MAX_LIST_ENTRIES = 50_000;
 export const MAX_WORKSPACE_PATH_LENGTH = 4096;
-export const MAX_WORKSPACE_SEGMENTS = 128;
+export { MAX_WORKSPACE_SEGMENTS };
 /** Logical root of the environment file API; never a physical path. */
 export const WORKSPACE_ROOT = '/workspace';
 export const DEFAULT_LIST_LIMIT = 20;
@@ -81,10 +88,6 @@ function invalidPath(): never {
   throw new SwarmError('invalid_file_path', 'path must be a plain file path under /workspace.');
 }
 
-function layoutConflict(): never {
-  throw new SwarmError('file_conflict', 'workspace layout is not a managed directory.');
-}
-
 /** ASCII-only fold, matching the gateway's `to_ascii_lowercase`. */
 function asciiLower(value: string): string {
   return value.replace(/[A-Z]/g, (character) => character.toLowerCase());
@@ -124,6 +127,31 @@ export function validateWorkspacePath(path: string, options: { allowRoot?: boole
 
 function logicalPath(segments: readonly string[]): string {
   return segments.length === 0 ? WORKSPACE_ROOT : `${WORKSPACE_ROOT}/${segments.join('/')}`;
+}
+
+/** Longest key `logicalPath` can emit within the component budget (NAME_MAX is 255). */
+const MAX_LISTING_KEY_LENGTH = MAX_WORKSPACE_SEGMENTS * 256;
+
+function invalidListingKey(): never {
+  throw new SwarmError('invalid_request', 'page must be a cursor returned by a previous list.');
+}
+
+/**
+ * Validate one cursor/listing key and return its components.
+ *
+ * A listing key only takes part in ordering comparisons; it never reaches the
+ * filesystem. The write-path rules for reserved first components, backslashes
+ * and `/workspace/outputs` therefore do not apply: a file below `.codex` is
+ * still listed and must be usable as a cursor. Only the shape that
+ * `logicalPath` can produce is required.
+ */
+export function validateListingKey(path: string): readonly string[] {
+  if (path.length === 0 || path.length > MAX_LISTING_KEY_LENGTH) invalidListingKey();
+  if (path.includes('\0') || !path.startsWith(`${WORKSPACE_ROOT}/`)) invalidListingKey();
+  const segments = path.split('/').slice(2);
+  if (segments.length === 0 || segments.length > MAX_WORKSPACE_SEGMENTS) invalidListingKey();
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) invalidListingKey();
+  return segments;
 }
 
 /**
@@ -327,7 +355,7 @@ export function decodeCursor(value: string, order: FileOrder): FileCursor {
   const record = parsed as Record<string, unknown>;
   if (record.v !== 1 || record.o !== order || typeof record.a !== 'string') invalidCursor();
   try {
-    validateWorkspacePath(record.a);
+    validateListingKey(record.a);
   } catch {
     invalidCursor();
   }
@@ -355,136 +383,200 @@ function emptyPage(): WorkspaceFilePage {
   return { data: [], hasMore: false, next: null };
 }
 
+/** Bounded wait for one confined read; a timeout is an ordinary bridge failure. */
+const LIST_CHILD_TIMEOUT_MS = 30_000;
+/** Child stdout budget; a full page of 50k entries stays far below it. */
+const LIST_CHILD_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
+/** Child stderr kept for the internal error message only. */
+const MAX_LIST_CHILD_ERROR_BYTES = 64 * 1024;
+
 /**
- * `lstat` one path as a best-effort snapshot.
- *
- * `throwIfNoEntry: false` only covers a missing leaf: an ancestor replaced by a
- * non-directory surfaces as `ENOTDIR`, and a stale remote handle as `ESTALE`.
- * Both mean the entry is gone from this scan's point of view and are reported
- * as `undefined`, the same way `readDirectory` treats a vanished directory.
- * Other errors stay ordinary errors (HTTP 500).
+ * Path of the read child next to this module. Compiled builds ship `.js`
+ * (tests run under Node); `bun run src/...` executes TypeScript directly.
  */
-function lstatOrUndefined(path: string): Stats | undefined {
-  try {
-    return lstatSync(path, { throwIfNoEntry: false });
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ESTALE') return undefined;
-    throw new Error('cannot inspect the workspace entry', { cause: error });
-  }
+function confinedReadChildPath(): string {
+  const compiled = fileURLToPath(new URL('./confined-read-child.js', import.meta.url));
+  if (existsSync(compiled)) return compiled;
+  return fileURLToPath(new URL('./confined-read-child.ts', import.meta.url));
+}
+
+interface ConfinedReadRequest {
+  readonly anchor: string;
+  readonly sandboxId: string;
+  readonly filter: readonly string[];
+  readonly maxEntries: number;
+}
+
+function isPlainListingSegment(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value !== '.' &&
+    value !== '..' &&
+    !value.includes('/') &&
+    !value.includes('\0')
+  );
 }
 
 /**
- * Read one directory as a best-effort snapshot.
- *
- * A directory removed or replaced between the parent's `lstat` and this read
- * is a normal concurrent mutation, not a bridge failure: `ENOENT`, `ENOTDIR`
- * and `ESTALE` yield no entries. Other errors stay ordinary errors (HTTP 500).
+ * Validate one read result. A malformed payload is a bridge failure, never a
+ * partial page: entries that cannot be verified are not served.
  */
-function readDirectory(path: string): Dirent[] {
-  try {
-    return readdirSync(path, { withFileTypes: true });
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ESTALE') return [];
-    throw new Error('cannot read the workspace directory', { cause: error });
-  }
-}
-
-/** Test-only observation point; the HTTP server never passes hooks. */
-export interface ListWorkspaceFilesHooks {
-  /** Called before each directory read with its physical absolute path. */
-  readonly beforeRead?: (absolute: string) => void;
-}
-
-/**
- * Collect regular files below `directory` as a best-effort snapshot.
- *
- * An entry or directory that disappears while the scan runs — deleted, or
- * replaced by a non-directory so that its descendants no longer resolve — is
- * skipped and contributes nothing. Errors that are not concurrent
- * disappearance still fail the page.
- */
-function scanWorkspace(directory: string, prefix: readonly string[], hooks: ListWorkspaceFilesHooks): ScanEntry[] {
-  const entries: ScanEntry[] = [];
-  let visited = 0;
-  const walk = (absolute: string, relative: readonly string[]): void => {
-    hooks.beforeRead?.(absolute);
-    for (const child of readDirectory(absolute)) {
-      visited += 1;
-      if (visited > MAX_LIST_ENTRIES)
-        throw new SwarmError('file_too_large', `list visits more than ${MAX_LIST_ENTRIES} entries (operation: list).`);
-      const childPath = join(absolute, child.name);
-      const stats = lstatOrUndefined(childPath);
-      // Symlinks are neither returned nor followed; other special files and
-      // entries that vanished mid-scan are skipped.
-      if (stats === undefined || stats.isSymbolicLink()) continue;
-      const segments = [...relative, child.name];
-      if (stats.isDirectory()) {
-        walk(childPath, segments);
-        continue;
-      }
-      if (stats.isFile()) entries.push({ segments, sizeBytes: stats.size });
+function normalizeReadResult(value: unknown): ConfinedReadResult {
+  if (value === null || typeof value !== 'object') throw new Error('confined workspace read returned no result.');
+  const record = value as { status?: unknown; entries?: unknown; visited?: unknown };
+  if (record.status === 'missing') return { status: 'missing' };
+  if (record.status !== 'ok' || !Array.isArray(record.entries))
+    throw new Error('confined workspace read returned an invalid result.');
+  const { visited } = record;
+  if (typeof visited !== 'number' || !Number.isSafeInteger(visited) || visited < 0 || visited > MAX_LIST_ENTRIES)
+    throw new Error('confined workspace read returned an invalid entry budget.');
+  const entries = record.entries.map((entry: unknown): ConfinedReadEntry => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry))
+      throw new Error('confined workspace read returned an invalid entry.');
+    const { segments, sizeBytes } = entry as { segments?: unknown; sizeBytes?: unknown };
+    if (!Array.isArray(segments) || segments.length === 0 || segments.length > MAX_WORKSPACE_SEGMENTS)
+      throw new Error('confined workspace read returned an invalid entry path.');
+    const names: string[] = [];
+    for (const segment of segments) {
+      if (!isPlainListingSegment(segment)) throw new Error('confined workspace read returned an invalid entry path.');
+      names.push(segment);
     }
-  };
-  walk(directory, prefix);
-  return entries;
+    if (typeof sizeBytes !== 'number' || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0)
+      throw new Error('confined workspace read returned an invalid entry size.');
+    return { segments: names, sizeBytes };
+  });
+  return { status: 'ok', entries, visited };
+}
+
+/** Map one child protocol failure; anything unrecognized is a bridge error. */
+function confinedReadFailure(value: unknown): Error {
+  const record = value as { code?: unknown; message?: unknown } | null;
+  const message = typeof record?.message === 'string' && record.message.length > 0 ? record.message : undefined;
+  if (record?.code === 'file_conflict')
+    return new SwarmError('file_conflict', message ?? 'workspace layout changed while reading.');
+  if (record?.code === 'invalid_file_path')
+    return new SwarmError('invalid_file_path', message ?? 'path is not a valid workspace path.');
+  if (record?.code === 'file_too_large')
+    return new SwarmError(
+      'file_too_large',
+      message ?? `list visits more than ${MAX_LIST_ENTRIES} entries (operation: list).`,
+    );
+  return new Error(message ?? 'confined workspace read failed.');
 }
 
 /**
- * List regular files below one logical directory.
+ * Run one confined read in a dedicated process.
  *
- * Entries are sorted by case-sensitive path components, filtered by the
- * exclusive keyset cursor of the previous page and sliced to `limit`. Symlinks
- * never appear. A missing filter directory is an empty page; a symlink or a
- * non-directory filter is `400 invalid_file_path`.
- *
- * The scan is a best-effort snapshot, not a linearizable view: entries and
- * directories that disappear while the scan runs — including a parent that was
- * replaced by a non-directory — contribute nothing instead of failing the page.
- * The same holds for the roots and the filter walk: a path that vanished on the
- * way to it is an empty page, while a path that still resolves to a symlink or
- * a non-directory keeps the existing conflict/`400` answer. A symlink is
- * skipped based on the `lstat` taken during the scan.
+ * The parent never chdirs and never resolves a workspace name itself: it only
+ * validates the request and reads the child's JSON page. A non-zero exit, an
+ * oversized or malformed payload, or a timeout is an ordinary bridge failure
+ * (HTTP 500), never a partial page.
  */
-export function listWorkspaceFiles(
-  workspaceRoot: string,
-  options: ListWorkspaceFilesOptions,
-  hooks: ListWorkspaceFilesHooks = {},
-): WorkspaceFilePage {
+function runConfinedRead(request: ConfinedReadRequest): Promise<ConfinedReadResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [confinedReadChildPath()], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let outputBytes = 0;
+    let errorBytes = 0;
+    let settled = false;
+    const finish = (error?: Error, result?: ConfinedReadResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error !== undefined) reject(error);
+      else if (result !== undefined) resolve(result);
+      else reject(new Error('confined workspace read produced no result.'));
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish(new Error('confined workspace read timed out.'));
+    }, LIST_CHILD_TIMEOUT_MS);
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      outputBytes += chunk.length;
+      if (outputBytes > LIST_CHILD_MAX_OUTPUT_BYTES) {
+        child.kill('SIGKILL');
+        finish(new Error('confined workspace read produced too much output.'));
+        return;
+      }
+      stdout.push(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (errorBytes >= MAX_LIST_CHILD_ERROR_BYTES) return;
+      const accepted = chunk.subarray(0, MAX_LIST_CHILD_ERROR_BYTES - errorBytes);
+      stderr.push(accepted);
+      errorBytes += accepted.length;
+    });
+    child.on('error', (error) => {
+      finish(new Error('cannot start the confined workspace read.', { cause: error }));
+    });
+    // EPIPE surfaces through `close`; the exit code is authoritative.
+    child.stdin?.on('error', () => undefined);
+    child.on('close', (code, signal) => {
+      if (settled) return;
+      if (code !== 0) {
+        const detail = Buffer.concat(stderr).toString('utf8');
+        finish(
+          new Error(
+            `confined workspace read failed (exit ${code ?? signal ?? 'unknown'})${detail.length > 0 ? `: ${detail}` : '.'}`,
+          ),
+        );
+        return;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(Buffer.concat(stdout).toString('utf8'));
+      } catch (error) {
+        finish(new Error('confined workspace read returned malformed output.', { cause: error }));
+        return;
+      }
+      const record = parsed as { status?: unknown } | null;
+      if (record?.status === 'error') {
+        finish(confinedReadFailure(record));
+        return;
+      }
+      try {
+        finish(undefined, normalizeReadResult(parsed));
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error('confined workspace read returned an invalid result.'));
+      }
+    });
+    child.stdin?.end(JSON.stringify(request));
+  });
+}
+
+function assertPageOptions(options: ListWorkspaceFilesOptions): void {
   if (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > MAX_LIST_LIMIT)
     throw new SwarmError('invalid_request', `limit must be an integer between 1 and ${MAX_LIST_LIMIT}.`);
   if (options.after !== null && options.after.order !== options.order)
     throw new SwarmError('invalid_request', 'page does not match the requested order.');
-  const filter = validateWorkspacePath(options.dir, { allowRoot: true });
+}
 
+function confinedReadRequest(workspaceRoot: string, filter: readonly string[]): ConfinedReadRequest {
   const sandboxRoot = dirname(workspaceRoot);
-  const sandboxEntry = lstatOrUndefined(sandboxRoot);
-  if (sandboxEntry === undefined) return emptyPage();
-  if (sandboxEntry.isSymbolicLink() || !sandboxEntry.isDirectory()) layoutConflict();
-  const rootEntry = lstatOrUndefined(workspaceRoot);
-  if (rootEntry === undefined) return emptyPage();
-  if (rootEntry.isSymbolicLink() || !rootEntry.isDirectory()) layoutConflict();
+  return {
+    anchor: dirname(sandboxRoot),
+    sandboxId: basename(sandboxRoot),
+    filter,
+    maxEntries: MAX_LIST_ENTRIES,
+  };
+}
 
-  let directory = workspaceRoot;
-  for (const segment of filter) {
-    directory = join(directory, segment);
-    const entry = lstatOrUndefined(directory);
-    if (entry === undefined) return emptyPage();
-    if (entry.isSymbolicLink() || !entry.isDirectory())
-      throw new SwarmError('invalid_file_path', 'path must be a directory inside /workspace.');
-  }
-
-  const entries = scanWorkspace(directory, filter, hooks);
-  entries.sort((left, right) => {
+/** Sort, apply the exclusive keyset cursor and slice one scanned page. */
+function pageFromEntries(entries: readonly ScanEntry[], options: ListWorkspaceFilesOptions): WorkspaceFilePage {
+  const sorted = [...entries].sort((left, right) => {
     const comparison = compareSegments(left.segments, right.segments);
     return options.order === 'asc' ? comparison : -comparison;
   });
 
-  let windowEntries = entries;
+  let windowEntries = sorted;
   if (options.after !== null) {
-    const after = validateWorkspacePath(options.after.path);
-    windowEntries = entries.filter((entry) => {
+    const after = validateListingKey(options.after.path);
+    windowEntries = sorted.filter((entry) => {
       const comparison = compareSegments(entry.segments, after);
       return options.order === 'asc' ? comparison > 0 : comparison < 0;
     });
@@ -498,4 +590,55 @@ export function listWorkspaceFiles(
     hasMore,
     next: hasMore && last !== undefined ? encodeCursor(options.order, logicalPath(last.segments)) : null,
   };
+}
+
+function pageFromReadResult(result: ConfinedReadResult, options: ListWorkspaceFilesOptions): WorkspaceFilePage {
+  if (result.status === 'missing') return emptyPage();
+  const entries: ScanEntry[] = result.entries.map((entry) => ({
+    segments: entry.segments,
+    sizeBytes: entry.sizeBytes,
+  }));
+  return pageFromEntries(entries, options);
+}
+
+/**
+ * List regular files below one logical directory.
+ *
+ * Entries are sorted by case-sensitive path components, filtered by the
+ * exclusive keyset cursor of the previous page and sliced to `limit`. Symlinks
+ * never appear. A missing layout or filter directory is an empty page; a symlink
+ * or a non-directory layout is `409 file_conflict`, and the same shape in the
+ * filter is `400 invalid_file_path`.
+ *
+ * The walk itself runs in a dedicated process anchored at the manager root, so
+ * a parent replaced by a symlink during the scan cannot redirect it. The scan is
+ * still a best-effort snapshot: entries and directories that disappear while it
+ * runs contribute nothing instead of failing the page.
+ */
+export async function listWorkspaceFiles(
+  workspaceRoot: string,
+  options: ListWorkspaceFilesOptions,
+): Promise<WorkspaceFilePage> {
+  assertPageOptions(options);
+  const filter = validateWorkspacePath(options.dir, { allowRoot: true });
+  const result = normalizeReadResult(await runConfinedRead(confinedReadRequest(workspaceRoot, filter)));
+  return pageFromReadResult(result, options);
+}
+
+/**
+ * Synchronous in-process read path used by deterministic race tests only.
+ *
+ * Production handlers call `listWorkspaceFiles`, which keeps `chdir` in a
+ * dedicated child. This entry changes the process cwd and restores it before
+ * returning, including when a hook or a traversal check throws.
+ */
+export function listWorkspaceFilesInProcess(
+  workspaceRoot: string,
+  options: ListWorkspaceFilesOptions,
+  hooks: ConfinedReadHooks = {},
+): WorkspaceFilePage {
+  assertPageOptions(options);
+  const filter = validateWorkspacePath(options.dir, { allowRoot: true });
+  const result = normalizeReadResult(readConfined({ ...confinedReadRequest(workspaceRoot, filter), hooks }));
+  return pageFromReadResult(result, options);
 }
