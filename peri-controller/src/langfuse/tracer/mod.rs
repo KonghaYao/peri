@@ -62,5 +62,8 @@ mod tests;
 #[cfg(test)]
 mod production_observation_test;
 
+#[cfg(test)]
+mod trace_metadata_test;
+
 #[path = "langfuse_tracer.rs"]
 mod langfuse_tracer;

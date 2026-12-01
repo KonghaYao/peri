@@ -33,12 +33,12 @@ impl LangfuseTracer {
                 release: None,
                 version: Some(VERSION.to_string()),
                 public: None,
-                metadata: Some(serde_json::json!({
-                    "synthetic_error": true,
-                    "error_class": error_class,
-                    "error_schema_version": 3,
-                })),
-                tags: None,
+                metadata: self.trace_metadata(serde_json::Map::from_iter([
+                    ("synthetic_error".to_string(), serde_json::json!(true)),
+                    ("error_class".to_string(), serde_json::json!(error_class)),
+                    ("error_schema_version".to_string(), serde_json::json!(3)),
+                ])),
+                tags: self.trace_tags(),
                 environment: None,
                 timestamp: Some(crate::langfuse::tracer::event_builder::now_rfc3339()),
             };

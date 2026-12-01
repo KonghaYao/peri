@@ -2,7 +2,9 @@
 //!
 //! 新增的 spool/compression 新键用例已按 §8 映射迁至 `observability_spool_test.rs`。
 
+use super::ConfigValueSource;
 use super::LangfuseConfig;
+use super::LangfuseConfigError;
 use super::ENVIRONMENT_KEYS;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -45,6 +47,8 @@ fn test_defaults_are_preserved() {
     assert_eq!(config.batch_max_queue_bytes, 16 * 1024 * 1024);
     assert_eq!(config.batch_flush_interval_secs, 10);
     assert!(config.user_id.is_none());
+    assert!(config.metadata.is_empty());
+    assert!(config.tags.is_empty());
 }
 
 #[test]
@@ -133,9 +137,11 @@ fn test_environment_boolean_and_sampling_edge_values_are_preserved() {
 
 #[test]
 fn test_environment_key_list_includes_all_supported_overrides() {
-    assert_eq!(ENVIRONMENT_KEYS.len(), 24);
+    assert_eq!(ENVIRONMENT_KEYS.len(), 26);
     assert!(ENVIRONMENT_KEYS.contains(&"LANGFUSE_SECRET_KEY"));
     assert!(ENVIRONMENT_KEYS.contains(&"LANGFUSE_BATCH_MAX_QUEUE_BYTES"));
+    assert!(ENVIRONMENT_KEYS.contains(&"LANGFUSE_METADATA"));
+    assert!(ENVIRONMENT_KEYS.contains(&"LANGFUSE_TAGS"));
     for (key, _) in NEW_DEFAULTS {
         assert!(ENVIRONMENT_KEYS.contains(key), "缺少新键 {key}");
     }
@@ -173,4 +179,87 @@ fn test_debug_preserves_credentials() {
     assert!(debug.contains("public-sensitive"));
     assert!(debug.contains("secret-sensitive"));
     assert!(!debug.contains("[REDACTED]"));
+}
+
+fn assert_invalid(error: &LangfuseConfigError, key: &str, reason: &str) {
+    match error {
+        LangfuseConfigError::Invalid {
+            key: actual_key,
+            origin,
+            reason: actual_reason,
+        } => {
+            assert_eq!(*actual_key, key);
+            assert_eq!(*origin, ConfigValueSource::Environment);
+            assert_eq!(*actual_reason, reason);
+        }
+    }
+}
+
+#[test]
+fn environment_trace_metadata_and_tags_are_parsed() {
+    let config = resolve_ok(
+        &json!({}),
+        &BTreeMap::from([
+            (
+                "LANGFUSE_METADATA".to_string(),
+                r#"{"agent_id":"agt_env","session_name":"会话名","nested":{"attempt":2,"flags":[true,null]},"count":7}"#
+                    .to_string(),
+            ),
+            ("LANGFUSE_TAGS".to_string(), " env:prod , , ops ".to_string()),
+        ]),
+    );
+    assert_eq!(config.metadata.len(), 4, "对象按原样透传，不解释内容");
+    assert_eq!(config.metadata.get("agent_id"), Some(&json!("agt_env")));
+    assert_eq!(config.metadata.get("session_name"), Some(&json!("会话名")));
+    assert_eq!(
+        config.metadata.get("nested"),
+        Some(&json!({"attempt": 2, "flags": [true, null]}))
+    );
+    assert_eq!(config.metadata.get("count"), Some(&json!(7)));
+    assert_eq!(
+        config.tags,
+        vec!["env:prod".to_string(), "ops".to_string()],
+        "tags 逐段去空白并丢弃空段"
+    );
+}
+
+#[test]
+fn absent_environment_trace_attrs_keep_empty_defaults() {
+    let config = resolve_ok(&json!({}), &BTreeMap::new());
+    assert!(config.metadata.is_empty());
+    assert!(config.tags.is_empty());
+}
+
+#[test]
+fn empty_environment_trace_tags_yield_no_tags() {
+    for text in ["", "   ", " , , "] {
+        let config = resolve_ok(
+            &json!({}),
+            &BTreeMap::from([("LANGFUSE_TAGS".to_string(), text.to_string())]),
+        );
+        assert!(config.tags.is_empty(), "空串 {text:?} 得到空列表");
+    }
+}
+
+#[test]
+fn invalid_environment_trace_metadata_rejects_snapshot_without_echoing_values() {
+    for text in [
+        "secret-metadata-sentinel",
+        r#"["secret-metadata-sentinel"]"#,
+        r#""secret-metadata-sentinel""#,
+        "",
+    ] {
+        let error = super::resolve(
+            &json!({}),
+            &BTreeMap::from([("LANGFUSE_METADATA".to_string(), text.to_string())]),
+        )
+        .expect_err("非法环境 metadata 必须拒绝整份快照");
+        assert_invalid(&error, "LANGFUSE_METADATA", "must be a JSON object");
+        for rendered in [error.to_string(), format!("{error:?}")] {
+            assert!(
+                !rendered.contains("secret-metadata-sentinel"),
+                "错误输出不得回显配置值：{rendered}"
+            );
+        }
+    }
 }

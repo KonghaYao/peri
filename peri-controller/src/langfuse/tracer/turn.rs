@@ -71,6 +71,8 @@ impl LangfuseTracer {
             name: Some(format!("turn {}", self.trace_id)),
             session_id: Some(self.session_id.clone()),
             version: Some(VERSION.to_string()),
+            metadata: self.trace_metadata(serde_json::Map::new()),
+            tags: self.trace_tags(),
             ..Default::default()
         };
         let trace_event = IngestionEvent::TraceCreate {
