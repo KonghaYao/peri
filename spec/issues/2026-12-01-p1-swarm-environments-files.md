@@ -5,7 +5,7 @@
 **类型**：能力缺口 / 契约未映射。
 **创建日期**：2026-12-01。
 **来源**：GitHub issue #651（piwork 在 peri-swarm Agents API 上的施工档案，§3 P1）。
-**确认方式**：explorer 只读确认 + plan 在目标基线 `origin/feat/sandbox-confinement-lifecycle`（`4aef910f7`）复核。
+**确认方式**：explorer 只读确认 + plan 在 `origin/feat/sandbox-confinement-lifecycle`（确认基线 `4aef910f7`；实现/验证基线 `b5d152f6e`）复核。
 
 ## 确认证据
 
@@ -54,14 +54,14 @@
 
 ## 验证记录
 
-- 2026-12-01，基线 `origin/feat/sandbox-confinement-lifecycle` = `4aef910f7` 加未提交
-  工作树改动；完整记录见
+- 2026-12-01，实现/验证基线 `origin/feat/sandbox-confinement-lifecycle` =
+  `b5d152f6e`；完整记录见
   [swarm-issue-651-2026-12-01.md](../../docs/verification/swarm-issue-651-2026-12-01.md)。
 - TS（`npm-packages/peri-sandbox`）：`bun run typecheck` 通过；`bun run test:swarm`
   55 passed / 1 skipped / 0 failed；本次 4 个改动文件 `bunx biome format` 通过；
   `bun run format:check` 在基线仍有 18 个未格式化文件，与本次改动无关。
 - Rust：`./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --lib`
-  585 passed / 22 ignored；`--test it` 220 passed / 8 ignored；其中
+  586 passed / 22 ignored；`--test it` 220 passed / 8 ignored；其中
   `openai_environments` 27、`openai_hosted` 15、`http_contract` 38、
   `mcp_injection` 6 全通过；`clippy -p peri-swarm --all-targets -- -D warnings`
   通过；`cargo fmt --all -- --check` 通过。
