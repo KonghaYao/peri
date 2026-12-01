@@ -7,8 +7,9 @@
 //!
 //! `status` is projected from the Bun bridge observation; the durable binding
 //! row is only the identity. The official vocabulary is internally
-//! inconsistent, so the gateway uses one mapping: a reservation or start is
-//! `pending`, a running sandbox is `ready`, a closing/stopped sandbox is
+//! inconsistent, so the gateway uses one mapping: a reservation that never ran
+//! or a start is `pending`, a running sandbox is `ready`, a closing/stopped
+//! sandbox or an idle-reclaimed reservation (one that kept its `runId`) is
 //! `suspended`, and a provider failure is `failed`.
 
 use serde::{Deserialize, Serialize};
@@ -152,4 +153,92 @@ impl EnvironmentPage {
             has_more,
         }
     }
+}
+
+/// Official `EnvironmentFile.object`.
+pub const ENVIRONMENT_FILE_OBJECT: &str = "agent.environment.file";
+
+/// 官方契约的逻辑工作区根。
+///
+/// 沙箱没有 `/workspace` 挂载：桥把这个逻辑根映射到物理
+/// `sandbox.workspacePath`（`<root>/<sandboxId>/workspace`）。对外回显始终是
+/// 调用方传入的 `/workspace/...` 形式；两者是同一目录的两种引用。
+pub const OFFICIAL_WORKSPACE_ROOT: &str = "/workspace";
+
+/// `environments.files.create` 内联字节解码后的上限。
+///
+/// 官方 SDK 只承诺 `inline.data` 是标准 base64；本部署先按 4 MiB 拒绝，
+/// 桥仍保留自己的第二道闸（更大的上限）。
+pub const MAX_ENVIRONMENT_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// 官方 `EnvironmentFile`。
+///
+/// 字段名就是官方 snake_case，**不要**加 `rename_all`。刻意不含沙箱物理路径：
+/// `path` 是官方逻辑命名空间（`/workspace/...`），物理根只出现在
+/// `sandbox.workspacePath`。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OfficialEnvironmentFile {
+    pub environment_id: String,
+    pub object: String,
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+impl OfficialEnvironmentFile {
+    #[must_use]
+    pub fn new(environment_id: &str, path: String, size_bytes: u64) -> Self {
+        Self {
+            environment_id: environment_id.to_owned(),
+            object: ENVIRONMENT_FILE_OBJECT.to_owned(),
+            path,
+            size_bytes,
+        }
+    }
+}
+
+/// 官方 `TokenPage<EnvironmentFile>`：序列化必须恰好
+/// `{data,has_more,next}`（`next` 是下一次请求的 `page`，末页为 `null`）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentFilePage {
+    pub data: Vec<OfficialEnvironmentFile>,
+    pub has_more: bool,
+    pub next: Option<String>,
+}
+
+/// `GET /v1/agents/environments/{id}/files` 的窗口。
+///
+/// `path` 是绝对目录（允许恰好 `/workspace`），`page` 是不透明游标，原样
+/// 透传给桥；本网关不解析它。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnvironmentFilesWindow {
+    pub order: ItemOrder,
+    pub path: Option<String>,
+    pub page: Option<String>,
+    pub limit: u32,
+}
+
+impl EnvironmentFilesWindow {
+    pub const DEFAULT_LIMIT: u32 = 20;
+    pub const MAX_LIMIT: u32 = 100;
+}
+
+impl Default for EnvironmentFilesWindow {
+    fn default() -> Self {
+        Self {
+            order: ItemOrder::Desc,
+            path: None,
+            page: None,
+            limit: Self::DEFAULT_LIMIT,
+        }
+    }
+}
+
+/// 已校验的 `environments.files.create` 输入。
+///
+/// `data` 仍是标准 base64 字符串（桥的线协议要它的原文）；解码只用于校验
+/// 规范性与 4 MiB 上限。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnvironmentFileRequest {
+    pub path: String,
+    pub data: String,
 }

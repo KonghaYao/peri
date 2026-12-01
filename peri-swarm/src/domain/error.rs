@@ -459,20 +459,75 @@ impl SwarmError {
         .with_details(serde_json::json!({ "environment_id": environment_id }))
     }
 
-    /// The official `environments.files` resource this gateway does not map.
+    /// 环境存在绑定，但桥已经没有这个沙箱（文件面无 `error` 字段可投影）。
     ///
-    /// Registered explicitly so the Bearer gate still runs; `501` states the
-    /// contract gap instead of a misleading `404` that suggests a missing file.
+    /// 与 `missing_environment` 是同一事实（`sandbox_not_found`）；文件接口用
+    /// `404` 表达「现在没有可读写的文件」，并在 details 保留调用方传入的 id。
     #[must_use]
-    pub fn unsupported_environment_files() -> Self {
+    pub fn environment_files_missing(environment_id: &str) -> Self {
         Self::new(
-            ErrorKind::NotImplemented,
-            ErrorCode::UnsupportedContract,
-            "official resource `environments.files` is not supported by this gateway",
+            ErrorKind::NotFound,
+            ErrorCode::UnknownEnvironment,
+            "the hosted environment has no readable sandbox files",
         )
         .with_details(serde_json::json!({
+            "field": "environment_id",
+            "received": environment_id,
+            "reason": "sandbox_not_found",
+        }))
+    }
+
+    /// `environments.files.create` 的 `file_id` 变体需要 Files API。
+    ///
+    /// 本部署不实现 `/v1/files`，所以显式 `422` 而不是静默丢弃或 `400`：
+    /// `details.resource` 指向整个资源，`details.field` 指向判别字段。
+    #[must_use]
+    pub fn environment_file_file_id_unsupported() -> Self {
+        Self::new(
+            ErrorKind::Unprocessable,
+            ErrorCode::UnsupportedContract,
+            "the Files API (`type: file_id`) is not supported by this gateway",
+        )
+        .with_details(serde_json::json!({
+            "field": "type",
+            "received": "file_id",
+            "supported": ["inline"],
             "resource": "environments.files",
+            "reason": "files_api_unavailable",
+        }))
+    }
+
+    /// 内联文件解码后超过网关上限。
+    #[must_use]
+    pub fn environment_file_too_large(field: &str, limit: usize) -> Self {
+        Self::new(
+            ErrorKind::PayloadTooLarge,
+            ErrorCode::RequestTooLarge,
+            "environment file exceeds the deployment size limit",
+        )
+        .with_details(serde_json::json!({
+            "field": field,
+            "maxBytes": limit,
+        }))
+    }
+
+    /// `sessions.update` 携带 `agent.instructions`。
+    ///
+    /// `instructions` 只由 `session/new` 准入并在创建时冻结
+    /// （`ARC-EXTERNAL-INSTRUCTIONS-001`），运行中没有更新入口；任何形式
+    /// （字符串、`null`、对象）都是同一条 `422`，`null` 也不表示清空。
+    #[must_use]
+    pub fn instructions_update_unsupported() -> Self {
+        Self::new(
+            ErrorKind::Unprocessable,
+            ErrorCode::UnsupportedContract,
+            "instructions are fixed when the session is created and cannot be updated",
+        )
+        .with_details(serde_json::json!({
+            "field": "agent.instructions",
+            "resource": "session.instructions",
             "supported": false,
+            "reason": "frozen_at_session_create",
         }))
     }
 

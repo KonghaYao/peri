@@ -353,6 +353,27 @@ impl StubModel {
         names
     }
 
+    /// `tools[].function.name` of the **first** `/chat/completions` request only.
+    ///
+    /// Catalog changes after the first round are legitimate; direct promotion is
+    /// re-projected per reason, so only the first request proves the declaration
+    /// reached the model surface before the turn started.
+    fn first_request_tool_names(&self) -> Vec<String> {
+        let requests = self.requests.lock();
+        let Some(body) = requests.first() else {
+            return Vec::new();
+        };
+        body.get("tools")
+            .and_then(Value::as_array)
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Tool results already delivered back to the model.
     fn tool_results(&self) -> Vec<String> {
         let mut results = Vec::new();
@@ -463,6 +484,18 @@ async fn wait_for_tool_result(stub: &StubModel, needle: &str, within: Duration) 
     false
 }
 
+/// Wait until the provider received its first `/chat/completions` request.
+async fn wait_for_first_model_request(stub: &StubModel, within: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
+        if !stub.requests.lock().is_empty() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
 fn store_path(workspace: &tempfile::TempDir) -> std::path::PathBuf {
     workspace.path().join("threads.db")
 }
@@ -477,6 +510,17 @@ fn mcp_tool(label: &str, url: &str, authorization: &str) -> Value {
         "allowed_tools": ["lookup"],
         "defer_loading": true,
     })
+}
+
+/// Same declaration with `defer_loading: false` (Peri extension).
+///
+/// The official `mcp` tool resource has no such field (only `function` tools do);
+/// Peri interprets `false` as "every tool of this server is direct", keeping the
+/// model-visible `mcp__{server}__{tool}` name.
+fn direct_mcp_tool(label: &str, url: &str, authorization: &str) -> Value {
+    let mut tool = mcp_tool(label, url, authorization);
+    tool["defer_loading"] = json!(false);
+    tool
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────
@@ -653,5 +697,91 @@ async fn a_caller_label_workspace_is_injected_instead_of_rejected() {
     assert_eq!(
         handshake.header("authorization"),
         Some("Bearer caller-workspace")
+    );
+}
+
+// ── #651：`defer_loading` 的 direct 提升（端到端）─────────────────────────────
+
+/// 唯一能证明 `HTTP → ACP → 池 → tool_bridge → 模型请求` 全链路的用例：
+/// `defer_loading: false` 声明的 server 的全部工具必须出现在**首条**
+/// `/chat/completions` 的 `tools[]` 里，且名字仍是 `mcp__{label}__{tool}`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn declared_direct_mcp_tools_enter_the_first_model_request() {
+    clear_telemetry_env();
+    let (mcp_url, mcp) = start_mcp_stub(false).await;
+    let (model_url, model) = start_model_stub().await;
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let harness = Harness::with_model(store_path(&workspace), &model_url);
+
+    let (status, body) = harness
+        .create_session(
+            "agent-651-direct",
+            json!({"agent": {"tools": [
+                direct_mcp_tool("alpha", &mcp_url, "Bearer alpha-token")
+            ]}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "create failed: {body}");
+    assert!(
+        wait_for_method(&mcp, "tools/list", Duration::from_secs(30)).await,
+        "the declared server was never discovered: {:?}",
+        mcp.methods()
+    );
+    // `tools/list` 只证明请求发出；给池把目录登记进快照留一点余量，避免把调度
+    // 竞态误报成「direct 没生效」。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (status, body) = harness.submit_turn("agent-651-direct", "hello").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "submit failed: {body}");
+
+    assert!(
+        wait_for_first_model_request(&model, Duration::from_secs(30)).await,
+        "the provider never received the first turn"
+    );
+    let names = model.first_request_tool_names();
+    assert!(
+        names.iter().any(|name| name == "mcp__alpha__lookup"),
+        "defer_loading:false must put every tool of the server into the first tools array, \
+         keeping the mcp__<server>__<tool> name; provider saw {names:?}"
+    );
+}
+
+/// 对照：省略（这里沿用显式 `true`）仍保持 deferred —— 首条请求的 `tools[]`
+/// 不含该工具，说明 direct 是 opt-in 而不是默认放宽。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deferred_mcp_tools_stay_out_of_the_first_model_request() {
+    clear_telemetry_env();
+    let (mcp_url, mcp) = start_mcp_stub(false).await;
+    let (model_url, model) = start_model_stub().await;
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let harness = Harness::with_model(store_path(&workspace), &model_url);
+
+    let (status, body) = harness
+        .create_session(
+            "agent-651-deferred",
+            json!({"agent": {"tools": [
+                mcp_tool("alpha", &mcp_url, "Bearer alpha-token")
+            ]}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "create failed: {body}");
+    assert!(
+        wait_for_method(&mcp, "tools/list", Duration::from_secs(30)).await,
+        "the declared server was never discovered: {:?}",
+        mcp.methods()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (status, body) = harness.submit_turn("agent-651-deferred", "hello").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "submit failed: {body}");
+
+    assert!(
+        wait_for_first_model_request(&model, Duration::from_secs(30)).await,
+        "the provider never received the first turn"
+    );
+    let names = model.first_request_tool_names();
+    assert!(
+        !names.iter().any(|name| name == "mcp__alpha__lookup"),
+        "deferred tools must only be reachable through ToolSearch; provider saw {names:?}"
     );
 }

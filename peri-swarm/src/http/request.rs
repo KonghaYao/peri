@@ -9,11 +9,12 @@ use super::{MAX_INSTRUCTIONS_BYTES, MAX_MODEL_BYTES, MAX_TEXT_BYTES};
 use crate::domain::input::OFFICIAL_CANCEL_EVENT;
 use crate::domain::input_id::input_id_for_key;
 use crate::domain::{
-    ContentBlock, Cursor, EnvironmentKind, EnvironmentsWindow, ErrorCode, ErrorKind, EventCursor,
-    InputKind, InputMode, InputSubmission, ItemOrder, ItemsWindow, LogicalId, McpHeader,
-    McpToolSpec, MetricsWindow, PromptCacheOptions, PromptCacheTtl, SessionsWindow,
-    SubagentsWindow, SwarmError, TurnsWindow, MAX_METADATA_KEY_CHARS, MAX_METADATA_PAIRS,
-    MAX_METADATA_VALUE_CHARS, OPENAI_HOSTED_ENVIRONMENT,
+    ContentBlock, Cursor, EnvironmentFileRequest, EnvironmentFilesWindow, EnvironmentKind,
+    EnvironmentsWindow, ErrorCode, ErrorKind, EventCursor, InputKind, InputMode, InputSubmission,
+    ItemOrder, ItemsWindow, LogicalId, McpHeader, McpToolSpec, MetricsWindow, PromptCacheOptions,
+    PromptCacheTtl, SessionsWindow, SubagentsWindow, SwarmError, TurnsWindow,
+    MAX_ENVIRONMENT_FILE_BYTES, MAX_METADATA_KEY_CHARS, MAX_METADATA_PAIRS,
+    MAX_METADATA_VALUE_CHARS, OFFICIAL_WORKSPACE_ROOT, OPENAI_HOSTED_ENVIRONMENT,
 };
 use crate::service::{SessionUpdateCommand, UpdateField};
 
@@ -386,6 +387,11 @@ pub struct UpdateAgentBody {
     pub reasoning: UpdateField<Value>,
     #[serde(default)]
     pub service_tier: UpdateField<Value>,
+    /// 官方 `SessionUpdateParams.Agent` 没有这个字段；显式接收它是为了让
+    /// 「运行中更新 instructions」得到 `422 unsupported_contract`，而不是
+    /// 误报 `400 unknown_field`（`ARC-EXTERNAL-INSTRUCTIONS-001`）。
+    #[serde(default)]
+    pub instructions: UpdateField<Value>,
 }
 
 /// `logicalId` is optional for SDK clients: an `Idempotency-Key` gives a stable
@@ -582,6 +588,19 @@ fn normalize_tool(prefix: &str, index: usize, value: &Value) -> Result<McpToolSp
         &format!("{path}.allowed_tools"),
         &[ValueKind::Array, ValueKind::Object],
     )?;
+    // `defer_loading` 是**Peri 扩展**：官方 `AgentToolResourceMcp` 没有这个字段
+    // （它只存在于 `function` 工具上），所以这里必须显式校验而不是当作未知字段忽略。
+    // 语义是 server 级：false → 该 server 全部工具 direct；省略 / true → deferred。
+    // `null` 一律拒绝，不做“当作省略”的宽容。值本身仍按原样保留在 `extra` 里，
+    // canonical JSON 形状不变。
+    if let Some(value) = body.extra.get("defer_loading") {
+        if !value.is_boolean() {
+            return Err(invalid_tool(
+                format!("{path}.defer_loading"),
+                "defer_loading must be a boolean",
+            ));
+        }
+    }
     spec.extra = body.extra;
     Ok(spec)
 }
@@ -981,6 +1000,204 @@ pub fn resolve_environments_window(
     Ok(EnvironmentsWindow {
         order,
         after,
+        limit,
+    })
+}
+
+/// Raw `environments.files` query (`limit`, `order`, `path`, `page`).
+pub type EnvironmentFilesQuery = HashMap<String, String>;
+
+/// `POST /v1/agents/environments/{id}/files` body.
+///
+/// 官方体是 `inline` / `file_id` 两个变体，只有这四个键；未知键自然落到
+/// `unknown_field`。四个字段都用 `Option<Value>` 才能给出精确的
+/// `details.field`（`file_id` 需要 `422` 而不是 `400`）。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentFileCreateBody {
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub path: Option<Value>,
+    #[serde(default)]
+    pub data: Option<Value>,
+    #[serde(default)]
+    pub file_id: Option<Value>,
+}
+
+/// 逻辑工作区路径的最大字节数与分量数（与桥的同一约束）。
+const MAX_OFFICIAL_PATH_BYTES: usize = 4096;
+const MAX_OFFICIAL_PATH_COMPONENTS: usize = 128;
+
+/// 官方 `environments.files` 路径规则的唯一网关实现（计划 §1.1）。
+///
+/// 规则：绝对 `/workspace` 之下、`/` 分隔、无 `\`/NUL、无空段/`.`/`..`；
+/// `/workspace` 之后的第一段不得是 `.codex`、`.managed-agents` 或以
+/// `.managed-agents-` 开头；整串不得等于 `/workspace/outputs`（只有 list 的
+/// 目录过滤允许恰好 `/workspace`）。桥侧逐字实现同一张表。
+pub fn official_workspace_path(path: &str, allow_root: bool) -> Result<(), &'static str> {
+    if path.len() > MAX_OFFICIAL_PATH_BYTES {
+        return Err("path exceeds the 4096 byte limit");
+    }
+    if path.contains('\\') {
+        return Err("path must use `/` separators");
+    }
+    if path.contains('\0') {
+        return Err("path must not contain NUL");
+    }
+    if path == OFFICIAL_WORKSPACE_ROOT {
+        return if allow_root {
+            Ok(())
+        } else {
+            Err("path must name a file under /workspace/")
+        };
+    }
+    let Some(rest) = path.strip_prefix("/workspace/") else {
+        return Err("path must be an absolute path under /workspace");
+    };
+    let mut segments = rest.split('/');
+    let first = segments.next().unwrap_or_default();
+    let mut components = 0;
+    for segment in std::iter::once(first).chain(segments) {
+        if segment.is_empty() {
+            return Err("path must not contain empty segments");
+        }
+        if matches!(segment, "." | "..") {
+            return Err("path must not contain `.` or `..` segments");
+        }
+        components += 1;
+        if components > MAX_OFFICIAL_PATH_COMPONENTS {
+            return Err("path has too many components");
+        }
+    }
+    if matches!(first, ".codex" | ".managed-agents") || first.starts_with(".managed-agents-") {
+        return Err("path must not target a reserved directory");
+    }
+    if path == "/workspace/outputs" {
+        return Err("path must not be the reserved outputs directory");
+    }
+    Ok(())
+}
+
+fn invalid_file_path(field: &str, received: &str, reason: &str) -> SwarmError {
+    SwarmError::new(
+        ErrorKind::BadRequest,
+        ErrorCode::InvalidRequest,
+        "path is not a valid workspace path",
+    )
+    .with_details(json!({ "field": field, "received": received, "reason": reason }))
+}
+
+fn file_string_field<'a>(value: Option<&'a Value>, field: &str) -> Result<&'a str, SwarmError> {
+    value.and_then(Value::as_str).ok_or_else(|| {
+        SwarmError::new(
+            ErrorKind::BadRequest,
+            ErrorCode::InvalidRequest,
+            format!("{field} is required and must be a string"),
+        )
+        .with_details(json!({ "field": field }))
+    })
+}
+
+/// 内联字节必须是**规范的标准 base64**（含 padding、无尾部多余位），且解码
+/// 后不超过 4 MiB。`file_id` 变体在解析阶段就以 `422` 拒绝。
+pub fn resolve_environment_file_create(
+    body: EnvironmentFileCreateBody,
+) -> Result<EnvironmentFileRequest, SwarmError> {
+    match body.kind.as_deref() {
+        Some("inline") => {
+            let path = file_string_field(body.path.as_ref(), "path")?;
+            official_workspace_path(path, false)
+                .map_err(|reason| invalid_file_path("path", path, reason))?;
+            let data = file_string_field(body.data.as_ref(), "data")?;
+            use base64::Engine as _;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|_| {
+                    SwarmError::new(
+                        ErrorKind::BadRequest,
+                        ErrorCode::InvalidRequest,
+                        "data must be canonical standard base64",
+                    )
+                    .with_details(json!({ "field": "data", "reason": "invalid_base64" }))
+                })?;
+            if decoded.len() > MAX_ENVIRONMENT_FILE_BYTES {
+                return Err(SwarmError::environment_file_too_large(
+                    "data",
+                    MAX_ENVIRONMENT_FILE_BYTES,
+                ));
+            }
+            Ok(EnvironmentFileRequest {
+                path: path.to_owned(),
+                data: data.to_owned(),
+            })
+        }
+        Some("file_id") => Err(SwarmError::environment_file_file_id_unsupported()),
+        Some(other) => Err(SwarmError::new(
+            ErrorKind::BadRequest,
+            ErrorCode::InvalidRequest,
+            "type must be `inline` or `file_id`",
+        )
+        .with_details(json!({ "field": "type", "received": other }))),
+        None => Err(SwarmError::new(
+            ErrorKind::BadRequest,
+            ErrorCode::InvalidRequest,
+            "type is required",
+        )
+        .with_details(json!({ "field": "type" }))),
+    }
+}
+
+/// Resolve `GET …/files` (`limit`, `order`, `path`, `page`).
+///
+/// `page` 是桥编码的不透明游标，网关原样透传；`path` 走与 create 相同的
+/// 规则，但允许恰好 `/workspace`（目录过滤的根）。
+pub fn resolve_environment_files_window(
+    query: &EnvironmentFilesQuery,
+) -> Result<EnvironmentFilesWindow, SwarmError> {
+    let mut limit = None;
+    let mut order = None;
+    let mut path = None;
+    let mut page = None;
+    for (name, value) in query {
+        match name.as_str() {
+            "limit" => {
+                limit = Some(value.parse::<u32>().map_err(|_| {
+                    SwarmError::invalid_query("limit must be a positive integer")
+                        .with_details(json!({ "field": "limit", "received": value }))
+                })?);
+            }
+            "order" => order = Some(value.clone()),
+            "path" => {
+                official_workspace_path(value, true)
+                    .map_err(|reason| invalid_file_path("path", value, reason))?;
+                path = Some(value.clone());
+            }
+            "page" => page = Some(value.clone()),
+            other => {
+                return Err(SwarmError::invalid_query(format!(
+                    "unknown query parameter `{other}`"
+                ))
+                .with_details(json!({ "field": other })));
+            }
+        }
+    }
+    let limit = limit.unwrap_or(EnvironmentFilesWindow::DEFAULT_LIMIT);
+    if limit == 0 || limit > EnvironmentFilesWindow::MAX_LIMIT {
+        return Err(SwarmError::invalid_query(format!(
+            "limit must be within 1..={}",
+            EnvironmentFilesWindow::MAX_LIMIT
+        ))
+        .with_details(json!({ "field": "limit", "received": limit })));
+    }
+    let order = match order.as_deref() {
+        Some(value) => ItemOrder::parse(value)?,
+        None => ItemOrder::Desc,
+    };
+    Ok(EnvironmentFilesWindow {
+        order,
+        path,
+        page,
         limit,
     })
 }
@@ -1836,6 +2053,12 @@ pub fn resolve_update(body: UpdateSessionBody) -> Result<SessionUpdateCommand, S
         }
         if !agent.service_tier.is_keep() {
             return Err(unsupported_official_field("agent.service_tier"));
+        }
+        // instructions 在 `session/new` 准入并逐字冻结
+        // （`ARC-EXTERNAL-INSTRUCTIONS-001`）；运行中没有更新入口。`null`
+        // 也不表示清空——清空同样要重写冻结快照。
+        if !agent.instructions.is_keep() {
+            return Err(SwarmError::instructions_update_unsupported());
         }
     }
     let model = match agent.as_ref().map(|agent| &agent.model) {

@@ -248,10 +248,19 @@ TLS 由前面的可信 ingress 终止；不要直接把服务暴露到不可信�
 | `POST /v1/sandboxes` | 按 `logicalEnvId` 启动或复用；并发请求只启动一次；`"lazy":true` 只预留 |
 | `GET /v1/sandboxes/{logicalEnvId}` | 读取状态；空闲回收后为 `reserved`，显式停止运行实例后为 `stopped`、`mcpUrl: null` |
 | `DELETE /v1/sandboxes/{logicalEnvId}` | 停止；默认保留目录和绑定，传 `deleteData=true` 才删除 |
+| `POST /v1/sandboxes/{logicalEnvId}/files` | 把内联 base64 写入 `/workspace/...`；冷环境可直接写，不启动沙箱 |
+| `GET /v1/sandboxes/{logicalEnvId}/files` | 按 `path`、`order`、`limit`、`page` 列举 `/workspace` 下的普通文件 |
 | `POST`、`GET`、`DELETE /sandboxes/{logicalEnvId}/mcp` | 代理到内层 `/mcp`，替换为内层 Bearer 并保留流式响应 |
 
 错误形状为 `{"error":{"code":"...","message":"..."}}`。
 
+- 文件路由：`POST /v1/sandboxes/{logicalEnvId}/files` 请求体是
+  `{"path":"/workspace/...","data":"<标准 base64>"}`，成功返回
+  `{"file":{"path":"/workspace/...","sizeBytes":1234}}`；`GET` 返回
+  `{data:[{path,sizeBytes}],hasMore,next}`。`/workspace` 是逻辑根，实际读写
+  `<root>/<sandboxId>/workspace`；逐段拒绝符号链接，写入使用同目录临时文件 +
+  `rename` 原子替换。桥的解码后上限是 8 MiB，单次 list 扫描预算 50,000 条目
+  （超出 `413 file_too_large`）。冷环境不调用 `ensure`、不启动 SRT。
 - `POST /v1/sandboxes` 带 `{"lazy":true}` 时只做预留（分配 `sandboxId` 与绑定，不启动
   SRT）；不带 `lazy` 时立即启动。`peri-swarm` 网关使用懒预留。
 - 冷态 MCP 面不需要实例：`initialize`/`server/discover`/`tools/list`/`ping` 由快照

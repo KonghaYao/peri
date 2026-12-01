@@ -7,8 +7,9 @@ use axum::Json;
 
 use super::error::{from_bytes_rejection, from_json_rejection, from_query_rejection};
 use super::request::{
-    self, CreateEnvironmentBody, CreateSessionBody, EnvironmentsQuery, EventsQuery, ItemsQuery,
-    MetricsQuery, SessionsQuery, SubagentsQuery, SubmitEventBody, TurnsQuery,
+    self, CreateEnvironmentBody, CreateSessionBody, EnvironmentFileCreateBody,
+    EnvironmentFilesQuery, EnvironmentsQuery, EventsQuery, ItemsQuery, MetricsQuery, SessionsQuery,
+    SubagentsQuery, SubmitEventBody, TurnsQuery,
 };
 use super::{auth, session_vaults, sse, AppState};
 use crate::domain::{resolve_cwd, CreateSessionResponse, LogicalId, SessionDeleted, SwarmError};
@@ -73,12 +74,38 @@ pub async fn list_environments(
     Ok(Json(page).into_response())
 }
 
-/// Official `environments.files` exists but is not mapped by this gateway.
+/// Official `environments.files.create`: copy inline bytes into the workspace.
 ///
-/// Registered (instead of letting axum answer `405`) so the error is a gateway
-/// envelope and the Bearer gate still runs.
-pub async fn unsupported_environment_files() -> Result<Response, SwarmError> {
-    Err(SwarmError::unsupported_environment_files())
+/// The two official variants are `inline` and `file_id`; only `inline` is
+/// implemented, and `file_id` is refused by the resolver with a `422`
+/// (`files_api_unavailable`) before the bridge is contacted.
+pub async fn create_environment_file(
+    State(state): State<AppState>,
+    Path(environment_id): Path<String>,
+    body: Result<Json<EnvironmentFileCreateBody>, JsonRejection>,
+) -> Result<Response, SwarmError> {
+    let Json(body) = body.map_err(from_json_rejection)?;
+    let request = request::resolve_environment_file_create(body)?;
+    let file = state
+        .service()
+        .create_environment_file(&environment_id, request)
+        .await?;
+    Ok(Json(file).into_response())
+}
+
+/// Official `environments.files.list`: one `TokenPage` of live files.
+pub async fn list_environment_files(
+    State(state): State<AppState>,
+    Path(environment_id): Path<String>,
+    query: Result<Query<EnvironmentFilesQuery>, QueryRejection>,
+) -> Result<Response, SwarmError> {
+    let Query(query) = query.map_err(from_query_rejection)?;
+    let window = request::resolve_environment_files_window(&query)?;
+    let page = state
+        .service()
+        .list_environment_files(&environment_id, window)
+        .await?;
+    Ok(Json(page).into_response())
 }
 
 pub async fn create_session(

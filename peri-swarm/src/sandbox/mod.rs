@@ -15,6 +15,6 @@ mod vault_wire;
 
 pub use client::{
     is_valid_logical_env_id, BunSandboxClient, SandboxBridgeFailure, SandboxBridgeState,
-    SandboxClientConfig, SandboxClientError, SandboxMcpBinding, SandboxObservation,
-    SandboxReservation,
+    SandboxClientConfig, SandboxClientError, SandboxFileEntry, SandboxFilePage, SandboxMcpBinding,
+    SandboxObservation, SandboxReservation,
 };

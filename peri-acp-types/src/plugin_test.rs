@@ -18,6 +18,7 @@ fn empty_config() -> McpServerConfig {
         system_mcp: None,
         system_mcp_tools: None,
         system_mcp_timeout: None,
+        defer_loading: None,
         source: None,
         workspace_path: None,
     }
@@ -586,4 +587,47 @@ fn test_events_validation_matrix() {
     }))
     .expect("区间端点必须可解析");
     assert_eq!(boundary.validate(), Ok(()), "区间端点必须合法");
+}
+
+/// `defer_loading` 是 Peri 扩展字段：缺失保持 `None`（deferred），显式布尔原样写回，
+/// 显式 `null` / 非布尔在解析期拒绝——不做“当作缺省”的宽容。
+#[test]
+fn test_defer_loading_wire_strictness_and_roundtrip() {
+    let legacy = parse(r#"{"command":"npx"}"#).unwrap();
+    assert_eq!(legacy.defer_loading, None);
+    let wire = serde_json::to_value(&legacy).unwrap();
+    assert!(
+        wire.get("defer_loading").is_none(),
+        "缺省不得写回 key: {wire}"
+    );
+
+    for (json, expected) in [
+        (r#"{"command":"npx","defer_loading":false}"#, false),
+        (r#"{"command":"npx","defer_loading":true}"#, true),
+        (
+            r#"{"url":"https://example.test/mcp","deferLoading":false}"#,
+            false,
+        ),
+    ] {
+        let config = parse(json).unwrap_or_else(|error| panic!("{json}: {error}"));
+        assert_eq!(config.defer_loading, Some(expected), "{json}");
+        let wire = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            wire["defer_loading"],
+            serde_json::json!(expected),
+            "显式值必须无损写回: {json}"
+        );
+    }
+
+    for json in [
+        r#"{"command":"npx","defer_loading":null}"#,
+        r#"{"command":"npx","defer_loading":"false"}"#,
+        r#"{"command":"npx","defer_loading":0}"#,
+        r#"{"command":"npx","defer_loading":{}}"#,
+    ] {
+        assert!(
+            parse(json).is_err(),
+            "显式 null / 非布尔必须解析失败: {json}"
+        );
+    }
 }

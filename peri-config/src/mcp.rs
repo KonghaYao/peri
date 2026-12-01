@@ -177,6 +177,10 @@ pub fn server_config_hash(config: &McpServerConfig) -> u64 {
     if config.dynamic {
         true.hash(&mut hasher);
     }
+    // 仅显式 direct 参与哈希：deferred（缺省/true）语义相同，保持旧哈希稳定。
+    if config.defer_loading == Some(false) {
+        false.hash(&mut hasher);
+    }
     hasher.finish()
 }
 

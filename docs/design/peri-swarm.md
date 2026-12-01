@@ -132,7 +132,7 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
 | `GET` | `/v1/agents/environments` | 官方 `environments.list`：按 `logical_env_id` 的 keyset 分页（`after` 排他、`order` 默认 `desc`、`limit` 默认 20、上限 100）；逐项经 Bun 观察状态（§4.6） |
 | `GET` | `/v1/agents/environments/{environmentId}` | 官方 `environments.retrieve`：本部署未预留的 id → `404 unknown_environment`；桥 404 投影为 `failed` 项，桥不可达 → `503`（§4.6） |
 | `DELETE` | `/v1/agents/environments/{environmentId}` | Peri 扩展：仅停止未被 hosted session 引用的环境并移除绑定，保留工作区；`200 agent.environment.deleted`（§4.6） |
-| `GET`/`POST` | `/v1/agents/environments/{environmentId}/files` | 官方资源但未映射：`501 unsupported_contract`（`details.resource="environments.files"`） |
+| `GET`/`POST` | `/v1/agents/environments/{environmentId}/files` | 官方 `environments.files`：`POST` 只支持 `{type:"inline",path,data}` 写入，`GET` 列举普通文件；`file_id` → `422 unsupported_contract`，下载/删除未实现（§4.6.1） |
 | `GET`/`POST` | `/v1/vaults` | 官方 Vault 列表/创建；`GET` 为 ID keyset 分页（`after`、`order` 默认 `desc`、`limit` 默认 20/上限 100、`status` 与 `metadata[key]` 过滤），`POST` 空 body 或 `{name?,metadata?}` → `201`；Vaults 关闭时 `503 vaults_disabled`（§4.7） |
 | `GET`/`POST`/`DELETE` | `/v1/vaults/{vaultId}` | 读取、更新 name/metadata（空 body no-op）、删除并级联 live credential；未知 id `404 unknown_vault`（§4.7） |
 | `GET`/`POST` | `/v1/vaults/{vaultId}/credentials` | 公开凭据列表/创建；secret 只写，响应不含 secret、nonce 或 revision（§4.7） |
@@ -160,7 +160,8 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
   `computer_use_approval_request_result`、`input_image` 等不支持的输入都返回
   `400 invalid_input`，`details.field` 指向具体字段，不静默忽略。
 - `cwd` 缺省为 `<workspaceRoot>/<logicalId>`；显式 `cwd` 必须存在且规范化，落在
-  虚拟 workspace 根内。
+  虚拟 workspace 根内。这是请求与持久语义（`session/new.cwd`、子进程 cwd 与重复
+  create 的冲突判定）；hosted 会话的公开投影见 §4.5。
 - `sessions.list` 的排序键是公开会话 id `logicalId`（唯一、稳定全序），不是
   `createdAt`；同一秒创建的会话不会因时钟并列而乱序。`after` 是上一页最后一项的
   `id`，在所选顺序上排他；`limit` 是会话条数上限（默认 20，范围 1..=500），不做
@@ -177,8 +178,13 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
   （`null`/`[]` 清空），`metadata` 整体替换（`null` 或 `{}` 清空），
   `prompt_cache_options` 整体替换（`null` 清空，`{}` 使用官方默认 `30m`）。省略字段保持不变。`review`、
   `agent.reasoning`、`agent.service_tier` 没有本地映射，显式 `400 invalid_request`
-  （`details.field` 指向官方字段），不静默接受。model 或 MCP tools 变化会停止当前
-  ACP host；下一次交互按新配置重新 attach，避免返回一个下一轮不会使用的旧配置。
+  （`details.field` 指向官方字段），不静默接受。`agent.instructions` 是显式接收但
+  只写一次的字段：任何形式（字符串、`null`、对象）→ `422 unsupported_contract`
+  （`details.field="agent.instructions"`、
+  `details.reason="frozen_at_session_create"`），不静默忽略、也不重写创建期快照；
+  创建时同 `logicalId` 携带不同 instructions 仍是 `409 identity_conflict`。model 或
+  MCP tools 变化会停止当前 ACP host；下一次交互按新配置重新 attach，避免返回一个
+  下一轮不会使用的旧配置。
 - 官方 `update(sessionID, body?: SessionUpdateParams | null | undefined)`
   （`sessions.d.ts:76`）允许省略 body：官方 SDK 省略时发送 `{}`（`application/json`），
   只有显式 `null` 才不发 body 也不发 content-type。网关把「无 body」（含无
@@ -687,8 +693,14 @@ logicalEnvId。早期持久行即使为 `none` 存过 logical id，投影时也�
 `state=failed`，保留绑定中的 `runId`；其他 404、超时、传输失败、5xx 或无效响应
 只记录警告，保留持久投影，不因桥返回 503，也不回写存储。
 `sessions.list`、create、update（含空 update）、cancel 仍只投影持久状态：
-`state=null` 且 `runId` 取上次预留值。`none` 会话不调用桥。会话 `cwd` 是网关工作
-目录，不是工具执行目录；工具在 `sandbox.workspacePath` 下执行。
+`state=null` 且 `runId` 取上次预留值。`none` 会话不调用桥。
+
+公开 `cwd` 是工具实际执行目录：hosted 会话有沙箱投影时取
+`sandbox.workspacePath`；`environment=none` 或没有绑定时回落持久行的网关工作目录。
+持久行 `row.cwd` 仍是网关运行目录，只用于 `session/new.cwd`、子进程 cwd、恢复与
+重复 create 的冲突判定，不因公开投影改变。`/workspace` 是 `environments.files`
+的逻辑根（§4.6.1）；`cwd` 与 `/workspace/...` 是同一物理目录的两种引用，前者是
+物理路径，后者是官方逻辑命名空间。
 
 `status` 由会话行、进程内在途 turn 与**当前有效待办**投影：有当前待办为
 `requires_action`；否则有在途 turn（含已受理未开始）为 `in_progress`；行状态
@@ -764,12 +776,14 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
   才用 `DELETE /v1/sandboxes/{id}?deleteData=true` 释放刚取得的预留（调用方从未
   拿到该 id，否则无人能回收）；核对本身失败时保留预留，只记日志并返回原存储错误。
 - **状态映射**：绑定行只是身份，`status` 来自 Bun
-  `GET /v1/sandboxes/{logical_env_id}`。本网关固定使用一个映射：
-  `reserved`/`starting` → `pending`，`ready` → `ready`，
-  `stopping`/`stopped` → `suspended`，`failed` → `failed`，无法识别的桥值 →
-  `pending`（前向兼容，不猜测）。`error` 是网关扩展（官方 `EnvironmentInfo`
-  没有该字段），只在 `failed` 时出现：`code` 取自桥的 `{code}`，`message` 用固定
-  公开文案（`sandbox provider reported a failure`），不投影桥的原文；桥的
+  `GET /v1/sandboxes/{logical_env_id}`。本网关固定使用一个映射：`reserved` 且无
+  `runId`（从未启动）或 `starting` → `pending`；`reserved` 且保留 `runId`
+  （启动过、空闲回收后）→ `suspended`；`ready` → `ready`；`stopping`/`stopped` →
+  `suspended`；`failed` → `failed`；无法识别的桥值 → `pending`（前向兼容，不猜测）。
+  `reserved` 但桥不返回 `runId` 时也按 `pending` 处理，不把未知当作已回收。
+  `error` 是网关扩展（官方 `EnvironmentInfo` 没有该字段），只在 `failed` 时出现：
+  `code` 取自桥的 `{code}`，`message` 用固定公开文案
+  （`sandbox provider reported a failure`），不投影桥的原文；桥的
   `message` 可能带 workspace 路径与 OS 错误，只写内部日志。桥回答 404
   时投影 `sandbox_not_found`。官方还定义 `connected`/`disconnected`/`expired`，
   本部署没有对应运行时事实，不伪造。
@@ -820,14 +834,88 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
   桥与数据库不在同一个事务里：环境 DELETE 的检查与停机之间有并发 attach 窗口，
   最终条件删除会保留新增引用的绑定，但不能撤销已发出的停机；会话 DELETE 的重查与
   桥停机之间也不持有跨进程锁。没有 fencing 或跨系统补偿。
-- **不支持面**：`GET|POST /v1/agents/environments/{id}/files` 在 Bearer 门禁之后
-  返回 `501 unsupported_contract`（`details.resource="environments.files"`）。
-- **安全边界**：官方投影与错误体不包含 sandbox 身份、workspace 路径、内部 MCP
-  URL 或任何凭据；外层 Bun Bearer 只存在于部署配置和桥请求头。桥必须只对内部
+- **文件子资源**：`environments.files` 的 create/list 请求、路径规则、分页和限制见
+  §4.6.1；`file_id`、下载、删除与 `/v1/files` 未实现。
+- **安全边界**：官方环境投影与错误体不包含 sandbox 身份、workspace 路径、内部 MCP
+  URL 或任何凭据；会话 `sandbox` 投影与公开 `cwd` 按 §4.5 暴露
+  `sandbox.workspacePath`，这是工具执行目录的事实，不是环境资源字段。外层 Bun
+  Bearer 只存在于部署配置和桥请求头。桥必须只对内部
   网络开放，不构成第二个公开入口；跨容器地址需要部署显式开启
   `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK` 并配置外层 token，网关仍拒绝
   `0.0.0.0`/`::` 与公网字面地址。独立环境的 MCP 仍由会话 attach 后经内部
   `workspace` 条目使用。
+
+#### 4.6.1 文件子资源（`environments.files`）
+
+官方 `environments.files` 只有 create/list；本部署实现 `inline` create 与 list，
+不使用环境文件持久化表。网关先确认 `swarm_bindings` 存在（未知环境不触达桥），再让
+Bun 桥把字节写进绑定里的物理工作区。
+
+**create**：`POST /v1/agents/environments/{environmentId}/files`
+
+```json
+{"type":"inline","path":"/workspace/notes/a.txt","data":"aGVsbG8="}
+```
+
+- 只接受 `type:"inline"`，`path` 是 `/workspace/...` 逻辑路径，`data` 是标准 base64
+  （含正确 padding）；同路径替换普通文件，空文件合法。
+- 成功 `200`，响应直接是官方条目（不是包装对象）：
+  `{environment_id,object:"agent.environment.file",path,size_bytes}`。
+- `type:"file_id"` → `422 unsupported_contract`，`details.field="type"`、
+  `details.resource="environments.files"`、
+  `details.reason="files_api_unavailable"`、`details.supported=["inline"]`。其它
+  `type` 或缺失 → `400 invalid_request`；未知 body 键 → `400 unknown_field`。
+- 网关先做严格 base64 解码并检查解码后大小；超过 4 MiB
+  （`MAX_ENVIRONMENT_FILE_BYTES`）→ `413 request_too_large`
+  （`details.field="data"`）。桥保留自己的第二道闸：解码后 8 MiB。
+
+**list**：`GET /v1/agents/environments/{environmentId}/files`
+
+- query：`limit` 1..=100（默认 20）、`order` `asc`/`desc`（默认 `desc`，按区分
+  大小写的路径分量排序）、`path` 目录过滤（默认且允许恰好 `/workspace`）、`page`
+  不透明游标（网关原样透传，不解析）。未知 query → `400 invalid_query`。
+- 响应是 `TokenPage`：`{data,has_more,next}`；`next` 只在 `has_more` 时给出，
+  作为下一次请求的 `page`。条目字段与 create 相同，`environment_id` 由网关填。
+- 只列普通文件；符号链接既不返回也不跟随，其他特殊文件跳过。过滤目录不存在返回
+  空页；过滤目录是符号链接或非目录 → `400 invalid_request`。桥对单次 list 有
+  50,000 条目扫描预算，超出 → `413 request_too_large`（不返回部分页）。
+
+**路径规则**（网关与桥各自实现同一张表）：
+
+- 必须以 `/workspace/` 开头；create 不接受恰好 `/workspace`，list 的 `path` 过滤
+  允许它。总长 ≤4096（网关按 UTF-8 字节计）、分量 ≤128。
+- 拒绝 `\`、NUL、空段、`.`、`..`；`/workspace` 之后的第一段不得是 `.codex`、
+  `.managed-agents` 或以 `.managed-agents-` 开头；整串不得等于 `/workspace/outputs`。
+- 物理映射：`/workspace` 是逻辑根，写入 `sandbox.workspacePath`
+  （`<sandboxRoot>/<sandboxId>/workspace`）；响应只回显调用方传入的逻辑路径，桥
+  不回传物理路径。`cwd` 与 `/workspace/...` 是同一目录的物理/逻辑两种引用（§4.5）。
+- 桥逐段 `lstat`，遇到符号链接或非目录父级即拒绝；缺失目录以 `0700` 创建并复核；
+  目标不是普通文件时拒绝。写入使用同目录临时文件 + `fsync` + `rename` 原子替换。
+- 冷环境（`reserved`、`stopped` 或仅有绑定）可直接读写，不调用 `ensure`、不启动
+  SRT；目录由写入方按需创建。桥只服务托管布局，`bindings.json` 里的
+  `workspacePath` 不作为信任来源。
+
+**错误映射**：
+
+| 上游事实 | 网关响应 |
+| --- | --- |
+| 本部署无绑定 | `404 unknown_environment` |
+| 桥 `404 sandbox_not_found` | `404 unknown_environment`（`details.reason="sandbox_not_found"`，保留 `received`） |
+| 桥不可达/超时/5xx/无效响应；未配置 Bun | `503 sandbox_bridge_unavailable`（`details.operation` 指明入口） |
+| 桥 `400 invalid_file_path`/`invalid_request`、`409 file_conflict` | `400 invalid_request`（`details.field` 指 `path`、`page` 等，`details.reason` 保留桥码） |
+| 桥 `413` | `413 request_too_large` |
+
+**明确不做**：`/v1/files`（Files API）与 `file_id` 存储；二进制下载、删除或批量
+create；目录条目；环境文件持久化表；`EnvironmentInfo.files` 初始文件引用（该字段
+恒为 `[]`，不是文件列表）；`Idempotency-Key` 去重（同路径覆盖本身幂等）。
+
+桥侧线协议是 `GET/POST /v1/sandboxes/{logicalEnvId}/files`：POST 请求体
+`{path,data}`、响应 `{file:{path,sizeBytes}}`；GET 响应
+`{data:[{path,sizeBytes}],hasMore,next}`。桥只在既有 Bearer 门禁下工作，不返回
+物理路径、token 或内层 URL。
+
+**验证边界**：仓内 Rust 集成使用 BunStub，不是真实 sandbox E2E。真实沙箱内
+`Read` 读取、官方 SDK files 调用、真实桥冷/热切换与多副本未验收。
 
 ### 4.7 OpenAI Chat Completions 直通
 
@@ -939,6 +1027,19 @@ Vaults 由 `peri-swarm/src/vaults`（领域、加密、快照）与 `src/http/va
 
 - 每条声明映射为 `{type:"http", name:server_label, url:server_url, headers}`；
   `require_approval`、`allowed_tools` 与扩展字段进入该条目的 `_meta`。
+- `defer_loading` 是 **Peri 扩展**（官方 `AgentToolResourceMcp` 没有该字段，只有
+  `function` 工具上有）：`false` 把该 server 的全部工具提升为 direct，省略或
+  `true` 保持 deferred（只能经 ToolSearch/ToolInvoke）。`null`/非布尔在 HTTP 层
+  `400 invalid_input`（`details.field` 精确到 `tools[i].defer_loading`；`agent.tools`
+  形状为 `agent.tools[i].defer_loading`）。ACP 侧以显式
+  `_meta["peri.openai.defer_loading"]` 为权威，非布尔 `-32602`；
+  `_meta["peri.openai.extra"]` 仍保留原字段用于 canonical JSON 保真，宿主不解析它。
+- direct 提升只改变工具是否进入每轮模型的 `tools` 数组，**不改名**：模型可见名仍是
+  `mcp__{label}__{tool}`。提升集合是投影，在每个 Reason 边界由当前池快照重算：server
+  稍后连接成功时下一轮自动出现；持久 `mcp_json` 里的同名字段在重新 attach 时按同一
+  规则读取（旧行 attach 未单独验收）。首轮在这类 server 完成
+  `initialize`/`tools/list` 之前可能看不到这些工具。`required`（首轮前必须初始化）
+  是另一个语义，本部署未实现，不能把 `defer_loading` 当作启动依赖。
 - 这些字段只被记录与转发，网关不解释审批策略、不执行工具过滤。
 - 非 `mcp` 的官方 tool 类型返回 `422 unsupported_tool`，因为本地没有执行面。
 
@@ -947,12 +1048,13 @@ Vaults 由 `peri-swarm/src/vaults`（领域、加密、快照）与 `src/http/va
 Bun 沙箱以内部 MCP 条目注入：名称固定 `workspace`，URL 为
 `<bun>/sandboxes/<logicalEnvId>/mcp`，`Authorization` 只在内存中拼装，条目带
 `_meta.peri.swarmSandbox=true` 与 `_meta["peri.workspacePath"]=<绑定
-sandbox.workspacePath>`。该路径是桥报告的**沙箱内**工作区根，网关只把它转交给
-agent 可见的环境块（`Working directory`），绝不当作宿主目录使用；会话操作 `cwd`
-仍是网关工作目录。Peri 将「`workspace` + http url」识别为
-`WorkspaceRemote` 系统 MCP；条目顺序为 workspace 在前、调用方声明随后，空集合时
-省略 `mcpServers` 键。只有非空绝对路径被接受，缺失或非法时环境块回落会话 `cwd`，
-且不拒绝会话；已冻结到持久快照中的旧环境块不会因该值改变而重写。
+sandbox.workspacePath>`。该路径是桥报告的**沙箱内**工作区根；网关把同一绑定路径
+转交给 agent 可见的环境块（`Working directory`），并在 hosted 会话投影中作为公开
+`cwd`（§4.5），绝不当作宿主目录使用；持久行与 `session/new` 的 `cwd` 仍是网关工作
+目录。Peri 将「`workspace` + http url」识别为 `WorkspaceRemote` 系统 MCP；条目顺序为
+workspace 在前、调用方声明随后，空集合时省略 `mcpServers` 键。只有非空绝对路径被
+接受，缺失或非法时环境块回落会话 `cwd`，且不拒绝会话；已冻结到持久快照中的旧环境块
+不会因该值改变而重写。
 
 宿主装配固定 `bare=false` 且关闭 builtin MCP、stdio MCP、cron、plugins 与 settings
 hooks；远程 workspace 与调用方声明的 server 是唯一的 MCP 面。宿主同时显式声明

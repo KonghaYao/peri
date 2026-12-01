@@ -442,6 +442,30 @@ fn test_server_config_hash_differs_on_args() {
 }
 
 #[test]
+fn test_server_config_hash_only_distinguishes_declared_direct() {
+    let deferred = McpServerConfig {
+        defer_loading: None,
+        ..super::test_config()
+    };
+    let explicit_deferred = McpServerConfig {
+        defer_loading: Some(true),
+        ..super::test_config()
+    };
+    let direct = McpServerConfig {
+        defer_loading: Some(false),
+        ..super::test_config()
+    };
+    assert_eq!(
+        super::server_config_hash(&deferred),
+        super::server_config_hash(&explicit_deferred)
+    );
+    assert_ne!(
+        super::server_config_hash(&deferred),
+        super::server_config_hash(&direct)
+    );
+}
+
+#[test]
 fn test_expand_env_vars_with_context_plugin_root() {
     let result = super::expand_env_vars_with_context(
         "${CLAUDE_PLUGIN_ROOT}/server.js",

@@ -483,6 +483,28 @@ async fn an_anonymous_hosted_session_reserves_a_bun_workspace() {
     );
     assert_eq!(value["sandbox"]["state"], Value::Null);
 
+    // C：公开 `cwd` 是工具实际执行目录，与 `sandbox.workspacePath` 是同一事实。
+    assert_eq!(
+        value["cwd"], value["sandbox"]["workspacePath"],
+        "hosted 会话的公开 cwd 必须是沙箱工作区: {value}"
+    );
+    assert_eq!(
+        binding.workspace_path,
+        value["cwd"].as_str().expect("public cwd")
+    );
+
+    let stored = harness
+        .store
+        .swarm_get_session("agent-hosted")
+        .await
+        .expect("get stored row")
+        .expect("stored row");
+    assert_ne!(
+        stored.cwd,
+        value["cwd"].as_str().expect("public cwd"),
+        "持久行 cwd 仍是网关运行目录，不是公开投影"
+    );
+
     let (status, fetched) = harness.get_session("agent-hosted").await;
     assert_eq!(status, StatusCode::OK, "{fetched}");
     assert_eq!(fetched["sandbox"]["state"], "cold");
@@ -491,6 +513,23 @@ async fn an_anonymous_hosted_session_reserves_a_bun_workspace() {
         fetched["sandbox"]["workspacePath"],
         json!(binding.workspace_path)
     );
+    assert_eq!(
+        fetched["cwd"], fetched["sandbox"]["workspacePath"],
+        "retrieve 的 cwd 与 workspacePath 必须一致: {fetched}"
+    );
+
+    let (status, page) = harness
+        .request(Method::GET, "/v1/agents/sessions?limit=100")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let listed = page["data"]
+        .as_array()
+        .expect("session page")
+        .iter()
+        .find(|session| session["id"] == json!("agent-hosted"))
+        .expect("listed hosted session");
+    assert_eq!(listed["cwd"], listed["sandbox"]["workspacePath"]);
+    assert_eq!(listed["cwd"], value["cwd"], "三个投影同一 cwd: {listed}");
 
     let workspace_path = format!("/sandboxes/{env_id}/mcp");
     // The gateway issues `tools/list` right after each handshake; waiting only
@@ -668,9 +707,23 @@ async fn a_none_environment_never_calls_the_bun_bridge() {
         json!({ "type": "none" }),
         "a `none` environment carries no id: {value}"
     );
+    // C：没有沙箱绑定时公开 cwd 回落持久行的网关运行目录。
+    assert_eq!(value["sandbox"], Value::Null);
+    let stored = harness
+        .store
+        .swarm_get_session("agent-none")
+        .await
+        .expect("get stored row")
+        .expect("stored row");
+    assert_eq!(
+        value["cwd"].as_str(),
+        Some(stored.cwd.as_str()),
+        "`none` 环境的 cwd 就是网关运行目录: {value}"
+    );
     let (status, fetched) = harness.get_session("agent-none").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(fetched["sandbox"], Value::Null);
+    assert_eq!(fetched["cwd"], value["cwd"]);
     assert!(stub.observes.lock().is_empty());
 
     let (status, deleted) = harness.delete_session("agent-none").await;

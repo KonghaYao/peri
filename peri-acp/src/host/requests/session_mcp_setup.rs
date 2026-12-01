@@ -20,6 +20,14 @@ const SUBSCRIPTIONS_META_KEY: &str = "peri.subscriptions";
 /// `cwd`。缺失或非法时忽略，不影响会话。
 const WORKSPACE_PATH_META_KEY: &str = "peri.workspacePath";
 
+/// ACP `_meta` 中把该 server 的全部工具提升为 direct 的 Peri 扩展键。
+///
+/// 官方 ACP `McpServer` 与 OpenAI `mcp` 工具声明都没有这个字段（官方只在
+/// `function` 工具上有 `defer_loading`），因此它是 Peri 扩展，语义由网关写入：
+/// `false` → 该 server 全部工具 direct；缺失或 `true` → 保持 deferred。
+/// 这里**显式**校验类型：缺失才回落默认，非布尔一律 `-32602`，不做静默忽略。
+const DEFER_LOADING_META_KEY: &str = "peri.openai.defer_loading";
+
 fn with_meta_subscriptions(meta: Option<&Map<String, Value>>, mut entry: Value) -> Value {
     if let Some(subscriptions) = meta.and_then(|meta| meta.get(SUBSCRIPTIONS_META_KEY)) {
         entry["subscriptions"] = subscriptions.clone();
@@ -34,6 +42,19 @@ fn with_meta_subscriptions(meta: Option<&Map<String, Value>>, mut entry: Value) 
 fn workspace_path_from_meta(meta: Option<&Map<String, Value>>) -> Option<String> {
     let path = meta?.get(WORKSPACE_PATH_META_KEY)?.as_str()?;
     (!path.is_empty() && path.starts_with('/')).then(|| path.to_owned())
+}
+
+/// 读取 `_meta["peri.openai.defer_loading"]`。
+///
+/// 缺失 → `None`（保持 deferred）；布尔 → 原值；其它类型（含 `null`）→ `-32602`。
+/// 与 `workspacePath` 的“忽略非法提示”不同：这个键决定模型可见的工具面，
+/// 静默降级会让调用方以为 direct 已生效。
+fn defer_loading_from_meta(meta: Option<&Map<String, Value>>) -> Result<Option<bool>, AcpError> {
+    match meta.and_then(|meta| meta.get(DEFER_LOADING_META_KEY)) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(AcpError::new(-32602, "Invalid MCP server defer_loading")),
+    }
 }
 
 pub(super) fn session_mcp_servers(
@@ -102,6 +123,8 @@ pub(super) fn session_mcp_servers(
             // 沙箱可见工作区根：只影响 agent 可见的环境块，不改变会话 cwd。
             config.workspace_path = workspace_path_from_meta(meta.as_ref());
         }
+        // 显式键是权威；`_meta["peri.openai.extra"]` 里的同名字段只用于保真转发。
+        config.defer_loading = defer_loading_from_meta(meta.as_ref())?;
         if servers.insert(name.clone(), config).is_some() {
             return Err(AcpError::new(
                 -32602,
@@ -301,6 +324,85 @@ mod acp_setup_tests {
         assert_eq!(
             servers["workspace"].source,
             Some(ConfigSource::WorkspaceRemote)
+        );
+    }
+
+    // ── Peri 扩展：`_meta["peri.openai.defer_loading"]` ──────────────────────
+
+    #[test]
+    fn defer_loading_meta_is_captured_for_http_and_stdio_servers() {
+        let servers = session_mcp_servers(&serde_json::json!({"mcpServers": [
+            {
+                "type": "http",
+                "name": "direct",
+                "url": "https://direct.test/mcp",
+                "headers": [],
+                "_meta": {"peri.openai.defer_loading": false}
+            },
+            {
+                "type": "stdio",
+                "name": "deferred",
+                "command": "/bin/echo",
+                "args": [],
+                "env": [],
+                "_meta": {"peri.openai.defer_loading": true}
+            },
+            {
+                "type": "http",
+                "name": "absent",
+                "url": "https://absent.test/mcp",
+                "headers": []
+            }
+        ]}))
+        .unwrap();
+        assert_eq!(servers["direct"].defer_loading, Some(false));
+        assert_eq!(servers["deferred"].defer_loading, Some(true));
+        assert_eq!(
+            servers["absent"].defer_loading, None,
+            "缺省必须保持 deferred，不得被解释为 direct"
+        );
+    }
+
+    #[test]
+    fn non_boolean_defer_loading_meta_is_rejected_with_invalid_params() {
+        for hint in [
+            serde_json::json!(null),
+            serde_json::json!("false"),
+            serde_json::json!(0),
+            serde_json::json!({"direct": true}),
+        ] {
+            let error = session_mcp_servers(&serde_json::json!({"mcpServers": [
+                {
+                    "type": "http",
+                    "name": "im",
+                    "url": "https://im.test/mcp",
+                    "headers": [],
+                    "_meta": {"peri.openai.defer_loading": hint}
+                }
+            ]}))
+            .unwrap_err();
+            assert_eq!(
+                error.code, -32602,
+                "defer_loading hint {hint} must be rejected, not ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_meta_shape_does_not_enable_defer_loading() {
+        let servers = session_mcp_servers(&serde_json::json!({"mcpServers": [
+            {
+                "type": "http",
+                "name": "im",
+                "url": "https://im.test/mcp",
+                "headers": [],
+                "_meta": {"peri.openai.extra": {"defer_loading": false}}
+            }
+        ]}))
+        .unwrap();
+        assert_eq!(
+            servers["im"].defer_loading, None,
+            "只有显式键是权威：extra 内的副本不参与解析"
         );
     }
 }

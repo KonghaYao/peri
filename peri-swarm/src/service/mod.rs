@@ -26,12 +26,13 @@ use tokio::sync::broadcast;
 pub use crate::actor::reader::ApprovalReceipt;
 
 use crate::domain::{
-    AgentMetrics, EnvironmentKind, EnvironmentPage, EnvironmentsWindow, EventCursor, InputOutcome,
+    AgentMetrics, EnvironmentFilePage, EnvironmentFileRequest, EnvironmentFilesWindow,
+    EnvironmentKind, EnvironmentPage, EnvironmentsWindow, EventCursor, InputOutcome,
     InputSubmission, ItemPage, ItemsWindow, LogicalId, McpToolSpec, MetricsWindow,
-    OfficialEnvironment, OfficialEvent, OfficialMessageItem, OfficialSession, OfficialSubagent,
-    OfficialTurn, PromptCacheOptions, SessionPage, SessionState, SessionStatus, SessionView,
-    SessionsWindow, StreamEvent, SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnStatus,
-    TurnsWindow,
+    OfficialEnvironment, OfficialEnvironmentFile, OfficialEvent, OfficialMessageItem,
+    OfficialSession, OfficialSubagent, OfficialTurn, PromptCacheOptions, SessionPage, SessionState,
+    SessionStatus, SessionView, SessionsWindow, StreamEvent, SubagentPage, SubagentsWindow,
+    SwarmError, TurnPage, TurnStatus, TurnsWindow,
 };
 use crate::store::{store_failure, SwarmSessionRow, SwarmStore};
 
@@ -1233,12 +1234,19 @@ pub(crate) fn project_session(
     if environment.kind == EnvironmentKind::None {
         environment.id = None;
     }
+    // 公开的 `cwd` 是工具实际执行目录：hosted 会话绑定沙箱后就是
+    // `sandbox.workspacePath`。持久行的 `cwd` 仍是内部运行目录（子进程 cwd、
+    // `session/new.cwd` 与身份冲突判定），只在没有沙箱绑定时回落。
+    let cwd = sandbox
+        .as_ref()
+        .and_then(|view| view.workspace_path.clone())
+        .unwrap_or_else(|| row.cwd.clone());
     SessionView {
         id: row.logical_id.clone(),
         object: "agent.session".to_owned(),
         logical_id: row.logical_id.clone(),
         root_session_id: row.root_session_id.clone(),
-        cwd: row.cwd.clone(),
+        cwd,
         state: row.state,
         status,
         turn: turn.unwrap_or_default(),
@@ -1568,6 +1576,31 @@ pub trait SwarmService: Send + Sync {
         _window: EnvironmentsWindow,
     ) -> Result<EnvironmentPage, SwarmError> {
         Err(SwarmError::sandbox_bridge_unavailable("list_environments"))
+    }
+
+    /// Official `environments.files.create` (inline only).
+    ///
+    /// The default refuses with `503 sandbox_bridge_unavailable`: a file can
+    /// only be written through the bridge that owns the workspace.
+    async fn create_environment_file(
+        &self,
+        _environment_id: &str,
+        _request: EnvironmentFileRequest,
+    ) -> Result<OfficialEnvironmentFile, SwarmError> {
+        Err(SwarmError::sandbox_bridge_unavailable(
+            "create_environment_file",
+        ))
+    }
+
+    /// Official `environments.files.list`.
+    async fn list_environment_files(
+        &self,
+        _environment_id: &str,
+        _window: EnvironmentFilesWindow,
+    ) -> Result<EnvironmentFilePage, SwarmError> {
+        Err(SwarmError::sandbox_bridge_unavailable(
+            "list_environment_files",
+        ))
     }
 }
 

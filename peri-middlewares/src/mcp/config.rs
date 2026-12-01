@@ -289,6 +289,8 @@ pub(crate) fn expand_server_config_with_context(
         }),
         disabled: config.disabled,
         dynamic: config.dynamic,
+        // direct 开关是调用方声明（Peri 扩展），不是模板：原样复制，展开不得重置。
+        defer_loading: config.defer_loading,
         source: config.source.clone(),
         // 沙箱可见工作区根是运行时事实，原样复制（不走 `expand`）。
         workspace_path: config.workspace_path.clone(),
@@ -939,6 +941,7 @@ fn test_config() -> McpServerConfig {
         system_mcp: None,
         system_mcp_tools: None,
         system_mcp_timeout: None,
+        defer_loading: None,
         workspace_path: None,
         source: None,
     }

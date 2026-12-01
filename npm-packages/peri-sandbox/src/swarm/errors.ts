@@ -2,10 +2,34 @@
 export type SwarmErrorCode =
   | 'invalid_config'
   | 'invalid_logical_env_id'
+  | 'invalid_request'
+  | 'invalid_file_path'
+  | 'sandbox_not_found'
+  | 'file_conflict'
+  | 'file_too_large'
   | 'bindings_invalid'
   | 'bindings_insecure'
   | 'unsupported_environment'
   | 'conflict';
+
+/** HTTP status of a swarm error code; file-API codes follow the frozen wire protocol. */
+export function swarmErrorStatus(code: SwarmErrorCode): number {
+  switch (code) {
+    case 'invalid_config':
+    case 'invalid_logical_env_id':
+    case 'invalid_request':
+    case 'invalid_file_path':
+      return 400;
+    case 'sandbox_not_found':
+      return 404;
+    case 'file_conflict':
+      return 409;
+    case 'file_too_large':
+      return 413;
+    default:
+      return 500;
+  }
+}
 
 export class SwarmError extends Error {
   readonly code: SwarmErrorCode;

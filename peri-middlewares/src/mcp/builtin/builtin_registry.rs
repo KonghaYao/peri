@@ -587,6 +587,7 @@ fn apply_v5_single_exit(
             system_mcp: (disabled != Some(true)).then_some(true),
             system_mcp_tools: (disabled != Some(true)).then_some(direct_tools),
             system_mcp_timeout: existing.and_then(|entry| entry.system_mcp_timeout),
+            defer_loading: None,
             source: Some(ConfigSource::Builtin {
                 instance: builtin_mcp::BUILTIN_V5_SERVER_NAME.to_string(),
             }),
@@ -679,6 +680,7 @@ pub(super) fn builtin_default_entry(instance: &BuiltinMcpInstance) -> McpServerC
         system_mcp: Some(true),
         system_mcp_tools: Some(direct_tool_name_strings(instance)),
         system_mcp_timeout: None,
+        defer_loading: None,
         source: Some(ConfigSource::Builtin {
             instance: instance.instance.to_string(),
         }),

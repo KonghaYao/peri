@@ -144,13 +144,14 @@ async fn local_mode_without_injection_still_opens_one_store_per_child() {
 
 // ── S8a2: `session/new.mcpServers` wire shape ───────────────────────────────
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::domain::{McpHeader, McpToolKind, McpToolSpec};
 use crate::sandbox::SandboxMcpBinding;
 
 use super::{
-    session_load_params, session_new_params, META_ALLOWED_TOOLS, META_EXTRA, META_REQUIRE_APPROVAL,
+    session_load_params, session_new_params, META_ALLOWED_TOOLS, META_DEFER_LOADING, META_EXTRA,
+    META_REQUIRE_APPROVAL,
 };
 
 fn declared_tools() -> Vec<McpToolSpec> {
@@ -202,6 +203,7 @@ fn declared_tools_become_http_servers_with_every_openai_field_in_meta() {
                 "_meta": {
                     META_REQUIRE_APPROVAL: {"never": {"tool_names": ["read_wiki"]}},
                     META_ALLOWED_TOOLS: ["read_wiki", "search"],
+                    META_DEFER_LOADING: true,
                     META_EXTRA: {"defer_loading": true},
                 },
             },
@@ -219,6 +221,62 @@ fn declared_tools_become_http_servers_with_every_openai_field_in_meta() {
         "the session meta block is unchanged by the injection"
     );
     assert_eq!(params["cwd"], json!("/tmp/ws"));
+}
+
+#[test]
+fn defer_loading_is_carried_explicitly_and_extra_stays_faithful() {
+    fn tool_with_extra(extra: Value) -> McpToolSpec {
+        let mut spec = McpToolSpec::new("alpha", "https://mcp.example.test/mcp");
+        spec.extra = extra.as_object().cloned().unwrap_or_default();
+        spec
+    }
+    let params = session_new_params(
+        "/tmp/ws",
+        json!({"peri.rootSessionId": "0192f0c4-0000-7000-8000-000000000002"}),
+        None,
+        &[
+            tool_with_extra(json!({"defer_loading": false})),
+            McpToolSpec::new("plain", "http://127.0.0.1:1/mcp"),
+        ],
+    );
+    let servers = params["mcpServers"].as_array().expect("mcpServers");
+    assert_eq!(
+        servers[0]["_meta"][META_DEFER_LOADING],
+        json!(false),
+        "显式键是宿主唯一权威"
+    );
+    assert_eq!(
+        servers[0]["_meta"][META_EXTRA],
+        json!({"defer_loading": false}),
+        "`peri.openai.extra` 必须保持 canonical 形状不变"
+    );
+    assert!(
+        servers[1]["_meta"].get(META_DEFER_LOADING).is_none(),
+        "未声明 `defer_loading` 不得凭空出现显式键"
+    );
+}
+
+#[test]
+fn non_boolean_defer_loading_in_extra_is_not_forwarded_as_the_authority() {
+    let mut spec = McpToolSpec::new("alpha", "https://mcp.example.test/mcp");
+    spec.extra
+        .insert("defer_loading".to_owned(), json!("false"));
+    let params = session_new_params(
+        "/tmp/ws",
+        json!({"peri.rootSessionId": "0192f0c4-0000-7000-8000-000000000002"}),
+        None,
+        &[spec],
+    );
+    let entry = &params["mcpServers"][0];
+    assert!(
+        entry["_meta"].get(META_DEFER_LOADING).is_none(),
+        "非布尔的 extra 值不得被提升为显式权威键"
+    );
+    assert_eq!(
+        entry["_meta"][META_EXTRA],
+        json!({"defer_loading": "false"}),
+        "extra 仍按原样保真"
+    );
 }
 
 #[test]

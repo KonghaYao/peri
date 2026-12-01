@@ -67,9 +67,9 @@
 
 ### ARC-EXTERNAL-INSTRUCTIONS-001
 
-- **Scope**：ACP `session/new`、冻结快照、主/子/Workflow System Prompt 与 provider wire。
-- **Rule**：`peri.instructions` 是会话级客户端 System 扩展，只由 `session/new` 准入；非字符串、超过 64 KiB 或包含保留缓存控制字的输入必须在创建 thread 前拒绝。空字符串为缺席；其余正文逐字冻结到 V2 及后续快照的独立可空字段，字段缺失是损坏，不得嵌入内部 prompt 或 transcript。所有执行面先按各自能力投影内部 prompt，再由模型请求组合边界将外部段放在唯一缓存分界之后、逐请求贡献之前；provider wire 保留正文恰一次且不含控制字。V1 旧 prompt 含 `<agent_instructions>` 开始标记时，主 Agent 保留旧正文，派生重渲染必须拒绝；标记之后含保留控制字时主 Agent 也须在 provider 前拒绝。指令文本不授予工具、审批或能力关闭权限。
-- **Verify**：`cargo test -p peri-acp --lib external_instructions`、`cargo test -p peri-acp --lib frozen_snapshot`、`cargo test -p peri-agent --lib external_instructions`；检查新建、冷恢复、fork、主 override、子与 workflow 的最终 ModelRequest 及 Anthropic/OpenAI JSON，并确认子 transcript 不含外部正文。
+- **Scope**：ACP `session/new`、冻结快照、主/子/Workflow System Prompt、provider wire，以及 `peri-swarm` 的 `sessions.update` 投影。
+- **Rule**：`peri.instructions` 是会话级客户端 System 扩展，只由 `session/new` 准入；非字符串、超过 64 KiB 或包含保留缓存控制字的输入必须在创建 thread 前拒绝。空字符串为缺席；其余正文逐字冻结到 V2 及后续快照的独立可空字段，字段缺失是损坏，不得嵌入内部 prompt 或 transcript。所有执行面先按各自能力投影内部 prompt，再由模型请求组合边界将外部段放在唯一缓存分界之后、逐请求贡献之前；provider wire 保留正文恰一次且不含控制字。V1 旧 prompt 含 `<agent_instructions>` 开始标记时，主 Agent 保留旧正文，派生重渲染必须拒绝；标记之后含保留控制字时主 Agent 也须在 provider 前拒绝。冻结是 write-once：运行中没有重写入口。`sessions.update` 携带 `agent.instructions`（字符串、`null`、对象等任意形式）必须显式返回 `422 unsupported_contract`（`details.field="agent.instructions"`、`details.reason="frozen_at_session_create"`），不得静默忽略或重写快照；同一 `logicalId` 创建时 instructions 不同仍是身份冲突。指令文本不授予工具、审批或能力关闭权限。
+- **Verify**：`cargo test -p peri-acp --lib external_instructions`、`cargo test -p peri-acp --lib frozen_snapshot`、`cargo test -p peri-agent --lib external_instructions`、`cargo test -p peri-swarm --test it instructions_updates_are_422_and_models_still_update`；检查新建、冷恢复、fork、主 override、子与 workflow 的最终 ModelRequest 及 Anthropic/OpenAI JSON，并确认子 transcript 不含外部正文。
 
 ### ARC-COMPACT-001
 

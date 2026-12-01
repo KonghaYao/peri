@@ -71,6 +71,8 @@ v4 MCP 配置定义 `system_mcp` 标识，用于声明该 MCP 是 react loop 的
 - `system_mcp_tools` 为空数组表示该 System MCP 只要求连接 ready，不向 RCRA 直接注入工具。
 - 原名注入不改变 `system_mcp_tools` 的选择语义；未列入数组的工具继续走 deferred 发现与执行路径。缺失必需工具、schema 无效与启动失败仍 fail closed。
 
+调用方的 server 级 `defer_loading`（Peri 扩展）是另一条机制：`false` 把该 server 全部工具提升为 direct，省略/`true` 保持 deferred，不涉及 `system_mcp` 启动依赖，也不改模型可见的 `mcp__{server}__{tool}` 名。语义与首轮就绪边界以 [Peri Swarm §5.1](peri-swarm.md#51-调用方声明) 为唯一事实源。
+
 ## 最小 MCP 隔离设计
 
 > **状态说明**：本节关于 builtin 实例作为最小隔离单位的长期目标已被 v5 取代（见文首取代关系）。以下保留 v4 兼容期路径与外部 MCP 的隔离事实，不再作为 v5 目标设计；v5 的单出口、capability router 与 workspace 代理见 [MCP v5 设计](mcp-v5-single-exit.md)。

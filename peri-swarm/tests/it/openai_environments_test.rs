@@ -63,6 +63,20 @@ struct ObserveCall {
     authorization: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct FileWriteCall {
+    logical_env_id: String,
+    body: Value,
+    authorization: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct FileListCall {
+    logical_env_id: String,
+    query: Vec<(String, String)>,
+    authorization: Option<String>,
+}
+
 #[derive(Default)]
 struct BunStub {
     reserved: Mutex<HashMap<String, Description>>,
@@ -74,6 +88,10 @@ struct BunStub {
     closes: Mutex<Vec<Uri>>,
     close_error: Mutex<Option<StatusCode>>,
     mcp: Mutex<Vec<String>>,
+    /// logical env id → (official path, size in bytes)
+    files: Mutex<HashMap<String, Vec<(String, u64)>>>,
+    file_writes: Mutex<Vec<FileWriteCall>>,
+    file_lists: Mutex<Vec<FileListCall>>,
     root: PathBuf,
 }
 
@@ -111,6 +129,21 @@ impl BunStub {
 
     fn lose(&self, logical_env_id: &str) {
         self.missing.lock().insert(logical_env_id.to_owned());
+    }
+
+    /// 模拟「启动过、当前没跑」：桥保留 `lastRunId`，状态仍是 `reserved`。
+    fn set_run_id(&self, logical_env_id: &str, run_id: Option<&str>) {
+        let mut description = self
+            .overrides
+            .lock()
+            .get(logical_env_id)
+            .cloned()
+            .or_else(|| self.reserved.lock().get(logical_env_id).cloned())
+            .unwrap_or_else(|| self.description(logical_env_id));
+        description.run_id = run_id.map(str::to_owned);
+        self.overrides
+            .lock()
+            .insert(logical_env_id.to_owned(), description);
     }
 }
 
@@ -227,6 +260,147 @@ async fn delete_or_close(
     StatusCode::NO_CONTENT.into_response()
 }
 
+fn query_pairs(uri: &Uri) -> Vec<(String, String)> {
+    uri.query()
+        .map(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn bridge_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": { "code": "sandbox_not_found", "message": "sandbox is not running." } })),
+    )
+        .into_response()
+}
+
+/// 桥的 `POST /v1/sandboxes/{id}/files`：记录调用并写入内存 map。
+async fn write_file(
+    State(stub): State<Arc<BunStub>>,
+    Path(logical_env_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    stub.file_writes.lock().push(FileWriteCall {
+        logical_env_id: logical_env_id.clone(),
+        body: body.clone(),
+        authorization: headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    });
+    if stub.missing.lock().contains(&logical_env_id)
+        || !stub.reserved.lock().contains_key(&logical_env_id)
+    {
+        return bridge_not_found();
+    }
+    let path = body["path"].as_str().unwrap_or_default().to_owned();
+    let data = body["data"].as_str().unwrap_or_default();
+    use base64::Engine as _;
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(data) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "code": "invalid_request" } })),
+        )
+            .into_response();
+    };
+    let size = decoded.len() as u64;
+    let mut files = stub.files.lock();
+    let entries = files.entry(logical_env_id).or_default();
+    if let Some(entry) = entries.iter_mut().find(|(existing, _)| *existing == path) {
+        entry.1 = size;
+    } else {
+        entries.push((path.clone(), size));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "file": { "path": path, "sizeBytes": size } })),
+    )
+        .into_response()
+}
+
+/// 桥的 `GET /v1/sandboxes/{id}/files`：同一套 asc/desc、目录过滤与 keyset 分页。
+async fn list_files(
+    State(stub): State<Arc<BunStub>>,
+    Path(logical_env_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let query = query_pairs(&uri);
+    stub.file_lists.lock().push(FileListCall {
+        logical_env_id: logical_env_id.clone(),
+        query: query.clone(),
+        authorization: headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    });
+    if stub.missing.lock().contains(&logical_env_id)
+        || !stub.reserved.lock().contains_key(&logical_env_id)
+    {
+        return bridge_not_found();
+    }
+    let param = |name: &str| {
+        query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let dir = param("path").unwrap_or_else(|| "/workspace".to_owned());
+    let limit = param("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(20);
+    let order = param("order").unwrap_or_else(|| "desc".to_owned());
+    let offset = match param("page") {
+        Some(page) => match page.parse::<usize>() {
+            Ok(offset) => offset,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "invalid_request" } })),
+                )
+                    .into_response();
+            }
+        },
+        None => 0,
+    };
+    let mut entries = stub
+        .files
+        .lock()
+        .get(&logical_env_id)
+        .cloned()
+        .unwrap_or_default();
+    let prefix = format!("{dir}/");
+    entries.retain(|(path, _)| dir == "/workspace" || path.starts_with(&prefix));
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    if order == "desc" {
+        entries.reverse();
+    }
+    let total = entries.len();
+    let data: Vec<Value> = entries
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(path, size)| json!({ "path": path, "sizeBytes": size }))
+        .collect();
+    let next_offset = offset + data.len();
+    let has_more = next_offset < total;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "data": data,
+            "hasMore": has_more,
+            "next": has_more.then(|| next_offset.to_string()),
+        })),
+    )
+        .into_response()
+}
+
 async fn mcp(State(stub): State<Arc<BunStub>>, body: Bytes) -> Response {
     let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let method = message["method"].as_str().unwrap_or_default().to_owned();
@@ -295,6 +469,10 @@ async fn start_bun_stub(root: PathBuf) -> (String, Arc<BunStub>) {
         .route(
             "/v1/sandboxes/{logicalEnvId}",
             get(observe).delete(delete_or_close),
+        )
+        .route(
+            "/v1/sandboxes/{logicalEnvId}/files",
+            post(write_file).get(list_files),
         )
         .route("/sandboxes/{logicalEnvId}/mcp", post(mcp))
         .with_state(Arc::clone(&stub));
@@ -444,6 +622,24 @@ impl Harness {
         body["cwd"] = json!(self.workspace.path().to_string_lossy());
         self.request(Method::POST, "/v1/agents/sessions", Some(body))
             .await
+    }
+
+    async fn create_file(&self, environment_id: &str, body: Value) -> (StatusCode, Value) {
+        self.request(
+            Method::POST,
+            &format!("/v1/agents/environments/{environment_id}/files"),
+            Some(body),
+        )
+        .await
+    }
+
+    async fn list_files(&self, environment_id: &str, query: &str) -> (StatusCode, Value) {
+        self.request(
+            Method::GET,
+            &format!("/v1/agents/environments/{environment_id}/files{query}"),
+            None,
+        )
+        .await
     }
 }
 
@@ -1275,20 +1471,363 @@ async fn an_unreachable_bridge_is_503_for_retrieve_list_and_delete() {
 mod delete_tests;
 
 #[tokio::test]
-async fn environment_files_are_501() {
+async fn a_reserved_environment_that_has_run_projects_as_suspended() {
     let root = tempfile::tempdir().expect("sandbox root");
-    let (bun_url, _stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
     let harness = Harness::new(Some(&bun_url));
 
-    for method in [Method::GET, Method::POST] {
+    let never_started = harness.create_default_environment().await;
+    let reclaimed = harness.create_default_environment().await;
+    // 桥的空闲回收只重置 reservation 的 state，`lastRunId` 保留。
+    stub.set_state(&reclaimed, "reserved", None);
+    stub.set_run_id(&reclaimed, Some("run_018f"));
+
+    let (status, value) = harness
+        .request(
+            Method::GET,
+            &format!("/v1/agents/environments/{never_started}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["status"], json!("pending"));
+
+    let (status, value) = harness
+        .request(
+            Method::GET,
+            &format!("/v1/agents/environments/{reclaimed}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        value["status"],
+        json!("suspended"),
+        "reserved + runId 是「启动过且已回收」，不是「未启动」: {value}"
+    );
+    assert!(
+        value.get("error").is_none(),
+        "回收不是失败，不能伪造 error: {value}"
+    );
+    assert_no_private_fields(&value);
+}
+
+#[tokio::test]
+async fn inline_files_are_written_through_the_bridge_and_listed_back() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+    let env_id = harness.create_default_environment().await;
+
+    let (status, value) = harness
+        .create_file(
+            &env_id,
+            json!({
+                "type": "inline",
+                "path": "/workspace/a.txt",
+                "data": "aGVsbG8=",
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        value,
+        json!({
+            "environment_id": env_id,
+            "object": "agent.environment.file",
+            "path": "/workspace/a.txt",
+            "size_bytes": 5,
+        })
+    );
+    assert_no_private_fields(&value);
+
+    let (status, value) = harness
+        .create_file(
+            &env_id,
+            json!({
+                "type": "inline",
+                "path": "/workspace/b.txt",
+                "data": "d29ybGQ=",
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (status, value) = harness
+        .create_file(
+            &env_id,
+            json!({
+                "type": "inline",
+                "path": "/workspace/notes/c.txt",
+                "data": "",
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["size_bytes"], json!(0), "空文件也是合法写入");
+
+    let writes = stub.file_writes.lock().clone();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[0].logical_env_id, env_id);
+    assert_eq!(writes[0].body["path"], json!("/workspace/a.txt"));
+    assert_eq!(
+        writes[0].body["data"],
+        json!("aGVsbG8="),
+        "线协议保持调用方的标准 base64 原文"
+    );
+    assert_eq!(
+        writes[0].authorization,
+        Some(format!("Bearer {OUTER_TOKEN}")),
+        "文件面沿用外层 Bearer"
+    );
+
+    // 默认 desc + limit 20；这里显式 limit=2 验证排序与 has_more。
+    let (status, page) = harness.list_files(&env_id, "?limit=2").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let paths: Vec<&str> = page["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .map(|entry| entry["path"].as_str().expect("path"))
+        .collect();
+    assert_eq!(
+        paths,
+        ["/workspace/notes/c.txt", "/workspace/b.txt"],
+        "默认 order=desc: {page}"
+    );
+    assert_eq!(page["has_more"], json!(true));
+    let next = page["next"].as_str().expect("next cursor").to_owned();
+
+    let (status, page) = harness
+        .list_files(&env_id, &format!("?limit=2&page={next}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let paths: Vec<&str> = page["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .map(|entry| entry["path"].as_str().expect("path"))
+        .collect();
+    assert_eq!(paths, ["/workspace/a.txt"], "第二页不重不漏: {page}");
+    assert_eq!(page["has_more"], json!(false));
+    assert_eq!(page["next"], Value::Null);
+
+    let (status, page) = harness
+        .list_files(&env_id, "?limit=10&order=asc&path=/workspace/notes")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        page["data"],
+        json!([{
+            "environment_id": env_id,
+            "object": "agent.environment.file",
+            "path": "/workspace/notes/c.txt",
+            "size_bytes": 0,
+        }]),
+        "path 过滤只返回该目录下的条目"
+    );
+
+    let lists = stub.file_lists.lock().clone();
+    assert_eq!(lists.len(), 3);
+    assert_eq!(lists[0].logical_env_id, env_id);
+    let first = &lists[0].query;
+    assert!(first.contains(&("path".to_owned(), "/workspace".to_owned())));
+    assert!(first.contains(&("limit".to_owned(), "2".to_owned())));
+    assert!(first.contains(&("order".to_owned(), "desc".to_owned())));
+    assert!(!first.iter().any(|(key, _)| key == "page"), "{first:?}");
+    let second = &lists[1].query;
+    assert!(
+        second.contains(&("page".to_owned(), next.clone())),
+        "page 原样透传给桥: {second:?}"
+    );
+    let third = &lists[2].query;
+    assert!(third.contains(&("path".to_owned(), "/workspace/notes".to_owned())));
+    assert!(third.contains(&("order".to_owned(), "asc".to_owned())));
+    assert!(lists
+        .iter()
+        .all(|call| call.authorization == Some(format!("Bearer {OUTER_TOKEN}"))));
+}
+
+#[tokio::test]
+async fn a_file_id_upload_is_a_422_that_names_the_contract_gap() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+    let env_id = harness.create_default_environment().await;
+
+    let (status, value) = harness
+        .create_file(
+            &env_id,
+            json!({
+                "type": "file_id",
+                "file_id": "file_123",
+                "path": "/workspace/a.txt",
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["error"]["code"], json!("unsupported_contract"));
+    assert_eq!(value["error"]["details"]["field"], json!("type"));
+    assert_eq!(
+        value["error"]["details"]["resource"],
+        json!("environments.files")
+    );
+    assert_eq!(
+        value["error"]["details"]["reason"],
+        json!("files_api_unavailable")
+    );
+    assert!(stub.file_writes.lock().is_empty());
+}
+
+#[tokio::test]
+async fn invalid_file_paths_are_refused_before_the_bridge() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+    let env_id = harness.create_default_environment().await;
+
+    for path in [
+        "/workspace",
+        "/workspace/../etc/passwd",
+        "/workspace/a//b",
+        "/workspace/a/./b",
+        "/workspace/a\\b",
+        "/workspace/.codex/x",
+        "/workspace/.managed-agents/x",
+        "/workspace/.managed-agents-1/x",
+        "/workspace/outputs",
+        "/etc/passwd",
+    ] {
         let (status, value) = harness
-            .request(method, "/v1/agents/environments/env_x/files", None)
+            .create_file(
+                &env_id,
+                json!({ "type": "inline", "path": path, "data": "" }),
+            )
             .await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{value}");
-        assert_eq!(value["error"]["code"], json!("unsupported_contract"));
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {value}");
+        assert_eq!(value["error"]["code"], json!("invalid_request"), "{path}");
+        assert_eq!(value["error"]["details"]["field"], json!("path"), "{path}");
+    }
+    assert!(stub.file_writes.lock().is_empty(), "非法路径不得到达桥");
+    assert!(
+        stub.files.lock().values().all(|entries| entries.is_empty()),
+        "非法路径不会留下文件"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_environment_is_404_before_the_bridge_on_the_file_surface() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+
+    let (status, value) = harness
+        .create_file(
+            "env_missing",
+            json!({ "type": "inline", "path": "/workspace/a.txt", "data": "" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    assert_eq!(value["error"]["code"], json!("unknown_environment"));
+    assert_eq!(value["error"]["details"]["received"], json!("env_missing"));
+
+    let (status, value) = harness.list_files("env_missing", "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    assert_eq!(value["error"]["code"], json!("unknown_environment"));
+    assert!(stub.file_writes.lock().is_empty());
+    assert!(stub.file_lists.lock().is_empty());
+}
+
+#[tokio::test]
+async fn a_lost_bridge_environment_is_404_on_the_file_surface() {
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+    let env_id = harness.create_default_environment().await;
+    stub.lose(&env_id);
+
+    for (status, value) in [
+        harness
+            .create_file(
+                &env_id,
+                json!({ "type": "inline", "path": "/workspace/a.txt", "data": "" }),
+            )
+            .await,
+        harness.list_files(&env_id, "").await,
+    ] {
+        assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+        assert_eq!(value["error"]["code"], json!("unknown_environment"));
+        assert_eq!(value["error"]["details"]["field"], json!("environment_id"));
         assert_eq!(
-            value["error"]["details"]["resource"],
-            json!("environments.files")
+            value["error"]["details"]["reason"],
+            json!("sandbox_not_found")
+        );
+        assert_eq!(value["error"]["details"]["received"], json!(env_id));
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_bridge_is_503_on_the_file_surface() {
+    let harness = Harness::new(Some("http://127.0.0.1:9"));
+    let env_id = format!("env_{}", Uuid::now_v7());
+    harness
+        .store
+        .swarm_put_binding(peri_swarm::store::SwarmBindingRow {
+            logical_env_id: env_id.clone(),
+            logical_id: String::new(),
+            sandbox_id: "sbx_0123456789abcdef0123456789abcdef".to_owned(),
+            workspace_path: "/tmp/sandboxes/sbx_test/workspace".to_owned(),
+            sandbox_root: "/tmp/sandboxes/sbx_test".to_owned(),
+            settings_profile: None,
+            token_file: None,
+            last_run_id: None,
+            last_used_at: "2026-11-28T00:00:00Z".to_owned(),
+        })
+        .await
+        .expect("seed binding");
+
+    for (status, value) in [
+        harness
+            .create_file(
+                &env_id,
+                json!({ "type": "inline", "path": "/workspace/a.txt", "data": "" }),
+            )
+            .await,
+        harness.list_files(&env_id, "").await,
+    ] {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+        assert_eq!(value["error"]["code"], json!("sandbox_bridge_unavailable"));
+        // 传输层分类取决于主机代理（拒连 vs 代理 5xx），只锁定「不可用」事实。
+        assert!(
+            matches!(
+                value["error"]["details"]["reason"].as_str(),
+                Some("unreachable" | "rejected" | "invalid_response")
+            ),
+            "{value}"
         );
     }
+}
+
+#[tokio::test]
+async fn inline_data_above_four_mebibytes_is_413() {
+    use base64::Engine as _;
+    let root = tempfile::tempdir().expect("sandbox root");
+    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&bun_url));
+    let env_id = harness.create_default_environment().await;
+    let oversized = base64::engine::general_purpose::STANDARD.encode(vec![
+        0u8;
+        peri_swarm::domain::MAX_ENVIRONMENT_FILE_BYTES
+            + 1
+    ]);
+
+    let (status, value) = harness
+        .create_file(
+            &env_id,
+            json!({ "type": "inline", "path": "/workspace/big.bin", "data": oversized }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{value}");
+    assert_eq!(value["error"]["code"], json!("request_too_large"));
+    assert_eq!(value["error"]["details"]["field"], json!("data"));
+    assert!(stub.file_writes.lock().is_empty());
 }
