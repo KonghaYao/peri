@@ -1,7 +1,7 @@
-//! limu 第二后端的 Storybook 对照页：只展示首批 flowchart / sequence / block。
+//! limu 后端的 Storybook 对照页：首批三类与小图/大图/长时序。
 //!
-//! 默认 Mermaid story 仍然走 mermaid-text；这里把同一批样图交给
-//! [`render_limu`] 排版，用来目视核对端点、箭头方向、标签归属与组边界。
+//! 主 Mermaid story 显式走 mermaid-text（旧路径对照）；这里把同一批样图交给
+//! [`render_limu`] 排版，用来目视核对端点、箭头方向、标签归属、概览裁剪与组边界。
 //! 排版失败时退回源码并附一行原因，和 Mermaid story 的失败展示一致。
 
 use peri_tui_components::mermaid::limu_backend::render_limu;
@@ -13,6 +13,9 @@ use super::{StoryState, accent_style, muted_style, normal_style};
 const FLOWCHART: &str = include_str!("../../../mermaid/testdata/flowchart.mmd");
 const SEQUENCE: &str = include_str!("../../../mermaid/testdata/sequence.mmd");
 const BLOCK: &str = include_str!("../../../mermaid/testdata/block_nested_anonymous.mmd");
+const DENSE: &str = include_str!("../../../mermaid/testdata/dense.mmd");
+const LONG_WORKFLOW: &str = include_str!("../../../mermaid/testdata/long_workflow.mmd");
+const SEQUENCE_LONG: &str = include_str!("../../../mermaid/testdata/sequence_long.mmd");
 
 fn limu_story(source: &'static str) -> StoryState {
     StoryState::Document {
@@ -37,6 +40,18 @@ fn block_initial() -> StoryState {
     limu_story(BLOCK)
 }
 
+fn dense_initial() -> StoryState {
+    limu_story(DENSE)
+}
+
+fn long_workflow_initial() -> StoryState {
+    limu_story(LONG_WORKFLOW)
+}
+
+fn sequence_long_initial() -> StoryState {
+    limu_story(SEQUENCE_LONG)
+}
+
 pub(super) const VARIANTS: &[super::Variant] = &[
     super::Variant {
         key: "flowchart",
@@ -50,8 +65,23 @@ pub(super) const VARIANTS: &[super::Variant] = &[
     },
     super::Variant {
         key: "block",
-        note: "limu：嵌套 block 分组与跨组边。",
+        note: "limu：嵌套 block 分组与跨组边（共享边框，嵌套归属为已知限制）。",
         initial: block_initial,
+    },
+    super::Variant {
+        key: "dense",
+        note: "limu：144 节点 / 175 边 / 12 组，核对大图标签与分组边界。",
+        initial: dense_initial,
+    },
+    super::Variant {
+        key: "long-workflow",
+        note: "limu：72 节点长链，核对窄列下的全图与裁剪提示。",
+        initial: long_workflow_initial,
+    },
+    super::Variant {
+        key: "sequence-long",
+        note: "limu：长时序图，核对超过 21 行时的裁剪提示保留前 20 行。",
+        initial: sequence_long_initial,
     },
 ];
 
