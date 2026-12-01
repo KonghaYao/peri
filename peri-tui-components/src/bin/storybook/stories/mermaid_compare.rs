@@ -1,10 +1,11 @@
 //! limu 后端的 Storybook 对照页：首批三类与小图/大图/长时序。
 //!
 //! 主 Mermaid story 显式走 mermaid-text（旧路径对照）；这里把同一批样图交给
-//! [`render_limu`] 排版，用来目视核对端点、箭头方向、标签归属、概览裁剪与组边界。
-//! 排版失败时退回源码并附一行原因，和 Mermaid story 的失败展示一致。
+//! 引擎的内联入口 [`engine::render_inline`]：与消息区同一份分派、概览门控与
+//! 21 行裁剪口径，长图会带「已截断」提示。排版失败时退回源码并附一行原因，
+//! 和 Mermaid story 的失败展示一致。
 
-use peri_tui_components::mermaid::limu_backend::render_limu;
+use peri_tui_components::mermaid::engine;
 use ratatui::text::{Line, Span};
 
 use super::document::DocumentContent;
@@ -70,29 +71,39 @@ pub(super) const VARIANTS: &[super::Variant] = &[
     },
     super::Variant {
         key: "dense",
-        note: "limu：144 节点 / 175 边 / 12 组，核对大图标签与分组边界。",
+        note: "limu：144 节点 / 175 边 / 12 组；内联走语义概览（详情全图按 f）。",
         initial: dense_initial,
     },
     super::Variant {
         key: "long-workflow",
-        note: "limu：72 节点长链，核对窄列下的全图与裁剪提示。",
+        note: "limu：72 节点长链；flowchart 内联走概览摘要，不进入裁剪。",
         initial: long_workflow_initial,
     },
     super::Variant {
         key: "sequence-long",
-        note: "limu：长时序图，核对超过 21 行时的裁剪提示保留前 20 行。",
+        note: "limu：长时序图，超过 21 行时保留前 20 行并显示「已截断」。",
         initial: sequence_long_initial,
     },
 ];
 
-/// 文档行：limu 帧保持渲染器原始宽度，超宽由底部横向滚动条查看。
+/// 文档行：与消息区同一内联口径（概览门控 + 非 flowchart 的 21 行裁剪）。
 pub(super) fn lines(source: &str, width: usize) -> Vec<Line<'static>> {
-    let width = u16::try_from(width).unwrap_or(u16::MAX);
-    match render_limu(source, width) {
-        Ok(frame) => frame
-            .lines()
-            .map(|row| Line::styled(row.to_owned(), normal_style()))
-            .collect(),
+    let mode = engine::detect_mode(source, true);
+    match engine::render_inline(source, mode, width) {
+        Ok(output) => {
+            let mut rows: Vec<Line<'static>> = output
+                .lines()
+                .iter()
+                .map(|row| Line::styled(row.clone(), normal_style()))
+                .collect();
+            if let Some(total) = output.clipped() {
+                rows.push(Line::from(Span::styled(
+                    format!("已截断：共 {total} 行"),
+                    accent_style(),
+                )));
+            }
+            rows
+        }
         Err(error) => {
             let mut rows: Vec<Line<'static>> = source
                 .lines()

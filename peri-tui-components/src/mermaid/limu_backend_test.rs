@@ -7,6 +7,9 @@ use super::{
 const FLOWCHART: &str = include_str!("testdata/flowchart.mmd");
 const SEQUENCE: &str = include_str!("testdata/sequence.mmd");
 const BLOCK: &str = include_str!("testdata/block_nested_anonymous.mmd");
+const DENSE: &str = include_str!("testdata/dense.mmd");
+const LONG_WORKFLOW: &str = include_str!("testdata/long_workflow.mmd");
+const SEQUENCE_LONG: &str = include_str!("testdata/sequence_long.mmd");
 const PIE: &str = include_str!("testdata/pie.mmd");
 
 const SAMPLES: [(&str, &str); 3] = [
@@ -257,16 +260,48 @@ fn default_budget_matches_the_documented_limits() {
     assert_eq!(budget.max_edges, 2_000);
     assert_eq!(budget.max_scene_items, 20_000);
     assert_eq!(budget.max_draw_cells, 1_000_000);
+    // 预算路径是收紧了边数（5000 → 2000），文本上限沿用 limu 默认。
+    let parse_defaults = limu::ParseOptions::default();
+    assert_eq!(parse_defaults.limit, Some(budget.max_source_utf16));
+    assert_eq!(parse_defaults.max_edges, Some(5_000));
 }
 
+/// 独立参照渲染：limu `ParseOptions::default()`（limit 50k / max_edges 5000）
+/// 加同一组 layout/draw 选项，不复用预算路径的函数。
+fn reference_render(source: &str, width: u16) -> String {
+    let cells = limu_ascii::Cells::default();
+    let options = limu::layout::Options {
+        measurer: &cells,
+        font_size: cells.font_size(),
+        snap: Some(cells.grid()),
+        max_width: if width == 0 {
+            f64::INFINITY
+        } else {
+            f64::from(width) * cells.width
+        },
+        keep_direction: true,
+        ..limu::layout::Options::default()
+    };
+    let diagram = limu::parse(source, &limu::ParseOptions::default()).expect("default parse");
+    let scene = diagram.layout(&options).expect("default layout");
+    limu_ascii::render(&scene, &limu_ascii::Options::default()).expect("default draw")
+}
+
+/// 预算路径只收紧 ParseOptions；对预算内样图，输出必须与默认解析路径逐字节一致。
 #[test]
-fn default_budget_render_is_byte_identical_to_the_unbudgeted_entry() {
-    for (name, source) in SAMPLES {
+fn budget_path_matches_the_default_parse_oracle_byte_for_byte() {
+    for (name, source) in SAMPLES.iter().copied().chain([
+        ("dense", DENSE),
+        ("long_workflow", LONG_WORKFLOW),
+        ("sequence_long", SEQUENCE_LONG),
+    ]) {
         for width in [32u16, 80] {
-            let plain = render_limu(source, width).expect("plain render");
-            let budgeted =
-                render_limu_with(source, width, LimuBudget::default()).expect("budgeted");
-            assert_eq!(plain, budgeted, "{name} @ {width} 的预算路径不得改变输出");
+            let budgeted = render_limu(source, width).expect("budgeted render");
+            let reference = reference_render(source, width);
+            assert_eq!(
+                budgeted, reference,
+                "{name} @ {width} 的预算路径不得改变默认解析/布局/绘制输出"
+            );
         }
     }
 }

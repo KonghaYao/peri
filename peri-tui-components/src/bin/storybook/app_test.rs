@@ -989,11 +989,21 @@ fn mermaid_compare_story_renders_limu_frames() {
         // dense 的 179 列宽图有较宽左边距，窄屏左端是空白；用宽屏核对帧内容。
         let width = if variant.key == "dense" { 240 } else { 100 };
         let screen = dump_screen(&mut app, width, 40);
-        assert!(
-            screen.contains('╭'),
-            "{} 没有画出 limu 帧:\n{screen}",
-            variant.key
-        );
+        // 与消息区同一内联口径：flowchart 大图走语义概览，非 flowchart 长图
+        // 保留前 20 行并给出「已截断」提示。
+        let expected: &[&str] = match variant.key {
+            "dense" => &["12 组", "144 节点", "175 边"],
+            "long-workflow" => &["72 节点", "71 边"],
+            "sequence-long" => &["已截断", "╭"],
+            _ => &["╭"],
+        };
+        for needle in expected {
+            assert!(
+                screen.contains(needle),
+                "{} 缺少 {needle:?}（内联引擎输出未生效）:\n{screen}",
+                variant.key
+            );
+        }
         assert!(
             !screen.contains(header),
             "{} 退回了源码（{header}）:\n{screen}",
