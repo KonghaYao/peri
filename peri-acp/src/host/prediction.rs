@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use peri_acp_types::event_data::PredictionAction;
 
-use super::{notify, prediction_projection, task_scope, AcpServerConfig, SharedSessions};
+use super::{prediction_projection, task_scope, AcpServerConfig, SharedSessions};
 
 pub(super) fn spawn_prediction(
     transport: &Arc<dyn crate::transport::AcpTransport>,
@@ -20,7 +20,6 @@ pub(super) fn spawn_prediction(
     let call_context =
         execution.map(|execution| prediction_call_context(prompt_session_id, execution));
     let pred_sessions = sessions.clone();
-    let pred_resources = cfg.session_resources.clone();
     let pred_caps_registry = cfg.session_manager.caps_registry();
     // 宿主 scope 的关停信号：关停方（如 `session/close` 经
     // `SessionEnvironment::shutdown`）会持 sessions 锁等待本会话任务收摊，本任务
@@ -35,7 +34,7 @@ pub(super) fn spawn_prediction(
             tracing::debug!("Prediction task started");
             // 从有效 payload 直接投影：不克隆 Host 的整段消息投影，也不把
             // HandedOff/ReloadRequired 的空集合误当作空会话。
-            let (recent, cwd, current_title) = {
+            let (recent, cwd) = {
                 let Some(sessions) = lock_or_shutdown(&pred_sessions, &pred_shutdown).await else {
                     tracing::debug!("Prediction: host scope shutting down, dropping prediction");
                     return;
@@ -54,7 +53,6 @@ pub(super) fn spawn_prediction(
                 (
                     prediction_projection::project_prediction_payloads(&state.history_payloads),
                     state.cwd.clone(),
-                    state.title.clone(),
                 )
             };
 
@@ -78,13 +76,7 @@ pub(super) fn spawn_prediction(
                 bridge = bridge.with_call_context(context);
             }
             let llm: Box<dyn peri_agent::agent::react::ReactLLM + Send + Sync> = Box::new(bridge);
-            let result = crate::session::executor::execute_prediction(
-                llm,
-                recent,
-                &cwd,
-                current_title.as_deref(),
-            )
-            .await;
+            let result = crate::session::executor::execute_prediction(llm, recent, &cwd).await;
 
             match result {
                 Ok(actions) => {
@@ -92,8 +84,6 @@ pub(super) fn spawn_prediction(
                         tracing::debug!("Prediction: empty actions");
                         return;
                     }
-                    // 元数据动作写入 session 状态；标题变更待持久化并推送
-                    let mut applied_title: Option<String> = None;
                     {
                         let Some(mut sessions) =
                             lock_or_shutdown(&pred_sessions, &pred_shutdown).await
@@ -105,49 +95,13 @@ pub(super) fn spawn_prediction(
                         };
                         if let Some(state) = sessions.get_mut(&pred_session_id) {
                             for action in &actions {
-                                match action {
-                                    PredictionAction::SetTitle { title } => {
-                                        let title = title.trim();
-                                        if !title.is_empty() {
-                                            state.title = Some(title.to_string());
-                                            applied_title = Some(title.to_string());
-                                        }
-                                    }
-                                    PredictionAction::AddTag { tag }
-                                        if !state.tags.contains(tag) =>
-                                    {
+                                if let PredictionAction::AddTag { tag } = action {
+                                    if !state.tags.contains(tag) {
                                         state.tags.push(tag.clone());
                                     }
-                                    _ => {}
                                 }
                             }
                         }
-                    }
-                    // 标题变更：经门面定向持久化 metadata（不整份覆盖），并推送
-                    // session/update 供标题栏与外部客户端刷新（与 session/rename 同行为）
-                    if let Some(title) = applied_title {
-                        if let Err(e) = pred_resources
-                            .update_session_meta(
-                                &pred_session_id,
-                                &peri_acp_types::session_resources::SessionMetaPatch {
-                                    title: Some(Some(title.clone())),
-                                    ..Default::default()
-                                },
-                            )
-                            .await
-                        {
-                            tracing::warn!(
-                                session_id = %pred_session_id,
-                                error = %e,
-                                "Prediction: failed to persist title"
-                            );
-                        }
-                        notify::send_session_info_update_with_title(
-                            pred_transport.as_ref(),
-                            &pred_session_id,
-                            Some(&title),
-                        )
-                        .await;
                     }
                     let caps = pred_caps_registry
                         .get(&pred_session_id)

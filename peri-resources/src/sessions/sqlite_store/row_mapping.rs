@@ -1,6 +1,5 @@
 //! Thread 列投影、强类型元数据解码和消息展示字段。
 
-pub(crate) use crate::sessions::canonical::extract_title;
 pub(in crate::sessions) use crate::sessions::canonical::role_of;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};

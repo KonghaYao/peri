@@ -451,7 +451,7 @@ pub(crate) async fn send_session_info_update(
 }
 
 /// Push a `SessionInfoUpdate` notification with an optional title override.
-/// Called from the `session/rename` handler and the prediction SetTitle flow.
+/// Called from the `session/rename` handler and the first automatic title commit.
 pub(crate) async fn send_session_info_update_with_title(
     transport: &dyn crate::transport::AcpTransport,
     session_id: &str,

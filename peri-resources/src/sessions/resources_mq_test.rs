@@ -103,7 +103,7 @@ async fn facade_exposes_the_thread_mq_surface() {
         .is_empty());
 
     // 移交后的历史事实成立：计数已维护；已有标题不被派生标题覆盖（派生只在标题为空时生效，
-    // 逐条规则见 `sqlite_store::session_mq_tests::receive_maintains_count_and_derived_title`）。
+    // 逐条规则见 `sqlite_store::session_mq_tests::receive_maintains_count_without_naming_thread`）。
     let meta = fixture.facade.load_session_meta(&thread).await.unwrap();
     assert_eq!(meta.message_count, 1);
     assert_eq!(meta.title.as_deref(), Some("session mq-facade"));

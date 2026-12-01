@@ -159,7 +159,12 @@ pub(crate) async fn handle_request_for_connection(
         "plugin/search" => plugin::handle_search(params, cfg, transport).await,
         "plugin/list" => plugin::handle_session_snapshot(cfg),
         "plugin/update" => plugin::handle_update(params, cfg, sessions, transport).await,
-        "session/rename" => session_lifecycle::handle_rename(params, cfg, transport).await,
+        "session/rename" => {
+            let slot = session_id
+                .and_then(|id| sessions.get_mut(id))
+                .map(|s| Arc::clone(&s.title.get_or_insert_with(Default::default).slot));
+            crate::host::session_title::rename(params, cfg, transport, slot.as_ref()).await
+        }
         "session/rewind-candidates" => {
             rewind::handle_rewind_candidates(params, cfg, sessions).await
         }

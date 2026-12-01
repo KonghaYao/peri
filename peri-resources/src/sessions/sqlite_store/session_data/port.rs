@@ -840,6 +840,10 @@ impl SessionDataPort for SqliteSessionData {
         self.update_stored_meta(id, patch).await
     }
 
+    async fn set_title_if_absent(&self, id: &ThreadId, title: &str) -> SessionResourceResult<bool> {
+        self.name_unnamed_session(id, title).await
+    }
+
     async fn set_work_state(&self, id: &ThreadId, state: WorkState) -> SessionResourceResult<()> {
         // 单列写入与迁移桥共用同一份 SQL：不碰 `updated_at`，不改运行态。
         session_rows::write_work_state(&self.database.pool, id, state)

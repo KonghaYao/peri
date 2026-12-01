@@ -575,16 +575,6 @@ impl SqliteSessionData {
         if updated.rows_affected() != 1 {
             return Err(super::not_found());
         }
-        if let Some(title) =
-            super::extract_title(payloads.iter().filter_map(PersistedPayload::as_message))
-        {
-            sqlx::query("UPDATE threads SET title = ?1 WHERE id = ?2 AND title IS NULL")
-                .bind(&title)
-                .bind(id.as_str())
-                .execute(&mut *tx)
-                .await
-                .map_err(|error| super::map_sqlx(&error))?;
-        }
         tx.commit()
             .await
             .map_err(|_| super::commit_failure(Some(id.clone())))?;

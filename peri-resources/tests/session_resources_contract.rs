@@ -67,7 +67,7 @@ fn session(id: &str, workspace: &ResolvedWorkspace) -> NewSession {
         thread_id: id.to_owned(),
         created_at: "2026-09-26T00:00:00Z".to_owned(),
         meta: NewSessionMeta {
-            // 标题留空：首条用户消息应成为自动标题，这条规则也是契约的一部分。
+            // 标题留空：首条消息由历史单独保存。
             title: None,
             cwd: workspace.cwd.to_string_lossy().into_owned(),
             parent_thread_id: None,
@@ -127,7 +127,29 @@ async fn test_contract_create_append_rewind_and_reopen() {
     // 追加后 metadata 与历史一起更新，不需要调用方补做计数。
     let snapshot = facade.load_session_snapshot(&id).await.unwrap();
     assert_eq!(snapshot.meta.message_count, 2);
-    assert_eq!(snapshot.meta.title.as_deref(), Some("first"));
+    assert!(snapshot.meta.title.is_none());
+    assert!(facade.set_title_if_absent(&id, "Generated").await.unwrap());
+    assert!(!facade.set_title_if_absent(&id, "Late").await.unwrap());
+    facade
+        .update_session_meta(
+            &id,
+            &peri_acp_types::session_resources::SessionMetaPatch {
+                title: Some(Some("Manual".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!facade.set_title_if_absent(&id, "Late").await.unwrap());
+    assert_eq!(
+        facade
+            .load_session_meta(&id)
+            .await
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Manual")
+    );
     assert_eq!(snapshot.binding, BindingState::Bound(binding(&workspace)));
     assert!(matches!(snapshot.frozen, FrozenState::Present(_)));
 

@@ -224,14 +224,6 @@ impl ThreadStore for FilesystemThreadStore {
         let mut meta = self.load_meta(id).await?;
         meta.message_count = existing.len() + payloads.len();
         meta.updated_at = chrono::DateTime::<Utc>::from(peri_time::now_wall());
-        if meta.title.is_none() {
-            let messages = payloads
-                .iter()
-                .filter_map(|payload| payload.as_message())
-                .cloned()
-                .collect::<Vec<_>>();
-            meta.title = extract_title(&messages);
-        }
         self.update_meta(id, meta).await
     }
 
@@ -514,36 +506,6 @@ impl ThreadStore for FilesystemThreadStore {
         meta.updated_at = chrono::DateTime::<Utc>::from(peri_time::now_wall());
         self.update_meta(thread_id, meta).await
     }
-}
-
-/// 从消息列表中提取标题（取第一条 Human 消息的前 50 字符）
-fn extract_title(msgs: &[BaseMessage]) -> Option<String> {
-    use peri_acp_types::messages::{ContentBlock, MessageContent};
-
-    for msg in msgs {
-        if let BaseMessage::Human { content, .. } = msg {
-            let text = match content {
-                MessageContent::Text(t) => t.clone(),
-                MessageContent::Blocks(blocks) => blocks
-                    .iter()
-                    .filter_map(|b| {
-                        if let ContentBlock::Text { text } = b {
-                            Some(text.as_str())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                MessageContent::Raw(_) => continue,
-            };
-            let title: String = text.chars().take(50).collect();
-            if !title.is_empty() {
-                return Some(title);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]

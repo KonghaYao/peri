@@ -294,8 +294,8 @@ async fn test_snapshot_read_returns_canonical_history_and_metadata() {
     );
     assert!(snapshot.flags[&first].truncated);
     assert_eq!(snapshot.meta.message_count, 3);
-    // 自动标题：首条 human 消息。
-    assert_eq!(snapshot.meta.title.as_deref(), Some("message 0"));
+    // History appends do not own session names.
+    assert!(snapshot.meta.title.is_none());
 
     let meta = data.load_meta(&"s-read".to_owned()).await.unwrap();
     assert_eq!(meta.message_count, 3);

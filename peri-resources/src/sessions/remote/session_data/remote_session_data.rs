@@ -527,6 +527,19 @@ impl SessionDataPort for RemoteSessionData {
         self.write_meta(id, patch).await
     }
 
+    async fn set_title_if_absent(&self, id: &ThreadId, title: &str) -> SessionResourceResult<bool> {
+        use crate::sessions::remote::sql::{StatementSpec, Value};
+        let inputs = vec![id.to_string(), title.to_owned()];
+        let statement = StatementSpec::new(
+            crate::sessions::canonical::SET_TITLE_IF_ABSENT_SQL,
+            vec![Value::Text(title.to_owned()), Value::Text(id.to_string())],
+        );
+        let counts = self
+            .commit_effects("set_title_if_absent", &inputs, vec![statement], id)
+            .await?;
+        Ok(counts.first() == Some(&1))
+    }
+
     async fn set_work_state(&self, id: &ThreadId, state: WorkState) -> SessionResourceResult<()> {
         self.write_work_state(id, state).await
     }

@@ -848,9 +848,9 @@ async fn receive_suppress_removes_only_the_pending_row() {
     assert_eq!(mq_count(&fixture, &thread).await, 0);
 }
 
-/// 移交同时维护计数与首条用户消息标题。
+/// 移交只维护计数。
 #[tokio::test]
-async fn receive_maintains_count_and_derived_title() {
+async fn receive_maintains_count_without_naming_thread() {
     let fixture = Fixture::new().await;
     let thread = fixture.thread("mq").await;
     let entry = fixture
@@ -872,7 +872,7 @@ async fn receive_maintains_count_and_derived_title() {
             .fetch_one(&fixture.store.database.pool)
             .await
             .unwrap();
-    assert_eq!(title.as_deref(), Some("derived title"));
+    assert!(title.is_none());
     assert_eq!(count, 1);
 }
 

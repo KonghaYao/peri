@@ -433,24 +433,16 @@ impl SqliteSessionData {
             .map_err(|error| super::map_sqlx(&error))?;
         self.require_session(&mut tx, thread_id).await?;
         let mut items = Vec::with_capacity(selection.items.len());
-        let mut inserted = Vec::new();
+        let mut inserted = false;
         for item in &selection.items {
             items.push(
                 self.receive_item(&mut tx, thread_id, item, &mut inserted)
                     .await?,
             );
         }
-        if !inserted.is_empty() {
+        if inserted {
             // 计数与更新时间是历史的派生事实：与本次写入同一事务，热态与冷恢复不会分叉。
             refresh_history_derivations(&mut tx, thread_id).await?;
-            if let Some(title) = crate::sessions::mq_rows::title_of(&inserted) {
-                sqlx::query("UPDATE threads SET title = ?1 WHERE id = ?2 AND title IS NULL")
-                    .bind(&title)
-                    .bind(thread_id.as_str())
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|error| super::map_sqlx(&error))?;
-            }
         }
         tx.commit()
             .await
@@ -463,7 +455,7 @@ impl SqliteSessionData {
         connection: &mut SqliteConnection,
         thread_id: &ThreadId,
         item: &MqReceiveItem,
-        inserted: &mut Vec<MqEntry>,
+        inserted: &mut bool,
     ) -> SessionResourceResult<MqReceiveItemOutcome> {
         let message_id = item.entry.id.as_uuid().to_string();
         let Some(row) = mq_row_by_id(&mut *connection, &message_id).await? else {
@@ -517,7 +509,7 @@ impl SqliteSessionData {
                             .await
                             .map_err(|error| super::map_sqlx(&error))?;
                         if written.rows_affected() == 1 {
-                            inserted.push(entry.clone());
+                            *inserted = true;
                             MqReceiveStatus::Committed
                         } else {
                             MqReceiveStatus::Conflict

@@ -375,6 +375,7 @@ pub(super) async fn handle_rewind(
         // 结构版本与热态重建在同一个成功分支里推进：范围已变，已发出的分页游标作废。
         // 这里**只能递增一次**（本函数是 RPC rewind 的唯一成功出口）。
         state.structure_version = state.structure_version.saturating_add(1);
+        state.title = None;
         publish_rewind_view(state, effective);
         super::super::history_window::finish_rewind(state, true);
         // wire 里的 `history` 与热态投影共用同一份重建结果：执行体看到的是含归档正文的

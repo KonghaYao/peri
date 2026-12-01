@@ -4,7 +4,7 @@
 // Peri always requests `POST /v1/chat/completions` with `"stream": true`; this
 // stub answers with deterministic SSE text so the Swarm gateway's item log can
 // be checked end to end without a real model. It recognises Peri's background
-// prediction/title helper (the request carries `<prediction_directive>`) and
+// prediction and session-title helpers (identified by their system directives) and
 // keeps those calls out of the turn counter.
 //
 // S9a2 adds one deterministic tool turn per user turn: when the request
@@ -136,7 +136,8 @@ function messagesOf(body) {
 
 function isBackgroundHelper(body) {
   return messagesOf(body).some((message) =>
-    messageText(message?.content).includes('<prediction_directive>'),
+    messageText(message?.content).includes('<prediction_directive>') ||
+    messageText(message?.content).startsWith('<session_title_directive>'),
   );
 }
 

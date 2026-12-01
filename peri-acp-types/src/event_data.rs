@@ -65,12 +65,13 @@ pub struct Prediction {
 pub enum PredictionAction {
     /// 输入区灰色占位文本（= 原 Prediction.text 语义）
     Placeholder { text: String },
-    /// 改会话标题（仅模型判断话题显著转变时输出）
-    SetTitle { title: String },
     /// 给会话加标签（持久化到 session 元数据，不展示）
     AddTag { tag: String },
     /// 会话摘要（展示在 loading spinner 名言位）
     Summary { text: String },
+    /// Ignore retired or unknown actions from older peers.
+    #[serde(other)]
+    Ignored,
 }
 
 /// `"file-suggestions"` — @-mention file completion candidates.

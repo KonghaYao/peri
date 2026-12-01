@@ -91,6 +91,10 @@ pub struct SessionResourceError {
 }
 
 impl SessionResourceError {
+    pub(super) fn unsupported() -> Self {
+        Self::new(SessionResourceErrorKind::Unsupported)
+    }
+
     pub fn new(kind: SessionResourceErrorKind) -> Self {
         let effect = match &kind {
             SessionResourceErrorKind::PersistenceUncertain { .. } => MutationOutcome::Unknown,

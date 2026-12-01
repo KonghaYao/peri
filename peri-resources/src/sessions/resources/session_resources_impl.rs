@@ -768,6 +768,12 @@ impl SessionResources for SessionResourcesImpl {
             .await
     }
 
+    async fn set_title_if_absent(&self, id: &ThreadId, title: &str) -> SessionResourceResult<bool> {
+        self.gate
+            .with_mutation(id, || self.gate.data().set_title_if_absent(id, title))
+            .await
+    }
+
     async fn set_work_state(&self, id: &ThreadId, state: WorkState) -> SessionResourceResult<()> {
         self.gate
             .with_mutation(id, || self.gate.data().set_work_state(id, state))

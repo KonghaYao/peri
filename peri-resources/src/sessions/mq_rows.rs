@@ -75,9 +75,6 @@ pub(in crate::sessions) const REFRESH_THREAD_COUNT_SQL: &str = "UPDATE threads S
     WHERE id = $1
       AND message_count <> (SELECT COUNT(*) FROM messages WHERE thread_id = $1)";
 
-/// 首条用户消息派生标题：仅在标题为空时写入；`$2` 为 `NULL` 时是空操作。
-pub(in crate::sessions) const DERIVE_THREAD_TITLE_SQL: &str = "UPDATE threads SET title = $2 WHERE id = $1 AND title IS NULL AND CAST($2 AS TEXT) IS NOT NULL";
-
 const ENQUEUED_AT_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.6fZ";
 
 /// 存储端生成入队时间：固定六位小数 + `Z`，重试不改写。
@@ -274,14 +271,4 @@ pub(in crate::sessions) fn item_outcome(
 /// 水位比较：`(enqueued_at, id)` 字典序。
 pub(in crate::sessions) fn is_same_watermark(entry: &MqEntry, watermark: &MqWatermark) -> bool {
     entry.enqueued_at == watermark.enqueued_at && entry.id == watermark.id
-}
-
-/// 首条 Human 消息的标题（与历史追加同一份派生规则）。
-pub(in crate::sessions) fn title_of(entries: &[MqEntry]) -> Option<String> {
-    let messages = entries
-        .iter()
-        .filter_map(|entry| entry.payload.as_message())
-        .cloned()
-        .collect::<Vec<_>>();
-    super::canonical::extract_title(&messages)
 }

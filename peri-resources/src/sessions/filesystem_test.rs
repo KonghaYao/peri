@@ -162,7 +162,7 @@ async fn test_concurrent_append_preserves_terminal_status() {
 }
 
 #[tokio::test]
-async fn test_title_extracted_from_first_human() {
+async fn appending_history_leaves_title_unnamed() {
     let dir = tempfile::tempdir().unwrap();
     let store = FilesystemThreadStore::new(dir.path());
     let meta = make_meta("/test");
@@ -172,10 +172,7 @@ async fn test_title_extracted_from_first_human() {
     store.append_messages(&id, &msgs).await.unwrap();
 
     let loaded = store.load_meta(&id).await.unwrap();
-    assert_eq!(
-        loaded.title.as_deref(),
-        Some("This is my question about Rust")
-    );
+    assert!(loaded.title.is_none());
 }
 
 #[tokio::test]
@@ -285,26 +282,6 @@ async fn test_load_messages_nonexistent_thread() {
         .await
         .unwrap();
     assert!(msgs.is_empty());
-}
-
-#[test]
-fn test_extract_title_from_text() {
-    let msgs = vec![BaseMessage::human("Hello world")];
-    assert_eq!(super::extract_title(&msgs), Some("Hello world".to_string()));
-}
-
-#[test]
-fn test_extract_title_truncates_50_chars() {
-    let long: String = "a".repeat(100);
-    let msgs = vec![BaseMessage::human(long.as_str())];
-    let title = super::extract_title(&msgs).unwrap();
-    assert_eq!(title.chars().count(), 50);
-}
-
-#[test]
-fn test_extract_title_empty_messages() {
-    let msgs: Vec<BaseMessage> = vec![];
-    assert!(super::extract_title(&msgs).is_none());
 }
 
 #[tokio::test]

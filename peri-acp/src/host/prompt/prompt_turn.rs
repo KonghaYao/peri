@@ -416,6 +416,7 @@ pub(super) async fn run_prompt_attempt(
         interaction_router,
         event_health,
         live_delivery,
+        title_slot,
     ) = {
         let mut states = sessions.lock().await;
         let state = states
@@ -472,6 +473,7 @@ pub(super) async fn run_prompt_attempt(
             Arc::clone(&state.event_health),
             // History V2 实时投递注册表：仅 V2 load 装配过的会话有值。
             state.live_delivery.clone(),
+            Arc::clone(&state.title.get_or_insert_with(Default::default).slot),
         )
     };
     #[cfg(test)]
@@ -495,6 +497,12 @@ pub(super) async fn run_prompt_attempt(
             None,
         ),
     };
+    let naming = super::super::session_title::SessionTitle::new(
+        title_slot,
+        &session_id,
+        deployment,
+        transport,
+    );
     let event_sink = Arc::new(
         match live_delivery {
             Some(live) => {
@@ -503,6 +511,7 @@ pub(super) async fn run_prompt_attempt(
             }
             None => TransportEventSink::new(Arc::clone(transport), session_manager.caps_registry()),
         }
+        .with_session_title(naming.clone())
         .with_compact_commit_observer(Arc::new(
             super::super::history_window::StoreCompactCommitObserver::new(
                 Arc::clone(sessions),
@@ -675,6 +684,11 @@ pub(super) async fn run_prompt_attempt(
     let forwarder_launcher =
         telemetry::build_forwarder_launcher(&ctx.provider_name, langfuse_hooks.as_ref());
 
+    // The legacy prompt carries the accepted user text directly. Queued inputs
+    // reach the same naming slot only when their delivery event is committed.
+    if !continuation && !managed_input && !ctx.cancel.is_cancelled() {
+        naming.observe(&content);
+    }
     let turn = executor::TurnInput {
         event_sink,
         content,

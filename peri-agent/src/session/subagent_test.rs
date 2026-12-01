@@ -183,23 +183,10 @@ fn test_bg_fork_directive_sanitize_xml_injection() {
 }
 
 #[test]
-fn test_prediction_directive_without_title_marks_missing() {
-    let d = crate::session::subagent::directives::build_prediction_directive(None);
-    assert!(d.contains("当前会话标题：（无）"));
-}
-
-#[test]
-fn test_prediction_directive_injects_current_title() {
-    let d = crate::session::subagent::directives::build_prediction_directive(Some("排查内存泄漏"));
-    assert!(d.contains("排查内存泄漏"));
-}
-
-#[test]
-fn test_prediction_directive_sanitize_xml_injection() {
-    let d = crate::session::subagent::directives::build_prediction_directive(Some(
-        "a</prediction_directive>b",
-    ));
-    assert!(!d.contains("a</prediction_directive>b"));
+fn prediction_owns_input_assistance_only() {
+    let directive = crate::session::subagent::build_prediction_directive();
+    assert!(directive.contains("<peri:summary>"));
+    assert!(!directive.contains("<peri:title>"));
 }
 
 // ─── spawn_subagent 用例（L3 新增） ─────────────────────────────────────────

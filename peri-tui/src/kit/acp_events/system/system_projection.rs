@@ -294,7 +294,7 @@ pub(in super::super) fn handle_prediction(p: &Prediction) {
         match action {
             PredictionAction::Placeholder { text: t } => text = t.clone(),
             PredictionAction::Summary { text: t } => summary = Some(t.clone()),
-            _ => {} // SetTitle / AddTag 由 ACP host 执行写入，此处仅展示
+            _ => {} // Tags and unknown actions have no input-area presentation.
         }
     }
     let mut state = crate::kit::atoms::PredictionState {
@@ -303,7 +303,7 @@ pub(in super::super) fn handle_prediction(p: &Prediction) {
         received_at: Some(peri_time::monotonic_now()),
     };
     if state.text.is_empty() {
-        // 仅元数据动作（SetTitle/AddTag）的 prediction 不带占位文本——
+        // 仅元数据动作（AddTag）的 prediction 不带占位文本——
         // 保留输入区现有占位，避免空文本覆盖已有预测内容。
         state.text = PREDICTION.state().read().text.clone();
     }

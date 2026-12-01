@@ -7,7 +7,7 @@ use super::{
     ReadOnlyThreadStoreError,
 };
 
-pub(super) use super::row_mapping::{extract_title, meta_from_row, role_of, ThreadRow};
+pub(super) use super::row_mapping::{meta_from_row, role_of, ThreadRow};
 pub(super) use anyhow::{Context, Result};
 pub(super) use async_trait::async_trait;
 pub(super) use chrono::{DateTime, Utc};
@@ -243,18 +243,6 @@ impl ThreadStore for SqliteThreadStore {
             .bind(id.as_str())
             .execute(&mut *tx)
             .await?;
-            let messages = payloads
-                .iter()
-                .filter_map(PersistedPayload::as_message)
-                .cloned()
-                .collect::<Vec<_>>();
-            if let Some(title) = extract_title(&messages) {
-                sqlx::query("UPDATE threads SET title = ?1 WHERE id = ?2 AND title IS NULL")
-                    .bind(&title)
-                    .bind(id.as_str())
-                    .execute(&mut *tx)
-                    .await?;
-            }
             tx.commit().await?;
             Ok(())
         }

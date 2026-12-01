@@ -225,6 +225,9 @@ impl ActivationHarness {
     }
 }
 
+#[path = "session_title_ingress_test.rs"]
+mod session_title_ingress_tests;
+
 #[path = "execution_test.rs"]
 mod execution_tests;
 

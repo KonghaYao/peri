@@ -165,8 +165,7 @@ async fn remote_initial_history_anchor_validates_only_the_needed_own_rows() {
         .execute(&pool)
         .await
         .unwrap();
-    // The first user message supplies the PostgreSQL TEXT title. Inject the escaped
-    // legacy body into its TEXT column after the ordinary append has set that title.
+    // Inject the escaped legacy body into the existing message row.
     let legacy = BaseMessage::human("legacy 界\0".repeat(4000)).with_message_id(visible.id());
     sqlx::query("UPDATE messages SET role = 'system', content = $1 WHERE message_id = $2")
         .bind(serde_json::to_string(&legacy).unwrap())
