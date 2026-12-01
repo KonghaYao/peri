@@ -95,6 +95,8 @@ impl LayoutKey {
 struct GeometryEntry {
     lines: Arc<Vec<String>>,
     bytes: usize,
+    /// 内联裁剪前的总行数；`None` 表示条目本身完整。
+    clipped: Option<usize>,
     accessed: u64,
 }
 
@@ -109,24 +111,32 @@ pub(crate) struct GeometryCache {
 impl GeometryCache {
     #[must_use]
     pub(crate) fn get(&mut self, key: &LayoutKey) -> Option<Arc<Vec<String>>> {
-        self.get_with_bytes(key).map(|(lines, _)| lines)
+        self.get_with_bytes(key).map(|entry| entry.0)
     }
 
+    /// 命中返回共享行、计价字节与裁剪前总行数：终稿几何可能只保存裁剪后的
+    /// 前 20 行，命中时若丢掉 `clipped`，消息区会静默少显示「已截断」提示。
     #[must_use]
-    pub(crate) fn get_with_bytes(&mut self, key: &LayoutKey) -> Option<(Arc<Vec<String>>, usize)> {
+    pub(crate) fn get_with_bytes(
+        &mut self,
+        key: &LayoutKey,
+    ) -> Option<(Arc<Vec<String>>, usize, Option<usize>)> {
         self.clock = self.clock.wrapping_add(1);
         let entry = self.entries.get_mut(key)?;
         entry.accessed = self.clock;
-        Some((Arc::clone(&entry.lines), entry.bytes))
+        Some((Arc::clone(&entry.lines), entry.bytes, entry.clipped))
     }
 
     /// 插入一份几何；返回是否为新的排版结果（缓存命中返回 `false`），以及为守住
     /// 预算而淘汰的键。调用方须释放仍引用这些键的实例帧，否则帧会继续持有行分配。
+    ///
+    /// `clipped` 是内联裁剪前的总行数；`None` 表示 `lines` 已完整。
     #[must_use]
     pub(crate) fn insert(
         &mut self,
         key: LayoutKey,
         lines: Arc<Vec<String>>,
+        clipped: Option<usize>,
     ) -> (bool, Vec<LayoutKey>) {
         if self.entries.contains_key(&key) {
             return (false, Vec::new());
@@ -139,6 +149,7 @@ impl GeometryCache {
             GeometryEntry {
                 lines,
                 bytes,
+                clipped,
                 accessed: self.clock,
             },
         );
@@ -277,8 +288,8 @@ mod tests {
             80,
         );
         let lines = Arc::new(vec!["┌───┐".to_string(), "└───┘".to_string()]);
-        assert!(cache.insert(key.clone(), Arc::clone(&lines)).0);
-        assert!(!cache.insert(key.clone(), Arc::clone(&lines)).0);
+        assert!(cache.insert(key.clone(), Arc::clone(&lines), None).0);
+        assert!(!cache.insert(key.clone(), Arc::clone(&lines), None).0);
         assert_eq!(cache.retained_bytes(), geometry_bytes(&lines));
         assert!(cache.get(&key).is_some());
         let removed = cache.evict_to(0);
@@ -298,7 +309,7 @@ mod tests {
                 80,
             );
             let lines = Arc::new(vec!["x".repeat(512 * 1024); 3]);
-            let (inserted, removed) = cache.insert(key.clone(), lines);
+            let (inserted, removed) = cache.insert(key.clone(), lines, None);
             assert!(inserted);
             keys.push(key);
             if !removed.is_empty() {

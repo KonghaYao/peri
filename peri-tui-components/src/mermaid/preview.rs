@@ -175,16 +175,19 @@ impl PreviewEngine {
         width: usize,
     ) -> Option<FrameState> {
         let key = LayoutKey::new(kind, engine, Arc::clone(source), width);
-        let (lines, bytes) = self.geometry.get_with_bytes(&key)?;
-        Some(FrameState::new(
-            lines,
-            width,
-            engine,
-            engine,
-            true,
-            Arc::clone(source),
-            bytes,
-        ))
+        let (lines, bytes, clipped) = self.geometry.get_with_bytes(&key)?;
+        Some(
+            FrameState::new(
+                lines,
+                width,
+                engine,
+                engine,
+                true,
+                Arc::clone(source),
+                bytes,
+            )
+            .with_clipped(clipped),
+        )
     }
 
     /// 淘汰几何到给定预算，并释放仍引用被淘汰条目的实例帧。
@@ -438,6 +441,12 @@ impl PreviewEngine {
                 &Arc::new(source.to_string()),
                 width,
             ) {
+                // 缓存命中恢复裁剪元数据与提示：终稿几何只保存前 20 行，
+                // 不能把复用帧当成完整图。
+                let shown = frame.lines.len();
+                let notice = frame
+                    .clipped
+                    .map(|total| PreviewNotice::Clipped { shown, total });
                 return PreviewView {
                     content: PreviewContent::Frame {
                         lines: frame.lines,
@@ -446,9 +455,9 @@ impl PreviewEngine {
                         layout_width: frame.width,
                         frame_width: frame.frame_width,
                         engine: frame.engine,
-                        clipped: None,
+                        clipped: frame.clipped,
                     },
-                    notice: None,
+                    notice,
                 };
             }
         }
@@ -475,8 +484,13 @@ impl PreviewEngine {
         }
         let key = LayoutKey::new(kind, job.engine, Arc::clone(&job.source), job.width);
         self.geometry
-            .get(&key)
-            .map(|lines| RenderOutput::from_lines(lines, job.engine))
+            .get_with_bytes(&key)
+            .map(|(lines, _, clipped)| match clipped {
+                // 终稿几何可能只保存裁剪后的前 20 行；命中时恢复总行数，
+                // 否则后续帧会静默显示成完整图。
+                Some(total) => RenderOutput::from_clipped_lines(lines, job.engine, total),
+                None => RenderOutput::from_lines(lines, job.engine),
+            })
     }
 
     /// 详情全图的几何命中：不建任务、不计入 `layouts`（预览排版次数）。
@@ -502,7 +516,8 @@ impl PreviewEngine {
         lines: Arc<Vec<String>>,
     ) {
         let key = LayoutKey::new(LayoutKind::Full, engine, source, width);
-        let (_, evicted) = self.geometry.insert(key, lines);
+        // 详情全图从不裁剪；缓存条目只记完整行，`clipped` 恒为 `None`。
+        let (_, evicted) = self.geometry.insert(key, lines, None);
         self.release_evicted_frames(&evicted);
     }
 
@@ -655,6 +670,7 @@ impl PreviewEngine {
                     self.geometry.insert(
                         LayoutKey::new(kind, job.engine, Arc::clone(&job.source), job.width),
                         Arc::clone(&lines),
+                        clipped,
                     )
                 } else {
                     (false, Vec::new())
