@@ -17,6 +17,7 @@ use peri_tui_components::mermaid::engine::{self, EnginePolicy, RenderEngine};
 use peri_tui_components::mermaid::fence::{
     FenceClose, FenceKind, MermaidFence, MermaidFenceKey, MermaidMessageIdentity, MermaidMessageRef,
 };
+use peri_tui_components::mermaid::overview::OVERVIEW_ROW_BUDGET;
 use peri_tui_components::mermaid::preview::{
     JobKind, PreviewContent, PreviewEngine, rebuild_history,
 };
@@ -68,7 +69,16 @@ fn key(name: &str, sample: usize) -> MermaidFenceKey {
 }
 
 /// 首帧耗时：渲染失败不算样本（先断言成功），成功渲染与 `complete` 都在计时区间内。
-fn first_frame(source: &str, closed: bool, name: &str, sample: usize) -> Duration {
+///
+/// 样本必须来自 limu；flowchart 的语义概览按设计由 mermaid-text `Graph` 派生，
+/// 单独接受（但仍需受概览行预算约束），其余图型若落到 mermaid-text 视为测量错误。
+fn first_frame(
+    source: &str,
+    mode: DiagramMode,
+    closed: bool,
+    name: &str,
+    sample: usize,
+) -> Duration {
     let fence = fence(source, closed);
     let now = Instant::now();
     let mut engine = PreviewEngine::with_policy(limu_policy());
@@ -77,6 +87,11 @@ fn first_frame(source: &str, closed: bool, name: &str, sample: usize) -> Duratio
     let job = engine
         .take_due(now)
         .expect("the first drawable frame is due immediately");
+    assert_eq!(
+        job.engine,
+        RenderEngine::Limu,
+        "{name} 首帧任务必须派给 limu"
+    );
     let result = match job.kind {
         JobKind::Preview => {
             engine::render_inline_with(job.engine, job.source.as_str(), job.mode, job.width)
@@ -87,6 +102,16 @@ fn first_frame(source: &str, closed: bool, name: &str, sample: usize) -> Duratio
     };
     // 失败样本不得进入 P95：先断言成功，再把它计入样本。
     let output = result.unwrap_or_else(|error| panic!("{name} 首帧渲染失败: {error}"));
+    match (mode, output.engine()) {
+        (_, RenderEngine::Limu) => {}
+        (DiagramMode::Flowchart, RenderEngine::MermaidText) => {
+            assert!(
+                output.lines().len() <= OVERVIEW_ROW_BUDGET,
+                "{name} 的 mermaid-text 帧只允许是受行预算约束的语义概览"
+            );
+        }
+        (_, actual) => panic!("{name} 首帧实际由 {actual:?} 生产，不能计入 limu 延迟"),
+    }
     engine.complete(job, Ok(output), Instant::now());
     started.elapsed()
 }
@@ -99,14 +124,14 @@ fn percentile(sorted: &[Duration], percent: usize) -> Duration {
 #[test]
 #[ignore = "release-only latency gate; run with --release -- --ignored --nocapture"]
 fn first_frame_p95_stays_under_150ms() {
-    for (name, source, closed) in [
-        ("flowchart", FLOWCHART, false),
-        ("sequence", SEQUENCE, false),
-        ("block", BLOCK, true),
+    for (name, source, mode, closed) in [
+        ("flowchart", FLOWCHART, DiagramMode::Flowchart, false),
+        ("sequence", SEQUENCE, DiagramMode::Sequence, false),
+        ("block", BLOCK, DiagramMode::Block, true),
     ] {
-        let _ = first_frame(source, closed, name, 0);
+        let _ = first_frame(source, mode, closed, name, 0);
         let mut samples: Vec<Duration> = (0..SAMPLES)
-            .map(|sample| first_frame(source, closed, name, sample))
+            .map(|sample| first_frame(source, mode, closed, name, sample))
             .collect();
         samples.sort();
         let p50 = percentile(&samples, 50);
@@ -246,9 +271,9 @@ fn every_default_limu_diagram_first_frame_p95_stays_under_150ms() {
             RenderEngine::Limu,
             "{name} 默认后端不是 limu"
         );
-        let _ = first_frame(source, true, name, 0);
+        let _ = first_frame(source, *mode, true, name, 0);
         let mut samples: Vec<Duration> = (0..SAMPLES)
-            .map(|sample| first_frame(source, true, name, sample))
+            .map(|sample| first_frame(source, *mode, true, name, sample))
             .collect();
         samples.sort();
         let p50 = percentile(&samples, 50);
