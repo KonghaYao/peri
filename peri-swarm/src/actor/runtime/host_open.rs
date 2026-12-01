@@ -24,8 +24,9 @@ use super::{
     build_config_source, check_recovery_result, read_loop, session_load_params, session_new_params,
     AcpChild, ChildConfig, ChildError, ItemLog, SessionEntry,
 };
+use crate::actor::vault_mount::VaultHostHandoff;
 #[cfg(unix)]
-use crate::actor::vault_mount::{VaultHostEntry, VaultHostHandoff, VaultRun};
+use crate::actor::vault_mount::{VaultHostEntry, VaultRun};
 use crate::domain::escalation_servers;
 
 impl AcpChild {
