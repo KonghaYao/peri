@@ -895,7 +895,7 @@ Bun 桥把字节写进绑定里的物理工作区。
   `confined-read-child.ts`）。从托管根锚点逐段 `open(O_NOFOLLOW|O_DIRECTORY)`
   取得 fd 与 `(dev,ino)`，相对 `lstat` 复核名字，`chdir(name)` 后立即用
   `stat('.')` 与 fd 身份比对；之后只用相对名 `readdir`/`lstat`，不使用
-  `/dev/fd`（macOS 实测不可用）。枚举后 `chdir('..')` 回到父目录并复核父身份，
+  `/dev/fd`（macOS 上不可用）。枚举后 `chdir('..')` 回到父目录并复核父身份，
   再 `lstat(child)` 才接受条目。
 - 窗口内替换的语义：
   - 打开前/打开后名字复核失败：扫描层跳过该子树；布局层返回空页或
@@ -910,11 +910,12 @@ Bun 桥把字节写进绑定里的物理工作区。
   `invalid_file_path`。只有真正的系统错误才是 500，不会被映射成部分页。
 - **残留窗口**：目录在最后一次复核之后才被移出 workspace 时，已读到的条目仍会
   返回（同一 inode 的内容；不跟随攻击者指定的 symlink），与写路径“最后复核之后
-  移动仍 `200`”同类。`ESTALE` 未实测；`chdir` 后身份不符的窗口没有确定性测试
-  钩子；Windows 不支持。保留目录的 Unicode/文件系统折叠限制不变
+  移动仍 `200`”同类。Windows 不支持；`ESTALE` 与 `chdir` 后身份不符窗口的覆盖情况见
+  [验证记录](../verification/swarm-issue-651-2026-12-01.md)。保留目录的
+  Unicode/文件系统折叠限制不变
   （`.managed-agentſ` 等仍不是安全边界）。
 - **代价**：每次 list 在子进程内整树同步枚举（`MAX_LIST_ENTRIES = 50,000`），
-  父进程排序、应用游标后切片；单页成本 O(树大小)，CodeRabbit #9 未修，见
+  父进程排序、应用游标后切片；单页成本 O(树大小)，增量扫描/缓存不在本轮范围，见
   [P2：list 扫描性能](../../spec/issues/2026-12-01-p2-swarm-list-scan-performance.md)。
 
 **路径规则**（网关与桥各自实现同一张表）：
@@ -980,10 +981,9 @@ Bun 桥把字节写进绑定里的物理工作区。
 | 桥 `413`（list） | `413 request_too_large`，`details.field="page"`、`details.reason="scan_budget_exceeded"`（无 `maxBytes`） |
 | 桥其余状态（如 500/503，含 `503 write_queue_full`/`write_outcome_unknown`） | `503 sandbox_bridge_unavailable`，`details.upstreamStatus`/`details.upstreamCode` 保留 |
 
-桥内部的 `409 file_conflict` 在网关是 `400 invalid_request`，调用方不会看到桥的 409
-（CodeRabbit #14）。上表只列错误到网关响应的映射，不是文件面的全部响应：本部署
-无绑定仍是 `404 unknown_environment`，create 的 `type:"file_id"` 仍是
-`422 unsupported_contract`。
+桥内部的 `409 file_conflict` 在网关是 `400 invalid_request`，调用方不会看到桥的 409。
+上表只列错误到网关响应的映射，不是文件面的全部响应：本部署无绑定仍是
+`404 unknown_environment`，create 的 `type:"file_id"` 仍是 `422 unsupported_contract`。
 
 **明确不做**：`/v1/files`（Files API）与 `file_id` 存储；二进制下载、删除或批量
 create；目录条目；环境文件持久化表；`EnvironmentInfo.files` 初始文件引用（该字段
