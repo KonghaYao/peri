@@ -158,6 +158,31 @@ impl SqliteSessionData {
         Ok(())
     }
 
+    pub(super) async fn name_unnamed_session(
+        &self,
+        id: &ThreadId,
+        title: &str,
+    ) -> SessionResourceResult<bool> {
+        self.writable()?;
+        let mut tx = self
+            .database
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| super::map_sqlx(&e))?;
+        self.require_session(&mut tx, id).await?;
+        let result = sqlx::query(crate::sessions::canonical::SET_TITLE_IF_ABSENT_SQL)
+            .bind(title)
+            .bind(id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| super::map_sqlx(&e))?;
+        tx.commit()
+            .await
+            .map_err(|_| super::commit_failure(Some(id.clone())))?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub(super) async fn update_stored_meta(
         &self,
         id: &ThreadId,

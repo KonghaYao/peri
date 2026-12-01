@@ -2,7 +2,7 @@
 //!
 //! | 断言 | 抓的是什么 |
 //! | --- | --- |
-//! | 顺序与计数重数、`title IS NULL` 时补自动标题 | 追加不是「写进去就算」：顺序、计数、标题都要在读回时成立 |
+//! | 顺序与计数重数、标题独立于消息追加 | 追加不是「写进去就算」：顺序、计数、标题都要在读回时成立 |
 //! | 批内重复 id、撞已有行主键都被拒绝 | 冲突不得静默忽略，也不得部分落行 |
 //! | 撞主键的批**一条都没落**（重连后同读不到） | 批内约束失败必须整批回滚 |
 //! | 投影/flags 定向生效、compact 追加 + 重数 | flags 是派生视图，读取要按同一套规则还原 |
@@ -61,7 +61,7 @@ async fn history_flow(target: &CloudTarget, run: &str) -> Result<(), String> {
     let frozen = format!("{{\"frozen\":\"{run}\"}}");
     let (_directory, workspace) = super::cloud_tests::workspace(&writer).await?;
 
-    // 标题故意留空：自动标题规则只在 `title IS NULL` 时补一次。
+    // 标题故意留空：追加消息时应继续留空。
     let mut new_session =
         super::cloud_tests::session_input(root.as_str(), &created_at, &workspace, &frozen, None);
     new_session.meta.title = None;
@@ -114,7 +114,7 @@ async fn history_flow(target: &CloudTarget, run: &str) -> Result<(), String> {
         .await
         .map_err(super::cloud_tests::failure)?;
 
-    // 重连（只读）复核：四条、顺序稳定、计数重数、自动标题已补。
+    // 重连（只读）复核：四条、顺序稳定、计数重数、标题独立。
     let reader = target
         .session_data(StoreAccess::ReadOnly)
         .await
@@ -144,8 +144,8 @@ async fn history_flow(target: &CloudTarget, run: &str) -> Result<(), String> {
         "message_count is not the recount of the stored rows",
     )?;
     super::cloud_tests::check(
-        snapshot.meta.title.as_deref() == Some("first question"),
-        "automatic title was not filled from the first human message",
+        snapshot.meta.title.is_none(),
+        "history append unexpectedly named the session",
     )?;
     super::cloud_tests::check(
         snapshot.flags.is_empty(),

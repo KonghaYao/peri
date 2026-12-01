@@ -238,6 +238,14 @@ fn resolve_with_policy(
     })
 }
 
+/// Return a tier only when the profile or its selected provider names a model.
+pub fn has_configured_model_for_alias(settings: &PeriConfig, alias: &str) -> bool {
+    resolve_profile(&settings.config, alias).is_some_and(|(provider, profile)| {
+        profile.model.as_deref().is_some_and(|s| !s.is_empty())
+            || provider.models.model(alias).is_some_and(|s| !s.is_empty())
+    })
+}
+
 pub fn resolve_for_alias(settings: &PeriConfig, alias: &str) -> Option<ResolvedProvider> {
     try_resolve_for_alias(settings, alias).unwrap_or_else(|error| {
         tracing::warn!(%error, "provider profile rejected");

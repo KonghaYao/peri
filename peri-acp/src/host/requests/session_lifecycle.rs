@@ -11,7 +11,6 @@ use agent_client_protocol::schema::v1::{
 };
 use peri_acp_types::session_resources::{
     FrozenSnapshotBytes, FrozenState, NewSessionDraft, NewSessionMeta, SessionInitialization,
-    SessionMetaPatch,
 };
 use peri_acp_types::thread::CancelPolicy;
 use peri_acp_types::workspace::{ResolvedWorkspace, SessionBinding};
@@ -83,8 +82,6 @@ pub(crate) use session_lifecycle_dispatch::handle_close;
 pub(crate) use session_lifecycle_dispatch::handle_delete;
 
 pub(crate) use session_lifecycle_dispatch::handle_fork;
-
-pub(super) use session_lifecycle_dispatch::handle_rename;
 
 pub(super) use session_lifecycle_dispatch::prewarm_session_mcp_discovery;
 

@@ -7,7 +7,6 @@ use super::failure::{
     commit_failure, corrupt, invalid_input, map_sqlx, not_found, read_failure, unavailable,
     write_failure,
 };
-use super::row_mapping::extract_title;
 use super::session_rows::{
     delete_thread_child_rows, insert_binding_row, insert_thread_row, ThreadRowInsert,
 };

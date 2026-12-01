@@ -104,16 +104,12 @@ fn test_parse_纯文本回落_placeholder() {
     ));
 }
 
-/// 单个 title 标记
 #[test]
-fn test_parse_title标记() {
+fn retired_title_is_ignored() {
     let actions = crate::session::exec::executor::parse_prediction_actions(
         "<peri:title>修复认证模块</peri:title>",
     );
-    assert!(matches!(
-        &actions[0],
-        PredictionAction::SetTitle { title } if title == "修复认证模块"
-    ));
+    assert!(actions.is_empty());
 }
 
 /// 混合：占位文本 + 三种标记，顺序为占位优先
@@ -123,14 +119,13 @@ fn test_parse_混合文本与标记() {
         "继续排查内存泄漏 <peri:title>排查内存泄漏</peri:title>\
          <peri:tag>bugfix</peri:tag><peri:summary>定位到缓存未释放</peri:summary>",
     );
-    assert_eq!(actions.len(), 4);
+    assert_eq!(actions.len(), 3);
     assert!(
         matches!(&actions[0], PredictionAction::Placeholder { text } if text == "继续排查内存泄漏")
     );
-    assert!(matches!(&actions[1], PredictionAction::SetTitle { .. }));
-    assert!(matches!(&actions[2], PredictionAction::AddTag { tag } if tag == "bugfix"));
+    assert!(matches!(&actions[1], PredictionAction::AddTag { tag } if tag == "bugfix"));
     assert!(
-        matches!(&actions[3], PredictionAction::Summary { text } if text == "定位到缓存未释放")
+        matches!(&actions[2], PredictionAction::Summary { text } if text == "定位到缓存未释放")
     );
 }
 
@@ -151,12 +146,12 @@ fn test_parse_未知标签忽略() {
 #[test]
 fn test_parse_重复动作后者覆盖() {
     let actions = crate::session::exec::executor::parse_prediction_actions(
-        "<peri:title>旧标题</peri:title><peri:title>新标题</peri:title>",
+        "<peri:summary>旧标题</peri:summary><peri:summary>新标题</peri:summary>",
     );
     assert_eq!(actions.len(), 1);
     assert!(matches!(
         &actions[0],
-        PredictionAction::SetTitle { title } if title == "新标题"
+        PredictionAction::Summary { text } if text == "新标题"
     ));
 }
 
@@ -164,12 +159,12 @@ fn test_parse_重复动作后者覆盖() {
 #[test]
 fn test_parse_嵌套标记按内容处理() {
     let actions = crate::session::exec::executor::parse_prediction_actions(
-        "<peri:title>a<peri:tag>b</peri:title>",
+        "<peri:summary>a<peri:tag>b</peri:summary>",
     );
     assert_eq!(actions.len(), 1);
     assert!(matches!(
         &actions[0],
-        PredictionAction::SetTitle { title } if title == "a<peri:tag>b"
+        PredictionAction::Summary { text } if text == "a<peri:tag>b"
     ));
 }
 
@@ -190,11 +185,11 @@ fn test_parse_超长内容截断() {
 #[test]
 fn test_parse_控制字符剥离() {
     let actions = crate::session::exec::executor::parse_prediction_actions(
-        "<peri:title>第一行\n第二行\t</peri:title>",
+        "<peri:summary>第一行\n第二行\t</peri:summary>",
     );
     assert!(matches!(
         &actions[0],
-        PredictionAction::SetTitle { title } if title == "第一行第二行"
+        PredictionAction::Summary { text } if text == "第一行第二行"
     ));
 }
 
@@ -202,7 +197,7 @@ fn test_parse_控制字符剥离() {
 #[test]
 fn test_parse_空内容动作跳过() {
     let actions =
-        crate::session::exec::executor::parse_prediction_actions("<peri:title></peri:title>");
+        crate::session::exec::executor::parse_prediction_actions("<peri:summary></peri:summary>");
     assert!(actions.is_empty(), "空内容动作应被跳过");
 }
 
@@ -217,7 +212,7 @@ fn test_parse_空输入返回空() {
 #[test]
 fn test_parse_未闭合标签按纯文本() {
     let actions =
-        crate::session::exec::executor::parse_prediction_actions("试试 <peri:title>没有闭合");
+        crate::session::exec::executor::parse_prediction_actions("试试 <peri:summary>没有闭合");
     assert_eq!(actions.len(), 1);
     assert!(matches!(&actions[0], PredictionAction::Placeholder { .. }));
 }

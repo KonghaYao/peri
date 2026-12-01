@@ -118,9 +118,11 @@ fn is_background_helper(request: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|messages| {
             messages.iter().any(|message| {
-                message
-                    .get("content")
-                    .is_some_and(|content| content.to_string().contains("<prediction_directive>"))
+                message.get("content").is_some_and(|content| {
+                    let text = content.to_string();
+                    text.contains("<prediction_directive>")
+                        || text.contains("<session_title_directive>")
+                })
             })
         })
 }

@@ -125,6 +125,11 @@ async fn provider(
             Err(_) => return,
         };
         let request = read_request(&mut socket).await;
+        // 自动会话命名是后台调用，不属于本夹具计入的 turn 请求；空文本让标题解析失败。
+        if request.to_string().contains("<session_title_directive>") {
+            respond_text(&mut socket, "").await;
+            continue;
+        }
         let index = hold_first.fetch_add(1, Ordering::SeqCst);
         if arrive.send(request.clone()).is_err() {
             return;

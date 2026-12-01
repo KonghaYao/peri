@@ -89,10 +89,6 @@ const REFRESH_COUNTS_SQL: &str = "UPDATE threads SET updated_at = $1,
     message_count = (SELECT COUNT(*) FROM messages WHERE thread_id = $2)
     WHERE id = $2";
 
-/// 自动标题：只在标题仍缺失时补一次（本机同一规则：`title IS NULL` 才写）。
-const SET_TITLE_IF_ABSENT_SQL: &str =
-    "UPDATE threads SET title = $1 WHERE id = $2 AND title IS NULL";
-
 /// rewind 两个显式边界：比较按 `rowid`（canonical 历史顺序的载体，与本机同一句形态）。
 const REWIND_KEEP_THROUGH_SQL: &str = "DELETE FROM messages WHERE thread_id = $1 AND rowid > $2";
 const REWIND_REMOVE_FROM_SQL: &str = "DELETE FROM messages WHERE thread_id = $1 AND rowid >= $2";
@@ -151,7 +147,7 @@ impl RemoteSessionData {
         Ok(Some((owner.clone(), content.clone())))
     }
 
-    /// 追加 canonical payload 批次：顺序稳定、计数重数、自动标题按本机同一规则补齐。
+    /// 追加 canonical payload 批次：顺序稳定、计数重数。
     ///
     /// 冲突语义与本机一致：批次内重复 id 在发请求前拒绝（`InvalidInput`，同一文案）；
     /// 与已有行（含别会话的行）撞全局主键由约束拒绝整批，同样归 `InvalidInput`
@@ -194,9 +190,6 @@ impl RemoteSessionData {
                 content,
                 canonical::payload_role(payload),
             ));
-        }
-        if let Some(title) = title_statement(id, payloads) {
-            effects.push(title);
         }
         effects.push(refresh_statement(id, &timestamp()));
         let mut inputs = vec![id.as_str().to_owned()];
@@ -673,23 +666,6 @@ fn refresh_statement(id: &ThreadId, now: &str) -> StatementSpec {
     )
 }
 
-/// 自动标题语句：没有可用的首条 Human 文本时返回 `None`（不写、也不假装写入）。
-///
-/// 提取规则直接复用本机 adapter 的同一份纯规则（`extract_title`），不在这里重写一遍。
-fn title_statement(id: &ThreadId, payloads: &[PersistedPayload]) -> Option<StatementSpec> {
-    let messages = payloads
-        .iter()
-        .filter_map(PersistedPayload::as_message)
-        .cloned()
-        .collect::<Vec<_>>();
-    // 领域纯规则：直接调用本机 adapter 用的同一份 `extract_title`，不复制一份到远端。
-    let title = crate::sessions::canonical::extract_title(&messages)?;
-    Some(StatementSpec::new(
-        SET_TITLE_IF_ABSENT_SQL,
-        vec![Value::Text(title), Value::Text(id.as_str().to_owned())],
-    ))
-}
-
 // ─── 编码与标签 ───────────────────────────────────────────────────────────────
 
 /// 追加内容的持久化形态：复用 `peri_acp_types::store` 的 envelope，远端不另写格式。
@@ -768,7 +744,7 @@ mod tests {
 
     #[test]
     fn every_statement_is_static_and_fully_bound() {
-        let cases: [(&str, usize); 11] = [
+        let cases: [(&str, usize); 10] = [
             (GUARD_SESSION_ABSENT_SQL, 1),
             (GUARD_MESSAGE_NOT_IN_SESSION_SQL, 2),
             (GUARD_MESSAGE_FOREIGN_SQL, 2),
@@ -779,7 +755,6 @@ mod tests {
             (UPDATE_FLAGS_SQL, 5),
             // 同一次「重数 + 推进时间戳」里 `$2` 出现两次。
             (REFRESH_COUNTS_SQL, 3),
-            (SET_TITLE_IF_ABSENT_SQL, 2),
             (REWIND_KEEP_THROUGH_SQL, 2),
             (REMOVE_MESSAGE_SQL, 2),
             (SELECT_ROWID_SQL, 2),
@@ -848,11 +823,5 @@ mod tests {
     fn counts_are_recomputed_not_incremented() {
         assert!(REFRESH_COUNTS_SQL.contains("message_count = (SELECT COUNT(*)"));
         assert!(!REFRESH_COUNTS_SQL.contains("message_count + 1"));
-    }
-
-    /// 自动标题只在缺失时补齐：已有标题永远不会被后来的追加改写。
-    #[test]
-    fn title_is_only_written_when_absent() {
-        assert!(SET_TITLE_IF_ABSENT_SQL.contains("AND title IS NULL"));
     }
 }

@@ -108,6 +108,7 @@ mod ownership;
 mod prediction;
 mod prediction_projection;
 mod prepared_session_inputs;
+pub(crate) mod session_title;
 use prepared_session_inputs as prepared;
 /// 宿主遥测装配（暂存能力注入 + 关闭结果保有规则），见模块文档。
 mod host_telemetry;

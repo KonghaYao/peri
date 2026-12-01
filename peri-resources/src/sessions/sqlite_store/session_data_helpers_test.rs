@@ -153,7 +153,7 @@ async fn test_append_and_fork_preserve_large_entries_across_byte_windows() {
             .collect::<Vec<_>>()
     };
     assert_eq!(bytes(&appended.payloads), bytes(&batch));
-    assert_eq!(appended.meta.title, Some("你好".repeat(25)));
+    assert!(appended.meta.title.is_none());
     let fork_payloads = batch
         .iter()
         .enumerate()
@@ -205,6 +205,10 @@ async fn test_append_and_fork_preserve_large_entries_across_byte_windows() {
 #[tokio::test]
 async fn test_append_rolls_back_byte_windows_on_late_conflict() {
     let (_store, data, _directory, source) = database().await;
+    assert!(data
+        .set_title_if_absent(&source.thread_id, "Saved name")
+        .await
+        .unwrap());
     let existing = payload(100, "original".into());
     data.append_history(&source.thread_id, std::slice::from_ref(&existing))
         .await
@@ -226,7 +230,7 @@ async fn test_append_rolls_back_byte_windows_on_late_conflict() {
     assert_eq!(after.meta.message_count, 1);
     assert_eq!(after.payloads.len(), 1);
     assert_eq!(after.payloads[0].id(), existing.id());
-    assert_eq!(after.meta.title.as_deref(), Some("original"));
+    assert_eq!(after.meta.title.as_deref(), Some("Saved name"));
 }
 
 /// [回归测试] fork 后段失败须连同目标归属、绑定及前段正文一起回滚。

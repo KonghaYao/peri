@@ -527,7 +527,7 @@ pub(crate) trait SessionDataPort: Send + Sync {
     /// 以 `root` 为根的整棵树 metadata（含自身）。
     async fn list_session_tree(&self, root: &ThreadId) -> SessionResourceResult<Vec<ThreadMeta>>;
 
-    /// 追加 canonical payload 批次：顺序稳定、计数与自动标题一致维护，
+    /// 追加 canonical payload 批次：顺序稳定、计数一致维护，
     /// id 冲突（已存在或批次内重复）必须失败，不得静默忽略。
     async fn append_history(
         &self,
@@ -625,6 +625,15 @@ pub(crate) trait SessionDataPort: Send + Sync {
         id: &ThreadId,
         patch: &SessionMetaPatch,
     ) -> SessionResourceResult<()>;
+
+    /// Set an automatically generated title only if the session is still unnamed.
+    async fn set_title_if_absent(
+        &self,
+        _id: &ThreadId,
+        _title: &str,
+    ) -> SessionResourceResult<bool> {
+        Err(super::failure::unsupported())
+    }
 
     /// 只写 durable 工作意图这一列，不改 `updated_at`，也不改运行态。
     ///

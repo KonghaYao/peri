@@ -35,6 +35,7 @@ pub(crate) enum HostTaskKind {
     ContinuationTurn,
     Prompt,
     Prediction,
+    SessionTitle,
     McpAppsRelay,
     McpControl,
     UserInputEvents,

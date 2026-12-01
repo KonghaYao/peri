@@ -132,8 +132,9 @@ fn parse_prefixed_json(stderr: &[u8], prefix: &str) -> Option<Value> {
 }
 
 #[must_use]
-fn is_prediction_request(body: &Value) -> bool {
-    body.to_string().contains("<prediction_directive>")
+fn is_background_helper(body: &Value) -> bool {
+    let text = body.to_string();
+    text.contains("<prediction_directive>") || text.contains("<session_title_directive>")
 }
 
 /// Child requests do not inherit the parent's `Agent` tool.
@@ -366,7 +367,7 @@ async fn run_case(script: Script, window_ms: u64, timeout: Duration) -> RunOutco
                 }
                 let body: Value = serde_json::from_slice(&request[header_end..])
                     .expect("run case: fixture JSON must match the expected schema");
-                if is_prediction_request(&body) {
+                if is_background_helper(&body) {
                     let frames = sse_frames(&[
                         (
                             "message_start",

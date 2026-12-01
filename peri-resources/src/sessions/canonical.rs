@@ -485,37 +485,9 @@ pub(in crate::sessions) fn role_of(msg: &BaseMessage) -> &'static str {
     }
 }
 
-pub(crate) fn extract_title<'message>(
-    msgs: impl IntoIterator<Item = &'message BaseMessage>,
-) -> Option<String> {
-    use peri_acp_types::messages::{ContentBlock, MessageContent};
-    for msg in msgs {
-        if let BaseMessage::Human { content, .. } = msg {
-            let text = match content {
-                MessageContent::Text(text) => std::borrow::Cow::Borrowed(text.as_str()),
-                MessageContent::Blocks(blocks) => std::borrow::Cow::Owned(
-                    blocks
-                        .iter()
-                        .filter_map(|b| {
-                            if let ContentBlock::Text { text } = b {
-                                Some(text.as_str())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                ),
-                MessageContent::Raw(_) => continue,
-            };
-            let title: String = text.chars().take(50).collect();
-            if !title.is_empty() {
-                return Some(title);
-            }
-        }
-    }
-    None
-}
+/// A generated title cannot replace a manual, inherited or previously generated name.
+pub(super) const SET_TITLE_IF_ABSENT_SQL: &str =
+    "UPDATE threads SET title = $1 WHERE id = $2 AND title IS NULL";
 
 pub(super) const REMOVE_EXECUTION_RECOVERY_TABLES: &[&str] = &[
     "DROP TABLE IF EXISTS session_work_commands",

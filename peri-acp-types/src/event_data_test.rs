@@ -69,9 +69,6 @@ fn test_prediction_roundtrip() {
             PredictionAction::Placeholder {
                 text: "fix typo".into(),
             },
-            PredictionAction::SetTitle {
-                title: "修复 typo".into(),
-            },
             PredictionAction::AddTag {
                 tag: "bugfix".into(),
             },
@@ -83,8 +80,8 @@ fn test_prediction_roundtrip() {
     let json = serde_json::to_string(&p).unwrap();
     let back: Prediction = serde_json::from_str(&json).unwrap();
     assert_eq!(back.text, "fix typo");
-    assert_eq!(back.actions.len(), 4);
-    assert!(matches!(back.actions[1], PredictionAction::SetTitle { .. }));
+    assert_eq!(back.actions.len(), 3);
+    assert!(matches!(back.actions[1], PredictionAction::AddTag { .. }));
 }
 
 /// 旧格式 `{"text": "..."}` 反序列化时 actions 缺省为空（向后兼容）
@@ -93,6 +90,15 @@ fn test_prediction_actions_default_empty() {
     let back: Prediction = serde_json::from_str(r#"{"text":"hello"}"#).unwrap();
     assert!(back.actions.is_empty());
     assert_eq!(back.text, "hello");
+}
+
+#[test]
+fn retired_prediction_title_from_an_old_peer_does_not_discard_the_suggestion() {
+    let old = r#"{"text":"next", "actions":[{"kind":"set_title","title":"stale"},{"kind":"placeholder","text":"next"}]}"#;
+    let parsed: Prediction = serde_json::from_str(old).unwrap();
+    assert!(
+        matches!(parsed.actions.as_slice(), [PredictionAction::Ignored, PredictionAction::Placeholder { text }] if text == "next")
+    );
 }
 
 #[test]

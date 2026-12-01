@@ -13,6 +13,7 @@ pub use peri_model::Model;
 pub use peri_model::ModelCallContext;
 pub use peri_model::ModelCallParent;
 pub use peri_model::ModelTransportRoute;
+pub use peri_model::StopReason;
 pub use peri_model::TokenUsage;
 
 /// 模型认证账号引用：1..=128 个 ASCII 字母、数字、下划线或连字符。

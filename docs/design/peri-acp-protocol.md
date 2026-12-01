@@ -35,6 +35,8 @@ Peri 在同一 JSON-RPC 传输上使用标准 ACP 方法与 Peri 专用扩展；
 | `session/list` | `{ cwd? }` | `{ sessions: SessionInfo[] }` | 列出会话（可按 cwd 过滤） |
 | `session/rename` | `{ sessionId, title }` | `{ sessionId, title }` | 重命名会话并持久化标题 |
 
+会话标题由 Host 在收到已接纳的用户请求后异步生成。首个可用标题只填空值；只有首次生成没有得到可用标题时，后续用户输入才可补一次。用户通过 `session/rename` 提供的名字优先。标题提交后通过 `session/update` 的 `session_info_update` 发布，`session/list` 和元数据读取同一个值。恢复和浏览历史不触发生成。显式模型传输路由（录放）下自动生成照常发起，调用带 `purpose="session_title"`，由回放侧按该用途提供确定性响应；手工改名与已有标题行为不变。验收见[会话标题](../verification/session-titles.md)。
+
 未配置 provider 的降级 stdio 宿主在 `initialize` 成功后拒绝全部 `session/*`：`session/new` 等返回
 `-32000`、`data.reason="auth_required"` 与 `peri --setup` 提示；完成配置并重连后恢复（见 §2.3.1）。
 

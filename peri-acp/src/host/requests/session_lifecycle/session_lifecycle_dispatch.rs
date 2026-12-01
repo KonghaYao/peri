@@ -27,7 +27,6 @@ use super::ResolvedWorkspace;
 use super::SessionBinding;
 use super::SessionId;
 use super::SessionInitialization;
-use super::SessionMetaPatch;
 use super::SessionState;
 use super::Value;
 
@@ -959,48 +958,6 @@ pub(crate) async fn handle_fork(
         serde_json::to_value(resp).map_err(super::super::super::workspace::workspace_error)?,
         identity,
     )
-}
-
-pub(in super::super) async fn handle_rename(
-    params: &Value,
-    cfg: &AcpServerConfig,
-    transport: &Arc<dyn crate::transport::AcpTransport>,
-) -> Result<Value, AcpError> {
-    let session_id = params
-        .get("sessionId")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AcpError::new(-32602, "missing sessionId"))?;
-    let title = params
-        .get("title")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AcpError::new(-32602, "missing title"))?;
-
-    // 定向更新：只改标题，不整份覆盖 metadata（cwd/binding/计数/缓存的持有者是门面）。
-    cfg.session_resources
-        .update_session_meta(
-            &session_id.to_owned(),
-            &SessionMetaPatch {
-                title: Some(Some(title.to_owned())),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(super::super::super::workspace::resource_error)?;
-
-    // 通过 session/update 通知推送新的标题给外部客户端
-    super::super::super::notify::send_session_info_update_with_title(
-        transport.as_ref(),
-        session_id,
-        Some(title),
-    )
-    .await;
-
-    info!(session_id = %session_id, title = %title, "Session renamed");
-
-    Ok(serde_json::json!({
-        "sessionId": session_id,
-        "title": title,
-    }))
 }
 
 /// 新会话 MCP skill 发现预热（决策 B 扩展）：session/new 完成时挂接连接

@@ -331,7 +331,7 @@ async fn test_message_order_after_multiple_appends() {
 }
 
 #[tokio::test]
-async fn test_title_auto_set() {
+async fn append_leaves_title_unnamed() {
     let (store, _dir) = make_store().await;
     let meta = ThreadMeta::new_at(super::absolute_test_path("tmp"), peri_time::now_wall());
     let id = store.create_thread(meta).await.unwrap();
@@ -342,8 +342,7 @@ async fn test_title_auto_set() {
         .unwrap();
 
     let loaded_meta = store.load_meta(&id).await.unwrap();
-    assert!(loaded_meta.title.is_some());
-    assert!(loaded_meta.title.unwrap().contains("这是一条测试消息"));
+    assert!(loaded_meta.title.is_none());
 }
 
 #[tokio::test]

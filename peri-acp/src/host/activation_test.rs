@@ -91,7 +91,9 @@ impl ActivationHarness {
             .with_body("data: {\"id\":\"test-response\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
             .create_async().await;
         let base_url = server.url();
-        Self::assemble(&base_url, server, mock).await
+        let harness = Self::assemble(&base_url, server, mock).await;
+        harness.pin_fixture_title().await;
+        harness
     }
 
     /// 由测试自控模型端点的 harness：首个请求何时响应由调用方决定。
@@ -102,7 +104,21 @@ impl ActivationHarness {
             .with_status(200)
             .create_async()
             .await;
-        Self::assemble(base_url, server, mock).await
+        let harness = Self::assemble(base_url, server, mock).await;
+        harness.pin_fixture_title().await;
+        harness
+    }
+
+    /// these fixtures exercise admission and activation, not naming. Pin a title so the
+    /// asynchronous title worker returns before its own model call and cannot consume the
+    /// fixture's single scripted response. `session_title_ingress_test` assembles directly
+    /// to keep naming observable.
+    async fn pin_fixture_title(&self) {
+        self.cfg
+            .session_resources
+            .set_title_if_absent(&self.session_id, "fixture session")
+            .await
+            .expect("pin fixture session title");
     }
 
     async fn assemble(base_url: &str, server: mockito::ServerGuard, mock: mockito::Mock) -> Self {
@@ -113,9 +129,9 @@ impl ActivationHarness {
         provider.base_url = base_url.to_string();
         let config = crate::host::requests::tests::make_peri_config_with_provider(provider);
         let provider = LlmProvider::from_config(&config).unwrap();
-        let cfg = Arc::new(
-            crate::host::requests::tests::make_server_config(config, provider, &directory).await,
-        );
+        let server_config =
+            crate::host::requests::tests::make_server_config(config, provider, &directory).await;
+        let cfg = Arc::new(server_config);
         let mut sessions = HashMap::new();
         let session_id = crate::host::requests::tests::register_session_with_history(
             &mut sessions,
@@ -224,6 +240,9 @@ impl ActivationHarness {
         assert_eq!(tasks.active_count(), 0);
     }
 }
+
+#[path = "session_title_ingress_test.rs"]
+mod session_title_ingress_tests;
 
 #[path = "execution_test.rs"]
 mod execution_tests;

@@ -643,9 +643,7 @@ pub trait SessionResources: Send + Sync {
         &self,
         _query: &ScopedThreadQuery,
     ) -> SessionResourceResult<ScopedThreadPage> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 将根 Session 移入或移出归档；不会改动历史与活动时间。
@@ -654,9 +652,7 @@ pub trait SessionResources: Send + Sync {
         _id: &ThreadId,
         _archived: bool,
     ) -> SessionResourceResult<()> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 直接子会话 metadata。
@@ -669,7 +665,7 @@ pub trait SessionResources: Send + Sync {
 
     /// 追加 canonical payload 批次。
     ///
-    /// 顺序稳定、计数与自动标题一致维护；id 已存在或批次内重复必须失败，
+    /// 顺序稳定、计数一致维护；id 已存在或批次内重复必须失败，
     /// 不得静默忽略（见 [`crate::store::history::ensure_distinct_ids`]）。
     async fn append_history(
         &self,
@@ -756,14 +752,21 @@ pub trait SessionResources: Send + Sync {
         patch: &SessionMetaPatch,
     ) -> SessionResourceResult<()>;
 
+    /// Atomically fill an unnamed session. Only a committed write returns true.
+    async fn set_title_if_absent(
+        &self,
+        _id: &ThreadId,
+        _title: &str,
+    ) -> SessionResourceResult<bool> {
+        Err(SessionResourceError::unsupported())
+    }
+
     /// 写入 durable 工作意图（`threads.work_state`）。
     ///
     /// 只写这一列：它表达中断后的续跑意图，不承担运行态与列表排序。默认实现返回
     /// `Unsupported`——后端要么如实持久化停止/续跑意图，要么显式拒绝。
     async fn set_work_state(&self, _id: &ThreadId, _state: WorkState) -> SessionResourceResult<()> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// turn 收尾把工作意图收敛到 `idle`，但不得覆盖仍要求继续处理的新工作。
@@ -786,9 +789,7 @@ pub trait SessionResources: Send + Sync {
         _id: &ThreadId,
         _tokens: Option<u64>,
     ) -> SessionResourceResult<()> {
-        Err(SessionResourceError::new(
-            SessionResourceErrorKind::Unsupported,
-        ))
+        Err(SessionResourceError::unsupported())
     }
 
     /// 删除整棵会话树。

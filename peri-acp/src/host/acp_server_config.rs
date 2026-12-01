@@ -139,9 +139,8 @@ pub(crate) struct SessionState {
     pub(crate) recall_items: Vec<String>,
     /// Session-scoped agent component pool for reusing heavy objects across prompts.
     pub(crate) agent_pool: crate::session::agent_pool::AgentPool,
-    // ── Prediction 写入的会话元数据（MVP：仅存储，不展示）──
-    /// 预测生成的会话标题（未来 /rename 与标题栏显示使用）。
-    pub(crate) title: Option<String>,
+    /// Per-session admission and publication order for automatic and manual names.
+    pub(crate) title: Option<super::session_title::TitleOwner>,
     /// 预测生成的会话标签（未来按标签检索使用）。
     pub(crate) tags: Vec<String>,
 }

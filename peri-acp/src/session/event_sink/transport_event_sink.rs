@@ -57,6 +57,7 @@ pub trait CompactCommitObserver: Send + Sync {
 pub struct TransportEventSink {
     pub(super) transport: std::sync::Arc<dyn AcpTransport>,
     pub(super) caps_registry: Arc<DashMap<String, PeriCaps>>,
+    title: Option<crate::host::session_title::SessionTitle>,
     /// 宿主注入的 Full Compact 提交观察者；None 时保持纯事件转发。
     pub(super) compact_commit_observer: Option<Arc<dyn CompactCommitObserver>>,
     /// History V2 实时投递注册表（连接级）；None 时 wire 与 V1 完全一致。
@@ -137,8 +138,17 @@ impl TransportEventSink {
             transport,
             caps_registry,
             compact_commit_observer: None,
+            title: None,
             live_delivery: None,
         }
+    }
+
+    pub(crate) fn with_session_title(
+        mut self,
+        title: crate::host::session_title::SessionTitle,
+    ) -> Self {
+        self.title = Some(title);
+        self
     }
 
     /// 注入本连接/本会话的 History V2 实时投递注册表。
@@ -258,6 +268,11 @@ impl EventSink for TransportEventSink {
         let original_event = event;
         let origin = event.child_origin();
         let event = event.payload();
+        if let (Some(naming), None, ExecutorEvent::UserInputDelivered { content, .. }) =
+            (&self.title, origin, event)
+        {
+            naming.observe(content);
+        }
         if matches!(event, ExecutorEvent::AgentExecutionFailed { .. }) {
             self.transport.observe_execution_failure(session_id).await;
         }

@@ -254,8 +254,44 @@ async fn receive_classifies_from_batch_counts() {
             .fetch_one(&fixture.pool)
             .await
             .unwrap();
-    assert_eq!(title.as_deref(), Some("ship it"));
+    assert!(title.is_none());
     assert_eq!(count, 1);
+    assert!(fixture
+        .data
+        .set_title_if_absent(&main, "Generated")
+        .await
+        .unwrap());
+    assert!(!fixture
+        .data
+        .set_title_if_absent(&main, "Stale")
+        .await
+        .unwrap());
+    fixture
+        .data
+        .update_meta(
+            &main,
+            &peri_acp_types::session_resources::SessionMetaPatch {
+                title: Some(Some("Manual".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!fixture
+        .data
+        .set_title_if_absent(&main, "Late")
+        .await
+        .unwrap());
+    assert_eq!(
+        fixture
+            .data
+            .load_meta(&main)
+            .await
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Manual")
+    );
 
     // 同一选择再来一次：MQ 行已不在，什么都没写。
     let missing = fixture

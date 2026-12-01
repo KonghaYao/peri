@@ -119,7 +119,9 @@ pub(crate) fn is_background_helper(request: &Value) -> bool {
         .is_some_and(|messages| {
             messages.iter().any(|message| {
                 message.get("content").is_some_and(|content| {
-                    message_content_text(content).contains("<prediction_directive>")
+                    let text = message_content_text(content);
+                    text.contains("<prediction_directive>")
+                        || text.starts_with("<session_title_directive>")
                 })
             })
         })

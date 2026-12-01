@@ -32,7 +32,6 @@ use peri_acp_types::thread::{AgentStatus, ThreadId, WorkState};
 
 use crate::sessions::mq_rows::RawMqRow;
 use crate::sessions::mq_rows::DELETE_THREAD_MQ_ROW_SQL;
-use crate::sessions::mq_rows::DERIVE_THREAD_TITLE_SQL;
 use crate::sessions::mq_rows::INSERT_MESSAGE_FROM_MQ_SQL;
 use crate::sessions::mq_rows::INSERT_THREAD_MQ_SQL;
 use crate::sessions::mq_rows::REFRESH_THREAD_COUNT_SQL;
@@ -650,14 +649,14 @@ impl RemoteSessionData {
         // 每条选择项在批次里的语句位置：`(插入历史, 删除 MQ)`，`None` 表示这类处置不写该语句。
         let mut placements = Vec::with_capacity(selection.items.len());
         let mut inputs = vec![thread_id.as_str().to_owned()];
-        let mut committed = Vec::new();
+        let mut has_commits = false;
         for item in &selection.items {
             let message_id = label(item.entry.id);
             inputs.push(message_id.clone());
             inputs.push(item.entry.enqueued_at.clone());
             let insert = match item.disposition {
                 MqReceiveDisposition::Commit => {
-                    committed.push(item.entry.clone());
+                    has_commits = true;
                     let at = effects.len();
                     effects.push(StatementSpec::new(
                         INSERT_MESSAGE_FROM_MQ_SQL,
@@ -686,22 +685,13 @@ impl RemoteSessionData {
             ));
             placements.push((insert, delete));
         }
-        if !committed.is_empty() {
-            // 派生计数只在历史真的增长时推进；标题只在为空时补齐（与本机同一份派生规则）。
+        if has_commits {
+            // 仅移交历史时更新计数。
             effects.push(StatementSpec::new(
                 REFRESH_THREAD_COUNT_SQL,
                 vec![
                     Value::Text(thread_id.as_str().to_owned()),
                     Value::Text(timestamp()),
-                ],
-            ));
-            effects.push(StatementSpec::new(
-                DERIVE_THREAD_TITLE_SQL,
-                vec![
-                    Value::Text(thread_id.as_str().to_owned()),
-                    super::session_codec::optional_text(
-                        crate::sessions::mq_rows::title_of(&committed).as_deref(),
-                    ),
                 ],
             ));
         }
