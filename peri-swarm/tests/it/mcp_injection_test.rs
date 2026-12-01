@@ -29,6 +29,7 @@ use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
 use peri_swarm::config::{SwarmConfig, API_KEY_ENV, WORKSPACE_ROOT_ENV};
 use peri_swarm::http::{build_router, AppState};
 use peri_swarm::store::MemorySwarmStore;
+use peri_swarm::SwarmService;
 
 const TOKEN: &str = "test-deployment-key";
 
@@ -236,6 +237,9 @@ fn clear_telemetry_env() {
 struct Harness {
     router: Router,
     workspace: tempfile::TempDir,
+    /// Kept alongside the router (which only holds `Arc<dyn SwarmService>`) so
+    /// tests can read the live host's `mcp/list` projection.
+    service: Arc<AcpSwarmService>,
 }
 
 impl Harness {
@@ -268,9 +272,12 @@ impl Harness {
                 vaults: Default::default(),
             },
         ));
+        let app_service: Arc<dyn SwarmService> = service.clone();
+        let router = build_router(AppState::new(app_service, config));
         Self {
-            router: build_router(AppState::new(service, config)),
+            router,
             workspace,
+            service,
         }
     }
 
@@ -327,6 +334,43 @@ impl Harness {
             .expect("submit body");
         let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, value)
+    }
+}
+
+// ── readiness projection ────────────────────────────────────────────────────
+
+/// Poll the live host's `mcp/list` projection until `server` reports
+/// `connectionStatus = "connected"` with at least one discovered tool.
+///
+/// `tools/list` only proves the probe left the pool; the catalog snapshot used
+/// by the first model request is registered asynchronously. This replaces the
+/// fixed sleep and returns the last projection on timeout so the assertion can
+/// show what the host actually reported.
+async fn wait_for_mcp_ready(
+    service: &AcpSwarmService,
+    logical_id: &str,
+    server: &str,
+) -> (bool, Value) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let projection = match service.mcp_server_list(logical_id).await {
+            Ok(projection) => projection,
+            Err(error) => json!({ "error": error.to_string() }),
+        };
+        let ready = projection["servers"].as_array().is_some_and(|servers| {
+            servers.iter().any(|entry| {
+                entry["name"].as_str() == Some(server)
+                    && entry["connectionStatus"].as_str() == Some("connected")
+                    && entry["toolsCount"].as_u64().unwrap_or(0) >= 1
+            })
+        });
+        if ready {
+            return (true, projection);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return (false, projection);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -727,9 +771,12 @@ async fn declared_direct_mcp_tools_enter_the_first_model_request() {
         "the declared server was never discovered: {:?}",
         mcp.methods()
     );
-    // `tools/list` 只证明请求发出；给池把目录登记进快照留一点余量，避免把调度
-    // 竞态误报成「direct 没生效」。
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (ready, projection) =
+        wait_for_mcp_ready(&harness.service, "agent-651-direct", "alpha").await;
+    assert!(
+        ready,
+        "the declared server never became ready in mcp/list: {projection}"
+    );
 
     let (status, body) = harness.submit_turn("agent-651-direct", "hello").await;
     assert_eq!(status, StatusCode::ACCEPTED, "submit failed: {body}");
@@ -770,7 +817,12 @@ async fn deferred_mcp_tools_stay_out_of_the_first_model_request() {
         "the declared server was never discovered: {:?}",
         mcp.methods()
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (ready, projection) =
+        wait_for_mcp_ready(&harness.service, "agent-651-deferred", "alpha").await;
+    assert!(
+        ready,
+        "the declared server never became ready in mcp/list: {projection}"
+    );
 
     let (status, body) = harness.submit_turn("agent-651-deferred", "hello").await;
     assert_eq!(status, StatusCode::ACCEPTED, "submit failed: {body}");

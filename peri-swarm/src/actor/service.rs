@@ -424,6 +424,21 @@ impl AcpSwarmService {
         self.sessions.lock().contains_key(logical_id.as_str())
     }
 
+    /// Test-only forwarding of the host's `mcp/list` projection for one session.
+    ///
+    /// E2E tests poll this instead of sleeping after `tools/list`; it is not
+    /// wired to any HTTP route and returns the host's existing projection as-is.
+    #[doc(hidden)]
+    pub async fn mcp_server_list(&self, logical_id: &str) -> Result<Value, SwarmError> {
+        let child = self
+            .sessions
+            .lock()
+            .get(logical_id)
+            .map(|runtime| Arc::clone(&runtime.child))
+            .ok_or_else(|| SwarmError::unknown_agent(logical_id))?;
+        child.mcp_server_list().await.map_err(child_error)
+    }
+
     /// Deployment session store shared by host assembly and subagent reads.
     fn session_store(&self) -> SessionStoreDeployment {
         configured_session_store(&self.config)

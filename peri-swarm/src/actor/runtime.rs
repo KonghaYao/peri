@@ -460,6 +460,22 @@ impl AcpChild {
         &self.session_id
     }
 
+    /// Test-only observation of the host's MCP directory (`mcp/list`).
+    ///
+    /// The projection is what the host already serves to OAuth clients:
+    /// `{"servers": [{"name", "connectionStatus", "toolsCount", ...}]}`.
+    /// It exists so E2E tests can wait for pool readiness instead of sleeping;
+    /// no protocol surface is added and no production caller uses it.
+    #[doc(hidden)]
+    pub async fn mcp_server_list(&self) -> Result<Value, ChildError> {
+        // `mcp/list` is session-scoped: the host resolves the session's MCP
+        // environment from `sessionId` before reading the pool catalog.
+        self.client
+            .send_request("mcp/list", json!({ "sessionId": self.session_id }))
+            .await
+            .map_err(ChildError::rpc)
+    }
+
     /// Session-store facade shared with the host, when this child opened one.
     #[must_use]
     pub(crate) fn session_resources(&self) -> Option<Arc<dyn SessionResources>> {
