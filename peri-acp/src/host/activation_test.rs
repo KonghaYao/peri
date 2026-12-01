@@ -122,15 +122,6 @@ impl ActivationHarness {
     }
 
     async fn assemble(base_url: &str, server: mockito::ServerGuard, mock: mockito::Mock) -> Self {
-        Self::assemble_with_route(base_url, server, mock, None).await
-    }
-
-    async fn assemble_with_route(
-        base_url: &str,
-        server: mockito::ServerGuard,
-        mock: mockito::Mock,
-        route: Option<peri_acp_types::model::ModelTransportRoute>,
-    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let mut provider = crate::host::requests::tests::make_provider_config(
             "local", "openai", "test", "gpt-test",
@@ -138,9 +129,8 @@ impl ActivationHarness {
         provider.base_url = base_url.to_string();
         let config = crate::host::requests::tests::make_peri_config_with_provider(provider);
         let provider = LlmProvider::from_config(&config).unwrap();
-        let mut server_config =
+        let server_config =
             crate::host::requests::tests::make_server_config(config, provider, &directory).await;
-        server_config.model_transport_route = route;
         let cfg = Arc::new(server_config);
         let mut sessions = HashMap::new();
         let session_id = crate::host::requests::tests::register_session_with_history(
