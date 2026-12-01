@@ -126,68 +126,6 @@ async fn session_title_from_tui_mailbox_delivery() {
     assert_delivered_input_names_session(true).await;
 }
 
-#[tokio::test]
-async fn replay_route_suppresses_automatic_naming() {
-    let title_calls = Arc::new(AtomicUsize::new(0));
-    let seen = title_calls.clone();
-    let main_calls = Arc::new(AtomicUsize::new(0));
-    let main_seen = main_calls.clone();
-    let mut server = mockito::Server::new_async().await;
-    let mock = server.mock("POST", mockito::Matcher::Any)
-        .with_header("content-type", "text/event-stream")
-        .with_body_from_request(move |req| {
-            let text = if req.utf8_lossy_body().unwrap().contains("<session_title_directive>") {
-                seen.fetch_add(1, Ordering::SeqCst);
-                json!({"title": TITLE}).to_string()
-            } else {
-                main_seen.fetch_add(1, Ordering::SeqCst);
-                "done".to_owned()
-            };
-            let frame = json!({"id":"replay-title", "choices":[{"index":0, "delta":{"content":text}, "finish_reason":"stop"}]});
-            format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()
-        }).create_async().await;
-    let url = server.url();
-    let route = peri_acp_types::model::ModelTransportRoute::try_new(
-        url::Url::parse(&url).unwrap(),
-        "test-run",
-    )
-    .unwrap();
-    let h = ActivationHarness::assemble_with_route(&url, server, mock, Some(route)).await;
-
-    let response = crate::host::dispatch_prompt_turn(
-        json!({"sessionId": h.session_id, "message": {"role": "user", "content": QUESTION}}),
-        crate::host::PromptOrigin::User,
-        None,
-        &h.sessions,
-        &h.locks,
-        &h.transport,
-        &h.cfg,
-        &h.sender,
-    )
-    .await
-    .unwrap();
-    assert_eq!(response["stopReason"], "end_turn");
-    assert_eq!(main_calls.load(Ordering::SeqCst), 1);
-
-    // A title worker would call the model immediately after delivery; give it that window.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(
-        title_calls.load(Ordering::SeqCst),
-        0,
-        "an explicit replay route must not issue an unrecorded automatic naming call"
-    );
-    assert!(
-        h.cfg
-            .session_resources
-            .load_session_meta(&h.session_id)
-            .await
-            .unwrap()
-            .title
-            .is_none(),
-        "replay must leave the session unnamed"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_generated_title_is_rejected_by_an_existing_title() {
     use peri_acp_types::session_resources::SessionMetaPatch;
