@@ -1,0 +1,8 @@
+swimlane-beta LR
+  subgraph customer["客户"]
+    place[下单]
+  end
+  subgraph system["系统"]
+    handle[处理订单]
+  end
+  place --> handle
