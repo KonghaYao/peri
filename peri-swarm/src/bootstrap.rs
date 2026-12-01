@@ -416,7 +416,7 @@ impl BootstrapConfig {
 
         // The passthrough is opt-in. When enabled, an incomplete or unreadable
         // settings document is a startup error; it never degrades to "off".
-        let openai_passthrough = OpenAiPassthrough::from_env_map(&lookup)?;
+        let openai_passthrough = OpenAiPassthrough::from_env_map(lookup)?;
 
         // S8a3a: the Bun sandbox bridge is optional. A hosted environment is
         // rejected at session creation when it is missing, so a `none`
