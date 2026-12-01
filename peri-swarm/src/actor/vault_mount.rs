@@ -343,7 +343,7 @@ impl<'a> VaultMounts<'a> {
             .ok_or_else(snapshot_unavailable)?;
         if binding.logical_env_id != env
             || binding.logical_id != row.logical_id
-            || !Path::new(&binding.workspace_path).is_absolute()
+            || !session::is_absolute_workspace(&binding.workspace_path)
             || binding.sandbox_id.is_empty()
         {
             return Err(snapshot_unavailable());
@@ -406,7 +406,7 @@ impl<'a> VaultMounts<'a> {
             || !session::dedicated(&identity.logical_env_id)
             || identity.root_session_id.is_empty()
             || identity.sandbox_id.is_empty()
-            || !Path::new(&identity.workspace_path).is_absolute()
+            || !session::is_absolute_workspace(&identity.workspace_path)
         {
             return Err(runtime_unavailable());
         }
@@ -479,7 +479,9 @@ impl<'a> VaultMounts<'a> {
             workspace_path: reserved.workspace_path,
         };
         let path = Path::new(&identity.workspace_path);
-        if !path.is_absolute() || identity.sandbox_id.is_empty() {
+        if !session::is_absolute_workspace(&identity.workspace_path)
+            || identity.sandbox_id.is_empty()
+        {
             bridge.close_reservation(operation_id, &identity).await?;
             return Err(snapshot_unavailable());
         }

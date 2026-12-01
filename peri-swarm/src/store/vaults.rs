@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use async_trait::async_trait;
 
@@ -199,7 +198,7 @@ pub(super) fn mount_identity_matches(
 ) -> bool {
     crate::vaults::session::dedicated(&identity.logical_env_id)
         && !identity.sandbox_id.is_empty()
-        && Path::new(&identity.workspace_path).is_absolute()
+        && crate::vaults::session::is_absolute_workspace(&identity.workspace_path)
         && root_session_id == identity.root_session_id
         && session_env_id == Some(identity.logical_env_id.as_str())
         && binding_logical_id == logical_id

@@ -900,6 +900,14 @@ Vaults 由 `peri-swarm/src/vaults`（领域、加密、快照）与 `src/http/va
   `key_id` 集合，缺失/错配 fail closed。主密钥轮换是离线 `peri-swarm vault-rekey`，
   在同一维护锁与事务内重封两表；API 的 `auth` 轮换只递增 credential revision，既有快照
   不热更新。运维步骤见 [peri-swarm README](../../peri-swarm/README.md#vault-主密钥维护)。
+- **挂载身份的 workspace 路径**：`MountIdentity.workspace_path` 是**沙箱命名空间**内的
+  POSIX 绝对路径（`<sandbox root>/<sandbox_id>/workspace`），由 Vault 桥返回，不是宿主
+  文件路径。装配与存储层只按沙箱语义判定绝对性（`vaults::session::is_absolute_workspace`：
+  以 POSIX 根开头），不得改用宿主 `std::path::Path::is_absolute()`——后者在 Windows 上要求
+  prefix + root，会把 `/workspace/env_vlt_x` 判为相对路径。Unix-only 的 wire 校验
+  （`sandbox/vault_wire.rs`）另有 `file_name`/`parent` 结构要求，同样只成立于该命名空间
+  语义。宿主原生绝对路径（如 `C:\...`）不属于该命名空间，仍按非法拒绝。宿主平台不改变
+  该契约，该值也不得传给宿主文件、进程组或排空 API。
 - **会话装配**：create 顶层 `vault_ids` 省略/`null`/`[]` 不挂载，update 省略保留、
   `null`/`[]` 清除、数组整体替换；最多 16 个，重复 ID 报 `400`。非空引用只允许
   `openai_hosted`，create 省略 `environment_id` 时生成专用 `env_vlt_` 环境并在同一
@@ -984,7 +992,9 @@ sleep/destroy 或新 boot 的空表都不能单独证明旧 run 已停。Bun 必
 sandbox 根的 `vault-scope` 与 `vault-reservations.json`，并由 provider 证明全部旧
 range 已退出，才允许重新受理。Linux 委派 cgroup v2（含 `cgroup.kill`）是当前
 证明路径；macOS detached 进程组、systemd 或无可信 range 的平台禁用 Vault 执行，
-不回退普通 sandbox。离线 `vault-drain` 的运维前置与限制见
+不回退普通 sandbox。路径判定的平台无关性（见 §4.8）不扩大执行支持范围：Windows 仍属
+“无可信 range 的平台”，由启动期 bootstrap 拒绝 Vault 执行。离线 `vault-drain` 的运维
+前置与限制见
 [peri-swarm README](../../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放)。
 
 ## 6. 运行

@@ -52,6 +52,20 @@ pub(crate) fn dedicated(id: &str) -> bool {
     id.starts_with(ENV_PREFIX)
 }
 
+/// 沙箱命名空间内 workspace 路径的绝对性。
+///
+/// `MountIdentity.workspace_path` 由 Vault 桥返回，是沙箱内的命名空间路径
+/// （`<sandbox root>/<sandbox_id>/workspace`），不是宿主文件路径；唯一真实桥
+/// （Linux 私有 UDS）只产生 POSIX 路径。宿主 `Path::is_absolute()` 在 Windows
+/// 要求 prefix + root，会把 `/workspace/env_vlt_x` 判成相对路径，因此这里按
+/// 沙箱语义判定：以 POSIX 根开头即绝对。
+///
+/// 在 Unix 上该谓词与原 `Path::is_absolute()` 等价；宿主原生绝对路径
+/// （如 `C:\...`）不属于沙箱命名空间，仍按非法拒绝。
+pub(crate) fn is_absolute_workspace(value: &str) -> bool {
+    value.starts_with('/')
+}
+
 pub(crate) fn wants_dedicated(
     enabled: bool,
     kind: EnvironmentKind,
@@ -151,3 +165,7 @@ pub(crate) fn session_error(error: VaultError) -> SwarmError {
     SwarmError::new(kind, code, error.to_string())
         .with_details(json!({ "param": param, "field": param }))
 }
+
+#[cfg(test)]
+#[path = "session_test.rs"]
+mod tests;

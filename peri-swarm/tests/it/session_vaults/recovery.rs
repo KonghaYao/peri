@@ -451,7 +451,11 @@ async fn opened_vault_needs_offline_drain_before_another_owner_can_recover() {
 
     let reports = fixture.actor.shutdown_all().await;
     assert_eq!(reports.len(), 1);
-    assert!(reports[0].complete, "原 ACP reader 和 host 未退出");
+    assert!(
+        reports[0].complete,
+        "原 ACP reader 和 host 未退出: {}",
+        reports[0].report
+    );
     assert_eq!(reports[0].session_id, original.root_session_id);
     drop(writer);
     assert_eq!(
@@ -518,5 +522,9 @@ async fn opened_vault_needs_offline_drain_before_another_owner_can_recover() {
     assert_eq!(fixture.mount_generation(id).await, Some(1));
     let reports = replacement.shutdown_all().await;
     assert_eq!(reports.len(), 1);
-    assert!(reports[0].complete, "恢复后的 ACP 宿主未退出");
+    assert!(
+        reports[0].complete,
+        "恢复后的 ACP 宿主未退出: {}",
+        reports[0].report
+    );
 }
