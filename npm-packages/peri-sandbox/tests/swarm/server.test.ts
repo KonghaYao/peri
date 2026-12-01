@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import test from 'node:test';
 import { SwarmError } from '../../src/swarm/errors.js';
+import { admitWorkspaceWrite, MAX_FILE_REQUEST_BYTES, type WriteAdmission } from '../../src/swarm/files.js';
 import { SwarmManager } from '../../src/swarm/manager.js';
 import { createSwarmRequestHandler } from '../../src/swarm/server.js';
 import { createFakeStarter, temporarySwarmRoot } from './harness.js';
@@ -277,6 +278,84 @@ test('a proxied request in flight blocks idle reclaim until its body is delivere
     assert.deepEqual(await manager.sweepIdle(), { reclaimed: ['env-inflight'], inFlight: [] });
     assert.equal(manager.get('env-inflight'), undefined);
   } finally {
+    await manager.closeAll();
+  }
+});
+
+test('a declared oversized file body is refused before the body is read', async (t) => {
+  const root = temporarySwarmRoot(t);
+  const manager = new SwarmManager({ root, startSandbox: createFakeStarter().start });
+  const handler = createSwarmRequestHandler({ manager, token: 'outer-secret' });
+  try {
+    await manager.ensure('env-body-limit');
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        controller.enqueue(new TextEncoder().encode('{}'));
+        controller.close();
+      },
+    });
+    const declared = 13 * 1024 * 1024;
+    assert.ok(declared > MAX_FILE_REQUEST_BYTES);
+    const request = authorized(`${BASE}/v1/sandboxes/env-body-limit/files`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': String(declared) },
+      body,
+      duplex: 'half',
+    } as RequestInit);
+    const oversized = await handler(request);
+    assert.equal(oversized.status, 413);
+    assert.equal(((await oversized.json()) as { error: { code: string } }).error.code, 'file_too_large');
+    // The response is produced without parsing the body: no additional pull
+    // (undici primes a stream body once when the Request is built) and the
+    // stream stays untouched.
+    assert.ok(pulls <= 1, `the handler pulled the body ${pulls} times`);
+    assert.equal(request.bodyUsed, false);
+
+    const accepted = await handler(
+      authorized(`${BASE}/v1/sandboxes/env-body-limit/files`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path: '/workspace/ok.txt', data: Buffer.from('ok').toString('base64') }),
+      }),
+    );
+    assert.equal(accepted.status, 200);
+  } finally {
+    await manager.closeAll();
+  }
+});
+
+test('an exhausted write queue answers 503', async (t) => {
+  const root = temporarySwarmRoot(t);
+  const manager = new SwarmManager({ root, startSandbox: createFakeStarter().start });
+  const handler = createSwarmRequestHandler({ manager, token: 'outer-secret' });
+  const leases: WriteAdmission[] = [];
+  try {
+    await manager.ensure('env-write-queue');
+    for (let index = 0; index < 64; index += 1) leases.push(admitWorkspaceWrite(1));
+    const rejected = await handler(
+      authorized(`${BASE}/v1/sandboxes/env-write-queue/files`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path: '/workspace/queued.txt', data: Buffer.from('x').toString('base64') }),
+      }),
+    );
+    assert.equal(rejected.status, 503);
+    assert.equal(((await rejected.json()) as { error: { code: string } }).error.code, 'write_queue_full');
+
+    for (const lease of leases) lease.release();
+    leases.length = 0;
+    const accepted = await handler(
+      authorized(`${BASE}/v1/sandboxes/env-write-queue/files`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path: '/workspace/queued.txt', data: Buffer.from('x').toString('base64') }),
+      }),
+    );
+    assert.equal(accepted.status, 200);
+  } finally {
+    for (const lease of leases) lease.release();
     await manager.closeAll();
   }
 });

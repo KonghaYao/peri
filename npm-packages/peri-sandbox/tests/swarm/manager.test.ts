@@ -126,6 +126,36 @@ test('close without data keeps bindings and removes data only when asked', async
   assert.deepEqual(unknown, { found: false, closed: false, deletedData: false });
 });
 
+test('a workspace write lease blocks deletion until it is released', async (t) => {
+  const root = temporarySwarmRoot(t);
+  const manager = new SwarmManager({ root, startSandbox: createFakeStarter().start });
+  try {
+    const entry = await manager.ensure('env-write-lease');
+    const sandboxRoot = join(manager.root, entry.sandboxId);
+    const release = await manager.acquireWorkspaceWrite('env-write-lease');
+    let settled = false;
+    const closing = manager.close('env-write-lease', { deleteData: true }).then((result) => {
+      settled = true;
+      return result;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(settled, false);
+    assert.equal(existsSync(entry.workspacePath), true);
+
+    // Release is idempotent and wakes the waiting delete exactly once.
+    release();
+    release();
+    assert.deepEqual(await closing, { found: true, closed: true, deletedData: true });
+    assert.equal(existsSync(sandboxRoot), false);
+
+    // A lease taken after the delete settled must not hang on the barrier.
+    const late = await manager.acquireWorkspaceWrite('env-write-lease');
+    late();
+  } finally {
+    await manager.closeAll();
+  }
+});
+
 test('PERI_SWARM_IDLE_MS parsing and sweep cadence', () => {
   assert.equal(DEFAULT_SWARM_IDLE_MS, 30 * 60_000);
   assert.equal(resolveSwarmIdleMs(undefined), DEFAULT_SWARM_IDLE_MS);

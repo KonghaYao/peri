@@ -17,8 +17,16 @@ import type { TestContext } from 'node:test';
 import test from 'node:test';
 import { readConfined } from '../../src/swarm/confined-read.js';
 import { writeConfined } from '../../src/swarm/confined-write.js';
-import { SwarmError } from '../../src/swarm/errors.js';
-import { listWorkspaceFiles, listWorkspaceFilesInProcess, MAX_FILE_BYTES } from '../../src/swarm/files.js';
+import { SwarmError, swarmErrorStatus } from '../../src/swarm/errors.js';
+import {
+  admitWorkspaceWrite,
+  listWorkspaceFiles,
+  listWorkspaceFilesInProcess,
+  MAX_FILE_BYTES,
+  MAX_FILE_REQUEST_BYTES,
+  type WriteAdmission,
+  writeWorkspaceFile,
+} from '../../src/swarm/files.js';
 import { SwarmManager } from '../../src/swarm/manager.js';
 import { createSwarmRequestHandler, type SwarmRequestHandler } from '../../src/swarm/server.js';
 import { createFakeStarter, type FakeStarter, temporarySwarmRoot } from './harness.js';
@@ -64,10 +72,13 @@ async function reserve(handler: SwarmRequestHandler, logicalEnvId: string): Prom
 }
 
 function postFile(logicalEnvId: string, path: string, data: string): Request {
+  const body = JSON.stringify({ path, data });
   return authorized(`${BASE}/v1/sandboxes/${encodeURIComponent(logicalEnvId)}/files`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ path, data }),
+    // A real HTTP client always declares its body size, and write admission
+    // charges an undeclared body the full request ceiling.
+    headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) },
+    body,
   });
 }
 
@@ -291,6 +302,46 @@ test('a commit into a directory moved outside the workspace is rolled back', (t)
     // bridge removes the file again relative to the still-open cwd.
     assert.equal(existsSync(join(moved, 'keep.txt')), false);
     assert.equal(existsSync(join(anchor, 'sub')), false);
+  } finally {
+    process.chdir(original);
+  }
+});
+
+test('a rollback leaves a target another writer committed alone', (t) => {
+  const anchor = mkdtempSync(join(tmpdir(), 'peri-confined-anchor-'));
+  const outside = mkdtempSync(join(tmpdir(), 'peri-confined-outside-'));
+  const original = process.cwd();
+  t.after(() => {
+    process.chdir(original);
+    rmSync(anchor, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  const moved = join(outside, 'sub');
+  try {
+    assert.throws(
+      () =>
+        writeConfined({
+          anchor,
+          components: ['sub', 'keep.txt'],
+          bytes: Buffer.from('first'),
+          hooks: {
+            afterCommit: () => {
+              // Another writer commits its own version of the target with the
+              // usual temp + rename, then the directory leaves the workspace
+              // so this write's post-commit recheck fails.
+              const cwd = process.cwd();
+              writeFileSync(join(cwd, 'external.tmp'), 'second');
+              renameSync(join(cwd, 'external.tmp'), join(cwd, 'keep.txt'));
+              renameSync(cwd, moved);
+            },
+          },
+        }),
+      isFileConflict,
+    );
+    // The rollback compares inodes: the foreign file stays, only this write's
+    // own file is ever removed.
+    assert.equal(readFileSync(join(moved, 'keep.txt'), 'utf8'), 'second');
+    assert.deepEqual(readdirSync(moved), ['keep.txt']);
   } finally {
     process.chdir(original);
   }
@@ -769,6 +820,155 @@ test('concurrent writes to one path all succeed and the last rename wins', async
     readdirSync(workspace).filter((name) => name.startsWith('.peri-')),
     [],
   );
+});
+
+test('writes to one target queue behind the active writer and reject the ninth', async (t) => {
+  const { manager, handler } = setup(t);
+  await reserve(handler, 'env-target-queue');
+  const workspace = workspaceOf(manager, 'env-target-queue');
+  const bodies = Array.from({ length: 8 }, (_, index) => `gated-${index}`);
+
+  let enteredFirst: () => void = () => undefined;
+  const firstEntered = new Promise<void>((resolve) => {
+    enteredFirst = resolve;
+  });
+  let releaseGate: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+
+  const first = writeWorkspaceFile(manager, 'env-target-queue', '/workspace/gated.txt', base64(bodies[0]), {
+    hooks: {
+      beforeSpawn: async () => {
+        enteredFirst();
+        await gate;
+      },
+    },
+  });
+  await firstEntered;
+  const queued = bodies
+    .slice(1)
+    .map((body) => writeWorkspaceFile(manager, 'env-target-queue', '/workspace/gated.txt', base64(body)));
+  // A macrotask lets every queued writer take its place in the FIFO, so the
+  // ninth write sees a full queue instead of racing the first eight.
+  await new Promise((resolve) => setImmediate(resolve));
+
+  await assert.rejects(
+    writeWorkspaceFile(manager, 'env-target-queue', '/workspace/gated.txt', base64('ninth')),
+    (error: unknown) => error instanceof SwarmError && error.code === 'write_queue_full',
+  );
+
+  releaseGate();
+  const entries = await Promise.all([first, ...queued]);
+  assert.equal(entries.length, 8);
+  for (const entry of entries) assert.equal(entry.path, '/workspace/gated.txt');
+  const content = readFileSync(join(workspace, 'gated.txt'), 'utf8');
+  assert.equal(bodies.includes(content), true, `unexpected content: ${content}`);
+  assert.deepEqual(
+    readdirSync(workspace).filter((name) => name.startsWith('.peri-')),
+    [],
+  );
+});
+
+test('write admission bounds pending requests and pending bytes', () => {
+  const isQueueFull = (error: unknown): boolean => error instanceof SwarmError && error.code === 'write_queue_full';
+
+  const requests: WriteAdmission[] = [];
+  try {
+    for (let index = 0; index < 64; index += 1) requests.push(admitWorkspaceWrite(1));
+    assert.throws(() => admitWorkspaceWrite(1), isQueueFull);
+  } finally {
+    for (const lease of requests) lease.release();
+  }
+
+  const bytes: WriteAdmission[] = [];
+  try {
+    for (let index = 0; index < 5; index += 1) bytes.push(admitWorkspaceWrite(MAX_FILE_REQUEST_BYTES));
+    // An undeclared body is charged the full request ceiling, so the sixth
+    // lease (5 x 12 MiB + 12 MiB > 64 MiB) is over budget.
+    assert.throws(() => admitWorkspaceWrite(), isQueueFull);
+  } finally {
+    for (const lease of bytes) lease.release();
+  }
+
+  // Release is idempotent and the budget recovers once leases are returned.
+  const lease = admitWorkspaceWrite(1);
+  lease.release();
+  lease.release();
+  admitWorkspaceWrite().release();
+});
+
+test('a timed-out write is an unknown outcome and releases its locks', async (t) => {
+  const { manager, handler } = setup(t);
+  await reserve(handler, 'env-write-timeout');
+  const workspace = workspaceOf(manager, 'env-write-timeout');
+
+  await assert.rejects(
+    writeWorkspaceFile(manager, 'env-write-timeout', '/workspace/slow.txt', base64('slow'), { timeoutMs: 1 }),
+    (error: unknown) => error instanceof SwarmError && error.code === 'write_outcome_unknown',
+  );
+  assert.equal(swarmErrorStatus('write_outcome_unknown'), 503);
+  assert.equal(swarmErrorStatus('write_queue_full'), 503);
+
+  // The rejection waits for the killed child to be reaped, so the child slot,
+  // the target queue and the manager lease are free only once the process is
+  // gone: the same target is writable again and the delete removes a workspace
+  // no straggler child can rebuild.
+  const accepted = await handler(postFile('env-write-timeout', '/workspace/slow.txt', base64('later')));
+  assert.equal(accepted.status, 200);
+  assert.equal(readFileSync(join(workspace, 'slow.txt'), 'utf8'), 'later');
+
+  const deleted = await handler(
+    authorized(`${BASE}/v1/sandboxes/env-write-timeout?deleteData=true`, { method: 'DELETE' }),
+  );
+  assert.equal(deleted.status, 200);
+  assert.equal(existsSync(workspace), false);
+});
+
+test('a delete waits for an in-flight write and the workspace is not rebuilt', async (t) => {
+  const { manager, handler } = setup(t);
+  await manager.ensure('env-delete-barrier');
+  const workspace = workspaceOf(manager, 'env-delete-barrier');
+
+  let entered: () => void = () => undefined;
+  const writeEntered = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let continueWrite: () => void = () => undefined;
+  const hold = new Promise<void>((resolve) => {
+    continueWrite = resolve;
+  });
+
+  const write = writeWorkspaceFile(manager, 'env-delete-barrier', '/workspace/inflight.txt', base64('inflight'), {
+    hooks: {
+      beforeSpawn: async () => {
+        entered();
+        await hold;
+      },
+    },
+  });
+  await writeEntered;
+
+  const deletion = handler(authorized(`${BASE}/v1/sandboxes/env-delete-barrier?deleteData=true`, { method: 'DELETE' }));
+  try {
+    // The delete is held by the write barrier, not merely slow.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(existsSync(workspace), true);
+  } finally {
+    // Never leave the barrier held, or the delete and the cleanup would wait.
+    continueWrite();
+  }
+  await write;
+  const deleted = await deletion;
+  assert.equal(deleted.status, 200);
+
+  // Write won: the delete removed the directory afterwards and no later write
+  // can re-create it, because the binding is gone.
+  assert.equal(existsSync(workspace), false);
+  const later = await handler(postFile('env-delete-barrier', '/workspace/later.txt', base64('later')));
+  assert.equal(later.status, 404);
+  assert.equal(await errorCode(later), 'sandbox_not_found');
+  assert.equal(existsSync(workspace), false);
 });
 
 test('base64 is validated strictly and the decoded size is capped', async (t) => {

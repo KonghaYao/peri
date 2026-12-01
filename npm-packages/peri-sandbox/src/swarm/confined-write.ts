@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import {
   type BigIntStats,
   closeSync,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -19,6 +20,7 @@ import {
   enterCwd,
   errnoOf,
   type FileIdentity,
+  identityOf,
   invalidPath,
   isWorkspaceTempName,
   sameIdentity,
@@ -133,14 +135,22 @@ function verifyLocation(anchor: string, components: readonly string[], pinned: r
   }
 }
 
+/** One temp file and the inode it was created with; the identity proves ownership later. */
+interface TemporaryFile {
+  readonly name: string;
+  readonly identity: FileIdentity;
+}
+
 /**
  * Write the bytes to a fresh, short-named temp file in the current directory
- * and return its name.
+ * and return its name and inode.
  *
  * The name is not derived from the target: a target close to NAME_MAX would
- * otherwise make the temp name itself invalid.
+ * otherwise make the temp name itself invalid. The inode is captured before the
+ * descriptor closes so a later rollback can tell this write's file apart from a
+ * file another writer renamed over the target.
  */
-function writeTemporary(bytes: Buffer): string {
+function writeTemporary(bytes: Buffer): TemporaryFile {
   for (let attempt = 0; attempt < TEMP_NAME_ATTEMPTS; attempt += 1) {
     const name = `.peri-${randomBytes(12).toString('hex')}.tmp`;
     if (!isWorkspaceTempName(name)) throw new Error('generated an invalid temporary file name.');
@@ -154,8 +164,9 @@ function writeTemporary(bytes: Buffer): string {
     try {
       writeFileSync(descriptor, bytes);
       fsyncSync(descriptor);
+      const identity = identityOf(fstatSync(descriptor, { bigint: true }));
       closeSync(descriptor);
-      return name;
+      return { name, identity };
     } catch (error) {
       try {
         closeSync(descriptor);
@@ -174,6 +185,29 @@ function writeTemporary(bytes: Buffer): string {
 }
 
 /**
+ * Best-effort cleanup after a failed post-commit recheck.
+ *
+ * An uncommitted write removes its own temp file by name. A committed write
+ * removes the target only when `(dev, ino)` still matches the temp file it
+ * renamed: the recheck is best effort, so this write's target may already have
+ * been replaced by a concurrent writer (in this process or outside it). Such a
+ * replacement stays in place, and the previous content is not restored either —
+ * the commit already replaced it.
+ */
+function rollback(committed: boolean, target: string, temporary: TemporaryFile): void {
+  try {
+    if (!committed) {
+      unlinkSync(temporary.name);
+      return;
+    }
+    const current = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    if (current !== undefined && sameIdentity(identityOf(current), temporary.identity)) unlinkSync(target);
+  } catch {
+    // Best effort; the conflict below is the primary outcome.
+  }
+}
+
+/**
  * Create or replace one regular file below a managed workspace anchor.
  *
  * Trusts no path component: every directory is opened with `O_NOFOLLOW`,
@@ -182,10 +216,16 @@ function writeTemporary(bytes: Buffer): string {
  * any level was moved or replaced, the write is rolled back relative to the
  * still-open cwd and reported as `file_conflict`.
  *
- * Concurrent writes to the same target are serialized by `rename` only for the
- * final directory entry: the last rename wins and every writer succeeds. The
- * final check therefore asserts "a regular file is there", not "my inode is
- * there"; comparing inodes would make peers delete each other's committed file.
+ * Concurrent writes to the same target commit in rename order and the last
+ * rename wins. The final check therefore asserts "a regular file is there", not
+ * "my inode is there": comparing inodes there would make peers delete each
+ * other's committed file. The caller serializes same-target writes within this
+ * bridge process only; other processes are not covered.
+ *
+ * The recheck window is best effort. When the recheck fails, the rollback
+ * removes the target only if it is still this write's inode; a target replaced
+ * by an external writer stays in place, and the previous content is not
+ * restored either (the commit already replaced it).
  *
  * Only run this in a dedicated process: it changes the process cwd.
  */
@@ -230,7 +270,7 @@ export function writeConfined(options: ConfinedWriteOptions): void {
     try {
       verifyLocation(anchor, components, pinned);
       try {
-        renameSync(temporary, target);
+        renameSync(temporary.name, target);
       } catch (error) {
         const code = errnoOf(error);
         if (code === 'ENAMETOOLONG') invalidPath('a workspace path component exceeds the platform name limit.');
@@ -254,13 +294,9 @@ export function writeConfined(options: ConfinedWriteOptions): void {
       // report 200, so a file written by a peer is success, not a conflict.
       if (!final.isFile()) conflict('workspace target changed while writing.');
     } catch (error) {
-      try {
-        // Relative to the still-open cwd: this also removes the file when the
-        // containing directory was moved outside the workspace.
-        unlinkSync(committed ? target : temporary);
-      } catch {
-        // Best effort; the conflict below is the primary outcome.
-      }
+      // Relative to the still-open cwd: this also reaches the file when the
+      // containing directory was moved outside the workspace.
+      rollback(committed, target, temporary);
       throw error;
     }
   } finally {

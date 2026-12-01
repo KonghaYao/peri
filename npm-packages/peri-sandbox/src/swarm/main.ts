@@ -1,12 +1,12 @@
 import { resolveVaultDeploymentProfile } from '../instance/settings.js';
 import { startOrdinarySandboxWithVaultSettings, startSandboxWith } from '../instance/start.js';
-import { lockVaultBoot } from './vault-boot-lock.js';
 import { providerFor } from '../runtime/provider.js';
-import { srtVaultStatus } from '../vault/srt-patch.js';
+import { providerBootProof } from '../vault/boot-proof.js';
 import { removeStoppedVaultCaRuns, requireVaultCaRoot } from '../vault/ca-directory.js';
 import { VaultRuntime } from '../vault/runtime.js';
-import { providerBootProof } from '../vault/boot-proof.js';
+import { srtVaultStatus } from '../vault/srt-patch.js';
 import { SwarmError } from './errors.js';
+import { MAX_FILE_REQUEST_BYTES } from './files.js';
 import {
   idleSweepIntervalMs,
   prepareSwarmRoot,
@@ -15,12 +15,13 @@ import {
   SwarmManager,
 } from './manager.js';
 import { createSwarmRequestHandler } from './server.js';
+import { lockVaultBoot } from './vault-boot-lock.js';
 import {
   DEFAULT_VAULT_SOCKET_PATH,
   resolveVaultSocketPath,
   startVaultServer,
-  vaultSocketParentExists,
   type VaultServer,
+  vaultSocketParentExists,
 } from './vault-server.js';
 
 const DEFAULT_BIND = '127.0.0.1:8081';
@@ -249,6 +250,11 @@ export async function main(): Promise<void> {
       port: bind.port,
       // Long MCP calls and `subscriptions/listen` streams must survive idle windows.
       idleTimeout: 255,
+      // One hard ceiling for the whole bridge. File writes are already bounded
+      // by the decoded-size limit and the write admission; a larger body can
+      // only be an oversized or abusive request, and refusing it here keeps it
+      // out of memory before the router runs.
+      maxRequestBodySize: MAX_FILE_REQUEST_BYTES,
       fetch: (request) => handler(request),
     });
   } catch (error) {
