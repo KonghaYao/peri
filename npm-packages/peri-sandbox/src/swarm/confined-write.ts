@@ -231,9 +231,12 @@ function allocateQuarantineName(): string | undefined {
  * ownership check is moved aside, detected by the second check, and restored
  * with a hard link, whose `EEXIST` semantics never replace a target another
  * writer created meanwhile. When the target already exists or the filesystem
- * cannot link, the entry stays under the private name and is never deleted; a
- * crash between the move and the restore, or after the link and before the
- * private name is removed, can leave the entry behind under that name.
+ * cannot link, the entry stays under the private name and is never deleted.
+ * A successful restore keeps that name too: unlinking by path cannot pick only
+ * the name still pointing at this inode, so it could delete a file another
+ * writer renamed there in between. Target and private name then are two hard
+ * links to one inode. A crash between the move and the restore can still leave
+ * the entry behind under that name.
  */
 function rollback(committed: boolean, target: string, temporary: TemporaryFile, hooks: ConfinedWriteHooks): void {
   try {
@@ -264,11 +267,9 @@ function rollback(committed: boolean, target: string, temporary: TemporaryFile, 
       // the private name; never replace or delete another writer's file.
       return;
     }
-    try {
-      unlinkSync(quarantine);
-    } catch {
-      // Both names now refer to the same inode; the private name is harmless.
-    }
+    // Keep the private name after a successful restore. Unlinking it by path
+    // could delete a file that another writer renamed onto that name in
+    // between; the target and this name are hard links to the same inode.
   } catch {
     // Best effort; the conflict below is the primary outcome.
   }
@@ -293,9 +294,9 @@ function rollback(committed: boolean, target: string, temporary: TemporaryFile, 
  * deletes an inode this process wrote: the target is moved to a private
  * temporary name and re-checked there, and a replacement found at that point is
  * restored with a hard link that never overwrites a newer target. The previous
- * content is not restored (the commit already replaced it), and a crash can
- * leave the moved entry under that private name — after a successful link, as a
- * second name for the same inode.
+ * content is not restored (the commit already replaced it), and a successful
+ * link keeps the moved entry under that private name as a second name for the
+ * same inode.
  *
  * Only run this in a dedicated process: it changes the process cwd.
  */

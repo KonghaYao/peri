@@ -384,7 +384,11 @@ test('a rollback puts a target replaced after the ownership check back unchanged
       isFileConflict,
     );
     assert.equal(readFileSync(join(moved, 'keep.txt'), 'utf8'), 'third');
-    assert.deepEqual(readdirSync(moved), ['keep.txt']);
+    const leftovers = readdirSync(moved).filter((name) => name !== 'keep.txt');
+    assert.equal(leftovers.length, 1, `unexpected leftovers: ${leftovers.join(', ')}`);
+    const [quarantine] = leftovers as [string];
+    assert.match(quarantine, /^\.peri-[a-f0-9]{24}\.tmp$/);
+    assert.equal(readFileSync(join(moved, quarantine), 'utf8'), 'third');
   } finally {
     process.chdir(original);
   }
