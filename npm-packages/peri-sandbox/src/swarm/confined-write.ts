@@ -2,29 +2,31 @@ import { randomBytes } from 'node:crypto';
 import {
   type BigIntStats,
   closeSync,
-  constants,
-  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import {
+  conflict,
+  cwdIdentity,
+  DIRECTORY_FLAGS,
+  directoryIdentity,
+  enterCwd,
+  errnoOf,
+  type FileIdentity,
+  invalidPath,
+  isWorkspaceTempName,
+  sameIdentity,
+  systemFailure,
+} from './confined-path.js';
 import { SwarmError } from './errors.js';
 
-/**
- * Directory opens that never follow the last component. Every path segment is
- * opened this way before it is entered, so a symlink swapped in after an
- * earlier check is a detectable failure instead of an escape.
- */
-const DIRECTORY_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const TEMP_NAME_ATTEMPTS = 5;
-/** Fixed-length temp names keep the commit independent of the target name (NAME_MAX). */
-const TEMP_NAME_PATTERN = /^\.peri-[a-f0-9]{24}\.tmp$/;
 
 /** Test-only observation points; production code passes no hooks. */
 export interface ConfinedWriteHooks {
@@ -43,65 +45,10 @@ export interface ConfinedWriteOptions {
   readonly hooks?: ConfinedWriteHooks;
 }
 
-interface FileIdentity {
-  readonly device: bigint;
-  readonly inode: bigint;
-}
-
-function errnoOf(error: unknown): string | undefined {
-  return (error as NodeJS.ErrnoException | undefined)?.code;
-}
-
-function conflict(message: string): never {
-  throw new SwarmError('file_conflict', message);
-}
-
-function invalidPath(message: string): never {
-  throw new SwarmError('invalid_file_path', message);
-}
-
-/**
- * Name-length failures are the caller's path being unsupported on this
- * platform, not a race; everything else stays an ordinary error (HTTP 500).
- */
-function systemFailure(error: unknown, message: string): never {
-  if (errnoOf(error) === 'ENAMETOOLONG') invalidPath('a workspace path component exceeds the platform name limit.');
-  throw new Error(message, { cause: error });
-}
-
 /** Path-shaped failures after entry: too-long names are 400, the rest conflicts. */
 function entryFailure(error: unknown, message: string): never {
   if (errnoOf(error) === 'ENAMETOOLONG') invalidPath('a workspace path component exceeds the platform name limit.');
   conflict(message);
-}
-
-function identityOf(stats: BigIntStats): FileIdentity {
-  return { device: stats.dev, inode: stats.ino };
-}
-
-function directoryIdentity(descriptor: number): FileIdentity {
-  return identityOf(fstatSync(descriptor, { bigint: true }));
-}
-
-function sameIdentity(left: FileIdentity, right: FileIdentity): boolean {
-  return left.device === right.device && left.inode === right.inode;
-}
-
-/** `chdir`/cwd probing failures are layout races, not internal errors. */
-function enterCwd(path: string): void {
-  try {
-    process.chdir(path);
-  } catch {
-    conflict('workspace directory changed while writing.');
-  }
-}
-
-function cwdIdentity(): FileIdentity {
-  try {
-    return identityOf(statSync('.', { bigint: true }));
-  } catch {
-    conflict('workspace directory changed while writing.');
-  }
 }
 
 function validateAnchor(anchor: string): void {
@@ -152,8 +99,8 @@ function enterDirectory(component: string, depth: number, pinned: FileIdentity[]
   try {
     const identity = directoryIdentity(descriptor);
     hooks.afterOpen?.(component, depth);
-    enterCwd(component);
-    const current = cwdIdentity();
+    enterCwd(component, 'workspace directory changed while writing.');
+    const current = cwdIdentity('workspace directory changed while writing.');
     if (!sameIdentity(current, identity)) conflict('workspace directory changed while writing.');
     pinned.push(identity);
   } finally {
@@ -196,7 +143,7 @@ function verifyLocation(anchor: string, components: readonly string[], pinned: r
 function writeTemporary(bytes: Buffer): string {
   for (let attempt = 0; attempt < TEMP_NAME_ATTEMPTS; attempt += 1) {
     const name = `.peri-${randomBytes(12).toString('hex')}.tmp`;
-    if (!TEMP_NAME_PATTERN.test(name)) throw new Error('generated an invalid temporary file name.');
+    if (!isWorkspaceTempName(name)) throw new Error('generated an invalid temporary file name.');
     let descriptor: number;
     try {
       descriptor = openSync(name, 'wx', 0o600);
@@ -258,8 +205,9 @@ export function writeConfined(options: ConfinedWriteOptions): void {
       conflict('workspace root is not a real directory.');
     }
     const anchorIdentity = directoryIdentity(anchorDescriptor);
-    enterCwd(anchor);
-    if (!sameIdentity(cwdIdentity(), anchorIdentity)) conflict('workspace root changed while writing.');
+    enterCwd(anchor, 'workspace directory changed while writing.');
+    if (!sameIdentity(cwdIdentity('workspace directory changed while writing.'), anchorIdentity))
+      conflict('workspace root changed while writing.');
     pinned.push(anchorIdentity);
 
     for (let depth = 0; depth < components.length - 1; depth += 1) {
