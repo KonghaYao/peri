@@ -1,7 +1,7 @@
 # P1：`environments.files` 固定 501，原始附件无法进入沙箱
 
-**状态**：已修复。提交 `dd956981f`、`4a1627214` 与本次修复（独立验证 F1–F6，PR #655）；
-完整验证记录见
+**状态**：已修复。提交 `dd956981f`、`4a1627214` 与本次修复（两轮独立验证：首轮
+F1–F6；第二轮 F5 残留 + F6 措辞，PR #655）；完整验证记录见
 [swarm-issue-651-2026-12-01.md](../../docs/verification/swarm-issue-651-2026-12-01.md)。
 **优先级**：P1。
 **类型**：能力缺口 / 契约未映射。
@@ -39,11 +39,11 @@
   - 网关实现官方 `POST`（仅 inline base64）与 `GET` list（limit/order/path/page），复用现有绑定与鉴权；`file_id` 变体明确返回 422 `unsupported_contract`。
   - 路径校验、原子写、符号链接拒绝、大小上限（网关解码后 4 MiB、桥 8 MiB）、分页游标、错误码映射。
   - 物理写入在宿主独立子进程内完成：逐段 `O_NOFOLLOW` 打开并 `chdir`，以 `(dev,ino)`
-    复核进入目录；提交前后逐级复核身份；目录被移出 workspace 时回滚并返回冲突。
+    复核进入目录；提交前后逐级复核身份；目录被移出 workspace 时在复核窗口内回滚并返回冲突。
   - 保留目录（`.codex`、`.managed-agents*`、`/workspace/outputs`）按 ASCII 大小写
     不敏感比较，与桥一致。
   - 同步 README、设计文档与验收记录。
-- 明确不做：`/v1/files` 与 `file_id` 存储、文件下载/删除/批量 create、环境文件持久化表或 schema 迁移、`EnvironmentInfo.files` 初始文件引用。
+- 明确不做：`/v1/files` 与 `file_id` 存储、文件下载/删除/批量 create、保留目录的 Unicode/文件系统级折叠（ASCII 折叠之外的别名，作为已知限制记录）、环境文件持久化表或 schema 迁移、`EnvironmentInfo.files` 初始文件引用。
 - 回归测试：
   - TS：`npm-packages/peri-sandbox/tests/swarm/files.test.ts`（路径矩阵、覆盖、非法 base64、超限、分页、符号链接）。
   - Rust：`peri-swarm/tests/it/openai_environments_test.rs` 替换 501 用例；`http/request_test.rs` 路径/base64/窗口解析。
@@ -53,7 +53,7 @@
 
 1. `POST .../files` inline 成功返回 `{environment_id,object:"agent.environment.file",path,size_bytes}`，物理文件落在 `sandbox.workspacePath` 下。
 2. `type:"file_id"` → 422 `unsupported_contract`，`details.field=="type"`。
-3. 路径矩阵（`..`、`//`、`\`、NUL、`.codex`、`.managed-agents*`、`/workspace/outputs`、符号链接父级、目标为目录）全部被拒绝，且不会在 workspace 之外留下文件；保留目录的大小写变体（`.Codex`、`.MANAGED-AGENTS`、`.Managed-Agents-1`、`Outputs`）同样拒绝，并发目录替换（已打开目录被换成符号链接、提交后目录被移出 workspace）返回 409 并回滚。
+3. 路径矩阵（`..`、`//`、`\`、NUL、`.codex`、`.managed-agents*`、`/workspace/outputs`、符号链接父级、目标为目录）全部被拒绝，且不会在 workspace 之外留下文件；保留目录的大小写变体（`.Codex`、`.MANAGED-AGENTS`、`.Managed-Agents-1`、`Outputs`）同样拒绝，并发目录替换（已打开目录被换成符号链接、提交后目录被移出 workspace）在复核窗口内发现时返回 409 并回滚；最后一次复核之后目录才被移出时请求仍为 200，文件随目录离开 workspace。
 4. `GET .../files` 返回 `{data,has_more,next}`，`limit 1..=100`、`order` 默认 desc、`path` 过滤、`page` 翻页不重不漏。
 5. 未知环境 → 404 `unknown_environment`；桥 404 → 404；桥不可达 → 503；不再出现 501。
 6. 解码后 >4 MiB → 413 `request_too_large`。
@@ -61,15 +61,17 @@
 ## 验证记录
 
 - 2026-12-01，基线与提交：`origin/feat/sandbox-confinement-lifecycle` =
-  `b5d152f6e`，实现提交 `dd956981f`、`4a1627214`，加本次修复（独立验证
-  F1–F6，PR #655）。完整记录见
+  `b5d152f6e`，实现提交 `dd956981f`、`4a1627214`，加本次修复（两轮独立验证
+  F1–F6 + 第二轮 F5/F6 补修，PR #655）。完整记录见
   [swarm-issue-651-2026-12-01.md](../../docs/verification/swarm-issue-651-2026-12-01.md)。
 - 独立验证发现并已修复：F1 写入 TOCTOU（改独立子进程 + `O_NOFOLLOW`/`(dev,ino)`
   复核）、F2 保留目录大小写绕过（ASCII 折叠）、F3 临时名超长（固定短随机名）、
-  F4 list 413 语义（`scan_budget_exceeded`）、F5 list 并发删除 500/503
-  （best-effort 空目录）、F6 文档同步。逐项证据与残留限制见验证记录 §4。
+  F4 list 413 语义（`scan_budget_exceeded`）、F5 list 并发删除 500/503 与替换为
+  非目录时逐条 `lstat` 的 `ENOTDIR`（best-effort 快照）、F6 文档同步（第二轮更正
+  三处过度声明）。逐项证据与残留限制见验证记录 §4。
 - TS（`npm-packages/peri-sandbox`）：`bun run typecheck` 通过；`bun run test:swarm`
-  63 passed / 1 skipped / 0 failed；本次 5 个改动文件单独 `bunx biome check` 通过；
+  首轮 63 passed / 1 skipped；第二轮补修后 64 passed / 1 skipped / 0 failed
+  （65 tests）；首轮的 5 个改动文件单独 `bunx biome check` 通过；
   全树 `bunx biome check src tests` 仍有 62 errors / 29 warnings，均为基线既有文件。
 - Rust：`./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --lib`
   587 passed / 22 ignored；`--test it` 220 passed / 8 ignored；其中
@@ -87,6 +89,7 @@
   E2E；MCP direct 首轮就绪依赖 server 已连接；环境状态依赖桥 `runId` 语义。PR base
   是 feature 分支而非 `main`，本轮未声称远端 CI/CodeRabbit 结果。
 - 残留风险：路径与目标类型检查是检查时判定；并发写同一目标按 `rename` 顺序生效
-  （最后写入者胜），不产生半写文件；目录被移出 workspace 的竞态窗口内
-  文件可能短暂存在，桥在响应前回滚；写入成功后沙箱仍可移动文件；子进程超时被 kill
-  时父进程无法回滚已提交的写入（窗口极小）。
+  （最后写入者胜），不产生半写文件；目录被移出 workspace 时，桥只能在复核窗口内
+  发现并回滚，最后一次复核之后目录才被移出时请求仍为 `200`，文件随目录离开
+  workspace；写入成功后沙箱仍可移动文件；子进程超时被 kill 时父进程无法回滚已提交
+  的写入（窗口极小）。

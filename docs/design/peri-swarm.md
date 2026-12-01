@@ -881,7 +881,7 @@ Bun 桥把字节写进绑定里的物理工作区。
   50,000 条目扫描预算，超出 → `413 request_too_large`，`details.field="page"`、
   `details.reason="scan_budget_exceeded"`（不带 `maxBytes`，避免与 create 的 4 MiB
   文件上限混淆；不返回部分页）。list 是 **best-effort 快照**：扫描期间被并发删除
-  或替换的目录按空目录处理，页不保证与并发写入线性一致；符号链接按扫描时
+  或被替换为非目录的目录不贡献条目，页不保证与并发写入线性一致；符号链接按扫描时
   `lstat` 的观察跳过。
 
 **路径规则**（网关与桥各自实现同一张表）：
@@ -892,7 +892,10 @@ Bun 桥把字节写进绑定里的物理工作区。
   `.managed-agents` 或以 `.managed-agents-` 开头；整串不得等于 `/workspace/outputs`。
   保留目录按 **ASCII 大小写不敏感** 比较（只折叠 `A-Z`），比官方 SDK 的精确匹配
   更严格：在大小写不敏感的 APFS 上 `.Codex` 与 `.codex` 是同一物理目录，网关和桥
-  必须同时拒绝两种拼写。这是物理安全规则，跨平台一致，不是官方契约的扩展字段。
+  必须同时拒绝两种拼写。它只覆盖 ASCII 别名，不是跨平台物理安全边界：APFS 把
+  长 s `ſ`（U+017F）折叠为 `s`，`.managed-agentſ` 与 `.managed-agents` 是同一
+  inode，当前两侧都放行。完整 Unicode/文件系统级折叠不在本轮范围，作为已知限制
+  记录；它是官方契约之外的本地收紧规则。
 - 物理映射：`/workspace` 是逻辑根，写入 `sandbox.workspacePath`
   （`<sandboxRoot>/<sandboxId>/workspace`）；响应只回显调用方传入的逻辑路径，桥
   不回传物理路径。`cwd` 与 `/workspace/...` 是同一目录的物理/逻辑两种引用（§4.5）。
@@ -906,8 +909,9 @@ Bun 桥把字节写进绑定里的物理工作区。
   推到上限之外。
 - 目标是符号链接或非普通文件 → `409 file_conflict`；提交使用同目录 `rename`，只
   替换该目录项、从不跟随目标链接。路径与目标类型检查是**检查时**判定：写入成功后
-  沙箱仍可自行移动/删除文件；目录被移出 workspace 的竞态窗口内文件可能短暂存在，
-  桥在响应前回滚。沙箱可写范围由 SRT 限制为 workspace/home/tmp，桥不扩大该范围。
+  沙箱仍可自行移动/删除文件。目录被移出 workspace 时，桥只能在复核窗口内发现并
+  回滚；最后一次复核之后目录才被移出时，请求仍返回 `200`，文件随目录离开
+  workspace。沙箱可写范围由 SRT 限制为 workspace/home/tmp，桥不扩大该范围。
 - 冷环境（`reserved`、`stopped` 或仅有绑定）可直接读写，不调用 `ensure`、不启动
   SRT；目录由写入方按需创建。桥只服务托管布局，`bindings.json` 里的
   `workspacePath` 不作为信任来源。

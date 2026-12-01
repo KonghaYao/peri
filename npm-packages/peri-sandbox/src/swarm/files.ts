@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { type Dirent, existsSync, lstatSync, readdirSync } from 'node:fs';
+import { type Dirent, existsSync, lstatSync, readdirSync, type Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sandboxIdPattern } from '../instance/options.js';
@@ -356,6 +356,25 @@ function emptyPage(): WorkspaceFilePage {
 }
 
 /**
+ * `lstat` one path as a best-effort snapshot.
+ *
+ * `throwIfNoEntry: false` only covers a missing leaf: an ancestor replaced by a
+ * non-directory surfaces as `ENOTDIR`, and a stale remote handle as `ESTALE`.
+ * Both mean the entry is gone from this scan's point of view and are reported
+ * as `undefined`, the same way `readDirectory` treats a vanished directory.
+ * Other errors stay ordinary errors (HTTP 500).
+ */
+function lstatOrUndefined(path: string): Stats | undefined {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ESTALE') return undefined;
+    throw new Error('cannot inspect the workspace entry', { cause: error });
+  }
+}
+
+/**
  * Read one directory as a best-effort snapshot.
  *
  * A directory removed or replaced between the parent's `lstat` and this read
@@ -378,6 +397,14 @@ export interface ListWorkspaceFilesHooks {
   readonly beforeRead?: (absolute: string) => void;
 }
 
+/**
+ * Collect regular files below `directory` as a best-effort snapshot.
+ *
+ * An entry or directory that disappears while the scan runs — deleted, or
+ * replaced by a non-directory so that its descendants no longer resolve — is
+ * skipped and contributes nothing. Errors that are not concurrent
+ * disappearance still fail the page.
+ */
 function scanWorkspace(directory: string, prefix: readonly string[], hooks: ListWorkspaceFilesHooks): ScanEntry[] {
   const entries: ScanEntry[] = [];
   let visited = 0;
@@ -388,8 +415,9 @@ function scanWorkspace(directory: string, prefix: readonly string[], hooks: List
       if (visited > MAX_LIST_ENTRIES)
         throw new SwarmError('file_too_large', `list visits more than ${MAX_LIST_ENTRIES} entries (operation: list).`);
       const childPath = join(absolute, child.name);
-      const stats = lstatSync(childPath, { throwIfNoEntry: false });
-      // Symlinks are neither returned nor followed; other special files are skipped.
+      const stats = lstatOrUndefined(childPath);
+      // Symlinks are neither returned nor followed; other special files and
+      // entries that vanished mid-scan are skipped.
       if (stats === undefined || stats.isSymbolicLink()) continue;
       const segments = [...relative, child.name];
       if (stats.isDirectory()) {
@@ -411,9 +439,13 @@ function scanWorkspace(directory: string, prefix: readonly string[], hooks: List
  * never appear. A missing filter directory is an empty page; a symlink or a
  * non-directory filter is `400 invalid_file_path`.
  *
- * The scan is a best-effort snapshot, not a linearizable view: a directory that
- * disappears while being scanned contributes nothing instead of failing the
- * page. A symlink is skipped based on the `lstat` taken during the scan.
+ * The scan is a best-effort snapshot, not a linearizable view: entries and
+ * directories that disappear while the scan runs — including a parent that was
+ * replaced by a non-directory — contribute nothing instead of failing the page.
+ * The same holds for the roots and the filter walk: a path that vanished on the
+ * way to it is an empty page, while a path that still resolves to a symlink or
+ * a non-directory keeps the existing conflict/`400` answer. A symlink is
+ * skipped based on the `lstat` taken during the scan.
  */
 export function listWorkspaceFiles(
   workspaceRoot: string,
@@ -427,17 +459,17 @@ export function listWorkspaceFiles(
   const filter = validateWorkspacePath(options.dir, { allowRoot: true });
 
   const sandboxRoot = dirname(workspaceRoot);
-  const sandboxEntry = lstatSync(sandboxRoot, { throwIfNoEntry: false });
+  const sandboxEntry = lstatOrUndefined(sandboxRoot);
   if (sandboxEntry === undefined) return emptyPage();
   if (sandboxEntry.isSymbolicLink() || !sandboxEntry.isDirectory()) layoutConflict();
-  const rootEntry = lstatSync(workspaceRoot, { throwIfNoEntry: false });
+  const rootEntry = lstatOrUndefined(workspaceRoot);
   if (rootEntry === undefined) return emptyPage();
   if (rootEntry.isSymbolicLink() || !rootEntry.isDirectory()) layoutConflict();
 
   let directory = workspaceRoot;
   for (const segment of filter) {
     directory = join(directory, segment);
-    const entry = lstatSync(directory, { throwIfNoEntry: false });
+    const entry = lstatOrUndefined(directory);
     if (entry === undefined) return emptyPage();
     if (entry.isSymbolicLink() || !entry.isDirectory())
       throw new SwarmError('invalid_file_path', 'path must be a directory inside /workspace.');

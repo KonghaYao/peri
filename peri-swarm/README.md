@@ -551,14 +551,18 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   是官方逻辑根，两者指向同一目录。create 只接受 `/workspace/` 下的普通文件路径，
   拒绝 `\`、NUL、空段、`.`、`..`、首段 `.codex`/`.managed-agents*` 与
   `/workspace/outputs`。保留目录按 **ASCII 大小写不敏感** 比较（`.Codex` 同样
-  拒绝）：这比官方 SDK 的精确匹配更严格，是跨平台一致的物理安全规则，不能依赖
-  大小写不敏感卷才生效。
+  拒绝）：这比官方 SDK 的精确匹配更严格，能拦住 `.Codex` 等 ASCII 别名，但不是
+  跨平台物理安全边界。在大小写不敏感卷（如 APFS）上，Unicode 折叠别名仍可能
+  指向保留目录：实测 `.managed-agentſ`（`ſ` 为 U+017F）与 `.managed-agents` 是
+  同一 inode，`POST /workspace/.managed-agentſ/x` 返回 `200`。完整
+  Unicode/文件系统级折叠不在本轮范围，作为已知限制记录。
 - 物理写入在宿主**独立子进程**内完成：锚点为托管根，子进程逐段以 `O_NOFOLLOW`
   打开目录并 `chdir`，用 `(dev, ino)` 复核进入的确实是刚打开的那个目录；提交前后
   再按绝对路径链逐级复核身份。任一层在窗口内被换成符号链接或另一个目录 → 回滚
   本次写入并返回 `409 file_conflict`。目录被移出 workspace 时，子进程仍以 cwd
-  相对路径删除刚 rename 的文件，因此该竞态窗口内文件可能短暂存在，但响应前会被
-  删除。同一目标的并发写按 `rename` 顺序生效（最后写入者胜），不产生半写文件；
+  相对路径删除刚 rename 的文件；但桥只能在复核窗口内发现并回滚，最后一次复核
+  之后目录才被移出时，请求仍返回 `200`，文件随目录离开 workspace，桥不再回滚。
+  同一目标的并发写按 `rename` 顺序生效（最后写入者胜），不产生半写文件；
   因此最终检查只要求目标仍是已复核目录内的普通文件，不再比较 inode。
   临时文件使用固定短随机名（`.peri-<24 hex>.tmp`），不派生自目标名。
 - 目标是符号链接或非普通文件 → `409 file_conflict`；提交使用 `rename`，只替换
@@ -573,8 +577,8 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   50,000 条目扫描预算超出时是 `413` + `details.field="page"` +
   `details.reason="scan_budget_exceeded"`（不带 `maxBytes`），与 create 的 4 MiB
   文件上限区分。list 只列普通文件，符号链接既不返回也不跟随；过滤目录不存在返回
-  空页。list 是 **best-effort 快照**：扫描期间被并发删除的目录按空目录处理，不
-  保证与写入线性一致；符号链接按扫描时的 `lstat` 判定。
+  空页。list 是 **best-effort 快照**：扫描期间被并发删除或被替换为非目录的目录
+  不贡献条目，不保证与写入线性一致；符号链接按扫描时的 `lstat` 判定。
 - 公开 `cwd` 是工具实际执行目录：hosted 会话有绑定时等于 `sandbox.workspacePath`；
   `environment=none` 或无绑定时回落网关工作目录。存储行 `cwd`（`session/new.cwd`
   与重复 create 的冲突判定）仍是网关工作目录，不随投影改变。

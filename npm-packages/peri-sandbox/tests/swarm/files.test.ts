@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import test from 'node:test';
 import { writeConfined } from '../../src/swarm/confined-write.js';
@@ -391,6 +391,50 @@ test('list tolerates a directory removed while scanning', async (t) => {
   const response = await handler(getFiles('env-list-race', '?order=asc'));
   assert.equal(response.status, 200);
   assert.deepEqual(((await response.json()) as FilePage).data, [{ path: '/workspace/keep.txt', sizeBytes: 4 }]);
+});
+
+test('list tolerates a directory replaced by a file while scanning', async (t) => {
+  const { manager, handler } = setup(t);
+  await reserve(handler, 'env-list-replaced');
+  const workspace = workspaceOf(manager, 'env-list-replaced');
+  const target = join(workspace, 'target');
+  const moved = join(workspace, 'target-moved');
+  mkdirSync(join(target, 'a'), { recursive: true, mode: 0o700 });
+  mkdirSync(join(target, 'b'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(target, 'a', 'one.txt'), 'one');
+  writeFileSync(join(target, 'b', 'two.txt'), 'two');
+
+  // Baseline: a static scan of the filter directory is sorted and unchanged.
+  assert.deepEqual(
+    listWorkspaceFiles(workspace, { dir: '/workspace/target', order: 'asc', limit: 20, after: null }).data,
+    [
+      { path: '/workspace/target/a/one.txt', sizeBytes: 3 },
+      { path: '/workspace/target/b/two.txt', sizeBytes: 3 },
+    ],
+  );
+
+  // Both children are observed by the `readdir` of `target`; the hook fires on
+  // the first child recursion and replaces `target` with a regular file. The
+  // remaining sibling's `lstat` then fails with ENOTDIR instead of ENOENT, so
+  // this covers the error `throwIfNoEntry: false` does not swallow.
+  let replaced = false;
+  const page = listWorkspaceFiles(
+    workspace,
+    { dir: '/workspace/target', order: 'asc', limit: 20, after: null },
+    {
+      beforeRead: (absolute) => {
+        if (replaced || dirname(absolute) !== target) return;
+        replaced = true;
+        renameSync(target, moved);
+        writeFileSync(target, 'replaced');
+      },
+    },
+  );
+  assert.equal(replaced, true);
+  assert.equal(statSync(target).isFile(), true);
+  // The listing is a best-effort snapshot: the vanished directory contributes
+  // nothing and the page stays a success instead of surfacing ENOTDIR.
+  assert.deepEqual(page, { data: [], hasMore: false, next: null });
 });
 
 test('an existing regular file is replaced atomically', async (t) => {
