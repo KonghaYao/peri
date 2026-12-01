@@ -126,6 +126,171 @@ async fn session_title_from_tui_mailbox_delivery() {
     assert_delivered_input_names_session(true).await;
 }
 
+#[tokio::test]
+async fn replay_route_suppresses_automatic_naming() {
+    let title_calls = Arc::new(AtomicUsize::new(0));
+    let seen = title_calls.clone();
+    let main_calls = Arc::new(AtomicUsize::new(0));
+    let main_seen = main_calls.clone();
+    let mut server = mockito::Server::new_async().await;
+    let mock = server.mock("POST", mockito::Matcher::Any)
+        .with_header("content-type", "text/event-stream")
+        .with_body_from_request(move |req| {
+            let text = if req.utf8_lossy_body().unwrap().contains("<session_title_directive>") {
+                seen.fetch_add(1, Ordering::SeqCst);
+                json!({"title": TITLE}).to_string()
+            } else {
+                main_seen.fetch_add(1, Ordering::SeqCst);
+                "done".to_owned()
+            };
+            let frame = json!({"id":"replay-title", "choices":[{"index":0, "delta":{"content":text}, "finish_reason":"stop"}]});
+            format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()
+        }).create_async().await;
+    let url = server.url();
+    let route = peri_acp_types::model::ModelTransportRoute::try_new(
+        url::Url::parse(&url).unwrap(),
+        "test-run",
+    )
+    .unwrap();
+    let h = ActivationHarness::assemble_with_route(&url, server, mock, Some(route)).await;
+
+    let response = crate::host::dispatch_prompt_turn(
+        json!({"sessionId": h.session_id, "message": {"role": "user", "content": QUESTION}}),
+        crate::host::PromptOrigin::User,
+        None,
+        &h.sessions,
+        &h.locks,
+        &h.transport,
+        &h.cfg,
+        &h.sender,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response["stopReason"], "end_turn");
+    assert_eq!(main_calls.load(Ordering::SeqCst), 1);
+
+    // A title worker would call the model immediately after delivery; give it that window.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        title_calls.load(Ordering::SeqCst),
+        0,
+        "an explicit replay route must not issue an unrecorded automatic naming call"
+    );
+    assert!(
+        h.cfg
+            .session_resources
+            .load_session_meta(&h.session_id)
+            .await
+            .unwrap()
+            .title
+            .is_none(),
+        "replay must leave the session unnamed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_generated_title_is_rejected_by_an_existing_title() {
+    use peri_acp_types::session_resources::SessionMetaPatch;
+
+    let (seen, started) = tokio::sync::oneshot::channel();
+    let seen = std::sync::Mutex::new(Some(seen));
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let mut server = mockito::Server::new_async().await;
+    let mock = server.mock("POST", mockito::Matcher::Any)
+        .with_header("content-type", "text/event-stream")
+        .with_body_from_request(move |req| {
+            let text = if req.utf8_lossy_body().unwrap().contains("<session_title_directive>") {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if let Some(seen) = seen.lock().unwrap().take() {
+                    let _ = seen.send(());
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                }
+                json!({"title": TITLE}).to_string()
+            } else {
+                "done".to_owned()
+            };
+            let frame = json!({"id":"late-title", "choices":[{"index":0, "delta":{"content":text}, "finish_reason":"stop"}]});
+            format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()
+        }).create_async().await;
+    let url = server.url();
+    let h = ActivationHarness::assemble(&url, server, mock).await;
+    let slot = h
+        .sessions
+        .lock()
+        .await
+        .get_mut(&h.session_id)
+        .unwrap()
+        .title
+        .get_or_insert_with(Default::default)
+        .slot
+        .clone();
+    let naming = crate::host::session_title::SessionTitle::new(
+        slot.clone(),
+        &h.session_id,
+        &h.cfg,
+        &h.transport,
+    );
+    naming.observe(&MessageContent::text(QUESTION));
+    drop(naming);
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // A manual title lands through the store while generation is still in flight. This path
+    // does not cancel the worker (unlike `session/rename`), so the late result really reaches
+    // the commit point.
+    let manual = "My release notes";
+    h.cfg
+        .session_resources
+        .update_session_meta(
+            &h.session_id,
+            &SessionMetaPatch {
+                title: Some(Some(manual.to_owned())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while Arc::strong_count(&slot) > 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the stale worker should settle");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the generated result must have reached the commit point"
+    );
+    let names: Vec<_> = h
+        .recorded
+        .notifications()
+        .iter()
+        .filter_map(|(_, p)| p["update"]["title"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        names.is_empty(),
+        "a rejected late title must not be published"
+    );
+    assert_eq!(
+        h.cfg
+            .session_resources
+            .load_session_meta(&h.session_id)
+            .await
+            .unwrap()
+            .title
+            .as_deref(),
+        Some(manual)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_title_in_flight_cannot_replace_manual_rename() {
     let (seen, started) = tokio::sync::oneshot::channel();

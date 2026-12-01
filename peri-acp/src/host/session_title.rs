@@ -123,6 +123,13 @@ impl SessionTitle {
     }
 
     pub(crate) fn observe(&self, content: &MessageContent) {
+        // Explicit replay routes only serve the user actions that were recorded. Automatic
+        // naming is an unrecorded background model call, so replay cannot bind it; skipping it
+        // keeps the turn deterministic. Manual `session/rename` and the existing-title
+        // precedence in `generate` are unaffected.
+        if self.route.is_some() {
+            return;
+        }
         if self.slot.stop.is_cancelled() {
             return;
         }

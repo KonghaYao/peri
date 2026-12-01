@@ -127,7 +127,7 @@ async fn run_print_with_args(
                 // 会话收摊只能等预测自身超时（30s）或协作宽限（5s）耗尽后强杀，
                 // 进程退出因此被顶到预算边缘。
                 // 空文本应答让 prediction 动作集为空（不改会话元数据），且不推进 step。
-                if is_prediction_request(&body) {
+                if is_background_helper(&body) {
                     let frames = sse_frames(&[
                         (
                             "message_start",
@@ -375,12 +375,13 @@ fn sse_frames(events: &[(&str, Value)]) -> String {
         .collect()
 }
 
-/// 区分 prediction 调用与用例的 step 序列：prediction 指令由
-/// `build_prediction_directive` 生成，`execute_prediction` 把它作为 system 消息注入；
-/// Anthropic wire 格式下 system 在顶层 `system` 字段（不在 `messages[0]`），故整体扫描。
+/// 区分后台辅助调用（prediction / 会话标题）与用例的 step 序列：两者的指令由
+/// `build_prediction_directive` / 标题提示词注入；Anthropic wire 格式下 system 在顶层
+/// `system` 字段（不在 `messages[0]`），故整体扫描。
 #[must_use]
-fn is_prediction_request(body: &Value) -> bool {
-    body.to_string().contains("<prediction_directive>")
+fn is_background_helper(body: &Value) -> bool {
+    let text = body.to_string();
+    text.contains("<prediction_directive>") || text.contains("<session_title_directive>")
 }
 
 /// 回一次应答并关闭连接（provider 侧不用 keep-alive）。
