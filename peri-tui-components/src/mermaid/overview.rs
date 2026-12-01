@@ -3,6 +3,12 @@
 //! 概览只引用原图的有向边，不按节点顺序补连线；完整图与源码始终保留在详情。
 //! 分组关系按 `node_to_subgraph()` 的**最内层**归属计算，嵌套组单独列出，
 //! 未归组节点使用节点标签作为端点。
+//!
+//! PR3 边界：语义概览只服务 flowchart。limu 0.2.1 的 `Scene` 没有边端点与父子组，
+//! 从几何或边 id 反解不可靠，因此 sequence/block 等非 flowchart 的 limu 帧不做
+//! 语义概览，超行时由 `engine.rs` 裁剪为前 20 行 + `Clipped` 提示。只有在 limu
+//! 公开只读语义视图、出现「mermaid-text 解析失败但 limu 能画且必须给概览」的
+//! 真实语法、或第二批图型要求概览时才重启 Peri 侧语义层。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
