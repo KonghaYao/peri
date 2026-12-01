@@ -24,6 +24,7 @@ import {
   listWorkspaceFilesInProcess,
   MAX_FILE_BYTES,
   MAX_FILE_REQUEST_BYTES,
+  validateListingKey,
   type WriteAdmission,
   writeWorkspaceFile,
 } from '../../src/swarm/files.js';
@@ -341,6 +342,48 @@ test('a rollback leaves a target another writer committed alone', (t) => {
     // The rollback compares inodes: the foreign file stays, only this write's
     // own file is ever removed.
     assert.equal(readFileSync(join(moved, 'keep.txt'), 'utf8'), 'second');
+    assert.deepEqual(readdirSync(moved), ['keep.txt']);
+  } finally {
+    process.chdir(original);
+  }
+});
+
+test('a rollback puts a target replaced after the ownership check back unchanged', (t) => {
+  const anchor = mkdtempSync(join(tmpdir(), 'peri-confined-anchor-'));
+  const outside = mkdtempSync(join(tmpdir(), 'peri-confined-outside-'));
+  const original = process.cwd();
+  t.after(() => {
+    process.chdir(original);
+    rmSync(anchor, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  const moved = join(outside, 'sub');
+  try {
+    assert.throws(
+      () =>
+        writeConfined({
+          anchor,
+          components: ['sub', 'keep.txt'],
+          bytes: Buffer.from('first'),
+          hooks: {
+            // The directory leaves the workspace so this write's post-commit
+            // recheck fails.
+            afterCommit: () => renameSync(process.cwd(), moved),
+            beforeCommittedRollback: () => {
+              // Another writer replaces the target after the rollback already
+              // confirmed the inode, so deleting by path right here would lose
+              // that writer's file. The rollback must move the entry aside,
+              // re-check it, and put the replacement back. Relative paths
+              // reach the moved directory the same way the rollback does:
+              // `process.cwd()` still reports the pre-rename path here.
+              writeFileSync('third.tmp', 'third');
+              renameSync('third.tmp', 'keep.txt');
+            },
+          },
+        }),
+      isFileConflict,
+    );
+    assert.equal(readFileSync(join(moved, 'keep.txt'), 'utf8'), 'third');
     assert.deepEqual(readdirSync(moved), ['keep.txt']);
   } finally {
     process.chdir(original);
@@ -853,12 +896,23 @@ test('writes to one target queue behind the active writer and reject the ninth',
   // ninth write sees a full queue instead of racing the first eight.
   await new Promise((resolve) => setImmediate(resolve));
 
-  await assert.rejects(
-    writeWorkspaceFile(manager, 'env-target-queue', '/workspace/gated.txt', base64('ninth')),
-    (error: unknown) => error instanceof SwarmError && error.code === 'write_queue_full',
-  );
-
-  releaseGate();
+  const ninth = writeWorkspaceFile(manager, 'env-target-queue', '/workspace/gated.txt', base64('ninth'));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const admitted = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('the ninth write was admitted instead of rejected')), 5_000);
+  });
+  try {
+    await assert.rejects(
+      Promise.race([ninth, admitted]),
+      (error: unknown) => error instanceof SwarmError && error.code === 'write_queue_full',
+    );
+  } finally {
+    // Release before draining: a failed assertion must not leave the first
+    // write (and everything queued behind it) admitting forever.
+    clearTimeout(timer);
+    releaseGate();
+    await Promise.allSettled([first, ...queued, ninth]);
+  }
   const entries = await Promise.all([first, ...queued]);
   assert.equal(entries.length, 8);
   for (const entry of entries) assert.equal(entry.path, '/workspace/gated.txt');
@@ -1071,6 +1125,18 @@ test('listing sorts, filters, paginates and skips symlinks', async (t) => {
     assert.equal(response.status, 400, query);
     assert.equal(await errorCode(response), 'invalid_request', query);
   }
+});
+
+test('validateListingKey accepts the longest possible key and rejects one more character', () => {
+  // 128 components of NAME_MAX (255), plus their separators and `/workspace`.
+  const segments = Array.from({ length: 128 }, () => 'a'.repeat(255));
+  const key = `/workspace/${segments.join('/')}`;
+  assert.equal(key.length, 32_778);
+  assert.deepEqual(validateListingKey(key), segments);
+  assert.throws(
+    () => validateListingKey(`${key}a`),
+    (error: unknown) => error instanceof SwarmError && error.code === 'invalid_request',
+  );
 });
 
 test('file routes report sandbox_not_found for unknown environments', async (t) => {

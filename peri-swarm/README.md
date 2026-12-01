@@ -538,7 +538,7 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
 | `GET` | `/v1/agents/environments` | 官方 `environments.list`：`after`（上一页末项 `id`，排他）、`order`（默认 `desc`）、`limit`（1..=100，默认 20）、`type`（只接受 `openai_hosted`）；响应 `CursorPage<EnvironmentInfo>`：`{object:"list",data,first_id,last_id,has_more}`；未知 query → `400 invalid_query` |
 | `GET` | `/v1/agents/environments/{environmentId}` | 官方 `environments.retrieve`：`EnvironmentInfo`；本部署未预留 → `404 unknown_environment` |
 | `DELETE` | `/v1/agents/environments/{environmentId}` | Peri 扩展：仅停止未被 hosted session 引用的环境并移除绑定，保留数据；`200 {id,object:"agent.environment.deleted",deleted:true}`；未知或已删除 → `404 unknown_environment`，有引用 → `409 environment_in_use`，桥失败 → `503 sandbox_bridge_unavailable` |
-| `POST` | `/v1/agents/environments/{environmentId}/files` | `environments.files.create`：只接受 `{type:"inline",path:"/workspace/...",data:"<标准 base64>"}`；同路径替换普通文件，成功 `200` 返回 `{environment_id,object:"agent.environment.file",path,size_bytes}`。`type:"file_id"` → `422 unsupported_contract`（`details.resource="environments.files"`、`reason="files_api_unavailable"`）；HTTP body > 12 MiB → `413 file_too_large`（不读 body） |
+| `POST` | `/v1/agents/environments/{environmentId}/files` | `environments.files.create`：只接受 `{type:"inline",path:"/workspace/...",data:"<标准 base64>"}`；同路径替换普通文件，成功 `200` 返回 `{environment_id,object:"agent.environment.file",path,size_bytes}`。`type:"file_id"` → `422 unsupported_contract`（`details.resource="environments.files"`、`reason="files_api_unavailable"`） |
 | `GET` | `/v1/agents/environments/{environmentId}/files` | `environments.files.list`：`limit`（1..=100，默认 20）、`order`（`asc`/`desc`，默认 `desc`）、`path`（默认且允许恰好 `/workspace`）、`page`（不透明游标，网关原样透传，桥按 listing key 校验）；响应 `{data,has_more,next}`，条目同 create |
 
 - 状态直接来自 Bun `GET /v1/sandboxes/{logicalEnvId}`：`reserved` 且无 `runId`
@@ -564,13 +564,19 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   之后目录才被移出时，请求仍返回 `200`，文件随目录离开 workspace，桥不再回滚。
 - 并发与回滚所有权：同一目标按 `(sandboxId, 逻辑路径)` 在桥进程内 FIFO 串行，最终
   内容为 last-rename-wins，不产生半写文件；成功的最终检查只要求目标是已复核目录内
-  的普通文件，不比较 inode。提交后复核失败的回滚才比较所有权：只有目标 `(dev,ino)`
-  仍等于本次临时文件才 `unlink`，被并发或外部写者替换的目标保留。回滚不恢复原内容；
-  串行化只覆盖本桥进程，外部写者与多副本不协调。临时文件使用固定短随机名
-  （`.peri-<24 hex>.tmp`），不派生自目标名；list 不返回该形状的条目。
+  的普通文件，不比较 inode。提交后复核失败的回滚才比较所有权：先用 `(dev,ino)`
+  判断目标是否仍是本次临时文件，不是则原样保留；是则把该目录项原子移动到同目录的
+  `.peri-<24 hex>.tmp` 私有名，复核移动后的 inode 仍属于本次写入才删除。所有权检查
+  之后才落地的替换会被移动到私有名复核，确认不是本次写入后放回原名；放回失败
+  （目标已被重建等）时保留在私有名下，绝不删除。回滚不恢复原内容；串行化只覆盖本
+  桥进程，外部写者与多副本不协调；进程在移动与放回之间崩溃时，条目可能留在私有
+  临时名下。临时名固定为 `.peri-<24 hex>.tmp`，不派生自目标名；list 不返回该形状
+  的条目。
 - 准入与队列：active+waiting 最多 64 个写请求、64 MiB 声明字节（未声明
   `content-length` 按 12 MiB 计费），超限 → `503 write_queue_full`；同一目标
-  active+waiting 达 8，第 9 个写请求 → `503 write_queue_full`。不同目标不互相阻塞。
+  active+waiting 达 8，第 9 个写请求 → `503 write_queue_full`。不同目标不共享目标
+  FIFO，但所有写请求共享全局准入（64 请求 / 64 MiB 声明字节）与 4 个 confined 写子
+  进程槽位；4 个槽位占满时，第 5 个不同目标的写入也会等待。
 - 删除屏障：写请求持有 lease；桥 `DELETE /v1/sandboxes/{id}?deleteData=true` 与
   `closeAll` 在删除任何数据前等待在途写。delete 先赢 → 写复查绑定得到 404；
   写先赢 → delete 等写完成后删除，目录不会被重建。
@@ -615,8 +621,8 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   `details.field="page"` + `details.reason="scan_budget_exceeded"`（不带
   `maxBytes`），与 create 的 4 MiB 文件上限区分。list 只返回普通文件条目；条目本身
   是符号链接时不返回，读路径不跟随 symlink；过滤目录不存在返回空页。list 是
-  **best-effort 快照**：扫描期间被并发删除或被替换为普通文件的目录不贡献条目，
-  不保证与写入线性一致。
+  **best-effort 快照**：每个子目录只在子树读完后复核一次；该复核之后或扫描其他
+  兄弟目录期间发生的删除/替换，已读条目仍可能出现在本页；不保证与写入线性一致。
 - 公开 `cwd` 是工具实际执行目录：hosted 会话有绑定时等于 `sandbox.workspacePath`；
   `environment=none` 或无绑定时回落网关工作目录。存储行 `cwd`（`session/new.cwd`
   与重复 create 的冲突判定）仍是网关工作目录，不随投影改变。

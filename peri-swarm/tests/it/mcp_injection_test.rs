@@ -353,10 +353,12 @@ async fn wait_for_mcp_ready(
 ) -> (bool, Value) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let projection = match service.mcp_server_list(logical_id).await {
-            Ok(projection) => projection,
-            Err(error) => json!({ "error": error.to_string() }),
-        };
+        let projection =
+            match tokio::time::timeout_at(deadline, service.mcp_server_list(logical_id)).await {
+                Ok(Ok(projection)) => projection,
+                Ok(Err(error)) => json!({ "error": error.to_string() }),
+                Err(_) => return (false, json!({ "error": "mcp/list timed out" })),
+            };
         let ready = projection["servers"].as_array().is_some_and(|servers| {
             servers.iter().any(|entry| {
                 entry["name"].as_str() == Some(server)

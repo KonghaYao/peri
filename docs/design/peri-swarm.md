@@ -888,7 +888,8 @@ Bun 桥把字节写进绑定里的物理工作区。
   单次 list 有 50,000 条目扫描预算，超出 → `413 request_too_large`，
   `details.field="page"`、`details.reason="scan_budget_exceeded"`（不带 `maxBytes`，
   避免与 create 的 4 MiB 文件上限混淆；不返回部分页）。list 是 **best-effort 快照**：
-  扫描期间被并发删除或被替换为普通文件的目录不贡献条目，页不保证与并发写入线性一致。
+  每个子目录在子树读完后复核一次；该复核之后才发生的删除/替换，或在扫描其他兄弟
+  目录期间发生的替换，已读条目仍可能出现在本页；页不保证与并发写入线性一致。
 - **读子进程隔离**：list 在宿主专用子进程中执行
   （`npm-packages/peri-sandbox/src/swarm/confined-read.ts`，入口
   `confined-read-child.ts`）。从托管根锚点逐段 `open(O_NOFOLLOW|O_DIRECTORY)`
@@ -912,11 +913,6 @@ Bun 桥把字节写进绑定里的物理工作区。
   移动仍 `200`”同类。`ESTALE` 未实测；`chdir` 后身份不符的窗口没有确定性测试
   钩子；Windows 不支持。保留目录的 Unicode/文件系统折叠限制不变
   （`.managed-agentſ` 等仍不是安全边界）。
-- **确定性探针**（已实跑）：`beforeRead` 把 `/workspace/target` 换成外部目录的
-  symlink → 页只含 `keep.txt`，`secret-host.txt` 不出现；`afterOpen` 替换 →
-  跳过；`afterList` 同父目录 rename+替换 → 丢弃子树且 `200`；静态 symlink 父级
-  不返回外部条目，`path=/workspace/escape` → `400`，`workspace` 变 symlink →
-  `409`。
 - **代价**：每次 list 在子进程内整树同步枚举（`MAX_LIST_ENTRIES = 50,000`），
   父进程排序、应用游标后切片；单页成本 O(树大小)，CodeRabbit #9 未修，见
   [P2：list 扫描性能](../../spec/issues/2026-12-01-p2-swarm-list-scan-performance.md)。
@@ -945,12 +941,17 @@ Bun 桥把字节写进绑定里的物理工作区。
 - **并发与回滚所有权**：同一目标按 `(sandboxId, 逻辑路径)` 在桥进程内 FIFO 串行，
   最终内容为 last-rename-wins，不产生半写文件。成功的最终检查只要求目标是已复核
   目录内的普通文件，不比较 inode（比较会让并发写互相删除对方刚提交的文件）；
-  提交后复核失败的回滚才比较所有权：只有目标 `(dev,ino)` 仍等于本次临时文件才
-  `unlink`，被并发或外部写者替换的目标保留。回滚不恢复原内容；串行化只覆盖本桥
-  进程，外部写者与多副本不协调。
+  提交后复核失败的回滚才比较所有权：先用 `(dev,ino)` 判断目标是否仍是本次临时
+  文件，不是则原样保留；是则把该目录项原子移动到同目录的 `.peri-<24 hex>.tmp`
+  私有名，复核移动后的 inode 仍属于本次写入才删除。所有权检查之后才落地的替换会
+  被移动到私有名复核，确认不是本次写入后放回原名；放回失败（目标已被重建等）时
+  保留在私有名下，绝不删除。回滚不恢复原内容；串行化只覆盖本桥进程，外部写者与
+  多副本不协调；进程在移动与放回之间崩溃时，条目可能留在私有临时名下。
 - **准入与队列**：active+waiting 最多 64 个写请求、64 MiB 声明字节（未声明
   `content-length` 按 12 MiB 计费），超限 → `503 write_queue_full`；同一目标
-  active+waiting 达 8，第 9 个写请求 → `503 write_queue_full`。不同目标不互相阻塞。
+  active+waiting 达 8，第 9 个写请求 → `503 write_queue_full`。不同目标不共享目标
+  FIFO，但所有写请求共享全局准入（64 请求 / 64 MiB 声明字节）与 4 个 confined 写子
+  进程槽位；4 个槽位占满时，第 5 个不同目标的写入也会等待。
 - **删除屏障**：写请求持有 lease；桥 `DELETE /v1/sandboxes/{id}?deleteData=true`
   与 `closeAll` 在删除任何数据前等待在途写。delete 先赢 → 写复查绑定得到 `404`；
   写先赢 → delete 等写完成后删除，目录不会被重建。
@@ -977,8 +978,10 @@ Bun 桥把字节写进绑定里的物理工作区。
 | 桥 `413`（list） | `413 request_too_large`，`details.field="page"`、`details.reason="scan_budget_exceeded"`（无 `maxBytes`） |
 | 桥其余状态（如 500/503，含 `503 write_queue_full`/`write_outcome_unknown`） | `503 sandbox_bridge_unavailable`，`details.upstreamStatus`/`details.upstreamCode` 保留 |
 
-桥内部的 `409 file_conflict` 在网关是 `400 invalid_request`，调用方看到的文件面状态
-只有 `400`/`413`/`503`，不会看到桥的 409（CodeRabbit #14）。
+桥内部的 `409 file_conflict` 在网关是 `400 invalid_request`，调用方不会看到桥的 409
+（CodeRabbit #14）。上表只列错误到网关响应的映射，不是文件面的全部响应：本部署
+无绑定仍是 `404 unknown_environment`，create 的 `type:"file_id"` 仍是
+`422 unsupported_contract`。
 
 **明确不做**：`/v1/files`（Files API）与 `file_id` 存储；二进制下载、删除或批量
 create；目录条目；环境文件持久化表；`EnvironmentInfo.files` 初始文件引用（该字段

@@ -129,10 +129,11 @@ test('close without data keeps bindings and removes data only when asked', async
 test('a workspace write lease blocks deletion until it is released', async (t) => {
   const root = temporarySwarmRoot(t);
   const manager = new SwarmManager({ root, startSandbox: createFakeStarter().start });
+  let release: (() => void) | undefined;
   try {
     const entry = await manager.ensure('env-write-lease');
     const sandboxRoot = join(manager.root, entry.sandboxId);
-    const release = await manager.acquireWorkspaceWrite('env-write-lease');
+    release = await manager.acquireWorkspaceWrite('env-write-lease');
     let settled = false;
     const closing = manager.close('env-write-lease', { deleteData: true }).then((result) => {
       settled = true;
@@ -152,6 +153,9 @@ test('a workspace write lease blocks deletion until it is released', async (t) =
     const late = await manager.acquireWorkspaceWrite('env-write-lease');
     late();
   } finally {
+    // Release is idempotent: a failed assertion above must not leave the lease
+    // holding `closeAll` on the delete barrier.
+    release?.();
     await manager.closeAll();
   }
 });

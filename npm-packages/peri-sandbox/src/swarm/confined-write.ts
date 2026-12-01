@@ -36,6 +36,11 @@ export interface ConfinedWriteHooks {
   afterOpen?: (component: string, depth: number) => void;
   /** After `rename` committed the target, before the final location recheck. */
   afterCommit?: () => void;
+  /**
+   * After the rollback confirmed the target is still this write's inode,
+   * before the entry is moved to a private name for the second check.
+   */
+  beforeCommittedRollback?: () => void;
 }
 
 export interface ConfinedWriteOptions {
@@ -142,6 +147,19 @@ interface TemporaryFile {
 }
 
 /**
+ * Generate one private temporary name for the current directory.
+ *
+ * The name is not derived from the target: a target close to NAME_MAX would
+ * otherwise make the temp name itself invalid. Callers create the entry
+ * exclusively and retry on collision.
+ */
+function temporaryName(): string {
+  const name = `.peri-${randomBytes(12).toString('hex')}.tmp`;
+  if (!isWorkspaceTempName(name)) throw new Error('generated an invalid temporary file name.');
+  return name;
+}
+
+/**
  * Write the bytes to a fresh, short-named temp file in the current directory
  * and return its name and inode.
  *
@@ -152,8 +170,7 @@ interface TemporaryFile {
  */
 function writeTemporary(bytes: Buffer): TemporaryFile {
   for (let attempt = 0; attempt < TEMP_NAME_ATTEMPTS; attempt += 1) {
-    const name = `.peri-${randomBytes(12).toString('hex')}.tmp`;
-    if (!isWorkspaceTempName(name)) throw new Error('generated an invalid temporary file name.');
+    const name = temporaryName();
     let descriptor: number;
     try {
       descriptor = openSync(name, 'wx', 0o600);
@@ -185,23 +202,58 @@ function writeTemporary(bytes: Buffer): TemporaryFile {
 }
 
 /**
+ * Allocate an unused private name for the rollback quarantine, or `undefined`
+ * when every attempt collided.
+ */
+function allocateQuarantineName(): string | undefined {
+  for (let attempt = 0; attempt < TEMP_NAME_ATTEMPTS; attempt += 1) {
+    const name = temporaryName();
+    if (lstatSync(name, { bigint: true, throwIfNoEntry: false }) === undefined) return name;
+  }
+  return undefined;
+}
+
+/**
  * Best-effort cleanup after a failed post-commit recheck.
  *
  * An uncommitted write removes its own temp file by name. A committed write
- * removes the target only when `(dev, ino)` still matches the temp file it
- * renamed: the recheck is best effort, so this write's target may already have
- * been replaced by a concurrent writer (in this process or outside it). Such a
- * replacement stays in place, and the previous content is not restored either —
- * the commit already replaced it.
+ * first confirms the target still is this write's inode, then moves the
+ * directory entry to a private name and re-checks it there: Node cannot unlink
+ * by inode, so deleting by path right after the check would remove a file that
+ * another writer renamed over the target in between. Only an inode this
+ * process wrote is ever unlinked. A replacement that slipped in after the
+ * ownership check is moved aside, detected by the second check, and renamed
+ * back unchanged; when the target was recreated meanwhile the entry stays
+ * under the private name and is never deleted. A crash between the move and
+ * the decision can leave the entry behind under that private name.
  */
-function rollback(committed: boolean, target: string, temporary: TemporaryFile): void {
+function rollback(committed: boolean, target: string, temporary: TemporaryFile, hooks: ConfinedWriteHooks): void {
   try {
     if (!committed) {
       unlinkSync(temporary.name);
       return;
     }
     const current = lstatSync(target, { bigint: true, throwIfNoEntry: false });
-    if (current !== undefined && sameIdentity(identityOf(current), temporary.identity)) unlinkSync(target);
+    if (current === undefined || !current.isFile() || !sameIdentity(identityOf(current), temporary.identity)) return;
+    hooks.beforeCommittedRollback?.();
+    const quarantine = allocateQuarantineName();
+    if (quarantine === undefined) return;
+    try {
+      renameSync(target, quarantine);
+    } catch {
+      return;
+    }
+    const moved = lstatSync(quarantine, { bigint: true, throwIfNoEntry: false });
+    if (moved !== undefined && sameIdentity(identityOf(moved), temporary.identity)) {
+      unlinkSync(quarantine);
+      return;
+    }
+    try {
+      renameSync(quarantine, target);
+    } catch {
+      // The target was recreated meanwhile: the foreign entry stays under the
+      // private name and is never deleted.
+    }
   } catch {
     // Best effort; the conflict below is the primary outcome.
   }
@@ -222,10 +274,12 @@ function rollback(committed: boolean, target: string, temporary: TemporaryFile):
  * other's committed file. The caller serializes same-target writes within this
  * bridge process only; other processes are not covered.
  *
- * The recheck window is best effort. When the recheck fails, the rollback
- * removes the target only if it is still this write's inode; a target replaced
- * by an external writer stays in place, and the previous content is not
- * restored either (the commit already replaced it).
+ * The recheck window is best effort. When the recheck fails, the rollback only
+ * deletes an inode this process wrote: the target is moved to a private
+ * temporary name and re-checked there, and a replacement found at that point is
+ * renamed back unchanged. The previous content is not restored (the commit
+ * already replaced it), and a crash can leave the moved entry under that
+ * private name.
  *
  * Only run this in a dedicated process: it changes the process cwd.
  */
@@ -296,7 +350,7 @@ export function writeConfined(options: ConfinedWriteOptions): void {
     } catch (error) {
       // Relative to the still-open cwd: this also reaches the file when the
       // containing directory was moved outside the workspace.
-      rollback(committed, target, temporary);
+      rollback(committed, target, temporary, hooks);
       throw error;
     }
   } finally {

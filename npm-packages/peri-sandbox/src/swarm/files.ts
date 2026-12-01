@@ -138,8 +138,13 @@ function logicalPath(segments: readonly string[]): string {
   return segments.length === 0 ? WORKSPACE_ROOT : `${WORKSPACE_ROOT}/${segments.join('/')}`;
 }
 
-/** Longest key `logicalPath` can emit within the component budget (NAME_MAX is 255). */
-const MAX_LISTING_KEY_LENGTH = MAX_WORKSPACE_SEGMENTS * 256;
+/**
+ * Longest key `logicalPath` can emit: `/workspace` plus one `/<name>` per
+ * component. A name is bounded by NAME_MAX (255), so each component accounts
+ * for 256 characters including its separator; the separator after the root is
+ * part of the first component's budget. That is 10 + 128 × 256 = 32,778.
+ */
+const MAX_LISTING_KEY_LENGTH = WORKSPACE_ROOT.length + MAX_WORKSPACE_SEGMENTS * 256;
 
 function invalidListingKey(): never {
   throw new SwarmError('invalid_request', 'page must be a cursor returned by a previous list.');
