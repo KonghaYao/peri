@@ -393,6 +393,10 @@ fn notice_line(notice: PreviewNotice, foreground: Color) -> Line<'static> {
             "mermaid-too-large",
             &[("bytes".to_string(), bytes.to_string().into())],
         ),
+        PreviewNotice::Clipped { total, .. } => i18n::tr_args(
+            "mermaid-clipped",
+            &[("total".to_string(), total.to_string().into())],
+        ),
         PreviewNotice::OpenScope { label, statements } => i18n::tr_args(
             "mermaid-open-scope",
             &[

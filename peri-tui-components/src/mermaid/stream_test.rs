@@ -459,6 +459,104 @@ fn block_and_block_beta_are_recognized_without_streaming() {
     );
 }
 
+/// 13 类新增 limu 图型：关键字按 limu 0.2.1 detect 实际接受的首行。
+#[test]
+fn limu_only_diagrams_are_recognized_by_their_keywords() {
+    for (header, expected) in [
+        ("kanban\n", DiagramMode::Kanban),
+        ("C4Context\n", DiagramMode::C4),
+        ("C4Container\n", DiagramMode::C4),
+        ("C4Component\n", DiagramMode::C4),
+        ("C4Dynamic\n", DiagramMode::C4),
+        ("C4Deployment\n", DiagramMode::C4),
+        ("agentflow-beta LR\n", DiagramMode::AgentFlow),
+        ("cynefin-beta\n", DiagramMode::Cynefin),
+        ("cynefin-beta:\n", DiagramMode::Cynefin),
+        ("eventmodeling\n", DiagramMode::EventModeling),
+        ("info\n", DiagramMode::Info),
+        ("ishikawa\n", DiagramMode::Ishikawa),
+        ("ishikawa-beta\n", DiagramMode::Ishikawa),
+        ("railroad-beta\n", DiagramMode::Railroad),
+        ("railroad-ebnf-beta\n", DiagramMode::Railroad),
+        ("railroad-abnf-beta\n", DiagramMode::Railroad),
+        ("railroad-peg-beta\n", DiagramMode::Railroad),
+        ("swimlane-beta LR\n", DiagramMode::Swimlane),
+        ("treemap\n", DiagramMode::Treemap),
+        ("treemap-beta\n", DiagramMode::Treemap),
+        ("usecase-beta\n", DiagramMode::UseCase),
+        ("venn-beta\n", DiagramMode::Venn),
+        ("wardley-beta\n", DiagramMode::Wardley),
+    ] {
+        assert_eq!(detect_mode(header, false), expected, "header {header:?}");
+    }
+    // limu-ascii 拒绝、Peri 又不接入的图型保持源码。
+    assert_eq!(detect_mode("radar-beta\n", false), DiagramMode::SourceOnly);
+    assert_eq!(
+        detect_mode("treeView-beta\n", false),
+        DiagramMode::SourceOnly
+    );
+    // limu 只接受带 -beta 的 agentflow；裸关键字不能误判为可绘制。
+    assert_eq!(detect_mode("agentflow\n", false), DiagramMode::SourceOnly);
+    assert_eq!(detect_mode("treemaps\n", false), DiagramMode::SourceOnly);
+}
+
+#[test]
+fn limu_only_keywords_keep_their_source_only_case_variants() {
+    // limu 0.2.1 的 detector 大小写敏感；这些输入在识别改宽之前只展示源码。
+    for header in [
+        "KANBAN\n",
+        "c4context\n",
+        "TREEMAP-BETA\n",
+        "AgentFlow-beta\n",
+        "Cynefin-Beta\n",
+        "EVENTMODELING\n",
+        "Info\n",
+        "ISHIKAWA\n",
+        "Railroad-Beta\n",
+        "Swimlane-Beta\n",
+        "UseCase-Beta\n",
+        "Venn-Beta\n",
+        "Wardley-Beta\n",
+    ] {
+        assert_eq!(
+            detect_mode(header, false),
+            DiagramMode::SourceOnly,
+            "大小写变体必须保持源码视图: {header:?}"
+        );
+    }
+    // 原有 20 类主路径仍按 main 的宽松大小写识别。
+    for (header, expected) in [
+        ("GRAPH TD\n", DiagramMode::Flowchart),
+        ("SEQUENCEDIAGRAM\n", DiagramMode::Sequence),
+        ("Block\n", DiagramMode::Block),
+        ("Architecture-Beta\n", DiagramMode::Architecture),
+    ] {
+        assert_eq!(detect_mode(header, false), expected, "header {header:?}");
+    }
+}
+
+#[test]
+fn new_limu_diagrams_render_only_after_closure() {
+    for mode in [
+        DiagramMode::Kanban,
+        DiagramMode::C4,
+        DiagramMode::AgentFlow,
+        DiagramMode::Cynefin,
+        DiagramMode::EventModeling,
+        DiagramMode::Info,
+        DiagramMode::Ishikawa,
+        DiagramMode::Railroad,
+        DiagramMode::Swimlane,
+        DiagramMode::Treemap,
+        DiagramMode::UseCase,
+        DiagramMode::Venn,
+        DiagramMode::Wardley,
+    ] {
+        assert!(!mode.streams(), "{mode:?} 不做流式预览");
+        assert!(mode.renders_when_closed(), "{mode:?} 闭合后应排终稿");
+    }
+}
+
 #[test]
 fn frontmatter_is_skipped_before_detecting_the_diagram_type() {
     let source = "---\ntitle: Orders\n---\nflowchart TD\nA-->B\n";

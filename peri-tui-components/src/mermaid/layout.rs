@@ -25,22 +25,35 @@ pub(crate) const MAX_LAYOUT_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_PENDING_JOBS: usize = 16;
 /// 几何硬预算。transcript 的 8 MiB 统计另外只按当前引用计价。
 pub(crate) const GEOMETRY_BUDGET: usize = 6 * 1024 * 1024;
+/// 单张不可缓存预览帧的上限：超过时丢弃新帧、保留上一张成功帧。
+///
+/// limu 的流式前缀帧不进几何缓存，无法由 `evict_geometry_to` 释放；单帧过大
+/// 直接不装入，避免一张帧就吃掉整个独立池。
+pub(crate) const MAX_UNCACHED_FRAME_BYTES: usize = 512 * 1024;
+/// 全部不可缓存预览帧的合计上限；超过时按最久未访问淘汰预览帧。
+///
+/// 独立池，不并入 `GEOMETRY_BUDGET` 或 transcript 的 8 MiB：两类内存的释放
+/// 路径不同（几何淘汰无法回收不可缓存帧），并入会让淘汰路径跨模块协调。
+pub(crate) const UNCACHED_FRAME_BUDGET: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum LayoutKind {
     Preview,
     Final,
+    /// 详情面板全图：按键区分引擎/列宽，与聊天内联帧互不串用。
+    Full,
 }
 
 /// 该帧是否进入共享几何缓存。
 ///
 /// limu 的流式前缀是一次性内容，跨消息几乎不复用；一帧几十 KB 会迅速挤占
-/// 6 MiB。预览帧只保留在实例状态里，终稿仍进缓存供历史重开与详情共享。
+/// 6 MiB。预览帧只保留在实例状态里，终稿与详情全图仍进缓存供历史重开与
+/// 详情共享。
 #[must_use]
 pub(crate) fn cacheable(kind: LayoutKind, engine: RenderEngine) -> bool {
     match engine {
         RenderEngine::MermaidText => true,
-        RenderEngine::Limu => kind == LayoutKind::Final,
+        RenderEngine::Limu => matches!(kind, LayoutKind::Final | LayoutKind::Full),
     }
 }
 
@@ -82,6 +95,8 @@ impl LayoutKey {
 struct GeometryEntry {
     lines: Arc<Vec<String>>,
     bytes: usize,
+    /// 内联裁剪前的总行数；`None` 表示条目本身完整。
+    clipped: Option<usize>,
     accessed: u64,
 }
 
@@ -96,24 +111,32 @@ pub(crate) struct GeometryCache {
 impl GeometryCache {
     #[must_use]
     pub(crate) fn get(&mut self, key: &LayoutKey) -> Option<Arc<Vec<String>>> {
-        self.get_with_bytes(key).map(|(lines, _)| lines)
+        self.get_with_bytes(key).map(|entry| entry.0)
     }
 
+    /// 命中返回共享行、计价字节与裁剪前总行数：终稿几何可能只保存裁剪后的
+    /// 前 20 行，命中时若丢掉 `clipped`，消息区会静默少显示「已截断」提示。
     #[must_use]
-    pub(crate) fn get_with_bytes(&mut self, key: &LayoutKey) -> Option<(Arc<Vec<String>>, usize)> {
+    pub(crate) fn get_with_bytes(
+        &mut self,
+        key: &LayoutKey,
+    ) -> Option<(Arc<Vec<String>>, usize, Option<usize>)> {
         self.clock = self.clock.wrapping_add(1);
         let entry = self.entries.get_mut(key)?;
         entry.accessed = self.clock;
-        Some((Arc::clone(&entry.lines), entry.bytes))
+        Some((Arc::clone(&entry.lines), entry.bytes, entry.clipped))
     }
 
     /// 插入一份几何；返回是否为新的排版结果（缓存命中返回 `false`），以及为守住
     /// 预算而淘汰的键。调用方须释放仍引用这些键的实例帧，否则帧会继续持有行分配。
+    ///
+    /// `clipped` 是内联裁剪前的总行数；`None` 表示 `lines` 已完整。
     #[must_use]
     pub(crate) fn insert(
         &mut self,
         key: LayoutKey,
         lines: Arc<Vec<String>>,
+        clipped: Option<usize>,
     ) -> (bool, Vec<LayoutKey>) {
         if self.entries.contains_key(&key) {
             return (false, Vec::new());
@@ -126,6 +149,7 @@ impl GeometryCache {
             GeometryEntry {
                 lines,
                 bytes,
+                clipped,
                 accessed: self.clock,
             },
         );
@@ -225,6 +249,16 @@ mod tests {
         assert_ne!(
             base,
             LayoutKey::new(
+                LayoutKind::Full,
+                RenderEngine::MermaidText,
+                source("graph TD\nA-->B"),
+                80,
+            ),
+            "详情全图与聊天终稿各自成键"
+        );
+        assert_ne!(
+            base,
+            LayoutKey::new(
                 LayoutKind::Final,
                 RenderEngine::Limu,
                 source("graph TD\nA-->B"),
@@ -235,11 +269,13 @@ mod tests {
     }
 
     #[test]
-    fn only_limu_final_frames_are_cacheable() {
+    fn only_shared_frame_kinds_are_cacheable_for_limu() {
         assert!(cacheable(LayoutKind::Preview, RenderEngine::MermaidText));
         assert!(cacheable(LayoutKind::Final, RenderEngine::MermaidText));
+        assert!(cacheable(LayoutKind::Full, RenderEngine::MermaidText));
         assert!(!cacheable(LayoutKind::Preview, RenderEngine::Limu));
         assert!(cacheable(LayoutKind::Final, RenderEngine::Limu));
+        assert!(cacheable(LayoutKind::Full, RenderEngine::Limu));
     }
 
     #[test]
@@ -252,8 +288,8 @@ mod tests {
             80,
         );
         let lines = Arc::new(vec!["┌───┐".to_string(), "└───┘".to_string()]);
-        assert!(cache.insert(key.clone(), Arc::clone(&lines)).0);
-        assert!(!cache.insert(key.clone(), Arc::clone(&lines)).0);
+        assert!(cache.insert(key.clone(), Arc::clone(&lines), None).0);
+        assert!(!cache.insert(key.clone(), Arc::clone(&lines), None).0);
         assert_eq!(cache.retained_bytes(), geometry_bytes(&lines));
         assert!(cache.get(&key).is_some());
         let removed = cache.evict_to(0);
@@ -273,7 +309,7 @@ mod tests {
                 80,
             );
             let lines = Arc::new(vec!["x".repeat(512 * 1024); 3]);
-            let (inserted, removed) = cache.insert(key.clone(), lines);
+            let (inserted, removed) = cache.insert(key.clone(), lines, None);
             assert!(inserted);
             keys.push(key);
             if !removed.is_empty() {

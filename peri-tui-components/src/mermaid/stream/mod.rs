@@ -31,16 +31,79 @@ pub enum DiagramMode {
     Packet,
     /// `block` / `block-beta`：由 limu 后端绘制，闭合后才排终稿。
     ///
-    /// 只有 `EnginePolicy` 选中 limu 时才出现；默认策略下按 [`Self::SourceOnly`]
-    /// 处理（与 main 相同：只展示源码，不画图、不报能力错误）。
+    /// 只有 `EnginePolicy` 选中 limu 时才出现；按图型回退 mermaid-text 时按
+    /// [`Self::SourceOnly`] 处理（只展示源码，不画图、不报能力错误）。
     Block,
+    /// `kanban`：limu-ascii 可画，闭合后整份渲染。
+    Kanban,
+    /// `C4Context` / `C4Container` / `C4Component` / `C4Dynamic` / `C4Deployment`。
+    C4,
+    /// `agentflow-beta`。
+    AgentFlow,
+    /// `cynefin-beta`（可带 `:` 前缀分隔）。
+    Cynefin,
+    /// `eventmodeling`。
+    EventModeling,
+    /// `info`。
+    Info,
+    /// `ishikawa` / `ishikawa-beta`。
+    Ishikawa,
+    /// `railroad-beta` 及其 EBNF/ABNF/PEG 方言。
+    Railroad,
+    /// `swimlane-beta`。
+    Swimlane,
+    /// `treemap` / `treemap-beta`。
+    Treemap,
+    /// `usecase-beta`。
+    UseCase,
+    /// `venn-beta`。
+    Venn,
+    /// `wardley-beta`。
+    Wardley,
     /// 其他未知类型保留源码。
     SourceOnly,
 }
 
 impl DiagramMode {
     /// 变体数量；引擎策略用定长数组存放按图型覆盖。
-    pub(crate) const COUNT: usize = Self::SourceOnly as usize + 1;
+    pub(crate) const COUNT: usize = 33;
+
+    /// 全部图型，按声明顺序；默认表、env 覆盖与逐类断言共用。
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Unknown,
+        Self::Flowchart,
+        Self::Sequence,
+        Self::State,
+        Self::Class,
+        Self::Er,
+        Self::Pie,
+        Self::Journey,
+        Self::Gantt,
+        Self::Timeline,
+        Self::GitGraph,
+        Self::Mindmap,
+        Self::Quadrant,
+        Self::Requirement,
+        Self::Sankey,
+        Self::XyChart,
+        Self::Architecture,
+        Self::Packet,
+        Self::Block,
+        Self::Kanban,
+        Self::C4,
+        Self::AgentFlow,
+        Self::Cynefin,
+        Self::EventModeling,
+        Self::Info,
+        Self::Ishikawa,
+        Self::Railroad,
+        Self::Swimlane,
+        Self::Treemap,
+        Self::UseCase,
+        Self::Venn,
+        Self::Wardley,
+        Self::SourceOnly,
+    ];
 
     pub(crate) fn index(self) -> usize {
         self as usize
@@ -49,6 +112,31 @@ impl DiagramMode {
     #[must_use]
     pub fn streams(self) -> bool {
         matches!(self, Self::Flowchart | Self::Sequence)
+    }
+
+    /// 只有 limu 后端能画的图型：`block` 与 13 类 limu-only 图型。
+    ///
+    /// 这些图型没有等价的 mermaid-text 渲染器；按图型回退时只展示源码，
+    /// 不排队排版，也不产生能力错误。
+    #[must_use]
+    pub(crate) fn limu_only(self) -> bool {
+        matches!(
+            self,
+            Self::Block
+                | Self::Kanban
+                | Self::C4
+                | Self::AgentFlow
+                | Self::Cynefin
+                | Self::EventModeling
+                | Self::Info
+                | Self::Ishikawa
+                | Self::Railroad
+                | Self::Swimlane
+                | Self::Treemap
+                | Self::UseCase
+                | Self::Venn
+                | Self::Wardley
+        )
     }
 
     #[must_use]
@@ -73,6 +161,19 @@ impl DiagramMode {
                 | Self::Architecture
                 | Self::Packet
                 | Self::Block
+                | Self::Kanban
+                | Self::C4
+                | Self::AgentFlow
+                | Self::Cynefin
+                | Self::EventModeling
+                | Self::Info
+                | Self::Ishikawa
+                | Self::Railroad
+                | Self::Swimlane
+                | Self::Treemap
+                | Self::UseCase
+                | Self::Venn
+                | Self::Wardley
         )
     }
 }
@@ -92,30 +193,81 @@ pub fn detect_mode(source: &str, terminal: bool) -> DiagramMode {
     let Some(line) = first_content_line(&source[content_start..], terminal) else {
         return DiagramMode::Unknown;
     };
-    let keyword = line
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match keyword.as_str() {
-        "graph" | "flowchart" => DiagramMode::Flowchart,
-        "sequencediagram" => DiagramMode::Sequence,
-        "statediagram" | "statediagram-v2" => DiagramMode::State,
-        "classdiagram" => DiagramMode::Class,
-        "erdiagram" => DiagramMode::Er,
-        "pie" => DiagramMode::Pie,
-        "journey" => DiagramMode::Journey,
-        "gantt" => DiagramMode::Gantt,
-        "timeline" => DiagramMode::Timeline,
-        "gitgraph" => DiagramMode::GitGraph,
-        "mindmap" => DiagramMode::Mindmap,
-        "quadrantchart" => DiagramMode::Quadrant,
-        "requirementdiagram" => DiagramMode::Requirement,
-        "sankey" | "sankey-beta" => DiagramMode::Sankey,
-        "xychart" | "xychart-beta" => DiagramMode::XyChart,
-        "architecture" | "architecture-beta" => DiagramMode::Architecture,
-        "packet" | "packet-beta" => DiagramMode::Packet,
-        "block" | "block-beta" => DiagramMode::Block,
+    let raw = line.split_whitespace().next().unwrap_or_default();
+    match raw {
+        // 原有 20 类沿用 main 的宽松识别：首词不分大小写，主路径行为不变。
+        keyword if keyword.eq_ignore_ascii_case("graph") => DiagramMode::Flowchart,
+        keyword if keyword.eq_ignore_ascii_case("flowchart") => DiagramMode::Flowchart,
+        keyword if keyword.eq_ignore_ascii_case("sequencediagram") => DiagramMode::Sequence,
+        keyword
+            if keyword.eq_ignore_ascii_case("statediagram")
+                || keyword.eq_ignore_ascii_case("statediagram-v2") =>
+        {
+            DiagramMode::State
+        }
+        keyword if keyword.eq_ignore_ascii_case("classdiagram") => DiagramMode::Class,
+        keyword if keyword.eq_ignore_ascii_case("erdiagram") => DiagramMode::Er,
+        keyword if keyword.eq_ignore_ascii_case("pie") => DiagramMode::Pie,
+        keyword if keyword.eq_ignore_ascii_case("journey") => DiagramMode::Journey,
+        keyword if keyword.eq_ignore_ascii_case("gantt") => DiagramMode::Gantt,
+        keyword if keyword.eq_ignore_ascii_case("timeline") => DiagramMode::Timeline,
+        keyword if keyword.eq_ignore_ascii_case("gitgraph") => DiagramMode::GitGraph,
+        keyword if keyword.eq_ignore_ascii_case("mindmap") => DiagramMode::Mindmap,
+        keyword if keyword.eq_ignore_ascii_case("quadrantchart") => DiagramMode::Quadrant,
+        keyword if keyword.eq_ignore_ascii_case("requirementdiagram") => DiagramMode::Requirement,
+        keyword
+            if keyword.eq_ignore_ascii_case("sankey")
+                || keyword.eq_ignore_ascii_case("sankey-beta") =>
+        {
+            DiagramMode::Sankey
+        }
+        keyword
+            if keyword.eq_ignore_ascii_case("xychart")
+                || keyword.eq_ignore_ascii_case("xychart-beta") =>
+        {
+            DiagramMode::XyChart
+        }
+        keyword
+            if keyword.eq_ignore_ascii_case("architecture")
+                || keyword.eq_ignore_ascii_case("architecture-beta") =>
+        {
+            DiagramMode::Architecture
+        }
+        keyword
+            if keyword.eq_ignore_ascii_case("packet")
+                || keyword.eq_ignore_ascii_case("packet-beta") =>
+        {
+            DiagramMode::Packet
+        }
+        keyword
+            if keyword.eq_ignore_ascii_case("block")
+                || keyword.eq_ignore_ascii_case("block-beta") =>
+        {
+            DiagramMode::Block
+        }
+        // 13 类 limu-only 图型只按原始首词大小写敏感匹配：limu 0.2.1 的 detector
+        // 只接受这些原样写法，大小写变体（`KANBAN`、`c4context`）在改动前一直是
+        // 源码视图；若先小写再匹配，它们会进入 limu 并得到 `Unsupported`。
+        // 别名逐条对照 0.2.1 的 detector 与 parser：parser 实际接受的首行写法
+        // （含全部 `*-beta`）。注意 ishikawa/railroad/wardley 的 parser 自身折叠
+        // 大小写，但 detector 不折叠；Peri 跟随 detector，保持改动前的回退口径。
+        "kanban" => DiagramMode::Kanban,
+        "C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment" => {
+            DiagramMode::C4
+        }
+        "agentflow-beta" => DiagramMode::AgentFlow,
+        "cynefin-beta" | "cynefin-beta:" => DiagramMode::Cynefin,
+        "eventmodeling" => DiagramMode::EventModeling,
+        "info" => DiagramMode::Info,
+        "ishikawa" | "ishikawa-beta" => DiagramMode::Ishikawa,
+        "railroad-beta" | "railroad-ebnf-beta" | "railroad-abnf-beta" | "railroad-peg-beta" => {
+            DiagramMode::Railroad
+        }
+        "swimlane-beta" => DiagramMode::Swimlane,
+        "treemap" | "treemap-beta" => DiagramMode::Treemap,
+        "usecase-beta" => DiagramMode::UseCase,
+        "venn-beta" => DiagramMode::Venn,
+        "wardley-beta" => DiagramMode::Wardley,
         _ => DiagramMode::SourceOnly,
     }
 }

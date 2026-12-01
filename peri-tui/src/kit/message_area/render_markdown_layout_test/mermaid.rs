@@ -107,7 +107,7 @@ fn test_mermaid_block_fence_draws_only_after_closure() {
         "/../peri-tui-components/src/mermaid/testdata/block_nested_anonymous.mmd"
     ));
     crate::kit::mermaid::reset_for_test();
-    // 默认策略是 mermaid-text；block 只在显式选择 limu 时绘制。
+    // 生产默认已走 limu；显式选择让用例不依赖「reset 恰好等于 limu」。
     crate::kit::mermaid::select_limu_policy_for_test();
     let text = format!("```mermaid\n{BLOCK}\n```");
     let vm = TuiRenderUnit::TuiAssistantBubble(
@@ -166,8 +166,9 @@ fn test_mermaid_block_fence_draws_only_after_closure() {
         "未闭合 block 不画图，实际 {open_rendered:?}"
     );
 
-    // 默认策略：block 与 main 一致，只展示源码占位，不出现 limu 专属能力错误。
+    // 回退策略：block 与 main 一致，只展示源码占位，不出现 limu 专属能力错误。
     crate::kit::mermaid::reset_for_test();
+    crate::kit::mermaid::select_mermaid_text_policy_for_test();
     let closed_text = format!("```mermaid\n{BLOCK}\n```");
     let closed_vm = TuiRenderUnit::TuiAssistantBubble(
         TuiAssistantBubble {
@@ -188,10 +189,10 @@ fn test_mermaid_block_fence_draws_only_after_closure() {
     let default_rendered = super::all_text(&default_lines);
     assert!(
         !default_rendered.contains("请求入口"),
-        "默认策略下 block 不绘制，实际 {default_rendered:?}"
+        "回退 mermaid-text 后 block 不绘制，实际 {default_rendered:?}"
     );
     assert!(
         !default_rendered.contains("limu") && !default_rendered.contains("后端"),
-        "默认策略不能出现 limu 专属错误提示，实际 {default_rendered:?}"
+        "回退策略不能出现 limu 专属错误提示，实际 {default_rendered:?}"
     );
 }

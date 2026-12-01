@@ -3,11 +3,11 @@
 //! 静态 fixture 取自 mermaid 官方示例（https://mermaid.js.org/syntax/all-examples.html），
 //! 只把 mermaid-text 0.58 不接受的写法做等价改写；`block-beta` 因标签解析丢字不设样例。
 //!
-//! storybook 是**显式选择 limu** 的展示页：进程默认策略仍是 mermaid-text（逐类
-//! 切换留到 PR3 验收之后），这里用本地策略把首批三类指向 limu 以对照两个后端。
+//! storybook 是**旧路径对照**：生产默认已切 limu，这里显式选择全 mermaid-text，
+//! 便于与 `mermaid-compare` 的 limu 帧逐类目视对照。
 
-use peri_tui_components::mermaid::engine::{EnginePolicy, RenderEngine};
-use peri_tui_components::mermaid::stream::{DiagramMode, MermaidStream};
+use peri_tui_components::mermaid::engine::EnginePolicy;
+use peri_tui_components::mermaid::stream::MermaidStream;
 use ratatui::style::Style;
 use ratatui::text::Line;
 
@@ -33,12 +33,9 @@ const ARCHITECTURE: &str = include_str!("../../../mermaid/testdata/architecture.
 const PACKET: &str = include_str!("../../../mermaid/testdata/packet.mmd");
 const STREAMING: &str = include_str!("../../../mermaid/testdata/streaming.mmd");
 
-/// storybook 页面显式使用的策略：首批三类走 limu，其余保持 mermaid-text。
+/// storybook 主页面显式使用旧路径：全 mermaid-text。
 pub(crate) fn story_policy() -> EnginePolicy {
-    EnginePolicy::defaults()
-        .with_override(DiagramMode::Flowchart, RenderEngine::Limu)
-        .with_override(DiagramMode::Sequence, RenderEngine::Limu)
-        .with_override(DiagramMode::Block, RenderEngine::Limu)
+    EnginePolicy::mermaid_text_only()
 }
 
 fn completed(source: &'static str) -> DocumentContent<'static> {

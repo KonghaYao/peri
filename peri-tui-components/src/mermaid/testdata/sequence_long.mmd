@@ -1,0 +1,25 @@
+sequenceDiagram
+  autonumber
+  actor User
+  participant UI
+  participant API
+  participant DB
+  User->>UI: 打开页面
+  UI->>API: GET /items
+  API->>DB: SELECT items
+  DB-->>API: rows
+  API-->>UI: 200 JSON
+  UI-->>User: 渲染列表
+  User->>UI: 提交表单
+  UI->>API: POST /items
+  API->>DB: INSERT item
+  DB-->>API: id
+  API-->>UI: 201 Created
+  UI-->>User: 成功提示
+  alt 校验失败
+    API-->>UI: 422
+    UI-->>User: 显示错误
+  else 网络错误
+    API-->>UI: 503
+    UI-->>User: 重试
+  end

@@ -30,6 +30,8 @@ pub(super) struct FrameState {
     pub(super) accounted: bool,
     pub(super) source: Arc<String>,
     pub(super) bytes: usize,
+    /// 内联裁剪前的总行数；`None` 表示帧完整。
+    pub(super) clipped: Option<usize>,
 }
 
 impl FrameState {
@@ -52,7 +54,14 @@ impl FrameState {
             dispatch,
             accounted,
             source,
+            clipped: None,
         }
+    }
+
+    /// 记录内联裁剪前的总行数；仅 limu 非 flowchart 的内联帧会设置。
+    pub(super) fn with_clipped(mut self, clipped: Option<usize>) -> Self {
+        self.clipped = clipped;
+        self
     }
 
     /// 计入 transcript 预算的字节；非缓存帧为 0（账实一致）。
@@ -346,6 +355,7 @@ impl FenceState {
                 layout_width: frame.width,
                 frame_width: frame.frame_width,
                 engine: frame.engine,
+                clipped: frame.clipped,
             }
         } else if let Some(frame) = &self.frame {
             let tail = if include_tail && self.trusted_end <= source.len() {
@@ -360,6 +370,7 @@ impl FenceState {
                 layout_width: frame.width,
                 frame_width: frame.frame_width,
                 engine: frame.engine,
+                clipped: frame.clipped,
             }
         } else {
             PreviewContent::Source
@@ -390,6 +401,13 @@ impl FenceState {
             ))
         } else if !self.closed && self.frozen {
             Some(PreviewNotice::Unclosed)
+        } else if let Some(total) = self.clipped_total() {
+            let shown = self
+                .final_frame
+                .as_ref()
+                .or(self.frame.as_ref())
+                .map_or(0, |frame| frame.lines.len());
+            Some(PreviewNotice::Clipped { shown, total })
         } else {
             self.open_scope
                 .as_ref()
@@ -404,5 +422,13 @@ impl FenceState {
     pub(super) fn has_reusable_frame(&self, source: &str) -> bool {
         source.starts_with(self.source_seen.as_str())
             && (self.frame.is_some() || self.final_frame.is_some())
+    }
+
+    /// 当前展示帧的裁剪前总行数；与 `view_with` 的帧优先级一致。
+    fn clipped_total(&self) -> Option<usize> {
+        self.final_frame
+            .as_ref()
+            .or(self.frame.as_ref())
+            .and_then(|frame| frame.clipped)
     }
 }

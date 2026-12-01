@@ -10,6 +10,7 @@ use crate::kit::markdown::{
 use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit};
 use peri_tui_components::mermaid::stream::DiagramMode;
 
+use super::full::FullState;
 use super::{
     DetailMode, MERMAID_DETAIL, close_detail_and_restore, copy_text, next_action, open_detail,
     view_lines,
@@ -161,7 +162,7 @@ fn overview_view_exposes_groups_cross_edges_and_expanded_intra_edges() {
         slot: None,
         vm_hash: None,
     };
-    let lines = view_lines(&detail, DetailMode::Overview, 0, &[], None, 80);
+    let lines = view_lines(&detail, DetailMode::Overview, 0, &[], &FullState::Idle, 80);
     let text = lines.join("\n");
     assert!(text.contains("跨组依赖 19 条"), "跨组依赖计数: {text}");
     assert!(text.contains("需求移交"), "跨组边标签: {text}");
@@ -173,7 +174,7 @@ fn overview_view_exposes_groups_cross_edges_and_expanded_intra_edges() {
         DetailMode::Overview,
         0,
         &["G01".to_string()],
-        None,
+        &FullState::Idle,
         80,
     );
     let expanded_text = expanded.join("\n");
@@ -203,14 +204,14 @@ fn source_view_keeps_every_original_line_and_fallback_reason() {
         slot: None,
         vm_hash: None,
     };
-    let lines = view_lines(&detail, DetailMode::Source, 0, &[], None, 80);
+    let lines = view_lines(&detail, DetailMode::Source, 0, &[], &FullState::Idle, 80);
     let source_lines: Vec<&str> = DENSE.lines().collect();
     assert_eq!(
         lines[2..].iter().map(String::as_str).collect::<Vec<_>>(),
         source_lines,
         "源码视图必须逐行保留原文"
     );
-    let fallback = view_lines(&detail, DetailMode::Overview, 0, &[], None, 80);
+    let fallback = view_lines(&detail, DetailMode::Overview, 0, &[], &FullState::Idle, 80);
     assert!(
         fallback.join("\n").contains("语义概览不可用"),
         "不支持时需给简短原因"
@@ -244,7 +245,7 @@ fn block_detail_defaults_to_source_and_full_uses_limu() {
         "block 没有语义概览，默认展示源码"
     );
 
-    let source_lines = view_lines(&detail, DetailMode::Source, 0, &[], None, 40);
+    let source_lines = view_lines(&detail, DetailMode::Source, 0, &[], &FullState::Idle, 40);
     assert!(
         source_lines.iter().any(|line| line.contains("block")),
         "默认源码视图必须保留原文"
@@ -257,4 +258,76 @@ fn block_detail_defaults_to_source_and_full_uses_limu() {
     for label in ["请求入口", "鉴权服务", "交付出口"] {
         assert!(rendered.contains(label), "{label} 丢失:\n{rendered}");
     }
+}
+
+#[test]
+fn full_view_reports_generating_failed_and_width_changes() {
+    let detail = super::MermaidDetail {
+        key: key("m1"),
+        source: "flowchart LR\nA-->B\n".to_string(),
+        width: 80,
+        mode: DiagramMode::Flowchart,
+        overview: None,
+        overview_error: None,
+        slot: None,
+        vm_hash: None,
+    };
+    let frame = Arc::new(vec!["rendered full".to_string()]);
+    let ready = FullState::Ready {
+        lines: Arc::clone(&frame),
+        width: 80,
+        engine: peri_tui_components::mermaid::engine::RenderEngine::Limu,
+    };
+    let text = view_lines(&detail, DetailMode::Full, 0, &[], &ready, 80).join("\n");
+    assert!(text.contains("rendered full"), "{text}");
+    assert!(
+        !text.contains(&crate::i18n::tr("mermaid-full-width-changed")),
+        "同宽不应提示重排: {text}"
+    );
+
+    let resized = view_lines(&detail, DetailMode::Full, 0, &[], &ready, 120).join("\n");
+    assert!(
+        resized.contains(&crate::i18n::tr("mermaid-full-width-changed")),
+        "宽度变化后必须提示按 f 重排: {resized}"
+    );
+    assert!(resized.contains("rendered full"), "旧帧仍可横滚查看");
+
+    let pending = FullState::Pending {
+        width: 80,
+        engine: peri_tui_components::mermaid::engine::RenderEngine::Limu,
+    };
+    let pending_text = view_lines(&detail, DetailMode::Full, 0, &[], &pending, 80).join("\n");
+    assert!(
+        pending_text.contains(&crate::i18n::tr("mermaid-full-generating")),
+        "{pending_text}"
+    );
+
+    let failed = FullState::Failed {
+        reason: "boom".to_string(),
+        width: 80,
+    };
+    let failed_text = view_lines(&detail, DetailMode::Full, 0, &[], &failed, 80).join("\n");
+    assert!(failed_text.contains("boom"), "{failed_text}");
+    assert!(failed_text.contains(&crate::i18n::tr_args(
+        "mermaid-full-failed",
+        &[("reason".to_string(), "boom".into())]
+    )));
+}
+
+#[test]
+#[serial_test::serial]
+fn escape_clears_the_full_diagram_state() {
+    let text = format!("```mermaid\n{DENSE}\n```");
+    let vm_hash = install_vm(&text);
+    open_detail(key("m1"), &fence(DENSE), 80, Some(0), Some(vm_hash));
+    *crate::kit::mermaid::MERMAID_FULL.state().write() = FullState::Ready {
+        lines: Arc::new(vec!["full".to_string()]),
+        width: 80,
+        engine: peri_tui_components::mermaid::engine::RenderEngine::Limu,
+    };
+    close_detail_and_restore();
+    assert!(
+        matches!(crate::kit::mermaid::full_state(), FullState::Idle),
+        "Esc 关闭详情必须清空全图状态"
+    );
 }

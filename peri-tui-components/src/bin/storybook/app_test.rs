@@ -964,7 +964,7 @@ fn mermaid_static_variants_render_diagrams() {
 #[test]
 fn mermaid_compare_story_renders_limu_frames() {
     let story = story_index("mermaid-compare");
-    assert_eq!(STORIES[story].variants.len(), 3, "limu 首批图型覆盖");
+    assert_eq!(STORIES[story].variants.len(), 6, "limu 首批与大图变体覆盖");
     for (index, variant) in STORIES[story].variants.iter().enumerate() {
         let mut app = App::new(story);
         app.select_variant(index);
@@ -975,23 +975,38 @@ fn mermaid_compare_story_renders_limu_frames() {
         else {
             panic!("{} 不是 limu 文档", variant.key);
         };
-        assert!(!source.is_empty(), "{} 没有源码", variant.key);
-        let screen = dump_screen(&mut app, 100, 40);
-        assert!(
-            screen.contains('╭'),
-            "{} 没有画出 limu 帧:\n{screen}",
-            variant.key
-        );
-        // limu 帧不能退化成源码：只出现在源码里的语句不应出现在屏幕上。
-        let source_only = match variant.key {
+        // limu 帧不能退化成源码：这些片段只存在于源码，绘图与说明文案都不会出现。
+        let header = match variant.key {
             "flowchart" => "subgraph dev[Development]",
             "sequence" => "participant Shop as Web Shop",
-            "block" => "A[\"请求入口\"]",
+            "block" => "columns 3",
+            "dense" => "subgraph G01[",
+            "long-workflow" => "N1[\"发现问题\"]",
+            "sequence-long" => "participant UI",
             other => panic!("未知变体 {other}"),
         };
+        assert!(!source.is_empty(), "{} 没有源码", variant.key);
+        // dense 的 179 列宽图有较宽左边距，窄屏左端是空白；用宽屏核对帧内容。
+        let width = if variant.key == "dense" { 240 } else { 100 };
+        let screen = dump_screen(&mut app, width, 40);
+        // 与消息区同一内联口径：flowchart 大图走语义概览，非 flowchart 长图
+        // 保留前 20 行并给出「已截断」提示。
+        let expected: &[&str] = match variant.key {
+            "dense" => &["12 组", "144 节点", "175 边"],
+            "long-workflow" => &["72 节点", "71 边"],
+            "sequence-long" => &["已截断", "╭"],
+            _ => &["╭"],
+        };
+        for needle in expected {
+            assert!(
+                screen.contains(needle),
+                "{} 缺少 {needle:?}（内联引擎输出未生效）:\n{screen}",
+                variant.key
+            );
+        }
         assert!(
-            !screen.contains(source_only),
-            "{} 退回了源码:\n{screen}",
+            !screen.contains(header),
+            "{} 退回了源码（{header}）:\n{screen}",
             variant.key
         );
     }
