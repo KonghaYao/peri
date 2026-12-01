@@ -141,6 +141,7 @@ function harness(provider = new VaultFakeProvider()): Harness {
   const deps: StartSandboxDependencies = {
     provider,
     verifyRuntime: () => undefined,
+    probeWorkspaceConfinement: () => undefined,
     requireVaultCaRoot: () => caRoot,
     backendFactory: (input: BackendFactoryInput) => new FakeBackend(input.runId),
     httpFactory: async (_options: SandboxHttpServerOptions): Promise<SandboxHttpServer> => ({

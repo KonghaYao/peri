@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { PeriBackend } from '../runtime/backend.js';
 import { DiagnosticLog } from '../runtime/diagnostics.js';
+import { assertPeriWorkspaceConfinement } from '../runtime/peri-capabilities.js';
 import { policyFor } from '../runtime/policy.js';
 import { assertProviderSupportsVault, providerFor, type Provider, type ProviderHandle } from '../runtime/provider.js';
 import { startHttpServer, type SandboxHttpServer, type SandboxHttpServerOptions } from '../server/http.js';
@@ -44,6 +45,8 @@ export interface StartSandboxDependencies {
   backendFactory?: (input: BackendFactoryInput) => McpBackendPort | Promise<McpBackendPort>;
   httpFactory?: (options: SandboxHttpServerOptions) => Promise<SandboxHttpServer>;
   verifyRuntime?: (periPath: string, expectedSha256: string) => void;
+  /** Reject a Peri build that does not implement `mcp-start --confine-to-workspace`. */
+  probeWorkspaceConfinement?: (periPath: string) => void;
   requireVaultCaRoot?: () => string;
 }
 
@@ -126,6 +129,9 @@ export async function startSandboxWith(
   (dependencies.verifyRuntime ?? verifyPeriRuntime)(resolved.periPath, resolved.periSha256);
   if (options.vault !== undefined) assertVaultOptionShape(options.vault);
   const vaultCredentials = options.vault === undefined ? [] : validateVaultPolicy(resolved.profile, options.vault);
+  // Probe before touching the filesystem: a rejected Peri must not leave a
+  // sandbox directory or `.lock` behind.
+  (dependencies.probeWorkspaceConfinement ?? assertPeriWorkspaceConfinement)(resolved.periPath);
 
   const provider =
     dependencies.provider ??

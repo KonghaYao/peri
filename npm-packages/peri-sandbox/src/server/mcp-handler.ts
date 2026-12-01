@@ -100,7 +100,9 @@ export function createSandboxMcpHandler(options: {
               : 'interrupted';
           throw error;
         } finally {
-          console.info(
+          // Diagnostics belong on stderr: callers may write their own JSON to
+          // stdout, and an event line must never split that stream.
+          console.error(
             JSON.stringify({
               event: 'mcp_request',
               sandboxId,

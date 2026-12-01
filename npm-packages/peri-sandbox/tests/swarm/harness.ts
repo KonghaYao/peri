@@ -63,6 +63,7 @@ export class FakeSandboxInstance implements SandboxInstance {
       runId: this.runId,
       state: this.stateValue,
       mcpUrl: this.mcpUrl,
+      endpointActive: this.stateValue === 'ready',
       workspacePath: this.workspacePath,
       sandboxRoot: this.sandboxRoot,
       runtime: { ...this.runtime },

@@ -98,7 +98,18 @@ export interface SandboxStatus {
   readonly id: string;
   readonly runId: string;
   readonly state: SandboxState;
+  /**
+   * Historical endpoint URL. It is connectable only while `endpointActive` is
+   * true; after `close()` this value is kept for diagnostics, not for reuse.
+   */
   readonly mcpUrl: string;
+  /**
+   * Whether `mcpUrl` currently accepts requests (state is `ready`).
+   *
+   * Optional only so structural implementers of `SandboxStatus` keep
+   * compiling; `ManagedSandboxInstance` always provides it.
+   */
+  readonly endpointActive?: boolean;
   readonly workspacePath: string;
   readonly sandboxRoot: string;
   readonly runtime: SandboxRuntimeInfo;
