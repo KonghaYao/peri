@@ -180,11 +180,15 @@ impl ActivationHarness {
         self._directory.path().join("threads.db")
     }
 
-    fn complete_child(&self, task_id: &str) {
-        self.complete_task(task_id, BgTaskKind::Agent, true);
+    async fn complete_child(&self, task_id: &str) {
+        self.complete_task(task_id, BgTaskKind::Agent, true).await;
     }
 
-    fn complete_task(&self, task_id: &str, kind: BgTaskKind, success: bool) {
+    /// `settle_completed` 是同步阻塞能力面：它要等终态投递真实提交才返回。在
+    /// current-thread 测试 runtime 上直接调用会挡住 sqlx 连接归还，投递桥随后在
+    /// sqlx 默认 30s `acquire_timeout` 后 `PoolTimedOut`（被映射为 store unavailable）。
+    /// 这里还原会话持有的具体 manager，改走 awaited 版本（交给阻塞池，语义不变）。
+    async fn complete_task(&self, task_id: &str, kind: BgTaskKind, success: bool) {
         let tasks = self
             .cfg
             .session_manager
@@ -214,8 +218,14 @@ impl ActivationHarness {
             Arc::new(self.cfg.session_manager.clone()),
             self.session_id.clone(),
         );
-        tasks
-            .settle_completed(
+        // trait upcasting：`TaskManager`（端口）→ `Arc<dyn Any + Send + Sync>` → 具体类型。
+        let concrete: Arc<peri_agent::agent::async_tasks::TaskManager> = {
+            let any: Arc<dyn std::any::Any + Send + Sync> = tasks.clone();
+            any.downcast::<peri_agent::agent::async_tasks::TaskManager>()
+                .expect("activation harness requires the peri-agent task manager")
+        };
+        concrete
+            .settle_completed_awaited(
                 &ticket,
                 peri_acp_types::event::BackgroundTaskResult {
                     task_id: task_id.into(),
@@ -236,8 +246,9 @@ impl ActivationHarness {
                 },
                 callback,
             )
+            .await
             .unwrap();
-        assert_eq!(tasks.active_count(), 0);
+        assert_eq!(concrete.active_count(), 0);
     }
 }
 
@@ -339,7 +350,7 @@ async fn late_child_result_restarts_completed_host_run_and_commits_result() {
     assert!(harness.sessions.lock().await[&harness.session_id]
         .cancel_token
         .is_none());
-    harness.complete_child("late-child");
+    harness.complete_child("late-child").await;
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut starts = 0;
         while starts < 2 {
@@ -401,7 +412,7 @@ async fn listener_rechecks_existing_work_and_does_not_activate_info() {
     harness.listen();
     tokio::task::yield_now().await;
     assert!(harness.receiver.as_mut().unwrap().try_recv().is_err());
-    harness.complete_child("already-pending");
+    harness.complete_child("already-pending").await;
     let request = tokio::time::timeout(
         Duration::from_secs(2),
         harness.receiver.as_mut().unwrap().recv(),
@@ -432,7 +443,7 @@ async fn empty_queued_continuation_does_not_block_the_next_child_result() {
         .unwrap()
         .activation
         .allow();
-    harness.complete_child("first-child");
+    harness.complete_child("first-child").await;
     let request = crate::session::executor::ContinuationRequest {
         session_id: harness.session_id.clone(),
         kind: BgTaskKind::Agent,
@@ -468,7 +479,7 @@ async fn empty_queued_continuation_does_not_block_the_next_child_result() {
     .await
     .unwrap();
     assert!(empty.is_null());
-    harness.complete_child("next-child");
+    harness.complete_child("next-child").await;
     let next_epoch = {
         let mut sessions = harness.sessions.lock().await;
         crate::host::continuation::take_continuation_for_request(
@@ -525,7 +536,7 @@ async fn cancellation_allows_one_child_continuation_but_never_restarts_cancelled
         .await;
         sessions.get_mut(&harness.session_id).unwrap().cancel_token = None;
     }
-    harness.complete_child("cancelled-parent-child");
+    harness.complete_child("cancelled-parent-child").await;
     harness.listen();
     let request = tokio::time::timeout(
         Duration::from_secs(2),
@@ -560,7 +571,7 @@ async fn cancellation_allows_one_child_continuation_but_never_restarts_cancelled
         state.continuation_in_flight = false;
         state.cancel_token = None;
     }
-    harness.complete_child("after-continuation-stop");
+    harness.complete_child("after-continuation-stop").await;
     tokio::task::yield_now().await;
     assert!(harness.receiver.as_mut().unwrap().try_recv().is_err());
     assert!(queue

@@ -145,7 +145,9 @@ async fn explicit_stop_after_failure_does_not_release_a_new_child_error() {
     ).await;
     assert!(result.unwrap_err().message.contains("400"));
     stop(&harness, &mut *harness.sessions.lock().await).await;
-    harness.complete_task("after-stop", BgTaskKind::Agent, false);
+    harness
+        .complete_task("after-stop", BgTaskKind::Agent, false)
+        .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     failure.assert_async().await;
     assert!(!crate::host::activation::mq_allowed(&harness.cfg, &harness.session_id).await);
@@ -234,7 +236,7 @@ async fn stopped_user_turn_allows_exactly_one_automatic_independent_child_turn()
         .unwrap()
         .unwrap();
     assert_eq!(response["stopReason"], "cancelled");
-    harness.complete_child("independent-child");
+    harness.complete_child("independent-child").await;
     harness.wait_for_terminals(2).await;
     let history = harness
         .cfg
@@ -259,7 +261,9 @@ async fn stopped_user_turn_allows_exactly_one_automatic_independent_child_turn()
         .v2_queue_for(&harness.session_id)
         .unwrap();
     assert!(queue.is_empty().await.expect("test MQ len"));
-    harness.complete_task("second-child", BgTaskKind::Agent, false);
+    harness
+        .complete_task("second-child", BgTaskKind::Agent, false)
+        .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(queue.has_ensure_processing().await.expect("test MQ policy"));
     assert!(!crate::host::activation::mq_allowed(&harness.cfg, &harness.session_id).await);
