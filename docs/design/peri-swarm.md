@@ -878,7 +878,11 @@ Bun 桥把字节写进绑定里的物理工作区。
   作为下一次请求的 `page`。条目字段与 create 相同，`environment_id` 由网关填。
 - 只列普通文件；符号链接既不返回也不跟随，其他特殊文件跳过。过滤目录不存在返回
   空页；过滤目录是符号链接或非目录 → `400 invalid_request`。桥对单次 list 有
-  50,000 条目扫描预算，超出 → `413 request_too_large`（不返回部分页）。
+  50,000 条目扫描预算，超出 → `413 request_too_large`，`details.field="page"`、
+  `details.reason="scan_budget_exceeded"`（不带 `maxBytes`，避免与 create 的 4 MiB
+  文件上限混淆；不返回部分页）。list 是 **best-effort 快照**：扫描期间被并发删除
+  或替换的目录按空目录处理，页不保证与并发写入线性一致；符号链接按扫描时
+  `lstat` 的观察跳过。
 
 **路径规则**（网关与桥各自实现同一张表）：
 
@@ -886,11 +890,24 @@ Bun 桥把字节写进绑定里的物理工作区。
   允许它。总长 ≤4096（网关按 UTF-8 字节计）、分量 ≤128。
 - 拒绝 `\`、NUL、空段、`.`、`..`；`/workspace` 之后的第一段不得是 `.codex`、
   `.managed-agents` 或以 `.managed-agents-` 开头；整串不得等于 `/workspace/outputs`。
+  保留目录按 **ASCII 大小写不敏感** 比较（只折叠 `A-Z`），比官方 SDK 的精确匹配
+  更严格：在大小写不敏感的 APFS 上 `.Codex` 与 `.codex` 是同一物理目录，网关和桥
+  必须同时拒绝两种拼写。这是物理安全规则，跨平台一致，不是官方契约的扩展字段。
 - 物理映射：`/workspace` 是逻辑根，写入 `sandbox.workspacePath`
   （`<sandboxRoot>/<sandboxId>/workspace`）；响应只回显调用方传入的逻辑路径，桥
   不回传物理路径。`cwd` 与 `/workspace/...` 是同一目录的物理/逻辑两种引用（§4.5）。
-- 桥逐段 `lstat`，遇到符号链接或非目录父级即拒绝；缺失目录以 `0700` 创建并复核；
-  目标不是普通文件时拒绝。写入使用同目录临时文件 + `fsync` + `rename` 原子替换。
+- 桥在宿主**独立子进程**内写入（父进程只校验并转发字节）：以托管根为锚点，逐段用
+  `O_NOFOLLOW` 打开目录、记录 `(dev, ino)` 后 `chdir`，并复核 cwd 身份；提交前后
+  按绝对路径链逐级重开复核。缺失目录以 `0700` 创建且不信任 `mkdir` 结果。任一层
+  在窗口内被换成符号链接或另一个目录即回滚（`409 file_conflict`）。同一目标的
+  并发写按 `rename` 顺序生效（最后写入者胜），不产生半写文件；最终检查只要求目标
+  是已复核目录内的普通文件，不比较 inode。临时文件使用固定短随机名
+  （`.peri-<24 hex>.tmp`），不派生自目标名，避免接近 `NAME_MAX` 的目标把临时名
+  推到上限之外。
+- 目标是符号链接或非普通文件 → `409 file_conflict`；提交使用同目录 `rename`，只
+  替换该目录项、从不跟随目标链接。路径与目标类型检查是**检查时**判定：写入成功后
+  沙箱仍可自行移动/删除文件；目录被移出 workspace 的竞态窗口内文件可能短暂存在，
+  桥在响应前回滚。沙箱可写范围由 SRT 限制为 workspace/home/tmp，桥不扩大该范围。
 - 冷环境（`reserved`、`stopped` 或仅有绑定）可直接读写，不调用 `ensure`、不启动
   SRT；目录由写入方按需创建。桥只服务托管布局，`bindings.json` 里的
   `workspacePath` 不作为信任来源。
@@ -903,7 +920,8 @@ Bun 桥把字节写进绑定里的物理工作区。
 | 桥 `404 sandbox_not_found` | `404 unknown_environment`（`details.reason="sandbox_not_found"`，保留 `received`） |
 | 桥不可达/超时/5xx/无效响应；未配置 Bun | `503 sandbox_bridge_unavailable`（`details.operation` 指明入口） |
 | 桥 `400 invalid_file_path`/`invalid_request`、`409 file_conflict` | `400 invalid_request`（`details.field` 指 `path`、`page` 等，`details.reason` 保留桥码） |
-| 桥 `413` | `413 request_too_large` |
+| 桥 `413`（create） | `413 request_too_large`，`details.field="data"`、`details.maxBytes`（4 MiB） |
+| 桥 `413`（list） | `413 request_too_large`，`details.field="page"`、`details.reason="scan_budget_exceeded"`（无 `maxBytes`） |
 
 **明确不做**：`/v1/files`（Files API）与 `file_id` 存储；二进制下载、删除或批量
 create；目录条目；环境文件持久化表；`EnvironmentInfo.files` 初始文件引用（该字段

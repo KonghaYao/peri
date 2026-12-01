@@ -550,13 +550,31 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
 - `environments.files` 的物理落点是绑定里的 `sandbox.workspacePath`；`/workspace`
   是官方逻辑根，两者指向同一目录。create 只接受 `/workspace/` 下的普通文件路径，
   拒绝 `\`、NUL、空段、`.`、`..`、首段 `.codex`/`.managed-agents*` 与
-  `/workspace/outputs`；桥逐段 `lstat` 拒绝符号链接，并以同目录临时文件 + rename
-  原子替换。网关按解码后 4 MiB 拒绝（`413 request_too_large`），桥的第二道闸是
-  解码后 8 MiB。冷环境直接写工作区，不启动 SRT。
+  `/workspace/outputs`。保留目录按 **ASCII 大小写不敏感** 比较（`.Codex` 同样
+  拒绝）：这比官方 SDK 的精确匹配更严格，是跨平台一致的物理安全规则，不能依赖
+  大小写不敏感卷才生效。
+- 物理写入在宿主**独立子进程**内完成：锚点为托管根，子进程逐段以 `O_NOFOLLOW`
+  打开目录并 `chdir`，用 `(dev, ino)` 复核进入的确实是刚打开的那个目录；提交前后
+  再按绝对路径链逐级复核身份。任一层在窗口内被换成符号链接或另一个目录 → 回滚
+  本次写入并返回 `409 file_conflict`。目录被移出 workspace 时，子进程仍以 cwd
+  相对路径删除刚 rename 的文件，因此该竞态窗口内文件可能短暂存在，但响应前会被
+  删除。同一目标的并发写按 `rename` 顺序生效（最后写入者胜），不产生半写文件；
+  因此最终检查只要求目标仍是已复核目录内的普通文件，不再比较 inode。
+  临时文件使用固定短随机名（`.peri-<24 hex>.tmp`），不派生自目标名。
+- 目标是符号链接或非普通文件 → `409 file_conflict`；提交使用 `rename`，只替换
+  该目录项、从不跟随目标链接。路径与目标类型检查是**检查时**判定；写入成功后
+  沙箱仍可自行移动或删除文件。沙箱可写范围由 SRT 限制为 workspace/home/tmp，
+  桥不扩大该范围。
+- 网关按解码后 4 MiB 拒绝（`413 request_too_large`，`details.maxBytes`），桥的
+  第二道闸是解码后 8 MiB。冷环境直接写工作区，不启动 SRT。
 - 文件面错误：未知环境或桥 404 → `404 unknown_environment`（桥 404 的
   `details.reason="sandbox_not_found"`）；桥不可达 → `503 sandbox_bridge_unavailable`；
-  桥 400/409 → `400 invalid_request`；桥 413 → `413 request_too_large`。list 只列
-  普通文件，符号链接既不返回也不跟随；过滤目录不存在返回空页。
+  桥 400/409 → `400 invalid_request`；桥 413 → `413 request_too_large`。list 的
+  50,000 条目扫描预算超出时是 `413` + `details.field="page"` +
+  `details.reason="scan_budget_exceeded"`（不带 `maxBytes`），与 create 的 4 MiB
+  文件上限区分。list 只列普通文件，符号链接既不返回也不跟随；过滤目录不存在返回
+  空页。list 是 **best-effort 快照**：扫描期间被并发删除的目录按空目录处理，不
+  保证与写入线性一致；符号链接按扫描时的 `lstat` 判定。
 - 公开 `cwd` 是工具实际执行目录：hosted 会话有绑定时等于 `sandbox.workspacePath`；
   `environment=none` 或无绑定时回落网关工作目录。存储行 `cwd`（`session/new.cwd`
   与重复 create 的冲突判定）仍是网关工作目录，不随投影改变。

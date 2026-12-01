@@ -5,7 +5,9 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -13,7 +15,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import test from 'node:test';
-import { MAX_FILE_BYTES } from '../../src/swarm/files.js';
+import { writeConfined } from '../../src/swarm/confined-write.js';
+import { SwarmError } from '../../src/swarm/errors.js';
+import { listWorkspaceFiles, MAX_FILE_BYTES } from '../../src/swarm/files.js';
 import { SwarmManager } from '../../src/swarm/manager.js';
 import { createSwarmRequestHandler, type SwarmRequestHandler } from '../../src/swarm/server.js';
 import { createFakeStarter, type FakeStarter, temporarySwarmRoot } from './harness.js';
@@ -77,6 +81,14 @@ function base64(text: string): string {
 async function errorCode(response: Response): Promise<string> {
   const body = (await response.json()) as { error?: { code?: string } };
   return body.error?.code ?? '';
+}
+
+function isFileConflict(error: unknown): boolean {
+  return error instanceof SwarmError && error.code === 'file_conflict';
+}
+
+function isInvalidPath(error: unknown): boolean {
+  return error instanceof SwarmError && error.code === 'invalid_file_path';
 }
 
 interface FileEntry {
@@ -206,6 +218,181 @@ test('symlinked parents and non-regular targets are refused', async (t) => {
   assert.equal(await errorCode(fileParent), 'file_conflict');
 });
 
+test('a directory replaced by a symlink after it is opened is refused', (t) => {
+  const anchor = mkdtempSync(join(tmpdir(), 'peri-confined-anchor-'));
+  const outside = mkdtempSync(join(tmpdir(), 'peri-confined-outside-'));
+  const original = process.cwd();
+  t.after(() => {
+    process.chdir(original);
+    rmSync(anchor, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  try {
+    assert.throws(
+      () =>
+        writeConfined({
+          anchor,
+          components: ['sub', 'pwn.txt'],
+          bytes: Buffer.from('pwn'),
+          hooks: {
+            // The opened directory is moved outside and replaced by a symlink
+            // to it: `chdir` would follow the link, the identity check must not.
+            afterOpen: (component, depth) => {
+              if (depth !== 0) return;
+              const opened = join(process.cwd(), component);
+              const moved = join(outside, 'sub');
+              renameSync(opened, moved);
+              symlinkSync(moved, opened);
+            },
+          },
+        }),
+      isFileConflict,
+    );
+    assert.equal(existsSync(join(outside, 'sub', 'pwn.txt')), false);
+    assert.deepEqual(readdirSync(join(outside, 'sub')), []);
+    assert.equal(existsSync(join(anchor, 'sub', 'pwn.txt')), false);
+  } finally {
+    process.chdir(original);
+  }
+});
+
+test('a commit into a directory moved outside the workspace is rolled back', (t) => {
+  const anchor = mkdtempSync(join(tmpdir(), 'peri-confined-anchor-'));
+  const outside = mkdtempSync(join(tmpdir(), 'peri-confined-outside-'));
+  const original = process.cwd();
+  t.after(() => {
+    process.chdir(original);
+    rmSync(anchor, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  const moved = join(outside, 'sub');
+  try {
+    assert.throws(
+      () =>
+        writeConfined({
+          anchor,
+          components: ['sub', 'keep.txt'],
+          bytes: Buffer.from('keep'),
+          hooks: { afterCommit: () => renameSync(process.cwd(), moved) },
+        }),
+      isFileConflict,
+    );
+    // The target was renamed, then the containing directory escaped; the
+    // bridge removes the file again relative to the still-open cwd.
+    assert.equal(existsSync(join(moved, 'keep.txt')), false);
+    assert.equal(existsSync(join(anchor, 'sub')), false);
+  } finally {
+    process.chdir(original);
+  }
+});
+
+test('writeConfined creates private directories and a regular file without leftovers', (t) => {
+  const anchor = mkdtempSync(join(tmpdir(), 'peri-confined-anchor-'));
+  const original = process.cwd();
+  t.after(() => {
+    process.chdir(original);
+    rmSync(anchor, { recursive: true, force: true });
+  });
+  try {
+    writeConfined({
+      anchor,
+      components: ['nested', 'deeper', 'payload.bin'],
+      bytes: Buffer.from([1, 2, 3]),
+    });
+    const file = join(anchor, 'nested', 'deeper', 'payload.bin');
+    assert.deepEqual(readFileSync(file), Buffer.from([1, 2, 3]));
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(statSync(join(anchor, 'nested')).mode & 0o777, 0o700);
+    assert.equal(statSync(join(anchor, 'nested', 'deeper')).mode & 0o777, 0o700);
+    assert.deepEqual(readdirSync(join(anchor, 'nested', 'deeper')), ['payload.bin']);
+  } finally {
+    process.chdir(original);
+  }
+});
+
+test('writeConfined rejects non-plain components before touching the filesystem', (t) => {
+  const anchor = mkdtempSync(join(tmpdir(), 'peri-confined-anchor-'));
+  t.after(() => rmSync(anchor, { recursive: true, force: true }));
+  const cases: readonly (readonly string[])[] = [['a', '..', 'b'], ['a/b'], ['a', '.', 'b'], [''], []];
+  for (const components of cases) {
+    assert.throws(
+      () => writeConfined({ anchor, components, bytes: Buffer.from('x') }),
+      isInvalidPath,
+      components.join(',') === '' ? '(empty)' : components.join(','),
+    );
+  }
+  assert.deepEqual(readdirSync(anchor), []);
+});
+
+test('reserved workspace directories match ASCII case-insensitively', async (t) => {
+  const { manager, handler } = setup(t);
+  await reserve(handler, 'env-reserved-case');
+  const workspace = workspaceOf(manager, 'env-reserved-case');
+  for (const path of [
+    '/workspace/.Codex/x',
+    '/workspace/.MANAGED-AGENTS/x',
+    '/workspace/.Managed-Agents-1/x',
+    '/workspace/Outputs',
+  ]) {
+    const response = await handler(postFile('env-reserved-case', path, base64('x')));
+    assert.equal(response.status, 400, path);
+    assert.equal(await errorCode(response), 'invalid_file_path', path);
+  }
+  assert.equal(existsSync(workspace), false);
+
+  for (const path of ['/workspace/Codex/x', '/workspace/Outputs/x', '/workspace/a/CODEX']) {
+    const response = await handler(postFile('env-reserved-case', path, base64('x')));
+    assert.equal(response.status, 200, path);
+  }
+  assert.equal(readFileSync(join(workspace, 'Codex', 'x'), 'utf8'), 'x');
+  assert.equal(readFileSync(join(workspace, 'Outputs', 'x'), 'utf8'), 'x');
+  assert.equal(readFileSync(join(workspace, 'a', 'CODEX'), 'utf8'), 'x');
+});
+
+test('near NAME_MAX names are written and over-long names are invalid_file_path', async (t) => {
+  const { manager, handler } = setup(t);
+  await reserve(handler, 'env-name-max');
+  const workspace = workspaceOf(manager, 'env-name-max');
+
+  const name240 = 'a'.repeat(240);
+  const accepted = await handler(postFile('env-name-max', `/workspace/${name240}`, base64('x')));
+  assert.equal(accepted.status, 200);
+  assert.equal(readFileSync(join(workspace, name240), 'utf8'), 'x');
+
+  const name300 = 'b'.repeat(300);
+  const rejected = await handler(postFile('env-name-max', `/workspace/${name300}`, base64('x')));
+  assert.equal(rejected.status, 400);
+  assert.equal(await errorCode(rejected), 'invalid_file_path');
+
+  assert.deepEqual(readdirSync(workspace), [name240]);
+});
+
+test('list tolerates a directory removed while scanning', async (t) => {
+  const { manager, handler } = setup(t);
+  await reserve(handler, 'env-list-race');
+  const workspace = workspaceOf(manager, 'env-list-race');
+  mkdirSync(join(workspace, 'gone'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(workspace, 'gone', 'stale.txt'), 'stale');
+  writeFileSync(join(workspace, 'keep.txt'), 'keep');
+
+  const page = listWorkspaceFiles(
+    workspace,
+    { dir: '/workspace', order: 'asc', limit: 20, after: null },
+    {
+      beforeRead: (absolute) => {
+        if (absolute === join(workspace, 'gone')) rmSync(absolute, { recursive: true, force: true });
+      },
+    },
+  );
+  assert.deepEqual(page.data, [{ path: '/workspace/keep.txt', sizeBytes: 4 }]);
+  assert.equal(page.hasMore, false);
+
+  // The HTTP projection stays a 200 instead of turning the race into a 500.
+  const response = await handler(getFiles('env-list-race', '?order=asc'));
+  assert.equal(response.status, 200);
+  assert.deepEqual(((await response.json()) as FilePage).data, [{ path: '/workspace/keep.txt', sizeBytes: 4 }]);
+});
+
 test('an existing regular file is replaced atomically', async (t) => {
   const { manager, handler } = setup(t);
   await reserve(handler, 'env-overwrite');
@@ -223,6 +410,27 @@ test('an existing regular file is replaced atomically', async (t) => {
   });
   assert.equal(readFileSync(join(workspace, 'replace.txt'), 'utf8'), 'second');
   assert.deepEqual(readdirSync(workspace), ['replace.txt']);
+});
+
+test('concurrent writes to one path all succeed and the last rename wins', async (t) => {
+  const { manager, handler } = setup(t);
+  await reserve(handler, 'env-concurrent');
+  const workspace = workspaceOf(manager, 'env-concurrent');
+  const bodies = Array.from({ length: 8 }, (_, index) => `body-${index}`);
+
+  const responses = await Promise.all(
+    bodies.map((body) => handler(postFile('env-concurrent', '/workspace/shared.txt', base64(body)))),
+  );
+  for (const [index, response] of responses.entries()) {
+    assert.equal(response.status, 200, bodies[index]);
+  }
+
+  const content = readFileSync(join(workspace, 'shared.txt'), 'utf8');
+  assert.equal(bodies.includes(content), true, `unexpected content: ${content}`);
+  assert.deepEqual(
+    readdirSync(workspace).filter((name) => name.startsWith('.peri-')),
+    [],
+  );
 });
 
 test('base64 is validated strictly and the decoded size is capped', async (t) => {

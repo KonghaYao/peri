@@ -1035,6 +1035,11 @@ const MAX_OFFICIAL_PATH_COMPONENTS: usize = 128;
 /// `/workspace` 之后的第一段不得是 `.codex`、`.managed-agents` 或以
 /// `.managed-agents-` 开头；整串不得等于 `/workspace/outputs`（只有 list 的
 /// 目录过滤允许恰好 `/workspace`）。桥侧逐字实现同一张表。
+///
+/// 保留目录（`.codex`、`.managed-agents*`、`/workspace/outputs`）按 **ASCII
+/// 大小写不敏感** 比较（`A-Z` 折叠），比官方 SDK 的精确匹配更严格：在
+/// 大小写不敏感的 APFS 上 `.Codex` 与 `.codex` 是同一物理目录，网关和桥必须
+/// 同时拒绝两种拼写。这是物理安全规则，不是官方契约的放宽或收紧。
 pub fn official_workspace_path(path: &str, allow_root: bool) -> Result<(), &'static str> {
     if path.len() > MAX_OFFICIAL_PATH_BYTES {
         return Err("path exceeds the 4096 byte limit");
@@ -1070,10 +1075,13 @@ pub fn official_workspace_path(path: &str, allow_root: bool) -> Result<(), &'sta
             return Err("path has too many components");
         }
     }
-    if matches!(first, ".codex" | ".managed-agents") || first.starts_with(".managed-agents-") {
+    let first_folded = first.to_ascii_lowercase();
+    if matches!(first_folded.as_str(), ".codex" | ".managed-agents")
+        || first_folded.starts_with(".managed-agents-")
+    {
         return Err("path must not target a reserved directory");
     }
-    if path == "/workspace/outputs" {
+    if path.eq_ignore_ascii_case("/workspace/outputs") {
         return Err("path must not be the reserved outputs directory");
     }
     Ok(())

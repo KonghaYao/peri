@@ -511,6 +511,24 @@ impl SwarmError {
         }))
     }
 
+    /// `environments.files.list` 的桥侧扫描预算（50,000 条目）超出。
+    ///
+    /// 与内联文件的 4 MiB 上限区分：list 的 413 不是“某个文件过大”，所以
+    /// `details` 不带 `maxBytes`，用 `field:"page"` +
+    /// `reason:"scan_budget_exceeded"` 指明这是分页扫描预算。
+    #[must_use]
+    pub fn environment_list_too_large() -> Self {
+        Self::new(
+            ErrorKind::PayloadTooLarge,
+            ErrorCode::RequestTooLarge,
+            "environment file listing exceeds the sandbox scan budget",
+        )
+        .with_details(serde_json::json!({
+            "field": "page",
+            "reason": "scan_budget_exceeded",
+        }))
+    }
+
     /// `sessions.update` 携带 `agent.instructions`。
     ///
     /// `instructions` 只由 `session/new` 准入并在创建时冻结

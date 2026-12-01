@@ -281,7 +281,7 @@ export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmReq
     const record = body as Record<string, unknown>;
     if (typeof record.path !== 'string' || typeof record.data !== 'string')
       return errorResponse(400, 'invalid_request', 'path and data must be strings.');
-    const file = writeWorkspaceFile(manager, logicalEnvId, record.path, record.data);
+    const file = await writeWorkspaceFile(manager, logicalEnvId, record.path, record.data);
     return jsonResponse(200, { file });
   }
 

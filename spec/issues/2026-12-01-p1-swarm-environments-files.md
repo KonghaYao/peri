@@ -1,6 +1,8 @@
 # P1：`environments.files` 固定 501，原始附件无法进入沙箱
 
-**状态**：修复已实现（工作树改动未提交），待独立验收。
+**状态**：已修复。提交 `dd956981f`、`4a1627214` 与本次修复（独立验证 F1–F6，PR #655）；
+完整验证记录见
+[swarm-issue-651-2026-12-01.md](../../docs/verification/swarm-issue-651-2026-12-01.md)。
 **优先级**：P1。
 **类型**：能力缺口 / 契约未映射。
 **创建日期**：2026-12-01。
@@ -36,6 +38,10 @@
   - 桥新增 `GET/POST /v1/sandboxes/{logicalEnvId}/files`，只写入/列举 `sandbox.workspacePath` 下的普通文件；冷沙箱不启动 SRT。
   - 网关实现官方 `POST`（仅 inline base64）与 `GET` list（limit/order/path/page），复用现有绑定与鉴权；`file_id` 变体明确返回 422 `unsupported_contract`。
   - 路径校验、原子写、符号链接拒绝、大小上限（网关解码后 4 MiB、桥 8 MiB）、分页游标、错误码映射。
+  - 物理写入在宿主独立子进程内完成：逐段 `O_NOFOLLOW` 打开并 `chdir`，以 `(dev,ino)`
+    复核进入目录；提交前后逐级复核身份；目录被移出 workspace 时回滚并返回冲突。
+  - 保留目录（`.codex`、`.managed-agents*`、`/workspace/outputs`）按 ASCII 大小写
+    不敏感比较，与桥一致。
   - 同步 README、设计文档与验收记录。
 - 明确不做：`/v1/files` 与 `file_id` 存储、文件下载/删除/批量 create、环境文件持久化表或 schema 迁移、`EnvironmentInfo.files` 初始文件引用。
 - 回归测试：
@@ -47,27 +53,40 @@
 
 1. `POST .../files` inline 成功返回 `{environment_id,object:"agent.environment.file",path,size_bytes}`，物理文件落在 `sandbox.workspacePath` 下。
 2. `type:"file_id"` → 422 `unsupported_contract`，`details.field=="type"`。
-3. 路径矩阵（`..`、`//`、`\`、NUL、`.codex`、`.managed-agents*`、`/workspace/outputs`、符号链接父级、目标为目录）全部被拒绝，且不会在 workspace 之外留下文件。
+3. 路径矩阵（`..`、`//`、`\`、NUL、`.codex`、`.managed-agents*`、`/workspace/outputs`、符号链接父级、目标为目录）全部被拒绝，且不会在 workspace 之外留下文件；保留目录的大小写变体（`.Codex`、`.MANAGED-AGENTS`、`.Managed-Agents-1`、`Outputs`）同样拒绝，并发目录替换（已打开目录被换成符号链接、提交后目录被移出 workspace）返回 409 并回滚。
 4. `GET .../files` 返回 `{data,has_more,next}`，`limit 1..=100`、`order` 默认 desc、`path` 过滤、`page` 翻页不重不漏。
 5. 未知环境 → 404 `unknown_environment`；桥 404 → 404；桥不可达 → 503；不再出现 501。
 6. 解码后 >4 MiB → 413 `request_too_large`。
 
 ## 验证记录
 
-- 2026-12-01，实现/验证基线 `origin/feat/sandbox-confinement-lifecycle` =
-  `b5d152f6e`；完整记录见
+- 2026-12-01，基线与提交：`origin/feat/sandbox-confinement-lifecycle` =
+  `b5d152f6e`，实现提交 `dd956981f`、`4a1627214`，加本次修复（独立验证
+  F1–F6，PR #655）。完整记录见
   [swarm-issue-651-2026-12-01.md](../../docs/verification/swarm-issue-651-2026-12-01.md)。
+- 独立验证发现并已修复：F1 写入 TOCTOU（改独立子进程 + `O_NOFOLLOW`/`(dev,ino)`
+  复核）、F2 保留目录大小写绕过（ASCII 折叠）、F3 临时名超长（固定短随机名）、
+  F4 list 413 语义（`scan_budget_exceeded`）、F5 list 并发删除 500/503
+  （best-effort 空目录）、F6 文档同步。逐项证据与残留限制见验证记录 §4。
 - TS（`npm-packages/peri-sandbox`）：`bun run typecheck` 通过；`bun run test:swarm`
-  55 passed / 1 skipped / 0 failed；本次 4 个改动文件 `bunx biome format` 通过；
-  `bun run format:check` 在基线仍有 18 个未格式化文件，与本次改动无关。
+  63 passed / 1 skipped / 0 failed；本次 5 个改动文件单独 `bunx biome check` 通过；
+  全树 `bunx biome check src tests` 仍有 62 errors / 29 warnings，均为基线既有文件。
 - Rust：`./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --lib`
-  586 passed / 22 ignored；`--test it` 220 passed / 8 ignored；其中
+  587 passed / 22 ignored；`--test it` 220 passed / 8 ignored；其中
   `openai_environments` 27、`openai_hosted` 15、`http_contract` 38、
   `mcp_injection` 6 全通过；`clippy -p peri-swarm --all-targets -- -D warnings`
-  通过；`cargo fmt --all -- --check` 通过。
+  通过；`cargo fmt --all -- --check` 通过；
+  `python3 scripts/check-feature-catalog.py` PASS。直接 `cargo test` 会因 rmcp
+  未打补丁而编译失败，使用仓库标准脚本（不是产品失败）。
 - 行为差异：`POST .../files` inline 成功返回 **`200`**（原验收标准未指定状态码；实现与
   测试锁定 `200`）。list 的桥侧 50,000 条目扫描预算超出时映射为
-  `413 request_too_large`，不返回部分页。
+  `413 request_too_large`，`details={"field":"page","reason":"scan_budget_exceeded"}`
+  （不是文件 4 MiB 的 `maxBytes`），不返回部分页。
 - 未验证：真实 sandbox 内 `Read` 读取、真实官方 SDK 调用 files、真实 bridge 冷/热
   切换、文件下载/删除、`file_id`、多副本；Rust 集成使用 BunStub，不是真实 sandbox
-  E2E；MCP direct 首轮就绪依赖 server 已连接；环境状态依赖桥 `runId` 语义。
+  E2E；MCP direct 首轮就绪依赖 server 已连接；环境状态依赖桥 `runId` 语义。PR base
+  是 feature 分支而非 `main`，本轮未声称远端 CI/CodeRabbit 结果。
+- 残留风险：路径与目标类型检查是检查时判定；并发写同一目标按 `rename` 顺序生效
+  （最后写入者胜），不产生半写文件；目录被移出 workspace 的竞态窗口内
+  文件可能短暂存在，桥在响应前回滚；写入成功后沙箱仍可移动文件；子进程超时被 kill
+  时父进程无法回滚已提交的写入（窗口极小）。

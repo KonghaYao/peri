@@ -1,17 +1,8 @@
-import { randomBytes } from 'node:crypto';
-import {
-  closeSync,
-  type Dirent,
-  fsyncSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { type Dirent, existsSync, lstatSync, readdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { sandboxIdPattern } from '../instance/options.js';
 import { SwarmError } from './errors.js';
 import type { SwarmManager } from './manager.js';
 
@@ -94,6 +85,11 @@ function layoutConflict(): never {
   throw new SwarmError('file_conflict', 'workspace layout is not a managed directory.');
 }
 
+/** ASCII-only fold, matching the gateway's `to_ascii_lowercase`. */
+function asciiLower(value: string): string {
+  return value.replace(/[A-Z]/g, (character) => character.toLowerCase());
+}
+
 /**
  * Validate a logical workspace path and return its relative components.
  *
@@ -101,6 +97,11 @@ function layoutConflict(): never {
  * no backslash/NUL, no empty/`.`/`..` component, reserved first component,
  * no `/workspace/outputs`) plus the bridge's length and component budgets.
  * `allowRoot` admits exactly `/workspace` for list requests.
+ *
+ * The reserved-directory comparison is ASCII case-insensitive and folds only
+ * `A-Z`. That is stricter than the official SDK (which matches exactly): on a
+ * case-insensitive APFS volume `.Codex` is the same physical directory as
+ * `.codex`, so the gateway and the bridge must reject both spellings.
  */
 export function validateWorkspacePath(path: string, options: { allowRoot?: boolean } = {}): readonly string[] {
   if (path.length === 0 || path.length > MAX_WORKSPACE_PATH_LENGTH) invalidPath();
@@ -115,9 +116,9 @@ export function validateWorkspacePath(path: string, options: { allowRoot?: boole
   if (parts.slice(1).some((part) => part === '' || part === '.' || part === '..')) invalidPath();
   const segments = parts.slice(2);
   if (segments.length === 0 || segments.length > MAX_WORKSPACE_SEGMENTS) invalidPath();
-  const first = segments[0] ?? '';
+  const first = asciiLower(segments[0] ?? '');
   if (first === '.codex' || first === '.managed-agents' || first.startsWith('.managed-agents-')) invalidPath();
-  if (path === `${WORKSPACE_ROOT}/outputs`) invalidPath();
+  if (asciiLower(path) === `${WORKSPACE_ROOT}/outputs`) invalidPath();
   return segments;
 }
 
@@ -131,15 +132,25 @@ function logicalPath(segments: readonly string[]): string {
  * Only the managed layout `<manager.root>/<sandboxId>/workspace` is served.
  * The workspace path recorded in `bindings.json` is not trusted: the bindings
  * schema only requires an absolute path, so an edited file could redirect the
- * file API outside the managed root.
+ * file API outside the managed root. The sandbox id is re-checked here as well;
+ * `join` would otherwise accept `..` in an edited binding.
  */
-export function resolveWorkspace(manager: SwarmManager, logicalEnvId: string): string {
+function managedWorkspace(
+  manager: SwarmManager,
+  logicalEnvId: string,
+): { readonly sandboxId: string; readonly workspaceRoot: string } {
   const description = manager.describe(logicalEnvId);
   if (description === undefined) throw new SwarmError('sandbox_not_found', 'sandbox is not running.');
-  const expected = join(manager.root, description.sandboxId, 'workspace');
-  if (description.workspacePath !== expected)
+  if (!sandboxIdPattern.test(description.sandboxId))
     throw new SwarmError('file_conflict', 'workspace layout is not managed by this bridge.');
-  return expected;
+  const workspaceRoot = join(manager.root, description.sandboxId, 'workspace');
+  if (description.workspacePath !== workspaceRoot)
+    throw new SwarmError('file_conflict', 'workspace layout is not managed by this bridge.');
+  return { sandboxId: description.sandboxId, workspaceRoot };
+}
+
+export function resolveWorkspace(manager: SwarmManager, logicalEnvId: string): string {
+  return managedWorkspace(manager, logicalEnvId).workspaceRoot;
 }
 
 /** Strict base64 decode with the bridge's decoded-size ceiling applied before allocation. */
@@ -152,87 +163,125 @@ export function decodeFileData(data: string): Buffer {
   return Buffer.from(data, 'base64');
 }
 
-function ensureRealDirectory(path: string): void {
-  const entry = lstatSync(path, { throwIfNoEntry: false });
-  if (entry === undefined) {
-    try {
-      // The parent is an already verified managed directory, so one level is enough.
-      mkdirSync(path, { mode: 0o700 });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST')
-        throw new Error('cannot prepare the workspace directory', { cause: error });
-    }
-    const created = lstatSync(path);
-    if (created.isSymbolicLink() || !created.isDirectory()) layoutConflict();
-    return;
-  }
-  if (entry.isSymbolicLink() || !entry.isDirectory()) layoutConflict();
+/** Bounded wait for one confined child; timeout is an ordinary bridge failure. */
+const CONFINED_WRITE_TIMEOUT_MS = 15_000;
+/** Child stderr protocol budget; larger output cannot be a valid error object. */
+const MAX_CONFINED_WRITE_ERROR_BYTES = 64 * 1024;
+/** Concurrent confined writers; each one is a short-lived process. */
+const MAX_CONFINED_WRITES = 4;
+
+/**
+ * Path of the write child next to this module. Compiled builds ship `.js`
+ * (tests run under Node); `bun run src/...` executes TypeScript directly.
+ */
+function confinedWriteChildPath(): string {
+  const compiled = fileURLToPath(new URL('./confined-write-child.js', import.meta.url));
+  if (existsSync(compiled)) return compiled;
+  return fileURLToPath(new URL('./confined-write-child.ts', import.meta.url));
 }
 
-/** Write through a same-directory temp file so readers never observe a partial file. */
-function writeTempAndRename(directory: string, target: string, bytes: Buffer): void {
-  const temporary = join(directory, `.${basename(target)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
-  let descriptor: number | undefined;
-  try {
-    descriptor = openSync(temporary, 'wx', 0o600);
-    writeFileSync(descriptor, bytes);
-    fsyncSync(descriptor);
-    closeSync(descriptor);
-    descriptor = undefined;
-    renameSync(temporary, target);
-  } catch (error) {
-    if (descriptor !== undefined) {
-      try {
-        closeSync(descriptor);
-      } catch {
-        // Closing failure must not mask the primary error.
-      }
-    }
-    try {
-      unlinkSync(temporary);
-    } catch {
-      // The temp file may never have been created or may already be renamed.
-    }
-    if (error instanceof SwarmError) throw error;
-    throw new Error('cannot replace the workspace file', { cause: error });
+let activeConfinedWrites = 0;
+const waitingConfinedWrites: Array<() => void> = [];
+
+async function acquireConfinedWriteSlot(): Promise<void> {
+  if (activeConfinedWrites < MAX_CONFINED_WRITES) {
+    activeConfinedWrites += 1;
+    return;
   }
+  // The releasing writer hands its slot over instead of decrementing first.
+  await new Promise<void>((resolve) => waitingConfinedWrites.push(resolve));
+}
+
+function releaseConfinedWriteSlot(): void {
+  const next = waitingConfinedWrites.shift();
+  if (next !== undefined) next();
+  else activeConfinedWrites -= 1;
+}
+
+/** Map the child's failure protocol; anything unrecognized is a bridge error. */
+function confinedWriteFailure(raw: Buffer, code: number | null, signal: NodeJS.Signals | null): Error {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.toString('utf8'));
+  } catch {
+    parsed = undefined;
+  }
+  const record = parsed as { code?: unknown; message?: unknown } | undefined;
+  const message = typeof record?.message === 'string' && record.message.length > 0 ? record.message : undefined;
+  if (record?.code === 'file_conflict')
+    return new SwarmError('file_conflict', message ?? 'workspace layout changed while writing.');
+  if (record?.code === 'invalid_file_path')
+    return new SwarmError('invalid_file_path', message ?? 'path is not a valid workspace path.');
+  return new Error(message ?? `confined workspace write failed (exit ${code ?? signal ?? 'unknown'}).`);
 }
 
 /**
- * Create or replace one regular file below `workspaceRoot`.
+ * Run one confined write in a dedicated process.
  *
- * Every existing path component is checked with `lstat`: a symlink or a
- * non-directory parent is refused instead of followed. Missing directories are
- * created 0700 and re-checked. The target itself is refused when it is not a
- * regular file, even though rename would replace a symlink rather than write
- * through it.
+ * The parent never touches the filesystem path itself: it only validates the
+ * request and streams bytes, so a racing symlink cannot redirect the HTTP
+ * process' writes. Exit code 0 is the only success signal.
  */
-export function writeFileAtomic(workspaceRoot: string, segments: readonly string[], bytes: Buffer): void {
-  if (segments.length === 0) invalidPath();
-  ensureRealDirectory(dirname(workspaceRoot));
-  ensureRealDirectory(workspaceRoot);
-  let directory = workspaceRoot;
-  for (const segment of segments.slice(0, -1)) {
-    directory = join(directory, segment);
-    ensureRealDirectory(directory);
-  }
-  const target = join(directory, segments[segments.length - 1] as string);
-  const existing = lstatSync(target, { throwIfNoEntry: false });
-  if (existing !== undefined && (existing.isSymbolicLink() || !existing.isFile()))
-    throw new SwarmError('file_conflict', 'target exists and is not a regular file.');
-  writeTempAndRename(directory, target, bytes);
+function runConfinedWrite(anchor: string, components: readonly string[], bytes: Buffer): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [confinedWriteChildPath(), anchor, ...components], {
+      stdio: ['pipe', 'ignore', 'pipe'],
+    });
+    const chunks: Buffer[] = [];
+    let collected = 0;
+    let settled = false;
+    const finish = (error?: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error === undefined) resolve();
+      else reject(error);
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish(new Error('confined workspace write timed out.'));
+    }, CONFINED_WRITE_TIMEOUT_MS);
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (collected >= MAX_CONFINED_WRITE_ERROR_BYTES) return;
+      const accepted = chunk.subarray(0, MAX_CONFINED_WRITE_ERROR_BYTES - collected);
+      chunks.push(accepted);
+      collected += accepted.length;
+    });
+    child.on('error', (error) => {
+      finish(new Error('cannot start the confined workspace write.', { cause: error }));
+    });
+    // EPIPE surfaces through `close`; the exit code is authoritative.
+    child.stdin?.on('error', () => undefined);
+    child.on('close', (code, signal) => {
+      if (code === 0) {
+        finish();
+        return;
+      }
+      finish(confinedWriteFailure(Buffer.concat(chunks), code, signal));
+    });
+    child.stdin?.end(bytes);
+  });
 }
 
-export function writeWorkspaceFile(
+async function writeConfinedFile(anchor: string, components: readonly string[], bytes: Buffer): Promise<void> {
+  await acquireConfinedWriteSlot();
+  try {
+    await runConfinedWrite(anchor, components, bytes);
+  } finally {
+    releaseConfinedWriteSlot();
+  }
+}
+
+export async function writeWorkspaceFile(
   manager: SwarmManager,
   logicalEnvId: string,
   path: string,
   data: string,
-): WorkspaceFileEntry {
-  const workspaceRoot = resolveWorkspace(manager, logicalEnvId);
+): Promise<WorkspaceFileEntry> {
+  const { sandboxId } = managedWorkspace(manager, logicalEnvId);
   const segments = validateWorkspacePath(path);
   const bytes = decodeFileData(data);
-  writeFileAtomic(workspaceRoot, segments, bytes);
+  await writeConfinedFile(manager.root, [sandboxId, 'workspace', ...segments], bytes);
   return { path: logicalPath(segments), sizeBytes: bytes.length };
 }
 
@@ -306,18 +355,34 @@ function emptyPage(): WorkspaceFilePage {
   return { data: [], hasMore: false, next: null };
 }
 
+/**
+ * Read one directory as a best-effort snapshot.
+ *
+ * A directory removed or replaced between the parent's `lstat` and this read
+ * is a normal concurrent mutation, not a bridge failure: `ENOENT`, `ENOTDIR`
+ * and `ESTALE` yield no entries. Other errors stay ordinary errors (HTTP 500).
+ */
 function readDirectory(path: string): Dirent[] {
   try {
     return readdirSync(path, { withFileTypes: true });
   } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ESTALE') return [];
     throw new Error('cannot read the workspace directory', { cause: error });
   }
 }
 
-function scanWorkspace(directory: string, prefix: readonly string[]): ScanEntry[] {
+/** Test-only observation point; the HTTP server never passes hooks. */
+export interface ListWorkspaceFilesHooks {
+  /** Called before each directory read with its physical absolute path. */
+  readonly beforeRead?: (absolute: string) => void;
+}
+
+function scanWorkspace(directory: string, prefix: readonly string[], hooks: ListWorkspaceFilesHooks): ScanEntry[] {
   const entries: ScanEntry[] = [];
   let visited = 0;
   const walk = (absolute: string, relative: readonly string[]): void => {
+    hooks.beforeRead?.(absolute);
     for (const child of readDirectory(absolute)) {
       visited += 1;
       if (visited > MAX_LIST_ENTRIES)
@@ -345,8 +410,16 @@ function scanWorkspace(directory: string, prefix: readonly string[]): ScanEntry[
  * exclusive keyset cursor of the previous page and sliced to `limit`. Symlinks
  * never appear. A missing filter directory is an empty page; a symlink or a
  * non-directory filter is `400 invalid_file_path`.
+ *
+ * The scan is a best-effort snapshot, not a linearizable view: a directory that
+ * disappears while being scanned contributes nothing instead of failing the
+ * page. A symlink is skipped based on the `lstat` taken during the scan.
  */
-export function listWorkspaceFiles(workspaceRoot: string, options: ListWorkspaceFilesOptions): WorkspaceFilePage {
+export function listWorkspaceFiles(
+  workspaceRoot: string,
+  options: ListWorkspaceFilesOptions,
+  hooks: ListWorkspaceFilesHooks = {},
+): WorkspaceFilePage {
   if (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > MAX_LIST_LIMIT)
     throw new SwarmError('invalid_request', `limit must be an integer between 1 and ${MAX_LIST_LIMIT}.`);
   if (options.after !== null && options.after.order !== options.order)
@@ -370,7 +443,7 @@ export function listWorkspaceFiles(workspaceRoot: string, options: ListWorkspace
       throw new SwarmError('invalid_file_path', 'path must be a directory inside /workspace.');
   }
 
-  const entries = scanWorkspace(directory, filter);
+  const entries = scanWorkspace(directory, filter, hooks);
   entries.sort((left, right) => {
     const comparison = compareSegments(left.segments, right.segments);
     return options.order === 'asc' ? comparison : -comparison;

@@ -288,7 +288,9 @@ fn official_file(environment_id: &str, entry: SandboxFileEntry) -> OfficialEnvir
 /// - 桥丢了沙箱 → `404 unknown_environment`（`reason:"sandbox_not_found"`）
 /// - 路径/冲突（400 `invalid_file_path`、409 `file_conflict`，或 400 的窗口
 ///   错误）→ `400 invalid_request`
-/// - 桥预算/大小超限（413）→ `413 request_too_large`
+/// - 桥预算/大小超限（413）→ `413 request_too_large`：create（`default_field
+///   = "path"`）报内联字节上限（`details.maxBytes`），list（`"page"`）报
+///   扫描预算（`details.reason="scan_budget_exceeded"`，没有 `maxBytes`）
 /// - 其它 → `503`，附上游 status/code，但不回传桥的 message
 fn files_bridge_error(
     operation: &str,
@@ -321,13 +323,17 @@ fn files_bridge_error(
             .with_details(json!({ "field": field, "reason": code }))
         }
         SandboxClientError::Rejected { status: 413, .. } => {
-            // 创建时桥的 413 是解码后的字节上限；列表时是扫描预算。
-            let field = if default_field == "path" {
-                "data"
+            // 两种 413 语义不同：create 是解码后的字节上限（4 MiB），list 是
+            // 50,000 条目扫描预算。list 不能复用 maxBytes，否则会把扫描预算
+            // 误报成“文件超过 4 MiB”。
+            if default_field == "path" {
+                SwarmError::environment_file_too_large(
+                    "data",
+                    crate::domain::MAX_ENVIRONMENT_FILE_BYTES,
+                )
             } else {
-                default_field
-            };
-            SwarmError::environment_file_too_large(field, crate::domain::MAX_ENVIRONMENT_FILE_BYTES)
+                SwarmError::environment_list_too_large()
+            }
         }
         SandboxClientError::Rejected {
             status,
@@ -548,6 +554,37 @@ mod tests {
         assert!(
             environment.error.is_none(),
             "回收不是失败，不能伪造 error: {environment:?}"
+        );
+    }
+
+    #[test]
+    fn bridge_413_distinguishes_the_inline_limit_from_the_list_scan_budget() {
+        use serde_json::json;
+
+        let rejected = || SandboxClientError::Rejected {
+            status: 413,
+            code: "file_too_large".to_owned(),
+            message: "list visits more than 50000 entries".to_owned(),
+        };
+
+        let create =
+            files_bridge_error("environments.files.create", "env_test", "path", rejected());
+        assert_eq!(create.kind(), crate::domain::ErrorKind::PayloadTooLarge);
+        assert_eq!(create.code(), crate::domain::ErrorCode::RequestTooLarge);
+        assert_eq!(create.details()["field"], json!("data"));
+        assert_eq!(
+            create.details()["maxBytes"],
+            json!(crate::domain::MAX_ENVIRONMENT_FILE_BYTES)
+        );
+
+        let list = files_bridge_error("environments.files.list", "env_test", "page", rejected());
+        assert_eq!(list.kind(), crate::domain::ErrorKind::PayloadTooLarge);
+        assert_eq!(list.code(), crate::domain::ErrorCode::RequestTooLarge);
+        assert_eq!(list.details()["field"], json!("page"));
+        assert_eq!(list.details()["reason"], json!("scan_budget_exceeded"));
+        assert!(
+            list.details().get("maxBytes").is_none(),
+            "list 413 不能复用文件大小详情: {list:?}"
         );
     }
 

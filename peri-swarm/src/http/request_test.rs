@@ -1313,6 +1313,12 @@ fn the_official_workspace_path_matrix_is_rejected_on_create() {
         "/workspace/.managed-agents/x",
         "/workspace/.managed-agents-1/x",
         "/workspace/outputs",
+        // 保留目录按 ASCII 大小写不敏感比较：大小写不敏感的 APFS 上
+        // `.Codex` 与 `.codex` 是同一物理目录。
+        "/workspace/.Codex/x",
+        "/workspace/.MANAGED-AGENTS/x",
+        "/workspace/.Managed-Agents-1/x",
+        "/workspace/Outputs",
         "/workspace/",
     ] {
         let error = super::resolve_environment_file_create(file_body(json!({
@@ -1325,8 +1331,16 @@ fn the_official_workspace_path_matrix_is_rejected_on_create() {
         assert_eq!(field(&error), "path", "{path}");
     }
 
-    // 合法边界：`/workspace/outputs` 只有整串被保留，子路径可写。
-    for path in ["/workspace/a", "/workspace/a/b.txt", "/workspace/outputs/x"] {
+    // 合法边界：`/workspace/outputs` 只有整串被保留，子路径可写；大小写变体
+    // 只在保留目录的折叠比较下命中，普通目录不受影响。
+    for path in [
+        "/workspace/a",
+        "/workspace/a/b.txt",
+        "/workspace/outputs/x",
+        "/workspace/Codex/x",
+        "/workspace/Outputs/x",
+        "/workspace/a/CODEX",
+    ] {
         super::resolve_environment_file_create(file_body(json!({
             "type": "inline",
             "path": path,
