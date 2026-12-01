@@ -452,6 +452,37 @@ fn limu_unsupported_falls_back_to_mermaid_text_once() {
 }
 
 #[test]
+fn unsupported_source_errors_enable_the_text_fallback() {
+    // 原有 20 类仍按 main 的宽松首词匹配（`SEQUENCEDIAGRAM`、`GRAPH`），但
+    // limu 0.2.1 detector 大小写敏感。parse 阶段报 Unsupported 时必须回退
+    // mermaid-text，而不是变成 Syntax 直接展示给用户。
+    for (source, mode) in [
+        ("SEQUENCEDIAGRAM\nA->>B: hi\n", DiagramMode::Sequence),
+        ("FLOWCHART LR\nA-->B\n", DiagramMode::Flowchart),
+    ] {
+        let output = render_with(RenderEngine::Limu, source, mode, 80, Surface::Inline)
+            .unwrap_or_else(|error| panic!("{mode:?} 大小写变体应回退: {error}"));
+        assert_eq!(
+            output.engine(),
+            RenderEngine::MermaidText,
+            "{mode:?} 大小写变体由 mermaid-text 兜底"
+        );
+        assert!(!output.lines().is_empty());
+    }
+}
+
+#[test]
+fn unsupported_source_errors_map_to_the_unsupported_kind() {
+    let failure = super::limu_failure(crate::mermaid::limu_backend::LimuRenderError::Source {
+        code: crate::mermaid::limu_backend::LimuErrorCode::Unsupported,
+        message: "unknown diagram".to_string(),
+        line: 0,
+        column: 0,
+    });
+    assert_eq!(failure.kind(), FailureKind::Unsupported);
+}
+
+#[test]
 fn block_is_limu_only() {
     let frame = render_with(
         RenderEngine::Limu,

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use super::frame::{FailureKind, OverviewGate, RenderFailure, RenderOutput};
-use super::limu_backend::{self, LimuRenderError};
+use super::limu_backend::{self, LimuErrorCode, LimuRenderError};
 use super::stream::{DiagramMode, strip_frontmatter, validate_final};
 
 /// 进程级环境变量：全局默认后端。
@@ -497,13 +497,14 @@ pub(crate) fn limu_failure(error: LimuRenderError) -> RenderFailure {
         LimuRenderError::Unsupported { .. } => FailureKind::Unsupported,
         LimuRenderError::Budget { .. } => FailureKind::Budget,
         LimuRenderError::Empty => FailureKind::Empty,
-        LimuRenderError::Source { code, .. } => {
-            if *code == limu_backend::LimuErrorCode::Limit {
-                FailureKind::Budget
-            } else {
-                FailureKind::Syntax
-            }
-        }
+        LimuRenderError::Source { code, .. } => match code {
+            // parse 阶段识别不出图型（如 limu detector 大小写敏感、而 main 的
+            // 首词匹配不敏感）仍属能力边界：交给分派层回退 mermaid-text，
+            // 不能当成语法错误直接抛给用户。
+            LimuErrorCode::Unsupported => FailureKind::Unsupported,
+            LimuErrorCode::Limit => FailureKind::Budget,
+            LimuErrorCode::Syntax | LimuErrorCode::Semantic => FailureKind::Syntax,
+        },
     };
     RenderFailure::with_kind(kind, error.to_string())
 }
