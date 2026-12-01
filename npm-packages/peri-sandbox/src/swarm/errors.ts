@@ -10,7 +10,9 @@ export type SwarmErrorCode =
   | 'bindings_invalid'
   | 'bindings_insecure'
   | 'unsupported_environment'
-  | 'conflict';
+  | 'conflict'
+  | 'write_queue_full'
+  | 'write_outcome_unknown';
 
 /** HTTP status of a swarm error code; file-API codes follow the frozen wire protocol. */
 export function swarmErrorStatus(code: SwarmErrorCode): number {
@@ -26,6 +28,12 @@ export function swarmErrorStatus(code: SwarmErrorCode): number {
       return 409;
     case 'file_too_large':
       return 413;
+    // Both are "the bridge could not place this write", never a client error:
+    // the queue is full (safe to retry) or the child was killed after the
+    // commit point (outcome unknown; list before retrying).
+    case 'write_queue_full':
+    case 'write_outcome_unknown':
+      return 503;
     default:
       return 500;
   }

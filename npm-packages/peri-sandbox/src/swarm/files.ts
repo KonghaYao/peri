@@ -18,6 +18,15 @@ import type { SwarmManager } from './manager.js';
  * this is the second gate and the one the bridge itself promises.
  */
 export const MAX_FILE_BYTES = 8 * 1024 * 1024;
+/**
+ * Raw HTTP request-body ceiling of the bridge.
+ *
+ * 8 MiB of decoded data is ~10.7 MiB of base64 plus the JSON envelope, so 12
+ * MiB admits every file the bridge accepts and rejects the rest before it is
+ * buffered: `Bun.serve` refuses larger bodies and `createFile` refuses a larger
+ * declared `content-length` without reading a chunk.
+ */
+export const MAX_FILE_REQUEST_BYTES = 12 * 1024 * 1024;
 /** Directory entries one list call may visit; exceeding it is `413 file_too_large`. */
 export const MAX_LIST_ENTRIES = 50_000;
 export const MAX_WORKSPACE_PATH_LENGTH = 4096;
@@ -191,12 +200,112 @@ export function decodeFileData(data: string): Buffer {
   return Buffer.from(data, 'base64');
 }
 
-/** Bounded wait for one confined child; timeout is an ordinary bridge failure. */
+/** Bounded wait for one confined child; a timeout is a 503 with an unknown outcome. */
 const CONFINED_WRITE_TIMEOUT_MS = 15_000;
+/**
+ * Wait for a killed child to be reaped before giving up on `close`.
+ *
+ * `close` follows every signal sent to a live child, so this only covers a
+ * child the kernel cannot reap: without it the request would hang while the
+ * write barrier stayed held even though the write already failed.
+ */
+const CONFINED_WRITE_REAP_TIMEOUT_MS = 1_000;
 /** Child stderr protocol budget; larger output cannot be a valid error object. */
 const MAX_CONFINED_WRITE_ERROR_BYTES = 64 * 1024;
 /** Concurrent confined writers; each one is a short-lived process. */
 const MAX_CONFINED_WRITES = 4;
+/** Write requests admitted at once, counting active and waiting requests. */
+const MAX_PENDING_WRITE_REQUESTS = 64;
+/** Request bytes declared by admitted writes, counting active and waiting ones. */
+const MAX_PENDING_WRITE_BYTES = 64 * 1024 * 1024;
+/** Writes one logical target may hold, counting the active and the waiting ones. */
+const MAX_PENDING_WRITES_PER_TARGET = 8;
+
+/** Lease on the write-admission budget; `release` is idempotent. */
+export interface WriteAdmission {
+  release(): void;
+}
+
+let pendingWriteRequests = 0;
+let pendingWriteBytes = 0;
+
+/** Unknown or invalid sizes are charged the full request ceiling, never less. */
+function billedBytes(declaredBytes: number | undefined): number {
+  if (declaredBytes === undefined || !Number.isSafeInteger(declaredBytes) || declaredBytes < 0)
+    return MAX_FILE_REQUEST_BYTES;
+  return declaredBytes;
+}
+
+/**
+ * Reserve one slot for a write request before its body is decoded.
+ *
+ * The bound covers active and waiting requests: `createFile` holds the lease
+ * across `request.json()` and the committed write, so at most 64 request bodies
+ * are buffered at once whatever the connection count. The position is taken
+ * synchronously, so a burst of POSTs cannot observe a stale count.
+ */
+export function admitWorkspaceWrite(declaredBytes?: number): WriteAdmission {
+  const bytes = billedBytes(declaredBytes);
+  if (pendingWriteRequests >= MAX_PENDING_WRITE_REQUESTS || pendingWriteBytes + bytes > MAX_PENDING_WRITE_BYTES)
+    throw new SwarmError('write_queue_full', 'too many workspace writes are pending; retry later.');
+  pendingWriteRequests += 1;
+  pendingWriteBytes += bytes;
+  let released = false;
+  return {
+    release: () => {
+      if (released) return;
+      released = true;
+      pendingWriteRequests -= 1;
+      pendingWriteBytes -= bytes;
+    },
+  };
+}
+
+interface TargetQueue {
+  /** Writers holding or waiting for this target. */
+  pending: number;
+  /** Resolves when the current holder releases the target. */
+  tail: Promise<void>;
+}
+
+const targetQueues = new Map<string, TargetQueue>();
+
+/**
+ * Run `task` after every earlier write to the same target finished.
+ *
+ * `rename` alone keeps concurrent writers consistent (the last rename wins),
+ * but the post-commit recheck of an earlier writer must not observe a later
+ * writer's commit and then unlink it. The FIFO chain gives every write —
+ * including its rollback — a settled target to inspect, and bounds how many
+ * requests one hot target can hold. The key is the exact logical target, so
+ * distinct paths never wait for each other.
+ */
+async function withTargetWriteLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+  let queue = targetQueues.get(key);
+  if (queue === undefined) {
+    queue = { pending: 0, tail: Promise.resolve() };
+    targetQueues.set(key, queue);
+  } else if (queue.pending >= MAX_PENDING_WRITES_PER_TARGET) {
+    throw new SwarmError('write_queue_full', 'too many writes are pending for this path; retry later.');
+  }
+  const entry = queue;
+  entry.pending += 1;
+  const previous = entry.tail;
+  let open: () => void = () => undefined;
+  entry.tail = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  await previous;
+  try {
+    return await task();
+  } finally {
+    open();
+    entry.pending -= 1;
+    // Identity, not the key alone: a queue created after this one drained must
+    // not be dropped by the writer that just finished.
+    if (entry.pending === 0 && targetQueues.get(key) === entry) targetQueues.delete(key);
+  }
+}
 
 /**
  * Path of the write child next to this module. Compiled builds ship `.js`
@@ -249,8 +358,25 @@ function confinedWriteFailure(raw: Buffer, code: number | null, signal: NodeJS.S
  * The parent never touches the filesystem path itself: it only validates the
  * request and streams bytes, so a racing symlink cannot redirect the HTTP
  * process' writes. Exit code 0 is the only success signal.
+ *
+ * A timeout kills the child at an arbitrary point relative to its commit, so
+ * the outcome is unknown rather than failed: the file may have been committed,
+ * and the caller must list the workspace before retrying instead of assuming
+ * nothing was written.
+ *
+ * The rejection is raised only after the killed child was reaped, never when
+ * the signal was sent: the caller releases the confined-write slot and the
+ * deletion barrier when this promise settles, and a child that has not been
+ * reaped could still issue its own `mkdir`/`rename` afterwards and re-create a
+ * workspace the caller already deleted. Waiting for `close` makes "the write is
+ * over" and "the process is gone" the same instant.
  */
-function runConfinedWrite(anchor: string, components: readonly string[], bytes: Buffer): Promise<void> {
+function runConfinedWrite(
+  anchor: string,
+  components: readonly string[],
+  bytes: Buffer,
+  timeoutMs = CONFINED_WRITE_TIMEOUT_MS,
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [confinedWriteChildPath(), anchor, ...components], {
       stdio: ['pipe', 'ignore', 'pipe'],
@@ -258,17 +384,28 @@ function runConfinedWrite(anchor: string, components: readonly string[], bytes: 
     const chunks: Buffer[] = [];
     let collected = 0;
     let settled = false;
+    /** Set once the deadline passed; the exit status is then no longer reliable. */
+    let timedOut = false;
+    let reapTimer: NodeJS.Timeout | undefined;
+    const unknownOutcome = (): SwarmError =>
+      new SwarmError('write_outcome_unknown', 'confined workspace write timed out; the file may have been committed.');
     const finish = (error?: Error): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (reapTimer !== undefined) clearTimeout(reapTimer);
       if (error === undefined) resolve();
       else reject(error);
     };
     const timer = setTimeout(() => {
+      timedOut = true;
+      // `kill` only queues the signal; `close` below decides when the outcome is
+      // reported, i.e. once the process is gone.
       child.kill('SIGKILL');
-      finish(new Error('confined workspace write timed out.'));
-    }, CONFINED_WRITE_TIMEOUT_MS);
+      reapTimer = setTimeout(() => finish(unknownOutcome()), CONFINED_WRITE_REAP_TIMEOUT_MS);
+      // The child itself keeps the loop alive; this timer must not.
+      reapTimer.unref();
+    }, timeoutMs);
     child.stderr?.on('data', (chunk: Buffer) => {
       if (collected >= MAX_CONFINED_WRITE_ERROR_BYTES) return;
       const accepted = chunk.subarray(0, MAX_CONFINED_WRITE_ERROR_BYTES - collected);
@@ -276,11 +413,21 @@ function runConfinedWrite(anchor: string, components: readonly string[], bytes: 
       collected += accepted.length;
     });
     child.on('error', (error) => {
+      // A spawn that failed never ran the child, so nothing can be committed and
+      // the cause is still authoritative. After a timeout the error can come
+      // from the kill itself; `close` is the one that settles.
+      if (timedOut) return;
       finish(new Error('cannot start the confined workspace write.', { cause: error }));
     });
     // EPIPE surfaces through `close`; the exit code is authoritative.
     child.stdin?.on('error', () => undefined);
     child.on('close', (code, signal) => {
+      // A child killed by the timeout may have committed before the signal was
+      // handled, whatever status it reports and whatever it wrote to stderr.
+      if (timedOut) {
+        finish(unknownOutcome());
+        return;
+      }
       if (code === 0) {
         finish();
         return;
@@ -291,26 +438,80 @@ function runConfinedWrite(anchor: string, components: readonly string[], bytes: 
   });
 }
 
-async function writeConfinedFile(anchor: string, components: readonly string[], bytes: Buffer): Promise<void> {
+async function writeConfinedFile(
+  anchor: string,
+  components: readonly string[],
+  bytes: Buffer,
+  timeoutMs?: number,
+): Promise<void> {
   await acquireConfinedWriteSlot();
   try {
-    await runConfinedWrite(anchor, components, bytes);
+    await runConfinedWrite(anchor, components, bytes, timeoutMs);
   } finally {
     releaseConfinedWriteSlot();
   }
 }
 
+/** Test-only observation points; production callers pass no hooks. */
+export interface WorkspaceWriteHooks {
+  /** After the barrier lease and the target lock, before the child spawns. */
+  beforeSpawn?: () => Promise<void>;
+}
+
+export interface WriteWorkspaceFileOptions {
+  /** Lease from `admitWorkspaceWrite`; the caller keeps ownership of it. */
+  readonly admission?: WriteAdmission;
+  /** Test-only override of the confined child timeout. */
+  readonly timeoutMs?: number;
+  /** Test-only observation points; the HTTP route passes none. */
+  readonly hooks?: WorkspaceWriteHooks;
+}
+
+/**
+ * Write one file below `/workspace`.
+ *
+ * Path and base64 validation run first (pure, no I/O). The write then holds a
+ * deletion barrier for the whole confined child, re-checks the managed binding
+ * under that barrier, and serializes with other writes to the same logical
+ * target. The order is what makes the two outcomes final: a delete that started
+ * first surfaces as `sandbox_not_found`, a delete that started second waits and
+ * then removes the directory — neither can be followed by a re-created
+ * workspace.
+ *
+ * A timed-out write fails as `write_outcome_unknown`, because the file may
+ * already be committed. The barrier and the child slot are still held until
+ * the killed child has been reaped, so a delete that starts after the failed
+ * write cannot race a still-running `mkdir`/`rename` from that child.
+ */
 export async function writeWorkspaceFile(
   manager: SwarmManager,
   logicalEnvId: string,
   path: string,
   data: string,
+  options: WriteWorkspaceFileOptions = {},
 ): Promise<WorkspaceFileEntry> {
-  const { sandboxId } = managedWorkspace(manager, logicalEnvId);
   const segments = validateWorkspacePath(path);
   const bytes = decodeFileData(data);
-  await writeConfinedFile(manager.root, [sandboxId, 'workspace', ...segments], bytes);
-  return { path: logicalPath(segments), sizeBytes: bytes.length };
+  const ownsAdmission = options.admission === undefined;
+  const admission = options.admission ?? admitWorkspaceWrite(bytes.length);
+  try {
+    const release = await manager.acquireWorkspaceWrite(logicalEnvId);
+    try {
+      // Re-read the binding under the barrier: a delete that won the race must
+      // be reported instead of resurrecting the workspace directory.
+      const { sandboxId } = managedWorkspace(manager, logicalEnvId);
+      const key = `${sandboxId}\u0000${logicalPath(segments)}`;
+      await withTargetWriteLock(key, async () => {
+        await options.hooks?.beforeSpawn?.();
+        await writeConfinedFile(manager.root, [sandboxId, 'workspace', ...segments], bytes, options.timeoutMs);
+      });
+      return { path: logicalPath(segments), sizeBytes: bytes.length };
+    } finally {
+      release();
+    }
+  } finally {
+    if (ownsAdmission) admission.release();
+  }
 }
 
 export function parseFileOrder(value: string | null): FileOrder {
