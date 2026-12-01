@@ -1,15 +1,24 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, writeFileSync } from 'node:fs';
+import { chmodSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { PeriBackend } from '../runtime/backend.js';
 import { DiagnosticLog } from '../runtime/diagnostics.js';
+import { assertPeriWorkspaceConfinement } from '../runtime/peri-capabilities.js';
 import { policyFor } from '../runtime/policy.js';
-import { providerFor, type Provider, type ProviderHandle } from '../runtime/provider.js';
+import { assertProviderSupportsVault, providerFor, type Provider, type ProviderHandle } from '../runtime/provider.js';
 import { startHttpServer, type SandboxHttpServer, type SandboxHttpServerOptions } from '../server/http.js';
+import { createVaultCaRun, requireVaultCaRoot } from '../vault/ca-directory.js';
+import {
+  assertVaultOptionShape,
+  buildCredentialEnv,
+  encodeVaultFrame,
+  validateVaultPolicy,
+} from '../vault/credentials.js';
+import { ensureSrtVaultPatch } from '../vault/srt-patch.js';
 import { ManagedSandboxInstance } from './instance.js';
-import { resolveOptions } from './options.js';
-import { loadSettings, verifyPeriRuntime } from './settings.js';
+import { resolveOptions, type SettingsProfileMode } from './options.js';
+import { loadSandboxStartSettings, verifyPeriRuntime } from './settings.js';
 import { SandboxError, type McpBackendPort, type SandboxInstance, type StartSandboxOptions } from './types.js';
 import {
   acquireLock,
@@ -36,6 +45,9 @@ export interface StartSandboxDependencies {
   backendFactory?: (input: BackendFactoryInput) => McpBackendPort | Promise<McpBackendPort>;
   httpFactory?: (options: SandboxHttpServerOptions) => Promise<SandboxHttpServer>;
   verifyRuntime?: (periPath: string, expectedSha256: string) => void;
+  /** Reject a Peri build that does not implement `mcp-start --confine-to-workspace`. */
+  probeWorkspaceConfinement?: (periPath: string) => void;
+  requireVaultCaRoot?: () => string;
 }
 
 function abortError(): SandboxError {
@@ -99,13 +111,40 @@ export function startSandbox(options: StartSandboxOptions = {}): Promise<Sandbox
   return startSandboxWith(options, {});
 }
 
+/** 仅供启用了私有 Vault listener 的普通 TCP Swarm 使用。 */
+export function startOrdinarySandboxWithVaultSettings(
+  options: StartSandboxOptions,
+  dependencies: StartSandboxDependencies = {},
+): Promise<SandboxInstance> {
+  return startSandboxWith(options, dependencies, 'swarm-with-vault');
+}
+
 export async function startSandboxWith(
   options: StartSandboxOptions,
   dependencies: StartSandboxDependencies,
+  settingsMode: Exclude<SettingsProfileMode, 'vault'> = 'ordinary',
 ): Promise<SandboxInstance> {
-  const settings = loadSettings(options.settingsPath);
+  const settings = loadSandboxStartSettings(options.settingsPath, options.vault === undefined ? settingsMode : 'vault');
   const resolved = resolveOptions(options, settings);
   (dependencies.verifyRuntime ?? verifyPeriRuntime)(resolved.periPath, resolved.periSha256);
+  if (options.vault !== undefined) assertVaultOptionShape(options.vault);
+  const vaultCredentials = options.vault === undefined ? [] : validateVaultPolicy(resolved.profile, options.vault);
+  // Probe before touching the filesystem: a rejected Peri must not leave a
+  // sandbox directory or `.lock` behind.
+  (dependencies.probeWorkspaceConfinement ?? assertPeriWorkspaceConfinement)(resolved.periPath);
+
+  const provider =
+    dependencies.provider ??
+    providerFor(process.platform, {
+      unitPrefix: resolved.unitPrefix,
+      stopTimeoutMs: resolved.stopTimeoutMs,
+    });
+  const checkVaultCaRoot = dependencies.requireVaultCaRoot ?? requireVaultCaRoot;
+  if (options.vault !== undefined) {
+    assertProviderSupportsVault(provider, { hasCredentials: vaultCredentials.length > 0 });
+    checkVaultCaRoot();
+    ensureSrtVaultPatch();
+  }
 
   ensureSandboxesRoot(resolved.sandboxesRoot);
   checkFreeSpace(resolved.sandboxesRoot, resolved.minFreeBytes);
@@ -116,25 +155,31 @@ export async function startSandboxWith(
   );
 
   const lock: SandboxLock = acquireLock(resolved.sandboxRoot);
-  const provider =
-    dependencies.provider ??
-    providerFor(process.platform, {
-      unitPrefix: resolved.unitPrefix,
-      stopTimeoutMs: resolved.stopTimeoutMs,
-    });
-
   let http: SandboxHttpServer | undefined;
   let handle: ProviderHandle | undefined;
   let backend: McpBackendPort | undefined;
+  let credentialFrame: Buffer | undefined;
+  let vaultCaDir: string | undefined;
+
+  const stopRun = async (): Promise<void> => {
+    await handle?.stop();
+    if (vaultCaDir !== undefined) {
+      rmSync(vaultCaDir, { recursive: true, force: true });
+      vaultCaDir = undefined;
+    }
+  };
 
   const unwind = async (primary: unknown): Promise<SandboxError> => {
+    credentialFrame?.fill(0);
     const failures: unknown[] = [];
     if (http) await http.close().catch((error) => failures.push(error));
     if (backend) await backend.close().catch(() => undefined);
-    if (handle) {
+    // provider 未确认停止时保留目录，交由下次 boot 在确认旧范围后回收。
+    const unconfirmed = primary instanceof SandboxError && primary.code === 'stop_incomplete';
+    if (handle || (vaultCaDir !== undefined && !unconfirmed)) {
       try {
         await withTimeout(
-          handle.stop(),
+          stopRun(),
           resolved.stopTimeoutMs,
           () => new SandboxError('stop_incomplete', 'Sandbox stop timed out during startup cleanup.'),
         );
@@ -142,7 +187,7 @@ export async function startSandboxWith(
         failures.push(error);
       }
     }
-    if (failures.length === 0) {
+    if (failures.length === 0 && vaultCaDir === undefined) {
       try {
         lock.release();
       } catch (error) {
@@ -164,6 +209,15 @@ export async function startSandboxWith(
     }
     throwIfAborted(resolved.signal);
 
+    if (vaultCredentials.length > 0) {
+      const credentialEnv = buildCredentialEnv(vaultCredentials, options.vault?.credentialEnv ?? {});
+      try {
+        credentialFrame = encodeVaultFrame(credentialEnv);
+      } finally {
+        for (const name of Object.keys(credentialEnv)) credentialEnv[name] = '';
+      }
+    }
+
     const { token, tokenFile } = resolveToken({
       sandboxRoot: resolved.sandboxRoot,
       token: resolved.token,
@@ -176,10 +230,17 @@ export async function startSandboxWith(
       homePath: resolved.homePath,
       profile: resolved.profile,
       periPath: resolved.periPath,
+      ...(options.vault === undefined
+        ? {}
+        : {
+            vault: {
+              credentials: vaultCredentials,
+              allowedDomains: options.vault.allowedDomains,
+            },
+          }),
     });
     const policyPath = writePolicy(resolved.sandboxRoot, policy.json);
     const runId = `run_${randomBytes(12).toString('hex')}`;
-
     let instance: ManagedSandboxInstance | undefined;
     const httpFactory = dependencies.httpFactory ?? startHttpServer;
     http = await httpFactory({
@@ -191,20 +252,34 @@ export async function startSandboxWith(
       backend: () => backend ?? null,
     });
     throwIfAborted(resolved.signal);
+    if (options.vault !== undefined) {
+      const caRoot = checkVaultCaRoot();
+      if (credentialFrame !== undefined) vaultCaDir = createVaultCaRun(caRoot, resolved.sandboxesRoot, runId);
+    }
 
-    const pendingHandle = provider.start({
-      sandboxId: resolved.sandboxId,
-      runId,
-      sandboxesRoot: resolved.sandboxesRoot,
-      sandboxRoot: resolved.sandboxRoot,
-      workspacePath: resolved.workspacePath,
-      homePath: resolved.homePath,
-      policyPath,
-      profile: resolved.profile,
-      periPath: resolved.periPath,
-    });
+    const pendingHandle = provider
+      .start({
+        sandboxId: resolved.sandboxId,
+        runId,
+        sandboxesRoot: resolved.sandboxesRoot,
+        sandboxRoot: resolved.sandboxRoot,
+        workspacePath: resolved.workspacePath,
+        homePath: resolved.homePath,
+        policyPath,
+        profile: resolved.profile,
+        periPath: resolved.periPath,
+        ...(options.vault === undefined ? {} : { dedicatedVault: true }),
+        ...(credentialFrame === undefined ? {} : { credentialFrame }),
+        ...(vaultCaDir === undefined ? {} : { vaultCaDir }),
+      })
+      .catch((error) => {
+        // A failed start never leaves the frame readable in this process.
+        credentialFrame?.fill(0);
+        throw error;
+      });
     try {
-      handle = await raceAbort(pendingHandle, resolved.signal);
+      // 专用 fence 必须等待启动清理结束，不能把未完成的 spawn 留给后台任务。
+      handle = options.vault === undefined ? await raceAbort(pendingHandle, resolved.signal) : await pendingHandle;
     } catch (error) {
       if (resolved.signal?.aborted) void pendingHandle.then((late) => late.stop()).catch(() => undefined);
       throw error;
@@ -245,7 +320,7 @@ export async function startSandboxWith(
       backend,
       lock,
       stopTimeoutMs: resolved.stopTimeoutMs,
-      stop: handle.stop,
+      stop: stopRun,
     });
     return instance;
   } catch (error) {

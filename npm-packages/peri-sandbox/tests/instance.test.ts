@@ -21,6 +21,7 @@ const id = `sbx_${'a'.repeat(32)}`;
 
 class FakeProvider implements Provider {
   readonly kind = 'macos-process-group' as const;
+  readonly supportsCredentialEnv = true;
   readonly process: ChildProcessWithoutNullStreams;
   readonly starts: ProviderStartOptions[] = [];
   stopCalls = 0;
@@ -106,6 +107,7 @@ function harness(overrides: Partial<StartSandboxDependencies> = {}): Harness {
   const deps: StartSandboxDependencies = {
     provider,
     verifyRuntime: () => undefined,
+    probeWorkspaceConfinement: () => undefined,
     backendFactory: (input: BackendFactoryInput) => {
       exits.push(input.onExit);
       const backend = new FakeBackend(input.runId);
@@ -247,6 +249,29 @@ test('an active residual unit blocks startup and does not leak the lock', async 
       (error: unknown) => error instanceof SandboxError && error.code === 'conflict',
     );
     assert.equal(provider.starts.length, 0);
+    assert.equal(existsSync(join(root, 'sandboxes', id, '.lock')), false);
+  });
+});
+
+test('a Peri without workspace confinement fails before creating sandbox state', async () => {
+  await withRoot(async (root) => {
+    const periPath = join(root, 'peri');
+    writeFileSync(
+      periPath,
+      '#!/bin/sh\necho "Usage: peri mcp-start [OPTIONS]"\necho "      --workspace <WORKSPACE>  This is not an OS sandbox"\n',
+      { mode: 0o755 },
+    );
+    const { deps, provider } = harness({ probeWorkspaceConfinement: undefined });
+    await assert.rejects(
+      () => startSandboxWith(startOptions(root, { periPath }), deps),
+      (error: unknown) =>
+        error instanceof SandboxError &&
+        error.code === 'unsupported_environment' &&
+        error.message.includes('--confine-to-workspace') &&
+        error.message.includes('mcp-start --help'),
+    );
+    assert.equal(provider.starts.length, 0);
+    assert.equal(existsSync(join(root, 'sandboxes', id)), false);
     assert.equal(existsSync(join(root, 'sandboxes', id, '.lock')), false);
   });
 });
@@ -415,6 +440,26 @@ test('sandboxesRoot under a symlinked ancestor is canonicalized', async () => {
   } finally {
     rmSync(raw, { recursive: true, force: true });
   }
+});
+
+test('status after close keeps the old endpoint only as an inactive historical value', async () => {
+  await withRoot(async (root) => {
+    const { deps } = harness();
+    const instance = await startSandboxWith(startOptions(root), deps);
+    const before = instance.status();
+    assert.equal(before.endpointActive, true);
+    await instance.close();
+    assert.equal(instance.state, 'closed');
+    const after = instance.status();
+    assert.equal(after.state, 'closed');
+    assert.equal(after.endpointActive, false);
+    // Older integrations read these fields after close; the values stay for
+    // diagnostics, but endpointActive is the authoritative signal.
+    assert.equal(after.mcpUrl, before.mcpUrl);
+    assert.deepEqual(after.runtime, before.runtime);
+    assert.equal(after.workspacePath, before.workspacePath);
+    assert.equal(after.sandboxRoot, before.sandboxRoot);
+  });
 });
 
 test('instance exposes a status snapshot without mutable internal state', async () => {

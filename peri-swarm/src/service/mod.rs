@@ -7,6 +7,7 @@
 pub(crate) mod environments;
 mod in_memory;
 pub(crate) mod official_items;
+pub(crate) mod session_vaults;
 pub(crate) mod subagents;
 pub(crate) mod usage;
 
@@ -61,6 +62,8 @@ pub struct CreateSessionCommand {
     /// Only meaningful with [`EnvironmentKind::OpenAiHosted`]; an omitted id
     /// mints `env_<uuid>` at the actor.
     pub environment_id: Option<String>,
+    pub vault_ids: crate::vaults::session::VaultIds,
+    pub vault_allowed_domains: Option<Vec<String>>,
     /// Root ACP session id reserved by the caller (S5 gateway). A trusted host
     /// generates it before routing to the actor so a retried create addresses
     /// the same identity; `None` keeps the S4 behavior (service generates one).
@@ -181,6 +184,7 @@ pub struct SessionUpdateCommand {
     pub mcp_tools: Option<Vec<McpToolSpec>>,
     pub metadata: UpdateField<BTreeMap<String, String>>,
     pub prompt_cache_options: UpdateField<PromptCacheOptions>,
+    pub vault_ids: crate::vaults::session::VaultIds,
 }
 
 impl SessionUpdateCommand {
@@ -285,6 +289,7 @@ pub struct PendingTurn {
     pub logical_id: LogicalId,
     pub text: String,
     pub turn_id: String,
+    pub(crate) vault_hold: Option<Arc<crate::actor::vault_mount::VaultHold>>,
 }
 
 /// Result of the durable half of `POST /events`.
@@ -366,6 +371,7 @@ struct OfficialReplay {
     environment: crate::domain::EnvironmentRef,
     metadata: BTreeMap<String, String>,
     prompt_cache_options: Option<PromptCacheOptions>,
+    vault_ids: Vec<String>,
     session_failed: bool,
     /// The session has a turn open in the live runtime right now.
     live_open_turn: bool,
@@ -565,9 +571,10 @@ fn fold_approval(open: &mut BTreeMap<String, serde_json::Value>, item: &crate::d
 }
 
 impl OfficialReplay {
-    fn new(row: &crate::store::SwarmSessionRow, live_open_turn: bool) -> Self {
+    fn new(row: &SwarmSessionRow, live_open_turn: bool, vault_ids: Vec<String>) -> Self {
         Self {
             logical_id: row.logical_id.clone(),
+            vault_ids,
             session_created_at: crate::domain::official::unix_from_rfc3339(&row.created_at),
             session_last_active_at: crate::domain::official::unix_from_rfc3339(
                 &row.last_activity_at,
@@ -734,6 +741,7 @@ impl OfficialReplay {
         .with_required_actions(required_actions)
         .with_metadata(self.metadata.clone())
         .with_prompt_cache_options(self.prompt_cache_options)
+        .with_vault_ids(self.vault_ids.clone())
     }
 
     /// Emit one turn terminal plus the session frame the SDK reads after it.
@@ -926,6 +934,7 @@ pub async fn replay_backlog(
     let mut replay = OfficialReplay::new(
         session,
         live_open_turn || session.state == crate::domain::SessionState::Running,
+        session_vaults::public_mount(store, session).await,
     );
     let previous = if cursor.value() == 0 {
         None
@@ -1211,6 +1220,7 @@ pub(crate) fn project_session(
     turn: Option<crate::domain::TurnView>,
     sandbox: Option<crate::domain::SandboxView>,
     required_actions: Vec<serde_json::Value>,
+    vault_ids: Vec<String>,
 ) -> SessionView {
     let status = crate::domain::SessionStatus::project(
         row.state,
@@ -1242,7 +1252,7 @@ pub(crate) fn project_session(
         environment,
         sandbox,
         required_actions,
-        vault_ids: Vec::new(),
+        vault_ids,
         usage: None,
         error: None,
         metadata: row.metadata.clone(),
@@ -1295,10 +1305,12 @@ pub(crate) async fn list_sessions_from_store(
     let next_cursor = has_more
         .then(|| rows.last().map(|row| row.logical_id.clone()))
         .flatten();
+    let mut mounts = session_vaults::public_mounts(store, &rows).await;
     let mut data = Vec::with_capacity(rows.len());
     for row in &rows {
         let sandbox = sandbox_view(store, row).await?;
-        data.push(project_session(row, None, sandbox, Vec::new()));
+        let vault_ids = mounts.remove(&row.logical_id).unwrap_or_default();
+        data.push(project_session(row, None, sandbox, Vec::new(), vault_ids));
     }
     Ok(SessionPage::new(data, has_more, next_cursor))
 }
@@ -1649,6 +1661,8 @@ mod tests {
             initial_input: None,
             environment: EnvironmentKind::None,
             environment_id: None,
+            vault_ids: crate::vaults::session::VaultIds::Keep,
+            vault_allowed_domains: None,
             root_session_id: None,
             defer_initial_turn: false,
         }
@@ -1710,6 +1724,8 @@ mod tests {
             initial_input: None,
             environment: EnvironmentKind::None,
             environment_id: None,
+            vault_ids: crate::vaults::session::VaultIds::Keep,
+            vault_allowed_domains: None,
             root_session_id: None,
             defer_initial_turn: false,
         };
@@ -1735,6 +1751,8 @@ mod tests {
             initial_input: None,
             environment: EnvironmentKind::None,
             environment_id: None,
+            vault_ids: crate::vaults::session::VaultIds::Keep,
+            vault_allowed_domains: None,
             root_session_id: None,
             defer_initial_turn: false,
         };
@@ -1769,7 +1787,7 @@ mod tests {
             last_activity_at: "2026-01-01T00:00:00Z".to_owned(),
             last_item_seq: 0,
         };
-        let view = project_session(&row, None, None, Vec::new());
+        let view = project_session(&row, None, None, Vec::new(), Vec::new());
         let value = serde_json::to_value(&view).expect("serialize");
         assert_eq!(value["environment"], serde_json::json!({ "type": "none" }));
         assert!(value["environment"].get("id").is_none(), "{value}");
@@ -1810,12 +1828,12 @@ mod tests {
             "name": "search",
             "arguments": {},
         });
-        let view = project_session(&row, None, None, vec![action.clone()]);
+        let view = project_session(&row, None, None, vec![action.clone()], Vec::new());
         assert_eq!(view.status, crate::domain::SessionStatus::RequiresAction);
         assert_eq!(view.required_actions, vec![action]);
         // Settled: the same row without a current action is in_progress.
         assert_eq!(
-            project_session(&row, None, None, Vec::new()).status,
+            project_session(&row, None, None, Vec::new(), Vec::new()).status,
             crate::domain::SessionStatus::InProgress
         );
     }

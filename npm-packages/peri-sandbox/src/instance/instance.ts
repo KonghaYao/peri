@@ -92,6 +92,7 @@ export class ManagedSandboxInstance implements SandboxInstance {
       runId: this.runId,
       state: this.stateValue,
       mcpUrl: this.http.url,
+      endpointActive: this.stateValue === 'ready',
       workspacePath: this.workspacePath,
       sandboxRoot: this.sandboxRoot,
       runtime: { ...this.runtime },

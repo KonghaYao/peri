@@ -96,6 +96,7 @@ async fn prepared_test_host(
         lazy_workspace: false,
         model_transport_route: None,
         workspace_assembly,
+        vault_workspace: None,
         host_task_owner: Some(host_task_owner),
         host_task_spawner,
         mcp_task_owner: Some(Box::new(mcp_task_owner)),

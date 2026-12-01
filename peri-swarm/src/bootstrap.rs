@@ -7,7 +7,7 @@
 //!    Peri schema check/upgrade (`design §4.2`); an unknown or newer store
 //!    fails closed. There is no local SQLite fallback on this entry.
 //! 2. the **Swarm state store** (S6c1a): `PERI_SWARM_STATE_STORE` is a separate
-//!    PostgreSQL database opened by [`SwarmStateStore`] with its own
+//!    PostgreSQL database opened by [`crate::store::SwarmStateStore`] with its own
 //!    `swarm_meta` schema version. Both DSNs are required and must name
 //!    different databases (the same instance is fine); a failure to open either
 //!    one stops the process instead of reusing the other.
@@ -36,11 +36,14 @@
 //! | `PERI_SWARM_API_KEY` | deployment bearer key (required) |
 //! | `PERI_SWARM_SESSION_STORE` | Peri session store PostgreSQL DSN (required) |
 //! | `PERI_SWARM_STATE_STORE` | Swarm state store PostgreSQL DSN (required, different database) |
+//! | Vaults | 开关与主密钥变量名见 `docs/standards/environment-variables.md` |
 //! | `PERI_SWARM_STORE_ENGINE` | remote engine name, default `postgres` |
 //! | `PERI_SWARM_MACHINE_ID` | stable machine UUID (required) |
 //! | `PERI_SWARM_WORKSPACE_ROOT` | absolute, normalized virtual workspace root |
 //! | `PERI_SWARM_MODEL` | optional deployment model |
 //! | `PERI_SWARM_SETTINGS_JSON` | optional trusted settings document (JSON) |
+//! | `PERI_SWARM_SETTINGS_PATH` | optional settings document path; wins over `PERI_SWARM_SETTINGS_JSON` |
+//! | `PERI_SWARM_OPENAI_PASSTHROUGH` | opt-in switch for `/v1/chat/completions` and `/v1/models`, default off |
 //! | `PERI_SWARM_BUN_BASE_URL` | optional Bun sandbox bridge, loopback `http://127.0.0.1:<port>` by default |
 //! | `PERI_SWARM_BUN_URL` | alias for the Bun base URL |
 //! | `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK` | opt-in switch for a non-loopback bridge host, default off |
@@ -82,9 +85,13 @@ use crate::config::{
     WORKSPACE_ROOT_ENV,
 };
 use crate::gateway::{RivetServiceConfig, RivetSwarmService};
+use crate::http::openai::OpenAiPassthrough;
 use crate::http::{build_router, AppState};
 use crate::sandbox::SandboxClientConfig;
-use crate::store::{SwarmStateStore, SwarmStateStoreConfig, SwarmStore};
+use crate::store::SwarmStore;
+#[path = "bootstrap_vaults.rs"]
+pub(crate) mod vaults;
+pub use vaults::{vault_drain_from_env, vault_rekey_from_env};
 
 /// PostgreSQL DSN for the Peri session store.
 pub const SESSION_STORE_ENV: &str = "PERI_SWARM_SESSION_STORE";
@@ -303,6 +310,9 @@ pub struct BootstrapConfig {
     pub workspace_root: PathBuf,
     pub model: Option<String>,
     pub settings_json: Option<String>,
+    /// Resolved OpenAI-compatible passthrough (opt-in). `None` registers the
+    /// two routes but answers `404 passthrough_disabled`.
+    pub openai_passthrough: Option<OpenAiPassthrough>,
     pub sse_heartbeat: Duration,
     /// Bun bridge base URL and outer token name (S8a3a). Not a credential by
     /// itself; the token is resolved into [`Self::sandbox`].
@@ -311,6 +321,7 @@ pub struct BootstrapConfig {
     /// with a diagnosable "bridge not configured" error; `none` sessions are
     /// unaffected.
     pub sandbox: Option<SandboxClientConfig>,
+    pub vaults: crate::config::VaultConfig,
 }
 
 impl BootstrapConfig {
@@ -323,6 +334,15 @@ impl BootstrapConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        let vaults = crate::config::VaultConfig::from_env_map(&lookup)?;
+        // 主密钥目标不能同时充当其他配置值（例如 gateway 或 Bun bearer）。
+        let lookup = |name: &str| {
+            if vaults.key_env_name() == Some(name) {
+                None
+            } else {
+                lookup(name)
+            }
+        };
         let api_key = DeploymentApiKey::new(
             lookup(API_KEY_ENV).ok_or(ConfigError::MissingEnv(API_KEY_ENV))?,
         )?;
@@ -393,6 +413,10 @@ impl BootstrapConfig {
             }
             None => None,
         };
+
+        // The passthrough is opt-in. When enabled, an incomplete or unreadable
+        // settings document is a startup error; it never degrades to "off".
+        let openai_passthrough = OpenAiPassthrough::from_env_map(lookup)?;
 
         // S8a3a: the Bun sandbox bridge is optional. A hosted environment is
         // rejected at session creation when it is missing, so a `none`
@@ -477,12 +501,14 @@ impl BootstrapConfig {
             workspace_root,
             model,
             settings_json,
+            openai_passthrough,
             sse_heartbeat: parse_sse_heartbeat(&lookup)?,
             bun: BunConfig {
                 base_url: bun_base_url,
                 bearer_env: bun_bearer_env,
             },
             sandbox,
+            vaults,
         })
     }
 
@@ -491,13 +517,10 @@ impl BootstrapConfig {
             .with_engine(self.store_engine.clone())
     }
 
-    fn state_store_config(&self) -> SwarmStateStoreConfig {
-        SwarmStateStoreConfig {
-            locator: self.state_store_locator.clone(),
-        }
-    }
-
-    fn actor_config(&self) -> ActorServiceConfig {
+    fn actor_config(
+        &self,
+        vaults: crate::actor::vault_mount::VaultRuntimeConfig,
+    ) -> ActorServiceConfig {
         ActorServiceConfig {
             settings_json: self.settings_json.clone(),
             session_store_path: None,
@@ -506,6 +529,7 @@ impl BootstrapConfig {
             workspace_root: Some(self.workspace_root.clone()),
             model: self.model.clone(),
             channel_capacity: ACTOR_CHANNEL_CAPACITY,
+            vaults,
             sandbox: self
                 .sandbox
                 .clone()
@@ -639,9 +663,7 @@ pub async fn run_with_telemetry(
     config: BootstrapConfig,
     telemetry: Option<crate::telemetry::HttpTelemetry>,
 ) -> Result<(), BootstrapError> {
-    // The bind opt-in is a deployment decision, not a per-request one: say it
-    // once at startup, with the two facts that constrain it.
-    if !config.bind_addr.ip().is_loopback() {
+    if !config.bind_addr.ip().is_loopback() && config.vaults.key().is_none() {
         tracing::warn!(
             bind = %config.bind_addr,
             "gateway binds a non-loopback address: the deployment Bearer token is the only \
@@ -663,9 +685,9 @@ pub async fn run_with_telemetry(
         engine_spawn = config.rivet.engine_spawn.as_str(),
         "rivet engine configuration"
     );
-    // For an external engine, fail before opening either database: no local
-    // engine is started and a half-initialized process must not remain.
+    // 外置引擎与 Vault 运行条件均须在打开数据库前通过。
     preflight_external_engine(&config.rivet).await?;
+    let (vault_runtime, gateway_tls) = vaults::runtime_config(&config).await?;
 
     let environment = RemoteWorkspaceEnvironment::virtual_workspace(
         &config.machine_id.to_string(),
@@ -698,15 +720,7 @@ pub async fn run_with_telemetry(
     // instead of opening its own facade and PostgreSQL pool.
     let (session_resources, store_shutdown) = resources.into_parts();
 
-    // S6c1a: the Swarm facts live in their own database. Failing to open it
-    // closes the session store that was already opened and stops the process;
-    // it never reuses the session store's connection. Only the DSN target is
-    // logged, never the DSN itself.
-    tracing::info!(
-        state_store = %config.state_store_locator.target(),
-        "opening the independent swarm state store"
-    );
-    let state_store = match SwarmStateStore::open(&config.state_store_config()).await {
+    let state_store = match vaults::open_state_store(&config).await {
         Ok(store) => Arc::new(store),
         Err(error) => {
             if let Err(close_error) = store_shutdown.shutdown().await {
@@ -715,7 +729,7 @@ pub async fn run_with_telemetry(
                     "remote Peri session store close failed after the state store failed to open"
                 );
             }
-            return Err(BootstrapError::StateStoreOpen(error.to_string()));
+            return Err(error);
         }
     };
 
@@ -726,7 +740,7 @@ pub async fn run_with_telemetry(
     }
     let deployment = install_deployment(StaticDeployment::new_with_session_resources(
         store,
-        config.actor_config(),
+        config.actor_config(vault_runtime),
         Some(Arc::clone(&session_resources)),
     ));
     let store = deployment.store();
@@ -737,6 +751,12 @@ pub async fn run_with_telemetry(
             .namespace(config.rivet.namespace.clone())
             .pool_name(config.rivet.pool.clone()),
     );
+    // Vault REST 直接读同一状态库；关闭时 `VaultService` 只保留空 key，所有操作
+    // 固定 503 `vaults_disabled`，不降级到普通路径。
+    let vault_service = Arc::new(crate::vaults::VaultService::new(
+        Arc::clone(&store),
+        config.vaults.key().cloned(),
+    ));
     let service = Arc::new(RivetSwarmService::new(
         client,
         store,
@@ -750,9 +770,13 @@ pub async fn run_with_telemetry(
             ..RivetServiceConfig::default()
         },
     ));
-    let router = build_router(
-        AppState::new(service, Arc::new(config.swarm_config())).with_optional_telemetry(telemetry),
-    );
+    let mut state = AppState::new(service, Arc::new(config.swarm_config()))
+        .with_vaults(vault_service)
+        .with_optional_telemetry(telemetry);
+    if let Some(passthrough) = config.openai_passthrough.clone() {
+        state = state.with_openai_passthrough(passthrough);
+    }
+    let router = build_router(state);
 
     // Bind before the registry starts so an address conflict fails fast and
     // does not leave an engine-backed registry behind.
@@ -771,15 +795,12 @@ pub async fn run_with_telemetry(
         })?;
 
     let shutdown = CancellationToken::new();
-    let mut http_task = {
-        let shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move { shutdown.cancelled().await })
-                .await
-                .map_err(|error| error.to_string())
-        })
-    };
+    let mut http_task = tokio::spawn(vaults::serve_gateway(
+        listener,
+        router,
+        gateway_tls,
+        shutdown.clone(),
+    ));
     let mut registry_task = {
         let shutdown = shutdown.clone();
         let registry = swarm::registry();

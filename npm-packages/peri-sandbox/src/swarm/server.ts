@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import { SandboxError } from '../instance/types.js';
+import { isVaultLogicalEnvId } from '../vault/credentials.js';
 import {
   COLD_WORKSPACE_PROTOCOL_VERSION,
   COLD_WORKSPACE_PROVIDER_VERSION,
@@ -8,7 +9,7 @@ import {
   coldToolsListResult,
 } from './cold-tools.js';
 import { assertLogicalEnvId, SwarmError } from './errors.js';
-import { forwardSandboxMcp } from './forward.js';
+import { forwardSandboxMcp, trackResponseBody } from './forward.js';
 import type { SwarmManager, SwarmSandboxDescription, SwarmSandboxEntry } from './manager.js';
 import { probeWorkspaceProviderVersion } from './provider-probe.js';
 
@@ -64,6 +65,19 @@ function decodeSegment(value: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Dedicated vault environments are reachable only over the private Unix
+ * socket. The plaintext/TCP surface refuses the id here, before a reserve,
+ * start or proxy could consume an authorization or carry a payload.
+ */
+function vaultRefusal(): Response {
+  return errorResponse(
+    403,
+    'vault_route_unavailable',
+    'vault environments are only reachable over the private vault socket.',
+  );
 }
 
 function viewOf(
@@ -224,6 +238,7 @@ export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmReq
     if (lazy !== undefined && typeof lazy !== 'boolean')
       return errorResponse(400, 'invalid_request', 'lazy must be a boolean.');
     assertLogicalEnvId(logicalEnvId);
+    if (isVaultLogicalEnvId(logicalEnvId)) return vaultRefusal();
     if (lazy === true) {
       // Lazy reservation: allocate identity/path/URL only, never start SRT here.
       const reservation = await manager.reserve(logicalEnvId);
@@ -292,53 +307,6 @@ export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmReq
         throw error;
       }
     })();
-  }
-
-  /**
-   * Keep the environment busy until the proxied body is fully delivered.
-   * Streaming responses (`subscriptions/listen`) must not be reclaimed mid-stream.
-   */
-  function trackResponseBody(response: Response, release: () => void): Response {
-    const body = response.body;
-    if (body === null) {
-      release();
-      return response;
-    }
-    const reader = body.getReader();
-    let finished = false;
-    const finish = (): void => {
-      if (finished) return;
-      finished = true;
-      release();
-    };
-    const stream = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        try {
-          const chunk = await reader.read();
-          if (chunk.done) {
-            finish();
-            controller.close();
-            return;
-          }
-          controller.enqueue(chunk.value);
-        } catch (error) {
-          finish();
-          controller.error(error);
-        }
-      },
-      async cancel(reason) {
-        try {
-          await reader.cancel(reason);
-        } finally {
-          finish();
-        }
-      },
-    });
-    return new Response(stream, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
   }
 
   async function routeMcp(logicalEnvId: string, request: Request): Promise<Response> {
@@ -417,6 +385,7 @@ export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmReq
       if (logicalEnvId === null)
         return errorResponse(400, 'invalid_request', 'logicalEnvId is not valid URL encoding.');
       assertLogicalEnvId(logicalEnvId);
+      if (isVaultLogicalEnvId(logicalEnvId)) return vaultRefusal();
       return request.method === 'GET' ? getSandbox(url, logicalEnvId) : await deleteSandbox(url, logicalEnvId);
     }
 
@@ -428,6 +397,7 @@ export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmReq
       if (logicalEnvId === null)
         return errorResponse(400, 'invalid_request', 'logicalEnvId is not valid URL encoding.');
       assertLogicalEnvId(logicalEnvId);
+      if (isVaultLogicalEnvId(logicalEnvId)) return vaultRefusal();
       return await proxyMcp(logicalEnvId, request);
     }
 

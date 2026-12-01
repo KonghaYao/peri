@@ -328,15 +328,12 @@ async fn unknown_fields_and_out_of_scope_capabilities_are_diagnosable() {
 
     let (status, value) = create_session(
         &harness,
-        json!({ "logicalId": "agent-01", "vault_ids": [] }),
+        json!({ "logicalId": "agent-empty-vaults", "vault_ids": [] }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(value["error"]["code"], json!("unknown_field"));
-    assert!(value["error"]["message"]
-        .as_str()
-        .expect("message")
-        .contains("vault_ids"));
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(value["vault_ids"], json!([]));
+    assert_eq!(value["environment"]["type"], json!("none"));
 
     let (status, value) = create_session(
         &harness,

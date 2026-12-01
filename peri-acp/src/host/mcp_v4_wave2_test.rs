@@ -394,6 +394,7 @@ async fn assemble_host_with_workspace_input(
         true,
         None,
         Default::default(),
+        None,
     )
     .await
 }

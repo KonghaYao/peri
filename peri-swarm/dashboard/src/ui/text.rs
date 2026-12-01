@@ -18,6 +18,8 @@ mod help;
 pub use help::*;
 mod observability;
 pub use observability::*;
+mod vaults;
+pub use vaults::*;
 
 // ---------------------------------------------------------------------------
 // Shell
@@ -166,7 +168,8 @@ pub fn action_label(action: ActionId) -> &'static str {
         ActionId::EditSubmit => "Save changes",
         ActionId::RefreshCoreMetrics
         | ActionId::RefreshAgentMetrics
-        | ActionId::RefreshRequestLog => "Refresh",
+        | ActionId::RefreshRequestLog
+        | ActionId::RefreshVaults => "Refresh",
         ActionId::RunQuery => "Run",
     }
 }
@@ -582,10 +585,6 @@ pub fn empty_page(page: Page) -> EmptyPageText {
             reason: "Artifacts are not implemented in this build.",
             supported: "The gateway exposes no artifact store or artifact endpoints.",
         },
-        Page::Vaults => EmptyPageText {
-            reason: "The gateway used here exposes no vault endpoints.",
-            supported: "Vault ids reported on a session are shown in session detail when present.",
-        },
         Page::Mcp => EmptyPageText {
             reason: "MCP server management is not implemented in this build.",
             supported: "The gateway exposes no MCP server inventory or configuration endpoints.",
@@ -602,6 +601,7 @@ pub fn empty_page(page: Page) -> EmptyPageText {
         | Page::AgentMetrics
         | Page::SessionLog
         | Page::RequestLog
+        | Page::Vaults
         | Page::Settings => EmptyPageText {
             reason: "This page is implemented.",
             supported: "No empty state is shown.",

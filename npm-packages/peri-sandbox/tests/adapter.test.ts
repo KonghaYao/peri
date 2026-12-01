@@ -24,6 +24,7 @@ function fakeInstance(options: StartSandboxOptions, closeCalls: { count: number 
         runId: 'run_adapter',
         state: 'ready',
         mcpUrl: 'http://127.0.0.1:41000/mcp',
+        endpointActive: true,
         workspacePath,
         sandboxRoot: `/tmp/peri-sandbox/sandboxes/${options.sandboxId}`,
         runtime: { provider: 'macos-process-group', unit: null, pid: 4242 },

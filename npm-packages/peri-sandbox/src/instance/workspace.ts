@@ -148,6 +148,26 @@ function readRecord(path: string): LockRecord {
   return record as LockRecord;
 }
 
+/** 未确认记录中的进程和进程组都已停止时，不允许报告 Vault 已关闭。 */
+export function assertSandboxStopped(sandboxRoot: string): void {
+  const root = lstatSync(sandboxRoot, { throwIfNoEntry: false });
+  if (root === undefined) return;
+  if (!root.isDirectory()) throw new SandboxError('stop_incomplete', 'Sandbox root could not be verified.');
+  const path = join(sandboxRoot, '.lock');
+  if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return;
+  const record = readRecord(path);
+  const { backendPid } = record;
+  if (
+    backendPid === undefined ||
+    !Number.isSafeInteger(backendPid) ||
+    backendPid < 2 ||
+    processAlive(record.ownerPid, 'sandbox lock owner') ||
+    processAlive(backendPid, 'sandbox backend') ||
+    backendGroupAlive(record)
+  )
+    throw new SandboxError('stop_incomplete', 'Sandbox stop was not confirmed.');
+}
+
 /**
  * Take `<sandboxRoot>/.lock` with O_EXCL.
  *

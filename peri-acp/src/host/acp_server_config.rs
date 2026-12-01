@@ -237,6 +237,7 @@ impl SessionState {
 /// All cross-session configuration needed by the ACP server.
 pub struct AcpServerConfig {
     pub(crate) workspace_assembly: Option<assemble::WorkspaceAssembly>,
+    pub(crate) vault_workspace: Option<assemble::VaultWorkspaceBinding>,
     pub(crate) host_task_owner: Option<task_scope::HostTaskOwner>,
     pub(crate) host_task_spawner: task_scope::HostTaskSpawner,
     pub(crate) mcp_task_owner: Option<Box<dyn McpTaskOwnerPort>>,

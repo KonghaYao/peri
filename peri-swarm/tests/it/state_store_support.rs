@@ -281,13 +281,16 @@ pub(crate) async fn close(resources: Resources) {
 // ── PostgreSQL schema probes ────────────────────────────────────────────────
 
 /// Tables the Swarm state database owns (`peri-swarm/src/store/postgres/schema.rs`).
-pub(crate) const SWARM_TABLES: [&str; 6] = [
+pub(crate) const SWARM_TABLES: [&str; 9] = [
     "swarm_bindings",
     "swarm_inputs",
     "swarm_items",
     "swarm_meta",
+    "swarm_session_vault_mounts",
     "swarm_sessions",
     "swarm_turns",
+    "swarm_vault_credentials",
+    "swarm_vaults",
 ];
 
 /// PostgreSQL session contract version, stored in `peri_store_meta`.
@@ -384,7 +387,7 @@ pub(crate) async fn assert_swarm_schema(pool: &PgPool) -> Vec<(String, String)> 
     let expected: Vec<String> = SWARM_TABLES.iter().map(|name| (*name).to_owned()).collect();
     assert_eq!(
         tables, expected,
-        "the state database owns exactly the five Swarm tables plus swarm_meta"
+        "状态库只拥有九张 Swarm 表（含 swarm_meta）"
     );
 
     let indexes: Vec<String> = relations(pool, &schema)
@@ -393,7 +396,11 @@ pub(crate) async fn assert_swarm_schema(pool: &PgPool) -> Vec<(String, String)> 
         .filter(|(kind, _)| kind == "i" || kind == "I")
         .map(|(_, name)| name)
         .collect();
-    for index in ["swarm_items_by_id", "swarm_turns_by_created"] {
+    for index in [
+        "swarm_items_by_id",
+        "swarm_turns_by_created",
+        "swarm_vault_credentials_by_vault",
+    ] {
         assert!(
             indexes.iter().any(|present| present == index),
             "missing index {index}: {indexes:?}"

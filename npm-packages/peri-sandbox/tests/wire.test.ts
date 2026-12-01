@@ -390,6 +390,56 @@ test('custom method results keep resultType without the bridge serverInfo stamp'
   assert.deepEqual((spec.result._meta as Record<string, unknown>)['io.modelcontextprotocol/serverInfo'], backend.info);
 });
 
+test('MCP request events are written to stderr and never to stdout', async () => {
+  const backend = new FakeSandboxBackend();
+  const handler = createSandboxMcpHandler({ sandboxId: 'sbx_test', backend });
+  const stdoutLines: string[] = [];
+  const stderrLines: string[] = [];
+  const originalInfo = console.info;
+  const originalError = console.error;
+  console.info = (...args: unknown[]) => {
+    stdoutLines.push(args.map(String).join(' '));
+  };
+  console.error = (...args: unknown[]) => {
+    stderrLines.push(args.map(String).join(' '));
+  };
+  try {
+    const response = await handler.fetch(
+      new Request('http://127.0.0.1:7040/mcp', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': '2026-07-28',
+          'mcp-method': 'tools/list',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/list',
+          params: {
+            _meta: {
+              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              'io.modelcontextprotocol/clientCapabilities': {},
+            },
+          },
+        }),
+      }),
+    );
+    assert.equal(response.status, 200);
+    await response.text();
+  } finally {
+    console.info = originalInfo;
+    console.error = originalError;
+  }
+  const isRequestEvent = (line: string) => line.includes('"event":"mcp_request"');
+  assert.deepEqual(stdoutLines.filter(isRequestEvent), []);
+  const events = stderrLines.filter(isRequestEvent).map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].method, 'tools/list');
+  assert.equal(events[0].sandboxId, 'sbx_test');
+});
+
 test('resources, prompts, skills, tools, tasks and unknown methods are forwarded verbatim', async () => {
   const backend = new FakeSandboxBackend();
   backend.handler = async (method, params) => {

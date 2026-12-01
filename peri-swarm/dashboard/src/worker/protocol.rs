@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use crate::api::{
     AgentMetrics, ApiError, ApprovalDecision, ApprovalReceipt, CreateSessionSpec, CreatedSession,
-    Health, IdempotencyKey, InputReceipt, ItemsPage, Session, SessionPage, Turns,
-    UpdateSessionSpec,
+    CredentialPage, Health, IdempotencyKey, InputReceipt, ItemsPage, Session, SessionPage, Turns,
+    UpdateSessionSpec, VaultPage,
 };
 use crate::metrics::{CoreMetricsSnapshot, RequestLogPage, TimeWindow};
 use crate::observability::{ObservabilityError, SearchPage};
@@ -208,6 +208,30 @@ pub enum WorkerEvent {
         /// Result of `GET /v1/agents/sessions/{id}`.
         result: Result<Box<Session>, ApiError>,
     },
+    /// One Vault-list page finished.
+    VaultsLoaded {
+        /// UI epoch at request time.
+        epoch: u64,
+        /// Vaults generation; stale responses are discarded.
+        generation: u64,
+        /// Cursor that was requested; `None` for the first page.
+        after: Option<String>,
+        /// Result of `GET /v1/vaults`.
+        result: Result<Box<VaultPage>, ApiError>,
+    },
+    /// One credential-list page finished.
+    VaultCredentialsLoaded {
+        /// UI epoch at request time.
+        epoch: u64,
+        /// Credentials generation; stale responses are discarded.
+        generation: u64,
+        /// Vault whose credentials were requested.
+        vault_id: String,
+        /// Cursor that was requested; `None` for the first page.
+        after: Option<String>,
+        /// Result of `GET /v1/vaults/{id}/credentials`.
+        result: Result<Box<CredentialPage>, ApiError>,
+    },
     /// One timeline page finished.
     ItemsLoaded {
         /// UI epoch at request time.
@@ -384,6 +408,30 @@ pub enum Command {
         generation: u64,
         /// Session id.
         session_id: String,
+    },
+    /// Fetch one page of Vaults.
+    ListVaults {
+        /// UI epoch.
+        epoch: u64,
+        /// Vaults generation.
+        generation: u64,
+        /// Page size.
+        limit: u32,
+        /// Cursor; `None` fetches the first page.
+        after: Option<String>,
+    },
+    /// Fetch one page of credentials for a Vault.
+    ListVaultCredentials {
+        /// UI epoch.
+        epoch: u64,
+        /// Credentials generation.
+        generation: u64,
+        /// Vault id.
+        vault_id: String,
+        /// Page size.
+        limit: u32,
+        /// Cursor; `None` fetches the first page.
+        after: Option<String>,
     },
     /// Fetch one items page.
     ListItems {

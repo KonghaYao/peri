@@ -18,6 +18,10 @@ use crate::store::{
 
 #[async_trait]
 impl SwarmStore for SwarmStateStore {
+    fn swarm_vaults(&self) -> Result<&dyn crate::store::VaultStore, crate::vaults::VaultError> {
+        Ok(self)
+    }
+
     async fn swarm_upsert_session(&self, row: SwarmSessionRow) -> Result<(), StoreError> {
         self.upsert_session(row).await
     }
@@ -55,7 +59,7 @@ impl SwarmStore for SwarmStateStore {
     }
 
     async fn swarm_delete_session(&self, logical_id: &str) -> Result<(), StoreError> {
-        self.delete_session(logical_id).await
+        self.delete_session(logical_id, None).await
     }
 
     async fn swarm_append_item(&self, row: SwarmItemRow) -> Result<(), StoreError> {

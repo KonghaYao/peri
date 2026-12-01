@@ -10,6 +10,7 @@ Sandbox provider 启动 workspace MCP 时会传入 `--workspace <物理路径> -
 Read（含图片）、Write、Edit、Glob 和 `folder_operations` 应使用 workspace 相对路径（例如 `hello.txt`）；
 只有规范化后仍在物理根内的绝对路径才可用。
 此开关不改变 Peri session 的 cwd，也不约束 Grep 或 Bash；它们仍受实际部署的 SRT/OS 策略限制。
+启动前会执行 `peri mcp-start --help` 探测该开关；不支持的 Peri 以 `unsupported_environment` 快速失败（见下文“要求”）。
 
 ## 适合什么场景
 
@@ -24,14 +25,84 @@ Read（含图片）、Write、Edit、Glob 和 `folder_operations` 应使用 work
 
 1. Node.js >= 22.12.0，macOS 或 Linux（非 root）。
 2. Linux 默认需要可用的 systemd user session（`systemd-run --user`）；容器部署改用 `PERI_SANDBOX_PROVIDER=process-group`（需要 `bwrap`、`socat`、`bash`）且不需要 systemd/cgroup。macOS 需要系统自带的 `sandbox-exec`。
-3. 本机已安装支持 `mcp-start --confine-to-workspace` 的 Peri（默认 `~/.peri/peri`，可用 `PERI_PATH` 指定）。
+3. **本机 Peri 必须支持 `mcp-start --confine-to-workspace`**（默认 `~/.peri/peri`，可用 `PERI_PATH` 指定）。启动前用下面的命令验证：
+
+   ```bash
+   PERI="${PERI_PATH:-$HOME/.peri/peri}"
+   "$PERI" mcp-start --help 2>&1 | grep -E '^[[:space:]]+--confine-to-workspace([[:space:]]|$)'
+   ```
+
+   输出中出现以 `--confine-to-workspace` 开头的选项行才算满足。Peri 把 clap help 也当作错误返回，
+   **该命令即使支持也可能退出 1**；不要用退出码判断，以选项行为准。`startSandbox` 会在校验
+   Peri SHA-256 之后执行同一探测；不满足时立即抛 `unsupported_environment`，消息包含探测命令、
+   缺失的能力和升级建议，**不会创建** `<sandboxesRoot>/<sandboxId>`、`.lock` 或 `diagnostics/`。
+
+   **发布版 Peri 5.5.0 不满足该要求。** 它的 `mcp-start --help` 只有 `--workspace`，并明确写着 “This is not an OS sandbox”；直接用 5.5.0 启动会得到 `unexpected argument '--confine-to-workspace' found`。不要用剥离该参数的 wrapper 绕过：那会让 Read/Write/Edit/Glob/`folder_operations` 的 workspace 路径约束失效。
 4. SRT 随 npm 依赖安装（`@anthropic-ai/sandbox-runtime` 0.0.81），无需单独安装。
 
 ## 安装
 
-`peri-sandbox` 是仓库内的 private 开发包，不从 npm registry 安装。可在本目录运行
-`bun install --frozen-lockfile` 与 `bun run build` 后按下文开发；`dist/` 不随仓库分发，
-链接方按 `package.json` 读取 `dist/src/index.js`，因此链接前必须先构建。
+`peri-sandbox` 是仓库内的 `private` 开发包（`private` 只阻止 `npm publish`，不阻止从 tarball 安装），不从 npm registry 安装。下面分别是独立消费者和仓库内开发的路径。
+
+### 从 tarball 安装（独立消费者）
+
+```bash
+cd /path/to/peri/npm-packages/peri-sandbox
+npm pack
+# 生成 peri-sandbox-0.1.0.tgz
+
+mkdir -p /tmp/peri-consumer && cd /tmp/peri-consumer
+npm init -y
+npm install /absolute/path/peri-sandbox-0.1.0.tgz --loglevel=info
+```
+
+安装日志必须包含 postinstall 成功，而不只是 `added N packages`：
+
+```text
+npm info run peri-sandbox@0.1.0 postinstall node scripts/patch-sdk.mjs && node scripts/patch-srt-vault.mjs
+npm info run peri-sandbox@0.1.0 postinstall { code: 0, signal: null }
+```
+
+npm 11 还可能同时打印：
+
+```text
+npm warn allow-scripts 1 package has install scripts not yet covered by allowScripts:
+npm warn allow-scripts   peri-sandbox@0.1.0 (postinstall: ...)
+```
+
+这是**待审查警告，不是跳过执行**。是否真的落地要看依赖文件，而不是这条警告：
+
+```bash
+test -f node_modules/@anthropic-ai/sandbox-runtime/peri-vault-patch.json
+
+cd node_modules/@anthropic-ai/sandbox-runtime
+node -e 'const m = require("./peri-vault-patch.json"); for (const [file, hash] of Object.entries(m.files)) console.log(`${hash}  ${file}`)' \
+  | shasum -a 256 -c -
+```
+
+最后一条命令逐字节校验 8 个被改写的 SRT 文件；全部输出 `OK` 才算补丁落地。SDK 补丁可以再用
+`grep -Rq 'rawResultType === void 0' ../../@modelcontextprotocol/server` 抽查（仍在上面的
+`node_modules/@anthropic-ai/sandbox-runtime` 目录内执行）。若安装时使用了
+`npm ci --ignore-scripts`、企业脚本白名单或只读 `node_modules`，补丁不会执行。回到消费者项目根目录后手动补：
+
+```bash
+npm rebuild peri-sandbox --foreground-scripts
+# 等价的手动方式
+node node_modules/peri-sandbox/scripts/patch-sdk.mjs
+node node_modules/peri-sandbox/scripts/patch-srt-vault.mjs
+```
+
+**postinstall 会原地改写依赖树**：`@modelcontextprotocol/client@2.4.0`、`@modelcontextprotocol/server@2.4.0` 与 `@anthropic-ai/sandbox-runtime@0.0.81` 的 JS 文件会被修改，SRT 目录下会生成带 8 个文件 SHA-256 与总 fingerprint 的 `peri-vault-patch.json`。脚本幂等，`npm rebuild` 不会重复改变字节；`npm rebuild` 期间 stdout 会出现一行 `{"event":"srt_vault_patch",...}`，这是补丁脚本的输出，不是运行时 MCP 日志。依赖树因此不再等于 registry 字节；需要镜像签名校验或不可变 `node_modules` 的环境必须把这两个脚本纳入安装流程。
+
+### 仓库内开发
+
+`dist/` 不随仓库分发，链接方按 `package.json` 读取 `dist/src/index.js`，因此链接前必须先构建：
+
+```bash
+bun install --frozen-lockfile
+bun run build
+```
+
 需要 SDK 集成时，另行安装公开包 `@peri-code/sdk` 并注入 adapter。
 
 ## 快速开始
@@ -52,11 +123,13 @@ sandbox.sandboxRoot;   // <sandboxesRoot>/<sandboxId>
 sandbox.token;         // 只用于构造 Authorization: Bearer
 sandbox.tokenFile;     // 未传 tokenFile 时为 null
 sandbox.runtime;       // { provider, unit, pid }
-sandbox.status();      // 当前快照，不含 token
+sandbox.status();      // 生命周期快照；endpointActive=false 时 mcpUrl 不可连
 
 await sandbox.close();                     // 停止实例，保留 workspace
 await sandbox.close({ deleteData: true }); // 停止并删除 <sandboxRoot>
 ```
+
+`status()` 是生命周期快照，不是 workspace 状态。`close()` 后 `state` 为 `closed`、`endpointActive` 为 `false`；`mcpUrl`、`runtime.pid`、`workspacePath`、`sandboxRoot` 仍保留为历史记录，便于诊断，但不能用于重连（旧 URL 会 `ECONNREFUSED`）。判断端点是否可用只看 `endpointActive`（等价于 `state === "ready"`），不要只看 `mcpUrl` 是否非空。
 
 `startSandbox` 在返回前完成 workspace lock、HTTP 绑定、SRT/Peri 启动与 MCP 握手，因此返回时状态已是 `ready`。`SandboxInstance` 用 `workspacePath` 与 `mcpUrl` 表达 workspace 和 MCP 端点；adapter 实例才把它们投影成 `workspace` 与 `mcpServer`。
 
@@ -76,7 +149,61 @@ await sandbox.close({ deleteData: true }); // 停止并删除 <sandboxRoot>
 }
 ```
 
-完整示例见 [`examples/peri-mcp-client.json`](examples/peri-mcp-client.json)。不要传 `0.0.0.0`：`host` 只接受 `127.0.0.1` 或 `::1`。
+完整示例见 [`examples/peri-mcp-client.json`](examples/peri-mcp-client.json)。这个 `mcpServers` 形状只有在客户端支持下一节的 modern 协商时才可用。不要传 `0.0.0.0`：`host` 只接受 `127.0.0.1` 或 `::1`。
+
+### MCP 协议：2026-07-28 modern
+
+本机工作区 MCP 端点只接受 modern `2026-07-28`，legacy `initialize` 会被拒绝。官方 `@modelcontextprotocol/client@2.4.0` 默认走 legacy，直接连接会失败：
+
+```text
+SdkHttpError: Error POSTing to endpoint:
+{"jsonrpc":"2.0","error":{"code":-32022,
+"message":"Unsupported protocol version: 2025-11-25",
+"data":{"supported":["2026-07-28"],"requested":"2025-11-25"}},"id":0}
+```
+
+最小可运行客户端必须显式打开 auto 协商：
+
+```ts
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+
+const transport = new StreamableHTTPClientTransport(new URL(sandbox.mcpUrl), {
+  requestInit: { headers: { Authorization: `Bearer ${sandbox.token}` } },
+});
+const client = new Client(
+  { name: "my-host", version: "0.0.1" },
+  { versionNegotiation: { mode: "auto" } }, // 关键：默认 legacy 会失败
+);
+await client.connect(transport);
+```
+
+不使用 SDK 时，每次请求至少带上 modern 头和 `_meta`。`Mcp-Method` 缺失已实测返回 400；`MCP-Protocol-Version`、`Mcp-Name` 与客户端 `_meta` 由 modern 协议要求，本轮没有逐项做省略对照：
+
+```bash
+curl -i -X POST "$MCP_URL" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -H 'accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: Bash' \
+  -d '{
+    "jsonrpc":"2.0","id":1,"method":"tools/call",
+    "params":{
+      "name":"Bash",
+      "arguments":{"command":"pwd"},
+      "_meta":{
+        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientInfo":{"name":"raw-host","version":"0.0.1"},
+        "io.modelcontextprotocol/clientCapabilities":{}
+      }
+    }
+  }'
+```
+
+不带 token 或 token 错误返回 `401` 和普通 JSON `{"error":"unauthorized"}`（不是 JSON-RPC error）。
+
+运行时每转发一次 MCP 请求，都会向 **stderr** 写一行 `{"event":"mcp_request",...}`；**stdout 不写事件日志**，宿主可以安全地把自己的 JSON 输出到 stdout。该事件行没有关闭开关，需要静默时由宿主重定向 stderr。
 
 ## 本地 swarm 服务（dev:swarm）
 
@@ -142,8 +269,7 @@ TLS 由前面的可信 ingress 终止；不要直接把服务暴露到不可信�
   `workspace/` 与 `home/` 位于 `<root>/<sandboxId>/`，`close()` 后保留。Bun 重启后的
   首次 ensure 可以复用持久目录，不恢复旧的任务引用。
 
-与网关的接线、双 Loom 库与恢复边界见
-[Peri Swarm 本地开发宿主](../../docs/design/peri-swarm.md)。
+与网关的接线、双 Loom 库与恢复边界见仓库内 `docs/design/peri-swarm.md`（不在 tarball 内）。
 
 ## 容器模式（单镜像）
 
@@ -265,7 +391,7 @@ Workspace 是路径引用，不拥有 sandbox 或 session：
 
 ### MCP server 与 token
 
-1. 端点固定为 `http://<host>:<port>/mcp`；默认 `host` 为 `127.0.0.1`，`port` 为 `0`（随机空闲端口）。
+1. 端点固定为 `http://<host>:<port>/mcp`；默认 `host` 为 `127.0.0.1`，`port` 为 `0`（随机空闲端口）。只接受 modern `2026-07-28`，见上文“MCP 协议”。
 2. 显式端口被占用返回 `conflict`，不会静默换端口；因此每次启动的 URL 可能变化。
 3. 默认每次启动随机生成 token（32 字节 hex），只在内存；传 `tokenFile` 时才写入 `<sandboxRoot>` 内的文件（0600，已存在则复用并校验权限）。
 4. 运行时 API 中，token 只通过 `instance.token` 与 adapter 的 `mcpServer.headers.Authorization` 暴露；传 `tokenFile` 时同时写入该文件。`status()` 与错误消息都不包含 token。
@@ -288,11 +414,12 @@ ready -> stopping -> closed
 4. backend 非预期退出后实例转 `failed`，HTTP 返回 503；不会自动重启。
 5. `close({ deleteData: true })` 在停止成功后删除 `<sandboxRoot>`；删除失败抛 `delete_incomplete`（校验类错误保留原 code），已停止的实例状态仍为 `closed`。
 6. 不恢复旧执行：实例停止或宿主崩溃后，在途 MCP 请求、Task 映射和 Bash 预算全部丢失；workspace 文件保留。
+7. `status()` 只描述生命周期，不读取 workspace。`close()` 后 `state === "closed"` 且 `endpointActive === false`；`mcpUrl`/`runtime.pid`/路径字段是历史值，不能用于重连。
 
 `SandboxState` 联合还包含 `starting` 与 `stopped`；当前启动路径不会把未就绪的实例交给调用方。
 以上是 `startSandbox()` 管理的单次实例契约，不是 `dev:swarm` 的逻辑预留：后者空闲
 回收后保留原 MCP URL 与工作区，下一次调用开启新 run。显式停止、删除或 Bun 宿主
-重启不属于同一次运行的保活。参见 [Swarm 恢复边界](../../docs/design/peri-swarm.md#7-恢复边界)。
+重启不属于同一次运行的保活。`dev:swarm` 的恢复边界见仓库内 `docs/design/peri-swarm.md`（不在 tarball 内）。
 
 ## API
 
@@ -305,6 +432,8 @@ ready -> stopping -> closed
 | `defaultSettingsPath` | `() => string` | `PERI_SANDBOX_SETTINGS` 或 `~/.peri-sandbox/settings.json` |
 | `initSettings` | `(file?: string) => Promise<string>` | 已创建的 settings 路径 |
 | `loadSettings` | `(file?: string) => SandboxSettings` | 解析并校验后的 settings |
+| `defaultProfile` | `(periPath: string) => SandboxProfile` | 默认 profile（域名与运行时读路径） |
+| `resolveSandboxSettings` | `(options?: { settingsPath?: string; profileName?: string }) => ResolvedSandboxSettings` | 合并后的 settings 与选中 profile |
 | `createPeriSandboxAdapter` | `(options?: PeriSandboxAdapterOptions) => SandboxAdapter<PeriSandboxStartOptions>` | 结构化 adapter |
 | `SandboxError` | `new SandboxError(code, message, options?)` | 带稳定 `code` 的错误 |
 
@@ -329,14 +458,41 @@ function startSandbox(options?: StartSandboxOptions): Promise<SandboxInstance>;
 | `tokenFile` | — | 必须位于 `<sandboxRoot>` 内；新文件 0600 |
 | `host` | `127.0.0.1` | 只接受 `127.0.0.1` 或 `::1` |
 | `port` | `0` | 显式占用返回 `conflict` |
-| `periPath` | settings 值 | 启动前校验存在且是普通文件 |
-| `periSha256` | settings 值 | 与文件 SHA-256 不一致报 `unsupported_environment` |
+| `periPath` | settings 值 | 启动前校验存在且是普通文件；先做 `realpath`，见下 |
+| `periSha256` | settings 值 | 必须与 `periPath` 的实际 SHA-256 一致；换自定义二进制时必须显式提供同名新 hash |
 | `allowPeriBinaryDirectory` | `false` | 仅显式 `true` 时把 `dirname(periPath)` 并入本次 profile 的 `runtimeReadPaths`（去重、规范化）；公共 policy 默认不放行该目录 |
 | `bashCalls` | `10000` | 单实例 Bash 调用预算 |
 | `startupTimeoutMs` | `45000` | settings 可提供默认值，per-start 覆盖 |
 | `stopTimeoutMs` | `15000` | settings 可提供默认值，per-start 覆盖 |
 | `minFreeBytes` | 1 GiB | 启动前检查 `sandboxesRoot` 剩余空间 |
 | `signal` | — | 取消启动；触发 `start_cancelled` 并清理半成品 |
+
+#### 自定义 Peri 路径与 hash
+
+`periPath` 必须是规范化绝对路径。macOS 上 SRT 对符号链接路径的匹配与规范路径不同：把
+`/tmp/...` 形式的 shim 传给 `periPath` 会得到 `Operation not permitted`，即使 policy 同时列出了
+`/tmp/...` 与 `/private/tmp/...`。先 `realpath` 再传入：
+
+```bash
+PERI_REAL="$(realpath "${PERI_PATH:-$HOME/.peri/peri}")"
+shasum -a 256 "$PERI_REAL"
+# 同时确认能力（退出码可能是 1，以选项行为准）
+"$PERI_REAL" mcp-start --help 2>&1 | grep -E '^[[:space:]]+--confine-to-workspace([[:space:]]|$)'
+```
+
+默认内存配置中的 `periSha256` 是按默认 `periPath` 计算并绑定的；换 wrapper、另一版本或另一
+布局时必须显式给出新二进制的 hash：
+
+```ts
+const sandbox = await startSandbox({
+  periPath: process.env.PERI_REAL!,
+  periSha256: process.env.PERI_SHA256, // 上面 shasum 的输出
+});
+```
+
+只换 `periPath` 不换 `periSha256` 会在启动早期以 `unsupported_environment`
+（`Peri executable hash mismatch`）拒绝。注意 shim 的 hash 只覆盖 shim 本身，不能证明它
+`exec` 的真实二进制；需要完整性保证时直接使用真实 Peri 路径。
 
 可能抛出的错误：`unsupported_environment`、`invalid_options`、`token_unreadable`、`conflict`、`start_failed`、`start_cancelled`、`stop_incomplete`。
 
@@ -393,16 +549,19 @@ function createPeriSandboxAdapter(options?: {
 | `workspacePath` | `string` | `<sandboxesRoot>/<sandboxId>/workspace` |
 | `sandboxRoot` | `string` | `<sandboxesRoot>/<sandboxId>` |
 | `runtime` | `SandboxRuntimeInfo` | `{ provider, unit, pid }`；macOS 的 `unit` 为 `null` |
-| `status()` | `() => SandboxStatus` | 快照；含 `lastError`，不含 token |
+| `status()` | `() => SandboxStatus` | 生命周期快照；含 `lastError`、`endpointActive`，不含 token |
 | `close(options?)` | `(options?: { deleteData?: boolean }) => Promise<void>` | 幂等停止；可保留或删除数据 |
 
-`SandboxStatus` 额外提供 `lastError: { code, message } | null`，用于在不抛异常时读取失败原因。`close()` 可能抛 `stop_incomplete`；`deleteData: true` 时还可能抛 `delete_incomplete` 或校验类 `conflict`。
+`SandboxStatus` 额外提供 `lastError: { code, message } | null` 与 `endpointActive: boolean`。
+`endpointActive` 只在 `state === "ready"` 时为 `true`；`close()` 后 `mcpUrl`、`runtime.pid` 与路径字段
+保留为历史记录（便于诊断），但不能再用于连接。`close()` 可能抛 `stop_incomplete`；
+`deleteData: true` 时还可能抛 `delete_incomplete` 或校验类 `conflict`。
 
 ### 错误码
 
 | code | 触发场景 |
 | --- | --- |
-| `unsupported_environment` | 平台、Peri、SRT、systemd/cgroup 不可用，或 runtime 路径与受管目录重叠 |
+| `unsupported_environment` | 平台、Peri、SRT、systemd/cgroup 不可用，Peri 的 `mcp-start --help` 不列出 `--confine-to-workspace`，或 runtime 路径与受管目录重叠 |
 | `invalid_options` | id/sessionKey/端口/超时/token 非法，显式 settings 缺失或不可解析，或加载到的 settings 中 `sandboxesRoot` 不是私有真实目录 |
 | `token_unreadable` | `tokenFile` 不是普通文件、权限不是 0600、无法读取或内容非法 |
 | `conflict` | 同 id 已有实例、残留 unit、显式端口被占用、`sandboxesRoot` 不是私有真实目录、`init` 目标已存在、删除路径不安全 |
@@ -432,6 +591,8 @@ cd npm-packages/peri-sandbox
 PERI_PATH=/absolute/path/to/peri \
   bun run src/cli.ts init --settings /absolute/path/to/settings.json
 ```
+
+`init` 要求 settings 文件所在目录在写入前不存在或已是 0700；它不会收紧已存在目录的权限。父目录是 0755 时，`init` 会在创建空的 `sandboxes/` 后以 `unsupported_environment`（`Managed settings directory must be private`）失败，且不回滚。先 `mkdir -m 700 -p /absolute/path` 再执行。
 
 ```ts
 import { homedir } from "node:os";
@@ -499,7 +660,8 @@ profile 内必填 `runtimeReadPaths`、`memoryMax`、`tasksMax`、`cpuQuota`；`
 | Linux（`process-group`） | SRT CLI + detached 进程组，`HOME`/`TMPDIR` 位于 sandbox 目录内 | 无 cgroup 硬限制；宿主被 SIGKILL 后可能残留进程组，下次启动按 `.lock` 的 pid 校验处理 |
 
 `doctor` 只报告残留 `peri-sbx-*` unit 与陈旧 `.lock`，不自动清理。进程组模式的 `doctor` 检查
-Linux 非 root、SRT 版本/seccomp helper、`bwrap`/`socat`/`bash` 可执行与 Peri hash。Windows 不支持。
+Linux 非 root、SRT 版本/seccomp helper、`bwrap`/`socat`/`bash` 可执行、Peri hash 与
+`mcp-start --confine-to-workspace` 能力；`supported:false` 时命令退出 1。Windows 不支持。
 
 ## CLI（附录）
 
@@ -507,11 +669,46 @@ CLI 是同一套 API 的薄封装；正常集成优先使用编程式 API。
 
 | 命令 | 作用 |
 | --- | --- |
+| `peri-sandbox --help` / `-h` / `help` | 输出 usage 到 stdout，退出 0；不会抛栈 |
 | `peri-sandbox init [--settings /absolute/settings.json]` | 写入 settings（0600）与 `sandboxes/`（0700），固化 Peri 路径与 SHA-256 |
-| `peri-sandbox doctor [--settings /absolute/settings.json]` | 检查平台、Peri hash、SRT/seccomp、cgroup 或 `sandbox-exec`（进程组模式检查 `bwrap`/`socat`/`bash`）；只报告，不清理 |
+| `peri-sandbox doctor [--settings /absolute/settings.json]` | 检查平台、Peri hash、`mcp-start --confine-to-workspace` 能力、SRT/seccomp、cgroup 或 `sandbox-exec`（进程组模式检查 `bwrap`/`socat`/`bash`）；只报告，不清理 |
 | `peri-sandbox run [--settings ...] [--sandbox-id sbx_... \| --session-key key] [--port n] [--profile name]` | 启动一个实例，写 `<sandboxRoot>/token`（0600），打印 `{ id, mcpUrl, workspacePath, tokenFile }`，前台等待 SIGTERM/SIGINT |
 
+`doctor` 总是输出原字段（`supported`、`platform`、`settings`、`periPath`、`residualUnits`、
+`staleLocks`），并新增 `checks.environment` 与 `checks.periWorkspaceConfinement`。
+`supported` 只有在环境检查和 Peri 能力探测都通过时才为 `true`；否则命令退出 1，但仍打印
+JSON 而不是栈。例如 Peri 5.5.0：
+
+```json
+{
+  "supported": false,
+  "platform": "darwin",
+  "settings": "/Users/you/.peri-sandbox/settings.json",
+  "periPath": "/Users/you/.peri/peri",
+  "residualUnits": [],
+  "staleLocks": [],
+  "checks": {
+    "environment": { "ok": true },
+    "periWorkspaceConfinement": {
+      "supported": false,
+      "probe": "/Users/you/.peri/peri mcp-start --help",
+      "reason": "Peri does not support workspace confinement: ... did not list --confine-to-workspace. ..."
+    }
+  }
+}
+```
+
 `run` 是唯一默认把 token 写入文件的入口；编程式 API 只有显式传 `tokenFile` 才落盘。
+
+## 超出本包范围（由 Peri 发布版决定）
+
+以下行为由后端 Peri 的 MCP 实现决定，`peri-sandbox` 只做透明转发或按实际能力选择协议；本轮**不**在包内改写：
+
+1. **MCP 协议版本集合与 legacy 拒绝**：只支持 `2026-07-28`、`initialize` 返回 `-32022` 等，都是 Peri MCP server 的行为。包的上层端点固定同一版本并把请求/能力/错误原样转发。
+2. **工具 schema 文案**：例如 `Read` 的 `file_path` 描述为 “Absolute file path.”，来自 Peri 的工具定义；包不重写工具 schema。
+3. **`Bash` 非零退出的 `isError`**：随 Peri 构建而定；Peri 5.5.0 为 `false`，本仓库构建 `0.2.0` 为 `true`（`status:"failed"`）。退出码始终在文本（`[Exit code: n]`）与 `_meta` 的 `exit_code` 中；包保持透明桥语义，调用方应以 `exit_code` 判断而非 `isError`。
+
+需要改变这些语义时，升级 Peri 或在 Peri 侧调整；不要通过修改本包的代理层来伪造。
 
 ## 开发与验证
 
@@ -521,11 +718,9 @@ bun run format:check && bun run check && bun run build && bun run test
 bash scripts/macos-acceptance.sh   # Apple Silicon + OrbStack，Linux VM 验收
 ```
 
-`bun run test:mac -- /absolute/settings.json` 与 `bun run test:mac:programmatic` 需要真实的 Peri/SRT。已实测的版本与边界见 [`COMPATIBILITY.md`](COMPATIBILITY.md)，架构说明见 [`peri-sandbox-design.md`](peri-sandbox-design.md)。
+`bun run test:mac -- /absolute/settings.json` 与 `bun run test:mac:programmatic` 需要真实的 Peri/SRT。已实测的版本与边界见 [`COMPATIBILITY.md`](COMPATIBILITY.md)。仓库内架构说明 `peri-sandbox-design.md` 不在 tarball 内。
 
 ## 参考
 
-- [SDK 沙箱生命周期](../@peri-sdk/README.md)
-- [设计说明](peri-sandbox-design.md)
-- [兼容性与验收记录](COMPATIBILITY.md)
-- [MCP 客户端示例](examples/peri-mcp-client.json)
+- 包内：[兼容性与验收记录](COMPATIBILITY.md)、[MCP 客户端示例](examples/peri-mcp-client.json)
+- 仓库内（不在 tarball 内）：`peri-sandbox-design.md`、`../@peri-sdk/README.md`、`docs/design/peri-swarm.md`

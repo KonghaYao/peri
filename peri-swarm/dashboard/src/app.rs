@@ -26,6 +26,7 @@ mod session_edit;
 mod session_flow;
 mod session_log;
 mod types;
+mod vaults;
 
 pub use forms::{CredentialsState, ObservabilityState, OnboardingState};
 pub use metrics::{AgentMetricsState, CoreMetricsState, RequestLogState};
@@ -42,6 +43,7 @@ pub use types::{
     DetailTab, Effect, FieldClick, FieldId, Focus, HealthState, Intent, NavItem, Overlay, Page,
     Screen, SettingsStatus, SidebarGroup, TextAreaClick, NAV_ENTRIES, NAV_ROW_COUNT,
 };
+pub use vaults::{VaultDetail, VaultsState, VAULT_PAGE_SIZE};
 
 use forms::PendingCredentials;
 
@@ -78,6 +80,7 @@ pub struct App {
     agent_metrics: AgentMetricsState,
     request_log: RequestLogState,
     query: QueryState,
+    vaults: VaultsState,
     create: CreateFormState,
     viewport_width: u16,
     sidebar_scroll: usize,
@@ -134,6 +137,7 @@ impl App {
             agent_metrics: AgentMetricsState::new(),
             request_log: RequestLogState::new(),
             query: QueryState::new(),
+            vaults: VaultsState::new(),
             create: CreateFormState::default(),
             viewport_width: 0,
             sidebar_scroll: 0,
@@ -191,6 +195,7 @@ impl App {
             agent_metrics: AgentMetricsState::new(),
             request_log: RequestLogState::new(),
             query: QueryState::new(),
+            vaults: VaultsState::new(),
             create: CreateFormState::default(),
             viewport_width: 0,
             sidebar_scroll: 0,

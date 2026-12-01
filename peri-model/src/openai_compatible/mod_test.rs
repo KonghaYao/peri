@@ -268,9 +268,14 @@ fn prepared_body_keeps_existing_prefix_stable_when_tool_round_is_appended() {
 }
 
 #[test]
-fn request_contract_covers_qwen_kimi_and_litellm_options() {
+fn request_contract_requests_usage_and_covers_provider_options() {
     let qwen = request_functions::body_for_test(&config("qwen3"), &request());
     assert_eq!(qwen["stream_options"], json!({ "include_usage": true }));
+
+    // 所有 OpenAI 兼容模型都必须显式请求 usage，不能依赖上游默认返回；
+    // 经网关时客户端不请求就会被隐藏（OpenAI 流式契约）。
+    let plain = request_functions::body_for_test(&config("gpt-5.6-sol"), &request());
+    assert_eq!(plain["stream_options"], json!({ "include_usage": true }));
 
     let kimi = request_functions::body_for_test(
         &config("kimi-k2")

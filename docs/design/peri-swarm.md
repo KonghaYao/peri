@@ -4,6 +4,11 @@
 > [基础链路](../verification/peri-swarm-local-dev.md)与
 > [同会话追问、空闲回收及宿主中断](../verification/peri-swarm-local-followup-2026-11-23.md)。
 > 真实模型、多租户边界、跨实例在途接管、生产 TLS 与规模未验收。本文只写稳定结构与边界。
+>
+> Vaults（2026-11-29 批准）：§2 存储 v2、§4.7 公开面、会话装配与 §5.5 私有 UDS 桥已实现
+> 并通过本机单元/契约测试；Dashboard 只读。未部署，未做 Linux/Compose、真实 provider、
+> TLS 入口或 dogfood 验收，生产开关 `PERI_SWARM_VAULTS_ENABLED` 默认关闭。进度与缺口见
+> [active issue](../../spec/issues/2026-11-29-swarm-vaults.md)。
 
 Peri Swarm 是服务端部署的实现主线，不是生产就绪声明：Rivet actor 接线、会话托管与沙箱编排由本 crate 唯一实现。
 早期试验性 TS 适配层（`npm-packages/peri-rivet`、`npm-packages/agent-builder`）已于
@@ -40,19 +45,24 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
 | 库 | 所有者 | 版本 | 内容 |
 | --- | --- | --- | --- |
 | Peri 会话库 | Peri 会话存储（`SessionStoreDeployment`） | `peri_store_meta.schema_version=1`，contract `peri.session.postgres/v1` | 线程、消息、MQ、workspace 登记等 Peri 事实；不得出现 `swarm_*` 对象 |
-| Swarm 状态库 | `peri-swarm`（`store::postgres::SwarmStateStore`） | `swarm_meta.version=1`，engine `postgres`，contract `peri.swarm.postgres/v1` | `swarm_sessions`、`swarm_items`、`swarm_inputs`、`swarm_bindings`、`swarm_turns` 与索引 |
+| Swarm 状态库 | `peri-swarm`（`store::postgres::SwarmStateStore`） | `swarm_meta.version=2`，engine `postgres`，contract `peri.swarm.postgres/v1` | `swarm_sessions`、`swarm_items`、`swarm_inputs`、`swarm_bindings`、`swarm_turns`，以及 Vault、凭据和挂载快照三表与索引 |
 
 - 两个 DSN 都是必填且必须指向不同数据库（比较 host/port/database，忽略凭据与 query）；
   同一数据库、缺失 DSN 或任一库打不开都会让进程启动失败，不复用另一库、不降级。
 - Peri 会话库在打开时检查 PostgreSQL schema，首次写打开在事务内初始化；未知或更高版本 fail closed。
 - Swarm 状态库自带 DDL 与版本判定，初始化在一个 `pg_advisory_xact_lock` 事务里完成：
-  - 完全空的 schema：建 6 张表 + 2 个索引并写入 `swarm_meta` 身份行；
-  - 有 `swarm_meta`：校验 engine/contract/version，身份行不重写；只重建派生对象（索引），
-    缺权威表或列一律 fail closed（重建空表会丢 items、幂等收据、turn 与绑定），列形状用
-    `information_schema` 复核；
+  - 完全空的 schema：建 9 张表（含 `swarm_meta`）与 3 个显式索引，登记版本 2；
+  - v1：校验 engine/contract 和旧表必需列，拒绝接管 v2 同名对象；在同一锁与事务下新增 Vault 三表及索引、核验形状并只更新原身份行的 `version`。关闭 Vaults 也迁移，不支持混版滚升或在线降级；
+  - v2：只补缺失的派生索引。缺权威表、列或 Vault 关键约束，或同名索引定义错误，均拒绝启动；
   - 非空但无 `swarm_meta`：拒绝接管；命中 `peri_store_meta` 时给出「这是 Peri 会话库」
     的专门文案；
   - 版本更高或未知：`SchemaVersion{found,expected}` fail closed。
+- Vaults 的存储、公开投影、加密、离线维护、§4.7 HTTP 面、会话装配与 §5.5 私有桥均已在
+  工作树实现并通过本机测试；未构建/启动部署栈，未做 Linux、真实 provider 或 TLS 验收，
+  生产开关默认关闭（§8 第 17–20 项）。凭据与挂载快照分别绑定不同 AAD；启动启用时及每次
+  写密文均在维护锁下核对两表的 key ID 集合，离线换钥持独占锁。删 Vault 级联 live 凭据
+  但不删快照，删 session 才级联快照。启停与换钥见
+  [运行说明](../../peri-swarm/README.md#vault-主密钥维护)。
 - 跨引擎（Loom→PostgreSQL）不做自动迁移，也不保留 Loom/Hrana 运行时依赖：割接时停写、
   取旧库只读 SQLite 快照，用一次性离线脚本
   [`peri-swarm/scripts/import_loom_state.py`](../../peri-swarm/scripts/import_loom_state.py)
@@ -106,10 +116,10 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
 
 | 方法 | 路径 | 语义 |
 | --- | --- | --- |
-| `POST` | `/v1/agents/sessions` | 创建或复用会话；`stream:true` 先建立订阅并构造/返回 SSE 响应（初始 `session` 帧），再调度首轮；首轮事件受广播容量约束（§4.3） |
+| `POST` | `/v1/agents/sessions` | 创建或复用会话；`stream:true` 先建立订阅并构造/返回 SSE 响应（初始 `session` 帧），再调度首轮；首轮事件受广播容量约束（§4.3）。顶层 `vault_ids` 与 `environment.network` 的 Vault 窄子集见 §4.7 |
 | `GET` | `/v1/agents/sessions` | 官方 `sessions.list`：按 `logicalId` 的 keyset 分页（`after` 排他、`order` 默认 `desc`），可选 `agent_id` 与 `metadata[key]=value` 过滤；`sandbox.state` 仍为 `null` |
 | `GET` | `/v1/agents/sessions/{logicalId}` | 读取会话投影；`status` 是官方 `idle`/`in_progress`/`failed`；hosted 的 `sandbox` 尽力补充实时状态（§4.5） |
-| `POST` | `/v1/agents/sessions/{logicalId}` | 官方 `sessions.update`：替换 model / MCP tools / metadata / prompt cache；live 运行中返回 `409 turn_in_progress`，有 admitted slot 时详情指向官方 cancel 入口，恢复窗口/无 slot 时改为 `retry_later`（§4.4）；无 live runtime 但持久 turn 未完成时返回 `502`（`details.operation=session_resume_required`） |
+| `POST` | `/v1/agents/sessions/{logicalId}` | 官方 `sessions.update`：替换 model / MCP tools / metadata / prompt cache；live 运行中返回 `409 turn_in_progress`，有 admitted slot 时详情指向官方 cancel 入口，恢复窗口/无 slot 时改为 `retry_later`（§4.4）；无 live runtime 但持久 turn 未完成时返回 `502`（`details.operation=session_resume_required`）。顶层 `vault_ids` 省略保留、`null`/`[]` 清除、数组替换；`environment.network` 不可在此更新（§4.7） |
 | `DELETE` | `/v1/agents/sessions/{logicalId}` | 官方 `sessions.delete`：删除该会话的 Swarm 行并关闭 ACP child，最后一个 hosted 引用释放后尽力停止沙箱；与 update 同一准入、`suggest` 判定与 `502` 规则 |
 | `POST` | `/v1/agents/sessions/{logicalId}/events` | 提交一条用户输入或控制输入；受理持久化后 `202`。官方信封接受单条纯文本 message、cancel 或 MCP 审批答复；cancel 不创建 turn 或 item |
 | `GET` | `/v1/agents/sessions/{logicalId}/events` | SSE：先补 backlog 再转实时；含官方 `agent.session.*` 事件 |
@@ -123,7 +133,13 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
 | `GET` | `/v1/agents/environments/{environmentId}` | 官方 `environments.retrieve`：本部署未预留的 id → `404 unknown_environment`；桥 404 投影为 `failed` 项，桥不可达 → `503`（§4.6） |
 | `DELETE` | `/v1/agents/environments/{environmentId}` | Peri 扩展：仅停止未被 hosted session 引用的环境并移除绑定，保留工作区；`200 agent.environment.deleted`（§4.6） |
 | `GET`/`POST` | `/v1/agents/environments/{environmentId}/files` | 官方资源但未映射：`501 unsupported_contract`（`details.resource="environments.files"`） |
+| `GET`/`POST` | `/v1/vaults` | 官方 Vault 列表/创建；`GET` 为 ID keyset 分页（`after`、`order` 默认 `desc`、`limit` 默认 20/上限 100、`status` 与 `metadata[key]` 过滤），`POST` 空 body 或 `{name?,metadata?}` → `201`；Vaults 关闭时 `503 vaults_disabled`（§4.7） |
+| `GET`/`POST`/`DELETE` | `/v1/vaults/{vaultId}` | 读取、更新 name/metadata（空 body no-op）、删除并级联 live credential；未知 id `404 unknown_vault`（§4.7） |
+| `GET`/`POST` | `/v1/vaults/{vaultId}/credentials` | 公开凭据列表/创建；secret 只写，响应不含 secret、nonce 或 revision（§4.7） |
+| `GET`/`POST`/`DELETE` | `/v1/vaults/{vaultId}/credentials/{credentialId}` | 读取、更新 metadata 或轮换 secret、删除；`static_bearer`/`mcp_oauth` 固定 `422`（§4.7） |
 | `GET` | `/v1/agents/metrics` | 网关扩展：按会话聚合窗口内 turn 的 token 用量。`start_time`/`end_time` 是 Unix 微秒（默认最近 24 小时；窗口上限 31 天，`start_time > end_time` → `400 invalid_query`），`limit` 1..=500（默认 50）。只返回至少一个带 usage 事实的 turn 的会话，按 `total_tokens` 倒序；`totals` 覆盖整个窗口，扫描上限 5 万行，超出时 `truncated:true` |
+| `POST` | `/v1/chat/completions` | OpenAI 兼容直通（opt-in）：Bearer 后校验 `model` 是 profile 别名，按 settings 的别名→route 映射改写后转发内网网关；2xx 的 status、描述性响应头与 body 原样流式回传，非 2xx 错误归一（§4.7） |
+| `GET` | `/v1/models` | 只列已配置的 profile 别名（`object:"list"`、`owned_by:"peri-swarm"`）；不返回 route 名或上游模型名（§4.7） |
 | `GET` | `.../turns/{turnId}/items`、`.../subagents/{id}/items`、`.../subagents/{id}/turns[/{turnId}][/items]`、`.../traces`、`.../artifacts[/{id}][/content]` | 无法映射的官方资源；注册路由并以网关 JSON 错误返回 `404 unsupported_contract`，消息指出资源名 |
 
 约定：
@@ -132,6 +148,8 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
   `WWW-Authenticate: Bearer`。
 - `OpenAI-Beta: agents=v1` 可选，其他值 `400 unsupported_beta`；请求可用
   `x-peri-swarm-expect: 1` 探测版本，所有响应回写 `x-peri-swarm-contract: 1`。
+  `/v1/vaults` 子树及带 Vault 意图的 session create/update **要求**该头；缺失或
+  多值返回 `400`，错误 body 不缓存。
 - 请求体上限 8 MiB；`text` 1 MiB、`instructions` 64 KiB、`model` 256 B 由显式检查
   返回 `400`。错误体使用统一信封与稳定 `code`（`invalid_input`、`input_conflict`、
   `session_resume_required`、`upstream_unavailable` 等）。
@@ -690,11 +708,14 @@ logicalEnvId。早期持久行即使为 `none` 存过 logical id，投影时也�
 失败（502）处理，不单独伪造一个持久结算原因。
 
 会话投影同时携带官方默认字段：`required_actions`（当前待办，通常为 `[]`）、
-`vault_ids=[]`、`error=null`。`usage` 在 `sessions.retrieve`（以及 create/update 的
+`vault_ids`（持久挂载的公开 Vault ID，未挂载为 `[]`；不代表这些 Vault 仍存在）、
+`error=null`。`usage` 在 `sessions.retrieve`（以及 create/update 的
 回读）上聚合该会话的持久 turn：token 计数相加，`context_*`/`model` 取最新观测，
 `calls` 为观测到的 LLM 调用数；没有任何带观测的 turn 时为 `null`，只有 context 的
 turn 不产生 token 键。`sessions.list` 不逐会话扫描 turn，保持 `usage:null`，避免列表
-成本随会话数乘上 turn 数增长。vault 与会话级错误仍没有本地事实，不伪造非空值。
+成本随会话数乘上 turn 数增长。Vault 装配失败与会话级错误仍没有本地事实，不伪造非空值。
+Vault 网络请求 `environment.network:{access:"restricted",allowed_domains:[…]}` 只在
+create 时接受，不进入会话投影；update 不能更改网络。
 `OfficialSession.environment` 使用与 REST 相同的
 `{type,id}` 投影：hosted 带 logicalEnvId，`none` 省略 id，未记录时为
 `{"type":"none"}`。反序列化对四个字段使用 serde 默认值，
@@ -808,6 +829,103 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
   `0.0.0.0`/`::` 与公网字面地址。独立环境的 MCP 仍由会话 attach 后经内部
   `workspace` 条目使用。
 
+### 4.7 OpenAI Chat Completions 直通
+
+对外入口在 Agents 会话面之外直接提供 OpenAI Chat Completions 数据面；LLM 网关仍
+不发布宿主端口，外部只经 nginx → peri-swarm。
+
+- **开关**：`PERI_SWARM_OPENAI_PASSTHROUGH=1/true/yes/on` 才启用，默认关。开启时
+  settings 文档来自 `PERI_SWARM_SETTINGS_PATH`（优先）或
+  `PERI_SWARM_SETTINGS_JSON`；两者都缺、路径不可读、JSON 无效或 provider/profile
+  不完整都是启动失败，不降级为关闭。关闭时两条路由经同一 Bearer 门禁后返回
+  `404 passthrough_disabled`。
+- **凭据**：外部只用部署 Bearer。网关 client key 来自 settings 中被全部 profile
+  引用的唯一 `type=openai` provider；客户端的 `Authorization` 不转发，只向网关发
+  `content-type: application/json` 与客户端的 `accept`（缺省 `application/json`）。
+- **别名**：`config.profiles` 的键是唯一对外模型名。请求 `model` 必须是其中之一，
+  转发前替换为 `profiles[alias].model`（route 名）；未知别名 `404 model_not_found`，
+  缺少或非字符串 `model` 返回 `400 invalid_input`。错误体只回显调用方提交的别名。
+- **透传**：只处理 `POST /v1/chat/completions`。上游 `baseUrl` 只接受明文 `http`，
+  拒绝 query/fragment；连接超时 10s，无总超时。2xx 只复制 status、`content-type`、
+  `cache-control`、`retry-after`、`x-request-id`，body 以流返回，不缓冲、不落盘、
+  不另起后台任务，客户端断开即取消上游。
+- **错误边界**：网关的非 2xx body 一律不转发（可能含 provider 名、内部地址或上游
+  模型名）。`429` 保留状态与 `Retry-After`（`rate_limited`）；`400/413/422` 保留
+  状态并返回 `invalid_input` 的通用消息；其余（含 `401/403/404/5xx`）返回
+  `502 upstream_unavailable`（`details.operation="llm_gateway"`）。连接失败同样返回
+  `502`，不直连上游。
+- **模型列表**：`GET /v1/models` 返回
+  `{"object":"list","data":[{"id":alias,"object":"model","created":0,"owned_by":"peri-swarm"}]}`；
+  别名按稳定顺序输出，不含 route 名、provider id 或上游模型名。
+- **边界**：单租户；持有部署 Bearer 的调用方可以使用全部别名，没有按调用方的配额
+  或隔离。直通是一次无状态的模型调用，不创建会话、不执行工具、不写 items/turns；
+  取消语义只来自 HTTP 连接关闭。`/v1/responses`、embeddings 与
+  `GET /v1/models/{id}` 未提供。
+- **配置热更新**：settings 只在启动时读取；轮换 client key 或增删别名需要重启网关。
+### 4.8 Vault 公开面
+
+Vaults 由 `peri-swarm/src/vaults`（领域、加密、快照）与 `src/http/vaults.rs`（十个
+官方兼容操作）实现，存储见 §2。状态是**本机实现与契约测试完成，未部署验收**：
+`PERI_SWARM_VAULTS_ENABLED` 默认关闭，关闭时整个子树返回 `503 vaults_disabled`，
+不读主密钥或 TLS 文件；显式开启前必须通过 §5.5 的私有桥和 TLS 预检。
+
+- **投影只读且不泄密**：`Vault` 为 `{id,object:"vault",created_at,name?,metadata}`；
+  `VaultCredential` 为 `{id,object:"vault.credential",vault_id,created_at,updated_at,
+  name,metadata,auth}`，`auth` 只含 `environment_variable` 的 `secret_name` 与
+  `networking:{limited,allowed_hosts}`/`unrestricted`。任何响应都不含 `secret_value`、
+  nonce、`key_id`、revision 或密文；没有读取密文的路由。
+- **分页与过滤**：`after` 是上一页 `last_id` 且排他，`order` 默认 `desc`（仅
+  `asc`/`desc`），`limit` 默认 20、范围 1..=100；空页 `first_id`/`last_id` 为 `null`，
+  `has_more` 通过多取一条判定。`status` 只接受 `active`/`archived`；首版没有归档实体，
+  `archived` 恒为空页。`metadata[key]=value` 精确匹配。重复参数、未知参数、越界 limit
+  与畸形 order 都是 `400 invalid_query`。
+- **写入语义**：Vault create 的空 body 等价 `{}`；update 省略字段保留、`name:null`
+  清除、`metadata` 整份替换且 `{}` 清除。credential create 必须提供 `name`、`auth`；
+  update 只允许 `metadata` 与轮换 `auth`（`type` + `secret_value`），出现 `name`、
+  `vault_id`、`secret_name` 或 `networking` 按未知字段拒绝，避免静默改名或改目标。
+  `static_bearer`/`mcp_oauth` 与未知判别符分开：前者固定 `422
+  unsupported_credential_auth`，后者 `400 invalid_input`。`POST` 非 JSON content-type
+  返回 `415`，Vault 子树请求体上限 256 KiB（`413`）、目标上限 16 KiB（`414`），未支持
+  方法返回固定 JSON `405`。未知 Vault/credential 为 `404`，配额与名称冲突为 `409`。
+- **配额与帧上限**：name ≤256 B；metadata 16 对、key ≤64 字符、value ≤512 字符；
+  `secret_name` ≤128 B 且拒绝保留前缀；secret value ≤8192 B；`allowed_hosts` 1..=16；
+  每部署 100 个 Vault、每 Vault 16 个 credential、合计 1000 个 credential；每个会话最多
+  16 个 Vault、快照最多 32 个 credential、快照 manifest ≤512 KiB。数据库
+  `ciphertext` 约束为 17..=8208 B（credential）与 17..=524304 B（挂载快照），分别对应
+  明文上限加 16 B tag。超过配额是显式 `409 vault_quota_exceeded`，不静默淘汰。
+- **加密与主密钥**：AES-256-GCM，随机 96-bit nonce，16 B tag；credential 与 mount
+  snapshot 使用不同 AAD 域，绑定身份、revision/generation、host/domain 计划。公开读取
+  从不解密。主密钥由 `PERI_SWARM_VAULT_KEY_ENV` 指定变量名（默认
+  `PERI_SWARM_VAULT_KEY`），必须是恰好 32 字节的 base64url；启动时核对两表非空密文的
+  `key_id` 集合，缺失/错配 fail closed。主密钥轮换是离线 `peri-swarm vault-rekey`，
+  在同一维护锁与事务内重封两表；API 的 `auth` 轮换只递增 credential revision，既有快照
+  不热更新。运维步骤见 [peri-swarm README](../../peri-swarm/README.md#vault-主密钥维护)。
+- **挂载身份的 workspace 路径**：`MountIdentity.workspace_path` 是**沙箱命名空间**内的
+  POSIX 绝对路径（`<sandbox root>/<sandbox_id>/workspace`），由 Vault 桥返回，不是宿主
+  文件路径。装配与存储层只按沙箱语义判定绝对性（`vaults::session::is_absolute_workspace`：
+  以 POSIX 根开头），不得改用宿主 `std::path::Path::is_absolute()`——后者在 Windows 上要求
+  prefix + root，会把 `/workspace/env_vlt_x` 判为相对路径。Unix-only 的 wire 校验
+  （`sandbox/vault_wire.rs`）另有 `file_name`/`parent` 结构要求，同样只成立于该命名空间
+  语义。宿主原生绝对路径（如 `C:\...`）不属于该命名空间，仍按非法拒绝。宿主平台不改变
+  该契约，该值也不得传给宿主文件、进程组或排空 API。
+- **会话装配**：create 顶层 `vault_ids` 省略/`null`/`[]` 不挂载，update 省略保留、
+  `null`/`[]` 清除、数组整体替换；最多 16 个，重复 ID 报 `400`。非空引用只允许
+  `openai_hosted`，create 省略 `environment_id` 时生成专用 `env_vlt_` 环境并在同一
+  事务写入 mount `generation=1`；挂载快照在首轮前持久化，初始 input/SSE 必须等受控
+  readiness，不能以打开流证明成功。`environment.network` 只接受
+  `{access:"restricted",allowed_domains:[…]}`（1..=32 个），update 不能更改。新增
+  credential 不会进入已封存快照；换挂载需新会话或下一次显式 update。
+- **删除与恢复**：删除 Vault 级联删除 live credential，不删除会话挂载快照；删除 session
+  才级联快照。DELETE 不终止已受理 turn，但阻断下一次新输入/启动；硬删除后公开读取
+  立即不可见。快照中的 Vault 之后即使被删除，也不在会话中“热替换”或回退普通路径。
+- **Dashboard**：只读列表、Vault 详情与 credential 公开字段，所有 Vault GET 发送 beta；
+  没有 create/delete/rotate/reveal 表单，见
+  [Dashboard 设计](peri-swarm-dashboard.md#31-页面)。
+
+已知未实现：`static_bearer`/`mcp_oauth`、MCP 刷新、共享/环境级 Vault 装配、归档实体与
+归档恢复、跨主机/跨副本 Vault 执行、在线 key ring、macOS Vault 执行。关闭开关不等于
+撤销已运行进程的权限，也不能替代 §5.5 的排空。
+
 ## 5. MCP 注入
 
 ### 5.1 调用方声明
@@ -859,6 +977,26 @@ meta、不做 legacy 资源模板/技能投影、不扫描 `shell_task_list`、g
 已记录边界：这次重发现的结果不会回写 `McpClientHandle.resources` 快照，面板与按
 句柄投影的资源面在会话内仍是冷快照。
 
+### 5.5 Vault 私有桥与停止证明
+
+Vault 材料只经同宿主私有 AF_UNIX 桥（`PERI_SWARM_BUN_VAULT_SOCKET`，默认
+`/run/peri-vault/v.sock`，父目录 `0700`、socket `0600`、同 UID）从网关送到 Bun；
+普通 hosted TCP 桥不变，任一方向都不承载 secret。wire 版本 1 带
+`x-peri-vault-runtime`，请求体上限 512 KiB；握手核对 `boot_id`、`fence_epoch`、
+provider 支持与 SRT 指纹，环境响应还核对 operation/reservation 身份、workspace
+路径与 mount `generation`。普通桥（含带合法 Bearer 的调用）不能操作 `env_vlt_`
+命名空间，专用清理只走 UDS、当前 owner 或受控恢复。
+
+停止证明按“旧实例必须自己确认”处理：ACP 停止确认不跨 actor 实例继承，Rivet
+sleep/destroy 或新 boot 的空表都不能单独证明旧 run 已停。Bun 必须同时保留同一
+sandbox 根的 `vault-scope` 与 `vault-reservations.json`，并由 provider 证明全部旧
+range 已退出，才允许重新受理。Linux 委派 cgroup v2（含 `cgroup.kill`）是当前
+证明路径；macOS detached 进程组、systemd 或无可信 range 的平台禁用 Vault 执行，
+不回退普通 sandbox。路径判定的平台无关性（见 §4.8）不扩大执行支持范围：Windows 仍属
+“无可信 range 的平台”，由启动期 bootstrap 拒绝 Vault 执行。离线 `vault-drain` 的运维
+前置与限制见
+[peri-swarm README](../../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放)。
+
 ## 6. 运行
 
 构建与启动：
@@ -887,8 +1025,8 @@ PostgreSQL：
   上限不是预留，`min_connections(0)` 使空闲池回落到 0；重连沿用打开时的策略。
   安装了共享句柄的部署中，`sessions.subagents` 的冷 actor 读取也复用该门面，不会按
   actor 另开池；未安装共享句柄的独立/本地部署才走 `SubagentReader` 的惰性只读打开。
-- 状态库首次启动自动建表；`swarm_meta` 记录 engine `postgres` 与 contract
-  `peri.swarm.postgres/v1`，因此把 Loom/SQLite 文件或会话库误指过来都会显式失败。
+- 状态库首次启动自动建表并登记 v2，已有 PostgreSQL v1 按 §2 事务升级；engine `postgres` 与
+  contract `peri.swarm.postgres/v1` 不变。误指 Loom/SQLite 文件或会话库会显式失败。
 - 从 Loom 割接不做自动迁移，网关不读取旧库文件；需要保留旧状态库内容时停写后取只读
   SQLite 快照，按 README 的离线导入工具（`import_loom_state.py`）写入空的专用库并
   对账。导入只在离线阶段发生，运行时不引入 Loom/Turso 依赖。
@@ -934,6 +1072,9 @@ Bun：
 - 部署级模型来自 `PERI_SWARM_MODEL` 与 `PERI_SWARM_SETTINGS_JSON`（可信 settings
   文档：`config.active_alias` + providers/profiles）。`session/new` 的 `model` 参数
   没有宿主消费点，因此同一 actor 内所有会话共用进程级模型；多模型需要多 actor。
+- 完整 Compose 部署的模型出口是 Compose 内的 `llm-gateway` 服务：settings 只持有网关
+  地址与 client key，上游 provider 凭据只在网关容器。契约与边界见
+  [LLM 网关](peri-swarm-llm-gateway.md)。
 - 本地验收使用确定性 stub 模型；真实供应商与工具选择质量未验收。
 
 ## 7. 恢复边界
@@ -1015,6 +1156,24 @@ Bun：
 16. **输入受理与恢复**：receipt、user item 和 turn 不是一个原子提交；不能从同键重试的
     202 推断已执行。无 owner/lease/fencing 时不得让多个宿主同时服务同一 logicalId；
     即使部署支持节点放置，也未证明旧宿主已停止。
+17. **OpenAI 直通**：真实网关、官方 OpenAI SDK、nginx 与 Compose 组合未做端到端验收；
+    客户端断开的取消时序没有直接观测；多副本下 settings 轮换需逐个重启；直通没有
+    独立配额、限流或按调用方的审计，`/v1/responses`、embeddings 与模型 retrieve 未实现。
+18. **Vaults 生产部署**：Vault HTTP、会话装配、私有 UDS 与只读 Dashboard 只在本机
+    单元/契约测试与本机 Bun 上通过；未构建/启动 Compose、未连隔离 PostgreSQL、未跑
+    真实 Linux provider 与 SRT 出站、未验证两跳 TLS/NGINX 或真实 workspace readiness。
+    生产开关保持关闭。`binary_gateway_and_offline_drain_keep_vault_owner_boundaries`
+    因缺两个隔离 PostgreSQL 库与隔离 Rivet 未运行；dogfood 未开始。
+19. **Vault 能力边界**：首版只有 `environment_variable`；`static_bearer`/`mcp_oauth`
+    固定 422，没有 MCP 刷新或环境级/共享 Vault。没有归档实体（`status=archived`
+    为空页），不支持跨主机/跨副本执行、在线 key ring 或 macOS 正向执行。关闭开关不
+    撤销运行中进程的权限。
+20. **Vault 恢复证据**：`vault-rekey`、`vault-drain`、满表换代与 Bun 重启后的停止
+    证明目前只有内存 store/替身 provider 的测试；跨 owner 双重停止、关停与回包均丢失
+    后的原 root 恢复、真实 cgroup v2 与 1000 Agent 容量没有实栈证据。
+21. **Dashboard Vaults**：列表/详情/credential 公开字段与键盘鼠标命中只有 TestBackend
+    与本地 stub 测试；未对真实网关或 live beta 契约做页面验证，也无人工 TTY 走查或
+    像素快照。
 
 ## 9. 已批准目标：事件日志粒度与回放置位（已实施）
 

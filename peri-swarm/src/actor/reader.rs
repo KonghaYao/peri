@@ -1504,19 +1504,24 @@ impl ItemLog {
         let required_actions = self.required_actions();
         let row = self.store.swarm_get_session(&self.logical_id).await;
         match row {
-            Ok(Some(row)) => OfficialSession::new(
-                &self.logical_id,
-                status,
-                unix_from_rfc3339(&row.created_at),
-                unix_from_rfc3339(&row.last_activity_at),
-                error,
-                row.model,
-                row.instructions,
-            )
-            .with_environment(row.environment.normalized())
-            .with_required_actions(required_actions)
-            .with_metadata(row.metadata)
-            .with_prompt_cache_options(row.prompt_cache_options),
+            Ok(Some(row)) => {
+                let vault_ids =
+                    crate::service::session_vaults::public_mount(self.store.as_ref(), &row).await;
+                OfficialSession::new(
+                    &self.logical_id,
+                    status,
+                    unix_from_rfc3339(&row.created_at),
+                    unix_from_rfc3339(&row.last_activity_at),
+                    error,
+                    row.model,
+                    row.instructions,
+                )
+                .with_environment(row.environment.normalized())
+                .with_required_actions(required_actions)
+                .with_metadata(row.metadata)
+                .with_prompt_cache_options(row.prompt_cache_options)
+                .with_vault_ids(vault_ids)
+            }
             Ok(None) => OfficialSession::new(&self.logical_id, status, 0, 0, error, None, None)
                 .with_required_actions(required_actions),
             Err(read_error) => {

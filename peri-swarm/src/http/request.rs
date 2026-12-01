@@ -39,6 +39,8 @@ pub struct CreateSessionBody {
     pub input: Option<CreateInputBody>,
     #[serde(default)]
     pub environment: Option<EnvironmentBody>,
+    #[serde(default)]
+    pub vault_ids: UpdateField<Value>,
     /// Official `metadata` string map. Omitted keeps the stored value on an
     /// attach; explicit `null`/`{}` asserts "no metadata" (`sessions.update`
     /// uses the same tri-state).
@@ -99,12 +101,15 @@ pub enum CreateInputBody {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EnvironmentBody {
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
     #[serde(rename = "environment_id", alias = "environmentId", default)]
     pub environment_id: Option<String>,
+    #[serde(default)]
+    pub network: UpdateField<Value>,
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -366,6 +371,8 @@ pub struct UpdateSessionBody {
     pub prompt_cache_options: UpdateField<Value>,
     #[serde(default)]
     pub review: UpdateField<Value>,
+    #[serde(default)]
+    pub vault_ids: UpdateField<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -838,6 +845,17 @@ pub fn resolve_environment(
     let Some(environment) = &body.environment else {
         return Ok((EnvironmentKind::None, None));
     };
+    if !environment.fields.is_empty() {
+        if environment.fields.contains_key("vault_ids") {
+            return Err(SwarmError::unsupported_environment_field("vault_ids"));
+        }
+        if environment.fields.contains_key("env") {
+            return Err(SwarmError::unsupported_environment_field("env"));
+        }
+        if let Some((field, value)) = environment.fields.iter().next() {
+            return Err(unknown_environment_field(field, value));
+        }
+    }
     if let Some(id) = &environment.environment_id {
         if id.trim().is_empty() {
             return Err(SwarmError::invalid_input(
@@ -885,19 +903,23 @@ pub fn resolve_create_environment(body: CreateEnvironmentBody) -> Result<(), Swa
     }
     for (field, value) in &body.environment.fields {
         if !ENVIRONMENT_CREATE_FIELDS.contains(&field.as_str()) {
-            let path = format!("environment.{field}");
-            return Err(SwarmError::new(
-                ErrorKind::BadRequest,
-                ErrorCode::UnknownField,
-                "unknown environment field",
-            )
-            .with_details(json!({ "field": path, "received": value })));
+            return Err(unknown_environment_field(field, value));
         }
         if !is_empty_environment_value(value) {
             return Err(SwarmError::unsupported_environment_field(field));
         }
     }
     Ok(())
+}
+
+fn unknown_environment_field(field: &str, received: &Value) -> SwarmError {
+    let path = format!("environment.{field}");
+    SwarmError::new(
+        ErrorKind::BadRequest,
+        ErrorCode::UnknownField,
+        "unknown environment field",
+    )
+    .with_details(json!({ "field": path, "received": received }))
 }
 
 /// `[]`, `{}` and `null` are the official "nothing to apply" spellings.
@@ -1852,6 +1874,7 @@ pub fn resolve_update(body: UpdateSessionBody) -> Result<SessionUpdateCommand, S
         mcp_tools,
         metadata,
         prompt_cache_options,
+        vault_ids: super::session_vaults::resolve_ids(body.vault_ids)?,
     })
 }
 

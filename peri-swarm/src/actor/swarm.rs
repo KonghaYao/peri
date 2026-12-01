@@ -19,8 +19,7 @@
 //! fresh keyed user input attaches the existing root and reconciles any lost
 //! turn before accepting the new one.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,17 +37,17 @@ use tokio::sync::mpsc;
 use super::deployment::current_deployment;
 use super::service::AcpSwarmService;
 use crate::domain::{
-    ActorKey, ContentBlock, Cursor, EnvironmentKind, ErrorCode, ErrorKind, EventCursor, InputKind,
-    InputMode, InputOutcome, InputSubmission, ItemOrder, ItemPage, ItemView, ItemsWindow,
-    LogicalId, McpToolSpec, OfficialSubagent, OfficialTurn, SessionDeleted, SessionState,
-    SessionView, StreamEvent, SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
+    ActorKey, ContentBlock, Cursor, ErrorCode, ErrorKind, EventCursor, InputKind, InputMode,
+    InputOutcome, InputSubmission, ItemOrder, ItemPage, ItemView, ItemsWindow, LogicalId,
+    OfficialSubagent, OfficialTurn, SessionState, StreamEvent, SubagentPage, SubagentsWindow,
+    SwarmError, TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameWriter;
-use crate::service::{
-    ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
-    SessionUpdateCommand, SwarmService,
-};
+use crate::service::{ApprovalReceipt, EventSubscription, SwarmService};
 use crate::store::SwarmStore;
+
+mod session_actions;
+pub use session_actions::{Create, Delete, Get, Update};
 
 /// Registered actor name. It is part of the routing contract with the gateway.
 pub const ACTOR_NAME: &str = ActorKey::ACTOR_NAME;
@@ -281,25 +280,31 @@ impl Actor for SwarmActor {
     async fn on_start(self: Arc<Self>, _ctx: Ctx<Self>) -> Result<()> {
         let logical_id = self.logical_id.as_str();
         match self.store.swarm_get_session(logical_id).await {
-            Ok(Some(row)) => {
-                // A hard crash leaves the opening approval rows `pending`, but
-                // this generation owns no pending registry: settle them before
-                // the recovery view is captured so replay/list/retrieve never
-                // advertise an unanswerable id and the tail includes the new
-                // settlement rows.
-                match crate::service::settle_orphan_approvals(self.store.as_ref(), logical_id).await
-                {
-                    Ok(0) => {}
-                    Ok(settled) => tracing::warn!(
-                        logical_id,
-                        settled,
-                        "swarm settled approvals orphaned by the previous actor"
-                    ),
-                    Err(error) => tracing::warn!(
-                        logical_id,
-                        error = %error,
-                        "swarm could not settle orphaned approvals"
-                    ),
+            Ok(Some(mut row)) => {
+                if super::vault_mount::is_vault_session(&row) {
+                    // 新实例没有旧 ACP 的停止证明，不能把旧审批当成孤儿结算。
+                    match self.service.latch_vault_stop(&row).await {
+                        Ok(true) => row.state = SessionState::VaultStopUnconfirmed,
+                        Ok(false) => {}
+                        Err(_) => tracing::warn!(logical_id, "未能记录 Vault 停止未确认态"),
+                    }
+                } else {
+                    // 普通会话保留原恢复语义：恢复尾游标前结算无法作答的审批。
+                    match crate::service::settle_orphan_approvals(self.store.as_ref(), logical_id)
+                        .await
+                    {
+                        Ok(0) => {}
+                        Ok(settled) => tracing::warn!(
+                            logical_id,
+                            settled,
+                            "swarm settled approvals orphaned by the previous actor"
+                        ),
+                        Err(error) => tracing::warn!(
+                            logical_id,
+                            error = %error,
+                            "swarm could not settle orphaned approvals"
+                        ),
+                    }
                 }
                 let last_item_seq = match self.store.swarm_last_seq(logical_id).await {
                     Ok(seq) => seq,
@@ -359,9 +364,7 @@ impl Actor for SwarmActor {
         }
     }
 
-    /// Release live ACP hosts when the engine sleeps the actor. Subscriptions
-    /// die with the actor; turns are not cancelled mid-flight because sleep only
-    /// happens when nothing is keeping the actor awake.
+    /// 退役时原 owner 尝试收尾专用 sandbox 和 ACP；后继实例不得继承确认结果。
     async fn on_sleep(self: Arc<Self>, _ctx: Ctx<Self>) -> Result<()> {
         let reports = self.service.shutdown_all().await;
         tracing::info!(
@@ -582,128 +585,6 @@ impl Handler<Info> for SwarmActor {
     }
 }
 
-/// Create (or reopen) the session this actor hosts.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Create {
-    pub logical_id: String,
-    pub cwd: String,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub instructions: Option<String>,
-    /// Caller-declared MCP tools, already normalized by the HTTP layer.
-    #[serde(default)]
-    pub mcp_tools: Vec<McpToolSpec>,
-    /// Tri-state so an attach can distinguish omission from an explicit empty
-    /// value (see [`CreateSessionCommand::metadata_conflicts_with`]). Omitted
-    /// keeps the stored value across the action hop, so `Keep` must not be
-    /// serialized as `null`.
-    #[serde(default, skip_serializing_if = "crate::service::UpdateField::is_keep")]
-    pub metadata: crate::service::UpdateField<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "crate::service::UpdateField::is_keep")]
-    pub prompt_cache_options: crate::service::UpdateField<crate::domain::PromptCacheOptions>,
-    #[serde(default)]
-    pub initial_input: Option<String>,
-    pub environment: EnvironmentKind,
-    /// Caller-supplied hosted environment id (S8a3a); `None` mints one.
-    #[serde(default)]
-    pub environment_id: Option<String>,
-    /// Reserved by the gateway before routing; `None` keeps S4 behavior.
-    #[serde(default)]
-    pub root_session_id: Option<String>,
-    /// Internal (`stream:true`): record the initial input but answer the action
-    /// before the first turn runs. The actor then schedules the turn with
-    /// `ctx.wait_until`, so the gateway can return the SSE response first.
-    #[serde(default)]
-    pub defer_initial_turn: bool,
-}
-
-impl rivetkit::Action for Create {
-    type Output = ActionEnvelope<CreateSessionResult>;
-
-    const NAME: &'static str = "create";
-}
-
-impl Handler<Create> for SwarmActor {
-    async fn handle(
-        self: Arc<Self>,
-        ctx: Ctx<Self>,
-        action: Create,
-    ) -> Result<ActionEnvelope<CreateSessionResult>> {
-        let logical_id = match self.check_logical_id(&action.logical_id) {
-            Ok(logical_id) => logical_id,
-            Err(error) => return Ok(envelope(Err(error))),
-        };
-        let command = CreateSessionCommand {
-            logical_id,
-            cwd: PathBuf::from(action.cwd),
-            model: action.model,
-            instructions: action.instructions,
-            mcp_tools: action.mcp_tools,
-            metadata: action.metadata,
-            prompt_cache_options: action.prompt_cache_options,
-            initial_input: action.initial_input,
-            environment: action.environment,
-            environment_id: action.environment_id,
-            root_session_id: action.root_session_id,
-            defer_initial_turn: action.defer_initial_turn,
-        };
-        // A create may run an initial turn: hold the actor awake for the
-        // durable half (`design §6.3`). A deferred turn is registered below.
-        let result = ctx.keep_awake(self.service.create_session(command)).await;
-        match result {
-            Ok(mut result) => {
-                // A streamed create answered the action before its first turn;
-                // run that turn out-of-band, like `Submit`, so the gateway can
-                // construct the SSE response without waiting for it. The reply
-                // may still be followed immediately by the turn: `wait_until`
-                // starts it as soon as the action reply is sent (`design §4.3`).
-                if let Some(pending) = result.pending_initial.take() {
-                    let service = Arc::clone(&self.service);
-                    ctx.wait_until(async move {
-                        if let Err(error) = service.run_pending_turn(pending).await {
-                            tracing::warn!(
-                                error = %error,
-                                "deferred swarm first turn failed to run"
-                            );
-                        }
-                    });
-                }
-                Ok(envelope(Ok(result)))
-            }
-            Err(error) => Ok(envelope(Err(error))),
-        }
-    }
-}
-
-/// Current session view.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Get {
-    pub logical_id: String,
-}
-
-impl rivetkit::Action for Get {
-    type Output = ActionEnvelope<SessionView>;
-
-    const NAME: &'static str = "get";
-}
-
-impl Handler<Get> for SwarmActor {
-    async fn handle(
-        self: Arc<Self>,
-        _ctx: Ctx<Self>,
-        action: Get,
-    ) -> Result<ActionEnvelope<SessionView>> {
-        let logical_id = match self.check_logical_id(&action.logical_id) {
-            Ok(logical_id) => logical_id,
-            Err(error) => return Ok(envelope(Err(error))),
-        };
-        Ok(envelope(self.service.get_session(&logical_id).await))
-    }
-}
-
 /// Submit one input (`POST /events`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -912,95 +793,6 @@ impl Handler<Subscribe> for SwarmActor {
             last_seq: page.last_item_seq,
             has_more: page.has_more,
         })))
-    }
-}
-
-/// `POST /sessions/{id}` (`sessions.update`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Update {
-    pub logical_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp_tools: Option<Vec<McpToolSpec>>,
-    /// Omitted keeps the stored map; `null` or `{}` clears it.
-    #[serde(default, skip_serializing_if = "crate::service::UpdateField::is_keep")]
-    pub metadata: crate::service::UpdateField<BTreeMap<String, String>>,
-    /// Omitted keeps the stored value; `null` clears it. The field must be
-    /// omitted, not sent as `null`, when the patch keeps the value.
-    #[serde(default, skip_serializing_if = "crate::service::UpdateField::is_keep")]
-    pub prompt_cache_options: crate::service::UpdateField<crate::domain::PromptCacheOptions>,
-}
-
-impl rivetkit::Action for Update {
-    type Output = ActionEnvelope<SessionView>;
-
-    const NAME: &'static str = "update";
-}
-
-impl Handler<Update> for SwarmActor {
-    async fn handle(
-        self: Arc<Self>,
-        _ctx: Ctx<Self>,
-        action: Update,
-    ) -> Result<ActionEnvelope<SessionView>> {
-        let logical_id = match self.check_logical_id(&action.logical_id) {
-            Ok(logical_id) => logical_id,
-            Err(error) => return Ok(envelope(Err(error))),
-        };
-        let command = SessionUpdateCommand {
-            model: action.model,
-            mcp_tools: action.mcp_tools,
-            metadata: action.metadata,
-            prompt_cache_options: action.prompt_cache_options,
-        };
-        Ok(envelope(
-            self.service.update_session(&logical_id, command).await,
-        ))
-    }
-}
-
-/// `DELETE /sessions/{id}` (`sessions.delete`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Delete {
-    pub logical_id: String,
-}
-
-impl rivetkit::Action for Delete {
-    type Output = ActionEnvelope<SessionDeleted>;
-
-    const NAME: &'static str = "delete";
-}
-
-impl Handler<Delete> for SwarmActor {
-    async fn handle(
-        self: Arc<Self>,
-        ctx: Ctx<Self>,
-        action: Delete,
-    ) -> Result<ActionEnvelope<SessionDeleted>> {
-        let logical_id = match self.check_logical_id(&action.logical_id) {
-            Ok(logical_id) => logical_id,
-            Err(error) => return Ok(envelope(Err(error))),
-        };
-        let result = self.service.delete_session(&logical_id).await;
-        match result {
-            Ok(()) => {
-                // The rows are gone and an in-process host may still hold an
-                // idle ACP child or an old broadcast hub. Destroying the actor
-                // makes the next create a fresh generation with no stale
-                // memory; the action reply is sent before the stop is applied.
-                let stop = ctx.clone();
-                ctx.wait_until(async move {
-                    if let Err(error) = stop.destroy() {
-                        tracing::warn!(error = %error, "swarm actor could not be destroyed after delete");
-                    }
-                });
-                Ok(envelope(Ok(SessionDeleted::new(logical_id.as_str()))))
-            }
-            Err(error) => Ok(envelope(Err(error))),
-        }
     }
 }
 

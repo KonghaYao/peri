@@ -107,6 +107,22 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `PATH` | 查找 Node/npm/npx、shell 工具和可执行文件；动态 MCP 子进程按其 allowlist 继承。 | 相关进程启动入口 |
 | `MALLOC_CONF` | jemalloc 配置；仅非 macOS/Windows 目标生效（macOS/Windows 使用系统分配器）。已存在时 Peri 不覆盖，缺省时 TUI 启动入口注入自己的配置。 | `peri-tui/src/alloc_config.rs` |
 
+## Swarm Vaults
+
+| 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
+| --- | --- | --- |
+| `PERI_SWARM_VAULTS_ENABLED` | Vaults 启动门控，默认 `false`；接受 `1/true/yes/on`、`0/false/no/off`，非法值拒绝启动。开启时核验非空密文的 key ID、强制现有 gateway listener 使用 TLS，并要求在打开数据库前通过 TLS 配置与上一运行周期停止探针。关闭时不读主密钥值或 TLS 文件、不访问私桥，状态库仍初始化或升级到 v2。 | `peri-swarm/src/config_vaults.rs`、`peri-swarm/src/bootstrap_vaults.rs` |
+| `PERI_SWARM_VAULT_KEY_ENV` | 当前主密钥的变量**名**，默认 `PERI_SWARM_VAULT_KEY`；目标值仅在启用启动或离线 `vault-rekey` 时读取。 | `peri-swarm/src/config_vaults.rs` |
+| `PERI_SWARM_VAULT_NEXT_KEY_ENV` | 下一把主密钥的变量**名**，无默认；仅离线 `vault-rekey` 读取，必须与当前目标不同。 | `peri-swarm/src/config_vaults.rs` |
+| `PERI_SWARM_BUN_VAULT_SOCKET` | Rust 与 Bun 共用的绝对 Unix socket 路径，默认 `/run/peri-vault/v.sock`；同 UID、私有父目录 `0700`、socket `0600`。Bun 在显式配置路径时要求已有桥 Bearer；使用默认路径时还要求默认私有目录已存在。网关专用会话与离线 `vault-drain` 只走此私桥。 | `peri-swarm/src/bootstrap_vaults.rs`、`npm-packages/peri-sandbox/src/swarm/main.ts` |
+| `PERI_SWARM_VAULT_TLS_CERT_FILE` | 仅在启用时读取。网关证书链的绝对 PEM 文件路径；部署以只读文件提供，缺失或非法拒绝启动，不退回明文。 | `peri-swarm/src/bootstrap_vaults/tls.rs` |
+| `PERI_SWARM_VAULT_TLS_KEY_FILE` | 仅在启用时读取。与证书匹配的私钥绝对 PEM 文件路径；部署以只读 secret 提供，缺失、非法或不匹配拒绝启动。 | `peri-swarm/src/bootstrap_vaults/tls.rs` |
+| `PERI_SWARM_VAULT_TLS_DIR` | 仅 Vaults Compose overlay 读取，无默认值。指向镜像构建上下文之外的绝对目录；按 [部署说明](../../deploy/README.md#vaults-https-入口候选未部署) 提供专用 CA 与两跳证书，逐文件只读挂载。 | `deploy/docker-compose.vaults.yml` |
+
+启用网关时按既有桥配置提供普通 `PERI_SWARM_BUN_BASE_URL` 和桥 Bearer，两条桥的路由仍隔离。离线 `vault-drain` 只读取 `PERI_SWARM_STATE_STORE`、上述 socket 路径与直接注入的 `PERI_SWARM_BUN_TOKEN`，不继承网关的 Bearer 变量名选择器。专用会话未获发布许可；停用、满表和跨 owner 排空边界见 [Swarm 运维说明](../../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放)。
+
+`PERI_SWARM_VAULT_TEST_*` 仅供 [隔离验收 overlay](../../deploy/docker-compose.vaults-test.yml) 选定项目、入口端口、候选镜像、settings 路径与回收时长，不由生产部署或应用读取。
+
 ## 动态环境变量入口
 
 以下机制允许配置决定变量**名称**，因此没有可穷举的固定名字；具体名字由部署或用户配置维护：
@@ -116,6 +132,7 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | Peri `config.env`、Claude settings `env` | TUI 启动时注入字符串值，已存在的进程变量优先。注入后是否控制 Peri 取决于本表中的消费方或外部子进程。 | `peri-tui/src/main.rs` |
 | MCP 配置的 `${VAR}`、hook 的 `allowed_env_vars` | 按配置引用或白名单读取变量，用于命令、参数、HTTP header 等；这不会为每个 `VAR` 新增 Peri 全局开关。 | `peri-middlewares/src/mcp/config.rs`、`peri-middlewares/src/hooks/variables.rs` |
 | `--session-store-token-env=<NAME>` | 按 CLI 给定名称读取 PostgreSQL 会话库密码并覆盖 DSN 密码；文档只传名称，不登记 secret 值。 | `peri-resources/src/sessions/remote/credentials.rs` |
+| `PERI_SWARM_VAULT_KEY_ENV`、`PERI_SWARM_VAULT_NEXT_KEY_ENV` | 指定当前/下一把 Vault 主密钥的专用变量名。当前默认目标为 `PERI_SWARM_VAULT_KEY`；值为 32 个随机字节的规范无填充 base64url，仅注入对应 Swarm 进程，不写入文件、命令参数或日志，也不复用为其他组件的凭据。 | `peri-swarm/src/config_vaults.rs`、`peri-swarm/src/main.rs` |
 | 子进程运行环境 | MCP、hook、Workflow 和工具进程各自按配置或 allowlist 接收环境；Peri 注入的 `CLAUDE_*`、`GIT_OPTIONAL_LOCKS`、`TERM` 等是子进程输入，不是启动 Peri 的用户开关。 | 对应进程构造器 |
 
 真实运行密钥值不得主动写入本表或示例；运行时日志不做内容脱敏，按完整运行数据管理访问，见 [ARC-SECRET-001](architecture-contracts.md#arc-secret-001)。

@@ -30,6 +30,10 @@ pub(super) fn parse_session_state(raw: &str) -> Result<SessionState, StoreError>
         "recovering" => Ok(SessionState::Recovering),
         "stopped" => Ok(SessionState::Stopped),
         "failed" => Ok(SessionState::Failed),
+        "vault_creating" => Ok(SessionState::VaultCreating),
+        "vault_opening" => Ok(SessionState::VaultOpening),
+        "vault_mutating" => Ok(SessionState::VaultMutating),
+        "vault_stop_unconfirmed" => Ok(SessionState::VaultStopUnconfirmed),
         other => Err(unreadable(format!("state={other:?}"))),
     }
 }

@@ -381,6 +381,58 @@ async fn run(
                     break;
                 }
             }
+            Command::ListVaults {
+                epoch,
+                generation,
+                limit,
+                after,
+            } => {
+                let result = match client.as_ref() {
+                    Some(client) => client
+                        .list_vaults(limit, after.as_deref())
+                        .await
+                        .map(Box::new),
+                    None => Err(ApiError::local(text::WORKER_CLIENT_UNAVAILABLE)),
+                };
+                if events
+                    .send(WorkerEvent::VaultsLoaded {
+                        epoch,
+                        generation,
+                        after,
+                        result,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Command::ListVaultCredentials {
+                epoch,
+                generation,
+                vault_id,
+                limit,
+                after,
+            } => {
+                let result = match client.as_ref() {
+                    Some(client) => client
+                        .list_vault_credentials(&vault_id, limit, after.as_deref())
+                        .await
+                        .map(Box::new),
+                    None => Err(ApiError::local(text::WORKER_CLIENT_UNAVAILABLE)),
+                };
+                if events
+                    .send(WorkerEvent::VaultCredentialsLoaded {
+                        epoch,
+                        generation,
+                        vault_id,
+                        after,
+                        result,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
             Command::ListItems {
                 epoch,
                 generation,

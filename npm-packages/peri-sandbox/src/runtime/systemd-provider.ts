@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { SandboxError } from '../instance/types.js';
 import { verifyPeriRuntime } from '../instance/settings.js';
 import { probeEnvironment, transientUnitProperties, verifySeccompHelper } from './doctor.js';
+import { assertProviderSupportsVault } from './provider.js';
 import { srtRuntime } from './srt.js';
 import type { DoctorOptions, Provider, ProviderHandle, ProviderOptions, ProviderStartOptions } from './provider.js';
 
@@ -45,6 +46,12 @@ async function command(program: string, args: string[]): Promise<{ status: numbe
 /** Linux provider: one `systemd-run` transient unit per sandbox instance. */
 export class SystemdProvider implements Provider {
   readonly kind = 'systemd-user-unit' as const;
+  /**
+   * Transient units pass their environment as `env -i NAME=value` argv, so a
+   * value would be visible through `systemctl show`/D-Bus. Vault material is
+   * refused here instead of being passed through.
+   */
+  readonly supportsCredentialEnv = false;
   private readonly prefix: string;
   private readonly stopTimeoutMs: number;
 
@@ -81,6 +88,9 @@ export class SystemdProvider implements Provider {
   }
 
   async start(options: ProviderStartOptions): Promise<ProviderHandle> {
+    assertProviderSupportsVault(this, options);
+    if (options.dedicatedVault)
+      throw new SandboxError('vault_provider_unsupported', 'systemd provider 不支持专用 Vault 运行。');
     await this.doctor();
     const srt = srtRuntime();
     const unit = this.unit(options.sandboxId, options.runId);

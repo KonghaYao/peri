@@ -5,34 +5,94 @@
 //! configuration is a startup failure; the process never degrades to a local
 //! SQLite store.
 //!
-//! OpenTelemetry is initialized first. The guard installs the process
+//! OpenTelemetry is initialized before serving. The guard installs the process
 //! subscriber (or keeps the pre-telemetry fmt subscriber when OTLP is unset) and
 //! stays alive until `start()` has drained the gateway and closed both stores,
 //! so the final flush happens after the store close.
 
+use std::ffi::OsStr;
+use std::fmt::Display;
 use std::process::ExitCode;
 
-use peri_swarm::bootstrap::{run_with_telemetry, BootstrapConfig};
-use peri_swarm::telemetry::{self, HttpTelemetry};
+use peri_swarm::bootstrap::{
+    run_with_telemetry, vault_drain_from_env, vault_rekey_from_env, BootstrapConfig,
+};
+use peri_swarm::domain::LogicalId;
+use peri_swarm::{store::VaultRekeyOutcome, telemetry};
+
+fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    match args.next().as_deref() {
+        Some(command) if command == OsStr::new("vault-rekey") => {
+            if args.next().is_some() {
+                return failed("vault-rekey 不接受参数");
+            }
+            return rekey();
+        }
+        Some(command) if command == OsStr::new("vault-drain") => {
+            let Some(id) = args.next().and_then(|id| id.into_string().ok()) else {
+                return failed("用法：peri-swarm vault-drain <logical-id>");
+            };
+            if args.next().is_some() {
+                return failed("用法：peri-swarm vault-drain <logical-id>");
+            }
+            return match LogicalId::parse(&id) {
+                Ok(id) => drain(id),
+                Err(error) => failed(error),
+            };
+        }
+        _ => {}
+    }
+
+    let config = match BootstrapConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => return failed(error),
+    };
+    if let Some(name) = config.vaults.key_env_name() {
+        // 在单线程入口移除目标变量；禁用时也不让残留的值被子进程继承。
+        std::env::remove_var(name);
+    }
+    serve(config)
+}
 
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn serve(config: BootstrapConfig) -> ExitCode {
     let telemetry = telemetry::init();
-    match start(telemetry.http_telemetry()).await {
+    match run_with_telemetry(config, telemetry.http_telemetry()).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            // stderr is not filtered by RUST_LOG: a failed start must stay
-            // visible even when logging is turned down.
-            eprintln!("peri-swarm: {error}");
-            tracing::error!(error = %error, "peri-swarm failed");
-            ExitCode::FAILURE
-        }
+        Err(error) => failed(error),
     }
 }
 
-async fn start(
-    telemetry: Option<HttpTelemetry>,
-) -> Result<(), peri_swarm::bootstrap::BootstrapError> {
-    let config = BootstrapConfig::from_env()?;
-    run_with_telemetry(config, telemetry).await
+#[tokio::main]
+async fn rekey() -> ExitCode {
+    match vault_rekey_from_env().await {
+        Ok(VaultRekeyOutcome::Applied) => {
+            eprintln!("peri-swarm: Vault 密文换钥已确认");
+            ExitCode::SUCCESS
+        }
+        Ok(VaultRekeyOutcome::NoCiphertext) => {
+            eprintln!("peri-swarm: 无 Vault 密文需要换钥；只需切换部署配置");
+            ExitCode::SUCCESS
+        }
+        Err(error) => failed(error),
+    }
+}
+
+#[tokio::main]
+async fn drain(id: LogicalId) -> ExitCode {
+    match vault_drain_from_env(&id).await {
+        Ok(()) => {
+            eprintln!("peri-swarm: Vault 会话排空已确认；保留原 root 和挂载代");
+            ExitCode::SUCCESS
+        }
+        Err(error) => failed(error),
+    }
+}
+
+fn failed(error: impl Display) -> ExitCode {
+    // stderr 不受 RUST_LOG 过滤，启动或维护失败始终可见。
+    eprintln!("peri-swarm: {error}");
+    tracing::error!(error = %error, "peri-swarm failed");
+    ExitCode::FAILURE
 }

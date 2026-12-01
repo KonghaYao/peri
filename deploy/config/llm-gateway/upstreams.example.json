@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "gatewayBaseUrl": "http://llm-gateway:8080/v1",
+  "activeAlias": "sonnet",
+  "providers": [
+    {
+      "id": "openai",
+      "protocol": "openai-chat",
+      "endpoint": "https://api.openai.com/v1",
+      "credentialEnv": "OPENAI_API_KEY"
+    }
+  ],
+  "models": [
+    {
+      "id": "primary",
+      "provider": "openai",
+      "upstreamModel": "REPLACE-WITH-UPSTREAM-MODEL"
+    },
+    {
+      "id": "secondary",
+      "provider": "openai",
+      "upstreamModel": "REPLACE-WITH-UPSTREAM-MODEL"
+    }
+  ],
+  "profiles": {
+    "fable": {
+      "targets": ["primary", "secondary"]
+    },
+    "opus": {
+      "targets": ["primary"]
+    },
+    "sonnet": {
+      "targets": ["primary"],
+      "contextWindow": 200000,
+      "maxTokens": 8192,
+      "effort": "medium"
+    },
+    "haiku": {
+      "targets": ["secondary"]
+    }
+  }
+}

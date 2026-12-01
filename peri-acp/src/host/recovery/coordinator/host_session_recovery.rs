@@ -39,7 +39,7 @@ pub(crate) struct HostSessionRecovery {
     pub(super) resources: Arc<dyn SessionResources>,
     pub(super) manager: SessionManager,
     pub(super) sessions: SharedSessions,
-    pub(super) cfg: Arc<AcpServerConfig>,
+    pub(in crate::host::recovery) cfg: Arc<AcpServerConfig>,
     pub(super) cont_tx: Arc<tokio::sync::mpsc::UnboundedSender<ContinuationRequest>>,
     /// 正在准备的根 → 该根的串行锁；并发进入在同一把锁上排队。
     ///

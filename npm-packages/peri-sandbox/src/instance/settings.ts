@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { DEFAULT_PROFILE_NAME, parseSettings, resolveProfile } from './options.js';
+import { DEFAULT_PROFILE_NAME, parseSettings, resolveProfile, type SettingsProfileMode } from './options.js';
 import { SandboxError, type SandboxProfile, type SandboxSettings } from './types.js';
 
 export function defaultSettingsPath(): string {
@@ -118,7 +118,11 @@ interface LoadedSandboxSettings {
   readonly settings: SandboxSettings;
 }
 
-function loadSettingsResult(file: string | undefined, digestDefaults: boolean): LoadedSandboxSettings {
+function loadSettingsResult(
+  file: string | undefined,
+  digestDefaults: boolean,
+  mode: SettingsProfileMode = 'ordinary',
+): LoadedSandboxSettings {
   const explicit = file !== undefined;
   const path = resolve(file ?? defaultSettingsPath());
   if (!existsSync(path)) {
@@ -134,7 +138,7 @@ function loadSettingsResult(file: string | undefined, digestDefaults: boolean): 
   } catch (error) {
     throw new SandboxError('invalid_options', `Cannot parse sandbox settings: ${path}`, { cause: error });
   }
-  const settings = validateSettings(parseSettings(raw), 'settings');
+  const settings = validateSettings(parseSettings(raw, mode), 'settings');
   validateManagedRoot(settings.sandboxesRoot, 'sandboxesRoot');
   return { path, source: 'file', settings };
 }
@@ -146,7 +150,15 @@ function loadSettingsResult(file: string | undefined, digestDefaults: boolean): 
  * falls back to in-memory defaults so `run` works before `init`.
  */
 export function loadSettings(file?: string): SandboxSettings {
-  return loadSettingsResult(file, true).settings;
+  return loadSandboxStartSettings(file, 'ordinary');
+}
+
+export function loadSandboxStartSettings(file: string | undefined, mode: SettingsProfileMode): SandboxSettings {
+  return loadSettingsResult(file, true, mode).settings;
+}
+
+export function resolveVaultDeploymentProfile(): SandboxProfile {
+  return resolveProfile(loadSettingsResult(undefined, false, 'vault').settings, {}).profile;
 }
 
 export interface ResolvedSandboxSettings {

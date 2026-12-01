@@ -26,10 +26,10 @@ use crate::actor::swarm::{
     RespondRequiredAction, Submit, Subscribe, SubscribeOutcome, SwarmActor, Update, ACTOR_NAME,
 };
 use crate::domain::{
-    new_root_session_id, ActorKey, AgentMetrics, Cursor, EnvironmentPage, EnvironmentsWindow,
-    EventCursor, InputOutcome, InputSubmission, ItemPage, ItemsWindow, LogicalId, MetricsWindow,
-    OfficialEnvironment, OfficialSubagent, OfficialTurn, SessionPage, SessionView, SessionsWindow,
-    StreamEvent, SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
+    ActorKey, AgentMetrics, Cursor, EnvironmentPage, EnvironmentsWindow, EventCursor, InputOutcome,
+    InputSubmission, ItemPage, ItemsWindow, LogicalId, MetricsWindow, OfficialEnvironment,
+    OfficialSubagent, OfficialTurn, SessionPage, SessionView, SessionsWindow, StreamEvent,
+    SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameParser;
 use crate::sandbox::BunSandboxClient;
@@ -272,8 +272,7 @@ impl SwarmService for RivetSwarmService {
         let root_session_id = existing
             .as_ref()
             .map(|row| row.root_session_id.clone())
-            .or(command.root_session_id.clone())
-            .unwrap_or_else(new_root_session_id);
+            .or(command.root_session_id.clone());
         let handle = self.handle(&logical_id)?;
         let action = Create {
             logical_id: logical_id.as_str().to_owned(),
@@ -286,7 +285,9 @@ impl SwarmService for RivetSwarmService {
             initial_input: command.initial_input,
             environment: command.environment,
             environment_id: command.environment_id,
-            root_session_id: Some(root_session_id),
+            vault_ids: command.vault_ids,
+            vault_allowed_domains: command.vault_allowed_domains,
+            root_session_id,
             defer_initial_turn: command.defer_initial_turn,
         };
         let envelope: ActionEnvelope<CreateSessionResult> = self.call(&handle, action).await?;
@@ -378,6 +379,7 @@ impl SwarmService for RivetSwarmService {
             mcp_tools: command.mcp_tools,
             metadata: command.metadata,
             prompt_cache_options: command.prompt_cache_options,
+            vault_ids: command.vault_ids,
         };
         let envelope: ActionEnvelope<SessionView> = self.call(&handle, action).await?;
         envelope.into_result()

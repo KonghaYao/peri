@@ -1,10 +1,12 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { accessSync, constants, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { SandboxError } from '../instance/types.js';
 import { verifyPeriRuntime } from '../instance/settings.js';
 import { makeDirectories } from '../instance/workspace.js';
 import { verifySeccompHelper } from './doctor.js';
+import { JOIN_VAULT_CGROUP, LinuxVaultScopes } from './linux-vault-scope.js';
+import { sendVaultFrame } from './provider.js';
 import { srtRuntime } from './srt.js';
 import type { DoctorOptions, Provider, ProviderHandle, ProviderOptions, ProviderStartOptions } from './provider.js';
 
@@ -127,7 +129,7 @@ export function linuxProcessGroupSpawnOptions(options: ProviderStartOptions) {
   const tmp = join(options.homePath, 'tmp');
   return {
     detached: true,
-    stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'],
+    stdio: ['pipe', 'pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe', 'pipe'],
     cwd: options.sandboxRoot,
     env: {
       PATH: linuxPath(),
@@ -137,6 +139,13 @@ export function linuxProcessGroupSpawnOptions(options: ProviderStartOptions) {
       CLAUDE_CODE_TMPDIR: join(tmp, 'claude'),
       GIT_TEMPLATE_DIR: join(options.homePath, '.git-template'),
       LANG: 'C.UTF-8',
+      ...(options.vaultCaDir === undefined
+        ? {}
+        : {
+            PERI_VAULT_CA_DIR: options.vaultCaDir,
+            PERI_VAULT_STRICT_ENV: '1',
+            ...(options.credentialFrame === undefined ? {} : { PERI_VAULT_ENV_FD: '3' }),
+          }),
     },
   };
 }
@@ -168,10 +177,21 @@ export function linuxProcessGroupArgs(options: ProviderStartOptions): string[] {
  */
 export class LinuxProcessGroupProvider implements Provider {
   readonly kind = 'linux-process-group' as const;
+  readonly supportsCredentialEnv = true;
   private readonly stopTimeoutMs: number;
 
   constructor(options: ProviderOptions = {}) {
     this.stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
+  }
+
+  private vaultScope?: LinuxVaultScopes;
+
+  vaultScopes(root: string): LinuxVaultScopes | undefined {
+    try {
+      return this.vaultScope ??= LinuxVaultScopes.forCurrentProcess(root);
+    } catch {
+      return undefined;
+    }
   }
 
   async doctor(options?: DoctorOptions): Promise<void> {
@@ -188,13 +208,49 @@ export class LinuxProcessGroupProvider implements Provider {
   async start(options: ProviderStartOptions): Promise<ProviderHandle> {
     if (process.platform !== 'linux')
       throw new SandboxError('unsupported_environment', 'Linux process-group provider requires linux');
+    const dedicated = options.dedicatedVault || options.credentialFrame !== undefined || options.vaultCaDir !== undefined;
+    const scopes = dedicated ? this.vaultScope : undefined;
+    if (dedicated && scopes === undefined)
+      throw new SandboxError('vault_provider_unsupported', 'Vault 需要已验证的 Linux cgroup2 范围。');
     await this.doctor();
     makeDirectories(options.sandboxesRoot, options.sandboxId);
     const tmp = join(options.homePath, 'tmp');
     mkdirSync(tmp, { recursive: true, mode: 0o700 });
     mkdirSync(join(tmp, 'claude'), { recursive: true, mode: 0o700 });
-    const child = spawn(process.execPath, linuxProcessGroupArgs(options), linuxProcessGroupSpawnOptions(options));
-    if (!child.pid) throw new SandboxError('start_failed', 'failed to spawn SRT');
+    const args = linuxProcessGroupArgs(options);
+    const scope = scopes?.create(options.sandboxId);
+    let child: ChildProcessWithoutNullStreams;
+    const argv = scope === undefined ? args : ['-c', JOIN_VAULT_CGROUP, 'peri-vault', scope, process.execPath, ...args];
+    const spawnFailed = async (error: unknown): Promise<never> => {
+      options.credentialFrame?.fill(0);
+      if (scope !== undefined) {
+        try { await scopes!.stop(scope, this.stopTimeoutMs); }
+        catch { throw new SandboxError('stop_incomplete', '专用 Vault 启动清理未确认。'); }
+      }
+      throw error;
+    };
+    try {
+      child = spawn(scope === undefined ? process.execPath : '/bin/sh', argv, linuxProcessGroupSpawnOptions(options)) as ChildProcessWithoutNullStreams;
+    } catch (error) {
+      return spawnFailed(error);
+    }
+    if (!child.pid) {
+      child.once('error', () => undefined);
+      return spawnFailed(new SandboxError('start_failed', 'failed to spawn SRT'));
+    }
+    if (options.credentialFrame !== undefined) {
+      try {
+        sendVaultFrame(child, options.credentialFrame);
+      } catch (error) {
+        if (scope !== undefined) return spawnFailed(error);
+        // The ordinary child exists but never received the frame.
+        child.kill('SIGKILL');
+        throw error;
+      }
+    }
+    if (scope !== undefined && scopes !== undefined) {
+      return { provider: this.kind, unit: null, process: child, stop: () => scopes.stop(scope, this.stopTimeoutMs) };
+    }
     const pid = child.pid;
     const started = this.started(pid);
     return {

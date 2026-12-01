@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "gatewayBaseUrl": "http://llm-gateway:8080/v1",
+  "activeAlias": "sonnet",
+  "providers": [
+    {
+      "id": "mock",
+      "protocol": "openai-chat",
+      "endpoint": "http://mock-upstream:9099/v1",
+      "credentialEnv": "MOCK_UPSTREAM_KEY"
+    }
+  ],
+  "models": [
+    {
+      "id": "mock-model",
+      "provider": "mock",
+      "upstreamModel": "mock-model"
+    }
+  ],
+  "profiles": {
+    "fable": {
+      "targets": ["mock-model"]
+    },
+    "opus": {
+      "targets": ["mock-model"]
+    },
+    "sonnet": {
+      "targets": ["mock-model"]
+    },
+    "haiku": {
+      "targets": ["mock-model"]
+    }
+  }
+}

@@ -3,28 +3,28 @@
     "active_alias": "sonnet",
     "providers": [
       {
-        "id": "openai",
+        "id": "llm-gateway",
         "type": "openai",
-        "apiKey": "REPLACE-WITH-PROVIDER-KEY",
-        "baseUrl": "https://api.openai.com/v1"
+        "apiKey": "REPLACE-WITH-GENERATED-CLIENT-KEY",
+        "baseUrl": "http://llm-gateway:8080/v1"
       }
     ],
     "profiles": {
       "fable": {
-        "provider": "openai",
-        "model": "REPLACE-WITH-MODEL-ID"
+        "provider": "llm-gateway",
+        "model": "fable"
       },
       "opus": {
-        "provider": "openai",
-        "model": "REPLACE-WITH-MODEL-ID"
+        "provider": "llm-gateway",
+        "model": "opus"
       },
       "sonnet": {
-        "provider": "openai",
-        "model": "REPLACE-WITH-MODEL-ID"
+        "provider": "llm-gateway",
+        "model": "sonnet"
       },
       "haiku": {
-        "provider": "openai",
-        "model": "REPLACE-WITH-MODEL-ID"
+        "provider": "llm-gateway",
+        "model": "haiku"
       }
     }
   }

@@ -1,0 +1,106 @@
+# 需 Docker Compose >= 2.24.4（!override）。仅与 docker-compose.yml 一起使用。
+services:
+  peri-swarm:
+    image: peri-swarm-vaults:local
+    build:
+      target: peri-swarm-vaults
+    environment:
+      - PERI_SWARM_VAULTS_ENABLED=${PERI_SWARM_VAULTS_ENABLED:?set PERI_SWARM_VAULTS_ENABLED for the Vaults overlay}
+      # 仅透传选择器和它指定的主密钥变量；不设密钥值或默认值。
+      - PERI_SWARM_VAULT_KEY_ENV
+      - ${PERI_SWARM_VAULT_KEY_ENV:-PERI_SWARM_VAULT_KEY}
+      - PERI_SWARM_BUN_VAULT_SOCKET=/run/peri-vault/v.sock
+      - PERI_SWARM_VAULT_TLS_CERT_FILE=/run/secrets/vault_gateway_cert
+      - PERI_SWARM_VAULT_TLS_KEY_FILE=/run/secrets/vault_gateway_key
+    ports: !reset []
+    volumes:
+      - type: volume
+        source: vault-socket
+        target: /run/peri-vault
+        read_only: true
+        volume:
+          nocopy: true
+    secrets:
+      - vault_gateway_cert
+      - vault_gateway_key
+      - vault_gateway_ca
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - --disable
+        - --fail
+        - --silent
+        - --noproxy
+        - '*'
+        - --cacert
+        - /run/secrets/vault_gateway_ca
+        # 覆盖 curl 的系统 CA 目录；此目录没有 OpenSSL 哈希索引。
+        - --capath
+        - /run/secrets
+        - --resolve
+        - peri-swarm:8080:127.0.0.1
+        - --output
+        - /dev/null
+        - https://peri-swarm:8080/healthz
+
+  peri-sandbox:
+    image: peri-sandbox-vaults:local
+    build:
+      target: peri-sandbox-vaults
+    environment:
+      PERI_SWARM_BUN_VAULT_SOCKET: /run/peri-vault/v.sock
+    volumes:
+      - type: volume
+        source: vault-socket
+        target: /run/peri-vault
+        volume:
+          nocopy: true
+    tmpfs:
+      - /run/peri-vault-ca:rw,nodev,nosuid,noexec,mode=0700,uid=10001,gid=10001
+
+  nginx:
+    # 不运行默认入口脚本，不加载镜像中的明文 default.conf。
+    entrypoint: ["nginx"]
+    command: ["-g", "daemon off;"]
+    volumes: !override
+      - type: bind
+        source: ./config/nginx/vaults.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    ports: !override
+      - "${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}:${PERI_SWARM_PORT:-8080}:443"
+    secrets:
+      - vault_ingress_cert
+      - vault_ingress_key
+      - vault_gateway_ca
+    tmpfs:
+      # 官方 nginx:alpine 的 nginx 用户为 101:101。
+      - /var/cache/nginx:rw,noexec,nosuid,nodev,size=32m,mode=0700,uid=101,gid=101
+    depends_on:
+      peri-swarm:
+        condition: service_healthy
+
+volumes:
+  vault-socket:
+    # 由 Docker 在卷首次挂载时设置根目录权限，不依赖镜像目录的 copy-up。
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1m,uid=10001,gid=10001,mode=0700,nodev,nosuid,noexec
+
+# 只读、逐文件挂载；不挂 CA 签名私钥，也不把 TLS 材料传给构建。
+secrets:
+  vault_gateway_ca:
+    file: ${PERI_SWARM_VAULT_TLS_DIR:?set PERI_SWARM_VAULT_TLS_DIR outside the build context}/gateway-ca.crt
+  vault_gateway_cert:
+    file: ${PERI_SWARM_VAULT_TLS_DIR:?set PERI_SWARM_VAULT_TLS_DIR outside the build context}/gateway.crt
+  vault_gateway_key:
+    file: ${PERI_SWARM_VAULT_TLS_DIR:?set PERI_SWARM_VAULT_TLS_DIR outside the build context}/gateway.key
+  vault_ingress_cert:
+    file: ${PERI_SWARM_VAULT_TLS_DIR:?set PERI_SWARM_VAULT_TLS_DIR outside the build context}/ingress.crt
+  vault_ingress_key:
+    file: ${PERI_SWARM_VAULT_TLS_DIR:?set PERI_SWARM_VAULT_TLS_DIR outside the build context}/ingress.key

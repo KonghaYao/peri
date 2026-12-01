@@ -553,6 +553,7 @@ async fn open_turn(runtime: &SessionRuntime, request_id: &str, turn_id: &str) {
     runtime.turn.send_replace(Some(TurnSlot {
         request_id: request_id.to_owned(),
         started_at: "2026-11-24T00:00:00Z".to_owned(),
+        steer_holds: Vec::new(),
     }));
 }
 
@@ -1047,6 +1048,7 @@ async fn a_steer_accepted_into_a_turn_that_is_replaced_while_waiting_is_rejected
         runtime.turn.send_replace(Some(TurnSlot {
             request_id: "req-2".to_owned(),
             started_at: "2026-11-24T00:00:00Z".to_owned(),
+            steer_holds: Vec::new(),
         }));
     }
     drop(steer_guard);
@@ -1548,6 +1550,7 @@ async fn an_open_turn_without_a_slot_asks_the_caller_to_retry_instead_of_cancel(
         mcp_tools: None,
         metadata: crate::service::UpdateField::Keep,
         prompt_cache_options: crate::service::UpdateField::Keep,
+        vault_ids: crate::vaults::session::VaultIds::Keep,
     };
     let error = fixture
         .service
