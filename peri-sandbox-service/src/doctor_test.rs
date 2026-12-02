@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::*;
 use crate::config::{BindAddress, BindPolicy, DEFAULT_IDLE_MS};
