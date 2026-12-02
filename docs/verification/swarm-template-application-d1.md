@@ -21,11 +21,11 @@
 
 基线：`5093db600` 与后续审查修复。Rust `fmt --all -- --check`、`clippy -p peri-swarm --all-targets --locked -- -D warnings` 通过；`test -p peri-swarm --lib --locked` 为 757 passed / 0 failed / 53 ignored，`test -p peri-swarm --test it --locked -- --test-threads=1` 为 285 passed / 0 failed / 11 ignored。Bun 构建后 Node 的 Swarm 套件为 93 passed / 0 failed / 1 skipped（需要真实 workspace provider）。
 
-新增或加强的本机证据包括：绑定失败回滚和 seed 关停、按分区选 S3 endpoint 与 loopback HTTP transport、退役对象缺失后只重读一次且不混用快照、完整 CHECK 形状、`null`/`[]` 各自清空非空 bundle，以及 MCP 结果拒绝错误信封。真实 PostgreSQL 上的外键缺失、删除策略漂移及弱化 CHECK 回归默认忽略，本轮未执行。
+新增或加强的本机证据包括：绑定失败回滚和 seed 关停、按分区选 S3 endpoint 与 loopback HTTP transport、退役对象缺失后只重读一次且不混用快照、完整 CHECK 形状、`null`/`[]` 各自清空非空 bundle，以及 MCP 结果拒绝错误信封。真实 PostgreSQL 上的外键缺失、删除策略漂移及弱化 CHECK 回归由协调方在隔离库复跑，结果见下节。
 
 ## 调度方验收
 
-协调方在原 D1 基线执行（非实现侧自检）：真实 PostgreSQL 16.16（隔离临时 role/database，未输出 DSN）上的 v5 schema 套件 18 passed / 0 failed（阶段 1 形状与迁移）；application 快照套件 1 passed / 0 failed（application 与 binding 同事务提交、模板删除后 manifest 保留）。此结果不覆盖 #666 合并后的审查修复；实现侧本机未连接真实 PostgreSQL。
+协调方执行（非实现侧自检），真实 PostgreSQL 16.16（隔离临时 role/database，未输出 DSN）。原 D1 基线：v5 schema 套件 18 passed / 0 failed（阶段 1 形状与迁移）、application 快照套件 1 passed / 0 failed（application 与 binding 同事务提交、模板删除后 manifest 保留）。`#666` 合并与审查修复后，以同一隔离方式在审查修复树上复跑：v5 schema 套件 20 passed / 0 failed（含外键缺失与弱化 CHECK 拒绝）、application 快照套件 1 passed / 0 failed。实现侧本机未连接真实 PostgreSQL。
 
 以下为 NOT_RUN：
 
