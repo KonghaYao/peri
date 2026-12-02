@@ -1,7 +1,23 @@
 import { Database } from "bun:sqlite";
+import { readdirSync } from "fs";
+import type { Dirent } from "fs";
 import { homedir } from "os";
 import { join } from "path";
-import type { NormalizedViewerMessage, ToolErrorRow, ToolStat, ViewerDataSource, ViewerStats, ViewerThread } from "./routes/api.js";
+import type { NormalizedViewerMessage, ReadHeatmapDirNode, ReadHeatmapResult, ToolErrorRow, ToolStat, ViewerDataSource, ViewerStats, ViewerThread } from "./routes/api.js";
+
+type SharedReadHeatmap = {
+  cwd: string;
+  root: ReadHeatmapDirNode;
+  totalReads: number;
+  files: number;
+  unreadFiles: number;
+  totalFiles: number;
+  dirs: number;
+  externalReads: number;
+  pathlessReads: number;
+  worktreeReads: number;
+  worktrees: number;
+};
 
 type SharedLoader = {
   new (path: string): {
@@ -12,12 +28,76 @@ type SharedLoader = {
     close(): void;
   };
 };
-type SharedModule = { DataLoader: SharedLoader; normalizeMessage(row: any, origin?: "own" | "inherited"): NormalizedViewerMessage };
+type SharedModule = {
+  DataLoader: SharedLoader;
+  normalizeMessage(row: any, origin?: "own" | "inherited"): NormalizedViewerMessage;
+  buildReadHeatmap(messages: Iterable<NormalizedViewerMessage>, options: { cwd: string; files?: Iterable<string> }): SharedReadHeatmap;
+};
 
 export const DEFAULT_DB_PATH = join(homedir(), ".peri/threads/threads.db");
+export const MAX_SCAN_FILES = 50_000;
+const EXCLUDED_SCAN_DIRS = new Set([
+  ".git",
+  ".worktrees",
+  "target",
+  "node_modules",
+  "dist",
+  "build",
+  "coverage",
+  ".next",
+  ".turbo",
+  ".cache",
+  "__pycache__",
+  ".venv",
+  "venv",
+]);
+
+export interface CwdFileScan {
+  files: string[];
+  truncated: boolean;
+}
+
+/** Recursively list regular files below cwd without following symlinks or leaving excluded directories. */
+export function scanCwdFiles(cwd: string, maxFiles = MAX_SCAN_FILES): CwdFileScan {
+  const files: string[] = [];
+  let truncated = false;
+  const visit = (absoluteDir: string, relativeDir: string): void => {
+    if (truncated) return;
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(absoluteDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+    for (const entry of entries) {
+      if (truncated) return;
+      if (entry.isSymbolicLink()) continue;
+      const childRelative = relativeDir === "" ? entry.name : `${relativeDir}/${entry.name}`;
+      if (entry.isDirectory()) {
+        if (!EXCLUDED_SCAN_DIRS.has(entry.name)) visit(join(absoluteDir, entry.name), childRelative);
+      } else if (entry.isFile()) {
+        if (entry.name === ".DS_Store") continue;
+        if (files.length >= maxFiles) {
+          truncated = true;
+          return;
+        }
+        files.push(childRelative);
+      }
+    }
+  };
+  visit(cwd, "");
+  files.sort();
+  return { files, truncated };
+}
 
 function expandPath(path: string): string {
   return path === "~" ? homedir() : path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
+}
+
+function normalizeCwdForQuery(cwd: string): string {
+  const stripped = cwd.replace(/\/+$/, "");
+  return stripped === "" ? "/" : stripped;
 }
 
 function has(columns: Record<string, string[]>, table: string, column: string): boolean {
@@ -30,22 +110,24 @@ function field(columns: Record<string, string[]>, table: string, alias: string, 
 
 export class ViewerDataAdapter implements ViewerDataSource {
   private readonly db: Database;
-  private readonly shared: { loader: InstanceType<SharedLoader>; normalize: SharedModule["normalizeMessage"] };
+  private readonly shared: { loader: InstanceType<SharedLoader>; normalize: SharedModule["normalizeMessage"]; buildReadHeatmap: SharedModule["buildReadHeatmap"] };
   private readonly columns: Record<string, string[]>;
+  private readonly maxScanFiles: number;
 
-  private constructor(db: Database, shared: ViewerDataAdapter["shared"], columns: Record<string, string[]>) {
+  private constructor(db: Database, shared: ViewerDataAdapter["shared"], columns: Record<string, string[]>, maxScanFiles: number) {
     this.db = db;
     this.shared = shared;
     this.columns = columns;
+    this.maxScanFiles = maxScanFiles;
   }
 
-  static async open(dbPath = DEFAULT_DB_PATH): Promise<ViewerDataAdapter> {
+  static async open(dbPath = DEFAULT_DB_PATH, options: { maxScanFiles?: number } = {}): Promise<ViewerDataAdapter> {
     const path = expandPath(dbPath);
     const modulePath = process.env.PERI_ANALYZER_DATA_MODULE ?? join(import.meta.dir, "../../agent-defect-analyzer/src/data/loader.ts");
     const sharedModule = await import(modulePath) as unknown as SharedModule;
     const loader = new sharedModule.DataLoader(path);
     const db = new Database(path, { readonly: true });
-    return new ViewerDataAdapter(db, { loader, normalize: sharedModule.normalizeMessage }, loader.capabilities.columns);
+    return new ViewerDataAdapter(db, { loader, normalize: sharedModule.normalizeMessage, buildReadHeatmap: sharedModule.buildReadHeatmap }, loader.capabilities.columns, options.maxScanFiles ?? MAX_SCAN_FILES);
   }
 
   close(): void {
@@ -79,6 +161,20 @@ export class ViewerDataAdapter implements ViewerDataSource {
 
   private messageRowsPage(threadId: string, offset: number, limit: number): Array<any> {
     return this.query<any>(`SELECT ${this.messageColumns()} FROM messages m WHERE m.thread_id=? ORDER BY m.rowid LIMIT ? OFFSET ?`, threadId, limit, offset);
+  }
+
+  private *readMessageRows(cwd: string, since: string): Generator<any> {
+    const variants = cwd === "/" ? [cwd] : [cwd, `${cwd}/`];
+    const placeholders = variants.map(() => "?").join(",");
+    // CROSS JOIN keeps SQLite from starting at messages, which would scan the
+    // whole 2.4GB table; threads-first lets it use the thread_id index.
+    const sql = `SELECT ${this.messageColumns()} FROM threads t CROSS JOIN messages m ON m.thread_id=t.id WHERE t.cwd IN (${placeholders}) AND t.created_at>=? AND m.role='assistant'`;
+    const params = [...variants, since];
+    for (const row of this.db.query(sql).iterate(...params as any[])) yield row;
+  }
+
+  private *normalizeRows(rows: Iterable<any>): Generator<NormalizedViewerMessage> {
+    for (const row of rows) yield this.shared.normalize(row, "own");
   }
 
   private mainWhere(): string {
@@ -219,6 +315,25 @@ export class ViewerDataAdapter implements ViewerDataSource {
       if (rows.length < chunkSize) break;
     }
     return errors;
+  }
+
+  getReadHeatmap(cwd: string, days: number, includeUnread: boolean): ReadHeatmapResult {
+    const startedAt = Date.now();
+    const normalizedCwd = normalizeCwdForQuery(cwd);
+    const since = new Date(startedAt - days * 86_400_000).toISOString();
+    const scan = includeUnread ? scanCwdFiles(normalizedCwd, this.maxScanFiles) : null;
+    const summary = this.shared.buildReadHeatmap(
+      this.normalizeRows(this.readMessageRows(normalizedCwd, since)),
+      scan ? { cwd: normalizedCwd, files: scan.files } : { cwd: normalizedCwd },
+    );
+    return {
+      ...summary,
+      days,
+      since,
+      scanTruncated: scan ? scan.truncated : false,
+      elapsedMs: Date.now() - startedAt,
+      generatedAt: new Date().toISOString(),
+    };
   }
 
   searchMessages(query: string, threadId: string | undefined, page: number, perPage: number): { rows: any[]; total: number } {

@@ -266,7 +266,6 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                     hooks::add_hooks(ctx, &mut chain, selected.contains(&ChainSlot::Permission));
                 }
                 // ── 第五组：Permission + AskUser(HITL) + SubAgent（条件中间件） ──
-                // 2026-08-15 职责拆分（spec/issues/2026-08-15-permission-hitl-split.md）：
                 // PermissionMiddleware = 审批钩子（10_hitl 段落）；新
                 // HumanInTheLoopMiddleware = 提问通道（AskUserQuestion 工具 +
                 // 12_ask_user 段落），各自独立关闭——关闭提问 → AskUserQuestion

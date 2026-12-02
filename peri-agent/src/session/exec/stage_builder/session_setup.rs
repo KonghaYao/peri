@@ -54,8 +54,7 @@ pub(super) fn build_session(
     //
     // Session 级路径（TUI/stdio 交互，存在 SessionManager）：cron bridge 由
     // SessionManager::cron_bridge_for 在 AcpSession 上懒启动，跨 turn 存活——
-    // turn 结束（含 retry Error）不再杀死 bridge
-    // （spec/issues/2026-08-04-cron-trigger-lost-after-turn-error.md）。
+    // turn 结束（含 retry Error）不会关闭 bridge。
     // 此处不再挂载 turn 级 CronOwner，也不调用 set_async_owners
     // （AsyncOwners 容器无生产消费者；executor 的 idle_inbox 走 session 级 inbox）。
     //

@@ -208,7 +208,7 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-APPS-002 | 源码存在 | [契约](../design/25-mcp-app-relay.md) | [源码](../../peri-acp/src/host/mcp_apps.rs)；[相关测试](../../peri-acp/src/host/mcp_apps_test.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-APPS-003 | 源码存在 | [契约](../design/25-mcp-app-relay.md) | [源码](../../peri-acp/src/host/mcp_apps.rs)；[相关测试](../../peri-acp/src/host/mcp_apps_idle_test.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-EXT-011 | 源码存在 | [契约](../design/04-middleware-system.md) | [源码](../../peri-middlewares/src/hooks)；[相关测试](../../peri-middlewares/src/assembly_once_scope_test.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
-| F-EXT-012 | 源码存在 | [契约](../design/07-system-prompt.md) | [源码](../../peri-middlewares/src/at_mention)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
+| F-EXT-012 | 源码存在 | [契约](../design/07-system-prompt.md) | 基于 `86c6e2e` 的修复通过 ACP 新会话验证。Chat Completions 与 Responses 两个本地严格校验端点分别接收整文件引用、同会话追问和带行范围的多文件引用，均返回 200，文件内容与调用 ID 逐项配对。[中间件回归](../../peri-middlewares/src/at_mention/mod_test/test_cases.rs) | 新文件引用已复验 |
 | F-EXT-013 | 源码存在 | [契约](../design/08-system-reminder.md) | [源码](../../peri-middlewares/src/goal)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-EXT-014 | 源码存在 | [契约](../design/20-tool-system.md) | [源码](../../peri-middlewares/src/middleware/todo.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-EXT-015 | 源码存在 | [契约](../design/06-model-adapters.md) | [源码](../../peri-middlewares/src/middleware/image)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
@@ -552,3 +552,20 @@ dashboard 分别为 240/290/333 passed、各 1 ignored，fmt/clippy 通过。以
 完整 WASM ACP 的会话与生命周期 smoke 均通过，覆盖两个连接独立取消、正常关闭及重启后的回复回放。
 打包 SDK 的 WASM 集成测试通过 2 项、24 个断言。
 空投递队列的 WASM 修正也经过原生 `peri-agent --lib` 验证，1,603 项通过、5 项忽略。
+
+
+## 历史记录的验收边界
+
+旧任务曾混合记录原始现象、已实施修复和未复验的组合场景。下表保留会影响当前验收结论的区别。复现时使用当前能力与版本；有新证据时更新对应功能行或现有工单。旧现场描述不能单独证明当前仍有缺陷。[原始记录目录](https://github.com/KonghaYao/peri/tree/d4ea19c72b401786440c54879c0002c9c05aa7a6/spec/issues)
+
+| 场景 | 可直接沿用的证据，及仍需独立验证的部分 |
+| --- | --- |
+| 中断与重新进入 | 历史 SQL 样例缺少可重跑日志。真实进程退出、SQLite 提交边界、远端 MQ 短时查询失败、显式 Stop 与 child 迟到结果需分别核对接纳、归属和去重。[恢复设计](../design/17-session-durability.md) |
+| 真正的异步与取消 | 核对真实 MCP producer、背压与无响应连接下取消的耗时及 wire 通知；并发关闭根与 child 后，区分工具停止、结果入库和父会话收到结果。Monitor 离线通知、强制 abort 后的 unknown 状态、事件缺口重同步仍依赖相应场景。[异步任务](../design/16-session-async-tasks.md) · [Monitor](../design/26-monitor-mcp.md) |
+| 长会话资源与回读 | 限制容器资源后反复恢复、并发委派、取消和滚动，核对 RSS/heap、对象和任务能否释放；已确认正文仍可回读。成功/失败绑定读取、继承段 rewind、未确保持久化工具卡与不同 child 的历史区间须分别核对。[已有恢复记录](history-restore-scroll.md) · [#447](https://github.com/KonghaYao/peri/issues/447) |
+| 模型与上下文 | 核对超长输入准入、真实模型首次委派及 Compact 后能否回查原工具输出。默认日志应能把 provider/工具/child/workflow 的失败关联到特定执行；缺失证据仍显示未知。[模型协议](../design/06-model-adapters.md) · [Compact](../design/18-context-compaction.md) |
+| 终端交互与图片 | 已有用户路径矩阵。真实终端中 Enter/Stop/立即重提、同名子任务、审批抢占、窄屏鼠标和加载状态应按会话核对；图像仍需实测像素、残影、键鼠，以及冷恢复后的真实视觉模型输入。[TUI 场景](tui-integration-cases/README.md) · [#591](https://github.com/KonghaYao/peri/issues/591) |
+| MCP 单出口与 Apps | 单出口实现及批准条件有记录。真实 Sandbox 断连、重连、冻结会话回滚及首轮模型视图须独立实测。Apps 并发旧别名、单记录及跨 namespace 的字节保留和过期结果另查。[单出口](../design/23-mcp-builtin-routing.md) · [Apps](../design/25-mcp-app-relay.md) |
+| Workflow 与可观测性 | 已有脚本和离线 artifact 证据；真实审批拒绝/超时、第三方 Deferred MCP、运行取消与总预算仍按工单验收。Langfuse spool 需要保留慢网、大消息、Windows 锁与退出后 Pending 的证据边界。[脚本测试](workflow-codemode-tool-2026-11-22.md) · [#495](https://github.com/KonghaYao/peri/issues/495) · [#568](https://github.com/KonghaYao/peri/issues/568) |
+| 托管部署、Vault 与模型网关 | 已保存 Agent 的双库重开已有记录。automation 双库投递与多副本故障、Vault 的 Linux/TLS/真实 provider 链路、审批和跨进程恢复需独立验收。模型网关在线注册面是批准目标，已有 Compose 数据面不能证明它完成。[会话快照](peri-swarm-agent-sessions-v4.md) · [Vault](../design/63-swarm-environments.md) · [网关](../design/66-swarm-llm-gateway.md) |
+| Swarm 环境文件 | 文件读写隔离修复与分页成本分开。列表仍可能逐页扫描整棵树，增量索引和服务端游标尚待裁决。可用真实大目录记录每页遍历与排序成本。[专项核验](swarm-issue-651-2026-12-01.md) · [#651](https://github.com/KonghaYao/peri/issues/651) |

@@ -13,7 +13,7 @@ use peri_acp_types::store::PersistedPayload;
 /// 压缩前 v4 内部用过 11..19 共 9 代，它们都没有进入正式发布（正式发布：agent-v3.19.x = 10、
 /// agent-v3.18.0 = 6）。合并进 main 时收敛为**紧接正式基线 10 的一代 11**：外部库只有
 /// 「≤10 的正式形状」与「10|11 的正式存储契约」两种输入，中间代形状不再被接受，
-/// 也不再有中间代对象与迁移代码（见 `spec/issues/2026-10-10-schema-generation-compression.md`）。
+/// 也不再有中间代对象与迁移代码。
 ///
 /// 12 是 inherited 派生索引这一代：只新增两张**派生**表（可从 inherited 信封重建），
 /// 11 的 canonical 形状与数据原样保留。

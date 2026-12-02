@@ -58,9 +58,19 @@ document.addEventListener("DOMContentLoaded", function() {
       }
     });
   });
+  // Allow deep links such as /?page=file-heat; fall back to the active tab.
+  var requestedPage = new URLSearchParams(window.location.search).get("page");
+  var requestedTab = null;
+  if (requestedPage) tabs.forEach(function(tab) {
+    if (tab.getAttribute("data-page") === requestedPage) requestedTab = tab;
+  });
+  if (requestedTab) {
+    tabs.forEach(function(tab) { tab.classList.remove("active"); });
+    requestedTab.classList.add("active");
+  }
   // Activate the initially visible page as well as responding to tab clicks.
   // Without this, the dashboard's data loader only runs after a manual click.
-  var activeTab = document.querySelector(".nav-tab.active") || tabs[0];
+  var activeTab = requestedTab || document.querySelector(".nav-tab.active") || tabs[0];
   var initialPage = activeTab && activeTab.getAttribute("data-page");
   if (initialPage && window.onPageActivate) window.onPageActivate(initialPage);
 });

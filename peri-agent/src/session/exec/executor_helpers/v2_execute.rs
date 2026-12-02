@@ -841,7 +841,6 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
         finalization_failed,
     );
     // 对非 Interrupted/MaxIterations/cancel 的致命错误，通知 TUI 显示红色错误提示
-    // issue: spec/issues/2026-07-22-llm-api-error-silently-swallowed-in-tui.md
     // （与 failure 共享同一 fatal 判定：fatal ↔ 发射；message 同一来源）
     if let Some(f) = &terminal.failure {
         // 发射点统一经 EventPublisher

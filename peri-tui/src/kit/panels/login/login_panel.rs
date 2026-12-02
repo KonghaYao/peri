@@ -213,7 +213,7 @@ pub fn LoginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         LoginPanelMode::Browse => {
             // 三段式：计数行 Length(1) + 列表体 ScrollView Fill(1) + 提示行 Length(1)。
             // 底部路径仍由 `panel_shell!` 的 border bottom_title 固定在面板底边。
-            // S16：spec/global/domains/tui/tui-panels.md §6.2 样式——Enter::select · Esc::close
+            // 提示行使用 Enter::select · Esc::close。
             let colors = browse_render::BrowseRenderColors {
                 marker: theme_def.read().component.panel.title,
                 text: text_color,

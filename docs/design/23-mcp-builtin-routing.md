@@ -1,6 +1,6 @@
 # Builtin MCP 单出口与 Dynamic MCP
 
-状态：默认单出口、兼容装配与 Dynamic MCP 为现行设计。跨进程 workspace 代理的完整关闭和恢复契约为已批准目标，其验收范围见 [单出口验收矩阵](../../spec/issues/2026-11-15-v5-single-exit-acceptance.md)。
+状态：默认单出口、兼容装配与 Dynamic MCP 为现行设计。跨进程 workspace 代理的完整关闭和恢复契约为已批准目标，其验收范围见 [原单出口验收矩阵](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/spec/issues/2026-11-15-v5-single-exit-acceptance.md)。
 
 ## 1.2 取代的 v4 条款
 

@@ -40,6 +40,6 @@ Vault 默认关闭。启用后公开资源仅支持 environment-variable credent
 
 会话创建的 `vault_ids` 冻结本次有效集合；更新省略保留，null 或空数组清除，数组替换。带 Vault 的会话要求专用 hosted 环境并先完成 readiness；网络限制只在创建时接受。凭据和挂载快照使用 AES-256-GCM，各自绑定不同 AAD。删除 Vault 会清除活凭据；已挂载会话的快照仍由该会话持有，删除会话才清理。主密钥轮换需离线排空并在独占维护锁内统一处理活凭据和快照。[装配](../../peri-swarm/src/http/session_vaults.rs) · [换钥实现](../../peri-swarm/src/store/postgres/vault_rekey.rs)
 
-材料只在同宿主私有 Unix socket 与已验证的 SRT provider 间交接。普通 MCP/HTTP 桥拒绝 Vault 专用 namespace。关开关、actor 休眠或桥重启都不构成旧进程停止证明；恢复需核对持久 reservation、workspace 和 provider 确认旧范围全部退出。Linux 委派的 cgroup v2 是当前 Vault 执行边界，macOS 和跨主机接管没有该保证。Vault 本地契约、真实库、TLS、真实模型与部署验证分别登记于 [Vault 验收](../../spec/issues/2026-11-29-swarm-vaults.md)。
+材料只在同宿主私有 Unix socket 与已验证的 SRT provider 间交接。普通 MCP/HTTP 桥拒绝 Vault 专用 namespace。关开关、actor 休眠或桥重启都不构成旧进程停止证明；恢复需核对持久 reservation、workspace 和 provider 确认旧范围全部退出。Linux 委派的 cgroup v2 是当前 Vault 执行边界，macOS 和跨主机接管没有该保证。Vault 本地契约、真实库、TLS、真实模型与部署验证分别登记于 [Vault 验收边界](../verification/feature-acceptance.md#历史记录的验收边界)。
 
 [返回 60 Swarm 托管宿主](60-swarm-host.md) · [设计目录](README.md)

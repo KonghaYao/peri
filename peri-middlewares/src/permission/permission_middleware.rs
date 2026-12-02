@@ -104,8 +104,6 @@ pub(crate) fn is_external_mcp(origin: Option<&hook_state::BoundToolOrigin>) -> b
 
 /// 会话级外部 MCP 审批范围是否命中本次调用（`Bypass` 下的唯一升级条件）。
 ///
-/// 规则（`spec/issues/2026-11-21-peri-swarm-requires-action-design.md`）：
-///
 /// - 范围为空 ⇒ `false`：`Bypass` 语义完全不变；
 /// - 外部 MCP 且绑定来源可确定 ⇒ 命中声明的 server 才升级，同批其他 server
 ///   （含同名工具）不扩大审批；

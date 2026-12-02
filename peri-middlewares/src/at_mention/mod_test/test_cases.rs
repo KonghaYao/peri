@@ -142,9 +142,15 @@ pub(super) async fn mention_uses_workspace_content_even_with_different_host_file
     let transcript = ctx.session.transcript.read();
     let messages = transcript.visible_messages();
     assert_eq!(messages.len(), 3);
-    assert!(messages[1].has_tool_calls());
+    let [call] = messages[1].tool_calls() else {
+        panic!("expected one file mention");
+    };
     let tool_use = serde_json::to_value(messages[1]).unwrap();
-    assert_eq!(tool_use["content"][0]["name"], "workspace/readMention");
+    assert_eq!(call.name, "workspace_readMention");
+    assert_eq!(tool_use["content"][0]["name"], call.name);
+    assert!(
+        matches!(messages[2], BaseMessage::Tool { tool_call_id, .. } if tool_call_id == &call.id)
+    );
     let output = messages[2].content();
     assert!(output.contains("remote content"));
     assert!(!output.contains("host secret"));
@@ -183,7 +189,7 @@ pub(super) async fn adapter_without_batch_identity_never_scans_history() {
 }
 
 #[tokio::test]
-pub(super) async fn range_mention_records_actual_workspace_request_and_line_prefix() {
+pub(super) async fn range_mention_records_tool_name_line_range_and_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let mw = AtMentionMiddleware::new(reader(&[("sample.txt", "second\nthird")]));
     let (ctx, _fixture) = context_with(dir.path(), mw).await;
@@ -203,7 +209,7 @@ pub(super) async fn range_mention_records_actual_workspace_request_and_line_pref
         "→ sample.txt (L2-L3)\nsecond\nthird"
     );
     let tool_use = serde_json::to_value(transcript.visible_messages()[1]).unwrap();
-    assert_eq!(tool_use["content"][0]["name"], "workspace/readMention");
+    assert_eq!(tool_use["content"][0]["name"], "workspace_readMention");
     assert_eq!(tool_use["content"][0]["input"]["lineStart"], 2);
     assert_eq!(tool_use["content"][0]["input"]["lineEnd"], 3);
 }

@@ -5,6 +5,7 @@ import { homedir } from "os";
 import { join } from "path";
 import type { MessageRow, NormalizedMessage, SchemaCapabilities, ThreadRow, ThreadSummary, ToolCall, ToolExecutionEvidence, ToolExecutionStatus, ToolResult } from "./types.js";
 export * from "./types.js";
+export * from "./read-heatmap.js";
 
 export const DEFAULT_DB_PATH = join(homedir(), ".peri/threads/threads.db");
 export const NORMALIZER_VERSION = "peri-normalizer-v3";
