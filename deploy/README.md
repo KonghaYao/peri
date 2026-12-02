@@ -481,9 +481,9 @@ docker compose exec --index=1 peri-swarm sh -c \
 
 容器内命令里的 `127.0.0.1:8080` 是容器自己的监听，不能改。
 
-`\dt` 应看到 13 张 `swarm_*` 表（含 `swarm_meta`）。`\di` 会同时列出 9 个显式
+`\dt` 应看到 v5 的 14 张 `swarm_*` 表（含 `swarm_meta` 和 `swarm_environment_applications`）。`\di` 会同时列出 10 个显式
 `CREATE INDEX` 的 `swarm_*` 索引和各表主键/`UNIQUE` 约束自动生成的索引（如
-`swarm_sessions_pkey`、`swarm_sessions_root_session_id_key`）；9 个只数显式索引，
+`swarm_sessions_pkey`、`swarm_sessions_root_session_id_key`）；10 个只数显式索引，
 不把约束自动索引算进去。节点列表应看到 **2 个** `connected: true` 的 node。两个副本
 应读到同一个 machine-id：
 
@@ -491,6 +491,14 @@ docker compose exec --index=1 peri-swarm sh -c \
 docker compose exec --index=1 peri-swarm cat /var/lib/peri-swarm/machine-id
 docker compose exec --index=2 peri-swarm cat /var/lib/peri-swarm/machine-id
 ```
+
+### Swarm 环境模板对象存储（v5）
+
+Compose 将 `PERI_SWARM_TEMPLATE_BACKEND`（默认 `local`）和 `PERI_SWARM_TEMPLATE_OBJECT_ROOT`（默认 `/var/lib/peri-swarm/template-objects`）传给 gateway。沿用 `peri-swarm-data:/var/lib/peri-swarm`，同宿主两个 gateway 共用，`peri-sandbox` 不挂载。如果副本跨宿主且卷不共享，改用 S3。
+
+S3 始终使用私有桶：`PERI_SWARM_TEMPLATE_S3_BUCKET` / `PERI_SWARM_TEMPLATE_S3_REGION` 必填；Compose 还传递 `ENDPOINT`、`PREFIX`、`VIRTUAL_HOSTED_STYLE` 和 `ALLOW_HTTP` 对应的同前缀变量。默认 HTTPS、path-style。凭据使用部署秘密机制注入标准 AWS 链，不写 Compose，不输出配置值。[变量、默认值与限制](../docs/standards/environment-variables.md#swarm-模板对象存储)。
+
+和状态库一起备份 local 根或 S3 对象；切换后端/prefix 要停写并迁移引用，不能只换配置。Bun 的持久卷须保留 workspace 和私有 seed 回执：已发布环境恢复不读取模板/对象。升级前停旧 writer 并取一致备份，先升级 Bun，再启动 v5 gateway；不混版。
 
 ### Sandbox 服务
 
@@ -860,7 +868,7 @@ docker compose exec -T --index=1 peri-swarm sh -c \
 - 状态库首次启动必须是空的；网关会自己建表并写 `swarm_meta`。
 - `docker compose down -v` 会同时清空两个数据库、Rivet 的
   `rivet-log`/`rivet-objects`、`peri-swarm-data`、`peri-sandbox-data` 和
-  `openobserve-data`。`peri-sandbox-data` 里是所有沙箱 workspace，删除不可恢复。
+  `openobserve-data`。`peri-swarm-data` 包含默认本地模板对象根，`peri-sandbox-data` 包含沙箱 workspace 和私有 seed 回执；删除不可恢复。
   `rivet-log` 里有尚未落到对象存储的写入，**有数据时不要单独删它**。
   跑过 `--profile tools` 的 `mock-upstream` 时，要再执行
   `docker compose --profile tools down -v --remove-orphans`，否则

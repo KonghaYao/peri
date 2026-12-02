@@ -45,7 +45,7 @@ Rust 二进制必须经补丁脚本构建；直接 `cargo run -p peri-swarm` 会
 | `PERI_SWARM_BIND` | 否 | `src/bootstrap.rs` → `src/config.rs::parse_bind` | 默认 `127.0.0.1:8080`；非 loopback 需同时开 `PERI_SWARM_BIND_ALLOW_NON_LOOPBACK` |
 | `PERI_SWARM_BIND_ALLOW_NON_LOOPBACK` | 否 | `src/config.rs::parse_bind_allow_non_loopback` → `parse_bind`（`BootstrapConfig` 与 `SwarmConfig` 共用）；启动日志 | 默认关；`1/true/yes/on` / `0/false/no/off`，其他值启动失败；开启后 WARN：Bearer 是唯一鉴权、TLS 由入口终止 |
 | `PERI_SWARM_SESSION_STORE` | 是 | `src/bootstrap.rs` → `src/actor/runtime.rs::SessionStoreDeployment` | PostgreSQL DSN，可包含用户名、密码和 TLS 参数 |
-| `PERI_SWARM_STATE_STORE` | 是 | `src/bootstrap.rs` → `src/store/postgres/mod.rs::SwarmStateStore` | Swarm 状态库 PostgreSQL DSN；必须与会话库指向**不同数据库**（同实例允许）；库须为空或具有可识别的 `swarm_meta` 状态库 v1/v2/v3，否则启动失败 |
+| `PERI_SWARM_STATE_STORE` | 是 | `src/bootstrap.rs` → `src/store/postgres/mod.rs::SwarmStateStore` | Swarm 状态库 PostgreSQL DSN；必须与会话库指向**不同数据库**（同实例允许）；库须为空或具有可识别的 `swarm_meta` 状态库 v1–v5，否则启动失败 |
 | `PERI_SWARM_STORE_ENGINE` | 否 | `src/bootstrap.rs` → `src/actor/runtime.rs::SessionStoreDeployment` | 默认 `postgres`；只影响会话库 |
 | `PERI_SWARM_RIVET_ENDPOINT` | 否 | `src/bootstrap.rs::rivet_config` → `rivetkit::ServeConfig.endpoint` | 默认 `http://127.0.0.1:6420`；只接受明文 `http`、显式端口（写出的默认端口如 `:80` 也算），无 userinfo/query/fragment，path 为空或 `/`；字面 IP 只接受环回/RFC1918/ULA/link-local，域名不解析；`https` 拒绝 |
 | `PERI_SWARM_RIVET_TOKEN_ENV` | 视 endpoint | `src/bootstrap.rs::rivet_config` 校验变量名；`RivetConfig::resolve_token`（`run()` 一次取值）→ `ServeConfig.token` | **变量名**，不是 token 值；非 loopback endpoint 必填 |
@@ -126,16 +126,24 @@ export PERI_SWARM_STATE_STORE='postgresql://peri:peri@127.0.0.1:55432/peri_swarm
 
 状态库的要求：
 
-- **空库**：首次启动建 13 张表与 8 个索引，并写入
-  `swarm_meta(version=3, engine='postgres', contract='peri.swarm.postgres/v1')`。
-- **已有 v1/v2**：保持原表语义，只补 Vault/v3 表与索引；形状检查、DDL 和版本更新在同一事务内，功能关闭时也升级。切换前须按下文停写、备份，不可滚升。
+- **空库**：首次启动建 14 张表与 10 个显式索引，并写入
+  `swarm_meta(version=5, engine='postgres', contract='peri.swarm.postgres/v1')`。
+- **已有 v1–v4**：先验证源版本，再补齐缺失形状并单步登记 v5；同一事务内完成，功能关闭时也升级。切换前须按下文停写、备份，不可滚升。
 - **非空但没有 `swarm_meta`**：拒绝初始化。误把会话库填进
   `PERI_SWARM_STATE_STORE` 会得到「这是 Peri 会话库」的专门错误。
 - **形状不符**：缺权威表、必需列或关键约束、索引定义不符、版本未知或引擎/契约不符均拒绝启动，不能用空表接管原库。
 - DSN 的 `search_path` 必须解析到已存在的 schema（默认 `public`）；表建在 `current_schema()`。
 
-账号权限：会话库需要可建表/读写；状态库初始化或 v1/v2 升级需可建表/索引并更新 `swarm_meta`，
+账号权限：会话库需要可建表/读写；状态库初始化或升级需可建表/索引并更新 `swarm_meta`，
 运行时需要表的读写权限。两个库的 DSN 都不要写进日志或工单。
+
+### 1.1 模板对象存储
+
+独立环境创建支持引用已登记的 inline 文件模板；成功 `201 pending` 表示文件已预置且绑定已提交，SRT 未启动。文件正文不在 PostgreSQL；状态库只存 manifest、对象键与摘要，应用行只保存初始文件清单、seed 摘要及模板来源。已发布环境恢复只依赖工作区卷和同一回执，即使模板已删除也不需要读对象。直接会话与 automation 尚不能选择模板，可继续用已有 `environment_id`。
+
+默认 `PERI_SWARM_TEMPLATE_BACKEND=local`。`PERI_SWARM_TEMPLATE_OBJECT_ROOT` 必须是 workspace 外的可写规范绝对目录；默认是 workspace 的同级 `template-objects`。Compose 两个 gateway 副本共用 `peri-swarm-data`，沙箱不挂载它；跨宿主机且卷不共享时必须用 S3。无效配置或 local 根不可用会阻止启动。[部署变量](../docs/standards/environment-variables.md#swarm-模板对象存储) 说明 S3 私有桶、TLS 和标准凭据链；不要输出凭据、正文或完整对象键。
+
+对象使用 `<prefix>/<template_id>/<bundle_sha256>.bundle`。切换后端或 prefix 前先停写并迁移对象及对应引用。模板删除或替换后旧对象仅尽力清理；没有自动 GC。人工清理前先备份、确认没有在途 create/update，再对照状态库的所有 `blob_key`，只处理未引用对象。构建沿用 `./scripts/cargo-rmcp-patched.sh build --locked -p peri-swarm` 与仓库 `Cargo.lock`。
 
 ### 2. Rivet
 
@@ -204,18 +212,18 @@ export PERI_SWARM_BUN_TOKEN='<与 Bun 相同的 token>'
 
 ## 升级与回退（状态库）
 
-### PostgreSQL v1/v2 → v3
+### PostgreSQL 状态库升级到 v5
 
-停写、排空并停下所有旧版 gateway/actor 与专用 runs，先演练会话库、状态库及工作区的一致备份；如已有 Vault 密文，主密钥另行受控保管。新版首次打开独立状态库时，在同一 advisory lock 事务内补 Vault/v3 表并把 `swarm_meta.version` 单步升到 3；功能关闭也会迁移。确认 `swarm_meta.version=3` 后再启动其他同版进程，不允许混用旧版二进制。
+停掉所有旧版写入，排空 gateway/actor 与专用 runs。协调备份会话库、状态库、模板对象和 Bun 工作区（含私有收据）；Vault 主密钥另行受控保管。先升级 Bun 桥，再启新版 gateway。首次打开独立状态库时在同一 advisory lock 事务里核验源版本、补齐形状，单步登记 `swarm_meta.version=5`。确认版本后启动其余同版进程；不混跑旧 writer 或旧桥。
 
-迁移未提交，完整旧库可由旧版继续使用。v3 已提交则优先同版修复；回旧版只能在获批后恢复配对的备份和旧二进制，会丢失备份点之后的提交。不要删除新表或手改版本号降级。
+迁移未提交时，完整旧库可由旧版继续使用。v5 已提交则优先同版本修复；回旧版只能在获批后恢复配对的备份和旧二进制，会丢失备份点之后的提交。不要删除新表或手改版本号降级。
 
 ### Vault 主密钥维护
 
 开关和密钥选择器见[环境变量控制表](../docs/standards/environment-variables.md#swarm-vaults)。开启时，缺失、非法或与状态库任一非空密文不匹配的主密钥都会阻止启动。请勿将密钥写入 `name`、`metadata`、业务输入或诊断输出。
 
 1. 停所有写入，排空并停止专用 runs；留存配对备份与旧密钥。只给维护进程注入状态库定位与当前、下一把密钥，不注入网关或会话库配置。
-2. 运行 `peri-swarm vault-rekey`（无参数）。命令要求现存 v3，只打开 Swarm 状态库，在同一维护锁和事务内重封凭据与挂载快照，不改变内容 revision 或挂载 generation。
+2. 运行 `peri-swarm vault-rekey`（无参数）。命令要求现存 v5，只打开 Swarm 状态库，在同一维护锁和事务内重封凭据与挂载快照，不改变内容 revision 或挂载 generation。
 3. 确认成功后，所有副本统一切换到新密钥再恢复写入。若库没有密文，命令明确报告无需重封，只切换部署配置；结果确认未应用时保留旧配置。若报告 COMMIT 结果不能确认，不重试或切换，先隔离并核对状态。
 
 旧密钥隔离保存到相关备份过期。回退使用反向换钥或恢复成对的备份与密钥；遗失密钥无法恢复原值。按所有副本合计在 `2^24` 次 seal 前换钥（含失败尝试）。
@@ -237,7 +245,7 @@ export PERI_SWARM_BUN_TOKEN='<与 Bun 相同的 token>'
 
 首版 credential `auth.type` 只接受 `environment_variable`；`static_bearer` 与 `mcp_oauth` 固定 `422 unsupported_credential_auth`，没有 MCP 刷新或共享/环境级 Vault 装配。没有归档实体，`status=archived` 是空页。挂载快照持久化后不随 credential 更新热轮换；删除 Vault 不删除既有会话快照，删除会话才级联快照。
 
-备份/回退：状态库、会话库、Bun 工作区与主密钥分别成对备份；密文备份不能脱离对应密钥恢复。v3 已提交后不 DROP 新表或手改版本号降级；需要回退旧版时按[升级与回退](#postgresql-v1v2--v3)恢复成对备份和旧二进制，接受备份点之后的数据丢失。
+备份/回退：状态库、会话库、Bun 工作区与主密钥分别成对备份；密文备份不能脱离对应密钥恢复。v5 已提交后不 DROP 新表或手改版本号降级；需要回退旧版时按[升级与回退](#postgresql-状态库升级到-v5)恢复成对备份和旧二进制，接受备份点之后的数据丢失。
 
 ### Vault 部署 overlay 与 TLS（候选，未部署）
 
@@ -299,7 +307,7 @@ export PERI_SWARM_BUN_TOKEN='<与 Bun 相同的 token>'
    `createdb peri_swarm_state`，或 `psql "$PG_ADMIN_DSN" -c 'CREATE DATABASE peri_swarm_state'`。
 3. 用新镜像 + `PERI_SWARM_STATE_STORE=<新库 DSN>` 启动。启动日志出现
    `opening the independent swarm state store` / `postgres://host:port/peri_swarm_state`；
-   库内出现 `swarm_meta(version=3, engine=postgres, contract=peri.swarm.postgres/v1)`。
+   库内出现 `swarm_meta(version=5, engine=postgres, contract=peri.swarm.postgres/v1)`。
 4. 旧 Loom 库原样保留（只读，供事后核对）。新 build 从不连接它。
 
 影响：旧 Loom 会话对新部署不可见（`sessions.list` 从空开始，旧 `logicalId` 的 `GET`
@@ -346,7 +354,7 @@ turns / bindings 游标）。
    对账项：五表行数、`swarm_meta` 身份、`last_item_seq = MAX(seq)`、`seq` 从 1 起且无洞、
    重复 `(logical_id, seq)` / 重复 `inputId` / 重复 `root_session_id`、悬挂行、枚举与
    JSON 可解码、JSON/TEXT 字节总量。
-5. **启动新 build**。首次打开按前述流程把导入的 v1 状态库迁移到 v3；补 Vault/v3 对象并推进版本，不重写导入行。
+5. **启动新 build**。首次打开按前述流程把导入的 v1 状态库迁移到 v5；补齐各版本对象，保留原身份。
    旧 `rootSessionId`、items、`lastItemSeq`、`inputId` 收据和 SSE 游标都按原值恢复。
 
 列映射由旧 DDL（`9332fae19:peri-swarm/src/store/turso.rs`）推导，工具内置同一份 DDL

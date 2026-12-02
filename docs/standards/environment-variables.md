@@ -133,6 +133,20 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `PERI_SWARM_AUTOMATION_LEASE_SECS` | 一个副本持有已领取 invocation 的租约秒数，默认 `120`，有效范围 `10..=3600`；过期后可被其他副本重抢。 | 同上 |
 | `PERI_SWARM_AUTOMATION_MAX_ATTEMPTS` | 可重试投递失败的最大尝试次数，默认 `5`，有效范围 `1..=20`；超限写 `failed delivery_attempts_exhausted`。 | 同上 |
 
+## Swarm 模板对象存储
+
+均由 gateway 的 [`objects/config.rs`](../../peri-swarm/src/objects/config.rs) 读取，空串按未设置处理。Bun 不消费这些变量，也不接收对象存储凭据。
+
+| 变量 | 有效值与缺省行为 |
+| --- | --- |
+| `PERI_SWARM_TEMPLATE_BACKEND` | `local`（默认）或 `s3`，非法值拒绝启动 |
+| `PERI_SWARM_TEMPLATE_OBJECT_ROOT` | local 用，默认是 workspace 同级 `template-objects`；须为 workspace 外的可写规范绝对路径，不能在 `/` 下推导默认目录；目录 `0700` |
+| `PERI_SWARM_TEMPLATE_S3_BUCKET`、`PERI_SWARM_TEMPLATE_S3_REGION` | S3 模式必填：私有桶及签名 region；凭据由标准 AWS 环境/profile/角色链提供，不新增明文凭据变量 |
+| `PERI_SWARM_TEMPLATE_S3_ENDPOINT` | 默认为区域 AWS HTTPS 端点；可指定绝对端点，不接受 URL 中的凭据、query 或 fragment |
+| `PERI_SWARM_TEMPLATE_S3_PREFIX` | 默认 `peri-swarm/templates/v1`；安全小写 ASCII 路径且 ≤128 字节，是持久化 key 的一部分 |
+| `PERI_SWARM_TEMPLATE_S3_VIRTUAL_HOSTED_STYLE` | 默认 `0`（path-style）；`1` 启用 virtual-hosted-style |
+| `PERI_SWARM_TEMPLATE_S3_ALLOW_HTTP` | 默认 `0`；`1` 才允许明文 HTTP 端点，只用于受控测试 |
+
 ## 动态环境变量入口
 
 以下机制允许配置决定变量**名称**，因此没有可穷举的固定名字；具体名字由部署或用户配置维护：

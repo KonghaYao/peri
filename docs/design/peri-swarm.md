@@ -62,17 +62,16 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
 | 库 | 所有者 | 版本 | 内容 |
 | --- | --- | --- | --- |
 | Peri 会话库 | Peri 会话存储（`SessionStoreDeployment`） | `peri_store_meta.schema_version=1`，contract `peri.session.postgres/v1` | 线程、消息、MQ、workspace 登记等 Peri 事实；不得出现 `swarm_*` 对象 |
-| Swarm 状态库 | `peri-swarm`（`store::postgres::SwarmStateStore`） | `swarm_meta.version=4`，engine `postgres`，contract `peri.swarm.postgres/v1` | `swarm_sessions`（含创建时 Agent 快照 `agent_id`/`agent_json`）、`swarm_items`、`swarm_inputs`、`swarm_bindings`、`swarm_turns`，Vault、凭据和挂载快照三表，以及 Agents、环境模板、Automations 与 Invocation 四表及索引 |
+| Swarm 状态库 | `peri-swarm`（`store::postgres::SwarmStateStore`） | `swarm_meta.version=5`，engine `postgres`，contract `peri.swarm.postgres/v1` | 会话/条目/输入/绑定/turn、Vault 三表、Agents、模板、Automations 与 Invocation，及 `swarm_environment_applications` 快照；不含模板正文 |
+| 模板对象存储 | `peri-swarm`（`TemplateObjectStore`，OpenDAL） | 确定性 bundle v1 | 按模板 ID 和摘要存一份正文；local 默认，私有 S3 可选；Bun 不访问 |
 
 - 两个 DSN 都是必填且必须指向不同数据库（比较 host/port/database，忽略凭据与 query）；
   同一数据库、缺失 DSN 或任一库打不开都会让进程启动失败，不复用另一库、不降级。
 - Peri 会话库在打开时检查 PostgreSQL schema，首次写打开在事务内初始化；未知或更高版本 fail closed。
 - Swarm 状态库自带 DDL 与版本判定，初始化在一个 `pg_advisory_xact_lock` 事务里完成：
-  - 完全空的 schema：建 13 张表（含 `swarm_meta`）与 9 个显式索引，登记版本 4；
-  - v1：校验 engine/contract 和旧表必需列，拒绝接管 Vault 与 v3/v4 同名对象；在同一锁与事务下新增 Vault 三表、v3 四表及 6 个索引，补齐既有派生索引，再给 `swarm_sessions` 加 `agent_id`/`agent_json` 两列、回填 `root` 并建 v4 索引，核验形状后把原身份行 `version` 单步更新为 4。关闭 Vaults 或 Automations 也迁移，不支持混版滚升或在线降级；
-  - v2：核验 v2 形状与索引，拒绝接管 v3/v4 同名对象；补 v3 四表与 5 个索引，再执行同一 v4 迁移并单步更新为 4；
-  - v3：核验 13 表、8 个索引与关键约束，只修复缺失的派生索引；执行 v4 迁移（两列、`root` 回填、一个索引）并单步更新为 4；
-  - v4：核验 13 表、9 个索引、列类型/排序规则/非空与两条 CHECK；缺列、坏 JSON 或同名对象定义不符均拒绝启动；
+  - 空 schema：建 14 张表（含 `swarm_meta`）与 10 个显式索引，登记版本 5；
+  - v1–v4：先核验源 epoch（包括该版本的约束与索引），再按顺序补齐 Vault/v3、v4 Agent 快照以及 v5 模板元数据/应用快照；在同一锁与事务下单步更新为 5，保留原 engine、contract 和创建时间；功能关闭也迁移，不支持混版滚升或在线降级；
+  - v5：核验表、列、关键 CHECK/FK、索引定义与 automation 部分索引谓词；不接管旧草案的正文列；
   - 非空但无 `swarm_meta`：拒绝接管；命中 `peri_store_meta` 时给出「这是 Peri 会话库」
     的专门文案；
   - 版本更高或未知：`SchemaVersion{found,expected}` fail closed。
@@ -148,15 +147,15 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
 | `GET` | `/v1/agents/sessions/{logicalId}/turns/{turnId}` | 官方 `sessions.turns.retrieve`；turn 不属于该会话时 `404 unknown_agent` |
 | `GET` | `/v1/agents/sessions/{logicalId}/subagents` | 官方 `sessions.subagents.list`：按 `(opened_at, id)` 的 keyset 分页（`order` 默认 `desc`，`limit` 默认 20、上限 500）；数据来自 Peri 会话树的全部子线程（含 nested 与 closed，不含 root），`session_id` 是 `logicalId` |
 | `GET` | `/v1/agents/sessions/{logicalId}/subagents/{subagentId}` | 官方 `sessions.subagents.retrieve`；subagent 不属于该会话时 `404 unknown_agent`；`instructions` 恒 `null` |
-| `POST` | `/v1/agents/environments` | 官方 `environments.create`：只接受 `type=openai_hosted` 的空配置；经 Bun 懒预留后写入空 `logical_id` 哨兵绑定；`201` 返回 `EnvironmentInfo`（§4.6） |
+| `POST` | `/v1/agents/environments` | `type=openai_hosted` 的空配置或 `environment_template_id`；模板 seed 和绑定/快照提交均成功后返回 `201 pending`（§4.6） |
 | `GET` | `/v1/agents/environments` | 官方 `environments.list`：按 `logical_env_id` 的 keyset 分页（`after` 排他、`order` 默认 `desc`、`limit` 默认 20、上限 100）；逐项经 Bun 观察状态（§4.6） |
 | `GET` | `/v1/agents/environments/{environmentId}` | 官方 `environments.retrieve`：本部署未预留的 id → `404 unknown_environment`；桥 404 投影为 `failed` 项，桥不可达 → `503`（§4.6） |
 | `DELETE` | `/v1/agents/environments/{environmentId}` | Peri 扩展：仅停止未被 hosted session 引用的环境并移除绑定，保留工作区；`200 agent.environment.deleted`（§4.6） |
 | `GET`/`POST` | `/v1/agents/environments/{environmentId}/files` | 官方 `environments.files`：`POST` 只支持 `{type:"inline",path,data}` 写入，`GET` 列举普通文件；`file_id` → `422 unsupported_contract`，下载/删除未实现（§4.6.1） |
 | `GET`/`POST` | `/v1/agents` | 官方 `agents.list`/`agents.create`：id keyset 分页（`after` 排他、`order` 默认 `desc`、`limit` 默认 20/上限 20）；创建保存官方全字段并返回 `201`（§4.9） |
 | `GET`/`POST`/`DELETE` | `/v1/agents/{agentId}` | 官方 retrieve/update（POST）/delete；未知 id `404 unknown_agent`，被 automation 引用 `409 agent_in_use`，删除 `200 agent.deleted`（§4.9） |
-| `GET`/`POST` | `/v1/agents/environments/templates` | 官方环境模板 create/list；只存安全元数据，`env`/`setup_commands`/`files`/`plugins`/inline `skills` → `422`（§4.10） |
-| `GET`/`POST`/`DELETE` | `/v1/agents/environments/templates/{templateId}` | retrieve/update/delete；未知 id `404 unknown_environment_template`；不存在模板引用（引用仍 `422`）（§4.10） |
+| `GET`/`POST` | `/v1/agents/environments/templates` | 官方模板 create/list；inline 正文存对象，本页只返回安全清单；`env`/`setup_commands`/`file_id`/`plugins`/inline `skills` → `422`（§4.10） |
+| `GET`/`POST`/`DELETE` | `/v1/agents/environments/templates/{templateId}` | retrieve/update/delete；合法 ID 未知 → `404 unknown_environment_template`；被 automation live 引用 → `409 environment_template_in_use`（§4.10） |
 | `GET`/`POST` | `/v1/agents/automations` | 官方 automation create/list：id keyset，额外 `session_id` 过滤，`limit` 默认 20/上限 100；开关关闭 `503 automations_disabled`（§4.11） |
 | `GET`/`POST`/`DELETE` | `/v1/agents/automations/{automationId}` | retrieve/update/delete；completed 仅接受 `name`/`metadata`；删除级联 invocation（§4.11） |
 | `POST` | `/v1/agents/automations/{automationId}/pause` | `active→paused` 并清 `next_run_at`，已 paused 幂等；completed `409 automation_state_conflict`（§4.11） |
@@ -864,15 +863,12 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
 
 - **创建**：`POST /v1/agents/environments` 的请求体是
   `{environment:{type:"openai_hosted",...}}`。`type` 缺失 → `400 invalid_request`，
-  非 `openai_hosted`（如 `self_hosted`）→ `422 unsupported_environment`。本部署只
-  实现空配置：`files`、`setup_commands`、`packages`、`network`、`env`、`skills`、
-  `plugins`、`vault_ids`、`capability_directories`、`desktop`、
-  `environment_template_id`、`container_size` 仅在 `[]`/`{}`/`null` 时可接受
-  （客户端显式发送的空集合因此可用）；有值 → `422
-  unsupported_environment_field`，`details.param` 指向 `environment.<field>`；
-  未知键 → `400 unknown_field`。环境模板已可 CRUD（§4.10），但本入口对
-  `environment_template_id` 的任何非空值仍返回 422，即使模板存在且为空。网关生成
-  `env_<uuidv7>`，以 `lazy:true` 调用
+  非 `openai_hosted`（如 `self_hosted`）→ `422 unsupported_environment`。`files`、
+  `setup_commands`、`packages`、`network`、`env`、`skills`、`plugins`、`vault_ids`、
+  `capability_directories`、`desktop`、`container_size` 只接受空集合或 `null`；
+  有值 → `422 unsupported_environment_field`，`details.param` 指向 `environment.<field>`；
+  未知键 → `400 unknown_field`。`environment_template_id` 可选，非空时走下述模板路径。
+  未选模板时，网关生成 `env_<uuidv7>`，以 `lazy:true` 调用
   Bun `POST /v1/sandboxes`，只取得 sandbox 身份与每 sandbox 的 workspace 分区，
   不启动 SRT。绑定行以空 `logical_id` 哨兵写入，表示尚未有属主会话。成功响应
   `201` **直接**返回官方 `EnvironmentInfo`（不是包装对象）：`{id,
@@ -882,6 +878,8 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
   `swarm_get_binding`：行已存在说明 upsert 已落库，仍按创建成功返回；确认不存在
   才用 `DELETE /v1/sandboxes/{id}?deleteData=true` 释放刚取得的预留（调用方从未
   拿到该 id，否则无人能回收）；核对本身失败时保留预留，只记日志并返回原存储错误。
+- **模板应用**：独立 create 可用 `environment_template_id`，不叠加非空 override，不能同时传 `environment_id`。网关一次读取当前模板、整份检查应用字段和对象完整性，然后以 `env_tpl_<uuidv7>` 冷态 seed。回执核验通过才原子提交 `swarm_bindings` 与 `swarm_environment_applications`；`201 pending` 确认预置完成、数据库已提交、SRT 未启动。空模板使用同一握手。失败不回退普通 reserve；仅确认回滚且无绑定时尝试 abort；结果不明只按同一绑定和快照对账。
+- **文件投影**：模板环境的 create/get/list `files` 来自不可变发布快照，每项只含 `type`、UUIDv5 `id`、逻辑 `path` 与 `size_bytes`。修改或删除模板不改已发布环境；`environments.files` 为独立的实时工作区 API，模板的 50 文件上限不是运行时文件配额。
 - **状态映射**：绑定行只是身份，`status` 来自 Bun
   `GET /v1/sandboxes/{logical_env_id}`。本网关固定使用一个映射：`reserved` 且无
   `runId`（从未启动）或 `starting` → `pending`；`reserved` 且保留 `runId`
@@ -898,10 +896,7 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
   预留的 id → `404 unknown_environment`。桥 404 → `200` 的 `failed` 项（绑定仍在，
   仅表示桥没有该环境条目）；桥不可达、超时或 5xx → `503 sandbox_bridge_unavailable`
   （`details.operation` 指明入口），不返回编造的状态。
-- **重启后的恢复**：桥（独立 `peri-sandbox` 服务）重启后，已预留环境在读取时是
-  `failed` + `sandbox_not_found`，网关**不**自动重预留。恢复路径是创建/附着一个
-  引用该 `environment_id` 的会话：附着会以同一 `logicalEnvId` 重新 POST 桥预留，
-  复用同一 sandboxId 与 workspace。独立环境没有旁路状态，也不需要迁移。
+- **重启后的恢复**：GET 不重预留。已有 `environment_id` 通过会话附着恢复：普通环境沿用 reserve，模板环境提交 `attach`，同时核对持久绑定、发布快照和 Bun 的私有回执；丢绑定、快照、卷或回执都不重建空环境。
 - **列表**：`GET /v1/agents/environments` 按 `logical_env_id` keyset 分页，
   `after` 在所选顺序上排他，`order` 默认 `desc`，`limit` 1..=100、默认 20——
   每个环境需要一次桥观察，页大小因此独立有界（N+1 是设计，不是意外）。`type`
@@ -915,7 +910,7 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
   本部署绑定，否则 `400 invalid_input`（`details.reason="not_bound"`），不会隐式
   创建新环境。附着复用同一绑定，首个会话把空 `logical_id` 原子替换为自己的
   `logicalId`；同一环境随后可被多会话顺序复用。会话投影仍只是 `{type,id}`
-  （§4.5），不新增官方字段。
+  （§4.5），不新增官方字段。可用 `environment_id` 附着已发布的模板环境；直接传 `environment_template_id` 返回 `422`。
 - **删除（Peri 扩展）**：`DELETE /v1/agents/environments/{id}` 先检查绑定是否存在，
   未知或已删返回 `404 unknown_environment`；任一 `openai_hosted` 会话的
   `environment_json` 引用该 id 时返回 `409 environment_in_use`，不调用桥。否则以
@@ -923,8 +918,8 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
   `sandbox_not_found` 错误码的桥 404 视为已停止。其他 404、超时、传输失败、5xx 等
   返回 `503 sandbox_bridge_unavailable` 并保留绑定。
   最后在没有 hosted 引用时才原子删除绑定（含空 `logical_id` 哨兵），返回
-  `200 {id,object:"agent.environment.deleted",deleted:true}`。不需要 schema 迁移或
-  新属主标记。两条遗留的 `logical-env-state-*` 绑定由运营使用此 DELETE 清理，前提是
+  `200 {id,object:"agent.environment.deleted",deleted:true}`。模板应用快照随绑定级联删除，保留工作区与模板对象。
+  两条遗留的 `logical-env-state-*` 绑定由运营使用此 DELETE 清理，前提是
   逐条核实没有会话引用且桥返回 `404 sandbox_not_found`；不由升级自动清理。
 - **会话删除**：最后一个引用会话删除后绑定行被移除。ACP child 关闭后重新读取绑定，
   仅当绑定不存在时尽力停止 hosted 沙箱；绑定仍存在（属主为其它会话，或同 id 替换会话
@@ -1235,8 +1230,7 @@ ID 由服务端生成 `agent_<uuidv7>`，`created_at`/`updated_at` 为 Unix 秒�
 
 ### 4.10 环境模板注册表
 
-`/v1/agents/environments/templates` 是**声明式注册表**：安全元数据可存可回，保密或需要
-文件/代码载体的输入显式 422；本部署不把模板应用到任何沙箱。
+`/v1/agents/environments/templates` 是可复用的环境定义。PostgreSQL 只存定义、排序后的 manifest（逻辑 `path`、`size_bytes`、每文件 SHA-256）及 bundle/seed 元数据。非空正文仅通过 OpenDAL 写一份确定性 bundle；空清单不写对象。
 
 - **字段**：`name` ≤256 B；`capability_directories` 默认 `[]`，≤32 项、每项非空
   ≤4096 B 且无 NUL；`network` 存 `access`/`allowed_domains`/`blocked_domains`，缺省
@@ -1244,19 +1238,11 @@ ID 由服务端生成 `agent_<uuidv7>`，`created_at`/`updated_at` 为 Unix 秒�
   不得与非空 `allowed_domains` 并用、不得含 `*`；`packages` 缺省三个空数组，每列表
   ≤64 项、每项 ≤512 B；`desktop` 缺省/`null` → null；`skills` 只接受
   `skill_reference`（`skill_id` 非空 ≤256，`version` 为 null/`latest`/正整数）。
-- **422**：`env`、`setup_commands`、`files`、`plugins`、inline（带 ZIP source）`skills`
-  任意非空 → `422 unsupported_contract`，`details.param` 指向具体字段；更新时空值/
-  `null` 视为 no-op。
-- **响应**：`object:"agent.environment.template"`；`files:[]`、`plugins:[]` 恒空；
-  `network` 只输出 `access` 与 `allowed_domains`（`blocked_domains` 永不返回）；
-  `desktop` 仅在设置时出现；`env`/`setup_commands` 从不返回。
-- **更新/删除**：提供的字段整体替换，省略保留；`network:null` 回默认，`desktop:null`
-  关闭，`name:null` 清空。删除 `200 {id,deleted:true,object:"agent.environment.template.deleted"}`。
-  列表 id keyset，`limit` 默认 20、上限 100。
-- **引用**：`environments.create` 的 `environment_template_id` 仍对任意非空值
-  `422 unsupported_environment_field`（即使模板存在且为空）；automation target 的同一
-  字段也 422；session create 的该字段仍是既有 `400 unknown_field` 缺口。模板因此不会
-  “部分生效”。
+- **文件**：最多 50 项，只接受 `{type:"inline",path,data}`。`data` 是规范标准 base64，允许任意字节或空文件；单文件和整批各不超过 4 MiB 解码字节（`413 request_too_large`）。路径是 `/workspace/` 下的 ASCII 子集，至多 4096 字节、128 段；单段用 `[A-Za-z0-9_]` 开头、后续只允许字母数字与 `._-`，至多 255 字节，不能以 `.` 结尾。拒绝 `outputs` 子树、basename `CLAUDE.md`/`AGENTS.md`、ASCII-fold 重复与父子冲突（保留名大小写不敏感），按 ASCII 路径序投影。
+- **422**：`file_id` 返回 `unsupported_contract` / `files_api_unavailable`。非空 `env`、`setup_commands`、`plugins`、inline `skills` 仍不支持；拒绝整个请求，不返回原始数据或未知键名。
+- **响应**：`object:"agent.environment.template"`；`files` 每项只含 `type:"inline"`、`path`、`size_bytes`；`plugins:[]`。`network` 只输出 `access` 和 `allowed_domains`，`desktop` 仅设置时出现。get/list 不读对象。
+- **更新/删除**：提供的字段整体替换，`files` 省略保留、`null` 或 `[]` 清空；`network:null` 回默认、`desktop:null` 关闭、`name:null` 清空。新对象幂等写入、验证成功后才写行；更新时持行锁。同一 key 不覆盖坏对象；提交后安全核对并尽力清理旧 key。删除由 automation FK 最终裁决，提交后才尽力删对象；不回滚已提交的删除。只有 application 快照引用时可删。列表按 id keyset，默认 20，最多 100。
+- **应用**：仅独立环境 create 兑现模板初始文件。保存过的不可应用字段（能力目录、桌面、显式网络、安装包、技能引用）整份返回有具体参数路径的 `422`；新模板的默认 network 采用部署基线，v4 行保留显式标记。对象缺失、被并发更新回收、损坏或超限统一 `503 template_storage_unavailable`，不再读另一份模板，也不下发部分 seed。会话与 automation 的模板选择仍返回 `422`。
 
 ### 4.11 Automations 与 Invocation 投递
 
@@ -1269,7 +1255,7 @@ ID 由服务端生成 `agent_<uuidv7>`，`created_at`/`updated_at` 为 Unix 秒�
 ≤64 B）；`once` 必带未来 `run_at`（Unix 秒，`< now` → 400）。`target` 二选一：
 
 - `new_session`：`environment`（`none` 或 hosted；hosted 只允许空 override 与可选
-  `environment_id`）、`input`（仅 `role:"user"` 的 `input_text`，合计 ≤1 MiB）、
+  `environment_id`；`environment_template_id` 在 D1 仍拒绝，v5 外键字段只预留、没有 writer）、`input`（仅 `role:"user"` 的 `input_text`，合计 ≤1 MiB）、
   `agent` 或 `agent_id` 恰好一个、可选 `metadata`（≤16 对）与 `vault_ids`（≤10，要求
   hosted）；`agent_id` 未命中 → `404 unknown_agent`。
 - `existing_session`：合法格式的 `session_id` 与非空 `instructions`（≤1 MiB）。
@@ -1406,6 +1392,8 @@ Bun 端在沙箱启动前就能回答 MCP 握手：`initialize`、`server/discov
 single-flight 方式拉起实例。工具清单与协议版本来自快照，provider 版本不符只在
 `_meta.peri.swarmDiagnostics` 中报告，不拒绝工具面。
 
+模板环境的初始文件先经 [私有 seed v1](../../npm-packages/peri-sandbox/peri-sandbox-design.md#swarm-模板冷态-seed) 冷态放置；Bun 独立复核合同和 seed 摘要，原子发布 workspace，响应不包含正文。仅 `create` 有文件，attach/abort 以身份与摘要核对已有回执；404/405 或回执不符时不回退。Vault 私有协议不变。
+
 ### 5.4 资源探测延后
 
 远端 workspace 在冷态不参与启动期探测：不请求 `resources/list`、不读工作区指令或
@@ -1465,9 +1453,7 @@ PostgreSQL：
   上限不是预留，`min_connections(0)` 使空闲池回落到 0；重连沿用打开时的策略。
   安装了共享句柄的部署中，`sessions.subagents` 的冷 actor 读取也复用该门面，不会按
   actor 另开池；未安装共享句柄的独立/本地部署才走 `SubagentReader` 的惰性只读打开。
-- 状态库首次启动自动建表并登记 v4，已有 PostgreSQL v1/v2/v3 按 §2 事务单步升级；engine
-  `postgres` 与 contract `peri.swarm.postgres/v1` 不变。误指 Loom/SQLite 文件或会话库会
-  显式失败。
+- 状态库首次启动登记 v5，已有 PostgreSQL v1–v4 按 §2 事务单步升级；engine 与 contract 不变。误指 Loom/SQLite 或会话库会显式失败。停旧 writer 后协调备份会话库、状态库、模板对象和 Bun 卷，先升级 Bun 再启动 v5 gateway；不混版。对象后端与参数见[部署变量](../standards/environment-variables.md#swarm-模板对象存储)。
 - 从 Loom 割接不做自动迁移，网关不读取旧库文件；需要保留旧状态库内容时停写后取只读
   SQLite 快照，按 README 的离线导入工具（`import_loom_state.py`）写入空的专用库并
   对账。导入只在离线阶段发生，运行时不引入 Loom/Turso 依赖。
@@ -1529,7 +1515,7 @@ Bun：
 - 新进程启动时，actor 的 `on_start` 只恢复只读视图（会话行与 `MAX(seq)`）；`GET`
   读取不装载 host、不触达 Bun。
 - 空闲会话在下一次交互时用持久的 `rootSessionId`、`cwd` 与 MCP 配置执行 `session/load`。
-  工作区先从状态库读取绑定，再由 Bun 懒预留。丢失绑定或目录身份改变时向调用方报告错误。
+  工作区先从状态库读取绑定，再由 Bun 懒预留；模板环境必须用持久快照和原始回执 `attach`，不读取模板或正文，也不重播 seed。丢失绑定、回执或目录身份变化时显式失败。
 - 宿主丢失时，历史查询可以看到上一次持久化的开放 turn。新的用户输入按幂等键去重后才触发恢复。
   网关先核对 Peri 持久工作状态，再调用 ACP `session/resume`。上次同步工具的结果若无法确认，
   旧 Swarm turn 记录为中断失败，保留历史，不重发原提示或工具调用。
@@ -1628,7 +1614,7 @@ Bun：
     选择器（C3）：scheduler 不装配 Agents 端口，首次投递读 live 并冻结，重试 attach
     已存快照，下一 invocation 读新定义；本机 memory service 与 HTTP tick 契约通过，
     但两库（Peri 会话库 + Swarm 状态库）C3 用例未运行，不能据此声称端到端验收。
-    模板只登记、不应用，引用仍 422；目标会话失败的暂停只在投递时检测，无后台 watcher。
+    独立环境的模板 seed 请见 [D1 验收记录](../verification/swarm-template-application-d1.md)；直接会话与 automation 的模板引用仍未开放。目标会话失败的暂停只在投递时检测，无后台 watcher。
     `bootstrap.rs` 当前 1044 行（计划记录基线 1018），超过 1000 行，未在本轮重构。
 
 ## 9. 已批准目标：事件日志粒度与回放置位（已实施）
