@@ -722,7 +722,7 @@ pub(in crate::kit::message_area) fn handle_event(
     // 其 page_size 永远为 None；自持 ScrollPos 直接滚动）。
     // focus_router::message_accepts_key 仅放行 Ctrl+Up/Down/Home/End。
     // [Why 无翻页分支] 项目约束禁止 PageUp/PageDown 作快捷键
-    // （spec/global/domains/tui/tui-index.md：部分终端模拟器将其绑定到终端自身
+    // （部分终端模拟器将其绑定到终端自身
     // 滚动缓冲、不送达应用，且本消息区 Global/High handler 一旦放行会先于
     // InputArea 消费，破坏输入区行为）。若未来改用 Ctrl+U/Ctrl+D 等组合键实现
     // 翻页，需同时更新 focus_router::message_accepts_key 与 input_accepts_key。

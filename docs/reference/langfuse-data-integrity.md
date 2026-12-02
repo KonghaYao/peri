@@ -36,7 +36,7 @@ peri-fuse（本地服务 localhost:23332）   ③ 接收端：Langfuse OTel attr
 | 服务端 attribute 映射 | peri-fuse 服务端的 `LangfuseOtelSpanAttributes`（与官方 Langfuse 一致） |
 | 配置 | Peri 读取 `LANGFUSE_BASE_URL`（不是 `LANGFUSE_HOST`）；`./dev.sh` 可加载仓库根 `.env`，其他启动方式须确保所选配置来源提供该值 |
 | 查询工具 | `.claude/skills/langfuse/`（trace-search / daily-report / analyze / session-analyze 等脚本 + `bunx langfuse-cli`） |
-| 历史问题 | `spec/global/problems.md`（完整记录通过 Git 检索） |
+| 历史问题 | [遥测积压实测](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/spec/issues/2026-10-12-langfuse-telemetry-spool-report.md) |
 
 ---
 
@@ -149,9 +149,9 @@ bunx langfuse-cli api traces list --limit 10 --json                        # CLI
 | 1 | **GENERATION 全部/部分无 input** | §3.1 按天趋势 | 某天起 input 完整率骤降为 0 | 曾因 tracer 事件构造 `input` 硬编码 `None` 引入；**修复需重启 peri 进程生效** |
 | 2 | **AGENT 无 input**（agent-run/subagent） | §3.1 类型统计 | AGENT 完整率低 | 曾因重构删除 `agent_input` 存储逻辑；现由 `on_turn_start` 暂存到 agent-run input |
 | 3 | **TOOL 无 input** | §3.1 类型统计 | TOOL 完整率低 | 已修复；若出现新缺口按天断点定位 |
-| 4 | SPAN 数量爆炸（>> turn × 5） | `SELECT COUNT(*) FROM observations WHERE type='SPAN'` | 单 turn 理论 stage 数 5 + batch | stage span 未成对关闭会堆积；按 `spec/global/problems.md` 的 Langfuse 路由查 Git 历史 |
+| 4 | SPAN 数量爆炸（>> turn × 5） | `SELECT COUNT(*) FROM observations WHERE type='SPAN'` | 单 turn 理论 stage 数 5 + batch | stage span 未成对关闭会堆积；按本页的 trace 与父 ID 查询定位异常 stage |
 | 5 | 缓存命中率异常（0% 或缺失 cache_read） | `trace-tokens.ts` / usage 直查 | 同模型同 prompt 应命中缓存 | 曾出现缓存 token 未记录；查 Git 历史 |
-| 6 | 父链断裂（parent 不存在） | §3.1 父链 SQL | 按实际接收 ID 查父记录；新 hex ID 不以类型前缀分类 | 历史排查入口见 `spec/global/problems.md`；新传输身份与旧记录不等同 |
+| 6 | 父链断裂（parent 不存在） | §3.1 父链 SQL | 按实际接收 ID 查父记录；新 hex ID 不以类型前缀分类 | 以本页的父链查询与接收端原始记录交叉核对；新传输身份与旧记录不等同 |
 | 7 | 并行 subagent 下 step 顺序乱/span 挂错 | `analyze.ts --tools` + trace 详情 | 并行 agent 的 generation 应各归其 AGENT obs | 已按 agent 隔离修复 |
 | 8 | token 计费异常（input cost 为负等） | `daily-report.ts --days 7` | cost/token 比例异常 | 脚本侧已修 |
 | 9 | 上报偶发丢失（batcher 慢 flush 丢弃） | 对拍 trace 数量：UI 数 vs telemetry.db 数 | 差异突增 | batcher 慢 flush 会丢事件；查 Git 历史 |

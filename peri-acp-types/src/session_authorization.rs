@@ -28,8 +28,7 @@
 //!   未注入端口（`Option<Arc<dyn SessionAuthorizationPort>>` 为 `None`）同样
 //!   视为不可用，消费方必须按拒绝处理，不得回落到「只看 id 是否存在」。
 //!
-//! 详见 `spec/issues/2026-10-12-mcp-apps-redesign/implementation-log.md`
-//! （契约来源 §4.3）。
+//! 会话授权的部署契约见 `docs/design/25-mcp-app-relay.md`。
 
 /// 可信身份层给出的调用者身份（已认证连接 / 已认证客户端会话）。
 ///

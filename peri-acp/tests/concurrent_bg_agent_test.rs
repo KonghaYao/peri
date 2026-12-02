@@ -1,8 +1,5 @@
 //! Integration test: verify that N concurrent bg channel senders all successfully
 //! deliver `BackgroundTaskCompleted` events through the unbounded channel.
-//!
-//! Reproduces the bug described in
-//! spec/issues/2026-05-24-concurrent-bg-agent-only-one-completion.md
 
 use peri_agent::agent::events::{BackgroundTaskResult, ExecutorEvent};
 

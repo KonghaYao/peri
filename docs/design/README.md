@@ -20,4 +20,4 @@
 
 功能变更从[功能目录](../reference/feature-catalog.md)找到唯一契约，同步[验收映射](../verification/feature-acceptance.md)。L1–L4 对应可观察的用户结果，尚未复验的能力保留缺口。评级与 E2E 要求见[分级规则](../standards/features.md)和[测试标准](../standards/testing.md)。
 
-工程不变量由[标准索引](../standards/index.md)维护，源码入口见[代码索引](../code-index/)，实施和验收进度见[活跃议题](../../spec/issues/)。[SDK 部署归属](../../npm-packages/@peri-sdk/OWNERSHIP-MODEL.md)和[Sandbox 实例](../../npm-packages/peri-sandbox/peri-sandbox-design.md)各在所属包维护。
+工程不变量由[标准索引](../standards/index.md)维护，源码入口见[代码索引](../code-index/)，实施和验收进度见[GitHub Issues](https://github.com/KonghaYao/peri/issues)。[SDK 部署归属](../../npm-packages/@peri-sdk/OWNERSHIP-MODEL.md)和[Sandbox 实例](../../npm-packages/peri-sandbox/peri-sandbox-design.md)各在所属包维护。

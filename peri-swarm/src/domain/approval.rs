@@ -1,7 +1,6 @@
 //! MCP tool approval → official `requires_action` (`mcp_approval_request`).
 //!
-//! Trigger scope is the gateway extension `agent.tools[].require_approval`
-//! (`design §5.1`, `spec/issues/2026-11-21-peri-swarm-requires-action-design.md`):
+//! The gateway extension `agent.tools[].require_approval` declares the trigger scope:
 //!
 //! - only a declared MCP binding enables approval for that **server**; the
 //!   session-wide `PermissionMode::Bypass` is never rewritten to `Default`;

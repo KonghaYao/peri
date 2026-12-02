@@ -128,9 +128,7 @@ pub(super) fn build_workflow_middlewares(
     // 提问通道（新 HumanInTheLoopMiddleware，含 AskUserQuestion）：
     // workflow agent 的 broker 恒 None（advisor 裁决 B：workflow 链不
     // 装配 HITL，`workflow_agent.rs` / `agent.rs` 构造点），此处不装配
-    // ——AskUserQuestion 随 2026-08-15 拆分从 workflow agent 消失
-    // （旧行为经宿主级 shared_tools 泄漏 TUI broker 到后台 agent，
-    // 非有意设计，见 spec/issues/2026-08-15-permission-hitl-split.md）。
+    // ——避免通过宿主级 shared_tools 把 TUI broker 暴露给后台 agent。
     if plan.contains(ChainSlot::AskUser) {
         if let Some(broker) = &ctx.broker {
             middlewares.push(Box::new(HumanInTheLoopMiddleware::new(Arc::clone(broker))));

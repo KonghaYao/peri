@@ -1,6 +1,6 @@
 ---
 name: fix-bug
-description: 在独立 worktree 中排查并修复 bug：按证据定 P 级（P0 停止汇报；P1 由 explorer 确认并写 spec/issues 后交给 coder 修复；P2/P3 主 agent 一次性修复），验证后提交 GitHub PR，并等待 CI 与 CodeRabbit，失败自动修复重推最多 3 轮。默认不合并 PR，仅在用户明确授权时用 squash 合并。用户通过 /fix-bug 主动调用。
+description: 在独立 worktree 中排查并修复 bug：按证据定 P 级（P0 停止汇报；P1 由 explorer 确认并记录证据后交给 coder 修复；P2/P3 主 agent 一次性修复），验证后提交 GitHub PR，并等待 CI 与 CodeRabbit，失败自动修复重推最多 3 轮。默认不合并 PR，仅在用户明确授权时用 squash 合并。用户通过 /fix-bug 主动调用。
 argumentHint: "<bug 描述 | issue 链接 | 报错/日志 | 复现步骤>"
 disable-model-invocation: true
 ---
@@ -50,7 +50,7 @@ disable-model-invocation: true
 | 级别 | 判据 | 动作 |
 | --- | --- | --- |
 | P0 | 数据丢失/损坏、安全漏洞或密钥泄露、崩溃/panic/无法启动、核心流程完全不可用且无规避 | 立即停止，向用户汇报 |
-| P1 | 核心功能错误或明确回归、可稳定复现、影响主要路径但有临时规避 | explorer 确认 → 写本地 issue → coder 修复 |
+| P1 | 核心功能错误或明确回归、可稳定复现、影响主要路径但有临时规避 | explorer 确认 → 记录问题与证据 → coder 修复 |
 | P2 | 非核心功能错误、边界条件、明显性能退化、错误提示/日志缺失 | 主 agent 一次性修复 |
 | P3 | 轻微文案/格式、低影响边界、可维护性 | 与 P2 同批修复 |
 
@@ -66,13 +66,13 @@ disable-model-invocation: true
 
 1. 派 `explorer`（同步、只读）确认：复现路径、根因证据、影响面、修复边界、回归测试建议。要求返回文件位置与证据，不给结论性猜测。
 2. 主 agent 逐条核对仓库事实。结论被否认或降级时，回到第 3 步重新定级并说明原因。
-3. 写 `spec/issues/YYYY-MM-DD-p1-<slug>.md`，使用 [P1 issue 模板](references/p1-issue-template.md)，状态写"已确认，待修复"。
-4. 派 `coder`（同步），给出：issue 路径、worktree 绝对路径、允许编辑的文件清单、验证命令、测试要求。要求不改无关文件、不 commit，返回改动/命令/失败/残留风险。
+3. 按 [P1 模板](references/p1-issue-template.md) 整理已确认事实。用户已授权跟踪缺陷时，在相关 GitHub Issue 更新证据；如无对应议题且已授权新建，再新建。仅做本地调查或修复时，在仓库外的本次临时目录保存记录，继续修复。
+4. 派 `coder`（同步），给出问题摘要及已有的 Issue 链接或临时记录绝对路径、worktree 绝对路径、允许编辑的文件清单、验证命令、测试要求。要求不改无关文件、不 commit，返回改动/命令/失败/残留风险。
 5. 主 agent 审 diff 并跑目标检查；不通过则 resume 同一 coder 修复。
 
 Subagent 的 cwd 不能切到 worktree，必须在 prompt 中给出绝对路径，并明确"只能编辑该 worktree 内的文件"。
 
-完成标准：issue 文件落盘、diff 只含允许文件、目标检查通过。
+完成标准：问题和证据可供 coder 读取、diff 只含允许文件、目标检查通过。
 
 ## 6. P2/P3：主 agent 一次性修复
 
@@ -86,7 +86,7 @@ Subagent 的 cwd 不能切到 worktree，必须在 prompt 中给出绝对路径�
 2. 跑仓库约定的目标测试、lint、format、build；Peri 仓库优先 `./scripts/check-changed.sh`。
 3. 运行 `git diff --check`；报告必须引用命令真实输出，不以"应该可以"代替。
 4. 任何失败先修；环境/网络失败与产品失败分开记录。
-5. P1 修复完成后，回填 `spec/issues/YYYY-MM-DD-p1-<slug>.md` 的"验证记录"，并把状态改为"已修复"。
+5. P1 修复完成后，把验证命令与实际结果更新到第 5 步选定的记录；区分本地已验证、PR 已提交和修复已合并。
 
 完成标准：所有改动文件被目标检查覆盖，无未解释失败。
 

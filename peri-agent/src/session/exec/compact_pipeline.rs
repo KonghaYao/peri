@@ -18,8 +18,7 @@
 //!   → (emit_completed)
 //!
 //! \[TRAP\] cancel_token.cancelled() 分支返回 PromptStopReason::Cancelled；错误/空历史/
-//! 无模型当前都返回 EndTurn。executor.rs 上游对 Cancelled 有专门处理
-//! （spec/global/domains/agent.md#issue_2026-05-29-ctrl-c-interrupt-causes-agent-amnesia）。
+//! 无模型当前都返回 EndTurn。executor.rs 上游对 Cancelled 有专门处理。
 //!
 //! 依赖反转（L5）：compact 配置不直接读取 ACP `PeriConfig`——`CommandContext`
 //! 以 `compact_config` 投影（ACP 装配点按 `load_compact_config` 语义预填，

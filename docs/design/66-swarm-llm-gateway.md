@@ -45,6 +45,6 @@ Compose 通过 Respan 的 `--watch` 观察网关配置；Swarm 直通配置在�
 
 替换适配器时冻结注册写入、导出领域配置，在新适配器编译并验证后切换、激活，再恢复写入。验收要求注册路径、内部服务地址、Peri 配置和 client key 语义保持稳定。若新实现不能导入原 key，则执行一次受控轮换并同步更新 Swarm 的 apiKey。
 
-目标范围与未验收项见 [模型网关设计任务](../../spec/issues/2026-11-29-swarm-llm-gateway.md)。
+目标范围与未验收项见 [网关验收边界](../verification/feature-acceptance.md#历史记录的验收边界)。
 
 [返回 60 Swarm 托管宿主](60-swarm-host.md) · [设计目录](README.md)

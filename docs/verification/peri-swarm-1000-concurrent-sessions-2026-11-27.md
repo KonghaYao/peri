@@ -7,7 +7,7 @@
   （#618 `sessions.subagents`）的冲突合并了 `origin/main`。合并后的代码由 PR CI 覆盖，
   **未重复** 1000 并发运行时复测；合并新增的 subagent 读取路径已改为复用同一 facade，
   见 §4.1，但未纳入 §5 的压测样本。
-- 问题单：[P1：Swarm 每个会话独立打开会话存储](../../spec/issues/2026-11-27-p1-swarm-shared-session-pool.md)
+- [原始 P1 压测记录](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/spec/issues/2026-11-27-p1-swarm-shared-session-pool.md)；修复见 [PR #620](https://github.com/KonghaYao/peri/pull/620)。
 - 范围：`peri-swarm` 的 actor host 装配、部署启动，以及 `peri-resources` 远程会话池容量。
 
 ## 1. 环境与测法

@@ -29,7 +29,7 @@ pub(super) fn internal_failure_terminal(failure: ExecutionFailure) -> LoopTermin
 
 /// Phase 9 纯分类器：一次同时决定 Prompt、Turn 和 fatal failure。
 ///
-/// 分类契约（spec/history/2026-08.md 2026-08-18 条目 Commit 1）：
+/// 分类契约：
 /// - `Completed` / `HookStopped` / 用户 cancel / `Interrupted` /
 ///   `MaxIterationsExceeded` → failure 为 `None`（它们已有标准 `StopReason`
 ///   表达，不应升级为请求失败）；

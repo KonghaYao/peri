@@ -6,7 +6,7 @@
 //! - **受管文件清单是本轮迁移改动过的 prompt 文本**（[`MANAGED_PROMPT_FILES`]）；新增
 //!   引用 builtin 工具的 prompt 文件必须登记，否则不在保护面内；
 //! - YAML frontmatter 在解析时剥离；本测试只检查模型看到的正文。
-//! - `docs/**` / `spec/**` 是开发者文档，不属 prompt 面。
+//! - `docs/**` 是开发者文档，不属 prompt 面。
 
 use std::path::{Path, PathBuf};
 

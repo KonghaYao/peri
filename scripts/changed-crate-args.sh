@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # changed-crate-args.sh — 把改动文件映射为 cargo -p 参数（可选反向依赖闭包）
 #
-# 背景：spec/history/2026-10.md 的 A3 收窄（pre-commit clippy 只跑改动 crate）与
-# 交付前收窄 check（改动 crate + 反向依赖，见 scripts/check-changed.sh）共用同一套
+# pre-commit clippy（改动 crate）与交付前 check（改动 crate + 反向依赖）共用同一套
 # 「改动文件 → crate」映射，本脚本是该映射的单一权威。
 #
 # 映射由 `cargo metadata --no-deps` 的 manifest 目录派生，不再维护手写目录→package

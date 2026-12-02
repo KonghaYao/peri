@@ -615,7 +615,7 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   Unicode/文件系统折叠限制不变（`.managed-agentſ` 等仍不是安全边界）。`ESTALE`
   未实测；`chdir` 后身份不符的窗口没有确定性测试钩子；Windows 不支持。
 - list 仍是整树同步枚举（在子进程内）并排序后切片，单页成本 O(树大小)；CodeRabbit
-  #9 未修，见 [P2：list 扫描性能](../spec/issues/2026-12-01-p2-swarm-list-scan-performance.md)。
+  #9 未修，见 [文件列表成本与核验范围](../docs/verification/feature-acceptance.md#历史记录的验收边界)。
 - 游标与过滤：`page` 按 listing key 校验，允许保留首段与反斜杠（只参与排序比较，
   不访问文件系统），分量 1..=128；`path` 过滤仍套用严格写地址规则（`.codex` 等
   仍 `400`）。
