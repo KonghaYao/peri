@@ -302,54 +302,100 @@ fn push_tool_image_lines(
     let mut rows_left = crate::kit::inline_image::group_image_rows(image_area_height);
     for (index, id) in data.images.iter().enumerate() {
         let anchor_start = lines.len();
-        if index < TOOL_IMAGE_MAX
-            && let Some(placement) =
-                crate::kit::image_view::lookup(&ImageSource::Uploaded(*id), budget)
-            && placement.rows > 0
-            && placement.rows <= rows_left
-        {
-            let logical_idx = lines.len();
-            for _ in 0..placement.rows {
-                lines.push(super::helpers::prefixed_cont_line(
-                    grid,
-                    sem.text.secondary,
-                    Line::default(),
-                ));
+        let source = ImageSource::Uploaded(*id);
+        if index < TOOL_IMAGE_MAX {
+            let looked = crate::kit::image_view::lookup(&source, budget);
+            if let Some(placement) = looked.as_ref()
+                && placement.rows > 0
+                && placement.rows <= rows_left
+            {
+                let logical_idx = lines.len();
+                for _ in 0..placement.rows {
+                    lines.push(super::helpers::prefixed_cont_line(
+                        grid,
+                        sem.text.secondary,
+                        Line::default(),
+                    ));
+                }
+                image_lines.push(ImageLineInfo {
+                    logical_idx,
+                    // 内联像素图没有 meta 语义：路径/大小留空。
+                    path: String::new(),
+                    managed: false,
+                    size_text: String::new(),
+                    inline: Some(InlineImagePlacement {
+                        pixels: placement.pixels,
+                        cols: placement.cols,
+                        rows: placement.rows,
+                        x_offset: prefix.saturating_add(placement.x_offset),
+                        image: Some(std::sync::Arc::clone(&placement.image)),
+                        label: None,
+                        source: crate::kit::image_viewer::ViewerSourceId::Uploaded(*id),
+                    }),
+                });
+                image_anchors.push(super::ImageAnchor {
+                    logical_idx: anchor_start,
+                    logical_rows: usize::from(placement.rows),
+                });
+                rows_left = rows_left.saturating_sub(placement.rows);
+                continue;
             }
-            image_lines.push(ImageLineInfo {
-                logical_idx,
-                // 内联像素图没有 meta 语义：路径/大小留空。
-                path: String::new(),
-                managed: false,
-                size_text: String::new(),
-                inline: Some(InlineImagePlacement {
-                    pixels: placement.pixels,
-                    cols: placement.cols,
-                    rows: placement.rows,
-                    x_offset: prefix.saturating_add(placement.x_offset),
-                    image: placement.image,
-                    source: crate::kit::image_viewer::ViewerSourceId::Uploaded(*id),
-                }),
-            });
-            image_anchors.push(super::ImageAnchor {
-                logical_idx: anchor_start,
-                logical_rows: usize::from(placement.rows),
-            });
-            rows_left = rows_left.saturating_sub(placement.rows);
-            continue;
-        }
-        if index < TOOL_IMAGE_MAX
-            && crate::kit::image_view::lookup(&ImageSource::Uploaded(*id), budget).is_none()
-            && crate::kit::image_view::upload_available(*id)
-            && !crate::kit::image_view::failed(&ImageSource::Uploaded(*id), budget)
-        {
-            // 编码中：输出文本已带 `[image: mime]`，不插入会跳变的占位。
-            // 位置仍登记为 0 行——图片完成后其后正文按新行数重定位。
-            image_anchors.push(super::ImageAnchor {
-                logical_idx: anchor_start,
-                logical_rows: 0,
-            });
-            continue;
+            if crate::kit::image_view::upload_available(*id)
+                && !crate::kit::image_view::failed(&source, budget)
+            {
+                // 有源但当前帧不可画：编码中显示「编码中」，行预算不足显示超预算
+                // 标签。都只占 1 行、保留打开动作，图片就绪后原位换成像素行。
+                let text = if looked.is_some() {
+                    i18n::tr_args(
+                        "tool-image-over-budget",
+                        &[
+                            (
+                                "index".to_string(),
+                                fluent_bundle::FluentValue::from((index + 1) as u64),
+                            ),
+                            (
+                                "mime".to_string(),
+                                fluent_bundle::FluentValue::from(id.media.mime()),
+                            ),
+                        ],
+                    )
+                } else {
+                    i18n::tr_args(
+                        "tool-image-encoding",
+                        &[(
+                            "index".to_string(),
+                            fluent_bundle::FluentValue::from((index + 1) as u64),
+                        )],
+                    )
+                };
+                let logical_idx = lines.len();
+                lines.push(super::helpers::process_prefixed_cont_line(
+                    grid,
+                    sem.accents.tool,
+                    Line::from(Span::styled(
+                        crate::truncate::truncate_to_width(&text, grid.process_content_width()),
+                        Style::default().fg(sem.text.dim),
+                    )),
+                ));
+                image_lines.push(ImageLineInfo {
+                    logical_idx,
+                    path: String::new(),
+                    managed: false,
+                    size_text: String::new(),
+                    inline: Some(InlineImagePlacement::status_label(
+                        cols,
+                        prefix,
+                        text,
+                        crate::kit::image_viewer::ViewerSourceId::Uploaded(*id),
+                    )),
+                });
+                image_anchors.push(super::ImageAnchor {
+                    logical_idx: anchor_start,
+                    logical_rows: 1,
+                });
+                rows_left = rows_left.saturating_sub(1);
+                continue;
+            }
         }
         let mut spans = super::helpers::process_cont_prefix(grid, sem.accents.tool);
         spans.push(Span::styled(

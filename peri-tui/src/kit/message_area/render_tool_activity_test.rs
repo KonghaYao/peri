@@ -1045,7 +1045,7 @@ fn test_tool_card_renders_result_image_even_when_collapsed() {
     crate::kit::image_view::release_all_uploads();
 }
 
-/// 工具图片总预算 24 行、最多 4 张：超出部分降级为 meta 行，不越界占位。
+/// 工具图片总预算 24 行、最多 4 张：第 4 张 1 行可点击标签，第 5 张降级 meta。
 #[test]
 #[serial_test::serial]
 fn test_tool_card_images_beyond_budget_fall_back_to_meta_rows() {
@@ -1074,12 +1074,12 @@ fn test_tool_card_images_beyond_budget_fall_back_to_meta_rows() {
         )),
         "工具图片总行数不得超过 24 行，实际 {rows}"
     );
-    assert_eq!(image_lines.len(), 3, "24 行预算内恰好放下三张 7 行图");
+    assert_eq!(image_lines.len(), 4, "三张像素 + 1 行超预算标签");
     assert!(image_lines.len() <= crate::kit::inline_image::TOOL_IMAGE_MAX);
     let text = super::all_text(&lines);
     assert!(
         text.contains("[Image 4] image/png"),
-        "超出预算的图片降级为 meta 行：{text:?}"
+        "超出预算的图片保留可点击标签：{text:?}"
     );
     crate::kit::image_view::release_all_uploads();
 }
@@ -1128,7 +1128,7 @@ fn test_tool_card_error_still_renders_result_image() {
     crate::kit::image_view::release_all_uploads();
 }
 
-/// m3：Pending 不占行；编码失败与载荷缺失降级 meta 行。
+/// m3：Pending 显示 1 行「编码中」标签（不再静默 0 行）；失败/载荷缺失降级 meta。
 #[test]
 #[serial_test::serial]
 fn test_tool_card_pending_skips_but_failed_and_missing_show_meta() {
@@ -1137,15 +1137,15 @@ fn test_tool_card_pending_skips_but_failed_and_missing_show_meta() {
     let grid = GridSpec::grid_for(80);
     let mut cache = crate::kit::markdown::MarkdownRenderCache::default();
 
-    // Pending：载荷在仓库、尚未请求 → 不占行，也不出 meta 行。
+    // Pending：载荷在仓库、尚未请求 → 1 行可读等待标签（就绪后原位换像素行）。
     let pending = upload_png(64, 64);
     let card = tool_card_with_images(vec![pending], FoldState::Collapsed);
     let (lines, ..) =
         render::vm_to_lines_cached(&TuiRenderUnit::TuiToolCard(card), &grid, &mut cache, false);
     let text = super::all_text(&lines);
     assert!(
-        !text.contains("[Image 1]"),
-        "Pending 不插入会跳变的占位/meta 行：{text:?}"
+        !text.contains("[Image 1] image/png"),
+        "等待态不是失败/超预算的 meta 行：{text:?}"
     );
 
     // Failed：载荷不是图片 → 解码确定性失败 → meta 行。

@@ -74,9 +74,36 @@ pub(crate) struct InlineImagePlacement {
     /// 正文列起点（相对消息区 x=0；随行前缀形态变化）。
     pub(in super::super) x_offset: u16,
     /// 已编码的协议句柄；render body 只 clone `Arc`，不触 IO。
-    pub(in super::super) image: std::sync::Arc<crate::kit::image_preview::InlineImage>,
+    ///
+    /// `None` 表示这一行只是可读状态标签（等待编码/无像素帧），仍可打开查看器。
+    pub(in super::super) image: Option<std::sync::Arc<crate::kit::image_preview::InlineImage>>,
+    /// 标签替代像素：有源但超预算或正在编码时显示可读文案并保留打开动作。
+    pub(in super::super) label: Option<String>,
     /// 图源身份：查看器打开动作与命中身份用（文件路径或上传摘要）。
     pub(in super::super) source: crate::kit::image_viewer::ViewerSourceId,
+}
+
+impl InlineImagePlacement {
+    /// 一行可读状态标签（等待编码/超预算）：不画像素，仍保留打开查看器的动作。
+    ///
+    /// `rows` 固定为 1——调用方必须为它预留一行正文占位；图片就绪后同一逻辑行
+    /// 换成真实编码行数，阅读锚点随之重定位。
+    pub(in super::super) fn status_label(
+        cols: u16,
+        x_offset: u16,
+        text: String,
+        source: crate::kit::image_viewer::ViewerSourceId,
+    ) -> Self {
+        Self {
+            pixels: (0, 0),
+            cols,
+            rows: 1,
+            x_offset,
+            image: None,
+            label: Some(text),
+            source,
+        }
+    }
 }
 
 impl PartialEq for ImageLineInfo {
@@ -92,8 +119,13 @@ impl PartialEq for ImageLineInfo {
                         && a.cols == b.cols
                         && a.rows == b.rows
                         && a.x_offset == b.x_offset
+                        && a.label == b.label
                         && a.source == b.source
-                        && std::sync::Arc::ptr_eq(&a.image, &b.image)
+                        && match (&a.image, &b.image) {
+                            (None, None) => true,
+                            (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
+                            _ => false,
+                        }
                 }
                 _ => false,
             }
@@ -611,7 +643,8 @@ fn vm_to_lines_impl(
                                                     rows: placement.rows,
                                                     x_offset: prefix
                                                         .saturating_add(placement.x_offset),
-                                                    image: placement.image,
+                                                    image: Some(placement.image),
+                                                    label: None,
                                                     source:
                                                         crate::kit::image_viewer::ViewerSourceId::File(
                                                             source.source.clone(),

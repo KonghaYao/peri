@@ -853,6 +853,11 @@ attachment-image-name = Image { $index }
 user-attachment-image-meta = [Image] { $name } · { $size }
 # Tool result image beyond the display budget: $index is 1-based, $mime is the media type.
 tool-image-meta = [Image { $index }] { $mime }
+# Tool result image whose source is known but no pixels fit this frame: 1-row clickable label.
+# $index is 1-based.
+tool-image-encoding = [Image { $index }] encoding… · click or Enter to open
+# $index is 1-based, $mime is the media type.
+tool-image-over-budget = [Image { $index }] { $mime } · over the inline row budget · click or Enter to open
 # Tool result images the server dropped to stay within its display byte budget:
 # $count is the number of omitted images (their `[image: mime]` text placeholders remain).
 tool-image-omitted = [Image not shown: { $count } over the display size limit]
@@ -883,6 +888,11 @@ image-viewer-status-too-small = Window is too small to show the image
 image-viewer-cleanup-repaint = This terminal's graphics protocol can't guarantee automatic cleanup; repaint the area before continuing
 image-viewer-unverified-cleanup = Full-screen image viewer cleanup isn't verified for this terminal yet; keeping the inline image
 image-inline-too-wide = Image is wider than the visible area; click to open it
+# User attachment whose source is known but no pixels fit the multi-image row budget:
+# a 1-row clickable label instead of the thumbnail.
+image-inline-over-budget = [Image not shown: over the inline preview row budget · click or Enter to open]
+# Degenerate viewer (terminal too small for the frame): keep a visible close affordance.
+image-viewer-close-hint = Press Esc or click to close
 
 # ---- Message Entry Status Fallbacks (spec §4.1: symbols' text fallbacks) ----
 # Unicode 能力不足时，状态由符号退化为明确文本；同时 serve as aria/语义后备。

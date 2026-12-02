@@ -29,7 +29,10 @@ pub(super) struct InlineDraw {
     pub(super) x: u16,
     pub(super) cols: u16,
     pub(super) rows: u16,
-    pub(super) image: Arc<InlineImage>,
+    /// 已编码的协议句柄；标签行（等待编码/超预算）没有像素帧。
+    pub(super) image: Option<Arc<InlineImage>>,
+    /// 标签文案：替代像素，仍保留打开动作。
+    pub(super) label: Option<String>,
     /// 稳定条目身份：slot + 内容 hash + 条目内图片位置。
     pub(super) slot_index: usize,
     pub(super) vm_hash: u64,
@@ -98,7 +101,8 @@ pub(super) fn collect(
                 x: placement.x_offset,
                 cols: placement.cols,
                 rows: placement.rows,
-                image: Arc::clone(&placement.image),
+                image: placement.image.clone(),
+                label: placement.label.clone(),
                 slot_index: slot,
                 vm_hash: cache.content_hash,
                 logical_idx: info.logical_idx,
@@ -129,16 +133,49 @@ pub(super) fn clear(frame: State<InlineFrame>) {
     frame.vis_height = 0;
 }
 
+/// 键盘 Tab 选中的内联图片动作（稳定身份：slot + 条目内图片位置）。
+///
+/// 只用于绘制焦点标记；真正的动作序列在 `handlers`（Tab 切换、Enter 打开）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct InlineActionKey {
+    pub(super) slot_index: usize,
+    pub(super) logical_idx: usize,
+}
+
+/// 当前 Tab 选中的内联图片；与 Mermaid 动作互斥（两者都由 `action_state` 持有）。
+pub(super) static INLINE_ACTION_SELECTED: Atom<Option<InlineActionKey>> = Atom::new(|| None);
+
+pub(super) fn select_action(key: Option<InlineActionKey>) {
+    INLINE_ACTION_SELECTED.set(key);
+}
+
+/// 会话边界/前景切换时清空选中（供 `message_area` 门面转出）。
+pub(crate) fn clear_action() {
+    select_action(None);
+}
+
 /// 绘制一帧内联图片；`clip` 是消息区当帧可见区域（已扣掉底部指示器）。
 ///
 /// 部分可见的图片按可见行裁切：`draw_region` 给出屏幕矩形与需跳过的编码行，
 /// 切片协议只写落在 `clip` 内的片段。横向越界时协议无法安全裁切（`SlicedImage`
 /// 不支持负 x），改为在可见交集内画可读标签，并保留打开动作的命中区。
+#[cfg(test)]
 pub(super) fn draw_placements(
     buf: &mut Buffer,
     clip: Rect,
     scroll_y: usize,
     draws: &[InlineDraw],
+) -> Vec<InlineImageHit> {
+    draw_placements_selected(buf, clip, scroll_y, draws, None)
+}
+
+/// 同 [`draw_placements`]，并为键盘选中的图片画出焦点标记。
+pub(super) fn draw_placements_selected(
+    buf: &mut Buffer,
+    clip: Rect,
+    scroll_y: usize,
+    draws: &[InlineDraw],
+    selected: Option<InlineActionKey>,
 ) -> Vec<InlineImageHit> {
     let mut hits = Vec::new();
     for draw in draws {
@@ -155,11 +192,22 @@ pub(super) fn draw_placements(
         ) else {
             continue;
         };
-        if region.horizontal_overflow {
+        let focused = selected.is_some_and(|key| {
+            key.slot_index == draw.slot_index && key.logical_idx == draw.logical_idx
+        });
+        // 标签替代像素：自带标签（等待编码/超预算）或运行时横向越界。
+        let label = draw.label.is_some() || (draw.image.is_some() && region.horizontal_overflow);
+        if let Some(text) = &draw.label {
+            draw_status_label(buf, region.rect, text);
+        } else if region.horizontal_overflow {
             draw_overflow_label(buf, region.rect);
+        } else if let Some(image) = &draw.image {
+            image.render_rows(region.rect, usize::from(region.skip_rows), buf);
         } else {
-            draw.image
-                .render_rows(region.rect, usize::from(region.skip_rows), buf);
+            continue;
+        }
+        if focused {
+            draw_focus_marker(buf, clip, region.rect);
         }
         hits.push(InlineImageHit {
             rect: region.rect,
@@ -167,19 +215,18 @@ pub(super) fn draw_placements(
             vm_hash: draw.vm_hash,
             logical_idx: draw.logical_idx,
             source: draw.source.clone(),
-            label: region.horizontal_overflow,
+            label,
         });
     }
     hits
 }
 
-/// 横向越界时的可读状态标签（像素协议不画，避免被缩放到错误宽度）。
-fn draw_overflow_label(buf: &mut Buffer, rect: Rect) {
+/// 可读状态标签（调用方已按当前语言解析文案）：像素协议不画，避免错宽。
+fn draw_status_label(buf: &mut Buffer, rect: Rect, raw: &str) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
-    let raw = crate::i18n::tr("image-inline-too-wide");
-    let text = crate::kit::image_safety::sanitize_for_terminal(&raw);
+    let text = crate::kit::image_safety::sanitize_for_terminal(raw);
     if text.is_empty() {
         return;
     }
@@ -200,6 +247,31 @@ fn draw_overflow_label(buf: &mut Buffer, rect: Rect) {
         usize::from(rect.width),
         Style::default().fg(color),
     );
+}
+
+/// 键盘焦点标记：图片/标签首行左侧一格（正文列之外，不占用像素格）。
+fn draw_focus_marker(buf: &mut Buffer, clip: Rect, rect: Rect) {
+    if rect.x <= clip.x || rect.y < clip.top() || rect.y >= clip.bottom() {
+        return;
+    }
+    let color = peri_theme::atoms::THEME_ATOM
+        .state()
+        .read()
+        .semantic
+        .text
+        .primary;
+    buf.set_stringn(
+        rect.x.saturating_sub(1),
+        rect.y,
+        "\u{25b8}",
+        1,
+        Style::default().fg(color),
+    );
+}
+
+/// 横向越界时的可读状态标签（像素协议不画，避免被缩放到错误宽度）。
+fn draw_overflow_label(buf: &mut Buffer, rect: Rect) {
+    draw_status_label(buf, rect, &crate::i18n::tr("image-inline-too-wide"));
 }
 
 /// 跨帧持有一帧的放置与视口参数；绘制发生在 Paragraph 之后，避免被文字覆盖。
@@ -234,7 +306,14 @@ impl Hook for InlineImageDrawHook {
             area.width,
             area.height.min(frame.vis_height),
         );
-        let hits = draw_placements(drawer.buffer_mut(), clip, frame.scroll_y, &frame.placements);
+        let selected = *INLINE_ACTION_SELECTED.state().read();
+        let hits = draw_placements_selected(
+            drawer.buffer_mut(),
+            clip,
+            frame.scroll_y,
+            &frame.placements,
+            selected,
+        );
         *self.hits.write_no_update() = Arc::new(hits);
     }
 }

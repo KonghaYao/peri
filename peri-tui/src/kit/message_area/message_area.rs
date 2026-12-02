@@ -148,7 +148,8 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     let copy_buttons = hooks.use_state(Arc::<Vec<CopyButtonHit>>::default);
     // Mermaid「查看图」入口与当前选中的图（slot, fence 序号）。
     let mermaid_actions = hooks.use_state(Arc::<Vec<MermaidActionHit>>::default);
-    let mermaid_action = hooks.use_state(|| Option::<(usize, usize)>::None);
+    let mermaid_action =
+        hooks.use_state(|| Option::<(usize, super::transcript_action::TranscriptAction)>::None);
     // Mermaid 帧横向视口：每帧命中（条拖拽/滚轮）与拖拽态、重绘 tick。
     let mermaid_h_hits = hooks.use_state(Arc::<Vec<MermaidHScrollHit>>::default);
     let mermaid_h_drag = hooks.use_state(|| Option::<MermaidBarDrag>::None);
@@ -412,6 +413,8 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         vm_caches,
         mermaid_action,
         mermaid_h_tick,
+        scroll_state,
+        follow_bottom,
     );
 
     // [S2 单一事实源] 焦点同步已删除：外部清除（输入区点击 / session 复位）
@@ -478,7 +481,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
 
     // 内联图片调度（effect 边界——render body 只查表，不读文件不起线程）：
     // 只扫描当前可见 slot；请求去重/尺寸键/陈旧代理由 inline_image 缓存负责。
-    // deps 含可见范围、正文宽度与消息区高度：滚动/resize/内容变化时重新扫描。
+    // deps 含可见范围、正文宽度、消息区高度与 `cell_px`：resize/字体变化时重扫。
     //
     // 图片完成不再在 effect 里直接淘汰缓存：那会把「旧布局」一起丢掉，下一帧
     // 无法按正文源位置捕获阅读锚点。是否重排由 `Transcript::prepare` 在旧布局
@@ -514,6 +517,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
                 inline_image_process_cols,
                 inline_image_area_height,
                 inline_image_revision,
+                crate::kit::image_preview::cell_pixel_size(),
             ),
         );
     }

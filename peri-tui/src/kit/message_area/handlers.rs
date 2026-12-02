@@ -187,7 +187,7 @@ pub(super) fn register_mermaid_action_click(
     actions: State<Arc<Vec<MermaidActionHit>>>,
     view_models: AtomState<ViewModelsSnapshot>,
     vm_caches: State<Vec<VmCacheSlot>>,
-    mermaid_action: State<Option<(usize, usize)>>,
+    mermaid_action: State<Option<(usize, TranscriptAction)>>,
 ) {
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
         let Event::Mouse(mouse) = event else {
@@ -230,6 +230,7 @@ pub(super) fn register_mermaid_action_click(
         if identity == Some(hit.vm_hash) && still_same_fence {
             *mermaid_action.write() = None;
             crate::kit::mermaid::select_action(None);
+            super::inline_image_draw::select_action(None);
             crate::kit::mermaid::open_detail(
                 hit.key.clone(),
                 &hit.fence,
@@ -468,7 +469,7 @@ pub(super) fn register_entry_click(
     scrollbar_rect: Option<Rect>,
     gesture: State<Option<scroll::GesturePending>>,
     interaction_option: State<usize>,
-    mermaid_action: State<Option<(usize, usize)>>,
+    mermaid_action: State<Option<(usize, TranscriptAction)>>,
     text_sel: State<TextSelection>,
 ) {
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
@@ -524,6 +525,7 @@ pub(super) fn register_entry_click(
         *interaction_option.write() = 0;
         *mermaid_action.write() = None;
         crate::kit::mermaid::select_action(None);
+        super::inline_image_draw::select_action(None);
         // 持 VIEW_MODELS 写锁期间不再读其他可能被同一帧写入的 atom
         //（FOLD_OVERRIDES / SELECTED_SUBAGENT_ID 是独立锁）——键盘同模式。
         tracing::trace!(target: "frozen_diag", slot, "click: acquiring VIEW_MODELS write lock");
@@ -614,19 +616,27 @@ pub(super) fn register_scroll_events(
 // Space 切 Preview（写 FOLD_OVERRIDES + user_modified）；Esc 退出导航。
 
 // 键盘：Alt+Up/Down 移焦点；Enter/Space 切折叠（写覆盖表 + 当帧快照）；
-// Tab/←/→ 切换 pending interaction 选项、Enter 提交（§6.8）；
-// Esc 单层取消（退出导航）。仲裁见 focus_router::message_nav_accepts。
+// Tab/←/→ 切换 pending interaction 选项、Enter 提交（§6.8）；Tab 也循环
+// 消息内图片动作；Esc 单层取消（退出导航）。仲裁见 focus_router::message_nav_accepts。
+use super::transcript_action::{
+    TranscriptAction, action_sequence, cycle_action, open_selected_image,
+};
+
 pub(super) fn register_keyboard_nav(
     hooks: &mut Hooks,
     interaction_option: State<usize>,
     vm_caches: State<Vec<VmCacheSlot>>,
-    mermaid_action: State<Option<(usize, usize)>>,
+    mermaid_action: State<Option<(usize, TranscriptAction)>>,
     h_tick: State<u64>,
+    scroll_state: State<scroll::ScrollPos>,
+    follow_bottom: State<bool>,
 ) {
     let option_state = interaction_option;
     let caches_state = vm_caches;
     let action_state = mermaid_action;
     let h_tick_state = h_tick;
+    let scroll_for_action = scroll_state;
+    let follow_for_action = follow_bottom;
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
         let Event::Key(key) = event else {
             return EventResult::Ignored;
@@ -654,6 +664,7 @@ pub(super) fn register_keyboard_nav(
             *FOCUSED_ENTRY.state().write() = None;
             *action_state.write() = None;
             crate::kit::mermaid::select_action(None);
+            super::inline_image_draw::select_action(None);
             return EventResult::Consumed;
         }
         let focused = FOCUSED_ENTRY.state().read().is_some();
@@ -686,6 +697,7 @@ pub(super) fn register_keyboard_nav(
                 *option_state.write() = 0;
                 *action_state.write() = None;
                 crate::kit::mermaid::select_action(None);
+                super::inline_image_draw::select_action(None);
                 EventResult::Consumed
             }
             // [Slice 4 §6.8] Tab/←/→：焦点在 pending interaction block 时
@@ -719,7 +731,7 @@ pub(super) fn register_keyboard_nav(
                 // [Mermaid 横向视口] Tab 选中「查看图」后，←/→ 平移该图；
                 // 未选中图动作时保持 Ignored（不抢普通聊天滚动/文本选择）。
                 if matches!(key.code, KeyCode::Left | KeyCode::Right)
-                    && let Some((slot, index)) = *action_state.read()
+                    && let Some((slot, TranscriptAction::Mermaid(index))) = *action_state.read()
                     && Some(slot) == idx
                 {
                     let target = caches_state
@@ -743,33 +755,45 @@ pub(super) fn register_keyboard_nav(
                         return EventResult::Consumed;
                     }
                 }
-                // 消息导航态且回复含图：Tab 按文档顺序循环选中「查看图」。
-                if key.code == KeyCode::Tab {
-                    let count = idx
-                        .and_then(|slot| {
-                            caches_state
-                                .read()
-                                .get(slot)
-                                .map(|cache| cache.mermaid_fences.len())
-                        })
-                        .unwrap_or(0);
-                    if count > 0 {
-                        let slot = idx.unwrap_or(0);
+                // 消息导航态：Tab 按文档顺序循环选中「查看图」与可打开的内联图片
+                // （含等待编码/超预算的可读标签）。无焦点或无动作时放行给输入区。
+                if key.code == KeyCode::Tab
+                    && let Some(slot) = idx
+                {
+                    let sequence = caches_state
+                        .read()
+                        .get(slot)
+                        .map(action_sequence)
+                        .unwrap_or_default();
+                    if !sequence.is_empty() {
                         let current = action_state
                             .read()
                             .as_ref()
                             .filter(|(selected, _)| *selected == slot)
-                            .map(|(_, index)| *index);
-                        let next = crate::kit::mermaid::next_action(count, current);
-                        let next_key = next.and_then(|index| {
-                            caches_state
+                            .map(|(_, action)| *action);
+                        let next = cycle_action(&sequence, current);
+                        let next_key = match next {
+                            Some(TranscriptAction::Mermaid(index)) => caches_state
                                 .read()
                                 .get(slot)
                                 .and_then(|cache| cache.mermaid_fences.get(index))
-                                .map(|span| span.key.clone())
-                        });
-                        *action_state.write() = next.map(|index| (slot, index));
+                                .map(|span| span.key.clone()),
+                            _ => None,
+                        };
+                        let image_key = match next {
+                            Some(TranscriptAction::Image(index)) => caches_state
+                                .read()
+                                .get(slot)
+                                .and_then(|cache| cache.image_lines.get(index))
+                                .map(|info| super::inline_image_draw::InlineActionKey {
+                                    slot_index: slot,
+                                    logical_idx: info.logical_idx,
+                                }),
+                            _ => None,
+                        };
+                        *action_state.write() = next.map(|action| (slot, action));
                         crate::kit::mermaid::select_action(next_key);
+                        super::inline_image_draw::select_action(image_key);
                         return EventResult::Consumed;
                     }
                 }
@@ -789,47 +813,77 @@ pub(super) fn register_keyboard_nav(
                     // 图动作优先于折叠：仅在选中项仍属于当前焦点 entry 时打开。
                     if let Some(slot) = focused_slot {
                         let selection = *action_state.read();
-                        if let Some((selected_slot, index)) = selection
-                            && selected_slot == slot
-                        {
-                            let target = caches_state
-                                .read()
-                                .get(slot)
-                                .and_then(|cache| cache.mermaid_fences.get(index))
-                                .map(|span| {
-                                    (
-                                        span.key.clone(),
-                                        std::sync::Arc::clone(&span.fence),
-                                        span.width,
+                        match selection {
+                            // 内联图片（含可读标签）：与鼠标松手同一请求槽 + 阅读锚点。
+                            Some((selected_slot, action @ TranscriptAction::Image(_)))
+                                if selected_slot == slot =>
+                            {
+                                let follow = *follow_for_action.read();
+                                let scroll_y = scroll_for_action.read().offset();
+                                let focused_entry = FOCUSED_ENTRY.state().read().clone();
+                                let opened = {
+                                    let caches = caches_state.read();
+                                    open_selected_image(
+                                        slot,
+                                        action,
+                                        &caches,
+                                        scroll_y,
+                                        follow,
+                                        focused_entry.as_ref(),
                                     )
-                                });
-                            *action_state.write() = None;
-                            crate::kit::mermaid::select_action(None);
-                            if let Some((key, fence, width)) = target {
-                                let vm_hash = {
-                                    let handle = VIEW_MODELS.state();
-                                    let snapshot = handle.read();
-                                    snapshot.items.get(slot).map(|vm| match vm {
-                                        TuiRenderUnit::TuiAssistantBubble(bubble) => {
-                                            TuiAssistantBubble::stable_identity_hash(
-                                                &bubble.text,
-                                                bubble.reasoning.as_ref(),
-                                            )
-                                        }
-                                        _ => vm.content_hash(),
-                                    })
                                 };
-                                if let Some(vm_hash) = vm_hash {
-                                    crate::kit::mermaid::open_detail(
-                                        key,
-                                        &fence,
-                                        width,
-                                        Some(slot),
-                                        Some(vm_hash),
-                                    );
+                                *action_state.write() = None;
+                                super::inline_image_draw::select_action(None);
+                                if opened {
+                                    return EventResult::Consumed;
                                 }
+                                // 选中项已失效（图片被移除/列表变短）：清掉选择，
+                                // 继续走折叠/提交语义，不吞掉这次 Enter。
                             }
-                            return EventResult::Consumed;
+                            Some((selected_slot, TranscriptAction::Mermaid(index)))
+                                if selected_slot == slot =>
+                            {
+                                let target = caches_state
+                                    .read()
+                                    .get(slot)
+                                    .and_then(|cache| cache.mermaid_fences.get(index))
+                                    .map(|span| {
+                                        (
+                                            span.key.clone(),
+                                            std::sync::Arc::clone(&span.fence),
+                                            span.width,
+                                        )
+                                    });
+                                *action_state.write() = None;
+                                crate::kit::mermaid::select_action(None);
+                                super::inline_image_draw::select_action(None);
+                                if let Some((key, fence, width)) = target {
+                                    let vm_hash = {
+                                        let handle = VIEW_MODELS.state();
+                                        let snapshot = handle.read();
+                                        snapshot.items.get(slot).map(|vm| match vm {
+                                            TuiRenderUnit::TuiAssistantBubble(bubble) => {
+                                                TuiAssistantBubble::stable_identity_hash(
+                                                    &bubble.text,
+                                                    bubble.reasoning.as_ref(),
+                                                )
+                                            }
+                                            _ => vm.content_hash(),
+                                        })
+                                    };
+                                    if let Some(vm_hash) = vm_hash {
+                                        crate::kit::mermaid::open_detail(
+                                            key,
+                                            &fence,
+                                            width,
+                                            Some(slot),
+                                            Some(vm_hash),
+                                        );
+                                    }
+                                }
+                                return EventResult::Consumed;
+                            }
+                            _ => {}
                         }
                     }
                 }

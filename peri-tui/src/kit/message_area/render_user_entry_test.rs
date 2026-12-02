@@ -665,7 +665,7 @@ fn test_user_bubble_uploaded_image_without_payload_shows_meta_only() {
 }
 
 /// 多图总预算 24 行：首张占满单图上限 18 行后，剩余 6 行放不下第二张，
-/// 后续附件只显示 meta 行（不产生越界占位）。
+/// 后续附件输出 1 行可点击超预算标签 + meta 记录行（不产生越界像素占位）。
 #[test]
 #[serial_test::serial]
 fn test_user_bubble_image_total_budget_caps_multi_image() {
@@ -707,7 +707,17 @@ fn test_user_bubble_image_total_budget_caps_multi_image() {
         )),
         "多图总行数不得超过 24 行，实际 {rows}"
     );
-    assert_eq!(image_lines.len(), 1, "第二张起只显示 meta 行");
+    assert_eq!(
+        image_lines.len(),
+        3,
+        "第一张像素占位 + 后两张 1 行可点击超预算标签"
+    );
+    for info in &image_lines[1..] {
+        let placement = info.inline.as_ref().expect("超预算标签");
+        assert_eq!(placement.rows, 1, "超预算标签只占 1 行");
+        assert!(placement.image.is_none(), "标签不画像素");
+        assert!(placement.label.is_some(), "标签保留可读文案");
+    }
     let text = super::all_text(&lines);
     assert_eq!(
         text.matches("[Image] Image").count(),

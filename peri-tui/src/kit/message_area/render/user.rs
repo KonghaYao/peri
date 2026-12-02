@@ -151,7 +151,8 @@ pub(super) fn render_user_bubble_lines(
                     image_rows_left,
                 );
             }
-            let (_, take, _) = push_meta_body_lines(
+            // 记录行（名称 · 大小）始终渲染；行数不参与图片范围。
+            let _ = push_meta_body_lines(
                 &mut lines,
                 grid,
                 attachment_meta_text(attachment, index + 1),
@@ -161,15 +162,13 @@ pub(super) fn render_user_bubble_lines(
                 &mut total,
             );
             if inline_pixels {
-                // 图片占位（若有）在 meta 行之前；未就绪时 meta 行就是可见位置。
+                // 图片占位（若有）在 meta 行之前；未就绪时**没有**图片占位——meta
+                // 行不是图片范围。锚点记 0 行，图片完成后仍指向这条 meta 行
+                // （Inside/After 语义见 viewport_anchor）。
                 let rows = image_lines
                     .get(image_lines_before)
-                    .filter(|info| info.inline.is_some())
-                    .map_or(take, |info| {
-                        info.inline
-                            .as_ref()
-                            .map_or(take, |placement| usize::from(placement.rows))
-                    });
+                    .and_then(|info| info.inline.as_ref())
+                    .map_or(0, |placement| usize::from(placement.rows));
                 image_anchors.push(super::ImageAnchor {
                     logical_idx: anchor_start,
                     logical_rows: rows,
@@ -239,7 +238,8 @@ pub(super) fn render_user_bubble_lines(
                     cols: placement.cols,
                     rows: placement.rows,
                     x_offset: image_prefix.saturating_add(placement.x_offset),
-                    image: placement.image,
+                    image: Some(placement.image),
+                    label: None,
                     source: crate::kit::image_viewer::ViewerSourceId::File(url.clone()),
                 }),
             });
@@ -327,7 +327,8 @@ fn push_meta_body_lines(
 /// 上传附件 → 图片占位行（命中上传仓库且行预算够时）。
 ///
 /// 返回剩余图片行预算：未命中/编码中/失败时保持原值（只留 meta 行，不产生空白）；
-/// 行预算不足时同样跳过（后续图片继续尝试更小的图）。
+/// 有源但行预算不足时输出一行可点击状态标签（仍可打开查看器），并占用 1 行预算；
+/// 后续图片继续尝试更小的图。
 fn push_uploaded_image(
     lines: &mut Vec<Line<'static>>,
     image_lines: &mut Vec<ImageLineInfo>,
@@ -337,17 +338,39 @@ fn push_uploaded_image(
     prefix: u16,
     rows_left: u16,
 ) -> u16 {
-    if rows_left == 0 {
-        return rows_left;
-    }
     let Some(placement) = crate::kit::image_view::lookup(
         &crate::kit::image_view::ImageSource::Uploaded(attachment.upload_id()),
         budget,
     ) else {
         return rows_left;
     };
+    let source = crate::kit::image_viewer::ViewerSourceId::Uploaded(attachment.upload_id());
     if placement.rows == 0 || placement.rows > rows_left {
-        return rows_left;
+        // 有源但超出多图行预算：像素不画，保留可读标签与打开动作。
+        let sem = THEME_ATOM.state().read().semantic;
+        let logical_idx = lines.len();
+        let text = i18n::tr("image-inline-over-budget");
+        lines.push(super::helpers::prefixed_cont_line(
+            grid,
+            sem.text.secondary,
+            Line::from(Span::styled(
+                crate::truncate::truncate_to_width(&text, grid.content_width()),
+                Style::default().fg(sem.text.secondary),
+            )),
+        ));
+        image_lines.push(ImageLineInfo {
+            logical_idx,
+            path: String::new(),
+            managed: false,
+            size_text: String::new(),
+            inline: Some(super::InlineImagePlacement::status_label(
+                u16::try_from(grid.content_width()).unwrap_or(u16::MAX),
+                prefix,
+                text,
+                source,
+            )),
+        });
+        return rows_left.saturating_sub(1);
     }
     let sem = THEME_ATOM.state().read().semantic;
     let logical_idx = lines.len();
@@ -369,8 +392,9 @@ fn push_uploaded_image(
             cols: placement.cols,
             rows: placement.rows,
             x_offset: prefix.saturating_add(placement.x_offset),
-            image: placement.image,
-            source: crate::kit::image_viewer::ViewerSourceId::Uploaded(attachment.upload_id()),
+            image: Some(placement.image),
+            label: None,
+            source,
         }),
     });
     rows_left.saturating_sub(placement.rows)

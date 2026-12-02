@@ -10,7 +10,9 @@ use super::vm_cache_slot::VmCacheSlot;
 use crate::kit::atoms::ViewModelsSnapshot;
 use crate::kit::entry_render_cache::{EntryRenderContext, EntrySurface};
 use crate::kit::inline_image::single_budget;
-use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit};
+use crate::kit::tui_render_unit::{
+    TuiAssistantBubble, TuiRenderUnit, TuiUserBubble, UserAttachment,
+};
 use peri_theme::atoms::THEME_ATOM;
 
 fn context(area_height: u16) -> EntryRenderContext {
@@ -243,5 +245,90 @@ fn unrelated_image_completion_does_not_reflow_image_message() {
     assert!(
         harness.transcript.take_reflow_relocation().is_none(),
         "无关图片完成不得重排本条消息"
+    );
+}
+
+/// 上传附件 pending → ready：附件记录行不是图片占位，阅读位置不得漂到图片内部。
+///
+/// 回归点：未就绪时把 meta 记录行当作图片范围（1 行）会让 `Image{row 0}` 在图片
+/// 长高后映射到图片首行；锚点改为 0 行占位后，同一记录行仍是 `AfterImage{distance 0}`。
+#[test]
+#[serial_test::serial]
+fn user_attachment_pending_to_ready_keeps_record_row_at_top() {
+    crate::kit::atoms::init_atoms();
+    crate::i18n::init(Some("en"));
+    crate::kit::image_view::release_all_uploads();
+    let width = 80u16;
+    let height = 20u16;
+    let grid = GridSpec::grid_for(width);
+    let cols = u16::try_from(grid.content_width()).expect("content width fits u16");
+
+    use base64::Engine as _;
+    let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        800,
+        600,
+        image::Rgba([30, 120, 200, 255]),
+    ));
+    let mut bytes = Vec::new();
+    img.write_to(
+        &mut std::io::Cursor::new(&mut bytes),
+        image::ImageFormat::Png,
+    )
+    .expect("png fixture");
+    let payload = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let attachment = UserAttachment::from_base64_payload(&payload, "image/png");
+    let id = attachment.upload_id();
+    crate::kit::image_view::retain_upload(id, std::sync::Arc::from(payload.as_str()));
+
+    let vm = TuiRenderUnit::TuiUserBubble(TuiUserBubble::with_attachments(
+        "look at this".into(),
+        vec![attachment],
+    ));
+    let mut harness = Harness::new(vm, width, height);
+    // 第一帧：图片尚未编码，只有附件记录行。
+    let index = harness.prepare(0);
+    let record_row = harness.visual_row_of(&index, "[Image] Image 1");
+    let _ = harness.prepare(record_row);
+    assert!(
+        harness.transcript.take_reflow_relocation().is_none(),
+        "未就绪时布局稳定，不应重排"
+    );
+
+    assert!(
+        crate::kit::image_view::request_until_ready(
+            crate::kit::image_view::ImageSource::Uploaded(id),
+            single_budget(cols, height),
+            std::time::Duration::from_secs(10),
+        ),
+        "附件图片应能编码就绪"
+    );
+    let index = harness.prepare(record_row);
+    let relocation = harness
+        .transcript
+        .take_reflow_relocation()
+        .expect("图片就绪后必须产生阅读锚点重定位");
+    assert_eq!(relocation.from_offset, record_row);
+    let new_scroll = relocation
+        .target_for(false, record_row)
+        .expect("浏览态应落到新偏移");
+    assert!(
+        harness
+            .text_at(&index, new_scroll)
+            .contains("[Image] Image 1"),
+        "顶行仍是附件记录行（不漂到图片内部），实际 {:?}",
+        harness.text_at(&index, new_scroll)
+    );
+
+    // 图片确实画在记录行之前，证明断言不是「图片没长高」的巧合。
+    let cache = &harness.caches[0];
+    let image = cache
+        .image_lines
+        .iter()
+        .find_map(|info| info.inline.as_ref())
+        .expect("图片像素放置");
+    assert!(image.rows > 1);
+    assert!(
+        harness.slot_start(&index) + image.rows as usize <= new_scroll,
+        "记录行在图片之后"
     );
 }

@@ -162,7 +162,15 @@ impl VmCacheSlot {
             + self
                 .image_lines
                 .iter()
-                .map(|image| image.path.capacity() + image.size_text.capacity())
+                .map(|image| {
+                    image.path.capacity()
+                        + image.size_text.capacity()
+                        + image
+                            .inline
+                            .as_ref()
+                            .and_then(|inline| inline.label.as_ref())
+                            .map_or(0, String::capacity)
+                })
                 .sum::<usize>()
     }
 

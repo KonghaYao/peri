@@ -403,3 +403,67 @@ fn horizontal_overflow_draws_label_and_keeps_open_hit() {
         "可见区域应显示可读状态标签：{label:?}"
     );
 }
+
+/// 组件级链路：完成帧绘制 → Down 命中登记 → Up 结算 → 请求槽。
+///
+/// ratatui-kit 没有公开的事件 dispatch 入口（`Tree` 不对外），这里按生产顺序
+/// 直接驱动同一组函数（`draw_placements` → `press_at` → `release_at` →
+/// `capture_restore` → `request_open`）；hook 注册的闭包只做状态读写和这些调用。
+#[test]
+#[serial_test::serial]
+fn drawn_hit_flows_through_press_release_into_open_request() {
+    crate::kit::atoms::init_atoms();
+    crate::i18n::init(Some("en"));
+    crate::kit::image_view::release_all_uploads();
+    crate::kit::image_viewer_host::VIEWER_OPEN_REQUEST.set(None);
+
+    let dir = tempfile::tempdir().expect("inline image draw: tempdir must exist");
+    let source = red_png(&dir);
+    let width = 80u16;
+    let height = 14u16;
+    let grid = GridSpec::grid_for(width);
+    let cols = u16::try_from(grid.content_width()).expect("content width fits u16");
+    assert!(request_image(&source, cols, height));
+
+    let mut harness = Harness::new(message_with_image(&source), width, height);
+    let index = harness.layout(0, usize::from(height));
+    let placements = collect(&harness.caches, &index, 0, height);
+    assert_eq!(placements.len(), 1);
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    let hits = draw_placements(&mut buf, area, 0, &placements);
+    let hit = hits.first().expect("完成帧命中").clone();
+    let point = (hit.rect.x, hit.rect.y);
+
+    let press = super::inline_image_hit::press_at(&hits, point.0, point.1, 1, area, 0)
+        .expect("Down 应登记按压");
+    let target = super::inline_image_hit::release_at(
+        Some(&press),
+        &hits,
+        point.0,
+        point.1,
+        super::inline_image_hit::ReleaseContext {
+            session: 1,
+            area,
+            scroll_y: 0,
+            occluded: false,
+        },
+    )
+    .expect("同一目标松手应打开");
+
+    let restore = super::inline_image_hit::capture_restore(&harness.caches, 0, false, None);
+    crate::kit::image_viewer_host::request_open(target.source.clone(), restore);
+
+    let request = crate::kit::image_viewer_host::VIEWER_OPEN_REQUEST
+        .state()
+        .read()
+        .clone()
+        .expect("请求槽应写入打开请求");
+    assert_eq!(request.source, ViewerSourceId::File(source.clone()));
+    assert_eq!(
+        request.restore.anchor.as_ref().map(|a| a.entry.clone()),
+        Some(format!("0:{}", harness.caches[0].content_hash)),
+        "请求携带打开前的阅读锚点"
+    );
+    crate::kit::image_viewer_host::VIEWER_OPEN_REQUEST.set(None);
+}
