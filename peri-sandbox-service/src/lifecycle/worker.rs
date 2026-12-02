@@ -1,10 +1,15 @@
 //! worker 启动、就绪握手与停止。
 //!
-//! S2 只实现 `direct` launcher：`current_exe()` + 隐藏 `mcp-start`，经 stdio 做一次
-//! `initialize` / `tools/list` 作为 ready 证明。停止顺序固定为「取消上游客户端 →
-//! SIGTERM（整组）→ 超时 → `ProcessTree` 整组 SIGKILL → 退出确认」；无法证实退出
-//! 返回 [`WorkerStopError::unconfirmed`]，由 manager 标记 `stop_incomplete` 并阻止
-//! 自动重启。systemd / process-group / macOS provider 的真实拉起留给 S6。
+//! [`ProcessLauncher`] 是唯一的 launcher：program/argv/env 全部来自
+//! [`crate::lifecycle::launch::plan_for`]，因此 `PERI_SANDBOX_PROVIDER` 的选择结果与
+//! 实际 argv 不可能分叉。`direct` 用 `current_exe()` + 隐藏 `mcp-start`；其余 provider
+//! 先由 plan 指向 SRT CLI（systemd 时指向 `systemd-run`）。停止顺序固定为「取消上游
+//! 客户端 → SIGTERM（整组）→ 超时 → `ProcessTree` 整组 SIGKILL → 退出确认」；无法
+//! 证实退出返回 [`WorkerStopError::unconfirmed`]，由 manager 标记 `stop_incomplete`
+//! 并阻止自动重启。
+//!
+//! 隔离 provider 的启动前提（SRT CLI 可执行、`policy.json` 已生成、home 布局存在）在
+//! 拉起前检查；缺任何一项都返回 `start_failed` 且**不会**回落到 `direct`。
 //!
 //! S3 起 stdio 由 `UpstreamProxy` 的 rmcp client 持有，同时构造每沙箱的进程内
 //! `StreamableHttpService`；worker 本身协议仍由两侧协商，外层固定 2026-07-28。
@@ -26,6 +31,10 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
 
 use crate::errors::ErrorCode;
+use crate::lifecycle::launch::{
+    layout_for, plan_for, LaunchPlan, SandboxLayout, SrtRuntime, SystemdLimits,
+};
+use crate::lifecycle::provider::ProviderKind;
 use crate::mcp::backend::SandboxMcp;
 
 /// 启动相关 future 的统一装箱类型（避免引入 `async-trait`）。
@@ -137,8 +146,10 @@ impl WorkerStopError {
 /// 一次 worker 启动的输入。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerSpec {
-    /// `sbx_` 身份（只用于诊断与 argv 之外的日志）。
+    /// `sbx_` 身份（只用于诊断与 provider 命名）。
     pub sandbox_id: String,
+    /// 本次运行的 `run_` id（systemd unit 名使用；`direct` 忽略）。
+    pub run_id: String,
     /// 已创建的 `<root>/<sandboxId>/workspace`。
     pub workspace_path: PathBuf,
 }
@@ -187,45 +198,114 @@ pub struct LaunchedWorker {
     pub tool_definitions: Vec<Value>,
 }
 
-/// `direct` launcher：同一二进制的隐藏 `mcp-start`。
+/// 平台 launcher：argv 由 [`plan_for`] 唯一产出，停止统一走 [`ProcessTree`]。
 #[derive(Debug, Clone)]
-pub struct DirectLauncher {
+pub struct ProcessLauncher {
+    provider: ProviderKind,
     executable: PathBuf,
+    srt: Option<SrtRuntime>,
+    limits: SystemdLimits,
     startup_timeout: Duration,
     stop_timeout: Duration,
 }
 
-impl DirectLauncher {
-    /// 使用 `current_exe()`；失败即 `start_failed`。
-    pub fn new() -> Result<Self, LaunchError> {
+impl ProcessLauncher {
+    /// 使用 `current_exe()` 与已解析的 provider / SRT 入口。
+    pub fn new(provider: ProviderKind, srt: Option<SrtRuntime>) -> Result<Self, LaunchError> {
         let executable = std::env::current_exe().map_err(|error| {
             LaunchError::start_failed(format!("cannot resolve the current executable: {error}"))
         })?;
         Ok(Self {
+            provider,
             executable,
+            srt,
+            limits: SystemdLimits::default(),
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
         })
+    }
+
+    /// `direct` provider：不需要 SRT。
+    pub fn direct() -> Result<Self, LaunchError> {
+        Self::new(ProviderKind::Direct, None)
     }
 
     /// 显式可执行文件与超时（测试/诊断）。
     #[must_use]
     pub fn with_executable(
         executable: PathBuf,
+        provider: ProviderKind,
+        srt: Option<SrtRuntime>,
         startup_timeout: Duration,
         stop_timeout: Duration,
     ) -> Self {
         Self {
+            provider,
             executable,
+            srt,
+            limits: SystemdLimits::default(),
             startup_timeout,
             stop_timeout,
         }
+    }
+
+    /// `direct` 的显式可执行文件（冷态快照与冒烟测试）。
+    #[must_use]
+    pub fn direct_with_executable(
+        executable: PathBuf,
+        startup_timeout: Duration,
+        stop_timeout: Duration,
+    ) -> Self {
+        Self::with_executable(
+            executable,
+            ProviderKind::Direct,
+            None,
+            startup_timeout,
+            stop_timeout,
+        )
+    }
+
+    /// systemd transient unit 的资源额度（来自 settings profile；缺省用 Bun 默认）。
+    #[must_use]
+    pub fn with_systemd_limits(mut self, limits: SystemdLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// 同一二进制、同一超时的 `direct` 副本（冷态快照不经过隔离 provider）。
+    #[must_use]
+    pub fn direct_copy(&self) -> Self {
+        Self {
+            provider: ProviderKind::Direct,
+            executable: self.executable.clone(),
+            srt: None,
+            limits: self.limits.clone(),
+            startup_timeout: self.startup_timeout,
+            stop_timeout: self.stop_timeout,
+        }
+    }
+
+    /// 解析后的 provider（`serve` 的日志与测试断言使用）。
+    #[must_use]
+    pub fn provider(&self) -> ProviderKind {
+        self.provider
     }
 
     /// 将要执行的二进制。
     #[must_use]
     pub fn executable(&self) -> &Path {
         &self.executable
+    }
+
+    /// 该 spec 的实际启动形状；与 [`Self::start_with_report`] 使用同一函数。
+    pub fn plan(&self, spec: &WorkerSpec) -> Result<LaunchPlan, LaunchError> {
+        plan_for(
+            self.provider,
+            spec,
+            &self.executable,
+            self.srt.as_ref(),
+            &self.limits,
+        )
     }
 
     /// 启动并完成 `initialize` / `tools/list` 握手。
@@ -238,9 +318,18 @@ impl DirectLauncher {
                     spec.workspace_path.display()
                 ))
             })?;
-        let mut command = tokio::process::Command::new(&self.executable);
-        command.args(worker_args(&spec.workspace_path));
-        command.current_dir(&spec.workspace_path);
+        let plan = self.plan(&spec)?;
+        if plan.provider != ProviderKind::Direct {
+            let layout = layout_for(plan.provider, &spec)?;
+            prepare_isolated_layout(&layout, self.srt.as_ref()).await?;
+        }
+        let mut command = tokio::process::Command::new(&plan.program);
+        command.args(&plan.args);
+        command.current_dir(&plan.current_dir);
+        if let Some(env) = plan.env.as_ref() {
+            command.env_clear();
+            command.envs(env.iter().map(|(key, value)| (key, value)));
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -252,7 +341,7 @@ impl DirectLauncher {
         let mut child = command.spawn().map_err(|error| {
             LaunchError::start_failed(format!(
                 "cannot spawn the worker {}: {error}",
-                self.executable.display()
+                plan.program.display()
             ))
         })?;
         if let Err(error) = tree.attach(&child) {
@@ -350,6 +439,7 @@ impl DirectLauncher {
             target: STDERR_TARGET,
             event = "swarm_worker_ready",
             sandbox_id = %spec.sandbox_id,
+            provider = plan.provider.as_str(),
             pid = pid.unwrap_or_default(),
             server = %server.name,
             version = %server.version,
@@ -365,7 +455,7 @@ impl DirectLauncher {
     }
 }
 
-impl WorkerLauncher for DirectLauncher {
+impl WorkerLauncher for ProcessLauncher {
     fn start(&self, spec: WorkerSpec) -> WorkerFuture<'_, Result<Arc<dyn Worker>, LaunchError>> {
         Box::pin(async move {
             self.start_with_report(spec)
@@ -373,6 +463,60 @@ impl WorkerLauncher for DirectLauncher {
                 .map(|launched| launched.worker)
         })
     }
+}
+
+/// 隔离 provider 的启动前提：home 布局存在、SRT CLI 可执行、policy 已生成。
+///
+/// 任何一项缺失都返回 `start_failed`；这里刻意**不**回落到 `direct`——选择结果与
+/// 实际 argv 必须一致。policy 生成不在本服务范围（见任务契约待确认项），当前由部署
+/// 方在 `<root>/<sandboxId>/policy.json` 提供。
+async fn prepare_isolated_layout(
+    layout: &SandboxLayout,
+    srt: Option<&SrtRuntime>,
+) -> Result<(), LaunchError> {
+    let srt = srt.ok_or_else(|| {
+        LaunchError::start_failed(
+            "SRT CLI is not configured; refusing to launch an isolated provider directly",
+        )
+    })?;
+    for directory in [
+        &layout.home,
+        &layout.home.join(".config"),
+        &layout.home.join(".git-template"),
+        &layout.tmp,
+        &layout.tmp.join("claude"),
+    ] {
+        tokio::fs::create_dir_all(directory)
+            .await
+            .map_err(|error| {
+                LaunchError::start_failed(format!(
+                    "cannot create the sandbox home {}: {error}",
+                    directory.display()
+                ))
+            })?;
+    }
+    if !tokio::fs::metadata(srt.cli())
+        .await
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
+    {
+        return Err(LaunchError::start_failed(format!(
+            "SRT CLI is not an executable file: {}",
+            srt.cli().display()
+        )));
+    }
+    if !tokio::fs::metadata(&layout.policy)
+        .await
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
+    {
+        return Err(LaunchError::start_failed(format!(
+            "SRT policy is missing: {}; policy generation is not implemented in the native \
+             service yet (see spec pending item)",
+            layout.policy.display()
+        )));
+    }
+    Ok(())
 }
 
 /// worker 的固定 argv 形状（与 Bun provider 传给 Peri 的部分一致）。

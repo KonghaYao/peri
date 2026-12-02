@@ -14,7 +14,7 @@ use futures::StreamExt;
 use peri_sandbox::admin::{router, AdminState};
 use peri_sandbox::bindings::BindingsStore;
 use peri_sandbox::lifecycle::worker::{
-    DirectLauncher, Worker, WorkerFuture, WorkerLauncher, WorkerSpec, WorkerStopError,
+    ProcessLauncher, Worker, WorkerFuture, WorkerLauncher, WorkerSpec, WorkerStopError,
 };
 use peri_sandbox::lifecycle::{Manager, ManagerConfig};
 use peri_sandbox::mcp::cold::ColdSnapshot;
@@ -46,7 +46,7 @@ async fn fixture(idle_ms: u64, cold: ColdSnapshot) -> Fixture {
     let root = directory.path().join("sandboxes");
     std::fs::create_dir_all(&root).unwrap();
     let bindings = Arc::new(BindingsStore::load(&root).unwrap());
-    let launcher = Arc::new(DirectLauncher::with_executable(
+    let launcher = Arc::new(ProcessLauncher::direct_with_executable(
         worker_binary(),
         Duration::from_secs(45),
         Duration::from_secs(15),
@@ -159,8 +159,11 @@ async fn reserve(fixture: &Fixture, id: &str) {
 #[tokio::test]
 async fn cold_discovery_does_not_start_the_sandbox() {
     let binary = worker_binary();
-    let launcher =
-        DirectLauncher::with_executable(binary, Duration::from_secs(45), Duration::from_secs(15));
+    let launcher = ProcessLauncher::direct_with_executable(
+        binary,
+        Duration::from_secs(45),
+        Duration::from_secs(15),
+    );
     let cold_workspace = tempfile::tempdir().unwrap();
     let cold = ColdSnapshot::load(&launcher, cold_workspace.path().to_path_buf())
         .await

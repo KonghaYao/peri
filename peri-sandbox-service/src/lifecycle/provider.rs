@@ -1,9 +1,13 @@
 //! `PERI_SANDBOX_PROVIDER` 选择与 doctor 打印。
 //!
 //! `auto` 保持 Bun `providerFor` 的兼容映射（darwin→`macos-process-group`、
-//! linux→`systemd-user-unit`），并新增 `macos` 与 `direct` 两个显式值。S2 只有
-//! `direct` launcher 真正拉起 worker（本 bin + 隐藏 `mcp-start`）；systemd /
-//! process-group / macOS 隔离在 S6 接入。
+//! linux→`systemd-user-unit`），并新增 `macos` 与 `direct` 两个显式值。S6 起四类
+//! 真实 provider 都由 [`crate::lifecycle::launch`] 产出同一份 argv 形状：`direct`
+//! 直接拉起本 bin 的隐藏 `mcp-start`，其余三类经 SRT CLI 进入隔离环境。
+//!
+//! 资源额度是 provider 之间的实质差异：只有 `systemd-user-unit` 用 cgroup 强制
+//! CPU/内存/进程数上限；镜像默认的 `process-group` 与 macOS 进程组没有等价物。
+//! doctor 必须报出实际 provider 并显式提示这一差异（[`ProviderKind::resource_quota_warning`]）。
 
 use crate::config::PROVIDER_ENV;
 use crate::errors::{ErrorCode, SwarmError};
@@ -14,13 +18,13 @@ pub const DEFAULT_SELECTION: &str = "auto";
 /// provider 种类；`as_str` 与 Bun `SandboxProviderKind` 同名。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
-    /// 同一二进制直接拉起隐藏 `mcp-start`（本地/测试；S2 唯一可执行路径）。
+    /// 同一二进制直接拉起隐藏 `mcp-start`（本地/测试，无额外隔离）。
     Direct,
-    /// macOS 进程组（`sandbox-exec`，S6）。
+    /// macOS 进程组（SRT CLI + `sandbox-exec`）。
     MacosProcessGroup,
-    /// Linux systemd transient unit（S6）。
+    /// Linux systemd transient unit（SRT CLI + cgroup）。
     SystemdUserUnit,
-    /// Linux 进程组（镜像默认，S6）。
+    /// Linux 进程组（SRT CLI，镜像默认；无 cgroup 资源额度）。
     LinuxProcessGroup,
 }
 
@@ -34,6 +38,28 @@ impl ProviderKind {
             Self::SystemdUserUnit => "systemd-user-unit",
             Self::LinuxProcessGroup => "linux-process-group",
         }
+    }
+
+    /// 是否提供 cgroup 等价的硬资源额度（Bun 只有 `systemd-user-unit` 提供）。
+    #[must_use]
+    pub fn has_resource_limits(self) -> bool {
+        matches!(self, Self::SystemdUserUnit)
+    }
+
+    /// doctor 的差异提示：实际 provider 与 systemd 的额度差异。
+    ///
+    /// `auto` 的旧映射（Linux→systemd）与镜像默认 `process-group` 的冲突按设计
+    /// §10 处理：保留旧映射，由 doctor 报出实际值与这条告警，而不是改写选择语义。
+    #[must_use]
+    pub fn resource_quota_warning(self) -> Option<String> {
+        if self.has_resource_limits() {
+            return None;
+        }
+        Some(format!(
+            "resource quotas (CPU/memory/pids) are only enforced by the equivalent \
+             systemd-user-unit provider; {} runs without cgroup limits",
+            self.as_str()
+        ))
     }
 }
 

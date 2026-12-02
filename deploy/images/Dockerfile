@@ -156,6 +156,93 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=12 \
 # tini is PID 1 so the Bun service gets SIGTERM and can close every sandbox.
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/bun", "run", "/app/src/swarm/main.ts"]
 
+# ---------------------------------------------------------------------------
+# peri-sandbox-native: the Rust executor (peri-sandbox-service).
+#
+# Kept in its own build stage and image target so the existing Bun `peri-sandbox`
+# stage, its name and the `default` target stay untouched. The runtime reuses the
+# Bun base only for the SRT CLI (`@anthropic-ai/sandbox-runtime` is JavaScript);
+# the service and its workers are the single Rust binary.
+#
+# SRT policy generation is not implemented in the native service yet (task
+# contract pending item), so the deployment must provide
+# `<sandboxesRoot>/<sandboxId>/policy.json`. The image boots and serves
+# /healthz; without a policy, sandbox starts fail with `start_failed`.
+# ---------------------------------------------------------------------------
+FROM rust:1.99.0-bookworm AS rust-build-peri-sandbox-native
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        cmake \
+        curl \
+        patch \
+        pkg-config \
+        python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . .
+
+# Same patch cache, separate artifact: cargo-rmcp-patched.sh needs python3 and
+# patches/; the target mount stays out of the image and only /out is copied.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    ./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox \
+    && mkdir -p /out \
+    && cp target/release/peri-sandbox /out/
+
+FROM oven/bun:1.4.5-debian AS peri-sandbox-native
+
+# process-group provider tools: SRT runs bwrap, relays its proxy over socat,
+# executes its policy shell with bash and scans mandatory-deny paths with
+# ripgrep. git is a workspace tool; tini reaps the service.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash \
+        bubblewrap \
+        ca-certificates \
+        curl \
+        git \
+        ripgrep \
+        socat \
+        tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 perisbx \
+    && useradd --uid 10001 --gid 10001 --home-dir /var/lib/peri-sandbox \
+        --create-home --shell /usr/sbin/nologin perisbx \
+    && mkdir -p /var/lib/peri-sandbox/s \
+    && chown -R 10001:10001 /var/lib/peri-sandbox \
+    && chmod 700 /var/lib/peri-sandbox /var/lib/peri-sandbox/s
+
+WORKDIR /app
+
+# Only the SRT package tree is needed; the Bun swarm service is not run here.
+# `--ignore-scripts` keeps installs free of postinstall side effects.
+COPY npm-packages/peri-sandbox/package.json npm-packages/peri-sandbox/bun.lock ./
+RUN bun install --frozen-lockfile --production --ignore-scripts
+
+COPY --from=rust-build-peri-sandbox-native /out/peri-sandbox /usr/local/bin/peri-sandbox
+COPY deploy/images/peri-sandbox-srt.sh /usr/local/bin/peri-sandbox-srt
+
+RUN chmod 0755 /usr/local/bin/peri-sandbox /usr/local/bin/peri-sandbox-srt
+
+USER 10001:10001
+# Same single-letter root as the Bun image: SRT proxy sockets live under
+# <home>/tmp and the AF_UNIX path limit is 108 bytes (see the peri-sandbox
+# stage above).
+ENV HOME=/var/lib/peri-sandbox \
+    PERI_SANDBOX_PROVIDER=process-group \
+    PERI_SANDBOX_SRT_CLI=/usr/local/bin/peri-sandbox-srt \
+    PERI_SWARM_SANDBOXES_ROOT=/var/lib/peri-sandbox/s
+EXPOSE 8081
+
+HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=12 \
+    CMD curl -fsS http://127.0.0.1:8081/healthz || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/peri-sandbox", "serve"]
+
 # 安装候选 Vault SRT patch；预置私桥与出站 CA 的独立挂载点。
 FROM peri-sandbox AS peri-sandbox-vaults
 

@@ -200,6 +200,12 @@ impl BindAddress {
             format!("{}:{}", self.hostname, self.port)
         }
     }
+
+    /// 是否 loopback 三值之一（`doctor` 的 bind/token 检查使用）。
+    #[must_use]
+    pub fn is_loopback(&self) -> bool {
+        LOOPBACK_HOSTS.contains(&self.hostname.as_str())
+    }
 }
 
 fn invalid_bind(value: &str) -> SwarmError {

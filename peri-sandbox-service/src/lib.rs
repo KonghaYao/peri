@@ -7,10 +7,11 @@
 //! MCP 转发（S3）已在进程内接入；文件桥读取（S4）与写入（S5：准入、每目标串行、
 //! 锚定原子写、删除屏障）均已注册。
 //!
-//! S2 的生命周期：`reserve` 只写绑定、不建目录；`ensure` 用 single-flight 启动
-//! 同一二进制的隐藏 `mcp-start`（direct launcher），完成 `initialize`/`tools/list`
-//! 后标记 `ready`；idle 回收与 `DELETE` 走同一 close 路径，保留数据目录与
-//! `lastRunId`。Vault 私有桥与裸机切换不在本 crate 范围。
+//! 生命周期：`reserve` 只写绑定、不建目录；`ensure` 用 single-flight 启动
+//! worker，argv 由 `lifecycle::launch::plan_for` 按 `PERI_SANDBOX_PROVIDER`
+//! 产出（`direct` 为同一二进制的隐藏 `mcp-start`，其余经 SRT CLI），完成
+//! `initialize`/`tools/list` 后标记 `ready`；idle 回收与 `DELETE` 走同一 close
+//! 路径，保留数据目录与 `lastRunId`。Vault 私有桥与裸机切换不在本 crate 范围。
 //!
 //! 兼容基线是 Bun 的 `swarm/{main,server,manager,bindings,errors}.ts`：错误体恒为
 //! `{error:{code,message}}`，响应头固定 `application/json; charset=utf-8`，

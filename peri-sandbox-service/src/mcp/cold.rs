@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 
 use crate::errors::{ErrorCode, SwarmError};
-use crate::lifecycle::worker::{DirectLauncher, WorkerSpec};
+use crate::lifecycle::worker::{ProcessLauncher, WorkerSpec};
 use crate::mcp::MCP_PROTOCOL_VERSION;
 
 /// 冷态应答。
@@ -46,7 +46,7 @@ impl ColdSnapshot {
     /// 用同一二进制的短命 worker 取一次 `initialize` / `tools/list`。
     ///
     /// 临时工作区只用于满足 `mcp-start --workspace` 的目录约束；取完即删。
-    pub async fn load_for_service(launcher: &DirectLauncher) -> Result<Self, SwarmError> {
+    pub async fn load_for_service(launcher: &ProcessLauncher) -> Result<Self, SwarmError> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -71,10 +71,11 @@ impl ColdSnapshot {
     }
 
     /// 用同一二进制的短命 worker 取一次 `initialize` / `tools/list`。
-    pub async fn load(launcher: &DirectLauncher, workspace: PathBuf) -> Result<Self, SwarmError> {
+    pub async fn load(launcher: &ProcessLauncher, workspace: PathBuf) -> Result<Self, SwarmError> {
         let launched = launcher
             .start_with_report(WorkerSpec {
                 sandbox_id: "sbx_cold_snapshot".to_owned(),
+                run_id: "run_cold_snapshot".to_owned(),
                 workspace_path: workspace,
             })
             .await

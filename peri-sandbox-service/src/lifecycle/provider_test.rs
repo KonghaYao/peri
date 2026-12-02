@@ -66,3 +66,21 @@ fn unknown_selection_lists_every_accepted_value() {
         .contains("auto, systemd, process-group, macos or direct"));
     assert!(error.message().contains("docker"));
 }
+
+#[test]
+fn only_systemd_provides_cgroup_resource_quotas() {
+    assert!(ProviderKind::SystemdUserUnit.has_resource_limits());
+    assert!(ProviderKind::SystemdUserUnit
+        .resource_quota_warning()
+        .is_none());
+    for kind in [
+        ProviderKind::Direct,
+        ProviderKind::MacosProcessGroup,
+        ProviderKind::LinuxProcessGroup,
+    ] {
+        assert!(!kind.has_resource_limits(), "{kind:?}");
+        let warning = kind.resource_quota_warning().unwrap();
+        assert!(warning.contains("systemd-user-unit"), "{warning}");
+        assert!(warning.contains(kind.as_str()), "{warning}");
+    }
+}

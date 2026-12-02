@@ -25,6 +25,7 @@ use crate::errors::{ErrorCode, SwarmError};
 use crate::lifecycle::worker::{Worker, WorkerLauncher, WorkerSpec};
 
 mod description;
+pub mod launch;
 pub mod provider;
 pub mod worker;
 
@@ -32,6 +33,7 @@ use description::{binding_description, format_timestamp, Reservation};
 pub use description::{
     CloseOutcome, SandboxDescription, SandboxFailure, SandboxState, SwarmIdleSweepResult,
 };
+pub use launch::{SrtRuntime, SystemdLimits};
 pub use provider::{select_provider, ProviderKind};
 
 type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
@@ -274,6 +276,7 @@ impl Manager {
         let run_id = new_run_id();
         let spec = WorkerSpec {
             sandbox_id: reservation.sandbox_id.clone(),
+            run_id: run_id.clone(),
             workspace_path: workspace,
         };
         let worker = match self.inner.launcher.start(spec).await {

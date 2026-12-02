@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use peri_sandbox::lifecycle::worker::{DirectLauncher, LaunchFailureCode, WorkerSpec};
+use peri_sandbox::lifecycle::worker::{LaunchFailureCode, ProcessLauncher, WorkerSpec};
 
 fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_peri-sandbox"))
@@ -13,6 +13,7 @@ fn binary() -> PathBuf {
 fn spec(workspace: &std::path::Path) -> WorkerSpec {
     WorkerSpec {
         sandbox_id: "sbx_0123456789abcdef0123456789abcdef".to_owned(),
+        run_id: "run_0123456789abcdef01234567".to_owned(),
         workspace_path: workspace.to_path_buf(),
     }
 }
@@ -22,8 +23,11 @@ async fn direct_launcher_completes_initialize_and_tools_list() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = directory.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let launcher =
-        DirectLauncher::with_executable(binary(), Duration::from_secs(30), Duration::from_secs(5));
+    let launcher = ProcessLauncher::direct_with_executable(
+        binary(),
+        Duration::from_secs(30),
+        Duration::from_secs(5),
+    );
     let launched = launcher.start_with_report(spec(&workspace)).await.unwrap();
     assert_eq!(launched.server.name, "peri");
     assert!(
@@ -43,8 +47,11 @@ async fn direct_launcher_reports_a_worker_that_exits_early() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = directory.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let launcher =
-        DirectLauncher::with_executable(false_path, Duration::from_secs(5), Duration::from_secs(2));
+    let launcher = ProcessLauncher::direct_with_executable(
+        false_path,
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+    );
     let error = launcher
         .start_with_report(spec(&workspace))
         .await

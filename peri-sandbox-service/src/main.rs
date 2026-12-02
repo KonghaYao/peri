@@ -18,8 +18,9 @@ use peri_sandbox::bindings::BindingsStore;
 use peri_sandbox::config::{prepare_sandboxes_root, ServeConfig};
 use peri_sandbox::errors::{ErrorCode, SwarmError};
 use peri_sandbox::idle::{sweep_interval, Sweeper};
+use peri_sandbox::lifecycle::launch::{srt_runtime_from_env, SRT_SECCOMP_FLAG};
 use peri_sandbox::lifecycle::provider::{selection_from_env, ProviderKind};
-use peri_sandbox::lifecycle::worker::{DirectLauncher, WorkerLauncher};
+use peri_sandbox::lifecycle::worker::{ProcessLauncher, WorkerLauncher};
 use peri_sandbox::lifecycle::{select_provider, Manager, ManagerConfig};
 use peri_sandbox::mcp_start;
 
@@ -55,8 +56,8 @@ fn main() -> ExitCode {
             }
         };
     }
-    if command == OsStr::new("--srt-apply-seccomp") {
-        return not_implemented("--srt-apply-seccomp", "SRT 库入口 PR");
+    if command == OsStr::new(SRT_SECCOMP_FLAG) {
+        return not_implemented(SRT_SECCOMP_FLAG, "SRT 库入口 PR");
     }
     if args.next().is_some() {
         eprintln!("peri-sandbox: {command:?} 不接受参数\n{USAGE}");
@@ -96,18 +97,23 @@ fn serve() -> ExitCode {
         Ok(provider) => provider,
         Err(error) => return failed(&error),
     };
-    let launcher = match DirectLauncher::new() {
+    let srt = match srt_runtime_from_env() {
+        Ok(srt) => srt,
+        Err(error) => return failed(&error),
+    };
+    let launcher = match ProcessLauncher::new(provider, srt.clone()) {
         Ok(launcher) => Arc::new(launcher),
         Err(error) => return failed(&error),
     };
     let worker_launcher: Arc<dyn WorkerLauncher> = launcher.clone();
-    if provider != ProviderKind::Direct {
-        // S2 只有 direct launcher；真实 systemd/process-group/macOS 隔离在 S6。
+    if provider != ProviderKind::Direct && srt.is_none() {
+        // 不回落 direct：选择结果与 argv 必须一致。缺少 SRT CLI 时每个 ensure 都会
+        // 以 start_failed 明确失败；doctor 会把这一项报成 unsupported。
         tracing::warn!(
-            event = "swarm_provider_unavailable",
-            selected = provider.as_str(),
-            launcher = "direct",
-            "isolation provider is not implemented yet; launching workers directly"
+            event = "swarm_provider_unconfigured",
+            provider = provider.as_str(),
+            launcher = "srt",
+            "isolation provider is selected but its SRT CLI is not configured; starts will fail"
         );
     }
     let manager = match Manager::new(ManagerConfig {
@@ -128,7 +134,9 @@ fn serve() -> ExitCode {
             return failed(&format!("cannot build the Tokio runtime: {error}"));
         }
     };
-    match runtime.block_on(serve_until_shutdown(config, root, manager, launcher)) {
+    // 冷态快照始终用同一二进制的 direct 形状：它不是沙箱实例，不经过隔离 provider。
+    let cold_launcher = launcher.direct_copy();
+    match runtime.block_on(serve_until_shutdown(config, root, manager, cold_launcher)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => failed(&error),
     }
@@ -138,10 +146,10 @@ async fn serve_until_shutdown(
     config: ServeConfig,
     root: PathBuf,
     manager: Manager,
-    launcher: Arc<DirectLauncher>,
+    cold_launcher: ProcessLauncher,
 ) -> Result<(), SwarmError> {
     // 冷态工具面在开始监听前取一次；失败直接拒绝启动（快照是 MCP 的对外契约）。
-    let cold = peri_sandbox::mcp::cold::ColdSnapshot::load_for_service(&launcher).await?;
+    let cold = peri_sandbox::mcp::cold::ColdSnapshot::load_for_service(&cold_launcher).await?;
     let addresses = config.bind.socket_addrs()?;
     let listener = tokio::net::TcpListener::bind(addresses.as_slice())
         .await
