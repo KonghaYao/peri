@@ -2,9 +2,9 @@ use super::BgLiveDetail;
 use super::BgLiveStatus;
 use super::FIELD_BYTES;
 use super::HashMap;
-use super::PREVIEW_BYTES;
 use super::STREAM_BYTES;
 use super::TuiRenderUnit;
+use crate::kit::subagent_preview::BACKGROUND;
 
 use crate::kit::tui_render_unit::TuiAssistantBubble;
 
@@ -50,7 +50,7 @@ fn active_tasks_share_a_body_budget_without_losing_control_identity() {
         map.values()
             .map(BgLiveDetail::preview_reserved)
             .sum::<usize>()
-            <= PREVIEW_BYTES
+            <= BACKGROUND.pool_bytes
     );
     assert!(map["task-0"].preview_omitted);
     assert!(!map["task-99"].nested_units.is_empty());

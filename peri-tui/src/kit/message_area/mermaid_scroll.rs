@@ -3,8 +3,6 @@
 //! 事件仲裁与消息区其它点击一致：注册在 scroll handler 之前，命中条/帧区域
 //! 才 Consumed；普通聊天滚动与文本选择不受影响。
 
-use std::sync::Arc;
-
 use peri_tui_components::h_viewport::WHEEL_COLS;
 use ratatui_kit::crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui_kit::prelude::*;
@@ -122,13 +120,10 @@ pub(super) fn mermaid_arrow_delta(code: KeyCode) -> Option<i32> {
 
 pub(super) fn register_mermaid_hscroll_events(
     hooks: &mut Hooks,
-    hits: State<Arc<Vec<MermaidHScrollHit>>>,
+    hits: State<super::surface_interaction::RichHits>,
     drag: State<Option<MermaidBarDrag>>,
     tick: State<u64>,
 ) {
-    let hits_state = hits;
-    let drag_state = drag;
-    let tick_state = tick;
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
         let Event::Mouse(mouse) = event else {
             return EventResult::Ignored;
@@ -136,34 +131,38 @@ pub(super) fn register_mermaid_hscroll_events(
         if mouse_router::is_occluded() {
             return EventResult::Ignored;
         }
-        // 终端丢失左键 release 后只剩移动事件：清掉悬空的拖拽态。
-        if matches!(mouse.kind, MouseEventKind::Moved) {
-            *drag_state.write_no_update() = None;
-            return EventResult::Ignored;
-        }
-        if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
-            return if drag_state.write_no_update().take().is_some() {
+        match handle_mouse(&mouse, &hits.read().horizontal, &mut drag.write_no_update()) {
+            Some(changed) => {
+                if changed {
+                    let next = tick.read().wrapping_add(1);
+                    *tick.write() = next;
+                }
                 EventResult::Consumed
-            } else {
-                EventResult::Ignored
-            };
+            }
+            None => EventResult::Ignored,
         }
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-            *drag_state.write_no_update() = None;
-            let current = hits_state.read();
-            let Some(hit) = current
+    });
+}
+
+/// Both transcript surfaces use the geometry from their own last completed frame.
+pub(super) fn handle_mouse(
+    mouse: &ratatui_kit::crossterm::event::MouseEvent,
+    hits: &[MermaidHScrollHit],
+    drag: &mut Option<MermaidBarDrag>,
+) -> Option<bool> {
+    match mouse.kind {
+        MouseEventKind::Moved => {
+            *drag = None;
+            None
+        }
+        MouseEventKind::Up(MouseButton::Left) => drag.take().map(|_| false),
+        MouseEventKind::Down(MouseButton::Left) => {
+            *drag = None;
+            let hit = hits
                 .iter()
-                .find(|hit| hit.bar_contains(mouse.column, mouse.row))
-            else {
-                return EventResult::Ignored;
-            };
-            let Some(bar) = hit.bar else {
-                return EventResult::Ignored;
-            };
-            let Some(cell) = hit.track_cell(mouse.column) else {
-                return EventResult::Ignored;
-            };
-            // 按在 thumb 上抓取相对位置；按在轨道上让 thumb 以指针为中心跳过去。
+                .find(|hit| hit.bar_contains(mouse.column, mouse.row))?;
+            let bar = hit.bar?;
+            let cell = hit.track_cell(mouse.column)?;
             let (grab, offset) = match bar.grab(cell) {
                 Some(grab) => (grab, None),
                 None => {
@@ -171,7 +170,7 @@ pub(super) fn register_mermaid_hscroll_events(
                     (grab, Some(bar.offset_for(cell.saturating_sub(grab))))
                 }
             };
-            *drag_state.write_no_update() = Some(MermaidBarDrag {
+            *drag = Some(MermaidBarDrag {
                 key: hit.key.clone(),
                 x_start: hit.x_start,
                 bar,
@@ -181,8 +180,8 @@ pub(super) fn register_mermaid_hscroll_events(
                 layout_width: hit.layout_width,
                 offset_policy: hit.offset_policy,
             });
-            if let Some(offset) = offset
-                && set_position(
+            Some(offset.is_some_and(|offset| {
+                set_position(
                     &hit.key,
                     offset,
                     hit.viewport,
@@ -190,67 +189,41 @@ pub(super) fn register_mermaid_hscroll_events(
                     hit.layout_width,
                     hit.offset_policy,
                 )
-            {
-                // [TRAP] 先读后写：同一 parking_lot 状态的 read guard 不能跨 write。
-                let next = tick_state.read().wrapping_add(1);
-                *tick_state.write() = next;
-            }
-            return EventResult::Consumed;
+            }))
         }
-        if matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left)) {
-            let active = drag_state.read().clone();
-            let Some(active) = active else {
-                return EventResult::Ignored;
-            };
+        MouseEventKind::Drag(MouseButton::Left) => {
+            let active = drag.as_ref()?;
             let cell = usize::from(
                 mouse
                     .column
                     .saturating_sub(active.x_start.saturating_add(1)),
             );
-            // 轨道几何与抓取偏移来自按下时的快照：指针与 thumb 的相对抓取关系不变。
             let offset = active.bar.offset_for(cell.saturating_sub(active.grab));
-            // 缩放会重排帧并更换 layout_width / 上界：写入必须用**当前 hit** 的口径，
-            // 否则 limu 的 `ResetOnReflow` 会把旧世代的写入归零、滑块卡在起点。
-            let current = hits_state.read();
-            let geometry = drag_geometry(&active, &current);
-            if set_position(
+            let geometry = drag_geometry(active, hits);
+            Some(set_position(
                 &active.key,
                 offset,
                 geometry.viewport,
                 geometry.max_offset,
                 geometry.layout_width,
                 geometry.offset_policy,
-            ) {
-                let next = tick_state.read().wrapping_add(1);
-                *tick_state.write() = next;
-            }
-            return EventResult::Consumed;
+            ))
         }
-        let Some(delta) =
-            mermaid_wheel_delta(mouse.kind, mouse.modifiers.contains(KeyModifiers::SHIFT))
-        else {
-            return EventResult::Ignored;
-        };
-        let current = hits_state.read();
-        let Some(hit) = current
-            .iter()
-            .find(|hit| hit.contains(mouse.column, mouse.row))
-        else {
-            return EventResult::Ignored;
-        };
-        if scroll_step(
-            &hit.key,
-            delta,
-            hit.viewport,
-            hit.max_offset,
-            hit.layout_width,
-            hit.offset_policy,
-        ) {
-            let next = tick_state.read().wrapping_add(1);
-            *tick_state.write() = next;
+        kind => {
+            let delta = mermaid_wheel_delta(kind, mouse.modifiers.contains(KeyModifiers::SHIFT))?;
+            let hit = hits
+                .iter()
+                .find(|hit| hit.contains(mouse.column, mouse.row))?;
+            Some(scroll_step(
+                &hit.key,
+                delta,
+                hit.viewport,
+                hit.max_offset,
+                hit.layout_width,
+                hit.offset_policy,
+            ))
         }
-        EventResult::Consumed
-    });
+    }
 }
 
 #[cfg(test)]

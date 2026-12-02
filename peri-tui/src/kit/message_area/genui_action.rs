@@ -39,6 +39,7 @@ impl PressedGenuiKey {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct GenUiButtonHit {
     row: u16,
     x_start: u16,
@@ -47,6 +48,7 @@ pub(super) struct GenUiButtonHit {
     button: GenUiButtonInfo,
 }
 
+#[cfg(test)]
 pub(super) fn button_hits(
     caches: &[VmCacheSlot],
     snapshot: &ViewModelsSnapshot,
@@ -55,8 +57,26 @@ pub(super) fn button_hits(
     scroll_y: usize,
     index: &SlotIndex,
 ) -> Vec<GenUiButtonHit> {
+    content_button_hits(
+        caches,
+        snapshot,
+        super::artifact_hits::content_area(area),
+        height,
+        scroll_y,
+        index,
+    )
+}
+
+pub(super) fn content_button_hits(
+    caches: &[VmCacheSlot],
+    snapshot: &ViewModelsSnapshot,
+    area: Rect,
+    height: u16,
+    scroll_y: usize,
+    index: &SlotIndex,
+) -> Vec<GenUiButtonHit> {
     let mut hits = Vec::new();
-    let width = area.width.saturating_sub(1);
+    let width = area.width;
     if width == 0 {
         return hits;
     }
@@ -72,7 +92,7 @@ pub(super) fn button_hits(
         };
         let slot_start = index.slot_visual_start(slot_index).unwrap_or(0);
         let mut vm_hash = None;
-        for button in &slot.genui_buttons {
+        for button in slot.entry.genui_buttons() {
             for (visual, start, end) in super::artifact_hits::genui_button_rows(
                 button,
                 lines.as_ref(),
@@ -112,7 +132,7 @@ pub(super) fn button_hits(
 }
 
 pub(super) struct PressedOverlay {
-    pub(super) hits: State<Arc<Vec<GenUiButtonHit>>>,
+    pub(super) hits: State<super::surface_interaction::RichHits>,
     pub(super) pressed: State<Option<PressedGenuiKey>>,
     pub(super) area: Option<Rect>,
 }
@@ -124,13 +144,12 @@ impl Hook for PressedOverlay {
             return;
         }
         if let Some(key) = self.pressed.read().as_ref() {
-            let theme = peri_theme::atoms::THEME_ATOM.state();
-            draw_pressed(drawer.buffer_mut(), &self.hits.read(), key, &theme.read());
+            self.hits.read().draw_pressed(drawer.buffer_mut(), key);
         }
     }
 }
 
-fn draw_pressed(
+pub(super) fn draw_pressed(
     buffer: &mut Buffer,
     hits: &[GenUiButtonHit],
     key: &PressedGenuiKey,
@@ -165,30 +184,7 @@ pub(super) fn validate_press(pressed: State<Option<PressedGenuiKey>>, hits: &[Ge
     }
 }
 
-pub(super) fn register_click(
-    hooks: &mut Hooks,
-    hits: State<Arc<Vec<GenUiButtonHit>>>,
-    view_models: AtomState<ViewModelsSnapshot>,
-    pressed: State<Option<PressedGenuiKey>>,
-) {
-    // 必须先于文本选择注册，按钮点击不能同时成为拖选起点。
-    hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
-        dispatch_click(
-            &event,
-            &hits.read(),
-            &view_models.read(),
-            crate::kit::mouse_router::is_occluded(),
-            |key| {
-                let was_pressed = pressed.read().is_some();
-                if key.is_some() || was_pressed {
-                    *pressed.write() = key.cloned();
-                }
-            },
-        )
-    });
-}
-
-fn press_cancelled(event: &Event) -> bool {
+pub(super) fn press_cancelled(event: &Event) -> bool {
     matches!(event, Event::FocusLost | Event::Resize(..))
         || matches!(event, Event::Mouse(mouse) if matches!(
             mouse.kind,
@@ -202,40 +198,28 @@ fn press_cancelled(event: &Event) -> bool {
         ))
 }
 
-fn dispatch_click(
-    event: &Event,
-    hits: &[GenUiButtonHit],
-    snapshot: &ViewModelsSnapshot,
-    occluded: bool,
-    set_pressed: impl FnOnce(Option<&PressedGenuiKey>),
-) -> EventResult {
-    if occluded || press_cancelled(event) {
-        set_pressed(None);
-        return EventResult::Ignored;
+impl GenUiButtonHit {
+    pub(super) fn at(&self, column: u16, row: u16) -> bool {
+        hit_test(row, column, self.row, self.x_start, self.x_end)
     }
-    let Event::Mouse(mouse) = event else {
-        return EventResult::Ignored;
-    };
-    if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
-        return EventResult::Ignored;
+
+    pub(super) fn current(&self, snapshot: &ViewModelsSnapshot) -> bool {
+        let key = &self.key;
+        key.epoch == BRIDGE_RESET_COUNTER.get() && snapshot.items.get(key.slot_index).is_some_and(|vm| {
+            matches!(vm, TuiRenderUnit::TuiAssistantBubble(bubble)
+                if TuiAssistantBubble::stable_identity_hash(&bubble.text, bubble.reasoning.as_ref()) == key.vm_hash)
+        })
     }
-    let Some(hit) = hits
-        .iter()
-        .find(|hit| hit_test(mouse.row, mouse.column, hit.row, hit.x_start, hit.x_end))
-    else {
-        set_pressed(None);
-        return EventResult::Ignored;
-    };
-    let key = &hit.key;
-    let matched = key.epoch == BRIDGE_RESET_COUNTER.get() && snapshot.items.get(key.slot_index).is_some_and(|vm| {
-        matches!(vm, TuiRenderUnit::TuiAssistantBubble(bubble)
-            if TuiAssistantBubble::stable_identity_hash(&bubble.text, bubble.reasoning.as_ref()) == key.vm_hash)
-    });
-    set_pressed(matched.then_some(key));
-    if matched {
-        dispatch_action(&hit.button);
+
+    pub(super) fn target(
+        &self,
+        caches: &[VmCacheSlot],
+        snapshot: &ViewModelsSnapshot,
+    ) -> Option<(PressedGenuiKey, GenUiButtonInfo)> {
+        let lines = caches.get(self.key.slot_index)?.lines.as_ref()?;
+        (self.current(snapshot) && self.key.source.ptr_eq(&Arc::downgrade(lines)))
+            .then(|| (self.key.clone(), self.button.clone()))
     }
-    EventResult::Consumed
 }
 
 /// 执行 GenUI 按钮动作——主时间线与 SubAgent 面板共用的唯一分发点。

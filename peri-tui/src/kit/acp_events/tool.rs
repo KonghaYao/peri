@@ -141,12 +141,12 @@ pub(super) fn handle_tool_ended(state: &mut BridgeState, te: &TuiToolEnded) {
             if omitted {
                 state.current_turn.mark_subagent_preview_omitted(agent_id);
             }
-            // 子 Agent 预览只有文本路径，不接收工具图片载荷。
-            let _ended = state.current_turn.end_subagent_tool(
+            let _ended = state.current_turn.end_subagent_tool_with_images(
                 agent_id,
                 &te.tool_id,
                 output.to_owned(),
                 te.is_error,
+                || crate::kit::inline_image::retain_tool_result_images(te),
             );
             state.variant = 1;
             state.phase = SessionPhase::PromptRunning;
@@ -156,14 +156,11 @@ pub(super) fn handle_tool_ended(state: &mut BridgeState, te: &TuiToolEnded) {
             state.complete_todo_if_current(&te.tool_id, te.is_error)
         }
     } else {
-        // 只有顶层工具卡展示图片：载荷在此登记进上传仓库，视图模型只保留摘要。
-        let images = retain_tool_images(&te.images);
-        let ended = state.current_turn.end_tool(
+        let ended = state.current_turn.end_tool_with_images(
             &te.tool_id,
             te.output_summary.clone(),
             te.is_error,
-            images,
-            te.images_omitted,
+            || crate::kit::inline_image::retain_tool_result_images(te),
         );
         // 取消/挂起会把仍在运行的工具卡整段归档；迟到终点必须同步已归档单元，
         // 不能留下永久 running 的卡片或过期字节账目。
@@ -414,24 +411,6 @@ fn complete_archived_tool_card(
 }
 
 use crate::kit::atoms::BG_AGENT_IDS;
-
-use crate::kit::image_view::UploadId;
-
-/// 登记工具图片载荷并返回身份列表（事件边界调用）。
-///
-/// 只保留渲染上限 [`crate::kit::inline_image::TOOL_IMAGE_MAX`] 张：更后面的图片
-/// 不会被请求或绘制，注册进上传仓库只会白占内存。
-fn retain_tool_images(images: &[crate::kit::stream_data::TuiToolImage]) -> Vec<UploadId> {
-    images
-        .iter()
-        .take(crate::kit::inline_image::TOOL_IMAGE_MAX)
-        .map(|image| {
-            let id = UploadId::from_payload(&image.base64, &image.mime_type);
-            crate::kit::image_view::retain_upload(id, std::sync::Arc::from(image.base64.as_str()));
-            id
-        })
-        .collect()
-}
 
 use crate::kit::stream_data::TuiToolEnded;
 

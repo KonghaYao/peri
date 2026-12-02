@@ -1185,3 +1185,28 @@ fn subagent_group_constructor_maps_status_and_hash_once() {
     assert!(running.is_running && !running.is_error);
     assert_eq!(running.fold, FoldState::Collapsed);
 }
+
+#[test]
+fn child_digest_handles_shared_tails_middle_changes_and_eviction() {
+    use super::{SubAgentProjection, TuiRenderUnit, TuiUserBubble};
+    let item = |n| TuiRenderUnit::TuiUserBubble(TuiUserBubble::new(format!("body {n}")));
+    let mut digest = SubAgentProjection::default();
+    let mut units: im::Vector<_> = (0..128).map(item).collect();
+    let full = |items: &im::Vector<TuiRenderUnit>| {
+        items.iter().fold(0, |h, item| {
+            super::hash::tui_hash_combine(h, item.content_hash())
+        })
+    };
+    assert_eq!(digest.child_hash(None, &units), full(&units));
+    let before = units.clone();
+    units.push_back(item(128));
+    assert_eq!(digest.child_hash(Some(&before), &units), full(&units));
+    units.set(47, item(200));
+    assert_eq!(digest.child_hash(None, &units), full(&units));
+    let before = units.clone();
+    units.truncate(2);
+    assert_eq!(digest.child_hash(Some(&before), &units), full(&units));
+    units.clear();
+    assert_eq!(digest.child_hash(None, &units), 0);
+    assert_eq!(digest.reserved_bytes(), 0);
+}

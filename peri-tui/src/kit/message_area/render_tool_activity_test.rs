@@ -110,7 +110,11 @@ fn test_shell_presentation_keeps_tool_chain_and_full_command() {
         command_line.contains("$ cd /tmp && grep -n target Cargo.toml | head -5"),
         "第二行保留完整命令: {command_line:?}"
     );
-    let semantic = super::super::tool_card::projected_tool_header_text(&card, &grid);
+    let semantic = super::super::tool_card::projected_tool_header_text(
+        &crate::kit::entry_render_cache::RenderEnv::current(),
+        &card,
+        &grid,
+    );
     assert!(
         semantic.contains("grep | head"),
         "语义复制保留工具链: {semantic:?}"

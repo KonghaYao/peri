@@ -32,13 +32,13 @@ const NARROW: &str = "graph TD\nA-->B";
 fn context_with(surface: EntrySurface) -> crate::kit::entry_render_cache::EntryRenderContext {
     crate::kit::atoms::init_atoms();
     crate::i18n::init(Some("en"));
-    crate::kit::entry_render_cache::EntryRenderContext {
-        theme: Arc::clone(&THEME_ATOM.state().read()),
-        language: crate::kit::atoms::LANG_VERSION.get(),
+    crate::kit::entry_render_cache::EntryRenderContext::capture(
+        Arc::clone(&THEME_ATOM.state().read()),
+        crate::kit::atoms::LANG_VERSION.get(),
         surface,
-        occurrence: 0,
-        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
-    }
+        0,
+        crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
+    )
 }
 
 fn bubble(source: &str) -> TuiRenderUnit {
@@ -148,7 +148,7 @@ fn removing_the_tail_keeps_the_bar_row_and_hits() {
     let chat_hits = build_mermaid_hscroll_hits(&chat.caches, &chat_index, Some(area), 40, 0);
     let chat_hit = chat_hits.first().expect("wide chat frame registers a hit");
     let chat_bar_row = chat_hit.bar_row.expect("bar row inside viewport");
-    let chat_span = chat.caches[0].mermaid_fences[0].clone();
+    let chat_span = chat.caches[0].entry.artifacts.mermaid_fences[0].clone();
     let chat_view = chat_span.h_view.expect("wide frame");
     assert_eq!(
         chat_span.logical.end - chat_span.logical.start,
@@ -170,13 +170,13 @@ fn removing_the_tail_keeps_the_bar_row_and_hits() {
         .first()
         .expect("wide detail frame registers a hit");
     let detail_bar_row = detail_hit.bar_row.expect("bar row inside viewport");
-    let detail_view = detail.caches[0].mermaid_fences[0]
+    let detail_view = detail.caches[0].entry.artifacts.mermaid_fences[0]
         .h_view
         .expect("wide frame");
     let detail_text = slot_text(&detail.caches[0]);
     assert!(
-        detail_text.contains("still streaming"),
-        "detail keeps the tail: {detail_text}"
+        !detail_text.contains("still streaming"),
+        "the child timeline matches the main inline preview: {detail_text}"
     );
 
     assert_eq!(chat_bar_row, detail_bar_row, "尾部有无不得改变条行号");
@@ -227,6 +227,14 @@ fn render_slot(slot: &VmCacheSlot, width: u16) -> Buffer {
     terminal.backend().buffer().clone()
 }
 
+#[ratatui_kit::component]
+fn TimelineWithPreviewWorker() -> impl Into<ratatui_kit::prelude::AnyElement<'static>> {
+    // Finish the preceding frame's work while its viewport still owns the fence.
+    crate::kit::mermaid::drain_preview_jobs_now();
+    let grid = GridSpec::grid_for(40);
+    ratatui_kit::element!(super::MessageArea(grid: grid))
+}
+
 #[test]
 #[serial_test::serial]
 fn mounted_message_area_paints_the_bar_in_a_real_buffer() {
@@ -242,20 +250,11 @@ fn mounted_message_area_paints_the_bar_in_a_real_buffer() {
         items: vec![bubble(WIDE)].into(),
     };
 
-    let grid = GridSpec::grid_for(40);
-    let _ = ratatui_kit::test_util::render_frames(
-        ratatui_kit::element!(super::MessageArea(grid: grid)),
-        40,
-        40,
-        2,
-    );
-    // 首次渲染登记/排队预览；无后台 worker 时同步重建，有 worker 时排空后再渲染。
-    crate::kit::mermaid::drain_preview_jobs_now();
     let buffer = ratatui_kit::test_util::render_frames(
-        ratatui_kit::element!(super::MessageArea(grid: grid)),
+        ratatui_kit::element!(TimelineWithPreviewWorker()),
         40,
         40,
-        2,
+        4,
     );
 
     let rows: Vec<String> = (0..buffer.area.height)
@@ -280,6 +279,8 @@ fn painted_bar_matches_hit_geometry_and_drags_to_both_ends() {
     let index = harness.layout();
     let slot = &harness.caches[0];
     let span = slot
+        .entry
+        .artifacts
         .mermaid_fences
         .first()
         .expect("assistant bubble has one fence");
@@ -376,7 +377,7 @@ fn wheel_and_arrow_steps_share_the_visible_hit_region() {
     let mut harness = Harness::new(WIDE, 40);
     let index = harness.layout();
     let slot = &harness.caches[0];
-    let span = &slot.mermaid_fences[0];
+    let span = &slot.entry.artifacts.mermaid_fences[0];
     let view = span.h_view.expect("wide frame");
     let content = view.viewport + view.max_offset;
     let width = harness.grid.line_width();
@@ -452,10 +453,12 @@ fn state_survives_history_replay_and_normal_width_has_no_hit() {
     crate::kit::mermaid::select_limu_policy_for_test();
     let mut harness = Harness::new(WIDE, 40);
     let index = harness.layout();
-    let view = harness.caches[0].mermaid_fences[0]
+    let view = harness.caches[0].entry.artifacts.mermaid_fences[0]
         .h_view
         .expect("wide frame");
-    let key = harness.caches[0].mermaid_fences[0].key.clone();
+    let key = harness.caches[0].entry.artifacts.mermaid_fences[0]
+        .key
+        .clone();
     let kept = 12.min(view.max_offset);
     assert!(crate::kit::mermaid::set_h(
         &key,
@@ -482,7 +485,7 @@ fn state_survives_history_replay_and_normal_width_has_no_hit() {
         ),
         kept
     );
-    let replay_view = replay.caches[0].mermaid_fences[0]
+    let replay_view = replay.caches[0].entry.artifacts.mermaid_fences[0]
         .h_view
         .expect("replay wide frame");
     assert_eq!(replay_view.max_offset, view.max_offset, "同一帧几何");
@@ -512,7 +515,11 @@ fn state_survives_history_replay_and_normal_width_has_no_hit() {
     let mut narrow = Harness::new(NARROW, 40);
     let narrow_index = narrow.layout();
     let narrow_slot = &narrow.caches[0];
-    assert!(narrow_slot.mermaid_fences[0].h_view.is_none());
+    assert!(
+        narrow_slot.entry.artifacts.mermaid_fences[0]
+            .h_view
+            .is_none()
+    );
     let buffer = render_slot(narrow_slot, narrow.grid.line_width());
     let area = Rect::new(0, 0, narrow.grid.line_width(), buffer.area.height);
     assert!(
@@ -601,7 +608,7 @@ fn wide_sequence_frame_registers_a_bar_at_narrow_widths() {
     crate::kit::mermaid::select_limu_policy_for_test();
     let mut harness = Harness::new(SEQUENCE, 32);
     let index = harness.layout();
-    let span = &harness.caches[0].mermaid_fences[0];
+    let span = &harness.caches[0].entry.artifacts.mermaid_fences[0];
     let view = span.h_view.expect("32 列放不下 sequence 的 40 列自然宽");
     assert!(view.max_offset > 0);
     assert_eq!(

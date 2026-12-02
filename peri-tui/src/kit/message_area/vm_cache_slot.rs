@@ -1,10 +1,6 @@
-#[cfg(test)]
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::render;
-use super::render::ImageLineInfo;
 use super::scroll;
 use super::selection::WrappedLineInfo;
 pub(super) fn read_render_snapshot() -> (
@@ -26,30 +22,6 @@ pub(super) fn read_render_snapshot() -> (
         Some("persistent-clone-and-publication"),
     );
     (snapshot, publication)
-}
-
-/// 计算 palette 中影响 markdown 渲染的关键字段哈希。
-/// 当主题切换时，hash 变化 → 触发 vm_caches 重建 → markdown 色值更新。
-#[cfg(test)]
-pub(super) fn palette_markdown_key(
-    p: &ratatui_kit::prelude::Palette,
-    surface_sunken: ratatui_kit::ratatui::style::Color,
-    markdown_text: ratatui_kit::ratatui::style::Color,
-) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    p.fg.hash(&mut h);
-    p.bg.hash(&mut h);
-    p.fg_dim.hash(&mut h);
-    p.accent.hash(&mut h);
-    p.surface.hash(&mut h);
-    surface_sunken.hash(&mut h);
-    markdown_text.hash(&mut h);
-    p.border.hash(&mut h);
-    p.success.hash(&mut h);
-    p.warning.hash(&mut h);
-    p.error.hash(&mut h);
-    p.info.hash(&mut h);
-    h.finish()
 }
 
 /// 计算可滚动内容的视觉高度。
@@ -106,25 +78,17 @@ pub(super) fn trace_elapsed(phase: &str, elapsed: std::time::Duration, detail: O
 pub(crate) use crate::kit::entry_render_cache::MarkdownLineCache;
 
 #[derive(Default)]
-pub(super) struct VmCacheSlot {
+pub(crate) struct VmCacheSlot {
     pub(super) content_hash: u64,
     pub(super) variant: Option<std::mem::Discriminant<crate::kit::tui_render_unit::TuiRenderUnit>>,
-    pub(super) entry: crate::kit::entry_render_cache::EntryRenderCache,
+    pub(crate) entry: crate::kit::entry_render_cache::EntryRenderCache,
     pub(super) lines: Option<Arc<super::selection::SlotLines>>,
-    pub(super) wrap_map: Arc<Vec<WrappedLineInfo>>,
+    pub(crate) wrap_map: Arc<Vec<WrappedLineInfo>>,
     pub(super) wrap_width: u16,
-    pub(super) visual_rows: usize,
+    pub(crate) visual_rows: usize,
     /// Part of the measured geometry, retained even when the heavy render entry is evicted.
     pub(super) layout_transition: Option<super::grid::ZoneTransition>,
     pub(super) anchor_token: Option<crate::kit::history_window::WindowUnitToken>,
-    pub(super) copy_button: Option<render::CopyButtonInfo>,
-    pub(super) interaction: Option<render::InteractionLayout>,
-    pub(super) image_lines: Vec<ImageLineInfo>,
-    /// 图片在消息逻辑行中的位置（含未就绪/降级标签）；阅读锚点使用。
-    pub(super) image_anchors: Vec<render::ImageAnchor>,
-    pub(super) genui_buttons: Vec<peri_tui_components::genui::GenUiButtonInfo>,
-    /// 本消息内的 Mermaid 围栏及其逻辑行范围（视口调度与阅读锚点共用）。
-    pub(super) mermaid_fences: Vec<crate::kit::mermaid::FenceSpan>,
 }
 
 impl VmCacheSlot {
@@ -133,57 +97,18 @@ impl VmCacheSlot {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        let mut seen = crate::kit::retained_bytes::SeenAllocations::default();
-        self.entry.retained_bytes_with(&mut seen)
+        self.entry.retained_bytes()
             + self
                 .lines
                 .as_ref()
                 .map_or(0, |lines| lines.retained_metadata_bytes())
             + self.wrap_map.capacity() * std::mem::size_of::<WrappedLineInfo>()
-            + self.interaction.as_ref().map_or(0, |layout| {
-                layout.option_rows.capacity() * std::mem::size_of::<usize>()
-                    + layout.option_cols.capacity() * std::mem::size_of::<Option<(u16, u16)>>()
-            })
-            + self.genui_buttons.capacity()
-                * std::mem::size_of::<peri_tui_components::genui::GenUiButtonInfo>()
-            + self
-                .genui_buttons
-                .iter()
-                .map(|button| {
-                    button.label.capacity()
-                        + button.action.retained_bytes()
-                        + button.parsed.as_ref().map_or(0, |parsed| {
-                            seen.account_arc_with(parsed, || parsed.retained_bytes())
-                        })
-                })
-                .sum::<usize>()
-            + self.image_lines.capacity() * std::mem::size_of::<ImageLineInfo>()
-            + self.image_anchors.capacity() * std::mem::size_of::<render::ImageAnchor>()
-            + self
-                .image_lines
-                .iter()
-                .map(|image| {
-                    image.path.capacity()
-                        + image.size_text.capacity()
-                        + image
-                            .inline
-                            .as_ref()
-                            .and_then(|inline| inline.label.as_ref())
-                            .map_or(0, String::capacity)
-                })
-                .sum::<usize>()
     }
 
-    pub(super) fn evict(&mut self) {
+    pub(crate) fn evict(&mut self) {
         self.entry.evict();
         self.lines = None;
         self.wrap_map = Arc::default();
-        self.copy_button = None;
-        self.interaction = None;
-        self.image_lines = Vec::new();
-        self.image_anchors = Vec::new();
-        self.genui_buttons = Vec::new();
-        self.mermaid_fences = Vec::new();
     }
 }
 
@@ -253,24 +178,4 @@ fn test_markdown_line_cache_hit_with_empty_placeholder_keeps_cached_lines() {
 
     assert_eq!(cache.stable.len(), 1);
     assert_eq!(cache.stable[0].lines.len(), 1);
-}
-
-#[test]
-fn test_markdown_key_tracks_text_color_and_code_background() {
-    use ratatui_kit::ratatui::style::Color;
-
-    let palette = ratatui_kit::prelude::Palette::default();
-    let original = palette_markdown_key(&palette, Color::Black, Color::White);
-    assert_ne!(
-        original,
-        palette_markdown_key(&palette, Color::Black, Color::Green)
-    );
-    assert_ne!(
-        original,
-        palette_markdown_key(&palette, Color::Blue, Color::White)
-    );
-    assert_eq!(
-        original,
-        palette_markdown_key(&palette, Color::Black, Color::White)
-    );
 }

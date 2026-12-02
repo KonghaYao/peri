@@ -8,7 +8,6 @@ use super::grid::GridSpec;
 use super::hits::{
     CopyButtonHit, ImageHoverState, ImageLineHit, InteractionOptionHit, MermaidActionHit,
 };
-use super::mermaid_scroll::{mermaid_arrow_delta, scroll_step};
 use super::vm_cache_slot::VmCacheSlot;
 
 use super::props::ScrollbarFields;
@@ -122,46 +121,10 @@ pub(super) fn register_keepgoing_click(
 // [Why 每次渲染重建] ratatui-kit 的 use_event_handler 闭包每帧重新注册（当帧值），
 // copy_buttons State 由渲染 body 后部 write_no_update 更新——事件分发时读到的
 // 是最近一帧的按钮位置（与 keepgoing 一致）。
-pub(super) fn register_copy_click(
-    hooks: &mut Hooks,
-    copy_buttons: State<Arc<Vec<CopyButtonHit>>>,
-    view_models: AtomState<ViewModelsSnapshot>,
-) {
-    hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
-        let Event::Mouse(mouse) = event else {
-            return EventResult::Ignored;
-        };
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
-            return EventResult::Ignored;
-        }
-        // 弹窗/面板遮挡时不响应（与 status_bar / scroll handler 一致）
-        if mouse_router::is_occluded() {
-            return EventResult::Ignored;
-        }
-        let (x, y) = (mouse.column, mouse.row);
-        let hits = copy_buttons.read();
-        let Some(hit) = hits
-            .iter()
-            .find(|h| y == h.row && x >= h.x_start && x < h.x_end)
-        else {
-            return EventResult::Ignored;
-        };
-        // 读取最新 VM 文本：校验 hash 防 Rewind/Reset 后索引错位。
-        // [LOW-5] assistant 用稳定身份 hash 比对（排除时变 duration——
-        // 运行中 bubble 的 content_hash 每秒漂移，跨秒点击偶发拒绝）；
-        // 其余类型沿用 content_hash。
-        let snapshot = view_models.read();
-        let text = copy_text_for_hit(&snapshot, hit);
-        drop(snapshot);
-        if let Some(text) = text {
-            super::selection::copy_to_clipboard(text);
-        }
-        // 命中按钮（即使 VM 不匹配）也 Consumed——防止点击落到文本选区逻辑
-        EventResult::Consumed
-    });
-}
-
-fn copy_text_for_hit(snapshot: &ViewModelsSnapshot, hit: &CopyButtonHit) -> Option<String> {
+pub(super) fn copy_text_for_hit(
+    snapshot: &ViewModelsSnapshot,
+    hit: &CopyButtonHit,
+) -> Option<String> {
     let vm = snapshot.items.get(hit.slot_index)?;
     let identity = match vm {
         TuiRenderUnit::TuiAssistantBubble(data) => {
@@ -182,65 +145,25 @@ mod copy_tests;
 // ── Mermaid「查看图」点击 ──
 // 动作行是围栏最后一行；点击范围与视觉行映射由渲染帧写入。打开前校验
 // slot 身份与当前 cache 中的 fence key/source，避免 Rewind/重排后指向旧图。
-pub(super) fn register_mermaid_action_click(
-    hooks: &mut Hooks,
-    actions: State<Arc<Vec<MermaidActionHit>>>,
-    view_models: AtomState<ViewModelsSnapshot>,
-    vm_caches: State<Vec<VmCacheSlot>>,
-    action_selection: State<Option<(usize, TranscriptAction)>>,
-) {
-    hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
-        let Event::Mouse(mouse) = event else {
-            return EventResult::Ignored;
-        };
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
-            return EventResult::Ignored;
+pub(super) fn mermaid_hit_current(
+    hit: &MermaidActionHit,
+    snapshot: &ViewModelsSnapshot,
+    caches: &[VmCacheSlot],
+) -> bool {
+    let identity = snapshot.items.get(hit.slot_index).map(|vm| match vm {
+        TuiRenderUnit::TuiAssistantBubble(bubble) => {
+            TuiAssistantBubble::stable_identity_hash(&bubble.text, bubble.reasoning.as_ref())
         }
-        if mouse_router::is_occluded() {
-            return EventResult::Ignored;
-        }
-        let (x, y) = (mouse.column, mouse.row);
-        let hits = actions.read();
-        let Some(hit) = hits
-            .iter()
-            .find(|hit| y == hit.row && x >= hit.x_start && x < hit.x_end)
-        else {
-            return EventResult::Ignored;
-        };
-        let identity = view_models
-            .read()
-            .items
-            .get(hit.slot_index)
-            .map(|vm| match vm {
-                TuiRenderUnit::TuiAssistantBubble(bubble) => {
-                    TuiAssistantBubble::stable_identity_hash(
-                        &bubble.text,
-                        bubble.reasoning.as_ref(),
-                    )
-                }
-                _ => vm.content_hash(),
-            });
-        let still_same_fence = vm_caches.read().get(hit.slot_index).is_some_and(|slot| {
-            slot.mermaid_fences.iter().any(|span| {
+        _ => vm.content_hash(),
+    });
+    identity == Some(hit.vm_hash)
+        && caches.get(hit.slot_index).is_some_and(|slot| {
+            slot.entry.artifacts.mermaid_fences.iter().any(|span| {
                 span.key == hit.key
                     && span.fence.source == hit.fence.source
                     && span.fence.raw == hit.fence.raw
             })
-        });
-        if identity == Some(hit.vm_hash) && still_same_fence {
-            *action_selection.write() = None;
-            crate::kit::mermaid::select_action(None);
-            super::inline_image_draw::select_action(None);
-            crate::kit::mermaid::open_detail(
-                hit.key.clone(),
-                &hit.fence,
-                hit.width,
-                Some(hit.slot_index),
-                Some(hit.vm_hash),
-            );
-        }
-        EventResult::Consumed
-    });
+        })
 }
 
 // ── `↓ New output` 指示器点击（§8.1：滚回底部并恢复跟随）──
@@ -625,7 +548,7 @@ use super::transcript_action::{
 pub(super) fn register_keyboard_nav(
     hooks: &mut Hooks,
     interaction_option: State<usize>,
-    vm_caches: State<Vec<VmCacheSlot>>,
+    vm_caches: State<super::TimelineStore>,
     action_selection: State<Option<(usize, TranscriptAction)>>,
     h_tick: State<u64>,
     scroll_state: State<scroll::ScrollPos>,
@@ -730,30 +653,12 @@ pub(super) fn register_keyboard_nav(
                 }
                 // [Mermaid 横向视口] Tab 选中「查看图」后，←/→ 平移该图；
                 // 未选中图动作时保持 Ignored（不抢普通聊天滚动/文本选择）。
-                if matches!(key.code, KeyCode::Left | KeyCode::Right)
-                    && let Some((slot, TranscriptAction::Mermaid(index))) = *action_state.read()
-                    && Some(slot) == idx
+                let selected = action_state.read().filter(|(slot, _)| Some(*slot) == idx);
+                if super::transcript_action::pan_selected(key.code, &caches_state.read(), selected)
                 {
-                    let target = caches_state
-                        .read()
-                        .get(slot)
-                        .and_then(|cache| cache.mermaid_fences.get(index))
-                        .and_then(|span| span.h_view.map(|view| (span.key.clone(), view)));
-                    if let Some((fence_key, h_view)) = target {
-                        let delta = mermaid_arrow_delta(key.code)
-                            .expect("the match arm only handles Left/Right");
-                        scroll_step(
-                            &fence_key,
-                            delta,
-                            h_view.viewport,
-                            h_view.max_offset,
-                            h_view.layout_width,
-                            h_view.offset_policy,
-                        );
-                        let next = h_tick_state.read().wrapping_add(1);
-                        *h_tick_state.write() = next;
-                        return EventResult::Consumed;
-                    }
+                    let next = h_tick_state.read().wrapping_add(1);
+                    *h_tick_state.write() = next;
+                    return EventResult::Consumed;
                 }
                 // 消息导航态：Tab 按文档顺序循环选中「查看图」与可打开的内联图片
                 // （含等待编码/超预算的可读标签）。无焦点或无动作时放行给输入区。
@@ -778,14 +683,11 @@ pub(super) fn register_keyboard_nav(
                     if let MessageNavPlan::Select { slot, action } =
                         plan_message_nav(key.code, idx, selection, &sequence)
                     {
-                        let fence_key = match action {
-                            TranscriptAction::Mermaid(index) => caches_state
-                                .read()
-                                .get(slot)
-                                .and_then(|cache| cache.mermaid_fences.get(index))
-                                .map(|span| span.key.clone()),
-                            TranscriptAction::Image(_) => None,
-                        };
+                        let fence_key = super::transcript_action::fence_for(
+                            &caches_state.read(),
+                            Some((slot, action)),
+                        )
+                        .map(|span| span.key.clone());
                         *action_state.write() = Some((slot, action));
                         crate::kit::mermaid::select_action(fence_key);
                         super::inline_image_draw::select_action(action.image_key());
@@ -837,7 +739,7 @@ pub(super) fn register_keyboard_nav(
                             let target = caches_state
                                 .read()
                                 .get(slot)
-                                .and_then(|cache| cache.mermaid_fences.get(index))
+                                .and_then(|cache| cache.entry.artifacts.mermaid_fences.get(index))
                                 .map(|span| {
                                     (
                                         span.key.clone(),

@@ -301,6 +301,7 @@ fn sixel_open_request_is_denied_with_text_status() {
     let mut host = ViewerHost::new();
     let _ = host.open_request(
         &ViewerOpenRequest {
+            detail_owner: None,
             seq: 1,
             source: ViewerSourceId::File("/tmp/demo.png".to_string()),
             restore: restore(),
@@ -333,6 +334,7 @@ fn session_reset_discards_open_request_and_restore() {
     BRIDGE_RESET_COUNTER.set(1);
     let mut host = open_host(caps(GraphicsProtocol::Kitty));
     let pending = ViewerOpenRequest {
+        detail_owner: None,
         seq: 9,
         source: ViewerSourceId::File("/tmp/other.png".to_string()),
         restore: restore(),
@@ -620,6 +622,7 @@ fn effect_tick_preempts_for_approval_and_keeps_it_pending() {
 
     // 抢占帧到达的打开请求同样被消费：审批结束后不会补开旧图。
     let request = ViewerOpenRequest {
+        detail_owner: None,
         seq: 1,
         source: ViewerSourceId::File("/tmp/late.png".to_string()),
         restore: RestoreTarget::default(),
@@ -647,4 +650,39 @@ fn effect_tick_preempts_for_approval_and_keeps_it_pending() {
     POPUP_KIND.set(None);
     HITL_PENDING.set(None);
     OAUTH_INFO.set(None);
+}
+
+#[test]
+#[serial]
+fn child_viewer_remains_only_over_its_originating_panel_and_preserves_main_focus() {
+    use crate::app::panel_types::PanelKind;
+    crate::kit::atoms::init_atoms();
+    let detail = Some(PanelKind::SubAgentDetail);
+    assert!(!panel_takes_over(Some("child"), detail, Some("child")));
+    assert!(panel_takes_over(Some("child"), detail, Some("other")));
+    assert!(panel_takes_over(Some("child"), None, Some("child")));
+    assert!(panel_takes_over(None, detail, Some("child")));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("child.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 30, 40, 255]))
+        .save(&file)
+        .unwrap();
+    let request = ViewerOpenRequest {
+        detail_owner: Some("child".into()),
+        seq: 3,
+        source: ViewerSourceId::File(file.to_str().unwrap().to_owned()),
+        restore: RestoreTarget::default(),
+    };
+    let mut host = ViewerHost::new();
+    host.open_request(
+        &request,
+        term(),
+        Some((10, 20)),
+        caps(GraphicsProtocol::Kitty),
+    );
+    assert!(host.is_open());
+    assert!(
+        host.close_inner().is_none(),
+        "child viewer must never apply its slot to the main timeline"
+    );
 }

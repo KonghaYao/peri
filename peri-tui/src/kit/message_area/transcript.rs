@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::grid::{GridSpec, TextLineSource, ZoneTransition};
@@ -129,7 +129,7 @@ fn fence_visual_range(
 }
 
 #[derive(Default)]
-pub(super) struct Transcript {
+pub(crate) struct TimelineLayout {
     index: Arc<SlotIndex>,
     generation: Option<u64>,
     reset: u64,
@@ -138,6 +138,9 @@ pub(super) struct Transcript {
     context: Option<EntryRenderContext>,
     animations: BTreeMap<usize, u64>,
     anchors: BTreeSet<usize>,
+    mermaid_slots: BTreeSet<usize>,
+    genui_slots: BTreeSet<usize>,
+    visible_fences: HashSet<crate::kit::markdown::MermaidFenceKey>,
     anchor_counts: HashMap<WindowUnitToken, usize>,
     recency: BTreeSet<(u64, usize)>,
     stamps: Vec<u64>,
@@ -154,20 +157,33 @@ pub(super) struct Transcript {
     prepend: Option<PrependRelocation>,
     /// 同条消息内高度变化（图完成/缩放/异步结果）时的阅读位置重定位。
     reflow: Option<PrependRelocation>,
+    /// Keep the original source character across repeated width changes. The
+    /// first character of its new physical row can precede it by a full wrap.
+    resize_origin: Option<(usize, ReadingAnchor)>,
     /// 最近一次已显示快照携带的桥接并入代数，点击折叠沿用上一桥接发布的代数。
     merge_epoch_seen: u64,
     structural_epoch_seen: u64,
-    pub(super) scanned_slots: usize,
-    pub(super) updated_slots: usize,
-    pub(super) evictions: usize,
+    pub(crate) scanned_slots: usize,
+    pub(crate) updated_slots: usize,
+    pub(crate) evictions: usize,
     #[cfg(test)]
     pub(super) genui_budget_checks: usize,
     pub(super) invalidation: &'static str,
 }
 
-impl Transcript {
+// Existing fixtures use the same store as both production hosts.
+#[cfg(test)]
+pub(super) use TimelineLayout as Transcript;
+
+impl Drop for TimelineLayout {
+    fn drop(&mut self) {
+        self.retract_visible_fences();
+    }
+}
+
+impl TimelineLayout {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare(
+    pub(crate) fn prepare(
         &mut self,
         snapshot: &ViewModelsSnapshot,
         publication: &TranscriptPublication,
@@ -180,6 +196,9 @@ impl Transcript {
         scroll_y: usize,
         height: usize,
     ) -> Arc<SlotIndex> {
+        if snapshot.items.is_empty() {
+            self.retract_visible_fences();
+        }
         let merge_epoch = publication.prepend_epoch;
         self.scanned_slots = 0;
         self.updated_slots = 0;
@@ -199,13 +218,20 @@ impl Transcript {
         } else {
             self.merge_epoch_seen
         };
-        let mut measurements = super::history_layout::begin_frame(
-            snapshot.generation,
-            displayed_epoch,
-            grid,
-            width,
-            &context,
-        );
+        // Page measurement and the durable window belong to the main conversation.
+        // The second viewport has an independent generation and scroll position.
+        let main = context.surface == crate::kit::entry_render_cache::EntrySurface::Message;
+        let mut measurements = if main {
+            super::history_layout::begin_frame(
+                snapshot.generation,
+                displayed_epoch,
+                grid,
+                width,
+                &context,
+            )
+        } else {
+            None
+        };
         // Capture before a segment release drops the previous index.
         let prepend_anchor = merging
             .then(|| ViewportAnchor::capture(&self.index, scroll_y, caches))
@@ -214,10 +240,9 @@ impl Transcript {
             || self.grid != Some(grid)
             || self.width != width
             || self.context.as_ref().is_none_or(|previous| {
-                previous.language != context.language
+                !previous.env.same_layout(&context.env)
                     || previous.occurrence != context.occurrence
                     || previous.surface != context.surface
-                    || !Arc::ptr_eq(&previous.theme, &context.theme)
             });
         let run = if merging && !layout_changed {
             self.index
@@ -234,6 +259,8 @@ impl Transcript {
                 cache.anchor_token = None;
             }
             self.anchor_counts.clear();
+            self.mermaid_slots.clear();
+            self.genui_slots.clear();
             self.bytes = vec![0; caches.len()];
             self.stamps = vec![0; caches.len()];
             self.recency.clear();
@@ -278,10 +305,38 @@ impl Transcript {
         } else {
             snapshot.items.len()
         };
-        let reading_anchor = if published {
-            None
+        let resizing = self.generation.is_some()
+            && self.reset == reset
+            && (self.grid != Some(grid) || self.width != width);
+        if self.resize_origin.as_ref().is_some_and(|(top, anchor)| {
+            *top != scroll_y
+                || self.reset != reset
+                || structural_changed
+                || (published
+                    && (self.generation != Some(publication.previous_generation)
+                        || publication.changed_from <= anchor.slot))
+        }) {
+            self.resize_origin = None;
+        }
+        let reading_anchor = if !published
+            || (resizing && !merging && !structural_changed)
+            || (!main
+                && (global
+                    || self
+                        .index
+                        .visual_lookup(scroll_y)
+                        .is_some_and(|row| changed_from <= row.slot_index)))
+        {
+            if resizing {
+                self.resize_origin
+                    .take()
+                    .map(|(_, anchor)| anchor)
+                    .or_else(|| ReadingAnchor::capture_width(&self.index, scroll_y, caches))
+            } else {
+                ReadingAnchor::capture(&self.index, scroll_y, caches)
+            }
         } else {
-            ReadingAnchor::capture(&self.index, scroll_y, caches)
+            None
         };
         if global || changed {
             let length = snapshot.items.len();
@@ -295,13 +350,9 @@ impl Transcript {
                 // The first emitting entry depends on its predecessor, possibly across empty
                 // bubbles. Recheck that seam before skipping the rest of the measured run.
                 let end = run.new_start + run.len;
-                let seam = snapshot
-                    .items
-                    .iter()
-                    .skip(run.new_start)
-                    .take(run.len)
-                    .position(produces_lines)
-                    .map_or(end, |n| run.new_start + n + 1);
+                let seam = (run.new_start..end)
+                    .find(|&i| produces_lines(&snapshot.items[i]))
+                    .map_or(end, |first| first + 1);
                 let moved =
                     |old: usize| run.new_start + old.saturating_sub(run.old_start).min(run.len);
                 (
@@ -310,6 +361,8 @@ impl Transcript {
                     moved(old_visible.start)..moved(old_visible.end),
                 )
             } else {
+                self.mermaid_slots.split_off(&length);
+                self.genui_slots.split_off(&length);
                 for slot in length..caches.len() {
                     self.forget_token(caches[slot].anchor_token);
                     self.remove_accounting(slot);
@@ -317,8 +370,10 @@ impl Transcript {
                 caches.resize_with(length, VmCacheSlot::default);
                 self.stamps.resize(length, 0);
                 self.bytes.resize(length, 0);
-                self.animations.split_off(&changed_from);
-                self.anchors.split_off(&changed_from);
+                if changed {
+                    self.animations.split_off(&changed_from);
+                    self.anchors.split_off(&changed_from);
+                }
                 Arc::make_mut(&mut self.index).truncate(length);
                 (changed_from..length, length..length, old_visible)
             };
@@ -331,22 +386,30 @@ impl Transcript {
             for slot in prefix.chain(suffix) {
                 self.scanned_slots += 1;
                 let vm = &snapshot.items[slot];
-                let token = super::viewport_anchor::window_identity_token(vm);
-                if caches[slot].anchor_token != Some(token) {
-                    self.forget_token(caches[slot].anchor_token.replace(token));
-                    *self.anchor_counts.entry(token).or_default() += 1;
-                }
-                let period = vm.animation_period_frames();
-                if period != 0 {
-                    self.animations.insert(slot, period);
-                }
-                if matches!(vm, TuiRenderUnit::TuiAskUserBlock(block) if block.pending) {
-                    self.anchors.insert(slot);
+                if changed {
+                    let token = super::viewport_anchor::window_identity_token(vm);
+                    if caches[slot].anchor_token != Some(token) {
+                        self.forget_token(caches[slot].anchor_token.replace(token));
+                        *self.anchor_counts.entry(token).or_default() += 1;
+                    }
+                    let period = vm.animation_period_frames();
+                    if period != 0 {
+                        self.animations.insert(slot, period);
+                    }
+                    if matches!(vm, TuiRenderUnit::TuiAskUserBlock(block) if block.pending) {
+                        self.anchors.insert(slot);
+                    }
                 }
                 // 转场翻转（相邻 entry 的 zone 变化）必须重渲染该 slot（不影响
                 // 其他 slot）；已淘汰的 slot 没有行可改，等回到视口时按当时的
                 // 转场形态渲染。
-                let transition = zone_transition(&snapshot.items, slot);
+                // Width/theme changes leave VM identities, predecessor zones and timers intact.
+                let transition = if !changed && let Some(previous) = caches[slot].layout_transition
+                {
+                    previous
+                } else {
+                    zone_transition(&snapshot.items, slot)
+                };
                 if run.is_some()
                     && caches[slot].variant.is_none()
                     && let Some(layout) = measurements
@@ -375,28 +438,31 @@ impl Transcript {
         }
         let genui_revision = crate::kit::genui::view_state::revision();
         if self.genui_revision != genui_revision {
-            for slot in 0..caches.len() {
-                if caches[slot].entry.genui_state_changed() {
-                    let transition = zone_transition(&snapshot.items, slot);
-                    self.ensure_slot(
-                        slot,
-                        &snapshot.items[slot],
-                        caches,
-                        grid,
-                        width,
-                        &context,
-                        frame,
-                        transition,
-                    );
-                    let visible = self.index.visible_slots(
-                        scroll_y.min(self.index.total_visual().saturating_sub(height)),
-                        height,
-                    );
-                    self.enforce_budget(caches, &visible);
-                    #[cfg(test)]
-                    {
-                        self.genui_budget_checks += 1;
-                    }
+            let candidates: Vec<_> = self.genui_slots.iter().copied().collect();
+            for slot in candidates {
+                // Enforcing the budget after a previous widget may already have evicted this slot.
+                if !caches[slot].entry.genui_state_changed() {
+                    continue;
+                }
+                let transition = zone_transition(&snapshot.items, slot);
+                self.ensure_slot(
+                    slot,
+                    &snapshot.items[slot],
+                    caches,
+                    grid,
+                    width,
+                    &context,
+                    frame,
+                    transition,
+                );
+                let visible = self.index.visible_slots(
+                    scroll_y.min(self.index.total_visual().saturating_sub(height)),
+                    height,
+                );
+                self.enforce_budget(caches, &visible);
+                #[cfg(test)]
+                {
+                    self.genui_budget_checks += 1;
                 }
             }
             self.genui_revision = genui_revision;
@@ -505,7 +571,10 @@ impl Transcript {
             let preview_stale = caches[slot].lines.is_some()
                 && caches[slot].entry.has_mermaid() == Some(true)
                 && caches[slot].entry.preview_revision()
-                    != crate::kit::mermaid::message_revision_for_vm(&snapshot.items[slot]);
+                    != crate::kit::mermaid::message_revision_for_vm(
+                        context.env.mermaid_session(),
+                        &snapshot.items[slot],
+                    );
             if caches[slot].lines.is_none() || preview_stale {
                 let transition = zone_transition(&snapshot.items, slot);
                 self.ensure_slot(
@@ -523,36 +592,46 @@ impl Transcript {
         }
         self.refresh_mermaid_bytes(caches);
         self.enforce_budget(caches, &viewport);
-        crate::kit::atoms::RENDER_ACHIEVED_EPOCH.set(
-            crate::kit::atoms::RENDER_ACHIEVED_EPOCH
-                .get()
-                .max(structural_epoch),
-        );
-        crate::kit::atoms::TUI_RENDER_CACHE_BYTES.set(self.retained_bytes());
-        if crate::kit::history_page_consumer::window_path_enabled() {
-            let handle = crate::kit::atoms::WINDOW_VIEWPORT.state();
-            let follow = handle
-                .read()
-                .as_ref()
-                .is_some_and(|viewport| viewport.follow_bottom);
-            if let Some(anchor) = ViewportAnchor::capture(&self.index, scroll_y, caches) {
-                crate::kit::history_window::publish_viewport_from_token(
-                    anchor.window_token(),
-                    anchor.offset_within_unit(),
-                    follow,
-                );
-            } else {
-                crate::kit::history_window::publish_viewport_unanchored(follow);
+        if main {
+            crate::kit::atoms::RENDER_ACHIEVED_EPOCH.set(
+                crate::kit::atoms::RENDER_ACHIEVED_EPOCH
+                    .get()
+                    .max(structural_epoch),
+            );
+            crate::kit::atoms::TUI_RENDER_CACHE_BYTES.set(self.retained_bytes());
+            if crate::kit::history_page_consumer::window_path_enabled() {
+                let handle = crate::kit::atoms::WINDOW_VIEWPORT.state();
+                let follow = handle
+                    .read()
+                    .as_ref()
+                    .is_some_and(|viewport| viewport.follow_bottom);
+                if let Some(anchor) = ViewportAnchor::capture(&self.index, scroll_y, caches) {
+                    crate::kit::history_window::publish_viewport_from_token(
+                        anchor.window_token(),
+                        anchor.offset_within_unit(),
+                        follow,
+                    );
+                } else {
+                    crate::kit::history_window::publish_viewport_unanchored(follow);
+                }
             }
         }
         self.reflow = if self.updated_slots > 0 {
             reading_anchor.and_then(|anchor| {
-                anchor
-                    .relocate(&self.index, caches)
-                    .map(|target_offset| PrependRelocation {
-                        from_offset: capture_scroll,
-                        target_offset,
-                    })
+                let target_offset =
+                    anchor.relocate_indexed(&self.index, caches, &self.anchor_counts)?;
+                if resizing {
+                    self.resize_origin = Some((target_offset, anchor));
+                } else if let Some((row, _)) = &mut self.resize_origin {
+                    // A completed diagram/image above the reader can move the same
+                    // character between rows after resize. It is still the same reading
+                    // position, so carry it through to the next width.
+                    *row = target_offset;
+                }
+                Some(PrependRelocation {
+                    from_offset: capture_scroll,
+                    target_offset,
+                })
             })
         } else {
             None
@@ -618,6 +697,14 @@ impl Transcript {
             .into_iter()
             .filter_map(moved)
             .collect();
+        self.mermaid_slots = std::mem::take(&mut self.mermaid_slots)
+            .into_iter()
+            .filter_map(moved)
+            .collect();
+        self.genui_slots = std::mem::take(&mut self.genui_slots)
+            .into_iter()
+            .filter_map(moved)
+            .collect();
         move_values(caches, run, len);
         move_values(&mut self.stamps, run, len);
         move_values(&mut self.bytes, run, len);
@@ -655,12 +742,16 @@ impl Transcript {
         cache.content_hash = vm.content_hash();
         cache.layout_transition = cache.entry.transition();
         cache.variant = Some(std::mem::discriminant(vm));
-        cache.copy_button = cache.entry.copy_button().cloned();
-        cache.interaction = cache.entry.interaction().cloned();
-        cache.image_lines = cache.entry.image_lines().to_vec();
-        cache.image_anchors = cache.entry.image_anchors().to_vec();
-        cache.genui_buttons = cache.entry.genui_buttons().to_vec();
-        cache.mermaid_fences = cache.entry.mermaid_fences().to_vec();
+        if cache.entry.artifacts.mermaid_fences.is_empty() {
+            self.mermaid_slots.remove(&slot);
+        } else {
+            self.mermaid_slots.insert(slot);
+        }
+        if cache.entry.has_genui_state() {
+            self.genui_slots.insert(slot);
+        } else {
+            self.genui_slots.remove(&slot);
+        }
         let lines = Arc::new(SlotLines::from_entry(&cache.entry));
         if !layout_changed {
             Arc::make_mut(&mut self.index).replace_lines(slot, Arc::clone(&lines));
@@ -690,7 +781,7 @@ impl Transcript {
     }
 
     #[must_use]
-    pub(super) fn retained_bytes(&self) -> usize {
+    pub(crate) fn retained_bytes(&self) -> usize {
         self.retained_bytes.saturating_add(self.mermaid_bytes)
     }
 
@@ -698,8 +789,8 @@ impl Transcript {
         // 相同源码/列宽的几何只计价一次（与 store 的共享口径一致）。
         let mut seen = std::collections::HashSet::new();
         let mut total = 0usize;
-        for cache in caches {
-            for span in &cache.mermaid_fences {
+        for &slot in &self.mermaid_slots {
+            for span in &caches[slot].entry.artifacts.mermaid_fences {
                 if seen.insert((span.fence.source.clone(), span.width)) {
                     total = total.saturating_add(span.layout_bytes);
                 }
@@ -709,16 +800,9 @@ impl Transcript {
     }
 
     /// 可见消息 → 可见行与围栏范围相交 → 只调度命中的图。预取关闭。
-    fn schedule_visible_fences(&self, caches: &[VmCacheSlot], scroll_y: usize, height: usize) {
-        if height == 0 {
-            return;
-        }
+    fn schedule_visible_fences(&mut self, caches: &[VmCacheSlot], scroll_y: usize, height: usize) {
         let visible_end = scroll_y.saturating_add(height);
-        let mut visible = std::collections::HashSet::new();
-        let mut known = std::collections::HashSet::new();
-        for cache in caches {
-            known.extend(cache.mermaid_fences.iter().map(|span| span.key.clone()));
-        }
+        let mut visible = HashSet::new();
         for slot in self.index.visible_slots(scroll_y, height) {
             let Some(slot_start) = self.index.slot_visual_start(slot) else {
                 continue;
@@ -731,7 +815,7 @@ impl Transcript {
             }
             let local_start = scroll_y.saturating_sub(slot_start);
             let local_end = visible_end.saturating_sub(slot_start);
-            for span in &cache.mermaid_fences {
+            for span in &cache.entry.artifacts.mermaid_fences {
                 let Some(range) = fence_visual_range(&cache.wrap_map, &span.logical) else {
                     continue;
                 };
@@ -741,7 +825,30 @@ impl Transcript {
                 }
             }
         }
-        crate::kit::mermaid::retract_unseen(&visible, &known);
+        if self.visible_fences != visible {
+            crate::kit::mermaid::retract_unseen(&visible, &self.visible_fences);
+            self.visible_fences = visible;
+        }
+    }
+
+    fn retract_visible_fences(&mut self) {
+        if !self.visible_fences.is_empty() {
+            crate::kit::mermaid::retract_unseen(&HashSet::new(), &self.visible_fences);
+            self.visible_fences.clear();
+        }
+    }
+
+    pub(super) fn release_excess_metadata(&mut self) {
+        self.bytes.shrink_to_fit();
+        self.stamps.shrink_to_fit();
+        self.anchor_counts.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(super) fn forget_fixture_slot(&mut self, slot: usize) {
+        self.remove_accounting(slot);
+        self.mermaid_slots.remove(&slot);
+        self.genui_slots.remove(&slot);
     }
 
     fn remove_accounting(&mut self, slot: usize) {
@@ -762,7 +869,7 @@ impl Transcript {
     }
 
     #[cfg(test)]
-    pub(super) fn render_cache_budgets() -> (usize, usize) {
+    pub(crate) fn render_cache_budgets() -> (usize, usize) {
         (HEAVY_CACHE_BUDGET, HEAVY_CACHE_TARGET)
     }
 
@@ -782,12 +889,35 @@ impl Transcript {
                 continue;
             }
             caches[slot].evict();
+            self.mermaid_slots.remove(&slot);
+            self.genui_slots.remove(&slot);
             self.retained_bytes = self.retained_bytes.saturating_sub(self.bytes[slot]);
             self.bytes[slot] = caches[slot].retained_bytes();
             self.retained_bytes = self.retained_bytes.saturating_add(self.bytes[slot]);
             self.evictions += 1;
         }
         self.recency.extend(visible);
+    }
+
+    pub(crate) fn environment(&self) -> Option<&crate::kit::entry_render_cache::RenderEnv> {
+        self.context.as_ref().map(|context| &context.env)
+    }
+
+    pub(crate) fn index(&self) -> &SlotIndex {
+        &self.index
+    }
+
+    pub(crate) fn take_relocated_row(&mut self) -> Option<usize> {
+        self.take_reflow_relocation()
+            .map(|moved| moved.target_offset)
+    }
+
+    pub(crate) fn trace_work(&self, surface: &str, generation: u64) {
+        if super::vm_cache::render_timing_enabled() {
+            tracing::info!(target: "perf.render", surface, generation, scanned = self.scanned_slots,
+                updated = self.updated_slots, evicted = self.evictions,
+                retained_bytes = self.retained_bytes(), invalidation = self.invalidation, "transcript-work");
+        }
     }
 
     pub(super) fn anchor(&self) -> Option<usize> {
@@ -807,7 +937,7 @@ impl Transcript {
         self.reflow.take()
     }
 
-    pub(super) fn warm_visible(
+    pub(crate) fn warm_visible(
         &mut self,
         snapshot: &ViewModelsSnapshot,
         caches: &mut [VmCacheSlot],

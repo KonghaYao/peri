@@ -34,6 +34,16 @@ fn text(lines: &[Line<'static>]) -> String {
     lines.iter().map(line_text).collect::<Vec<_>>().join("\n")
 }
 
+fn viewer_source(segment: &MermaidSegment, scope: &PreviewScope) -> String {
+    let key = scope.key(segment.fence.open_start);
+    crate::kit::mermaid::open_detail(key, &segment.fence, 60, None, None);
+    let state = crate::kit::mermaid::MERMAID_DETAIL.state();
+    let detail = state.read().clone().expect("diagram viewer opened");
+    let source = crate::kit::mermaid::detail::copy_text(&detail);
+    crate::kit::mermaid::close_detail_and_restore();
+    source
+}
+
 #[test]
 #[serial_test::serial]
 fn source_is_hidden_until_the_first_frame_publishes() {
@@ -49,7 +59,7 @@ fn source_is_hidden_until_the_first_frame_publishes() {
             60,
             false,
             Color::Reset,
-            super::MermaidSurface::Chat,
+            &crate::kit::entry_render_cache::RenderEnv::current(),
         )
         .lines,
     );
@@ -74,7 +84,7 @@ fn source_is_hidden_until_the_first_frame_publishes() {
             60,
             false,
             Color::Reset,
-            super::MermaidSurface::Chat,
+            &crate::kit::entry_render_cache::RenderEnv::current(),
         )
         .lines,
     );
@@ -90,7 +100,7 @@ fn source_is_hidden_until_the_first_frame_publishes() {
 
 #[test]
 #[serial_test::serial]
-fn unconfirmed_source_tail_stays_in_the_detail_surface() {
+fn unconfirmed_source_tail_is_preserved_for_the_diagram_viewer() {
     crate::kit::mermaid::reset_for_test();
     let scope = PreviewScope::for_bubble("session", Some("msg-2"), Some(Instant::now()), 8);
     let closed = segment("```mermaid\ngraph TD\nA-->B\n```");
@@ -100,7 +110,7 @@ fn unconfirmed_source_tail_stays_in_the_detail_surface() {
         60,
         false,
         Color::Reset,
-        super::MermaidSurface::Chat,
+        &crate::kit::entry_render_cache::RenderEnv::current(),
     );
     crate::kit::mermaid::drain_preview_jobs_now();
 
@@ -112,7 +122,7 @@ fn unconfirmed_source_tail_stays_in_the_detail_surface() {
             60,
             false,
             Color::Reset,
-            super::MermaidSurface::Chat,
+            &crate::kit::entry_render_cache::RenderEnv::current(),
         )
         .lines,
     );
@@ -126,17 +136,7 @@ fn unconfirmed_source_tail_stays_in_the_detail_surface() {
     );
 
     // 详情面板保留源码回退与尾部，供需要原文的读者查看。
-    let detail = text(
-        &display_lines(
-            &open,
-            &scope,
-            60,
-            false,
-            Color::Reset,
-            super::MermaidSurface::Detail,
-        )
-        .lines,
-    );
+    let detail = viewer_source(&open, &scope);
     assert!(
         detail.contains("B--"),
         "detail must keep the unconfirmed tail: {detail}"
@@ -156,7 +156,7 @@ fn frozen_unclosed_fence_marks_the_preview_unclosed() {
         60,
         true,
         Color::Reset,
-        super::MermaidSurface::Chat,
+        &crate::kit::entry_render_cache::RenderEnv::current(),
     );
     crate::kit::mermaid::drain_preview_jobs_now();
     let rendered = text(
@@ -166,7 +166,7 @@ fn frozen_unclosed_fence_marks_the_preview_unclosed() {
             60,
             true,
             Color::Reset,
-            super::MermaidSurface::Chat,
+            &crate::kit::entry_render_cache::RenderEnv::current(),
         )
         .lines,
     );
@@ -178,17 +178,7 @@ fn frozen_unclosed_fence_marks_the_preview_unclosed() {
         !rendered.contains("C--"),
         "chat must not inline the unclosed tail: {rendered}"
     );
-    let detail = text(
-        &display_lines(
-            &open,
-            &scope,
-            60,
-            true,
-            Color::Reset,
-            super::MermaidSurface::Detail,
-        )
-        .lines,
-    );
+    let detail = viewer_source(&open, &scope);
     assert!(
         detail.contains("C--"),
         "detail must keep the unclosed tail: {detail}"
@@ -209,7 +199,7 @@ fn no_trusted_frame_shows_a_generating_line() {
             60,
             false,
             Color::Reset,
-            super::MermaidSurface::Chat,
+            &crate::kit::entry_render_cache::RenderEnv::current(),
         )
         .lines,
     );
@@ -240,7 +230,7 @@ fn streaming_frame_has_no_raw_source_tail() {
         60,
         false,
         Color::Reset,
-        super::MermaidSurface::Chat,
+        &crate::kit::entry_render_cache::RenderEnv::current(),
     );
     crate::kit::mermaid::drain_preview_jobs_now();
 
@@ -252,7 +242,7 @@ fn streaming_frame_has_no_raw_source_tail() {
             60,
             false,
             Color::Reset,
-            super::MermaidSurface::Chat,
+            &crate::kit::entry_render_cache::RenderEnv::current(),
         )
         .lines,
     );
@@ -283,7 +273,7 @@ fn failed_final_shows_reason_and_view_source() {
         60,
         false,
         Color::Reset,
-        super::MermaidSurface::Chat,
+        &crate::kit::entry_render_cache::RenderEnv::current(),
     );
     crate::kit::mermaid::drain_preview_jobs_now();
 
@@ -294,7 +284,7 @@ fn failed_final_shows_reason_and_view_source() {
             60,
             false,
             Color::Reset,
-            super::MermaidSurface::Chat,
+            &crate::kit::entry_render_cache::RenderEnv::current(),
         )
         .lines,
     );
@@ -316,17 +306,7 @@ fn failed_final_shows_reason_and_view_source() {
         "the diagram action must stay reachable: {chat}"
     );
 
-    let detail = text(
-        &display_lines(
-            &broken,
-            &scope,
-            60,
-            false,
-            Color::Reset,
-            super::MermaidSurface::Detail,
-        )
-        .lines,
-    );
+    let detail = viewer_source(&broken, &scope);
     assert!(
         detail.contains("this is not valid"),
         "detail keeps the source when the final fails: {detail}"
@@ -347,7 +327,7 @@ fn block_diagram_renders_after_closure() {
         60,
         false,
         Color::Reset,
-        super::MermaidSurface::Chat,
+        &crate::kit::entry_render_cache::RenderEnv::current(),
     );
     crate::kit::mermaid::drain_preview_jobs_now();
 
@@ -358,7 +338,7 @@ fn block_diagram_renders_after_closure() {
             60,
             false,
             Color::Reset,
-            super::MermaidSurface::Chat,
+            &crate::kit::entry_render_cache::RenderEnv::current(),
         )
         .lines,
     );
@@ -373,24 +353,6 @@ fn block_diagram_renders_after_closure() {
     assert!(
         chat.contains("View diagram") || chat.contains("查看图"),
         "the diagram action must stay reachable: {chat}"
-    );
-
-    let detail = text(
-        &display_lines(
-            &closed,
-            &scope,
-            60,
-            false,
-            Color::Reset,
-            super::MermaidSurface::Detail,
-        )
-        .lines,
-    );
-    assert!(
-        detail.contains('A')
-            && detail.contains('B')
-            && (detail.contains('╭') || detail.contains('┌')),
-        "详情面同样展示帧；原文由详情面板的源码视图提供: {detail}"
     );
 }
 
@@ -433,7 +395,7 @@ fn tab_selection_highlights_the_action_and_invalidates_the_message() {
         duration_ms: None,
         content_hash: 41,
     }));
-    let before_revision = crate::kit::mermaid::message_revision_for_vm(&vm)
+    let before_revision = crate::kit::mermaid::message_revision_for_vm("session", &vm)
         .expect("message contains a Mermaid fence");
 
     crate::kit::mermaid::select_action(Some(key.clone()));
@@ -444,7 +406,7 @@ fn tab_selection_highlights_the_action_and_invalidates_the_message() {
             60,
             false,
             Color::Reset,
-            super::MermaidSurface::Chat,
+            &crate::kit::entry_render_cache::RenderEnv::current(),
         )
         .lines,
     );
@@ -452,7 +414,7 @@ fn tab_selection_highlights_the_action_and_invalidates_the_message() {
         rendered.contains("[View diagram]") || rendered.contains("[查看图]"),
         "Tab 选中后入口应有可见标记: {rendered}"
     );
-    let after_revision = crate::kit::mermaid::message_revision_for_vm(&vm)
+    let after_revision = crate::kit::mermaid::message_revision_for_vm("session", &vm)
         .expect("message contains a Mermaid fence");
     assert_ne!(
         before_revision, after_revision,
@@ -467,7 +429,7 @@ fn tab_selection_highlights_the_action_and_invalidates_the_message() {
             60,
             false,
             Color::Reset,
-            super::MermaidSurface::Chat,
+            &crate::kit::entry_render_cache::RenderEnv::current(),
         )
         .lines,
     );
@@ -495,7 +457,7 @@ fn published(segment: &MermaidSegment, scope: &PreviewScope, width: usize) -> su
         width,
         false,
         Color::Reset,
-        super::MermaidSurface::Chat,
+        &crate::kit::entry_render_cache::RenderEnv::current(),
     );
     crate::kit::mermaid::drain_preview_jobs_now();
     display_lines(
@@ -504,7 +466,7 @@ fn published(segment: &MermaidSegment, scope: &PreviewScope, width: usize) -> su
         width,
         false,
         Color::Reset,
-        super::MermaidSurface::Chat,
+        &crate::kit::entry_render_cache::RenderEnv::current(),
     )
 }
 
@@ -590,7 +552,7 @@ fn horizontal_offset_slices_the_frame_and_survives_rerender() {
         40,
         false,
         Color::Reset,
-        super::MermaidSurface::Chat,
+        &crate::kit::entry_render_cache::RenderEnv::current(),
     );
     let first_after = line_text(&after.lines[0]);
     assert_ne!(first_before, first_after, "偏移后首行应显示更靠右的列");
@@ -603,7 +565,7 @@ fn horizontal_offset_slices_the_frame_and_survives_rerender() {
         40,
         false,
         Color::Reset,
-        super::MermaidSurface::Chat,
+        &crate::kit::entry_render_cache::RenderEnv::current(),
     );
     assert_eq!(line_text(&again.lines[0]), first_after);
 }
@@ -633,7 +595,7 @@ fn narrow_viewport_reaches_the_rightmost_column() {
         40,
         false,
         Color::Reset,
-        super::MermaidSurface::Chat,
+        &crate::kit::entry_render_cache::RenderEnv::current(),
     );
 
     // 右侧关键列可达：最宽行的末端窗口完整出现。
@@ -683,14 +645,13 @@ fn fitting_frame_clears_a_stale_horizontal_offset() {
     };
     let render = |columns: usize| {
         super::render_content(
-            &segment,
             &key,
             frame(columns),
             None,
             60,
             Color::Reset,
             false,
-            super::MermaidSurface::Chat,
+            &crate::kit::entry_render_cache::RenderEnv::current(),
         )
     };
 
@@ -746,7 +707,7 @@ fn resize_to_a_fitting_width_clears_the_limu_offset() {
         120,
         false,
         Color::Reset,
-        super::MermaidSurface::Chat,
+        &crate::kit::entry_render_cache::RenderEnv::current(),
     );
     assert!(wider.h_view.is_none(), "120 列能放下 52 列网格");
     let first_at_wide = line_text(&wider.lines[0]);
@@ -758,7 +719,7 @@ fn resize_to_a_fitting_width_clears_the_limu_offset() {
         40,
         false,
         Color::Reset,
-        super::MermaidSurface::Chat,
+        &crate::kit::entry_render_cache::RenderEnv::current(),
     );
     let narrow_view = narrow_again.h_view.expect("40 列重新溢出");
     assert_eq!(narrow_view.viewport, 40);
@@ -799,14 +760,13 @@ fn mermaid_text_reflow_keeps_the_reading_column() {
     };
     let render = |layout_width: usize| {
         super::render_content(
-            &segment,
             &key,
             frame(layout_width),
             None,
             60,
             Color::Reset,
             false,
-            super::MermaidSurface::Chat,
+            &crate::kit::entry_render_cache::RenderEnv::current(),
         )
     };
 

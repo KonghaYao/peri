@@ -84,7 +84,7 @@ fn test_system_reminder_collapsed_shows_only_muted_header() {
     assert_eq!(lines.len(), 1, "默认折叠时只显示 header");
     assert_eq!(
         lines[0].spans[1].content.as_ref(),
-        helpers::sym().collapsed,
+        helpers::sym(&crate::kit::entry_render_cache::RenderEnv::current()).collapsed,
         "折叠 header 左侧应显示展开按钮"
     );
     assert!(!super::all_text(&lines).contains("sensitive reminder body"));
@@ -129,7 +129,7 @@ fn test_system_reminder_expanded_shows_body() {
     assert_eq!(lines.len(), 3, "展开后显示 header 与完整正文");
     assert_eq!(
         lines[0].spans[1].content.as_ref(),
-        helpers::sym().expanded,
+        helpers::sym(&crate::kit::entry_render_cache::RenderEnv::current()).expanded,
         "展开 header 左侧应显示收起按钮"
     );
     let text = super::all_text(&lines);
@@ -727,7 +727,7 @@ fn test_user_bubble_image_total_budget_caps_multi_image() {
     crate::kit::image_view::release_all_uploads();
 }
 
-/// 无 draw hook 的 surface（scheduled/detail：inline_pixels=false）不得把已就绪
+/// 无 draw hook 的孤立条目（inline_pixels=false）不得把已就绪
 /// 图片替换成空白占位——否则 detail 留下无法填充的空行。
 #[test]
 fn test_user_bubble_standalone_image_kept_as_text_without_inline_surface() {

@@ -2,37 +2,15 @@
 
 use super::{CurrentTurn, SubAgentAccumulator, ToolCardAccumulator};
 use crate::kit::retained_bytes::SeenAllocations;
-
-pub(crate) const FIELD_BYTES: usize = 16 * 1024;
-pub(crate) const DETAIL_BYTES: usize = 256 * 1024;
-pub(crate) const STORE_BYTES: usize = 2 * 1024 * 1024;
-pub(crate) const TERMINAL_ENTRIES: usize = 256;
-pub(crate) const TERMINAL_BYTES: usize = 512 * 1024;
-
-pub(crate) fn text(value: &str, limit: usize) -> (&str, bool) {
-    let mut start = value.len().saturating_sub(limit);
-    while !value.is_char_boundary(start) {
-        start += 1;
-    }
-    (&value[start..], start != 0)
-}
-
-// Charge containers as well as strings before making the display copy.
-pub(crate) fn json_bytes(value: &serde_json::Value) -> usize {
-    crate::kit::retained_bytes::json_value_bytes(value).reserved
-}
+use crate::kit::subagent_preview::raw_input;
+pub(crate) use crate::kit::subagent_preview::{DETAIL_BYTES, FIELD_BYTES, text};
 
 pub(crate) fn tool(
     source: &TuiToolStarted,
     previous_todos: Option<&crate::kit::tool_semantics::TodoSnapshot>,
 ) -> (ToolCardAccumulator, bool) {
     let (summary, mut omitted) = text(&source.input_summary, FIELD_BYTES);
-    let raw_input = if json_bytes(&source.raw_input) > FIELD_BYTES {
-        omitted = true;
-        serde_json::Value::Null
-    } else {
-        source.raw_input.clone()
-    };
+    let raw_input = raw_input(&source.raw_input, &mut omitted);
     let (name, name_omitted) = text(&source.tool_name, 256);
     omitted |= name_omitted;
     let previous_fits = previous_todos.is_none_or(|todos| {
@@ -75,7 +53,10 @@ impl SubAgentAccumulator {
     }
 
     pub(crate) fn preview_reserved(&self) -> usize {
-        let mut bytes = self.child_turn.preview_memory_bytes();
+        let mut bytes = self
+            .child_turn
+            .preview_memory_bytes()
+            .saturating_add(self.projection.reserved_bytes());
         if let Some(vm) = self.cached_view_model.borrow().as_ref() {
             bytes = bytes.saturating_add(crate::kit::retained_bytes::retained_unit_bytes(
                 vm,
@@ -86,6 +67,7 @@ impl SubAgentAccumulator {
     }
 
     pub(crate) fn release_preview(&mut self) {
+        self.projection = Default::default();
         self.child_turn = CurrentTurn::new();
         self.cached_view_model.replace(None);
         self.preview_omitted = true;
@@ -114,6 +96,7 @@ impl SubAgentAccumulator {
         self.bound_preview();
         let frozen = self.view_model();
         // Keep only the immutable bounded view after stopping, not its raw duplicate.
+        self.projection = Default::default();
         self.child_turn = CurrentTurn::new();
         self.cached_view_model.replace(Some(frozen));
         self.bound_preview();

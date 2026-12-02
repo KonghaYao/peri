@@ -4,11 +4,14 @@
 //! 「这条消息有哪些图、各自预算多少」的扫描，供消息区 effect 在事件边界调用。
 //! 渲染 body 只查 `image_view::lookup`，不经过本模块。
 
-use crate::kit::atoms::TERMINAL_CAPS;
 use crate::kit::image_preview;
 use crate::kit::image_view::{self, Budget, ImageSource, UploadId};
+use crate::kit::message_area::SlotIndex;
+use crate::kit::terminal_caps::TerminalCaps;
 use crate::kit::tui_render_unit::TuiRenderUnit;
 use peri_tui_components::markdown::image_links;
+use ratatui_kit::prelude::{Hooks, UseEffect};
+use std::{ops::Range, sync::Arc};
 
 /// 单张内联图片的默认行数上限：`min(18, max(1, floor(0.4 × H)))` 的封顶值。
 pub(crate) const MAX_ROWS: u16 = 18;
@@ -19,7 +22,46 @@ pub(crate) const GROUP_MAX_ROWS: u16 = 24;
 /// 单个工具卡最多渲染/请求的图片数（一次工具调用返回大量图片时限制编码线程）。
 pub(crate) const TOOL_IMAGE_MAX: usize = 4;
 
-/// 未经过 `MsgAreaTracker` 的渲染入口（测试、嵌套成员、详情面板文本路径）的
+/// Bound both the notification queue and the session upload cache before cloning base64.
+pub(crate) fn bounded_tool_images<'a, T>(
+    input: impl Iterator<Item = (&'a str, &'a str)>,
+    mut accept: impl FnMut(&'a str, &'a str) -> T,
+) -> (Vec<T>, u32) {
+    let mut images = Vec::new();
+    let mut omitted = 0u32;
+    for (mime, payload) in input {
+        if images.len() >= TOOL_IMAGE_MAX
+            || payload.is_empty()
+            || payload.len() > image_view::cache::MAX_UPLOAD_BASE64_BYTES
+        {
+            omitted = omitted.saturating_add(1);
+        } else {
+            images.push(accept(mime, payload));
+        }
+    }
+    (images, omitted)
+}
+
+/// Keep only upload identities on tool cards. Binary payloads live in the session's
+/// bounded upload cache and are released at the existing session boundary.
+pub(crate) fn retain_tool_result_images(
+    event: &crate::kit::stream_data::TuiToolEnded,
+) -> (Vec<UploadId>, u32) {
+    let (images, omitted) = bounded_tool_images(
+        event
+            .images
+            .iter()
+            .map(|image| (image.mime_type.as_str(), image.base64.as_str())),
+        |mime, payload| {
+            let id = UploadId::from_payload(payload, mime);
+            image_view::retain_upload(id, Arc::from(payload));
+            id
+        },
+    );
+    (images, event.images_omitted.saturating_add(omitted))
+}
+
+/// 未经过视口测量的渲染入口（测试、嵌套成员）的
 /// 保守消息区高度：取 60 行正好让两个默认上限都封顶（18 / 24）。
 pub(crate) const DEFAULT_AREA_HEIGHT: u16 = 60;
 
@@ -46,6 +88,66 @@ pub(crate) fn single_budget(cols: u16, area_height: u16) -> Budget {
     Budget::new(cols, single_image_rows(area_height))
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ImageRequestViewport {
+    scope: Arc<str>,
+    occurrence: u64,
+    generation: u64,
+    slots: Range<usize>,
+    content_cols: u16,
+    process_cols: u16,
+    area_height: u16,
+    caps: TerminalCaps,
+}
+
+/// Schedule encodes after layout using the visible rows and the same width/height budget as
+/// the renderer. A child viewport owns its own source and must also wake when an encoder
+/// completes or releases a deferred job, even after the main turn finishes.
+pub(crate) fn register_visible_requests(
+    hooks: &mut Hooks,
+    viewport: Option<(&SlotIndex, u64, usize, usize)>,
+) {
+    let request = viewport.and_then(|(index, generation, top, height)| {
+        let (items, grid, context) = index.source_context()?;
+        let slots = index.visible_slots(top, height);
+        if slots.is_empty() {
+            return None;
+        }
+        let key = ImageRequestViewport {
+            scope: Arc::clone(&context.env.source_scope),
+            occurrence: context.occurrence,
+            generation,
+            slots,
+            content_cols: u16::try_from(grid.content_width()).unwrap_or(u16::MAX),
+            process_cols: u16::try_from(grid.process_content_width()).unwrap_or(u16::MAX),
+            area_height: context.image_area_height,
+            caps: context.env.caps,
+        };
+        Some((items, key))
+    });
+    let viewport = request.as_ref().map(|(_, key)| key.clone());
+    let cell_px = image_preview::cell_pixel_size();
+    hooks.use_effect(
+        move || {
+            if let Some((items, view)) = request {
+                for slot in view.slots {
+                    if let Some(vm) = items.get(slot) {
+                        request_vm_images(
+                            vm,
+                            view.content_cols,
+                            view.process_cols,
+                            view.area_height,
+                            &view.caps,
+                            cell_px,
+                        );
+                    }
+                }
+            }
+        },
+        (viewport, image_view::revision(), cell_px),
+    );
+}
+
 /// 扫描一条消息中的图片并发起请求（effect 边界调用，非 render body）。
 ///
 /// - assistant 走完整 markdown 扫描（整行仅图片语法与空白）；
@@ -59,9 +161,9 @@ pub(crate) fn request_vm_images(
     content_cols: u16,
     process_cols: u16,
     area_height: u16,
+    caps: &TerminalCaps,
+    cell_px: Option<(u16, u16)>,
 ) {
-    let caps = *TERMINAL_CAPS.state().read();
-    let cell_px = image_preview::cell_pixel_size();
     match vm {
         TuiRenderUnit::TuiAssistantBubble(bubble) => {
             let cols = if bubble.is_brief() {
@@ -73,17 +175,17 @@ pub(crate) fn request_vm_images(
             // 只请求渲染器可能替换的独占行图片（整行仅图片语法与空白）。
             for line in bubble.text.lines() {
                 for url in image_line_urls(line) {
-                    image_view::request(ImageSource::File(&url), budget, &caps, cell_px);
+                    image_view::request(ImageSource::File(&url), budget, caps, cell_px);
                 }
             }
         }
         TuiRenderUnit::TuiUserBubble(bubble) => {
-            request_user_images(bubble, content_cols, area_height, &caps, cell_px);
+            request_user_images(bubble, content_cols, area_height, caps, cell_px);
         }
         TuiRenderUnit::TuiToolCard(card) => {
             let budget = single_budget(process_cols, area_height);
             for id in card.images.iter().take(TOOL_IMAGE_MAX) {
-                request_tool_image_with_budget(*id, budget, &caps, cell_px);
+                request_tool_image_with_budget(*id, budget, caps, cell_px);
             }
         }
         _ => {}

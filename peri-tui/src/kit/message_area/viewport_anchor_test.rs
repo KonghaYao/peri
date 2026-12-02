@@ -21,13 +21,13 @@ use std::sync::Arc;
 fn context() -> EntryRenderContext {
     crate::kit::atoms::init_atoms();
     crate::i18n::init(Some("en"));
-    EntryRenderContext {
-        theme: Arc::clone(&THEME_ATOM.state().read()),
-        language: crate::kit::atoms::LANG_VERSION.get(),
-        surface: EntrySurface::Message,
-        occurrence: 0,
-        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
-    }
+    EntryRenderContext::capture(
+        Arc::clone(&THEME_ATOM.state().read()),
+        crate::kit::atoms::LANG_VERSION.get(),
+        EntrySurface::Message,
+        0,
+        crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
+    )
 }
 
 /// 一屏索引：`heights[slot]` = 该槽位的视觉行数（模拟 wrap 后的布局），
@@ -351,7 +351,7 @@ fn reading_index(
 #[test]
 fn reading_anchor_keeps_a_text_line_after_a_diagram_grows() {
     let (before, mut cache) = reading_index(10, "text");
-    cache.mermaid_fences = vec![fence_span("m", 10, 2, 5)];
+    cache.entry.artifacts.mermaid_fences = vec![fence_span("m", 10, 2, 5)];
     // 顶行 3 在围栏内第 1 行。
     let anchor = ReadingAnchor::capture(&before, 3, &[cache]).expect("anchor");
     assert_eq!(
@@ -359,7 +359,7 @@ fn reading_anchor_keeps_a_text_line_after_a_diagram_grows() {
             &before,
             &[{
                 let (_, mut c) = reading_index(10, "text");
-                c.mermaid_fences = vec![fence_span("m", 10, 2, 5)];
+                c.entry.artifacts.mermaid_fences = vec![fence_span("m", 10, 2, 5)];
                 c
             }]
         ),
@@ -369,14 +369,14 @@ fn reading_anchor_keeps_a_text_line_after_a_diagram_grows() {
     // 围栏长到 5..9，下面的正文整体下移 4 行；顶行若是正文（原第 5 行
     // 之前的围栏外行）保持相对围栏的位置。
     let (grown, mut grown_cache) = reading_index(14, "text");
-    grown_cache.mermaid_fences = vec![fence_span("m", 10, 2, 9)];
+    grown_cache.entry.artifacts.mermaid_fences = vec![fence_span("m", 10, 2, 9)];
     // 原顶行 1 = 围栏前第 1 行；新布局仍应是围栏前第 1 行。
     let before_fence = ReadingAnchor::capture(
         &before,
         1,
         &[{
             let (_, mut c) = reading_index(10, "text");
-            c.mermaid_fences = vec![fence_span("m", 10, 2, 5)];
+            c.entry.artifacts.mermaid_fences = vec![fence_span("m", 10, 2, 5)];
             c
         }],
     )
@@ -387,7 +387,7 @@ fn reading_anchor_keeps_a_text_line_after_a_diagram_grows() {
 #[test]
 fn reading_anchor_finds_the_same_paragraph_after_80_40_80_roundtrip() {
     let (wide, mut wide_cache) = reading_index(12, "text");
-    wide_cache.mermaid_fences = vec![
+    wide_cache.entry.artifacts.mermaid_fences = vec![
         fence_span("first", 1, 2, 5),
         fence_span("second", 20, 8, 10),
     ];
@@ -396,7 +396,7 @@ fn reading_anchor_finds_the_same_paragraph_after_80_40_80_roundtrip() {
     let anchor = ReadingAnchor::capture(&wide, 10, &wide_caches).expect("anchor");
 
     let (narrow, mut narrow_cache) = reading_index(30, "text");
-    narrow_cache.mermaid_fences = vec![
+    narrow_cache.entry.artifacts.mermaid_fences = vec![
         fence_span("first", 1, 2, 9),
         fence_span("second", 20, 20, 26),
     ];
@@ -431,11 +431,11 @@ fn reading_anchor_finds_the_same_paragraph_after_80_40_80_roundtrip() {
 #[serial_test::serial]
 fn reading_anchor_keeps_the_image_row_when_image_grows() {
     let (before, mut before_cache) = reading_index(10, "text");
-    before_cache.image_anchors = vec![image_anchor(2, 3)];
+    before_cache.entry.artifacts.image_anchors = vec![image_anchor(2, 3)];
     let anchor = ReadingAnchor::capture(&before, 3, &[before_cache]).expect("image anchor");
 
     let (grown, mut grown_cache) = reading_index(16, "text");
-    grown_cache.image_anchors = vec![image_anchor(2, 8)];
+    grown_cache.entry.artifacts.image_anchors = vec![image_anchor(2, 8)];
     assert_eq!(
         anchor.relocate(&grown, &[grown_cache]),
         Some(3),
@@ -448,12 +448,12 @@ fn reading_anchor_keeps_the_image_row_when_image_grows() {
 #[serial_test::serial]
 fn reading_anchor_keeps_text_after_an_image_when_image_grows() {
     let (before, mut before_cache) = reading_index(10, "text");
-    before_cache.image_anchors = vec![image_anchor(2, 2)];
+    before_cache.entry.artifacts.image_anchors = vec![image_anchor(2, 2)];
     // 原顶行 = 图片后第一行（逻辑 4）。
     let anchor = ReadingAnchor::capture(&before, 4, &[before_cache]).expect("after-image anchor");
 
     let (grown, mut grown_cache) = reading_index(16, "text");
-    grown_cache.image_anchors = vec![image_anchor(2, 8)];
+    grown_cache.entry.artifacts.image_anchors = vec![image_anchor(2, 8)];
     assert_eq!(
         anchor.relocate(&grown, &[grown_cache]),
         Some(10),
@@ -466,11 +466,11 @@ fn reading_anchor_keeps_text_after_an_image_when_image_grows() {
 #[serial_test::serial]
 fn reading_anchor_keeps_text_before_an_image_when_image_shifts() {
     let (before, mut before_cache) = reading_index(12, "text");
-    before_cache.image_anchors = vec![image_anchor(6, 2)];
+    before_cache.entry.artifacts.image_anchors = vec![image_anchor(6, 2)];
     let anchor = ReadingAnchor::capture(&before, 3, &[before_cache]).expect("before-image anchor");
 
     let (shifted, mut shifted_cache) = reading_index(16, "text");
-    shifted_cache.image_anchors = vec![image_anchor(8, 2)];
+    shifted_cache.entry.artifacts.image_anchors = vec![image_anchor(8, 2)];
     assert_eq!(
         anchor.relocate(&shifted, &[shifted_cache]),
         Some(5),
@@ -483,11 +483,11 @@ fn reading_anchor_keeps_text_before_an_image_when_image_shifts() {
 #[serial_test::serial]
 fn reading_anchor_clamps_image_row_when_image_shrinks() {
     let (before, mut before_cache) = reading_index(12, "text");
-    before_cache.image_anchors = vec![image_anchor(2, 6)];
+    before_cache.entry.artifacts.image_anchors = vec![image_anchor(2, 6)];
     let anchor = ReadingAnchor::capture(&before, 7, &[before_cache]).expect("image anchor");
 
     let (shrunk, mut shrunk_cache) = reading_index(10, "text");
-    shrunk_cache.image_anchors = vec![image_anchor(2, 2)];
+    shrunk_cache.entry.artifacts.image_anchors = vec![image_anchor(2, 2)];
     assert_eq!(
         anchor.relocate(&shrunk, &[shrunk_cache]),
         Some(3),
@@ -552,14 +552,14 @@ fn divider_offsets_require_the_same_unambiguous_following_prompt_and_decoration(
 #[serial_test::serial]
 fn viewport_anchor_keeps_text_after_image_grows_during_prepend() {
     let (before, mut before_cache) = reading_index(10, "text");
-    before_cache.image_anchors = vec![image_anchor(2, 1)];
+    before_cache.entry.artifacts.image_anchors = vec![image_anchor(2, 1)];
     let before_caches = vec![before_cache];
     // 顶行 4 = 图片（logical 2，占 1 行）之后第 1 行。
     let anchor = ViewportAnchor::capture(&before, 4, &before_caches).expect("锚点");
 
     // 发布后：更早历史前插 3 行，同一个单元的图片长到 6 行。
     let (after, mut after_cache) = reading_index(13, "text");
-    after_cache.image_anchors = vec![image_anchor(2, 6)];
+    after_cache.entry.artifacts.image_anchors = vec![image_anchor(2, 6)];
     let after_caches = vec![after_cache];
     assert_eq!(
         anchor.relocate(&after, &after_caches),
@@ -627,13 +627,13 @@ fn wrapped_index(
 fn viewport_anchor_keeps_image_row_inside_a_wrapped_line() {
     // 旧布局：逻辑行 0 折成 2 个视觉行；图片在逻辑行 2 起占 4 行（视觉 3..7）。
     let (before, mut before_cache) = wrapped_index(&[2, 1, 1, 1, 1, 1, 1], "text");
-    before_cache.image_anchors = vec![image_anchor(2, 4)];
+    before_cache.entry.artifacts.image_anchors = vec![image_anchor(2, 4)];
     // 视口顶行落在图片内第 2 行（视觉行 5）；槽内偏移 5 ≠ 行内偏移 0。
     let anchor = ViewportAnchor::capture(&before, 5, &[before_cache]).expect("锚点");
 
     // 新布局：图片长到 8 行（视觉 3..11），起点不变。
     let (after, mut after_cache) = wrapped_index(&[2, 1, 1, 1, 1, 1, 1, 1, 1, 1], "text");
-    after_cache.image_anchors = vec![image_anchor(2, 8)];
+    after_cache.entry.artifacts.image_anchors = vec![image_anchor(2, 8)];
     assert_eq!(
         anchor.relocate(&after, &[after_cache]),
         Some(5),

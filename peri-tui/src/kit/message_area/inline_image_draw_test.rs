@@ -23,13 +23,13 @@ use ratatui::layout::Rect;
 fn context(area_height: u16) -> EntryRenderContext {
     crate::kit::atoms::init_atoms();
     crate::i18n::init(Some("en"));
-    EntryRenderContext {
-        theme: Arc::clone(&THEME_ATOM.state().read()),
-        language: crate::kit::atoms::LANG_VERSION.get(),
-        surface: EntrySurface::Message,
-        occurrence: 0,
-        image_area_height: area_height,
-    }
+    EntryRenderContext::capture(
+        Arc::clone(&THEME_ATOM.state().read()),
+        crate::kit::atoms::LANG_VERSION.get(),
+        EntrySurface::Message,
+        0,
+        area_height,
+    )
 }
 
 fn bubble(text: String) -> TuiRenderUnit {
@@ -174,6 +174,8 @@ fn placement_covers_encoded_rows_and_moves_with_scroll() {
     let inline = {
         let slot = &harness.caches[0];
         let info = slot
+            .entry
+            .artifacts
             .image_lines
             .iter()
             .find(|info| info.inline.is_some())
@@ -235,6 +237,8 @@ fn partially_visible_image_draws_visible_clip() {
     let image_start = {
         let slot = &harness.caches[0];
         let info = slot
+            .entry
+            .artifacts
             .image_lines
             .iter()
             .find(|info| info.inline.is_some())
@@ -351,6 +355,8 @@ fn final_frame_hits_bind_entry_identity_and_drawn_rect() {
     assert_eq!(hit.slot_index, 0);
     assert_eq!(hit.vm_hash, cache.content_hash);
     let info = cache
+        .entry
+        .artifacts
         .image_lines
         .iter()
         .find(|info| info.inline.is_some())
@@ -509,8 +515,14 @@ fn user_markdown_image_exhausted_budget_stays_raw_and_unclickable() {
     let index = harness.layout(0, usize::from(height));
     {
         let slot = &harness.caches[0];
-        assert_eq!(slot.image_lines.len(), 5, "1 张像素 + 4 张标签");
+        assert_eq!(
+            slot.entry.artifacts.image_lines.len(),
+            5,
+            "1 张像素 + 4 张标签"
+        );
         let used: u16 = slot
+            .entry
+            .artifacts
             .image_lines
             .iter()
             .map(|info| info.inline.as_ref().map_or(0, |placement| placement.rows))

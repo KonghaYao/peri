@@ -343,7 +343,7 @@ fn test_tool_card_stops_labels_when_group_budget_is_exhausted() {
 
     let card = tool_card_with_images(vec![id, id, id, id], FoldState::Collapsed);
     let mut md_cache = crate::kit::markdown::MarkdownRenderCache::default();
-    let mut options = crate::kit::entry_render_cache::EntryRenderOptions::message(
+    let mut options = crate::kit::entry_render_cache::EntryRenderOptions::timeline(
         crate::kit::message_area::grid::ZoneTransition::None,
         None,
     );

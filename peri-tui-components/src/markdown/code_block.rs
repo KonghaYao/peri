@@ -321,18 +321,13 @@ pub(crate) fn code_block_lines(
     lang: &str,
     raw_lines: &[String],
     theme: &MarkdownTheme,
+    sunken_bg: ratatui::style::Color,
 ) -> Vec<Line<'static>> {
     let lang_clean = lang.trim();
     let highlighted = highlight_code_block(lang_clean, raw_lines);
 
     // [Slice 3] §6.2：code block 使用 surface.sunken 背景——所有行（前缀 + 代码）
     // 统一加下沉背景，复制时背景不进入剪贴板（§9 由复制层剥离）。
-    let sunken_bg = peri_theme::atoms::THEME_ATOM
-        .state()
-        .read()
-        .semantic
-        .surface
-        .sunken;
     let patch_bg = |style: Style| -> Style { style.bg(sunken_bg) };
 
     if raw_lines.len() == 1 {

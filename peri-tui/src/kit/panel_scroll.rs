@@ -34,6 +34,7 @@ use ratatui_kit::ratatui::layout::Rect;
 use crate::app::panel_types::PanelKind;
 
 use crate::kit::message_area::scroll::SCROLL_LINES;
+use crate::kit::message_area::surface_interaction::DetailInteractions;
 use crate::kit::message_area::viewport_policy;
 
 // ── 注册表 ──────────────────────────────────────────────────────────────
@@ -60,6 +61,7 @@ struct VirtualPanelScrollSlot {
     offset: State<usize>,
     content_height: usize,
     viewport_height: usize,
+    rich: State<DetailInteractions>,
 }
 
 #[derive(Clone, Copy)]
@@ -165,6 +167,7 @@ pub(crate) fn register_virtual_panel_scroll(
     offset: State<usize>,
     content_height: usize,
     viewport_height: usize,
+    rich: State<DetailInteractions>,
 ) {
     register_owner(PanelScrollOwner {
         kind,
@@ -175,6 +178,7 @@ pub(crate) fn register_virtual_panel_scroll(
             offset,
             content_height,
             viewport_height,
+            rich,
         }),
     });
 }
@@ -236,6 +240,17 @@ pub fn handle_panel_scroll(event: &Event) -> EventResult {
     };
     // 面板必须仍激活——关闭/切换后句柄可能已失效（generational box 释放），绝不触碰
     if *ACTIVE_PANEL.state().read() != Some(owner.kind) {
+        return EventResult::Ignored;
+    }
+    if mouse
+        .modifiers
+        .contains(ratatui_kit::crossterm::event::KeyModifiers::SHIFT)
+        && owner.virtual_slot.as_ref().is_some_and(|slot| {
+            slot.rich
+                .try_read()
+                .is_some_and(|rich| rich.scrolls_horizontally_at(mouse.column, mouse.row))
+        })
+    {
         return EventResult::Ignored;
     }
     let Some(slot_index) = hovered_area(

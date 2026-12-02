@@ -102,7 +102,7 @@ pub(super) fn entry_click_decision(
 /// 对 VM 应用手动折叠覆盖：写 fold + user_modified + 重算 hash（G1）。
 /// 调用方必须先写 FOLD_OVERRIDES 覆盖表——快照重建（push_view_models）后
 /// 由折叠 pass 依据覆盖表恢复 fold/user_modified，手动选择跨流式保持。
-pub(super) fn apply_fold_override(vm: &mut TuiRenderUnit, fold: FoldState) {
+pub(crate) fn apply_fold_override(vm: &mut TuiRenderUnit, fold: FoldState) {
     match vm {
         TuiRenderUnit::TuiAssistantBubble(b) => {
             if b.reasoning
@@ -276,8 +276,7 @@ pub(super) fn apply_fold_toggle(
     if toggle == FoldToggle::Expand
         && let FoldKey::SubAgent(agent_id) = &fold_key
     {
-        *SELECTED_SUBAGENT_ID.state().write() = Some(agent_id.clone());
-        crate::kit::panel_registry::open_panel(crate::app::panel_types::PanelKind::SubAgentDetail);
+        crate::kit::panels::subagent_detail::open_root(agent_id.clone());
         return EventResult::Consumed;
     }
     let next = toggle_fold(current_fold, toggle);
@@ -353,7 +352,5 @@ fn request_visible_tool_results(vm: &TuiRenderUnit) {
 use crate::kit::atoms::FOCUSED_ENTRY;
 
 use crate::kit::atoms::FocusedEntry;
-
-use crate::kit::atoms::SELECTED_SUBAGENT_ID;
 
 use crate::kit::atoms::ViewModelsSnapshot;

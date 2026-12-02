@@ -47,7 +47,7 @@ fn rendered(group: &TuiCollapsedGroup, width: u16, frame: Option<u64>) -> Vec<Li
         &grid,
         &mut Default::default(),
         None,
-        EntryRenderOptions::message(ZoneTransition::None, frame).with_md_copy(false),
+        EntryRenderOptions::timeline(ZoneTransition::None, frame).with_md_copy(false),
     );
     lines
 }

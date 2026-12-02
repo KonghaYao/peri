@@ -1,3 +1,4 @@
+use crate::kit::entry_render_cache::RenderEnv;
 use crate::kit::message_area::grid::GridSpec;
 use crate::kit::tui_render_unit::{TuiRenderUnit, TuiToolCard};
 use unicode_width::UnicodeWidthStr;
@@ -34,6 +35,7 @@ pub(crate) fn is_genui_line(ranges: &[std::ops::Range<usize>], logical: usize) -
 /// 行）——提取层已按台阶占位顺延，变体分派（tool header / 子 agent 工具行）据此
 /// 定位；未命中变体回退前缀剥离结果（保留现有语义）。
 pub(crate) fn semantic_line_text(
+    env: &RenderEnv,
     vm: &TuiRenderUnit,
     local_idx: usize,
     line: &ratatui_kit::ratatui::text::Line<'static>,
@@ -48,7 +50,7 @@ pub(crate) fn semantic_line_text(
         TuiRenderUnit::TuiToolCard(card) => {
             if local_idx == 0 {
                 // header 行：label + summary + suffix（§9）。
-                return Some(tool_header_semantic(card, grid));
+                return Some(tool_header_semantic(env, card, grid));
             }
             // Bash 展开 `$ cmd` 行（§9 保留 command）。
             if let Some(rest) = stripped.strip_prefix("$ ") {
@@ -140,8 +142,8 @@ fn strip_code_block_visual_padding(
 
 /// §9 tool header 行语义与视觉 header 共用 `ToolRenderPlan` 投影；仅去除状态符号、
 /// duration 和视觉截断。
-fn tool_header_semantic(data: &TuiToolCard, grid: &GridSpec) -> String {
-    super::tool_card::projected_tool_header_text(data, grid)
+fn tool_header_semantic(env: &RenderEnv, data: &TuiToolCard, grid: &GridSpec) -> String {
+    env.with_locale(|| super::tool_card::projected_tool_header_text(env, data, grid))
 }
 
 /// 子 Agent 失败原因行（§6.7）的「符号/对齐」标记：首行 `× `（错误符号 + 空格）、

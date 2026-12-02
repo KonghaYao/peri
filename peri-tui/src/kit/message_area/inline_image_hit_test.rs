@@ -409,8 +409,9 @@ fn RestoreEffectProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         pos.set_offset(999);
         pos
     });
-    let caches = hooks.use_state(Vec::<VmCacheSlot>::new);
-    *caches.write_no_update() = vec![cache(7, 10), cache(9, 4)];
+    let caches = hooks.use_state(|| {
+        crate::kit::message_area::TimelineStore::from_fixture_slots(vec![cache(7, 10), cache(9, 4)])
+    });
     super::register_restore_effect(&mut hooks, follow, scroll, caches);
     RESTORE_OBSERVED.with(|slot| {
         let mut slot = slot.borrow_mut();

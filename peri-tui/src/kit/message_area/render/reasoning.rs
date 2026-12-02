@@ -1,7 +1,7 @@
+use crate::kit::entry_render_cache::RenderEnv;
 use crate::kit::message_area::grid::GridSpec;
 use crate::kit::tui_render_unit::{FoldState, TuiReasoningBlock};
 
-use peri_theme::atoms::THEME_ATOM;
 use ratatui_kit::ratatui::style::{Modifier, Style};
 use ratatui_kit::ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -37,11 +37,12 @@ fn reasoning_visual_lines(text: &str, width: usize) -> Vec<String> {
 }
 
 pub(super) fn render_reasoning_block(
+    env: &RenderEnv,
     reasoning: &TuiReasoningBlock,
     grid: &GridSpec,
 ) -> Vec<Line<'static>> {
-    let sem = THEME_ATOM.state().read().semantic;
-    let caps = *crate::kit::atoms::TERMINAL_CAPS.state().read();
+    let sem = env.theme.semantic;
+    let caps = env.caps;
     // 正文样式：muted + italic；无 italic 能力 → dim（§4.1/§12）。
     let body_style = if caps.italic {
         Style::default()
@@ -61,7 +62,7 @@ pub(super) fn render_reasoning_block(
         // ≤4 行 tail，Expanded 看完整正文。活动状态行在任何 fold 下都可见。
         // 首行 icon 统一竖线（用户需求）；活动感由 running 色 + elapsed + tail
         // 增长承担（§8.2 动画帧不再用于 reasoning）。
-        lines.push(render_running_reasoning_header(reasoning, grid));
+        lines.push(render_running_reasoning_header(env, reasoning, grid));
 
         let tail_max = match reasoning.fold {
             FoldState::Expanded => REASONING_BODY_MAX_LINES,
@@ -90,13 +91,14 @@ pub(super) fn render_reasoning_block(
         let summary = if reasoning.duration_ms.is_some() {
             format!(
                 "Thought for {}s · {} lines",
-                reasoning.duration_secs(),
+                reasoning.duration_secs_at(env.now),
                 line_count
             )
         } else {
             format!("Thought · {} lines", line_count)
         };
         let mut spans = super::helpers::process_first_prefix(
+            env,
             grid,
             "\u{2502}",
             Style::default().fg(sem.text.dim),
@@ -122,11 +124,13 @@ pub(super) fn render_reasoning_block(
 /// Running 状态行（§6.3）：`│ Thinking…` + elapsed（`place_meta` 右对齐到带右缘，
 /// §8 右缘不动）。
 pub(crate) fn render_running_reasoning_header(
+    env: &RenderEnv,
     reasoning: &TuiReasoningBlock,
     grid: &GridSpec,
 ) -> Line<'static> {
-    let sem = THEME_ATOM.state().read().semantic;
+    let sem = env.theme.semantic;
     let mut spans = super::helpers::process_first_prefix(
+        env,
         grid,
         "\u{2502}",
         Style::default().fg(sem.status.running),
@@ -139,7 +143,7 @@ pub(crate) fn render_running_reasoning_header(
         Style::default().fg(sem.text.muted),
     ));
     let used: usize = spans.iter().map(|s| s.content.width()).sum();
-    let elapsed = format!("{}s", reasoning.duration_secs());
+    let elapsed = format!("{}s", reasoning.duration_secs_at(env.now));
     if let Some(meta) =
         super::helpers::place_meta(grid, used, &elapsed, Style::default().fg(sem.text.dim))
     {

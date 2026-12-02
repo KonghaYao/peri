@@ -206,7 +206,7 @@ pub(super) fn tool_cards_layer_bytes(cards: &Vec<ToolCardAccumulator>) -> (usize
             + card.output_summary.as_ref().map_or(0, String::capacity);
         let raw = crate::kit::retained_bytes::json_value_bytes(&card.raw_input);
         body += raw.body;
-        reserved += preview::json_reserved(&card.raw_input);
+        reserved += crate::kit::retained_bytes::json_value_bytes(&card.raw_input).reserved;
         let presentation = crate::kit::retained_bytes::presentation_bytes(&card.presentation);
         body += presentation.body;
         reserved += preview::presentation_reserved(&card.presentation);
@@ -796,8 +796,9 @@ pub fn handle_bg_tool_ended(agent_id: &str, te: &TuiToolEnded) {
             preview::FIELD_BYTES,
             &mut detail.preview_omitted,
         );
-        // bg 任务卡片只在后台预览里以文本展示，不渲染图片：不接收图片载荷。
-        if t.finish(output, te.is_error, Vec::new(), 0) {
+        if t.finish(output, te.is_error, || {
+            crate::kit::inline_image::retain_tool_result_images(te)
+        }) {
             sync_tool_units(detail);
         }
     });

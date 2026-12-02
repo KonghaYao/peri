@@ -16,7 +16,7 @@
 use crate::app::panel_types::PanelKind;
 use crate::i18n;
 
-use crate::kit::tui_render_unit::{TuiRenderUnit, TuiSubAgentGroup};
+use crate::kit::tui_render_unit::{TuiSubAgentGroup, visit_subagents};
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
 use peri_tui_components::panel_mouse::AreaTracker;
@@ -475,32 +475,15 @@ fn wrapped_content_height(lines: &[Line<'_>], width: u16) -> u16 {
 }
 
 fn collect_subagents(snap: &crate::kit::atoms::ViewModelsSnapshot) -> Vec<TuiSubAgentGroup> {
-    let mut out: Vec<TuiSubAgentGroup> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for vm in snap.items.iter() {
-        scan_vm_for_subagents(vm, &mut out, &mut seen);
-    }
-    out
-}
-
-fn scan_vm_for_subagents(
-    vm: &TuiRenderUnit,
-    out: &mut Vec<TuiSubAgentGroup>,
-    seen: &mut std::collections::HashSet<String>,
-) {
-    if let TuiRenderUnit::TuiSubAgentGroup(d) = vm {
-        if seen.insert(d.agent_id.clone()) {
-            out.push(d.clone());
+    let mut groups = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let _ = visit_subagents(&snap.items, &mut |group| {
+        if seen.insert(group.agent_id.as_str()) {
+            groups.push(group.clone());
         }
-        // 递归扫描子 view_models（嵌套 TuiSubAgentGroup 罕见但支持）
-        for child in d.view_models.iter() {
-            scan_vm_for_subagents(child, out, seen);
-        }
-    } else if let TuiRenderUnit::TuiCollapsedGroup(g) = vm {
-        for child in g.view_models.iter() {
-            scan_vm_for_subagents(child, out, seen);
-        }
-    }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    groups
 }
 
 fn close_panel() {

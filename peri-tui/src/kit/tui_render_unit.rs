@@ -36,12 +36,14 @@ pub use fold::{
     EntryStatus, FoldKey, FoldState, FoldTarget, FoldToggle, entry_status_code, fold_for_status,
     fold_for_unkeyed_reasoning, fold_state_code, fold_state_of, toggle_fold,
 };
+pub(crate) use group::{SubAgentProjection, find_subagent_group_in_view_models, visit_subagents};
 pub use group::{
     TuiCollapsedGroup, TuiDivider, TuiNoteLevel, TuiSubAgentGroup, TuiSystemNote, TuiTodoSummary,
 };
 pub use hash::{tui_hash_combine, tui_hash_roll, tui_hash_roll_update, tui_hash_str};
 pub(crate) use history_overlap::{
-    HistoryOverlap, history_overlap, prepend_units, prepended_len, same_render_unit,
+    HistoryOverlap, common_render_prefix, history_overlap, prepend_units, prepended_len,
+    same_render_unit,
 };
 pub use interaction::{InteractionKind, TuiAskUserBlock, TuiAskUserItem, interaction_kind_code};
 pub(crate) use reminder::DisplayTrusted;

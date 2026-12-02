@@ -39,10 +39,18 @@ pub(crate) fn build_wrap_map(lines: &[Line<'static>], width: u16) -> (usize, Vec
     {
         let iteration_items = lines.iter().enumerate();
         for (idx, line) in iteration_items {
-            let rows = Paragraph::new(ratatui_kit::ratatui::text::Text::from(line.clone()))
-                .wrap(Wrap { trim: false })
-                .line_count(width);
-            let rows = rows.max(1);
+            // UTF-8 byte length is an upper bound on terminal cells, including
+            // wide glyphs and combined graphemes. A line this short is one row
+            // without cloning its spans or allocating ratatui's word wrapper.
+            let bytes: usize = line.spans.iter().map(|span| span.content.len()).sum();
+            let rows = if width == 0 || bytes <= usize::from(width) {
+                1
+            } else {
+                Paragraph::new(line.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(width)
+                    .max(1)
+            };
             wrap_map.push(WrappedLineInfo {
                 logical_idx: idx,
                 visual_start: visual_row,
@@ -62,40 +70,24 @@ struct SlotLinePart {
     end: usize,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct SlotLines {
-    parts: Vec<SlotLinePart>,
-    prefix: Vec<usize>,
-    genui_ranges: Vec<std::ops::Range<usize>>,
-    /// 展开的正文空档组：成员标题逻辑行 → 成员 FoldKey（单击热区来源）。
-    fold_hits: Arc<Vec<(usize, crate::kit::tui_render_unit::FoldKey)>>,
+#[derive(Debug, Clone)]
+enum SlotRows {
+    Single(Arc<Vec<Line<'static>>>),
+    Composite {
+        parts: Vec<SlotLinePart>,
+        prefix: Vec<usize>,
+    },
 }
 
-impl SlotLines {
-    pub(super) fn from_entry(entry: &crate::kit::entry_render_cache::EntryRenderCache) -> Self {
-        (match entry.markdown_lines().stable_overlay() {
-            Some((start, stable)) => Self::composite(Arc::clone(entry.lines()), start, stable),
-            None => Self::single(Arc::clone(entry.lines())),
-        })
-        .with_genui_ranges(&entry.markdown_lines().genui_ranges)
-        .with_fold_hits(Arc::clone(entry.fold_hits()))
-    }
-
-    pub(super) fn single(lines: Arc<Vec<Line<'static>>>) -> Self {
-        let end = lines.len();
-        Self::from_parts(vec![SlotLinePart {
-            lines,
-            start: 0,
-            end,
-        }])
-    }
-
-    pub(super) fn composite(
+impl SlotRows {
+    fn new(
         mutable: Arc<Vec<Line<'static>>>,
-        stable_start: usize,
-        stable: Vec<Arc<Vec<Line<'static>>>>,
+        overlay: Option<(usize, Vec<Arc<Vec<Line<'static>>>>)>,
     ) -> Self {
-        let mut parts = Vec::with_capacity(stable.len().saturating_add(2));
+        let Some((stable_start, stable)) = overlay.filter(|(_, parts)| !parts.is_empty()) else {
+            return Self::Single(mutable);
+        };
+        let mut parts = Vec::with_capacity(stable.len() + 2);
         let split = stable_start.min(mutable.len());
         parts.push(SlotLinePart {
             lines: Arc::clone(&mutable),
@@ -117,40 +109,65 @@ impl SlotLines {
             lines: mutable,
             start: suffix_start,
         });
-        Self::from_parts(parts)
+        let mut prefix = Vec::with_capacity(parts.len() + 1);
+        let mut total = 0;
+        prefix.push(total);
+        for part in &parts {
+            total += part.end - part.start;
+            prefix.push(total);
+        }
+        Self::Composite { parts, prefix }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SlotLines {
+    rows: SlotRows,
+    genui_ranges: Vec<std::ops::Range<usize>>,
+    copy_button_row: Option<usize>,
+    /// 展开的正文空档组：成员标题逻辑行 → 成员 FoldKey（单击热区来源）。
+    fold_hits: Arc<Vec<(usize, crate::kit::tui_render_unit::FoldKey)>>,
+}
+
+impl SlotLines {
+    pub(super) fn from_entry(entry: &crate::kit::entry_render_cache::EntryRenderCache) -> Self {
+        let markdown = entry.markdown_lines();
+        Self {
+            rows: SlotRows::new(Arc::clone(entry.lines()), markdown.stable_overlay()),
+            genui_ranges: markdown.genui_ranges.clone(),
+            copy_button_row: entry.copy_button().map(|button| button.logical_idx),
+            fold_hits: Arc::clone(entry.fold_hits()),
+        }
     }
 
-    fn from_parts(parts: Vec<SlotLinePart>) -> Self {
-        let mut prefix = Vec::with_capacity(parts.len().saturating_add(1));
-        prefix.push(0usize);
-        for part in &parts {
-            prefix.push(
-                prefix
-                    .last()
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(part.end.saturating_sub(part.start)),
-            );
-        }
+    #[cfg(test)]
+    pub(super) fn single(lines: Arc<Vec<Line<'static>>>) -> Self {
+        Self::composite(lines, 0, Vec::new())
+    }
+
+    #[cfg(test)]
+    pub(super) fn composite(
+        mutable: Arc<Vec<Line<'static>>>,
+        start: usize,
+        stable: Vec<Arc<Vec<Line<'static>>>>,
+    ) -> Self {
         Self {
-            parts,
-            prefix,
+            rows: SlotRows::new(mutable, Some((start, stable))),
             genui_ranges: Vec::new(),
+            copy_button_row: None,
             fold_hits: Arc::default(),
         }
     }
 
     #[must_use]
     pub(super) fn len(&self) -> usize {
-        self.prefix.last().copied().unwrap_or(0)
+        match &self.rows {
+            SlotRows::Single(lines) => lines.len(),
+            SlotRows::Composite { prefix, .. } => *prefix.last().unwrap_or(&0),
+        }
     }
 
-    pub(super) fn with_genui_ranges(mut self, ranges: &[std::ops::Range<usize>]) -> Self {
-        self.genui_ranges = ranges.to_vec();
-        self
-    }
-
-    /// 挂上「成员标题逻辑行 → FoldKey」命中表（仅展开的正文空档组有值）。
+    #[cfg(test)]
     pub(super) fn with_fold_hits(
         mut self,
         hits: Arc<Vec<(usize, crate::kit::tui_render_unit::FoldKey)>>,
@@ -168,24 +185,28 @@ impl SlotLines {
     }
 
     pub(super) fn retained_metadata_bytes(&self) -> usize {
-        self.parts.capacity() * std::mem::size_of::<SlotLinePart>()
-            + self.prefix.capacity() * std::mem::size_of::<usize>()
-            + self.genui_ranges.capacity() * std::mem::size_of::<std::ops::Range<usize>>()
-            + self.fold_hits.capacity()
-                * std::mem::size_of::<(usize, crate::kit::tui_render_unit::FoldKey)>()
+        let rows = match &self.rows {
+            SlotRows::Single(_) => 0,
+            SlotRows::Composite { parts, prefix } => {
+                parts.capacity() * std::mem::size_of::<SlotLinePart>()
+                    + prefix.capacity() * std::mem::size_of::<usize>()
+            }
+        };
+        // Shared line buffers and fold hits are charged by the owning render entry.
+        rows + self.genui_ranges.capacity() * std::mem::size_of::<std::ops::Range<usize>>()
     }
 
     pub(super) fn get(&self, logical: usize) -> Option<&Line<'static>> {
-        if logical >= self.len() {
-            return None;
+        match &self.rows {
+            SlotRows::Single(lines) => lines.get(logical),
+            SlotRows::Composite { parts, prefix } => {
+                let index = prefix
+                    .partition_point(|&start| start <= logical)
+                    .saturating_sub(1);
+                let part = parts.get(index)?;
+                part.lines.get(part.start + (logical - prefix[index]))
+            }
         }
-        let part_index = self
-            .prefix
-            .partition_point(|&start| start <= logical)
-            .saturating_sub(1);
-        let part = self.parts.get(part_index)?;
-        part.lines
-            .get(part.start + logical.saturating_sub(self.prefix[part_index]))
     }
 
     pub(super) fn line(&self, logical: usize) -> Option<&Line<'static>> {
@@ -193,18 +214,45 @@ impl SlotLines {
     }
 }
 
+#[cfg(test)]
+impl Default for SlotLines {
+    fn default() -> Self {
+        Self::single(Arc::default())
+    }
+}
+
+#[cfg(test)]
 impl From<Arc<Vec<Line<'static>>>> for SlotLines {
     fn from(lines: Arc<Vec<Line<'static>>>) -> Self {
         Self::single(lines)
     }
 }
 
+/// Focus occupies the outer gutter across the entry on either surface. A literal
+/// marker survives the root NO_COLOR pass when the background color is stripped.
+pub(crate) fn mark_entry_focus(
+    line: &mut Line<'static>,
+    color: bool,
+    background: ratatui_kit::ratatui::style::Color,
+) {
+    use ratatui_kit::ratatui::{style::Style, text::Span};
+    if let Some(first) = line.spans.first_mut()
+        && first.content.as_ref() == " "
+        && first.style == Style::default()
+    {
+        *first = Span::styled(
+            if color { " " } else { "|" },
+            Style::default().bg(background),
+        );
+    }
+}
+
 pub(super) use super::transcript_index::SlotIndex;
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct SlotLookup {
-    pub(super) slot_index: usize,
-    pub(super) local_logical: usize,
+pub(crate) struct SlotLookup {
+    pub(crate) slot_index: usize,
+    pub(crate) local_logical: usize,
     pub(super) global_logical: usize,
     pub(super) global_visual_start: usize,
     pub(super) global_visual_end: usize,
@@ -376,6 +424,87 @@ pub(super) fn resolved_bounds(
 
 // ── 字符级高亮 ────────────────────────────────────────────────────────────
 
+/// Resolve selected rows once per surface. Highlighting consumes the same canonical lines
+/// and wrap map as semantic extraction, even when a resize precedes the next mouse event.
+pub(crate) struct SelectionPaint {
+    bounds: Option<((usize, u16), (usize, u16))>,
+    width: u16,
+    style: Style,
+}
+
+impl SelectionPaint {
+    pub(crate) fn new(
+        index: &SlotIndex,
+        selected: &TextSelection,
+        width: u16,
+        color: bool,
+        background: ratatui_kit::ratatui::style::Color,
+    ) -> Self {
+        let bounds = resolved_bounds(index, selected).and_then(|((sr, sc), (er, ec))| {
+            let disabled = std::env::var("PERI_NO_HIGHLIGHT")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let last_row = index.total_visual().checked_sub(1)?;
+            (!disabled).then_some(((sr.min(last_row), sc), (er.min(last_row), ec)))
+        });
+        Self {
+            bounds,
+            width,
+            style: selection_style(background, !color),
+        }
+    }
+
+    pub(crate) fn line(&self, row: &SlotLookup, line: &Line<'static>) -> Line<'static> {
+        let Some(((sr, sc), (er, ec))) = self.bounds else {
+            return line.clone();
+        };
+        if row.global_visual_end <= sr || row.global_visual_start > er {
+            return line.clone();
+        }
+        let entry = WrappedLineInfo {
+            logical_idx: row.global_logical,
+            visual_start: row.global_visual_start,
+            visual_end: row.global_visual_end,
+            slot_index: row.slot_index,
+        };
+        highlight_line_in_selection(line, &entry, sr, er, sc, ec, self.width, self.style)
+    }
+}
+
+/// Release ends the drag on both surfaces. Cancel an obsolete anchor rather than copying
+/// text from the entry that happens to occupy its old row.
+pub(super) fn finish_drag(
+    index: &SlotIndex,
+    selected: &mut TextSelection,
+    point: (usize, u16),
+    width: u16,
+    items: Option<&im::Vector<crate::kit::tui_render_unit::TuiRenderUnit>>,
+    grid: Option<GridSpec>,
+) -> Option<String> {
+    let text = if matches!(
+        relocate_selection_start(index, selected),
+        AnchorResolution::Lost
+    ) {
+        None
+    } else {
+        super::scroll::selection_bounds_on_release(selected, point).and_then(|(start, end)| {
+            extract_visual_range_index(index, start, end, width, items, grid)
+        })
+    };
+    selected.clear();
+    text
+}
+
+pub(super) fn selection_style(
+    background: ratatui_kit::ratatui::style::Color,
+    no_color: bool,
+) -> Style {
+    if no_color {
+        Style::default().add_modifier(ratatui_kit::ratatui::style::Modifier::REVERSED)
+    } else {
+        Style::default().bg(background)
+    }
+}
+
 /// 根据选区高亮单条逻辑行（字符级精度）。
 ///
 /// 调用方已经确保该逻辑行 `li` 在选区 `[first_logical, last_logical]` 内，
@@ -518,6 +647,10 @@ pub(super) fn extract_visual_range_index(
     view_models: Option<&im::Vector<crate::kit::tui_render_unit::TuiRenderUnit>>,
     grid: Option<GridSpec>,
 ) -> Option<String> {
+    let env = index
+        .render_inputs()
+        .map(|(_, env)| env.clone())
+        .unwrap_or_else(crate::kit::entry_render_cache::RenderEnv::current);
     let ((sr, sc), (er, ec)) = if vis_start <= vis_end {
         (vis_start, vis_end)
     } else {
@@ -551,7 +684,16 @@ pub(super) fn extract_visual_range_index(
         }
         let slot_lines = &materialized.as_ref()?.1;
         let line = slot_lines.line(local_idx)?;
-        if slot_lines.is_genui_line(local_idx) {
+        let vm = view_models.and_then(|items| items.get(entry.slot_index));
+        // The standalone Markdown action is UI chrome. Error-copy targets share a
+        // text-bearing tool header instead, which must remain selectable.
+        if slot_lines.is_genui_line(local_idx)
+            || (slot_lines.copy_button_row == Some(local_idx)
+                && matches!(
+                    vm,
+                    Some(crate::kit::tui_render_unit::TuiRenderUnit::TuiAssistantBubble(_))
+                ))
+        {
             continue;
         }
         let plain = line_plain_text(line);
@@ -572,11 +714,11 @@ pub(super) fn extract_visual_range_index(
         // [D3 §9] 语义文本（无 UI chrome）——仅提取层替换，列模拟仍基于 plain。
         // [Fix §15] 传入已渲染行而非重渲染 VM：slot 行与渲染缓存同源，
         // 避免 N 行选区 × N 次全量 markdown 解析（旧实现每行新建缓存重渲染）。
-        let semantic: Option<(String, usize)> = view_models
-            .and_then(|vms| vms.get(entry.slot_index))
+        let semantic: Option<(String, usize)> = vm
             .and_then(|vm| {
                 grid.and_then(|g| {
                     super::render::semantic_line_text(
+                        &env,
                         vm,
                         local_idx.saturating_sub(step_offset),
                         line,

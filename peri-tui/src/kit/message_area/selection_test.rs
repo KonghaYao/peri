@@ -959,8 +959,11 @@ fn test_slot_lines_composite_shares_large_stable_part_without_flattening() {
 
     let lines = SlotLines::composite(Arc::clone(&mutable), 1, vec![stable]);
 
-    assert_eq!(lines.parts.len(), 3, "构造成本按 parts 而非稳定行数增长");
-    assert_eq!(Arc::as_ptr(&lines.parts[1].lines), stable_ptr);
+    let super::SlotRows::Composite { parts, .. } = &lines.rows else {
+        panic!("stable markdown needs its shared part");
+    };
+    assert_eq!(parts.len(), 3, "构造成本按 parts 而非稳定行数增长");
+    assert_eq!(Arc::as_ptr(&parts[1].lines), stable_ptr);
     assert_eq!(lines.len(), 10_002);
     assert_eq!(lines.get(0).expect("slot lines composite shares large stable part without flattening: the fixture collection must contain the expected entry").to_string(), "chrome");
     assert_eq!(lines.get(10_000).expect("slot lines composite shares large stable part without flattening: the fixture collection must contain the expected entry").to_string(), "stable-9999");
@@ -1023,5 +1026,57 @@ fn test_selection_reversed_modifier_survives_no_color_strip() {
     for x in [0u16, 3, 4, 5] {
         let cell = buffer.cell((x, 0)).expect("selection reversed modifier survives no color strip: fixture must contain the requested entry");
         assert!(!cell.modifier.contains(Modifier::REVERSED), "选区外列 {x}");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn dragging_across_a_markdown_copy_button_copies_only_the_body() {
+    use crate::kit::entry_render_cache::{EntryRenderCache, EntryRenderContext, EntrySurface};
+    use crate::kit::message_area::grid::{GridSpec, ZoneTransition};
+    use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit};
+
+    let body = (1..=15)
+        .map(|n| format!("Selected paragraph number {n} from the transcript."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut bubble = TuiAssistantBubble {
+        text: body.clone(),
+        message_id: None,
+        reasoning: None,
+        started_at: None,
+        duration_ms: None,
+        content_hash: 0,
+    };
+    bubble.recompute_hash();
+    let items: im::Vector<_> =
+        std::iter::once(TuiRenderUnit::TuiAssistantBubble(Arc::new(bubble))).collect();
+    let grid = GridSpec::grid_for(85);
+    for surface in [EntrySurface::Message, EntrySurface::Detail] {
+        let ctx = EntryRenderContext::capture(
+            Arc::new(peri_theme::builtin::dark_theme()),
+            0,
+            surface,
+            0,
+            42,
+        );
+        let mut cache = EntryRenderCache::default();
+        cache.ensure(&items[0], &grid, ctx, 0, ZoneTransition::None);
+        assert!(cache.copy_button().is_some());
+        let (height, map) = cache.build_wrap_map(grid.line_width());
+        let index = SlotIndex::new(vec![SlotLines::from_entry(&cache)], vec![Arc::new(map)]);
+        let copied = super::extract_visual_range_index(
+            &index,
+            (0, 0),
+            (height - 1, grid.line_width()),
+            grid.line_width(),
+            Some(&items),
+            Some(grid),
+        )
+        .unwrap();
+        assert_eq!(
+            copied.split_whitespace().collect::<Vec<_>>(),
+            body.split_whitespace().collect::<Vec<_>>()
+        );
     }
 }

@@ -48,13 +48,13 @@ fn init() {
 }
 
 fn context(area_height: u16) -> EntryRenderContext {
-    EntryRenderContext {
-        theme: Arc::clone(&THEME_ATOM.state().read()),
-        language: crate::kit::atoms::LANG_VERSION.get(),
-        surface: EntrySurface::Message,
-        occurrence: 0,
-        image_area_height: area_height,
-    }
+    EntryRenderContext::capture(
+        Arc::clone(&THEME_ATOM.state().read()),
+        crate::kit::atoms::LANG_VERSION.get(),
+        EntrySurface::Message,
+        0,
+        area_height,
+    )
 }
 
 struct Harness {
@@ -230,7 +230,7 @@ fn action_sequence_orders_mermaid_and_images_by_document_line() {
         ..VmCacheSlot::default()
     };
     // @image meta 行（inline = None）走系统打开，不进动作序列。
-    cache.image_lines = vec![
+    cache.entry.artifacts.image_lines = vec![
         ImageLineInfo {
             logical_idx: 1,
             image_ordinal: 0,
@@ -252,7 +252,7 @@ fn action_sequence_orders_mermaid_and_images_by_document_line() {
             ViewerSourceId::File("/tmp/b.png".to_string()),
         ),
     ];
-    cache.mermaid_fences = vec![fence_span("m", 10, 8, 10)];
+    cache.entry.artifacts.mermaid_fences = vec![fence_span("m", 10, 8, 10)];
 
     let key = |ordinal| {
         TranscriptAction::Image(ImageActionKey {
@@ -282,7 +282,7 @@ fn action_sequence_orders_mermaid_and_images_by_document_line() {
         Some(key(1)),
         "末项之后回绕到首项（循环语义，与 Mermaid Tab 一致）"
     );
-    assert_eq!(cycle_action(&[], None), None);
+    assert_eq!(cycle_action::<TranscriptAction>(&[], None), None);
 }
 
 #[test]
@@ -374,13 +374,17 @@ fn over_budget_attachment_draws_clickable_label_and_hit() {
     let mut harness = Harness::new(vm);
     let index = harness.layout(0);
     let cache = &harness.caches[0];
-    assert_eq!(cache.image_lines.len(), 2, "两张图都有放置信息");
-    let first = cache.image_lines[0]
+    assert_eq!(
+        cache.entry.artifacts.image_lines.len(),
+        2,
+        "两张图都有放置信息"
+    );
+    let first = cache.entry.artifacts.image_lines[0]
         .inline
         .as_ref()
         .expect("第一张像素放置");
     assert!(first.rows > 1 && first.image.is_some());
-    let second = cache.image_lines[1]
+    let second = cache.entry.artifacts.image_lines[1]
         .inline
         .as_ref()
         .expect("第二张标签放置");
@@ -601,19 +605,19 @@ fn selection_identity_survives_previous_image_becoming_ready() {
     let (selected, logical_before, vm_hash) = {
         let cache_before = &harness.caches[0];
         assert_eq!(
-            cache_before.image_lines.len(),
+            cache_before.entry.artifacts.image_lines.len(),
             1,
             "pending 图片没有放置条目"
         );
         assert_eq!(
-            cache_before.image_lines[0].image_ordinal, 1,
+            cache_before.entry.artifacts.image_lines[0].image_ordinal, 1,
             "唯一可选的图是文档里的第二张（序号 1）"
         );
         let sequence = action_sequence(0, cache_before);
         let selected = cycle_action(&sequence, None).expect("Tab 选中第二张");
         (
             selected,
-            cache_before.image_lines[0].logical_idx,
+            cache_before.entry.artifacts.image_lines[0].logical_idx,
             cache_before.content_hash,
         )
     };
@@ -623,13 +627,17 @@ fn selection_identity_survives_previous_image_becoming_ready() {
     harness.layout(0);
     {
         let cache_after = &harness.caches[0];
-        assert_eq!(cache_after.image_lines.len(), 2, "第一张就绪后两条放置");
         assert_eq!(
-            cache_after.image_lines[0].image_ordinal, 0,
+            cache_after.entry.artifacts.image_lines.len(),
+            2,
+            "第一张就绪后两条放置"
+        );
+        assert_eq!(
+            cache_after.entry.artifacts.image_lines[0].image_ordinal, 0,
             "按下标取第 0 条现在是**另一张**图（原缺陷会打开它）"
         );
         assert!(
-            cache_after.image_lines[1].logical_idx > logical_before,
+            cache_after.entry.artifacts.image_lines[1].logical_idx > logical_before,
             "前置图片就绪把后面的逻辑行整体推后"
         );
         assert!(
@@ -746,12 +754,14 @@ fn selection_does_not_fall_back_when_selected_image_disappears() {
     harness.layout(0);
     let cache = &harness.caches[0];
     assert_eq!(
-        cache.image_lines.len(),
+        cache.entry.artifacts.image_lines.len(),
         2,
         "失败的中间图没有放置（只剩 A/C）"
     );
     assert_eq!(
         cache
+            .entry
+            .artifacts
             .image_lines
             .iter()
             .map(|info| info.image_ordinal)
@@ -760,7 +770,7 @@ fn selection_does_not_fall_back_when_selected_image_disappears() {
         "文档序号在失败后保持 A=0 / C=2（不重新编号）"
     );
     assert_eq!(
-        cache.image_lines[1].image_ordinal, 2,
+        cache.entry.artifacts.image_lines[1].image_ordinal, 2,
         "第三张的稳定序号是 2（旧下标是 1）"
     );
     // 旧实现把 ordinal 当 `image_lines` 下标：索引 1 是 C（会打开第三张）。
@@ -824,9 +834,9 @@ fn user_markdown_image_over_budget_draws_clickable_label_and_enter_opens() {
     let mut harness = Harness::new(vm);
     let index = harness.layout(0);
     let cache = &harness.caches[0];
-    assert_eq!(cache.image_lines.len(), 2, "两张图都有放置");
+    assert_eq!(cache.entry.artifacts.image_lines.len(), 2, "两张图都有放置");
 
-    let first_info = &cache.image_lines[0];
+    let first_info = &cache.entry.artifacts.image_lines[0];
     assert_eq!(first_info.image_ordinal, 0);
     let first_placement = first_info.inline.as_ref().expect("第一张像素放置");
     assert!(
@@ -834,7 +844,7 @@ fn user_markdown_image_over_budget_draws_clickable_label_and_enter_opens() {
         "预算内的图仍按像素渲染（不变）"
     );
 
-    let second_info = &cache.image_lines[1];
+    let second_info = &cache.entry.artifacts.image_lines[1];
     assert_eq!(second_info.image_ordinal, 1);
     let second_placement = second_info.inline.as_ref().expect("第二张标签放置");
     assert_eq!(second_placement.rows, 1, "超预算标签只占 1 行");
@@ -854,6 +864,8 @@ fn user_markdown_image_over_budget_draws_clickable_label_and_enter_opens() {
     );
     let budget_rows = crate::kit::inline_image::group_image_rows(HEIGHT);
     let used: u16 = cache
+        .entry
+        .artifacts
         .image_lines
         .iter()
         .map(|info| info.inline.as_ref().map_or(0, |p| p.rows))
@@ -924,6 +936,8 @@ fn exhausted_group_budget_skips_labels_instead_of_exceeding_cap() {
     let cache = &harness.caches[0];
     let budget_rows = crate::kit::inline_image::group_image_rows(HEIGHT);
     let used: u16 = cache
+        .entry
+        .artifacts
         .image_lines
         .iter()
         .map(|info| info.inline.as_ref().map_or(0, |p| p.rows))
@@ -933,6 +947,8 @@ fn exhausted_group_budget_skips_labels_instead_of_exceeding_cap() {
         "总行数不得突破多图上限：{used} > {budget_rows}"
     );
     let labels = cache
+        .entry
+        .artifacts
         .image_lines
         .iter()
         .filter(|info| {
@@ -946,7 +962,12 @@ fn exhausted_group_budget_skips_labels_instead_of_exceeding_cap() {
         "预算用尽后不再添加标签（1 张像素 + 4 行标签 = 12 行）"
     );
     assert!(
-        !cache.image_lines.iter().any(|info| info.image_ordinal == 5),
+        !cache
+            .entry
+            .artifacts
+            .image_lines
+            .iter()
+            .any(|info| info.image_ordinal == 5),
         "第 6 张没有放置（只剩不可点的附件记录行）"
     );
 }

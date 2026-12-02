@@ -326,12 +326,16 @@ enum ReadingPosition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReadingAnchor {
     identity: UnitIdentity,
+    pub(super) slot: usize,
     position: ReadingPosition,
+    text: Option<super::text_reflow::TextAnchor>,
 }
 
 /// 图片占位的逻辑范围：序号 + 起始逻辑行 + 行数（未就绪标签行数为标签行数）。
 fn image_ranges(cache: &VmCacheSlot) -> Vec<(usize, usize, usize)> {
     cache
+        .entry
+        .artifacts
         .image_anchors
         .iter()
         .enumerate()
@@ -368,6 +372,8 @@ fn capture_position(cache: &VmCacheSlot, local: usize, row: usize) -> ReadingPos
         };
     }
     if let Some(span) = cache
+        .entry
+        .artifacts
         .mermaid_fences
         .iter()
         .find(|span| span.logical.contains(&local))
@@ -380,6 +386,8 @@ fn capture_position(cache: &VmCacheSlot, local: usize, row: usize) -> ReadingPos
     }
     // 最近的前置边界：图片末尾或围栏末尾（距离相同优先围栏，保持旧行为）。
     let before_fence = cache
+        .entry
+        .artifacts
         .mermaid_fences
         .iter()
         .rev()
@@ -405,6 +413,8 @@ fn capture_position(cache: &VmCacheSlot, local: usize, row: usize) -> ReadingPos
         }
         (Some(_), _) => {
             let span = cache
+                .entry
+                .artifacts
                 .mermaid_fences
                 .iter()
                 .rev()
@@ -427,6 +437,8 @@ fn capture_position(cache: &VmCacheSlot, local: usize, row: usize) -> ReadingPos
     }
     // 最近的后置边界。
     let after_fence = cache
+        .entry
+        .artifacts
         .mermaid_fences
         .iter()
         .find(|span| span.logical.start > local)
@@ -443,6 +455,8 @@ fn capture_position(cache: &VmCacheSlot, local: usize, row: usize) -> ReadingPos
         },
         (Some(_), _) => {
             let span = cache
+                .entry
+                .artifacts
                 .mermaid_fences
                 .iter()
                 .find(|span| span.logical.start > local)
@@ -481,17 +495,48 @@ impl ReadingAnchor {
         let position = capture_position(cache, local, row);
         Some(Self {
             identity: identity_of(vm),
+            slot: lookup.slot_index,
             position,
+            text: None,
         })
+    }
+
+    /// Markdown produces width-dependent logical lines. On resize remember the actual
+    /// text under the reader; logical-row identity remains useful for nontext elements.
+    pub(super) fn capture_width(
+        index: &SlotIndex,
+        scroll_y: usize,
+        caches: &[VmCacheSlot],
+    ) -> Option<Self> {
+        let mut anchor = Self::capture(index, scroll_y, caches)?;
+        if !matches!(
+            anchor.position,
+            ReadingPosition::Image { .. } | ReadingPosition::Fence { .. }
+        ) {
+            let row = index.visual_lookup(scroll_y)?;
+            let relative = scroll_y.saturating_sub(index.slot_visual_start(row.slot_index)?);
+            anchor.text = super::text_reflow::TextAnchor::capture(
+                index,
+                row.slot_index,
+                caches.get(row.slot_index)?,
+                relative,
+            );
+        }
+        Some(anchor)
     }
 
     /// 布局重建**后**按身份与围栏关系找回目标偏移。
     pub(super) fn relocate(&self, index: &SlotIndex, caches: &[VmCacheSlot]) -> Option<usize> {
         let slot = if let Some(key) = self.position.fence_key() {
             // 围栏身份已含消息 + 原文位置，可直接定位到唯一槽位。
-            caches
-                .iter()
-                .position(|cache| cache.mermaid_fences.iter().any(|span| span.key == *key))?
+            caches.iter().position(|cache| {
+                cache
+                    .entry
+                    .artifacts
+                    .mermaid_fences
+                    .iter()
+                    .any(|span| span.key == *key)
+            })?
         } else {
             let items = index.canonical_items()?;
             let mut hit = None;
@@ -506,8 +551,39 @@ impl ReadingAnchor {
             }
             hit?
         };
+        self.at_slot(index, caches, slot)
+    }
+
+    pub(super) fn relocate_indexed(
+        &self,
+        index: &SlotIndex,
+        caches: &[VmCacheSlot],
+        counts: &std::collections::HashMap<WindowUnitToken, usize>,
+    ) -> Option<usize> {
+        let token = identity_token(&self.identity);
+        if counts.get(&token) == Some(&1)
+            && caches
+                .get(self.slot)
+                .is_some_and(|cache| cache.anchor_token == Some(token))
+        {
+            return self.at_slot(index, caches, self.slot);
+        }
+        if self.position.fence_key().is_none() && counts.get(&token) != Some(&1) {
+            return None;
+        }
+        self.relocate(index, caches)
+    }
+
+    fn at_slot(&self, index: &SlotIndex, caches: &[VmCacheSlot], slot: usize) -> Option<usize> {
         let start = index.slot_visual_start(slot)?;
         let cache = caches.get(slot)?;
+        if let Some(row) = self
+            .text
+            .as_ref()
+            .and_then(|text| text.resolve(index, slot, cache))
+        {
+            return Some(start.saturating_add(row));
+        }
         if let Some(target) = relocate_image_position(&self.position, cache) {
             return Some(start.saturating_add(target));
         }
@@ -555,7 +631,7 @@ fn relocate_image_position(position: &ReadingPosition, cache: &VmCacheSlot) -> O
         ),
         _ => return None,
     };
-    let anchor = cache.image_anchors.get(ordinal)?;
+    let anchor = cache.entry.image_anchors().get(ordinal)?;
     let image_start = cache.wrap_map.get(anchor.logical_idx)?.visual_start;
     let rows = anchor.logical_rows;
     match mode {
@@ -635,7 +711,12 @@ impl ReadingPosition {
         let clamp = |value: usize| value.min(lines.saturating_sub(1));
         match self {
             Self::Fence { key, offset, .. } => {
-                let span = cache.mermaid_fences.iter().find(|span| span.key == *key)?;
+                let span = cache
+                    .entry
+                    .artifacts
+                    .mermaid_fences
+                    .iter()
+                    .find(|span| span.key == *key)?;
                 let length = span.logical.end.saturating_sub(span.logical.start);
                 Some(clamp(
                     span.logical
@@ -644,11 +725,21 @@ impl ReadingPosition {
                 ))
             }
             Self::AfterFence { key, distance, .. } => {
-                let span = cache.mermaid_fences.iter().find(|span| span.key == *key)?;
+                let span = cache
+                    .entry
+                    .artifacts
+                    .mermaid_fences
+                    .iter()
+                    .find(|span| span.key == *key)?;
                 Some(clamp(span.logical.end.saturating_add(*distance)))
             }
             Self::BeforeFence { key, distance, .. } => {
-                let span = cache.mermaid_fences.iter().find(|span| span.key == *key)?;
+                let span = cache
+                    .entry
+                    .artifacts
+                    .mermaid_fences
+                    .iter()
+                    .find(|span| span.key == *key)?;
                 Some(clamp(span.logical.start.saturating_sub(*distance)))
             }
             Self::Line { index, .. } => Some(clamp(*index)),

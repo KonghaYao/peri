@@ -2,8 +2,8 @@
 //! Eviction is explicit display expiry, never a durable-history acknowledgement.
 
 use super::{BridgeState, TuiRenderUnit};
-use crate::kit::acp_types::subagent_preview::{STORE_BYTES, TERMINAL_BYTES, TERMINAL_ENTRIES};
 use crate::kit::retained_bytes::SeenAllocations;
+use crate::kit::subagent_preview::TURN;
 
 pub(super) fn enforce(state: &mut BridgeState) {
     let (mut changed, mut retired) = state.current_turn.bound_subagent_previews();
@@ -16,7 +16,7 @@ pub(super) fn enforce(state: &mut BridgeState) {
         })
         .sum();
     for index in 0..state.committed.len() {
-        if bytes <= STORE_BYTES {
+        if bytes <= TURN.pool_bytes {
             break;
         }
         let TuiRenderUnit::TuiSubAgentGroup(group) = &state.committed[index] else {
@@ -59,7 +59,8 @@ pub(super) fn enforce(state: &mut BridgeState) {
                 unit,
                 &mut SeenAllocations::default(),
             );
-            if count >= TERMINAL_ENTRIES || retained.saturating_add(size) > TERMINAL_BYTES {
+            if count >= TURN.terminal_entries || retained.saturating_add(size) > TURN.terminal_bytes
+            {
                 remove.push(index);
             } else {
                 count += 1;

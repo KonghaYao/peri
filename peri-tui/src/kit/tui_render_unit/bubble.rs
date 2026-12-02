@@ -381,9 +381,13 @@ impl TuiReasoningBlock {
 
     /// 展示用时长（秒数）：Running 取当前已耗时，Completed 取冻结值。
     pub fn duration_secs(&self) -> u64 {
+        self.duration_secs_at(peri_time::monotonic_now())
+    }
+
+    pub(crate) fn duration_secs_at(&self, now: peri_time::Instant) -> u64 {
         if self.is_running {
             self.started_at
-                .map(|t| peri_time::elapsed_since(t).as_secs())
+                .map(|t| now.saturating_duration_since(t).as_secs())
                 .unwrap_or(0)
         } else {
             self.duration_ms.unwrap_or(0) / 1000
