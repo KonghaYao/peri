@@ -444,7 +444,13 @@ async fn template_crud_is_idempotent_and_reads_only_safe_metadata() {
         key
     );
 
+    // 前面的故障注入刻意破坏了原对象；随后每次都从有效的非空 bundle 开始。
+    h.objects.bytes.lock().remove(&key);
     for empty in [Value::Null, json!([])] {
+        let (status, restored) = send(&h.router, Method::POST, &url, Some(binary_fixture())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(restored["files"], expected);
+        assert!(h.objects.bytes.lock().contains_key(&key));
         let (status, cleared) =
             send(&h.router, Method::POST, &url, Some(json!({"files":empty}))).await;
         assert_eq!(status, StatusCode::OK);
@@ -709,7 +715,17 @@ async fn corrupt_objects_and_unsupported_fields_never_seed_or_publish() {
         ReadFault::Error(ObjectError::Unavailable),
     ] {
         *h.objects.read_fault.lock() = Some(fault);
+        let before = h.objects.reads.load(Ordering::SeqCst);
         let (status, body) = h.apply(&template).await;
+        let expected_reads = if matches!(fault, ReadFault::Error(ObjectError::NotFound)) {
+            2
+        } else {
+            1
+        };
+        assert_eq!(
+            h.objects.reads.load(Ordering::SeqCst) - before,
+            expected_reads
+        );
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"]["code"], "template_storage_unavailable");
         assert!(!body.to_string().contains(".bundle"));
@@ -730,30 +746,63 @@ async fn corrupt_objects_and_unsupported_fields_never_seed_or_publish() {
 }
 
 #[tokio::test]
-async fn in_flight_selection_of_a_retired_blob_fails_without_rereading_the_new_row() {
+async fn in_flight_selection_reloads_a_retired_bundle_once_and_uses_only_the_new_row() {
     let h = Harness::new(true).await;
     let id = h.create(binary_fixture()).await;
+    let old = h.store.get_template(&id).await.unwrap().unwrap().artifact;
     h.objects.hold_read.store(true, Ordering::SeqCst);
     let router = h.router.clone();
     let request = selection(&id);
-    let apply =
+    let mut apply =
         tokio::spawn(async move { send(&router, Method::POST, ENVIRONMENT, Some(request)).await });
-    h.objects.entered.notified().await;
+    tokio::select! {
+        _ = h.objects.entered.notified() => {}
+        early = &mut apply => panic!("apply finished before the gated object read: {:?}", early.unwrap().0),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+            apply.abort();
+            panic!("apply did not reach the gated object read");
+        }
+    }
+    let new_file = inline("/workspace/new", "AA==");
     assert_eq!(
         send(
             &h.router,
             Method::POST,
             &template_url(&id),
-            Some(json!({"files":[inline("/workspace/new", "AA==")]}))
+            Some(json!({"files":[new_file]}))
         )
         .await
         .0,
         StatusCode::OK
     );
+    let current = h.store.get_template(&id).await.unwrap().unwrap().artifact;
+    assert_ne!(old.seed_sha256, current.seed_sha256);
+    assert!(!h.objects.bytes.lock().contains_key(&old.blob_key));
     h.objects.release.notify_one();
-    assert_eq!(apply.await.unwrap().0, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(h.bridge.calls.lock().is_empty());
-    assert_eq!(h.count_bindings().await, 0);
+
+    let (status, info) = tokio::time::timeout(std::time::Duration::from_secs(5), &mut apply)
+        .await
+        .expect("apply did not finish after the gated read was released")
+        .unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(info["status"], "pending");
+    assert_eq!(h.objects.reads.load(Ordering::SeqCst), 2);
+    let logical_env_id = info["id"].as_str().unwrap();
+    let snapshot = h
+        .store
+        .get_application(logical_env_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.files, current.manifest);
+    assert_eq!(snapshot.seed_sha256, current.seed_sha256);
+    let calls = h.bridge.calls.lock();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["seedSha256"], current.seed_sha256);
+    assert_eq!(
+        calls[0].1["files"],
+        json!([{"path": "/workspace/new", "data": "AA=="}])
+    );
 }
 
 #[tokio::test]

@@ -15,7 +15,7 @@
 
 ## 模板冷态预置
 
-模板环境先经私有的 Bun seed v1 冷态放置，再提交绑定。网关按模板一次读取 manifest 与对象，完整校验 bundle 长度、摘要、文件数、路径与单文件摘要；任一不符统一 `503 template_storage_unavailable`，不回退普通预留，也不下发部分 seed。Bun 独立复核 50 文件/4 MiB/路径/base64 合同与 seed 摘要，在 sandbox root 的私有 staging 写入后原子发布，回执只含身份、文件数与摘要；请求体上限 6 MiB。只有回执核验通过，才在同一事务写 `swarm_bindings` 与 `swarm_environment_applications`，返回 `201 pending`。
+模板环境先经私有的 Bun seed v1 冷态放置，再提交绑定。网关对同一版本的 manifest 与对象完整校验 bundle 长度、摘要、文件数、路径与单文件摘要；仅当对象缺失时重读一次模板行并重新校验，仍失败则拒绝。对象校验失败统一 `503 template_storage_unavailable`，不回退普通预留，也不下发部分 seed。Bun 独立复核 50 文件/4 MiB/路径/base64 合同与 seed 摘要，在 sandbox root 的私有 staging 写入后原子发布，回执只含身份、文件数与摘要；请求体上限 6 MiB。只有回执核验通过，才在同一事务写 `swarm_bindings` 与 `swarm_environment_applications`，返回 `201 pending`。
 
 空模板使用同一握手与零文件 seed。已发布环境的 create/get/list `files` 来自不可变快照，每项只含 `type`、UUIDv5 `id`、逻辑 `path` 与 `size_bytes`；修改/删除模板或 `environments.files` 实时写入都不改变它。恢复已发布环境走 `attach`，核对持久绑定、快照与 Bun 回执；丢绑定、快照、卷或回执都不重建空环境。会话与 automation 的模板选择仍返回 `422`。[D1 证据](../verification/swarm-template-application-d1.md) · [应用服务](../../peri-swarm/src/service/environment_application.rs) · [seed 桥](../../npm-packages/peri-sandbox/src/swarm/seed.ts)
 

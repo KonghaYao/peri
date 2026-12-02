@@ -51,7 +51,30 @@ pub(super) const EXPECTED_COLUMNS: [(&str, &[&str]); 3] = [
 const TEMPLATE_FK: &str = "swarm_automations_template_fk";
 const TEMPLATE_MATCHES_TARGET: &str = "swarm_automations_template_matches_target";
 const TEMPLATE_IS_HOSTED: &str = "swarm_automations_template_is_hosted";
+const APPLICATION_FK: &str = "swarm_environment_applications_logical_env_id_fkey";
 const APPLICATION_PK: &str = "swarm_environment_applications_pkey";
+
+const KEY_SPECS: [(&str, &str, &str, &str); 3] = [
+    (
+        TEMPLATE_FK,
+        "swarm_automations",
+        "f",
+        "FOREIGN KEY (target_environment_template_id)
+         REFERENCES swarm_environment_templates(id) ON DELETE RESTRICT",
+    ),
+    (
+        APPLICATION_FK,
+        "swarm_environment_applications",
+        "f",
+        "FOREIGN KEY (logical_env_id) REFERENCES swarm_bindings(logical_env_id) ON DELETE CASCADE",
+    ),
+    (
+        APPLICATION_PK,
+        "swarm_environment_applications",
+        "p",
+        "PRIMARY KEY (logical_env_id)",
+    ),
+];
 
 #[derive(Clone, Copy)]
 struct ColumnSpec {
@@ -157,82 +180,96 @@ const COLUMN_SPECS: [ColumnSpec; 11] = [
 struct CheckSpec {
     name: &'static str,
     table: &'static str,
-    fragments: &'static [&'static str],
+    definition: &'static str,
 }
+
+// pg_get_constraintdef(..., true) 省去不影响语义的括号，保留有意义的分组与类型转换。
+const BLOB_KEY_CHECK: &str = r#"CHECK (blob_key = ''::text OR bundle_sha256 <> ''::text
+    AND octet_length(blob_key) >= 1 AND octet_length(blob_key) <= 512
+    AND blob_key ~ '^[a-z0-9][a-z0-9._/-]*$'::text
+    AND POSITION(('..'::text) IN (blob_key)) = 0 AND POSITION(('//'::text) IN (blob_key)) = 0
+    AND "right"(blob_key, 1) <> '/'::text
+    AND "right"(blob_key, 72) = (('/'::text || bundle_sha256) || '.bundle'::text))"#;
 
 const CHECK_SPECS: [CheckSpec; 11] = [
     CheckSpec {
         name: "swarm_templates_file_manifest_shape",
         table: "swarm_environment_templates",
-        fragments: &["casewhenjsonb_typeoffile_manifest='array'thenjsonb_array_lengthfile_manifest<=50andoctet_lengthfile_manifest<=524288elsefalseend"],
+        definition: "CHECK (CASE WHEN jsonb_typeof(file_manifest) = 'array'::text
+            THEN jsonb_array_length(file_manifest) <= 50 AND octet_length(file_manifest::text) <= 524288
+            ELSE false END)",
     },
     CheckSpec {
         name: "swarm_templates_blob_shape",
         table: "swarm_environment_templates",
-        fragments: &["casewhenjsonb_typeoffile_manifest<>'array'thenfalsewhenjsonb_array_lengthfile_manifest=0thenblob_key=''andbundle_sha256=''andbundle_bytes=0elseblob_key<>''andbundle_sha256<>''andbundle_bytes>=1andbundle_bytes<=4399530end"],
+        definition: "CHECK (CASE WHEN jsonb_typeof(file_manifest) <> 'array'::text THEN false
+            WHEN jsonb_array_length(file_manifest) = 0 THEN blob_key = ''::text
+                AND bundle_sha256 = ''::text AND bundle_bytes = 0
+            ELSE blob_key <> ''::text AND bundle_sha256 <> ''::text
+                AND bundle_bytes >= 1 AND bundle_bytes <= 4399530 END)",
     },
     CheckSpec {
         name: "swarm_templates_bundle_digest",
         table: "swarm_environment_templates",
-        fragments: &["bundle_sha256=''orbundle_sha256~'^[a-f0-9]{64}$'"],
+        definition: "CHECK (bundle_sha256 = ''::text OR bundle_sha256 ~ '^[a-f0-9]{64}$'::text)",
     },
     CheckSpec {
         name: "swarm_templates_seed_digest",
         table: "swarm_environment_templates",
-        fragments: &["seed_sha256~'^[a-f0-9]{64}$'"],
+        definition: "CHECK (seed_sha256 ~ '^[a-f0-9]{64}$'::text)",
     },
     CheckSpec {
         name: "swarm_templates_blob_key_shape",
         table: "swarm_environment_templates",
-        fragments: &[
-            "blob_key=''orbundle_sha256<>''",
-            "octet_lengthblob_key>=1andoctet_lengthblob_key<=512",
-            "blob_key~'^[a-z0-9][a-z0-9._/-]*$'",
-            "position'..'inblob_key=0",
-            "position'//'inblob_key=0",
-            "rightblob_key,1<>'/'",
-            "rightblob_key,72='/'||bundle_sha256||'.bundle'",
-        ],
+        definition: BLOB_KEY_CHECK,
     },
     CheckSpec {
         name: "swarm_templates_implicit_network_is_default",
         table: "swarm_environment_templates",
-        fragments: &["network_explicitornetwork='{\"access\":\"enabled\",\"allowed_domains\":[],\"blocked_domains\":[]}'::jsonb"],
+        definition: r#"CHECK (network_explicit OR network =
+            '{"access": "enabled", "allowed_domains": [], "blocked_domains": []}'::jsonb)"#,
     },
     CheckSpec {
         name: "swarm_env_app_namespace",
         table: "swarm_environment_applications",
-        fragments: &["leftlogical_env_id,8='env_tpl_'"],
+        definition: r#"CHECK ("left"(logical_env_id, 8) = 'env_tpl_'::text)"#,
     },
     CheckSpec {
         name: "swarm_env_app_identity",
         table: "swarm_environment_applications",
-        fragments: &[
-            "octet_lengthenvironment_template_id>=1andoctet_lengthenvironment_template_id<=64",
-            "seed_sha256~'^[a-f0-9]{64}$'",
-        ],
+        definition: "CHECK (octet_length(environment_template_id) >= 1
+            AND octet_length(environment_template_id) <= 64 AND seed_sha256 ~ '^[a-f0-9]{64}$'::text)",
     },
     CheckSpec {
         name: "swarm_env_app_files_shape",
         table: "swarm_environment_applications",
-        fragments: &["casewhenjsonb_typeoffiles='array'thenjsonb_array_lengthfiles<=50andoctet_lengthfiles<=524288elsefalseend"],
+        definition: "CHECK (CASE WHEN jsonb_typeof(files) = 'array'::text
+            THEN jsonb_array_length(files) <= 50 AND octet_length(files::text) <= 524288
+            ELSE false END)",
     },
     CheckSpec {
         name: TEMPLATE_MATCHES_TARGET,
         table: "swarm_automations",
-        fragments: &["nottarget_environment_template_idisdistinctfromtarget_json#>>'{environment,environment_template_id}'"],
+        definition: "CHECK (NOT target_environment_template_id IS DISTINCT FROM
+            (target_json #>> '{environment,environment_template_id}'::text[]))",
     },
     CheckSpec {
         name: TEMPLATE_IS_HOSTED,
         table: "swarm_automations",
-        fragments: &[
-            "target_environment_template_idisnullorcoalesce",
-            "target_json->>'type'='new_session'",
-            "target_json#>>'{environment,type}'='openai_hosted'",
-            "target_json#>>'{environment,environment_id}'isnull,false",
-        ],
+        definition: "CHECK (target_environment_template_id IS NULL OR COALESCE(
+            (target_json ->> 'type'::text) = 'new_session'::text
+            AND (target_json #>> '{environment,type}'::text[]) = 'openai_hosted'::text
+            AND (target_json #>> '{environment,environment_id}'::text[]) IS NULL, false))",
     },
 ];
+
+fn constraint_names() -> Vec<&'static str> {
+    CHECK_SPECS
+        .iter()
+        .map(|spec| spec.name)
+        .chain(KEY_SPECS.iter().map(|spec| spec.0))
+        .collect()
+}
 
 pub(super) async fn refuse_existing_names(
     tx: &mut Transaction<'_, Postgres>,
@@ -279,23 +316,7 @@ pub(super) async fn refuse_existing_names(
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint
           WHERE connamespace = pg_catalog.current_schema()::regnamespace AND conname = ANY($1))",
     )
-    .bind(
-        &[
-            APPLICATION_PK,
-            "swarm_templates_file_manifest_shape",
-            "swarm_templates_blob_shape",
-            "swarm_templates_bundle_digest",
-            "swarm_templates_seed_digest",
-            "swarm_templates_blob_key_shape",
-            "swarm_templates_implicit_network_is_default",
-            "swarm_env_app_namespace",
-            "swarm_env_app_identity",
-            "swarm_env_app_files_shape",
-            TEMPLATE_FK,
-            TEMPLATE_MATCHES_TARGET,
-            TEMPLATE_IS_HOSTED,
-        ][..],
-    )
+    .bind(constraint_names())
     .fetch_one(&mut **tx)
     .await
     .map_err(|error| schema_failure("verify v5 constraints", error))?;
@@ -409,115 +430,91 @@ pub(super) async fn verify_columns(
 }
 
 struct ActualConstraint {
-    table: String,
     kind: String,
     definition: String,
     validated: bool,
     deferrable: bool,
+    same_schema_fk: bool,
 }
 
 pub(super) async fn verify_constraints(
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<(), SwarmStateError> {
-    let names: Vec<&str> = CHECK_SPECS
-        .iter()
-        .map(|spec| spec.name)
-        .chain([TEMPLATE_FK, APPLICATION_PK])
-        .collect();
     let rows = sqlx::query(
         "SELECT t.relname::text AS table_name, c.conname::text, c.contype::text,
-                pg_catalog.pg_get_constraintdef(c.oid, false) AS definition,
-                c.convalidated, c.condeferrable
+                pg_catalog.pg_get_constraintdef(c.oid, true) AS definition,
+                c.convalidated, c.condeferrable,
+                COALESCE(f.relnamespace = t.relnamespace, false) AS same_schema_fk
          FROM pg_catalog.pg_constraint c
          JOIN pg_catalog.pg_class t ON t.oid = c.conrelid
+         LEFT JOIN pg_catalog.pg_class f ON f.oid = c.confrelid
          WHERE t.relnamespace = pg_catalog.current_schema()::regnamespace
            AND c.conname = ANY($1)",
     )
-    .bind(&names[..])
+    .bind(constraint_names())
     .fetch_all(&mut **tx)
     .await
     .map_err(|error| schema_failure("verify v5 constraints", error))?;
-    let mut actual: BTreeMap<String, ActualConstraint> = BTreeMap::new();
+    let mut actual: BTreeMap<(String, String), ActualConstraint> = BTreeMap::new();
     for row in rows {
+        let table = row
+            .try_get("table_name")
+            .map_err(|error| SwarmStateError::Schema(format!("v5 constraint table: {error}")))?;
+        let name = row
+            .try_get("conname")
+            .map_err(|error| SwarmStateError::Schema(format!("v5 constraint name: {error}")))?;
         actual.insert(
-            row.try_get("conname")
-                .map_err(|error| SwarmStateError::Schema(format!("v5 constraint name: {error}")))?,
+            (table, name),
             ActualConstraint {
-                table: row.try_get("table_name").map_err(|error| {
-                    SwarmStateError::Schema(format!("v5 constraint table: {error}"))
-                })?,
                 kind: row.try_get("contype").map_err(|error| {
                     SwarmStateError::Schema(format!("v5 constraint type: {error}"))
                 })?,
-                definition: normalize(&row.try_get::<String, _>("definition").map_err(
-                    |error| SwarmStateError::Schema(format!("v5 constraint definition: {error}")),
-                )?),
+                definition: row.try_get("definition").map_err(|error| {
+                    SwarmStateError::Schema(format!("v5 constraint definition: {error}"))
+                })?,
                 validated: row.try_get("convalidated").map_err(|error| {
                     SwarmStateError::Schema(format!("v5 constraint validation: {error}"))
                 })?,
                 deferrable: row.try_get("condeferrable").map_err(|error| {
                     SwarmStateError::Schema(format!("v5 constraint deferrability: {error}"))
                 })?,
+                same_schema_fk: row.try_get("same_schema_fk").map_err(|error| {
+                    SwarmStateError::Schema(format!("v5 constraint target schema: {error}"))
+                })?,
             },
         );
     }
     for spec in CHECK_SPECS {
-        let Some(found) = actual.get(spec.name) else {
-            return Err(SwarmStateError::Schema(format!(
-                "missing or invalid v5 constraint: {}",
-                spec.name
-            )));
-        };
-        if found.table != spec.table
-            || found.kind != "c"
-            || !found.validated
-            || found.deferrable
-            || spec
-                .fragments
-                .iter()
-                .any(|fragment| !fragment_matches(&found.definition, fragment))
+        if !actual
+            .get(&(spec.table.to_owned(), spec.name.to_owned()))
+            .is_some_and(|found| found.has_shape("c") && check_matches(&spec, &found.definition))
         {
-            return Err(SwarmStateError::Schema(format!(
-                "missing or invalid v5 constraint: {}",
-                spec.name
-            )));
+            return Err(invalid_constraint(spec.name));
         }
     }
-    let Some(fk) = actual.get(TEMPLATE_FK) else {
-        return Err(SwarmStateError::Schema(format!(
-            "missing or invalid v5 constraint: {TEMPLATE_FK}"
-        )));
-    };
-    if fk.table != "swarm_automations"
-        || fk.kind != "f"
-        || !fk.validated
-        || fk.deferrable
-        || fk.definition
-            != normalize(
-                "FOREIGN KEY (target_environment_template_id)
-                 REFERENCES swarm_environment_templates(id) ON DELETE RESTRICT",
-            )
-    {
-        return Err(SwarmStateError::Schema(format!(
-            "missing or invalid v5 constraint: {TEMPLATE_FK}"
-        )));
-    }
-    let Some(pk) = actual.get(APPLICATION_PK) else {
-        return Err(SwarmStateError::Schema(format!(
-            "missing or invalid v5 constraint: {APPLICATION_PK}"
-        )));
-    };
-    if pk.table != "swarm_environment_applications"
-        || pk.kind != "p"
-        || !pk.validated
-        || pk.deferrable
-        || pk.definition != normalize("PRIMARY KEY (logical_env_id)")
-    {
-        return Err(SwarmStateError::Schema(format!(
-            "missing or invalid v5 constraint: {APPLICATION_PK}"
-        )));
+    for (name, table, kind, expected) in KEY_SPECS {
+        if !actual
+            .get(&(table.to_owned(), name.to_owned()))
+            .is_some_and(|found| {
+                found.has_shape(kind)
+                    && (kind != "f" || found.same_schema_fk)
+                    && normalize_definition(&found.definition) == normalize_definition(expected)
+            })
+        {
+            return Err(invalid_constraint(name));
+        }
     }
     Ok(())
+}
+
+impl ActualConstraint {
+    fn has_shape(&self, kind: &str) -> bool {
+        self.kind == kind && self.validated && !self.deferrable
+    }
+}
+
+fn invalid_constraint(name: &str) -> SwarmStateError {
+    SwarmStateError::Schema(format!("missing or invalid v5 constraint: {name}"))
 }
 
 /// The automation index must carry the exact predicate, not merely be partial.
@@ -525,7 +522,7 @@ pub(super) async fn verify_index_predicate(
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<(), SwarmStateError> {
     let predicate: Option<String> = sqlx::query_scalar(
-        "SELECT pg_catalog.pg_get_expr(i.indpred, i.indrelid)
+        "SELECT pg_catalog.pg_get_expr(i.indpred, i.indrelid, true)
          FROM pg_catalog.pg_index i
          JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
          WHERE idx.relnamespace = pg_catalog.current_schema()::regnamespace
@@ -536,7 +533,9 @@ pub(super) async fn verify_index_predicate(
     .await
     .map_err(|error| schema_failure("verify v5 index predicate", error))?;
     match predicate {
-        Some(predicate) if normalize(&predicate) == "target_environment_template_idisnotnull" => {
+        Some(predicate)
+            if normalize_definition(&predicate) == "target_environment_template_id IS NOT NULL" =>
+        {
             Ok(())
         }
         _ => Err(SwarmStateError::Schema(format!(
@@ -573,143 +572,59 @@ pub(super) async fn verify_no_body_columns(
     }
 }
 
-/// `POSITION(x IN y)` is parsed as the `position(y, x)` system function, and
-/// PostgreSQL has printed both spellings across versions. Accept the two
-/// equivalent deparsings; the remaining fragments still pin the expression.
-fn fragment_matches(definition: &str, fragment: &str) -> bool {
-    definition.contains(fragment)
-        || match fragment {
-            "position'..'inblob_key=0" => {
-                definition.contains("positionblob_key,'..'=0")
-                    || definition.contains("position'..',blob_key=0")
-                    || definition.contains("strposblob_key,'..'=0")
-            }
-            "position'//'inblob_key=0" => {
-                definition.contains("positionblob_key,'//'=0")
-                    || definition.contains("position'//',blob_key=0")
-                    || definition.contains("strposblob_key,'//'=0")
-            }
-            _ => false,
-        }
+fn check_matches(spec: &CheckSpec, definition: &str) -> bool {
+    let actual = normalize_definition(definition);
+    if actual == normalize_definition(spec.definition) {
+        return true;
+    }
+    // POSITION(needle IN haystack) 也可被反解析为 position(haystack, needle)。
+    spec.name == "swarm_templates_blob_key_shape"
+        && [r#""position""#, "strpos"].into_iter().any(|function| {
+            let equivalent = spec
+                .definition
+                .replace(
+                    "POSITION(('..'::text) IN (blob_key))",
+                    &format!("{function}(blob_key, '..'::text)"),
+                )
+                .replace(
+                    "POSITION(('//'::text) IN (blob_key))",
+                    &format!("{function}(blob_key, '//'::text)"),
+                );
+            actual == normalize_definition(&equivalent)
+        })
 }
 
-/// Lowercase, strip whitespace/parentheses, identifier quotes and text casts.
-/// PostgreSQL parenthesizes expressions differently across versions and quotes
-/// keyword-named functions; the remaining text still pins every token and
-/// operator, so a weakened CHECK is rejected.
-fn normalize(sql: &str) -> String {
+/// 只归一化引号之外的排版空白，保留 token 边界、分组、cast 与字面量。
+fn normalize_definition(sql: &str) -> String {
+    let punctuation = |c| matches!(c, '(' | ')' | ',');
     let mut normalized = String::with_capacity(sql.len());
-    let mut in_literal = false;
-    for character in sql.chars() {
-        if character == '\'' {
-            in_literal = !in_literal;
-            normalized.push(character);
-            continue;
-        }
-        if in_literal {
-            if !character.is_whitespace() {
-                normalized.push(character.to_ascii_lowercase());
+    let mut quoted = None;
+    let mut space = false;
+    for ch in sql.chars() {
+        if let Some(quote) = quoted {
+            normalized.push(ch);
+            if ch == quote {
+                quoted = None;
             }
             continue;
         }
-        if character == '"' || character.is_whitespace() || matches!(character, '(' | ')') {
+        if ch.is_ascii_whitespace() {
+            space = true;
             continue;
         }
-        normalized.push(character.to_ascii_lowercase());
+        if space && !punctuation(ch) && !normalized.is_empty() && !normalized.ends_with(punctuation)
+        {
+            normalized.push(' ');
+        }
+        space = false;
+        normalized.push(ch);
+        if matches!(ch, '\'' | '"') {
+            quoted = Some(ch);
+        }
     }
     normalized
-        .replace("pg_catalog.", "")
-        .replace("::text[]", "")
-        .replace("::text", "")
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{fragment_matches, normalize, CHECK_SPECS, TEMPLATE_MATCHES_TARGET};
-
-    fn matches(name: &str, definition: &str) -> bool {
-        let spec = CHECK_SPECS
-            .iter()
-            .find(|spec| spec.name == name)
-            .expect("known CHECK spec");
-        let definition = normalize(definition);
-        spec.fragments
-            .iter()
-            .all(|fragment| fragment_matches(&definition, fragment))
-    }
-
-    #[test]
-    fn normalization_removes_formatting_but_not_tokens() {
-        assert_eq!(
-            normalize("CHECK ((bundle_sha256 = ''::text))"),
-            "checkbundle_sha256=''"
-        );
-        assert_eq!(
-            normalize("TARGET_JSON #>> '{environment,type}'"),
-            normalize("target_json#>>'{environment,type}'")
-        );
-        assert_eq!(
-            normalize("\"right\"(blob_key, 72)"),
-            normalize("right(blob_key,72)")
-        );
-        assert_eq!(
-            normalize("network = '{\"access\": \"enabled\"}'::jsonb"),
-            "network='{\"access\":\"enabled\"}'::jsonb"
-        );
-        assert_ne!(normalize("a = 1 AND b = 2"), normalize("a = 1 OR b = 2"));
-        assert_ne!(
-            normalize("jsonb_array_length(files) <= 50"),
-            normalize("jsonb_array_length(files) <= 51")
-        );
-    }
-
-    #[test]
-    fn between_expectations_follow_the_postgres_deparse_expansion() {
-        let blob_shape = "CHECK (
-            CASE
-                WHEN (jsonb_typeof(file_manifest) <> 'array'::text) THEN false
-                WHEN (jsonb_array_length(file_manifest) = 0) THEN
-                    ((blob_key = ''::text) AND (bundle_sha256 = ''::text)
-                     AND (bundle_bytes = 0))
-                ELSE ((blob_key <> ''::text) AND (bundle_sha256 <> ''::text)
-                      AND ((bundle_bytes >= 1) AND (bundle_bytes <= 4399530)))
-            END)";
-        assert!(matches("swarm_templates_blob_shape", blob_shape));
-
-        let blob_key_shape = "CHECK (((blob_key = ''::text) OR (
-            (bundle_sha256 <> ''::text)
-            AND (octet_length(blob_key) >= 1) AND (octet_length(blob_key) <= 512)
-            AND (blob_key ~ '^[a-z0-9][a-z0-9._/-]*$'::text)
-            AND (POSITION(('..'::text) IN (blob_key)) = 0)
-            AND (POSITION(('//'::text) IN (blob_key)) = 0)
-            AND (\"right\"(blob_key, 1) <> '/'::text)
-            AND (\"right\"(blob_key, 72) = (('/'::text || bundle_sha256) || '.bundle'::text))
-        )))";
-        assert!(matches("swarm_templates_blob_key_shape", blob_key_shape));
-
-        let application_identity = "CHECK (((octet_length(environment_template_id) >= 1)
-            AND (octet_length(environment_template_id) <= 64)
-            AND (seed_sha256 ~ '^[a-f0-9]{64}$'::text)))";
-        assert!(matches("swarm_env_app_identity", application_identity));
-    }
-
-    #[test]
-    fn not_distinct_from_is_matched_in_its_reverse_deparse() {
-        let actual = "CHECK ((NOT (target_environment_template_id IS DISTINCT FROM
-            (target_json #>> '{environment,environment_template_id}'::text[]))))";
-        assert!(matches(TEMPLATE_MATCHES_TARGET, actual));
-    }
-
-    #[test]
-    fn no_check_fragment_relies_on_between_deparse() {
-        for spec in CHECK_SPECS {
-            for fragment in spec.fragments {
-                assert!(
-                    !fragment.contains("between"),
-                    "{} must use the >=/<= expansion PostgreSQL prints",
-                    spec.name
-                );
-            }
-        }
-    }
-}
+#[path = "swarm_v5_schema_test.rs"]
+mod tests;

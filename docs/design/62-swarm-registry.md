@@ -17,7 +17,7 @@
 
 模板定义、排序后的 manifest（逻辑 `path`、`size_bytes`、每文件 SHA-256）与 bundle/seed 摘要写入 Swarm 状态库；非空正文只经 OpenDAL 写一份确定性 bundle，local 默认、私有 S3 可选，Bun 不访问对象存储。文件只接受 `{type:"inline",path,data}`：`data` 是规范标准 base64，允许任意字节；路径是 `/workspace/` 下的 ASCII 子集，拒绝 `outputs` 子树与 `CLAUDE.md`/`AGENTS.md`。创建/更新先验证对象可读且摘要匹配，再写行；同一 key 的坏对象不覆盖，提交后尽力清理旧 key。删除由 automation 外键最终裁决，提交后才尽力删对象；已发布环境的快照不随模板修改或删除变化。
 
-应用仅发生在独立 `environments.create`：网关一次读取当前模板，整份检查可执行字段，空模板走零文件握手；对象缺失、损坏或超限统一 `503 template_storage_unavailable`。会话与 automation 的模板选择仍返回 `422`。正文合同、失败边界与 NOT_RUN 项见 [D1 验收](../verification/swarm-template-application-d1.md)。[对象存储](../../peri-swarm/src/objects) · [模板服务](../../peri-swarm/src/service/templates.rs) · [应用服务](../../peri-swarm/src/service/environment_application.rs)
+应用仅发生在独立 `environments.create`：网关整份检查可执行字段，空模板走零文件握手；对象读取和单次重读的失败边界见[模板冷态预置](63-swarm-environments.md#模板冷态预置)。会话与 automation 的模板选择仍返回 `422`。正文合同与 NOT_RUN 项见 [D1 验收](../verification/swarm-template-application-d1.md)。[对象存储](../../peri-swarm/src/objects) · [模板服务](../../peri-swarm/src/service/templates.rs) · [应用服务](../../peri-swarm/src/service/environment_application.rs)
 
 ## 领用与恢复
 

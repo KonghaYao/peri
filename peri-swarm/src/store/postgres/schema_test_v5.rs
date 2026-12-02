@@ -156,6 +156,64 @@ async fn fresh_v5_owns_fourteen_tables_and_the_full_constraint_shape() {
 
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn application_fk_drift_is_refused() {
+    let fixture = TestSchema::create_required().await;
+    fixture.store().await.close().await.expect("install v5");
+    let name = "swarm_environment_applications_logical_env_id_fkey";
+    fixture
+        .execute(&format!(
+            "ALTER TABLE swarm_environment_applications DROP CONSTRAINT {name}"
+        ))
+        .await;
+    assert_invalid_constraint(&fixture, name).await;
+
+    fixture
+        .execute(&format!(
+            "ALTER TABLE swarm_environment_applications ADD CONSTRAINT {name}
+             FOREIGN KEY (logical_env_id) REFERENCES swarm_bindings(logical_env_id) ON DELETE RESTRICT"
+        ))
+        .await;
+    assert_invalid_constraint(&fixture, name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn weakened_application_check_is_refused() {
+    let fixture = TestSchema::create_required().await;
+    fixture.store().await.close().await.expect("install v5");
+    let name = "swarm_env_app_namespace";
+    fixture
+        .execute(&format!(
+            "ALTER TABLE swarm_environment_applications DROP CONSTRAINT {name},
+             ADD CONSTRAINT {name} CHECK (left(logical_env_id, 8) = 'env_tpl_' OR logical_env_id <> '')"
+        ))
+        .await;
+    assert_invalid_constraint(&fixture, name).await;
+}
+
+async fn assert_invalid_constraint(fixture: &TestSchema, name: &str) {
+    let error = SwarmStateStore::open(&fixture.config())
+        .await
+        .expect_err("schema drift must fail closed");
+    assert!(
+        matches!(error, crate::store::SwarmStateError::Schema(ref detail)
+        if detail == &format!("missing or invalid v5 constraint: {name}"))
+    );
+    let pool = fixture.pool().await;
+    let mut tx = pool.begin().await.unwrap();
+    let error = super::super::require_current_schema(&mut tx)
+        .await
+        .expect_err("read-only verifier must also reject schema drift");
+    assert!(
+        matches!(error, crate::store::SwarmStateError::Schema(ref detail)
+        if detail == &format!("missing or invalid v5 constraint: {name}"))
+    );
+    tx.rollback().await.unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn v4_rows_gain_empty_artifacts_and_keep_explicit_network_rows_readable() {
     let fixture = TestSchema::create_required().await;
     install_v4(&fixture).await;

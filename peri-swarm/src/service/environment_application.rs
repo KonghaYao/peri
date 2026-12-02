@@ -3,7 +3,7 @@
 use crate::domain::template_bundle::{bundle_sha256, TemplateBundle, MAX_BUNDLE_BYTES};
 use crate::domain::{
     issue_id, EnvironmentStatus, ErrorCode, ErrorKind, OfficialEnvironment, SwarmError,
-    TemplateNetwork, TemplateRow,
+    TemplateArtifact, TemplateNetwork, TemplateRow,
 };
 use crate::objects::{TemplateObjectError as ObjectError, TemplateObjectStore};
 use crate::sandbox::{BunSandboxClient, SandboxClientError, SandboxMcpBinding, SeededReservation};
@@ -56,64 +56,82 @@ pub(super) async fn resolve_template_application(
 ) -> Result<ResolvedApplication, SwarmError> {
     check_id(template_id, "environment.environment_template_id")?;
     let fail = |error| storage_failure(template_id, "read_template", error);
-    let row = store
+    let templates = store
         .swarm_templates()
-        .map_err(|_| fail(ObjectError::Unavailable))?
-        .get_template(template_id)
-        .await
-        .map_err(|error| match error {
-            crate::store::StoreError::TemplateObject(error) => fail(error),
-            _ => fail(ObjectError::Unavailable),
-        })?
-        .ok_or_else(|| SwarmError::unknown_environment_template(template_id))?;
-    if let Some(field) = unsupported_field(&row) {
-        return Err(SwarmError::unsupported_contract_field(
-            &format!("environment_template.{field}"),
-            "template_field_unavailable",
-        ));
+        .map_err(|_| fail(ObjectError::Unavailable))?;
+    let mut reloaded = false;
+    loop {
+        let row = templates
+            .get_template(template_id)
+            .await
+            .map_err(|error| match error {
+                crate::store::StoreError::TemplateObject(error) => fail(error),
+                _ => fail(ObjectError::Unavailable),
+            })?
+            .ok_or_else(|| SwarmError::unknown_environment_template(template_id))?;
+        if let Some(field) = unsupported_field(&row) {
+            return Err(SwarmError::unsupported_contract_field(
+                &format!("environment_template.{field}"),
+                "template_field_unavailable",
+            ));
+        }
+        if row.id != template_id || row.validate().is_err() {
+            return Err(fail(ObjectError::Corrupt));
+        }
+        let artifact = row.artifact;
+        let bundle = match load_bundle(objects, template_id, &artifact).await {
+            Ok(bundle) => bundle,
+            // 更新提交后可以清掉旧对象。只重读一次，并用新行重新校验完整 bundle。
+            Err(ObjectError::NotFound) if !reloaded => {
+                reloaded = true;
+                continue;
+            }
+            Err(error) => return Err(fail(error)),
+        };
+        return Ok(ResolvedApplication {
+            bundle,
+            snapshot: EnvironmentApplicationRow {
+                logical_env_id: issue_id(TEMPLATE_ENVIRONMENT_PREFIX),
+                environment_template_id: row.id,
+                seed_sha256: artifact.seed_sha256,
+                files: artifact.manifest,
+            },
+        });
     }
-    if row.id != template_id || row.validate().is_err() {
-        return Err(fail(ObjectError::Corrupt));
-    }
-    let artifact = row.artifact;
+}
+
+async fn load_bundle(
+    objects: Option<&dyn TemplateObjectStore>,
+    template_id: &str,
+    artifact: &TemplateArtifact,
+) -> Result<TemplateBundle, ObjectError> {
     let bundle = if artifact.manifest.is_empty() {
-        TemplateBundle::new(Vec::new()).map_err(|_| fail(ObjectError::Corrupt))?
+        TemplateBundle::new(Vec::new()).map_err(|_| ObjectError::Corrupt)?
     } else {
-        let objects = objects.ok_or_else(|| fail(ObjectError::Unavailable))?;
+        let objects = objects.ok_or(ObjectError::Unavailable)?;
         let expected_key = format!(
             "{}/{template_id}/{}.bundle",
             objects.key_prefix(),
             artifact.bundle_sha256
         );
         if expected_key != artifact.blob_key {
-            return Err(fail(ObjectError::Corrupt));
+            return Err(ObjectError::Corrupt);
         }
-        let bytes = objects
-            .get_bounded(&artifact.blob_key)
-            .await
-            .map_err(fail)?;
+        let bytes = objects.get_bounded(&artifact.blob_key).await?;
         if bytes.len() > MAX_BUNDLE_BYTES {
-            return Err(fail(ObjectError::TooLarge));
+            return Err(ObjectError::TooLarge);
         }
         if bytes.len() as u64 != artifact.bundle_bytes
             || bundle_sha256(&bytes) != artifact.bundle_sha256
         {
-            return Err(fail(ObjectError::Corrupt));
+            return Err(ObjectError::Corrupt);
         }
-        TemplateBundle::decode(&bytes).map_err(|_| fail(ObjectError::Corrupt))?
+        TemplateBundle::decode(&bytes).map_err(|_| ObjectError::Corrupt)?
     };
     if bundle.manifest() != artifact.manifest || bundle.seed_sha256() != artifact.seed_sha256 {
-        return Err(fail(ObjectError::Corrupt));
+        return Err(ObjectError::Corrupt);
     }
-    Ok(ResolvedApplication {
-        bundle,
-        snapshot: EnvironmentApplicationRow {
-            logical_env_id: issue_id(TEMPLATE_ENVIRONMENT_PREFIX),
-            environment_template_id: row.id,
-            seed_sha256: artifact.seed_sha256,
-            files: artifact.manifest,
-        },
-    })
+    Ok(bundle)
 }
 
 pub(super) async fn publish(

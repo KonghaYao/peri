@@ -318,13 +318,24 @@ fn s3_configuration_has_safe_defaults_and_fixed_errors() {
     assert_eq!(default.key_prefix(), "peri-swarm/templates/v1");
     assert!(OpenDalTemplateObjectStore::open(&default).is_ok());
     assert!(!s3_settings(&default).allow_http);
-    let frankfurt = s3_config(&[(region, "eu-central-1")]).unwrap();
-    assert_eq!(
-        s3_settings(&frankfurt).endpoint_url(),
-        "https://s3.eu-central-1.amazonaws.com",
-        "the default endpoint follows the signing region"
-    );
+    for (signing_region, suffix) in [
+        ("eu-central-1", "amazonaws.com"),
+        ("us-gov-west-1", "amazonaws.com"),
+        ("cn-north-1", "amazonaws.com.cn"),
+        ("eusc-de-east-1", "amazonaws.eu"),
+        ("us-iso-east-1", "c2s.ic.gov"),
+        ("us-isob-west-1", "sc2s.sgov.gov"),
+        ("eu-isoe-west-1", "cloud.adc-e.uk"),
+        ("us-isof-south-1", "csp.hci.ic.gov"),
+    ] {
+        let regional = s3_config(&[(region, signing_region)]).unwrap();
+        assert_eq!(
+            s3_settings(&regional).endpoint_url(),
+            format!("https://s3.{signing_region}.{suffix}")
+        );
+    }
     let custom = s3_config(&[
+        (region, "cn-north-1"),
         (endpoint, "https://custom-endpoint.invalid"),
         (prefix, "isolation/run"),
         (virtual_hosted, "1"),
@@ -369,6 +380,31 @@ fn s3_configuration_has_safe_defaults_and_fixed_errors() {
         assert!(error.to_string().contains(var));
         assert!(!format!("{error:?}").contains("synthetic-marker"));
     }
+}
+
+#[tokio::test]
+async fn opening_s3_installs_a_working_http_transport() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = axum::Router::new().route("/", axum::routing::get(|| async { "fixture" }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let config = s3_config(&[]).unwrap();
+    OpenDalTemplateObjectStore::open(&config).unwrap();
+    // 直接探测已安装的 transport，不加载 AWS 凭据，也不访问真实 S3。
+    let request = axum::http::Request::get(format!("http://{address}/"))
+        .body(opendal::Buffer::new())
+        .unwrap();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        opendal::HttpTransporter::default().send(request),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(response.body().to_vec(), b"fixture");
+    server.abort();
 }
 
 #[tokio::test]

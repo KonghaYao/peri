@@ -43,6 +43,8 @@ impl OpenDalTemplateObjectStore {
                 // 上游 credential provider 和错误上下文可能携带请求信息，不进入宿主日志。
                 let operator =
                     tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                        // 未启用 auto-register-services；仅 S3 需要默认 HTTP transport。
+                        opendal::install_default();
                         Operator::new(builder)
                     })
                     .map_err(|_| {

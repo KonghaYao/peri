@@ -142,7 +142,7 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `PERI_SWARM_TEMPLATE_BACKEND` | `local`（默认）或 `s3`，非法值拒绝启动 |
 | `PERI_SWARM_TEMPLATE_OBJECT_ROOT` | local 用，默认是 workspace 同级 `template-objects`；须为 workspace 外的可写规范绝对路径，不能在 `/` 下推导默认目录；目录 `0700` |
 | `PERI_SWARM_TEMPLATE_S3_BUCKET`、`PERI_SWARM_TEMPLATE_S3_REGION` | S3 模式必填：私有桶及签名 region；凭据由标准 AWS 环境/profile/角色链提供，不新增明文凭据变量 |
-| `PERI_SWARM_TEMPLATE_S3_ENDPOINT` | 默认为区域 AWS HTTPS 端点；可指定绝对端点，不接受 URL 中的凭据、query 或 fragment |
+| `PERI_SWARM_TEMPLATE_S3_ENDPOINT` | 默认为按签名 region 选择 AWS 分区 DNS 后缀的区域 HTTPS 端点（例如 `cn-*` 使用 `amazonaws.com.cn`）；显式绝对端点优先，不接受 URL 中的凭据、query 或 fragment |
 | `PERI_SWARM_TEMPLATE_S3_PREFIX` | 默认 `peri-swarm/templates/v1`；安全小写 ASCII 路径且 ≤128 字节，是持久化 key 的一部分 |
 | `PERI_SWARM_TEMPLATE_S3_VIRTUAL_HOSTED_STYLE` | 默认 `0`（path-style）；`1` 启用 virtual-hosted-style |
 | `PERI_SWARM_TEMPLATE_S3_ALLOW_HTTP` | 默认 `0`；`1` 才允许明文 HTTP 端点，只用于受控测试 |

@@ -163,7 +163,19 @@ impl S3Config {
     /// 自定义 endpoint 优先；否则固定使用区域端点，避免 us-east-1 之外的全局端点重定向。
     pub(super) fn endpoint_url(&self) -> String {
         self.endpoint.as_ref().map_or_else(
-            || format!("https://s3.{}.amazonaws.com", self.region),
+            || {
+                let mut parts = self.region.split('-');
+                let suffix = match (parts.next(), parts.next()) {
+                    (Some("cn"), _) => "amazonaws.com.cn",
+                    (Some("eusc"), _) => "amazonaws.eu",
+                    (Some("us"), Some("iso")) => "c2s.ic.gov",
+                    (Some("us"), Some("isob")) => "sc2s.sgov.gov",
+                    (Some("eu"), Some("isoe")) => "cloud.adc-e.uk",
+                    (Some("us"), Some("isof")) => "csp.hci.ic.gov",
+                    _ => "amazonaws.com",
+                };
+                format!("https://s3.{}.{suffix}", self.region)
+            },
             ToString::to_string,
         )
     }

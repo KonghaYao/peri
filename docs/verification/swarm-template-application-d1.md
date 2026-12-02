@@ -17,15 +17,21 @@
 - Bun 构建后 `node --test dist/tests/swarm/*.test.js`：92 passed / 0 failed（含 seed 6 项）。
 - 合并 `origin/main`（#662–#665）后在同一 worktree 复核：fmt、clippy、feature catalog 脚本通过；lib 756 / it 284。
 
+## #666 合并后的 CodeRabbit 修复复验
+
+基线：`5093db600` 与后续审查修复。Rust `fmt --all -- --check`、`clippy -p peri-swarm --all-targets --locked -- -D warnings` 通过；`test -p peri-swarm --lib --locked` 为 757 passed / 0 failed / 53 ignored，`test -p peri-swarm --test it --locked -- --test-threads=1` 为 285 passed / 0 failed / 11 ignored。Bun 构建后 Node 的 Swarm 套件为 93 passed / 0 failed / 1 skipped（需要真实 workspace provider）。
+
+新增或加强的本机证据包括：绑定失败回滚和 seed 关停、按分区选 S3 endpoint 与 loopback HTTP transport、退役对象缺失后只重读一次且不混用快照、完整 CHECK 形状、`null`/`[]` 各自清空非空 bundle，以及 MCP 结果拒绝错误信封。真实 PostgreSQL 上的外键缺失、删除策略漂移及弱化 CHECK 回归默认忽略，本轮未执行。
+
 ## 调度方验收
 
-协调方执行（非实现侧自检）：真实 PostgreSQL 16.16（隔离临时 role/database，未输出 DSN）上的 v5 schema 套件 18 passed / 0 failed（阶段 1 形状与本次迁移）；application 快照套件 1 passed / 0 failed（application 与 binding 同事务提交、模板删除后 manifest 保留）。实现侧本机未连接真实 PostgreSQL。
+协调方在原 D1 基线执行（非实现侧自检）：真实 PostgreSQL 16.16（隔离临时 role/database，未输出 DSN）上的 v5 schema 套件 18 passed / 0 failed（阶段 1 形状与迁移）；application 快照套件 1 passed / 0 failed（application 与 binding 同事务提交、模板删除后 manifest 保留）。此结果不覆盖 #666 合并后的审查修复；实现侧本机未连接真实 PostgreSQL。
 
 以下为 NOT_RUN：
 
 | 面 | 隔离条件与验证命令 |
 | --- | --- |
-| 两库与会话附着 | 在两个独立的测试数据库设置 `PERI_SWARM_SESSION_STORE`、`PERI_SWARM_STATE_STORE`。运行 `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it template_application_two_postgres -- --ignored --test-threads=1`。 |
+| 两库与会话附着 | 在两个独立的测试数据库设置 `PERI_SWARM_SESSION_STORE`、`PERI_SWARM_STATE_STORE`。每次运行用新的 machine UUID 派生会话 logical ID，可在同一对隔离测试库中复跑。运行 `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it template_application_two_postgres -- --ignored --test-threads=1`。 |
 | S3 / S3-compatible | 私有测试桶 `PERI_TEST_S3_BUCKET`、`PERI_TEST_S3_REGION`，端点等可选 `PERI_TEST_S3_*` 配置；凭据用标准 AWS 链。运行 `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --lib template_object_store_s3 -- --ignored --test-threads=1`。 |
 | Bun + SRT + Peri | 先构建 `./scripts/cargo-rmcp-patched.sh build --locked -p peri-tui --bin peri`，准备 `peri-sandbox` 包依赖。设置 `PERI_PATH` 为构建得到的 `peri` 的绝对路径、`PERI_TEST_TEMPLATE_REAL_SANDBOX=1`，运行 `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it template_application_real_sandbox -- --ignored --test-threads=1 --nocapture`。夹具使用 loopback 随机端口和临时根；记录平台/provider、50 文件 / 4 MiB 预置耗时、冷态以及恢复，不作为吞吐承诺。 |
 

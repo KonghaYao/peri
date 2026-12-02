@@ -83,7 +83,7 @@ sha2.workspace = true
 opendal = { version = "=0.59.5", default-features = false, features = [
     "services-fs",
     "services-s3",
-    "http-transport-reqwest-rustls",
+    "http-transport-reqwest",
     "layers-retry",
     "layers-timeout",
     "layers-concurrent-limit",
