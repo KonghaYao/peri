@@ -1,6 +1,6 @@
 # P2：peri-sandbox 原生化（普通 TCP 服务先行）
 
-**状态**：任务契约；S1–S6 已实现（PR [#660](https://github.com/KonghaYao/peri/pull/660)，draft）。S6 的真实 macOS/Linux SRT 隔离与镜像构建未在本机验收，见待确认项。
+**状态**：任务契约；S1–S6 已实现（PR [#660](https://github.com/KonghaYao/peri/pull/660)，draft）。S6 的真实 macOS/Linux SRT 隔离与镜像构建未在本机验收，见待确认项。2026-11-24 的独立复验 B-1/B-2/B-3 已修复（目录信任与 0700/清理、写入取消所有权、Bun 非规范根的迁移比较），详见“复验修复”一节与待确认项 16–18。
 **创建日期**：2026-12-02。**优先级**：P2。**类型**：能力迁移（Bun 服务 → 同仓 Rust 二进制）。
 **来源**：TiboDots 交接计划（`/tmp/peri-sandbox-plan.md`，基线 `b6e844f3`）与
 Rust 设计 `.peri/plans/peri-sandbox-native-service.md`（工作笔记，不入库）。
@@ -231,6 +231,31 @@ S1/S6 另跑 `… build --locked -p peri-sandbox`。
   真实 macOS `sandbox-exec`、Linux `process-group`/systemd、SRT 隔离与 `docker build`
   若缺少前置条件记为 NOT_RUN，不伪造。
 
+## 复验修复（2026-11-24，第 1 轮）
+
+- **B-1 macOS provider tmp 安全**：移植 Bun `makeDirectories`/`checkDirectory`/
+  `removeMacTmp`。已存在的 macOS tmp 必须是真实目录、属主当前 uid、
+  `mode & 0o077 == 0`，否则 409 `conflict`「untrusted sandbox tmp」；新
+  tmp/home/workspace 一律 0700；管理路径逐级拒绝符号链接；停止确认后删除
+  tmp，不可信目录拒绝删除并报 `stop_incomplete`。实现：`src/lifecycle/fs_guard.rs`，
+  接入 `worker.rs` / `lifecycle/mod.rs`。
+- **B-2 写入取消竞态**：`WorkspaceLease`/`TargetGuard`/`WriteAdmission` 移入
+  owned 写任务并随阻塞 I/O 存活；HTTP future 被 abort 时 `writes_settled` 继续
+  等待、准入槽不提前释放、close(delete) 后目录不被重建。实现：
+  `src/files/write.rs::write_workspace_file_admitted`。
+- **B-3 迁移路径比较**：binding 路径与期望路径都做“存在前缀 canonicalize”后再
+  比较（`src/paths.rs`），`/tmp`→`/private/tmp` 的 Bun 绑定 list/write 返回 200，
+  `describe` 保持 Bun 存储的原字符串，且不重写 `bindings.json`；
+  `Reservation::new` 不再信任 binding `workspacePath`，启动始终用
+  `<root>/<sandboxId>/workspace`，不一致按 `bindings_invalid` 拒绝。
+- 非阻断：`direct` 不读取 `PERI_SANDBOX_SRT_CLI`（`serve`/doctor 同义）；SRT CLI
+  增加可执行位检查；`direct` 子进程环境剔除 `PERI_SWARM_BUN_TOKEN`（黑名单见
+  `lifecycle::launch::WORKER_ENV_SCRUB`）；代理 413/408 的 `read_body` 分支有单测。
+- 计数事实：本 PR 触碰的源文件最大是 `src/lifecycle/mod.rs`（967 行），
+  `src/lifecycle/worker.rs` 737 行，均 <1000；实现并非“全部在独立 crate”：
+  `peri-middlewares/src/mcp/upstream_proxy{,/state}.rs` 有 34 行改动，另含根
+  Cargo/Cargo.lock、Dockerfile 与 docs。
+
 ## 待确认项
 
 1. `auto` 在 Linux 仍映射 `systemd`，而镜像默认 `process-group`；doctor 报错的判定标准待确认。
@@ -280,6 +305,17 @@ S1/S6 另跑 `… build --locked -p peri-sandbox`。
    `/var/select/developer_dir`，缺失时回落 `/Library/Developer/CommandLineTools`；
    与 Bun 的差异只在于未把 SRT 运行时目录以外的主机 PATH 传进沙箱（固定 PATH 已
    按 Bun 列表）。
+17. **运行中 MCP GET/DELETE 未做端到端用例**：现有 `tests/mcp_proxy.rs` 覆盖冷态
+   405 `sandbox_cold`、未知 404、POST 转发与订阅；运行中的 GET/DELETE 仍由 rmcp
+   进程内服务自行应答，没有从外层路由断言其状态码。代理请求体的 413/408 已有
+   `read_body` 单测（8 MiB + 虚拟时钟 15s），但没有“慢客户端经真实 socket”的
+   集成用例。两者按已知缺口记录，未声称覆盖。
+18. **不可信 macOS tmp 的停止**：停止前若 tmp 被替换为符号链接或改成宽权限，
+   按 Bun 语义拒绝删除并返回 `stop_incomplete`，manager 阻止自动重启；tmp 留给
+   运维人工检查，服务不自动“修复”该目录。
+19. **迁移比较只做前缀 canonicalize**：binding 路径与派生路径在“存在的最长前缀”
+   上规范后比较；若根目录本身被移动/删除，比较失败按 `file_conflict` 拒绝，不做
+   自动迁移或写回。`bindings.json` 的路径字符串保持 Bun 原值。
 
 ## 来源
 

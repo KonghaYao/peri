@@ -19,15 +19,15 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 | 改预留/启动/关闭语义 | `src/admin.rs`、`src/lifecycle/mod.rs` | `POST /v1/sandboxes`：`lazy:true` 走 `Manager::reserve`，否则 `Manager::ensure`；`GET` 走 `describe`；`DELETE ?deleteData` 走 `close`。`Allow` 为 `GET, DELETE`；未知 404 `sandbox_not_found`，未知路由 404 `not_found` |
 | 改生命周期状态机 | `src/lifecycle/mod.rs` | `Manager`、`ManagerConfig`、`Reservation`、`Running`；`reserved|starting|failed` 预留、`ready` 运行、有 runId 的 `stopped`，`stopping` 不对外；并发 `ensure` 单飞；启动失败 502 `start_failed`/`backend_exited`；`stop_incomplete` 阻止自动重启 |
 | 改 idle 回收 | `src/lifecycle/mod.rs`、`src/idle.rs` | `Manager::sweep_idle`、`Sweeper::spawn`、`sweep_interval`；默认 30 分钟、`0` 关闭，周期 `clamp(idle/4,250ms,30s)`；只回收 `ready`、无在途请求/任务；回收保留数据与 `lastRunId`，投影 `stopped` |
-| 改 worker 启动/停止 | `src/lifecycle/worker.rs`、`src/lifecycle/launch.rs` | `ProcessLauncher`（`current_exe()` + `plan_for`）、`WorkerLauncher`/`Worker` trait、`WorkerHandle::shutdown`；argv/env/cwd 只来自 `launch::plan_for`，`WorkerSpec` 携带 `sandbox_id`/`run_id`/`workspace_path`；SRT provider 启动前检查 SRT CLI 可执行、home 布局与 `policy.json`，缺任何一项返回 `start_failed` 且不回落到 `direct`；ready 证明是 `initialize` + `tools/list`；stdio 由 `UpstreamProxy` 的 rmcp client 持有，停止顺序为取消上游客户端→SIGTERM 整组→超时 SIGKILL→`ProcessTree` 退出确认 |
+| 改 worker 启动/停止 | `src/lifecycle/worker.rs`、`src/lifecycle/launch.rs`、`src/lifecycle/fs_guard.rs` | `ProcessLauncher`（`current_exe()` + `plan_for`）、`WorkerLauncher`/`Worker` trait、`WorkerHandle::shutdown`；argv/env/cwd 只来自 `launch::plan_for`，`WorkerSpec` 携带 `sandbox_id`/`run_id`/`workspace_path`；启动前由 `fs_guard::prepare_layout` 创建/校验布局（0700、逐级拒绝符号链接；macOS tmp 必须真实目录 + 当前 uid + `mode & 0o077 == 0`，否则 409 `conflict`「untrusted sandbox tmp」）；SRT provider 另查 SRT CLI 可执行位与 `policy.json`，缺任何一项返回 `start_failed` 且不回落到 `direct`；ready 证明是 `initialize` + `tools/list`；stdio 由 `UpstreamProxy` 的 rmcp client 持有，停止顺序为取消上游客户端→SIGTERM 整组→超时 SIGKILL→`ProcessTree` 退出确认→按信任校验清理 macOS tmp（不可信则 `stop_incomplete`） |
 | 改 MCP 转发 | `src/mcp/proxy.rs`、`src/mcp/headers.rs` | `McpProxy::handle`；先 `begin_request` 再等 close 结算；冷态 POST 快照、其余 `ensure_for_request`；404/405/503/502 映射；剥 hop-by-hop/外层凭据、GET/HEAD 无 body、插内层 Bearer；响应体 Drop guard 释放占用并限 33 MiB |
 | 改冷态工具面 | `src/mcp/cold.rs` | `ColdSnapshot::{load,load_for_service,answer}`；启动时短命 `mcp-start` 取 `serverInfo` 与完整工具表；只回答 `initialize`/`server/discover`/`tools/list`/`ping`/通知，其他请求启动实例 |
 | 改订阅 relay | `src/mcp/subscription.rs` | `parse_listen`、`open`；ACK 携带 honoredFilter 与 `io.modelcontextprotocol/subscriptionId`；ACK 前缓冲 64、溢出 200 + `-32603`；10s keepalive；正常结束 `resultType:"complete"`；>1 MiB 关闭订阅；body Drop 取消上游 |
 | 改任务记账 | `src/mcp/tasks.rs` | `TaskTracker::{observe,observe_response,is_busy,spawn_reconcile}`；只观察 `tools/call`、取消通知、转发结果中的 task/`tasks/get` 与 `notifications/tasks`；Bash 取消后不确定即 busy，`shell_task_list` 对账为空才释放；`peri/taskOwner`/`peri/threadOwner` 只读不注入 |
-| 改文件桥只读列表 | `src/files/mod.rs`、`src/files/{list,walk,path,cursor}.rs` | `list_files`、`ListOptions`、`FilePage`；`GET /v1/sandboxes/{id}/files`，405 `Allow: GET, POST`；只读 `<root>/<sandboxId>/workspace`，不信任 `bindings.workspacePath`（不一致 409 `file_conflict`）；`order` 默认 `desc`、`limit` 1..=100 默认 20、`page` 为 base64url(`{v:1,o,a}`)；缺目录空页；符号链接/非目录过滤 400；5 万条 413 `file_too_large`；非 unix 构建返回 500 `unsupported_environment` |
-| 改文件桥写入 | `src/files/write.rs`、`src/files/{bridge,confined}.rs` | `write_file`、`write_workspace_file`、`FileBridge`、`write_confined`；`POST /v1/sandboxes/{id}/files` 请求 `{path,data}`（data 为标准 base64）、响应 `{file:{path,sizeBytes}}`、`Allow: GET, POST`；声明 `content-length` >12 MiB 时不读 body 直接 413，无/非法声明按 12 MiB 计费，全局 64 请求/64 MiB，满 503 `write_queue_full`；解码 >8 MiB 413；每目标 `sandboxId\0<logical path>` 最多 8 个写在等；同目录 `.peri-<24 hex>.tmp` 独占创建 → fsync → rename，提交前后复核整条 `openat(O_NOFOLLOW)` 链，回滚只删自己的 inode；15s deadline → 503 `write_outcome_unknown`（阻塞写真正返回后才释放 lease）；不跟随符号链接、不信任 `bindings.workspacePath`；非 unix 构建返回 500 `unsupported_environment` |
+| 改文件桥只读列表 | `src/files/mod.rs`、`src/files/{list,walk,path,cursor}.rs`、`src/paths.rs` | `list_files`、`ListOptions`、`FilePage`；`GET /v1/sandboxes/{id}/files`，405 `Allow: GET, POST`；只读 `<root>/<sandboxId>/workspace`，不信任 `bindings.workspacePath`（`paths::same_resolved_path` 规范化比较；不一致 409 `file_conflict`，符号链接根 + Bun 非规范路径仍 200）；`order` 默认 `desc`、`limit` 1..=100 默认 20、`page` 为 base64url(`{v:1,o,a}`)；缺目录空页；符号链接/非目录过滤 400；5 万条 413 `file_too_large`；非 unix 构建返回 500 `unsupported_environment` |
+| 改文件桥写入 | `src/files/write.rs`、`src/files/{bridge,confined}.rs` | `write_file`、`write_workspace_file_admitted`、`FileBridge`、`write_confined`；`POST /v1/sandboxes/{id}/files` 请求 `{path,data}`（data 为标准 base64）、响应 `{file:{path,sizeBytes}}`、`Allow: GET, POST`；声明 `content-length` >12 MiB 时不读 body 直接 413，无/非法声明按 12 MiB 计费，全局 64 请求/64 MiB，满 503 `write_queue_full`；解码 >8 MiB 413；每目标 `sandboxId\0<logical path>` 最多 8 个写在等；同目录 `.peri-<24 hex>.tmp` 独占创建 → fsync → rename，提交前后复核整条 `openat(O_NOFOLLOW)` 链，回滚只删自己的 inode；15s deadline → 503 `write_outcome_unknown`；`WorkspaceLease`/`TargetGuard`/`WriteAdmission` 随 owned 写任务与阻塞 I/O 存活，HTTP future 取消不会提前释放（close 继续等待、不重建目录）；不跟随符号链接、不信任 `bindings.workspacePath`；非 unix 构建返回 500 `unsupported_environment` |
 | 改进程内 MCP 服务 | `src/mcp/backend.rs` | `SandboxMcp::new/handle_http/tasks_busy/shutdown`；每沙箱一个 `StreamableHttpService`，上游 `UpstreamProxy`，协议固定 `2026-07-28`，`allowed_hosts` 关闭（不监听端口） |
-| 改 provider 选择与启动形状 | `src/lifecycle/provider.rs`、`src/lifecycle/launch.rs` | `ProviderKind`、`select_provider`、`selection_from_env`；`auto` 保持 darwin→macos、linux→systemd，另接受 `macos`/`direct`；`plan_for` 是四类 provider 的 program/argv/env 唯一来源（`direct` 本 bin；`macos`/`process-group` 为 SRT CLI；`systemd` 为 `systemd-run --user --pipe --wait … env -i …`），`systemd_unit`/`systemd_properties` 复用 Bun 的 unit 名与额度属性；只有 `systemd-user-unit` 有 cgroup 额度，`resource_quota_warning` 是 doctor 的差异告警来源；`PERI_SANDBOX_SRT_CLI` 与 `SRT_SECCOMP_FLAG` 是仓内唯一拼写点（命名待维护者定稿） |
+| 改 provider 选择与启动形状 | `src/lifecycle/provider.rs`、`src/lifecycle/launch.rs` | `ProviderKind`、`select_provider`、`selection_from_env`；`auto` 保持 darwin→macos、linux→systemd，另接受 `macos`/`direct`；`plan_for` 是四类 provider 的 program/argv/env 唯一来源（`direct` 本 bin；`macos`/`process-group` 为 SRT CLI；`systemd` 为 `systemd-run --user --pipe --wait … env -i …`），`systemd_unit`/`systemd_properties` 复用 Bun 的 unit 名与额度属性；只有 `systemd-user-unit` 有 cgroup 额度，`resource_quota_warning` 是 doctor 的差异告警来源；`PERI_SANDBOX_SRT_CLI` 与 `SRT_SECCOMP_FLAG` 是仓内唯一拼写点（命名待维护者定稿），`direct` 不读取 SRT 变量；`direct` 继承宿主环境但按 `WORKER_ENV_SCRUB` 剔除 `PERI_SWARM_BUN_TOKEN`（SRT plan 用固定环境） |
 | 改隐藏 worker 入口 | `src/mcp_start.rs`、`src/main.rs` | `mcp_start::parse_args/run`；argv 固定 `peri --capability workspace --stdio --confine-to-workspace --workspace <path>`；复用 `peri_middlewares::mcp::standalone::run`；入口在 Tokio 之前分派；`--srt-apply-seccomp` 仍未实现 |
 | 改绑定持久化与身份派生 | `src/bindings.rs` | `BindingsStore::{load,get,record,forget}`、`derive_sandbox_id`、`workspace_path`；`bindings.json` v1 严格 schema、普通文件 + 0600、临时文件 fsync 后 rename；`sandboxId=sbx_+sha256("peri-sandbox-session:"+id)[0..32]` |
 | 改启动配置与根目录 | `src/config.rs` | `ServeConfig::{from_env,from_lookup}`、`BindAddress::parse`、`prepare_sandboxes_root`、`inspect_sandboxes_root`；默认 `127.0.0.1:8081`，非 loopback 需 `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK` 真值且 token 非空；根目录真实、0700、启动时创建 |
@@ -93,3 +93,26 @@ S6 新增：
   `tests/conformance.rs` 用 `tower::ServiceExt::oneshot` 回放并做归一化 diff
   （`<root>`/`<origin>`/`<timestamp>`/`<runId>` 四类，其余逐字段比较）。CI 只跑 Rust
   回放；录制脚本受环境变量门控。
+
+复验修复（2026-11-24，B-1/B-2/B-3）：
+- `src/lifecycle/fs_guard.rs` + `fs_guard_test.rs`：macOS tmp 符号链接/属主/权限
+  拒绝、0700 创建、管理路径符号链接拒绝、停止删除与不可信目录拒删。
+  `tests/provider_launcher.rs` 另覆盖真实启动路径的 tmp 0700、符号链接拒绝与
+  停止后删除。
+- `src/files/write_test.rs::an_aborted_write_keeps_the_delete_barrier_and_admission`：
+  abort 已进入 `before_commit` 的写请求后，close 仍等待、准入计数仍为 1、目录
+  不被重建（B-2）。
+- `src/files/mod_test.rs::a_bun_shaped_binding_under_a_symlinked_root_still_serves_the_bridge`
+  与 `src/lifecycle/lifecycle_test.rs::a_bun_shaped_binding_starts_under_the_canonical_root`：
+  符号链接根 + Bun 形状 binding 的 list/write 200、`describe` 保留原路径、
+  `bindings.json` 不被改写；篡改 binding 路径按 `bindings_invalid` 拒绝且不在
+  root 外建目录（B-3）。
+- `src/mcp/proxy_body_test.rs`：代理请求体 8 MiB 413 与虚拟时钟 15s 408。
+- `src/lifecycle/launch_test.rs` / `doctor_test.rs`：`direct` 不读取
+  `PERI_SANDBOX_SRT_CLI`、`direct` 子进程剔除 `PERI_SWARM_BUN_TOKEN`；
+  `tests/provider_launcher.rs` 覆盖 SRT CLI 无可执行位时启动前失败。
+
+规模事实：本 PR 触碰的 Rust 源文件最大是 `src/lifecycle/mod.rs`（967 行），
+`src/lifecycle/worker.rs` 737 行，均 <1000；实现并非全部在独立 crate：
+`peri-middlewares/src/mcp/upstream_proxy{,/state}.rs` 有 34 行改动，另含根
+`Cargo.toml`/`Cargo.lock`、`deploy/images/Dockerfile` 与 docs。

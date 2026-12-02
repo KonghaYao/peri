@@ -1319,6 +1319,27 @@ Bun：
   macOS→macOS 进程组）保持不变；选择结果与实际 argv 同源，缺少 SRT CLI 时**不**
   回落到 `direct`，每个 `ensure` 以 `start_failed` 明确失败（启动只打一条
   `swarm_provider_unconfigured` 警告）。
+- 目录安全（2026-11-24 复验 B-1）：`lifecycle::fs_guard` 逐条移植 Bun
+  `makeDirectories`/`checkDirectory`/`removeMacTmp`。macOS tmp 若已存在必须是真实
+  目录、属主当前 uid、`mode & 0o077 == 0`，否则 409 `conflict`
+  「untrusted sandbox tmp」；新建 tmp/home/workspace 一律 0700；`<root>/<sandboxId>`
+  到 workspace/home/policy 的现有组件逐级拒绝符号链接；停止确认后删除 tmp，
+  不可信目录拒绝删除并返回 `stop_incomplete`（manager 阻止自动重启）。
+- 写入取消所有权（B-2）：文件桥在取准入后把 `WorkspaceLease`、`TargetGuard`、
+  `WriteAdmission` 全部 move 进一个 owned 写任务，任务再在 `spawn_blocking` 闭包里
+  持有它们直到原子写返回。HTTP future 被 RST/abort 取消只 detach JoinHandle，
+  `writes_settled` 仍等待，close(delete) 不会在目录删除后被重建，准入槽也不会
+  提前释放。
+- 路径迁移（B-3）：Bun 不 `realpath` 存储根，macOS `/tmp` 绑定与原生服务的
+  `/private/tmp` 根指向同一位置。文件桥在鉴权比较前对两侧做“存在前缀
+  canonicalize”（`paths::same_resolved_path`）；`describe` 仍返回 Bun 存的原字符串，
+  `bindings.json` 不改写。`Reservation::new` 不再信任 binding `workspacePath`：
+  worker 始终从 `<root>/<sandboxId>/workspace` 启动，路径不一致按
+  `bindings_invalid` 拒绝并记录。
+- `direct` 与 SRT 变量：`PERI_SANDBOX_SRT_CLI` 只被非 `direct` provider 读取
+  （非法值不阻塞 direct；doctor 同义）；SRT CLI 必须是带可执行位的普通文件。
+  `direct` 仍继承宿主环境，但剔除 `PERI_SWARM_BUN_TOKEN`（`WORKER_ENV_SCRUB`），
+  避免沙箱内 Bash 用外层 Bearer 回连 loopback 管理 API。
 - provider 的实质差异由 doctor 报出：只有 `systemd-user-unit` 有 cgroup 级
   CPU/内存/进程数额度，`process-group`/`macos`/`direct` 的 `providerWarning` 明确
   提示“额度仅在等效 provider 可用”。`doctor` 输出结构化 `DoctorReport`

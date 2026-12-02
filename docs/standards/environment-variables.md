@@ -118,7 +118,7 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `PERI_SWARM_SANDBOXES_ROOT` | 沙箱根目录；缺省 `~/.peri-swarm/sandboxes`，必须绝对。`serve` 缺失时按 0700 创建，已存在则必须是真实目录且权限不宽于 0700；非法值报 `invalid_config`。doctor 不创建目录，缺失或权限不符记为失败。 | `peri-sandbox-service/src/config.rs`、`npm-packages/peri-sandbox/src/swarm/manager.ts` |
 | `PERI_SWARM_BUN_BIND` | 监听地址，缺省 `127.0.0.1:8081`；只接受 loopback 三值（`127.0.0.1`/`::1`/`localhost`）或显式 opt-in 的非 loopback，端口 1..65535；非法值报 `invalid_config`。 | `peri-sandbox-service/src/config.rs`、`npm-packages/peri-sandbox/src/swarm/main.ts` |
 | `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK` | 非 loopback 绑定的显式开关；`1/true/yes/on` 或 `0/false/no/off`，其他值报 `invalid_config`。开启后仍要求非空 `PERI_SWARM_BUN_TOKEN`。 | 同上 |
-| `PERI_SWARM_BUN_TOKEN` | 外层 Bearer；非空且无空白。配置后 `/v1`、`/sandboxes` 前缀必须带 `Authorization: Bearer <token>`；非 loopback 绑定时必填。值不写日志、不进错误消息、不落盘。 | `peri-sandbox-service/src/auth.rs`、`src/config.rs` |
+| `PERI_SWARM_BUN_TOKEN` | 外层 Bearer；非空且无空白。配置后 `/v1`、`/sandboxes` 前缀必须带 `Authorization: Bearer <token>`；非 loopback 绑定时必填。值不写日志、不进错误消息、不落盘。`direct` worker 继承宿主环境时会剔除该变量（`lifecycle::launch::WORKER_ENV_SCRUB`），避免沙箱内 Bash 回连管理 API。 | `peri-sandbox-service/src/auth.rs`、`src/config.rs`、`src/lifecycle/launch.rs` |
 | `PERI_SWARM_IDLE_MS` | 空闲回收阈值（毫秒），缺省 30 分钟；非负整数，`0` 关闭回收；非法值报 `invalid_config`。 | `peri-sandbox-service/src/config.rs`、`src/idle.rs` |
 | `PERI_SANDBOX_SETTINGS` | 旧 settings 文档路径，缺省 `~/.peri-sandbox/settings.json`；只读校验 strictObject（`periPath`/`periSha256` 必填），不写回、不新增键。显式路径缺失或 schema 非法在 doctor 中记为失败。 | `peri-sandbox-service/src/settings.rs` |
 
