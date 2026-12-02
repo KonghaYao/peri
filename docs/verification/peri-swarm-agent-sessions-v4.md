@@ -1,26 +1,28 @@
 # Saved Agent 会话（C1/C2/C3）本机验收记录
 
-- 基线：分支 `feat/swarm-agent-sessions`，C1 提交 `7db67d569`，C2 与 CodeRabbit 修正为本记录写入时的工作树变更；PR #661。
+- 基线：分支 `feat/swarm-agent-sessions`，C1 `7db67d569`、C2 `2e5089df0`、C3 `b90f3176c`；PR #661。
 - 计划：`.peri/plans/swarm-agent-sessions-v4.md` §2–§8（本地规划，未入库）。
 - 契约：[peri-swarm.md](../design/peri-swarm.md)、[feature-acceptance](feature-acceptance.md) F-SWARM-032。
-- 范围：C1 状态库 v4/快照投影；C2 顶层 `agent_id`、attach、过滤、update 与读路径统一；C3 automation `new_session` 复用同一选择器、移除 delivery 的 Agents 端口与两库用例（未运行）。
-- 结论：本机契约与真实 PostgreSQL 存储层通过；不是部署、SDK、真实 Rivet 或多副本验收。F-SWARM-032 仍为“目标/未验收”。
+- 范围：C1 状态库 v4/快照投影；C2 顶层 `agent_id`、attach、过滤、update 与读路径统一；C3 automation `new_session` 复用同一选择器、移除 delivery 的 Agents 端口与两库用例（本机临时双库实跑通过）。
+- 结论：本机契约、真实 PostgreSQL 存储层与交互式双库重开通过；不是部署、SDK、真实 Rivet 或多副本验收。F-SWARM-032 仍为“目标/未验收”。
 
 ## 已执行证据
 
 | 检查 | 结果 | 边界 |
 | --- | --- | --- |
-| C1 CI（run `46801379161`，提交 `7db67d569`） | Classify、Workflow sidecar、Ubuntu、Windows、macOS、E2E replay、CI result、CodeRabbit 全部 pass | 只覆盖 C1 提交；C2 尚未进入 CI |
+| C1 CI（run `46801379161`，提交 `7db67d569`） | Classify、Workflow sidecar、Ubuntu、Windows、macOS、E2E replay、CI result、CodeRabbit 全部 pass | C1 提交 |
+| C2 CI（run `46812320169`，提交 `2e5089df0`） | 首轮 E2E B10 因代理 `clientError: Request timeout` 抖动失败；`--failed` 重跑后 E2E 与 CI result 全部 pass，三平台构建 pass | 功能观测已记录，`proxy.errors` 为空 |
+| C3 CI（run `46817682294`，提交 `b90f3176c`） | 首轮同一 B10 抖动失败；`--failed` 重跑后全部 job pass | 同一 harness socket 抖动 |
 | `cargo fmt --all -- --check` | exit 0 | 本机 |
 | `cargo clippy --locked -p peri-swarm --all-targets -- -D warnings` | exit 0 | 本机 |
-| `cargo test -p peri-swarm --lib` | 717 passed / 44 ignored / 0 failed | 本机；ignored 为 PG/Rivet 等 |
-| `cargo test -p peri-swarm --test it -- --test-threads=1` | 272 passed / 8 ignored / 0 failed | 本机 |
+| `cargo test -p peri-swarm --lib` | 725 passed / 44 ignored / 0 failed | 本机；ignored 为 PG/Rivet 等 |
+| `cargo test -p peri-swarm --test it -- --test-threads=1` | 275 passed / 9 ignored / 0 failed | 本机 |
 | 真实 PostgreSQL `--ignored store::postgres --test-threads=2` | 44 passed / 0 failed / 0 ignored | 临时 role/db（`127.0.0.1:5432`），验后删除；含 v4 空库/迁移、快照冻结、`agent_id` 过滤/游标、EXPLAIN 观察 |
 | 无 DSN 显式运行 v4 用例 | 0 passed / 6 failed（预期） | 严格 fixture 明确要求 `PERI_TEST_POSTGRES_URL`，不再 0.01s 假绿 |
 | 无 DSN 显式运行 C2 saved-agent 过滤用例 | 0 passed / 2 failed（预期） | 同上 |
 | 无 DSN 显式运行 C1 快照冻结用例 | 0 passed / 1 failed（预期） | 本轮将该用例改为严格 fixture |
 | C1 评审修正 | 8 条 minor 全部修复 | 见 `deploy/README.md`、`reader_test_a.rs`、`session_agent.rs`、`service/mod.rs`、`swarm_v4_schema.rs`、memory store、replica 测试、schema 测试文档 |
-| 文件规模 | 本轮触及文件最大 995 行 | `scripts/check-file-size.sh` 因本机 `rg` mise shim 不可用而 NOT_RUN；用 `find`/`wc -l` 手工核对 |
+| 文件规模 | 本轮触及文件最大 986 行 | `scripts/check-file-size.sh` 因本机 `rg` mise shim 不可用而 NOT_RUN；用 `find`/`wc -l` 手工核对 |
 
 定向测试覆盖：`http_agents_test` 22、`session_resources_test` 20、`streaming_test` 15、`actor::reader` 79、`store::postgres::sql::tests` 16、`domain::mcp` 4、v4 compact 2、`no_agents` 1；服务/存储新增用例见测试文件本身。
 
@@ -37,7 +39,7 @@
 ## 已知偏差与限制
 
 - 真实 Rivet engine、官方 SDK、外部模型、多副本 claim 竞争、1000 Agent、SIGTERM 排空、Compose 部署、真实 Vault 栈、生产 TLS、DDL 锁时长/WAL 预演均 **NOT_RUN**。
-- C1 CI 已覆盖 Windows/macOS；C2 尚未推送，因此 C2 的三平台 CI 未运行。
+- CI 已覆盖 C1/C2/C3 的 Ubuntu/Windows/macOS 与 E2E；C2、C3 首轮均遇到同一 B10 代理 socket 抖动，`--failed` 重跑后全绿。
 - memory mounted 校验拒绝为 `vault_snapshot_unavailable`，PG CHECK 映射为 `vault_storage_unavailable`；两者同为 503，稳定码尚未完全对齐。
 - `peri-swarm/src/bootstrap.rs` 1044 行为已登记既存超限，本轮未改。
 - C3 双库 host 级用例已在本机以一次性 role + 两个隔离库实跑通过（`1 passed / 0 failed`，1.13s）：HTTP 建 saved 会话、完成一轮、重开状态库、编辑/删除 registry 后 GET/list/恢复仍使用冻结快照。DSN 只经环境变量注入，未打印、未写入本记录；验后 role/库已删除，`peri_c3%` 残留为 0。该用例覆盖交互式 create/reopen/recovery，**不**覆盖 automation 投递 + 双库组合，因此 F-SWARM-032 仍不能标为端到端验收。该用例已改为严格 DSN guard：显式 `--ignored --exact` 运行且未设置 `PERI_SWARM_SESSION_STORE`/`PERI_SWARM_STATE_STORE` 时固定错误信息并以 exit 101 失败，不再以 skip 产生绿色证据。
@@ -58,8 +60,7 @@ PERI_TEST_POSTGRES_URL=... ./scripts/cargo-rmcp-patched.sh test --locked -p peri
 
 ## C3 增量（automation saved target）
 
-基线：分支 `feat/swarm-agent-sessions`，HEAD `2e5089df0`（C1+C2）加本轮未提交工作树；
-未 commit、未 push。实现：`scheduler/delivery.rs` 的 `new_session` 对 saved target 只构造
+基线：分支 `feat/swarm-agent-sessions`，HEAD `b90f3176c`（C1+C2+C3），已推送；CI run `46817682294` 首轮 E2E B10 抖动，重跑全绿。实现：`scheduler/delivery.rs` 的 `new_session` 对 saved target 只构造
 `SavedAgentSelection::automation(id)`（无 overrides），`model/instructions/mcp_tools` 为空，
 首次读取、`target.agent` 前缀应用检查与快照固化全部由 create owner 的
 `service/session_agent.rs::resolve_create` 完成；inline target 仍是 `root`。
