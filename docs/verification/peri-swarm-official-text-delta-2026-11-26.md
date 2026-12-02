@@ -5,9 +5,9 @@
 > `agent.session.turn.output_text.delta` 两条路径（实时逐 chunk、回放单条全文）以及
 > “持久化与行形状未变”；§5 的未验证项不构成验收。
 >
-> 相关契约：[peri-swarm.md §4.2 / §4.2.1 / §9](../design/peri-swarm.md)；
+> 相关契约：[事件日志与续读](../design/61-swarm-managed-api.md#事件日志与续读)；
 > 前一批验收：[Agents API 兼容与 item 粒度](peri-swarm-agents-compat-item-granularity-2026-11-26.md)；
-> active spec：[事件日志粒度](../../spec/issues/2026-11-26-swarm-event-log-granularity.md)。
+> [当时的事件日志设计记录](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/spec/issues/2026-11-26-swarm-event-log-granularity.md)。
 
 ## 1. 基线与范围
 

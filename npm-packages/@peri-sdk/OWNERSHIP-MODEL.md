@@ -2,9 +2,9 @@
 
 > 状态：SDK、Peri 与使用方共同组成的目标部署模型，不是 SDK 的实现清单。一个 User 对应一个
 > SessionDB 是使用方的业务与部署约束；Peri 持久化的 Workspace / Session 身份遵循
-> [存储 v2 设计](../../docs/design/storage-v2-machine-workspace-session.md) 与
+> [存储 v2 设计](../../docs/design/12-session-storage.md) 与
 > [架构契约](../../docs/standards/architecture-contracts.md)。当前 SDK 接口见
-> [SDK README](README.md)，结构见 [Peri SDK Chat](../../docs/design/peri-sdk-chat.md)。
+> [SDK README](README.md)，结构见 [Peri SDK Chat](../../docs/design/44-sdk-chat.md)。
 
 **责任边界：使用方部署 Workspace 环境，Peri 实现 Agent 核心、Session Store 与 Workspace MCP，
 TypeScript SDK 负责 Chat 句柄、动作、运行装配与只读展示。** 图中的组件同处一张部署图，不表示

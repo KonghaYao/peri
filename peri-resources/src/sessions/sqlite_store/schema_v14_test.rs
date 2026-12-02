@@ -1,4 +1,4 @@
-//! schema v14：`threads` 的两列工作快照（见 `docs/design/session-durability.md` §2）。
+//! schema v14：`threads` 的两列工作快照（见 `docs/design/17-session-durability.md`「持久事实」）。
 //!
 //! 断言以可观察事实为准：版本号、列声明与约束、旧行读到的默认值，以及升级前后
 //! `threads` / `messages` / `thread_mq` 的行内容。夹具一律是临时文件，不解析真实库路径。

@@ -2,7 +2,7 @@
 //!
 //! 写路径只有一种形状：`BEGIN IMMEDIATE` … `COMMIT`，读判定与写入在同一事务里，提交成功才
 //! 返回「已接纳 / 已移交」。这不是实现细节——「先写历史再删 MQ」或反过来都会留下半移交，
-//! 而 `docs/design/thread-mq.md` §5.4 要求数据库负责全有或全无。
+//! 而 `docs/design/14-thread-mq.md`「Receive 与关闭」要求数据库负责全有或全无。
 //!
 //! 判定顺序固定为「历史 → MQ → 插入」：历史事实优先于 MQ 事实（已移交的 ID 不会再入队），
 //! 条件插入再挡一次与 Receive 的并发。
@@ -552,7 +552,7 @@ impl SqliteSessionData {
     /// 本地 child 终态结算：终态、工作意图与结果接纳共用一次 `BEGIN IMMEDIATE`。
     ///
     /// 三步分开提交会留下「子任务已结束、父会话没收到结果」：中途崩溃后终态已写、
-    /// 结果永远不落库（`docs/design/session-durability.md` §5.3）。
+    /// 结果永远不落库（`docs/design/17-session-durability.md`「Child 终态」）。
     ///
     /// 批内顺序与远端一致：结果插入 → 接收方意图提升 → child 终态。插入与终态更新
     /// 都要求 child 仍 `active`，同一 child 的终态因此只写一次；批前读取只做快速

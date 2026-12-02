@@ -50,7 +50,7 @@ pub struct ToolResultRefetch {
 /// Decoded ACP custom event.
 ///
 /// One variant per event name defined in the ACP protocol section 4
-/// ("Event Directory", see `docs/design/peri-acp-protocol.md`).
+/// ("Event Directory", see `docs/design/40-acp-protocol.md`).
 ///
 /// The [`decode`](AcpEventData::decode) method maps a raw `{event, data}`
 /// payload to the corresponding typed variant. Unknown event names are

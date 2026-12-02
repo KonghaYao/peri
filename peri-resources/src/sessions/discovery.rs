@@ -468,7 +468,7 @@ async fn observe_with_git(cwd: &Path, program: &OsStr) -> Result<(PathBuf, Obser
         // absorbed submodule 布局——Git 目录位于工作树之外时，`worktree list` 把主工作树
         // 报告为 Git 目录本身，检出路径永不出现在列表里（Git 2.39 实测）。那种布局下这条
         // 交叉核对没有可比的路径证据（位置已由 `rev-parse` 回答），按证据不足跳过，与
-        // 「成员关系不一致」区分开；见 docs/design/session-id-environment.md §3.1。
+        // 「成员关系不一致」区分开；见 `docs/design/11-session-identity.md`「Git 发现」。
         // `bare` 项由 `listed_worktree_paths` 排除：它描述 Git 目录自己，路径会等于
         // common directory，当成成员证据就会放过被换位、元数据未修复的 linked worktree。
         // 普通仓库的 Git 目录在根之下，`worktree list` 的主工作树项是真实目录路径，不会

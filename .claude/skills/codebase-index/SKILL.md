@@ -76,7 +76,7 @@ description: 代码库速查索引 —— docs/code-index/ 下的 crate 速查�
 - 目标 crate 源码。
 - 该 crate 的 `CLAUDE.md`（11 个索引目标没有 crate 级指引，此时直接读源码 +
   `docs/standards/architecture-contracts.md` + 相关 `docs/design/`）。
-- 跨模块契约 ARC 编号；最近相关 `spec/issues/`。
+- 跨模块契约 ARC 编号；最近相关的 [GitHub Issues](https://github.com/KonghaYao/peri/issues)。
 
 步骤：
 

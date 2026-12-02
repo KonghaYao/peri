@@ -2,7 +2,7 @@
 //!
 //! MQ 是待发事实的权威；运行期记录只缓存投影所需的正文/原稿与调度状态。
 //! `snapshot` 是只读投影，`refresh_from_store` 才按 MQ 查询结果对账
-//! （`docs/design/thread-mq.md` §3.2/§4.2）。
+//! （`docs/design/14-thread-mq.md`「排序与选择」「回执与失败」）。
 
 mod mailbox;
 

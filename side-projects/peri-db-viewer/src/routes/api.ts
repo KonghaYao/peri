@@ -58,6 +58,43 @@ export interface ToolErrorRow {
   thread_title: string | null;
 }
 
+export interface ReadHeatmapFileNode {
+  name: string;
+  path: string;
+  kind: "file";
+  count: number;
+}
+
+export interface ReadHeatmapDirNode {
+  name: string;
+  path: string;
+  kind: "dir";
+  total: number;
+  children: ReadHeatmapNode[];
+}
+
+export type ReadHeatmapNode = ReadHeatmapFileNode | ReadHeatmapDirNode;
+
+export interface ReadHeatmapResult {
+  cwd: string;
+  days: number;
+  since: string;
+  root: ReadHeatmapDirNode;
+  totalReads: number;
+  /** File nodes with at least one Read. */
+  files: number;
+  unreadFiles: number;
+  totalFiles: number;
+  dirs: number;
+  externalReads: number;
+  pathlessReads: number;
+  worktreeReads: number;
+  worktrees: number;
+  scanTruncated: boolean;
+  elapsedMs: number;
+  generatedAt: string;
+}
+
 export interface ViewerDataSource {
   close(): void;
   getStats(): ViewerStats;
@@ -74,6 +111,7 @@ export interface ViewerDataSource {
   getMessageCount(threadId: string): number;
   getToolStats(): ToolStat[];
   getRecentToolErrors(limit: number): ToolErrorRow[];
+  getReadHeatmap(cwd: string, days: number, includeUnread: boolean): ReadHeatmapResult;
   searchMessages(query: string, threadId: string | undefined, page: number, perPage: number): { rows: any[]; total: number };
 }
 
@@ -86,6 +124,7 @@ const MAX_PAGE = 1_000_000;
 const MAX_PER_PAGE = 100;
 const MAX_DAYS = 3_650;
 const MAX_QUERY_LENGTH = 200;
+const MAX_CWD_LENGTH = 1024;
 
 function badRequest(message: string): Response {
   return Response.json({ error: message }, { status: 400 });
@@ -142,6 +181,27 @@ export function registerApiRoutes(app: Hono, dl: ViewerDataSource, cache: MemCac
   app.get("/api/cwds", (c) => {
     try { return c.json(dl.getDistinctCwds()); }
     catch (err: any) { return c.json({ error: String(err?.message ?? err) }, 500); }
+  });
+
+  app.get("/api/read-heatmap", (c) => {
+    const cwd = c.req.query("cwd");
+    if (!cwd) return badRequest("Missing query parameter 'cwd'");
+    if (cwd.length > MAX_CWD_LENGTH) return badRequest(`cwd must be at most ${MAX_CWD_LENGTH} characters`);
+    if (!cwd.startsWith("/")) return badRequest("cwd must be an absolute path");
+    const daysParam = c.req.query("days");
+    if (daysParam === "") return badRequest("days must be an integer");
+    const days = positiveInt(daysParam, 14, "days", MAX_DAYS);
+    if (days instanceof Response) return days;
+    const includeUnreadParam = c.req.query("includeUnread");
+    if (includeUnreadParam !== undefined && includeUnreadParam !== "0" && includeUnreadParam !== "1") {
+      return badRequest("includeUnread must be 0 or 1");
+    }
+    const includeUnread = includeUnreadParam !== "0";
+    try {
+      return c.json(cached(cache, `/api/read-heatmap:${cwd}:${days}:${includeUnread ? 1 : 0}`, () => dl.getReadHeatmap(cwd, days, includeUnread), 300_000));
+    } catch (err: any) {
+      return c.json({ error: String(err?.message ?? err) }, 500);
+    }
   });
 
   app.get("/api/threads", (c) => {

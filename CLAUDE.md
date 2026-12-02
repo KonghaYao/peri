@@ -33,13 +33,13 @@ Peri 是终端 AI 编程助手：用户交付任务，Agent 推进工作，过�
 | --- | --- |
 | 工程规则、冲突分类 | [standards 索引](docs/standards/index.md) |
 | 当前与已批准目标设计 | [design 索引](docs/design/README.md) |
-| 架构与代码依赖 | [总体架构](docs/design/architecture.md) |
-| 控制、能力与注入 | [Middleware](docs/design/middleware-system.md)、[MetaHarness](docs/design/meta-harness.md)、[System Prompt](docs/design/system-prompt.md) |
-| Swarm 主线 / SDK / Sandbox | [Peri Swarm](docs/design/peri-swarm.md)、[SDK Chat](docs/design/peri-sdk-chat.md)、[Sandbox](npm-packages/peri-sandbox/peri-sandbox-design.md) |
+| 架构与代码依赖 | [总体架构](docs/design/01-architecture.md) |
+| 控制、能力与注入 | [Middleware](docs/design/04-middleware-system.md)、[MetaHarness](docs/design/03-meta-harness.md)、[System Prompt](docs/design/07-system-prompt.md) |
+| Swarm 主线 / SDK / Sandbox | [Peri Swarm](docs/design/60-swarm-host.md)、[SDK Chat](docs/design/44-sdk-chat.md)、[Sandbox](npm-packages/peri-sandbox/peri-sandbox-design.md) |
 | 功能与验收 | [功能目录](docs/reference/feature-catalog.md)、[验收映射](docs/verification/feature-acceptance.md) |
 | 领域术语 | [CONTEXT.md](CONTEXT.md) |
 | 实现定位 | [代码索引](docs/code-index/)；没有模块级文档时直接查源码 |
-| 活跃任务与验收缺口 | `spec/issues/`；历史检索见 [problems](spec/global/problems.md) |
+| 活跃任务与验收缺口 | [GitHub Issues](https://github.com/KonghaYao/peri/issues) 记录范围、进度与待验收项；旧工作记录可按路径在 Git 历史中检索。 |
 | 文档处置证据 | [#446 盘点](docs/verification/authority-inventory-446.md) |
 | 验收记录 | `docs/verification/`；记录必须注明基线与证据局限 |
 | 构建和测试命令 | [patches](patches/README.md)、[testing](docs/standards/testing.md) |

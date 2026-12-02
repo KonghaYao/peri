@@ -1,16 +1,15 @@
-//! 路由表条目契约（设计 `docs/design/command-system.md` §129/§148 与
-//! Phase 1 计划步骤 6/7）。
+//! 路由表条目契约；命令名称、别名与来源见 `docs/design/27-command-system.md`。
 //!
 //! `RouteEntry` 是路由表的单一事实源：lexical（全名 / 别名 / args schema）、
 //! handler（执行者引用）与 provenance（来源域 + 生命周期）三属性同置一条目，
 //! **顶层扁平最终形态**（全局检查 P1-1 定案）——fullname 为唯一键，投影元数据
 //! （kind / category / args_schema / level）直接落条目本体，不做嵌套；
-//! 注册表持 `Arc<dyn CommandHandler>`，不 import 任何 handler 实现（设计 §72）。
+//! 注册表持 `Arc<dyn CommandHandler>`，不 import 任何 handler 实现。
 //!
-//! 来源域（[`CommandSource`]）对应词法保留域（设计 §44-59）：`core` / `ui` 为
+//! 来源域（[`CommandSource`]）对应词法保留域：`core` / `ui` 为
 //! 第一等级（可裸名 / 1 层显式），`mcp` / `plugin` / `user` 外部来源中——
 //! plugin/user 为第二等级完整 2 层形态（namespace 首段由 provenance 声明，
-//! 不可伪造，设计 §58）；**Mcp（决策 1）为外部动态域短形态 `{server}:{skill}`，
+//! 不可伪造）；**Mcp（决策 1）为外部动态域短形态 `{server}:{skill}`，
 //! server 名即词法首段域**。
 
 use std::sync::Arc;
@@ -21,7 +20,7 @@ use super::command_args::ArgsSchema;
 use super::command_handler::CommandHandler;
 use super::command_name::CommandLevel;
 
-/// 投影展示 kind（设计 §85：Command | Skill | McpSkill | Panel；注册时由 handler
+/// 投影展示 kind（命令投影：Command | Skill | McpSkill | Panel；注册时由 handler
 /// 域推导一次，存 RouteEntry；serde snake_case 即 wire 形态，Phase 3 投影直接复用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,11 +31,11 @@ pub enum CommandEntryKind {
     Skill,
     /// mcp 域动态注入。
     McpSkill,
-    /// ui 域（TUI 上送注册，设计 §67）。
+    /// ui 域（TUI 上送注册）。
     Panel,
 }
 
-/// 声明来源域（设计 §44-59；`CommandSource::Mcp` 于决策 1 后词法首段 =
+/// 声明来源域（命令命名规则；`CommandSource::Mcp` 于决策 1 后词法首段 =
 /// server 名，见下）。
 ///
 /// 第一等级（可裸名 / 1 层显式）：[`CommandSource::Core`]（内置命令 +
@@ -49,7 +48,7 @@ pub enum CommandEntryKind {
 pub enum CommandSource {
     /// 内置命令 + 本地 skill（第一等级，可裸名）。
     Core,
-    /// TUI 面板（第一等级，上送注册，设计 §67）。
+    /// TUI 面板（第一等级，上送注册）。
     Ui,
     /// 外部 MCP server（决策 1：词法首段域 = server 名，命令形态
     /// `{server}:{skill}`）。语义收缩：plugin 提供的 server key 形如
@@ -68,7 +67,7 @@ impl CommandSource {
     ///
     /// 决策 1 例外：`Mcp` 返回 server 名本身（非 `"mcp"`）——MCP server
     /// 名视作与 plugin 命名空间等同的领域，命令全名 = `{server}:{skill}`，
-    /// server 名即词法首段域（注册表 provenance 域校验据此把关，设计 §58
+    /// server 名即词法首段域（注册表 provenance 域校验据此把关，来源约束
     /// namespace 首段不可伪造）。
     #[must_use]
     pub fn domain(&self) -> &str {
@@ -104,7 +103,7 @@ impl CommandSource {
     }
 }
 
-/// 条目生命周期（设计 §148「已连接 / 发现中 / 已发现 / 断连清理」四态）。
+/// 条目生命周期（按「已连接 / 发现中 / 已发现 / 断连清理」四态）。
 ///
 /// 静态条目（core / ui）恒为 [`CommandLifecycle::Connected`]；动态条目
 /// （mcp / plugin / user）随外部系统连接 → 发现 → 断连在四态间转换。
@@ -112,7 +111,7 @@ impl CommandSource {
 pub enum CommandLifecycle {
     /// 静态条目（core / ui）恒为 Connected。
     Connected,
-    /// 发现任务进行中（`Started → Discovered` 不占位注册，设计 §65）。
+    /// 发现任务进行中（`Started → Discovered` 不占位注册，断连清理规则）。
     Discovering,
     /// 发现完成（注册生效）。
     Discovered,
@@ -120,22 +119,22 @@ pub enum CommandLifecycle {
     Disconnecting,
 }
 
-/// 声明来源 + 生命周期（设计 §129/§148：条目携带 provenance）。
+/// 声明来源 + 生命周期（条目归属：条目携带 provenance）。
 ///
 /// `source` 静态（声明时定，词法域 + 来源域内标识），`lifecycle` 动态
 /// （注册表运行时更新）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandProvenance {
-    /// 来源域 + 来源域内标识（词法保留域，level 推导依据，设计 §58）。
+    /// 来源域 + 来源域内标识（词法保留域，level 推导依据）。
     pub source: CommandSource,
     /// 条目生命周期（静态常驻 / 动态注入四态）。
     pub lifecycle: CommandLifecycle,
 }
 
-/// 路由表条目（设计 §129：lexical / handler / provenance 三属性，图 2 单一事实源；
+/// 路由表条目（条目结构：lexical / handler / provenance 三属性；
 /// **顶层扁平最终形态**——fullname 唯一键 + 投影元数据（kind / category /
 /// args_schema / level）直接落条目本体；注册表持 `Arc<dyn CommandHandler>`，
-/// 不 import 任何 handler 实现，设计 §72）。
+/// 不 import 任何 handler 实现）。
 ///
 /// Clone：handler 为 `Arc<dyn CommandHandler>`（Arc 克隆不要求 handler 实现
 /// Clone），条目可整体克隆——装配面（Phase 6 B2/C1：插件条目预转后注入
@@ -144,33 +143,33 @@ pub struct CommandProvenance {
 /// 字段组的 serde 属性在投影 struct 上落位）。
 #[derive(Clone)]
 pub struct RouteEntry {
-    /// 唯一键 = 全名小写（设计 §57/§86；注册路径生成，禁止裸名键）。
+    /// 唯一键 = 全名小写（规范键；注册路径生成，禁止裸名键）。
     pub fullname: String,
     /// 别名（小写登记）。
     pub aliases: Vec<String>,
     /// 投影描述。
     pub description: String,
-    /// 投影 kind（注册时由 handler 域推导一次，设计 §85）。
+    /// 投影 kind（注册时由 handler 域推导一次）。
     pub kind: CommandEntryKind,
-    /// 自由文本分类（设计 §85 category?；None = 投影省略）。
+    /// 自由文本分类（可选 category；None = 投影省略）。
     pub category: Option<String>,
-    /// 参数 schema（设计 §73 完整 serde 模型；None = 投影省略）。
+    /// 参数 schema（完整 serde 模型；None = 投影省略）。
     pub args_schema: Option<ArgsSchema>,
-    /// 执行者引用（trait object，不 import 具体实现，设计 §72）。
+    /// 执行者引用（trait object，不 import 具体实现）。
     pub handler: Arc<dyn CommandHandler>,
-    /// 声明来源 + 生命周期（设计 §129/§148）。
+    /// 声明来源 + 生命周期。
     pub provenance: CommandProvenance,
 }
 
 impl RouteEntry {
-    /// 等级推导（设计 §85：core/ui → Level1；mcp/plugin/user → Level2）。
+    /// 等级推导（命令投影：core/ui → Level1；mcp/plugin/user → Level2）。
     /// 不做冗余字段——单一推导点 = `CommandSource::level()`，杜绝同步漂移。
     pub fn level(&self) -> CommandLevel {
         self.provenance.source.level()
     }
 }
 
-/// TUI 上送注册的 ui 域命令明细（设计 §88：`ui_commands: bool` →
+/// TUI 上送注册的 ui 域命令明细（面板注册：`ui_commands: bool` →
 /// `Vec<UiCommandSpec>` 的明细载体；wire：`peri.uiCommands` 数组元素）。
 ///
 /// 已由 [`crate::peri_caps::PeriCaps`] 承载（门控反转：TUI 声明明细 → ACP

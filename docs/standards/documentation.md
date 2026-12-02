@@ -3,13 +3,13 @@
 ### DOC-ROOT-001
 
 - **Scope**：根 `CLAUDE.md`。
-- **Rule**：根文件承载项目设计哲学与任务路由：先阐明产品目标、设计取舍、行事风格、代码与测试理念，再提供模块、standards、design、active spec 与命令入口。理念说明理由、默认选择及适用边界，不充当已实现能力清单；可执行工程细则仍由 standards 单一维护，不复制模块 inventory、实现细节或事故叙事。预算：不超过 6KB 且不超过 120 行。
+- **Rule**：根文件承载项目设计哲学与任务路由：先阐明产品目标、设计取舍、行事风格、代码与测试理念，再提供模块、standards、design、GitHub Issues 与命令入口。理念说明理由、默认选择及适用边界，不充当已实现能力清单；可执行工程细则仍由 standards 单一维护，不复制模块 inventory、实现细节或事故叙事。预算：不超过 6KB 且不超过 120 行。
 - **Verify**：`wc -c -l CLAUDE.md`；人工检查是否能据此判断方案取舍，且具体约束与验证仍路由到对应 standards。
 
 ### DOC-LOADER-001
 
 - **Scope**：项目指令与段落覆盖文档的来源（`AgentsMdMiddleware`）。
-- **Rule**：文档读取不向父目录递归继承。主会话项目指令由 builtin `workspace` 实例按 `peri-instruction://workspace/{main|local}` 资源提供：主文档候选是 cwd 下的 `AGENTS.md` → `CLAUDE.md` → `.claude/AGENTS.md`（取首个存在；选中文件为空即视为不存在且不试后继），`CLAUDE.local.md` 独立成 local 资源；`@import` 展开（深度上限 3、防环、越界保留占位符并 warn）与 excludes 都在 provider 侧，宿主 `AgentsMdMiddleware` 只注入冻结正文、自身不读盘、不可得时不回落磁盘。段落覆盖文档同样经资源面读取（`peri-meta://workspace/{section_id}`，语义见 [meta-harness 设计](../design/meta-harness.md)），不可得时 warn 并保持内置段落。
+- **Rule**：文档读取不向父目录递归继承。主会话项目指令由 builtin `workspace` 实例按 `peri-instruction://workspace/{main|local}` 资源提供：主文档候选是 cwd 下的 `AGENTS.md` → `CLAUDE.md` → `.claude/AGENTS.md`（取首个存在；选中文件为空即视为不存在且不试后继），`CLAUDE.local.md` 独立成 local 资源；`@import` 展开（深度上限 3、防环、越界保留占位符并 warn）与 excludes 都在 provider 侧，宿主 `AgentsMdMiddleware` 只注入冻结正文、自身不读盘、不可得时不回落磁盘。段落覆盖文档同样经资源面读取（`peri-meta://workspace/{section_id}`，语义见 [meta-harness 设计](../design/03-meta-harness.md)），不可得时 warn 并保持内置段落。
 - **Verify**：人工检查 `mcp-packages/workspace/src/resources/instructions.rs`（候选优先级、`@import`、excludes）、`mcp-packages/workspace/src/resources/meta.rs`（段落覆盖来源）与 `peri-middlewares/src/agents_md/mod.rs`（纯 adapter、无 `std::fs`）。
 
 ### DOC-STABLE-001
@@ -26,15 +26,15 @@
 
 ### DOC-HISTORY-001
 
-- **Scope**：已关闭 issue、调查报告、实施记录与复盘。
-- **Rule**：`spec/issues/` 只保留仍需实施或验收的工作；关闭前把稳定规则、设计或代码入口更新到对应事实源，随后删除过程文档。完整历史由 Git 保留；`spec/global/problems.md` 只做主题检索路由，不复制逐 issue 摘要。历史 issue 可按月压缩为 `spec/history/` 月志：普通条目一行式摘要，定级事故（P0/P1/P2）可附少量描述；月志只作检索与回顾，不构成现行事实。
-- **Verify**：检查 active issue 状态与对应事实源；确认 `spec/archive-issues/`、`spec/reviews/` 未重新进入当前文档集；`spec/history/` 只含压缩月志（不复制逐 issue 全文），每条可经 Git 历史定位原文。
+- **Scope**：活跃工作、调查报告、实施记录与复盘。
+- **Rule**：需要跟踪的工作在 [GitHub Issues](https://github.com/KonghaYao/peri/issues) 记录范围、进度、未决事项和验收条件，优先更新已有相关议题。已批准的设计由 `docs/design/` 或所属包维护；可复核的验收结果记入 `docs/verification/`，注明基线与局限。关闭议题前同步受影响的设计、标准与证据。已移除的过程文档从 Git 历史检索。
+- **Verify**：抽查相关议题的状态、未验收项及其设计或验证链接；需要引用历史裁决时，核对原提交及文件。
 
 ### DOC-DESIGN-001
 
 - **Scope**：`docs/design/`。
-- **Rule**：只保存已批准的现行设计或目标设计，并在文首标明状态。调查报告、迁移批次、实施计划、完成清单、复盘、draft/proposal 与未采纳方案不得留在该目录；进度写 `spec/issues/`，完整历史由 Git 保留。设计不得复制动态 inventory 或固定源码行号。
-- **Verify**：检查 `docs/design/README.md` 索引与每份设计状态；`rg -n '状态：.*(draft|proposal)|分批执行计划|完成清单|本轮仅分析|未采纳' docs/design` 后人工确认无过程文档。
+- **Rule**：只保存已批准的现行设计或目标设计，并在文首标明状态。保留 README 作为总入口，正文文件名采用稳定的双位编号和主题名（如 01-architecture.md）。主文说明执行路径、责任和专题入口，子文档说明行为、失败边界及其代码或验收依据。新增专题使用空闲编号并挂回主文，避免为插入一篇文档重排已有编号。调查报告、迁移批次、实施计划、完成清单、复盘、draft/proposal 与未采纳方案不得留在该目录；需要跟踪的进度更新到对应 GitHub Issue，历史版本由 Git 保留。设计不得复制动态 inventory 或固定源码行号。
+- **Verify**：运行 `python3 scripts/check-feature-catalog.py` 检查编号唯一和从 README 可达，再核对每份设计状态；`rg -n '状态：.*(draft|proposal)|分批执行计划|完成清单|本轮仅分析|未采纳' docs/design` 后人工确认无过程文档。
 
 ### DOC-REFERENCE-001
 
@@ -45,5 +45,5 @@
 ### DOC-LINK-001
 
 - **Scope**：文档移动、合并与删除。
-- **Rule**：同一变更同步根 `CLAUDE.md`、standards、code-index、active spec 和其他重要引用。历史语境只保留有效的当前导航；被删过程文档通过 Git 检索，不在现行文档中保留失效直链。
+- **Rule**：同一变更同步根 `CLAUDE.md`、standards、code-index、验证记录和其他受影响的仓内引用，必要时在相关 GitHub Issue 更新入口。历史语境只保留有效的当前导航；被删过程文档通过 Git 检索，不在现行文档中保留失效直链。
 - **Verify**：运行仓库 Markdown 本地链接检查与 `git diff --check`；用 `rg` 检查旧文件名无残留。

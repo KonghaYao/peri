@@ -235,7 +235,6 @@ impl Model for FullLifecycleModel {
 // ── Full Compact 测试 ──────────────────────────────────────────────────────
 
 // 审计中确认的失败反例，修复后作为默认执行的回归测试。
-// 对应 spec/history/2026-09.md 2026-09-10 条目。
 async fn make_audit_full_history() -> (tempfile::TempDir, MessageTranscript) {
     let dir = tempfile::tempdir().expect("the temporary test directory must be available");
     let store = MockSessionResources::new();

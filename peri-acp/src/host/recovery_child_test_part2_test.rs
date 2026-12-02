@@ -533,8 +533,7 @@ async fn second_recovery_settlement_uses_a_new_delivery_identity() {
 /// close 成功后的 child 不得再被恢复。
 ///
 /// 当前 close 只结清 close intent、不写终态（`lifecycle.rs:6-28`），
-/// `Active + Working` 仍会被下一次进入续跑。是否让 close 写终态需要产品裁决，
-/// 见 `spec/issues/2026-11-10-p1-terminal-child-recovery.md`。
+/// `Active + Working` 仍会被下一次进入续跑。是否让 close 写终态需要产品裁决。
 #[ignore = "close 不写终态，需产品裁决"]
 #[tokio::test]
 async fn closed_child_is_not_recovered() {

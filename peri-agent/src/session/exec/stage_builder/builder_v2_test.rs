@@ -21,7 +21,7 @@ fn test_v2_context_has_null_llm_by_default() {
 /// disabled session 的本地视图不得看到共享表中残留的 middleware 工具；
 /// enabled session 视图不受影响。
 ///
-/// 2026-08-15 职责拆分（spec/issues/2026-08-15-permission-hitl-split.md）：
+/// 工具所属链决定它是否出现在当前 turn：
 /// AskUserQuestion 移入 HumanInTheLoopMiddleware 的 collect_tools 并纳入
 /// `MIDDLEWARE_TOOL_NAMES` 剔除面；宿主级 shared_tools 生产路径写入点
 /// 归零。本测试保留"共享表含 middleware 工具名"的人工防御面场景（模拟

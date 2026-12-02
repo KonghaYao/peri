@@ -58,7 +58,7 @@ Compact 的三项环境变量在宿主装配时覆盖 `config.compact`；Agent �
 {"mcpServers":{"peri":{"env":{"PERI_ARTIFACTS_URL":"${ARTIFACT_ENDPOINT}","PERI_ARTIFACTS_TOKEN":"${ARTIFACT_SECRET}"}}}}
 ```
 
-`${…}` 由 MCP 配置加载器展开。旧 `mcpServers.artifact.env` 仅在 legacy 装配生效，默认 v5 不迁移它；未配置有效 URL 时会使用公共默认服务。Web 能力启用时，v5 兼容读取旧 `mcpServers.web.env`，同名键优先使用 `peri.env`。外部 Artifact MCP 子进程使用它自己的 `env`。边界见 [v5 装配](../design/mcp-v5-single-exit.md) 和 [Artifact 操作参考](../reference/artifact-remote-storage.md)。
+`${…}` 由 MCP 配置加载器展开。旧 `mcpServers.artifact.env` 仅在 legacy 装配生效，默认 v5 不迁移它；未配置有效 URL 时会使用公共默认服务。Web 能力启用时，v5 兼容读取旧 `mcpServers.web.env`，同名键优先使用 `peri.env`。外部 Artifact MCP 子进程使用它自己的 `env`。边界见 [v5 装配](../design/23-mcp-builtin-routing.md) 和 [Artifact 操作参考](../reference/artifact-remote-storage.md)。
 
 ## Langfuse 与日志
 

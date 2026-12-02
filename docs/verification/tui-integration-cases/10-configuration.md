@@ -2,7 +2,7 @@
 
 按 [总目录](README.md) 的编号执行。使用隔离配置与会话，避免把宿主启动配置和当前会话数据混为一谈。
 
-1. **P0-44 Plugin 失败与迟到结果不串会话**（[issue](../../../spec/issues/2026-10-06-p0-tui-architecture-optimization.md)）
+1. **P0-44 Plugin 失败与迟到结果不串会话**（[插件连接与工具投影](../../design/21-plugin-selection.md)）
    1. 在 Plugin 面板发起搜索或操作，依次制造服务端失败与断连。
    2. 切换会话后送达旧结果，再重试当前会话的请求。
    3. 核对失败有明确反馈、旧结果不覆盖新会话；键鼠提交相同语义请求。
@@ -63,7 +63,7 @@
 
 ## P1 补充场景
 
-1. **P1-04 Agent 默认后台、beta 区块已移除**（[设计](../../../docs/design/beta-flags.md)）
+1. **P1-04 Agent 默认后台、beta 区块已移除**（[设计](../../../docs/design/05-beta-flags.md)）
    1. 打开 Config 面板：注册表为空，不再渲染 beta 开关区块。
    2. 调用 `Agent`（schema 不再提供 `run_in_background`；旧参数省略或显式 `false` 都被兼容忽略）：立即返回后台回执，不阻塞等待结果。
    3. 调用省略 `run_in_background` 的 `Bash`：仍前台执行；只有显式 `true` 才转后台。

@@ -1,7 +1,7 @@
 //! `WorkflowTaskConsumer` —— 宿主侧 agent 任务消费者（就绪、订阅、执行与回填接线）。
 //!
-//! 设计依据：`docs/design/workflow-mcp.md` §5.5（消费者）与 §4.3（资源与订阅的
-//! 发现/补读协议）。会话环境持有本消费者（`host/workspace.rs`），生命周期与 session
+//! 设计依据：`docs/design/31-workflow-mcp.md`「一次任务如何完成」「补读与交付」。
+//! 会话环境持有本消费者（`host/workspace.rs`），生命周期与 session
 //! 相同：
 //!
 //! 1. **就绪屏障**：在 builtin `workflow` 实例上建立 `workflow://tasks` 订阅并完成

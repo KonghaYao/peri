@@ -875,7 +875,7 @@ fn outcome_word(outcome: WorkflowOutcome) -> &'static str {
 /// 与提醒/启动文案（`WorkflowTaskResult::to_notification`、
 /// `peri-workflow` 的启动文案）共用本常量。CJK 一字 3 字节，所以「200 字节」
 /// 对中文内容远早于 200 字触发；改这里即同时改变提取行为与对外说明。
-/// 口径见 `docs/design/workflow.md` §3.6。
+/// Workflow 的结果与交付语义见 `docs/design/30-workflow.md`「完成的含义」。
 ///
 /// 作用面：宿主提取点位于 `workflow/done` 处理，对任意 `return` 形态生效——
 /// 对象字段 / 数组元素 / 顶层字符串都会被外置（顶层字符串的 label 固定

@@ -11,7 +11,6 @@
 //!
 //! `[TRAP]` Immediate 命令路径绕过 agent event pump，必须手动调用 `sink.push_done()`。
 //! CompactCommand 自身不调用 push_done（由 executor.rs 的 Immediate 路径负责）。
-//! （详见 spec/global/domains/agent.md#issue_2026-05-29-immediate-command-missing-push-done）
 
 mod pipeline;
 

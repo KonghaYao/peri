@@ -1,6 +1,6 @@
 //! Workflow builtin MCP 实例：编排工具、资源与标准资源订阅。
 //!
-//! 设计依据：`docs/design/workflow-mcp.md` §4。本 crate 是 `WorkflowRuntime`
+//! 设计依据：`docs/design/31-workflow-mcp.md`「从哪个入口读取或操作」。本 crate 是 `WorkflowRuntime`
 //! （`peri-workflow`）的 MCP adapter：工具 / 资源 / 订阅只做协议映射，业务语义
 //! （启动参数校验、任务状态机、事件日志）全部归 runtime。
 //!

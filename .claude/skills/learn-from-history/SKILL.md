@@ -23,7 +23,7 @@ description: >
 - 提取逻辑：`scripts/extract_daily.py`
 - run 与 decision manifest 校验：`scripts/validate_run.py`
 - unit 报告格式：`references/analysis-template.md`
-- 跨轮决策账本：`spec/reviews/history-learn-YYYY-MM-DD.json`
+- 其他仓库显式采用持久模式时的跨轮决策账本：`spec/reviews/history-learn-YYYY-MM-DD.json`
 
 `extract_range.py` 仅保留手工范围导出的兼容用途，不是主路径。
 
@@ -33,7 +33,7 @@ description: >
 
 先读根指引和 `docs/standards/documentation.md`。本仓库的维护入口是本文件及相邻 `scripts/`；其他安装目录中的旧副本不能替代受版本控制的实现。显式保留本轮用户要求的日期、项目、更新范围与提交授权，交接后从原始请求核对，不让压缩摘要重新解释权限。
 
-本仓库按 `DOC-HISTORY-001` / `DOC-LINK-001` 禁止重建 `spec/reviews/`，因此使用**临时报告模式**：报告与变更/验收记录写到本次 run 目录，稳定结论更新对应事实源；完整过程不进入仓库。该模式执行步骤 1–4、6 和已授权的编辑，使用 run validator 验证输入覆盖；步骤 5 和步骤 7 的持久 decision ledger 分支不适用，不声称通过 decision ledger 校验或形成跨轮因果归因。完成后按步骤 9 的临时模式清理输入。后文的 `spec/reviews/` 账本协议仅用于明确允许该目录的仓库，不能借技能恢复已废弃目录。
+Peri 使用**临时报告模式**：报告与变更/验收记录写到本次 run 目录，稳定结论更新对应事实源；完整过程不进入仓库。该模式执行步骤 1–4、6 和已授权的编辑，使用 run validator 验证输入覆盖；步骤 5 和步骤 7 的持久 decision ledger 分支不适用，不声称通过 decision ledger 校验或形成跨轮因果归因。完成后按步骤 9 的临时模式清理输入。后文的持久账本协议只供明确启用该模式的其他仓库使用。
 
 ### 1. 创建 snapshot run
 
@@ -128,7 +128,7 @@ validator 检查：
 
 ### 5. 归因上轮决策
 
-在汇总新建议前，按日期读取当前项目 `spec/reviews/` 中相关的 `history-learn-*.json`。只处理 `status=implemented`、含实施验证，且未被任何更新账本给出经保留的 `validation.json`、manifest digest 和 unit sidecar 共同证明的 `keep | revert` 终局 verdict 的变更；自报或已丢失 run 证据的终局不生效，`improve` 与 `inconclusive` 保持待观察。
+其他仓库启用持久模式时，在汇总新建议前按日期读取其 `spec/reviews/` 中相关的 `history-learn-*.json`。只处理 `status=implemented`、含实施验证，且未被任何更新账本给出经保留的 `validation.json`、manifest digest 和 unit sidecar 共同证明的 `keep | revert` 终局 verdict 的变更；自报或已丢失 run 证据的终局不生效，`improve` 与 `inconclusive` 保持待观察。
 
 对每个 prior change：
 
@@ -155,8 +155,8 @@ validator 检查：
 - 根 `CLAUDE.md`：判断项目哲学与路由，不复制工程细则或事故叙事；
 - `docs/standards/` 与测试 canonical standard：稳定规则；
 - 对应模块 `CLAUDE.md`：模块入口和专属不变量；
-- `spec/issues/`：active change、事故验收和具体产品风险；
-- `spec/global/problems.md`：历史索引；
+- Peri [GitHub Issues](https://github.com/KonghaYao/peri/issues)：进行中的变更、事故验收和具体产品风险；
+- `docs/verification/`：可复核的验收记录；历史改动与旧的过程记录按路径或提交在 Git 中检索；
 - `DiscoverSkillsTool`：当前 skill catalog。
 
 按**最窄有效层**选择一个首选 target surface：

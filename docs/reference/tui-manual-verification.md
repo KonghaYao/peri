@@ -1,7 +1,7 @@
 # peri-tui 手工验证 Checklist
 
 > 本文是可重复执行的手工验证参考，不记录某次验证进度。交互与视觉以
-> [TUI 工作台设计](../design/tui-chat-workbench.md) 为准，自动化测试规则见
+> [TUI 工作台设计](../design/51-tui-chat-workbench.md) 为准，自动化测试规则见
 > [测试标准](../standards/testing.md)。
 
 ---

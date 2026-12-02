@@ -73,7 +73,7 @@ pub(in super::super) fn create_session_workflow_chain(
 
 /// P5 用户裁决（2026-10-11）：`"WorkflowMiddleware"` 命中会话关闭集 ⇒ workflow
 /// 实例与消费者都不装配（唯一物理关闭特例；ARC-CAPABILITY-CLOSURE-001 的既有语义
-/// 是非物理投影关闭，本特例经裁决，注记见 `docs/design/workflow-mcp.md` §4.4）。
+/// 是非物理投影关闭，本特例经裁决，注记见 `docs/design/31-workflow-mcp.md`「一次任务如何完成」）。
 ///
 /// 门控同 [`create_session_workflow_chain`]：该特例只对本地 workflow 运行时生效。
 pub(in super::super) fn workflow_face_closed(
@@ -656,7 +656,7 @@ pub(crate) async fn after_new_response(
 // 曾有的「会话存储登记」两条 RPC（`peri/session_store_status` /
 // `peri/session_register_store`）按用户裁决撤销：不再有本机登记、准入裁决与跨安装
 // 来源判定，配置里指到哪个 store 就直接用哪个。历史见
-// `docs/design/peri-acp-protocol.md`。
+// `docs/design/40-acp-protocol.md`。
 
 pub(crate) async fn handle_list(params: &Value, cfg: &AcpServerConfig) -> Result<Value, AcpError> {
     if let Some(extension) = params

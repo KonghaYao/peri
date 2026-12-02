@@ -1,6 +1,6 @@
 //! Workflow builtin MCP handler: model/host tools, resources, and standard subscriptions.
 //!
-//! 设计依据：`docs/design/workflow-mcp.md` §4。三层授权边界：
+//! 设计依据：`docs/design/31-workflow-mcp.md`「从哪个入口读取或操作」。三层授权边界：
 //! 1. **发现过滤**（模型面）由注册表 `BuiltinMcpTool.model_visible` 在宿主桥接点
 //!    完成（`WorkflowAgentResult` 是 host-only）；本 handler 与 host 调用面无关。
 //! 2. **调用授权**（服务端）：`WorkflowAgentResult` / `WorkflowToolResult` 校验调用

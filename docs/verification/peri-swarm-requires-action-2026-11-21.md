@@ -1,6 +1,6 @@
 # Peri Swarm `requires_action` 实现验收（2026-11-21）
 
-- 设计契约：`spec/issues/2026-11-21-peri-swarm-requires-action-design.md`（修订 4，已批准）。
+- 验收采用[当时批准的修订 4](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/spec/issues/2026-11-21-peri-swarm-requires-action-design.md)；现行契约见[会话审批投影](../design/61-swarm-managed-api.md#会话投影)。
 - 实现基线：`deca51f44`（分支 `feat/swarm-requires-action`，隔离 worktree）。
 - 复验返修基线：`ba52f5c4d`；§1.6、§3 与 §4 的返修结论针对五类复验问题，
   §2 的计数是返修后的最终状态。
@@ -132,7 +132,7 @@
 | M-1 | 结算行持久化失败仍返回 202，回执与耐久事实不一致 | `peri-swarm/src/actor/reader.rs`（`claim_approval`/`complete_approval_claim`/`settle_*`/`persist_approval_settlement`）、`peri-swarm/src/domain/error.rs` | settled 行先落库、再删内存待办；失败返回 `503 required_action_settlement_failed`、释放认领、保留待办；新增 `ApprovalClaim::Failed`/`ApprovalCompletion::Failed`/`ApprovalReply::SettlementFailed` | `a_settlement_persistence_failure_is_a_5xx_and_keeps_the_action_answerable`、`an_expiry_settlement_persistence_failure_fails_the_read_and_is_retryable` |
 | M-2 | 502 保留待办只有注册表级测试 | `peri-swarm/src/actor/service_test.rs` | 用内存 ACP transport 在 service 层注入“传输已关闭”；断言 502、待办仍可答复、无 settled 行；开放传输用例覆盖成功结算 | `a_failed_acp_delivery_is_502_and_the_action_stays_answerable`、`a_delivered_approval_settles_and_leaves_no_pending_action` |
 | M-3 | 子 agent “有范围、无 broker”装配分支无专门测试 | `peri-middlewares/src/subagent/tool/tool_test/subagent_approval_scope_test.rs` | 覆盖真实 `SubagentChainAssemblerImpl::assemble` 的 scope-only 分支：范围内 `PolicyDenied`，范围外仍放行 | `a_scoped_subagent_without_a_broker_fails_closed` |
-| L-1 | 来源不可归属时 `server_label: ""` 与官方禁 null 的语义未写明 | `peri-swarm/src/domain/approval.rs`、`docs/design/peri-swarm.md` §4.2 | 文档化“空串 = 来源未知”，`message` 明示 could not be determined | `an_unattributable_permission_projects_an_empty_server_and_a_null_name` |
+| L-1 | 来源不可归属时 `server_label: ""` 与官方禁 null 的语义未写明 | `peri-swarm/src/domain/approval.rs`、[旧版 Swarm 托管宿主](https://github.com/KonghaYao/peri/blob/1cbf7141db0e60452f1254b49daa84a86b7957c0/docs/design/peri-swarm.md#L158) §4.2 | 文档化“空串 = 来源未知”，`message` 明示 could not be determined | `an_unattributable_permission_projects_an_empty_server_and_a_null_name` |
 | L-2 | 空工具名可能投影成 `name: ""` | `peri-swarm/src/domain/approval.rs`（`required_action_json`）、`peri-swarm/src/actor/reader.rs`（`begin_permission`） | 空 `server`/`tool` 一律按缺失处理：`server_label: ""`、`name: null` | 同上 |
 | L-3 | 混合 batch 与未声明 server 同名工具缺直接测试 | `peri-middlewares/src/permission/source_identity_test.rs` | 同批三调用只有声明 server 进审批；同名工具绑定未声明 server 不触发 broker | `a_mixed_batch_only_escalates_the_calls_inside_the_declared_range`、`an_undeclared_server_does_not_trigger_the_broker_for_the_same_tool_name` |
 | L-4 | `SettlementReason::TransportClosed` 定义但从不产生 | `peri-swarm/src/domain/approval.rs`、`peri-swarm/src/domain/error.rs`、本文件 §1.3 | 删除该变体；ACP 传输关闭走 502 送达失败，不作为持久结算原因 | 编译期穷尽匹配 + `a_failed_acp_delivery_is_502_and_the_action_stays_answerable` |

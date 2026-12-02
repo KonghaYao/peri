@@ -1,6 +1,6 @@
 # TUI 显示覆盖矩阵
 
-> 本页只做有限枚举的反向核对，源头是当前 `TuiRenderUnit`、`PanelKind`、`PopupKind` 和顶层可见区域。目标交互以 [TUI 设计](../../design/tui-chat-workbench.md) 为准，具体显示仍须经真实终端执行用例验证；矩阵本身不是通过证据。
+> 本页只做有限枚举的反向核对，源头是当前 `TuiRenderUnit`、`PanelKind`、`PopupKind` 和顶层可见区域。目标交互以 [TUI 设计](../../design/51-tui-chat-workbench.md) 为准，具体显示仍须经真实终端执行用例验证；矩阵本身不是通过证据。
 
 ## 消息区渲染单元
 

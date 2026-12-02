@@ -4,7 +4,7 @@
 //! these structs as its `data` payload. The event name (kebab-case string)
 //! selects which struct to deserialize into.
 //!
-//! Reference: `docs/design/peri-acp-protocol.md` section 4 "Event Directory".
+//! Reference: `docs/design/40-acp-protocol.md` (event notifications).
 
 use serde::{Deserialize, Serialize};
 

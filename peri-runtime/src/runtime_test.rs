@@ -1,7 +1,7 @@
 //! §9 时序契约测试：映射增删、事件补打（session_id/session_seq 单调）、
 //! 销毁顺序（停收 → 取消 → join → abort → 持久化 → drain → 移除）。
 //!
-//! 只测外部行为不测实现细节（`docs/design/testing-standards.md` P0 分层）：
+//! 只测外部行为不测实现细节（`docs/standards/testing.md`「测试优先级分层」）：
 //! 句柄以记录型 mock 替换 trait 接口，验证 Runtime 编排契约。
 
 use std::collections::VecDeque;

@@ -13,16 +13,16 @@ use peri_acp_types::store::PersistedPayload;
 /// 压缩前 v4 内部用过 11..19 共 9 代，它们都没有进入正式发布（正式发布：agent-v3.19.x = 10、
 /// agent-v3.18.0 = 6）。合并进 main 时收敛为**紧接正式基线 10 的一代 11**：外部库只有
 /// 「≤10 的正式形状」与「10|11 的正式存储契约」两种输入，中间代形状不再被接受，
-/// 也不再有中间代对象与迁移代码（见 `spec/issues/2026-10-10-schema-generation-compression.md`）。
+/// 也不再有中间代对象与迁移代码。
 ///
 /// 12 是 inherited 派生索引这一代：只新增两张**派生**表（可从 inherited 信封重建），
 /// 11 的 canonical 形状与数据原样保留。
 ///
 /// 13 是 Thread MQ 这一代：只新增 `thread_mq` 与其排序索引，12 的形状与数据原样保留
-/// （见 `docs/design/thread-mq.md` §3）。
+/// （见 `docs/design/14-thread-mq.md`「队列中的数据」）。
 ///
 /// 14 是工作意图与上下文占用快照这一代：`threads` 只新增 `work_state` 与
-/// `context_usage_tokens` 两列（见 `docs/design/session-durability.md` §2）；旧行升级后
+/// `context_usage_tokens` 两列（见 `docs/design/17-session-durability.md`「持久事实」）；旧行升级后
 /// 分别是 `idle` 与 `NULL`，旧 `agent_status = 'active'` 不构成自动续跑资格。
 ///
 /// 15 是**首个删列表代**：`projects` 删 `object_identity` 并把唯一键收窄为 `UNIQUE(locator)`，
@@ -66,7 +66,7 @@ pub(super) const SESSION_BINDINGS_TABLE: &str = "session_bindings";
 /// 会话关闭意图。
 pub(super) const SESSION_CLOSE_INTENTS_TABLE: &str = "session_close_intents";
 
-/// Thread MQ：每个 thread 尚未移交的消息（`docs/design/thread-mq.md` §3）。
+/// Thread MQ：每个 thread 尚未移交的消息（`docs/design/14-thread-mq.md`「队列中的数据」）。
 ///
 /// 只保存待发事实：没有终态、撤回墓碑、消费留档、`seq`、展示状态或执行状态列。
 /// 移交/取消/清理一律物理删除行。
