@@ -24,6 +24,12 @@ pub enum ErrorCode {
     InvalidLogicalEnvId,
     /// 请求体形状或 URL 百分号编码非法。
     InvalidRequest,
+    /// 文件桥的逻辑路径/过滤目录不符合 `/workspace` 规则。
+    InvalidFilePath,
+    /// 文件桥的工作区布局不是本服务管理的 `<root>/<sandboxId>/workspace`。
+    FileConflict,
+    /// 文件桥的扫描预算或文件大小超限。
+    FileTooLarge,
     /// `GET /v1/sandboxes/{id}` 找不到绑定。
     SandboxNotFound,
     /// 未匹配的路由。
@@ -65,6 +71,9 @@ impl ErrorCode {
             Self::InvalidOptions => "invalid_options",
             Self::InvalidLogicalEnvId => "invalid_logical_env_id",
             Self::InvalidRequest => "invalid_request",
+            Self::InvalidFilePath => "invalid_file_path",
+            Self::FileConflict => "file_conflict",
+            Self::FileTooLarge => "file_too_large",
             Self::SandboxNotFound => "sandbox_not_found",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
@@ -93,8 +102,12 @@ impl ErrorCode {
             Self::InvalidConfig
             | Self::InvalidOptions
             | Self::InvalidLogicalEnvId
-            | Self::InvalidRequest => StatusCode::BAD_REQUEST,
+            | Self::InvalidRequest
+            | Self::InvalidFilePath => StatusCode::BAD_REQUEST,
             Self::SandboxNotFound | Self::NotFound => StatusCode::NOT_FOUND,
+            // 文件桥的 409/413 沿用 Bun `swarmErrorStatus` 的冻结映射。
+            Self::FileConflict => StatusCode::CONFLICT,
+            Self::FileTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::SandboxCold => StatusCode::METHOD_NOT_ALLOWED,
             Self::SandboxNotReady => StatusCode::SERVICE_UNAVAILABLE,

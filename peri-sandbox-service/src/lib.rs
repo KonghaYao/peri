@@ -3,8 +3,8 @@
 //! 本 crate 接管 `npm-packages/peri-sandbox/src/swarm` 的普通 TCP 面：管理 API
 //! （[`admin`]）、绑定持久化（[`bindings`]）、配置与根目录（[`config`]）、外层
 //! Bearer（[`auth`]）、生命周期（[`lifecycle`]）、idle 扫描（[`idle`]）、worker
-//! 隐藏入口（[`mcp_start`]）与宿主自检（[`doctor`]）。MCP 转发（S3）与文件桥
-//! （S4/S5）由后续切片接入同一 Router。
+//! 隐藏入口（[`mcp_start`]）、文件桥只读面（[`files`]）与宿主自检（[`doctor`]）。
+//! MCP 转发（S3）已在进程内接入；文件桥写入（S5）仍未注册。
 //!
 //! S2 的生命周期：`reserve` 只写绑定、不建目录；`ensure` 用 single-flight 启动
 //! 同一二进制的隐藏 `mcp-start`（direct launcher），完成 `initialize`/`tools/list`
@@ -21,6 +21,7 @@ pub mod bindings;
 pub mod config;
 pub mod doctor;
 pub mod errors;
+pub mod files;
 pub mod idle;
 pub mod lifecycle;
 pub mod mcp;

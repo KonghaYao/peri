@@ -326,7 +326,19 @@ async fn unknown_sandbox_and_route_have_fixed_messages() {
         )
     );
 
+    // S4：`/v1/sandboxes/{id}/files` 已注册，未知 id 走文件桥的 404。
     let (status, headers, body) = harness.get("/v1/sandboxes/env-a/files").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_json_headers(&headers);
+    assert_eq!(
+        error_of(&body),
+        (
+            "sandbox_not_found".to_owned(),
+            "sandbox is not running.".to_owned()
+        )
+    );
+
+    let (status, headers, body) = harness.get("/v1/sandboxes/env-a/unknown").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_json_headers(&headers);
     assert_eq!(

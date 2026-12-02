@@ -1,12 +1,14 @@
-//! 管理面路由：`GET /healthz`、`POST /v1/sandboxes`、`GET|DELETE /v1/sandboxes/{id}`。
+//! 管理面路由：`GET /healthz`、`POST /v1/sandboxes`、`GET|DELETE /v1/sandboxes/{id}`、
+//! `GET /v1/sandboxes/{id}/files`。
 //!
 //! 逐条对照 Bun `swarm/server.ts`：鉴权先于路由（`/v1`、`/sandboxes` 前缀在配置
 //! token 时 401），`/healthz` 不鉴权；405 由每条路由自己的 fallback 生成并带
 //! `Allow`；未匹配路径回 404 `not_found`。所有响应都是
 //! `application/json; charset=utf-8` + `{error:{code,message}}`。
 //!
-//! 预留、启动与关闭委托给 [`crate::lifecycle::Manager`]；本文件只做 HTTP 形状、
-//! 请求校验与投影。`/sandboxes/{id}/mcp` 转发属于 S3，仍未注册。
+//! 预留、启动与关闭委托给 [`crate::lifecycle::Manager`]；文件桥只读实现（S4）在
+//! [`crate::files`]；本文件只做 HTTP 形状、请求校验与投影。`POST …/files`（S5）与
+//! 文件桥之外的写入仍未注册。
 
 use std::sync::Arc;
 
@@ -112,6 +114,11 @@ impl AdminState {
             cold,
         }
     }
+
+    /// 文件桥（S4）与管理面共用同一 manager：只读根目录、绑定投影与生命周期状态。
+    pub(crate) fn manager(&self) -> Arc<Manager> {
+        Arc::clone(&self.manager)
+    }
 }
 
 /// 构造管理面 Router。
@@ -143,6 +150,12 @@ pub fn router(state: AdminState) -> Router {
                 .on(MethodFilter::HEAD, allow_mcp_methods)
                 .fallback(allow_mcp_methods),
         )
+        .route(
+            "/v1/sandboxes/{logical_env_id}/files",
+            on(MethodFilter::GET, crate::files::list_files)
+                .on(MethodFilter::HEAD, crate::files::allow_files)
+                .fallback(crate::files::allow_files),
+        )
         .fallback(route_not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -164,7 +177,8 @@ fn sandbox_response(view: &SandboxView) -> Response {
     serialized_response(StatusCode::OK, &SandboxEnvelope { sandbox: view })
 }
 
-fn serialized_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
+/// 以固定 content type 序列化成功响应；文件桥（S4）复用同一形状。
+pub(crate) fn serialized_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
     match serde_json::to_string(value) {
         Ok(body) => (status, [(header::CONTENT_TYPE, JSON_CONTENT_TYPE)], body).into_response(),
         Err(_) => SwarmError::new(
@@ -249,7 +263,7 @@ async fn route_not_found() -> Response {
     SwarmError::new(ErrorCode::NotFound, "route not found.").into_response()
 }
 
-fn method_not_allowed(allow: &'static str) -> Response {
+pub(crate) fn method_not_allowed(allow: &'static str) -> Response {
     let mut response =
         SwarmError::new(ErrorCode::MethodNotAllowed, "method not allowed.").into_response();
     response
@@ -432,7 +446,7 @@ fn parse_delete_data(query: Option<&str>) -> Result<bool, SwarmError> {
 }
 
 /// `URLSearchParams` 风格的宽松解码：非法 `%` 原样保留，`+` 是空格。
-fn decode_form_component(raw: &str) -> String {
+pub(crate) fn decode_form_component(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -467,8 +481,9 @@ fn decode_form_component(raw: &str) -> String {
 
 /// 严格版 `decodeURIComponent`：`%XX` 必须是两位 hex，解码后必须是合法 UTF-8。
 ///
-/// 任一条件不满足返回 `None`（Bun 的 `decodeURIComponent` 抛错）。
-fn decode_uri_component(raw: &str) -> Option<String> {
+/// 任一条件不满足返回 `None`（Bun 的 `decodeURIComponent` 抛错）。文件桥（S4）
+/// 用同一解码处理路径段，消息仍由调用方给。
+pub(crate) fn decode_uri_component(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -554,7 +569,7 @@ pub fn is_vault_logical_env_id(value: &str) -> bool {
     value.starts_with(VAULT_ENV_PREFIX)
 }
 
-fn vault_refusal() -> SwarmError {
+pub(crate) fn vault_refusal() -> SwarmError {
     SwarmError::new(
         ErrorCode::VaultRouteUnavailable,
         "vault environments are only reachable over the private vault socket.",
