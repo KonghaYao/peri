@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Negative fixtures for feature/acceptance validation; no repository mutation."""
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("catalog", Path(__file__).with_name("check-feature-catalog.py"))
 guard = importlib.util.module_from_spec(spec)
@@ -183,6 +185,13 @@ class CatalogTests(unittest.TestCase):
                 self.assertEqual(not self.errors(), permitted)
 
     def test_placement_scans_tracked_and_untracked_with_narrow_exceptions(self):
+        # 提交 hook 注入的索引及其他 Git 本地环境不能用于临时仓库。
+        git_env_names = subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).splitlines()
+        restore_environment = patch.dict(os.environ)
+        restore_environment.start()
+        self.addCleanup(restore_environment.stop)
+        for name in git_env_names:
+            os.environ.pop(name, None)
         subprocess.run(["git", "init", "-q", self.root], check=True)
         (self.root / ".gitignore").write_text("ignored/\ntracked/\n")
         valid = {
