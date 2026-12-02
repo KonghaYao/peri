@@ -15,7 +15,8 @@ use crate::domain::{
     AutomationWindow, ClaimAutomation, InvocationDone, InvocationRow, InvocationStatus, ItemOrder,
     ResourceWindow, TemplatePatch, TemplateRow,
 };
-use crate::store::{AgentStore, AutomationStore, StoreError, TemplateStore};
+use crate::objects::TemplateObjectStore;
+use crate::store::{AgentStore, AutomationStore, StoreError, TemplateReplacement, TemplateStore};
 
 /// Rows owned by the v3 port.
 #[derive(Debug, Default)]
@@ -219,6 +220,9 @@ impl AgentStore for MemorySwarmStore {
 #[async_trait]
 impl TemplateStore for MemorySwarmStore {
     async fn create_template(&self, row: TemplateRow) -> Result<(), StoreError> {
+        row.validate()
+            .map_err(|reason| StoreError::Unavailable(format!("invalid template: {reason}")))?;
+        let _write = self.template_writes.lock().await;
         let mut state = self.lock();
         let templates = &mut state.v3.templates;
         if templates.contains_key(&row.id) {
@@ -249,29 +253,55 @@ impl TemplateStore for MemorySwarmStore {
         ))
     }
 
-    async fn update_template(
+    async fn update_template_with_files(
         &self,
         id: &str,
         patch: TemplatePatch,
-    ) -> Result<TemplateRow, StoreError> {
-        let mut state = self.lock();
-        let row = state
-            .v3
-            .templates
-            .get_mut(id)
-            .ok_or_else(|| StoreError::NotFound(format!("environment template {id}")))?;
-        patch.apply_to(&mut row.definition);
-        row.updated_at = patch.updated_at;
-        Ok(row.clone())
+        replacement: Option<TemplateReplacement<'_>>,
+    ) -> Result<(TemplateRow, Option<String>), StoreError> {
+        let _write = self.template_writes.lock().await;
+        let mut row = self
+            .get_template(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("environment template".into()))?;
+        patch.apply_to(&mut row);
+        let retired = if let Some(replacement) = replacement {
+            replacement.apply_to(&mut row).await?
+        } else {
+            row.validate()
+                .map_err(|reason| StoreError::Unavailable(reason.into()))?;
+            None
+        };
+        self.lock().v3.templates.insert(id.to_owned(), row.clone());
+        Ok((row, retired))
     }
 
-    async fn delete_template(&self, id: &str) -> Result<(), StoreError> {
+    async fn delete_retired_template_object(
+        &self,
+        id: &str,
+        key: &str,
+        objects: &dyn TemplateObjectStore,
+    ) -> Result<(), StoreError> {
+        let _write = self.template_writes.lock().await;
+        if self
+            .get_template(id)
+            .await?
+            .is_none_or(|row| row.artifact.blob_key != key)
+        {
+            objects.delete(key).await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_template(&self, id: &str) -> Result<String, StoreError> {
+        // D1 的 automation target 类型没有模板引用；D3 才加入引用写入及内存裁决。
+        let _write = self.template_writes.lock().await;
         self.lock()
             .v3
             .templates
             .remove(id)
-            .map(|_| ())
-            .ok_or_else(|| StoreError::NotFound(format!("environment template {id}")))
+            .map(|row| row.artifact.blob_key)
+            .ok_or_else(|| StoreError::NotFound("environment template".into()))
     }
 }
 

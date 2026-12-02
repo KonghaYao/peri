@@ -244,6 +244,10 @@ const OPTIONAL_COLUMNS: [(&str, &[&str]); 4] = [
             "next_run_at",
             "target_agent_id",
             "target_session_id",
+            // v5 adds this nullable D3 reservation; v5 verifies its exact
+            // nullability, FK, CHECKs and partial index. v3 keeps rejecting any
+            // other nullable column.
+            "target_environment_template_id",
         ],
     ),
     (
@@ -259,6 +263,13 @@ const OPTIONAL_COLUMNS: [(&str, &[&str]); 4] = [
         ],
     ),
 ];
+
+fn first_unexpected_nullable<'a>(allowed: &[&str], nullable: &'a [String]) -> Option<&'a str> {
+    nullable
+        .iter()
+        .find(|column| !allowed.contains(&column.as_str()))
+        .map(String::as_str)
+}
 
 pub(super) async fn verify_constraints(
     tx: &mut Transaction<'_, Postgres>,
@@ -298,14 +309,48 @@ pub(super) async fn verify_constraints(
         .fetch_all(&mut **tx)
         .await
         .map_err(|error| schema_failure("verify v3 nullability", error))?;
-        if nullable
-            .iter()
-            .any(|column| !optional.contains(&column.as_str()))
-        {
+        if first_unexpected_nullable(optional, &nullable).is_some() {
             return Err(SwarmStateError::Schema(format!(
                 "missing v3 NOT NULL constraint on {table}"
             )));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{first_unexpected_nullable, OPTIONAL_COLUMNS};
+
+    fn automation_allowlist() -> &'static [&'static str] {
+        OPTIONAL_COLUMNS
+            .iter()
+            .find(|(table, _)| *table == "swarm_automations")
+            .expect("automation allowlist")
+            .1
+    }
+
+    #[test]
+    fn the_v5_template_reference_is_the_only_added_nullable_column() {
+        let nullable = vec![
+            "target_agent_id".to_owned(),
+            "target_environment_template_id".to_owned(),
+        ];
+        assert_eq!(
+            first_unexpected_nullable(automation_allowlist(), &nullable),
+            None
+        );
+    }
+
+    #[test]
+    fn an_unknown_nullable_column_is_still_rejected() {
+        let nullable = vec![
+            "target_environment_template_id".to_owned(),
+            "unexpected_nullable".to_owned(),
+        ];
+        assert_eq!(
+            first_unexpected_nullable(automation_allowlist(), &nullable),
+            Some("unexpected_nullable")
+        );
+    }
 }

@@ -80,6 +80,15 @@ tokio-rustls = { version = "=0.26.4", default-features = false, features = ["rin
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+opendal = { version = "=0.59.5", default-features = false, features = [
+    "services-fs",
+    "services-s3",
+    "http-transport-reqwest-rustls",
+    "layers-retry",
+    "layers-timeout",
+    "layers-concurrent-limit",
+    "executors-tokio",
+] }
 thiserror.workspace = true
 # The process entry (`src/main.rs`) serves axum on a multi-thread runtime and
 # waits for SIGINT; the library keeps the workspace's minimal feature set.

@@ -22,6 +22,7 @@ pub mod session;
 pub mod session_agent;
 pub mod session_resource;
 pub mod subagent;
+pub mod template_bundle;
 pub mod usage;
 pub mod workspace;
 
@@ -58,9 +59,9 @@ pub use environment::{
 };
 pub use environment_template::{
     EnvironmentTemplateDeleted, EnvironmentTemplatesPage, NetworkAccess,
-    OfficialEnvironmentTemplate, TemplateDefinition, TemplateDesktop, TemplateNetwork,
-    TemplateNetworkView, TemplatePackages, TemplatePatch, TemplateRow, TemplateSkill,
-    ENVIRONMENT_TEMPLATE_DELETED_OBJECT, ENVIRONMENT_TEMPLATE_OBJECT,
+    OfficialEnvironmentTemplate, TemplateArtifact, TemplateDefinition, TemplateDesktop,
+    TemplateManifestEntry, TemplateNetwork, TemplateNetworkView, TemplatePackages, TemplatePatch,
+    TemplateRow, TemplateSkill, ENVIRONMENT_TEMPLATE_DELETED_OBJECT, ENVIRONMENT_TEMPLATE_OBJECT,
 };
 pub use error::{ErrorCode, ErrorKind, SwarmError};
 pub use event::{StreamEvent, TurnEvent, TurnFailure};

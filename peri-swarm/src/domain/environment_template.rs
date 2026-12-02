@@ -1,17 +1,16 @@
 //! Official reusable environment templates
 //! (`openai@7.60.0` `EnvironmentTemplate`).
 //!
-//! A template is a **declarative registry** in this deployment: no sandbox ever
-//! applies it because the only reference point (`environments.create` and an
-//! automation target's `environment_template_id`) stays a `422`. Persisted
-//! fields are therefore the safe metadata the official API returns; confidential
-//! inputs (`env`, `setup_commands`) and file/plugin archives are rejected by the
-//! request layer before a row exists and never have a column here.
+//! 模板定义与文件清单可持久化；正文只存对象存储。独立环境创建时应用快照。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::patch::{null_default, UpdateField};
+pub use super::template_bundle::TemplateManifestEntry;
+use super::template_bundle::{
+    is_sha256, is_template_object_key, validate_manifest, EMPTY_SEED_SHA256, MAX_BUNDLE_BYTES,
+};
 use super::ResourcePage;
 
 /// Official `EnvironmentTemplate.object`.
@@ -133,9 +132,25 @@ pub struct TemplatePatch {
 }
 
 impl TemplatePatch {
-    /// Apply the patch to a stored definition. Shared by both store
-    /// implementations so their update semantics cannot drift.
-    pub fn apply_to(&self, definition: &mut TemplateDefinition) {
+    /// Apply the patch to a stored row. Shared by both store implementations so
+    /// their update semantics cannot drift.
+    ///
+    /// `network_explicit` is derived from the final network value: `Keep`
+    /// preserves the row, `Set`/`Clear` recompute it. There is no request-shape
+    /// bit, so a resubmitted default is the same as an omitted field.
+    pub fn apply_to(&self, row: &mut TemplateRow) {
+        let network_explicit = match &self.network {
+            UpdateField::Keep => row.network_explicit,
+            UpdateField::Clear => {
+                row.definition.network = TemplateNetwork::default();
+                false
+            }
+            UpdateField::Set(value) => {
+                row.definition.network.clone_from(value);
+                *value != TemplateNetwork::default()
+            }
+        };
+        let definition = &mut row.definition;
         match &self.name {
             UpdateField::Keep => {}
             UpdateField::Clear => definition.name = None,
@@ -151,11 +166,6 @@ impl TemplatePatch {
             UpdateField::Clear => definition.desktop = None,
             UpdateField::Set(value) => definition.desktop = Some(*value),
         }
-        match &self.network {
-            UpdateField::Keep => {}
-            UpdateField::Clear => definition.network = TemplateNetwork::default(),
-            UpdateField::Set(value) => definition.network.clone_from(value),
-        }
         match &self.packages {
             UpdateField::Keep => {}
             UpdateField::Clear => definition.packages = TemplatePackages::default(),
@@ -166,6 +176,65 @@ impl TemplatePatch {
             UpdateField::Clear => definition.skills = Vec::new(),
             UpdateField::Set(value) => definition.skills.clone_from(value),
         }
+        row.network_explicit = network_explicit;
+        row.updated_at = self.updated_at;
+    }
+}
+
+/// `/v1/agents/environments/templates` 的持久对象元数据。
+///
+/// 只保存 manifest 和摘要；模板正文在对象存储，任何 DB 列都不得携带字节。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TemplateArtifact {
+    pub manifest: Vec<TemplateManifestEntry>,
+    pub blob_key: String,
+    pub bundle_sha256: String,
+    pub bundle_bytes: u64,
+    pub seed_sha256: String,
+}
+
+impl Default for TemplateArtifact {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl TemplateArtifact {
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            manifest: Vec::new(),
+            blob_key: String::new(),
+            bundle_sha256: String::new(),
+            bundle_bytes: 0,
+            seed_sha256: EMPTY_SEED_SHA256.to_owned(),
+        }
+    }
+
+    /// Typed validator shared by the memory and PostgreSQL stores. The SQL
+    /// CHECKs only pin array/byte bounds; per-entry paths and digests are
+    /// checked here.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        validate_manifest(&self.manifest).map_err(|_| "template manifest is invalid")?;
+        if !is_sha256(&self.seed_sha256) {
+            return Err("template seed digest is invalid");
+        }
+        if self.manifest.is_empty() {
+            if self.seed_sha256 != EMPTY_SEED_SHA256 {
+                return Err("empty template must use the empty seed digest");
+            }
+            if self.blob_key.is_empty() && self.bundle_sha256.is_empty() && self.bundle_bytes == 0 {
+                return Ok(());
+            }
+            return Err("empty template manifest must not reference an object");
+        }
+        if !(1..=MAX_BUNDLE_BYTES as u64).contains(&self.bundle_bytes)
+            || !is_sha256(&self.bundle_sha256)
+            || !is_template_object_key(&self.blob_key, &self.bundle_sha256)
+        {
+            return Err("template bundle metadata is invalid");
+        }
+        Ok(())
     }
 }
 
@@ -178,9 +247,44 @@ pub struct TemplateRow {
     /// Unix seconds; never earlier than `created_at`.
     pub updated_at: i64,
     pub definition: TemplateDefinition,
+    /// Manifest and object metadata; never the bundle body.
+    pub artifact: TemplateArtifact,
+    /// Stored `network_explicit`; not part of the API projection.
+    pub network_explicit: bool,
 }
 
 impl TemplateRow {
+    #[must_use]
+    pub fn new(
+        id: String,
+        created_at: i64,
+        updated_at: i64,
+        definition: TemplateDefinition,
+    ) -> Self {
+        let network_explicit = definition.network != TemplateNetwork::default();
+        Self {
+            id,
+            created_at,
+            updated_at,
+            definition,
+            artifact: TemplateArtifact::empty(),
+            network_explicit,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.artifact.validate()?;
+        if !self.artifact.blob_key.is_empty()
+            && self.artifact.blob_key.rsplit('/').nth(1) != Some(self.id.as_str())
+        {
+            return Err("template bundle belongs to a different template");
+        }
+        if !self.network_explicit && self.definition.network != TemplateNetwork::default() {
+            return Err("implicit template network must be the default policy");
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn object(&self) -> OfficialEnvironmentTemplate {
         OfficialEnvironmentTemplate {
@@ -190,7 +294,16 @@ impl TemplateRow {
             updated_at: self.updated_at,
             name: self.definition.name.clone(),
             capability_directories: self.definition.capability_directories.clone(),
-            files: Vec::new(),
+            files: self
+                .artifact
+                .manifest
+                .iter()
+                .map(|file| TemplateFileView {
+                    kind: "inline".to_owned(),
+                    path: file.path.clone(),
+                    size_bytes: file.size_bytes,
+                })
+                .collect(),
             network: TemplateNetworkView::from(&self.definition.network),
             packages: self.definition.packages.clone(),
             plugins: Vec::new(),
@@ -198,6 +311,15 @@ impl TemplateRow {
             desktop: self.definition.desktop,
         }
     }
+}
+
+/// 只投影可公开的模板文件元数据。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TemplateFileView {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub path: String,
+    pub size_bytes: u64,
 }
 
 /// Official `EnvironmentTemplate`.
@@ -209,8 +331,8 @@ pub struct OfficialEnvironmentTemplate {
     pub updated_at: i64,
     pub name: Option<String>,
     pub capability_directories: Vec<String>,
-    /// Always empty: a non-empty list is rejected before storage.
-    pub files: Vec<Value>,
+    /// 清单按逻辑路径排序，不含正文、摘要或对象 key。
+    pub files: Vec<TemplateFileView>,
     pub network: TemplateNetworkView,
     pub packages: TemplatePackages,
     /// Always empty: inline plugin archives are rejected before storage.

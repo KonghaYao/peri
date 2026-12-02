@@ -38,6 +38,7 @@ async fn first_open_creates_the_owned_schema() {
             "swarm_automation_invocations",
             "swarm_automations",
             "swarm_bindings",
+            "swarm_environment_applications",
             "swarm_environment_templates",
             "swarm_inputs",
             "swarm_items",
@@ -48,7 +49,7 @@ async fn first_open_creates_the_owned_schema() {
             "swarm_vault_credentials",
             "swarm_vaults",
         ],
-        "状态库只拥有十三张 Swarm 表"
+        "状态库只拥有十四张 Swarm 表"
     );
 
     let pool = fixture.pool().await;
@@ -71,6 +72,7 @@ async fn first_open_creates_the_owned_schema() {
             "swarm_automation_invocations_queue",
             "swarm_automations_by_target_agent",
             "swarm_automations_by_target_session",
+            "swarm_automations_by_target_template",
             "swarm_automations_due",
             "swarm_items_by_id",
             "swarm_sessions_by_agent_id",
@@ -189,17 +191,17 @@ async fn a_newer_schema_version_fails_closed() {
     };
     let store = fixture.store().await;
     store.close().await.expect("close");
-    fixture.execute("UPDATE swarm_meta SET version = 5").await;
+    fixture.execute("UPDATE swarm_meta SET version = 6").await;
 
     let error = SwarmStateStore::open(&fixture.config())
         .await
-        .expect_err("version 5 must not be accepted");
+        .expect_err("version 6 must not be accepted");
     assert!(
         matches!(
             error,
             SwarmStateError::SchemaVersion {
-                found: 5,
-                expected: 4
+                found: 6,
+                expected: 5
             }
         ),
         "{error:?}"
@@ -211,7 +213,7 @@ async fn a_newer_schema_version_fails_closed() {
     assert_eq!(
         fixture.meta().await,
         vec![(
-            5,
+            6,
             "postgres".to_owned(),
             "peri.swarm.postgres/v1".to_owned()
         )],

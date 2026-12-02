@@ -13,6 +13,7 @@ pub(crate) mod vault;
 #[cfg(unix)]
 mod vault_wire;
 
+pub(crate) use client::SeededReservation;
 pub use client::{
     is_valid_logical_env_id, BunSandboxClient, SandboxBridgeFailure, SandboxBridgeState,
     SandboxClientConfig, SandboxClientError, SandboxFileEntry, SandboxFilePage, SandboxMcpBinding,

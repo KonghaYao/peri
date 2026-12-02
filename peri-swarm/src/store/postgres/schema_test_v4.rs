@@ -50,6 +50,25 @@ async fn column_exists(fixture: &TestSchema, column: &str) -> bool {
     exists
 }
 
+async fn column_exists_on(fixture: &TestSchema, table: &str, column: &str) -> bool {
+    let pool = fixture.pool().await;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_attribute a
+            JOIN pg_catalog.pg_class t ON t.oid = a.attrelid
+            WHERE t.relnamespace = pg_catalog.current_schema()::regnamespace
+              AND t.relname = $1 AND a.attname = $2
+              AND a.attnum > 0 AND NOT a.attisdropped)",
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_one(&pool)
+    .await
+    .expect("column probe");
+    pool.close().await;
+    exists
+}
+
 async fn index_exists(fixture: &TestSchema) -> bool {
     let pool = fixture.pool().await;
     let exists: bool = sqlx::query_scalar(
@@ -80,12 +99,12 @@ async fn constraint_exists(fixture: &TestSchema, name: &str) -> bool {
 
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
-async fn fresh_open_installs_v4_and_verify_only_does_not_change_schema() {
+async fn fresh_open_installs_v5_and_verify_only_does_not_change_schema() {
     let fixture = TestSchema::create_required().await;
     let store = fixture.store().await;
     assert_eq!(
         fixture.meta().await,
-        [(4, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+        [(5, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
     );
     assert!(column_exists(&fixture, "agent_id").await);
     assert!(column_exists(&fixture, "agent_json").await);
@@ -97,10 +116,10 @@ async fn fresh_open_installs_v4_and_verify_only_does_not_change_schema() {
     let before = fixture.relations().await;
     let current = SwarmStateStore::open_existing_current(&fixture.config())
         .await
-        .expect("verify-only open of v4");
+        .expect("verify-only open of v5");
     current.close().await.expect("close verify-only store");
     assert_eq!(fixture.relations().await, before);
-    assert_eq!(fixture.meta().await[0].0, 4);
+    assert_eq!(fixture.meta().await[0].0, 5);
     fixture.close().await;
 }
 
@@ -125,7 +144,7 @@ async fn v1_v2_v3_backfill_root_with_mcp_and_preserve_existing_rows() {
 
         let store = SwarmStateStore::open(&fixture.config())
             .await
-            .expect("migrate to v4");
+            .expect("migrate to v5");
         let row = store
             .swarm_get_session("legacy")
             .await
@@ -169,7 +188,7 @@ async fn v1_v2_v3_backfill_root_with_mcp_and_preserve_existing_rows() {
             "backfilled rows are visible"
         );
         store.close().await.expect("close");
-        assert_eq!(fixture.meta().await[0].0, 4);
+        assert_eq!(fixture.meta().await[0].0, 5);
         let pool = fixture.pool().await;
         let created: String = sqlx::query_scalar("SELECT created_at FROM swarm_meta")
             .fetch_one(&pool)
@@ -229,7 +248,7 @@ async fn concurrent_v3_opens_backfill_and_advance_once() {
         .fetch_all(&pool)
         .await
         .expect("update count");
-    assert_eq!(updates, [4], "3→4 advances the identity row once");
+    assert_eq!(updates, [5], "3→5 advances the identity row once");
     let nulls: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM swarm_sessions WHERE agent_id IS NULL OR agent_json IS NULL",
     )
@@ -239,7 +258,7 @@ async fn concurrent_v3_opens_backfill_and_advance_once() {
     assert_eq!(nulls, 0);
     assert_eq!(
         fixture.meta().await,
-        [(4, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+        [(5, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
     );
     a.close().await.expect("close A");
     b.close().await.expect("close B");
@@ -249,7 +268,7 @@ async fn concurrent_v3_opens_backfill_and_advance_once() {
 
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
-async fn version_write_failure_rolls_back_v4_columns_data_and_index() {
+async fn version_write_failure_rolls_back_v4_and_v5_objects() {
     let fixture = TestSchema::create_required().await;
     install_v3(&fixture).await;
     let expected = session("legacy", "/workspace");
@@ -269,9 +288,14 @@ async fn version_write_failure_rolls_back_v4_columns_data_and_index() {
         matches!(error, SwarmStateError::Schema(ref detail) if detail.contains("advance schema version")),
         "{error:?}"
     );
-    assert_eq!(fixture.relations().await, before, "v4 DDL must roll back");
+    assert_eq!(
+        fixture.relations().await,
+        before,
+        "v4 and v5 DDL must roll back"
+    );
     assert!(!column_exists(&fixture, "agent_id").await);
     assert!(!column_exists(&fixture, "agent_json").await);
+    assert!(!column_exists_on(&fixture, "swarm_environment_templates", "network_explicit").await);
     assert!(!index_exists(&fixture).await);
     assert!(!constraint_exists(&fixture, swarm_v4_schema::AGENT_ID_CHECK).await);
     assert_eq!(fixture.meta().await[0].0, 3);
@@ -295,9 +319,9 @@ async fn version_write_failure_rolls_back_v4_columns_data_and_index() {
     fixture.close().await;
 }
 
-async fn fresh_v4_fixture() -> TestSchema {
+async fn fresh_current_fixture() -> TestSchema {
     let fixture = TestSchema::create_required().await;
-    fixture.store().await.close().await.expect("install v4");
+    fixture.store().await.close().await.expect("install v5");
     fixture
 }
 
@@ -305,7 +329,7 @@ async fn fresh_v4_fixture() -> TestSchema {
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn reserved_or_drifted_v4_objects_fail_closed() {
     // A missing derived index is repaired by a normal open.
-    let fixture = fresh_v4_fixture().await;
+    let fixture = fresh_current_fixture().await;
     fixture
         .execute("DROP INDEX swarm_sessions_by_agent_id")
         .await;
@@ -328,7 +352,7 @@ async fn reserved_or_drifted_v4_objects_fail_closed() {
             "missing or invalid index: swarm_sessions_by_agent_id",
         ),
     ] {
-        let fixture = fresh_v4_fixture().await;
+        let fixture = fresh_current_fixture().await;
         fixture.execute(break_shape).await;
         let error = SwarmStateStore::open(&fixture.config())
             .await
@@ -337,7 +361,7 @@ async fn reserved_or_drifted_v4_objects_fail_closed() {
             matches!(error, SwarmStateError::Schema(ref detail) if detail.contains(expected)),
             "{error:?} (expected {expected})"
         );
-        assert_eq!(fixture.meta().await[0].0, 4);
+        assert_eq!(fixture.meta().await[0].0, 5);
         fixture.close().await;
     }
 
@@ -376,7 +400,7 @@ async fn reserved_or_drifted_v4_objects_fail_closed() {
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn v4_snapshot_round_trips_typed_attributes_and_rejects_bad_json() {
-    let fixture = fresh_v4_fixture().await;
+    let fixture = fresh_current_fixture().await;
     let store = fixture.store().await;
     let mut expected = session("saved", "/workspace");
     expected.agent_id = "agent_saved".to_owned();

@@ -26,6 +26,12 @@ impl SwarmStore for SwarmStateStore {
         Ok(self)
     }
 
+    fn swarm_environment_applications(
+        &self,
+    ) -> Result<&dyn crate::store::EnvironmentApplicationStore, StoreError> {
+        Ok(self)
+    }
+
     fn swarm_templates(&self) -> Result<&dyn crate::store::TemplateStore, StoreError> {
         Ok(self)
     }

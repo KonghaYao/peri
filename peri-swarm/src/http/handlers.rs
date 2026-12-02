@@ -32,9 +32,17 @@ pub async fn create_environment(
     State(state): State<AppState>,
     body: Result<Json<CreateEnvironmentBody>, JsonRejection>,
 ) -> Result<Response, SwarmError> {
-    let Json(body) = body.map_err(from_json_rejection)?;
-    request::resolve_create_environment(body)?;
-    let environment = state.service().create_environment().await?;
+    let Json(body) = body.map_err(super::error::from_environment_create_rejection)?;
+    let environment = match request::resolve_create_environment(body)? {
+        Some(template_id) => {
+            let objects = state.registry()?.template_objects();
+            state
+                .service()
+                .create_environment_from_template(&template_id, objects)
+                .await?
+        }
+        None => state.service().create_environment().await?,
+    };
     // Official `environments.create` returns the `EnvironmentInfo` object
     // itself; the request is the wrapped side.
     Ok((StatusCode::CREATED, Json(environment)).into_response())

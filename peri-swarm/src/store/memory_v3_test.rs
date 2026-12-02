@@ -22,12 +22,7 @@ fn agent_row(id: &str, created_at: i64) -> AgentRow {
 }
 
 fn template_row(id: &str) -> TemplateRow {
-    TemplateRow {
-        id: id.to_owned(),
-        created_at: 1,
-        updated_at: 1,
-        definition: TemplateDefinition::default(),
-    }
+    TemplateRow::new(id.to_owned(), 1, 1, TemplateDefinition::default())
 }
 
 fn new_session_target(agent_id: Option<&str>) -> AutomationTarget {
@@ -242,6 +237,73 @@ async fn templates_are_isolated_from_agents() {
         store.delete_template("tmpl_a").await,
         Err(StoreError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn template_network_explicit_follows_the_stored_policy() {
+    let store = MemorySwarmStore::default();
+    let restricted = crate::domain::TemplateNetwork {
+        access: crate::domain::NetworkAccess::Restricted,
+        allowed_domains: vec!["example.test".into()],
+        blocked_domains: Vec::new(),
+    };
+    let row = TemplateRow::new(
+        "tmpl_net".into(),
+        1,
+        1,
+        TemplateDefinition {
+            network: restricted.clone(),
+            ..TemplateDefinition::default()
+        },
+    );
+    store.create_template(row).await.unwrap();
+    assert!(
+        store
+            .get_template("tmpl_net")
+            .await
+            .unwrap()
+            .unwrap()
+            .network_explicit
+    );
+
+    let kept = store
+        .update_template(
+            "tmpl_net",
+            TemplatePatch {
+                name: UpdateField::Set("kept".into()),
+                updated_at: 2,
+                ..TemplatePatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(kept.network_explicit, "Keep preserves the stored flag");
+
+    let implicit = store
+        .update_template(
+            "tmpl_net",
+            TemplatePatch {
+                network: UpdateField::Set(crate::domain::TemplateNetwork::default()),
+                updated_at: 3,
+                ..TemplatePatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!implicit.network_explicit);
+
+    let explicit = store
+        .update_template(
+            "tmpl_net",
+            TemplatePatch {
+                network: UpdateField::Set(restricted),
+                updated_at: 4,
+                ..TemplatePatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(explicit.network_explicit);
 }
 
 #[tokio::test]

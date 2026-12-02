@@ -1,11 +1,7 @@
 //! HTTP contract for environment templates
 //! (`/v1/agents/environments/templates`).
 //!
-//! Templates store only the safe metadata the official response returns.
-//! Confidential inputs (`env`, `setup_commands`) and archive-carrying inputs
-//! (`files`, `plugins`, inline `skills`) must be rejected with `422`, never
-//! stored and never applied: `environments.create` keeps rejecting any
-//! `environment_template_id`.
+//! 覆盖安全清单、秘密和不支持的载体；seed 应用由 `template_application_test` 验证。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -182,13 +178,13 @@ async fn blocked_domains_are_stored_but_never_returned() {
 async fn confidential_and_archive_inputs_are_422() {
     let router = harness();
     let cases = [
-        (json!({"env": {"SECRET": "value"}}), "env.SECRET"),
+        (json!({"env": {"SECRET": "value"}}), "env"),
         (
             json!({"setup_commands": [{"command": "echo hi"}]}),
             "setup_commands[0]",
         ),
         (
-            json!({"files": [{"type": "inline", "path": "/workspace/a", "data": "aGk="}]}),
+            json!({"files": [{"type": "file_id", "path": "/workspace/a", "file_id": "file_fixture"}]}),
             "files[0]",
         ),
         (
@@ -316,7 +312,7 @@ async fn invalid_fields_are_bad_requests() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error_code(&value), "unknown_field");
-    assert_eq!(value["error"]["details"]["field"], "network.unknown");
+    assert_eq!(value["error"]["details"]["field"], "network");
 
     let (status, value) = send(
         &router,
@@ -401,7 +397,7 @@ async fn update_replaces_and_clears_fields() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(error_code(&value), "unsupported_contract");
-    assert_eq!(value["error"]["details"]["param"], "env.SECRET");
+    assert_eq!(value["error"]["details"]["param"], "env");
 
     let (status, value) = send(
         &router,
@@ -542,7 +538,7 @@ async fn retrieve_and_delete_use_the_official_shapes() {
 }
 
 #[tokio::test]
-async fn environments_create_still_rejects_a_template_reference() {
+async fn direct_session_create_still_refuses_template_selection() {
     let router = harness();
     let template = create_template(&router, Some(json!({"name": "empty"}))).await;
     let id = template["id"].as_str().unwrap();
@@ -550,7 +546,7 @@ async fn environments_create_still_rejects_a_template_reference() {
     let (status, value) = send(
         &router,
         Method::POST,
-        "/v1/agents/environments",
+        "/v1/agents/sessions",
         Some(&json!({
             "environment": {"type": "openai_hosted", "environment_template_id": id}
         })),

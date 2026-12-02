@@ -12,6 +12,7 @@
 
 mod agents;
 mod automations;
+mod environment_applications;
 mod memory;
 mod postgres;
 mod templates;
@@ -19,7 +20,11 @@ mod vaults;
 
 pub use agents::AgentStore;
 pub use automations::AutomationStore;
-pub use templates::TemplateStore;
+pub(crate) use environment_applications::TEMPLATE_ENVIRONMENT_PREFIX;
+pub use environment_applications::{
+    ApplicationWriteError, EnvironmentApplicationRow, EnvironmentApplicationStore,
+};
+pub use templates::{TemplateReplacement, TemplateStore};
 pub use vaults::VaultStore;
 
 use async_trait::async_trait;
@@ -63,6 +68,8 @@ pub enum StoreError {
     Unsupported(String),
     #[error("swarm row not found: {0}")]
     NotFound(String),
+    #[error(transparent)]
+    TemplateObject(#[from] crate::objects::TemplateObjectError),
 }
 
 /// Log once and return a transport-neutral upstream failure.
@@ -403,6 +410,12 @@ pub trait SwarmStore: Send + Sync {
     /// Reusable Agents over the same state and transactions.
     fn swarm_agents(&self) -> Result<&dyn AgentStore, StoreError> {
         Err(StoreError::Unsupported("agents".to_owned()))
+    }
+
+    fn swarm_environment_applications(
+        &self,
+    ) -> Result<&dyn EnvironmentApplicationStore, StoreError> {
+        Err(StoreError::Unsupported("environment applications".into()))
     }
 
     /// Reusable environment templates over the same state and transactions.

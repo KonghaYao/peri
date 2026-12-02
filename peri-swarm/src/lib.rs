@@ -21,6 +21,7 @@ pub mod domain;
 mod event_stream;
 pub mod gateway;
 pub mod http;
+pub mod objects;
 pub mod sandbox;
 pub mod scheduler;
 pub mod service;

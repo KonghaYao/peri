@@ -336,6 +336,20 @@ impl SwarmService for RivetSwarmService {
             .await
     }
 
+    async fn create_environment_from_template(
+        &self,
+        template_id: &str,
+        objects: Option<&dyn crate::objects::TemplateObjectStore>,
+    ) -> Result<OfficialEnvironment, SwarmError> {
+        crate::service::environments::create_from_template(
+            self.store.as_ref(),
+            self.config.sandbox.as_ref(),
+            objects,
+            template_id,
+        )
+        .await
+    }
+
     async fn get_environment(
         &self,
         environment_id: &str,

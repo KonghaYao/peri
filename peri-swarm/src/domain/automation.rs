@@ -111,7 +111,7 @@ pub enum AutomationCreatedBy {
 /// therefore carries the override fields as explicit `null`s
 /// ([`AutomationEnvironmentView`]).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AutomationEnvironment {
     None,
     #[serde(rename = "openai_hosted")]

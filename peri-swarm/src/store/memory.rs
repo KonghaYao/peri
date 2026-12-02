@@ -12,6 +12,8 @@ use super::{
     SwarmTurnUsageRow, MAX_BINDING_PAGE,
 };
 
+#[path = "memory_environment_applications.rs"]
+mod applications;
 #[path = "memory_session_agent.rs"]
 mod session_agent;
 #[path = "memory_v3.rs"]
@@ -25,6 +27,7 @@ mod vaults;
 #[derive(Debug, Default)]
 pub struct MemorySwarmStore {
     state: Mutex<MemoryState>,
+    template_writes: tokio::sync::Mutex<()>,
     /// Fault injection for unit tests: number of approval settlement appends
     /// that must fail before the row is accepted.
     #[cfg(test)]
@@ -69,37 +72,14 @@ struct MemoryState {
     items: BTreeMap<String, BTreeMap<u64, SwarmItemRow>>,
     inputs: HashMap<(String, String), SwarmInputRow>,
     bindings: HashMap<String, SwarmBindingRow>,
+    applications: applications::MemoryApplications,
     /// `(created_at, turn_id)` is the stable total order used by `turns.list`.
     turns: BTreeMap<String, BTreeMap<(i64, String), SwarmTurnRow>>,
     vaults: vaults::MemoryVaults,
     v3: v3::MemoryV3,
 }
 
-fn delete_session_rows(state: &mut MemoryState, logical_id: &str) {
-    state.sessions.remove(logical_id);
-    state.vaults.remove_mount(logical_id);
-    state.items.remove(logical_id);
-    state.turns.remove(logical_id);
-    state.inputs.retain(|(session, _), _| session != logical_id);
-    let MemoryState {
-        bindings, sessions, ..
-    } = state;
-    bindings.retain(|env_id, binding| {
-        if binding.logical_id != logical_id {
-            return true;
-        }
-        let survivor = sessions.values().find(|session| {
-            session.environment.kind == EnvironmentKind::OpenAiHosted
-                && session.environment.id.as_ref() == Some(env_id)
-        });
-        if let Some(session) = survivor {
-            binding.logical_id.clone_from(&session.logical_id);
-            true
-        } else {
-            false
-        }
-    });
-}
+use self::applications::delete_session_rows;
 
 fn apply_session_patch(session: &mut SwarmSessionRow, patch: SwarmSessionPatch) {
     if let Some(model) = patch.model {
@@ -259,6 +239,12 @@ impl SwarmStore for MemorySwarmStore {
         {
             return Err(StoreError::Unsupported("agents".to_owned()));
         }
+        Ok(self)
+    }
+
+    fn swarm_environment_applications(
+        &self,
+    ) -> Result<&dyn super::EnvironmentApplicationStore, StoreError> {
         Ok(self)
     }
 
@@ -753,6 +739,7 @@ impl SwarmStore for MemorySwarmStore {
         if state.environment_in_use(logical_env_id) {
             return Ok(false);
         }
+        state.applications.remove(logical_env_id);
         Ok(state.bindings.remove(logical_env_id).is_some())
     }
 

@@ -26,6 +26,10 @@ use url::Url;
 
 use crate::domain::{EnvironmentFilesWindow, OFFICIAL_WORKSPACE_ROOT};
 
+#[path = "seed.rs"]
+mod seed;
+pub(crate) use seed::SeededReservation;
+
 const RESERVE_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRIEVE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// 文件写入与列表的独立上限：列表要在桥内扫描，不能沿用 retrieve 的短超时。
@@ -316,6 +320,7 @@ struct SandboxFileEnvelope {
 pub struct BunSandboxClient {
     config: SandboxClientConfig,
     http: reqwest::Client,
+    seed_http: Option<reqwest::Client>,
 }
 
 impl std::fmt::Debug for BunSandboxClient {
@@ -334,7 +339,16 @@ impl BunSandboxClient {
             .timeout(RESERVE_TIMEOUT)
             .build()
             .unwrap_or_default();
-        Self { config, http }
+        let seed_http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok();
+        Self {
+            config,
+            http,
+            seed_http,
+        }
     }
 
     #[must_use]

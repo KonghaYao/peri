@@ -54,6 +54,7 @@ mod agents;
 mod automations;
 mod budget;
 mod codec;
+mod environment_applications;
 mod item;
 mod schema;
 mod session;

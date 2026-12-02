@@ -27,12 +27,7 @@ fn agent_row(id: &str, created_at: i64) -> AgentRow {
 }
 
 fn template_row(id: &str) -> TemplateRow {
-    TemplateRow {
-        id: id.to_owned(),
-        created_at: 1,
-        updated_at: 1,
-        definition: TemplateDefinition::default(),
-    }
+    TemplateRow::new(id.to_owned(), 1, 1, TemplateDefinition::default())
 }
 
 fn target(agent_id: Option<&str>) -> AutomationTarget {

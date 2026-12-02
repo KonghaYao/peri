@@ -691,10 +691,10 @@ pub async fn run_with_telemetry(
         engine_spawn = config.rivet.engine_spawn.as_str(),
         "rivet engine configuration"
     );
-    // 外置引擎与 Vault 运行条件均须在打开数据库前通过。
+    // 外置引擎、对象存储和 Vault 运行条件均须在打开数据库前通过。
     preflight_external_engine(&config.rivet).await?;
+    let template_objects = crate::objects::open_configured(&config.workspace_root)?;
     let (vault_runtime, gateway_tls) = vaults::runtime_config(&config).await?;
-
     let environment = RemoteWorkspaceEnvironment::virtual_workspace(
         &config.machine_id.to_string(),
         config.workspace_root.clone(),
@@ -780,7 +780,7 @@ pub async fn run_with_telemetry(
     // The gateway and the automation scheduler share one service handle and one
     // state store; the scheduler never opens a second path.
     let mut state = AppState::new(Arc::clone(&service), Arc::clone(&swarm_config))
-        .with_registry(Arc::clone(&store))
+        .with_registry_and_template_objects(Arc::clone(&store), Some(template_objects))
         .with_vaults(vault_service)
         .with_optional_telemetry(telemetry);
     if let Some(passthrough) = config.openai_passthrough.clone() {

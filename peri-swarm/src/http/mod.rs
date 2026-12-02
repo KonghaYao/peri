@@ -18,6 +18,7 @@ pub mod request;
 mod session_vaults;
 mod sse;
 mod telemetry;
+mod template_files_request;
 mod template_request;
 mod templates;
 mod vault_request;
@@ -32,6 +33,7 @@ use axum::Router;
 
 use crate::config::SwarmConfig;
 use crate::domain::SwarmError;
+use crate::objects::TemplateObjectStore;
 use crate::service::SwarmService;
 use crate::store::{AgentStore, AutomationStore, SwarmStore, TemplateStore};
 use crate::telemetry::HttpTelemetry;
@@ -71,12 +73,20 @@ pub struct AppState {
 /// fails closed instead of falling back to the session tables.
 pub struct Registry {
     store: Arc<dyn SwarmStore>,
+    template_objects: Option<Arc<dyn TemplateObjectStore>>,
 }
 
 impl Registry {
     #[must_use]
     pub fn new(store: Arc<dyn SwarmStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            template_objects: None,
+        }
+    }
+
+    pub(crate) fn template_objects(&self) -> Option<&dyn TemplateObjectStore> {
+        self.template_objects.as_deref()
     }
 
     pub(crate) fn agents(&self) -> Result<&dyn AgentStore, SwarmError> {
@@ -87,8 +97,12 @@ impl Registry {
     }
 
     pub(crate) fn templates(&self) -> Result<&dyn TemplateStore, SwarmError> {
-        self.store.swarm_templates().map_err(|error| {
-            tracing::warn!(error = %error, "environment template port is unavailable");
+        self.store.swarm_templates().map_err(|_| {
+            tracing::warn!(
+                stage = "registry",
+                reason = "state_unavailable",
+                "environment template port is unavailable"
+            );
             SwarmError::registry_unavailable("templates")
         })
     }
@@ -117,8 +131,21 @@ impl AppState {
     /// Attach the deployment's state store as the Agents registry. Without it
     /// `/v1/agents` and the template routes answer `503 registry_unavailable`.
     #[must_use]
-    pub fn with_registry(mut self, store: Arc<dyn SwarmStore>) -> Self {
-        self.registry = Some(Arc::new(Registry::new(store)));
+    pub fn with_registry(self, store: Arc<dyn SwarmStore>) -> Self {
+        self.with_registry_and_template_objects(store, None)
+    }
+
+    /// CRUD 与独立环境应用消费同一个对象存储实例。
+    #[must_use]
+    pub fn with_registry_and_template_objects(
+        mut self,
+        store: Arc<dyn SwarmStore>,
+        template_objects: Option<Arc<dyn TemplateObjectStore>>,
+    ) -> Self {
+        self.registry = Some(Arc::new(Registry {
+            store,
+            template_objects,
+        }));
         self
     }
 

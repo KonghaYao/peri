@@ -27,6 +27,20 @@ use crate::sandbox::{
 };
 use crate::store::{store_failure, SwarmBindingRow, SwarmStore, MAX_BINDING_PAGE};
 
+/// 预置并发布一个独立环境；空模板也必须通过同一回执与持久化路径。
+pub(crate) async fn create_from_template(
+    store: &dyn SwarmStore,
+    client: Option<&BunSandboxClient>,
+    objects: Option<&dyn crate::objects::TemplateObjectStore>,
+    template_id: &str,
+) -> Result<OfficialEnvironment, SwarmError> {
+    let resolved =
+        super::environment_application::resolve_template_application(store, objects, template_id)
+            .await?;
+    let client = require_client(client, "seed_environment")?;
+    super::environment_application::publish(store, client, template_id, resolved).await
+}
+
 /// Reserve one standalone environment without starting the sandbox.
 pub async fn create(
     store: &dyn SwarmStore,
@@ -117,17 +131,9 @@ pub async fn get(
         .swarm_get_binding(environment_id)
         .await
         .map_err(|error| store_failure("get_binding", error))?;
-    if known.is_none() {
-        return Err(crate::domain::SwarmError::unknown_environment(
-            environment_id,
-        ));
-    }
+    let binding = known.ok_or_else(|| SwarmError::unknown_environment(environment_id))?;
     let client = require_client(client, "get_environment")?;
-    match client.observe(environment_id).await {
-        Ok(observation) => Ok(from_observation(environment_id, &observation)),
-        Err(SandboxClientError::NotFound) => Ok(missing_environment(environment_id)),
-        Err(error) => Err(bridge_unavailable("get_environment", error)),
-    }
+    observe_environment(store, client, &binding, "get_environment").await
 }
 
 /// One bounded page of environments, in binding-id order.
@@ -149,18 +155,43 @@ pub async fn list(
     let client = require_client(client, "list_environments")?;
     let mut data = Vec::with_capacity(rows.len());
     for row in rows {
-        match client.observe(&row.logical_env_id).await {
-            Ok(observation) => data.push(from_observation(&row.logical_env_id, &observation)),
-            // A single lost environment is a failed item, not a failed page;
-            // the identity the caller can still act on is preserved.
-            Err(SandboxClientError::NotFound) => {
-                data.push(missing_environment(&row.logical_env_id))
-            }
-            // A transport/5xx failure means no item can be observed truthfully.
-            Err(error) => return Err(bridge_unavailable("list_environments", error)),
-        }
+        data.push(observe_environment(store, client, row, "list_environments").await?);
     }
     Ok(EnvironmentPage::new(data, has_more))
+}
+
+async fn observe_environment(
+    store: &dyn SwarmStore,
+    client: &BunSandboxClient,
+    binding: &SwarmBindingRow,
+    operation: &str,
+) -> Result<OfficialEnvironment, SwarmError> {
+    use super::environment_application::{project, snapshot};
+    let id = &binding.logical_env_id;
+    let snapshot = snapshot(store, id).await?;
+    let environment = match client.observe(id).await {
+        Ok(observation) if snapshot.is_some() => {
+            if observation.sandbox_id != binding.sandbox_id
+                || observation.workspace_path.as_os_str()
+                    != std::ffi::OsStr::new(&binding.workspace_path)
+            {
+                return Err(SwarmError::sandbox_bridge_unavailable(operation));
+            }
+            let status = official_status(observation.state, observation.run_id.as_deref());
+            let error = (status == EnvironmentStatus::Failed).then(|| {
+                EnvironmentError::new("sandbox_failed", "sandbox provider reported a failure")
+            });
+            OfficialEnvironment::new(id, status, error)
+        }
+        Ok(observation) => from_observation(id, &observation),
+        Err(SandboxClientError::NotFound) => missing_environment(id),
+        Err(error) if snapshot.is_none() => return Err(bridge_unavailable(operation, error)),
+        Err(error) => {
+            error.warn(operation, Some(id));
+            return Err(SwarmError::sandbox_bridge_unavailable(operation));
+        }
+    };
+    Ok(project(environment, snapshot))
 }
 
 /// 停止未被 hosted session 引用的环境。桥失败时保留 binding，供稍后重试。

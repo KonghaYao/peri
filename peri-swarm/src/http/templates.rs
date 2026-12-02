@@ -1,9 +1,6 @@
 //! Environment-template HTTP surface (`/v1/agents/environments/templates`).
 //!
-//! The template is a declarative registry: CRUD round-trips safe metadata, and
-//! the request layer rejects confidential or archive-carrying inputs with
-//! `422`. `environments.create` still rejects any `environment_template_id`
-//! (`plan §4.3`); this module never applies a template.
+//! 模板 CRUD 只返回安全清单；正文由模板服务交给对象存储。
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -25,9 +22,15 @@ pub(crate) async fn create_template(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, SwarmError> {
     let body = template_request::read_object(body.map_err(from_bytes_rejection)?, &headers, true)?;
-    let definition = template_request::template_create(body)?;
-    let template =
-        templates_service::create_template(state.registry()?.templates()?, definition).await?;
+    let (definition, files) = template_request::template_create(body)?;
+    let registry = state.registry()?;
+    let template = templates_service::create_template(
+        registry.templates()?,
+        registry.template_objects(),
+        definition,
+        files.as_ref(),
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(template)).into_response())
 }
 
@@ -60,11 +63,14 @@ pub(crate) async fn update_template(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, SwarmError> {
     let body = template_request::read_object(body.map_err(from_bytes_rejection)?, &headers, true)?;
-    let patch = template_request::template_update(body)?;
+    let (patch, files) = template_request::template_update(body)?;
+    let registry = state.registry()?;
     let template = templates_service::update_template(
-        state.registry()?.templates()?,
+        registry.templates()?,
+        registry.template_objects(),
         &environment_template_id,
         patch,
+        files.as_ref(),
     )
     .await?;
     Ok(Json(template).into_response())
@@ -75,8 +81,10 @@ pub(crate) async fn delete_template(
     State(state): State<AppState>,
     Path(environment_template_id): Path<String>,
 ) -> Result<Response, SwarmError> {
+    let registry = state.registry()?;
     let deleted = templates_service::delete_template(
-        state.registry()?.templates()?,
+        registry.templates()?,
+        registry.template_objects(),
         &environment_template_id,
     )
     .await?;

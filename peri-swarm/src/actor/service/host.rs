@@ -123,6 +123,15 @@ impl AcpSwarmService {
                 "reason": "PERI_SWARM_BUN_BASE_URL is not set",
             }))
         })?;
+        if let Some(seed) = crate::service::environment_application::attach_seeded(
+            self.store.as_ref(),
+            client,
+            &bound,
+        )
+        .await?
+        {
+            return Ok(Some(seed));
+        }
         let reservation = client.reserve(env_id).await.map_err(sandbox_bridge_error)?;
         let same_sandbox = reservation.binding.sandbox_id == bound.sandbox_id;
         let same_workspace = reservation.binding.workspace_path.as_os_str()
@@ -245,7 +254,7 @@ impl AcpSwarmService {
             }))
         })?;
 
-        let logical_env_id = match command.environment_id.as_deref() {
+        let (logical_env_id, existing) = match command.environment_id.as_deref() {
             Some(requested) => {
                 if !crate::sandbox::is_valid_logical_env_id(requested) {
                     return Err(SwarmError::invalid_input(
@@ -261,7 +270,7 @@ impl AcpSwarmService {
                     .swarm_get_binding(requested)
                     .await
                     .map_err(|error| store_failure("get_binding", error))?;
-                if bound.is_none() {
+                let Some(bound) = bound else {
                     return Err(SwarmError::invalid_input(
                         "environment.environment_id is not bound in this deployment",
                     )
@@ -270,11 +279,31 @@ impl AcpSwarmService {
                         "received": requested,
                         "reason": "not_bound",
                     })));
-                }
-                requested.to_owned()
+                };
+                (requested.to_owned(), Some(bound))
             }
-            None => format!("env_{}", Uuid::now_v7()),
+            None => (format!("env_{}", Uuid::now_v7()), None),
         };
+
+        if let Some(mut binding) = existing {
+            if let Some(seed) = crate::service::environment_application::attach_seeded(
+                self.store.as_ref(),
+                client,
+                &binding,
+            )
+            .await?
+            {
+                binding.logical_id = command.logical_id.as_str().to_owned();
+                binding.last_used_at = peri_time::now_utc_rfc3339();
+                return Ok((
+                    EnvironmentRef {
+                        kind: EnvironmentKind::OpenAiHosted,
+                        id: Some(logical_env_id),
+                    },
+                    Some((seed, binding)),
+                ));
+            }
+        }
 
         let reservation = client
             .reserve(&logical_env_id)

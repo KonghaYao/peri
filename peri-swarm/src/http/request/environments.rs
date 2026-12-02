@@ -7,10 +7,11 @@ use serde_json::{json, Map, Value};
 
 use super::pages::EnvironmentsQuery;
 use super::CreateSessionBody;
+use crate::domain::workspace::official_workspace_path;
 use crate::domain::{
     EnvironmentFileRequest, EnvironmentFilesWindow, EnvironmentKind, EnvironmentsWindow, ErrorCode,
     ErrorKind, ItemOrder, SwarmError, UpdateField, MAX_ENVIRONMENT_FILE_BYTES,
-    OFFICIAL_WORKSPACE_ROOT, OPENAI_HOSTED_ENVIRONMENT,
+    OPENAI_HOSTED_ENVIRONMENT,
 };
 
 #[derive(Debug, Deserialize)]
@@ -25,20 +26,15 @@ pub struct EnvironmentBody {
     pub fields: Map<String, Value>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Deserialize)]
 pub struct CreateEnvironmentBody {
     pub environment: EnvironmentCreateBody,
+    #[serde(flatten)]
+    fields: Map<String, Value>,
 }
 
-/// Official environment create fields.
-///
-/// `type` is the only field with behavior. Every other recognized field is
-/// accepted only when empty (`[]`, `{}` or `null`); a populated value is an
-/// explicit `422 unsupported_environment_field`, and a key this gateway does
-/// not recognize is a `400 unknown_field`. Unknown keys are collected instead
-/// of rejected so the error names the field path.
-#[derive(Debug, Deserialize)]
+/// 已有 `environment_id` 仍由会话入口处理；独立 create 不接受 attach。
+#[derive(Deserialize)]
 pub struct EnvironmentCreateBody {
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
@@ -58,7 +54,6 @@ const ENVIRONMENT_CREATE_FIELDS: &[&str] = &[
     "vault_ids",
     "capability_directories",
     "desktop",
-    "environment_template_id",
     "container_size",
 ];
 
@@ -69,6 +64,11 @@ pub fn resolve_environment(
         return Ok((EnvironmentKind::None, None));
     };
     if !environment.fields.is_empty() {
+        if environment.fields.contains_key("environment_template_id") {
+            return Err(SwarmError::unsupported_environment_field(
+                "environment_template_id",
+            ));
+        }
         if environment.fields.contains_key("vault_ids") {
             return Err(SwarmError::unsupported_environment_field("vault_ids"));
         }
@@ -106,13 +106,18 @@ pub fn resolve_environment(
     }
 }
 
-/// Validate the official environment create body.
-///
-/// This deployment can reserve an `openai_hosted` environment and nothing
-/// else. Empty official collections are accepted as no-ops so an SDK that
-/// always sends `files: []` / `plugins: []` / `skills: []` works; a populated
-/// value is a stated contract gap, not silently dropped.
-pub fn resolve_create_environment(body: CreateEnvironmentBody) -> Result<(), SwarmError> {
+/// 解析独立环境的空预留或模板选择；其它已知 override 只有为空才是 no-op。
+pub fn resolve_create_environment(
+    body: CreateEnvironmentBody,
+) -> Result<Option<String>, SwarmError> {
+    if !body.fields.is_empty() {
+        return Err(SwarmError::new(
+            ErrorKind::BadRequest,
+            ErrorCode::UnknownField,
+            "request body contains an unknown field",
+        )
+        .with_details(json!({"field": "body"})));
+    }
     let Some(kind) = body.environment.kind.as_deref() else {
         return Err(SwarmError::new(
             ErrorKind::BadRequest,
@@ -124,15 +129,40 @@ pub fn resolve_create_environment(body: CreateEnvironmentBody) -> Result<(), Swa
     if kind != "openai_hosted" {
         return Err(SwarmError::unsupported_environment(kind));
     }
-    for (field, value) in &body.environment.fields {
+    let mut fields = body.environment.fields;
+    let template_id = match fields.remove("environment_template_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => {
+            crate::service::templates::check_id(&id, "environment.environment_template_id")?;
+            Some(id)
+        }
+        Some(_) => {
+            return Err(SwarmError::invalid_input(
+                "environment_template_id must be a string or null",
+            )
+            .with_details(json!({"field": "environment.environment_template_id"})))
+        }
+    };
+    for (field, value) in &fields {
+        if field == "environment_id" && template_id.is_some() {
+            if !value.is_null() {
+                return Err(SwarmError::unsupported_environment_field("environment_id"));
+            }
+            continue;
+        }
         if !ENVIRONMENT_CREATE_FIELDS.contains(&field.as_str()) {
-            return Err(unknown_environment_field(field, value));
+            return Err(SwarmError::new(
+                ErrorKind::BadRequest,
+                ErrorCode::UnknownField,
+                "unknown environment field",
+            )
+            .with_details(json!({"field": "environment"})));
         }
         if !is_empty_environment_value(value) {
             return Err(SwarmError::unsupported_environment_field(field));
         }
     }
-    Ok(())
+    Ok(template_id)
 }
 
 fn unknown_environment_field(field: &str, received: &Value) -> SwarmError {
@@ -227,68 +257,6 @@ pub struct EnvironmentFileCreateBody {
     pub data: Option<Value>,
     #[serde(default)]
     pub file_id: Option<Value>,
-}
-
-/// 逻辑工作区路径的最大字节数与分量数（与桥的同一约束）。
-const MAX_OFFICIAL_PATH_BYTES: usize = 4096;
-const MAX_OFFICIAL_PATH_COMPONENTS: usize = 128;
-
-/// 官方 `environments.files` 路径规则的唯一网关实现（计划 §1.1）。
-///
-/// 规则：绝对 `/workspace` 之下、`/` 分隔、无 `\`/NUL、无空段/`.`/`..`；
-/// `/workspace` 之后的第一段不得是 `.codex`、`.managed-agents` 或以
-/// `.managed-agents-` 开头；整串不得等于 `/workspace/outputs`（只有 list 的
-/// 目录过滤允许恰好 `/workspace`）。桥侧逐字实现同一张表。
-///
-/// 保留目录（`.codex`、`.managed-agents*`、`/workspace/outputs`）按 **ASCII
-/// 大小写不敏感** 比较（`A-Z` 折叠），比官方 SDK 的精确匹配更严格：在
-/// 大小写不敏感的 APFS 上 `.Codex` 与 `.codex` 是同一物理目录，网关和桥必须
-/// 同时拒绝两种拼写。这是物理安全规则，不是官方契约的放宽或收紧。
-pub fn official_workspace_path(path: &str, allow_root: bool) -> Result<(), &'static str> {
-    if path.len() > MAX_OFFICIAL_PATH_BYTES {
-        return Err("path exceeds the 4096 byte limit");
-    }
-    if path.contains('\\') {
-        return Err("path must use `/` separators");
-    }
-    if path.contains('\0') {
-        return Err("path must not contain NUL");
-    }
-    if path == OFFICIAL_WORKSPACE_ROOT {
-        return if allow_root {
-            Ok(())
-        } else {
-            Err("path must name a file under /workspace/")
-        };
-    }
-    let Some(rest) = path.strip_prefix("/workspace/") else {
-        return Err("path must be an absolute path under /workspace");
-    };
-    let mut segments = rest.split('/');
-    let first = segments.next().unwrap_or_default();
-    let mut components = 0;
-    for segment in std::iter::once(first).chain(segments) {
-        if segment.is_empty() {
-            return Err("path must not contain empty segments");
-        }
-        if matches!(segment, "." | "..") {
-            return Err("path must not contain `.` or `..` segments");
-        }
-        components += 1;
-        if components > MAX_OFFICIAL_PATH_COMPONENTS {
-            return Err("path has too many components");
-        }
-    }
-    let first_folded = first.to_ascii_lowercase();
-    if matches!(first_folded.as_str(), ".codex" | ".managed-agents")
-        || first_folded.starts_with(".managed-agents-")
-    {
-        return Err("path must not target a reserved directory");
-    }
-    if path.eq_ignore_ascii_case("/workspace/outputs") {
-        return Err("path must not be the reserved outputs directory");
-    }
-    Ok(())
 }
 
 fn invalid_file_path(field: &str, received: &str, reason: &str) -> SwarmError {

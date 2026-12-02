@@ -109,6 +109,25 @@ pub fn from_json_rejection(rejection: JsonRejection) -> SwarmError {
     SwarmError::new(ErrorKind::BadRequest, ErrorCode::InvalidRequest, message)
 }
 
+/// 独立环境 create 不回显解析器可能携带的 JSON 字段名或内容。
+pub(crate) fn from_environment_create_rejection(rejection: JsonRejection) -> SwarmError {
+    match rejection {
+        JsonRejection::MissingJsonContentType(_) => SwarmError::new(
+            ErrorKind::UnsupportedMediaType,
+            ErrorCode::InvalidContentType,
+            "content-type must be application/json",
+        ),
+        JsonRejection::BytesRejection(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            from_bytes_rejection(error)
+        }
+        _ => SwarmError::new(
+            ErrorKind::BadRequest,
+            ErrorCode::InvalidRequest,
+            "invalid environment create body",
+        ),
+    }
+}
+
 /// Buffer rejection for handlers that read the raw body to decide whether one
 /// was sent at all (`sessions.update`).
 #[must_use]

@@ -1,15 +1,13 @@
 //! Strict request parsing for the environment-template registry
 //! (`/v1/agents/environments/templates`).
 //!
-//! This deployment stores only the safe metadata the official response
-//! returns. Confidential (`env`, `setup_commands`) and archive-carrying
-//! (`files`, `plugins`, inline `skills`) inputs are rejected with `422` before
-//! a row exists — never stored and never silently dropped (`plan §1.3`, §1.6).
-//! Type and bound errors are `400`.
+//! 模板文件与可落库的定义分开解析。秘密和插件/技能归档仍在入口拒绝。
 
 use serde_json::{Map, Value};
 
 use super::agent_request::resource_window;
+use super::template_files_request::template_files;
+use crate::domain::template_bundle::TemplateBundle;
 use crate::domain::{
     ErrorKind, NetworkAccess, ResourceWindow, SwarmError, TemplateDefinition, TemplateDesktop,
     TemplateNetwork, TemplatePackages, TemplatePatch, TemplateSkill, UpdateField,
@@ -167,8 +165,8 @@ fn template_network(value: &Value, param: &str) -> Result<TemplateNetwork, Swarm
         None | Some(Value::Null) => Vec::new(),
         Some(other) => domain_list(&other, &format!("{param}.blocked_domains"))?,
     };
-    if let Some((key, _)) = fields.iter().next() {
-        return Err(unknown_field(&format!("{param}.{key}")));
+    if !fields.is_empty() {
+        return Err(unknown_field(param));
     }
     if !blocked_domains.is_empty() {
         if access != NetworkAccess::Restricted {
@@ -218,8 +216,8 @@ fn template_packages(value: &Value, param: &str) -> Result<TemplatePackages, Swa
     let npm = package_list("npm")?;
     let python = package_list("python")?;
     let system = package_list("system")?;
-    if let Some((key, _)) = fields.iter().next() {
-        return Err(unknown_field(&format!("{param}.{key}")));
+    if !fields.is_empty() {
+        return Err(unknown_field(param));
     }
     Ok(TemplatePackages {
         npm,
@@ -234,8 +232,8 @@ fn template_desktop(value: &Value, param: &str) -> Result<TemplateDesktop, Swarm
         Some(Value::Bool(enabled)) => enabled,
         _ => return Err(io_error(&format!("{param}.enabled"))),
     };
-    if let Some((key, _)) = fields.iter().next() {
-        return Err(unknown_field(&format!("{param}.{key}")));
+    if !fields.is_empty() {
+        return Err(unknown_field(param));
     }
     Ok(TemplateDesktop { enabled })
 }
@@ -284,8 +282,8 @@ fn template_skills(value: &Value, param: &str) -> Result<Vec<TemplateSkill>, Swa
                     None => None,
                     Some(other) => skill_version(&other, &format!("{base}.version"))?,
                 };
-                if let Some((key, _)) = fields.iter().next() {
-                    return Err(unknown_field(&format!("{base}.{key}")));
+                if !fields.is_empty() {
+                    return Err(unknown_field(&base));
                 }
                 skills.push(TemplateSkill::SkillReference { skill_id, version });
             }
@@ -301,7 +299,7 @@ fn template_skills(value: &Value, param: &str) -> Result<Vec<TemplateSkill>, Swa
     Ok(skills)
 }
 
-/// `env`, `setup_commands`, `files` and `plugins` are never storable.
+/// `env`, `setup_commands` 和 `plugins` 不可存储。
 ///
 /// `null` and the empty container are the official "nothing to apply"
 /// spellings. Anything non-empty is a stated `422`: storing it would claim a
@@ -312,10 +310,7 @@ fn reject_unsupported(value: &Value, param: &str, reason: &'static str) -> Resul
         Value::Array(items) if items.is_empty() => Ok(()),
         Value::Object(map) if map.is_empty() => Ok(()),
         Value::Array(_) => Err(unsupported_contents(&format!("{param}[0]"), reason)),
-        Value::Object(map) => {
-            let key = map.keys().next().map(String::as_str).unwrap_or("key");
-            Err(unsupported_contents(&format!("{param}.{key}"), reason))
-        }
+        Value::Object(_) => Err(unsupported_contents(param, reason)),
         _ => Err(io_error(param)),
     }
 }
@@ -323,9 +318,10 @@ fn reject_unsupported(value: &Value, param: &str, reason: &'static str) -> Resul
 /// `POST /v1/agents/environments/templates` body (optional; empty = defaults).
 pub(crate) fn template_create(
     body: Option<Map<String, Value>>,
-) -> Result<TemplateDefinition, SwarmError> {
+) -> Result<(TemplateDefinition, Option<TemplateBundle>), SwarmError> {
     let fields = body.unwrap_or_default();
     let mut definition = TemplateDefinition::default();
+    let mut files = None;
     for (key, value) in fields {
         match key.as_str() {
             "name" => definition.name = name(&value, "name")?,
@@ -363,20 +359,21 @@ pub(crate) fn template_create(
             "setup_commands" => {
                 reject_unsupported(&value, "setup_commands", "setup_commands_unavailable")?;
             }
-            "files" => reject_unsupported(&value, "files", "files_unavailable")?,
+            "files" => files = Some(template_files(&value)?),
             "plugins" => reject_unsupported(&value, "plugins", "plugins_unavailable")?,
-            other => return Err(unknown_field(other)),
+            _ => return Err(unknown_field("body")),
         }
     }
-    Ok(definition)
+    Ok((definition, files))
 }
 
 /// `POST /v1/agents/environments/templates/{id}` body: replace provided fields.
 pub(crate) fn template_update(
     body: Option<Map<String, Value>>,
-) -> Result<TemplatePatch, SwarmError> {
+) -> Result<(TemplatePatch, Option<TemplateBundle>), SwarmError> {
     let fields = body.unwrap_or_default();
     let mut patch = TemplatePatch::default();
+    let mut files = None;
     for (key, value) in fields {
         match key.as_str() {
             "name" => {
@@ -422,12 +419,12 @@ pub(crate) fn template_update(
             "setup_commands" => {
                 reject_unsupported(&value, "setup_commands", "setup_commands_unavailable")?;
             }
-            "files" => reject_unsupported(&value, "files", "files_unavailable")?,
+            "files" => files = Some(template_files(&value)?),
             "plugins" => reject_unsupported(&value, "plugins", "plugins_unavailable")?,
-            other => return Err(unknown_field(other)),
+            _ => return Err(unknown_field("body")),
         }
     }
-    Ok(patch)
+    Ok((patch, files))
 }
 
 /// `GET /v1/agents/environments/templates` window (max 100).

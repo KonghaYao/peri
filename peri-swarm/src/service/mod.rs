@@ -7,6 +7,7 @@
 pub mod agents;
 pub(crate) mod automation_agent;
 pub mod automations;
+pub(crate) mod environment_application;
 pub(crate) mod environments;
 mod in_memory;
 pub(crate) mod official_items;
@@ -627,6 +628,15 @@ pub trait SwarmService: Send + Sync {
     /// invented without the bridge that hosts its workspace.
     async fn create_environment(&self) -> Result<OfficialEnvironment, SwarmError> {
         Err(SwarmError::sandbox_bridge_unavailable("create_environment"))
+    }
+
+    /// 仅独立环境创建开放模板选择；没有 seed 桥的实现不降级为普通 reserve。
+    async fn create_environment_from_template(
+        &self,
+        _template_id: &str,
+        _objects: Option<&dyn crate::objects::TemplateObjectStore>,
+    ) -> Result<OfficialEnvironment, SwarmError> {
+        Err(SwarmError::sandbox_bridge_unavailable("seed_environment"))
     }
 
     /// Official `environments.retrieve`: observe one known environment.
