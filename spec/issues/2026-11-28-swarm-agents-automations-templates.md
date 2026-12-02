@@ -1,7 +1,9 @@
 # Swarm Agents / Environment Templates / Automations 实施跟踪
 
 状态：本机实现（工作树未提交）；未部署、未验收。基线 `bc2d33cf7`，分支
-`feat/swarm-agents-automations-templates`。
+`feat/swarm-agents-automations-templates`；Saved Agent 会话切片 C1/C2 的基线为
+`7db67d569`/`2e5089df0`（分支 `feat/swarm-agent-sessions`，PR #661），C3 以未提交
+工作树实现，状态库 v4 已合入该分支。
 
 设计：`.peri/plans/swarm-agents-automations-templates.md`（本计划为唯一设计契约，含批准
 DDL 与 422 矩阵）。本文件只记录实施进度、真实命令结果与缺口，不替代设计或源码。
@@ -32,7 +34,8 @@ DDL 在同一把 advisory lock 事务内；不修改既有 6+3 表列/语义，c
 - 功能开关 `PERI_SWARM_AUTOMATIONS_ENABLED` 默认 `true`；关闭时 automation 路由
   `503 automations_disabled`（先于 body 解析）且不启动调度任务。
 - 不在范围：官方 artifacts/traces/files/models/responses/embeddings；`sessions.create`
-  的 `agent.agent_id`；模板应用；`Idempotency-Key` 重放。
+  的嵌套 `agent.agent_id` 别名（顶层 `agent_id` 已在 C2 支持）；模板应用；
+  `Idempotency-Key` 重放。
 
 ## 已批准 DDL
 
@@ -190,8 +193,16 @@ CREATE INDEX swarm_automation_invocations_queue
   跨过 `next_run_at` 的补发。
 - **`Idempotency-Key`**：所有新 create 接受该头但不重放；同一键重试会再建资源，不得声称
   幂等。
-- **`sessions.create` 的 `agent.agent_id`**：本轮未支持，仍按既有规则 `400
-  unknown_field`；保存的 agent 只能经 automation `new_session` 使用。
+- **Saved Agent 会话（C2/C3）**：顶层 `agent_id`、inline 覆盖、同 logical ID
+  attach/`409 identity_conflict`、`agent_id` 精确过滤与 POST update 已在本机实现；
+  automation `new_session` 的 saved target 也已改为同一 `SavedAgentSelection`：scheduler
+  不再装配 Agents 端口，首次投递由 create owner 读 live 并冻结快照，同一 invocation
+  重试 attach 已存快照（无第二会话行/初始 user item），下一 invocation 读编辑后的定义。
+  验证为本机单元/HTTP/memory service 契约（`scheduler::tests::saved` 8 项、
+  `http_automations_test::saved_agent` 3 项）。新增双库 host 级 C3 用例已注册并编译，
+  但本机没有两个隔离 PostgreSQL DSN，标记 **NOT_RUN**。未跑官方 SDK、真实 Rivet
+  engine 或生产 PostgreSQL 迁移。嵌套 `agent.agent_id`/`agent.id`/`agent.name` 仍按
+  用户决策 `400 unknown_field`（不是创建/更新字段）。
 - **模板不应用**：模板是声明式注册表；`environments.create` 与 automation target 的
   `environment_template_id` 仍 422；session create 的该字段仍是既有 `400 unknown_field`
   缺口。
@@ -217,5 +228,7 @@ CREATE INDEX swarm_automation_invocations_queue
 ## 不做
 
 - 不实现 artifacts/traces/files/models/responses/embeddings。
-- 不实现 `Idempotency-Key` 重放、模板应用、`sessions.create` 的 `agent.agent_id`。
+- 不实现 `Idempotency-Key` 重放、模板应用、`sessions.create` 的嵌套 `agent.agent_id`
+  别名（顶层 `agent_id` 已支持）。C3 的 automation 快照投递已实现，但双库端到端证据
+  仍待隔离 DSN。
 - 不新增调度存储或旁路 `SwarmService` 的投递路径。

@@ -240,3 +240,4 @@
 | F-SWARM-029 | L2 | 自动化调度；严格 5 字段 cron、IANA 时区与 pause/resume | [契约](../design/peri-swarm.md) |
 | F-SWARM-030 | L2 | Invocation 投递；会话目标映射，completed 仅表示受理 | [契约](../design/peri-swarm.md) |
 | F-SWARM-031 | L3 | 多副本调度；occurrence 唯一、lease/attempts 与崩溃重抢 | [契约](../design/peri-swarm.md) |
+| F-SWARM-032 | L2 | 保存 Agent 会话；创建固化快照、attach、ID 过滤与本会话 update，automation `new_session` 复用同一选择器 | [契约](../design/peri-swarm.md) |

@@ -15,14 +15,14 @@ use super::delivery::DeliveryTargets;
 use super::Scheduler;
 use crate::config::AutomationsConfig;
 use crate::domain::{
-    issue_id, AgentDefinition, AgentRow, AutomationAgentConfig, AutomationEnvironment,
-    AutomationExpectation, AutomationInputContent, AutomationInputMessage, AutomationPatch,
-    AutomationRow, AutomationSchedule, AutomationStatus, AutomationTarget, ErrorCode, ErrorKind,
-    InvocationRow, InvocationSource, InvocationStatus, LogicalId, MultiAgent, PauseReason,
-    SessionState, SkipReason, SwarmError, AUTOMATION_ID_PREFIX, AUTOMATION_INVOCATION_ID_PREFIX,
+    issue_id, AutomationAgentConfig, AutomationEnvironment, AutomationExpectation,
+    AutomationInputContent, AutomationInputMessage, AutomationPatch, AutomationRow,
+    AutomationSchedule, AutomationStatus, AutomationTarget, ErrorCode, ErrorKind, InvocationRow,
+    InvocationSource, InvocationStatus, LogicalId, MultiAgent, PauseReason, SessionState,
+    SkipReason, SwarmError, AUTOMATION_ID_PREFIX, AUTOMATION_INVOCATION_ID_PREFIX,
 };
 use crate::service::CreateSessionCommand;
-use crate::store::{AgentStore, AutomationStore, MemorySwarmStore, SwarmStore};
+use crate::store::{AutomationStore, MemorySwarmStore, SwarmStore};
 
 const NOW: i64 = 1_800_000_000;
 
@@ -738,6 +738,10 @@ async fn a_new_session_delivery_uses_a_deterministic_identity() {
     let commands = targets.commands.lock().unwrap();
     let command = &commands[0];
     assert!(command.defer_initial_turn);
+    assert!(
+        command.saved_agent.is_none(),
+        "an inline target keeps the historical root session"
+    );
     assert_eq!(command.initial_input.as_deref(), Some("hello"));
     assert_eq!(command.model.as_deref(), Some("gpt-5"));
     assert_eq!(command.instructions.as_deref(), Some("be terse"));
@@ -808,60 +812,6 @@ async fn a_failed_delivery_does_not_pause_a_target_that_was_replaced() {
 }
 
 #[tokio::test]
-async fn a_saved_agent_that_no_longer_applies_fails_with_a_stable_code() {
-    let workspace = workspace();
-    let store = Arc::new(MemorySwarmStore::new());
-    let targets = Arc::new(StubTargets::default());
-    let mut definition = AgentDefinition::new("gpt-5");
-    definition.multi_agent = MultiAgent {
-        enabled: true,
-        max_concurrent_subagents: Some(2),
-    };
-    store
-        .create_agent(AgentRow {
-            id: "agent_saved".to_owned(),
-            created_at: NOW - 10,
-            updated_at: NOW - 10,
-            definition,
-        })
-        .await
-        .unwrap();
-    let target = AutomationTarget::NewSession {
-        agent: None,
-        agent_id: Some("agent_saved".to_owned()),
-        environment: AutomationEnvironment::None,
-        input: input("hello"),
-        metadata: BTreeMap::new(),
-        vault_ids: Vec::new(),
-        session_id: None,
-    };
-    store
-        .create_automation(automation("auto_saved", periodic(), NOW - 1, target))
-        .await
-        .unwrap();
-    let scheduler = scheduler(
-        Arc::clone(&targets),
-        Arc::clone(&store),
-        workspace.path(),
-        5,
-    );
-
-    scheduler.run_once(NOW).await.expect("tick");
-
-    let invocation = &invocations(&store, "auto_saved").await[0];
-    assert_eq!(invocation.status, InvocationStatus::Failed);
-    assert_eq!(
-        invocation.error.as_ref().unwrap().code,
-        "agent_config_unsupported"
-    );
-    assert_eq!(
-        stored(&store, "auto_saved").await.status,
-        AutomationStatus::Active
-    );
-    assert!(targets.commands.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn two_replicas_deliver_one_occurrence_once() {
     let workspace = workspace();
     let store = Arc::new(MemorySwarmStore::new());
@@ -898,3 +848,6 @@ fn the_id_prefixes_are_the_official_ones() {
     assert!(issue_id(AUTOMATION_ID_PREFIX).starts_with("auto_"));
     assert!(issue_id(AUTOMATION_INVOCATION_ID_PREFIX).starts_with("inv_"));
 }
+
+#[path = "delivery_saved_test.rs"]
+mod saved;

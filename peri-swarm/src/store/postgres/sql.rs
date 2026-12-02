@@ -23,8 +23,8 @@ use crate::domain::ItemOrder;
 pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO swarm_sessions (
     logical_id, root_session_id, actor_key, cwd, state, model, instructions,
     mcp_json, environment_json, metadata_json, prompt_cache_options_json,
-    created_at, last_activity_at, last_item_seq)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+    created_at, last_activity_at, last_item_seq, agent_id, agent_json)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 ON CONFLICT (logical_id) DO UPDATE SET
     actor_key = excluded.actor_key,
     state = excluded.state,
@@ -37,19 +37,25 @@ ON CONFLICT (logical_id) DO UPDATE SET
     last_activity_at = excluded.last_activity_at,
     last_item_seq = excluded.last_item_seq
 WHERE swarm_sessions.root_session_id = excluded.root_session_id
-  AND swarm_sessions.cwd = excluded.cwd";
+  AND swarm_sessions.cwd = excluded.cwd
+  AND swarm_sessions.agent_id = excluded.agent_id
+  AND swarm_sessions.agent_json = excluded.agent_json
+  AND swarm_sessions.model IS NOT DISTINCT FROM excluded.model
+  AND swarm_sessions.instructions IS NOT DISTINCT FROM excluded.instructions
+  AND swarm_sessions.mcp_json IS NOT DISTINCT FROM excluded.mcp_json";
 
 /// Unconditional insert of a brand-new hosted session identity.
 pub(super) const INSERT_SESSION_SQL: &str = "INSERT INTO swarm_sessions (
     logical_id, root_session_id, actor_key, cwd, state, model, instructions,
     mcp_json, environment_json, metadata_json, prompt_cache_options_json,
-    created_at, last_activity_at, last_item_seq)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)";
+    created_at, last_activity_at, last_item_seq, agent_id, agent_json)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)";
 
 pub(super) const SELECT_SESSION_SQL: &str =
     "SELECT logical_id, root_session_id, actor_key, cwd, state,
     model, instructions, mcp_json, environment_json, metadata_json,
-    prompt_cache_options_json, created_at, last_activity_at, last_item_seq
+    prompt_cache_options_json, created_at, last_activity_at, last_item_seq,
+    agent_id, agent_json
     FROM swarm_sessions WHERE logical_id = $1";
 
 pub(super) const UPDATE_SESSION_SQL: &str = "UPDATE swarm_sessions
@@ -72,13 +78,15 @@ pub(super) const PATCH_SESSION_SQL: &str = "UPDATE swarm_sessions SET
 /// `limit + 1`.
 const SESSION_LIST_ASC_PREFIX: &str = "SELECT logical_id, root_session_id, actor_key, cwd, state,
     model, instructions, mcp_json, environment_json, metadata_json,
-    prompt_cache_options_json, created_at, last_activity_at, last_item_seq
+    prompt_cache_options_json, created_at, last_activity_at, last_item_seq,
+    agent_id, agent_json
     FROM swarm_sessions s
     WHERE ($1 = '' OR s.logical_id > $1)";
 
 const SESSION_LIST_DESC_PREFIX: &str = "SELECT logical_id, root_session_id, actor_key, cwd, state,
     model, instructions, mcp_json, environment_json, metadata_json,
-    prompt_cache_options_json, created_at, last_activity_at, last_item_seq
+    prompt_cache_options_json, created_at, last_activity_at, last_item_seq,
+    agent_id, agent_json
     FROM swarm_sessions s
     WHERE ($1 = '' OR s.logical_id < $1)";
 
@@ -353,20 +361,27 @@ pub(super) fn binding_list_sql(order: ItemOrder) -> String {
     format!("{prefix}{suffix}")
 }
 
-/// `sessions.list` with one metadata predicate per `(key, value)` pair.
+/// `sessions.list` with an optional snapshot-identity filter and one metadata
+/// predicate per `(key, value)` pair.
 ///
-/// `jsonb_each_text` compares the stored key and value as text, so no caller
-/// string becomes SQL or a JSON path. A `NULL` `metadata_json` yields no rows.
-pub(super) fn session_list_sql(order: ItemOrder, filters: usize) -> String {
+/// `$1` is the cursor, `$2` the limit, `$3` the exact `agent_id` when the
+/// filter is present, and each metadata pair then binds two parameters. The
+/// filter is part of the same statement as the keyset/metadata/limit clauses,
+/// so a page can never be filtered after pagination. No caller string becomes
+/// SQL; `jsonb_each_text` keeps metadata comparisons textual.
+pub(super) fn session_list_sql(order: ItemOrder, has_agent: bool, filters: usize) -> String {
     let (prefix, suffix) = match order {
         ItemOrder::Asc => (SESSION_LIST_ASC_PREFIX, SESSION_LIST_ASC_SUFFIX),
         ItemOrder::Desc => (SESSION_LIST_DESC_PREFIX, SESSION_LIST_DESC_SUFFIX),
     };
     let mut sql = String::from(prefix);
+    let mut next = 3;
+    if has_agent {
+        sql.push_str(" AND s.agent_id = $3");
+        next = 4;
+    }
     for index in 0..filters {
-        // `$1`/`$2` are the cursor and limit; each metadata pair binds two
-        // parameters.
-        let key_param = 3 + index * 2;
+        let key_param = next + index * 2;
         let value_param = key_param + 1;
         sql.push_str(&format!(
             " AND EXISTS (SELECT 1 FROM jsonb_each_text(s.metadata_json::jsonb) m(key, value) \

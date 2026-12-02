@@ -284,6 +284,7 @@ impl SwarmService for RivetSwarmService {
             prompt_cache_options: command.prompt_cache_options,
             initial_input: command.initial_input,
             initial_input_id: command.initial_input_id,
+            saved_agent: command.saved_agent,
             environment: command.environment,
             environment_id: command.environment_id,
             vault_ids: command.vault_ids,

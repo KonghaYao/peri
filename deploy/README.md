@@ -453,6 +453,7 @@ docker compose config -q            # 只校验结构与变量展开（-q 不打
 docker compose ps -a                # -a 才列出已退出的一次性容器；默认只显示运行中
 curl -fsS "$BASE/healthz"
 docker compose exec postgres psql -U peri -d peri_swarm_state -c '\dt'
+docker compose exec postgres psql -U peri -d peri_swarm_state -c '\di'
 docker compose exec --index=1 peri-swarm curl -fsS http://rivet-engine:6420/health
 docker compose exec --index=1 peri-swarm sh -c \
   'curl -fsS -H "Authorization: Bearer $PERI_SWARM_RIVET_TOKEN" \
@@ -480,8 +481,11 @@ docker compose exec --index=1 peri-swarm sh -c \
 
 容器内命令里的 `127.0.0.1:8080` 是容器自己的监听，不能改。
 
-`\dt` 应看到 6 张 `swarm_*` 表（含 `swarm_meta`）；节点列表应看到 **2 个**
-`connected: true` 的 node。两个副本应读到同一个 machine-id：
+`\dt` 应看到 13 张 `swarm_*` 表（含 `swarm_meta`）。`\di` 会同时列出 9 个显式
+`CREATE INDEX` 的 `swarm_*` 索引和各表主键/`UNIQUE` 约束自动生成的索引（如
+`swarm_sessions_pkey`、`swarm_sessions_root_session_id_key`）；9 个只数显式索引，
+不把约束自动索引算进去。节点列表应看到 **2 个** `connected: true` 的 node。两个副本
+应读到同一个 machine-id：
 
 ```bash
 docker compose exec --index=1 peri-swarm cat /var/lib/peri-swarm/machine-id

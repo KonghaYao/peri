@@ -145,14 +145,11 @@ async fn create_session_inner(
         return Err(crate::vaults::session::requires_hosted());
     }
     let logical_id = request::resolve_logical_id(&body, headers)?;
-    let cwd = resolve_cwd(
-        body.cwd.as_deref(),
-        state.config().workspace_root(),
-        &logical_id,
-        true,
-    )?;
-    let (model, instructions) = request::resolve_agent(&body)?;
-    let mcp_tools = request::resolve_tools(&body)?;
+    // Every purely local shape check runs before `resolve_cwd`, which creates
+    // `<workspaceRoot>/<logicalId>` for the default cwd. A rejected request must
+    // not leave that directory behind. Registry lookups (saved agent) still
+    // happen later in the service, after the directory exists.
+    let agent = request::resolve_create_agent(&body)?;
     let metadata = match &body.metadata {
         UpdateField::Keep => UpdateField::Keep,
         UpdateField::Clear => UpdateField::Clear,
@@ -170,13 +167,20 @@ async fn create_session_inner(
     };
     let initial_input = request::resolve_create_input(&body)?;
     let environment = request::resolve_environment(&body)?;
+    let cwd = resolve_cwd(
+        body.cwd.as_deref(),
+        state.config().workspace_root(),
+        &logical_id,
+        true,
+    )?;
     let stream = body.stream;
     let mut command = CreateSessionCommand {
         logical_id: logical_id.clone(),
         cwd,
-        model,
-        instructions,
-        mcp_tools,
+        model: agent.model,
+        instructions: agent.instructions,
+        mcp_tools: agent.mcp_tools,
+        saved_agent: agent.selection,
         metadata,
         prompt_cache_options,
         initial_input,

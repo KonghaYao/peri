@@ -73,6 +73,7 @@ async fn first_open_creates_the_owned_schema() {
             "swarm_automations_by_target_session",
             "swarm_automations_due",
             "swarm_items_by_id",
+            "swarm_sessions_by_agent_id",
             "swarm_turns_by_created",
             "swarm_vault_credentials_by_vault"
         ]
@@ -188,17 +189,17 @@ async fn a_newer_schema_version_fails_closed() {
     };
     let store = fixture.store().await;
     store.close().await.expect("close");
-    fixture.execute("UPDATE swarm_meta SET version = 4").await;
+    fixture.execute("UPDATE swarm_meta SET version = 5").await;
 
     let error = SwarmStateStore::open(&fixture.config())
         .await
-        .expect_err("version 4 must not be accepted");
+        .expect_err("version 5 must not be accepted");
     assert!(
         matches!(
             error,
             SwarmStateError::SchemaVersion {
-                found: 4,
-                expected: 3
+                found: 5,
+                expected: 4
             }
         ),
         "{error:?}"
@@ -210,7 +211,7 @@ async fn a_newer_schema_version_fails_closed() {
     assert_eq!(
         fixture.meta().await,
         vec![(
-            4,
+            5,
             "postgres".to_owned(),
             "peri.swarm.postgres/v1".to_owned()
         )],
@@ -340,6 +341,12 @@ async fn session_rows_round_trip_and_guard_their_identity() {
     assert!(patched.metadata.is_empty());
     assert_eq!(patched.state, SessionState::Running);
     assert_eq!(patched.last_item_seq, 3);
+    assert_eq!(patched.agent_id, "root");
+    assert_eq!(
+        patched.agent,
+        crate::domain::SessionAgentAttributes::default()
+    );
+    assert_eq!(patched.instructions.as_deref(), Some("be concise"));
 
     // A patch of an absent row is NotFound rather than a silent no-op.
     let missing = store
@@ -361,10 +368,76 @@ async fn session_rows_round_trip_and_guard_their_identity() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn session_agent_snapshot_is_frozen_and_patch_changes_only_effective_fields() {
+    let fixture = TestSchema::create_required().await;
+    let store = fixture.store().await;
+    let mut row = session("saved", "/workspace/saved");
+    row.agent_id = "agent_saved".to_owned();
+    row.agent.name = Some("Saved".to_owned());
+    row.agent.reasoning.effort = Some(crate::domain::ReasoningEffort::High);
+    row.agent.service_tier = crate::domain::ServiceTier::Flex;
+    store
+        .swarm_upsert_session(row.clone())
+        .await
+        .expect("insert snapshot");
+    assert_eq!(
+        store.swarm_get_session("saved").await.expect("read"),
+        Some(row.clone()),
+        "identity and attributes round-trip"
+    );
+
+    let mut changed = row.clone();
+    changed.agent.name = Some("Renamed".to_owned());
+    let conflict = store
+        .swarm_upsert_session(changed)
+        .await
+        .expect_err("upsert cannot replace a frozen snapshot");
+    assert!(matches!(conflict, StoreError::Conflict(_)), "{conflict:?}");
+    assert_eq!(
+        store.swarm_get_session("saved").await.expect("read"),
+        Some(row.clone())
+    );
+
+    let replacement = vec![crate::domain::McpToolSpec::new(
+        "other",
+        "https://mcp.example.test/v2",
+    )];
+    store
+        .swarm_patch_session(SwarmSessionPatch {
+            logical_id: "saved".to_owned(),
+            model: Some("model-next".to_owned()),
+            mcp_tools: Some(replacement.clone()),
+            metadata: None,
+            prompt_cache_options: None,
+            last_activity_at: None,
+        })
+        .await
+        .expect("patch model and tools");
+    let patched = store
+        .swarm_get_session("saved")
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(patched.model.as_deref(), Some("model-next"));
+    assert_eq!(patched.mcp_tools, replacement);
+    assert_eq!(patched.agent_id, row.agent_id);
+    assert_eq!(patched.agent, row.agent);
+    assert_eq!(patched.instructions, row.instructions);
+    let resource = patched.agent_resource();
+    assert_eq!(resource.id, "agent_saved");
+    assert_eq!(resource.name.as_deref(), Some("Saved"));
+    assert_eq!(resource.model, "model-next");
+    assert_eq!(resource.tools.len(), 1);
+    assert_eq!(resource.tools[0].server_label, "other");
+
+    store.close().await.expect("close");
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn session_lists_page_by_id_and_filter_metadata() {
-    let Some(fixture) = TestSchema::create().await else {
-        return;
-    };
+    let fixture = TestSchema::create_required().await;
     let store = fixture.store().await;
     for index in 1..=3 {
         let mut row = session(&format!("logical-{index}"), "/workspace/a");
@@ -372,6 +445,12 @@ async fn session_lists_page_by_id_and_filter_metadata() {
             "tenant".to_owned(),
             if index == 2 { "other" } else { "acme" }.to_owned(),
         )]);
+        row.agent_id = if index == 1 {
+            "root".to_owned()
+        } else {
+            "agent_saved".to_owned()
+        };
+        row.agent.name = (index != 1).then(|| format!("Saved {index}"));
         store.swarm_upsert_session(row).await.expect("seed");
     }
 
@@ -428,17 +507,195 @@ async fn session_lists_page_by_id_and_filter_metadata() {
         "only sessions whose metadata matches are listed"
     );
 
-    let other_agent = store
+    // The identity filter is an exact snapshot equality, ANDed with metadata.
+    let saved = store
         .swarm_list_sessions(&SessionsWindow {
             order: ItemOrder::Asc,
             after: None,
             limit: 10,
-            agent_id: Some("sub".to_owned()),
+            agent_id: Some("agent_saved".to_owned()),
             metadata: BTreeMap::new(),
         })
         .await
-        .expect("agent filter");
-    assert!(other_agent.is_empty(), "only the root agent exists");
+        .expect("saved filter");
+    assert_eq!(
+        saved
+            .iter()
+            .map(|row| row.logical_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["logical-2", "logical-3"]
+    );
+    let saved_acme = store
+        .swarm_list_sessions(&SessionsWindow {
+            order: ItemOrder::Desc,
+            after: None,
+            limit: 10,
+            agent_id: Some("agent_saved".to_owned()),
+            metadata: BTreeMap::from([("tenant".to_owned(), "acme".to_owned())]),
+        })
+        .await
+        .expect("metadata AND identity");
+    assert_eq!(
+        saved_acme
+            .iter()
+            .map(|row| row.logical_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["logical-3"]
+    );
+    let root = store
+        .swarm_list_sessions(&SessionsWindow {
+            order: ItemOrder::Asc,
+            after: None,
+            limit: 10,
+            agent_id: Some("root".to_owned()),
+            metadata: BTreeMap::new(),
+        })
+        .await
+        .expect("root filter");
+    assert_eq!(
+        root.iter()
+            .map(|row| row.logical_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["logical-1"]
+    );
+
+    // Unknown, deleted and empty ids select nothing without a registry check.
+    for agent_id in ["agent_deleted", ""] {
+        let page = store
+            .swarm_list_sessions(&SessionsWindow {
+                order: ItemOrder::Asc,
+                after: None,
+                limit: 10,
+                agent_id: Some(agent_id.to_owned()),
+                metadata: BTreeMap::new(),
+            })
+            .await
+            .expect("unknown filter");
+        assert!(page.is_empty(), "{agent_id:?} must select no rows");
+    }
+
+    // The cursor is applied after the filter: no skipped or duplicated rows.
+    let mut seen = Vec::new();
+    let mut after = None;
+    for _ in 0..3 {
+        let page = store
+            .swarm_list_sessions(&SessionsWindow {
+                order: ItemOrder::Asc,
+                after: after.clone(),
+                limit: 1,
+                agent_id: Some("agent_saved".to_owned()),
+                metadata: BTreeMap::new(),
+            })
+            .await
+            .expect("filtered page");
+        if page.is_empty() {
+            break;
+        }
+        after = Some(page.last().expect("row").logical_id.clone());
+        seen.extend(page.into_iter().map(|row| row.logical_id));
+    }
+    assert_eq!(seen, vec!["logical-2", "logical-3"]);
+
+    store.close().await.expect("close");
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn saved_agent_filter_is_applied_before_the_page_limit() {
+    let fixture = TestSchema::create_required().await;
+    let store = fixture.store().await;
+    // The root rows sit at the head of the id order, so a "page first, filter
+    // after" implementation would return too few (or no) saved rows here.
+    for index in 0..6 {
+        let mut row = session(&format!("logical-{index:02}"), "/workspace/a");
+        if index % 2 == 1 {
+            row.agent_id = "agent_saved".to_owned();
+            row.agent.name = Some(format!("Saved {index}"));
+        }
+        store.swarm_upsert_session(row).await.expect("seed");
+    }
+    let window = |after: Option<String>, limit: u32| SessionsWindow {
+        order: ItemOrder::Asc,
+        after,
+        limit,
+        agent_id: Some("agent_saved".to_owned()),
+        metadata: BTreeMap::new(),
+    };
+
+    let first = store
+        .swarm_list_sessions(&window(None, 2))
+        .await
+        .expect("first filtered page");
+    assert_eq!(
+        first
+            .iter()
+            .map(|row| row.logical_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["logical-01", "logical-03", "logical-05"],
+        "the filter selects first and the store then returns limit + 1 rows"
+    );
+
+    // The caller keeps `limit` rows and pages from the last accepted id.
+    let page = &first[..2];
+    let next = store
+        .swarm_list_sessions(&window(Some(page[1].logical_id.clone()), 2))
+        .await
+        .expect("second filtered page");
+    assert_eq!(
+        next.iter()
+            .map(|row| row.logical_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["logical-05"]
+    );
+
+    store.close().await.expect("close");
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn saved_agent_filter_plan_uses_the_agent_index() {
+    let fixture = TestSchema::create_required().await;
+    let store = fixture.store().await;
+    for index in 0..300 {
+        let mut row = session(&format!("logical-{index:04}"), "/workspace/a");
+        row.agent_id = if index % 2 == 0 {
+            "agent_saved".to_owned()
+        } else {
+            "agent_other".to_owned()
+        };
+        row.agent.name = Some(format!("Saved {index}"));
+        store.swarm_upsert_session(row).await.expect("seed");
+    }
+
+    let sql = super::sql::session_list_sql(ItemOrder::Asc, true, 0);
+    let pool = fixture.pool().await;
+    // `SET` is session-scoped: the plan observation must use the same checked-out
+    // connection, not an arbitrary pool member.
+    let mut connection = pool.acquire().await.expect("connection");
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *connection)
+        .await
+        .expect("disable seq scan for the observation");
+    let plan: Vec<serde_json::Value> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {sql}")))
+            .bind("")
+            .bind(11_i64)
+            .bind("agent_saved")
+            .fetch_all(&mut *connection)
+            .await
+            .expect("explain");
+    let plan = serde_json::to_string(&plan).expect("plan text");
+    assert!(
+        plan.contains("swarm_sessions_by_agent_id"),
+        "the bound equality and logical_id keyset must be indexable: {plan}"
+    );
+    sqlx::query("RESET enable_seqscan")
+        .execute(&mut *connection)
+        .await
+        .expect("restore planner");
+    drop(connection);
 
     store.close().await.expect("close");
     fixture.close().await;

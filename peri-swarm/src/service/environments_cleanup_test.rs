@@ -141,6 +141,7 @@ fn hosted_create_command(logical_id: &LogicalId, cwd: std::path::PathBuf) -> Cre
         prompt_cache_options: UpdateField::Keep,
         initial_input: None,
         initial_input_id: None,
+        saved_agent: None,
         environment: EnvironmentKind::OpenAiHosted,
         environment_id: None,
         vault_ids: crate::vaults::session::VaultIds::Keep,
@@ -170,6 +171,8 @@ fn hosted_row(logical_id: &str, environment_id: &str) -> SwarmSessionRow {
         model: None,
         instructions: None,
         mcp_tools: Vec::new(),
+        agent_id: "root".to_owned(),
+        agent: crate::domain::SessionAgentAttributes::default(),
         environment: EnvironmentRef {
             kind: EnvironmentKind::OpenAiHosted,
             id: Some(environment_id.to_owned()),

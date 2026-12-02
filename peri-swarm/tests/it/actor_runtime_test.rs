@@ -439,6 +439,7 @@ fn create_command(
         prompt_cache_options: Default::default(),
         initial_input: initial_input.map(str::to_owned),
         initial_input_id: None,
+        saved_agent: None,
         environment: EnvironmentKind::None,
         environment_id: None,
         vault_ids: peri_swarm::vaults::session::VaultIds::Keep,
@@ -459,6 +460,8 @@ fn creating_row(logical: &LogicalId, cwd: &std::path::Path, root: &str) -> Swarm
         model: None,
         instructions: None,
         mcp_tools: Vec::new(),
+        agent_id: "root".to_owned(),
+        agent: peri_swarm::domain::SessionAgentAttributes::default(),
         metadata: Default::default(),
         prompt_cache_options: None,
         environment: EnvironmentRef {

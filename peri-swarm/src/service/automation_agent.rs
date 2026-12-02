@@ -1,10 +1,12 @@
 //! Automation target → saved-Agent resolution (`plan §3.4`).
 //!
 //! The create/update path uses this module to reject an inapplicable saved
-//! agent with `422` before a row exists; delivery re-reads the same definition
+//! agent with `422` before a row exists. Delivery does not resolve a saved
+//! target here: it forwards the typed [`crate::domain::SavedAgentSelection`] and
+//! the session create owner reads the registry once and freezes the snapshot,
 //! so an edit made after the automation was created surfaces as
 //! `agent_config_unsupported` on that invocation instead of a changed session.
-//! One definition of "applicable" serves both adapters.
+//! One definition of "applicable" serves every path.
 
 use std::collections::BTreeMap;
 
@@ -14,7 +16,8 @@ use crate::domain::{
 };
 use crate::store::AgentStore;
 
-/// Resolve the target's agent definition.
+/// Resolve the target's agent definition for the automation create/update
+/// preflight.
 ///
 /// `Ok(None)` is an `existing_session` target (it has no agent configuration).
 /// A missing saved agent is the official `404 unknown_agent`.
@@ -57,8 +60,9 @@ pub(crate) fn ensure_applicable(definition: &AgentDefinition) -> Result<(), Swar
 }
 
 /// Inline automation agent config → a full definition with the documented
-/// defaults. `name`/`metadata` are session-owned and therefore absent.
-fn definition_from_inline(config: &AutomationAgentConfig) -> AgentDefinition {
+/// defaults. `name`/`metadata` are session-owned and therefore absent. Delivery
+/// uses it for an inline target, which stays a `root` session.
+pub(crate) fn definition_from_inline(config: &AutomationAgentConfig) -> AgentDefinition {
     AgentDefinition {
         model: config.model.clone(),
         instructions: config.instructions.clone(),

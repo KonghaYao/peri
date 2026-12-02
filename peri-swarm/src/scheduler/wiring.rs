@@ -5,6 +5,7 @@
 //! scheduler shares the state store and the actor boundary instead of opening
 //! a second path. The returned task resolves `Ok(())` only on cancellation.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::task::JoinHandle;
@@ -12,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::delivery::DeliveryTargets;
 use super::Scheduler;
-use crate::config::SwarmConfig;
+use crate::config::{AutomationsConfig, SwarmConfig};
+use crate::domain::SwarmError;
 use crate::service::SwarmService;
 use crate::store::SwarmStore;
 
@@ -31,4 +33,24 @@ pub fn spawn(
         config.automations,
     );
     tokio::spawn(async move { scheduler.run(shutdown).await })
+}
+
+/// Run exactly one scheduler tick at `now`.
+///
+/// [`spawn`] is the production loop; this entry lets deployment tests drive a
+/// tick deterministically instead of waiting for the configured interval. It
+/// builds the same [`Scheduler`] from the same arguments, so no second delivery
+/// path exists.
+#[doc(hidden)]
+pub async fn run_once(
+    service: Arc<dyn SwarmService>,
+    store: Arc<dyn SwarmStore>,
+    workspace_root: PathBuf,
+    config: AutomationsConfig,
+    now: i64,
+) -> Result<(), SwarmError> {
+    let targets: Arc<dyn DeliveryTargets> = Arc::new(service);
+    Scheduler::new(targets, store, workspace_root, config)
+        .run_once(now)
+        .await
 }

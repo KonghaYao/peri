@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
+use sqlx::types::Json;
 use sqlx::{Postgres, Row};
 
 use super::super::{
@@ -19,7 +20,8 @@ use super::super::{
 };
 use super::budget::unreadable;
 use crate::domain::{
-    InputState, ItemKind, McpToolSpec, PromptCacheOptions, SessionState, TurnStatus,
+    InputState, ItemKind, McpToolSpec, PromptCacheOptions, SessionAgentAttributes, SessionState,
+    TurnStatus,
 };
 
 pub(super) fn parse_session_state(raw: &str) -> Result<SessionState, StoreError> {
@@ -181,6 +183,8 @@ pub(super) fn decode_session(row: &PgRow) -> Result<SwarmSessionRow, StoreError>
         model: optional_text(row, "model")?,
         instructions: optional_text(row, "instructions")?,
         mcp_tools: decode_mcp_json(mcp_json.as_deref())?,
+        agent_id: text(row, "agent_id")?,
+        agent: decode_agent_attributes(row)?,
         environment: decode(&text(row, "environment_json")?, "environment")?,
         metadata: decode_metadata(optional_text(row, "metadata_json")?.as_deref())?,
         prompt_cache_options: decode_prompt_cache(
@@ -190,6 +194,14 @@ pub(super) fn decode_session(row: &PgRow) -> Result<SwarmSessionRow, StoreError>
         last_activity_at: text(row, "last_activity_at")?,
         last_item_seq: seq_field(int(row, "last_item_seq")?, "last item seq")?,
     })
+}
+
+/// Required v4 snapshot attributes; a missing key is a corrupt row, never a
+/// default.
+fn decode_agent_attributes(row: &PgRow) -> Result<SessionAgentAttributes, StoreError> {
+    row.try_get::<Json<SessionAgentAttributes>, _>("agent_json")
+        .map(|Json(attributes)| attributes)
+        .map_err(|error| unreadable(format!("agent_json: {error}")))
 }
 
 /// Column list: the `SELECT_ITEMS_*` / `SELECT_ITEM_*` statements.
@@ -289,7 +301,9 @@ pub(super) fn bind_session<'q>(
         .bind(prompt_cache)
         .bind(row.created_at.clone())
         .bind(row.last_activity_at.clone())
-        .bind(seq_param(row.last_item_seq, "last item seq")?))
+        .bind(seq_param(row.last_item_seq, "last item seq")?)
+        .bind(row.agent_id.clone())
+        .bind(Json(row.agent.clone())))
 }
 
 pub(super) fn bind_session_update<'q>(

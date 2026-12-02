@@ -179,7 +179,7 @@ pub(crate) fn resolve_agent_tools(
     Ok(tools)
 }
 
-fn resolve_multi_agent(value: &Value, param: &str) -> Result<MultiAgent, SwarmError> {
+pub(crate) fn resolve_multi_agent(value: &Value, param: &str) -> Result<MultiAgent, SwarmError> {
     let mut fields = object(value, param)?;
     let enabled = match fields.remove("enabled") {
         Some(Value::Bool(enabled)) => enabled,
@@ -210,7 +210,7 @@ fn resolve_multi_agent(value: &Value, param: &str) -> Result<MultiAgent, SwarmEr
     })
 }
 
-fn resolve_reasoning(value: &Value, param: &str) -> Result<AgentReasoning, SwarmError> {
+pub(crate) fn resolve_reasoning(value: &Value, param: &str) -> Result<AgentReasoning, SwarmError> {
     let mut fields = object(value, param)?;
     let mut reasoning = AgentReasoning::default();
     if let Some(effort) = fields.remove("effort") {
@@ -235,7 +235,7 @@ fn decode_reasoning_value<T: DeserializeOwned>(
     }
 }
 
-fn resolve_text(value: &Value, param: &str) -> Result<AgentText, SwarmError> {
+pub(crate) fn resolve_text(value: &Value, param: &str) -> Result<AgentText, SwarmError> {
     let mut fields = object(value, param)?;
     let mut text = AgentText::default();
     if let Some(format) = fields.remove("format") {
@@ -285,14 +285,14 @@ fn resolve_text_format(value: &Value, param: &str) -> Result<TextFormat, SwarmEr
     }
 }
 
-fn resolve_service_tier(value: &Value, param: &str) -> Result<ServiceTier, SwarmError> {
+pub(crate) fn resolve_service_tier(value: &Value, param: &str) -> Result<ServiceTier, SwarmError> {
     match value {
         Value::Null => Ok(ServiceTier::Auto),
         other => decode(other, param),
     }
 }
 
-fn resolve_compaction(value: &Value, param: &str) -> Result<Compaction, SwarmError> {
+pub(crate) fn resolve_compaction(value: &Value, param: &str) -> Result<Compaction, SwarmError> {
     if value.is_null() {
         return Ok(Compaction::default());
     }
@@ -308,7 +308,10 @@ fn resolve_compaction(value: &Value, param: &str) -> Result<Compaction, SwarmErr
     Ok(Compaction { asynchronous })
 }
 
-fn resolve_experimental_patch(value: &Value, param: &str) -> Result<ExperimentalPatch, SwarmError> {
+pub(crate) fn resolve_experimental_patch(
+    value: &Value,
+    param: &str,
+) -> Result<ExperimentalPatch, SwarmError> {
     let mut fields = object(value, param)?;
     let time_awareness = match fields.remove("time_awareness") {
         None => None,

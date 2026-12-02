@@ -11,29 +11,89 @@ impl SwarmService for AcpSwarmService {
         &self,
         command: CreateSessionCommand,
     ) -> Result<CreateSessionResult, SwarmError> {
-        let model = self.resolve_model(command.model.as_deref())?;
         let cwd = command.cwd.to_string_lossy().into_owned();
         let _create = self.create_lock.lock().await;
 
         let vaults = self.vaults();
-        let dedicated = vaults.create_intent(&command)?;
-        if dedicated {
-            self.check_vault_admission()?;
-        }
-        let existing = self
+        let legacy = crate::service::session_agent::SessionAgentFields {
+            model: command.model.clone(),
+            instructions: command.instructions.clone(),
+            mcp_tools: command.mcp_tools.clone(),
+        };
+        // Read the row before any registry lookup: an existing session is
+        // addressed by its frozen snapshot, never by the current definition.
+        let mut existing = self
             .store
             .swarm_get_session(command.logical_id.as_str())
             .await
             .map_err(|error| store_failure("get_session", error))?;
-        let (existing, retry_root) = if existing.is_none() {
-            vaults
-                .reconcile_create(command.logical_id.as_str(), dedicated)
-                .await?
-        } else {
-            (existing, None)
-        };
+        // The create resolution is only consumed when no row appears. A row
+        // reconciled from an interrupted commit is an attach.
+        let mut pending_create = None;
+        if existing.is_none() {
+            match crate::service::session_agent::resolve_create(
+                self.store.as_ref(),
+                command.saved_agent.as_ref(),
+                legacy.clone(),
+            )
+            .await
+            {
+                Ok(resolved) => {
+                    let model = self.resolve_model(resolved.model.as_deref())?;
+                    let effective = with_effective_agent(
+                        &command,
+                        resolved.model.clone(),
+                        resolved.instructions.clone(),
+                        resolved.mcp_tools.clone(),
+                    );
+                    // The dedicated-mount decision consumes the effective tools,
+                    // so it must see the saved definition rather than an empty
+                    // request list.
+                    let dedicated = vaults.create_intent(&effective)?;
+                    if dedicated {
+                        self.check_vault_admission()?;
+                    }
+                    let (reconciled, retry_root) = vaults
+                        .reconcile_create(command.logical_id.as_str(), dedicated)
+                        .await?;
+                    existing = reconciled;
+                    pending_create = Some((resolved, model, dedicated, retry_root));
+                }
+                Err(error) => {
+                    // A COMMIT whose result was lost may have persisted the row
+                    // while this attempt resolved. Re-read before reporting the
+                    // lookup failure; a row that is now visible is the attach
+                    // authority, not the candidate definition.
+                    existing = self
+                        .store
+                        .swarm_get_session(command.logical_id.as_str())
+                        .await
+                        .map_err(|read_error| store_failure("get_session", read_error))?;
+                    if existing.is_none() {
+                        return Err(error);
+                    }
+                }
+            }
+        }
         if let Some(row) = existing {
             self.require_vault_owner(&row).await?;
+            let effective = crate::service::session_agent::resolve_attach(
+                &row,
+                command.saved_agent.as_ref(),
+                legacy,
+            )?;
+            let model = self.resolve_model(effective.model.as_deref())?;
+            crate::service::session_agent::compare_attach(&row, &effective, model.clone())?;
+            let command = with_effective_agent(
+                &command,
+                effective.model.clone(),
+                effective.instructions.clone(),
+                effective.mcp_tools.clone(),
+            );
+            let dedicated = vaults.create_intent(&command)?;
+            if dedicated {
+                self.check_vault_admission()?;
+            }
             vaults.check_create_identity(&row, &command).await?;
             if row.cwd != cwd {
                 return Err(SwarmError::new(
@@ -42,24 +102,6 @@ impl SwarmService for AcpSwarmService {
                     "logicalId already exists with a different cwd",
                 )
                 .with_details(json!({ "field": "cwd" })));
-            }
-            if let Some(requested) = command.instructions.as_deref() {
-                if row.instructions.as_deref() != Some(requested) {
-                    return Err(SwarmError::new(
-                        ErrorKind::Conflict,
-                        ErrorCode::IdentityConflict,
-                        "logicalId already exists with different instructions",
-                    )
-                    .with_details(json!({ "field": "instructions" })));
-                }
-            }
-            if command.mcp_tools != row.mcp_tools {
-                return Err(SwarmError::new(
-                    ErrorKind::Conflict,
-                    ErrorCode::IdentityConflict,
-                    "logicalId already exists with a different MCP tool declaration",
-                )
-                .with_details(json!({ "field": "tools" })));
             }
             if command.metadata_conflicts_with(&row.metadata) {
                 return Err(SwarmError::new(
@@ -76,14 +118,6 @@ impl SwarmService for AcpSwarmService {
                     "logicalId already exists with different prompt cache options",
                 )
                 .with_details(json!({ "field": "prompt_cache_options" })));
-            }
-            if model != row.model {
-                return Err(SwarmError::new(
-                    ErrorKind::BadRequest,
-                    ErrorCode::ModelNotSupported,
-                    "requested model differs from the session model",
-                )
-                .with_details(json!({ "configured": row.model, "requested": model })));
             }
             check_environment_identity(&row.environment, &command)?;
             if matches!(
@@ -143,6 +177,14 @@ impl SwarmService for AcpSwarmService {
             });
         }
 
+        let (resolved, model, dedicated, retry_root) =
+            pending_create.expect("the create resolution is kept while no session row exists");
+        let command = with_effective_agent(
+            &command,
+            resolved.model.clone(),
+            resolved.instructions.clone(),
+            resolved.mcp_tools.clone(),
+        );
         // Resolve the identity before any reservation: a caller-supplied id the
         // host can never honor must not leave a workspace binding behind.
         let root_session_id = match (retry_root, command.root_session_id.as_deref()) {
@@ -185,8 +227,10 @@ impl SwarmService for AcpSwarmService {
             cwd: cwd.clone(),
             state: SessionState::Creating,
             model: model.clone(),
-            instructions: command.instructions.clone(),
-            mcp_tools: command.mcp_tools.clone(),
+            instructions: resolved.instructions,
+            mcp_tools: resolved.mcp_tools,
+            agent_id: resolved.agent_id,
+            agent: resolved.attributes,
             environment,
             metadata: command.metadata_for_new_row(),
             prompt_cache_options: command.prompt_cache_options_for_new_row(),
@@ -906,4 +950,19 @@ impl SwarmService for AcpSwarmService {
         )
         .await
     }
+}
+
+/// Clone a create command with the resolved saved-agent fields.
+fn with_effective_agent(
+    command: &CreateSessionCommand,
+    model: Option<String>,
+    instructions: Option<String>,
+    mcp_tools: Vec<crate::domain::McpToolSpec>,
+) -> CreateSessionCommand {
+    let mut effective = command.clone();
+    effective.model = model;
+    effective.instructions = instructions;
+    effective.mcp_tools = mcp_tools;
+    effective.saved_agent = None;
+    effective
 }

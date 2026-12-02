@@ -699,3 +699,9 @@ async fn the_contract_gate_precedes_parsing() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(error_code(&value), "unauthorized");
 }
+
+#[path = "http_agents_test/session_agent.rs"]
+mod session_agent;
+
+#[path = "http_agents_test/no_agents.rs"]
+mod no_agents;

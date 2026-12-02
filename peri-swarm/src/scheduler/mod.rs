@@ -22,7 +22,7 @@ mod tests;
 mod wiring;
 
 pub(crate) use cron::{initial_next_run_at, next_occurrence, resumed_next_run_at};
-pub use wiring::spawn;
+pub use wiring::{run_once, spawn};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -171,10 +171,6 @@ impl Scheduler {
         if claimed.is_empty() {
             return Ok(());
         }
-        let agents = self
-            .store
-            .swarm_agents()
-            .map_err(|error| unavailable("agents", error))?;
         for invocation in claimed {
             let automation = match store.get_automation(&invocation.automation_id).await {
                 Ok(Some(row)) => row,
@@ -202,7 +198,6 @@ impl Scheduler {
             };
             let result = deliver_invocation(
                 self.targets.as_ref(),
-                agents,
                 &self.workspace_root,
                 &automation,
                 &invocation,

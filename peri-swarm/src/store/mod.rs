@@ -32,8 +32,8 @@ use serde_json::Value;
 
 use crate::domain::{
     EnvironmentRef, InputState, ItemKind, ItemOrder, ItemSource, ItemView, McpToolSpec,
-    OfficialTurn, PromptCacheOptions, SessionState, SessionsWindow, SwarmError, TurnStatus,
-    TurnsWindow,
+    OfficialTurn, PromptCacheOptions, SessionAgentAttributes, SessionAgentResource, SessionState,
+    SessionsWindow, SwarmError, TurnStatus, TurnsWindow,
 };
 
 /// Upper bound of one `swarm_list_bindings` page.
@@ -94,6 +94,13 @@ pub struct SwarmSessionRow {
     /// `swarm_sessions.mcp_json` (S8a1). No declaration is an empty list; old
     /// rows with `NULL` read back the same way.
     pub mcp_tools: Vec<McpToolSpec>,
+    /// Saved-agent identity frozen at creation; `root` when the session has no
+    /// saved-agent reference. Existing rows are backfilled to `root`.
+    pub agent_id: String,
+    /// Resolved agent configuration attributes frozen at creation
+    /// (`swarm_sessions.agent_json`). `model`/`instructions`/`mcp_tools` stay in
+    /// their dedicated columns and are part of the same snapshot.
+    pub agent: SessionAgentAttributes,
     pub environment: EnvironmentRef,
     /// Caller metadata (`metadata_json`). `NULL`/absent reads as an empty map.
     pub metadata: std::collections::BTreeMap<String, String>,
@@ -102,6 +109,24 @@ pub struct SwarmSessionRow {
     pub created_at: String,
     pub last_activity_at: String,
     pub last_item_seq: u64,
+}
+
+impl SwarmSessionRow {
+    /// Official `AgentSession.agent` derived from this row alone.
+    ///
+    /// No registry lookup: a deleted or renamed saved Agent cannot change the
+    /// projection, and an old row backfilled to `root` projects the same shape
+    /// as a newly created root session.
+    #[must_use]
+    pub fn agent_resource(&self) -> SessionAgentResource {
+        SessionAgentResource::from_snapshot(
+            &self.agent_id,
+            &self.agent,
+            self.model.clone(),
+            &self.mcp_tools,
+            self.instructions.clone(),
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
