@@ -208,7 +208,7 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-APPS-002 | 源码存在 | [契约](../design/25-mcp-app-relay.md) | [源码](../../peri-acp/src/host/mcp_apps.rs)；[相关测试](../../peri-acp/src/host/mcp_apps_test.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-APPS-003 | 源码存在 | [契约](../design/25-mcp-app-relay.md) | [源码](../../peri-acp/src/host/mcp_apps.rs)；[相关测试](../../peri-acp/src/host/mcp_apps_idle_test.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-EXT-011 | 源码存在 | [契约](../design/04-middleware-system.md) | [源码](../../peri-middlewares/src/hooks)；[相关测试](../../peri-middlewares/src/assembly_once_scope_test.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
-| F-EXT-012 | 源码存在 | [契约](../design/07-system-prompt.md) | [源码](../../peri-middlewares/src/at_mention)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
+| F-EXT-012 | 源码存在 | [契约](../design/07-system-prompt.md) | 基于 `86c6e2e` 的修复通过 ACP 新会话验证。Chat Completions 与 Responses 两个本地严格校验端点分别接收整文件引用、同会话追问和带行范围的多文件引用，均返回 200，文件内容与调用 ID 逐项配对。[中间件回归](../../peri-middlewares/src/at_mention/mod_test/test_cases.rs) | 新文件引用已复验 |
 | F-EXT-013 | 源码存在 | [契约](../design/08-system-reminder.md) | [源码](../../peri-middlewares/src/goal)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-EXT-014 | 源码存在 | [契约](../design/20-tool-system.md) | [源码](../../peri-middlewares/src/middleware/todo.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-EXT-015 | 源码存在 | [契约](../design/06-model-adapters.md) | [源码](../../peri-middlewares/src/middleware/image)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
