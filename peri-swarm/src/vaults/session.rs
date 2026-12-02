@@ -35,10 +35,11 @@ impl VaultIds {
     }
 }
 
-/// `POST /events` 只接受 UUID；内部初始收据不会与客户端的输入键相撞。
-pub(crate) fn initial_submission(root_id: &str, text: &str) -> InputSubmission {
+/// 初始输入的收据键由调用方给出：vault 内部键带 `initial:` 前缀，不会与
+/// 客户端（`POST /events` 只接受 UUID）的输入键相撞。
+pub(crate) fn initial_submission(input_id: &str, text: &str) -> InputSubmission {
     InputSubmission {
-        input_id: format!("initial:{root_id}"),
+        input_id: input_id.to_owned(),
         kind: InputKind::User,
         mode: InputMode::Turn,
         text: Some(text.to_owned()),

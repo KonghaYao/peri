@@ -62,6 +62,10 @@ pub struct CreateSessionCommand {
     /// Same omission/clear/value distinction as [`Self::metadata`].
     pub prompt_cache_options: UpdateField<PromptCacheOptions>,
     pub initial_input: Option<String>,
+    /// Idempotency receipt key of [`Self::initial_input`]. A replay with the
+    /// same key records no second user item and opens no second turn; `None`
+    /// keeps the best-effort semantics of an interactive create.
+    pub initial_input_id: Option<String>,
     pub environment: EnvironmentKind,
     /// Caller-supplied hosted environment id (`environment.environment_id`).
     /// Only meaningful with [`EnvironmentKind::OpenAiHosted`]; an omitted id
@@ -1654,6 +1658,7 @@ mod tests {
             metadata,
             prompt_cache_options,
             initial_input: None,
+            initial_input_id: None,
             environment: EnvironmentKind::None,
             environment_id: None,
             vault_ids: crate::vaults::session::VaultIds::Keep,
@@ -1717,6 +1722,7 @@ mod tests {
             metadata: keep.metadata,
             prompt_cache_options: keep.prompt_cache_options,
             initial_input: None,
+            initial_input_id: None,
             environment: EnvironmentKind::None,
             environment_id: None,
             vault_ids: crate::vaults::session::VaultIds::Keep,
@@ -1744,6 +1750,7 @@ mod tests {
             metadata: cleared.metadata,
             prompt_cache_options: cleared.prompt_cache_options,
             initial_input: None,
+            initial_input_id: None,
             environment: EnvironmentKind::None,
             environment_id: None,
             vault_ids: crate::vaults::session::VaultIds::Keep,

@@ -140,6 +140,7 @@ fn hosted_create_command(logical_id: &LogicalId, cwd: std::path::PathBuf) -> Cre
         metadata: UpdateField::Keep,
         prompt_cache_options: UpdateField::Keep,
         initial_input: None,
+        initial_input_id: None,
         environment: EnvironmentKind::OpenAiHosted,
         environment_id: None,
         vault_ids: crate::vaults::session::VaultIds::Keep,

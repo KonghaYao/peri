@@ -438,6 +438,7 @@ fn create_command(
         metadata: Default::default(),
         prompt_cache_options: Default::default(),
         initial_input: initial_input.map(str::to_owned),
+        initial_input_id: None,
         environment: EnvironmentKind::None,
         environment_id: None,
         vault_ids: peri_swarm::vaults::session::VaultIds::Keep,

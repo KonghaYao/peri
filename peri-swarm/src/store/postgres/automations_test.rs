@@ -7,10 +7,11 @@ use std::collections::BTreeMap;
 
 use crate::domain::{
     AgentDefinition, AgentPatch, AgentRow, AutomationCreatedBy, AutomationEnvironment,
-    AutomationInputContent, AutomationInputMessage, AutomationPatch, AutomationRow,
-    AutomationSchedule, AutomationStatus, AutomationTarget, ClaimAutomation, InvocationDone,
-    InvocationRow, InvocationSource, InvocationStatus, ItemOrder, MultiAgent, PauseReason,
-    ResourceWindow, TemplateDefinition, TemplatePatch, TemplateRow, UpdateField,
+    AutomationExpectation, AutomationInputContent, AutomationInputMessage, AutomationPatch,
+    AutomationRow, AutomationSchedule, AutomationStatus, AutomationTarget, ClaimAutomation,
+    InvocationDone, InvocationPause, InvocationRow, InvocationSource, InvocationStatus, ItemOrder,
+    MultiAgent, PauseReason, ResourceWindow, TemplateDefinition, TemplatePatch, TemplateRow,
+    UpdateField,
 };
 use crate::store::{AgentStore, AutomationStore, StoreError, SwarmStateStore, TemplateStore};
 
@@ -97,6 +98,7 @@ fn done(worker: &str, status: InvocationStatus) -> InvocationDone {
         session_id: Some("sess_1".to_owned()),
         error: None,
         skip_reason: None,
+        pause: None,
         finished_at: 70,
     }
 }
@@ -439,5 +441,191 @@ async fn a_one_time_automation_completes_and_deletion_cascades() {
         .await
         .expect("cascade")
         .is_none());
+    close(fixture, store).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn finish_with_pause_is_atomic_and_respects_the_delivered_target() {
+    let Some(fixture) = TestSchema::create().await else {
+        return;
+    };
+    let store = fixture.store().await;
+
+    let automation = periodic("auto_pause", None, 100);
+    let expected_target = automation.target.clone();
+    store
+        .create_automation(automation)
+        .await
+        .expect("create automation");
+    assert!(store
+        .claim_automation(ClaimAutomation {
+            id: "auto_pause".to_owned(),
+            expected_next_run_at: 100,
+            next_status: AutomationStatus::Active,
+            next_run_at: Some(200),
+            invocation: invocation("inv_pause", "auto_pause", Some(100)),
+        })
+        .await
+        .expect("claim"));
+    assert_eq!(
+        store
+            .claim_invocations(0, 10, "worker-a", 950)
+            .await
+            .expect("claim invocation")
+            .len(),
+        1
+    );
+    let mut terminal = done("worker-a", InvocationStatus::Failed);
+    terminal.automation_id = "auto_pause".to_owned();
+    terminal.id = "inv_pause".to_owned();
+    terminal.pause = Some(InvocationPause {
+        reason: PauseReason::TargetSessionFailed,
+        expected_target: expected_target.clone(),
+    });
+    assert!(store
+        .finish_invocation(terminal)
+        .await
+        .expect("finish with pause"));
+    let paused = store
+        .get_automation("auto_pause")
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(paused.status, AutomationStatus::Paused);
+    assert_eq!(paused.pause_reason, Some(PauseReason::TargetSessionFailed));
+    assert!(paused.next_run_at.is_none());
+    assert_eq!(
+        store
+            .get_invocation("auto_pause", "inv_pause")
+            .await
+            .expect("read invocation")
+            .expect("row")
+            .status,
+        InvocationStatus::Failed
+    );
+
+    // A delivery whose target was replaced while in flight leaves the new
+    // target active even though the invocation is terminal.
+    store
+        .create_automation(periodic("auto_switch", None, 300))
+        .await
+        .expect("create automation");
+    assert!(store
+        .claim_automation(ClaimAutomation {
+            id: "auto_switch".to_owned(),
+            expected_next_run_at: 300,
+            next_status: AutomationStatus::Active,
+            next_run_at: Some(400),
+            invocation: invocation("inv_switch", "auto_switch", Some(300)),
+        })
+        .await
+        .expect("claim"));
+    let switched = AutomationTarget::ExistingSession {
+        instructions: "do it".to_owned(),
+        session_id: "sess_other".to_owned(),
+        agent_id: None,
+    };
+    let current = store
+        .get_automation("auto_switch")
+        .await
+        .expect("read")
+        .expect("row");
+    store
+        .update_automation(
+            "auto_switch",
+            AutomationPatch {
+                target: Some(switched.clone()),
+                expected: Some(AutomationExpectation {
+                    schedule: current.schedule.clone(),
+                    next_run_at: current.next_run_at,
+                    target: current.target.clone(),
+                }),
+                ..AutomationPatch::default()
+            },
+        )
+        .await
+        .expect("replace target");
+    assert_eq!(
+        store
+            .claim_invocations(0, 10, "worker-b", 950)
+            .await
+            .expect("claim invocation")
+            .len(),
+        1
+    );
+    let mut terminal = done("worker-b", InvocationStatus::Failed);
+    terminal.automation_id = "auto_switch".to_owned();
+    terminal.id = "inv_switch".to_owned();
+    terminal.pause = Some(InvocationPause {
+        reason: PauseReason::TargetSessionFailed,
+        expected_target,
+    });
+    assert!(store
+        .finish_invocation(terminal)
+        .await
+        .expect("finish with stale target"));
+    let row = store
+        .get_automation("auto_switch")
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(row.status, AutomationStatus::Active);
+    assert!(row.pause_reason.is_none());
+    assert_eq!(row.target, switched);
+    assert_eq!(
+        store
+            .get_invocation("auto_switch", "inv_switch")
+            .await
+            .expect("read invocation")
+            .expect("row")
+            .status,
+        InvocationStatus::Failed
+    );
+
+    close(fixture, store).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn an_update_from_a_stale_read_conflicts_without_changing_the_row() {
+    let Some(fixture) = TestSchema::create().await else {
+        return;
+    };
+    let store = fixture.store().await;
+    store
+        .create_automation(periodic("auto_a", None, 100))
+        .await
+        .expect("create automation");
+    let before = store
+        .get_automation("auto_a")
+        .await
+        .expect("read")
+        .expect("row");
+    let patch = AutomationPatch {
+        schedule: Some(AutomationSchedule::Periodic {
+            expression: "*/5 * * * *".to_owned(),
+            timezone: "UTC".to_owned(),
+        }),
+        next_run_at: Some(200),
+        expected: Some(AutomationExpectation {
+            schedule: before.schedule.clone(),
+            next_run_at: Some(999),
+            target: before.target.clone(),
+        }),
+        ..AutomationPatch::default()
+    };
+    assert!(matches!(
+        store.update_automation("auto_a", patch).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        store
+            .get_automation("auto_a")
+            .await
+            .expect("read")
+            .expect("row"),
+        before
+    );
     close(fixture, store).await;
 }

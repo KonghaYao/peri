@@ -15,6 +15,7 @@ fn create_command(logical_id: &str, cwd: &str) -> CreateSessionCommand {
         metadata: Default::default(),
         prompt_cache_options: Default::default(),
         initial_input: None,
+        initial_input_id: None,
         environment: EnvironmentKind::None,
         environment_id: None,
         vault_ids: crate::vaults::session::VaultIds::Keep,
@@ -695,6 +696,66 @@ async fn deferred_create_returns_the_first_turn_without_running_it() {
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ),
         "the deferred turn has not started"
+    );
+}
+
+#[tokio::test]
+async fn a_keyed_initial_input_replay_records_one_user_item_and_one_turn() {
+    let service = InMemorySwarmService::in_memory(ServiceConfig::default());
+    let id = LogicalId::parse("agent-01").expect("id");
+    let mut command = create_command("agent-01", "/tmp/agent-01");
+    command.initial_input = Some("hello".to_owned());
+    command.initial_input_id = Some("input-key-1".to_owned());
+    command.defer_initial_turn = true;
+
+    let created = service
+        .create_session(command.clone())
+        .await
+        .expect("create");
+    let pending = created.pending_initial.expect("deferred turn");
+    service.run_pending_turn(pending).await.expect("run");
+
+    // The same receipt key is a replay: no second user item, no second turn.
+    let replay = service
+        .create_session(command.clone())
+        .await
+        .expect("replay");
+    assert!(!replay.created);
+    assert!(
+        replay.pending_initial.is_none(),
+        "a keyed replay must not open a second turn"
+    );
+    assert_eq!(replay.session.last_item_seq, 2, "user item plus its reply");
+    let page = service
+        .list_items(
+            &id,
+            ItemsWindow {
+                order: ItemOrder::Asc,
+                after: None,
+                after_id: None,
+                limit: 10,
+            },
+        )
+        .await
+        .expect("items");
+    assert_eq!(page.items.len(), 2, "the replay added no user item");
+    assert_eq!(page.items[0].payload["role"], serde_json::json!("user"));
+    assert_eq!(
+        page.items[0].payload["inputId"],
+        serde_json::json!("input-key-1")
+    );
+
+    // A different key is new intent and is accepted normally.
+    let mut next = command;
+    next.initial_input = Some("again".to_owned());
+    next.initial_input_id = Some("input-key-2".to_owned());
+    next.defer_initial_turn = false;
+    let accepted = service.create_session(next).await.expect("different key");
+    assert!(!accepted.created);
+    assert!(accepted.pending_initial.is_none());
+    assert_eq!(
+        accepted.session.last_item_seq, 4,
+        "the second input ran its own turn"
     );
 }
 

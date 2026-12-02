@@ -14,11 +14,12 @@ use std::collections::BTreeMap;
 
 use crate::domain::official::unix_now;
 use crate::domain::{
-    issue_id, AutomationCreatedBy, AutomationDeleted, AutomationInvocationsPage, AutomationPatch,
-    AutomationRow, AutomationSchedule, AutomationStatus, AutomationTarget, AutomationWindow,
-    AutomationsPage, ErrorCode, ErrorKind, InvocationRow, InvocationSource, InvocationStatus,
-    OfficialAutomation, OfficialAutomationInvocation, ResourceWindow, SwarmError,
-    AUTOMATION_ID_PREFIX, AUTOMATION_INVOCATION_ID_PREFIX,
+    issue_id, AutomationCreatedBy, AutomationDeleted, AutomationExpectation,
+    AutomationInvocationsPage, AutomationPatch, AutomationRow, AutomationSchedule,
+    AutomationStatus, AutomationTarget, AutomationWindow, AutomationsPage, ErrorCode, ErrorKind,
+    InvocationRow, InvocationSource, InvocationStatus, OfficialAutomation,
+    OfficialAutomationInvocation, ResourceWindow, SwarmError, AUTOMATION_ID_PREFIX,
+    AUTOMATION_INVOCATION_ID_PREFIX,
 };
 use crate::scheduler::{initial_next_run_at, next_occurrence, resumed_next_run_at};
 use crate::store::{AgentStore, AutomationStore, StoreError};
@@ -157,6 +158,7 @@ pub async fn update_automation(
     let now = unix_now();
     let schedule_write =
         update.expression.is_some() || update.timezone.is_some() || update.run_at.is_some();
+    let target_write = update.target.is_some();
     if current.status == AutomationStatus::Completed && (update.target.is_some() || schedule_write)
     {
         return Err(SwarmError::automation_state_conflict(id, "update"));
@@ -230,6 +232,18 @@ pub async fn update_automation(
                 patch.schedule = Some(AutomationSchedule::Once { run_at });
             }
         }
+    }
+
+    // A schedule or target write was computed from `current`; the store only
+    // applies it while the row still matches, so a concurrent tick/resume is
+    // never overwritten with stale values. Name/metadata-only writes carry no
+    // precondition and cannot conflict with a tick advancing `next_run_at`.
+    if schedule_write || target_write {
+        patch.expected = Some(AutomationExpectation {
+            schedule: current.schedule.clone(),
+            next_run_at: current.next_run_at,
+            target: current.target.clone(),
+        });
     }
 
     match store.update_automation(id, patch).await {

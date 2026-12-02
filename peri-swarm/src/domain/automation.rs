@@ -509,6 +509,18 @@ impl AutomationRow {
     }
 }
 
+/// Row state an update was computed from.
+///
+/// A patch that changes the schedule or target only applies while these three
+/// fields still match the stored row; otherwise a concurrent tick or resume
+/// would be overwritten by values derived from a stale read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutomationExpectation {
+    pub schedule: AutomationSchedule,
+    pub next_run_at: Option<i64>,
+    pub target: AutomationTarget,
+}
+
 /// One `automations.update` write. Every field is optional; the official
 /// service decides which fields each status accepts.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -520,6 +532,8 @@ pub struct AutomationPatch {
     pub schedule: Option<AutomationSchedule>,
     /// Replacement `next_run_at`; `None` keeps the stored value.
     pub next_run_at: Option<i64>,
+    /// Precondition of a schedule/target write; never applied to the row.
+    pub expected: Option<AutomationExpectation>,
 }
 
 impl AutomationPatch {
@@ -748,6 +762,16 @@ pub struct ClaimAutomation {
     pub invocation: InvocationRow,
 }
 
+/// Pause to apply in the same write as an invocation's terminal state.
+///
+/// `expected_target` keeps a delivery that failed against an old target from
+/// pausing an automation whose target was replaced in the meantime.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InvocationPause {
+    pub reason: PauseReason,
+    pub expected_target: AutomationTarget,
+}
+
 /// Terminal write of one claimed invocation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InvocationDone {
@@ -758,6 +782,8 @@ pub struct InvocationDone {
     pub session_id: Option<String>,
     pub error: Option<InvocationError>,
     pub skip_reason: Option<SkipReason>,
+    /// Applied atomically with the terminal state when present.
+    pub pause: Option<InvocationPause>,
     /// Unix seconds.
     pub finished_at: i64,
 }

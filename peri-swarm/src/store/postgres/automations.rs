@@ -58,6 +58,14 @@ const PAUSE_AUTOMATION_SQL: &str = "UPDATE swarm_automations
      RETURNING id, created_at, name, type, status, pause_reason, created_by, metadata,
         expression, timezone, run_at, next_run_at, target_json, target_agent_id,
         target_session_id";
+// Same status rules as `PAUSE_AUTOMATION_SQL`, with the target precondition of
+// a delivery failure: a target replaced while the delivery was in flight is
+// never paused.
+const PAUSE_AUTOMATION_IF_TARGET_SQL: &str = "UPDATE swarm_automations
+     SET status = 'paused', next_run_at = NULL, pause_reason = $2
+     WHERE id = $1 AND target_json = $3::jsonb
+       AND (status = 'active'
+            OR (type = 'once' AND status = 'completed' AND $2 = 'target_session_failed'))";
 const RESUME_AUTOMATION_SQL: &str = "UPDATE swarm_automations
      SET status = 'active', next_run_at = $2, pause_reason = NULL
      WHERE id = $1 AND status = 'paused'
@@ -349,6 +357,16 @@ impl AutomationStore for SwarmStateStore {
                 .map(decode_automation)
                 .transpose()?
                 .ok_or_else(|| StoreError::NotFound(format!("automation {id}")))?;
+            if let Some(expected) = &patch.expected {
+                if row.schedule != expected.schedule
+                    || row.next_run_at != expected.next_run_at
+                    || row.target != expected.target
+                {
+                    return Err(StoreError::Conflict(format!(
+                        "automation {id} changed since it was read"
+                    )));
+                }
+            }
             patch.apply_to(&mut row);
             let updated =
                 bind_update(sqlx::query(UPDATE_AUTOMATION_SQL).bind(id.to_owned()), &row)?
@@ -565,9 +583,15 @@ impl AutomationStore for SwarmStateStore {
             .map(|error| json_value(error, "error_json"))
             .transpose()?
             .map(Json);
-        let affected = within_budget(
-            "finish_invocation",
-            sqlx::query(FINISH_INVOCATION_SQL)
+        let pause_reason = done.pause.as_ref().map(|pause| pause.reason.as_str());
+        let expected_target = done
+            .pause
+            .as_ref()
+            .map(|pause| json_value(&pause.expected_target, "target_json").map(Json))
+            .transpose()?;
+        within_batch("finish_invocation", 3, async {
+            let mut transaction = self.begin("finish_invocation").await?;
+            let affected = sqlx::query(FINISH_INVOCATION_SQL)
                 .bind(&done.automation_id)
                 .bind(&done.id)
                 .bind(done.status.as_str())
@@ -576,15 +600,30 @@ impl AutomationStore for SwarmStateStore {
                 .bind(done.skip_reason.map(SkipReason::as_str))
                 .bind(done.finished_at)
                 .bind(&done.worker)
-                .execute(self.pool()),
-        )
-        .await?
-        .rows_affected();
-        match affected {
-            1 => Ok(true),
-            0 => Ok(false),
-            other => Err(unexplained("finish_invocation", other)),
-        }
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| super::budget::classify("finish_invocation", error))?
+                .rows_affected();
+            match affected {
+                1 => {}
+                0 => return Ok(false),
+                other => return Err(unexplained("finish_invocation", other)),
+            }
+            if let (Some(reason), Some(target)) = (pause_reason, expected_target) {
+                sqlx::query(PAUSE_AUTOMATION_IF_TARGET_SQL)
+                    .bind(&done.automation_id)
+                    .bind(reason)
+                    .bind(target)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(|error| super::budget::classify("finish_invocation", error))?;
+                // Zero rows is not an error: the target changed or the stored
+                // status does not allow pausing.
+            }
+            commit("finish_invocation", transaction).await?;
+            Ok(true)
+        })
+        .await
     }
 
     async fn release_invocation(

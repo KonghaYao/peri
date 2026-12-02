@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 
 use crate::domain::{
     AgentDefinition, AgentPatch, AgentRow, AutomationCreatedBy, AutomationEnvironment,
-    AutomationInputContent, AutomationInputMessage, AutomationPatch, AutomationRow,
-    AutomationSchedule, AutomationStatus, AutomationTarget, AutomationWindow, ClaimAutomation,
-    InvocationDone, InvocationRow, InvocationSource, InvocationStatus, ItemOrder, MultiAgent,
-    PauseReason, ResourceWindow, TemplateDefinition, TemplatePatch, TemplateRow, UpdateField,
+    AutomationExpectation, AutomationInputContent, AutomationInputMessage, AutomationPatch,
+    AutomationRow, AutomationSchedule, AutomationStatus, AutomationTarget, AutomationWindow,
+    ClaimAutomation, InvocationDone, InvocationPause, InvocationRow, InvocationSource,
+    InvocationStatus, ItemOrder, MultiAgent, PauseReason, ResourceWindow, TemplateDefinition,
+    TemplatePatch, TemplateRow, UpdateField,
 };
 use crate::store::{AgentStore, AutomationStore, MemorySwarmStore, StoreError, TemplateStore};
 
@@ -115,6 +116,7 @@ fn done(worker: &str, status: InvocationStatus) -> InvocationDone {
         session_id: Some("sess_1".to_owned()),
         error: None,
         skip_reason: None,
+        pause: None,
         finished_at: 70,
     }
 }
@@ -650,4 +652,257 @@ async fn invocation_writes_require_an_existing_automation_and_valid_state() {
             .await,
         Err(StoreError::Unavailable(_))
     ));
+}
+
+#[tokio::test]
+async fn finish_with_pause_writes_the_terminal_state_and_the_pause_together() {
+    let store = MemorySwarmStore::default();
+    let automation = periodic("auto_a", None, 100);
+    let expected_target = automation.target.clone();
+    store.create_automation(automation).await.unwrap();
+    store
+        .create_invocation(invocation_row("inv_1", "auto_a", None))
+        .await
+        .unwrap();
+    store
+        .claim_invocations(0, 10, "worker-a", 50)
+        .await
+        .unwrap();
+
+    let mut finished = done("worker-a", InvocationStatus::Failed);
+    finished.pause = Some(InvocationPause {
+        reason: PauseReason::TargetSessionFailed,
+        expected_target,
+    });
+    assert!(store.finish_invocation(finished).await.unwrap());
+
+    let automation = store.get_automation("auto_a").await.unwrap().unwrap();
+    assert_eq!(automation.status, AutomationStatus::Paused);
+    assert_eq!(automation.next_run_at, None);
+    assert_eq!(
+        automation.pause_reason,
+        Some(PauseReason::TargetSessionFailed)
+    );
+    let invocation = store
+        .get_invocation("auto_a", "inv_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(invocation.status, InvocationStatus::Failed);
+}
+
+#[tokio::test]
+async fn finish_does_not_pause_a_target_that_changed_after_delivery() {
+    let store = MemorySwarmStore::default();
+    let mut automation = periodic("auto_a", None, 100);
+    let stale_target = automation.target.clone();
+    automation.target = existing_session_target("sess_other");
+    let switched_target = automation.target.clone();
+    store.create_automation(automation).await.unwrap();
+    store
+        .create_invocation(invocation_row("inv_1", "auto_a", None))
+        .await
+        .unwrap();
+    store
+        .claim_invocations(0, 10, "worker-a", 50)
+        .await
+        .unwrap();
+
+    let mut finished = done("worker-a", InvocationStatus::Failed);
+    finished.pause = Some(InvocationPause {
+        reason: PauseReason::TargetSessionFailed,
+        expected_target: stale_target,
+    });
+    assert!(store.finish_invocation(finished).await.unwrap());
+
+    let automation = store.get_automation("auto_a").await.unwrap().unwrap();
+    assert_eq!(automation.status, AutomationStatus::Active);
+    assert_eq!(automation.target, switched_target);
+    assert!(automation.pause_reason.is_none());
+    assert_eq!(
+        store
+            .get_invocation("auto_a", "inv_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        InvocationStatus::Failed,
+        "the invocation is still terminal"
+    );
+}
+
+#[tokio::test]
+async fn a_replayed_finish_does_not_pause_after_the_claim_was_lost() {
+    let store = MemorySwarmStore::default();
+    let automation = periodic("auto_a", None, 100);
+    let expected_target = automation.target.clone();
+    store.create_automation(automation).await.unwrap();
+    store
+        .create_invocation(invocation_row("inv_1", "auto_a", None))
+        .await
+        .unwrap();
+    store
+        .claim_invocations(0, 10, "worker-a", 50)
+        .await
+        .unwrap();
+
+    let mut stray = done("worker-b", InvocationStatus::Failed);
+    stray.pause = Some(InvocationPause {
+        reason: PauseReason::TargetSessionFailed,
+        expected_target,
+    });
+    assert!(!store.finish_invocation(stray).await.unwrap());
+    assert_eq!(
+        store
+            .get_automation("auto_a")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AutomationStatus::Active
+    );
+}
+
+#[tokio::test]
+async fn finish_with_pause_reopens_a_completed_once() {
+    let store = MemorySwarmStore::default();
+    store
+        .create_automation(once("auto_once", None, 50))
+        .await
+        .unwrap();
+    let expected_target = store
+        .get_automation("auto_once")
+        .await
+        .unwrap()
+        .unwrap()
+        .target;
+    assert!(store
+        .claim_automation(ClaimAutomation {
+            id: "auto_once".to_owned(),
+            expected_next_run_at: 50,
+            next_status: AutomationStatus::Completed,
+            next_run_at: None,
+            invocation: invocation_row("inv_once", "auto_once", Some(50)),
+        })
+        .await
+        .unwrap());
+    store
+        .claim_invocations(0, 10, "worker-a", 50)
+        .await
+        .unwrap();
+
+    let mut finished = done("worker-a", InvocationStatus::Failed);
+    finished.automation_id = "auto_once".to_owned();
+    finished.id = "inv_once".to_owned();
+    finished.pause = Some(InvocationPause {
+        reason: PauseReason::TargetSessionFailed,
+        expected_target,
+    });
+    assert!(store.finish_invocation(finished).await.unwrap());
+
+    let automation = store.get_automation("auto_once").await.unwrap().unwrap();
+    assert_eq!(automation.status, AutomationStatus::Paused);
+    assert_eq!(
+        automation.pause_reason,
+        Some(PauseReason::TargetSessionFailed)
+    );
+    assert_eq!(automation.next_run_at, None);
+}
+
+#[tokio::test]
+async fn an_update_from_a_stale_read_conflicts_without_changing_the_row() {
+    let store = MemorySwarmStore::default();
+    store
+        .create_automation(periodic("auto_a", None, 100))
+        .await
+        .unwrap();
+    let before = store.get_automation("auto_a").await.unwrap().unwrap();
+    let patch = |expected: AutomationExpectation| AutomationPatch {
+        schedule: Some(AutomationSchedule::Periodic {
+            expression: "*/5 * * * *".to_owned(),
+            timezone: "UTC".to_owned(),
+        }),
+        next_run_at: Some(200),
+        expected: Some(expected),
+        ..AutomationPatch::default()
+    };
+    let matching = AutomationExpectation {
+        schedule: before.schedule.clone(),
+        next_run_at: before.next_run_at,
+        target: before.target.clone(),
+    };
+
+    let mut stale = matching.clone();
+    stale.schedule = AutomationSchedule::Once { run_at: 1 };
+    assert!(matches!(
+        store.update_automation("auto_a", patch(stale)).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        store.get_automation("auto_a").await.unwrap().unwrap(),
+        before
+    );
+
+    let mut stale = matching.clone();
+    stale.next_run_at = Some(999);
+    assert!(matches!(
+        store.update_automation("auto_a", patch(stale)).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        store.get_automation("auto_a").await.unwrap().unwrap(),
+        before
+    );
+
+    let mut stale = matching;
+    stale.target = existing_session_target("sess_other");
+    assert!(matches!(
+        store.update_automation("auto_a", patch(stale)).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        store.get_automation("auto_a").await.unwrap().unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_update_leaves_the_row_unchanged() {
+    let store = MemorySwarmStore::default();
+    store
+        .create_automation(once("auto_once", None, 50))
+        .await
+        .unwrap();
+    assert!(store
+        .claim_automation(ClaimAutomation {
+            id: "auto_once".to_owned(),
+            expected_next_run_at: 50,
+            next_status: AutomationStatus::Completed,
+            next_run_at: None,
+            invocation: invocation_row("inv_once", "auto_once", Some(50)),
+        })
+        .await
+        .unwrap());
+    let before = store.get_automation("auto_once").await.unwrap().unwrap();
+    let patch = AutomationPatch {
+        schedule: Some(AutomationSchedule::Periodic {
+            expression: "*/5 * * * *".to_owned(),
+            timezone: "UTC".to_owned(),
+        }),
+        next_run_at: Some(100),
+        expected: Some(AutomationExpectation {
+            schedule: before.schedule.clone(),
+            next_run_at: before.next_run_at,
+            target: before.target.clone(),
+        }),
+        ..AutomationPatch::default()
+    };
+    assert!(matches!(
+        store.update_automation("auto_once", patch).await,
+        Err(StoreError::Unavailable(_))
+    ));
+    assert_eq!(
+        store.get_automation("auto_once").await.unwrap().unwrap(),
+        before
+    );
 }

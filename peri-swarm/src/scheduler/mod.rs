@@ -30,9 +30,9 @@ use std::sync::Arc;
 use crate::config::AutomationsConfig;
 use crate::domain::official::unix_now;
 use crate::domain::{
-    issue_id, AutomationSchedule, AutomationStatus, ClaimAutomation, InvocationDone,
-    InvocationError, InvocationRow, InvocationSource, InvocationStatus, SwarmError,
-    AUTOMATION_INVOCATION_ID_PREFIX,
+    issue_id, AutomationSchedule, AutomationStatus, AutomationTarget, ClaimAutomation,
+    InvocationDone, InvocationError, InvocationPause, InvocationRow, InvocationSource,
+    InvocationStatus, PauseReason, SwarmError, AUTOMATION_INVOCATION_ID_PREFIX,
 };
 use crate::store::{AutomationStore, StoreError, SwarmStore};
 
@@ -188,7 +188,7 @@ impl Scheduler {
                         ),
                         pause: false,
                     };
-                    self.finish(store, &invocation, result, now).await;
+                    self.finish(store, &invocation, None, result, now).await;
                     continue;
                 }
                 Err(error) => {
@@ -208,11 +208,8 @@ impl Scheduler {
                 &invocation,
             )
             .await;
-            let pause = matches!(&result, DeliveryResult::Failed { pause: true, .. });
-            let finished = self.finish(store, &invocation, result, now).await;
-            if pause && finished {
-                self.pause_target_failed(store, &automation.id).await;
-            }
+            self.finish(store, &invocation, Some(&automation.target), result, now)
+                .await;
         }
         Ok(())
     }
@@ -220,13 +217,26 @@ impl Scheduler {
     /// Honours the current claim. `false` means the lease was already taken
     /// (another replica owns the delivery); a retryable failure below
     /// `max_attempts` releases the lease instead of writing a terminal state.
+    ///
+    /// A target failure pauses the automation in the same terminal write, so a
+    /// completed once-schedule is reopened atomically. `expected_target` is the
+    /// target read before delivery; the store only pauses while it still
+    /// matches, so a concurrently replaced target is never stopped.
     async fn finish(
         &self,
         store: &dyn AutomationStore,
         invocation: &InvocationRow,
+        expected_target: Option<&AutomationTarget>,
         result: DeliveryResult,
         now: i64,
     ) -> bool {
+        let pause = match (&result, expected_target) {
+            (DeliveryResult::Failed { pause: true, .. }, Some(target)) => Some(InvocationPause {
+                reason: PauseReason::TargetSessionFailed,
+                expected_target: target.clone(),
+            }),
+            _ => None,
+        };
         let (status, session_id, error, skip_reason) = match result {
             DeliveryResult::Completed { session_id } => {
                 (InvocationStatus::Completed, Some(session_id), None, None)
@@ -275,6 +285,7 @@ impl Scheduler {
             session_id,
             error,
             skip_reason,
+            pause,
             finished_at: now,
         };
         match store.finish_invocation(done).await {
@@ -286,26 +297,6 @@ impl Scheduler {
                     "finish_invocation failed; the lease will expire"
                 );
                 false
-            }
-        }
-    }
-
-    async fn pause_target_failed(&self, store: &dyn AutomationStore, automation_id: &str) {
-        match store
-            .pause_automation(automation_id, Some("target_session_failed"))
-            .await
-        {
-            Ok(_) => {}
-            // Deleted or already paused concurrently: nothing to change. A
-            // completed one-time schedule is reopened by the store when the
-            // reason is `target_session_failed`.
-            Err(StoreError::NotFound(_) | StoreError::Conflict(_)) => {}
-            Err(error) => {
-                tracing::warn!(
-                    automation_id,
-                    error = %error,
-                    "pausing after target_session_failed failed"
-                );
             }
         }
     }

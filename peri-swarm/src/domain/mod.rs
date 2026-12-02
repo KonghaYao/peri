@@ -38,14 +38,14 @@ pub use approval::{
 };
 pub use automation::{
     AutomationAgentConfig, AutomationCreatedBy, AutomationDeleted, AutomationEnvironment,
-    AutomationEnvironmentView, AutomationHostedEnvironmentView, AutomationInputContent,
-    AutomationInputMessage, AutomationInvocationsPage, AutomationKind, AutomationPatch,
-    AutomationRow, AutomationSchedule, AutomationStatus, AutomationTarget, AutomationWindow,
-    AutomationsPage, ClaimAutomation, ContainerSize, InputMessageKind, InputRole, InvocationDone,
-    InvocationError, InvocationRow, InvocationSource, InvocationStatus, OfficialAutomation,
-    OfficialAutomationInvocation, OfficialAutomationTarget, OneTimeAutomation, PauseReason,
-    PeriodicAutomation, SkipReason, AUTOMATION_DELETED_OBJECT, AUTOMATION_INVOCATION_OBJECT,
-    AUTOMATION_OBJECT,
+    AutomationEnvironmentView, AutomationExpectation, AutomationHostedEnvironmentView,
+    AutomationInputContent, AutomationInputMessage, AutomationInvocationsPage, AutomationKind,
+    AutomationPatch, AutomationRow, AutomationSchedule, AutomationStatus, AutomationTarget,
+    AutomationWindow, AutomationsPage, ClaimAutomation, ContainerSize, InputMessageKind, InputRole,
+    InvocationDone, InvocationError, InvocationPause, InvocationRow, InvocationSource,
+    InvocationStatus, OfficialAutomation, OfficialAutomationInvocation, OfficialAutomationTarget,
+    OneTimeAutomation, PauseReason, PeriodicAutomation, SkipReason, AUTOMATION_DELETED_OBJECT,
+    AUTOMATION_INVOCATION_OBJECT, AUTOMATION_OBJECT,
 };
 pub use cursor::{Cursor, EventCursor};
 pub use environment::{

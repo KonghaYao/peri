@@ -16,10 +16,10 @@ use super::Scheduler;
 use crate::config::AutomationsConfig;
 use crate::domain::{
     issue_id, AgentDefinition, AgentRow, AutomationAgentConfig, AutomationEnvironment,
-    AutomationInputContent, AutomationInputMessage, AutomationRow, AutomationSchedule,
-    AutomationStatus, AutomationTarget, InvocationRow, InvocationSource, InvocationStatus,
-    LogicalId, MultiAgent, PauseReason, SessionState, SkipReason, SwarmError, AUTOMATION_ID_PREFIX,
-    AUTOMATION_INVOCATION_ID_PREFIX,
+    AutomationExpectation, AutomationInputContent, AutomationInputMessage, AutomationPatch,
+    AutomationRow, AutomationSchedule, AutomationStatus, AutomationTarget, ErrorCode, ErrorKind,
+    InvocationRow, InvocationSource, InvocationStatus, LogicalId, MultiAgent, PauseReason,
+    SessionState, SkipReason, SwarmError, AUTOMATION_ID_PREFIX, AUTOMATION_INVOCATION_ID_PREFIX,
 };
 use crate::service::CreateSessionCommand;
 use crate::store::{AgentStore, AutomationStore, MemorySwarmStore, SwarmStore};
@@ -33,6 +33,9 @@ struct StubTargets {
     accepts: Mutex<VecDeque<Result<(), SwarmError>>>,
     commands: Mutex<Vec<CreateSessionCommand>>,
     submissions: Mutex<Vec<crate::domain::InputSubmission>>,
+    /// Applied while `session_state` answers, simulating an `automations.update`
+    /// that replaces the target between the scheduler's read and `finish`.
+    switch_target: Mutex<Option<(Arc<MemorySwarmStore>, String, AutomationTarget)>>,
 }
 
 impl StubTargets {
@@ -63,6 +66,17 @@ impl StubTargets {
         self.accepts.lock().unwrap().push_back(Err(error));
         self
     }
+
+    fn switching_target(
+        &self,
+        store: &Arc<MemorySwarmStore>,
+        automation_id: &str,
+        target: AutomationTarget,
+    ) -> &Self {
+        *self.switch_target.lock().unwrap() =
+            Some((Arc::clone(store), automation_id.to_owned(), target));
+        self
+    }
 }
 
 #[async_trait]
@@ -77,6 +91,29 @@ impl DeliveryTargets for StubTargets {
     }
 
     async fn session_state(&self, _logical_id: &LogicalId) -> Result<SessionState, SwarmError> {
+        let switch = self.switch_target.lock().unwrap().take();
+        if let Some((store, id, target)) = switch {
+            let current = store
+                .get_automation(&id)
+                .await
+                .expect("read automation")
+                .expect("automation row");
+            store
+                .update_automation(
+                    &id,
+                    AutomationPatch {
+                        target: Some(target),
+                        expected: Some(AutomationExpectation {
+                            schedule: current.schedule,
+                            next_run_at: current.next_run_at,
+                            target: current.target,
+                        }),
+                        ..AutomationPatch::default()
+                    },
+                )
+                .await
+                .expect("switch target");
+        }
         self.states
             .lock()
             .unwrap()
@@ -710,6 +747,63 @@ async fn a_new_session_delivery_uses_a_deterministic_identity() {
             "automation-session:{}",
             invocation[0].id
         ))
+    );
+    assert_eq!(
+        command.initial_input_id.as_deref(),
+        Some(
+            crate::domain::input_id::input_id_for_key(
+                &command.logical_id,
+                &format!("automation:{}", invocation[0].id)
+            )
+            .as_str()
+        ),
+        "the first turn carries a stable receipt key so a replay cannot open a second one"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_delivery_does_not_pause_a_target_that_was_replaced() {
+    let workspace = workspace();
+    let store = Arc::new(MemorySwarmStore::new());
+    let targets = Arc::new(StubTargets::default());
+    targets
+        .state_error(SwarmError::new(
+            ErrorKind::NotFound,
+            ErrorCode::UnknownAgent,
+            "missing",
+        ))
+        .switching_target(&store, "auto_switch", existing_target("agent-new"));
+    store
+        .create_automation(automation(
+            "auto_switch",
+            periodic(),
+            NOW - 1,
+            existing_target("agent-old"),
+        ))
+        .await
+        .unwrap();
+    let scheduler = scheduler(
+        Arc::clone(&targets),
+        Arc::clone(&store),
+        workspace.path(),
+        5,
+    );
+
+    scheduler.run_once(NOW).await.expect("tick");
+
+    let row = stored(&store, "auto_switch").await;
+    assert_eq!(
+        row.status,
+        AutomationStatus::Active,
+        "a replaced target must not be paused by an old delivery"
+    );
+    assert!(row.pause_reason.is_none());
+    assert_eq!(row.target.session_id(), Some("agent-new"));
+    let invocation = &invocations(&store, "auto_switch").await[0];
+    assert_eq!(invocation.status, InvocationStatus::Failed);
+    assert_eq!(
+        invocation.error.as_ref().unwrap().code,
+        "target_session_failed"
     );
 }
 

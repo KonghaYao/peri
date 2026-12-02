@@ -286,6 +286,7 @@ fn the_update_patch_replaces_the_whole_target_and_advances_the_schedule() {
             timezone: "UTC".into(),
         }),
         next_run_at: Some(250),
+        expected: None,
     };
     patch.apply_to(&mut row);
     assert_eq!(row.name, "renamed");

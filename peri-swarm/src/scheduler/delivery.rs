@@ -167,6 +167,9 @@ async fn deliver_new_session(
     }
     let logical_id =
         LogicalId::derived_from_idempotency_key(&format!("automation-session:{}", invocation.id));
+    // A retried delivery reuses the same session identity and the same input
+    // receipt, so it cannot open a second first turn.
+    let initial_input_id = input_id_for_key(&logical_id, &format!("automation:{}", invocation.id));
     let cwd = match resolve_cwd(None, workspace_root, &logical_id, true) {
         Ok(cwd) => cwd,
         Err(error) => return classify(error, false),
@@ -186,6 +189,7 @@ async fn deliver_new_session(
         metadata: UpdateField::Set(metadata.clone()),
         prompt_cache_options: UpdateField::Keep,
         initial_input: Some(text),
+        initial_input_id: Some(initial_input_id),
         environment: environment_kind,
         environment_id,
         vault_ids: VaultIds::Replace(vault_ids.clone()),

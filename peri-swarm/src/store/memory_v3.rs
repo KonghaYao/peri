@@ -266,6 +266,29 @@ impl TemplateStore for MemorySwarmStore {
     }
 }
 
+/// Apply a pause to one row. Shared by the manual pause route and the
+/// delivery-failure terminal write so both keep the same status rules:
+/// `active` pauses, `paused` is unchanged, a completed one-time row reopens
+/// only for `target_session_failed`, and a completed periodic row is rejected
+/// (the manual route reports it; the terminal write leaves it alone).
+fn apply_pause(row: &mut AutomationRow, reason: Option<&str>) -> Result<bool, StoreError> {
+    let reopen_completed_once = reason == Some("target_session_failed")
+        && matches!(&row.schedule, AutomationSchedule::Once { .. });
+    if row.status == AutomationStatus::Completed && !reopen_completed_once {
+        return Err(StoreError::Conflict(format!(
+            "automation {} is completed",
+            row.id
+        )));
+    }
+    if row.status == AutomationStatus::Paused {
+        return Ok(false);
+    }
+    row.status = AutomationStatus::Paused;
+    row.next_run_at = None;
+    row.pause_reason = reason.map(|_| crate::domain::PauseReason::TargetSessionFailed);
+    Ok(true)
+}
+
 #[async_trait]
 impl AutomationStore for MemorySwarmStore {
     async fn create_automation(&self, row: AutomationRow) -> Result<(), StoreError> {
@@ -360,11 +383,24 @@ impl AutomationStore for MemorySwarmStore {
         let row = state
             .v3
             .automations
-            .get_mut(id)
-            .ok_or_else(|| StoreError::NotFound(format!("automation {id}")))?;
-        patch.apply_to(row);
-        validate_automation(row)?;
-        Ok(row.clone())
+            .get(id)
+            .ok_or_else(|| StoreError::NotFound(format!("automation {id}")))?
+            .clone();
+        if let Some(expected) = &patch.expected {
+            if row.schedule != expected.schedule
+                || row.next_run_at != expected.next_run_at
+                || row.target != expected.target
+            {
+                return Err(StoreError::Conflict(format!(
+                    "automation {id} changed since it was read"
+                )));
+            }
+        }
+        let mut next = row;
+        patch.apply_to(&mut next);
+        validate_automation(&next)?;
+        state.v3.automations.insert(id.to_owned(), next.clone());
+        Ok(next)
     }
 
     async fn delete_automation(&self, id: &str) -> Result<(), StoreError> {
@@ -393,23 +429,7 @@ impl AutomationStore for MemorySwarmStore {
             .automations
             .get_mut(id)
             .ok_or_else(|| StoreError::NotFound(format!("automation {id}")))?;
-        // A claimed one-time occurrence is already `completed`; a delivery
-        // that found the target session missing/dead reopens it as paused
-        // (`plan §5.3`). The manual pause route has no reason and stays a
-        // conflict, as does every completed periodic row.
-        let reopen_completed_once = reason == Some("target_session_failed")
-            && matches!(&row.schedule, AutomationSchedule::Once { .. });
-        if row.status == AutomationStatus::Completed && !reopen_completed_once {
-            return Err(StoreError::Conflict(format!(
-                "automation {id} is completed"
-            )));
-        }
-        if row.status == AutomationStatus::Paused {
-            return Ok(row.clone());
-        }
-        row.status = AutomationStatus::Paused;
-        row.next_run_at = None;
-        row.pause_reason = reason.map(|_| crate::domain::PauseReason::TargetSessionFailed);
+        apply_pause(row, reason)?;
         Ok(row.clone())
     }
 
@@ -570,18 +590,21 @@ impl AutomationStore for MemorySwarmStore {
             return Err(constraint_violation("skip_reason requires skipped"));
         }
         let mut state = self.lock();
-        let Some(row) = state
+        let Some(existing) = state
             .v3
             .invocations
-            .get_mut(&done.automation_id)
-            .and_then(|rows| rows.get_mut(&done.id))
+            .get(&done.automation_id)
+            .and_then(|rows| rows.get(&done.id))
+            .cloned()
         else {
             return Ok(false);
         };
-        if row.status != InvocationStatus::Queued || row.claimed_by.as_deref() != Some(&done.worker)
+        if existing.status != InvocationStatus::Queued
+            || existing.claimed_by.as_deref() != Some(&done.worker)
         {
             return Ok(false);
         }
+        let mut row = existing;
         row.status = done.status;
         row.session_id = done.session_id;
         row.error = done.error;
@@ -589,7 +612,32 @@ impl AutomationStore for MemorySwarmStore {
         row.finished_at = Some(done.finished_at);
         row.claimed_by = None;
         row.lease_expires_at = None;
-        validate_invocation(row)?;
+        validate_invocation(&row)?;
+        // Applied under the same lock as the terminal state: the pause cannot
+        // be lost between the two writes.
+        let paused = match done.pause {
+            Some(pause) => state
+                .v3
+                .automations
+                .get(&done.automation_id)
+                .cloned()
+                .filter(|automation| automation.target == pause.expected_target)
+                .and_then(|automation| {
+                    let mut next = automation;
+                    apply_pause(&mut next, Some(pause.reason.as_str())).ok()?;
+                    Some(next)
+                }),
+            None => None,
+        };
+        state
+            .v3
+            .invocations
+            .entry(done.automation_id.clone())
+            .or_default()
+            .insert(done.id.clone(), row);
+        if let Some(automation) = paused {
+            state.v3.automations.insert(done.automation_id, automation);
+        }
         Ok(true)
     }
 
