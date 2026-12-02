@@ -139,6 +139,22 @@ impl IntoResponse for Problem {
     }
 }
 
+/// Lock a registry root across platforms.
+///
+/// Windows cannot open a directory as a file, so the exclusive owner lock lives in
+/// a dedicated file inside the root; Unix uses the same file for one code path.
+pub(crate) fn lock_root(root: &std::path::Path) -> Result<std::fs::File, Problem> {
+    let owner = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("sandbox.lock"))
+        .map_err(Problem::internal)?;
+    owner.try_lock().map_err(Problem::internal)?;
+    Ok(owner)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Create,

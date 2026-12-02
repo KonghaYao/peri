@@ -105,8 +105,7 @@ pub async fn app(
 ) -> Result<Router, Problem> {
     let token = token.ok_or_else(|| Problem::invalid("controller requires a Bearer token"))?;
     let origin = super::public_origin(&origin)?;
-    let owner = std::fs::File::open(&root).map_err(Problem::internal)?;
-    owner.try_lock().map_err(Problem::internal)?;
+    let owner = super::lock_root(&root)?;
     let data = tokio::fs::read(inventory)
         .await
         .map_err(Problem::internal)?;

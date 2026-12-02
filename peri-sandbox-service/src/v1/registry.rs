@@ -43,8 +43,7 @@ pub(super) struct Registration {
 
 impl Registry {
     pub(super) async fn open(root: PathBuf, disabled_srt: bool) -> Result<Self, Problem> {
-        let owner = File::open(&root).map_err(Problem::internal)?;
-        owner.try_lock().map_err(Problem::internal)?;
+        let owner = super::lock_root(&root)?;
         let database = SqlitePool::connect_with(
             SqliteConnectOptions::new()
                 .filename(root.join("sandbox.sqlite"))
