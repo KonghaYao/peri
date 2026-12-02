@@ -232,6 +232,18 @@ fn release_matches(
     !occluded && press.session == session && current == Some(press.hit)
 }
 
+/// 点击/松手命中预览后打开查看器：延续当帧阅读锚点，焦点回到输入区。
+///
+/// 抽成函数让「点击 → 请求槽」可以脱离 ratatui-kit 的事件 dispatch 单测
+/// （组件没有公开 dispatch 入口）。
+pub(super) fn open_viewer_for(source: image_view::UploadId) {
+    let mut restore = image_viewer_host::restore_snapshot()
+        .unwrap_or_else(crate::kit::image_viewer::state::restore_input);
+    restore.input_focus = true;
+    restore.focused_entry = None;
+    image_viewer_host::request_open(ViewerSourceId::Uploaded(source), restore);
+}
+
 /// 挂载预览绘制 + 点击打开：Down 命中预览时消费，避免光标跳到 composer。
 pub(super) fn mount(hooks: &mut Hooks, frame: State<PreviewFrame>) {
     let hits = hooks.use_state(|| Option::<PreviewHit>::None);
@@ -278,14 +290,7 @@ pub(super) fn mount(hooks: &mut Hooks, frame: State<PreviewFrame>) {
                     mouse_router::is_occluded(),
                 );
                 if same {
-                    let mut restore = image_viewer_host::restore_snapshot()
-                        .unwrap_or_else(crate::kit::image_viewer::state::restore_input);
-                    restore.input_focus = true;
-                    restore.focused_entry = None;
-                    image_viewer_host::request_open(
-                        ViewerSourceId::Uploaded(candidate.hit.source),
-                        restore,
-                    );
+                    open_viewer_for(candidate.hit.source);
                 }
                 // 起点在预览区内：松手始终消费，避免点击穿透到 composer。
                 EventResult::Consumed

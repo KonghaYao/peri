@@ -443,3 +443,64 @@ fn preview_hit_requires_inside_point_and_same_frame_rect() {
         "预览已消失则不打开"
     );
 }
+
+/// 点击预览 → 请求槽：图源是上传摘要，焦点回到输入区，保留当帧阅读锚点。
+///
+/// ratatui-kit 没有公开事件 dispatch，这里直接驱动点击处理已抽出的
+/// `open_viewer_for`（Down/Up 判定由 `preview_hit_requires_inside_point_and_same_frame_rect`
+/// 覆盖）。
+#[test]
+#[serial]
+fn preview_open_request_targets_upload_and_restores_input_focus() {
+    reset_globals();
+    let _caps = CapsGuard::kitty();
+    crate::kit::image_viewer_host::VIEWER_OPEN_REQUEST.set(None);
+    let source = image_view::UploadId {
+        digest: 42,
+        media: crate::kit::image_view::UploadMedia::Png,
+    };
+    crate::kit::image_viewer_host::publish_restore_snapshot(Some(
+        crate::kit::image_viewer::RestoreTarget {
+            follow: crate::kit::image_viewer::ViewerFollow::BrowseHistory,
+            anchor: Some(crate::kit::image_viewer::ReadingAnchorKey {
+                entry: "2:7".to_string(),
+                row: 1,
+            }),
+            focused_entry: Some(2),
+            input_focus: false,
+        },
+    ));
+    open_viewer_for(source);
+    let request = crate::kit::image_viewer_host::VIEWER_OPEN_REQUEST
+        .state()
+        .read()
+        .clone()
+        .expect("请求槽应写入打开请求");
+    assert_eq!(request.source, ViewerSourceId::Uploaded(source));
+    assert!(request.restore.input_focus, "关闭后焦点回到输入区");
+    assert_eq!(request.restore.focused_entry, None, "条目焦点让位给输入区");
+    assert_eq!(
+        request
+            .restore
+            .anchor
+            .as_ref()
+            .map(|anchor| anchor.entry.clone()),
+        Some("2:7".to_string()),
+        "保留当帧阅读锚点"
+    );
+
+    // 首帧没有消息区快照 → 回退输入区默认恢复目标（贴底 + 输入焦点）。
+    crate::kit::image_viewer_host::publish_restore_snapshot(None);
+    open_viewer_for(source);
+    let request = crate::kit::image_viewer_host::VIEWER_OPEN_REQUEST
+        .state()
+        .read()
+        .clone()
+        .expect("请求槽应写入打开请求");
+    assert_eq!(
+        request.restore.follow,
+        crate::kit::image_viewer::ViewerFollow::FollowBottom
+    );
+    assert!(request.restore.input_focus);
+    crate::kit::image_viewer_host::VIEWER_OPEN_REQUEST.set(None);
+}

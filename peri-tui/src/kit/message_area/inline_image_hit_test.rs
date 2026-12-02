@@ -251,3 +251,67 @@ fn focus_restore_prefers_input_or_original_entry() {
     target.focused_entry = None;
     assert_eq!(restore_focus_slot(&target), None);
 }
+
+/// 关闭恢复规划：跟随态贴底、浏览态按 hash 回到条目偏移、认不出时不动。
+#[test]
+fn restore_plan_covers_follow_offset_and_focus() {
+    let caches = vec![cache(7, 10), cache(9, 4)];
+    let browsing = RestoreTarget {
+        follow: ViewerFollow::BrowseHistory,
+        anchor: Some(ReadingAnchorKey {
+            entry: "0:9".to_string(),
+            row: 3,
+        }),
+        focused_entry: Some(1),
+        input_focus: false,
+    };
+    assert_eq!(
+        plan_restore(&browsing, &caches),
+        RestorePlan {
+            scroll: ScrollRestore::Offset(13),
+            focus: FocusRestore::Entry(1),
+        },
+        "条目重排后按 hash 找回：起点 10 + 行 3，并恢复条目焦点"
+    );
+
+    let following = RestoreTarget {
+        follow: ViewerFollow::FollowBottom,
+        ..browsing.clone()
+    };
+    assert_eq!(
+        plan_restore(&following, &caches),
+        RestorePlan {
+            scroll: ScrollRestore::FollowBottom,
+            focus: FocusRestore::Entry(1),
+        },
+        "跟随态关闭后贴底（锚点不参与）"
+    );
+
+    let input = RestoreTarget {
+        follow: ViewerFollow::BrowseHistory,
+        anchor: None,
+        focused_entry: None,
+        input_focus: true,
+    };
+    assert_eq!(
+        plan_restore(&input, &caches),
+        RestorePlan {
+            scroll: ScrollRestore::Keep,
+            focus: FocusRestore::Input,
+        },
+        "无锚点保持当前位置，焦点回到输入区"
+    );
+
+    let lost = RestoreTarget {
+        anchor: Some(ReadingAnchorKey {
+            entry: "0:404".to_string(),
+            row: 3,
+        }),
+        ..input
+    };
+    assert_eq!(
+        plan_restore(&lost, &caches).scroll,
+        ScrollRestore::Keep,
+        "条目已消失时不补偿"
+    );
+}

@@ -420,3 +420,137 @@ fn mounted_viewer_opens_from_request_and_draws_frame() {
     NOTIFICATION.set(None);
     TERMINAL_CAPS.set(saved_caps);
 }
+
+/// 退化态（< 40×12）：没有 ×/遮罩命中区，点击任意位置仍能关闭。
+#[serial]
+#[test]
+fn degenerate_terminal_click_closes_viewer() {
+    crate::kit::atoms::init_atoms();
+    crate::i18n::init(Some("en"));
+    let mut host = ViewerHost::new();
+    let small = Rect::new(0, 0, 20, 6);
+    host.open_with_image_for_test(
+        ViewerSourceId::File("/tmp/viewer-demo.png".to_string()),
+        restore(),
+        small,
+        (10, 20),
+        caps(GraphicsProtocol::Kitty),
+        solid(80, 40),
+    );
+    assert!(host.viewer.layout().is_none(), "20×6 放不下外框与工具栏");
+    let (result, restored) = host.mouse(&down(3, 2)).into_parts();
+    assert_eq!(result, EventResult::Consumed);
+    assert_eq!(restored, Some(restore()), "退化态点击关闭并交还恢复目标");
+    assert!(!host.is_open());
+    assert!(host.swallow_release_for_test(), "关闭后松手仍被消费");
+}
+
+/// 字体变化（列数不变、`cell_px` 改变）使旧编码帧失效，缩放保留。
+#[serial]
+#[test]
+fn cell_pixel_change_invalidates_encoded_frame() {
+    crate::kit::atoms::init_atoms();
+    let mut host = open_host(caps(GraphicsProtocol::Kitty));
+    let encoder = crate::kit::image_preview::InlineImageEncoder::for_caps(
+        &caps(GraphicsProtocol::Kitty),
+        Some((10, 20)),
+    )
+    .expect("Kitty 编码器");
+    let encoded = Arc::new(
+        encoder
+            .encode_scaled((*solid(80, 40)).clone(), 8, 4)
+            .expect("编码"),
+    );
+    host.viewer
+        .install_encoded_for_test(encoded, Rect::new(10, 5, 8, 4));
+    assert!(host.viewer.current_image().is_some());
+
+    let restore = host.sync_backend(term(), Some((12, 24)), caps(GraphicsProtocol::Kitty));
+    assert!(restore.is_none(), "查看器保持打开");
+    assert!(
+        host.viewer.current_image().is_none(),
+        "字体变化后旧编码帧不得继续绘制"
+    );
+    // 适应比例随单元格像素重算（同一画布格数 → 不同像素尺寸），缩放仍在合法区间。
+    let after = host.viewer.zoom_percent().expect("缩放");
+    assert!(
+        (1..=400).contains(&after),
+        "缩放仍在适应…400% 区间：{after}"
+    );
+    assert!(host.is_open());
+}
+
+/// effect 抢占：审批/OAuth 到达时关闭查看器并交还恢复目标，
+/// 前景 atom 保持待处理；抢占帧消费掉的打开请求不会在之后重新打开。
+#[serial]
+#[test]
+fn effect_tick_preempts_for_approval_and_keeps_it_pending() {
+    crate::kit::atoms::init_atoms();
+    crate::i18n::init(Some("en"));
+    let mut host = open_host(caps(GraphicsProtocol::Kitty));
+    POPUP_KIND.set(Some(crate::kit::atoms::PopupKind::Hitl));
+    HITL_PENDING.set(Some(crate::kit::acp_types::PendingInteraction {
+        owner: Default::default(),
+        request_id_json: "req-1".to_string(),
+        payload: peri_acp_types::event_data::HitlPending {
+            tool_name: "Bash".to_string(),
+            tool_input: serde_json::json!({"command": "cargo test"}),
+            batch: None,
+        },
+    }));
+    OAUTH_INFO.set(Some(peri_acp_types::event_data::OauthNeeded {
+        server_name: "srv".to_string(),
+        auth_url: "https://example.com/oauth".to_string(),
+    }));
+    assert!(foreground_takeover());
+
+    let session = BRIDGE_RESET_COUNTER.get();
+    let outcome = host.tick(
+        session,
+        0,
+        None,
+        true,
+        term(),
+        Some((10, 20)),
+        caps(GraphicsProtocol::Kitty),
+    );
+    assert!(!host.is_open(), "前景到达时必须关闭查看器");
+    assert_eq!(outcome.restore, Some(restore()), "恢复目标原样交还");
+    assert_eq!(
+        POPUP_KIND.get(),
+        Some(crate::kit::atoms::PopupKind::Hitl),
+        "查看器不得清除审批弹窗状态"
+    );
+    assert!(HITL_PENDING.state().read().is_some(), "审批保持待处理");
+    assert!(OAUTH_INFO.state().read().is_some(), "OAuth 保持待处理");
+
+    // 抢占帧到达的打开请求同样被消费：审批结束后不会补开旧图。
+    let request = ViewerOpenRequest {
+        seq: 1,
+        source: ViewerSourceId::File("/tmp/late.png".to_string()),
+        restore: RestoreTarget::default(),
+    };
+    let _ = host.tick(
+        session,
+        1,
+        Some(&request),
+        true,
+        term(),
+        Some((10, 20)),
+        caps(GraphicsProtocol::Kitty),
+    );
+    let _ = host.tick(
+        session,
+        1,
+        Some(&request),
+        false,
+        term(),
+        Some((10, 20)),
+        caps(GraphicsProtocol::Kitty),
+    );
+    assert!(!host.is_open(), "抢占期间到达的旧请求不再打开");
+
+    POPUP_KIND.set(None);
+    HITL_PENDING.set(None);
+    OAUTH_INFO.set(None);
+}

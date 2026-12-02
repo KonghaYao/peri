@@ -20,8 +20,6 @@ use ratatui_kit::crossterm::event::{
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::buffer::Buffer;
 use ratatui_kit::ratatui::layout::Rect;
-use ratatui_kit::ratatui::style::Style;
-use unicode_width::UnicodeWidthStr;
 
 use crate::kit::atoms::{
     ACTIVE_PANEL, ASK_USER_PENDING, BRIDGE_RESET_COUNTER, HITL_PENDING, NOTIFICATION, OAUTH_INFO,
@@ -322,6 +320,43 @@ impl ViewerHost {
         }
     }
 
+    /// 一帧 effect：会话/后端同步、前景抢占、打开请求与后台结果取回。
+    ///
+    /// 抽成方法是为了让「审批/面板到达时抢占、旧请求作废、审批保持待处理」这些
+    /// effect 语义可被单测直接驱动（组件 dispatch 不公开）。参数都是 effect
+    /// 依赖的当帧快照，拆结构体只会把同一组值再包一层。
+    #[allow(clippy::too_many_arguments)]
+    fn tick(
+        &mut self,
+        session: u64,
+        request_seq: u64,
+        request: Option<&ViewerOpenRequest>,
+        foreground: bool,
+        term: Rect,
+        cell_px: Option<(u16, u16)>,
+        caps: TerminalCaps,
+    ) -> TickOutcome {
+        self.sync_session(session, request_seq);
+        let preempted = if foreground { self.preempt() } else { None };
+        if foreground
+            && let Some(request) = request
+            && request.seq > self.last_open_seq
+        {
+            self.last_open_seq = request.seq;
+        }
+        let backend_restore = self.sync_backend(term, cell_px, caps);
+        let open_restore = if !foreground {
+            request.and_then(|request| self.open_request(request, term, cell_px, caps))
+        } else {
+            None
+        };
+        let changed = self.poll();
+        TickOutcome {
+            restore: preempted.or(backend_restore).or(open_restore),
+            changed,
+        }
+    }
+
     /// effect 边界取回后台结果；返回是否有变化（需要补帧）。
     fn poll(&mut self) -> bool {
         self.viewer.poll()
@@ -330,6 +365,9 @@ impl ViewerHost {
     fn hit(&self, x: u16, y: u16) -> ViewerHit {
         match self.viewer.layout() {
             Some(layout) => layout::hit(&layout, x, y),
+            // 退化态（< 40×12）没有外框/工具栏：整块终端按遮罩命中，
+            // 点击任意位置都能关闭，不必依赖不可见的 × 按钮。
+            None if inside(self.viewer.term_rect(), x, y) => ViewerHit::Mask,
             None => ViewerHit::None,
         }
     }
@@ -440,10 +478,7 @@ impl ViewerHost {
             render::draw_viewer(buf, &self.viewer);
             return;
         }
-        let Some(key) = self.viewer.status().text_key() else {
-            return;
-        };
-        draw_centered_status(buf, term, &crate::i18n::tr(key));
+        render::draw_degenerate(buf, term, self.viewer.status());
     }
 
     #[cfg(test)]
@@ -501,6 +536,13 @@ enum ViewerPointer {
     Closed(Option<RestoreTarget>),
 }
 
+/// 一帧 effect 的结果：待发布的恢复目标 + 是否需要补帧。
+#[derive(Debug, Default)]
+struct TickOutcome {
+    restore: Option<RestoreTarget>,
+    changed: bool,
+}
+
 impl ViewerPointer {
     fn into_parts(self) -> (EventResult, Option<RestoreTarget>) {
         match self {
@@ -511,28 +553,13 @@ impl ViewerPointer {
     }
 }
 
-fn draw_centered_status(buf: &mut Buffer, term: Rect, text: &str) {
-    let text = crate::kit::image_safety::sanitize_for_terminal(text);
-    if text.is_empty() || term.width == 0 || term.height == 0 {
-        return;
-    }
-    let text = crate::truncate::truncate_to_width(&text, usize::from(term.width));
-    let width = u16::try_from(text.width()).unwrap_or(u16::MAX);
-    let x = term.x.saturating_add(term.width.saturating_sub(width) / 2);
-    let y = term.y.saturating_add(term.height / 2);
-    let color = peri_theme::atoms::THEME_ATOM
-        .state()
-        .read()
-        .semantic
-        .text
-        .secondary;
-    buf.set_stringn(
-        x,
-        y,
-        &text,
-        usize::from(term.width),
-        Style::default().fg(color),
-    );
+fn inside(rect: Rect, x: u16, y: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && x >= rect.x
+        && x < rect.right()
+        && y >= rect.y
+        && y < rect.bottom()
 }
 
 /// 前景接管判定（审批/OAuth/AskUser 与向导优先）。
@@ -575,37 +602,36 @@ pub(crate) fn mount(hooks: &mut Hooks<'_, '_>, host: State<ViewerHost>) {
     let (term_w, term_h) = hooks.use_terminal_size();
     // 后台完成写回结果队列时递增；进入 effect 依赖，保证请求完成即取回。
     let viewer_revision = request::revision();
+    // 字体/单元格像素探测：只在渲染边界读一次 `TIOCGWINSZ`，把值放进 effect
+    // 依赖。列数不变、仅字体变化的终端（Sixel 像素目标随之改变）也能触发后端
+    // 重算；`sync_backend` 用它作 `BackendKey`，旧编码帧据此失效。
+    let cell_px = crate::kit::image_preview::cell_pixel_size();
 
     let foreground = foreground_takeover();
     let request_for_effect = request_value;
     hooks.use_effect(
         move || {
             let term = Rect::new(0, 0, term_w, term_h);
-            let cell_px = crate::kit::image_preview::cell_pixel_size();
             let mut guard = host.write();
-            guard.sync_session(session, request_seq);
-            let restore = if foreground { guard.preempt() } else { None };
-            if foreground
-                && let Some(request) = &request_for_effect
-                && request.seq > guard.last_open_seq
-            {
-                guard.last_open_seq = request.seq;
-            }
-            let backend_restore = guard.sync_backend(term, cell_px, caps);
-            let mut open_restore = None;
-            if !foreground && let Some(request) = &request_for_effect {
-                open_restore = guard.open_request(request, term, cell_px, caps);
-            }
-            let changed = guard.poll();
+            let outcome = guard.tick(
+                session,
+                request_seq,
+                request_for_effect.as_ref(),
+                foreground,
+                term,
+                cell_px,
+                caps,
+            );
             drop(guard);
-            publish_restore_result(restore.or(backend_restore).or(open_restore));
-            if changed {
+            publish_restore_result(outcome.restore);
+            if outcome.changed {
                 RENDER_HEARTBEAT.set(RENDER_HEARTBEAT.get().wrapping_add(1));
             }
         },
         (
             term_w,
             term_h,
+            cell_px,
             caps,
             session,
             request_seq,

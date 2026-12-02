@@ -209,6 +209,44 @@ pub(super) fn restore_focus_slot(target: &RestoreTarget) -> Option<usize> {
     }
 }
 
+/// 关闭后滚动位置的目标（纯规划结果，写入由 [`apply_restore`] 执行）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScrollRestore {
+    FollowBottom,
+    Offset(usize),
+    /// 锚点认不出（条目被移除/替换）：保持当前位置。
+    Keep,
+}
+
+/// 关闭后焦点目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FocusRestore {
+    Entry(usize),
+    Input,
+}
+
+/// 一次关闭恢复的完整规划；`apply_restore` 只负责把它写进响应式状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RestorePlan {
+    pub scroll: ScrollRestore,
+    pub focus: FocusRestore,
+}
+
+/// 规划关闭后的滚动/焦点恢复（不写状态，单测直接锁定）。
+#[must_use]
+pub(super) fn plan_restore(target: &RestoreTarget, caches: &[VmCacheSlot]) -> RestorePlan {
+    let scroll = if target.follow == ViewerFollow::FollowBottom {
+        ScrollRestore::FollowBottom
+    } else {
+        restore_offset(target, caches).map_or(ScrollRestore::Keep, ScrollRestore::Offset)
+    };
+    let focus = match restore_focus_slot(target) {
+        Some(slot) => FocusRestore::Entry(slot),
+        None => FocusRestore::Input,
+    };
+    RestorePlan { scroll, focus }
+}
+
 /// 应用关闭结果：跟随底部或回到原条目位置，并恢复输入/条目焦点。
 pub(super) fn apply_restore(
     target: &RestoreTarget,
@@ -216,14 +254,15 @@ pub(super) fn apply_restore(
     scroll_state: &State<ScrollPos>,
     caches: &[VmCacheSlot],
 ) {
+    let plan = plan_restore(target, caches);
     *follow_bottom.write() = target.follow == ViewerFollow::FollowBottom;
-    if target.follow == ViewerFollow::FollowBottom {
-        scroll_state.write().scroll_to_bottom();
-    } else if let Some(row) = restore_offset(target, caches) {
-        scroll_state.write().set_offset(row);
+    match plan.scroll {
+        ScrollRestore::FollowBottom => scroll_state.write().scroll_to_bottom(),
+        ScrollRestore::Offset(row) => scroll_state.write().set_offset(row),
+        ScrollRestore::Keep => {}
     }
-    match restore_focus_slot(target) {
-        Some(slot) => {
+    match plan.focus {
+        FocusRestore::Entry(slot) => {
             let snapshot = VIEW_MODELS.state().read().clone();
             if slot < snapshot.items.len() {
                 super::entry_nav::set_entry_focus(&snapshot, slot);
@@ -231,7 +270,7 @@ pub(super) fn apply_restore(
                 FOCUSED_ENTRY.set(None);
             }
         }
-        None => FOCUSED_ENTRY.set(None),
+        FocusRestore::Input => FOCUSED_ENTRY.set(None),
     }
 }
 
