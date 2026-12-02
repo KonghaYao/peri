@@ -17,12 +17,12 @@ use super::{
     STATE_STORE_ENV, STORE_ENGINE_ENV,
 };
 use crate::config::{
-    ConfigError, API_KEY_ENV, BIND_ALLOW_NON_LOOPBACK_ENV, BIND_ENV, BUN_ALLOW_NON_LOOPBACK_ENV,
-    BUN_BASE_URL_ENV, BUN_BEARER_ENV, BUN_TOKEN_ENV, BUN_URL_ALIAS_ENV, DEFAULT_SSE_HEARTBEAT_MS,
-    MODEL_ENV, SSE_HEARTBEAT_MS_ENV, WORKSPACE_ROOT_ENV,
+    ConfigError, API_KEY_ENV, BIND_ALLOW_NON_LOOPBACK_ENV, BIND_ENV, DEFAULT_SSE_HEARTBEAT_MS,
+    MODEL_ENV, SANDBOX_ALLOW_NON_LOOPBACK_ENV, SANDBOX_BASE_URL_ENV, SANDBOX_BEARER_ENV,
+    SANDBOX_TOKEN_ENV, SSE_HEARTBEAT_MS_ENV, WORKSPACE_ROOT_ENV,
 };
 
-/// A named variable for the Bun bearer-token indirection.
+/// A named variable for the sandbox bearer-token indirection.
 const NAMED_TOKEN_ENV: &str = "PERI_TEST_NAMED_TOKEN";
 const NAMED_TOKEN_VALUE: &str = "named-secret-value";
 const RIVET_TOKEN_ENV_NAME: &str = "PERI_TEST_ENGINE_TOKEN";
@@ -31,7 +31,7 @@ const RIVET_TOKEN_VALUE: &str = "engine-secret-value";
 const EXTERNAL_ENDPOINT: &str = "http://10.20.30.40:6420";
 /// The compose-network spelling of the sandbox service: a DNS name on a
 /// non-loopback host.
-const NON_LOOPBACK_BUN_URL: &str = "http://peri-sandbox:8081";
+const NON_LOOPBACK_SANDBOX_URL: &str = "http://peri-sandbox:8081";
 const MACHINE_ID: &str = "0192f0c4-0000-7000-8000-0000000000aa";
 const ROOT_NAME: &str = "peri-swarm-bootstrap-test";
 /// Platform-absolute workspace root; `/tmp/...` is not absolute on Windows.
@@ -95,7 +95,11 @@ fn expect_missing(result: Result<BootstrapConfig, ConfigError>, variable: &str) 
 
 #[tokio::test]
 async fn disabled_vault_runtime_preserves_the_actor_ordinary_bridge() {
-    let config = parse(&[(BUN_BASE_URL_ENV, Some("http://127.0.0.1:8081"))]).unwrap();
+    let config = parse(&[
+        (SANDBOX_BASE_URL_ENV, Some("http://127.0.0.1:8081")),
+        (SANDBOX_TOKEN_ENV, Some("outer-secret")),
+    ])
+    .unwrap();
     let (vaults, tls) = super::vaults::runtime_config(&config).await.unwrap();
     assert!(tls.is_none());
     let actor = config.actor_config(vaults);
@@ -198,19 +202,15 @@ fn optional_model_and_settings_are_carried_verbatim() {
 }
 
 #[test]
-fn a_configured_bun_bridge_carries_the_url_and_outer_token() {
+fn a_configured_sandbox_service_carries_the_url_and_outer_token() {
     let config = parse(&[
-        (BUN_BASE_URL_ENV, Some("http://127.0.0.1:8081")),
-        (BUN_TOKEN_ENV, Some("outer-secret")),
+        (SANDBOX_BASE_URL_ENV, Some("http://127.0.0.1:8081")),
+        (SANDBOX_TOKEN_ENV, Some("outer-secret")),
     ])
     .expect("configuration");
-    let sandbox = config.sandbox.as_ref().expect("sandbox bridge");
+    let sandbox = config.sandbox.as_ref().expect("sandbox service");
     assert_eq!(sandbox.base_url.as_str(), "http://127.0.0.1:8081/");
     assert_eq!(sandbox.token.as_deref(), Some("outer-secret"));
-    assert_eq!(
-        config.bun.base_url.as_ref().map(url::Url::as_str),
-        Some("http://127.0.0.1:8081/")
-    );
     let actor = config.actor_config(Default::default());
     assert!(actor.sandbox.is_some());
     let rendered = format!("{actor:?}");
@@ -219,17 +219,27 @@ fn a_configured_bun_bridge_carries_the_url_and_outer_token() {
 }
 
 #[test]
-fn the_bun_url_alias_and_named_token_variable_are_accepted() {
+fn a_loopback_sandbox_service_without_a_token_fails_the_start() {
+    // The outer Bearer is the only authentication the service verifies, so a
+    // configured base URL is never anonymous — loopback included.
+    let reason = expect_invalid(
+        parse(&[(SANDBOX_BASE_URL_ENV, Some("http://127.0.0.1:8081"))]),
+        SANDBOX_TOKEN_ENV,
+    );
+    assert!(reason.contains(SANDBOX_BASE_URL_ENV), "{reason}");
+}
+
+#[test]
+fn the_named_token_variable_is_accepted() {
     let config = parse(&[
-        (BUN_URL_ALIAS_ENV, Some("http://127.0.0.1:8082")),
-        (BUN_BEARER_ENV, Some(NAMED_TOKEN_ENV)),
+        (SANDBOX_BASE_URL_ENV, Some("http://127.0.0.1:8082")),
+        (SANDBOX_BEARER_ENV, Some(NAMED_TOKEN_ENV)),
         (NAMED_TOKEN_ENV, Some(NAMED_TOKEN_VALUE)),
     ])
     .expect("configuration");
-    let sandbox = config.sandbox.as_ref().expect("sandbox bridge");
+    let sandbox = config.sandbox.as_ref().expect("sandbox service");
     assert_eq!(sandbox.base_url.as_str(), "http://127.0.0.1:8082/");
     assert_eq!(sandbox.token.as_deref(), Some(NAMED_TOKEN_VALUE));
-    assert_eq!(config.bun.bearer_env.as_deref(), Some(NAMED_TOKEN_ENV));
 }
 
 #[test]
@@ -240,86 +250,86 @@ fn an_unconfigured_bridge_leaves_hosted_requests_to_fail_at_session_creation() {
 }
 
 #[test]
-fn invalid_bun_token_configuration_fails_the_start() {
+fn invalid_sandbox_token_configuration_fails_the_start() {
     let reason = expect_invalid(
-        parse(&[(BUN_TOKEN_ENV, Some("outer-secret"))]),
-        BUN_TOKEN_ENV,
+        parse(&[(SANDBOX_TOKEN_ENV, Some("outer-secret"))]),
+        SANDBOX_TOKEN_ENV,
     );
-    assert!(reason.contains(BUN_BASE_URL_ENV), "{reason}");
+    assert!(reason.contains(SANDBOX_BASE_URL_ENV), "{reason}");
 
     let reason = expect_invalid(
         parse(&[
-            (BUN_BASE_URL_ENV, Some("http://127.0.0.1:8081")),
-            (BUN_TOKEN_ENV, Some("outer secret")),
+            (SANDBOX_BASE_URL_ENV, Some("http://127.0.0.1:8081")),
+            (SANDBOX_TOKEN_ENV, Some("outer secret")),
         ]),
-        BUN_TOKEN_ENV,
+        SANDBOX_TOKEN_ENV,
     );
     assert!(reason.contains("whitespace"), "{reason}");
 
     let reason = expect_invalid(
         parse(&[
-            (BUN_BASE_URL_ENV, Some("http://127.0.0.1:8081")),
-            (BUN_TOKEN_ENV, Some("outer-secret")),
-            (BUN_BEARER_ENV, Some(NAMED_TOKEN_ENV)),
+            (SANDBOX_BASE_URL_ENV, Some("http://127.0.0.1:8081")),
+            (SANDBOX_TOKEN_ENV, Some("outer-secret")),
+            (SANDBOX_BEARER_ENV, Some(NAMED_TOKEN_ENV)),
         ]),
-        BUN_TOKEN_ENV,
+        SANDBOX_TOKEN_ENV,
     );
-    assert!(reason.contains(BUN_BEARER_ENV), "{reason}");
+    assert!(reason.contains(SANDBOX_BEARER_ENV), "{reason}");
 
     // The named token variable must be set.
     let reason = expect_invalid(
         parse(&[
-            (BUN_BASE_URL_ENV, Some("http://127.0.0.1:8081")),
-            (BUN_BEARER_ENV, Some("PERI_TEST_MISSING_OUTER_TOKEN")),
+            (SANDBOX_BASE_URL_ENV, Some("http://127.0.0.1:8081")),
+            (SANDBOX_BEARER_ENV, Some("PERI_TEST_MISSING_OUTER_TOKEN")),
         ]),
-        BUN_BEARER_ENV,
+        SANDBOX_BEARER_ENV,
     );
     assert!(reason.contains("PERI_TEST_MISSING_OUTER_TOKEN"), "{reason}");
 }
 
 #[test]
-fn a_non_loopback_bun_bridge_requires_the_outer_token() {
+fn a_non_loopback_sandbox_service_requires_the_outer_token() {
     // Without the opt-in the URL itself is rejected, before the token rule.
     let reason = expect_invalid(
-        parse(&[(BUN_BASE_URL_ENV, Some(NON_LOOPBACK_BUN_URL))]),
-        BUN_BASE_URL_ENV,
+        parse(&[(SANDBOX_BASE_URL_ENV, Some(NON_LOOPBACK_SANDBOX_URL))]),
+        SANDBOX_BASE_URL_ENV,
     );
-    assert!(reason.contains(BUN_ALLOW_NON_LOOPBACK_ENV), "{reason}");
+    assert!(reason.contains(SANDBOX_ALLOW_NON_LOOPBACK_ENV), "{reason}");
 
-    // An opted-in bridge without a token would be an unauthenticated sandbox
-    // executor: the outer Bearer is the only credential the bridge verifies.
+    // An opted-in service without a token would be an unauthenticated sandbox
+    // executor: the outer Bearer is the only credential the service verifies.
     let reason = expect_invalid(
         parse(&[
-            (BUN_BASE_URL_ENV, Some(NON_LOOPBACK_BUN_URL)),
-            (BUN_ALLOW_NON_LOOPBACK_ENV, Some("1")),
+            (SANDBOX_BASE_URL_ENV, Some(NON_LOOPBACK_SANDBOX_URL)),
+            (SANDBOX_ALLOW_NON_LOOPBACK_ENV, Some("1")),
         ]),
-        BUN_TOKEN_ENV,
+        SANDBOX_TOKEN_ENV,
     );
-    assert!(reason.contains(NON_LOOPBACK_BUN_URL), "{reason}");
-    assert!(reason.contains(BUN_TOKEN_ENV), "{reason}");
-    assert!(reason.contains(BUN_BEARER_ENV), "{reason}");
+    assert!(reason.contains(SANDBOX_BASE_URL_ENV), "{reason}");
+    assert!(reason.contains(SANDBOX_TOKEN_ENV), "{reason}");
+    assert!(reason.contains(SANDBOX_BEARER_ENV), "{reason}");
 }
 
 #[test]
-fn an_opted_in_non_loopback_bun_bridge_carries_the_token_without_rendering_it() {
+fn an_opted_in_non_loopback_sandbox_service_carries_the_token_without_rendering_it() {
     for token_overrides in [
-        vec![(BUN_TOKEN_ENV, Some("outer-secret"))],
+        vec![(SANDBOX_TOKEN_ENV, Some("outer-secret"))],
         vec![
-            (BUN_BEARER_ENV, Some(NAMED_TOKEN_ENV)),
+            (SANDBOX_BEARER_ENV, Some(NAMED_TOKEN_ENV)),
             (NAMED_TOKEN_ENV, Some(NAMED_TOKEN_VALUE)),
         ],
     ] {
         let mut overrides = vec![
-            (BUN_BASE_URL_ENV, Some(NON_LOOPBACK_BUN_URL)),
-            (BUN_ALLOW_NON_LOOPBACK_ENV, Some("1")),
+            (SANDBOX_BASE_URL_ENV, Some(NON_LOOPBACK_SANDBOX_URL)),
+            (SANDBOX_ALLOW_NON_LOOPBACK_ENV, Some("1")),
         ];
         overrides.extend(token_overrides);
 
-        let config = parse(&overrides).expect("opted-in bridge");
-        let sandbox = config.sandbox.as_ref().expect("sandbox bridge");
+        let config = parse(&overrides).expect("opted-in service");
+        let sandbox = config.sandbox.as_ref().expect("sandbox service");
         assert_eq!(
             sandbox.base_url.as_str(),
-            format!("{NON_LOOPBACK_BUN_URL}/")
+            format!("{NON_LOOPBACK_SANDBOX_URL}/")
         );
         assert!(sandbox.token.is_some());
         let rendered = format!("{sandbox:?} {config:?}");
@@ -329,14 +339,13 @@ fn an_opted_in_non_loopback_bun_bridge_carries_the_token_without_rendering_it() 
 }
 
 #[test]
-fn a_loopback_bun_bridge_still_starts_without_a_token() {
-    // Loopback keeps the historical shape: the bridge is only reachable from
-    // this host, so the token stays optional.
-    let config =
-        parse(&[(BUN_BASE_URL_ENV, Some("http://127.0.0.1:8081"))]).expect("loopback bridge");
-    let sandbox = config.sandbox.as_ref().expect("sandbox bridge");
-    assert!(sandbox.token.is_none());
-    assert_eq!(sandbox.base_url.as_str(), "http://127.0.0.1:8081/");
+fn a_loopback_sandbox_service_still_requires_the_outer_token() {
+    // The native service authenticates every route, loopback included.
+    let reason = expect_invalid(
+        parse(&[(SANDBOX_BASE_URL_ENV, Some("http://127.0.0.1:8081"))]),
+        SANDBOX_TOKEN_ENV,
+    );
+    assert!(reason.contains(SANDBOX_BASE_URL_ENV), "{reason}");
 }
 
 #[test]

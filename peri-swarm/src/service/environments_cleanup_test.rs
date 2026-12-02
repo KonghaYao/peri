@@ -1,54 +1,115 @@
 use std::sync::Arc;
 
-use axum::extract::State;
-use axum::http::{StatusCode, Uri};
-use axum::routing::{delete, post};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::routing::{post, put};
 use axum::{Json, Router};
+use base64::Engine as _;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use crate::actor::service::{AcpSwarmService, ActorServiceConfig};
 use crate::domain::{
-    EnvironmentKind, EnvironmentRef, ErrorCode, ErrorKind, LogicalId, SessionState, SwarmError,
+    EnvironmentKind, EnvironmentRef, ErrorCode, ErrorKind, ItemOrder, LogicalId, SessionState,
+    SwarmError,
 };
-use crate::sandbox::{BunSandboxClient, SandboxClientConfig};
+use crate::sandbox::{SandboxClient, SandboxClientConfig};
 use crate::service::{CreateSessionCommand, SwarmService, UpdateField};
 use crate::store::{MemorySwarmStore, SwarmBindingRow, SwarmSessionRow, SwarmStore};
+
+const WORKSPACE_HEADER: &str = "x-peri-sandbox-workspace";
 
 #[derive(Default)]
 struct BridgeCalls {
     reservations: Mutex<Vec<String>>,
     deletes: Mutex<Vec<Uri>>,
+    stops: Mutex<Vec<Uri>>,
 }
 
-async fn reserve(State(calls): State<Arc<BridgeCalls>>, Json(body): Json<Value>) -> Json<Value> {
-    let id = body["logicalEnvId"].as_str().unwrap();
-    assert_eq!(body["lazy"], true);
-    calls.reservations.lock().push(id.to_owned());
-    Json(json!({ "sandbox": {
-        "logicalEnvId": id,
-        "sandboxId": "sbx_00000000000000000000000000000000",
-        "workspacePath": "/sandbox/workspace",
-        "state": "reserved",
-        "runId": null
-    } }))
+fn sandbox_id(environment: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("peri-sandbox-session:{environment}"));
+    let hex: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("sbx_{hex}")
+}
+
+fn view(id: &str, state: &str, has_started: bool, host: Option<&str>) -> Value {
+    let mcp_url = (state == "ready").then(|| {
+        format!(
+            "http://{}/v1/sandboxes/{id}/mcp",
+            host.unwrap_or("127.0.0.1")
+        )
+    });
+    json!({
+        "sandbox_id": id,
+        "profile": "default",
+        "source": "peri-swarm",
+        "state": state,
+        "has_started": has_started,
+        "mcp_url": mcp_url,
+    })
+}
+
+fn workspace_headers(id: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let path = format!("/sandbox/{id}/workspace");
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(path.as_bytes());
+    headers.insert(
+        WORKSPACE_HEADER,
+        HeaderValue::from_str(&encoded).expect("workspace header"),
+    );
+    headers
+}
+
+async fn reserve(
+    State(calls): State<Arc<BridgeCalls>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> (StatusCode, HeaderMap, Json<Value>) {
+    assert_eq!(body["profile"], json!("default"));
+    calls.reservations.lock().push(id.clone());
+    (
+        StatusCode::CREATED,
+        workspace_headers(&id),
+        Json(view(&id, "stopped", false, None)),
+    )
+}
+
+async fn start(Path(id): Path<String>, headers: axum::http::HeaderMap) -> (HeaderMap, Json<Value>) {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    (
+        workspace_headers(&id),
+        Json(view(&id, "ready", true, host.as_deref())),
+    )
 }
 
 async fn close(State(calls): State<Arc<BridgeCalls>>, uri: Uri) -> StatusCode {
+    calls.stops.lock().push(uri);
+    StatusCode::INTERNAL_SERVER_ERROR
+}
+
+async fn delete_data(State(calls): State<Arc<BridgeCalls>>, uri: Uri) -> StatusCode {
     calls.deletes.lock().push(uri);
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
-async fn start_bridge() -> (BunSandboxClient, Arc<BridgeCalls>) {
+async fn start_bridge() -> (SandboxClient, Arc<BridgeCalls>) {
     let calls = Arc::new(BridgeCalls::default());
     let router = Router::new()
-        .route("/v1/sandboxes", post(reserve))
-        .route("/v1/sandboxes/{id}", delete(close))
+        .route("/v1/sandboxes/{id}", put(reserve).delete(delete_data))
+        .route("/v1/sandboxes/{id}/start", post(start))
+        .route("/v1/sandboxes/{id}/stop", post(close))
         .with_state(Arc::clone(&calls));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let client = BunSandboxClient::new(SandboxClientConfig {
+    let client = SandboxClient::new(SandboxClientConfig {
         base_url: format!("http://{addr}").parse().unwrap(),
         token: None,
     });
@@ -67,16 +128,24 @@ async fn assert_reservation_cleanup(
     };
     // Environment creation compensates by deleting the empty partition;
     // session creation only stops and keeps the workspace.
-    let path = if delete_data {
-        format!("/v1/sandboxes/{id}?deleteData=true")
+    if delete_data {
+        assert_eq!(
+            calls.deletes.lock().as_slice(),
+            &[format!("/v1/sandboxes/{id}").parse::<Uri>().unwrap()]
+        );
+        assert!(calls.stops.lock().is_empty());
     } else {
-        format!("/v1/sandboxes/{id}")
-    };
-    assert_eq!(
-        calls.deletes.lock().as_slice(),
-        &[path.parse::<Uri>().unwrap()]
-    );
-    assert!(store.swarm_get_binding(&id).await.unwrap().is_none());
+        assert_eq!(
+            calls.stops.lock().as_slice(),
+            &[format!("/v1/sandboxes/{id}/stop").parse::<Uri>().unwrap()]
+        );
+        assert!(calls.deletes.lock().is_empty());
+    }
+    assert!(store
+        .swarm_list_bindings(None, ItemOrder::Asc, 10)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 fn assert_store_error(error: SwarmError, operation: &str) {
@@ -120,9 +189,10 @@ async fn test_create_session_keeps_sandbox_when_absence_cannot_prove_the_commit_
     assert_store_error(error, "upsert_session");
     // 复核读走另一条连接、不等进行中的 COMMIT：Ok(None) 不能证明回滚。
     assert!(
-        calls.deletes.lock().is_empty(),
+        calls.stops.lock().is_empty(),
         "无法证明 COMMIT 回滚时不得关闭沙箱"
     );
+    assert!(calls.deletes.lock().is_empty());
     assert!(store
         .swarm_get_session(id.as_str())
         .await
@@ -151,7 +221,7 @@ fn hosted_create_command(logical_id: &LogicalId, cwd: std::path::PathBuf) -> Cre
     }
 }
 
-fn hosted_service(store: &Arc<MemorySwarmStore>, client: BunSandboxClient) -> AcpSwarmService {
+fn hosted_service(store: &Arc<MemorySwarmStore>, client: SandboxClient) -> AcpSwarmService {
     AcpSwarmService::new(
         store.clone(),
         ActorServiceConfig {
@@ -215,19 +285,14 @@ async fn test_create_session_keeps_sandbox_when_the_hosted_commit_landed_despite
         .unwrap_err();
 
     assert_store_error(error, "upsert_session");
-    let environment_id = calls.reservations.lock()[0].clone();
-    assert_eq!(
-        store
-            .swarm_get_session(id.as_str())
-            .await
-            .unwrap()
-            .unwrap()
-            .environment
-            .id
-            .as_deref(),
-        Some(environment_id.as_str()),
-        "已提交的 Creating 行必须引用本次预留的环境"
-    );
+    let environment_id = store
+        .swarm_get_session(id.as_str())
+        .await
+        .unwrap()
+        .unwrap()
+        .environment
+        .id
+        .expect("已提交的 Creating 行必须引用本次预留的环境");
     assert!(
         store
             .swarm_get_binding(&environment_id)
@@ -237,7 +302,7 @@ async fn test_create_session_keeps_sandbox_when_the_hosted_commit_landed_despite
         "已提交的 binding 必须保留"
     );
     assert!(
-        calls.deletes.lock().is_empty(),
+        calls.stops.lock().is_empty() && calls.deletes.lock().is_empty(),
         "持久化可能已成功时不得关闭沙箱"
     );
 }
@@ -260,9 +325,10 @@ async fn test_create_session_keeps_sandbox_when_the_recheck_read_fails() {
 
     assert_store_error(error, "upsert_session");
     assert!(
-        calls.deletes.lock().is_empty(),
+        calls.stops.lock().is_empty(),
         "无法确认行不存在时不得关闭沙箱"
     );
+    assert!(calls.deletes.lock().is_empty());
     assert!(
         store.swarm_get_session(id.as_str()).await.is_err(),
         "复核读故障是本用例的前提"
@@ -291,12 +357,13 @@ async fn test_create_session_releases_the_reservation_when_the_visible_row_belon
     assert_store_error(error, "upsert_session");
     let environment_id = calls.reservations.lock()[0].clone();
     assert_eq!(
-        calls.deletes.lock().as_slice(),
-        &[format!("/v1/sandboxes/{environment_id}")
+        calls.stops.lock().as_slice(),
+        &[format!("/v1/sandboxes/{environment_id}/stop")
             .parse::<Uri>()
             .unwrap()],
         "行引用其它环境时本次预留必须释放"
     );
+    assert!(calls.deletes.lock().is_empty());
     assert_eq!(
         store
             .swarm_get_session(id.as_str())
@@ -328,12 +395,13 @@ async fn test_create_session_releases_the_reservation_after_a_deterministic_conf
     assert_eq!(error.code(), ErrorCode::IdentityConflict);
     let environment_id = calls.reservations.lock()[0].clone();
     assert_eq!(
-        calls.deletes.lock().as_slice(),
-        &[format!("/v1/sandboxes/{environment_id}")
+        calls.stops.lock().as_slice(),
+        &[format!("/v1/sandboxes/{environment_id}/stop")
             .parse::<Uri>()
             .unwrap()],
         "确定性回滚必须释放本次预留"
     );
+    assert!(calls.deletes.lock().is_empty());
 }
 
 #[tokio::test]
@@ -355,11 +423,12 @@ async fn test_delete_session_stops_the_sandbox_when_the_binding_is_gone() {
     service.delete_session(&id).await.unwrap();
 
     assert_eq!(
-        calls.deletes.lock().as_slice(),
-        &[format!("/v1/sandboxes/{environment_id}")
+        calls.stops.lock().as_slice(),
+        &[format!("/v1/sandboxes/{}/stop", sandbox_id(environment_id))
             .parse::<Uri>()
             .unwrap()]
     );
+    assert!(calls.deletes.lock().is_empty());
     assert!(store
         .swarm_get_binding(environment_id)
         .await
@@ -390,7 +459,7 @@ async fn test_delete_session_keeps_the_sandbox_when_the_binding_moved_to_another
     service.delete_session(&id).await.unwrap();
 
     assert!(
-        calls.deletes.lock().is_empty(),
+        calls.stops.lock().is_empty() && calls.deletes.lock().is_empty(),
         "改派给存活会话的 binding 仍在使用沙箱"
     );
     assert_eq!(
@@ -430,7 +499,7 @@ async fn test_delete_session_keeps_the_sandbox_when_a_same_id_replacement_reoccu
     service.delete_session(&id).await.unwrap();
 
     assert!(
-        calls.deletes.lock().is_empty(),
+        calls.stops.lock().is_empty() && calls.deletes.lock().is_empty(),
         "替换会话重新占用的沙箱不得关闭"
     );
     assert_eq!(

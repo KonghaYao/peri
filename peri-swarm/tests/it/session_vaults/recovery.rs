@@ -473,7 +473,7 @@ async fn opened_vault_needs_offline_drain_before_another_owner_can_recover() {
         drain
             .session(fixture.store.as_ref(), &fixture.config.vaults, &logical_id)
             .await
-            .expect_err("Bun 未确认排空不能解锁")
+            .expect_err("沙箱服务未确认排空不能解锁")
             .code(),
         UNAVAILABLE
     );

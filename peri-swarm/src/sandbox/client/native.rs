@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 use super::*;
 
 pub(super) fn sandbox_id(environment: &str) -> String {
-    // Preserve the ID of a Bun/#660 workspace during an offline import.
+    // Deterministic identity shared with the Rust sandbox service so an
+    // existing workspace directory keeps the same sandbox ID.
     let digest = Sha256::digest(format!("peri-sandbox-session:{environment}"));
     let hex: String = digest[..16]
         .iter()
@@ -59,7 +60,7 @@ pub(super) fn read_problem(bytes: &[u8]) -> (String, String) {
     (code.to_owned(), detail.to_owned())
 }
 
-impl BunSandboxClient {
+impl SandboxClient {
     pub(super) fn native_url(&self, id: &str, suffix: &str) -> Result<Url, SandboxClientError> {
         if !is_sandbox_id(id) {
             return Err(SandboxClientError::Invalid(

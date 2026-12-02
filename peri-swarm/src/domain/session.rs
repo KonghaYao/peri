@@ -255,8 +255,8 @@ impl SessionStatus {
 /// Environment requested/allotted for a session.
 ///
 /// `none` runs without a session workspace. `openai_hosted` reserves a sandbox
-/// in the local Bun bridge and injects its `workspace` MCP entry (S8a3a); the
-/// sandbox is started lazily by the first real MCP request, not by the gateway.
+/// in the local sandbox service and injects its `workspace` MCP entry (S8a3a);
+/// the sandbox is started lazily by the first real MCP request, not by the gateway.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvironmentKind {

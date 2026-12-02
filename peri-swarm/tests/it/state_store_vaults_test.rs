@@ -19,9 +19,6 @@ use crate::state_store_support::{
     connect, quote, required_env, state_store_config, workspace, MACHINE_ID,
 };
 
-#[cfg(unix)]
-mod production;
-
 const ENABLED: &str = "PERI_SWARM_VAULTS_ENABLED";
 const KEY: &str = "PERI_SWARM_VAULT_KEY";
 const NEXT_ENV: &str = "PERI_SWARM_VAULT_NEXT_KEY_ENV";

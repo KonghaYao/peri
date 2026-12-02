@@ -821,8 +821,8 @@ async fn event_submission_is_idempotent_and_conflicts_are_visible() {
     assert_eq!(value["error"]["code"], json!("unknown_field"));
 }
 
-/// The fake records `openai_hosted` without contacting Bun, so this exercises
-/// the same item path the actor uses for hosted sessions.
+/// The fake records `openai_hosted` without contacting the sandbox service, so
+/// this exercises the same item path the actor uses for hosted sessions.
 #[tokio::test]
 async fn hosted_session_items_carry_user_and_assistant_frames() {
     let harness = harness();

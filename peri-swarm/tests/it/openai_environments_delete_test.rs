@@ -1,4 +1,5 @@
 use super::*;
+use axum::http::Uri;
 
 impl Harness {
     async fn delete_environment(&self, id: &str) -> (StatusCode, Value) {
@@ -15,8 +16,8 @@ impl Harness {
 #[tokio::test]
 async fn test_delete_environment_removes_the_sentinel_only_once() {
     let root = tempfile::tempdir().unwrap();
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some(&bun_url));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&sandbox_url));
     let id = harness.create_default_environment().await;
     assert_eq!(
         harness
@@ -45,27 +46,31 @@ async fn test_delete_environment_removes_the_sentinel_only_once() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(value["error"]["code"], "unknown_environment");
     assert_eq!(
-        stub.closes.lock().as_slice(),
-        &[format!("/v1/sandboxes/{id}").parse::<Uri>().unwrap()]
+        stub.stops.lock().as_slice(),
+        &[
+            format!("/v1/sandboxes/{}/stop", SandboxStub::sandbox_id_for(&id))
+                .parse::<Uri>()
+                .unwrap()
+        ]
     );
 }
 
 #[tokio::test]
-async fn test_delete_environment_refuses_unknown_id_before_contacting_bridge() {
+async fn test_delete_environment_refuses_unknown_id_before_contacting_service() {
     let root = tempfile::tempdir().unwrap();
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some(&bun_url));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&sandbox_url));
     let (status, value) = harness.delete_environment("env_unknown").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(value["error"]["code"], "unknown_environment");
-    assert!(stub.closes.lock().is_empty());
+    assert!(stub.stops.lock().is_empty());
 }
 
 #[tokio::test]
 async fn test_delete_environment_in_use_does_not_stop_it() {
     let root = tempfile::tempdir().unwrap();
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some(&bun_url));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&sandbox_url));
     let id = harness.create_default_environment().await;
     let (status, value) = harness
         .create_session(
@@ -83,14 +88,14 @@ async fn test_delete_environment_in_use_does_not_stop_it() {
         .await
         .unwrap()
         .is_some());
-    assert!(stub.closes.lock().is_empty());
+    assert!(stub.stops.lock().is_empty());
 }
 
 #[tokio::test]
 async fn test_delete_environment_bridge_failure_preserves_binding_for_retry() {
     let root = tempfile::tempdir().unwrap();
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some(&bun_url));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&sandbox_url));
     let id = harness.create_default_environment().await;
     let binding = harness.store.swarm_get_binding(&id).await.unwrap().unwrap();
     for bridge_status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::NOT_FOUND] {
@@ -112,7 +117,7 @@ async fn test_delete_environment_bridge_failure_preserves_binding_for_retry() {
         .await
         .unwrap()
         .is_none());
-    assert_eq!(stub.closes.lock().len(), 3);
+    assert_eq!(stub.stops.lock().len(), 3);
 }
 
 #[tokio::test]
@@ -122,7 +127,7 @@ async fn test_delete_environment_without_a_bridge_keeps_the_binding() {
     let binding = peri_swarm::store::SwarmBindingRow {
         logical_env_id: id.into(),
         logical_id: String::new(),
-        sandbox_id: BunStub::sandbox_id_for(id),
+        sandbox_id: SandboxStub::sandbox_id_for(id),
         workspace_path: "/sandbox/workspace".into(),
         sandbox_root: "/sandbox".into(),
         settings_profile: None,
@@ -149,8 +154,8 @@ async fn test_delete_environment_without_a_bridge_keeps_the_binding() {
 #[tokio::test]
 async fn test_delete_environment_clears_lost_bridge_binding() {
     let root = tempfile::tempdir().unwrap();
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some(&bun_url));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some(&sandbox_url));
     let id = harness.create_default_environment().await;
     stub.lose(&id);
     let (status, value) = harness.delete_environment(&id).await;
@@ -162,5 +167,5 @@ async fn test_delete_environment_clears_lost_bridge_binding() {
         .await
         .unwrap()
         .is_none());
-    assert_eq!(stub.closes.lock().len(), 1);
+    assert_eq!(stub.stops.lock().len(), 1);
 }

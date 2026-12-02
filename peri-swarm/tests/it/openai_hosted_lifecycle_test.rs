@@ -7,12 +7,12 @@ impl Harness {
     }
 }
 
-/// [回归测试] 预留时的 `runId` 不能代表沙箱后来启动的运行实例。
+/// [回归测试] 会话 retrieve 投影服务的实时状态，但不改写持久行。
 #[tokio::test]
-async fn test_session_retrieve_reports_live_state_and_run_id_only_for_get() {
+async fn test_session_retrieve_reports_live_state_without_persisting_it() {
     let root = tempfile::tempdir().unwrap();
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some((&bun_url, Some(OUTER_TOKEN))));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
     let id = harness.create_hosted("agent-live").await;
     let mut binding = harness.store.swarm_get_binding(&id).await.unwrap().unwrap();
     binding.last_run_id = Some("run-persisted".into());
@@ -23,26 +23,28 @@ async fn test_session_retrieve_reports_live_state_and_run_id_only_for_get() {
         .unwrap();
     assert!(stub.observes.lock().is_empty());
     let cases = [
-        ("reserved", json!("cold"), Value::Null),
-        ("starting", json!("starting"), json!("run-first")),
-        ("ready", json!("ready"), json!("run-second")),
-        ("stopping", json!("stopped"), json!("run-second")),
-        ("stopped", json!("stopped"), Value::Null),
-        ("failed", json!("failed"), Value::Null),
-        ("future-state", Value::Null, Value::Null),
+        // Never started: the service reports `stopped` with `has_started=false`,
+        // which is a reservation the actor projects as cold.
+        ("stopped", false, json!("cold")),
+        ("starting", true, json!("starting")),
+        ("ready", true, json!("ready")),
+        ("stopping", true, json!("stopped")),
+        ("stopped", true, json!("stopped")),
+        ("failed", true, json!("failed")),
+        ("future-state", true, Value::Null),
     ];
     let observation_count = cases.len();
-    for (bridge_state, expected, run_id) in cases {
-        {
-            let mut views = stub.sandboxes.lock();
-            let sandbox = &mut views.get_mut(&id).unwrap()["sandbox"];
-            sandbox["state"] = json!(bridge_state);
-            sandbox["runId"] = run_id.clone();
-        }
+    for (service_state, started, expected) in cases {
+        stub.set_started(&id, started);
+        stub.set_state(&id, service_state);
         let (status, value) = harness.get_session("agent-live").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["sandbox"]["state"], expected);
-        assert_eq!(value["sandbox"]["runId"], run_id);
+        assert_eq!(
+            value["sandbox"]["runId"],
+            Value::Null,
+            "native observations carry no run id: {value}"
+        );
         assert_eq!(value["sandbox"]["sandboxId"], binding.sandbox_id);
         assert_eq!(value["sandbox"]["workspacePath"], binding.workspace_path);
     }
@@ -57,10 +59,21 @@ async fn test_session_retrieve_reports_live_state_and_run_id_only_for_get() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(unchanged["sandbox"]["state"], Value::Null);
     assert_eq!(unchanged["sandbox"]["runId"], "run-persisted");
+    let observed: Vec<String> = stub
+        .observes
+        .lock()
+        .iter()
+        .map(|call| call.path.clone())
+        .collect();
     assert_eq!(
-        stub.observes.lock().as_slice(),
-        vec![id.clone(); observation_count]
+        observed,
+        vec![format!("/v1/sandboxes/{}", binding.sandbox_id); observation_count]
     );
+    assert!(stub
+        .observes
+        .lock()
+        .iter()
+        .all(|call| call.authorization == Some(format!("Bearer {OUTER_TOKEN}"))));
     assert_eq!(
         harness.store.swarm_get_binding(&id).await.unwrap(),
         Some(binding)
@@ -68,29 +81,36 @@ async fn test_session_retrieve_reports_live_state_and_run_id_only_for_get() {
 }
 
 #[tokio::test]
-async fn test_session_retrieve_falls_back_when_bridge_observation_fails() {
+async fn test_session_retrieve_falls_back_when_service_observation_fails() {
     let root = tempfile::tempdir().unwrap();
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some((&bun_url, Some(OUTER_TOKEN))));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
     let id = harness.create_hosted("agent-degraded").await;
     let mut binding = harness.store.swarm_get_binding(&id).await.unwrap().unwrap();
     binding.last_run_id = Some("run-persisted".into());
+    let sandbox_id = binding.sandbox_id.clone();
     harness.store.swarm_put_binding(binding).await.unwrap();
-    for bridge_status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::NOT_FOUND] {
-        *stub.observation_error.lock() = Some(bridge_status);
+    for service_status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::NOT_FOUND] {
+        *stub.observation_error.lock() = Some(service_status);
         let (status, value) = harness.get_session("agent-degraded").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["sandbox"]["state"], Value::Null);
         assert_eq!(value["sandbox"]["runId"], "run-persisted");
     }
-    assert_eq!(stub.observes.lock().as_slice(), &[id.clone(), id]);
+    let observed: Vec<String> = stub
+        .observes
+        .lock()
+        .iter()
+        .map(|call| call.path.clone())
+        .collect();
+    assert_eq!(observed, vec![format!("/v1/sandboxes/{sandbox_id}"); 2]);
 }
 
 #[tokio::test]
-async fn test_session_retrieve_rejects_mismatched_or_incomplete_bridge_identity() {
+async fn test_session_retrieve_rejects_mismatched_or_incomplete_service_identity() {
     let root = tempfile::tempdir().unwrap();
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some((&bun_url, Some(OUTER_TOKEN))));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
     let id = harness.create_hosted("agent-bound").await;
     let mut binding = harness.store.swarm_get_binding(&id).await.unwrap().unwrap();
     binding.last_run_id = Some("run-persisted".into());
@@ -100,46 +120,58 @@ async fn test_session_retrieve_rejects_mismatched_or_incomplete_bridge_identity(
         .await
         .unwrap();
 
-    let mut valid = stub.sandboxes.lock()[&id].clone();
-    valid["sandbox"]["state"] = json!("ready");
-    valid["sandbox"]["runId"] = json!("run-live");
+    let other = SandboxStub::sandbox_id_for("other-identity");
     let cases = [
-        ("logicalEnvId", Some(json!("env_other"))),
         (
             "sandboxId",
-            Some(json!(BunStub::sandbox_id_for("other-identity"))),
+            crate::sandbox_stub::Override {
+                view_sandbox_id: Some(other.clone()),
+                ..Default::default()
+            },
         ),
         (
             "workspacePath",
-            Some(json!(format!("{}/.", binding.workspace_path))),
+            crate::sandbox_stub::Override {
+                workspace: Some(root.path().join(&other).join("workspace")),
+                ..Default::default()
+            },
         ),
-        ("runId", None),
-        ("runId", Some(json!(42))),
+        (
+            "relative workspacePath",
+            crate::sandbox_stub::Override {
+                workspace: Some(std::path::PathBuf::from("relative/workspace")),
+                ..Default::default()
+            },
+        ),
+        (
+            "missing workspace header",
+            crate::sandbox_stub::Override {
+                omit_workspace_header: true,
+                ..Default::default()
+            },
+        ),
     ];
     let case_count = cases.len();
-    for (key, replacement) in cases {
-        let mut view = valid.clone();
-        let sandbox = view["sandbox"].as_object_mut().unwrap();
-        match replacement {
-            Some(value) => {
-                sandbox.insert(key.into(), value);
-            }
-            None => {
-                sandbox.remove(key);
-            }
-        }
-        stub.sandboxes.lock().insert(id.clone(), view);
+    for (case, value) in cases {
+        stub.set_override(&id, value);
         let (status, value) = harness.get_session("agent-bound").await;
-        assert_eq!(status, StatusCode::OK, "{key}");
-        assert_eq!(value["sandbox"]["state"], Value::Null, "{key}");
-        assert_eq!(value["sandbox"]["runId"], "run-persisted", "{key}");
+        assert_eq!(status, StatusCode::OK, "{case}");
+        assert_eq!(value["sandbox"]["state"], Value::Null, "{case}");
+        assert_eq!(value["sandbox"]["runId"], "run-persisted", "{case}");
         assert_eq!(value["sandbox"]["logicalEnvId"], id);
         assert_eq!(value["sandbox"]["sandboxId"], binding.sandbox_id);
         assert_eq!(value["sandbox"]["workspacePath"], binding.workspace_path);
     }
+    stub.clear_override(&id);
+    let observed: Vec<String> = stub
+        .observes
+        .lock()
+        .iter()
+        .map(|call| call.path.clone())
+        .collect();
     assert_eq!(
-        stub.observes.lock().as_slice(),
-        vec![id.clone(); case_count]
+        observed,
+        vec![format!("/v1/sandboxes/{}", binding.sandbox_id); case_count]
     );
     assert_eq!(
         harness.store.swarm_get_binding(&id).await.unwrap(),
@@ -148,29 +180,37 @@ async fn test_session_retrieve_rejects_mismatched_or_incomplete_bridge_identity(
 }
 
 #[tokio::test]
-async fn test_session_retrieve_marks_a_missing_bridge_entry_failed() {
+async fn test_session_retrieve_marks_a_missing_service_entry_failed() {
     let root = tempfile::tempdir().unwrap();
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some((&bun_url, Some(OUTER_TOKEN))));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
     let id = harness.create_hosted("agent-missing").await;
     let mut binding = harness.store.swarm_get_binding(&id).await.unwrap().unwrap();
     binding.last_run_id = Some("run-persisted".into());
+    let sandbox_id = binding.sandbox_id.clone();
     harness.store.swarm_put_binding(binding).await.unwrap();
-    stub.sandboxes.lock().remove(&id);
+    stub.lose(&id);
     let (status, value) = harness.get_session("agent-missing").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(value["sandbox"]["state"], "failed");
     assert_eq!(value["sandbox"]["runId"], "run-persisted");
-    assert_eq!(stub.observes.lock().as_slice(), &[id]);
+    let observed: Vec<String> = stub
+        .observes
+        .lock()
+        .iter()
+        .map(|call| call.path.clone())
+        .collect();
+    assert_eq!(observed, vec![format!("/v1/sandboxes/{sandbox_id}")]);
 }
 
 /// [回归测试] 删除最后一个会话后，旧实现未停止对应沙箱。
 #[tokio::test]
 async fn test_delete_hosted_session_stops_its_sandbox_once() {
     let root = tempfile::tempdir().unwrap();
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some((&bun_url, Some(OUTER_TOKEN))));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
     let id = harness.create_hosted("agent-delete").await;
+    let binding = harness.store.swarm_get_binding(&id).await.unwrap().unwrap();
     let (status, value) = harness.delete_session("agent-delete").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -181,11 +221,17 @@ async fn test_delete_hosted_session_stops_its_sandbox_once() {
         harness.delete_session("agent-delete").await.0,
         StatusCode::NOT_FOUND
     );
+    let stops: Vec<String> = stub
+        .stops
+        .lock()
+        .iter()
+        .map(|uri| uri.path().to_owned())
+        .collect();
     assert_eq!(
-        stub.closes.lock().as_slice(),
-        &[format!("/v1/sandboxes/{id}").parse::<Uri>().unwrap()]
+        stops,
+        vec![format!("/v1/sandboxes/{}/stop", binding.sandbox_id)]
     );
-    assert_eq!(stub.sandboxes.lock()[&id]["sandbox"]["state"], "stopped");
+    assert_eq!(stub.view(&id).unwrap()["state"], json!("stopped"));
     assert!(harness
         .store
         .swarm_get_binding(&id)
@@ -197,8 +243,8 @@ async fn test_delete_hosted_session_stops_its_sandbox_once() {
 #[tokio::test]
 async fn test_delete_hosted_session_still_succeeds_when_close_fails() {
     let root = tempfile::tempdir().unwrap();
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some((&bun_url, Some(OUTER_TOKEN))));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
     let id = harness.create_hosted("agent-delete-degraded").await;
     *stub.close_error.lock() = Some(StatusCode::INTERNAL_SERVER_ERROR);
 
@@ -218,11 +264,24 @@ async fn test_delete_hosted_session_still_succeeds_when_close_fails() {
         .await
         .unwrap()
         .is_none());
+    let stops: Vec<String> = stub
+        .stops
+        .lock()
+        .iter()
+        .map(|uri| uri.path().to_owned())
+        .collect();
     assert_eq!(
-        stub.closes.lock().as_slice(),
-        &[format!("/v1/sandboxes/{id}").parse::<Uri>().unwrap()]
+        stops,
+        vec![format!(
+            "/v1/sandboxes/{}/stop",
+            SandboxStub::sandbox_id_for(&id)
+        )]
     );
-    assert_ne!(stub.sandboxes.lock()[&id]["sandbox"]["state"], "stopped");
+    assert_eq!(
+        stub.view(&id).unwrap()["state"],
+        json!("ready"),
+        "a failed stop must not look stopped"
+    );
 }
 
 #[tokio::test]
@@ -237,8 +296,8 @@ async fn test_delete_shared_environment_non_owner_keeps_sandbox_running() {
 
 async fn assert_delete_shared_session_keeps_sandbox(deleted: &str, remaining: &str) {
     let root = tempfile::tempdir().unwrap();
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some((&bun_url, Some(OUTER_TOKEN))));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
     let id = harness.create_hosted("agent-shared-first").await;
     let (status, value) = harness
         .create_session(
@@ -261,5 +320,5 @@ async fn assert_delete_shared_session_keeps_sandbox(deleted: &str, remaining: &s
         remaining
     );
     assert_eq!(harness.get_session(remaining).await.0, StatusCode::OK);
-    assert!(stub.closes.lock().is_empty());
+    assert!(stub.stops.lock().is_empty());
 }

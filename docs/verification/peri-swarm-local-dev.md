@@ -100,6 +100,10 @@ Peri 二进制为 `target/debug/peri`。每次运行的二进制 SHA-256 记录�
 cd npm-packages/peri-sandbox && bun run build && node --test dist/tests/swarm/*.test.js
 ```
 
+> 历史说明：Bun Swarm 服务与 `dist/tests/swarm/*` 已移除；第二行仅记录 2026-11-20
+> 当时的门禁，现行沙箱服务门禁见 `peri-sandbox-service/` 与
+> [peri-sandbox 代码索引](../code-index/peri-sandbox.md)。
+
 交付时的最后一次运行结果（2026-11-20，S9a4b 提交前）：`peri-swarm` 205 passed、
 0 failed（含 3 个 `loom_store` ignored 的真实 Loom 测试）；Bun swarm 测试 37 pass、
 0 fail。真实链路的场景证据以 §2 链接的细则为准，本次文档变更没有重跑这些场景。

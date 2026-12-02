@@ -1,7 +1,7 @@
 # peri-swarm
 
 本地单机 Agent 网关：HTTP 客户端 → Rivet actor → 进程内 Peri ACP Host。Hosted 工具经
-Bun 托管的 workspace MCP 执行。Peri 会话与 Swarm 状态分别保存在两个 PostgreSQL 数据库
+Rust `peri-sandbox` 服务托管的 workspace MCP 执行。Peri 会话与 Swarm 状态分别保存在两个 PostgreSQL 数据库
 （同一实例、不同数据库即可），只部署 PostgreSQL 就能同时支撑「会话库 + 状态库」。
 
 - **接入**：[启动顺序](#启动顺序)、[Node SDK 示例](#node-sdk-同会话追问与续读)。
@@ -19,7 +19,7 @@ Swarm 的 OpenAI 兼容客户端使用 npm `openai`，不是 `@peri-code/sdk`。
 
 - macOS（SRT 走 `sandbox-exec`）或带 `systemd-run --user` 的 Linux；非 root。
 - PostgreSQL 数据库及可建表、读写的账号；**两个**数据库（会话库 + 状态库）。
-- Rust（仓库补丁脚本）、Bun >= 1.4、Node >= 22.12。
+- Rust（仓库补丁脚本）、Node >= 22.12。
 - 沙箱内运行的 Peri 二进制：`./scripts/cargo-rmcp-patched.sh build --locked -p peri-tui --bin peri`（产物 `<repo>/target/debug/peri`）。
 - 本机 8080 若被占用，同时改 `PERI_SWARM_BIND` 和 SDK 的 `baseURL`；不要只改一处。
 
@@ -58,23 +58,22 @@ Rust 二进制必须经补丁脚本构建；直接 `cargo run -p peri-swarm` 会
 | `PERI_SWARM_SETTINGS_JSON` | 否 | `src/bootstrap.rs` 校验 JSON → `src/actor/service.rs::ActorServiceConfig.settings_json`；`src/actor/runtime.rs` | providers/profiles 与 `config.active_alias` |
 | `PERI_SWARM_SETTINGS_PATH` | 否 | `src/http/openai.rs::OpenAiPassthrough::from_env_map` | settings 文档路径；仅 OpenAI 直通读取，优先于 `PERI_SWARM_SETTINGS_JSON`。开启直通但路径不可读时启动失败 |
 | `PERI_SWARM_OPENAI_PASSTHROUGH` | 否 | `src/http/openai.rs` | 默认关；开启后注册 `/v1/chat/completions` 与 `/v1/models`，关闭时两条路由返回 `404 passthrough_disabled` |
-| `PERI_SWARM_BUN_BASE_URL` | 否 | `src/bootstrap.rs` → `SandboxClientConfig`；`src/sandbox/client.rs` | Bun 桥正式地址 |
-| `PERI_SWARM_BUN_URL` | 否 | `src/bootstrap.rs` → `SandboxClientConfig`；`src/sandbox/client.rs` | 别名；与上一项同时设置时上一项优先 |
-| `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK` | 否 | `src/bootstrap.rs` → `src/config.rs::parse_bun_allow_non_loopback` → `validate_bun_url` | 默认关；跨容器/Compose 服务名需要开启。开启后仍只接受 `http`、显式端口、loopback/RFC1918/ULA/link-local 字面地址或内部域名；`0.0.0.0`、`::` 与公网字面地址拒绝 |
-| `PERI_SWARM_BUN_TOKEN` | 否 | `src/bootstrap.rs` → `SandboxClientConfig.token`；`src/sandbox/client.rs` | Bun 外层 Bearer 值；非 loopback 桥必填 |
-| `PERI_SWARM_BUN_BEARER_ENV` | 否 | `src/bootstrap.rs` 校验变量名并取值 → `SandboxClientConfig.token`；`src/sandbox/client.rs` 使用 | 变量名；与 `PERI_SWARM_BUN_TOKEN` 互斥；非 loopback 桥必填（两种形式任一） |
+| `PERI_SWARM_SANDBOX_BASE_URL` | 否 | `src/bootstrap.rs` → `SandboxClientConfig`；`src/sandbox/client.rs` | 沙箱服务地址；设置后必须同时提供 Bearer；缺省不启用 hosted 环境 |
+| `PERI_SWARM_SANDBOX_BEARER_ENV` | 否 | `src/bootstrap.rs` 校验变量名并取值 → `SandboxClientConfig.token`；`src/sandbox/client.rs` 使用 | 变量名；与 `PERI_SWARM_BUN_TOKEN` 互斥 |
+| `PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK` | 否 | `src/bootstrap.rs` → `src/config.rs::parse_sandbox_allow_non_loopback` → `validate_sandbox_url` | 默认关；跨容器/Compose 服务名需要开启。开启后仍只接受 `http`、显式端口、loopback/RFC1918/ULA/link-local 字面地址或内部域名；`0.0.0.0`、`::` 与公网字面地址拒绝 |
+| `PERI_SWARM_BUN_TOKEN` | 否 | `src/bootstrap.rs` → `SandboxClientConfig.token`；`src/sandbox/client.rs` | 沙箱外层 Bearer 值；设置 base URL 时必填（与上一变量二选一）。名字沿用已移除的 Bun 服务，与 peri-sandbox-service 共享 |
 | `PERI_SWARM_SSE_HEARTBEAT_MS` | 否 | `src/config.rs::parse_sse_heartbeat`（bootstrap 调用）→ `src/http/handlers.rs` / `src/http/sse.rs` | `1..=600000`，默认 `15000`；非法值启动失败 |
 
 Vaults 另读 `PERI_SWARM_VAULTS_ENABLED`、`PERI_SWARM_VAULT_KEY_ENV`、
-`PERI_SANDBOX_VAULT_SOCKET`（Rust 网关与 `vault-drain`；Bun 服务自身读
-`PERI_SWARM_BUN_VAULT_SOCKET`）与 `PERI_SWARM_VAULT_TLS_CERT_FILE`/`_KEY_FILE`；离线维护
+`PERI_SANDBOX_VAULT_SOCKET`（Rust 网关与 `vault-drain`）与
+`PERI_SWARM_VAULT_TLS_CERT_FILE`/`_KEY_FILE`；离线维护
 另用 `PERI_SWARM_VAULT_NEXT_KEY_ENV`。有效值、默认名与消费入口以
 [环境变量标准](../docs/standards/environment-variables.md#swarm-vaults) 为准；密钥值
 只注入维护进程或网关，不写入本文、Compose 渲染结果或诊断输出。
 
 - `PERI_SWARM_STORE_TOKEN_ENV`（Loom 时代的状态库 token 变量）已删除；旧部署残留的
   同名变量不会被读取，可原样保留以便回退。
-- 未配置 `PERI_SWARM_BUN_BASE_URL`/`PERI_SWARM_BUN_URL` 时，
+- 未配置 `PERI_SWARM_SANDBOX_BASE_URL`（或缺少 Bearer）时，
   `environment.type=openai_hosted` 在创建会话时显式失败；`type=none` 不受影响。
 - `src/config.rs` 另有 `PERI_SWARM_STORE_LOCATOR`、`PERI_SWARM_STORE_CREDENTIAL_ENV`、
   `PERI_SWARM_MODEL_CREDENTIAL_ENV`，只用于 `SwarmConfig::from_env` 的独立调用/测试；
@@ -87,8 +86,8 @@ Vaults 另读 `PERI_SWARM_VAULTS_ENABLED`、`PERI_SWARM_VAULT_KEY_ENV`、
   `peri-resources` 的 PostgreSQL 夹具），同样 `#[ignore]`，每个用例建独立 schema。
 - Rivet 与 bind 的六个变量不设置时，endpoint/token/namespace/pool/spawn 与旧常量逐字节
   一致；token 值只在 `run()` 解析一次，不进入 `Debug`、启动日志或错误消息。
-- Bun 侧完整变量清单见
-  [peri-sandbox README](../npm-packages/peri-sandbox/README.md#本地-swarm-服务devswarm)。
+- 沙箱服务自身的完整变量清单见
+  [环境变量标准](../docs/standards/environment-variables.md#peri-sandbox-原生执行服务)。
 
 相邻进程变量（不是 `peri-swarm` 读取）：
 
@@ -104,8 +103,8 @@ Vaults 另读 `PERI_SWARM_VAULTS_ENABLED`、`PERI_SWARM_VAULT_KEY_ENV`、
 flowchart LR
   BUILD["构建网关"] --> DB["PostgreSQL<br/>会话库 + 状态库"]
   DB --> GW["启动网关<br/>:8080"]
-  BUILD --> BUN["Bun 沙箱<br/>:8081"]
-  GW -.->|"hosted"| BUN
+  BUILD --> SBX["Rust 沙箱服务<br/>:8081"]
+  GW -.->|"hosted"| SBX
 ```
 
 ### 1. PostgreSQL（会话库 + 状态库）
@@ -177,31 +176,31 @@ curl -fsS http://127.0.0.1:8080/healthz
 # {"status":"ok"}
 ```
 
-### 4. Bun 沙箱（仅 hosted）
+### 4. Rust 沙箱服务（仅 hosted）
 
-`openai_hosted` 会话必需；`type=none` 不需要。
+`openai_hosted` 会话必需；`type=none` 不需要。当前唯一实现是
+`peri-sandbox-service` 的 `peri-sandbox serve`，原 Bun 服务已移除。
 
 ```bash
-cd /Users/mino/code/peri/npm-packages/peri-sandbox
-bun install
+./scripts/cargo-rmcp-patched.sh build --locked -p peri-sandbox
 
 PERI_PATH=/Users/mino/code/peri/target/debug/peri \
-PERI_SWARM_BUN_TOKEN='<bun-token>' \
-bun run dev:swarm
+PERI_SWARM_BUN_TOKEN='<sandbox-token>' \
+./target/debug/peri-sandbox serve
 ```
 
 网关启动时追加：
 
 ```bash
-export PERI_SWARM_BUN_URL=http://127.0.0.1:8081
-export PERI_SWARM_BUN_TOKEN='<与 Bun 相同的 token>'
+export PERI_SWARM_SANDBOX_BASE_URL=http://127.0.0.1:8081
+export PERI_SWARM_BUN_TOKEN='<与沙箱服务相同的 token>'
 ```
 
 默认监听 `127.0.0.1:8081`，沙箱根默认 `~/.peri-swarm/sandboxes`，空闲回收默认 30 分钟
-（`PERI_SWARM_IDLE_MS=0` 关闭）。需要固定 settings 时用
-`bun run src/cli.ts init --settings ...`，详见
-[peri-sandbox README](../npm-packages/peri-sandbox/README.md#本地-swarm-服务devswarm)。
-网关可以先于 Bun 启动；Bun 就绪前创建 hosted 会话会得到 `502 upstream_unavailable`。
+（`PERI_SWARM_IDLE_MS=0` 关闭）。settings、provider 与 Vault 配置见
+[peri-sandbox 代码索引](../docs/code-index/peri-sandbox.md) 与
+[环境变量标准](../docs/standards/environment-variables.md#peri-sandbox-原生执行服务)。
+网关可以先于沙箱服务启动；服务就绪前创建 hosted 会话会得到 `502 upstream_unavailable`。
 
 ## 升级与回退（状态库）
 
@@ -238,7 +237,7 @@ export PERI_SWARM_BUN_TOKEN='<与 Bun 相同的 token>'
 
 首版 credential `auth.type` 只接受 `environment_variable`；`static_bearer` 与 `mcp_oauth` 固定 `422 unsupported_credential_auth`，没有 MCP 刷新或共享/环境级 Vault 装配。没有归档实体，`status=archived` 是空页。挂载快照持久化后不随 credential 更新热轮换；删除 Vault 不删除既有会话快照，删除会话才级联快照。
 
-备份/回退：状态库、会话库、Bun 工作区与主密钥分别成对备份；密文备份不能脱离对应密钥恢复。v3 已提交后不 DROP 新表或手改版本号降级；需要回退旧版时按[升级与回退](#postgresql-v1v2--v3)恢复成对备份和旧二进制，接受备份点之后的数据丢失。
+备份/回退：状态库、会话库、沙箱工作区与主密钥分别成对备份；密文备份不能脱离对应密钥恢复。v3 已提交后不 DROP 新表或手改版本号降级；需要回退旧版时按[升级与回退](#postgresql-v1v2--v3)恢复成对备份和旧二进制，接受备份点之后的数据丢失。
 
 ### Vault 部署 overlay 与 TLS（候选，未部署）
 
@@ -259,8 +258,8 @@ export PERI_SWARM_BUN_TOKEN='<与 Bun 相同的 token>'
   `DNS:peri-swarm` SAN；`gateway-ca.crt` 对应的专用 CA 只签发网关证书，Compose 不挂载
   签名私钥。宿主文件权限只授予 UID `10001` 与 nginx master，不要放宽为全局可读。
 - 对外只发布 `${PERI_SWARM_PORT:-8080}` 的 HTTPS，网关副本不发布宿主端口。两个网关副本
-  与单个 Bun 沙箱共享 tmpfs 命名卷 `vault-socket`（UID/GID `10001`、目录 `0700`）；
-  Swarm 只读挂载，Bun 创建 `0600` socket。离线排空期间保留沙箱和卷挂载，确保父目录
+  与单个沙箱服务共享 tmpfs 命名卷 `vault-socket`（UID/GID `10001`、目录 `0700`）；
+  Swarm 只读挂载，Sandbox 创建 `0600` socket。离线排空期间保留沙箱和卷挂载，确保父目录
   inode 不变；Vault 材料只走该私桥，不经过 TCP。
 - CA 校验的 `/healthz` 只证明入口 HTTPS 可用，不等于 Vault 就绪。Linux Vault 执行还需
   宿主委派 cgroup v2（含 `cgroup.kill`）、SRT 与停止证明门禁；overlay 不引入宿主全局
@@ -274,19 +273,19 @@ export PERI_SWARM_BUN_TOKEN='<与 Bun 相同的 token>'
 
 ### Vault 专用会话停用与满表恢复（尚未开放）
 
-启用候选先核验 TLS 配置和私桥，再打开数据库；专用会话的创建、更新、删除和 workspace MCP 只走同宿主私有 Unix socket，不回退到普通桥。关闭开关时网关不读取 Vault TLS 文件、不访问私桥，既有普通 hosted 路径不变。**公开入口和 Linux 生产运行范围尚未验收，勿在生产启用 `PERI_SWARM_VAULTS_ENABLED`。**
+启用候选先核验 TLS 配置和私桥，再打开数据库；专用会话的创建、更新、删除和 workspace MCP 只走同宿主私有 Unix socket，不回退到普通沙箱服务路径。关闭开关时网关不读取 Vault TLS 文件、不访问私桥，既有普通 hosted 路径不变。**公开入口和 Linux 生产运行范围尚未验收，勿在生产启用 `PERI_SWARM_VAULTS_ENABLED`。**
 
-**D3 跨 owner**：跨 actor 实例（即使在同一进程）不继承旧实例的 ACP 停止确认。旧实例可能打开过 ACP 而未确认停止时，会话保持错误态；新 owner 不能启动 run、推进或提交下一挂载代。Bun 返回 stopped、Rivet hook 返回、收到 abort 或看不到本地句柄都不能单独解锁。
+**D3 跨 owner**：跨 actor 实例（即使在同一进程）不继承旧实例的 ACP 停止确认。旧实例可能打开过 ACP 而未确认停止时，会话保持错误态；新 owner 不能启动 run、推进或提交下一挂载代。沙箱服务返回 stopped、Rivet hook 返回、收到 abort 或看不到本地句柄都不能单独解锁。
 
 离线排空步骤：
 
-1. 冻结写入和自动重启，确认所有 Swarm 网关、副本及拥有该会话的 actor/宿主进程均已退出，旧 ACP host 和 reader 无存活句柄。不要混跑旧版或其他不参加锁协议的进程。保留 Bun 私桥、原预留、工作区和 v2 状态库；从停写到命令结束，所有参与者必须看到同一稳定的 socket 父目录 inode，不更换目录或卷。目录锁只排斥使用同一 inode 的合规 writers，不能代替进程退出核验。
-2. 在可访问私桥的同 UID 维护进程中，注入 `PERI_SWARM_STATE_STORE`、`PERI_SWARM_BUN_TOKEN` 和指向 Bun 同一私桥的 `PERI_SANDBOX_VAULT_SOCKET`，运行 `peri-swarm vault-drain <logical-id>`。命令不启动网关、Rivet 或 ACP，不需要主密钥、会话库或普通 TCP 桥地址，也不迁移库。
+1. 冻结写入和自动重启，确认所有 Swarm 网关、副本及拥有该会话的 actor/宿主进程均已退出，旧 ACP host 和 reader 无存活句柄。不要混跑旧版或其他不参加锁协议的进程。保留沙箱私桥、原预留、工作区和 v2 状态库；从停写到命令结束，所有参与者必须看到同一稳定的 socket 父目录 inode，不更换目录或卷。目录锁只排斥使用同一 inode 的合规 writers，不能代替进程退出核验。
+2. 在可访问私桥的同 UID 维护进程中，注入 `PERI_SWARM_STATE_STORE`、`PERI_SWARM_BUN_TOKEN` 和指向沙箱服务同一私桥的 `PERI_SANDBOX_VAULT_SOCKET`，运行 `peri-swarm vault-drain <logical-id>`。命令不启动网关、Rivet 或 ACP，不需要主密钥、会话库或普通 TCP 桥地址，也不迁移库。
 3. 命令在独占目录锁内撤销旧许可，按原预留回读同 boot 的停止状态，确认没有 run、未终态操作或活动代理/hold；再结清孤儿审批，把未结 turn 写为失败终态并回读。只有确认后才把会话恢复到可重新装配的状态；原 root、工作区和挂载 `generation` 不变。收到成功确认后才恢复受理；若报错、结果不明、私桥不能证明上一 boot 停止或原预留已非 Live，保持停写和隔离，先核对状态，不手改记录、删除工作区或改走普通 sandbox。
 
-**D4 Bun 重启后的平台证明**：`bootId` 是操作登记周期，`fenceEpoch` 在周期内撤销旧许可但不清表，`generation` 是状态库中的挂载代。Bun 重启后的空表不证明旧 run 已停；必须同时保留同一 sandbox 根的 `vault-scope` 与 `vault-reservations.json`，并由 provider 确认全部旧范围已停止，才能重新受理。缺失其一、范围变更或仍有存活进程时，不要伪造身份文件或新建预留绕过停用。当前仅 Linux process-group provider 可用受委派的 cgroup v2 确认（须支持 `cgroup.kill`）；macOS 的普通 detached 进程组不能证明所有后代已退出，故与 systemd、无可信范围的平台一样禁用 Vault 执行，不回退。
+**D4 沙箱服务重启后的平台证明**：`bootId` 是操作登记周期，`fenceEpoch` 在周期内撤销旧许可但不清表，`generation` 是状态库中的挂载代。沙箱服务重启后的空表不证明旧 run 已停；必须同时保留同一 sandbox 根的 `vault-scope` 与 `vault-reservations.json`，并由 provider 确认全部旧范围已停止，才能重新受理。缺失其一、范围变更或仍有存活进程时，不要伪造身份文件或新建预留绕过停用。当前仅 Linux process-group provider 可用受委派的 cgroup v2 确认（须支持 `cgroup.kill`）；macOS 的普通 detached 进程组不能证明所有后代已退出，故与 systemd、无可信范围的平台一样禁用 Vault 执行，不回退。
 
-**D1 满表与换代恢复**：同一周期已受理的 `operationId`（含终态）占用 512 条预算，不淘汰、不复用。满表时拒绝新的 reserve/prepare/start；旧操作仍可查，未知 start 只查原操作，不换 ID 或重送材料。停用或恢复容量前，保持停写并核对每个专用环境的 Bun 与 ACP 都已停止；只有全部操作已终态才可显式 reconcile，核对 `bootId`、`fenceEpoch` 和成功回包后再恢复受理。Bun 对账只确认 sandbox 一侧，不能代替上述离线排空；换登记周期不改变挂载代。关闭开关不会撤销运行中进程的权限，也不能代替排空。
+**D1 满表与换代恢复**：同一周期已受理的 `operationId`（含终态）占用 512 条预算，不淘汰、不复用。满表时拒绝新的 reserve/prepare/start；旧操作仍可查，未知 start 只查原操作，不换 ID 或重送材料。停用或恢复容量前，保持停写并核对每个专用环境的沙箱服务与 ACP 都已停止；只有全部操作已终态才可显式 reconcile，核对 `bootId`、`fenceEpoch` 和成功回包后再恢复受理。沙箱服务对账只确认 sandbox 一侧，不能代替上述离线排空；换登记周期不改变挂载代。关闭开关不会撤销运行中进程的权限，也不能代替排空。
 
 ### 从 Loom 割接
 
@@ -540,18 +539,18 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
 
 | 方法 | 路径 | 语义 |
 | --- | --- | --- |
-| `POST` | `/v1/agents/environments` | 官方 `environments.create`：`{environment:{type:"openai_hosted",...}}`；只接受空配置，其他 `type` → `422 unsupported_environment`，有值的官方字段 → `422 unsupported_environment_field`（`details.param="environment.<field>"`），未知键 → `400 unknown_field`。经 Bun `lazy:true` 预留（不启动 SRT），生成 `env_<uuidv7>`，返回 `201 EnvironmentInfo`（没有包装字段） |
+| `POST` | `/v1/agents/environments` | 官方 `environments.create`：`{environment:{type:"openai_hosted",...}}`；只接受空配置，其他 `type` → `422 unsupported_environment`，有值的官方字段 → `422 unsupported_environment_field`（`details.param="environment.<field>"`），未知键 → `400 unknown_field`。经沙箱服务 `lazy:true` 预留（不启动 SRT），生成 `env_<uuidv7>`，返回 `201 EnvironmentInfo`（没有包装字段） |
 | `GET` | `/v1/agents/environments` | 官方 `environments.list`：`after`（上一页末项 `id`，排他）、`order`（默认 `desc`）、`limit`（1..=100，默认 20）、`type`（只接受 `openai_hosted`）；响应 `CursorPage<EnvironmentInfo>`：`{object:"list",data,first_id,last_id,has_more}`；未知 query → `400 invalid_query` |
 | `GET` | `/v1/agents/environments/{environmentId}` | 官方 `environments.retrieve`：`EnvironmentInfo`；本部署未预留 → `404 unknown_environment` |
-| `DELETE` | `/v1/agents/environments/{environmentId}` | Peri 扩展：仅停止未被 hosted session 引用的环境并移除绑定，保留数据；`200 {id,object:"agent.environment.deleted",deleted:true}`；未知或已删除 → `404 unknown_environment`，有引用 → `409 environment_in_use`，桥失败 → `503 sandbox_bridge_unavailable` |
+| `DELETE` | `/v1/agents/environments/{environmentId}` | Peri 扩展：仅停止未被 hosted session 引用的环境并移除绑定，保留数据；`200 {id,object:"agent.environment.deleted",deleted:true}`；未知或已删除 → `404 unknown_environment`，有引用 → `409 environment_in_use`，沙箱服务失败 → `503 sandbox_bridge_unavailable` |
 | `POST` | `/v1/agents/environments/{environmentId}/files` | `environments.files.create`：只接受 `{type:"inline",path:"/workspace/...",data:"<标准 base64>"}`；同路径替换普通文件，成功 `200` 返回 `{environment_id,object:"agent.environment.file",path,size_bytes}`。`type:"file_id"` → `422 unsupported_contract`（`details.resource="environments.files"`、`reason="files_api_unavailable"`） |
-| `GET` | `/v1/agents/environments/{environmentId}/files` | `environments.files.list`：`limit`（1..=100，默认 20）、`order`（`asc`/`desc`，默认 `desc`）、`path`（默认且允许恰好 `/workspace`）、`page`（不透明游标，网关原样透传，桥按 listing key 校验）；响应 `{data,has_more,next}`，条目同 create |
+| `GET` | `/v1/agents/environments/{environmentId}/files` | `environments.files.list`：`limit`（1..=100，默认 20）、`order`（`asc`/`desc`，默认 `desc`）、`path`（默认且允许恰好 `/workspace`）、`page`（不透明游标，网关原样透传，沙箱服务按 listing key 校验）；响应 `{data,has_more,next}`，条目同 create |
 
-- 状态直接来自 Bun `GET /v1/sandboxes/{logicalEnvId}`：`reserved` 且无 `runId`
-  （从未启动）或 `starting` → `pending`；`reserved` 且保留 `runId`（空闲回收后）→
-  `suspended`；`ready` → `ready`；`stopping`/`stopped` → `suspended`；`failed` →
-  `failed`，未知值 → `pending`。桥不返回 `runId` 时按 `pending` 处理，不推断已回收。
-  桥 404 是 `failed` 项（`sandbox_not_found`）；桥不可达/超时/5xx →
+- 状态直接来自沙箱服务 `GET /v1/sandboxes/{sandbox_id}`：`reserved`（从未启动）或
+  `starting` → `pending`；`ready` → `ready`；`stopping`/`stopped` → `suspended`；
+  `failed` → `failed`，未知值 → `pending`。实时观察不返回 `runId`；网关按观察结果
+  判定状态，不推断已回收。
+  服务 404 是 `failed` 项（`sandbox_not_found`）；服务不可达/超时/5xx →
   `503 sandbox_bridge_unavailable`。列表逐项观察（有界 N+1），不伪造状态。
 - `environments.files` 的物理落点是绑定里的 `sandbox.workspacePath`；`/workspace`
   是官方逻辑根，两者指向同一目录。create 只接受 `/workspace/` 下的普通文件路径，
@@ -562,13 +561,13 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   指向保留目录：实测 `.managed-agentſ`（`ſ` 为 U+017F）与 `.managed-agents` 是
   同一 inode，`POST /workspace/.managed-agentſ/x` 返回 `200`。完整
   Unicode/文件系统级折叠不在本轮范围，作为已知限制记录。
-- 物理写入在宿主**独立子进程**内完成：锚点为托管根，子进程逐段以 `O_NOFOLLOW`
+- 物理写入在沙箱服务的**独立子进程**内完成：锚点为托管根，子进程逐段以 `O_NOFOLLOW`
   打开目录并 `chdir`，用 `(dev, ino)` 复核进入的确实是刚打开的那个目录；提交前后
   再按绝对路径链逐级复核身份。任一层在窗口内被换成符号链接或另一个目录 → 回滚
   本次写入并返回 `409 file_conflict`。目录被移出 workspace 时，子进程仍以 cwd
-  相对路径删除刚 rename 的文件；但桥只能在复核窗口内发现并回滚，最后一次复核
-  之后目录才被移出时，请求仍返回 `200`，文件随目录离开 workspace，桥不再回滚。
-- 并发与回滚所有权：同一目标按 `(sandboxId, 逻辑路径)` 在桥进程内 FIFO 串行，最终
+  相对路径删除刚 rename 的文件；但服务只能在复核窗口内发现并回滚，最后一次复核
+  之后目录才被移出时，请求仍返回 `200`，文件随目录离开 workspace，服务不再回滚。
+- 并发与回滚所有权：同一目标按 `(sandboxId, 逻辑路径)` 在服务进程内 FIFO 串行，最终
   内容为 last-rename-wins，不产生半写文件；成功的最终检查只要求目标是已复核目录内
   的普通文件，不比较 inode。提交后复核失败的回滚才比较所有权：先用 `(dev,ino)`
   判断目标是否仍是本次临时文件，不是则原样保留；是则把该目录项原子移动到同目录的
@@ -577,7 +576,7 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   `link` 在目标已存在时失败，成功后保留私有名（目标与它是同一 inode 的两个硬链接，
   按路径 `unlink` 无法只删除仍指向该 inode 的名字）；目标已被重建或文件系统不支持
   硬链接时，条目保留在私有名下，绝不覆盖或删除他人文件。回滚不恢复原内容；串行化
-  只覆盖本桥进程，外部写者与多副本不协调；进程在移动与放回之间崩溃时，条目可能留在
+  只覆盖本服务进程，外部写者与多副本不协调；进程在移动与放回之间崩溃时，条目可能留在
   私有临时名下；成功放回会留下一个隐藏的第二个名字。临时名固定为
   `.peri-<24 hex>.tmp`，不派生自目标名；list 不返回该形状的条目。
 - 准入与队列：active+waiting 最多 64 个写请求、64 MiB 声明字节（未声明
@@ -585,20 +584,19 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   active+waiting 达 8，第 9 个写请求 → `503 write_queue_full`。不同目标不共享目标
   FIFO，但所有写请求共享全局准入（64 请求 / 64 MiB 声明字节）与 4 个 confined 写子
   进程槽位；4 个槽位占满时，第 5 个不同目标的写入也会等待。
-- 删除屏障：写请求持有 lease；桥 `DELETE /v1/sandboxes/{id}?deleteData=true` 与
-  `closeAll` 在删除任何数据前等待在途写。delete 先赢 → 写复查绑定得到 404；
+- 删除屏障：写请求持有 lease；沙箱服务的 `POST /v1/sandboxes/{id}/stop` 与
+  `DELETE /v1/sandboxes/{id}?deleteData=true` 在删除任何数据前等待在途写。delete 先赢 → 写复查绑定得到 404；
   写先赢 → delete 等写完成后删除，目录不会被重建。
 - 写入超时 15s：子进程被 `SIGKILL` 后最多再等 1s 的 `close`，才释放槽位/lease；
   返回 `503 write_outcome_unknown`（文件可能已提交，重试前应先 list）。
 - 目标是符号链接或非普通文件 → `409 file_conflict`；提交使用 `rename`，只替换
   该目录项、从不跟随目标链接。路径与目标类型检查是**检查时**判定；写入成功后
   沙箱仍可自行移动或删除文件。沙箱可写范围由 SRT 限制为 workspace/home/tmp，
-  桥不扩大该范围。
-- 大小与上限：网关解码后 4 MiB（`413 request_too_large`，`details.maxBytes`）、桥
-  解码后 8 MiB；桥在 HTTP 层看到 `content-length` > 12 MiB 时直接
-  `413 file_too_large` 且不读取 body，`Bun.serve` 全桥 `maxRequestBodySize` 同为
-  12 MiB（`main.ts`）。冷环境直接写工作区，不启动 SRT。
-- list 在**专用读子进程**内执行（`confined-read.ts`）：从托管根锚点逐段
+  服务不扩大该范围。
+- 大小与上限：网关解码后 4 MiB（`413 request_too_large`，`details.maxBytes`）、沙箱服务
+  解码后 8 MiB；服务在 HTTP 层看到 `content-length` > 12 MiB 时直接
+  `413 file_too_large` 且不读取 body；服务全局请求体上限同为 12 MiB。冷环境直接写工作区，不启动 SRT。
+- list 在沙箱服务内以锚定遍历执行（`src/files/walk.rs`）：从托管根锚点逐段
   `open(O_NOFOLLOW|O_DIRECTORY)` → `fstat (dev, ino)` → 相对 `lstat` 复核 →
   `chdir(name)` → 立即 `stat('.')` 与 fd 身份比对；之后只用相对名
   `readdir`/`lstat`。不使用 `/dev/fd`（macOS 实测不可用）。枚举后回到父目录并
@@ -607,23 +605,22 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   空页/`400`/`409`；`chdir` 成功但身份不符 → 中止整个请求（`409 file_conflict`，
   不能信任 cwd）；枚举后子项名字缺失、被替换或变为 symlink → 丢弃整棵子树条目；
   目录被移到不同父目录时 `chdir('..')` 身份校验失败 → `409` 中止。
-- 读路径探针与残留：`beforeRead` 把 `/workspace/target` 换成外部目录 symlink →
-  页只含 `keep.txt`，`secret-host.txt` 不出现；`afterOpen` 替换 → 跳过；`afterList`
-  同父目录 rename+替换 → 丢弃子树且 `200`；静态 symlink 父级不返回外部条目，
+- 读路径符号链接处理：`/workspace/target` 指向外部目录时，页只含 `keep.txt`，
+  `secret-host.txt` 不出现；父级是 symlink 时不返回外部条目；
   `path=/workspace/escape` → `400`，`workspace` 变 symlink → `409`。目录在最后一次
   复核之后才被移出 workspace 时，已读到的条目仍返回（同一 inode 的内容；不再跟随
   攻击者指定的 symlink），与写路径“最后复核之后移动仍 `200`”同类。保留目录的
   Unicode/文件系统折叠限制不变（`.managed-agentſ` 等仍不是安全边界）。`ESTALE`
   未实测；`chdir` 后身份不符的窗口没有确定性测试钩子；Windows 不支持。
-- list 仍是整树同步枚举（在子进程内）并排序后切片，单页成本 O(树大小)；CodeRabbit
+- list 仍是整树同步枚举并排序后切片，单页成本 O(树大小)；CodeRabbit
   #9 未修，见 [文件列表成本与核验范围](../docs/verification/feature-acceptance.md#历史记录的验收边界)。
 - 游标与过滤：`page` 按 listing key 校验，允许保留首段与反斜杠（只参与排序比较，
   不访问文件系统），分量 1..=128；`path` 过滤仍套用严格写地址规则（`.codex` 等
   仍 `400`）。
-- 文件面错误：未知环境或桥 404 → `404 unknown_environment`（桥 404 的
-  `details.reason="sandbox_not_found"`）；桥不可达 → `503 sandbox_bridge_unavailable`；
-  桥 400/409 → `400 invalid_request`（`details.reason` 保留桥码，桥的 `409` 对外是
-  `400`）；桥 413 → `413 request_too_large`；桥 503（含 `write_queue_full`/
+- 文件面错误：未知环境或沙箱服务 404 → `404 unknown_environment`（服务 404 的
+  `details.reason="sandbox_not_found"`）；服务不可达 → `503 sandbox_bridge_unavailable`；
+  服务 400/409 → `400 invalid_request`（`details.reason` 保留服务码，服务的 `409` 对外是
+  `400`）；服务 413 → `413 request_too_large`；服务 503（含 `write_queue_full`/
   `write_outcome_unknown`）→ `503 sandbox_bridge_unavailable`，`details.upstreamStatus`/
   `details.upstreamCode` 保留。list 的 50,000 条目扫描预算超出时是 `413` +
   `details.field="page"` + `details.reason="scan_budget_exceeded"`（不带
@@ -638,8 +635,8 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   `environment:{type:"openai_hosted",environment_id:"env_..."}` 复用，id 未绑定时
   `400 invalid_input`（`details.reason="not_bound"`）。独立创建时绑定行以空
   `logical_id` 哨兵表示无属主会话，首个 attach 的会话原子接管。
-- 环境 DELETE 的桥请求上限为 2s，不传 `deleteData`；仅 `404 sandbox_not_found`
-  视为已停止，其他 404 或桥失败返回 503，保留绑定供重试。独立创建或匿名会话创建
+- 环境 DELETE 的沙箱服务请求上限为 2s，不传 `deleteData`；仅 `404 sandbox_not_found`
+  视为已停止，其他 404 或服务失败返回 503，保留绑定供重试。独立创建或匿名会话创建
   在预留后首次写入失败时，尽力停止预留并返回原错误。
 - 官方投影只含 `id`/`object`/`status`/`type`/`files`/`plugins`/`skills`；`files`
   恒为 `[]`，不是文件列表（用 `environments.files.list` 读取）。失败时
@@ -688,7 +685,7 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
 | --- | --- | --- |
 | 用户输入 | `{ role: 'user', text, inputId? }` | 单帧，无 `delta`/`complete`；不参与 assistant 聚合 |
 | assistant delta | `{ role: 'assistant', messageId, text, delta: true }` | 新数据**仅实时**：不落库、无 `seq`，`items.list` 和回放不会返回；按 `messageId` 聚合。对应的官方 `output_text.delta` 实时逐 chunk、回放一条全文 |
-| assistant complete | `{ role: 'assistant', messageId, text, complete: true }` | 新数据在 turn 结束时写入该条目的唯一持久化行；历史多行按 `itemId` 整组读取并投影：最终文本 = **首条** complete 的 `text` + 其后（`seq` 更大）**delta** 帧的 `text`。后续 complete 帧只是该代 delta 的累计文本，不再追加（否则两代会拼成 `hellolo`）；thought 流同一规则。与 `peri-swarm/scripts/sdk_reconnect_idempotency_e2e.mjs` 的定义一致（首条 complete.text + 迟到 delta） |
+| assistant complete | `{ role: 'assistant', messageId, text, complete: true }` | 新数据在 turn 结束时写入该条目的唯一持久化行；历史多行按 `itemId` 整组读取并投影：最终文本 = **首条** complete 的 `text` + 其后（`seq` 更大）**delta** 帧的 `text`。后续 complete 帧只是该代 delta 的累计文本，不再追加（否则两代会拼成 `hellolo`）；thought 流同一规则。由 `peri-swarm/src/service/official_items_test.rs::multi_generation_streams_project_the_first_completion_plus_late_deltas` 定义（首条 complete.text + 迟到 delta） |
 | `tool_call` / `tool_update` | `{ toolCallId, title, status, input?/body? }` | 按 `toolCallId` 聚合；可能先到无 input 的帧 |
 | `tool_result` | `{ toolCallId, status, title?, output? }` | 终态；文件内容不在 `output` |
 
@@ -759,16 +756,16 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
 | --- | --- | --- |
 | `environment.type=none` | `environment` 只有 `{"type":"none"}`；顶层 `sandbox` 为 `null` | 用 session id / logicalId 识别会话，不要从 `environment` 取 id |
 | `environment.type=openai_hosted` | `environment.id` 等于 `sandbox.logicalEnvId` | 用它复用逻辑环境 |
-| `sandbox.state` | 会话 GET retrieve 观察实时状态：`reserved` → `cold`，`starting` → `starting`，`ready` → `ready`，`stopping`/`stopped` → `stopped`，`failed` 或 `404 sandbox_not_found` → `failed`；未知值 → `null` | `sessions.list` 及 create/update/cancel 仍投影 `state:null`，不为投影调用桥 |
+| `sandbox.state` | 会话 GET retrieve 观察实时状态：`reserved` → `cold`，`starting` → `starting`，`ready` → `ready`，`stopping`/`stopped` → `stopped`，`failed` 或 `404 sandbox_not_found` → `failed`；未知值 → `null` | `sessions.list` 及 create/update/cancel 仍投影 `state:null`，不为投影调用沙箱服务 |
 | `sandbox.runId` | 会话 retrieve 只接受身份与绑定精确相符、且显式包含 `runId`（字符串或 `null`）的实时观察；观察失败时保留上次预留值 | `sandboxId`、`workspacePath` 始终来自绑定；不回写实时状态 |
 | `cwd` | hosted 有绑定时等于 `sandbox.workspacePath`（工具实际执行目录）；`environment=none` 或无绑定时是网关工作目录 | 持久行 `cwd` 仍是网关工作目录；`session/new.cwd` 与重复 create 的冲突判定不变 |
-| `tool_result.output` | 只有退出摘要，没有文件内容 | 读 workspace 或 Bun 状态接口 |
+| `tool_result.output` | 只有退出摘要，没有文件内容 | 读 workspace 或沙箱服务状态接口 |
 
 共享环境的绑定在创建时与会话行一起提交。删除会话时由其余引用者保留绑定，不停止
 共享沙箱；最后一个会话删除并关闭 ACP child 后，网关重查绑定并尽力停止沙箱。停止
 失败只记警告，仍返回 `200 SessionDeleted`；不会删除工作区数据。
 
-`swarm_bindings` 是绑定权威，Bun 侧 `bindings.json` 只是派生缓存；恢复时先读状态库
+`swarm_bindings` 是绑定权威，沙箱服务侧 `bindings.json` 只是派生缓存；恢复时先读状态库
 绑定，缺失即失败，`sandboxId`/`workspacePath` 变化按 `sandbox_binding_changed` 拒绝。
 
 ### 创建中断与恢复
@@ -808,7 +805,7 @@ stateDiagram-v2
 - 合并 payload 超过 1 MiB（`MAX_PAYLOAD_BYTES`）时按 `{_truncated:true,
   originalBytes}` 存储并置 `truncated:true`，`seq`/`itemId` 不变；实时 delta 不受
   影响，但回放与 `items.list` 看不到全文。
-- 真实两库 PostgreSQL 已验证 Swarm 共享绑定转交和最后引用删除；这不等于清除 Bun 的
+- 真实两库 PostgreSQL 已验证 Swarm 共享绑定转交和最后引用删除；这不等于清除沙箱服务的
   工作目录或预留。Loom 存量自动迁移（本版本不支持）、双副本并发首启与删除事务的故障
   边界尚待验收。
 - `turns.usage` 记录宿主上报的每 turn token 累计（只有 context、缺少 `_meta` 时仅写
@@ -816,34 +813,35 @@ stateDiagram-v2
   `prompt_cache_options` 只持久化/回显，本地模型链
   是否使用未验证。官方 SDK 的删除已通过本地 Rivet engine，后台 `ctx.destroy` 的完成时机仍待独立观测。
 - 沙箱空闲回收关闭运行实例但保留 MCP URL、sandboxId 和工作区；下一次工具调用
-  唤醒新 run。已跟踪的后台任务在同一 Bun 进程中保活，终态后恢复空闲计时。显式
-  停止的环境须重新预留；不承诺 Bun 重启后恢复在途任务。
+  唤醒新 run。已跟踪的后台任务在同一沙箱服务进程中保活，终态后恢复空闲计时。显式
+  停止的环境须重新预留；不承诺沙箱服务重启后恢复在途任务。
 - SDK 探针中的取消在完成边界收到 `completed/end_turn`；真实模型生成中断、
   跨故障域恢复与无 fencing 条件下的双宿主接管没有验收。
 - MCP `defer_loading:false` 的 direct 提升依赖对应 server 已连接：池在后台执行
   `initialize`/`tools/list`，连接完成前发生的首轮 Reason 可能看不到这些工具，下一轮
   自动出现。`required`（首轮前必须初始化）未实现，不能把 `defer_loading` 当作启动依赖。
-- hosted 会话 GET retrieve 观察桥的单次请求上限为 1500ms。`404 sandbox_not_found`
+- hosted 会话 GET retrieve 观察沙箱服务的单次请求上限为 1500ms。`404 sandbox_not_found`
   只将 `state` 置为 `failed`；其他 404、超时、传输、5xx 或无效响应保留持久投影，
-  不因此返回 503。`sessions.list` 仍投影 `state=null` 和上次预留的 `runId`，不访问桥。
+  不因此返回 503。`sessions.list` 仍投影 `state=null` 和上次预留的 `runId`，不访问沙箱服务。
 - `environments.files` 只支持 inline create/list；`file_id`（Files API）、下载、删除、
   环境文件持久化表与 `EnvironmentInfo.files` 初始文件引用都未实现。Rust 契约测试用
-  BunStub 覆盖请求/响应与错误映射，未在真实 sandbox 内验证 `Read` 读取、官方 SDK
-  files 调用或真实桥冷/热切换。list 逐项观察环境时页上限 100。环境 DELETE
-  与桥停机不是原子操作：最终检查可保留新 attach 的绑定，但无法撤销停机。现有两条
-  `logical-env-state-*` 遗留绑定由运营分别核实无会话引用、且桥返回 `404 sandbox_not_found`
+  `SandboxStub` 覆盖请求/响应与错误映射，未在真实 sandbox 内验证 `Read` 读取、官方 SDK
+  files 调用或真实沙箱服务冷/热切换。list 逐项观察环境时页上限 100。环境 DELETE
+  与沙箱服务停机不是原子操作：最终检查可保留新 attach 的绑定，但无法撤销停机。现有两条
+  `logical-env-state-*` 遗留绑定由运营分别核实无会话引用、且服务返回 `404 sandbox_not_found`
   后，再用新 DELETE 清理；本变更不直接修改部署数据。
 - `peri-swarm` 默认只绑定 loopback，非 loopback 需显式开关；只有单 Bearer，自身不做
   TLS，入口依赖外部 Nginx/Gateway。外部 engine 配置面已实现，但未在活体 engine 上验收；
-  Bun 桥默认只接受 loopback，跨容器需显式 `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK=1` 并配置
+  沙箱服务地址默认只接受 loopback，跨容器需显式 `PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK=1` 并配置
   外层 token，真实 Compose 网络下的可达性、多副本部署、跨机调度、多租户、1000 Agent
   规模、Linux SRT 与真实第三方 MCP 未验收。
-- Vaults 只在本机单元/契约测试与本机 Bun 上通过：未构建或启动 Vaults Compose overlay，
+- Vaults 只在本机单元/契约测试与本机沙箱服务上通过：未构建或启动 Vaults Compose overlay，
   未连隔离 PostgreSQL，未跑真实 Linux provider/SRT 出站、两跳 TLS/NGINX 或 dogfood；
   生产开关保持关闭。首版只支持 `environment_variable`，`static_bearer`/`mcp_oauth` 固定
   422；没有归档、跨主机/跨副本执行或在线 key ring；macOS 的普通进程组不能证明后代停止，
-  因此禁用 Vault 执行（不影响普通 sandbox）。`binary_gateway_and_offline_drain_keep_vault_owner_boundaries`
-  未运行，`vault-drain`/`vault-rekey` 目前只有替身 provider 与本机 store 证据。
+  因此禁用 Vault 执行（不影响普通 sandbox）。原
+  `binary_gateway_and_offline_drain_keep_vault_owner_boundaries` 生产接线夹具随 Bun
+  服务一并移除，未运行；`vault-drain`/`vault-rekey` 目前只有替身 provider 与本机 store 证据。
 
 ## 生产部署拓扑（目标）
 
@@ -895,11 +893,11 @@ flowchart TB
   end
 
   subgraph SANDBOX["沙箱主机池（需放开 loopback 校验）"]
-    BUN["Bun 桥（peri-sandbox）"]
+    SBX["Rust 沙箱服务<br/>（peri-sandbox serve）"]
     subgraph SRT["SRT 沙箱"]
       PX["peri mcp-start<br/>Peri 可执行进程"]
     end
-    BUN --> PX
+    SBX --> PX
   end
 
   S1[("PostgreSQL 会话库")]
@@ -925,8 +923,8 @@ flowchart TB
   HN --> S1
   H1 -->|"HTTPS"| MODEL
   HN --> MODEL
-  H1 -.->|"MCP"| BUN
-  HN -.-> BUN
+  H1 -.->|"MCP"| SBX
+  HN -.-> SBX
 
   classDef stateless fill:#e8f1ff,stroke:#4a7fd8,color:#0b2545
   classDef stateful fill:#fff0e2,stroke:#d1843a,color:#4a2400
@@ -974,7 +972,7 @@ flowchart TB
 | 传统 Gateway（Nginx 等） | 独立边缘层 | 不需要自研；`PERI_SWARM_BIND_ALLOW_NON_LOOPBACK` 未开启时 Server 只能 loopback，需同机代理 |
 | Peri Swarm Server（`peri-swarm`） | 可替换副本组（每副本同时是 Rivet node） | 仓库内无多副本编排；副本间共享 engine、namespace、pool 与部署身份；在途 turn 的跨实例接管是设计非目标 |
 | Rivet engine | 3+ 实例 + LB（独立主机组） | endpoint/token/namespace/pool 与 spawn 已可配置；非 loopback 必须 `never`；客户端只接受明文 `http`，TLS/CA 未支持 |
-| `peri-sandbox` | 沙箱主机池 | `validate_bun_url` 只接受 loopback `http`；远程需 HTTPS 与主机认证 |
+| `peri-sandbox` | 沙箱主机池 | `validate_sandbox_url` 只接受 loopback `http`；远程需 HTTPS 与主机认证 |
 | Swarm 状态库 | 同一 PostgreSQL 实例或独立实例 | 与会话库不同数据库即可；DSN 支持 TLS 参数（SQLx rustls），跨机需网络隔离 |
 | 模型供应商 | 公网 | 无 |
 

@@ -568,7 +568,7 @@ impl SwarmError {
         }))
     }
 
-    /// The Bun sandbox bridge is required but no observation can be made.
+    /// The sandbox service is required but no observation can be made.
     #[must_use]
     pub fn sandbox_bridge_unavailable(operation: &str) -> Self {
         Self::new(

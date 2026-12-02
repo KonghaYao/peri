@@ -44,11 +44,10 @@
 //! | `PERI_SWARM_SETTINGS_JSON` | optional trusted settings document (JSON) |
 //! | `PERI_SWARM_SETTINGS_PATH` | optional settings document path; wins over `PERI_SWARM_SETTINGS_JSON` |
 //! | `PERI_SWARM_OPENAI_PASSTHROUGH` | opt-in switch for `/v1/chat/completions` and `/v1/models`, default off |
-//! | `PERI_SWARM_BUN_BASE_URL` | optional Bun sandbox bridge, loopback `http://127.0.0.1:<port>` by default |
-//! | `PERI_SWARM_BUN_URL` | alias for the Bun base URL |
-//! | `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK` | opt-in switch for a non-loopback bridge host, default off |
-//! | `PERI_SWARM_BUN_TOKEN` | Bun outer bearer token (value; not rendered); required for a non-loopback bridge |
-//! | `PERI_SWARM_BUN_BEARER_ENV` | alternative: **name** of the variable holding that token |
+//! | `PERI_SWARM_SANDBOX_BASE_URL` | optional Rust sandbox service, loopback `http://127.0.0.1:<port>` by default |
+//! | `PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK` | opt-in switch for a non-loopback service host, default off |
+//! | `PERI_SWARM_BUN_TOKEN` | sandbox service outer bearer token (value; not rendered); required whenever the base URL is set; name shared with the native service |
+//! | `PERI_SWARM_SANDBOX_BEARER_ENV` | alternative: **name** of the variable holding that token |
 //! | `PERI_SWARM_SSE_HEARTBEAT_MS` | SSE heartbeat in milliseconds, default `15000` |
 //! | `PERI_SWARM_RIVET_ENDPOINT` | engine endpoint, default `http://127.0.0.1:6420` (plaintext `http` only) |
 //! | `PERI_SWARM_RIVET_TOKEN_ENV` | **name** of the variable holding the engine token; required for a non-loopback endpoint |
@@ -83,12 +82,11 @@ use crate::actor::service::ActorServiceConfig;
 use crate::actor::swarm;
 use crate::config::{
     is_env_var_name, is_loopback_endpoint, optional_non_empty, parse_bind,
-    parse_bind_allow_non_loopback, parse_bun_allow_non_loopback, parse_sse_heartbeat,
-    validate_bun_url, validate_rivet_endpoint, validate_rivet_identity,
-    validate_state_store_locator, BunConfig, ConfigError, DeploymentApiKey, ModelConfig,
-    PostgresLocator, SessionStoreConfig, StoreAccess, SwarmConfig, API_KEY_ENV, BIND_ENV,
-    BUN_BASE_URL_ENV, BUN_BEARER_ENV, BUN_TOKEN_ENV, BUN_URL_ALIAS_ENV, MODEL_ENV,
-    WORKSPACE_ROOT_ENV,
+    parse_bind_allow_non_loopback, parse_sandbox_allow_non_loopback, parse_sse_heartbeat,
+    validate_rivet_endpoint, validate_rivet_identity, validate_sandbox_url,
+    validate_state_store_locator, ConfigError, DeploymentApiKey, ModelConfig, PostgresLocator,
+    SessionStoreConfig, StoreAccess, SwarmConfig, API_KEY_ENV, BIND_ENV, MODEL_ENV,
+    SANDBOX_BASE_URL_ENV, SANDBOX_BEARER_ENV, SANDBOX_TOKEN_ENV, WORKSPACE_ROOT_ENV,
 };
 #[cfg(feature = "full")]
 use crate::gateway::{RivetServiceConfig, RivetSwarmService};
@@ -329,12 +327,9 @@ pub struct BootstrapConfig {
     /// two routes but answers `404 passthrough_disabled`.
     pub openai_passthrough: Option<OpenAiPassthrough>,
     pub sse_heartbeat: Duration,
-    /// Bun bridge base URL and outer token name (S8a3a). Not a credential by
-    /// itself; the token is resolved into [`Self::sandbox`].
-    pub bun: BunConfig,
-    /// Configured Bun bridge. `None` means an `openai_hosted` request fails
-    /// with a diagnosable "bridge not configured" error; `none` sessions are
-    /// unaffected.
+    /// Configured Rust sandbox service. `None` means an `openai_hosted`
+    /// request fails with a diagnosable "bridge not configured" error; `none`
+    /// sessions are unaffected.
     pub sandbox: Option<SandboxClientConfig>,
     pub vaults: crate::config::VaultConfig,
     /// Automations switch and scheduler tuning; parsed once with the rest of
@@ -353,7 +348,7 @@ impl BootstrapConfig {
         F: Fn(&str) -> Option<String>,
     {
         let vaults = crate::config::VaultConfig::from_env_map(&lookup)?;
-        // 主密钥目标不能同时充当其他配置值（例如 gateway 或 Bun bearer）。
+        // 主密钥目标不能同时充当其他配置值（例如 gateway 或 sandbox bearer）。
         let lookup = |name: &str| {
             if vaults.key_env_name() == Some(name) {
                 None
@@ -437,89 +432,67 @@ impl BootstrapConfig {
         // settings document is a startup error; it never degrades to "off".
         let openai_passthrough = OpenAiPassthrough::from_env_map(lookup)?;
 
-        // S8a3a: the Bun sandbox bridge is optional. A hosted environment is
+        // The Rust sandbox service is optional. A hosted environment is
         // rejected at session creation when it is missing, so a `none`
         // deployment keeps working unchanged.
-        const V1_URL_ENV: &str = "PERI_SWARM_SANDBOX_BASE_URL";
-        let native_url = lookup(V1_URL_ENV);
-        let native_v1 = native_url.is_some();
-        let (bun_base_url_variable, bun_base_url_value) = if native_v1 {
-            (V1_URL_ENV, native_url)
-        } else {
-            match lookup(BUN_BASE_URL_ENV) {
-                Some(value) => (BUN_BASE_URL_ENV, Some(value)),
-                None => (BUN_URL_ALIAS_ENV, lookup(BUN_URL_ALIAS_ENV)),
-            }
-        };
-        let bun_allow_non_loopback = parse_bun_allow_non_loopback(&lookup)?;
-        let bun_base_url = match bun_base_url_value {
-            Some(value) => Some(validate_bun_url(
+        let sandbox_allow_non_loopback = parse_sandbox_allow_non_loopback(&lookup)?;
+        let sandbox_base_url = match lookup(SANDBOX_BASE_URL_ENV) {
+            Some(value) => Some(validate_sandbox_url(
                 &value,
-                bun_base_url_variable,
-                bun_allow_non_loopback,
+                SANDBOX_BASE_URL_ENV,
+                sandbox_allow_non_loopback,
             )?),
             None => None,
         };
-        let bun_bearer_env =
-            crate::config::optional_env_name(lookup(BUN_BEARER_ENV), BUN_BEARER_ENV)?;
-        let direct_bun_token = optional_non_empty(lookup(BUN_TOKEN_ENV), BUN_TOKEN_ENV)?;
-        if direct_bun_token.is_some() && bun_bearer_env.is_some() {
+        let sandbox_bearer_env =
+            crate::config::optional_env_name(lookup(SANDBOX_BEARER_ENV), SANDBOX_BEARER_ENV)?;
+        let direct_sandbox_token =
+            optional_non_empty(lookup(SANDBOX_TOKEN_ENV), SANDBOX_TOKEN_ENV)?;
+        if direct_sandbox_token.is_some() && sandbox_bearer_env.is_some() {
             return Err(ConfigError::Invalid {
-                variable: BUN_TOKEN_ENV,
-                reason: format!("must not be combined with {BUN_BEARER_ENV}"),
+                variable: SANDBOX_TOKEN_ENV,
+                reason: format!("must not be combined with {SANDBOX_BEARER_ENV}"),
             });
         }
-        let bun_token = match (direct_bun_token, bun_bearer_env.as_deref()) {
+        let sandbox_token = match (direct_sandbox_token, sandbox_bearer_env.as_deref()) {
             (Some(value), _) => {
-                validate_bun_token(&value, BUN_TOKEN_ENV)?;
+                validate_sandbox_token(&value, SANDBOX_TOKEN_ENV)?;
                 Some(value)
             }
             (None, Some(name)) => match lookup(name) {
                 Some(value) => {
-                    validate_bun_token(&value, BUN_BEARER_ENV)?;
+                    validate_sandbox_token(&value, SANDBOX_BEARER_ENV)?;
                     Some(value)
                 }
                 None => {
                     return Err(ConfigError::Invalid {
-                        variable: BUN_BEARER_ENV,
+                        variable: SANDBOX_BEARER_ENV,
                         reason: format!("{name} is not set"),
                     });
                 }
             },
             (None, None) => None,
         };
-        if bun_token.is_some() && bun_base_url.is_none() {
+        if sandbox_token.is_some() && sandbox_base_url.is_none() {
             return Err(ConfigError::Invalid {
-                variable: BUN_TOKEN_ENV,
-                reason: format!("requires {BUN_BASE_URL_ENV}"),
+                variable: SANDBOX_TOKEN_ENV,
+                reason: format!("requires {SANDBOX_BASE_URL_ENV}"),
             });
         }
-        // native v1 (`PERI_SWARM_SANDBOX_BASE_URL`) always requires the outer
-        // Bearer; the legacy loopback bridge keeps its historical exemption,
-        // and the branch below rejects a tokenless non-loopback bridge.
-        if native_v1 && bun_token.is_none() {
-            return Err(ConfigError::MissingEnv(BUN_TOKEN_ENV));
-        }
-        // A reachable-from-the-network bridge without a token is an open
-        // sandbox executor: the outer Bearer is the only authentication it
-        // verifies, so a non-loopback base URL makes the token mandatory. The
-        // error names the URL and the variables, never the token value.
-        if let Some(base_url) = bun_base_url
-            .as_ref()
-            .filter(|url| !is_loopback_endpoint(url))
-            .filter(|_| bun_token.is_none())
-        {
+        // A configured service is never anonymous: the outer Bearer is the
+        // only authentication it verifies.
+        if sandbox_base_url.is_some() && sandbox_token.is_none() {
             return Err(ConfigError::Invalid {
-                variable: BUN_TOKEN_ENV,
+                variable: SANDBOX_TOKEN_ENV,
                 reason: format!(
-                    "is required for the non-loopback {BUN_BASE_URL_ENV} {base_url}; set \
-                     {BUN_TOKEN_ENV} or {BUN_BEARER_ENV}"
+                    "is required whenever {SANDBOX_BASE_URL_ENV} is set; set \
+                     {SANDBOX_TOKEN_ENV} or {SANDBOX_BEARER_ENV}"
                 ),
             });
         }
-        let sandbox = bun_base_url.clone().map(|base_url| SandboxClientConfig {
+        let sandbox = sandbox_base_url.map(|base_url| SandboxClientConfig {
             base_url,
-            token: bun_token,
+            token: sandbox_token,
         });
 
         Ok(Self {
@@ -535,10 +508,6 @@ impl BootstrapConfig {
             settings_json,
             openai_passthrough,
             sse_heartbeat: parse_sse_heartbeat(&lookup)?,
-            bun: BunConfig {
-                base_url: bun_base_url,
-                bearer_env: bun_bearer_env,
-            },
             sandbox,
             vaults,
             automations,
@@ -563,10 +532,7 @@ impl BootstrapConfig {
             model: self.model.clone(),
             channel_capacity: ACTOR_CHANNEL_CAPACITY,
             vaults,
-            sandbox: self
-                .sandbox
-                .clone()
-                .map(|config| crate::sandbox::BunSandboxClient::new(config).with_native_v1(true)),
+            sandbox: self.sandbox.clone().map(crate::sandbox::SandboxClient::new),
         }
     }
 
@@ -581,7 +547,6 @@ impl BootstrapConfig {
                 credential_env: None,
                 access: StoreAccess::ReadWrite,
             },
-            bun: self.bun.clone(),
             model: ModelConfig {
                 default_model: self.model.clone(),
                 credential_env: None,
@@ -762,7 +727,7 @@ pub async fn run_with_telemetry(
             sandbox: config
                 .sandbox
                 .clone()
-                .map(crate::sandbox::BunSandboxClient::new),
+                .map(crate::sandbox::SandboxClient::new),
             ..RivetServiceConfig::default()
         },
     ));
@@ -950,9 +915,9 @@ async fn preflight_external_engine(rivet: &RivetConfig) -> Result<(), BootstrapE
     }
 }
 
-/// The Bun service rejects empty or whitespace-bearing tokens; fail before the
-/// first session instead of discovering it on the wire.
-fn validate_bun_token(value: &str, variable: &'static str) -> Result<(), ConfigError> {
+/// The sandbox service rejects empty or whitespace-bearing tokens; fail before
+/// the first session instead of discovering it on the wire.
+fn validate_sandbox_token(value: &str, variable: &'static str) -> Result<(), ConfigError> {
     if value.is_empty() || value.chars().any(char::is_whitespace) {
         return Err(ConfigError::Invalid {
             variable,

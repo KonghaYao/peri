@@ -11,7 +11,7 @@
 | Machine ID | 部署提供的持久 UUID，可覆盖多个工作区 | Swarm 由配置注入；同一副本组需保持一致。这个 ID 不授予访问权。 |
 | Workspace / Project ID | machine 与规范化绝对根共同确定 | 虚拟工作区用二者派生稳定身份，Store 保存归属和绑定。另一个 machine 上相同路径是不同工作区。 |
 | Session ID | Peri 的持久 thread | 新进程仍按同一个 ID 读取历史。Swarm 的公开 logical ID 另外映射到 root session ID。 |
-| 工具环境 | hosted 的持久绑定 | 桥返回沙箱命名空间里的 workspace 路径；一次启动的 run ID 会变化。工作区文件的存在与内容由工具环境回答。 |
+| 工具环境 | hosted 的持久绑定 | 沙箱服务返回沙箱命名空间里的 workspace 路径；一次启动的 run ID 会变化。工作区文件的存在与内容由工具环境回答。 |
 
 宿主进程 ID、Chat 句柄 ID 和 actor 的某次激活均不可用作 Machine ID。网关工作目录、工具环境内的目录、环境文件 API 的逻辑根也有不同用途。[沙箱绑定](63-swarm-environments.md)
 

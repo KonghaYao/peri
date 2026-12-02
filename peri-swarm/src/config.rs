@@ -21,18 +21,19 @@ pub const BIND_ALLOW_NON_LOOPBACK_ENV: &str = "PERI_SWARM_BIND_ALLOW_NON_LOOPBAC
 pub const WORKSPACE_ROOT_ENV: &str = "PERI_SWARM_WORKSPACE_ROOT";
 pub const STORE_LOCATOR_ENV: &str = "PERI_SWARM_STORE_LOCATOR";
 pub const STORE_CREDENTIAL_ENV: &str = "PERI_SWARM_STORE_CREDENTIAL_ENV";
-pub const BUN_BASE_URL_ENV: &str = "PERI_SWARM_BUN_BASE_URL";
-/// Alias accepted for the Bun base URL (S8a3a); the canonical name wins when
-/// both are set.
-pub const BUN_URL_ALIAS_ENV: &str = "PERI_SWARM_BUN_URL";
-pub const BUN_BEARER_ENV: &str = "PERI_SWARM_BUN_BEARER_ENV";
-/// Direct Bun bridge token (S8a3a). Mutually exclusive with
-/// [`BUN_BEARER_ENV`], which names another variable instead.
-pub const BUN_TOKEN_ENV: &str = "PERI_SWARM_BUN_TOKEN";
-/// Explicit opt-in for a non-loopback Bun bridge base URL. The bridge is an
-/// internal deployment service (the compose network), so a non-loopback host is
-/// only meaningful there; a token is still mandatory for it.
-pub const BUN_ALLOW_NON_LOOPBACK_ENV: &str = "PERI_SWARM_BUN_ALLOW_NON_LOOPBACK";
+/// Base URL of the Rust sandbox service (`peri-sandbox serve`). This is the
+/// only source of that URL; there is no legacy alias.
+pub const SANDBOX_BASE_URL_ENV: &str = "PERI_SWARM_SANDBOX_BASE_URL";
+/// **Name** of the variable holding the sandbox service outer bearer token.
+pub const SANDBOX_BEARER_ENV: &str = "PERI_SWARM_SANDBOX_BEARER_ENV";
+/// Direct sandbox service token. Mutually exclusive with [`SANDBOX_BEARER_ENV`],
+/// which names another variable instead. The variable name is shared with the
+/// native `peri-sandbox-service`, which reads the same value.
+pub const SANDBOX_TOKEN_ENV: &str = "PERI_SWARM_BUN_TOKEN";
+/// Explicit opt-in for a non-loopback sandbox service base URL. The service is
+/// an internal deployment service (the compose network), so a non-loopback host
+/// is only meaningful there; a token is still mandatory for it.
+pub const SANDBOX_ALLOW_NON_LOOPBACK_ENV: &str = "PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK";
 pub const MODEL_ENV: &str = "PERI_SWARM_MODEL";
 pub const MODEL_CREDENTIAL_ENV: &str = "PERI_SWARM_MODEL_CREDENTIAL_ENV";
 pub const SSE_HEARTBEAT_MS_ENV: &str = "PERI_SWARM_SSE_HEARTBEAT_MS";
@@ -197,12 +198,6 @@ pub struct SessionStoreConfig {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BunConfig {
-    pub base_url: Option<Url>,
-    pub bearer_env: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelConfig {
     pub default_model: Option<String>,
     pub credential_env: Option<String>,
@@ -217,7 +212,6 @@ pub struct SwarmConfig {
     pub api_key: DeploymentApiKey,
     pub workspace_root: PathBuf,
     pub session_store: SessionStoreConfig,
-    pub bun: BunConfig,
     pub model: ModelConfig,
     pub sse_heartbeat: Duration,
     /// Automations switch and scheduler tuning
@@ -262,20 +256,9 @@ impl SwarmConfig {
             access: StoreAccess::ReadWrite,
         };
 
-        // The opt-in is parsed even when no bridge is configured: a typo is an
-        // operator error, not a silently ignored variable.
-        let bun_allow_non_loopback = parse_bun_allow_non_loopback(&lookup)?;
-        let bun = BunConfig {
-            base_url: match lookup(BUN_BASE_URL_ENV) {
-                Some(value) => Some(validate_bun_url(
-                    &value,
-                    BUN_BASE_URL_ENV,
-                    bun_allow_non_loopback,
-                )?),
-                None => None,
-            },
-            bearer_env: optional_env_name(lookup(BUN_BEARER_ENV), BUN_BEARER_ENV)?,
-        };
+        // The opt-in is parsed even when no sandbox service is configured: a
+        // typo is an operator error, not a silently ignored variable.
+        let _sandbox_allow_non_loopback = parse_sandbox_allow_non_loopback(&lookup)?;
 
         let model = ModelConfig {
             default_model: optional_non_empty(lookup(MODEL_ENV), MODEL_ENV)?,
@@ -287,7 +270,6 @@ impl SwarmConfig {
             api_key,
             workspace_root,
             session_store,
-            bun,
             model,
             sse_heartbeat: parse_sse_heartbeat(&lookup)?,
             automations: AutomationsConfig::from_env_map(&lookup)?,
@@ -360,12 +342,12 @@ where
     parse_env_switch(lookup, BIND_ALLOW_NON_LOOPBACK_ENV)
 }
 
-/// `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK`, see [`parse_env_switch`].
-pub(crate) fn parse_bun_allow_non_loopback<F>(lookup: &F) -> Result<bool, ConfigError>
+/// `PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK`, see [`parse_env_switch`].
+pub(crate) fn parse_sandbox_allow_non_loopback<F>(lookup: &F) -> Result<bool, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    parse_env_switch(lookup, BUN_ALLOW_NON_LOOPBACK_ENV)
+    parse_env_switch(lookup, SANDBOX_ALLOW_NON_LOOPBACK_ENV)
 }
 
 /// The one boolean-switch rule shared by both non-loopback opt-ins:
@@ -497,8 +479,8 @@ pub(crate) fn validate_rivet_endpoint(
 
 /// Accept a literal service address only when it cannot be a public host.
 ///
-/// Shared by the Rivet engine endpoint and the opted-in non-loopback Bun bridge
-/// (`label` names the service in the error). A domain is accepted without
+/// Shared by the Rivet engine endpoint and the opted-in non-loopback sandbox
+/// service (`label` names the service in the error). A domain is accepted without
 /// resolution: refusing it would either require DNS at parse time or reject
 /// every deployment using an internal name. The documented contract puts that
 /// guarantee on the deployment.
@@ -610,18 +592,18 @@ pub(crate) fn is_loopback_endpoint(url: &Url) -> bool {
     }
 }
 
-/// The Bun bridge base URL.
+/// The sandbox service base URL.
 ///
 /// Loopback HTTP (`127.0.0.0/8`, `::1`, `localhost`) with an explicit port is
 /// the default shape and needs no opt-in. A non-loopback host is only accepted
-/// with [`BUN_ALLOW_NON_LOOPBACK_ENV`] (the compose network addresses the
+/// with [`SANDBOX_ALLOW_NON_LOOPBACK_ENV`] (the compose network addresses the
 /// sandbox service by name); it must still be plaintext `http` with an explicit
 /// port, no userinfo/query/fragment, and a loopback, RFC1918, ULA or link-local
 /// literal or a DNS name. `0.0.0.0`, `::` and public literals are rejected: the
 /// outer Bearer token rides on every request. A non-loopback URL additionally
 /// requires that token, which `bootstrap` enforces because the value is resolved
 /// there.
-pub(crate) fn validate_bun_url(
+pub(crate) fn validate_sandbox_url(
     value: &str,
     variable: &'static str,
     allow_non_loopback: bool,
@@ -630,8 +612,8 @@ pub(crate) fn validate_bun_url(
     if url.scheme() != "http" {
         return Err(ConfigError::invalid(
             variable,
-            "Bun bridge must use plaintext http; TLS termination belongs to the deployment \
-             network in front of it",
+            "sandbox service must use plaintext http; TLS termination belongs to the \
+             deployment network in front of it",
         ));
     }
     if !url.username().is_empty() || url.password().is_some() {
@@ -652,15 +634,16 @@ pub(crate) fn validate_bun_url(
                 variable,
                 format!(
                     "host must be loopback (127.0.0.0/8, ::1 or localhost); set \
-                     {BUN_ALLOW_NON_LOOPBACK_ENV}=1 only on a trusted internal network, because \
-                     the outer Bearer token is the only authentication the bridge verifies"
+                     {SANDBOX_ALLOW_NON_LOOPBACK_ENV}=1 only on a trusted internal network, \
+                     because the outer Bearer token is the only authentication the sandbox \
+                     service verifies"
                 ),
             ));
         }
         // An opted-in deployment still cannot name an address that nothing can
         // dial (`0.0.0.0`, `::`) or a public host: the outer token travels on
         // every request.
-        ensure_private_service_host(&url, variable, "Bun bridge")?;
+        ensure_private_service_host(&url, variable, "sandbox service")?;
     }
     // `Url::port()` reports `None` for a written default port (`:80`), so ask
     // the raw authority the same way the engine endpoint does.

@@ -2,16 +2,16 @@
 //!
 //! A standalone environment is the same durable fact as a session-attached
 //! hosted environment: one `swarm_bindings` row keyed by `logical_env_id`.
-//! Create reserves through the Bun bridge (`lazy: true`), which allocates the
-//! sandbox identity, the per-sandbox workspace partition and the MCP proxy path
-//! without starting SRT. The row is written with the empty `logical_id`
+//! Create registers through the Rust sandbox service (`PUT /v1/sandboxes/{id}`),
+//! which allocates the sandbox identity, the per-sandbox workspace partition
+//! and the MCP path without starting SRT. The row is written with the empty `logical_id`
 //! sentinel because no session owns it yet; the first session that attaches
 //! replaces the sentinel atomically.
 //!
-//! Retrieve and list observe each known environment through the bridge. That is
+//! Retrieve and list observe each known environment through the service. That is
 //! a bounded N+1 read (`limit <= 100`): the binding row is only identity, while
 //! `reserved`/`ready`/`stopped`/`failed` are live facts that must not be
-//! invented. If the bridge is unreachable the whole list fails with `503`,
+//! invented. If the service is unreachable the whole list fails with `503`,
 //! never with a fabricated state.
 
 use serde_json::json;
@@ -23,14 +23,14 @@ use crate::domain::{
     OfficialEnvironment, OfficialEnvironmentFile, SandboxState, SessionView, SwarmError,
 };
 use crate::sandbox::{
-    BunSandboxClient, SandboxBridgeState, SandboxClientError, SandboxFileEntry, SandboxObservation,
+    SandboxBridgeState, SandboxClient, SandboxClientError, SandboxFileEntry, SandboxObservation,
 };
 use crate::store::{store_failure, SwarmBindingRow, SwarmStore, MAX_BINDING_PAGE};
 
 /// Reserve one standalone environment without starting the sandbox.
 pub async fn create(
     store: &dyn SwarmStore,
-    client: Option<&BunSandboxClient>,
+    client: Option<&SandboxClient>,
 ) -> Result<OfficialEnvironment, crate::domain::SwarmError> {
     let client = require_client(client, "create_environment")?;
     let logical_env_id = format!("env_{}", Uuid::now_v7());
@@ -110,7 +110,7 @@ pub async fn create(
 /// Read one environment by its public id.
 pub async fn get(
     store: &dyn SwarmStore,
-    client: Option<&BunSandboxClient>,
+    client: Option<&SandboxClient>,
     environment_id: &str,
 ) -> Result<OfficialEnvironment, crate::domain::SwarmError> {
     let known = store
@@ -133,7 +133,7 @@ pub async fn get(
 /// One bounded page of environments, in binding-id order.
 pub async fn list(
     store: &dyn SwarmStore,
-    client: Option<&BunSandboxClient>,
+    client: Option<&SandboxClient>,
     window: &EnvironmentsWindow,
 ) -> Result<EnvironmentPage, crate::domain::SwarmError> {
     let limit = window.limit.clamp(1, MAX_BINDING_PAGE);
@@ -163,10 +163,10 @@ pub async fn list(
     Ok(EnvironmentPage::new(data, has_more))
 }
 
-/// 停止未被 hosted session 引用的环境。桥失败时保留 binding，供稍后重试。
+/// 停止未被 hosted session 引用的环境。服务失败时保留 binding，供稍后重试。
 pub async fn delete(
     store: &dyn SwarmStore,
-    client: Option<&BunSandboxClient>,
+    client: Option<&SandboxClient>,
     environment_id: &str,
 ) -> Result<(), SwarmError> {
     const OPERATION: &str = "delete_environment";
@@ -226,7 +226,7 @@ async fn environment_in_use(
 /// 再让桥把字节写进 `<sandbox.workspacePath>` 并回显官方逻辑路径。
 pub async fn create_file(
     store: &dyn SwarmStore,
-    client: Option<&BunSandboxClient>,
+    client: Option<&SandboxClient>,
     environment_id: &str,
     request: EnvironmentFileRequest,
 ) -> Result<OfficialEnvironmentFile, SwarmError> {
@@ -243,7 +243,7 @@ pub async fn create_file(
 /// 官方 `environments.files.list`：一次有界游标页。
 pub async fn list_files(
     store: &dyn SwarmStore,
-    client: Option<&BunSandboxClient>,
+    client: Option<&SandboxClient>,
     environment_id: &str,
     window: &EnvironmentFilesWindow,
 ) -> Result<EnvironmentFilePage, SwarmError> {
@@ -355,7 +355,7 @@ fn files_bridge_error(
 
 /// 仅用于会话 retrieve：保留 binding 身份，尽力补充桥的实时状态。
 pub(crate) async fn with_live_sandbox(
-    client: Option<&BunSandboxClient>,
+    client: Option<&SandboxClient>,
     mut session: SessionView,
 ) -> SessionView {
     let (Some(client), Some(sandbox)) = (client, session.sandbox.as_mut()) else {
@@ -394,27 +394,23 @@ pub(crate) async fn with_live_sandbox(
 }
 
 fn require_client<'a>(
-    client: Option<&'a BunSandboxClient>,
+    client: Option<&'a SandboxClient>,
     operation: &str,
-) -> Result<&'a BunSandboxClient, crate::domain::SwarmError> {
+) -> Result<&'a SandboxClient, crate::domain::SwarmError> {
     client.ok_or_else(|| {
         crate::domain::SwarmError::sandbox_bridge_unavailable(operation).with_details(json!({
             "operation": operation,
             "reason": "unconfigured",
-            "variable": "PERI_SWARM_BUN_BASE_URL",
+            "variable": "PERI_SWARM_SANDBOX_BASE_URL",
         }))
     })
 }
 
-/// Map the bridge state to the one official status vocabulary this gateway
+/// Map the service state to the one official status vocabulary this gateway
 /// uses.
 ///
-/// `run_id` is the only reliable "this environment has been started" signal,
-/// because the bridge keeps `lastRunId` across idle reclaim and only resets the
-/// reservation state to `reserved`. A reservation that never ran therefore has
-/// no `run_id` and is `pending`; one that ran and is now idle is `suspended`.
-/// A bridge that does not report `runId` falls back to `pending` (fail safe:
-/// never claim a reclaim that was not observed).
+/// A `reserved` view means the environment exists but has not started, so it is
+/// `pending`; `stopped` is a service-confirmed exit and therefore `suspended`.
 fn official_status(state: SandboxBridgeState, run_id: Option<&str>) -> EnvironmentStatus {
     match state {
         SandboxBridgeState::Reserved if run_id.is_none() => EnvironmentStatus::Pending,
@@ -457,7 +453,7 @@ fn from_observation(environment_id: &str, observation: &SandboxObservation) -> O
     OfficialEnvironment::new(environment_id, status, error)
 }
 
-/// A binding exists but the bridge no longer knows the environment. The
+/// A binding exists but the service no longer knows the environment. The
 /// official item is `failed`; the next session create cannot attach it silently.
 fn missing_environment(environment_id: &str) -> OfficialEnvironment {
     OfficialEnvironment::new(

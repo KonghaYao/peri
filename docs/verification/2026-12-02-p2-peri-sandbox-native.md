@@ -5,6 +5,10 @@
 **来源**：TiboDots 交接计划（`/tmp/peri-sandbox-plan.md`，基线 `b6e844f3`）与
 Rust 设计 `.peri/plans/peri-sandbox-native-service.md`（工作笔记，不入库）。
 
+> 历史说明：Bun 沙箱服务已移除（2026-12）；本文提到的
+> `npm-packages/peri-sandbox/src/swarm` 与对应的 `bun` 门禁只作迁移基线，
+> 现行实现是 `peri-sandbox-service/`（`peri-sandbox serve`）。
+
 ## 目标
 
 用独立 crate `peri-sandbox-service/`（package/bin `peri-sandbox`）接管
@@ -327,4 +331,7 @@ S1/S6 另跑 `… build --locked -p peri-sandbox`。
 
 - 交接计划：TiboDots《peri-sandbox 原生执行服务实施计划》（基线 `b6e844f3`）。
 - Rust 设计与证据行号：`.peri/plans/peri-sandbox-native-service.md`。
-- 现行实现：`npm-packages/peri-sandbox/src/swarm/{main,server,manager,bindings,errors}.ts`；消费方 `peri-swarm/src/sandbox/client.rs`。
+- 现行实现：`peri-sandbox-service/`（`peri-sandbox serve`）；消费方
+  `peri-swarm/src/sandbox/client.rs`。Bun 服务
+  `npm-packages/peri-sandbox/src/swarm/{main,server,manager,bindings,errors}.ts`
+  已移除，本文件只作为迁移任务契约与历史证据。

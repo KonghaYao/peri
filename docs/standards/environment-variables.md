@@ -109,16 +109,18 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 
 ## peri-sandbox 原生执行服务
 
-`peri-sandbox-service/`（package/bin `peri-sandbox`）沿用 Bun 服务的变量名；下表是这些变量的权威说明，原生实现（`peri-sandbox-service/src/`）与 Bun 基线（`npm-packages/peri-sandbox/src/swarm/`）读取同一组名字。
+`peri-sandbox-service/`（package/bin `peri-sandbox`）是唯一的沙箱服务实现；变量名沿用已移除的 Bun 服务，下表是这些变量的权威说明。
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
 | `PERI_SANDBOX_PROVIDER` | Rust 服务缺省在 macOS 选择 `macos`，在 Linux 选择 `process-group`。显式 `auto` 在 Linux 选择 `systemd`。裸跑由命令行 `--disabled-srt` 显式选择。`systemd` 提供 cgroup 级 CPU、内存和进程数额度。 | `peri-sandbox-service/src/lifecycle/provider.rs` |
-| `PERI_SWARM_SANDBOXES_ROOT` | 沙箱根目录；缺省 `~/.peri-swarm/sandboxes`，必须绝对。`serve` 缺失时按 0700 创建，已存在则必须是真实目录且权限不宽于 0700；非法值报 `invalid_config`。doctor 不创建目录，缺失或权限不符记为失败。 | `peri-sandbox-service/src/config.rs`、`npm-packages/peri-sandbox/src/swarm/manager.ts` |
-| `PERI_SWARM_BUN_BIND` | 监听地址，缺省 `127.0.0.1:8081`；只接受 loopback 三值（`127.0.0.1`/`::1`/`localhost`）或显式 opt-in 的非 loopback，端口 1..65535；非法值报 `invalid_config`。 | `peri-sandbox-service/src/config.rs`、`npm-packages/peri-sandbox/src/swarm/main.ts` |
+| `PERI_SWARM_SANDBOXES_ROOT` | 沙箱根目录；缺省 `~/.peri-swarm/sandboxes`，必须绝对。`serve` 缺失时按 0700 创建，已存在则必须是真实目录且权限不宽于 0700；非法值报 `invalid_config`。doctor 不创建目录，缺失或权限不符记为失败。 | `peri-sandbox-service/src/config.rs` |
+| `PERI_SWARM_BUN_BIND` | 监听地址，缺省 `127.0.0.1:8081`；只接受 loopback 三值（`127.0.0.1`/`::1`/`localhost`）或显式 opt-in 的非 loopback，端口 1..65535；非法值报 `invalid_config`。名字沿用已移除的 Bun 服务。 | `peri-sandbox-service/src/config.rs` |
 | `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK` | 非 loopback 绑定的显式开关；`1/true/yes/on` 或 `0/false/no/off`，其他值报 `invalid_config`。开启后仍要求非空 `PERI_SWARM_BUN_TOKEN`。 | 同上 |
-| `PERI_SWARM_BUN_TOKEN` | 外层 Bearer，非空且无空白。Sandbox v1 服务要求此值。旧桥查询和管理权限沿用其自身配置。Worker 环境剔除此值。 | `peri-sandbox-service/src/auth.rs`、`peri-sandbox-service/src/v1/mod.rs` |
-| `PERI_SWARM_SANDBOX_BASE_URL` | Swarm 的 Sandbox v1 地址。配置后选择 v1 客户端，配套使用桥 Bearer。 | `peri-swarm/src/bootstrap.rs` |
+| `PERI_SWARM_BUN_TOKEN` | 外层 Bearer，非空且无空白；Sandbox v1 服务要求此值，名字与网关共享（历史遗留名称）。Worker 环境剔除此值。 | `peri-sandbox-service/src/auth.rs`、`peri-sandbox-service/src/v1/mod.rs` |
+| `PERI_SWARM_SANDBOX_BASE_URL` | Swarm 访问 Sandbox v1 的唯一地址；设置后必须同时提供 Bearer（`PERI_SWARM_BUN_TOKEN` 或 `PERI_SWARM_SANDBOX_BEARER_ENV` 指定的变量）。 | `peri-swarm/src/bootstrap.rs`、`peri-swarm/src/config.rs` |
+| `PERI_SWARM_SANDBOX_BEARER_ENV` | 变量名（非 token）；与 `PERI_SWARM_BUN_TOKEN` 互斥。 | `peri-swarm/src/bootstrap.rs`、`peri-swarm/src/config.rs` |
+| `PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK` | 默认关；允许非 loopback 沙箱地址仍需显式端口、`http`，并拒绝 `0.0.0.0`、`::` 与公网字面地址。 | `peri-swarm/src/bootstrap.rs`、`peri-swarm/src/config.rs` |
 | `PERI_SANDBOX_NODES_FILE` | 主控的 YAML 节点清单。每项包含 `id`、SSH 转发后的回环 `endpoint` 和凭据所在的 `token_env`。 | `peri-sandbox-service/src/v1/cluster.rs` |
 | `PERI_SANDBOX_NODE_ID` | 执行服务的节点名，内容匹配主控清单，随本地 SQLite 根持久登记。 | `peri-sandbox-service/src/v1/mod.rs` |
 | `PERI_SANDBOX_PUBLIC_BASE_URL` | `mcp_url` 使用的 HTTP(S) origin。缺省取服务监听地址。Swarm 配置的 Sandbox 地址须一致。 | `peri-sandbox-service/src/main.rs` |
@@ -143,7 +145,7 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `PERI_SWARM_VAULT_TLS_KEY_FILE` | 仅在启用时读取。与证书匹配的私钥绝对 PEM 文件路径；部署以只读 secret 提供，缺失、非法或不匹配拒绝启动。 | `peri-swarm/src/bootstrap_vaults/tls.rs` |
 | `PERI_SWARM_VAULT_TLS_DIR` | 仅 Vaults Compose overlay 读取，无默认值。指向镜像构建上下文之外的绝对目录；按 [部署说明](../../deploy/README.md#vaults-https-入口候选未部署) 提供专用 CA 与两跳证书，逐文件只读挂载。 | `deploy/docker-compose.vaults.yml` |
 
-启用网关时配置普通 `PERI_SWARM_SANDBOX_BASE_URL` 和桥 Bearer。离线 `vault-drain` 只读取 `PERI_SWARM_STATE_STORE`、上述 socket 路径与直接注入的 `PERI_SWARM_BUN_TOKEN`，不继承网关的 Bearer 变量名选择器。专用会话未获发布许可；停用、满表和跨 owner 排空边界见 [Swarm 运维说明](../../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放)。
+启用网关时配置普通 `PERI_SWARM_SANDBOX_BASE_URL` 和沙箱 Bearer。离线 `vault-drain` 只读取 `PERI_SWARM_STATE_STORE`、上述 socket 路径与直接注入的 `PERI_SWARM_BUN_TOKEN`，不继承网关的 Bearer 变量名选择器。专用会话未获发布许可；停用、满表和跨 owner 排空边界见 [Swarm 运维说明](../../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放)。
 
 `PERI_SWARM_VAULT_TEST_*` 仅供 [隔离验收 overlay](../../deploy/docker-compose.vaults-test.yml) 选定项目、入口端口、候选镜像、settings 路径与回收时长，不由生产部署或应用读取。
 
