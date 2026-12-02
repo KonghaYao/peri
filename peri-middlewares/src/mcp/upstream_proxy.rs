@@ -12,7 +12,7 @@
 //!   [`UpstreamProxy::connect_upstream`] 装配连接，断线经 health 暴露；
 //! - upstream 返回的 JSON-RPC 错误原样上抛，只有传输层故障才收敛为本能力不可用。
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{borrow::Cow, future::Future, sync::Arc, time::Duration};
 
 #[allow(deprecated)]
 use rmcp::model::LoggingMessageNotificationParam;
@@ -24,7 +24,7 @@ use rmcp::{
         InitializeRequestParams, InitializeResult, ListResourceTemplatesResult,
         ListResourcesResult, ListToolsResult, NotificationMetaObject, PaginatedRequestParams,
         ProgressNotification, ProgressNotificationParam, PromptListChangedNotification,
-        ReadResourceRequestParams, ReadResourceResponse, RequestMetaObject,
+        ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, RequestMetaObject,
         ResourceListChangedNotification, ResourceUpdatedNotification,
         ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig, ServerNotification,
         ServerResult, SubscribeRequestParams, SubscriptionFilter, TaskStatusNotification,
@@ -163,6 +163,17 @@ impl UpstreamProxy {
         Arc::get_mut(&mut self.inner)
             .expect("proxy state is not shared yet")
             .request_timeout = Some(timeout);
+        self
+    }
+
+    /// 固定下游 `initialize` 与请求协商使用的协议版本。
+    ///
+    /// 默认镜像上游协商结果；需要把同一个上游暴露成固定版本的 MCP 服务时
+    /// （例如沙箱转发只接受 2026-07-28），在共享句柄前调用本方法。
+    pub fn with_downstream_protocol_version(mut self, version: ProtocolVersion) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("proxy state is not shared yet")
+            .downstream_protocol = Some(version);
         self
     }
 
@@ -391,10 +402,11 @@ impl UpstreamProxy {
 
 impl ServerHandler for UpstreamProxy {
     fn get_info(&self) -> ServerConfig {
+        let pinned = self.inner.downstream_protocol.clone();
         match self.inner.current_info() {
             Some(info) => {
                 let mut config = InitializeResult::new(forwarded_capabilities(&info.capabilities));
-                config.protocol_version = info.protocol_version.clone();
+                config.protocol_version = pinned.unwrap_or_else(|| info.protocol_version.clone());
                 config.server_info = info
                     .server_info
                     .clone()
@@ -402,7 +414,20 @@ impl ServerHandler for UpstreamProxy {
                 config.instructions = info.instructions.clone();
                 config
             }
-            None => InitializeResult::new(ServerCapabilities::default()),
+            None => {
+                let mut config = InitializeResult::new(ServerCapabilities::default());
+                if let Some(version) = pinned {
+                    config.protocol_version = version;
+                }
+                config
+            }
+        }
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        match self.inner.downstream_protocol.clone() {
+            Some(version) => Cow::Owned(vec![version]),
+            None => Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS),
         }
     }
 

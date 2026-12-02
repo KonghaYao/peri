@@ -1,10 +1,13 @@
 //! worker 启动、就绪握手与停止。
 //!
 //! S2 只实现 `direct` launcher：`current_exe()` + 隐藏 `mcp-start`，经 stdio 做一次
-//! `initialize` / `tools/list` 作为 ready 证明。停止顺序固定为「关闭 stdin →
+//! `initialize` / `tools/list` 作为 ready 证明。停止顺序固定为「取消上游客户端 →
 //! SIGTERM（整组）→ 超时 → `ProcessTree` 整组 SIGKILL → 退出确认」；无法证实退出
 //! 返回 [`WorkerStopError::unconfirmed`]，由 manager 标记 `stop_incomplete` 并阻止
 //! 自动重启。systemd / process-group / macOS provider 的真实拉起留给 S6。
+//!
+//! S3 起 stdio 由 `UpstreamProxy` 的 rmcp client 持有，同时构造每沙箱的进程内
+//! `StreamableHttpService`；worker 本身协议仍由两侧协商，外层固定 2026-07-28。
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -15,20 +18,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use peri_middlewares::mcp::upstream_proxy::UpstreamProxy;
 use peri_process::ProcessTree;
-use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use rmcp::model::ProtocolVersion;
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Child;
 
 use crate::errors::ErrorCode;
+use crate::mcp::backend::SandboxMcp;
 
 /// 启动相关 future 的统一装箱类型（避免引入 `async-trait`）。
 pub type WorkerFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// 内层 MCP 协议版本：带 `initialize` 的最新稳定版（与 Bun 冷态协议不同层）。
-const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 const STDERR_TARGET: &str = "peri_sandbox::worker";
-const CLIENT_NAME: &str = "peri-sandbox-launcher";
 
 /// Bun `DEFAULT_STARTUP_TIMEOUT_MS`。
 pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
@@ -144,6 +147,16 @@ pub struct WorkerSpec {
 pub trait Worker: Send + Sync + std::fmt::Debug {
     /// 停止并确认整组退出；未确认时返回错误。
     fn stop(&self) -> WorkerFuture<'_, Result<(), WorkerStopError>>;
+
+    /// 每沙箱的进程内 MCP 服务；假 worker（测试）返回 `None`。
+    fn mcp(&self) -> Option<Arc<SandboxMcp>> {
+        None
+    }
+
+    /// 运行中 provider 的 `serverInfo.version`。
+    fn provider_version(&self) -> Option<String> {
+        None
+    }
 }
 
 /// worker 启动器；manager 只依赖这个 trait，测试用假实现。
@@ -161,7 +174,7 @@ pub struct WorkerServerInfo {
     pub version: String,
 }
 
-/// 启动报告：供 manager 记录 ready，也供冒烟测试断言工具面。
+/// 启动报告：供 manager 记录 ready，也供冷态快照与冒烟测试断言工具面。
 #[derive(Debug, Clone)]
 pub struct LaunchedWorker {
     /// 已就绪的 worker。
@@ -170,6 +183,8 @@ pub struct LaunchedWorker {
     pub server: WorkerServerInfo,
     /// `tools/list` 的工具名。
     pub tools: Vec<String>,
+    /// `tools/list` 的完整工具对象（冷态快照使用）。
+    pub tool_definitions: Vec<Value>,
 }
 
 /// `direct` launcher：同一二进制的隐藏 `mcp-start`。
@@ -248,7 +263,7 @@ impl DirectLauncher {
             )));
         }
         let pid = child.id();
-        let Some(mut stdin) = child.stdin.take() else {
+        let Some(stdin) = child.stdin.take() else {
             return Err(abandon(child, tree, disconnected("stdin")).await);
         };
         let Some(stdout) = child.stdout.take() else {
@@ -262,38 +277,90 @@ impl DirectLauncher {
                 }
             });
         }
-        let mut stdout = BufReader::new(stdout);
-        let handshake = handshake(&mut stdin, &mut stdout, &mut child, self.startup_timeout).await;
-        let handshake = match handshake {
-            Ok(handshake) => handshake,
-            Err(error) => return Err(abandon(child, tree, error).await),
+        // worker 的 stdio 交给 rmcp 上游代理；外层固定 2026-07-28。
+        let proxy = UpstreamProxy::new("workspace")
+            .with_downstream_protocol_version(ProtocolVersion::V_2026_07_28);
+        let connection = match proxy
+            .connect_upstream::<
+                _,
+                std::io::Error,
+                rmcp::transport::async_rw::TransportAdapterAsyncRW,
+            >((stdout, stdin), self.startup_timeout)
+            .await
+        {
+            Ok(connection) => connection,
+            Err(error) => {
+                return Err(abandon(
+                    child,
+                    tree,
+                    connect_error(error, self.startup_timeout),
+                )
+                .await);
+            }
         };
+        let peer = connection.peer().clone();
+        let tools = match tokio::time::timeout(self.startup_timeout, peer.list_tools(None)).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                connection.shutdown();
+                return Err(abandon(
+                    child,
+                    tree,
+                    LaunchError::backend_exited(format!("worker tools/list failed: {error}")),
+                )
+                .await);
+            }
+            Err(_) => {
+                connection.shutdown();
+                return Err(abandon(
+                    child,
+                    tree,
+                    LaunchError::start_failed(format!(
+                        "worker did not answer tools/list within {} ms",
+                        self.startup_timeout.as_millis()
+                    )),
+                )
+                .await);
+            }
+        };
+        let server = worker_server_info(&peer);
+        let tool_definitions = tools
+            .tools
+            .iter()
+            .filter_map(|tool| serde_json::to_value(tool).ok())
+            .collect();
+        let tools: Vec<String> = tools
+            .tools
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        let mcp = Arc::new(SandboxMcp::new(proxy, connection, server.version.clone()));
         let worker = Arc::new(WorkerHandle {
             pid,
             tree,
             child: tokio::sync::Mutex::new(Some(child)),
-            stdin: tokio::sync::Mutex::new(Some(stdin)),
-            stdout: tokio::sync::Mutex::new(Some(stdout)),
             stop_timeout: self.stop_timeout,
             stopped: AtomicBool::new(false),
             stop_serial: tokio::sync::Mutex::new(()),
-            server: handshake.server.clone(),
-            tools: handshake.tools.clone(),
+            mcp: Arc::clone(&mcp),
+            server: server.clone(),
+            tools: tools.clone(),
         });
         tracing::info!(
             target: STDERR_TARGET,
             event = "swarm_worker_ready",
             sandbox_id = %spec.sandbox_id,
             pid = pid.unwrap_or_default(),
-            server = %handshake.server.name,
-            version = %handshake.server.version,
-            tools = handshake.tools.len(),
+            server = %server.name,
+            version = %server.version,
+            tools = tools.len(),
             "sandbox worker is ready"
         );
         Ok(LaunchedWorker {
             worker,
-            server: handshake.server,
-            tools: handshake.tools,
+            server,
+            tools,
+            tool_definitions,
         })
     }
 }
@@ -337,135 +404,45 @@ async fn abandon(mut child: Child, tree: ProcessTree, error: LaunchError) -> Lau
     error
 }
 
-struct Handshake {
-    server: WorkerServerInfo,
-    tools: Vec<String>,
-}
-
-async fn handshake(
-    stdin: &mut ChildStdin,
-    stdout: &mut BufReader<ChildStdout>,
-    child: &mut Child,
+fn connect_error(
+    error: peri_middlewares::mcp::upstream_proxy::UpstreamConnectError,
     timeout: Duration,
-) -> Result<Handshake, LaunchError> {
-    let initialize = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION") }
-        }
-    });
-    write_message(stdin, &initialize).await?;
-    let response = read_response(stdout, child, 1, timeout).await?;
-    let result = response_result(&response, "initialize")?;
-    let server = WorkerServerInfo {
-        name: result
-            .get("serverInfo")
-            .and_then(|info| info.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned(),
-        version: result
-            .get("serverInfo")
-            .and_then(|info| info.get("version"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned(),
-    };
-    // 通知没有响应；写失败说明 worker 已经退出。
-    let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-    write_message(stdin, &initialized).await?;
-    let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
-    write_message(stdin, &list).await?;
-    let response = read_response(stdout, child, 2, timeout).await?;
-    let result = response_result(&response, "tools/list")?;
-    let tools = result
-        .get("tools")
-        .and_then(Value::as_array)
-        .ok_or_else(|| LaunchError::start_failed("worker tools/list result has no tools array"))?;
-    let tools = tools
-        .iter()
-        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
-        .map(str::to_owned)
-        .collect();
-    Ok(Handshake { server, tools })
-}
+) -> LaunchError {
+    use peri_middlewares::mcp::upstream_proxy::UpstreamConnectError;
+    use rmcp::service::ClientInitializeError;
 
-fn response_result<'a>(response: &'a Value, method: &str) -> Result<&'a Value, LaunchError> {
-    if let Some(error) = response.get("error") {
-        return Err(LaunchError::start_failed(format!(
-            "worker rejected {method}: {}",
-            compact_json(error)
-        )));
-    }
-    response
-        .get("result")
-        .ok_or_else(|| LaunchError::start_failed(format!("worker {method} response has no result")))
-}
-
-fn compact_json(value: &Value) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "<unrenderable>".to_owned())
-}
-
-async fn write_message(stdin: &mut ChildStdin, value: &Value) -> Result<(), LaunchError> {
-    let mut text = serde_json::to_vec(value).map_err(|error| {
-        LaunchError::start_failed(format!("cannot encode a worker request: {error}"))
-    })?;
-    text.push(b'\n');
-    stdin.write_all(&text).await.map_err(|error| {
-        LaunchError::backend_exited(format!("worker stdin closed before the handshake: {error}"))
-    })?;
-    stdin.flush().await.map_err(|error| {
-        LaunchError::backend_exited(format!("worker stdin closed before the handshake: {error}"))
-    })
-}
-
-async fn read_response(
-    stdout: &mut BufReader<ChildStdout>,
-    child: &mut Child,
-    id: u64,
-    timeout: Duration,
-) -> Result<Value, LaunchError> {
-    let read = async {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let read = stdout.read_line(&mut line).await.map_err(|error| {
-                LaunchError::start_failed(format!("cannot read worker stdout: {error}"))
-            })?;
-            if read == 0 {
-                return Err(LaunchError::backend_exited(exit_message(child)));
-            }
-            let text = line.trim();
-            if text.is_empty() {
-                continue;
-            }
-            let Ok(value) = serde_json::from_str::<Value>(text) else {
-                continue;
-            };
-            if value.get("id").and_then(Value::as_u64) == Some(id) {
-                return Ok(value);
-            }
-        }
-    };
-    match tokio::time::timeout(timeout, read).await {
-        Ok(result) => result,
-        Err(_) => Err(LaunchError::start_failed(format!(
-            "worker did not answer MCP request {id} within {} ms",
+    match error {
+        UpstreamConnectError::Timeout => LaunchError::start_failed(format!(
+            "worker did not complete the MCP handshake within {} ms",
             timeout.as_millis()
-        ))),
+        )),
+        UpstreamConnectError::Initialize(error) => match error.as_ref() {
+            ClientInitializeError::ConnectionClosed(message) => LaunchError::backend_exited(
+                format!("worker exited before the MCP handshake completed: {message}"),
+            ),
+            ClientInitializeError::TransportError { error, context } => {
+                LaunchError::backend_exited(format!(
+                    "worker transport closed during the MCP handshake ({context}): {error}"
+                ))
+            }
+            other => LaunchError::start_failed(format!("worker MCP handshake failed: {other}")),
+        },
+        other => LaunchError::start_failed(format!("worker MCP handshake failed: {other}")),
     }
 }
 
-fn exit_message(child: &mut Child) -> String {
-    match child.try_wait() {
-        Ok(Some(status)) => {
-            format!("worker exited before the MCP handshake completed: {status}")
-        }
-        _ => "worker closed stdout before the MCP handshake completed.".to_owned(),
+fn worker_server_info(peer: &rmcp::service::Peer<rmcp::RoleClient>) -> WorkerServerInfo {
+    let info = peer.peer_info();
+    let server = info
+        .as_ref()
+        .and_then(|info| info.server_info.as_ref())
+        .map(|server| (server.name.to_string(), server.version.to_string()));
+    match server {
+        Some((name, version)) => WorkerServerInfo { name, version },
+        None => WorkerServerInfo {
+            name: "unknown".to_owned(),
+            version: "unknown".to_owned(),
+        },
     }
 }
 
@@ -474,8 +451,7 @@ pub struct WorkerHandle {
     pid: Option<u32>,
     tree: ProcessTree,
     child: tokio::sync::Mutex<Option<Child>>,
-    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
-    stdout: tokio::sync::Mutex<Option<BufReader<ChildStdout>>>,
+    mcp: Arc<SandboxMcp>,
     server: WorkerServerInfo,
     tools: Vec<String>,
     stop_timeout: Duration,
@@ -519,8 +495,8 @@ impl WorkerHandle {
         if self.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        // 先让 stdio MCP 正常收到 EOF；standalone 会清理 shell 任务后退出。
-        drop(self.stdin.lock().await.take());
+        // 先取消上游客户端与所有进行中的 HTTP 会话；standalone 会清理 shell 任务后退出。
+        self.mcp.shutdown();
         #[cfg(unix)]
         if let Some(pid) = self.pid {
             if !self.tree.is_stopped() {
@@ -570,17 +546,21 @@ impl WorkerHandle {
         if waited.is_err() {
             return false;
         }
-        let stopped = self.tree.is_stopped();
-        if stopped {
-            drop(self.stdout.lock().await.take());
-        }
-        stopped
+        self.tree.is_stopped()
     }
 }
 
 impl Worker for WorkerHandle {
     fn stop(&self) -> WorkerFuture<'_, Result<(), WorkerStopError>> {
         Box::pin(self.shutdown())
+    }
+
+    fn mcp(&self) -> Option<Arc<SandboxMcp>> {
+        Some(Arc::clone(&self.mcp))
+    }
+
+    fn provider_version(&self) -> Option<String> {
+        Some(self.mcp.provider_version().to_owned())
     }
 }
 

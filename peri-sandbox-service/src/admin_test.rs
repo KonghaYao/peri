@@ -356,12 +356,20 @@ async fn method_mismatches_carry_allow() {
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(headers.get(header::ALLOW).unwrap(), "GET, DELETE");
 
-    // MCP 转发（S3）尚未注册，S2 对 `/sandboxes/{id}/mcp` 回未匹配路由。
+    // S3：`/sandboxes/{id}/mcp` 已注册；未知 id 走 `routeMcp` 的 404。
     let (status, _, body) = harness
         .send(request(Method::GET, "/sandboxes/env-a/mcp", None))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(error_of(&body).0, "not_found");
+    assert_eq!(error_of(&body).0, "sandbox_not_found");
+
+    let (status, headers, body) = harness
+        .send(request(Method::PUT, "/sandboxes/env-a/mcp", None))
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(headers.get(header::ALLOW).unwrap(), "POST, GET, DELETE");
+    assert_json_headers(&headers);
+    assert_eq!(error_of(&body).0, "method_not_allowed");
 }
 
 #[tokio::test]

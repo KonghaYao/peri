@@ -162,6 +162,27 @@ impl Manager {
         lock(&self.inner.state).running.contains_key(logical_env_id)
     }
 
+    /// 运行中实例的进程内 MCP 服务；未运行时 `None`。
+    #[must_use]
+    pub fn mcp_backend(
+        &self,
+        logical_env_id: &str,
+    ) -> Option<Arc<crate::mcp::backend::SandboxMcp>> {
+        lock(&self.inner.state)
+            .running
+            .get(logical_env_id)
+            .and_then(|running| running.worker.mcp())
+    }
+
+    /// 运行中 provider 的 `serverInfo.version`（管理面投影使用）。
+    #[must_use]
+    pub fn provider_version(&self, logical_env_id: &str) -> Option<String> {
+        lock(&self.inner.state)
+            .running
+            .get(logical_env_id)
+            .and_then(|running| running.worker.provider_version())
+    }
+
     /// 预留：只写绑定，不建目录、不起 worker。
     pub async fn reserve(&self, logical_env_id: &str) -> Result<SandboxDescription, SwarmError> {
         self.when_close_settled(logical_env_id).await;
@@ -696,10 +717,17 @@ impl Manager {
     }
 
     fn tasks_busy(&self, logical_env_id: &str) -> bool {
-        lock(&self.inner.state)
-            .running
-            .get(logical_env_id)
-            .is_some_and(|running| running.tasks_busy.load(Ordering::Acquire))
+        let (flag, mcp) = {
+            let state = lock(&self.inner.state);
+            match state.running.get(logical_env_id) {
+                Some(running) => (
+                    running.tasks_busy.load(Ordering::Acquire),
+                    running.worker.mcp(),
+                ),
+                None => (false, None),
+            }
+        };
+        flag || mcp.is_some_and(|mcp| mcp.tasks_busy())
     }
 
     async fn idle_reclaimable(&self, logical_env_id: &str) -> bool {
@@ -753,7 +781,7 @@ impl Manager {
     }
 
     /// 等待该环境当前的 close 结算；新 close 开始时继续等待。
-    async fn when_close_settled(&self, logical_env_id: &str) {
+    pub async fn when_close_settled(&self, logical_env_id: &str) {
         loop {
             if !self.is_closing(logical_env_id) {
                 return;

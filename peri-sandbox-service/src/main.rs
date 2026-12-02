@@ -96,10 +96,11 @@ fn serve() -> ExitCode {
         Ok(provider) => provider,
         Err(error) => return failed(&error),
     };
-    let launcher: Arc<dyn WorkerLauncher> = match DirectLauncher::new() {
+    let launcher = match DirectLauncher::new() {
         Ok(launcher) => Arc::new(launcher),
         Err(error) => return failed(&error),
     };
+    let worker_launcher: Arc<dyn WorkerLauncher> = launcher.clone();
     if provider != ProviderKind::Direct {
         // S2 只有 direct launcher；真实 systemd/process-group/macOS 隔离在 S6。
         tracing::warn!(
@@ -113,7 +114,7 @@ fn serve() -> ExitCode {
         root: root.clone(),
         bindings: Arc::new(bindings),
         idle_ms: config.idle_ms,
-        launcher,
+        launcher: worker_launcher,
     }) {
         Ok(manager) => manager,
         Err(error) => return failed(&error),
@@ -127,7 +128,7 @@ fn serve() -> ExitCode {
             return failed(&format!("cannot build the Tokio runtime: {error}"));
         }
     };
-    match runtime.block_on(serve_until_shutdown(config, root, manager)) {
+    match runtime.block_on(serve_until_shutdown(config, root, manager, launcher)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => failed(&error),
     }
@@ -137,7 +138,10 @@ async fn serve_until_shutdown(
     config: ServeConfig,
     root: PathBuf,
     manager: Manager,
+    launcher: Arc<DirectLauncher>,
 ) -> Result<(), SwarmError> {
+    // 冷态工具面在开始监听前取一次；失败直接拒绝启动（快照是 MCP 的对外契约）。
+    let cold = peri_sandbox::mcp::cold::ColdSnapshot::load_for_service(&launcher).await?;
     let addresses = config.bind.socket_addrs()?;
     let listener = tokio::net::TcpListener::bind(addresses.as_slice())
         .await
@@ -163,7 +167,12 @@ async fn serve_until_shutdown(
         pid = std::process::id(),
         "swarm server listening"
     );
-    let state = AdminState::new(Arc::new(manager.clone()), config.token, display);
+    let state = AdminState::with_cold_snapshot(
+        Arc::new(manager.clone()),
+        config.token,
+        display,
+        Arc::new(cold),
+    );
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await

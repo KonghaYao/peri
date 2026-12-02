@@ -23,6 +23,7 @@ pub mod doctor;
 pub mod errors;
 pub mod idle;
 pub mod lifecycle;
+pub mod mcp;
 pub mod mcp_start;
 pub mod settings;
 

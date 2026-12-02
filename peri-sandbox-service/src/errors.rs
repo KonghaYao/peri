@@ -46,6 +46,12 @@ pub enum ErrorCode {
     BackendExited,
     /// worker 停止超时，无法证实整组已退出。
     StopIncomplete,
+    /// 冷态（有预留、实例未启动）收到非 POST 的 MCP 请求。
+    SandboxCold,
+    /// `ensure` 后实例仍未 ready。
+    SandboxNotReady,
+    /// 运行中实例的 MCP 转发不可用。
+    McpUnavailable,
     /// 服务自身的未预期失败（监听循环等）。
     InternalError,
 }
@@ -70,6 +76,9 @@ impl ErrorCode {
             Self::StartFailed => "start_failed",
             Self::BackendExited => "backend_exited",
             Self::StopIncomplete => "stop_incomplete",
+            Self::SandboxCold => "sandbox_cold",
+            Self::SandboxNotReady => "sandbox_not_ready",
+            Self::McpUnavailable => "mcp_unavailable",
             Self::InternalError => "internal_error",
         }
     }
@@ -87,6 +96,9 @@ impl ErrorCode {
             | Self::InvalidRequest => StatusCode::BAD_REQUEST,
             Self::SandboxNotFound | Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::SandboxCold => StatusCode::METHOD_NOT_ALLOWED,
+            Self::SandboxNotReady => StatusCode::SERVICE_UNAVAILABLE,
+            Self::McpUnavailable => StatusCode::BAD_GATEWAY,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::VaultRouteUnavailable => StatusCode::FORBIDDEN,
             // Bun `SandboxError` 的 start_failed/backend_exited 映射 502。

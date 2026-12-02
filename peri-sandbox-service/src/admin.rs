@@ -23,6 +23,8 @@ use serde_json::{json, Value};
 use crate::auth::ExpectedToken;
 use crate::errors::{ErrorCode, SwarmError};
 use crate::lifecycle::Manager;
+use crate::mcp::cold::ColdSnapshot;
+use crate::mcp::proxy::McpProxy;
 
 pub use crate::lifecycle::{SandboxDescription, SandboxFailure, SandboxState};
 
@@ -68,6 +70,7 @@ pub struct AdminState {
     manager: Arc<Manager>,
     token: Option<ExpectedToken>,
     fallback_host: String,
+    cold: Arc<ColdSnapshot>,
 }
 
 impl std::fmt::Debug for AdminState {
@@ -77,6 +80,7 @@ impl std::fmt::Debug for AdminState {
             .field("manager", &self.manager)
             .field("token", &self.token)
             .field("fallback_host", &self.fallback_host)
+            .field("cold", &self.cold)
             .finish_non_exhaustive()
     }
 }
@@ -85,10 +89,27 @@ impl AdminState {
     /// `fallback_host` 只在请求缺少 `Host` 头时用于拼 `mcpUrl` 的 origin。
     #[must_use]
     pub fn new(manager: Arc<Manager>, token: Option<ExpectedToken>, fallback_host: String) -> Self {
+        Self::with_cold_snapshot(
+            manager,
+            token,
+            fallback_host,
+            Arc::new(ColdSnapshot::empty()),
+        )
+    }
+
+    /// 使用启动时缓存的冷态快照（`serve` 路径）。
+    #[must_use]
+    pub fn with_cold_snapshot(
+        manager: Arc<Manager>,
+        token: Option<ExpectedToken>,
+        fallback_host: String,
+        cold: Arc<ColdSnapshot>,
+    ) -> Self {
         Self {
             manager,
             token,
             fallback_host,
+            cold,
         }
     }
 }
@@ -113,6 +134,14 @@ pub fn router(state: AdminState) -> Router {
                 .on(MethodFilter::DELETE, delete_sandbox)
                 .on(MethodFilter::HEAD, allow_get_delete)
                 .fallback(allow_get_delete),
+        )
+        .route(
+            "/sandboxes/{logical_env_id}/mcp",
+            on(MethodFilter::POST, mcp_proxy)
+                .on(MethodFilter::GET, mcp_proxy)
+                .on(MethodFilter::DELETE, mcp_proxy)
+                .on(MethodFilter::HEAD, allow_mcp_methods)
+                .fallback(allow_mcp_methods),
         )
         .fallback(route_not_found)
         .layer(middleware::from_fn_with_state(
@@ -174,6 +203,46 @@ async fn allow_get_delete() -> Response {
 /// 兼容 Bun 的 `Allow: POST`。
 async fn allow_post_only() -> Response {
     method_not_allowed("POST")
+}
+
+/// `/sandboxes/{id}/mcp` 的 405 `Allow`。
+async fn allow_mcp_methods() -> Response {
+    method_not_allowed("POST, GET, DELETE")
+}
+
+/// `POST|GET|DELETE /sandboxes/{id}/mcp`：先方法校验，再解码 id 与 Vault 拒绝。
+async fn mcp_proxy(
+    State(state): State<AdminState>,
+    OriginalUri(uri): OriginalUri,
+    request: Request,
+) -> Response {
+    let logical_env_id = match decode_mcp_id(&uri) {
+        Ok(logical_env_id) => logical_env_id,
+        Err(error) => return error.into_response(),
+    };
+    McpProxy::new(Arc::clone(&state.manager), Arc::clone(&state.cold))
+        .handle(&logical_env_id, request)
+        .await
+}
+
+/// 从 `/sandboxes/{id}/mcp` 取原始 id 段并做严格解码。
+fn decode_mcp_id(uri: &axum::http::Uri) -> Result<String, SwarmError> {
+    let raw_segment = uri
+        .path()
+        .strip_prefix("/sandboxes/")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .ok_or_else(|| SwarmError::new(ErrorCode::NotFound, "route not found."))?;
+    let logical_env_id = decode_uri_component(raw_segment).ok_or_else(|| {
+        SwarmError::new(
+            ErrorCode::InvalidRequest,
+            "logicalEnvId is not valid URL encoding.",
+        )
+    })?;
+    validate_logical_env_id(&logical_env_id)?;
+    if is_vault_logical_env_id(&logical_env_id) {
+        return Err(vault_refusal());
+    }
+    Ok(logical_env_id)
 }
 
 async fn route_not_found() -> Response {
@@ -259,7 +328,10 @@ async fn post_sandboxes(
         state.manager.ensure(logical_env_id).await
     };
     match result {
-        Ok(description) => sandbox_response(&view_of(&description, &origin)),
+        Ok(description) => {
+            let provider_version = state.manager.provider_version(&description.logical_env_id);
+            sandbox_response(&view_of(&description, &origin, provider_version))
+        }
         Err(error) => error.into_response(),
     }
 }
@@ -280,7 +352,8 @@ async fn get_sandbox(
     match state.manager.describe(&logical_env_id).await {
         Some(description) => {
             let origin = origin_of(&headers, &state.fallback_host);
-            sandbox_response(&view_of(&description, &origin))
+            let provider_version = state.manager.provider_version(&description.logical_env_id);
+            sandbox_response(&view_of(&description, &origin, provider_version))
         }
         None => {
             SwarmError::new(ErrorCode::SandboxNotFound, "sandbox is not running.").into_response()
@@ -430,7 +503,11 @@ async fn read_json_body(request: Request) -> Result<Value, SwarmError> {
     serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
-fn view_of(description: &SandboxDescription, origin: &str) -> SandboxView {
+fn view_of(
+    description: &SandboxDescription,
+    origin: &str,
+    provider_version: Option<String>,
+) -> SandboxView {
     let stopped = description.state == SandboxState::Stopped;
     SandboxView {
         logical_env_id: description.logical_env_id.clone(),
@@ -449,7 +526,7 @@ fn view_of(description: &SandboxDescription, origin: &str) -> SandboxView {
         },
         last_used_at: description.last_used_at.clone(),
         last_error: description.last_error.clone(),
-        provider_version: None,
+        provider_version,
     }
 }
 
