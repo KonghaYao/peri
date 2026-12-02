@@ -120,25 +120,35 @@ impl BindingsStore {
         self.entries.lock().await.get(logical_env_id).cloned()
     }
 
-    /// 写入一条绑定并原子替换文件；失败时内存表保持已更新（与 Bun 的 flush 一致）。
+    /// 写入一条绑定并原子替换文件；成功返回以持久写入成功为前提。
+    ///
+    /// 先在候选表上渲染并 flush，落盘成功后才整体替换内存表；任何一步失败时
+    /// 内存表保持调用前状态，重试会再次写盘。
     pub async fn record(&self, logical_env_id: &str, binding: Binding) -> Result<(), SwarmError> {
         let mut entries = self.entries.lock().await;
-        entries.insert(logical_env_id.to_owned(), binding);
-        let text = render(&entries)?;
-        flush(&self.path, text).await
+        let mut candidate = entries.clone();
+        candidate.insert(logical_env_id.to_owned(), binding);
+        let text = render(&candidate)?;
+        flush(&self.path, text).await?;
+        *entries = candidate;
+        Ok(())
     }
 
     /// 删除一条绑定并原子替换文件；键不存在时是 no-op。
     ///
     /// 只有 `DELETE ?deleteData=true` 使用：数据目录与绑定一起消失，下次预留重新
-    /// 分配身份。
+    /// 分配身份。与 [`Self::record`] 相同，落盘成功后才替换内存表。
     pub async fn forget(&self, logical_env_id: &str) -> Result<(), SwarmError> {
         let mut entries = self.entries.lock().await;
-        if entries.remove(logical_env_id).is_none() {
+        if !entries.contains_key(logical_env_id) {
             return Ok(());
         }
-        let text = render(&entries)?;
-        flush(&self.path, text).await
+        let mut candidate = entries.clone();
+        candidate.remove(logical_env_id);
+        let text = render(&candidate)?;
+        flush(&self.path, text).await?;
+        *entries = candidate;
+        Ok(())
     }
 }
 

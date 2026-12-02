@@ -5,7 +5,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 
 use super::*;
-use crate::bindings::BindingsStore;
+use crate::bindings::{derive_sandbox_id, workspace_path, BindingsStore};
 use crate::lifecycle::worker::LaunchFailureCode;
 use crate::test_support::{FakeLauncher, StartBehaviour, StopBehaviour};
 
@@ -484,4 +484,89 @@ async fn a_tampered_binding_workspace_is_rejected_before_creating_directories() 
         "a tampered binding must not create directories"
     );
     assert_eq!(launcher.starts(), 0);
+}
+
+/// 首写失败不能留下内存预留：重试必须真正再次写盘，恢复后才成功。
+#[tokio::test]
+async fn reserve_succeeds_only_after_the_binding_is_persisted() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    // 让原子替换失败：同名目录占住 bindings.json（此时文件尚不存在，即首写）。
+    let path = fixture.root.join("bindings.json");
+    std::fs::create_dir(&path).unwrap();
+
+    let error = fixture.manager.reserve("env-a").await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::BindingsInvalid);
+    assert!(
+        fixture.manager.describe("env-a").await.is_none(),
+        "a failed reserve must not project a reservation"
+    );
+    assert!(
+        fixture.bindings.get("env-a").await.is_none(),
+        "a failed reserve must not leak into the memory table"
+    );
+
+    // 重试仍走写盘路径并失败，而不是直接返回已有预留。
+    let error = fixture.manager.reserve("env-a").await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::BindingsInvalid);
+    assert!(fixture.manager.describe("env-a").await.is_none());
+    // 失败的原子写不留下临时文件：目录仍是唯一占位者。
+    let names: Vec<String> = std::fs::read_dir(&fixture.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec![crate::bindings::BINDINGS_FILE.to_owned()]);
+
+    // 恢复后重试成功，绑定确实落盘。
+    std::fs::remove_dir(&path).unwrap();
+    let reserved = fixture.manager.reserve("env-a").await.unwrap();
+    assert_eq!(reserved.state, SandboxState::Reserved);
+    assert!(reserved.run_id.is_none());
+    assert_eq!(reserved.sandbox_id, derive_sandbox_id("env-a"));
+    assert_eq!(
+        reserved.workspace_path,
+        workspace_path(&fixture.root, &reserved.sandbox_id).unwrap()
+    );
+    assert_eq!(launcher.starts(), 0);
+    assert!(
+        !fixture.root.join(&reserved.sandbox_id).exists(),
+        "reserve must not create directories"
+    );
+    let reloaded = BindingsStore::load(&fixture.root).unwrap();
+    let stored = reloaded
+        .get("env-a")
+        .await
+        .expect("a successful reserve persists the binding");
+    assert_eq!(stored.sandbox_id, reserved.sandbox_id);
+    assert_eq!(stored.workspace_path, reserved.workspace_path);
+    assert!(stored.last_run_id.is_none());
+}
+
+/// 成功预留的身份来自 bindings.json：新进程读回同一 sandboxId/workspacePath。
+#[tokio::test]
+async fn reserved_binding_is_visible_after_a_restart() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    let reserved = fixture.manager.reserve("env-a").await.unwrap();
+
+    let bindings = Arc::new(BindingsStore::load(&fixture.root).unwrap());
+    let restarted = Manager::new_with_clock(
+        ManagerConfig {
+            root: fixture.root.clone(),
+            bindings,
+            idle_ms: 30 * 60_000,
+            launcher: launcher as Arc<dyn WorkerLauncher>,
+        },
+        Utc::now,
+    )
+    .unwrap();
+    let read_back = restarted
+        .describe("env-a")
+        .await
+        .expect("a reservation survives a restart");
+    assert_eq!(read_back.state, SandboxState::Reserved);
+    assert!(read_back.run_id.is_none());
+    assert_eq!(read_back.sandbox_id, reserved.sandbox_id);
+    assert_eq!(read_back.workspace_path, reserved.workspace_path);
+    assert_eq!(read_back.last_used_at, reserved.last_used_at);
 }

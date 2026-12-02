@@ -187,6 +187,9 @@ impl Manager {
     }
 
     /// 预留：只写绑定，不建目录、不起 worker。
+    ///
+    /// 成功返回以 `bindings.json` 持久写入成功为前提；写失败不留下内存预留，
+    /// 重试会真正再次写盘。
     pub async fn reserve(&self, logical_env_id: &str) -> Result<SandboxDescription, SwarmError> {
         self.when_close_settled(logical_env_id).await;
         let gate = self.start_gate(logical_env_id);
@@ -201,11 +204,11 @@ impl Manager {
         }
         let binding = self.inner.bindings.get(logical_env_id).await;
         let now = (self.inner.now)();
+        // 只构造候选预留，不提交到 state；落盘成功后再整体写入。
         let reservation = {
-            let mut state = lock(&self.inner.state);
-            state.blocked.remove(logical_env_id);
-            let mut reservation = match state.reservations.remove(logical_env_id) {
-                Some(reservation) => reservation,
+            let state = lock(&self.inner.state);
+            let mut reservation = match state.reservations.get(logical_env_id) {
+                Some(reservation) => reservation.clone(),
                 None => Reservation::new(logical_env_id, binding.as_ref(), &self.inner.root, now)?,
             };
             reservation.state = SandboxState::Reserved;
@@ -213,9 +216,6 @@ impl Manager {
             reservation.last_run_id = None;
             reservation.last_error = None;
             reservation.last_used_at = now;
-            state
-                .reservations
-                .insert(logical_env_id.to_owned(), reservation.clone());
             reservation
         };
         self.persist_binding(
@@ -226,6 +226,13 @@ impl Manager {
             now,
         )
         .await?;
+        {
+            let mut state = lock(&self.inner.state);
+            state.blocked.remove(logical_env_id);
+            state
+                .reservations
+                .insert(logical_env_id.to_owned(), reservation.clone());
+        }
         Ok(reservation.description(logical_env_id))
     }
 

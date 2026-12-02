@@ -128,6 +128,58 @@ async fn record_replaces_atomically_without_leaving_temp_files() {
     assert_eq!(names, vec![BINDINGS_FILE.to_owned()]);
 }
 
+/// 写盘失败时内存映射必须保持调用前状态：成功返回以持久写入为前提。
+#[tokio::test]
+async fn failed_flush_keeps_the_previous_memory_table() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = BindingsStore::load(directory.path()).unwrap();
+    let sandbox_a = derive_sandbox_id("env-a");
+    store
+        .record("env-a", binding(directory.path(), &sandbox_a))
+        .await
+        .unwrap();
+
+    // 让原子替换失败：先删文件，再用同名目录占住 bindings.json。
+    let path = store.path().to_path_buf();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    let sandbox_b = derive_sandbox_id("env-b");
+    let error = store
+        .record("env-b", binding(directory.path(), &sandbox_b))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::BindingsInvalid);
+    assert!(
+        store.get("env-b").await.is_none(),
+        "a failed record must not leak into memory"
+    );
+    assert!(
+        store.get("env-a").await.is_some(),
+        "a failed record must keep the previous entries"
+    );
+
+    let error = store.forget("env-a").await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::BindingsInvalid);
+    assert!(
+        store.get("env-a").await.is_some(),
+        "a failed forget must keep the entry"
+    );
+
+    // 恢复后重试成功：盘上是旧表加新条目，内存也一并提交。
+    std::fs::remove_dir(&path).unwrap();
+    store
+        .record("env-b", binding(directory.path(), &sandbox_b))
+        .await
+        .unwrap();
+    let reloaded = BindingsStore::load(directory.path()).unwrap();
+    assert!(reloaded.get("env-a").await.is_some());
+    assert_eq!(
+        reloaded.get("env-b").await,
+        Some(binding(directory.path(), &sandbox_b))
+    );
+}
+
 #[test]
 fn invalid_json_is_bindings_invalid() {
     let directory = tempfile::tempdir().unwrap();

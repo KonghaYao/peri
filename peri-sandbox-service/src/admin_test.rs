@@ -195,6 +195,52 @@ async fn repeated_reserve_keeps_identity_and_last_used_at() {
 }
 
 #[tokio::test]
+async fn concurrent_lazy_reserve_returns_one_identity() {
+    let harness = Harness::start(None);
+    let body = r#"{"logicalEnvId":"env-a","lazy":true}"#;
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let app = harness.app.clone();
+        tasks.push(tokio::spawn(async move {
+            let response = app
+                .oneshot(request(Method::POST, "/v1/sandboxes", Some(body)))
+                .await
+                .unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            (status, headers, String::from_utf8(body.to_vec()).unwrap())
+        }));
+    }
+    let mut bodies = std::collections::HashSet::new();
+    for task in tasks {
+        let (status, headers, body) = task.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_json_headers(&headers);
+        bodies.insert(body);
+    }
+    assert_eq!(bodies.len(), 1, "all callers must see the same projection");
+    let value: Value = serde_json::from_str(bodies.iter().next().unwrap()).unwrap();
+    let sandbox_id = "sbx_98ee61ee1f5ab036cbad06a6d94928f1";
+    assert_eq!(value["sandbox"]["state"], "reserved");
+    assert_eq!(value["sandbox"]["sandboxId"], sandbox_id);
+    assert_eq!(value["sandbox"]["lastUsedAt"], "2026-12-02T00:00:00.000Z");
+    assert_eq!(
+        value["sandbox"]["workspacePath"],
+        harness
+            .root
+            .join(sandbox_id)
+            .join("workspace")
+            .to_str()
+            .unwrap()
+    );
+    // 预留不建目录、不起 worker，时间戳只采样一次。
+    assert!(!harness.root.join(sandbox_id).exists());
+    assert_eq!(harness.launcher.starts(), 0);
+    assert_eq!(harness.tick.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn stopped_binding_is_rereserved_with_its_original_identity() {
     let harness = Harness::start(None);
     let sandbox_id = "sbx_98ee61ee1f5ab036cbad06a6d94928f1";

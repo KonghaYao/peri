@@ -1264,7 +1264,8 @@ Bun：
   的 `lazy:true` 预留与 `GET /v1/sandboxes/{id}`；S2 补齐非 lazy `POST` 的
   `ensure`、`DELETE ?deleteData`、`Allow: GET, DELETE`、idle 回收与
   `reserve→ensure→ready→close→stopped` 生命周期。预留只写 `bindings.json` v1，
-  不建目录；`ensure` 用同一二进制的隐藏 `mcp-start` 启动 Workspace MCP（stdio），
+  不建目录；成功返回以持久写入成功为前提，写失败不留下内存预留；`ensure` 用
+  同一二进制的隐藏 `mcp-start` 启动 Workspace MCP（stdio），
   完成 `initialize`/`tools/list` 后才标记 `ready`；Vault 环境 id 在 TCP 面 403。
 - S3 注册 `POST|GET|DELETE /sandboxes/{id}/mcp`：未知 id 404，方法不允许 405
   `Allow: POST, GET, DELETE`，冷态非 POST 405 `sandbox_cold` + `Allow: POST`，
