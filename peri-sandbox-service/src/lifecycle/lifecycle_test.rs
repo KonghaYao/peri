@@ -263,6 +263,86 @@ async fn restart_keeps_stopped_until_reserved_again() {
 }
 
 #[tokio::test]
+async fn a_cancelled_ensure_commits_the_binding_it_announced() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    fixture.manager.reserve("env-a").await.unwrap();
+
+    // 精确停在「提交进行中」，再取消外层请求；不靠延时撞窗口。
+    let gate = fixture.bindings.commit_gate();
+    gate.arm();
+    let manager = fixture.manager.clone();
+    let starting = tokio::spawn(async move { manager.ensure("env-a").await });
+    gate.entered().await;
+    starting.abort();
+    assert!(starting.await.unwrap_err().is_cancelled());
+    gate.release();
+
+    // 取消不打断提交：内存里已宣布的 Ready 状态必须同时落到磁盘。
+    let ready = fixture
+        .manager
+        .describe("env-a")
+        .await
+        .expect("the started instance stays described");
+    assert_eq!(ready.state, SandboxState::Ready);
+    let run_id = ready.run_id.clone().expect("ready has a run id");
+    let binding = fixture
+        .bindings
+        .get("env-a")
+        .await
+        .expect("the cancelled ensure still commits its binding");
+    assert_eq!(
+        binding.last_run_id,
+        Some(run_id.clone()),
+        "the announced Ready state must be persisted, not only kept in memory"
+    );
+    assert_eq!(binding.sandbox_id, derive_sandbox_id("env-a"));
+    let disk = BindingsStore::load(&fixture.root).unwrap();
+    assert_eq!(disk.get("env-a").await.as_ref(), Some(&binding));
+
+    // 下一次普通请求不再依赖任何未提交的内存状态。
+    let reserved = fixture.manager.reserve("env-a").await.unwrap();
+    assert_eq!(reserved.state, SandboxState::Ready);
+    assert_eq!(reserved.run_id, Some(run_id));
+
+    // 同一 root 上重启后从磁盘读回同一身份。
+    let bindings = Arc::new(BindingsStore::load(&fixture.root).unwrap());
+    let restarted = Manager::new(ManagerConfig {
+        root: fixture.root.clone(),
+        bindings,
+        idle_ms: 30 * 60_000,
+        launcher: Arc::clone(&launcher) as Arc<dyn WorkerLauncher>,
+    })
+    .unwrap();
+    let described = restarted.describe("env-a").await.unwrap();
+    assert_eq!(described.sandbox_id, reserved.sandbox_id);
+    assert_eq!(described.workspace_path, reserved.workspace_path);
+    assert_eq!(described.run_id, reserved.run_id);
+}
+
+#[tokio::test]
+async fn reserve_repairs_a_live_identity_missing_its_binding() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    let ready = ready_env(&fixture, "env-a").await;
+    // 制造「内存 Ready、磁盘无绑定」：提交任务未能完成时的残留状态。
+    fixture.bindings.forget("env-a").await.unwrap();
+    let disk = BindingsStore::load(&fixture.root).unwrap();
+    assert!(disk.get("env-a").await.is_none());
+
+    let repaired = fixture.manager.reserve("env-a").await.unwrap();
+    assert_eq!(repaired.state, SandboxState::Ready);
+    let disk = BindingsStore::load(&fixture.root).unwrap();
+    let persisted = disk
+        .get("env-a")
+        .await
+        .expect("reserve confirms the announced identity is persisted");
+    assert_eq!(persisted.sandbox_id, ready.sandbox_id);
+    assert_eq!(persisted.workspace_path, ready.workspace_path);
+    assert_eq!(persisted.last_run_id, ready.run_id);
+}
+
+#[tokio::test]
 async fn delete_data_controls_directory_and_binding_removal() {
     let launcher = Arc::new(FakeLauncher::new());
     let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);

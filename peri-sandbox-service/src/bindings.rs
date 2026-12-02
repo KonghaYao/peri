@@ -89,13 +89,53 @@ pub fn workspace_path(root: &Path, sandbox_id: &str) -> Result<String, SwarmErro
     })
 }
 
+/// 提交闸门（测试专用）：把一次提交精确停在「写盘前」，让测试能取消外层请求
+/// 而不依赖延时撞窗口。
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct CommitGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl CommitGate {
+    /// 武装闸门：下一次提交停在写盘前。
+    pub(crate) fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    /// 等到一次提交进入闸门。
+    pub(crate) async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
+    /// 放行被停住的提交。
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
+
+    async fn pass(&self) {
+        if !self.armed.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
+}
+
 /// `bindings.json` 的读写入口。
 ///
-/// `load` 是启动期同步路径（只读一次）；`record` 串行化写入，供 HTTP 处理使用。
+/// `load` 是启动期同步路径（只读一次）；`record`/`forget` 串行化写入，供 HTTP
+/// 处理使用。提交（写盘 + 内存表替换）在独立的 owned 任务里完成：调用方 future
+/// 被丢弃时提交仍会跑完，不会出现「磁盘已写、内存未替换」或半途而废的状态。
 #[derive(Debug)]
 pub struct BindingsStore {
     path: PathBuf,
-    entries: tokio::sync::Mutex<BTreeMap<String, Binding>>,
+    entries: std::sync::Arc<tokio::sync::Mutex<BTreeMap<String, Binding>>>,
+    #[cfg(test)]
+    commit_gate: std::sync::Mutex<Option<std::sync::Arc<CommitGate>>>,
 }
 
 impl BindingsStore {
@@ -105,8 +145,30 @@ impl BindingsStore {
         let entries = load_bindings(&path)?;
         Ok(Self {
             path,
-            entries: tokio::sync::Mutex::new(entries),
+            entries: std::sync::Arc::new(tokio::sync::Mutex::new(entries)),
+            #[cfg(test)]
+            commit_gate: std::sync::Mutex::new(None),
         })
+    }
+
+    /// 测试钩子：安装并返回提交闸门。
+    #[cfg(test)]
+    pub(crate) fn commit_gate(&self) -> std::sync::Arc<CommitGate> {
+        let gate = std::sync::Arc::new(CommitGate::default());
+        *self
+            .commit_gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(std::sync::Arc::clone(&gate));
+        gate
+    }
+
+    /// 测试钩子：取当前闸门（提交任务在写盘前经过它）。
+    #[cfg(test)]
+    fn gate(&self) -> Option<std::sync::Arc<CommitGate>> {
+        self.commit_gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 
     /// 绑定文件路径。
@@ -122,34 +184,65 @@ impl BindingsStore {
 
     /// 写入一条绑定并原子替换文件；成功返回以持久写入成功为前提。
     ///
-    /// 先在候选表上渲染并 flush，落盘成功后才整体替换内存表；任何一步失败时
-    /// 内存表保持调用前状态，重试会再次写盘。
+    /// 候选表先渲染并 flush，落盘成功后才整体替换内存表；任何一步失败时内存表
+    /// 保持调用前状态，重试会再次写盘。写盘与内存表替换在 owned 任务里完成，
+    /// 调用方被取消（future 丢弃）不会中断提交。
     pub async fn record(&self, logical_env_id: &str, binding: Binding) -> Result<(), SwarmError> {
-        let mut entries = self.entries.lock().await;
-        let mut candidate = entries.clone();
-        candidate.insert(logical_env_id.to_owned(), binding);
-        let text = render(&candidate)?;
-        flush(&self.path, text).await?;
-        *entries = candidate;
-        Ok(())
+        self.commit(logical_env_id, Change::Record(binding)).await
     }
 
-    /// 删除一条绑定并原子替换文件；键不存在时是 no-op。
+    /// 删除一条绑定并按候选表重写文件。
     ///
     /// 只有 `DELETE ?deleteData=true` 使用：数据目录与绑定一起消失，下次预留重新
-    /// 分配身份。与 [`Self::record`] 相同，落盘成功后才替换内存表。
+    /// 分配身份。成功返回即代表磁盘上已没有该绑定；内存表缺键时同样重写文件，
+    /// 不把「内存不知道」当成 no-op。
     pub async fn forget(&self, logical_env_id: &str) -> Result<(), SwarmError> {
-        let mut entries = self.entries.lock().await;
-        if !entries.contains_key(logical_env_id) {
-            return Ok(());
-        }
-        let mut candidate = entries.clone();
-        candidate.remove(logical_env_id);
-        let text = render(&candidate)?;
-        flush(&self.path, text).await?;
-        *entries = candidate;
-        Ok(())
+        self.commit(logical_env_id, Change::Forget).await
     }
+
+    /// 串行提交：owned 任务持有表锁完成「候选表 + 写盘 + 内存表替换」。
+    ///
+    /// 任务与调用方 future 无关：请求取消只会丢掉等待结果，提交仍会完成或按
+    /// 落盘失败保持原表。
+    async fn commit(&self, logical_env_id: &str, change: Change) -> Result<(), SwarmError> {
+        let entries = std::sync::Arc::clone(&self.entries);
+        let path = self.path.clone();
+        let key = logical_env_id.to_owned();
+        #[cfg(test)]
+        let gate = self.gate();
+        let task = tokio::spawn(async move {
+            let mut entries = entries.lock_owned().await;
+            let mut candidate = entries.clone();
+            match change {
+                Change::Record(binding) => {
+                    candidate.insert(key, binding);
+                }
+                Change::Forget => {
+                    candidate.remove(&key);
+                }
+            }
+            let text = render(&candidate)?;
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.pass().await;
+            }
+            flush(&path, text).await?;
+            *entries = candidate;
+            Ok(())
+        });
+        task.await.map_err(|error| {
+            SwarmError::new(
+                ErrorCode::BindingsInvalid,
+                format!("bindings commit task failed: {error}"),
+            )
+        })?
+    }
+}
+
+/// 一次提交对内存表的改动；候选表始终从最新已提交状态出发。
+enum Change {
+    Record(Binding),
+    Forget,
 }
 
 /// 把已渲染的 JSON 原子写回 `<root>/bindings.json`。

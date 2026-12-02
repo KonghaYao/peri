@@ -180,6 +180,40 @@ async fn failed_flush_keeps_the_previous_memory_table() {
     );
 }
 
+/// `deleteData` 成功返回后磁盘不得再留有该绑定：即使内存表没有这个键，也必须
+/// 按候选表重写文件，而不是当成 no-op。
+#[tokio::test]
+async fn forget_clears_a_binding_that_only_exists_on_disk() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let sandbox_id = derive_sandbox_id("env-a");
+    // 内存表来自「文件还不存在」的时刻，随后磁盘上出现了绑定。
+    let store = BindingsStore::load(root).unwrap();
+    let text = serde_json::json!({
+        "version": 1,
+        "bindings": {
+            "env-a": {
+                "sandboxId": &sandbox_id,
+                "workspacePath": workspace_path(root, &sandbox_id).unwrap(),
+                "lastRunId": null,
+                "lastUsedAt": "2026-12-02T00:00:00.000Z",
+            }
+        }
+    })
+    .to_string();
+    write(&root.join(BINDINGS_FILE), &text);
+    let disk = BindingsStore::load(root).unwrap();
+    assert!(disk.get("env-a").await.is_some());
+
+    store.forget("env-a").await.unwrap();
+
+    let reloaded = BindingsStore::load(root).unwrap();
+    assert!(
+        reloaded.get("env-a").await.is_none(),
+        "a successful deleteData must leave no binding on disk"
+    );
+}
+
 #[test]
 fn invalid_json_is_bindings_invalid() {
     let directory = tempfile::tempdir().unwrap();

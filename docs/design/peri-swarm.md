@@ -1264,7 +1264,8 @@ Bun：
   的 `lazy:true` 预留与 `GET /v1/sandboxes/{id}`；S2 补齐非 lazy `POST` 的
   `ensure`、`DELETE ?deleteData`、`Allow: GET, DELETE`、idle 回收与
   `reserve→ensure→ready→close→stopped` 生命周期。预留只写 `bindings.json` v1，
-  不建目录；成功返回以持久写入成功为前提，写失败不留下内存预留；`ensure` 用
+  不建目录；成功返回以持久写入成功为前提，写失败不留下内存预留；启动提交与删除
+  同样由不随请求取消中止的 owned 任务完成（见下文“提交取消所有权”）；`ensure` 用
   同一二进制的隐藏 `mcp-start` 启动 Workspace MCP（stdio），
   完成 `initialize`/`tools/list` 后才标记 `ready`；Vault 环境 id 在 TCP 面 403。
 - S3 注册 `POST|GET|DELETE /sandboxes/{id}/mcp`：未知 id 404，方法不允许 405
@@ -1331,6 +1332,13 @@ Bun：
   持有它们直到原子写返回。HTTP future 被 RST/abort 取消只 detach JoinHandle，
   `writes_settled` 仍等待，close(delete) 不会在目录删除后被重建，准入槽也不会
   提前释放。
+- 提交取消所有权（B-4）：`BindingsStore::record`/`forget` 把「候选表 → 写盘 →
+  内存表替换」放进 owned 任务，HTTP future 取消只 detach 等待；提交仍由同一把
+  表锁串行（锁随任务移动），写失败保持原表。`ensure` 的「登记 Ready + 持久化 +
+  失败回滚停 worker」同样在一个 owned 任务里，取消一次启动不会留下内存 Ready 而
+  磁盘无绑定；`reserve` 在提前确认 `reserved/starting/ready` 前发现绑定缺失会按
+  描述补写，成功回执始终对应已确认的持久身份。`DELETE ?deleteData=true` 成功返回
+  即代表磁盘已无该绑定（内存缺键也按候选表重写文件），重启不复活旧身份。
 - 路径迁移（B-3）：Bun 不 `realpath` 存储根，macOS `/tmp` 绑定与原生服务的
   `/private/tmp` 根指向同一位置。文件桥在鉴权比较前对两侧做“存在前缀
   canonicalize”（`paths::same_resolved_path`）；读路径（`describe`/list/write）

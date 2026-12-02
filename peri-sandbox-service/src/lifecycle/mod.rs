@@ -28,6 +28,7 @@ mod description;
 mod fs_guard;
 pub mod launch;
 pub mod provider;
+mod start_commit;
 pub mod worker;
 
 use description::{binding_description, format_timestamp, Reservation};
@@ -199,6 +200,20 @@ impl Manager {
                 description.state,
                 SandboxState::Reserved | SandboxState::Starting | SandboxState::Ready
             ) {
+                // 成功回执必须对应已确认的持久身份：内存里的 reserved/starting/ready
+                // 可能是此前提交未完成的残留（例如进程在提交任务完成前退出），
+                // 缺失时按描述补写，不新增状态机。
+                if self.inner.bindings.get(logical_env_id).await.is_none() {
+                    let now = (self.inner.now)();
+                    self.persist_binding(
+                        logical_env_id,
+                        &description.sandbox_id,
+                        &description.workspace_path,
+                        description.run_id.as_deref(),
+                        now,
+                    )
+                    .await?;
+                }
                 return Ok(description);
             }
         }
@@ -302,50 +317,17 @@ impl Manager {
             }
         };
         let started_at = (self.inner.now)();
-        let running = Running {
-            worker: Arc::clone(&worker),
-            run_id: run_id.clone(),
-            sandbox_id: reservation.sandbox_id.clone(),
-            workspace_path: reservation.workspace_path.clone(),
-            last_used_at: started_at,
-            tasks_busy: Arc::new(AtomicBool::new(false)),
-        };
-        lock(&self.inner.state)
-            .running
-            .insert(logical_env_id.to_owned(), running);
-        match self
-            .persist_binding(
-                logical_env_id,
-                &reservation.sandbox_id,
-                &reservation.workspace_path,
-                Some(&run_id),
-                started_at,
-            )
-            .await
-        {
-            Ok(()) => {
-                lock(&self.inner.state).reservations.remove(logical_env_id);
-                self.describe(logical_env_id).await.ok_or_else(|| {
-                    SwarmError::new(
-                        ErrorCode::InternalError,
-                        "started sandbox lost its description.",
-                    )
-                })
-            }
-            Err(error) => {
-                lock(&self.inner.state).running.remove(logical_env_id);
-                // 绑定落盘失败：instance 必须清理，失败留在 failed 预留。
-                let _ = worker.stop().await;
-                self.mark_failed(
-                    logical_env_id,
-                    &reservation,
-                    ErrorCode::BindingsInvalid,
-                    error.to_string(),
-                    started_at,
-                );
-                Err(error)
-            }
-        }
+        // 登记 Ready、持久化绑定与失败回滚放在同一个 owned 任务里：调用方在
+        // `await` 处被取消时任务仍会完成或回滚。
+        start_commit::commit_start(
+            self,
+            logical_env_id,
+            &reservation,
+            &run_id,
+            worker,
+            started_at,
+        )
+        .await
     }
 
     /// 只有「预留中」或「绑定 `lastRunId=null`」才能自动启动；stopped 不复活。
