@@ -1,6 +1,6 @@
 # P2：peri-sandbox 原生化（普通 TCP 服务先行）
 
-**状态**：任务契约；S1 已实现（PR [#660](https://github.com/KonghaYao/peri/pull/660)，draft），S2–S6 未开始。
+**状态**：任务契约；S1、S2 已实现（PR [#660](https://github.com/KonghaYao/peri/pull/660)，draft），S3–S6 未开始。
 **创建日期**：2026-12-02。**优先级**：P2。**类型**：能力迁移（Bun 服务 → 同仓 Rust 二进制）。
 **来源**：TiboDots 交接计划（`/tmp/peri-sandbox-plan.md`，基线 `b6e844f3`）与
 Rust 设计 `.peri/plans/peri-sandbox-native-service.md`（工作笔记，不入库）。
@@ -54,8 +54,8 @@ worker 由同一二进制的隐藏 `mcp-start` 子命令启动，SRT 隔离交�
 | 身份 | `sbx_` + `sha256("peri-sandbox-session:"+id)[0..32]`；`<root>/<sandboxId>/workspace` |
 | `state=stopped` | `mcpUrl:null`，`runId` 为上次运行 |
 
-S1 明确未落地的契约（后续切片补齐，不得被当作已完成）：非 lazy `POST`（S2）、
-`DELETE /v1/sandboxes/{id}`（S2）、`/v1/sandboxes/{id}/files`（S4/S5）、`/sandboxes/{id}/mcp`（S3）。
+S1/S2 明确未落地的契约（后续切片补齐，不得被当作已完成）：
+`/v1/sandboxes/{id}/files`（S4/S5）、`/sandboxes/{id}/mcp`（S3）。
 
 ## 切片
 
@@ -83,14 +83,46 @@ S1/S6 另跑 `… build --locked -p peri-sandbox`。
 - `bindings.json` v1 原子替换、0600、普通文件校验；损坏/越权文件启动即失败。
 - 测试不依赖网络或真实端口（临时目录 + `oneshot`）。
 
+### S2 验收
+
+- 隐藏 `mcp-start` 在 Tokio 初始化前分派，argv 固定
+  `peri --capability workspace --stdio --confine-to-workspace --workspace <path>`，
+  复用 `peri_middlewares::mcp::standalone::run`；`--srt-apply-seccomp` 仍是明确
+  未实现。
+- 生命周期：`reserved|starting|failed` 预留、`ready` 运行、有 runId 的 `stopped`；
+  `stopping` 不对外；并发 `ensure` 只启动一次；启动失败清理实例后 502
+  `start_failed`/`backend_exited`。
+- idle：默认 30 分钟、`0` 关闭；周期 `clamp(idle/4,250ms,30s)`；只回收 `ready`、
+  无在途请求、无 provider 任务的环境；回收后数据/绑定保留、`describe` 为
+  `stopped`，重新 `POST lazy` 变 `reserved/lastRunId=null` 后才可唤醒。
+- 重启后 stopped 绑定 `canStart=false`；无预留的 stopped 在 MCP 路由返回 404
+  （`ensure_for_request` 返回 `None`，S3 接线）。
+- `DELETE /v1/sandboxes/{id}?deleteData` 按 Bun 语义返回
+  `{logicalEnvId,closed,deletedData}`；未知 404；取值非 `true`/`false` 400；
+  `Allow` 为 `GET, DELETE`；非 lazy `POST` 走 `ensure`。
+- 停止 SIGTERM→超时→`ProcessTree` 整组终止；无法证实退出返回 `stop_incomplete`
+  并阻止自动重启，直到重新预留。
+- close 在停实例、删目录/绑定前等待 `writesSettled`/workspace write lease 结算。
+- 日志事件 `swarm_server_listening`/`swarm_idle_sweep`/`swarm_sandbox_reclaimed`/
+  `swarm_server_stopping`；idle 与生命周期测试全部使用临时目录，不依赖网络端口、
+  DB 或 SRT。
+- 依赖边界：`cargo tree -p peri-sandbox -e normal | grep -E 'rivetkit|opentelemetry'`
+  为空；`sqlx` 允许且来源固定为 `peri-middlewares → peri-agent → peri-resources`。
+
 ## 待确认项
 
 1. `auto` 在 Linux 仍映射 `systemd`，而镜像默认 `process-group`；doctor 报错的判定标准待确认。
 2. 内层 MCP 是否必须真监听（影响 S3 的 `mcpUrl` 与实例端口）；S1 只输出 Bun 形状的 URL。
 3. 冷快照来源（运行期短命 `mcp-start` vs 构建期 JSON）待维护者选择（S3）。
 4. worker 模式、SRT CLI 路径、inner-listener 等新变量命名无权威来源；登记后再改
-   `docs/standards/environment-variables.md`，S1 不新增变量。
-5. `mcp-start` 与 `--srt-apply-seccomp` 的 argv 契约随 SRT PR 定稿；S1 只保留分派位。
+   `docs/standards/environment-variables.md`，S1/S2 不新增变量。
+5. `mcp-start` 的 argv 形状已按现网 provider 落地；`--srt-apply-seccomp` 仍随 SRT
+   PR 定稿（当前是明确未实现）。
+6. S2 只有 `direct` launcher 真正拉起 worker；`auto/systemd/process-group/macos`
+   仍按 Bun 规则选择并由 `doctor` 打印，但真实隔离在 S6 接入前 worker 以 direct
+   启动（启动日志 `swarm_provider_unavailable`）。这是切片内的临时状态。
+7. idle 回收后本实现投影 `stopped`（Bun 在内存里保留 `reserved` 预留）；必须重新
+   `POST lazy` 才能唤醒，与 S2 验收一致，但与 Bun 的 canStart 行为不同。
 
 ## 来源
 

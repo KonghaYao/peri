@@ -1251,15 +1251,30 @@ Bun：
   （macOS `sandbox-exec` 需要父目录 search 权限）；公共 `peri-sandbox` policy
   默认不放行该目录。
 
-原生普通服务（S1，实施中）：
+原生普通服务（S1/S2 已落地）：
 
 - `peri-sandbox-service/`（package/bin `peri-sandbox`）是同一 TCP 面的 Rust 实现，
-  沿用上述变量面且不新增变量名。S1 只对齐 `GET /healthz`、`POST /v1/sandboxes`
-  的 `lazy:true` 预留与 `GET /v1/sandboxes/{id}`：预留只写 `bindings.json` v1、
-  返回固定 `sandboxId`/`workspacePath`/`mcpUrl`，不建目录、不启动 worker；Vault
-  环境 id 在 TCP 面 403。生命周期、MCP 转发与文件桥分别在 S2–S5 接管，镜像默认
-  入口仍是 Bun 服务。入口、契约与验证命令见
-  [peri-sandbox 代码索引](../code-index/peri-sandbox.md)。
+  沿用上述变量面且不新增变量名。S1 对齐 `GET /healthz`、`POST /v1/sandboxes`
+  的 `lazy:true` 预留与 `GET /v1/sandboxes/{id}`；S2 补齐非 lazy `POST` 的
+  `ensure`、`DELETE ?deleteData`、`Allow: GET, DELETE`、idle 回收与
+  `reserve→ensure→ready→close→stopped` 生命周期。预留只写 `bindings.json` v1，
+  不建目录；`ensure` 用同一二进制的隐藏 `mcp-start` 启动 Workspace MCP（stdio），
+  完成 `initialize`/`tools/list` 后才标记 `ready`；Vault 环境 id 在 TCP 面 403。
+- worker 与 service 是同一二进制，因此 Workspace MCP 复用
+  `peri_middlewares::mcp::standalone::run`，普通依赖树经 `peri-agent →
+  peri-resources` 传递引入 `sqlx`（编译期；运行时不初始化 PG/DB，
+  `rivetkit`/`opentelemetry` 仍禁止）。
+- S2 只有 `direct` launcher 真正拉起 worker；`PERI_SANDBOX_PROVIDER` 的
+  `auto/systemd/process-group/macos` 仍按 Bun 规则选择并由 `doctor` 打印，但真实
+  systemd/process-group/macOS 隔离在 S6 接入，接入前启动会打一条
+  `swarm_provider_unavailable` 日志并以 direct 运行。
+- idle 回收后本实现投影 `stopped` 并保留 `lastRunId`（Bun 在内存中保留
+  `reserved` 预留）；必须重新 `POST lazy` 才能唤醒，与 S2 验收一致。
+- 停止顺序为关闭 stdin → SIGTERM（整组）→ 超时 SIGKILL → 退出确认；无法证实
+  退出返回 `stop_incomplete` 并阻止自动重启。close 在删目录/绑定前等待文件桥的
+  workspace write lease 结算（S4/S5 接入点）。
+- MCP 转发与文件桥分别在 S3–S5 接管，镜像默认入口仍是 Bun 服务。入口、契约与
+  验证命令见 [peri-sandbox 代码索引](../code-index/peri-sandbox.md)。
 
 模型：
 
