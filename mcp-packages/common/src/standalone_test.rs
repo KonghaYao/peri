@@ -1,9 +1,9 @@
 //! standalone transport 的 SSE 续读回归（Issue #610）。
 //!
 //! 两条时序都走真实 HTTP + SSE 握手：晚到的 `Last-Event-ID` 续读必须命中 rmcp 的
-//! completed cache，断线重连也不得重复执行工具。移除
-//! `patches/rmcp-3.9.0-task-subscriptions.patch` 的 replay 改动后，“晚到恢复”
-//! 用例因 resume 命中 `ChannelClosed`、得到 200 空流而失败。
+//! completed cache，断线重连也不得重复执行工具。completed cache 由 rmcp 3.12.0
+//! 上游在 `session/local.rs` 实现（仓库补丁不再包含该段改动）；本用例继续锁定
+//! 升级后的跨版本行为，回归时 resume 命中 `ChannelClosed`、得到 200 空流即失败。
 
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};

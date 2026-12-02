@@ -45,7 +45,7 @@ class CargoPatchTests(unittest.TestCase):
                     self.assertEqual(len(matches), 1, "rmcp")
                     package = matches[0]
                     self.assertIn(package["id"], resolved_ids, "rmcp")
-                    self.assertEqual(package["version"], "3.9.0", "rmcp")
+                    self.assertEqual(package["version"], "3.12.0", "rmcp")
                     self.assertIsNone(package["source"], "rmcp")
                     expected = REPO_ROOT / "target" / "peri-rmcp-patches"
                     self.assertTrue(

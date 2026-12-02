@@ -1,8 +1,8 @@
 diff --git a/src/handler/server.rs b/src/handler/server.rs
-index 94257ee..b145f9f 100644
+index 46f87b1..90255ba 100644
 --- a/src/handler/server.rs
 +++ b/src/handler/server.rs
-@@ -178,6 +178,15 @@ impl<H: ServerHandler> Service<RoleServer> for H {
+@@ -180,6 +180,15 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                      Err(McpError::method_not_found::<SubscriptionsListenRequestMethod>())
                  } else {
                      let requested = request.params.notifications;
@@ -18,7 +18,7 @@ index 94257ee..b145f9f 100644
                      let Some(candidate) = self.accepted_subscription_filter(&requested) else {
                          return Err(
                              McpError::method_not_found::<SubscriptionsListenRequestMethod>(),
-@@ -187,6 +196,14 @@ impl<H: ServerHandler> Service<RoleServer> for H {
+@@ -189,6 +198,14 @@ impl<H: ServerHandler> Service<RoleServer> for H {
                      let advertised = requested.supported_by(&server_info.capabilities);
                      let handler_accepted = requested.intersection(&candidate);
                      let accepted = handler_accepted.intersection(&advertised);
@@ -34,10 +34,10 @@ index 94257ee..b145f9f 100644
                          tracing::debug!(
                              requested_resource_count = requested
 diff --git a/src/model.rs b/src/model.rs
-index 5a493d4..239a838 100644
+index 915c542..2a6e7eb 100644
 --- a/src/model.rs
 +++ b/src/model.rs
-@@ -2254,6 +2254,10 @@ pub struct SubscriptionFilter {
+@@ -2298,6 +2298,10 @@ pub struct SubscriptionFilter {
      #[serde(default, skip_serializing_if = "Option::is_none")]
      #[cfg_attr(feature = "schemars", schemars(with = "Vec<String>"))]
      pub resource_subscriptions: Option<Vec<String>>,
@@ -48,7 +48,7 @@ index 5a493d4..239a838 100644
  }
  
  impl SubscriptionFilter {
-@@ -2282,6 +2286,19 @@ impl SubscriptionFilter {
+@@ -2326,6 +2330,19 @@ impl SubscriptionFilter {
                  })
              })
              .filter(|uris: &Vec<String>| !uris.is_empty());
@@ -68,7 +68,7 @@ index 5a493d4..239a838 100644
          Self {
              tools_list_changed: (self.tools_list_changed == Some(true)
                  && other.tools_list_changed == Some(true))
-@@ -2293,6 +2310,7 @@ impl SubscriptionFilter {
+@@ -2337,6 +2354,7 @@ impl SubscriptionFilter {
                  && other.resources_list_changed == Some(true))
              .then_some(true),
              resource_subscriptions,
@@ -76,7 +76,7 @@ index 5a493d4..239a838 100644
          }
      }
  
-@@ -2313,7 +2331,15 @@ impl SubscriptionFilter {
+@@ -2357,7 +2375,15 @@ impl SubscriptionFilter {
                      .is_some_and(|requested| requested.contains(uri))
              })
          });
@@ -93,7 +93,7 @@ index 5a493d4..239a838 100644
      }
  
      /// Return the requested notification types advertised by server capabilities.
-@@ -2343,6 +2369,10 @@ impl SubscriptionFilter {
+@@ -2387,6 +2413,10 @@ impl SubscriptionFilter {
                  .is_some_and(|resources| resources.subscribe == Some(true))
                  .then(|| self.resource_subscriptions.clone())
                  .flatten(),
@@ -104,7 +104,7 @@ index 5a493d4..239a838 100644
          }
      }
  }
-@@ -2391,6 +2421,18 @@ impl SubscriptionFilterBuilder {
+@@ -2435,6 +2465,18 @@ impl SubscriptionFilterBuilder {
          self
      }
  
@@ -124,10 +124,10 @@ index 5a493d4..239a838 100644
      pub fn build(self) -> SubscriptionFilter {
          self.filter
 diff --git a/src/service.rs b/src/service.rs
-index b24236c..daca895 100644
+index 81e07eb..e10fae0 100644
 --- a/src/service.rs
 +++ b/src/service.rs
-@@ -1465,7 +1465,18 @@ where
+@@ -1528,7 +1528,18 @@ where
                  }
              };
  
@@ -147,7 +147,7 @@ index b24236c..daca895 100644
              match evt {
                  Event::SendTaskResult(SendTaskResult::Request { id, result }) => {
                      if let Err(e) = result
-@@ -1618,7 +1629,7 @@ where
+@@ -1681,7 +1692,7 @@ where
                                  .await;
                              let response = match result {
                                  Ok(result) => {
@@ -157,10 +157,10 @@ index b24236c..daca895 100644
                                  }
                                  Err(error) => {
 diff --git a/src/service/client.rs b/src/service/client.rs
-index 21d68be..b40e43a 100644
+index 641e841..a673081 100644
 --- a/src/service/client.rs
 +++ b/src/service/client.rs
-@@ -636,11 +636,15 @@ impl Subscription {
+@@ -678,11 +678,15 @@ impl Subscription {
                  .resource_subscriptions
                  .as_ref()
                  .is_some_and(|uris| uris.contains(&update.params.uri)),
@@ -236,10 +236,10 @@ index 4e62de6..71380c8 100644
  
  /// Context for one established server-side notification subscription.
 diff --git a/tests/test_message_schema/client_json_rpc_message_schema.json b/tests/test_message_schema/client_json_rpc_message_schema.json
-index 5772b09..75489fe 100644
+index ac7be7b..280f71a 100644
 --- a/tests/test_message_schema/client_json_rpc_message_schema.json
 +++ b/tests/test_message_schema/client_json_rpc_message_schema.json
-@@ -2347,6 +2347,13 @@
+@@ -2348,6 +2348,13 @@
          "resourcesListChanged": {
            "type": "boolean"
          },
@@ -254,10 +254,10 @@ index 5772b09..75489fe 100644
            "type": "boolean"
          }
 diff --git a/tests/test_message_schema/server_json_rpc_message_schema.json b/tests/test_message_schema/server_json_rpc_message_schema.json
-index bc4fef0..5364c15 100644
+index 6529855..c73c8a3 100644
 --- a/tests/test_message_schema/server_json_rpc_message_schema.json
 +++ b/tests/test_message_schema/server_json_rpc_message_schema.json
-@@ -3617,6 +3617,13 @@
+@@ -3619,6 +3619,13 @@
          "resourcesListChanged": {
            "type": "boolean"
          },
@@ -469,23 +469,3 @@ index 8d79fb1..019aa6b 100644
  #[test]
  fn listen_request_round_trips_required_fields_and_arbitrary_metadata() {
      let mut request = SubscriptionsListenRequest::new(SubscriptionsListenRequestParams::new(
-diff --git a/src/transport/streamable_http_server/session/local.rs b/src/transport/streamable_http_server/session/local.rs
---- a/src/transport/streamable_http_server/session/local.rs
-+++ b/src/transport/streamable_http_server/session/local.rs
-@@ -637,10 +637,12 @@
-             OutboundChannel::RequestWise { id, close } => {
-                 if let Some(request_wise) = self.tx_router.get_mut(&id) {
-                     request_wise.tx.send(message).await?;
--                    if close && let Some(channel) = self.tx_router.remove(&id) {
--                        for resource in channel.resources {
--                            self.resource_router.remove(&resource);
--                        }
-+                    if close {
-+                        // Keep the completed cache for late Last-Event-ID resumes;
-+                        // closing the sender still ends the active SSE stream.
-+                        request_wise.completed_at = Some(Instant::now());
-+                        let (closed_tx, _) = tokio::sync::mpsc::channel(1);
-+                        request_wise.tx.tx = closed_tx;
-                     }
-                 } else {
-                     return Err(SessionError::ChannelClosed(Some(id)));
