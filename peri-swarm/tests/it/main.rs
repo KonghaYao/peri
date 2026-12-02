@@ -4,7 +4,11 @@
 //! target；用例名因此带 `<module>::` 前缀，nextest 的进程隔离组按新名字匹配。
 
 mod actor_runtime_test;
+mod http_agents_test;
+mod http_automations_test;
 mod http_contract_test;
+mod http_route_precedence_test;
+mod http_templates_test;
 mod http_vaults_test;
 mod items_pagination_test;
 mod mcp_injection_test;
@@ -12,8 +16,10 @@ mod openai_compat_test;
 mod openai_environments_test;
 mod openai_hosted_test;
 mod rivet_actor_test;
+mod session_agent_projection_test;
 mod session_resources_test;
 mod session_vaults;
+mod state_store_agent_sessions_test;
 mod state_store_failure_test;
 mod state_store_none_delete_test;
 mod state_store_support;

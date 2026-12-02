@@ -132,7 +132,7 @@ impl WorkState {
         }
     }
 
-    /// 一轮 prompt 收尾后的 durable 工作意图（见 `docs/design/session-durability.md` §2.1）。
+    /// 一轮 prompt 收尾后的 durable 工作意图（见 `docs/design/17-session-durability.md`「工作意图」）。
     ///
     /// 用户取消保留显式停止意图；正常完成、明确失败与交还控制都回到不自动续跑。
     /// 持久化结果不确定时返回 `None`：最后提交的值才是权威事实，本次不能覆盖它。

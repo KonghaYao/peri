@@ -4,8 +4,8 @@
 > 本文的 WASM 宿主目标、宿主路径与部署形态不再成立，只保留候选能力的调研结论；文中“现状”“已有路径”
 > 等现时表述均指退役前。非权威生态探索，未批准设计，不代表集成已实现或部署已验收。
 > 官方资料核查日期：2026-10-05。基础设施能力与 Peri 实现分别列出，候选顺序不构成实施承诺。
-> 权威契约：[Session 异步任务](../design/session-async-tasks.md)、[架构边界](../standards/architecture-contracts.md)；
-> 退役前的目标设计见[Serverless 执行环境身份](../design/serverless-execution-identity.md)（已标历史）。
+> 权威契约：[Session 异步任务](../design/16-session-async-tasks.md)、[架构边界](../standards/architecture-contracts.md)；
+> 退役前的目标设计见[退役时保留的执行身份设计](https://github.com/KonghaYao/peri/blob/9dd024ce261b6f457c15b07ab17a02208b720bec/docs/design/serverless-execution-identity.md)。
 
 ## 范围与已有基础
 

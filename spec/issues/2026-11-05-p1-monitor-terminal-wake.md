@@ -15,7 +15,7 @@
   `peri-middlewares/src/mcp/client/subscription_tasks.rs:126-163`。
 - 工具回执明确告知模型只有 alert 命中会唤醒：
   `peri-middlewares/src/mcp/tool_execution.rs:26-33`。
-- 契约与测试固化了该行为：`docs/design/monitor-mcp.md:257-260`、
+- 契约与测试固化了该行为：[旧版 Monitor 任务约定](https://github.com/KonghaYao/peri/blob/f73828f5ccc1ecea08d7b730ba963ebda320cdcc/docs/design/monitor-mcp.md#L257-L260)、
   `monitor_subscription_test.rs::cancelled_monitor_terminal_state_never_wakes_the_owner`、
   `deadline_monitor_terminal_state_never_wakes_the_owner`、
   `subscription_tasks_test.rs::monitor_terminal_settlement_never_wakes_the_owner`。

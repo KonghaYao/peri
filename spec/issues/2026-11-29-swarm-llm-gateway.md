@@ -2,7 +2,7 @@
 
 状态：目标设计已裁决（2026-11-29）；部署层接入已实施（2026-11-29），注册面未实现。
 
-设计：[peri-swarm-llm-gateway.md](../../docs/design/peri-swarm-llm-gateway.md)
+设计：[模型网关](../../docs/design/66-swarm-llm-gateway.md)
 
 ## 已裁决
 

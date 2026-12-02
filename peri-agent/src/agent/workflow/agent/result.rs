@@ -61,8 +61,8 @@ impl ProjectedResult {
 
 /// 本次 run 结果对应的 child 终态。
 ///
-/// 与 sync/background child 的生命周期约定一致（`docs/design/session-durability.md`
-/// §5.3）：正常完成写 `Done`，用户取消写 `Cancelled`，其余中断与失败写 `Error`；
+/// 与 child 终态的结算约定一致（见 `docs/design/17-session-durability.md`「Child 终态」）。
+/// 正常完成写 `Done`，用户取消写 `Cancelled`，其余中断与失败写 `Error`；
 /// `work_state` 由 [`peri_acp_types::thread::WorkState::after_agent_terminal`] 派生。
 pub(super) fn terminal_status(result: &AgentRunResult) -> AgentStatus {
     match result {

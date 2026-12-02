@@ -249,6 +249,7 @@ impl AcpSwarmService {
         runtime: &Arc<SessionRuntime>,
         logical_id: &LogicalId,
         text: &str,
+        input_id: Option<&str>,
         defer: bool,
     ) -> Result<Option<PendingTurn>, SwarmError> {
         runtime.ready_for_input().await?;
@@ -264,16 +265,47 @@ impl AcpSwarmService {
                 return Err(SwarmError::turn_in_progress());
             }
             self.require_current_runtime(logical_id, runtime)?;
-            if runtime.vault.is_some() {
-                let Some(input) = self
-                    .record_vault_initial_input(runtime, logical_id, text)
+            // A vault session without a caller key keeps the internal receipt
+            // keyed by its persisted root, so a reattached create replays once.
+            let key = input_id.map(str::to_owned).or_else(|| {
+                runtime
+                    .vault
+                    .is_some()
+                    .then(|| format!("initial:{}", runtime.child.session_id()))
+            });
+            match key {
+                Some(key) => {
+                    let submission = crate::vaults::session::initial_submission(&key, text);
+                    let fingerprint = submission.fingerprint();
+                    if Self::existing_input(
+                        self.store.as_ref(),
+                        logical_id,
+                        &submission,
+                        &fingerprint,
+                    )
                     .await?
-                else {
-                    return Ok(None);
-                };
-                input
-            } else {
-                (runtime.log.record_user_input(None, text).await?.1, None)
+                    .is_some()
+                    {
+                        return Ok(None);
+                    }
+                    let (disposition, hold) = Self::put_input(
+                        self.store.as_ref(),
+                        logical_id,
+                        &submission,
+                        &fingerprint,
+                        runtime.vault.as_ref(),
+                    )
+                    .await?;
+                    if disposition == Disposition::Existing {
+                        return Ok(None);
+                    }
+                    let (_, item_id) = runtime
+                        .log
+                        .record_user_input(Some(&submission.input_id), text)
+                        .await?;
+                    (item_id, hold)
+                }
+                None => (runtime.log.record_user_input(None, text).await?.1, None),
             }
         };
         let turn_id = turn_id_for_item(&item_id);

@@ -278,7 +278,7 @@ TLS 由前面的可信 ingress 终止；不要直接把服务暴露到不可信�
   `workspace/` 与 `home/` 位于 `<root>/<sandboxId>/`，`close()` 后保留。Bun 重启后的
   首次 ensure 可以复用持久目录，不恢复旧的任务引用。
 
-与网关的接线、双 Loom 库与恢复边界见仓库内 `docs/design/peri-swarm.md`（不在 tarball 内）。
+与网关的接线、双 Loom 库与恢复边界见仓库内 `docs/design/60-swarm-host.md`（不在 tarball 内）。
 
 ## 容器模式（单镜像）
 
@@ -428,7 +428,7 @@ ready -> stopping -> closed
 `SandboxState` 联合还包含 `starting` 与 `stopped`；当前启动路径不会把未就绪的实例交给调用方。
 以上是 `startSandbox()` 管理的单次实例契约，不是 `dev:swarm` 的逻辑预留：后者空闲
 回收后保留原 MCP URL 与工作区，下一次调用开启新 run。显式停止、删除或 Bun 宿主
-重启不属于同一次运行的保活。`dev:swarm` 的恢复边界见仓库内 `docs/design/peri-swarm.md`（不在 tarball 内）。
+重启不属于同一次运行的保活。`dev:swarm` 的恢复边界见仓库内 `docs/design/60-swarm-host.md`（不在 tarball 内）。
 
 ## API
 
@@ -732,4 +732,4 @@ bash scripts/macos-acceptance.sh   # Apple Silicon + OrbStack，Linux VM 验收
 ## 参考
 
 - 包内：[兼容性与验收记录](COMPATIBILITY.md)、[MCP 客户端示例](examples/peri-mcp-client.json)
-- 仓库内（不在 tarball 内）：`peri-sandbox-design.md`、`../@peri-sdk/README.md`、`docs/design/peri-swarm.md`
+- 仓库内（不在 tarball 内）：`peri-sandbox-design.md`、`../@peri-sdk/README.md`、`docs/design/60-swarm-host.md`

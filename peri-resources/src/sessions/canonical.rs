@@ -19,10 +19,10 @@ use peri_acp_types::store::PersistedPayload;
 /// 11 的 canonical 形状与数据原样保留。
 ///
 /// 13 是 Thread MQ 这一代：只新增 `thread_mq` 与其排序索引，12 的形状与数据原样保留
-/// （见 `docs/design/thread-mq.md` §3）。
+/// （见 `docs/design/14-thread-mq.md`「队列中的数据」）。
 ///
 /// 14 是工作意图与上下文占用快照这一代：`threads` 只新增 `work_state` 与
-/// `context_usage_tokens` 两列（见 `docs/design/session-durability.md` §2）；旧行升级后
+/// `context_usage_tokens` 两列（见 `docs/design/17-session-durability.md`「持久事实」）；旧行升级后
 /// 分别是 `idle` 与 `NULL`，旧 `agent_status = 'active'` 不构成自动续跑资格。
 ///
 /// 15 是**首个删列表代**：`projects` 删 `object_identity` 并把唯一键收窄为 `UNIQUE(locator)`，
@@ -66,7 +66,7 @@ pub(super) const SESSION_BINDINGS_TABLE: &str = "session_bindings";
 /// 会话关闭意图。
 pub(super) const SESSION_CLOSE_INTENTS_TABLE: &str = "session_close_intents";
 
-/// Thread MQ：每个 thread 尚未移交的消息（`docs/design/thread-mq.md` §3）。
+/// Thread MQ：每个 thread 尚未移交的消息（`docs/design/14-thread-mq.md`「队列中的数据」）。
 ///
 /// 只保存待发事实：没有终态、撤回墓碑、消费留档、`seq`、展示状态或执行状态列。
 /// 移交/取消/清理一律物理删除行。

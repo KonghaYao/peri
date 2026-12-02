@@ -11,8 +11,8 @@ use crate::actor::vault_host::VaultHostOpening;
 use crate::actor::vault_mount::{
     is_vault_session, runtime_unavailable, stop_unconfirmed, VaultHold, VaultHostEntry, VaultMounts,
 };
-use crate::domain::{Disposition, SessionState};
-use crate::vaults::session::{initial_submission, session_error, VaultIds};
+use crate::domain::SessionState;
+use crate::vaults::session::{session_error, VaultIds};
 use crate::vaults::VaultError;
 
 impl AcpSwarmService {
@@ -170,39 +170,6 @@ impl AcpSwarmService {
         self.sessions.lock().insert(row.logical_id.clone(), runtime);
         opening.publish();
         Ok(())
-    }
-
-    /// 初始输入没有外部输入键；同一持久 root 的 create 重试复用一张内部收据。
-    pub(super) async fn record_vault_initial_input(
-        &self,
-        runtime: &SessionRuntime,
-        logical_id: &LogicalId,
-        text: &str,
-    ) -> Result<Option<(String, Option<Arc<VaultHold>>)>, SwarmError> {
-        let submission = initial_submission(runtime.child.session_id(), text);
-        let fingerprint = submission.fingerprint();
-        if Self::existing_input(self.store.as_ref(), logical_id, &submission, &fingerprint)
-            .await?
-            .is_some()
-        {
-            return Ok(None);
-        }
-        let (disposition, hold) = Self::put_input(
-            self.store.as_ref(),
-            logical_id,
-            &submission,
-            &fingerprint,
-            runtime.vault.as_ref(),
-        )
-        .await?;
-        if disposition == Disposition::Existing {
-            return Ok(None);
-        }
-        let (_, item_id) = runtime
-            .log
-            .record_user_input(Some(&submission.input_id), text)
-            .await?;
-        Ok(Some((item_id, hold)))
     }
 
     pub(super) async fn spawn_vault_runtime(

@@ -72,6 +72,16 @@ pub enum ErrorCode {
     BodyTooLarge,
     QueryTooLarge,
     UnsupportedMediaType,
+    // Agents registry / environment templates / automations (schema v3).
+    UnknownEnvironmentTemplate,
+    UnknownAutomation,
+    UnknownAutomationInvocation,
+    AgentInUse,
+    AutomationStateConflict,
+    AutomationsDisabled,
+    RegistryUnavailable,
+    InvalidCronExpression,
+    InvalidTimezone,
 }
 
 impl ErrorCode {
@@ -141,6 +151,15 @@ impl ErrorCode {
             Self::BodyTooLarge => "body_too_large",
             Self::QueryTooLarge => "query_too_large",
             Self::UnsupportedMediaType => "unsupported_media_type",
+            Self::UnknownEnvironmentTemplate => "unknown_environment_template",
+            Self::UnknownAutomation => "unknown_automation",
+            Self::UnknownAutomationInvocation => "unknown_automation_invocation",
+            Self::AgentInUse => "agent_in_use",
+            Self::AutomationStateConflict => "automation_state_conflict",
+            Self::AutomationsDisabled => "automations_disabled",
+            Self::RegistryUnavailable => "registry_unavailable",
+            Self::InvalidCronExpression => "invalid_cron_expression",
+            Self::InvalidTimezone => "invalid_timezone",
         }
     }
 }
@@ -737,6 +756,199 @@ impl SwarmError {
             ErrorCode::RateLimited,
             "the model gateway is rate limited",
         )
+    }
+
+    /// A saved agent id this project does not hold (Agents registry).
+    ///
+    /// Distinct from [`Self::unknown_agent`], which addresses a session logical
+    /// id: both use `404 unknown_agent` because the official SDK surfaces one
+    /// code, but the message and `details.field` name the registry.
+    #[must_use]
+    pub fn unknown_saved_agent(agent_id: &str) -> Self {
+        Self::new(
+            ErrorKind::NotFound,
+            ErrorCode::UnknownAgent,
+            "unknown saved agent",
+        )
+        .with_details(serde_json::json!({ "field": "agent_id", "received": agent_id }))
+    }
+
+    /// A template id this project does not hold.
+    #[must_use]
+    pub fn unknown_environment_template(template_id: &str) -> Self {
+        Self::new(
+            ErrorKind::NotFound,
+            ErrorCode::UnknownEnvironmentTemplate,
+            "unknown environment template",
+        )
+        .with_details(serde_json::json!({
+            "field": "environment_template_id",
+            "received": template_id,
+        }))
+    }
+
+    /// An automation still references this agent (`FK RESTRICT`).
+    ///
+    /// `automation_id`/`count` come from the store's reference read, so a
+    /// client can go straight to the automation that blocks the delete
+    /// (`plan §1.2`/`§3.2`).
+    #[must_use]
+    pub fn agent_in_use(agent_id: &str, automation_id: Option<&str>, count: u64) -> Self {
+        Self::new(
+            ErrorKind::Conflict,
+            ErrorCode::AgentInUse,
+            "agent is referenced by an automation and cannot be deleted",
+        )
+        .with_details(serde_json::json!({
+            "field": "agent_id",
+            "received": agent_id,
+            "referenced_by": "automation",
+            "automation_id": automation_id,
+            "count": count,
+        }))
+    }
+
+    /// An automation id this deployment does not hold.
+    #[must_use]
+    pub fn unknown_automation(automation_id: &str) -> Self {
+        Self::new(
+            ErrorKind::NotFound,
+            ErrorCode::UnknownAutomation,
+            "unknown automation",
+        )
+        .with_details(serde_json::json!({
+            "field": "automation_id",
+            "received": automation_id,
+        }))
+    }
+
+    /// An invocation that does not exist under the addressed automation.
+    ///
+    /// The official retrieve scopes the invocation to its automation, so an id
+    /// of another automation is indistinguishable from an unknown id.
+    #[must_use]
+    pub fn unknown_automation_invocation(automation_id: &str, invocation_id: &str) -> Self {
+        Self::new(
+            ErrorKind::NotFound,
+            ErrorCode::UnknownAutomationInvocation,
+            "unknown automation invocation",
+        )
+        .with_details(serde_json::json!({
+            "field": "invocation_id",
+            "received": invocation_id,
+            "automation_id": automation_id,
+        }))
+    }
+
+    /// The automation state cannot take the requested transition.
+    ///
+    /// Pause/resume and schedule fields are rejected for a completed one-time
+    /// automation; the id names the row and `operation` the refused write.
+    #[must_use]
+    pub fn automation_state_conflict(automation_id: &str, operation: &'static str) -> Self {
+        Self::new(
+            ErrorKind::Conflict,
+            ErrorCode::AutomationStateConflict,
+            "automation is completed and no longer accepts this operation",
+        )
+        .with_details(serde_json::json!({
+            "field": "status",
+            "automation_id": automation_id,
+            "operation": operation,
+        }))
+    }
+
+    /// The deployment switch `PERI_SWARM_AUTOMATIONS_ENABLED` is off.
+    ///
+    /// The routes stay registered so the refusal is stated, not a `404` that
+    /// hides a disabled feature; no scheduler task is spawned.
+    #[must_use]
+    pub fn automations_disabled() -> Self {
+        Self::new(
+            ErrorKind::Unavailable,
+            ErrorCode::AutomationsDisabled,
+            "automations are not enabled on this gateway",
+        )
+        .with_details(serde_json::json!({
+            "variable": "PERI_SWARM_AUTOMATIONS_ENABLED",
+            "enabled": false,
+        }))
+    }
+
+    /// A cron expression outside the strict five-field dialect.
+    #[must_use]
+    pub fn invalid_cron_expression(reason: &str) -> Self {
+        Self::new(
+            ErrorKind::BadRequest,
+            ErrorCode::InvalidCronExpression,
+            "expression is not a valid five-field cron schedule",
+        )
+        .with_details(serde_json::json!({ "field": "expression", "reason": reason }))
+    }
+
+    /// A timezone that is not an IANA zone name.
+    #[must_use]
+    pub fn invalid_timezone(timezone: &str) -> Self {
+        Self::new(
+            ErrorKind::BadRequest,
+            ErrorCode::InvalidTimezone,
+            "timezone must be an IANA time zone name",
+        )
+        .with_details(serde_json::json!({
+            "field": "timezone",
+            "received": timezone,
+        }))
+    }
+
+    /// One hosted-environment field an automation target cannot carry.
+    ///
+    /// The path is relative to the automation target so a caller can drop
+    /// exactly that override; the nested template fields live inside
+    /// `target.environment`.
+    #[must_use]
+    pub fn unsupported_automation_environment_field(field: &str) -> Self {
+        Self::new(
+            ErrorKind::Unprocessable,
+            ErrorCode::UnsupportedEnvironmentField,
+            "environment field is not implemented for an automation target",
+        )
+        .with_details(serde_json::json!({
+            "param": format!("target.environment.{field}"),
+            "supported": false,
+        }))
+    }
+
+    /// The Agents registry (Agents/templates/automations) is not usable.
+    ///
+    /// Returned when the process did not attach the registry or the state store
+    /// failed; it never degrades into an empty list or a fabricated row.
+    #[must_use]
+    pub fn registry_unavailable(operation: &str) -> Self {
+        Self::new(
+            ErrorKind::Unavailable,
+            ErrorCode::RegistryUnavailable,
+            "the agents registry is unavailable",
+        )
+        .with_details(serde_json::json!({ "operation": operation }))
+    }
+
+    /// One official field this deployment cannot honour at application time.
+    ///
+    /// `param` is the fixed path inside the resource (for example
+    /// `target.agent.service_tier`); the caller can drop exactly that field.
+    /// The status is `422`: the request is well-formed but not executable here.
+    #[must_use]
+    pub fn unsupported_contract_field(param: &str, reason: &'static str) -> Self {
+        Self::new(
+            ErrorKind::Unprocessable,
+            ErrorCode::UnsupportedContract,
+            "field is not supported by this deployment",
+        )
+        .with_details(serde_json::json!({
+            "param": param,
+            "supported": false,
+            "reason": reason,
+        }))
     }
 
     /// Map an ACP JSON-RPC error code to the HTTP contract (`design §2.7`).

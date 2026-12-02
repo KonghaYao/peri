@@ -1,5 +1,6 @@
 //! 会话装配契约；只用 MemorySwarmStore、隔离 ACP host 和严格生命周期 fake。
 
+mod agent_guard;
 mod bridge;
 mod recovery;
 
@@ -121,6 +122,8 @@ impl Fixture {
             metadata: Default::default(),
             prompt_cache_options: Default::default(),
             initial_input: None,
+            initial_input_id: None,
+            saved_agent: None,
             environment: EnvironmentKind::OpenAiHosted,
             environment_id: None,
             vault_ids: ids,

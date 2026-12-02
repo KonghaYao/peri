@@ -156,6 +156,9 @@ fn edit_card_with_diff(text: &str) -> TuiToolCard {
 #[path = "render_tool_activity_test.rs"]
 mod tool_activity_tests;
 
+#[path = "render_tool_image_test.rs"]
+mod tool_image_tests;
+
 fn subagent_group(
     children: im::Vector<TuiRenderUnit>,
     is_running: bool,

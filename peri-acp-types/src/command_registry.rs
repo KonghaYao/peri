@@ -1,13 +1,13 @@
-//! 命令注册表本体（Phase 2；设计 `docs/design/command-system.md`「Routing 层」§61-67）。
+//! 命令注册表本体；名称与来源的路由规则见 `docs/design/27-command-system.md`。
 //!
-//! 扁平 HashMap + alias 索引的运行时注册表（设计 §63）：
+//! 扁平 HashMap + alias 索引的运行时注册表（注册结构）：
 //! `HashMap<fullname_lowercase, RouteEntry>` 与
 //! `HashMap<alias_lowercase, fullname>`——严格输入下查找永远精确（全名 /
 //! 第一等级域内裸名 / alias），域枚举用前缀过滤（决策 1：`demo:`，Mcp server
 //! 名即词法首段域）。
 //! 支持运行时 register / unregister / unregister_namespace、冲突裁决
-//! （内置优先，纯拒绝：不覆盖、不静默，设计 §64）与 `on_change` → 投影重建
-//! 回调（`McpSkillRegistry` 先例泛化，设计 §65）。
+//! （内置优先，纯拒绝：不覆盖、不静默）与 `on_change` → 投影重建
+//! 回调（`McpSkillRegistry` 先例泛化，断连清理规则）。
 //!
 //! 来源生命周期状态机（Phase 6 A2，设计「Routing 层」：发现完成才注册、
 //! 断连按 namespace 前缀批量注销、重连 = 注销 → 重发现 → 重注册天然无 ABA）：
@@ -21,7 +21,7 @@
 //! 条目级注册、前缀级注销（决策 1：`demo:` 形态——Mcp server 名即词法首段
 //! 域），语义逐条对齐 `mcp_skills.rs` 的 `McpSkillRegistry` 先例。
 //!
-//! 模块依赖约束（设计 §72）：只 import peri-acp-types 契约 + std + parking_lot，
+//! 模块依赖约束：只 import peri-acp-types 契约 + std + parking_lot，
 //! **不 import 任何 handler 实现**——注册表只持 `Arc<dyn CommandHandler>` +
 //! 元数据，新增命令 = 新模块在组合根注册。
 //!
@@ -62,13 +62,13 @@ impl fmt::Debug for ResolvedCommand {
     }
 }
 
-/// 注册错误（设计 §64 终态：低优先级重名 → 拒绝 + 警告，不覆盖、不静默；
+/// 注册错误（冲突处理：低优先级重名 → 拒绝 + 警告，不覆盖、不静默；
 /// 优先级由装配顺序实现——内置先注册，后注册者同键一律拒绝，无替换语义）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegisterError {
     /// 同键（全名 / alias / 第一等级裸名）二次注册：后注册者拒绝 + `tracing::warn!`。
     Conflict { key: String },
-    /// fullname 首段域 != provenance.source.domain()（namespace 首段不可伪造，设计 §58）。
+    /// fullname 首段域 != provenance.source.domain()（namespace 首段不可伪造）。
     ProvenanceMismatch,
     /// 词法非法：`mcp__` / 层数超限 / 第二等级单层（`mcp:hello`）/ 第一等级双层。
     MalformedName,
@@ -106,11 +106,11 @@ pub struct SourceProjection {
     pub removed_any: bool,
 }
 
-/// 命令注册表（设计 §63：**扁平 map，不做树**）。
+/// 命令注册表（注册结构：**扁平 map，不做树**）。
 ///
-/// - `entries`：fullname 小写键 → 条目（唯一键 = 全名小写，设计 §57/§86）。
+/// - `entries`：fullname 小写键 → 条目（唯一键 = 全名小写）。
 /// - `alias_index`：alias 小写 / **第一等级**（core/ui）条目裸名小写 → fullname
-///   小写键（第二等级条目不登记裸名——`mcp:hello` 形态非法，设计 §54）。
+///   小写键（第二等级条目不登记裸名——`mcp:hello` 形态非法，第二等级要求完整名称）。
 /// - `sources`：第二等级来源发现状态（Phase 6 A2；决策 1 后 Mcp server 名
 ///   即词法首段域，形态键如 `demo`）。
 /// - `on_change`：内容变化（register Ok / unregister 命中 / unregister_namespace
@@ -140,14 +140,14 @@ impl CommandRegistry {
     ///
     /// 校验顺序（register 锁内完成）：词法校验（fullname 与全部 alias 均过
     /// [`CommandName::parse`]，alias 还须为 Bare 形态；失败 →
-    /// [`RegisterError::MalformedName`]，设计 §59/§78「解析即失败」裁决不可经
+    /// [`RegisterError::MalformedName`]，「解析即失败」的处理不可经
     /// alias 旁路）→ 域校验（词法首段域 == `provenance.source.domain()`，且
     /// Level2 的 namespace 段 == 来源域内标识，否则
-    /// [`RegisterError::ProvenanceMismatch`]，设计 §58 namespace 首段不可伪造）
+    /// [`RegisterError::ProvenanceMismatch`]，来源校验要求 namespace 首段不可伪造）
     /// → 同键冲突（entries 已占 / alias 已占 / 第一等级裸名被占 →
     /// [`RegisterError::Conflict`] + `tracing::warn!`）。
     /// 全部通过才写入；**任何 Err 下注册表内容保持不变**（纯拒绝，无替换分支，
-    /// 设计 §64——优先级由装配顺序实现，内置先注册）。
+    /// 优先级由装配顺序实现，内置先注册）。
     ///
     /// 注册成功触发 `on_change`（投影重建推送）。
     pub fn register(&self, entry: RouteEntry) -> Result<(), RegisterError> {
@@ -248,7 +248,7 @@ impl CommandRegistry {
         true
     }
 
-    /// `domain:namespace:` 前缀批量注销（断连清理，设计 §65）；返回移除数。
+    /// `domain:namespace:` 前缀批量注销（断连清理，断连清理规则）；返回移除数。
     /// 移除 n > 0 触发 `on_change`；未命中返回 0，不触发。
     ///
     /// 决策 1 扩展：`namespace` 传空串表示「无 namespace 段的来源」（Mcp
@@ -281,7 +281,7 @@ impl CommandRegistry {
 
     /// 原子对账（批量变更 API，Phase 3 P2-2）：先按小写全名键批量注销 `stale`
     /// 中命中项，再批量注册 `new` 条目（逐条纯拒绝：预校验失败 / 同键冲突 →
-    /// `tracing::warn!` + 跳过，不覆盖、不静默，设计 §64）。
+    /// `tracing::warn!` + 跳过，不覆盖、不静默）。
     ///
     /// **任一内容变化（注销 n>0 或注册成功 m>0）仅触发一次 `on_change`**——
     /// 「注销 + 注册」合并为单次变更事件，避免逐条 register/unregister 各触发
@@ -339,13 +339,13 @@ impl CommandRegistry {
         (removed, added)
     }
 
-    /// 严格精确查找（无前缀匹配，设计 §55：`/rew` 不解析为 `/rewind`，
+    /// 严格精确查找（无前缀匹配，精确解析：`/rew` 不解析为 `/rewind`，
     /// 模糊只留 UI 搜索层）。
     ///
     /// 三段：① `trim_start_matches('/')` + `split_once(' ')` 词法切分（对齐现状
     /// `mod.rs` find 先例，args 首尾 trim）→ ② entries 全名键（小写）→
     /// ③ alias_index（小写）。任何失败（词法非法 / `mcp__` 形态 / lookup 未命中）
-    /// → `None`——**全部 fall through 裁决**（设计 §78：未解析 slash 文本进管线，
+    /// → `None`——**全部 fall through 裁决**（回退规则：未解析 slash 文本进管线，
     /// 不报错；仅 execute-command RPC 路径显式报错）。
     pub fn resolve(&self, input: &str) -> Option<ResolvedCommand> {
         let text = input.trim_start_matches('/');
@@ -411,7 +411,7 @@ impl CommandRegistry {
                 connected.iter().map(|(name, _)| name.as_str()).collect();
 
             // 1) 移除已消失的来源（任何移除都算 removed_any）；被移除来源
-            //    逐个按前缀批量注销（断连清理，设计 §65）。
+            //    逐个按前缀批量注销（断连清理，断连清理规则）。
             let removed: Vec<String> = sources
                 .keys()
                 .filter(|k| !connected_names.contains(k.as_str()))
@@ -601,7 +601,7 @@ impl CommandRegistry {
 }
 
 /// 第一等级（core/ui）条目的裸名（name 段小写）——alias_index 登记/清理依据
-/// （设计 §63：第二等级条目不登记裸名，`mcp:hello` 形态非法）。
+/// （注册结构：第二等级条目不登记裸名，`mcp:hello` 形态非法）。
 fn level1_bare_name(entry: &RouteEntry) -> Option<String> {
     match CommandName::parse(&entry.fullname) {
         Ok(CommandName::Level1 { name, .. }) => Some(name.to_lowercase()),
@@ -609,7 +609,7 @@ fn level1_bare_name(entry: &RouteEntry) -> Option<String> {
     }
 }
 
-/// 注册条目的锁外预校验结果（`register` / `reconcile` 共用；设计 §59/§78）。
+/// 注册条目的锁外预校验结果（`register` / `reconcile` 共用；注册校验）。
 struct PreparedEntry {
     /// 登记键（小写规范全名）。
     key: String,
@@ -623,13 +623,13 @@ struct PreparedEntry {
 /// [`CommandName::parse`]，alias 还须为 Bare 形态；失败 →
 /// [`RegisterError::MalformedName`]）→ 域校验（词法首段域 ==
 /// `provenance.source.domain()`，Bare 无域禁止注册；Level2 namespace 段 ==
-/// 来源域内标识，否则 [`RegisterError::ProvenanceMismatch`]，设计 §58）——
+/// 来源域内标识，否则 [`RegisterError::ProvenanceMismatch`]）——
 /// 通过后返回登记键与 alias_index 登记项；任何 Err 下注册表内容保持不变。
 fn prepare_entry(entry: &RouteEntry) -> Result<PreparedEntry, RegisterError> {
     // 词法校验（纯函数，锁外完成）。
     let parsed = CommandName::parse(&entry.fullname).map_err(|_| RegisterError::MalformedName)?;
     // 域校验：词法首段域必须与 provenance 声明域一致（Bare 无域，注册键
-    // 禁止裸名——设计 §86 裸名不是独立键，注册路径要求完整全名）。
+    // 禁止裸名——裸名不是独立键，注册路径要求完整全名）。
     // 防线 2（审查 B1）：Mcp 源强制 Level2Short 形态——server 名即词法
     // 首段域；server 名恰为保留域（core/ui/plugin/user/mcp）时 fullname
     // 会被解析为 Level1/Level2，此处置 ProvenanceMismatch 拒绝（命令面
@@ -651,7 +651,7 @@ fn prepare_entry(entry: &RouteEntry) -> Result<PreparedEntry, RegisterError> {
     if !domain_ok {
         return Err(RegisterError::ProvenanceMismatch);
     }
-    // namespace 段与 provenance 来源域内标识一致（设计 §58 不可伪造：
+    // namespace 段与 provenance 来源域内标识一致（来源不可伪造：
     // `Plugin { name: "ecc" }` 只能注册 `plugin:ecc:*`；决定 1 后 Mcp 走
     // Level2Short（无 namespace 段），server 名即词法首段域，已由上方域校验
     // 把关）。Level2Short 不命中本分支（无 namespace 段）。
@@ -663,7 +663,7 @@ fn prepare_entry(entry: &RouteEntry) -> Result<PreparedEntry, RegisterError> {
     let key = parsed.full_name();
     let bare_name = level1_bare_name(entry);
     // alias 词法校验：必须为 Bare 形态（无冒号 / 无 `__` / 无空白），
-    // 失败 → MalformedName（设计 §59/§78：register 路径严格校验，「解析
+    // 失败 → MalformedName（注册校验：register 路径严格校验，「解析
     // 即失败」的裁决不可经 alias 旁路）。`CommandName::parse` 已小写归一，
     // 空 alias（Empty）一并并入 MalformedName。
     let aliases: Vec<String> = entry
@@ -686,7 +686,7 @@ fn prepare_entry(entry: &RouteEntry) -> Result<PreparedEntry, RegisterError> {
 }
 
 /// 锁内同键冲突检查（全名键 / alias / 第一等级裸名）；命中 → `tracing::warn!`
-/// 与 `Err(Conflict)`（纯拒绝，不覆盖、不静默，设计 §64）。`register` 与
+/// 与 `Err(Conflict)`（纯拒绝，不覆盖、不静默）。`register` 与
 /// [`reconcile`](Self::reconcile) 共用（对 Err 跳过该条目继续，不中断批量）。
 fn check_conflicts(
     prepared: &PreparedEntry,

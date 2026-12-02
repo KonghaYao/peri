@@ -89,7 +89,7 @@ fn group(members: Vec<TuiRenderUnit>, fold: FoldState) -> TuiCollapsedGroup {
 
 fn rendered(group: &TuiCollapsedGroup) -> (Vec<Line<'static>>, Vec<(usize, FoldKey)>) {
     let grid = GridSpec::grid_for(120);
-    let (lines, _, _, _, _, _, fold_hits) = render::vm_to_lines_with_options(
+    let (lines, _, _, _, _, _, fold_hits, _) = render::vm_to_lines_with_options(
         &TuiRenderUnit::TuiCollapsedGroup(group.clone()),
         &grid,
         &mut Default::default(),
@@ -245,7 +245,7 @@ fn test_entry_click_target_after_zone_step_shift() {
         FoldState::Expanded,
     );
     let grid = GridSpec::grid_for(120);
-    let (lines, _, _, _, _, _, hits) = render::vm_to_lines_with_options(
+    let (lines, _, _, _, _, _, hits, _) = render::vm_to_lines_with_options(
         &TuiRenderUnit::TuiCollapsedGroup(group),
         &grid,
         &mut Default::default(),

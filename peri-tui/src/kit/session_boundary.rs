@@ -122,6 +122,7 @@ fn project_session_boundary_inner(target_session_id: Option<&str>, retire_histor
         // 详情身份清空后全图任务必须同步失效：在跑的旧结果不能跨会话发布。
         crate::kit::mermaid::invalidate_full();
         crate::kit::mermaid::select_action(None);
+        crate::kit::message_area::clear_inline_image_action();
     }
     input_history::reset_history_cursor();
 }

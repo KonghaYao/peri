@@ -73,13 +73,31 @@ fn vm_may_have_image_covers_attachments_and_tool_images() {
 }
 
 #[test]
+fn height_budgets_follow_message_area_share() {
+    assert_eq!((single_image_rows(30), group_image_rows(30)), (12, 18));
+    assert_eq!((single_image_rows(10), group_image_rows(10)), (4, 6));
+    assert_eq!((single_image_rows(45), group_image_rows(45)), (18, 24));
+    assert_eq!((single_image_rows(1000), group_image_rows(1000)), (18, 24));
+    assert_eq!(
+        (single_image_rows(0), group_image_rows(0)),
+        (1, 1),
+        "零高度也必须保留可读的一行预算"
+    );
+}
+
+#[test]
 #[serial_test::serial]
 fn request_vm_images_without_protocol_does_not_register() {
     crate::i18n::init(Some("en"));
     crate::kit::atoms::init_atoms();
     let saved = *crate::kit::atoms::TERMINAL_CAPS.state().read();
     crate::kit::atoms::TERMINAL_CAPS.set(crate::kit::terminal_caps::TerminalCaps::default());
-    request_vm_images(&user_bubble("![a](/tmp/never.png)", Vec::new()), 40, 30);
+    request_vm_images(
+        &user_bubble("![a](/tmp/never.png)", Vec::new()),
+        40,
+        30,
+        DEFAULT_AREA_HEIGHT,
+    );
     crate::kit::atoms::TERMINAL_CAPS.set(saved);
     assert!(
         lookup(

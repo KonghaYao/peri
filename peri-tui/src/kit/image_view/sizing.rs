@@ -1,8 +1,10 @@
-//! 图片展示的纯几何：像素尺寸 + 单元格尺寸 + 区域预算 → 展示格数。
+//! 图片展示的纯几何：像素尺寸 + 单元格尺寸 + 区域预算 → 一份放置结果。
 //!
 //! 所有 surface（转录区、用户气泡、composer 预览、@image 浮层、工具卡）共用同一
 //! 公式，差异只由 [`Budget`]（区域约束）与 [`Fill`]（是否允许放大）表达；布局、
-//! 滚动与命中仍留在各 surface。
+//! 滚动与命中仍留在各 surface，但**请求、占位、视觉行索引、绘制与命中必须消费同
+//! 一份 [`Placement`]**——编码按 `pixels` 落像素，布局按 `cols/rows` 占格，命中
+//! 按同一组格数反推矩形。
 //!
 //! 公式（等比铺满）：
 //!
@@ -21,7 +23,9 @@
 //!   「不放大」会让小图永远停在自然尺寸、右侧/下方留白。**放大上限也是约束**：
 //!   当 `fill.max_scale()` 先于 `avail_w/iw` 与 `avail_h/ih` 触底（小图被 2× 上限
 //!   截住）时，两轴都可能留白，上述贴边等式不成立；
-//! - **居中**：竖图高度贴边后宽度居中，横图宽度贴边后高度按比例。
+//! - **居中**：竖图高度贴边后宽度居中，横图宽度贴边后高度按比例；
+//! - **透明填充**：格数是像素目标的向上取整，编码画布按格数展开；多出的像素
+//!   是协议/单元格对齐保留的透明边，属于几何的一部分，不另行扣减。
 
 /// 区域预算（单元格）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,9 +72,16 @@ impl Fill {
     }
 }
 
-/// 图片在预算区域内的展示几何。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cells {
+/// 图片在预算区域内的放置结果。
+///
+/// 这是请求、占位、视觉行索引、绘制与命中共享的唯一几何事实：`pixels` 是编码
+/// 目的像素尺寸（向下取整），`cols/rows` 是终端占格（向上取整），`x_offset`
+/// 是相对预算区域左边的居中偏移。命中测试应直接复用同一结果，而不是按编码
+/// 尺寸或原图比例重新推导。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Placement {
+    /// 编码目的像素尺寸（宽, 高）。
+    pub pixels: (u32, u32),
     /// 展示列数（≤ 预算列数）。
     pub cols: u16,
     /// 展示行数（≤ 预算行数）。
@@ -81,7 +92,13 @@ pub struct Cells {
 
 /// 等比铺满计算。参数非法（零尺寸、非有限比例）返回 `None`。
 #[must_use]
-pub fn fit(iw: u32, ih: u32, cell: (u16, u16), budget: Budget, fill: Fill) -> Option<Cells> {
+pub fn placement(
+    iw: u32,
+    ih: u32,
+    cell: (u16, u16),
+    budget: Budget,
+    fill: Fill,
+) -> Option<Placement> {
     let (cell_w, cell_h) = cell;
     if iw == 0 || ih == 0 || cell_w == 0 || cell_h == 0 || budget.is_empty() {
         return None;
@@ -108,7 +125,8 @@ pub fn fit(iw: u32, ih: u32, cell: (u16, u16), budget: Budget, fill: Fill) -> Op
         .unwrap_or(u16::MAX)
         .min(budget.max_rows)
         .max(1);
-    Some(Cells {
+    Some(Placement {
+        pixels: (target_w, target_h),
         cols,
         rows,
         x_offset: budget.cols.saturating_sub(cols) / 2,

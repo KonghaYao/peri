@@ -1,6 +1,6 @@
 # TUI 集成测试用例
 
-> 状态：待执行的集成测试用例目录，不记录通过情况。本文是 TUI 用户可观察集成验收场景的权威目录；工程规则以[测试规范](../../standards/testing.md)和[TUI 规则](../../standards/tui.md)为准，交互目标见[设计文档](../../design/tui-chat-workbench.md)。实际通过情况须由执行证据证明。
+> 状态：待执行的集成测试用例目录，不记录通过情况。本文是 TUI 用户可观察集成验收场景的权威目录；工程规则以[测试规范](../../standards/testing.md)和[TUI 规则](../../standards/tui.md)为准，交互目标见[设计文档](../../design/51-tui-chat-workbench.md)。实际通过情况须由执行证据证明。
 
 ## 执行口径
 

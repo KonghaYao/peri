@@ -54,7 +54,7 @@ Enter → 清空编辑器 → 本地 Enqueue 命令 → ACP enqueue
 `peri-agent/src/agent/stages/work_receive.rs`、
 `peri-tui/src/kit/acp_events/turn.rs::handle_user_input_delivered`。
 
-[现行队列设计](../../docs/design/user-input-queue.md)明确：写入 canonical transcript 才算 Delivered；入队或交接不能直接作为正式聊天消息。空闲直接提交隐藏待发项，Delivered 后才显示聊天气泡。这是当前契约，不是已经证明的性能解释；若调整反馈形式，必须保留投递状态区分。
+[现行队列设计](../../docs/design/15-user-input-queue.md)明确：写入 canonical transcript 才算 Delivered；入队或交接不能直接作为正式聊天消息。空闲直接提交隐藏待发项，Delivered 后才显示聊天气泡。这是当前契约，不是已经证明的性能解释；若调整反馈形式，必须保留投递状态区分。
 
 此前 `7d475be7` 仅消除空闲输入的短暂待发区闪现，没有证明降低 Enter → Delivered 耗时；`39091849` 修复子进程抢占控制终端，不能据此宣称输入延迟也已修复。Stop 恢复变更已进入调查基线，不把旧实现问题重复认定为现存缺陷。
 

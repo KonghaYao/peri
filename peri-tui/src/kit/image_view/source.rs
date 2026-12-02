@@ -9,6 +9,8 @@ use std::time::UNIX_EPOCH;
 
 use peri_tui_components::markdown::{UrlKind, classify_url};
 
+use crate::kit::terminal_caps::GraphicsProtocol;
+
 /// 渲染/请求两侧共用的图片来源。
 #[derive(Debug, Clone, Copy)]
 pub enum ImageSource<'a> {
@@ -91,7 +93,8 @@ pub fn digest_of(data: &str) -> u64 {
 ///   render 查表也不能命中旧 `cell_px` 的几何；
 /// - 上传来源带摘要 + 媒体类型 + epoch：媒体类型是身份的一部分（同一字节流
 ///   按不同 mime 解码时编码参数不同）；文件版本（mtime/len）由 `CacheKey`
-///   表达，alias 指向当前版本。
+///   表达，alias 指向当前版本；
+/// - 图形协议必须进键：同一图片在 Kitty/Sixel 下的编码产物不可互换。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum SourceRef {
     File {
@@ -99,6 +102,7 @@ pub(crate) enum SourceRef {
         cols: u16,
         max_rows: u16,
         cell_px: (u16, u16),
+        protocol: GraphicsProtocol,
     },
     Uploaded {
         digest: u64,
@@ -107,6 +111,7 @@ pub(crate) enum SourceRef {
         cols: u16,
         max_rows: u16,
         cell_px: (u16, u16),
+        protocol: GraphicsProtocol,
     },
 }
 

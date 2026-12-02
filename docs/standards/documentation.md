@@ -9,7 +9,7 @@
 ### DOC-LOADER-001
 
 - **Scope**：项目指令与段落覆盖文档的来源（`AgentsMdMiddleware`）。
-- **Rule**：文档读取不向父目录递归继承。主会话项目指令由 builtin `workspace` 实例按 `peri-instruction://workspace/{main|local}` 资源提供：主文档候选是 cwd 下的 `AGENTS.md` → `CLAUDE.md` → `.claude/AGENTS.md`（取首个存在；选中文件为空即视为不存在且不试后继），`CLAUDE.local.md` 独立成 local 资源；`@import` 展开（深度上限 3、防环、越界保留占位符并 warn）与 excludes 都在 provider 侧，宿主 `AgentsMdMiddleware` 只注入冻结正文、自身不读盘、不可得时不回落磁盘。段落覆盖文档同样经资源面读取（`peri-meta://workspace/{section_id}`，语义见 [meta-harness 设计](../design/meta-harness.md)），不可得时 warn 并保持内置段落。
+- **Rule**：文档读取不向父目录递归继承。主会话项目指令由 builtin `workspace` 实例按 `peri-instruction://workspace/{main|local}` 资源提供：主文档候选是 cwd 下的 `AGENTS.md` → `CLAUDE.md` → `.claude/AGENTS.md`（取首个存在；选中文件为空即视为不存在且不试后继），`CLAUDE.local.md` 独立成 local 资源；`@import` 展开（深度上限 3、防环、越界保留占位符并 warn）与 excludes 都在 provider 侧，宿主 `AgentsMdMiddleware` 只注入冻结正文、自身不读盘、不可得时不回落磁盘。段落覆盖文档同样经资源面读取（`peri-meta://workspace/{section_id}`，语义见 [meta-harness 设计](../design/03-meta-harness.md)），不可得时 warn 并保持内置段落。
 - **Verify**：人工检查 `mcp-packages/workspace/src/resources/instructions.rs`（候选优先级、`@import`、excludes）、`mcp-packages/workspace/src/resources/meta.rs`（段落覆盖来源）与 `peri-middlewares/src/agents_md/mod.rs`（纯 adapter、无 `std::fs`）。
 
 ### DOC-STABLE-001
@@ -33,8 +33,8 @@
 ### DOC-DESIGN-001
 
 - **Scope**：`docs/design/`。
-- **Rule**：只保存已批准的现行设计或目标设计，并在文首标明状态。调查报告、迁移批次、实施计划、完成清单、复盘、draft/proposal 与未采纳方案不得留在该目录；进度写 `spec/issues/`，完整历史由 Git 保留。设计不得复制动态 inventory 或固定源码行号。
-- **Verify**：检查 `docs/design/README.md` 索引与每份设计状态；`rg -n '状态：.*(draft|proposal)|分批执行计划|完成清单|本轮仅分析|未采纳' docs/design` 后人工确认无过程文档。
+- **Rule**：只保存已批准的现行设计或目标设计，并在文首标明状态。保留 README 作为总入口，正文文件名采用稳定的双位编号和主题名（如 01-architecture.md）。主文说明执行路径、责任和专题入口，子文档说明行为、失败边界及其代码或验收依据。新增专题使用空闲编号并挂回主文，避免为插入一篇文档重排已有编号。调查报告、迁移批次、实施计划、完成清单、复盘、draft/proposal 与未采纳方案不得留在该目录；进度写 `spec/issues/`，完整历史由 Git 保留。设计不得复制动态 inventory 或固定源码行号。
+- **Verify**：运行 `python3 scripts/check-feature-catalog.py` 检查编号唯一和从 README 可达，再核对每份设计状态；`rg -n '状态：.*(draft|proposal)|分批执行计划|完成清单|本轮仅分析|未采纳' docs/design` 后人工确认无过程文档。
 
 ### DOC-REFERENCE-001
 

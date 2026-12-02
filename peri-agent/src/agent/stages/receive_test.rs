@@ -384,7 +384,7 @@ async fn test_receive_user_input_delivery_keeps_identity_order_and_render_fifo()
     );
     let transcript = context.session.transcript.read();
     // 选中批次内部按 MQ 的 `enqueued_at, id` 排序，不按 dispatch 请求顺序重排
-    // （`docs/design/thread-mq.md` §3.2）。
+    // （`docs/design/14-thread-mq.md`「排序与选择」）。
     assert_eq!(
         transcript.entries()[0].message().id().as_uuid().to_string(),
         a.input_id,

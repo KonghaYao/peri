@@ -112,6 +112,7 @@ impl Fixture {
                 language: 0,
                 surface: EntrySurface::Message,
                 occurrence: BRIDGE_RESET_COUNTER.get(),
+                image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
             },
             grid: GridSpec::grid_for(width),
         }
@@ -485,6 +486,7 @@ root = Stack([Text("count=" + $count), Button("add", @Set($count, $count + 1))])
             language: 0,
             surface: EntrySurface::Message,
             occurrence: BRIDGE_RESET_COUNTER.get(),
+            image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
         },
         grid: GridSpec::grid_for(80),
     };

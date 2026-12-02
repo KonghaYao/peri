@@ -1,7 +1,7 @@
 # TUI 面板架构重构（active）
 
 - 状态：进行中；批次 A→G 全部在本次授权范围内推进，按批次提交并如实标注未完成项。
-- 设计：[docs/design/tui-panel-architecture.md](../../docs/design/tui-panel-architecture.md)
+- 设计：[面板与交互](../../docs/design/52-tui-panels.md)
 - 来源方案：用户批准的《peri-tui 面板架构重构方案》（A→G 批次；本次授权的唯一方案口径）。
 - 分支：`refactor/tui-panel-architecture`（从 `56a8ccd8d` 用 `git switch --no-track` 建立，无 upstream）。
 
@@ -185,7 +185,7 @@
 | `6ce250fe5` | `panels/shared/list` 共享列表视口（`ListMetrics`/`ListViewport`/`content_rows`）；`panel_height`/`panel_content_rows` 抽出为唯一权威；Hooks 面板接入 |
 | `af32b490d` | MCP 面板接入共享视口；详情改稳定身份（server 名）并由 `use_effect` 收敛；点击进详情；`mcp.rs` 拆出 `mcp/detail.rs`、`mcp/tests.rs`（提交消息只写了拆分，迁移内容同属该提交） |
 | `c43d537d7` | `McpEventCtx` 收敛事件入口签名；`hooks_test` 探针类型别名 |
-| `753ca0fda` | 目标设计 `docs/design/tui-panel-architecture.md`、本 issue、`peri-tui/CLAUDE.md` 不变量与路由同步 |
+| `753ca0fda` | 目标设计 `docs/design/52-tui-panels.md`、本 issue、`peri-tui/CLAUDE.md` 不变量与路由同步 |
 | `0f3015a18` | Memory 面板接入共享视口（删写死可见项、具名 `handle_memory_event`、滚动区域与命中同源、编辑器打开测试接缝） |
 | `4c79289b2` | Cron 面板：确认删除改为持有 `job.id`、确认态一次性清除的完成门、目标消失不删、事件入口具名化 + 动作出口可注入、区域同源 |
 | `51f4b01b2` | issue 文档同步批次 C/D 进度与决策记录（上一轮） |

@@ -58,7 +58,7 @@ Compact 的三项环境变量在宿主装配时覆盖 `config.compact`；Agent �
 {"mcpServers":{"peri":{"env":{"PERI_ARTIFACTS_URL":"${ARTIFACT_ENDPOINT}","PERI_ARTIFACTS_TOKEN":"${ARTIFACT_SECRET}"}}}}
 ```
 
-`${…}` 由 MCP 配置加载器展开。旧 `mcpServers.artifact.env` 仅在 legacy 装配生效，默认 v5 不迁移它；未配置有效 URL 时会使用公共默认服务。Web 能力启用时，v5 兼容读取旧 `mcpServers.web.env`，同名键优先使用 `peri.env`。外部 Artifact MCP 子进程使用它自己的 `env`。边界见 [v5 装配](../design/mcp-v5-single-exit.md) 和 [Artifact 操作参考](../reference/artifact-remote-storage.md)。
+`${…}` 由 MCP 配置加载器展开。旧 `mcpServers.artifact.env` 仅在 legacy 装配生效，默认 v5 不迁移它；未配置有效 URL 时会使用公共默认服务。Web 能力启用时，v5 兼容读取旧 `mcpServers.web.env`，同名键优先使用 `peri.env`。外部 Artifact MCP 子进程使用它自己的 `env`。边界见 [v5 装配](../design/23-mcp-builtin-routing.md) 和 [Artifact 操作参考](../reference/artifact-remote-storage.md)。
 
 ## Langfuse 与日志
 
@@ -126,7 +126,7 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
-| `PERI_SWARM_VAULTS_ENABLED` | Vaults 启动门控，默认 `false`；接受 `1/true/yes/on`、`0/false/no/off`，非法值拒绝启动。开启时核验非空密文的 key ID、强制现有 gateway listener 使用 TLS，并要求在打开数据库前通过 TLS 配置与上一运行周期停止探针。关闭时不读主密钥值或 TLS 文件、不访问私桥，状态库仍初始化或升级到 v2。 | `peri-swarm/src/config_vaults.rs`、`peri-swarm/src/bootstrap_vaults.rs` |
+| `PERI_SWARM_VAULTS_ENABLED` | Vaults 启动门控，默认 `false`；接受 `1/true/yes/on`、`0/false/no/off`，非法值拒绝启动。开启时核验非空密文的 key ID、强制现有 gateway listener 使用 TLS，并要求在打开数据库前通过 TLS 配置与上一运行周期停止探针。关闭时不读主密钥值或 TLS 文件、不访问私桥，状态库仍初始化或升级到当前 schema 版本（v3）。 | `peri-swarm/src/config_vaults.rs`、`peri-swarm/src/bootstrap_vaults.rs` |
 | `PERI_SWARM_VAULT_KEY_ENV` | 当前主密钥的变量**名**，默认 `PERI_SWARM_VAULT_KEY`；目标值仅在启用启动或离线 `vault-rekey` 时读取。 | `peri-swarm/src/config_vaults.rs` |
 | `PERI_SWARM_VAULT_NEXT_KEY_ENV` | 下一把主密钥的变量**名**，无默认；仅离线 `vault-rekey` 读取，必须与当前目标不同。 | `peri-swarm/src/config_vaults.rs` |
 | `PERI_SWARM_BUN_VAULT_SOCKET` | Rust 与 Bun 共用的绝对 Unix socket 路径，默认 `/run/peri-vault/v.sock`；同 UID、私有父目录 `0700`、socket `0600`。Bun 在显式配置路径时要求已有桥 Bearer；使用默认路径时还要求默认私有目录已存在。网关专用会话与离线 `vault-drain` 只走此私桥。 | `peri-swarm/src/bootstrap_vaults.rs`、`npm-packages/peri-sandbox/src/swarm/main.ts` |
@@ -137,6 +137,16 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 启用网关时按既有桥配置提供普通 `PERI_SWARM_BUN_BASE_URL` 和桥 Bearer，两条桥的路由仍隔离。离线 `vault-drain` 只读取 `PERI_SWARM_STATE_STORE`、上述 socket 路径与直接注入的 `PERI_SWARM_BUN_TOKEN`，不继承网关的 Bearer 变量名选择器。专用会话未获发布许可；停用、满表和跨 owner 排空边界见 [Swarm 运维说明](../../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放)。
 
 `PERI_SWARM_VAULT_TEST_*` 仅供 [隔离验收 overlay](../../deploy/docker-compose.vaults-test.yml) 选定项目、入口端口、候选镜像、settings 路径与回收时长，不由生产部署或应用读取。
+
+## Swarm Automations
+
+| 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
+| --- | --- | --- |
+| `PERI_SWARM_AUTOMATIONS_ENABLED` | 自动化 HTTP 与调度开关，默认 `true`；接受 `1/true/yes/on`、`0/false/no/off`，非法值拒绝启动。关闭时全部 automation 路由先于 body 解析返回 `503 automations_disabled`，且不 spawn 调度任务；Agents 与模板仍可用。 | `peri-swarm/src/config_automations.rs`、`peri-swarm/src/http/automations.rs`、`peri-swarm/src/bootstrap.rs` |
+| `PERI_SWARM_AUTOMATION_TICK_MS` | 调度 tick 间隔，默认 `1000`，有效范围 `100..=60000`；非法或越界拒绝启动。 | `peri-swarm/src/config_automations.rs`、`peri-swarm/src/scheduler/mod.rs` |
+| `PERI_SWARM_AUTOMATION_BATCH` | 每 tick 领取的到期计划与 invocation 上限，默认 `16`，有效范围 `1..=64`。 | 同上 |
+| `PERI_SWARM_AUTOMATION_LEASE_SECS` | 一个副本持有已领取 invocation 的租约秒数，默认 `120`，有效范围 `10..=3600`；过期后可被其他副本重抢。 | 同上 |
+| `PERI_SWARM_AUTOMATION_MAX_ATTEMPTS` | 可重试投递失败的最大尝试次数，默认 `5`，有效范围 `1..=20`；超限写 `failed delivery_attempts_exhausted`。 | 同上 |
 
 ## 动态环境变量入口
 

@@ -103,17 +103,28 @@ pub(super) struct ViewportAnchor {
     identity: UnitIdentity,
     slot: usize,
     rows: AnchorRows,
+    /// 单元内的图片语义位置：历史前插与图片同帧长高时，裸视觉行偏移会落到
+    /// 图片内部/错位；有图片语义时按图片序号 + 相对行重定位（同 [`ReadingAnchor`]）。
+    ///
+    /// 只在图片相关的捕获结果上填写；认不出图片时保持 `None`，沿用旧位移。
+    image: Option<ReadingPosition>,
 }
 
 impl ViewportAnchor {
     /// 发布**前**的锚点：从当前（旧）布局里取视口顶行所在单元的身份与单元内位移。
     ///
+    /// `caches` 提供图片语义（图片序号 + 相对行）；传空切片等价于只看单元身份。
     /// 取不到时返回 `None`（不补偿）：索引还没有内容（首帧）、`scroll_y` 越过 core 视觉
     /// 总行数（含跟随态 `usize::MAX` 哨兵、视口停在 SCROLL_PADDING / footer 段）、
     /// 或槽位与单元对不上（索引早于当帧快照）。
-    pub(super) fn capture(index: &SlotIndex, scroll_y: usize) -> Option<Self> {
+    pub(super) fn capture(
+        index: &SlotIndex,
+        scroll_y: usize,
+        caches: &[VmCacheSlot],
+    ) -> Option<Self> {
         let items = index.canonical_items()?;
-        let slot = index.visual_lookup(scroll_y)?.slot_index;
+        let lookup = index.visual_lookup(scroll_y)?;
+        let slot = lookup.slot_index;
         let vm = items.get(slot)?;
         if is_turn_divider(vm) {
             let prompt = slot + 1;
@@ -125,12 +136,34 @@ impl ViewportAnchor {
                 identity: identity_of(user),
                 slot: prompt,
                 rows: AnchorRows::BeforePrompt(distance),
+                image: None,
             });
         }
+        let rows = scroll_y.checked_sub(index.slot_visual_start(slot)?)?;
+        let image = caches.get(slot).and_then(|cache| {
+            if cache.wrap_map.is_empty() {
+                return None;
+            }
+            // `rows` 是单元内的视觉偏移；图片语义里的 `row` 是**逻辑行内**的视觉
+            // 偏移（与 [`ReadingAnchor::capture`] 同口径）。目标逻辑行上方有折行
+            // 时两者不相等——直接把单元偏移当成行内偏移会让图片内锚点偏到图片
+            // 底部（重排后丢失与图片顶部的距离）。
+            let row_in_line = cache
+                .wrap_map
+                .get(lookup.local_logical)
+                .map_or(rows, |line| rows.saturating_sub(line.visual_start));
+            match capture_position(cache, lookup.local_logical, row_in_line) {
+                position @ (ReadingPosition::Image { .. }
+                | ReadingPosition::AfterImage { .. }
+                | ReadingPosition::BeforeImage { .. }) => Some(position),
+                _ => None,
+            }
+        });
         Some(Self {
             identity: identity_of(vm),
             slot,
-            rows: AnchorRows::Inside(scroll_y.checked_sub(index.slot_visual_start(slot)?)?),
+            rows: AnchorRows::Inside(rows),
+            image,
         })
     }
 
@@ -138,7 +171,7 @@ impl ViewportAnchor {
     ///
     /// 命中唯一槽位 → `Some(新起点 + 单元内位移)`；命中 0 个（身份消失）或 ≥2 个
     /// （身份歧义）→ `None`（不补偿，安全方向）。
-    pub(super) fn relocate(&self, index: &SlotIndex) -> Option<usize> {
+    pub(super) fn relocate(&self, index: &SlotIndex, caches: &[VmCacheSlot]) -> Option<usize> {
         let items = index.canonical_items()?;
         let mut hit: Option<usize> = None;
         {
@@ -164,7 +197,7 @@ impl ViewportAnchor {
             );
             return None;
         };
-        self.target_offset(index, slot)
+        self.target_offset(index, slot, caches)
     }
 
     /// When the measured run survives, its old slot is an exact candidate in the new
@@ -190,13 +223,27 @@ impl ViewportAnchor {
         self.identity
             .is(index.canonical_items()?.get(slot)?)
             .then_some(())?;
-        self.target_offset(index, slot)
+        self.target_offset(index, slot, caches)
     }
 
-    fn target_offset(&self, index: &SlotIndex, slot: usize) -> Option<usize> {
+    fn target_offset(
+        &self,
+        index: &SlotIndex,
+        slot: usize,
+        caches: &[VmCacheSlot],
+    ) -> Option<usize> {
         let start = index.slot_visual_start(slot)?;
         match self.rows {
-            AnchorRows::Inside(rows) => Some(start.saturating_add(rows)),
+            AnchorRows::Inside(rows) => {
+                // 图片语义优先：图片长高/变矮后仍落在同一相对行。认不出图片
+                // （被移除/重排）时沿用旧位移，保持「不补偿也不误动」的方向。
+                let image = self.image.as_ref().and_then(|position| {
+                    caches
+                        .get(slot)
+                        .and_then(|cache| relocate_image_position(position, cache))
+                });
+                Some(start.saturating_add(image.unwrap_or(rows)))
+            }
             AnchorRows::BeforePrompt(rows) => {
                 let divider = slot.checked_sub(1)?;
                 let target = start.checked_sub(rows)?;
@@ -243,6 +290,30 @@ enum ReadingPosition {
         distance: usize,
         row: usize,
     },
+    /// 顶行落在内联图片占位内：按「图片在消息中的位置」定位。
+    ///
+    /// 图片高度会随编码完成/字体变化而改变；记录图片序号与图片内行偏移，
+    /// 重建后在**新图片高度**内重查，避免把图片首行误当成正文行索引。
+    Image {
+        /// 消息内第几张内联图片（按渲染顺序，0 起）。
+        ordinal: usize,
+        /// 图片内的视觉行偏移。
+        row: usize,
+    },
+    /// 顶行在图片之后：记录与图片末尾的距离，图片高度变化后仍然稳定。
+    AfterImage {
+        ordinal: usize,
+        /// 顶行在图片之后第几行（0 = 图片后第一行）。
+        distance: usize,
+        row: usize,
+    },
+    /// 顶行在图片之前：记录与图片起点的距离。
+    BeforeImage {
+        ordinal: usize,
+        /// 顶行在图片起点之前第几行（1 = 紧邻图片上一行）。
+        distance: usize,
+        row: usize,
+    },
     Line {
         /// 无围栏消息里的逻辑行号。
         index: usize,
@@ -256,6 +327,139 @@ enum ReadingPosition {
 pub(super) struct ReadingAnchor {
     identity: UnitIdentity,
     position: ReadingPosition,
+}
+
+/// 图片占位的逻辑范围：序号 + 起始逻辑行 + 行数（未就绪标签行数为标签行数）。
+fn image_ranges(cache: &VmCacheSlot) -> Vec<(usize, usize, usize)> {
+    cache
+        .image_anchors
+        .iter()
+        .enumerate()
+        .map(|(ordinal, anchor)| (ordinal, anchor.logical_idx, anchor.logical_rows))
+        .collect()
+}
+
+/// 捕获顶行的阅读位置：优先围栏/图片内部语义，其次最近的边界。
+///
+/// 图片与围栏都会随异步内容改变高度；只记录逻辑行号会在图片长高后落到
+/// 图片内部。因此边界锚点保存「距图片/围栏的距离」，重建后仍指向同一正文行。
+fn capture_position(cache: &VmCacheSlot, local: usize, row: usize) -> ReadingPosition {
+    let images = image_ranges(cache);
+    if let Some((ordinal, start, _)) = images
+        .iter()
+        .copied()
+        .find(|(_, start, rows)| local >= *start && local < start.saturating_add(*rows))
+    {
+        let start_visual = cache
+            .wrap_map
+            .get(start)
+            .map(|line| line.visual_start)
+            .unwrap_or(start);
+        let local_visual = cache
+            .wrap_map
+            .get(local)
+            .map(|line| line.visual_start)
+            .unwrap_or(local);
+        return ReadingPosition::Image {
+            ordinal,
+            row: local_visual
+                .saturating_sub(start_visual)
+                .saturating_add(row),
+        };
+    }
+    if let Some(span) = cache
+        .mermaid_fences
+        .iter()
+        .find(|span| span.logical.contains(&local))
+    {
+        return ReadingPosition::Fence {
+            key: span.key.clone(),
+            offset: local.saturating_sub(span.logical.start),
+            row,
+        };
+    }
+    // 最近的前置边界：图片末尾或围栏末尾（距离相同优先围栏，保持旧行为）。
+    let before_fence = cache
+        .mermaid_fences
+        .iter()
+        .rev()
+        .find(|span| span.logical.end <= local)
+        .map(|span| local.saturating_sub(span.logical.end));
+    let before_image = images
+        .iter()
+        .rev()
+        .find(|(_, start, rows)| start.saturating_add(*rows) <= local)
+        .map(|(ordinal, start, rows)| {
+            (
+                (*ordinal),
+                local.saturating_sub(start.saturating_add(*rows)),
+            )
+        });
+    match (before_fence, before_image) {
+        (Some(fence), Some((ordinal, image))) if image < fence => {
+            return ReadingPosition::AfterImage {
+                ordinal,
+                distance: image,
+                row,
+            };
+        }
+        (Some(_), _) => {
+            let span = cache
+                .mermaid_fences
+                .iter()
+                .rev()
+                .find(|span| span.logical.end <= local)
+                .expect("before_fence 已确认存在");
+            return ReadingPosition::AfterFence {
+                key: span.key.clone(),
+                distance: local.saturating_sub(span.logical.end),
+                row,
+            };
+        }
+        (None, Some((ordinal, image))) => {
+            return ReadingPosition::AfterImage {
+                ordinal,
+                distance: image,
+                row,
+            };
+        }
+        (None, None) => {}
+    }
+    // 最近的后置边界。
+    let after_fence = cache
+        .mermaid_fences
+        .iter()
+        .find(|span| span.logical.start > local)
+        .map(|span| span.logical.start - local);
+    let after_image = images
+        .iter()
+        .find(|(_, start, _)| *start > local)
+        .map(|(ordinal, start, _)| (*ordinal, start - local));
+    match (after_fence, after_image) {
+        (Some(fence), Some((ordinal, image))) if image < fence => ReadingPosition::BeforeImage {
+            ordinal,
+            distance: image,
+            row,
+        },
+        (Some(_), _) => {
+            let span = cache
+                .mermaid_fences
+                .iter()
+                .find(|span| span.logical.start > local)
+                .expect("after_fence 已确认存在");
+            ReadingPosition::BeforeFence {
+                key: span.key.clone(),
+                distance: span.logical.start - local,
+                row,
+            }
+        }
+        (None, Some((ordinal, image))) => ReadingPosition::BeforeImage {
+            ordinal,
+            distance: image,
+            row,
+        },
+        (None, None) => ReadingPosition::Line { index: local, row },
+    }
 }
 
 impl ReadingAnchor {
@@ -274,38 +478,7 @@ impl ReadingAnchor {
         }
         let row = scroll_y.saturating_sub(lookup.global_visual_start);
         let local = lookup.local_logical;
-        let fences = &cache.mermaid_fences;
-        let position = fences
-            .iter()
-            .find_map(|span| {
-                if span.logical.contains(&local) {
-                    Some(ReadingPosition::Fence {
-                        key: span.key.clone(),
-                        offset: local.saturating_sub(span.logical.start),
-                        row,
-                    })
-                } else if span.logical.start > local {
-                    Some(ReadingPosition::BeforeFence {
-                        key: span.key.clone(),
-                        distance: span.logical.start - local,
-                        row,
-                    })
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                fences
-                    .iter()
-                    .rev()
-                    .find(|span| span.logical.end <= local)
-                    .map(|span| ReadingPosition::AfterFence {
-                        key: span.key.clone(),
-                        distance: local.saturating_sub(span.logical.end),
-                        row,
-                    })
-            })
-            .unwrap_or(ReadingPosition::Line { index: local, row });
+        let position = capture_position(cache, local, row);
         Some(Self {
             identity: identity_of(vm),
             position,
@@ -335,6 +508,9 @@ impl ReadingAnchor {
         };
         let start = index.slot_visual_start(slot)?;
         let cache = caches.get(slot)?;
+        if let Some(target) = relocate_image_position(&self.position, cache) {
+            return Some(start.saturating_add(target));
+        }
         let logical = self.position.resolve(cache)?;
         let line = cache.wrap_map.get(logical)?;
         let row = self.position.row();
@@ -347,13 +523,95 @@ impl ReadingAnchor {
     }
 }
 
+/// 图片相关锚点在**新布局**里的槽内视觉行；非图片锚点返回 `None`。
+///
+/// 图片序号认不出（图片被移除/重排）时不补偿，交给调用方保持原偏移。
+fn relocate_image_position(position: &ReadingPosition, cache: &VmCacheSlot) -> Option<usize> {
+    let (ordinal, mode) = match position {
+        ReadingPosition::Image { ordinal, row } => {
+            (*ordinal, ImageAnchorMode::Inside { row: *row })
+        }
+        ReadingPosition::AfterImage {
+            ordinal,
+            distance,
+            row,
+        } => (
+            *ordinal,
+            ImageAnchorMode::After {
+                distance: *distance,
+                row: *row,
+            },
+        ),
+        ReadingPosition::BeforeImage {
+            ordinal,
+            distance,
+            row,
+        } => (
+            *ordinal,
+            ImageAnchorMode::Before {
+                distance: *distance,
+                row: *row,
+            },
+        ),
+        _ => return None,
+    };
+    let anchor = cache.image_anchors.get(ordinal)?;
+    let image_start = cache.wrap_map.get(anchor.logical_idx)?.visual_start;
+    let rows = anchor.logical_rows;
+    match mode {
+        ImageAnchorMode::Inside { row } => {
+            let end = if anchor.logical_idx.saturating_add(rows) < cache.wrap_map.len() {
+                cache.wrap_map[anchor.logical_idx.saturating_add(rows)].visual_start
+            } else {
+                cache
+                    .wrap_map
+                    .last()
+                    .map(|line| line.visual_end)
+                    .unwrap_or(image_start)
+            };
+            let height = end.saturating_sub(image_start).max(1);
+            Some(image_start.saturating_add(row.min(height.saturating_sub(1))))
+        }
+        ImageAnchorMode::After { distance, row } => {
+            let logical = anchor
+                .logical_idx
+                .saturating_add(rows)
+                .saturating_add(distance);
+            visual_line(cache, logical, row)
+        }
+        ImageAnchorMode::Before { distance, row } => {
+            let logical = anchor.logical_idx.checked_sub(distance)?;
+            visual_line(cache, logical, row)
+        }
+    }
+}
+
+/// 逻辑行的视觉起点 + 行内偏移（钳制在该逻辑行的视觉高度内）。
+fn visual_line(cache: &VmCacheSlot, logical: usize, row: usize) -> Option<usize> {
+    let line = cache.wrap_map.get(logical)?;
+    let height = line.visual_end.saturating_sub(line.visual_start).max(1);
+    Some(
+        line.visual_start
+            .saturating_add(row.min(height.saturating_sub(1))),
+    )
+}
+
+enum ImageAnchorMode {
+    Inside { row: usize },
+    After { distance: usize, row: usize },
+    Before { distance: usize, row: usize },
+}
+
 impl ReadingPosition {
     fn fence_key(&self) -> Option<&MermaidFenceKey> {
         match self {
             Self::Fence { key, .. }
             | Self::AfterFence { key, .. }
             | Self::BeforeFence { key, .. } => Some(key),
-            Self::Line { .. } => None,
+            Self::Image { .. }
+            | Self::AfterImage { .. }
+            | Self::BeforeImage { .. }
+            | Self::Line { .. } => None,
         }
     }
 
@@ -362,6 +620,9 @@ impl ReadingPosition {
             Self::Fence { row, .. }
             | Self::AfterFence { row, .. }
             | Self::BeforeFence { row, .. }
+            | Self::Image { row, .. }
+            | Self::AfterImage { row, .. }
+            | Self::BeforeImage { row, .. }
             | Self::Line { row, .. } => *row,
         }
     }
@@ -391,6 +652,8 @@ impl ReadingPosition {
                 Some(clamp(span.logical.start.saturating_sub(*distance)))
             }
             Self::Line { index, .. } => Some(clamp(*index)),
+            // 图片位置由 `relocate_image_position` 单独按图片序号解析。
+            Self::Image { .. } | Self::AfterImage { .. } | Self::BeforeImage { .. } => None,
         }
     }
 }

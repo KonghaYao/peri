@@ -338,7 +338,7 @@ struct ItemSpan {
 ///
 /// 绘制与命中共用同一次测量。Agent 面板行高可变（长 provider/cwd 值经
 /// `Wrap{trim:false}` 折成多行），固定行高的 `ListMetrics` / `ListViewport` 表达不了，
-/// 故不接入公共列表组件（`docs/design/tui-panel-architecture.md` 允许可变行高与无列表
+/// 故不接入公共列表组件（`docs/design/52-tui-panels.md` 允许可变行高与无列表
 /// 的只读面板不接入），改由这里给出实测区间。
 struct PanelBody {
     lines: Vec<Line<'static>>,

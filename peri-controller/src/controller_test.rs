@@ -1,6 +1,6 @@
 //! Controller 控制面契约测试（Seam 2：`docs/top-level.md` §6/§9）。
 //!
-//! 只测外部行为不测实现细节（`docs/design/testing-standards.md` P0 分层）：
+//! 只测外部行为不测实现细节（`docs/standards/testing.md`「测试优先级分层」）：
 //! - 控制面五步：lite params → pick Resources → pick Runtime → run Session → 消费事件
 //! - cancel 转发：按 (session_id, turn_id, attempt_id) 三元组定位，幂等判定归 Agent
 //! - 会话生命周期面：join（deadline）/ destroy（§9 六阶段编排 + drain 投递）/ 枚举

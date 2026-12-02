@@ -418,7 +418,7 @@ impl McpClientPool {
         // 从本会话的 server 集合中移除，使它既不连接、也不进入 System 依赖
         // 清单（readiness 的 `await_system_connections` 按 pool 级配置判定，
         // 留下条目但跳过连接会造成启动 fatal）。特例仅按实例名精确匹配，
-        // 不改变共享关闭机制本身（见 docs/design/workflow-mcp.md §4.4）。
+        // 不改变共享关闭机制本身（见 docs/design/31-workflow-mcp.md「一次任务如何完成」）。
         if let Some(context) = pool.builtin_instance_context() {
             if context.closed.contains("workflow") {
                 config.mcp_servers.remove("workflow");

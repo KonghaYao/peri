@@ -26,6 +26,7 @@ fn context() -> EntryRenderContext {
         language: crate::kit::atoms::LANG_VERSION.get(),
         surface: EntrySurface::Message,
         occurrence: 0,
+        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
     }
 }
 
@@ -95,7 +96,7 @@ fn screen_row(index: &SlotIndex, slot: usize, offset: usize) -> isize {
 fn capture_and_relocate_keep_the_anchored_unit_on_its_screen_row() {
     // 发布前：`[继承前缀(1 行), 自有(5 行)]`，视口顶行（scroll_y=3）落在自有单元内。
     let before = index(vec![bubble("继承"), bubble("own")], &[1, 5]);
-    let anchor = ViewportAnchor::capture(&before, 3).expect("锚点可取");
+    let anchor = ViewportAnchor::capture(&before, 3, &[]).expect("锚点可取");
     assert_eq!(anchor.offset_within_unit(), 2, "3 − 单元起始 1");
 
     // 发布后：更早条目（4 行）插到继承前缀之后 → 自有单元整体下推 4 行。
@@ -103,7 +104,7 @@ fn capture_and_relocate_keep_the_anchored_unit_on_its_screen_row() {
         vec![bubble("继承"), bubble("old"), bubble("own")],
         &[1, 4, 5],
     );
-    let target = anchor.relocate(&after).expect("身份在新窗口里唯一");
+    let target = anchor.relocate(&after, &[]).expect("身份在新窗口里唯一");
     assert_eq!(target, 5 + 2, "新起始 5 + 单元内位移 2");
     assert_eq!(
         screen_row(&after, 2, target),
@@ -121,7 +122,7 @@ fn capture_and_relocate_keep_the_anchored_unit_on_its_screen_row() {
 fn relocate_is_zero_when_the_inserted_block_is_below_the_viewport() {
     // 发布前：`[A(4), B(4), D(4)]`，视口顶行 0 在 A。
     let before = index(vec![bubble("a"), bubble("b"), bubble("d")], &[4, 4, 4]);
-    let anchor = ViewportAnchor::capture(&before, 0).expect("锚点可取");
+    let anchor = ViewportAnchor::capture(&before, 0, &[]).expect("锚点可取");
     assert_eq!(anchor.offset_within_unit(), 0);
 
     // 发布后：中间缺口页插到 B 之后 → A 的位置完全没变。
@@ -129,7 +130,7 @@ fn relocate_is_zero_when_the_inserted_block_is_below_the_viewport() {
         vec![bubble("a"), bubble("b"), bubble("mid"), bubble("d")],
         &[4, 4, 4, 4],
     );
-    let target = anchor.relocate(&after).expect("身份仍唯一");
+    let target = anchor.relocate(&after, &[]).expect("身份仍唯一");
     assert_eq!(target, 0, "A 仍在视觉行 0 → 重定位量 0（不动视口）");
     assert_eq!(screen_row(&after, 0, target), screen_row(&before, 0, 0));
 }
@@ -145,7 +146,7 @@ fn relocate_survives_neighbouring_tool_cards_collapsing_to_single_lines() {
         vec![tool_card("t1"), tool_card("t2"), bubble("tail")],
         &[3, 3, 3],
     );
-    let anchor = ViewportAnchor::capture(&before, 7).expect("锚点落在 tail 内");
+    let anchor = ViewportAnchor::capture(&before, 7, &[]).expect("锚点落在 tail 内");
     assert_eq!(anchor.offset_within_unit(), 1, "7 − tail 起始 6");
 
     // 发布后：两张工具卡分别收束为 1 行——槽位数不变，但上方高度减少。
@@ -153,7 +154,9 @@ fn relocate_survives_neighbouring_tool_cards_collapsing_to_single_lines() {
         vec![tool_card("t1"), tool_card("t2"), bubble("tail")],
         &[1, 1, 3],
     );
-    let target = anchor.relocate(&after).expect("tail 身份在新窗口里唯一");
+    let target = anchor
+        .relocate(&after, &[])
+        .expect("tail 身份在新窗口里唯一");
     assert_eq!(target, 2 + 1, "新起始 2 + 单元内位移 1");
     assert_eq!(
         screen_row(&after, 2, target),
@@ -169,26 +172,30 @@ fn relocate_survives_neighbouring_tool_cards_collapsing_to_single_lines() {
 #[serial_test::serial]
 fn relocate_refuses_when_identity_is_missing_or_ambiguous() {
     let before = index(vec![bubble("继承"), bubble("own")], &[1, 5]);
-    let anchor = ViewportAnchor::capture(&before, 3).expect("锚点可取");
+    let anchor = ViewportAnchor::capture(&before, 3, &[]).expect("锚点可取");
 
     // 身份消失（rewind 替换 / 单元被移除）。
     let gone = index(vec![bubble("继承"), bubble("replaced")], &[1, 5]);
-    assert_eq!(anchor.relocate(&gone), None, "身份不在新窗口 → 不补偿");
+    assert_eq!(anchor.relocate(&gone, &[]), None, "身份不在新窗口 → 不补偿");
 
     // 身份歧义（新窗口里出现两个内容完全相同的单元）→ 不猜。
     let ambiguous = index(
         vec![bubble("继承"), bubble("own"), bubble("own")],
         &[1, 5, 5],
     );
-    assert_eq!(anchor.relocate(&ambiguous), None, "身份不唯一 → 不补偿");
+    assert_eq!(
+        anchor.relocate(&ambiguous, &[]),
+        None,
+        "身份不唯一 → 不补偿"
+    );
 
     // 空窗口（索引还没有内容）→ 不补偿。
     assert_eq!(
-        ViewportAnchor::capture(&SlotIndex::default(), 0),
+        ViewportAnchor::capture(&SlotIndex::default(), 0, &[]),
         None,
         "首帧 / 无快照 → 锚点取不到"
     );
-    assert_eq!(anchor.relocate(&SlotIndex::default()), None);
+    assert_eq!(anchor.relocate(&SlotIndex::default(), &[]), None);
 }
 
 /// 锚点单元在新布局里变矮到装不下原位移：不夹取、不额外补偿（有意保留的语义，
@@ -197,12 +204,12 @@ fn relocate_refuses_when_identity_is_missing_or_ambiguous() {
 #[serial_test::serial]
 fn relocate_does_not_clamp_a_within_unit_offset_that_outgrew_the_unit() {
     let before = index(vec![bubble("big")], &[10]);
-    let anchor = ViewportAnchor::capture(&before, 9).expect("锚点可取");
+    let anchor = ViewportAnchor::capture(&before, 9, &[]).expect("锚点可取");
     assert_eq!(anchor.offset_within_unit(), 9);
 
     let after = index(vec![bubble("big")], &[2]);
     assert_eq!(
-        anchor.relocate(&after),
+        anchor.relocate(&after, &[]),
         Some(9),
         "位移原样保留（视口顶行落到单元之外），不在重定位里偷偷夹取"
     );
@@ -419,6 +426,85 @@ fn reading_anchor_finds_the_same_paragraph_after_80_40_80_roundtrip() {
     );
 }
 
+/// 图片占位上的阅读位置：图片长高/变矮后仍落在图片内同一相对位置。
+#[test]
+#[serial_test::serial]
+fn reading_anchor_keeps_the_image_row_when_image_grows() {
+    let (before, mut before_cache) = reading_index(10, "text");
+    before_cache.image_anchors = vec![image_anchor(2, 3)];
+    let anchor = ReadingAnchor::capture(&before, 3, &[before_cache]).expect("image anchor");
+
+    let (grown, mut grown_cache) = reading_index(16, "text");
+    grown_cache.image_anchors = vec![image_anchor(2, 8)];
+    assert_eq!(
+        anchor.relocate(&grown, &[grown_cache]),
+        Some(3),
+        "图片内第 1 行在长高后仍是第 1 行"
+    );
+}
+
+/// 图片之后的正文：图片长高时按「距图片末尾的距离」重定位，不落到图片内部。
+#[test]
+#[serial_test::serial]
+fn reading_anchor_keeps_text_after_an_image_when_image_grows() {
+    let (before, mut before_cache) = reading_index(10, "text");
+    before_cache.image_anchors = vec![image_anchor(2, 2)];
+    // 原顶行 = 图片后第一行（逻辑 4）。
+    let anchor = ReadingAnchor::capture(&before, 4, &[before_cache]).expect("after-image anchor");
+
+    let (grown, mut grown_cache) = reading_index(16, "text");
+    grown_cache.image_anchors = vec![image_anchor(2, 8)];
+    assert_eq!(
+        anchor.relocate(&grown, &[grown_cache]),
+        Some(10),
+        "图片占 2..10 后，原正文行移动到 10，而不是留在 4（图片内部）"
+    );
+}
+
+/// 图片之前的正文：图片整体因前文变化而下移时，仍保持与图片的固定距离。
+#[test]
+#[serial_test::serial]
+fn reading_anchor_keeps_text_before_an_image_when_image_shifts() {
+    let (before, mut before_cache) = reading_index(12, "text");
+    before_cache.image_anchors = vec![image_anchor(6, 2)];
+    let anchor = ReadingAnchor::capture(&before, 3, &[before_cache]).expect("before-image anchor");
+
+    let (shifted, mut shifted_cache) = reading_index(16, "text");
+    shifted_cache.image_anchors = vec![image_anchor(8, 2)];
+    assert_eq!(
+        anchor.relocate(&shifted, &[shifted_cache]),
+        Some(5),
+        "图片起点从 6 移到 8，图片前第 3 行跟着移到 5"
+    );
+}
+
+/// 图片变矮时图片内偏移钳制到新高度，不越出图片。
+#[test]
+#[serial_test::serial]
+fn reading_anchor_clamps_image_row_when_image_shrinks() {
+    let (before, mut before_cache) = reading_index(12, "text");
+    before_cache.image_anchors = vec![image_anchor(2, 6)];
+    let anchor = ReadingAnchor::capture(&before, 7, &[before_cache]).expect("image anchor");
+
+    let (shrunk, mut shrunk_cache) = reading_index(10, "text");
+    shrunk_cache.image_anchors = vec![image_anchor(2, 2)];
+    assert_eq!(
+        anchor.relocate(&shrunk, &[shrunk_cache]),
+        Some(3),
+        "原图片内第 5 行钳到新图片最后一行"
+    );
+}
+
+fn image_anchor(
+    logical_idx: usize,
+    logical_rows: usize,
+) -> crate::kit::message_area::render::ImageAnchor {
+    crate::kit::message_area::render::ImageAnchor {
+        logical_idx,
+        logical_rows,
+    }
+}
+
 #[test]
 #[serial_test::serial]
 fn divider_offsets_require_the_same_unambiguous_following_prompt_and_decoration() {
@@ -443,18 +529,117 @@ fn divider_offsets_require_the_same_unambiguous_following_prompt_and_decoration(
         &[3, 2, 4, 2, 1],
     );
     for row in 0..2 {
-        let anchor = ViewportAnchor::capture(&before, 4 + row).unwrap();
-        assert_eq!(anchor.relocate(&after), Some(9 + row));
+        let anchor = ViewportAnchor::capture(&before, 4 + row, &[]).unwrap();
+        assert_eq!(anchor.relocate(&after, &[]), Some(9 + row));
     }
-    let anchor = ViewportAnchor::capture(&before, 4).unwrap();
+    let anchor = ViewportAnchor::capture(&before, 4, &[]).unwrap();
     let ambiguous = index(
         vec![divider(), bubble("target"), divider(), bubble("target")],
         &[2, 1, 2, 1],
     );
-    assert_eq!(anchor.relocate(&ambiguous), None);
+    assert_eq!(anchor.relocate(&ambiguous, &[]), None);
     let lost_divider = index(vec![bubble("first"), bubble("target")], &[4, 1]);
-    assert_eq!(anchor.relocate(&lost_divider), None);
+    assert_eq!(anchor.relocate(&lost_divider, &[]), None);
     assert!(
-        ViewportAnchor::capture(&index(vec![bubble("first"), divider()], &[4, 2]), 4).is_none()
+        ViewportAnchor::capture(&index(vec![bubble("first"), divider()], &[4, 2]), 4, &[])
+            .is_none()
     );
+}
+
+/// 历史前插与图片同帧长高：单元内图片语义锚点替代裸视觉行偏移，
+/// 顶行保持在图片之后的同一正文行（不会落进长高后的图片内部）。
+#[test]
+#[serial_test::serial]
+fn viewport_anchor_keeps_text_after_image_grows_during_prepend() {
+    let (before, mut before_cache) = reading_index(10, "text");
+    before_cache.image_anchors = vec![image_anchor(2, 1)];
+    let before_caches = vec![before_cache];
+    // 顶行 4 = 图片（logical 2，占 1 行）之后第 1 行。
+    let anchor = ViewportAnchor::capture(&before, 4, &before_caches).expect("锚点");
+
+    // 发布后：更早历史前插 3 行，同一个单元的图片长到 6 行。
+    let (after, mut after_cache) = reading_index(13, "text");
+    after_cache.image_anchors = vec![image_anchor(2, 6)];
+    let after_caches = vec![after_cache];
+    assert_eq!(
+        anchor.relocate(&after, &after_caches),
+        Some(9),
+        "图片末尾 logical 8 + 距离 1 = logical 9"
+    );
+
+    // 没有图片缓存时退回旧位移（安全方向：不补偿也不误动）。
+    assert_eq!(anchor.relocate(&after, &[]), Some(4));
+}
+
+/// 折行（一个逻辑行占多视觉行）时：图片内锚点记录的是「图内视觉行」，不是单元
+/// 内视觉偏移。图片长高后视口仍落在图片内同一相对行，而不是被钳到图片底部。
+fn wrapped_index(
+    heights: &[usize],
+    text: &str,
+) -> (SlotIndex, super::super::vm_cache_slot::VmCacheSlot) {
+    let vm = TuiRenderUnit::TuiAssistantBubble(
+        TuiAssistantBubble {
+            started_at: None,
+            duration_ms: None,
+            text: text.to_string(),
+            reasoning: None,
+            message_id: Some("wrapped".to_string()),
+            content_hash: 7,
+        }
+        .into(),
+    );
+    let grid = GridSpec::grid_for(80);
+    let mut index = SlotIndex::default();
+    index.set_source(im::Vector::from(vec![vm]), grid, context(), 0);
+    let slot_lines: Vec<Line<'static>> = (0..heights.len())
+        .map(|line| Line::from(format!("line-{line}")))
+        .collect();
+    let mut visual = 0usize;
+    let map: Vec<WrappedLineInfo> = heights
+        .iter()
+        .enumerate()
+        .map(|(logical_idx, height)| {
+            let start = visual;
+            visual += height;
+            WrappedLineInfo {
+                logical_idx,
+                visual_start: start,
+                visual_end: visual,
+                slot_index: 0,
+            }
+        })
+        .collect();
+    index.set_slot(
+        0,
+        Arc::new(SlotLines::single(Arc::new(slot_lines))),
+        &map,
+        true,
+    );
+    let cache = super::super::vm_cache_slot::VmCacheSlot {
+        wrap_map: Arc::new(map),
+        ..Default::default()
+    };
+    (index, cache)
+}
+
+#[test]
+#[serial_test::serial]
+fn viewport_anchor_keeps_image_row_inside_a_wrapped_line() {
+    // 旧布局：逻辑行 0 折成 2 个视觉行；图片在逻辑行 2 起占 4 行（视觉 3..7）。
+    let (before, mut before_cache) = wrapped_index(&[2, 1, 1, 1, 1, 1, 1], "text");
+    before_cache.image_anchors = vec![image_anchor(2, 4)];
+    // 视口顶行落在图片内第 2 行（视觉行 5）；槽内偏移 5 ≠ 行内偏移 0。
+    let anchor = ViewportAnchor::capture(&before, 5, &[before_cache]).expect("锚点");
+
+    // 新布局：图片长到 8 行（视觉 3..11），起点不变。
+    let (after, mut after_cache) = wrapped_index(&[2, 1, 1, 1, 1, 1, 1, 1, 1, 1], "text");
+    after_cache.image_anchors = vec![image_anchor(2, 8)];
+    assert_eq!(
+        anchor.relocate(&after, &[after_cache]),
+        Some(5),
+        "图片起点 3 + 图内第 2 行；不得钳到图片底部"
+    );
+
+    // 没有图片缓存时仍退回旧位移（不补偿也不误动）。
+    assert_eq!(anchor.relocate(&after, &[]), Some(5));
 }

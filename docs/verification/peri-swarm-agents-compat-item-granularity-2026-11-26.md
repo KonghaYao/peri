@@ -4,7 +4,7 @@
 > 改动在本地 Compose 部署与 crate 测试中的证据，并逐项标出**未验证**范围；未验证项
 > 不构成验收。证据来自实施/部署报告与其中引用的 `/tmp` 回执，本轮未重跑部署。
 >
-> 相关契约：[peri-swarm.md §4.2 / §4.4 / §5.1 / §9](../design/peri-swarm.md)；
+> 相关契约：[事件日志与续读](../design/61-swarm-managed-api.md#事件日志与续读)；
 > [active spec](../../spec/issues/2026-11-26-swarm-event-log-granularity.md)。
 > C=2 官方文本 delta 的验收见[官方文本 delta 验收](peri-swarm-official-text-delta-2026-11-26.md)。
 
@@ -18,7 +18,7 @@
 | item 粒度与取消语义 | `72e832c58`（`877a638e2`、`530c137ea`、`56897e6ff`） | turn 终止按 item 合并落库；恢复行不归属旧 turn；取消 turn 落库失败保持 `cancelled` |
 | Agents API 兼容 D/B/E 与修复 | `a5b2a44a5`（`0de1aff23`、`eb25f446c`、`83f2171bc`、`50f088a0a`、`dd74864c5`）、`ed70b1cd0`（`937e0b629`）、`6f935edf6` | 官方 items 投影（D）、官方 cancel（B）、非 UUID 幂等键（E）、M-2/M-4 修复 |
 
-- 验收对象只有 `peri-swarm` 与两份契约文档（`docs/design/peri-swarm.md`、
+- 验收对象只有 `peri-swarm` 与两份契约文档（`docs/design/60-swarm-host.md`、
   `peri-swarm/README.md`）；未改 `deploy/**`、状态库 schema、`peri-swarm` 之外的运行时。
 - `6f935edf6` 相对 `ed70b1cd0` 只改 `peri-swarm/src/service/official_items_test.rs`
   （+49/−65），不改变运行时字节。
@@ -102,7 +102,7 @@
 | M-2 历史多代折叠 | 首条 complete 的 `text` + 其后 **delta** 帧；后续 complete 不追加 | `multi_generation_streams_project_the_first_completion_plus_late_deltas`、`assistant_appends_rows_after_the_first_complete_frame` | **只在 store 层构造历史行验证**（见 §4.2） |
 | M-3 SDK 游标 | `data[last].id` 为 `MAX(seq)`；未映射条目的跳过/重读按契约 | `items_pagination_test::sdk_data_cursor_skips_*` | 用例覆盖 |
 | M-5 回扫上限 | 每请求最多 8 次回扫；超限组只留 `items` 并 warn | `many_gaps_stop_at_the_lookback_cap_and_degrade_to_items_only` | 用例覆盖；常量不可配置 |
-| M-6 升级边界 | `ItemPage` 是 actor/gateway 共享 wire 类型；混版 `/items` → `502 upstream_unavailable`（`details.operation=swarm_actor`） | `docs/design/peri-swarm.md` §4.2；部署要求整体重启 | 文档契约；未做滚动混版实测 |
+| M-6 升级边界 | `ItemPage` 是 actor/gateway 共享 wire 类型；混版 `/items` → `502 upstream_unavailable`（`details.operation=swarm_actor`） | [旧版 Swarm 托管宿主](https://github.com/KonghaYao/peri/blob/3e3a2caa016c942f4c125b218b5e75f51d9e12ce/docs/design/peri-swarm.md#L171) §4.2；部署要求整体重启 | 文档契约；未做滚动混版实测 |
 
 ### 3.3 B：官方 cancel 与管理冲突
 

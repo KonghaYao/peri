@@ -6,7 +6,11 @@
 //! It never constructs a fake or branches on implementation type; S4 plugs in
 //! the actor-backed service through [`AppState`].
 
+mod agent_request;
+mod agents;
 mod auth;
+mod automation_request;
+mod automations;
 mod error;
 mod handlers;
 pub mod openai;
@@ -14,6 +18,8 @@ pub mod request;
 mod session_vaults;
 mod sse;
 mod telemetry;
+mod template_request;
+mod templates;
 mod vault_request;
 mod vaults;
 
@@ -25,7 +31,9 @@ use axum::routing::{get, post};
 use axum::Router;
 
 use crate::config::SwarmConfig;
+use crate::domain::SwarmError;
 use crate::service::SwarmService;
+use crate::store::{AgentStore, AutomationStore, SwarmStore, TemplateStore};
 use crate::telemetry::HttpTelemetry;
 use crate::vaults::VaultService;
 
@@ -49,6 +57,48 @@ pub struct AppState {
     /// `None` keeps both routes at a stated `404 passthrough_disabled`.
     openai_passthrough: Option<Arc<openai::OpenAiPassthrough>>,
     vaults: Option<Arc<VaultService>>,
+    /// Saved Agents / environment templates / automations registry.
+    ///
+    /// `None` keeps every registry route at `503 registry_unavailable`: the
+    /// process never fabricates an empty registry.
+    registry: Option<Arc<Registry>>,
+}
+
+/// The state store seen through the narrow Agents-registry ports.
+///
+/// The router receives the deployment's single `SwarmStore` handle; each
+/// surface asks for the port it needs so a store that does not implement one
+/// fails closed instead of falling back to the session tables.
+pub struct Registry {
+    store: Arc<dyn SwarmStore>,
+}
+
+impl Registry {
+    #[must_use]
+    pub fn new(store: Arc<dyn SwarmStore>) -> Self {
+        Self { store }
+    }
+
+    pub(crate) fn agents(&self) -> Result<&dyn AgentStore, SwarmError> {
+        self.store.swarm_agents().map_err(|error| {
+            tracing::warn!(error = %error, "agents registry port is unavailable");
+            SwarmError::registry_unavailable("agents")
+        })
+    }
+
+    pub(crate) fn templates(&self) -> Result<&dyn TemplateStore, SwarmError> {
+        self.store.swarm_templates().map_err(|error| {
+            tracing::warn!(error = %error, "environment template port is unavailable");
+            SwarmError::registry_unavailable("templates")
+        })
+    }
+
+    pub(crate) fn automations(&self) -> Result<&dyn AutomationStore, SwarmError> {
+        self.store.swarm_automations().map_err(|error| {
+            tracing::warn!(error = %error, "automation port is unavailable");
+            SwarmError::registry_unavailable("automations")
+        })
+    }
 }
 
 impl AppState {
@@ -60,7 +110,16 @@ impl AppState {
             telemetry: None,
             openai_passthrough: None,
             vaults: None,
+            registry: None,
         }
+    }
+
+    /// Attach the deployment's state store as the Agents registry. Without it
+    /// `/v1/agents` and the template routes answer `503 registry_unavailable`.
+    #[must_use]
+    pub fn with_registry(mut self, store: Arc<dyn SwarmStore>) -> Self {
+        self.registry = Some(Arc::new(Registry::new(store)));
+        self
     }
 
     /// Attach the resolved OpenAI-compatible passthrough. Without it the two
@@ -122,6 +181,14 @@ impl AppState {
     pub fn vaults(&self) -> Option<&Arc<VaultService>> {
         self.vaults.as_ref()
     }
+
+    /// Registry handle; a missing one is the stated `503 registry_unavailable`
+    /// (never an empty list).
+    pub(crate) fn registry(&self) -> Result<&Registry, SwarmError> {
+        self.registry
+            .as_deref()
+            .ok_or_else(|| SwarmError::registry_unavailable("registry"))
+    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -131,6 +198,7 @@ impl std::fmt::Debug for AppState {
             .field("telemetry", &self.telemetry.is_some())
             .field("openai_passthrough", &self.openai_passthrough.is_some())
             .field("vaults", &self.vaults.is_some())
+            .field("registry", &self.registry.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -171,8 +239,71 @@ pub fn build_router(state: AppState) -> Router {
                 .fallback(vaults::method_not_allowed),
         )
         .layer(DefaultBodyLimit::max(vaults::MAX_BODY_BYTES));
+    // Saved Agents registry and environment templates. These routes sit under
+    // the same Bearer gate and 8 MiB body limit as every other data route; an
+    // unsupported method on a registered path keeps the JSON error envelope
+    // instead of axum's empty `405`.
+    let registry_routes: Router<AppState> = Router::new()
+        .route(
+            "/v1/agents",
+            get(agents::list_agents)
+                .post(agents::create_agent)
+                .fallback(agents::method_not_allowed),
+        )
+        .route(
+            "/v1/agents/environments/templates",
+            get(templates::list_templates)
+                .post(templates::create_template)
+                .fallback(agents::method_not_allowed),
+        )
+        .route(
+            "/v1/agents/environments/templates/{environment_template_id}",
+            get(templates::get_template)
+                .post(templates::update_template)
+                .delete(templates::delete_template)
+                .fallback(agents::method_not_allowed),
+        )
+        .route(
+            "/v1/agents/automations",
+            get(automations::list_automations)
+                .post(automations::create_automation)
+                .fallback(agents::method_not_allowed),
+        )
+        .route(
+            "/v1/agents/automations/{automation_id}",
+            get(automations::get_automation)
+                .post(automations::update_automation)
+                .delete(automations::delete_automation)
+                .fallback(agents::method_not_allowed),
+        )
+        .route(
+            "/v1/agents/automations/{automation_id}/pause",
+            post(automations::pause_automation).fallback(agents::method_not_allowed),
+        )
+        .route(
+            "/v1/agents/automations/{automation_id}/resume",
+            post(automations::resume_automation).fallback(agents::method_not_allowed),
+        )
+        .route(
+            "/v1/agents/automations/{automation_id}/invocations",
+            get(automations::list_invocations)
+                .post(automations::trigger_invocation)
+                .fallback(agents::method_not_allowed),
+        )
+        .route(
+            "/v1/agents/automations/{automation_id}/invocations/{invocation_id}",
+            get(automations::get_invocation).fallback(agents::method_not_allowed),
+        )
+        .route(
+            "/v1/agents/{agent_id}",
+            get(agents::get_agent)
+                .post(agents::update_agent)
+                .delete(agents::delete_agent)
+                .fallback(agents::method_not_allowed),
+        );
     let sessions = Router::new()
         .merge(vault_routes)
+        .merge(registry_routes)
         .route(
             "/v1/agents/sessions",
             get(handlers::list_sessions).post(handlers::create_session),

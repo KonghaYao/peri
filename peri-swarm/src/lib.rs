@@ -22,6 +22,7 @@ mod event_stream;
 pub mod gateway;
 pub mod http;
 pub mod sandbox;
+pub mod scheduler;
 pub mod service;
 pub mod store;
 pub mod telemetry;

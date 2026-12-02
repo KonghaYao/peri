@@ -162,28 +162,21 @@ fn no_attachment_keeps_height() {
 
 #[test]
 #[serial]
-fn image_attachment_reserves_preview_rows_and_draws_kitty() {
+fn image_attachment_draws_when_ready_within_preview_rows() {
     reset_globals();
     let _caps = CapsGuard::kitty();
     push_attachment("image/png", png_base64(64, 64));
 
-    let buf = render(25, 1);
     let preview = Rect::new(0, 0, 80, PREVIEW_ROWS);
-    if has_protocol_marker(&buf, preview) {
-        // 同一帧快照内的自洽断言：body 在帧首按缓存定预留高度，绘制钩子在同帧
-        // 稍后才查缓存；编码恰在两者之间完成时会「已画标记、高度仍按 Pending
-        // 预留」。已绘制时只要求高度落在预留范围内，避免与编码线程竞速。
-        let top = composer_top(&buf);
-        assert!(
-            top > 0 && top <= PREVIEW_ROWS,
-            "已绘制预览时高度必须在预留范围内，实际 {top}"
-        );
-    } else {
-        assert_eq!(composer_top(&buf), PREVIEW_ROWS, "待编码时预留最大预览高度");
-    }
+    let mut buf = render(25, 1);
+    assert_eq!(
+        composer_top(&buf),
+        0,
+        "等待编码时用现有附件标签，不预留空白预览区"
+    );
+    assert!(!has_protocol_marker(&buf, preview));
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut buf = buf;
     while !has_protocol_marker(&buf, preview) {
         assert!(Instant::now() < deadline, "编码完成后预览应出现在预留区");
         std::thread::sleep(Duration::from_millis(10));
@@ -192,7 +185,7 @@ fn image_attachment_reserves_preview_rows_and_draws_kitty() {
     let top = composer_top(&buf);
     assert!(
         top > 0 && top <= PREVIEW_ROWS,
-        "预览出现在预留区内，实际高度 {top}"
+        "预览出现在 ≤6 行预留区内，实际高度 {top}"
     );
 }
 
@@ -261,6 +254,77 @@ fn removing_attachment_restores_height_and_clears_pixels() {
 
 #[test]
 #[serial]
+fn tall_preview_caps_at_six_rows_and_keeps_attachment_labels() {
+    reset_globals();
+    let _caps = CapsGuard::kitty();
+    // 细长图：宽度先受限，行数必须被 6 行上限截住。
+    push_attachment("image/png", png_base64(200, 2000));
+    let preview = Rect::new(0, 0, 80, PREVIEW_ROWS);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut buf = render(25, 1);
+    while !has_protocol_marker(&buf, preview) {
+        assert!(Instant::now() < deadline, "细长图预览应在 10s 内出现");
+        std::thread::sleep(Duration::from_millis(10));
+        buf = render(25, 1);
+    }
+    let budget = preview_budget(preview_cols(80));
+    let placement = image_view::lookup(
+        &ImageSource::Uploaded(
+            target(&PENDING_ATTACHMENTS.state().read())
+                .expect("图片附件")
+                .upload_id(),
+        ),
+        budget,
+    )
+    .expect("预览应已就绪");
+    assert_eq!(placement.rows, PREVIEW_ROWS, "细长图最多 6 行");
+    assert!(placement.cols <= preview_cols(80));
+    assert_eq!(composer_top(&buf), PREVIEW_ROWS, "预览占满 6 行上限");
+    let footer = buffer_text(&buf, composer_top(&buf) + 2);
+    assert!(
+        footer.contains("[Image #1]"),
+        "预览受限时附件标签仍列出全部：{footer}"
+    );
+}
+
+#[test]
+#[serial]
+fn missing_payload_falls_back_to_attachment_label() {
+    reset_globals();
+    let _caps = CapsGuard::kitty();
+    // 不登记上传仓库：载荷缺失，编码永远不会完成。
+    PENDING_ATTACHMENTS
+        .state()
+        .write()
+        .push(PendingAttachment::image("image/png", png_base64(64, 64)));
+    let buf = render(25, 2);
+    assert_eq!(composer_top(&buf), 0, "失败/失效不预留像素区");
+    assert!(!buffer_has_protocol_marker(&buf), "不得写入任何图片协议");
+    let footer = buffer_text(&buf, composer_top(&buf) + 2);
+    assert!(
+        footer.contains("[Image #1]"),
+        "失败时保留现有附件标签：{footer}"
+    );
+}
+
+/// composer 底边框行：同一行同时列出全部附件标签（标签是 `title_bottom`，
+/// 只在边框行渲染）。不按 `composer_top + 2` 猜行——预览/布局在同一帧内收敛前
+/// 首个 `─` 可能落在预览区，读取行会错位。
+fn attachment_footer(buf: &Buffer, labels: &[&str]) -> Option<String> {
+    (buf.area.top()..buf.area.bottom())
+        .map(|y| buffer_text(buf, y))
+        .find(|row| row.contains('─') && labels.iter().all(|label| row.contains(label)))
+}
+
+fn all_rows(buf: &Buffer) -> String {
+    (buf.area.top()..buf.area.bottom())
+        .map(|y| format!("{y:02}: {}", buffer_text(buf, y)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+#[serial]
 fn multiple_images_preview_last_but_label_lists_all() {
     reset_globals();
     let _caps = CapsGuard::kitty();
@@ -272,13 +336,22 @@ fn multiple_images_preview_last_but_label_lists_all() {
         }
     }
     crate::kit::steer_state::retain_attachment_uploads(&PENDING_ATTACHMENTS.state().read());
-    let buf = render(25, 2);
-    assert!(composer_top(&buf) <= PREVIEW_ROWS, "预览高度不超过最大预留");
-    let footer = buffer_text(&buf, composer_top(&buf) + 2);
-    assert!(
-        footer.contains("[Image #1]") && footer.contains("[Image #2]"),
-        "底部标签仍列出全部附件：{footer}"
-    );
+    let labels = ["[Image #1]", "[Image #2]"];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buf = render(25, 2);
+    loop {
+        assert!(composer_top(&buf) <= PREVIEW_ROWS, "预览高度不超过最大预留");
+        if attachment_footer(&buf, &labels).is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "底部标签在 5s 内未收敛到同一 composer 边框行（标签不得因预览重排丢失）：\n{}",
+            all_rows(&buf)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        buf = render(25, 2);
+    }
 }
 
 #[test]
@@ -354,4 +427,105 @@ fn buffer_text(buf: &Buffer, y: u16) -> String {
         x = x.saturating_add(u16::try_from(ch.width().unwrap_or(1).max(1)).unwrap_or(1));
     }
     out
+}
+
+/// 预览命中区来自完成帧的实际绘制矩形；松手要求同一矩形、同一会话且未遮挡。
+#[test]
+fn preview_hit_requires_inside_point_and_same_frame_rect() {
+    let hit = PreviewHit {
+        rect: Rect::new(2, 3, 10, 4),
+        source: image_view::UploadId {
+            digest: 1,
+            media: crate::kit::image_view::UploadMedia::Png,
+        },
+    };
+    assert_eq!(hit_at(Some(hit), 2, 3), Some(hit), "左上角含入");
+    assert_eq!(hit_at(Some(hit), 11, 6), Some(hit), "右下角前一格含入");
+    assert_eq!(hit_at(Some(hit), 12, 3), None, "右边界外不命中");
+    assert_eq!(hit_at(Some(hit), 2, 7), None, "下边界外不命中");
+    assert_eq!(hit_at(None, 2, 3), None, "未画出预览时无命中");
+
+    let press = PreviewPress { hit, session: 5 };
+    assert!(release_matches(&press, Some(hit), 5, false));
+    assert!(
+        !release_matches(&press, Some(hit), 6, false),
+        "会话切换使旧按压失效"
+    );
+    assert!(
+        !release_matches(&press, Some(hit), 5, true),
+        "遮挡使旧按压失效"
+    );
+    let reflowed = PreviewHit {
+        rect: Rect::new(20, 3, 10, 4),
+        ..hit
+    };
+    assert!(
+        !release_matches(&press, Some(reflowed), 5, false),
+        "resize/重绘后矩形不同则不打开"
+    );
+    assert!(
+        !release_matches(&press, None, 5, false),
+        "预览已消失则不打开"
+    );
+}
+
+/// 点击预览 → 请求槽：图源是上传摘要，焦点回到输入区，保留当帧阅读锚点。
+///
+/// ratatui-kit 没有公开事件 dispatch，这里直接驱动点击处理已抽出的
+/// `open_viewer_for`（Down/Up 判定由 `preview_hit_requires_inside_point_and_same_frame_rect`
+/// 覆盖）。
+#[test]
+#[serial]
+fn preview_open_request_targets_upload_and_restores_input_focus() {
+    reset_globals();
+    let _caps = CapsGuard::kitty();
+    crate::kit::image_viewer_host::VIEWER_OPEN_REQUEST.set(None);
+    let source = image_view::UploadId {
+        digest: 42,
+        media: crate::kit::image_view::UploadMedia::Png,
+    };
+    crate::kit::image_viewer_host::publish_restore_snapshot(Some(
+        crate::kit::image_viewer::RestoreTarget {
+            follow: crate::kit::image_viewer::ViewerFollow::BrowseHistory,
+            anchor: Some(crate::kit::image_viewer::ReadingAnchorKey {
+                entry: "2:7".to_string(),
+                row: 1,
+            }),
+            focused_entry: Some(2),
+            input_focus: false,
+        },
+    ));
+    open_viewer_for(source);
+    let request = crate::kit::image_viewer_host::VIEWER_OPEN_REQUEST
+        .state()
+        .read()
+        .clone()
+        .expect("请求槽应写入打开请求");
+    assert_eq!(request.source, ViewerSourceId::Uploaded(source));
+    assert!(request.restore.input_focus, "关闭后焦点回到输入区");
+    assert_eq!(request.restore.focused_entry, None, "条目焦点让位给输入区");
+    assert_eq!(
+        request
+            .restore
+            .anchor
+            .as_ref()
+            .map(|anchor| anchor.entry.clone()),
+        Some("2:7".to_string()),
+        "保留当帧阅读锚点"
+    );
+
+    // 首帧没有消息区快照 → 回退输入区默认恢复目标（贴底 + 输入焦点）。
+    crate::kit::image_viewer_host::publish_restore_snapshot(None);
+    open_viewer_for(source);
+    let request = crate::kit::image_viewer_host::VIEWER_OPEN_REQUEST
+        .state()
+        .read()
+        .clone()
+        .expect("请求槽应写入打开请求");
+    assert_eq!(
+        request.restore.follow,
+        crate::kit::image_viewer::ViewerFollow::FollowBottom
+    );
+    assert!(request.restore.input_focus);
+    crate::kit::image_viewer_host::VIEWER_OPEN_REQUEST.set(None);
 }

@@ -311,6 +311,8 @@ async fn seed_session(store: &MemorySwarmStore, id: &str, identity: &MountIdenti
                 model: None,
                 instructions: None,
                 mcp_tools: vec![],
+                agent_id: "root".to_owned(),
+                agent: crate::domain::SessionAgentAttributes::default(),
                 environment: EnvironmentRef {
                     kind: EnvironmentKind::OpenAiHosted,
                     id: Some(identity.logical_env_id.clone()),

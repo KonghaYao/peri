@@ -34,6 +34,14 @@ pub struct Create {
     pub prompt_cache_options: crate::service::UpdateField<crate::domain::PromptCacheOptions>,
     #[serde(default)]
     pub initial_input: Option<String>,
+    /// Idempotency receipt key of `initial_input`; `None` keeps the
+    /// best-effort semantics of an interactive create.
+    #[serde(default)]
+    pub initial_input_id: Option<String>,
+    /// Saved-agent selector. `default` keeps an action without the field (and
+    /// therefore without a saved reference) decodable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_agent: Option<crate::domain::SavedAgentSelection>,
     pub environment: EnvironmentKind,
     /// Caller-supplied hosted environment id (S8a3a); `None` mints one.
     #[serde(default)]
@@ -80,6 +88,8 @@ impl Handler<Create> for SwarmActor {
             metadata: action.metadata,
             prompt_cache_options: action.prompt_cache_options,
             initial_input: action.initial_input,
+            initial_input_id: action.initial_input_id,
+            saved_agent: action.saved_agent,
             environment: action.environment,
             environment_id: action.environment_id,
             vault_ids: action.vault_ids,
@@ -234,5 +244,69 @@ impl Handler<Delete> for SwarmActor {
             }
             Err(error) => Ok(envelope(Err(error))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Create;
+    use crate::domain::UpdateField;
+
+    fn action(value: serde_json::Value) -> Create {
+        serde_json::from_value(value).expect("create action")
+    }
+
+    #[test]
+    fn create_action_round_trips_the_saved_agent_selector_and_initial_input_id() {
+        let action = action(serde_json::json!({
+            "logicalId": "agent-01",
+            "cwd": "/tmp",
+            "environment": "none",
+            "initialInputId": "input-1",
+            "savedAgent": {
+                "id": "agent_saved",
+                "overrides": {
+                    "instructions": null,
+                    "tools": [],
+                    "serviceTier": "auto"
+                },
+                "source": "http"
+            }
+        }));
+        assert_eq!(action.initial_input_id.as_deref(), Some("input-1"));
+        let selection = action.saved_agent.as_ref().expect("selector");
+        assert_eq!(selection.id, "agent_saved");
+        assert!(matches!(
+            selection.overrides.instructions,
+            UpdateField::Clear
+        ));
+        assert!(matches!(
+            &selection.overrides.tools,
+            UpdateField::Set(tools) if tools.is_empty()
+        ));
+        assert_eq!(
+            selection.overrides.service_tier,
+            UpdateField::Set(crate::domain::ServiceTier::Auto)
+        );
+
+        let encoded = serde_json::to_value(&action).expect("encode");
+        assert_eq!(encoded["initialInputId"], "input-1");
+        assert_eq!(encoded["savedAgent"]["id"], "agent_saved");
+        assert_eq!(encoded["savedAgent"]["overrides"]["serviceTier"], "auto");
+        assert!(encoded["savedAgent"]["overrides"]["instructions"].is_null());
+        // Keep is omitted, so the no-reference shape is not invented.
+        assert!(encoded["savedAgent"]["overrides"].get("model").is_none());
+    }
+
+    #[test]
+    fn an_action_without_a_selector_stays_decodable() {
+        let action = action(serde_json::json!({
+            "logicalId": "agent-01",
+            "cwd": "/tmp",
+            "environment": "none"
+        }));
+        assert!(action.saved_agent.is_none());
+        let encoded = serde_json::to_value(&action).expect("encode");
+        assert!(encoded.get("savedAgent").is_none());
     }
 }

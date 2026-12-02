@@ -20,6 +20,7 @@ fn source(name: &str) -> SourceRef {
         cols: 10,
         max_rows: 2,
         cell_px: (10, 20),
+        protocol: GraphicsProtocol::Kitty,
     }
 }
 
@@ -40,6 +41,7 @@ fn key(
         cols,
         max_rows,
         cell_px,
+        protocol: GraphicsProtocol::Kitty,
     }
 }
 
@@ -301,7 +303,7 @@ fn scaled_encoding_fills_budget_within_upscale_cap() {
         200,
         image::Rgba([1, 2, 3, 255]),
     ));
-    let cells = sizing::fit(
+    let geometry = sizing::placement(
         img.width(),
         img.height(),
         (10, 20),
@@ -309,11 +311,11 @@ fn scaled_encoding_fills_budget_within_upscale_cap() {
         Fill::Upscale2x,
     )
     .expect("geometry");
-    assert_eq!((cells.cols, cells.rows), (24, 6), "受限轴贴边、等比");
-    let encoded = encoder
-        .encode_scaled(img, cells.cols, cells.rows)
-        .expect("encode");
+    assert_eq!((geometry.cols, geometry.rows), (24, 6), "受限轴贴边、等比");
+    assert_eq!(geometry.pixels, (240, 120), "像素目标与格数同源");
+    let encoded = encoder.encode_placement(img, &geometry).expect("encode");
     assert_eq!((encoded.cols(), encoded.rows()), (24, 6));
+    assert_eq!(encoded.pixel_size(), geometry.pixels, "编码像素 = 放置像素");
     assert!(encoded.cols() <= 40 && encoded.rows() <= 6);
 }
 
@@ -423,8 +425,20 @@ fn upload_alias_key_includes_media_type() {
     let png = UploadId::from_payload("AAAA", "image/png");
     let jpeg = UploadId::from_payload("AAAA", "image/jpeg");
     assert_ne!(
-        source_ref(&ImageSource::Uploaded(png), 0, budget, (10, 20)),
-        source_ref(&ImageSource::Uploaded(jpeg), 0, budget, (10, 20)),
+        source_ref(
+            &ImageSource::Uploaded(png),
+            0,
+            budget,
+            (10, 20),
+            GraphicsProtocol::Kitty
+        ),
+        source_ref(
+            &ImageSource::Uploaded(jpeg),
+            0,
+            budget,
+            (10, 20),
+            GraphicsProtocol::Kitty
+        ),
         "同一摘要不同媒体类型不能共用 alias"
     );
 }
@@ -451,6 +465,7 @@ fn cell_px_change_points_alias_at_new_key() {
         cols: 10,
         max_rows: 2,
         cell_px: (20, 40),
+        protocol: GraphicsProtocol::Kitty,
     };
     let new_key = key("a.png", 1, 10, 10, 2, (20, 40));
     let id = spawned(cache.begin(new_src.clone(), new_key.clone()));

@@ -83,7 +83,7 @@
    - `release_agent_session` 仅取消已知 external task。
    - `builtin/dispatch.rs` 不再注入 authority。
 5. 文档
-   - 更新 `docs/design/session-async-tasks.md`：删除 token、snapshot/changes、open/close、恢复语义；写明 owner 与并发 P0。
+   - 更新 `docs/design/16-session-async-tasks.md`：删除 token、snapshot/changes、open/close、恢复语义；写明 owner 与并发 P0。
    - 更新 `docs/code-index/mcp-packages.md`：改为 owner 契约。
 6. 验证
    - `cargo check` / `cargo test`：`peri-mcp-workspace`、`peri-middlewares`。

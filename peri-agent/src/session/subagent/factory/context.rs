@@ -88,7 +88,7 @@ pub(super) async fn build_subagent_session_v2(
         .as_ref()
         .map(|(_, queue, _)| queue.clone())
         // 没有可复用的既有绑定（冷恢复 / 首次 spawn）时按子 thread 绑定真实资源；
-        // 内存后端会让 Receive 只写热态而不落历史（`docs/design/thread-mq.md` §1）。
+        // 内存后端会让 Receive 只写热态而不落历史（`docs/design/14-thread-mq.md`「收件人与责任」）。
         .unwrap_or_else(|| match &session_resources {
             Some(resources) => MessageQueue::bind(Arc::clone(resources), child_thread_id.clone()),
             None => MessageQueue::new(),
@@ -297,7 +297,7 @@ pub(super) fn inherited_frozen_context(
             .map(|p| p.store().frozen.meta_harness.clone())
             .unwrap_or_default(),
         // Beta flag 冻结值同样随父 session 复制：SubAgent 共享父会话的有效缺省，
-        // 不在这里重读配置（设计 §消费契约）。
+        // 不在这里重读配置（见 `docs/design/05-beta-flags.md`「消费契约」）。
         beta_flags: parent
             .map(|p| p.store().frozen.beta_flags.clone())
             .unwrap_or_default(),

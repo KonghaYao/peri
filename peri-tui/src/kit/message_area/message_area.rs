@@ -146,9 +146,10 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     let keepgoing_rect = hooks.use_state(|| Option::<(u16, u16, u16)>::None);
     // md 复制按钮屏幕点击区域（每帧更新，点击 handler 实时读取——同上）
     let copy_buttons = hooks.use_state(Arc::<Vec<CopyButtonHit>>::default);
-    // Mermaid「查看图」入口与当前选中的图（slot, fence 序号）。
+    // Mermaid「查看图」命中区 + Tab 选中动作（Mermaid/内联图片稳定身份）。
     let mermaid_actions = hooks.use_state(Arc::<Vec<MermaidActionHit>>::default);
-    let mermaid_action = hooks.use_state(|| Option::<(usize, usize)>::None);
+    let action_selection =
+        hooks.use_state(|| Option::<(usize, super::transcript_action::TranscriptAction)>::None);
     // Mermaid 帧横向视口：每帧命中（条拖拽/滚轮）与拖拽态、重绘 tick。
     let mermaid_h_hits = hooks.use_state(Arc::<Vec<MermaidHScrollHit>>::default);
     let mermaid_h_drag = hooks.use_state(|| Option::<MermaidBarDrag>::None);
@@ -157,9 +158,13 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     // Moved handler 实时读取——同 CopyButtonHit 模式）。
     let image_rects = hooks.use_state(Arc::<Vec<ImageLineHit>>::default);
     // 内联像素图片绘制（跨帧 hook：渲染 body 填放置，post_component_draw 画）。
+    // 完成帧的命中快照与按下候选由 inline_image_hit 消费（打开唯一查看器）。
     let inline_frame = hooks.use_state(super::inline_image_draw::InlineFrame::default);
-    let _inline_draw =
-        hooks.use_hook(|| super::inline_image_draw::InlineImageDrawHook::new(inline_frame));
+    let inline_hits =
+        hooks.use_state(Arc::<Vec<super::inline_image_draw::InlineImageHit>>::default);
+    let inline_press = hooks.use_state(|| Option::<super::inline_image_hit::InlinePress>::None);
+    let _inline_draw = hooks
+        .use_hook(|| super::inline_image_draw::InlineImageDrawHook::new(inline_frame, inline_hits));
     let genui_rects = hooks.use_state(Arc::<Vec<GenUiButtonHit>>::default);
     let pressed_genui = hooks.use_state(|| Option::<PressedGenuiKey>::None);
     let pressed_overlay = hooks.use_hook(|| PressedOverlay {
@@ -227,6 +232,9 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         language: LANG_VERSION.get(),
         surface: crate::kit::entry_render_cache::EntrySurface::Message,
         occurrence: BRIDGE_RESET_COUNTER.get(),
+        // 图片行预算取消息区**分配高度**（上一帧 `MsgAreaTracker`），不扣「新输出」
+        // 提示条——提示条只参与当帧裁剪，开关它不得让缩略图跨预算阈值抖动。
+        image_area_height: vis_height,
     };
     self::vm_cache::trace_phase(
         "preparation",
@@ -315,7 +323,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         mermaid_actions,
         view_models,
         vm_caches,
-        mermaid_action,
+        action_selection,
     );
 
     super::mermaid_scroll::register_mermaid_hscroll_events(
@@ -346,6 +354,26 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
 
     handlers::register_image_hover(&mut hooks, image_rects, image_preview_hover_gate);
 
+    // 内联图片按下/松手：命中完成帧矩形，与 scroll handler 之前的顺序保证
+    // 普通滚轮仍走原路径（本 handler 对滚轮只清理按压并 Ignored）。
+    super::inline_image_hit::register(
+        &mut hooks,
+        inline_hits,
+        inline_press,
+        scroll_state,
+        follow_bottom,
+        vm_caches,
+        gesture,
+        area_rect,
+    );
+    // 查看器关闭后恢复阅读锚点/跟随模式/焦点（effect 边界）。
+    super::inline_image_hit::register_restore_effect(
+        &mut hooks,
+        follow_bottom,
+        scroll_state,
+        vm_caches,
+    );
+
     // [S2 单一事实源] FOCUSED_ENTRY 订阅（hook 声明必须在 handler 之前，hook
     // 顺序每次渲染一致）：仲裁/渲染/外部清除共读同一事实源，无收敛窗口期。
     let focused_entry_atom = hooks.use_atom(&FOCUSED_ENTRY);
@@ -355,7 +383,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         scrollbar_area,
         gesture,
         interaction_option,
-        mermaid_action,
+        action_selection,
         text_sel,
     );
 
@@ -383,8 +411,10 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         &mut hooks,
         interaction_option,
         vm_caches,
-        mermaid_action,
+        action_selection,
         mermaid_h_tick,
+        scroll_state,
+        follow_bottom,
     );
 
     // [S2 单一事实源] 焦点同步已删除：外部清除（输入区点击 / session 复位）
@@ -451,39 +481,30 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
 
     // 内联图片调度（effect 边界——render body 只查表，不读文件不起线程）：
     // 只扫描当前可见 slot；请求去重/尺寸键/陈旧代理由 inline_image 缓存负责。
-    // deps 含可见范围与正文宽度：滚动/resize/内容变化时重新扫描。
+    // deps 含可见范围、正文宽度、消息区高度与 `cell_px`：resize/字体变化时重扫。
+    //
+    // 图片完成不再在 effect 里直接淘汰缓存：那会把「旧布局」一起丢掉，下一帧
+    // 无法按正文源位置捕获阅读锚点。是否重排由 `Transcript::prepare` 在旧布局
+    // 仍在位时按 `vm_image_signature` 核对，只有实际尺寸/展示状态变化才重建。
     let inline_image_visible =
         slot_index.visible_slots(scroll_state.read().offset(), vis_height as usize);
     let inline_image_start = inline_image_visible.start;
     let inline_image_end = inline_image_visible.end;
     let inline_image_content_cols = u16::try_from(grid.content_width()).unwrap_or(u16::MAX);
     let inline_image_process_cols = u16::try_from(grid.process_content_width()).unwrap_or(u16::MAX);
+    let inline_image_area_height = vis_height;
     let inline_image_revision = crate::kit::image_view::revision();
     {
         let snapshot = snapshot.clone();
         hooks.use_effect(
             move || {
-                // 图片完成后先淘汰可见的图片消息缓存：EntryRenderCache 的版本比较
-                // 只在 ensure 被调用时生效，而内容哈希未变不会触发 ensure。
-                {
-                    let mut caches = vm_caches.write_no_update();
-                    for slot in inline_image_start..inline_image_end {
-                        let Some(cache) = caches.get_mut(slot) else {
-                            continue;
-                        };
-                        if cache.entry.has_inline_image() == Some(true)
-                            && cache.entry.inline_image_revision() != Some(inline_image_revision)
-                        {
-                            cache.evict();
-                        }
-                    }
-                }
                 for slot in inline_image_start..inline_image_end {
                     if let Some(vm) = snapshot.items.get(slot) {
                         crate::kit::inline_image::request_vm_images(
                             vm,
                             inline_image_content_cols,
                             inline_image_process_cols,
+                            inline_image_area_height,
                         );
                     }
                 }
@@ -494,7 +515,9 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
                 inline_image_end,
                 inline_image_content_cols,
                 inline_image_process_cols,
+                inline_image_area_height,
                 inline_image_revision,
+                crate::kit::image_preview::cell_pixel_size(),
             ),
         );
     }
@@ -688,6 +711,12 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         let vis_height = u16::try_from(vp_height).unwrap_or(u16::MAX);
         let placements = {
             let caches = vm_caches.read();
+            super::inline_image_hit::publish_snapshot(
+                &caches,
+                scroll_y,
+                *follow_bottom.read(),
+                focused_entry_atom.read().as_ref(),
+            );
             super::inline_image_draw::collect(&caches, &slot_index, scroll_y, vis_height)
         };
         super::inline_image_draw::set_frame(inline_frame, placements, scroll_y, vis_height);

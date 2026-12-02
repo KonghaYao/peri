@@ -322,6 +322,9 @@ pub struct BootstrapConfig {
     /// unaffected.
     pub sandbox: Option<SandboxClientConfig>,
     pub vaults: crate::config::VaultConfig,
+    /// Automations switch and scheduler tuning; parsed once with the rest of
+    /// the process configuration so a typo fails startup.
+    pub automations: crate::config::AutomationsConfig,
 }
 
 impl BootstrapConfig {
@@ -400,6 +403,7 @@ impl BootstrapConfig {
         })?;
 
         let model = optional_non_empty(lookup(MODEL_ENV), MODEL_ENV)?;
+        let automations = crate::config::AutomationsConfig::from_env_map(&lookup)?;
 
         let settings_json = match lookup(SETTINGS_JSON_ENV) {
             Some(value) => {
@@ -509,6 +513,7 @@ impl BootstrapConfig {
             },
             sandbox,
             vaults,
+            automations,
         })
     }
 
@@ -554,6 +559,7 @@ impl BootstrapConfig {
                 credential_env: None,
             },
             sse_heartbeat: self.sse_heartbeat,
+            automations: self.automations,
         }
     }
 }
@@ -757,9 +763,9 @@ pub async fn run_with_telemetry(
         Arc::clone(&store),
         config.vaults.key().cloned(),
     ));
-    let service = Arc::new(RivetSwarmService::new(
+    let service: Arc<dyn crate::service::SwarmService> = Arc::new(RivetSwarmService::new(
         client,
-        store,
+        Arc::clone(&store),
         RivetServiceConfig {
             // The standalone environments surface is not actor-owned; the
             // gateway needs the same bridge the actors use.
@@ -770,7 +776,11 @@ pub async fn run_with_telemetry(
             ..RivetServiceConfig::default()
         },
     ));
-    let mut state = AppState::new(service, Arc::new(config.swarm_config()))
+    let swarm_config = Arc::new(config.swarm_config());
+    // The gateway and the automation scheduler share one service handle and one
+    // state store; the scheduler never opens a second path.
+    let mut state = AppState::new(Arc::clone(&service), Arc::clone(&swarm_config))
+        .with_registry(Arc::clone(&store))
         .with_vaults(vault_service)
         .with_optional_telemetry(telemetry);
     if let Some(passthrough) = config.openai_passthrough.clone() {
@@ -844,6 +854,17 @@ pub async fn run_with_telemetry(
         })
     };
 
+    // Automations are enabled by default; the same switch gates the HTTP
+    // routes, so a disabled deployment never spawns this task.
+    let mut scheduler_task = swarm_config.automations.enabled.then(|| {
+        crate::scheduler::spawn(
+            Arc::clone(&service),
+            Arc::clone(&store),
+            Arc::clone(&swarm_config),
+            shutdown.clone(),
+        )
+    });
+
     tracing::info!(
         addr = %bound,
         rivet = %rivet_endpoint,
@@ -881,6 +902,11 @@ pub async fn run_with_telemetry(
         drain("rivet registry", &mut registry_task).await;
     }
     drain("allocator trim", &mut trim_task).await;
+    if let Some(task) = scheduler_task.as_mut() {
+        // No delivery is cancelled mid-flight: the lease and the deterministic
+        // session/input identity make a replica restart idempotent.
+        drain("automation scheduler", task).await;
+    }
 
     // Close both stores even when the first one fails, and only report a close
     // failure when nothing else already failed.

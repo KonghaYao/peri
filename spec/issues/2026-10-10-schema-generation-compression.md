@@ -167,7 +167,7 @@ machine_id, server_key)。V10 与 V11 的差异仅为退役对象是否已清理
 ## 9. 文档
 
 - `docs/code-index/peri-resources.md`（迁移链与文件名）
-- `docs/design/storage-v2-machine-workspace-session.md`（schema 代数与升级路径）
+- `docs/design/12-session-storage.md`（schema 代数与升级路径）
 - `docs/standards/architecture-contracts.md`（schema/契约引用）
 
 ## 10. 验收

@@ -49,6 +49,12 @@ pub(crate) struct CopyButtonInfo {
 pub(crate) struct ImageLineInfo {
     /// slot 内逻辑行索引（wrap_map 中该 meta 行的 visual_start）。
     pub(in super::super) logical_idx: usize,
+    /// 本消息内图片出现序号（文档顺序，含没有放置的图片）。
+    ///
+    /// 渲染时按图片出现顺序编号，与编码是否就绪无关：前置图片由 pending 变
+    /// ready/failed 会让 `logical_idx` 与 `image_lines` 下标整体位移，序号不变。
+    /// 键盘选中与焦点标记用它定位同一张逻辑图片。
+    pub(in super::super) image_ordinal: usize,
     /// 展示路径（T5 canonicalize 后；失败时为原始文本）——open 目标 + hover 显示。
     pub(crate) path: String,
     /// 受管理目录内（~/.peri/images）→ 自动预览候选；手工路径 → 仅文本
@@ -65,6 +71,8 @@ pub(crate) struct ImageLineInfo {
 /// `logical_idx`（首行）由所在的 [`ImageLineInfo`] 承载。
 #[derive(Debug, Clone)]
 pub(crate) struct InlineImagePlacement {
+    /// 编码目的像素尺寸（与 `image_view::sizing::Placement::pixels` 同源）。
+    pub(in super::super) pixels: (u32, u32),
     /// 图片列数（等比适配后真实编码宽度）。
     pub(in super::super) cols: u16,
     /// 图片行数（等比适配后真实编码高度，等于预留的占位行数）。
@@ -72,31 +80,78 @@ pub(crate) struct InlineImagePlacement {
     /// 正文列起点（相对消息区 x=0；随行前缀形态变化）。
     pub(in super::super) x_offset: u16,
     /// 已编码的协议句柄；render body 只 clone `Arc`，不触 IO。
-    pub(in super::super) image: std::sync::Arc<crate::kit::image_preview::InlineImage>,
+    ///
+    /// `None` 表示这一行只是可读状态标签（等待编码/无像素帧），仍可打开查看器。
+    pub(in super::super) image: Option<std::sync::Arc<crate::kit::image_preview::InlineImage>>,
+    /// 标签替代像素：有源但超预算或正在编码时显示可读文案并保留打开动作。
+    pub(in super::super) label: Option<String>,
+    /// 图源身份：查看器打开动作与命中身份用（文件路径或上传摘要）。
+    pub(in super::super) source: crate::kit::image_viewer::ViewerSourceId,
+}
+
+impl InlineImagePlacement {
+    /// 一行可读状态标签（等待编码/超预算）：不画像素，仍保留打开查看器的动作。
+    ///
+    /// `rows` 固定为 1——调用方必须为它预留一行正文占位；图片就绪后同一逻辑行
+    /// 换成真实编码行数，阅读锚点随之重定位。
+    pub(in super::super) fn status_label(
+        cols: u16,
+        x_offset: u16,
+        text: String,
+        source: crate::kit::image_viewer::ViewerSourceId,
+    ) -> Self {
+        Self {
+            pixels: (0, 0),
+            cols,
+            rows: 1,
+            x_offset,
+            image: None,
+            label: Some(text),
+            source,
+        }
+    }
 }
 
 impl PartialEq for ImageLineInfo {
     fn eq(&self, other: &Self) -> bool {
         self.logical_idx == other.logical_idx
+            && self.image_ordinal == other.image_ordinal
             && self.path == other.path
             && self.managed == other.managed
             && self.size_text == other.size_text
             && match (&self.inline, &other.inline) {
                 (None, None) => true,
                 (Some(a), Some(b)) => {
-                    a.cols == b.cols
+                    a.pixels == b.pixels
+                        && a.cols == b.cols
                         && a.rows == b.rows
                         && a.x_offset == b.x_offset
-                        && std::sync::Arc::ptr_eq(&a.image, &b.image)
+                        && a.label == b.label
+                        && a.source == b.source
+                        && match (&a.image, &b.image) {
+                            (None, None) => true,
+                            (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
+                            _ => false,
+                        }
                 }
                 _ => false,
             }
     }
 }
 
+/// 图片在消息逻辑行中的位置（阅读锚点用；不参与点击/绘制）。
+///
+/// Ready 时 `logical_rows` 是像素占位行数，未就绪/降级时是标签行数。图片完成
+/// 后行数会变，锚点记录「图片序号 + 与图片边界的逻辑行距离」，而不是旧行号。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImageAnchor {
+    pub(crate) logical_idx: usize,
+    pub(crate) logical_rows: usize,
+}
+
 /// `vm_to_lines_with_options` 的渲染产物：行、复制按钮、交互布局、
-/// 图片行、GenUI 按钮、Mermaid 围栏范围、展开组成员标题命中表。元组过长，
-/// 用别名避免调用方被类型签名淹没。
+/// 图片行、GenUI 按钮、Mermaid 围栏范围、展开组成员标题命中表、图片位置。
+/// 元组过长，用别名避免调用方被类型签名淹没。
 type RenderOutput = (
     Vec<Line<'static>>,
     Option<CopyButtonInfo>,
@@ -105,6 +160,7 @@ type RenderOutput = (
     Vec<GenUiButtonInfo>,
     Vec<crate::kit::mermaid::FenceSpan>,
     Vec<(usize, crate::kit::tui_render_unit::FoldKey)>,
+    Vec<ImageAnchor>,
 );
 
 /// md 复制按钮的最小内容长度（字符数，`chars().count()` 口径——与复制反馈
@@ -238,7 +294,7 @@ pub(crate) fn vm_to_lines_cached(
     Option<InteractionLayout>,
     Vec<ImageLineInfo>,
 ) {
-    let (lines, copy_button, interaction, image_lines, _, _, _) = vm_to_lines_with_options(
+    let (lines, copy_button, interaction, image_lines, _, _, _, _) = vm_to_lines_with_options(
         vm,
         grid,
         md_cache,
@@ -288,6 +344,7 @@ fn vm_to_lines_impl(
         TuiRenderUnit::TuiAssistantBubble(data) => {
             let mut lines: Vec<Line<'static>> = Vec::new();
             let mut mermaid_fences: Vec<crate::kit::mermaid::FenceSpan> = Vec::new();
+            let mut image_anchors: Vec<ImageAnchor> = Vec::new();
 
             // §3.2 垂直节奏：Wide/Standard 的正文块分隔由转场台阶承担，不再保留
             // 节拍空行；Compact/Narrow 无台阶，正文块上下仍各保留 1 空行（带竖线
@@ -299,6 +356,7 @@ fn vm_to_lines_impl(
                     lines,
                     None,
                     None,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -363,6 +421,9 @@ fn vm_to_lines_impl(
 
             // 内联图片放置信息（正文图片段命中协议缓存时填充）。
             let mut image_lines: Vec<ImageLineInfo> = Vec::new();
+            // 图片出现序号：按文档顺序给每个图片出现位置编号（与是否就绪无关），
+            // 供键盘选中稳定定位同一张图（见 `ImageLineInfo::image_ordinal`）。
+            let mut image_ordinal = 0usize;
 
             // Markdown 正文——wrap 在 `body_width`（长回复 content 列宽、短回复
             // 过程带收窄宽度），行级再套统一前缀（`body_line`）。
@@ -550,8 +611,8 @@ fn vm_to_lines_impl(
                                         lines.push(body_line(line.clone()));
                                     }
                                 } else {
-                                    // 预算 = 正文宽 × 8 行；等比铺满后水平居中
-                                    // （x 偏移来自共享 sizing，前缀列在此叠加）。
+                                    // 预算 = 正文宽 × H 派生单图行数；等比铺满后
+                                    // 水平居中（x 偏移来自共享 sizing，前缀列在此叠加）。
                                     let cols = u16::try_from(body_width).unwrap_or(u16::MAX);
                                     let prefix = u16::try_from(if brief {
                                         grid.process_prefix_width()
@@ -559,11 +620,14 @@ fn vm_to_lines_impl(
                                         grid.cont_prefix_width()
                                     })
                                     .unwrap_or(u16::MAX);
-                                    let budget = crate::kit::image_view::Budget::new(
+                                    let budget = crate::kit::inline_image::single_budget(
                                         cols,
-                                        crate::kit::inline_image::MAX_ROWS,
+                                        options.image_area_height,
                                     );
                                     for source in &img.sources {
+                                        let ordinal = image_ordinal;
+                                        image_ordinal += 1;
+                                        let anchor_start = lines.len();
                                         let ready = crate::kit::image_view::lookup(
                                             &crate::kit::image_view::ImageSource::File(
                                                 &source.source,
@@ -581,15 +645,23 @@ fn vm_to_lines_impl(
                                             }
                                             image_lines.push(ImageLineInfo {
                                                 logical_idx,
+                                                image_ordinal: ordinal,
+                                                // 内联像素图没有 meta 语义：路径/大小留空。
                                                 path: String::new(),
                                                 managed: false,
                                                 size_text: String::new(),
                                                 inline: Some(InlineImagePlacement {
+                                                    pixels: placement.pixels,
                                                     cols: placement.cols,
                                                     rows: placement.rows,
                                                     x_offset: prefix
                                                         .saturating_add(placement.x_offset),
-                                                    image: placement.image,
+                                                    image: Some(placement.image),
+                                                    label: None,
+                                                    source:
+                                                        crate::kit::image_viewer::ViewerSourceId::File(
+                                                            source.source.clone(),
+                                                        ),
                                                 }),
                                             });
                                         } else {
@@ -597,6 +669,10 @@ fn vm_to_lines_impl(
                                                 lines.push(body_line(line.clone()));
                                             }
                                         }
+                                        image_anchors.push(ImageAnchor {
+                                            logical_idx: anchor_start,
+                                            logical_rows: lines.len().saturating_sub(anchor_start),
+                                        });
                                     }
                                 }
                             }
@@ -710,7 +786,14 @@ fn vm_to_lines_impl(
                 lines.push(body_line(Line::default()));
             }
 
-            (lines, copy_button, None, image_lines, mermaid_fences)
+            (
+                lines,
+                copy_button,
+                None,
+                image_lines,
+                mermaid_fences,
+                image_anchors,
+            )
         }
         TuiRenderUnit::TuiUserBubble(data) => {
             if let Some(ref info) = data.reminder {
@@ -721,22 +804,32 @@ fn vm_to_lines_impl(
                     None,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                 )
             } else {
-                let (lines, image_lines) =
-                    self::user::render_user_bubble_lines(data, grid, inline_pixels);
-                (lines, None, None, image_lines, Vec::new())
+                let (lines, image_lines, image_anchors) = self::user::render_user_bubble_lines(
+                    data,
+                    grid,
+                    inline_pixels,
+                    options.image_area_height,
+                );
+                (lines, None, None, image_lines, Vec::new(), image_anchors)
             }
         }
         TuiRenderUnit::TuiToolCard(data) => {
-            let (lines, image_lines) =
-                self::tool_card::render_tool_card_lines(data, grid, inline_pixels);
+            let (lines, image_lines, image_anchors) = self::tool_card::render_tool_card_lines(
+                data,
+                grid,
+                inline_pixels,
+                options.image_area_height,
+            );
             (
                 lines,
                 data.is_error.then(|| error::icon_button(grid, 0)),
                 None,
                 image_lines,
                 Vec::new(),
+                image_anchors,
             )
         }
         TuiRenderUnit::TuiSystemNote(data) => (
@@ -746,11 +839,13 @@ fn vm_to_lines_impl(
             None,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         ),
         TuiRenderUnit::TuiSystemReminder(data) => (
             self::user::render_system_reminder_lines(data, grid),
             None,
             None,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         ),
@@ -760,11 +855,12 @@ fn vm_to_lines_impl(
             None,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         ),
         TuiRenderUnit::TuiCollapsedGroup(data) => {
             let (lines, hits) = self::group::render_collapsed_group_lines(data, grid, frame);
             fold_hits = hits;
-            (lines, None, None, Vec::new(), Vec::new())
+            (lines, None, None, Vec::new(), Vec::new(), Vec::new())
         }
         TuiRenderUnit::TuiDivider(data) => (
             self::system::render_divider_lines(data, grid),
@@ -772,15 +868,17 @@ fn vm_to_lines_impl(
             None,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         ),
         TuiRenderUnit::TuiAskUserBlock(data) => {
             let (lines, layout) = self::interaction::render_ask_user_block_lines(data, grid);
-            (lines, None, layout, Vec::new(), Vec::new())
+            (lines, None, layout, Vec::new(), Vec::new(), Vec::new())
         }
         TuiRenderUnit::TuiTodoSummary(data) => (
             self::system::render_todo_summary_lines(data, grid),
             None,
             None,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         ),
@@ -791,8 +889,14 @@ fn vm_to_lines_impl(
     // 使后续行索引 +1——copy / interaction / image 的 logical_idx 与 markdown
     // stable overlay 起点同步顺延（台阶行由本函数插入，各 renderer 产出的
     // 索引以自身行序为基准）。
-    let (mut lines, mut copy_button, mut interaction, mut image_lines, mut mermaid_fences) =
-        rendered;
+    let (
+        mut lines,
+        mut copy_button,
+        mut interaction,
+        mut image_lines,
+        mut mermaid_fences,
+        mut image_anchors,
+    ) = rendered;
     if grid.indent > 0 && !lines.is_empty() {
         let step = match transition {
             ZoneTransition::EnterProcess(source) => Some(self::helpers::step_line(
@@ -817,6 +921,9 @@ fn vm_to_lines_impl(
             }
             for info in image_lines.iter_mut() {
                 info.logical_idx += 1;
+            }
+            for anchor in &mut image_anchors {
+                anchor.logical_idx = anchor.logical_idx.saturating_add(1);
             }
             for fence in &mut mermaid_fences {
                 fence.logical =
@@ -848,6 +955,7 @@ fn vm_to_lines_impl(
         genui_buttons,
         mermaid_fences,
         fold_hits,
+        image_anchors,
     )
 }
 

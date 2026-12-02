@@ -62,7 +62,7 @@
    - `ArchiveRoot` 锚到 `last_anchor`（可见时）或持有该 root 的条目/摘要；
    - 不新增持久化格式，不升级 `PROJECTION_POLICY_VERSION`；旧 v2/v3 投影渲染时应用同一位置规则。
 5. **事件与观测**：新增 Deferred 结果语义；`CompactEnded` 携带跳过原因（收益不足时含 G、M）；结构化日志记录 `C/P/M/R/G`、决策与原因、规划/原文验证/提交耗时、变更条数与写入次数；延后不增加失败计数、不触发错误传播。
-6. **文档**：同步更新 `docs/design/micro-compact.md`（决策表、Bash 策略、收据位置、Deferred 语义），保持现行行为与文档一致。
+6. **文档**：同步更新 `docs/design/18-context-compaction.md`（决策表、Bash 策略、收据位置、Deferred 语义），保持现行行为与文档一致。
 
 明确不做：
 
@@ -92,7 +92,7 @@
    - v2/v3 旧持久化投影渲染使用同一位置规则。
 3. Bash 改为 `PreviewOnly` 后：Bash 不再进入整组省略；长输出保留带省略标注的 head/tail 预览与 `archive_ref`；参数不被改写。
 4. 目标检查通过：`./scripts/cargo-rmcp-patched.sh test --locked -p peri-agent --lib`、相关 `peri-acp-types` 测试、`bash scripts/check-changed.sh`、`cargo fmt --check` 与仓库 clippy；`git diff --check` 干净。
-5. 更新后的 `docs/design/micro-compact.md` 与实现一致。
+5. 更新后的 `docs/design/18-context-compaction.md` 与实现一致。
 
 ## 验证记录
 

@@ -1,0 +1,27 @@
+# 用户待发送队列
+
+状态：现行设计。用户可在 Agent 工作时继续输入，查看待发项、立即发送选中的内容，或取回原稿。进入聊天气泡的确认点是消息已写入本次会话的历史。
+
+## 谁保存什么
+
+持久存储在所属 thread 的 MQ 中保存输入 ID、内容、附件、原稿和该输入的插件选择。会话级 `UserInputMailbox` 管理跨 turn 的发送选择、运行 ticket、命令回执和待发区的内存投影；TUI 只管理本地编辑、未确认命令及展示。`snapshot()` 是纯读取；显式 `refresh_from_store()` 在 revision 未变化时才合并查询结果。查询失败不能把现有草稿清空。[Mailbox 实现](../../peri-agent/src/session/user_input_mailbox.rs) · [快照对账](../../peri-agent/src/session/user_input_mailbox/snapshot.rs)
+
+## Enter、立即发送与停止
+
+| 用户操作或发生的阶段 | 可观察行为 |
+| --- | --- |
+| 空闲时提交，队列此前为空 | 服务端确认入队，且该项仍是唯一待发时，TUI 以同一 input ID 追加发送选择；等待交付期间显示提交反馈 |
+| 工作中按 Enter，或已有其他项待发 | 保存到队列。普通 idle 按 FIFO 每次交接一项；协商工具边界的输入在工具批次边界每次最多放行队首一项 |
+| 对选中项立即发送 | 固定本次选中的 ID。LLM 流式中且尚未摄取时可中断并由选择的输入继续；工具批次执行中保留当前工具，在整批结束后的 Receive 摄取 |
+| 单发、全发、取回 | 单发 B 可越过尚未选中的 A；全发用点击时的 ID 集合，含折叠项。取回只允许仍为 Queued 的项，返回完整原稿；正在编辑的新草稿不被覆盖 |
+| Stop | 取消匹配的当前 attempt；只回收未被 Receive 摄取的选择，保留 MQ 正文。迟到的旧 Stop 不能取消后续执行 |
+
+工具完成与下一次模型请求之间存在竞态。若新选择已被接纳而将发出的请求快照尚未包含输入，执行器回到 Receive，沿同一 attempt 重新准备；已被摄取的输入不会再通过取消重复运行。未协商工具边界的客户端仍按自身能力执行。[TUI 选择逻辑](../../peri-tui/src/kit/steer_state.rs) · [控制与竞态测试](../../peri-agent/src/session/user_input_mailbox_control_test.rs)
+
+## 协议与不确定结果
+
+ACP 协商 `peri.userInputQueue` 后，使用 `session/input/enqueue`、`session/input/dispatch`、`session/input/takeback` 和 `session/input/snapshot`。变更绑定会话、generation、command ID 和输入身份；回复和事件按 revision 合并。低于当前 revision 的旧快照不能覆盖新状态，同版本须与已知投影一致。会话准备失败且请求确定未发出时恢复原稿；已经发出但缺回执时保留原内容与 input ID 并对账。容量满时拒绝新输入并保留当前草稿。[请求与状态类型](../../peri-acp-types/src/session/user_input.rs)
+
+Queued 表示已持久接纳。选择提交后可进入 Dispatching，Receive 领取后进入 Claimed，写入历史后才发布 Delivered。取回与 Receive 的竞争只有一种终态。客户端依照稳定 input ID 去重，由可靠的交付事件生成气泡；终态快照只清理提交反馈。事件重试按至少一次投递处理，重试耗尽报告执行失败，不能以普通完成掩盖缺失。重启后从 MQ 恢复尚未移交的草稿，旧选择与运行票据留在原进程。[Thread MQ](14-thread-mq.md) · [幂等性测试](../../peri-agent/src/session/user_input_mailbox_idempotency_test.rs)
+
+[返回 10 Agent 执行循环](10-agent-loop.md) · [设计目录](README.md)

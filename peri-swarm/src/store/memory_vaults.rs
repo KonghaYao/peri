@@ -347,6 +347,9 @@ impl VaultStore for MemorySwarmStore {
         binding: SwarmBindingRow,
         write: MountWrite,
     ) -> Result<(), VaultError> {
+        // The dedicated-mount path writes the session row itself; it must apply
+        // the same v4 session-agent invariants as every other create path.
+        super::session_agent::validate(&row).map_err(|_| VaultError::SnapshotUnavailable)?;
         validate_mounted_create(&row, &binding, &write)?;
         let mut state = self.lock();
         if state.sessions.contains_key(&row.logical_id)

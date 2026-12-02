@@ -16,6 +16,7 @@ pub(crate) mod history_layout;
 mod hits;
 mod image_action;
 mod inline_image_draw;
+mod inline_image_hit;
 mod mermaid_scroll;
 mod props;
 pub(crate) mod render;
@@ -23,6 +24,7 @@ pub(crate) mod scroll;
 pub(crate) mod selection;
 mod slot_index;
 mod transcript;
+mod transcript_action;
 mod viewport_anchor;
 pub(crate) mod viewport_policy;
 mod vm_cache_slot;
@@ -54,6 +56,14 @@ mod p_matrix_tui_tests;
 #[cfg(test)]
 #[path = "inline_image_draw_test.rs"]
 mod inline_image_draw_tests;
+
+#[cfg(test)]
+#[path = "inline_image_action_test.rs"]
+mod inline_image_action_tests;
+
+#[cfg(test)]
+#[path = "image_reflow_test.rs"]
+mod image_reflow_tests;
 
 #[cfg(test)]
 #[path = "mermaid_viewport_test.rs"]
@@ -117,6 +127,7 @@ pub use message_area::*;
 
 pub(crate) use self::genui_action::dispatch_action as dispatch_genui_action;
 pub(crate) use self::hits::ImageHoverState;
+pub(crate) use self::inline_image_draw::clear_action as clear_inline_image_action;
 pub(crate) use footer::hash_todo_items;
 pub use footer::{TodoItem, TodoStatus};
 pub use props::MessageAreaProps;

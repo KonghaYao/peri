@@ -5,8 +5,10 @@
 - 授权：2026-10-08 用户要求「写为 P1 issue，附加 plan，准备移除这张表，使用新的 workspaces 机制」。
 - 实施分支：worktree `/Users/konghayao/code/ai/peri-remove-legacy-registrations-20261008`，分支 `refactor/remove-legacy-registrations-20261008`（基线 `29442517`）；按约束不 push。
 - 问题记录：[2026-10-08-p1-remove-legacy-execution-registrations.md](2026-10-08-p1-remove-legacy-execution-registrations.md)。
-- 目标态来源：`docs/design/storage-v2-machine-workspace-session.md` §3（第 115–149 行）。
+- 目标态来源：[审计原文：工作区与存储](https://github.com/KonghaYao/peri/blob/a08d477109eeda73a7cbf7f03d9fbaa1fa226e27/spec/issues/2026-10-08-remove-legacy-execution-registrations-plan.md#L8) §3（第 115–149 行）。
 - 约束：不改真实用户库做验证；不推送；未经要求不 commit。
+
+文中的旧章节和行号定位当时的工作树记录；当前归属见[会话身份](../../docs/design/11-session-identity.md)与[工作区和会话存储](../../docs/design/12-session-storage.md)。
 
 ## 1. 交付契约
 
@@ -48,7 +50,7 @@
 
 ### D2 Workspace 身份是否包含目录对象证据（本次的核心契约选择）
 
-问题：现行设计 `docs/design/session-id-environment.md` §3.2（第 105–132 行）规定身份键是 `(canonical locator, 文件对象证据)`，并明确「登记表允许同一路径有多个文件对象、同一对象出现在多个路径，各自得到新的 `ProjectId` 与 `WorkspaceId`」（第 116–118 行）、「工作区身份取 canonical root 路径加上该目录自身的文件对象证据」（第 124 行）。已批准目标设计 `docs/design/storage-v2-machine-workspace-session.md` §3（第 115–149 行）规定 `(machine_id, path)` 决定 Workspace 身份、`root`/`root_identity` 不再参与。两者不可同时成立，必须选一个。
+问题：现行设计 [审计原文：会话身份](https://github.com/KonghaYao/peri/blob/a08d477109eeda73a7cbf7f03d9fbaa1fa226e27/spec/issues/2026-10-08-remove-legacy-execution-registrations-plan.md#L51) §3.2（第 105–132 行）规定身份键是 `(canonical locator, 文件对象证据)`，并明确「登记表允许同一路径有多个文件对象、同一对象出现在多个路径，各自得到新的 `ProjectId` 与 `WorkspaceId`」（第 116–118 行）、「工作区身份取 canonical root 路径加上该目录自身的文件对象证据」（第 124 行）。已批准目标设计 [审计原文：工作区与存储](https://github.com/KonghaYao/peri/blob/a08d477109eeda73a7cbf7f03d9fbaa1fa226e27/spec/issues/2026-10-08-remove-legacy-execution-registrations-plan.md#L51) §3（第 115–149 行）规定 `(machine_id, path)` 决定 Workspace 身份、`root`/`root_identity` 不再参与。两者不可同时成立，必须选一个。
 
 - **方案 A：`(machine_id, path)` 唯一（与 storage-v2 目标态一致）**
   - 语义：`identity` 只是该行的「当前占用对象证据」，同路径换成新对象＝同一 Workspace 更新证据。
@@ -152,7 +154,7 @@ CREATE TABLE session_bindings (
 | schema 与迁移 | `canonical.rs`（DDL、`CREATE_V2_TABLES`、`CURRENT_SCHEMA_VERSION=19`、FK 移除）、新增 `storage_v19_migration.rs`、`sqlite_store/schema.rs` | 见 §4 |
 | 远端 | `remote/session_write.rs:35-71`（登记语句改为纯 workspaces upsert）、新增 `remote/schema_v19_upgrade.rs`、`remote/schema.rs`（`STORE_CONTRACT` → v4） | 与 §3 目标结构对齐 |
 | 测试 | 见 §6 | |
-| 文档与契约 | 按 D2 裁决修订 `docs/design/session-id-environment.md`（§3.2 登记键与多登记表述、§3.3 情景表；方案 A 下必改）或 `docs/design/storage-v2-machine-workspace-session.md`（§3；方案 B 下必改）；`storage-v2` 的 `:306` 行两方案下都要修；`docs/design/README.md` 仅在该文档状态变化时更新（`维护要求` 第 2 条）；`docs/standards/architecture-contracts.md:22`、`docs/code-index/peri-resources.md` | 按 `DOC-UPDATE-001` 核对路由；同一变更内文档与实现保持一致（`STD-INDEX-002`） |
+| 文档与契约 | 按 D2 裁决修订 [审计原文：会话身份](https://github.com/KonghaYao/peri/blob/a08d477109eeda73a7cbf7f03d9fbaa1fa226e27/spec/issues/2026-10-08-remove-legacy-execution-registrations-plan.md#L155)（§3.2 登记键与多登记表述、§3.3 情景表；方案 A 下必改）或 [审计原文：工作区与存储](https://github.com/KonghaYao/peri/blob/a08d477109eeda73a7cbf7f03d9fbaa1fa226e27/spec/issues/2026-10-08-remove-legacy-execution-registrations-plan.md#L155)（§3；方案 B 下必改）；`storage-v2` 的 `:306` 行两方案下都要修；`docs/design/README.md` 仅在该文档状态变化时更新（`维护要求` 第 2 条）；`docs/standards/architecture-contracts.md:22`、`docs/code-index/peri-resources.md` | 按 `DOC-UPDATE-001` 核对路由；同一变更内文档与实现保持一致（`STD-INDEX-002`） |
 
 write set 之间共享编译错误由协调者整合，不保留被删除字段的 mock 或 fallback。
 
@@ -270,7 +272,7 @@ write set 之间共享编译错误由协调者整合，不保留被删除字段�
 
 ### 9.7 文档同步（STD-INDEX-002）
 
-`docs/design/session-id-environment.md`（§3.2 身份键、§3.3 情景表、§4/§6.3 措辞、§8 版本行）、`docs/design/storage-v2-machine-workspace-session.md`（状态块后续变更注记、§6.2 两行、§6.3 注记、§6.2 版本段）、`docs/standards/architecture-contracts.md`（ARC-WORKSPACE-001、ARC-TURSO-STORAGE-001）、`docs/code-index/peri-resources.md`（速览、schema 行、归属行、契约版本、当前版本号）、当时的执行恢复 schema 审查（superseded 注记，原文见 Git 历史）。
+[审计原文：会话身份](https://github.com/KonghaYao/peri/blob/74ab29c14a7033d52c71067749c8bb1a0497b56c/spec/issues/2026-10-08-remove-legacy-execution-registrations-plan.md#L273)（§3.2 身份键、§3.3 情景表、§4/§6.3 措辞、§8 版本行）、[审计原文：工作区与存储](https://github.com/KonghaYao/peri/blob/74ab29c14a7033d52c71067749c8bb1a0497b56c/spec/issues/2026-10-08-remove-legacy-execution-registrations-plan.md#L273)（状态块后续变更注记、§6.2 两行、§6.3 注记、§6.2 版本段）、`docs/standards/architecture-contracts.md`（ARC-WORKSPACE-001、ARC-TURSO-STORAGE-001）、`docs/code-index/peri-resources.md`（速览、schema 行、归属行、契约版本、当前版本号）、当时的执行恢复 schema 审查（superseded 注记，原文见 Git 历史）。
 
 ### 9.8 基线红归因（对照实验，2026-10-08）
 

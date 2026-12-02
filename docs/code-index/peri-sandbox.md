@@ -17,7 +17,7 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 | --- | --- | --- |
 | 改管理面路由、`Allow` 与错误体 | `peri-sandbox-service/src/admin.rs`、`src/errors.rs` | `router`、`AdminState`、`SandboxView`；错误恒为 `{error:{code,message}}` + `application/json; charset=utf-8`；鉴权先于路由，`/healthz` 免鉴权；`ErrorCode::status` 是状态码唯一映射 |
 | 改预留/启动/关闭语义 | `src/admin.rs`、`src/lifecycle/mod.rs` | `POST /v1/sandboxes`：`lazy:true` 走 `Manager::reserve`，否则 `Manager::ensure`；`GET` 走 `describe`；`DELETE ?deleteData` 走 `close`。`Allow` 为 `GET, DELETE`；未知 404 `sandbox_not_found`，未知路由 404 `not_found` |
-| 改生命周期状态机 | `src/lifecycle/mod.rs`、`src/lifecycle/{commit,close,start_commit}.rs` | `Manager`、`ManagerConfig`、`Reservation`、`Running`；`reserved|starting|failed` 预留、`ready` 运行、有 runId 的 `stopped`，`stopping` 不对外；并发 `ensure` 单飞；启动失败 502 `start_failed`/`backend_exited`；`stop_incomplete` 阻止自动重启；`reserve` 成功返回以 `bindings.json` 持久写入成功为前提，写失败不留下内存预留；所有身份写入（`reserve` 提交、`ensure` 运行路径补写、`start_commit::commit_start`）都在持该环境提交锁的 owned 任务里完成「代际校验 + 写盘 + 内存提交」，请求取消不会留下「内存 Ready 而磁盘无绑定」；`ensure` 的 worker 启动也在该任务内、位于提交锁与代际校验之后，取消不会遗弃已启动 worker；`reserve` 提前确认 `reserved|starting|ready` 前若绑定缺失会按描述补写；`close` 先持 `start_gate`，在提交锁内递增代际（tombstone），结算已开始的提交任务后再 `forget`/收尾，因此 `DELETE ?deleteData=true` 成功后任何迟到写入都被丢弃 |
+| 改生命周期状态机 | `src/lifecycle/mod.rs`、`src/lifecycle/{commit,close,start_commit}.rs` | `Manager`、`ManagerConfig`、`Reservation`、`Running`；`reserved|starting|failed` 预留、`ready` 运行、有 runId 的 `stopped`，`stopping` 不对外；并发 `ensure` 单飞；启动失败 502 `start_failed`/`backend_exited`；`stop_incomplete` 阻止自动重启；`reserve` 成功返回以 `bindings.json` 持久写入成功为前提，写失败不留下内存预留；所有身份写入（`reserve` 提交、`ensure` 运行路径补写、`start_commit::commit_start`）都在持该环境提交锁的 owned 任务里完成「代际校验 + 写盘 + 内存提交」，请求取消不会留下「内存 Ready 而磁盘无绑定」；`ensure` 的 worker 启动也在该任务内、位于提交锁与代际校验之后，取消不会遗弃已启动 worker；`reserve` 提前确认 `reserved|starting|ready` 前若绑定缺失会按描述补写；`close` 先持 `start_gate`，在提交锁内递增代际（tombstone），结算已开始的提交任务后再 `forget`/收尾，因此 `DELETE ?deleteData=true` 成功后任何迟到写入（`reserve` 补写、`ensure` 补写、`start commit`）都被丢弃，尚未开始执行的提交任务在拿到锁时即退出、不被等待；成功返回后同进程 `describe`、磁盘回读与重启后 `describe` 都不恢复旧身份或旧 `runId` |
 | 改 idle 回收 | `src/lifecycle/mod.rs`、`src/idle.rs` | `Manager::sweep_idle`、`Sweeper::spawn`、`sweep_interval`；默认 30 分钟、`0` 关闭，周期 `clamp(idle/4,250ms,30s)`；只回收 `ready`、无在途请求/任务；回收保留数据与 `lastRunId`，投影 `stopped` |
 | 改 worker 启动/停止 | `src/lifecycle/worker.rs`、`src/lifecycle/launch.rs`、`src/lifecycle/fs_guard.rs` | `ProcessLauncher`（`current_exe()` + `plan_for`）、`WorkerLauncher`/`Worker` trait、`WorkerHandle::shutdown`；argv/env/cwd 只来自 `launch::plan_for`，`WorkerSpec` 携带 `sandbox_id`/`run_id`/`workspace_path`；启动前由 `fs_guard::prepare_layout` 创建/校验布局（0700、逐级拒绝符号链接；macOS tmp 必须真实目录 + 当前 uid + `mode & 0o077 == 0`，否则 409 `conflict`「untrusted sandbox tmp」）；SRT provider 另查 SRT CLI 可执行位与 `policy.json`，缺任何一项返回 `start_failed` 且不回落到 `direct`；ready 证明是 `initialize` + `tools/list`；stdio 由 `UpstreamProxy` 的 rmcp client 持有，停止顺序为取消上游客户端→SIGTERM 整组→超时 SIGKILL→`ProcessTree` 退出确认→按信任校验清理 macOS tmp（不可信则 `stop_incomplete`） |
 | 改 MCP 转发 | `src/mcp/proxy.rs`、`src/mcp/headers.rs` | `McpProxy::handle`；先 `begin_request` 再等 close 结算；冷态 POST 快照、其余 `ensure_for_request`；404/405/503/502 映射；剥 hop-by-hop/外层凭据、GET/HEAD 无 body、插内层 Bearer；响应体 Drop guard 释放占用并限 33 MiB |
@@ -143,6 +143,9 @@ S6 新增：
   `ensure` 的请求都在 owned 提交任务创建后立即取消；任务结算后只启动一个 worker
   （`starts=1`、`active=1`），`close` 后 `stops=1`、`active=0`。父提交上第二个
   worker 在拿到提交锁前随 future 被丢弃（`starts=2`、无 stop）。
+
+上述用例都在 Manager 公开 API 层用可控取消点覆盖，不靠延时；不额外声称真实
+HTTP 交错或非当前平台的进程生命周期已被逐一实测。
 
 规模事实：本 PR 触碰的 Rust 源文件均 <1000 行；生产代码最大是
 `src/lifecycle/mod.rs`（832 行），其次 `src/lifecycle/worker.rs`（737 行）、

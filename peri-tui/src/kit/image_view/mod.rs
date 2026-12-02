@@ -18,8 +18,8 @@ pub(crate) mod sizing;
 pub(crate) mod source;
 
 pub(crate) use cache::{
-    decode_image, failed, lookup, release_all_uploads, request, retain_upload, revision,
-    upload_available,
+    decode_image, failed, load_image, lookup, release_all_uploads, request, retain_upload,
+    revision, source_version, upload_available,
 };
 pub(crate) use sizing::{Budget, Fill};
 

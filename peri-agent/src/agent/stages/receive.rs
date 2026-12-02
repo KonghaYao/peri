@@ -2,7 +2,7 @@
 //!
 //! Receive 是循环入口和唯一消息消费点：存储在同一事务中把选中行写入
 //! `messages` 并删除 MQ 行，成功后才 mirror Transcript、发布交付事件并进入
-//! Compact/Reason/Act（`docs/design/thread-mq.md` §5.4）。
+//! Compact/Reason/Act（`docs/design/14-thread-mq.md`「Receive 与关闭」）。
 
 use crate::agent::events_v2::{ObserveEvent, RenderEvent, StateEvent};
 use crate::agent::stages::StageContext;
@@ -153,7 +153,7 @@ pub(super) async fn run_receive_with_budget(
             MqReceiveStatus::Missing => continue,
             MqReceiveStatus::Conflict => {
                 // 存储已删除冲突行，避免阻塞后续输入；历史保持不变。
-                // 身份冲突必须显式失败（`docs/design/thread-mq.md` §7 故障处理），
+                // 身份冲突必须显式失败（`docs/design/14-thread-mq.md`「Receive 与关闭」），
                 // 不能当作正常移交继续跑一轮模型调用。
                 conflict_count += 1;
                 tracing::warn!(

@@ -49,6 +49,8 @@ pub(crate) struct EntryRenderOptions {
     pub(crate) mermaid: MermaidMode,
     pub(crate) image: ImageMode,
     pub(crate) md_copy: bool,
+    /// 图片行预算的消息区分配高度；`Message` 面由宿主逐帧写入，其余面用默认值。
+    pub(crate) image_area_height: u16,
 }
 
 impl EntryRenderOptions {
@@ -62,6 +64,7 @@ impl EntryRenderOptions {
             mermaid: MermaidMode::Peek,
             image: ImageMode::Inline,
             md_copy: true,
+            image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
         }
     }
 
@@ -78,6 +81,7 @@ impl EntryRenderOptions {
             mermaid: MermaidMode::Schedule,
             image: ImageMode::TextOnly,
             md_copy: false,
+            image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
         }
     }
 
@@ -91,7 +95,15 @@ impl EntryRenderOptions {
             mermaid: MermaidMode::Schedule,
             image: ImageMode::Inline,
             md_copy,
+            image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
         }
+    }
+
+    /// 写入消息区分配高度（`Message` 面）；其余面忽略。
+    #[must_use]
+    pub(crate) const fn with_image_area_height(mut self, height: u16) -> Self {
+        self.image_area_height = height;
+        self
     }
 
     /// 测试用：在详情基线之上单独打开 md 复制按钮。
@@ -148,6 +160,11 @@ pub(crate) struct EntryRenderContext {
     pub(crate) language: u64,
     pub(crate) surface: EntrySurface,
     pub(crate) occurrence: u64,
+    /// `MsgAreaTracker` 报告的消息区分配高度；图片行预算由它派生。
+    ///
+    /// 详情面板/嵌套渲染没有消息区视口，传
+    /// [`crate::kit::inline_image::DEFAULT_AREA_HEIGHT`]。
+    pub(crate) image_area_height: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +189,8 @@ pub(crate) struct EntryRenderCache {
     copy_button: Option<CopyButtonInfo>,
     interaction: Option<InteractionLayout>,
     image_lines: Vec<ImageLineInfo>,
+    /// 图片在消息逻辑行中的位置（含未就绪/降级的标签行）；阅读锚点使用。
+    image_anchors: Vec<crate::kit::message_area::render::ImageAnchor>,
     genui_buttons: Vec<GenUiButtonInfo>,
     genui_revisions: Vec<(peri_tui_components::genui::GenUiBlockId, u64)>,
     /// 上次渲染时的 Mermaid 预览版本；只有含 Mermaid 的消息需要据此重算。
@@ -180,6 +199,10 @@ pub(crate) struct EntryRenderCache {
     /// 内联图片缓存版本；只有可能含图片的消息需要据此重算（图片完成后行高变化）。
     inline_image_revision: Option<u64>,
     has_inline_image: Option<bool>,
+    /// 本次渲染核对过的图片布局印章（编码版本 + H 派生行上限）。
+    image_layout_stamp: Option<crate::kit::inline_image::ImageLayoutStamp>,
+    /// 本次渲染时每张图片的展示状态；`Transcript::prepare` 用它判断是否真的需要重排。
+    image_signature: Vec<crate::kit::inline_image::ImageLayoutSignature>,
     /// 本消息内每处围栏的逻辑行范围；调度与阅读锚点共用。
     mermaid_fences: Vec<crate::kit::mermaid::FenceSpan>,
     /// 展开的正文空档组：成员标题逻辑行 → 成员 FoldKey（单击热区复用）。
@@ -216,6 +239,9 @@ impl EntryRenderCache {
             && self
                 .inline_image_revision
                 .is_some_and(|cached| cached != inline_image_revision);
+        let image_stamp = crate::kit::inline_image::layout_stamp(context.image_area_height);
+        let image_stamp_changed =
+            self.has_inline_image == Some(true) && self.image_layout_stamp != Some(image_stamp);
         // 转场翻转（相邻 entry 的起止 zone 变化，§6）改变本 slot 的入口台阶行——
         // 按 Layout 级重渲染本 slot，不牵动其他 slot 的缓存。
         let layout_changed = self.grid != Some(*grid)
@@ -226,7 +252,8 @@ impl EntryRenderCache {
             })
             || self.genui_state_changed()
             || preview_changed
-            || inline_image_changed;
+            || inline_image_changed
+            || image_stamp_changed;
         let period = vm.animation_period_frames();
         let animated = period != 0 && self.frame / period != frame / period;
         let invalidation = if content_changed {
@@ -245,7 +272,10 @@ impl EntryRenderCache {
             self.markdown_lines = MarkdownLineCache::default();
         }
         // surface profile + 逐帧属性 → 唯一渲染入口参数（surface 差异只在此映射）。
-        let options = context.surface.render_options(transition, Some(frame));
+        let options = context
+            .surface
+            .render_options(transition, Some(frame))
+            .with_image_area_height(context.image_area_height);
         if invalidation == EntryInvalidation::Animation {
             if let TuiRenderUnit::TuiAssistantBubble(bubble) = vm {
                 if let Some(reasoning) = bubble.reasoning.as_ref().filter(|entry| entry.is_running)
@@ -269,6 +299,7 @@ impl EntryRenderCache {
                     genui_buttons,
                     mermaid_fences,
                     fold_hits,
+                    image_anchors,
                 ) = crate::kit::message_area::render::vm_to_lines_with_options(
                     vm,
                     grid,
@@ -283,6 +314,7 @@ impl EntryRenderCache {
                 self.genui_buttons = genui_buttons;
                 self.mermaid_fences = mermaid_fences;
                 self.fold_hits = Arc::new(fold_hits);
+                self.image_anchors = image_anchors;
             }
         } else {
             self.markdown_lines.stable_start = None;
@@ -294,6 +326,7 @@ impl EntryRenderCache {
                 genui_buttons,
                 mermaid_fences,
                 fold_hits,
+                image_anchors,
             ) = crate::kit::message_area::render::vm_to_lines_with_options(
                 vm,
                 grid,
@@ -308,6 +341,7 @@ impl EntryRenderCache {
             self.genui_buttons = genui_buttons;
             self.mermaid_fences = mermaid_fences;
             self.fold_hits = Arc::new(fold_hits);
+            self.image_anchors = image_anchors;
         }
         self.genui_revisions = self
             .markdown_lines
@@ -317,6 +351,22 @@ impl EntryRenderCache {
             .chain(self.genui_buttons.iter().filter_map(|button| button.block))
             .map(|id| (id, crate::kit::genui::view_state::block_revision(id)))
             .collect();
+        if invalidation != EntryInvalidation::Animation {
+            // 逐帧动画不改变图片几何；此时不必重新扫描整条消息。
+            self.image_layout_stamp = Some(image_stamp);
+            self.image_signature = if context.surface == EntrySurface::Message {
+                let content_cols = u16::try_from(grid.content_width()).unwrap_or(u16::MAX);
+                let process_cols = u16::try_from(grid.process_content_width()).unwrap_or(u16::MAX);
+                crate::kit::inline_image::vm_image_signature(
+                    vm,
+                    content_cols,
+                    process_cols,
+                    context.image_area_height,
+                )
+            } else {
+                Vec::new()
+            };
+        }
         self.hash = Some(vm.content_hash());
         self.variant = Some(variant);
         self.grid = Some(*grid);
@@ -344,8 +394,32 @@ impl EntryRenderCache {
     }
 
     #[must_use]
-    pub(crate) fn inline_image_revision(&self) -> Option<u64> {
-        self.inline_image_revision
+    pub(crate) fn image_layout_stamp(&self) -> Option<crate::kit::inline_image::ImageLayoutStamp> {
+        self.image_layout_stamp
+    }
+
+    #[must_use]
+    pub(crate) fn image_signature(&self) -> &[crate::kit::inline_image::ImageLayoutSignature] {
+        &self.image_signature
+    }
+
+    #[must_use]
+    pub(crate) fn image_anchors(&self) -> &[crate::kit::message_area::render::ImageAnchor] {
+        &self.image_anchors
+    }
+
+    /// 记录一次「已核对、几何未变」的印章，避免下一帧重复扫描图片。
+    pub(crate) fn note_image_layout_checked(
+        &mut self,
+        stamp: crate::kit::inline_image::ImageLayoutStamp,
+    ) {
+        self.image_layout_stamp = Some(stamp);
+        self.inline_image_revision = Some(stamp.revision);
+    }
+
+    /// 布局需要重建（图片实际尺寸/展示状态变化）：下一次渲染必须重新核对。
+    pub(crate) fn invalidate_image_layout(&mut self) {
+        self.image_layout_stamp = None;
     }
 
     #[must_use]

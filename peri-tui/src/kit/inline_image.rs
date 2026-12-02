@@ -10,30 +10,56 @@ use crate::kit::image_view::{self, Budget, ImageSource, UploadId};
 use crate::kit::tui_render_unit::TuiRenderUnit;
 use peri_tui_components::markdown::image_links;
 
-/// 转录区正文图片（assistant markdown 独占行 / 用户手输 `![...]`）的最大行数。
-pub(crate) const MAX_ROWS: u16 = 8;
+/// 单张内联图片的默认行数上限：`min(18, max(1, floor(0.4 × H)))` 的封顶值。
+pub(crate) const MAX_ROWS: u16 = 18;
 
-/// 用户气泡单张图片的行预算（上传附件与手输图片共用）。
-pub(crate) const USER_IMAGE_ROWS: u16 = 6;
-
-/// 用户气泡全部图片的总行预算：超出后附件/图片只保留 meta 行。
-pub(crate) const USER_IMAGE_TOTAL_ROWS: u16 = 10;
-
-/// 工具卡单张图片的行预算。
-pub(crate) const TOOL_IMAGE_ROWS: u16 = 8;
-
-/// 工具卡全部图片的总行预算：超出后剩余图片降级为 meta 行。
-pub(crate) const TOOL_IMAGE_TOTAL_ROWS: u16 = 16;
+/// 用户气泡与工具卡多图总行数的封顶值：`min(24, max(1, floor(0.6 × H)))`。
+pub(crate) const GROUP_MAX_ROWS: u16 = 24;
 
 /// 单个工具卡最多渲染/请求的图片数（一次工具调用返回大量图片时限制编码线程）。
 pub(crate) const TOOL_IMAGE_MAX: usize = 4;
+
+/// 未经过 `MsgAreaTracker` 的渲染入口（测试、嵌套成员、详情面板文本路径）的
+/// 保守消息区高度：取 60 行正好让两个默认上限都封顶（18 / 24）。
+pub(crate) const DEFAULT_AREA_HEIGHT: u16 = 60;
+
+/// 单图行预算：`min(18, max(1, floor(0.4 × H)))`。
+///
+/// `H` 是 `MsgAreaTracker` 报告的消息区分配高度；「新输出」提示条只参与裁剪，
+/// 不从这里扣除，避免开关提示条时缩略图跨预算阈值反复变化。
+#[must_use]
+pub(crate) fn single_image_rows(area_height: u16) -> u16 {
+    let proportional = (u32::from(area_height) * 2 / 5) as u16;
+    proportional.clamp(1, MAX_ROWS)
+}
+
+/// 用户气泡/工具卡多图总行预算：`min(24, max(1, floor(0.6 × H)))`。
+#[must_use]
+pub(crate) fn group_image_rows(area_height: u16) -> u16 {
+    let proportional = (u32::from(area_height) * 3 / 5) as u16;
+    proportional.clamp(1, GROUP_MAX_ROWS)
+}
+
+/// 单图预算（列宽 + H 派生行数）。
+#[must_use]
+pub(crate) fn single_budget(cols: u16, area_height: u16) -> Budget {
+    Budget::new(cols, single_image_rows(area_height))
+}
 
 /// 扫描一条消息中的图片并发起请求（effect 边界调用，非 render body）。
 ///
 /// - assistant 走完整 markdown 扫描（整行仅图片语法与空白）；
 /// - 用户气泡：手输图片行 + 上传附件（摘要查询，载荷在 `image_view` 仓库）；
 /// - 工具卡：事件边界登记过的工具图片。
-pub(crate) fn request_vm_images(vm: &TuiRenderUnit, content_cols: u16, process_cols: u16) {
+///
+/// `area_height` 是 `MsgAreaTracker` 报告的消息区分配高度，用于派生单图/多图
+/// 行预算；预算键仍由列宽、行上限、单元格像素、协议与图源版本组成。
+pub(crate) fn request_vm_images(
+    vm: &TuiRenderUnit,
+    content_cols: u16,
+    process_cols: u16,
+    area_height: u16,
+) {
     let caps = *TERMINAL_CAPS.state().read();
     let cell_px = image_preview::cell_pixel_size();
     match vm {
@@ -43,24 +69,21 @@ pub(crate) fn request_vm_images(vm: &TuiRenderUnit, content_cols: u16, process_c
             } else {
                 content_cols
             };
+            let budget = single_budget(cols, area_height);
             // 只请求渲染器可能替换的独占行图片（整行仅图片语法与空白）。
             for line in bubble.text.lines() {
                 for url in image_line_urls(line) {
-                    image_view::request(
-                        ImageSource::File(&url),
-                        Budget::new(cols, MAX_ROWS),
-                        &caps,
-                        cell_px,
-                    );
+                    image_view::request(ImageSource::File(&url), budget, &caps, cell_px);
                 }
             }
         }
         TuiRenderUnit::TuiUserBubble(bubble) => {
-            request_user_images(bubble, content_cols, &caps, cell_px);
+            request_user_images(bubble, content_cols, area_height, &caps, cell_px);
         }
         TuiRenderUnit::TuiToolCard(card) => {
+            let budget = single_budget(process_cols, area_height);
             for id in card.images.iter().take(TOOL_IMAGE_MAX) {
-                request_tool_image(*id, process_cols, &caps, cell_px);
+                request_tool_image_with_budget(*id, budget, &caps, cell_px);
             }
         }
         _ => {}
@@ -70,10 +93,11 @@ pub(crate) fn request_vm_images(vm: &TuiRenderUnit, content_cols: u16, process_c
 fn request_user_images(
     bubble: &crate::kit::tui_render_unit::TuiUserBubble,
     content_cols: u16,
+    area_height: u16,
     caps: &crate::kit::terminal_caps::TerminalCaps,
     cell_px: Option<(u16, u16)>,
 ) {
-    let budget = Budget::new(content_cols, USER_IMAGE_ROWS);
+    let budget = single_budget(content_cols, area_height);
     for line in bubble.text.lines() {
         if let Some(url) = standalone_image_url(line) {
             image_view::request(ImageSource::File(&url), budget, caps, cell_px);
@@ -89,19 +113,13 @@ fn request_user_images(
     }
 }
 
-/// 工具图片请求（事件边界或 `request_vm_images` 共用）。
-pub(crate) fn request_tool_image(
+fn request_tool_image_with_budget(
     id: UploadId,
-    cols: u16,
+    budget: Budget,
     caps: &crate::kit::terminal_caps::TerminalCaps,
     cell_px: Option<(u16, u16)>,
 ) {
-    image_view::request(
-        ImageSource::Uploaded(id),
-        Budget::new(cols, TOOL_IMAGE_ROWS),
-        caps,
-        cell_px,
-    );
+    image_view::request(ImageSource::Uploaded(id), budget, caps, cell_px);
 }
 
 /// 该 VM 是否可能含图片；仅用于缓存失效门控（可能含代码块内的假阳性）。
@@ -115,6 +133,130 @@ pub(crate) fn vm_may_have_image(vm: &TuiRenderUnit) -> bool {
         TuiRenderUnit::TuiToolCard(card) => !card.images.is_empty(),
         _ => false,
     }
+}
+
+/// 一次渲染所依赖的图片布局印章：全局编码版本 + H 派生的单图/多图行上限。
+///
+/// 只有印章变化时才重新核对每张图的真实尺寸/展示状态；图片完成、延迟重试
+/// 或窗口高度跨阈值都会让印章前进，而「提示条开关」「无关图片完成」不会改变
+/// 本消息已渲染的几何。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ImageLayoutStamp {
+    pub revision: u64,
+    pub single_rows: u16,
+    pub group_rows: u16,
+}
+
+#[must_use]
+pub(crate) fn layout_stamp(area_height: u16) -> ImageLayoutStamp {
+    ImageLayoutStamp {
+        revision: image_view::revision(),
+        single_rows: single_image_rows(area_height),
+        group_rows: group_image_rows(area_height),
+    }
+}
+
+/// 单张图片的展示状态（阅读锚点与重排门控共用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImageLayoutState {
+    Pending,
+    Failed,
+    Ready {
+        pixels: (u32, u32),
+        cols: u16,
+        rows: u16,
+        x_offset: u16,
+    },
+}
+
+/// 一张图片的稳定来源键 + 当前展示状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImageLayoutSignature {
+    pub source: String,
+    pub state: ImageLayoutState,
+}
+
+/// 扫描 VM 的图片并快照当前展示状态；与渲染/请求使用同一行预算与查表口径。
+///
+/// 该函数只做内存查表（`lookup`/`failed`/`upload_available`），在渲染边界与
+/// effect 边界都可调用。返回空表示该消息不会产出内联图片。
+#[must_use]
+pub(crate) fn vm_image_signature(
+    vm: &TuiRenderUnit,
+    content_cols: u16,
+    process_cols: u16,
+    area_height: u16,
+) -> Vec<ImageLayoutSignature> {
+    let mut out = Vec::new();
+    match vm {
+        TuiRenderUnit::TuiAssistantBubble(bubble) => {
+            let cols = if bubble.is_brief() {
+                process_cols
+            } else {
+                content_cols
+            };
+            let budget = single_budget(cols, area_height);
+            for line in bubble.text.lines() {
+                for url in image_line_urls(line) {
+                    out.push(file_signature(&url, budget));
+                }
+            }
+        }
+        TuiRenderUnit::TuiUserBubble(bubble) => {
+            let budget = single_budget(content_cols, area_height);
+            for line in bubble.text.lines() {
+                if let Some(url) = standalone_image_url(line) {
+                    out.push(file_signature(&url, budget));
+                }
+            }
+            for attachment in &bubble.attachments {
+                out.push(upload_signature(attachment.upload_id(), budget));
+            }
+        }
+        TuiRenderUnit::TuiToolCard(card) => {
+            let budget = single_budget(process_cols, area_height);
+            for id in card.images.iter().take(TOOL_IMAGE_MAX) {
+                out.push(upload_signature(*id, budget));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn file_signature(url: &str, budget: Budget) -> ImageLayoutSignature {
+    ImageLayoutSignature {
+        source: format!("file:{url}"),
+        state: state_of(&ImageSource::File(url), budget),
+    }
+}
+
+fn upload_signature(id: UploadId, budget: Budget) -> ImageLayoutSignature {
+    ImageLayoutSignature {
+        source: format!("upload:{}:{}", id.digest, id.media.mime()),
+        state: state_of(&ImageSource::Uploaded(id), budget),
+    }
+}
+
+fn state_of(source: &ImageSource<'_>, budget: Budget) -> ImageLayoutState {
+    if let Some(placement) = image_view::lookup(source, budget) {
+        return ImageLayoutState::Ready {
+            pixels: placement.pixels,
+            cols: placement.cols,
+            rows: placement.rows,
+            x_offset: placement.x_offset,
+        };
+    }
+    if image_view::failed(source, budget) {
+        return ImageLayoutState::Failed;
+    }
+    // 上传载荷已被会话边界/淘汰清掉时不会再有完成事件，按失败展示 meta 行。
+    if let ImageSource::Uploaded(id) = source
+        && !image_view::upload_available(*id)
+    {
+        return ImageLayoutState::Failed;
+    }
+    ImageLayoutState::Pending
 }
 
 /// 整行仅一张图片语法时返回 url；行内混排、多个语法或空 url 返回 `None`。

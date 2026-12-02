@@ -1,7 +1,7 @@
 //! child 终态结算：终态、工作意图与结果消息的 MQ 接纳共用一次提交。
 //!
 //! 后台 task 是唯一的终态写入者。三次独立写入之间崩溃会留下
-//! 「子任务已结束、父会话没收到结果」（`docs/design/session-durability.md` §5.3）；
+//! 「子任务已结束、父会话没收到结果」（`docs/design/17-session-durability.md`「Child 终态」）；
 //! 后端一次提交，未实现原子操作则返回 Unsupported。
 
 use std::sync::Arc;
