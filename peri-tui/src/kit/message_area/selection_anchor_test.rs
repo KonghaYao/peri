@@ -30,6 +30,7 @@ fn anchor_test_context() -> crate::kit::entry_render_cache::EntryRenderContext {
         language: LANG_VERSION.get(),
         surface: EntrySurface::Message,
         occurrence: 0,
+        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
     }
 }
 

@@ -190,6 +190,23 @@ Pointer gesture 遵循 `Down → Pressed → Up/Cancel`：只有 Up 与 Down 命
 自定义输入或长说明使用响应式 form。选项 click 只选择/聚焦，提交是独立动作。历史 replay
 只恢复记录，不恢复已失效 request 的可提交能力。
 
+图片查看器是覆盖整个终端鼠标输入的模态 surface：`app_shell` 持有唯一实例，点击完成帧
+实际画出的图片或可读标签（用户上传附件、用户气泡本地 Markdown 图、顶层工具结果图在
+有源且超出行预算时的 1 行标签）后打开；键盘用焦点条目的 Tab 动作序列（Mermaid「查看图」
+与内联图片/可读标签按逻辑行排序，选中项在图片首行左侧显示 `▸`），选中身份是
+「条目 + 内容 hash + 文档内图片出现序号」——前置图片编码完成导致的布局重排不会改变
+选中目标与 `▸` 位置；身份消失（图片被移除/正文已变）时清空选择，Enter 不打开同序号的
+其他图片，未选中图片时 Enter 仍是折叠/提交。打开期间滚轮只缩放（极限仍消费）、左键
+拖拽/方向键平移、`−/+/0`、`Esc`、× 与遮罩均走同一命中快照。关闭（含抢占）消费随后的
+左键松手，禁止 click-through；审批、OAuth、AskUser、Panel 与向导优先接管：effect 在
+同一帧内先取消旧手势再关闭，只接受前景完成绘制后的新手势，且不改写前景待处理状态
+（审批不被查看器标记为已响应）。关闭后恢复打开前的阅读锚点、跟随模式与输入/条目焦点。
+查看器绘制前按主题弹窗背景清空 `OverlayFrame` 内区，下层聊天文字与内联图不透出；
+终端 < 40×12 时退化为全屏文字状态 + 关闭提示，点击任意位置或 `Esc` 均可关闭。横向
+超出可见列的图片不整图跳过：协议能安全纵向裁切时画可见片段，无法横向裁切时在可见区
+显示可读标签并保留打开动作。Kitty/Sixel 的整片重绘与清理路径在对应真实终端验收前保持
+关闭，未验收时退化为文字状态。
+
 ## 焦点、滚动与连续性
 
 `FocusOwner` 覆盖 composer、transcript、Inspector、Panel、Modal 和 popover。Modal 限制
@@ -204,6 +221,16 @@ Transcript follow 状态只有 `FollowBottom` 与带稳定 entry anchor 的 `Bro
 按 `EntryKey + intra-entry offset` 恢复锚点。pending decision、unseen failure、running activity
 与 new output 可在 composer 上方形成有界 Activity strip，激活后跳到 entry/详情，但不得抢
 viewport。
+
+消息区内联图片的缩略图高度取消息区分配高度 `H`：单图最多 `min(18, max(1, floor(0.4×H)))`
+行，用户气泡与工具卡多图合计最多 `min(24, max(1, floor(0.6×H)))` 行（工具卡最多 4 张）；
+底部 New output 提示条只裁剪可见区，不改变预算。放置结果（像素目标、格数、居中偏移）由
+`image_view::sizing` 一次算出，请求、占位、视觉行索引与绘制共用；部分可见时按可见行绘制
+片段，完全滚出视口才停止；横向超出可见列且协议无法安全裁切时，在可见区显示可读标签并
+保留打开查看器的动作。图片完成只重建实际尺寸/展示状态变化的可见消息；先按消息身份、
+正文源段落或图片在消息中的位置捕获阅读锚点，再替换行索引。跟随态继续贴底，浏览态保持原
+段落/图片的视觉位置。输入区待发送附件最多预览 6 行且受输入区自身预算约束，等待、失败或
+空间不足时保留现有附件标签。
 
 user prompt、assistant、reasoning 与 system event 延续连续 transcript：同一 message 不按 chunk
 创建 entry；tool/subagent interleaving 仍形成语义段；reasoning 默认弱化并可折叠；来源明确的

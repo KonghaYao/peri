@@ -150,6 +150,7 @@ impl DetailRenderCache {
             language,
             occurrence: hasher.finish(),
             surface: EntrySurface::Detail,
+            image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
         });
         self.grid = *grid;
         self.source = group.view_models.clone();

@@ -27,7 +27,7 @@ use crate::kit::image_safety::{
     ImageSafetyError, MAX_CACHE_BYTES, MAX_IMAGE_BYTES, MAX_IMAGE_SIDE, MAX_TOTAL_PIXELS,
     read_validated_image,
 };
-use crate::kit::terminal_caps::TerminalCaps;
+use crate::kit::terminal_caps::{GraphicsProtocol, TerminalCaps};
 
 use super::sizing::{self, Budget, Fill};
 use super::source::{
@@ -60,9 +60,11 @@ fn is_transient_failure(reason: &'static str) -> bool {
 /// 上传仓库驻留 base64 载荷。同时打满时进程峰值为 128 MiB，不是 64 MiB。
 const BYTE_BUDGET: usize = MAX_CACHE_BYTES as usize;
 
-/// 渲染期可用的图片：协议句柄 + 真实占用单元格 + 水平居中偏移。
+/// 渲染期可用的图片：协议句柄 + 共享放置结果（像素目标/格数/居中偏移）。
 #[derive(Debug, Clone)]
 pub struct Placement {
+    /// 编码目的像素尺寸（宽, 高）；与 `sizing::Placement::pixels` 同一份事实。
+    pub pixels: (u32, u32),
     pub cols: u16,
     pub rows: u16,
     /// 水平居中偏移（相对预算区域左边）。
@@ -90,7 +92,7 @@ impl std::fmt::Debug for ImageState {
     }
 }
 
-/// 版本键：来源版本 + 预算 + 单元格像素。
+/// 版本键：来源版本 + 预算 + 单元格像素 + 图形协议。
 ///
 /// 本缓存统一按 [`Fill::Upscale2x`] 铺满（转录区/气泡/工具卡/composer 预览同一
 /// 策略）；需要「不放大」的 surface（@image 交互浮层）走 `AsyncImage`，不进本缓存。
@@ -100,6 +102,7 @@ struct CacheKey {
     cols: u16,
     max_rows: u16,
     cell_px: (u16, u16),
+    protocol: GraphicsProtocol,
 }
 
 /// 来源版本：同路径 mtime/len 变化、上传摘要碰撞都视为不同图片。
@@ -200,6 +203,9 @@ struct Cache {
     /// effect 边界最近一次观测到的单元格像素尺寸；render 查表用它构造来源键，
     /// 不在每帧做 ioctl（TUI-RENDER-001）。`None` 表示尚未观测，一律未命中。
     observed_cell_px: Option<(u16, u16)>,
+    /// effect 边界最近一次观测到的图形协议；协议切换后旧编码不可复用。
+    /// `None` 表示尚未观测，一律未命中。
+    observed_protocol: Option<GraphicsProtocol>,
     /// 单测钩子：让接下来 N 次 `begin` 返回 `Deferred`（模拟并发槽位已满）。
     /// 不占用真实 inflight，避免污染其它并发图片测试。
     #[cfg(test)]
@@ -456,11 +462,59 @@ pub(crate) fn revision() -> u64 {
     REVISION.load(Ordering::SeqCst)
 }
 
+/// 完整来源版本：文件取 mtime+len 指纹，上传取仓库 epoch。
+///
+/// 独立解码的 surface（图片查看器）用它构造版本门；上传载荷已被会话边界清理或
+/// LRU 淘汰时返回 `None`，调用方应显示降级状态而不是无限等待。
+#[must_use]
+pub(crate) fn source_version(source: ImageSource<'_>) -> Option<u64> {
+    match source {
+        ImageSource::File(raw) => {
+            let path = resolve_local_path(raw)?;
+            let (_path, mtime, len) = file_version(path);
+            Some(version_stamp(mtime, len))
+        }
+        ImageSource::Uploaded(id) => {
+            let mut guard = cache().lock();
+            // `upload` 同时刷新 LRU；载荷存在才认为来源可用。
+            guard.upload(id.digest)?;
+            Some(guard.upload_epoch)
+        }
+    }
+}
+
+/// 读取并解码完整图片（查看器用）：复用 T5 校验、字节/像素上限与上传仓库，
+/// 不写入编码缓存。失败原因与后台编码路径同口径（不泄漏路径）。
+pub(crate) fn load_image(source: ImageSource<'_>) -> Result<DynamicImage, &'static str> {
+    match source {
+        ImageSource::File(raw) => {
+            let path = resolve_local_path(raw).ok_or("source")?;
+            let (_meta, buffer) = read_validated_image(&path).map_err(safety_reason)?;
+            decode_image(buffer)
+        }
+        ImageSource::Uploaded(id) => {
+            let payload = cache().lock().upload(id.digest).ok_or("source")?;
+            decode_upload(&payload)
+        }
+    }
+}
+
+/// mtime+len 的进程内版本指纹（FNV-1a，避免为版本门引入新依赖）。
+fn version_stamp(mtime: u128, len: u64) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in mtime.to_le_bytes().iter().chain(len.to_le_bytes().iter()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn source_ref(
     source: &ImageSource<'_>,
     epoch: u64,
     budget: Budget,
     cell_px: (u16, u16),
+    protocol: GraphicsProtocol,
 ) -> SourceRef {
     match source {
         ImageSource::File(raw) => SourceRef::File {
@@ -468,6 +522,7 @@ fn source_ref(
             cols: budget.cols,
             max_rows: budget.max_rows,
             cell_px,
+            protocol,
         },
         ImageSource::Uploaded(id) => SourceRef::Uploaded {
             digest: id.digest,
@@ -476,6 +531,7 @@ fn source_ref(
             cols: budget.cols,
             max_rows: budget.max_rows,
             cell_px,
+            protocol,
         },
     }
 }
@@ -491,11 +547,13 @@ pub(crate) fn lookup(source: &ImageSource<'_>, budget: Budget) -> Option<Placeme
     let Some(cell_px) = guard.observed_cell_px else {
         return None;
     };
+    let protocol = guard.observed_protocol?;
     let epoch = guard.upload_epoch;
-    let source = source_ref(source, epoch, budget, cell_px);
+    let source = source_ref(source, epoch, budget, cell_px, protocol);
     let state = guard.lookup(source)?;
     match state {
         ImageState::Ready(image) => Some(Placement {
+            pixels: image.pixel_size(),
             cols: image.cols(),
             rows: image.rows(),
             x_offset: budget.cols.saturating_sub(image.cols()) / 2,
@@ -524,8 +582,11 @@ pub(crate) fn failed(source: &ImageSource<'_>, budget: Budget) -> bool {
     let Some(cell_px) = guard.observed_cell_px else {
         return false;
     };
+    let Some(protocol) = guard.observed_protocol else {
+        return false;
+    };
     let epoch = guard.upload_epoch;
-    let source = source_ref(source, epoch, budget, cell_px);
+    let source = source_ref(source, epoch, budget, cell_px, protocol);
     matches!(guard.lookup(source), Some(ImageState::Failed(_)))
 }
 
@@ -547,11 +608,13 @@ pub(crate) fn request(
     let cell_px = cell_px
         .filter(|(w, h)| *w > 0 && *h > 0)
         .unwrap_or_else(|| encoder.font_size());
+    let protocol = caps.graphics;
     let (source_ref, source_id, upload, path) = {
         let mut guard = cache().lock();
-        // 这里是 effect 边界：记下当帧单元格尺寸，render 查表据此构造键，
-        // 字体/缩放变化后不会再命中旧 cell_px 的编码结果。
+        // 这里是 effect 边界：记下当帧单元格尺寸与协议，render 查表据此构造键，
+        // 字体/缩放/协议变化后不会再命中旧编码结果。
         guard.observed_cell_px = Some(cell_px);
+        guard.observed_protocol = Some(protocol);
         match source {
             ImageSource::File(raw) => {
                 let Some(path) = resolve_local_path(raw) else {
@@ -563,6 +626,7 @@ pub(crate) fn request(
                     cols: budget.cols,
                     max_rows: budget.max_rows,
                     cell_px,
+                    protocol,
                 };
                 let id = SourceId::File {
                     path: path.clone(),
@@ -583,6 +647,7 @@ pub(crate) fn request(
                     cols: budget.cols,
                     max_rows: budget.max_rows,
                     cell_px,
+                    protocol,
                 };
                 (
                     source_ref,
@@ -602,6 +667,7 @@ pub(crate) fn request(
         cols: budget.cols,
         max_rows: budget.max_rows,
         cell_px,
+        protocol,
     };
     let id = match cache().lock().begin(source_ref, key.clone()) {
         BeginOutcome::Spawn(id) => id,
@@ -670,7 +736,7 @@ fn encode(
         }
         (None, None) => return Err("source"),
     };
-    let cells = sizing::fit(
+    let geometry = sizing::placement(
         image.width(),
         image.height(),
         cell_px,
@@ -679,7 +745,7 @@ fn encode(
     )
     .ok_or("geometry")?;
     encoder
-        .encode_scaled(image, cells.cols, cells.rows)
+        .encode_placement(image, &geometry)
         .map(Arc::new)
         .ok_or("encode")
 }
@@ -754,7 +820,13 @@ pub(crate) fn wait_ready(
             return false;
         };
         let epoch = guard.upload_epoch;
-        let key = source_ref(&source, epoch, budget, cell_px);
+        let key = source_ref(
+            &source,
+            epoch,
+            budget,
+            cell_px,
+            guard.observed_protocol.unwrap_or_default(),
+        );
         match guard.lookup(key) {
             Some(ImageState::Ready(_)) => return true,
             Some(ImageState::Failed(_)) => return false,
@@ -780,7 +852,13 @@ pub(crate) fn has_registered(source: ImageSource<'_>, budget: Budget) -> bool {
         return false;
     };
     let epoch = guard.upload_epoch;
-    let source = source_ref(&source, epoch, budget, cell_px);
+    let source = source_ref(
+        &source,
+        epoch,
+        budget,
+        cell_px,
+        guard.observed_protocol.unwrap_or_default(),
+    );
     guard.lookup(source).is_some()
 }
 

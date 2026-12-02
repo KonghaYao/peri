@@ -16,7 +16,9 @@ use ratatui_kit::ratatui::layout::Rect;
 /// 遮挡集集中定义：新增浮层类型只需改这里，背景组件零改动。
 #[must_use]
 pub fn is_occluded() -> bool {
-    POPUP_KIND.state().read().is_some() || ACTIVE_PANEL.state().read().is_some()
+    POPUP_KIND.state().read().is_some()
+        || ACTIVE_PANEL.state().read().is_some()
+        || crate::kit::image_viewer_host::VIEWER_VISIBLE.get()
 }
 
 /// 仅弹窗层（不含面板）——底栏 D4：面板打开时仍可点 BgTask 行，弹窗仍挡。
@@ -89,12 +91,23 @@ mod tests {
         *ACTIVE_PANEL.state().write() = None;
         *POPUP_AREA.state().write() = None;
         *PANEL_AREA.state().write() = None;
+        crate::kit::image_viewer_host::VIEWER_VISIBLE.set(false);
     }
 
     #[test]
     #[serial]
     fn no_foreground_not_occluded() {
         reset();
+        assert!(!super::is_occluded());
+    }
+
+    #[test]
+    #[serial]
+    fn viewer_visible_occludes_background() {
+        reset();
+        crate::kit::image_viewer_host::VIEWER_VISIBLE.set(true);
+        assert!(super::is_occluded(), "查看器打开期间背景鼠标必须让路");
+        crate::kit::image_viewer_host::VIEWER_VISIBLE.set(false);
         assert!(!super::is_occluded());
     }
 

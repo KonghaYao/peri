@@ -504,7 +504,11 @@ fn test_user_bubble_file_mention_unaffected_by_attachment_record() {
 // ── 用户气泡整行 markdown 图片（终端像素协议）───────────────────────────
 
 fn write_red_png(path: &std::path::Path) {
-    let image = image::RgbaImage::from_pixel(64, 64, image::Rgba([220, 30, 30, 255]));
+    write_png(path, 64, 64);
+}
+
+fn write_png(path: &std::path::Path, width: u32, height: u32) {
+    let image = image::RgbaImage::from_pixel(width, height, image::Rgba([220, 30, 30, 255]));
     image
         .save_with_format(path, image::ImageFormat::Png)
         .expect("user inline image: png fixture must encode");
@@ -526,7 +530,7 @@ fn test_user_bubble_standalone_image_renders_placement_when_ready() {
     assert!(
         crate::kit::image_view::request_until_ready(
             crate::kit::image_view::ImageSource::File(source),
-            crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::USER_IMAGE_ROWS),
+            crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
             std::time::Duration::from_secs(5)
         ),
         "图片缓存应在渲染前就绪"
@@ -549,10 +553,15 @@ fn test_user_bubble_standalone_image_renders_placement_when_ready() {
         "用户气泡图片在正文列内居中"
     );
     assert!(
-        placement.cols == body_cols || placement.rows == crate::kit::inline_image::USER_IMAGE_ROWS,
-        "受限轴必须贴边（铺满）：cols={} rows={}",
+        placement.cols <= body_cols && placement.rows <= crate::kit::inline_image::MAX_ROWS,
+        "几何不得越过单图预算：cols={} rows={}",
         placement.cols,
         placement.rows
+    );
+    assert_eq!(
+        placement.pixels,
+        (128, 128),
+        "64×64 小图按 2× 上限编码（10×20 单元格）"
     );
     assert!(
         !lines
@@ -594,14 +603,14 @@ fn test_user_bubble_uploaded_image_renders_placement_when_ready() {
     assert!(
         crate::kit::image_view::request_until_ready(
             crate::kit::image_view::ImageSource::Uploaded(id),
-            crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::USER_IMAGE_ROWS,),
+            crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS,),
             std::time::Duration::from_secs(5),
         ),
         "上传图片应能编码就绪"
     );
     let ready_rows = crate::kit::image_view::lookup(
         &crate::kit::image_view::ImageSource::Uploaded(id),
-        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::USER_IMAGE_ROWS),
+        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
     )
     .expect("Ready")
     .rows;
@@ -655,22 +664,22 @@ fn test_user_bubble_uploaded_image_without_payload_shows_meta_only() {
     assert!(text.contains("[Image] Image 1"), "只保留 meta 行：{text:?}");
 }
 
-/// 多图总预算 10 行：6 行大图之后剩余 4 行放不下第二张 6 行图，
-/// 后续附件只显示 meta 行（不产生越界占位）。
+/// 多图总预算 24 行：首张占满单图上限 18 行后，剩余 6 行放不下第二张，
+/// 后续附件输出 1 行可点击超预算标签 + meta 记录行（不产生越界像素占位）。
 #[test]
 #[serial_test::serial]
 fn test_user_bubble_image_total_budget_caps_multi_image() {
     crate::i18n::init(Some("en"));
     crate::kit::image_view::release_all_uploads();
     let dir = tempfile::tempdir().expect("multi image budget: tempdir must exist");
-    let file = dir.path().join("red.png");
-    write_red_png(&file);
+    let file = dir.path().join("tall.png");
+    write_png(&file, 200, 200);
     let payload = {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD
             .encode(std::fs::read(&file).expect("read png fixture"))
     };
-    // 三张同一图片（同摘要）：第一张占 6 行（上限），剩余 4 行放不下第二张。
+    // 三张同一图片（同摘要）：每张需要 18 行，总预算 24 只放得下第一张。
     let attachment =
         crate::kit::tui_render_unit::UserAttachment::from_base64_payload(&payload, "image/png");
     let id = attachment.upload_id();
@@ -679,7 +688,7 @@ fn test_user_bubble_image_total_budget_caps_multi_image() {
     let cols = u16::try_from(grid.content_width()).expect("content width fits u16");
     assert!(crate::kit::image_view::request_until_ready(
         crate::kit::image_view::ImageSource::Uploaded(id),
-        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::USER_IMAGE_ROWS),
+        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
         std::time::Duration::from_secs(5),
     ));
     let vm = TuiRenderUnit::TuiUserBubble(TuiUserBubble::with_attachments(
@@ -693,10 +702,22 @@ fn test_user_bubble_image_total_budget_caps_multi_image() {
         .map(|info| usize::from(info.inline.as_ref().map_or(0, |p| p.rows)))
         .sum();
     assert!(
-        rows <= usize::from(crate::kit::inline_image::USER_IMAGE_TOTAL_ROWS),
-        "多图总行数不得超过 10 行，实际 {rows}"
+        rows <= usize::from(crate::kit::inline_image::group_image_rows(
+            crate::kit::inline_image::DEFAULT_AREA_HEIGHT
+        )),
+        "多图总行数不得超过 24 行，实际 {rows}"
     );
-    assert_eq!(image_lines.len(), 1, "第二张起只显示 meta 行");
+    assert_eq!(
+        image_lines.len(),
+        3,
+        "第一张像素占位 + 后两张 1 行可点击超预算标签"
+    );
+    for info in &image_lines[1..] {
+        let placement = info.inline.as_ref().expect("超预算标签");
+        assert_eq!(placement.rows, 1, "超预算标签只占 1 行");
+        assert!(placement.image.is_none(), "标签不画像素");
+        assert!(placement.label.is_some(), "标签保留可读文案");
+    }
     let text = super::all_text(&lines);
     assert_eq!(
         text.matches("[Image] Image").count(),
@@ -722,7 +743,7 @@ fn test_user_bubble_standalone_image_kept_as_text_without_inline_surface() {
     assert!(
         crate::kit::image_view::request_until_ready(
             crate::kit::image_view::ImageSource::File(source),
-            crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::USER_IMAGE_ROWS),
+            crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
             std::time::Duration::from_secs(5)
         ),
         "图片缓存应在渲染前就绪"
@@ -730,7 +751,7 @@ fn test_user_bubble_standalone_image_kept_as_text_without_inline_surface() {
 
     let vm = TuiRenderUnit::TuiUserBubble(TuiUserBubble::new(format!("![a]({source})")));
     let mut cache = crate::kit::markdown::MarkdownRenderCache::default();
-    let (lines, _, _, image_lines, _, _, _) = render::vm_to_lines_with_options(
+    let (lines, _, _, image_lines, _, _, _, _) = render::vm_to_lines_with_options(
         &vm,
         &grid,
         &mut cache,
@@ -760,7 +781,7 @@ fn test_user_bubble_inline_image_syntax_kept_as_text() {
     assert!(
         crate::kit::image_view::request_until_ready(
             crate::kit::image_view::ImageSource::File(source),
-            crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::USER_IMAGE_ROWS),
+            crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
             std::time::Duration::from_secs(5)
         ),
         "图片缓存应在渲染前就绪"

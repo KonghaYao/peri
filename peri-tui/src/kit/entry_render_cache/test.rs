@@ -42,6 +42,7 @@ fn context(surface: EntrySurface) -> EntryRenderContext {
         language: 0,
         surface,
         occurrence: 1,
+        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
     }
 }
 

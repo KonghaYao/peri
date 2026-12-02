@@ -852,6 +852,13 @@ attachment-image-name = 图片 { $index }
 user-attachment-image-meta = [图片] { $name } · { $size }
 # 超出展示预算的工具结果图片：$index 从 1 起，$mime 为媒体类型。
 tool-image-meta = [图片 { $index }] { $mime }
+# 有图源但当前帧放不下像素：1 行可点击标签。$index 从 1 起。
+tool-image-encoding = [图片 { $index }] 编码中… · 点击或按 Enter 打开
+# $index 从 1 起，$mime 为媒体类型。
+tool-image-over-budget = [图片 { $index }] { $mime } · 超出内联行预算 · 点击或按 Enter 打开
+# 终端无内联图片协议（或缺单元格尺寸）：终态文案，不会停在「编码中」。
+# $index 从 1 起，$mime 为媒体类型。
+tool-image-no-graphics = [图片 { $index }] { $mime } · 当前终端不支持内联图片
 # 服务端为控制展示体积而未下发的工具结果图片：$count 为省略张数，
 # 文本占位 `[image: mime]` 仍保留在工具输出里。
 tool-image-omitted = [图片过大未展示：{ $count } 张]
@@ -864,6 +871,28 @@ image-preview-loading = [Image: { $name }]
 image-preview-degraded = 仅受管理目录（~/.peri/images）内的图片可自动预览
 image-preview-error = 无法预览此图片
 image-preview-no-protocol = 当前终端无法进行图片像素渲染（缺少图形协议或单元格尺寸），仅显示文本信息
+
+# ---- 缩放查看器（image_viewer，spec §2）----
+# 标题、工具栏动作、比例标签、等待/失败/降级状态，以及图形后端无法自动清理时
+# 的说明。按钮文本保持短标签，便于窄窗口工具栏排布。
+image-viewer-title = 图片查看器 · { $name }
+image-viewer-upload-name = 上传的图片
+image-viewer-action-zoom-out = −
+image-viewer-action-zoom-in = +
+image-viewer-action-fit = 适应
+image-viewer-action-close = ×
+image-viewer-zoom-percent = { $percent }%
+image-viewer-status-loading = 正在加载图片…
+image-viewer-status-error = 无法打开此图片
+image-viewer-status-no-protocol = 当前终端无法进行图片像素渲染，请关闭查看器继续
+image-viewer-status-too-small = 窗口太小，无法显示图片
+image-viewer-cleanup-repaint = 当前终端的图形协议无法保证自动清理，请先重绘该区域再继续
+image-viewer-unverified-cleanup = 当前终端的全屏图片清理路径尚未验收，已保留行内图片
+image-inline-too-wide = 图片超出可见宽度，点击打开查看器
+# 有图源但当前帧放不下像素的用户附件：1 行可点击标签替代缩略图。
+image-inline-over-budget = [图片超出内联预览行数 · 点击或按 Enter 打开]
+# 退化态查看器（终端放不下外框）：保留可见的关闭入口。
+image-viewer-close-hint = 按 Esc 或点击任意位置关闭
 
 # ---- 消息条目状态后备文案（spec §4.1：符号的文本后备）----
 msg-status-running = 运行中

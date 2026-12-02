@@ -40,6 +40,11 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // surface（消息区、SubAgent 面板、弹窗）。能力位在这里订阅，hook 内部
     // 每帧读取 atom，避免跨帧持有 update 期的过期值。
     let _caps = hooks.use_atom(&atoms::TERMINAL_CAPS);
+    // 图片查看器（P1 spec `2026-12-02-p1-tui-image-viewer` §2）：状态与绘制 hook
+    // 注册在 NO_COLOR 剥离之前（post 顺序 = 注册序，剥离覆盖查看器）；事件/effect
+    // 在全局快捷键之后挂载，Ctrl+C 仍先由全局处理器消费。
+    let viewer_host = crate::kit::image_viewer_host::use_host(&mut hooks);
+    hooks.use_hook(|| crate::kit::image_viewer_host::ViewerDrawHook::new(viewer_host));
     let _no_color = hooks.use_hook(crate::kit::no_color::NoColorFrameHook::new);
 
     // 禁用 ratatui-kit 的 Ctrl+C 自动退出——peri 自行管理三级优先级链
@@ -70,6 +75,10 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         }),
     );
     event_handlers::register_root_handlers(&mut hooks);
+
+    // 图片查看器的订阅/effect/鼠标键盘路由：父组件先于子树注册，打开期间
+    // 持有全屏鼠标与键盘输入；绘制已在上方注册（NO_COLOR 之前）。
+    crate::kit::image_viewer_host::mount(&mut hooks, viewer_host);
 
     // /exit 命令——订阅 EXIT_REQUESTED 原子，submit_consumer 设为 true 时触发。
     let exit_requested_handle = hooks.use_atom(&atoms::EXIT_REQUESTED);
