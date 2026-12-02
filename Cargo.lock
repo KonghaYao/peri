@@ -4139,6 +4139,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "peri-sandbox"
+version = "0.2.0"
+dependencies = [
+ "axum 0.8.9",
+ "chrono",
+ "dirs 7.0.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tower 0.5.3",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "peri-swarm"
 version = "0.2.0"
 dependencies = [

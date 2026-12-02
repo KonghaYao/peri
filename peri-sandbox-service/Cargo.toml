@@ -1,0 +1,35 @@
+[package]
+name = "peri-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Peri sandbox native service — swarm management API, MCP forwarding and workspace file bridge"
+
+[lib]
+name = "peri_sandbox"
+path = "src/lib.rs"
+
+# 进程入口没有单元测试，显式声明 bin 只为关掉空的测试 harness 链接。
+[[bin]]
+name = "peri-sandbox"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+# `$HOME` 优先、失败回落到平台主目录，与仓库其他 CLI 一致。
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+# 服务入口绑定 TCP、多线程 runtime 与 SIGTERM；库侧只用 `spawn_blocking` 写绑定文件。
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

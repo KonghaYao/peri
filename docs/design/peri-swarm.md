@@ -1251,6 +1251,16 @@ Bun：
   （macOS `sandbox-exec` 需要父目录 search 权限）；公共 `peri-sandbox` policy
   默认不放行该目录。
 
+原生普通服务（S1，实施中）：
+
+- `peri-sandbox-service/`（package/bin `peri-sandbox`）是同一 TCP 面的 Rust 实现，
+  沿用上述变量面且不新增变量名。S1 只对齐 `GET /healthz`、`POST /v1/sandboxes`
+  的 `lazy:true` 预留与 `GET /v1/sandboxes/{id}`：预留只写 `bindings.json` v1、
+  返回固定 `sandboxId`/`workspacePath`/`mcpUrl`，不建目录、不启动 worker；Vault
+  环境 id 在 TCP 面 403。生命周期、MCP 转发与文件桥分别在 S2–S5 接管，镜像默认
+  入口仍是 Bun 服务。入口、契约与验证命令见
+  [peri-sandbox 代码索引](../code-index/peri-sandbox.md)。
+
 模型：
 
 - 部署级模型来自 `PERI_SWARM_MODEL` 与 `PERI_SWARM_SETTINGS_JSON`（可信 settings

@@ -20,6 +20,7 @@ members = [
     "peri-model",
     "peri-process",
     "peri-resources",
+    "peri-sandbox-service",
     "peri-time",
     "peri-runtime",
     "peri-swarm",
