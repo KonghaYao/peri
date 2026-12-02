@@ -312,6 +312,7 @@ export async function main(): Promise<void> {
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    manager.stopAcceptingSeeds();
     console.log(JSON.stringify({ event: 'swarm_server_stopping', signal }));
     if (sweepTimer !== null) clearInterval(sweepTimer);
     let exitCode = 0;

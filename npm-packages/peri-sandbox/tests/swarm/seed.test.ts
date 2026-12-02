@@ -148,6 +148,37 @@ test('发布时 workspace 已冷态安置，重复 create 和重启 attach 都�
   assert.equal(fake.calls.length, 0);
 });
 
+test('绑定写失败时移除本次 seed，不保留路由；重试可重新发布', async (t) => {
+  const { manager, handler } = fixture(t);
+  const id = 'env_tpl_binding-failure';
+  const sandbox = join(manager.root, deriveSandboxId(id));
+  const bindingsPath = join(manager.root, 'bindings.json');
+  mkdirSync(bindingsPath);
+  assert.equal((await handler(request(id, body([A], ONE)))).status, 503);
+  assert.equal(existsSync(sandbox), false);
+  assert.equal(manager.binding(id), undefined);
+  assert.equal(manager.reservation(id), undefined);
+
+  rmSync(bindingsPath, { recursive: true });
+  await manager.reserve('unrelated');
+  assert.equal(new SwarmManager({ root: manager.root }).binding(id), undefined);
+  assert.equal((await handler(request(id, body([A], ONE)))).status, 200);
+  assert.equal(readFileSync(join(sandbox, 'workspace', 'a.txt'), 'utf8'), 'hello');
+});
+
+test('关闭等待已登记的 seed，并在快照前关闭新 seed 入口', async (t) => {
+  const { manager } = fixture(t);
+  const id = 'env_tpl_admitted';
+  const first = manager.seed(id, parseSeedRequest(body([A], ONE)));
+  const closed = manager.closeAll();
+  await assert.rejects(manager.seed('env_tpl_after_shutdown', parseSeedRequest(body([], EMPTY))));
+  assert.equal((await first)?.seedSha256, ONE);
+  await closed;
+  assert.equal(manager.reservation(id), undefined);
+  assert.equal(manager.binding(id)?.sandboxId, deriveSandboxId(id));
+  assert.equal(existsSync(join(manager.root, deriveSandboxId('env_tpl_after_shutdown'))), false);
+});
+
 test('完成 50 文件与 4 MiB 批次，包括 4096 字节逻辑路径', async (t) => {
   const { manager, handler, fake } = fixture(t);
   const longPath = `/workspace/${[...Array<string>(15).fill('a'.repeat(255)), 'b'.repeat(245)].join('/')}`;

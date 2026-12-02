@@ -252,13 +252,15 @@ export function readSeedReceipt(root: string, sandboxId: string, logicalEnvId: s
   }
 }
 
+export type SeedDirectoryId = { dev: bigint; ino: bigint };
+
 /** 新目录只有本次操作可写；整个批次完成前不会发布或登记路由。 */
 export async function publishSeed(
   root: string,
   sandboxId: string,
   logicalEnvId: string,
   seed: CreateSeed,
-): Promise<SeedReceipt> {
+): Promise<{ receipt: SeedReceipt; identity: SeedDirectoryId }> {
   const target = join(root, sandboxId);
   if (
     !privateDir(root) ||
@@ -290,9 +292,10 @@ export async function publishSeed(
     };
     writeAtomic(join(stage, SEED_RECEIPT), JSON.stringify(receipt));
     if (lstatSync(target, { throwIfNoEntry: false }) !== undefined) throw seedUnavailable();
+    const { dev, ino } = lstatSync(stage, { bigint: true });
     renameSync(stage, target);
     published = true;
-    return receipt;
+    return { receipt, identity: { dev, ino } };
   } finally {
     // 未确认受限子进程退出时保留私有 staging，避免在 writer 仍运行时删除。
     if (!published && !writerUnconfirmed) rmSync(stage, { recursive: true, force: true });

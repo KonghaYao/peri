@@ -107,6 +107,8 @@ starting -> ready -> stopping -> closed
 
 单个管理进程独占沙箱根。受限 writer 在同根私有 staging 中写普通文件（目录 `0700`、文件 `0600`），不跟随 symlink；文件和回执均写妥后同卷 rename，再登记冷态路由，不启动 SRT。`.seed-receipt.json` 不在 workspace 或 home 内，也不进入 SRT `allowRead`。writer 未确认退出时只保留未发布的私有 staging，不从 HTTP 递归清理。
 
+刚发布的目录若登记绑定失败，桥在返回前按设备号与 inode 核对并清理，不删除已有回执目录。关停先关闭 seed 入口，再等待已登记的操作结束。
+
 重启后 `attach` 核对身份和原回执，再恢复 lazy 路由，不读取或重写初始文件；丢卷或回执时显式失败。`abort` 只清理本进程确认、设备号和 inode 一致且从未附着、启动或接收普通写入的冷态目录。普通 DELETE 不承担预置回滚，也不删除已发布环境的工作区数据。
 
 [上层应用契约](63-swarm-environments.md#模板冷态预置) · [路由](../../npm-packages/peri-sandbox/src/swarm/server.ts) · [seed 实现](../../npm-packages/peri-sandbox/src/swarm/seed.ts) · [D1 验收](../verification/swarm-template-application-d1.md)

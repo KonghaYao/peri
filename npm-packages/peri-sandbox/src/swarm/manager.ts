@@ -10,6 +10,7 @@ import {
   isSeedEnvironment,
   publishSeed,
   readSeedReceipt,
+  type SeedDirectoryId,
   type SeedReceipt,
   type SeedRequest,
   seedUnavailable,
@@ -149,8 +150,9 @@ export class SwarmManager {
   /** File writes holding the deletion barrier of one logical environment. */
   private readonly writesInFlight = new Map<string, { count: number; waiters: Array<() => void> }>();
   private readonly seeding = new Map<string, Promise<unknown>>();
+  private shuttingDown = false;
   /** 只有本进程刚发布、从未附着、启动或接受普通文件写入的目录可以补偿。 */
-  private readonly abortableSeeds = new Map<string, { dev: bigint; ino: bigint }>();
+  private readonly abortableSeeds = new Map<string, SeedDirectoryId>();
 
   constructor(options: SwarmManagerOptions = {}) {
     this.root = prepareSwarmRoot(resolveSwarmSandboxesRoot(options.root));
@@ -339,7 +341,12 @@ export class SwarmManager {
     request: SeedRequest,
   ): Promise<(SeedReceipt & { workspacePath: string }) | undefined> {
     assertLogicalEnvId(logicalEnvId);
-    if (!isSeedEnvironment(logicalEnvId) || this.seeding.has(logicalEnvId) || this.closing.has(logicalEnvId))
+    if (
+      this.shuttingDown ||
+      !isSeedEnvironment(logicalEnvId) ||
+      this.seeding.has(logicalEnvId) ||
+      this.closing.has(logicalEnvId)
+    )
       throw seedUnavailable();
     const operation = this.seedUnderGuard(logicalEnvId, request);
     this.seeding.set(logicalEnvId, operation);
@@ -367,10 +374,11 @@ export class SwarmManager {
 
     const onDisk = lstatSync(root, { throwIfNoEntry: false, bigint: true });
     let receipt: SeedReceipt;
+    let published: SeedDirectoryId | undefined;
     if (request.mode === 'create' && onDisk === undefined && current === undefined) {
-      receipt = await publishSeed(this.root, sandboxId, logicalEnvId, request);
-      const { dev, ino } = lstatSync(root, { bigint: true });
-      this.abortableSeeds.set(logicalEnvId, { dev, ino });
+      const result = await publishSeed(this.root, sandboxId, logicalEnvId, request);
+      receipt = result.receipt;
+      published = result.identity;
     } else {
       receipt = readSeedReceipt(this.root, sandboxId, logicalEnvId);
     }
@@ -395,16 +403,7 @@ export class SwarmManager {
       // 持有 seed guard；先持久删除路由，验证过的 inode 才能被移除。
       await this.bindings.forget(logicalEnvId);
       this.reservations.delete(logicalEnvId);
-      this.abortableSeeds.delete(logicalEnvId);
-      const latest = lstatSync(root, { bigint: true });
-      if (
-        !latest.isDirectory() ||
-        latest.dev !== owned.dev ||
-        latest.ino !== owned.ino ||
-        lstatSync(join(root, '.lock'), { throwIfNoEntry: false }) !== undefined
-      )
-        throw seedUnavailable();
-      rmSync(root, { recursive: true });
+      this.removeOwnedSeed(logicalEnvId, root, owned);
       return undefined;
     }
 
@@ -421,12 +420,19 @@ export class SwarmManager {
     if (!this.entries.has(logicalEnvId) && !this.starting.has(logicalEnvId)) {
       const lastUsedAt = this.now();
       const lastRunId = binding?.lastRunId ?? null;
-      await this.bindings.record(logicalEnvId, {
-        sandboxId,
-        workspacePath,
-        lastRunId,
-        lastUsedAt: lastUsedAt.toISOString(),
-      });
+      try {
+        await this.bindings.record(logicalEnvId, {
+          sandboxId,
+          workspacePath,
+          lastRunId,
+          lastUsedAt: lastUsedAt.toISOString(),
+        });
+      } catch (error) {
+        // 只补偿本次发布；已存在的回执目录不能因一次路由写失败而删除。
+        if (published !== undefined) this.removeOwnedSeed(logicalEnvId, root, published);
+        throw error;
+      }
+      if (published !== undefined) this.abortableSeeds.set(logicalEnvId, published);
       this.reservations.set(logicalEnvId, {
         logicalEnvId,
         sandboxId,
@@ -438,6 +444,21 @@ export class SwarmManager {
       });
     }
     return { ...receipt, workspacePath };
+  }
+
+  private removeOwnedSeed(logicalEnvId: string, root: string, owned: SeedDirectoryId): void {
+    this.abortableSeeds.delete(logicalEnvId);
+    const latest = lstatSync(root, { throwIfNoEntry: false, bigint: true });
+    if (latest === undefined) return;
+    if (
+      !latest.isDirectory() ||
+      latest.dev !== owned.dev ||
+      latest.ino !== owned.ino ||
+      lstatSync(join(root, 'home'), { throwIfNoEntry: false }) !== undefined ||
+      lstatSync(join(root, '.lock'), { throwIfNoEntry: false }) !== undefined
+    )
+      throw seedUnavailable();
+    rmSync(root, { recursive: true });
   }
 
   /**
@@ -587,8 +608,13 @@ export class SwarmManager {
     return { found: true, closed: entry !== undefined, deletedData: deleteData };
   }
 
+  stopAcceptingSeeds(): void {
+    this.shuttingDown = true;
+  }
+
   /** Stop every running instance without deleting persisted workspaces. */
   async closeAll(): Promise<void> {
+    this.stopAcceptingSeeds();
     await Promise.allSettled([...this.seeding.values()]);
     await Promise.allSettled([...this.closing.values()]);
     await Promise.allSettled([...this.starting.values()]);

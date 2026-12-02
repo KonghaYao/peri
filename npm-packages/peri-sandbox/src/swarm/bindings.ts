@@ -104,7 +104,7 @@ export function writeAtomic(path: string, text: string): void {
  */
 export class SwarmBindingsStore {
   readonly path: string;
-  private readonly bindings: Map<string, SwarmBinding>;
+  private bindings: Map<string, SwarmBinding>;
   private queue: Promise<void> = Promise.resolve();
 
   constructor(root: string) {
@@ -117,18 +117,26 @@ export class SwarmBindingsStore {
   }
 
   record(logicalEnvId: string, binding: SwarmBinding): Promise<void> {
-    this.bindings.set(logicalEnvId, binding);
-    return this.flush();
+    return this.update(logicalEnvId, binding);
   }
 
   forget(logicalEnvId: string): Promise<void> {
-    if (!this.bindings.delete(logicalEnvId)) return this.queue;
-    return this.flush();
+    return this.update(logicalEnvId);
   }
 
-  private flush(): Promise<void> {
-    const snapshot = `${JSON.stringify({ version: 1, bindings: Object.fromEntries(this.bindings) }, null, 2)}\n`;
-    const write = this.queue.then(() => writeAtomic(this.path, snapshot));
+  private update(logicalEnvId: string, binding?: SwarmBinding): Promise<void> {
+    // 排队的写入只以已持久化的映射为基准，不暴露或夹带上次写入失败的路由。
+    const write = this.queue.then(() => {
+      const next = new Map(this.bindings);
+      if (binding === undefined) {
+        if (!next.delete(logicalEnvId)) return;
+      } else {
+        next.set(logicalEnvId, binding);
+      }
+      const snapshot = `${JSON.stringify({ version: 1, bindings: Object.fromEntries(next) }, null, 2)}\n`;
+      writeAtomic(this.path, snapshot);
+      this.bindings = next;
+    });
     this.queue = write.then(
       () => undefined,
       () => undefined,
