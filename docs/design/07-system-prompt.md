@@ -28,6 +28,8 @@
 
 会话冻结输入及可信资源的条件见 [MetaHarness](03-meta-harness.md)。运行时消息和系统提醒进入各自的消息投影；主会话的组合提示词不写入 canonical Transcript。
 
+当用户输入 `@path` 时，AtMention 通过 Workspace 的 `workspace/readMention` 读取文件或目录。中间件用符合模型协议的函数名 `workspace_readMention` 创建工具调用，读取结果通过同一调用 ID 进入本轮上下文。
+
 ## 段落覆盖与缓存
 
 段落来源、ID 和 `(zone, order)` 必须确定且唯一。Cached 段只接受静态正文。覆盖文本在冻结准入点检查单段及总量、空内容、模板占位符和保留控制字。非法覆盖保留内置段并记录来源。恢复旧覆盖时用同样的渲染校验，不改变已保存快照。
