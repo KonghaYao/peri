@@ -5,6 +5,7 @@ on:
         branches: [main, pre-release/main]
     pull_request:
         branches: [main, pre-release/main]
+    workflow_dispatch:
 
 # 同一 PR 只保留最新运行；各分支的每次 push 仍独立验证。
 concurrency:

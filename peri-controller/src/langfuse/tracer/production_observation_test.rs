@@ -498,13 +498,13 @@ async fn gated_generation_preserves_raw_request_through_late_subagent_join() {
 const INPUT_ATTRIBUTE: &str = "langfuse.observation.input";
 
 /// 捕获 OTLP 正文并回 200 `{}` 的本地端点；只读正文，不解析凭据。
-struct CaptureServer {
+pub(super) struct CaptureServer {
     url: String,
     bodies: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl CaptureServer {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind capture server");
         let address = listener.local_addr().expect("capture server address");
         let bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -527,7 +527,7 @@ impl CaptureServer {
     }
 
     /// 已上线的观测 span（name + 字符串属性），按到达顺序。
-    fn spans(&self) -> Vec<SpanView> {
+    pub(super) fn spans(&self) -> Vec<SpanView> {
         self.bodies
             .lock()
             .expect("capture sink")
@@ -577,9 +577,9 @@ fn read_http_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
 }
 
 /// OTLP span 视图：名称与字符串属性。
-struct SpanView {
-    name: String,
-    attributes: HashMap<String, String>,
+pub(super) struct SpanView {
+    pub(super) name: String,
+    pub(super) attributes: HashMap<String, String>,
 }
 
 fn otlp_spans(body: &[u8]) -> Vec<SpanView> {
@@ -625,7 +625,7 @@ fn collect_spans(value: &serde_json::Value, spans: &mut Vec<SpanView>) {
 }
 
 /// 真实部署 session：捕获端点 + 有界内存路径（无暂存），冻结/编码/HTTP 全走产品实现。
-async fn capture_session(server: &CaptureServer) -> Arc<dyn LangfuseSessionLike> {
+pub(super) async fn capture_session(server: &CaptureServer) -> Arc<dyn LangfuseSessionLike> {
     let config = LangfuseConfig {
         public_key: Some("pk-capture".into()),
         secret_key: Some("sk-capture".into()),
