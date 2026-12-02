@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Git exports absolute GIT_DIR/GIT_WORK_TREE to hooks, and `git -C` does not
+# override them. Drop them so the commands below inspect the cache repository
+# instead of the Peri checkout that is running the hook.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX
+
 repo_root="$1"
 patch_id="$2"
 python_bin="$3"
