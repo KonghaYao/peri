@@ -868,6 +868,9 @@ Bun 桥把字节写进绑定里的物理工作区。
 - 网关先做严格 base64 解码并检查解码后大小；超过 4 MiB
   （`MAX_ENVIRONMENT_FILE_BYTES`）→ `413 request_too_large`
   （`details.field="data"`）。桥保留自己的第二道闸：解码后 8 MiB。
+- HTTP body 上限：桥按 `content-length` > 12 MiB 直接返回 `413 file_too_large`，
+  不读取 body；`Bun.serve` 全桥 `maxRequestBodySize` 同为 12 MiB（`main.ts`）。
+  这是进程级保护，不改变网关 4 MiB / 桥解码后 8 MiB 的文件语义上限。
 
 **list**：`GET /v1/agents/environments/{environmentId}/files`
 
@@ -876,13 +879,44 @@ Bun 桥把字节写进绑定里的物理工作区。
   不透明游标（网关原样透传，不解析）。未知 query → `400 invalid_query`。
 - 响应是 `TokenPage`：`{data,has_more,next}`；`next` 只在 `has_more` 时给出，
   作为下一次请求的 `page`。条目字段与 create 相同，`environment_id` 由网关填。
-- 只列普通文件；符号链接既不返回也不跟随，其他特殊文件跳过。过滤目录不存在返回
-  空页；过滤目录是符号链接或非目录 → `400 invalid_request`。桥对单次 list 有
-  50,000 条目扫描预算，超出 → `413 request_too_large`，`details.field="page"`、
-  `details.reason="scan_budget_exceeded"`（不带 `maxBytes`，避免与 create 的 4 MiB
-  文件上限混淆；不返回部分页）。list 是 **best-effort 快照**：扫描期间被并发删除
-  或被替换为非目录的目录不贡献条目，页不保证与并发写入线性一致；符号链接按扫描时
-  `lstat` 的观察跳过。
+- `page` 是上一次响应的 listing key：桥只校验 `logicalPath` 能生成的形状，允许
+  保留首段与反斜杠（它们只参与排序比较，不访问文件系统），分量 1..=128、总长
+  有界；非法游标 → `400 invalid_request`。`path` 过滤仍套用严格写地址规则，
+  `.codex` 等首段仍 `400`。
+- 只返回普通文件条目；条目本身是符号链接时不返回、不跟随，其他特殊文件跳过。
+  过滤目录不存在返回空页；过滤目录是符号链接或非目录 → `400 invalid_request`。桥对
+  单次 list 有 50,000 条目扫描预算，超出 → `413 request_too_large`，
+  `details.field="page"`、`details.reason="scan_budget_exceeded"`（不带 `maxBytes`，
+  避免与 create 的 4 MiB 文件上限混淆；不返回部分页）。list 是 **best-effort 快照**：
+  每个子目录在子树读完后复核一次；该复核之后才发生的删除/替换，或在扫描其他兄弟
+  目录期间发生的替换，已读条目仍可能出现在本页；页不保证与并发写入线性一致。
+- **读子进程隔离**：list 在宿主专用子进程中执行
+  （`npm-packages/peri-sandbox/src/swarm/confined-read.ts`，入口
+  `confined-read-child.ts`）。从托管根锚点逐段 `open(O_NOFOLLOW|O_DIRECTORY)`
+  取得 fd 与 `(dev,ino)`，相对 `lstat` 复核名字，`chdir(name)` 后立即用
+  `stat('.')` 与 fd 身份比对；之后只用相对名 `readdir`/`lstat`，不使用
+  `/dev/fd`（macOS 上不可用）。枚举后 `chdir('..')` 回到父目录并复核父身份，
+  再 `lstat(child)` 才接受条目。
+- 窗口内替换的语义：
+  - 打开前/打开后名字复核失败：扫描层跳过该子树；布局层返回空页或
+    `409 file_conflict`，过滤层返回空页或 `400 invalid_file_path`。
+  - `chdir` 成功但 cwd 身份与打开的 fd 不符：中止整个请求，`409 file_conflict`
+    ——cwd 已不可信，不能继续读取，也不能安全返回父目录。
+  - 枚举后父目录身份复核通过，但子项名字缺失、被替换或变成符号链接：丢弃该
+    子树的全部条目。
+  - 目录在枚举期间被移到不同父目录：`chdir('..')` 复核失败 → `409` 中止。
+- 失败分类：`ENOENT`/`ESTALE` 视为条目消失；`ENOTDIR`/`ELOOP` 在扫描层跳过，
+  在布局/过滤层按上一条返回；`ENAMETOOLONG` 是调用方路径问题 → `400`
+  `invalid_file_path`。只有真正的系统错误才是 500，不会被映射成部分页。
+- **残留窗口**：目录在最后一次复核之后才被移出 workspace 时，已读到的条目仍会
+  返回（同一 inode 的内容；不跟随攻击者指定的 symlink），与写路径“最后复核之后
+  移动仍 `200`”同类。Windows 不支持；`ESTALE` 与 `chdir` 后身份不符窗口的覆盖情况见
+  [验证记录](../verification/swarm-issue-651-2026-12-01.md)。保留目录的
+  Unicode/文件系统折叠限制不变
+  （`.managed-agentſ` 等仍不是安全边界）。
+- **代价**：每次 list 在子进程内整树同步枚举（`MAX_LIST_ENTRIES = 50,000`），
+  父进程排序、应用游标后切片；单页成本 O(树大小)，增量扫描/缓存不在本轮范围，见
+  [P2：list 扫描性能](../../spec/issues/2026-12-01-p2-swarm-list-scan-performance.md)。
 
 **路径规则**（网关与桥各自实现同一张表）：
 
@@ -902,11 +936,31 @@ Bun 桥把字节写进绑定里的物理工作区。
 - 桥在宿主**独立子进程**内写入（父进程只校验并转发字节）：以托管根为锚点，逐段用
   `O_NOFOLLOW` 打开目录、记录 `(dev, ino)` 后 `chdir`，并复核 cwd 身份；提交前后
   按绝对路径链逐级重开复核。缺失目录以 `0700` 创建且不信任 `mkdir` 结果。任一层
-  在窗口内被换成符号链接或另一个目录即回滚（`409 file_conflict`）。同一目标的
-  并发写按 `rename` 顺序生效（最后写入者胜），不产生半写文件；最终检查只要求目标
-  是已复核目录内的普通文件，不比较 inode。临时文件使用固定短随机名
-  （`.peri-<24 hex>.tmp`），不派生自目标名，避免接近 `NAME_MAX` 的目标把临时名
-  推到上限之外。
+  在窗口内被换成符号链接或另一个目录即回滚（`409 file_conflict`）。临时文件使用
+  固定短随机名（`.peri-<24 hex>.tmp`），不派生自目标名，避免接近 `NAME_MAX` 的
+  目标把临时名推到上限之外；list 隐藏该形状的条目，但仍计入扫描预算。
+- **并发与回滚所有权**：同一目标按 `(sandboxId, 逻辑路径)` 在桥进程内 FIFO 串行，
+  最终内容为 last-rename-wins，不产生半写文件。成功的最终检查只要求目标是已复核
+  目录内的普通文件，不比较 inode（比较会让并发写互相删除对方刚提交的文件）；
+  提交后复核失败的回滚才比较所有权：先用 `(dev,ino)` 判断目标是否仍是本次临时
+  文件，不是则原样保留；是则把该目录项原子移动到同目录的 `.peri-<24 hex>.tmp`
+  私有名，复核移动后的 inode 仍属于本次写入才删除。所有权检查之后才落地的替换会
+  被移动到私有名复核，确认不是本次写入后用硬链接尝试放回原名：`link` 在目标已存在
+  时失败，成功后保留私有名，不再按路径删除（目标与它是同一 inode 的两个硬链接；
+  按路径 `unlink` 无法只删除仍指向该 inode 的名字）；目标已被重建或文件系统不支持
+  硬链接时，条目保留在私有名下，绝不覆盖或删除他人文件。回滚不恢复原内容；串行化
+  只覆盖本桥进程，外部写者与多副本不协调；进程在移动与放回之间崩溃时，条目可能留在
+  私有临时名下；成功放回会留下一个隐藏的第二个名字。
+- **准入与队列**：active+waiting 最多 64 个写请求、64 MiB 声明字节（未声明
+  `content-length` 按 12 MiB 计费），超限 → `503 write_queue_full`；同一目标
+  active+waiting 达 8，第 9 个写请求 → `503 write_queue_full`。不同目标不共享目标
+  FIFO，但所有写请求共享全局准入（64 请求 / 64 MiB 声明字节）与 4 个 confined 写子
+  进程槽位；4 个槽位占满时，第 5 个不同目标的写入也会等待。
+- **删除屏障**：写请求持有 lease；桥 `DELETE /v1/sandboxes/{id}?deleteData=true`
+  与 `closeAll` 在删除任何数据前等待在途写。delete 先赢 → 写复查绑定得到 `404`；
+  写先赢 → delete 等写完成后删除，目录不会被重建。
+- **写入超时**：15s 后 `SIGKILL` 子进程，最多再等 1s 的 `close` 才释放槽位与
+  lease；返回 `503 write_outcome_unknown`（文件可能已提交，重试前应先 list）。
 - 目标是符号链接或非普通文件 → `409 file_conflict`；提交使用同目录 `rename`，只
   替换该目录项、从不跟随目标链接。路径与目标类型检查是**检查时**判定：写入成功后
   沙箱仍可自行移动/删除文件。目录被移出 workspace 时，桥只能在复核窗口内发现并
@@ -922,14 +976,20 @@ Bun 桥把字节写进绑定里的物理工作区。
 | --- | --- |
 | 本部署无绑定 | `404 unknown_environment` |
 | 桥 `404 sandbox_not_found` | `404 unknown_environment`（`details.reason="sandbox_not_found"`，保留 `received`） |
-| 桥不可达/超时/5xx/无效响应；未配置 Bun | `503 sandbox_bridge_unavailable`（`details.operation` 指明入口） |
+| 桥不可达/超时/无效响应；未配置 Bun | `503 sandbox_bridge_unavailable`（`details.operation` 指明入口） |
 | 桥 `400 invalid_file_path`/`invalid_request`、`409 file_conflict` | `400 invalid_request`（`details.field` 指 `path`、`page` 等，`details.reason` 保留桥码） |
 | 桥 `413`（create） | `413 request_too_large`，`details.field="data"`、`details.maxBytes`（4 MiB） |
 | 桥 `413`（list） | `413 request_too_large`，`details.field="page"`、`details.reason="scan_budget_exceeded"`（无 `maxBytes`） |
+| 桥其余状态（如 500/503，含 `503 write_queue_full`/`write_outcome_unknown`） | `503 sandbox_bridge_unavailable`，`details.upstreamStatus`/`details.upstreamCode` 保留 |
+
+桥内部的 `409 file_conflict` 在网关是 `400 invalid_request`，调用方不会看到桥的 409。
+上表只列错误到网关响应的映射，不是文件面的全部响应：本部署无绑定仍是
+`404 unknown_environment`，create 的 `type:"file_id"` 仍是 `422 unsupported_contract`。
 
 **明确不做**：`/v1/files`（Files API）与 `file_id` 存储；二进制下载、删除或批量
 create；目录条目；环境文件持久化表；`EnvironmentInfo.files` 初始文件引用（该字段
-恒为 `[]`，不是文件列表）；`Idempotency-Key` 去重（同路径覆盖本身幂等）。
+恒为 `[]`，不是文件列表）；`Idempotency-Key` 去重（同路径覆盖本身幂等）；list 的
+增量扫描、缓存或持久索引（#9，见 [P2 issue](../../spec/issues/2026-12-01-p2-swarm-list-scan-performance.md)）。
 
 桥侧线协议是 `GET/POST /v1/sandboxes/{logicalEnvId}/files`：POST 请求体
 `{path,data}`、响应 `{file:{path,sizeBytes}}`；GET 响应

@@ -234,7 +234,7 @@ async fn armed_continuation_query_failure_restores_eligibility_for_listener() {
         .await;
         sessions.get_mut(&harness.session_id).unwrap().cancel_token = None;
     }
-    harness.complete_child("armed-child");
+    harness.complete_child("armed-child").await;
     harness.listen();
     let first = tokio::time::timeout(
         Duration::from_secs(2),
@@ -376,7 +376,7 @@ async fn restored_armed_is_not_reactivated_after_new_prompt() {
         state.continuation_armed = false;
         state.continuation_epoch += 1;
     }
-    harness.complete_child("stale-generation-child");
+    harness.complete_child("stale-generation-child").await;
     harness.listen();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(

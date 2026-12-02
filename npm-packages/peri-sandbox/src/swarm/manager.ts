@@ -138,6 +138,8 @@ export class SwarmManager {
   private readonly inFlight = new Map<string, number>();
   /** Idle reclaim, explicit stop and delete serialize on the same workspace. */
   private readonly closing = new Map<string, Promise<CloseSwarmSandboxResult>>();
+  /** File writes holding the deletion barrier of one logical environment. */
+  private readonly writesInFlight = new Map<string, { count: number; waiters: Array<() => void> }>();
 
   constructor(options: SwarmManagerOptions = {}) {
     this.root = prepareSwarmRoot(resolveSwarmSandboxesRoot(options.root));
@@ -200,6 +202,41 @@ export class SwarmManager {
       await pending.catch(() => undefined);
       pending = this.closing.get(logicalEnvId);
     }
+  }
+
+  /**
+   * Reserve the environment against deletion while one file write runs.
+   *
+   * The count is incremented synchronously, so a concurrent `close` either sees
+   * this write and waits for it, or already holds `closing` — then this acquire
+   * waits for the close and the write re-checks its binding afterwards. A
+   * delete that lost the race therefore waits instead of removing the workspace
+   * under a running writer. The returned release is idempotent and wakes every
+   * waiter once the last write settles.
+   */
+  async acquireWorkspaceWrite(logicalEnvId: string): Promise<() => void> {
+    while (this.closing.has(logicalEnvId)) await this.whenCloseSettled(logicalEnvId);
+    const existing = this.writesInFlight.get(logicalEnvId);
+    const state = existing ?? { count: 0, waiters: [] as Array<() => void> };
+    if (existing === undefined) this.writesInFlight.set(logicalEnvId, state);
+    state.count += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      state.count -= 1;
+      if (state.count > 0) return;
+      this.writesInFlight.delete(logicalEnvId);
+      for (const waiter of state.waiters) waiter();
+      state.waiters.length = 0;
+    };
+  }
+
+  /** Resolve once no file write holds this environment, or when none is running. */
+  private writesSettled(logicalEnvId: string): Promise<void> {
+    const state = this.writesInFlight.get(logicalEnvId);
+    if (state === undefined || state.count === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => state.waiters.push(resolve));
   }
 
   /**
@@ -377,6 +414,11 @@ export class SwarmManager {
     assertLogicalEnvId(logicalEnvId);
     const pending = this.starting.get(logicalEnvId);
     if (pending !== undefined) await pending.catch(() => undefined);
+    // A file write holds a lease from `acquireWorkspaceWrite`. Removing the
+    // directory under it would let the write child re-create the workspace
+    // after the delete, so wait for the writes (bounded by their own timeout)
+    // before touching the instance, the directory or the bindings.
+    await this.writesSettled(logicalEnvId);
     const entry = this.entries.get(logicalEnvId);
     const binding = this.bindings.get(logicalEnvId);
     const reservation = this.reservations.get(logicalEnvId);
@@ -408,6 +450,7 @@ export class SwarmManager {
     const failures: unknown[] = [];
     for (const [logicalEnvId, entry] of [...this.entries]) {
       try {
+        await this.writesSettled(logicalEnvId);
         await entry.instance.close({ deleteData: false });
         this.entries.delete(logicalEnvId);
       } catch (error) {

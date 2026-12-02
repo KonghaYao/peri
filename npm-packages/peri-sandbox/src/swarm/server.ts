@@ -10,8 +10,10 @@ import {
 } from './cold-tools.js';
 import { assertLogicalEnvId, SwarmError, swarmErrorStatus } from './errors.js';
 import {
+  admitWorkspaceWrite,
   decodeCursor,
   listWorkspaceFiles,
+  MAX_FILE_REQUEST_BYTES,
   parseFileLimit,
   parseFileOrder,
   resolveWorkspace,
@@ -74,6 +76,19 @@ function decodeSegment(value: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Declared body size in bytes, or `undefined` when the header is absent or is
+ * not a plain decimal non-negative safe integer. An untrusted or malformed
+ * value is treated as undeclared: the admission then charges the full ceiling
+ * instead of trusting it.
+ */
+function declaredBodyBytes(request: Request): number | undefined {
+  const raw = request.headers.get('content-length');
+  if (raw === null || !/^\d+$/.test(raw)) return undefined;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : undefined;
 }
 
 /**
@@ -269,30 +284,43 @@ export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmReq
     });
   }
 
+  /**
+   * Create one file. The body is never read when the request declares more than
+   * the bridge accepts, and every body that is read holds an admission lease
+   * until it is written or rejected.
+   */
   async function createFile(request: Request, logicalEnvId: string): Promise<Response> {
-    let body: unknown;
+    const declared = declaredBodyBytes(request);
+    if (declared !== undefined && declared > MAX_FILE_REQUEST_BYTES)
+      return errorResponse(413, 'file_too_large', `request body exceeds ${MAX_FILE_REQUEST_BYTES} bytes.`);
+    const admission = admitWorkspaceWrite(declared);
     try {
-      body = await request.json();
-    } catch {
-      return errorResponse(400, 'invalid_request', 'request body must be JSON.');
+      let body: unknown;
+      try {
+        body = await request.json();
+      } catch {
+        return errorResponse(400, 'invalid_request', 'request body must be JSON.');
+      }
+      if (body === null || typeof body !== 'object' || Array.isArray(body))
+        return errorResponse(400, 'invalid_request', 'request body must be a JSON object.');
+      const record = body as Record<string, unknown>;
+      if (typeof record.path !== 'string' || typeof record.data !== 'string')
+        return errorResponse(400, 'invalid_request', 'path and data must be strings.');
+      const file = await writeWorkspaceFile(manager, logicalEnvId, record.path, record.data, { admission });
+      return jsonResponse(200, { file });
+    } finally {
+      admission.release();
     }
-    if (body === null || typeof body !== 'object' || Array.isArray(body))
-      return errorResponse(400, 'invalid_request', 'request body must be a JSON object.');
-    const record = body as Record<string, unknown>;
-    if (typeof record.path !== 'string' || typeof record.data !== 'string')
-      return errorResponse(400, 'invalid_request', 'path and data must be strings.');
-    const file = await writeWorkspaceFile(manager, logicalEnvId, record.path, record.data);
-    return jsonResponse(200, { file });
   }
 
-  function listFiles(url: URL, logicalEnvId: string): Response {
+  async function listFiles(url: URL, logicalEnvId: string): Promise<Response> {
     // A cold environment may already have files; never start it just to list.
     const workspaceRoot = resolveWorkspace(manager, logicalEnvId);
     const order = parseFileOrder(url.searchParams.get('order'));
     const limit = parseFileLimit(url.searchParams.get('limit'));
     const page = url.searchParams.get('page');
     const after = page === null ? null : decodeCursor(page, order);
-    const result = listWorkspaceFiles(workspaceRoot, {
+    const result = await listWorkspaceFiles(workspaceRoot, {
       dir: url.searchParams.get('path') ?? WORKSPACE_ROOT,
       order,
       limit,
@@ -451,7 +479,7 @@ export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmReq
         return errorResponse(400, 'invalid_request', 'logicalEnvId is not valid URL encoding.');
       assertLogicalEnvId(logicalEnvId);
       if (isVaultLogicalEnvId(logicalEnvId)) return vaultRefusal();
-      return request.method === 'GET' ? listFiles(url, logicalEnvId) : await createFile(request, logicalEnvId);
+      return request.method === 'GET' ? await listFiles(url, logicalEnvId) : await createFile(request, logicalEnvId);
     }
 
     return errorResponse(404, 'not_found', 'route not found.');

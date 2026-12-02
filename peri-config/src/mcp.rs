@@ -164,21 +164,28 @@ pub fn server_config_hash(config: &McpServerConfig) -> u64 {
             value.hash(&mut hasher);
         }
     }
+    // 每个字段值前写入稳定的字段名 tag：字段改名 hash 流即变化，避免未来把
+    // 字段改成裸 bool 或调整哈希顺序后不同字段的值静默碰撞。
     if let Some(system_mcp) = &config.system_mcp {
+        "system_mcp".hash(&mut hasher);
         system_mcp.hash(&mut hasher);
     }
     if let Some(system_mcp_tools) = &config.system_mcp_tools {
+        "system_mcp_tools".hash(&mut hasher);
         system_mcp_tools.hash(&mut hasher);
     }
     if let Some(system_mcp_timeout) = &config.system_mcp_timeout {
+        "system_mcp_timeout".hash(&mut hasher);
         system_mcp_timeout.hash(&mut hasher);
     }
     // 仅 true 参与哈希：eager（缺省）配置的哈希保持与旧版本一致。
     if config.dynamic {
+        "dynamic".hash(&mut hasher);
         true.hash(&mut hasher);
     }
     // 仅显式 direct 参与哈希：deferred（缺省/true）语义相同，保持旧哈希稳定。
     if config.defer_loading == Some(false) {
+        "defer_loading".hash(&mut hasher);
         false.hash(&mut hasher);
     }
     hasher.finish()

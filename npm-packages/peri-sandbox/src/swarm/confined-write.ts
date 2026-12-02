@@ -2,29 +2,34 @@ import { randomBytes } from 'node:crypto';
 import {
   type BigIntStats,
   closeSync,
-  constants,
   fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import {
+  conflict,
+  cwdIdentity,
+  DIRECTORY_FLAGS,
+  directoryIdentity,
+  enterCwd,
+  errnoOf,
+  type FileIdentity,
+  identityOf,
+  invalidPath,
+  isWorkspaceTempName,
+  sameIdentity,
+  systemFailure,
+} from './confined-path.js';
 import { SwarmError } from './errors.js';
 
-/**
- * Directory opens that never follow the last component. Every path segment is
- * opened this way before it is entered, so a symlink swapped in after an
- * earlier check is a detectable failure instead of an escape.
- */
-const DIRECTORY_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const TEMP_NAME_ATTEMPTS = 5;
-/** Fixed-length temp names keep the commit independent of the target name (NAME_MAX). */
-const TEMP_NAME_PATTERN = /^\.peri-[a-f0-9]{24}\.tmp$/;
 
 /** Test-only observation points; production code passes no hooks. */
 export interface ConfinedWriteHooks {
@@ -32,6 +37,16 @@ export interface ConfinedWriteHooks {
   afterOpen?: (component: string, depth: number) => void;
   /** After `rename` committed the target, before the final location recheck. */
   afterCommit?: () => void;
+  /**
+   * After the rollback confirmed the target is still this write's inode,
+   * before the entry is moved to a private name for the second check.
+   */
+  beforeCommittedRollback?: () => void;
+  /**
+   * After the moved entry was found to belong to another writer, before the
+   * rollback tries to restore it to the target.
+   */
+  beforeCommittedRollbackRestore?: () => void;
 }
 
 export interface ConfinedWriteOptions {
@@ -43,65 +58,10 @@ export interface ConfinedWriteOptions {
   readonly hooks?: ConfinedWriteHooks;
 }
 
-interface FileIdentity {
-  readonly device: bigint;
-  readonly inode: bigint;
-}
-
-function errnoOf(error: unknown): string | undefined {
-  return (error as NodeJS.ErrnoException | undefined)?.code;
-}
-
-function conflict(message: string): never {
-  throw new SwarmError('file_conflict', message);
-}
-
-function invalidPath(message: string): never {
-  throw new SwarmError('invalid_file_path', message);
-}
-
-/**
- * Name-length failures are the caller's path being unsupported on this
- * platform, not a race; everything else stays an ordinary error (HTTP 500).
- */
-function systemFailure(error: unknown, message: string): never {
-  if (errnoOf(error) === 'ENAMETOOLONG') invalidPath('a workspace path component exceeds the platform name limit.');
-  throw new Error(message, { cause: error });
-}
-
 /** Path-shaped failures after entry: too-long names are 400, the rest conflicts. */
 function entryFailure(error: unknown, message: string): never {
   if (errnoOf(error) === 'ENAMETOOLONG') invalidPath('a workspace path component exceeds the platform name limit.');
   conflict(message);
-}
-
-function identityOf(stats: BigIntStats): FileIdentity {
-  return { device: stats.dev, inode: stats.ino };
-}
-
-function directoryIdentity(descriptor: number): FileIdentity {
-  return identityOf(fstatSync(descriptor, { bigint: true }));
-}
-
-function sameIdentity(left: FileIdentity, right: FileIdentity): boolean {
-  return left.device === right.device && left.inode === right.inode;
-}
-
-/** `chdir`/cwd probing failures are layout races, not internal errors. */
-function enterCwd(path: string): void {
-  try {
-    process.chdir(path);
-  } catch {
-    conflict('workspace directory changed while writing.');
-  }
-}
-
-function cwdIdentity(): FileIdentity {
-  try {
-    return identityOf(statSync('.', { bigint: true }));
-  } catch {
-    conflict('workspace directory changed while writing.');
-  }
 }
 
 function validateAnchor(anchor: string): void {
@@ -152,8 +112,8 @@ function enterDirectory(component: string, depth: number, pinned: FileIdentity[]
   try {
     const identity = directoryIdentity(descriptor);
     hooks.afterOpen?.(component, depth);
-    enterCwd(component);
-    const current = cwdIdentity();
+    enterCwd(component, 'workspace directory changed while writing.');
+    const current = cwdIdentity('workspace directory changed while writing.');
     if (!sameIdentity(current, identity)) conflict('workspace directory changed while writing.');
     pinned.push(identity);
   } finally {
@@ -186,17 +146,37 @@ function verifyLocation(anchor: string, components: readonly string[], pinned: r
   }
 }
 
+/** One temp file and the inode it was created with; the identity proves ownership later. */
+interface TemporaryFile {
+  readonly name: string;
+  readonly identity: FileIdentity;
+}
+
 /**
- * Write the bytes to a fresh, short-named temp file in the current directory
- * and return its name.
+ * Generate one private temporary name for the current directory.
  *
  * The name is not derived from the target: a target close to NAME_MAX would
- * otherwise make the temp name itself invalid.
+ * otherwise make the temp name itself invalid. Callers create the entry
+ * exclusively and retry on collision.
  */
-function writeTemporary(bytes: Buffer): string {
+function temporaryName(): string {
+  const name = `.peri-${randomBytes(12).toString('hex')}.tmp`;
+  if (!isWorkspaceTempName(name)) throw new Error('generated an invalid temporary file name.');
+  return name;
+}
+
+/**
+ * Write the bytes to a fresh, short-named temp file in the current directory
+ * and return its name and inode.
+ *
+ * The name is not derived from the target: a target close to NAME_MAX would
+ * otherwise make the temp name itself invalid. The inode is captured before the
+ * descriptor closes so a later rollback can tell this write's file apart from a
+ * file another writer renamed over the target.
+ */
+function writeTemporary(bytes: Buffer): TemporaryFile {
   for (let attempt = 0; attempt < TEMP_NAME_ATTEMPTS; attempt += 1) {
-    const name = `.peri-${randomBytes(12).toString('hex')}.tmp`;
-    if (!TEMP_NAME_PATTERN.test(name)) throw new Error('generated an invalid temporary file name.');
+    const name = temporaryName();
     let descriptor: number;
     try {
       descriptor = openSync(name, 'wx', 0o600);
@@ -207,8 +187,9 @@ function writeTemporary(bytes: Buffer): string {
     try {
       writeFileSync(descriptor, bytes);
       fsyncSync(descriptor);
+      const identity = identityOf(fstatSync(descriptor, { bigint: true }));
       closeSync(descriptor);
-      return name;
+      return { name, identity };
     } catch (error) {
       try {
         closeSync(descriptor);
@@ -227,6 +208,74 @@ function writeTemporary(bytes: Buffer): string {
 }
 
 /**
+ * Allocate an unused private name for the rollback quarantine, or `undefined`
+ * when every attempt collided.
+ */
+function allocateQuarantineName(): string | undefined {
+  for (let attempt = 0; attempt < TEMP_NAME_ATTEMPTS; attempt += 1) {
+    const name = temporaryName();
+    if (lstatSync(name, { bigint: true, throwIfNoEntry: false }) === undefined) return name;
+  }
+  return undefined;
+}
+
+/**
+ * Best-effort cleanup after a failed post-commit recheck.
+ *
+ * An uncommitted write removes its own temp file by name. A committed write
+ * first confirms the target still is this write's inode, then moves the
+ * directory entry to a private name and re-checks it there: Node cannot unlink
+ * by inode, so deleting by path right after the check would remove a file that
+ * another writer renamed over the target in between. Only an inode this
+ * process wrote is ever unlinked. A replacement that slipped in after the
+ * ownership check is moved aside, detected by the second check, and restored
+ * with a hard link, whose `EEXIST` semantics never replace a target another
+ * writer created meanwhile. When the target already exists or the filesystem
+ * cannot link, the entry stays under the private name and is never deleted.
+ * A successful restore keeps that name too: unlinking by path cannot pick only
+ * the name still pointing at this inode, so it could delete a file another
+ * writer renamed there in between. Target and private name then are two hard
+ * links to one inode. A crash between the move and the restore can still leave
+ * the entry behind under that name.
+ */
+function rollback(committed: boolean, target: string, temporary: TemporaryFile, hooks: ConfinedWriteHooks): void {
+  try {
+    if (!committed) {
+      unlinkSync(temporary.name);
+      return;
+    }
+    const current = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    if (current === undefined || !current.isFile() || !sameIdentity(identityOf(current), temporary.identity)) return;
+    hooks.beforeCommittedRollback?.();
+    const quarantine = allocateQuarantineName();
+    if (quarantine === undefined) return;
+    try {
+      renameSync(target, quarantine);
+    } catch {
+      return;
+    }
+    const moved = lstatSync(quarantine, { bigint: true, throwIfNoEntry: false });
+    if (moved !== undefined && sameIdentity(identityOf(moved), temporary.identity)) {
+      unlinkSync(quarantine);
+      return;
+    }
+    hooks.beforeCommittedRollbackRestore?.();
+    try {
+      linkSync(quarantine, target);
+    } catch {
+      // target exists, or this filesystem cannot link: keep the entry under
+      // the private name; never replace or delete another writer's file.
+      return;
+    }
+    // Keep the private name after a successful restore. Unlinking it by path
+    // could delete a file that another writer renamed onto that name in
+    // between; the target and this name are hard links to the same inode.
+  } catch {
+    // Best effort; the conflict below is the primary outcome.
+  }
+}
+
+/**
  * Create or replace one regular file below a managed workspace anchor.
  *
  * Trusts no path component: every directory is opened with `O_NOFOLLOW`,
@@ -235,10 +284,19 @@ function writeTemporary(bytes: Buffer): string {
  * any level was moved or replaced, the write is rolled back relative to the
  * still-open cwd and reported as `file_conflict`.
  *
- * Concurrent writes to the same target are serialized by `rename` only for the
- * final directory entry: the last rename wins and every writer succeeds. The
- * final check therefore asserts "a regular file is there", not "my inode is
- * there"; comparing inodes would make peers delete each other's committed file.
+ * Concurrent writes to the same target commit in rename order and the last
+ * rename wins. The final check therefore asserts "a regular file is there", not
+ * "my inode is there": comparing inodes there would make peers delete each
+ * other's committed file. The caller serializes same-target writes within this
+ * bridge process only; other processes are not covered.
+ *
+ * The recheck window is best effort. When the recheck fails, the rollback only
+ * deletes an inode this process wrote: the target is moved to a private
+ * temporary name and re-checked there, and a replacement found at that point is
+ * restored with a hard link that never overwrites a newer target. The previous
+ * content is not restored (the commit already replaced it), and a successful
+ * link keeps the moved entry under that private name as a second name for the
+ * same inode.
  *
  * Only run this in a dedicated process: it changes the process cwd.
  */
@@ -258,8 +316,9 @@ export function writeConfined(options: ConfinedWriteOptions): void {
       conflict('workspace root is not a real directory.');
     }
     const anchorIdentity = directoryIdentity(anchorDescriptor);
-    enterCwd(anchor);
-    if (!sameIdentity(cwdIdentity(), anchorIdentity)) conflict('workspace root changed while writing.');
+    enterCwd(anchor, 'workspace directory changed while writing.');
+    if (!sameIdentity(cwdIdentity('workspace directory changed while writing.'), anchorIdentity))
+      conflict('workspace root changed while writing.');
     pinned.push(anchorIdentity);
 
     for (let depth = 0; depth < components.length - 1; depth += 1) {
@@ -282,7 +341,7 @@ export function writeConfined(options: ConfinedWriteOptions): void {
     try {
       verifyLocation(anchor, components, pinned);
       try {
-        renameSync(temporary, target);
+        renameSync(temporary.name, target);
       } catch (error) {
         const code = errnoOf(error);
         if (code === 'ENAMETOOLONG') invalidPath('a workspace path component exceeds the platform name limit.');
@@ -306,13 +365,9 @@ export function writeConfined(options: ConfinedWriteOptions): void {
       // report 200, so a file written by a peer is success, not a conflict.
       if (!final.isFile()) conflict('workspace target changed while writing.');
     } catch (error) {
-      try {
-        // Relative to the still-open cwd: this also removes the file when the
-        // containing directory was moved outside the workspace.
-        unlinkSync(committed ? target : temporary);
-      } catch {
-        // Best effort; the conflict below is the primary outcome.
-      }
+      // Relative to the still-open cwd: this also reaches the file when the
+      // containing directory was moved outside the workspace.
+      rollback(committed, target, temporary, hooks);
       throw error;
     }
   } finally {

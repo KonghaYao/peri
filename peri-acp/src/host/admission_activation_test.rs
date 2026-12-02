@@ -62,7 +62,7 @@ async fn user_input_between_continuation_validation_and_commit_revokes_old_turn(
         .unwrap()
         .activation
         .allow();
-    harness.complete_child("pending-child");
+    harness.complete_child("pending-child").await;
     let gate = crate::host::prompt_dispatch::admission_gate::install(&harness.session_id);
     let continuation = dispatch(
         &harness,
@@ -126,7 +126,7 @@ async fn revoke_before_commit(closing: bool) {
         .unwrap()
         .activation
         .allow();
-    harness.complete_child("pending-child");
+    harness.complete_child("pending-child").await;
     let gate = crate::host::prompt_dispatch::admission_gate::install(&harness.session_id);
     let continuation = dispatch(
         &harness,
@@ -217,7 +217,7 @@ async fn stop_after_eligibility_queries_blocks_model_execution() {
         .unwrap()
         .activation
         .allow();
-    harness.complete_child("pending-child");
+    harness.complete_child("pending-child").await;
     let gate = crate::host::prompt_dispatch::admission_gate::install(&format!(
         "{}:before_final_admission",
         harness.session_id
@@ -306,7 +306,7 @@ async fn new_prompt_after_eligibility_queries_supersedes_continuation() {
         .unwrap()
         .activation
         .allow();
-    harness.complete_child("pending-child");
+    harness.complete_child("pending-child").await;
     let gate = crate::host::prompt_dispatch::admission_gate::install(&format!(
         "{}:before_final_admission",
         harness.session_id
@@ -390,7 +390,7 @@ async fn continuation_after_eligibility_queries_still_dispatches() {
         .unwrap()
         .activation
         .allow();
-    harness.complete_child("pending-child");
+    harness.complete_child("pending-child").await;
     let gate = crate::host::prompt_dispatch::admission_gate::install(&format!(
         "{}:before_final_admission",
         harness.session_id
@@ -445,7 +445,7 @@ async fn stop_after_atomic_admission_cancels_registered_token_before_model_start
         .unwrap()
         .activation
         .allow();
-    harness.complete_child("pending-child");
+    harness.complete_child("pending-child").await;
     let gate = crate::host::prompt_dispatch::admission_gate::install(&format!(
         "{}:committed",
         harness.session_id
@@ -522,7 +522,7 @@ async fn user_input_after_atomic_admission_waits_for_the_committed_turn() {
         .unwrap()
         .activation
         .allow();
-    harness.complete_child("pending-child");
+    harness.complete_child("pending-child").await;
     let gate = crate::host::prompt_dispatch::admission_gate::install(&format!(
         "{}:committed",
         harness.session_id

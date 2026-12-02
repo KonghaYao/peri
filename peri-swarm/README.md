@@ -539,7 +539,7 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
 | `GET` | `/v1/agents/environments/{environmentId}` | 官方 `environments.retrieve`：`EnvironmentInfo`；本部署未预留 → `404 unknown_environment` |
 | `DELETE` | `/v1/agents/environments/{environmentId}` | Peri 扩展：仅停止未被 hosted session 引用的环境并移除绑定，保留数据；`200 {id,object:"agent.environment.deleted",deleted:true}`；未知或已删除 → `404 unknown_environment`，有引用 → `409 environment_in_use`，桥失败 → `503 sandbox_bridge_unavailable` |
 | `POST` | `/v1/agents/environments/{environmentId}/files` | `environments.files.create`：只接受 `{type:"inline",path:"/workspace/...",data:"<标准 base64>"}`；同路径替换普通文件，成功 `200` 返回 `{environment_id,object:"agent.environment.file",path,size_bytes}`。`type:"file_id"` → `422 unsupported_contract`（`details.resource="environments.files"`、`reason="files_api_unavailable"`） |
-| `GET` | `/v1/agents/environments/{environmentId}/files` | `environments.files.list`：`limit`（1..=100，默认 20）、`order`（`asc`/`desc`，默认 `desc`）、`path`（默认且允许恰好 `/workspace`）、`page`（不透明游标，原样透传）；响应 `{data,has_more,next}`，条目同 create |
+| `GET` | `/v1/agents/environments/{environmentId}/files` | `environments.files.list`：`limit`（1..=100，默认 20）、`order`（`asc`/`desc`，默认 `desc`）、`path`（默认且允许恰好 `/workspace`）、`page`（不透明游标，网关原样透传，桥按 listing key 校验）；响应 `{data,has_more,next}`，条目同 create |
 
 - 状态直接来自 Bun `GET /v1/sandboxes/{logicalEnvId}`：`reserved` 且无 `runId`
   （从未启动）或 `starting` → `pending`；`reserved` 且保留 `runId`（空闲回收后）→
@@ -562,23 +562,69 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
   本次写入并返回 `409 file_conflict`。目录被移出 workspace 时，子进程仍以 cwd
   相对路径删除刚 rename 的文件；但桥只能在复核窗口内发现并回滚，最后一次复核
   之后目录才被移出时，请求仍返回 `200`，文件随目录离开 workspace，桥不再回滚。
-  同一目标的并发写按 `rename` 顺序生效（最后写入者胜），不产生半写文件；
-  因此最终检查只要求目标仍是已复核目录内的普通文件，不再比较 inode。
-  临时文件使用固定短随机名（`.peri-<24 hex>.tmp`），不派生自目标名。
+- 并发与回滚所有权：同一目标按 `(sandboxId, 逻辑路径)` 在桥进程内 FIFO 串行，最终
+  内容为 last-rename-wins，不产生半写文件；成功的最终检查只要求目标是已复核目录内
+  的普通文件，不比较 inode。提交后复核失败的回滚才比较所有权：先用 `(dev,ino)`
+  判断目标是否仍是本次临时文件，不是则原样保留；是则把该目录项原子移动到同目录的
+  `.peri-<24 hex>.tmp` 私有名，复核移动后的 inode 仍属于本次写入才删除。所有权检查
+  之后才落地的替换会被移动到私有名复核，确认不是本次写入后用硬链接尝试放回原名：
+  `link` 在目标已存在时失败，成功后保留私有名（目标与它是同一 inode 的两个硬链接，
+  按路径 `unlink` 无法只删除仍指向该 inode 的名字）；目标已被重建或文件系统不支持
+  硬链接时，条目保留在私有名下，绝不覆盖或删除他人文件。回滚不恢复原内容；串行化
+  只覆盖本桥进程，外部写者与多副本不协调；进程在移动与放回之间崩溃时，条目可能留在
+  私有临时名下；成功放回会留下一个隐藏的第二个名字。临时名固定为
+  `.peri-<24 hex>.tmp`，不派生自目标名；list 不返回该形状的条目。
+- 准入与队列：active+waiting 最多 64 个写请求、64 MiB 声明字节（未声明
+  `content-length` 按 12 MiB 计费），超限 → `503 write_queue_full`；同一目标
+  active+waiting 达 8，第 9 个写请求 → `503 write_queue_full`。不同目标不共享目标
+  FIFO，但所有写请求共享全局准入（64 请求 / 64 MiB 声明字节）与 4 个 confined 写子
+  进程槽位；4 个槽位占满时，第 5 个不同目标的写入也会等待。
+- 删除屏障：写请求持有 lease；桥 `DELETE /v1/sandboxes/{id}?deleteData=true` 与
+  `closeAll` 在删除任何数据前等待在途写。delete 先赢 → 写复查绑定得到 404；
+  写先赢 → delete 等写完成后删除，目录不会被重建。
+- 写入超时 15s：子进程被 `SIGKILL` 后最多再等 1s 的 `close`，才释放槽位/lease；
+  返回 `503 write_outcome_unknown`（文件可能已提交，重试前应先 list）。
 - 目标是符号链接或非普通文件 → `409 file_conflict`；提交使用 `rename`，只替换
   该目录项、从不跟随目标链接。路径与目标类型检查是**检查时**判定；写入成功后
   沙箱仍可自行移动或删除文件。沙箱可写范围由 SRT 限制为 workspace/home/tmp，
   桥不扩大该范围。
-- 网关按解码后 4 MiB 拒绝（`413 request_too_large`，`details.maxBytes`），桥的
-  第二道闸是解码后 8 MiB。冷环境直接写工作区，不启动 SRT。
+- 大小与上限：网关解码后 4 MiB（`413 request_too_large`，`details.maxBytes`）、桥
+  解码后 8 MiB；桥在 HTTP 层看到 `content-length` > 12 MiB 时直接
+  `413 file_too_large` 且不读取 body，`Bun.serve` 全桥 `maxRequestBodySize` 同为
+  12 MiB（`main.ts`）。冷环境直接写工作区，不启动 SRT。
+- list 在**专用读子进程**内执行（`confined-read.ts`）：从托管根锚点逐段
+  `open(O_NOFOLLOW|O_DIRECTORY)` → `fstat (dev, ino)` → 相对 `lstat` 复核 →
+  `chdir(name)` → 立即 `stat('.')` 与 fd 身份比对；之后只用相对名
+  `readdir`/`lstat`。不使用 `/dev/fd`（macOS 实测不可用）。枚举后回到父目录并
+  复核父身份，再 `lstat(child)` 才接受条目。
+- 读路径失败语义：打开前/打开后名字复核失败 → 跳过该子树（扫描层），或按层返回
+  空页/`400`/`409`；`chdir` 成功但身份不符 → 中止整个请求（`409 file_conflict`，
+  不能信任 cwd）；枚举后子项名字缺失、被替换或变为 symlink → 丢弃整棵子树条目；
+  目录被移到不同父目录时 `chdir('..')` 身份校验失败 → `409` 中止。
+- 读路径探针与残留：`beforeRead` 把 `/workspace/target` 换成外部目录 symlink →
+  页只含 `keep.txt`，`secret-host.txt` 不出现；`afterOpen` 替换 → 跳过；`afterList`
+  同父目录 rename+替换 → 丢弃子树且 `200`；静态 symlink 父级不返回外部条目，
+  `path=/workspace/escape` → `400`，`workspace` 变 symlink → `409`。目录在最后一次
+  复核之后才被移出 workspace 时，已读到的条目仍返回（同一 inode 的内容；不再跟随
+  攻击者指定的 symlink），与写路径“最后复核之后移动仍 `200`”同类。保留目录的
+  Unicode/文件系统折叠限制不变（`.managed-agentſ` 等仍不是安全边界）。`ESTALE`
+  未实测；`chdir` 后身份不符的窗口没有确定性测试钩子；Windows 不支持。
+- list 仍是整树同步枚举（在子进程内）并排序后切片，单页成本 O(树大小)；CodeRabbit
+  #9 未修，见 [P2：list 扫描性能](../spec/issues/2026-12-01-p2-swarm-list-scan-performance.md)。
+- 游标与过滤：`page` 按 listing key 校验，允许保留首段与反斜杠（只参与排序比较，
+  不访问文件系统），分量 1..=128；`path` 过滤仍套用严格写地址规则（`.codex` 等
+  仍 `400`）。
 - 文件面错误：未知环境或桥 404 → `404 unknown_environment`（桥 404 的
   `details.reason="sandbox_not_found"`）；桥不可达 → `503 sandbox_bridge_unavailable`；
-  桥 400/409 → `400 invalid_request`；桥 413 → `413 request_too_large`。list 的
-  50,000 条目扫描预算超出时是 `413` + `details.field="page"` +
-  `details.reason="scan_budget_exceeded"`（不带 `maxBytes`），与 create 的 4 MiB
-  文件上限区分。list 只列普通文件，符号链接既不返回也不跟随；过滤目录不存在返回
-  空页。list 是 **best-effort 快照**：扫描期间被并发删除或被替换为非目录的目录
-  不贡献条目，不保证与写入线性一致；符号链接按扫描时的 `lstat` 判定。
+  桥 400/409 → `400 invalid_request`（`details.reason` 保留桥码，桥的 `409` 对外是
+  `400`）；桥 413 → `413 request_too_large`；桥 503（含 `write_queue_full`/
+  `write_outcome_unknown`）→ `503 sandbox_bridge_unavailable`，`details.upstreamStatus`/
+  `details.upstreamCode` 保留。list 的 50,000 条目扫描预算超出时是 `413` +
+  `details.field="page"` + `details.reason="scan_budget_exceeded"`（不带
+  `maxBytes`），与 create 的 4 MiB 文件上限区分。list 只返回普通文件条目；条目本身
+  是符号链接时不返回，读路径不跟随 symlink；过滤目录不存在返回空页。list 是
+  **best-effort 快照**：每个子目录只在子树读完后复核一次；该复核之后或扫描其他
+  兄弟目录期间发生的删除/替换，已读条目仍可能出现在本页；不保证与写入线性一致。
 - 公开 `cwd` 是工具实际执行目录：hosted 会话有绑定时等于 `sandbox.workspacePath`；
   `environment=none` 或无绑定时回落网关工作目录。存储行 `cwd`（`session/new.cwd`
   与重复 create 的冲突判定）仍是网关工作目录，不随投影改变。

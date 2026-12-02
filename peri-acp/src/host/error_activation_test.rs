@@ -142,7 +142,9 @@ async fn model_failure_recovers_automatically(during_failure: bool) {
     ).await.unwrap_err();
     assert!(error.message.contains("400"), "{}", error.message);
     if !during_failure {
-        harness.complete_task("after-failure", BgTaskKind::Agent, false);
+        harness
+            .complete_task("after-failure", BgTaskKind::Agent, false)
+            .await;
     }
     harness.wait_for_terminals(2).await;
     failure.assert_async().await;
@@ -238,7 +240,7 @@ async fn assembly_failure_blocks_old_watermark_and_automatically_processes_new_e
         .unwrap()
         .frozen
         .take();
-    harness.complete_child("old-input");
+    harness.complete_child("old-input").await;
     harness.listen();
     harness.wait_for_terminals(1).await;
     assert!(!crate::host::activation::mq_allowed(&harness.cfg, &harness.session_id).await);
@@ -280,7 +282,9 @@ async fn assembly_failure_blocks_old_watermark_and_automatically_processes_new_e
         .get_mut(&harness.session_id)
         .unwrap()
         .frozen = frozen;
-    harness.complete_task("failed-workflow", BgTaskKind::Workflow, false);
+    harness
+        .complete_task("failed-workflow", BgTaskKind::Workflow, false)
+        .await;
     assert!(
         queue
             .admission_watermark()

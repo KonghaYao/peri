@@ -47,7 +47,7 @@ async fn internal_execution_announces_identity_and_matching_terminal() {
         .unwrap()
         .activation
         .allow();
-    harness.complete_child("identity-child");
+    harness.complete_child("identity-child").await;
     let response = crate::host::dispatch_prompt_turn(
         json!({"sessionId": harness.session_id, "message":{"role":"user", "content":[]}}),
         crate::host::PromptOrigin::Continuation {
@@ -83,7 +83,7 @@ async fn failed_execution_assembly_closes_the_announced_identity_once() {
         .unwrap()
         .activation
         .allow();
-    harness.complete_child("failed-child");
+    harness.complete_child("failed-child").await;
     harness
         .sessions
         .lock()
