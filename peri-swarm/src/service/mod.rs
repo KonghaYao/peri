@@ -4,11 +4,15 @@
 //! with an ACP-backed actor service that implements the same trait; the HTTP
 //! layer never branches on which implementation is present.
 
+pub mod agents;
+pub(crate) mod automation_agent;
+pub mod automations;
 pub(crate) mod environments;
 mod in_memory;
 pub(crate) mod official_items;
 pub(crate) mod session_vaults;
 pub(crate) mod subagents;
+pub(crate) mod templates;
 pub(crate) mod usage;
 
 pub use in_memory::{InMemorySwarmService, ServiceCall, ServiceConfig, TurnPolicy};
@@ -126,54 +130,12 @@ impl CreateSessionCommand {
     }
 }
 
-/// Tri-state write used by `sessions.update` across the process boundary.
+/// Tri-state write shared with the Agents resources.
 ///
-/// Serde maps an omitted field (through `#[serde(default)]`) to [`Keep`] and an
-/// explicit `null` to [`Clear`]. A plain `Option<Option<T>>` cannot express
-/// this: `null` deserializes as the outer `None`, i.e. "keep".
-///
-/// [`Keep`]: UpdateField::Keep
-/// [`Clear`]: UpdateField::Clear
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum UpdateField<T> {
-    #[default]
-    Keep,
-    Clear,
-    Set(T),
-}
-
-impl<T> UpdateField<T> {
-    #[must_use]
-    pub fn is_keep(&self) -> bool {
-        matches!(self, Self::Keep)
-    }
-}
-
-impl<T: Serialize> Serialize for UpdateField<T> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        match self {
-            Self::Keep | Self::Clear => serializer.serialize_none(),
-            Self::Set(value) => value.serialize(serializer),
-        }
-    }
-}
-
-impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for UpdateField<T> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        match serde_json::Value::deserialize(deserializer)? {
-            serde_json::Value::Null => Ok(Self::Clear),
-            value => serde_json::from_value(value)
-                .map(Self::Set)
-                .map_err(serde::de::Error::custom),
-        }
-    }
-}
+/// Defined in [`crate::domain::patch`] so the domain row types do not depend on
+/// this service module; re-exported here because `sessions.update` has always
+/// named it through [`crate::service`].
+pub use crate::domain::UpdateField;
 
 /// Fully validated `sessions.update` command (official `SessionUpdateParams`).
 ///

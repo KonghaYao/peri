@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     adopt_refusal, expected_columns, missing_columns, missing_tables, require_supported_meta,
-    vault_schema, MetaRow, CREATE_INDEX_SQL, CREATE_META_TABLE_SQL, CREATE_TABLE_SQL,
-    SWARM_STATE_CONTRACT, SWARM_STATE_ENGINE, SWARM_STATE_SCHEMA_VERSION,
+    swarm_v3_schema, vault_schema, MetaRow, SchemaEpoch, CREATE_INDEX_SQL, CREATE_META_TABLE_SQL,
+    CREATE_TABLE_SQL, SWARM_STATE_CONTRACT, SWARM_STATE_ENGINE, SWARM_STATE_SCHEMA_VERSION,
 };
 use crate::store::SwarmStateError;
 
@@ -26,33 +26,35 @@ fn current() -> MetaRow {
 }
 
 #[test]
-fn the_owned_identity_is_version_two_on_postgres() {
-    assert_eq!(SWARM_STATE_SCHEMA_VERSION, 2);
+fn the_owned_identity_is_version_three_on_postgres() {
+    assert_eq!(SWARM_STATE_SCHEMA_VERSION, 3);
     assert_eq!(SWARM_STATE_ENGINE, "postgres");
     assert_eq!(SWARM_STATE_CONTRACT, "peri.swarm.postgres/v1");
     require_supported_meta(&current()).expect("this build's identity is supported");
-    require_supported_meta(&meta(1, SWARM_STATE_ENGINE, SWARM_STATE_CONTRACT))
-        .expect("已登记的 v1 可迁移");
+    for legacy in [1, 2] {
+        require_supported_meta(&meta(legacy, SWARM_STATE_ENGINE, SWARM_STATE_CONTRACT))
+            .expect("已登记的旧版本可迁移");
+    }
 }
 
 #[test]
 fn a_newer_version_fails_closed_with_a_repair_hint() {
-    let error = require_supported_meta(&meta(3, SWARM_STATE_ENGINE, SWARM_STATE_CONTRACT))
-        .expect_err("version 3 is not this build's");
+    let error = require_supported_meta(&meta(4, SWARM_STATE_ENGINE, SWARM_STATE_CONTRACT))
+        .expect_err("version 4 is not this build's");
     assert!(
         matches!(
             error,
             SwarmStateError::SchemaVersion {
-                found: 3,
-                expected: 2
+                found: 4,
+                expected: 3
             }
         ),
         "{error:?}"
     );
     let message = error.to_string();
     for hint in [
-        "version 3",
-        "expected 2",
+        "version 4",
+        "expected 3",
         "PERI_SWARM_STATE_STORE",
         "README",
     ] {
@@ -69,7 +71,7 @@ fn an_older_version_fails_closed_too() {
             error,
             SwarmStateError::SchemaVersion {
                 found: 0,
-                expected: 2
+                expected: 3
             }
         ),
         "{error:?}"
@@ -123,46 +125,53 @@ fn a_long_relation_list_is_truncated() {
 #[test]
 fn the_shape_check_reports_every_missing_column() {
     let mut actual: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (table, columns) in expected_columns(true) {
+    for (table, columns) in expected_columns(SchemaEpoch::V3) {
         actual.insert(
             table.to_owned(),
             columns.iter().map(|column| (*column).to_owned()).collect(),
         );
     }
-    assert!(missing_columns(&actual, false).is_empty());
-    assert!(missing_columns(&actual, true).is_empty());
+    for epoch in [SchemaEpoch::V1, SchemaEpoch::V2, SchemaEpoch::V3] {
+        assert!(missing_columns(&actual, epoch).is_empty());
+    }
 
     actual
         .get_mut("swarm_items")
         .expect("items")
         .remove("truncated");
     actual.remove("swarm_turns");
-    let missing = missing_columns(&actual, false);
-    assert_eq!(
-        missing,
-        vec![
-            "swarm_items.truncated".to_owned(),
-            "swarm_turns.logical_id".to_owned(),
-            "swarm_turns.turn_id".to_owned(),
-            "swarm_turns.status".to_owned(),
-            "swarm_turns.created_at".to_owned(),
-            "swarm_turns.started_at".to_owned(),
-            "swarm_turns.completed_at".to_owned(),
-            "swarm_turns.error_json".to_owned(),
-            "swarm_turns.usage_json".to_owned(),
-            "swarm_turns.subagent_id".to_owned(),
-        ]
-    );
+    let expected = vec![
+        "swarm_items.truncated".to_owned(),
+        "swarm_turns.logical_id".to_owned(),
+        "swarm_turns.turn_id".to_owned(),
+        "swarm_turns.status".to_owned(),
+        "swarm_turns.created_at".to_owned(),
+        "swarm_turns.started_at".to_owned(),
+        "swarm_turns.completed_at".to_owned(),
+        "swarm_turns.error_json".to_owned(),
+        "swarm_turns.usage_json".to_owned(),
+        "swarm_turns.subagent_id".to_owned(),
+    ];
+    assert_eq!(missing_columns(&actual, SchemaEpoch::V1), expected);
+    assert_eq!(missing_columns(&actual, SchemaEpoch::V3), expected);
 }
 
 #[test]
-fn the_expected_shape_extends_six_tables_and_two_indexes() {
-    assert_eq!(expected_columns(false).count(), 6);
-    assert_eq!(expected_columns(true).count(), 9);
+fn the_expected_shape_extends_six_tables_then_three_then_four() {
+    assert_eq!(expected_columns(SchemaEpoch::V1).count(), 6);
+    assert_eq!(expected_columns(SchemaEpoch::V2).count(), 9);
+    assert_eq!(expected_columns(SchemaEpoch::V3).count(), 13);
     assert_eq!(CREATE_TABLE_SQL.len(), 5);
     assert_eq!(CREATE_INDEX_SQL.len(), 2);
     assert_eq!(vault_schema::DDL.matches("CREATE TABLE ").count(), 3);
     assert_eq!(vault_schema::DDL.matches("CREATE INDEX ").count(), 1);
+    assert_eq!(swarm_v3_schema::DDL.matches("CREATE TABLE ").count(), 4);
+    assert_eq!(swarm_v3_schema::DDL.matches("CREATE INDEX ").count(), 4);
+    assert_eq!(
+        swarm_v3_schema::DDL.matches("CREATE UNIQUE INDEX ").count(),
+        1
+    );
+    assert_eq!(swarm_v3_schema::INDEXES.len(), 5);
 }
 
 #[test]
@@ -175,6 +184,7 @@ fn legacy_ddl_is_idempotent_but_new_ddl_does_not_adopt_objects() {
         assert!(sql.starts_with("CREATE INDEX IF NOT EXISTS"), "{sql}");
     }
     assert!(!vault_schema::DDL.contains("IF NOT EXISTS"));
+    assert!(!swarm_v3_schema::DDL.contains("IF NOT EXISTS"));
 }
 
 #[test]
@@ -210,26 +220,39 @@ fn a_missing_authoritative_table_is_reported_not_repaired() {
         .map(|name| (*name).to_owned())
         .collect();
     assert_eq!(
-        missing_tables(&tables, false),
+        missing_tables(&tables, SchemaEpoch::V1),
         vec!["swarm_inputs", "swarm_bindings", "swarm_turns"],
         "the missing tables are named instead of being re-created"
     );
-    let v1: Vec<String> = expected_columns(false)
+    let v1: Vec<String> = expected_columns(SchemaEpoch::V1)
         .map(|(table, _)| table.to_owned())
         .collect();
-    assert!(missing_tables(&v1, false).is_empty());
+    assert!(missing_tables(&v1, SchemaEpoch::V1).is_empty());
     assert_eq!(
-        missing_tables(&v1, true),
+        missing_tables(&v1, SchemaEpoch::V2),
         [
             "swarm_vaults",
             "swarm_vault_credentials",
             "swarm_session_vault_mounts"
         ]
     );
-    let v2: Vec<String> = expected_columns(true)
+    let v2: Vec<String> = expected_columns(SchemaEpoch::V2)
         .map(|(table, _)| table.to_owned())
         .collect();
-    assert!(missing_tables(&v2, true).is_empty());
+    assert!(missing_tables(&v2, SchemaEpoch::V2).is_empty());
+    assert_eq!(
+        missing_tables(&v2, SchemaEpoch::V3),
+        [
+            "swarm_agents",
+            "swarm_environment_templates",
+            "swarm_automations",
+            "swarm_automation_invocations"
+        ]
+    );
+    let v3: Vec<String> = expected_columns(SchemaEpoch::V3)
+        .map(|(table, _)| table.to_owned())
+        .collect();
+    assert!(missing_tables(&v3, SchemaEpoch::V3).is_empty());
 }
 
 mod migration {
@@ -252,6 +275,23 @@ mod migration {
             .await
             .expect("登记 v1");
         tx.commit().await.expect("提交 v1 fixture");
+        pool.close().await;
+    }
+
+    async fn install_v2(fixture: &TestSchema) {
+        let pool = fixture.pool().await;
+        let mut tx = pool.begin().await.expect("旧版本事务");
+        create_v1_schema(&mut tx).await.expect("v1 DDL");
+        vault_schema::create(&mut tx).await.expect("Vault DDL");
+        sqlx::query(PIN_VERSION_SQL)
+            .bind(V2_SCHEMA_VERSION)
+            .bind(SWARM_STATE_ENGINE)
+            .bind(SWARM_STATE_CONTRACT)
+            .bind(LEGACY_CREATED_AT)
+            .execute(&mut *tx)
+            .await
+            .expect("登记 v2");
+        tx.commit().await.expect("提交 v2 fixture");
         pool.close().await;
     }
 
@@ -320,7 +360,7 @@ mod migration {
             .fetch_all(&pool)
             .await
             .expect("迁移次数");
-        assert_eq!(updates, [2]);
+        assert_eq!(updates, [3], "1→3 is one UPDATE of the identity row");
         let created: String = sqlx::query_scalar("SELECT created_at FROM swarm_meta")
             .fetch_one(&pool)
             .await
@@ -328,11 +368,68 @@ mod migration {
         assert_eq!(created, LEGACY_CREATED_AT);
         assert_eq!(
             fixture.meta().await,
-            [(2, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+            [(3, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
         );
         a.close().await.expect("关闭副本 A");
         b.close().await.expect("关闭副本 B");
         pool.close().await;
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn v2_opens_add_only_the_v3_objects_and_keep_old_rows() {
+        let Some(fixture) = TestSchema::create().await else {
+            return;
+        };
+        install_v2(&fixture).await;
+        let config = fixture.config();
+        let legacy = SwarmStateStore::connect(&config)
+            .await
+            .expect("连接未迁移的 v2");
+        let expected_session = session("legacy", "/workspace");
+        legacy
+            .swarm_upsert_session(expected_session.clone())
+            .await
+            .expect("旧会话");
+        legacy.close().await.expect("关闭旧连接");
+
+        let before = fixture.relations().await;
+        let store = SwarmStateStore::open(&config).await.expect("v2 → v3");
+        assert_eq!(
+            store.swarm_get_session("legacy").await.expect("会话读回"),
+            Some(expected_session),
+            "迁移不改写旧行"
+        );
+        let after = fixture.relations().await;
+        for table in [
+            "swarm_agents",
+            "swarm_environment_templates",
+            "swarm_automations",
+            "swarm_automation_invocations",
+        ] {
+            assert!(
+                after
+                    .iter()
+                    .any(|(kind, name)| (kind == "r" || kind == "p") && name == table),
+                "missing migrated table {table}"
+            );
+        }
+        assert_eq!(
+            after
+                .iter()
+                .filter(|(_, name)| name == "swarm_sessions")
+                .count(),
+            before
+                .iter()
+                .filter(|(_, name)| name == "swarm_sessions")
+                .count(),
+            "v1 tables are not re-created"
+        );
+        assert_eq!(
+            fixture.meta().await,
+            [(3, SWARM_STATE_ENGINE.into(), SWARM_STATE_CONTRACT.into())]
+        );
+        store.close().await.expect("close");
         fixture.close().await;
     }
 
@@ -368,6 +465,37 @@ mod migration {
     }
 
     #[tokio::test]
+    async fn v1_refuses_reserved_v3_names_before_altering_catalog_or_version() {
+        let Some(fixture) = TestSchema::create().await else {
+            return;
+        };
+        install_v1(&fixture).await;
+        for (create, drop) in [
+            (
+                "CREATE TABLE swarm_agents (foreign_id TEXT)",
+                "DROP TABLE swarm_agents",
+            ),
+            (
+                "CREATE INDEX swarm_automations_due ON swarm_sessions(logical_id)",
+                "DROP INDEX swarm_automations_due",
+            ),
+        ] {
+            fixture.execute(create).await;
+            let before = fixture.relations().await;
+            let error = SwarmStateStore::open(&fixture.config())
+                .await
+                .expect_err("拒绝接管 v3 同名对象");
+            assert!(
+                matches!(error, SwarmStateError::Schema(detail) if detail.contains("reserved v3 Agents relation"))
+            );
+            assert_eq!(fixture.relations().await, before);
+            assert_eq!(fixture.meta().await[0].0, 1);
+            fixture.execute(drop).await;
+        }
+        fixture.close().await;
+    }
+
+    #[tokio::test]
     async fn v1_ddl_and_version_roll_back_together_when_version_write_fails() {
         let Some(fixture) = TestSchema::create().await else {
             return;
@@ -393,11 +521,16 @@ mod migration {
     }
 
     #[tokio::test]
-    async fn v2_only_repairs_a_missing_derived_index_and_rejects_drift() {
+    async fn the_current_schema_only_repairs_a_missing_derived_index_and_rejects_drift() {
         let Some(fixture) = TestSchema::create().await else {
             return;
         };
-        fixture.store().await.close().await.expect("关闭 v2 连接");
+        fixture
+            .store()
+            .await
+            .close()
+            .await
+            .expect("关闭当前版本连接");
         fixture
             .execute("DROP INDEX swarm_vault_credentials_by_vault")
             .await;
@@ -428,7 +561,60 @@ mod migration {
             let error = SwarmStateStore::open(&fixture.config()).await.expect_err("权威对象或索引定义不符，拒绝启动");
             assert!(matches!(error, SwarmStateError::Schema(detail) if detail.contains(expected_error)));
             assert_eq!(fixture.relations().await, before, "校验失败不应修复或建新对象");
-            assert_eq!(fixture.meta().await[0].0, 2);
+            assert_eq!(fixture.meta().await[0].0, 3);
+            fixture.execute(restore).await;
+        }
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn v3_only_repairs_a_missing_derived_index_and_rejects_drift() {
+        let Some(fixture) = TestSchema::create().await else {
+            return;
+        };
+        fixture.store().await.close().await.expect("关闭 v3 连接");
+        fixture
+            .execute("DROP INDEX swarm_automation_invocations_occurrence")
+            .await;
+        fixture
+            .store()
+            .await
+            .close()
+            .await
+            .expect("缺失的 v3 派生索引可补建");
+        assert!(fixture
+            .relations()
+            .await
+            .iter()
+            .any(|(kind, name)| kind == "i" && name == "swarm_automation_invocations_occurrence"));
+        for (break_shape, expected_error, restore) in [
+            (
+                "ALTER TABLE swarm_agents ALTER COLUMN model DROP NOT NULL",
+                "missing v3 NOT NULL constraint",
+                "ALTER TABLE swarm_agents ALTER COLUMN model SET NOT NULL",
+            ),
+            (
+                "ALTER TABLE swarm_automations DROP CONSTRAINT swarm_automations_target_agent_id_fkey",
+                "invalid v3 constraint",
+                "ALTER TABLE swarm_automations ADD FOREIGN KEY (target_agent_id) REFERENCES swarm_agents(id) ON DELETE RESTRICT",
+            ),
+            (
+                "ALTER TABLE swarm_agents DROP COLUMN experimental",
+                "swarm_agents.experimental",
+                "ALTER TABLE swarm_agents ADD COLUMN experimental JSONB NOT NULL",
+            ),
+        ] {
+            fixture.execute(break_shape).await;
+            let before = fixture.relations().await;
+            let error = SwarmStateStore::open(&fixture.config())
+                .await
+                .expect_err("v3 权威对象或约束不符，拒绝启动");
+            assert!(
+                matches!(error, SwarmStateError::Schema(ref detail) if detail.contains(expected_error)),
+                "{error:?}"
+            );
+            assert_eq!(fixture.relations().await, before, "校验失败不应修复或建新对象");
+            assert_eq!(fixture.meta().await[0].0, 3);
             fixture.execute(restore).await;
         }
         fixture.close().await;

@@ -10,10 +10,16 @@
 //! that had mapped these rows onto a `peri-resources` port on the shared
 //! session connection. There is one production implementation now.
 
+mod agents;
+mod automations;
 mod memory;
 mod postgres;
+mod templates;
 mod vaults;
 
+pub use agents::AgentStore;
+pub use automations::AutomationStore;
+pub use templates::TemplateStore;
 pub use vaults::VaultStore;
 
 use async_trait::async_trait;
@@ -44,6 +50,15 @@ pub enum StoreError {
     Unavailable(String),
     #[error("swarm store conflict: {0}")]
     Conflict(String),
+    /// A delete was refused because another row still references the target
+    /// (`ON DELETE RESTRICT`). The referencing relation and count let the API
+    /// point at the blocker instead of only naming the class.
+    #[error("swarm row is referenced by {count} {resource} row(s)")]
+    InUse {
+        resource: &'static str,
+        first_id: Option<String>,
+        count: u64,
+    },
     #[error("swarm store operation unsupported: {0}")]
     Unsupported(String),
     #[error("swarm row not found: {0}")]
@@ -349,13 +364,30 @@ pub struct SwarmBindingRow {
 
 /// Async storage port consumed by the actor-side service (S4+) and S6.
 ///
-/// Session writes are scoped by `logical_id`. Deployment-level Vaults use
-/// the narrow [`VaultStore`] view over the same state and transactions.
-/// Implementations must surface conflicts instead of silently overwriting rows.
+/// Session writes are scoped by `logical_id`. Deployment-level Vaults,
+/// reusable Agents, environment templates and Automations use narrow views
+/// ([`VaultStore`], [`AgentStore`], [`TemplateStore`], [`AutomationStore`])
+/// over the same state and transactions. Implementations must surface conflicts
+/// instead of silently overwriting rows.
 #[async_trait]
 pub trait SwarmStore: Send + Sync {
     fn swarm_vaults(&self) -> Result<&dyn VaultStore, crate::vaults::VaultError> {
         Err(crate::vaults::VaultError::Unavailable)
+    }
+
+    /// Reusable Agents over the same state and transactions.
+    fn swarm_agents(&self) -> Result<&dyn AgentStore, StoreError> {
+        Err(StoreError::Unsupported("agents".to_owned()))
+    }
+
+    /// Reusable environment templates over the same state and transactions.
+    fn swarm_templates(&self) -> Result<&dyn TemplateStore, StoreError> {
+        Err(StoreError::Unsupported("environment templates".to_owned()))
+    }
+
+    /// Automations and their invocations over the same state and transactions.
+    fn swarm_automations(&self) -> Result<&dyn AutomationStore, StoreError> {
+        Err(StoreError::Unsupported("automations".to_owned()))
     }
 
     async fn swarm_upsert_session(&self, row: SwarmSessionRow) -> Result<(), StoreError>;

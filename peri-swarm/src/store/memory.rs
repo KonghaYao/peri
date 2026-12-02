@@ -12,6 +12,8 @@ use super::{
     SwarmTurnUsageRow, MAX_BINDING_PAGE,
 };
 
+#[path = "memory_v3.rs"]
+mod v3;
 #[path = "memory_vaults.rs"]
 mod vaults;
 
@@ -62,6 +64,7 @@ struct MemoryState {
     /// `(created_at, turn_id)` is the stable total order used by `turns.list`.
     turns: BTreeMap<String, BTreeMap<(i64, String), SwarmTurnRow>>,
     vaults: vaults::MemoryVaults,
+    v3: v3::MemoryV3,
 }
 
 fn delete_session_rows(state: &mut MemoryState, logical_id: &str) {
@@ -237,6 +240,18 @@ impl MemorySwarmStore {
 #[async_trait]
 impl SwarmStore for MemorySwarmStore {
     fn swarm_vaults(&self) -> Result<&dyn super::VaultStore, crate::vaults::VaultError> {
+        Ok(self)
+    }
+
+    fn swarm_agents(&self) -> Result<&dyn super::AgentStore, StoreError> {
+        Ok(self)
+    }
+
+    fn swarm_templates(&self) -> Result<&dyn super::TemplateStore, StoreError> {
+        Ok(self)
+    }
+
+    fn swarm_automations(&self) -> Result<&dyn super::AutomationStore, StoreError> {
         Ok(self)
     }
 

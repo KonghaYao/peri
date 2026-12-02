@@ -2,15 +2,17 @@ use std::collections::BTreeSet;
 
 use sqlx::{Postgres, Transaction};
 
-use super::{schema_failure, SwarmStateError};
+use super::{schema_failure, IndexSpec, SwarmStateError};
 
 pub(super) const DDL: &str = include_str!("vault_schema.sql");
-pub(super) const INDEX: (&str, &str, &str, &str) = (
-    "swarm_vault_credentials_by_vault",
-    "swarm_vault_credentials",
-    "vault_id, id",
-    "CREATE INDEX swarm_vault_credentials_by_vault ON swarm_vault_credentials (vault_id, id)",
-);
+pub(super) const INDEX: IndexSpec = IndexSpec {
+    name: "swarm_vault_credentials_by_vault",
+    table: "swarm_vault_credentials",
+    columns: "vault_id, id",
+    unique: false,
+    partial: false,
+    ddl: "CREATE INDEX swarm_vault_credentials_by_vault ON swarm_vault_credentials (vault_id, id)",
+};
 
 pub(super) const EXPECTED_COLUMNS: [(&str, &[&str]); 3] = [
     ("swarm_vaults", &["id", "created_at", "name", "metadata"]),
@@ -53,7 +55,7 @@ pub(super) async fn refuse_existing_names(
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<(), SwarmStateError> {
     let mut names: Vec<_> = EXPECTED_COLUMNS.iter().map(|(table, _)| *table).collect();
-    names.push(INDEX.0);
+    names.push(INDEX.name);
     let collision: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class
           WHERE relnamespace = pg_catalog.current_schema()::regnamespace AND relname::text = ANY($1))",

@@ -96,7 +96,11 @@ fn harness_with(vaults: Option<Arc<VaultService>>) -> Harness {
     let workspace = tempfile::tempdir().expect("workspace");
     let config = Arc::new(config_for(&workspace));
     let service = Arc::new(InMemorySwarmService::in_memory(ServiceConfig::default()));
-    let mut state = AppState::new(service, config);
+    // `/v1/agents/{agent_id}` also owns the `/v1/agents/vaults` path; the
+    // registry makes that an ordinary unknown-agent 404 instead of the
+    // registry-unavailable 503 this vault-only harness would otherwise hit.
+    let registry: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
+    let mut state = AppState::new(service, config).with_registry(registry);
     if let Some(vaults) = vaults {
         state = state.with_vaults(vaults);
     }

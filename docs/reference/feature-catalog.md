@@ -235,3 +235,8 @@
 | F-SWARM-024 | L1 | Credential 加密生命周期；AES-256-GCM、只写 secret、离线主密钥换钥 | [契约](../design/peri-swarm.md#48-vault-公开面) |
 | F-SWARM-025 | L1 | 会话 Vault 装配；`vault_ids` 快照、专用 hosted 环境与 readiness 前置 | [契约](../design/peri-swarm.md#48-vault-公开面) |
 | F-SWARM-026 | L1 | SRT 注入与隔离；同宿主私有 UDS、普通桥拒绝专用 namespace、平台门禁 | [契约](../design/peri-swarm.md#48-vault-公开面) |
+| F-SWARM-027 | L2 | Agents 注册表；官方全字段 CRUD、默认解析与被引用 409 | [契约](../design/peri-swarm.md) |
+| F-SWARM-028 | L2 | 环境模板注册表；安全元数据可回，秘密与文件载体 422 | [契约](../design/peri-swarm.md) |
+| F-SWARM-029 | L2 | 自动化调度；严格 5 字段 cron、IANA 时区与 pause/resume | [契约](../design/peri-swarm.md) |
+| F-SWARM-030 | L2 | Invocation 投递；会话目标映射，completed 仅表示受理 | [契约](../design/peri-swarm.md) |
+| F-SWARM-031 | L3 | 多副本调度；occurrence 唯一、lease/attempts 与崩溃重抢 | [契约](../design/peri-swarm.md) |

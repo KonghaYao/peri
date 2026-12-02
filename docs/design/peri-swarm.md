@@ -9,6 +9,12 @@
 > 并通过本机单元/契约测试；Dashboard 只读。未部署，未做 Linux/Compose、真实 provider、
 > TLS 入口或 dogfood 验收，生产开关 `PERI_SWARM_VAULTS_ENABLED` 默认关闭。进度与缺口见
 > [active issue](../../spec/issues/2026-11-29-swarm-vaults.md)。
+>
+> Agents、Environment Templates 与 Automations（2026-11-28 批准）：§2 状态库 v3、
+> §4.9–§4.11 HTTP/调度面已在本机实现并通过单元/HTTP 契约测试；真实 PostgreSQL 迁移与
+> `--ignored store::postgres`（26 项）已在临时 role/db 通过；未跑官方 SDK、SIGTERM 排空、
+> 多副本实机或部署验收。进度与缺口见
+> [active issue](../../spec/issues/2026-11-28-swarm-agents-automations-templates.md)。
 
 Peri Swarm 是服务端部署的实现主线，不是生产就绪声明：Rivet actor 接线、会话托管与沙箱编排由本 crate 唯一实现。
 早期试验性 TS 适配层（`npm-packages/peri-rivet`、`npm-packages/agent-builder`）已于
@@ -45,18 +51,20 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
 | 库 | 所有者 | 版本 | 内容 |
 | --- | --- | --- | --- |
 | Peri 会话库 | Peri 会话存储（`SessionStoreDeployment`） | `peri_store_meta.schema_version=1`，contract `peri.session.postgres/v1` | 线程、消息、MQ、workspace 登记等 Peri 事实；不得出现 `swarm_*` 对象 |
-| Swarm 状态库 | `peri-swarm`（`store::postgres::SwarmStateStore`） | `swarm_meta.version=2`，engine `postgres`，contract `peri.swarm.postgres/v1` | `swarm_sessions`、`swarm_items`、`swarm_inputs`、`swarm_bindings`、`swarm_turns`，以及 Vault、凭据和挂载快照三表与索引 |
+| Swarm 状态库 | `peri-swarm`（`store::postgres::SwarmStateStore`） | `swarm_meta.version=3`，engine `postgres`，contract `peri.swarm.postgres/v1` | `swarm_sessions`、`swarm_items`、`swarm_inputs`、`swarm_bindings`、`swarm_turns`，Vault、凭据和挂载快照三表，以及 Agents、环境模板、Automations 与 Invocation 四表及索引 |
 
 - 两个 DSN 都是必填且必须指向不同数据库（比较 host/port/database，忽略凭据与 query）；
   同一数据库、缺失 DSN 或任一库打不开都会让进程启动失败，不复用另一库、不降级。
 - Peri 会话库在打开时检查 PostgreSQL schema，首次写打开在事务内初始化；未知或更高版本 fail closed。
 - Swarm 状态库自带 DDL 与版本判定，初始化在一个 `pg_advisory_xact_lock` 事务里完成：
-  - 完全空的 schema：建 9 张表（含 `swarm_meta`）与 3 个显式索引，登记版本 2；
-  - v1：校验 engine/contract 和旧表必需列，拒绝接管 v2 同名对象；在同一锁与事务下新增 Vault 三表及索引、核验形状并只更新原身份行的 `version`。关闭 Vaults 也迁移，不支持混版滚升或在线降级；
-  - v2：只补缺失的派生索引。缺权威表、列或 Vault 关键约束，或同名索引定义错误，均拒绝启动；
+  - 完全空的 schema：建 13 张表（含 `swarm_meta`）与 8 个显式索引，登记版本 3；
+  - v1：校验 engine/contract 和旧表必需列，拒绝接管 Vault 与 v3 同名对象；在同一锁与事务下新增 Vault 三表、v3 四表及 6 个索引，并补齐既有派生索引，核验形状后把原身份行 `version` 单步更新为 3。关闭 Vaults 或 Automations 也迁移，不支持混版滚升或在线降级；
+  - v2：核验 v2 形状与索引，拒绝接管 v3 同名对象；补 v3 四表与 5 个索引并单步更新为 3；
+  - v3：核验 13 表、8 个索引与关键约束，只修复缺失的派生索引。缺权威表、列或约束，或同名索引定义错误，均拒绝启动；
   - 非空但无 `swarm_meta`：拒绝接管；命中 `peri_store_meta` 时给出「这是 Peri 会话库」
     的专门文案；
   - 版本更高或未知：`SchemaVersion{found,expected}` fail closed。
+- v3 新表统一用 Unix 秒 `BIGINT` 记录时间；`swarm_agents`、`swarm_environment_templates`、`swarm_automations` 与 `swarm_automation_invocations` 的约束见 §4.9–§4.11。迁移只读旧数据，不改既有 6+3 表列/语义，contract 仍 `peri.swarm.postgres/v1`。
 - Vaults 的存储、公开投影、加密、离线维护、§4.7 HTTP 面、会话装配与 §5.5 私有桥均已在
   工作树实现并通过本机测试；未构建/启动部署栈，未做 Linux、真实 provider 或 TLS 验收，
   生产开关默认关闭（§8 第 17–20 项）。凭据与挂载快照分别绑定不同 AAD；启动启用时及每次
@@ -133,6 +141,16 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
 | `GET` | `/v1/agents/environments/{environmentId}` | 官方 `environments.retrieve`：本部署未预留的 id → `404 unknown_environment`；桥 404 投影为 `failed` 项，桥不可达 → `503`（§4.6） |
 | `DELETE` | `/v1/agents/environments/{environmentId}` | Peri 扩展：仅停止未被 hosted session 引用的环境并移除绑定，保留工作区；`200 agent.environment.deleted`（§4.6） |
 | `GET`/`POST` | `/v1/agents/environments/{environmentId}/files` | 官方 `environments.files`：`POST` 只支持 `{type:"inline",path,data}` 写入，`GET` 列举普通文件；`file_id` → `422 unsupported_contract`，下载/删除未实现（§4.6.1） |
+| `GET`/`POST` | `/v1/agents` | 官方 `agents.list`/`agents.create`：id keyset 分页（`after` 排他、`order` 默认 `desc`、`limit` 默认 20/上限 20）；创建保存官方全字段并返回 `201`（§4.9） |
+| `GET`/`POST`/`DELETE` | `/v1/agents/{agentId}` | 官方 retrieve/update（POST）/delete；未知 id `404 unknown_agent`，被 automation 引用 `409 agent_in_use`，删除 `200 agent.deleted`（§4.9） |
+| `GET`/`POST` | `/v1/agents/environments/templates` | 官方环境模板 create/list；只存安全元数据，`env`/`setup_commands`/`files`/`plugins`/inline `skills` → `422`（§4.10） |
+| `GET`/`POST`/`DELETE` | `/v1/agents/environments/templates/{templateId}` | retrieve/update/delete；未知 id `404 unknown_environment_template`；不存在模板引用（引用仍 `422`）（§4.10） |
+| `GET`/`POST` | `/v1/agents/automations` | 官方 automation create/list：id keyset，额外 `session_id` 过滤，`limit` 默认 20/上限 100；开关关闭 `503 automations_disabled`（§4.11） |
+| `GET`/`POST`/`DELETE` | `/v1/agents/automations/{automationId}` | retrieve/update/delete；completed 仅接受 `name`/`metadata`；删除级联 invocation（§4.11） |
+| `POST` | `/v1/agents/automations/{automationId}/pause` | `active→paused` 并清 `next_run_at`，已 paused 幂等；completed `409 automation_state_conflict`（§4.11） |
+| `POST` | `/v1/agents/automations/{automationId}/resume` | `paused→active`；periodic 从当前重算，once 已过期则下一 tick 立即触发；completed `409`（§4.11） |
+| `GET`/`POST` | `/v1/agents/automations/{automationId}/invocations` | 手动入队（`200`，不改变 schedule）/id keyset 列表（默认 `desc`，`limit` 默认 20/上限 100）（§4.11） |
+| `GET` | `/v1/agents/automations/{automationId}/invocations/{invocationId}` | 读取；invocation 必须属于该 automation，否则 `404 unknown_automation_invocation`（§4.11） |
 | `GET`/`POST` | `/v1/vaults` | 官方 Vault 列表/创建；`GET` 为 ID keyset 分页（`after`、`order` 默认 `desc`、`limit` 默认 20/上限 100、`status` 与 `metadata[key]` 过滤），`POST` 空 body 或 `{name?,metadata?}` → `201`；Vaults 关闭时 `503 vaults_disabled`（§4.7） |
 | `GET`/`POST`/`DELETE` | `/v1/vaults/{vaultId}` | 读取、更新 name/metadata（空 body no-op）、删除并级联 live credential；未知 id `404 unknown_vault`（§4.7） |
 | `GET`/`POST` | `/v1/vaults/{vaultId}/credentials` | 公开凭据列表/创建；secret 只写，响应不含 secret、nonce 或 revision（§4.7） |
@@ -146,6 +164,8 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
 
 - `Authorization: Bearer <部署 key>` 常量时间比较；失败 `401` 并带
   `WWW-Authenticate: Bearer`。
+- Agents/环境模板/Automations 的已注册路径收到不支持方法时返回 `405`，并使用与错误体
+  一致的 `{error:{code:"method_not_allowed",message,details}}` 信封。
 - `OpenAI-Beta: agents=v1` 可选，其他值 `400 unsupported_beta`；请求可用
   `x-peri-swarm-expect: 1` 探测版本，所有响应回写 `x-peri-swarm-contract: 1`。
   `/v1/vaults` 子树及带 Vault 意图的 session create/update **要求**该头；缺失或
@@ -765,7 +785,9 @@ attach 的环境共享同一个持久事实：`swarm_bindings` 的一行以 `log
   `environment_template_id`、`container_size` 仅在 `[]`/`{}`/`null` 时可接受
   （客户端显式发送的空集合因此可用）；有值 → `422
   unsupported_environment_field`，`details.param` 指向 `environment.<field>`；
-  未知键 → `400 unknown_field`。网关生成 `env_<uuidv7>`，以 `lazy:true` 调用
+  未知键 → `400 unknown_field`。环境模板已可 CRUD（§4.10），但本入口对
+  `environment_template_id` 的任何非空值仍返回 422，即使模板存在且为空。网关生成
+  `env_<uuidv7>`，以 `lazy:true` 调用
   Bun `POST /v1/sandboxes`，只取得 sandbox 身份与每 sandbox 的 workspace 分区，
   不启动 SRT。绑定行以空 `logical_id` 哨兵写入，表示尚未有属主会话。成功响应
   `201` **直接**返回官方 `EnvironmentInfo`（不是包装对象）：`{id,
@@ -1036,6 +1058,137 @@ Vaults 由 `peri-swarm/src/vaults`（领域、加密、快照）与 `src/http/va
 归档恢复、跨主机/跨副本 Vault 执行、在线 key ring、macOS Vault 执行。关闭开关不等于
 撤销已运行进程的权限，也不能替代 §5.5 的排空。
 
+### 4.9 Agents 注册表
+
+`/v1/agents` 是保存的 Agent 定义注册表。`sessions.create` 的 `agent` 仍按 §4.3 的 inline
+配置处理，**不**读取该注册表；保存的 agent 只经 automation `new_session` 生效（§4.11）。
+ID 由服务端生成 `agent_<uuidv7>`，`created_at`/`updated_at` 为 Unix 秒。
+
+- **创建**：接受官方全部字段并一次性 resolve 默认：`multi_agent` disabled 或
+  `{enabled:false}` → `{enabled:false,max_concurrent_subagents:null}`，enabled 且省略
+  max → 6，`max=0` → `400`；`reasoning` 缺省 `{effort:null,summary:null}`；
+  `service_tier` 缺省 `auto`；`text` 缺省 `{format:{type:"text"},verbosity:"medium"}`；
+  `compaction` 缺省 `{async:false}`；`experimental` 缺省 `{time_awareness:false}`。
+  `metadata` ≤16 对（key ≤64、value ≤512 字符），`instructions` ≤64 KiB，`name` ≤256 B，
+  `tools` 的 compact JSON ≤3,145,728 B。请求名原样保存；未知字段 `400 unknown_field`。
+- **响应**：固定官方形状 `object:"agent"` + 全部字段；`reasoning` 恒为对象，
+  `compaction`/`experimental` 也恒返回；`multi_agent` 回 resolved 值。
+- **更新**（官方 POST）：省略保留；`metadata` 整体替换，`null`/`{}` 清空；`name:null`
+  清空；`reasoning:null` 重置；`tools:null` 清空；`compaction:null`/`{}` →
+  `{async:false}`；`experimental` 按 key 合并；`service_tier`/`text`/`multi_agent` 的
+  `null` 回到默认；`model:null` → `400`。
+- **列表与删除**：id keyset 分页（`after` 排他、`order` 默认 `desc`、`limit` 默认 20、
+  上限 20）；页型 `{object:"list",data,has_more,hasMore,nextCursor}`。删除返回
+  `200 {id,deleted:true,object:"agent.deleted"}`；被 automation 的 `target_agent_id`
+  引用时 `409 agent_in_use`（details 带第一个 `automation_id` 与引用 `count`），
+  不产生悬空引用。
+- **应用边界**：CRUD 接受全部官方字段；automation 创建/更新时对 inline 或 `agent_id`
+  指向的定义执行 §4.11 的 422 检查，不能兑现的字段显式拒绝，不静默丢弃。
+
+### 4.10 环境模板注册表
+
+`/v1/agents/environments/templates` 是**声明式注册表**：安全元数据可存可回，保密或需要
+文件/代码载体的输入显式 422；本部署不把模板应用到任何沙箱。
+
+- **字段**：`name` ≤256 B；`capability_directories` 默认 `[]`，≤32 项、每项非空
+  ≤4096 B 且无 NUL；`network` 存 `access`/`allowed_domains`/`blocked_domains`，缺省
+  `{access:"enabled",allowed_domains:[]}`；`blocked_domains` 非空要求 `restricted`、
+  不得与非空 `allowed_domains` 并用、不得含 `*`；`packages` 缺省三个空数组，每列表
+  ≤64 项、每项 ≤512 B；`desktop` 缺省/`null` → null；`skills` 只接受
+  `skill_reference`（`skill_id` 非空 ≤256，`version` 为 null/`latest`/正整数）。
+- **422**：`env`、`setup_commands`、`files`、`plugins`、inline（带 ZIP source）`skills`
+  任意非空 → `422 unsupported_contract`，`details.param` 指向具体字段；更新时空值/
+  `null` 视为 no-op。
+- **响应**：`object:"agent.environment.template"`；`files:[]`、`plugins:[]` 恒空；
+  `network` 只输出 `access` 与 `allowed_domains`（`blocked_domains` 永不返回）；
+  `desktop` 仅在设置时出现；`env`/`setup_commands` 从不返回。
+- **更新/删除**：提供的字段整体替换，省略保留；`network:null` 回默认，`desktop:null`
+  关闭，`name:null` 清空。删除 `200 {id,deleted:true,object:"agent.environment.template.deleted"}`。
+  列表 id keyset，`limit` 默认 20、上限 100。
+- **引用**：`environments.create` 的 `environment_template_id` 仍对任意非空值
+  `422 unsupported_environment_field`（即使模板存在且为空）；automation target 的同一
+  字段也 422；session create 的该字段仍是既有 `400 unknown_field` 缺口。模板因此不会
+  “部分生效”。
+
+### 4.11 Automations 与 Invocation 投递
+
+`/v1/agents/automations` 保存计划并由进程内调度器投递。`PERI_SWARM_AUTOMATIONS_ENABLED`
+默认开启；关闭时不 spawn 调度任务，全部 automation 路由先于请求解析（body/query）返回
+`503 automations_disabled`，Agents 与模板仍可用。开关与调优变量的有效值见
+[环境变量控制表](../standards/environment-variables.md#swarm-automations)。
+
+**请求**：`periodic` 必带严格 5 字段 `expression` 与 IANA `timezone`（原样回显，
+≤64 B）；`once` 必带未来 `run_at`（Unix 秒，`< now` → 400）。`target` 二选一：
+
+- `new_session`：`environment`（`none` 或 hosted；hosted 只允许空 override 与可选
+  `environment_id`）、`input`（仅 `role:"user"` 的 `input_text`，合计 ≤1 MiB）、
+  `agent` 或 `agent_id` 恰好一个、可选 `metadata`（≤16 对）与 `vault_ids`（≤10，要求
+  hosted）；`agent_id` 未命中 → `404 unknown_agent`。
+- `existing_session`：合法格式的 `session_id` 与非空 `instructions`（≤1 MiB）。
+
+`status`/`type`/`created_by` 请求字段与未知字段 `400 unknown_field`。响应
+`object:"agent.automation"`，`created_by` 恒 `{type:"developer"}`，`pause_reason` 始终
+输出（通常 null）；periodic 额外 `expression`/`timezone`，once 额外 `run_at`；target 为
+官方 resolved 形状：inline 时 `agent_id:null`，`agent_id` 模式时 `agent:null`，hosted
+override 字段显式 null。内部 `next_run_at` 不输出。
+
+**调度语义**：
+
+- cron 只接受严格 5 字段（`* , - /` 与月份/星期英文名）；拒绝 6/7 字段与 `@`、`?`、
+  `L`、`W`、`#`；非法或永不匹配（如 2 月 30 日）→ `400 invalid_cron_expression`。
+  创建时解析一次并计算下一次 occurrence。
+- 时区用 `chrono_tz::Tz` 校验。DST 采用 `croner 4.0.1` 语义：春季跳变缺失的本地时刻
+  落到首个有效瞬间（02:30 → 03:00），秋季重复小时的固定时刻只触发一次；occurrence
+  身份是解析后的 Unix 秒，`(automation_id, scheduled_at)` 唯一。
+- 进程停止跨过 `next_run_at` 时，对该存储值**补发一次**（`scheduled_at` 为旧值），再把
+  `next_run_at` 推进到未来；每个 automation 每 tick 最多补一次。官方未定义此行为。
+- `pause`：`active→paused` 并清 `next_run_at`，已 paused 幂等；`resume`：
+  `paused→active`，periodic 从当前重算，once 的 `run_at` 已过则下一 tick 立即触发，清
+  `pause_reason`；已过期的 once 重试以 resume 时刻（`run_at` 恰为当前秒时用其后一秒）作为
+  新 occurrence，原失败 invocation 保留，因此不会与已用的
+  `(automation_id, scheduled_at)` 冲突。completed
+  的手动 pause/resume 与调度字段更新 `409 automation_state_conflict`，完成态只允许
+  `name`/`metadata` 更新；唯一例外是调度器在投递时确认目标会话不存在/Failed/Stopped，
+  该失败原因会把 one-time automation 从 `completed` 重开为 `paused`，使 resume 可重试。
+
+**投递与状态映射**：
+
+| 投递结果 | invocation | automation |
+| --- | --- | --- |
+| 会话/输入被接受 | `completed`，写 `session_id`、`finished_at` | 不变 |
+| 目标会话不存在或 Failed/Stopped | `failed`，`target_session_failed` | `paused` + `pause_reason=target_session_failed` |
+| `409 turn_in_progress` | `skipped`，`pending_delivery` | 不变 |
+| `409 input_conflict` / 其他 422 | `failed`，错误码原样 | 不变 |
+| 503/429/5xx | 释放 lease，保持 `queued` 重试；attempts 超限 → `failed delivery_attempts_exhausted` | 不变 |
+| 进程崩溃 | lease 到期后由其他副本重抢 | 不变 |
+
+`completed` 只表示目标会话接受了投递，**不表示 agent 工作完成**；turn 结果由会话 API
+观察。目标失败只在投递时检测，没有后台 watcher，因此暂停可见性最多滞后到下一次投递。
+
+**claim / lease / 不双投**：调度 tick 先 `list_due_automations`，再以单事务 CAS
+（`FOR UPDATE SKIP LOCKED` + `next_run_at = expected`）抢占 occurrence 并插入
+invocation；`(automation_id, scheduled_at)` 唯一，插入冲突即 fail closed。worker 以
+`FOR UPDATE SKIP LOCKED` 领取 queued 行并写 lease/`attempts+1`；`finish_invocation`
+只在 `claimed_by` 仍是自己时生效。崩溃后 lease 过期可重抢；重复投递靠确定性 logical
+id / `input_id` 幂等。删除 automation 级联删除 invocation；已开始的投递不被撤销，之后
+的投递因行不存在而放弃。
+
+**Invocations**：`POST .../invocations` 无 body，插入 `queued` +
+`source:{type:"manual"}` + `scheduled_at:null` 并返回 `200`，不改变 schedule；列表 id
+keyset（默认 `desc`，`limit` 默认 20、上限 100）；单条读取必须同时匹配 automation 与
+invocation，否则 `404 unknown_automation_invocation`。响应含
+`object:"agent.automation.invocation"`、`session_id`、`status`、`error`、
+`skip_reason`、`source`；内部 claim/lease/attempts 不输出。
+
+**422（应用边界，绝不静默忽略）**：目标 agent 的 `multi_agent.enabled=true`、
+`reasoning` 任一非 null、`service_tier!=auto`、`text` 非默认、`compaction.async=true`、
+`experimental.time_awareness=true`、非 `mcp` 工具、MCP `stdio`/`credential_id`/
+`connection_origin="environment"`/`request_metadata`/`required=true` 均 422，
+`details.param` 指向 `target.agent...`；hosted 环境任意非空 override → 422
+`unsupported_environment_field`；`self_hosted` → 422 `unsupported_environment`。投递时
+重新读取 `agent_id` 的 live 定义；若已被改成不可应用，本次 invocation `failed` 且
+`error.code=agent_config_unsupported`，automation 保持 active。
+
 ## 5. MCP 注入
 
 ### 5.1 调用方声明
@@ -1149,11 +1302,16 @@ PostgreSQL：
   上限不是预留，`min_connections(0)` 使空闲池回落到 0；重连沿用打开时的策略。
   安装了共享句柄的部署中，`sessions.subagents` 的冷 actor 读取也复用该门面，不会按
   actor 另开池；未安装共享句柄的独立/本地部署才走 `SubagentReader` 的惰性只读打开。
-- 状态库首次启动自动建表并登记 v2，已有 PostgreSQL v1 按 §2 事务升级；engine `postgres` 与
-  contract `peri.swarm.postgres/v1` 不变。误指 Loom/SQLite 文件或会话库会显式失败。
+- 状态库首次启动自动建表并登记 v3，已有 PostgreSQL v1/v2 按 §2 事务单步升级；engine
+  `postgres` 与 contract `peri.swarm.postgres/v1` 不变。误指 Loom/SQLite 文件或会话库会
+  显式失败。
 - 从 Loom 割接不做自动迁移，网关不读取旧库文件；需要保留旧状态库内容时停写后取只读
   SQLite 快照，按 README 的离线导入工具（`import_loom_state.py`）写入空的专用库并
   对账。导入只在离线阶段发生，运行时不引入 Loom/Turso 依赖。
+- 自动化调度与网关共享同一 `Arc<dyn SwarmService>` 与状态库；`PERI_SWARM_AUTOMATIONS_ENABLED=true`
+  时在 allocator trim 任务之后启动。shutdown 时 cancel 并按 gateway → registry →
+  allocator trim → automation scheduler 顺序 drain，单任务宽限 10s 后 abort。投递依靠
+  lease 与确定性身份，不因进程停止而双投。
 
 Rivet：
 
@@ -1298,6 +1456,12 @@ Bun：
 21. **Dashboard Vaults**：列表/详情/credential 公开字段与键盘鼠标命中只有 TestBackend
     与本地 stub 测试；未对真实网关或 live beta 契约做页面验证，也无人工 TTY 走查或
     像素快照。
+22. **Agents / Templates / Automations**：本机单元与 HTTP 契约覆盖 CRUD、cron/DST、
+    claim/lease 与失败映射；真实 PostgreSQL 迁移（v1→3、v2→3）与 `--ignored store::postgres`
+    26 项已在临时 role/db 上通过；未跑官方 SDK、SIGTERM 排空或多副本实机。`Idempotency-Key`
+    接受但不重放；`sessions.create` 的 `agent.agent_id` 未支持（`400 unknown_field`）；
+    模板只登记、不应用，引用仍 422；目标会话失败的暂停只在投递时检测，无后台 watcher。
+    `bootstrap.rs` 当前 1044 行（计划记录基线 1018），超过 1000 行，未在本轮重构。
 
 ## 9. 已批准目标：事件日志粒度与回放置位（已实施）
 

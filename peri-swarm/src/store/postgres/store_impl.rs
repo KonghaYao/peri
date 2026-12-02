@@ -22,6 +22,18 @@ impl SwarmStore for SwarmStateStore {
         Ok(self)
     }
 
+    fn swarm_agents(&self) -> Result<&dyn crate::store::AgentStore, StoreError> {
+        Ok(self)
+    }
+
+    fn swarm_templates(&self) -> Result<&dyn crate::store::TemplateStore, StoreError> {
+        Ok(self)
+    }
+
+    fn swarm_automations(&self) -> Result<&dyn crate::store::AutomationStore, StoreError> {
+        Ok(self)
+    }
+
     async fn swarm_upsert_session(&self, row: SwarmSessionRow) -> Result<(), StoreError> {
         self.upsert_session(row).await
     }

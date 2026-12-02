@@ -49,9 +49,8 @@ pub(crate) fn metadata_fields(fields: &Metadata) -> Result<(), VaultError> {
     Ok(())
 }
 
-pub(crate) fn issue_id(prefix: &str) -> String {
-    format!("{prefix}{}", Uuid::now_v7())
-}
+/// Vault identities share the Swarm resource-id format.
+pub(crate) use crate::domain::resource_id::issue_id;
 
 pub fn vault_id(value: &str) -> Result<(), VaultError> {
     id(value, "vault_", "vault_id")

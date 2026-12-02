@@ -30,6 +30,11 @@ axum.workspace = true
 # Replay derives the official `Turn.created_at` (Unix seconds) from the
 # persisted RFC3339 item timestamp; the workspace already pins chrono.
 chrono.workspace = true
+# Cron parsing and IANA zones for the automation scheduler. `croner 4.0.1`
+# and `chrono-tz 0.10.4` are already resolved by the workspace; the
+# declarations reuse those versions instead of advancing the lock.
+croner = "4"
+chrono-tz = "0.10"
 futures.workspace = true
 # `bootstrap` returns idle glibc arena pages to the OS on Linux; a no-op
 # elsewhere. Same version as `peri-process` / `peri-js-runtime`.

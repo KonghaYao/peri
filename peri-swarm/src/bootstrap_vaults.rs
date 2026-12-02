@@ -121,9 +121,9 @@ pub async fn vault_drain_from_env(id: &crate::domain::LogicalId) -> Result<(), M
         let config = SwarmStateStoreConfig {
             locator: PostgresLocator::parse(&raw, STATE_STORE_ENV)?,
         };
-        let store = SwarmStateStore::open_existing_v2(&config)
+        let store = SwarmStateStore::open_existing_current(&config)
             .await
-            .map_err(|_| MaintenanceError::Drain("无法打开现有 v2 状态库"))?;
+            .map_err(|_| MaintenanceError::Drain("无法打开现有状态库"))?;
         let runtime = VaultRuntimeConfig::new(None, Some(Arc::new(bridge)));
         let result = guard.session(&store, &runtime, id).await;
         let close = store.close().await;
