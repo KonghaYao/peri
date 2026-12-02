@@ -1,7 +1,8 @@
 //! standalone transport 的 SSE 续读回归（Issue #610）。
 //!
-//! 两条时序都走真实 HTTP + SSE 握手：晚到的 `Last-Event-ID` 续读必须命中 rmcp 的
-//! completed cache，断线重连也不得重复执行工具。completed cache 由 rmcp 3.12.0
+//! 两条时序都走真实 HTTP + SSE 握手：一条在工具执行中由 GET 接管，另一条在旧 POST
+//! 流完成后只凭 priming cursor 续读；两者都必须命中 rmcp 的 completed cache，
+//! 断线重连也不得重复执行工具。completed cache 由 rmcp 3.12.0
 //! 上游在 `session/local.rs` 实现（仓库补丁不再包含该段改动）；本用例继续锁定
 //! 升级后的跨版本行为，回归时 resume 命中 `ChannelClosed`、得到 200 空流即失败。
 
@@ -296,6 +297,17 @@ async fn read_all(response: &mut reqwest::Response) -> anyhow::Result<Vec<SseEve
     Ok(events)
 }
 
+/// 只把字节读空、不解析事件：模拟客户端上层未消费后续事件，但仍能观测流已 EOF。
+async fn drain_to_eof(response: &mut reqwest::Response) -> anyhow::Result<()> {
+    while response
+        .chunk()
+        .await
+        .context("读取 SSE chunk 失败")?
+        .is_some()
+    {}
+    Ok(())
+}
+
 /// 取最后一条带 data 的事件，返回 `(JSON-RPC id, 原始 data)`。
 fn last_reply(events: &[SseEvent]) -> anyhow::Result<(String, String)> {
     let event = events
@@ -341,19 +353,30 @@ fn assert_write_reply(events: &[SseEvent]) -> anyhow::Result<(String, String)> {
     Ok((event_id, data))
 }
 
-/// 回复完成后才恢复：最终 reply 已投递、POST 流已结束，再用它的 Last-Event-ID 续读。
+/// 只持有 priming cursor：客户端未消费最终回复、旧 POST 流已 EOF，续读必须从缓存重放。
 #[tokio::test]
-async fn late_resume_after_delivery_replays_the_completed_reply_from_cache() -> anyhow::Result<()> {
+async fn late_resume_from_priming_cursor_replays_the_completed_reply_from_cache(
+) -> anyhow::Result<()> {
     let gate = WriteGate::new();
     let server = RunningServer::start(Arc::clone(&gate)).await;
     let session_id = server.initialize().await?;
 
-    gate.release();
     let mut response = server.start_write(&session_id).await?;
-    let events = tokio::time::timeout(WAIT, read_all(&mut response))
+    let mut reader = SseReader::default();
+    let priming = tokio::time::timeout(WAIT, reader.next_event(&mut response))
         .await
-        .context("POST SSE 未在时限内投递最终回复并结束")??;
-    let (cursor, reply) = assert_write_reply(&events)?;
+        .context("POST SSE 未在时限内送出 priming 事件")??
+        .context("POST SSE 在 priming 事件前结束")?;
+    let cursor = priming.id.clone().context("priming 事件缺少事件 ID")?;
+    gate.wait_entered().await;
+    assert_eq!(gate.executions(), 1);
+
+    gate.release();
+    // 客户端上层只处理到 priming；此后字节仍被读空以观测 EOF，但不再解析事件，
+    // 因此手里的 Last-Event-ID 仍停在 priming，最终回复只能靠续读取回。
+    tokio::time::timeout(WAIT, drain_to_eof(&mut response))
+        .await
+        .context("POST SSE 未在时限内结束")??;
     assert_eq!(gate.executions(), 1, "写操作应只执行一次");
 
     let mut resumed = server.resume(&session_id, &cursor).await?;
@@ -362,18 +385,24 @@ async fn late_resume_after_delivery_replays_the_completed_reply_from_cache() -> 
         .context("completed 通道 resume 未在时限内结束")??;
     assert_eq!(
         replayed.len(),
-        1,
-        "completed 通道应只重放最终回复，实际: {replayed:?}"
+        2,
+        "completed 通道应从 priming 起重放 priming 与最终回复，实际: {replayed:?}"
     );
     assert_eq!(
         replayed[0].id.as_deref(),
         Some(cursor.as_str()),
-        "重放必须保持原事件 ID"
+        "重放必须先返回 priming 事件"
     );
     assert_eq!(
-        replayed[0].data.as_deref(),
+        replayed[0].data, priming.data,
+        "重放的 priming 事件内容必须一致"
+    );
+    let (reply_cursor, reply) = assert_write_reply(&replayed)?;
+    assert_ne!(reply_cursor, cursor, "最终回复必须带新事件 ID");
+    assert_eq!(
+        replayed[1].data.as_deref(),
         Some(reply.as_str()),
-        "重放必须返回缓存的最终回复"
+        "续读必须返回缓存的最终回复"
     );
     assert_eq!(gate.executions(), 1, "resume 只读缓存，不得重新执行写操作");
 
