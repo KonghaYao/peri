@@ -609,39 +609,14 @@ pub(in crate::kit::message_area) fn handle_event(
                             (mouse.column, mouse.row),
                             scroll_state.read().offset(),
                         );
-                        let bounds = {
-                            let mut sel_guard = text_sel.write();
-                            if matches!(
-                                crate::kit::message_area::selection::relocate_selection_start(
-                                    slot_index,
-                                    &mut sel_guard
-                                ),
-                                AnchorResolution::Lost
-                            ) {
-                                sel_guard.clear();
-                                None
-                            } else {
-                                super::selection_bounds_on_release(&mut sel_guard, visual)
-                            }
-                        };
-                        let extracted: Option<String> = if let Some(((sr, sc), (er, ec))) = bounds {
-                            crate::kit::message_area::selection::extract_visual_range_index(
-                                slot_index,
-                                (sr, sc),
-                                (er, ec),
-                                vis_width,
-                                view_models,
-                                grid,
-                            )
-                        } else {
-                            None
-                        };
-
-                        // 清除选区（start/end/dragging 全清），wake 触发重渲染清除 highlight
-                        {
-                            let mut sel = text_sel.write();
-                            sel.clear();
-                        }
+                        let extracted = crate::kit::message_area::selection::finish_drag(
+                            slot_index,
+                            &mut text_sel.write(),
+                            visual,
+                            vis_width,
+                            view_models,
+                            grid,
+                        );
 
                         // 复制（独立线程，不阻塞）
                         if let Some(text) = extracted {

@@ -83,7 +83,7 @@ pub(super) fn collect(
             continue;
         };
         let slot_start = index.slot_visual_start(slot).unwrap_or(0);
-        for info in &cache.image_lines {
+        for info in &cache.entry.artifacts.image_lines {
             let Some(placement) = info.inline.as_ref() else {
                 continue;
             };

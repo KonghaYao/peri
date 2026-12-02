@@ -29,13 +29,13 @@ use std::sync::Arc;
 fn context() -> EntryRenderContext {
     crate::kit::atoms::init_atoms();
     crate::i18n::init(Some("en"));
-    EntryRenderContext {
-        theme: Arc::clone(&THEME_ATOM.state().read()),
-        language: crate::kit::atoms::LANG_VERSION.get(),
-        surface: EntrySurface::Message,
-        occurrence: 0,
-        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
-    }
+    EntryRenderContext::capture(
+        Arc::clone(&THEME_ATOM.state().read()),
+        crate::kit::atoms::LANG_VERSION.get(),
+        EntrySurface::Message,
+        0,
+        crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
+    )
 }
 
 #[must_use]

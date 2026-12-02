@@ -176,7 +176,7 @@ pub(super) fn render_entry_line(
 }
 
 /// 计算条目的耗时字符串（安全版本）
-pub(super) fn elapsed_str(entry: &BgDisplayEntry, now: Instant) -> String {
+pub(crate) fn elapsed_str(entry: &BgDisplayEntry, now: Instant) -> String {
     let elapsed = if entry.is_active {
         safe_elapsed(now, entry.created_at)
     } else {

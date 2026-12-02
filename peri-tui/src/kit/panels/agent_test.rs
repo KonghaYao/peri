@@ -8,12 +8,11 @@ use super::Line;
 use super::META_ROWS;
 use super::Rect;
 use super::SERVICE_SNAPSHOT;
-use super::TuiRenderUnit;
 use super::VIEW_MODELS;
 use super::i18n;
 use ratatui_kit::prelude::*;
 
-use crate::kit::tui_render_unit::{TuiSubAgentGroup, TuiUserBubble};
+use crate::kit::tui_render_unit::{TuiRenderUnit, TuiSubAgentGroup, TuiUserBubble};
 use ratatui_kit::crossterm::event::{
     KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -128,6 +127,29 @@ fn test_collect_subagents_recurses_into_nested_subagent() {
     assert_eq!(result.len(), 2);
     assert_eq!(result[0].agent_id, "outer");
     assert_eq!(result[1].agent_id, "inner");
+}
+
+#[test]
+fn exact_nested_occurrence_wins_over_an_earlier_legacy_agent_id() {
+    use crate::kit::tui_render_unit::find_subagent_group_in_view_models;
+
+    let mut outer = make_subagent("selected", "Outer");
+    let mut inner = make_subagent("child", "Inner");
+    inner.instance_id = "selected".to_owned();
+    outer
+        .view_models
+        .push_back(TuiRenderUnit::TuiSubAgentGroup(inner));
+    let items = im::vector![TuiRenderUnit::TuiSubAgentGroup(outer)];
+
+    let found = find_subagent_group_in_view_models(&items, "selected").unwrap();
+    assert_eq!(found.agent_name, "Inner");
+    assert_eq!(
+        find_subagent_group_in_view_models(&items, "child")
+            .unwrap()
+            .instance_id,
+        "selected"
+    );
+    assert!(find_subagent_group_in_view_models(&items, "missing").is_none());
 }
 
 /// 只读 Info 面板（333c51d4）：Enter 与 Esc 一样关闭面板，提示必须描述真实动作。

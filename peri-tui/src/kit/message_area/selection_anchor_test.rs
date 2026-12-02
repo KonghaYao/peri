@@ -25,13 +25,13 @@ fn anchor_test_context() -> crate::kit::entry_render_cache::EntryRenderContext {
     use peri_theme::atoms::THEME_ATOM;
     crate::kit::atoms::init_atoms();
     crate::i18n::init(Some("en"));
-    EntryRenderContext {
-        theme: Arc::clone(&THEME_ATOM.state().read()),
-        language: LANG_VERSION.get(),
-        surface: EntrySurface::Message,
-        occurrence: 0,
-        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
-    }
+    EntryRenderContext::capture(
+        Arc::clone(&THEME_ATOM.state().read()),
+        LANG_VERSION.get(),
+        EntrySurface::Message,
+        0,
+        crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
+    )
 }
 
 fn anchor_test_bubble(text: &str) -> crate::kit::tui_render_unit::TuiRenderUnit {

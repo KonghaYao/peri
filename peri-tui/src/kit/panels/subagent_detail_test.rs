@@ -11,6 +11,21 @@ use std::task::{Context, Poll, Waker};
 
 use crate::kit::tui_render_unit::{TuiSubAgentGroup, TuiUserBubble};
 
+fn resolve_selected_subagent(
+    snap: &ViewModelsSnapshot,
+    live: &std::collections::HashMap<String, crate::kit::atoms::BgLiveDetail>,
+    display: &[BgDisplayEntry],
+    id: Option<&str>,
+) -> Option<TuiSubAgentGroup> {
+    super::source::GroupSelection::default()
+        .resolve(snap, live, display, id)
+        .cloned()
+}
+
+fn find_selected_subagent(snap: &ViewModelsSnapshot, id: Option<&str>) -> Option<TuiSubAgentGroup> {
+    resolve_selected_subagent(snap, &Default::default(), &[], id)
+}
+
 #[must_use]
 fn make_subagent(id: &str, name: &str) -> TuiSubAgentGroup {
     TuiSubAgentGroup {
@@ -104,24 +119,23 @@ fn detail_width_budget_matches_drawn_viewport() {
 /// running/completed/failed 三态符号与色彩一致；不新增第二套映射。
 #[test]
 fn detail_header_status_symbol_matches_shared_group_head_mapping() {
-    let theme = peri_theme::builtin::dark_theme();
+    let env = crate::kit::entry_render_cache::RenderEnv::capture(
+        std::sync::Arc::new(peri_theme::builtin::dark_theme()),
+        0,
+    );
     let (grid, width) = measured_detail(80);
     for (running, error) in [(true, false), (false, false), (false, true)] {
         let mut group = make_subagent("alpha", "Alpha");
         group.is_running = running;
         group.is_error = error;
-        let lines = super::detail_header_lines(&group, &grid, width, &theme);
+        let lines = super::detail_header_lines(&group, &grid, width, &env, None);
         let text = lines_text(&lines);
         assert!(text.contains("Alpha"), "身份头含名称，实际 {text:?}");
         assert!(text.contains("[alpha]"), "身份头含 agent id，实际 {text:?}");
 
         let symbol_span = &lines[0].spans[0];
         let (expected_symbol, expected_color) =
-            crate::kit::message_area::render::status_symbol_and_color(
-                running,
-                error,
-                &theme.semantic,
-            );
+            crate::kit::message_area::render::status_symbol_and_color(&env, running, error);
         assert_eq!(
             symbol_span.style.fg,
             Some(expected_color),
@@ -147,13 +161,16 @@ fn detail_header_status_symbol_matches_shared_group_head_mapping() {
 /// 文本（subagent_result 投影）不得显示为失败原因。
 #[test]
 fn detail_header_renders_failure_reason_only_for_failed_with_reason() {
-    let theme = peri_theme::builtin::dark_theme();
+    let env = crate::kit::entry_render_cache::RenderEnv::capture(
+        std::sync::Arc::new(peri_theme::builtin::dark_theme()),
+        0,
+    );
     let (grid, width) = measured_detail(80);
 
     let mut failed = make_subagent("alpha", "Alpha");
     failed.is_error = true;
     failed.error_reason = Some("permission denied".into());
-    let lines = super::detail_header_lines(&failed, &grid, width, &theme);
+    let lines = super::detail_header_lines(&failed, &grid, width, &env, None);
     assert!(
         lines.len() > 2,
         "failed 有原因须有原因行，实际 {} 行",
@@ -167,7 +184,7 @@ fn detail_header_renders_failure_reason_only_for_failed_with_reason() {
 
     let mut bare = make_subagent("alpha", "Alpha");
     bare.is_error = true;
-    let lines = super::detail_header_lines(&bare, &grid, width, &theme);
+    let lines = super::detail_header_lines(&bare, &grid, width, &env, None);
     assert_eq!(lines.len(), 2, "failed 无原因只保留身份两行");
     assert!(
         lines.iter().all(|line| !line.to_string().trim().is_empty()),
@@ -176,7 +193,7 @@ fn detail_header_renders_failure_reason_only_for_failed_with_reason() {
 
     let mut completed = make_subagent("alpha", "Alpha");
     completed.error_reason = Some("done".into());
-    let lines = super::detail_header_lines(&completed, &grid, width, &theme);
+    let lines = super::detail_header_lines(&completed, &grid, width, &env, None);
     assert_eq!(lines.len(), 2, "completed 不追加原因行");
     assert!(
         !lines_text(&lines).contains("done"),
@@ -189,7 +206,10 @@ fn detail_header_renders_failure_reason_only_for_failed_with_reason() {
 /// `subagent_is_error` 决定 failed 符号。
 #[test]
 fn detail_header_shows_live_subagent_failure_result_as_reason() {
-    let theme = peri_theme::builtin::dark_theme();
+    let env = crate::kit::entry_render_cache::RenderEnv::capture(
+        std::sync::Arc::new(peri_theme::builtin::dark_theme()),
+        0,
+    );
     let (grid, width) = measured_detail(80);
     let mut detail = live_detail_for("bg-agent", "subagent-1", "partial");
     detail.subagent_result = Some("tool denied".into());
@@ -199,7 +219,7 @@ fn detail_header_shows_live_subagent_failure_result_as_reason() {
     let group =
         super::find_live_detail_subagent(&live, &[], Some("task-1")).expect("live detail group");
 
-    let lines = super::detail_header_lines(&group, &grid, width, &theme);
+    let lines = super::detail_header_lines(&group, &grid, width, &env, None);
     assert!(
         lines_text(&lines).contains("tool denied"),
         "live detail 的 subagent_result 须出现在原因行，实际 {:?}",
@@ -330,7 +350,7 @@ fn test_find_selected_subagent_none_when_no_selection() {
         ))]),
         generation: 0,
     };
-    assert!(super::find_selected_subagent(&snap, None).is_none());
+    assert!(find_selected_subagent(&snap, None).is_none());
 }
 
 #[test]
@@ -342,7 +362,7 @@ fn test_find_selected_subagent_matches_by_id() {
         ]),
         generation: 0,
     };
-    let g = super::find_selected_subagent(&snap, Some("beta")).expect("应匹配 beta");
+    let g = find_selected_subagent(&snap, Some("beta")).expect("应匹配 beta");
     assert_eq!(g.agent_id, "beta");
     assert_eq!(g.agent_name, "Beta");
 }
@@ -361,8 +381,7 @@ fn test_find_selected_subagent_uses_instance_id_for_resumed_occurrence() {
         generation: 0,
     };
 
-    let found =
-        super::find_selected_subagent(&snap, Some("occurrence-2")).expect("resumed occurrence");
+    let found = find_selected_subagent(&snap, Some("occurrence-2")).expect("resumed occurrence");
     assert_eq!(found.agent_name, "Resumed");
 }
 
@@ -374,7 +393,7 @@ fn test_find_selected_subagent_unknown_id_returns_none() {
         ))]),
         generation: 0,
     };
-    assert!(super::find_selected_subagent(&snap, Some("nope")).is_none());
+    assert!(find_selected_subagent(&snap, Some("nope")).is_none());
 }
 
 #[test]
@@ -388,9 +407,9 @@ fn test_find_selected_subagent_recurses_into_nested_subagent() {
         items: im::Vector::from(vec![TuiRenderUnit::TuiSubAgentGroup(outer)]),
         generation: 0,
     };
-    let g = super::find_selected_subagent(&snap, Some("inner")).expect("应找到嵌套内层");
+    let g = find_selected_subagent(&snap, Some("inner")).expect("应找到嵌套内层");
     assert_eq!(g.agent_id, "inner");
-    let outer_match = super::find_selected_subagent(&snap, Some("outer")).expect("外层也可匹配");
+    let outer_match = find_selected_subagent(&snap, Some("outer")).expect("外层也可匹配");
     assert_eq!(outer_match.agent_id, "outer");
 }
 
@@ -457,7 +476,7 @@ fn test_find_selected_subagent_skips_non_subagent_vms() {
         })]),
         generation: 0,
     };
-    assert!(super::find_selected_subagent(&snap, Some("alpha")).is_none());
+    assert!(find_selected_subagent(&snap, Some("alpha")).is_none());
 }
 
 // ── 后台 subagent 的权威源解析（回归：跨 turn 边界后组被冻结）─────────────
@@ -537,9 +556,8 @@ fn test_resolve_selected_subagent_prefers_live_detail_over_frozen_group() {
     let display = vec![bg_display_entry("task-1", "bg-agent")];
 
     // 消息区 Enter 写入组 instance_id。
-    let by_instance =
-        super::resolve_selected_subagent(&snap, &live, &display, Some("instance-bg-agent"))
-            .expect("live detail via instance id");
+    let by_instance = resolve_selected_subagent(&snap, &live, &display, Some("instance-bg-agent"))
+        .expect("live detail via instance id");
     assert_eq!(
         nested_texts(&by_instance),
         vec!["first+second".to_string()],
@@ -548,7 +566,7 @@ fn test_resolve_selected_subagent_prefers_live_detail_over_frozen_group() {
     assert_eq!(by_instance.instance_id, "task-1");
 
     // 底栏行点击写入绑定的 agent_id。
-    let by_agent = super::resolve_selected_subagent(&snap, &live, &display, Some("bg-agent"))
+    let by_agent = resolve_selected_subagent(&snap, &live, &display, Some("bg-agent"))
         .expect("live detail via agent id");
     assert_eq!(nested_texts(&by_agent), vec!["first+second".to_string()]);
 }
@@ -573,7 +591,7 @@ fn test_resolve_selected_subagent_keeps_foreground_resume_group() {
     )]);
     let display = vec![bg_display_entry("task-1", "bg-agent")];
 
-    let group = super::resolve_selected_subagent(&snap, &live, &display, Some("subagent-2"))
+    let group = resolve_selected_subagent(&snap, &live, &display, Some("subagent-2"))
         .expect("foreground resume group");
     assert_eq!(
         nested_texts(&group),
@@ -602,20 +620,20 @@ fn test_resolve_selected_subagent_matches_selected_occurrence() {
         bg_display_entry("task-new", "bg-agent"),
     ];
 
-    let older = super::resolve_selected_subagent(&snap, &live, &display, Some("subagent-1"))
+    let older = resolve_selected_subagent(&snap, &live, &display, Some("subagent-1"))
         .expect("older occurrence");
     assert_eq!(older.instance_id, "task-old");
     assert_eq!(nested_texts(&older), vec!["old run".to_string()]);
 
-    let newer = super::resolve_selected_subagent(&snap, &live, &display, Some("subagent-2"))
+    let newer = resolve_selected_subagent(&snap, &live, &display, Some("subagent-2"))
         .expect("newer occurrence");
     assert_eq!(newer.instance_id, "task-new");
     assert_eq!(nested_texts(&newer), vec!["new run".to_string()]);
 
     // 底栏点击使用 task_id；同一 agent 的旧行和新行各自打开自己的记录。
-    let older_row = super::resolve_selected_subagent(&snap, &live, &display, Some("task-old"))
+    let older_row = resolve_selected_subagent(&snap, &live, &display, Some("task-old"))
         .expect("older task row");
-    let newer_row = super::resolve_selected_subagent(&snap, &live, &display, Some("task-new"))
+    let newer_row = resolve_selected_subagent(&snap, &live, &display, Some("task-new"))
         .expect("newer task row");
     assert_eq!(nested_texts(&older_row), vec!["old run".to_string()]);
     assert_eq!(nested_texts(&newer_row), vec!["new run".to_string()]);
@@ -635,12 +653,146 @@ fn test_resolve_selected_subagent_falls_back_to_view_models_for_sync_group() {
     )]);
     let display = vec![bg_display_entry("task-1", "bg-agent")];
 
-    let found =
-        super::resolve_selected_subagent(&snap, &live, &display, Some("instance-sync-agent"))
-            .expect("sync group from view models");
+    let found = resolve_selected_subagent(&snap, &live, &display, Some("instance-sync-agent"))
+        .expect("sync group from view models");
     assert_eq!(found.agent_id, "sync-agent");
     assert_eq!(found.instance_id, "instance-sync-agent");
-    assert!(super::resolve_selected_subagent(&snap, &live, &display, Some("nope")).is_none());
+    assert!(resolve_selected_subagent(&snap, &live, &display, Some("nope")).is_none());
 }
 
 use crate::kit::atoms::ViewModelsSnapshot;
+
+#[test]
+fn detail_source_reuses_idle_background_projection_and_follows_replacement() {
+    let mut selected = super::source::GroupSelection::default();
+    let mut map = std::collections::HashMap::from([(
+        "task".to_owned(),
+        live_detail_for("agent", "occurrence", "first"),
+    )]);
+    let mut snapshot = ViewModelsSnapshot::default();
+    let initial = selected
+        .resolve(&snapshot, &map, &[], Some("task"))
+        .unwrap()
+        .agent_name
+        .as_ptr();
+    // A foreground publication or a frame tick does not republish a background task.
+    snapshot.generation += 1;
+    let unchanged = selected
+        .resolve(&snapshot, &map, &[], Some("task"))
+        .unwrap();
+    assert_eq!(unchanged.agent_name.as_ptr(), initial);
+    map.get_mut("task")
+        .unwrap()
+        .nested_units
+        .set(0, text_unit("replacement"));
+    let updated = selected
+        .resolve(&snapshot, &map, &[], Some("task"))
+        .unwrap();
+    assert_eq!(nested_texts(updated), ["replacement"]);
+    let detail = map.get_mut("task").unwrap();
+    detail.agent_name = None;
+    detail.summary = "snapshot label".into();
+    let relabeled = selected
+        .resolve(&snapshot, &map, &[], Some("task"))
+        .unwrap();
+    assert_eq!(relabeled.agent_name, "snapshot label");
+}
+
+#[test]
+fn detail_tool_clock_uses_the_live_start_or_advances_the_published_sample() {
+    use crate::kit::acp_types::{ToolCardAccumulator, build_tool_card};
+    use crate::kit::entry_render_cache::RenderEnv;
+    use std::time::Duration;
+    let tool = ToolCardAccumulator::new("read".into(), "Read".into(), "source".into());
+    let started_at = tool.started_at;
+    let mut card = build_tool_card(&tool, true);
+    card.running_duration_ms = Some(200);
+
+    let mut env = RenderEnv::current();
+    env.now += Duration::from_secs(3);
+    assert_eq!(env.running_tool_ms(&card), Some(3200));
+
+    let detail = crate::kit::atoms::BgLiveDetail {
+        status: crate::kit::atoms::BgLiveStatus::Running,
+        tool_cards: vec![tool],
+        ..live_detail_for("agent", "occurrence", "body")
+    };
+    let live = std::collections::HashMap::from([("task".into(), detail)]);
+    let mut selected = super::source::GroupSelection::default();
+    assert!(
+        selected
+            .resolve(&ViewModelsSnapshot::default(), &live, &[], Some("task"))
+            .is_some()
+    );
+    env.running_tool_starts = selected.running_tool_starts;
+    env.now = started_at + Duration::from_secs(8);
+    assert_eq!(env.running_tool_ms(&card), Some(8000));
+}
+
+#[test]
+fn live_alias_cannot_shadow_an_exact_foreground_or_background_occurrence() {
+    let snap = ViewModelsSnapshot {
+        items: vec![TuiRenderUnit::TuiSubAgentGroup(make_subagent(
+            "sync",
+            "Synchronous",
+        ))]
+        .into(),
+        ..Default::default()
+    };
+    let mut live = std::collections::HashMap::from([(
+        "legacy-task".into(),
+        live_detail_for("instance-sync", "other-occurrence", "legacy"),
+    )]);
+    let display = [bg_display_entry("legacy-task", "instance-sync")];
+    let mut selected = super::source::GroupSelection::default();
+    assert_eq!(
+        selected
+            .resolve(&snap, &live, &display, Some("instance-sync"))
+            .unwrap()
+            .agent_name,
+        "Synchronous"
+    );
+    live.insert(
+        "exact-task".into(),
+        live_detail_for("bg", "instance-sync", "live body"),
+    );
+    assert_eq!(
+        selected
+            .resolve(&snap, &live, &display, Some("instance-sync"))
+            .unwrap()
+            .instance_id,
+        "exact-task"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn covered_child_navigation_restores_parent_then_releases_on_close() {
+    use crate::app::panel_types::PanelKind;
+    use crate::kit::{atoms, panel_registry};
+    let old_selected = atoms::SELECTED_SUBAGENT_ID.state().read().clone();
+    let old_stack = atoms::OPEN_PANELS.state().read().clone();
+    let old_active = atoms::ACTIVE_PANEL.get();
+    super::open_root("parent".into());
+    super::navigation::enter("child", 42);
+    super::navigation::remember("child", 7);
+    panel_registry::open_panel(PanelKind::MermaidDiagram);
+    assert_eq!(
+        panel_registry::close_active_panel(),
+        Some(PanelKind::MermaidDiagram)
+    );
+    assert_eq!(atoms::ACTIVE_PANEL.get(), Some(PanelKind::SubAgentDetail));
+    assert_eq!(super::navigation::saved_top("child"), Some(7));
+    assert!(super::navigation::back());
+    assert_eq!(
+        atoms::SELECTED_SUBAGENT_ID.state().read().as_deref(),
+        Some("parent")
+    );
+    assert_eq!(super::navigation::saved_top("parent"), Some(42));
+    panel_registry::close_panel(PanelKind::SubAgentDetail);
+    assert_eq!(super::navigation::saved_top("parent"), None);
+    assert!(atoms::SELECTED_SUBAGENT_ID.state().read().is_none());
+    atoms::SELECTED_SUBAGENT_ID.set(old_selected);
+    atoms::OPEN_PANELS.set(old_stack);
+    atoms::ACTIVE_PANEL.set(old_active);
+}

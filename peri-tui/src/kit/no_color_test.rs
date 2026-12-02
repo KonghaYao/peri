@@ -3,7 +3,7 @@
 
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::style::{Color, Modifier, Style};
-use ratatui_kit::test_util::render_frame;
+use ratatui_kit::test_util::{render_frame, render_frames};
 use serial_test::serial;
 
 use super::NoColorFrameHook;
@@ -122,4 +122,65 @@ fn root_hook_keeps_colors_when_capability_allows_them() {
     assert_eq!(buffer[(0, 0)].bg, Color::Rgb(0, 0, 80));
     assert_eq!(buffer[(0, 1)].fg, Color::Rgb(0, 200, 0));
     assert_eq!(buffer[(0, 1)].underline_color, Color::Rgb(1, 2, 3));
+}
+
+#[component]
+fn NoColorDetail(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let _hook = hooks.use_hook(NoColorFrameHook::new);
+    element!(SubAgentDetailPanel())
+}
+
+use crate::kit::panels::subagent_detail::SubAgentDetailPanel;
+
+#[test]
+#[serial]
+fn no_color_reaches_the_rendered_child_transcript() {
+    use crate::kit::atoms::{
+        PANEL_SCROLL_OWNER, SELECTED_SUBAGENT_ID, VIEW_MODELS, ViewModelsSnapshot,
+    };
+    use crate::kit::tui_render_unit::{
+        EntryStatus, TuiRenderUnit, TuiSubAgentGroup, TuiUserBubble,
+    };
+
+    let original_models = VIEW_MODELS.state().read().clone();
+    let original_selection = SELECTED_SUBAGENT_ID.state().read().clone();
+    let original_scroll = PANEL_SCROLL_OWNER.state().read().clone();
+    let group = TuiSubAgentGroup::new(
+        "no-color-instance".into(),
+        "no-color-child".into(),
+        "Probe".into(),
+        im::vector![TuiRenderUnit::TuiUserBubble(TuiUserBubble::new(
+            "child marker".into()
+        ))],
+        false,
+        EntryStatus::Completed,
+        None,
+    );
+    VIEW_MODELS.set(ViewModelsSnapshot {
+        generation: original_models.generation.wrapping_add(1),
+        items: im::vector![TuiRenderUnit::TuiSubAgentGroup(group)],
+    });
+    SELECTED_SUBAGENT_ID.set(Some("no-color-instance".into()));
+    let draw = |color| {
+        let _guard = CapsGuard::set(color);
+        render_frames(element!(NoColorDetail()), 80, 14, 3)
+    };
+    let colored = draw(true);
+    let mono = draw(false);
+    VIEW_MODELS.set(original_models);
+    SELECTED_SUBAGENT_ID.set(original_selection);
+    PANEL_SCROLL_OWNER.set(original_scroll);
+
+    let row = (0..mono.area.height)
+        .find(|&y| {
+            (0..mono.area.width)
+                .map(|x| mono[(x, y)].symbol())
+                .collect::<String>()
+                .contains("child marker")
+        })
+        .expect("the measured viewport renders the child body");
+    assert!((0..colored.area.width).any(|x| colored[(x, row)].fg != Color::Reset));
+    assert!(mono.content.iter().all(|cell| cell.fg == Color::Reset
+        && cell.bg == Color::Reset
+        && cell.underline_color == Color::Reset));
 }

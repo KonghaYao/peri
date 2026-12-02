@@ -361,9 +361,6 @@ impl CurrentTurn {
     }
 
     /// Route tool end into a sub-agent child message.
-    ///
-    /// 不接收图片：子 Agent 预览只有文本渲染路径，工具结果图片只进顶层工具卡
-    /// （见 `inline_image::request_vm_images` 的扫描范围）。
     pub fn end_subagent_tool(
         &mut self,
         agent_id: &str,
@@ -371,13 +368,24 @@ impl CurrentTurn {
         output: String,
         is_error: bool,
     ) -> bool {
+        self.end_subagent_tool_with_images(agent_id, tool_id, output, is_error, || (Vec::new(), 0))
+    }
+
+    pub(crate) fn end_subagent_tool_with_images(
+        &mut self,
+        agent_id: &str,
+        tool_id: &str,
+        output: String,
+        is_error: bool,
+        retain_images: impl FnOnce() -> (Vec<crate::kit::image_view::UploadId>, u32),
+    ) -> bool {
         if let Some(s) = self
             .subagents
             .iter_mut()
             .rev()
             .find(|s| s.agent_id == agent_id && s.is_running)
         {
-            let ended = s.end_tool(tool_id, output, is_error);
+            let ended = s.end_tool(tool_id, output, is_error, retain_images);
             if ended {
                 self.active = true;
                 self.invalidate_cache();

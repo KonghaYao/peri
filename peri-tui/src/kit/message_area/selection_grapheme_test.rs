@@ -15,6 +15,30 @@ fn make_line(s: &str) -> Line<'static> {
 
 const TEST_BG: Color = Color::Rgb(1, 2, 3);
 
+#[test]
+fn measured_rows_match_paragraph_at_short_line_and_grapheme_boundaries() {
+    use ratatui_kit::ratatui::widgets::{Paragraph, Wrap};
+
+    for line in [
+        Line::default(),
+        make_line("a  b    "),
+        make_line("中ｶﾞ👩‍💻🙂"),
+        Line::from(vec![Span::raw("e"), Span::raw("\u{301} end")]),
+    ] {
+        for width in 0..=40 {
+            let expected = Paragraph::new(line.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(width)
+                .max(1);
+            assert_eq!(
+                super::build_wrap_map(std::slice::from_ref(&line), width).0,
+                expected,
+                "{line:?} at width {width}"
+            );
+        }
+    }
+}
+
 fn test_style() -> Style {
     Style::default().bg(TEST_BG)
 }

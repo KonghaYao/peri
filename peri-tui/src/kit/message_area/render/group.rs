@@ -1,17 +1,14 @@
 use crate::i18n;
+use crate::kit::entry_render_cache::RenderEnv;
 use crate::kit::message_area::grid::GridSpec;
 use crate::kit::tui_render_unit::{
     FoldKey, FoldState, TuiCollapsedGroup, TuiRenderUnit, TuiSubAgentGroup, TuiToolCard,
 };
 
 use fluent_bundle::FluentValue;
-use peri_theme::atoms::THEME_ATOM;
 use ratatui_kit::ratatui::style::{Modifier, Style};
 use ratatui_kit::ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
-
-use super::helpers::format_completed_duration;
-use super::helpers::format_running_duration;
 
 /// running 子 agent 最多展示的最近工具调用行数（§6.7 工具行展示）。
 pub(super) const SUBAGENT_TOOL_LINES: usize = 3;
@@ -25,6 +22,7 @@ pub(super) const SUBAGENT_TOOL_LINES: usize = 3;
 /// 子工具级缩进；文本区 → 过程区的入口台阶由 render 层在转场后的 entry 行首
 /// 插入（§6），组内渲染器不感知转场。
 pub(super) fn render_subagent_group_lines(
+    env: &RenderEnv,
     data: &TuiSubAgentGroup,
     grid: &GridSpec,
 ) -> Vec<Line<'static>> {
@@ -44,27 +42,31 @@ pub(super) fn render_subagent_group_lines(
         .collect();
     let mut lines: Vec<Line<'static>> = if recent.is_empty() {
         // 无工具时组头行即 entry 首行。
-        vec![subagent_entry_line(data, grid)]
+        vec![subagent_entry_line(env, data, grid)]
     } else {
         // 工具行结构上是过程区续行（永远不是 entry 首行，设计文档 §3）——统一走
         // 续行前缀，组头/工具行/原因行同列；入口台阶因此不落在工具行上。
-        recent.iter().map(|t| subagent_tool_line(t, grid)).collect()
+        recent
+            .iter()
+            .map(|t| subagent_tool_line(env, t, grid))
+            .collect()
     };
     // 失败原因行（§6.7 failed 显示错误原因），优先级：canonical error_reason
     // （SubagentStopped.result）→ 子工具 last_error 兜底。仅 running（实时
     // 反馈）与 genuine parent error（终态）显示；completed 成功组即使有
     // nested child tool error 也不显示（保持原 §6.7 语义）。
     if let Some(reason) = subagent_error_reason(data) {
-        lines.extend(subagent_error_reason_lines(grid, reason));
+        lines.extend(subagent_error_reason_lines(env, grid, reason));
     }
     lines
 }
 
-fn subagent_entry_line(data: &TuiSubAgentGroup, grid: &GridSpec) -> Line<'static> {
-    let sem = THEME_ATOM.state().read().semantic;
+fn subagent_entry_line(env: &RenderEnv, data: &TuiSubAgentGroup, grid: &GridSpec) -> Line<'static> {
+    let sem = env.theme.semantic;
     let (symbol, color) =
-        super::helpers::status_symbol_and_color(data.is_running, data.is_error, &sem);
-    let mut spans = super::helpers::process_first_prefix(grid, &symbol, Style::default().fg(color));
+        super::helpers::status_symbol_and_color(env, data.is_running, data.is_error);
+    let mut spans =
+        super::helpers::process_first_prefix(env, grid, &symbol, Style::default().fg(color));
     let name = if data.agent_name.trim().is_empty() {
         &data.agent_id
     } else {
@@ -85,8 +87,8 @@ fn subagent_entry_line(data: &TuiSubAgentGroup, grid: &GridSpec) -> Line<'static
 /// activity row（bold primary + 状态色符号）差异化（P2）；error 符号与错误词
 /// 不弱化（P3 错误不弱化）。全部行（含首行）走过程区续行风格——工具行永远
 /// 不是独立 entry 首行，结构上即从属；缩进由过程区前缀承担（与组头同列）。
-fn subagent_tool_line(card: &TuiToolCard, grid: &GridSpec) -> Line<'static> {
-    let sem = THEME_ATOM.state().read().semantic;
+fn subagent_tool_line(env: &RenderEnv, card: &TuiToolCard, grid: &GridSpec) -> Line<'static> {
+    let sem = env.theme.semantic;
     let content = grid.process_content_width();
     let mut spans = super::helpers::process_cont_prefix(grid, sem.text.dim);
     // Narrow 断点：符号位省略（设计文档 §6 断点表——极端窄屏接受状态字符
@@ -95,7 +97,7 @@ fn subagent_tool_line(card: &TuiToolCard, grid: &GridSpec) -> Line<'static> {
         // 符号复用状态三元组（running braille 帧 / ✓ / ×）；颜色就地决定：
         // running/success 低显著 text.dim（P2），error 升级 status.error（P3）。
         let (symbol, _) =
-            super::helpers::status_symbol_and_color(card.is_running, card.is_error, &sem);
+            super::helpers::status_symbol_and_color(env, card.is_running, card.is_error);
         let symbol_color = if card.is_error {
             sem.status.error
         } else {
@@ -114,12 +116,7 @@ fn subagent_tool_line(card: &TuiToolCard, grid: &GridSpec) -> Line<'static> {
     ));
     // duration：running 秒 / completed 冻结值（与工具卡片同一口径；亚秒极快
     // 无值可显示时不占位）。
-    let duration_text = if card.is_running {
-        card.running_duration_ms.map(format_running_duration)
-    } else {
-        card.completed_duration_ms
-            .and_then(format_completed_duration)
-    };
+    let duration_text = super::helpers::tool_duration(card, env);
     // error 错误词 ` — Failed`（§6.4 主时间线同款，P3 错误不弱化）。
     let error_word = if card.is_error {
         format!(" \u{2014} {}", i18n::tr("msg-status-failed"))
@@ -165,8 +162,12 @@ fn subagent_tool_line(card: &TuiToolCard, grid: &GridSpec) -> Line<'static> {
 /// 子 agent 失败原因行（§6.7：failed 自动显示错误原因；正文保持可读，不整块染红）。
 /// 前缀与工具行同列（过程区续行前缀，缩进由过程区承担、不叠加子工具缩进）——与
 /// 工具行同属一层级；正文预算减去符号位宽度（保持整行不越过程区预算，§8）。
-pub(crate) fn subagent_error_reason_lines(grid: &GridSpec, reason: &str) -> Vec<Line<'static>> {
-    let sem = THEME_ATOM.state().read().semantic;
+pub(crate) fn subagent_error_reason_lines(
+    env: &RenderEnv,
+    grid: &GridSpec,
+    reason: &str,
+) -> Vec<Line<'static>> {
+    let sem = env.theme.semantic;
     super::error::preview_lines(reason, grid.process_content_width().saturating_sub(2), 3)
         .into_iter()
         .enumerate()
@@ -174,7 +175,7 @@ pub(crate) fn subagent_error_reason_lines(grid: &GridSpec, reason: &str) -> Vec<
             let mut spans = super::helpers::process_cont_prefix(grid, sem.text.dim);
             spans.push(Span::styled(
                 if index == 0 {
-                    format!("{} ", super::helpers::sym().error)
+                    format!("{} ", super::helpers::sym(env).error)
                 } else {
                     "  ".to_owned()
                 },
@@ -217,23 +218,24 @@ pub(crate) fn subagent_error_reason(data: &TuiSubAgentGroup) -> Option<&str> {
 /// （默认单行），另返回「成员标题逻辑行 → FoldKey」命中表供单击定位——
 /// 组头只切换整组，成员标题只切换该成员。
 ///
-/// `frame` 仅消息区顶层渲染提供（详情面板与嵌套成员传 `None`）：尾部工作组把
+/// `frame` 由两种时间线宿主提供（孤立组成员传 `None`）：尾部工作组把
 /// 扫光铺在整行标题上（不是追加状态标签）；`None` 时标题保持静态 muted，避免
 /// 详情里复制出的旧快照继续闪。
 pub(super) fn render_collapsed_group_lines(
+    env: &RenderEnv,
     data: &TuiCollapsedGroup,
     grid: &GridSpec,
     frame: Option<u64>,
 ) -> (Vec<Line<'static>>, Vec<(usize, FoldKey)>) {
-    let sem = THEME_ATOM.state().read().semantic;
+    let sem = env.theme.semantic;
     let expanded = data.fold != FoldState::Collapsed;
     let symbol = if expanded {
-        super::helpers::sym().expanded
+        super::helpers::sym(env).expanded
     } else {
-        super::helpers::sym().collapsed
+        super::helpers::sym(env).collapsed
     };
     let mut spans =
-        super::helpers::process_first_prefix(grid, symbol, Style::default().fg(sem.text.dim));
+        super::helpers::process_first_prefix(env, grid, symbol, Style::default().fg(sem.text.dim));
     // 宽度预算：失败后缀先扣（§15「error 永不隐藏」），再截标题（至少 1 列）。
     let failed_suffix = if data.failed_count > 0 {
         format!(
@@ -254,7 +256,7 @@ pub(super) fn render_collapsed_group_lines(
     if data.is_working
         && let Some(frame) = frame
     {
-        let caps = crate::kit::atoms::TERMINAL_CAPS.get();
+        let caps = env.caps;
         spans.extend(peri_tui_components::shimmer::shimmer_spans(
             &title_trunc,
             frame.saturating_mul(100),
@@ -264,7 +266,7 @@ pub(super) fn render_collapsed_group_lines(
                 // truecolor 与颜色输出都不可用时走 DIM/普通/BOLD（NO_COLOR 只剥色，
                 // modifier 保留，运动仍可辨识）。
                 truecolor: caps.truecolor && caps.color,
-                animated: !crate::kit::atoms::REDUCED_MOTION.get(),
+                animated: !env.reduced_motion,
             },
         ));
     } else {
@@ -285,7 +287,12 @@ pub(super) fn render_collapsed_group_lines(
         let mut md_cache = crate::kit::markdown::MarkdownRenderCache::default();
         for vm in &data.view_models {
             let start = lines.len();
-            let (member_lines, ..) = super::vm_to_lines_cached(vm, grid, &mut md_cache, false);
+            let options = crate::kit::entry_render_cache::EntryRenderOptions {
+                inline_images: false,
+                ..crate::kit::entry_render_cache::EntryRenderOptions::nested(false)
+            };
+            let member_lines =
+                super::render_entry(env, vm, grid, &mut md_cache, None, options).lines;
             // 成员标题=首行；无折叠键（如普通通知）或空渲染的成员不参与点击。
             if !member_lines.is_empty()
                 && let Some(key) = FoldKey::of(vm)

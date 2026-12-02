@@ -569,6 +569,7 @@ pub fn open_panel(kind: PanelKind) {
         .expect("all PanelKind variants must be registered")
         .mutex_group;
     let mut current = open_atom.read().clone();
+    let had_child = current.contains(&PanelKind::SubAgentDetail);
 
     // 关闭同 MutexGroup 的其他面板（除 kind 自身）
     current.retain(|k| {
@@ -577,6 +578,10 @@ pub fn open_panel(kind: PanelKind) {
             .mutex_group;
         *k == kind || item_group != group
     });
+
+    if had_child && !current.contains(&PanelKind::SubAgentDetail) {
+        crate::kit::panels::subagent_detail::clear_navigation();
+    }
 
     // 若 kind 已在栈中，先移除（稍后 push 到栈顶）
     current.retain(|k| *k != kind);
@@ -597,6 +602,9 @@ pub fn close_active_panel() -> Option<PanelKind> {
 
     let mut current = open_atom.read().clone();
     let closed = current.pop();
+    if closed == Some(PanelKind::SubAgentDetail) {
+        crate::kit::panels::subagent_detail::clear_navigation();
+    }
     let next_active = current.last().copied();
     *open_atom.write() = current;
     *active_atom.write() = next_active;
@@ -613,6 +621,9 @@ pub fn close_panel(kind: PanelKind) -> bool {
     current.retain(|k| *k != kind);
     let removed = current.len() < before_len;
     if removed {
+        if kind == PanelKind::SubAgentDetail {
+            crate::kit::panels::subagent_detail::clear_navigation();
+        }
         let next_active = current.last().copied();
         *open_atom.write() = current;
         *active_atom.write() = next_active;
@@ -660,6 +671,7 @@ pub fn toggle_panel(kind: PanelKind) -> bool {
 
 /// 关闭所有面板（清空栈）。
 pub fn close_all_panels() {
+    crate::kit::panels::subagent_detail::clear_navigation();
     *OPEN_PANELS.state().write() = Vec::new();
     *ACTIVE_PANEL.state().write() = None;
 }

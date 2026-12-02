@@ -152,7 +152,17 @@ fn lat09_oversized_code_skips_syntax_work_without_dropping_text() {
     ] {
         HIGHLIGHTED_BYTES.with(|count| count.set(0));
         assert!(super::highlight_code_block("rust", &raw_lines).is_none());
-        let rendered = super::code_block_lines("rust", &raw_lines, &theme);
+        let rendered = super::code_block_lines(
+            "rust",
+            &raw_lines,
+            &theme,
+            peri_theme::atoms::THEME_ATOM
+                .state()
+                .read()
+                .semantic
+                .surface
+                .sunken,
+        );
         assert_eq!(rendered.len(), raw_lines.len());
         let prefix = if raw_lines.len() == 1 { "" } else { "│ " };
         {

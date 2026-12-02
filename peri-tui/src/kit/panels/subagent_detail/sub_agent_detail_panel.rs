@@ -1,17 +1,9 @@
-//! ratatui-kit SubAgentDetailPanel component.
-//!
-//! §6.7 subagent 详情 pane：Enter 打开 nested transcript 或详情 pane，不把
-//! 完整嵌套消息铺入主时间轴。本面板从 VIEW_MODELS 扫描 `TuiSubAgentGroup`
-//! （按 `SELECTED_SUBAGENT_ID` 匹配，由消息区焦点分派在 Enter 时写入），
-//! 用 draw 期记录的面板内容区宽度构建 `GridSpec`，共享 EntryRenderCache 嵌套
-//! 渲染子消息。缓存保留完整内容高度，只为可见范围访问行，不渲染 md 复制按钮。
-//!
-//! canonical 内容只读；面板内可选择、展开和滚动（滚轮复用面板仲裁）；Esc 单层关闭
-//! （栈顶弹栈，不触及其他面板/焦点仲裁）。
+//! SubAgent detail panel host. Child history uses its bounded plain-text page reader.
 
-use super::{child_history, render_cache};
+use super::{child_history, navigation, render_cache, source::GroupSelection};
+use crate::kit::entry_render_cache::RenderEnv;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::app::panel_types::PanelKind;
 use crate::i18n;
@@ -21,11 +13,9 @@ use crate::kit::message_area::render::{
     status_symbol_and_color, subagent_error_reason, subagent_error_reason_lines,
 };
 use crate::kit::message_area::viewport_policy;
-use crate::kit::tui_render_unit::EntryStatus;
-use crate::kit::tui_render_unit::TuiRenderUnit;
 use crate::kit::tui_render_unit::TuiSubAgentGroup;
+use crate::kit::tui_render_unit::{EntryStatus, TuiRenderUnit};
 use peri_theme::atoms::THEME_ATOM;
-use peri_theme::theme::ThemeDefinition;
 use peri_tui_components::scrollbar::{VerticalBar, VerticalPress};
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyCode;
@@ -48,37 +38,50 @@ use unicode_width::UnicodeWidthStr;
 /// 状态符号复用主时间线组头映射 [`status_symbol_and_color`]，失败原因复用
 /// [`subagent_error_reason`] / [`subagent_error_reason_lines`]——面板不维护第二套
 /// 映射。`width` 是 Q9 记录的内容区让出滚动条列后的视口宽，`grid` 由同一份内容
-/// 区派生（`indent = 0`）；原因行沿用主区组头的缩进/换行预算。
+/// 区派生；原因行沿用主区组头的缩进/换行预算。
 #[must_use]
 pub(super) fn detail_header_lines(
     group: &TuiSubAgentGroup,
     grid: &GridSpec,
     width: usize,
-    theme: &ThemeDefinition,
+    env: &RenderEnv,
+    elapsed: Option<&str>,
 ) -> Vec<Line<'static>> {
-    let (symbol, color) =
-        status_symbol_and_color(group.is_running, group.is_error, &theme.semantic);
+    let (symbol, color) = status_symbol_and_color(env, group.is_running, group.is_error);
     let symbol_text = format!("{symbol} ");
+    // Drop optional metadata first on narrow terminals so the agent name remains readable.
+    let elapsed = elapsed.filter(|s| s.width() + symbol_text.width() + 8 <= width);
     let name = crate::truncate::truncate_to_width(
         &group.agent_name,
-        width.saturating_sub(symbol_text.width()).max(1),
+        width
+            .saturating_sub(symbol_text.width() + elapsed.map_or(0, |s| 2 + s.width()))
+            .max(1),
     );
     let mut lines = vec![
         Line::from(vec![
             Span::styled(symbol_text, Style::default().fg(color)),
-            Span::styled(name, Style::new().fg(theme.component.panel.title).bold()),
+            Span::styled(
+                name,
+                Style::new().fg(env.theme.component.panel.title).bold(),
+            ),
         ]),
         Line::from(vec![Span::styled(
             crate::truncate::truncate_to_width(&format!("  [{}]", group.agent_id), width),
-            Style::new().fg(theme.semantic.text.dim),
+            Style::new().fg(env.theme.semantic.text.dim),
         )]),
     ];
+    if let Some(elapsed) = elapsed {
+        lines[0].spans.push(Span::styled(
+            format!("  {elapsed}"),
+            Style::new().fg(env.theme.semantic.text.dim),
+        ));
+    }
     // 只有真实 failed 且有原因（canonical error_reason 或子工具错误兜底）才
     // 追加；completed/running 不把 result 文本当失败原因，也不留空行。
     if group.is_error
         && let Some(reason) = subagent_error_reason(group)
     {
-        lines.extend(subagent_error_reason_lines(grid, reason));
+        lines.extend(subagent_error_reason_lines(env, grid, reason));
     }
     lines
 }
@@ -91,9 +94,11 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let sv = hooks.use_state(|| 0usize);
     let scrollbar_grab = hooks.use_state(|| None::<u16>);
     let render_cache = hooks.use_state(render_cache::DetailRenderCache::default);
-    // 副产物命中（GenUI 按钮 / Mermaid 查看图）——draw 期按内容区几何重建，
-    // 事件处理器读取最近一帧（与消息区 hits 同模式）。
-    let artifacts = hooks.use_state(|| Arc::new(render_cache::DetailArtifacts::default()));
+    let rich = hooks.use_state(render_cache::DetailInteractions::default);
+    let selected_source = hooks.use_state(GroupSelection::default);
+    let indicator = hooks.use_state(|| None::<Rect>);
+    let reset_view = hooks.use_state(|| true);
+    let frame_owner = hooks.use_state(|| None::<String>);
     let history = hooks.use_state(child_history::ChildHistoryView::default);
     let _ = hooks.use_atom(&ACTIVE_SESSION_ID);
     let _ = hooks.use_atom(&BRIDGE_RESET_COUNTER);
@@ -111,7 +116,10 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         geometry: DetailGeometry::default(),
         last_height: 0,
         last_viewport_height: 0,
-        artifacts,
+        rich,
+        indicator,
+        reset_view,
+        owner: frame_owner,
     });
     let content = draw_hook.geometry.content();
     let prepare_layout = draw_hook.geometry.prepare_layout();
@@ -123,16 +131,22 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let vm_store = hooks.use_atom(&VIEW_MODELS);
     let display_store = hooks.use_atom(&BG_DISPLAY);
     let live_store = hooks.use_atom(&BG_LIVE_DETAIL);
-    let group = resolve_selected_subagent(
-        &vm_store.read(),
-        &live_store.read(),
-        &display_store.read(),
-        selected_id.as_deref(),
+    hooks.use_effect(
+        move || *selected_source.write_no_update() = GroupSelection::default(),
+        (
+            ACTIVE_SESSION_ID.state().read().clone(),
+            BRIDGE_RESET_COUNTER.get(),
+        ),
     );
-    let _ = vm_store;
-    let _ = display_store;
-    let _ = live_store;
-
+    let group = selected_source
+        .write_no_update()
+        .resolve(
+            &vm_store.read(),
+            &live_store.read(),
+            &display_store.read(),
+            selected_id.as_deref(),
+        )
+        .cloned();
     let history_scope = history.read().scope_for(
         selected_id.as_deref().unwrap_or_default(),
         group.as_ref().map(|group| group.agent_id.as_str()),
@@ -143,7 +157,9 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             move || {
                 history.write().reset(scope);
                 render_cache.write().clear(Vec::new());
-                *artifacts.write() = Arc::default();
+                rich.write_no_update().reset();
+                *indicator.write_no_update() = None;
+                *reset_view.write_no_update() = true;
                 *sv.write() = 0;
             }
         },
@@ -152,6 +168,18 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let event_scope = history_scope.clone();
 
     hooks.use_event_handler(EventScope::Current, EventPriority::Normal, move |event| {
+        if matches!(event, Event::FocusLost | Event::Resize(..)) {
+            rich.write_no_update().reset();
+            *scrollbar_grab.write_no_update() = None;
+            return EventResult::Ignored;
+        }
+        let body = viewport.map(|mut viewport| {
+            viewport.height = viewport
+                .height
+                .saturating_sub(u16::from(indicator.read().is_some()));
+            viewport
+        });
+        let viewport_height = body.map_or(0, |viewport| usize::from(viewport.height));
         let key = match event {
             Event::Mouse(mouse) => {
                 if crate::kit::atoms::POPUP_KIND.state().read().is_some() {
@@ -224,28 +252,37 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             return EventResult::Consumed;
                         }
                     }
-                    MouseEventKind::Down(MouseButton::Left)
-                        if in_rows
-                            && mouse.column >= viewport.x
-                            && mouse.column < scrollbar_col =>
-                    {
-                        // 缓存读锁内只做命中解析；动作（GenUI 分发 / 打开图面板）
-                        // 在锁外执行，避免动作触发重渲染时与缓存写入互相等待。
-                        let click = render_cache::resolve_artifact_click(
-                            &render_cache.read(),
-                            &artifacts.read(),
-                            mouse.row,
-                            mouse.column,
-                        );
-                        if render_cache::apply_artifact_click(click) {
+                    _ => {}
+                }
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && indicator
+                        .read()
+                        .is_some_and(|r| r.contains((mouse.column, mouse.row).into()))
+                {
+                    *sv.write() = usize::MAX;
+                    rich.write_no_update().reset();
+                    return EventResult::Consumed;
+                }
+                if !history.read().enabled
+                    && let Some(body) = body
+                {
+                    let top = *sv.read();
+                    match render_cache::handle_rich_event(rich, render_cache, &event, body, top) {
+                        render_cache::DetailEvent::Consumed => return EventResult::Consumed,
+                        render_cache::DetailEvent::Click(row) => {
+                            let child = render_cache
+                                .read()
+                                .subagent_at(row)
+                                .map(|g| g.instance_id.clone());
+                            if let Some(child) = child {
+                                navigation::enter(&child, top);
+                            } else {
+                                render_cache.write().click_fold_header(row);
+                            }
                             return EventResult::Consumed;
                         }
-                        let row = (*sv.read())
-                            .saturating_add(mouse.row.saturating_sub(viewport.y) as usize);
-                        render_cache.write().click_fold_header(row);
-                        return EventResult::Consumed;
+                        render_cache::DetailEvent::Ignored => {}
                     }
-                    _ => {}
                 }
                 return EventResult::Ignored;
             }
@@ -256,6 +293,8 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             return EventResult::Ignored;
         }
         if key.code == KeyCode::Char('h') {
+            rich.write_no_update().reset();
+            *reset_view.write_no_update() = true;
             let enabled = history.read().enabled;
             if enabled {
                 history.write().close();
@@ -286,6 +325,8 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             match key.code {
                 KeyCode::Esc => {
                     history.write().close();
+                    *reset_view.write_no_update() = true;
+                    rich.write_no_update().reset();
                     render_cache.write().clear(Vec::new());
                     *sv.write() = 0;
                     return EventResult::Consumed;
@@ -303,13 +344,22 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 _ => {}
             }
         }
-        // Esc 单层关闭（面板打开时 active_layer=Panel，消息区 Esc 分支放行，
-        // 这里栈顶弹栈收尾；嵌套消息不参与消息区焦点仲裁）。
+        if !history.read().enabled
+            && let Some(viewport) = body
+        {
+            let top = *sv.read();
+            if matches!(
+                render_cache::handle_rich_event(rich, render_cache, &event, viewport, top),
+                render_cache::DetailEvent::Consumed
+            ) {
+                return EventResult::Consumed;
+            }
+        }
         match key.code {
             KeyCode::Esc => {
-                history.write().close();
-                render_cache.write().clear(Vec::new());
-                close_panel();
+                if !navigation::back() {
+                    close_panel();
+                }
             }
             KeyCode::Tab => {
                 if let Some(row) = render_cache.write().focus_next(false) {
@@ -338,7 +388,15 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 {
                     focus_detail_row(sv, row, viewport_height);
                 }
-                cache.toggle_focused(key.code == KeyCode::Char(' '));
+                if key.code == KeyCode::Enter
+                    && let Some(child) = cache.focused_subagent()
+                {
+                    let child = child.instance_id.clone();
+                    drop(cache);
+                    navigation::enter(&child, *sv.read());
+                } else {
+                    cache.toggle_focused(key.code == KeyCode::Char(' '));
+                }
             }
             KeyCode::Up => {
                 let next = sv.read().saturating_sub(1);
@@ -363,8 +421,6 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         EventResult::Consumed
     });
 
-    // 嵌套渲染：组内 view_models → vm_to_lines_cached（复用统一水平网格与
-    // markdown 增量缓存；md 复制按钮关闭——嵌套内容不提供复制按钮）。
     // wrap 宽度、初始偏移与滚轮仲裁都取 draw 期记录的内容区；几何未知（首帧
     // update）时整段延后——不能用兜底宽度先准备一遍极窄的行。
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -372,6 +428,12 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let history = history.read();
         history.enabled && history.matches(&history_scope)
     };
+    let live_view = !reading_history && group.is_some();
+    VISIBLE_ANIMATION.store(
+        live_view && group.as_ref().is_some_and(|g| g.is_running),
+        Ordering::Relaxed,
+    );
+    // A covering panel can remount us before the first measured frame. Retain the previous offset until that frame.
     if let (Some(content), Some(layout)) = (content, prepare_layout) {
         if reading_history {
             let width = content.width.saturating_sub(1) as usize;
@@ -383,12 +445,19 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         } else {
             match &group {
                 Some(g) => {
-                    let theme = theme_def.read().clone();
+                    let mut env = RenderEnv::capture(theme_def.read().clone(), LANG_VERSION.get());
+                    env.running_tool_starts = selected_source.read().running_tool_starts.clone();
+                    let elapsed = display_store
+                        .read()
+                        .iter()
+                        .find(|entry| entry.id == g.instance_id)
+                        .map(|entry| crate::kit::bg_task_area::elapsed_str(entry, env.now));
                     lines.extend(detail_header_lines(
                         g,
                         &layout.grid,
                         content.width.saturating_sub(1) as usize,
-                        &theme,
+                        &env,
+                        elapsed.as_deref(),
                     ));
                     lines.push(Line::from(""));
                     if g.preview_omitted {
@@ -396,12 +465,19 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     }
                     lines.push(Line::from(i18n::tr("subagent-history-open-hint")));
                     let mut cache = render_cache.write_no_update();
-                    if cache.prepare(g, &layout.grid, theme, LANG_VERSION.get(), lines) {
-                        *sv.write_no_update() = initial_detail_offset(
-                            g.is_running,
-                            cache.height(),
-                            layout.viewport_height,
-                        );
+                    cache.set_viewport(*sv.read(), layout.viewport_height);
+                    if cache.prepare_with_env(g, &layout.grid, env, lines) {
+                        rich.write_no_update().reset();
+                        *indicator.write_no_update() = None;
+                        *reset_view.write_no_update() = true;
+                        *sv.write_no_update() = navigation::saved_top(&g.instance_id)
+                            .unwrap_or_else(|| {
+                                initial_detail_offset(
+                                    g.is_running,
+                                    cache.height(),
+                                    layout.viewport_height,
+                                )
+                            });
                     }
                 }
                 None => {
@@ -415,12 +491,36 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         }
     }
 
+    {
+        let cache = render_cache.read();
+        let frame = viewport
+            .filter(|_| live_view)
+            .and_then(|area| cache.body_frame(area, *sv.read()));
+        crate::kit::inline_image::register_visible_requests(
+            &mut hooks,
+            frame.as_ref().map(|frame| {
+                (
+                    frame.index,
+                    frame.snapshot.generation,
+                    frame.top,
+                    usize::from(frame.area.height),
+                )
+            }),
+        );
+    }
+
+    *frame_owner.write_no_update() = if live_view && prepare_layout.is_some() {
+        selected_id
+    } else {
+        None
+    };
     crate::kit::panel_scroll::register_virtual_panel_scroll(
         PanelKind::SubAgentDetail,
         content.unwrap_or_default(),
         sv,
         render_cache.read().height(),
         viewport_height,
+        rich,
     );
 
     panel_shell!(PanelKind::SubAgentDetail, {
@@ -437,7 +537,10 @@ pub(super) struct DetailViewportHook {
     pub(super) geometry: DetailGeometry,
     pub(super) last_height: usize,
     pub(super) last_viewport_height: usize,
-    pub(super) artifacts: State<Arc<render_cache::DetailArtifacts>>,
+    rich: State<render_cache::DetailInteractions>,
+    indicator: State<Option<Rect>>,
+    reset_view: State<bool>,
+    owner: State<Option<String>>,
 }
 
 impl Hook for DetailViewportHook {
@@ -464,22 +567,59 @@ impl Hook for DetailViewportHook {
         let mut cache = self.cache.write_no_update();
         let height = cache.height();
         let mut scroll = self.scroll.write_no_update();
-        let top = follow_detail_offset(
+        let full_height = viewport.height as usize;
+        let reset = std::mem::take(&mut *self.reset_view.write_no_update());
+        let relocated = cache.take_relocated_top();
+        let was_following = !reset
+            && self.last_height > 0
+            && *scroll >= viewport_policy::max_scroll(self.last_height, self.last_viewport_height);
+        let followed = viewport_policy::follow_top(
             *scroll,
-            self.last_height,
+            if reset { 0 } else { self.last_height },
             self.last_viewport_height,
             height,
-            viewport.height as usize,
-            cache.source_changed(),
+            full_height,
+            cache.source_changed() || self.last_height != height,
         );
+        let top = if reset || was_following {
+            followed
+        } else {
+            relocated.map_or(followed, |top| {
+                viewport_policy::clamp_top(top, height, full_height)
+            })
+        };
         *scroll = top;
+        drop(scroll);
         self.last_height = height;
-        self.last_viewport_height = viewport.height as usize;
-        cache.draw(drawer, viewport, top);
-        // 副产物命中与 draw 同源几何、同一次 ensure_visible 结果；滚动或内容
-        // 变化后热区随帧更新。
-        let hits = render_cache::collect_artifacts(&cache, viewport, top);
-        *self.artifacts.write_no_update() = Arc::new(hits);
+        self.last_viewport_height = full_height;
+        let owner = self.owner.read();
+        let current = SELECTED_SUBAGENT_ID.state();
+        let live = owner.is_some() && *owner == *current.read();
+        let show_more = live
+            && full_height > 1
+            && viewport_policy::new_output_indicator_active(false, top, full_height, height);
+        let mut body = viewport;
+        let rect = show_more.then(|| {
+            body.height -= 1;
+            Rect::new(body.x, body.bottom(), body.width, 1)
+        });
+        *self.indicator.write_no_update() = rect;
+        cache.draw(drawer, body, top, self.rich.read().selection());
+        if live {
+            self.rich
+                .write_no_update()
+                .draw(&cache, drawer.buffer_mut(), body, top);
+            navigation::remember(cache.instance_id(), top);
+        }
+        if let Some(rect) = rect {
+            let grid = GridSpec::grid_for(content.width.max(2));
+            let line = crate::kit::message_area::new_output_line(
+                grid,
+                crate::kit::atoms::TERMINAL_CAPS.get().unicode,
+                THEME_ATOM.state().read().semantic.status.running,
+            );
+            drawer.render_widget(ratatui_kit::ratatui::widgets::Paragraph::new(line), rect);
+        }
         crate::kit::scrollbar_chrome::draw_scrollbar(
             drawer,
             Rect {
@@ -490,6 +630,20 @@ impl Hook for DetailViewportHook {
             top,
             viewport.height as usize,
         );
+    }
+}
+
+// The timer checks this gate without resolving a group or looking through a background map.
+static VISIBLE_ANIMATION: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn animation_visible() -> bool {
+    VISIBLE_ANIMATION.load(Ordering::Relaxed)
+        && crate::kit::atoms::ACTIVE_PANEL.get() == Some(PanelKind::SubAgentDetail)
+}
+
+impl Drop for DetailViewportHook {
+    fn drop(&mut self) {
+        VISIBLE_ANIMATION.store(false, Ordering::Relaxed);
     }
 }
 
@@ -582,6 +736,7 @@ pub(super) fn initial_detail_offset(running: bool, height: usize, viewport: usiz
 }
 
 /// 视口上缘口径与主时间线共用一份实现（[`viewport_policy`]）：吸底跟随。
+#[cfg(test)]
 pub(super) fn follow_detail_offset(
     top: usize,
     previous_height: usize,
@@ -627,68 +782,30 @@ pub(super) fn scroll_content_height(line_count: usize) -> u16 {
     line_count.clamp(1, u16::MAX as usize) as u16
 }
 
-/// 解析选中 subagent 的渲染源。
-///
-/// 两个候选源：VIEW_MODELS 扫描（组的权威投影）与 `BG_LIVE_DETAIL`（某次 bg
-/// 运行的权威投影——bg 的工具事件只进这里，且组在 turn 边界被归档冻结）。选中项
-/// 能对上某次 bg 运行时以 live 为准，冻结的组只作回退。
-pub(super) fn resolve_selected_subagent(
-    vm_snapshot: &crate::kit::atoms::ViewModelsSnapshot,
-    live: &std::collections::HashMap<String, crate::kit::atoms::BgLiveDetail>,
-    display: &[BgDisplayEntry],
-    selected_id: Option<&str>,
-) -> Option<TuiSubAgentGroup> {
-    find_live_detail_subagent(live, display, selected_id)
-        .or_else(|| find_selected_subagent(vm_snapshot, selected_id))
-}
-
-/// 从 VIEW_MODELS 快照扫描 `TuiSubAgentGroup`，按 instance_id / agent_id 匹配选中项。
-/// 扫描口径与 agent.rs `collect_subagents` 一致（含嵌套 SubAgent 递归）。
-pub(super) fn find_selected_subagent(
-    snap: &crate::kit::atoms::ViewModelsSnapshot,
-    selected_id: Option<&str>,
-) -> Option<TuiSubAgentGroup> {
-    let selected_id = selected_id?;
-    for vm in snap.items.iter() {
-        if let Some(g) = scan_vm_for_subagent(vm, selected_id) {
-            return Some(g);
-        }
-    }
-    None
-}
-
-/// 递归扫描单个 VM（含嵌套 SubAgent 内层）。
-pub(super) fn scan_vm_for_subagent(
-    vm: &TuiRenderUnit,
-    selected_id: &str,
-) -> Option<TuiSubAgentGroup> {
-    match vm {
-        TuiRenderUnit::TuiSubAgentGroup(g) => {
-            if g.instance_id == selected_id || g.agent_id == selected_id {
-                Some(g.clone())
-            } else {
-                // 嵌套 SubAgent 内层也扫描（agent.rs 同口径）
-                g.view_models
-                    .iter()
-                    .find_map(|inner| scan_vm_for_subagent(inner, selected_id))
-            }
-        }
-        TuiRenderUnit::TuiCollapsedGroup(g) => g
-            .view_models
-            .iter()
-            .find_map(|inner| scan_vm_for_subagent(inner, selected_id)),
-        _ => None,
-    }
-}
-
+#[cfg(test)]
 pub(super) fn find_live_detail_subagent(
     live: &std::collections::HashMap<String, crate::kit::atoms::BgLiveDetail>,
     display: &[BgDisplayEntry],
     selected_id: Option<&str>,
 ) -> Option<TuiSubAgentGroup> {
-    let selected_id = selected_id?;
-    let task_id = live_task_id_for(live, display, selected_id)?;
-    let detail = live.get(&task_id)?;
+    let id = selected_id?;
+    let (owner, detail) = live_task_for(live, display, id, None)?;
+    Some(project_live_detail(
+        owner,
+        detail,
+        id,
+        &mut Default::default(),
+        None,
+    ))
+}
+
+pub(super) fn project_live_detail(
+    task_id: &str,
+    detail: &crate::kit::atoms::BgLiveDetail,
+    selected_id: &str,
+    projection: &mut crate::kit::tui_render_unit::SubAgentProjection,
+    previous: Option<&im::Vector<TuiRenderUnit>>,
+) -> TuiSubAgentGroup {
     let status = if detail.subagent_is_error {
         EntryStatus::Error
     } else if detail.status == crate::kit::atoms::BgLiveStatus::Running {
@@ -696,7 +813,8 @@ pub(super) fn find_live_detail_subagent(
     } else {
         EntryStatus::Completed
     };
-    let group = TuiSubAgentGroup::new(
+    let hash = projection.child_hash(previous, &detail.nested_units);
+    TuiSubAgentGroup::with_child_hash(
         task_id.to_string(),
         detail
             .agent_id
@@ -710,33 +828,39 @@ pub(super) fn find_live_detail_subagent(
         detail.preview_omitted,
         status,
         detail.subagent_result.clone(),
-    );
-    Some(group)
+        hash,
+    )
 }
 
-/// 解析选中 id 对应的 `BG_LIVE_DETAIL` task_id。
+/// 解析选中 id 对应的 `BG_LIVE_DETAIL` 记录，优先使用确切的 task/instance。
 ///
 /// 三种来源：底栏行点击的 task_id；旧入口传入的 bg agent_id；消息区 Enter
 /// 写入的组 instance_id。后者只认 live 明细记录的同一次运行：resume 复用
 /// child_thread_id，按 agent_id 回查会把旧的那次运行当成当前运行。
-pub(super) fn live_task_id_for(
-    live: &std::collections::HashMap<String, crate::kit::atoms::BgLiveDetail>,
+pub(super) fn live_task_for<'a>(
+    live: &'a std::collections::HashMap<String, crate::kit::atoms::BgLiveDetail>,
     display: &[BgDisplayEntry],
     selected_id: &str,
-) -> Option<String> {
-    if live.contains_key(selected_id) {
-        return Some(selected_id.to_string());
-    }
-    if let Some(entry) = display
-        .iter()
-        .rev()
-        .find(|entry| entry.linked_agent_id.as_deref() == Some(selected_id))
-    {
-        return Some(entry.id.clone());
-    }
-    live.iter()
-        .find(|(_, detail)| detail.subagent_instance_id.as_deref() == Some(selected_id))
-        .map(|(task_id, _)| task_id.clone())
+    prior_owner: Option<&str>,
+) -> Option<(&'a str, &'a crate::kit::atoms::BgLiveDetail)> {
+    let matches_instance = |detail: &crate::kit::atoms::BgLiveDetail| {
+        detail.subagent_instance_id.as_deref() == Some(selected_id)
+    };
+    live.get_key_value(selected_id)
+        .or_else(|| {
+            prior_owner
+                .and_then(|id| live.get_key_value(id))
+                .filter(|(_, detail)| matches_instance(detail))
+        })
+        .or_else(|| live.iter().find(|(_, detail)| matches_instance(detail)))
+        .or_else(|| {
+            display
+                .iter()
+                .rev()
+                .find(|entry| entry.linked_agent_id.as_deref() == Some(selected_id))
+                .and_then(|entry| live.get_key_value(&entry.id))
+        })
+        .map(|(id, detail)| (id.as_str(), detail))
 }
 
 pub(super) fn close_panel() {

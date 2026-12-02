@@ -1,18 +1,16 @@
 use crate::i18n;
+use crate::kit::entry_render_cache::{EntryRenderOptions, RenderEnv};
 use crate::kit::message_area::grid::{Breakpoint, GridSpec};
 use crate::kit::tui_render_unit::{
     FoldState, TuiDiffBlock, TuiHunkLineKind, TuiShellPresentation, TuiTodoChangeKind,
     TuiTodoPresentation, TuiToolCard, TuiToolPresentation,
 };
 
-use peri_theme::atoms::THEME_ATOM;
 use ratatui_kit::ratatui::style::{Modifier, Style};
 use ratatui_kit::ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::helpers::diff_change_summary;
-use super::helpers::format_completed_duration;
-use super::helpers::format_running_duration;
 use super::{ImageLineInfo, InlineImagePlacement};
 
 /// 工具输出展开的最大行数（与历史 expanded 行为一致）。
@@ -31,25 +29,25 @@ const TOOL_OUTPUT_MAX_LINES: usize = 4;
 /// - Shell presentation 例外：header 只放工具链，完整命令作为常驻第二行，
 ///   展开后直接接输出，不再重复命令。
 pub(super) fn render_tool_card_lines(
+    env: &RenderEnv,
     data: &TuiToolCard,
     grid: &GridSpec,
-    inline_pixels: bool,
-    image_area_height: u16,
+    options: EntryRenderOptions,
 ) -> (
     Vec<Line<'static>>,
     Vec<ImageLineInfo>,
     Vec<super::ImageAnchor>,
 ) {
-    let plan = project_tool_render_plan(data, grid);
+    let plan = project_tool_render_plan(env, data, grid);
     let resolved = resolve_tool_render_plan(data, plan);
     let mut image_lines = Vec::new();
     let mut image_anchors = Vec::new();
     let lines = render_tool_plan(
+        env,
         data,
         resolved,
         grid,
-        inline_pixels,
-        image_area_height,
+        options,
         &mut image_lines,
         &mut image_anchors,
     );
@@ -78,18 +76,26 @@ struct ResolvedToolRenderPlan {
     details: Vec<Line<'static>>,
 }
 
-fn project_tool_render_plan(data: &TuiToolCard, grid: &GridSpec) -> ToolRenderPlan {
+fn project_tool_render_plan(
+    env: &RenderEnv,
+    data: &TuiToolCard,
+    grid: &GridSpec,
+) -> ToolRenderPlan {
     match &data.presentation {
-        TuiToolPresentation::Generic => project_generic_tool(data, grid),
-        TuiToolPresentation::Skill(skill) => project_skill_tool(&skill.name),
-        TuiToolPresentation::Todo(todo) => project_todo_tool(data, todo, grid),
-        TuiToolPresentation::Shell(shell) => project_shell_tool(data, shell, grid),
+        TuiToolPresentation::Generic => project_generic_tool(env, data, grid),
+        TuiToolPresentation::Skill(skill) => project_skill_tool(env, &skill.name),
+        TuiToolPresentation::Todo(todo) => project_todo_tool(env, data, todo, grid),
+        TuiToolPresentation::Shell(shell) => project_shell_tool(env, data, shell, grid),
     }
 }
 
 /// 语义复制与视觉 header 共用同一投影，避免 presentation 文案双重实现。
-pub(super) fn projected_tool_header_text(data: &TuiToolCard, grid: &GridSpec) -> String {
-    let plan = resolve_tool_render_plan(data, project_tool_render_plan(data, grid));
+pub(super) fn projected_tool_header_text(
+    env: &RenderEnv,
+    data: &TuiToolCard,
+    grid: &GridSpec,
+) -> String {
+    let plan = resolve_tool_render_plan(data, project_tool_render_plan(env, data, grid));
     let mut text = plan.label;
     if !plan.summary.is_empty() {
         text.push(' ');
@@ -149,30 +155,30 @@ fn resolve_tool_render_plan(data: &TuiToolCard, plan: ToolRenderPlan) -> Resolve
 /// header 恒可见；Shell 的完整命令是 always-visible 续行；Collapsed 不消费折叠
 /// detail；Preview/Expanded 消费解析后的 detail。
 fn render_tool_plan(
+    env: &RenderEnv,
     data: &TuiToolCard,
     plan: ResolvedToolRenderPlan,
     grid: &GridSpec,
-    inline_pixels: bool,
-    image_area_height: u16,
+    options: EntryRenderOptions,
     image_lines: &mut Vec<ImageLineInfo>,
     image_anchors: &mut Vec<super::ImageAnchor>,
 ) -> Vec<Line<'static>> {
-    let sem = THEME_ATOM.state().read().semantic;
+    let sem = env.theme.semantic;
     let (status_symbol, symbol_color) =
-        super::helpers::status_symbol_and_color(data.is_running, data.is_error, &sem);
+        super::helpers::status_symbol_and_color(env, data.is_running, data.is_error);
     let symbol = if !data.is_running && !data.is_error && data.fold == FoldState::Expanded {
-        super::helpers::sym().expanded.to_string()
+        super::helpers::sym(env).expanded.to_string()
     } else {
         status_symbol
     };
     let mut spans =
-        super::helpers::process_first_prefix(grid, &symbol, Style::default().fg(symbol_color));
+        super::helpers::process_first_prefix(env, grid, &symbol, Style::default().fg(symbol_color));
     if data.is_error {
         // 错误符号恒在前缀的倒数第二位（末位是 gap）——窄屏首行前缀把符号位
         // 退化为 bullet，错误态换回显式错误符号（§15 error 永不隐藏）。
         let symbol_span = spans.len().saturating_sub(2);
         spans[symbol_span] = Span::styled(
-            super::helpers::sym().error,
+            super::helpers::sym(env).error,
             Style::default().fg(symbol_color),
         );
     }
@@ -217,13 +223,7 @@ fn render_tool_plan(
         ));
     }
 
-    let duration_text = if data.is_running {
-        data.running_duration_ms.map(format_running_duration)
-    } else {
-        // 亚秒极快（< 50ms）无值可显示 → None，行在 summary 处结束。
-        data.completed_duration_ms
-            .and_then(format_completed_duration)
-    };
+    let duration_text = super::helpers::tool_duration(data, env);
     // 正文裁剪先于 gutter 放置（helpers `fit_summary_to_content` 的调用约定）：
     // 裁剪会改变行宽，`used` 必须在裁剪后重算，duration 才落在带右缘。
     super::helpers::fit_summary_to_content(&mut spans, grid);
@@ -242,10 +242,10 @@ fn render_tool_plan(
     }
     // 工具返回的图片属于结果本身：错误卡片同样展示（错误文本只占错误 preview 行）。
     push_tool_image_lines(
+        env,
         data,
         grid,
-        inline_pixels,
-        image_area_height,
+        options,
         &mut lines,
         image_lines,
         image_anchors,
@@ -278,10 +278,10 @@ fn render_tool_plan(
 /// [`TOOL_IMAGE_MAX`] 张。编码中不占行（展开输出里已有 `[image: mime]` 文本）；
 /// 编码失败、超出数量/行预算、以及服务端展示预算省略的图片降级为 meta 行。
 fn push_tool_image_lines(
+    env: &RenderEnv,
     data: &TuiToolCard,
     grid: &GridSpec,
-    inline_pixels: bool,
-    image_area_height: u16,
+    options: EntryRenderOptions,
     lines: &mut Vec<Line<'static>>,
     image_lines: &mut Vec<ImageLineInfo>,
     image_anchors: &mut Vec<super::ImageAnchor>,
@@ -289,21 +289,21 @@ fn push_tool_image_lines(
     use crate::kit::image_view::{Budget, ImageSource};
     use crate::kit::inline_image::TOOL_IMAGE_MAX;
 
-    if !inline_pixels || (data.images.is_empty() && data.images_omitted == 0) {
+    if !options.inline_images || (data.images.is_empty() && data.images_omitted == 0) {
         return;
     }
-    let sem = THEME_ATOM.state().read().semantic;
+    let sem = env.theme.semantic;
     let cols = u16::try_from(grid.process_content_width()).unwrap_or(u16::MAX);
     let prefix = u16::try_from(grid.process_prefix_width()).unwrap_or(u16::MAX);
     let budget = Budget::new(
         cols,
-        crate::kit::inline_image::single_image_rows(image_area_height),
+        crate::kit::inline_image::single_image_rows(options.image_area_height),
     );
-    let mut rows_left = crate::kit::inline_image::group_image_rows(image_area_height);
+    let mut rows_left = crate::kit::inline_image::group_image_rows(options.image_area_height);
     // 无图形协议 / 缺单元格尺寸：`request` 不会登记编码，`lookup` 永远查不到
     // Ready——编码标签会永久停留。这里给终态（不可点的 meta 行），不假装编码中。
     let graphics_available = {
-        let caps = *crate::kit::atoms::TERMINAL_CAPS.state().read();
+        let caps = env.caps;
         crate::kit::image_preview::protocol_available(
             &caps,
             crate::kit::image_preview::cell_pixel_size(),
@@ -473,10 +473,10 @@ fn push_tool_image_lines(
     }
 }
 
-fn project_skill_tool(name: &str) -> ToolRenderPlan {
+fn project_skill_tool(env: &RenderEnv, name: &str) -> ToolRenderPlan {
     let running_details = vec![Line::from(Span::styled(
         i18n::tr("msg-status-loading"),
-        Style::default().fg(THEME_ATOM.state().read().semantic.text.muted),
+        Style::default().fg(env.theme.semantic.text.muted),
     ))];
     ToolRenderPlan {
         label: format!("Skill ({name})"),
@@ -491,11 +491,12 @@ fn project_skill_tool(name: &str) -> ToolRenderPlan {
 }
 
 fn project_todo_tool(
+    env: &RenderEnv,
     data: &TuiToolCard,
     todo: &TuiTodoPresentation,
     grid: &GridSpec,
 ) -> ToolRenderPlan {
-    let sem = THEME_ATOM.state().read().semantic;
+    let sem = env.theme.semantic;
     const TODO_DETAIL_PREFIX_WIDTH: usize = 2;
     let detail_width = grid.process_content_width().max(1);
     let label = format!("TodoUpdate ({}/{})", todo.completed_count, todo.total_count);
@@ -503,7 +504,7 @@ fn project_todo_tool(
         .changes
         .iter()
         .map(|change| {
-            let symbols = super::helpers::sym();
+            let symbols = super::helpers::sym(env);
             let (icon, color) = match change.kind {
                 TuiTodoChangeKind::Completed => (symbols.success, sem.status.success),
                 TuiTodoChangeKind::Added => ("+", sem.status.success),
@@ -545,11 +546,12 @@ fn project_todo_tool(
 }
 
 fn project_shell_tool(
+    env: &RenderEnv,
     data: &TuiToolCard,
     shell: &TuiShellPresentation,
     grid: &GridSpec,
 ) -> ToolRenderPlan {
-    let sem = THEME_ATOM.state().read().semantic;
+    let sem = env.theme.semantic;
     let content = grid.process_content_width();
     // 空行（如 heredoc 正文）也是命令内容：保留并计入行数上限。
     let command_lines: Vec<&str> = shell.command.lines().collect();
@@ -591,9 +593,9 @@ fn project_shell_tool(
     };
     let mut completed_details = Vec::new();
     if let Some(diff) = &data.diff {
-        completed_details.extend(render_diff_lines(diff, grid));
+        completed_details.extend(render_diff_lines(env, diff, grid));
     } else if !data.output_summary.is_empty() {
-        completed_details.push(divider_fill_line(grid));
+        completed_details.push(divider_fill_line(env, grid));
         completed_details.extend(output_details(&data.output_summary, sem.text.muted));
     }
 
@@ -609,8 +611,8 @@ fn project_shell_tool(
     }
 }
 
-fn project_generic_tool(data: &TuiToolCard, grid: &GridSpec) -> ToolRenderPlan {
-    let sem = THEME_ATOM.state().read().semantic;
+fn project_generic_tool(env: &RenderEnv, data: &TuiToolCard, grid: &GridSpec) -> ToolRenderPlan {
+    let sem = env.theme.semantic;
     // 展开体都是过程区续行——正文可用宽度 = 过程区预算（§8，右缘不动）。
     let content = grid.process_content_width();
     // builtin 一等工具的模型面名字是 effective name（`mcp__workspace__Bash`）：
@@ -627,7 +629,7 @@ fn project_generic_tool(data: &TuiToolCard, grid: &GridSpec) -> ToolRenderPlan {
             ),
             Style::default().fg(sem.syntax.command),
         )));
-        completed_details.push(divider_fill_line(grid));
+        completed_details.push(divider_fill_line(env, grid));
     }
 
     let max_lines = if matches!(grid.bp, Breakpoint::Compact | Breakpoint::Narrow) {
@@ -642,7 +644,7 @@ fn project_generic_tool(data: &TuiToolCard, grid: &GridSpec) -> ToolRenderPlan {
             .collect::<Vec<_>>()
     };
     if let Some(diff) = &data.diff {
-        completed_details.extend(render_diff_lines(diff, grid));
+        completed_details.extend(render_diff_lines(env, diff, grid));
     } else if !data.output_summary.is_empty() {
         completed_details.extend(output_details(&data.output_summary, sem.text.muted));
     }
@@ -656,10 +658,10 @@ fn project_generic_tool(data: &TuiToolCard, grid: &GridSpec) -> ToolRenderPlan {
             ),
             Style::default().fg(sem.syntax.command),
         )));
-        error_details.push(divider_fill_line(grid));
+        error_details.push(divider_fill_line(env, grid));
     }
     if let Some(diff) = &data.diff {
-        error_details.extend(render_diff_lines(diff, grid));
+        error_details.extend(render_diff_lines(env, diff, grid));
     } else {
         let output = data.output_summary.replacen(" - Error: ", "\n- Error: ", 1);
         error_details.extend(output_details(&output, sem.status.error));
@@ -694,8 +696,8 @@ fn project_generic_tool(data: &TuiToolCard, grid: &GridSpec) -> ToolRenderPlan {
 /// - 窄屏（Compact/Narrow）先隐藏行号列，再硬截断代码（不软换行，§6.5）；
 /// - 只展示首个 hunk（§6.5「默认展示首个 hunk」）；剩余 change 行计数进
 ///   `… +N more lines`。
-fn render_diff_lines(diff: &TuiDiffBlock, grid: &GridSpec) -> Vec<Line<'static>> {
-    let sem = THEME_ATOM.state().read().semantic;
+fn render_diff_lines(env: &RenderEnv, diff: &TuiDiffBlock, grid: &GridSpec) -> Vec<Line<'static>> {
+    let sem = env.theme.semantic;
     // diff 行是过程区续行：正文预算用过程区宽度（§8）。
     let content = grid.process_content_width();
     // 行号列宽度（4 位右对齐 + 1 空格）——窄屏先隐藏（§6.5）。
@@ -840,10 +842,10 @@ pub(super) fn completed_header_suffix(data: &TuiToolCard) -> String {
 }
 
 /// 过程区续行内铺满的 dim 分隔线；统一 renderer 负责添加续行前缀。
-fn divider_fill_line(grid: &GridSpec) -> Line<'static> {
+fn divider_fill_line(env: &RenderEnv, grid: &GridSpec) -> Line<'static> {
     Line::from(Span::styled(
         "\u{2500}".repeat(grid.process_content_width()),
-        Style::default().fg(THEME_ATOM.state().read().semantic.text.dim),
+        Style::default().fg(env.theme.semantic.text.dim),
     ))
 }
 
@@ -882,7 +884,12 @@ mod tests {
             tool_calls_count: 0,
         };
         for width in [1, 2] {
-            let plan = project_todo_tool(&card, &todo, &GridSpec::with_content(width));
+            let plan = project_todo_tool(
+                &RenderEnv::current(),
+                &card,
+                &todo,
+                &GridSpec::with_content(width),
+            );
             assert!(plan.completed_details[0].width() <= usize::from(width));
         }
     }

@@ -346,72 +346,109 @@ fn test_dispatch_sync_subagent_tool_routed_to_group() {
     }
 }
 
-/// M4：子 Agent 工具结果不接收图片载荷——只有顶层工具卡 retain/渲染工具图片，
-/// 子 Agent 预览没有图片绘制路径。事件里的 image 块到这里必须被丢弃。
+/// Payloads stay in the session upload cache. Only the addressed, running child tool
+/// receives bounded identities, even when a sibling uses the same tool ID.
 #[test]
 #[serial]
-fn test_subagent_tool_end_drops_image_payloads() {
+fn child_tool_images_are_bounded_scoped_and_clear_with_the_session() {
+    use crate::kit::image_view::{self, Budget, ImageSource, UploadId};
+    use crate::kit::stream_data::{TuiToolEnded, TuiToolImage, TuiToolStarted};
+    use base64::Engine as _;
+    use std::{io::Cursor, time::Duration};
+
     crate::kit::atoms::init_atoms();
     *VIEW_MODELS.state().write() = ViewModelsSnapshot::default();
+    image_view::release_all_uploads();
     let mut state = make_state(SessionPhase::Idle, 0);
-
-    super::dispatch_and_notify(
-        &mut state,
-        &AcpEventData::SubagentStarted {
-            agent_id: "sync-img".into(),
-            agent_name: "coder".into(),
-            is_background: false,
-            parent_tool_call_id: None,
-        },
-    );
-    super::dispatch_and_notify(
-        &mut state,
-        &AcpEventData::ToolStarted(crate::kit::stream_data::TuiToolStarted {
-            agent_id: Some("sync-img".into()),
-            tool_name: "Read".into(),
-            tool_id: "tc-img".into(),
-            input_summary: "shot.png".into(),
-            raw_input: serde_json::Value::Null,
-            origin_message_id: None,
-            origin_readable: None,
-        }),
-    );
-    super::dispatch_and_notify(
-        &mut state,
-        &AcpEventData::ToolEnded(crate::kit::stream_data::TuiToolEnded {
-            images: vec![crate::kit::stream_data::TuiToolImage {
+    for id in ["sync-img", "sibling"] {
+        super::dispatch_and_notify(
+            &mut state,
+            &AcpEventData::SubagentStarted {
+                agent_id: id.into(),
+                agent_name: "coder".into(),
+                is_background: false,
+                parent_tool_call_id: None,
+            },
+        );
+        super::dispatch_and_notify(
+            &mut state,
+            &AcpEventData::ToolStarted(TuiToolStarted {
+                agent_id: Some(id.into()),
+                tool_name: "Read".into(),
+                tool_id: "same-tool-id".into(),
+                input_summary: "screenshot".into(),
+                raw_input: serde_json::Value::Null,
+                origin_message_id: None,
+                origin_readable: None,
+            }),
+        );
+    }
+    let images: Vec<_> = (0..crate::kit::inline_image::TOOL_IMAGE_MAX + 2)
+        .map(|i| {
+            let pixels =
+                image::RgbaImage::from_pixel(16, 16, image::Rgba([i as u8, 120, 220, 255]));
+            let mut bytes = Cursor::new(Vec::new());
+            pixels
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            TuiToolImage {
                 mime_type: "image/png".into(),
-                base64: "AQID".into(),
-            }],
-            images_omitted: 1,
-            agent_id: Some("sync-img".into()),
-            tool_id: "tc-img".into(),
-            output_summary: "Image read\n[image: image/png]".into(),
-            is_error: false,
-        }),
-    );
-
-    let current_turn = state.current_turn.view_models().clone();
-    let TuiRenderUnit::TuiSubAgentGroup(group) = &current_turn[0] else {
-        panic!("expected TuiSubAgentGroup");
-    };
-    let cards: Vec<_> = group
-        .view_models
-        .iter()
-        .filter_map(|vm| match vm {
-            TuiRenderUnit::TuiToolCard(card) => Some(card),
-            _ => None,
+                base64: base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()),
+            }
         })
         .collect();
-    assert_eq!(cards.len(), 1, "子 Agent 分组应有一个工具卡");
-    assert!(
-        cards[0].images.is_empty(),
-        "子 Agent 工具结果不得保留图片身份"
-    );
-    assert_eq!(
-        cards[0].images_omitted, 0,
-        "子 Agent 预览不渲染图片 meta 行"
-    );
+    let ids: Vec<_> = images
+        .iter()
+        .map(|i| UploadId::from_payload(&i.base64, &i.mime_type))
+        .collect();
+    let event = TuiToolEnded {
+        agent_id: Some("sync-img".into()),
+        tool_id: "same-tool-id".into(),
+        output_summary: "Child screenshot".into(),
+        images,
+        images_omitted: 1,
+        is_error: false,
+    };
+    super::dispatch_and_notify(&mut state, &AcpEventData::ToolEnded(event.clone()));
+    let unclaimed = event.images.last().unwrap().clone();
+    let duplicate = TuiToolEnded {
+        images: vec![unclaimed],
+        ..event
+    };
+    super::dispatch_and_notify(&mut state, &AcpEventData::ToolEnded(duplicate));
+
+    for vm in state.current_turn.view_models().iter() {
+        let TuiRenderUnit::TuiSubAgentGroup(group) = vm else {
+            panic!("expected a child");
+        };
+        let card = group
+            .view_models
+            .iter()
+            .find_map(|vm| match vm {
+                TuiRenderUnit::TuiToolCard(card) => Some(card),
+                _ => None,
+            })
+            .unwrap();
+        if group.agent_id == "sync-img" {
+            assert_eq!(card.images, ids[..crate::kit::inline_image::TOOL_IMAGE_MAX]);
+            assert_eq!(card.images_omitted, 3);
+        } else {
+            assert!(card.is_running && card.images.is_empty());
+        }
+    }
+    assert!(image_view::request_until_ready(
+        ImageSource::Uploaded(ids[0]),
+        Budget::new(40, 12),
+        Duration::from_secs(5)
+    ));
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(
+            image_view::upload_available(*id),
+            i < crate::kit::inline_image::TOOL_IMAGE_MAX
+        );
+    }
+    image_view::release_all_uploads();
+    assert!(ids.iter().all(|id| !image_view::upload_available(*id)));
 }
 
 /// M4 对照：顶层工具结束仍登记图片载荷，且只保留渲染上限

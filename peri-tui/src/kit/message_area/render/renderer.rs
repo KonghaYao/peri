@@ -5,16 +5,17 @@
 //! Narrow 断点 accent 符号退化为 bullet（§11）。正文全部从 content 列起点对齐。
 
 use super::{error, group, helpers, interaction, reasoning, system, tool_card, user};
+use crate::kit::entry_render_cache::RenderEnv;
 
 use std::sync::Arc;
 
 use crate::i18n;
 use peri_tui_components::genui::GenUiButtonInfo;
 
-use crate::kit::entry_render_cache::{EntryRenderOptions, ImageMode, MermaidMode};
+use crate::kit::entry_render_cache::{EntryRenderOptions, MermaidMode};
 use crate::kit::message_area::grid::{GridSpec, ZoneTransition};
 use crate::kit::tui_render_unit::TuiRenderUnit;
-use peri_theme::atoms::THEME_ATOM;
+use peri_theme::bridge::ThemeDefinitionExt;
 use peri_tui_components::button::{
     ButtonChrome, ButtonSpec, ButtonState, ButtonTone, button_visual,
 };
@@ -31,15 +32,15 @@ use self::interaction::InteractionLayout;
 // ── vm_to_lines：TuiRenderUnit → Vec<Line<'static>> ───────────────────────
 
 /// md 复制按钮信息：按钮行在 VM lines 内的逻辑索引 + 行内列范围（相对消息区）。
-/// 由 [`vm_to_lines_cached`] 在渲染按钮行时返回，供 MessageArea 构建屏幕点击区域。
+/// 由 [`render_entry`] 在渲染按钮行时返回，供 MessageArea 构建屏幕点击区域。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CopyButtonInfo {
     /// 按钮行在 VM lines 中的逻辑索引。
-    pub(in super::super) logical_idx: usize,
+    pub(crate) logical_idx: usize,
     /// 按钮文本起始列（行内，相对消息区 x=0）。
-    pub(in super::super) x_start: u16,
+    pub(crate) x_start: u16,
     /// 按钮文本结束列（不含）。
-    pub(in super::super) x_end: u16,
+    pub(crate) x_end: u16,
 }
 
 /// @image 行的渲染期信息（image-p0-p1-spec §4 T4；VmCacheSlot 内持有，
@@ -112,6 +113,20 @@ impl InlineImagePlacement {
     }
 }
 
+impl ImageLineInfo {
+    pub(crate) fn retained_metadata_bytes(&self) -> usize {
+        self.path.capacity()
+            + self.size_text.capacity()
+            + self.inline.as_ref().map_or(0, |placement| {
+                let path = match &placement.source {
+                    crate::kit::image_viewer::ViewerSourceId::File(path) => path.capacity(),
+                    crate::kit::image_viewer::ViewerSourceId::Uploaded(_) => 0,
+                };
+                path + placement.label.as_ref().map_or(0, String::capacity)
+            })
+    }
+}
+
 impl PartialEq for ImageLineInfo {
     fn eq(&self, other: &Self) -> bool {
         self.logical_idx == other.logical_idx
@@ -149,10 +164,26 @@ pub(crate) struct ImageAnchor {
     pub(crate) logical_rows: usize,
 }
 
-/// `vm_to_lines_with_options` 的渲染产物：行、复制按钮、交互布局、
-/// 图片行、GenUI 按钮、Mermaid 围栏范围、展开组成员标题命中表、图片位置。
-/// 元组过长，用别名避免调用方被类型签名淹没。
-type RenderOutput = (
+/// Non-text output collected by both timeline hosts for hit testing, drawing and anchors.
+#[derive(Default)]
+pub(crate) struct EntryArtifacts {
+    pub(crate) copy_button: Option<CopyButtonInfo>,
+    pub(crate) interaction: Option<InteractionLayout>,
+    pub(crate) image_lines: Vec<ImageLineInfo>,
+    pub(crate) genui_buttons: Vec<GenUiButtonInfo>,
+    pub(crate) mermaid_fences: Vec<crate::kit::mermaid::FenceSpan>,
+    pub(crate) fold_hits: Arc<Vec<(usize, crate::kit::tui_render_unit::FoldKey)>>,
+    pub(crate) image_anchors: Vec<ImageAnchor>,
+}
+
+#[derive(Default)]
+pub(crate) struct RenderedEntry {
+    pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) artifacts: EntryArtifacts,
+}
+
+#[cfg(test)]
+type FixtureOutput = (
     Vec<Line<'static>>,
     Option<CopyButtonInfo>,
     Option<InteractionLayout>,
@@ -177,10 +208,10 @@ pub(super) const MD_COPY_MIN_CHARS: usize = 400;
 /// 宽度不足（按钮块与竖线前缀重叠，或按钮行会被折行）时返回 None——调用方
 /// 不渲染按钮行，避免点击区域与实际渲染位置错位（同 footer keepgoing 的 m4 fix）。
 pub(super) fn copy_button_line(
+    env: &RenderEnv,
     grid: &GridSpec,
     line_color: Color,
 ) -> Option<(Line<'static>, u16, u16)> {
-    let theme = THEME_ATOM.state();
     let button = button_visual(
         ButtonSpec {
             label: &i18n::tr("msg-copy-md"),
@@ -188,7 +219,7 @@ pub(super) fn copy_button_line(
             tone: ButtonTone::Primary,
             state: ButtonState::Normal,
         },
-        &theme.read(),
+        &env.theme,
     );
     let btn_span = Span::styled(button.text, button.style);
     let btn_width = btn_span.width();
@@ -227,14 +258,14 @@ fn mermaid_block(
     foreground: ratatui_kit::ratatui::style::Color,
     start: usize,
     schedule: bool,
-    surface: crate::kit::mermaid::MermaidSurface,
+    env: &RenderEnv,
 ) -> (Vec<Line<'static>>, crate::kit::mermaid::FenceSpan) {
     let (rendered, layout_bytes) = if schedule {
         let rendered =
-            crate::kit::mermaid::display_lines(segment, scope, width, frozen, foreground, surface);
+            crate::kit::mermaid::display_lines(segment, scope, width, frozen, foreground, env);
         (rendered, 0)
     } else {
-        crate::kit::mermaid::display_lines_peek(segment, scope, width, frozen, foreground)
+        crate::kit::mermaid::display_lines_peek(segment, scope, width, foreground, env)
     };
     let span = crate::kit::mermaid::FenceSpan {
         key: scope.key(segment.fence.open_start),
@@ -252,7 +283,7 @@ fn mermaid_block(
 /// 将单个 TuiRenderUnit 变体转换为渲染行。
 /// 使用 kit::markdown 进行 markdown 解析（无缓存，每次全量）。
 ///
-/// 仅测试断言使用（[`render_test`]）——生产路径统一走 [`vm_to_lines_cached`]。
+/// Standalone text fixture; both production timelines call [`render_entry`].
 #[cfg(test)]
 pub(crate) fn vm_to_lines(vm: &TuiRenderUnit, grid: &GridSpec) -> Vec<Line<'static>> {
     vm_to_lines_cached(
@@ -264,25 +295,8 @@ pub(crate) fn vm_to_lines(vm: &TuiRenderUnit, grid: &GridSpec) -> Vec<Line<'stat
     .0
 }
 
-/// 与 [`vm_to_lines`] 同逻辑，但接受 markdown 渲染缓存以支持增量续跑。
-///
-/// [Phase 2] 流式期间 text 末尾追加 token 时，前缀 blocks（已闭合的 paragraph /
-/// list item / code block）完全不变——cache 通过文本前缀比较复用上次处理到
-/// stable_state 的累积状态，仅处理新增 block。
-///
-/// `md_copy` 为 true 时（顶层 MessageArea），在 AssistantBubble 的
-/// markdown 内容末尾追加一行 md 复制按钮，并返回按钮的布局信息（供点击检测）。
-/// 嵌套渲染（历史 SubAgentGroup 递归 / subagent 详情面板）传 false。
-///
-/// 返回四元组 `(lines, copy_button, interaction_layout, image_lines)`——第三项仅 pending
-/// 的 interaction block（§6.8）有值（选项行布局，供视口 post-pass 高亮与
-/// 点击热区）；第四项含 UserBubble 的 @image meta 行（§4 T4，点击/hover 映射）
-/// 与消息区内联图片占位（`ImageLineInfo::inline`，绘制由 MessageArea hook 承接）；
-/// 其余变体恒 None / 空 Vec。
-///
-/// 与 [`vm_to_lines_with_options`] 同逻辑，不带 markdown stable overlay；
-/// 转场形态固定 [`ZoneTransition::None`]：本入口服务嵌套渲染（折叠组内成员 /
-/// 子 Agent 组内成员）与测试，孤立渲染的 entry 没有相邻 entry 可判定转场（§6）。
+/// Standalone renderer fixtures can inspect action rows without mounting a timeline.
+#[cfg(test)]
 pub(crate) fn vm_to_lines_cached(
     vm: &TuiRenderUnit,
     grid: &GridSpec,
@@ -304,32 +318,52 @@ pub(crate) fn vm_to_lines_cached(
     (lines, copy_button, interaction, image_lines)
 }
 
-/// 渲染单个 entry 的唯一入口——主时间线 / 详情面板 / 嵌套成员只差
-/// [`EntryRenderOptions`]，不再按 surface 分叉入口壳。
-///
-/// `md_lines` 为 markdown 稳定块缓存（仅消息区增量路径传入；嵌套/面板传
-/// `None`）。转场台阶（§6）由 `options.transition` 决定并统一在末尾插入。
+/// Render standalone fixtures with the currently selected UI environment.
+#[cfg(test)]
 pub(crate) fn vm_to_lines_with_options(
     vm: &TuiRenderUnit,
     grid: &GridSpec,
     md_cache: &mut crate::kit::markdown::MarkdownRenderCache,
     md_lines: Option<&mut crate::kit::message_area::vm_cache::MarkdownLineCache>,
     options: EntryRenderOptions,
-) -> RenderOutput {
-    vm_to_lines_impl(vm, grid, md_cache, md_lines, options)
+) -> FixtureOutput {
+    let result = render_entry(&RenderEnv::current(), vm, grid, md_cache, md_lines, options);
+    let artifacts = result.artifacts;
+    (
+        result.lines,
+        artifacts.copy_button,
+        artifacts.interaction,
+        artifacts.image_lines,
+        artifacts.genui_buttons,
+        artifacts.mermaid_fences,
+        Arc::unwrap_or_clone(artifacts.fold_hits),
+        artifacts.image_anchors,
+    )
 }
 
-fn vm_to_lines_impl(
+pub(crate) fn render_entry(
+    env: &RenderEnv,
     vm: &TuiRenderUnit,
     grid: &GridSpec,
     md_cache: &mut crate::kit::markdown::MarkdownRenderCache,
     md_lines: Option<&mut crate::kit::message_area::vm_cache::MarkdownLineCache>,
     options: EntryRenderOptions,
-) -> RenderOutput {
+) -> RenderedEntry {
+    // Bridge page measurements can run on a worker whose default UI locale differs.
+    env.with_locale(|| render_localized_entry(env, vm, grid, md_cache, md_lines, options))
+}
+
+fn render_localized_entry(
+    env: &RenderEnv,
+    vm: &TuiRenderUnit,
+    grid: &GridSpec,
+    md_cache: &mut crate::kit::markdown::MarkdownRenderCache,
+    md_lines: Option<&mut crate::kit::message_area::vm_cache::MarkdownLineCache>,
+    options: EntryRenderOptions,
+) -> RenderedEntry {
     let render_copy_button = options.md_copy;
     let schedule_mermaid = options.mermaid == MermaidMode::Schedule;
-    let inline_pixels = options.image == ImageMode::Inline;
-    let surface = options.surface.mermaid_surface();
+    let inline_pixels = options.inline_images;
     let frame = options.frame;
     let transition = options.transition;
 
@@ -352,25 +386,11 @@ fn vm_to_lines_impl(
             // 台阶，上下也各保留 1 空行（过程带前缀）作分隔。reasoning 是过程
             // entry，不自行增加空行。空 bubble（无 text 无 reasoning）仍返回 0 行。
             if data.text.is_empty() && data.reasoning.is_none() {
-                return (
-                    lines,
-                    None,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                );
+                return RenderedEntry::default();
             }
 
-            // AI 正文竖线颜色——正文行与前后 turn 节拍空行共用；主题值在
-            // guard 生命周期内复制（TUI-THEME-001），不跨渲染路径持有读锁。
-            let (md_text_fg, line_color) = {
-                let theme_guard = peri_theme::atoms::THEME_ATOM.state();
-                let theme = theme_guard.read();
-                (theme.component.markdown.text, theme.semantic.accent)
-            };
+            let md_text_fg = env.theme.component.markdown.text;
+            let line_color = env.theme.semantic.accent;
 
             // 短回复（§6，`TuiAssistantBubble::is_brief`）：正文并入过程带——
             // 行前缀走过程区形态（缩进 + 标记列竖线）、wrap 宽度收窄为
@@ -391,7 +411,7 @@ fn vm_to_lines_impl(
             };
             let mermaid_frozen = data.started_at.is_none();
             let mermaid_scope = crate::kit::mermaid::PreviewScope::for_bubble(
-                crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone(),
+                env.mermaid_session(),
                 data.message_id.as_deref(),
                 data.started_at,
                 data.content_hash,
@@ -406,7 +426,9 @@ fn vm_to_lines_impl(
 
             // 推理块（§6.3）——视觉独立 entry；入口台阶由本函数统一插入
             if let Some(ref reasoning) = data.reasoning {
-                lines.extend(self::reasoning::render_reasoning_block(reasoning, grid));
+                lines.extend(self::reasoning::render_reasoning_block(
+                    env, reasoning, grid,
+                ));
                 // 块尾不加空行（running/completed 一致）——与工具卡片紧凑布局
                 // 对齐；正文紧随其后，由 md 渲染自身节奏负责分段。
             }
@@ -434,23 +456,15 @@ fn vm_to_lines_impl(
                 if grid.indent == 0 || brief {
                     lines.push(body_line(Line::default()));
                 }
-                let palette_state = peri_theme::atoms::PALETTE_ATOM.state();
-                let palette_guard = palette_state.read();
+                let palette = env.theme.to_palette();
+                let colors = crate::kit::markdown::MarkdownColors::from(env.theme.as_ref());
                 let rendered = if data.started_at.is_none() {
-                    crate::kit::markdown::parse_markdown_terminal(
-                        &data.text,
-                        body_width,
-                        *palette_guard,
-                        md_text_fg,
-                        md_cache,
+                    crate::kit::markdown::parse_markdown_terminal_with_colors(
+                        colors, &data.text, body_width, palette, md_text_fg, md_cache,
                     )
                 } else {
-                    crate::kit::markdown::parse_markdown_chunks_cached(
-                        &data.text,
-                        body_width,
-                        *palette_guard,
-                        md_text_fg,
-                        md_cache,
+                    crate::kit::markdown::parse_markdown_chunks_cached_with_colors(
+                        colors, &data.text, body_width, palette, md_text_fg, md_cache,
                     )
                 };
                 debug_assert!(
@@ -507,7 +521,7 @@ fn vm_to_lines_impl(
                                         md_text_fg,
                                         start,
                                         schedule_mermaid,
-                                        surface,
+                                        env,
                                     );
                                     chunk_fences.push(span);
                                     chunk_lines.extend(mermaid_lines.into_iter().map(&body_line));
@@ -555,7 +569,7 @@ fn vm_to_lines_impl(
                                         md_text_fg,
                                         start,
                                         schedule_mermaid,
-                                        surface,
+                                        env,
                                     );
                                     mermaid_fences.push(span);
                                     lines.extend(mermaid_lines.into_iter().map(&body_line));
@@ -604,8 +618,7 @@ fn vm_to_lines_impl(
                                 // 放置信息交给消息区 draw hook 画像素；未命中/非独占
                                 // 段落保留各自的降级行——同段多图合并时按首图身份整段
                                 // 替换会丢掉其余图片的文本。远程/危险来源由查表侧拒绝。
-                                // Detail 面板等没有 draw hook 的 surface（inline_pixels
-                                // = false）保持文本，避免留下无法填充的空白占位。
+                                // A flattened group member has no independent image draw hook.
                                 if !img.standalone || !inline_pixels {
                                     for line in &img.lines {
                                         lines.push(body_line(line.clone()));
@@ -688,7 +701,7 @@ fn vm_to_lines_impl(
                                     md_text_fg,
                                     start,
                                     schedule_mermaid,
-                                    surface,
+                                    env,
                                 );
                                 mermaid_fences.push(span);
                                 for line in mermaid_lines {
@@ -696,10 +709,8 @@ fn vm_to_lines_impl(
                                 }
                             }
                             crate::kit::markdown::MarkdownSegment::GenUi(segment) => {
-                                let theme_state = THEME_ATOM.state();
-                                let theme = theme_state.read();
                                 let mut rendered =
-                                    crate::kit::genui::render(segment, body_width, &theme);
+                                    crate::kit::genui::render(segment, body_width, &env.theme);
                                 let start = lines.len();
                                 let prefix = if brief {
                                     grid.process_prefix_width()
@@ -723,9 +734,7 @@ fn vm_to_lines_impl(
                             }
                             crate::kit::markdown::MarkdownSegment::Table(data) => {
                                 let mut table_theme =
-                                    ratatui_kit::components::TableTheme::from_palette(
-                                        &palette_guard,
-                                    );
+                                    ratatui_kit::components::TableTheme::from_palette(&palette);
                                 // 行文字使用终端默认色，而非纯白
                                 table_theme.row_style = Style::default();
                                 let table_lines = crate::kit::markdown::table_data_to_lines(
@@ -748,7 +757,7 @@ fn vm_to_lines_impl(
             // 不独占一行。空正文（纯 reasoning 块）无放置点 → 跳过；亚秒极快
             // （< 50ms）无值可显示 → 跳过。
             if let Some(meta) = data.duration_ms.and_then(format_completed_duration) {
-                let sem = THEME_ATOM.state().read().semantic;
+                let sem = env.theme.semantic;
                 let meta_style = Style::default().fg(sem.text.dim);
                 if let Some(last_non_empty) = lines.iter_mut().rev().find(|l| !l.spans.is_empty()) {
                     let used: usize = last_non_empty.spans.iter().map(|s| s.content.width()).sum();
@@ -764,7 +773,7 @@ fn vm_to_lines_impl(
             // 仅当内容超过 MD_COPY_MIN_CHARS 字符（chars().count() 口径）才渲染。
             let copy_button = if render_copy_button && data.text.chars().count() > MD_COPY_MIN_CHARS
             {
-                if let Some((btn_line, x_start, x_end)) = copy_button_line(grid, line_color) {
+                if let Some((btn_line, x_start, x_end)) = copy_button_line(env, grid, line_color) {
                     // 不插空行：按钮紧贴内容末行，视觉上更紧凑
                     let logical_idx = lines.len();
                     lines.push(btn_line);
@@ -799,7 +808,7 @@ fn vm_to_lines_impl(
             if let Some(ref info) = data.reminder {
                 // 折叠提醒（单行）仍参与入口台阶：不早返回，交给统一包装。
                 (
-                    self::user::render_reminder_condensed(info, grid),
+                    self::user::render_reminder_condensed(env, info, grid),
                     None,
                     None,
                     Vec::new(),
@@ -808,6 +817,7 @@ fn vm_to_lines_impl(
                 )
             } else {
                 let (lines, image_lines, image_anchors) = self::user::render_user_bubble_lines(
+                    env,
                     data,
                     grid,
                     inline_pixels,
@@ -817,12 +827,8 @@ fn vm_to_lines_impl(
             }
         }
         TuiRenderUnit::TuiToolCard(data) => {
-            let (lines, image_lines, image_anchors) = self::tool_card::render_tool_card_lines(
-                data,
-                grid,
-                inline_pixels,
-                options.image_area_height,
-            );
+            let (lines, image_lines, image_anchors) =
+                self::tool_card::render_tool_card_lines(env, data, grid, options);
             (
                 lines,
                 data.is_error.then(|| error::icon_button(grid, 0)),
@@ -833,7 +839,7 @@ fn vm_to_lines_impl(
             )
         }
         TuiRenderUnit::TuiSystemNote(data) => (
-            self::system::render_system_note_lines(data, grid),
+            self::system::render_system_note_lines(env, data, grid),
             (data.level == crate::kit::tui_render_unit::TuiNoteLevel::Error)
                 .then(|| error::icon_button(grid, 0)),
             None,
@@ -842,7 +848,7 @@ fn vm_to_lines_impl(
             Vec::new(),
         ),
         TuiRenderUnit::TuiSystemReminder(data) => (
-            self::user::render_system_reminder_lines(data, grid),
+            self::user::render_system_reminder_lines(env, data, grid),
             None,
             None,
             Vec::new(),
@@ -850,7 +856,7 @@ fn vm_to_lines_impl(
             Vec::new(),
         ),
         TuiRenderUnit::TuiSubAgentGroup(data) => (
-            self::group::render_subagent_group_lines(data, grid),
+            self::group::render_subagent_group_lines(env, data, grid),
             None,
             None,
             Vec::new(),
@@ -858,12 +864,12 @@ fn vm_to_lines_impl(
             Vec::new(),
         ),
         TuiRenderUnit::TuiCollapsedGroup(data) => {
-            let (lines, hits) = self::group::render_collapsed_group_lines(data, grid, frame);
+            let (lines, hits) = self::group::render_collapsed_group_lines(env, data, grid, frame);
             fold_hits = hits;
             (lines, None, None, Vec::new(), Vec::new(), Vec::new())
         }
         TuiRenderUnit::TuiDivider(data) => (
-            self::system::render_divider_lines(data, grid),
+            self::system::render_divider_lines(env, data, grid),
             None,
             None,
             Vec::new(),
@@ -871,11 +877,11 @@ fn vm_to_lines_impl(
             Vec::new(),
         ),
         TuiRenderUnit::TuiAskUserBlock(data) => {
-            let (lines, layout) = self::interaction::render_ask_user_block_lines(data, grid);
+            let (lines, layout) = self::interaction::render_ask_user_block_lines(env, data, grid);
             (lines, None, layout, Vec::new(), Vec::new(), Vec::new())
         }
         TuiRenderUnit::TuiTodoSummary(data) => (
-            self::system::render_todo_summary_lines(data, grid),
+            self::system::render_todo_summary_lines(env, data, grid),
             None,
             None,
             Vec::new(),
@@ -901,11 +907,11 @@ fn vm_to_lines_impl(
         let step = match transition {
             ZoneTransition::EnterProcess(source) => Some(self::helpers::step_line(
                 STEP_ENTER,
-                self::helpers::text_line_color(source),
+                self::helpers::text_line_color(env, source),
             )),
             ZoneTransition::ExitProcess(source) => Some(self::helpers::step_line(
                 STEP_EXIT,
-                self::helpers::text_line_color(source),
+                self::helpers::text_line_color(env, source),
             )),
             ZoneTransition::None => None,
         };
@@ -947,16 +953,18 @@ fn vm_to_lines_impl(
             }
         }
     }
-    (
+    RenderedEntry {
         lines,
-        copy_button,
-        interaction,
-        image_lines,
-        genui_buttons,
-        mermaid_fences,
-        fold_hits,
-        image_anchors,
-    )
+        artifacts: EntryArtifacts {
+            copy_button,
+            interaction,
+            image_lines,
+            genui_buttons,
+            mermaid_fences,
+            fold_hits: Arc::new(fold_hits),
+            image_anchors,
+        },
+    }
 }
 
 /// running reasoning header 在 entry lines 中的索引：入口台阶（§6）占 lines[0]

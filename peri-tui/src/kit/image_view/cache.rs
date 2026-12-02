@@ -59,6 +59,7 @@ fn is_transient_failure(reason: &'static str) -> bool {
 /// 两者都取 [`MAX_CACHE_BYTES`]（64 MiB），但互不抵扣：协议缓存驻留编码结果，
 /// 上传仓库驻留 base64 载荷。同时打满时进程峰值为 128 MiB，不是 64 MiB。
 const BYTE_BUDGET: usize = MAX_CACHE_BYTES as usize;
+pub(crate) const MAX_UPLOAD_BASE64_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) as usize * 4;
 
 /// 渲染期可用的图片：协议句柄 + 共享放置结果（像素目标/格数/居中偏移）。
 #[derive(Debug, Clone)]
@@ -754,8 +755,7 @@ fn decode_upload(payload: &str) -> Result<DynamicImage, &'static str> {
     use base64::Engine as _;
     // 先从 base64 字符数快速筛掉超限载荷（避免为 20 MiB+ 的图片分配解码缓冲），
     // 解码后再按真实字节数复核：与文件路径共用 [`MAX_IMAGE_BYTES`] 上限。
-    let max_payload_chars = MAX_IMAGE_BYTES.div_ceil(3) as usize * 4;
-    if payload.len() > max_payload_chars {
+    if payload.len() > MAX_UPLOAD_BASE64_BYTES {
         return Err("too-large");
     }
     let bytes = base64::engine::general_purpose::STANDARD

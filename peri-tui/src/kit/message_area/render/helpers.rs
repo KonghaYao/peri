@@ -1,8 +1,8 @@
+use crate::kit::entry_render_cache::RenderEnv;
 use crate::kit::message_area::grid::{Breakpoint, GridSpec, TextLineSource};
 use crate::kit::terminal_caps::SymbolSet;
 use crate::kit::tui_render_unit::TuiDiffBlock;
 
-use peri_theme::atoms::THEME_ATOM;
 use peri_tui_components::spinner::Spinner;
 use ratatui_kit::ratatui::style::{Color, Style};
 use ratatui_kit::ratatui::text::{Line, Span};
@@ -70,43 +70,48 @@ pub(super) fn diff_change_summary(diff: &TuiDiffBlock) -> Option<String> {
 // ── 符号与语义色辅助 ─────────────────────────────────────────────────────
 
 /// 当前终端能力的符号集（§4.1 降级表）。
-pub(super) fn sym() -> SymbolSet {
-    crate::kit::terminal_caps::symbols(&crate::kit::atoms::TERMINAL_CAPS.state().read())
+pub(super) fn sym(env: &RenderEnv) -> SymbolSet {
+    crate::kit::terminal_caps::symbols(&env.caps)
+}
+
+/// Duration uses the same frame clock for full cards and compact child rows.
+pub(super) fn tool_duration(
+    card: &crate::kit::tui_render_unit::TuiToolCard,
+    env: &RenderEnv,
+) -> Option<String> {
+    if card.is_running {
+        env.running_tool_ms(card).map(format_running_duration)
+    } else {
+        card.completed_duration_ms
+            .and_then(format_completed_duration)
+    }
 }
 
 /// 状态符号 + 状态色：running/success/error 三元组。
 /// running 符号为动态 braille 动画帧（§8.2），返回 String。
 pub(crate) fn status_symbol_and_color(
+    env: &RenderEnv,
     is_running: bool,
     is_error: bool,
-    sem: &peri_theme::semantic::SemanticTokens,
 ) -> (String, Color) {
+    let sem = env.theme.semantic;
     if is_error {
-        (sym().error.to_string(), sem.status.error)
+        (sym(env).error.to_string(), sem.status.error)
     } else if is_running {
-        (running_symbol(), sem.status.running)
+        (running_symbol(env), sem.status.running)
     } else {
-        (sym().success.to_string(), sem.status.success)
+        (sym(env).success.to_string(), sem.status.success)
     }
-}
-
-/// 动画 tick：100ms 粒度的壁钟帧序号（与 mod.rs 缓存重建的 anim_frame 同源）。
-/// 渲染层每次重绘取当前帧——running 行由缓存按帧强制重建驱动动画推进。
-fn anim_tick() -> u64 {
-    peri_time::now_wall()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64 / 100)
-        .unwrap_or(0)
 }
 
 /// running 状态符号：unicode 终端用单字符宽的 braille 方块动画帧，
 /// ASCII 降级为 `*`（§4.1 降级表）。
-fn running_symbol() -> String {
-    let caps = *crate::kit::atoms::TERMINAL_CAPS.state().read();
+fn running_symbol(env: &RenderEnv) -> String {
+    let caps = env.caps;
     if caps.unicode {
         Spinner::new(
             crate::components::spinner::animation::BRAILLE_LOADING_FRAMES,
-            anim_tick(),
+            env.frame,
         )
         .glyph()
         .map(String::from)
@@ -120,10 +125,15 @@ fn running_symbol() -> String {
 
 /// 块首行前缀：`[outer 空][accent 符号][gap]`。
 /// Narrow 断点：accent 符号退化为 dim bullet（§11）。
-pub(super) fn first_prefix(grid: &GridSpec, symbol: &str, style: Style) -> Vec<Span<'static>> {
+pub(super) fn first_prefix(
+    env: &RenderEnv,
+    grid: &GridSpec,
+    symbol: &str,
+    style: Style,
+) -> Vec<Span<'static>> {
     let mut spans = vec![Span::raw(" ")];
     if grid.is_narrow() {
-        let sem = THEME_ATOM.state().read().semantic;
+        let sem = env.theme.semantic;
         spans.push(Span::styled("\u{b7}", Style::default().fg(sem.text.dim)));
     } else {
         spans.push(Span::styled(symbol.to_string(), style));
@@ -149,13 +159,18 @@ pub(super) fn cont_prefix(grid: &GridSpec, color: Color) -> Vec<Span<'static>> {
 /// `indent == 0`（Compact/Narrow）回退 [`first_prefix`]：符号回 accent 列、
 /// 不缩进不画台阶（§9，与改动前逐列一致）。
 pub(super) fn process_first_prefix(
+    env: &RenderEnv,
     grid: &GridSpec,
     symbol: &str,
     style: Style,
 ) -> Vec<Span<'static>> {
     if grid.indent == 0 {
-        return first_prefix(grid, symbol, style);
+        return first_prefix(env, grid, symbol, style);
     }
+    indented_prefix(grid, symbol, style)
+}
+
+fn indented_prefix(grid: &GridSpec, symbol: &str, style: Style) -> Vec<Span<'static>> {
     vec![
         Span::raw(" "),
         Span::raw(" ".repeat(grid.indent as usize)),
@@ -172,7 +187,7 @@ pub(super) fn process_cont_prefix(grid: &GridSpec, color: Color) -> Vec<Span<'st
     if grid.indent == 0 {
         return cont_prefix(grid, color);
     }
-    process_first_prefix(grid, "\u{2502}", Style::default().fg(color))
+    indented_prefix(grid, "\u{2502}", Style::default().fg(color))
 }
 
 // ── 过程区转场台阶（§6）─────────────────────────────────────────────────
@@ -197,8 +212,8 @@ pub(super) fn step_line(text: &'static str, color: Color) -> Line<'static> {
 /// assistant 正文 `accent`、Divider `text.secondary`（与其 `├──…` 同色）；
 /// 语义见 [`TextLineSource`]。色值须与各文本渲染器的实际前缀色保持同步
 /// （`render/user.rs` / `render.rs` 正文 / `render/system.rs` divider）。
-pub(super) fn text_line_color(source: TextLineSource) -> Color {
-    let sem = THEME_ATOM.state().read().semantic;
+pub(super) fn text_line_color(env: &RenderEnv, source: TextLineSource) -> Color {
+    let sem = env.theme.semantic;
     match source {
         TextLineSource::User => sem.text.secondary,
         TextLineSource::Assistant => sem.accent,

@@ -4,11 +4,10 @@ use super::grid::GridSpec;
 use super::selection::{SlotLines, SlotLookup, WrappedLineInfo};
 use crate::kit::entry_render_cache::{EntryRenderCache, EntryRenderContext};
 use crate::kit::tui_render_unit::TuiRenderUnit;
-#[cfg(test)]
 use ratatui_kit::ratatui::text::Line;
 
 #[derive(Clone, Default)]
-pub(super) struct SlotIndex {
+pub(crate) struct SlotIndex {
     root: Option<Arc<Node>>,
     capacity: usize,
     // Physical leaf for logical slot zero. Prepending can attach a left subtree without
@@ -65,50 +64,70 @@ fn header_local_of(lines: &SlotLines) -> u8 {
     }
 }
 
+#[derive(Clone)]
 struct Node {
     logical: usize,
     visual: usize,
     kind: NodeKind,
 }
 
+#[derive(Clone)]
 enum NodeKind {
     Leaf(LayoutSlot),
     Branch(Option<Arc<Node>>, Option<Arc<Node>>),
 }
 
 impl Node {
+    fn totals(left: &Option<Arc<Self>>, right: &Option<Arc<Self>>) -> (usize, usize) {
+        let rows = |child: &Option<Arc<Self>>| {
+            child
+                .as_ref()
+                .map_or((0, 0), |node| (node.logical, node.visual))
+        };
+        let (left_logical, left_visual) = rows(left);
+        let (right_logical, right_visual) = rows(right);
+        (
+            left_logical.saturating_add(right_logical),
+            left_visual.saturating_add(right_visual),
+        )
+    }
+
     fn branch(left: Option<Arc<Node>>, right: Option<Arc<Node>>) -> Option<Arc<Self>> {
         if left.is_none() && right.is_none() {
             return None;
         }
+        let (logical, visual) = Self::totals(&left, &right);
         Some(Arc::new(Self {
-            logical: left
-                .as_ref()
-                .map_or(0, |node| node.logical)
-                .saturating_add(right.as_ref().map_or(0, |node| node.logical)),
-            visual: left
-                .as_ref()
-                .map_or(0, |node| node.visual)
-                .saturating_add(right.as_ref().map_or(0, |node| node.visual)),
+            logical,
+            visual,
             kind: NodeKind::Branch(left, right),
         }))
     }
 
-    fn set(root: Option<&Arc<Self>>, capacity: usize, slot: usize, leaf: Arc<Self>) -> Arc<Self> {
+    /// Copy only the branches still held by an older published index. During a bulk
+    /// measurement or resize, subsequent leaves reuse the new branches in place.
+    fn set(root: &mut Option<Arc<Self>>, capacity: usize, slot: usize, leaf: Arc<Self>) {
         if capacity == 1 {
-            return leaf;
+            *root = Some(leaf);
+            return;
         }
-        let (mut left, mut right) = match root.map(|node| &node.kind) {
-            Some(NodeKind::Branch(left, right)) => (left.clone(), right.clone()),
-            _ => (None, None),
+        let node = Arc::make_mut(root.get_or_insert_with(|| {
+            Arc::new(Self {
+                logical: 0,
+                visual: 0,
+                kind: NodeKind::Branch(None, None),
+            })
+        }));
+        let NodeKind::Branch(left, right) = &mut node.kind else {
+            unreachable!("internal layout nodes cover more than one slot");
         };
         let half = capacity / 2;
         if slot < half {
-            left = Some(Self::set(left.as_ref(), half, slot, leaf));
+            Self::set(left, half, slot, leaf);
         } else {
-            right = Some(Self::set(right.as_ref(), half, slot - half, leaf));
+            Self::set(right, half, slot - half, leaf);
         }
-        Self::branch(left, right).expect("setting a leaf leaves at least one populated branch")
+        (node.logical, node.visual) = Self::totals(left, right);
     }
 
     fn retain(
@@ -222,7 +241,7 @@ impl SlotIndex {
             self.root = Node::branch(self.root.take(), None);
             self.capacity *= 2;
         }
-        self.root = Some(Node::set(self.root.as_ref(), self.capacity, physical, leaf));
+        Node::set(&mut self.root, self.capacity, physical, leaf);
         self.count = self.count.max(slot + 1);
     }
 
@@ -290,16 +309,16 @@ impl SlotIndex {
                 visual_prefix: Arc::clone(&old.visual_prefix),
             }),
         });
-        self.root = Some(Node::set(
-            self.root.as_ref(),
-            self.capacity,
-            self.first + slot,
-            leaf,
-        ));
+        Node::set(&mut self.root, self.capacity, self.first + slot, leaf);
     }
 
     /// entry 可点击 header 的逻辑行下标（过程区台阶行占第 0 行时为 1）。
-    pub(super) fn header_local(&self, slot: usize) -> usize {
+    pub(crate) fn header_visual(&self, slot: usize) -> Option<usize> {
+        let (leaf, _, start) = self.slot(slot)?;
+        Some(start.saturating_add(*leaf.visual_prefix.get(usize::from(leaf.header_local))?))
+    }
+
+    pub(crate) fn header_local(&self, slot: usize) -> usize {
         self.slot(slot)
             .map_or(0, |(leaf, _, _)| usize::from(leaf.header_local))
     }
@@ -406,10 +425,10 @@ impl SlotIndex {
     pub(super) fn total_logical(&self) -> usize {
         self.root.as_ref().map_or(0, |node| node.logical)
     }
-    pub(super) fn total_visual(&self) -> usize {
+    pub(crate) fn total_visual(&self) -> usize {
         self.root.as_ref().map_or(0, |node| node.visual)
     }
-    pub(super) fn slot_visual_start(&self, slot: usize) -> Option<usize> {
+    pub(crate) fn slot_visual_start(&self, slot: usize) -> Option<usize> {
         self.slot(slot).map(|(_, _, visual)| visual)
     }
     pub(super) fn slot_visual_range(&self, slot: usize) -> Option<(usize, usize)> {
@@ -417,7 +436,7 @@ impl SlotIndex {
         let end = start.saturating_add(leaf.visual_prefix.last().copied().unwrap_or(0));
         (start < end).then_some((start, end))
     }
-    pub(super) fn visual_lookup(&self, visual: usize) -> Option<SlotLookup> {
+    pub(crate) fn visual_lookup(&self, visual: usize) -> Option<SlotLookup> {
         self.lookup(visual, true)
     }
     pub(super) fn logical_lookup(&self, logical: usize) -> Option<SlotLookup> {
@@ -439,10 +458,54 @@ impl SlotIndex {
     pub(super) fn line(&self, slot: usize, local: usize) -> Option<Line<'static>> {
         self.materialize(slot)?.line(local).cloned()
     }
-    pub(super) fn canonical_items(&self) -> Option<&im::Vector<TuiRenderUnit>> {
-        self.source.as_ref().map(|(items, _, _, _)| items)
+    pub(crate) fn source_context(
+        &self,
+    ) -> Option<(&im::Vector<TuiRenderUnit>, GridSpec, &EntryRenderContext)> {
+        self.source
+            .as_ref()
+            .map(|(items, grid, context, _)| (items, *grid, context))
     }
-    pub(super) fn viewport_logical_range(
+
+    pub(super) fn render_inputs(
+        &self,
+    ) -> Option<(GridSpec, &crate::kit::entry_render_cache::RenderEnv)> {
+        self.source_context()
+            .map(|(_, grid, context)| (grid, &context.env))
+    }
+
+    pub(super) fn canonical_items(&self) -> Option<&im::Vector<TuiRenderUnit>> {
+        self.source_context().map(|(items, _, _)| items)
+    }
+    /// Paint both timeline viewports from the same measured rows, materializing a slot
+    /// at most once while visiting its lines. Cold selection/copy uses the same source.
+    pub(crate) fn visit_lines(
+        &self,
+        range: std::ops::RangeInclusive<usize>,
+        mut visit: impl FnMut(SlotLookup, &Line<'static>),
+    ) {
+        let mut current: Option<(usize, Arc<SlotLines>)> = None;
+        for logical in range {
+            let Some(row) = self.logical_lookup(logical) else {
+                break;
+            };
+            if current
+                .as_ref()
+                .is_none_or(|(slot, _)| *slot != row.slot_index)
+            {
+                current = self
+                    .materialize(row.slot_index)
+                    .map(|lines| (row.slot_index, lines));
+            }
+            if let Some(line) = current
+                .as_ref()
+                .and_then(|(_, lines)| lines.line(row.local_logical))
+            {
+                visit(row, line);
+            }
+        }
+    }
+
+    pub(crate) fn viewport_logical_range(
         &self,
         scroll_y: usize,
         height: usize,
@@ -462,7 +525,10 @@ impl SlotIndex {
             scroll_y - start.global_visual_start,
         ))
     }
-    pub(super) fn visible_slots(&self, scroll_y: usize, height: usize) -> std::ops::Range<usize> {
+    pub(crate) fn visible_slots(&self, scroll_y: usize, height: usize) -> std::ops::Range<usize> {
+        if height == 0 {
+            return 0..0;
+        }
         let Some(start) = self.visual_lookup(scroll_y) else {
             return 0..0;
         };

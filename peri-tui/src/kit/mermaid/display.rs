@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use peri_theme::atoms::THEME_ATOM;
+use crate::kit::entry_render_cache::RenderEnv;
 use peri_tui_components::h_viewport::HorizontalViewport;
 use peri_tui_components::mermaid::engine::RenderEngine;
 use peri_tui_components::scrollbar::{HorizontalBar, horizontal_scrollbar_line};
@@ -39,13 +39,6 @@ fn offset_policy(engine: RenderEngine) -> OffsetPolicy {
         RenderEngine::MermaidText => OffsetPolicy::Keep,
         RenderEngine::Limu => OffsetPolicy::ResetOnReflow,
     }
-}
-
-/// 围栏所在的展示面：消息区（chat）不内联源码，详情面板保留源码回退与尾部。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MermaidSurface {
-    Chat,
-    Detail,
 }
 
 /// 一处围栏的渲染结果：行 + 横向视口。
@@ -129,7 +122,7 @@ impl PreviewScope {
 }
 
 /// 消息区展示行：有可信帧时显示图（chat 不拼接未确认源码尾部）；无帧时 chat
-/// 显示占位或短原因，详情面板保持源码回退。直接渲染入口（测试/嵌套渲染）使用；
+/// 显示占位或短原因，完整源码可在图表查看器中读取。直接渲染入口（测试/嵌套渲染）使用；
 /// 消息区走 [`display_lines_peek`]。
 pub(crate) fn display_lines(
     segment: &MermaidSegment,
@@ -137,7 +130,7 @@ pub(crate) fn display_lines(
     width: usize,
     frozen: bool,
     foreground: Color,
-    surface: MermaidSurface,
+    env: &RenderEnv,
 ) -> FenceRender {
     let key = scope.key(segment.fence.open_start);
     let selected = super::action_selected(&key);
@@ -147,26 +140,24 @@ pub(crate) fn display_lines(
         // 历史重放与实时终稿共用后台状态机的策略快照，避免两处各自读环境变量。
         let replay = rebuild_history(store::policy(), &segment.fence, width, None);
         return render_content(
-            segment,
             &key,
             replay.content,
             replay.notice,
             width,
             foreground,
             selected,
-            surface,
+            env,
         );
     }
     let view = store::observe(key.clone(), &segment.fence, width, frozen);
     render_content(
-        segment,
         &key,
         view.content,
         view.notice,
         width,
         foreground,
         selected,
-        surface,
+        env,
     )
 }
 
@@ -176,8 +167,8 @@ pub(crate) fn display_lines_peek(
     segment: &MermaidSegment,
     scope: &PreviewScope,
     width: usize,
-    _frozen: bool,
     foreground: Color,
+    env: &RenderEnv,
 ) -> (FenceRender, usize) {
     let key = scope.key(segment.fence.open_start);
     let view = store::peek(key.clone(), &segment.fence, width);
@@ -185,14 +176,13 @@ pub(crate) fn display_lines_peek(
     let selected = super::action_selected(&key);
     (
         render_content(
-            segment,
             &key,
             view.content,
             view.notice,
             width,
             foreground,
             selected,
-            MermaidSurface::Chat,
+            env,
         ),
         bytes,
     )
@@ -207,24 +197,22 @@ fn content_bytes(content: &PreviewContent) -> usize {
 
 /// 把预览视图转成围栏行。
 ///
-/// 消息区（[`MermaidSurface::Chat`]）不内联源码：无帧时只显示「图表生成中」或
+/// 消息区和子代理时间线共用图表展示：无帧时只显示「图表生成中」或
 /// 短原因，有帧时不追加未确认尾部；完整源码只属于详情面板。动作行始终保留，
 /// 它也是无帧/失败/不支持时打开图的唯一入口。
 #[allow(clippy::too_many_arguments)]
 fn render_content(
-    segment: &MermaidSegment,
     key: &MermaidFenceKey,
     content: PreviewContent,
     notice: Option<PreviewNotice>,
     width: usize,
     foreground: Color,
     action_selected: bool,
-    surface: MermaidSurface,
+    env: &RenderEnv,
 ) -> FenceRender {
-    let chat = surface == MermaidSurface::Chat;
     let mut h_view = None;
     let mut lines = match content {
-        PreviewContent::Source if chat => {
+        PreviewContent::Source => {
             let placeholder = match notice {
                 Some(notice) => notice_line(notice, foreground),
                 None => generating_line(foreground),
@@ -234,10 +222,8 @@ fn render_content(
                 h_view: None,
             };
         }
-        PreviewContent::Source => segment.lines.clone(),
         PreviewContent::Frame {
             lines,
-            tail,
             layout_width,
             frame_width,
             engine,
@@ -258,7 +244,7 @@ fn render_content(
             let bar = viewport.bar(u16::try_from(width).unwrap_or(u16::MAX), offset);
             let bar_line = bar.map(|bar| {
                 let index = rendered.len();
-                rendered.push(horizontal_bar_row(bar, width));
+                rendered.push(horizontal_bar_row(bar, width, env));
                 index
             });
             if viewport.overflows() {
@@ -271,15 +257,6 @@ fn render_content(
                     layout_width,
                     offset_policy: policy,
                 });
-            }
-            if !chat && !tail.is_empty() {
-                rendered.push(Line::default());
-                for line in tail.lines() {
-                    rendered.push(Line::from(Span::styled(
-                        line.to_string(),
-                        Style::default().fg(foreground),
-                    )));
-                }
             }
             rendered
         }
@@ -346,12 +323,8 @@ fn frame_lines(
 }
 
 /// 帧底部的横向滚动条行；轨道与滑块由组件 `HorizontalBar` 决定，绘制与命中同源。
-fn horizontal_bar_row(bar: HorizontalBar, width: usize) -> Line<'static> {
-    let semantic = THEME_ATOM.state().read().semantic;
-    let thumb = Style::default().fg(semantic.text.dim).bg(semantic.text.dim);
-    let arrow = Style::default()
-        .fg(semantic.text.muted)
-        .add_modifier(Modifier::BOLD);
+fn horizontal_bar_row(bar: HorizontalBar, width: usize, env: &RenderEnv) -> Line<'static> {
+    let (thumb, arrow) = crate::kit::scrollbar_chrome::styles(&env.theme.semantic, env.caps.color);
     horizontal_scrollbar_line(u16::try_from(width).unwrap_or(u16::MAX), &bar, thumb, arrow)
 }
 

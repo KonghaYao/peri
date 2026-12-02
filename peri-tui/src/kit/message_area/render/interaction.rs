@@ -1,9 +1,9 @@
 use crate::i18n;
+use crate::kit::entry_render_cache::RenderEnv;
 use crate::kit::message_area::grid::GridSpec;
 use crate::kit::tui_render_unit::{FoldState, TuiAskUserBlock};
 
 use fluent_bundle::FluentValue;
-use peri_theme::atoms::THEME_ATOM;
 use peri_tui_components::button::ButtonChrome;
 use ratatui_kit::ratatui::style::{Modifier, Style};
 use ratatui_kit::ratatui::text::{Line, Span};
@@ -24,10 +24,11 @@ use unicode_width::UnicodeWidthStr;
 /// 内容与首行同列（§4）；`option_cols` 的逻辑列随之右移，否则点击/高亮按列
 /// 命中会落在缩进空格上。
 pub(super) fn render_ask_user_block_lines(
+    env: &RenderEnv,
     data: &TuiAskUserBlock,
     grid: &GridSpec,
 ) -> (Vec<Line<'static>>, Option<InteractionLayout>) {
-    let sem = THEME_ATOM.state().read().semantic;
+    let sem = env.theme.semantic;
     let content = grid.process_content_width();
     let mut lines: Vec<Line<'static>> = Vec::new();
 
@@ -43,8 +44,9 @@ pub(super) fn render_ask_user_block_lines(
         };
         lines.push(Line::from({
             let mut spans = super::helpers::process_first_prefix(
+                env,
                 grid,
-                super::helpers::sym().warning,
+                super::helpers::sym(env).warning,
                 Style::default().fg(sem.status.warning),
             );
             spans.push(Span::styled(
@@ -130,9 +132,9 @@ pub(super) fn render_ask_user_block_lines(
     let result = data.result.as_deref().unwrap_or("");
     let is_ask_user = data.kind == crate::kit::tui_render_unit::InteractionKind::AskUser;
     let (symbol, color) = if data.is_error {
-        (super::helpers::sym().error, sem.status.error)
+        (super::helpers::sym(env).error, sem.status.error)
     } else {
-        (super::helpers::sym().success, sem.status.success)
+        (super::helpers::sym(env).success, sem.status.success)
     };
     let header = if data.question.is_empty() {
         i18n::tr("render-user-answered")
@@ -166,7 +168,7 @@ pub(super) fn render_ask_user_block_lines(
     };
     lines.push(Line::from({
         let mut spans =
-            super::helpers::process_first_prefix(grid, symbol, Style::default().fg(color));
+            super::helpers::process_first_prefix(env, grid, symbol, Style::default().fg(color));
         spans.push(Span::styled(
             crate::truncate::truncate_to_width(&title, content),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -203,7 +205,7 @@ pub(super) fn render_ask_user_block_lines(
                     let is_chosen = Some(i) == chosen_idx;
                     let text = if is_chosen {
                         ButtonChrome::Bracketed { padded: false }
-                            .text(&format!("{} {label}", super::helpers::sym().success))
+                            .text(&format!("{} {label}", super::helpers::sym(env).success))
                     } else {
                         ButtonChrome::Bracketed { padded: false }.text(label)
                     };
@@ -226,7 +228,7 @@ pub(super) fn render_ask_user_block_lines(
                 .map(|(i, label)| {
                     if Some(i) == chosen_idx {
                         ButtonChrome::Bracketed { padded: false }
-                            .text(&format!("{} {label}", super::helpers::sym().success))
+                            .text(&format!("{} {label}", super::helpers::sym(env).success))
                     } else {
                         ButtonChrome::Bracketed { padded: false }.text(label)
                     }

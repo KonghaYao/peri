@@ -2,7 +2,7 @@ use super::BridgeState;
 use super::TuiRenderUnit;
 use super::TuiSystemReminder;
 
-use crate::kit::acp_types::subagent_preview::{DETAIL_BYTES, FIELD_BYTES, STORE_BYTES};
+use crate::kit::subagent_preview::{DETAIL_BYTES, FIELD_BYTES, TURN};
 
 use peri_acp_types::system_reminder::{
     ReminderAudience, ReminderAudiences, ReminderCategory, ReminderDelivery, ReminderSeverity,
@@ -189,7 +189,7 @@ fn child_reminder_long_parent_and_repeated_terminals_do_not_accumulate() {
             .iter()
             .map(|child| child.preview_reserved())
             .sum::<usize>()
-            <= STORE_BYTES
+            <= TURN.pool_bytes
     );
     assert!(first_body.expect("child reminder long parent and repeated terminals do not accumulate: the fixture establishes first_body before this assertion").upgrade().is_none());
     assert!(state.memory_snapshot().unique_reserved_bytes < 2 * 1024 * 1024);
@@ -210,7 +210,7 @@ fn publication_enforces_each_child_limit_even_without_an_append_helper() {
             .push_system_reminder(TuiSystemReminder::from_wire(reminder()).expect("publication enforces each child limit even without an append helper: the from_wire fixture operation uses valid inputs"));
     }
     assert!(state.current_turn.subagents[0].preview_reserved() > DETAIL_BYTES);
-    assert!(state.current_turn.subagents[0].preview_reserved() < STORE_BYTES);
+    assert!(state.current_turn.subagents[0].preview_reserved() < TURN.pool_bytes);
     crate::kit::acp_events::push_view_models(&mut state);
     assert!(state.current_turn.subagents[0].preview_reserved() <= DETAIL_BYTES);
     assert!(state.current_turn.subagents[0].preview_omitted);

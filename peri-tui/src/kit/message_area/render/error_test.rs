@@ -128,7 +128,13 @@ fn system_error_icon_is_a_copy_target_even_on_narrow_terminals() {
         let symbol_span = lines[0]
             .spans
             .iter()
-            .position(|span| span.content.as_ref() == super::super::helpers::sym().error)
+            .position(|span| {
+                span.content.as_ref()
+                    == super::super::helpers::sym(
+                        &crate::kit::entry_render_cache::RenderEnv::current(),
+                    )
+                    .error
+            })
             .expect("首行应含错误符号（error 永不隐藏）");
         let symbol_col: u16 = lines[0].spans[..symbol_span]
             .iter()

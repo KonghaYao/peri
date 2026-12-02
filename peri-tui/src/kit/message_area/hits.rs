@@ -94,7 +94,8 @@ pub(crate) struct ImageHoverState {
 // ── Mermaid「查看图」入口屏幕位置（每帧更新）──
 // 动作行是围栏逻辑范围的最后一行；屏幕行由 wrap_map 的视觉偏移换算，
 // 只登记视口内命中。点击时再用 slot + vm_hash + fence key/source 校验实例。
-pub(super) struct MermaidActionHit {
+#[derive(Clone)]
+pub(crate) struct MermaidActionHit {
     pub(super) row: u16,
     pub(super) x_start: u16,
     pub(super) x_end: u16,
@@ -106,31 +107,24 @@ pub(super) struct MermaidActionHit {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn update_mermaid_action_hits(
-    actions: State<Arc<Vec<MermaidActionHit>>>,
-    vm_caches: &State<Vec<VmCacheSlot>>,
-    view_models: &AtomState<ViewModelsSnapshot>,
+pub(super) fn build_mermaid_action_hits(
+    caches: &[VmCacheSlot],
+    vms: &ViewModelsSnapshot,
+    index: &super::selection::SlotIndex,
     area_rect: Option<Rect>,
     vis_height: u16,
     scroll_y: usize,
-    index: &super::selection::SlotIndex,
     grid: GridSpec,
-) {
+) -> Vec<MermaidActionHit> {
     let mut hits: Vec<MermaidActionHit> = Vec::new();
     if let Some(area) = area_rect {
         let vp_end = area.y.saturating_add(vis_height);
-        // 主区 `area` 含滚动条列；共享命中列只接受内容区。
-        let (x_start, x_end) = super::artifact_hits::mermaid_action_columns(
-            grid,
-            super::artifact_hits::content_area(area),
-        );
-        let caches = vm_caches.read();
-        let vms = view_models.read();
+        let (x_start, x_end) = super::artifact_hits::mermaid_action_columns(grid, area);
         for slot_index in index.visible_slots(scroll_y, vis_height as usize) {
             let Some(slot) = caches.get(slot_index) else {
                 continue;
             };
-            if slot.mermaid_fences.is_empty() {
+            if slot.entry.artifacts.mermaid_fences.is_empty() {
                 continue;
             }
             let vm_hash = vms
@@ -146,7 +140,7 @@ pub(super) fn update_mermaid_action_hits(
                     _ => vm.content_hash(),
                 })
                 .unwrap_or(slot.content_hash);
-            for span in &slot.mermaid_fences {
+            for span in &slot.entry.artifacts.mermaid_fences {
                 let Some(visual) =
                     super::artifact_hits::mermaid_action_visual(span, &slot.wrap_map)
                 else {
@@ -173,7 +167,7 @@ pub(super) fn update_mermaid_action_hits(
             }
         }
     }
-    *actions.write_no_update() = Arc::new(hits);
+    hits
 }
 
 // ── Mermaid 帧的横向视口（滚动条 + 平移区域）──
@@ -220,23 +214,6 @@ impl MermaidHScrollHit {
     }
 }
 
-pub(super) fn update_mermaid_hscroll_hits(
-    hits: State<Arc<Vec<MermaidHScrollHit>>>,
-    vm_caches: &State<Vec<VmCacheSlot>>,
-    index: &super::selection::SlotIndex,
-    area_rect: Option<Rect>,
-    vis_height: u16,
-    scroll_y: usize,
-) {
-    *hits.write_no_update() = Arc::new(build_mermaid_hscroll_hits(
-        &vm_caches.read(),
-        index,
-        area_rect,
-        vis_height,
-        scroll_y,
-    ));
-}
-
 /// 可见围栏 → 屏幕行/列；纯函数，验收测试直接读取同一份几何。
 #[must_use]
 pub(super) fn build_mermaid_hscroll_hits(
@@ -255,7 +232,7 @@ pub(super) fn build_mermaid_hscroll_hits(
         let Some(slot) = caches.get(slot_index) else {
             continue;
         };
-        for span in &slot.mermaid_fences {
+        for span in &slot.entry.artifacts.mermaid_fences {
             let Some(view) = span.h_view else {
                 continue;
             };
@@ -315,27 +292,23 @@ pub(super) fn build_mermaid_hscroll_hits(
 // 按钮行在 slot 内是唯一视觉行（copy_button_line 已保证不折行），
 // 屏幕行 = area.y + slot 视觉偏移 + 行内视觉偏移 - scroll_y。
 // 视口外的按钮不进入映射（点不到），避免列表随会话增长。
-#[allow(clippy::too_many_arguments)] // 每帧渲染上下文（视口几何 + slot 索引 + grid）与状态原子成组传入，与同文件其余 hit 更新函数签名同构，拆分无收益
-pub(super) fn update_copy_button_hits(
-    copy_buttons: State<Arc<Vec<CopyButtonHit>>>,
-    vm_caches: &State<Vec<VmCacheSlot>>,
-    view_models: &AtomState<ViewModelsSnapshot>,
+pub(super) fn build_copy_button_hits(
+    caches_read: &[VmCacheSlot],
+    vms_guard: &ViewModelsSnapshot,
+    index: &super::selection::SlotIndex,
     area_rect: Option<Rect>,
     vis_height: u16,
     scroll_y: usize,
-    index: &super::selection::SlotIndex,
     grid: GridSpec,
-) {
+) -> Vec<CopyButtonHit> {
     let mut hits: Vec<CopyButtonHit> = Vec::new();
     if let Some(area) = area_rect {
         let vp_end = area.y.saturating_add(vis_height);
-        let caches_read = vm_caches.read();
         // [LOW-5] 点击校验的身份 hash：运行中 bubble 的 content_hash 每秒
         // 随 duration 漂移（G1 按秒刷新时长文本），跨秒点击会偶发拒绝——
         // 命中映射保存稳定身份 hash（assistant 排除时变 duration），
         // 事件时点按同口径比对。快照索引可能落后于 vm_caches（TOCTOU
         // 防御同 rebuild 阶段：越界回退 slot.content_hash）。
-        let vms_guard = view_models.read();
         for slot_index in index.visible_slots(scroll_y, vis_height as usize) {
             let slot = &caches_read[slot_index];
             let extra = vms_guard
@@ -344,7 +317,7 @@ pub(super) fn update_copy_button_hits(
                 .map(|vm| super::render::subagent_error_buttons(vm, &grid))
                 .unwrap_or_default();
             {
-                let iteration_items = slot.copy_button.iter().chain(extra.iter());
+                let iteration_items = slot.entry.artifacts.copy_button.iter().chain(extra.iter());
                 for btn in iteration_items {
                     let Some(entry) = slot.wrap_map.get(btn.logical_idx) else {
                         continue;
@@ -375,7 +348,7 @@ pub(super) fn update_copy_button_hits(
             }
         }
     }
-    *copy_buttons.write_no_update() = Arc::new(hits);
+    hits
 }
 
 // ── [T4 §4] @image 行屏幕位置（每帧更新）──
@@ -386,7 +359,7 @@ pub(super) fn update_copy_button_hits(
 // 天然覆盖；滚动条列（最右 1 列）不进入——滚动条点击不被误吞。
 pub(super) fn update_image_line_hits(
     image_rects: State<Arc<Vec<ImageLineHit>>>,
-    vm_caches: &State<Vec<VmCacheSlot>>,
+    vm_caches: &State<super::TimelineStore>,
     area_rect: Option<Rect>,
     vis_height: u16,
     scroll_y: usize,
@@ -400,7 +373,7 @@ pub(super) fn update_image_line_hits(
         let content_x = area.x.saturating_add(grid.cont_prefix_width() as u16);
         for slot_index in index.visible_slots(scroll_y, vis_height as usize) {
             let slot = &caches_read[slot_index];
-            for info in &slot.image_lines {
+            for info in &slot.entry.artifacts.image_lines {
                 // 内联像素图片占位不是 @image meta 行：没有路径可打开，也不参与 hover。
                 if info.inline.is_some() {
                     continue;
@@ -440,7 +413,7 @@ pub(super) fn update_image_line_hits(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update_interaction_hits(
     interaction_rects: State<Arc<Vec<InteractionOptionHit>>>,
-    vm_caches: &State<Vec<VmCacheSlot>>,
+    vm_caches: &State<super::TimelineStore>,
     area_rect: Option<Rect>,
     vis_height: u16,
     scroll_y: usize,
@@ -459,7 +432,7 @@ pub(super) fn update_interaction_hits(
         let caches_read = vm_caches.read();
         for slot_index in index.visible_slots(scroll_y, vis_height as usize) {
             let slot = &caches_read[slot_index];
-            let Some(il) = &slot.interaction else {
+            let Some(il) = slot.entry.interaction() else {
                 continue;
             };
             {

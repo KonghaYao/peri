@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use fluent::FluentResource;
 use fluent_bundle::{FluentArgs, FluentBundle, FluentValue};
@@ -20,14 +21,14 @@ pub fn init(lang: Option<&str>) {
     LC.with(|lc| *lc.borrow_mut() = LcRegistry::new(lang));
 }
 
-pub(crate) fn current_language() -> String {
-    LC.with(|lc| lc.borrow().current_lang().to_owned())
+pub(crate) fn current_language() -> Arc<str> {
+    LC.with(|lc| Arc::clone(&lc.borrow().current_lang))
 }
 
 /// Use the UI locale while calculating layout on a bridge worker. Restore that thread's
 /// own locale afterwards, including during unwinding. This doesn't publish a language change.
 pub(crate) fn with_language<T>(lang: &str, render: impl FnOnce() -> T) -> Option<T> {
-    struct Restore(String);
+    struct Restore(Arc<str>);
     impl Drop for Restore {
         fn drop(&mut self) {
             LC.with(|lc| {
@@ -36,7 +37,7 @@ pub(crate) fn with_language<T>(lang: &str, render: impl FnOnce() -> T) -> Option
         }
     }
     let previous = current_language();
-    if previous == lang {
+    if previous.as_ref() == lang {
         return Some(render());
     }
     LC.with(|lc| lc.borrow_mut().switch(lang)).ok()?;
@@ -70,7 +71,7 @@ pub fn tr_args(key: &str, args: &[(String, FluentValue<'_>)]) -> String {
 // ---------------------------------------------------------------------------
 
 pub struct LcRegistry {
-    current_lang: String,
+    current_lang: Arc<str>,
     bundles: HashMap<String, FluentBundle<FluentResource>>,
 }
 
@@ -91,7 +92,7 @@ impl LcRegistry {
         };
 
         Self {
-            current_lang,
+            current_lang: current_lang.into(),
             bundles,
         }
     }
@@ -127,7 +128,7 @@ impl LcRegistry {
         if let Some(value) = self.format_in_bundle(&self.current_lang, key, args) {
             return value;
         }
-        if self.current_lang != "en"
+        if self.current_lang.as_ref() != "en"
             && let Some(value) = self.format_in_bundle("en", key, args)
         {
             return value;
@@ -154,7 +155,7 @@ impl LcRegistry {
 
     pub fn switch(&mut self, lang: &str) -> anyhow::Result<()> {
         if self.bundles.contains_key(lang) {
-            self.current_lang = lang.to_string();
+            self.current_lang = Arc::from(lang);
             Ok(())
         } else {
             Err(anyhow::anyhow!("unsupported language: {}", lang))
@@ -167,7 +168,7 @@ impl LcRegistry {
 
     #[must_use]
     pub fn current_lang(&self) -> &str {
-        self.current_lang.as_str()
+        self.current_lang.as_ref()
     }
 }
 

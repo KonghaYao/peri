@@ -9,14 +9,13 @@
 #![allow(clippy::needless_update)]
 
 use super::footer;
-use super::genui_action::{self, GenUiButtonHit, PressedGenuiKey, PressedOverlay};
+use super::genui_action::{self, PressedGenuiKey, PressedOverlay};
 use super::handlers;
 use super::hits;
 use super::props;
 use super::render;
 use super::scroll;
 use super::selection;
-use super::transcript;
 use super::vm_cache;
 
 use std::sync::Arc;
@@ -24,15 +23,11 @@ use std::sync::Arc;
 use crate::kit::text_selection::TextSelection;
 
 use crate::kit::welcome::Welcome;
-use peri_theme::atoms::{PALETTE_ATOM, THEME_ATOM};
+use peri_theme::atoms::THEME_ATOM;
 use ratatui_kit::prelude::*;
-use ratatui_kit::ratatui::layout::Constraint;
-use ratatui_kit::ratatui::layout::Direction;
-use ratatui_kit::ratatui::layout::Position;
+use ratatui_kit::ratatui::layout::{Constraint, Direction, Position, Rect};
 use ratatui_kit::ratatui::style::Modifier;
-use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
-use ratatui_kit::ratatui::text::Span;
 use ratatui_kit::ratatui::text::Text as RatText;
 use ratatui_kit::ratatui::widgets::Block;
 use ratatui_kit::ratatui::widgets::Padding;
@@ -44,14 +39,9 @@ pub(crate) fn measure_synthetic_wrap(lines: &[Line<'static>], width: u16) {
     let _ = selection::build_wrap_map(lines, width);
 }
 
-use self::hits::CopyButtonHit;
-use self::hits::MermaidActionHit;
-use self::hits::MermaidHScrollHit;
-
 use self::hits::ImageLineHit;
 use self::hits::InteractionOptionHit;
 
-use self::vm_cache::VmCacheSlot;
 use self::vm_cache::total_visual_rows;
 
 use super::mermaid_scroll::MermaidBarDrag;
@@ -61,7 +51,6 @@ use props::MessageAreaProps;
 use props::{MsgAreaTracker, ScrollbarFields, ScrollbarHook};
 
 use scroll::{DragThrottle, ScrollbarDragState};
-use selection::WrappedLineInfo;
 
 // ── 组件 ──────────────────────────────────────────────────────────────────
 
@@ -72,17 +61,12 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     let view_models = hooks.use_atom(&VIEW_MODELS);
     let acp_state = hooks.use_atom(&crate::kit::atoms::ACP_STATE);
     let todo_atom = hooks.use_atom(&crate::kit::atoms::TODO_ITEMS);
-    hooks.use_atom(&LANG_VERSION);
-    // 订阅 PALETTE_ATOM / THEME_ATOM：主题切换时触发 MessageArea 重渲染，
-    // palette_key 同时包含 Markdown palette 与 code block 的 surface.sunken，
-    // 确保所有 Markdown 色值随主题更新。
-    let _palette = hooks.use_atom(&PALETTE_ATOM);
-    let theme = hooks.use_atom(&peri_theme::atoms::THEME_ATOM);
+    let language = hooks.use_atom(&LANG_VERSION);
+    let theme = hooks.use_atom(&THEME_ATOM);
     // 订阅 TERMINAL_CAPS：NO_COLOR 时选区/焦点改用非颜色 modifier；颜色本身
     // 由 AppShell 根 hook 在整帧绘制后统一剥离（§12 单点，见 kit::no_color）。
     // 启动时探测一次后不再变化；订阅仅为语义完整（切换不重渲染也无副作用）。
-    let caps = hooks.use_atom(&crate::kit::atoms::TERMINAL_CAPS);
-    let strip_color = !caps.read().color;
+    hooks.use_atom(&crate::kit::atoms::TERMINAL_CAPS);
     // 订阅 IMAGE_HOVER：Moved handler 写入时触发消息区重渲染（hover 行
     // 绝对路径显示/清除）。读取仍在渲染 body 视口循环（读副本，G3 视口级）。
     hooks.use_atom(&IMAGE_HOVER);
@@ -114,11 +98,10 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     let vm_generation = snapshot.generation;
 
     // ── 按 VM 分片的渲染缓存 ──────────────────────────────────────────────────
-    // vm_caches 与 snapshot.items 长度对齐，每个 slot 缓存一个 VM 的 lines + wrap_map。
+    // transcript 与 snapshot.items 长度对齐，每个 slot 缓存一个 VM 的 lines + wrap_map。
     // [TRAP] write_no_update 必须用——ratatui-kit ReactiveMutRef::Drop 无条件 wake()，
     // render body 内 write 会自激回路 100% CPU。
-    let vm_caches: State<Vec<VmCacheSlot>> = hooks.use_state(Vec::new);
-    let transcript = hooks.use_state(transcript::Transcript::default);
+    let transcript = hooks.use_state(super::TimelineStore::default);
 
     // ── Footer 行预计算：必须在 empty 分支之前调用，确保所有 hook 顺序一致 ──
     // keepgoing 防抖：KEEPGOING_BLOCKED_UNTIL 内的时间未过期 → 按钮禁用样式渲染
@@ -145,13 +128,11 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     // （handler 闭包捕获的是 State 句柄而非帧快照，滚动后坐标仍正确）
     let keepgoing_rect = hooks.use_state(|| Option::<(u16, u16, u16)>::None);
     // md 复制按钮屏幕点击区域（每帧更新，点击 handler 实时读取——同上）
-    let copy_buttons = hooks.use_state(Arc::<Vec<CopyButtonHit>>::default);
+    let rich_hits = hooks.use_state(super::surface_interaction::RichHits::default);
     // Mermaid「查看图」命中区 + Tab 选中动作（Mermaid/内联图片稳定身份）。
-    let mermaid_actions = hooks.use_state(Arc::<Vec<MermaidActionHit>>::default);
     let action_selection =
         hooks.use_state(|| Option::<(usize, super::transcript_action::TranscriptAction)>::None);
     // Mermaid 帧横向视口：每帧命中（条拖拽/滚轮）与拖拽态、重绘 tick。
-    let mermaid_h_hits = hooks.use_state(Arc::<Vec<MermaidHScrollHit>>::default);
     let mermaid_h_drag = hooks.use_state(|| Option::<MermaidBarDrag>::None);
     let mermaid_h_tick = hooks.use_state(|| 0u64);
     // [T4 §4] @image 行屏幕点击/hover 热区（每帧由渲染 body 更新，点击与
@@ -165,10 +146,9 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     let inline_press = hooks.use_state(|| Option::<super::inline_image_hit::InlinePress>::None);
     let _inline_draw = hooks
         .use_hook(|| super::inline_image_draw::InlineImageDrawHook::new(inline_frame, inline_hits));
-    let genui_rects = hooks.use_state(Arc::<Vec<GenUiButtonHit>>::default);
     let pressed_genui = hooks.use_state(|| Option::<PressedGenuiKey>::None);
     let pressed_overlay = hooks.use_hook(|| PressedOverlay {
-        hits: genui_rects,
+        hits: rich_hits,
         pressed: pressed_genui,
         area: area_rect,
     });
@@ -222,20 +202,20 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
 
     let vis_height = area_rect.map(|r| r.height).unwrap_or(60).max(1);
 
-    let anim_frame = peri_time::now_wall()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64 / 100)
-        .unwrap_or(0);
     let items_len = snapshot.items.len();
-    let context = crate::kit::entry_render_cache::EntryRenderContext {
-        theme: Arc::clone(&theme.read()),
-        language: LANG_VERSION.get(),
-        surface: crate::kit::entry_render_cache::EntrySurface::Message,
-        occurrence: BRIDGE_RESET_COUNTER.get(),
+    let context = crate::kit::entry_render_cache::EntryRenderContext::capture(
+        Arc::clone(&theme.read()),
+        *language.read(),
+        crate::kit::entry_render_cache::EntrySurface::Message,
+        BRIDGE_RESET_COUNTER.get(),
         // 图片行预算取消息区**分配高度**（上一帧 `MsgAreaTracker`），不扣「新输出」
         // 提示条——提示条只参与当帧裁剪，开关它不得让缩略图跨预算阈值抖动。
-        image_area_height: vis_height,
-    };
+        vis_height,
+    );
+    let anim_frame = context.env.frame;
+    let caps = context.env.caps;
+    let semantic = context.env.theme.semantic;
+    let reset_generation = context.occurrence;
     self::vm_cache::trace_phase(
         "preparation",
         frame_t0,
@@ -243,7 +223,6 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     );
     let prepare_wait = peri_time::monotonic_now();
     let mut transcript_guard = transcript.write_no_update();
-    let mut caches_guard = vm_caches.write_no_update();
     let prepare_acquired = peri_time::monotonic_now();
     vm_cache::trace_elapsed(
         "prepare-lock-wait",
@@ -254,22 +233,20 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     let slot_index = transcript_guard.prepare(
         &snapshot,
         &publication,
-        &mut caches_guard,
         grid,
         vis_width,
         context,
         anim_frame,
-        BRIDGE_RESET_COUNTER.get(),
+        reset_generation,
         scroll_state.read().offset(),
         vis_height as usize,
     );
     let prepare_end = peri_time::monotonic_now();
-    *anchor_slot_state.write_no_update() = transcript_guard.anchor();
+    *anchor_slot_state.write_no_update() = transcript_guard.layout.anchor();
     // [REQ-C01-3 / A20] 本次发布的重定位结果（一次性；`prepare` 内完成身份重定位，
     // 见 `viewport_anchor`）。取走后交给并入分支消费。
-    let prepend_relocation = transcript_guard.take_prepend_relocation();
-    let reflow_relocation = transcript_guard.take_reflow_relocation();
-    drop(caches_guard);
+    let prepend_relocation = transcript_guard.layout.take_prepend_relocation();
+    let reflow_relocation = transcript_guard.layout.take_reflow_relocation();
     drop(transcript_guard);
     let t_rebuild = peri_time::monotonic_now();
     vm_cache::trace_elapsed(
@@ -316,19 +293,18 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
 
     handlers::register_keepgoing_click(&mut hooks, keepgoing_rect);
 
-    handlers::register_copy_click(&mut hooks, copy_buttons, view_models);
-
-    handlers::register_mermaid_action_click(
+    super::surface_interaction::register_main_click(
         &mut hooks,
-        mermaid_actions,
+        rich_hits,
         view_models,
-        vm_caches,
+        transcript,
+        pressed_genui,
         action_selection,
     );
 
     super::mermaid_scroll::register_mermaid_hscroll_events(
         &mut hooks,
-        mermaid_h_hits,
+        rich_hits,
         mermaid_h_drag,
         mermaid_h_tick,
     );
@@ -350,7 +326,6 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     handlers::register_interaction_option_click(&mut hooks, interaction_rects, view_models);
 
     handlers::register_image_click(&mut hooks, image_rects, view_models);
-    genui_action::register_click(&mut hooks, genui_rects, view_models, pressed_genui);
 
     handlers::register_image_hover(&mut hooks, image_rects, image_preview_hover_gate);
 
@@ -362,7 +337,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         inline_press,
         scroll_state,
         follow_bottom,
-        vm_caches,
+        transcript,
         gesture,
         area_rect,
     );
@@ -371,7 +346,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         &mut hooks,
         follow_bottom,
         scroll_state,
-        vm_caches,
+        transcript,
     );
 
     // [S2 单一事实源] FOCUSED_ENTRY 订阅（hook 声明必须在 handler 之前，hook
@@ -410,7 +385,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     handlers::register_keyboard_nav(
         &mut hooks,
         interaction_option,
-        vm_caches,
+        transcript,
         action_selection,
         mermaid_h_tick,
         scroll_state,
@@ -473,54 +448,21 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
             vm_generation,
             is_loading,
             total_visual_rows,
-            vis_height,
+            (vis_height, grid),
             loading_epoch,
             bridge_reset_counter,
         ),
     );
 
-    // 内联图片调度（effect 边界——render body 只查表，不读文件不起线程）：
-    // 只扫描当前可见 slot；请求去重/尺寸键/陈旧代理由 inline_image 缓存负责。
-    // deps 含可见范围、正文宽度、消息区高度与 `cell_px`：resize/字体变化时重扫。
-    //
-    // 图片完成不再在 effect 里直接淘汰缓存：那会把「旧布局」一起丢掉，下一帧
-    // 无法按正文源位置捕获阅读锚点。是否重排由 `Transcript::prepare` 在旧布局
-    // 仍在位时按 `vm_image_signature` 核对，只有实际尺寸/展示状态变化才重建。
-    let inline_image_visible =
-        slot_index.visible_slots(scroll_state.read().offset(), vis_height as usize);
-    let inline_image_start = inline_image_visible.start;
-    let inline_image_end = inline_image_visible.end;
-    let inline_image_content_cols = u16::try_from(grid.content_width()).unwrap_or(u16::MAX);
-    let inline_image_process_cols = u16::try_from(grid.process_content_width()).unwrap_or(u16::MAX);
-    let inline_image_area_height = vis_height;
-    let inline_image_revision = crate::kit::image_view::revision();
-    {
-        let snapshot = snapshot.clone();
-        hooks.use_effect(
-            move || {
-                for slot in inline_image_start..inline_image_end {
-                    if let Some(vm) = snapshot.items.get(slot) {
-                        crate::kit::inline_image::request_vm_images(
-                            vm,
-                            inline_image_content_cols,
-                            inline_image_process_cols,
-                            inline_image_area_height,
-                        );
-                    }
-                }
-            },
-            (
-                vm_generation,
-                inline_image_start,
-                inline_image_end,
-                inline_image_content_cols,
-                inline_image_process_cols,
-                inline_image_area_height,
-                inline_image_revision,
-                crate::kit::image_preview::cell_pixel_size(),
-            ),
-        );
-    }
+    crate::kit::inline_image::register_visible_requests(
+        &mut hooks,
+        Some((
+            &slot_index,
+            vm_generation,
+            scroll_state.read().offset(),
+            usize::from(vis_height),
+        )),
+    );
 
     if empty {
         // 重置滚动条字段，避免 Welcome 页面残留旧会话的滚动条
@@ -528,14 +470,12 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         // Welcome 页面无消息：清掉上一会话的内联图片放置，防止 hook 继续画像素。
         super::inline_image_draw::clear(inline_frame);
         // 清空 md 复制按钮映射——Welcome 页面无消息，防止点击残留按钮复制已消失内容
-        *copy_buttons.write_no_update() = Arc::new(Vec::new());
+        *rich_hits.write_no_update() = Default::default();
         // 清空 @image 行热区映射（同 copy_buttons——Welcome 页面无消息可点）
         *image_rects.write_no_update() = Arc::new(Vec::new());
-        *genui_rects.write_no_update() = Arc::new(Vec::new());
         *pressed_genui.write_no_update() = None;
         // 清空 Mermaid 横向条命中与拖拽态（同上——Welcome 页面无图可平移，
         // 残留命中会消费点击并启动不可见拖拽）。
-        *mermaid_h_hits.write_no_update() = Arc::new(Vec::new());
         *mermaid_h_drag.write_no_update() = None;
         if let Some(lines) = brewed_lines {
             return element!(
@@ -574,10 +514,6 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     // highlight：视口内选区行用 sel_bg 背景。不再缓存 highlight 结果——视口裁剪后
     // 只有 ~60 行，highlight 成本可忽略。Drag 期间频繁跨逻辑行变化也不会卡。
     //
-    // [DEBUG] PERI_NO_HIGHLIGHT=1 紧急回退——完全不进入 highlight 路径。
-    let no_highlight = std::env::var("PERI_NO_HIGHLIGHT")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
 
     // clamp scroll_y 不超过 max_scroll（替代 ScrollView 渲染时的 clamp）
     let max_scroll = viewport_policy::max_scroll(total_visual_rows, vis_height as usize);
@@ -632,72 +568,38 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     }
 
     let warm_start = peri_time::monotonic_now();
-    let slot_index = transcript.write_no_update().warm_visible(
-        &snapshot,
-        &mut vm_caches.write_no_update(),
-        scroll_y,
-        vp_height,
-    );
+    let slot_index = transcript
+        .write_no_update()
+        .warm_visible(&snapshot, scroll_y, vp_height);
     self::vm_cache::trace_phase(
         "viewport-warm",
         warm_start,
         Some("includes-local-cache-locks"),
     );
-    let genui_hits = area_rect.map_or_else(Vec::new, |area| {
-        genui_action::button_hits(
-            &vm_caches.read(),
-            &snapshot,
-            area,
-            vp_height as u16,
-            scroll_y,
-            &slot_index,
-        )
+    let frame_hits = area_rect.map_or_else(Default::default, |area| {
+        let content = super::artifact_hits::content_area(area);
+        super::surface_interaction::RichHits::collect(super::surface_interaction::SurfaceFrame {
+            slots: &transcript.read(),
+            index: &slot_index,
+            snapshot: &snapshot,
+            grid,
+            top: scroll_y,
+            area: Rect {
+                height: content.height.min(vp_height as u16),
+                ..content
+            },
+        })
     });
-    genui_action::validate_press(pressed_genui, &genui_hits);
-    *genui_rects.write_no_update() = Arc::new(genui_hits);
+    genui_action::validate_press(pressed_genui, &frame_hits.genui);
+    *rich_hits.write_no_update() = frame_hits;
     drop(snapshot);
     if vm_cache::render_timing_enabled() {
-        let transcript_guard = transcript.read();
-        tracing::info!(target: "perf.render", generation = vm_generation,
-            scanned = transcript_guard.scanned_slots, updated = transcript_guard.updated_slots,
-            evicted = transcript_guard.evictions, retained_bytes = transcript_guard.retained_bytes(),
-            invalidation = transcript_guard.invalidation, "transcript-work");
+        transcript.read().layout.trace_work("main", vm_generation);
     }
-
-    hits::update_copy_button_hits(
-        copy_buttons,
-        &vm_caches,
-        &view_models,
-        area_rect,
-        vp_height as u16,
-        scroll_y,
-        &slot_index,
-        grid,
-    );
-
-    hits::update_mermaid_action_hits(
-        mermaid_actions,
-        &vm_caches,
-        &view_models,
-        area_rect,
-        vp_height as u16,
-        scroll_y,
-        &slot_index,
-        grid,
-    );
-
-    hits::update_mermaid_hscroll_hits(
-        mermaid_h_hits,
-        &vm_caches,
-        &slot_index,
-        area_rect,
-        vp_height as u16,
-        scroll_y,
-    );
 
     hits::update_image_line_hits(
         image_rects,
-        &vm_caches,
+        &transcript,
         area_rect,
         vp_height as u16,
         scroll_y,
@@ -710,7 +612,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     {
         let vis_height = u16::try_from(vp_height).unwrap_or(u16::MAX);
         let placements = {
-            let caches = vm_caches.read();
+            let caches = transcript.read();
             super::inline_image_hit::publish_snapshot(
                 &caches,
                 scroll_y,
@@ -724,7 +626,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
 
     let interaction_highlight: Option<(usize, usize)> = hits::update_interaction_hits(
         interaction_rects,
-        &vm_caches,
+        &transcript,
         area_rect,
         vp_height as u16,
         scroll_y,
@@ -734,42 +636,6 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     );
 
     // core_total_visual_rows 在前面拼接 wrap_map 时算出，直接复用。
-
-    // 选区范围（字符级）：(first_logical, last_logical, sr, sc, er, ec)
-    // 视口外选区不参与 highlight，selection state 保留供复制
-    // [Why] 字符级高亮——旧版只存 (first_logical, last_logical) 整逻辑行范围，
-    // 导致整行背景色覆盖；与字符级复制提取不一致。现在保留完整 (sr, sc, er, ec)，
-    // highlight_line_in_selection 用 wrap_row_byte_starts 算 byte 范围，拆分 spans。
-    // sr/er 为视觉行（usize，内容可超 65535 视觉行），sc/ec 为视觉列（u16）。
-    let sel_bounds: Option<(usize, usize, usize, u16, usize, u16)> = if !no_highlight {
-        let sel = text_sel.read();
-        // [F5] 起点优先按稳定身份解析（历史前插后视觉行号改变，内容身份不变）；
-        // 身份认不出时不显示过期高亮，下一次事件会明确取消选区。
-        if let Some(((sr, sc), (er, ec))) = selection::resolved_bounds(&slot_index, &sel) {
-            // Clamp sr/er 到 wrap_map 视觉范围内（footer 区域无 wrap_map）
-            let max_visual = slot_index.total_visual().saturating_sub(1);
-            let sr_c = sr.min(max_visual);
-            let er_c = er.min(max_visual);
-            match (
-                slot_index.visual_lookup(sr_c),
-                slot_index.visual_lookup(er_c),
-            ) {
-                (Some(f), Some(l)) => Some((
-                    f.global_logical.min(l.global_logical),
-                    f.global_logical.max(l.global_logical),
-                    sr_c,
-                    sc,
-                    er_c,
-                    ec,
-                )),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
 
     // 视口对应的 core 逻辑行范围 + 首行视觉偏移
     let (vp_core_start, vp_core_end, vp_first_offset): (usize, usize, usize) =
@@ -787,21 +653,23 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         !empty && !footer_lines.is_empty() && scroll_y + vp_height > core_total_visual_rows;
 
     // 构建 viewport_lines：clone + highlight 视口内的 core 行，必要时附加 footer
-    let sel_bg = THEME_ATOM.state().read().semantic.surface.selection;
+    let sel_bg = semantic.surface.selection;
     // [F3] NO_COLOR 的根级整帧 pass 会剥离背景色；选区必须保留非颜色标记。
     // 有颜色时用主题 selection 背景；无色时用 REVERSED（modifier 保留，
     // 仍可在最终 Buffer 上辨识）。
-    let selection_style = if strip_color {
-        Style::default().add_modifier(Modifier::REVERSED)
-    } else {
-        Style::default().bg(sel_bg)
-    };
+    let selection_paint = selection::SelectionPaint::new(
+        &slot_index,
+        &text_sel.read(),
+        vis_width,
+        caps.color,
+        sel_bg,
+    );
     // [T4 §4] hover 状态读副本（每帧一次）：视口 post-pass 据此把命中的
     // @image meta 行替换为绝对路径 + accent 高亮（G3 视口级，不写缓存）。
     // 陈旧校验：hover 的 vm_hash 与当帧 slot 的 content_hash 不一致
     // （Rewind/Reset 后索引错位 / 内容变更）→ 不应用（防御误高亮）。
     let image_hover = {
-        let caches = vm_caches.read();
+        let caches = transcript.read();
         IMAGE_HOVER.state().read().as_ref().and_then(|h| {
             caches
                 .get(h.slot_index)
@@ -815,9 +683,6 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     // §12 状态不依赖颜色）。
     // [S2 单一事实源] 渲染读点——与仲裁同读 FOCUSED_ENTRY。
     let focus_slot = focused_entry_atom.read().as_ref().map(|f| f.slot);
-    let focus_caps = crate::kit::atoms::TERMINAL_CAPS.state();
-    let focus_border_glyph = if focus_caps.read().color { " " } else { "|" };
-    let focus_border_style = Style::default().bg(sel_bg);
     let core_len = total_logical_lines;
     let mut viewport_lines: Vec<Line<'static>> = Vec::with_capacity(
         (vp_core_end.saturating_sub(vp_core_start) + 1)
@@ -825,99 +690,40 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
             .saturating_add(footer_lines.len()),
     );
 
-    let mut materialized: Option<(usize, Arc<selection::SlotLines>)> = None;
     if scroll_y < core_total_visual_rows && vp_core_start <= vp_core_end && core_len > 0 {
         let end = vp_core_end.min(core_len - 1);
-        for i in vp_core_start..=end {
-            let in_sel = sel_bounds.is_some_and(|(f, l, _, _, _, _)| i >= f && i <= l);
-            if let Some(lookup) = slot_index.logical_lookup(i) {
-                let entry = WrappedLineInfo {
-                    logical_idx: i,
-                    visual_start: lookup.global_visual_start,
-                    visual_end: lookup.global_visual_end,
-                    slot_index: lookup.slot_index,
-                };
-                let local_idx = lookup.local_logical;
-                if materialized
-                    .as_ref()
-                    .is_none_or(|(slot, _)| *slot != lookup.slot_index)
-                {
-                    materialized = Some((
-                        lookup.slot_index,
-                        slot_index
-                            .materialize(lookup.slot_index)
-                            .expect("logical lookup identifies a materializable transcript slot"),
-                    ));
-                }
-                let line = materialized
-                    .as_ref()
-                    .expect("the current slot was materialized before reading its lines")
-                    .1
-                    .line(local_idx)
-                    .expect("logical lookup returns a line within its materialized slot");
-                let mut out = if in_sel {
-                    let (_, _, sr, sc, er, ec) =
-                        sel_bounds.expect("in_sel is true only when selection bounds are present");
-                    selection::highlight_line_in_selection(
-                        line,
-                        &entry,
-                        sr,
-                        er,
-                        sc,
-                        ec,
-                        vis_width,
-                        selection_style,
-                    )
-                } else {
-                    line.clone()
-                };
-                // [T4 §4] @image hover 视觉 post-pass：命中行替换为绝对路径 +
-                // accent 高亮。按 (slot_index, logical_idx) 定位——滚动后 hover
-                // 高亮跟随行移动，不依赖鼠标位置。
-                if let Some(h) = image_hover.as_ref()
-                    && entry.slot_index == h.slot_index
-                    && local_idx == h.logical_idx
-                {
-                    let hover_sem = THEME_ATOM.state().read().semantic;
-                    out = render::render_image_hover_line(h, &grid, &hover_sem);
-                }
-                // [Slice 3] focus 视觉 post-pass——替换首列 outer 空 cell
-                // （渲染层约定：非空行首 span 恒为裸空格 outer cell）。
-                if focus_slot == Some(entry.slot_index)
-                    && let Some(first) = out.spans.first_mut()
-                    && first.content.as_ref() == " "
-                    && first.style == Style::default()
-                {
-                    *first = Span::styled(focus_border_glyph, focus_border_style);
-                }
-                // [Slice 4 §6.8] interaction「当前项」高亮：焦点 slot 的当前
-                // option 行（§9：selection bg + border + bold——border 是选项
-                // 静态 `[ ]` 外框，bg + bold 在此应用）。
-                if interaction_highlight == Some((entry.slot_index, local_idx))
-                    && !out.spans.is_empty()
-                {
-                    out.style = out.style.bg(sel_bg).add_modifier(Modifier::BOLD);
-                }
-                viewport_lines.push(out);
+        slot_index.visit_lines(vp_core_start..=end, |lookup, line| {
+            let local_idx = lookup.local_logical;
+            let mut out = selection_paint.line(&lookup, line);
+            // [T4 §4] @image hover 视觉 post-pass：命中行替换为绝对路径 +
+            // accent 高亮。按 (slot_index, logical_idx) 定位——滚动后 hover
+            // 高亮跟随行移动，不依赖鼠标位置。
+            if let Some(h) = image_hover.as_ref()
+                && lookup.slot_index == h.slot_index
+                && local_idx == h.logical_idx
+            {
+                out = render::render_image_hover_line(h, &grid, &semantic);
             }
-        }
+            // [Slice 3] focus 视觉 post-pass——替换首列 outer 空 cell
+            // （渲染层约定：非空行首 span 恒为裸空格 outer cell）。
+            if focus_slot == Some(lookup.slot_index) {
+                selection::mark_entry_focus(&mut out, caps.color, sel_bg);
+            }
+            // [Slice 4 §6.8] interaction「当前项」高亮：焦点 slot 的当前
+            // option 行（§9：selection bg + border + bold——border 是选项
+            // 静态 `[ ]` 外框，bg + bold 在此应用）。
+            if interaction_highlight == Some((lookup.slot_index, local_idx))
+                && !out.spans.is_empty()
+            {
+                out.style = out.style.bg(sel_bg).add_modifier(Modifier::BOLD);
+            }
+            viewport_lines.push(out);
+        });
     }
 
     // 指示器是固定视口 chrome，不参与正文折行/scroll；绘制与点击共用末行。
-    let new_output_line = if new_output_active {
-        let arrow = if caps.read().unicode { "\u{2193}" } else { "v" };
-        let sem = THEME_ATOM.state().read().semantic;
-        let mut spans = vec![Span::raw(" ".repeat(grid.first_prefix_width()))];
-        spans.push(Span::styled(
-            format!("{arrow} {}", crate::i18n::tr("msg-new-output")),
-            Style::default()
-                .fg(sem.status.running)
-                .add_modifier(Modifier::BOLD),
-        ));
-        Some(Line::from(spans))
-    } else {
-        None
-    };
+    let new_output_line = new_output_active
+        .then(|| super::new_output_line(grid, caps.unicode, semantic.status.running));
     *new_output_rect.write_no_update() = area_rect
         .filter(|area| new_output_active && area.height > 0)
         .map(|area| (area.bottom() - 1, area.x, area.right()));

@@ -1,7 +1,7 @@
+use crate::kit::entry_render_cache::RenderEnv;
 use crate::kit::message_area::grid::GridSpec;
 use crate::kit::tui_render_unit::{TuiDivider, TuiNoteLevel, TuiSystemNote, TuiTodoSummary};
 
-use peri_theme::atoms::THEME_ATOM;
 use ratatui_kit::ratatui::style::{Color, Modifier, Style};
 use ratatui_kit::ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -16,10 +16,11 @@ use unicode_width::UnicodeWidthStr;
 /// 全部行属过程区（§7 sysnote = 过程/过程）：首行符号占左缘标记列，正文列与
 /// 续行同列（§3/§4），宽度预算同步收窄为 `process_content_width()`（§8 右缘不动）。
 pub(super) fn render_system_note_lines(
+    env: &RenderEnv,
     data: &TuiSystemNote,
     grid: &GridSpec,
 ) -> Vec<Line<'static>> {
-    let sem = THEME_ATOM.state().read().semantic;
+    let sem = env.theme.semantic;
     if data.level == TuiNoteLevel::Error {
         return super::error::preview_lines(&data.text, grid.process_content_width(), 3)
             .into_iter()
@@ -30,14 +31,15 @@ pub(super) fn render_system_note_lines(
                         .fg(sem.status.error)
                         .add_modifier(Modifier::BOLD);
                     let mut spans = super::helpers::process_first_prefix(
+                        env,
                         grid,
-                        super::helpers::sym().error,
+                        super::helpers::sym(env).error,
                         style,
                     );
                     if grid.is_narrow() {
                         // Narrow 回退形态把符号位降级为 bullet（§11）；错误行保留
                         // `×`——错误信号优先于窄屏降级。
-                        spans[1] = Span::styled(super::helpers::sym().error, style);
+                        spans[1] = Span::styled(super::helpers::sym(env).error, style);
                     }
                     spans
                 } else {
@@ -74,6 +76,7 @@ pub(super) fn render_system_note_lines(
             // 左缘标记列 `│` + 正文（与 reasoning 摘要同形），不填充行尾。
             let label = clean.first().cloned().unwrap_or_default();
             let mut spans = super::helpers::process_first_prefix(
+                env,
                 grid,
                 "\u{2502}",
                 Style::default().fg(sem.text.dim),
@@ -85,23 +88,24 @@ pub(super) fn render_system_note_lines(
             vec![Line::from(spans)]
         }
         TuiNoteLevel::Warning => {
-            let (symbol, color) = (super::helpers::sym().warning, sem.status.warning);
-            render_note_lines(grid, symbol, color, &clean)
+            let (symbol, color) = (super::helpers::sym(env).warning, sem.status.warning);
+            render_note_lines(env, grid, symbol, color, &clean)
         }
         TuiNoteLevel::Error => {
-            let (symbol, color) = (super::helpers::sym().error, sem.status.error);
-            render_note_lines(grid, symbol, color, &clean)
+            let (symbol, color) = (super::helpers::sym(env).error, sem.status.error);
+            render_note_lines(env, grid, symbol, color, &clean)
         }
     }
 }
 
 fn render_note_lines(
+    env: &RenderEnv,
     grid: &GridSpec,
     symbol: &str,
     color: Color,
     clean: &[String],
 ) -> Vec<Line<'static>> {
-    let sem = THEME_ATOM.state().read().semantic;
+    let sem = env.theme.semantic;
     let mut lines = Vec::new();
     {
         let iteration_items = clean.iter().enumerate();
@@ -111,6 +115,7 @@ fn render_note_lines(
             }
             let mut spans = if i == 0 {
                 super::helpers::process_first_prefix(
+                    env,
                     grid,
                     symbol,
                     Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -129,6 +134,7 @@ fn render_note_lines(
     if lines.is_empty() {
         // 空 note 兜底：至少渲染一条符号行
         lines.push(Line::from(super::helpers::process_first_prefix(
+            env,
             grid,
             symbol,
             Style::default().fg(color),
@@ -139,8 +145,8 @@ fn render_note_lines(
 
 /// Turn boundary: the left timeline joins the rule at `├`, then the rule
 /// crosses the gap and fills the content columns.
-fn divider_with_label_line(grid: &GridSpec, label: &str) -> Line<'static> {
-    let sem = THEME_ATOM.state().read().semantic;
+fn divider_with_label_line(env: &RenderEnv, grid: &GridSpec, label: &str) -> Line<'static> {
+    let sem = env.theme.semantic;
     let content = grid.content_width();
     let inner = match label {
         "" => "\u{2500}\u{2500}".to_string(),
@@ -163,19 +169,28 @@ fn divider_with_label_line(grid: &GridSpec, label: &str) -> Line<'static> {
 }
 
 /// The rule is the only row before the next user prompt.
-pub(super) fn render_divider_lines(data: &TuiDivider, grid: &GridSpec) -> Vec<Line<'static>> {
+pub(super) fn render_divider_lines(
+    env: &RenderEnv,
+    data: &TuiDivider,
+    grid: &GridSpec,
+) -> Vec<Line<'static>> {
     let label = data.label.as_deref().unwrap_or("");
-    vec![divider_with_label_line(grid, label)]
+    vec![divider_with_label_line(env, grid, label)]
 }
 
 /// §6.9 Todo 进度摘要行：`[◼][gap]{3/7 tasks · Running tests}`（过程区首行形态）。
 pub(super) fn render_todo_summary_lines(
+    env: &RenderEnv,
     data: &TuiTodoSummary,
     grid: &GridSpec,
 ) -> Vec<Line<'static>> {
-    let sem = THEME_ATOM.state().read().semantic;
-    let mut spans =
-        super::helpers::process_first_prefix(grid, "\u{25fc}", Style::default().fg(sem.accent));
+    let sem = env.theme.semantic;
+    let mut spans = super::helpers::process_first_prefix(
+        env,
+        grid,
+        "\u{25fc}",
+        Style::default().fg(sem.accent),
+    );
     spans.push(Span::styled(
         crate::truncate::truncate_to_width(&data.text, grid.process_content_width()),
         Style::default().fg(sem.text.muted),

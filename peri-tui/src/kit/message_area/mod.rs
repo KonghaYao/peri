@@ -23,6 +23,9 @@ pub(crate) mod render;
 pub(crate) mod scroll;
 pub(crate) mod selection;
 mod slot_index;
+pub(crate) mod surface_interaction;
+mod text_reflow;
+mod timeline_store;
 mod transcript;
 mod transcript_action;
 mod viewport_anchor;
@@ -30,8 +33,10 @@ pub(crate) mod viewport_policy;
 mod vm_cache_slot;
 
 use self::slot_index as transcript_index;
+pub(crate) use self::slot_index::SlotIndex;
 use self::vm_cache_slot as vm_cache;
-pub(crate) use transcript::zone_transition;
+pub(crate) use entry_nav::apply_fold_override;
+pub(crate) use timeline_store::TimelineStore;
 
 #[cfg(test)]
 #[path = "center_band_test.rs"]
@@ -86,8 +91,8 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use self::entry_nav::{
-    apply_fold_override, apply_fold_toggle, apply_group_member_toggle, cycle_interaction_option,
-    entry_click_decision, pending_interaction_of, set_entry_focus,
+    apply_fold_toggle, apply_group_member_toggle, cycle_interaction_option, entry_click_decision,
+    pending_interaction_of, set_entry_focus,
 };
 #[cfg(test)]
 use self::handlers::{ImagePreviewHoverGate, schedule_image_preview_hover};
@@ -125,11 +130,10 @@ use scroll::GesturePending;
 mod message_area;
 pub use message_area::*;
 
-pub(crate) use self::genui_action::dispatch_action as dispatch_genui_action;
 pub(crate) use self::hits::ImageHoverState;
 pub(crate) use self::inline_image_draw::clear_action as clear_inline_image_action;
-pub(crate) use footer::hash_todo_items;
 pub use footer::{TodoItem, TodoStatus};
+pub(crate) use footer::{hash_todo_items, new_output_line};
 pub use props::MessageAreaProps;
 #[cfg(test)]
 pub(crate) use selection::run_synthetic_slot_index;

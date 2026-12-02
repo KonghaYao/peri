@@ -44,6 +44,8 @@ impl TranscriptAction {
 /// Mermaid 先于图片（稳定排序保留插入顺序）。
 pub(super) fn action_sequence(slot_index: usize, cache: &VmCacheSlot) -> Vec<TranscriptAction> {
     let mut entries: Vec<(usize, TranscriptAction)> = cache
+        .entry
+        .artifacts
         .mermaid_fences
         .iter()
         .enumerate()
@@ -51,6 +53,8 @@ pub(super) fn action_sequence(slot_index: usize, cache: &VmCacheSlot) -> Vec<Tra
         .collect();
     entries.extend(
         cache
+            .entry
+            .artifacts
             .image_lines
             .iter()
             .filter(|info| info.inline.is_some())
@@ -73,14 +77,68 @@ pub(super) fn action_sequence(slot_index: usize, cache: &VmCacheSlot) -> Vec<Tra
 ///
 /// 当前选中项已不在序列里（内容变化/图片消失）时从首项重新开始——这是显式的
 /// 重新选择（下一次 Enter 只打开刚刚标记的项），不会静默落到同序号的其他图片。
-pub(super) fn cycle_action(
-    sequence: &[TranscriptAction],
-    current: Option<TranscriptAction>,
-) -> Option<TranscriptAction> {
+pub(super) fn cycle_action<T: Copy + PartialEq>(sequence: &[T], current: Option<T>) -> Option<T> {
     let current_index =
         current.and_then(|current| sequence.iter().position(|action| *action == current));
     crate::kit::mermaid::next_action(sequence.len(), current_index)
         .and_then(|index| sequence.get(index).copied())
+}
+
+pub(super) fn image_source(
+    slot: usize,
+    action: TranscriptAction,
+    caches: &[VmCacheSlot],
+) -> Option<crate::kit::image_viewer::ViewerSourceId> {
+    let key = action.image_key()?;
+    let cache = caches.get(slot)?;
+    if key.slot_index != slot || cache.content_hash != key.vm_hash {
+        return None;
+    }
+    cache
+        .entry
+        .artifacts
+        .image_lines
+        .iter()
+        .find(|info| info.image_ordinal == key.ordinal)
+        .and_then(|info| info.inline.as_ref())
+        .map(|placement| placement.source.clone())
+}
+
+pub(super) fn fence_for(
+    slots: &[VmCacheSlot],
+    selected: Option<(usize, TranscriptAction)>,
+) -> Option<&crate::kit::mermaid::FenceSpan> {
+    let (slot, TranscriptAction::Mermaid(index)) = selected? else {
+        return None;
+    };
+    slots.get(slot)?.entry.artifacts.mermaid_fences.get(index)
+}
+
+pub(super) fn pan_selected(
+    code: ratatui_kit::crossterm::event::KeyCode,
+    slots: &[VmCacheSlot],
+    selected: Option<(usize, TranscriptAction)>,
+) -> bool {
+    let Some(delta) = super::mermaid_scroll::mermaid_arrow_delta(code) else {
+        return false;
+    };
+    let Some(span) =
+        fence_for(slots, selected).filter(|span| crate::kit::mermaid::action_selected(&span.key))
+    else {
+        return false;
+    };
+    let Some(view) = span.h_view else {
+        return false;
+    };
+    super::mermaid_scroll::scroll_step(
+        &span.key,
+        delta,
+        view.viewport,
+        view.max_offset,
+        view.layout_width,
+        view.offset_policy,
+    );
+    true
 }
 
 /// Enter 打开选中的内联图片：写入查看器请求槽，返回是否消费。
@@ -96,30 +154,12 @@ pub(super) fn open_selected_image(
     follow_bottom: bool,
     focused: Option<&crate::kit::atoms::FocusedEntry>,
 ) -> bool {
-    let Some(key) = action.image_key() else {
-        return false;
-    };
-    if key.slot_index != slot {
-        return false;
-    }
-    let Some(cache) = caches.get(slot) else {
-        return false;
-    };
-    if cache.content_hash != key.vm_hash {
-        // 正文已变化：旧选择不再指向同一张图。
-        return false;
-    }
-    let Some(placement) = cache
-        .image_lines
-        .iter()
-        .find(|info| info.image_ordinal == key.ordinal)
-        .and_then(|info| info.inline.as_ref())
-    else {
+    let Some(source) = image_source(slot, action, caches) else {
         return false;
     };
     let restore =
         super::inline_image_hit::capture_restore(caches, scroll_y, follow_bottom, focused);
-    crate::kit::image_viewer_host::request_open(placement.source.clone(), restore);
+    crate::kit::image_viewer_host::request_open(source, restore);
     true
 }
 

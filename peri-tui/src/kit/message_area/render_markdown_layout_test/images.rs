@@ -218,7 +218,7 @@ fn test_assistant_image_uses_message_area_height_budget() {
         &grid,
         &mut md_cache,
         None,
-        EntryRenderOptions::message(ZoneTransition::None, None).with_image_area_height(30),
+        EntryRenderOptions::timeline(ZoneTransition::None, None).with_image_area_height(30),
     );
     assert_eq!(image_lines.len(), 1, "独占图片应产出一处放置");
     let placement = image_lines[0].inline.as_ref().expect("inline placement");
@@ -275,7 +275,7 @@ fn test_degraded_image_keeps_open_path_anchor() {
         &GridSpec::grid_for(80),
         &mut md_cache,
         None,
-        EntryRenderOptions::message(ZoneTransition::None, None),
+        EntryRenderOptions::timeline(ZoneTransition::None, None),
     );
     assert!(image_lines.is_empty(), "未命中的图片不产生内联放置");
     let rendered = super::all_text(&lines);

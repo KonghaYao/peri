@@ -42,6 +42,28 @@ fn persistent_update_keeps_old_layout_and_untouched_branch() {
     assert_eq!(changed_nodes(old.root.as_ref(), index.root.as_ref()), 11);
 }
 
+#[test]
+fn bulk_reflow_reuses_the_private_index_and_preserves_the_last_publication() {
+    let mut live = SlotIndex::default();
+    for pos in 0..256 {
+        let (lines, map) = slot("before", 1);
+        live.set_slot(pos, lines, &map, true);
+    }
+    let published = live.clone();
+    let (first, first_map) = slot("after", 3);
+    live.set_slot(0, first, &first_map, true);
+    let private_root = Arc::as_ptr(live.root.as_ref().unwrap());
+    for pos in 1..256 {
+        let (lines, map) = slot("after", 3);
+        live.set_slot(pos, lines, &map, true);
+        assert_eq!(Arc::as_ptr(live.root.as_ref().unwrap()), private_root);
+    }
+    assert_eq!(live.total_visual(), 768);
+    assert_eq!(published.total_visual(), 256);
+    assert_eq!(published.line(255, 0).unwrap().to_string(), "before");
+    assert_eq!(live.line(255, 0).unwrap().to_string(), "after");
+}
+
 fn changed_nodes(old: Option<&Arc<Node>>, new: Option<&Arc<Node>>) -> usize {
     match (old, new) {
         (Some(old), Some(new)) if Arc::ptr_eq(old, new) => 0,
@@ -105,4 +127,5 @@ fn saturated_height_and_viewport_bounds_do_not_wrap() {
         Some((usize::MAX - 1, usize::MAX))
     );
     assert_eq!(index.visible_slots(usize::MAX - 2, 100), 0..2);
+    assert!(index.visible_slots(usize::MAX - 2, 0).is_empty());
 }

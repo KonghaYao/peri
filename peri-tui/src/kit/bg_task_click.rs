@@ -108,8 +108,7 @@ pub fn route_bg_task_click(entry: &BgDisplayEntry) -> BgTaskClickRoute {
 pub fn apply_bg_task_click_route(route: BgTaskClickRoute) {
     match route {
         BgTaskClickRoute::SubAgent { subagent_id } => {
-            *SELECTED_SUBAGENT_ID.state().write() = Some(subagent_id);
-            crate::kit::panel_registry::open_panel(PanelKind::SubAgentDetail);
+            crate::kit::panels::subagent_detail::open_root(subagent_id);
         }
         BgTaskClickRoute::Shell { task_id } => {
             *SELECTED_BG_TASK_ID.state().write() = Some(task_id);
@@ -149,7 +148,5 @@ use crate::kit::atoms::NOTIFICATION;
 use crate::kit::atoms::Notification;
 
 use crate::kit::atoms::SELECTED_BG_TASK_ID;
-
-use crate::kit::atoms::SELECTED_SUBAGENT_ID;
 
 use crate::kit::atoms::SELECTED_WORKFLOW_RUN_ID;

@@ -172,8 +172,9 @@ fn history_page_preserves_cold_geometry_hot_lines_and_relocates_after_release() 
 fn history_page_worker_measures_exact_markdown_and_invalidates_on_resize() {
     use crate::kit::atoms::{HISTORY_PREPEND_EPOCH, VIEW_MODELS};
     use crate::kit::message_area::history_layout;
-    let context = context();
+    let mut context = context();
     crate::i18n::init(Some("zh-CN"));
+    context.env.locale = crate::i18n::current_language();
     let grid = GridSpec::grid_for(73);
     let epoch = HISTORY_PREPEND_EPOCH.get();
     let prior = VIEW_MODELS.state().read().clone();
@@ -215,7 +216,7 @@ fn history_page_worker_measures_exact_markdown_and_invalidates_on_resize() {
                     crate::i18n::init(Some("en"));
                     let page = history_layout::measure_page(base.generation, &next.items);
                     assert_eq!(
-                        crate::i18n::current_language(),
+                        crate::i18n::current_language().as_ref(),
                         "en",
                         "worker locale restored"
                     );

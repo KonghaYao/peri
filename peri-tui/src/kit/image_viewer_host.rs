@@ -41,6 +41,7 @@ static VIEWER_EPOCH: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ViewerOpenRequest {
     pub seq: u64,
+    pub detail_owner: Option<String>,
     pub source: ViewerSourceId,
     pub restore: RestoreTarget,
 }
@@ -111,9 +112,30 @@ pub(crate) fn cleanup_gate(
 
 /// 打开请求入口（事件边界）：消息区命中松手、输入区预览点击、横向溢出标签。
 pub(crate) fn request_open(source: ViewerSourceId, restore: RestoreTarget) {
+    request_for_surface(source, restore, None);
+}
+
+/// Opening an image overlays this detail surface. Its live scroll/focus state
+/// stays mounted; a child slot must never be restored in the main timeline.
+pub(crate) fn request_detail_open(source: ViewerSourceId) {
+    if let Some(owner) = crate::kit::atoms::SELECTED_SUBAGENT_ID
+        .state()
+        .read()
+        .clone()
+    {
+        request_for_surface(source, RestoreTarget::default(), Some(owner));
+    }
+}
+
+fn request_for_surface(
+    source: ViewerSourceId,
+    restore: RestoreTarget,
+    detail_owner: Option<String>,
+) {
     let seq = OPEN_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     VIEWER_OPEN_REQUEST.set(Some(ViewerOpenRequest {
         seq,
+        detail_owner,
         source,
         restore,
     }));
@@ -175,6 +197,7 @@ pub(crate) struct ViewerHost {
     /// 抢占/关闭后消费一次左键松手，禁止 click-through。
     swallow_release: bool,
     last_open_seq: u64,
+    opened_from_detail: bool,
 }
 
 impl ViewerHost {
@@ -190,6 +213,7 @@ impl ViewerHost {
             pointer_down: false,
             swallow_release: false,
             last_open_seq: 0,
+            opened_from_detail: false,
         }
     }
 
@@ -286,7 +310,11 @@ impl ViewerHost {
         bump_epoch();
         VIEWER_VISIBLE.set(false);
         self.finish_cleanup(close.cleanup);
-        close.restore
+        if std::mem::take(&mut self.opened_from_detail) {
+            None
+        } else {
+            close.restore
+        }
     }
 
     /// 消费打开请求（effect 边界）。
@@ -322,6 +350,7 @@ impl ViewerHost {
         );
         match opened {
             Some(cleanup) => {
+                self.opened_from_detail = request.detail_owner.is_some();
                 self.session = self.viewer.session();
                 self.finish_cleanup(cleanup);
                 bump_epoch();
@@ -584,9 +613,34 @@ fn inside(rect: Rect, x: u16, y: u16) -> bool {
 }
 
 /// 前景接管判定（审批/OAuth/AskUser 与向导优先）。
+fn panel_takes_over(
+    owner: Option<&str>,
+    panel: Option<crate::app::panel_types::PanelKind>,
+    selected: Option<&str>,
+) -> bool {
+    match owner {
+        Some(owner) => {
+            panel != Some(crate::app::panel_types::PanelKind::SubAgentDetail)
+                || selected != Some(owner)
+        }
+        None => panel.is_some(),
+    }
+}
+
 fn foreground_takeover() -> bool {
+    let request = VIEWER_OPEN_REQUEST.state();
+    let request = request.read();
+    let selected = crate::kit::atoms::SELECTED_SUBAGENT_ID.state();
+    let selected = selected.read();
+    let panel_takeover = panel_takes_over(
+        request
+            .as_ref()
+            .and_then(|request| request.detail_owner.as_deref()),
+        ACTIVE_PANEL.get(),
+        selected.as_deref(),
+    );
     POPUP_KIND.state().read().is_some()
-        || ACTIVE_PANEL.state().read().is_some()
+        || panel_takeover
         || HITL_PENDING.state().read().is_some()
         || ASK_USER_PENDING.state().read().is_some()
         || OAUTH_INFO.state().read().is_some()
@@ -615,6 +669,7 @@ pub(crate) fn mount(hooks: &mut Hooks<'_, '_>, host: State<ViewerHost>) {
     let caps = *TERMINAL_CAPS.state().read();
     let _popup = hooks.use_atom(&POPUP_KIND);
     let _panel = hooks.use_atom(&ACTIVE_PANEL);
+    let _detail = hooks.use_atom(&crate::kit::atoms::SELECTED_SUBAGENT_ID);
     let _hitl = hooks.use_atom(&HITL_PENDING);
     let _ask = hooks.use_atom(&ASK_USER_PENDING);
     let _oauth = hooks.use_atom(&OAUTH_INFO);

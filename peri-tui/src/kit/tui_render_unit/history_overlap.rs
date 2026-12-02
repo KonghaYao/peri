@@ -84,6 +84,19 @@ fn matching_run(
     matched
 }
 
+/// First changed slot of two child publications. Shared snapshots and leaf chunks avoid
+/// walking their entries even when an independently updated tail has the same length.
+pub(crate) fn common_render_prefix(
+    old: &Vector<TuiRenderUnit>,
+    new: &Vector<TuiRenderUnit>,
+) -> usize {
+    if old.ptr_eq(new) {
+        old.len()
+    } else {
+        matching_run(old, new, 0, 0, false)
+    }
+}
+
 /// Keep the interior chunks of a large suffix shared. im::Vector::append rebalances both
 /// trees and can copy the large operand's leaves even for a very small prefix.
 pub(crate) fn prepend_units(

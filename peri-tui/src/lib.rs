@@ -24,3 +24,6 @@ pub mod launch;
 pub mod thread;
 pub mod truncate;
 pub mod update;
+
+#[cfg(test)]
+mod terminal_acceptance_test;

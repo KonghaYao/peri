@@ -15,6 +15,22 @@ use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::style::{Color, Modifier, Style};
 use ratatui_kit::ratatui::text::{Line, Span};
 
+/// Fixed viewport chrome shared by both timeline surfaces.
+pub(crate) fn new_output_line(
+    grid: super::grid::GridSpec,
+    unicode: bool,
+    color: Color,
+) -> Line<'static> {
+    let arrow = if unicode { "↓" } else { "v" };
+    Line::from(vec![
+        Span::raw(" ".repeat(grid.first_prefix_width())),
+        Span::styled(
+            format!("{arrow} {}", i18n::tr("msg-new-output")),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TodoStatus {
     InProgress,

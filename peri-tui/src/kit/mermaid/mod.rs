@@ -23,30 +23,45 @@ pub(crate) use full::{drain_full_jobs_now, state as full_state};
 
 use ratatui_kit::prelude::Atom as AtomStatic;
 
-use crate::kit::markdown::MermaidFenceKey;
+use crate::kit::markdown::{MermaidFenceKey, MermaidMessageIdentity};
 
-/// Tab 选中的「查看图」入口；仅用于高亮，不影响图实例身份。
-pub(crate) static MERMAID_ACTION_SELECTED: AtomStatic<Option<MermaidFenceKey>> =
-    AtomStatic::new(|| None);
-/// 选中变化驱动所属消息重新渲染（布局版本之外的最小失效）。
-pub(crate) static MERMAID_ACTION_REVISION: AtomStatic<u64> = AtomStatic::new(|| 0);
+/// Each mounted transcript retains its own keyboard focus while another surface is open.
+#[derive(Default)]
+struct ActionSelection {
+    message: Option<MermaidFenceKey>,
+    detail: Option<MermaidFenceKey>,
+}
+
+impl ActionSelection {
+    fn for_message(&self, identity: &MermaidMessageIdentity) -> Option<&MermaidFenceKey> {
+        [self.message.as_ref(), self.detail.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|key| &key.message == identity)
+    }
+}
+
+static SELECTED_ACTIONS: AtomStatic<ActionSelection> = AtomStatic::new(ActionSelection::default);
 
 pub(crate) fn select_action(key: Option<MermaidFenceKey>) {
-    *MERMAID_ACTION_SELECTED.state().write() = key;
-    MERMAID_ACTION_REVISION.set(MERMAID_ACTION_REVISION.get().wrapping_add(1));
+    SELECTED_ACTIONS.state().write().message = key;
+}
+
+pub(crate) fn select_detail_action(key: Option<MermaidFenceKey>) {
+    SELECTED_ACTIONS.state().write().detail = key;
+}
+
+pub(crate) fn clear_actions() {
+    *SELECTED_ACTIONS.state().write() = ActionSelection::default();
 }
 
 #[must_use]
 pub(crate) fn action_selected(key: &MermaidFenceKey) -> bool {
-    MERMAID_ACTION_SELECTED
-        .state()
-        .read()
-        .as_ref()
-        .is_some_and(|selected| selected == key)
+    SELECTED_ACTIONS.state().read().for_message(&key.message) == Some(key)
 }
+
 pub(crate) use display::{
-    FenceSpan, MermaidSurface, PreviewScope, display_lines, display_lines_peek,
-    vm_might_have_mermaid,
+    FenceSpan, PreviewScope, display_lines, display_lines_peek, vm_might_have_mermaid,
 };
 #[cfg(test)]
 pub(crate) use hscroll::offset_for as h_offset_for;
@@ -60,6 +75,7 @@ pub(crate) use store::{layout_count, retained_geometry_bytes};
 /// 消息级预览版本；`None` 表示该 VM 不含 Mermaid 围栏。
 #[must_use]
 pub(crate) fn message_revision_for_vm(
+    session: &str,
     vm: &crate::kit::tui_render_unit::TuiRenderUnit,
 ) -> Option<u64> {
     let crate::kit::tui_render_unit::TuiRenderUnit::TuiAssistantBubble(bubble) = vm else {
@@ -69,16 +85,22 @@ pub(crate) fn message_revision_for_vm(
         return None;
     }
     let scope = PreviewScope::for_bubble(
-        crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone(),
+        session,
         bubble.message_id.as_deref(),
         bubble.started_at,
         bubble.content_hash,
     );
-    let store_revision = store::message_revision(&scope.message_identity());
+    let identity = scope.message_identity();
+    let store_revision = store::message_revision(&identity);
+    let selection = SELECTED_ACTIONS
+        .state()
+        .read()
+        .for_message(&identity)
+        .map_or(0, |key| (key.open_start as u64).wrapping_add(1));
     Some(
         store_revision
             .wrapping_mul(31)
-            .wrapping_add(MERMAID_ACTION_REVISION.get())
+            .wrapping_add(selection)
             .wrapping_mul(31)
             .wrapping_add(hscroll::revision()),
     )

@@ -1,223 +1,173 @@
-use super::plain;
-
-use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
-use peri_theme::theme::ThemeDefinition;
 use ratatui_kit::prelude::ComponentDrawer;
 use ratatui_kit::ratatui::layout::Rect;
 use ratatui_kit::ratatui::text::Line;
-use ratatui_kit::ratatui::widgets::Paragraph;
-use ratatui_kit::ratatui::widgets::Wrap;
+use ratatui_kit::ratatui::widgets::{Paragraph, Wrap};
 
-use crate::kit::entry_render_cache::{
-    EntryInvalidation, EntryRenderCache, EntryRenderContext, EntrySurface,
-};
-use crate::kit::message_area::grid::{GridSpec, ZoneTransition};
-use crate::kit::message_area::selection::WrappedLineInfo;
+use super::plain;
+use crate::kit::atoms::{TranscriptPublication, ViewModelsSnapshot};
+use crate::kit::entry_render_cache::{EntryRenderContext, EntrySurface, RenderEnv};
+use crate::kit::message_area::grid::GridSpec;
+use crate::kit::message_area::surface_interaction::SurfaceFrame;
+use crate::kit::message_area::{TimelineStore, apply_fold_override};
 use crate::kit::tui_render_unit::{
     FoldKey, FoldState, FoldToggle, TuiRenderUnit, TuiSubAgentGroup, fold_state_of, toggle_fold,
 };
 
-pub(super) const DETAIL_CACHE_BYTES: usize = 8 * 1024 * 1024;
-
+/// The panel owns its chrome, local folds and source publication. Layout, cache residency,
+/// rich artifacts and viewport reflow use the same store and slot representation as chat.
 #[derive(Default)]
 pub(in super::super) struct DetailRenderCache {
-    pub(super) instance_id: String,
-    pub(super) context: Option<EntryRenderContext>,
+    instance_id: String,
     pub(super) grid: GridSpec,
     pub(super) source: im::Vector<TuiRenderUnit>,
-    pub(super) slots: Vec<DetailSlot>,
-    pub(super) prefix: Vec<usize>,
-    pub(super) resident_bytes: usize,
-    pub(super) resident_slots: BTreeSet<usize>,
+    pub(super) snapshot: ViewModelsSnapshot,
+    pub(super) timeline: TimelineStore,
     pub(super) header: Vec<Line<'static>>,
     pub(super) plain: Option<plain::TextLayout>,
-    pub(super) folds: std::collections::HashMap<FoldKey, FoldState>,
-    pub(super) focused: Option<FoldKey>,
-    pub(super) dirty: bool,
-    pub(super) source_changed: bool,
-    /// 上次 prepare 时的 GenUI 会话状态版本；按钮 Set/Reset 可能改变行高，
-    /// 必须重算 prefix/wrap，不能只靠 draw 期的逐槽失效。
-    genui_revision: u64,
-}
-
-#[derive(Default)]
-pub(super) struct DetailSlot {
-    pub(super) entry: EntryRenderCache,
-    pub(super) hash: Option<u64>,
-    pub(super) variant: Option<std::mem::Discriminant<TuiRenderUnit>>,
-    pub(super) wrap_map: Vec<WrappedLineInfo>,
-    pub(super) height: usize,
-    pub(super) resident: bool,
-    pub(super) retained_bytes: usize,
-}
-
-/// 面板本地 fold 的可见目标。
-///
-/// SubAgent 组在详情渲染下始终是「≤3 个工具行 / 单行摘要」（`render/group.rs`
-/// §6.7），展开没有可见差异；嵌套导航另案（Q12）。面板不把 SubAgent 暴露为
-/// fold 目标，避免 Enter/点击产生无效果的状态变化。
-fn panel_fold_key(unit: &TuiRenderUnit) -> Option<FoldKey> {
-    match FoldKey::of(unit) {
-        Some(FoldKey::SubAgent(_)) => None,
-        key => key,
-    }
-}
-
-impl DetailSlot {
-    pub(super) fn evict(&mut self) {
-        self.entry.evict();
-        self.wrap_map = Vec::new();
-        self.resident = false;
-        self.retained_bytes = 0;
-    }
-
-    #[must_use]
-    pub(super) fn bytes(&self) -> usize {
-        self.retained_bytes
-    }
-
-    pub(super) fn ensure(
-        &mut self,
-        vm: &TuiRenderUnit,
-        grid: &GridSpec,
-        context: EntryRenderContext,
-        frame: u64,
-        transition: ZoneTransition,
-    ) {
-        // 面板与主时间线共用转场/缩进口径（C2）；surface 差异见 EntrySurface。
-        let invalidation = self.entry.ensure(vm, grid, context, frame, transition);
-        if !self.resident
-            || matches!(
-                invalidation,
-                EntryInvalidation::Content | EntryInvalidation::Layout
-            )
-        {
-            (self.height, self.wrap_map) = self.entry.build_wrap_map(grid.line_width());
-        }
-        self.resident = true;
-        if invalidation != EntryInvalidation::None {
-            self.retained_bytes = self.entry.retained_bytes()
-                + self.wrap_map.capacity() * std::mem::size_of::<WrappedLineInfo>();
-        }
-        self.hash = Some(vm.content_hash());
-        self.variant = Some(std::mem::discriminant(vm));
-    }
+    pub(super) folds: HashMap<FoldKey, FoldState>,
+    pub(super) focused: Option<usize>,
+    dirty_from: Option<usize>,
+    source_changed: bool,
+    viewport_top: usize,
+    viewport_height: usize,
+    relocated: Option<usize>,
 }
 
 impl DetailRenderCache {
+    pub(in super::super) fn set_viewport(&mut self, top: usize, height: usize) {
+        self.viewport_top = top;
+        self.viewport_height = height;
+    }
+
+    pub(in super::super) fn take_relocated_top(&mut self) -> Option<usize> {
+        self.relocated.take()
+    }
+
+    #[cfg(test)]
     pub(in super::super) fn prepare(
         &mut self,
         group: &TuiSubAgentGroup,
         grid: &GridSpec,
-        theme: Arc<ThemeDefinition>,
+        theme: Arc<peri_theme::theme::ThemeDefinition>,
         language: u64,
         header: Vec<Line<'static>>,
     ) -> bool {
+        self.prepare_with_env(group, grid, RenderEnv::capture(theme, language), header)
+    }
+
+    pub(in super::super) fn prepare_with_env(
+        &mut self,
+        group: &TuiSubAgentGroup,
+        grid: &GridSpec,
+        env: RenderEnv,
+        header: Vec<Line<'static>>,
+    ) -> bool {
+        let old_header = self.header.len();
         let switched = self.instance_id != group.instance_id || self.plain.is_some();
-        self.plain = None;
-        // GenUI 按钮状态（Set/Reset）可能改变正文行高：会话级版本变化时按
-        // Layout 重渲染所有槽位并重建 prefix，避免高度表停在旧值。
-        let genui_revision = crate::kit::genui::view_state::revision();
-        let genui_changed = self.genui_revision != genui_revision;
-        self.genui_revision = genui_revision;
-        let context_changed = switched
-            || self.grid != *grid
-            || self.context.as_ref().is_none_or(|context| {
-                context.language != language || !Arc::ptr_eq(&context.theme, &theme)
-            });
-        self.header = header;
-        let source_changed = !self.source.ptr_eq(&group.view_models);
-        self.source_changed = source_changed && !switched && !self.dirty;
-        if !context_changed && !self.dirty && !source_changed && !genui_changed {
-            return false;
-        }
         if switched {
-            self.slots = Vec::new();
-            self.folds = std::collections::HashMap::new();
-            self.focused = None;
-            self.instance_id.clone_from(&group.instance_id);
+            *self = Self {
+                instance_id: group.instance_id.clone(),
+                viewport_top: self.viewport_top,
+                viewport_height: self.viewport_height,
+                ..Self::default()
+            };
         }
-        self.dirty = false;
+        let previous_generation = self.snapshot.generation;
+        let stable =
+            crate::kit::tui_render_unit::common_render_prefix(&self.source, &group.view_models);
+        let incoming = stable != self.source.len() || stable != group.view_models.len();
+        self.source_changed = incoming && !switched;
+        let dirty = self.dirty_from.take();
+        let changed_from = dirty.map_or(stable, |slot| slot.min(stable));
+        if incoming || dirty.is_some() {
+            self.update_snapshot(&group.view_models, stable, changed_from);
+        }
+        self.grid = *grid;
+        self.header = header;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         group.instance_id.hash(&mut hasher);
-        self.context = Some(EntryRenderContext {
-            theme,
-            language,
+        let frame = env.frame;
+        let context = EntryRenderContext {
+            env: env.for_detail(&group.instance_id),
             occurrence: hasher.finish(),
             surface: EntrySurface::Detail,
-            image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
-        });
-        self.grid = *grid;
-        self.source = group.view_models.clone();
-        if source_changed {
-            let keys: HashSet<_> = self.source.iter().filter_map(FoldKey::of).collect();
-            self.folds.retain(|key, _| keys.contains(key));
-            if self.focused.as_ref().is_some_and(|key| !keys.contains(key)) {
-                self.focused = None;
+            image_area_height: u16::try_from(self.viewport_height)
+                .unwrap_or(u16::MAX)
+                .max(1),
+        };
+        let publication = TranscriptPublication {
+            generation: self.snapshot.generation,
+            previous_generation,
+            changed_from,
+            ..Default::default()
+        };
+        let old_body_top = self.viewport_top.saturating_sub(old_header);
+        let hidden_by_header = self.header.len().saturating_sub(self.viewport_top);
+        let body_height = self.viewport_height.saturating_sub(hidden_by_header);
+        self.timeline.prepare(
+            &self.snapshot,
+            &publication,
+            *grid,
+            grid.line_width(),
+            context,
+            frame,
+            0,
+            old_body_top,
+            body_height,
+        );
+        let body_anchor = self.timeline.layout.take_relocated_row();
+        self.relocated = if !switched && self.viewport_top >= old_header {
+            body_anchor
+                .or_else(|| (old_header != self.header.len()).then_some(old_body_top))
+                .map(|body| self.header.len().saturating_add(body))
+        } else {
+            None
+        };
+        switched
+    }
+
+    fn update_snapshot(
+        &mut self,
+        items: &im::Vector<TuiRenderUnit>,
+        stable: usize,
+        changed_from: usize,
+    ) {
+        if !self.folds.is_empty() && stable < self.source.len() {
+            let mut removed: HashSet<_> = (stable..self.source.len())
+                .filter_map(|i| FoldKey::of(&self.source[i]))
+                .filter(|key| self.folds.contains_key(key))
+                .collect();
+            for key in (stable..items.len()).filter_map(|i| FoldKey::of(&items[i])) {
+                removed.remove(&key);
             }
-            if self.folds.capacity() > self.folds.len().saturating_mul(2) {
-                self.folds.shrink_to_fit();
+            for key in removed {
+                self.folds.remove(&key);
             }
         }
-        self.slots
-            .resize_with(self.source.len(), DetailSlot::default);
-        if self.slots.capacity() > self.slots.len().saturating_mul(2) {
-            self.slots.shrink_to_fit();
+        if let Some(slot) = self.focused.filter(|slot| *slot >= stable) {
+            self.focused = self.source.get(slot).and_then(FoldKey::of).and_then(|key| {
+                (stable..items.len()).find(|&i| FoldKey::of(&items[i]).as_ref() == Some(&key))
+            });
         }
-        self.prefix.clear();
-        self.prefix.push(0);
-        self.resident_bytes = 0;
-        self.resident_slots.clear();
-        let frame = current_frame();
-        for index in 0..self.source.len() {
-            let vm = projected(
-                &self.source[index],
-                panel_fold_key(&self.source[index]).and_then(|key| self.folds.get(&key).copied()),
-            );
-            let transition = crate::kit::message_area::zone_transition(&self.source, index);
-            let slot = &mut self.slots[index];
-            if context_changed
-                || genui_changed
-                || slot.hash != Some(vm.content_hash())
-                || slot.variant != Some(std::mem::discriminant(&vm))
-            {
-                slot.ensure(
-                    &vm,
-                    grid,
-                    self.context
-                        .as_ref()
-                        .expect("detail cache preparation installs context before materialization")
-                        .clone(),
-                    frame,
-                    transition,
-                );
-            }
-            self.prefix.push(
-                self.prefix
-                    .last()
-                    .copied()
-                    .expect("the prefix table starts with zero before chunk lengths are appended")
-                    .saturating_add(slot.height),
-            );
-            let bytes = slot.bytes();
-            if self.resident_bytes.saturating_add(bytes) > DETAIL_CACHE_BYTES {
-                slot.evict();
-            } else {
-                self.resident_bytes += bytes;
-                if slot.resident {
-                    self.resident_slots.insert(index);
+        self.source = items.clone();
+        if self.folds.is_empty() {
+            self.snapshot.items = items.clone();
+        } else {
+            self.snapshot.items.truncate(changed_from);
+            self.snapshot.items.append(items.skip(changed_from));
+            for index in changed_from..items.len() {
+                if let Some(fold) = FoldKey::of(&items[index]).and_then(|key| self.folds.get(&key))
+                {
+                    apply_fold_override(&mut self.snapshot.items[index], *fold);
                 }
             }
         }
-        if self.prefix.capacity() > self.prefix.len().saturating_mul(2) {
-            self.prefix.shrink_to_fit();
-        }
-        switched
+        self.snapshot.generation = self.snapshot.generation.wrapping_add(1);
     }
 
     pub(in super::super) fn clear(&mut self, header: Vec<Line<'static>>) {
@@ -241,7 +191,6 @@ impl DetailRenderCache {
             self.header = header;
             return;
         }
-        // Replacing the mode drops all preview body references and fold metadata.
         *self = Self {
             header,
             plain: Some(plain::TextLayout::new(text, width)),
@@ -253,21 +202,35 @@ impl DetailRenderCache {
         self.header
             .len()
             .saturating_add(self.plain.as_ref().map_or_else(
-                || self.prefix.last().copied().unwrap_or(0),
+                || self.timeline.layout.index().total_visual(),
                 plain::TextLayout::height,
             ))
     }
 
     pub(in super::super) fn focused(&self) -> Option<usize> {
-        self.source
-            .iter()
-            .position(|vm| FoldKey::of(vm).as_ref() == self.focused.as_ref())
-            .filter(|_| self.focused.is_some())
+        self.focused
     }
 
-    #[must_use]
+    pub(in super::super) fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
     pub(in super::super) fn source_changed(&self) -> bool {
         self.source_changed
+    }
+
+    pub(in super::super) fn focused_subagent(&self) -> Option<&TuiSubAgentGroup> {
+        match self.source.get(self.focused?)? {
+            TuiRenderUnit::TuiSubAgentGroup(group) => Some(group),
+            _ => None,
+        }
+    }
+
+    pub(in super::super) fn subagent_at(&self, row: usize) -> Option<&TuiSubAgentGroup> {
+        match self.source.get(self.header_hit(row)?)? {
+            TuiRenderUnit::TuiSubAgentGroup(group) => Some(group),
+            _ => None,
+        }
     }
 
     pub(in super::super) fn focus_next(&mut self, backwards: bool) -> Option<usize> {
@@ -275,39 +238,34 @@ impl DetailRenderCache {
         if len == 0 {
             return None;
         }
-        let start = self
-            .focused()
-            .unwrap_or(if backwards { 0 } else { len - 1 });
+        let start = self.focused.unwrap_or(if backwards { 0 } else { len - 1 });
         for step in 1..=len {
             let index = if backwards {
                 (start + len - step % len) % len
             } else {
                 (start + step) % len
             };
-            if let Some(key) = panel_fold_key(&self.source[index]) {
-                self.focused = Some(key);
-                return self
-                    .prefix
-                    .get(index)
-                    .map(|row| self.header.len().saturating_add(*row));
+            if FoldKey::of(&self.source[index]).is_some() {
+                self.focused = Some(index);
+                return Some(self.header.len().saturating_add(self.header_offset(index)));
             }
         }
         None
     }
 
     pub(in super::super) fn toggle_focused(&mut self, preview: bool) -> bool {
-        let Some(index) = self.focused() else {
+        let Some(index) = self.focused else {
             return false;
         };
-        let Some(key) = panel_fold_key(&self.source[index]) else {
+        let vm = &self.source[index];
+        let Some(key) = FoldKey::of(vm) else {
             return false;
         };
-        let Some(current) = self
-            .folds
-            .get(&key)
-            .copied()
-            .or_else(|| fold_state_of(&self.source[index]))
-        else {
+        // Nested groups have their own navigation target, activated by the host.
+        if matches!(key, FoldKey::SubAgent(_)) {
+            return false;
+        }
+        let Some(current) = self.folds.get(&key).copied().or_else(|| fold_state_of(vm)) else {
             return false;
         };
         let toggle = if preview {
@@ -316,104 +274,98 @@ impl DetailRenderCache {
             FoldToggle::Expand
         };
         self.folds.insert(key, toggle_fold(current, toggle));
-        self.dirty = true;
+        self.dirty_from = Some(self.dirty_from.map_or(index, |old| old.min(index)));
         true
     }
 
+    fn header_hit(&self, row: usize) -> Option<usize> {
+        let row = row.checked_sub(self.header.len())?;
+        let index = self.timeline.layout.index();
+        let slot = index.visual_lookup(row)?;
+        (slot.local_logical == index.header_local(slot.slot_index)).then_some(slot.slot_index)
+    }
+
     pub(in super::super) fn click_fold_header(&mut self, row: usize) -> bool {
-        let Some(content_row) = row.checked_sub(self.header.len()) else {
+        let Some(slot) = self.header_hit(row) else {
             return false;
         };
-        let index = self
-            .prefix
-            .partition_point(|start| *start <= content_row)
-            .saturating_sub(1);
-        if index >= self.source.len() || self.prefix[index] != content_row {
+        let Some(key) = FoldKey::of(&self.source[slot]) else {
+            return false;
+        };
+        if matches!(key, FoldKey::SubAgent(_)) {
             return false;
         }
-        let Some(key) = panel_fold_key(&self.source[index]) else {
-            return false;
-        };
-        self.focused = Some(key);
+        self.focused = Some(slot);
         self.toggle_focused(false)
     }
 
+    pub(super) fn slot_start(&self, slot: usize) -> usize {
+        self.timeline
+            .layout
+            .index()
+            .slot_visual_start(slot)
+            .unwrap_or_else(|| self.timeline.layout.index().total_visual())
+    }
+
+    pub(super) fn header_offset(&self, slot: usize) -> usize {
+        self.timeline
+            .layout
+            .index()
+            .header_visual(slot)
+            .unwrap_or_else(|| self.slot_start(slot))
+    }
+
+    #[cfg(test)]
     pub(super) fn slots_for(&self, rows: Range<usize>) -> Range<usize> {
-        let start = self
-            .prefix
-            .partition_point(|offset| *offset <= rows.start)
-            .saturating_sub(1);
-        let end = self
-            .prefix
-            .partition_point(|offset| *offset < rows.end)
-            .min(self.slots.len());
-        start.min(self.slots.len())..end.max(start.min(self.slots.len()))
+        self.timeline
+            .layout
+            .index()
+            .visible_slots(rows.start, rows.len())
     }
 
-    /// 高度变化后从 `from` 起重建前缀表。`ensure_visible` 的异步重排（例如
-    /// Mermaid 布局到达）只更新槽位自身高度；总高与后续槽位起点必须同步，
-    /// 否则下一条消息仍按旧位置绘制，滚动总高也偏小。
-    fn rebuild_prefix_from(&mut self, from: usize) {
-        let from = from.min(self.slots.len());
-        for index in from..self.slots.len() {
-            let next = self.prefix[index].saturating_add(self.slots[index].height);
-            let Some(entry) = self.prefix.get_mut(index + 1) else {
-                break;
-            };
-            *entry = next;
+    fn warm_visible(&mut self, rows: Range<usize>) -> Range<usize> {
+        let index = self
+            .timeline
+            .warm_visible(&self.snapshot, rows.start, rows.len());
+        self.timeline
+            .layout
+            .trace_work("subagent", self.snapshot.generation);
+        index.visible_slots(rows.start, rows.len())
+    }
+
+    /// Geometry of the rich timeline excludes the identity/header and uses body-local rows.
+    pub(in super::super) fn body_frame(&self, area: Rect, top: usize) -> Option<SurfaceFrame<'_>> {
+        if self.plain.is_some() || self.timeline.is_empty() {
+            return None;
         }
-    }
-
-    pub(super) fn ensure_visible(&mut self, rows: Range<usize>) -> Range<usize> {
-        let visible = self.slots_for(rows);
-        let Some(context) = self.context.as_ref() else {
-            return visible;
+        let header_visible = self
+            .header
+            .len()
+            .saturating_sub(top)
+            .min(usize::from(area.height)) as u16;
+        let body = Rect {
+            width: area.width.min(self.grid.line_width()),
+            y: area.y.saturating_add(header_visible),
+            height: area.height - header_visible,
+            ..area
         };
-        let frame = current_frame();
-        let mut resized_from: Option<usize> = None;
-        for index in visible.clone() {
-            let slot = &mut self.slots[index];
-            let previous_bytes = slot.bytes();
-            let previous_height = slot.height;
-            let vm = projected(
-                &self.source[index],
-                panel_fold_key(&self.source[index]).and_then(|key| self.folds.get(&key).copied()),
-            );
-            let transition = crate::kit::message_area::zone_transition(&self.source, index);
-            slot.ensure(&vm, &self.grid, context.clone(), frame, transition);
-            if slot.height != previous_height {
-                resized_from.get_or_insert(index);
-            }
-            self.resident_bytes = self
-                .resident_bytes
-                .saturating_sub(previous_bytes)
-                .saturating_add(slot.bytes());
-            self.resident_slots.insert(index);
-        }
-        if let Some(from) = resized_from {
-            self.rebuild_prefix_from(from);
-        }
-        if self.resident_bytes > DETAIL_CACHE_BYTES {
-            let cold: Vec<_> = self
-                .resident_slots
-                .iter()
-                .copied()
-                .filter(|index| !visible.contains(index))
-                .collect();
-            for index in cold {
-                let slot = &mut self.slots[index];
-                self.resident_bytes = self.resident_bytes.saturating_sub(slot.bytes());
-                slot.evict();
-                self.resident_slots.remove(&index);
-                if self.resident_bytes <= DETAIL_CACHE_BYTES {
-                    break;
-                }
-            }
-        }
-        visible
+        (!body.is_empty()).then_some(SurfaceFrame {
+            slots: &self.timeline,
+            index: self.timeline.layout.index(),
+            snapshot: &self.snapshot,
+            grid: self.grid,
+            area: body,
+            top: top.saturating_sub(self.header.len()),
+        })
     }
 
-    pub(in super::super) fn draw(&mut self, drawer: &mut ComponentDrawer, area: Rect, top: usize) {
+    pub(in super::super) fn draw(
+        &mut self,
+        drawer: &mut ComponentDrawer,
+        area: Rect,
+        top: usize,
+        selection: &crate::kit::text_selection::TextSelection,
+    ) {
         let bottom = top.saturating_add(area.height as usize).min(self.height());
         {
             let iteration_items = top..bottom.min(self.header.len());
@@ -448,121 +400,62 @@ impl DetailRenderCache {
             }
             return;
         }
-        let focused_index = self.focused();
-        let visible = self.ensure_visible(content_rows.clone());
-        for index in visible {
-            let slot = &self.slots[index];
-            let offset = self.prefix[index];
-            let local_start = content_rows.start.saturating_sub(offset);
-            let local_end = content_rows.end.saturating_sub(offset).min(slot.height);
-            let start = slot
-                .wrap_map
-                .partition_point(|line| line.visual_end <= local_start);
-            {
-                let iteration_items = slot.wrap_map[start..]
-                    .iter()
-                    .take_while(|line| line.visual_start < local_end);
-                for mapped in iteration_items {
-                    let row_start = mapped.visual_start.max(local_start);
-                    let row_end = mapped.visual_end.min(local_end);
-                    let Some(line) = slot.entry.line(mapped.logical_idx) else {
-                        continue;
-                    };
-                    let line = if focused_index == Some(index) && mapped.logical_idx == 0 {
-                        line.clone().style(
-                            ratatui_kit::ratatui::style::Style::default()
-                                .add_modifier(ratatui_kit::ratatui::style::Modifier::REVERSED),
-                        )
-                    } else {
-                        line.clone()
-                    };
-                    let paragraph = Paragraph::new(line).wrap(Wrap { trim: false }).scroll((
-                        (row_start - mapped.visual_start).min(u16::MAX as usize) as u16,
-                        0,
-                    ));
-                    drawer.render_widget(
-                        paragraph,
-                        Rect {
-                            y: area
-                                .y
-                                .saturating_add((header_height + offset + row_start - top) as u16),
-                            height: (row_end - row_start) as u16,
-                            width: self.grid.line_width().min(area.width),
-                            ..area
-                        },
-                    );
-                }
-            }
+        if self.timeline.is_empty() {
+            return;
         }
+        self.warm_visible(content_rows);
+        let Some(frame) = self.body_frame(area, top) else {
+            return;
+        };
+        let Some((first, last, leading)) = frame
+            .index
+            .viewport_logical_range(frame.top, usize::from(frame.area.height))
+        else {
+            return;
+        };
+        let env = self
+            .timeline
+            .layout
+            .environment()
+            .expect("a prepared body has a render environment");
+        let paint = crate::kit::message_area::selection::SelectionPaint::new(
+            frame.index,
+            selection,
+            frame.area.width,
+            env.caps.color,
+            env.theme.semantic.surface.selection,
+        );
+        let mut lines = Vec::with_capacity(last - first + 1);
+        frame.index.visit_lines(first..=last, |row, line| {
+            let mut line = paint.line(&row, line);
+            if self.focused == Some(row.slot_index) {
+                crate::kit::message_area::selection::mark_entry_focus(
+                    &mut line,
+                    env.caps.color,
+                    env.theme.semantic.surface.selection,
+                );
+            }
+            lines.push(line);
+        });
+        drawer.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((u16::try_from(leading).unwrap_or(u16::MAX), 0)),
+            frame.area,
+        );
     }
 
     #[cfg(test)]
     pub(super) fn visible_lines(&mut self, rows: Range<usize>) -> Vec<Line<'static>> {
-        let visible = self.ensure_visible(rows.clone());
-        let mut result = Vec::new();
-        for index in visible {
-            let offset = self.prefix[index];
-            for mapped in &self.slots[index].wrap_map {
-                if mapped.visual_end + offset > rows.start
-                    && mapped.visual_start + offset < rows.end
-                {
-                    result.push(
-                        self.slots[index]
-                            .entry
-                            .line(mapped.logical_idx)
-                            .expect("the visual index maps into a materialized cache entry")
-                            .clone(),
-                    );
-                }
-            }
+        if self.timeline.is_empty() {
+            return Vec::new();
         }
-        result
+        self.warm_visible(rows.clone());
+        let index = self.timeline.layout.index();
+        let mut lines = Vec::new();
+        if let Some((first, last, _)) = index.viewport_logical_range(rows.start, rows.len()) {
+            index.visit_lines(first..=last, |_, line| lines.push(line.clone()));
+        }
+        lines
     }
-}
-
-/// 把面板本地 fold 投影到一条 entry 上（canonical 内容只读，面板状态不落
-/// `FOLD_OVERRIDES`）。键控/状态判定由 [`FoldKey::of`] / [`fold_state_of`] 统一；
-/// 这里只负责把选中的 fold 写回副本并重算 hash。
-///
-/// SubAgent 组不在投影范围内：详情渲染下它恒为紧凑形态，[`panel_fold_key`]
-/// 也不会返回它的键，因此不会传入 fold（嵌套导航见 Q12）。
-pub(super) fn projected(vm: &TuiRenderUnit, fold: Option<FoldState>) -> Cow<'_, TuiRenderUnit> {
-    let Some(fold) = fold else {
-        return Cow::Borrowed(vm);
-    };
-    let mut vm = vm.clone();
-    match &mut vm {
-        TuiRenderUnit::TuiSystemReminder(reminder) => {
-            reminder.fold = fold;
-            reminder.recompute_hash();
-        }
-        TuiRenderUnit::TuiToolCard(card) => {
-            card.fold = fold;
-            card.recompute_hash();
-        }
-        TuiRenderUnit::TuiAssistantBubble(bubble) => {
-            let bubble = Arc::make_mut(bubble);
-            if let Some(reasoning) = &mut bubble.reasoning {
-                reasoning.fold = fold;
-                bubble.recompute_hash();
-            }
-        }
-        TuiRenderUnit::TuiCollapsedGroup(group) => {
-            group.fold = fold;
-            group.recompute_hash();
-        }
-        TuiRenderUnit::TuiAskUserBlock(block) => {
-            block.fold = fold;
-            block.recompute_hash();
-        }
-        _ => {}
-    }
-    Cow::Owned(vm)
-}
-
-pub(super) fn current_frame() -> u64 {
-    peri_time::now_wall()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64 / 100)
-        .unwrap_or(0)
 }

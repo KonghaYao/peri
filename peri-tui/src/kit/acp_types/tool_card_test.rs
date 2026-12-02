@@ -3,9 +3,11 @@ use super::{CurrentTurn, ToolCardAccumulator, TuiRenderUnit};
 #[test]
 fn finish_is_shared_and_idempotent() {
     let mut card = ToolCardAccumulator::new("tool".into(), "Shell".into(), "pwd".into());
-    assert!(card.finish("original".into(), false, Vec::new(), 0));
+    assert!(card.finish("original".into(), false, || (Vec::new(), 0)));
     let duration = card.completed_duration_ms;
-    assert!(!card.finish("duplicate".into(), true, Vec::new(), 0));
+    assert!(!card.finish("duplicate".into(), true, || panic!(
+        "duplicate must not retain uploads"
+    )));
     assert_eq!(card.output_summary.as_deref(), Some("original"));
     assert!(!card.is_error);
     assert_eq!(card.completed_duration_ms, duration);

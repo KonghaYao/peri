@@ -76,6 +76,22 @@ pub fn parse_markdown(
     palette: Palette,
     base_fg: Color,
 ) -> Vec<MarkdownSegment> {
+    parse_markdown_with_colors(
+        MarkdownColors::current(),
+        input,
+        max_width,
+        palette,
+        base_fg,
+    )
+}
+
+fn parse_markdown_with_colors(
+    colors: MarkdownColors,
+    input: &str,
+    max_width: usize,
+    palette: Palette,
+    base_fg: Color,
+) -> Vec<MarkdownSegment> {
     if input.is_empty() {
         return vec![];
     }
@@ -98,6 +114,7 @@ pub fn parse_markdown(
             max_width,
             base_fg,
             convert::ConvertAux {
+                colors,
                 image_infos: prepared.image_infos,
                 lookup: &lookup,
                 fences: &fences,
@@ -122,7 +139,15 @@ pub(super) fn parse_markdown_piece(
     Vec<ParsedBlock>,
     Vec<Option<fence::MermaidFence>>,
 ) {
-    parse_markdown_piece_at(input, max_width, palette, base_fg, 0, false)
+    parse_markdown_piece_at(
+        MarkdownColors::current(),
+        input,
+        max_width,
+        palette,
+        base_fg,
+        0,
+        false,
+    )
 }
 
 /// 解析一个片段，并把围栏坐标加回完整消息的全局起点。
@@ -130,6 +155,7 @@ pub(super) fn parse_markdown_piece(
 /// `terminal` 表示片段终点就是消息 EOF；流式 tail 传 false，关闭行在缓冲区末尾
 /// 且无换行时保持暂态，避免下一个 token 延长关闭行前就宣称终稿。
 fn parse_markdown_piece_at(
+    colors: MarkdownColors,
     input: &str,
     max_width: usize,
     palette: Palette,
@@ -159,6 +185,7 @@ fn parse_markdown_piece_at(
             max_width,
             base_fg,
             convert::ConvertAux {
+                colors,
                 image_infos: prepared.image_infos,
                 lookup: &lookup,
                 fences: &fences,
@@ -188,6 +215,7 @@ pub(super) fn preprocess_images(input: &str) -> (Cow<'_, str>, Vec<scan::ImageIn
 }
 
 pub(super) fn convert_parsed_piece(
+    colors: MarkdownColors,
     blocks: &[ParsedBlock],
     fences: &[Option<fence::MermaidFence>],
     max_width: usize,
@@ -201,6 +229,7 @@ pub(super) fn convert_parsed_piece(
         max_width,
         base_fg,
         convert::ConvertAux {
+            colors,
             image_infos: &[],
             lookup: &Default::default(),
             fences,
@@ -220,18 +249,35 @@ pub fn parse_markdown_chunks_cached(
     base_fg: Color,
     cache: &mut MarkdownRenderCache,
 ) -> RenderedMarkdown {
+    parse_markdown_chunks_cached_with_colors(
+        MarkdownColors::current(),
+        input,
+        max_width,
+        palette,
+        base_fg,
+        cache,
+    )
+}
+
+pub fn parse_markdown_chunks_cached_with_colors(
+    colors: MarkdownColors,
+    input: &str,
+    max_width: usize,
+    palette: Palette,
+    base_fg: Color,
+    cache: &mut MarkdownRenderCache,
+) -> RenderedMarkdown {
     if input.is_empty() {
         *cache = MarkdownRenderCache::default();
         return RenderedMarkdown::default();
     }
 
     let append_only = input.starts_with(cache.chunk_source.as_str());
-    let theme_colors = ChunkTheme::current();
     let reusable = append_only
         && cache.chunk_width == max_width as u16
         && cache.chunk_palette == palette
         && cache.chunk_base_fg == base_fg
-        && cache.chunk_theme == Some(theme_colors);
+        && cache.chunk_theme == Some(colors);
     if append_only && !reusable && !cache.stable_chunk_blocks.is_empty() {
         cache.stable_chunks = cache
             .stable_chunk_blocks
@@ -244,7 +290,7 @@ pub fn parse_markdown_chunks_cached(
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 Arc::new(convert_parsed_piece(
-                    blocks, fences, max_width, palette, base_fg,
+                    colors, blocks, fences, max_width, palette, base_fg,
                 ))
             })
             .collect();
@@ -260,6 +306,7 @@ pub fn parse_markdown_chunks_cached(
     if next_end > cache.stable_source_end {
         let chunk_source = &input[cache.stable_source_end..next_end];
         let (chunk, blocks, fences) = parse_markdown_piece_at(
+            colors,
             chunk_source,
             max_width,
             palette,
@@ -286,6 +333,7 @@ pub fn parse_markdown_chunks_cached(
 
     let tail_input = &input[cache.stable_source_end..];
     let (mut tail, _, _) = parse_markdown_piece_at(
+        colors,
         tail_input,
         max_width,
         palette,
@@ -319,7 +367,7 @@ pub fn parse_markdown_chunks_cached(
     cache.chunk_width = max_width as u16;
     cache.chunk_palette = palette;
     cache.chunk_base_fg = base_fg;
-    cache.chunk_theme = Some(theme_colors);
+    cache.chunk_theme = Some(colors);
     RenderedMarkdown {
         stable: cache.stable_chunks.clone(),
         tail,
@@ -334,7 +382,25 @@ pub fn parse_markdown_terminal(
     base_fg: Color,
     cache: &mut MarkdownRenderCache,
 ) -> RenderedMarkdown {
-    let full = parse_markdown(input, max_width, palette, base_fg);
+    parse_markdown_terminal_with_colors(
+        MarkdownColors::current(),
+        input,
+        max_width,
+        palette,
+        base_fg,
+        cache,
+    )
+}
+
+pub fn parse_markdown_terminal_with_colors(
+    colors: MarkdownColors,
+    input: &str,
+    max_width: usize,
+    palette: Palette,
+    base_fg: Color,
+    cache: &mut MarkdownRenderCache,
+) -> RenderedMarkdown {
+    let full = parse_markdown_with_colors(colors, input, max_width, palette, base_fg);
     cache.chunk_source = String::new();
     cache.chunk_width = max_width as u16;
     cache.chunk_palette = palette;
@@ -488,16 +554,20 @@ impl RenderedMarkdown {
 /// The same values gate cache reuse: a theme switch that only changes heading or
 /// muted colors would otherwise keep frozen chunks on the previous palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ChunkTheme {
-    heading_fg: Color,
-    sunken_bg: Color,
-    muted_fg: Color,
+pub struct MarkdownColors {
+    pub(super) heading_fg: Color,
+    pub(super) sunken_bg: Color,
+    pub(super) muted_fg: Color,
 }
 
-impl ChunkTheme {
+impl MarkdownColors {
     fn current() -> Self {
-        let state = peri_theme::atoms::THEME_ATOM.state();
-        let theme = state.read();
+        Self::from(&**peri_theme::atoms::THEME_ATOM.state().read())
+    }
+}
+
+impl From<&peri_theme::theme::ThemeDefinition> for MarkdownColors {
+    fn from(theme: &peri_theme::theme::ThemeDefinition) -> Self {
         Self {
             heading_fg: theme.semantic.text.primary,
             sunken_bg: theme.semantic.surface.sunken,
@@ -523,8 +593,8 @@ pub struct MarkdownRenderCache {
     pub(super) chunk_width: u16,
     pub(super) chunk_palette: Palette,
     pub(super) chunk_base_fg: Color,
-    /// Frozen chunks embed `THEME_ATOM` colors; reuse must compare the same set.
-    pub(super) chunk_theme: Option<ChunkTheme>,
+    /// Frozen chunks embed these supplemental colors alongside the palette.
+    pub(super) chunk_theme: Option<MarkdownColors>,
     pub(super) stable_source_end: usize,
     pub(super) stable_chunk_blocks: Vec<Vec<ratatui_kit_markdown::ParsedBlock>>,
     /// 与 `stable_chunk_blocks` 等长的围栏元数据槽（已转换为全局原文坐标）。
@@ -664,6 +734,7 @@ pub fn parse_markdown_cached(
         base_style,
         &mut state,
         convert::ConvertAux {
+            colors: MarkdownColors::current(),
             image_infos: &image_infos,
             lookup: &lookup,
             fences: &fences,

@@ -18,13 +18,13 @@ use peri_theme::atoms::THEME_ATOM;
 fn context(area_height: u16) -> EntryRenderContext {
     crate::kit::atoms::init_atoms();
     crate::i18n::init(Some("en"));
-    EntryRenderContext {
-        theme: Arc::clone(&THEME_ATOM.state().read()),
-        language: crate::kit::atoms::LANG_VERSION.get(),
-        surface: EntrySurface::Message,
-        occurrence: 0,
-        image_area_height: area_height,
-    }
+    EntryRenderContext::capture(
+        Arc::clone(&THEME_ATOM.state().read()),
+        crate::kit::atoms::LANG_VERSION.get(),
+        EntrySurface::Message,
+        0,
+        area_height,
+    )
 }
 
 struct Harness {
@@ -322,6 +322,8 @@ fn user_attachment_pending_to_ready_keeps_record_row_at_top() {
     // 图片确实画在记录行之前，证明断言不是「图片没长高」的巧合。
     let cache = &harness.caches[0];
     let image = cache
+        .entry
+        .artifacts
         .image_lines
         .iter()
         .find_map(|info| info.inline.as_ref())
