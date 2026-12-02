@@ -1,6 +1,6 @@
 # P2：peri-sandbox 原生化（普通 TCP 服务先行）
 
-**状态**：任务契约；S1、S2、S3、S4 已实现（PR [#660](https://github.com/KonghaYao/peri/pull/660)，draft），S5–S6 未开始。
+**状态**：任务契约；S1、S2、S3、S4、S5 已实现（PR [#660](https://github.com/KonghaYao/peri/pull/660)，draft），S6 未开始。
 **创建日期**：2026-12-02。**优先级**：P2。**类型**：能力迁移（Bun 服务 → 同仓 Rust 二进制）。
 **来源**：TiboDots 交接计划（`/tmp/peri-sandbox-plan.md`，基线 `b6e844f3`）与
 Rust 设计 `.peri/plans/peri-sandbox-native-service.md`（工作笔记，不入库）。
@@ -55,9 +55,9 @@ worker 由同一二进制的隐藏 `mcp-start` 子命令启动，SRT 隔离交�
 | `state=stopped` | `mcpUrl:null`，`runId` 为上次运行 |
 
 S1–S3 曾明确未落地、现已由 S4 补齐的契约：`GET /v1/sandboxes/{id}/files`
-（锚定列表、UTF-16 游标、`limit`/`order`、5 万预算）。仍属 S5 的写入面：
-`POST /v1/sandboxes/{id}/files`（准入、原子写、删除屏障）；该路由的 405 `Allow`
-已按 Bun 基线写 `GET, POST`。
+（锚定列表、UTF-16 游标、`limit`/`order`、5 万预算）。S5 补齐的写入面：
+`POST /v1/sandboxes/{id}/files`（12/8 MiB 闸门、准入、每目标串行、锚定原子写、
+删除屏障）；该路由的 `Allow` 为 `GET, POST`。
 
 ## 切片
 
@@ -67,7 +67,7 @@ S1–S3 曾明确未落地、现已由 S4 补齐的契约：`GET /v1/sandboxes/{
 | S2 | 生命周期：reserve→ensure→ready→close→stopped、idle sweep、重启保持 stopped、`mcp-start` + `direct` launcher | 单次拉起、并发 ensure 只启一次、重启后 404、DELETE 语义 |
 | S3 | MCP 外层转发：冷态快照、POST/GET/DELETE、`202`/`405`/`503`、Bearer 替换、占用释放 | 冷 `tools/list` 不启动；首 `tools/call` 启动；断连释放计数 |
 | S4 | 文件桥读：锚定 list、UTF-16 游标、limit/order、5 万预算（已实现，`src/files/{mod,list,walk,path,cursor}.rs`） | 与 JS cursor 互相续页；符号链接/保留段 400；缺目录空页 |
-| S5 | 文件桥写：12/8 MiB、准入、每目标串行、原子写、删除屏障 | 无 Content-Length 超限 413；写删两种顺序；超时不重建目录 |
+| S5 | 文件桥写：12/8 MiB、准入、每目标串行、原子写、删除屏障（已实现，`src/files/{write,bridge,confined}.rs`） | 无 Content-Length 超限 413；写删两种顺序；超时不重建目录 |
 | S6 | 平台 launcher + doctor 完整体检 + 镜像目标 + Bun/Rust 对照夹具 | macOS `sandbox-exec`/Linux `process-group` 起停；对照 diff 为空 |
 
 每片统一验收：`./scripts/cargo-rmcp-patched.sh test -p peri-sandbox`、
@@ -168,6 +168,34 @@ S1/S6 另跑 `… build --locked -p peri-sandbox`。
   `… clippy -p peri-sandbox --all-targets -- -D warnings`、
   `… build --locked -p peri-sandbox`、`bash scripts/check-file-size.sh`。
 
+### S5 验收
+
+- 路由：`POST /v1/sandboxes/{id}/files` 注册在 `/v1` Bearer 门禁下，请求
+  `{path,data}`（data 标准 base64）、响应 `{file:{path,sizeBytes}}`、`Allow:
+  GET, POST`；未知 sandbox 404；非法路径/base64/body 400 `invalid_request`（或
+  `invalid_file_path`）；Vault id 403；非 unix 500 `unsupported_environment`。
+- 闸门顺序：声明 `content-length` >12 MiB → 413 `file_too_large` 且不读 body；
+  无/非法声明按 12 MiB 计费；读取前取全局准入（64 请求 / 64 MiB，满 503
+  `write_queue_full`）；流式 body 超 12 MiB → 413；解码 >8 MiB → 413。lease 覆盖
+  body 读取到提交完成。
+- 每目标串行：key=`sandboxId\0<logical path>`，同一目标最多 8 个写（持有 + 等待），
+  超出 503 `write_queue_full`（message 固定）；不同目标互不等待。
+- 写入：路径锚定与 S4 同源（`<root>/<sandboxId>/workspace`，不信任
+  `bindings.workspacePath`）；同目录 `.peri-<24 hex>.tmp` 独占创建 → 写入 →
+  fsync → rename；提交前后逐级 `openat(O_NOFOLLOW|O_DIRECTORY)` 复核 `(dev,ino)`；
+  回滚只删自己写入的 inode；符号链接/保留段/`outputs` 本身/`..`/NUL/`\` 拒绝。
+- 删除屏障：写持有环境 lease；`close` 先 `writes_settled` 再删目录/绑定；写先赢 →
+  删除等待；删除先赢 → 写复检 404；超时后目录不被重建。
+- 超时：15s 进程内 deadline → 503 `write_outcome_unknown`；阻塞写真正返回后才释放
+  slot 与屏障（响应可能晚于 15s 一个在途系统调用）。
+- 测试：`src/files/write_test.rs`（路由/Allow/401/403/404/400/413、声明超限不读
+  body、未声明计费、64/64 MiB、同目标串行、写先/删先、超时与不重建）、
+  `src/files/bridge_test.rs`（计费、请求槽、每目标 8 个等待者）、
+  `src/files/confined_test.rs`（目录创建/覆盖、符号链接、提交前替换目录回滚、
+  deadline 清临时文件）。验证：`test -p peri-sandbox`、
+  `clippy -p peri-sandbox --all-targets -- -D warnings`、
+  `build --locked -p peri-sandbox`、`bash scripts/check-file-size.sh`。
+
 ## 待确认项
 
 1. `auto` 在 Linux 仍映射 `systemd`，而镜像默认 `process-group`；doctor 报错的判定标准待确认。
@@ -185,9 +213,13 @@ S1/S6 另跑 `… build --locked -p peri-sandbox`。
    启动（启动日志 `swarm_provider_unavailable`）。这是切片内的临时状态。
 7. idle 回收后本实现投影 `stopped`（Bun 在内存里保留 `reserved` 预留）；必须重新
    `POST lazy` 才能唤醒，与 S2 验收一致，但与 Bun 的 canStart 行为不同。
-8. S4 的 405 `Allow` 已按 Bun 基线写 `GET, POST`，但 POST 要等 S5 才实现（中间
-   状态对 POST 返回 405）。非 unix 构建没有 `openat` 锚定，文件桥返回 500
+8. 非 unix 构建没有 `openat` 锚定，文件桥读与写都返回 500
    `unsupported_environment`；Windows 原生路径留到 S6 评估。
+9. S5 的超时是进程内 deadline，不杀进程：超过 15s 时仍在途的系统调用（如 fsync）
+   必须返回后才报 503 `write_outcome_unknown`，因此响应可能晚于 15s；这也是
+   lease/屏障/准入槽不被提前释放的前提（Bun 用 SIGKILL 子进程达到同一效果）。
+10. S5 未移植 Bun 的 4 个 confined-write 子进程槽：Rust 在阻塞线程池内写，资源
+   上界由 64 请求准入约束；该差异不影响线协议。
 
 ## 来源
 

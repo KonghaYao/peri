@@ -8,7 +8,8 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 > 二进制，由隐藏 `mcp-start` 启动。S1 分配身份；S2 已接入 reserve→ensure→ready→
 > close→stopped 的完整生命周期与 idle 回收；S3 已接入 `/sandboxes/{id}/mcp`
 > 转发、冷态工具面与订阅；S4 已接入 `GET /v1/sandboxes/{id}/files` 只读列表
-> （锚定遍历、UTF-16 游标、5 万条扫描预算）。
+> （锚定遍历、UTF-16 游标、5 万条扫描预算）；S5 已接入同一路由的 `POST` 写入
+> （12/8 MiB 闸门、全局准入、每目标串行、锚定原子写、删除屏障）。
 
 | 我想做什么 | 主文件 | 稳定入口与契约 |
 | --- | --- | --- |
@@ -22,6 +23,7 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 | 改订阅 relay | `src/mcp/subscription.rs` | `parse_listen`、`open`；ACK 携带 honoredFilter 与 `io.modelcontextprotocol/subscriptionId`；ACK 前缓冲 64、溢出 200 + `-32603`；10s keepalive；正常结束 `resultType:"complete"`；>1 MiB 关闭订阅；body Drop 取消上游 |
 | 改任务记账 | `src/mcp/tasks.rs` | `TaskTracker::{observe,observe_response,is_busy,spawn_reconcile}`；只观察 `tools/call`、取消通知、转发结果中的 task/`tasks/get` 与 `notifications/tasks`；Bash 取消后不确定即 busy，`shell_task_list` 对账为空才释放；`peri/taskOwner`/`peri/threadOwner` 只读不注入 |
 | 改文件桥只读列表 | `src/files/mod.rs`、`src/files/{list,walk,path,cursor}.rs` | `list_files`、`ListOptions`、`FilePage`；`GET /v1/sandboxes/{id}/files`，405 `Allow: GET, POST`；只读 `<root>/<sandboxId>/workspace`，不信任 `bindings.workspacePath`（不一致 409 `file_conflict`）；`order` 默认 `desc`、`limit` 1..=100 默认 20、`page` 为 base64url(`{v:1,o,a}`)；缺目录空页；符号链接/非目录过滤 400；5 万条 413 `file_too_large`；非 unix 构建返回 500 `unsupported_environment` |
+| 改文件桥写入 | `src/files/write.rs`、`src/files/{bridge,confined}.rs` | `write_file`、`write_workspace_file`、`FileBridge`、`write_confined`；`POST /v1/sandboxes/{id}/files` 请求 `{path,data}`（data 为标准 base64）、响应 `{file:{path,sizeBytes}}`、`Allow: GET, POST`；声明 `content-length` >12 MiB 时不读 body 直接 413，无/非法声明按 12 MiB 计费，全局 64 请求/64 MiB，满 503 `write_queue_full`；解码 >8 MiB 413；每目标 `sandboxId\0<logical path>` 最多 8 个写在等；同目录 `.peri-<24 hex>.tmp` 独占创建 → fsync → rename，提交前后复核整条 `openat(O_NOFOLLOW)` 链，回滚只删自己的 inode；15s deadline → 503 `write_outcome_unknown`（阻塞写真正返回后才释放 lease）；不跟随符号链接、不信任 `bindings.workspacePath`；非 unix 构建返回 500 `unsupported_environment` |
 | 改进程内 MCP 服务 | `src/mcp/backend.rs` | `SandboxMcp::new/handle_http/tasks_busy/shutdown`；每沙箱一个 `StreamableHttpService`，上游 `UpstreamProxy`，协议固定 `2026-07-28`，`allowed_hosts` 关闭（不监听端口） |
 | 改 provider 选择 | `src/lifecycle/provider.rs`、`src/doctor.rs` | `ProviderKind`、`select_provider`、`selection_from_env`；`auto` 保持 darwin→macos、linux→systemd，另接受 `macos`/`direct`；S2 实际只有 direct launcher（S6 接真实隔离） |
 | 改隐藏 worker 入口 | `src/mcp_start.rs`、`src/main.rs` | `mcp_start::parse_args/run`；argv 固定 `peri --capability workspace --stdio --confine-to-workspace --workspace <path>`；复用 `peri_middlewares::mcp::standalone::run`；入口在 Tokio 之前分派；`--srt-apply-seccomp` 仍未实现 |
@@ -31,16 +33,19 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 | 改旧 settings 只读解析 | `src/settings.rs` | `resolve_settings_path`、`load`、`load_from_value`；strictObject，`periPath`/`periSha256` 必填；不写新键、不合成默认文件 |
 | 改 doctor 输出与 provider 检测 | `src/doctor.rs` | `run`、`report`；provider 选择复用 `lifecycle::provider`；`auto` 映射保持 Bun 兼容，退出码 0/1 与 Bun `cli.ts` 一致 |
 
-S4 之后仍未注册的契约：`POST /v1/sandboxes/{id}/files`（S5 的写入、准入、原子写
-与删除屏障），因此该路由的 405 `Allow` 已按基线写 `GET, POST`，但 POST 当前仍回
-405。Vault 环境 id（`env_vlt_*`）在 TCP 面固定 403
-`vault_route_unavailable`。停止态且无预留的环境在 MCP 路由上由
-`Manager::ensure_for_request` 返回 `None` 映射 404；文件桥的 GET 不启动实例，
-`reserved`/`stopped` 也能列。
+文件桥路由的 `GET`/`POST` 均已注册：`GET` 只读、冷态也可列，`POST` 按 S5 契约
+写入（冷态 `reserved`/`stopped` 也能写并创建目录；未知 id 在路径/base64 校验之后
+返回 404）。文件桥没有删除接口（客户端没有删除调用）。Vault 环境 id（`env_vlt_*`）
+在 TCP 面固定 403 `vault_route_unavailable`。停止态且无预留的环境在 MCP 路由上由
+`Manager::ensure_for_request` 返回 `None` 映射 404。
 
 删除屏障：`Manager::acquire_workspace_write` 返回 `WorkspaceLease`；`close` 在停
-实例、删目录/绑定前等待所有 lease 结算。S5 只使用这个接口，manager 不感知写
-协议；S4 的只读列表不取 lease（目录被 close 删除时读不重建、也不返回半成品）。
+实例、删目录/绑定前等待所有 lease 结算。写入在路径/base64 校验通过后取 lease，
+覆盖绑定复检、每目标队列与整个原子写；写先赢 → 删除等待，删除先赢 → 屏障内复检
+得到 404 且不会重建目录。manager 不感知写协议；S4 的只读列表不取 lease（目录被
+close 删除时读不重建、也不返回半成品）。超时是进程内 deadline：只有阻塞写真正
+返回（I/O 已放弃）后才释放 lease/目标锁/准入槽，因此删除不会与在途
+`mkdir`/`rename` 竞态。
 
 依赖边界：`sqlx` 允许经 `peri-middlewares → peri-agent → peri-resources` 传递引入
 （同二进制 worker + 单一权威 Workspace MCP，见任务契约的依赖例外）；
@@ -61,7 +66,12 @@ worker + `oneshot`；冷态不启动、`tools/call`、405/404/502、订阅 ACK �
 凭据剥离/订阅溢出与 1 MiB 上限在 `src/mcp/{headers,subscription,tasks,cold}_test.rs`。
 S4 文件桥在 `src/files/mod_test.rs`（路由/Allow/401/404/409/413、close 不重建目录、
 5 万条预算）、`src/files/list_test.rs`（UTF-16 顺序、游标、符号链接/保留段/深度、
-预算边界）、`src/files/{path,cursor}_test.rs`；跨实现游标夹具
+预算边界）、`src/files/{path,cursor}_test.rs`。S5 写入在
+`src/files/write_test.rs`（信封/Allow、body/path/base64 校验、声明超限不读 body、
+未声明与流式 12 MiB、8 MiB、准入 64/64 MiB、同目标串行、写先/删先两种顺序、
+超时 unknown 与目录不重建）、`src/files/bridge_test.rs`（计费、请求槽、每目标 8 个
+等待者、不同目标互不等待）、`src/files/confined_test.rs`（目录创建/覆盖、符号链接、
+提交前替换目录的回滚、deadline 清临时文件）。跨实现游标夹具
 `tests/fixtures/files-list-cursor.json` 由
 `bun peri-sandbox-service/tests/fixtures/generate-files-list-fixture.ts` 生成（临时
 目录树 → Bun 页面与游标 → Rust 续页；把 Rust 游标写回 `rustCursor.cursor` 后再跑
