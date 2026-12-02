@@ -18,13 +18,12 @@
 
 ## 调度方验收
 
-已执行：真实 PostgreSQL 16.16（隔离临时 role/database，未输出 DSN）上的 v5 schema 套件 18 passed / 0 failed（阶段 1 形状与本次迁移）。
+已执行：真实 PostgreSQL 16.16（隔离临时 role/database，未输出 DSN）上的 v5 schema 套件 18 passed / 0 failed（阶段 1 形状与本次迁移）；application 快照套件 1 passed / 0 failed（application 与 binding 同事务提交、模板删除后 manifest 保留）。
 
 以下为 NOT_RUN：
 
 | 面 | 隔离条件与验证命令 |
 | --- | --- |
-| PostgreSQL 应用原子性 | 隔离 `PERI_TEST_POSTGRES_URL`，不打印 DSN。v5 schema 已由调度方跑通 18/18；应用快照行仍需运行 `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --lib store::postgres::environment_applications::tests -- --ignored --test-threads=1`。 |
 | 两库与会话附着 | 在两个独立的测试数据库设置 `PERI_SWARM_SESSION_STORE`、`PERI_SWARM_STATE_STORE`。运行 `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it template_application_two_postgres -- --ignored --test-threads=1`。 |
 | S3 / S3-compatible | 私有测试桶 `PERI_TEST_S3_BUCKET`、`PERI_TEST_S3_REGION`，端点等可选 `PERI_TEST_S3_*` 配置；凭据用标准 AWS 链。运行 `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --lib template_object_store_s3 -- --ignored --test-threads=1`。 |
 | Bun + SRT + Peri | 先构建 `./scripts/cargo-rmcp-patched.sh build --locked -p peri-tui --bin peri`，准备 `peri-sandbox` 包依赖。设置 `PERI_PATH` 为构建得到的 `peri` 的绝对路径、`PERI_TEST_TEMPLATE_REAL_SANDBOX=1`，运行 `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it template_application_real_sandbox -- --ignored --test-threads=1 --nocapture`。夹具使用 loopback 随机端口和临时根；记录平台/provider、50 文件 / 4 MiB 预置耗时、冷态以及恢复，不作为吞吐承诺。 |
