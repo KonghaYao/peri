@@ -31,7 +31,8 @@ use crate::config::{
     SETTINGS_ENV,
 };
 use crate::errors::SwarmError;
-use crate::lifecycle::launch::{srt_runtime_from_value, SrtRuntime, SRT_CLI_ENV};
+use crate::lifecycle::launch::{service_runtime, SrtRuntime, SRT_CLI_ENV};
+use crate::lifecycle::provider::service_selection;
 use crate::lifecycle::provider::{ProviderKind, DEFAULT_SELECTION};
 use crate::settings::{self, SettingsSource};
 
@@ -261,15 +262,14 @@ pub struct DoctorInput {
 
 /// 从进程环境生成报告。
 #[must_use]
-pub fn run() -> DoctorReport {
+pub fn run(disabled_srt: bool) -> DoctorReport {
     let platform = std::env::consts::OS.to_owned();
     let bind_raw = std::env::var(BIND_ENV).unwrap_or_else(|_| DEFAULT_BIND.to_owned());
-    let provider_selection = std::env::var(PROVIDER_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_SELECTION.to_owned());
-    let config = match ServeConfig::from_env() {
-        Ok(config) => config,
+    let selection = service_selection(&platform, disabled_srt);
+    let (config, provider_selection) = match ServeConfig::from_env()
+        .and_then(|config| selection.map(|selection| (config, selection)))
+    {
+        Ok(resolved) => resolved,
         Err(error) => {
             return DoctorReport {
                 supported: false,
@@ -285,7 +285,8 @@ pub fn run() -> DoctorReport {
                 settings_source: "error".to_owned(),
                 provider: None,
                 provider_warning: None,
-                provider_selection,
+                provider_selection: std::env::var(PROVIDER_ENV)
+                    .unwrap_or_else(|_| DEFAULT_SELECTION.to_owned()),
                 checks: BTreeMap::from([(
                     "config".to_owned(),
                     CheckOutcome::failed(error.to_string()),
@@ -300,18 +301,16 @@ pub fn run() -> DoctorReport {
         settings::resolve_settings_path(settings_value.as_deref(), home.as_deref()).ok();
     let settings = settings::load_from_value(settings_value.as_deref(), home.as_deref());
     let srt_value = std::env::var_os(SRT_CLI_ENV);
-    // `direct` 不读取 SRT CLI：非法值也不阻塞无隔离 provider。
-    let srt = match select_provider(&platform, &provider_selection) {
-        Ok(ProviderKind::Direct) => Ok(None),
-        _ => srt_runtime_from_value(srt_value.as_deref()),
-    };
+    let executable = PathBuf::from(current_executable());
+    let srt = select_provider(&platform, &provider_selection)
+        .and_then(|provider| service_runtime(provider, srt_value.as_deref(), &executable));
     report(DoctorInput {
         config,
         platform,
         provider_selection,
         settings,
         settings_path,
-        executable: PathBuf::from(current_executable()),
+        executable,
         srt,
         probe: EnvironmentProbe::system(),
     })

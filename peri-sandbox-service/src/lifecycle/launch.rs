@@ -37,6 +37,7 @@ use crate::lifecycle::worker::{worker_args, LaunchError, WorkerSpec};
 /// 维护者定名**（见任务契约待确认项）。未设置时 SRT provider 不可用；`direct` 不
 /// 读取该变量（非法值也不阻塞 direct），与 doctor 语义一致。
 pub const SRT_CLI_ENV: &str = "PERI_SANDBOX_SRT_CLI";
+pub const EMBEDDED_SRT_COMMAND: &str = "__srt";
 
 /// `direct` worker 继承服务环境时剔除的变量。
 ///
@@ -66,6 +67,7 @@ pub const DEFAULT_CPU_QUOTA: &str = "100%";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SrtRuntime {
     cli: PathBuf,
+    embedded: bool,
 }
 
 impl SrtRuntime {
@@ -73,7 +75,27 @@ impl SrtRuntime {
     /// 这里保留原值以便错误消息指出用户配置的路径。
     #[must_use]
     pub fn new(cli: impl Into<PathBuf>) -> Self {
-        Self { cli: cli.into() }
+        Self {
+            cli: cli.into(),
+            embedded: false,
+        }
+    }
+
+    pub fn embedded(executable: PathBuf) -> Self {
+        Self {
+            cli: executable,
+            embedded: true,
+        }
+    }
+
+    pub(super) fn is_embedded(&self) -> bool {
+        self.embedded
+    }
+
+    fn prepend_dispatch(&self, args: &mut Vec<OsString>) {
+        if self.embedded {
+            args.push(OsString::from(EMBEDDED_SRT_COMMAND));
+        }
     }
 
     /// CLI 路径。
@@ -115,6 +137,18 @@ pub fn srt_runtime_for_provider(
         return Ok(None);
     }
     srt_runtime_from_value(value)
+}
+
+pub fn service_runtime(
+    provider: ProviderKind,
+    external: Option<&OsStr>,
+    executable: &Path,
+) -> Result<Option<SrtRuntime>, SwarmError> {
+    let configured = srt_runtime_for_provider(provider, external)?;
+    Ok(match provider {
+        ProviderKind::Direct => None,
+        _ => Some(configured.unwrap_or_else(|| SrtRuntime::embedded(executable.to_owned()))),
+    })
 }
 
 /// 一个沙箱在宿主上的固定布局（由 workspace 派生，与 Bun `makeDirectories` 对齐）。
@@ -264,7 +298,7 @@ pub fn plan_for(
         ProviderKind::MacosProcessGroup | ProviderKind::LinuxProcessGroup => Ok(LaunchPlan {
             provider,
             program: srt.cli().to_path_buf(),
-            args: srt_args(&layout, worker_executable),
+            args: srt_args(srt, &layout, worker_executable),
             current_dir: layout.sandbox_root.clone(),
             env: Some(srt_environment(provider, &layout, worker_executable)),
         }),
@@ -281,13 +315,15 @@ pub fn plan_for(
 }
 
 /// `srt.cli --settings <policy> -- <worker> <worker_args…>`。
-fn srt_args(layout: &SandboxLayout, worker_executable: &Path) -> Vec<OsString> {
-    let mut args = vec![
+fn srt_args(srt: &SrtRuntime, layout: &SandboxLayout, worker_executable: &Path) -> Vec<OsString> {
+    let mut args = Vec::new();
+    srt.prepend_dispatch(&mut args);
+    args.extend([
         OsString::from("--settings"),
         layout.policy.as_os_str().to_owned(),
         OsString::from("--"),
         worker_executable.as_os_str().to_owned(),
-    ];
+    ]);
     args.extend(worker_args(&layout.workspace));
     args
 }
@@ -455,6 +491,7 @@ fn systemd_args(
     args.push(assignment("CLAUDE_CODE_TMPDIR", OsStr::new("/tmp/claude")));
     args.push(assignment("LANG", OsStr::new("C.UTF-8")));
     args.push(srt.cli().as_os_str().to_owned());
+    srt.prepend_dispatch(&mut args);
     args.push(OsString::from("--settings"));
     args.push(layout.policy.as_os_str().to_owned());
     args.push(OsString::from("--"));

@@ -30,8 +30,9 @@ use crate::lifecycle::worker::{Worker, WorkerLauncher, WorkerSpec};
 mod close;
 mod commit;
 mod description;
-mod fs_guard;
+pub(crate) mod fs_guard;
 pub mod launch;
+mod policy;
 pub mod provider;
 mod start_commit;
 pub mod worker;
@@ -184,10 +185,26 @@ impl Manager {
         &self,
         logical_env_id: &str,
     ) -> Option<Arc<crate::mcp::backend::SandboxMcp>> {
-        lock(&self.inner.state)
+        self.mcp_backend_for(logical_env_id, None)
+    }
+
+    pub(crate) fn mcp_backend_for(
+        &self,
+        logical_env_id: &str,
+        expected: Option<&str>,
+    ) -> Option<Arc<crate::mcp::backend::SandboxMcp>> {
+        let state = lock(&self.inner.state);
+        if self.inner.bindings.is_v1()
+            && (state.blocked.contains(logical_env_id) || self.is_closing(logical_env_id))
+        {
+            return None;
+        }
+        let backend = state
             .running
             .get(logical_env_id)
-            .and_then(|running| running.worker.mcp())
+            .filter(|running| expected.is_none_or(|id| id == running.run_id))
+            .and_then(|running| running.worker.mcp());
+        backend.filter(|mcp| !self.inner.bindings.is_v1() || mcp.is_available())
     }
 
     /// 运行中 provider 的 `serverInfo.version`（管理面投影使用）。
@@ -283,6 +300,21 @@ impl Manager {
         self.when_close_settled(logical_env_id).await;
         let gate = self.start_gate(logical_env_id);
         let _guard = gate.lock().await;
+        if self.inner.bindings.is_v1()
+            && self.running_snapshot(logical_env_id).is_none()
+            && self.inner.bindings.runtime_owned(logical_env_id).await?
+        {
+            return Err(SwarmError::new(
+                ErrorCode::StopIncomplete,
+                "previous runtime scope has no confirmed exit",
+            ));
+        }
+        if lock(&self.inner.state).blocked.contains(logical_env_id) {
+            return Err(SwarmError::new(
+                ErrorCode::StopIncomplete,
+                "sandbox stop was not confirmed; refusing to restart it until it is reserved again.",
+            ));
+        }
         if self.running_snapshot(logical_env_id).is_some() {
             let id = logical_env_id.to_owned();
             return self
@@ -291,12 +323,6 @@ impl Manager {
                 })
                 .await?
                 .ok_or_else(|| superseded_commit(logical_env_id));
-        }
-        if lock(&self.inner.state).blocked.contains(logical_env_id) {
-            return Err(SwarmError::new(
-                ErrorCode::StopIncomplete,
-                "sandbox stop was not confirmed; refusing to restart it until it is reserved again.",
-            ));
         }
         let reservation = self.begin_reservation(logical_env_id).await?;
         let id = logical_env_id.to_owned();

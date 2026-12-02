@@ -125,6 +125,31 @@ pub fn selection_from_env() -> String {
         .unwrap_or_else(|| DEFAULT_SELECTION.to_owned())
 }
 
+/// Explicitly select the unsandboxed service mode. The library's direct launcher
+/// also serves the short-lived metadata probe.
+pub fn service_selection(platform: &str, disabled_srt: bool) -> Result<String, SwarmError> {
+    if disabled_srt {
+        return Ok("direct".to_owned());
+    }
+    let selection = std::env::var(PROVIDER_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            if platform == "linux" {
+                "process-group".to_owned()
+            } else {
+                DEFAULT_SELECTION.to_owned()
+            }
+        });
+    if selection.trim() == "direct" {
+        return Err(SwarmError::new(
+            ErrorCode::InvalidConfig,
+            "the direct provider requires --disabled-srt",
+        ));
+    }
+    Ok(selection)
+}
+
 #[cfg(test)]
 #[path = "provider_test.rs"]
 mod tests;

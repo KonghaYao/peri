@@ -14,14 +14,19 @@ use std::ffi::OsStr;
 use std::fmt::Display;
 use std::process::ExitCode;
 
+#[cfg(feature = "full")]
+use peri_swarm::bootstrap::run_with_telemetry;
 use peri_swarm::bootstrap::{
-    run_with_telemetry, vault_drain_from_env, vault_rekey_from_env, BootstrapConfig,
+    run_mini, vault_drain_from_env, vault_rekey_from_env, BootstrapConfig,
 };
 use peri_swarm::domain::LogicalId;
-use peri_swarm::{store::VaultRekeyOutcome, telemetry};
+use peri_swarm::store::VaultRekeyOutcome;
+#[cfg(feature = "full")]
+use peri_swarm::telemetry;
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
+    let mut mini = false;
     match args.next().as_deref() {
         Some(command) if command == OsStr::new("vault-rekey") => {
             if args.next().is_some() {
@@ -41,7 +46,9 @@ fn main() -> ExitCode {
                 Err(error) => failed(error),
             };
         }
-        _ => {}
+        Some(command) if command == OsStr::new("--mini") && args.next().is_none() => mini = true,
+        Some(_) => return failed("usage: peri-swarm [--mini]"),
+        None => {}
     }
 
     let config = match BootstrapConfig::from_env() {
@@ -52,16 +59,28 @@ fn main() -> ExitCode {
         // 在单线程入口移除目标变量；禁用时也不让残留的值被子进程继承。
         std::env::remove_var(name);
     }
-    serve(config)
+    serve(config, mini)
 }
 
 #[tokio::main]
-async fn serve(config: BootstrapConfig) -> ExitCode {
-    let telemetry = telemetry::init();
-    match run_with_telemetry(config, telemetry.http_telemetry()).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => failed(error),
+async fn serve(config: BootstrapConfig, mini: bool) -> ExitCode {
+    if mini || !cfg!(feature = "full") {
+        let _ = tracing_subscriber::fmt().try_init();
+        return match run_mini(config).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => failed(error),
+        };
     }
+    #[cfg(feature = "full")]
+    {
+        let telemetry = telemetry::init();
+        match run_with_telemetry(config, telemetry.http_telemetry()).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => failed(error),
+        }
+    }
+    #[cfg(not(feature = "full"))]
+    unreachable!("mini is the default without full features")
 }
 
 #[tokio::main]

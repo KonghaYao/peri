@@ -1,5 +1,58 @@
 # peri-swarm-mini
 
+## 裸机启动
+
+准备 `pgx`、`peri-sandbox` 和 Mini 构建的 `peri-swarm`。从源码构建 Rust 服务时使用 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox` 和 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features`。完整构建也可以用 `peri-swarm --mini` 启动。默认 SRT 在 Linux 使用宿主的 `bwrap`、`socat` 和 `bash`，在 macOS 使用 `sandbox-exec`。
+
+先保存状态目录，运行以下三段命令，每段使用一个终端。终端启动前加载同一份环境配置。模型配置沿用 `~/.peri/settings.json`。
+
+```bash
+export PERI_MINI_DATA="$HOME/.local/state/peri-mini"
+mkdir -p "$PERI_MINI_DATA/workspace"
+pgx start --data-dir "$PERI_MINI_DATA/pg" \
+  --installation-dir "$PERI_MINI_DATA/pg-install" \
+  --password-file "$PERI_MINI_DATA/pg.password" \
+  --database peri_session --database peri_swarm_state
+```
+
+```bash
+export PERI_SWARM_BUN_TOKEN='<生成的沙箱凭据>'
+export PERI_SWARM_SANDBOXES_ROOT="$PERI_MINI_DATA/sandboxes"
+peri-sandbox serve
+```
+
+```bash
+export PERI_SWARM_BUN_TOKEN='<同一个沙箱凭据>'
+export PERI_SWARM_API_KEY='<独立生成的网关凭据>'
+export PERI_SWARM_MACHINE_ID='<此部署固定的 UUID>'
+export PERI_SWARM_WORKSPACE_ROOT="$PERI_MINI_DATA/workspace"
+export PERI_SWARM_SANDBOX_BASE_URL=http://127.0.0.1:8081
+PGX_PASSWORD="$(cat "$PERI_MINI_DATA/pg.password")"
+export PERI_SWARM_SESSION_STORE="postgresql://postgres:$PGX_PASSWORD@127.0.0.1:5432/peri_session"
+export PERI_SWARM_STATE_STORE="postgresql://postgres:$PGX_PASSWORD@127.0.0.1:5432/peri_swarm_state"
+peri-swarm
+```
+
+网关 `GET http://127.0.0.1:8080/healthz` 可检查进程。OpenAI Agents 客户端使用网关地址和 `PERI_SWARM_API_KEY`。普通工作区显式裸跑时使用 `peri-sandbox serve --disabled-srt`。
+
+### 接入 Herdr 管理的机器
+
+每台执行机在 Herdr 的 tab 中运行 `peri-sandbox serve`，并设置自己的 `PERI_SANDBOX_NODE_ID`、`PERI_SWARM_BUN_TOKEN` 和状态根。由 Herdr 的 SSH 会话把各台机器的 `127.0.0.1:8081` 分别转发到主控回环端口。主控读取这些转发地址和节点凭据的环境变量名。
+
+```yaml
+nodes:
+  - id: box-a
+    endpoint: http://127.0.0.1:18081
+    token_env: BOX_A_TOKEN
+  - id: box-b
+    endpoint: http://127.0.0.1:18082
+    token_env: BOX_B_TOKEN
+```
+
+主控设置 `PERI_SANDBOX_NODES_FILE` 为此 YAML 的绝对路径，再运行 `peri-sandbox serve`。Swarm 仍连接主控的 8081。主控和执行端使用不同的 Bearer 凭据以及各自的状态根。集群显式裸跑时在主控和每个执行端都使用 `--disabled-srt`。
+
+## 旧版容器部署
+
 单机版的 Peri Swarm：**一个网关容器**跑完网关、PostgreSQL 和 Rivet engine，
 再加**一个沙箱容器**承载 hosted 会话。不需要单独的 `postgres`、`rivet-engine`、
 `rivet-init` 或 `nginx`。

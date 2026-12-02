@@ -58,22 +58,28 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+#[cfg(feature = "full")]
 use std::sync::Arc;
 use std::time::Duration;
 
-use peri_acp_types::session_resources::SessionStoreShutdownPort;
-use peri_resources::{RemoteWorkspaceEnvironment, Resources, SessionStorePoolPolicy};
+#[cfg(feature = "full")]
 use rivetkit::client::{Client, ClientConfig};
+#[cfg(feature = "full")]
 use rivetkit::{EngineSpawnMode, ServeConfig};
+#[cfg(feature = "full")]
 use tokio::net::TcpListener;
+#[cfg(feature = "full")]
 use tokio::task::JoinHandle;
+#[cfg(feature = "full")]
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
+#[cfg(feature = "full")]
 use crate::actor::deployment::{install_deployment, StaticDeployment};
 use crate::actor::runtime::SessionStoreDeployment;
 use crate::actor::service::ActorServiceConfig;
+#[cfg(feature = "full")]
 use crate::actor::swarm;
 use crate::config::{
     is_env_var_name, is_loopback_endpoint, optional_non_empty, parse_bind,
@@ -84,14 +90,22 @@ use crate::config::{
     BUN_BASE_URL_ENV, BUN_BEARER_ENV, BUN_TOKEN_ENV, BUN_URL_ALIAS_ENV, MODEL_ENV,
     WORKSPACE_ROOT_ENV,
 };
+#[cfg(feature = "full")]
 use crate::gateway::{RivetServiceConfig, RivetSwarmService};
 use crate::http::openai::OpenAiPassthrough;
+#[cfg(feature = "full")]
 use crate::http::{build_router, AppState};
 use crate::sandbox::SandboxClientConfig;
+#[cfg(feature = "full")]
 use crate::store::SwarmStore;
 #[path = "bootstrap_vaults.rs"]
 pub(crate) mod vaults;
 pub use vaults::{vault_drain_from_env, vault_rekey_from_env};
+mod mini;
+mod stores;
+#[cfg(feature = "full")]
+use mini::drain;
+pub use mini::run_mini;
 
 /// PostgreSQL DSN for the Peri session store.
 pub const SESSION_STORE_ENV: &str = "PERI_SWARM_SESSION_STORE";
@@ -173,6 +187,7 @@ impl RivetEngineSpawn {
     }
 
     #[must_use]
+    #[cfg(feature = "full")]
     pub fn rivetkit_mode(self) -> EngineSpawnMode {
         match self {
             Self::Always => EngineSpawnMode::Always,
@@ -208,6 +223,7 @@ impl RivetConfig {
 
     /// Resolve the token value once. A named variable is re-checked at runtime
     /// so a value present at parse time but unset later fails visibly.
+    #[cfg(any(feature = "full", test))]
     fn resolve_token<F>(&self, lookup: F) -> Result<String, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
@@ -245,10 +261,8 @@ impl std::fmt::Debug for RivetConfig {
 /// One model per actor (`design §0.4-3`); the channel is the SSE fan-out bound.
 const ACTOR_CHANNEL_CAPACITY: usize = 256;
 
-/// How long shutdown waits for the gateway/registry tasks before aborting.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
-
 /// Bound on the reachability probe for an engine this process must not spawn.
+#[cfg(feature = "full")]
 const RIVET_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often idle allocator pages are returned to the OS.
@@ -258,6 +272,7 @@ const RIVET_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
 /// glibc never hands them back on its own, so the process keeps that high-water
 /// RSS until restarted. Ten minutes bounds the retention window without adding
 /// scheduling pressure to a maintenance-only task.
+#[cfg(feature = "full")]
 const ALLOCATOR_TRIM_INTERVAL: Duration = Duration::from_secs(600);
 
 /// A parse or validation failure of the process environment.
@@ -321,6 +336,7 @@ pub struct BootstrapConfig {
     /// with a diagnosable "bridge not configured" error; `none` sessions are
     /// unaffected.
     pub sandbox: Option<SandboxClientConfig>,
+    sandbox_native_v1: bool,
     pub vaults: crate::config::VaultConfig,
     /// Automations switch and scheduler tuning; parsed once with the rest of
     /// the process configuration so a typo fails startup.
@@ -393,7 +409,7 @@ impl BootstrapConfig {
         let workspace_value =
             lookup(WORKSPACE_ROOT_ENV).ok_or(ConfigError::MissingEnv(WORKSPACE_ROOT_ENV))?;
         let workspace_root = PathBuf::from(workspace_value);
-        RemoteWorkspaceEnvironment::virtual_workspace(
+        peri_resources::RemoteWorkspaceEnvironment::virtual_workspace(
             &machine_id.to_string(),
             workspace_root.clone(),
         )
@@ -425,9 +441,16 @@ impl BootstrapConfig {
         // S8a3a: the Bun sandbox bridge is optional. A hosted environment is
         // rejected at session creation when it is missing, so a `none`
         // deployment keeps working unchanged.
-        let (bun_base_url_variable, bun_base_url_value) = match lookup(BUN_BASE_URL_ENV) {
-            Some(value) => (BUN_BASE_URL_ENV, Some(value)),
-            None => (BUN_URL_ALIAS_ENV, lookup(BUN_URL_ALIAS_ENV)),
+        const V1_URL_ENV: &str = "PERI_SWARM_SANDBOX_BASE_URL";
+        let native_url = lookup(V1_URL_ENV);
+        let native_v1 = native_url.is_some();
+        let (bun_base_url_variable, bun_base_url_value) = if native_v1 {
+            (V1_URL_ENV, native_url)
+        } else {
+            match lookup(BUN_BASE_URL_ENV) {
+                Some(value) => (BUN_BASE_URL_ENV, Some(value)),
+                None => (BUN_URL_ALIAS_ENV, lookup(BUN_URL_ALIAS_ENV)),
+            }
         };
         let bun_allow_non_loopback = parse_bun_allow_non_loopback(&lookup)?;
         let bun_base_url = match bun_base_url_value {
@@ -472,6 +495,9 @@ impl BootstrapConfig {
                 reason: format!("requires {BUN_BASE_URL_ENV}"),
             });
         }
+        if native_v1 && bun_token.is_none() {
+            return Err(ConfigError::MissingEnv(BUN_TOKEN_ENV));
+        }
         // A reachable-from-the-network bridge without a token is an open
         // sandbox executor: the outer Bearer is the only authentication it
         // verifies, so a non-loopback base URL makes the token mandatory. The
@@ -512,6 +538,7 @@ impl BootstrapConfig {
                 bearer_env: bun_bearer_env,
             },
             sandbox,
+            sandbox_native_v1: native_v1,
             vaults,
             automations,
         })
@@ -535,10 +562,9 @@ impl BootstrapConfig {
             model: self.model.clone(),
             channel_capacity: ACTOR_CHANNEL_CAPACITY,
             vaults,
-            sandbox: self
-                .sandbox
-                .clone()
-                .map(crate::sandbox::BunSandboxClient::new),
+            sandbox: self.sandbox.clone().map(|config| {
+                crate::sandbox::BunSandboxClient::new(config).with_native_v1(self.sandbox_native_v1)
+            }),
         }
     }
 
@@ -656,6 +682,9 @@ where
 /// Run the process until shutdown. Errors are startup/runtime failures of this
 /// process; none of them is repaired by opening a local store.
 pub async fn run(config: BootstrapConfig) -> Result<(), BootstrapError> {
+    #[cfg(not(feature = "full"))]
+    return run_mini(config).await;
+    #[cfg(feature = "full")]
     run_with_telemetry(config, None).await
 }
 
@@ -665,6 +694,7 @@ pub async fn run(config: BootstrapConfig) -> Result<(), BootstrapError> {
 /// disabled path (no middleware, no exporters). The guard itself is owned by
 /// `main`, not here: its flush must happen after this function returns and the
 /// stores are closed.
+#[cfg(feature = "full")]
 pub async fn run_with_telemetry(
     config: BootstrapConfig,
     telemetry: Option<crate::telemetry::HttpTelemetry>,
@@ -695,49 +725,7 @@ pub async fn run_with_telemetry(
     preflight_external_engine(&config.rivet).await?;
     let (vault_runtime, gateway_tls) = vaults::runtime_config(&config).await?;
 
-    let environment = RemoteWorkspaceEnvironment::virtual_workspace(
-        &config.machine_id.to_string(),
-        config.workspace_root.clone(),
-    )
-    .map_err(|error| BootstrapError::Environment(error.to_string()))?;
-
-    tracing::info!(
-        bind = %config.bind_addr,
-        engine = %config.store_engine,
-        machine_id = %config.machine_id,
-        "opening the remote Peri session store"
-    );
-    // One deployment-wide session-store facade serves every ACP child and the
-    // cold-actor `sessions.subagents` read. Connection
-    // budget with PostgreSQL's default max_connections=100:
-    //   2 replicas × (32 session + 8 state) + 3 reserved = 83 ≤ 100.
-    // 32 is a cap, not a reservation (`min_connections(0)`): an idle pool
-    // returns its connections. The single-facade default stays 2.
-    let resources = Resources::open_deployment_in_remote_environment_with_pool(
-        &config.session_store_deployment(),
-        environment,
-        SessionStorePoolPolicy::new(32),
-    )
-    .await
-    .map_err(|error| BootstrapError::StoreOpen(format!("{error:#}")))?;
-
-    // The process keeps the close right for both stores and hands the session
-    // store's business handle to the deployment: every ACP child clones it
-    // instead of opening its own facade and PostgreSQL pool.
-    let (session_resources, store_shutdown) = resources.into_parts();
-
-    let state_store = match vaults::open_state_store(&config).await {
-        Ok(store) => Arc::new(store),
-        Err(error) => {
-            if let Err(close_error) = store_shutdown.shutdown().await {
-                tracing::warn!(
-                    error = %close_error,
-                    "remote Peri session store close failed after the state store failed to open"
-                );
-            }
-            return Err(error);
-        }
-    };
+    let (session_resources, store_shutdown, state_store) = stores::open(&config).await?;
 
     let store: Arc<dyn SwarmStore> = state_store.clone();
 
@@ -908,31 +896,7 @@ pub async fn run_with_telemetry(
         drain("automation scheduler", task).await;
     }
 
-    // Close both stores even when the first one fails, and only report a close
-    // failure when nothing else already failed.
-    let mut close_failure = None;
-    match store_shutdown.shutdown().await {
-        Ok(()) => tracing::info!("remote Peri session store closed"),
-        Err(error) => {
-            tracing::error!(error = %error, "remote Peri session store close failed");
-            if outcome.is_ok() {
-                close_failure = Some(BootstrapError::StoreClose(error.to_string()));
-            }
-        }
-    }
-    match state_store.close().await {
-        Ok(()) => tracing::info!("swarm state store closed"),
-        Err(error) => {
-            tracing::error!(error = %error, "swarm state store close failed");
-            if outcome.is_ok() && close_failure.is_none() {
-                close_failure = Some(BootstrapError::StateStoreClose(error.to_string()));
-            }
-        }
-    }
-    match close_failure {
-        Some(error) => Err(error),
-        None => outcome,
-    }
+    stores::close(store_shutdown, &state_store, outcome).await
 }
 
 /// A bounded TCP probe of an engine this process must not spawn.
@@ -941,6 +905,7 @@ pub async fn run_with_telemetry(
 /// handshake still happens in the registry task and reports its own failure.
 /// The probe runs before either database is opened so an unreachable
 /// engine stops the process without a half-initialized deployment.
+#[cfg(feature = "full")]
 async fn preflight_external_engine(rivet: &RivetConfig) -> Result<(), BootstrapError> {
     if rivet.engine_spawn.is_local() {
         return Ok(());
@@ -1011,7 +976,7 @@ fn task_end(
 ///
 /// Only glibc retains trimmed-free arena memory after a burst; elsewhere this
 /// stays a no-op so the maintenance task keeps one shape on every target.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(all(feature = "full", target_os = "linux", target_env = "gnu"))]
 fn trim_allocator() {
     // SAFETY: glibc's malloc_trim is thread-safe; it only returns free pages
     // to the OS and never invalidates live allocations.
@@ -1020,24 +985,8 @@ fn trim_allocator() {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(all(feature = "full", not(all(target_os = "linux", target_env = "gnu"))))]
 fn trim_allocator() {}
-
-/// Wait for a cancelled task, aborting it when the grace period expires.
-async fn drain(component: &'static str, task: &mut JoinHandle<Result<(), String>>) {
-    match tokio::time::timeout(SHUTDOWN_GRACE, &mut *task).await {
-        Ok(Ok(Ok(()))) => tracing::debug!(component, "task stopped"),
-        Ok(Ok(Err(error))) => tracing::warn!(component, error, "task stopped with an error"),
-        Ok(Err(error)) => tracing::warn!(component, error = %error, "task join failed"),
-        Err(_) => {
-            tracing::warn!(
-                component,
-                "task did not stop within the grace period; aborting"
-            );
-            task.abort();
-        }
-    }
-}
 
 #[cfg(test)]
 #[path = "bootstrap_test.rs"]

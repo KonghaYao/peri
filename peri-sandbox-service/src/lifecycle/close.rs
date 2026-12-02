@@ -93,6 +93,12 @@ impl Manager {
         };
         let reservation = lock(&self.inner.state).reservations.remove(logical_env_id);
         let binding = self.inner.bindings.get(logical_env_id).await;
+        if running.is_none() && self.inner.bindings.runtime_owned(logical_env_id).await? {
+            return Err(SwarmError::new(
+                ErrorCode::StopIncomplete,
+                "previous runtime scope has no confirmed exit",
+            ));
+        }
         let found = running.is_some() || reservation.is_some() || binding.is_some();
         if !found {
             return Ok(CloseOutcome {
@@ -116,6 +122,10 @@ impl Manager {
             match worker.stop().await {
                 Ok(()) => {
                     closed = true;
+                    self.inner
+                        .bindings
+                        .set_runtime_owned(logical_env_id, false)
+                        .await?;
                     lock(&self.inner.state).running.remove(logical_env_id);
                 }
                 Err(error) => {
@@ -133,7 +143,9 @@ impl Manager {
                     };
                     {
                         let mut state = lock(&self.inner.state);
-                        state.running.remove(logical_env_id);
+                        if !self.inner.bindings.is_v1() {
+                            state.running.remove(logical_env_id);
+                        }
                         state.reservations.insert(logical_env_id.to_owned(), failed);
                         state.blocked.insert(logical_env_id.to_owned());
                     }

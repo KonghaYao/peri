@@ -17,6 +17,7 @@ test = false
 
 [dependencies]
 axum.workspace = true
+base64 = "0.22"
 chrono.workspace = true
 # `$HOME` 优先、失败回落到平台主目录，与仓库其他 CLI 一致。
 dirs.workspace = true
@@ -31,9 +32,14 @@ rmcp = { workspace = true, features = [
     "client",
     "transport-streamable-http-server",
 ] }
+reqwest = { workspace = true, features = ["stream"] }
 serde.workspace = true
 serde_json.workspace = true
+serde_norway.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
+srt = { git = "https://github.com/KonghaYao/sandbox-runtime-rs.git", rev = "036c6c61bcd3f12c792908c772258e7aa37dbba7" }
+tempfile.workspace = true
 thiserror.workspace = true
 # 服务入口绑定 TCP、多线程 runtime、SIGTERM；lifecycle 用 process/fs/io-util/sync/time。
 tokio = { workspace = true, features = [
@@ -50,13 +56,13 @@ tokio = { workspace = true, features = [
 tracing.workspace = true
 tracing-subscriber.workspace = true
 # 进程内 Streamable HTTP 服务的调用与取消令牌。
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
 tower.workspace = true
+uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-tempfile.workspace = true
 tower.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time", "test-util"] }

@@ -62,10 +62,22 @@ pub(super) async fn commit_start(
         run_id: run_id.clone(),
         workspace_path: workspace,
     };
+    manager
+        .inner
+        .bindings
+        .set_runtime_owned(logical_env_id, true)
+        .await?;
     let worker = match manager.inner.launcher.start(spec).await {
         Ok(worker) => worker,
         Err(error) => {
             let code = error.code().as_error_code();
+            if code != ErrorCode::StopIncomplete {
+                manager
+                    .inner
+                    .bindings
+                    .set_runtime_owned(logical_env_id, false)
+                    .await?;
+            }
             manager.mark_failed(
                 logical_env_id,
                 &reservation,
@@ -112,7 +124,17 @@ pub(super) async fn commit_start(
         Err(error) => {
             lock(&manager.inner.state).running.remove(logical_env_id);
             // 绑定落盘失败：instance 必须清理，失败留在 failed 预留。
-            let _ = worker.stop().await;
+            if worker.stop().await.is_ok() {
+                manager
+                    .inner
+                    .bindings
+                    .set_runtime_owned(logical_env_id, false)
+                    .await?;
+            } else if manager.inner.bindings.is_v1() {
+                lock(&manager.inner.state)
+                    .blocked
+                    .insert(logical_env_id.to_owned());
+            }
             manager.mark_failed(
                 logical_env_id,
                 &reservation,

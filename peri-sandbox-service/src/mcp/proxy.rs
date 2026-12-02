@@ -52,15 +52,39 @@ impl McpProxy {
 
     /// 处理一条已通过方法/路径校验的 MCP 请求。
     pub async fn handle(&self, logical_env_id: &str, request: Request) -> Response {
+        self.forward(logical_env_id, request, true, None).await
+    }
+
+    pub(crate) async fn handle_ready(
+        &self,
+        logical_env_id: &str,
+        request: Request,
+        expected: Option<&str>,
+    ) -> Response {
+        self.forward(logical_env_id, request, false, expected).await
+    }
+
+    async fn forward(
+        &self,
+        logical_env_id: &str,
+        request: Request,
+        allow_cold: bool,
+        expected: Option<&str>,
+    ) -> Response {
         let guard = self.manager.begin_request(logical_env_id);
         // 先等在途 close 结算：reclaim first wins。
-        self.manager.when_close_settled(logical_env_id).await;
+        if allow_cold {
+            self.manager.when_close_settled(logical_env_id).await;
+        }
 
         let (parts, body) = request.into_parts();
         let method = parts.method.clone();
-        let mut backend = self.manager.mcp_backend(logical_env_id);
+        let mut backend = self.manager.mcp_backend_for(logical_env_id, expected);
 
         if backend.is_none() {
+            if !allow_cold {
+                return crate::v1::Problem::not_ready().into_response();
+            }
             if !self.manager.can_start(logical_env_id).await {
                 return SwarmError::new(ErrorCode::SandboxNotFound, "sandbox is not running.")
                     .into_response();

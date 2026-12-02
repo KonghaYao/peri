@@ -1,10 +1,10 @@
 # Swarm 环境、MCP 与 Vault
 
-> 状态：现行设计。托管环境、文件子资源与 Vault 均有实现，各自的证据范围不同。沙箱进程及平台隔离由 [Sandbox 设计](../../npm-packages/peri-sandbox/peri-sandbox-design.md) 维护，Swarm 定义公开资源和装配契约。
+> 普通沙箱可通过 Rust Sandbox API v1 部署。此处定义 Swarm 的公开资源与装配契约。[Sandbox v1](peri-sandbox-v1.openapi.yaml) 定义普通沙箱接口。[Vault 与旧桥](../../npm-packages/peri-sandbox/peri-sandbox-design.md) 记录旧部署的边界。
 
 ## 环境如何附着
 
-`type=none` 的会话无需沙箱。hosted 会话可以预留新环境，也可以引用本部署已经登记的 `environment_id`。独立的 `environments.create` 只接受空的 hosted 配置；模板或初始文件等非空设置会被拒绝。预留不启动 SRT；`swarm_bindings` 保存逻辑环境、沙箱身份与工作区，桥保存实际运行状态。每次启动产生新的 run ID。复用时核对原绑定，缺失或身份改变会显式失败。
+`type=none` 的会话无需沙箱。hosted 会话可以预留新环境，也可以引用本部署已经登记的 `environment_id`。独立的 `environments.create` 只接受空的 hosted 配置。预留不启动 SRT。`swarm_bindings` 保存逻辑环境、沙箱身份与工作区，Sandbox 服务保存目录归属和实际运行状态。复用时核对原绑定，缺失或身份改变会显式失败。
 
 | 操作 | 条件与结果 |
 | --- | --- |
@@ -21,7 +21,22 @@
 
 `defer_loading` 是 Peri 的 server 级布尔扩展。缺省或 true 维持 deferred，模型通过 ToolSearch/ToolInvoke 发现与执行；false 将该 server 的工具直接列入模型 schema，名称仍为 `mcp__{server}__{tool}`。ACP 显式键 `_meta["peri.openai.defer_loading"]` 是提升依据。非法类型在 HTTP 层拒绝。普通 server 连接可后台完成，direct 不保证第一轮已经看到；内部 workspace 是独立的系统 MCP，其连接按宿主规则等待。[声明装配](../../peri-swarm/src/actor/runtime.rs) · [工具出口](23-mcp-builtin-routing.md)
 
-hosted 的内部 server 名固定为 `workspace`。桥使用冷快照回答握手和工具清单，首次真正的 `tools/call` 合并并发启动。宿主显式启用 `lazy_workspace` 时跳过冷启动的指令、资源与任务探测，首个真实调用之后再尝试一次资源发现；发现失败记录诊断，不把已工作的会话标为失败。已缓存的 client 资源快照不会在此处被覆盖。[MCP 注入测试](../../peri-swarm/tests/it/mcp_injection_test.rs)
+hosted 的内部 server 名固定为 `workspace`。v1 在装配、重新附着会话和受理新用户输入时显式请求 `start`，等待 Workspace MCP ready。旧桥通过冷快照回答握手和工具清单，并在首个真实 `tools/call` 唤醒 worker。[MCP 注入测试](../../peri-swarm/tests/it/mcp_injection_test.rs)
+
+## Sandbox v1
+
+| 项目 | 契约 |
+| --- | --- |
+| 身份 | `sandbox_id` 为 `sbx_` 加 32 位小写十六进制，在主控作用域内唯一且退役后不可复用。它固定绑定到执行机的一个工作区。 |
+| 备注 | `source` 以首次登记值为准。它只出现在资源投影里。 |
+| 执行 | `peri-sandbox serve` 默认用内嵌 SRT。显式的 `--disabled-srt` 以服务账户运行普通 Workspace。工作区的执行模式在登记后固定。 |
+| 拓扑 | 一份 `peri-sandbox` 可独立登记与执行，也可以作为统一主控连接多个同二进制的执行实例。Herdr 托管启动命令和 SSH 端口转发。 |
+| MCP | ready 时返回固定 `mcp_url`。启停和回收复用同一 URL。在执行端已就绪的实例上转发实际调用。 |
+| 保留与删除 | `stop` 回收运行资源并保留数据。显式 DELETE 在确认已停止后清理并退役。Swarm 释放普通环境只调用 `stop`。 |
+
+多机主控用 `PERI_SANDBOX_NODES_FILE` 读取转发端口和执行端 token 的变量名。执行端设置 `PERI_SANDBOX_NODE_ID`，把节点名与状态根独有的身份绑定。主控使用持久存放的分配和命令序号处理重试，执行端独立校验该归属。主控及执行端分别使用本地 SQLite。
+
+切换时停掉旧服务，备份 PG 绑定和沙箱目录，离线对账后运行 `peri-sandbox import-bindings`。导入支持普通旧绑定。Vault 仍由原有 Unix socket 桥处理。参见 [启动命令](../../deploy/peri-swarm-mini/README.md#裸机启动) 与 [验收记录](../verification/peri-sandbox-native-v1.md)。
 
 ## 环境文件
 

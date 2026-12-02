@@ -30,6 +30,7 @@ pub mod mcp;
 pub mod mcp_start;
 mod paths;
 pub mod settings;
+pub mod v1;
 
 #[cfg(test)]
 mod test_support;

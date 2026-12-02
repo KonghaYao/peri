@@ -14,6 +14,7 @@ pub mod projection;
 pub mod reader;
 pub mod runtime;
 pub mod service;
+#[cfg(feature = "full")]
 pub mod swarm;
 pub mod vault_drain;
 mod vault_host;
@@ -23,4 +24,5 @@ pub use deployment::{install_deployment, ActorDeployment, StaticDeployment};
 pub use reader::ItemLog;
 pub use runtime::{AcpChild, CancelTarget, ChildConfig, ChildShutdown};
 pub use service::{AcpSwarmService, ActorServiceConfig};
+#[cfg(feature = "full")]
 pub use swarm::{SwarmActor, ACTOR_NAME};

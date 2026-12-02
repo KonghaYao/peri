@@ -173,6 +173,41 @@ fn open_directory_at(parent: &OwnedFd, name: &CStr) -> io::Result<OpenedDir> {
     })
 }
 
+pub(super) fn open_file(root: &Path, components: &[String]) -> Result<std::fs::File, SwarmError> {
+    let (last, parents) = components
+        .split_last()
+        .ok_or_else(|| invalid_path(INVALID_COMPONENTS))?;
+    let missing = |error: io::Error| match error.kind() {
+        io::ErrorKind::NotFound => {
+            SwarmError::new(ErrorCode::NotFound, "workspace file does not exist")
+        }
+        _ => conflict(TARGET_NOT_REGULAR),
+    };
+    let mut directory = open_anchor(root)?;
+    for segment in parents {
+        directory = open_directory_at(&directory.fd, &to_c_name(segment)?).map_err(missing)?;
+    }
+    let name = to_c_name(last)?;
+    // SAFETY: directory and the terminated single path component outlive openat.
+    let fd = unsafe {
+        libc::openat(
+            directory.fd.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(missing(io::Error::last_os_error()));
+    }
+    // SAFETY: fd was opened here and has no other owner.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let stat = fstat(fd.as_raw_fd()).map_err(missing)?;
+    if !is_regular_file(&stat) || stat.st_nlink != 1 {
+        return Err(conflict(TARGET_NOT_REGULAR));
+    }
+    Ok(std::fs::File::from(fd))
+}
+
 fn entry_failure(error: &io::Error) -> SwarmError {
     if error.raw_os_error() == Some(libc::ENAMETOOLONG) {
         return invalid_path(path::NAME_LIMIT);

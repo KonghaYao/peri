@@ -193,8 +193,30 @@ pub(crate) async fn write_workspace_file_admitted(
     options: WriteOptions,
     admission: Option<WriteAdmission>,
 ) -> Result<FileEntry, SwarmError> {
-    let segments = path::validate_workspace_path(path_value, false)?;
+    path::validate_workspace_path(path_value, false)?;
     let bytes = decode_file_data(data)?;
+    write_workspace_bytes(
+        manager,
+        bridge,
+        logical_env_id,
+        path_value,
+        bytes,
+        options,
+        admission,
+    )
+    .await
+}
+
+pub(crate) async fn write_workspace_bytes(
+    manager: &Manager,
+    bridge: &Arc<FileBridge>,
+    logical_env_id: &str,
+    path_value: &str,
+    bytes: Vec<u8>,
+    options: WriteOptions,
+    admission: Option<WriteAdmission>,
+) -> Result<FileEntry, SwarmError> {
+    let segments = path::validate_workspace_path(path_value, false)?;
     let size_bytes = bytes.len() as u64;
     let logical = logical_path(&segments);
 

@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::DateTime;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
 
 use crate::config::is_normalized_absolute;
 use crate::errors::{ErrorCode, SwarmError};
@@ -33,7 +34,7 @@ const SANDBOX_ID_HEX_LEN: usize = 32;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 一个逻辑环境的持久身份。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Binding {
     /// `sbx_` + 32 hex。
@@ -159,6 +160,7 @@ impl CommitGate {
 #[derive(Debug)]
 pub struct BindingsStore {
     path: PathBuf,
+    sqlite: Option<SqlitePool>,
     entries: std::sync::Arc<tokio::sync::Mutex<BTreeMap<String, Binding>>>,
     #[cfg(test)]
     commit_gate: std::sync::Mutex<Option<std::sync::Arc<CommitGate>>>,
@@ -171,10 +173,61 @@ impl BindingsStore {
         let entries = load_bindings(&path)?;
         Ok(Self {
             path,
+            sqlite: None,
             entries: std::sync::Arc::new(tokio::sync::Mutex::new(entries)),
             #[cfg(test)]
             commit_gate: std::sync::Mutex::new(None),
         })
+    }
+
+    pub(crate) async fn from_sqlite(path: PathBuf, pool: SqlitePool) -> Result<Self, SwarmError> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, payload FROM sandbox_bindings")
+                .fetch_all(&pool)
+                .await
+                .map_err(database_error)?;
+        let entries = rows
+            .into_iter()
+            .map(|(id, value)| serde_json::from_str(&value).map(|binding| (id, binding)))
+            .collect::<Result<_, _>>()
+            .map_err(database_error)?;
+        Ok(Self {
+            path,
+            sqlite: Some(pool),
+            entries: std::sync::Arc::new(tokio::sync::Mutex::new(entries)),
+            #[cfg(test)]
+            commit_gate: std::sync::Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn is_v1(&self) -> bool {
+        self.sqlite.is_some()
+    }
+
+    pub(crate) async fn runtime_owned(&self, id: &str) -> Result<bool, SwarmError> {
+        match &self.sqlite {
+            Some(database) => {
+                sqlx::query_scalar("SELECT runtime_owned FROM sandboxes WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(database)
+                    .await
+                    .map(|owned: Option<bool>| owned.unwrap_or(false))
+                    .map_err(database_error)
+            }
+            None => Ok(false),
+        }
+    }
+
+    pub(crate) async fn set_runtime_owned(&self, id: &str, owned: bool) -> Result<(), SwarmError> {
+        if let Some(database) = &self.sqlite {
+            sqlx::query("UPDATE sandboxes SET runtime_owned = ? WHERE id = ?")
+                .bind(owned)
+                .bind(id)
+                .execute(database)
+                .await
+                .map_err(database_error)?;
+        }
+        Ok(())
     }
 
     /// 测试钩子：安装并返回提交闸门。
@@ -240,6 +293,7 @@ impl BindingsStore {
         apply_commit(
             std::sync::Arc::clone(&self.entries),
             self.path.clone(),
+            self.sqlite.clone(),
             logical_env_id.to_owned(),
             Change::Record(binding),
             self.hook(),
@@ -252,6 +306,7 @@ impl BindingsStore {
         apply_commit(
             std::sync::Arc::clone(&self.entries),
             self.path.clone(),
+            self.sqlite.clone(),
             logical_env_id.to_owned(),
             Change::Forget,
             self.hook(),
@@ -271,6 +326,7 @@ impl BindingsStore {
         let task = tokio::spawn(apply_commit(
             std::sync::Arc::clone(&self.entries),
             self.path.clone(),
+            self.sqlite.clone(),
             logical_env_id.to_owned(),
             change,
             self.hook(),
@@ -313,6 +369,7 @@ enum Change {
 async fn apply_commit(
     entries: std::sync::Arc<tokio::sync::Mutex<BTreeMap<String, Binding>>>,
     path: PathBuf,
+    sqlite: Option<SqlitePool>,
     key: String,
     change: Change,
     hook: CommitHook,
@@ -324,6 +381,32 @@ async fn apply_commit(
     #[cfg(not(test))]
     let _ = hook;
     let mut entries = entries.lock_owned().await;
+    if let Some(pool) = sqlite {
+        match change {
+            Change::Record(binding) => {
+                let value = serde_json::to_string(&binding).map_err(database_error)?;
+                sqlx::query(
+                    "INSERT INTO sandbox_bindings (id, payload) VALUES (?, ?) \
+                     ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+                )
+                .bind(&key)
+                .bind(value)
+                .execute(&pool)
+                .await
+                .map_err(database_error)?;
+                entries.insert(key, binding);
+            }
+            Change::Forget => {
+                sqlx::query("DELETE FROM sandbox_bindings WHERE id = ?")
+                    .bind(&key)
+                    .execute(&pool)
+                    .await
+                    .map_err(database_error)?;
+                entries.remove(&key);
+            }
+        }
+        return Ok(());
+    }
     let mut candidate = entries.clone();
     match change {
         Change::Record(binding) => {
@@ -341,6 +424,13 @@ async fn apply_commit(
     flush(&path, text).await?;
     *entries = candidate;
     Ok(())
+}
+
+fn database_error(error: impl std::fmt::Display) -> SwarmError {
+    SwarmError::new(
+        ErrorCode::BindingsInvalid,
+        format!("sandbox registry: {error}"),
+    )
 }
 
 /// 把已渲染的 JSON 原子写回 `<root>/bindings.json`。
@@ -376,7 +466,7 @@ fn render(entries: &BTreeMap<String, Binding>) -> Result<String, SwarmError> {
     Ok(format!("{text}\n"))
 }
 
-fn load_bindings(path: &Path) -> Result<BTreeMap<String, Binding>, SwarmError> {
+pub(crate) fn load_bindings(path: &Path) -> Result<BTreeMap<String, Binding>, SwarmError> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),

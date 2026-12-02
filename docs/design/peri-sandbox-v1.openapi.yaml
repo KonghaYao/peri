@@ -1,0 +1,232 @@
+openapi: 3.1.0
+info:
+  title: Peri Sandbox API
+  version: 1.0.0-alpha.1
+servers:
+  - url: http://127.0.0.1:8081
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      operationId: health
+      security: []
+      responses:
+        "200":
+          description: Listener is alive.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {const: ok}
+  /v1/sandboxes/{id}:
+    parameters:
+      - $ref: "#/components/parameters/SandboxId"
+    put:
+      operationId: reserveSandbox
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [profile]
+              properties:
+                profile: {type: string, enum: [default]}
+                source: {type: [string, "null"], description: Operator note fixed on first reservation.}
+      responses:
+        "201":
+          $ref: "#/components/responses/Sandbox"
+        "200":
+          $ref: "#/components/responses/Sandbox"
+        default:
+          $ref: "#/components/responses/Problem"
+    get:
+      operationId: getSandbox
+      responses:
+        "200":
+          $ref: "#/components/responses/Sandbox"
+        default:
+          $ref: "#/components/responses/Problem"
+    delete:
+      operationId: deleteSandbox
+      description: Clear a stopped sandbox and permanently retire its ID.
+      responses:
+        "204":
+          description: Sandbox retired.
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/sandboxes/{id}/start:
+    parameters:
+      - $ref: "#/components/parameters/SandboxId"
+    post:
+      operationId: startSandbox
+      responses:
+        "200":
+          $ref: "#/components/responses/Sandbox"
+        "202":
+          $ref: "#/components/responses/Pending"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/sandboxes/{id}/stop:
+    parameters:
+      - $ref: "#/components/parameters/SandboxId"
+    post:
+      operationId: stopSandbox
+      responses:
+        "204":
+          description: Execution stopped and files remain available.
+        "202":
+          $ref: "#/components/responses/Pending"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/sandboxes/{id}/files:
+    parameters:
+      - $ref: "#/components/parameters/SandboxId"
+    get:
+      operationId: listSandboxFiles
+      parameters:
+        - in: query
+          name: prefix
+          schema: {type: string, default: ""}
+          description: Workspace-relative directory.
+        - in: query
+          name: cursor
+          schema: {type: string}
+          description: Opaque cursor for this sandbox, prefix and sort order.
+        - in: query
+          name: limit
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+        - in: query
+          name: order
+          schema: {type: string, enum: [asc, desc], default: asc}
+      responses:
+        "200":
+          description: A bounded page of regular files.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/File"
+                  next_cursor: {type: [string, "null"]}
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/sandboxes/{id}/file:
+    parameters:
+      - $ref: "#/components/parameters/SandboxId"
+      - in: query
+        name: path
+        required: true
+        schema: {type: string, minLength: 1}
+        description: Workspace-relative regular file path.
+    get:
+      operationId: downloadSandboxFile
+      responses:
+        "200":
+          description: Raw file bytes.
+          content:
+            application/octet-stream: {}
+        default:
+          $ref: "#/components/responses/Problem"
+    put:
+      operationId: putSandboxFile
+      requestBody:
+        required: true
+        content:
+          application/octet-stream: {}
+      responses:
+        "200":
+          description: Committed file.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/File"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/sandboxes/{id}/mcp:
+    parameters:
+      - $ref: "#/components/parameters/SandboxId"
+    post:
+      operationId: callWorkspaceMcp
+      description: Streamable HTTP endpoint for the ready Workspace worker. MCP governs the JSON-RPC and SSE payloads.
+      requestBody:
+        required: true
+        content:
+          application/json: {}
+      responses:
+        "200":
+          description: MCP response.
+          content:
+            application/json: {}
+            text/event-stream: {}
+        "202":
+          description: MCP notification accepted.
+        default:
+          $ref: "#/components/responses/Problem"
+components:
+  parameters:
+    SandboxId:
+      in: path
+      name: id
+      required: true
+      schema:
+        $ref: "#/components/schemas/SandboxId"
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+  responses:
+    Sandbox:
+      description: Persistent workspace registration and current execution status.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Sandbox"
+    Pending:
+      description: A concurrent start or stop is still settling.
+      headers:
+        Location:
+          schema: {type: string, format: uri-reference}
+    Problem:
+      description: An HTTP management or file failure.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+  schemas:
+    SandboxId:
+      type: string
+      pattern: '^sbx_[0-9a-f]{32}$'
+    Sandbox:
+      type: object
+      required: [sandbox_id, profile, source, state, has_started, mcp_url]
+      properties:
+        sandbox_id:
+          $ref: "#/components/schemas/SandboxId"
+        profile: {type: string}
+        source: {type: [string, "null"]}
+        state: {type: string, enum: [stopped, starting, ready, stopping, failed]}
+        has_started: {type: boolean}
+        mcp_url: {type: [string, "null"], format: uri}
+    File:
+      type: object
+      required: [path, size_bytes]
+      properties:
+        path: {type: string}
+        size_bytes: {type: integer, minimum: 0}
+    Problem:
+      type: object
+      required: [type, title, status, detail]
+      properties:
+        type: {type: string, pattern: '^urn:peri:sandbox:problem:'}
+        title: {type: string}
+        status: {type: integer}
+        detail: {type: string}

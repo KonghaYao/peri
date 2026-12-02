@@ -36,8 +36,10 @@ use crate::lifecycle::launch::{
     apply_launch_environment, layout_for, plan_for, LaunchPlan, SandboxLayout, SrtRuntime,
     SystemdLimits,
 };
+use crate::lifecycle::policy;
 use crate::lifecycle::provider::ProviderKind;
 use crate::mcp::backend::SandboxMcp;
+use crate::settings::{Profile, Settings};
 
 /// 启动相关 future 的统一装箱类型（避免引入 `async-trait`）。
 pub type WorkerFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -58,6 +60,8 @@ pub enum LaunchFailureCode {
     StartFailed,
     /// worker 在就绪握手前退出。
     BackendExited,
+    /// 启动后的执行范围尚无退出证明。
+    StopIncomplete,
     /// 受管理路径不可信（符号链接、属主或权限不符）；对应 Bun `conflict` 的 409。
     Conflict,
 }
@@ -69,6 +73,7 @@ impl LaunchFailureCode {
         match self {
             Self::StartFailed => ErrorCode::StartFailed,
             Self::BackendExited => ErrorCode::BackendExited,
+            Self::StopIncomplete => ErrorCode::StopIncomplete,
             Self::Conflict => ErrorCode::Conflict,
         }
     }
@@ -96,6 +101,13 @@ impl LaunchError {
     pub fn backend_exited(message: impl Into<String>) -> Self {
         Self {
             code: LaunchFailureCode::BackendExited,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn stop_incomplete(message: impl Into<String>) -> Self {
+        Self {
+            code: LaunchFailureCode::StopIncomplete,
             message: message.into(),
         }
     }
@@ -218,6 +230,7 @@ pub struct ProcessLauncher {
     provider: ProviderKind,
     executable: PathBuf,
     srt: Option<SrtRuntime>,
+    profile: Option<Profile>,
     limits: SystemdLimits,
     startup_timeout: Duration,
     stop_timeout: Duration,
@@ -233,6 +246,7 @@ impl ProcessLauncher {
             provider,
             executable,
             srt,
+            profile: None,
             limits: SystemdLimits::default(),
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
@@ -257,6 +271,7 @@ impl ProcessLauncher {
             provider,
             executable,
             srt,
+            profile: None,
             limits: SystemdLimits::default(),
             startup_timeout,
             stop_timeout,
@@ -286,6 +301,33 @@ impl ProcessLauncher {
         self
     }
 
+    pub fn with_settings(mut self, settings: Option<Settings>) -> Self {
+        let Some(settings) = settings else {
+            return self;
+        };
+        if let Some(timeout) = settings.startup_timeout_ms {
+            self.startup_timeout = Duration::from_millis(timeout);
+        }
+        if let Some(timeout) = settings.stop_timeout_ms {
+            self.stop_timeout = Duration::from_millis(timeout);
+        }
+        let profile = settings
+            .default_profile
+            .as_ref()
+            .and_then(|name| settings.profiles.get(name))
+            .or_else(|| settings.profiles.values().next())
+            .cloned();
+        if let Some(profile) = &profile {
+            self.limits = SystemdLimits {
+                memory_max: profile.memory_max.clone(),
+                tasks_max: profile.tasks_max,
+                cpu_quota: profile.cpu_quota.clone(),
+            };
+        }
+        self.profile = profile;
+        self
+    }
+
     /// 同一二进制、同一超时的 `direct` 副本（冷态快照不经过隔离 provider）。
     #[must_use]
     pub fn direct_copy(&self) -> Self {
@@ -293,6 +335,7 @@ impl ProcessLauncher {
             provider: ProviderKind::Direct,
             executable: self.executable.clone(),
             srt: None,
+            profile: None,
             limits: self.limits.clone(),
             startup_timeout: self.startup_timeout,
             stop_timeout: self.stop_timeout,
@@ -326,8 +369,20 @@ impl ProcessLauncher {
     pub async fn start_with_report(&self, spec: WorkerSpec) -> Result<LaunchedWorker, LaunchError> {
         let plan = self.plan(&spec)?;
         let layout = layout_for(plan.provider, &spec)?;
+        let require_supervisor_exit = self.srt.as_ref().is_some_and(SrtRuntime::is_embedded);
         fs_guard::prepare_layout(plan.provider, &layout).map_err(layout_error)?;
         if plan.provider != ProviderKind::Direct {
+            if require_supervisor_exit {
+                let paths = layout.clone();
+                let executable = self.executable.clone();
+                let profile = self.profile.clone();
+                let provider = plan.provider;
+                tokio::task::spawn_blocking(move || {
+                    policy::write(&paths, &executable, provider, profile.as_ref())
+                })
+                .await
+                .map_err(|error| LaunchError::start_failed(error.to_string()))??;
+            }
             prepare_isolated_layout(&layout, self.srt.as_ref()).await?;
         }
         let mut command = tokio::process::Command::new(&plan.program);
@@ -357,10 +412,12 @@ impl ProcessLauncher {
         }
         let pid = child.id();
         let Some(stdin) = child.stdin.take() else {
-            return Err(abandon(child, tree, disconnected("stdin")).await);
+            return Err(abandon(child, tree, require_supervisor_exit, disconnected("stdin")).await);
         };
         let Some(stdout) = child.stdout.take() else {
-            return Err(abandon(child, tree, disconnected("stdout")).await);
+            return Err(
+                abandon(child, tree, require_supervisor_exit, disconnected("stdout")).await,
+            );
         };
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(async move {
@@ -386,6 +443,7 @@ impl ProcessLauncher {
                 return Err(abandon(
                     child,
                     tree,
+                    require_supervisor_exit,
                     connect_error(error, self.startup_timeout),
                 )
                 .await);
@@ -399,6 +457,7 @@ impl ProcessLauncher {
                 return Err(abandon(
                     child,
                     tree,
+                    require_supervisor_exit,
                     LaunchError::backend_exited(format!("worker tools/list failed: {error}")),
                 )
                 .await);
@@ -408,6 +467,7 @@ impl ProcessLauncher {
                 return Err(abandon(
                     child,
                     tree,
+                    require_supervisor_exit,
                     LaunchError::start_failed(format!(
                         "worker did not answer tools/list within {} ms",
                         self.startup_timeout.as_millis()
@@ -432,6 +492,7 @@ impl ProcessLauncher {
             pid,
             tree,
             child: tokio::sync::Mutex::new(Some(child)),
+            require_supervisor_exit,
             stop_timeout: self.stop_timeout,
             stopped: AtomicBool::new(false),
             stop_serial: tokio::sync::Mutex::new(()),
@@ -474,8 +535,7 @@ impl WorkerLauncher for ProcessLauncher {
 ///
 /// 目录布局由 [`fs_guard::prepare_layout`] 统一创建/校验（0700、拒绝符号链接），
 /// 这里只做隔离专属检查。任何一项缺失都返回 `start_failed`；刻意**不**回落到
-/// `direct`——选择结果与实际 argv 必须一致。policy 生成不在本服务范围（见任务
-/// 契约待确认项），当前由部署方在 `<root>/<sandboxId>/policy.json` 提供。
+/// `direct`。内嵌模式在此之前生成策略，显式外置 CLI 使用其预置策略。
 async fn prepare_isolated_layout(
     layout: &SandboxLayout,
     srt: Option<&SrtRuntime>,
@@ -497,8 +557,7 @@ async fn prepare_isolated_layout(
         .unwrap_or(false)
     {
         return Err(LaunchError::start_failed(format!(
-            "SRT policy is missing: {}; policy generation is not implemented in the native \
-             service yet (see spec pending item)",
+            "SRT policy is missing: {}",
             layout.policy.display()
         )));
     }
@@ -551,14 +610,57 @@ fn disconnected(stream: &str) -> LaunchError {
     LaunchError::start_failed(format!("worker {stream} is not piped"))
 }
 
-async fn abandon(mut child: Child, tree: ProcessTree, error: LaunchError) -> LaunchError {
+async fn abandon(
+    mut child: Child,
+    tree: ProcessTree,
+    require_supervisor_exit: bool,
+    error: LaunchError,
+) -> LaunchError {
+    if require_supervisor_exit {
+        // SRT reaps bwrap and its host bridges in its normal exit path.
+        terminate_gracefully(&tree, child.id());
+        if wait_for_scope(Some(&mut child), &tree, KILL_GRACE)
+            .await
+            .is_some_and(|status| status.code().is_some())
+        {
+            return error;
+        }
+    }
     tree.terminate();
-    // 同时回收子进程与等待整组消失：zombie 不会让 `kill(-pgid, 0)` 失败。
-    let _ = tokio::time::timeout(KILL_GRACE, async {
-        let _ = tokio::join!(child.wait(), tree.wait_for_exit());
-    })
-    .await;
+    let waited = wait_for_scope(Some(&mut child), &tree, KILL_GRACE).await;
+    if require_supervisor_exit || waited.is_none() {
+        return LaunchError::stop_incomplete(format!(
+            "sandbox launch failed and its execution scope has no confirmed exit: {error}"
+        ));
+    }
     error
+}
+
+fn terminate_gracefully(tree: &ProcessTree, pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid.filter(|_| !tree.is_stopped()) {
+        // SAFETY: The worker was started as a separate process group by ProcessTree.
+        unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        tree.terminate();
+    }
+}
+
+async fn wait_for_scope(
+    child: Option<&mut Child>,
+    tree: &ProcessTree,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    // Reap the process concurrently. A zombie still keeps the group present.
+    let (status, _) = tokio::time::timeout(timeout, async {
+        tokio::join!(async { child?.wait().await.ok() }, tree.wait_for_exit())
+    })
+    .await
+    .ok()?;
+    status.filter(|_| tree.is_stopped())
 }
 
 fn connect_error(
@@ -608,6 +710,7 @@ pub struct WorkerHandle {
     pid: Option<u32>,
     tree: ProcessTree,
     child: tokio::sync::Mutex<Option<Child>>,
+    require_supervisor_exit: bool,
     mcp: Arc<SandboxMcp>,
     server: WorkerServerInfo,
     tools: Vec<String>,
@@ -656,25 +759,22 @@ impl WorkerHandle {
         }
         // 先取消上游客户端与所有进行中的 HTTP 会话；standalone 会清理 shell 任务后退出。
         self.mcp.shutdown();
-        #[cfg(unix)]
-        if let Some(pid) = self.pid {
-            if !self.tree.is_stopped() {
-                // SAFETY: 已校验的非零 pid 是本进程创建的独立会话首进程；
-                // `kill` 不接受指针，失败由后续退出确认覆盖。
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGTERM);
-                }
+        terminate_gracefully(&self.tree, self.pid);
+        let mut child = self.child.lock().await;
+        if let Some(status) = wait_for_scope(child.as_mut(), &self.tree, self.stop_timeout).await {
+            if !self.require_supervisor_exit || status.code().is_some() {
+                return self.settle_stop().await;
             }
-        }
-        #[cfg(not(unix))]
-        self.tree.terminate();
-
-        if self.wait_for_group(self.stop_timeout).await {
-            return self.settle_stop().await;
         }
         // SIGTERM 超时：整组 SIGKILL，再给一个较短的确认窗口。
         self.tree.terminate();
-        if self.wait_for_group(KILL_GRACE).await {
+        let stopped = wait_for_scope(child.as_mut(), &self.tree, KILL_GRACE).await;
+        if self.require_supervisor_exit {
+            return Err(WorkerStopError::unconfirmed(
+                "SRT supervisor did not confirm shutdown of the isolated worker and its host bridges",
+            ));
+        }
+        if stopped.is_some() {
             return self.settle_stop().await;
         }
         Err(WorkerStopError::unconfirmed(format!(
@@ -693,28 +793,6 @@ impl WorkerHandle {
         }
         self.stopped.store(true, Ordering::Release);
         Ok(())
-    }
-
-    /// 同时回收子进程并等待整组消失。
-    ///
-    /// 顺序不能拆开：未 `wait()` 的子进程会以 zombie 留在进程组里，
-    /// `kill(-pgid, 0)` 仍会成功，`ProcessTree::is_stopped` 永远为假。
-    async fn wait_for_group(&self, timeout: Duration) -> bool {
-        let mut child = self.child.lock().await;
-        let wait_child = async {
-            if let Some(child) = child.as_mut() {
-                let _ = child.wait().await;
-            }
-        };
-        let wait_tree = self.tree.wait_for_exit();
-        let waited = tokio::time::timeout(timeout, async {
-            tokio::join!(wait_child, wait_tree);
-        })
-        .await;
-        if waited.is_err() {
-            return false;
-        }
-        self.tree.is_stopped()
     }
 }
 

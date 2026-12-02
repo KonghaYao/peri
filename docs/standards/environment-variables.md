@@ -113,12 +113,17 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
-| `PERI_SANDBOX_PROVIDER` | worker 的隔离 provider；`auto`（缺省/空值）在 macOS 解析为 `macos-process-group`、Linux 为 `systemd-user-unit`；`systemd`/`process-group` 仅 Linux，`macos` 仅 macOS，`direct` 在任何平台都直接拉起本二进制（无额外隔离）。其他值报 `invalid_options`，平台不匹配报 `unsupported_environment`。只有 `systemd-user-unit` 提供 cgroup 级 CPU/内存/进程数额度；doctor 对其它值输出 `providerWarning`。 | `peri-sandbox-service/src/lifecycle/provider.rs`、`npm-packages/peri-sandbox/src/runtime/provider.ts` |
-| `PERI_SANDBOX_SRT_CLI` | **新增（S6）**。SRT CLI 可执行入口的绝对路径；SRT 类 provider（`macos`/`process-group`/`systemd`）需要它，缺省或空值时不回落到 `direct`：doctor 的 `srt` 检查失败、每次启动报 `start_failed`。相对路径是 `invalid_config`；路径不存在或不可执行由 doctor/启动前检查报错。`direct` 不读取。命名由 S6 按既有 `PERI_SANDBOX_*` 规则暂定，**待维护者与 SRT PR 定稿**。 | `peri-sandbox-service/src/lifecycle/launch.rs`、`src/lifecycle/worker.rs`、`src/doctor.rs` |
+| `PERI_SANDBOX_PROVIDER` | Rust 服务缺省在 macOS 选择 `macos`，在 Linux 选择 `process-group`。显式 `auto` 在 Linux 选择 `systemd`。裸跑由命令行 `--disabled-srt` 显式选择。`systemd` 提供 cgroup 级 CPU、内存和进程数额度。 | `peri-sandbox-service/src/lifecycle/provider.rs` |
+| `PERI_SANDBOX_SRT_CLI` | 外置 SRT 的绝对路径覆盖项。缺省使用同一二进制内嵌的 Rust SRT。裸跑忽略此项。 | `peri-sandbox-service/src/lifecycle/launch.rs` |
 | `PERI_SWARM_SANDBOXES_ROOT` | 沙箱根目录；缺省 `~/.peri-swarm/sandboxes`，必须绝对。`serve` 缺失时按 0700 创建，已存在则必须是真实目录且权限不宽于 0700；非法值报 `invalid_config`。doctor 不创建目录，缺失或权限不符记为失败。 | `peri-sandbox-service/src/config.rs`、`npm-packages/peri-sandbox/src/swarm/manager.ts` |
 | `PERI_SWARM_BUN_BIND` | 监听地址，缺省 `127.0.0.1:8081`；只接受 loopback 三值（`127.0.0.1`/`::1`/`localhost`）或显式 opt-in 的非 loopback，端口 1..65535；非法值报 `invalid_config`。 | `peri-sandbox-service/src/config.rs`、`npm-packages/peri-sandbox/src/swarm/main.ts` |
 | `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK` | 非 loopback 绑定的显式开关；`1/true/yes/on` 或 `0/false/no/off`，其他值报 `invalid_config`。开启后仍要求非空 `PERI_SWARM_BUN_TOKEN`。 | 同上 |
-| `PERI_SWARM_BUN_TOKEN` | 外层 Bearer；非空且无空白。配置后 `/v1`、`/sandboxes` 前缀必须带 `Authorization: Bearer <token>`；非 loopback 绑定时必填。值不写日志、不进错误消息、不落盘。`direct` worker 继承宿主环境时会剔除该变量（`lifecycle::launch::WORKER_ENV_SCRUB`），避免沙箱内 Bash 回连管理 API。 | `peri-sandbox-service/src/auth.rs`、`src/config.rs`、`src/lifecycle/launch.rs` |
+| `PERI_SWARM_BUN_TOKEN` | 外层 Bearer，非空且无空白。Sandbox v1 服务要求此值。旧桥查询和管理权限沿用其自身配置。Worker 环境剔除此值。 | `peri-sandbox-service/src/auth.rs`、`peri-sandbox-service/src/v1/mod.rs` |
+| `PERI_SWARM_SANDBOX_BASE_URL` | Swarm 的 Sandbox v1 地址。配置后选择 v1 客户端，配套使用桥 Bearer。 | `peri-swarm/src/bootstrap.rs` |
+| `PERI_SANDBOX_NODES_FILE` | 主控的 YAML 节点清单。每项包含 `id`、SSH 转发后的回环 `endpoint` 和凭据所在的 `token_env`。 | `peri-sandbox-service/src/v1/cluster.rs` |
+| `PERI_SANDBOX_NODE_ID` | 执行服务的节点名，内容匹配主控清单，随本地 SQLite 根持久登记。 | `peri-sandbox-service/src/v1/mod.rs` |
+| `PERI_SANDBOX_PUBLIC_BASE_URL` | `mcp_url` 使用的 HTTP(S) origin。缺省取服务监听地址。Swarm 配置的 Sandbox 地址须一致。 | `peri-sandbox-service/src/main.rs` |
+| `PERI_SANDBOX_LEGACY_HTTP` | `1` 启用 #660 的旧普通 HTTP 路由，用于旧客户端过渡。 | `peri-sandbox-service/src/main.rs` |
 | `PERI_SWARM_IDLE_MS` | 空闲回收阈值（毫秒），缺省 30 分钟；非负整数，`0` 关闭回收；非法值报 `invalid_config`。 | `peri-sandbox-service/src/config.rs`、`src/idle.rs` |
 | `PERI_SANDBOX_SETTINGS` | 旧 settings 文档路径，缺省 `~/.peri-sandbox/settings.json`；只读校验 strictObject（`periPath`/`periSha256` 必填），不写回、不新增键。显式路径缺失或 schema 非法在 doctor 中记为失败。 | `peri-sandbox-service/src/settings.rs` |
 

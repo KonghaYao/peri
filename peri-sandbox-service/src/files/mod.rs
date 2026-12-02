@@ -33,6 +33,7 @@ mod confined;
 mod cursor;
 mod list;
 mod path;
+pub(crate) mod v1;
 #[cfg(unix)]
 mod walk;
 #[cfg(not(unix))]
