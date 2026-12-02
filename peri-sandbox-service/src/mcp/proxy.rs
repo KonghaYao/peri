@@ -143,7 +143,7 @@ impl McpProxy {
             observe_payload(&backend, payload);
             if let Some(listen) = subscription::parse_listen(payload) {
                 let response = subscription::open(&backend, listen).await;
-                return finish(response, guard);
+                return finish(response, guard, backend);
             }
         }
 
@@ -155,7 +155,7 @@ impl McpProxy {
                 HeaderValue::from_static(MCP_PROTOCOL_VERSION),
             );
         }
-        finish(response, guard)
+        finish(response, guard, backend)
     }
 }
 
@@ -241,30 +241,66 @@ fn build_inner_request(
     builder.body(body).expect("inner MCP request is valid")
 }
 
-/// 把响应体接上 in-flight guard 与 33 MiB 上限；body 读完/断开才释放占用。
-fn finish(response: Response, guard: RequestGuard) -> Response {
+/// 把响应体接上 in-flight guard、33 MiB 上限与只读任务观察。
+///
+/// body 读完/断开才释放占用；任务观察只解析 SSE `data:` 中的 JSON-RPC 结果，
+/// 不改写任何字节。
+fn finish(response: Response, guard: RequestGuard, backend: Arc<SandboxMcp>) -> Response {
     let (parts, body) = response.into_parts();
     let stream = body.into_data_stream();
+    let tap = ResponseTap {
+        backend,
+        buffer: String::new(),
+    };
     let limited = futures::stream::unfold(
-        (stream, guard, 0usize),
-        |(mut stream, guard, seen)| async move {
+        (stream, guard, 0usize, tap),
+        |(mut stream, guard, seen, mut tap)| async move {
             match stream.next().await {
                 Some(Ok(chunk)) => {
+                    tap.observe(&chunk);
                     let total = seen.saturating_add(chunk.len());
                     if total > MAX_RESPONSE_BYTES {
                         return Some((
                             Err(std::io::Error::other("MCP response exceeds 33 MiB")),
-                            (stream, guard, total),
+                            (stream, guard, total, tap),
                         ));
                     }
-                    Some((Ok(chunk), (stream, guard, total)))
+                    Some((Ok(chunk), (stream, guard, total, tap)))
                 }
-                Some(Err(error)) => {
-                    Some((Err(std::io::Error::other(error)), (stream, guard, seen)))
-                }
+                Some(Err(error)) => Some((
+                    Err(std::io::Error::other(error)),
+                    (stream, guard, seen, tap),
+                )),
                 None => None,
             }
         },
     );
     Response::from_parts(parts, Body::from_stream(limited))
+}
+
+/// 从转发给外层的 SSE 中读取任务结果/通知；只观察，不缓存业务输出。
+struct ResponseTap {
+    backend: Arc<SandboxMcp>,
+    buffer: String,
+}
+
+impl ResponseTap {
+    fn observe(&mut self, chunk: &[u8]) {
+        self.buffer.push_str(&String::from_utf8_lossy(chunk));
+        while let Some(index) = self.buffer.find("\n\n") {
+            let event: String = self.buffer.drain(..index + 2).collect();
+            for line in event.lines() {
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                if let Ok(message) = serde_json::from_str::<Value>(data) {
+                    self.backend.observe_outbound(&message);
+                }
+            }
+        }
+        // 防御异常超长无分隔符输出；任务元数据很小，丢弃不影响 busy 判定。
+        if self.buffer.len() > 1024 * 1024 {
+            self.buffer.clear();
+        }
+    }
 }

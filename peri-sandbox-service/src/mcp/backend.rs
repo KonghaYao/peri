@@ -127,6 +127,15 @@ impl SandboxMcp {
         self.tasks.observe(message);
     }
 
+    /// 观察一条转发给外层的 JSON-RPC 结果或通知（task / tasks-get）。
+    pub fn observe_outbound(&self, message: &Value) {
+        if message.get("method").is_some() {
+            self.tasks.observe(message);
+        } else {
+            self.tasks.observe_response(message);
+        }
+    }
+
     /// idle 扫描的任务面；不确定时触发后台 `shell_task_list` 对账。
     #[must_use]
     pub fn tasks_busy(&self) -> bool {

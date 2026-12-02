@@ -28,12 +28,22 @@ const BASH_TOOL: &str = "Bash";
 #[derive(Default)]
 struct State {
     /// 尚未收到取消通知的 `tools/call`，键是 JSON-RPC id 的字符串形式。
-    requests: HashMap<String, String>,
+    requests: HashMap<String, RequestInfo>,
     /// 已确认存在（未终态）的 provider 任务。
     tasks: HashSet<String>,
     /// Bash 被取消但尚未对账；保守地视为 busy。
     uncertain: bool,
     last_probe: Option<Instant>,
+}
+
+/// 一次 `tools/call` 的只读身份：工具名与调用方已有的归属元数据。
+///
+/// `peri/taskOwner` / `peri/threadOwner` 只用于记账，**不注入、不改写**。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RequestInfo {
+    tool: String,
+    owner: Option<String>,
+    thread_owner: Option<String>,
 }
 
 /// 每个沙箱一份的任务记账。
@@ -53,6 +63,29 @@ fn id_key(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => Some(text.clone()),
         Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn text_field(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// 终态判定与 Bun `task-activity.ts` 一致。
+fn terminal(status: Option<&str>) -> bool {
+    matches!(status, Some("completed" | "failed" | "cancelled"))
+}
+
+/// `result.task`（2026 task 结果）或 `result` 本身（`tasks/get`）。
+fn task_object(message: &Value) -> Option<&Value> {
+    let result = message.get("result").unwrap_or(message);
+    match result.get("task") {
+        Some(task) if task.is_object() => Some(task),
+        _ if result.get("taskId").is_some() => Some(result),
         _ => None,
     }
 }
@@ -77,18 +110,60 @@ impl TaskTracker {
                 let Some(name) = message.pointer("/params/name").and_then(Value::as_str) else {
                     return;
                 };
-                lock(&self.state).requests.insert(id, name.to_owned());
+                let meta = message.pointer("/params/_meta");
+                let info = RequestInfo {
+                    tool: name.to_owned(),
+                    owner: meta.and_then(|meta| text_field(meta, "peri/taskOwner")),
+                    thread_owner: meta.and_then(|meta| text_field(meta, "peri/threadOwner")),
+                };
+                lock(&self.state).requests.insert(id, info);
             }
             "notifications/cancelled" => {
                 let Some(request_id) = message.pointer("/params/requestId").and_then(id_key) else {
                     return;
                 };
                 let mut state = lock(&self.state);
-                if state.requests.remove(&request_id).as_deref() == Some(BASH_TOOL) {
+                if state
+                    .requests
+                    .remove(&request_id)
+                    .is_some_and(|info| info.tool == BASH_TOOL)
+                {
                     state.uncertain = true;
                 }
             }
+            "notifications/tasks" | "notifications/tasks/status" => {
+                self.observe_task_message(message.pointer("/params").unwrap_or(message));
+            }
             _ => {}
+        }
+    }
+
+    /// 观察一条返回给外层的 JSON-RPC 结果（`resultType:"task"` / `tasks/get`）。
+    pub fn observe_response(&self, message: &Value) {
+        let Some(task) = task_object(message) else {
+            return;
+        };
+        let Some(task_id) = task.get("taskId").and_then(Value::as_str) else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        if terminal(task.get("status").and_then(Value::as_str)) {
+            state.tasks.remove(task_id);
+        } else {
+            state.tasks.insert(task_id.to_owned());
+        }
+    }
+
+    fn observe_task_message(&self, params: &Value) {
+        let task = params.get("task").unwrap_or(params);
+        let Some(task_id) = task.get("taskId").and_then(Value::as_str) else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        if terminal(task.get("status").and_then(Value::as_str)) {
+            state.tasks.remove(task_id);
+        } else {
+            state.tasks.insert(task_id.to_owned());
         }
     }
 

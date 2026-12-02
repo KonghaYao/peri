@@ -95,4 +95,48 @@ fn observe_does_not_inject_owner_metadata() {
     // 只读观察不改变消息本身。
     assert_eq!(call["params"]["_meta"]["peri/taskOwner"], "owner-a");
     assert!(!tracker.is_busy());
+    let state = lock(&tracker.state);
+    let info = state.requests.get("1").expect("请求必须被记账");
+    assert_eq!(info.owner.as_deref(), Some("owner-a"));
+    assert_eq!(info.thread_owner.as_deref(), Some("thread-a"));
+}
+
+#[test]
+fn task_results_pin_idle_until_terminal() {
+    let tracker = TaskTracker::new();
+    tracker.observe_response(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+            "resultType": "task",
+            "task": { "taskId": "workspace:task:1", "status": "working" }
+        }
+    }));
+    assert!(tracker.is_busy());
+    assert_eq!(tracker.tracked_tasks(), 1);
+
+    tracker.observe(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/tasks",
+        "params": { "task": { "taskId": "workspace:task:1", "status": "completed" } }
+    }));
+    assert!(!tracker.is_busy());
+    assert_eq!(tracker.tracked_tasks(), 0);
+}
+
+#[test]
+fn tasks_get_results_track_and_finish() {
+    let tracker = TaskTracker::new();
+    tracker.observe_response(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": { "taskId": "t-1", "status": "working" }
+    }));
+    assert!(tracker.is_busy());
+    tracker.observe_response(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": { "taskId": "t-1", "status": "failed" }
+    }));
+    assert!(!tracker.is_busy());
 }
