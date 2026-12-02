@@ -126,7 +126,8 @@ pub struct SandboxLayout {
     pub workspace: PathBuf,
     /// `<root>/<sandboxId>/home`。
     pub home: PathBuf,
-    /// macOS 为 `/private/tmp/peri-<sandboxId 去掉 sbx_ 的 16 位>`，其余为 `home/tmp`。
+    /// macOS 为 `/private/tmp/peri-<sandboxId 去掉 sbx_ 的 16 位>`，其余为 `home/tmp`
+    /// （`CLAUDE_CODE_TMPDIR` 指向 `<tmp>/claude`）。
     pub tmp: PathBuf,
     /// `<root>/<sandboxId>/policy.json`（SRT `--settings` 的输入）。
     pub policy: PathBuf,

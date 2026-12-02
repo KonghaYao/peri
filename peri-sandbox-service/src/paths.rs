@@ -3,8 +3,9 @@
 //! Bun 的 `prepareSwarmRoot` 只校验真实目录与权限，不 `realpath` 绑定里存的根字符串
 //! （`npm-packages/peri-sandbox/src/swarm/manager.ts`），所以 macOS 上
 //! `PERI_SWARM_SANDBOXES_ROOT=/tmp/...` 写入的 `workspacePath` 是 `/tmp/...`；
-//! 原生服务启动时把根目录 canonicalize 成 `/private/tmp/...`。迁移契约要求复用原
-//! workspace 路径且不改写 `bindings.json`，因此比较前要把两侧都规范到同一真实位置。
+//! 原生服务启动时把根目录 canonicalize 成 `/private/tmp/...`。迁移契约不要求读路径
+//! 改写绑定（`describe` 在 reserve/start 前仍返回 Bun 存的字符串），因此比较前要把
+//! 两侧都规范到同一真实位置。
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -47,10 +48,12 @@ pub(crate) fn same_resolved_path(left: &Path, right: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_prefix_resolves_to_the_same_location() {
         let directory = tempfile::tempdir().unwrap();
@@ -69,6 +72,7 @@ mod tests {
         assert!(same_resolved_path(&linked_workspace, &real_workspace));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_missing_suffix_is_compared_after_the_existing_prefix() {
         let directory = tempfile::tempdir().unwrap();

@@ -62,16 +62,25 @@ fn launcher(script: &Path, provider: ProviderKind) -> ProcessLauncher {
 }
 
 /// macOS 的布局把 TMPDIR 固定到 `/private/tmp/peri-<16 位>`。
+#[cfg(target_os = "macos")]
 fn macos_tmp_path(sandbox_id: &str) -> PathBuf {
     let suffix: String = sandbox_id.chars().skip(4).take(16).collect();
     Path::new("/private/tmp").join(format!("peri-{suffix}"))
 }
 
 /// 测试结束清理；正常路径由 worker 的 `removeMacTmp` 等价实现删除。
+#[cfg(target_os = "macos")]
 fn remove_macos_tmp(sandbox_id: &str) {
     let _ = std::fs::remove_dir_all(macos_tmp_path(sandbox_id));
 }
 
+/// 本平台的默认隔离 provider（`auto` 在 macOS 选 macOS 进程组，其余选 Linux 进程组）。
+#[cfg(target_os = "macos")]
+const PLATFORM_PROVIDER: ProviderKind = ProviderKind::MacosProcessGroup;
+#[cfg(not(target_os = "macos"))]
+const PLATFORM_PROVIDER: ProviderKind = ProviderKind::LinuxProcessGroup;
+
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn macos_provider_starts_the_worker_through_the_srt_shape_and_stops_it() {
     let directory = tempfile::tempdir().unwrap();
@@ -159,10 +168,24 @@ async fn linux_process_group_provider_uses_the_same_argv_and_stops() {
     assert_eq!(argv[3], binary().display().to_string());
     assert_eq!(argv[4], "mcp-start");
     launched.worker.stop().await.unwrap();
+    let tmp = root.join(sandbox_id).join("home/tmp");
     assert!(
-        root.join(sandbox_id).join("home/tmp").is_dir(),
+        tmp.is_dir(),
         "process-group layout creates the fixed TMPDIR"
     );
+    let claude = tmp.join("claude");
+    assert!(
+        claude.is_dir(),
+        "process-group layout creates CLAUDE_CODE_TMPDIR"
+    );
+    for directory in [&tmp, &claude] {
+        assert_eq!(
+            std::fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "{} must be 0700",
+            directory.display()
+        );
+    }
 }
 
 #[tokio::test]
@@ -172,20 +195,16 @@ async fn selected_provider_is_the_one_that_runs() {
     let sandbox_id = "sbx_33333333333333333333333333333333";
     prepare_sandbox(&root, sandbox_id);
     let (script, _argv) = fake_srt(directory.path());
-    for provider in [
-        ProviderKind::MacosProcessGroup,
-        ProviderKind::LinuxProcessGroup,
-    ] {
-        let launcher = launcher(&script, provider);
-        let plan = launcher.plan(&spec(&root, sandbox_id)).unwrap();
-        assert_eq!(plan.provider, provider);
-        assert_eq!(plan.program, script);
-        let launched = launcher
-            .start_with_report(spec(&root, sandbox_id))
-            .await
-            .unwrap();
-        launched.worker.stop().await.unwrap();
-    }
+    let launcher = launcher(&script, PLATFORM_PROVIDER);
+    let plan = launcher.plan(&spec(&root, sandbox_id)).unwrap();
+    assert_eq!(plan.provider, PLATFORM_PROVIDER);
+    assert_eq!(plan.program, script);
+    let launched = launcher
+        .start_with_report(spec(&root, sandbox_id))
+        .await
+        .unwrap();
+    launched.worker.stop().await.unwrap();
+    #[cfg(target_os = "macos")]
     remove_macos_tmp(sandbox_id);
 }
 
@@ -239,6 +258,7 @@ async fn a_missing_policy_file_fails_before_spawn() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn stopping_with_a_swapped_macos_tmp_reports_incomplete_and_keeps_the_target() {
     let directory = tempfile::tempdir().unwrap();
@@ -305,6 +325,7 @@ async fn a_non_executable_srt_cli_fails_before_spawn() {
     assert!(!argv_file.exists(), "the SRT CLI must not be spawned");
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_precreated_macos_tmp_symlink_is_rejected_before_spawn() {
     let directory = tempfile::tempdir().unwrap();

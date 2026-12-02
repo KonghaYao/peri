@@ -19,7 +19,7 @@ use crate::errors::{ErrorCode, SwarmError};
 use crate::lifecycle::launch::SandboxLayout;
 use crate::lifecycle::provider::ProviderKind;
 
-/// 创建/校验一个沙箱的固定布局与 macOS tmp。
+/// 创建/校验一个沙箱的固定布局与 provider 专属 tmp。
 pub(crate) fn prepare_layout(
     provider: ProviderKind,
     layout: &SandboxLayout,
@@ -43,7 +43,10 @@ pub(crate) fn prepare_layout(
     if provider == ProviderKind::MacosProcessGroup {
         prepare_macos_tmp(&layout.tmp)?;
     } else {
-        create_private_dir(&layout.home.join("tmp"))?;
+        // Bun `linux-process-group-provider.ts` 在 spawn 前创建 `home/tmp` 与
+        // `home/tmp/claude`（`TMPDIR` / `CLAUDE_CODE_TMPDIR`）。
+        create_private_dir(&layout.tmp)?;
+        create_private_dir(&layout.tmp.join("claude"))?;
     }
     Ok(())
 }

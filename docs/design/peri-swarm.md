@@ -1332,10 +1332,12 @@ Bun：
   提前释放。
 - 路径迁移（B-3）：Bun 不 `realpath` 存储根，macOS `/tmp` 绑定与原生服务的
   `/private/tmp` 根指向同一位置。文件桥在鉴权比较前对两侧做“存在前缀
-  canonicalize”（`paths::same_resolved_path`）；`describe` 仍返回 Bun 存的原字符串，
-  `bindings.json` 不改写。`Reservation::new` 不再信任 binding `workspacePath`：
-  worker 始终从 `<root>/<sandboxId>/workspace` 启动，路径不一致按
-  `bindings_invalid` 拒绝并记录。
+  canonicalize”（`paths::same_resolved_path`）；读路径（`describe`/list/write）
+  不改写 `bindings.json`，`describe` 在 reserve/start 前返回 Bun 存的原字符串。
+  lazy reserve 与 start 会把 binding 的 `workspacePath` 规范化为
+  `<root>/<sandboxId>/workspace`（canonical 根），之后的 `describe` 返回规范路径。
+  `Reservation::new` 不再信任 binding `workspacePath`：worker 始终从
+  `<root>/<sandboxId>/workspace` 启动，路径不一致按 `bindings_invalid` 拒绝并记录。
 - `direct` 与 SRT 变量：`PERI_SANDBOX_SRT_CLI` 只被非 `direct` provider 读取
   （非法值不阻塞 direct；doctor 同义）；SRT CLI 必须是带可执行位的普通文件。
   `direct` 仍继承宿主环境，但剔除 `PERI_SWARM_BUN_TOKEN`（`WORKER_ENV_SCRUB`），

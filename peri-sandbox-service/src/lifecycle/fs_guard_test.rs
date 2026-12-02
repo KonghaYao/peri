@@ -108,6 +108,35 @@ fn a_clean_layout_creates_every_directory_with_0700() {
             directory.display()
         );
     }
+    assert!(
+        !fixture.layout.home.join("tmp").exists(),
+        "the macOS layout keeps TMPDIR outside home"
+    );
+}
+
+#[test]
+fn a_process_group_layout_creates_home_tmp_and_claude() {
+    let fixture = Fixture::new();
+    // 非 macOS 布局与 `launch::layout_for` 一致：TMPDIR = `home/tmp`，
+    // `CLAUDE_CODE_TMPDIR` = `home/tmp/claude`。
+    let layout = SandboxLayout {
+        tmp: fixture.layout.home.join("tmp"),
+        ..fixture.layout.clone()
+    };
+    prepare_layout(ProviderKind::LinuxProcessGroup, &layout).unwrap();
+    for directory in [layout.tmp.clone(), layout.tmp.join("claude")] {
+        assert!(directory.is_dir(), "{} must exist", directory.display());
+        assert_eq!(
+            mode(&directory),
+            0o700,
+            "{} must be 0700",
+            directory.display()
+        );
+    }
+    assert!(
+        !fixture.layout.tmp.exists(),
+        "the process-group layout must not create the macOS tmp path"
+    );
 }
 
 #[test]

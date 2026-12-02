@@ -392,6 +392,7 @@ async fn reserve_does_not_create_the_workspace_or_start_a_worker() {
     assert_eq!(launcher.starts(), 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_bun_shaped_binding_starts_under_the_canonical_root() {
     use std::os::unix::fs::symlink;
@@ -403,17 +404,18 @@ async fn a_bun_shaped_binding_starts_under_the_canonical_root() {
     symlink(&real_root, &link).unwrap();
     let canonical_root = std::fs::canonicalize(&link).unwrap();
     let sandbox_id = crate::bindings::derive_sandbox_id("env-migrate");
+    let bun_path = link
+        .join(&sandbox_id)
+        .join("workspace")
+        .display()
+        .to_string();
     let bindings = Arc::new(BindingsStore::load(&canonical_root).unwrap());
     bindings
         .record(
             "env-migrate",
             Binding {
                 sandbox_id: sandbox_id.clone(),
-                workspace_path: link
-                    .join(&sandbox_id)
-                    .join("workspace")
-                    .display()
-                    .to_string(),
+                workspace_path: bun_path.clone(),
                 last_run_id: Some("run_0123456789abcdef01234567".to_owned()),
                 last_used_at: "2026-12-02T00:00:00.000Z".to_owned(),
             },
@@ -429,6 +431,12 @@ async fn a_bun_shaped_binding_starts_under_the_canonical_root() {
     })
     .unwrap();
 
+    let described = manager.describe("env-migrate").await.unwrap();
+    assert_eq!(
+        described.workspace_path, bun_path,
+        "describe before reserve/start returns the stored Bun string"
+    );
+
     let ready = manager.ensure("env-migrate").await.unwrap();
     assert_eq!(ready.state, SandboxState::Ready);
     assert_eq!(
@@ -439,6 +447,11 @@ async fn a_bun_shaped_binding_starts_under_the_canonical_root() {
             .display()
             .to_string(),
         "the worker always starts from root + sandboxId"
+    );
+    let stored = bindings.get("env-migrate").await.unwrap();
+    assert_eq!(
+        stored.workspace_path, ready.workspace_path,
+        "reserve/start writes the canonical workspace path back to the binding"
     );
     assert_eq!(launcher.starts(), 1);
 }
