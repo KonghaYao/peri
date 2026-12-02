@@ -32,6 +32,7 @@ pub(crate) fn image_lookup(infos: &[ImageInfo]) -> HashMap<&str, usize> {
 
 /// 块转换时按块位置查询的旁路元数据：图片侧表与 Mermaid 围栏槽。
 pub(crate) struct ConvertAux<'a> {
+    pub colors: super::MarkdownColors,
     pub image_infos: &'a [ImageInfo],
     pub lookup: &'a HashMap<&'a str, usize>,
     pub fences: &'a [Option<super::fence::MermaidFence>],
@@ -137,13 +138,14 @@ pub(crate) fn rollback_trailing_unstable(
 
 /// 普通代码块与 Mermaid 降级源码共用的展示行：高亮、按正文宽折行并补齐背景。
 fn code_block_display_lines(
+    sunken_bg: ratatui::style::Color,
     lang: &str,
     code_lines: &[String],
     theme: &MarkdownTheme,
     max_width: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    for line in super::code_block::code_block_lines(lang, code_lines, theme) {
+    for line in super::code_block::code_block_lines(lang, code_lines, theme, sunken_bg) {
         for mut visual_line in wrap_styled_line(&line, max_width) {
             // code block 的背景必须覆盖整个 content 区，而不只是已有字符。
             let width = visual_line.width();
@@ -201,6 +203,7 @@ pub(crate) fn convert_to_segments_with_state(
     aux: ConvertAux<'_>,
 ) -> Vec<MarkdownSegment> {
     let ConvertAux {
+        colors,
         image_infos,
         lookup,
         fences,
@@ -250,7 +253,7 @@ pub(crate) fn convert_to_segments_with_state(
                     // 表格单元格同一策略：不拆段、保持标题结构/样式完整）——
                     // 否则 NUL 包裹 token 宽度为 0，标题渲染为空行（内容丢失）。
                     let line = replace_line_tokens(
-                        &super::heading::heading_line(level, line, theme),
+                        &super::heading::heading_line(level, line, theme, colors.heading_fg),
                         lookup,
                         image_infos,
                         theme,
@@ -378,11 +381,9 @@ pub(crate) fn convert_to_segments_with_state(
                                 ),
                             )),
                             Err(error) => {
-                                let theme_state = peri_theme::atoms::THEME_ATOM.state();
-                                let muted = theme_state.read().semantic.text.muted;
                                 state.current_text.push(Line::from(Span::styled(
                                     format!("gen-ui: {error}"),
-                                    base_style.fg(muted),
+                                    base_style.fg(colors.muted_fg),
                                 )));
                             }
                         }
@@ -401,14 +402,24 @@ pub(crate) fn convert_to_segments_with_state(
                             .segments
                             .push(MarkdownSegment::Mermaid(MermaidSegment {
                                 fence: fence.clone(),
-                                lines: code_block_display_lines(lang, code_lines, theme, max_width),
+                                lines: code_block_display_lines(
+                                    colors.sunken_bg,
+                                    lang,
+                                    code_lines,
+                                    theme,
+                                    max_width,
+                                ),
                             }));
                         // 元数据随原文变化（展开闭合/正文增长），不能走旧增量 convert 缓存。
                         state.has_table_in_processed_blocks = true;
                     } else {
-                        state
-                            .current_text
-                            .extend(code_block_display_lines(lang, code_lines, theme, max_width));
+                        state.current_text.extend(code_block_display_lines(
+                            colors.sunken_bg,
+                            lang,
+                            code_lines,
+                            theme,
+                            max_width,
+                        ));
                     }
                 }
                 ParsedBlock::ListItem(item) => {

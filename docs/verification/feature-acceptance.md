@@ -166,7 +166,7 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-TUI-003 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：工具活动的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-TUI-004 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-agent/src/session/user_input_mailbox)；[相关测试](../../peri-agent/src/session/user_input_mailbox_test.rs)；阶段门定向验证见 [验收记录](steer-stage-gate-2026-11-22.md)；缺口：真实 TUI 交互与外置场景仍待测试仓对账 | 本地定向复验；未跑全量/e2e |
 | F-TUI-005 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：历史浏览的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
-| F-TUI-006 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：子 Agent 面板的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
+| F-TUI-006 | 源码存在 | [详情时间线契约](../design/54-tui-subagent-activity.md) | [真实 PTY 场景与断言](591-terminal-acceptance.md) · [后台投影测试](../../peri-tui/src/kit/bg_task_live_test.rs) | 本地 TUI 渲染与交互复验 |
 | F-TUI-007 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：任务面板的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-TUI-008 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：审批面板的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-TUI-009 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：问答面板的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
@@ -564,7 +564,7 @@ dashboard 分别为 240/290/333 passed、各 1 ignored，fmt/clippy 通过。以
 | 真正的异步与取消 | 核对真实 MCP producer、背压与无响应连接下取消的耗时及 wire 通知；并发关闭根与 child 后，区分工具停止、结果入库和父会话收到结果。Monitor 离线通知、强制 abort 后的 unknown 状态、事件缺口重同步仍依赖相应场景。[异步任务](../design/16-session-async-tasks.md) · [Monitor](../design/26-monitor-mcp.md) |
 | 长会话资源与回读 | 限制容器资源后反复恢复、并发委派、取消和滚动，核对 RSS/heap、对象和任务能否释放；已确认正文仍可回读。成功/失败绑定读取、继承段 rewind、未确保持久化工具卡与不同 child 的历史区间须分别核对。[已有恢复记录](history-restore-scroll.md) · [#447](https://github.com/KonghaYao/peri/issues/447) |
 | 模型与上下文 | 核对超长输入准入、真实模型首次委派及 Compact 后能否回查原工具输出。默认日志应能把 provider/工具/child/workflow 的失败关联到特定执行；缺失证据仍显示未知。[模型协议](../design/06-model-adapters.md) · [Compact](../design/18-context-compaction.md) |
-| 终端交互与图片 | 已有用户路径矩阵。真实终端中 Enter/Stop/立即重提、同名子任务、审批抢占、窄屏鼠标和加载状态应按会话核对；图像仍需实测像素、残影、键鼠，以及冷恢复后的真实视觉模型输入。[TUI 场景](tui-integration-cases/README.md) · [#591](https://github.com/KonghaYao/peri/issues/591) |
+| 终端交互与图片 | 已有用户路径矩阵。真实终端中 Enter/Stop/立即重提、同名子任务、审批抢占、窄屏鼠标和加载状态应按会话核对；子面板图片像素、键鼠与滚出清理见 [#591 终端实测](591-terminal-acceptance.md)。冷恢复后的真实视觉模型输入另行验收。[TUI 场景](tui-integration-cases/README.md) · [#591](https://github.com/KonghaYao/peri/issues/591) |
 | MCP 单出口与 Apps | 单出口实现及批准条件有记录。真实 Sandbox 断连、重连、冻结会话回滚及首轮模型视图须独立实测。Apps 并发旧别名、单记录及跨 namespace 的字节保留和过期结果另查。[单出口](../design/23-mcp-builtin-routing.md) · [Apps](../design/25-mcp-app-relay.md) |
 | Workflow 与可观测性 | 已有脚本和离线 artifact 证据；真实审批拒绝/超时、第三方 Deferred MCP、运行取消与总预算仍按工单验收。Langfuse spool 需要保留慢网、大消息、Windows 锁与退出后 Pending 的证据边界。[脚本测试](workflow-codemode-tool-2026-11-22.md) · [#495](https://github.com/KonghaYao/peri/issues/495) · [#568](https://github.com/KonghaYao/peri/issues/568) |
 | 托管部署、Vault 与模型网关 | 已保存 Agent 的双库重开已有记录。automation 双库投递与多副本故障、Vault 的 Linux/TLS/真实 provider 链路、审批和跨进程恢复需独立验收。模型网关在线注册面是批准目标，已有 Compose 数据面不能证明它完成。[会话快照](peri-swarm-agent-sessions-v4.md) · [Vault](../design/63-swarm-environments.md) · [网关](../design/66-swarm-llm-gateway.md) |

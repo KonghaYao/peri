@@ -19,16 +19,19 @@ mod user;
 mod tests;
 
 mod renderer;
-pub(crate) use renderer::CopyButtonInfo;
 pub(crate) use renderer::ImageAnchor;
 pub(crate) use renderer::ImageLineInfo;
 pub(crate) use renderer::InlineImagePlacement;
 pub(crate) use renderer::is_step_row;
+pub(crate) use renderer::render_entry;
 pub(crate) use renderer::running_header_index;
 #[cfg(test)]
 pub(crate) use renderer::vm_to_lines;
+#[cfg(test)]
 pub(crate) use renderer::vm_to_lines_cached;
+#[cfg(test)]
 pub(crate) use renderer::vm_to_lines_with_options;
+pub(crate) use renderer::{CopyButtonInfo, EntryArtifacts};
 
 pub(crate) use self::error::{copy_text_at, subagent_error_buttons};
 pub(crate) use self::group::{subagent_error_reason, subagent_error_reason_lines};

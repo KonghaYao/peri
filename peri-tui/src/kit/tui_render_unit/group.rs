@@ -1,6 +1,44 @@
 use super::fold::{EntryStatus, FoldState, FoldTarget, fold_for_status};
 
 use super::unit::TuiRenderUnit;
+use std::ops::ControlFlow;
+
+/// Visit groups in display order, including groups inside compacted entries.
+pub(crate) fn visit_subagents<'a, T>(
+    items: impl IntoIterator<Item = &'a TuiRenderUnit>,
+    visit: &mut impl FnMut(&'a TuiSubAgentGroup) -> ControlFlow<T>,
+) -> ControlFlow<T> {
+    for item in items {
+        match item {
+            TuiRenderUnit::TuiSubAgentGroup(group) => {
+                visit(group)?;
+                visit_subagents(&group.view_models, visit)?;
+            }
+            TuiRenderUnit::TuiCollapsedGroup(group) => visit_subagents(&group.view_models, visit)?,
+            _ => {}
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// A resumed child has one agent ID and multiple occurrences. Always give the
+/// exact occurrence priority, even when an earlier legacy ID happens to match.
+pub(crate) fn find_subagent_group_in_view_models<'a>(
+    items: &'a im::Vector<TuiRenderUnit>,
+    selected_id: &str,
+) -> Option<&'a TuiSubAgentGroup> {
+    let mut fallback = None;
+    let exact = visit_subagents(items, &mut |group| {
+        if group.instance_id == selected_id {
+            return ControlFlow::Break(group);
+        }
+        if fallback.is_none() && group.agent_id == selected_id {
+            fallback = Some(group);
+        }
+        ControlFlow::Continue(())
+    });
+    exact.break_value().or(fallback)
+}
 
 /// System notification -- centered banner for model switches, compact, etc.
 #[derive(Debug, Clone)]
@@ -52,6 +90,49 @@ pub struct TuiSubAgentGroup {
     pub content_hash: u64,
 }
 
+/// Incremental digest of a published child sequence. Contains only each child's input
+/// hash and its rolling result; retaining this cache never keeps a discarded body alive.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SubAgentProjection {
+    prefix: Vec<(u64, u64)>,
+}
+
+impl SubAgentProjection {
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.prefix.capacity() * std::mem::size_of::<(u64, u64)>()
+    }
+
+    pub(crate) fn child_hash(
+        &mut self,
+        previous: Option<&im::Vector<TuiRenderUnit>>,
+        items: &im::Vector<TuiRenderUnit>,
+    ) -> u64 {
+        let stable = match previous {
+            // The panel passes the previous publication that produced these checkpoints.
+            Some(old) if old.len() == self.prefix.len() => super::common_render_prefix(old, items),
+            // Accumulators explicitly discard invalidated projections. Compare their cheap
+            // input hashes when there is no prior body to borrow.
+            _ => self
+                .prefix
+                .iter()
+                .zip(items)
+                .take_while(|((hash, _), vm)| *hash == vm.content_hash())
+                .count(),
+        };
+        self.prefix.truncate(stable);
+        let mut hash = self.prefix.last().map_or(0, |(_, hash)| *hash);
+        for slot in stable..items.len() {
+            let part = items[slot].content_hash();
+            hash = super::hash::tui_hash_combine(hash, part);
+            self.prefix.push((part, hash));
+        }
+        if self.prefix.capacity() > self.prefix.len().saturating_mul(2) {
+            self.prefix.shrink_to_fit();
+        }
+        hash
+    }
+}
+
 impl TuiSubAgentGroup {
     /// 组构造的唯一入口：状态 → running/error/fold 的映射与内容哈希在此一次算清。
     ///
@@ -67,6 +148,30 @@ impl TuiSubAgentGroup {
         status: EntryStatus,
         error_reason: Option<String>,
     ) -> Self {
+        let hash = Self::child_hash(&view_models);
+        Self::with_child_hash(
+            instance_id,
+            agent_id,
+            agent_name,
+            view_models,
+            preview_omitted,
+            status,
+            error_reason,
+            hash,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_child_hash(
+        instance_id: String,
+        agent_id: String,
+        agent_name: String,
+        view_models: im::Vector<TuiRenderUnit>,
+        preview_omitted: bool,
+        status: EntryStatus,
+        error_reason: Option<String>,
+        child_hash: u64,
+    ) -> Self {
         let mut group = Self {
             instance_id,
             agent_id,
@@ -81,7 +186,7 @@ impl TuiSubAgentGroup {
             user_modified: false,
             content_hash: 0,
         };
-        group.recompute_hash();
+        group.set_hash(child_hash);
         group
     }
 }
@@ -90,12 +195,16 @@ impl TuiSubAgentGroup {
     /// \[G1\] 内容哈希公式单点——`SubAgentAccumulator::view_model` 构造与折叠 pass
     /// 共用（含 fold + user_modified：状态变化必须触发分片渲染缓存重建）。
     pub fn recompute_hash(&mut self) {
-        // 用 u64 组合累加每个 child VM 的 content_hash，确保 child 文本
-        // 变化时（即使 view_models.len() 不变）也能触发按 hash 分片的渲染缓存重建。
-        let mut child_hash_total: u64 = 0;
-        for vm in self.view_models.iter() {
-            child_hash_total = super::hash::tui_hash_combine(child_hash_total, vm.content_hash());
-        }
+        self.set_hash(Self::child_hash(&self.view_models));
+    }
+
+    fn child_hash(items: &im::Vector<TuiRenderUnit>) -> u64 {
+        items.iter().fold(0, |acc, vm| {
+            super::hash::tui_hash_combine(acc, vm.content_hash())
+        })
+    }
+
+    fn set_hash(&mut self, child_hash_total: u64) {
         let mut h = super::hash::tui_hash_combine(0, super::hash::tui_hash_str(&self.instance_id));
         h = super::hash::tui_hash_combine(h, super::hash::tui_hash_str(&self.agent_id));
         h = super::hash::tui_hash_combine(h, super::hash::tui_hash_str(&self.agent_name));

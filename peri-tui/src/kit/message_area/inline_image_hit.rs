@@ -119,6 +119,50 @@ pub(super) fn release_at(
     Some(press.target.clone())
 }
 
+/// Resolve a press/release against the same surface, geometry, source version and session.
+/// Drag, scroll, or leaving the originating surface cancels a pending image click.
+pub(super) fn image_gesture(
+    mouse: &ratatui_kit::crossterm::event::MouseEvent,
+    press: &mut Option<InlinePress>,
+    hits: &[InlineImageHit],
+    context: ReleaseContext,
+) -> Option<InlineTarget> {
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            *press = (!context.occluded)
+                .then(|| {
+                    press_at(
+                        hits,
+                        mouse.column,
+                        mouse.row,
+                        context.session,
+                        context.area,
+                        context.scroll_y,
+                    )
+                })
+                .flatten();
+            None
+        }
+        MouseEventKind::Up(MouseButton::Left) => release_at(
+            press.take().as_ref(),
+            hits,
+            mouse.column,
+            mouse.row,
+            context,
+        ),
+        MouseEventKind::Drag(MouseButton::Left)
+        | MouseEventKind::ScrollUp
+        | MouseEventKind::ScrollDown
+        | MouseEventKind::ScrollLeft
+        | MouseEventKind::ScrollRight
+        | MouseEventKind::Moved => {
+            *press = None;
+            None
+        }
+        _ => None,
+    }
+}
+
 /// 当前顶部可见槽位与槽内偏移（捕获阅读锚点用；caches 与视觉行同源）。
 fn top_slot(caches: &[VmCacheSlot], scroll_y: usize) -> Option<(usize, &VmCacheSlot, usize)> {
     let mut start = 0usize;
@@ -283,7 +327,7 @@ pub(super) fn register(
     press: State<Option<InlinePress>>,
     scroll_state: State<ScrollPos>,
     follow_bottom: State<bool>,
-    caches: State<Vec<VmCacheSlot>>,
+    caches: State<super::TimelineStore>,
     gesture: State<Option<super::scroll::GesturePending>>,
     area_rect: Option<Rect>,
 ) {
@@ -296,74 +340,38 @@ pub(super) fn register(
         let Event::Mouse(mouse) = event else {
             return EventResult::Ignored;
         };
-        let (x, y) = (mouse.column, mouse.row);
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                *press.write_no_update() = None;
-                if mouse_router::is_occluded() {
-                    return EventResult::Ignored;
-                }
-                let Some(area) = area_rect else {
-                    return EventResult::Ignored;
-                };
-                let scroll_y = scroll_state.read().offset();
-                let session = BRIDGE_RESET_COUNTER.get();
-                if let Some(candidate) = press_at(&hits.read(), x, y, session, area, scroll_y) {
-                    *press.write_no_update() = Some(candidate);
-                }
-                // 不消费：文本选区/滚动仍可从图片上开始；Drag 会取消打开。
-                EventResult::Ignored
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                *press.write_no_update() = None;
-                EventResult::Ignored
-            }
-            MouseEventKind::Up(MouseButton::Left) => {
-                let candidate = press.write_no_update().take();
-                let Some(candidate) = candidate else {
-                    return EventResult::Ignored;
-                };
-                let Some(area) = area_rect else {
-                    return EventResult::Ignored;
-                };
-                let scroll_y = scroll_state.read().offset();
-                let session = BRIDGE_RESET_COUNTER.get();
-                let focused_entry = focused.read().clone();
-                let Some(target) = release_at(
-                    Some(&candidate),
-                    &hits.read(),
-                    x,
-                    y,
-                    ReleaseContext {
-                        session,
-                        area,
-                        scroll_y,
-                        occluded: mouse_router::is_occluded(),
-                    },
-                ) else {
-                    return EventResult::Ignored;
-                };
-                // Up 被查看器打开动作消费：scroll handler 不再收到 Up，
-                // 必须显式复位 Pending 手势，否则吸底跟随会被永久暂停。
-                *gesture.write_no_update() = None;
-                let restore = capture_restore(
-                    &caches.read(),
-                    scroll_y,
-                    *follow_bottom.read(),
-                    focused_entry.as_ref(),
-                );
-                image_viewer_host::request_open(target.source, restore);
-                EventResult::Consumed
-            }
-            MouseEventKind::ScrollUp
-            | MouseEventKind::ScrollDown
-            | MouseEventKind::ScrollLeft
-            | MouseEventKind::ScrollRight => {
-                *press.write_no_update() = None;
-                EventResult::Ignored
-            }
-            _ => EventResult::Ignored,
+        let Some(area) = area_rect else {
+            *press.write_no_update() = None;
+            return EventResult::Ignored;
+        };
+        let scroll_y = scroll_state.read().offset();
+        let context = ReleaseContext {
+            session: BRIDGE_RESET_COUNTER.get(),
+            area,
+            scroll_y,
+            occluded: mouse_router::is_occluded(),
+        };
+        let target = image_gesture(&mouse, &mut press.write_no_update(), &hits.read(), context);
+        let Some(target) = target else {
+            return EventResult::Ignored;
+        };
+        let slots = caches.read();
+        let Some(slot) = slots.get(target.slot_index) else {
+            return EventResult::Ignored;
+        };
+        if slot.content_hash != target.vm_hash {
+            return EventResult::Ignored;
         }
+        *gesture.write_no_update() = None;
+        let restore = capture_restore(
+            &slots,
+            scroll_y,
+            *follow_bottom.read(),
+            focused.read().as_ref(),
+        );
+        drop(slots);
+        image_viewer_host::request_open(target.source, restore);
+        EventResult::Consumed
     });
 }
 
@@ -372,7 +380,7 @@ pub(super) fn register_restore_effect(
     hooks: &mut Hooks,
     follow_bottom: State<bool>,
     scroll_state: State<ScrollPos>,
-    caches: State<Vec<VmCacheSlot>>,
+    caches: State<super::TimelineStore>,
 ) {
     let result = hooks.use_atom(&image_viewer_host::VIEWER_RESTORE_RESULT);
     let value = result.read().clone();

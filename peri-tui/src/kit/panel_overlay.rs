@@ -16,6 +16,7 @@
 //! 若 `ACTIVE_PANEL` 为 Some，调用 `close_active_panel`；否则交由子组件。
 
 use crate::kit::atoms;
+use crate::kit::layout::CenterBand;
 use crate::kit::panel_registry;
 use peri_theme::atoms::THEME_ATOM;
 use peri_tui_components::panel_mouse::AreaTracker;
@@ -34,13 +35,21 @@ use ratatui_kit::ratatui::layout::Flex;
 pub fn PanelOverlay(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let active_panel = hooks.use_atom(&atoms::ACTIVE_PANEL);
     let active = *active_panel.read();
-    let (_term_w, term_h) = hooks.use_terminal_size();
+    let (term_w, term_h) = hooks.use_terminal_size();
     // 面板整体区域（上一帧绘制区域）——遮挡判定用，写入用 write_no_update
     // （判定读取不依赖订阅唤醒，与 PANEL_SCROLL_OWNER 同模式）
     let area_tracker = hooks.use_hook(AreaTracker::new);
     if active.is_some() {
         if let Some(rect) = area_tracker.rect {
-            *atoms::PANEL_AREA.state().write_no_update() = Some(rect);
+            let bounds = if active == Some(crate::app::panel_types::PanelKind::SubAgentDetail) {
+                crate::kit::layout::center_band_area(
+                    rect,
+                    crate::kit::message_area::grid::GridSpec::grid_for(term_w),
+                )
+            } else {
+                rect
+            };
+            *atoms::PANEL_AREA.state().write_no_update() = Some(bounds);
         }
     } else {
         // 无面板/首帧未渲染 → 清除登记，防止旧矩形残留错误放行滚轮
@@ -51,7 +60,15 @@ pub fn PanelOverlay(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     });
     match active {
         Some(kind) => match panel_registry::render(kind) {
-            Some(panel) => render_panel(kind, panel, term_h),
+            Some(panel) => {
+                let panel = render_panel(kind, panel, term_h);
+                if kind == crate::app::panel_types::PanelKind::SubAgentDetail {
+                    let grid = crate::kit::message_area::grid::GridSpec::grid_for(term_w);
+                    element!(CenterBand(grid: grid) { { panel } }).into()
+                } else {
+                    panel
+                }
+            }
             None => render_empty(),
         },
         None => render_empty(),

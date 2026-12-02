@@ -34,24 +34,6 @@ pub(super) fn update_follow_on_scroll(
     }
 }
 
-/// §8.1 `↓ New output` 指示器判定：浏览态（用户滚离底部，follow=false）且
-/// 视口未到**真实内容底**时显示。
-///
-/// [Why 内容底口径] `content_bottom` = core + footer 视觉行数（**不含**
-/// SCROLL_PADDING 缓冲——缓冲行不可见，滚到视觉底部即消失）。与粘性 follow
-/// 恢复（`should_follow_after_user_scroll` 同样扣缓冲）口径对齐：滚到底时
-/// follow 恢复 true 且指示器消失；浏览态中内容增长不移动 viewport，指示器
-/// 出现提示有未看的新输出。
-#[must_use]
-pub(in crate::kit::message_area) fn new_output_indicator_active(
-    follow_bottom: bool,
-    scroll_y: usize,
-    vis_height: usize,
-    content_bottom: usize,
-) -> bool {
-    !follow_bottom && scroll_y + vis_height < content_bottom
-}
-
 /// [Slice 4 §6.8] Interaction block 锚定对齐目标：pending block 末行超出视口
 /// 时返回对齐偏移（block 底部对齐视口底部），否则 None（不调整）。
 ///

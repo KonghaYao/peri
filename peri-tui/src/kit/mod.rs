@@ -79,6 +79,7 @@ pub(crate) mod steer_consumer;
 pub mod steer_queue;
 pub(crate) mod steer_state;
 pub mod stream_data;
+pub(crate) mod subagent_preview;
 pub(crate) mod submit_admission;
 pub mod submit_consumer;
 pub mod submit_request;
@@ -104,3 +105,6 @@ pub use status_bar::StatusBar;
 #[cfg(test)]
 #[path = "markdown_profile_test.rs"]
 mod markdown_profile_tests;
+
+#[cfg(test)]
+mod timeline_work_test;

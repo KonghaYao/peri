@@ -4,9 +4,7 @@
 //! 不读 atom、不做布局、不持有状态——两个 surface 各自持有状态与绘制，但
 //! 「最大可滚、clamp、初始位置、吸底跟随」只有这一份实现。
 //!
-//! 阅读锚点重定位**不在这里**：主区用的是身份口径（`viewport_anchor` +
-//! `SlotIndex`），面板尚未引入锚点补偿。两者形状不同，合并留给 `TimelineStore`
-//! （指南 §5 C1），当前不预造第二套 relocate。
+//! 身份锚点和图片/图表重排由共享时间线缓存负责。
 
 /// 最大可滚动上缘：内容高不足一屏时为 0。
 ///
@@ -46,8 +44,27 @@ pub(crate) fn follow_top(
     source_changed: bool,
 ) -> usize {
     let at_bottom = previous_height > 0 && top >= max_scroll(previous_height, previous_viewport);
-    if source_changed && height > previous_height && at_bottom {
+    if at_bottom && (previous_viewport != viewport || (source_changed && height > previous_height))
+    {
         return max_scroll(height, viewport);
     }
     clamp_top(top, height, viewport)
+}
+
+/// §8.1 `↓ New output` 指示器判定：浏览态（用户滚离底部，follow=false）且
+/// 视口未到**真实内容底**时显示。
+///
+/// [Why 内容底口径] `content_bottom` = core + footer 视觉行数（**不含**
+/// SCROLL_PADDING 缓冲——缓冲行不可见，滚到视觉底部即消失）。与粘性 follow
+/// 恢复（`should_follow_after_user_scroll` 同样扣缓冲）口径对齐：滚到底时
+/// follow 恢复 true 且指示器消失；浏览态中内容增长不移动 viewport，指示器
+/// 出现提示有未看的新输出。
+#[must_use]
+pub(crate) fn new_output_indicator_active(
+    follow_bottom: bool,
+    scroll_y: usize,
+    vis_height: usize,
+    content_bottom: usize,
+) -> bool {
+    !follow_bottom && scroll_y.saturating_add(vis_height) < content_bottom
 }

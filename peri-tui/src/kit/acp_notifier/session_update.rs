@@ -288,12 +288,13 @@ pub(super) fn decode_stream_update_with(
                     is_error,
                 })
             } else {
+                let (images, omitted) = tool_update_images(update);
                 let tool_ended = crate::kit::stream_data::TuiToolEnded {
                     tool_id,
                     output_summary,
                     is_error,
-                    images: tool_update_images(update),
-                    images_omitted: tool_update_images_omitted(update),
+                    images,
+                    images_omitted: tool_update_images_omitted(update).saturating_add(omitted),
                     agent_id,
                 };
                 Some(AcpEventData::ToolEnded(tool_ended))
@@ -387,35 +388,37 @@ fn tool_update_images_omitted(update: &serde_json::Value) -> u32 {
 ///
 /// 兼容两种序列化形态：flatten 后的顶层 `content`，以及旧格式的 `fields.content`。
 /// 非 image 块（text/diff/terminal）忽略——工具输出文本已由 `rawOutput` 承载。
-fn tool_update_images(update: &serde_json::Value) -> Vec<crate::kit::stream_data::TuiToolImage> {
+fn tool_update_images(
+    update: &serde_json::Value,
+) -> (Vec<crate::kit::stream_data::TuiToolImage>, u32) {
     let content = update.get("content").or_else(|| {
         update
             .get("fields")
             .and_then(|fields| fields.get("content"))
     });
     let Some(items) = content.and_then(serde_json::Value::as_array) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
-    items
-        .iter()
-        .filter_map(|item| {
-            // ToolCallContent::Content { content: ContentBlock::Image { .. } }
-            let block = item.get("content").unwrap_or(item);
-            if block.get("type").and_then(serde_json::Value::as_str) != Some("image") {
-                return None;
-            }
-            let mime_type = block
-                .get("mimeType")
-                .and_then(serde_json::Value::as_str)
-                .filter(|mime| !mime.is_empty())?;
-            let base64 = block
-                .get("data")
-                .and_then(serde_json::Value::as_str)
-                .filter(|data| !data.is_empty())?;
-            Some(crate::kit::stream_data::TuiToolImage {
-                mime_type: mime_type.to_string(),
-                base64: base64.to_string(),
-            })
-        })
-        .collect()
+    let blocks = items.iter().filter_map(|item| {
+        // ToolCallContent::Content { content: ContentBlock::Image { .. } }
+        let block = item.get("content").unwrap_or(item);
+        if block.get("type").and_then(serde_json::Value::as_str) != Some("image") {
+            return None;
+        }
+        let mime_type = block
+            .get("mimeType")
+            .and_then(serde_json::Value::as_str)
+            .filter(|mime| !mime.is_empty())?;
+        let base64 = block
+            .get("data")
+            .and_then(serde_json::Value::as_str)
+            .filter(|data| !data.is_empty())?;
+        Some((mime_type, base64))
+    });
+    crate::kit::inline_image::bounded_tool_images(blocks, |mime_type, base64| {
+        crate::kit::stream_data::TuiToolImage {
+            mime_type: mime_type.to_owned(),
+            base64: base64.to_owned(),
+        }
+    })
 }

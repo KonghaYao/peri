@@ -19,13 +19,13 @@ use ratatui::widgets::Paragraph;
 fn context() -> crate::kit::entry_render_cache::EntryRenderContext {
     crate::kit::atoms::init_atoms();
     crate::i18n::init(Some("en"));
-    crate::kit::entry_render_cache::EntryRenderContext {
-        theme: Arc::clone(&THEME_ATOM.state().read()),
-        language: crate::kit::atoms::LANG_VERSION.get(),
-        surface: EntrySurface::Message,
-        occurrence: 0,
-        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
-    }
+    crate::kit::entry_render_cache::EntryRenderContext::capture(
+        Arc::clone(&THEME_ATOM.state().read()),
+        crate::kit::atoms::LANG_VERSION.get(),
+        EntrySurface::Message,
+        0,
+        crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
+    )
 }
 
 fn bubble(index: usize, source: &str) -> TuiRenderUnit {
@@ -173,7 +173,7 @@ fn count_visible_fences(
             continue;
         };
         let cache = &harness.caches[slot];
-        for span in &cache.mermaid_fences {
+        for span in &cache.entry.artifacts.mermaid_fences {
             let Some(last) = span.logical.end.checked_sub(1) else {
                 continue;
             };
@@ -202,6 +202,8 @@ fn mermaid_action_line_is_the_clickable_last_line_of_the_fence() {
     let index = harness.layout(0, 40);
     assert!(index.slot_visual_start(0).is_some(), "首屏应能定位消息");
     let span = harness.caches[0]
+        .entry
+        .artifacts
         .mermaid_fences
         .first()
         .expect("围栏已渲染")
@@ -392,7 +394,7 @@ fn two_fences_in_one_message_are_scheduled_by_line_intersection() {
         "视口只覆盖第一张图，第二张不排队"
     );
 
-    let second = caches[0].mermaid_fences[1].clone();
+    let second = caches[0].entry.artifacts.mermaid_fences[1].clone();
     let first_line = caches[0].wrap_map[second.logical.start].visual_start;
     let scroll = first_line.saturating_sub(1);
     let index = transcript.prepare(

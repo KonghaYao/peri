@@ -169,13 +169,13 @@ fn dispatch_page(
 fn render_context() -> EntryRenderContext {
     atoms::init_atoms();
     crate::i18n::init(Some("en"));
-    EntryRenderContext {
-        theme: Arc::clone(&THEME_ATOM.state().read()),
-        language: atoms::LANG_VERSION.get(),
-        surface: EntrySurface::Message,
-        occurrence: 0,
-        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
-    }
+    EntryRenderContext::capture(
+        Arc::clone(&THEME_ATOM.state().read()),
+        atoms::LANG_VERSION.get(),
+        EntrySurface::Message,
+        0,
+        crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
+    )
 }
 
 /// 真实渲染缓存探针：持续复用同一 `Transcript` 与 `VmCacheSlot`。

@@ -325,8 +325,18 @@ fn test_compact_and_narrow_process_prefix_falls_back_to_baseline() {
         assert_eq!(grid.indent, 0, "term={term}: <60 列不缩进");
         let style = Style::default();
         assert_eq!(
-            process_first_prefix(&grid, "\u{2713}", style),
-            first_prefix(&grid, "\u{2713}", style),
+            process_first_prefix(
+                &crate::kit::entry_render_cache::RenderEnv::current(),
+                &grid,
+                "\u{2713}",
+                style
+            ),
+            first_prefix(
+                &crate::kit::entry_render_cache::RenderEnv::current(),
+                &grid,
+                "\u{2713}",
+                style
+            ),
             "term={term}: 首行前缀恒回退（符号占 accent 列，不缩进）"
         );
         assert_eq!(
@@ -343,10 +353,15 @@ fn test_compact_and_narrow_process_prefix_falls_back_to_baseline() {
                 .iter()
                 .map(|s| s.content.as_ref())
                 .collect::<Vec<_>>(),
-            first_prefix(&grid, helpers::sym().success, style)
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<Vec<_>>(),
+            first_prefix(
+                &crate::kit::entry_render_cache::RenderEnv::current(),
+                &grid,
+                helpers::sym(&crate::kit::entry_render_cache::RenderEnv::current()).success,
+                style
+            )
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<Vec<_>>(),
             "term={term}: 渲染首行前缀 = 基准形态（outer / 符号 / gap）"
         );
         let text = super::line_text(first);
@@ -764,7 +779,7 @@ fn test_system_reminder_renders_in_process_zone() {
     let first = &lines[1];
     assert_eq!(
         first.spans[2].content.as_ref(),
-        helpers::sym().expanded,
+        helpers::sym(&crate::kit::entry_render_cache::RenderEnv::current()).expanded,
         "折叠标记占左缘标记列"
     );
     assert_eq!(
@@ -802,7 +817,7 @@ fn test_system_reminder_renders_in_process_zone() {
     assert_eq!(first.spans[0].content.as_ref(), " ", "outer 空列");
     assert_eq!(
         first.spans[1].content.as_ref(),
-        helpers::sym().expanded,
+        helpers::sym(&crate::kit::entry_render_cache::RenderEnv::current()).expanded,
         "符号回到 accent 列"
     );
     assert_eq!(

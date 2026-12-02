@@ -4,13 +4,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{BgLiveDetail, BgLiveStatus, TuiRenderUnit};
+use crate::kit::subagent_preview::BACKGROUND;
+pub(super) use crate::kit::subagent_preview::{DETAIL_BYTES, FIELD_BYTES, raw_input};
 
-pub(super) const PREVIEW_BYTES: usize = 4 * 1024 * 1024;
-pub(super) const DETAIL_BYTES: usize = 256 * 1024;
-pub(super) const FIELD_BYTES: usize = 16 * 1024;
 pub(super) const STREAM_BYTES: usize = 32 * 1024;
-pub(super) const TERMINAL_BYTES: usize = 1024 * 1024;
-pub(super) const TERMINAL_ENTRIES: usize = 512;
 static NEXT_UPDATE: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn touch(detail: &mut BgLiveDetail) {
@@ -19,12 +16,9 @@ pub(super) fn touch(detail: &mut BgLiveDetail) {
 
 /// Copy only the retained UTF-8 tail. Never clone a large source before clipping.
 pub(super) fn text(value: &str, limit: usize, omitted: &mut bool) -> String {
-    let mut start = value.len().saturating_sub(limit);
-    while !value.is_char_boundary(start) {
-        start += 1;
-    }
-    *omitted |= start != 0;
-    value[start..].to_owned()
+    let (tail, clipped) = crate::kit::subagent_preview::text(value, limit);
+    *omitted |= clipped;
+    tail.to_owned()
 }
 
 pub(super) fn append(value: &mut String, chunk: &str, omitted: &mut bool) {
@@ -44,45 +38,11 @@ pub(super) fn append(value: &mut String, chunk: &str, omitted: &mut bool) {
         *value = text(chunk, STREAM_BYTES, omitted);
         return;
     }
-    let keep = STREAM_BYTES - chunk.len();
-    let mut start = value.len().saturating_sub(keep);
-    while !value.is_char_boundary(start) {
-        start += 1;
-    }
-    let mut next = String::with_capacity(value.len() - start + chunk.len());
-    next.push_str(&value[start..]);
+    let (tail, _) = crate::kit::subagent_preview::text(value, STREAM_BYTES - chunk.len());
+    let mut next = String::with_capacity(tail.len() + chunk.len());
+    next.push_str(tail);
     next.push_str(chunk);
     *value = next;
-}
-
-/// Include container storage, unlike a serialized JSON byte count. Object nodes
-/// are conservatively charged per entry; this is a display admission estimate.
-pub(super) fn json_reserved(value: &serde_json::Value) -> usize {
-    use serde_json::Value;
-    match value {
-        Value::String(s) => s.capacity(),
-        Value::Array(items) => {
-            items.capacity() * std::mem::size_of::<Value>()
-                + items.iter().map(json_reserved).sum::<usize>()
-        }
-        Value::Object(items) => items
-            .iter()
-            .map(|(key, value)| {
-                128 + std::mem::size_of::<Value>() + key.capacity() + json_reserved(value)
-            })
-            .sum(),
-        _ => 0,
-    }
-}
-
-pub(super) fn raw_input(value: &serde_json::Value, omitted: &mut bool) -> serde_json::Value {
-    if json_reserved(value) > FIELD_BYTES {
-        *omitted = true;
-        // A partial JSON object must never masquerade as the complete input.
-        serde_json::Value::Null
-    } else {
-        value.clone()
-    }
 }
 
 pub(super) fn presentation_reserved(
@@ -138,7 +98,7 @@ pub(super) fn enforce(map: &mut HashMap<String, BgLiveDetail>) {
         trim_detail(detail);
     }
     let mut bytes: usize = map.values().map(BgLiveDetail::preview_reserved).sum();
-    while bytes > PREVIEW_BYTES {
+    while bytes > BACKGROUND.pool_bytes {
         let candidate = map
             .iter()
             .filter(|(_, detail)| detail.preview_reserved() > 0)
@@ -166,7 +126,7 @@ pub(super) fn enforce(map: &mut HashMap<String, BgLiveDetail>) {
                     bytes + id.capacity() + detail.memory_bytes().reserved,
                 )
             });
-        if count <= TERMINAL_ENTRIES && bytes <= TERMINAL_BYTES {
+        if count <= BACKGROUND.terminal_entries && bytes <= BACKGROUND.terminal_bytes {
             break;
         }
         let candidate = map

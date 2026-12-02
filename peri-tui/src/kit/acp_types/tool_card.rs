@@ -146,12 +146,12 @@ impl ToolCardAccumulator {
         &mut self,
         output: String,
         is_error: bool,
-        images: Vec<crate::kit::image_view::UploadId>,
-        images_omitted: u32,
+        retain_images: impl FnOnce() -> (Vec<crate::kit::image_view::UploadId>, u32),
     ) -> bool {
         if self.output_summary.is_some() {
             return false;
         }
+        let (images, images_omitted) = retain_images();
         self.output_summary = Some(output);
         self.is_error = is_error;
         self.images = images;
@@ -226,6 +226,7 @@ pub struct SubAgentAccumulator {
     /// 原始文本未 trim）。
     pub error_reason: Option<String>,
     pub child_turn: CurrentTurn,
+    pub(super) projection: crate::kit::tui_render_unit::SubAgentProjection,
     /// Cached view_model result, invalidated on any mutation.
     pub(super) cached_view_model: std::cell::RefCell<Option<TuiRenderUnit>>,
 }
@@ -249,6 +250,7 @@ impl SubAgentAccumulator {
             is_error: false,
             error_reason: None,
             child_turn,
+            projection: Default::default(),
             cached_view_model: std::cell::RefCell::new(None),
         }
     }
@@ -285,15 +287,19 @@ impl SubAgentAccumulator {
         self.bound_preview();
     }
 
-    /// 子 Agent 工具结束：不接收图片，子 Agent 预览不渲染工具结果图片
-    /// （只有顶层工具卡有图片预算与绘制钩子）。
-    pub(super) fn end_tool(&mut self, tool_id: &str, output: String, is_error: bool) -> bool {
+    pub(super) fn end_tool(
+        &mut self,
+        tool_id: &str,
+        output: String,
+        is_error: bool,
+        retain_images: impl FnOnce() -> (Vec<crate::kit::image_view::UploadId>, u32),
+    ) -> bool {
         if !self.is_running {
             return false;
         }
         let ended = self
             .child_turn
-            .end_tool(tool_id, output, is_error, Vec::new(), 0);
+            .end_tool_with_images(tool_id, output, is_error, retain_images);
         if ended {
             self.cached_view_model.replace(None);
             self.bound_preview();
@@ -322,9 +328,8 @@ impl SubAgentAccumulator {
         } else {
             EntryStatus::Completed
         };
-        // [G1] hash 与 fold 映射由 `TuiSubAgentGroup::new` 单点计算——构造与
-        // 折叠 pass 共用同一公式。
-        let group = crate::kit::tui_render_unit::TuiSubAgentGroup::new(
+        let child_hash = self.projection.child_hash(None, child_vms);
+        let group = crate::kit::tui_render_unit::TuiSubAgentGroup::with_child_hash(
             self.instance_id.clone(),
             self.agent_id.clone(),
             self.agent_name.clone(),
@@ -332,6 +337,7 @@ impl SubAgentAccumulator {
             self.preview_omitted,
             status,
             self.error_reason.clone(),
+            child_hash,
         );
         let vm = TuiRenderUnit::TuiSubAgentGroup(group);
         self.cached_view_model.replace(Some(vm.clone()));

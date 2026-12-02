@@ -37,13 +37,13 @@ fn line_text(cache: &EntryRenderCache, index: usize) -> String {
 }
 
 fn context(surface: EntrySurface) -> EntryRenderContext {
-    EntryRenderContext {
-        theme: Arc::new(peri_theme::builtin::dark_theme()),
-        language: 0,
+    EntryRenderContext::capture(
+        Arc::new(peri_theme::builtin::dark_theme()),
+        0,
         surface,
-        occurrence: 1,
-        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
-    }
+        1,
+        crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
+    )
 }
 
 #[test]
@@ -60,7 +60,11 @@ fn inline_image_revision_change_invalidates_image_messages_only() {
         0,
         ZoneTransition::None,
     );
-    image_cache.inline_image_revision = Some(crate::kit::image_view::revision().wrapping_add(1));
+    let mut stale_stamp = image_cache
+        .image_layout_stamp()
+        .expect("image-bearing entries track layout");
+    stale_stamp.revision = stale_stamp.revision.wrapping_add(1);
+    image_cache.image_layout_stamp = Some(stale_stamp);
     assert_eq!(
         image_cache.ensure(
             &image_vm,
@@ -82,7 +86,8 @@ fn inline_image_revision_change_invalidates_image_messages_only() {
         0,
         ZoneTransition::None,
     );
-    plain_cache.inline_image_revision = Some(crate::kit::image_view::revision().wrapping_add(1));
+    assert!(plain_cache.image_layout_stamp().is_none());
+    plain_cache.image_layout_stamp = Some(stale_stamp);
     assert_eq!(
         plain_cache.ensure(&plain_vm, &grid, render_context, 0, ZoneTransition::None),
         EntryInvalidation::None,
@@ -155,11 +160,17 @@ fn genui_parse_payload_is_counted_once_per_shared_arc() {
         label: "add".into(),
     };
     let single = EntryRenderCache {
-        genui_buttons: vec![make()],
+        artifacts: super::EntryArtifacts {
+            genui_buttons: vec![make()],
+            ..Default::default()
+        },
         ..Default::default()
     };
     let double = EntryRenderCache {
-        genui_buttons: vec![make(), make()],
+        artifacts: super::EntryArtifacts {
+            genui_buttons: vec![make(), make()],
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -200,7 +211,7 @@ fn genui_buttons_rebuild_for_width_theme_and_transition_changes() {
         let theme = Arc::new(theme);
         peri_theme::atoms::init_theme_atoms(Arc::clone(&theme));
         let context = EntryRenderContext {
-            theme,
+            env: super::RenderEnv::capture(theme, 0),
             ..context(EntrySurface::Message)
         };
         let grid = GridSpec::grid_for(width);
@@ -297,12 +308,12 @@ fn complete_grid_theme_language_and_occurrence_invalidate_separately() {
         cache.ensure(&vm, &grid, context.clone(), 0, ZoneTransition::None),
         EntryInvalidation::Layout
     );
-    context.language = 1;
+    context.env.language = 1;
     assert_eq!(
         cache.ensure(&vm, &grid, context.clone(), 0, ZoneTransition::None),
         EntryInvalidation::Layout
     );
-    context.theme = Arc::new(peri_theme::builtin::light_theme());
+    context.env.theme = Arc::new(peri_theme::builtin::light_theme());
     assert_eq!(
         cache.ensure(&vm, &grid, context.clone(), 0, ZoneTransition::None),
         EntryInvalidation::Layout
@@ -376,7 +387,7 @@ fn zone_transition_flip_rerenders_step() {
 
 #[test]
 #[serial_test::serial]
-fn surface_controls_copy_button_without_sharing_foreign_layout() {
+fn switching_surface_rebuilds_the_entry_and_preserves_markdown_copy() {
     let mut cache = EntryRenderCache::default();
     let text = "copyable markdown text ".repeat(30);
     let vm = bubble(&text);
@@ -389,24 +400,7 @@ fn surface_controls_copy_button_without_sharing_foreign_layout() {
         cache.ensure(&vm, &grid, context, 0, ZoneTransition::None),
         EntryInvalidation::Content
     );
-    assert!(cache.copy_button().is_none());
-    let resolved = (0..cache.lines().len())
-        .filter_map(|index| {
-            cache.line(index).and_then(|line| {
-                crate::kit::message_area::render::semantic_line_text(&vm, index, line, &grid)
-            })
-        })
-        .collect::<Vec<_>>()
-        .join("");
-    assert_eq!(
-        resolved
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect::<String>(),
-        text.chars()
-            .filter(|character| !character.is_whitespace())
-            .collect::<String>()
-    );
+    assert!(cache.copy_button().is_some());
 }
 
 #[test]
@@ -616,37 +610,117 @@ fn working_flag_flip_invalidates_content_not_only_animation() {
     );
 }
 
-/// surface → `EntryRenderOptions` 是唯一映射点：两面的差异只允许出现在
-/// 声明的字段上（mermaid / image / md_copy / frame / transition）。
+/// Source identity and Mermaid viewport state belong to their host. The same entry at the
+/// same size otherwise publishes identical text, geometry, actions and animation updates.
 #[test]
-fn surface_render_options_differ_only_in_declared_fields() {
-    use super::{EntryRenderOptions, ImageMode, MermaidMode};
-
+#[serial_test::serial]
+fn profile_deviation_whitelist() {
+    let vm = bubble(&format!(
+        concat!(
+            "{}\n\n![preview](profile-image.png)\n\n",
+            "```mermaid\ngraph TD\nA-->B\n```\n\n",
+            "```gen-ui\nroot = Stack([Button(\"Open\", @ToAssistant(\"next\"))])\n```"
+        ),
+        "copyable Markdown ".repeat(30)
+    ));
+    let main_ctx = context(EntrySurface::Message);
+    let detail_ctx = EntryRenderContext {
+        env: main_ctx.env.clone().for_detail("profile-child"),
+        surface: EntrySurface::Detail,
+        occurrence: 2,
+        ..main_ctx.clone()
+    };
+    let grid = GridSpec::grid_for(80);
     let transition = ZoneTransition::EnterProcess(TextLineSource::User);
-    let message = EntrySurface::Message.render_options(transition, Some(7));
-    assert_eq!(message.surface, EntrySurface::Message);
-    assert_eq!(message.transition, transition);
-    assert_eq!(message.frame, Some(7));
-    assert_eq!(message.mermaid, MermaidMode::Peek);
-    assert_eq!(message.image, ImageMode::Inline);
-    assert!(message.md_copy);
-
-    let detail = EntrySurface::Detail.render_options(transition, Some(7));
-    assert_eq!(detail.surface, EntrySurface::Detail);
+    let mut main = EntryRenderCache::default();
+    let mut detail = EntryRenderCache::default();
+    main.ensure(&vm, &grid, main_ctx.clone(), 7, transition);
+    detail.ensure(&vm, &grid, detail_ctx.clone(), 7, transition);
+    assert_eq!(main.lines().len(), detail.lines().len());
+    for row in 0..main.lines().len() {
+        assert_eq!(main.line(row), detail.line(row));
+    }
     assert_eq!(
-        detail.transition, transition,
-        "转场/缩进与主时间线同源（C2）"
+        main.build_wrap_map(grid.line_width()),
+        detail.build_wrap_map(grid.line_width())
     );
-    assert_eq!(detail.frame, None, "面板无 working 扫光相位");
-    assert_eq!(detail.mermaid, MermaidMode::Schedule);
-    assert_eq!(detail.image, ImageMode::TextOnly);
-    assert!(!detail.md_copy);
+    assert!(main.copy_button().is_some());
+    assert_eq!(main.copy_button(), detail.copy_button());
+    assert_eq!(main.genui_buttons().len(), 1);
+    assert_eq!(main.genui_buttons(), detail.genui_buttons());
+    assert_eq!(main.image_anchors().len(), 1);
+    assert_eq!(main.image_anchors(), detail.image_anchors());
+    let [main_fence] = main.mermaid_fences() else {
+        panic!("expected a Mermaid fence on the main timeline");
+    };
+    let [detail_fence] = detail.mermaid_fences() else {
+        panic!("expected a Mermaid fence on the child timeline");
+    };
+    assert_ne!(
+        main_fence.key.message.session_id,
+        detail_fence.key.message.session_id
+    );
+    assert_eq!(main_fence.fence.raw, detail_fence.fence.raw);
+    assert_eq!(main_fence.logical, detail_fence.logical);
+    assert_eq!(main_fence.prefix, detail_fence.prefix);
+    assert_eq!(main_fence.width, detail_fence.width);
 
-    let nested = EntryRenderOptions::nested(true);
-    assert_eq!(nested.surface, EntrySurface::Message);
-    assert_eq!(nested.transition, ZoneTransition::None);
-    assert_eq!(nested.frame, None);
-    assert_eq!(nested.mermaid, MermaidMode::Schedule);
-    assert_eq!(nested.image, ImageMode::Inline);
-    assert!(nested.md_copy);
+    let working = collapsed_group(true);
+    for (cache, ctx) in [(&mut main, main_ctx), (&mut detail, detail_ctx)] {
+        cache.ensure(&working, &grid, ctx.clone(), 7, transition);
+        assert_eq!(
+            cache.ensure(&working, &grid, ctx, 8, transition),
+            EntryInvalidation::Animation
+        );
+    }
+    assert_eq!(main.lines(), detail.lines());
+}
+
+#[test]
+#[serial_test::serial]
+fn captured_environment_controls_markdown_and_action_geometry_in_both_timelines() {
+    use ratatui_kit::ratatui::style::Color;
+
+    let body = format!(
+        "# Captured heading\n\n{}\n\n```text\ncode sample\n```",
+        "long paragraph ".repeat(38)
+    );
+    let vm = bubble(&body);
+    let grid = GridSpec::grid_for(80);
+    let mut custom = peri_theme::builtin::dark_theme();
+    custom.semantic.text.primary = Color::Rgb(1, 67, 229);
+    custom.semantic.surface.sunken = Color::Rgb(23, 38, 69);
+    let theme = Arc::new(custom);
+    for surface in [EntrySurface::Message, EntrySurface::Detail] {
+        let mut context = EntryRenderContext::capture(Arc::clone(&theme), 0, surface, 1, 40);
+        let mut cache = EntryRenderCache::default();
+        let render = |cache: &mut EntryRenderCache, context: &EntryRenderContext, frame| {
+            cache.ensure(&vm, &grid, context.clone(), frame, ZoneTransition::None)
+        };
+        assert_eq!(render(&mut cache, &context, 0), EntryInvalidation::Content);
+        let spans = (0..cache.lines().len())
+            .flat_map(|i| cache.line(i).into_iter().flat_map(|line| &line.spans))
+            .collect::<Vec<_>>();
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.content.contains("Captured heading")
+                    && span.style.fg == Some(theme.semantic.text.primary))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.style.bg == Some(theme.semantic.surface.sunken))
+        );
+        assert!(cache.copy_button().is_some());
+        assert_eq!(render(&mut cache, &context, 10), EntryInvalidation::None);
+        context.env.caps.italic = !context.env.caps.italic;
+        assert_eq!(render(&mut cache, &context, 10), EntryInvalidation::Layout);
+        context.env.reduced_motion = !context.env.reduced_motion;
+        assert_eq!(render(&mut cache, &context, 10), EntryInvalidation::Layout);
+        let scoped = context.env.clone().for_detail("side-agent");
+        assert_ne!(scoped.mermaid_session(), context.env.mermaid_session());
+        context.env = scoped;
+        assert_eq!(render(&mut cache, &context, 10), EntryInvalidation::Layout);
+    }
 }

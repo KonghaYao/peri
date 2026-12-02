@@ -1,9 +1,9 @@
 use crate::i18n;
+use crate::kit::entry_render_cache::RenderEnv;
 use crate::kit::message_area::grid::GridSpec;
 use crate::kit::tui_render_unit::{FoldState, UserAttachment};
 
 use fluent_bundle::FluentValue;
-use peri_theme::atoms::THEME_ATOM;
 use ratatui_kit::ratatui::style::{Modifier, Style};
 use ratatui_kit::ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -19,10 +19,11 @@ const USER_BODY_MAX_LINES: usize = 6;
 /// 后接折叠标记与标题，续行与首行标签同列（§3/§4/§5）；折行预算取
 /// `process_content_width()`（§8 右缘不动）。
 pub(super) fn render_system_reminder_lines(
+    env: &RenderEnv,
     data: &crate::kit::tui_render_unit::TuiSystemReminder,
     grid: &GridSpec,
 ) -> Vec<Line<'static>> {
-    let sem = THEME_ATOM.state().read().semantic;
+    let sem = env.theme.semantic;
     let marker = if data.legacy {
         i18n::tr("reminder-legacy-marker")
     } else if data.required {
@@ -48,12 +49,12 @@ pub(super) fn render_system_reminder_lines(
         )
     };
     let symbol = if data.fold == FoldState::Expanded {
-        super::helpers::sym().expanded
+        super::helpers::sym(env).expanded
     } else {
-        super::helpers::sym().collapsed
+        super::helpers::sym(env).collapsed
     };
     let mut spans =
-        super::helpers::process_first_prefix(grid, symbol, Style::default().fg(sem.text.dim));
+        super::helpers::process_first_prefix(env, grid, symbol, Style::default().fg(sem.text.dim));
     spans.push(Span::styled(
         crate::truncate::truncate_to_width(&heading, grid.process_content_width()),
         Style::default().fg(sem.text.dim),
@@ -99,6 +100,7 @@ pub(super) fn render_system_reminder_lines(
 ///   `[图片] 图片 {序号} · {大小}`——附件不落盘、无 `@image` 文本，这是发送后
 ///   唯一可见的「这条消息带了图片」记录（不提供预览/命中映射）。
 pub(super) fn render_user_bubble_lines(
+    env: &RenderEnv,
     data: &crate::kit::tui_render_unit::TuiUserBubble,
     grid: &GridSpec,
     inline_pixels: bool,
@@ -108,7 +110,7 @@ pub(super) fn render_user_bubble_lines(
     Vec<ImageLineInfo>,
     Vec<super::ImageAnchor>,
 ) {
-    let sem = THEME_ATOM.state().read().semantic;
+    let sem = env.theme.semantic;
     // 空文本 user（rewind/重放路径的 thinking 回传消息建模为 user role，
     // 提取文本为空）→ 渲染 0 行——不产生 turn 节拍空行，避免 thinking
     // 底下出现悬空空行（§3.2 节拍只属于真实 user prompt）。带附件的空文本
@@ -142,20 +144,31 @@ pub(super) fn render_user_bubble_lines(
         let iteration_items = data.attachments.iter().enumerate();
         for (index, attachment) in iteration_items {
             let anchor_start = lines.len();
-            let image_lines_before = image_lines.len();
             let ordinal = image_ordinal;
             image_ordinal += 1;
-            if inline_pixels {
-                image_rows_left = push_uploaded_image(
+            let rows = if inline_pixels
+                && let Some(placement) = push_uploaded_image(
+                    env,
                     &mut lines,
-                    &mut image_lines,
                     grid,
                     attachment,
                     image_budget,
                     image_rows_left,
-                    ordinal,
-                );
-            }
+                ) {
+                let rows = placement.rows;
+                image_lines.push(ImageLineInfo {
+                    logical_idx: anchor_start,
+                    image_ordinal: ordinal,
+                    path: String::new(),
+                    managed: false,
+                    size_text: String::new(),
+                    inline: Some(placement),
+                });
+                image_rows_left -= rows;
+                rows
+            } else {
+                0
+            };
             // 记录行（名称 · 大小）始终渲染；行数不参与图片范围。
             let _ = push_meta_body_lines(
                 &mut lines,
@@ -170,13 +183,9 @@ pub(super) fn render_user_bubble_lines(
                 // 图片占位（若有）在 meta 行之前；未就绪时**没有**图片占位——meta
                 // 行不是图片范围。锚点记 0 行，图片完成后仍指向这条 meta 行
                 // （Inside/After 语义见 viewport_anchor）。
-                let rows = image_lines
-                    .get(image_lines_before)
-                    .and_then(|info| info.inline.as_ref())
-                    .map_or(0, |placement| usize::from(placement.rows));
                 image_anchors.push(super::ImageAnchor {
                     logical_idx: anchor_start,
-                    logical_rows: rows,
+                    logical_rows: usize::from(rows),
                 });
             }
         }
@@ -213,8 +222,7 @@ pub(super) fn render_user_bubble_lines(
         // 整行仅 `![alt](path)`：协议可用且缓存命中 → 预留真实编码尺寸的像素区；
         // 有源但多图行预算放不下 → 1 行可点击标签（与上传附件、工具图一致）；
         // 未就绪（编码中/失败）或预算已用尽保留原文（行内混排不解析）。
-        // Detail 等没有 draw hook 的 surface（inline_pixels = false）保持文本，
-        // 否则会留下无法填充的空白占位。
+        // 没有像素绘制钩子的嵌套组成员保留原文。
         let image_url = crate::kit::inline_image::standalone_image_url(raw);
         let anchor_start = lines.len();
         if inline_pixels && let Some(url) = &image_url {
@@ -373,35 +381,29 @@ fn push_meta_body_lines(
 
 /// 上传附件 → 图片占位行（命中上传仓库且行预算够时）。
 ///
-/// 返回剩余图片行预算：未命中/编码中/失败时保持原值（只留 meta 行，不产生空白）；
-/// 有源但行预算不足时输出一行可点击状态标签（仍可打开查看器），并占用 1 行预算；
-/// 后续图片继续尝试更小的图。行预算用尽（0 行）时不再挤入标签——多图总行数是
-/// 硬上限，标签数量让位于上限。
+/// 返回实际放置的像素区或状态标签。未命中、编码中、失败或组预算已用尽时
+/// 保留后续附件记录行。单图过高时用一行可点击标签，后续图片继续尝试较小的图。
 fn push_uploaded_image(
+    env: &RenderEnv,
     lines: &mut Vec<Line<'static>>,
-    image_lines: &mut Vec<ImageLineInfo>,
     grid: &GridSpec,
     attachment: &UserAttachment,
     budget: crate::kit::image_view::Budget,
     rows_left: u16,
-    image_ordinal: usize,
-) -> u16 {
+) -> Option<super::InlineImagePlacement> {
     let prefix = u16::try_from(grid.cont_prefix_width()).unwrap_or(u16::MAX);
-    let Some(placement) = crate::kit::image_view::lookup(
+    let placement = crate::kit::image_view::lookup(
         &crate::kit::image_view::ImageSource::Uploaded(attachment.upload_id()),
         budget,
-    ) else {
-        return rows_left;
-    };
+    )?;
     let source = crate::kit::image_viewer::ViewerSourceId::Uploaded(attachment.upload_id());
+    let sem = env.theme.semantic;
     if placement.rows == 0 || placement.rows > rows_left {
         // 行预算已用尽：硬上限优先，交给附件记录行（不可点），不再挤入标签。
         if rows_left == 0 {
-            return rows_left;
+            return None;
         }
         // 有源但超出多图行预算：像素不画，保留可读标签与打开动作。
-        let sem = THEME_ATOM.state().read().semantic;
-        let logical_idx = lines.len();
         let text = i18n::tr("image-inline-over-budget");
         lines.push(super::helpers::prefixed_cont_line(
             grid,
@@ -411,23 +413,13 @@ fn push_uploaded_image(
                 Style::default().fg(sem.text.secondary),
             )),
         ));
-        image_lines.push(ImageLineInfo {
-            logical_idx,
-            image_ordinal,
-            path: String::new(),
-            managed: false,
-            size_text: String::new(),
-            inline: Some(super::InlineImagePlacement::status_label(
-                u16::try_from(grid.content_width()).unwrap_or(u16::MAX),
-                prefix,
-                text,
-                source,
-            )),
-        });
-        return rows_left.saturating_sub(1);
+        return Some(super::InlineImagePlacement::status_label(
+            u16::try_from(grid.content_width()).unwrap_or(u16::MAX),
+            prefix,
+            text,
+            source,
+        ));
     }
-    let sem = THEME_ATOM.state().read().semantic;
-    let logical_idx = lines.len();
     for _ in 0..placement.rows {
         lines.push(super::helpers::prefixed_cont_line(
             grid,
@@ -435,24 +427,15 @@ fn push_uploaded_image(
             Line::default(),
         ));
     }
-    image_lines.push(ImageLineInfo {
-        logical_idx,
-        image_ordinal,
-        // 内联像素图没有 meta 语义：路径/大小留空，点击命中仍按路径空串跳过。
-        path: String::new(),
-        managed: false,
-        size_text: String::new(),
-        inline: Some(super::InlineImagePlacement {
-            pixels: placement.pixels,
-            cols: placement.cols,
-            rows: placement.rows,
-            x_offset: prefix.saturating_add(placement.x_offset),
-            image: Some(placement.image),
-            label: None,
-            source,
-        }),
-    });
-    rows_left.saturating_sub(placement.rows)
+    Some(super::InlineImagePlacement {
+        pixels: placement.pixels,
+        cols: placement.cols,
+        rows: placement.rows,
+        x_offset: prefix.saturating_add(placement.x_offset),
+        image: Some(placement.image),
+        label: None,
+        source,
+    })
 }
 
 /// 附件记录行文本：`[图片] 图片 {序号} · {大小}`。
@@ -628,14 +611,16 @@ fn emphasize_user_line(
 /// `content_width()`，不参与过程区缩进/分叉——独立成 entry 的提醒才走过程区
 /// （[`render_system_reminder_lines`]）。
 pub(super) fn render_reminder_condensed(
+    env: &RenderEnv,
     info: &crate::kit::tui_render_unit::ReminderInfo,
     grid: &GridSpec,
 ) -> Vec<Line<'static>> {
-    let sem = THEME_ATOM.state().read().semantic;
+    let sem = env.theme.semantic;
     let mut lines = vec![Line::from({
         let mut spans = super::helpers::first_prefix(
+            env,
             grid,
-            super::helpers::sym().warning,
+            super::helpers::sym(env).warning,
             Style::default().fg(sem.status.warning),
         );
         spans.push(Span::styled(

@@ -25,7 +25,13 @@ use crate::kit::message_area::grid::TextLineSource;
 pub(super) fn sem_at(vm: &TuiRenderUnit, local_idx: usize, grid: &GridSpec) -> Option<String> {
     let lines = render::vm_to_lines(vm, grid);
     let line = lines.get(local_idx)?;
-    crate::kit::message_area::render::semantic_line_text(vm, local_idx, line, grid)
+    crate::kit::message_area::render::semantic_line_text(
+        &crate::kit::entry_render_cache::RenderEnv::current(),
+        vm,
+        local_idx,
+        line,
+        grid,
+    )
 }
 
 /// 普通 assistant 正文行：剥前缀列——长回复剥文本区前缀（outer + accent + gap）、
@@ -530,6 +536,7 @@ fn sem_at_lines(
     let line = lines.get(local_idx)?;
     let step_offset = usize::from(lines.first().is_some_and(render::is_step_row));
     crate::kit::message_area::render::semantic_line_text(
+        &crate::kit::entry_render_cache::RenderEnv::current(),
         vm,
         local_idx.saturating_sub(step_offset),
         line,

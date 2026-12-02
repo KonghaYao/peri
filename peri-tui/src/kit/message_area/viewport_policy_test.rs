@@ -1,4 +1,6 @@
-use super::viewport_policy::{clamp_top, follow_top, initial_top, max_scroll};
+use super::viewport_policy::{
+    clamp_top, follow_top, initial_top, max_scroll, new_output_indicator_active,
+};
 
 #[test]
 fn max_scroll_never_goes_negative() {
@@ -69,4 +71,11 @@ fn follow_top_without_baseline_does_not_stick() {
 fn follow_top_treats_viewport_growth_as_at_bottom() {
     // 视口变高使内容恰好不足一屏：旧上缘在尾部 → 新上缘 0。
     assert_eq!(follow_top(10, 20, 10, 20, 30, false), 0);
+}
+
+#[test]
+fn resize_keeps_readers_at_the_tail_or_on_their_current_row() {
+    assert_eq!(follow_top(70, 100, 30, 100, 10, false), 90);
+    assert_eq!(follow_top(12, 100, 30, 100, 10, false), 12);
+    assert!(!new_output_indicator_active(false, usize::MAX, 30, 100));
 }

@@ -71,11 +71,16 @@ fn duplicate_end_and_late_start_preserve_terminal_background_task() {
         origin_readable: None,
     };
     super::handle_bg_tool_started("stream-agent", &started, None, false);
+    let payload = "AQID";
+    let id = crate::kit::image_view::UploadId::from_payload(payload, "image/png");
     super::handle_bg_tool_ended(
         "stream-agent",
         &TuiToolEnded {
-            images: Vec::new(),
-            images_omitted: 0,
+            images: vec![crate::kit::stream_data::TuiToolImage {
+                mime_type: "image/png".into(),
+                base64: payload.into(),
+            }],
+            images_omitted: 2,
             tool_id: "tool".into(),
             output_summary: "original".into(),
             is_error: false,
@@ -125,6 +130,10 @@ fn duplicate_end_and_late_start_preserve_terminal_background_task() {
     let TuiRenderUnit::TuiToolCard(card) = &detail.nested_units[0] else {
         panic!("expected terminal tool card");
     };
+    assert_eq!(card.images, vec![id]);
+    assert_eq!(card.images_omitted, 2);
+    assert!(crate::kit::image_view::upload_available(id));
+    crate::kit::image_view::release_all_uploads();
     assert_eq!(card.output_summary, "original");
     assert_eq!(card.completed_duration_ms, duration);
     assert_eq!(
@@ -427,13 +436,13 @@ fn repeated_terminal_tasks_and_late_snapshots_remain_bounded() {
     {
         let live = BG_LIVE_DETAIL.state();
         let map = live.read();
-        assert!(map.len() <= preview::TERMINAL_ENTRIES);
+        assert!(map.len() <= crate::kit::subagent_preview::BACKGROUND.terminal_entries);
         assert!(!map.contains_key("terminal-0"));
         assert!(
             map.iter()
                 .map(|(id, detail)| id.capacity() + detail.memory_bytes().reserved)
                 .sum::<usize>()
-                <= preview::TERMINAL_BYTES
+                <= crate::kit::subagent_preview::BACKGROUND.terminal_bytes
         );
         assert!(map.capacity() <= map.len() * 2 + 64);
     }
@@ -454,7 +463,7 @@ fn repeated_terminal_tasks_and_late_snapshots_remain_bounded() {
         assert!(detail.nested_units.is_empty());
         assert!(detail.tool_cards.is_empty());
         assert!(detail.summary.capacity() <= preview::FIELD_BYTES);
-        assert!(map.len() <= preview::TERMINAL_ENTRIES);
+        assert!(map.len() <= crate::kit::subagent_preview::BACKGROUND.terminal_entries);
     }
 }
 

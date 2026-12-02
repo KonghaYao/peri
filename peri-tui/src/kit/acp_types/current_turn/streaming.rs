@@ -215,10 +215,21 @@ impl CurrentTurn {
         images: Vec<crate::kit::image_view::UploadId>,
         images_omitted: u32,
     ) -> bool {
+        self.end_tool_with_images(tool_id, output, is_error, || (images, images_omitted))
+    }
+
+    /// Acquire payloads only after both the tool and its running occurrence are verified.
+    pub(crate) fn end_tool_with_images(
+        &mut self,
+        tool_id: &str,
+        output: String,
+        is_error: bool,
+        retain_images: impl FnOnce() -> (Vec<crate::kit::image_view::UploadId>, u32),
+    ) -> bool {
         let Some(t) = self.tool_cards.iter_mut().find(|t| t.tool_id == tool_id) else {
             return false;
         };
-        if !t.finish(output, is_error, images, images_omitted) {
+        if !t.finish(output, is_error, retain_images) {
             return false;
         }
         self.invalidate_cache();

@@ -24,13 +24,13 @@ fn genui_semantic_copy_skips_chrome_in_resident_and_cold_history() {
         items: vec![vm].into_iter().collect(),
     };
     let theme_state = peri_theme::atoms::THEME_ATOM.state();
-    let context = EntryRenderContext {
-        theme: Arc::clone(&theme_state.read()),
-        language: 0,
-        surface: EntrySurface::Message,
-        occurrence: 0,
-        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
-    };
+    let context = EntryRenderContext::capture(
+        Arc::clone(&theme_state.read()),
+        0,
+        EntrySurface::Message,
+        0,
+        crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
+    );
     let grid = GridSpec::grid_for(80);
     let mut transcript = Transcript::default();
     let mut caches = Vec::new();
@@ -52,7 +52,7 @@ fn genui_semantic_copy_skips_chrome_in_resident_and_cold_history() {
         .collect();
     assert!(all_text.contains('┌'));
     assert!(all_text.contains("只渲染不复制"));
-    assert_eq!(caches[0].genui_buttons.len(), 1);
+    assert_eq!(caches[0].entry.artifacts.genui_buttons.len(), 1);
     let copy = |index: &SlotIndex| {
         super::super::selection::extract_visual_range_index(
             index,
@@ -69,7 +69,7 @@ fn genui_semantic_copy_skips_chrome_in_resident_and_cold_history() {
     drop(index);
     transcript.evict_to_budget(&mut caches, &(0..0), 0);
     assert!(caches[0].lines.is_none());
-    assert!(caches[0].genui_buttons.is_empty());
+    assert!(caches[0].entry.artifacts.genui_buttons.is_empty());
     let cold = copy(&transcript.index);
     assert_eq!(resident, cold);
     assert!(cold.contains("before"));

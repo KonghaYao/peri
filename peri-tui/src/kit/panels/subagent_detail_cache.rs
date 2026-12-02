@@ -3,6 +3,10 @@ mod text_layout;
 use self::text_layout as plain;
 
 #[cfg(test)]
+#[path = "subagent_detail_artifact_test.rs"]
+mod artifact_tests;
+
+#[cfg(test)]
 #[path = "subagent_detail_cache_test.rs"]
 mod tests;
 
@@ -30,9 +34,5 @@ pub(super) use detail_cache::DetailRenderCache;
 
 #[path = "subagent_detail_cache/detail_artifacts.rs"]
 mod detail_artifacts;
-pub(super) use detail_artifacts::{
-    DetailArtifacts, apply_click as apply_artifact_click, collect as collect_artifacts,
-    resolve_click as resolve_artifact_click,
-};
-#[cfg(test)]
-use detail_cache::projected;
+pub(super) use crate::kit::message_area::surface_interaction::{DetailEvent, DetailInteractions};
+pub(super) use detail_artifacts::handle_rich_event;

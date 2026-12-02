@@ -112,7 +112,7 @@ fn project_session_boundary_inner(target_session_id: Option<&str>, retire_histor
         atoms::BG_TASK_IDENTITY.state().write().clear();
         atoms::BG_LIVE_DETAIL.state().write().clear();
         *atoms::SELECTED_BG_TASK_ID.state().write() = None;
-        *atoms::SELECTED_SUBAGENT_ID.state().write() = None;
+        crate::kit::panels::subagent_detail::clear_navigation();
         *atoms::SELECTED_WORKFLOW_RUN_ID.state().write() = None;
         panel_registry::close_panel(PanelKind::ShellDetail);
         panel_registry::close_panel(PanelKind::SubAgentDetail);
@@ -121,7 +121,7 @@ fn project_session_boundary_inner(target_session_id: Option<&str>, retire_histor
         *crate::kit::mermaid::MERMAID_DETAIL.state().write() = None;
         // 详情身份清空后全图任务必须同步失效：在跑的旧结果不能跨会话发布。
         crate::kit::mermaid::invalidate_full();
-        crate::kit::mermaid::select_action(None);
+        crate::kit::mermaid::clear_actions();
         crate::kit::message_area::clear_inline_image_action();
     }
     input_history::reset_history_cursor();

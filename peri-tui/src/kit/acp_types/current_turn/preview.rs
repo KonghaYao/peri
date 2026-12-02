@@ -1,7 +1,7 @@
 //! Child preview retention is independent of parent TurnDone and viewport pins.
 
 use super::{CurrentTurn, PendingSubagentGroup, TurnSegment};
-use crate::kit::acp_types::subagent_preview::{STORE_BYTES, TERMINAL_BYTES, TERMINAL_ENTRIES};
+use crate::kit::subagent_preview::TURN;
 use peri_acp_types::session::ExecutionBinding;
 
 impl CurrentTurn {
@@ -99,7 +99,7 @@ impl CurrentTurn {
                     .iter_mut()
                     .filter(|s| s.is_running == running);
                 for child in iteration_items {
-                    if bytes <= STORE_BYTES {
+                    if bytes <= TURN.pool_bytes {
                         break;
                     }
                     let before = child.preview_reserved();
@@ -129,7 +129,8 @@ impl CurrentTurn {
                         .map_or(0, |execution| execution.attempt_id.as_str().len())
                     + child.error_reason.as_ref().map_or(0, String::capacity)
                     + child.preview_reserved();
-                if count >= TERMINAL_ENTRIES || terminal_bytes.saturating_add(size) > TERMINAL_BYTES
+                if count >= TURN.terminal_entries
+                    || terminal_bytes.saturating_add(size) > TURN.terminal_bytes
                 {
                     keep[index] = false;
                     changed = true;

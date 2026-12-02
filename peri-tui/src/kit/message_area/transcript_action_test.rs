@@ -34,7 +34,7 @@ fn cache() -> VmCacheSlot {
         ..VmCacheSlot::default()
     };
     // 第一张图 line 0，第二张 line 6；@image meta 行（inline=None）不参与。
-    cache.image_lines = vec![
+    cache.entry.artifacts.image_lines = vec![
         label(0, 0, "/tmp/a.png"),
         ImageLineInfo {
             logical_idx: 3,

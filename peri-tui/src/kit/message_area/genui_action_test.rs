@@ -107,13 +107,13 @@ impl Fixture {
             },
             transcript: Transcript::default(),
             caches: Vec::new(),
-            context: EntryRenderContext {
-                theme: Arc::clone(&peri_theme::atoms::THEME_ATOM.state().read()),
-                language: 0,
-                surface: EntrySurface::Message,
-                occurrence: BRIDGE_RESET_COUNTER.get(),
-                image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
-            },
+            context: EntryRenderContext::capture(
+                Arc::clone(&peri_theme::atoms::THEME_ATOM.state().read()),
+                0,
+                EntrySurface::Message,
+                BRIDGE_RESET_COUNTER.get(),
+                crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
+            ),
             grid: GridSpec::grid_for(width),
         }
     }
@@ -142,6 +142,36 @@ impl Fixture {
     }
 }
 
+fn dispatch_click(
+    event: &Event,
+    hits: &[GenUiButtonHit],
+    snapshot: &ViewModelsSnapshot,
+    slots: &[VmCacheSlot],
+    occluded: bool,
+    set_pressed: impl FnOnce(Option<&PressedGenuiKey>),
+) -> EventResult {
+    let mut frame = super::super::surface_interaction::RichHits::default();
+    frame.genui = hits.to_vec();
+    use super::super::surface_interaction::{ButtonInput, button_input};
+    match button_input(event, occluded) {
+        ButtonInput::Cancel => {
+            set_pressed(None);
+            EventResult::Ignored
+        }
+        ButtonInput::Ignore => EventResult::Ignored,
+        ButtonInput::Press(x, y) => {
+            if let Some(action) =
+                frame.press(x, y, snapshot, slots, |key| set_pressed(key.as_ref()))
+            {
+                action.dispatch();
+                EventResult::Consumed
+            } else {
+                EventResult::Ignored
+            }
+        }
+    }
+}
+
 #[test]
 #[serial_test::serial]
 fn click_dispatch_accounts_for_entry_prefix_card_and_scrolled_viewport() {
@@ -150,7 +180,7 @@ fn click_dispatch_accounts_for_entry_prefix_card_and_scrolled_viewport() {
     for width in [40, 80, 120] {
         let mut fixture = Fixture::new(source, width);
         let index = fixture.prepare();
-        let info = &fixture.caches[1].genui_buttons[0];
+        let info = &fixture.caches[1].entry.artifacts.genui_buttons[0];
         let logical = info.line_start;
         let line = fixture.caches[1]
             .lines
@@ -184,6 +214,7 @@ fn click_dispatch_accounts_for_entry_prefix_card_and_scrolled_viewport() {
                 &click(hit.row, hit.x_start - 1),
                 &hits,
                 &fixture.snapshot,
+                &fixture.caches,
                 false,
                 |key| assert!(key.is_none()),
             ),
@@ -194,6 +225,7 @@ fn click_dispatch_accounts_for_entry_prefix_card_and_scrolled_viewport() {
                 &click(hit.row, hit.x_end),
                 &hits,
                 &fixture.snapshot,
+                &fixture.caches,
                 false,
                 |_| {}
             ),
@@ -204,6 +236,7 @@ fn click_dispatch_accounts_for_entry_prefix_card_and_scrolled_viewport() {
                 &click(hit.row, hit.x_start),
                 &hits,
                 &fixture.snapshot,
+                &fixture.caches,
                 true,
                 |_| {}
             ),
@@ -214,6 +247,7 @@ fn click_dispatch_accounts_for_entry_prefix_card_and_scrolled_viewport() {
                 &click(hit.row, hit.x_start),
                 &hits,
                 &fixture.snapshot,
+                &fixture.caches,
                 false,
                 |key| assert!(key.is_some_and(|key| key.matches(&hit.key))),
             ),
@@ -251,6 +285,7 @@ fn click_dispatch_accounts_for_entry_prefix_card_and_scrolled_viewport() {
                 &click(hit.row, hit.x_start),
                 &hits,
                 &empty,
+                &fixture.caches,
                 false,
                 |key| assert!(key.is_none())
             ),
@@ -266,6 +301,7 @@ fn click_dispatch_accounts_for_entry_prefix_card_and_scrolled_viewport() {
                 &click(hit.row, hit.x_start),
                 &hits,
                 &replacement,
+                &fixture.caches,
                 false,
                 |key| assert!(key.is_none())
             ),
@@ -278,6 +314,7 @@ fn click_dispatch_accounts_for_entry_prefix_card_and_scrolled_viewport() {
                 &click(hit.row, hit.x_start),
                 &hits,
                 &fixture.snapshot,
+                &fixture.caches,
                 false,
                 |key| assert!(key.is_none()),
             ),
@@ -301,7 +338,7 @@ fn wrapped_button_hit_rows_match_paragraph_after_viewport_width_correction() {
     );
     fixture.prepare();
     let slot = &fixture.caches[1];
-    let button = &slot.genui_buttons[0];
+    let button = &slot.entry.artifacts.genui_buttons[0];
     let line = slot
         .lines
         .as_ref()
@@ -342,7 +379,7 @@ fn pressed_overlay_covers_wrapped_hit_rows_without_changing_text() {
     let mut fixture = Fixture::new(source, 80);
     let index = fixture.prepare();
     let slot = &fixture.caches[1];
-    let logical = slot.genui_buttons[0].line_start;
+    let logical = slot.entry.artifacts.genui_buttons[0].line_start;
     let scroll_y = index.slot_visual_start(1).unwrap() + slot.wrap_map[logical].visual_start;
     let area = Rect::new(3, 2, 17, 6);
     let hits = button_hits(
@@ -367,7 +404,7 @@ fn pressed_overlay_covers_wrapped_hit_rows_without_changing_text() {
             &mut normal,
         );
     let mut pressed = normal.clone();
-    draw_pressed(&mut pressed, &hits, &key, &fixture.context.theme);
+    draw_pressed(&mut pressed, &hits, &key, &fixture.context.env.theme);
     for hit in &hits {
         for col in hit.x_start..hit.x_end {
             let cell = &pressed[(col, hit.row)];
@@ -398,7 +435,7 @@ fn pressed_overlay_covers_wrapped_hit_rows_without_changing_text() {
     assert_eq!(hits.last().unwrap().key.vm_hash, key.vm_hash);
     assert!(!hits.last().unwrap().key.matches(&key));
     let mut after_rebuild = normal.clone();
-    draw_pressed(&mut after_rebuild, &hits, &key, &fixture.context.theme);
+    draw_pressed(&mut after_rebuild, &hits, &key, &fixture.context.env.theme);
     assert_eq!(after_rebuild, normal);
 }
 
@@ -421,7 +458,7 @@ fn press_cancels_on_up_wheel_leave_or_focus_loss_but_not_drag() {
         (Event::FocusLost, true),
     ] {
         let mut cleared = false;
-        let result = dispatch_click(&event, &[], &snapshot, false, |key| {
+        let result = dispatch_click(&event, &[], &snapshot, &[], false, |key| {
             assert!(key.is_none());
             cleared = true;
         });
@@ -481,17 +518,17 @@ root = Stack([Text("count=" + $count), Button("add", @Set($count, $count + 1))])
         },
         transcript: Transcript::default(),
         caches: Vec::new(),
-        context: EntryRenderContext {
-            theme: Arc::clone(&peri_theme::atoms::THEME_ATOM.state().read()),
-            language: 0,
-            surface: EntrySurface::Message,
-            occurrence: BRIDGE_RESET_COUNTER.get(),
-            image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
-        },
+        context: EntryRenderContext::capture(
+            Arc::clone(&peri_theme::atoms::THEME_ATOM.state().read()),
+            0,
+            EntrySurface::Message,
+            BRIDGE_RESET_COUNTER.get(),
+            crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
+        ),
         grid: GridSpec::grid_for(80),
     };
     fixture.prepare();
-    let button = fixture.caches[0].genui_buttons[0].clone();
+    let button = fixture.caches[0].entry.artifacts.genui_buttons[0].clone();
     dispatch_action(&button);
     fixture.prepare();
     assert_eq!(fixture.transcript.genui_budget_checks, 4);
@@ -511,7 +548,7 @@ root = Stack([Text("count=" + $count), Button("add", @Set($count, $count + 1)), 
     let original = fixture.snapshot.items.clone();
     let generation = fixture.snapshot.generation;
     let unchanged = Arc::clone(fixture.caches[0].lines.as_ref().unwrap());
-    let first = fixture.caches[1].genui_buttons[0].clone();
+    let first = fixture.caches[1].entry.artifacts.genui_buttons[0].clone();
     assert!(fixture.text().contains("count=1"));
     dispatch_action(&first);
     fixture.prepare();
@@ -537,7 +574,7 @@ root = Stack([Text("count=" + $count), Button("add", @Set($count, $count + 1)), 
             .iter()
             .any(|line| line.to_string().contains("different=1"))
     );
-    let reset = fixture.caches[1].genui_buttons[1].clone();
+    let reset = fixture.caches[1].entry.artifacts.genui_buttons[1].clone();
     dispatch_action(&reset);
     fixture.prepare();
     assert!(fixture.text().contains("count=1"));
@@ -553,7 +590,7 @@ root = Stack([Button("toggle", @Set($expanded, !$expanded)), $expanded ? Text("e
     let mut fixture = Fixture::new(source, 80);
     let before = fixture.prepare();
     let height = before.total_visual();
-    let button = fixture.caches[1].genui_buttons[0].clone();
+    let button = fixture.caches[1].entry.artifacts.genui_buttons[0].clone();
     fixture.caches[1].evict();
     dispatch_action(&button);
     let after = fixture.prepare();

@@ -8,14 +8,12 @@ use super::Rect;
 use super::ThemeDefinition;
 use super::TuiSubAgentGroup;
 
-use crate::kit::atoms::{ACTIVE_PANEL, BRIDGE_RESET_COUNTER, INPUT_RESTORE_TEXT};
-use crate::kit::mermaid::MERMAID_DETAIL;
 use crate::kit::tui_render_unit::{
     EntryStatus, FoldState, TuiAssistantBubble, TuiReasoningBlock, TuiRenderUnit, TuiToolCard,
     TuiToolPresentation,
 };
 
-fn group(instance_id: &str, text: &str) -> TuiSubAgentGroup {
+pub(super) fn group(instance_id: &str, text: &str) -> TuiSubAgentGroup {
     let mut bubble = TuiAssistantBubble {
         text: text.into(),
         reasoning: None,
@@ -91,8 +89,135 @@ fn replacing_evicted_preview_releases_body_and_obsolete_fold_state() {
         "detail cache kept an evicted preview alive"
     );
     assert!(cache.folds.is_empty());
-    assert_eq!(cache.slots.capacity(), 0);
+    assert_eq!(cache.timeline.len(), 0);
     assert_eq!(cache.source.len(), 0);
+}
+
+#[test]
+#[serial_test::serial]
+fn child_viewport_does_not_publish_main_window_measurements() {
+    use crate::kit::atoms::{RENDER_ACHIEVED_EPOCH, TUI_RENDER_CACHE_BYTES, WINDOW_VIEWPORT};
+    crate::kit::atoms::init_atoms();
+    let before = (
+        RENDER_ACHIEVED_EPOCH.get(),
+        TUI_RENDER_CACHE_BYTES.get(),
+        WINDOW_VIEWPORT.state().read().clone(),
+    );
+    let mut cache = DetailRenderCache::default();
+    cache.set_viewport(0, 6);
+    let theme = Arc::new(peri_theme::builtin::dark_theme());
+    cache.prepare(
+        &group("separate", "separate body"),
+        &GridSpec::grid_for(80),
+        theme,
+        0,
+        Vec::new(),
+    );
+    cache.visible_lines(0..6);
+    assert_eq!(RENDER_ACHIEVED_EPOCH.get(), before.0);
+    assert_eq!(TUI_RENDER_CACHE_BYTES.get(), before.1);
+    assert_eq!(*WINDOW_VIEWPORT.state().read(), before.2);
+}
+
+#[test]
+#[serial_test::serial]
+fn resizing_keeps_the_same_markdown_paragraph_in_the_child_body() {
+    crate::kit::atoms::init_atoms();
+    let mut cache = DetailRenderCache::default();
+    let theme = Arc::new(peri_theme::builtin::dark_theme());
+    let body = (0..48).map(|n| format!("Reading row {n:02}: 中文🙂 stable reading anchor and a sufficiently long sentence to wrap at narrow widths.")).collect::<Vec<_>>().join("\n\n");
+    let widget = r#"```gen-ui
+$expanded = false
+root = Stack([Button("change viewport fixture", @Set($expanded, true)), $expanded ? Text("A new line above the reader") : null])
+```"#;
+    let widget = group("widget", widget).view_models[0].clone();
+    let mut group = group("reflow", &body);
+    group.view_models.push_front(widget);
+    let header = vec![Line::from("child header")];
+    const HEIGHT: usize = 16;
+    cache.set_viewport(0, HEIGHT);
+    cache.prepare(
+        &group,
+        &GridSpec::grid_for(100),
+        theme.clone(),
+        0,
+        header.clone(),
+    );
+    let marker_row = |cache: &DetailRenderCache, marker: &str| {
+        let slot = &cache.timeline[1];
+        cache.slot_start(1)
+            + slot
+                .wrap_map
+                .iter()
+                .find(|row| {
+                    slot.entry
+                        .line(row.logical_idx)
+                        .is_some_and(|line| line.to_string().contains(marker))
+                })
+                .unwrap()
+                .visual_start
+    };
+    // First read the paragraph's final wrapped row, then manually scroll to its start.
+    // Repeated resizes must not walk backwards from that continuation to the paragraph start.
+    for within in [1, 0] {
+        let initial_top = header.len() + marker_row(&cache, "Reading row 12") + within;
+        let mut top = initial_top;
+        for width in [59, 60, 100, 30, 100] {
+            cache.set_viewport(top, HEIGHT);
+            cache.prepare(
+                &group,
+                &GridSpec::grid_for(width),
+                theme.clone(),
+                0,
+                header.clone(),
+            );
+            top = cache.take_relocated_top().unwrap_or(top);
+            if width == 59 && within == 1 {
+                // Change the layout in a separate frame, just as a completed diagram/image
+                // above the reader can move its screen row between two width changes.
+                let old_height = cache.timeline[0].visual_rows;
+                let button = &cache.timeline[0].entry.artifacts.genui_buttons[0];
+                crate::kit::genui::view_state::apply(
+                    button.block.unwrap(),
+                    button.parsed.as_deref().unwrap(),
+                    &button.action,
+                )
+                .expect("expand earlier widget");
+                cache.set_viewport(top, HEIGHT);
+                cache.prepare(
+                    &group,
+                    &GridSpec::grid_for(width),
+                    theme.clone(),
+                    0,
+                    header.clone(),
+                );
+                let new_height = cache.timeline[0].visual_rows;
+                assert!(new_height > old_height, "the preceding widget grew");
+                let moved = cache
+                    .take_relocated_top()
+                    .expect("widget relocated the text under the reader");
+                assert_eq!(moved, top + new_height - old_height);
+                top = moved;
+            }
+            let at = top - header.len();
+            let paragraph = marker_row(&cache, "Reading row 12");
+            if within == 0 {
+                assert_eq!(at, paragraph, "lost paragraph at {width} cols");
+            } else {
+                assert!(
+                    at > paragraph && at < marker_row(&cache, "Reading row 13"),
+                    "lost continuation at {width} cols: top={at}, paragraph={paragraph}"
+                );
+            }
+            if width == 100 {
+                assert_eq!(
+                    at,
+                    paragraph + within,
+                    "round trip changed the reading position"
+                );
+            }
+        }
+    }
 }
 
 /// C2：面板与主时间线同用过程区缩进与转场台阶。80 列下面板网格 indent=2，
@@ -182,12 +307,12 @@ fn forwarded_reminder_can_expand_inside_child_detail_and_expire_its_fold() {
     cache.focus_next(false);
     assert!(cache.toggle_focused(false));
     assert_eq!(cache.folds.get(&key), Some(&FoldState::Expanded));
-    let expanded = super::projected(&transcript.view_models[0], cache.folds.get(&key).copied());
+    cache.prepare(&transcript, &grid, theme.clone(), 0, Vec::new());
+    let expanded = &cache.snapshot.items[0];
     assert!(
-        matches!(expanded.as_ref(), TuiRenderUnit::TuiSystemReminder(reminder)
+        matches!(expanded, TuiRenderUnit::TuiSystemReminder(reminder)
         if reminder.fold == FoldState::Expanded && reminder.body.contains("second line"))
     );
-    drop(expanded);
     transcript.view_models = im::Vector::new();
     cache.prepare(&transcript, &grid, theme, 0, Vec::new());
     assert!(cache.folds.is_empty());
@@ -279,7 +404,7 @@ fn detail_click_toggles_only_foldable_entry_header() {
     );
     assert!(!cache.click_fold_header(0));
     assert!(!cache.click_fold_header(1));
-    let tool_row = cache.header.len() + cache.prefix[1];
+    let tool_row = cache.header.len() + cache.header_offset(1);
     assert!(cache.click_fold_header(tool_row));
     cache.prepare(&transcript, &grid, theme, 0, vec![Line::from("header")]);
     assert_eq!(cache.focused(), Some(1));
@@ -379,7 +504,7 @@ fn visible_range_preserves_full_height_and_excludes_offscreen_history() {
         Vec::new(),
     );
     let total = cache.height();
-    let rows = cache.prefix[50]..cache.prefix[51];
+    let rows = cache.slot_start(50)..cache.slot_start(51);
     crate::kit::acp_bridge::reset_perf_counters();
     cache.prepare(
         &transcript,
@@ -407,23 +532,20 @@ fn visible_range_preserves_full_height_and_excludes_offscreen_history() {
 
 #[test]
 #[serial_test::serial]
-fn cold_slot_rehydrates_without_changing_height_or_copy_surface() {
+fn cold_slot_rehydrates_with_copy_artifact_and_stable_height() {
     let mut cache = DetailRenderCache::default();
     let transcript = group("evict", &"long markdown text ".repeat(40));
     let theme = Arc::new(peri_theme::builtin::dark_theme());
     let grid = GridSpec::with_content(60);
     let expected = render(&mut cache, &transcript, &grid, theme, 0);
     let height = cache.height();
-    let bytes = cache.slots[0].bytes();
-    cache.slots[0].evict();
-    cache.resident_slots.remove(&0);
-    cache.resident_bytes = cache.resident_bytes.saturating_sub(bytes);
-    assert!(cache.slots[0].wrap_map.is_empty());
-    assert!(cache.slots[0].entry.lines().is_empty());
+    cache.timeline.evict_for_test(0);
+    assert!(cache.timeline[0].wrap_map.is_empty());
+    assert!(cache.timeline[0].entry.lines().is_empty());
     let actual = cache.visible_lines(0..height);
     assert_eq!(actual, expected);
     assert_eq!(cache.height(), height);
-    assert!(cache.slots[0].entry.copy_button().is_none());
+    assert!(cache.timeline[0].entry.copy_button().is_some());
 }
 
 #[test]
@@ -447,7 +569,7 @@ fn same_length_replacement_and_empty_slots_update_prefix() {
         .view_models
         .push_back(group("same", "tail").view_models[0].clone());
     render(&mut cache, &empty, &grid, theme, 0);
-    assert_eq!(cache.prefix[1], 0);
+    assert_eq!(cache.slot_start(1), 0);
     assert_eq!(cache.slots_for(0..cache.height()), 1..2);
 }
 
@@ -456,7 +578,7 @@ fn same_length_replacement_and_empty_slots_update_prefix() {
 /// 展开没有可见差异，嵌套导航另案（Q12 未批准）；Interaction 仍可本地展开。
 #[test]
 #[serial_test::serial]
-fn panel_folds_interaction_but_not_compact_subagent_groups() {
+fn panel_navigates_nested_groups_and_folds_interactions_locally() {
     use crate::kit::tui_render_unit::{FoldKey, InteractionKind, TuiAskUserBlock};
 
     let mut transcript = group("panel-keys", "");
@@ -491,7 +613,7 @@ fn panel_folds_interaction_but_not_compact_subagent_groups() {
     assert_eq!(interaction_key, FoldKey::Interaction("rid-1".into()));
 
     // 紧凑组不是面板 fold 目标：点击折叠头不认领、不设焦点、不产生 fold。
-    assert!(!cache.click_fold_header(cache.header.len() + cache.prefix[0]));
+    assert!(!cache.click_fold_header(cache.header.len() + cache.header_offset(0)));
     assert!(cache.folds.is_empty(), "SubAgent 不产生无可见效果 fold");
     assert!(cache.focused.is_none(), "折叠头点击不得设焦点");
 
@@ -502,10 +624,17 @@ fn panel_folds_interaction_but_not_compact_subagent_groups() {
         .clone();
     let previous_selection = Some("outer-agent".to_owned());
     *crate::kit::atoms::SELECTED_SUBAGENT_ID.state().write() = previous_selection.clone();
+    let nested_header = cache.header.len() + cache.header_offset(0);
+    assert_eq!(cache.focus_next(false), Some(nested_header));
+    assert_eq!(cache.focused_subagent().unwrap().instance_id, "nested-1");
+    assert_eq!(
+        cache.subagent_at(nested_header).unwrap().instance_id,
+        "nested-1"
+    );
+    assert!(!cache.toggle_focused(false));
     assert_eq!(
         cache.focus_next(false),
-        Some(cache.header.len() + cache.prefix[1]),
-        "焦点跳过没有可见展开效果的 SubAgent 组"
+        Some(cache.header.len() + cache.header_offset(1))
     );
     assert!(cache.toggle_focused(false));
     assert_eq!(
@@ -579,7 +708,7 @@ fn detail_draw_shows_nested_record_in_terminal_buffer() {
     let frame = terminal
         .draw(|frame| {
             let mut drawer = ComponentDrawer::new(frame, Rect::new(0, 0, 60, 12));
-            cache.draw(&mut drawer, Rect::new(0, 1, 59, 10), 0);
+            cache.draw(&mut drawer, Rect::new(0, 1, 59, 10), 0, &Default::default());
         })
         .expect("detail draw shows nested record in terminal buffer: fixture parameters must construct a valid value");
     let rendered: String = frame
@@ -589,204 +718,6 @@ fn detail_draw_shows_nested_record_in_terminal_buffer() {
         .map(|cell| cell.symbol())
         .collect();
     assert!(rendered.contains("nested record"), "{rendered}");
-}
-
-// ── 面板副产物命中：GenUI 按钮 / Mermaid「查看图」 ────────────────────────
-
-const ARTIFACT_TEXT: &str = r#"intro
-
-```gen-ui
-$count = 1
-root = Stack([Text("count=" + $count), Button("add", @Set($count, $count + 1))])
-```
-
-```mermaid
-graph TD
-A-->B
-```"#;
-
-/// 动作测试的全局状态隔离：会话 epoch、输入恢复文本、面板栈与图详情。
-struct ArtifactGuard {
-    restore: Option<String>,
-    epoch: u64,
-    active_panel: Option<crate::app::panel_types::PanelKind>,
-    mermaid: Option<crate::kit::mermaid::MermaidDetail>,
-}
-
-impl ArtifactGuard {
-    fn new() -> Self {
-        crate::kit::atoms::init_atoms();
-        let guard = Self {
-            restore: INPUT_RESTORE_TEXT
-                .get_or_init(Default::default)
-                .lock()
-                .take(),
-            epoch: BRIDGE_RESET_COUNTER.get(),
-            active_panel: *ACTIVE_PANEL.state().read(),
-            mermaid: MERMAID_DETAIL.state().read().clone(),
-        };
-        crate::kit::panel_registry::close_panel(crate::app::panel_types::PanelKind::MermaidDiagram);
-        *MERMAID_DETAIL.state().write() = None;
-        BRIDGE_RESET_COUNTER.set(guard.epoch.wrapping_add(1));
-        guard
-    }
-}
-
-impl Drop for ArtifactGuard {
-    fn drop(&mut self) {
-        crate::kit::panel_registry::close_panel(crate::app::panel_types::PanelKind::MermaidDiagram);
-        *MERMAID_DETAIL.state().write() = self.mermaid.take();
-        ACTIVE_PANEL.set(self.active_panel);
-        *INPUT_RESTORE_TEXT.get_or_init(Default::default).lock() = self.restore.take();
-        BRIDGE_RESET_COUNTER.set(self.epoch);
-    }
-}
-
-fn artifact_cache(
-    transcript: &TuiSubAgentGroup,
-    grid: &GridSpec,
-) -> (DetailRenderCache, Vec<Line<'static>>, Arc<ThemeDefinition>) {
-    let theme = Arc::new(peri_theme::builtin::dark_theme());
-    let header = vec![Line::from("header")];
-    let mut cache = DetailRenderCache::default();
-    cache.prepare(transcript, grid, theme.clone(), 0, header.clone());
-    (cache, header, theme)
-}
-
-#[test]
-#[serial_test::serial]
-fn panel_artifacts_keep_genui_and_mermaid_hits_with_content_geometry() {
-    let transcript = group("artifact-run", ARTIFACT_TEXT);
-    let grid = GridSpec::grid_for(80);
-    let (cache, _, _) = artifact_cache(&transcript, &grid);
-    let area = Rect::new(4, 7, grid.line_width(), 30);
-    let artifacts = super::collect_artifacts(&cache, area, 0);
-
-    assert_eq!(artifacts.genui.len(), 1, "genui button must keep a hit");
-    assert_eq!(artifacts.mermaid.len(), 1, "mermaid action must keep a hit");
-
-    let button = &cache.slots[0].entry.genui_buttons()[0];
-    let hit = &artifacts.genui[0];
-    let expected_row = area.y as usize
-        + cache.header.len()
-        + cache.prefix[0]
-        + cache.slots[0].wrap_map[button.line_start].visual_start;
-    assert_eq!(hit.row as usize, expected_row, "content row → button row");
-    assert_eq!(hit.x_start, area.x + button.x_start);
-    assert_eq!(hit.x_end, area.x + button.x_end);
-
-    let span = &cache.slots[0].entry.mermaid_fences()[0];
-    let action_row = span.logical.end - 1;
-    let expected_row = area.y as usize
-        + cache.header.len()
-        + cache.prefix[0]
-        + cache.slots[0].wrap_map[action_row].visual_start;
-    let mermaid = &artifacts.mermaid[0];
-    assert_eq!(
-        mermaid.row as usize, expected_row,
-        "fence tail → action row"
-    );
-    assert_eq!(mermaid.x_start, area.x + grid.cont_prefix_width() as u16);
-    assert_eq!(
-        mermaid.x_end,
-        area.x + area.width,
-        "右缘是开区间：最后一列正文仍可命中"
-    );
-
-    // 滚动偏移与 draw 同口径：命中行随 top 上移。
-    let scrolled = super::collect_artifacts(&cache, area, 2);
-    assert_eq!(scrolled.genui[0].row + 2, hit.row);
-    assert_eq!(scrolled.mermaid[0].row + 2, mermaid.row);
-}
-
-#[test]
-#[serial_test::serial]
-fn panel_artifact_clicks_reuse_main_genui_and_mermaid_actions() {
-    let _guard = ArtifactGuard::new();
-    let transcript = group("artifact-click", ARTIFACT_TEXT);
-    let grid = GridSpec::grid_for(80);
-    let (mut cache, header, theme) = artifact_cache(&transcript, &grid);
-    let area = Rect::new(0, 0, grid.line_width(), 40);
-    let artifacts = super::collect_artifacts(&cache, area, 0);
-
-    let button = cache.slots[0].entry.genui_buttons()[0].clone();
-    let block = button.block.expect("complete gen-ui block");
-    let before = crate::kit::genui::view_state::block_revision(block);
-    let hit = artifacts
-        .genui
-        .iter()
-        .find(|hit| hit.button == button)
-        .expect("button hit");
-    assert!(super::apply_artifact_click(super::resolve_artifact_click(
-        &cache,
-        &artifacts,
-        hit.row,
-        hit.x_start
-    )));
-    assert!(
-        crate::kit::genui::view_state::block_revision(block) > before,
-        "panel click must execute the same Set action"
-    );
-
-    // Set 改变按钮/正文后，prepare 必须重算行高并刷新渲染，而不是停在旧帧。
-    let prepared = cache.prepare(&transcript, &grid, theme, 0, header);
-    assert!(!prepared, "same instance: no scroll reset");
-    let text: String = (0..cache.slots[0].height)
-        .filter_map(|row| cache.slots[0].entry.line(row))
-        .map(|line| line.to_string())
-        .collect();
-    assert!(
-        text.contains("count=2"),
-        "panel body must follow gen-ui state"
-    );
-
-    // Mermaid 动作行走主区同一打开入口；面板不携带主区 slot 身份。
-    // Set 后 slot 已重建，先按新帧重建命中（真实路径由 post_draw 完成）。
-    let artifacts = super::collect_artifacts(&cache, area, 0);
-    let mermaid = artifacts.mermaid[0].clone();
-    assert!(super::apply_artifact_click(super::resolve_artifact_click(
-        &cache,
-        &artifacts,
-        mermaid.row,
-        mermaid.x_start
-    )));
-    let detail = MERMAID_DETAIL
-        .state()
-        .read()
-        .clone()
-        .expect("mermaid detail opened from panel");
-    assert!(detail.source.contains("A-->B"));
-    assert_eq!(detail.slot, None);
-    assert_eq!(detail.vm_hash, None);
-}
-
-/// 面板没有滚动条列：动作行命中区右缘是开区间，最后一列正文必须可点。
-#[test]
-#[serial_test::serial]
-fn panel_mermaid_hit_covers_last_content_column() {
-    let _guard = ArtifactGuard::new();
-    let transcript = group("artifact-edge", ARTIFACT_TEXT);
-    let grid = GridSpec::grid_for(80);
-    let (cache, _, _) = artifact_cache(&transcript, &grid);
-    let area = Rect::new(0, 0, grid.line_width(), 40);
-    let artifacts = super::collect_artifacts(&cache, area, 0);
-    let hit = artifacts.mermaid[0].clone();
-    assert_eq!(hit.x_end, area.x + area.width, "右缘是开区间");
-
-    let last_content_column = area.x + area.width - 1;
-    assert!(
-        super::apply_artifact_click(super::resolve_artifact_click(
-            &cache,
-            &artifacts,
-            hit.row,
-            last_content_column,
-        )),
-        "最后一列正文必须命中（收敛前该列落在半开区间外）"
-    );
-    assert!(
-        MERMAID_DETAIL.state().read().is_some(),
-        "命中必须走主区同一打开入口"
-    );
 }
 
 /// 异步 Mermaid 帧只经 `ensure_visible` 到达槽位：槽位身高变化后，面板的
@@ -816,59 +747,134 @@ fn panel_prefix_follows_async_mermaid_frame_resize() {
     ];
 
     let mut cache = DetailRenderCache::default();
-    cache.prepare(&transcript, &grid, theme, 0, Vec::new());
-    let placeholder = cache.slots[0].height;
+    cache.set_viewport(0, 60);
+    cache.prepare(&transcript, &grid, theme.clone(), 0, Vec::new());
     let stale_total = cache.height();
-
+    let placeholder = cache.timeline[0].visual_rows;
+    // Only visible fences are scheduled; consume the resulting frame on the next render.
+    cache.visible_lines(0..stale_total);
     crate::kit::mermaid::drain_preview_jobs_now();
-    cache.ensure_visible(0..stale_total);
-
+    cache.prepare(&transcript, &grid, theme, 0, Vec::new());
+    cache.visible_lines(0..stale_total);
     assert_ne!(
-        cache.slots[0].height, placeholder,
-        "帧到达后围栏封口身高变化（源码回退 → 帧）：{placeholder}"
+        cache.timeline[0].visual_rows, placeholder,
+        "visible frame must replace the placeholder"
     );
-    for index in 0..cache.slots.len() {
+    for index in 0..cache.timeline.len() {
         assert_eq!(
-            cache.prefix[index + 1],
-            cache.prefix[index] + cache.slots[index].height,
-            "slot {index} 之后的前缀必须随身高同步"
+            cache.slot_start(index + 1),
+            cache.slot_start(index) + cache.timeline[index].visual_rows
         );
     }
     assert_eq!(
         cache.height(),
-        cache.header.len() + cache.prefix.last().copied().unwrap_or(0),
-        "滚动总高必须与帧身高一致"
+        cache.header.len() + cache.timeline.layout.index().total_visual()
     );
-    assert_ne!(cache.height(), stale_total, "后续条目的起点必须后移或前移");
+    assert_ne!(
+        cache.height(),
+        stale_total,
+        "the following slot must use the new diagram height"
+    );
 }
 
 #[test]
 #[serial_test::serial]
-fn panel_artifact_click_is_rejected_after_cache_rebuild() {
-    let _guard = ArtifactGuard::new();
-    let transcript = group("artifact-stale", ARTIFACT_TEXT);
-    let grid = GridSpec::grid_for(80);
-    let (mut cache, header, theme) = artifact_cache(&transcript, &grid);
-    let area = Rect::new(0, 0, grid.line_width(), 40);
-    let artifacts = super::collect_artifacts(&cache, area, 0);
-    let hit = artifacts.genui[0].clone();
-    let block = hit.button.block.expect("complete gen-ui block");
-    let before = crate::kit::genui::view_state::block_revision(block);
+fn long_timeline_surface_work_detail() {
+    use crate::kit::timeline_work_test::{VIEWPORT, Work, assert_bounded, exercise};
 
-    let mut rebuilt = group("artifact-stale", "intro only");
-    rebuilt.instance_id = transcript.instance_id.clone();
-    cache.prepare(&rebuilt, &grid, theme, 0, header);
-
-    // 旧热区仍被认领（不让点击落到下层），但不执行动作。
-    assert!(super::apply_artifact_click(super::resolve_artifact_click(
-        &cache,
-        &artifacts,
-        hit.row,
-        hit.x_start
-    )));
-    assert_eq!(
-        crate::kit::genui::view_state::block_revision(block),
-        before,
-        "stale hit must not dispatch"
+    crate::kit::atoms::init_atoms();
+    crate::i18n::init(Some("en"));
+    let mut samples = Vec::new();
+    for count in [1_000, 5_000] {
+        let theme = Arc::new(peri_theme::builtin::dark_theme());
+        let mut group = group("worker", "");
+        let mut cache = DetailRenderCache::default();
+        samples.extend(exercise("detail", count, |snap, _, width, top| {
+            group.view_models = snap.items.clone();
+            let grid = GridSpec::grid_for(width);
+            cache.set_viewport(top, VIEWPORT);
+            cache.prepare(&group, &grid, theme.clone(), 0, Vec::new());
+            cache.visible_lines(top..top.saturating_add(VIEWPORT));
+            Work {
+                scanned: cache.timeline.layout.scanned_slots,
+                updated: cache.timeline.layout.updated_slots,
+                retained: cache.timeline.layout.retained_bytes(),
+                height: cache.height(),
+            }
+        }));
+    }
+    assert_bounded(
+        &samples,
+        crate::kit::message_area::TimelineStore::render_cache_budgets().0,
     );
+}
+
+#[test]
+#[serial_test::serial]
+fn long_timeline_surface_work_detail_evicts_and_reopens_cold_rows() {
+    use crate::kit::message_area::TimelineStore;
+
+    crate::kit::atoms::init_atoms();
+    crate::i18n::init(Some("en"));
+    let mut stream = group("worker", "");
+    // The 5,000-row sample retains ~5 MiB. Double it to force the 8 MiB cache
+    // limit using ordinary transcript messages on every supported test profile.
+    stream.view_models = (0..10_000)
+        .map(|slot| crate::kit::timeline_work_test::message(slot, "中文🙂 streaming"))
+        .collect();
+    let grid = GridSpec::grid_for(80);
+    let mut cache = DetailRenderCache::default();
+    cache.set_viewport(0, 12);
+    cache.prepare(
+        &stream,
+        &grid,
+        Arc::new(peri_theme::builtin::dark_theme()),
+        0,
+        Vec::new(),
+    );
+    let budget = TimelineStore::render_cache_budgets().0;
+    assert!(
+        cache.timeline.layout.evictions > 0,
+        "fixture must exceed {budget} bytes, retained {}",
+        cache.timeline.layout.retained_bytes()
+    );
+    assert!(cache.timeline.layout.retained_bytes() <= budget);
+    let height = cache.height();
+    let bottom = cache.visible_lines(height.saturating_sub(12)..height);
+    assert!(
+        bottom
+            .iter()
+            .any(|line| line.to_string().contains("streaming"))
+    );
+    let cold = cache
+        .timeline
+        .iter()
+        .position(|slot| slot.wrap_map.is_empty())
+        .expect("pressure evicted a measured message");
+    let first_row = cache
+        .timeline
+        .layout
+        .index()
+        .slot_visual_start(cold)
+        .expect("measured slot");
+    let before = cache.timeline.layout.updated_slots;
+    let reopened = cache.visible_lines(first_row..first_row + 12);
+    let expected = format!("Message {cold} ");
+    assert!(
+        reopened
+            .iter()
+            .any(|line| line.to_string().contains(&expected))
+    );
+    assert!(!cache.timeline[cold].wrap_map.is_empty());
+    assert!(cache.timeline.layout.updated_slots > before);
+    if crate::kit::timeline_work_test::timing_enabled() {
+        eprintln!(
+            "timeline-pressure slots={} evicted={} retained_bytes={} rehydrated_slot={cold}",
+            cache.timeline.len(),
+            cache.timeline.layout.evictions,
+            cache.timeline.layout.retained_bytes()
+        );
+    }
+    assert_eq!(cache.height(), height);
+    assert!(cache.timeline.layout.retained_bytes() <= budget);
 }

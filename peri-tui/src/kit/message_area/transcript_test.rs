@@ -17,13 +17,13 @@ use peri_theme::atoms::THEME_ATOM;
 fn context() -> EntryRenderContext {
     crate::kit::atoms::init_atoms();
     crate::i18n::init(Some("en"));
-    EntryRenderContext {
-        theme: Arc::clone(&THEME_ATOM.state().read()),
-        language: crate::kit::atoms::LANG_VERSION.get(),
-        surface: EntrySurface::Message,
-        occurrence: 0,
-        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
-    }
+    EntryRenderContext::capture(
+        Arc::clone(&THEME_ATOM.state().read()),
+        crate::kit::atoms::LANG_VERSION.get(),
+        EntrySurface::Message,
+        0,
+        crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
+    )
 }
 
 fn snapshot(count: usize) -> ViewModelsSnapshot {
@@ -136,7 +136,7 @@ fn cold_history_layout_changes_match_fresh_height_and_semantic_copy() {
     for grid in [GridSpec::grid_for(40), GridSpec::grid_for(40)] {
         transcript.evict_to_budget(&mut caches, &(0..0), 0);
         let mut changed_context = initial_context.clone();
-        changed_context.theme = Arc::new((*initial_context.theme).clone());
+        changed_context.env.theme = Arc::new((*initial_context.env.theme).clone());
         let current = transcript.prepare(
             &snapshot,
             &TranscriptPublication::default(),
@@ -948,3 +948,38 @@ fn first_process_entry_renders_without_dangling_step() {
 
 #[path = "history_page_test.rs"]
 mod history_page_tests;
+
+#[test]
+#[serial_test::serial]
+fn long_timeline_surface_work_main() {
+    use crate::kit::message_area::TimelineStore;
+    use crate::kit::timeline_work_test::{VIEWPORT, Work, assert_bounded, exercise};
+
+    let mut samples = Vec::new();
+    for count in [1_000, 5_000] {
+        let context = context();
+        let mut timeline = TimelineStore::default();
+        samples.extend(exercise("main", count, |snap, publication, width, top| {
+            let grid = GridSpec::grid_for(width);
+            let index = timeline.prepare(
+                snap,
+                publication,
+                grid,
+                grid.line_width(),
+                context.clone(),
+                0,
+                0,
+                top,
+                VIEWPORT,
+            );
+            timeline.warm_visible(snap, top, VIEWPORT);
+            Work {
+                scanned: timeline.layout.scanned_slots,
+                updated: timeline.layout.updated_slots,
+                retained: timeline.layout.retained_bytes(),
+                height: index.total_visual(),
+            }
+        }));
+    }
+    assert_bounded(&samples, TimelineStore::render_cache_budgets().0);
+}

@@ -15,9 +15,10 @@ use self::auto_follow::update_follow_on_scroll;
 use self::auto_follow::{
     anchor_scroll_target, consume_reset_force_bottom, should_follow_after_user_scroll,
 };
+use self::gesture::selection_captures_pointer;
 #[cfg(test)]
 use self::gesture::{entry_click_target, freeze_down, is_click, is_click_for};
-use self::gesture::{selection_bounds_on_release, selection_captures_pointer, selection_position};
+pub(super) use self::gesture::{selection_bounds_on_release, selection_position};
 use self::throttle::apply_scroll;
 #[cfg(test)]
 use self::throttle::{apply_delta_to_offset, land_scroll_delta};
@@ -35,7 +36,7 @@ pub(super) use scroll_state::AutoFollowCtx;
 pub(super) use scroll_state::GesturePending;
 pub(super) use scroll_state::ScrollPos;
 
-pub(super) use self::auto_follow::{new_output_indicator_active, run_auto_follow};
+pub(super) use self::auto_follow::run_auto_follow;
 pub(super) use self::event::handle_event;
 pub(super) use self::geometry::{ScrollbarDragState, is_scrollbar_column};
 pub(super) use self::gesture::{
@@ -44,3 +45,4 @@ pub(super) use self::gesture::{
 };
 pub(super) use self::throttle::{DragThrottle, SCROLL_PADDING};
 pub(crate) use self::throttle::{SCROLL_LINES, scroll_frame_ms};
+pub(super) use super::viewport_policy::new_output_indicator_active;

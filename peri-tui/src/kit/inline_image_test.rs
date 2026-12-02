@@ -90,15 +90,15 @@ fn height_budgets_follow_message_area_share() {
 fn request_vm_images_without_protocol_does_not_register() {
     crate::i18n::init(Some("en"));
     crate::kit::atoms::init_atoms();
-    let saved = *crate::kit::atoms::TERMINAL_CAPS.state().read();
-    crate::kit::atoms::TERMINAL_CAPS.set(crate::kit::terminal_caps::TerminalCaps::default());
+
     request_vm_images(
         &user_bubble("![a](/tmp/never.png)", Vec::new()),
         40,
         30,
         DEFAULT_AREA_HEIGHT,
+        &crate::kit::terminal_caps::TerminalCaps::default(),
+        None,
     );
-    crate::kit::atoms::TERMINAL_CAPS.set(saved);
     assert!(
         lookup(
             &ImageSource::File("/tmp/never.png"),

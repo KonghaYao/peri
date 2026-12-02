@@ -9,7 +9,6 @@ use crate::kit::entry_render_cache::{EntryRenderCache, EntryRenderContext};
 use crate::kit::tui_render_unit::{TuiRenderUnit, history_overlap};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::thread::ThreadId;
 
 // At most one unpublished page of row offsets, on top of the existing transcript cache budget.
@@ -20,7 +19,6 @@ struct FrameLayout {
     grid: GridSpec,
     width: u16,
     context: EntryRenderContext,
-    locale: String,
     ui_thread: ThreadId,
     generation: u64,
     epoch: u64,
@@ -30,10 +28,9 @@ impl FrameLayout {
     fn matches(&self, grid: GridSpec, width: u16, context: &EntryRenderContext) -> bool {
         self.grid == grid
             && self.width == width
-            && self.context.language == context.language
+            && self.context.env.same_layout(&context.env)
             && self.context.occurrence == context.occurrence
             && self.context.surface == context.surface
-            && Arc::ptr_eq(&self.context.theme, &context.theme)
     }
 }
 
@@ -93,7 +90,6 @@ pub(super) fn begin_frame(
             context: context.clone(),
             generation,
             epoch,
-            locale: crate::i18n::current_language(),
             ui_thread: std::thread::current().id(),
         });
     }
@@ -141,9 +137,7 @@ pub(crate) fn measure_page(
         return None;
     }
     let reset = crate::kit::atoms::BRIDGE_RESET_COUNTER.get();
-    let slots = crate::i18n::with_language(&frame.locale, || {
-        measure_prefix(items, run.new_start, &frame, reset)
-    })?;
+    let slots = measure_prefix(items, run.new_start, &frame, reset);
     (!slots.is_empty()).then_some(PageMeasurements { frame, slots })
 }
 
