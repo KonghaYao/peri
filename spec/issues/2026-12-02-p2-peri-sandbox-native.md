@@ -241,11 +241,15 @@ S1/S6 另跑 `… build --locked -p peri-sandbox`。
    需补摘要校验与漂移检测。
 4. worker 模式、SRT CLI 路径、inner-listener 等新变量命名无权威来源；登记后再改
    `docs/standards/environment-variables.md`，S1/S2 不新增变量。
+   **（S6 更新：SRT CLI 路径已按 `PERI_SANDBOX_SRT_CLI` 暂定并登记，见第 11 项；
+   worker 模式与 inner-listener 仍未引入。）**
 5. `mcp-start` 的 argv 形状已按现网 provider 落地；`--srt-apply-seccomp` 仍随 SRT
    PR 定稿（当前是明确未实现）。
 6. S2 只有 `direct` launcher 真正拉起 worker；`auto/systemd/process-group/macos`
    仍按 Bun 规则选择并由 `doctor` 打印，但真实隔离在 S6 接入前 worker 以 direct
    启动（启动日志 `swarm_provider_unavailable`）。这是切片内的临时状态。
+   **（S6 已取代：四类 provider 均按选择产出真实 argv；缺 SRT CLI/policy 时
+   `start_failed`，不再回落 direct。）**
 7. idle 回收后本实现投影 `stopped`（Bun 在内存里保留 `reserved` 预留）；必须重新
    `POST lazy` 才能唤醒，与 S2 验收一致，但与 Bun 的 canStart 行为不同。
 8. 非 unix 构建没有 `openat` 锚定，文件桥读与写都返回 500
