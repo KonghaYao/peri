@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS placement (
     sequence INTEGER NOT NULL DEFAULT 0, pending TEXT, retired INTEGER NOT NULL DEFAULT 0
 );";
 
+/// `node_commands` 上一行的列布局。
+type PreviousCommand = (i64, String, Option<i64>, Option<Vec<u8>>, Option<String>);
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct NodeIdentity {
     pub(super) name: String,
@@ -568,7 +571,7 @@ pub(super) async fn admit_executor(
     tokio::spawn(async move {
         let _guard = api.node_gate.lock().await;
         let database = &api.registry.database;
-        let previous: Option<(i64, String, Option<i64>, Option<Vec<u8>>, Option<String>)> = sqlx::query_as(
+        let previous: Option<PreviousCommand> = sqlx::query_as(
             "SELECT sequence,kind,status,body,content_type FROM node_commands WHERE id=?",
         ).bind(&id).fetch_optional(database).await.map_err(Problem::internal)?;
         if let Some((last, prior_kind, status, body, content_type)) = previous {
