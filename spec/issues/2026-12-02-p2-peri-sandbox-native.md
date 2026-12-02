@@ -1,6 +1,6 @@
 # P2：peri-sandbox 原生化（普通 TCP 服务先行）
 
-**状态**：任务契约；S1、S2、S3、S4、S5 已实现（PR [#660](https://github.com/KonghaYao/peri/pull/660)，draft），S6 未开始。
+**状态**：任务契约；S1–S6 已实现（PR [#660](https://github.com/KonghaYao/peri/pull/660)，draft）。S6 的真实 macOS/Linux SRT 隔离与镜像构建未在本机验收，见待确认项。
 **创建日期**：2026-12-02。**优先级**：P2。**类型**：能力迁移（Bun 服务 → 同仓 Rust 二进制）。
 **来源**：TiboDots 交接计划（`/tmp/peri-sandbox-plan.md`，基线 `b6e844f3`）与
 Rust 设计 `.peri/plans/peri-sandbox-native-service.md`（工作笔记，不入库）。
@@ -68,7 +68,7 @@ S1–S3 曾明确未落地、现已由 S4 补齐的契约：`GET /v1/sandboxes/{
 | S3 | MCP 外层转发：冷态快照、POST/GET/DELETE、`202`/`405`/`503`、Bearer 替换、占用释放 | 冷 `tools/list` 不启动；首 `tools/call` 启动；断连释放计数 |
 | S4 | 文件桥读：锚定 list、UTF-16 游标、limit/order、5 万预算（已实现，`src/files/{mod,list,walk,path,cursor}.rs`） | 与 JS cursor 互相续页；符号链接/保留段 400；缺目录空页 |
 | S5 | 文件桥写：12/8 MiB、准入、每目标串行、原子写、删除屏障（已实现，`src/files/{write,bridge,confined}.rs`） | 无 Content-Length 超限 413；写删两种顺序；超时不重建目录 |
-| S6 | 平台 launcher + doctor 完整体检 + 镜像目标 + Bun/Rust 对照夹具 | macOS `sandbox-exec`/Linux `process-group` 起停；对照 diff 为空 |
+| S6 | 平台 launcher + doctor 完整体检 + 镜像目标 + Bun/Rust 对照夹具（已实现，`src/lifecycle/{launch,worker,provider}.rs`、`src/doctor.rs`、`deploy/images/Dockerfile`、`tests/{provider_launcher,conformance}.rs`） | 选择→argv→停止一致；doctor 报实际 provider 与额度差异；Bun 录制夹具回放 diff 为空；真实平台/镜像构建验收在本机为 NOT_RUN |
 
 每片统一验收：`./scripts/cargo-rmcp-patched.sh test -p peri-sandbox`、
 `… clippy -p peri-sandbox --all-targets -- -D warnings`、`bash scripts/check-file-size.sh`；
@@ -196,6 +196,41 @@ S1/S6 另跑 `… build --locked -p peri-sandbox`。
   `clippy -p peri-sandbox --all-targets -- -D warnings`、
   `build --locked -p peri-sandbox`、`bash scripts/check-file-size.sh`。
 
+### S6 验收
+
+- 四类 provider 的 program/argv/env/cwd 全部由 `lifecycle::launch::plan_for` 产出：
+  `direct` 本 bin；`macos`/`process-group` 为
+  `srt.cli --settings <policy> -- <worker> mcp-start peri --capability workspace
+  --stdio --confine-to-workspace --workspace <path>`；`systemd` 为
+  `systemd-run --user --pipe --wait --quiet --unit=peri-sbx-<sandbox>-<run>.service
+  --working-directory=<root> [-p …] -- /usr/bin/env -i … <srt> --settings <policy>
+  -- /usr/bin/setsid --fork --wait <worker> mcp-start …`。`auto` 与显式选择必须产出
+  同一 plan；`src/lifecycle/launch_test.rs` 覆盖选择→argv，`tests/provider_launcher.rs`
+  用假 SRT CLI 覆盖选择→argv→真实起停（`ProcessTree`）。
+- 停止仍走 `ProcessTree`（SIGTERM 整组 → 超时 SIGKILL → 退出确认）；不按单 pid 杀。
+  缺 SRT CLI 或 `policy.json` 时 `ensure` 返回 `start_failed`，**不回落到 direct**。
+- doctor 结构化报告：`supported/platform/bind/auth/sandboxesRoot/rootMode/executable/
+  srtCli/settings/provider/providerWarning/checks`；检查 `platform`、`executable`、
+  `srt`、`provider`（平台/非特权/`sandbox-exec` 或 `bwrap`+`socat`+`bash` 或
+  `systemd-run`+cgroup v2）、`root`、`bind`、`token`、`settings`；未知 provider 值
+  报 `invalid_options` 原文，非 unix/Windows 报 `unsupported_environment`。缺失根目录
+  沿用既有语义算失败（doctor 不创建）。`providerWarning` 明确“额度仅在等效
+  systemd provider 可用”。
+- 镜像新增 target `peri-sandbox-native`（独立 `rust-build-peri-sandbox-native`
+  stage；运行阶段 `ENTRYPOINT … peri-sandbox serve`，保留
+  `PERI_SANDBOX_PROVIDER=process-group`、`/var/lib/peri-sandbox/s` 与
+  `PERI_SANDBOX_SRT_CLI=/usr/local/bin/peri-sandbox-srt`）。现有 Bun `peri-sandbox`
+  stage、`peri-sandbox-vaults` 与默认 target `default` 未改动。
+- 对照夹具：`tests/fixtures/http-conformance.json` 由 Bun 基线录制（18 例：
+  reserve/describe 含 `runId:null`、`mcpUrl:null`，400/401/403/404/405/413 映射，
+  写入信封，列表分页与游标续页），`tests/conformance.rs` 回放并做归一化 diff
+  （`<root>`、`<origin>`、`<timestamp>`、`<runId>`；错误码/message/游标不归一化）。
+  录制脚本 `generate-http-conformance.ts` 受 `PERI_SANDBOX_BUN_RECORD=1` 门控。
+- 验证：`test -p peri-sandbox`（lib + 集成 + doc）、`build --locked -p peri-sandbox`、
+  `clippy -p peri-sandbox --all-targets -- -D warnings`、`bash scripts/check-file-size.sh`。
+  真实 macOS `sandbox-exec`、Linux `process-group`/systemd、SRT 隔离与 `docker build`
+  若缺少前置条件记为 NOT_RUN，不伪造。
+
 ## 待确认项
 
 1. `auto` 在 Linux 仍映射 `systemd`，而镜像默认 `process-group`；doctor 报错的判定标准待确认。
@@ -220,6 +255,27 @@ S1/S6 另跑 `… build --locked -p peri-sandbox`。
    lease/屏障/准入槽不被提前释放的前提（Bun 用 SIGKILL 子进程达到同一效果）。
 10. S5 未移植 Bun 的 4 个 confined-write 子进程槽：Rust 在阻塞线程池内写，资源
    上界由 64 请求准入约束；该差异不影响线协议。
+11. **新环境变量 `PERI_SANDBOX_SRT_CLI`（S6 引入，已登记）**：SRT CLI 可执行入口
+   的绝对路径，命名按既有 `PERI_SANDBOX_*` 规则暂定，仍**待维护者与 SRT 库 PR
+   定稿**；未设置时 SRT 类 provider 不可用（doctor `srt` 检查失败、`ensure`
+   `start_failed`），不回落 direct。`--srt-apply-seccomp` 的拼写集中在
+   `lifecycle::launch::SRT_SECCOMP_FLAG`，入口仍明确未实现。
+12. **SRT policy 生成未实现**：隔离 provider 启动前要求部署方提供
+   `<root>/<sandboxId>/policy.json`（home/tmp 布局由 launcher 创建），缺失即
+   `start_failed`。因此 `peri-sandbox-native` 镜像目前只保证服务启动与 `/healthz`，
+   沙箱启动需等 policy 生成补片；镜像 target 名、默认 target 未改。
+13. **systemd 资源额度仍用 Bun 内存默认值**（`MemoryMax=1G`/`TasksMax=128`/
+   `CPUQuota=100%`）；settings 的 profile 还没接进 launcher。真实 systemd 验收需在
+   Linux 上补齐。
+14. **doctor 缺失根目录算失败**：沿用既有 doctor 语义（serve 会创建、doctor 只
+   报告）；如果部署希望在首次启动前跑 doctor，需要显式接受这一失败。
+15. **真实平台验收状态**：macOS `sandbox-exec`、Linux `process-group`/systemd、
+   真实 SRT 隔离、`docker build` 在本次执行机上为 NOT_RUN（无 SRT 依赖、无运行中的
+   Docker daemon）；测试用假 SRT CLI 覆盖 argv 与起停路径，不覆盖隔离语义。
+16. **macOS `DEVELOPER_DIR`**：launcher 按 Bun 的 `developerDir` 读取
+   `/var/select/developer_dir`，缺失时回落 `/Library/Developer/CommandLineTools`；
+   与 Bun 的差异只在于未把 SRT 运行时目录以外的主机 PATH 传进沙箱（固定 PATH 已
+   按 Bun 列表）。
 
 ## 来源
 

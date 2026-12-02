@@ -1257,7 +1257,7 @@ Bun：
   （macOS `sandbox-exec` 需要父目录 search 权限）；公共 `peri-sandbox` policy
   默认不放行该目录。
 
-原生普通服务（S1–S4 已落地）：
+原生普通服务（S1–S6 已落地）：
 
 - `peri-sandbox-service/`（package/bin `peri-sandbox`）是同一 TCP 面的 Rust 实现，
   沿用上述变量面且不新增变量名。S1 对齐 `GET /healthz`、`POST /v1/sandboxes`
@@ -1311,17 +1311,40 @@ Bun：
   `peri_middlewares::mcp::standalone::run`，普通依赖树经 `peri-agent →
   peri-resources` 传递引入 `sqlx`（编译期；运行时不初始化 PG/DB，
   `rivetkit`/`opentelemetry` 仍禁止）。
-- S2 只有 `direct` launcher 真正拉起 worker；`PERI_SANDBOX_PROVIDER` 的
-  `auto/systemd/process-group/macos` 仍按 Bun 规则选择并由 `doctor` 打印，但真实
-  systemd/process-group/macOS 隔离在 S6 接入，接入前启动会打一条
-  `swarm_provider_unavailable` 日志并以 direct 运行。
+- S6 起 worker 的 program/argv/env 只由 `lifecycle::launch::plan_for` 产出：
+  `direct` 直接执行本二进制的隐藏 `mcp-start`；`macos`/`process-group` 以 SRT CLI
+  作为程序（`--settings <policy> -- <worker> mcp-start …`）；`systemd` 以
+  `systemd-run --user --pipe --wait --quiet --unit=… --working-directory=…` 包住
+  `env -i` 与 `/usr/bin/setsid --fork --wait`。`auto` 的旧映射（Linux→systemd、
+  macOS→macOS 进程组）保持不变；选择结果与实际 argv 同源，缺少 SRT CLI 时**不**
+  回落到 `direct`，每个 `ensure` 以 `start_failed` 明确失败（启动只打一条
+  `swarm_provider_unconfigured` 警告）。
+- provider 的实质差异由 doctor 报出：只有 `systemd-user-unit` 有 cgroup 级
+  CPU/内存/进程数额度，`process-group`/`macos`/`direct` 的 `providerWarning` 明确
+  提示“额度仅在等效 provider 可用”。`doctor` 输出结构化 `DoctorReport`
+  （platform/executable/srt/provider/root/bind/token/settings 逐项检查），非 unix
+  与 Windows 仍报 `unsupported_environment`，不创建目录；缺失根目录沿用既有语义算
+  失败。SRT CLI 入口是 `PERI_SANDBOX_SRT_CLI`（命名待维护者与 SRT PR 定稿），
+  `--srt-apply-seccomp` 仍只有常量、入口未实现。
+- SRT policy 生成尚未实现：隔离 provider 启动前要求
+  `<root>/<sandboxId>/policy.json`（以及 home/tmp 布局），缺失即 `start_failed`。
+  镜像 target `peri-sandbox-native` 因此只保证服务启动与 `/healthz`，沙箱启动需部署
+  方提供 policy。真实 macOS `sandbox-exec`、Linux `process-group`/systemd 与 SRT
+  隔离仍需在对应平台验收；本仓测试用假 SRT CLI 覆盖 argv/起停路径。
+- HTTP 对照夹具由 Bun 基线录制：`tests/fixtures/http-conformance.json`（18 个用例：
+  reserve/describe、错误码→状态、写入信封、列表游标续页），Rust 用
+  `tower::ServiceExt::oneshot` 回放并做归一化 diff（根目录、origin、时间戳、run id
+  四类）。重新录制命令与门控见
+  [peri-sandbox 代码索引](../code-index/peri-sandbox.md)。
 - idle 回收后本实现投影 `stopped` 并保留 `lastRunId`（Bun 在内存中保留
   `reserved` 预留）；必须重新 `POST lazy` 才能唤醒，与 S2 验收一致。
 - 停止顺序为取消上游客户端 → SIGTERM（整组）→ 超时 SIGKILL → 退出确认；无法
   证实退出返回 `stop_incomplete` 并阻止自动重启。close 在删目录/绑定前等待文件桥
   的 workspace write lease 结算（S5 已接入）。
-- 镜像默认入口仍是 Bun 服务（S6 切换）；入口、契约与验证命令见
-  [peri-sandbox 代码索引](../code-index/peri-sandbox.md)。
+- 镜像默认 target `default` 仍是 Bun 服务；原生服务是新增 target
+  `peri-sandbox-native`（独立 build stage，`ENTRYPOINT` 为 `peri-sandbox serve`，
+  默认 `PERI_SANDBOX_PROVIDER=process-group`、单字母沙箱根满足 108 字节 UDS 限制）。
+  入口、契约与验证命令见 [peri-sandbox 代码索引](../code-index/peri-sandbox.md)。
 
 模型：
 

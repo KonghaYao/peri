@@ -107,6 +107,21 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `PATH` | 查找 Node/npm/npx、shell 工具和可执行文件；动态 MCP 子进程按其 allowlist 继承。 | 相关进程启动入口 |
 | `MALLOC_CONF` | jemalloc 配置；仅非 macOS/Windows 目标生效（macOS/Windows 使用系统分配器）。已存在时 Peri 不覆盖，缺省时 TUI 启动入口注入自己的配置。 | `peri-tui/src/alloc_config.rs` |
 
+## peri-sandbox 原生执行服务
+
+`peri-sandbox-service/`（package/bin `peri-sandbox`）沿用 Bun 服务的变量名；下表是这些变量的权威说明，原生实现（`peri-sandbox-service/src/`）与 Bun 基线（`npm-packages/peri-sandbox/src/swarm/`）读取同一组名字。
+
+| 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
+| --- | --- | --- |
+| `PERI_SANDBOX_PROVIDER` | worker 的隔离 provider；`auto`（缺省/空值）在 macOS 解析为 `macos-process-group`、Linux 为 `systemd-user-unit`；`systemd`/`process-group` 仅 Linux，`macos` 仅 macOS，`direct` 在任何平台都直接拉起本二进制（无额外隔离）。其他值报 `invalid_options`，平台不匹配报 `unsupported_environment`。只有 `systemd-user-unit` 提供 cgroup 级 CPU/内存/进程数额度；doctor 对其它值输出 `providerWarning`。 | `peri-sandbox-service/src/lifecycle/provider.rs`、`npm-packages/peri-sandbox/src/runtime/provider.ts` |
+| `PERI_SANDBOX_SRT_CLI` | **新增（S6）**。SRT CLI 可执行入口的绝对路径；SRT 类 provider（`macos`/`process-group`/`systemd`）需要它，缺省或空值时不回落到 `direct`：doctor 的 `srt` 检查失败、每次启动报 `start_failed`。相对路径是 `invalid_config`；路径不存在或不可执行由 doctor/启动前检查报错。`direct` 不读取。命名由 S6 按既有 `PERI_SANDBOX_*` 规则暂定，**待维护者与 SRT PR 定稿**。 | `peri-sandbox-service/src/lifecycle/launch.rs`、`src/lifecycle/worker.rs`、`src/doctor.rs` |
+| `PERI_SWARM_SANDBOXES_ROOT` | 沙箱根目录；缺省 `~/.peri-swarm/sandboxes`，必须绝对。`serve` 缺失时按 0700 创建，已存在则必须是真实目录且权限不宽于 0700；非法值报 `invalid_config`。doctor 不创建目录，缺失或权限不符记为失败。 | `peri-sandbox-service/src/config.rs`、`npm-packages/peri-sandbox/src/swarm/manager.ts` |
+| `PERI_SWARM_BUN_BIND` | 监听地址，缺省 `127.0.0.1:8081`；只接受 loopback 三值（`127.0.0.1`/`::1`/`localhost`）或显式 opt-in 的非 loopback，端口 1..65535；非法值报 `invalid_config`。 | `peri-sandbox-service/src/config.rs`、`npm-packages/peri-sandbox/src/swarm/main.ts` |
+| `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK` | 非 loopback 绑定的显式开关；`1/true/yes/on` 或 `0/false/no/off`，其他值报 `invalid_config`。开启后仍要求非空 `PERI_SWARM_BUN_TOKEN`。 | 同上 |
+| `PERI_SWARM_BUN_TOKEN` | 外层 Bearer；非空且无空白。配置后 `/v1`、`/sandboxes` 前缀必须带 `Authorization: Bearer <token>`；非 loopback 绑定时必填。值不写日志、不进错误消息、不落盘。 | `peri-sandbox-service/src/auth.rs`、`src/config.rs` |
+| `PERI_SWARM_IDLE_MS` | 空闲回收阈值（毫秒），缺省 30 分钟；非负整数，`0` 关闭回收；非法值报 `invalid_config`。 | `peri-sandbox-service/src/config.rs`、`src/idle.rs` |
+| `PERI_SANDBOX_SETTINGS` | 旧 settings 文档路径，缺省 `~/.peri-sandbox/settings.json`；只读校验 strictObject（`periPath`/`periSha256` 必填），不写回、不新增键。显式路径缺失或 schema 非法在 doctor 中记为失败。 | `peri-sandbox-service/src/settings.rs` |
+
 ## Swarm Vaults
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
