@@ -856,6 +856,9 @@ tool-image-meta = [图片 { $index }] { $mime }
 tool-image-encoding = [图片 { $index }] 编码中… · 点击或按 Enter 打开
 # $index 从 1 起，$mime 为媒体类型。
 tool-image-over-budget = [图片 { $index }] { $mime } · 超出内联行预算 · 点击或按 Enter 打开
+# 终端无内联图片协议（或缺单元格尺寸）：终态文案，不会停在「编码中」。
+# $index 从 1 起，$mime 为媒体类型。
+tool-image-no-graphics = [图片 { $index }] { $mime } · 当前终端不支持内联图片
 # 服务端为控制展示体积而未下发的工具结果图片：$count 为省略张数，
 # 文本占位 `[image: mime]` 仍保留在工具输出里。
 tool-image-omitted = [图片过大未展示：{ $count } 张]

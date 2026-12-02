@@ -19,12 +19,12 @@ fn png(dir: &tempfile::TempDir) -> String {
     file.to_str().expect("utf8").replace('\\', "/")
 }
 
-fn hit(rect: Rect, logical_idx: usize, source: ViewerSourceId) -> InlineImageHit {
+fn hit(rect: Rect, image_ordinal: usize, source: ViewerSourceId) -> InlineImageHit {
     InlineImageHit {
         rect,
         slot_index: 0,
         vm_hash: 7,
-        logical_idx,
+        image_ordinal,
         source,
         label: false,
     }
@@ -59,7 +59,7 @@ fn press_and_release_require_the_same_target_and_layout() {
         Some(InlineTarget {
             slot_index: 0,
             vm_hash: 7,
-            logical_idx: 0,
+            image_ordinal: 0,
             source: source.clone(),
         })
     );
@@ -313,5 +313,194 @@ fn restore_plan_covers_follow_offset_and_focus() {
         plan_restore(&lost, &caches).scroll,
         ScrollRestore::Keep,
         "条目已消失时不补偿"
+    );
+}
+
+// ── 关闭恢复的真实状态效果（apply_restore / register_restore_effect）─────────
+//
+// `plan_restore` 是纯规划，上面已锁定；这里驱动真实写入：跟随开关、滚动偏移与
+// 条目焦点。`State` 只能由 hooks 创建，因此用一个最小挂载组件（`render_frames`
+// 驱动 update → effect）持有状态，并把当帧结果抄进 thread-local 供断言。
+
+use crate::kit::atoms::{FOCUSED_ENTRY, VIEW_MODELS, ViewModelsSnapshot};
+use crate::kit::message_area::scroll::ScrollPos;
+use std::cell::RefCell;
+
+#[derive(Default)]
+struct RestoreSnapshot {
+    follow: Option<bool>,
+    offset: Option<usize>,
+    focus: Option<Option<FocusedEntry>>,
+}
+
+thread_local! {
+    static RESTORE_OBSERVED: RefCell<RestoreSnapshot> = RefCell::new(RestoreSnapshot::default());
+    static RESTORE_TARGET: RefCell<Option<RestoreTarget>> = const { RefCell::new(None) };
+}
+
+/// 无绘制内容的最小组件：只占位，方便 `element!` 挂载。
+struct RestoreProbe;
+
+impl Component for RestoreProbe {
+    type Props<'a> = NoProps;
+
+    fn new(_props: &Self::Props<'_>) -> Self {
+        Self
+    }
+
+    fn update(
+        &mut self,
+        _props: &mut Self::Props<'_>,
+        _hooks: Hooks,
+        _updater: &mut ComponentUpdater,
+    ) {
+    }
+
+    fn draw(&mut self, _drawer: &mut ComponentDrawer<'_, '_>) {}
+}
+
+/// 生产恢复路径的挂载探针：注册 `register_restore_effect`（effect 在 update 内
+/// 同步执行），随后把 `follow_bottom` / `scroll` / `FOCUSED_ENTRY` 抄进快照。
+#[component]
+fn RestoreEffectProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let follow = hooks.use_state(|| false);
+    let scroll = hooks.use_state(|| {
+        let mut pos = ScrollPos::default();
+        pos.set_offset(999);
+        pos
+    });
+    let caches = hooks.use_state(Vec::<VmCacheSlot>::new);
+    *caches.write_no_update() = vec![cache(7, 10), cache(9, 4)];
+    super::register_restore_effect(&mut hooks, follow, scroll, caches);
+    RESTORE_OBSERVED.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        slot.follow = Some(*follow.read());
+        slot.offset = Some(scroll.read().offset());
+        slot.focus = Some(FOCUSED_ENTRY.state().read().clone());
+    });
+    element!(RestoreProbe())
+}
+
+/// 直接调用 `apply_restore` 的探针：锁定它写入的三处状态，不经过 effect 订阅。
+#[component]
+fn DirectRestoreProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let follow = hooks.use_state(|| false);
+    let scroll = hooks.use_state(ScrollPos::default);
+    let caches = hooks.use_state(Vec::<VmCacheSlot>::new);
+    *caches.write_no_update() = vec![cache(7, 10), cache(9, 4)];
+    let target = RESTORE_TARGET.with(|slot| slot.borrow().clone());
+    if let Some(target) = target {
+        super::apply_restore(&target, &follow, &scroll, &caches.read());
+    }
+    RESTORE_OBSERVED.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        slot.follow = Some(*follow.read());
+        slot.offset = Some(scroll.read().offset());
+        slot.focus = Some(FOCUSED_ENTRY.state().read().clone());
+    });
+    element!(RestoreProbe())
+}
+
+fn observe<T>(f: impl FnOnce(&RestoreSnapshot) -> T) -> T {
+    RESTORE_OBSERVED.with(|slot| {
+        let slot = slot.borrow();
+        f(&slot)
+    })
+}
+
+fn install_view_models() {
+    crate::kit::atoms::init_atoms();
+    *VIEW_MODELS.state().write() = ViewModelsSnapshot {
+        generation: 1,
+        items: vec![
+            crate::kit::tui_render_unit::TuiRenderUnit::TuiUserBubble(
+                crate::kit::tui_render_unit::TuiUserBubble::new("first".to_string()),
+            ),
+            crate::kit::tui_render_unit::TuiRenderUnit::TuiUserBubble(
+                crate::kit::tui_render_unit::TuiUserBubble::new("second".to_string()),
+            ),
+        ]
+        .into(),
+    };
+    *FOCUSED_ENTRY.state().write() = None;
+}
+
+#[test]
+#[serial_test::serial]
+fn apply_restore_writes_follow_offset_and_entry_focus() {
+    install_view_models();
+    RESTORE_OBSERVED.with(|slot| *slot.borrow_mut() = RestoreSnapshot::default());
+    // 条目重排后按 hash 找回：锚点声明 slot 0 / hash 9 → 实际 slot 1（起点 10）+ 行 3。
+    RESTORE_TARGET.with(|slot| {
+        *slot.borrow_mut() = Some(RestoreTarget {
+            follow: ViewerFollow::BrowseHistory,
+            anchor: Some(ReadingAnchorKey {
+                entry: "0:9".to_string(),
+                row: 3,
+            }),
+            focused_entry: Some(1),
+            input_focus: false,
+        });
+    });
+    let _ = ratatui_kit::test_util::render_frame(element!(DirectRestoreProbe()), 10, 2);
+
+    assert_eq!(observe(|s| s.follow), Some(false), "浏览态关闭后不吸底");
+    assert_eq!(
+        observe(|s| s.offset),
+        Some(13),
+        "按 hash 找回条目起点 10 + 锚点行 3"
+    );
+    assert_eq!(
+        observe(|s| s.focus.clone()).flatten(),
+        Some(FocusedEntry { slot: 1, key: None }),
+        "恢复条目焦点"
+    );
+
+    // 跟随态：贴底（usize::MAX 哨兵），焦点回到输入区。
+    *FOCUSED_ENTRY.state().write() = Some(FocusedEntry { slot: 0, key: None });
+    RESTORE_TARGET.with(|slot| {
+        *slot.borrow_mut() = Some(RestoreTarget {
+            follow: ViewerFollow::FollowBottom,
+            anchor: None,
+            focused_entry: None,
+            input_focus: true,
+        });
+    });
+    let _ = ratatui_kit::test_util::render_frame(element!(DirectRestoreProbe()), 10, 2);
+    assert_eq!(observe(|s| s.follow), Some(true), "跟随态关闭后继续吸底");
+    assert_eq!(observe(|s| s.offset), Some(usize::MAX), "贴底哨兵");
+    assert_eq!(observe(|s| s.focus.clone()), Some(None), "焦点回到输入区");
+}
+
+#[test]
+#[serial_test::serial]
+fn restore_effect_applies_and_consumes_the_viewer_result() {
+    install_view_models();
+    RESTORE_OBSERVED.with(|slot| *slot.borrow_mut() = RestoreSnapshot::default());
+    *FOCUSED_ENTRY.state().write() = None;
+    image_viewer_host::VIEWER_RESTORE_RESULT.set(Some(RestoreTarget {
+        follow: ViewerFollow::BrowseHistory,
+        anchor: Some(ReadingAnchorKey {
+            entry: "1:9".to_string(),
+            row: 2,
+        }),
+        focused_entry: Some(0),
+        input_focus: false,
+    }));
+
+    let _ = ratatui_kit::test_util::render_frame(element!(RestoreEffectProbe()), 10, 2);
+
+    assert_eq!(observe(|s| s.follow), Some(false));
+    assert_eq!(observe(|s| s.offset), Some(12), "条目 1 起点 10 + 行 2");
+    assert_eq!(
+        observe(|s| s.focus.clone()).flatten(),
+        Some(FocusedEntry { slot: 0, key: None })
+    );
+    assert!(
+        image_viewer_host::VIEWER_RESTORE_RESULT
+            .state()
+            .read()
+            .is_none(),
+        "effect 消费后必须清空结果槽（否则每帧重复应用）"
     );
 }

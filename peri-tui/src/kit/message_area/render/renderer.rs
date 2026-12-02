@@ -49,6 +49,12 @@ pub(crate) struct CopyButtonInfo {
 pub(crate) struct ImageLineInfo {
     /// slot 内逻辑行索引（wrap_map 中该 meta 行的 visual_start）。
     pub(in super::super) logical_idx: usize,
+    /// 本消息内图片出现序号（文档顺序，含没有放置的图片）。
+    ///
+    /// 渲染时按图片出现顺序编号，与编码是否就绪无关：前置图片由 pending 变
+    /// ready/failed 会让 `logical_idx` 与 `image_lines` 下标整体位移，序号不变。
+    /// 键盘选中与焦点标记用它定位同一张逻辑图片。
+    pub(in super::super) image_ordinal: usize,
     /// 展示路径（T5 canonicalize 后；失败时为原始文本）——open 目标 + hover 显示。
     pub(crate) path: String,
     /// 受管理目录内（~/.peri/images）→ 自动预览候选；手工路径 → 仅文本
@@ -109,6 +115,7 @@ impl InlineImagePlacement {
 impl PartialEq for ImageLineInfo {
     fn eq(&self, other: &Self) -> bool {
         self.logical_idx == other.logical_idx
+            && self.image_ordinal == other.image_ordinal
             && self.path == other.path
             && self.managed == other.managed
             && self.size_text == other.size_text
@@ -414,6 +421,9 @@ fn vm_to_lines_impl(
 
             // 内联图片放置信息（正文图片段命中协议缓存时填充）。
             let mut image_lines: Vec<ImageLineInfo> = Vec::new();
+            // 图片出现序号：按文档顺序给每个图片出现位置编号（与是否就绪无关），
+            // 供键盘选中稳定定位同一张图（见 `ImageLineInfo::image_ordinal`）。
+            let mut image_ordinal = 0usize;
 
             // Markdown 正文——wrap 在 `body_width`（长回复 content 列宽、短回复
             // 过程带收窄宽度），行级再套统一前缀（`body_line`）。
@@ -615,6 +625,8 @@ fn vm_to_lines_impl(
                                         options.image_area_height,
                                     );
                                     for source in &img.sources {
+                                        let ordinal = image_ordinal;
+                                        image_ordinal += 1;
                                         let anchor_start = lines.len();
                                         let ready = crate::kit::image_view::lookup(
                                             &crate::kit::image_view::ImageSource::File(
@@ -633,6 +645,7 @@ fn vm_to_lines_impl(
                                             }
                                             image_lines.push(ImageLineInfo {
                                                 logical_idx,
+                                                image_ordinal: ordinal,
                                                 // 内联像素图没有 meta 语义：路径/大小留空。
                                                 path: String::new(),
                                                 managed: false,

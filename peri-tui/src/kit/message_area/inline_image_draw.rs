@@ -33,10 +33,10 @@ pub(super) struct InlineDraw {
     pub(super) image: Option<Arc<InlineImage>>,
     /// 标签文案：替代像素，仍保留打开动作。
     pub(super) label: Option<String>,
-    /// 稳定条目身份：slot + 内容 hash + 条目内图片位置。
+    /// 稳定条目身份：slot + 内容 hash + 条目内图片出现序号。
     pub(super) slot_index: usize,
     pub(super) vm_hash: u64,
-    pub(super) logical_idx: usize,
+    pub(super) image_ordinal: usize,
     /// 图源身份（查看器打开动作）。
     pub(super) source: ViewerSourceId,
 }
@@ -48,7 +48,8 @@ pub(super) struct InlineImageHit {
     pub(super) rect: Rect,
     pub(super) slot_index: usize,
     pub(super) vm_hash: u64,
-    pub(super) logical_idx: usize,
+    /// 条目内图片出现序号（稳定身份，跨重排不变）。
+    pub(super) image_ordinal: usize,
     pub(super) source: ViewerSourceId,
     /// 横向越界：像素未画，标签替代；仍可打开查看器。
     pub(super) label: bool,
@@ -105,7 +106,7 @@ pub(super) fn collect(
                 label: placement.label.clone(),
                 slot_index: slot,
                 vm_hash: cache.content_hash,
-                logical_idx: info.logical_idx,
+                image_ordinal: info.image_ordinal,
                 source: placement.source.clone(),
             });
         }
@@ -133,19 +134,15 @@ pub(super) fn clear(frame: State<InlineFrame>) {
     frame.vis_height = 0;
 }
 
-/// 键盘 Tab 选中的内联图片动作（稳定身份：slot + 条目内图片位置）。
+/// 键盘 Tab 选中的内联图片动作（稳定身份，见 [`super::transcript_action::ImageActionKey`]）。
 ///
 /// 只用于绘制焦点标记；真正的动作序列在 `handlers`（Tab 切换、Enter 打开）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct InlineActionKey {
-    pub(super) slot_index: usize,
-    pub(super) logical_idx: usize,
-}
+pub(super) use super::transcript_action::ImageActionKey;
 
-/// 当前 Tab 选中的内联图片；与 Mermaid 动作互斥（两者都由 `action_state` 持有）。
-pub(super) static INLINE_ACTION_SELECTED: Atom<Option<InlineActionKey>> = Atom::new(|| None);
+/// 当前 Tab 选中的内联图片；与 Mermaid 动作互斥（两者都由同一个动作状态持有）。
+pub(super) static INLINE_ACTION_SELECTED: Atom<Option<ImageActionKey>> = Atom::new(|| None);
 
-pub(super) fn select_action(key: Option<InlineActionKey>) {
+pub(super) fn select_action(key: Option<ImageActionKey>) {
     INLINE_ACTION_SELECTED.set(key);
 }
 
@@ -175,7 +172,7 @@ pub(super) fn draw_placements_selected(
     clip: Rect,
     scroll_y: usize,
     draws: &[InlineDraw],
-    selected: Option<InlineActionKey>,
+    selected: Option<ImageActionKey>,
 ) -> Vec<InlineImageHit> {
     let mut hits = Vec::new();
     for draw in draws {
@@ -193,7 +190,9 @@ pub(super) fn draw_placements_selected(
             continue;
         };
         let focused = selected.is_some_and(|key| {
-            key.slot_index == draw.slot_index && key.logical_idx == draw.logical_idx
+            key.slot_index == draw.slot_index
+                && key.vm_hash == draw.vm_hash
+                && key.ordinal == draw.image_ordinal
         });
         // 标签替代像素：自带标签（等待编码/超预算）或运行时横向越界。
         let label = draw.label.is_some() || (draw.image.is_some() && region.horizontal_overflow);
@@ -213,7 +212,7 @@ pub(super) fn draw_placements_selected(
             rect: region.rect,
             slot_index: draw.slot_index,
             vm_hash: draw.vm_hash,
-            logical_idx: draw.logical_idx,
+            image_ordinal: draw.image_ordinal,
             source: draw.source.clone(),
             label,
         });

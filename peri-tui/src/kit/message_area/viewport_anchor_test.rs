@@ -570,3 +570,76 @@ fn viewport_anchor_keeps_text_after_image_grows_during_prepend() {
     // 没有图片缓存时退回旧位移（安全方向：不补偿也不误动）。
     assert_eq!(anchor.relocate(&after, &[]), Some(4));
 }
+
+/// 折行（一个逻辑行占多视觉行）时：图片内锚点记录的是「图内视觉行」，不是单元
+/// 内视觉偏移。图片长高后视口仍落在图片内同一相对行，而不是被钳到图片底部。
+fn wrapped_index(
+    heights: &[usize],
+    text: &str,
+) -> (SlotIndex, super::super::vm_cache_slot::VmCacheSlot) {
+    let vm = TuiRenderUnit::TuiAssistantBubble(
+        TuiAssistantBubble {
+            started_at: None,
+            duration_ms: None,
+            text: text.to_string(),
+            reasoning: None,
+            message_id: Some("wrapped".to_string()),
+            content_hash: 7,
+        }
+        .into(),
+    );
+    let grid = GridSpec::grid_for(80);
+    let mut index = SlotIndex::default();
+    index.set_source(im::Vector::from(vec![vm]), grid, context(), 0);
+    let slot_lines: Vec<Line<'static>> = (0..heights.len())
+        .map(|line| Line::from(format!("line-{line}")))
+        .collect();
+    let mut visual = 0usize;
+    let map: Vec<WrappedLineInfo> = heights
+        .iter()
+        .enumerate()
+        .map(|(logical_idx, height)| {
+            let start = visual;
+            visual += height;
+            WrappedLineInfo {
+                logical_idx,
+                visual_start: start,
+                visual_end: visual,
+                slot_index: 0,
+            }
+        })
+        .collect();
+    index.set_slot(
+        0,
+        Arc::new(SlotLines::single(Arc::new(slot_lines))),
+        &map,
+        true,
+    );
+    let cache = super::super::vm_cache_slot::VmCacheSlot {
+        wrap_map: Arc::new(map),
+        ..Default::default()
+    };
+    (index, cache)
+}
+
+#[test]
+#[serial_test::serial]
+fn viewport_anchor_keeps_image_row_inside_a_wrapped_line() {
+    // 旧布局：逻辑行 0 折成 2 个视觉行；图片在逻辑行 2 起占 4 行（视觉 3..7）。
+    let (before, mut before_cache) = wrapped_index(&[2, 1, 1, 1, 1, 1, 1], "text");
+    before_cache.image_anchors = vec![image_anchor(2, 4)];
+    // 视口顶行落在图片内第 2 行（视觉行 5）；槽内偏移 5 ≠ 行内偏移 0。
+    let anchor = ViewportAnchor::capture(&before, 5, &[before_cache]).expect("锚点");
+
+    // 新布局：图片长到 8 行（视觉 3..11），起点不变。
+    let (after, mut after_cache) = wrapped_index(&[2, 1, 1, 1, 1, 1, 1, 1, 1, 1], "text");
+    after_cache.image_anchors = vec![image_anchor(2, 8)];
+    assert_eq!(
+        anchor.relocate(&after, &[after_cache]),
+        Some(5),
+        "图片起点 3 + 图内第 2 行；不得钳到图片底部"
+    );
+
+    // 没有图片缓存时仍退回旧位移（不补偿也不误动）。
+    assert_eq!(anchor.relocate(&after, &[]), Some(5));
+}

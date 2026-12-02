@@ -346,7 +346,7 @@ fn final_frame_hits_bind_entry_identity_and_drawn_rect() {
         .iter()
         .find(|info| info.inline.is_some())
         .expect("inline placement");
-    assert_eq!(hit.logical_idx, info.logical_idx);
+    assert_eq!(hit.image_ordinal, info.image_ordinal);
     assert_eq!(hit.source, ViewerSourceId::File(source.clone()));
     assert!(!hit.label);
     let draw = &placements[0];

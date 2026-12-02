@@ -858,6 +858,9 @@ tool-image-meta = [Image { $index }] { $mime }
 tool-image-encoding = [Image { $index }] encoding… · click or Enter to open
 # $index is 1-based, $mime is the media type.
 tool-image-over-budget = [Image { $index }] { $mime } · over the inline row budget · click or Enter to open
+# Terminal has no inline-image protocol (or no cell pixel size): terminal state, never "encoding".
+# $index is 1-based, $mime is the media type.
+tool-image-no-graphics = [Image { $index }] { $mime } · inline images are unavailable in this terminal
 # Tool result images the server dropped to stay within its display byte budget:
 # $count is the number of omitted images (their `[image: mime]` text placeholders remain).
 tool-image-omitted = [Image not shown: { $count } over the display size limit]

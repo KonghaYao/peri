@@ -144,7 +144,15 @@ impl ViewportAnchor {
             if cache.wrap_map.is_empty() {
                 return None;
             }
-            match capture_position(cache, lookup.local_logical, rows) {
+            // `rows` 是单元内的视觉偏移；图片语义里的 `row` 是**逻辑行内**的视觉
+            // 偏移（与 [`ReadingAnchor::capture`] 同口径）。目标逻辑行上方有折行
+            // 时两者不相等——直接把单元偏移当成行内偏移会让图片内锚点偏到图片
+            // 底部（重排后丢失与图片顶部的距离）。
+            let row_in_line = cache
+                .wrap_map
+                .get(lookup.local_logical)
+                .map_or(rows, |line| rows.saturating_sub(line.visual_start));
+            match capture_position(cache, lookup.local_logical, row_in_line) {
                 position @ (ReadingPosition::Image { .. }
                 | ReadingPosition::AfterImage { .. }
                 | ReadingPosition::BeforeImage { .. }) => Some(position),

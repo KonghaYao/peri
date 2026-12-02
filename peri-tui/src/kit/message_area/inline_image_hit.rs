@@ -28,7 +28,7 @@ use crate::kit::mouse_router;
 pub(super) struct InlineTarget {
     pub(super) slot_index: usize,
     pub(super) vm_hash: u64,
-    pub(super) logical_idx: usize,
+    pub(super) image_ordinal: usize,
     pub(super) source: ViewerSourceId,
 }
 
@@ -36,7 +36,7 @@ fn target_of(hit: &InlineImageHit) -> InlineTarget {
     InlineTarget {
         slot_index: hit.slot_index,
         vm_hash: hit.vm_hash,
-        logical_idx: hit.logical_idx,
+        image_ordinal: hit.image_ordinal,
         source: hit.source.clone(),
     }
 }

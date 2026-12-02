@@ -300,6 +300,15 @@ fn push_tool_image_lines(
         crate::kit::inline_image::single_image_rows(image_area_height),
     );
     let mut rows_left = crate::kit::inline_image::group_image_rows(image_area_height);
+    // 无图形协议 / 缺单元格尺寸：`request` 不会登记编码，`lookup` 永远查不到
+    // Ready——编码标签会永久停留。这里给终态（不可点的 meta 行），不假装编码中。
+    let graphics_available = {
+        let caps = *crate::kit::atoms::TERMINAL_CAPS.state().read();
+        crate::kit::image_preview::protocol_available(
+            &caps,
+            crate::kit::image_preview::cell_pixel_size(),
+        )
+    };
     for (index, id) in data.images.iter().enumerate() {
         let anchor_start = lines.len();
         let source = ImageSource::Uploaded(*id);
@@ -319,6 +328,7 @@ fn push_tool_image_lines(
                 }
                 image_lines.push(ImageLineInfo {
                     logical_idx,
+                    image_ordinal: index,
                     // 内联像素图没有 meta 语义：路径/大小留空。
                     path: String::new(),
                     managed: false,
@@ -342,9 +352,12 @@ fn push_tool_image_lines(
             }
             if crate::kit::image_view::upload_available(*id)
                 && !crate::kit::image_view::failed(&source, budget)
+                && graphics_available
+                && rows_left > 0
             {
                 // 有源但当前帧不可画：编码中显示「编码中」，行预算不足显示超预算
                 // 标签。都只占 1 行、保留打开动作，图片就绪后原位换成像素行。
+                // 行预算用尽（0 行）时让位给硬上限：降级 meta 行，不再挤入标签。
                 let text = if looked.is_some() {
                     i18n::tr_args(
                         "tool-image-over-budget",
@@ -379,6 +392,7 @@ fn push_tool_image_lines(
                 ));
                 image_lines.push(ImageLineInfo {
                     logical_idx,
+                    image_ordinal: index,
                     path: String::new(),
                     managed: false,
                     size_text: String::new(),
@@ -397,21 +411,44 @@ fn push_tool_image_lines(
                 continue;
             }
         }
+        // 终态 meta 行：无图形协议（查看器同样无像素可画）与失败/缺载荷/超数量
+        // 上限共用同一不可点形态，只换文案。无图形协议是稳定终态——不会等成
+        // 「编码中」。
+        let no_graphics = !graphics_available
+            && index < TOOL_IMAGE_MAX
+            && crate::kit::image_view::upload_available(*id)
+            && !crate::kit::image_view::failed(&source, budget);
         let mut spans = super::helpers::process_cont_prefix(grid, sem.accents.tool);
         spans.push(Span::styled(
-            i18n::tr_args(
-                "tool-image-meta",
-                &[
-                    (
-                        "index".to_string(),
-                        fluent_bundle::FluentValue::from((index + 1) as u64),
-                    ),
-                    (
-                        "mime".to_string(),
-                        fluent_bundle::FluentValue::from(id.media.mime()),
-                    ),
-                ],
-            ),
+            if no_graphics {
+                i18n::tr_args(
+                    "tool-image-no-graphics",
+                    &[
+                        (
+                            "index".to_string(),
+                            fluent_bundle::FluentValue::from((index + 1) as u64),
+                        ),
+                        (
+                            "mime".to_string(),
+                            fluent_bundle::FluentValue::from(id.media.mime()),
+                        ),
+                    ],
+                )
+            } else {
+                i18n::tr_args(
+                    "tool-image-meta",
+                    &[
+                        (
+                            "index".to_string(),
+                            fluent_bundle::FluentValue::from((index + 1) as u64),
+                        ),
+                        (
+                            "mime".to_string(),
+                            fluent_bundle::FluentValue::from(id.media.mime()),
+                        ),
+                    ],
+                )
+            },
             Style::default().fg(sem.text.dim),
         ));
         lines.push(Line::from(spans));

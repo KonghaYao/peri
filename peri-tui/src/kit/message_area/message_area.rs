@@ -146,9 +146,9 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     let keepgoing_rect = hooks.use_state(|| Option::<(u16, u16, u16)>::None);
     // md 复制按钮屏幕点击区域（每帧更新，点击 handler 实时读取——同上）
     let copy_buttons = hooks.use_state(Arc::<Vec<CopyButtonHit>>::default);
-    // Mermaid「查看图」入口与当前选中的图（slot, fence 序号）。
+    // Mermaid「查看图」命中区 + Tab 选中动作（Mermaid/内联图片稳定身份）。
     let mermaid_actions = hooks.use_state(Arc::<Vec<MermaidActionHit>>::default);
-    let mermaid_action =
+    let action_selection =
         hooks.use_state(|| Option::<(usize, super::transcript_action::TranscriptAction)>::None);
     // Mermaid 帧横向视口：每帧命中（条拖拽/滚轮）与拖拽态、重绘 tick。
     let mermaid_h_hits = hooks.use_state(Arc::<Vec<MermaidHScrollHit>>::default);
@@ -323,7 +323,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         mermaid_actions,
         view_models,
         vm_caches,
-        mermaid_action,
+        action_selection,
     );
 
     super::mermaid_scroll::register_mermaid_hscroll_events(
@@ -383,7 +383,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         scrollbar_area,
         gesture,
         interaction_option,
-        mermaid_action,
+        action_selection,
         text_sel,
     );
 
@@ -411,7 +411,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         &mut hooks,
         interaction_option,
         vm_caches,
-        mermaid_action,
+        action_selection,
         mermaid_h_tick,
         scroll_state,
         follow_bottom,

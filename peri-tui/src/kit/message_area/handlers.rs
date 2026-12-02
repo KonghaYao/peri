@@ -187,7 +187,7 @@ pub(super) fn register_mermaid_action_click(
     actions: State<Arc<Vec<MermaidActionHit>>>,
     view_models: AtomState<ViewModelsSnapshot>,
     vm_caches: State<Vec<VmCacheSlot>>,
-    mermaid_action: State<Option<(usize, TranscriptAction)>>,
+    action_selection: State<Option<(usize, TranscriptAction)>>,
 ) {
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
         let Event::Mouse(mouse) = event else {
@@ -228,7 +228,7 @@ pub(super) fn register_mermaid_action_click(
             })
         });
         if identity == Some(hit.vm_hash) && still_same_fence {
-            *mermaid_action.write() = None;
+            *action_selection.write() = None;
             crate::kit::mermaid::select_action(None);
             super::inline_image_draw::select_action(None);
             crate::kit::mermaid::open_detail(
@@ -469,7 +469,7 @@ pub(super) fn register_entry_click(
     scrollbar_rect: Option<Rect>,
     gesture: State<Option<scroll::GesturePending>>,
     interaction_option: State<usize>,
-    mermaid_action: State<Option<(usize, TranscriptAction)>>,
+    action_selection: State<Option<(usize, TranscriptAction)>>,
     text_sel: State<TextSelection>,
 ) {
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
@@ -523,7 +523,7 @@ pub(super) fn register_entry_click(
         };
         tracing::trace!(target: "frozen_diag", slot, "click: hit entry, setting focus");
         *interaction_option.write() = 0;
-        *mermaid_action.write() = None;
+        *action_selection.write() = None;
         crate::kit::mermaid::select_action(None);
         super::inline_image_draw::select_action(None);
         // 持 VIEW_MODELS 写锁期间不再读其他可能被同一帧写入的 atom
@@ -619,21 +619,21 @@ pub(super) fn register_scroll_events(
 // Tab/←/→ 切换 pending interaction 选项、Enter 提交（§6.8）；Tab 也循环
 // 消息内图片动作；Esc 单层取消（退出导航）。仲裁见 focus_router::message_nav_accepts。
 use super::transcript_action::{
-    TranscriptAction, action_sequence, cycle_action, open_selected_image,
+    MessageNavPlan, TranscriptAction, action_sequence, open_selected_image, plan_message_nav,
 };
 
 pub(super) fn register_keyboard_nav(
     hooks: &mut Hooks,
     interaction_option: State<usize>,
     vm_caches: State<Vec<VmCacheSlot>>,
-    mermaid_action: State<Option<(usize, TranscriptAction)>>,
+    action_selection: State<Option<(usize, TranscriptAction)>>,
     h_tick: State<u64>,
     scroll_state: State<scroll::ScrollPos>,
     follow_bottom: State<bool>,
 ) {
     let option_state = interaction_option;
     let caches_state = vm_caches;
-    let action_state = mermaid_action;
+    let action_state = action_selection;
     let h_tick_state = h_tick;
     let scroll_for_action = scroll_state;
     let follow_for_action = follow_bottom;
@@ -757,43 +757,38 @@ pub(super) fn register_keyboard_nav(
                 }
                 // 消息导航态：Tab 按文档顺序循环选中「查看图」与可打开的内联图片
                 // （含等待编码/超预算的可读标签）。无焦点或无动作时放行给输入区。
-                if key.code == KeyCode::Tab
-                    && let Some(slot) = idx
-                {
-                    let sequence = caches_state
-                        .read()
-                        .get(slot)
-                        .map(action_sequence)
-                        .unwrap_or_default();
-                    if !sequence.is_empty() {
-                        let current = action_state
+                // 判定走 `plan_message_nav`（生产分派的纯函数，单测锁定 Tab 循环）；
+                // 选中身份是稳定的图片出现序号，重排后仍指向同一张图。
+                if key.code == KeyCode::Tab {
+                    let selection = idx.and_then(|slot| {
+                        action_state
                             .read()
                             .as_ref()
                             .filter(|(selected, _)| *selected == slot)
-                            .map(|(_, action)| *action);
-                        let next = cycle_action(&sequence, current);
-                        let next_key = match next {
-                            Some(TranscriptAction::Mermaid(index)) => caches_state
+                            .map(|(_, action)| (slot, *action))
+                    });
+                    let sequence = idx
+                        .and_then(|slot| {
+                            caches_state
+                                .read()
+                                .get(slot)
+                                .map(|cache| action_sequence(slot, cache))
+                        })
+                        .unwrap_or_default();
+                    if let MessageNavPlan::Select { slot, action } =
+                        plan_message_nav(key.code, idx, selection, &sequence)
+                    {
+                        let fence_key = match action {
+                            TranscriptAction::Mermaid(index) => caches_state
                                 .read()
                                 .get(slot)
                                 .and_then(|cache| cache.mermaid_fences.get(index))
                                 .map(|span| span.key.clone()),
-                            _ => None,
+                            TranscriptAction::Image(_) => None,
                         };
-                        let image_key = match next {
-                            Some(TranscriptAction::Image(index)) => caches_state
-                                .read()
-                                .get(slot)
-                                .and_then(|cache| cache.image_lines.get(index))
-                                .map(|info| super::inline_image_draw::InlineActionKey {
-                                    slot_index: slot,
-                                    logical_idx: info.logical_idx,
-                                }),
-                            _ => None,
-                        };
-                        *action_state.write() = next.map(|action| (slot, action));
-                        crate::kit::mermaid::select_action(next_key);
-                        super::inline_image_draw::select_action(image_key);
+                        *action_state.write() = Some((slot, action));
+                        crate::kit::mermaid::select_action(fence_key);
+                        super::inline_image_draw::select_action(action.image_key());
                         return EventResult::Consumed;
                     }
                 }
@@ -811,80 +806,75 @@ pub(super) fn register_keyboard_nav(
                         return EventResult::Consumed;
                     }
                     // 图动作优先于折叠：仅在选中项仍属于当前焦点 entry 时打开。
-                    if let Some(slot) = focused_slot {
-                        let selection = *action_state.read();
-                        match selection {
-                            // 内联图片（含可读标签）：与鼠标松手同一请求槽 + 阅读锚点。
-                            Some((selected_slot, action @ TranscriptAction::Image(_)))
-                                if selected_slot == slot =>
-                            {
-                                let follow = *follow_for_action.read();
-                                let scroll_y = scroll_for_action.read().offset();
-                                let focused_entry = FOCUSED_ENTRY.state().read().clone();
-                                let opened = {
-                                    let caches = caches_state.read();
-                                    open_selected_image(
-                                        slot,
-                                        action,
-                                        &caches,
-                                        scroll_y,
-                                        follow,
-                                        focused_entry.as_ref(),
-                                    )
-                                };
-                                *action_state.write() = None;
-                                super::inline_image_draw::select_action(None);
-                                if opened {
-                                    return EventResult::Consumed;
-                                }
-                                // 选中项已失效（图片被移除/列表变短）：清掉选择，
-                                // 继续走折叠/提交语义，不吞掉这次 Enter。
-                            }
-                            Some((selected_slot, TranscriptAction::Mermaid(index)))
-                                if selected_slot == slot =>
-                            {
-                                let target = caches_state
-                                    .read()
-                                    .get(slot)
-                                    .and_then(|cache| cache.mermaid_fences.get(index))
-                                    .map(|span| {
-                                        (
-                                            span.key.clone(),
-                                            std::sync::Arc::clone(&span.fence),
-                                            span.width,
-                                        )
-                                    });
-                                *action_state.write() = None;
-                                crate::kit::mermaid::select_action(None);
-                                super::inline_image_draw::select_action(None);
-                                if let Some((key, fence, width)) = target {
-                                    let vm_hash = {
-                                        let handle = VIEW_MODELS.state();
-                                        let snapshot = handle.read();
-                                        snapshot.items.get(slot).map(|vm| match vm {
-                                            TuiRenderUnit::TuiAssistantBubble(bubble) => {
-                                                TuiAssistantBubble::stable_identity_hash(
-                                                    &bubble.text,
-                                                    bubble.reasoning.as_ref(),
-                                                )
-                                            }
-                                            _ => vm.content_hash(),
-                                        })
-                                    };
-                                    if let Some(vm_hash) = vm_hash {
-                                        crate::kit::mermaid::open_detail(
-                                            key,
-                                            &fence,
-                                            width,
-                                            Some(slot),
-                                            Some(vm_hash),
-                                        );
-                                    }
-                                }
+                    // 判定与 Tab 共用 `plan_message_nav`（生产分派的纯函数）。
+                    let selection = *action_state.read();
+                    match plan_message_nav(KeyCode::Enter, focused_slot, selection, &[]) {
+                        // 内联图片（含可读标签）：与鼠标松手同一请求槽 + 阅读锚点。
+                        // 身份（条目 + 内容版本 + 图片序号）在当前缓存里解析不到时
+                        // 返回 false：清空选择，继续折叠语义，绝不打开同序号的他图。
+                        MessageNavPlan::OpenImage { slot, action } => {
+                            let follow = *follow_for_action.read();
+                            let scroll_y = scroll_for_action.read().offset();
+                            let focused_entry = FOCUSED_ENTRY.state().read().clone();
+                            let opened = {
+                                let caches = caches_state.read();
+                                open_selected_image(
+                                    slot,
+                                    action,
+                                    &caches,
+                                    scroll_y,
+                                    follow,
+                                    focused_entry.as_ref(),
+                                )
+                            };
+                            *action_state.write() = None;
+                            super::inline_image_draw::select_action(None);
+                            if opened {
                                 return EventResult::Consumed;
                             }
-                            _ => {}
                         }
+                        MessageNavPlan::OpenMermaid { slot, index } => {
+                            let target = caches_state
+                                .read()
+                                .get(slot)
+                                .and_then(|cache| cache.mermaid_fences.get(index))
+                                .map(|span| {
+                                    (
+                                        span.key.clone(),
+                                        std::sync::Arc::clone(&span.fence),
+                                        span.width,
+                                    )
+                                });
+                            *action_state.write() = None;
+                            crate::kit::mermaid::select_action(None);
+                            super::inline_image_draw::select_action(None);
+                            if let Some((key, fence, width)) = target {
+                                let vm_hash = {
+                                    let handle = VIEW_MODELS.state();
+                                    let snapshot = handle.read();
+                                    snapshot.items.get(slot).map(|vm| match vm {
+                                        TuiRenderUnit::TuiAssistantBubble(bubble) => {
+                                            TuiAssistantBubble::stable_identity_hash(
+                                                &bubble.text,
+                                                bubble.reasoning.as_ref(),
+                                            )
+                                        }
+                                        _ => vm.content_hash(),
+                                    })
+                                };
+                                if let Some(vm_hash) = vm_hash {
+                                    crate::kit::mermaid::open_detail(
+                                        key,
+                                        &fence,
+                                        width,
+                                        Some(slot),
+                                        Some(vm_hash),
+                                    );
+                                }
+                            }
+                            return EventResult::Consumed;
+                        }
+                        MessageNavPlan::Select { .. } | MessageNavPlan::Ignore => {}
                     }
                 }
                 // 读当前快照：对焦点 entry 应用切换。持 VIEW_MODELS 写锁期间

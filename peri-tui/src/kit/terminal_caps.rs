@@ -120,6 +120,29 @@ const ASCII_SYMBOLS: SymbolSet = SymbolSet {
     take_back: "<",
 };
 
+/// 测试钩子：临时切换 `TERMINAL_CAPS.graphics`，Drop 时还原。
+///
+/// 能力位是进程级 atom：渲染层按它决定「像素图片是否可能就绪」，因此涉及
+/// 图片标签/终态文案的渲染断言必须显式声明终端协议，不能依赖探测结果。
+#[cfg(test)]
+pub(crate) struct TestGraphicsCaps(TerminalCaps);
+
+#[cfg(test)]
+impl TestGraphicsCaps {
+    pub(crate) fn set(graphics: GraphicsProtocol) -> Self {
+        let saved = crate::kit::atoms::TERMINAL_CAPS.get();
+        crate::kit::atoms::TERMINAL_CAPS.set(TerminalCaps { graphics, ..saved });
+        Self(saved)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestGraphicsCaps {
+    fn drop(&mut self) {
+        crate::kit::atoms::TERMINAL_CAPS.set(self.0);
+    }
+}
+
 /// 按终端能力选择符号集：unicode 不可用时降级 ASCII（§4.1 降级表）。
 #[must_use]
 pub fn symbols(caps: &TerminalCaps) -> SymbolSet {
