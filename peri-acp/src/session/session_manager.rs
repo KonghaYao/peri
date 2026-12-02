@@ -320,7 +320,7 @@ impl AcpSession {
     ///
     /// 停驻 child 的保留消息必须经既有 `close_child_resources` 结算；只关闭本会话
     /// 任务 scope 会让 done child 的 passive MQ 行跨进程残留
-    /// （`docs/design/session-async-tasks.md` §7）。子资源失败与任务排空结果一并
+    /// （`docs/design/16-session-async-tasks.md`「Child 有界收尾」）。子资源失败与任务排空结果一并
     /// 上报，保留记录供退出重试。
     pub(crate) async fn close_resources(&self) -> bool {
         if let Some(mailbox) = &self.user_input_mailbox {

@@ -5,7 +5,7 @@
 //! 「本机接受的内容远端判成冲突」这类分叉。
 //!
 //! 边界：本模块不写库、不开事务，只给 SQL 文本与纯函数。写入的顺序与事务边界由各 adapter
-//! 自己保证（见 `docs/design/thread-mq.md` §5.4）。
+//! 自己保证（见 `docs/design/14-thread-mq.md`「Receive 与关闭」）。
 
 use peri_acp_types::session::{MqEntry, MqFilter, MqReceiveItemOutcome, MqReceiveStatus};
 use peri_acp_types::session::{MqHeader, MqWatermark};
@@ -27,7 +27,7 @@ pub(in crate::sessions) const SELECT_THREAD_MQ_BY_ID_SQL: &str =
 /// 收尾判定用：只读待发行的策略列，不解释正文。
 ///
 /// 行在 `thread_mq` 里就是「尚未移交」。工作意图收尾据此确认没有仍要求继续处理
-/// 的新工作（`docs/design/session-durability.md` §5.1）。
+/// 的新工作（`docs/design/17-session-durability.md`「准入与收尾」）。
 pub(in crate::sessions) const SELECT_THREAD_MQ_POLICIES_SQL: &str =
     "SELECT policy_json FROM thread_mq WHERE thread_id = $1";
 

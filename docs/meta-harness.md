@@ -1,6 +1,6 @@
 # MetaHarness：提示词与能力配置
 
-> 非权威使用指引。机制与契约以 [MetaHarness 设计](design/meta-harness.md) 为准；
+> 非权威使用指引。机制与契约以 [MetaHarness 设计](design/03-meta-harness.md) 为准；
 > 在线使用文档见 [文档站](https://konghayao.github.io/peri-cool/)。
 
 MetaHarness 通过 `settings.json` 的 `config.meta_harness` 配置系统提示词覆盖、
@@ -30,7 +30,7 @@ middleware 关闭与内置 Agent 定义策略。
 | 段落 ID = `true` | 用 `.peri/meta/<ID>.md` 整段替换；空正文移除该段 | `peri-acp-types/src/meta_harness.rs::SECTION_IDS` |
 | middleware 名 = `false` | 不装配该 middleware，工具、hook 与提示词贡献随之移除 | 同文件 `MIDDLEWARE_NAMES` |
 | builtin 能力名 = `false` | 关闭该会话的能力面；具体关闭范围按设计约束 | `peri-acp-types/src/builtin_mcp/v5.rs` 的 `BUILTIN_V5_CAPABILITIES` |
-| `BuiltInSubagents` = bool | 控制编译时内置 Agent 定义，默认开启 | [MetaHarness 设计](design/meta-harness.md) |
+| `BuiltInSubagents` = bool | 控制编译时内置 Agent 定义，默认开启 | [MetaHarness 设计](design/03-meta-harness.md) |
 
 `BuiltInSubagents: false` 不关闭项目/plugin agents、fork/resume 或 Agent 工具。
 覆盖不能创建已关闭 middleware 不再持有的段落。
@@ -55,11 +55,11 @@ MetaHarness 管理会话内的能力使用策略。安装外部 MCP、连接/授
 | 关闭内置能力的会话注入 | 对应 builtin 能力名，如 `web: false` |
 | 在配置层禁用内置 MCP | 对应 MCP 配置片段，如 `{"web": {"disabled": true}}` |
 | 全局关闭内置 MCP 注入 | `PERI_MCP_BUILTIN=off` |
-| 关闭 MCP 响应缓存 | `mcpCache` 或 `PERI_MCP_CACHE`，见 [缓存设计](design/mcp-cache.md) |
+| 关闭 MCP 响应缓存 | `mcpCache` 或 `PERI_MCP_CACHE`，见 [缓存设计](design/24-mcp-cache.md) |
 | 控制工具执行权限 | 会话工具视图、allowlist/disallowlist 与运行时审批 |
 
 普通策略关闭不销毁 pool 连接或后台调度。workspace 资源关闭、workflow 物理关闭等
-特例见 [关闭契约](design/meta-harness.md)；不要用实例是否仍显示在面板中判断注入是否开启。
+特例见 [关闭契约](design/03-meta-harness.md)；不要用实例是否仍显示在面板中判断注入是否开启。
 `PermissionMiddleware` 管理审批，`HumanInTheLoopMiddleware` 管理提问，两者独立。
 
 覆盖安全段落会改变模型的行为约束；关闭基础提示词 middleware 可得到空系统提示词。
@@ -67,6 +67,6 @@ MetaHarness 管理会话内的能力使用策略。安装外部 MCP、连接/授
 
 ## 进一步阅读
 
-- [MetaHarness 设计](design/meta-harness.md)：关闭闭包、冻结来源及配置规则。
-- [System Prompt 设计](design/system-prompt.md)：提示词冻结、缓存与安全边界。
+- [MetaHarness 设计](design/03-meta-harness.md)：关闭闭包、冻结来源及配置规则。
+- [System Prompt 设计](design/07-system-prompt.md)：提示词冻结、缓存与安全边界。
 - [MCP 生态参考](reference/mcp-ecosystem.md)：实例配置与连接生命周期。

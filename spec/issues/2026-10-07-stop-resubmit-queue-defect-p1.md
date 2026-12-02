@@ -10,7 +10,7 @@
 
 - 队列语义：支持 user input queue 的客户端里，普通文本提交**一律**先入持久草稿（staging），不直接执行——`peri-tui/src/kit/submit_consumer.rs:152` 在 `supports_user_input_queue()` 时走 `steer_state::enqueue`，只有 remote command 例外。
 - 发布语义：草稿在空闲时按 FIFO **逐条**发布，或由用户显式选择（单发/整批，`interrupt_current=true`）**整批原子**发布。loading 期间入队的内容因此天然停在「待发送」，这是设计行为，不是缺陷。
-- Stop 语义：取消当前 attempt、保留待办、只回收明确未被 Receive 领取的内容，并把控制状态置为 Paused（`docs/design/user-input-queue.md`、`peri-acp-types/src/session_resources/control.rs:149-160`）。
+- Stop 语义：取消当前 attempt、保留待办、只回收明确未被 Receive 领取的内容，并把控制状态置为 Paused（`docs/design/15-user-input-queue.md`、`peri-acp-types/src/session_resources/control.rs:149-160`）。
 - 缺陷范围：**Stop/Pause 之后的新提交**同样落入「待发送」，但没有任何自动路径再发布它。
 
 ## 缺陷链路（修复前）
@@ -29,8 +29,8 @@
 
 两份设计都规定「新提交可恢复」，实现只兑现了「立即发送」：
 
-- `docs/design/user-input-queue.md:54`——「用户再次提交、显式继续或立即发送可以恢复停止后的处理。」
-- `docs/design/rcra-message-activation.md:201`——「显式 Resume 或有明确恢复语义的新用户发送可解除暂停。」
+- [审计原文：用户待发输入第 54 行](https://github.com/KonghaYao/peri/blob/a08d477109eeda73a7cbf7f03d9fbaa1fa226e27/spec/issues/2026-10-07-stop-resubmit-queue-defect-p1.md#L32)——「用户再次提交、显式继续或立即发送可以恢复停止后的处理。」
+- [审计原文：Agent 执行循环第 201 行](https://github.com/KonghaYao/peri/blob/a08d477109eeda73a7cbf7f03d9fbaa1fa226e27/spec/issues/2026-10-07-stop-resubmit-queue-defect-p1.md#L33)——「显式 Resume 或有明确恢复语义的新用户发送可解除暂停。」
 
 即：缺陷不只是「少写了一个分支」，而是实现与既有设计契约不符。
 
@@ -76,7 +76,7 @@
 - 原 `staging_test.rs` 中的暂停/恢复用例迁出，共享 helper 提升为 `pub(super)`（拆分原因为 `STD-SIZE-001` 单文件 1000 行上限）。
 - E2E 新增「Stop 后直接提交新消息按新任务发送，无需显式单发」（`e2e/tests/smoke/steer-queue-live.test.ts`，文件共 6 例）。
 
-**文档回写**：`docs/design/user-input-queue.md:54`、`docs/design/rcra-message-activation.md:201` 补写「恢复由该条新发送带动，暂停之前入队的待办不因此自动发布」；`docs/code-index/peri-agent.md` 两处（路由表「用户待发送、立即发送与停止恢复」行、§持久 RCRA 与 SDK 准入）同步。
+**文档回写**：[审计原文：用户待发输入第 54 行、Agent 执行循环第 201 行](https://github.com/KonghaYao/peri/blob/a08d477109eeda73a7cbf7f03d9fbaa1fa226e27/spec/issues/2026-10-07-stop-resubmit-queue-defect-p1.md#L79) 补写「恢复由该条新发送带动，暂停之前入队的待办不因此自动发布」；`docs/code-index/peri-agent.md` 两处（路由表「用户待发送、立即发送与停止恢复」行、§持久 RCRA 与 SDK 准入）同步。
 
 ## 影响面与不变项
 

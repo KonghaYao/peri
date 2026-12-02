@@ -4,7 +4,7 @@
 - 状态：实现及轻量验证完成；已于 2026-10-08 合并主树为 `9df55f5c`，待用户真实使用验收
 - 基线：`554b324d`
 - 工作区：`/Users/konghayao/code/ai/peri-async-chain-fixes-20261008`
-- 权威契约：`docs/design/session-async-tasks.md`、`docs/design/rcra-message-activation.md`
+- 权威契约：`docs/design/16-session-async-tasks.md`、`docs/design/10-agent-loop.md`
 
 ## 授权及边界
 

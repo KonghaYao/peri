@@ -156,7 +156,7 @@ Without an explicit permission mode, the default is Bypass. Headless `-p` does n
 <summary><strong>Configuration & runtime notes</strong></summary>
 
 - Use `/login` to manage providers, `/model` to configure and select model profiles, and `/threads` to browse saved sessions.
-- By default, global settings are in `~/.peri/settings.json` and the local session database is `~/.peri/threads/threads.db`. Select different paths with `--config-file` and `--db-path`. See [configuration sources and precedence](docs/design/configuration-authority.md).
+- By default, global settings are in `~/.peri/settings.json` and the local session database is `~/.peri/threads/threads.db`. Select different paths with `--config-file` and `--db-path`. See [configuration sources and precedence](docs/design/02-configuration-authority.md).
 - For an external ACP client, run `peri --setup` once in a terminal if model settings are not ready. After setup exits, configure the client to launch `peri acp --cwd /path/to/project` as a stdio subprocess. Put global options such as `--config-file` before `acp`. The stdio entry starts in Bypass; the client can select a different permission mode for the session.
 - Workflows require Node.js. Extensions may need other dependencies.
 - Claude Code compatibility varies by feature. Caching depends on your provider and workload.
@@ -185,7 +185,7 @@ AI-assisted development, with human responsibility for review and release.
 See [verification gates](docs/standards/testing.md#test-gates-001)
 for the distinction between local hooks, ordinary CI, and release validation.
 
-[Repository guidance](CLAUDE.md) · [Architecture](docs/design/architecture.md) · [Code index](docs/code-index/) · [Standards](docs/standards/index.md) · [Testing](docs/standards/testing.md)
+[Repository guidance](CLAUDE.md) · [Architecture](docs/design/01-architecture.md) · [Code index](docs/code-index/) · [Standards](docs/standards/index.md) · [Testing](docs/standards/testing.md)
 
 </details>
 

@@ -106,13 +106,69 @@ class CatalogTests(unittest.TestCase):
 
     def test_inventory_missing_duplicate_and_disposition(self):
         inventory = self.root / "inventory.md"
-        inventory.write_text("| [contract](contract.md) | 保留 | 正文不变 |\n")
+        inventory.write_text("| [contract.md](contract.md) | 保留 | 正文不变 |\n")
         self.assertEqual(guard.inventory_errors(self.root, inventory, ["contract.md"]), [])
         self.assertTrue(guard.inventory_errors(self.root, inventory, ["other.md"]))
         inventory.write_text(inventory.read_text() * 2)
         self.assertTrue(any("duplicate" in e for e in guard.inventory_errors(self.root, inventory, [])))
-        inventory.write_text("| [contract](contract.md) | 保留 | |\n")
+        inventory.write_text("| [contract.md](contract.md) | 保留 | |\n")
         self.assertTrue(any("disposition" in e for e in guard.inventory_errors(self.root, inventory, [])))
+
+    def test_inventory_renumbering_preserves_baseline_key_and_checks_live_target(self):
+        inventory = self.root / "inventory.md"
+        row = "| [old.md](contract.md#exact) | 改写 | 已迁移 |\n"
+        inventory.write_text(row)
+        self.assertEqual(guard.inventory_errors(self.root, inventory, ["old.md"]), [])
+        changes = [
+            ("[old.md]", "[contract.md]", "missing baseline"),
+            ("contract.md#exact", "missing.md", "missing path"),
+            ("contract.md#exact", "contract.md#absent", "missing anchor"),
+            ("contract.md#exact", ".", "Markdown file"),
+            ("contract.md#exact", "https://example.invalid/x.md", "repository-local"),
+        ]
+        for before, after, error in changes:
+            with self.subTest(after=after):
+                inventory.write_text(row.replace(before, after))
+                self.assertTrue(any(error in e for e in guard.inventory_errors(self.root, inventory, ["old.md"])))
+
+    def test_inventory_retired_paths_require_baseline_absence_on_disk_and_annotation(self):
+        inventory = self.root / "inventory.md"
+        for disposition, note in [("删除", "基线中的历史路径"), ("保留", "#613 后已删除")]:
+            with self.subTest(note=note):
+                inventory.write_text(f"| `retired.md`（{note}） | {disposition} | 历史记录 |\n")
+                self.assertEqual(guard.inventory_errors(self.root, inventory, ["retired.md"]), [])
+                self.assertTrue(any("absent from baseline" in e for e in guard.inventory_errors(self.root, inventory, [])))
+                (self.root / "retired.md").touch()
+                self.assertTrue(any("still exists" in e for e in guard.inventory_errors(self.root, inventory, ["retired.md"])))
+                (self.root / "retired.md").unlink()
+        for document in ["`retired.md`", "retired.md", "`retired.md`（基线中的历史路径）"]:
+            inventory.write_text(f"| {document} | 保留 | 历史记录 |\n")
+            self.assertTrue(guard.inventory_errors(self.root, inventory, ["retired.md"]))
+
+    def test_design_navigation_allows_gaps_and_nested_reading_order(self):
+        design = self.root / "docs/design"
+        design.mkdir(parents=True)
+        (design / "README.md").write_text("[章](01-overview.md)")
+        self.assertTrue(guard.design_layout_errors(self.root))
+        (design / "01-overview.md").write_text("[专题](10-topic.md) · [外部](../../contract.md)")
+        (design / "10-topic.md").write_text("[返回](README.md)")
+        self.assertEqual(guard.design_layout_errors(self.root), [])
+        (design / "01-other.md").write_text("")
+        errors = guard.design_layout_errors(self.root)
+        self.assertTrue(any("duplicate number 01" in e for e in errors))
+        self.assertTrue(any("unreachable from README.md: 01-other.md" in e for e in errors))
+
+    def test_design_navigation_stays_within_design(self):
+        design = self.root / "docs/design"
+        design.mkdir(parents=True)
+        (design / "README.md").write_text("[外部](../../contract.md) [旧章](01-removed.md)")
+        (self.root / "contract.md").write_text("[间接引用](docs/design/02-topic.md)")
+        (design / "02-topic.md").write_text("")
+        (design / "unversioned.md").write_text("")
+        errors = guard.design_layout_errors(self.root)
+        self.assertTrue(any("missing document" in e for e in errors))
+        self.assertTrue(any("unreachable from README.md: 02-topic.md" in e for e in errors))
+        self.assertTrue(any("expected NN-slug.md: unversioned.md" in e for e in errors))
 
     def test_unrated_requires_explicit_rating_gap(self):
         self.write(self.row.replace("L1", "U"))

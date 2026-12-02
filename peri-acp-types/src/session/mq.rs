@@ -2,7 +2,7 @@
 //!
 //! 这些类型是 `SessionResources` 的 MQ 行为面与业务侧之间唯一的形状：业务方拿不到
 //! SQL、表行或事务，存储 adapter 也不解释业务语义。字段与
-//! `docs/design/thread-mq.md` §3 的列一一对应——`enqueued_at` 只出现在
+//! `docs/design/14-thread-mq.md`「队列中的数据」所列字段一一对应——`enqueued_at` 只出现在
 //! [`MqEntry`]/[`MqWatermark`]（存储生成），[`MqInput`] 里没有这个位置。
 //!
 //! 术语：
@@ -314,7 +314,7 @@ pub struct MqSendItemOutcome {
 
 /// 一次显式发送的逐项结论。
 ///
-/// 发送不写历史、不生成本地回执（`docs/design/thread-mq.md` §5.3）；移交只能由 Receive
+/// 发送不写历史、不生成本地回执（`docs/design/14-thread-mq.md`「显式发送」）；移交只能由 Receive
 /// 完成，因此「已移交」必须有存储事实支撑，超时只报告 `Accepted`。
 #[derive(Debug, Clone, Default)]
 pub struct MqSendOutcome {
@@ -381,7 +381,7 @@ pub type ReceiveGate = (
 
 /// 持久 MQ 的事实操作面：业务门面的**唯一**事实来源。
 ///
-/// 实现必须满足 `SessionResources` 的 MQ 语义（`docs/design/thread-mq.md` §5）：
+/// 实现必须满足 `SessionResources` 的 MQ 语义（`docs/design/14-thread-mq.md`「存储提交边界」）：
 /// 入队判定顺序「历史 → MQ → 条件插入」，Receive 是原子移交，取消物理删除行。
 /// 门面只在内存里保留唤醒信号与运行期发送选择，不复制任何行。
 #[async_trait]

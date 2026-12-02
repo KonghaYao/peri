@@ -20,8 +20,8 @@ publication probe 可以支持结构与局部行为结论，不能确认现场 C
 
 已经存在的 50ms 流式合帧、lazy projection、Arc 正文、增量 Markdown、slot-local
 wrap map、后台流节流和详情持久缓存必须保留；不将旧审计中的已修问题重新登记。
-现行设计以 [TUI 数据流](../../docs/design/tui-acp-data-flow.md)和
-[流式 Markdown 性能设计](../../docs/design/tui-streaming-markdown-performance.md)为准。
+现行设计以 [TUI 数据流](../../docs/design/50-tui-data-flow.md)和
+[流式 Markdown 性能设计](../../docs/design/53-tui-streaming-markdown.md)为准。
 第 2 节保留重构前审查快照；目标及关闭条件不因阶段交付自动视为全部达成。
 
 ## 2. Astra 裁决与现行证据
@@ -164,7 +164,7 @@ git diff --check
 ## 8. 文档路由与本轮交付
 
 实施影响结构时同步 `peri-tui/CLAUDE.md`、`docs/code-index/peri-tui.md` 与
-`docs/design/tui-streaming-markdown-performance.md`；协议/能力改变再核对 TUI 数据流设计和
+`docs/design/53-tui-streaming-markdown.md`；协议/能力改变再核对 TUI 数据流设计和
 architecture contracts。现行设计已同步持久索引、共享缓存、预算例外与 ACP 能力入口，
 不得将未完成的性能采样写成设计保证。
 阶段进度与性能记录留在本 issue，关闭前按 `DOC-HISTORY-001` 收口，不复制到权威设计。

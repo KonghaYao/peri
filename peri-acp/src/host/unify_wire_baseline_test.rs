@@ -2,7 +2,7 @@
 //! JSON 形态（批 3 后 stdio 并入 `run_acp_server` 单一路径，本文件作为 wire
 //! 回归基线保留）。
 //!
-//! 背景（docs/design/acp-host-unify.md §8.3）：`dispatch::build_available_commands_update`
+//! 协议出口（见 `docs/design/40-acp-protocol.md`）：`dispatch::build_available_commands_update`
 //! 与 `dispatch::build_initialize_response` 是 TUI/notify 与 stdio **共享**的
 //! 单一实现（统一后 stdio 经 `StdioTransport` 走同一发射面）。通知外层封装的
 //! 唯一参照是 schema typed `SessionNotification` 序列化（agent-client-protocol-

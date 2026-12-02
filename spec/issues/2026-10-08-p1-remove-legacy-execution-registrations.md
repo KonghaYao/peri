@@ -7,8 +7,10 @@
 
 关联文档：
 - 实施计划（本 issue 的操作面）：[2026-10-08-remove-legacy-execution-registrations-plan.md](2026-10-08-remove-legacy-execution-registrations-plan.md)
-- 冲突的两份设计（须择一，见 §1 第 2 条）：`docs/design/session-id-environment.md` §3.2（现行设计，身份含对象证据）与 `docs/design/storage-v2-machine-workspace-session.md` §3（已批准目标设计，身份为 `(machine_id, path)`）
+- 冲突的两份设计（须择一，见 §1 第 2 条）：[审计原文：会话身份](https://github.com/KonghaYao/peri/blob/a08d477109eeda73a7cbf7f03d9fbaa1fa226e27/spec/issues/2026-10-08-p1-remove-legacy-execution-registrations.md#L10) §3.2（现行设计，身份含对象证据）与 [审计原文：工作区与存储](https://github.com/KonghaYao/peri/blob/a08d477109eeda73a7cbf7f03d9fbaa1fa226e27/spec/issues/2026-10-08-p1-remove-legacy-execution-registrations.md#L10) §3（已批准目标设计，身份为 `(machine_id, path)`）
 - 结构基线：当时的执行恢复 schema 审查（其「保留该表」的结论由本 issue 取代；原文见 Git 历史）
+
+文中的旧章节和行号定位当时的工作树记录；当前归属见[会话身份](../../docs/design/11-session-identity.md)与[工作区和会话存储](../../docs/design/12-session-storage.md)。
 
 ## 1. 问题
 
@@ -27,10 +29,10 @@
 
 1. **双身份空间并存**。同一工作区可能有两个 ID，归属判定要跨两表拼接，例如 `validate_binding_relation_on`（`workspace.rs:419-448`）先用登记行的 `root` 再去 `workspaces` 查 owner。
 2. **两份设计并存且互相冲突，实现同时承载两者**。
-   - `docs/design/session-id-environment.md`（README 列为**现行设计**）§3.2 规定登记表就是身份权威：登记键是 `(canonical locator, 文件对象证据)`，「登记表允许同一路径有多个文件对象……各自得到新的 `ProjectId` 与 `WorkspaceId`」（第 116–118 行），第 124 行「工作区身份取 canonical root 路径加上该目录自身的文件对象证据」，第 42 行并明说「`ResolvedWorkspace` 区分归属身份与本机发现登记」。这与 `legacy_execution_registrations` 的 `UNIQUE(root, root_identity)` 和 `ResolvedWorkspace` 的双 ID 完全对应——**双 ID 是现行设计的意图，不是未完成的迁移**。
-   - `docs/design/storage-v2-machine-workspace-session.md`（README 列为**已批准目标设计**）§3 第 115–149 行规定相反的目标态：`workspaces` 以 `(machine_id, path)` 为归属键，`root`/`root_identity`/`discovery` **不再决定 Workspace 身份**，绑定需要 Workspace ID 时从 thread 读取。
+   - [审计原文：会话身份](https://github.com/KonghaYao/peri/blob/a08d477109eeda73a7cbf7f03d9fbaa1fa226e27/spec/issues/2026-10-08-p1-remove-legacy-execution-registrations.md#L30)（README 列为**现行设计**）§3.2 规定登记表就是身份权威：登记键是 `(canonical locator, 文件对象证据)`，「登记表允许同一路径有多个文件对象……各自得到新的 `ProjectId` 与 `WorkspaceId`」（第 116–118 行），第 124 行「工作区身份取 canonical root 路径加上该目录自身的文件对象证据」，第 42 行并明说「`ResolvedWorkspace` 区分归属身份与本机发现登记」。这与 `legacy_execution_registrations` 的 `UNIQUE(root, root_identity)` 和 `ResolvedWorkspace` 的双 ID 完全对应——**双 ID 是现行设计的意图，不是未完成的迁移**。
+   - [审计原文：工作区与存储](https://github.com/KonghaYao/peri/blob/a08d477109eeda73a7cbf7f03d9fbaa1fa226e27/spec/issues/2026-10-08-p1-remove-legacy-execution-registrations.md#L31)（README 列为**已批准目标设计**）§3 第 115–149 行规定相反的目标态：`workspaces` 以 `(machine_id, path)` 为归属键，`root`/`root_identity`/`discovery` **不再决定 Workspace 身份**，绑定需要 Workspace ID 时从 thread 读取。
    - 实现同时满足了两者的一半：`workspaces` 按 `(machine_id, path)` 建，登记表按 `(root, root_identity)` 建。
-3. **文档漂移**。`docs/design/storage-v2-machine-workspace-session.md:306` 把它描述为「仅本机迁移辅助；Turso 模式不访问该表或本地库」，但远端建表清单同样包含它（`remote/session_shape_test.rs:180`），且远端迁移在 `schema_v12_upgrade.rs:255` 用它回填 `discovery_snapshot`。
+3. **文档漂移**。[审计原文：工作区与存储第 306 行](https://github.com/KonghaYao/peri/blob/a08d477109eeda73a7cbf7f03d9fbaa1fa226e27/spec/issues/2026-10-08-p1-remove-legacy-execution-registrations.md#L33) 把它描述为「仅本机迁移辅助；Turso 模式不访问该表或本地库」，但远端建表清单同样包含它（`remote/session_shape_test.rs:180`），且远端迁移在 `schema_v12_upgrade.rs:255` 用它回填 `discovery_snapshot`。
 
 因此本次不是「清理未完成的迁移」，而是一次**已批准设计的契约变更**：按 `STD-INDEX-002`，须先由用户裁决采用哪一份设计，再同步实现、测试与两份设计文档。
 

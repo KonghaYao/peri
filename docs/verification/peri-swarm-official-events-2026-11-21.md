@@ -19,7 +19,7 @@
 | `peri-swarm/src/http/request.rs` | `SubmitEventBody` 增加可选 `events`；`attachments`/`pluginSelections` 改为 `Option` 以区分“缺失”与 `[]`（`present_vec` 仍拒绝显式 `null`）；`resolve_submission` 在 `events` 出现时分派到官方信封解析器；新增事件/message/content 三层显式校验与字段路径诊断 |
 | `peri-swarm/src/http/request_test.rs` | 新增 11 个单测（成功映射、key 复用、无 key 生成 UUIDv7、原生路径仍要求 inputId、多事件、多 message、`input_image` 下标、未知事件类型/字段、原生字段混用、空白输入） |
 | `peri-swarm/tests/http_contract_test.rs` | 新增 3 个集成测试（带 key → `202` 且 items 文本正确；无 key → `202`；未知事件类型 → `400`）；现有原生 events 断言未改 |
-| `docs/design/peri-swarm.md` | §4.1 路由表、约定、§4.2、§4.4 补官方信封与幂等 carve-out |
+| [旧版 Swarm 托管宿主](https://github.com/KonghaYao/peri/blob/1cbf7141db0e60452f1254b49daa84a86b7957c0/docs/design/peri-swarm.md#L87) | §4.1 路由表、约定、§4.2、§4.4 补官方信封与幂等 carve-out |
 | `docs/reference/feature-catalog.md` | `F-SWARM-004` 描述补充官方信封单条 message |
 | `docs/verification/feature-acceptance.md` | `F-SWARM-004` 证据列追加本记录 |
 

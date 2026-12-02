@@ -8,7 +8,6 @@ Repository-wide findings are diagnostics, not proof that external links work.
 import argparse
 import html
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -66,18 +65,26 @@ def anchors(text):
     return result
 
 
-def destination_error(root, source, destination, require_local=False):
+def local_target(root, source, url_path):
+    path = unquote(url_path)
+    if not path:
+        return source.resolve()
+    if path.startswith("/"):
+        return (root / path.lstrip("/")).resolve()
+    return (source.parent / path).resolve()
+
+
+def destination_error(root, source, destination, require_local=False, require_markdown_file=False):
     parsed = urlsplit(destination)
     if parsed.scheme or parsed.netloc:
         return "authority must be a repository-local path" if require_local else None
-    target = (root / unquote(parsed.path).lstrip("/")) if parsed.path.startswith("/") else (source.parent / unquote(parsed.path))
-    if not parsed.path:
-        target = source
-    target = target.resolve()
+    target = local_target(root, source, parsed.path)
     if not target.is_relative_to(root.resolve()):
         return "destination escapes repository"
     if not target.exists():
         return "missing path"
+    if require_markdown_file and (not parsed.path or target.suffix.lower() != ".md" or not target.is_file()):
+        return "destination must name a Markdown file"
     if parsed.fragment and target.suffix.lower() == ".md":
         if unquote(parsed.fragment) not in anchors(target.read_text()):
             return "missing anchor"
@@ -185,26 +192,42 @@ def scan(root):
 
 
 def inventory_errors(root, inventory, expected):
-    errors, seen = [], set()
-    for line in prose(inventory.read_text()).splitlines():
-        if not line.startswith("| ["):
+    baseline, seen, errors = set(expected), set(), []
+    for number, line in enumerate(prose(inventory.read_text()).splitlines(), 1):
+        if not line.startswith("|"):
             continue
         fields = [cell.strip() for cell in line.strip("|").split("|")]
-        targets = links(fields[0])
-        if len(targets) != 1 or len(fields) != 3:
-            errors.append("inventory: malformed row")
+        if fields == ["文档", "处置", "理由与结果"] or all(re.fullmatch(r"[: -]+", cell) for cell in fields):
             continue
-        path = os.path.relpath(os.path.normpath(inventory.parent / unquote(urlsplit(targets[0]).path)), root)
-        if path in seen:
-            errors.append(f"inventory: duplicate path {path}")
-        seen.add(path)
-        if fields[1] not in {"保留", "改写", "合并", "归档", "删除"} or not fields[2]:
-            errors.append(f"inventory: missing disposition/reason {path}")
-        if fields[1] != "删除":
-            error = destination_error(root, inventory, targets[0], require_local=True)
+        at = f"inventory:{number}"
+        if len(fields) != 3:
+            errors.append(f"{at}: malformed row")
+            continue
+        document, disposition, reason = fields
+        link = re.fullmatch(r"\[([^\]]+)\]\(([^\s)]+)\)", document)
+        retired = re.fullmatch(r"`([^`]+)`（(基线中的历史路径|#[0-9]+ 后已删除)）", document)
+        if link:
+            path, href = link.groups()
+            error = destination_error(root, inventory, href, require_local=True, require_markdown_file=True)
             if error:
-                errors.append(f"inventory: {error}: {path}")
-    errors.extend(f"inventory: missing baseline document {path}" for path in sorted(set(expected) - seen))
+                errors.append(f"{at}: {error}: {href}")
+        elif retired:
+            path, annotation = retired.groups()
+            if path not in baseline:
+                errors.append(f"{at}: deleted path absent from baseline: {path}")
+            elif (root / path).exists() or (root / path).is_symlink():
+                errors.append(f"{at}: historical path still exists: {path}")
+            if annotation == "基线中的历史路径" and disposition != "删除":
+                errors.append(f"{at}: historical entry needs deletion disposition or later deletion issue: {path}")
+        else:
+            errors.append(f"{at}: expected a document link or annotated deletion: {document}")
+            continue
+        if path in seen:
+            errors.append(f"{at}: duplicate path {path}")
+        seen.add(path)
+        if disposition not in {"保留", "改写", "合并", "归档", "删除"} or not reason:
+            errors.append(f"{at}: missing disposition/reason {path}")
+    errors.extend(f"inventory: missing baseline document {path}" for path in sorted(baseline - seen))
     return errors
 
 
@@ -223,13 +246,56 @@ def check_inventory(root):
     return inventory_errors(root, inventory, expected)
 
 
+def design_layout_errors(root):
+    design = (root / "docs/design").resolve()
+    index = design / "README.md"
+    if not index.is_file():
+        return ["design: missing docs/design/README.md"]
+    documents = set(design.rglob("*.md"))
+    if documents == {index}:
+        return ["design: no numbered chapters"]
+    errors, numbers = [], {}
+    for path in sorted(documents - {index}):
+        chapter = re.fullmatch(r"([0-9]{2})-[a-z0-9]+(?:-[a-z0-9]+)*\.md", path.name)
+        if not chapter or path.parent != design:
+            errors.append(f"design: expected NN-slug.md: {path.relative_to(design)}")
+            continue
+        number = chapter[1]
+        if number in numbers:
+            errors.append(f"design: duplicate number {number}: {numbers[number]} and {path.name}")
+        numbers[number] = path.name
+
+    visited, pending = set(), [index]
+    while pending:
+        source = pending.pop()
+        if source in visited:
+            continue
+        visited.add(source)
+        for link in links(source.read_text()):
+            parsed = urlsplit(link)
+            if parsed.scheme or parsed.netloc:
+                continue
+            target = local_target(root, source, parsed.path)
+            if target in documents:
+                pending.append(target)
+            elif target.is_relative_to(design) and target.suffix == ".md":
+                errors.append(f"design: missing document: {source.name} -> {link}")
+    errors.extend(f"design: unreachable from README.md: {path.relative_to(design)}" for path in sorted(documents - visited))
+    return errors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--inventory", action="store_true", help="check baseline authority inventory coverage")
     parser.add_argument("--scan-links", action="store_true", help="report all tracked Markdown link findings as JSON; exit nonzero on findings")
     args = parser.parse_args()
-    result = scan(args.root) if args.scan_links else (check_inventory(args.root) if args.inventory else validate(args.root))
+    if args.scan_links:
+        result = scan(args.root)
+    elif args.inventory:
+        result = check_inventory(args.root)
+    else:
+        result = validate(args.root) + design_layout_errors(args.root)
     if args.scan_links:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     elif result:

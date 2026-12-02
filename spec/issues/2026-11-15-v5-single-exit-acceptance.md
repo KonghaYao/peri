@@ -4,7 +4,7 @@
 >
 > 基线：`origin/main` `fa297dd7b`（#428 v5 async 默认已并入）之上的收尾分支；裁决 [#409](https://github.com/KonghaYao/peri/issues/409)；静态审计见 [2026-11-15-v5-builtin-single-exit-audit.md](2026-11-15-v5-builtin-single-exit-audit.md)。
 >
-> 设计事实源：[MCP v5 单出口目标设计](../../docs/design/mcp-v5-single-exit.md)；配置规则见 [配置权威面](../../docs/design/configuration-authority.md)；关闭规则见 `ARC-CAPABILITY-CLOSURE-001`；命名与工具规则见 `ARC-TOOLS-001`。本 spec 只记录实施范围、验收矩阵与未验证项，不复制设计正文。
+> 设计事实源：[MCP v5 单出口目标设计](../../docs/design/23-mcp-builtin-routing.md)；配置规则见 [配置权威面](../../docs/design/02-configuration-authority.md)；关闭规则见 `ARC-CAPABILITY-CLOSURE-001`；命名与工具规则见 `ARC-TOOLS-001`。本 spec 只记录实施范围、验收矩阵与未验证项，不复制设计正文。
 
 ## 1. 范围与门禁
 
@@ -17,7 +17,7 @@
 
 | #409 条 | 要求 | 落点 | 状态 |
 | --- | --- | --- | --- |
-| §10.2 | 明确取代 v4「最小隔离单位 = builtin 实例」条款，并记录到 `docs/design/` | [mcp-v5-single-exit.md §1.2](../../docs/design/mcp-v5-single-exit.md#12-取代的-v4-条款)、`mcp-adaptation-v4-part-1.md` 文首取代关系 | 设计门槛完成 |
+| §10.2 | 明确取代 v4「最小隔离单位 = builtin 实例」条款，并记录到 `docs/design/` | [取代的 v4 条款](../../docs/design/23-mcp-builtin-routing.md#12-取代的-v4-条款)、[MCP 准入说明](../../docs/design/22-mcp-admission.md) | 设计门槛完成 |
 | §10.3 | 给出能力开关 presence/absence 验收矩阵与迁移回滚路径 | 本 spec §3、§4、§5；设计 §4、§7 | 设计门槛完成；运行未验证 |
 | §10.4 | 补齐 workspace 代理契约与 wire-level 测试清单 | 设计 §2.4；本 spec V5-W | 契约完成；wire 测试未执行 |
 

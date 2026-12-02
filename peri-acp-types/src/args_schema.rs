@@ -1,5 +1,4 @@
-//! 命令参数 schema 契约（设计 docs/design/command-system.md §73「Execution 层」：
-//! ArgsSchema 完整模型，投影协议成员 §85 `args?`）。
+//! 命令参数 schema 及其可选 `args` 投影；执行契约见 `docs/design/27-command-system.md`。
 //!
 //! 模型第一版即完整——TUI 补全 / 校验器依赖其形状，残缺模型是破坏性变更；
 //! wire 投影经 `_meta` 通道携带本模型，序列化形态（externally tagged + 字段
@@ -7,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 命令参数 schema（设计 §73：`{ positionals, named, flags }`，serde 完整模型）。
+/// 命令参数 schema（参数契约：`{ positionals, named, flags }`，serde 完整模型）。
 ///
 /// 三个维度全部可选（缺省 = 空），`serde` 默认值保证 wire 兼容：
 /// 旧投影不含 args 字段时反序列化即得全默认。
@@ -39,7 +38,7 @@ pub struct ArgSpec {
     pub description: Option<String>,
 }
 
-/// 参数值类型（设计 §73：String | Int | Choice | Path）。
+/// 参数值类型（参数契约：String | Int | Choice | Path）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ArgKind {
     /// 自由文本。
@@ -47,9 +46,9 @@ pub enum ArgKind {
     /// 整数。
     Int,
     /// 枚举候选（TUI 补全 / 校验器依赖；空候选列表 = 运行时由 handler
-    /// 补充候选——设计 §73 未定义，此语义为本阶段定案，Phase 5 解析器沿用）。
+    /// 补充候选——解析与投影沿用同一语义）。
     Choice(Vec<String>),
-    /// 文件路径（第一版校验存在性，补全留待 TUI 能力，设计 §73）。
+    /// 文件路径（第一版校验存在性，补全留待 TUI 能力）。
     Path,
 }
 
@@ -80,7 +79,7 @@ pub struct ParsedArgs {
 }
 
 /// 单参数值校验（String 恒过；Int 解析；Choice 枚举；Path 存在性——
-/// 设计 §73「第一版 Positional / Named / Flag + Choice 校验，Path 校验
+/// 当前解析器支持「 Positional / Named / Flag + Choice 校验，Path 校验
 /// 存在性」；Choice 空候选列表 = 运行时由 handler 补充候选，跳过校验）。
 fn validate_arg_value(spec: &ArgSpec, value: &str) -> Result<(), String> {
     match &spec.kind {
@@ -111,7 +110,7 @@ fn validate_arg_value(spec: &ArgSpec, value: &str) -> Result<(), String> {
 }
 
 impl ArgsSchema {
-    /// 按声明解析参数文本（设计 §73「解析器分阶段实现，第一版 Positional /
+    /// 按声明解析参数文本（当前解析器支持「 Positional /
     /// Named / Flag + Choice 校验」；Phase 5 Step 6 拦截层统一调用）。
     ///
     /// 词法约定：`split_whitespace` 切分（与注册表 [`crate::command_registry::CommandRegistry::resolve`]

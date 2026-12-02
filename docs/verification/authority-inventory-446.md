@@ -6,8 +6,7 @@
 范围：基线跟踪的根 Markdown、全部 docs Markdown、npm 包文档、两层内 crate/MCP README 与构建指引；
 包含声明权威的设计，也登记参考、代码索引、证据以防其被误用为权威。
 旧过程 `spec/issues/` 由活跃工单与 Git 历史管理，不将所有历史叙事提升成契约。
-本轮不移动有效设计、不复制包内设计。保留表示实际保留原位置；改写表示已修改正文。
-没有为凑处置类型删除有效设计。新功能表与验收映射不属于基线旧文档清单。
+表中「文档」显示基线时的仓库路径，链接指向当前正文；后续重编文件名只更新链接目标。处置与理由记录盘点当时的结论。已经移除的文件保留原路径和删除说明；盘点后删除的条目注明关联工单。新功能表与验收映射不属于基线旧文档清单。
 
 契约唯一位置：长期不变量归 standards，各领域具体方案归 design/包内 DESIGN；
 根、README、code-index 只导航，verification 只记证据。此表不新增运行时 owner/启用映射。
@@ -45,46 +44,46 @@
 | `docs/code-index/peri-wasm.md`（#613 后已删除） | 保留 | 「peri-wasm 代码索引」仅定位实现入口，不授予新增控制权威。 |
 | [docs/code-index/peri-workflow.md](../code-index/peri-workflow.md) | 保留 | 「peri-workflow 代码索引」仅定位实现入口，不授予新增控制权威。 |
 | [docs/design/README.md](../design/README.md) | 改写 | 补 Session Durability 与专用装配路由，限定旧执行恢复边界。 |
-| [docs/design/acp-mcp-control.md](../design/acp-mcp-control.md) | 保留 | 保留「ACP MCP 运行控制」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/architecture.md](../design/architecture.md) | 保留 | 保留「Perihelion 总体架构」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/beta-flags.md](../design/beta-flags.md) | 保留 | 保留「Beta Flag 系统」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/command-system.md](../design/command-system.md) | 保留 | 保留「Command 系统权威架构」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/configuration-authority.md](../design/configuration-authority.md) | 保留 | 保留「配置权威面」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/git-watch-middleware.md](../design/git-watch-middleware.md) | 保留 | 保留「Git Watch（git ref 变化提醒）」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/interaction-brokers.md](../design/interaction-brokers.md) | 保留 | 保留「交互 Broker 与审批、问答设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/mcp-adaptation-v4-part-1.md](../design/mcp-adaptation-v4-part-1.md) | 保留 | 保留「MCP 适配清单（v4-part-1）」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/mcp-cache.md](../design/mcp-cache.md) | 保留 | 保留「MCP 响应缓存策略」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/mcp-multiplexing.md](../design/mcp-multiplexing.md) | 保留 | 保留「MCP 透传信道设计（单 ACP 连接上的多路数据分离）· 定稿」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/mcp-v5-single-exit.md](../design/mcp-v5-single-exit.md) | 保留 | 保留「MCP v5：builtin 单出口目标设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/message-transcript.md](../design/message-transcript.md) | 保留 | 保留「会话消息与 Transcript 架构设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/meta-control.md](../design/meta-control.md) | 保留 | 保留「Peri Meta 数据访问」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/meta-harness.md](../design/meta-harness.md) | 保留 | 保留「MetaHarness 设计 — 提示词段落替换与 middleware 卸载」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/micro-compact.md](../design/micro-compact.md) | 保留 | 保留「Micro Compact：可回查的模型视图投影」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/middleware-system.md](../design/middleware-system.md) | 保留 | 保留「Middleware 系统设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/model-adapters.md](../design/model-adapters.md) | 保留 | 保留「Model Adapter 架构设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/monitor-mcp.md](../design/monitor-mcp.md) | 保留 | 保留「MonitorMCP（command source 监控）」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/peri-acp-protocol.md](../design/peri-acp-protocol.md) | 保留 | 保留「peri-acp 协议设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/peri-sdk-chat.md](../design/peri-sdk-chat.md) | 保留 | 保留「Peri SDK Chat 架构」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/rcra-message-activation.md](../design/rcra-message-activation.md) | 保留 | 保留「RCRA 消息、执行与历史会话加载」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/serverless-execution-identity.md](../design/serverless-execution-identity.md) | 保留 | 保留「Serverless 执行环境身份」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/session-async-tasks.md](../design/session-async-tasks.md) | 改写 | 限定不恢复旧任务目录，回链工作意图新运行，纠正 async-only 来源。 |
-| [docs/design/session-durability.md](../design/session-durability.md) | 改写 | 前置 MQ 改仓库链接；sync 限历史迁移；实施/仿真记录分离至 active 验收追踪。 |
-| [docs/design/session-id-environment.md](../design/session-id-environment.md) | 保留 | 保留「会话身份、工作区归属与恢复」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/storage-v2-machine-workspace-session.md](../design/storage-v2-machine-workspace-session.md) | 保留 | 保留「存储 v2：Machine → Workspace → Session」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/system-prompt.md](../design/system-prompt.md) | 保留 | 保留「System Prompt 构建系统设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/system-reminder.md](../design/system-reminder.md) | 保留 | 保留「System Reminder 协议设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/thread-mq.md](../design/thread-mq.md) | 保留 | 保留「Thread MQ：统一持久收件箱与 Rust 操作接口」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/time-runtime.md](../design/time-runtime.md) | 保留 | 保留「时间能力边界」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/tool-system.md](../design/tool-system.md) | 保留 | 保留「工具系统架构设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/tui-acp-data-flow.md](../design/tui-acp-data-flow.md) | 保留 | 保留「TUI 与 ACP 数据流」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/tui-chat-workbench.md](../design/tui-chat-workbench.md) | 保留 | 保留「TUI Chat 与 Tool Activity Workbench 目标设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/tui-panel-architecture.md](../design/tui-panel-architecture.md) | 改写 | 修正组件拆分后的代码落点，保留面板业务边界。 |
-| [docs/design/tui-streaming-markdown-performance.md](../design/tui-streaming-markdown-performance.md) | 保留 | 保留「TUI 流式 Markdown 性能设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/tui-subagent-activity.md](../design/tui-subagent-activity.md) | 保留 | 保留「TUI SubAgent 活动行设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/ultra-adlc.md](../design/ultra-adlc.md) | 保留 | 保留「Ultra-ADLC 设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/user-input-queue.md](../design/user-input-queue.md) | 保留 | 保留「用户待发送队列」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/workflow-mcp.md](../design/workflow-mcp.md) | 保留 | 保留「Workflow as MCP 设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| [docs/design/workflow.md](../design/workflow.md) | 保留 | 保留「Workflow 系统设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/acp-mcp-control.md](../design/42-acp-mcp-control.md) | 保留 | 保留「ACP MCP 运行控制」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/architecture.md](../design/01-architecture.md) | 保留 | 保留「Perihelion 总体架构」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/beta-flags.md](../design/05-beta-flags.md) | 保留 | 保留「Beta Flag 系统」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/command-system.md](../design/27-command-system.md) | 保留 | 保留「Command 系统权威架构」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/configuration-authority.md](../design/02-configuration-authority.md) | 保留 | 保留「配置权威面」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/git-watch-middleware.md](../design/09-git-watch-middleware.md) | 保留 | 保留「Git Watch（git ref 变化提醒）」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/interaction-brokers.md](../design/43-interaction-brokers.md) | 保留 | 保留「交互 Broker 与审批、问答设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/mcp-adaptation-v4-part-1.md](../design/22-mcp-admission.md) | 保留 | 保留「MCP 适配清单（v4-part-1）」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/mcp-cache.md](../design/24-mcp-cache.md) | 保留 | 保留「MCP 响应缓存策略」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/mcp-multiplexing.md](../design/25-mcp-app-relay.md) | 保留 | 保留「MCP 透传信道设计（单 ACP 连接上的多路数据分离）· 定稿」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/mcp-v5-single-exit.md](../design/23-mcp-builtin-routing.md) | 保留 | 保留「MCP v5：builtin 单出口目标设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/message-transcript.md](../design/13-message-transcript.md) | 保留 | 保留「会话消息与 Transcript 架构设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/meta-control.md](../design/29-meta-control.md) | 保留 | 保留「Peri Meta 数据访问」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/meta-harness.md](../design/03-meta-harness.md) | 保留 | 保留「MetaHarness 设计 — 提示词段落替换与 middleware 卸载」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/micro-compact.md](../design/18-context-compaction.md) | 保留 | 保留「Micro Compact：可回查的模型视图投影」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/middleware-system.md](../design/04-middleware-system.md) | 保留 | 保留「Middleware 系统设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/model-adapters.md](../design/06-model-adapters.md) | 保留 | 保留「Model Adapter 架构设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/monitor-mcp.md](../design/26-monitor-mcp.md) | 保留 | 保留「MonitorMCP（command source 监控）」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/peri-acp-protocol.md](../design/40-acp-protocol.md) | 保留 | 保留「peri-acp 协议设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/peri-sdk-chat.md](../design/44-sdk-chat.md) | 保留 | 保留「Peri SDK Chat 架构」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/rcra-message-activation.md](../design/10-agent-loop.md) | 保留 | 保留「RCRA 消息、执行与历史会话加载」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/serverless-execution-identity.md](../design/64-remote-execution-identity.md) | 保留 | 保留「Serverless 执行环境身份」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/session-async-tasks.md](../design/16-session-async-tasks.md) | 改写 | 限定不恢复旧任务目录，回链工作意图新运行，纠正 async-only 来源。 |
+| [docs/design/session-durability.md](../design/17-session-durability.md) | 改写 | 前置 MQ 改仓库链接；sync 限历史迁移；实施/仿真记录分离至 active 验收追踪。 |
+| [docs/design/session-id-environment.md](../design/11-session-identity.md) | 保留 | 保留「会话身份、工作区归属与恢复」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/storage-v2-machine-workspace-session.md](../design/12-session-storage.md) | 保留 | 保留「存储 v2：Machine → Workspace → Session」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/system-prompt.md](../design/07-system-prompt.md) | 保留 | 保留「System Prompt 构建系统设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/system-reminder.md](../design/08-system-reminder.md) | 保留 | 保留「System Reminder 协议设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/thread-mq.md](../design/14-thread-mq.md) | 保留 | 保留「Thread MQ：统一持久收件箱与 Rust 操作接口」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/time-runtime.md](../design/28-time-runtime.md) | 保留 | 保留「时间能力边界」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/tool-system.md](../design/20-tool-system.md) | 保留 | 保留「工具系统架构设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/tui-acp-data-flow.md](../design/50-tui-data-flow.md) | 保留 | 保留「TUI 与 ACP 数据流」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/tui-chat-workbench.md](../design/51-tui-chat-workbench.md) | 保留 | 保留「TUI Chat 与 Tool Activity Workbench 目标设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/tui-panel-architecture.md](../design/52-tui-panels.md) | 改写 | 修正组件拆分后的代码落点，保留面板业务边界。 |
+| [docs/design/tui-streaming-markdown-performance.md](../design/53-tui-streaming-markdown.md) | 保留 | 保留「TUI 流式 Markdown 性能设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/tui-subagent-activity.md](../design/54-tui-subagent-activity.md) | 保留 | 保留「TUI SubAgent 活动行设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/ultra-adlc.md](../design/32-ultra-adlc.md) | 保留 | 保留「Ultra-ADLC 设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/user-input-queue.md](../design/15-user-input-queue.md) | 保留 | 保留「用户待发送队列」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/workflow-mcp.md](../design/31-workflow-mcp.md) | 保留 | 保留「Workflow as MCP 设计」领域设计；状态与未落地边界不由登记改成已验证。 |
+| [docs/design/workflow.md](../design/30-workflow.md) | 保留 | 保留「Workflow 系统设计」领域设计；状态与未落地边界不由登记改成已验证。 |
 | [docs/meta-harness.md](../meta-harness.md) | 保留 | 「MetaHarness：提示词与能力配置」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [docs/reference/README.md](../reference/README.md) | 改写 | 补功能目录、验收映射与文档处置证据导航。 |
 | [docs/reference/artifact-remote-storage.md](../reference/artifact-remote-storage.md) | 保留 | 「Artifact 远程存储配置」是参考与操作资料，不覆盖 standard/design。 |

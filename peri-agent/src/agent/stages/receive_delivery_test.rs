@@ -264,7 +264,7 @@ async fn durable_terminal_delivery_preserves_order_and_dedups_after_exclusion() 
         .write()
         .set_excluded(delivery_id, true);
     // 已移交的交付重试：存储返回「已移交」，不创建新行，也不制造新的模型调用
-    // （`docs/design/thread-mq.md` §7「确认前退出」）。
+    // （`docs/design/14-thread-mq.md`「中断后的核对」）。
     let replay = context
         .session
         .queue

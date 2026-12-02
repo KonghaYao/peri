@@ -174,7 +174,7 @@ pub enum McpBuiltinWorkspaceState {
 /// 每次 [`Self::next`] 产出一条 `notifications/resources/updated` 携带的资源 URI；
 /// `None` = 订阅已终止（连接关闭 / 实例移除 / 池关闭），此后不得再读取。
 ///
-/// 通知只是**唤醒信号**（设计 `docs/design/workflow-mcp.md` §4.3）：不携带正文、
+/// 通知只是**唤醒信号**（设计 `docs/design/31-workflow-mcp.md`「补读与交付」）：不携带正文、
 /// 不保证可靠投递（缓冲满即丢弃），消费方收到后经
 /// [`McpPoolPort::read_instance_resource`] 按快照/游标补读。句柄是订阅的所有权：
 /// `drop` 或 [`Self::cancel`] 即注销（幂等，尽力而为——取消经传输通知送达）。

@@ -1,9 +1,9 @@
 # MCP 生态定位与互通指南（Connector 视角）
 
 > 本文件是生态背景与外部互通参考，不是仓库架构或协议的事实源。Perihelion
-> 的 MCP 设计以 `docs/design/acp-mcp-control.md`、
-> `docs/design/mcp-multiplexing.md`、`docs/design/mcp-v5-single-exit.md`（现行 builtin 出口）、
-> `docs/design/mcp-adaptation-v4-part-1.md`（外部 MCP 与兼容期设计）和代码契约测试为准。
+> 的 MCP 设计以 `docs/design/42-acp-mcp-control.md`、
+> `docs/design/25-mcp-app-relay.md`、`docs/design/23-mcp-builtin-routing.md`（现行 builtin 出口）、
+> `docs/design/22-mcp-admission.md`（外部 MCP 与兼容期设计）和代码契约测试为准。
 >
 > 实验位置：`side-projects/mcp-apps/`（Node.js + `@modelcontextprotocol/ext-apps` + `@modelcontextprotocol/sdk`）
 > 文档定位：说明 MCP 在 perihelion 中的生态角色——**标准的 connector / 通用外部能力对接器**——以及外部开发者如何实现「外部 MCP server ↔ peri 内部」的互通。不搬运规范原文，官方出处见各章末尾链接。
@@ -130,9 +130,9 @@ tools 原语在两个协议版本中基本兼容。2026-07-28 的新增与调整
 - **不占 LLM tools 参数**：N 个 MCP server 的工具全部注入会挤爆上下文与 API 参数面；延迟加载让工具 schema 只在被搜索命中时才出现。
 - **工具面可控**：新接入的 server 不改变 core 工具的可见性，agent 的稳定工具面保持不变——这是「N 个 server 产生 N 个碎片化入口、工具面失控」问题的通用解法（skills 同理，见第 7 章）。
 
-**例外**：声明为启动依赖的 server 用 `system_mcp_tools` 指名必需工具（配置语义见 §9.2）；这些工具的目标行为是不经 tool search、直接进入 RCRA 工具列表，契约见 `docs/design/mcp-adaptation-v4-part-1.md`。其余 MCP 工具仍全部落在 deferred 面。
+**例外**：声明为启动依赖的 server 用 `system_mcp_tools` 指名必需工具（配置语义见 §9.2）；这些工具的目标行为是不经 tool search、直接进入 RCRA 工具列表，契约见 `docs/design/22-mcp-admission.md`。其余 MCP 工具仍全部落在 deferred 面。
 
-**内置能力（builtin）**：宿主默认自动注入单出口 `peri`，聚合 Web / Artifact / Cron / Monitor / Workspace / Workflow。旧六实例是兼容回滚路径，不是默认装配。见 [MCP v5 单出口](../design/mcp-v5-single-exit.md) 与 [MCP packages 索引](../code-index/mcp-packages.md)。
+**内置能力（builtin）**：宿主默认自动注入单出口 `peri`，聚合 Web / Artifact / Cron / Monitor / Workspace / Workflow。旧六实例是兼容回滚路径，不是默认装配。见 [MCP v5 单出口](../design/23-mcp-builtin-routing.md) 与 [MCP packages 索引](../code-index/mcp-packages.md)。
 
 ### 3.3 桥接与命名
 
@@ -593,8 +593,8 @@ flowchart LR
 
 Peri 不创建 iframe、不实现 sandbox/CSP/Permissions Policy、不处理浏览器 `postMessage`，也不实现 MCP Apps FE。下游 Web Host 负责把 Peri 的 ACP 数据接入自己的 Apps host；`peri-tui` 不参与。
 
-Peri 侧接入以 [MCP Apps relay 设计](../design/mcp-multiplexing.md) 与
-[ACP wire 契约](../design/peri-acp-protocol.md)为准：
+Peri 侧接入以 [MCP Apps relay 设计](../design/25-mcp-app-relay.md) 与
+[ACP wire 契约](../design/40-acp-protocol.md)为准：
 
 1. `PERI_MCP_APPS` 在进程启动时冻结 deployment profile；初始连接与重连传播相同的 UI capability。
 2. 下游 Host 使用 `peri/mcp/apps/list|attach|request|cancel|detach|close|rerun`。
@@ -697,7 +697,7 @@ Peri 不实现上述 Web Host ↔ App 的 handshake；Peri 只承载下游选择
 - **内容不授予权限**：frontmatter 和正文仍是来源内容，不改变工具准入与审批。
   连接、发现、断连清理与命令投影的具体入口见
   [Middleware 索引](../code-index/peri-middlewares.md)；命令契约见
-  [Command 系统](../design/command-system.md)。
+  [Command 系统](../design/27-command-system.md)。
 
 **规范出处**：
 
@@ -735,21 +735,21 @@ Peri 不实现上述 Web Host ↔ App 的 handshake；Peri 只承载下游选择
 
 | 接入内容 | 权威设计与实现入口 |
 | --- | --- |
-| 工具发现、调用与模型可见名 | [工具系统](../design/tool-system.md)、[Middleware 索引](../code-index/peri-middlewares.md) |
-| System MCP 启动依赖与 builtin 实例 | [MCP 适配设计](../design/mcp-adaptation-v4-part-1.md)、[MCP packages 索引](../code-index/mcp-packages.md) |
-| 会话 MCP 注册、重启与关闭 | [ACP MCP 运行控制](../design/acp-mcp-control.md) |
-| 标准 MCP Tasks、任务归属与取消 | [Session 异步任务入口](../design/session-async-tasks.md)、[Middleware 索引](../code-index/peri-middlewares.md) |
-| 资源订阅与提醒送达 | [System Reminder](../design/system-reminder.md)、[Git Watch](../design/git-watch-middleware.md) |
+| 工具发现、调用与模型可见名 | [工具系统](../design/20-tool-system.md)、[Middleware 索引](../code-index/peri-middlewares.md) |
+| System MCP 启动依赖与 builtin 实例 | [MCP 适配设计](../design/22-mcp-admission.md)、[MCP packages 索引](../code-index/mcp-packages.md) |
+| 会话 MCP 注册、重启与关闭 | [ACP MCP 运行控制](../design/42-acp-mcp-control.md) |
+| 标准 MCP Tasks、任务归属与取消 | [Session 异步任务入口](../design/16-session-async-tasks.md)、[Middleware 索引](../code-index/peri-middlewares.md) |
+| 资源订阅与提醒送达 | [System Reminder](../design/08-system-reminder.md)、[Git Watch](../design/09-git-watch-middleware.md) |
 | Events 事件投递（poll / stream） | [本指南 §5.6](#56-events-扩展事件投递iomodelcontextprotocoleventsbeta)、[Middleware 索引](../code-index/peri-middlewares.md) |
-| Apps relay 与下游 Web Host 边界 | [MCP Apps relay](../design/mcp-multiplexing.md)、[ACP wire](../design/peri-acp-protocol.md) |
-| 缓存策略与关闭 | [MCP 响应缓存](../design/mcp-cache.md) |
+| Apps relay 与下游 Web Host 边界 | [MCP Apps relay](../design/25-mcp-app-relay.md)、[ACP wire](../design/40-acp-protocol.md) |
+| 缓存策略与关闭 | [MCP 响应缓存](../design/24-mcp-cache.md) |
 
 ### 9.2 配置入口与启动依赖
 
 外部 server 通过项目 `.mcp.json` 或用户 `~/.peri/settings.json` 的 `mcpServers` 接入，
 使用 stdio `command` 或 HTTP `url`。协议版本由连接协商；具体字段、别名与校验的
 事实源为 `peri-acp-types/src/plugin.rs::McpServerConfig`，来源合并见
-[配置权威面](../design/configuration-authority.md)。
+[配置权威面](../design/02-configuration-authority.md)。
 
 | 字段 | 使用含义 |
 | --- | --- |
@@ -759,7 +759,7 @@ Peri 不实现上述 Web Host ↔ App 的 handshake；Peri 只承载下游选择
 | `events` | Events 扩展订阅（`subscriptions[]`：`name` + `arguments` + `delivery=poll\|stream`）；缺省关闭，v1 仅 stdio / builtin 生效，详见 [§5.6](#56-events-扩展事件投递iomodelcontextprotocoleventsbeta) |
 
 无效配置明确失败，不能降级为空配置；启动与工具注入契约由
-[MCP 适配设计](../design/mcp-adaptation-v4-part-1.md)维护。
+[MCP 适配设计](../design/22-mcp-admission.md)维护。
 
 宿主默认注入 `peri` 单出口。会话配置 `{"mcpServers":{"web":{"disabled":true}}}` 将旧条目映射为关闭 `peri` 内的 `web` 能力（不是关闭独立 server）。不要同时声明 `system_mcp: true`，也不要用 `command` / `url` 接管 builtin 保留名。
 独立启动 `peri mcp-start peri` 时，`--capability` 优先于 `<workspace>/.mcp.json` 中的 `mcpServers.peri.x-peri.capabilities`（字符串数组，例如 `["workspace"]`）；此数组不是会话内建能力开关，也不是 MCP wire 字段。

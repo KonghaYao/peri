@@ -19,7 +19,7 @@
 
 `WorkLimits::default().reason_requests=64` → 每个 processing batch 持久累计模型请求预算 → 第 65 次 Reason 准入前 `begin_reason` 将 Work 转为 Blocked → `work_reason::prepare` 把非 ReasonInFlight 回执包装为普通 anyhow 错误 → AgentError::Other → ExecutionFailure Internal → TUI 显示通用内部错误。
 
-循环入口的 500 次语义迭代限制不替代持久预算。预算阻塞本身符合现行 `docs/design/rcra-message-activation.md` 的授权与有界执行约束；将已知预算耗尽表达为未知内部错误是实现缺陷。当前没有生产用户配置入口调整 WorkLimits，也没有发现生产调用 ResetBudget 的完整恢复入口；不能建议用户通过重启或普通 Resume 绕过累计预算。
+循环入口的 500 次语义迭代限制不替代持久预算。预算阻塞本身符合现行 `docs/design/10-agent-loop.md` 的授权与有界执行约束；将已知预算耗尽表达为未知内部错误是实现缺陷。当前没有生产用户配置入口调整 WorkLimits，也没有发现生产调用 ResetBudget 的完整恢复入口；不能建议用户通过重启或普通 Resume 绕过累计预算。
 
 ## 二次故障：修复前的当前会话准入闭环缺口
 

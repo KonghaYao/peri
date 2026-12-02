@@ -1,7 +1,7 @@
 //! 只读快照投影与显式 MQ 对账。
 //!
 //! `snapshot` 不查询、不修改记录；`refresh_from_store` / `hydrate` 才用 MQ
-//! 查询结果补齐或清理运行期记录（`docs/design/thread-mq.md` §3.2/§4.2）。
+//! 查询结果补齐或清理运行期记录（`docs/design/14-thread-mq.md`「排序与选择」「回执与失败」）。
 
 use std::collections::HashSet;
 

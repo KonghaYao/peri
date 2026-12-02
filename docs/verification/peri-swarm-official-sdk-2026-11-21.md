@@ -401,7 +401,7 @@ turn，in-process fake 由 handler `tokio::spawn`；网关先构造并返回 SSE
 游标之后，下一页不会返回它们；最大 `seq` 低于该值的其他 item 也会被越过。
 
 决策：不改游标语义（item 级游标就是「越过整个 item」）。已改写
-`docs/design/peri-swarm.md` §4.2.2 与本记录 §5-14，明确：
+[旧版 Swarm 托管宿主](https://github.com/KonghaYao/peri/blob/1cbf7141db0e60452f1254b49daa84a86b7957c0/docs/design/peri-swarm.md#L259) §4.2.2 与本记录 §5-14，明确：
 
 - `after=<itemId>` 解析为请求时的最大 `seq`，之后追加的帧不再由该游标返回；
 - 从最后已渲染行续读用 `afterSeq=<seq>`；它同样按 item 边界判定，会把包含该行的
@@ -525,7 +525,7 @@ actor 的 `ctx.wait_until` 在 action reply 后即可开始首轮，gateway 的�
 构造；因此「响应一定先于首轮」不成立。这是有界广播 + `gap` 的既有语义，不是无限
 挂起，但文档必须写准。已改写：
 
-- `docs/design/peri-swarm.md` §4.1 方法表、§4.2 慢订阅者、§4.3 创建与首轮、
+- [旧版 Swarm 托管宿主](https://github.com/KonghaYao/peri/blob/1cbf7141db0e60452f1254b49daa84a86b7957c0/docs/design/peri-swarm.md#L87) §4.1 方法表、§4.2 慢订阅者、§4.3 创建与首轮、
   §4.4 的恢复与 `202`：先建立订阅并构造/返回响应，再调度首轮；首轮事件在容量内
   实时送达，超容量按 `gap` + EOF 显式失败并可按最后 item `seq` 重连；明确 actor
   路径 action reply 与响应构造之间的短窗口，不承诺首轮晚于客户端读到响应。

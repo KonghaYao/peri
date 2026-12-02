@@ -25,7 +25,7 @@
 ### H2 子 Agent / workflow 的 prompt 声明它不具备的能力
 
 - 现象：子链不装配 Permission/HITL/SubAgent 持有者，但 prompt 由同一 `build_collected_sections` 生成 → 子 Agent 收到 10_hitl、12_ask_user、11_subagent（含 "Agent 工具"声明，与同段"子代理不继承 Agent 工具"自相矛盾）。workflow 的 10_hitl 排除逻辑（`host/workflow_agent.rs`）因生产恒传主冻结 prompt、fallback 不执行而失效。
-- 影响：模型可能等待永不到来的审批、调用不存在的工具；违反「middleware 缺席 ⇒ 段落消失」约定（`docs/design/system-prompt.md`）。
+- 影响：模型可能等待永不到来的审批、调用不存在的工具；违反「middleware 缺席 ⇒ 段落消失」约定（`docs/design/07-system-prompt.md`）。
 
 **方案备注**
 - **推荐**：由主链、子链、workflow 的实际装配结果及同一 session-local policy 派生段落集合，统一供 prompt 渲染消费；不维护第二份按执行类型硬编码的排除表。除 holder 是否存在，还要检查 holder 的有效模式：workflow 当前装有 `PermissionMiddleware::disabled()`，存在不等于需要审批说明。
@@ -192,7 +192,7 @@
 - **M1：完成**。`MiddlewareChain::collect_prompt_contributions` 统一空行分隔并校验 reserved boundary token（带来源错误），provider 边界显式失败；GitAttribution 去掉自带前导分隔符；workflow 手工拼接仅补准入错误处理（请求时 provider 化归 B/M4）。
 - **M11：完成**。section id 与 `(zone, order)` 唯一、`Cached` 段纯静态在构造期显式失败并指出来源；移除「重复 ID 后者覆盖 / 同序号稳定排序」兜底（测试改为显式失败断言 + Cached 前缀字节稳定断言）。
 - **L3：完成**。覆盖文本在冻结准入统一校验单段/总字节预算、reserved marker、未知占位符、空覆盖与 Cached 动态占位符，非法项拒绝应用并保留内置段（结构化诊断、不入持久快照）；字面量 `\{{`/`\}}` 转义，渲染与校验共用占位符表；旧快照正文不自动改写，超总预算只诊断（`audit_total_override_budget`，解码路径 warn）。
-- **L1（本组相关）：完成**。段落/frozen 注释、`docs/code-index/peri-acp.md`、`docs/design/system-prompt.md` 同步。
+- **L1（本组相关）：完成**。段落/frozen 注释、`docs/code-index/peri-acp.md`、`docs/design/07-system-prompt.md` 同步。
 
 验证（`./scripts/cargo-rmcp-patched.sh test --locked ...`，日志与退出码见交接）：`peri-acp --lib`、`peri-agent --lib`、`peri-acp-types --lib`、`peri-model --lib` 全绿；`peri-middlewares --lib` 存在基线既有失败（子代理委派/workspace fixture 的 `Blocked: child resources …`，与本次改动前后失败集合逐条一致）；定向过滤器（prompt / frozen_snapshot / prompt_cache_boundary / middleware chain / system_cache / parity / runtime_env / capability matrix）均非零命中且通过。
 

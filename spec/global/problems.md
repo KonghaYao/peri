@@ -18,13 +18,13 @@ git show <删除提交>^:spec/issues/2026-09-17-p0-workspace-validation-blocks-i
 
 | 主题 | 当前事实源 | Git 中的旧归档路径 |
 | --- | --- | --- |
-| Agent loop、Compact、session runtime | [Agent 索引](../../docs/code-index/peri-agent.md)、[Compact](../../docs/design/micro-compact.md) | `spec/archive-issues/agent-core/` |
+| Agent loop、Compact、session runtime | [Agent 索引](../../docs/code-index/peri-agent.md)、[Compact](../../docs/design/18-context-compaction.md) | `spec/archive-issues/agent-core/` |
 | ACP、事件、transport、session | [ACP 索引](../../docs/code-index/peri-acp.md)、[跨层契约](../../docs/standards/architecture-contracts.md) | `spec/archive-issues/acp-protocol/`、`spec/archive-issues/architecture/` |
-| Middleware、工具、SubAgent、MCP | [Middleware 索引](../../docs/code-index/peri-middlewares.md)、[工具系统](../../docs/design/tool-system.md) | `spec/archive-issues/tools/`、`spec/archive-issues/subagent/` |
-| Workflow 与 JavaScript host | `docs/code-index/peri-workflow.md`、`docs/code-index/peri-js-runtime.md`、`docs/design/workflow.md`、`npm-packages/@peri-workflow/` | `spec/archive-issues/workflow/` |
+| Middleware、工具、SubAgent、MCP | [Middleware 索引](../../docs/code-index/peri-middlewares.md)、[工具系统](../../docs/design/20-tool-system.md) | `spec/archive-issues/tools/`、`spec/archive-issues/subagent/` |
+| Workflow 与 JavaScript host | `docs/code-index/peri-workflow.md`、`docs/code-index/peri-js-runtime.md`、`docs/design/30-workflow.md`、`npm-packages/@peri-workflow/` | `spec/archive-issues/workflow/` |
 | Controller、Runtime、取消与会话工作区 | `docs/standards/architecture-contracts.md`、`docs/code-index/peri-controller.md`、`docs/code-index/peri-runtime.md`、`docs/code-index/peri-resources.md`、`docs/code-index/peri-process.md` | `spec/archive-issues/architecture/` |
-| Model provider 与 prompt cache | `docs/code-index/peri-model.md`、`docs/design/model-adapters.md`、`docs/design/system-prompt.md` | `spec/archive-issues/llm-provider/` |
-| TUI 渲染、输入、面板、交互 | [TUI 索引](../../docs/code-index/peri-tui.md)、[数据流](../../docs/design/tui-acp-data-flow.md)、[输入队列](../../docs/design/user-input-queue.md) | `spec/archive-issues/tui-*/` |
+| Model provider 与 prompt cache | `docs/code-index/peri-model.md`、`docs/design/06-model-adapters.md`、`docs/design/07-system-prompt.md` | `spec/archive-issues/llm-provider/` |
+| TUI 渲染、输入、面板、交互 | [TUI 索引](../../docs/code-index/peri-tui.md)、[数据流](../../docs/design/50-tui-data-flow.md)、[输入队列](../../docs/design/15-user-input-queue.md) | `spec/archive-issues/tui-*/` |
 | Langfuse | `docs/reference/langfuse-data-integrity.md`、`docs/code-index/peri-controller.md`、`docs/code-index/langfuse-client.md` | `spec/archive-issues/langfuse/` |
 | 测试、CI 与跨平台证据 | `docs/standards/testing.md`、`KonghaYao/peri-e2e` | `spec/archive-issues/code-quality/`、`spec/reviews/` |
 

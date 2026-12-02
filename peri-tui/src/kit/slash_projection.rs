@@ -47,7 +47,7 @@ impl Default for SlashCommandEntry {
     }
 }
 
-/// 命令参数 schema（设计 docs/design/command-system.md §73「Execution 层」）。
+/// 命令参数 schema（见 `docs/design/27-command-system.md`「执行与用户反馈」）。
 ///
 /// 三个维度全部可选（缺省 = 空），`#[serde(default)]` 保证 wire 兼容：
 /// 旧投影不含 args 字段时反序列化即得全默认。
@@ -96,7 +96,7 @@ pub struct FlagSpec {
     pub description: Option<String>,
 }
 
-/// 参数值类型（设计 §73：String | Int | Choice | Path；serde 形态镜像
+/// 参数值类型（参数契约：String | Int | Choice | Path；serde 形态镜像
 /// Phase 1 `ArgKind`——externally tagged、变体名原样，不设 `rename_all`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArgKind {

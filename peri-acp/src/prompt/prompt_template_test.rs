@@ -522,7 +522,7 @@ fn test_template_byte_identical_and_one_boundary_marker() {
 ///
 /// 历史背景：`prompt_mode: full` 曾跳过全部 STATIC_SECTIONS（01-06, 16），
 /// 使 subagent 定义可移除防御性安全、secret 规则、Git guardrails 与基础工具纪律
-/// （审计 docs/design/prompt-sections-audit.md P0-1）。分层重构后 full 只替换
+/// （段落派生规则见 `docs/design/07-system-prompt.md`）。分层重构后 full 只替换
 /// PersonaDomain 层，不可替换层必须保留。
 #[test]
 fn test_render_full_mode_preserves_immutable_layers() {
@@ -563,7 +563,7 @@ fn test_render_full_mode_preserves_immutable_layers() {
 /// [回归测试] full 模式必须保留 secret 处理规则。
 ///
 /// 历史背景：`full` 曾跳过 02_system.md 的 secret 防泄漏规则
-/// （审计 docs/design/prompt-sections-audit.md P0-1）。
+/// （段落派生规则见 `docs/design/07-system-prompt.md`）。
 #[test]
 fn test_render_full_mode_preserves_secret_policy() {
     let overrides = AgentOverrides {
@@ -589,7 +589,7 @@ fn test_render_full_mode_preserves_secret_policy() {
 /// [回归测试] full 模式必须保留 Git 安全协议。
 ///
 /// 历史背景：`full` 曾跳过 04_actions.md 的 Git Safety Protocol
-/// （审计 docs/design/prompt-sections-audit.md P0-1）。
+/// （段落派生规则见 `docs/design/07-system-prompt.md`）。
 #[test]
 fn test_render_full_mode_preserves_git_guardrails() {
     let overrides = AgentOverrides {
@@ -615,7 +615,7 @@ fn test_render_full_mode_preserves_git_guardrails() {
 /// [回归测试] full 模式必须保留基础工具纪律。
 ///
 /// 历史背景：`full` 曾跳过 05_using_tools.md 的工具调用纪律
-/// （审计 docs/design/prompt-sections-audit.md P0-1）。
+/// （段落派生规则见 `docs/design/07-system-prompt.md`）。
 #[test]
 fn test_render_full_mode_preserves_tool_discipline() {
     let overrides = AgentOverrides {

@@ -17,7 +17,7 @@
 5. `ChatView` / `ChatReplica`：服务端事实投影到 Yjs，浏览器副本只读并经选择器读取。
 
 依赖方向固定为 `ChatManager → ChatService → PeriInstance → Session → Transport`；`ChatView` 只依赖
-`ChatFactSource` 与 `ChatYjsChannel`。结构见 [Peri SDK Chat 设计](../../docs/design/peri-sdk-chat.md)。
+`ChatFactSource` 与 `ChatYjsChannel`。结构见 [Peri SDK Chat 设计](../../docs/design/44-sdk-chat.md)。
 
 ## 2. 非范围
 

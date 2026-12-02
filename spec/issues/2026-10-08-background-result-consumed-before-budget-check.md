@@ -15,7 +15,7 @@
 丢失的是尚未完成的模型处理义务。宿主基于 MQ 的续跑复查无法发现已经离开队列的结果。
 使用同一 Transcript / MQ 开始新 run，也会直接结束，而不处理仅存在于历史中的该结果。
 
-这与 `docs/design/rcra-message-activation.md` 的失败尝试不得阻止新接纳 Required 输入
+这与 `docs/design/10-agent-loop.md` 的失败尝试不得阻止新接纳 Required 输入
 激活的目标存在冲突。修复必须保留预算上限，不以无限重试或重放历史代替进程内处理资格。
 
 ## 修复与边界
@@ -32,7 +32,7 @@ child 跨 bounded idle 继续扣除累计 step，不重置预算。HookStopInten
 按既有行为消费整批、停止优先；显式用户 Stop/关闭继续由宿主抑制激活。
 重复 delivery 的既有唤醒行为不在本修复范围内。
 
-稳定机制与入口已同步到 `docs/design/rcra-message-activation.md`、
+稳定机制与入口已同步到 `docs/design/10-agent-loop.md`、
 `docs/code-index/peri-agent.md` 和 `docs/code-index/peri-acp.md`。
 
 ## 修复回归
@@ -102,7 +102,7 @@ SessionConfig 默认值和实际发布的队列身份；没有开放产品 API�
 - `peri-agent/src/session/subagent/child_runner_test.rs`
 - `peri-acp/src/host/activation_test.rs`
 - `peri-acp/src/host/budget_activation_test.rs`
-- `docs/design/rcra-message-activation.md`
+- `docs/design/10-agent-loop.md`
 - `docs/code-index/peri-agent.md`
 - `docs/code-index/peri-acp.md`
 - `spec/issues/2026-10-08-background-result-consumed-before-budget-check.md`
