@@ -60,10 +60,10 @@ Langfuse HTTP 重试与批次失败日志由 `langfuse-client/src/client.rs` 和
 | 修改 v2 事件转换 | `peri-controller/src/langfuse/bridge/v2_conversion.rs` | `from_render_event`、`from_observe_event` | 保留 agent identity、request_id、usage 和 compact 语义数据，不修改事件来源 |
 | 维护 bridge stage/middleware 配对 | `peri-controller/src/langfuse/bridge/lifecycle.rs` | `start_stage`、`finish_stage`、`finish_middleware` | stage 按 agent 匹配，找不到时领取 tracer 重放句柄；保留 tracer 锁释放/重取边界 |
 | 查看 bridge 收到的子 agent 事件 | `peri-controller/src/langfuse/bridge/lifecycle.rs` | `SubagentTelemetry::on_start`、`on_stop` | 单锁集合与计数只描述此 bridge 收到的事件，不决定观测 parent 或关闭 |
-| 调整 turn 开始与终止 | `peri-controller/src/langfuse/tracer/turn.rs` | `on_turn_start`、`on_turn_end` | stage → generation → 主工具批次 → 子 agent → error → agent-run 同步入队，最后返回 spawn 的 flush 句柄；`on_turn_start` 首步登记 sid→本 turn trace 与父观测（不受采样影响），`on_turn_end` 首步 `clear_trace` 清理本 turn 全部登记（含子 agent sid），供指标出口归属 |
+| 调整 turn 开始与终止 | `peri-controller/src/langfuse/tracer/turn.rs` | `on_turn_start`、`on_turn_end` | stage → generation → 主工具批次 → 子 agent → error → agent-run 同步入队，最后返回 spawn 的 flush 句柄；`on_turn_start` 首步登记 sid→本 turn trace 与父观测（不受采样影响），`on_turn_end` 首步 `clear_trace` 清理本 turn 全部登记（含子 agent sid），供指标出口归属；trace 级 metadata/tags 由 `LANGFUSE_METADATA`/`LANGFUSE_TAGS` 经 `trace_metadata`/`trace_tags` 写入，空配置不上报空对象/空数组 |
 | 改指标事件归属（metrics → Langfuse） | `peri-controller/src/langfuse/{metric_sink,turn_traces}.rs` | `LangfuseMetricsSink::record`；`TurnTraceRegistry::{register,clear,clear_trace,resolve}`；`ActiveTurnTrace` | 指标按自带 `sid` 取该会话活跃 turn 归属（不再各开 root trace）：`register` 同时保存 trace 与父观测（采样 turn 为 trace id 映射的根 span，未采样为 None），指标挂到父观测下而非成为第二个 root observation；子 agent 的 thread id 在 `on_subagent_start` 登记、`on_subagent_stop` 清理，turn 结束 `clear_trace` 按 trace（含子 agent sid）统一清理；未采样 turn 仍登记（父观测为 None），其指标共享 trace 但无父观测；仅无活跃登记（未开始/已结束/无 sid）时回退独立 root trace，事件不丢；`clear`/`clear_trace` 都是 compare-and-remove，不误删后一 turn；出口由 ACP host 在 Langfuse 可用时安装（无 Langfuse 不落盘、不发电） |
 | 修复遗留 stage/generation | `peri-controller/src/langfuse/tracer/turn_fallback.rs` | `close_stage_parents`、`close_abandoned_generations`、`GenerationFallbackStatus::for_outcome` | 先补 parent，再按终态或稳定失败分类补 child；保留未解析 owner 的诊断元数据 |
-| 修改错误遥测 | `peri-controller/src/langfuse/tracer/turn_error.rs` | `emit_error_turn`、`failure_error_class`、`failure_output` | 未采样 fatal 先创建合成 parent，再发 ErrorTurn；只写稳定错误分类和允许的 HTTP 状态 |
+| 修改错误遥测 | `peri-controller/src/langfuse/tracer/turn_error.rs` | `emit_error_turn`、`failure_error_class`、`failure_output` | 未采样 fatal 先创建合成 parent，再发 ErrorTurn；只写稳定错误分类和允许的 HTTP 状态；合成 trace 合并 `LANGFUSE_METADATA`/`LANGFUSE_TAGS`，内部 `synthetic_error`/`error_class`/`error_schema_version` 优先、配置同键不覆盖；采样错误轮次复用 turn 开始时的 trace |
 | 修改边界错误 | `peri-controller/src/error.rs` | `ControllerError`、`SubscriptionError` | Controller 错误保留 Runtime 来源；广播错误区分 Lagged 和 Closed |
 
 ## 子 agent 注册与生命周期
@@ -100,5 +100,6 @@ Langfuse HTTP 重试与批次失败日志由 `langfuse-client/src/client.rs` 和
 - 控制面测试：`peri-controller/src/controller_test.rs` 覆盖取消、事件广播、会话销毁与端口注入。
 - 异常关闭回归：`peri-controller/src/langfuse/tracer/registry_lifecycle_test.rs` 的重复 Start/Stop、已 Closed 后重复 Stop；子 agent 终态与 Workflow 在内存闭合后发送一次完整 Create，不重发同 ID 更新。
 - 观测顺序回归：`peri-controller/src/langfuse/bridge_test.rs` 的双 producer/乱序矩阵，以及 `tracer/tracer_test.rs` 的缺少 LlmCallEnd、未采样错误 parent-first 和错误内容保真。
+- trace 级 metadata/tags 回归：`peri-controller/src/langfuse/tracer/trace_metadata_test.rs` 覆盖正常轮次、空配置、未采样错误合成 trace（内部字段优先）、采样错误轮次复用单 trace，以及本地 OTLP 捕获端点上的 `langfuse.trace.metadata.<key>`/`langfuse.trace.tags` 属性。
 - bridge 原有内联测试入口迁到 `peri-controller/src/langfuse/bridge/lifecycle_test.rs`，保留 `bridge::tests` 模块路径。
 - 验证：`cargo test -p peri-controller`、`cargo test -p peri-controller --doc`、`cargo clippy -p peri-controller --all-targets -- -D warnings`；集成测试使用 `FakeLangfuseSession`，不向真实服务发请求。

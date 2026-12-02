@@ -51,7 +51,7 @@ Compact 的三项环境变量在宿主装配时覆盖 `config.compact`；Agent �
 
 ## Langfuse 与日志
 
-Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环境值覆盖同名 settings 值。旧键（`LANGFUSE_PUBLIC_KEY`…`LANGFUSE_USER_ID`）数值解析失败时保留 settings 或默认值，不报错；新键（`LANGFUSE_SPOOL_ENABLED` 起的 spool/预算键）逐键选择胜出来源（env > `langfuse.*` settings > default），胜出值非法即返回结构化配置错误、且不发布新配置快照（不回退默认），不接受旧 `PERI_` 别名：布尔键只接受 `true/false/1/0/on/off`，压缩键只接受 `gzip/none`，整数键只接受非零十进制（零、负数、浮点、溢出、空白均拒绝）。跨键约束（input/payload 阈值与读写块不超 `LANGFUSE_MEMORY_BUDGET_BYTES`，并发槽与时限非零）在 langfuse-client 构造期校验；队列等容量的最终运行约束还由 Controller/Client 执行。
+Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环境值覆盖同名 settings 值。旧键（`LANGFUSE_PUBLIC_KEY`…`LANGFUSE_USER_ID`）数值解析失败时保留 settings 或默认值，不报错；新键（`LANGFUSE_SPOOL_ENABLED` 起的 spool/预算键）逐键选择胜出来源（env > `langfuse.*` settings > default），胜出值非法即返回结构化配置错误、且不发布新配置快照（不回退默认），不接受旧 `PERI_` 别名：布尔键只接受 `true/false/1/0/on/off`，压缩键只接受 `gzip/none`，整数键只接受非零十进制（零、负数、浮点、溢出、空白均拒绝）。跨键约束（input/payload 阈值与读写块不超 `LANGFUSE_MEMORY_BUDGET_BYTES`，并发槽与时限非零）在 langfuse-client 构造期校验；队列等容量的最终运行约束还由 Controller/Client 执行。`LANGFUSE_METADATA` 与 `LANGFUSE_TAGS` 只有环境变量入口，settings 不提供同名键；两者非空才写入 trace，未采样错误轮次的合成 trace 优先保留 Peri 内部字段（`synthetic_error`/`error_class`/`error_schema_version`），配置同键不覆盖。
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
@@ -68,6 +68,8 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `LANGFUSE_BATCH_MAX_QUEUE_BYTES` | 整个队列的字节预算；缺省 16 MiB。 | 同上 |
 | `LANGFUSE_BATCH_FLUSH_INTERVAL` | 批次定时发送间隔（秒）；缺省 10。 | 同上 |
 | `LANGFUSE_USER_ID` | 自定义观测 user 维度；缺省无。 | 同上 |
+| `LANGFUSE_METADATA` | trace 级自定义 metadata；JSON 对象文本，原样进入 `TraceBody.metadata`，Peri 不解释键或值。非法 JSON 或非对象时返回 `LangfuseConfigError::Invalid`（来源 Environment）并拒绝整份快照，错误只报键名与原因、不回显原值；缺省无。 | `peri-config/src/observability.rs` |
+| `LANGFUSE_TAGS` | trace 级自定义 tags；逗号分隔文本，逐段去空白并丢弃空段，每个元素一个 tag；空串、全空白或全逗号得到空列表；缺省无。 | 同上 |
 | `LANGFUSE_SPOOL_ENABLED` | 磁盘暂存开关；`true`/`false`/`1`/`0`/`on`/`off`（去空白、不分大小写），settings 侧须为 JSON bool；缺省 `true`。`false` 时不构造 native spool：不扫描/恢复/清理旧暂存、不新建磁盘文件，只走有界内存路径。 | `peri-config/src/observability_spool.rs` |
 | `LANGFUSE_COMPRESSION` | 上报正文内容编码；`gzip` 或 `none`（去空白、不分大小写），缺省 `gzip`；`none` 保持未压缩 OTLP 字节。 | `peri-config/src/observability_spool.rs` |
 | `LANGFUSE_INPUT_SPOOL_THRESHOLD_BYTES` | 冻结 input 超过该字节数即转暂存文件；非零十进制整数，缺省 262144。 | `peri-config/src/observability_spool.rs` |

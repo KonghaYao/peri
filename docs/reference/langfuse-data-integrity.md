@@ -49,7 +49,7 @@ SHA-256 映射；父子关系共用 span ID 映射。类型以观测字段及 na
 
 | 类型 | 名称示例 | 必填字段 | 可选字段 | 设计要点 |
 |------|----------|----------|----------|----------|
-| TRACE | `turn <uuid>` | id、start_time、session_id | input、output、metadata、tags | 每个 turn 一条 |
+| TRACE | `turn <uuid>` | id、start_time、session_id | input、output、metadata、tags | 每个 turn 一条；metadata/tags 可由 `LANGFUSE_METADATA`/`LANGFUSE_TAGS` 透传（`LANGFUSE_TAGS` 逗号分隔）；未采样错误轮次的合成 trace 另含内部 `synthetic_error`/`error_class`/`error_schema_version`，内部键优先、配置同键不覆盖 |
 | GENERATION | `step-N` | id(`gen_*`)、input、output、model、usage_details、parent | metadata（retry/request_id） | **input 必须为完整请求体**（messages+tools 或 raw body）；parent = 该 agent 活跃 stage span |
 | SPAN(stage) | `stage-receive/reason/act/compact/end` | id(`span_*`)、parent | input | 仅 receive 阶段 input 携带 MQ 计数；其余阶段无 input 为**设计行为**，非缺陷 |
 | SPAN(turn) | `turn <uuid>` | id、parent | input | turn 根 span |
@@ -65,7 +65,8 @@ SHA-256 映射；父子关系共用 span ID 映射。类型以观测字段及 na
 - `input`/`output`：`langfuse.observation.input` / `.output`（JSON 字符串）
 - `model`：`langfuse.observation.model.name`；参数：`...model.parameters`
 - `usage`：`langfuse.observation.usage_details`（含 cache_read/cache_creation_input_tokens）
-- `metadata`：`langfuse.observation.metadata`
+- `metadata`：`langfuse.observation.metadata`；trace 级为 `langfuse.trace.metadata`（逐键展开 `langfuse.trace.metadata.<key>`）
+- **不要把密钥、token、连接串等敏感值放进 `LANGFUSE_METADATA` 或 `LANGFUSE_TAGS`**：Langfuse 侧把它们当可检索属性存储，且会随 OTLP 正文进入暂存文件；Peri 只校验顶层 JSON 对象，不扫描内容。
 - 上传侧按事件职责构造：`llm_events.rs` 构造 Generation，`span_events.rs` 构造阶段/Compact/Workflow，`tool_events.rs::emit_tools_flush` 构造工具批次及工具；`turn.rs` 构造 Trace/agent-run，session 关联通过观测属性传递，不发送无身份 Session span。`metric_sink.rs` 构造指标 Event，归属查 `turn_traces.rs`。共同入队入口仍是 `event_builder.rs::try_add_or_warn_via_session`；Workflow/子 agent 在内存收齐终态后一次导出，不依赖重复 ID 去重。
 
 ---
