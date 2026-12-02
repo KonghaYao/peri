@@ -11,7 +11,9 @@
 //! Set `PERI_SWARM_SESSION_STORE` and `PERI_SWARM_STATE_STORE` to PostgreSQL
 //! DSNs that name **different databases** (the same instance is fine). No Loom
 //! service or credential is involved; the model endpoint is a deterministic
-//! stub. Without the two variables every test prints one skip line and returns.
+//! stub. Ordinary `--ignored` markers use [`required_env`] and print one skip
+//! line when the variables are missing; an explicitly selected deployment test
+//! uses [`required_env_strict`], which fails instead of returning green.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -68,6 +70,11 @@ impl StubModel {
 
     pub(crate) fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    /// Every recorded `/chat/completions` request, in arrival order.
+    pub(crate) fn requests(&self) -> Vec<Value> {
+        self.bodies.lock().clone()
     }
 }
 
@@ -200,21 +207,41 @@ pub(crate) fn clear_telemetry_env() {
 // ── environment ─────────────────────────────────────────────────────────────
 
 /// Both DSNs, or `None` when the test environment is not configured.
-pub(crate) fn required_env() -> Option<(String, String)> {
+fn configured_env() -> Option<(String, String)> {
     let session = std::env::var(SESSION_STORE_ENV).ok();
     let state = std::env::var(STATE_LOCATOR_ENV).ok();
     match (session, state) {
         (Some(session), Some(state)) if !session.trim().is_empty() && !state.trim().is_empty() => {
             Some((session, state))
         }
-        _ => {
-            eprintln!(
-                "skipping the PostgreSQL state store deployment test: export \
-                 {SESSION_STORE_ENV} and {STATE_LOCATOR_ENV} (PostgreSQL DSNs of two databases)"
-            );
-            None
-        }
+        _ => None,
     }
+}
+
+/// Both DSNs, or `None` when the test environment is not configured.
+pub(crate) fn required_env() -> Option<(String, String)> {
+    let env = configured_env();
+    if env.is_none() {
+        eprintln!(
+            "skipping the PostgreSQL state store deployment test: export \
+             {SESSION_STORE_ENV} and {STATE_LOCATOR_ENV} (PostgreSQL DSNs of two databases)"
+        );
+    }
+    env
+}
+
+/// Both DSNs, or a panic with a fixed message.
+///
+/// An explicitly selected deployment test (`--ignored --exact ...`) must fail
+/// without its databases instead of returning a green skip. The message names
+/// both variables and never contains a DSN.
+pub(crate) fn required_env_strict() -> (String, String) {
+    configured_env().unwrap_or_else(|| {
+        panic!(
+            "this test requires two isolated PostgreSQL databases: set \
+             {SESSION_STORE_ENV} and {STATE_LOCATOR_ENV} to DSNs of two different databases"
+        )
+    })
 }
 
 pub(crate) fn deployment(session_store: &str) -> SessionStoreDeployment {
@@ -407,6 +434,7 @@ pub(crate) async fn assert_swarm_schema(pool: &PgPool) -> Vec<(String, String)> 
         "swarm_automations_by_target_session",
         "swarm_automations_due",
         "swarm_items_by_id",
+        "swarm_sessions_by_agent_id",
         "swarm_turns_by_created",
         "swarm_vault_credentials_by_vault",
     ] {
@@ -414,6 +442,28 @@ pub(crate) async fn assert_swarm_schema(pool: &PgPool) -> Vec<(String, String)> 
             indexes.iter().any(|present| present == index),
             "missing index {index}: {indexes:?}"
         );
+    }
+
+    // v4 freezes the session agent identity and attributes: the two columns are
+    // mandatory, so a hand-written weaker row cannot be read as a root session.
+    let columns: Vec<(String, bool)> = sqlx::query(
+        "SELECT a.attname::text, a.attnotnull FROM pg_catalog.pg_attribute a
+         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = $1 AND c.relname = 'swarm_sessions'
+           AND a.attnum > 0 AND NOT a.attisdropped",
+    )
+    .bind(schema.clone())
+    .fetch_all(pool)
+    .await
+    .expect("swarm_sessions columns")
+    .iter()
+    .map(|row| (row.get::<String, _>(0), row.get::<bool, _>(1)))
+    .collect();
+    for column in ["agent_id", "agent_json"] {
+        let present = columns.iter().find(|(name, _)| name == column);
+        let (_, not_null) = present.unwrap_or_else(|| panic!("missing v4 column {column}"));
+        assert!(*not_null, "v4 column {column} is NOT NULL");
     }
 
     let foreign: Vec<String> = relations(pool, &schema)

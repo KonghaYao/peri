@@ -23,7 +23,9 @@
 > `agent_id` 的真实列表过滤、以及只改会话本地有效配置的 POST update 已接入。
 > C1+C2 的真实 PostgreSQL `--ignored store::postgres`（44 项）已在临时 role/db 通过，
 > 覆盖 v4 迁移、会话快照、按 `agent_id` 的过滤/游标与 EXPLAIN 观察。
-> automation 投递使用同一快照选择器留待 C3 切片。
+> C3 让 automation `new_session` 的 saved target 复用同一快照选择器：scheduler 不装配
+> Agents 端口，首次投递读 live 并冻结，重试 attach 已存快照；本机 memory/HTTP 契约通过，
+> 双库 host 级用例未运行（缺隔离 DSN）。
 
 Peri Swarm 是服务端部署的实现主线，不是生产就绪声明：Rivet actor 接线、会话托管与沙箱编排由本 crate 唯一实现。
 早期试验性 TS 适配层（`npm-packages/peri-rivet`、`npm-packages/agent-builder`）已于
@@ -1205,7 +1207,9 @@ Vaults 由 `peri-swarm/src/vaults`（领域、加密、快照）与 `src/http/va
 
 `/v1/agents` 是保存的 Agent 定义注册表。`sessions.create` 的 inline `agent` 仍按 §4.3
 处理且不读取注册表；顶层 `agent_id` 则由会话 owner 读取一次该注册表并固化快照
-（§4.3，C2 切片）。automation `new_session` 的同一接线留待 C3（§4.11）。
+（§4.3，C2 切片）。automation `new_session` 的 `agent_id` 构造同一
+`SavedAgentSelection`（无 overrides），由同一个会话 owner 在一次读取中完成应用检查与
+快照固化（§4.11，C3 切片）；scheduler 因此不装配 Agents 端口，也不维护第二张应用判定表。
 ID 由服务端生成 `agent_<uuidv7>`，`created_at`/`updated_at` 为 Unix 秒。
 
 - **创建**：接受官方全部字段并一次性 resolve 默认：`multi_agent` disabled 或
@@ -1329,9 +1333,19 @@ invocation，否则 `404 unknown_automation_invocation`。响应含
 `experimental.time_awareness=true`、非 `mcp` 工具、MCP `stdio`/`credential_id`/
 `connection_origin="environment"`/`request_metadata`/`required=true` 均 422，
 `details.param` 指向 `target.agent...`；hosted 环境任意非空 override → 422
-`unsupported_environment_field`；`self_hosted` → 422 `unsupported_environment`。投递时
-重新读取 `agent_id` 的 live 定义；若已被改成不可应用，本次 invocation `failed` 且
-`error.code=agent_config_unsupported`，automation 保持 active。
+`unsupported_environment_field`；`self_hosted` → 422 `unsupported_environment`。
+
+**投递时的 agent 解析（C3）**：`new_session` 的 saved target 不再由 scheduler 读取
+registry，而是把目标 `agent_id` 作为同一 `SavedAgentSelection` 交给会话 owner。该
+invocation 的首次投递读一次 live 定义、用 `target.agent` 前缀的应用矩阵检查并固化
+快照；同一 invocation 的重试命中已有会话行时 attach 已存快照，不再读 registry，也不
+产生第二会话行或第二条初始 user item。下一 invocation 读编辑后的定义，旧会话不漂移。
+inline target 仍是 `root` 会话。投递错误分类：只有 `target.agent` 前缀的
+`unsupported_contract`/`unsupported_tool` 422 映射为 invocation `failed` 且
+`error.code=agent_config_unsupported`、automation 保持 active；Vault/环境等下游 422
+保留原码；registry 不可用（503）仍按 release/retry；saved agent 不存在（404）记
+`unknown_agent`，不按死目标会话暂停。registry 删除被 automation 引用时仍是
+`409 agent_in_use`，因此 404 投递只在外部绕过引用约束时出现。
 
 ## 5. MCP 注入
 
@@ -1348,6 +1362,9 @@ invocation，否则 `404 unknown_automation_invocation`。响应含
   `require_approval`、`allowed_tools` 与扩展字段进入该条目的 `_meta`。
   `allowed_tools` 只是转发给宿主的**历史声明**，本部署不据此做工具授权或过滤；
   保存 Agent 的同名声明同样只进入快照与转发，不能被当作已执行的 allowlist。
+  保存 Agent 的 MCP 声明在会话创建时与 model/instructions 一起冻结：interactive
+  `agent_id` 与 automation saved target 共用同一次 live 读取与快照固化，automation
+  同一 invocation 的重试只复用已存快照（§4.11）。
 - `defer_loading` 是 **Peri 扩展**（官方 `AgentToolResourceMcp` 没有该字段，只有
   `function` 工具上有）：`false` 把该 server 的全部工具提升为 direct，省略或
   `true` 保持 deferred（只能经 ToolSearch/ToolInvoke）。`null`/非布尔在 HTTP 层
@@ -1607,7 +1624,10 @@ Bun：
     26 项已在临时 role/db 上通过；未跑官方 SDK、SIGTERM 排空或多副本实机。`Idempotency-Key`
     接受但不重放。Saved Agent 会话（C2）已支持顶层 `agent_id`、inline 覆盖、attach
     冲突、快照过滤与 POST update；嵌套 `agent.agent_id` 不是创建字段（按决策保持
-    `400 unknown_field`）。automation 投递使用同一快照选择器仍待 C3。
+    `400 unknown_field`）。automation `new_session` 的 saved target 已复用同一快照
+    选择器（C3）：scheduler 不装配 Agents 端口，首次投递读 live 并冻结，重试 attach
+    已存快照，下一 invocation 读新定义；本机 memory service 与 HTTP tick 契约通过，
+    但两库（Peri 会话库 + Swarm 状态库）C3 用例未运行，不能据此声称端到端验收。
     模板只登记、不应用，引用仍 422；目标会话失败的暂停只在投递时检测，无后台 watcher。
     `bootstrap.rs` 当前 1044 行（计划记录基线 1018），超过 1000 行，未在本轮重构。
 

@@ -981,3 +981,6 @@ async fn action_routes_reject_other_verbs_and_require_auth() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
     assert_eq!(error_code(&value), "unauthorized");
 }
+
+#[path = "http_automations_test/saved_agent.rs"]
+mod saved_agent;

@@ -1,10 +1,16 @@
 //! Delivery of one claimed invocation to its target (`plan §5.2`/`§5.3`).
 //!
-//! Classification reads [`SwarmError::kind`]/[`SwarmError::code`] only, never
-//! the message. A missing or dead `existing_session` target is a permanent
-//! `target_session_failed` and pauses the automation; a transient
+//! Classification reads [`SwarmError::kind`]/[`SwarmError::code`] and, only for
+//! the target-agent application matrix, the diagnostic path in `details`. It
+//! never reads the message. A missing or dead `existing_session` target is a
+//! permanent `target_session_failed` and pauses the automation; a transient
 //! `503`/`429`/`5xx` keeps the invocation queued; a `409`/`422` is terminal for
 //! this invocation but never pauses the automation.
+//!
+//! A `new_session` target with a saved agent is delivered as the same typed
+//! [`SavedAgentSelection`] an interactive create uses. The scheduler holds no
+//! Agents port: the session create owner performs the single registry read, the
+//! applicability check and the snapshot freeze.
 //!
 //! [`DeliveryTargets`] is the narrow adapter over the public [`SwarmService`]
 //! boundary: create/retrieve/accept-input plus running a deferred turn. It adds
@@ -20,12 +26,12 @@ use crate::domain::input_id::input_id_for_key;
 use crate::domain::{
     resolve_cwd, AutomationEnvironment, AutomationInputMessage, AutomationRow, AutomationTarget,
     EnvironmentKind, ErrorCode, ErrorKind, InputKind, InputMode, InputSubmission, InvocationError,
-    InvocationRow, LogicalId, SessionState, SkipReason, SwarmError, UpdateField,
+    InvocationRow, LogicalId, SavedAgentSelection, SessionState, SkipReason, SwarmError,
+    UpdateField,
 };
 use crate::service::{
     AcceptedInput, CreateSessionCommand, CreateSessionResult, PendingTurn, SwarmService,
 };
-use crate::store::AgentStore;
 use crate::vaults::session::VaultIds;
 
 /// Outcome of one delivery attempt, before the terminal/retry decision.
@@ -105,14 +111,13 @@ fn spawn_pending(service: Arc<dyn SwarmService>, pending: PendingTurn) {
 /// Deliver `invocation` to the target saved on `automation`.
 pub(crate) async fn deliver_invocation(
     targets: &dyn DeliveryTargets,
-    agents: &dyn AgentStore,
     workspace_root: &Path,
     automation: &AutomationRow,
     invocation: &InvocationRow,
 ) -> DeliveryResult {
     match &automation.target {
         AutomationTarget::NewSession { .. } => {
-            deliver_new_session(targets, agents, workspace_root, automation, invocation).await
+            deliver_new_session(targets, workspace_root, automation, invocation).await
         }
         AutomationTarget::ExistingSession { .. } => {
             deliver_existing_session(targets, automation, invocation).await
@@ -120,14 +125,57 @@ pub(crate) async fn deliver_invocation(
     }
 }
 
+/// The agent half of a `new_session` delivery.
+///
+/// A saved target forwards the same typed selector an interactive create uses:
+/// the create owner reads the registry once, checks applicability with the
+/// `target.agent` prefix and freezes the snapshot. The scheduler therefore
+/// never holds an Agents port and cannot drift a second applicability table. An
+/// inline target keeps its historical `root` session.
+struct NewSessionAgent {
+    model: Option<String>,
+    instructions: Option<String>,
+    mcp_tools: Vec<crate::domain::McpToolSpec>,
+    saved_agent: Option<SavedAgentSelection>,
+}
+
+fn new_session_agent(
+    agent: Option<&crate::domain::AutomationAgentConfig>,
+    agent_id: Option<&str>,
+) -> Result<NewSessionAgent, SwarmError> {
+    if let Some(agent_id) = agent_id {
+        return Ok(NewSessionAgent {
+            model: None,
+            instructions: None,
+            mcp_tools: Vec::new(),
+            saved_agent: Some(SavedAgentSelection::automation(agent_id)),
+        });
+    }
+    let Some(config) = agent else {
+        return Err(SwarmError::invalid_input(
+            "a new_session target needs exactly one of agent or agent_id",
+        )
+        .with_details(serde_json::json!({ "field": "target.agent" })));
+    };
+    let definition = crate::service::automation_agent::definition_from_inline(config);
+    crate::service::automation_agent::ensure_applicable(&definition)?;
+    Ok(NewSessionAgent {
+        model: Some(definition.model.clone()),
+        instructions: definition.instructions.clone(),
+        mcp_tools: crate::service::automation_agent::mcp_tools(&definition)?,
+        saved_agent: None,
+    })
+}
+
 async fn deliver_new_session(
     targets: &dyn DeliveryTargets,
-    agents: &dyn AgentStore,
     workspace_root: &Path,
     automation: &AutomationRow,
     invocation: &InvocationRow,
 ) -> DeliveryResult {
     let AutomationTarget::NewSession {
+        agent,
+        agent_id,
         environment,
         input,
         metadata,
@@ -137,25 +185,12 @@ async fn deliver_new_session(
     else {
         unreachable!("deliver_new_session is only called for a new_session target");
     };
-    let definition = match crate::service::automation_agent::resolve_definition(
-        agents,
-        &automation.target,
-    )
-    .await
-    {
-        Ok(Some(definition)) => definition,
-        Ok(None) => {
-            unreachable!("a new_session target always carries an agent definition")
-        }
-        Err(error) => return agent_failure(error),
-    };
     // A saved agent may have been edited after the automation was created; the
-    // live definition is re-checked on every delivery (`plan §3.4`).
-    if let Err(error) = crate::service::automation_agent::ensure_applicable(&definition) {
-        return agent_failure(error);
-    }
-    let mcp_tools = match crate::service::automation_agent::mcp_tools(&definition) {
-        Ok(tools) => tools,
+    // session create owner re-checks the live definition on the first delivery
+    // and freezes it. A retried delivery of the same invocation attaches the
+    // stored session and never reads the registry again (`plan §5`).
+    let agent = match new_session_agent(agent.as_ref(), agent_id.as_deref()) {
+        Ok(agent) => agent,
         Err(error) => return agent_failure(error),
     };
     let text = AutomationInputMessage::join_texts(input);
@@ -183,14 +218,14 @@ async fn deliver_new_session(
     let command = CreateSessionCommand {
         logical_id,
         cwd,
-        model: Some(definition.model.clone()),
-        instructions: definition.instructions.clone(),
-        mcp_tools,
+        model: agent.model,
+        instructions: agent.instructions,
+        mcp_tools: agent.mcp_tools,
         metadata: UpdateField::Set(metadata.clone()),
         prompt_cache_options: UpdateField::Keep,
         initial_input: Some(text),
         initial_input_id: Some(initial_input_id),
-        saved_agent: None,
+        saved_agent: agent.saved_agent,
         environment: environment_kind,
         environment_id,
         vault_ids: VaultIds::Replace(vault_ids.clone()),
@@ -200,7 +235,7 @@ async fn deliver_new_session(
     };
     match targets.create_session(command).await {
         Ok(session_id) => DeliveryResult::Completed { session_id },
-        Err(error) => classify(error, false),
+        Err(error) => agent_failure(error),
     }
 }
 
@@ -291,18 +326,43 @@ fn target_session_failed() -> DeliveryResult {
     }
 }
 
-/// A saved target agent that no longer applies fails this invocation with the
-/// stable `agent_config_unsupported` code and leaves the automation active.
-/// A registry read that is merely unavailable stays retryable (`plan §5.3`):
-/// the saved definition is not known to be wrong.
-fn agent_failure(error: SwarmError) -> DeliveryResult {
-    if error.kind() == ErrorKind::Unprocessable {
+/// A target agent that no longer applies fails this invocation with the stable
+/// `agent_config_unsupported` code and leaves the automation active.
+///
+/// Only this deployment's applicability matrix is rewritten: the error must be
+/// a `422` whose `unsupported_contract`/`unsupported_tool` diagnostics point at
+/// `target.agent...` (the two constructors use `details.param` and
+/// `details.field` respectively). A downstream `422` from the Vault or
+/// environment keeps its own code. A registry read that is merely unavailable
+/// stays retryable and an unknown saved agent is a terminal `unknown_agent`;
+/// neither is `target_session_failed` (`plan §5`).
+pub(super) fn agent_failure(error: SwarmError) -> DeliveryResult {
+    if is_target_agent_rejection(&error) {
         return DeliveryResult::Failed {
             error: InvocationError::new("agent_config_unsupported", error.message()),
             pause: false,
         };
     }
     classify(error, false)
+}
+
+fn is_target_agent_rejection(error: &SwarmError) -> bool {
+    if error.kind() != ErrorKind::Unprocessable {
+        return false;
+    }
+    if !matches!(
+        error.code(),
+        ErrorCode::UnsupportedContract | ErrorCode::UnsupportedTool
+    ) {
+        return false;
+    }
+    let details = error.details();
+    ["param", "field"].into_iter().any(|key| {
+        details
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|path| path.starts_with("target.agent"))
+    })
 }
 
 #[cfg(test)]

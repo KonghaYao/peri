@@ -19,6 +19,7 @@ mod rivet_actor_test;
 mod session_agent_projection_test;
 mod session_resources_test;
 mod session_vaults;
+mod state_store_agent_sessions_test;
 mod state_store_failure_test;
 mod state_store_none_delete_test;
 mod state_store_support;
