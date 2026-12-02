@@ -1,5 +1,7 @@
 //! Public registry contract without launching a worker.
 
+#![cfg(unix)]
+
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
