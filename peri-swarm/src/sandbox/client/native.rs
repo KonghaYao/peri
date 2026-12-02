@@ -98,9 +98,15 @@ impl SandboxClient {
         let path = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(path.as_bytes())
             .map_err(|_| invalid_path())?;
-        let path = PathBuf::from(String::from_utf8(path).map_err(|_| invalid_path())?);
-        if !path.is_absolute()
-            || path.file_name().and_then(std::ffi::OsStr::to_str) != Some("workspace")
+        let path = String::from_utf8(path).map_err(|_| invalid_path())?;
+        // The sandbox service is Unix-only, so the header always carries a
+        // POSIX path. Validate it with POSIX rules instead of host path
+        // semantics; a Windows gateway must accept a Linux workspace path.
+        if !crate::vaults::session::is_absolute_workspace(&path) {
+            return Err(invalid_path());
+        }
+        let path = PathBuf::from(path);
+        if path.file_name().and_then(std::ffi::OsStr::to_str) != Some("workspace")
             || path
                 .parent()
                 .and_then(std::path::Path::file_name)
