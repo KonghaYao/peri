@@ -300,6 +300,11 @@ pub fn run() -> DoctorReport {
         settings::resolve_settings_path(settings_value.as_deref(), home.as_deref()).ok();
     let settings = settings::load_from_value(settings_value.as_deref(), home.as_deref());
     let srt_value = std::env::var_os(SRT_CLI_ENV);
+    // `direct` 不读取 SRT CLI：非法值也不阻塞无隔离 provider。
+    let srt = match select_provider(&platform, &provider_selection) {
+        Ok(ProviderKind::Direct) => Ok(None),
+        _ => srt_runtime_from_value(srt_value.as_deref()),
+    };
     report(DoctorInput {
         config,
         platform,
@@ -307,7 +312,7 @@ pub fn run() -> DoctorReport {
         settings,
         settings_path,
         executable: PathBuf::from(current_executable()),
-        srt: srt_runtime_from_value(srt_value.as_deref()),
+        srt,
         probe: EnvironmentProbe::system(),
     })
 }

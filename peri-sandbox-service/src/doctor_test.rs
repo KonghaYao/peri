@@ -191,6 +191,20 @@ fn direct_needs_no_srt_or_isolation_tools() {
 }
 
 #[test]
+fn direct_ignores_an_invalid_srt_cli_value() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = prepared_root(&directory);
+    let mut input = input(config(&root), "macos", "direct");
+    // `serve` 对 direct 不读取该变量；doctor 的 srt 检查也必须放行。
+    input.srt = srt_runtime_from_value(Some(std::ffi::OsStr::new("bin/srt")));
+    input.probe = EnvironmentProbe::fixed().with_executable(EXECUTABLE);
+    let report = report(input);
+    assert!(report.supported, "{report:?}");
+    assert!(report.checks["srt"].ok);
+    assert!(report.srt_cli.is_none());
+}
+
+#[test]
 fn isolated_provider_requires_the_srt_cli() {
     let directory = tempfile::tempdir().unwrap();
     let root = prepared_root(&directory);

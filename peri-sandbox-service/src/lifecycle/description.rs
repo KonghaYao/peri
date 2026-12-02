@@ -6,7 +6,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 
 use crate::bindings::{derive_sandbox_id, workspace_path, Binding};
-use crate::errors::SwarmError;
+use crate::errors::{ErrorCode, SwarmError};
 
 /// 管理面与 `describe` 共用的对外状态；`stopping` 不对外。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -90,14 +90,36 @@ impl Reservation {
         root: &Path,
         now: DateTime<Utc>,
     ) -> Result<Self, SwarmError> {
-        let (sandbox_id, workspace_path) = match binding {
-            Some(binding) => (binding.sandbox_id.clone(), binding.workspace_path.clone()),
-            None => {
-                let sandbox_id = derive_sandbox_id(logical_env_id);
-                let path = workspace_path(root, &sandbox_id)?;
-                (sandbox_id, path)
+        let sandbox_id = match binding {
+            Some(binding) => {
+                // Bun 的 `startEntry` 只传 sandboxId/sandboxesRoot，workspace 始终由
+                // root+id 派生；绑定里的路径绝不用于启动。这里先校验它与派生路径
+                // 指向同一位置（兼容 Bun 写入的未 realpath 根），再使用派生路径。
+                let expected = workspace_path(root, &binding.sandbox_id)?;
+                if !crate::paths::same_resolved_path(
+                    Path::new(&binding.workspace_path),
+                    Path::new(&expected),
+                ) {
+                    tracing::warn!(
+                        event = "swarm_binding_workspace_mismatch",
+                        logical_env_id = %logical_env_id,
+                        sandbox_id = %binding.sandbox_id,
+                        workspace_path = %binding.workspace_path,
+                        "binding workspacePath is not the managed workspace for this sandbox"
+                    );
+                    return Err(SwarmError::new(
+                        ErrorCode::BindingsInvalid,
+                        format!(
+                            "binding workspacePath is not the managed workspace for {}: {}",
+                            binding.sandbox_id, binding.workspace_path
+                        ),
+                    ));
+                }
+                binding.sandbox_id.clone()
             }
+            None => derive_sandbox_id(logical_env_id),
         };
+        let workspace_path = workspace_path(root, &sandbox_id)?;
         Ok(Self {
             sandbox_id,
             workspace_path,

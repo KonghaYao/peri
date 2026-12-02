@@ -391,3 +391,84 @@ async fn reserve_does_not_create_the_workspace_or_start_a_worker() {
     assert!(!fixture.root.join(&reserved.sandbox_id).exists());
     assert_eq!(launcher.starts(), 0);
 }
+
+#[tokio::test]
+async fn a_bun_shaped_binding_starts_under_the_canonical_root() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let real_root = directory.path().join("real").join("sandboxes");
+    std::fs::create_dir_all(&real_root).unwrap();
+    let link = directory.path().join("link");
+    symlink(&real_root, &link).unwrap();
+    let canonical_root = std::fs::canonicalize(&link).unwrap();
+    let sandbox_id = crate::bindings::derive_sandbox_id("env-migrate");
+    let bindings = Arc::new(BindingsStore::load(&canonical_root).unwrap());
+    bindings
+        .record(
+            "env-migrate",
+            Binding {
+                sandbox_id: sandbox_id.clone(),
+                workspace_path: link
+                    .join(&sandbox_id)
+                    .join("workspace")
+                    .display()
+                    .to_string(),
+                last_run_id: Some("run_0123456789abcdef01234567".to_owned()),
+                last_used_at: "2026-12-02T00:00:00.000Z".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let launcher = Arc::new(FakeLauncher::new());
+    let manager = Manager::new(ManagerConfig {
+        root: canonical_root.clone(),
+        bindings: Arc::clone(&bindings),
+        idle_ms: 30 * 60_000,
+        launcher: Arc::clone(&launcher) as Arc<dyn WorkerLauncher>,
+    })
+    .unwrap();
+
+    let ready = manager.ensure("env-migrate").await.unwrap();
+    assert_eq!(ready.state, SandboxState::Ready);
+    assert_eq!(
+        ready.workspace_path,
+        canonical_root
+            .join(&sandbox_id)
+            .join("workspace")
+            .display()
+            .to_string(),
+        "the worker always starts from root + sandboxId"
+    );
+    assert_eq!(launcher.starts(), 1);
+}
+
+#[tokio::test]
+async fn a_tampered_binding_workspace_is_rejected_before_creating_directories() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    let sandbox_id = crate::bindings::derive_sandbox_id("env-tampered");
+    let outside = fixture._directory.path().join("outside").join("workspace");
+    fixture
+        .bindings
+        .record(
+            "env-tampered",
+            Binding {
+                sandbox_id: sandbox_id.clone(),
+                workspace_path: outside.display().to_string(),
+                last_run_id: None,
+                last_used_at: "2026-12-02T00:00:00.000Z".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let error = fixture.manager.ensure("env-tampered").await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::BindingsInvalid);
+    assert!(error.message().contains("not the managed workspace"));
+    assert!(
+        !outside.exists(),
+        "a tampered binding must not create directories"
+    );
+    assert_eq!(launcher.starts(), 0);
+}

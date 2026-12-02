@@ -28,6 +28,8 @@ pub enum ErrorCode {
     InvalidFilePath,
     /// 文件桥的工作区布局不是本服务管理的 `<root>/<sandboxId>/workspace`。
     FileConflict,
+    /// 受管理路径上的信任冲突（符号链接、属主或权限不符）。
+    Conflict,
     /// 文件桥的扫描预算或文件大小超限。
     FileTooLarge,
     /// 文件桥写入的全局/每目标队列已满。
@@ -77,6 +79,7 @@ impl ErrorCode {
             Self::InvalidRequest => "invalid_request",
             Self::InvalidFilePath => "invalid_file_path",
             Self::FileConflict => "file_conflict",
+            Self::Conflict => "conflict",
             Self::FileTooLarge => "file_too_large",
             Self::WriteQueueFull => "write_queue_full",
             Self::WriteOutcomeUnknown => "write_outcome_unknown",
@@ -111,8 +114,9 @@ impl ErrorCode {
             | Self::InvalidRequest
             | Self::InvalidFilePath => StatusCode::BAD_REQUEST,
             Self::SandboxNotFound | Self::NotFound => StatusCode::NOT_FOUND,
-            // 文件桥的 409/413 沿用 Bun `swarmErrorStatus` 的冻结映射。
-            Self::FileConflict => StatusCode::CONFLICT,
+            // 文件桥的 409/413 沿用 Bun `swarmErrorStatus` 的冻结映射；
+            // `conflict` 是 Bun `SandboxError('conflict')`（不可信沙箱 tmp）的 409。
+            Self::FileConflict | Self::Conflict => StatusCode::CONFLICT,
             Self::FileTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::SandboxCold => StatusCode::METHOD_NOT_ALLOWED,

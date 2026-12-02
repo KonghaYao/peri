@@ -560,8 +560,106 @@ async fn fifty_thousand_entries_exceed_the_scan_budget() {
 fn file_error_codes_use_the_frozen_statuses() {
     assert_eq!(ErrorCode::InvalidFilePath.status(), StatusCode::BAD_REQUEST);
     assert_eq!(ErrorCode::FileConflict.status(), StatusCode::CONFLICT);
+    assert_eq!(ErrorCode::Conflict.status(), StatusCode::CONFLICT);
     assert_eq!(
         ErrorCode::FileTooLarge.status(),
         StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[tokio::test]
+async fn a_bun_shaped_binding_under_a_symlinked_root_still_serves_the_bridge() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let real_root = directory.path().join("real").join("sandboxes");
+    std::fs::create_dir_all(&real_root).unwrap();
+    let link = directory.path().join("link");
+    symlink(&real_root, &link).unwrap();
+    let canonical_root = std::fs::canonicalize(&link).unwrap();
+    assert_ne!(canonical_root, link, "the fixture must exercise a symlink");
+
+    let sandbox_id = derive_sandbox_id("env-migrate");
+    let workspace = canonical_root.join(&sandbox_id).join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("existing.txt"), "hello").unwrap();
+    // Bun `prepareSwarmRoot` 只校验、不 realpath；绑定里存的是输入根（/tmp/link）。
+    let bun_workspace = link.join(&sandbox_id).join("workspace");
+
+    let bindings = Arc::new(BindingsStore::load(&canonical_root).unwrap());
+    bindings
+        .record(
+            "env-migrate",
+            Binding {
+                sandbox_id: sandbox_id.clone(),
+                workspace_path: bun_workspace.display().to_string(),
+                last_run_id: Some("run_0123456789abcdef01234567".to_owned()),
+                last_used_at: "2026-12-02T00:00:00.000Z".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let manager = Arc::new(
+        Manager::new(ManagerConfig {
+            root: canonical_root.clone(),
+            bindings: Arc::clone(&bindings),
+            idle_ms: 30 * 60_000,
+            launcher: Arc::new(FakeLauncher::new()) as Arc<dyn WorkerLauncher>,
+        })
+        .unwrap(),
+    );
+    let state = AdminState::new(Arc::clone(&manager), None, HOST.to_owned());
+    let app = router(state);
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/sandboxes/env-migrate")
+        .header(header::HOST, HOST)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let view: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        view["sandbox"]["workspacePath"].as_str().unwrap(),
+        bun_workspace.display().to_string(),
+        "describe keeps Bun's stored path"
+    );
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/sandboxes/env-migrate/files")
+        .header(header::HOST, HOST)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        String::from_utf8_lossy(&body).contains("existing.txt"),
+        "list must see the migrated workspace"
+    );
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/sandboxes/env-migrate/files")
+        .header(header::HOST, HOST)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"path":"/workspace/new.txt","data":"aGVsbG8="}"#.to_owned(),
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(std::fs::read(workspace.join("new.txt")).unwrap(), b"hello");
+
+    let stored = std::fs::read_to_string(canonical_root.join("bindings.json")).unwrap();
+    assert!(
+        stored.contains(&bun_workspace.display().to_string()),
+        "migration must not rewrite the binding path"
     );
 }

@@ -25,6 +25,7 @@ use crate::errors::{ErrorCode, SwarmError};
 use crate::lifecycle::worker::{Worker, WorkerLauncher, WorkerSpec};
 
 mod description;
+mod fs_guard;
 pub mod launch;
 pub mod provider;
 pub mod worker;
@@ -259,19 +260,19 @@ impl Manager {
         let reservation = self.begin_reservation(logical_env_id).await?;
         let started_at = (self.inner.now)();
         let workspace = PathBuf::from(&reservation.workspace_path);
-        if let Err(error) = tokio::fs::create_dir_all(&workspace).await {
-            let message = format!(
-                "cannot create the sandbox workspace {}: {error}",
-                workspace.display()
-            );
+        let sandbox_root = self.inner.root.join(&reservation.sandbox_id);
+        if let Err(error) = fs_guard::prepare_workspace(&self.inner.root, &sandbox_root, &workspace)
+        {
+            let message = error.message().to_owned();
+            let code = error.code();
             self.mark_failed(
                 logical_env_id,
                 &reservation,
-                ErrorCode::StartFailed,
+                code,
                 message.clone(),
                 started_at,
             );
-            return Err(SwarmError::new(ErrorCode::StartFailed, message));
+            return Err(SwarmError::new(code, message));
         }
         let run_id = new_run_id();
         let spec = WorkerSpec {

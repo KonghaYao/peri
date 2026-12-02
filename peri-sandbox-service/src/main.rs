@@ -18,7 +18,7 @@ use peri_sandbox::bindings::BindingsStore;
 use peri_sandbox::config::{prepare_sandboxes_root, ServeConfig};
 use peri_sandbox::errors::{ErrorCode, SwarmError};
 use peri_sandbox::idle::{sweep_interval, Sweeper};
-use peri_sandbox::lifecycle::launch::{srt_runtime_from_env, SRT_SECCOMP_FLAG};
+use peri_sandbox::lifecycle::launch::{srt_runtime_for_provider, SRT_CLI_ENV, SRT_SECCOMP_FLAG};
 use peri_sandbox::lifecycle::provider::{selection_from_env, ProviderKind};
 use peri_sandbox::lifecycle::worker::{ProcessLauncher, WorkerLauncher};
 use peri_sandbox::lifecycle::{select_provider, Manager, ManagerConfig};
@@ -97,7 +97,9 @@ fn serve() -> ExitCode {
         Ok(provider) => provider,
         Err(error) => return failed(&error),
     };
-    let srt = match srt_runtime_from_env() {
+    // `direct` 不读取 SRT CLI：非法值不得阻塞无隔离 provider（doctor 同义）。
+    let srt_value = std::env::var_os(SRT_CLI_ENV);
+    let srt = match srt_runtime_for_provider(provider, srt_value.as_deref()) {
         Ok(srt) => srt,
         Err(error) => return failed(&error),
     };

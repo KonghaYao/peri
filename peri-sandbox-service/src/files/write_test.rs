@@ -26,7 +26,9 @@ use crate::lifecycle::worker::WorkerLauncher;
 use crate::lifecycle::{Manager, ManagerConfig};
 use crate::test_support::FakeLauncher;
 
-use super::{decode_file_data, write_workspace_file, WriteHooks, WriteOptions};
+use super::{
+    decode_file_data, write_workspace_file, write_workspace_file_admitted, WriteHooks, WriteOptions,
+};
 
 const HOST: &str = "127.0.0.1:8081";
 const JSON_HEADERS: &str = JSON_CONTENT_TYPE;
@@ -780,6 +782,81 @@ async fn timed_out_write_removes_its_temporary_file() {
     assert_eq!(error.code(), ErrorCode::WriteOutcomeUnknown);
     assert!(!workspace.join("slow.txt").exists());
     assert!(no_temporary_files(&workspace));
+}
+
+#[tokio::test]
+async fn an_aborted_write_keeps_the_delete_barrier_and_admission() {
+    let harness = Harness::start(None);
+    harness.reserve("env-a").await;
+    let workspace = harness.workspace("env-a");
+    let manager = Arc::clone(&harness.manager);
+    let bridge = Arc::clone(&harness.bridge);
+    let gate = Arc::new(Gate::default());
+    let admission = bridge.admit(None).unwrap();
+
+    let request = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        let bridge = Arc::clone(&bridge);
+        let hook_gate = Arc::clone(&gate);
+        async move {
+            write_workspace_file_admitted(
+                &manager,
+                &bridge,
+                "env-a",
+                "/workspace/cancelled.txt",
+                "cGF5bG9hZA==",
+                WriteOptions {
+                    timeout: Duration::from_secs(15),
+                    hooks: WriteHooks {
+                        before_commit: Some(Box::new(move || hook_gate.enter())),
+                        ..WriteHooks::default()
+                    },
+                },
+                Some(admission),
+            )
+            .await
+        }
+    });
+    wait_until(|| gate.wait_entered()).await;
+
+    // 模拟客户端 RST / 上层 abort：只剩 blocked 的阻塞写。
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        bridge.pending_requests(),
+        1,
+        "aborting the HTTP future must not release the admission slot"
+    );
+
+    let closing = {
+        let manager = Arc::clone(&manager);
+        tokio::spawn(async move { manager.close("env-a", true).await })
+    };
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !closing.is_finished(),
+        "close must still wait for the detached blocking write"
+    );
+    assert!(workspace.is_dir(), "the write still owns its directory");
+    assert_eq!(
+        bridge.pending_requests(),
+        1,
+        "the detached write still occupies its admission slot"
+    );
+
+    gate.release();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), closing)
+        .await
+        .expect("close resumes after the detached write settles")
+        .unwrap()
+        .unwrap();
+    assert!(outcome.deleted_data);
+    assert_eq!(bridge.pending_requests(), 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !workspace.exists(),
+        "a canceled request must not recreate the workspace after delete"
+    );
 }
 
 #[tokio::test]

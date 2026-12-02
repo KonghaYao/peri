@@ -304,3 +304,7 @@ impl ResponseTap {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "proxy_body_test.rs"]
+mod body_tests;

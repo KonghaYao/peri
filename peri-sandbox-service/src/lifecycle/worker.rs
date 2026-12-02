@@ -31,8 +31,10 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
 
 use crate::errors::ErrorCode;
+use crate::lifecycle::fs_guard;
 use crate::lifecycle::launch::{
-    layout_for, plan_for, LaunchPlan, SandboxLayout, SrtRuntime, SystemdLimits,
+    apply_launch_environment, layout_for, plan_for, LaunchPlan, SandboxLayout, SrtRuntime,
+    SystemdLimits,
 };
 use crate::lifecycle::provider::ProviderKind;
 use crate::mcp::backend::SandboxMcp;
@@ -56,6 +58,8 @@ pub enum LaunchFailureCode {
     StartFailed,
     /// worker 在就绪握手前退出。
     BackendExited,
+    /// 受管理路径不可信（符号链接、属主或权限不符）；对应 Bun `conflict` 的 409。
+    Conflict,
 }
 
 impl LaunchFailureCode {
@@ -65,6 +69,7 @@ impl LaunchFailureCode {
         match self {
             Self::StartFailed => ErrorCode::StartFailed,
             Self::BackendExited => ErrorCode::BackendExited,
+            Self::Conflict => ErrorCode::Conflict,
         }
     }
 }
@@ -91,6 +96,15 @@ impl LaunchError {
     pub fn backend_exited(message: impl Into<String>) -> Self {
         Self {
             code: LaunchFailureCode::BackendExited,
+            message: message.into(),
+        }
+    }
+
+    /// 受管理路径不可信（Bun `conflict`）。
+    #[must_use]
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            code: LaunchFailureCode::Conflict,
             message: message.into(),
         }
     }
@@ -310,26 +324,16 @@ impl ProcessLauncher {
 
     /// 启动并完成 `initialize` / `tools/list` 握手。
     pub async fn start_with_report(&self, spec: WorkerSpec) -> Result<LaunchedWorker, LaunchError> {
-        tokio::fs::create_dir_all(&spec.workspace_path)
-            .await
-            .map_err(|error| {
-                LaunchError::start_failed(format!(
-                    "cannot create the sandbox workspace {}: {error}",
-                    spec.workspace_path.display()
-                ))
-            })?;
         let plan = self.plan(&spec)?;
+        let layout = layout_for(plan.provider, &spec)?;
+        fs_guard::prepare_layout(plan.provider, &layout).map_err(layout_error)?;
         if plan.provider != ProviderKind::Direct {
-            let layout = layout_for(plan.provider, &spec)?;
             prepare_isolated_layout(&layout, self.srt.as_ref()).await?;
         }
         let mut command = tokio::process::Command::new(&plan.program);
         command.args(&plan.args);
         command.current_dir(&plan.current_dir);
-        if let Some(env) = plan.env.as_ref() {
-            command.env_clear();
-            command.envs(env.iter().map(|(key, value)| (key, value)));
-        }
+        apply_launch_environment(&mut command, &plan);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -434,6 +438,7 @@ impl ProcessLauncher {
             mcp: Arc::clone(&mcp),
             server: server.clone(),
             tools: tools.clone(),
+            macos_tmp: (plan.provider == ProviderKind::MacosProcessGroup).then_some(layout.tmp),
         });
         tracing::info!(
             target: STDERR_TARGET,
@@ -465,11 +470,12 @@ impl WorkerLauncher for ProcessLauncher {
     }
 }
 
-/// 隔离 provider 的启动前提：home 布局存在、SRT CLI 可执行、policy 已生成。
+/// 隔离 provider 的启动前提：SRT CLI 可执行、policy 已生成。
 ///
-/// 任何一项缺失都返回 `start_failed`；这里刻意**不**回落到 `direct`——选择结果与
-/// 实际 argv 必须一致。policy 生成不在本服务范围（见任务契约待确认项），当前由部署
-/// 方在 `<root>/<sandboxId>/policy.json` 提供。
+/// 目录布局由 [`fs_guard::prepare_layout`] 统一创建/校验（0700、拒绝符号链接），
+/// 这里只做隔离专属检查。任何一项缺失都返回 `start_failed`；刻意**不**回落到
+/// `direct`——选择结果与实际 argv 必须一致。policy 生成不在本服务范围（见任务
+/// 契约待确认项），当前由部署方在 `<root>/<sandboxId>/policy.json` 提供。
 async fn prepare_isolated_layout(
     layout: &SandboxLayout,
     srt: Option<&SrtRuntime>,
@@ -479,27 +485,7 @@ async fn prepare_isolated_layout(
             "SRT CLI is not configured; refusing to launch an isolated provider directly",
         )
     })?;
-    for directory in [
-        &layout.home,
-        &layout.home.join(".config"),
-        &layout.home.join(".git-template"),
-        &layout.tmp,
-        &layout.tmp.join("claude"),
-    ] {
-        tokio::fs::create_dir_all(directory)
-            .await
-            .map_err(|error| {
-                LaunchError::start_failed(format!(
-                    "cannot create the sandbox home {}: {error}",
-                    directory.display()
-                ))
-            })?;
-    }
-    if !tokio::fs::metadata(srt.cli())
-        .await
-        .map(|metadata| metadata.is_file())
-        .unwrap_or(false)
-    {
+    if !is_executable_file(srt.cli()).await {
         return Err(LaunchError::start_failed(format!(
             "SRT CLI is not an executable file: {}",
             srt.cli().display()
@@ -517,6 +503,33 @@ async fn prepare_isolated_layout(
         )));
     }
     Ok(())
+}
+
+/// 普通文件且带可执行位（Bun 通过 SRT 模块解析拿到可执行入口；这里与 doctor 同义）。
+async fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = tokio::fs::metadata(path).await else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// 目录守卫的 `SwarmError` → `LaunchError`：Bun `conflict` 映射 409，其余按启动失败。
+fn layout_error(error: crate::errors::SwarmError) -> LaunchError {
+    match error.code() {
+        ErrorCode::Conflict => LaunchError::conflict(error.message().to_owned()),
+        _ => LaunchError::start_failed(error.message().to_owned()),
+    }
 }
 
 /// worker 的固定 argv 形状（与 Bun provider 传给 Peri 的部分一致）。
@@ -601,6 +614,8 @@ pub struct WorkerHandle {
     stop_timeout: Duration,
     stopped: AtomicBool,
     stop_serial: tokio::sync::Mutex<()>,
+    /// macOS provider 的 `/private/tmp/peri-<suffix>`；停止确认后按 Bun 语义清理。
+    macos_tmp: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for WorkerHandle {
@@ -655,20 +670,29 @@ impl WorkerHandle {
         self.tree.terminate();
 
         if self.wait_for_group(self.stop_timeout).await {
-            self.stopped.store(true, Ordering::Release);
-            return Ok(());
+            return self.settle_stop().await;
         }
         // SIGTERM 超时：整组 SIGKILL，再给一个较短的确认窗口。
         self.tree.terminate();
         if self.wait_for_group(KILL_GRACE).await {
-            self.stopped.store(true, Ordering::Release);
-            return Ok(());
+            return self.settle_stop().await;
         }
         Err(WorkerStopError::unconfirmed(format!(
             "worker process group {} did not exit after SIGKILL",
             self.pid
                 .map_or_else(|| "<unknown>".to_owned(), |pid| pid.to_string())
         )))
+    }
+
+    /// 整组退出后清理 macOS tmp（Bun `removeMacTmp`）；不可信目录拒绝删除并阻止
+    /// 标记 stopped，让 manager 记录 `stop_incomplete`。
+    async fn settle_stop(&self) -> Result<(), WorkerStopError> {
+        if let Some(tmp) = self.macos_tmp.as_ref() {
+            fs_guard::remove_macos_tmp(tmp)
+                .map_err(|error| WorkerStopError::unconfirmed(error.message().to_owned()))?;
+        }
+        self.stopped.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// 同时回收子进程并等待整组消失。

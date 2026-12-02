@@ -28,6 +28,7 @@ pub mod idle;
 pub mod lifecycle;
 pub mod mcp;
 pub mod mcp_start;
+mod paths;
 pub mod settings;
 
 #[cfg(test)]

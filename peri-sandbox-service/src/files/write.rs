@@ -30,7 +30,7 @@ use crate::admin::{self, AdminState};
 use crate::errors::{ErrorCode, SwarmError};
 use crate::lifecycle::Manager;
 
-use super::bridge::FileBridge;
+use super::bridge::{FileBridge, TargetGuard, WriteAdmission};
 use super::confined;
 use super::list::FileEntry;
 use super::path::{self, logical_path};
@@ -112,9 +112,16 @@ async fn write_file_inner(
     }
     let bridge = state.file_bridge();
     let admission = bridge.admit(declared)?;
-    let outcome = read_and_write(state, &bridge, &logical_env_id, declared, request).await;
-    admission.release();
-    outcome
+    // 准入 lease 的所有权交给写任务：即使本 future 被取消，它也活到阻塞 I/O 返回。
+    read_and_write(
+        state,
+        &bridge,
+        &logical_env_id,
+        declared,
+        request,
+        admission,
+    )
+    .await
 }
 
 async fn read_and_write(
@@ -123,6 +130,7 @@ async fn read_and_write(
     logical_env_id: &str,
     declared: Option<u64>,
     request: Request,
+    admission: WriteAdmission,
 ) -> Result<FileEntry, SwarmError> {
     let body = read_body(request.into_body(), declared).await?;
     let value: Value = serde_json::from_slice(&body).map_err(|_| invalid_request(BODY_NOT_JSON))?;
@@ -135,18 +143,20 @@ async fn read_and_write(
     ) else {
         return Err(invalid_request(BODY_NOT_STRINGS));
     };
-    write_workspace_file(
+    write_workspace_file_admitted(
         &state.manager(),
         bridge,
         logical_env_id,
         file_path,
         data,
         WriteOptions::default(),
+        Some(admission),
     )
     .await
 }
 
 /// 在删除屏障下写入一个文件；`path`/`data` 的校验先于 sandbox 查找（照 Bun）。
+#[cfg(test)]
 pub(crate) async fn write_workspace_file(
     manager: &Manager,
     bridge: &Arc<FileBridge>,
@@ -155,52 +165,121 @@ pub(crate) async fn write_workspace_file(
     data: &str,
     options: WriteOptions,
 ) -> Result<FileEntry, SwarmError> {
+    write_workspace_file_admitted(
+        manager,
+        bridge,
+        logical_env_id,
+        path_value,
+        data,
+        options,
+        None,
+    )
+    .await
+}
+
+/// 带准入 lease 的写入；lease 与写 lease/目标锁一起活到阻塞 I/O 真正返回。
+///
+/// 整个「取写 lease → 复检绑定 → 每目标串行 → 阻塞原子写」在一个 **owned** 任务里
+/// 执行。HTTP future 被取消（连接 RST、上层 abort/timeout）只会 detach 该任务的
+/// JoinHandle；`WorkspaceLease`/`TargetGuard`/`WriteAdmission` 仍由任务持有，直到
+/// `spawn_blocking` 的 I/O 返回，因此 close(delete) 不会在目录下重建工作区，准入槽
+/// 也不会提前释放。
+pub(crate) async fn write_workspace_file_admitted(
+    manager: &Manager,
+    bridge: &Arc<FileBridge>,
+    logical_env_id: &str,
+    path_value: &str,
+    data: &str,
+    options: WriteOptions,
+    admission: Option<WriteAdmission>,
+) -> Result<FileEntry, SwarmError> {
     let segments = path::validate_workspace_path(path_value, false)?;
     let bytes = decode_file_data(data)?;
     let size_bytes = bytes.len() as u64;
-
-    // 写持有环境 lease；close 在触碰 instance、目录或绑定前等待它结算。
-    let lease = manager.acquire_workspace_write(logical_env_id).await;
-    // 屏障内复检绑定：删除先赢时必须报 404，不能重建工作区目录。
-    let description = manager
-        .describe(logical_env_id)
-        .await
-        .ok_or_else(|| SwarmError::new(ErrorCode::SandboxNotFound, SANDBOX_NOT_RUNNING))?;
-    assert_managed_workspace(manager.root(), &description)?;
-
     let logical = logical_path(&segments);
-    let key = format!("{}\u{0}{}", description.sandbox_id, logical);
-    let _target = bridge.lock_target(&key).await?;
 
-    let mut components = Vec::with_capacity(segments.len() + 2);
-    components.push(description.sandbox_id);
-    components.push("workspace".to_owned());
-    components.extend(segments);
-    let root = manager.root().to_path_buf();
-    let deadline = Instant::now() + options.timeout;
-    run_confined(root, components, bytes, deadline, options.hooks).await?;
-    drop(lease);
-    Ok(FileEntry {
-        path: logical,
-        size_bytes,
-    })
+    let manager = manager.clone();
+    let bridge = Arc::clone(bridge);
+    let logical_env_id = logical_env_id.to_owned();
+    let WriteOptions { timeout, hooks } = options;
+    let task = tokio::spawn(async move {
+        // 写持有环境 lease；close 在触碰 instance、目录或绑定前等待它结算。
+        let lease = manager.acquire_workspace_write(&logical_env_id).await;
+        // 屏障内复检绑定：删除先赢时必须报 404，不能重建工作区目录。
+        let description = manager
+            .describe(&logical_env_id)
+            .await
+            .ok_or_else(|| SwarmError::new(ErrorCode::SandboxNotFound, SANDBOX_NOT_RUNNING))?;
+        assert_managed_workspace(manager.root(), &description)?;
+
+        let key = format!("{}\u{0}{}", description.sandbox_id, logical);
+        let target = bridge.lock_target(&key).await?;
+
+        let mut components = Vec::with_capacity(segments.len() + 2);
+        components.push(description.sandbox_id);
+        components.push("workspace".to_owned());
+        components.extend(segments);
+        let root = manager.root().to_path_buf();
+        let deadline = Instant::now() + timeout;
+        WriteJob {
+            root,
+            components,
+            bytes,
+            deadline,
+            hooks,
+            lease,
+            target,
+            admission,
+        }
+        .run()
+        .await?;
+        Ok::<FileEntry, SwarmError>(FileEntry {
+            path: logical,
+            size_bytes,
+        })
+    });
+    task.await
+        .map_err(|_| SwarmError::new(ErrorCode::InternalError, COMMIT_TASK_FAILED))?
 }
 
-async fn run_confined(
+/// 一次阻塞原子写及其全部 guard。
+///
+/// guards 必须在阻塞任务闭包里存活到 I/O 返回；drop 由闭包结束触发。HTTP future
+/// 被取消不会提前 drop 它们（任务本身是 detached 的）。
+struct WriteJob {
     root: PathBuf,
     components: Vec<String>,
     bytes: Vec<u8>,
     deadline: Instant,
     hooks: WriteHooks,
-) -> Result<(), SwarmError> {
-    let written = tokio::task::spawn_blocking(move || {
-        confined::write_confined(&root, &components, &bytes, deadline, hooks)
-    })
-    .await
-    .map_err(|_| SwarmError::new(ErrorCode::InternalError, COMMIT_TASK_FAILED))?;
-    // 只有阻塞任务真正返回（I/O 已放弃）才把错误交给调用方；调用方随后才释放
-    // lease/目标锁/准入槽。
-    written
+    lease: crate::lifecycle::WorkspaceLease,
+    target: TargetGuard,
+    admission: Option<WriteAdmission>,
+}
+
+impl WriteJob {
+    async fn run(self) -> Result<(), SwarmError> {
+        let Self {
+            root,
+            components,
+            bytes,
+            deadline,
+            hooks,
+            lease,
+            target,
+            admission,
+        } = self;
+        let written = tokio::task::spawn_blocking(move || {
+            // 只在 I/O 真正返回后释放；HTTP future 取消不会提前 drop。
+            let _guards = (lease, target, admission);
+            confined::write_confined(&root, &components, &bytes, deadline, hooks)
+        })
+        .await
+        .map_err(|_| SwarmError::new(ErrorCode::InternalError, COMMIT_TASK_FAILED))?;
+        // 只有阻塞任务真正返回（I/O 已放弃）才把错误交给调用方；调用方随后才释放
+        // lease/目标锁/准入槽。
+        written
+    }
 }
 
 /// 声明的 body 大小；缺失或不是十进制安全整数时视为未声明。

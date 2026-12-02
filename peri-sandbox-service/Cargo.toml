@@ -59,4 +59,4 @@ libc = "0.2"
 [dev-dependencies]
 tempfile.workspace = true
 tower.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "time", "test-util"] }

@@ -61,10 +61,15 @@ fn launcher(script: &Path, provider: ProviderKind) -> ProcessLauncher {
     )
 }
 
-/// macOS 的布局把 TMPDIR 固定到 `/private/tmp/peri-<16 位>`；测试结束清理。
-fn remove_macos_tmp(sandbox_id: &str) {
+/// macOS 的布局把 TMPDIR 固定到 `/private/tmp/peri-<16 位>`。
+fn macos_tmp_path(sandbox_id: &str) -> PathBuf {
     let suffix: String = sandbox_id.chars().skip(4).take(16).collect();
-    let _ = std::fs::remove_dir_all(Path::new("/private/tmp").join(format!("peri-{suffix}")));
+    Path::new("/private/tmp").join(format!("peri-{suffix}"))
+}
+
+/// 测试结束清理；正常路径由 worker 的 `removeMacTmp` 等价实现删除。
+fn remove_macos_tmp(sandbox_id: &str) {
+    let _ = std::fs::remove_dir_all(macos_tmp_path(sandbox_id));
 }
 
 #[tokio::test]
@@ -81,6 +86,21 @@ async fn macos_provider_starts_the_worker_through_the_srt_shape_and_stops_it() {
         .start_with_report(spec(&root, sandbox_id))
         .await
         .unwrap();
+    let tmp = macos_tmp_path(sandbox_id);
+    assert_eq!(
+        std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "a clean macOS tmp is 0700 (Bun makeDirectories)"
+    );
+    assert_eq!(
+        std::fs::metadata(tmp.join("claude"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700,
+        "the claude tmp is 0700"
+    );
     assert_eq!(launched.server.name, "peri");
     assert!(launched.tools.iter().any(|tool| tool == "Read"));
 
@@ -112,6 +132,10 @@ async fn macos_provider_starts_the_worker_through_the_srt_shape_and_stops_it() {
     );
 
     launched.worker.stop().await.unwrap();
+    assert!(
+        !macos_tmp_path(sandbox_id).exists(),
+        "stopping a macOS worker removes its trusted tmp (Bun removeMacTmp)"
+    );
     remove_macos_tmp(sandbox_id);
 }
 
@@ -213,4 +237,103 @@ async fn a_missing_policy_file_fails_before_spawn() {
         !argv_file.exists(),
         "the SRT CLI must not be spawned without a policy"
     );
+}
+
+#[tokio::test]
+async fn stopping_with_a_swapped_macos_tmp_reports_incomplete_and_keeps_the_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("sandboxes");
+    let sandbox_id = "sbx_66666666666666666666666666666666";
+    prepare_sandbox(&root, sandbox_id);
+    let (script, _argv) = fake_srt(directory.path());
+    let launcher = launcher(&script, ProviderKind::MacosProcessGroup);
+    remove_macos_tmp(sandbox_id);
+
+    let launched = launcher
+        .start_with_report(spec(&root, sandbox_id))
+        .await
+        .unwrap();
+    let tmp = macos_tmp_path(sandbox_id);
+    assert!(tmp.is_dir(), "the trusted tmp is created before spawn");
+
+    // 攻击者替换 tmp：停止必须拒绝删除，并把不可信状态报给 manager。
+    std::fs::remove_dir_all(&tmp).unwrap();
+    let attacker = directory.path().join("attacker");
+    std::fs::create_dir(&attacker).unwrap();
+    std::os::unix::fs::symlink(&attacker, &tmp).unwrap();
+
+    let error = launched.worker.stop().await.unwrap_err();
+    assert!(
+        error.message().contains("untrusted sandbox tmp"),
+        "{}",
+        error.message()
+    );
+    assert!(attacker.is_dir(), "the attacker target must not be deleted");
+    assert!(tmp.is_symlink());
+
+    std::fs::remove_file(&tmp).unwrap();
+    remove_macos_tmp(sandbox_id);
+}
+
+#[tokio::test]
+async fn a_non_executable_srt_cli_fails_before_spawn() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("sandboxes");
+    let sandbox_id = "sbx_77777777777777777777777777777777";
+    prepare_sandbox(&root, sandbox_id);
+    let script = directory.path().join("not-executable-srt.sh");
+    std::fs::write(&script, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let argv_file = directory.path().join("argv.txt");
+    let launcher = ProcessLauncher::with_executable(
+        binary(),
+        ProviderKind::LinuxProcessGroup,
+        Some(SrtRuntime::new(&script)),
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+    );
+    let error = launcher
+        .start_with_report(spec(&root, sandbox_id))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), LaunchFailureCode::StartFailed);
+    assert!(
+        error.message().contains("not an executable file"),
+        "{}",
+        error.message()
+    );
+    assert!(!argv_file.exists(), "the SRT CLI must not be spawned");
+}
+
+#[tokio::test]
+async fn a_precreated_macos_tmp_symlink_is_rejected_before_spawn() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("sandboxes");
+    let sandbox_id = "sbx_88888888888888888888888888888888";
+    prepare_sandbox(&root, sandbox_id);
+    let (script, argv_file) = fake_srt(directory.path());
+    let launcher = launcher(&script, ProviderKind::MacosProcessGroup);
+    remove_macos_tmp(sandbox_id);
+
+    let attacker = directory.path().join("attacker");
+    std::fs::create_dir(&attacker).unwrap();
+    let tmp = macos_tmp_path(sandbox_id);
+    std::os::unix::fs::symlink(&attacker, &tmp).unwrap();
+
+    let error = launcher
+        .start_with_report(spec(&root, sandbox_id))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), LaunchFailureCode::Conflict);
+    assert_eq!(
+        error.message(),
+        format!("untrusted sandbox tmp: {}", tmp.display())
+    );
+    assert!(!argv_file.exists(), "the SRT CLI must not be spawned");
+    assert!(
+        !attacker.join("claude").exists(),
+        "the sandbox must not write through the attacker's symlink"
+    );
+
+    std::fs::remove_file(&tmp).unwrap();
 }

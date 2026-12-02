@@ -277,3 +277,55 @@ fn srt_cli_value_must_be_absolute() {
     assert_eq!(error.code(), ErrorCode::InvalidConfig);
     assert!(error.message().contains(SRT_CLI_ENV));
 }
+
+#[test]
+fn direct_does_not_read_the_srt_cli_variable() {
+    // `direct` 与 doctor 同义：非法相对路径也不阻塞无隔离 provider。
+    let srt = srt_runtime_for_provider(ProviderKind::Direct, Some(OsStr::new("bin/srt"))).unwrap();
+    assert!(srt.is_none());
+    let error =
+        srt_runtime_for_provider(ProviderKind::MacosProcessGroup, Some(OsStr::new("bin/srt")))
+            .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidConfig);
+}
+
+#[test]
+fn direct_worker_environment_scrubs_the_management_token() {
+    let plan = plan_for(
+        ProviderKind::Direct,
+        &spec(),
+        &executable(),
+        Some(&srt()),
+        &SystemdLimits::default(),
+    )
+    .unwrap();
+    assert!(plan.env.is_none(), "direct still inherits the host env");
+    let mut command = tokio::process::Command::new("true");
+    apply_launch_environment(&mut command, &plan);
+    let removed: Vec<&OsStr> = command
+        .as_std()
+        .get_envs()
+        .filter(|(_, value)| value.is_none())
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(removed.len(), WORKER_ENV_SCRUB.len());
+    assert!(removed.contains(&OsStr::new(crate::config::TOKEN_ENV)));
+}
+
+#[test]
+fn an_srt_plan_clears_the_host_environment() {
+    let plan = plan(ProviderKind::MacosProcessGroup);
+    let mut command = tokio::process::Command::new("true");
+    apply_launch_environment(&mut command, &plan);
+    let explicit: Vec<&OsStr> = command
+        .as_std()
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .map(|(key, _)| key)
+        .collect();
+    assert!(explicit.contains(&OsStr::new("HOME")));
+    assert!(
+        !explicit.contains(&OsStr::new(crate::config::TOKEN_ENV)),
+        "SRT plans never carry the outer token"
+    );
+}

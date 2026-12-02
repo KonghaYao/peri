@@ -113,6 +113,9 @@ impl WorkerLauncher for FakeLauncher {
                 StartBehaviour::Fail(LaunchFailureCode::BackendExited) => {
                     Err(LaunchError::backend_exited("fake backend exited"))
                 }
+                StartBehaviour::Fail(LaunchFailureCode::Conflict) => {
+                    Err(LaunchError::conflict("untrusted sandbox tmp: fake"))
+                }
             }
         })
     }

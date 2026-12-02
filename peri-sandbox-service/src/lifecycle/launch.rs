@@ -34,9 +34,17 @@ use crate::lifecycle::worker::{worker_args, LaunchError, WorkerSpec};
 ///
 /// Bun 通过 `@anthropic-ai/sandbox-runtime` 的模块解析拿到 `dist/cli.js`，没有环境
 /// 变量；原生服务需要显式入口。命名沿用仓内既有的 `PERI_SANDBOX_*` 规则，**待
-/// 维护者定名**（见任务契约待确认项）。未设置时 SRT provider 不可用，`direct`
-/// 不受影响。
+/// 维护者定名**（见任务契约待确认项）。未设置时 SRT provider 不可用；`direct` 不
+/// 读取该变量（非法值也不阻塞 direct），与 doctor 语义一致。
 pub const SRT_CLI_ENV: &str = "PERI_SANDBOX_SRT_CLI";
+
+/// `direct` worker 继承服务环境时剔除的变量。
+///
+/// 黑名单依据：这些是**宿主服务自己读取的凭据/控制面变量**。`direct` 没有隔离，
+/// 但把外层 Bearer 交给沙箱内的 Bash 会让它回连 loopback 管理 API，操作其他
+/// 环境的文件与生命周期。其余变量保持继承，与 Bun direct provider 的“无隔离”
+/// 语义一致，避免改变沙箱内工具链行为。
+pub const WORKER_ENV_SCRUB: &[&str] = &[crate::config::TOKEN_ENV];
 
 /// SRT 调用同一二进制做 seccomp 分派的参数。
 ///
@@ -96,6 +104,17 @@ pub fn srt_runtime_from_value(value: Option<&OsStr>) -> Result<Option<SrtRuntime
         ));
     }
     Ok(Some(SrtRuntime::new(path)))
+}
+
+/// 按 provider 解析 SRT CLI：`direct` **不读取**该变量（非法值也不阻塞启动）。
+pub fn srt_runtime_for_provider(
+    provider: ProviderKind,
+    value: Option<&OsStr>,
+) -> Result<Option<SrtRuntime>, SwarmError> {
+    if provider == ProviderKind::Direct {
+        return Ok(None);
+    }
+    srt_runtime_from_value(value)
 }
 
 /// 一个沙箱在宿主上的固定布局（由 workspace 派生，与 Bun `makeDirectories` 对齐）。
@@ -176,7 +195,8 @@ pub struct LaunchPlan {
     /// 子进程工作目录。
     pub current_dir: PathBuf,
     /// `Some` 时清空继承环境并使用该组变量（SRT 不继承宿主凭据）；
-    /// `None` 时继承宿主环境（`direct` 与 `systemd-run` 自身）。
+    /// `None` 时继承宿主环境（`direct` 与 `systemd-run` 自身），并按
+    /// [`WORKER_ENV_SCRUB`] 剔除宿主服务的凭据变量。
     pub env: Option<Vec<(OsString, OsString)>>,
 }
 
@@ -196,6 +216,22 @@ impl LaunchPlan {
         self.env.as_ref()?.iter().find_map(|(name, value)| {
             (name == OsStr::new(key)).then(|| value.to_string_lossy().into_owned())
         })
+    }
+}
+
+/// 把 plan 的环境落到子进程命令上：SRT 形状清空并固定；继承形状剔除
+/// [`WORKER_ENV_SCRUB`]（服务凭据不进沙箱）。
+pub fn apply_launch_environment(command: &mut tokio::process::Command, plan: &LaunchPlan) {
+    match plan.env.as_ref() {
+        Some(env) => {
+            command.env_clear();
+            command.envs(env.iter().map(|(key, value)| (key, value)));
+        }
+        None => {
+            for key in WORKER_ENV_SCRUB {
+                command.env_remove(key);
+            }
+        }
     }
 }
 
