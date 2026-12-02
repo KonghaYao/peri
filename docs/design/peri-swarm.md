@@ -1251,7 +1251,7 @@ Bun：
   （macOS `sandbox-exec` 需要父目录 search 权限）；公共 `peri-sandbox` policy
   默认不放行该目录。
 
-原生普通服务（S1/S2 已落地）：
+原生普通服务（S1–S3 已落地）：
 
 - `peri-sandbox-service/`（package/bin `peri-sandbox`）是同一 TCP 面的 Rust 实现，
   沿用上述变量面且不新增变量名。S1 对齐 `GET /healthz`、`POST /v1/sandboxes`
@@ -1260,6 +1260,26 @@ Bun：
   `reserve→ensure→ready→close→stopped` 生命周期。预留只写 `bindings.json` v1，
   不建目录；`ensure` 用同一二进制的隐藏 `mcp-start` 启动 Workspace MCP（stdio），
   完成 `initialize`/`tools/list` 后才标记 `ready`；Vault 环境 id 在 TCP 面 403。
+- S3 注册 `POST|GET|DELETE /sandboxes/{id}/mcp`：未知 id 404，方法不允许 405
+  `Allow: POST, GET, DELETE`，冷态非 POST 405 `sandbox_cold` + `Allow: POST`，
+  `ensure` 后未 ready 503 `sandbox_not_ready`，转发入口缺失 502 `mcp_unavailable`。
+  冷态 `initialize`/`server/discover`/`tools/list`/`ping` 与通知由启动时短命
+  `mcp-start` 取得的快照回答，不启动实例；首个 `tools/call` 才启动。
+- 外层转发先剥 hop-by-hop/外层凭据（`authorization`、`host`、`proxy-*`、
+  `x-peri-*-token`、`x-rivet-token` 等），GET/HEAD 无 body，再插入每实例内层
+  Bearer；`mcp-*` 头原样透传，不改写/缓存 session id。内层不监听 loopback：
+  每沙箱的 `StreamableHttpService` 在服务进程内运行，上游是 worker 的 stdio rmcp
+  client（`UpstreamProxy`），协议固定 `2026-07-28`，外层 202 通知应答补
+  `mcp-protocol-version`。
+- `subscriptions/listen` 在外层直接接 worker peer：ACK 携带 honoredFilter 与
+  `io.modelcontextprotocol/subscriptionId`；ACK 前缓冲容量 64，溢出 200 +
+  JSON-RPC `-32603`；空闲每 10s `: keepalive`；正常结束
+  `{resultType:"complete"}`；单条通知 > 1 MiB 关闭订阅。
+- 内层限额：请求体 8 MiB、响应流 33 MiB、请求体读取 15s、socket 无空闲超时；
+  单 sandbox 的 32 连接上限在进程内转发下不适用（无 loopback 监听）。
+- 占用与任务记账：代理先 `beginRequest` 再等 close 结算，响应体读完/断开/取消才
+  释放；流式 listen 期间 idle 不回收。桥只观察 `tools/call` 与
+  `notifications/cancelled`，Bash 取消后保持 busy，直到 `shell_task_list` 对账。
 - worker 与 service 是同一二进制，因此 Workspace MCP 复用
   `peri_middlewares::mcp::standalone::run`，普通依赖树经 `peri-agent →
   peri-resources` 传递引入 `sqlx`（编译期；运行时不初始化 PG/DB，
@@ -1270,11 +1290,11 @@ Bun：
   `swarm_provider_unavailable` 日志并以 direct 运行。
 - idle 回收后本实现投影 `stopped` 并保留 `lastRunId`（Bun 在内存中保留
   `reserved` 预留）；必须重新 `POST lazy` 才能唤醒，与 S2 验收一致。
-- 停止顺序为关闭 stdin → SIGTERM（整组）→ 超时 SIGKILL → 退出确认；无法证实
-  退出返回 `stop_incomplete` 并阻止自动重启。close 在删目录/绑定前等待文件桥的
-  workspace write lease 结算（S4/S5 接入点）。
-- MCP 转发与文件桥分别在 S3–S5 接管，镜像默认入口仍是 Bun 服务。入口、契约与
-  验证命令见 [peri-sandbox 代码索引](../code-index/peri-sandbox.md)。
+- 停止顺序为取消上游客户端 → SIGTERM（整组）→ 超时 SIGKILL → 退出确认；无法
+  证实退出返回 `stop_incomplete` 并阻止自动重启。close 在删目录/绑定前等待文件桥
+  的 workspace write lease 结算（S4/S5 接入点）。
+- 文件桥（S4/S5）尚未接管；镜像默认入口仍是 Bun 服务。入口、契约与验证命令见
+  [peri-sandbox 代码索引](../code-index/peri-sandbox.md)。
 
 模型：
 

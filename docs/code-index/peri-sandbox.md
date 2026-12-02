@@ -6,7 +6,8 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 
 > 执行机上的普通 TCP 服务：管理 API、MCP 转发与文件桥；worker 与 service 是同一
 > 二进制，由隐藏 `mcp-start` 启动。S1 分配身份；S2 已接入 reserve→ensure→ready→
-> close→stopped 的完整生命周期与 idle 回收。
+> close→stopped 的完整生命周期与 idle 回收；S3 已接入 `/sandboxes/{id}/mcp`
+> 转发、冷态工具面与订阅。
 
 | 我想做什么 | 主文件 | 稳定入口与契约 |
 | --- | --- | --- |
@@ -14,7 +15,12 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 | 改预留/启动/关闭语义 | `src/admin.rs`、`src/lifecycle/mod.rs` | `POST /v1/sandboxes`：`lazy:true` 走 `Manager::reserve`，否则 `Manager::ensure`；`GET` 走 `describe`；`DELETE ?deleteData` 走 `close`。`Allow` 为 `GET, DELETE`；未知 404 `sandbox_not_found`，未知路由 404 `not_found` |
 | 改生命周期状态机 | `src/lifecycle/mod.rs` | `Manager`、`ManagerConfig`、`Reservation`、`Running`；`reserved|starting|failed` 预留、`ready` 运行、有 runId 的 `stopped`，`stopping` 不对外；并发 `ensure` 单飞；启动失败 502 `start_failed`/`backend_exited`；`stop_incomplete` 阻止自动重启 |
 | 改 idle 回收 | `src/lifecycle/mod.rs`、`src/idle.rs` | `Manager::sweep_idle`、`Sweeper::spawn`、`sweep_interval`；默认 30 分钟、`0` 关闭，周期 `clamp(idle/4,250ms,30s)`；只回收 `ready`、无在途请求/任务；回收保留数据与 `lastRunId`，投影 `stopped` |
-| 改 worker 启动/停止 | `src/lifecycle/worker.rs` | `DirectLauncher`（`current_exe()` + `worker_args`）、`WorkerLauncher`/`Worker` trait、`WorkerHandle::shutdown`；ready 证明是 `initialize` + `tools/list`；停止关闭 stdin→SIGTERM 整组→超时 SIGKILL→退出确认 |
+| 改 worker 启动/停止 | `src/lifecycle/worker.rs` | `DirectLauncher`（`current_exe()` + `worker_args`）、`WorkerLauncher`/`Worker` trait、`WorkerHandle::shutdown`；ready 证明是 `initialize` + `tools/list`；stdio 由 `UpstreamProxy` 的 rmcp client 持有，停止顺序为取消上游客户端→SIGTERM 整组→超时 SIGKILL→退出确认 |
+| 改 MCP 转发 | `src/mcp/proxy.rs`、`src/mcp/headers.rs` | `McpProxy::handle`；先 `begin_request` 再等 close 结算；冷态 POST 快照、其余 `ensure_for_request`；404/405/503/502 映射；剥 hop-by-hop/外层凭据、GET/HEAD 无 body、插内层 Bearer；响应体 Drop guard 释放占用并限 33 MiB |
+| 改冷态工具面 | `src/mcp/cold.rs` | `ColdSnapshot::{load,load_for_service,answer}`；启动时短命 `mcp-start` 取 `serverInfo` 与完整工具表；只回答 `initialize`/`server/discover`/`tools/list`/`ping`/通知，其他请求启动实例 |
+| 改订阅 relay | `src/mcp/subscription.rs` | `parse_listen`、`open`；ACK 携带 honoredFilter 与 `io.modelcontextprotocol/subscriptionId`；ACK 前缓冲 64、溢出 200 + `-32603`；10s keepalive；正常结束 `resultType:"complete"`；>1 MiB 关闭订阅；body Drop 取消上游 |
+| 改任务记账 | `src/mcp/tasks.rs` | `TaskTracker::observe/is_busy/spawn_reconcile`；只观察 `tools/call` 与 `notifications/cancelled`，Bash 取消后不确定即 busy，`shell_task_list` 对账为空才释放 |
+| 改进程内 MCP 服务 | `src/mcp/backend.rs` | `SandboxMcp::new/handle_http/tasks_busy/shutdown`；每沙箱一个 `StreamableHttpService`，上游 `UpstreamProxy`，协议固定 `2026-07-28`，`allowed_hosts` 关闭（不监听端口） |
 | 改 provider 选择 | `src/lifecycle/provider.rs`、`src/doctor.rs` | `ProviderKind`、`select_provider`、`selection_from_env`；`auto` 保持 darwin→macos、linux→systemd，另接受 `macos`/`direct`；S2 实际只有 direct launcher（S6 接真实隔离） |
 | 改隐藏 worker 入口 | `src/mcp_start.rs`、`src/main.rs` | `mcp_start::parse_args/run`；argv 固定 `peri --capability workspace --stdio --confine-to-workspace --workspace <path>`；复用 `peri_middlewares::mcp::standalone::run`；入口在 Tokio 之前分派；`--srt-apply-seccomp` 仍未实现 |
 | 改绑定持久化与身份派生 | `src/bindings.rs` | `BindingsStore::{load,get,record,forget}`、`derive_sandbox_id`、`workspace_path`；`bindings.json` v1 严格 schema、普通文件 + 0600、临时文件 fsync 后 rename；`sandboxId=sbx_+sha256("peri-sandbox-session:"+id)[0..32]` |
@@ -23,10 +29,9 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 | 改旧 settings 只读解析 | `src/settings.rs` | `resolve_settings_path`、`load`、`load_from_value`；strictObject，`periPath`/`periSha256` 必填；不写新键、不合成默认文件 |
 | 改 doctor 输出与 provider 检测 | `src/doctor.rs` | `run`、`report`；provider 选择复用 `lifecycle::provider`；`auto` 映射保持 Bun 兼容，退出码 0/1 与 Bun `cli.ts` 一致 |
 
-S1/S2 明确未注册的路由与占用：`/v1/sandboxes/{id}/files`（S4/S5）、
-`/sandboxes/{id}/mcp`（S3，当前 404）。Vault 环境 id（`env_vlt_*`）在 TCP 面固定
-403 `vault_route_unavailable`。停止态且无预留的环境在 S3 的 MCP 路由上由
-`Manager::ensure_for_request` 返回 `None` 映射 404。
+S1–S3 明确未注册的路由与占用：`/v1/sandboxes/{id}/files`（S4/S5）。Vault 环境
+id（`env_vlt_*`）在 TCP 面固定 403 `vault_route_unavailable`。停止态且无预留的
+环境在 MCP 路由上由 `Manager::ensure_for_request` 返回 `None` 映射 404。
 
 删除屏障：`Manager::acquire_workspace_write` 返回 `WorkspaceLease`；`close` 在停
 实例、删目录/绑定前等待所有 lease 结算。S4/S5 只使用这个接口，manager 不感知写
@@ -46,3 +51,6 @@ S1/S2 明确未注册的路由与占用：`/v1/sandboxes/{id}/files`（S4/S5）�
 `src/lifecycle/provider_test.rs`，worker argv 在 `src/lifecycle/worker_test.rs`，
 `mcp-start` argv 在 `src/mcp_start_test.rs`，真实 worker 冒烟在
 `tests/mcp_start_smoke.rs`（同一二进制 + 隐藏子命令，不依赖 DB/SRT/网络端口）。
+S3 转发在 `tests/mcp_proxy.rs`（临时 root + `CARGO_BIN_EXE_peri-sandbox` 真实
+worker + `oneshot`；冷态不启动、`tools/call`、405/404/502、订阅 ACK 与断连释放），
+凭据剥离/订阅溢出与 1 MiB 上限在 `src/mcp/{headers,subscription,tasks,cold}_test.rs`。

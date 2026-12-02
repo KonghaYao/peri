@@ -1,6 +1,6 @@
 # P2：peri-sandbox 原生化（普通 TCP 服务先行）
 
-**状态**：任务契约；S1、S2 已实现（PR [#660](https://github.com/KonghaYao/peri/pull/660)，draft），S3–S6 未开始。
+**状态**：任务契约；S1、S2、S3 已实现（PR [#660](https://github.com/KonghaYao/peri/pull/660)，draft），S4–S6 未开始。
 **创建日期**：2026-12-02。**优先级**：P2。**类型**：能力迁移（Bun 服务 → 同仓 Rust 二进制）。
 **来源**：TiboDots 交接计划（`/tmp/peri-sandbox-plan.md`，基线 `b6e844f3`）与
 Rust 设计 `.peri/plans/peri-sandbox-native-service.md`（工作笔记，不入库）。
@@ -54,8 +54,8 @@ worker 由同一二进制的隐藏 `mcp-start` 子命令启动，SRT 隔离交�
 | 身份 | `sbx_` + `sha256("peri-sandbox-session:"+id)[0..32]`；`<root>/<sandboxId>/workspace` |
 | `state=stopped` | `mcpUrl:null`，`runId` 为上次运行 |
 
-S1/S2 明确未落地的契约（后续切片补齐，不得被当作已完成）：
-`/v1/sandboxes/{id}/files`（S4/S5）、`/sandboxes/{id}/mcp`（S3）。
+S1/S2/S3 明确未落地的契约（后续切片补齐，不得被当作已完成）：
+`/v1/sandboxes/{id}/files`（S4/S5）。
 
 ## 切片
 
@@ -109,11 +109,44 @@ S1/S6 另跑 `… build --locked -p peri-sandbox`。
 - 依赖边界：`cargo tree -p peri-sandbox -e normal | grep -E 'rivetkit|opentelemetry'`
   为空；`sqlx` 允许且来源固定为 `peri-middlewares → peri-agent → peri-resources`。
 
+### S3 验收
+
+- 路由：`/sandboxes/{id}/mcp` 注册 POST/GET/DELETE；其他方法 405
+  `method_not_allowed` + `Allow: POST, GET, DELETE`；未知 id 404 `sandbox_not_found`；
+  冷态（有预留、实例未启动）非 POST 405 `sandbox_cold` + `Allow: POST`；
+  `ensure` 后仍未 ready 503 `sandbox_not_ready`；转发入口缺失 502
+  `mcp_unavailable`；错误体仍为 `{error:{code,message}}`。
+- 冷态 discovery（`initialize`/`server/discover`/`tools/list`/`ping` 与通知）由启动时
+  同一二进制短命 `mcp-start` 取得的快照回答，不启动实例；首个 `tools/call` 才走
+  `ensure_for_request`。
+- 外层剥离 hop-by-hop/外层凭据（含 `proxy-*`、`x-peri-*-token`、`x-rivet-token`），
+  GET/HEAD 无 body，插入内层 `Authorization: Bearer <token>`；`mcp-*` 头原样透传，
+  不缓存/改写 session id。内层协议固定 `2026-07-28`，外层 202 通知应答带
+  `mcp-protocol-version`。
+- 转发不监听 loopback：每沙箱的 `StreamableHttpService` 在服务进程内运行，上游是
+  worker 的 stdio rmcp client（`UpstreamProxy`）；请求体 8 MiB、响应流 33 MiB、
+  请求体读取 15s；socket 无空闲超时。
+- `subscriptions/listen` 直接接 worker peer：ACK 携带 honoredFilter 与
+  `io.modelcontextprotocol/subscriptionId`；ACK 前缓冲容量 64，溢出 200 +
+  JSON-RPC `-32603`；每 10s `: keepalive`；正常结束 `{resultType:"complete"}`；
+  单条通知 > 1 MiB 关闭订阅。
+- 占用：代理先 `beginRequest` 再等 close 结算；响应体读完/断开/取消后才
+  `endRequest`；流式 listen 期间 idle 不回收。
+- 任务记账：只观察 `tools/call` 与 `notifications/cancelled`，不注入
+  `peri/taskOwner`/`peri/threadOwner`；Bash 取消后保持 busy，直到
+  `shell_task_list` 对账为 `unknown:false` 且任务表为空。
+- 测试：`tests/mcp_proxy.rs` 用临时 root + `CARGO_BIN_EXE_peri-sandbox` 的真实 worker
+  覆盖冷态不启动、`tools/call` 启动与工具调用、`mcp-*` 头、405/404/502、订阅 ACK
+  与断连释放；订阅溢出/complete/1 MiB 与凭据剥离由 `src/mcp/*_test.rs` 覆盖。
+
 ## 待确认项
 
 1. `auto` 在 Linux 仍映射 `systemd`，而镜像默认 `process-group`；doctor 报错的判定标准待确认。
-2. 内层 MCP 是否必须真监听（影响 S3 的 `mcpUrl` 与实例端口）；S1 只输出 Bun 形状的 URL。
-3. 冷快照来源（运行期短命 `mcp-start` vs 构建期 JSON）待维护者选择（S3）。
+2. 内层 MCP 不真监听：S3 用进程内 `StreamableHttpService` + worker stdio 上游，
+   `mcpUrl` 仍是外层派生 URL。若后续 `run` CLI/验收脚本要求拨号内层端口，再增加
+   `--inner-listener`（会引入 loopback 端口与二次 token/Host 校验）。
+3. 冷快照来源已定为“服务启动时短命 `mcp-start` 取一次”；若维护者改回构建期 JSON，
+   需补摘要校验与漂移检测。
 4. worker 模式、SRT CLI 路径、inner-listener 等新变量命名无权威来源；登记后再改
    `docs/standards/environment-variables.md`，S1/S2 不新增变量。
 5. `mcp-start` 的 argv 形状已按现网 provider 落地；`--srt-apply-seccomp` 仍随 SRT
