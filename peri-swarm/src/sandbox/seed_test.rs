@@ -42,7 +42,6 @@ fn workspace_accepts_native_drive_unc_and_verbatim_paths() {
         format!(r"C:\root\{SANDBOX}\workspace"),
         format!(r"C:/root/{SANDBOX}/workspace"),
         format!(r"\\?\C:\root\{SANDBOX}\workspace"),
-        format!(r"\\?\C:/root/{SANDBOX}/workspace"),
         format!(r"\\server\share\root\{SANDBOX}\workspace"),
         format!(r"\\?\UNC\server\share\root\{SANDBOX}\workspace"),
     ] {
@@ -61,6 +60,9 @@ fn workspace_rejects_relative_traversal_and_shallow_roots() {
         format!(r"root\{SANDBOX}\workspace"),
         format!(r"C:root\{SANDBOX}\workspace"),
         format!(r"\root\{SANDBOX}\workspace"),
+        // A verbatim prefix disables `/` as a separator, so this is not a valid
+        // absolute path even though it starts like one.
+        format!(r"\\?\C:/root/{SANDBOX}/workspace"),
         format!("/root/{SANDBOX}/workspace"),
         format!(r"C:\root\..\{SANDBOX}\workspace"),
         format!(r"C:\root\{SANDBOX}\.\workspace"),
