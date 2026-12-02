@@ -103,17 +103,28 @@ pub(super) struct ViewportAnchor {
     identity: UnitIdentity,
     slot: usize,
     rows: AnchorRows,
+    /// 单元内的图片语义位置：历史前插与图片同帧长高时，裸视觉行偏移会落到
+    /// 图片内部/错位；有图片语义时按图片序号 + 相对行重定位（同 [`ReadingAnchor`]）。
+    ///
+    /// 只在图片相关的捕获结果上填写；认不出图片时保持 `None`，沿用旧位移。
+    image: Option<ReadingPosition>,
 }
 
 impl ViewportAnchor {
     /// 发布**前**的锚点：从当前（旧）布局里取视口顶行所在单元的身份与单元内位移。
     ///
+    /// `caches` 提供图片语义（图片序号 + 相对行）；传空切片等价于只看单元身份。
     /// 取不到时返回 `None`（不补偿）：索引还没有内容（首帧）、`scroll_y` 越过 core 视觉
     /// 总行数（含跟随态 `usize::MAX` 哨兵、视口停在 SCROLL_PADDING / footer 段）、
     /// 或槽位与单元对不上（索引早于当帧快照）。
-    pub(super) fn capture(index: &SlotIndex, scroll_y: usize) -> Option<Self> {
+    pub(super) fn capture(
+        index: &SlotIndex,
+        scroll_y: usize,
+        caches: &[VmCacheSlot],
+    ) -> Option<Self> {
         let items = index.canonical_items()?;
-        let slot = index.visual_lookup(scroll_y)?.slot_index;
+        let lookup = index.visual_lookup(scroll_y)?;
+        let slot = lookup.slot_index;
         let vm = items.get(slot)?;
         if is_turn_divider(vm) {
             let prompt = slot + 1;
@@ -125,12 +136,26 @@ impl ViewportAnchor {
                 identity: identity_of(user),
                 slot: prompt,
                 rows: AnchorRows::BeforePrompt(distance),
+                image: None,
             });
         }
+        let rows = scroll_y.checked_sub(index.slot_visual_start(slot)?)?;
+        let image = caches.get(slot).and_then(|cache| {
+            if cache.wrap_map.is_empty() {
+                return None;
+            }
+            match capture_position(cache, lookup.local_logical, rows) {
+                position @ (ReadingPosition::Image { .. }
+                | ReadingPosition::AfterImage { .. }
+                | ReadingPosition::BeforeImage { .. }) => Some(position),
+                _ => None,
+            }
+        });
         Some(Self {
             identity: identity_of(vm),
             slot,
-            rows: AnchorRows::Inside(scroll_y.checked_sub(index.slot_visual_start(slot)?)?),
+            rows: AnchorRows::Inside(rows),
+            image,
         })
     }
 
@@ -138,7 +163,7 @@ impl ViewportAnchor {
     ///
     /// 命中唯一槽位 → `Some(新起点 + 单元内位移)`；命中 0 个（身份消失）或 ≥2 个
     /// （身份歧义）→ `None`（不补偿，安全方向）。
-    pub(super) fn relocate(&self, index: &SlotIndex) -> Option<usize> {
+    pub(super) fn relocate(&self, index: &SlotIndex, caches: &[VmCacheSlot]) -> Option<usize> {
         let items = index.canonical_items()?;
         let mut hit: Option<usize> = None;
         {
@@ -164,7 +189,7 @@ impl ViewportAnchor {
             );
             return None;
         };
-        self.target_offset(index, slot)
+        self.target_offset(index, slot, caches)
     }
 
     /// When the measured run survives, its old slot is an exact candidate in the new
@@ -190,13 +215,27 @@ impl ViewportAnchor {
         self.identity
             .is(index.canonical_items()?.get(slot)?)
             .then_some(())?;
-        self.target_offset(index, slot)
+        self.target_offset(index, slot, caches)
     }
 
-    fn target_offset(&self, index: &SlotIndex, slot: usize) -> Option<usize> {
+    fn target_offset(
+        &self,
+        index: &SlotIndex,
+        slot: usize,
+        caches: &[VmCacheSlot],
+    ) -> Option<usize> {
         let start = index.slot_visual_start(slot)?;
         match self.rows {
-            AnchorRows::Inside(rows) => Some(start.saturating_add(rows)),
+            AnchorRows::Inside(rows) => {
+                // 图片语义优先：图片长高/变矮后仍落在同一相对行。认不出图片
+                // （被移除/重排）时沿用旧位移，保持「不补偿也不误动」的方向。
+                let image = self.image.as_ref().and_then(|position| {
+                    caches
+                        .get(slot)
+                        .and_then(|cache| relocate_image_position(position, cache))
+                });
+                Some(start.saturating_add(image.unwrap_or(rows)))
+            }
             AnchorRows::BeforePrompt(rows) => {
                 let divider = slot.checked_sub(1)?;
                 let target = start.checked_sub(rows)?;

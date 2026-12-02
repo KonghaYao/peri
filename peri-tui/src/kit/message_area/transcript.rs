@@ -208,7 +208,7 @@ impl Transcript {
         );
         // Capture before a segment release drops the previous index.
         let prepend_anchor = merging
-            .then(|| ViewportAnchor::capture(&self.index, scroll_y))
+            .then(|| ViewportAnchor::capture(&self.index, scroll_y, caches))
             .flatten();
         let layout_changed = self.reset != reset
             || self.grid != Some(grid)
@@ -413,7 +413,7 @@ impl Transcript {
                         Some(run) => {
                             anchor.relocate_page(&self.index, run, &self.anchor_counts, caches)
                         }
-                        None => anchor.relocate(&self.index),
+                        None => anchor.relocate(&self.index, caches),
                     };
                     target.map(|target_offset| PrependRelocation {
                         from_offset: scroll_y,
@@ -535,7 +535,7 @@ impl Transcript {
                 .read()
                 .as_ref()
                 .is_some_and(|viewport| viewport.follow_bottom);
-            if let Some(anchor) = ViewportAnchor::capture(&self.index, scroll_y) {
+            if let Some(anchor) = ViewportAnchor::capture(&self.index, scroll_y, caches) {
                 crate::kit::history_window::publish_viewport_from_token(
                     anchor.window_token(),
                     anchor.offset_within_unit(),
