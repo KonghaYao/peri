@@ -1,14 +1,13 @@
 //! 管理面路由：`GET /healthz`、`POST /v1/sandboxes`、`GET|DELETE /v1/sandboxes/{id}`、
-//! `GET /v1/sandboxes/{id}/files`。
+//! `GET|POST /v1/sandboxes/{id}/files`。
 //!
 //! 逐条对照 Bun `swarm/server.ts`：鉴权先于路由（`/v1`、`/sandboxes` 前缀在配置
 //! token 时 401），`/healthz` 不鉴权；405 由每条路由自己的 fallback 生成并带
 //! `Allow`；未匹配路径回 404 `not_found`。所有响应都是
 //! `application/json; charset=utf-8` + `{error:{code,message}}`。
 //!
-//! 预留、启动与关闭委托给 [`crate::lifecycle::Manager`]；文件桥只读实现（S4）在
-//! [`crate::files`]；本文件只做 HTTP 形状、请求校验与投影。`POST …/files`（S5）与
-//! 文件桥之外的写入仍未注册。
+//! 预留、启动与关闭委托给 [`crate::lifecycle::Manager`]；文件桥读写在
+//! [`crate::files`]；本文件只做 HTTP 形状、请求校验与投影。
 
 use std::sync::Arc;
 
@@ -24,6 +23,7 @@ use serde_json::{json, Value};
 
 use crate::auth::ExpectedToken;
 use crate::errors::{ErrorCode, SwarmError};
+use crate::files::FileBridge;
 use crate::lifecycle::Manager;
 use crate::mcp::cold::ColdSnapshot;
 use crate::mcp::proxy::McpProxy;
@@ -73,6 +73,8 @@ pub struct AdminState {
     token: Option<ExpectedToken>,
     fallback_host: String,
     cold: Arc<ColdSnapshot>,
+    /// 文件桥写入的全局准入与每目标队列；生产进程只构造一个 router。
+    files: Arc<FileBridge>,
 }
 
 impl std::fmt::Debug for AdminState {
@@ -112,12 +114,18 @@ impl AdminState {
             token,
             fallback_host,
             cold,
+            files: Arc::new(FileBridge::default()),
         }
     }
 
     /// 文件桥（S4）与管理面共用同一 manager：只读根目录、绑定投影与生命周期状态。
     pub(crate) fn manager(&self) -> Arc<Manager> {
         Arc::clone(&self.manager)
+    }
+
+    /// 文件桥写入闸门（S5）：全局准入与每目标串行。
+    pub(crate) fn file_bridge(&self) -> Arc<FileBridge> {
+        Arc::clone(&self.files)
     }
 }
 
@@ -153,6 +161,7 @@ pub fn router(state: AdminState) -> Router {
         .route(
             "/v1/sandboxes/{logical_env_id}/files",
             on(MethodFilter::GET, crate::files::list_files)
+                .on(MethodFilter::POST, crate::files::write_file)
                 .on(MethodFilter::HEAD, crate::files::allow_files)
                 .fallback(crate::files::allow_files),
         )

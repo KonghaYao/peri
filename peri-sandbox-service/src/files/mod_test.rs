@@ -159,7 +159,8 @@ async fn files_route_reports_unknown_ids_and_allow_shape() {
         "sandbox is not running.",
     );
 
-    for method in [Method::PUT, Method::POST, Method::DELETE, Method::HEAD] {
+    // POST 由 S5 接管（见 `files/write_test.rs`）；其余方法仍是 405。
+    for method in [Method::PUT, Method::DELETE, Method::HEAD] {
         let (status, headers, body) = harness
             .send(
                 method.clone(),

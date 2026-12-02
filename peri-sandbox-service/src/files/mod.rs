@@ -1,13 +1,13 @@
-//! 文件桥只读面（S4）：`GET /v1/sandboxes/{id}/files`。
+//! 文件桥：`GET|POST /v1/sandboxes/{id}/files`。
 //!
-//! 与 Bun `swarm/server.ts::listFiles` 的顺序一致：先 `describe`（未知 404、
-//! 布局不受管理 409），再校验 `order` → `limit` → `page`，最后才校验 `path`。
-//! 冷态（`reserved`/`stopped`）也能列：只读 `<root>/<sandboxId>/workspace`，
+//! 只读面（S4）与 Bun `swarm/server.ts::listFiles` 的顺序一致：先 `describe`
+//! （未知 404、布局不受管理 409），再校验 `order` → `limit` → `page`，最后才校验
+//! `path`。冷态（`reserved`/`stopped`）也能列：只读 `<root>/<sandboxId>/workspace`，
 //! 不 `ensure`、不起 worker，也不信任 `bindings.workspacePath`——绑定里的路径只
 //! 用来与派生路径比对，不一致时按基线返回 409 `file_conflict`。
 //!
-//! `POST …/files`（写入、准入、原子写、删除屏障）属于 S5：本切片注册的路由只有
-//! GET，405 的 `Allow` 仍按基线写成 `GET, POST`。
+//! 写入面（S5）在 [`write`]：12/8 MiB 闸门、全局准入、每目标串行、锚定原子写与
+//! 删除屏障；删除接口不在文件桥范围（客户端没有删除调用）。
 
 use std::path::Path;
 
@@ -24,6 +24,12 @@ use self::cursor::{decode_cursor, FileOrder};
 use self::list::ListOptions;
 use self::path::WORKSPACE_ROOT;
 
+mod bridge;
+#[cfg(unix)]
+mod confined;
+#[cfg(not(unix))]
+#[path = "confined_stub.rs"]
+mod confined;
 mod cursor;
 mod list;
 mod path;
@@ -32,8 +38,16 @@ mod walk;
 #[cfg(not(unix))]
 #[path = "walk_stub.rs"]
 mod walk;
+mod write;
 
+pub(crate) use self::bridge::FileBridge;
 pub(crate) use self::list::FilePage;
+pub(crate) use self::write::write_file;
+
+/// 文件桥接受的解码后大小上限；超出是 413 `file_too_large`。
+pub(crate) const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+/// 请求体（base64 + JSON 外壳）上限；声明超限时不读 body。
+pub(crate) const MAX_FILE_REQUEST_BYTES: usize = 12 * 1024 * 1024;
 
 /// 一次列表最多访问的目录项数；超出是 413 `file_too_large`。
 const MAX_LIST_ENTRIES: usize = 50_000;
@@ -56,7 +70,7 @@ pub(crate) async fn list_files(
     }
 }
 
-/// 文件桥的 405：`Allow` 沿用 Bun 的 `GET, POST`（POST 由 S5 接入）。
+/// 文件桥的 405：`Allow` 沿用 Bun 的 `GET, POST`。
 pub(crate) async fn allow_files() -> Response {
     admin::method_not_allowed("GET, POST")
 }

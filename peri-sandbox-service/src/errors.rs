@@ -30,6 +30,10 @@ pub enum ErrorCode {
     FileConflict,
     /// 文件桥的扫描预算或文件大小超限。
     FileTooLarge,
+    /// 文件桥写入的全局/每目标队列已满。
+    WriteQueueFull,
+    /// 文件桥写入超时，文件可能已提交。
+    WriteOutcomeUnknown,
     /// `GET /v1/sandboxes/{id}` 找不到绑定。
     SandboxNotFound,
     /// 未匹配的路由。
@@ -74,6 +78,8 @@ impl ErrorCode {
             Self::InvalidFilePath => "invalid_file_path",
             Self::FileConflict => "file_conflict",
             Self::FileTooLarge => "file_too_large",
+            Self::WriteQueueFull => "write_queue_full",
+            Self::WriteOutcomeUnknown => "write_outcome_unknown",
             Self::SandboxNotFound => "sandbox_not_found",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
@@ -111,6 +117,8 @@ impl ErrorCode {
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::SandboxCold => StatusCode::METHOD_NOT_ALLOWED,
             Self::SandboxNotReady => StatusCode::SERVICE_UNAVAILABLE,
+            // 文件桥写入的队列满与超时都是可重试的 503（Bun `swarmErrorStatus`）。
+            Self::WriteQueueFull | Self::WriteOutcomeUnknown => StatusCode::SERVICE_UNAVAILABLE,
             Self::McpUnavailable => StatusCode::BAD_GATEWAY,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::VaultRouteUnavailable => StatusCode::FORBIDDEN,
