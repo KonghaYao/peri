@@ -9,7 +9,6 @@
 //! `AcpSwarmService`, and the two service failure classes.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -499,15 +498,13 @@ async fn create_environment_returns_the_official_shape_and_persists_the_identity
     assert_eq!(binding.sandbox_id, SandboxStub::sandbox_id_for(env_id));
     assert_eq!(
         binding.workspace_path,
-        root.path()
-            .join(&binding.sandbox_id)
-            .join("workspace")
+        SandboxStub::workspace_path_for(&binding.sandbox_id)
             .to_string_lossy()
             .into_owned()
     );
     assert_eq!(
         binding.sandbox_root,
-        PathBuf::from(&binding.workspace_path)
+        SandboxStub::workspace_path_for(&binding.sandbox_id)
             .parent()
             .expect("parent")
             .to_string_lossy()

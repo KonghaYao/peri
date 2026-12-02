@@ -132,7 +132,7 @@ async fn test_session_retrieve_rejects_mismatched_or_incomplete_service_identity
         (
             "workspacePath",
             crate::sandbox_stub::Override {
-                workspace: Some(root.path().join(&other).join("workspace")),
+                workspace: Some(SandboxStub::workspace_path_for(&other)),
                 ..Default::default()
             },
         ),

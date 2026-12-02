@@ -247,9 +247,7 @@ async fn an_anonymous_hosted_session_reserves_a_native_workspace() {
     assert_eq!(binding.sandbox_id, SandboxStub::sandbox_id_for(&env_id));
     assert_eq!(
         binding.workspace_path,
-        root.path()
-            .join(&binding.sandbox_id)
-            .join("workspace")
+        SandboxStub::workspace_path_for(&binding.sandbox_id)
             .to_string_lossy()
             .into_owned()
     );

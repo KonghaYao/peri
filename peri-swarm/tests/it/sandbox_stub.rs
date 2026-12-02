@@ -6,6 +6,12 @@
 //! endpoint the injected `workspace` entry points at. Every view carries the
 //! `x-peri-sandbox-workspace` header so the client can validate the workspace
 //! path without trusting the response body.
+//!
+//! The fixture always reports the Unix service layout — `/var/lib/peri-sandbox/
+//! sandboxes/{sandbox_id}/workspace` — independent of the host temp directory
+//! passed to [`SandboxStub::start`]. The native service only runs on Unix, so
+//! its header is always a POSIX absolute path; emitting that layout lets the
+//! client's validation be exercised on Windows as well.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -74,6 +80,10 @@ pub struct Override {
 }
 
 pub struct SandboxStub {
+    /// Host temp directory supplied by the caller. Retained for call-site
+    /// compatibility; the fixture ignores it and always reports the Unix
+    /// service layout via [`SandboxStub::workspace_path_for`].
+    #[allow(dead_code)]
     pub root: PathBuf,
     sandboxes: Mutex<HashMap<String, Sandbox>>,
     missing: Mutex<HashSet<String>>,
@@ -101,8 +111,15 @@ impl SandboxStub {
         format!("sbx_{hex}")
     }
 
+    /// Workspace path as the Unix `peri-sandbox` service reports it.
+    pub fn workspace_path_for(sandbox_id: &str) -> PathBuf {
+        PathBuf::from(format!(
+            "/var/lib/peri-sandbox/sandboxes/{sandbox_id}/workspace"
+        ))
+    }
+
     fn workspace(&self, sandbox_id: &str) -> PathBuf {
-        self.root.join(sandbox_id).join("workspace")
+        Self::workspace_path_for(sandbox_id)
     }
 
     fn register(&self, sandbox_id: &str) {
