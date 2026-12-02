@@ -193,13 +193,13 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-SDK-007 | 源码存在 | [契约](../design/44-sdk-chat.md) | [源码](../../npm-packages/@peri-sdk/src/storage)；缺口：SDK 数据库的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-PLATFORM-001 | 已退役 | [退役记录](../reference/wasm-host-ecosystem.md) | 源码已随 Emscripten/WASM 构建链移除（见 Git 历史）；原缺口：WASM 运行的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-PLATFORM-002 | 已退役 | [退役记录](../reference/wasm-host-ecosystem.md) | 源码已随 Emscripten/WASM 构建链移除（见 Git 历史）；原缺口：执行环境身份的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
-| F-PLATFORM-003 | 源码存在 | [契约](../../npm-packages/peri-sandbox/peri-sandbox-design.md) | [源码](../../npm-packages/peri-sandbox/src)；缺口：Sandbox 启动的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
+| F-PLATFORM-003 | 源码存在 | [契约](../design/67-sandbox-instance.md) | [源码](../../npm-packages/peri-sandbox/src)；缺口：Sandbox 启动的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-PLATFORM-004 | 源码存在 | [契约](../design/28-time-runtime.md) | [源码](../../peri-time/src)；缺口：时间适配的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-PLATFORM-005 | 源码存在 | [契约](../standards/architecture-contracts.md#arc-workflow-rpc-001) | [源码](../../peri-js-runtime/src)；缺口：JS Runtime的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-PLATFORM-006 | 源码存在 | [契约](../design/01-architecture.md) | [源码](../../langfuse-client/src)；缺口：遥测的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-PLATFORM-007 | 部分实现 | [契约](../design/19-resource-lifetimes.md) | [源码](../../peri-agent/src/session/memory_probe.rs)；缺口：#447 固定长时负载与资源释放曲线 | 未复验 |
 | F-PLATFORM-008 | 源码存在 | [契约](../standards/tui.md) | [源码](../../peri-tui-components/src/lib.rs)；缺口：组件消费的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
-| F-PLATFORM-009 | 源码存在 | [契约](../../npm-packages/memory-plugin/DESIGN.md) | [源码](../../npm-packages/memory-plugin/src)；缺口：Memory 插件的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
+| F-PLATFORM-009 | 源码存在 | [契约](../design/70-memory-plugin.md) | [源码](../../npm-packages/memory-plugin/src)；缺口：Memory 插件的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-DURABLE-001 | 源码存在 | [契约](../design/13-message-transcript.md) | [源码](../../peri-agent/src/session/transcript.rs)；[相关测试](../../peri-agent/src/session/transcript_persistence_test.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-DURABLE-002 | 源码存在 | [契约](../design/17-session-durability.md) | [源码](../../peri-acp/src/host/recovery)；[相关测试](../../peri-acp/src/host/recovery_behavior_test.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-DURABLE-003 | 源码存在 | [契约](../design/17-session-durability.md) | [源码](../../peri-acp/src/host/recovery)；[相关测试](../../peri-acp/src/host/recovery_child_test.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
@@ -208,7 +208,7 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-APPS-002 | 源码存在 | [契约](../design/25-mcp-app-relay.md) | [源码](../../peri-acp/src/host/mcp_apps.rs)；[相关测试](../../peri-acp/src/host/mcp_apps_test.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-APPS-003 | 源码存在 | [契约](../design/25-mcp-app-relay.md) | [源码](../../peri-acp/src/host/mcp_apps.rs)；[相关测试](../../peri-acp/src/host/mcp_apps_idle_test.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-EXT-011 | 源码存在 | [契约](../design/04-middleware-system.md) | [源码](../../peri-middlewares/src/hooks)；[相关测试](../../peri-middlewares/src/assembly_once_scope_test.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
-| F-EXT-012 | 源码存在 | [契约](../design/07-system-prompt.md) | [源码](../../peri-middlewares/src/at_mention)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
+| F-EXT-012 | 源码存在 | [契约](../design/07-system-prompt.md) | 基于 `86c6e2e` 的修复通过 ACP 新会话验证。Chat Completions 与 Responses 两个本地严格校验端点分别接收整文件引用、同会话追问和带行范围的多文件引用，均返回 200，文件内容与调用 ID 逐项配对。[中间件回归](../../peri-middlewares/src/at_mention/mod_test/test_cases.rs) | 新文件引用已复验 |
 | F-EXT-013 | 源码存在 | [契约](../design/08-system-reminder.md) | [源码](../../peri-middlewares/src/goal)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-EXT-014 | 源码存在 | [契约](../design/20-tool-system.md) | [源码](../../peri-middlewares/src/middleware/todo.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-EXT-015 | 源码存在 | [契约](../design/06-model-adapters.md) | [源码](../../peri-middlewares/src/middleware/image)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |

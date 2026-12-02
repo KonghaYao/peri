@@ -2,6 +2,7 @@
 """Negative fixtures for feature/acceptance validation; no repository mutation."""
 import importlib.util
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -15,9 +16,11 @@ class CatalogTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.catalog = self.root / "catalog.md"
-        self.acceptance = self.root / "acceptance.md"
-        (self.root / "contract.md").write_text("# 契约\n# 契约\n<a id='exact'></a>\n")
+        self.docs = self.root / "docs"
+        self.docs.mkdir()
+        self.catalog = self.docs / "catalog.md"
+        self.acceptance = self.docs / "acceptance.md"
+        (self.docs / "contract.md").write_text("# 契约\n# 契约\n<a id='exact'></a>\n")
         self.row = "| F-CORE-001 | L1 | 执行循环 | [契约](contract.md#契约) |\n"
         self.write()
 
@@ -85,7 +88,7 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNone(guard.destination_error(self.root, self.catalog, "contract.md#%E5%A5%91%E7%BA%A6"))
 
     def test_duplicate_heading_and_html_anchor(self):
-        self.assertEqual(guard.anchors((self.root / "contract.md").read_text()), {"契约", "契约-1", "exact"})
+        self.assertEqual(guard.anchors((self.docs / "contract.md").read_text()), {"契约", "契约-1", "exact"})
 
     def test_snake_case_heading_and_code_link_label(self):
         self.assertEqual(guard.anchors("# run_react_loop\n# `foo_bar`\n"), {"run_react_loop", "foo_bar"})
@@ -105,7 +108,7 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(any("differs from catalog" in e for e in self.errors()))
 
     def test_inventory_missing_duplicate_and_disposition(self):
-        inventory = self.root / "inventory.md"
+        inventory = self.docs / "inventory.md"
         inventory.write_text("| [contract.md](contract.md) | 保留 | 正文不变 |\n")
         self.assertEqual(guard.inventory_errors(self.root, inventory, ["contract.md"]), [])
         self.assertTrue(guard.inventory_errors(self.root, inventory, ["other.md"]))
@@ -115,7 +118,7 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(any("disposition" in e for e in guard.inventory_errors(self.root, inventory, [])))
 
     def test_inventory_renumbering_preserves_baseline_key_and_checks_live_target(self):
-        inventory = self.root / "inventory.md"
+        inventory = self.docs / "inventory.md"
         row = "| [old.md](contract.md#exact) | 改写 | 已迁移 |\n"
         inventory.write_text(row)
         self.assertEqual(guard.inventory_errors(self.root, inventory, ["old.md"]), [])
@@ -132,7 +135,7 @@ class CatalogTests(unittest.TestCase):
                 self.assertTrue(any(error in e for e in guard.inventory_errors(self.root, inventory, ["old.md"])))
 
     def test_inventory_retired_paths_require_baseline_absence_on_disk_and_annotation(self):
-        inventory = self.root / "inventory.md"
+        inventory = self.docs / "inventory.md"
         for disposition, note in [("删除", "基线中的历史路径"), ("保留", "#613 后已删除")]:
             with self.subTest(note=note):
                 inventory.write_text(f"| `retired.md`（{note}） | {disposition} | 历史记录 |\n")
@@ -170,6 +173,48 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(any("unreachable from README.md: 02-topic.md" in e for e in errors))
         self.assertTrue(any("expected NN-slug.md: unversioned.md" in e for e in errors))
 
+    def test_catalog_authority_has_stricter_placement_than_evidence(self):
+        for name, permitted in [("notes.md", False), ("CHANGELOG.md", False), ("README.md", True),
+                                ("CLAUDE.md", True), ("AGENTS.md", True)]:
+            with self.subTest(name=name):
+                (self.root / name).write_text("# 契约")
+                self.write(self.row.replace("contract.md", "../" + name))
+                self.acceptance.write_text(self.acceptance.read_text().replace("contract.md", "../" + name))
+                self.assertEqual(not self.errors(), permitted)
+
+    def test_placement_scans_tracked_and_untracked_with_narrow_exceptions(self):
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        (self.root / ".gitignore").write_text("ignored/\ntracked/\n")
+        valid = {
+            "module/new-guide.md": "# Getting started\nSee the canonical design in docs.",
+            "module/README.md": "# 权威设计",
+            "module/design-tutorial.md": "# Getting started",
+            "module/release-5.md": "# This release",
+            "examples/overview.md": "# Try a workflow",
+            "third-party/NOTICE.MD": "This document is the authoritative license notice.",
+            ".claude/agents/advisor.md": "This document is the canonical instruction for this agent.",
+            "mcp-packages/web/src/descriptions/web_search.md": "# 权威设计",
+            "ignored/DESIGN.md": "# Design",
+        }
+        invalid = {
+            "tracked/DESIGN.md": "# Design",
+            "module/spec-runner.MD": "# Proposed API",
+            "module/runtime-contract.MD": "# Contract",
+            "module/unexpected.md": "This document is the canonical implementation contract.",
+            "other/notes.md": "本文档是资源调度的唯一事实源。",
+            "examples/custom/design/BATCH.md": "# API contract",
+            ".claude/arbitrary/novel.md": "# 运行时权威设计",
+        }
+        for name, body in {**valid, **invalid}.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body)
+        subprocess.run(["git", "add", "-f", "tracked/DESIGN.md"], cwd=self.root, check=True)
+        self.assertEqual(
+            set(guard.authority_placement_errors(self.root)),
+            {f"authority: move project authority to docs/: {name}" for name in invalid},
+        )
+
     def test_unrated_requires_explicit_rating_gap(self):
         self.write(self.row.replace("L1", "U"))
         self.assertTrue(any("rating gap" in e for e in self.errors()))
@@ -183,7 +228,7 @@ class CatalogTests(unittest.TestCase):
             self.assertTrue(any("status must be nonempty" in e for e in self.errors()))
 
     def test_traversal_rejected(self):
-        self.assertEqual(guard.destination_error(self.root, self.catalog, "../outside.md"), "destination escapes repository")
+        self.assertEqual(guard.destination_error(self.root, self.catalog, "../../outside.md"), "destination escapes repository")
 
 
 if __name__ == "__main__":

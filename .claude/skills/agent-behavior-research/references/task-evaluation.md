@@ -2,8 +2,8 @@
 
 用于判断任务交付、任务分组和提示词改进。工具错误统计本身不启动任务评价；只有任务结果
 和证据是研究对象时才使用本文件。研究 Peri 时先定位仓库，读
-`docs/code-index/peri-analysis.md`、`side-projects/agent-defect-analyzer/TASK-EVALUATION.md`
-和分析器 README；方法口径由 TASK-EVALUATION 维护，任务包与评审 JSON 接口以当前
+`docs/code-index/peri-analysis.md`、`docs/reference/agent-defect-analyzer/task-evaluation.md`
+和分析器 README；方法口径由上述任务有效性研究文档维护，任务包与评审 JSON 接口以当前
 `src/research/task-packets.ts`、`src/research/task-reviews.ts` 为准。命令或字段不匹配时
 先核查代码，不照旧样例猜。其他系统需先适配事实包与任务契约，不能套用 Peri 列名。Peri
 数据与工具入口见 [perihelion](perihelion.md)。

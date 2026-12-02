@@ -1,6 +1,7 @@
-# Compatibility and validation ledger
+# Sandbox 兼容性与分平台验证记录
 
-> 本文件只记录**实际执行过**的命令与结果。旧版 daemon/registry/control socket 的验收数字已作废，不再沿用。
+> 状态：历史验收记录。以下结论适用于各节注明的构建、日期及平台。来自旧版 daemon、registry 和 control socket 的结果已作废。现行生命周期与限制见[单实例设计](https://github.com/KonghaYao/peri/blob/main/docs/design/67-sandbox-instance.md)，接入和复跑入口见 [Sandbox README](https://github.com/KonghaYao/peri/blob/main/npm-packages/peri-sandbox/README.md)。
+> 除显式从仓库根运行的 Rust 命令外，下文使用 `npm-packages/peri-sandbox/` 作为原测试工作目录。
 
 ## Workspace MCP 路径约束
 
@@ -20,7 +21,7 @@
 ## 2026-11-28：dogfood R1 修复（Peri 能力预检、doctor、CLI、日志与状态语义）
 
 环境：macOS 26.6.2 arm64，Node v24.18.0，Bun 1.4.3；Peri 5.5.0（`~/.peri/peri`，不支持
-`--confine-to-workspace`）与仓库构建 `target/debug/peri`（支持）。发布物由本目录 `npm pack`
+`--confine-to-workspace`）与仓库构建 `target/debug/peri`（支持）。发布物由包目录 `npm pack`
 生成，在全新的 `/tmp` 消费者目录安装；未修改仓库其它 crate。
 
 | 命令 | 结果 |
@@ -134,19 +135,19 @@ Peri 使用仓库构建 `target/debug/peri`（`0.2.0`，SHA-256 `2a857d27...`，
 
 Linux 侧需要手工确认：`run` 前台启动后 Ctrl+C 无残留；`kill -9` 宿主后 `systemctl --user list-units 'peri-sbx-*'` 无 active unit 且 cgroup 为空；同 sandboxId 第二实例 `conflict`；不同 id 可并行；显式端口占用 `conflict`；`close({deleteData:true})` 后目录不存在。
 
-## 保留的保证
+## 单实例迁移当时核对的保证
 
 | 能力 | 说明 |
 | --- | --- |
 | workspace/home 持久 | `close()` 保留；只有 `deleteData` 删除 |
 | SRT 路径/网络策略 | 每次启动重新生成 `policy.json`；`denyRead: ["/"]`，allowRead 仅运行时路径（`runtimeReadPaths`、SRT 包目录、Peri 可执行文件本身）+ workspace/home/tmp；Peri 父目录只由调用方显式 opt-in 进入本次 profile |
 | 单 workspace 单写者 | `<sandboxRoot>/.lock`（O_EXCL + pid 存活校验） |
-| HTTP 鉴权 | 每实例 token；`timingSafeEqual`；Host/Origin 校验；请求 1 MiB / 响应 8 MiB |
+| HTTP 鉴权 | 每实例 token；`timingSafeEqual`；Host/Origin 校验；该迁移基线记录的请求 1 MiB / 响应 8 MiB（现行上限见单实例设计） |
 | Linux cgroup 限制 | transient unit 保留 `MemoryMax`/`TasksMax`/`CPUQuota`/`PrivateTmp` |
 | PeriBackend Tasks 映射与限流 | 每个实例独立 runId；旧 task 在新实例中不可用 |
 | 停止确认 | Linux 等 cgroup 空；macOS 等进程组消失 |
 
-## 不再提供的保证
+## 单实例迁移当时移除的行为
 
 | 旧能力 | 现状 |
 | --- | --- |

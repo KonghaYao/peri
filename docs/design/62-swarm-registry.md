@@ -26,6 +26,8 @@
 3. 错过多个周期时，只补投当前已存的到期 occurrence，然后把下一次时间推进到未来。暂停时清除下次时间，恢复时按 once 或 periodic 规则重算。手动触发只增一条 invocation，不改变原 schedule。
 4. 删除 automation 同时删除其 invocation。已发往会话的动作不会被追溯取消。调度器默认启用，部署开关与调度预算在启动时统一解析。[调度器](../../peri-swarm/src/scheduler/mod.rs) · [运维配置](../../peri-swarm/src/config_automations.rs)
 
+v5 的 `swarm_automations.target_environment_template_id` 仅预留 schema 与外键，D1 没有非空写入方。automation `new_session` 的模板选择仍返回 `422`。
+
 | 投递观察 | Invocation | Automation |
 | --- | --- | --- |
 | 目标接受输入 | completed，记目标会话 | 继续按原调度 |

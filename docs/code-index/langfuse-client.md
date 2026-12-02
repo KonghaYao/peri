@@ -1,5 +1,7 @@
 # langfuse-client 代码索引
 
+导出、部分拒收、刷新和关闭的公共契约见[遥测导出](../design/71-telemetry-export.md)。
+
 导出重试的单调 deadline 与等待由 [peri-time](peri-time.md) 提供；HTTP 重试预算
 和响应分类仍由本 crate 管理。
 

@@ -184,13 +184,13 @@
 | F-SDK-007 | L3 | SDK 数据库；持久事实与运行句柄分离 | [契约](../design/44-sdk-chat.md) |
 | F-PLATFORM-001 | L3 | WASM 运行（已退役）；复用同一 Harness 与协议语义 | [退役记录](../reference/wasm-host-ecosystem.md) |
 | F-PLATFORM-002 | L3 | WASM 执行环境身份（已退役）；宿主实例与会话身份分离 | [退役记录](../reference/wasm-host-ecosystem.md) |
-| F-PLATFORM-003 | L3 | Sandbox 启动；显式工作区和运行策略 | [契约](../../npm-packages/peri-sandbox/peri-sandbox-design.md) |
+| F-PLATFORM-003 | L3 | Sandbox 启动；显式工作区和运行策略 | [契约](../design/67-sandbox-instance.md) |
 | F-PLATFORM-004 | L3 | 时间适配；wall 与 monotonic 边界分离 | [契约](../design/28-time-runtime.md) |
 | F-PLATFORM-005 | L3 | JS Runtime；脚本能力不直接持有业务权威 | [契约](../standards/architecture-contracts.md#arc-workflow-rpc-001) |
 | F-PLATFORM-006 | L3 | 遥测；Langfuse 消费观测事实不控制执行 | [契约](../design/01-architecture.md) |
 | F-PLATFORM-007 | L4 | 内存治理；预算释放与长时证据独立追踪 | [契约](../design/19-resource-lifetimes.md) |
 | F-PLATFORM-008 | L4 | 组件消费；TUI 业务与纯组件 crate 分离 | [契约](../standards/tui.md) |
-| F-PLATFORM-009 | L4 | Memory 插件；MCP 与 CLI 提供独立记忆能力 | [契约](../../npm-packages/memory-plugin/DESIGN.md) |
+| F-PLATFORM-009 | L4 | Memory 插件；MCP 与 CLI 提供独立记忆能力 | [契约](../design/70-memory-plugin.md) |
 | F-DURABLE-001 | L1 | 持久历史；canonical 与模型投影分离 | [契约](../design/13-message-transcript.md) |
 | F-DURABLE-002 | L2 | 进入会话恢复；work_state 决定新运行准入 | [契约](../design/17-session-durability.md) |
 | F-DURABLE-003 | L2 | 恢复子树；子结果路由与父绑定重新校验 | [契约](../design/17-session-durability.md) |

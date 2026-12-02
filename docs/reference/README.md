@@ -4,6 +4,9 @@
 代码、`docs/standards/` 与 `docs/design/`。
 
 - [示例目录](../../examples/README.md)：可独立运行的 Peri 工程配置示例，含最小 MetaHarness 与 Parallel Search MCP。
+- [领域术语](glossary.md) · [Sandbox 镜像部署](sandbox-image.md)
+- Agent 分析器研究方法：[分析约定](agent-defect-analyzer/analysis.md)、[注意力漂移](agent-defect-analyzer/focus-drift.md)、[任务评审](agent-defect-analyzer/task-evaluation.md)。
+
 - [mcp-ecosystem.md](mcp-ecosystem.md)：MCP 生态背景与外部互通参考。
 - [wasm-host-ecosystem.md](wasm-host-ecosystem.md)：历史研究（WASM 宿主已随 #613 退役），涵盖协调、鉴权、实时同步、对象存储、模型网关与队列；候选方案不构成已批准设计。
 - [artifact-remote-storage.md](artifact-remote-storage.md)：artifact 上传的远程存储配置与对接契约（使用者视角）。

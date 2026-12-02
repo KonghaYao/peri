@@ -1,28 +1,24 @@
-# @peri-code/workflow — Design & Integration Contract
+# Workflow 引擎的宿主集成协议
 
-## 定位
+状态：现行设计。适用于 `@peri-code/workflow` 的 Node runner 和使用它的宿主。Peri 会话的启动、验收与关闭见 [Workflow](30-workflow.md)，MCP 的任务认领见 [Workflow 任务回填](31-workflow-mcp.md)。
 
-`@peri-code/workflow` 是一个 **JSON-RPC 2.0 stdio 桥梁**，连接宿主进程与 workflow engine。它不绑定任何宿主语言——任何能 spawn Node.js 子进程、且能读写 JSON-RPC 的语言都可以对接。
+一个子进程执行一个物理 run。宿主写 stdin、读 stdout，按换行分帧传输 UTF-8 JSON-RPC 2.0。请求用 `id` 匹配响应；任务和结果以无 `id` 的通知传递。所有运行输出须维持协议分帧，额外诊断可写 stderr。
 
-```
- ┌──────────────────┐              ┌─────────────────────────┐
- │  宿主 (Rust etc.) │              │  @peri-code/workflow (Node)   │
- │                  │  JSON-RPC    │                         │
- │  • 会话管理       │◄────────────►│  • RPC 传输层            │
- │  • LLM API 密钥   │  stdin/stdout │  • AgentAdapter         │
- │  • 工具执行       │              │  • WorkflowPorts 工厂    │
- │  • 文件系统权限    │              │  ┌─────────────────────┐│
- │  • 审批/安全      │              │  │ workflow-engine      ││
- │  • UI 渲染        │              │  │ (DAG 执行/沙箱/日志) ││
- │                  │              │  └─────────────────────┘│
- └──────────────────┘              └─────────────────────────┘
+## 协议版本
+
+`package.json` 与 TypeScript 常量声明的协议为 **3**，当前 build ID 为 `@peri-code/workflow@0.3.0`。宿主以启动响应校验二者。仅匹配 npm 包版本不能证明 wire 或执行文件匹配。早期 `agent/run` 请求/响应与现行任务通知不兼容。
+
+## 最小握手示例
+
+先构建包。在包目录运行 `node dist/peri-workflow.js`，向 stdin 写入一行请求并保持输入打开：
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"workflow/start","params":{"runId":"hello-1","cwd":".","script":"export const meta = {name:'hello', description:'Wire check'}; return {ok:true}","maxConcurrency":1}}
 ```
 
-**核心原则**：宿主拥有 agent 执行权，本进程拥有 workflow 编排权。边界在 **`agent/task`（发布）+ `agent/result`（回填）通知对**（P6；旧链为 `agent/run` 请求/响应）——宿主决定如何执行 LLM agent（选择模型、管理 API 密钥、运行工具），本进程决定 agent 之间如何编排（并行、流水线、重试）。
+读到启动响应后继续逐行处理通知，以对应 `runId` 的 `workflow/done` 为运行终态。未知方法回错误 `-32601`，非法预算或回放结构回 `-32602`。如果脚本解析或异步执行在握手后失败，错误随终态通知返回。检查正常退出码时也要读取终态的 status。
 
----
-
-## 协议规范
+## 请求、通知与任务
 
 ### 传输层
 
@@ -48,20 +44,22 @@
 ```typescript
 // 请求
 { jsonrpc: "2.0", id: 1, method: "workflow/start", params: {
-  runId:    string,        // UUID，用于关联 progress/journal
+  runId:    string,        // 物理运行 ID，宿主通常生成 UUID
   cwd:      string,        // 工作目录
-  budgetTotal: number|null, // token 预算上限，null 为无限制
+  budgetTotal?: number,     // token 预算，省略为无限制
+  limits?: { maxAgents?: number, maxToolCalls?: number, maxElapsedMs?: number },
+  resumeFromRunId?: string, // 宿主恢复时绑定来源 run
   resume?:  JournalEntry[], // 续跑时的历史 journal
   resumeTools?: ToolJournalEntry[] | null, // 续跑时的脚本工具调用记录；省略/null = 不回放
-  script:   string,        // workflow ESM 脚本源码
+  script:   string,        // workflow 脚本函数体及可选 meta 声明
   args?:    unknown,       // 用户传入的参数（args 变量）
   maxConcurrency?: number, // 最大并发 agent 数
 } }
 // 响应
-{ jsonrpc: "2.0", id: 1, result: { ok: true } }
+{ jsonrpc: "2.0", id: 1, result: { ok: true, protocolVersion: 3, buildId: "@peri-code/workflow@0.3.0" } }
 ```
 
-**时序**：响应立即返回（验证 stage），workflow 自体异步执行。宿主必须在收到响应后随时准备好处理后续的 `agent/task` 通知与 `progress/event` 通知。
+成功响应表示启动参数已获接收；随后才解析脚本并异步执行。宿主必须在收到响应后随时准备好处理后续的 `agent/task` 通知与 `progress/event` 通知。
 
 #### `workflow/kill`
 
@@ -69,18 +67,18 @@
 
 ```typescript
 // 请求
-{ jsonrpc: "2.0", id: 2, method: "workflow/kill" }
+{ jsonrpc: "2.0", id: 2, method: "workflow/kill", params: { runId: string } }
 // 响应
 { jsonrpc: "2.0", id: 2, result: { ok: true } }
 ```
 
 **效果**：设置 `AbortController.abort()`。未完成任务的等待项以取消编码 `dead { reason: "killed" }` 结算（adapter 抛 `WorkflowAbortedError`）。workflow 停止推进并发送 `workflow/done` 通知（status: "killed"）。
 
-### Runner → 宿主（出站通知）
+### Agent 任务与结果
 
 #### `agent/task`
 
-发布一个 agent 任务（**通知**，无 `id`、无响应）。宿主登记 `taskId` → 认领执行 → 以 `agent/result` 通知回投结果（按 `taskId` 幂等）。P6 任务信道；旧链 `agent/run` 请求/响应已删除。
+发布一个 agent 任务（**通知**，无 `id`、无响应）。宿主登记 `taskId` → 认领执行 → 以 `agent/result` 通知回投结果（按 `taskId` 幂等）。旧版 `agent/run` 请求/响应已删除。
 
 ```typescript
 // 发布（通知；无 id）
@@ -116,30 +114,30 @@
 `AgentRunResult` 判别联合：
 - `{ kind: "ok", output: string|object, usage: { outputTokens: number }, model?, toolCount?, tokenCount? }`
 - `{ kind: "skipped" }`
-- `{ kind: "dead", reason?: "no-structured-output"|"runagent-threw"|"worktree-failed"|"killed"|"unknown", detail?: string }` —— `killed` 为取消编码，adapter 据此抛 `WorkflowAbortedError`。
+- `{ kind: "dead", reason?: string, detail?: string }` —— `killed` 为取消编码，adapter 据此抛 `WorkflowAbortedError`。
 
 **等待表与幂等**：adapter 发布前登记 `taskId → pending`（`registerTask`）；`agent/result` 按 `taskId` 结算（`handleTaskResult`），未知或重复投递直接忽略；run 结束/kill 收口时以 `dead { reason: "killed" }` 结算全部未完成项（`rejectPendingTasks`），不残留悬挂 promise。
 
 **宿主职责**：
 1. 加载正确的 LLM 模型（使用 `model` 参数）
 2. 执行 ReAct 循环（prompt → LLM → tool calls → results → LLM → ...）
-3. 管理 API 密钥（只待在宿主内存中，绝不影响 runner 环境变量）
+3. 管理 API 密钥及 runner 继承的进程环境，避免把宿主凭据交给脚本
 4. 应用 `allowedTools` 过滤
 5. 返回结果时包含 `usage.outputTokens`
 6. 执行完成后以 `agent/result` 通知回投（`taskId` 幂等；取消/中止编码为 `dead { reason: "killed" }`）
 
-**任务结算编码（P6）**：任务结果不再经请求/错误响应，统一在 `agent/result` 中编码：
+**任务结算编码**：任务结果不再经请求/错误响应，统一在 `agent/result` 中编码：
 - 取消/中止：`dead { reason: "killed" }` → adapter 抛 `WorkflowAbortedError`（旧链等价 `-32000` 错误响应）；
 - 宿主内部失败：`dead { reason: "runagent-threw", detail }`（adapter 对空投递兜底同一 reason）；
 - `-32603` 等 generic error 仅适用于仍有响应的宿主 → runner 请求（`workflow/start`、`workflow/kill`）。
 
-### 脚本工具调用信道（issue #407）
+### 脚本工具调用信道
 
-脚本 `tool()` 的三条通知：`tool/task`（runner → 宿主，发布）、`tool/result`（宿主 → runner，回投）与 `tool/replayed`（runner → 宿主，续跑回放）。与 agent 任务共用回填幂等约定，但使用独立等待表，不进入 agent 任务表、并发槽与 token/工具计数。每次调用的持久记录（`tools.jsonl`）由 **Rust 宿主**写入，Node 侧只消费 `resumeTools` 前缀。
+脚本 `tool()` 的三条通知：`tool/task`（runner → 宿主，发布）、`tool/result`（宿主 → runner，回投）与 `tool/replayed`（runner → 宿主，续跑回放）。与 agent 任务共用回填幂等约定，但使用独立等待表，在宿主共享任务表中按工具种类分派，不占 Agent 并发槽，不计入 Agent token/工具计数。每次调用的持久记录（`tools.jsonl`）由 **Rust 宿主**写入，Node 侧只消费 `resumeTools` 前缀。
 
 #### `tool/task`
 
-发布一次脚本工具调用（**通知**，无 `id`）。宿主在会话可见视图内按 effective 名解析工具、走既有审批与 canonical 调用管线，并以 `tool/result` 通知回投终态。`taskId` 不进入 agent 任务表，也不约束于 `maxConcurrency`。
+发布一次脚本工具调用（**通知**，无 `id`）。宿主在会话可见视图内按 effective 名解析工具、走既有审批与 canonical 调用管线，并以 `tool/result` 通知回投终态。该任务与 Agent 任务共享宿主登记、领取和终态提交机制；工具任务不受 Agent 并发槽限制。
 
 ```typescript
 // 发布（通知；无 id）
@@ -186,7 +184,7 @@
 } }
 ```
 
-### Runner → 宿主（出站通知）
+### 进度、持久化与终态通知
 
 #### `progress/event`
 
@@ -246,9 +244,7 @@ workflow 执行完毕（不管成功/失败/中止）。
 
 这是**终态通知**——此通知后 runner 进程退出。宿主应清理资源、统计 token 用量、通知用户结果。
 
----
-
-## 脚本 API：`tool()`（issue #407）
+## 脚本工具与确定性回放
 
 run 期间本进程把 `globalThis.tool` 安装到当前 run（`installToolGlobal`，run 结束时在
 `finally` 恢复宿主旧值）。脚本可把确定性 MCP 工具调用交给宿主：
@@ -271,7 +267,9 @@ const result = await tool('Read', { file_path: '/abs/path' })
 - 嵌套 `workflow()` 在同一进程、同一 run 内串行执行，共用同一 hook，不另建 run。
   宿主未接入工具通道的部署形态（如非会话路径）以 `tool_unavailable` 失败。
 
-### 确定性回放（阶段 2）
+### 恢复与确定性回放
+
+宿主以新的 run ID 启动恢复，将来源 run 写入 `resumeFromRunId`。严格读取 `journal.jsonl` 和 `tools.jsonl` 时，缺文件、I/O 错误、非法 JSON 或不连续的 Agent 序号需向调用方报告；有效的空文件表示来源运行没有相应调用。Agent 仅复用从 seq=0 起、参数 key 匹配的连续成功前缀；遇到 dead、skipped 或分叉后重新执行后续调用。脚本工具依据同一前缀决定是否复用，规则如下。
 
 宿主把每次脚本工具调用写入本 run 的 `tools.jsonl`（`ToolJournalEntry`，字段：
 `toolSeq` / `agentSeq` / `taskId` / `toolName` / `arguments` / `outcome`）。续跑时宿主经
@@ -293,66 +291,23 @@ const result = await tool('Read', { file_path: '/abs/path' })
   live `tool/task.agentSeq` 取该计数。
 - 非安全边界不变：回放只复用宿主记录的结果，不校验 MCP schema、不截断结果。
 
----
-
-## 生命周期
-
-```
-[1] 宿主 spawn Node 子进程
-[2] 宿主 → runner: workflow/start（含脚本源码）
-[3] runner 解析脚本，返回 { ok: true }
-[4] runner → 宿主: progress/event(run_started)
-[5] 循环 {
-[6]   runner → 宿主: progress/event(agent_started)
-[7]   runner → 宿主: agent/task（通知；宿主登记任务并执行 LLM agent）
-[8]   宿主 → runner: agent/result（通知；按 taskId 结算等待表）
-[9]   runner → 宿主: progress/event(agent_done)
-[10]  runner → 宿主: journal/append
-[11] }
-[12] runner → 宿主: progress/event(run_done)
-[13] runner → 宿主: workflow/done
-[14] runner 进程退出（exit 0/1）
-[15] 宿主清理（kill 子进程如未退出）
-```
-
-### Kill 流程
-
-```
-[1] 宿主 → runner: workflow/kill
-[2] runner → 宿主: { ok: true }
-[3] runner 内部 abort；未完成任务的等待项以 `dead { reason: "killed" }` 结算（`rejectPendingTasks`）
-[4] 宿主亦可主动以 `agent/result` 回投取消编码；adapter 统一抛 `WorkflowAbortedError`（旧链等价 `-32000` 响应）
-[5] runner → 宿主: workflow/done { status: "killed" }
-[6] runner 进程退出
-```
-
-### Resume 流程
-
-```
-[1] 宿主严格读取历史 journal 与 tools.jsonl；缺失、IO 错误和坏 JSON 行必须失败
-[2] 宿主 → runner: workflow/start { resume: [...连续成功前缀], resumeTools: [...工具记录前缀] }
-[3] runner 仅复用从 seq=0 开始、key 匹配的连续 ok 调用；工具调用按 toolSeq 从前缀回放，首个不匹配转 live
-[4] 首个 dead/skipped 及后缀重新执行，保留 recovered/produced 身份；序号缺口/重复由宿主 strict read 拒绝，需依据工作包 checkpoint 显式重规划
-```
-
----
-
 ## 运行结果落盘格式
 
-宿主（Rust 侧 `peri-workflow` crate）在每次运行时把结果落到 `.claude/workflow-runs/<runId>/` 目录，npm 侧 `src/reader.ts`（`read` / `list` 子命令）读取同一格式。**本节是跨侧契约的单一事实源**：Rust 侧写入（`peri-workflow/src/journal.rs`，宿主仓库）↔ npm 侧读取（`src/reader.ts`）双向对齐，任何字段变更必须两侧同步修改。
+宿主（Rust 侧 `peri-workflow` crate）在每次运行时把结果落到 `.claude/workflow-runs/<runId>/` 目录，npm 侧 `src/reader.ts`（`read` / `list` 子命令）读取同一格式。**本节是跨侧契约的单一事实源**：Rust 侧写入（[`WorkflowJournalStore`](../../peri-workflow/src/journal/workflow_journal_store.rs)）↔ npm 侧读取（`src/reader.ts`）双向对齐，任何字段变更必须两侧同步修改。
 
 ```
 .claude/workflow-runs/<runId>/
 ├── script.js       # workflow 脚本源码副本（宿主 init_run 写入；reader 不消费）
 ├── state.json      # 最终状态快照（run_done 时原子写入：先写 .tmp 再 rename）
-├── journal.jsonl   # append-only，每行一个 JSON 对象（一个 agent() 调用结果）
+├── journal.jsonl   # 按序记录 Agent 调用，可在分叉时 truncate
+├── tools.jsonl     # 脚本工具结果，与 Agent 序列分开
 └── outputs/        # 超长文本提取文件（可选；return_value 无长文本时不存在）
     └── <label>.txt
 ```
 
 ### state.json 字段
 
-snake_case 命名（`serde` 未做 rename，Rust `RunState` 直出）：
+宿主序列化 Rust `RunState`。顶层字段通常使用 snake_case；`unknownSideEffects` 保留其 wire 拼写。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
@@ -361,7 +316,11 @@ snake_case 命名（`serde` 未做 rename，Rust `RunState` 直出）：
 | `status` | string | `"completed"` \| `"failed"` \| `"killed"` |
 | `outcome` | string \| 省略 | 引擎级 `"completed"` \| `"blocked"` \| `"failed"` \| `"killed"` \| `"unknown"`；`completed` 不代表验收通过，旧记录缺省为 unknown |
 | `attempts` | array \| 省略 | journal attempt 记录；`attemptIndex` 为宿主观测到的执行尝试序号（引擎重试递增，cache 命中保留原值） |
-| `return_value` | unknown | 脚本顶层 return（超长字符串已外置为占位符，见下） |
+| `execution_status` / `acceptance_status` / `post_processing_status` / `delivery_status` | string | 各自记录四维终态；旧记录缺少证据时保持未知。 |
+| `write_intent`、`delivery_reason`、`git_observation_scope`、`postcondition_observation` | 可选 | 记录写入范围与 Git 观测边界。 |
+| `budget_total`、`limits`、`limit_breaches`、`token_usage` | 运行限额与用量 | 使用当前物理运行的预算；旧记录缺失字段不作成功证明。 |
+| `unknownSideEffects` | true \| 省略 | 存在未确认的脚本工具副作用时写 true；旧文件缺失不提供观测证明。 |
+| `return_value` | unknown \| 省略 | 脚本顶层 return（超长字符串已外置为占位符，见下） |
 | `script` | string | 脚本源码副本 |
 | `args` | unknown \| 省略 | 新运行保存的启动参数，ACP resume 原样恢复；旧记录缺失时不可重建 |
 | `max_concurrency` | number \| 省略 | 启动并发数；旧记录缺失时 Rust 兼容默认 3 |
@@ -371,7 +330,7 @@ snake_case 命名（`serde` 未做 rename，Rust `RunState` 直出）：
 
 ### journal.jsonl 字段
 
-每行一条 `JournalEntry`（`key` / `seq` / `result` 为 snake_case 平铺字段）：
+每行一条 `JournalEntry`，包含 `key`、`seq`、`result` 与可选的 `attempt`：
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
@@ -389,119 +348,15 @@ snake_case 命名（`serde` 未做 rename，Rust `RunState` 直出）：
 
 ### outputs/*.txt 与 `${label}` 占位符
 
-`return_value` 中超过阈值（200 字节，宿主常量 `LONGTEXT_EXTRACT_THRESHOLD_BYTES`）的字符串由宿主 `extract_long_texts`（`journal.rs`）递归提取：
+`return_value` 中超过阈值（200 字节，宿主常量 `LONGTEXT_EXTRACT_THRESHOLD_BYTES`）的字符串由宿主 `extract_long_texts`（[输出提取](../../peri-workflow/src/journal/output.rs)）递归提取：
 
 - **label 规则**：字符串在 JSON 中的字段路径即文件名——对象字段按点路径拼接（`a.b` → `outputs/a.b.txt`），数组元素按下标 `[i]`（`items[0]` → `outputs/items[0].txt`）；路径分隔符与控制字符替换为 `_`，连续点折叠为 `._`，空 label 回落 `unnamed`，同一 run 内归一到同名时追加 `-2`、`-3`…（宿主 `output_label` 是唯一权威）。占位符与文件名取同一 label，因此读取侧按 label 解析必然命中。
 - 原位置替换为 `${label}` 占位符（如 `"${a.b}"`）；reader 用 `/^\$\{([^}]+)\}$/` **精确匹配整个字符串**，命中且存在对应文件则替换回原文，未命中（无对应文件 / 非整串占位符）时原样保留
 
----
+## 分发与依据
 
-## 部署模型
+Peri 使用离线 sidecar，按包名、版本、协议、build ID 与入口 SHA-256 校验，启动时不拉取 npm。独立宿主也能从显式版本的 npm 包运行同一 CLI。构建产物变化时，发布方需同时更新宿主校验依据；文档打包与 JS 入口摘要分开。
 
-### 构建
+[TypeScript wire 类型](../../npm-packages/@peri-workflow/src/types.ts) · [runner 启动与终态](../../npm-packages/@peri-workflow/src/server.ts) · [工具回放](../../npm-packages/@peri-workflow/src/tool.ts) · [Rust wire](../../peri-workflow/src/protocol.rs) · [sidecar 校验](../../scripts/verify-workflow-sidecar.sh) · [运行手册](../../npm-packages/@peri-workflow/README.md)
 
-构建入口为 `src/index.ts`（与 package.json 的 `build` script 一致）：
-
-```bash
-bun build src/index.ts \
-  --outfile=dist/peri-workflow.js \
-  --target=node \
-  --format=esm \
-  --banner:js='#!/usr/bin/env node'
-```
-
-产出：`dist/peri-workflow.js`（单文件，engine 一并打包，零运行时依赖）。
-
-`dist/` 为**构建产物**（`bun run build` 可复现字节）、**不入库**：发布链在打包前构建并随发布包携带；Rust 侧只保存它的 sha256 摘要
-（`peri-workflow/src/runner/artifact.rs::WORKFLOW_ENTRY_SHA256`），不把 JS 嵌入二进制。
-重建 dist 后必须同步该摘要（`repository_bundle_matches_pinned_digest` 测试守卫）。
-
-### 安装（npm 渠道，非 Peri 宿主）
-
-Peri 运行时不使用该渠道；以下仅用于非 Peri 宿主或手工调试。
-
-```bash
-npm install -g @peri-code/workflow
-# bin: peri-workflow → dist/peri-workflow.js
-```
-
-或通过 npx / bunx 使用（无需全局安装；手工/调试口径）：
-
-```bash
-# 必须带显式版本：npx 在全局已有同名 bin 时会静默复用旧版（旧版无 CLI 子命令，
-# 命令无输出且 exit 0），`@<version>` 才能强制使用 registry 上的目标版本。
-npx -y @peri-code/workflow@0.3.0   # Node.js 环境
-bunx @peri-code/workflow@0.3.0     # Bun 环境
-```
-
-### 宿主消费（Peri 的非嵌入契约）
-
-Peri 不把 JS 产物嵌入二进制；发行归档在可执行文件旁携带 sidecar：
-
-```text
-peri
-peri-resources/workflow/<内容身份>/     # 内容身份 = dist/peri-workflow.js 的 sha256 前 12 位
-    package.json
-    dist/peri-workflow.js
-```
-
-`peri-workflow/src/runner/artifact.rs` 的解析顺序：
-
-1. `PERI_WORKFLOW_ARTIFACT_DIR` 显式注入的包目录（部署或测试）；
-2. 本机缓存 `~/.peri/workflow/<version>/<内容身份>/`；
-3. 可执行文件目录旁的随包 sidecar（命中后 best-effort 发布到缓存以便复用）。
-
-每步都校验包身份（name / version / main / `periProtocolVersion` / `periBuildId`）、入口路径
-不越界，以及入口字节的 sha256 等于编译期 `WORKFLOW_ENTRY_SHA256`。
-运行时不访问 npm/registry：按顺序尝试上述来源，仅当没有任何来源通过身份与摘要校验时 fail closed。
-启动方式为 `node <已校验入口>`；`peri workflow` CLI、preflight 与 workflow 工具共用同一解析路径。
-
-**安全要点**：
-- 子进程默认 `env_clear()`，仅注入显式声明的环境变量（`peri-js-runtime` 的 `JsExecutionHost`）
-- 禁止注入 `*_API_KEY`、`*_SECRET`、`LANGFUSE_*` 等密钥
-
----
-
-## 安全性
-
-### 沙箱边界
-
-`@peri-code/workflow` 本身不执行任何形式的沙箱。脚本执行由内部的 workflow-engine 负责：
-
-1. 脚本通过 `Function()` 构造器解析（不是 `eval` 或 `import`）
-2. 全局对象受限（禁止 `Date.now()`、`Math.random` 等非确定性 API）
-3. 所有对外交互（agent、日志、文件）都通过声明的 hooks（`WorkflowHooks`），不存在直接的系统调用
-
-**安全关键**：`@claude-code-best/workflow-engine` 是私有 npm 包，定义沙箱边界。JS 打包为单文件 bundle 后，沙箱代码随 bundle 一同分发且受摘要 pin 保护，完全可审计（Rust 侧不嵌入该产物；bundle 由发布链构建、不入库）。
-
-### 传输安全
-
-- JSON-RPC 帧**无**认证——默认信任 stdin/stdout 通道
-- 如果宿主进程被攻破，攻击者可发送任意 RPC 消息
-- 宿主必须验证 `scriptPath` 不超出工作目录范围
-- 宿主必须验证 `resumeFromRunId` 为 UUID 格式（防止路径遍历）
-
----
-
-## 协议版本
-
-发布版本以 package.json 的 `version` 字段为准（本表只记录影响 RPC wire 的变更）。
-
-| 版本 | 变更 |
-|------|------|
-| 0.1.0 | 初始版本，完整的 JSON-RPC 2.0 协议 |
-| 0.2.0 | 新增 CLI 子命令 read/list/validate 与运行结果落盘格式（见上节）；CLI 子命令不参与 JSON-RPC 协议面，**不影响 RPC 兼容性** |
-| 0.3.0 | Node wire 改为 `agent/task`（发布通知）+ `agent/result`（回投通知），删除 `agent/run` 请求/响应；`periProtocolVersion` 升为 2 并纳入启动握手校验。**破坏性变更：0.3.0 与 0.2.0 的宿主/引擎不得混用** |
-
-**0.x 阶段的兼容策略**：
-- 0.x 的破坏性 wire 变更随 **minor** 发布（0.2 → 0.3 即为此例）：0.3.0 不兼容 0.2.0 的 wire，也不宣称兼容；新增 RPC 方法、参数新增可选字段与新增通知类型仍视为兼容变更。
-- `periProtocolVersion` 是 wire 兼容的**唯一权威判定**：宿主的启动握手（`validate_start_ack`）比对协议版本与 `periBuildId`，不匹配即拒绝启动；宿主与引擎必须成对升级。
-- 宿主本地 artifact 另有内容 SHA-256 pin（见「宿主消费」节），旧 bundle 因摘要不符不会被采用。
-- CLI 子命令（read/list/validate）为独立 argv 入口，仍不改变任何 RPC 方法、参数或错误码。
-
----
-
-## 参考实现
-
-- 完整宿主实现（Rust）：`peri-workflow` crate（本仓库）
-- 协议测试：`peri-workflow/src/protocol_test.rs`
+[返回 Workflow](30-workflow.md) · [设计目录](README.md)

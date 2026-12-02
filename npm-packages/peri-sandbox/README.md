@@ -278,7 +278,7 @@ TLS 由前面的可信 ingress 终止；不要直接把服务暴露到不可信�
   `workspace/` 与 `home/` 位于 `<root>/<sandboxId>/`，`close()` 后保留。Bun 重启后的
   首次 ensure 可以复用持久目录，不恢复旧的任务引用。
 
-与网关的接线、双 Loom 库与恢复边界见仓库内 `docs/design/60-swarm-host.md`（不在 tarball 内）。
+与网关的接线、Peri 会话库与 Swarm 状态库的边界见仓库内 `docs/design/60-swarm-host.md`。模板环境由网关在独立环境创建时调用私有 seed 桥，先预置文件，再按需启动实例；Bun 不访问模板对象存储。冷态 seed 与回执的契约见 `docs/design/67-sandbox-instance.md`（设计正文不在 tarball 内）。
 
 ## 容器模式（单镜像）
 
@@ -727,9 +727,9 @@ bun run format:check && bun run check && bun run build && bun run test
 bash scripts/macos-acceptance.sh   # Apple Silicon + OrbStack，Linux VM 验收
 ```
 
-`bun run test:mac -- /absolute/settings.json` 与 `bun run test:mac:programmatic` 需要真实的 Peri/SRT。已实测的版本与边界见 [`COMPATIBILITY.md`](COMPATIBILITY.md)。仓库内架构说明 `peri-sandbox-design.md` 不在 tarball 内。
+`bun run test:mac -- /absolute/settings.json` 与 `bun run test:mac:programmatic` 需要真实的 Peri/SRT。每次构建的兼容性记录随 npm 包提供，安装后可离线读取 `dist/sandbox-compatibility.md`。
 
 ## 参考
 
-- 包内：[兼容性与验收记录](COMPATIBILITY.md)、[MCP 客户端示例](examples/peri-mcp-client.json)
-- 仓库内（不在 tarball 内）：`peri-sandbox-design.md`、`../@peri-sdk/README.md`、`docs/design/60-swarm-host.md`
+- [兼容性与分平台验收记录](https://github.com/KonghaYao/peri/blob/main/docs/verification/sandbox-compatibility.md) · [MCP 客户端示例](examples/peri-mcp-client.json)
+- [单实例设计](https://github.com/KonghaYao/peri/blob/main/docs/design/67-sandbox-instance.md) · [SDK 接入手册](https://github.com/KonghaYao/peri/blob/main/npm-packages/@peri-sdk/README.md) · [Swarm 宿主](https://github.com/KonghaYao/peri/blob/main/docs/design/60-swarm-host.md)

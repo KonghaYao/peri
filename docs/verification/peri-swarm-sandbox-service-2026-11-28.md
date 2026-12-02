@@ -80,7 +80,7 @@ MCP 客户端在第二个容器里，只走 `http://peri-sandbox:8081`。
 ## 用户路径验收（dogfood）
 
 按 `dogfood-user-persona` 用两个互不复用的全新 user agent，只凭 `docker save` 的
-tarball 与 `deploy/peri-sandbox-image.md` 副本从零操作。
+tarball 与 当时的镜像手册（现见[镜像部署](../reference/sandbox-image.md)） 副本从零操作。
 
 - 第一轮（README sha256 `ee0589…`）：6/6 用户步骤完成，无阻塞性产品缺陷；记录 6 条
   文档缺陷（3 高 / 1 中 / 2 低：token 变量未导出、主命令缺端口发布、MCP 示例用容器
@@ -98,7 +98,7 @@ tarball 与 `deploy/peri-sandbox-image.md` 副本从零操作。
 inspect 表示、命名卷无宿主路径），1 条是环境局限（本机已有同 ID 镜像，首次导入未独立
 证明）；均不构成用户路径缺陷，未因此改发布物。
 
-第二轮之后，又按提交后验证的证据修订了 `deploy/peri-sandbox-image.md` 的两处表述：
+第二轮之后，又按提交后验证的证据修订了 当时的镜像手册（现见[镜像部署](../reference/sandbox-image.md)） 的两处表述：
 `no-new-privileges` 不是必需项（A/B 实测），以及启动失败后的恢复方式。这两处不属于
 A1–A8 的操作步骤；第二轮判定仍对应 sha256 `75fb16…`，修订后为 `2f08ed85…`。
 

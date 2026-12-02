@@ -1,6 +1,6 @@
 # Swarm 环境模板 D1：阶段 2 验收
 
-基线：`feat/swarm-template-application`（基于 `d4ea19c72`）的 D1 阶段 1、2 提交。范围是独立环境 create 的冷态 inline 文件预置、`environment_id` 附着和恢复；不开放直接会话选模板或 automation live 引用。
+原验收基线：`feat/swarm-template-application`（基于 `d4ea19c72`）的 D1 阶段 1、2 提交。范围是独立环境 create 的冷态 inline 文件预置、`environment_id` 附着和恢复；直接会话与 automation `new_session` 选择模板仍返回 `422`。权威契约见 [Swarm 注册表](../design/62-swarm-registry.md#模板正文与应用) 与 [Sandbox seed 桥](../design/67-sandbox-instance.md#swarm-模板冷态-seed)。
 
 ## 证据范围
 

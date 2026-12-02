@@ -5,7 +5,8 @@ use super::{
 use std::fmt;
 use std::fmt::{Debug, Formatter};
 
-pub(super) const WORKSPACE_MENTION_REQUEST: &str = "workspace/readMention";
+/// Model-facing name for a file reference already read by the Workspace.
+const MENTION_TOOL_NAME: &str = "workspace_readMention";
 
 /// 单项 mention 注入正文的 UTF-8 字节预算（宿主侧兜底界）。
 ///
@@ -29,13 +30,12 @@ pub(super) const OMITTED_SUMMARY_RESERVE_BYTES: usize = 512;
 /// 的中途批次（steering / SDK 追加）由后续 `before_input` 覆盖。只消费
 /// `input_message_ids`，不扫描历史最后一条 Human 充当新输入；空批次不注入。
 ///
-/// 从会话 Workspace 读取对应内容，以 Ai[ToolUse{workspace/readMention}] →
-/// `Tool[ToolResult]` 消息序列追加到 state。
+/// 经会话 Workspace 的 `workspace/readMention` 读取内容，将调用和结果追加到 state。
 ///
 /// 消息结构（与 SkillPreloadMiddleware 一致）：
 /// ```text
 /// [Human "用户消息（含 @path）"]
-/// [Ai]    [ToolUse{workspace/readMention, call_{hex}}, ...]
+/// [Ai]    [ToolUse{workspace_readMention, call_{hex}}, ...]
 /// [Tool]  ToolResult{call_{hex}, file_content}
 /// ...
 /// ```
@@ -366,7 +366,7 @@ pub(super) fn mention_tool_use(mention: &parser::AtMention, id: &str) -> Content
     if let Some(line_end) = mention.line_end {
         input["lineEnd"] = serde_json::json!(line_end);
     }
-    ContentBlock::tool_use(id.to_string(), WORKSPACE_MENTION_REQUEST, input)
+    ContentBlock::tool_use(id.to_string(), MENTION_TOOL_NAME, input)
 }
 
 pub(super) fn mention_messages(

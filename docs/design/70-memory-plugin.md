@@ -1,50 +1,14 @@
-# Peri Memory MCP：Hindsight 后端与独立消息导入器
+# Hindsight 长期记忆适配
 
-版本：0.1.0 · 日期：2026-11-16 · 交接对象：Peri 维护员2
+状态：现行设计。适用于 `@peri/memory-plugin`。插件把同一份 npm 入口作为两个独立进程运行：`memory-plugin mcp` 提供查询与快照，`memory-plugin import` 把调用方明确选定的消息或 compact 写入 Hindsight。
 
-代码基线：Peri `79e7d3ebc95eee30be153ea6b22ebb8ee01ae478`。包目录：`npm-packages/memory-plugin`。本文件描述本包已经实现的行为，并单独标明宿主集成和真实部署验收边界。
+部署为每个记忆域绑定 Hindsight 根地址、bank、Agent 和 Session。长期资料由后端 bank 保存，Agent 的多个 Session 可共享同一 bank，各自的上下文快照随 MCP 进程重建。模型调用参数只选择查询与预算；bank、身份与凭据由部署设置。记忆内容作为历史参考，当前授权仍以当前会话为准。
 
-## 1. 目标与已确定的边界
+## 两种 transport 与包导出
 
-以用户已经部署的 Hindsight 为唯一长期记忆后端。新增一个独立 npm 包 `@peri/memory-plugin`，二进制名 `memory-plugin`，入口只有 `dist/index.js`。
+本包锁定的 `mcp-use@2.12.4` 使用根导出 `import { MCPServer } from 'mcp-use'`。它提供 Fetch / HTTP 服务端；官方迁移文档明确说明 stdio serving 没有原生 v2 迁移入口。旧示例中的 `mcp-use/server` 不在该版本 exports 中。
 
-| 启动方式 | 职责 | 使用的外部接口 |
-| --- | --- | --- |
-| `memory-plugin mcp` | 默认 stdio，提供记忆检索、反思、上下文资源与订阅 | MCP 2026-07-28；Hindsight recall / reflect |
-| `memory-plugin mcp --transport http` | 同一记忆面，使用 mcp-use HTTP server | MCP 2026-07-28；Hindsight recall / reflect |
-| `memory-plugin import --file ...` | 独立消息导入器，可读取 JSON 文件或 stdin | Hindsight retain；不经过 MCP |
-
-约束：
-
-1. 不新增 Peri `MemoryMiddleware`，不拦截或改写 Agent 的消息执行链。
-2. 不把消息导入实现成 MCP tool；模型面没有 retain、导入、建 bank、清空或删除工具。
-3. 不引入 Langfuse、不部署第二套 Hindsight、不改 Peri 数据库表结构。
-4. Hindsight API 地址、凭据和 bank 由部署环境指定；包不生成凭据、不扫描其他服务的配置。
-5. 工作记忆仍由 Peri transcript / compact 管理；此包提供跨会话长期记忆。compact 可以作为带来源标记的输入，不把摘要当作无损历史。
-6. 每个 MCP 实例绑定一个 `(agentId, sessionId, bankId)`。不同 Agent 必须绑定不同的 bank；同一 Agent 的多个 Session 可共享 bank，但必须各自启动 MCP 实例，避免上下文快照串会话。
-
-## 2. 架构
-
-```mermaid
-flowchart TD
-    P["Peri Agent / MCP Client"] -->|"tools / resources / subscriptions"| M
-    E["Peri 导出的消息或 compact"] -->|"JSON 文件或 stdin"| I
-    subgraph Package["同一 memory-plugin 包与 JS 入口"]
-      M["mcp 模式：stdio 或 HTTP"] --> C["记忆服务与 Hindsight API Client"]
-      I["import 模式：独立消息导入器"] --> C
-      I -.->|"成功后写失效标记"| R["本机 revision 标记"]
-      R -.->|"使上下文过期"| M
-    end
-    C -->|"HTTP API"| H["已部署的 Hindsight"]
-```
-
-导入器与 MCP 进程不互相调用。它们共享的是 API 客户端代码和配置约定。跨进程只有一个不含消息正文的本机失效标记；Hindsight 始终保存长期记忆事实。
-
-## 3. mcp-use 与 stdio 的真实接口
-
-本次核对的 `mcp-use@2.12.4` 使用根导出 `import { MCPServer } from 'mcp-use'`。它提供 Fetch / HTTP 服务端；官方迁移文档明确说明 stdio serving 没有原生 v2 迁移入口。旧示例中的 `mcp-use/server` 不在该版本 exports 中。
-
-因此采用两层适配：
+两种 transport 共用服务逻辑：
 
 | 适配面 | 实现 | 说明 |
 | --- | --- | --- |
@@ -57,7 +21,7 @@ flowchart TD
 
 包在加载 mcp-use 前强制设置其官方开关 `MCP_USE_ANONYMIZED_TELEMETRY=false`，同时关闭框架请求日志。默认不向第三方发送用量遥测。
 
-## 4. MCP 工具
+## MCP 工具
 
 通用检索参数：
 
@@ -83,7 +47,7 @@ flowchart TD
 
 `memory_recall` / `memory_reflect` 声明 readOnlyHint；`memory_context_refresh` 因改变本地资源状态声明非只读。没有导入源消息的工具。
 
-## 5. MCPP Resource Channel 与 0728
+## MCP 0728 的资源订阅
 
 采用 MCPP 的 **Resource-only 出站 / State Channel** 模式。这里只实现记忆业务的状态资源和普通查询工具，不实现通用 ChannelManager、Event Log、CommandChannel.receive 或持久化 command ledger，不宣称完整 Channel SDK 一致性认证。
 
@@ -145,7 +109,7 @@ sequenceDiagram
     P->>M: 根据当前任务重新 recall
 ```
 
-## 6. 跨进程失效与并发
+## 跨进程失效与并发
 
 默认标记位置：
 
@@ -161,9 +125,9 @@ MCP 每秒检查标记，变化后清空旧快照并置为 stale。此过程不�
 
 Hindsight 外部事实持续存在；MCP 快照只是可重建投影。实例关闭时释放轮询、监听器和请求；stdio stdin EOF 会终止服务。
 
-## 7. 独立消息导入器
+## 独立消息导入器
 
-输入使用 UTF-8 JSON envelope，示例见 `examples/messages.json`。`--file -` 从 stdin 读取同样的 JSON；本版本不接受 JSONL，也不直接读取 Peri 数据库。
+输入使用 UTF-8 JSON envelope，示例见 [输入样例](../../npm-packages/memory-plugin/examples/messages.json)。`--file -` 从 stdin 读取同样的 JSON；本版本不接受 JSONL，也不直接读取 Peri 数据库。
 
 ```json
 {
@@ -213,7 +177,19 @@ Hindsight 对同 document_id 的 retain 是替换/upsert：重跑同一输入不
 
 `--dry-run` 只输出 documentId/sourceHash 和数量，不调用 Hindsight，也不写 marker。
 
-## 8. Hindsight API 映射
+在插件目录可用随包示例复现导入计划。以下绑定与样例匹配；dry-run 仅检查输入并计算 ID，无需运行后端。
+
+```bash
+npm ci
+npm run build
+export HINDSIGHT_BASE_URL=http://127.0.0.1:8888
+export HINDSIGHT_BANK_ID=existing-agent-bank
+export MEMORY_AGENT_ID=peri-agent-example
+export MEMORY_SESSION_ID=session-example
+node dist/index.js import --file examples/messages.json --dry-run
+```
+
+## Hindsight API 映射
 
 | 本包行为 | 后端请求 | 关键字段 |
 | --- | --- | --- |
@@ -229,7 +205,7 @@ Hindsight 对同 document_id 的 retain 是替换/upsert：重跑同一输入不
 
 默认请求超时 120 秒；取消会传递到 fetch。后端响应最多 2 MiB。recall 最多提供 50 条、事实总 JSON 最多 48 KB，并显式标记 truncated；超长 reflect+evidence 超过 64 KB 时返回错误。token 上限只约束响应请求预算，不保证 reflect 的后台总 token 花费。
 
-## 9. 部署配置
+## 部署配置
 
 | 环境变量 | 必填/默认 | 用途 |
 | --- | --- | --- |
@@ -248,9 +224,9 @@ Hindsight 对同 document_id 的 retain 是替换/upsert：重跑同一输入不
 
 stdio 使用宿主对子进程的配置和管道作为信任边界。HTTP 模式仅监听 `127.0.0.1`，只提供 `/mcp`，每次请求验证 bearer，拒绝浏览器 Origin；不开放 Inspector、静态文件或管理 API。HTTP 实例只服务同一绑定 Agent/Session 的受信本机客户端，不是公共多租户服务。对外远程发布需另做鉴权部署设计。
 
-## 10. Peri 接入
+## Peri 接入
 
-配置例子见 `examples/peri.mcp.json`。为每个 Agent/Session 启动一个实例，部署方填入真实 bank 和现有后端地址；示例值不能直接当生产凭据使用。
+配置例子见 [Peri MCP 配置](../../npm-packages/memory-plugin/examples/peri.mcp.json)。为每个 Agent/Session 启动一个实例，部署方填入真实 bank 和现有后端地址；示例值不能直接当生产凭据使用。
 
 ```json
 {
@@ -272,72 +248,20 @@ stdio 使用宿主对子进程的配置和管道作为信任边界。HTTP 模式
 
 凭据通过宿主环境或部署配置传入，不提交到仓库。本包不假定 Peri 支持特定 `${ENV}` 插值语法。
 
-Peri 基线的通用订阅路径 `peri-middlewares/src/mcp/client/subscription/subscription_events.rs` 对普通资源只发送“资源已更新，请查看并处理”的提醒；当前专门自动回读正文的是 workspace git 资源。因此本次可用闭环是：工具调用 / 可选 bootstrap → 更新提醒 → Agent 读取 memory://context；不是已经自动注入正文的宿主闭环。
+Peri 的[通用资源订阅分派](../../peri-middlewares/src/mcp/client/subscription/subscription_events.rs) 对普通资源只发送“资源已更新，请查看并处理”的提醒；当前专门自动回读正文的是 workspace git 资源。对应使用流程是：工具调用 / 可选 bootstrap → 更新提醒 → Agent 读取 memory://context；不是已经自动注入正文的宿主闭环。
 
-维护员接入要求：
+宿主接入约定：
 
 1. 使用现有 MCP 配置、发现、ToolSearch、resource read 和订阅能力，不增加 MemoryMiddleware。
 2. 用户/Agent 决定保存的消息或 compact 通过独立 CLI 导入。可先由显式命令/任务调用；自动导出的触发策略属于宿主产品决策，不在本包内偷偷接入执行链。
 3. 初始化需要记忆时使用 MEMORY_BOOTSTRAP_QUERY，或由 Agent 调用 memory_context_refresh。不要在每次资源通知后无条件再次 refresh，造成反馈循环。
 4. 如果后续要求自动正文注入，应在通用资源消费机制中定义 schema 校验、来源隔离、预算、版本去重和用户策略。记忆属于低信任参考资料，不提升为 system instruction，也不替代用户授权。
-5. 在用户的真实部署环境完成连通性验收后再启用。此交付没有读取现有后端凭据，也没有向用户的 Hindsight 写入测试消息。
+5. 启用真实部署前应在单独验收 bank 验证身份、来源与检索效果。
 
-## 11. 构建与分发
+## 接入与证据
 
-```bash
-cd npm-packages/memory-plugin
-npm ci
-npm run check
-npm test
-npm pack
-```
+Hindsight 根地址、bank、Agent、Session 为必填部署参数；API key 与 HTTP MCP bearer 分别用于两条连接。用户可按 [包使用说明](../../npm-packages/memory-plugin/README.md) 配置 stdio 或 HTTP 并接入 [MCP 准入](22-mcp-admission.md)。插件只消费外部服务；触发自动导出、选择哪些记录可保留和是否显示召回内容均由宿主决定。
 
-`npm pack` 生成 `peri-memory-plugin-0.1.0.tgz`。包包含一个构建后的 JS 入口、README、设计文档与示例；依赖由包管理器安装。dist 不入 Git，不嵌入 Peri Rust 二进制，不改 Peri 主程序发布流程。Node 最低版本由 mcp-use 约束为 22.22.2。
+[配置与限制](../../npm-packages/memory-plugin/src/config.ts) · [状态与通知](../../npm-packages/memory-plugin/src/service.ts) · [导入契约](../../npm-packages/memory-plugin/src/importer.ts) · [后端请求](../../npm-packages/memory-plugin/src/hindsight.ts) · [验证基线与边界](../verification/memory-plugin.md)
 
-发布方把 tarball 上传到固定版本的 HTTPS 地址后：
-
-```bash
-# npx：显式包名与 bin，避免 URL 的可执行名推断差异
-npx -y --package=https://downloads.example/v0.1.0/peri-memory-plugin-0.1.0.tgz \
-  memory-plugin mcp
-
-# bunx：同一包，强制 Bun 运行时
-bunx --bun --package \
-  '@peri/memory-plugin@https://downloads.example/v0.1.0/peri-memory-plugin-0.1.0.tgz' \
-  memory-plugin mcp
-
-# 导入只更换子命令
-bunx --bun --package \
-  '@peri/memory-plugin@https://downloads.example/v0.1.0/peri-memory-plugin-0.1.0.tgz' \
-  memory-plugin import --file messages.json
-```
-
-URL 为占位示例，不代表已经发布。npx/bunx 负责代码下载缓存，不缓存用户记忆。固定版本 URL 应不可变；升级使用新 URL。已缓存并准备只使用本地安装时，bunx 可加 `--no-install`。若部署环境使用 npm 12 并限制远程来源，需要在 npx 命令加其支持的 `--allow-remote=all`；不要把该参数无条件传给旧版 npm。
-
-长期记忆数据、包下载缓存、本机失效 marker、MCP 上下文快照是四类不同状态。删除代码缓存不删除 Hindsight 记忆，MCP 进程重启不恢复旧快照。
-
-## 12. 验收与交接
-
-验收分层，结果见同包 `VALIDATION.md` 与交付包 `validation.log`：
-
-| 层次 | 验证内容 |
-| --- | --- |
-| 编译 | TypeScript 类型检查；单 JS 构建；npm pack 内容检查 |
-| 后端适配 | 本地 HTTP 契约替身检查真实 URL/body/header、同步 retain 响应、错误、超时和取消 |
-| 进程边界 | 真 stdio 子进程 + 独立 import 子进程 + 同目录 marker 失效 |
-| MCP 协议 | 官方客户端固定 0728；discover、tools、resources、订阅 ID、取消、重订阅、EOF |
-| HTTP server | 真 mcp-use handler；bearer/Origin/路径限制；订阅与 reflect |
-| 分发 | tarball 安装后的 npx/bunx 入口与缓存复用 |
-| 真实部署 | 由维护员在用户现有 Hindsight 环境执行；本交付不冒称已验证模型提取、检索质量、后端版本或生产网络 |
-
-交接包应包含本文件、完整源码、可应用补丁、npm tarball、验证记录、SHA-256 摘要。维护员2负责在最新 main 上应用、填入部署环境变量、执行真实 Hindsight 冒烟测试并提交 PR；不直接发布 npm、不直接合并主线。
-
-## 13. 依据与版本
-
-- [Peri 基线](https://github.com/KonghaYao/peri/tree/79e7d3ebc95eee30be153ea6b22ebb8ee01ae478)：`examples/mcp-use-showcase`、`docs/reference/mcp-ecosystem.md`、通用订阅分派实现。
-- [MCPP Channel](https://github.com/KonghaYao/mcpp/blob/665142f83601c492fa7465afe66726bf97672405/MCPP/11-mcp-channel.md)：Resource-only 出站、通知作为失效信号、Host 消费策略。
-- [MCPP Channel SDK](https://github.com/KonghaYao/mcpp/blob/665142f83601c492fa7465afe66726bf97672405/MCPP/12-channel-sdk.md)：ResourceChannel 与 CommandChannel 是独立层次；本包没有宣称实现后者。
-- [mcp-use v2 migration](https://github.com/mcp-use/mcp-use/blob/546081e8242da1e066417cfec7f8816bb018a14d/docs/typescript/server/migration.mdx)：HTTP 服务端接口及 stdio 限制。
-- [官方 SDK stdio](https://ts.sdk.modelcontextprotocol.io/v2/serving/stdio)：serveStdio、stdout 约束、EOF 和关闭。
-- [Hindsight OpenAPI](https://github.com/vectorize-io/hindsight/blob/5318be8ea572aa00ceae636c71c1d8d334f805b6/hindsight-docs/static/openapi.json)：retain / recall / reflect 请求与响应。
-- [Hindsight retain](https://hindsight.vectorize.io/1.1/developer/api/retain)、[recall](https://hindsight.vectorize.io/1.1/developer/api/recall)、[reflect](https://hindsight.vectorize.io/1.1/developer/api/reflect)。用户部署版本可能不同，以真实环境验收结果为准。
+[返回工具系统](20-tool-system.md) · [设计目录](README.md)

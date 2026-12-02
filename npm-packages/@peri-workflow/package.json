@@ -13,14 +13,14 @@
   "files": [
     "dist",
     "src",
-    "README.md",
-    "DESIGN.md"
+    "README.md"
   ],
   "scripts": {
     "build": "bun build src/index.ts --outfile=dist/peri-workflow.js --target=node --format=esm --banner:js='#!/usr/bin/env node'",
     "test": "bun test",
     "test:coverage": "bun scripts/check-coverage.mjs",
     "typecheck": "tsc --noEmit",
+    "prepack": "node ../../scripts/stage-npm-docs.mjs docs/design/33-workflow-integration.md DESIGN.md",
     "prepublishOnly": "npm run build && npm run test:coverage"
   },
   "dependencies": {},

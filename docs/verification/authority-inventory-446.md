@@ -8,7 +8,7 @@
 进行中的工作由 [GitHub Issues](https://github.com/KonghaYao/peri/issues) 跟踪。已退出的实施记录可按提交检索，运行结论仍以有基线的验收记录为准。
 表中「文档」显示基线时的仓库路径，链接指向当前正文；后续重编文件名只更新链接目标。处置与理由记录盘点当时的结论。已经移除的文件保留原路径和删除说明；盘点后删除的条目注明关联工单。新功能表与验收映射不属于基线旧文档清单。
 
-契约唯一位置：长期不变量归 standards，各领域具体方案归 design/包内 DESIGN；
+契约唯一位置：长期不变量归 standards，领域与包级方案现归 docs/design；
 根、README、code-index 只导航，verification 只记证据。此表不新增运行时 owner/启用映射。
 重叠说明仅作为有链接的摘要；发生矛盾按 STD-INDEX-002 分类，不能用表中“保留”覆盖正确契约。
 
@@ -17,7 +17,7 @@
 | [AGENTS.md](../../AGENTS.md) | 保留 | 符号链接指向 CLAUDE.md；同一物理正文，无第二套根指令。 |
 | [CHANGELOG.md](../../CHANGELOG.md) | 保留 | 发布历史，不是现行契约或本轮验证。 |
 | [CLAUDE.md](../../CLAUDE.md) | 改写 | 收敛项目理念与导航，去掉重复分层清单和工程细则，满足根预算。 |
-| [CONTEXT.md](../../CONTEXT.md) | 保留 | 领域术语单一词表；不持有运行调度或能力启用事实。 |
+| [CONTEXT.md](../reference/glossary.md) | 保留 | 领域术语单一词表；不持有运行调度或能力启用事实。 |
 | [README.md](../../README.md) | 保留 | 「Peri Code」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [docs/code-index/git-stats.md](../code-index/git-stats.md) | 保留 | 「git-stats 代码索引」仅定位实现入口，不授予新增控制权威。 |
 | [docs/code-index/image-spike.md](../code-index/image-spike.md) | 保留 | 「image-spike 代码索引」仅定位实现入口，不授予新增控制权威。 |
@@ -132,21 +132,21 @@
 | [examples/mcp-use-showcase/README.md](../../examples/mcp-use-showcase/README.md) | 保留 | 「mcp-use Showcase」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [examples/minimal/README.md](../../examples/minimal/README.md) | 保留 | 「Minimal」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [examples/parallel-search/README.md](../../examples/parallel-search/README.md) | 保留 | 「Parallel Search MCP」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
-| [npm-packages/@peri-sdk/OWNERSHIP-MODEL.md](../../npm-packages/@peri-sdk/OWNERSHIP-MODEL.md) | 保留 | 「User、Workspace、SessionDB、Workspace 环境与 Chat 运行实例」在原包维护专属边界，不复制到中央控制表。 |
+| [npm-packages/@peri-sdk/OWNERSHIP-MODEL.md](../design/45-sdk-ownership.md) | 保留 | 「User、Workspace、SessionDB、Workspace 环境与 Chat 运行实例」在此次盘点时位于原包，现行正文见本行链接。 |
 | [npm-packages/@peri-sdk/README.md](../../npm-packages/@peri-sdk/README.md) | 保留 | 「@peri-code/sdk」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
-| [npm-packages/@peri-workflow/DESIGN.md](../../npm-packages/@peri-workflow/DESIGN.md) | 保留 | 「@peri-code/workflow — Design & Integration Contract」在原包维护专属边界，不复制到中央控制表。 |
+| [npm-packages/@peri-workflow/DESIGN.md](../design/33-workflow-integration.md) | 保留 | 「@peri-code/workflow — Design & Integration Contract」在此次盘点时位于原包，现行正文见本行链接。 |
 | [npm-packages/@peri-workflow/README.md](../../npm-packages/@peri-workflow/README.md) | 保留 | 「@peri-code/workflow」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | `npm-packages/agent-builder/README.md`（基线中的历史路径） | 删除 | 试验性 TS 装配层退役（2026-11-22）；主线归 peri-swarm。 |
-| [npm-packages/memory-plugin/DESIGN.md](../../npm-packages/memory-plugin/DESIGN.md) | 保留 | 「Peri Memory MCP：Hindsight 后端与独立消息导入器」在原包维护专属边界，不复制到中央控制表。 |
+| [npm-packages/memory-plugin/DESIGN.md](../design/70-memory-plugin.md) | 保留 | 「Peri Memory MCP：Hindsight 后端与独立消息导入器」在此次盘点时位于原包，现行正文见本行链接。 |
 | [npm-packages/memory-plugin/README.md](../../npm-packages/memory-plugin/README.md) | 保留 | 「@peri/memory-plugin」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
-| [npm-packages/memory-plugin/VALIDATION.md](../../npm-packages/memory-plugin/VALIDATION.md) | 保留 | 「Memory MCP 0.1.0 验证记录」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
+| [npm-packages/memory-plugin/VALIDATION.md](memory-plugin.md) | 保留 | 「Memory MCP 0.1.0 验证记录」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | `npm-packages/peri-rivet/DESIGN.md`（基线中的历史路径） | 删除 | 试验性 TS 适配层退役（2026-11-22）；Rivet 对接主线归 peri-swarm。 |
 | `npm-packages/peri-rivet/README.md`（基线中的历史路径） | 删除 | 同包随适配层移除（2026-11-22）。 |
 | `npm-packages/peri-rivet/docs/custom-runtime.md`（基线中的历史路径） | 删除 | 同包随适配层移除（2026-11-22）。 |
-| [npm-packages/peri-sandbox/COMPATIBILITY.md](../../npm-packages/peri-sandbox/COMPATIBILITY.md) | 保留 | 「Compatibility and validation ledger」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
-| `npm-packages/peri-sandbox/MCP-TOOL-TEST-ISSUES.md`（基线中的历史路径） | 删除 | 旧多实例 daemon 已退役。[2026-10-27 现场原件](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/npm-packages/peri-sandbox/MCP-TOOL-TEST-ISSUES.md) 保留 P3 越界写错误未提示允许目录的观察，现行实现未复核此项。[单实例验证](../../npm-packages/peri-sandbox/COMPATIBILITY.md) 记录新接口的实测范围。 |
+| [npm-packages/peri-sandbox/COMPATIBILITY.md](sandbox-compatibility.md) | 保留 | 「Compatibility and validation ledger」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
+| `npm-packages/peri-sandbox/MCP-TOOL-TEST-ISSUES.md`（基线中的历史路径） | 删除 | 旧多实例 daemon 已退役。[2026-10-27 现场原件](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/npm-packages/peri-sandbox/MCP-TOOL-TEST-ISSUES.md) 保留 P3 越界写错误未提示允许目录的观察，现行实现未复核此项。[单实例验证](sandbox-compatibility.md) 记录新接口的实测范围。 |
 | [npm-packages/peri-sandbox/README.md](../../npm-packages/peri-sandbox/README.md) | 保留 | 「peri-sandbox」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
-| [npm-packages/peri-sandbox/peri-sandbox-design.md](../../npm-packages/peri-sandbox/peri-sandbox-design.md) | 保留 | 「peri-sandbox 设计（单实例）」在原包维护专属边界，不复制到中央控制表。 |
+| [npm-packages/peri-sandbox/peri-sandbox-design.md](../design/67-sandbox-instance.md) | 保留 | 「peri-sandbox 设计（单实例）」在此次盘点时位于原包，现行正文见本行链接。 |
 | [patches/README.md](../../patches/README.md) | 保留 | 「固定第三方补丁」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [peri-agent/README.md](../../peri-agent/README.md) | 保留 | 「peri-agent」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [peri-tui-components/README.md](../../peri-tui-components/README.md) | 保留 | 「Terminal components」是使用/开发入口；实现事实由其指向的代码与设计核对。 |

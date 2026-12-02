@@ -139,7 +139,7 @@ export PERI_SWARM_STATE_STORE='postgresql://peri:peri@127.0.0.1:55432/peri_swarm
 
 ### 1.1 模板对象存储
 
-独立环境创建支持引用已登记的 inline 文件模板；成功 `201 pending` 表示文件已预置且绑定已提交，SRT 未启动。文件正文不在 PostgreSQL；状态库只存 manifest、对象键与摘要，应用行只保存初始文件清单、seed 摘要及模板来源。已发布环境恢复只依赖工作区卷和同一回执，即使模板已删除也不需要读对象。直接会话与 automation 尚不能选择模板，可继续用已有 `environment_id`。
+独立环境创建支持引用已登记的 inline 文件模板；成功 `201 pending` 表示文件已预置且绑定已提交，SRT 未启动。文件正文不在 PostgreSQL；状态库只存 manifest、对象键与摘要，应用行只保存初始文件清单、seed 摘要及模板来源。已发布环境恢复只依赖工作区卷和同一回执，即使模板已删除也不需要读对象。直接会话与 automation `new_session` 选择模板仍返回 `422`，可继续使用已有 `environment_id`。[注册表契约](../docs/design/62-swarm-registry.md#模板正文与应用) · [D1 验收](../docs/verification/swarm-template-application-d1.md)
 
 默认 `PERI_SWARM_TEMPLATE_BACKEND=local`。`PERI_SWARM_TEMPLATE_OBJECT_ROOT` 必须是 workspace 外的可写规范绝对目录；默认是 workspace 的同级 `template-objects`。Compose 两个 gateway 副本共用 `peri-swarm-data`，沙箱不挂载它；跨宿主机且卷不共享时必须用 S3。无效配置或 local 根不可用会阻止启动。[部署变量](../docs/standards/environment-variables.md#swarm-模板对象存储) 说明 S3 私有桶、TLS 和标准凭据链；不要输出凭据、正文或完整对象键。
 

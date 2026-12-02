@@ -1,6 +1,6 @@
 # Swarm 环境、MCP 与 Vault
 
-> 状态：现行设计。托管环境、文件子资源与 Vault 均有实现，各自的证据范围不同。沙箱进程及平台隔离由 [Sandbox 设计](../../npm-packages/peri-sandbox/peri-sandbox-design.md) 维护，Swarm 定义公开资源和装配契约。
+> 状态：现行设计。托管环境、文件子资源与 Vault 均有实现，各自的证据范围不同。沙箱进程及平台隔离由 [Sandbox 设计](67-sandbox-instance.md) 维护，Swarm 定义公开资源和装配契约。
 
 ## 环境如何附着
 

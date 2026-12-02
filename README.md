@@ -185,7 +185,7 @@ AI-assisted development, with human responsibility for review and release.
 See [verification gates](docs/standards/testing.md#test-gates-001)
 for the distinction between local hooks, ordinary CI, and release validation.
 
-[Repository guidance](CLAUDE.md) · [Architecture](docs/design/01-architecture.md) · [Code index](docs/code-index/) · [Standards](docs/standards/index.md) · [Testing](docs/standards/testing.md)
+[Repository guidance](CLAUDE.md) · [Documentation](docs/README.md) · [Architecture](docs/design/01-architecture.md) · [Code index](docs/code-index/) · [Standards](docs/standards/index.md) · [Testing](docs/standards/testing.md)
 
 </details>
 

@@ -1,5 +1,7 @@
 # peri-sandbox：独立沙箱执行服务
 
+> 状态：部署与运行参考。这里说明独立启动沙箱镜像的操作。实例的生命周期见[单实例设计](../design/67-sandbox-instance.md)，托管环境的绑定与能力边界见 [Swarm 环境](../design/63-swarm-environments.md)。
+
 一个单副本、有状态的容器服务。它在同一个容器里承载多个 sandbox 进程：每个逻辑环境
 （logical environment）对应一个 sandbox 身份、一个 workspace 分区和一条
 `/sandboxes/{logicalEnvId}/mcp` 的 MCP 代理路径。编排方（例如 peri-swarm 网关）

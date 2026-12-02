@@ -6,6 +6,12 @@
 - **Rule**：根文件承载项目设计哲学与任务路由：先阐明产品目标、设计取舍、行事风格、代码与测试理念，再提供模块、standards、design、GitHub Issues 与命令入口。理念说明理由、默认选择及适用边界，不充当已实现能力清单；可执行工程细则仍由 standards 单一维护，不复制模块 inventory、实现细节或事故叙事。预算：不超过 6KB 且不超过 120 行。
 - **Verify**：`wc -c -l CLAUDE.md`；人工检查是否能据此判断方案取舍，且具体约束与验证仍路由到对应 standards。
 
+### DOC-AUTHORITY-001
+
+- **Scope**：仓库维护的权威文档，包括跨模块和包级契约、工程规则、领域术语与验收记录。
+- **Rule**：权威正文集中在 `docs/`。位置例外仅限 `README.md`、`AGENTS.md` 和 `CLAUDE.md`，适用于根和子目录。入口可以直接链接对应专题。包需要离线说明时，从权威源生成发布物；修改回到同一源文档。模型提示词、工具描述、技能加载资源、例子与发布日志按各自的运行和分发位置维护；其中引用产品契约时链接到 `docs/`。
+- **Verify**：运行 `python3 scripts/check-feature-catalog.py` 检查功能目录的权威链接和仓内常见权威文档声明。审阅新增 Markdown 时按用途核对归属。
+
 ### DOC-LOADER-001
 
 - **Scope**：项目指令与段落覆盖文档的来源（`AgentsMdMiddleware`）。
@@ -27,7 +33,7 @@
 ### DOC-HISTORY-001
 
 - **Scope**：活跃工作、调查报告、实施记录与复盘。
-- **Rule**：需要跟踪的工作在 [GitHub Issues](https://github.com/KonghaYao/peri/issues) 记录范围、进度、未决事项和验收条件，优先更新已有相关议题。已批准的设计由 `docs/design/` 或所属包维护；可复核的验收结果记入 `docs/verification/`，注明基线与局限。关闭议题前同步受影响的设计、标准与证据。已移除的过程文档从 Git 历史检索。
+- **Rule**：需要跟踪的工作在 [GitHub Issues](https://github.com/KonghaYao/peri/issues) 记录范围、进度、未决事项和验收条件，优先更新已有相关议题。已批准的设计（包括 npm 包和部署契约）由 `docs/design/` 维护；可复核的验收结果记入 `docs/verification/`，注明基线与局限。关闭议题前同步受影响的设计、标准与证据。已移除的过程文档从 Git 历史检索。
 - **Verify**：抽查相关议题的状态、未验收项及其设计或验证链接；需要引用历史裁决时，核对原提交及文件。
 
 ### DOC-DESIGN-001
