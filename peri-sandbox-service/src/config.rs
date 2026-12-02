@@ -44,7 +44,7 @@ pub struct ServeConfig {
     pub token: Option<ExpectedToken>,
     /// 沙箱根目录（尚未创建/校验）。
     pub sandboxes_root: PathBuf,
-    /// idle 阈值；S1 只解析与打印，扫描在 S2。
+    /// idle 阈值；`0` 关闭回收（扫描在 `idle`/`lifecycle`）。
     pub idle_ms: u64,
 }
 

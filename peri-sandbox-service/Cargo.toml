@@ -20,14 +20,32 @@ axum.workspace = true
 chrono.workspace = true
 # `$HOME` 优先、失败回落到平台主目录，与仓库其他 CLI 一致。
 dirs.workspace = true
+# worker 与 service 共用同一二进制：隐藏 `mcp-start` 复用唯一权威的 Workspace MCP。
+# 该依赖经 peri-agent → peri-resources 传递引入 sqlx（编译期），不初始化 PG/DB。
+peri-middlewares = { path = "../peri-middlewares" }
+# 整组停止与退出确认复用既有 ProcessTree，不自写杀进程组。
+peri-process = { path = "../peri-process" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-# 服务入口绑定 TCP、多线程 runtime 与 SIGTERM；库侧只用 `spawn_blocking` 写绑定文件。
-tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal"] }
+# 服务入口绑定 TCP、多线程 runtime、SIGTERM；lifecycle 用 process/fs/io-util/sync/time。
+tokio = { workspace = true, features = [
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "process",
+    "fs",
+    "io-util",
+    "sync",
+    "time",
+    "macros",
+] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true

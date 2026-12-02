@@ -40,8 +40,12 @@ pub enum ErrorCode {
     BindingsInsecure,
     /// provider 选择或平台不受支持（doctor 检测）。
     UnsupportedEnvironment,
-    /// 切片 S1 未实现、后续切片接管的入口（非 lazy `POST`）。
-    NotImplemented,
+    /// worker 启动失败（spawn、握手超时、协议错误）。
+    StartFailed,
+    /// worker 在就绪握手前退出。
+    BackendExited,
+    /// worker 停止超时，无法证实整组已退出。
+    StopIncomplete,
     /// 服务自身的未预期失败（监听循环等）。
     InternalError,
 }
@@ -63,7 +67,9 @@ impl ErrorCode {
             Self::BindingsInvalid => "bindings_invalid",
             Self::BindingsInsecure => "bindings_insecure",
             Self::UnsupportedEnvironment => "unsupported_environment",
-            Self::NotImplemented => "not_implemented",
+            Self::StartFailed => "start_failed",
+            Self::BackendExited => "backend_exited",
+            Self::StopIncomplete => "stop_incomplete",
             Self::InternalError => "internal_error",
         }
     }
@@ -83,7 +89,9 @@ impl ErrorCode {
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::VaultRouteUnavailable => StatusCode::FORBIDDEN,
-            Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
+            // Bun `SandboxError` 的 start_failed/backend_exited 映射 502。
+            Self::StartFailed | Self::BackendExited => StatusCode::BAD_GATEWAY,
+            Self::StopIncomplete => StatusCode::INTERNAL_SERVER_ERROR,
             Self::BindingsInvalid
             | Self::BindingsInsecure
             | Self::UnsupportedEnvironment

@@ -1,0 +1,393 @@
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+
+use super::*;
+use crate::bindings::BindingsStore;
+use crate::lifecycle::worker::LaunchFailureCode;
+use crate::test_support::{FakeLauncher, StartBehaviour, StopBehaviour};
+
+const IDLE_MS: u64 = 1_000;
+
+struct TestClock {
+    millis: AtomicI64,
+}
+
+impl TestClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            millis: AtomicI64::new(0),
+        })
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(self.millis.load(Ordering::SeqCst))
+            .expect("test timestamp is valid")
+    }
+
+    fn advance(&self, millis: i64) {
+        self.millis.fetch_add(millis, Ordering::SeqCst);
+    }
+}
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    root: PathBuf,
+    bindings: Arc<BindingsStore>,
+    manager: Manager,
+    clock: Arc<TestClock>,
+}
+
+impl Fixture {
+    fn with_launcher(launcher: Arc<FakeLauncher>, idle_ms: u64) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        Self::at_root(directory, root, launcher, idle_ms)
+    }
+
+    fn at_root(
+        directory: tempfile::TempDir,
+        root: PathBuf,
+        launcher: Arc<FakeLauncher>,
+        idle_ms: u64,
+    ) -> Self {
+        let bindings = Arc::new(BindingsStore::load(&root).unwrap());
+        let clock = TestClock::new();
+        let manager = Manager::new_with_clock(
+            ManagerConfig {
+                root: root.clone(),
+                bindings: Arc::clone(&bindings),
+                idle_ms,
+                launcher: launcher as Arc<dyn WorkerLauncher>,
+            },
+            {
+                let clock = Arc::clone(&clock);
+                move || clock.now()
+            },
+        )
+        .unwrap();
+        Self {
+            _directory: directory,
+            root,
+            bindings,
+            manager,
+            clock,
+        }
+    }
+
+    fn workspace(&self, sandbox_id: &str) -> PathBuf {
+        self.root.join(sandbox_id).join("workspace")
+    }
+}
+
+async fn ready_env(fixture: &Fixture, logical_env_id: &str) -> SandboxDescription {
+    fixture.manager.reserve(logical_env_id).await.unwrap();
+    fixture.manager.ensure(logical_env_id).await.unwrap()
+}
+
+#[tokio::test]
+async fn concurrent_ensure_starts_the_worker_once() {
+    let launcher = Arc::new(FakeLauncher::new().with_start_delay(Duration::from_millis(50)));
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    fixture.manager.reserve("env-a").await.unwrap();
+
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let manager = fixture.manager.clone();
+        tasks.push(tokio::spawn(async move { manager.ensure("env-a").await }));
+    }
+    let mut run_ids = std::collections::HashSet::new();
+    for task in tasks {
+        let description = task.await.unwrap().unwrap();
+        assert_eq!(description.state, SandboxState::Ready);
+        run_ids.insert(description.run_id.expect("ready has a run id"));
+    }
+    assert_eq!(launcher.starts(), 1);
+    assert_eq!(run_ids.len(), 1);
+    let binding = fixture.bindings.get("env-a").await.unwrap();
+    assert_eq!(
+        binding.last_run_id.as_deref(),
+        run_ids.iter().next().map(String::as_str)
+    );
+}
+
+#[tokio::test]
+async fn start_failure_cleans_up_and_records_failed() {
+    let launcher = Arc::new(FakeLauncher::new());
+    launcher.set_start(StartBehaviour::Fail(LaunchFailureCode::BackendExited));
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), IDLE_MS);
+    fixture.manager.reserve("env-a").await.unwrap();
+
+    let error = fixture.manager.ensure("env-a").await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::BackendExited);
+    assert_eq!(error.code().status(), axum::http::StatusCode::BAD_GATEWAY);
+    let description = fixture.manager.describe("env-a").await.unwrap();
+    assert_eq!(description.state, SandboxState::Failed);
+    assert!(description.run_id.is_none());
+    let failure = description.last_error.unwrap();
+    assert_eq!(failure.code, "backend_exited");
+    assert!(failure.message.contains("fake backend exited"));
+    // 失败不写 runId，但预留仍在，因此可以重试。
+    assert!(fixture
+        .bindings
+        .get("env-a")
+        .await
+        .unwrap()
+        .last_run_id
+        .is_none());
+    assert!(fixture.manager.can_start("env-a").await);
+    assert_eq!(launcher.starts(), 1);
+    assert_eq!(launcher.active(), 0);
+}
+
+#[tokio::test]
+async fn idle_reclaim_keeps_data_and_requires_a_new_reservation() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), IDLE_MS);
+    let ready = ready_env(&fixture, "env-a").await;
+    let workspace = fixture.workspace(&ready.sandbox_id);
+    assert!(workspace.is_dir());
+
+    fixture.clock.advance(999);
+    assert_eq!(
+        fixture.manager.sweep_idle().await,
+        SwarmIdleSweepResult::default()
+    );
+
+    fixture.clock.advance(1);
+    let sweep = fixture.manager.sweep_idle().await;
+    assert_eq!(sweep.reclaimed, vec!["env-a".to_owned()]);
+    assert!(sweep.in_flight.is_empty());
+    assert_eq!(launcher.stops(), 1);
+
+    let stopped = fixture.manager.describe("env-a").await.unwrap();
+    assert_eq!(stopped.state, SandboxState::Stopped);
+    assert_eq!(stopped.run_id, ready.run_id);
+    assert!(workspace.is_dir(), "idle reclaim keeps workspace data");
+    let binding = fixture.bindings.get("env-a").await.unwrap();
+    assert_eq!(binding.last_run_id, ready.run_id);
+
+    // stopped + 无预留：MCP 路由按 404 处理（`ensure_for_request` 返回 None）。
+    assert!(!fixture.manager.can_start("env-a").await);
+    assert!(fixture
+        .manager
+        .ensure_for_request("env-a")
+        .await
+        .unwrap()
+        .is_none());
+
+    let reserved = fixture.manager.reserve("env-a").await.unwrap();
+    assert_eq!(reserved.state, SandboxState::Reserved);
+    assert!(reserved.run_id.is_none());
+    assert!(fixture.manager.can_start("env-a").await);
+    let woken = fixture
+        .manager
+        .ensure_for_request("env-a")
+        .await
+        .unwrap()
+        .expect("a fresh reservation can start");
+    assert_eq!(woken.state, SandboxState::Ready);
+    assert_eq!(launcher.starts(), 2);
+}
+
+#[tokio::test]
+async fn in_flight_request_and_tasks_prevent_reclaim() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), IDLE_MS);
+    ready_env(&fixture, "env-a").await;
+
+    let guard = fixture.manager.begin_request("env-a");
+    fixture.clock.advance(5_000);
+    let sweep = fixture.manager.sweep_idle().await;
+    assert!(sweep.reclaimed.is_empty());
+    assert_eq!(sweep.in_flight, vec!["env-a".to_owned()]);
+    assert_eq!(
+        fixture.manager.describe("env-a").await.unwrap().state,
+        SandboxState::Ready
+    );
+    drop(guard);
+
+    fixture.manager.set_tasks_busy("env-a", true);
+    fixture.clock.advance(IDLE_MS as i64);
+    let sweep = fixture.manager.sweep_idle().await;
+    assert!(sweep.reclaimed.is_empty());
+    assert_eq!(sweep.in_flight, vec!["env-a".to_owned()]);
+
+    fixture.manager.set_tasks_busy("env-a", false);
+    fixture.clock.advance(IDLE_MS as i64);
+    let sweep = fixture.manager.sweep_idle().await;
+    assert_eq!(sweep.reclaimed, vec!["env-a".to_owned()]);
+}
+
+#[tokio::test]
+async fn restart_keeps_stopped_until_reserved_again() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let first = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    let ready = ready_env(&first, "env-a").await;
+
+    // 新进程：同一根目录与绑定文件，但内存状态为空（first 仍持有临时目录）。
+    let bindings = Arc::new(BindingsStore::load(&first.root).unwrap());
+    let clock = TestClock::new();
+    let second = Manager::new_with_clock(
+        ManagerConfig {
+            root: first.root.clone(),
+            bindings: Arc::clone(&bindings),
+            idle_ms: 30 * 60_000,
+            launcher: Arc::clone(&launcher) as Arc<dyn WorkerLauncher>,
+        },
+        {
+            let clock = Arc::clone(&clock);
+            move || clock.now()
+        },
+    )
+    .unwrap();
+    let stopped = second.describe("env-a").await.unwrap();
+    assert_eq!(stopped.state, SandboxState::Stopped);
+    assert_eq!(stopped.run_id, ready.run_id);
+    assert!(!second.can_start("env-a").await);
+    assert!(second.ensure_for_request("env-a").await.unwrap().is_none());
+
+    let reserved = second.reserve("env-a").await.unwrap();
+    assert_eq!(reserved.state, SandboxState::Reserved);
+    assert!(reserved.run_id.is_none());
+    assert_eq!(reserved.sandbox_id, ready.sandbox_id);
+    assert_eq!(reserved.workspace_path, ready.workspace_path);
+    let woken = second
+        .ensure_for_request("env-a")
+        .await
+        .unwrap()
+        .expect("re-reserved environment restarts");
+    assert_eq!(woken.state, SandboxState::Ready);
+}
+
+#[tokio::test]
+async fn delete_data_controls_directory_and_binding_removal() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    let ready = ready_env(&fixture, "env-a").await;
+    let workspace = fixture.workspace(&ready.sandbox_id);
+
+    let closed = fixture.manager.close("env-a", false).await.unwrap();
+    assert_eq!(
+        closed,
+        CloseOutcome {
+            found: true,
+            closed: true,
+            deleted_data: false,
+        }
+    );
+    assert!(workspace.is_dir());
+    let stopped = fixture.manager.describe("env-a").await.unwrap();
+    assert_eq!(stopped.state, SandboxState::Stopped);
+    assert_eq!(stopped.run_id, ready.run_id);
+
+    ready_env(&fixture, "env-a").await;
+    let deleted = fixture.manager.close("env-a", true).await.unwrap();
+    assert_eq!(
+        deleted,
+        CloseOutcome {
+            found: true,
+            closed: true,
+            deleted_data: true,
+        }
+    );
+    assert!(!workspace.exists());
+    assert!(fixture.bindings.get("env-a").await.is_none());
+    assert!(fixture.manager.describe("env-a").await.is_none());
+
+    let unknown = fixture.manager.close("env-missing", false).await.unwrap();
+    assert!(!unknown.found);
+    assert!(!unknown.closed);
+}
+
+#[tokio::test]
+async fn unconfirmed_stop_blocks_restart_until_reserved_again() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    let ready = ready_env(&fixture, "env-a").await;
+    launcher.set_stop(StopBehaviour::Unconfirmed);
+
+    let error = fixture.manager.close("env-a", false).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::StopIncomplete);
+    let failed = fixture.manager.describe("env-a").await.unwrap();
+    assert_eq!(failed.state, SandboxState::Failed);
+    assert_eq!(failed.run_id, ready.run_id);
+    let failure = failed.last_error.unwrap();
+    assert_eq!(failure.code, "stop_incomplete");
+    assert!(failure.message.contains("not confirmed"));
+
+    // 不自动重启：既不能 ensure，也不会再 spawn。
+    assert!(!fixture.manager.can_start("env-a").await);
+    let error = fixture.manager.ensure("env-a").await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::StopIncomplete);
+    assert_eq!(launcher.starts(), 1);
+    assert_eq!(launcher.stops(), 1);
+
+    launcher.set_stop(StopBehaviour::Clean);
+    let reserved = fixture.manager.reserve("env-a").await.unwrap();
+    assert_eq!(reserved.state, SandboxState::Reserved);
+    assert!(reserved.run_id.is_none());
+    assert_eq!(
+        fixture.manager.ensure("env-a").await.unwrap().state,
+        SandboxState::Ready
+    );
+    assert_eq!(launcher.starts(), 2);
+}
+
+#[tokio::test]
+async fn delete_waits_for_the_workspace_write_lease() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    let ready = ready_env(&fixture, "env-a").await;
+    let workspace = fixture.workspace(&ready.sandbox_id);
+
+    let lease = fixture.manager.acquire_workspace_write("env-a").await;
+    let manager = fixture.manager.clone();
+    let closing = tokio::spawn(async move { manager.close("env-a", true).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !closing.is_finished(),
+        "close must wait for the write lease"
+    );
+    assert!(workspace.is_dir());
+    assert_eq!(
+        fixture.manager.describe("env-a").await.unwrap().state,
+        SandboxState::Ready
+    );
+
+    drop(lease);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), closing)
+        .await
+        .expect("close resumes after the lease is released")
+        .unwrap()
+        .unwrap();
+    assert!(outcome.deleted_data);
+    assert!(!workspace.exists());
+    assert!(fixture.bindings.get("env-a").await.is_none());
+}
+
+#[tokio::test]
+async fn close_all_stops_workers_without_deleting_data() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    let ready = ready_env(&fixture, "env-a").await;
+    let workspace = fixture.workspace(&ready.sandbox_id);
+
+    assert!(fixture.manager.close_all().await.is_empty());
+    assert_eq!(launcher.active(), 0);
+    assert!(workspace.is_dir());
+    let stopped = fixture.manager.describe("env-a").await.unwrap();
+    assert_eq!(stopped.state, SandboxState::Stopped);
+}
+
+#[tokio::test]
+async fn reserve_does_not_create_the_workspace_or_start_a_worker() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    let reserved = fixture.manager.reserve("env-a").await.unwrap();
+    assert_eq!(reserved.state, SandboxState::Reserved);
+    assert!(!fixture.root.join(&reserved.sandbox_id).exists());
+    assert_eq!(launcher.starts(), 0);
+}

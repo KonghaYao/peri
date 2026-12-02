@@ -1,15 +1,13 @@
-//! 管理面路由：`GET /healthz`、`POST /v1/sandboxes`、`GET /v1/sandboxes/{id}`。
+//! 管理面路由：`GET /healthz`、`POST /v1/sandboxes`、`GET|DELETE /v1/sandboxes/{id}`。
 //!
 //! 逐条对照 Bun `swarm/server.ts`：鉴权先于路由（`/v1`、`/sandboxes` 前缀在配置
 //! token 时 401），`/healthz` 不鉴权；405 由每条路由自己的 fallback 生成并带
 //! `Allow`；未匹配路径回 404 `not_found`。所有响应都是
 //! `application/json; charset=utf-8` + `{error:{code,message}}`。
 //!
-//! S1 只实现 `reserve`/`describe`：`lazy:true` 只写绑定、不建目录、不起进程；
-//! 非 lazy `POST`（`ensure`）与 `DELETE`（`close`）属于 S2，分别回
-//! `501 not_implemented` 与 `405 Allow: GET`。
+//! 预留、启动与关闭委托给 [`crate::lifecycle::Manager`]；本文件只做 HTTP 形状、
+//! 请求校验与投影。`/sandboxes/{id}/mcp` 转发属于 S3，仍未注册。
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::to_bytes;
@@ -19,13 +17,14 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{on, MethodFilter};
 use axum::Router;
-use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::auth::ExpectedToken;
-use crate::bindings::{derive_sandbox_id, workspace_path, Binding, BindingsStore};
 use crate::errors::{ErrorCode, SwarmError};
+use crate::lifecycle::Manager;
+
+pub use crate::lifecycle::{SandboxDescription, SandboxFailure, SandboxState};
 
 /// 所有 JSON 响应（含错误体）固定的 content type。
 pub const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
@@ -38,31 +37,6 @@ const VAULT_ENV_PREFIX: &str = "env_vlt_";
 
 /// 逻辑环境 id 的固定格式（URL 段与绑定键）。
 const LOGICAL_ENV_ID_MAX: usize = 128;
-
-/// `SwarmSandboxView.state`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SandboxState {
-    /// 已分配身份，从未启动。
-    Reserved,
-    /// 正在启动（S2）。
-    Starting,
-    /// 正在运行（S2）。
-    Ready,
-    /// 有 `runId` 的历史绑定，当前未运行。
-    Stopped,
-    /// 启动失败（S2）。
-    Failed,
-}
-
-/// 失败摘要：只有启动或持久化失败才写入。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SandboxFailure {
-    /// 稳定错误码。
-    pub code: String,
-    /// 诊断消息。
-    pub message: String,
-}
 
 /// 管理面的沙箱投影；永不包含内层 token。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -84,25 +58,23 @@ pub struct SandboxView {
     pub last_used_at: String,
     /// 启动/持久化失败摘要；成功与未知为 `null`。
     pub last_error: Option<SandboxFailure>,
-    /// 运行中 provider 报告的 `serverInfo.version`；S1 恒为 `null`。
+    /// 运行中 provider 报告的 `serverInfo.version`；S2 恒为 `null`（S3 探测）。
     pub provider_version: Option<String>,
 }
 
 /// 路由共享状态。
 #[derive(Clone)]
 pub struct AdminState {
-    root: PathBuf,
-    bindings: Arc<BindingsStore>,
+    manager: Arc<Manager>,
     token: Option<ExpectedToken>,
     fallback_host: String,
-    now: Arc<dyn Fn() -> String + Send + Sync>,
 }
 
 impl std::fmt::Debug for AdminState {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("AdminState")
-            .field("root", &self.root)
+            .field("manager", &self.manager)
             .field("token", &self.token)
             .field("fallback_host", &self.fallback_host)
             .finish_non_exhaustive()
@@ -112,32 +84,13 @@ impl std::fmt::Debug for AdminState {
 impl AdminState {
     /// `fallback_host` 只在请求缺少 `Host` 头时用于拼 `mcpUrl` 的 origin。
     #[must_use]
-    pub fn new(
-        root: PathBuf,
-        bindings: Arc<BindingsStore>,
-        token: Option<ExpectedToken>,
-        fallback_host: String,
-    ) -> Self {
+    pub fn new(manager: Arc<Manager>, token: Option<ExpectedToken>, fallback_host: String) -> Self {
         Self {
-            root,
-            bindings,
+            manager,
             token,
             fallback_host,
-            now: Arc::new(rfc3339_now),
         }
     }
-
-    /// 注入时钟（测试用），避免 golden 断言依赖真实时间。
-    #[must_use]
-    pub fn with_now(mut self, now: impl Fn() -> String + Send + Sync + 'static) -> Self {
-        self.now = Arc::new(now);
-        self
-    }
-}
-
-/// RFC3339 + 毫秒 + `Z`，与 JS `Date.toISOString()` 同形。
-fn rfc3339_now() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 /// 构造管理面 Router。
@@ -156,10 +109,10 @@ pub fn router(state: AdminState) -> Router {
         )
         .route(
             "/v1/sandboxes/{logical_env_id}",
-            // S1 没有 DELETE（close 在 S2）；`Allow` 随切片扩展。
             on(MethodFilter::GET, get_sandbox)
-                .on(MethodFilter::HEAD, allow_get_only)
-                .fallback(allow_get_only),
+                .on(MethodFilter::DELETE, delete_sandbox)
+                .on(MethodFilter::HEAD, allow_get_delete)
+                .fallback(allow_get_delete),
         )
         .fallback(route_not_found)
         .layer(middleware::from_fn_with_state(
@@ -179,19 +132,28 @@ struct SandboxEnvelope<'a> {
 }
 
 fn sandbox_response(view: &SandboxView) -> Response {
-    match serde_json::to_string(&SandboxEnvelope { sandbox: view }) {
-        Ok(body) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, JSON_CONTENT_TYPE)],
-            body,
-        )
-            .into_response(),
+    serialized_response(StatusCode::OK, &SandboxEnvelope { sandbox: view })
+}
+
+fn serialized_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
+    match serde_json::to_string(value) {
+        Ok(body) => (status, [(header::CONTENT_TYPE, JSON_CONTENT_TYPE)], body).into_response(),
         Err(_) => SwarmError::new(
             ErrorCode::InternalError,
-            "sandbox projection cannot be serialized",
+            "response body cannot be serialized",
         )
         .into_response(),
     }
+}
+
+/// `DELETE` 成功体；字段顺序与 Bun 的 `JSON.stringify` 一致。
+#[derive(Serialize)]
+struct DeleteEnvelope {
+    #[serde(rename = "logicalEnvId")]
+    logical_env_id: String,
+    closed: bool,
+    #[serde(rename = "deletedData")]
+    deleted_data: bool,
 }
 
 /// `/healthz`：常量探针，不鉴权。
@@ -199,9 +161,14 @@ async fn healthz() -> Response {
     json_response(StatusCode::OK, json!({"status": "ok"}))
 }
 
-/// 兼容 Bun 的 `Allow: GET`（`/healthz` 与 S1 的沙箱投影）。
+/// 兼容 Bun 的 `Allow: GET`（`/healthz`）。
 async fn allow_get_only() -> Response {
     method_not_allowed("GET")
+}
+
+/// `GET|DELETE /v1/sandboxes/{id}` 的 405 `Allow`。
+async fn allow_get_delete() -> Response {
+    method_not_allowed("GET, DELETE")
 }
 
 /// 兼容 Bun 的 `Allow: POST`。
@@ -285,21 +252,19 @@ async fn post_sandboxes(
     if is_vault_logical_env_id(logical_env_id) {
         return vault_refusal().into_response();
     }
-    if lazy != Some(true) {
-        return SwarmError::new(
-            ErrorCode::NotImplemented,
-            "only lazy:true reservations are implemented in this build (S2 adds ensure).",
-        )
-        .into_response();
-    }
     let origin = origin_of(&headers, &state.fallback_host);
-    match reserve(&state, logical_env_id, &origin).await {
-        Ok(view) => sandbox_response(&view),
+    let result = if lazy == Some(true) {
+        state.manager.reserve(logical_env_id).await
+    } else {
+        state.manager.ensure(logical_env_id).await
+    };
+    match result {
+        Ok(description) => sandbox_response(&view_of(&description, &origin)),
         Err(error) => error.into_response(),
     }
 }
 
-/// `GET /v1/sandboxes/{id}`：从持久绑定投影 `reserved`/`stopped`。
+/// `GET /v1/sandboxes/{id}`：从生命周期投影 `reserved|starting|ready|stopped|failed`。
 ///
 /// 路径段从 `OriginalUri` 取原始字节再自行解码：Bun 用 `decodeURIComponent`，
 /// 非法转义是 400 `invalid_request`，而 axum 的 `Path` 会把 `%zz` 原样留下。
@@ -308,23 +273,123 @@ async fn get_sandbox(
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    let raw_segment = uri.path().rsplit('/').next().unwrap_or_default();
-    let Some(logical_env_id) = decode_uri_component(raw_segment) else {
-        return invalid_request("logicalEnvId is not valid URL encoding.");
+    let logical_env_id = match decode_sandbox_id(&uri) {
+        Ok(logical_env_id) => logical_env_id,
+        Err(error) => return error.into_response(),
     };
-    if let Err(error) = validate_logical_env_id(&logical_env_id) {
-        return error.into_response();
-    }
-    if is_vault_logical_env_id(&logical_env_id) {
-        return vault_refusal().into_response();
-    }
-    let origin = origin_of(&headers, &state.fallback_host);
-    match state.bindings.get(&logical_env_id).await {
-        Some(binding) => sandbox_response(&view_of(&logical_env_id, &binding, &origin)),
+    match state.manager.describe(&logical_env_id).await {
+        Some(description) => {
+            let origin = origin_of(&headers, &state.fallback_host);
+            sandbox_response(&view_of(&description, &origin))
+        }
         None => {
             SwarmError::new(ErrorCode::SandboxNotFound, "sandbox is not running.").into_response()
         }
     }
+}
+
+/// `DELETE /v1/sandboxes/{id}[?deleteData=true|false]`。
+async fn delete_sandbox(
+    State(state): State<AdminState>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let logical_env_id = match decode_sandbox_id(&uri) {
+        Ok(logical_env_id) => logical_env_id,
+        Err(error) => return error.into_response(),
+    };
+    let delete_data = match parse_delete_data(uri.query()) {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+    match state.manager.close(&logical_env_id, delete_data).await {
+        Ok(outcome) if !outcome.found => {
+            SwarmError::new(ErrorCode::SandboxNotFound, "sandbox is not running.").into_response()
+        }
+        Ok(outcome) => serialized_response(
+            StatusCode::OK,
+            &DeleteEnvelope {
+                logical_env_id,
+                closed: outcome.closed,
+                deleted_data: outcome.deleted_data,
+            },
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// 路径最后一段的严格解码 + 固定 id/vault 校验。
+fn decode_sandbox_id(uri: &axum::http::Uri) -> Result<String, SwarmError> {
+    let raw_segment = uri.path().rsplit('/').next().unwrap_or_default();
+    let logical_env_id = decode_uri_component(raw_segment).ok_or_else(|| {
+        SwarmError::new(
+            ErrorCode::InvalidRequest,
+            "logicalEnvId is not valid URL encoding.",
+        )
+    })?;
+    validate_logical_env_id(&logical_env_id)?;
+    if is_vault_logical_env_id(&logical_env_id) {
+        return Err(vault_refusal());
+    }
+    Ok(logical_env_id)
+}
+
+/// `deleteData`：缺省 false；只接受 `true`/`false`，其他值 400。
+fn parse_delete_data(query: Option<&str>) -> Result<bool, SwarmError> {
+    let invalid = || {
+        SwarmError::new(
+            ErrorCode::InvalidRequest,
+            "deleteData must be true or false.",
+        )
+    };
+    let Some(query) = query else {
+        return Ok(false);
+    };
+    for pair in query.split('&') {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        if decode_form_component(raw_key) != "deleteData" {
+            continue;
+        }
+        return match decode_form_component(raw_value).as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(invalid()),
+        };
+    }
+    Ok(false)
+}
+
+/// `URLSearchParams` 风格的宽松解码：非法 `%` 原样保留，`+` 是空格。
+fn decode_form_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                let high = bytes.get(index + 1).and_then(|byte| hex_value(*byte));
+                let low = bytes.get(index + 2).and_then(|byte| hex_value(*byte));
+                match (high, low) {
+                    (Some(high), Some(low)) => {
+                        decoded.push(high * 16 + low);
+                        index += 3;
+                    }
+                    _ => {
+                        decoded.push(b'%');
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// 严格版 `decodeURIComponent`：`%XX` 必须是两位 hex，解码后必须是合法 UTF-8。
@@ -365,63 +430,25 @@ async fn read_json_body(request: Request) -> Result<Value, SwarmError> {
     serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
-/// 预留：只分配身份并持久化绑定。
-///
-/// 与 Bun `manager.reserve` 一致：已有 `reserved` 绑定直接回投影（不刷新
-/// `lastUsedAt`）；`stopped` 绑定复用原 `sandboxId`/`workspacePath` 并清空
-/// `lastRunId`，从而重新可启动（S2）。`<root>/<sandboxId>` 不创建。
-async fn reserve(
-    state: &AdminState,
-    logical_env_id: &str,
-    origin: &str,
-) -> Result<SandboxView, SwarmError> {
-    let existing = state.bindings.get(logical_env_id).await;
-    if let Some(binding) = existing.as_ref() {
-        if binding.last_run_id.is_none() {
-            return Ok(view_of(logical_env_id, binding, origin));
-        }
-    }
-    let (sandbox_id, workspace) = match existing {
-        Some(binding) => (binding.sandbox_id, binding.workspace_path),
-        None => {
-            let sandbox_id = derive_sandbox_id(logical_env_id);
-            let workspace = workspace_path(&state.root, &sandbox_id)?;
-            (sandbox_id, workspace)
-        }
-    };
-    let binding = Binding {
-        sandbox_id,
-        workspace_path: workspace,
-        last_run_id: None,
-        last_used_at: (state.now)(),
-    };
-    state
-        .bindings
-        .record(logical_env_id, binding.clone())
-        .await?;
-    Ok(view_of(logical_env_id, &binding, origin))
-}
-
-fn view_of(logical_env_id: &str, binding: &Binding, origin: &str) -> SandboxView {
-    let stopped = binding.last_run_id.is_some();
+fn view_of(description: &SandboxDescription, origin: &str) -> SandboxView {
+    let stopped = description.state == SandboxState::Stopped;
     SandboxView {
-        logical_env_id: logical_env_id.to_owned(),
-        sandbox_id: binding.sandbox_id.clone(),
-        state: if stopped {
-            SandboxState::Stopped
-        } else {
-            SandboxState::Reserved
-        },
-        run_id: binding.last_run_id.clone(),
-        workspace_path: binding.workspace_path.clone(),
+        logical_env_id: description.logical_env_id.clone(),
+        sandbox_id: description.sandbox_id.clone(),
+        state: description.state,
+        run_id: description.run_id.clone(),
+        workspace_path: description.workspace_path.clone(),
         // 通过 `validate_logical_env_id` 的 id 只含 URL 安全字符，无需百分号编码。
         mcp_url: if stopped {
             None
         } else {
-            Some(format!("{origin}/sandboxes/{logical_env_id}/mcp"))
+            Some(format!(
+                "{origin}/sandboxes/{}/mcp",
+                description.logical_env_id
+            ))
         },
-        last_used_at: binding.last_used_at.clone(),
-        last_error: None,
+        last_used_at: description.last_used_at.clone(),
+        last_error: description.last_error.clone(),
         provider_version: None,
     }
 }

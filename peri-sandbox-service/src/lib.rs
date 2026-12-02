@@ -2,12 +2,14 @@
 //!
 //! 本 crate 接管 `npm-packages/peri-sandbox/src/swarm` 的普通 TCP 面：管理 API
 //! （[`admin`]）、绑定持久化（[`bindings`]）、配置与根目录（[`config`]）、外层
-//! Bearer（[`auth`]）与宿主自检（[`doctor`]）。MCP 转发（`proxy`）、文件桥
-//! （`files`）与生命周期（`lifecycle`）由后续切片接入同一 Router。
+//! Bearer（[`auth`]）、生命周期（[`lifecycle`]）、idle 扫描（[`idle`]）、worker
+//! 隐藏入口（[`mcp_start`]）与宿主自检（[`doctor`]）。MCP 转发（S3）与文件桥
+//! （S4/S5）由后续切片接入同一 Router。
 //!
-//! 切片 S1 的边界是**只分配身份、不启动 worker**：`POST /v1/sandboxes` 的
-//! `lazy:true` 只写 `bindings.json` 并返回投影，`<root>/<sandboxId>` 不创建；
-//! `doctor` 只做本地检测。Vault 私有桥与裸机切换不在本 crate 范围。
+//! S2 的生命周期：`reserve` 只写绑定、不建目录；`ensure` 用 single-flight 启动
+//! 同一二进制的隐藏 `mcp-start`（direct launcher），完成 `initialize`/`tools/list`
+//! 后标记 `ready`；idle 回收与 `DELETE` 走同一 close 路径，保留数据目录与
+//! `lastRunId`。Vault 私有桥与裸机切换不在本 crate 范围。
 //!
 //! 兼容基线是 Bun 的 `swarm/{main,server,manager,bindings,errors}.ts`：错误体恒为
 //! `{error:{code,message}}`，响应头固定 `application/json; charset=utf-8`，
@@ -19,10 +21,17 @@ pub mod bindings;
 pub mod config;
 pub mod doctor;
 pub mod errors;
+pub mod idle;
+pub mod lifecycle;
+pub mod mcp_start;
 pub mod settings;
+
+#[cfg(test)]
+mod test_support;
 
 pub use admin::{router, AdminState, SandboxFailure, SandboxState, SandboxView};
 pub use auth::ExpectedToken;
 pub use bindings::{derive_sandbox_id, Binding, BindingsStore};
 pub use config::{BindAddress, ServeConfig};
 pub use errors::{ErrorCode, SwarmError};
+pub use lifecycle::{Manager, ManagerConfig, ProviderKind};

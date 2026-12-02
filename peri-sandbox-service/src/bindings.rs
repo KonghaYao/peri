@@ -125,16 +125,34 @@ impl BindingsStore {
         let mut entries = self.entries.lock().await;
         entries.insert(logical_env_id.to_owned(), binding);
         let text = render(&entries)?;
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || write_atomic(&path, &text))
-            .await
-            .map_err(|error| {
-                SwarmError::new(
-                    ErrorCode::BindingsInvalid,
-                    format!("bindings writer task failed: {error}"),
-                )
-            })?
+        flush(&self.path, text).await
     }
+
+    /// 删除一条绑定并原子替换文件；键不存在时是 no-op。
+    ///
+    /// 只有 `DELETE ?deleteData=true` 使用：数据目录与绑定一起消失，下次预留重新
+    /// 分配身份。
+    pub async fn forget(&self, logical_env_id: &str) -> Result<(), SwarmError> {
+        let mut entries = self.entries.lock().await;
+        if entries.remove(logical_env_id).is_none() {
+            return Ok(());
+        }
+        let text = render(&entries)?;
+        flush(&self.path, text).await
+    }
+}
+
+/// 把已渲染的 JSON 原子写回 `<root>/bindings.json`。
+async fn flush(path: &Path, text: String) -> Result<(), SwarmError> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || write_atomic(&path, &text))
+        .await
+        .map_err(|error| {
+            SwarmError::new(
+                ErrorCode::BindingsInvalid,
+                format!("bindings writer task failed: {error}"),
+            )
+        })?
 }
 
 #[derive(Serialize)]

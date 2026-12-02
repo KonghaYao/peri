@@ -4,8 +4,8 @@
 //! 权限位）、`settings`（含来源）、实际 `provider` 与 `providerSelection`，以及逐项
 //! `checks`。退出码语义与 Bun `cli.ts` 一致：全部通过 0，否则 1。
 //!
-//! S1 只做**选择与形状检测**：provider 映射照 Bun `providerFor`（`auto` 在 Linux
-//! 仍映射 `systemd-user-unit`），真实可用性探针留给 S6。
+//! S2 仍只做**选择与形状检测**：provider 选择支持 `direct`/`macos`，真实
+//! systemd/process-group/macOS 拉起与探针留给 S6。
 
 use std::collections::BTreeMap;
 
@@ -15,72 +15,10 @@ use crate::config::{
     home_dir, inspect_sandboxes_root, ServeConfig, BIND_ENV, DEFAULT_BIND, PROVIDER_ENV,
     SETTINGS_ENV,
 };
-use crate::errors::{ErrorCode, SwarmError};
+use crate::errors::SwarmError;
 use crate::settings::{self, SettingsSource};
 
-/// provider 种类；字符串与 Bun `SandboxProviderKind` 一致。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderKind {
-    /// macOS 进程组（`sandbox-exec`）。
-    MacosProcessGroup,
-    /// Linux systemd transient unit。
-    SystemdUserUnit,
-    /// Linux 进程组（镜像默认）。
-    LinuxProcessGroup,
-}
-
-impl ProviderKind {
-    /// 线协议/日志字符串。
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::MacosProcessGroup => "macos-process-group",
-            Self::SystemdUserUnit => "systemd-user-unit",
-            Self::LinuxProcessGroup => "linux-process-group",
-        }
-    }
-}
-
-/// 按 Bun `providerFor` 的规则选择 provider。
-///
-/// `platform` 用 Rust 的 `std::env::consts::OS`（`macos`/`linux`/…）。
-pub fn select_provider(platform: &str, selection: &str) -> Result<ProviderKind, SwarmError> {
-    let selection = selection.trim();
-    match selection {
-        "auto" => match platform {
-            "macos" => Ok(ProviderKind::MacosProcessGroup),
-            "linux" => Ok(ProviderKind::SystemdUserUnit),
-            other => Err(SwarmError::new(
-                ErrorCode::UnsupportedEnvironment,
-                format!("Unsupported platform: {other}"),
-            )),
-        },
-        "systemd" => {
-            if platform == "linux" {
-                Ok(ProviderKind::SystemdUserUnit)
-            } else {
-                Err(SwarmError::new(
-                    ErrorCode::UnsupportedEnvironment,
-                    format!("{PROVIDER_ENV}=systemd requires linux, not {platform}"),
-                ))
-            }
-        }
-        "process-group" => {
-            if platform == "linux" {
-                Ok(ProviderKind::LinuxProcessGroup)
-            } else {
-                Err(SwarmError::new(
-                    ErrorCode::UnsupportedEnvironment,
-                    format!("{PROVIDER_ENV}=process-group requires linux, not {platform}"),
-                ))
-            }
-        }
-        other => Err(SwarmError::new(
-            ErrorCode::InvalidOptions,
-            format!("{PROVIDER_ENV} must be auto, systemd or process-group: {other}"),
-        )),
-    }
-}
+pub use crate::lifecycle::provider::{select_provider, ProviderKind};
 
 /// 单项检查结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

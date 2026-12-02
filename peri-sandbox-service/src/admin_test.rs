@@ -5,13 +5,18 @@ use std::sync::Arc;
 use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
+use chrono::DateTime;
 use serde_json::Value;
 use tower::ServiceExt;
 
 use super::*;
-use crate::bindings::Binding;
+use crate::bindings::{Binding, BindingsStore};
+use crate::lifecycle::worker::LaunchFailureCode;
+use crate::lifecycle::{Manager, ManagerConfig};
+use crate::test_support::{FakeLauncher, StartBehaviour, StopBehaviour};
 
 const HOST: &str = "127.0.0.1:8081";
+const BASE_MILLIS: i64 = 1_796_169_600_000; // 2026-12-02T00:00:00Z
 
 struct Harness {
     #[allow(dead_code)]
@@ -19,27 +24,46 @@ struct Harness {
     root: PathBuf,
     app: Router,
     bindings: Arc<BindingsStore>,
+    launcher: Arc<FakeLauncher>,
     tick: Arc<AtomicUsize>,
 }
 
 impl Harness {
     fn start(token: Option<&str>) -> Self {
+        Self::start_with_launcher(token, Arc::new(FakeLauncher::new()))
+    }
+
+    fn start_with_launcher(token: Option<&str>, launcher: Arc<FakeLauncher>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_path_buf();
         let bindings = Arc::new(BindingsStore::load(&root).unwrap());
         let token = token.map(|value| ExpectedToken::new(value).unwrap());
         let tick = Arc::new(AtomicUsize::new(0));
         let clock = Arc::clone(&tick);
-        let state = AdminState::new(root.clone(), Arc::clone(&bindings), token, HOST.to_owned())
-            .with_now(move || {
-                let index = clock.fetch_add(1, Ordering::SeqCst);
-                format!("2026-12-02T00:00:0{index}.000Z")
-            });
+        let manager = Arc::new(
+            Manager::new_with_clock(
+                ManagerConfig {
+                    root: root.clone(),
+                    bindings: Arc::clone(&bindings),
+                    idle_ms: 30 * 60_000,
+                    launcher: Arc::clone(&launcher)
+                        as Arc<dyn crate::lifecycle::worker::WorkerLauncher>,
+                },
+                move || {
+                    let index = clock.fetch_add(1, Ordering::SeqCst);
+                    DateTime::from_timestamp_millis(BASE_MILLIS + index as i64 * 1_000)
+                        .expect("test timestamp is valid")
+                },
+            )
+            .unwrap(),
+        );
+        let state = AdminState::new(Arc::clone(&manager), token, HOST.to_owned());
         Self {
             directory,
             root,
             app: router(state),
             bindings,
+            launcher,
             tick,
         }
     }
@@ -59,6 +83,10 @@ impl Harness {
 
     async fn get(&self, uri: &str) -> (StatusCode, HeaderMap, String) {
         self.send(request(Method::GET, uri, None)).await
+    }
+
+    async fn delete(&self, uri: &str) -> (StatusCode, HeaderMap, String) {
+        self.send(request(Method::DELETE, uri, None)).await
     }
 }
 
@@ -320,10 +348,15 @@ async fn method_mismatches_carry_allow() {
         .send(request(Method::PUT, "/v1/sandboxes/env-a", None))
         .await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-    // S1 只有 GET；DELETE 随 S2 的 close 一起接管。
-    assert_eq!(headers.get(header::ALLOW).unwrap(), "GET");
+    assert_eq!(headers.get(header::ALLOW).unwrap(), "GET, DELETE");
 
-    // MCP 转发（S3）尚未注册，S1 对 `/sandboxes/{id}/mcp` 回未匹配路由。
+    let (status, headers, _) = harness
+        .send(request(Method::HEAD, "/v1/sandboxes/env-a", None))
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(headers.get(header::ALLOW).unwrap(), "GET, DELETE");
+
+    // MCP 转发（S3）尚未注册，S2 对 `/sandboxes/{id}/mcp` 回未匹配路由。
     let (status, _, body) = harness
         .send(request(Method::GET, "/sandboxes/env-a/mcp", None))
         .await;
@@ -394,15 +427,172 @@ async fn bearer_gate_covers_v1_and_sandboxes_prefixes() {
 }
 
 #[tokio::test]
-async fn non_lazy_start_is_explicitly_unimplemented_in_s1() {
+async fn non_lazy_post_starts_once_and_projects_ready() {
     let harness = Harness::start(None);
+    let (status, headers, body) = harness.post(r#"{"logicalEnvId":"env-a"}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_json_headers(&headers);
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["sandbox"]["state"], "ready");
+    let run_id = value["sandbox"]["runId"].as_str().unwrap();
+    assert!(run_id.starts_with("run_"), "{run_id}");
+    assert_eq!(value["sandbox"]["logicalEnvId"], "env-a");
+    assert_eq!(
+        value["sandbox"]["mcpUrl"],
+        "http://127.0.0.1:8081/sandboxes/env-a/mcp"
+    );
+    assert!(value["sandbox"]["lastError"].is_null());
+    assert!(value["sandbox"]["providerVersion"].is_null());
+    let sandbox_id = value["sandbox"]["sandboxId"].as_str().unwrap();
+    assert!(harness.root.join(sandbox_id).join("workspace").is_dir());
+    assert_eq!(harness.launcher.starts(), 1);
+
     let (status, _, body) = harness.post(r#"{"logicalEnvId":"env-a"}"#).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["sandbox"]["state"], "ready");
+    assert_eq!(value["sandbox"]["runId"], run_id);
+    assert_eq!(harness.launcher.starts(), 1);
+}
+
+#[tokio::test]
+async fn non_lazy_start_failure_is_a_502_and_stays_failed() {
+    let launcher = Arc::new(FakeLauncher::new());
+    launcher.set_start(StartBehaviour::Fail(LaunchFailureCode::BackendExited));
+    let harness = Harness::start_with_launcher(None, launcher);
+    let (status, headers, body) = harness.post(r#"{"logicalEnvId":"env-a"}"#).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_json_headers(&headers);
+    assert_eq!(
+        error_of(&body),
+        (
+            "backend_exited".to_owned(),
+            "fake backend exited".to_owned()
+        )
+    );
+    let (status, _, body) = harness.get("/v1/sandboxes/env-a").await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["sandbox"]["state"], "failed");
+    assert!(value["sandbox"]["runId"].is_null());
+    assert_eq!(value["sandbox"]["lastError"]["code"], "backend_exited");
+}
+
+#[tokio::test]
+async fn delete_closes_or_deletes_data_per_query() {
+    let harness = Harness::start(None);
+
+    // 只有预留：closed=false，绑定保留。
+    harness
+        .post(r#"{"logicalEnvId":"env-a","lazy":true}"#)
+        .await;
+    let (status, headers, body) = harness.delete("/v1/sandboxes/env-a").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_json_headers(&headers);
+    assert_eq!(
+        body,
+        r#"{"logicalEnvId":"env-a","closed":false,"deletedData":false}"#
+    );
+    let binding = harness.bindings.get("env-a").await.unwrap();
+    assert!(binding.last_run_id.is_none());
+
+    // 运行中 + deleteData=true：目录与绑定一起消失。
+    let (_, _, body) = harness.post(r#"{"logicalEnvId":"env-b"}"#).await;
+    let value: Value = serde_json::from_str(&body).unwrap();
+    let sandbox_id = value["sandbox"]["sandboxId"].as_str().unwrap().to_owned();
+    let workspace = harness.root.join(&sandbox_id).join("workspace");
+    assert!(workspace.is_dir());
+    let (status, _, body) = harness.delete("/v1/sandboxes/env-b?deleteData=true").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        r#"{"logicalEnvId":"env-b","closed":true,"deletedData":true}"#
+    );
+    assert!(!workspace.exists());
+    assert!(harness.bindings.get("env-b").await.is_none());
+    let (status, _, body) = harness.get("/v1/sandboxes/env-b").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_of(&body).0, "sandbox_not_found");
+
+    // 运行中 + deleteData=false：保留目录，投影 stopped。
+    let (_, _, body) = harness.post(r#"{"logicalEnvId":"env-c"}"#).await;
+    let value: Value = serde_json::from_str(&body).unwrap();
+    let run_id = value["sandbox"]["runId"].as_str().unwrap().to_owned();
+    let sandbox_id = value["sandbox"]["sandboxId"].as_str().unwrap().to_owned();
+    let workspace = harness.root.join(&sandbox_id).join("workspace");
+    let (status, _, body) = harness.delete("/v1/sandboxes/env-c?deleteData=false").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        r#"{"logicalEnvId":"env-c","closed":true,"deletedData":false}"#
+    );
+    assert!(workspace.is_dir());
+    let (_, _, body) = harness.get("/v1/sandboxes/env-c").await;
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["sandbox"]["state"], "stopped");
+    assert_eq!(value["sandbox"]["runId"], run_id);
+    assert!(value["sandbox"]["mcpUrl"].is_null());
+}
+
+#[tokio::test]
+async fn delete_validates_query_encoding_and_identity() {
+    let harness = Harness::start(None);
+    let (status, _, body) = harness.delete("/v1/sandboxes/env-a?deleteData=maybe").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error_of(&body),
+        (
+            "invalid_request".to_owned(),
+            "deleteData must be true or false.".to_owned()
+        )
+    );
+
+    let (status, _, body) = harness.delete("/v1/sandboxes/env-missing").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        error_of(&body),
+        (
+            "sandbox_not_found".to_owned(),
+            "sandbox is not running.".to_owned()
+        )
+    );
+
+    let (status, _, body) = harness.delete("/v1/sandboxes/%zz").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_of(&body).0, "invalid_request");
+
+    let (status, _, body) = harness.delete("/v1/sandboxes/a%2Fb").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_of(&body).0, "invalid_logical_env_id");
+
+    let (status, _, body) = harness.delete("/v1/sandboxes/env_vlt_abc").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(error_of(&body).0, "vault_route_unavailable");
+}
+
+#[tokio::test]
+async fn delete_reports_stop_incomplete_without_restarting() {
+    let launcher = Arc::new(FakeLauncher::new());
+    launcher.set_stop(StopBehaviour::Unconfirmed);
+    let harness = Harness::start_with_launcher(None, launcher.clone());
+    harness.post(r#"{"logicalEnvId":"env-a"}"#).await;
+
+    let (status, _, body) = harness.delete("/v1/sandboxes/env-a").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     let (code, message) = error_of(&body);
-    assert_eq!(code, "not_implemented");
-    assert!(message.contains("S2"));
-    // 失败的 ensure 不留下绑定。
-    assert!(harness.bindings.get("env-a").await.is_none());
+    assert_eq!(code, "stop_incomplete");
+    assert!(message.contains("not confirmed"));
+    let (status, _, body) = harness.get("/v1/sandboxes/env-a").await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["sandbox"]["state"], "failed");
+    assert_eq!(value["sandbox"]["lastError"]["code"], "stop_incomplete");
+
+    // 不自动重启：再 POST 非 lazy 仍失败，启动次数保持 1。
+    let (status, _, body) = harness.post(r#"{"logicalEnvId":"env-a"}"#).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(error_of(&body).0, "stop_incomplete");
+    assert_eq!(launcher.starts(), 1);
 }
 
 #[tokio::test]

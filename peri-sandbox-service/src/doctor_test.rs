@@ -2,6 +2,7 @@ use std::path::Path;
 
 use super::*;
 use crate::config::{BindAddress, BindPolicy, DEFAULT_IDLE_MS};
+use crate::errors::ErrorCode;
 use crate::settings::{SettingsReport, SettingsSource};
 
 fn config(root: &Path) -> ServeConfig {
@@ -62,7 +63,9 @@ fn provider_mapping_matches_bun() {
     );
     let unknown = select_provider("linux", "docker").unwrap_err();
     assert_eq!(unknown.code(), ErrorCode::InvalidOptions);
-    assert!(unknown.message().contains("auto, systemd or process-group"));
+    assert!(unknown
+        .message()
+        .contains("auto, systemd, process-group, macos or direct"));
 }
 
 #[test]

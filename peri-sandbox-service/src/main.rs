@@ -1,13 +1,14 @@
 //! `peri-sandbox` 进程入口。
 //!
-//! 子命令分派在**初始化 Tokio 之前**完成：`--srt-apply-seccomp` 与 `mcp-start`
-//! 将来要在 exec/隔离前拿到干净的进程状态，不能在 runtime 里二次进入。
-//! S1 只实现 `serve` 与 `doctor`；另外两个入口返回明确的“尚未实现”错误。
+//! 子命令分派在**初始化 Tokio 之前**完成：`mcp-start` 与将来的
+//! `--srt-apply-seccomp` 要在 exec/隔离前拿到干净的进程状态，不能在 runtime 里
+//! 二次进入。`mcp-start` 是 worker 的隐藏入口（固定 Workspace 能力 + stdio），
+//! 由 `direct` launcher 用 `current_exe()` 拉起。
 //!
 //! 退出码：`serve`/`doctor` 失败 1（`doctor` 自检不通过同为 1，与 Bun `cli.ts`
-//! 一致），用法错误与未实现入口 2。
+//! 一致），用法错误与未实现入口 2；`mcp-start` 运行期失败 1。
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -16,11 +17,16 @@ use peri_sandbox::admin::{router, AdminState};
 use peri_sandbox::bindings::BindingsStore;
 use peri_sandbox::config::{prepare_sandboxes_root, ServeConfig};
 use peri_sandbox::errors::{ErrorCode, SwarmError};
+use peri_sandbox::idle::{sweep_interval, Sweeper};
+use peri_sandbox::lifecycle::provider::{selection_from_env, ProviderKind};
+use peri_sandbox::lifecycle::worker::{DirectLauncher, WorkerLauncher};
+use peri_sandbox::lifecycle::{select_provider, Manager, ManagerConfig};
+use peri_sandbox::mcp_start;
 
 const USAGE: &str = "用法：
   peri-sandbox serve                启动普通 TCP 服务
   peri-sandbox doctor               打印宿主与配置自检 JSON
-  peri-sandbox mcp-start <args>     沙箱内 Workspace MCP（S2 实现）
+  peri-sandbox mcp-start <args>     沙箱内 Workspace MCP（worker 隐藏入口）
   peri-sandbox --srt-apply-seccomp   SRT seccomp helper（SRT PR 实现）";
 
 const DEFAULT_LOG_FILTER: &str = "peri_sandbox=info";
@@ -37,7 +43,17 @@ fn main() -> ExitCode {
     }
     // 内部子命令先于参数校验分派：它们的 argv 由 SRT / worker 启动方定义。
     if command == OsStr::new("mcp-start") {
-        return not_implemented("mcp-start", "S2");
+        let raw: Vec<OsString> = args.collect();
+        return match mcp_start::parse_args(&raw) {
+            Ok(options) => match mcp_start::run(options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => failed(&error),
+            },
+            Err(error) => {
+                eprintln!("peri-sandbox: {error}\n{USAGE}");
+                ExitCode::from(2)
+            }
+        };
     }
     if command == OsStr::new("--srt-apply-seccomp") {
         return not_implemented("--srt-apply-seccomp", "SRT 库入口 PR");
@@ -75,6 +91,33 @@ fn serve() -> ExitCode {
         Ok(bindings) => bindings,
         Err(error) => return failed(&error),
     };
+    let selection = selection_from_env();
+    let provider = match select_provider(std::env::consts::OS, &selection) {
+        Ok(provider) => provider,
+        Err(error) => return failed(&error),
+    };
+    let launcher: Arc<dyn WorkerLauncher> = match DirectLauncher::new() {
+        Ok(launcher) => Arc::new(launcher),
+        Err(error) => return failed(&error),
+    };
+    if provider != ProviderKind::Direct {
+        // S2 只有 direct launcher；真实 systemd/process-group/macOS 隔离在 S6。
+        tracing::warn!(
+            event = "swarm_provider_unavailable",
+            selected = provider.as_str(),
+            launcher = "direct",
+            "isolation provider is not implemented yet; launching workers directly"
+        );
+    }
+    let manager = match Manager::new(ManagerConfig {
+        root: root.clone(),
+        bindings: Arc::new(bindings),
+        idle_ms: config.idle_ms,
+        launcher,
+    }) {
+        Ok(manager) => manager,
+        Err(error) => return failed(&error),
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -84,7 +127,7 @@ fn serve() -> ExitCode {
             return failed(&format!("cannot build the Tokio runtime: {error}"));
         }
     };
-    match runtime.block_on(serve_until_shutdown(config, root, bindings)) {
+    match runtime.block_on(serve_until_shutdown(config, root, manager)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => failed(&error),
     }
@@ -93,7 +136,7 @@ fn serve() -> ExitCode {
 async fn serve_until_shutdown(
     config: ServeConfig,
     root: PathBuf,
-    bindings: BindingsStore,
+    manager: Manager,
 ) -> Result<(), SwarmError> {
     let addresses = config.bind.socket_addrs()?;
     let listener = tokio::net::TcpListener::bind(addresses.as_slice())
@@ -106,16 +149,21 @@ async fn serve_until_shutdown(
         })?;
     let display = config.bind.display();
     let url = format!("http://{display}");
+    let interval_ms = sweep_interval(config.idle_ms)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let sweeper = Sweeper::spawn(manager.clone(), config.idle_ms);
     tracing::info!(
         event = "swarm_server_listening",
         url = %url,
         sandboxes_root = %root.display(),
         auth = config.token.is_some(),
         idle_ms = config.idle_ms,
+        idle_sweep_interval_ms = interval_ms,
         pid = std::process::id(),
         "swarm server listening"
     );
-    let state = AdminState::new(root, Arc::new(bindings), config.token, display);
+    let state = AdminState::new(Arc::new(manager.clone()), config.token, display);
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await
@@ -125,7 +173,18 @@ async fn serve_until_shutdown(
                 format!("http server failed: {error}"),
             )
         })?;
-    tracing::info!(event = "swarm_server_stopping", "swarm server stopped");
+    if let Some(sweeper) = sweeper {
+        sweeper.stop().await;
+    }
+    // 关闭所有 worker；任何无法证实的停止都只记日志，避免退出路径卡住。
+    for error in manager.close_all().await {
+        tracing::error!(error = %error, "sandbox did not close cleanly during shutdown");
+    }
+    tracing::info!(
+        event = "swarm_server_stopping",
+        pid = std::process::id(),
+        "swarm server stopped"
+    );
     Ok(())
 }
 
@@ -150,7 +209,7 @@ fn failed(error: &impl std::fmt::Display) -> ExitCode {
 }
 
 fn not_implemented(command: &str, owner: &str) -> ExitCode {
-    eprintln!("peri-sandbox: {command} 尚未实现（{owner}）；S1 只交付 serve 与 doctor。");
+    eprintln!("peri-sandbox: {command} 尚未实现（{owner}）。");
     ExitCode::from(2)
 }
 
