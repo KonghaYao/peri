@@ -21,7 +21,16 @@ worker 由同一二进制的隐藏 `mcp-start` 子命令启动，SRT 隔离交�
 - 与 Bun 逐条对齐 §3 兼容契约：状态码、`{error:{code,message}}`、`content-type`、
   `Allow`、camelCase 投影、显式 `runId:null`、固定 `sandboxId`/`workspacePath`。
 - 只复用 workspace 版本依赖；`cargo tree -p peri-sandbox -e normal` 不得出现
-  `sqlx`/`rivetkit`/`opentelemetry`（`peri-swarm` 的重依赖不进执行机镜像）。
+  `rivetkit`/`opentelemetry`。
+- **依赖例外（2026-12-04 修订）**：worker 与 service 必须是同一二进制
+  （`current_exe()` + 隐藏 `mcp-start`），而沙箱内的 Workspace MCP 只能复用唯一
+  权威实现 `peri_middlewares::mcp::standalone::run`。该实现经
+  `peri-middlewares → peri-agent → peri-resources` 传递引入 `sqlx`，因此
+  `sqlx` **允许**出现在 `peri-sandbox` 的普通依赖树中，但必须满足：服务与
+  worker 在运行时都不初始化 PostgreSQL/数据库连接（执行机不连 PG，`sqlx` 只是
+  编译期带入）；PR 说明中列明这条传递链与镜像代价。验收命令相应改为：
+  `cargo tree -p peri-sandbox -e normal | grep -E 'rivetkit|opentelemetry'` 为空，
+  并单独记录 `sqlx` 的来源（`cargo tree -i sqlx`）。
 
 ## 非目标（不在本任务）
 
