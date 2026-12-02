@@ -155,6 +155,15 @@ impl AgentStore for MemorySwarmStore {
     }
 
     async fn get_agent(&self, id: &str) -> Result<Option<AgentRow>, StoreError> {
+        #[cfg(test)]
+        if self
+            .agent_read_failure
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Unavailable(
+                "agents registry unavailable".to_owned(),
+            ));
+        }
         Ok(self.lock().v3.agents.get(id).cloned())
     }
 

@@ -724,6 +724,7 @@ async fn create_identity_includes_instructions_on_the_actor_path() {
         prompt_cache_options: Default::default(),
         initial_input: None,
         initial_input_id: None,
+        saved_agent: None,
         environment: crate::domain::EnvironmentKind::None,
         environment_id: None,
         vault_ids: crate::vaults::session::VaultIds::Keep,

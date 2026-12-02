@@ -33,6 +33,25 @@ impl TestSchema {
         Self::create_with_options(None).await
     }
 
+    /// Strict fixture for tests whose subject *is* the PostgreSQL contract.
+    ///
+    /// Without `PERI_TEST_POSTGRES_URL` the test fails loudly instead of
+    /// passing as a skip: an explicit run of these `#[ignore]`d tests must
+    /// never report a false green.
+    pub(super) async fn create_required() -> Self {
+        Self::create_with_options_required(None).await
+    }
+
+    pub(super) async fn create_with_options_required(options: Option<&str>) -> Self {
+        match Self::create_with_options(options).await {
+            Some(fixture) => fixture,
+            None => panic!(
+                "{TEST_POSTGRES_ENV} must be set to an isolated test database: this test verifies \
+                 PostgreSQL behavior and must not pass without it"
+            ),
+        }
+    }
+
     pub(super) async fn create_with_options(options: Option<&str>) -> Option<Self> {
         let base = match std::env::var(TEST_POSTGRES_ENV) {
             Ok(value) if !value.trim().is_empty() => value,

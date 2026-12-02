@@ -147,10 +147,74 @@ fn persisted_attributes_require_every_key() {
     expected.sort();
     assert_eq!(keys(&value), expected);
     assert_eq!(
-        serde_json::from_value::<SessionAgentAttributes>(value).expect("round trip"),
+        serde_json::from_value::<SessionAgentAttributes>(value.clone()).expect("round trip"),
         attributes
     );
 
-    let missing = json!({"name": null});
-    assert!(serde_json::from_value::<SessionAgentAttributes>(missing).is_err());
+    // Every key is required; a missing key is a corrupt row rather than a
+    // default.
+    for key in &expected {
+        let mut missing = value.as_object().expect("object").clone();
+        missing.remove(key);
+        assert!(
+            serde_json::from_value::<SessionAgentAttributes>(Value::Object(missing)).is_err(),
+            "a row without {key} must be rejected"
+        );
+    }
+
+    // `name` stays optional in value: an explicit `null` is the root shape.
+    let mut explicit_null = value.as_object().expect("object").clone();
+    explicit_null.insert("name".to_owned(), Value::Null);
+    assert_eq!(
+        serde_json::from_value::<SessionAgentAttributes>(Value::Object(explicit_null))
+            .expect("explicit null name"),
+        attributes
+    );
+}
+
+#[test]
+fn saved_agent_selection_round_trips_keep_clear_and_default_source() {
+    let decoded: SavedAgentSelection = serde_json::from_value(serde_json::json!({
+        "id": "agent_saved",
+        "overrides": {
+            "model": "m",
+            "instructions": null,
+            "tools": [],
+            "reasoning": null,
+            "experimental": {"timeAwareness": false}
+        }
+    }))
+    .expect("decode");
+    assert_eq!(decoded.id, "agent_saved");
+    assert_eq!(decoded.source, AgentSelectionSource::Http);
+    assert_eq!(decoded.overrides.model, UpdateField::Set("m".to_owned()));
+    assert_eq!(decoded.overrides.instructions, UpdateField::Clear);
+    assert_eq!(decoded.overrides.reasoning, UpdateField::Clear);
+    assert_eq!(decoded.overrides.experimental.time_awareness, Some(false));
+    assert!(matches!(
+        &decoded.overrides.tools,
+        UpdateField::Set(tools) if tools.is_empty()
+    ));
+    // Omitted fields stay Keep instead of inventing a reset.
+    assert!(decoded.overrides.text.is_keep());
+    assert!(decoded.overrides.service_tier.is_keep());
+
+    let encoded = serde_json::to_value(&decoded).expect("encode");
+    assert_eq!(encoded["serviceTier"], serde_json::Value::Null);
+    assert_eq!(encoded["source"], "http");
+    let mut encoded = encoded;
+    encoded
+        .as_object_mut()
+        .expect("object")
+        .remove("serviceTier");
+    let redecoded: SavedAgentSelection = serde_json::from_value(encoded).expect("re-decode");
+    assert_eq!(redecoded.overrides.service_tier, UpdateField::Keep);
+}
+
+#[test]
+fn automation_selection_has_no_overrides_and_a_target_prefix() {
+    let selection = SavedAgentSelection::automation("agent_saved");
+    assert_eq!(selection.source, AgentSelectionSource::Automation);
+    assert_eq!(selection.path_prefix(), "target.agent");
+    assert_eq!(selection.overrides, SessionAgentOverrides::default());
 }

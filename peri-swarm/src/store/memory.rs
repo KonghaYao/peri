@@ -12,6 +12,8 @@ use super::{
     SwarmTurnUsageRow, MAX_BINDING_PAGE,
 };
 
+#[path = "memory_session_agent.rs"]
+mod session_agent;
 #[path = "memory_v3.rs"]
 mod v3;
 #[path = "memory_vaults.rs"]
@@ -53,6 +55,12 @@ pub struct MemorySwarmStore {
     /// UPSERT lands after the delete transaction committed.
     #[cfg(test)]
     replacement_after_delete: Mutex<Option<(SwarmSessionRow, SwarmBindingRow)>>,
+    /// Test-only: fail every `get_agent`, modelling an unavailable registry.
+    #[cfg(test)]
+    agent_read_failure: std::sync::atomic::AtomicBool,
+    /// Test-only: report the Agents port as not assembled.
+    #[cfg(test)]
+    agents_port_missing: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -244,6 +252,13 @@ impl SwarmStore for MemorySwarmStore {
     }
 
     fn swarm_agents(&self) -> Result<&dyn super::AgentStore, StoreError> {
+        #[cfg(test)]
+        if self
+            .agents_port_missing
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Unsupported("agents".to_owned()));
+        }
         Ok(self)
     }
 
@@ -256,6 +271,7 @@ impl SwarmStore for MemorySwarmStore {
     }
 
     async fn swarm_upsert_session(&self, row: SwarmSessionRow) -> Result<(), StoreError> {
+        session_agent::validate(&row)?;
         let mut state = self.lock();
         if let Some(existing) = state.sessions.get(&row.logical_id) {
             if existing.cwd != row.cwd
@@ -282,6 +298,7 @@ impl SwarmStore for MemorySwarmStore {
         binding: SwarmBindingRow,
         require_existing: bool,
     ) -> Result<(), StoreError> {
+        session_agent::validate(&row)?;
         #[cfg(test)]
         self.check_binding_write()?;
         #[cfg(test)]
@@ -395,21 +412,20 @@ impl SwarmStore for MemorySwarmStore {
         &self,
         window: &SessionsWindow,
     ) -> Result<Vec<SwarmSessionRow>, StoreError> {
-        // The gateway has one root agent identity; any other id selects no
-        // session instead of being ignored.
-        if window
-            .agent_id
-            .as_deref()
-            .is_some_and(|agent_id| agent_id != "root")
-        {
-            return Ok(Vec::new());
-        }
         let state = self.lock();
+        // An exact snapshot-identity filter: `root` matches inline/legacy rows,
+        // an omitted filter matches everything, and a filter with no snapshot
+        // (including `agent_id=`) simply selects nothing. The registry is not
+        // consulted, so a deleted agent's sessions stay listable.
         let matches = |row: &SwarmSessionRow| {
             window
-                .metadata
-                .iter()
-                .all(|(key, value)| row.metadata.get(key) == Some(value))
+                .agent_id
+                .as_ref()
+                .is_none_or(|agent_id| row.agent_id == *agent_id)
+                && window
+                    .metadata
+                    .iter()
+                    .all(|(key, value)| row.metadata.get(key) == Some(value))
         };
         let probe = window.limit.saturating_add(1) as usize;
         let rows: Vec<SwarmSessionRow> = match window.order {

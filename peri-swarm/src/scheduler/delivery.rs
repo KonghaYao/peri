@@ -190,6 +190,7 @@ async fn deliver_new_session(
         prompt_cache_options: UpdateField::Keep,
         initial_input: Some(text),
         initial_input_id: Some(initial_input_id),
+        saved_agent: None,
         environment: environment_kind,
         environment_id,
         vault_ids: VaultIds::Replace(vault_ids.clone()),

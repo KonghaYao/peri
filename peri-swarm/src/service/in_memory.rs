@@ -134,8 +134,12 @@ impl SwarmService for InMemorySwarmService {
         self.record(ServiceCall::CreateSession(
             command.logical_id.as_str().to_owned(),
         ));
-        let model = self.resolve_model(command.model.as_deref())?;
         let cwd = command.cwd.to_string_lossy().into_owned();
+        let legacy = super::session_agent::SessionAgentFields {
+            model: command.model.clone(),
+            instructions: command.instructions.clone(),
+            mcp_tools: command.mcp_tools.clone(),
+        };
 
         if let Some(row) = self
             .store
@@ -143,6 +147,13 @@ impl SwarmService for InMemorySwarmService {
             .await
             .map_err(|error| store_failure("get_session", error))?
         {
+            let effective = super::session_agent::resolve_attach(
+                &row,
+                command.saved_agent.as_ref(),
+                legacy.clone(),
+            )?;
+            let model = self.resolve_model(effective.model.as_deref())?;
+            super::session_agent::compare_attach(&row, &effective, model)?;
             if row.cwd != cwd {
                 return Err(SwarmError::new(
                     ErrorKind::Conflict,
@@ -150,24 +161,6 @@ impl SwarmService for InMemorySwarmService {
                     "logicalId already exists with a different cwd",
                 )
                 .with_details(json!({ "field": "cwd" })));
-            }
-            if let Some(requested) = command.instructions.as_deref() {
-                if row.instructions.as_deref() != Some(requested) {
-                    return Err(SwarmError::new(
-                        ErrorKind::Conflict,
-                        ErrorCode::IdentityConflict,
-                        "logicalId already exists with different instructions",
-                    )
-                    .with_details(json!({ "field": "instructions" })));
-                }
-            }
-            if command.mcp_tools != row.mcp_tools {
-                return Err(SwarmError::new(
-                    ErrorKind::Conflict,
-                    ErrorCode::IdentityConflict,
-                    "logicalId already exists with a different MCP tool declaration",
-                )
-                .with_details(json!({ "field": "tools" })));
             }
             if command.metadata_conflicts_with(&row.metadata) {
                 return Err(SwarmError::new(
@@ -184,17 +177,6 @@ impl SwarmService for InMemorySwarmService {
                     "logicalId already exists with different prompt cache options",
                 )
                 .with_details(json!({ "field": "prompt_cache_options" })));
-            }
-            if model != row.model {
-                return Err(SwarmError::new(
-                    ErrorKind::BadRequest,
-                    ErrorCode::ModelNotSupported,
-                    "requested model differs from the session model",
-                )
-                .with_details(json!({
-                    "configured": row.model,
-                    "requested": model,
-                })));
             }
             let mut pending_initial = None;
             if let Some(text) = command.initial_input.as_deref() {
@@ -218,6 +200,13 @@ impl SwarmService for InMemorySwarmService {
             });
         }
 
+        let resolved = super::session_agent::resolve_create(
+            self.store.as_ref(),
+            command.saved_agent.as_ref(),
+            legacy,
+        )
+        .await?;
+        let model = self.resolve_model(resolved.model.as_deref())?;
         let now = peri_time::now_utc_rfc3339();
         // The fake records the requested environment but never contacts Bun;
         // hosted allocation and workspace injection are actor behavior.
@@ -243,10 +232,10 @@ impl SwarmService for InMemorySwarmService {
             cwd,
             state: SessionState::Idle,
             model,
-            instructions: command.instructions.clone(),
-            mcp_tools: command.mcp_tools.clone(),
-            agent_id: crate::domain::SESSION_AGENT_ROOT_ID.to_owned(),
-            agent: crate::domain::SessionAgentAttributes::default(),
+            instructions: resolved.instructions,
+            mcp_tools: resolved.mcp_tools,
+            agent_id: resolved.agent_id,
+            agent: resolved.attributes,
             environment,
             metadata: command.metadata_for_new_row(),
             prompt_cache_options: command.prompt_cache_options_for_new_row(),

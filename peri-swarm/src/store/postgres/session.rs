@@ -151,22 +151,18 @@ impl SwarmStateStore {
         &self,
         window: &SessionsWindow,
     ) -> Result<Vec<SwarmSessionRow>, StoreError> {
-        if window
-            .agent_id
-            .as_deref()
-            .is_some_and(|agent_id| agent_id != "root")
-        {
-            // The gateway has one root agent identity; a different id selects
-            // no session rather than being ignored.
-            return Ok(Vec::new());
-        }
         // Only static fragments and numeric placeholders are concatenated; every
         // caller value travels as a bound parameter, so the assembled text is
-        // safe to hand to SQLx verbatim.
-        let sql = session_list_sql(window.order, window.metadata.len());
+        // safe to hand to SQLx verbatim. The identity filter is part of the same
+        // statement as the keyset/metadata/limit clauses.
+        let has_agent = window.agent_id.is_some();
+        let sql = session_list_sql(window.order, has_agent, window.metadata.len());
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(window.after.clone().unwrap_or_default())
             .bind(i64::from(window.limit.saturating_add(1)));
+        if let Some(agent_id) = &window.agent_id {
+            query = query.bind(agent_id.clone());
+        }
         for (key, value) in &window.metadata {
             query = query.bind(key.clone()).bind(value.clone());
         }

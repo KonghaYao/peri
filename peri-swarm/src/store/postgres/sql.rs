@@ -361,20 +361,27 @@ pub(super) fn binding_list_sql(order: ItemOrder) -> String {
     format!("{prefix}{suffix}")
 }
 
-/// `sessions.list` with one metadata predicate per `(key, value)` pair.
+/// `sessions.list` with an optional snapshot-identity filter and one metadata
+/// predicate per `(key, value)` pair.
 ///
-/// `jsonb_each_text` compares the stored key and value as text, so no caller
-/// string becomes SQL or a JSON path. A `NULL` `metadata_json` yields no rows.
-pub(super) fn session_list_sql(order: ItemOrder, filters: usize) -> String {
+/// `$1` is the cursor, `$2` the limit, `$3` the exact `agent_id` when the
+/// filter is present, and each metadata pair then binds two parameters. The
+/// filter is part of the same statement as the keyset/metadata/limit clauses,
+/// so a page can never be filtered after pagination. No caller string becomes
+/// SQL; `jsonb_each_text` keeps metadata comparisons textual.
+pub(super) fn session_list_sql(order: ItemOrder, has_agent: bool, filters: usize) -> String {
     let (prefix, suffix) = match order {
         ItemOrder::Asc => (SESSION_LIST_ASC_PREFIX, SESSION_LIST_ASC_SUFFIX),
         ItemOrder::Desc => (SESSION_LIST_DESC_PREFIX, SESSION_LIST_DESC_SUFFIX),
     };
     let mut sql = String::from(prefix);
+    let mut next = 3;
+    if has_agent {
+        sql.push_str(" AND s.agent_id = $3");
+        next = 4;
+    }
     for index in 0..filters {
-        // `$1`/`$2` are the cursor and limit; each metadata pair binds two
-        // parameters.
-        let key_param = 3 + index * 2;
+        let key_param = next + index * 2;
         let value_param = key_param + 1;
         sql.push_str(&format!(
             " AND EXISTS (SELECT 1 FROM jsonb_each_text(s.metadata_json::jsonb) m(key, value) \

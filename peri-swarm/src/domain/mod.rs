@@ -89,8 +89,9 @@ pub use session::{
     MAX_METADATA_VALUE_CHARS,
 };
 pub use session_agent::{
-    public_server_url, SessionAgentAttributes, SessionAgentResource, SessionAgentToolKind,
-    SessionAgentToolResource, SessionAgentToolTransport, SESSION_AGENT_ROOT_ID,
+    public_server_url, AgentSelectionSource, SavedAgentSelection, SessionAgentAttributes,
+    SessionAgentOverrides, SessionAgentResource, SessionAgentToolKind, SessionAgentToolResource,
+    SessionAgentToolTransport, SESSION_AGENT_ROOT_ID,
 };
 pub use subagent::{
     OfficialSubagent, SubagentPage, SubagentRecord, SubagentsWindow, SUBAGENT_OBJECT,

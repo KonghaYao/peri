@@ -168,8 +168,10 @@ pub struct Experimental {
 }
 
 /// `experimental` update patch: keys merge, omitted keys keep their value.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExperimentalPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_awareness: Option<bool>,
 }
 

@@ -855,15 +855,40 @@ async fn a_lagged_subscriber_can_resume_from_the_last_item() {
 
     log.finish_turn("req-1", TurnOutcome::Completed("end_turn".into()))
         .await;
-    // Reconnect from the last item the slow consumer saw: only the deltas were
-    // lost; the merged row is still readable.
+    // Reconnect from the last item the slow consumer saw. The cursor stayed at
+    // 0 (the gap starts at seq 1), so the replay must return the tool call the
+    // consumer missed before the merged message.
     let resumed = store
+        .swarm_items_after("agent-1", 0, 10)
+        .await
+        .expect("rows");
+    assert_eq!(
+        resumed.len(),
+        2,
+        "the missed tool call and the complete row are both after cursor 0"
+    );
+    assert_eq!(resumed[0].kind, ItemKind::ToolCall);
+    assert_eq!(resumed[0].seq, 1);
+    assert_eq!(resumed[0].payload["toolCallId"], json!("call-1"));
+    assert_eq!(resumed[0].payload["title"], json!("read"));
+    assert_eq!(resumed[1].kind, ItemKind::Message);
+    assert_eq!(resumed[1].seq, 2);
+    assert_eq!(resumed[1].payload["text"], json!("hello"));
+    assert_eq!(resumed[1].payload["complete"], json!(true));
+
+    // A subscriber that already received the tool call resumes after seq 1 and
+    // still reads the merged row; only the deltas were lost.
+    let after_tool_call = store
         .swarm_items_after("agent-1", 1, 10)
         .await
         .expect("rows");
-    assert_eq!(resumed.len(), 1, "the complete row is after the last item");
-    assert_eq!(resumed[0].payload["text"], json!("hello"));
-    assert_eq!(resumed[0].payload["complete"], json!(true));
+    assert_eq!(
+        after_tool_call.len(),
+        1,
+        "the complete row is after the last received item"
+    );
+    assert_eq!(after_tool_call[0].payload["text"], json!("hello"));
+    assert_eq!(after_tool_call[0].payload["complete"], json!(true));
 }
 
 /// ILOG-6: a single turn emits the fixed official family in order; no chunk

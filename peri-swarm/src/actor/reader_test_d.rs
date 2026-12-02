@@ -439,3 +439,51 @@ async fn usage_after_the_terminal_is_not_attributed_to_the_next_turn() {
         "the next turn starts with a clear accumulator"
     );
 }
+
+#[tokio::test]
+async fn the_live_session_snapshot_uses_the_persisted_agent_and_tools() {
+    let memory = Arc::new(MemorySwarmStore::new());
+    let mut row = session_row();
+    row.agent_id = "agent_saved".to_owned();
+    row.agent.name = Some("Saved".to_owned());
+    row.model = Some("saved-model".to_owned());
+    row.instructions = Some("saved instructions".to_owned());
+    row.mcp_tools = vec![McpToolSpec::new(
+        "saved-mcp",
+        "https://mcp.example.test/mcp",
+    )];
+    memory.swarm_upsert_session(row).await.expect("session row");
+    let store: Arc<dyn SwarmStore> = memory.clone();
+    let (channel, _events) = broadcast::channel(64);
+    let log = Arc::new(ItemLog::new(
+        "agent-1",
+        Arc::clone(&store),
+        channel,
+        Arc::new(AtomicU64::new(0)),
+    ));
+
+    let session = log
+        .official_session(crate::domain::SessionStatus::Idle, None)
+        .await
+        .expect("persisted snapshot");
+    assert_eq!(session.agent.id, "agent_saved");
+    assert_eq!(session.agent.name.as_deref(), Some("Saved"));
+    assert_eq!(session.agent.model, "saved-model");
+    assert_eq!(
+        session.agent.instructions.as_deref(),
+        Some("saved instructions")
+    );
+    assert_eq!(session.agent.tools.len(), 1);
+    assert_eq!(session.agent.tools[0].server_label, "saved-mcp");
+
+    // An unreadable row yields no snapshot: the caller keeps the turn terminal
+    // and does not fabricate a `root` session.
+    memory
+        .swarm_delete_session("agent-1")
+        .await
+        .expect("delete");
+    assert!(log
+        .official_session(crate::domain::SessionStatus::Idle, None)
+        .await
+        .is_none());
+}

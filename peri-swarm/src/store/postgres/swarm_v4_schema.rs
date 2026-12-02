@@ -55,10 +55,30 @@ AND(jsonb_typeof((agent_json -> 'multi_agent'::text))='object'::text)\
 AND(jsonb_typeof((agent_json -> 'compaction'::text))='object'::text)\
 AND(jsonb_typeof((agent_json -> 'experimental'::text))='object'::text)))";
 
+/// Ignore whitespace outside SQL string literals. Literal content is
+/// significant: without this, `'root'` and `'r oot'` would normalize alike and
+/// a drifted CHECK could pass verification. A doubled quote (`''`) is an
+/// escaped quote, not the end of the literal.
 fn compact(text: &str) -> String {
-    text.chars()
-        .filter(|character| !character.is_whitespace())
-        .collect()
+    let mut compacted = String::with_capacity(text.len());
+    let mut in_literal = false;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\'' {
+            if in_literal && characters.peek() == Some(&'\'') {
+                compacted.push('\'');
+                compacted.push(characters.next().expect("peeked quote"));
+                continue;
+            }
+            in_literal = !in_literal;
+            compacted.push(character);
+            continue;
+        }
+        if in_literal || !character.is_whitespace() {
+            compacted.push(character);
+        }
+    }
+    compacted
 }
 
 /// Refuse a partially hand-added v4 object instead of adopting it.
@@ -251,4 +271,30 @@ pub(super) async fn verify_index(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact;
+
+    #[test]
+    fn compact_ignores_whitespace_only_outside_string_literals() {
+        assert_eq!(
+            compact("CHECK ((agent_id <> 'root'::text))"),
+            compact("CHECK((agent_id<>'root'::text))")
+        );
+        assert_eq!(
+            compact("CHECK (name = 'a b')"),
+            compact("CHECK(name='a b')")
+        );
+        // Whitespace inside a literal is data: the drifted CHECK must differ.
+        assert_ne!(compact("'root'"), compact("'r oot'"));
+        assert_ne!(compact("CHECK (name = 'a b')"), compact("CHECK(name='ab')"));
+    }
+
+    #[test]
+    fn compact_treats_a_doubled_quote_as_an_escape() {
+        assert_eq!(compact("CHECK (x = 'it''s')"), compact("CHECK(x='it''s')"));
+        assert_ne!(compact("CHECK (x = 'it''s')"), compact("CHECK(x='its')"));
+    }
 }

@@ -366,32 +366,24 @@ impl InMemorySwarmService {
             _ => return,
         };
         if opened {
-            let session = match self
+            // Align with the actor reader: a missing or unreadable row only
+            // suppresses the `session.in_progress` snapshot. The turn frames
+            // below stay so the client still sees the terminal state; a
+            // fabricated `root` agent would misreport the frozen identity.
+            match self
                 .official_session(logical_id, SessionStatus::InProgress, None)
                 .await
             {
-                Ok(session) => session,
-                Err(error) => {
-                    tracing::warn!(
-                        logical_id = logical_id.as_str(),
-                        error = %error,
-                        "official session.in_progress snapshot was not readable"
-                    );
-                    OfficialSession::new(
-                        logical_id.as_str(),
-                        SessionStatus::InProgress,
-                        0,
-                        0,
-                        None,
-                        None,
-                        None,
-                    )
-                }
-            };
-            self.broadcast(
-                logical_id.as_str(),
-                StreamEvent::Official(OfficialEvent::session_in_progress(&turn_id, session)),
-            );
+                Ok(session) => self.broadcast(
+                    logical_id.as_str(),
+                    StreamEvent::Official(OfficialEvent::session_in_progress(&turn_id, session)),
+                ),
+                Err(error) => tracing::warn!(
+                    logical_id = logical_id.as_str(),
+                    error = %error,
+                    "official session.in_progress snapshot was not readable; omitting the frame"
+                ),
+            }
             self.broadcast(
                 logical_id.as_str(),
                 StreamEvent::Official(OfficialEvent::turn_created(

@@ -12,6 +12,7 @@ mod in_memory;
 pub(crate) mod official_items;
 #[path = "replay.rs"]
 mod replay;
+pub(crate) mod session_agent;
 pub(crate) mod session_vaults;
 pub(crate) mod subagents;
 pub(crate) mod templates;
@@ -20,9 +21,9 @@ pub(crate) mod usage;
 pub use in_memory::{InMemorySwarmService, ServiceCall, ServiceConfig, TurnPolicy};
 #[cfg(test)]
 pub(crate) use replay::{classify_row, ReplayTurn, RowFrame};
+pub use replay::{replay_backlog, resolve_window_after};
 pub(crate) use replay::{
-    replay_backlog, resolve_window_after, settle_orphan_approvals, turn_at_cursor, user_opens_turn,
-    TURN_LOOKBACK_LIMIT,
+    settle_orphan_approvals, turn_at_cursor, user_opens_turn, TURN_LOOKBACK_LIMIT,
 };
 
 use std::collections::BTreeMap;
@@ -74,6 +75,9 @@ pub struct CreateSessionCommand {
     /// same key records no second user item and opens no second turn; `None`
     /// keeps the best-effort semantics of an interactive create.
     pub initial_input_id: Option<String>,
+    /// Saved-agent selector resolved against the registry inside the session
+    /// owner. `None` keeps the historical inline/root create.
+    pub saved_agent: Option<crate::domain::SavedAgentSelection>,
     pub environment: EnvironmentKind,
     /// Caller-supplied hosted environment id (`environment.environment_id`).
     /// Only meaningful with [`EnvironmentKind::OpenAiHosted`]; an omitted id

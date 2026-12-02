@@ -152,7 +152,7 @@ fn the_session_identity_guard_compares_root_and_cwd() {
     assert!(INSERT_SESSION_SQL.contains("agent_id, agent_json"));
     assert!(SELECT_SESSION_SQL.contains("agent_id, agent_json"));
     for order in [ItemOrder::Asc, ItemOrder::Desc] {
-        assert!(session_list_sql(order, 0).contains("agent_id, agent_json"));
+        assert!(session_list_sql(order, false, 0).contains("agent_id, agent_json"));
     }
     // The plain insert has no conflict clause: a duplicate identity is a Conflict.
     assert!(!INSERT_SESSION_SQL.contains("ON CONFLICT"));
@@ -195,7 +195,7 @@ fn item_pages_group_by_item_not_by_row() {
 
 #[test]
 fn the_metadata_filter_compares_key_and_value_as_text() {
-    let sql = session_list_sql(ItemOrder::Asc, 2);
+    let sql = session_list_sql(ItemOrder::Asc, false, 2);
     assert!(
         sql.contains("jsonb_each_text(s.metadata_json::jsonb) m(key, value)"),
         "{sql}"
@@ -207,11 +207,35 @@ fn the_metadata_filter_compares_key_and_value_as_text() {
 }
 
 #[test]
+fn the_agent_filter_is_an_exact_bound_equality() {
+    let plain = session_list_sql(ItemOrder::Asc, false, 1);
+    assert!(plain.contains("m.key = $3 AND m.value = $4"), "{plain}");
+    assert!(!plain.contains("s.agent_id"), "{plain}");
+
+    let filtered = session_list_sql(ItemOrder::Desc, true, 1);
+    assert!(filtered.contains("AND s.agent_id = $3"), "{filtered}");
+    assert!(
+        filtered.contains("m.key = $4 AND m.value = $5"),
+        "{filtered}"
+    );
+    assert!(filtered.contains("s.logical_id < $1"), "{filtered}");
+    assert!(
+        filtered.contains("ORDER BY s.logical_id DESC LIMIT $2"),
+        "{filtered}"
+    );
+    assert!(placeholders(&filtered).iter().all(|index| *index <= 5));
+
+    let unfiltered = session_list_sql(ItemOrder::Desc, false, 0);
+    assert!(!unfiltered.contains("s.agent_id"), "{unfiltered}");
+    assert!(placeholders(&unfiltered).iter().all(|index| *index <= 2));
+}
+
+#[test]
 fn session_lists_honour_the_requested_order_and_cursor() {
-    let asc = session_list_sql(ItemOrder::Asc, 0);
+    let asc = session_list_sql(ItemOrder::Asc, false, 0);
     assert!(asc.contains("s.logical_id > $1"), "{asc}");
     assert!(asc.contains("ORDER BY s.logical_id ASC"), "{asc}");
-    let desc = session_list_sql(ItemOrder::Desc, 0);
+    let desc = session_list_sql(ItemOrder::Desc, false, 0);
     assert!(desc.contains("s.logical_id < $1"), "{desc}");
     assert!(desc.contains("ORDER BY s.logical_id DESC"), "{desc}");
 }

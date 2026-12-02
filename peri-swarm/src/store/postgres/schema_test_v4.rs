@@ -1,7 +1,10 @@
 //! v4 session agent snapshot migration (real PostgreSQL, `#[ignore]`d).
 //!
+//! Every case uses the strict fixture: without `PERI_TEST_POSTGRES_URL` an
+//! explicit run fails instead of passing as a skip.
+//!
 //! Run with an isolated DSN:
-//! `cargo test -p peri-swarm --lib -- --ignored store::postgres::schema::tests::migration::v4`
+//! `cargo test -p peri-swarm --lib -- --ignored store::postgres::schema::tests::v4`
 
 use super::super::{
     create_v1_schema, swarm_v3_schema, swarm_v4_schema, vault_schema, PIN_VERSION_SQL,
@@ -78,9 +81,7 @@ async fn constraint_exists(fixture: &TestSchema, name: &str) -> bool {
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn fresh_open_installs_v4_and_verify_only_does_not_change_schema() {
-    let Some(fixture) = TestSchema::create().await else {
-        return;
-    };
+    let fixture = TestSchema::create_required().await;
     let store = fixture.store().await;
     assert_eq!(
         fixture.meta().await,
@@ -107,9 +108,7 @@ async fn fresh_open_installs_v4_and_verify_only_does_not_change_schema() {
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn v1_v2_v3_backfill_root_with_mcp_and_preserve_existing_rows() {
     for version in [1, 2, 3] {
-        let Some(fixture) = TestSchema::create().await else {
-            return;
-        };
+        let fixture = TestSchema::create_required().await;
         match version {
             1 => install_v1(&fixture).await,
             2 => install_v2(&fixture).await,
@@ -191,12 +190,10 @@ async fn v1_v2_v3_backfill_root_with_mcp_and_preserve_existing_rows() {
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn concurrent_v3_opens_backfill_and_advance_once() {
-    let Some(fixture) =
-        TestSchema::create_with_options(Some("-c default_transaction_isolation=repeatable\\ read"))
-            .await
-    else {
-        return;
-    };
+    let fixture = TestSchema::create_with_options_required(Some(
+        "-c default_transaction_isolation=repeatable\\ read",
+    ))
+    .await;
     install_v3(&fixture).await;
     let expected = session("legacy", "/workspace");
     let pool = fixture.pool().await;
@@ -253,9 +250,7 @@ async fn concurrent_v3_opens_backfill_and_advance_once() {
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn version_write_failure_rolls_back_v4_columns_data_and_index() {
-    let Some(fixture) = TestSchema::create().await else {
-        return;
-    };
+    let fixture = TestSchema::create_required().await;
     install_v3(&fixture).await;
     let expected = session("legacy", "/workspace");
     let pool = fixture.pool().await;
@@ -300,19 +295,17 @@ async fn version_write_failure_rolls_back_v4_columns_data_and_index() {
     fixture.close().await;
 }
 
-async fn fresh_v4_fixture() -> Option<TestSchema> {
-    let fixture = TestSchema::create().await?;
+async fn fresh_v4_fixture() -> TestSchema {
+    let fixture = TestSchema::create_required().await;
     fixture.store().await.close().await.expect("install v4");
-    Some(fixture)
+    fixture
 }
 
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn reserved_or_drifted_v4_objects_fail_closed() {
     // A missing derived index is repaired by a normal open.
-    let Some(fixture) = fresh_v4_fixture().await else {
-        return;
-    };
+    let fixture = fresh_v4_fixture().await;
     fixture
         .execute("DROP INDEX swarm_sessions_by_agent_id")
         .await;
@@ -335,9 +328,7 @@ async fn reserved_or_drifted_v4_objects_fail_closed() {
             "missing or invalid index: swarm_sessions_by_agent_id",
         ),
     ] {
-        let Some(fixture) = fresh_v4_fixture().await else {
-            return;
-        };
+        let fixture = fresh_v4_fixture().await;
         fixture.execute(break_shape).await;
         let error = SwarmStateStore::open(&fixture.config())
             .await
@@ -364,9 +355,7 @@ async fn reserved_or_drifted_v4_objects_fail_closed() {
             "reserved v4 session agent object",
         ),
     ] {
-        let Some(fixture) = TestSchema::create().await else {
-            return;
-        };
+        let fixture = TestSchema::create_required().await;
         install_v3(&fixture).await;
         let error = {
             // The migration itself must refuse the pre-existing object.
@@ -387,9 +376,7 @@ async fn reserved_or_drifted_v4_objects_fail_closed() {
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn v4_snapshot_round_trips_typed_attributes_and_rejects_bad_json() {
-    let Some(fixture) = fresh_v4_fixture().await else {
-        return;
-    };
+    let fixture = fresh_v4_fixture().await;
     let store = fixture.store().await;
     let mut expected = session("saved", "/workspace");
     expected.agent_id = "agent_saved".to_owned();

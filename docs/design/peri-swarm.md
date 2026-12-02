@@ -17,9 +17,13 @@
 > [active issue](../../spec/issues/2026-11-28-swarm-agents-automations-templates.md)。
 >
 > Saved Agent 会话（状态库 v4）：`swarm_sessions` 的 `agent_id`/`agent_json` 快照与
-> 11 键 `SessionAgentResource` 投影已实现，JSON 与 SSE 共用同一投影；v1/v2/v3→v4
-> 回填 `root`。真实 PostgreSQL `--ignored store::postgres`（42 项）已在临时 role/db
-> 通过。`sessions.create.agent_id`、`agent_id` 过滤与 automation 接线尚待后续切片。
+> 11 键 `SessionAgentResource` 投影已实现，JSON、list、SSE、actor live 帧与 replay
+> 共用同一投影；v1/v2/v3→v4 回填 `root`。`POST /v1/agents/sessions` 接受顶层
+> `agent_id` 与 inline 覆盖，同 logical ID 的 attach/identity_conflict、按快照
+> `agent_id` 的真实列表过滤、以及只改会话本地有效配置的 POST update 已接入。
+> C1+C2 的真实 PostgreSQL `--ignored store::postgres`（44 项）已在临时 role/db 通过，
+> 覆盖 v4 迁移、会话快照、按 `agent_id` 的过滤/游标与 EXPLAIN 观察。
+> automation 投递使用同一快照选择器留待 C3 切片。
 
 Peri Swarm 是服务端部署的实现主线，不是生产就绪声明：Rivet actor 接线、会话托管与沙箱编排由本 crate 唯一实现。
 早期试验性 TS 适配层（`npm-packages/peri-rivet`、`npm-packages/agent-builder`）已于
@@ -195,29 +199,40 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
   hasMore, nextCursor}`，官方 `CursorPage` 可用最后一项的 `id` 自动翻页。
   `metadata[k]=v` 最多 16 对、key 1..=64 字符、value ≤512 字符，全部精确匹配；
   `cursor` 等未知查询参数、越界 limit 与畸形 order 都是 `400 invalid_query`。
-- `agent_id` 过滤按网关唯一的根 agent 约定：所有会话的根 agent 都是 `root`
-  （与官方 turn/session 帧的 `agent.id` 相同），因此 `agent_id=root` 返回全部，
-  其他值返回空页而不是静默忽略。
+- `agent_id` 过滤是**快照身份的精确相等**，不做 trim、前缀或大小写折叠，也不查
+  注册表：省略 → 全部会话；`agent_id=root` → 只有 inline/legacy 根会话；
+  未知或已删除的保存 ID → 无匹配时 `200` 空页、有已固化快照时仍命中；
+  `agent_id=`（空串）→ 空页，绝不等同于省略。含控制字符（含 NUL）的值在绑定前
+  `400 invalid_query`（`details.field="agent_id"`）。PostgreSQL 在有过滤时把
+  `AND s.agent_id = $3` 放进与 `after` keyset、metadata AND、`limit+1` 相同的
+  语句，参数编号连续顺延；索引为 `(agent_id, logical_id)`。
 - 每个会话行持久化创建时解析的 Agent 快照：`swarm_sessions.agent_id` 是身份，
   `agent_json` 只存 `name/reasoning/text/service_tier/multi_agent/compaction/experimental`，
   而 `model`/`instructions`/`mcp_json` 仍是各自列的唯一存储。官方 `agent` 资源
   （`id,name,model,reasoning,text,service_tier,instructions,tools,multi_agent,compaction,experimental`
-  共 11 键）只从该行投影，JSON 与 SSE 共用同一函数；工具只回显公开传输与
+  共 11 键）只从该行投影，JSON、list、SSE、actor live 帧与 replay 共用
+  `SwarmSessionRow::agent_resource()`；工具只回显公开传输与
   `allowed_tools`，不回显 headers、凭据或审批声明。v4 之前的行回填 `root`，
-  注册表后续改名或删除不改变已建会话。
+  注册表后续改名、不可用或删除不改变已建会话。
 - `sessions.update` 以官方 `SessionUpdateParams` 为输入：`agent.model` 写 `model`
   （官方 model 是 string；显式 `null` 返回 `400 invalid_request`，
-  `details.field="agent.model"`），`agent.tools` 走与 create 相同的 MCP 规范化
-  （`null`/`[]` 清空），`metadata` 整体替换（`null` 或 `{}` 清空），
-  `prompt_cache_options` 整体替换（`null` 清空，`{}` 使用官方默认 `30m`）。省略字段保持不变。`review`、
-  `agent.reasoning`、`agent.service_tier` 没有本地映射，显式 `400 invalid_request`
-  （`details.field` 指向官方字段），不静默接受。`agent.instructions` 是显式接收但
-  只写一次的字段：任何形式（字符串、`null`、对象）→ `422 unsupported_contract`
+  `details.field="agent.model"`），`agent.tools` 走与 create 相同的 MCP 规范化与
+  可应用性检查（`null`/`[]` 清空），`metadata` 整体替换（`null` 或 `{}` 清空），
+  `prompt_cache_options` 整体替换（`null` 清空，`{}` 使用官方默认 `30m`）。省略字段保持不变。
+  保存 Agent 会话的更新只改**会话本地有效配置**（`model`/`tools`，与快照同一提交点），
+  不改保存定义，也不改 `id`/`name`/`instructions`；metadata、prompt cache 或仅 Vault
+  的 patch 不挪动快照身份。`review` 保持既有拒绝。`agent.reasoning`、`agent.service_tier`
+  形状合法（含 `null` 重置意图）时是 `422 unsupported_contract`
+  （`details.param` 分别指向字段，reason 为 `reasoning_policy_unavailable`/
+  `service_tier_unavailable`）；非法形状仍是精确的 `400`。`agent.instructions` 是显式
+  接收但只写一次的字段：任何形式（字符串、`null`、对象）→ `422 unsupported_contract`
   （`details.field="agent.instructions"`、
   `details.reason="frozen_at_session_create"`），不静默忽略、也不重写创建期快照；
-  创建时同 `logicalId` 携带不同 instructions 仍是 `409 identity_conflict`。model 或
-  MCP tools 变化会停止当前 ACP host；下一次交互按新配置重新 attach，避免返回一个
-  下一轮不会使用的旧配置。
+  创建时同 `logicalId` 携带不同 instructions 仍是 `409 identity_conflict`。顶层或嵌套的
+  `agent_id`、`agent.id`、`agent.name` 是 `400 unknown_field`（换绑字段钉住
+  `details.field`），`agent.text`/`multi_agent`/`compaction`/`experimental` 沿用未知字段
+  信封。model 或 MCP tools 变化会停止当前 ACP host；下一次交互按新配置重新 attach，
+  避免返回一个下一轮不会使用的旧配置。
 - 官方 `update(sessionID, body?: SessionUpdateParams | null | undefined)`
   （`sessions.d.ts:76`）允许省略 body：官方 SDK 省略时发送 `{}`（`application/json`），
   只有显式 `null` 才不发 body 也不发 content-type。网关把「无 body」（含无
@@ -631,6 +646,57 @@ stray opener。判定依据是进程内在途 turn（`is_running`/`has_open_turn
 `created=false`。行状态语义：`creating` 表示身份已持久化但 Peri 会话尚未确认，
 `idle`/`running` 表示 host 已就绪；`creating` 不是「创建失败」，而是可重试的中间态。
 
+**保存 Agent 的交互式创建**：顶层 `agent_id` 是唯一入口，`agent.agent_id`、
+`agent.id`、`agent.name` 不是创建字段（精确到嵌套路径的 `400 unknown_field`）。
+`agent_id` 只在提供时校验：必须是字符串，非 `null`/非字符串、空串、超过 64 字符或
+含控制字符 → `400 invalid_input`（`details.field="agent_id"`）；区分大小写、原样匹配，
+`agent_id="root"` 按“不存在的保存 Agent”处理。首次创建时会话 owner 通过同一个
+`SwarmStore::swarm_agents()` 读取一次定义，与 inline `agent` 覆盖合并后才写入
+`model`/`instructions`/`mcp_json` 与 `agent_id`/`agent_json` 快照；读路径不再查询注册表。
+未命中 → `404 unknown_agent`（`details.field="agent_id"`、`received` 为请求 ID）；
+store/get 失败 → `503 registry_unavailable`（`details.operation="get_agent"`，端口未装配
+为 `"agents"`），不回落 inline 定义。
+
+- `agent_id` 与 inline `agent` 可同时给出，不互斥：绑定 `id`/`name` 来自 `AgentRow`，
+  inline 只覆盖本会话的官方 `SessionAgentConfigParam` 字段。覆盖用
+  `Keep/Clear/Set`：省略继承；`instructions:null` 清空；`tools:null` 或 `[]` 清空；
+  `reasoning/text/service_tier/multi_agent/compaction:null` 回默认；`compaction:{}`
+  等于 blocking；`experimental:{}` 保持、`time_awareness:false` 显式覆盖、
+  `experimental:null` 非法；`model:null` 非法。语法有效后只检查最终配置，因此可以清掉
+  一个保存但不可执行的设置。`tools` 的 inline 覆盖按请求原样写入会话行：
+  `allowed_tools` 的数组/过滤对象、`require_approval` 与 Peri 扩展 `defer_loading`
+  都保留，不经过 `PersistedAgentTool` 往返。公开投影仍只回显历史字符串数组形式，
+  过滤对象投影为 `null`，且从不发布 `require_approval`/`defer_loading`。
+- 带 `agent_id` 时出现任一 legacy 顶层 `model`/`instructions`/`tools`（含显式 `null`）
+  → `422 unsupported_contract`（`details.param` 为该顶层字段，
+  `reason="legacy_agent_alias_with_agent_id"`）。无 `agent_id` 的旧路径保持兼容：
+  inline `agent`、历史顶层字段、flat/nested 冲突规则（工具两边非空但不同时
+  `400 invalid_input`），`agent:null` 按省略处理。
+- 可应用性与 automation 共用 `service::agents::ensure_agent_applicable`：交互路径前缀
+  `agent`，automation 为 `target.agent`。`multi_agent.enabled=true`、非默认
+  reasoning/text/service_tier、异步 compaction、time awareness、非 MCP 工具、stdio、
+  `credential_id`、`connection_origin="environment"`、非空 `request_metadata`、
+  `required=true` 分别以既有的 `422 unsupported_contract`/`unsupported_tool` 拒绝；
+  `allowed_tools` 是例外：本部署只转发历史声明、不执行过滤（§5.1），因此保持原有解析
+  与转发，不做 fail-closed。HTTP 层只解析形状与 tri-state，判定表只有一份。
+  拒绝发生在成功 SSE 响应、状态行/环境绑定写入、会话行与首条输入受理之前。
+  纯本地的形状校验（`logicalId`、agent/inline `tools`、`metadata`、
+  `prompt_cache_options`、initial input、`environment`）在 `resolve_cwd` 之前完成，
+  因此这些 4xx 不会创建 `<workspaceRoot>/<logicalId>` 目录。注册表查询发生在
+  `resolve_cwd` 之后（服务内解析 saved agent），所以 `404 unknown_agent` 与
+  `503 registry_unavailable` 可能已留下该目录；本部署不为它们新增 gateway 预查。
+
+**同 logical ID 的 attach**：先读已有行。无引用视为 `root`；与已有保存 ID 不同（任一
+方向）→ `409 identity_conflict`（`details.field="agent_id"`）。顶层 `agent_id:"root"`
+不是 attach 选择器：即使已有 root 行也返回 `404 unknown_agent`，不会把该行当作保存
+Agent 快照。同保存 ID 不重读注册表：
+省略的覆盖字段以会话当前持久配置为准，显式覆盖先验证、再与该行比较、不执行更新；
+`instructions`/`tools` 等差异 → `409 identity_conflict`
+（`details.field="agent.instructions"`/`"agent.tools"` 等），模型差异沿用
+`400 model_not_supported`。注册表后续改名、不可用或删除不改变已建会话；并发首次创建
+的胜方快照不被重写，败方沿既有冲突/`creating` 对账路径重读后重试。commit-unknown 时
+若行已提交，按该行做 attach 判定，不用候选新定义覆盖。
+
 ### 4.4 幂等语义
 
 - 输入受理需要稳定 `inputId`。原生 body 的 `inputId` 必须是 UUID；`Idempotency-Key`
@@ -754,7 +820,11 @@ logicalEnvId。早期持久行即使为 `none` 存过 logical id，投影时也�
 
 会话投影同时携带官方默认字段：`required_actions`（当前待办，通常为 `[]`）、
 `vault_ids`（持久挂载的公开 Vault ID，未挂载为 `[]`；不代表这些 Vault 仍存在）、
-`error=null`。`usage` 在 `sessions.retrieve`（以及 create/update 的
+`error=null`。所有携带会话对象的帧——create 的官方 `agent.session.created` 与自定义
+`session`、live 的 `in_progress`/`idle`/`failed`/`requires_action`、以及
+`OfficialReplay`——都用同一 `agent` 快照，包括完整的 `tools` 列表；它们不查询注册表、
+不补默认字段。行读不到或已损坏时，REST/replay 按既有 store error 失败；已提交的 live
+响应保留 turn 终态与既有错误帧，不伪造 `root` 会话快照。`usage` 在 `sessions.retrieve`（以及 create/update 的
 回读）上聚合该会话的持久 turn：token 计数相加，`context_*`/`model` 取最新观测，
 `calls` 为观测到的 LLM 调用数；没有任何带观测的 turn 时为 `null`，只有 context 的
 turn 不产生 token 键。`sessions.list` 不逐会话扫描 turn，保持 `usage:null`，避免列表
@@ -1133,8 +1203,9 @@ Vaults 由 `peri-swarm/src/vaults`（领域、加密、快照）与 `src/http/va
 
 ### 4.9 Agents 注册表
 
-`/v1/agents` 是保存的 Agent 定义注册表。`sessions.create` 的 `agent` 仍按 §4.3 的 inline
-配置处理，**不**读取该注册表；保存的 agent 只经 automation `new_session` 生效（§4.11）。
+`/v1/agents` 是保存的 Agent 定义注册表。`sessions.create` 的 inline `agent` 仍按 §4.3
+处理且不读取注册表；顶层 `agent_id` 则由会话 owner 读取一次该注册表并固化快照
+（§4.3，C2 切片）。automation `new_session` 的同一接线留待 C3（§4.11）。
 ID 由服务端生成 `agent_<uuidv7>`，`created_at`/`updated_at` 为 Unix 秒。
 
 - **创建**：接受官方全部字段并一次性 resolve 默认：`multi_agent` disabled 或
@@ -1275,6 +1346,8 @@ invocation，否则 `404 unknown_automation_invocation`。响应含
 
 - 每条声明映射为 `{type:"http", name:server_label, url:server_url, headers}`；
   `require_approval`、`allowed_tools` 与扩展字段进入该条目的 `_meta`。
+  `allowed_tools` 只是转发给宿主的**历史声明**，本部署不据此做工具授权或过滤；
+  保存 Agent 的同名声明同样只进入快照与转发，不能被当作已执行的 allowlist。
 - `defer_loading` 是 **Peri 扩展**（官方 `AgentToolResourceMcp` 没有该字段，只有
   `function` 工具上有）：`false` 把该 server 的全部工具提升为 direct，省略或
   `true` 保持 deferred（只能经 ToolSearch/ToolInvoke）。`null`/非布尔在 HTTP 层
@@ -1532,7 +1605,9 @@ Bun：
 22. **Agents / Templates / Automations**：本机单元与 HTTP 契约覆盖 CRUD、cron/DST、
     claim/lease 与失败映射；真实 PostgreSQL 迁移（v1→3、v2→3）与 `--ignored store::postgres`
     26 项已在临时 role/db 上通过；未跑官方 SDK、SIGTERM 排空或多副本实机。`Idempotency-Key`
-    接受但不重放；`sessions.create` 的 `agent.agent_id` 未支持（`400 unknown_field`）；
+    接受但不重放。Saved Agent 会话（C2）已支持顶层 `agent_id`、inline 覆盖、attach
+    冲突、快照过滤与 POST update；嵌套 `agent.agent_id` 不是创建字段（按决策保持
+    `400 unknown_field`）。automation 投递使用同一快照选择器仍待 C3。
     模板只登记、不应用，引用仍 422；目标会话失败的暂停只在投递时检测，无后台 watcher。
     `bootstrap.rs` 当前 1044 行（计划记录基线 1018），超过 1000 行，未在本轮重构。
 

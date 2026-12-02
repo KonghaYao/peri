@@ -23,7 +23,8 @@ use super::*;
 ///   replicas read the same PostgreSQL databases"; it is **not** "two hosts",
 ///   and it says nothing about a multi-node engine or TLS.
 /// - because the deployment is process-wide, run this test alone in its own
-///   process: `--test it --ignored --exact rivet_actor_test::<this name>`.
+///   process: `--test it --ignored --exact
+///   rivet_actor_test::replica_tests::<this name>`.
 #[ignore = "requires a local Rivet engine; run alone with --ignored --exact"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_attaching_registry_recovers_actors_started_by_the_spawning_registry() {
@@ -37,7 +38,7 @@ async fn an_attaching_registry_recovers_actors_started_by_the_spawning_registry(
         peri_swarm::actor::deployment::current_deployment().is_none(),
         "a swarm deployment is already installed: this process-wide state belongs to another \
          test. Run this test alone: --test it --ignored --exact \
-         rivet_actor_test::an_attaching_registry_recovers_actors_started_by_the_spawning_registry"
+         rivet_actor_test::replica_tests::an_attaching_registry_recovers_actors_started_by_the_spawning_registry"
     );
 
     let (base_url, stub) = start_stub().await;
@@ -87,6 +88,7 @@ async fn an_attaching_registry_recovers_actors_started_by_the_spawning_registry(
             prompt_cache_options: Default::default(),
             initial_input: Some("hello".to_owned()),
             initial_input_id: None,
+            saved_agent: None,
             environment: EnvironmentKind::None,
             environment_id: None,
             vault_ids: peri_swarm::vaults::session::VaultIds::Keep,

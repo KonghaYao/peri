@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::agents::{
-    AgentReasoning, AgentText, Compaction, Experimental, McpConnectionOrigin, MultiAgent,
-    ServiceTier,
+    AgentReasoning, AgentText, Compaction, Experimental, ExperimentalPatch, McpConnectionOrigin,
+    MultiAgent, ServiceTier,
 };
 use super::mcp::McpToolSpec;
+use super::patch::UpdateField;
 
 /// Identity of the root session, which has no saved-agent reference.
 pub const SESSION_AGENT_ROOT_ID: &str = "root";
@@ -27,6 +28,9 @@ pub const SESSION_AGENT_ROOT_ID: &str = "root";
 /// a missing key is a corrupt row rather than a default.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionAgentAttributes {
+    /// Required like every other key: a missing `name` is a corrupt row, while
+    /// an explicit `null` is the root session's normal value.
+    #[serde(deserialize_with = "deserialize_required_name")]
     pub name: Option<String>,
     pub reasoning: AgentReasoning,
     pub text: AgentText,
@@ -34,6 +38,15 @@ pub struct SessionAgentAttributes {
     pub multi_agent: MultiAgent,
     pub compaction: Compaction,
     pub experimental: Experimental,
+}
+
+/// Distinguish a missing `name` (rejected by the derive) from an explicit
+/// `null` (decoded as `None`).
+fn deserialize_required_name<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
 }
 
 /// Official `AgentToolResource` discriminator.
@@ -174,6 +187,106 @@ impl SessionAgentResource {
             &[],
             instructions,
         )
+    }
+}
+
+/// Internal origin of a [`SavedAgentSelection`].
+///
+/// It selects the diagnostic path prefix of the applicability matrix: an
+/// interactive session names the field `agent...`; an automation names
+/// `target.agent...`. It is never accepted from a caller.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSelectionSource {
+    #[default]
+    Http,
+    Automation,
+}
+
+impl AgentSelectionSource {
+    /// Fixed prefix of every rejection produced while applying this selection.
+    #[must_use]
+    pub fn path_prefix(self) -> &'static str {
+        match self {
+            Self::Http => "agent",
+            Self::Automation => "target.agent",
+        }
+    }
+}
+
+/// Session-local overrides of a saved agent (`SessionAgentConfigParam`).
+///
+/// Every field keeps the official tri-state: omitted inherits the saved
+/// definition, `null` resets to the deployment default (or clears a nullable
+/// field) and a value replaces the whole object/array. `experimental` merges by
+/// key instead of replacing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAgentOverrides {
+    #[serde(default, skip_serializing_if = "UpdateField::is_keep")]
+    pub model: UpdateField<String>,
+    #[serde(default, skip_serializing_if = "UpdateField::is_keep")]
+    pub instructions: UpdateField<String>,
+    #[serde(default, skip_serializing_if = "UpdateField::is_keep")]
+    pub tools: UpdateField<Vec<McpToolSpec>>,
+    #[serde(default, skip_serializing_if = "UpdateField::is_keep")]
+    pub reasoning: UpdateField<AgentReasoning>,
+    #[serde(default, skip_serializing_if = "UpdateField::is_keep")]
+    pub text: UpdateField<AgentText>,
+    #[serde(default, skip_serializing_if = "UpdateField::is_keep")]
+    pub service_tier: UpdateField<ServiceTier>,
+    #[serde(default, skip_serializing_if = "UpdateField::is_keep")]
+    pub multi_agent: UpdateField<MultiAgent>,
+    #[serde(default, skip_serializing_if = "UpdateField::is_keep")]
+    pub compaction: UpdateField<Compaction>,
+    /// `experimental: {}` keeps the saved value; a provided key overrides it.
+    #[serde(default, skip_serializing_if = "experimental_patch_is_empty")]
+    pub experimental: ExperimentalPatch,
+}
+
+fn experimental_patch_is_empty(patch: &ExperimentalPatch) -> bool {
+    patch.time_awareness.is_none()
+}
+
+/// Typed selector crossing the gateway → Rivet actor boundary.
+///
+/// `overrides` is empty for an automation delivery; `source` only changes the
+/// diagnostic path prefix and is never a caller-supplied field.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedAgentSelection {
+    pub id: String,
+    #[serde(default)]
+    pub overrides: SessionAgentOverrides,
+    #[serde(default)]
+    pub source: AgentSelectionSource,
+}
+
+impl SavedAgentSelection {
+    /// Interactive create (`POST /v1/agents/sessions`) with inline overrides.
+    #[must_use]
+    pub fn http(id: impl Into<String>, overrides: SessionAgentOverrides) -> Self {
+        Self {
+            id: id.into(),
+            overrides,
+            source: AgentSelectionSource::Http,
+        }
+    }
+
+    /// Automation delivery: no overrides, automation diagnostic paths.
+    #[must_use]
+    pub fn automation(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            overrides: SessionAgentOverrides::default(),
+            source: AgentSelectionSource::Automation,
+        }
+    }
+
+    /// Diagnostics prefix of this selection (never `root`).
+    #[must_use]
+    pub fn path_prefix(&self) -> &'static str {
+        self.source.path_prefix()
     }
 }
 
