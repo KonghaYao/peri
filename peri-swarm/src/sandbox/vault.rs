@@ -30,21 +30,19 @@ mod frame;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 const CONTROL_PATH: &str = "/internal/v1/vault-sandboxes";
-// 与 Docker frozen install 交付的 SRT 补丁完全一致。
-const SRT_FINGERPRINT: &str =
-    include_str!("../../../npm-packages/peri-sandbox/scripts/srt-vault.sha256");
+use peri_sandbox_protocol::{SRT_FINGERPRINT, SRT_VERSION};
 
 type Result<T> = std::result::Result<T, VaultBridgeError>;
 
 #[derive(Clone)]
-pub(crate) struct BunVaultClient {
+pub(crate) struct NativeVaultClient {
     socket: PathBuf,
     bearer: HeaderValue,
     http: reqwest::Client,
     writer_directory: Option<Arc<std::fs::File>>,
 }
 
-impl BunVaultClient {
+impl NativeVaultClient {
     pub(crate) fn writer(mut self) -> Result<Self> {
         let directory = crate::actor::vault_drain::acquire_vault_writer(&self.socket)
             .map_err(|_| VaultBridgeError::StopUnconfirmed)?;
@@ -130,8 +128,8 @@ impl BunVaultClient {
             || state.provider != "linux-process-group"
             || state.boot_confirmed != Some(true)
             || !state.srt.available
-            || state.srt.version != "0.0.81"
-            || state.srt.fingerprint != SRT_FINGERPRINT.trim()
+            || state.srt.version != SRT_VERSION
+            || state.srt.fingerprint != SRT_FINGERPRINT
         {
             return Err(VaultBridgeError::Unavailable);
         }
@@ -378,7 +376,7 @@ fn checked_run(permit: &VaultPermit, reply: Operation) -> Result<Option<VaultRun
 }
 
 #[async_trait]
-impl VaultBridge for BunVaultClient {
+impl VaultBridge for NativeVaultClient {
     async fn validate(
         &self,
         domains: Option<&[String]>,
@@ -754,7 +752,7 @@ impl VaultBridge for BunVaultClient {
     }
 }
 
-impl BunVaultClient {
+impl NativeVaultClient {
     fn operation_request(&self, env: &str, operation_id: Uuid) -> Result<reqwest::RequestBuilder> {
         let request = self.request(Method::GET, env, "status")?;
         let url = Url::parse(&format!(

@@ -9,7 +9,7 @@
 # llm-gateway-config：一次性把 upstreams.json 渲染成 gateway.toml 与 settings.json
 # mock-upstream：自检用的假 OpenAI 上游，只在 tools profile 下运行
 # peri-swarm：网关二进制（HTTP API + 进程内 ACP Host），默认 2 个副本
-# peri-sandbox：独立、单副本的沙箱执行服务（Bun + SRT/bwrap），只走内网
+# peri-sandbox：独立、单副本的沙箱执行服务（Rust + 内嵌 SRT），只走内网
 # nginx：副本组前面的入口，负责 HTTP 负载转发与 SSE 透传
 
 name: ${COMPOSE_PROJECT_NAME:-peri-swarm}
@@ -235,7 +235,7 @@ services:
       OTEL_BSP_SCHEDULE_DELAY: "5000"
       OTEL_BLRP_SCHEDULE_DELAY: "5000"
       # 独立沙箱服务的容器网络地址；非 loopback，必须显式端口且使用 http。
-      PERI_SWARM_BUN_BASE_URL: http://peri-sandbox:8081
+      PERI_SWARM_SANDBOX_BASE_URL: http://peri-sandbox:8081
       # 显式承认非 loopback 的沙箱服务；只用于这个 Compose 内网。
       PERI_SWARM_BUN_ALLOW_NON_LOOPBACK: "1"
       # 与 peri-sandbox 的 PERI_SWARM_BUN_TOKEN 相同；这是 MCP 代理的 outer Bearer。
@@ -294,6 +294,7 @@ services:
     environment:
       # 容器内必须绑 0.0.0.0，否则 Compose 网络里的 peri-swarm 连不上。
       PERI_SWARM_BUN_BIND: 0.0.0.0:8081
+      PERI_SANDBOX_PUBLIC_BASE_URL: http://peri-sandbox:8081
       # 非 loopback 绑定的两个条件：显式 opt-in + 非空 token。
       PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK: "1"
       # 内部服务 token；peri-swarm 用同一个值作为 outer Bearer。
@@ -304,12 +305,11 @@ services:
       # socket 放在 <root>/<sandboxId>/home/tmp，路径超过 108 字节时 AF_UNIX
       # 绑定失败，沙箱无法启动。
       HOME: /var/lib/peri-sandbox
-      PERI_PATH: /usr/local/bin/peri
       PERI_SWARM_SANDBOXES_ROOT: /var/lib/peri-sandbox/s
       # 30 分钟没有代理请求就回收沙箱进程；工作区和绑定保留（0 关闭回收）。
       PERI_SWARM_IDLE_MS: ${PERI_SANDBOX_IDLE_MS:-1800000}
     volumes:
-      # HOME、bindings.json 和 <sandboxesRoot>/<sandboxId>/{workspace,home}。
+      # HOME、SQLite 登记 和 <sandboxesRoot>/<sandboxId>/{workspace,home}。
       - peri-sandbox-data:/var/lib/peri-sandbox
     expose:
       # 只给 Compose 内网；故意不写 ports，8081 不发布到宿主。

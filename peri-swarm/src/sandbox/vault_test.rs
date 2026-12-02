@@ -40,7 +40,7 @@ impl Exchange {
 }
 
 struct Fixture {
-    client: BunVaultClient,
+    client: NativeVaultClient,
     path: PathBuf,
     remaining: Arc<Mutex<VecDeque<Exchange>>>,
     valid: Arc<AtomicBool>,
@@ -62,7 +62,7 @@ impl Fixture {
         let listener = UnixListener::bind(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let authorization = Zeroizing::new(Uuid::new_v4().to_string());
-        let client = BunVaultClient::new(path.clone(), authorization.as_str()).unwrap();
+        let client = NativeVaultClient::new(path.clone(), authorization.as_str()).unwrap();
         let expected = client.bearer.clone();
         let remaining = Arc::new(Mutex::new(exchanges.into_iter().collect::<VecDeque<_>>()));
         let valid = Arc::new(AtomicBool::new(true));
@@ -172,7 +172,7 @@ fn handshake() -> Exchange {
         json!({
             "vault_runtime": 1, "bootId": boot(), "fenceEpoch": 0,
             "available": true, "provider": "linux-process-group", "providerSupported": true, "bootConfirmed": true,
-            "srt": { "available": true, "version": "0.0.81", "fingerprint": SRT_FINGERPRINT.trim() },
+            "srt": { "available": true, "version": SRT_VERSION, "fingerprint": SRT_FINGERPRINT },
         }),
     )
 }
@@ -231,7 +231,7 @@ async fn private_probe_requires_a_supported_provider_and_previous_boot_confirmat
                 "vault_runtime": 1, "bootId": boot(), "fenceEpoch": 0,
                 "available": true, "provider": "linux-process-group", "providerSupported": provider_supported,
                 "bootConfirmed": boot_confirmed,
-                "srt": { "available": true, "version": "0.0.81", "fingerprint": SRT_FINGERPRINT.trim() },
+                "srt": { "available": true, "version": SRT_VERSION, "fingerprint": SRT_FINGERPRINT },
             }),
         )
     };

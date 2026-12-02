@@ -1,6 +1,6 @@
 # peri-swarm-mini: one container for a single-node gateway.
 #
-#   * peri-swarm gateway (spawns the Rivet engine, PostgreSQL stores)
+#   * peri-swarm gateway (local Mini scheduler and PostgreSQL stores)
 #   * embedded PostgreSQL 17 through the bundled `pgx` binary
 #
 # Build from the repository root:
@@ -8,12 +8,6 @@
 
 ARG RUST_IMAGE=rust:1.99.0-bookworm
 ARG RUNTIME_IMAGE=debian:trixie-slim
-ARG RIVET_ENGINE_IMAGE=rivetdev/engine:latest
-
-# The engine binary only; the mini container runs it as a child of peri-swarm
-# (PERI_SWARM_RIVET_ENGINE_SPAWN=always) instead of a separate service.
-FROM ${RIVET_ENGINE_IMAGE} AS rivet-engine
-
 # ---------------------------------------------------------------------------
 # Gateway binary. Same patched dependency set as deploy/images/Dockerfile.
 # ---------------------------------------------------------------------------
@@ -24,6 +18,8 @@ RUN apt-get update \
         ca-certificates \
         cmake \
         curl \
+        git \
+        python3 \
         patch \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
@@ -34,7 +30,7 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    ./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm \
+    ./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features \
     && mkdir -p /out \
     && cp target/release/peri-swarm /out/
 
@@ -106,20 +102,15 @@ RUN apt-get update \
 
 COPY --from=build-peri-swarm /out/peri-swarm /usr/local/bin/peri-swarm
 COPY --from=build-pgx /out/pgx /usr/local/bin/pgx
-COPY --from=rivet-engine /usr/bin/rivet-engine /usr/local/bin/rivet-engine
 COPY deploy/peri-swarm-mini/entrypoint.sh /usr/local/bin/peri-swarm-mini-entrypoint.sh
 
 RUN chmod 0755 \
         /usr/local/bin/peri-swarm \
         /usr/local/bin/pgx \
-        /usr/local/bin/rivet-engine \
         /usr/local/bin/peri-swarm-mini-entrypoint.sh
 
 USER 10001:10001
 ENV HOME=/var/lib/peri-swarm-mini \
-    RIVET_ENGINE_BINARY_PATH=/usr/local/bin/rivet-engine \
-    RIVETKIT_ENGINE_AUTO_DOWNLOAD=0 \
-    PERI_SWARM_RIVET_ENGINE_SPAWN=always \
     PERI_SWARM_WORKSPACE_ROOT=/var/lib/peri-swarm-mini/workspace \
     PERI_SWARM_BIND=0.0.0.0:8080 \
     PERI_SWARM_BIND_ALLOW_NON_LOOPBACK=1 \

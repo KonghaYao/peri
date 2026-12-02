@@ -11,8 +11,20 @@ name = "peri-swarm"
 path = "src/main.rs"
 test = false
 
+[features]
+default = ["full"]
+full = [
+    "dep:rivetkit",
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry-http",
+    "dep:tracing-opentelemetry",
+]
+
 [dependencies]
 peri-time = { path = "../peri-time" }
+peri-sandbox-protocol = { path = "../peri-sandbox-protocol" }
 # S4 runtime boundary: only `src/actor/runtime/`, `src/store/remote.rs` and
 # the `bootstrap` process entry may import `peri-acp` / `peri-acp-types` /
 # `peri-resources` (design §1.2). The rest of the crate consumes their own
@@ -45,8 +57,8 @@ parking_lot.workspace = true
 # The async reqwest client plus the async-runtime processors are required:
 # the default batch processors cannot drive an async HTTP client (0.28 only
 # supports `reqwest-blocking-client` from their dedicated thread).
-opentelemetry = { version = "0.28", default-features = false, features = ["trace", "metrics", "logs"] }
-opentelemetry_sdk = { version = "0.28", default-features = false, features = [
+opentelemetry = { version = "0.28", default-features = false, optional = true, features = ["trace", "metrics", "logs"] }
+opentelemetry_sdk = { version = "0.28", default-features = false, optional = true, features = [
     "trace",
     "metrics",
     "logs",
@@ -55,7 +67,7 @@ opentelemetry_sdk = { version = "0.28", default-features = false, features = [
     "experimental_logs_batch_log_processor_with_async_runtime",
     "experimental_metrics_periodicreader_with_async_runtime",
 ] }
-opentelemetry-otlp = { version = "0.28", default-features = false, features = [
+opentelemetry-otlp = { version = "0.28", default-features = false, optional = true, features = [
     "http-proto",
     "reqwest-client",
     "trace",
@@ -66,11 +78,11 @@ opentelemetry-otlp = { version = "0.28", default-features = false, features = [
 # async `reqwest::Client`: RivetKit enables `reqwest-blocking-client` on the
 # same unified `opentelemetry-otlp` package, and 0.28's built-in client
 # selection then compiles neither branch (see `exporter::http::build_client`).
-opentelemetry-http = { version = "0.28", default-features = false }
-tracing-opentelemetry = { version = "0.29", default-features = false }
+opentelemetry-http = { version = "0.28", default-features = false, optional = true }
+tracing-opentelemetry = { version = "0.29", default-features = false, optional = true }
 # Pinned to the engine generation verified in `.peri/plans/env-probe.md`
 # (`Rivet 3.1.1`). 3.1.2-rc.1 is deliberately excluded.
-rivetkit = "=3.1.1"
+rivetkit = { version = "=3.1.1", optional = true }
 # `rivetkit-client` 3.1.1 exposes `ActorHandle::fetch` with reqwest 0.12 types;
 # the workspace pins 0.13 for other crates, so the actor transport names its own.
 reqwest = { version = "=0.12.28", default-features = false, features = ["stream"] }

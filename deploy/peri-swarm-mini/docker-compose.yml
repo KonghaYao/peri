@@ -24,7 +24,7 @@ services:
       PERI_SWARM_BIND: 0.0.0.0:8080
       PERI_SWARM_BIND_ALLOW_NON_LOOPBACK: "1"
       # hosted 会话的沙箱服务地址；Compose 内网 + 内部 Bearer。
-      PERI_SWARM_BUN_BASE_URL: http://peri-sandbox:8081
+      PERI_SWARM_SANDBOX_BASE_URL: http://peri-sandbox:8081
       PERI_SWARM_BUN_ALLOW_NON_LOOPBACK: "1"
       PERI_SWARM_BUN_TOKEN: ${PERI_SANDBOX_TOKEN:?set PERI_SANDBOX_TOKEN in .env}
     ports:
@@ -65,6 +65,7 @@ services:
     environment:
       # 容器内必须绑 0.0.0.0，否则 Compose 网络里的网关连不上。
       PERI_SWARM_BUN_BIND: 0.0.0.0:8081
+      PERI_SANDBOX_PUBLIC_BASE_URL: http://peri-sandbox:8081
       # 非 loopback 绑定的两个条件：显式 opt-in + 非空 token。
       PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK: "1"
       # 与网关的 PERI_SWARM_BUN_TOKEN 相同；这是 MCP 代理的 outer Bearer。
@@ -76,7 +77,7 @@ services:
       # 30 分钟没有代理请求就回收沙箱进程；工作区与绑定保留（0 关闭回收）。
       PERI_SWARM_IDLE_MS: ${PERI_SANDBOX_IDLE_MS:-1800000}
     volumes:
-      # HOME、bindings.json 和 <sandboxesRoot>/<sandboxId>/{workspace,home}。
+      # HOME、SQLite 登记 和 <sandboxesRoot>/<sandboxId>/{workspace,home}。
       - peri-sandbox-data:/var/lib/peri-sandbox
     expose:
       # 只给 Compose 内网；故意不写 ports，8081 不发布到宿主。

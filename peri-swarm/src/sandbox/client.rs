@@ -26,6 +26,8 @@ use url::Url;
 
 use crate::domain::{EnvironmentFilesWindow, OFFICIAL_WORKSPACE_ROOT};
 
+mod native;
+
 #[path = "seed.rs"]
 mod seed;
 pub(crate) use seed::SeededReservation;
@@ -321,6 +323,7 @@ pub struct BunSandboxClient {
     config: SandboxClientConfig,
     http: reqwest::Client,
     seed_http: Option<reqwest::Client>,
+    native_v1: bool,
 }
 
 impl std::fmt::Debug for BunSandboxClient {
@@ -348,7 +351,17 @@ impl BunSandboxClient {
             config,
             http,
             seed_http,
+            native_v1: false,
         }
+    }
+
+    pub(crate) fn with_native_v1(mut self, enabled: bool) -> Self {
+        self.native_v1 = enabled;
+        self
+    }
+
+    pub(crate) fn is_native_v1(&self) -> bool {
+        self.native_v1
     }
 
     #[must_use]
@@ -361,6 +374,9 @@ impl BunSandboxClient {
         &self,
         logical_env_id: &str,
     ) -> Result<SandboxReservation, SandboxClientError> {
+        if self.native_v1 {
+            return self.native_reserve(logical_env_id).await;
+        }
         if !is_valid_logical_env_id(logical_env_id) {
             return Err(SandboxClientError::Invalid(format!(
                 "logicalEnvId does not match [A-Za-z0-9][A-Za-z0-9._-]{{0,127}}: {logical_env_id}"
@@ -390,6 +406,14 @@ impl BunSandboxClient {
         logical_env_id: &str,
         delete_data: bool,
     ) -> Result<(), SandboxClientError> {
+        if self.native_v1 {
+            if !delete_data {
+                return self.close(logical_env_id).await;
+            }
+            let url = self.native_url(&native::sandbox_id(logical_env_id), "")?;
+            self.send(self.http.delete(url), true).await?;
+            return Ok(());
+        }
         if !is_valid_logical_env_id(logical_env_id) {
             return Err(SandboxClientError::Invalid(format!(
                 "logicalEnvId does not match [A-Za-z0-9][A-Za-z0-9._-]{{0,127}}: {logical_env_id}"
@@ -432,6 +456,13 @@ impl BunSandboxClient {
         logical_env_id: &str,
         expected_identity: Option<(&str, &str)>,
     ) -> Result<SandboxObservation, SandboxClientError> {
+        if self.native_v1 {
+            let id = expected_identity.map_or_else(
+                || native::sandbox_id(logical_env_id),
+                |(id, _)| id.to_owned(),
+            );
+            return self.native_observe(logical_env_id, &id).await;
+        }
         let mut request = self.http.get(self.environment_url(logical_env_id)?);
         if expected_identity.is_some() {
             request = request.timeout(RETRIEVE_TIMEOUT);
@@ -478,6 +509,9 @@ impl BunSandboxClient {
 
     /// 只停止环境，不请求删除工作区数据。
     pub async fn close(&self, logical_env_id: &str) -> Result<(), SandboxClientError> {
+        if self.native_v1 {
+            return self.native_stop(&native::sandbox_id(logical_env_id)).await;
+        }
         let request = self
             .http
             .delete(self.environment_url(logical_env_id)?)
@@ -502,6 +536,9 @@ impl BunSandboxClient {
         path: &str,
         data: &str,
     ) -> Result<SandboxFileEntry, SandboxClientError> {
+        if self.native_v1 {
+            return self.native_write_file(logical_env_id, path, data).await;
+        }
         let request = self
             .http
             .post(self.files_url(logical_env_id)?)
@@ -534,6 +571,9 @@ impl BunSandboxClient {
         logical_env_id: &str,
         window: &EnvironmentFilesWindow,
     ) -> Result<SandboxFilePage, SandboxClientError> {
+        if self.native_v1 {
+            return self.native_list_files(logical_env_id, window).await;
+        }
         let mut url = self.files_url(logical_env_id)?;
         {
             let mut query = url.query_pairs_mut();
@@ -635,15 +675,12 @@ impl BunSandboxClient {
             .await
             .map_err(SandboxClientError::transport)?;
         let (code, message) = serde_json::from_slice::<ErrorEnvelope>(&bytes).map_or_else(
-            |_| {
-                (
-                    "unknown".to_owned(),
-                    "sandbox bridge rejected the request".to_owned(),
-                )
-            },
+            |_| native::read_problem(&bytes),
             |envelope| (envelope.error.code, envelope.error.message),
         );
-        if status == reqwest::StatusCode::NOT_FOUND && code == "sandbox_not_found" {
+        if status == reqwest::StatusCode::NOT_FOUND
+            && matches!(code.as_str(), "sandbox_not_found" | "sandbox-not-found")
+        {
             return Err(SandboxClientError::NotFound);
         }
         Err(SandboxClientError::Rejected {

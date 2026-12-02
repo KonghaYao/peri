@@ -15,7 +15,8 @@ use parking_lot::{Mutex, RwLock};
 use rmcp::{
     model::{
         CreateTaskResult, ErrorCode, ErrorData as McpError, GetTaskResult,
-        ProgressNotificationParam, ProgressToken, ServerNotification, ServerPeerInfo,
+        ProgressNotificationParam, ProgressToken, ProtocolVersion, ServerNotification,
+        ServerPeerInfo,
     },
     service::{Peer, RoleClient, RoleServer},
 };
@@ -120,6 +121,8 @@ pub(super) struct ProxyInner {
     #[cfg(test)]
     pub(super) transition_hook: Mutex<Option<TransitionHook>>,
     pub(super) request_timeout: Option<Duration>,
+    /// 固定下游 initialize 的协议版本；`None` 时镜像上游。
+    pub(super) downstream_protocol: Option<ProtocolVersion>,
 }
 
 impl ProxyInner {
@@ -137,6 +140,7 @@ impl ProxyInner {
             #[cfg(test)]
             transition_hook: Mutex::new(None),
             request_timeout: None,
+            downstream_protocol: None,
         }
     }
 

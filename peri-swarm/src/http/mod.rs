@@ -17,6 +17,7 @@ pub mod openai;
 pub mod request;
 mod session_vaults;
 mod sse;
+#[cfg(feature = "full")]
 mod telemetry;
 mod template_files_request;
 mod template_request;
@@ -36,6 +37,7 @@ use crate::domain::SwarmError;
 use crate::objects::TemplateObjectStore;
 use crate::service::SwarmService;
 use crate::store::{AgentStore, AutomationStore, SwarmStore, TemplateStore};
+#[cfg(feature = "full")]
 use crate::telemetry::HttpTelemetry;
 use crate::vaults::VaultService;
 
@@ -54,6 +56,7 @@ pub const MAX_MODEL_BYTES: usize = 256;
 pub struct AppState {
     service: Arc<dyn SwarmService>,
     config: Arc<SwarmConfig>,
+    #[cfg(feature = "full")]
     telemetry: Option<HttpTelemetry>,
     /// Opt-in OpenAI-compatible passthrough (`PERI_SWARM_OPENAI_PASSTHROUGH`).
     /// `None` keeps both routes at a stated `404 passthrough_disabled`.
@@ -121,6 +124,7 @@ impl AppState {
         Self {
             service,
             config,
+            #[cfg(feature = "full")]
             telemetry: None,
             openai_passthrough: None,
             vaults: None,
@@ -169,6 +173,7 @@ impl AppState {
     /// Attach the HTTP telemetry handle. Without one the router is byte-for-byte
     /// the pre-telemetry router: no middleware, no metric/log side effects.
     #[must_use]
+    #[cfg(feature = "full")]
     pub fn with_telemetry(mut self, telemetry: HttpTelemetry) -> Self {
         self.telemetry = Some(telemetry);
         self
@@ -177,6 +182,7 @@ impl AppState {
     /// Attach an optional handle (the process passes whatever `telemetry::init`
     /// produced; tests pass `None` for the disabled path).
     #[must_use]
+    #[cfg(feature = "full")]
     pub fn with_optional_telemetry(mut self, telemetry: Option<HttpTelemetry>) -> Self {
         self.telemetry = telemetry;
         self
@@ -193,6 +199,7 @@ impl AppState {
     }
 
     #[must_use]
+    #[cfg(feature = "full")]
     pub fn telemetry(&self) -> Option<&HttpTelemetry> {
         self.telemetry.as_ref()
     }
@@ -220,9 +227,11 @@ impl AppState {
 
 impl std::fmt::Debug for AppState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AppState")
+        let mut state = f.debug_struct("AppState");
+        #[cfg(feature = "full")]
+        state.field("telemetry", &self.telemetry.is_some());
+        state
             .field("bind_addr", &self.config.bind_addr)
-            .field("telemetry", &self.telemetry.is_some())
             .field("openai_passthrough", &self.openai_passthrough.is_some())
             .field("vaults", &self.vaults.is_some())
             .field("registry", &self.registry.is_some())
@@ -430,13 +439,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/models", get(openai::list_models))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), auth::guard));
+    #[cfg(feature = "full")]
     let layer_state = state.clone();
     let router = Router::new()
         .route("/healthz", get(handlers::healthz))
         .merge(sessions)
         .merge(openai_compat)
         .with_state(state);
-    if layer_state.telemetry().is_some() {
+    #[cfg(feature = "full")]
+    let router = if layer_state.telemetry().is_some() {
         // Outermost layer: it observes unmatched paths and auth rejections too,
         // and it ends at the response headers (the SSE body is never wrapped).
         router.layer(middleware::from_fn_with_state(
@@ -445,5 +456,6 @@ pub fn build_router(state: AppState) -> Router {
         ))
     } else {
         router
-    }
+    };
+    router
 }

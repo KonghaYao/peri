@@ -12,7 +12,7 @@
 | [30 Workflow 编排](30-workflow.md) | 工作流怎样提交、回填、取消和恢复任务？ | [Workflow MCP](31-workflow-mcp.md) · [Ultra-ADLC](32-ultra-adlc.md) |
 | [40 ACP 连接与会话协议](40-acp-protocol.md) | 客户端与宿主怎样协商、重连、审批和关闭？ | [stdio Preview](41-acp-stdio-preview.md) · [宿主 SDK](44-sdk-chat.md) |
 | [50 TUI 事件与视图](50-tui-data-flow.md) | 用户发出操作后，哪层更新界面，哪层持有事实？ | [对话工作台](51-tui-chat-workbench.md) · [流式 Markdown](53-tui-streaming-markdown.md) |
-| [60 Swarm 托管宿主](60-swarm-host.md) | 同一个 Agent 如何远程运行，资源归谁，断线后如何继续？ | [托管 API](61-swarm-managed-api.md) · [环境与 Vault](63-swarm-environments.md) · [注册表与自动化](62-swarm-registry.md) |
+| [60 Swarm 托管宿主](60-swarm-host.md) | 同一个 Agent 如何远程运行，资源归谁，断线后如何继续？ | [托管 API](61-swarm-managed-api.md) · [环境](63-swarm-environments.md) · [Vault 运行时](68-sandbox-vault-runtime.md) · [注册表与自动化](62-swarm-registry.md) |
 
 **专门集成**　[70 长期记忆接入](70-memory-plugin.md) · [71 遥测导出](71-telemetry-export.md)。
 

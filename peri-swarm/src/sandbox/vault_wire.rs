@@ -1,4 +1,4 @@
-//! 非密的私有 Bun wire DTO；秘密材料只在 PVF1 请求体中出现。
+//! 非密的私有 Vault wire DTO；秘密材料只在 PVF1 请求体中出现。
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -10,10 +10,10 @@ use crate::actor::vault_mount::VaultBridgeError;
 use crate::vaults::model::{Mount, MountIdentity};
 use crate::vaults::snapshot::{CredentialSpec, NetworkPlan};
 
-pub(super) const VERSION: u8 = 1;
-pub(super) const VERSION_HEADER: &str = "x-peri-vault-runtime";
-pub(super) const CONTROL_ORIGIN: &str = "http://peri-vault-control.invalid";
-pub(super) const MAX_BODY: usize = 512 * 1024;
+pub(super) use peri_sandbox_protocol::{
+    VAULT_CONTROL_ORIGIN as CONTROL_ORIGIN, VAULT_MAX_BODY as MAX_BODY, VAULT_VERSION as VERSION,
+    VAULT_VERSION_HEADER as VERSION_HEADER,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

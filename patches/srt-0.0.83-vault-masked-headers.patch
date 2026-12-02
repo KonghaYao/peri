@@ -1,0 +1,347 @@
+diff --git a/crates/srt-core/Cargo.toml b/crates/srt-core/Cargo.toml
+index f0eda86..8348092 100644
+--- a/crates/srt-core/Cargo.toml
++++ b/crates/srt-core/Cargo.toml
+@@ -1,5 +1,6 @@
+ [package]
+ name = "srt-core"
++workspace = "../.."
+ version.workspace = true
+ edition.workspace = true
+ rust-version.workspace = true
+diff --git a/crates/srt-core/src/config/schema.rs b/crates/srt-core/src/config/schema.rs
+index c2d2a95..88a3b53 100644
+--- a/crates/srt-core/src/config/schema.rs
++++ b/crates/srt-core/src/config/schema.rs
+@@ -196,6 +196,7 @@ fn root() -> Schema {
+                 optional(Schema::Object(
+                     vec![
+                         ("fd", Schema::Number(Some(3.), Some(i32::MAX as f64))),
++                        ("substituteMaskedHeaders", optional(Schema::Bool)),
+                         (
+                             "timeoutMs",
+                             optional(Schema::Number(Some(1.), Some(600000.))),
+diff --git a/crates/srt-core/src/config/super_refine.rs b/crates/srt-core/src/config/super_refine.rs
+index 13c8e6b..7526e01 100644
+--- a/crates/srt-core/src/config/super_refine.rs
++++ b/crates/srt-core/src/config/super_refine.rs
+@@ -143,6 +143,29 @@ fn source_rules(cfg: &Value, issues: &mut Vec<Issue>) {
+             "credentials.source, entries and hosts must be supplied together",
+         );
+     }
++    let masked_headers = creds["source"]["substituteMaskedHeaders"] == true;
++    if masked_headers
++        && ([
++            "envVars",
++            "files",
++            "awsPairs",
++            "sigv4",
++            "allowPlaintextInject",
++        ]
++        .iter()
++        .any(|key| creds.get(key).is_some())
++            || entries(&creds["entries"]).iter().any(|entry| {
++                entry["mode"] != "mask"
++                    || entry["sendAs"]["header"] != "Authorization"
++                    || entry["sendAs"].get("template").is_some()
++            }))
++    {
++        issue(
++            issues,
++            &root,
++            "masked headers require only whole-value source masks",
++        );
++    }
+     if !tls.is_object() {
+         issue(
+             issues,
+@@ -316,6 +339,13 @@ fn source_rules(cfg: &Value, issues: &mut Vec<Issue>) {
+         }
+         for (host, rule) in hosts {
+             let p = child(&child(&root, "hosts"), host.as_str());
++            if masked_headers && rule["responseGuard"] == "stream" {
++                issue(
++                    issues,
++                    &p,
++                    "masked headers require buffered response protection",
++                );
++            }
+             let exact = host.parse::<std::net::IpAddr>().is_ok()
+                 || (domain::valid_host(host)
+                     && !host.contains(['*', ':', '[', ']', '%', ' '])
+@@ -362,7 +392,7 @@ fn source_rules(cfg: &Value, issues: &mut Vec<Issue>) {
+                         .as_str()
+                         .unwrap_or("")
+                         .to_ascii_lowercase();
+-                    if !headers.insert(header) {
++                    if !masked_headers && !headers.insert(header) {
+                         issue(
+                             issues,
+                             &p,
+diff --git a/crates/srt-proxy/Cargo.toml b/crates/srt-proxy/Cargo.toml
+index c724ca7..906a520 100644
+--- a/crates/srt-proxy/Cargo.toml
++++ b/crates/srt-proxy/Cargo.toml
+@@ -1,5 +1,6 @@
+ [package]
+ name = "srt-proxy"
++workspace = "../.."
+ version.workspace = true
+ edition.workspace = true
+ rust-version.workspace = true
+diff --git a/crates/srt-proxy/src/http.rs b/crates/srt-proxy/src/http.rs
+index 14a76f6..0c78959 100644
+--- a/crates/srt-proxy/src/http.rs
++++ b/crates/srt-proxy/src/http.rs
+@@ -717,6 +717,17 @@ async fn serve_inner_with_watchdog(
+                 };
+             }
+         }
++        if !tunnel && state.source.substitutes_masked_headers() && !unambiguous_target(&target) {
++            return response(
++                &mut write,
++                400,
++                "Bad Request",
++                "invalid or ambiguous request target",
++                false,
++                None,
++            )
++            .await;
++        }
+         if let Err(reason) = state.check(&host, port) {
+             if only {
+                 return only_response(&mut write, 403, ALLOWLIST, "host_not_allowed", tunnel).await;
+@@ -1315,6 +1326,35 @@ async fn serve_inner_with_watchdog(
+         }
+     }
+ }
++fn unambiguous_target(target: &str) -> bool {
++    if target.contains(['\\', '#']) || target.bytes().any(|b| !(b'!'..=b'~').contains(&b)) {
++        return false;
++    }
++    if target == "*" {
++        return true;
++    }
++    if !target.starts_with('/')
++        && target.split_once("://").is_some_and(|(_, rest)| {
++            rest.split(['/', '?'])
++                .next()
++                .is_some_and(|authority| authority.contains(['%', '@']))
++        })
++    {
++        return false;
++    }
++    let Some(spelled) = spelled_target(target) else {
++        return false;
++    };
++    let path = spelled
++        .split_once('?')
++        .map_or(spelled.as_str(), |(path, _)| path);
++    !path.split('/').any(|segment| {
++        [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
++            .iter()
++            .any(|dot| segment.eq_ignore_ascii_case(dot))
++    })
++}
++
+ fn spelled_target(target: &str) -> Option<String> {
+     if target.starts_with('/') && !target.starts_with("//") {
+         return Some(target.into());
+diff --git a/crates/srt-proxy/src/http_tests.rs b/crates/srt-proxy/src/http_tests.rs
+index fab1580..119a9cd 100644
+--- a/crates/srt-proxy/src/http_tests.rs
++++ b/crates/srt-proxy/src/http_tests.rs
+@@ -3,6 +3,21 @@ use serde_json::{Value, json};
+ use std::collections::BTreeMap;
+ use tokio::net::TcpListener;
+ 
++#[test]
++fn masked_header_targets_reject_ambiguous_paths() {
++    assert!(unambiguous_target("/v1/items?label=example.."));
++    assert!(unambiguous_target("https://api.example.com/v1/items"));
++    assert!(unambiguous_target("https://api.example.com?name=sample"));
++    for target in [
++        "//items",
++        "/v1/./items",
++        "/v1/%2E/items",
++        "/v1/items#sample",
++    ] {
++        assert!(!unambiguous_target(target), "{target}");
++    }
++}
++
+ #[tokio::test]
+ async fn guarded_responses_are_bounded_identity_only_and_scan_decoded_chunks() {
+     let cases: &[(&[u8], bool)] = &[
+diff --git a/crates/srt-proxy/src/source.rs b/crates/srt-proxy/src/source.rs
+index 7de3ebb..d9d4036 100644
+--- a/crates/srt-proxy/src/source.rs
++++ b/crates/srt-proxy/src/source.rs
+@@ -250,6 +250,7 @@ struct Entry {
+     before: String,
+     after: String,
+     env: Option<String>,
++    fake: Option<String>,
+ }
+ struct Host {
+     entries: Vec<usize>,
+@@ -260,6 +261,7 @@ pub struct SourcePolicy {
+     entries: Vec<Entry>,
+     hosts: BTreeMap<String, Host>,
+     declarations: Vec<Value>,
++    masked_headers: bool,
+ }
+ fn compile(
+     mut values: BTreeMap<String, Secret>,
+@@ -273,6 +275,7 @@ fn compile(
+             .iter()
+             .map(|key| config["credentials"][key].clone())
+             .collect(),
++        masked_headers: config["credentials"]["source"]["substituteMaskedHeaders"] == true,
+         ..SourcePolicy::default()
+     };
+     for declaration in config["credentials"]["entries"]
+@@ -294,6 +297,14 @@ fn compile(
+                 reason: "rendered header exceeds 8192 bytes",
+             });
+         }
++        let env = declaration["envVar"].as_str().map(str::to_owned);
++        let fake = env.as_ref().map(|_| {
++            crate::credential::fake_value(if out.masked_headers {
++                0
++            } else {
++                value.bytes().len()
++            })
++        });
+         out.entries.push(Entry {
+             id,
+             value,
+@@ -303,7 +314,8 @@ fn compile(
+                 .to_ascii_lowercase(),
+             before: before.into(),
+             after: after.into(),
+-            env: declaration["envVar"].as_str().map(str::to_owned),
++            env,
++            fake,
+         });
+     }
+     if let Some((id, _)) = values.into_iter().next() {
+@@ -336,6 +348,10 @@ fn compile(
+     Ok(out)
+ }
+ impl SourcePolicy {
++    pub(crate) fn substitutes_masked_headers(&self) -> bool {
++        self.masked_headers
++    }
++
+     pub(crate) fn matches_config(&self, config: &Value) -> bool {
+         self.declarations
+             == ["source", "entries", "hosts"]
+@@ -380,14 +396,7 @@ impl SourcePolicy {
+     pub fn mask_env(&self) -> BTreeMap<String, String> {
+         self.entries
+             .iter()
+-            .filter_map(|e| {
+-                e.env.as_ref().map(|name| {
+-                    (
+-                        name.clone(),
+-                        crate::credential::fake_value(e.value.bytes().len()),
+-                    )
+-                })
+-            })
++            .filter_map(|entry| entry.env.clone().zip(entry.fake.clone()))
+             .collect()
+     }
+     pub fn inject(
+@@ -397,6 +406,32 @@ impl SourcePolicy {
+     ) -> Result<Vec<usize>, SourceError> {
+         let mut indices = Vec::new();
+         if let Some(h) = self.hosts.get(host) {
++            if self.masked_headers {
++                let pairs: Vec<_> = h
++                    .entries
++                    .iter()
++                    .filter_map(|&index| {
++                        let entry = &self.entries[index];
++                        Some((entry.fake.as_deref()?.as_bytes(), entry.value.bytes()))
++                    })
++                    .collect();
++                for (index, (name, value)) in headers.iter_mut().enumerate() {
++                    if !name.eq_ignore_ascii_case("authorization")
++                        && !name.eq_ignore_ascii_case("x-api-key")
++                    {
++                        continue;
++                    }
++                    let mut output = Zeroizing::new(crate::credential::substitute(value, &pairs));
++                    if output.as_slice() != value.as_slice() {
++                        if output.len() > 16 * 1024 {
++                            return Err(frame(0, "masked header exceeds budget"));
++                        }
++                        std::mem::swap(value, &mut output);
++                        indices.push(index);
++                    }
++                }
++                return Ok(indices);
++            }
+             for &i in &h.entries {
+                 let e = &self.entries[i];
+                 let mut value = Zeroizing::new(Vec::with_capacity(
+@@ -433,6 +468,58 @@ mod tests {
+             "credentials":{"source":{"fd":4},"entries":[{"id":"token","mode":"mask","envVar":"TOKEN","sendAs":{"header":"Authorization","template":"Bearer {{value}}"}}],
+             "hosts":{"api.example.com":{"entries":["token"]}}}})
+     }
++    #[test]
++    fn peri_masked_headers_only_substitute_supplied_placeholders_on_approved_hosts() {
++        let mut config = config();
++        config["network"]["refuseOpaqueTunnels"] = json!(true);
++        config["credentials"]["source"]["substituteMaskedHeaders"] = json!(true);
++        config["credentials"]["entries"][0]["sendAs"] = json!({"header":"Authorization"});
++        let second = json!({"id":"second","mode":"mask","envVar":"SECOND","sendAs":{"header":"Authorization"}});
++        config["credentials"]["entries"]
++            .as_array_mut()
++            .unwrap()
++            .push(second);
++        config["credentials"]["hosts"]["api.example.com"]["entries"] = json!(["token", "second"]);
++        let values = BTreeMap::from([
++            ("token".into(), Secret(Zeroizing::new("test-a".into()))),
++            ("second".into(), Secret(Zeroizing::new("test-b".into()))),
++        ]);
++        let policy = compile(values, &config).unwrap();
++        let env = policy.mask_env();
++        assert_eq!(env, policy.mask_env());
++        let mut headers = vec![
++            (
++                "authorization".into(),
++                format!("Bearer {}", env["TOKEN"]).into_bytes(),
++            ),
++            ("x-api-key".into(), env["SECOND"].as_bytes().to_vec()),
++            ("x-unrelated".into(), env["SECOND"].as_bytes().to_vec()),
++        ];
++        let original = headers.clone();
++        assert!(
++            policy
++                .inject("other.example.com", &mut headers)
++                .unwrap()
++                .is_empty()
++        );
++        assert_eq!(headers, original);
++        assert_eq!(
++            policy.inject("api.example.com", &mut headers).unwrap(),
++            vec![0, 1]
++        );
++        assert_eq!(headers[0].1, b"Bearer test-a");
++        assert_eq!(headers[1].1, b"test-b");
++        assert_eq!(headers[2], original[2]);
++        let mut empty = Vec::new();
++        assert!(
++            policy
++                .inject("api.example.com", &mut empty)
++                .unwrap()
++                .is_empty()
++        );
++        assert!(empty.is_empty());
++        assert_eq!(policy.guard("api.example.com").unwrap().len(), 2);
++    }
+     fn encoded(entries: &[(&str, &[u8])]) -> Vec<u8> {
+         let mut payload = MAGIC.to_vec();
+         payload.extend_from_slice(&(entries.len() as u16).to_be_bytes());

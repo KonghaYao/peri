@@ -123,6 +123,16 @@ impl AcpSwarmService {
                 "reason": "PERI_SWARM_BUN_BASE_URL is not set",
             }))
         })?;
+        if client.is_native_v1() {
+            let binding = client
+                .start_native(env_id, &bound.sandbox_id)
+                .await
+                .map_err(sandbox_bridge_error)?;
+            if binding.workspace_path != Path::new(&bound.workspace_path) {
+                return Err(SwarmError::upstream_unavailable("sandbox_binding_changed"));
+            }
+            return Ok(Some(binding));
+        }
         if let Some(seed) = crate::service::environment_application::attach_seeded(
             self.store.as_ref(),
             client,
@@ -146,6 +156,22 @@ impl AcpSwarmService {
             return Err(SwarmError::upstream_unavailable("sandbox_binding_changed"));
         }
         Ok(Some(reservation.binding))
+    }
+
+    pub(super) async fn wake_native_workspace(
+        &self,
+        row: &SwarmSessionRow,
+    ) -> Result<(), SwarmError> {
+        if row.environment.kind != EnvironmentKind::None
+            && self
+                .config
+                .sandbox
+                .as_ref()
+                .is_some_and(crate::sandbox::BunSandboxClient::is_native_v1)
+        {
+            self.reattach_workspace(row).await?;
+        }
+        Ok(())
     }
 
     pub async fn shutdown(&self, logical_id: &LogicalId) -> Option<ChildShutdown> {
@@ -270,45 +296,71 @@ impl AcpSwarmService {
                     .swarm_get_binding(requested)
                     .await
                     .map_err(|error| store_failure("get_binding", error))?;
-                let Some(bound) = bound else {
-                    return Err(SwarmError::invalid_input(
+                let bound = bound.ok_or_else(|| {
+                    SwarmError::invalid_input(
                         "environment.environment_id is not bound in this deployment",
                     )
                     .with_details(json!({
                         "field": "environment.environment_id",
                         "received": requested,
                         "reason": "not_bound",
-                    })));
-                };
+                    }))
+                })?;
                 (requested.to_owned(), Some(bound))
             }
             None => (format!("env_{}", Uuid::now_v7()), None),
         };
 
-        if let Some(mut binding) = existing {
-            if let Some(seed) = crate::service::environment_application::attach_seeded(
-                self.store.as_ref(),
-                client,
-                &binding,
-            )
-            .await?
-            {
-                binding.logical_id = command.logical_id.as_str().to_owned();
-                binding.last_used_at = peri_time::now_utc_rfc3339();
-                return Ok((
-                    EnvironmentRef {
-                        kind: EnvironmentKind::OpenAiHosted,
-                        id: Some(logical_env_id),
-                    },
-                    Some((seed, binding)),
-                ));
+        if !client.is_native_v1() {
+            if let Some(binding) = existing.as_ref() {
+                if let Some(seed) = crate::service::environment_application::attach_seeded(
+                    self.store.as_ref(),
+                    client,
+                    binding,
+                )
+                .await?
+                {
+                    let mut binding = binding.clone();
+                    binding.logical_id = command.logical_id.as_str().to_owned();
+                    binding.last_used_at = peri_time::now_utc_rfc3339();
+                    return Ok((
+                        EnvironmentRef {
+                            kind: EnvironmentKind::OpenAiHosted,
+                            id: Some(logical_env_id),
+                        },
+                        Some((seed, binding)),
+                    ));
+                }
             }
         }
 
-        let reservation = client
-            .reserve(&logical_env_id)
-            .await
-            .map_err(sandbox_bridge_error)?;
+        let reservation = if client.is_native_v1() {
+            let id = match &existing {
+                Some(bound) => bound.sandbox_id.clone(),
+                None => {
+                    client
+                        .reserve(&logical_env_id)
+                        .await
+                        .map_err(sandbox_bridge_error)?
+                        .binding
+                        .sandbox_id
+                }
+            };
+            crate::sandbox::SandboxReservation {
+                binding: client
+                    .start_native(&logical_env_id, &id)
+                    .await
+                    .map_err(sandbox_bridge_error)?,
+                run_id: None,
+                last_used_at: None,
+                state: crate::sandbox::SandboxBridgeState::Ready,
+            }
+        } else {
+            client
+                .reserve(&logical_env_id)
+                .await
+                .map_err(sandbox_bridge_error)?
+        };
         let workspace_root = reservation
             .binding
             .workspace_path
@@ -463,7 +515,7 @@ impl AcpSwarmService {
             Ok(true) => {
                 return self
                     .runtime(&command.logical_id)
-                    .map_err(|_| SwarmError::upstream_unavailable("session_not_live"))
+                    .map_err(|_| SwarmError::upstream_unavailable("session_not_live"));
             }
             Ok(false) => return Err(SwarmError::unknown_agent(command.logical_id.as_str())),
             Err(error) => error,
