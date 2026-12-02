@@ -27,7 +27,7 @@ Peri 会话库拥有 thread、消息、执行绑定和持久 MQ。Swarm 状态�
 | 要回答的问题 | 契约与证据 |
 | --- | --- |
 | 收到 202 后如何追问、取消、答复审批或续读？ | [托管 API 与事件](61-swarm-managed-api.md) |
-| 远程工具何时加载，环境如何共享，凭据怎样装配？ | [环境、MCP 与 Vault](63-swarm-environments.md) |
+| 远程工具何时加载，环境如何共享，凭据怎样装配？ | [环境、MCP 与 Vault](63-swarm-environments.md) · [67 Sandbox 实例](67-sandbox-instance.md) |
 | 已保存的 Agent、模板与定时任务何时生效？ | [注册表与自动化](62-swarm-registry.md) |
 | Peri 的宿主 SDK、Dashboard 与模型网关分别对接哪层？ | [宿主 SDK](44-sdk-chat.md) · [Dashboard](65-swarm-dashboard.md) · [模型网关](66-swarm-llm-gateway.md) |
 | 多副本与扩容验证到了哪里？ | [副本验证](../verification/peri-swarm-multi-replica-2026-11-21.md) · [共享连接池压测](../verification/peri-swarm-1000-concurrent-sessions-2026-11-27.md) |

@@ -668,7 +668,7 @@ next = Button("展开阻塞项", @ToAssistant("展开阻塞项并给出处理建
 ## 示例
 
 - [Chat 架构设计](../../docs/design/44-sdk-chat.md)
-- [Ownership 模型](OWNERSHIP-MODEL.md)
+- [SDK 执行归属](https://github.com/KonghaYao/peri/blob/main/docs/design/45-sdk-ownership.md)
 - [代码索引](../../docs/code-index/peri-ts-sdk.md)
 - [demo.ts](https://github.com/KonghaYao/peri/blob/main/npm-packages/@peri-sdk/examples/demo/demo.ts) 使用 `runtime.kind="transport"`，由 `PERI_ACP_TRANSPORT_MODULE` 注入宿主 transport。
 

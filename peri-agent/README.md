@@ -1,16 +1,10 @@
 # peri-agent
 
-Rust Agent 框架，实现 v2 `run_react_loop`（ReAct 循环 + EventBus 三层事件 + MessageTranscript 持久化）与可组合中间件系统。
+Rust Agent 框架，提供 `run_react_loop`、会话消息历史、事件流与可组合中间件。
 
-## v2 架构概览
+## 执行循环
 
-```
-run_react_loop（peri-agent::agent::stages）
-  └─ 每轮：Compact → Receive → Reason → Act → End
-       ├─ Reason: before_model → LLM → after_model
-       ├─ Act:    before_tools_batch → 并发 invoke → after_tool × N → after_tools_batch
-       └─ End:    检查 MessageQueue 是否有待处理 Prompt/Defer，决定是否续跑下一轮
-```
+每轮按 **Receive → Compact → Reason → Act** 推进。Receive 接收会话队列中的输入，并判断是否还有工作；Compact 检查上下文预算，Reason 使用本轮工具目录调用模型，Act 按同一目录处理工具调用或最终答复。取消和错误也可提前结束本次运行。[执行循环与消息契约](../docs/design/10-agent-loop.md)
 
 主入口：
 

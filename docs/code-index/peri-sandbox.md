@@ -2,7 +2,7 @@
 
 Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 crate 是它的
 原生替代。任务范围、切片验收与未落地契约以
-[P2 任务契约](../../spec/issues/2026-12-02-p2-peri-sandbox-native.md) 为准。
+[P2 任务契约](../verification/2026-12-02-p2-peri-sandbox-native.md) 为准。
 
 > 执行机上的普通 TCP 服务：管理 API、MCP 转发与文件桥；worker 与 service 是同一
 > 二进制，由隐藏 `mcp-start` 启动。S1 分配身份；S2 已接入 reserve→ensure→ready→

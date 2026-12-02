@@ -105,6 +105,10 @@ def table_rows(path):
     return rows
 
 
+def authority_location(path):
+    return path.parts[:1] == ("docs",) or path.name in {"README.md", "AGENTS.md", "CLAUDE.md"}
+
+
 def validate(root, catalog=None, acceptance=None):
     catalog = catalog or root / "docs/reference/feature-catalog.md"
     acceptance = acceptance or root / "docs/verification/feature-acceptance.md"
@@ -142,9 +146,11 @@ def validate(root, catalog=None, acceptance=None):
         if not sources:
             errors.append(f"{prefix}: no authority link")
         for link in sources:
-            target = (catalog.parent / unquote(urlsplit(link).path)).resolve()
+            target = local_target(root, catalog, urlsplit(link).path)
             if target.suffix != ".md" or target in {catalog.resolve(), acceptance.resolve()} or not target.is_file():
                 errors.append(f"{prefix}: authority must be a Markdown contract, not a register or directory")
+            elif target.is_relative_to(root.resolve()) and not authority_location(target.relative_to(root.resolve())):
+                errors.append(f"{prefix}: authority belongs under docs/ or in README.md, AGENTS.md, CLAUDE.md: {link}")
             error = destination_error(root, catalog, link, require_local=True)
             if error:
                 errors.append(f"{prefix}: {error}: {link}")
@@ -162,7 +168,7 @@ def validate(root, catalog=None, acceptance=None):
             evidence = mapped[key]
             if len(evidence) != 5 or not visible(evidence[1]) or not visible(evidence[4]):
                 errors.append(f"{prefix}: implementation and verification status must be nonempty")
-            canonical = lambda source, link: str((source.parent / unquote(urlsplit(link).path)).resolve()) + "#" + unquote(urlsplit(link).fragment)
+            canonical = lambda source, link: str(local_target(root, source, urlsplit(link).path)) + "#" + unquote(urlsplit(link).fragment)
             actual = {canonical(acceptance, link) for link in links(evidence[2])} if len(evidence) >= 3 else set()
             expected = {canonical(catalog, link) for link in sources}
             if not actual or actual != expected:
@@ -177,13 +183,65 @@ def validate(root, catalog=None, acceptance=None):
     return sorted(set(errors))
 
 
-def scan(root):
-    tracked = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "*.md"], cwd=root).decode().split("\0")
-    findings = []
-    for relative in tracked:
-        source = root / relative
-        if not relative or not source.is_file():
+def repository_markdown(root):
+    output = subprocess.check_output(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ":(icase)*.md"],
+        cwd=root,
+    )
+    return [Path(name) for name in output.decode().split("\0") if name and (root / name).is_file()]
+
+
+# Match named contracts and declared document authority. Ordinary tutorials and
+# investigation notes outside docs/ need neither a registration nor an exception.
+AUTHORITY_NAME = re.compile(
+    r"(?:^|[-_. ])(?:architecture|design|specs?|specification|contracts?|standards?|"
+    r"governance|glossary|ownership-model|compatibility|acceptance|validation|verification|evidence)(?:[-_. ]v?\d+)?$"
+    r"|^(?:design|specs?|specification|contracts?|standards?|governance|glossary)[-_. ]"
+)
+AUTHORITY_DECLARATION = re.compile(
+    r"^(?:>\s*)?(?:#\s+[^\n]*(?:权威(?:设计|文档|规范|契约)|架构规范|领域语言|canonical (?:design|contract|specification))"
+    r"|(?:本(?:文档?|文件|章)|此文档)(?:是|为|作为)[^。\n]{0,65}(?:权威|唯一事实源|唯一契约|现行规范)"
+    r"|this (?:document|file|page) (?:is|serves as) (?:the |an? )?(?:canonical|authoritative|single source of truth)"
+    r"|(?:状态|status|authority)\s*[:：]\s*(?:现行设计|已批准(?:的)?目标设计|canonical|authoritative|approved design))",
+    re.I | re.M,
+)
+RUNTIME_MARKDOWN = re.compile(
+    r"(?:\.claude/(?:agents/[^/]+|skills/[^/]+/(?:SKILL|REPORT-TEMPLATE|references/.+))"
+    r"|examples/[^/]+/(?:\.peri/meta/[^/]+|\.claude/agents/[^/]+|skills/[^/]+/(?:SKILL|references/.+))"
+    r"|mcp-packages/(?:common/src/agents/[^/]+|workspace/src/resources/builtin/(?:agents/[^/]+|skills/[^/]+/SKILL))"
+    r"|(?:mcp-packages/(?:web/src|workspace/src(?:/filesystem)?)|peri-agent/src/agent/compact_v2"
+    r"|peri-middlewares/src/(?:tools|subagent(?:/tool)?))/descriptions/[^/]+"
+    r"|peri-middlewares/prompts/sections/[^/]+|peri-tui/prompts/[^/]+)\.md"
+)
+
+
+def authority_placement_errors(root):
+    errors = []
+    for path in repository_markdown(root):
+        if authority_location(path) or RUNTIME_MARKDOWN.fullmatch(path.as_posix()):
             continue
+        if re.fullmatch(r"(?:change[-_]?log|licen[sc]e|copying|notices?)(?:[-.][\w.-]+)?", path.stem, re.I):
+            continue
+        if not (root / path).resolve().is_relative_to(root.resolve()):
+            errors.append(f"authority: Markdown symlink escapes repository: {path}")
+            continue
+        stem = path.stem.lower()
+        instructional = re.search(r"(?:^|[-_. ])(?:example|tutorial|walkthrough|guide|release-notes?)(?:$|[-_. ])", stem)
+        conventional = (
+            path.name == "CONTEXT.md"
+            or (AUTHORITY_NAME.search(stem) and not instructional)
+            or any(part.lower() in {"spec", "standards", "contracts", "governance", "design"} for part in path.parts[:-1])
+        )
+        if conventional or AUTHORITY_DECLARATION.search(prose((root / path).read_text()[:3500]).replace("**", "")):
+            errors.append(f"authority: move project authority to docs/: {path}")
+    return errors
+
+
+def scan(root):
+    findings = []
+    for path in repository_markdown(root):
+        relative = path.as_posix()
+        source = root / path
         for link in links(source.read_text()):
             error = destination_error(root, source, link)
             if error:
@@ -295,7 +353,7 @@ def main():
     elif args.inventory:
         result = check_inventory(args.root)
     else:
-        result = validate(args.root) + design_layout_errors(args.root)
+        result = validate(args.root) + design_layout_errors(args.root) + authority_placement_errors(args.root)
     if args.scan_links:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     elif result:

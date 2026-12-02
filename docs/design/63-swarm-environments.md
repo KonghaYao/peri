@@ -1,6 +1,6 @@
 # Swarm 环境、MCP 与 Vault
 
-> 普通沙箱可通过 Rust Sandbox API v1 部署。此处定义 Swarm 的公开资源与装配契约。[Sandbox v1](peri-sandbox-v1.openapi.yaml) 定义普通沙箱接口。[Vault 与旧桥](../../npm-packages/peri-sandbox/peri-sandbox-design.md) 记录旧部署的边界。
+> 状态：现行设计。普通沙箱可通过 Rust Sandbox API v1 部署；托管环境、文件子资源与 Vault 均有实现，各自的证据范围不同。此处定义 Swarm 的公开资源与装配契约，沙箱进程及平台隔离由 [Sandbox 设计](67-sandbox-instance.md) 维护。[Sandbox v1](peri-sandbox-v1.openapi.yaml) 定义普通沙箱接口；[旧部署边界](67-sandbox-instance.md) 记录单实例与桥的边界。
 
 ## 环境如何附着
 

@@ -27,7 +27,7 @@ if ! orbctl info "$machine" --format json | jq -e --arg machine "$machine" '
 fi
 archive=$(mktemp /tmp/peri-sandbox-source.XXXXXX)
 trap 'rm -f "$archive"' EXIT
-tar -czf "$archive" -C "$repo" package.json bun.lock tsconfig.json src tests examples scripts README.md COMPATIBILITY.md peri-sandbox-design.md
+tar -czf "$archive" -C "$repo" package.json bun.lock tsconfig.json src tests examples scripts README.md
 chmod 0644 "$archive"
 orbctl push -m "$machine" "$archive" peri-sandbox-source.tar.gz
 orb -m "$machine" -u root sh -c 'archive="/home/$1/peri-sandbox-source.tar.gz"; test -f "$archive" && test ! -L "$archive" && chmod 0644 "$archive"' sh "$(id -un)"

@@ -1,10 +1,10 @@
 # 分析与复核约定
 
-本项目从 Peri 的持久化记录中生成可复核的改进候选。可运行入口与参数以 [README](README.md) 为准，数据解释以当前解析代码、契约测试和报告中的能力检查为准。旧报告和 skill 是调查线索，不能替代重新取数。
+Agent Defect Analyzer 从 Peri 的持久化记录中生成可复核的改进候选。可运行入口与参数以 [分析器 README](../../../side-projects/agent-defect-analyzer/README.md) 为准，数据解释以当前解析代码、契约测试和报告中的能力检查为准。旧报告和 skill 是调查线索，不能替代重新取数。
 
-用户纠正、任务返工和目标保持的专题口径见 [任务关注点漂移与纠正吸收](FOCUS-DRIFT.md)；纠正次数不能直接充当漂移次数。
+用户纠正、任务返工和目标保持的专题口径见 [任务关注点漂移与纠正吸收](focus-drift.md)；纠正次数不能直接充当漂移次数。
 
-Agent 失败模式研究在工具统计之外，须按 [长流程与恢复审计](../../.claude/skills/agent-behavior-research/references/workflow-bottlenecks.md) 走查超长对话及 `ultracode`、`multitask` 等任务：显式识别实际执行模式、分层选问题与顺利对照、追踪目标修订和压缩/交接、核对派发回收与最终验收。报告已覆盖和不可用的层，不能只看首尾或以长度、重试数、工具错误率代替任务失败结论。走查证据复用 DataLoader/事实包；任务评价遵循 [TASK-EVALUATION.md](TASK-EVALUATION.md)，未被现有接口表达的转折点留在本地 sidecar，不新增生产表。
+Agent 失败模式研究在工具统计之外，须按 [长流程与恢复审计](../../../.claude/skills/agent-behavior-research/references/workflow-bottlenecks.md) 走查超长对话及 `ultracode`、`multitask` 等任务：显式识别实际执行模式、分层选问题与顺利对照、追踪目标修订和压缩/交接、核对派发回收与最终验收。报告已覆盖和不可用的层，不能只看首尾或以长度、重试数、工具错误率代替任务失败结论。走查证据复用 DataLoader/事实包；任务评价遵循 [任务有效性研究](task-evaluation.md)，未被现有接口表达的转折点留在本地 sidecar，不新增生产表。
 
 ## 从观测到改进
 

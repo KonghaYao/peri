@@ -6,7 +6,7 @@
  * ⚠ 跨侧契约：本文件的 wire 字段（WorkflowStartParams / AgentRunRequestParams 等）
  * 与 Rust 侧 `peri-workflow/src/protocol.rs` 保持同步，变更须两侧一致
  * （Rust 侧文件顶部有对应注释）。
- * CLI 领域类型（RunState / AgentResult）与宿主落盘格式对齐，见 DESIGN.md
+ * CLI 领域类型（RunState / AgentResult）与宿主落盘格式对齐，见 docs/design/33-workflow-integration.md
  * 「运行结果落盘格式」节（Rust `journal.rs` 写入 ↔ `reader.ts` 读取，双向对齐）。
  *
  * 引擎相关类型（JournalEntry 等）复用 @claude-code-best/workflow-engine。
