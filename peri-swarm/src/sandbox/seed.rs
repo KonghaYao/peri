@@ -91,6 +91,10 @@ fn derive_sandbox_id(id: &str) -> String {
     format!("sbx_{hex}")
 }
 
+/// The bridge reports the path it actually created, so receipts are host
+/// native. POSIX receipts remain byte-strict: no backslashes, no empty or
+/// `.`/`..` segments.
+#[cfg(unix)]
 fn valid_workspace(path: &str, sandbox_id: &str) -> bool {
     let normalized = Path::new(path);
     normalized.is_absolute()
@@ -103,6 +107,44 @@ fn valid_workspace(path: &str, sandbox_id: &str) -> bool {
             .ancestors()
             .nth(2)
             .is_some_and(|root| root.components().any(|c| matches!(c, Component::Normal(_))))
+}
+
+/// Windows receipts may be drive, UNC or `\\?\` verbatim paths. `components()`
+/// normalizes `.` and repeated separators away, so the raw string is checked
+/// first; drive-relative forms and any `..` are still rejected.
+#[cfg(windows)]
+fn valid_workspace(path: &str, sandbox_id: &str) -> bool {
+    let normalized = Path::new(path);
+    normalized.is_absolute()
+        && !path.contains('\0')
+        && !has_empty_or_dot_segment(path)
+        && !normalized
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        && normalized.ends_with(Path::new(sandbox_id).join("workspace"))
+        && normalized
+            .ancestors()
+            .nth(2)
+            .is_some_and(|root| root.components().any(|c| matches!(c, Component::Normal(_))))
+}
+
+#[cfg(windows)]
+fn has_empty_or_dot_segment(path: &str) -> bool {
+    let mut started = false;
+    for part in path.split(['\\', '/']) {
+        if part.is_empty() {
+            // The `\\` and `\\?\` prefixes start with consecutive separators.
+            if started {
+                return true;
+            }
+            continue;
+        }
+        if matches!(part, "." | "..") {
+            return true;
+        }
+        started = true;
+    }
+    false
 }
 
 impl BunSandboxClient {
@@ -251,3 +293,7 @@ async fn send(
         .map(Some)
         .map_err(|_| invalid())
 }
+
+#[cfg(test)]
+#[path = "seed_test.rs"]
+mod tests;

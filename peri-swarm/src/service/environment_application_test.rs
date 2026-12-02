@@ -30,9 +30,16 @@ async fn receipt(
     }
     let hash = Sha256::digest(format!("peri-sandbox-session:{id}"));
     let hex: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let sandbox = format!("sbx_{hex}");
+    // Host-native absolute path; the same id must always yield the same string
+    // because attach compares the receipt with the stored binding verbatim.
+    let workspace = std::env::temp_dir()
+        .join("peri-seed-fixture")
+        .join(&sandbox)
+        .join("workspace");
     Json(json!({
-        "version": 1, "sandboxId": format!("sbx_{hex}"), "logicalEnvId": id,
-        "workspacePath": format!("/fixture/sbx_{hex}/workspace"),
+        "version": 1, "sandboxId": sandbox, "logicalEnvId": id,
+        "workspacePath": workspace,
         "seedSha256": request["seedSha256"], "fileCount": 0, "totalBytes": 0,
     }))
     .into_response()
