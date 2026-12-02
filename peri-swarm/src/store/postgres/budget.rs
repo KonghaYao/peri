@@ -39,6 +39,38 @@ pub(super) async fn within_budget<T>(
     }
 }
 
+/// [`within_budget`] with one caller-supplied mapping for known constraint
+/// failures (a foreign key that means "target missing" or "row in use").
+pub(super) async fn within_budget_mapped<T>(
+    operation: &'static str,
+    future: impl Future<Output = Result<T, sqlx::Error>>,
+    map: impl FnOnce(&sqlx::Error) -> Option<StoreError>,
+) -> Result<T, StoreError> {
+    match peri_time::timeout(REQUEST_BUDGET, future).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => {
+            if let Some(mapped) = map(&error) {
+                return Err(mapped);
+            }
+            tracing::error!(operation, error = %error, "swarm state store request failed");
+            Err(classify(operation, error))
+        }
+        Err(_) => Err(StoreError::Unavailable(format!(
+            "{operation}: swarm state store request exceeded {REQUEST_BUDGET:?}; the outcome is \
+             unknown and must not be retried blindly"
+        ))),
+    }
+}
+
+/// True when the driver reports a foreign-key violation (`23503`).
+pub(super) fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Database(database)
+            if database.code().as_deref() == Some("23503")
+    )
+}
+
 /// Run the pre-commit part of one explicit transaction under the batch budget.
 ///
 /// The future must return the transaction **uncommitted**: the caller commits it

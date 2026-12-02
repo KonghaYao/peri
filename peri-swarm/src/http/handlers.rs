@@ -180,6 +180,7 @@ async fn create_session_inner(
         metadata,
         prompt_cache_options,
         initial_input,
+        initial_input_id: None,
         environment: environment.0,
         environment_id: environment.1,
         vault_ids,

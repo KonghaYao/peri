@@ -906,9 +906,57 @@ impl InMemorySwarmService {
         &self,
         logical_id: &LogicalId,
         text: &str,
+        input_id: Option<&str>,
         defer: bool,
     ) -> Result<Option<PendingTurn>, SwarmError> {
-        let (_, item_id) = self.record_user_input(logical_id, None, text).await?;
+        let (_, item_id) = match input_id {
+            Some(input_id) => {
+                let submission = InputSubmission {
+                    input_id: input_id.to_owned(),
+                    kind: InputKind::User,
+                    mode: InputMode::Turn,
+                    text: Some(text.to_owned()),
+                    attachments: Vec::new(),
+                    plugin_selections: Vec::new(),
+                    original_draft: None,
+                };
+                let fingerprint = submission.fingerprint();
+                if let Some(existing) = self
+                    .store
+                    .swarm_get_input(logical_id.as_str(), input_id)
+                    .await
+                    .map_err(|error| store_failure("get_input", error))?
+                {
+                    if existing.fingerprint != fingerprint {
+                        return Err(SwarmError::input_conflict(input_id));
+                    }
+                    return Ok(None);
+                }
+                let receipt = SwarmInputRow {
+                    logical_id: logical_id.as_str().to_owned(),
+                    input_id: input_id.to_owned(),
+                    fingerprint: fingerprint.clone(),
+                    state: InputState::Accepted,
+                    created_at: peri_time::now_utc_rfc3339(),
+                };
+                match self.store.swarm_put_input(receipt).await {
+                    Ok(InputPut::Inserted) => {}
+                    Ok(InputPut::Existing(existing)) => {
+                        if existing.fingerprint != fingerprint {
+                            return Err(SwarmError::input_conflict(input_id));
+                        }
+                        return Ok(None);
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "swarm input receipt write failed");
+                        return Err(SwarmError::queue_unavailable("put_input"));
+                    }
+                }
+                self.record_user_input(logical_id, Some(input_id), text)
+                    .await?
+            }
+            None => self.record_user_input(logical_id, None, text).await?,
+        };
         let turn_id = turn_id_for_item(&item_id);
         if defer {
             return Ok(Some(PendingTurn {
@@ -1017,7 +1065,12 @@ impl SwarmService for InMemorySwarmService {
                     return Err(SwarmError::turn_in_progress());
                 }
                 pending_initial = self
-                    .accept_initial_turn(&command.logical_id, text, command.defer_initial_turn)
+                    .accept_initial_turn(
+                        &command.logical_id,
+                        text,
+                        command.initial_input_id.as_deref(),
+                        command.defer_initial_turn,
+                    )
                     .await?;
             }
             let session = self.view_by_id(&command.logical_id).await?;
@@ -1078,7 +1131,12 @@ impl SwarmService for InMemorySwarmService {
         let mut pending_initial = None;
         if let Some(text) = command.initial_input.as_deref() {
             pending_initial = self
-                .accept_initial_turn(&command.logical_id, text, command.defer_initial_turn)
+                .accept_initial_turn(
+                    &command.logical_id,
+                    text,
+                    command.initial_input_id.as_deref(),
+                    command.defer_initial_turn,
+                )
                 .await?;
         }
         let session = self.view_by_id(&command.logical_id).await?;

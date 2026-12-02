@@ -121,6 +121,7 @@ impl Fixture {
             metadata: Default::default(),
             prompt_cache_options: Default::default(),
             initial_input: None,
+            initial_input_id: None,
             environment: EnvironmentKind::OpenAiHosted,
             environment_id: None,
             vault_ids: ids,

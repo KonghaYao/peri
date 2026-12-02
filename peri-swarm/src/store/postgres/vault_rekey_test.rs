@@ -5,7 +5,7 @@ use crate::bootstrap::{vaults::open_with_vault_key, BootstrapError};
 use crate::config::VaultConfig;
 use crate::domain::{EnvironmentKind, EnvironmentRef};
 use crate::store::postgres::test_fixture::{binding, session, TestSchema};
-use crate::store::{SwarmStore, VaultStore};
+use crate::store::{SwarmStore, VaultStore, SWARM_STATE_SCHEMA_VERSION};
 use crate::vaults::model::{CredentialPatch, Metadata, Mount, SealedMount, VaultWindow};
 use crate::vaults::test_support::{
     environment_auth, fresh_key, fresh_key_env, manifest, secret_value, secrets_match,
@@ -101,7 +101,7 @@ async fn seed(fixture: &TestSchema, key: Arc<VaultKey>) -> SeededRows {
 }
 
 #[tokio::test]
-async fn vaults_startup_gate_checks_each_table_and_disabled_still_opens_v2() {
+async fn vaults_startup_gate_checks_each_table_and_disabled_still_opens_current() {
     let Some(fixture) = TestSchema::create().await else {
         return;
     };
@@ -152,7 +152,7 @@ async fn vaults_startup_gate_checks_each_table_and_disabled_still_opens_v2() {
         .close()
         .await
         .expect("关闭禁用连接");
-    assert_eq!(fixture.meta().await[0].0, 2);
+    assert_eq!(fixture.meta().await[0].0, SWARM_STATE_SCHEMA_VERSION);
     seeded
         .store
         .swarm_delete_session(SESSION)

@@ -34,7 +34,11 @@ async fn first_open_creates_the_owned_schema() {
     assert_eq!(
         tables,
         vec![
+            "swarm_agents",
+            "swarm_automation_invocations",
+            "swarm_automations",
             "swarm_bindings",
+            "swarm_environment_templates",
             "swarm_inputs",
             "swarm_items",
             "swarm_meta",
@@ -44,7 +48,7 @@ async fn first_open_creates_the_owned_schema() {
             "swarm_vault_credentials",
             "swarm_vaults",
         ],
-        "状态库只拥有九张 Swarm 表"
+        "状态库只拥有十三张 Swarm 表"
     );
 
     let pool = fixture.pool().await;
@@ -63,6 +67,11 @@ async fn first_open_creates_the_owned_schema() {
     assert_eq!(
         indexes,
         [
+            "swarm_automation_invocations_occurrence",
+            "swarm_automation_invocations_queue",
+            "swarm_automations_by_target_agent",
+            "swarm_automations_by_target_session",
+            "swarm_automations_due",
             "swarm_items_by_id",
             "swarm_turns_by_created",
             "swarm_vault_credentials_by_vault"
@@ -179,17 +188,17 @@ async fn a_newer_schema_version_fails_closed() {
     };
     let store = fixture.store().await;
     store.close().await.expect("close");
-    fixture.execute("UPDATE swarm_meta SET version = 3").await;
+    fixture.execute("UPDATE swarm_meta SET version = 4").await;
 
     let error = SwarmStateStore::open(&fixture.config())
         .await
-        .expect_err("version 3 must not be accepted");
+        .expect_err("version 4 must not be accepted");
     assert!(
         matches!(
             error,
             SwarmStateError::SchemaVersion {
-                found: 3,
-                expected: 2
+                found: 4,
+                expected: 3
             }
         ),
         "{error:?}"
@@ -201,7 +210,7 @@ async fn a_newer_schema_version_fails_closed() {
     assert_eq!(
         fixture.meta().await,
         vec![(
-            3,
+            4,
             "postgres".to_owned(),
             "peri.swarm.postgres/v1".to_owned()
         )],

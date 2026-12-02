@@ -22,11 +22,38 @@ use crate::store::StoreError;
 /// Logical schema version recorded in `swarm_meta.version`.
 ///
 /// Bump only together with an explicit, additive migration.
-pub const SWARM_STATE_SCHEMA_VERSION: i64 = 2;
+pub const SWARM_STATE_SCHEMA_VERSION: i64 = 3;
+const V2_SCHEMA_VERSION: i64 = 2;
 const LEGACY_SCHEMA_VERSION: i64 = 1;
 
+#[path = "swarm_v3_schema.rs"]
+mod swarm_v3_schema;
 #[path = "vault_schema.rs"]
 mod vault_schema;
+
+/// One shape generation the initializer can verify.
+///
+/// Every version **up to** the epoch is authoritative: V2 requires the v1 and
+/// Vault objects, V3 additionally requires the Agents objects.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum SchemaEpoch {
+    V1,
+    V2,
+    V3,
+}
+
+/// One index this build owns.
+///
+/// Verification compares catalog facts (`indisvalid`, parent table, key
+/// columns, uniqueness and partiality); `ddl` only runs when repair is allowed.
+pub(super) struct IndexSpec {
+    pub(super) name: &'static str,
+    pub(super) table: &'static str,
+    pub(super) columns: &'static str,
+    pub(super) unique: bool,
+    pub(super) partial: bool,
+    pub(super) ddl: &'static str,
+}
 
 /// Storage engine recorded in `swarm_meta.engine`. A PostgreSQL database can
 /// never be a Loom/SQLite database, so this makes a hand-copied file obvious.
@@ -224,7 +251,8 @@ const EXPECTED_V1_COLUMNS: [(&str, &[&str]); 6] = [
     ),
 ];
 
-use vault_schema::EXPECTED_COLUMNS;
+use swarm_v3_schema::EXPECTED_COLUMNS as V3_EXPECTED_COLUMNS;
+use vault_schema::EXPECTED_COLUMNS as VAULT_EXPECTED_COLUMNS;
 
 /// Version identity read back from `swarm_meta`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -257,24 +285,41 @@ pub(super) async fn ensure_schema(
     if relations.iter().any(|name| name == "swarm_meta") {
         let meta = read_meta(transaction).await?;
         require_supported_meta(&meta)?;
-        if meta.version == LEGACY_SCHEMA_VERSION {
-            verify_shape(transaction, false).await?;
-            vault_schema::refuse_existing_names(transaction).await?;
-            vault_schema::create(transaction).await?;
-            verify_shape(transaction, true).await?;
-            verify_indexes(transaction, true, true).await?;
-            migrate_version(transaction).await
-        } else {
-            verify_shape(transaction, true).await?;
-            verify_indexes(transaction, true, true).await
+        match meta.version {
+            LEGACY_SCHEMA_VERSION => {
+                verify_shape(transaction, SchemaEpoch::V1).await?;
+                vault_schema::refuse_existing_names(transaction).await?;
+                vault_schema::create(transaction).await?;
+                verify_shape(transaction, SchemaEpoch::V2).await?;
+                verify_indexes(transaction, SchemaEpoch::V2, true).await?;
+                swarm_v3_schema::refuse_existing_names(transaction).await?;
+                swarm_v3_schema::create(transaction).await?;
+                verify_shape(transaction, SchemaEpoch::V3).await?;
+                verify_indexes(transaction, SchemaEpoch::V3, true).await?;
+                migrate_version(transaction, LEGACY_SCHEMA_VERSION).await
+            }
+            V2_SCHEMA_VERSION => {
+                verify_shape(transaction, SchemaEpoch::V2).await?;
+                verify_indexes(transaction, SchemaEpoch::V2, true).await?;
+                swarm_v3_schema::refuse_existing_names(transaction).await?;
+                swarm_v3_schema::create(transaction).await?;
+                verify_shape(transaction, SchemaEpoch::V3).await?;
+                verify_indexes(transaction, SchemaEpoch::V3, true).await?;
+                migrate_version(transaction, V2_SCHEMA_VERSION).await
+            }
+            _ => {
+                verify_shape(transaction, SchemaEpoch::V3).await?;
+                verify_indexes(transaction, SchemaEpoch::V3, true).await
+            }
         }
     } else if !relations.is_empty() {
         Err(adopt_refusal(&relations))
     } else {
         create_v1_schema(transaction).await?;
         vault_schema::create(transaction).await?;
-        verify_shape(transaction, true).await?;
-        verify_indexes(transaction, true, false).await?;
+        swarm_v3_schema::create(transaction).await?;
+        verify_shape(transaction, SchemaEpoch::V3).await?;
+        verify_indexes(transaction, SchemaEpoch::V3, false).await?;
         pin_version(transaction).await
     }
 }
@@ -291,8 +336,8 @@ pub(super) async fn require_current_schema(
             expected: SWARM_STATE_SCHEMA_VERSION,
         });
     }
-    verify_shape(transaction, true).await?;
-    verify_indexes(transaction, true, false).await
+    verify_shape(transaction, SchemaEpoch::V3).await?;
+    verify_indexes(transaction, SchemaEpoch::V3, false).await
 }
 
 pub(super) async fn verify_after_commit_error(
@@ -303,9 +348,16 @@ pub(super) async fn verify_after_commit_error(
     if meta.version == SWARM_STATE_SCHEMA_VERSION {
         return require_current_schema(transaction).await;
     }
-    verify_shape(transaction, false).await?;
+    if meta.version == V2_SCHEMA_VERSION {
+        verify_shape(transaction, SchemaEpoch::V2).await?;
+        verify_indexes(transaction, SchemaEpoch::V2, false).await?;
+        return Err(SwarmStateError::Schema(
+            "schema advance did not commit; intact v2 found, restart to retry".into(),
+        ));
+    }
+    verify_shape(transaction, SchemaEpoch::V1).await?;
     vault_schema::refuse_existing_names(transaction).await?;
-    verify_indexes(transaction, false, false).await?;
+    verify_indexes(transaction, SchemaEpoch::V1, false).await?;
     Err(SwarmStateError::Schema(
         "schema advance did not commit; intact v1 found, restart to retry".into(),
     ))
@@ -323,7 +375,7 @@ fn require_supported_meta(meta: &MetaRow) -> Result<(), SwarmStateError> {
     }
     if !matches!(
         meta.version,
-        LEGACY_SCHEMA_VERSION | SWARM_STATE_SCHEMA_VERSION
+        LEGACY_SCHEMA_VERSION | V2_SCHEMA_VERSION | SWARM_STATE_SCHEMA_VERSION
     ) {
         return Err(SwarmStateError::SchemaVersion {
             found: meta.version,
@@ -361,27 +413,36 @@ fn relation_list(relations: &[String]) -> String {
 }
 
 /// Authoritative tables the catalog does not own, in declaration order.
-fn missing_tables(tables: &[String], v2: bool) -> Vec<&'static str> {
-    expected_columns(v2)
+fn missing_tables(tables: &[String], epoch: SchemaEpoch) -> Vec<&'static str> {
+    expected_columns(epoch)
         .map(|(table, _)| table)
         .filter(|table| !tables.iter().any(|present| present == table))
         .collect()
 }
 
 /// Columns this build requires but `actual` lacks, one `table.column` per entry.
-fn expected_columns(v2: bool) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+fn expected_columns(
+    epoch: SchemaEpoch,
+) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    let vault = if epoch >= SchemaEpoch::V2 {
+        VAULT_EXPECTED_COLUMNS.len()
+    } else {
+        0
+    };
+    let v3 = if epoch >= SchemaEpoch::V3 {
+        V3_EXPECTED_COLUMNS.len()
+    } else {
+        0
+    };
     EXPECTED_V1_COLUMNS
         .into_iter()
-        .chain(
-            EXPECTED_COLUMNS
-                .into_iter()
-                .take(if v2 { EXPECTED_COLUMNS.len() } else { 0 }),
-        )
+        .chain(VAULT_EXPECTED_COLUMNS.into_iter().take(vault))
+        .chain(V3_EXPECTED_COLUMNS.into_iter().take(v3))
 }
 
-fn missing_columns(actual: &BTreeMap<String, BTreeSet<String>>, v2: bool) -> Vec<String> {
+fn missing_columns(actual: &BTreeMap<String, BTreeSet<String>>, epoch: SchemaEpoch) -> Vec<String> {
     let mut missing = Vec::new();
-    for (table, columns) in expected_columns(v2) {
+    for (table, columns) in expected_columns(epoch) {
         let present = actual.get(table);
         for column in columns {
             if !present.is_some_and(|present| present.contains(*column)) {
@@ -465,10 +526,11 @@ async fn create_v1_schema(
 
 async fn verify_indexes(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
-    v2: bool,
+    epoch: SchemaEpoch,
     repair: bool,
 ) -> Result<(), SwarmStateError> {
-    let indexes = [
+    let mut indexes = Vec::new();
+    for (name, table, columns, ddl) in [
         (
             "swarm_items_by_id",
             "swarm_items",
@@ -481,36 +543,50 @@ async fn verify_indexes(
             "logical_id, created_at, turn_id",
             CREATE_INDEX_SQL[1],
         ),
-        vault_schema::INDEX,
-    ];
-    for (name, table, columns, ddl) in indexes.into_iter().take(if v2 {
-        indexes.len()
-    } else {
-        CREATE_INDEX_SQL.len()
-    }) {
+    ] {
+        indexes.push(IndexSpec {
+            name,
+            table,
+            columns,
+            unique: false,
+            partial: false,
+            ddl,
+        });
+    }
+    if epoch >= SchemaEpoch::V2 {
+        indexes.push(vault_schema::INDEX);
+    }
+    if epoch >= SchemaEpoch::V3 {
+        indexes.extend(swarm_v3_schema::INDEXES);
+    }
+    for index in indexes {
         let correct = sqlx::query_scalar::<_, bool>(
-            "SELECT COALESCE(i.indisvalid AND i.indisready AND NOT i.indisunique
+            "SELECT COALESCE(i.indisvalid AND i.indisready AND i.indisunique = $4
+                 AND (i.indpred IS NOT NULL) = $5
                  AND parent.relname = $2 AND parent.relnamespace = idx.relnamespace
                  AND pg_catalog.split_part(pg_catalog.pg_get_indexdef(idx.oid), ' USING ', 2)
-                     = 'btree (' || $3 || ')', false)
+                     LIKE 'btree (' || $3 || ')%', false)
              FROM pg_catalog.pg_class idx
              LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = idx.oid
              LEFT JOIN pg_catalog.pg_class parent ON parent.oid = i.indrelid
              WHERE idx.relnamespace = pg_catalog.current_schema()::regnamespace
                AND idx.relname = $1",
         )
-        .bind(name)
-        .bind(table)
-        .bind(columns)
+        .bind(index.name)
+        .bind(index.table)
+        .bind(index.columns)
+        .bind(index.unique)
+        .bind(index.partial)
         .fetch_optional(&mut **transaction)
         .await
         .map_err(|error| schema_failure("verify index", error))?;
         match correct {
             Some(true) => {}
-            None if repair => run_ddl(transaction, vec![ddl]).await?,
+            None if repair => run_ddl(transaction, vec![index.ddl]).await?,
             _ => {
                 return Err(SwarmStateError::Schema(format!(
-                    "missing or invalid index: {name}"
+                    "missing or invalid index: {}",
+                    index.name
                 )))
             }
         }
@@ -533,13 +609,14 @@ async fn run_ddl(
 
 async fn migrate_version(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
+    from: i64,
 ) -> Result<(), SwarmStateError> {
     let affected = sqlx::query(
         "UPDATE swarm_meta SET version = $1
          WHERE singleton = 0 AND version = $2 AND engine = $3 AND contract = $4",
     )
     .bind(SWARM_STATE_SCHEMA_VERSION)
-    .bind(LEGACY_SCHEMA_VERSION)
+    .bind(from)
     .bind(SWARM_STATE_ENGINE)
     .bind(SWARM_STATE_CONTRACT)
     .execute(&mut **transaction)
@@ -571,10 +648,10 @@ async fn pin_version(
 /// 权威表或列缺失时拒绝启动，不用空表掩盖数据丢失。
 async fn verify_shape(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
-    v2: bool,
+    epoch: SchemaEpoch,
 ) -> Result<(), SwarmStateError> {
     let tables = relation_names(transaction, TABLES_SQL).await?;
-    let mut problems: Vec<String> = missing_tables(&tables, v2)
+    let mut problems: Vec<String> = missing_tables(&tables, epoch)
         .into_iter()
         .map(|table| format!("{table} (table)"))
         .collect();
@@ -592,13 +669,15 @@ async fn verify_shape(
             .map_err(|error| SwarmStateError::Schema(format!("column name: {error}")))?;
         actual.entry(table).or_default().insert(column);
     }
-    problems.extend(missing_columns(&actual, v2));
+    problems.extend(missing_columns(&actual, epoch));
     if problems.is_empty() {
-        return if v2 {
-            vault_schema::verify_constraints(transaction).await
-        } else {
-            Ok(())
-        };
+        if epoch >= SchemaEpoch::V2 {
+            vault_schema::verify_constraints(transaction).await?;
+        }
+        if epoch >= SchemaEpoch::V3 {
+            swarm_v3_schema::verify_constraints(transaction).await?;
+        }
+        return Ok(());
     }
     Err(SwarmStateError::Schema(format!(
         "swarm state schema is incomplete (missing: {}); the database was modified outside this \
@@ -618,6 +697,13 @@ pub(super) fn schema_failure(operation: &'static str, error: sqlx::Error) -> Swa
         | StoreError::Conflict(detail)
         | StoreError::Unsupported(detail)
         | StoreError::NotFound(detail) => SwarmStateError::Schema(detail),
+        // Schema DDL never deletes a referenced row; keep the phase fail-closed
+        // if a future statement reports one.
+        StoreError::InUse {
+            resource, count, ..
+        } => SwarmStateError::Schema(format!(
+            "schema statement reported {count} referenced {resource} row(s)"
+        )),
     }
 }
 

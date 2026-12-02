@@ -15,7 +15,7 @@
 //! non-empty database without this build's `swarm_meta`, or an unknown schema
 //! version aborts the process instead of falling back to a local file or
 //! silently reusing the session store. 只有缺失的派生索引可修复；权威对象不重建。
-//! v1 仅在持有 schema 锁的事务内新增 Vault 对象并更新版本号。
+//! 旧版本迁移只在持有 schema 锁的事务内追加新对象并更新版本号。
 //!
 //! ## Statement shape
 //!
@@ -50,6 +50,8 @@
 //! same id (`design §9.5`). `(logical_id, seq)` is the primary key and
 //! `swarm_items_by_id` is a plain index.
 
+mod agents;
+mod automations;
 mod budget;
 mod codec;
 mod item;
@@ -57,6 +59,7 @@ mod schema;
 mod session;
 mod sql;
 mod store_impl;
+mod templates;
 mod turn;
 mod vault_mounts;
 mod vault_rekey;
@@ -135,8 +138,8 @@ impl SwarmStateStore {
         Ok(store)
     }
 
-    /// 维护排空只能连接并验证 v2，不允许初始化或迁移。
-    pub(crate) async fn open_existing_v2(
+    /// 维护排空只能连接并验证当前版本，不允许初始化或迁移。
+    pub(crate) async fn open_existing_current(
         config: &SwarmStateStoreConfig,
     ) -> Result<Self, SwarmStateError> {
         let store = Self::connect(config).await?;
@@ -144,11 +147,11 @@ impl SwarmStateStore {
             .pool
             .begin()
             .await
-            .map_err(|_| SwarmStateError::Schema("cannot verify existing v2 schema".into()))?;
+            .map_err(|_| SwarmStateError::Schema("cannot verify existing schema".into()))?;
         schema::require_current_schema(&mut tx).await?;
         tx.rollback()
             .await
-            .map_err(|_| SwarmStateError::Schema("cannot finish v2 schema check".into()))?;
+            .map_err(|_| SwarmStateError::Schema("cannot finish schema check".into()))?;
         Ok(store)
     }
 

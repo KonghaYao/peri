@@ -4,8 +4,11 @@ use std::time::Duration;
 
 use url::Url;
 
+#[path = "config_automations.rs"]
+mod automations;
 #[path = "config_vaults.rs"]
 mod vaults;
+pub use automations::AutomationsConfig;
 pub(crate) use vaults::load_rekey_keys;
 pub use vaults::VaultConfig;
 
@@ -217,6 +220,10 @@ pub struct SwarmConfig {
     pub bun: BunConfig,
     pub model: ModelConfig,
     pub sse_heartbeat: Duration,
+    /// Automations switch and scheduler tuning
+    /// (`PERI_SWARM_AUTOMATIONS_ENABLED` and the `PERI_SWARM_AUTOMATION_*`
+    /// bounds).
+    pub automations: AutomationsConfig,
 }
 
 impl SwarmConfig {
@@ -283,6 +290,7 @@ impl SwarmConfig {
             bun,
             model,
             sse_heartbeat: parse_sse_heartbeat(&lookup)?,
+            automations: AutomationsConfig::from_env_map(&lookup)?,
         })
     }
 

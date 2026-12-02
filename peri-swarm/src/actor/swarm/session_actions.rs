@@ -34,6 +34,10 @@ pub struct Create {
     pub prompt_cache_options: crate::service::UpdateField<crate::domain::PromptCacheOptions>,
     #[serde(default)]
     pub initial_input: Option<String>,
+    /// Idempotency receipt key of `initial_input`; `None` keeps the
+    /// best-effort semantics of an interactive create.
+    #[serde(default)]
+    pub initial_input_id: Option<String>,
     pub environment: EnvironmentKind,
     /// Caller-supplied hosted environment id (S8a3a); `None` mints one.
     #[serde(default)]
@@ -80,6 +84,7 @@ impl Handler<Create> for SwarmActor {
             metadata: action.metadata,
             prompt_cache_options: action.prompt_cache_options,
             initial_input: action.initial_input,
+            initial_input_id: action.initial_input_id,
             environment: action.environment,
             environment_id: action.environment_id,
             vault_ids: action.vault_ids,

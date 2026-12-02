@@ -130,6 +130,7 @@ impl SwarmService for AcpSwarmService {
                         &runtime,
                         &command.logical_id,
                         text,
+                        command.initial_input_id.as_deref(),
                         command.defer_initial_turn,
                     )
                     .await?;
@@ -348,6 +349,7 @@ impl SwarmService for AcpSwarmService {
                     &runtime,
                     &command.logical_id,
                     text,
+                    command.initial_input_id.as_deref(),
                     command.defer_initial_turn,
                 )
                 .await?;
