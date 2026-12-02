@@ -117,7 +117,8 @@ pub(crate) fn source_at(origin: (f32, f32), scale: f32, point: (f32, f32)) -> (f
     ((point.0 - origin.0) / scale, (point.1 - origin.1) / scale)
 }
 
-/// 源图像素点对应的画布像素点。
+/// 源图像素点对应的画布像素点（几何测试用）。
+#[cfg(test)]
 #[must_use]
 pub(crate) fn screen_at(origin: (f32, f32), scale: f32, source: (f32, f32)) -> (f32, f32) {
     (origin.0 + source.0 * scale, origin.1 + source.1 * scale)
@@ -229,7 +230,8 @@ pub(crate) struct SourceWindow {
 }
 
 impl SourceWindow {
-    /// 可见源区域覆盖整张图（未放大到超出画布）。
+    /// 可见源区域覆盖整张图（未放大到超出画布；几何测试用）。
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn is_full_image(self, image: (u32, u32)) -> bool {
         self.source_x == 0

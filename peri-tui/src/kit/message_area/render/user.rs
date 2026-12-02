@@ -240,6 +240,7 @@ pub(super) fn render_user_bubble_lines(
                     rows: placement.rows,
                     x_offset: image_prefix.saturating_add(placement.x_offset),
                     image: placement.image,
+                    source: crate::kit::image_viewer::ViewerSourceId::File(url.clone()),
                 }),
             });
             image_anchors.push(super::ImageAnchor {
@@ -369,6 +370,7 @@ fn push_uploaded_image(
             rows: placement.rows,
             x_offset: prefix.saturating_add(placement.x_offset),
             image: placement.image,
+            source: crate::kit::image_viewer::ViewerSourceId::Uploaded(attachment.upload_id()),
         }),
     });
     rows_left.saturating_sub(placement.rows)

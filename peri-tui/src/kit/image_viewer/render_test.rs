@@ -12,7 +12,7 @@ use crate::kit::terminal_caps::{GraphicsProtocol, TerminalCaps};
 use serial_test::serial;
 
 use super::*;
-use crate::kit::image_viewer::ViewerStatus;
+use crate::kit::image_viewer::model::ViewerStatus;
 use crate::kit::image_viewer::state::{ImageViewer, ViewerOpen};
 use crate::kit::image_viewer::{RestoreTarget, ViewerSourceId};
 

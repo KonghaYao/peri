@@ -403,3 +403,43 @@ fn buffer_text(buf: &Buffer, y: u16) -> String {
     }
     out
 }
+
+/// 预览命中区来自完成帧的实际绘制矩形；松手要求同一矩形、同一会话且未遮挡。
+#[test]
+fn preview_hit_requires_inside_point_and_same_frame_rect() {
+    let hit = PreviewHit {
+        rect: Rect::new(2, 3, 10, 4),
+        source: image_view::UploadId {
+            digest: 1,
+            media: crate::kit::image_view::UploadMedia::Png,
+        },
+    };
+    assert_eq!(hit_at(Some(hit), 2, 3), Some(hit), "左上角含入");
+    assert_eq!(hit_at(Some(hit), 11, 6), Some(hit), "右下角前一格含入");
+    assert_eq!(hit_at(Some(hit), 12, 3), None, "右边界外不命中");
+    assert_eq!(hit_at(Some(hit), 2, 7), None, "下边界外不命中");
+    assert_eq!(hit_at(None, 2, 3), None, "未画出预览时无命中");
+
+    let press = PreviewPress { hit, session: 5 };
+    assert!(release_matches(&press, Some(hit), 5, false));
+    assert!(
+        !release_matches(&press, Some(hit), 6, false),
+        "会话切换使旧按压失效"
+    );
+    assert!(
+        !release_matches(&press, Some(hit), 5, true),
+        "遮挡使旧按压失效"
+    );
+    let reflowed = PreviewHit {
+        rect: Rect::new(20, 3, 10, 4),
+        ..hit
+    };
+    assert!(
+        !release_matches(&press, Some(reflowed), 5, false),
+        "resize/重绘后矩形不同则不打开"
+    );
+    assert!(
+        !release_matches(&press, None, 5, false),
+        "预览已消失则不打开"
+    );
+}

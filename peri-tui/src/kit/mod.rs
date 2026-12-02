@@ -40,8 +40,8 @@ pub mod image_overlay;
 pub mod image_preview;
 pub mod image_safety;
 pub(crate) mod image_view;
-#[allow(dead_code, unused_imports)] // 阶段 3a 查看器核心层；阶段 3b 接线后移除。
 pub(crate) mod image_viewer;
+pub(crate) mod image_viewer_host;
 pub(crate) mod inline_image;
 pub mod inline_nav;
 pub mod input_area;

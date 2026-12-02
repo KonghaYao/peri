@@ -328,6 +328,7 @@ fn push_tool_image_lines(
                     rows: placement.rows,
                     x_offset: prefix.saturating_add(placement.x_offset),
                     image: placement.image,
+                    source: crate::kit::image_viewer::ViewerSourceId::Uploaded(*id),
                 }),
             });
             image_anchors.push(super::ImageAnchor {

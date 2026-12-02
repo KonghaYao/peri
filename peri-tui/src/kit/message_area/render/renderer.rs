@@ -75,6 +75,8 @@ pub(crate) struct InlineImagePlacement {
     pub(in super::super) x_offset: u16,
     /// 已编码的协议句柄；render body 只 clone `Arc`，不触 IO。
     pub(in super::super) image: std::sync::Arc<crate::kit::image_preview::InlineImage>,
+    /// 图源身份：查看器打开动作与命中身份用（文件路径或上传摘要）。
+    pub(in super::super) source: crate::kit::image_viewer::ViewerSourceId,
 }
 
 impl PartialEq for ImageLineInfo {
@@ -90,6 +92,7 @@ impl PartialEq for ImageLineInfo {
                         && a.cols == b.cols
                         && a.rows == b.rows
                         && a.x_offset == b.x_offset
+                        && a.source == b.source
                         && std::sync::Arc::ptr_eq(&a.image, &b.image)
                 }
                 _ => false,
@@ -609,6 +612,10 @@ fn vm_to_lines_impl(
                                                     x_offset: prefix
                                                         .saturating_add(placement.x_offset),
                                                     image: placement.image,
+                                                    source:
+                                                        crate::kit::image_viewer::ViewerSourceId::File(
+                                                            source.source.clone(),
+                                                        ),
                                                 }),
                                             });
                                         } else {

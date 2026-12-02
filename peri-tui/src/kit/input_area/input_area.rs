@@ -114,7 +114,7 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
 
     // 附件预览：渲染 body 写预留几何/缓存键，post_component_draw 只读缓存画协议。
     let preview_frame = hooks.use_state(attachment_preview::PreviewFrame::default);
-    hooks.use_hook(|| attachment_preview::AttachmentPreviewDrawHook::new(preview_frame));
+    attachment_preview::mount(&mut hooks, preview_frame);
 
     // 终端焦点切换（tmux 窗格 / 终端标签切换）：FocusGained/FocusLost 更新 term_focused
     {

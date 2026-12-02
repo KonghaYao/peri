@@ -1,0 +1,422 @@
+//! 图片查看器接线层：协议清理门、鼠标路由与抢占/恢复目标。
+//!
+//! 保护点：
+//! - 未验收的 Sixel 整片重绘路径默认关闭（不越权启用）；
+//! - 查看器打开期间全屏消费鼠标（含缩放极限），关闭后消费一次松手；
+//! - 审批/OAuth 等前景接管先取消手势再关闭，恢复目标原样交还；
+//! - Esc 一次退出；第二次 Esc 不再命中查看器；
+//! - 后端变化（resize/字体/协议）保留缩放并取消旧拖拽。
+
+use std::sync::Arc;
+
+use image::{DynamicImage, RgbaImage};
+use ratatui_kit::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use serial_test::serial;
+
+use super::*;
+use crate::kit::image_viewer::model::{ReadingAnchorKey, ViewerFollow};
+use crate::kit::image_viewer::state::ViewerGesture;
+
+fn caps(graphics: GraphicsProtocol) -> TerminalCaps {
+    TerminalCaps {
+        graphics,
+        ..TerminalCaps::default()
+    }
+}
+
+fn solid(width: u32, height: u32) -> Arc<DynamicImage> {
+    Arc::new(DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+        width,
+        height,
+        image::Rgba([40, 160, 90, 255]),
+    )))
+}
+
+fn term() -> Rect {
+    Rect::new(0, 0, 80, 24)
+}
+
+fn restore() -> RestoreTarget {
+    RestoreTarget {
+        follow: ViewerFollow::BrowseHistory,
+        anchor: Some(ReadingAnchorKey {
+            entry: "1:42".to_string(),
+            row: 3,
+        }),
+        focused_entry: Some(1),
+        input_focus: false,
+    }
+}
+
+fn open_host(caps: TerminalCaps) -> ViewerHost {
+    let mut host = ViewerHost::new();
+    host.open_with_image_for_test(
+        ViewerSourceId::File("/tmp/viewer-demo.png".to_string()),
+        restore(),
+        term(),
+        (10, 20),
+        caps,
+        solid(800, 400),
+    );
+    host
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn down(column: u16, row: u16) -> MouseEvent {
+    mouse(MouseEventKind::Down(MouseButton::Left), column, row)
+}
+
+fn up(column: u16, row: u16) -> MouseEvent {
+    mouse(MouseEventKind::Up(MouseButton::Left), column, row)
+}
+
+fn is_consumed(outcome: ViewerPointer) -> bool {
+    matches!(outcome.into_parts().0, EventResult::Consumed)
+}
+
+#[serial]
+#[test]
+fn sixel_repaint_path_is_not_enabled_by_default() {
+    let default_sixel = SIXEL_REPAINT_VERIFIED;
+    assert!(
+        !default_sixel,
+        "Sixel 整片重绘必须在真实终端验收后才可默认启用"
+    );
+    assert_eq!(
+        gate_for(caps(GraphicsProtocol::Sixel), SIXEL_REPAINT_VERIFIED),
+        ViewerGate::UnverifiedCleanup
+    );
+    assert_eq!(
+        gate_for(caps(GraphicsProtocol::Sixel), true),
+        ViewerGate::Enabled,
+        "显式验收标记才允许启用"
+    );
+    assert_eq!(
+        gate_for(caps(GraphicsProtocol::Kitty), false),
+        ViewerGate::Enabled,
+        "Kitty 沿用既有占位符自动清理路径"
+    );
+    assert_eq!(
+        cleanup_gate(
+            ViewerCleanup::Repaint,
+            GraphicsProtocol::Sixel,
+            KITTY_PLACEHOLDER_CLEANUP_VERIFIED,
+            SIXEL_REPAINT_VERIFIED,
+        ),
+        ViewerCleanup::Nothing,
+        "未验收时 Sixel 不得执行整片重绘"
+    );
+    assert_eq!(
+        cleanup_gate(
+            ViewerCleanup::Repaint,
+            GraphicsProtocol::Sixel,
+            KITTY_PLACEHOLDER_CLEANUP_VERIFIED,
+            true,
+        ),
+        ViewerCleanup::Repaint
+    );
+    assert_eq!(
+        cleanup_gate(
+            ViewerCleanup::Automatic,
+            GraphicsProtocol::Kitty,
+            KITTY_PLACEHOLDER_CLEANUP_VERIFIED,
+            SIXEL_REPAINT_VERIFIED,
+        ),
+        ViewerCleanup::Automatic
+    );
+}
+
+#[serial]
+#[test]
+fn preempt_cancels_gesture_closes_and_swallows_release() {
+    let mut host = open_host(caps(GraphicsProtocol::Kitty));
+    let canvas = host.viewer.layout().expect("布局").canvas;
+    assert!(is_consumed(host.mouse(&down(
+        canvas.x.saturating_add(2),
+        canvas.y.saturating_add(2)
+    ))));
+    assert!(
+        matches!(host.gesture(), ViewerGesture::Panning { .. }),
+        "画布内按下应开始拖拽"
+    );
+
+    let restored = host.preempt().expect("抢占应返回恢复目标");
+    assert_eq!(restored, restore());
+    assert!(!host.is_open(), "抢占必须关闭查看器");
+    assert!(host.swallow_release_for_test());
+
+    // 审批已接管：随后的松手被查看器消费，不会 click-through 到审批。
+    assert!(is_consumed(host.mouse(&up(
+        canvas.x.saturating_add(4),
+        canvas.y.saturating_add(3)
+    ))));
+    assert!(!host.swallow_release_for_test(), "松手只消费一次");
+    assert_eq!(host.preempt(), None, "重复抢占幂等");
+}
+
+#[serial]
+#[test]
+fn new_pointer_down_after_preempt_is_left_to_foreground() {
+    let mut host = open_host(caps(GraphicsProtocol::Kitty));
+    host.set_pointer_down_for_test();
+    let _ = host.preempt();
+    assert!(host.swallow_release_for_test());
+    // 前景（审批）接收新的 Down：查看器不再拦截，也不吞掉那次松手。
+    let outcome = host.mouse(&down(5, 5));
+    assert!(!is_consumed(outcome), "前景的新手势必须放行");
+    assert!(!host.swallow_release_for_test());
+    assert!(!is_consumed(host.mouse(&up(5, 5))));
+}
+
+#[serial]
+#[test]
+fn close_button_and_mask_close_once_and_return_restore_target() {
+    let mut host = open_host(caps(GraphicsProtocol::Kitty));
+    let layout = host.viewer.layout().expect("布局");
+    let close = layout.toolbar.close;
+    let outcome = host.mouse(&down(close.x, close.y));
+    let (result, restored) = outcome.into_parts();
+    assert_eq!(result, EventResult::Consumed);
+    assert_eq!(restored, Some(restore()));
+    assert!(!host.is_open());
+    assert!(host.swallow_release_for_test(), "关闭后松手必须被消费");
+    let (result, _) = host.mouse(&up(close.x, close.y)).into_parts();
+    assert_eq!(result, EventResult::Consumed);
+
+    // 遮罩点击同样关闭并交还恢复目标。
+    let mut host = open_host(caps(GraphicsProtocol::Kitty));
+    let outcome = host.mouse(&down(0, 0));
+    let (_, restored) = outcome.into_parts();
+    assert_eq!(restored, Some(restore()));
+}
+
+#[serial]
+#[test]
+fn esc_closes_once_and_second_esc_is_ignored() {
+    let mut host = open_host(caps(GraphicsProtocol::Kitty));
+    let (result, restored) = host
+        .key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .into_parts();
+    assert_eq!(result, EventResult::Consumed);
+    assert_eq!(restored, Some(restore()));
+    assert!(!host.is_open());
+    let (result, restored) = host
+        .key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .into_parts();
+    assert_eq!(result, EventResult::Ignored, "第二次 Esc 不再命中查看器");
+    assert_eq!(restored, None);
+}
+
+#[serial]
+#[test]
+fn wheel_is_consumed_even_at_zoom_limit() {
+    let mut host = open_host(caps(GraphicsProtocol::Kitty));
+    let canvas = host.viewer.layout().expect("布局").canvas;
+    let point = (canvas.x + 2, canvas.y + 2);
+    for _ in 0..40 {
+        assert!(is_consumed(host.mouse(&mouse(
+            MouseEventKind::ScrollUp,
+            point.0,
+            point.1
+        ))));
+    }
+    let percent = host.viewer.zoom_percent().expect("已打开应可缩放");
+    assert!(percent <= 400, "缩放上限 400%：{percent}");
+    for _ in 0..80 {
+        assert!(is_consumed(host.mouse(&mouse(
+            MouseEventKind::ScrollDown,
+            point.0,
+            point.1
+        ))));
+    }
+    let percent = host.viewer.zoom_percent().expect("已打开应可缩放");
+    assert!(percent >= 1, "缩小仍保持在适应尺寸以上：{percent}");
+}
+
+#[serial]
+#[test]
+fn keyboard_actions_apply_and_other_keys_are_swallowed() {
+    let mut host = open_host(caps(GraphicsProtocol::Kitty));
+    let before = host.viewer.zoom_percent().expect("缩放");
+    assert!(is_consumed(
+        host.key(&KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE))
+    ));
+    assert!(host.viewer.zoom_percent().expect("缩放") > before);
+    assert!(is_consumed(
+        host.key(&KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE))
+    ));
+    let fit = host.viewer.zoom_percent().expect("缩放");
+    assert!(is_consumed(
+        host.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+    ));
+    assert_eq!(host.viewer.zoom_percent(), Some(fit), "未知按键不改变视图");
+    assert!(host.is_open(), "未知按键不得关闭查看器");
+}
+
+#[serial]
+#[test]
+fn backend_change_keeps_zoom_and_cancels_drag() {
+    let mut host = open_host(caps(GraphicsProtocol::Kitty));
+    let canvas = host.viewer.layout().expect("布局").canvas;
+    let _ = host.mouse(&down(canvas.x + 2, canvas.y + 2));
+    // 放大到明显高于新画布的适应比例，才能观察“保留缩放”。
+    for _ in 0..5 {
+        host.viewer.zoom_in();
+    }
+    let before = host.viewer.zoom_percent().expect("缩放");
+    assert!(before > 200, "夹具应先放大：{before}");
+    let _ = host.sync_backend(
+        Rect::new(0, 0, 100, 30),
+        Some((10, 20)),
+        caps(GraphicsProtocol::Kitty),
+    );
+    assert!(
+        matches!(host.gesture(), ViewerGesture::Idle),
+        "resize 必须取消旧拖拽"
+    );
+    let after = host.viewer.zoom_percent().expect("缩放");
+    assert!(
+        after.abs_diff(before) <= 2,
+        "未触边界时 resize 保持缩放：before={before} after={after}"
+    );
+    assert_eq!(host.viewer.term_rect(), Rect::new(0, 0, 100, 30));
+}
+
+#[serial]
+#[test]
+fn sixel_open_request_is_denied_with_text_status() {
+    crate::kit::atoms::init_atoms();
+    crate::i18n::init(Some("en"));
+    NOTIFICATION.set(None);
+    let mut host = ViewerHost::new();
+    let _ = host.open_request(
+        &ViewerOpenRequest {
+            seq: 1,
+            source: ViewerSourceId::File("/tmp/demo.png".to_string()),
+            restore: restore(),
+        },
+        term(),
+        Some((10, 20)),
+        caps(GraphicsProtocol::Sixel),
+    );
+    assert!(!host.is_open(), "未验收的 Sixel 不得打开像素查看器");
+    let message = {
+        let state = NOTIFICATION.state();
+        let guard = state.read();
+        guard
+            .as_ref()
+            .map(|notification| notification.message.clone())
+            .expect("应给出文字状态")
+    };
+    assert!(
+        message.contains("verified"),
+        "文字状态应说明清理路径未验收：{message}"
+    );
+    NOTIFICATION.set(None);
+}
+
+#[serial]
+#[test]
+#[serial]
+fn session_reset_discards_open_request_and_restore() {
+    crate::kit::atoms::init_atoms();
+    BRIDGE_RESET_COUNTER.set(1);
+    let mut host = open_host(caps(GraphicsProtocol::Kitty));
+    let pending = ViewerOpenRequest {
+        seq: 9,
+        source: ViewerSourceId::File("/tmp/other.png".to_string()),
+        restore: restore(),
+    };
+    host.sync_session(2, pending.seq);
+    assert!(!host.is_open(), "会话边界关闭查看器");
+    let _ = host.open_request(
+        &pending,
+        term(),
+        Some((10, 20)),
+        caps(GraphicsProtocol::Kitty),
+    );
+    assert!(!host.is_open(), "跨会话的旧请求不得在新会话重新打开");
+    assert_eq!(host.viewer.gesture(), ViewerGesture::Idle);
+}
+
+/// 组件级挂载：请求槽 → effect 打开 → 根 post_component_draw 画出 OverlayFrame。
+#[component]
+fn ViewerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let host = use_host(&mut hooks);
+    hooks.use_hook(|| ViewerDrawHook::new(host));
+    mount(&mut hooks, host);
+    element!(View(
+        width: ratatui_kit::ratatui::layout::Constraint::Length(0),
+        height: ratatui_kit::ratatui::layout::Constraint::Length(0),
+    ))
+}
+
+fn buffer_contains(buf: &ratatui_kit::ratatui::buffer::Buffer, needle: &str) -> bool {
+    (buf.area.top()..buf.area.bottom()).any(|y| {
+        (buf.area.left()..buf.area.right())
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect::<String>()
+            .contains(needle)
+    })
+}
+
+#[serial]
+#[test]
+fn mounted_viewer_opens_from_request_and_draws_frame() {
+    crate::kit::atoms::init_atoms();
+    crate::i18n::init(Some("en"));
+    // 串行测试之间仍可能残留前景原子：查看器在接管态下会主动让路。
+    *POPUP_KIND.state().write() = None;
+    *ACTIVE_PANEL.state().write() = None;
+    *HITL_PENDING.state().write() = None;
+    *ASK_USER_PENDING.state().write() = None;
+    *OAUTH_INFO.state().write() = None;
+    WIZARD_ACTIVE.set(false);
+    SETUP_PREFLIGHT.set(false);
+    let saved_caps = *TERMINAL_CAPS.state().read();
+    TERMINAL_CAPS.set(caps(GraphicsProtocol::Kitty));
+    VIEWER_OPEN_REQUEST.set(None);
+    VIEWER_RESTORE_RESULT.set(None);
+    VIEWER_VISIBLE.set(false);
+    NOTIFICATION.set(None);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("viewer-mount.png");
+    image::RgbaImage::from_pixel(40, 20, image::Rgba([90, 40, 200, 255]))
+        .save(&path)
+        .expect("png fixture");
+    request_open(
+        ViewerSourceId::File(path.to_string_lossy().into_owned()),
+        RestoreTarget::default(),
+    );
+
+    let buf = ratatui_kit::test_util::render_frames(element!(ViewerHarness()), 80, 24, 2);
+    assert!(
+        buffer_contains(&buf, "Image viewer"),
+        "请求槽应驱动 effect 打开唯一查看器并绘制 OverlayFrame"
+    );
+    assert!(
+        buffer_contains(&buf, "viewer-mount.png"),
+        "标题应显示图源文件名"
+    );
+    assert!(
+        buffer_contains(&buf, "[×]"),
+        "工具栏应绘制关闭动作（命中区同源）"
+    );
+
+    VIEWER_OPEN_REQUEST.set(None);
+    VIEWER_RESTORE_RESULT.set(None);
+    VIEWER_VISIBLE.set(false);
+    NOTIFICATION.set(None);
+    TERMINAL_CAPS.set(saved_caps);
+}

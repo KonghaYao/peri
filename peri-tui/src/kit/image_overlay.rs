@@ -534,6 +534,8 @@ pub fn ImageOverlay(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let _caps = hooks.use_atom(&crate::kit::atoms::TERMINAL_CAPS);
     let _popup = hooks.use_atom(&crate::kit::atoms::POPUP_KIND);
     let _panel = hooks.use_atom(&crate::kit::atoms::ACTIVE_PANEL);
+    // 唯一图片查看器打开时让路（遮挡判定经 mouse_router 读取该原子）。
+    let _viewer = hooks.use_atom(&crate::kit::image_viewer_host::VIEWER_VISIBLE);
     let (term_w, term_h) = hooks.use_terminal_size();
 
     // 三态触发仲裁（§7.3；优先级稳定 hover > cursor > focus；遮挡 → None）。

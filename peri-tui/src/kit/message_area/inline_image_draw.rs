@@ -13,10 +13,13 @@ use std::sync::Arc;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::buffer::Buffer;
 use ratatui_kit::ratatui::layout::Rect;
+use ratatui_kit::ratatui::style::Style;
+use unicode_width::UnicodeWidthStr;
 
 use super::selection::SlotIndex;
 use super::vm_cache_slot::VmCacheSlot;
 use crate::kit::image_preview::InlineImage;
+use crate::kit::image_viewer::ViewerSourceId;
 
 /// 一帧内的图片放置（槽内绝对视觉行 + 消息区内的屏幕列）。
 pub(super) struct InlineDraw {
@@ -27,6 +30,25 @@ pub(super) struct InlineDraw {
     pub(super) cols: u16,
     pub(super) rows: u16,
     pub(super) image: Arc<InlineImage>,
+    /// 稳定条目身份：slot + 内容 hash + 条目内图片位置。
+    pub(super) slot_index: usize,
+    pub(super) vm_hash: u64,
+    pub(super) logical_idx: usize,
+    /// 图源身份（查看器打开动作）。
+    pub(super) source: ViewerSourceId,
+}
+
+/// 完成帧实际画出的图片命中区（按下/松手与打开动作共用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct InlineImageHit {
+    /// 实际绘制矩形（纵向已裁切；横向越界时是标签的可见交集）。
+    pub(super) rect: Rect,
+    pub(super) slot_index: usize,
+    pub(super) vm_hash: u64,
+    pub(super) logical_idx: usize,
+    pub(super) source: ViewerSourceId,
+    /// 横向越界：像素未画，标签替代；仍可打开查看器。
+    pub(super) label: bool,
 }
 
 /// 渲染 body 与绘制 hook 之间的单帧数据（`State` 句柄跨 hook 顺序共享）。
@@ -77,6 +99,10 @@ pub(super) fn collect(
                 cols: placement.cols,
                 rows: placement.rows,
                 image: Arc::clone(&placement.image),
+                slot_index: slot,
+                vm_hash: cache.content_hash,
+                logical_idx: info.logical_idx,
+                source: placement.source.clone(),
             });
         }
     }
@@ -105,35 +131,89 @@ pub(super) fn clear(frame: State<InlineFrame>) {
 
 /// 绘制一帧内联图片；`clip` 是消息区当帧可见区域（已扣掉底部指示器）。
 ///
-/// 部分可见的图片按可见行裁切：`visible_rect` 给出屏幕矩形与需跳过的编码行，
-/// 切片协议只写落在 `clip` 内的片段。
-pub(super) fn draw_placements(buf: &mut Buffer, clip: Rect, scroll_y: usize, draws: &[InlineDraw]) {
+/// 部分可见的图片按可见行裁切：`draw_region` 给出屏幕矩形与需跳过的编码行，
+/// 切片协议只写落在 `clip` 内的片段。横向越界时协议无法安全裁切（`SlicedImage`
+/// 不支持负 x），改为在可见交集内画可读标签，并保留打开动作的命中区。
+pub(super) fn draw_placements(
+    buf: &mut Buffer,
+    clip: Rect,
+    scroll_y: usize,
+    draws: &[InlineDraw],
+) -> Vec<InlineImageHit> {
+    let mut hits = Vec::new();
     for draw in draws {
         if draw.cols == 0 || draw.rows == 0 {
             continue;
         }
-        if let Some(visible) = crate::kit::image_view::draw::visible_rect(
+        let Some(region) = crate::kit::image_view::draw::draw_region(
             clip,
             draw.vis_row,
             scroll_y,
             draw.x,
             draw.cols,
             draw.rows,
-        ) {
+        ) else {
+            continue;
+        };
+        if region.horizontal_overflow {
+            draw_overflow_label(buf, region.rect);
+        } else {
             draw.image
-                .render_rows(visible.rect, usize::from(visible.skip_rows), buf);
+                .render_rows(region.rect, usize::from(region.skip_rows), buf);
         }
+        hits.push(InlineImageHit {
+            rect: region.rect,
+            slot_index: draw.slot_index,
+            vm_hash: draw.vm_hash,
+            logical_idx: draw.logical_idx,
+            source: draw.source.clone(),
+            label: region.horizontal_overflow,
+        });
     }
+    hits
+}
+
+/// 横向越界时的可读状态标签（像素协议不画，避免被缩放到错误宽度）。
+fn draw_overflow_label(buf: &mut Buffer, rect: Rect) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let raw = crate::i18n::tr("image-inline-too-wide");
+    let text = crate::kit::image_safety::sanitize_for_terminal(&raw);
+    if text.is_empty() {
+        return;
+    }
+    let text = crate::truncate::truncate_to_width(&text, usize::from(rect.width));
+    if text.width() == 0 {
+        return;
+    }
+    let color = peri_theme::atoms::THEME_ATOM
+        .state()
+        .read()
+        .semantic
+        .text
+        .secondary;
+    buf.set_stringn(
+        rect.x,
+        rect.y,
+        &text,
+        usize::from(rect.width),
+        Style::default().fg(color),
+    );
 }
 
 /// 跨帧持有一帧的放置与视口参数；绘制发生在 Paragraph 之后，避免被文字覆盖。
+///
+/// 绘制完成后把「实际画出的矩形」写成命中快照：点击 handler 只读完成帧，
+/// 滚动/resize/遮挡后的旧按压因矩形或身份变化自然失效。
 pub(super) struct InlineImageDrawHook {
     frame: State<InlineFrame>,
+    hits: State<Arc<Vec<InlineImageHit>>>,
 }
 
 impl InlineImageDrawHook {
-    pub(super) fn new(frame: State<InlineFrame>) -> Self {
-        Self { frame }
+    pub(super) fn new(frame: State<InlineFrame>, hits: State<Arc<Vec<InlineImageHit>>>) -> Self {
+        Self { frame, hits }
     }
 }
 
@@ -144,10 +224,8 @@ impl Hook for InlineImageDrawHook {
 
     fn post_component_draw(&mut self, drawer: &mut ComponentDrawer) {
         let frame = self.frame.read();
-        if frame.placements.is_empty() {
-            return;
-        }
         let Some(area) = frame.area else {
+            *self.hits.write_no_update() = Arc::default();
             return;
         };
         let clip = Rect::new(
@@ -156,6 +234,7 @@ impl Hook for InlineImageDrawHook {
             area.width,
             area.height.min(frame.vis_height),
         );
-        draw_placements(drawer.buffer_mut(), clip, frame.scroll_y, &frame.placements);
+        let hits = draw_placements(drawer.buffer_mut(), clip, frame.scroll_y, &frame.placements);
+        *self.hits.write_no_update() = Arc::new(hits);
     }
 }

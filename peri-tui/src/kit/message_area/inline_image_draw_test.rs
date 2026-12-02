@@ -13,6 +13,7 @@ use super::transcript::Transcript;
 use super::vm_cache_slot::VmCacheSlot;
 use crate::kit::atoms::ViewModelsSnapshot;
 use crate::kit::entry_render_cache::{EntryRenderContext, EntrySurface};
+use crate::kit::image_viewer::ViewerSourceId;
 use crate::kit::inline_image::single_budget;
 use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit};
 use peri_theme::atoms::THEME_ATOM;
@@ -104,10 +105,26 @@ fn has_halfblock(buf: &Buffer) -> bool {
     })
 }
 
+fn row_text(buf: &Buffer, row: u16) -> String {
+    (buf.area.left()..buf.area.right())
+        .map(|x| buf[(x, row)].symbol().to_string())
+        .collect()
+}
+
 /// 写入一张本地 PNG 并返回 markdown 可用的来源文本。
 fn red_png(dir: &tempfile::TempDir) -> String {
     let file = dir.path().join("red.png");
     let image = image::RgbaImage::from_pixel(64, 64, image::Rgba([220, 30, 30, 255]));
+    image
+        .save_with_format(&file, image::ImageFormat::Png)
+        .expect("inline image draw: png fixture must encode");
+    file.to_str().expect("utf8 path").replace('\\', "/")
+}
+
+/// 宽横图：横向越界用例需要足够宽的编码宽度来放可读标签。
+fn wide_png(dir: &tempfile::TempDir) -> String {
+    let file = dir.path().join("wide.png");
+    let image = image::RgbaImage::from_pixel(640, 64, image::Rgba([220, 30, 30, 255]));
     image
         .save_with_format(&file, image::ImageFormat::Png)
         .expect("inline image draw: png fixture must encode");
@@ -299,4 +316,90 @@ fn mounted_message_area_paints_kitty_escape() {
 
     *crate::kit::atoms::ACTIVE_SESSION_ID.state().write() = previous_session;
     *crate::kit::atoms::VIEW_MODELS.state().write() = previous_vms;
+}
+
+/// 完成帧命中绑定稳定条目身份、图片位置、图源与**实际绘制矩形**。
+#[test]
+fn final_frame_hits_bind_entry_identity_and_drawn_rect() {
+    let dir = tempfile::tempdir().expect("inline image draw: tempdir must exist");
+    let source = red_png(&dir);
+    let width = 80u16;
+    let height = 14u16;
+    let grid = GridSpec::grid_for(width);
+    let cols = u16::try_from(grid.content_width()).expect("content width fits u16");
+    assert!(request_image(&source, cols, height));
+
+    let mut harness = Harness::new(message_with_image(&source), width, height);
+    let index = harness.layout(0, usize::from(height));
+    let placements = collect(&harness.caches, &index, 0, height);
+    assert_eq!(placements.len(), 1);
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    let hits = draw_placements(&mut buf, area, 0, &placements);
+    assert_eq!(hits.len(), 1, "完整可见图片产生一处命中");
+    let hit = &hits[0];
+    let cache = &harness.caches[0];
+    assert_eq!(hit.slot_index, 0);
+    assert_eq!(hit.vm_hash, cache.content_hash);
+    let info = cache
+        .image_lines
+        .iter()
+        .find(|info| info.inline.is_some())
+        .expect("inline placement");
+    assert_eq!(hit.logical_idx, info.logical_idx);
+    assert_eq!(hit.source, ViewerSourceId::File(source.clone()));
+    assert!(!hit.label);
+    let draw = &placements[0];
+    assert_eq!(
+        hit.rect,
+        Rect::new(
+            draw.x,
+            u16::try_from(draw.vis_row).expect("row fits u16"),
+            draw.cols,
+            draw.rows,
+        ),
+        "命中矩形 = 完成帧实际绘制矩形"
+    );
+}
+
+/// 横向越界不再跳过整图：画可读标签、无协议转义，并保留打开动作的命中区。
+#[test]
+fn horizontal_overflow_draws_label_and_keeps_open_hit() {
+    let dir = tempfile::tempdir().expect("inline image draw: tempdir must exist");
+    let source = wide_png(&dir);
+    let width = 80u16;
+    let height = 14u16;
+    let grid = GridSpec::grid_for(width);
+    let cols = u16::try_from(grid.content_width()).expect("content width fits u16");
+    assert!(request_image(&source, cols, height));
+
+    let mut harness = Harness::new(message_with_image(&source), width, height);
+    let index = harness.layout(0, usize::from(height));
+    let placements = collect(&harness.caches, &index, 0, height);
+    assert_eq!(placements.len(), 1);
+    let draw = &placements[0];
+    assert!(draw.cols > 20, "宽横图夹具应有足够编码宽度：{}", draw.cols);
+    // 可见列只到图片中段：横向越界，纵向仍完整。
+    let narrow = Rect::new(0, 0, draw.x.saturating_add(draw.cols / 2), height);
+    assert!(narrow.width > draw.x, "夹具需要至少露出图片左半部分");
+
+    let full_area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(full_area);
+    let hits = draw_placements(&mut buf, narrow, 0, &placements);
+    assert_eq!(hits.len(), 1, "横向越界仍产生打开动作命中区");
+    let hit = &hits[0];
+    assert!(hit.label, "协议无法安全横向裁切时改用标签");
+    assert!(
+        hit.rect.width < draw.cols,
+        "命中区是可见交集：{} < {}",
+        hit.rect.width,
+        draw.cols
+    );
+    assert!(!has_escape(&buf), "横向越界不得写入整图协议转义");
+    assert!(!has_halfblock(&buf), "不得退化为半块字符");
+    let label = row_text(&buf, hit.rect.y);
+    assert!(
+        label.contains("wider"),
+        "可见区域应显示可读状态标签：{label:?}"
+    );
 }

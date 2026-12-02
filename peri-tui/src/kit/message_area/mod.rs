@@ -16,6 +16,7 @@ pub(crate) mod history_layout;
 mod hits;
 mod image_action;
 mod inline_image_draw;
+mod inline_image_hit;
 mod mermaid_scroll;
 mod props;
 pub(crate) mod render;

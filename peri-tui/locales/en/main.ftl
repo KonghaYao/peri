@@ -881,6 +881,8 @@ image-viewer-status-error = This image cannot be opened
 image-viewer-status-no-protocol = This terminal can't render image pixels; close the viewer to continue
 image-viewer-status-too-small = Window is too small to show the image
 image-viewer-cleanup-repaint = This terminal's graphics protocol can't guarantee automatic cleanup; repaint the area before continuing
+image-viewer-unverified-cleanup = Full-screen image viewer cleanup isn't verified for this terminal yet; keeping the inline image
+image-inline-too-wide = Image is wider than the visible area; click to open it
 
 # ---- Message Entry Status Fallbacks (spec §4.1: symbols' text fallbacks) ----
 # Unicode 能力不足时，状态由符号退化为明确文本；同时 serve as aria/语义后备。

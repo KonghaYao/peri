@@ -880,6 +880,8 @@ image-viewer-status-error = 无法打开此图片
 image-viewer-status-no-protocol = 当前终端无法进行图片像素渲染，请关闭查看器继续
 image-viewer-status-too-small = 窗口太小，无法显示图片
 image-viewer-cleanup-repaint = 当前终端的图形协议无法保证自动清理，请先重绘该区域再继续
+image-viewer-unverified-cleanup = 当前终端的全屏图片清理路径尚未验收，已保留行内图片
+image-inline-too-wide = 图片超出可见宽度，点击打开查看器
 
 # ---- 消息条目状态后备文案（spec §4.1：符号的文本后备）----
 msg-status-running = 运行中

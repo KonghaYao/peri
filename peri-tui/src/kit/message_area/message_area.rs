@@ -157,9 +157,13 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     // Moved handler 实时读取——同 CopyButtonHit 模式）。
     let image_rects = hooks.use_state(Arc::<Vec<ImageLineHit>>::default);
     // 内联像素图片绘制（跨帧 hook：渲染 body 填放置，post_component_draw 画）。
+    // 完成帧的命中快照与按下候选由 inline_image_hit 消费（打开唯一查看器）。
     let inline_frame = hooks.use_state(super::inline_image_draw::InlineFrame::default);
-    let _inline_draw =
-        hooks.use_hook(|| super::inline_image_draw::InlineImageDrawHook::new(inline_frame));
+    let inline_hits =
+        hooks.use_state(Arc::<Vec<super::inline_image_draw::InlineImageHit>>::default);
+    let inline_press = hooks.use_state(|| Option::<super::inline_image_hit::InlinePress>::None);
+    let _inline_draw = hooks
+        .use_hook(|| super::inline_image_draw::InlineImageDrawHook::new(inline_frame, inline_hits));
     let genui_rects = hooks.use_state(Arc::<Vec<GenUiButtonHit>>::default);
     let pressed_genui = hooks.use_state(|| Option::<PressedGenuiKey>::None);
     let pressed_overlay = hooks.use_hook(|| PressedOverlay {
@@ -348,6 +352,26 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     genui_action::register_click(&mut hooks, genui_rects, view_models, pressed_genui);
 
     handlers::register_image_hover(&mut hooks, image_rects, image_preview_hover_gate);
+
+    // 内联图片按下/松手：命中完成帧矩形，与 scroll handler 之前的顺序保证
+    // 普通滚轮仍走原路径（本 handler 对滚轮只清理按压并 Ignored）。
+    super::inline_image_hit::register(
+        &mut hooks,
+        inline_hits,
+        inline_press,
+        scroll_state,
+        follow_bottom,
+        vm_caches,
+        gesture,
+        area_rect,
+    );
+    // 查看器关闭后恢复阅读锚点/跟随模式/焦点（effect 边界）。
+    super::inline_image_hit::register_restore_effect(
+        &mut hooks,
+        follow_bottom,
+        scroll_state,
+        vm_caches,
+    );
 
     // [S2 单一事实源] FOCUSED_ENTRY 订阅（hook 声明必须在 handler 之前，hook
     // 顺序每次渲染一致）：仲裁/渲染/外部清除共读同一事实源，无收敛窗口期。
@@ -683,6 +707,12 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         let vis_height = u16::try_from(vp_height).unwrap_or(u16::MAX);
         let placements = {
             let caches = vm_caches.read();
+            super::inline_image_hit::publish_snapshot(
+                &caches,
+                scroll_y,
+                *follow_bottom.read(),
+                focused_entry_atom.read().as_ref(),
+            );
             super::inline_image_draw::collect(&caches, &slot_index, scroll_y, vis_height)
         };
         super::inline_image_draw::set_frame(inline_frame, placements, scroll_y, vis_height);

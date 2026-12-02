@@ -152,11 +152,13 @@ impl ImageViewer {
         self.status
     }
 
-    #[must_use]
+    #[cfg(test)]
     pub(crate) fn gesture(&self) -> ViewerGesture {
         self.gesture
     }
 
+    /// 图源身份（诊断/后续多图切换用；当前唯一查看器不读取）。
+    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn source(&self) -> Option<&ViewerSourceId> {
         self.source.as_ref()
@@ -187,6 +189,9 @@ impl ImageViewer {
     }
 
     /// 画布格矩形（指针换算与命中由阶段 3b 使用）。
+    ///
+    /// 当前接线直接从 `layout().canvas` 取几何；保留此访问器供诊断/测试。
+    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn canvas_rect(&self) -> Option<Rect> {
         self.canvas
@@ -200,13 +205,15 @@ impl ImageViewer {
         super::geometry::image_cells(self.origin, self.scale, decoded.px, canvas, self.cell_px)
     }
 
-    /// 当前能力下的图形后端清理计划。
+    /// 当前能力下的图形后端清理计划（诊断/测试；接线层使用 close/on_backend 返回值）。
+    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn cleanup_plan(&self) -> ViewerCleanup {
         ViewerCleanup::for_caps(&self.caps)
     }
 
     /// 最近一次内部失败原因（仅诊断/测试；用户文案走 [`ViewerStatus`]）。
+    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn last_error(&self) -> Option<&'static str> {
         self.last_error
@@ -319,6 +326,9 @@ impl ImageViewer {
     }
 
     /// 切换图源（保持打开与恢复目标）；旧解码/编码结果全部失效。
+    ///
+    /// 当前 UI 尚无查看器内切图入口；保留核心能力与版本门测试。
+    #[allow(dead_code)]
     pub(crate) fn switch_source(
         &mut self,
         source: ViewerSourceId,

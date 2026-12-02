@@ -31,7 +31,6 @@ pub(crate) mod request;
 pub(crate) mod state;
 
 pub(crate) use model::{
-    ReadingAnchorKey, RestoreTarget, ViewerCleanup, ViewerClose, ViewerFollow, ViewerSourceId,
-    ViewerStatus,
+    ReadingAnchorKey, RestoreTarget, ViewerCleanup, ViewerFollow, ViewerSourceId,
 };
-pub(crate) use state::{ImageViewer, ViewerGesture, ViewerKey, ViewerOpen};
+pub(crate) use state::ViewerKey;
