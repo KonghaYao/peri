@@ -12,7 +12,8 @@ export type SwarmErrorCode =
   | 'unsupported_environment'
   | 'conflict'
   | 'write_queue_full'
-  | 'write_outcome_unknown';
+  | 'write_outcome_unknown'
+  | 'seed_unavailable';
 
 /** HTTP status of a swarm error code; file-API codes follow the frozen wire protocol. */
 export function swarmErrorStatus(code: SwarmErrorCode): number {
@@ -33,6 +34,7 @@ export function swarmErrorStatus(code: SwarmErrorCode): number {
     // commit point (outcome unknown; list before retrying).
     case 'write_queue_full':
     case 'write_outcome_unknown':
+    case 'seed_unavailable':
       return 503;
     default:
       return 500;

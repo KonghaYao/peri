@@ -55,7 +55,8 @@ Host process (SDK / CLI / 测试)
 | `src/swarm/manager.ts` | 本地 swarm 的 logicalEnvId→实例表、并发 `ensure` 单飞、默认持久根与 0700 校验 |
 | `src/swarm/bindings.ts` | `<root>/bindings.json` 原子写（0600），只存路由元数据，不存内层 token |
 | `src/swarm/forward.ts` | `/sandboxes/{id}/mcp` 反向代理：剥离外层鉴权、注入内层 Bearer、流式透传 |
-| `src/swarm/server.ts` | swarm HTTP 路由、稳定 JSON 错误、可选 Bearer 鉴权 |
+| `src/swarm/server.ts` | swarm HTTP 路由、稳定 JSON 错误；seed 路由必须配置并核对内部 Bearer，其它路由沿用原策略 |
+| `src/swarm/seed.ts` | 模板 seed v1：有界正文、跨端摘要、冷态 staging 发布和私有回执 |
 | `src/swarm/main.ts` | `Bun.serve` 入口、env 解析、SIGINT/SIGTERM 关闭 |
 | `src/runtime/provider.ts` | Provider 接口 + `providerFor(platform, selection)`（`PERI_SANDBOX_PROVIDER`） |
 | `src/runtime/systemd-provider.ts` | Linux transient unit 的 start/stop/inspect |
@@ -141,6 +142,14 @@ starting -> ready -> stopping -> closed
 - Swarm 在启用空闲回收时按运行观察 `tools/call` 的任务回执、`tasks/get` 和任务状态通知。非终态任务或在途代理请求使实例保持运行；调用方停止轮询后，Swarm 在空闲扫描时使用原 owner 查询内层 provider，取消回执要等终态。任务全部结算后重新计算空闲时间。空闲回收保留同一 Bun 进程内的冷态路由，下次工具调用复用目录并创建新的 `runId`。
 - 大小边界：stdio 单条 32 MiB（写侧 pendingBytes 2×）；HTTP 请求 8 MiB、响应 33 MiB；listen 单条通知 1 MiB（超限关闭订阅并记录，不截断）。
 - 失败语义：内层进程退出 ⇒ pending 请求失败、实例 `failed`、新请求 503，不自动重启；内层 JSON-RPC 错误按 `code/message/data` 原样回传；`SandboxError` 映射为 `-32602/-32603`，`data.sandbox` 保留桥接错误码。
+
+### Swarm 模板冷态 seed
+
+私有 Bearer 路由 `POST /v1/sandboxes/{logicalEnvId}/seed` 只处理 `env_tpl_` 命名空间。v1 分 `create`、`attach`、`abort`，只有 `create` 接收文件正文与计数。网关把已校验的文件序列与 seed 摘要交给 Bun；Bun 不读对象存储，也不接收其凭据。流式 body 上限 6 MiB（不信任 `Content-Length`），重新检查 50 文件、单文件/整批各 4 MiB、ASCII 逻辑路径、canonical base64、布局和摘要。冷态预算暂定 30 秒，待实机测量。
+
+一个管理进程独占沙箱根。受限 writer 在同根私有 staging 中写普通文件，目录 `0700`、文件 `0600`，不跟随 symlink。文件和回执全部成功后同卷 rename，再登记普通路由，不启动 SRT。`.seed-receipt.json` 位于沙箱根而非 workspace/home，不进入 SRT `allowRead`。无法确认 writer 已退出时只保留私有 staging，不发布，不从 HTTP 递归清理。
+
+重启后 `attach` 核对预期身份和原回执，再恢复 lazy 路由，不读取或重写初始文件；丢卷或回执时显式失败。`abort` 只清理本进程确认的本次发布、目录 inode 仍一致且从未附着/启动/接收普通写入的冷态沙箱；活动、已启动或 owner 不明均拒绝。普通 DELETE 不承担预置回滚，也不删除已公开数据。
 
 ## 8. Provider
 

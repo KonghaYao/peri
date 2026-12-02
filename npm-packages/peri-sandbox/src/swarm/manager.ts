@@ -6,6 +6,14 @@ import { startSandbox } from '../instance/start.js';
 import { SandboxError, type SandboxInstance, type StartSandboxOptions } from '../instance/types.js';
 import { type SwarmBinding, SwarmBindingsStore } from './bindings.js';
 import { assertLogicalEnvId, SwarmError } from './errors.js';
+import {
+  isSeedEnvironment,
+  publishSeed,
+  readSeedReceipt,
+  type SeedReceipt,
+  type SeedRequest,
+  seedUnavailable,
+} from './seed.js';
 
 /** Default persistence root for local swarm sandboxes. */
 export function defaultSwarmSandboxesRoot(): string {
@@ -140,6 +148,9 @@ export class SwarmManager {
   private readonly closing = new Map<string, Promise<CloseSwarmSandboxResult>>();
   /** File writes holding the deletion barrier of one logical environment. */
   private readonly writesInFlight = new Map<string, { count: number; waiters: Array<() => void> }>();
+  private readonly seeding = new Map<string, Promise<unknown>>();
+  /** 只有本进程刚发布、从未附着、启动或接受普通文件写入的目录可以补偿。 */
+  private readonly abortableSeeds = new Map<string, { dev: bigint; ino: bigint }>();
 
   constructor(options: SwarmManagerOptions = {}) {
     this.root = prepareSwarmRoot(resolveSwarmSandboxesRoot(options.root));
@@ -166,6 +177,8 @@ export class SwarmManager {
   /** Whether a real MCP request may start this environment. */
   canStart(logicalEnvId: string): boolean {
     if (this.reservations.has(logicalEnvId) || this.starting.has(logicalEnvId)) return true;
+    // 重启后必须重新核对持久快照及回执，不能用裸绑定启动。
+    if (isSeedEnvironment(logicalEnvId)) return false;
     // A binding without a run id is a reservation that survived a restart; a
     // binding with a run id was started before and stays stopped (S7).
     return this.bindings.get(logicalEnvId)?.lastRunId === null;
@@ -216,6 +229,8 @@ export class SwarmManager {
    */
   async acquireWorkspaceWrite(logicalEnvId: string): Promise<() => void> {
     while (this.closing.has(logicalEnvId)) await this.whenCloseSettled(logicalEnvId);
+    if (this.seeding.has(logicalEnvId)) throw seedUnavailable();
+    this.abortableSeeds.delete(logicalEnvId);
     const existing = this.writesInFlight.get(logicalEnvId);
     const state = existing ?? { count: 0, waiters: [] as Array<() => void> };
     if (existing === undefined) this.writesInFlight.set(logicalEnvId, state);
@@ -269,6 +284,16 @@ export class SwarmManager {
     return { reclaimed, inFlight };
   }
 
+  /** 已发布的 seeded workspace 丢失时不允许普通文件 writer 重建。 */
+  verifySeedWorkspace(logicalEnvId: string): void {
+    if (!isSeedEnvironment(logicalEnvId) || this.describe(logicalEnvId) === undefined) return;
+    try {
+      readSeedReceipt(this.root, deriveSandboxId(logicalEnvId), logicalEnvId);
+    } catch {
+      throw seedUnavailable();
+    }
+  }
+
   /** External state for `GET`/`POST`; `undefined` means "no such environment". */
   describe(logicalEnvId: string): SwarmSandboxDescription | undefined {
     const entry = this.entries.get(logicalEnvId);
@@ -308,6 +333,113 @@ export class SwarmManager {
     };
   }
 
+  /** 只通过校验回执的窄入口操作预置沙箱；不启动 SRT。 */
+  async seed(
+    logicalEnvId: string,
+    request: SeedRequest,
+  ): Promise<(SeedReceipt & { workspacePath: string }) | undefined> {
+    assertLogicalEnvId(logicalEnvId);
+    if (!isSeedEnvironment(logicalEnvId) || this.seeding.has(logicalEnvId) || this.closing.has(logicalEnvId))
+      throw seedUnavailable();
+    const operation = this.seedUnderGuard(logicalEnvId, request);
+    this.seeding.set(logicalEnvId, operation);
+    try {
+      return await operation;
+    } finally {
+      this.seeding.delete(logicalEnvId);
+    }
+  }
+
+  private async seedUnderGuard(
+    logicalEnvId: string,
+    request: SeedRequest,
+  ): Promise<(SeedReceipt & { workspacePath: string }) | undefined> {
+    const sandboxId = deriveSandboxId(logicalEnvId);
+    const root = join(this.root, sandboxId);
+    const workspacePath = join(root, 'workspace');
+    const binding = this.bindings.get(logicalEnvId);
+    const current = this.describe(logicalEnvId);
+    if (
+      (current !== undefined && (current.sandboxId !== sandboxId || current.workspacePath !== workspacePath)) ||
+      (request.mode !== 'create' && request.sandboxId !== sandboxId)
+    )
+      throw seedUnavailable();
+
+    const onDisk = lstatSync(root, { throwIfNoEntry: false, bigint: true });
+    let receipt: SeedReceipt;
+    if (request.mode === 'create' && onDisk === undefined && current === undefined) {
+      receipt = await publishSeed(this.root, sandboxId, logicalEnvId, request);
+      const { dev, ino } = lstatSync(root, { bigint: true });
+      this.abortableSeeds.set(logicalEnvId, { dev, ino });
+    } else {
+      receipt = readSeedReceipt(this.root, sandboxId, logicalEnvId);
+    }
+    if (receipt.seedSha256 !== request.seedSha256) throw seedUnavailable();
+
+    if (request.mode === 'abort') {
+      const owned = this.abortableSeeds.get(logicalEnvId);
+      if (
+        owned === undefined ||
+        onDisk?.dev !== owned.dev ||
+        onDisk.ino !== owned.ino ||
+        this.entries.has(logicalEnvId) ||
+        this.starting.has(logicalEnvId) ||
+        this.inFlightCount(logicalEnvId) !== 0 ||
+        this.writesInFlight.has(logicalEnvId) ||
+        current?.state !== 'reserved' ||
+        binding?.lastRunId !== null ||
+        lstatSync(join(root, 'home'), { throwIfNoEntry: false }) !== undefined ||
+        lstatSync(join(root, '.lock'), { throwIfNoEntry: false }) !== undefined
+      )
+        throw seedUnavailable();
+      // 持有 seed guard；先持久删除路由，验证过的 inode 才能被移除。
+      await this.bindings.forget(logicalEnvId);
+      this.reservations.delete(logicalEnvId);
+      this.abortableSeeds.delete(logicalEnvId);
+      const latest = lstatSync(root, { bigint: true });
+      if (
+        !latest.isDirectory() ||
+        latest.dev !== owned.dev ||
+        latest.ino !== owned.ino ||
+        lstatSync(join(root, '.lock'), { throwIfNoEntry: false }) !== undefined
+      )
+        throw seedUnavailable();
+      rmSync(root, { recursive: true });
+      return undefined;
+    }
+
+    if (
+      request.mode === 'create' &&
+      (receipt.fileCount !== request.fileCount ||
+        receipt.totalBytes !== request.totalBytes ||
+        (current !== undefined && (current.state !== 'reserved' || current.runId !== null)) ||
+        lstatSync(join(root, 'home'), { throwIfNoEntry: false }) !== undefined ||
+        lstatSync(join(root, '.lock'), { throwIfNoEntry: false }) !== undefined)
+    )
+      throw seedUnavailable();
+    if (request.mode === 'attach') this.abortableSeeds.delete(logicalEnvId);
+    if (!this.entries.has(logicalEnvId) && !this.starting.has(logicalEnvId)) {
+      const lastUsedAt = this.now();
+      const lastRunId = binding?.lastRunId ?? null;
+      await this.bindings.record(logicalEnvId, {
+        sandboxId,
+        workspacePath,
+        lastRunId,
+        lastUsedAt: lastUsedAt.toISOString(),
+      });
+      this.reservations.set(logicalEnvId, {
+        logicalEnvId,
+        sandboxId,
+        workspacePath,
+        lastRunId,
+        state: 'reserved',
+        lastUsedAt,
+        lastError: null,
+      });
+    }
+    return { ...receipt, workspacePath };
+  }
+
   /**
    * Allocate (or reuse) the sandbox identity for a logical environment.
    *
@@ -316,6 +448,7 @@ export class SwarmManager {
    */
   async reserve(logicalEnvId: string): Promise<SwarmSandboxDescription> {
     assertLogicalEnvId(logicalEnvId);
+    if (isSeedEnvironment(logicalEnvId)) throw seedUnavailable();
     await this.whenCloseSettled(logicalEnvId);
     const described = this.describe(logicalEnvId);
     if (
@@ -355,6 +488,13 @@ export class SwarmManager {
     // synchronously for a fresh environment.
     if (this.closing.has(logicalEnvId)) await this.whenCloseSettled(logicalEnvId);
     const existing = this.entries.get(logicalEnvId);
+    if (this.seeding.has(logicalEnvId)) throw seedUnavailable();
+    if (isSeedEnvironment(logicalEnvId)) {
+      if (existing === undefined && !this.canStart(logicalEnvId)) throw seedUnavailable();
+      this.abortableSeeds.delete(logicalEnvId);
+      // 不允许 startSandbox 在丢失卷或回执后创建一个空目录代替原 workspace。
+      this.verifySeedWorkspace(logicalEnvId);
+    }
     if (existing !== undefined && existing.instance.state === 'ready') {
       await this.persist(existing, this.now());
       return existing;
@@ -372,6 +512,10 @@ export class SwarmManager {
 
   async close(logicalEnvId: string, options: { deleteData?: boolean } = {}): Promise<CloseSwarmSandboxResult> {
     assertLogicalEnvId(logicalEnvId);
+    if (isSeedEnvironment(logicalEnvId)) {
+      if (this.seeding.has(logicalEnvId) || options.deleteData === true) throw seedUnavailable();
+      this.abortableSeeds.delete(logicalEnvId);
+    }
     return await this.scheduleClose(logicalEnvId, options);
   }
 
@@ -445,6 +589,7 @@ export class SwarmManager {
 
   /** Stop every running instance without deleting persisted workspaces. */
   async closeAll(): Promise<void> {
+    await Promise.allSettled([...this.seeding.values()]);
     await Promise.allSettled([...this.closing.values()]);
     await Promise.allSettled([...this.starting.values()]);
     const failures: unknown[] = [];

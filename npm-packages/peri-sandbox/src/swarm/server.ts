@@ -23,6 +23,7 @@ import {
 import { forwardSandboxMcp, trackResponseBody } from './forward.js';
 import type { SwarmManager, SwarmSandboxDescription, SwarmSandboxEntry } from './manager.js';
 import { probeWorkspaceProviderVersion } from './provider-probe.js';
+import { MAX_SEED_BODY_BYTES, readSeedRequest } from './seed.js';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
 const MCP_PROTOCOL_HEADERS = { 'mcp-protocol-version': COLD_WORKSPACE_PROTOCOL_VERSION };
@@ -279,6 +280,7 @@ export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmReq
   function getSandbox(url: URL, logicalEnvId: string): Response {
     const description = manager.describe(logicalEnvId);
     if (description === undefined) return errorResponse(404, 'sandbox_not_found', 'sandbox is not running.');
+    manager.verifySeedWorkspace(logicalEnvId);
     return jsonResponse(200, {
       sandbox: viewOf(description, url.origin, observedProviderVersion(logicalEnvId)),
     });
@@ -444,6 +446,35 @@ export function createSwarmRequestHandler(options: SwarmServerOptions): SwarmReq
       if (request.method !== 'POST')
         return errorResponse(405, 'method_not_allowed', 'method not allowed.', { allow: 'POST' });
       return await ensureSandbox(request, url);
+    }
+
+    const seed = /^\/v1\/sandboxes\/([^/]+)\/seed$/.exec(path);
+    if (seed !== null) {
+      if (expected === undefined)
+        return errorResponse(503, 'seed_unavailable', 'sandbox seed requires bridge authentication.');
+      if (request.method !== 'POST')
+        return errorResponse(405, 'method_not_allowed', 'method not allowed.', { allow: 'POST' });
+      const id = decodeSegment(seed[1] ?? '');
+      if (id === null) return errorResponse(400, 'invalid_request', 'invalid sandbox seed id.');
+      assertLogicalEnvId(id);
+      if (isVaultLogicalEnvId(id)) return vaultRefusal();
+      let release: (() => void) | undefined;
+      try {
+        release = admitWorkspaceWrite(MAX_SEED_BODY_BYTES).release;
+        const receipt = await manager.seed(id, await readSeedRequest(request));
+        return receipt === undefined ? new Response(null, { status: 204 }) : jsonResponse(200, receipt);
+      } catch (error) {
+        // 不把文件 writer、JSON 或 OS 错误正文交给普通错误映射或日志。
+        const code = error instanceof SwarmError ? error.code : 'seed_unavailable';
+        if (code === 'file_too_large') return errorResponse(413, code, 'sandbox seed exceeds its size budget.');
+        if (code === 'file_conflict') return errorResponse(409, code, 'sandbox seed file conflicts with its target.');
+        if (code === 'invalid_request' || code === 'invalid_file_path')
+          return errorResponse(400, 'invalid_request', 'invalid sandbox seed request.');
+        console.warn(JSON.stringify({ event: 'swarm_seed_failed', stage: 'seed', code: 'seed_unavailable' }));
+        return errorResponse(503, 'seed_unavailable', 'sandbox seed could not be confirmed.');
+      } finally {
+        release?.();
+      }
     }
 
     const sandbox = /^\/v1\/sandboxes\/([^/]+)$/.exec(path);

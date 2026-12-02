@@ -185,6 +185,7 @@ function managedWorkspace(
   if (description === undefined) throw new SwarmError('sandbox_not_found', 'sandbox is not running.');
   if (!sandboxIdPattern.test(description.sandboxId))
     throw new SwarmError('file_conflict', 'workspace layout is not managed by this bridge.');
+  manager.verifySeedWorkspace(logicalEnvId);
   const workspaceRoot = join(manager.root, description.sandboxId, 'workspace');
   if (description.workspacePath !== workspaceRoot)
     throw new SwarmError('file_conflict', 'workspace layout is not managed by this bridge.');
@@ -452,6 +453,23 @@ async function writeConfinedFile(
   await acquireConfinedWriteSlot();
   try {
     await runConfinedWrite(anchor, components, bytes, timeoutMs);
+  } finally {
+    releaseConfinedWriteSlot();
+  }
+}
+
+/** 冷态 seed 的独占 staging 不经过对外路由；复用同一受限子进程、权限和并发预算。 */
+export async function writeStagedSeedFile(
+  anchor: string,
+  components: readonly string[],
+  bytes: Buffer,
+  deadline: number,
+): Promise<void> {
+  await acquireConfinedWriteSlot();
+  try {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new SwarmError('seed_unavailable', 'sandbox seed deadline exceeded.');
+    await runConfinedWrite(anchor, components, bytes, Math.min(remaining, CONFINED_WRITE_TIMEOUT_MS));
   } finally {
     releaseConfinedWriteSlot();
   }

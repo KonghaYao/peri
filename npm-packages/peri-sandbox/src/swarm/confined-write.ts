@@ -12,7 +12,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute } from 'node:path';
 import {
   conflict,
   cwdIdentity,
@@ -122,13 +122,28 @@ function enterDirectory(component: string, depth: number, pinned: FileIdentity[]
 }
 
 /**
- * Re-open every pinned level by absolute path with `O_NOFOLLOW` and compare
- * identities. Each level is opened separately, so replacing an intermediate
- * directory with a symlink (or with another directory) fails at that level.
+ * 以当前固定 cwd 重开每一级的原始目录项，再核对到达的根和部署 anchor。
+ * `..` 从实际 cwd 解析，不经用户命名的中间路径；最后一段仍以 O_NOFOLLOW 打开。
+ * 这样即使合法逻辑路径超过平台一次系统调用的 PATH_MAX，也不需要拼成长物理路径。
  */
 function verifyLocation(anchor: string, components: readonly string[], pinned: readonly FileIdentity[]): void {
+  const height = pinned.length - 1;
+  const changed = 'workspace directory changed while writing.';
+  if (!sameIdentity(cwdIdentity(changed), pinned[height] as FileIdentity)) conflict(changed);
+  const ancestor = height === 0 ? '.' : '../'.repeat(height);
+  let root: number;
+  try {
+    root = openSync(ancestor, DIRECTORY_FLAGS);
+  } catch {
+    conflict(changed);
+  }
+  try {
+    if (!sameIdentity(directoryIdentity(root), pinned[0] as FileIdentity)) conflict(changed);
+  } finally {
+    closeSync(root);
+  }
   for (let depth = 0; depth < pinned.length; depth += 1) {
-    const prefix = depth === 0 ? anchor : join(anchor, ...components.slice(0, depth));
+    const prefix = depth === 0 ? anchor : `${'../'.repeat(height - depth + 1)}${components[depth - 1]}`;
     let descriptor: number;
     try {
       descriptor = openSync(prefix, DIRECTORY_FLAGS);
