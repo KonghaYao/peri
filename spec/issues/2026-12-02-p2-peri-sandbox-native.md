@@ -132,7 +132,8 @@ S1/S6 另跑 `… build --locked -p peri-sandbox`。
   单条通知 > 1 MiB 关闭订阅。
 - 占用：代理先 `beginRequest` 再等 close 结算；响应体读完/断开/取消后才
   `endRequest`；流式 listen 期间 idle 不回收。
-- 任务记账：只观察 `tools/call` 与 `notifications/cancelled`，不注入
+- 任务记账：只观察 `tools/call`、`notifications/cancelled`、转发结果中的
+  `resultType:"task"`/`tasks/get` 与 `notifications/tasks`，不注入
   `peri/taskOwner`/`peri/threadOwner`；Bash 取消后保持 busy，直到
   `shell_task_list` 对账为 `unknown:false` 且任务表为空。
 - 测试：`tests/mcp_proxy.rs` 用临时 root + `CARGO_BIN_EXE_peri-sandbox` 的真实 worker

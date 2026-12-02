@@ -1278,8 +1278,9 @@ Bun：
 - 内层限额：请求体 8 MiB、响应流 33 MiB、请求体读取 15s、socket 无空闲超时；
   单 sandbox 的 32 连接上限在进程内转发下不适用（无 loopback 监听）。
 - 占用与任务记账：代理先 `beginRequest` 再等 close 结算，响应体读完/断开/取消才
-  释放；流式 listen 期间 idle 不回收。桥只观察 `tools/call` 与
-  `notifications/cancelled`，Bash 取消后保持 busy，直到 `shell_task_list` 对账。
+  释放；流式 listen 期间 idle 不回收。桥只观察 `tools/call`、取消通知、转发结果中的
+  task/`tasks/get` 与 `notifications/tasks`，Bash 取消后保持 busy，直到
+  `shell_task_list` 对账。
 - worker 与 service 是同一二进制，因此 Workspace MCP 复用
   `peri_middlewares::mcp::standalone::run`，普通依赖树经 `peri-agent →
   peri-resources` 传递引入 `sqlx`（编译期；运行时不初始化 PG/DB，
