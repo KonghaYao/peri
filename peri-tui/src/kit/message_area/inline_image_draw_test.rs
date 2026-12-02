@@ -15,7 +15,7 @@ use crate::kit::atoms::ViewModelsSnapshot;
 use crate::kit::entry_render_cache::{EntryRenderContext, EntrySurface};
 use crate::kit::image_viewer::ViewerSourceId;
 use crate::kit::inline_image::single_budget;
-use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit};
+use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit, TuiUserBubble};
 use peri_theme::atoms::THEME_ATOM;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -126,6 +126,15 @@ fn wide_png(dir: &tempfile::TempDir) -> String {
     let file = dir.path().join("wide.png");
     let image = image::RgbaImage::from_pixel(640, 64, image::Rgba([220, 30, 30, 255]));
     image
+        .save_with_format(&file, image::ImageFormat::Png)
+        .expect("inline image draw: png fixture must encode");
+    file.to_str().expect("utf8 path").replace('\\', "/")
+}
+
+/// 纵图：单图预算按 0.4 × H 取满多行，用于耗尽多图合计预算。
+fn tall_png(dir: &tempfile::TempDir, name: &str) -> String {
+    let file = dir.path().join(name);
+    image::RgbaImage::from_pixel(800, 1000, image::Rgba([30, 60, 90, 255]))
         .save_with_format(&file, image::ImageFormat::Png)
         .expect("inline image draw: png fixture must encode");
     file.to_str().expect("utf8 path").replace('\\', "/")
@@ -466,4 +475,77 @@ fn drawn_hit_flows_through_press_release_into_open_request() {
         "请求携带打开前的阅读锚点"
     );
     crate::kit::image_viewer_host::VIEWER_OPEN_REQUEST.set(None);
+}
+
+/// 用户气泡本地 Markdown 图耗尽多图合计预算（`rows_left == 0`）：
+/// 第 6 张回退原文、不产生放置与命中（与上传附件是不同代码路径）。
+#[test]
+#[serial_test::serial]
+fn user_markdown_image_exhausted_budget_stays_raw_and_unclickable() {
+    let dir = tempfile::tempdir().expect("inline image draw: tempdir must exist");
+    let width = 80u16;
+    let height = 20u16;
+    let grid = GridSpec::grid_for(width);
+    let cols = u16::try_from(grid.content_width()).expect("content width fits u16");
+    let files: Vec<String> = (0..6)
+        .map(|index| tall_png(&dir, &format!("g{index}.png")))
+        .collect();
+    for file in &files {
+        assert!(
+            request_image(file, cols, height),
+            "图片缓存应在布局前就绪：{file}"
+        );
+    }
+    let text = files
+        .iter()
+        .map(|file| format!("![g]({file})"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut harness = Harness::new(
+        TuiRenderUnit::TuiUserBubble(TuiUserBubble::new(text)),
+        width,
+        height,
+    );
+    let index = harness.layout(0, usize::from(height));
+    {
+        let slot = &harness.caches[0];
+        assert_eq!(slot.image_lines.len(), 5, "1 张像素 + 4 张标签");
+        let used: u16 = slot
+            .image_lines
+            .iter()
+            .map(|info| info.inline.as_ref().map_or(0, |placement| placement.rows))
+            .sum();
+        assert_eq!(
+            used,
+            crate::kit::inline_image::group_image_rows(height),
+            "1 张像素（8 行）+ 4 张标签（各 1 行）用尽多图合计预算"
+        );
+        assert_eq!(
+            super::transcript_action::action_sequence(0, slot).len(),
+            5,
+            "回退原文不进动作序列"
+        );
+        let lines = slot.lines.as_ref().expect("slot lines");
+        let rendered: String = (0..lines.len())
+            .filter_map(|logical| lines.get(logical))
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(
+            rendered.contains(&files[5]),
+            "第 6 张应回退原文（图源路径可见，而不是标签）：\n{rendered}"
+        );
+    }
+
+    let placements = collect(&harness.caches, &index, 0, height);
+    assert_eq!(placements.len(), 5, "只有前 5 张有绘制放置");
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    let hits = draw_placements(&mut buf, area, 0, &placements);
+    assert_eq!(hits.len(), 5, "只有前 5 张有命中区");
+    assert!(
+        hits.iter()
+            .all(|hit| hit.source != ViewerSourceId::File(files[5].clone())),
+        "预算耗尽的第 6 张不可点"
+    );
 }

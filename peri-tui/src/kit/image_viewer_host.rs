@@ -49,6 +49,14 @@ pub(crate) struct ViewerOpenRequest {
 pub(crate) static VIEWER_OPEN_REQUEST: Atom<Option<ViewerOpenRequest>> = Atom::new(|| None);
 /// 查看器是否正在绘制：背景 surface（T7 预览、消息区 hover 等）据此让路。
 pub(crate) static VIEWER_VISIBLE: Atom<bool> = Atom::new(|| false);
+/// 最近一帧实际绘制的根画布区域。
+///
+/// 查看器几何取这里而不是 `crossterm::terminal::size()`：`Buffer::area` 才是
+/// 当帧能安全写入的范围。无 TTY（CI/离屏渲染）时 `use_terminal_size` 退化为
+/// `(0, 0)`，真实控制台尺寸也可能大于当帧缓冲（Windows 控制台/resize 竞态）；
+/// 两者都会让 `OverlayFrame` 越界。绘制钩子用 `write_no_update` 写入（派生缓存，
+/// 同 `INPUT_SNAPSHOT`），下一次 update 由 effect 依赖读取并同步查看器状态。
+pub(crate) static VIEWER_SURFACE_AREA: Atom<Option<Rect>> = Atom::new(|| None);
 /// 每帧阅读位置快照：输入区等不持有消息区滚动状态的打开方共用。
 pub(crate) static VIEWER_RESTORE_SNAPSHOT: Atom<Option<RestoreTarget>> = Atom::new(|| None);
 /// 关闭后的恢复目标；消息区 effect 应用并清空。
@@ -133,6 +141,14 @@ pub(crate) fn restore_snapshot() -> Option<RestoreTarget> {
 fn publish_restore_result(target: Option<RestoreTarget>) {
     if target.is_some() {
         VIEWER_RESTORE_RESULT.set(target);
+    }
+}
+
+/// 发布当帧根画布；只在变化时写入（`write_no_update`：绘制期派生缓存，不自激重渲）。
+fn publish_surface_area(area: Rect) {
+    let state = VIEWER_SURFACE_AREA.state();
+    if state.get() != Some(area) {
+        *state.write_no_update() = Some(area);
     }
 }
 
@@ -470,15 +486,20 @@ impl ViewerHost {
     }
 
     /// 绘制失败/终端过小时由接线层给出的文字状态（核心层 layout 返回 None）。
-    fn draw(&self, buf: &mut Buffer, term: Rect) {
+    ///
+    /// 几何只对实际绘制目标成立：状态里的 `term` 与当帧缓冲不一致时（首帧尺寸
+    /// 未知、resize 竞态、离屏渲染），不画可能越界的 `OverlayFrame`，先给安全
+    /// 文字层；effect 下一帧会把 `term` 同步到 [`VIEWER_SURFACE_AREA`]。
+    fn draw(&self, buf: &mut Buffer) {
         if !self.viewer.is_open() {
             return;
         }
-        if self.viewer.layout().is_some() {
-            render::draw_viewer(buf, &self.viewer);
+        let area = buf.area;
+        if self.viewer.term_rect() != area || self.viewer.layout().is_none() {
+            render::draw_degenerate(buf, area, self.viewer.status());
             return;
         }
-        render::draw_degenerate(buf, term, self.viewer.status());
+        render::draw_viewer(buf, &self.viewer);
     }
 
     #[cfg(test)]
@@ -599,7 +620,14 @@ pub(crate) fn mount(hooks: &mut Hooks<'_, '_>, host: State<ViewerHost>) {
     let _oauth = hooks.use_atom(&OAUTH_INFO);
     let _wizard = hooks.use_atom(&WIZARD_ACTIVE);
     let _setup = hooks.use_atom(&SETUP_PREFLIGHT);
-    let (term_w, term_h) = hooks.use_terminal_size();
+    let (fallback_w, fallback_h) = hooks.use_terminal_size();
+    // 优先用当帧实际绘制的根画布（含 origin）：绘制目标才是能安全写入的范围。
+    // 首帧还没有 surface 时退回 `use_terminal_size`（真实终端下两者相同；无 TTY
+    // 时为 (0,0)，effect 在下一帧读到 surface 后重算几何）。
+    let term = VIEWER_SURFACE_AREA
+        .get()
+        .filter(|area| area.width > 0 && area.height > 0)
+        .unwrap_or_else(|| Rect::new(0, 0, fallback_w, fallback_h));
     // 后台完成写回结果队列时递增；进入 effect 依赖，保证请求完成即取回。
     let viewer_revision = request::revision();
     // 字体/单元格像素探测：只在渲染边界读一次 `TIOCGWINSZ`，把值放进 effect
@@ -611,7 +639,6 @@ pub(crate) fn mount(hooks: &mut Hooks<'_, '_>, host: State<ViewerHost>) {
     let request_for_effect = request_value;
     hooks.use_effect(
         move || {
-            let term = Rect::new(0, 0, term_w, term_h);
             let mut guard = host.write();
             let outcome = guard.tick(
                 session,
@@ -629,8 +656,7 @@ pub(crate) fn mount(hooks: &mut Hooks<'_, '_>, host: State<ViewerHost>) {
             }
         },
         (
-            term_w,
-            term_h,
+            term,
             cell_px,
             caps,
             session,
@@ -675,6 +701,10 @@ impl ViewerDrawHook {
 
 impl Hook for ViewerDrawHook {
     fn post_component_draw(&mut self, drawer: &mut ComponentDrawer) {
+        // 先发布当帧画布：下一帧 effect 用它同步查看器几何（无 TTY / resize 竞态
+        // 下也不会拿真实终端尺寸去画更小的缓冲）。
+        let area = drawer.buffer_mut().area;
+        publish_surface_area(area);
         if foreground_takeover() {
             return;
         }
@@ -682,11 +712,7 @@ impl Hook for ViewerDrawHook {
         if !host.is_open() {
             return;
         }
-        let (term_w, term_h) = (
-            drawer.buffer_mut().area.width,
-            drawer.buffer_mut().area.height,
-        );
-        host.draw(drawer.buffer_mut(), Rect::new(0, 0, term_w, term_h));
+        host.draw(drawer.buffer_mut());
     }
 }
 

@@ -687,7 +687,29 @@ fn selection_identity_survives_previous_image_becoming_ready() {
     );
 }
 
+/// 三张图的助手回复：中间一张失败时序号 1 不指向第三张（旧实现会打开它）。
+fn three_image_bubble(first: &str, second: &str, third: &str) -> TuiRenderUnit {
+    TuiRenderUnit::TuiAssistantBubble(
+        TuiAssistantBubble {
+            started_at: None,
+            duration_ms: None,
+            text: format!(
+                "![a]({first})\n\n![b]({second})\n\n![c]({third})\n\n{}",
+                "tail paragraph keeps this a long reply. ".repeat(4)
+            ),
+            reasoning: None,
+            message_id: Some("inline-image-three".to_string()),
+            content_hash: 31,
+        }
+        .into(),
+    )
+}
+
 /// 选中项失效（载荷/文件变成失败态）后：Enter 不打开同序号的其他图片。
+///
+/// 三张图、中间 B 失败：文档序号 A=0、B=1、C=2，`image_lines` 只剩 A/C。
+/// 旧实现按 `image_lines` 下标寻址，B 的序号 1 会落到 C（下标 1）；稳定身份
+/// 必须拒绝并保持请求槽为空。
 #[test]
 #[serial_test::serial]
 fn selection_does_not_fall_back_when_selected_image_disappears() {
@@ -695,21 +717,11 @@ fn selection_does_not_fall_back_when_selected_image_disappears() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = png_file(&dir, "keep.png", (800, 1000), [40, 160, 40, 255]);
     let b = png_file(&dir, "lost.png", (800, 1000), [160, 160, 40, 255]);
+    let c = png_file(&dir, "third.png", (800, 1000), [40, 40, 160, 255]);
     assert!(request_ready(ImageSource::File(&a), content_cols()));
-    assert!(request_ready(ImageSource::File(&b), content_cols()));
+    assert!(request_ready(ImageSource::File(&c), content_cols()));
 
-    let mut harness = Harness::new(two_image_bubble(&a, &b));
-    harness.layout(0);
-    let cache = &harness.caches[0];
-    assert_eq!(cache.image_lines.len(), 2, "两张图都有像素放置");
-    let sequence = action_sequence(0, cache);
-    assert_eq!(sequence, vec![sequence[0], sequence[1]]);
-    // Tab 两次 → 选中第二张（序号 1）。
-    let first = cycle_action(&sequence, None).expect("第一次 Tab");
-    let selected = cycle_action(&sequence, Some(first)).expect("第二次 Tab");
-    assert_eq!(selected.image_key().map(|key| key.ordinal), Some(1));
-
-    // 第二张的文件内容被改成非图片：重新编码确定失败，放置条目消失。
+    // B 的文件内容被改成非图片：重新编码确定失败，放置条目消失。
     std::fs::write(&b, b"not-an-image").expect("overwrite fixture");
     let caps = crate::kit::terminal_caps::TerminalCaps {
         graphics: crate::kit::terminal_caps::GraphicsProtocol::Kitty,
@@ -729,24 +741,66 @@ fn selection_does_not_fall_back_when_selected_image_disappears() {
         ),
         "坏载荷应落入 Failed"
     );
+
+    let mut harness = Harness::new(three_image_bubble(&a, &b, &c));
     harness.layout(0);
     let cache = &harness.caches[0];
     assert_eq!(
         cache.image_lines.len(),
-        1,
-        "失败图片不再有放置（只剩第一张，序号 0）"
+        2,
+        "失败的中间图没有放置（只剩 A/C）"
     );
-    assert_eq!(cache.image_lines[0].image_ordinal, 0);
-
-    // 旧下标语义会打开第一张；稳定身份必须拒绝。
+    assert_eq!(
+        cache
+            .image_lines
+            .iter()
+            .map(|info| info.image_ordinal)
+            .collect::<Vec<_>>(),
+        vec![0, 2],
+        "文档序号在失败后保持 A=0 / C=2（不重新编号）"
+    );
+    assert_eq!(
+        cache.image_lines[1].image_ordinal, 2,
+        "第三张的稳定序号是 2（旧下标是 1）"
+    );
+    // 旧实现把 ordinal 当 `image_lines` 下标：索引 1 是 C（会打开第三张）。
+    let old_shape = TranscriptAction::Image(ImageActionKey {
+        slot_index: 0,
+        vm_hash: cache.content_hash,
+        ordinal: 1,
+    });
     VIEWER_OPEN_REQUEST.set(None);
     assert!(
-        !open_selected_image(0, selected, &harness.caches, 0, false, None),
-        "选中图片消失时不打开任何其他图片"
+        !open_selected_image(0, old_shape, &harness.caches, 0, false, None),
+        "失败图片的序号不得解析到同序号的其他图片"
     );
     assert!(
         VIEWER_OPEN_REQUEST.state().read().is_none(),
         "请求槽必须保持为空"
+    );
+
+    // 对照：C 的真实序号 2 仍可打开，证明拒绝来自身份而不是请求路径。
+    let third = TranscriptAction::Image(ImageActionKey {
+        slot_index: 0,
+        vm_hash: cache.content_hash,
+        ordinal: 2,
+    });
+    assert!(open_selected_image(
+        0,
+        third,
+        &harness.caches,
+        0,
+        false,
+        None
+    ));
+    assert_eq!(
+        VIEWER_OPEN_REQUEST
+            .state()
+            .read()
+            .as_ref()
+            .map(|request| request.source.clone()),
+        Some(ViewerSourceId::File(c)),
+        "序号 2 打开第三张"
     );
 }
 

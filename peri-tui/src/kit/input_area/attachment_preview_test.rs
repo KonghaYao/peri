@@ -307,6 +307,22 @@ fn missing_payload_falls_back_to_attachment_label() {
     );
 }
 
+/// composer 底边框行：同一行同时列出全部附件标签（标签是 `title_bottom`，
+/// 只在边框行渲染）。不按 `composer_top + 2` 猜行——预览/布局在同一帧内收敛前
+/// 首个 `─` 可能落在预览区，读取行会错位。
+fn attachment_footer(buf: &Buffer, labels: &[&str]) -> Option<String> {
+    (buf.area.top()..buf.area.bottom())
+        .map(|y| buffer_text(buf, y))
+        .find(|row| row.contains('─') && labels.iter().all(|label| row.contains(label)))
+}
+
+fn all_rows(buf: &Buffer) -> String {
+    (buf.area.top()..buf.area.bottom())
+        .map(|y| format!("{y:02}: {}", buffer_text(buf, y)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 #[serial]
 fn multiple_images_preview_last_but_label_lists_all() {
@@ -320,13 +336,22 @@ fn multiple_images_preview_last_but_label_lists_all() {
         }
     }
     crate::kit::steer_state::retain_attachment_uploads(&PENDING_ATTACHMENTS.state().read());
-    let buf = render(25, 2);
-    assert!(composer_top(&buf) <= PREVIEW_ROWS, "预览高度不超过最大预留");
-    let footer = buffer_text(&buf, composer_top(&buf) + 2);
-    assert!(
-        footer.contains("[Image #1]") && footer.contains("[Image #2]"),
-        "底部标签仍列出全部附件：{footer}"
-    );
+    let labels = ["[Image #1]", "[Image #2]"];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buf = render(25, 2);
+    loop {
+        assert!(composer_top(&buf) <= PREVIEW_ROWS, "预览高度不超过最大预留");
+        if attachment_footer(&buf, &labels).is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "底部标签在 5s 内未收敛到同一 composer 边框行（标签不得因预览重排丢失）：\n{}",
+            all_rows(&buf)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        buf = render(25, 2);
+    }
 }
 
 #[test]

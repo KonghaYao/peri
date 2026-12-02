@@ -10,13 +10,17 @@ use super::*;
 use crate::kit::image_viewer::model::ViewerFollow;
 use crate::kit::image_viewer_host::ViewerHost;
 
-fn png(dir: &tempfile::TempDir) -> String {
-    let file = dir.path().join("hit.png");
+fn png_named(dir: &tempfile::TempDir, name: &str) -> String {
+    let file = dir.path().join(name);
     let image = image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 30, 30, 255]));
     image
         .save_with_format(&file, image::ImageFormat::Png)
         .expect("hit fixture png");
     file.to_str().expect("utf8").replace('\\', "/")
+}
+
+fn png(dir: &tempfile::TempDir) -> String {
+    png_named(dir, "hit.png")
 }
 
 fn hit(rect: Rect, image_ordinal: usize, source: ViewerSourceId) -> InlineImageHit {
@@ -130,7 +134,43 @@ fn unresolvable_source_cannot_start_press() {
     );
 }
 
+/// 按下时只有第二张有放置；按住期间前置图 pending→ready 插入、第二张下移。
+/// 松手落在第二张的新位置仍打开它（`InlineTarget.image_ordinal` 稳定）；
+/// 落在前置图/旧坐标不打开。
 #[test]
+#[serial_test::serial]
+fn press_survives_pending_to_ready_reorder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = ViewerSourceId::File(png_named(&dir, "first.png"));
+    let second = ViewerSourceId::File(png_named(&dir, "second.png"));
+
+    let before = vec![hit(Rect::new(0, 0, 10, 5), 1, second.clone())];
+    let press = press_at(&before, 1, 1, 1, area(), 0).expect("按压第二张");
+
+    // 前置图就绪：插入序号 0 的放置，第二张整体下移；序号不变。
+    let after = vec![
+        hit(Rect::new(0, 0, 10, 5), 0, first.clone()),
+        hit(Rect::new(0, 8, 10, 5), 1, second.clone()),
+    ];
+    assert_eq!(
+        release_at(Some(&press), &after, 1, 9, ctx(1, area(), 0, false)),
+        Some(InlineTarget {
+            slot_index: 0,
+            vm_hash: 7,
+            image_ordinal: 1,
+            source: second.clone(),
+        }),
+        "松手落在被按图的新位置仍打开它（不是同下标的第一张）"
+    );
+    assert_eq!(
+        release_at(Some(&press), &after, 1, 1, ctx(1, area(), 0, false)),
+        None,
+        "旧坐标现在命中前置图，不得打开它"
+    );
+}
+
+#[test]
+#[serial_test::serial]
 fn viewer_epoch_change_invalidates_press() {
     let dir = tempfile::tempdir().expect("tempdir");
     let hits = vec![hit(

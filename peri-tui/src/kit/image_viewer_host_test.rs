@@ -355,10 +355,45 @@ fn ViewerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let host = use_host(&mut hooks);
     hooks.use_hook(|| ViewerDrawHook::new(host));
     mount(&mut hooks, host);
+    // 挂在查看器绘制之后：记录每个完成帧，直到出现查看器标题（之后停止累积）。
+    hooks.use_hook(|| OpenFrameProbe);
     element!(View(
         width: ratatui_kit::ratatui::layout::Constraint::Length(0),
         height: ratatui_kit::ratatui::layout::Constraint::Length(0),
     ))
+}
+
+/// 打开等待上限：几何同步最多需要 2 帧，留余量只用于诊断（不是靠加大帧数
+/// 掩盖时序）。断言仍要求标题出现在前 [`OPEN_SETTLE_FRAMES`] 帧内。
+const OPEN_WAIT_FRAMES: usize = 120;
+const OPEN_SETTLE_FRAMES: usize = 2;
+
+static FRAME_TRACE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// 逐帧捕获根缓冲文本（含像素协议符号），直到查看器标题出现。
+struct OpenFrameProbe;
+
+impl Hook for OpenFrameProbe {
+    fn post_component_draw(&mut self, drawer: &mut ComponentDrawer) {
+        let buf = drawer.buffer_mut();
+        let area = buf.area;
+        let text = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut trace = FRAME_TRACE.lock().expect("frame trace lock");
+        if trace
+            .last()
+            .is_some_and(|frame| frame.contains("Image viewer"))
+        {
+            return;
+        }
+        trace.push(text);
+    }
 }
 
 fn buffer_contains(buf: &ratatui_kit::ratatui::buffer::Buffer, needle: &str) -> bool {
@@ -388,6 +423,7 @@ fn mounted_viewer_opens_from_request_and_draws_frame() {
     VIEWER_OPEN_REQUEST.set(None);
     VIEWER_RESTORE_RESULT.set(None);
     VIEWER_VISIBLE.set(false);
+    VIEWER_SURFACE_AREA.set(None);
     NOTIFICATION.set(None);
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -400,25 +436,83 @@ fn mounted_viewer_opens_from_request_and_draws_frame() {
         RestoreTarget::default(),
     );
 
-    let buf = ratatui_kit::test_util::render_frames(element!(ViewerHarness()), 80, 24, 2);
+    FRAME_TRACE.lock().expect("frame trace lock").clear();
+    let _ =
+        ratatui_kit::test_util::render_frames(element!(ViewerHarness()), 80, 24, OPEN_WAIT_FRAMES);
+    let trace = FRAME_TRACE.lock().expect("frame trace lock").clone();
+    let opened_at = trace
+        .iter()
+        .position(|frame| frame.contains("Image viewer"));
     assert!(
-        buffer_contains(&buf, "Image viewer"),
-        "请求槽应驱动 effect 打开唯一查看器并绘制 OverlayFrame"
+        opened_at.is_some(),
+        "在 {OPEN_WAIT_FRAMES} 帧内未打开查看器：effect 未消费请求或几何未同步。\n\
+         visible={} request={:?} surface={:?} caps={:?}\n\
+         最后一帧：\n{}",
+        VIEWER_VISIBLE.get(),
+        VIEWER_OPEN_REQUEST
+            .state()
+            .read()
+            .as_ref()
+            .map(|request| request.seq),
+        VIEWER_SURFACE_AREA.get(),
+        *TERMINAL_CAPS.state().read(),
+        trace.last().map_or("<无帧>", String::as_str)
+    );
+    let opened_at = opened_at.expect("已确认存在");
+    assert!(
+        opened_at < OPEN_SETTLE_FRAMES,
+        "查看器应在几何发布后的下一帧打开（≤ {OPEN_SETTLE_FRAMES} 帧），实际第 {} 帧",
+        opened_at + 1
+    );
+    let frame = &trace[opened_at];
+    assert!(
+        frame.contains("viewer-mount.png"),
+        "标题应显示图源文件名；第 {} 帧：\n{frame}",
+        opened_at + 1
     );
     assert!(
-        buffer_contains(&buf, "viewer-mount.png"),
-        "标题应显示图源文件名"
-    );
-    assert!(
-        buffer_contains(&buf, "[×]"),
-        "工具栏应绘制关闭动作（命中区同源）"
+        frame.contains("[×]"),
+        "工具栏应绘制关闭动作（命中区同源）；第 {} 帧：\n{frame}",
+        opened_at + 1
     );
 
     VIEWER_OPEN_REQUEST.set(None);
     VIEWER_RESTORE_RESULT.set(None);
     VIEWER_VISIBLE.set(false);
+    VIEWER_SURFACE_AREA.set(None);
     NOTIFICATION.set(None);
     TERMINAL_CAPS.set(saved_caps);
+}
+
+/// Windows/CI 回归：查看器状态里的终端比当帧缓冲更大时（真实控制台尺寸、
+/// resize 竞态或离屏渲染），绘制不得越界——先退化为安全文字层。
+#[serial]
+#[test]
+fn draw_never_writes_outside_the_buffer() {
+    crate::kit::atoms::init_atoms();
+    crate::i18n::init(Some("en"));
+    let mut host = ViewerHost::new();
+    host.open_with_image_for_test(
+        ViewerSourceId::File("/tmp/oversized.png".to_string()),
+        restore(),
+        Rect::new(0, 0, 120, 30),
+        (10, 20),
+        caps(GraphicsProtocol::Kitty),
+        solid(800, 400),
+    );
+    assert!(host.is_open());
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buf = ratatui_kit::ratatui::buffer::Buffer::empty(area);
+    host.draw(&mut buf);
+    assert!(
+        !buffer_contains(&buf, "Image viewer"),
+        "几何尚未同步时不画可能越界的 OverlayFrame"
+    );
+    let hint = crate::i18n::tr("image-viewer-close-hint");
+    assert!(
+        buffer_contains(&buf, &hint),
+        "退化为安全文字层时仍保留关闭提示：{hint}"
+    );
 }
 
 /// 退化态（< 40×12）：没有 ×/遮罩命中区，点击任意位置仍能关闭。
