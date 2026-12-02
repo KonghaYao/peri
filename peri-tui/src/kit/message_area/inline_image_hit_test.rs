@@ -200,3 +200,54 @@ fn restore_maps_anchor_back_to_slot_start() {
     assert_eq!(parse_anchor("1:9"), Some((1, 9)), "锚点格式 = slot:hash");
     assert_eq!(parse_anchor("broken"), None);
 }
+
+#[test]
+fn restore_offset_uses_entry_hash_after_reorder() {
+    let caches = vec![cache(7, 10), cache(9, 4)];
+    let target = RestoreTarget {
+        follow: ViewerFollow::BrowseHistory,
+        anchor: Some(ReadingAnchorKey {
+            entry: "0:9".to_string(),
+            row: 3,
+        }),
+        focused_entry: None,
+        input_focus: true,
+    };
+    assert_eq!(
+        restore_offset(&target, &caches),
+        Some(13),
+        "条目重排后按 hash 找回：第 2 个条目起点 10 + 行 3"
+    );
+    let missing = RestoreTarget {
+        anchor: Some(ReadingAnchorKey {
+            entry: "0:404".to_string(),
+            row: 3,
+        }),
+        ..target
+    };
+    assert_eq!(
+        restore_offset(&missing, &caches),
+        None,
+        "条目已消失时保持当前位置"
+    );
+}
+
+#[test]
+fn focus_restore_prefers_input_or_original_entry() {
+    let mut target = RestoreTarget {
+        follow: ViewerFollow::BrowseHistory,
+        anchor: None,
+        focused_entry: Some(2),
+        input_focus: false,
+    };
+    assert_eq!(restore_focus_slot(&target), Some(2));
+    target.input_focus = true;
+    assert_eq!(
+        restore_focus_slot(&target),
+        None,
+        "打开前输入区持有焦点时关闭后不恢复条目焦点"
+    );
+    target.input_focus = false;
+    target.focused_entry = None;
+    assert_eq!(restore_focus_slot(&target), None);
+}
