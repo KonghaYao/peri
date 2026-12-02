@@ -102,14 +102,19 @@ pub(super) fn render_user_bubble_lines(
     data: &crate::kit::tui_render_unit::TuiUserBubble,
     grid: &GridSpec,
     inline_pixels: bool,
-) -> (Vec<Line<'static>>, Vec<ImageLineInfo>) {
+    image_area_height: u16,
+) -> (
+    Vec<Line<'static>>,
+    Vec<ImageLineInfo>,
+    Vec<super::ImageAnchor>,
+) {
     let sem = THEME_ATOM.state().read().semantic;
     // 空文本 user（rewind/重放路径的 thinking 回传消息建模为 user role，
     // 提取文本为空）→ 渲染 0 行——不产生 turn 节拍空行，避免 thinking
     // 底下出现悬空空行（§3.2 节拍只属于真实 user prompt）。带附件的空文本
     // 提交（图片-only）是真实 prompt，仍要留下附件记录。
     if data.text.is_empty() && data.attachments.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let mut lines: Vec<Line<'static>> = Vec::new();
 
@@ -120,6 +125,7 @@ pub(super) fn render_user_bubble_lines(
     // [stat 时机] metadata 只在 rebuild 路径执行（本函数仅 rebuild 时调用）；
     // 文件大小变化不触发 rebuild（hash 不含 stat），下次内容变化自然刷新（§4.4）。
     let mut image_lines: Vec<ImageLineInfo> = Vec::new();
+    let mut image_anchors: Vec<super::ImageAnchor> = Vec::new();
     let mut visual_count = 0usize; // 已渲染视觉行
     let mut total = 0usize; // 全部视觉行（含超限部分，用于 `… +N lines`）
     // 附件先于正文：先画可用的图片像素区（独立行预算，不计入 6 行正文上限），
@@ -127,22 +133,25 @@ pub(super) fn render_user_bubble_lines(
     // （上传式附件没有可复制的路径文本，只有这里的记录）。
     let image_cols = u16::try_from(grid.content_width()).unwrap_or(u16::MAX);
     let image_prefix = u16::try_from(grid.cont_prefix_width()).unwrap_or(u16::MAX);
-    let mut image_rows_left = crate::kit::inline_image::USER_IMAGE_TOTAL_ROWS;
+    let image_budget = crate::kit::inline_image::single_budget(image_cols, image_area_height);
+    let mut image_rows_left = crate::kit::inline_image::group_image_rows(image_area_height);
     {
         let iteration_items = data.attachments.iter().enumerate();
         for (index, attachment) in iteration_items {
+            let anchor_start = lines.len();
+            let image_lines_before = image_lines.len();
             if inline_pixels {
                 image_rows_left = push_uploaded_image(
                     &mut lines,
                     &mut image_lines,
                     grid,
                     attachment,
-                    image_cols,
+                    image_budget,
                     image_prefix,
                     image_rows_left,
                 );
             }
-            push_meta_body_lines(
+            let (_, take, _) = push_meta_body_lines(
                 &mut lines,
                 grid,
                 attachment_meta_text(attachment, index + 1),
@@ -151,6 +160,21 @@ pub(super) fn render_user_bubble_lines(
                 &mut visual_count,
                 &mut total,
             );
+            if inline_pixels {
+                // 图片占位（若有）在 meta 行之前；未就绪时 meta 行就是可见位置。
+                let rows = image_lines
+                    .get(image_lines_before)
+                    .filter(|info| info.inline.is_some())
+                    .map_or(take, |info| {
+                        info.inline
+                            .as_ref()
+                            .map_or(take, |placement| usize::from(placement.rows))
+                    });
+                image_anchors.push(super::ImageAnchor {
+                    logical_idx: anchor_start,
+                    logical_rows: rows,
+                });
+            }
         }
     }
     for raw in data.text.lines() {
@@ -181,46 +205,49 @@ pub(super) fn render_user_bubble_lines(
         }
         // 整行仅 `![alt](path)`：协议可用且缓存命中 → 预留真实编码尺寸的像素区；
         // 未命中/超出图片行预算保留原文（行内混排不解析，计划 MVP 边界）。
-        // 图片行数与正文视觉行分开计预算：图片最多 6 行/张、合计 10 行，
-        // 超出的图片只保留原文本（降级 meta）。
+        // 图片行数与正文视觉行分开计预算：单图/多图行数由消息区高度派生，
+        // 超出的图片保留原文本（降级标签）。
         // Detail 等没有 draw hook 的 surface（inline_pixels = false）保持文本，
         // 否则会留下无法填充的空白占位。
+        let image_url = crate::kit::inline_image::standalone_image_url(raw);
+        let anchor_start = lines.len();
         if inline_pixels
             && image_rows_left > 0
-            && let Some(url) = crate::kit::inline_image::standalone_image_url(raw)
+            && let Some(url) = &image_url
+            && let Some(placement) = crate::kit::image_view::lookup(
+                &crate::kit::image_view::ImageSource::File(url),
+                image_budget,
+            )
+            && placement.rows <= image_rows_left
         {
-            let budget = crate::kit::image_view::Budget::new(
-                image_cols,
-                crate::kit::inline_image::USER_IMAGE_ROWS,
-            );
-            if let Some(placement) = crate::kit::image_view::lookup(
-                &crate::kit::image_view::ImageSource::File(&url),
-                budget,
-            ) && placement.rows <= image_rows_left
-            {
-                let logical_idx = lines.len();
-                for _ in 0..placement.rows {
-                    lines.push(super::helpers::prefixed_cont_line(
-                        grid,
-                        sem.text.secondary,
-                        Line::default(),
-                    ));
-                }
-                image_lines.push(ImageLineInfo {
-                    logical_idx,
-                    path: String::new(),
-                    managed: false,
-                    size_text: String::new(),
-                    inline: Some(super::InlineImagePlacement {
-                        cols: placement.cols,
-                        rows: placement.rows,
-                        x_offset: image_prefix.saturating_add(placement.x_offset),
-                        image: placement.image,
-                    }),
-                });
-                image_rows_left = image_rows_left.saturating_sub(placement.rows);
-                continue;
+            let logical_idx = lines.len();
+            for _ in 0..placement.rows {
+                lines.push(super::helpers::prefixed_cont_line(
+                    grid,
+                    sem.text.secondary,
+                    Line::default(),
+                ));
             }
+            image_lines.push(ImageLineInfo {
+                logical_idx,
+                // 内联像素图没有 meta 语义：路径/大小留空，点击命中仍按路径空串跳过。
+                path: String::new(),
+                managed: false,
+                size_text: String::new(),
+                inline: Some(super::InlineImagePlacement {
+                    pixels: placement.pixels,
+                    cols: placement.cols,
+                    rows: placement.rows,
+                    x_offset: image_prefix.saturating_add(placement.x_offset),
+                    image: placement.image,
+                }),
+            });
+            image_anchors.push(super::ImageAnchor {
+                logical_idx: anchor_start,
+                logical_rows: usize::from(placement.rows),
+            });
+            image_rows_left = image_rows_left.saturating_sub(placement.rows);
+            continue;
         }
         let wrapped = crate::truncate::wrap_by_width(raw, grid.content_width());
         total += wrapped.len();
@@ -234,6 +261,13 @@ pub(super) fn render_user_bubble_lines(
             lines.push(Line::from(spans));
         }
         visual_count += take;
+        if inline_pixels && image_url.is_some() {
+            // 未就绪/超预算：原文标签就是这张图的可见位置。
+            image_anchors.push(super::ImageAnchor {
+                logical_idx: anchor_start,
+                logical_rows: take,
+            });
+        }
     }
     if total > USER_BODY_MAX_LINES {
         let more = i18n::tr_args(
@@ -257,7 +291,7 @@ pub(super) fn render_user_bubble_lines(
             Line::default(),
         ));
     }
-    (lines, image_lines)
+    (lines, image_lines, image_anchors)
 }
 
 /// 追加一条 meta 文本（按网格宽度折行）为正文视觉行，并计入 §6.1 行数上限。
@@ -298,15 +332,13 @@ fn push_uploaded_image(
     image_lines: &mut Vec<ImageLineInfo>,
     grid: &GridSpec,
     attachment: &UserAttachment,
-    cols: u16,
+    budget: crate::kit::image_view::Budget,
     prefix: u16,
     rows_left: u16,
 ) -> u16 {
     if rows_left == 0 {
         return rows_left;
     }
-    let budget =
-        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::USER_IMAGE_ROWS);
     let Some(placement) = crate::kit::image_view::lookup(
         &crate::kit::image_view::ImageSource::Uploaded(attachment.upload_id()),
         budget,
@@ -327,10 +359,12 @@ fn push_uploaded_image(
     }
     image_lines.push(ImageLineInfo {
         logical_idx,
+        // 内联像素图没有 meta 语义：路径/大小留空，点击命中仍按路径空串跳过。
         path: String::new(),
         managed: false,
         size_text: String::new(),
         inline: Some(super::InlineImagePlacement {
+            pixels: placement.pixels,
             cols: placement.cols,
             rows: placement.rows,
             x_offset: prefix.saturating_add(placement.x_offset),

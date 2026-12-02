@@ -3,10 +3,10 @@
 //! 渲染 body 只把可见 slot 的图片放置折算成「槽内绝对视觉行」（纯几何，不触
 //! IO）；[`InlineImageDrawHook`] 在 Paragraph 之后按当帧区域画像素协议。
 //!
-//! 滚动/重排每帧重算，图片随其预留行移动；只有**完整落在视口内**的图片才绘制
-//! ——部分可见需要按行切片协议（`SlicedProtocol`）才能对齐，当前不做，避免把
-//! 图片顶行画到视口边缘造成错位。图片滚出视口后占位符随 Paragraph 重绘为空白，
-//! Kitty 的 unicode placeholder 消失即自动清理，不维护 id 表，也没有绝对定位残留。
+//! 滚动/重排每帧重算，图片随其预留行移动。整图与部分可见图共用切片协议：
+//! 上方已滚出的编码行由 `InlineImage::render_rows(skip)` 跳过，只绘制落在
+//! 视口内的片段；完全滚出视口的图片不产生放置，占位符随 Paragraph 重绘为空
+//! 白（Kitty 的 unicode placeholder 消失即自动清理，不维护 id 表）。
 
 use std::sync::Arc;
 
@@ -65,8 +65,10 @@ pub(super) fn collect(
                 continue;
             };
             let vis_row = slot_start.saturating_add(entry.visual_start);
-            // 只保留完整落入视口的图片：部分可见时按行切片才能对齐（未接入）。
-            if vis_row < scroll_y || vis_row.saturating_add(usize::from(placement.rows)) > vp_end {
+            // 与视口有任何交集就保留；绘制阶段按可见行裁切并跳过上方编码行。
+            // 完全滚出视口（上方或下方）才丢弃，避免无谓的协议写入。
+            if vis_row >= vp_end || vis_row.saturating_add(usize::from(placement.rows)) <= scroll_y
+            {
                 continue;
             }
             out.push(InlineDraw {
@@ -102,12 +104,15 @@ pub(super) fn clear(frame: State<InlineFrame>) {
 }
 
 /// 绘制一帧内联图片；`clip` 是消息区当帧可见区域（已扣掉底部指示器）。
+///
+/// 部分可见的图片按可见行裁切：`visible_rect` 给出屏幕矩形与需跳过的编码行，
+/// 切片协议只写落在 `clip` 内的片段。
 pub(super) fn draw_placements(buf: &mut Buffer, clip: Rect, scroll_y: usize, draws: &[InlineDraw]) {
     for draw in draws {
         if draw.cols == 0 || draw.rows == 0 {
             continue;
         }
-        if let Some(rect) = crate::kit::image_view::draw::screen_rect(
+        if let Some(visible) = crate::kit::image_view::draw::visible_rect(
             clip,
             draw.vis_row,
             scroll_y,
@@ -115,7 +120,8 @@ pub(super) fn draw_placements(buf: &mut Buffer, clip: Rect, scroll_y: usize, dra
             draw.cols,
             draw.rows,
         ) {
-            crate::kit::image_view::draw::draw(buf, rect, &draw.image);
+            draw.image
+                .render_rows(visible.rect, usize::from(visible.skip_rows), buf);
         }
     }
 }

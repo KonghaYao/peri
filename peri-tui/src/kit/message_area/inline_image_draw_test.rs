@@ -1,6 +1,6 @@
 //! 消息区内联像素图片的几何与绘制回归。
 //!
-//! 覆盖：占位行与真实编码行数一致、Rect 随滚动移动、完整可见才绘制、
+//! 覆盖：占位行与真实编码行数一致、Rect 随滚动移动、部分可见图按可见行裁切、
 //! 滚出视口后当帧不再写入任何转义（占位符消失 → Kitty 自动清理）、
 //! 区域外（resize/位移）不越界绘制。
 
@@ -13,12 +13,13 @@ use super::transcript::Transcript;
 use super::vm_cache_slot::VmCacheSlot;
 use crate::kit::atoms::ViewModelsSnapshot;
 use crate::kit::entry_render_cache::{EntryRenderContext, EntrySurface};
+use crate::kit::inline_image::single_budget;
 use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit};
 use peri_theme::atoms::THEME_ATOM;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
-fn context() -> EntryRenderContext {
+fn context(area_height: u16) -> EntryRenderContext {
     crate::kit::atoms::init_atoms();
     crate::i18n::init(Some("en"));
     EntryRenderContext {
@@ -26,6 +27,7 @@ fn context() -> EntryRenderContext {
         language: crate::kit::atoms::LANG_VERSION.get(),
         surface: EntrySurface::Message,
         occurrence: 0,
+        image_area_height: area_height,
     }
 }
 
@@ -52,7 +54,7 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(vm: TuiRenderUnit, width: u16) -> Self {
+    fn new(vm: TuiRenderUnit, width: u16, area_height: u16) -> Self {
         let grid = GridSpec::grid_for(width);
         Self {
             snapshot: ViewModelsSnapshot {
@@ -62,7 +64,7 @@ impl Harness {
             transcript: Transcript::default(),
             caches: Vec::new(),
             grid,
-            context: context(),
+            context: context(area_height),
         }
     }
 
@@ -120,6 +122,14 @@ fn message_with_image(source: &str) -> TuiRenderUnit {
     ))
 }
 
+fn request_image(source: &str, cols: u16, area_height: u16) -> bool {
+    crate::kit::image_view::request_until_ready(
+        crate::kit::image_view::ImageSource::File(source),
+        single_budget(cols, area_height),
+        std::time::Duration::from_secs(5),
+    )
+}
+
 #[test]
 fn placement_covers_encoded_rows_and_moves_with_scroll() {
     let dir = tempfile::tempdir().expect("inline image draw: tempdir must exist");
@@ -129,15 +139,11 @@ fn placement_covers_encoded_rows_and_moves_with_scroll() {
     let grid = GridSpec::grid_for(width);
     let cols = u16::try_from(grid.content_width()).expect("content width fits u16");
     assert!(
-        crate::kit::image_view::request_until_ready(
-            crate::kit::image_view::ImageSource::File(&source),
-            crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
-            std::time::Duration::from_secs(5)
-        ),
+        request_image(&source, cols, height),
         "图片缓存应在布局前就绪"
     );
 
-    let mut harness = Harness::new(message_with_image(&source), width);
+    let mut harness = Harness::new(message_with_image(&source), width, height);
     let index = harness.layout(0, usize::from(height));
     let inline = {
         let slot = &harness.caches[0];
@@ -187,54 +193,69 @@ fn placement_covers_encoded_rows_and_moves_with_scroll() {
     assert!(!has_escape(&next), "滚出后当帧不得残留图片转义");
 }
 
+/// 部分可见：保留放置并按可见行裁切，而不是整图跳过。
 #[test]
-fn partially_visible_image_is_not_drawn() {
+fn partially_visible_image_draws_visible_clip() {
     let dir = tempfile::tempdir().expect("inline image draw: tempdir must exist");
     let source = red_png(&dir);
     let width = 80u16;
     let height = 12u16;
     let grid = GridSpec::grid_for(width);
     let cols = u16::try_from(grid.content_width()).expect("content width fits u16");
-    assert!(crate::kit::image_view::request_until_ready(
-        crate::kit::image_view::ImageSource::File(&source),
-        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
-        std::time::Duration::from_secs(5)
-    ));
+    assert!(request_image(&source, cols, height));
 
-    let mut harness = Harness::new(message_with_image(&source), width);
+    let mut harness = Harness::new(message_with_image(&source), width, height);
     let _ = harness.layout(0, usize::from(height));
-    // 偏移 1 行：首行已滚出视口，剩下部分没有对齐手段——按设计跳过整图。
-    let index = harness.layout(1, usize::from(height));
-    let out = collect(&harness.caches, &index, 1, height);
-    assert!(out.is_empty(), "部分可见的图片当前不绘制（避免错位）");
+    let image_start = {
+        let slot = &harness.caches[0];
+        let info = slot
+            .image_lines
+            .iter()
+            .find(|info| info.inline.is_some())
+            .expect("inline placement");
+        let entry = slot.wrap_map.get(info.logical_idx).expect("wrap entry");
+        entry.visual_start
+    };
+    // 首行滚出视口：整图不再完整可见，但仍应绘制剩余可见行。
+    let scrolled = image_start + 1;
+    let index = harness.layout(scrolled, usize::from(height));
+    let out = collect(&harness.caches, &index, scrolled, height);
+    assert_eq!(out.len(), 1, "部分可见图片应保留放置并裁切绘制");
+
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    draw_placements(&mut buf, area, scrolled, &out);
+    assert!(has_escape(&buf), "可见片段应写入协议转义");
+    assert!(
+        buf[(out[0].x, 0)].symbol().contains('\u{1b}'),
+        "片段从视口首行开始绘制（跳过已滚出的编码行），实际 {:?}",
+        buf[(out[0].x, 0)].symbol()
+    );
+    assert!(!has_halfblock(&buf), "不得退化为半块字符");
 }
 
+/// 区域临时缩到图片首行 + 1 行：只画落在区域内的那一片，不放弃整图。
 #[test]
-fn draw_is_clipped_to_shrunken_area() {
+fn shrunken_area_draws_visible_clip() {
     let dir = tempfile::tempdir().expect("inline image draw: tempdir must exist");
     let source = red_png(&dir);
     let width = 80u16;
     let height = 12u16;
     let grid = GridSpec::grid_for(width);
     let cols = u16::try_from(grid.content_width()).expect("content width fits u16");
-    assert!(crate::kit::image_view::request_until_ready(
-        crate::kit::image_view::ImageSource::File(&source),
-        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
-        std::time::Duration::from_secs(5)
-    ));
+    assert!(request_image(&source, cols, height));
 
-    let mut harness = Harness::new(message_with_image(&source), width);
+    let mut harness = Harness::new(message_with_image(&source), width, height);
     let index = harness.layout(0, usize::from(height));
     let placements = collect(&harness.caches, &index, 0, height);
     assert_eq!(placements.len(), 1);
 
-    // 区域高度缩到「图片首行 + 1 行」（resize 当帧）：图片底部越界 → 不绘制，
-    // 下一帧按新高度重新布局。避免把图片画到消息区之外。
     let vis_row = u16::try_from(placements[0].vis_row).expect("row fits u16");
     let short = Rect::new(0, 0, width, vis_row.saturating_add(1));
     let mut buf = Buffer::empty(short);
     draw_placements(&mut buf, short, 0, &placements);
-    assert!(!has_escape(&buf), "越界图片不得绘制到区域外");
+    assert!(has_escape(&buf), "区域缩小当帧应绘制可见片段");
+    assert!(!has_halfblock(&buf), "不得退化为半块字符");
 }
 
 /// 组件级回归：挂载 MessageArea 后，最终 Buffer 里出现终端协议转义而不是
@@ -250,7 +271,7 @@ fn mounted_message_area_paints_kitty_escape() {
     let cols = u16::try_from(grid.content_width()).expect("content width fits u16");
     assert!(crate::kit::image_view::request_until_ready(
         crate::kit::image_view::ImageSource::File(&source),
-        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
+        single_budget(cols, 30),
         std::time::Duration::from_secs(5)
     ));
 

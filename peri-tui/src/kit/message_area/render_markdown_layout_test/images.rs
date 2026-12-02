@@ -117,7 +117,7 @@ fn test_image_same_paragraph_multiple_no_gap() {
 }
 
 /// 本地 PNG 缓存命中后，assistant 独占图片段输出「真实编码尺寸的行占位 +
-/// 内联放置」，不再输出 `[Image: …]` 降级文本或半块字符；行数受 8 行上限约束。
+/// 内联放置」，不再输出 `[Image: …]` 降级文本或半块字符；行数受单图预算上限约束。
 fn write_red_png(path: &std::path::Path) {
     let image = image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 30, 30, 255]));
     image
@@ -162,7 +162,7 @@ fn test_assistant_local_image_renders_pixel_placement() {
     let placement = info.inline.as_ref().expect("图片段应携带内联放置");
     assert!(
         placement.rows >= 1 && placement.rows <= crate::kit::inline_image::MAX_ROWS,
-        "占位行数受 8 行上限约束，实际 {}",
+        "占位行数受单图预算上限约束，实际 {}",
         placement.rows
     );
     // 等比铺满后在正文宽内水平居中：x = 正文列起点 + (正文宽 - 图片宽)/2。
@@ -190,7 +190,60 @@ fn test_assistant_local_image_renders_pixel_placement() {
     );
 }
 
-/// 远程 URL 不请求、不替换：保留 `[Remote image: …]` 降级行。
+/// 验收表第一例：30 行消息区、10×20 像素单元格、100 列内容区中，1600×1000
+/// 图占 384×240 像素 / 39×12 格，正文只预留实际行数。
+#[test]
+#[serial_test::serial]
+fn test_assistant_image_uses_message_area_height_budget() {
+    crate::i18n::init(Some("en"));
+    let dir = tempfile::tempdir().expect("message area budget: tempdir must exist");
+    let file = dir.path().join("wide.png");
+    let image = image::RgbaImage::from_pixel(1600, 1000, image::Rgba([40, 120, 200, 255]));
+    image
+        .save_with_format(&file, image::ImageFormat::Png)
+        .expect("message area budget: png fixture must encode");
+    let source = file.to_str().expect("utf8 path").replace('\\', "/");
+    let grid = GridSpec::with_content(100);
+    let budget = crate::kit::inline_image::single_budget(100, 30);
+    assert!(crate::kit::image_view::request_until_ready(
+        crate::kit::image_view::ImageSource::File(&source),
+        budget,
+        std::time::Duration::from_secs(10),
+    ));
+
+    let vm = super::assistant_bubble_with_text(&format!("before\n\n![a]({source})\n\nafter"), 7);
+    let mut md_cache = crate::kit::markdown::MarkdownRenderCache::default();
+    let (lines, _, _, image_lines, _, _, _, _) = render::vm_to_lines_with_options(
+        &vm,
+        &grid,
+        &mut md_cache,
+        None,
+        EntryRenderOptions::message(ZoneTransition::None, None).with_image_area_height(30),
+    );
+    assert_eq!(image_lines.len(), 1, "独占图片应产出一处放置");
+    let placement = image_lines[0].inline.as_ref().expect("inline placement");
+    assert_eq!(placement.pixels, (384, 240), "像素目标按原图比例向下取整");
+    assert_eq!((placement.cols, placement.rows), (39, 12), "格数向上取整");
+    let prefix = u16::try_from(grid.cont_prefix_width()).expect("prefix fits u16");
+    assert_eq!(
+        placement.x_offset,
+        prefix + 30,
+        "100 列内容区中 39 列图水平居中（30 列左侧留白）"
+    );
+    let texts: Vec<String> = lines.iter().map(super::line_text).collect();
+    let image_start = image_lines[0].logical_idx;
+    let after_idx = texts
+        .iter()
+        .position(|text| text.contains("after"))
+        .expect("后续段落仍在渲染输出中");
+    assert_eq!(
+        after_idx,
+        image_start + usize::from(placement.rows) + 1,
+        "图片后就隔一个正常段距空行，没有额外空白：{:?}",
+        &texts[image_start..=after_idx]
+    );
+}
+
 #[test]
 fn test_remote_image_keeps_degraded_line() {
     crate::i18n::init(Some("en"));
@@ -206,6 +259,34 @@ fn test_remote_image_keeps_degraded_line() {
             .iter()
             .any(|line| line.spans.iter().any(|span| span.content.contains('█'))),
         "远程图片不得渲染半块行"
+    );
+}
+
+/// 未就绪/降级的文件源图片：降级标签保留源路径（点击打开沿用 markdown 链接），
+/// 同时登记图片位置供阅读锚点使用。
+#[test]
+fn test_degraded_image_keeps_open_path_anchor() {
+    crate::i18n::init(Some("en"));
+    let source = "/definitely/missing-inline-image.png";
+    let vm = super::assistant_bubble_with_text(&format!("![a]({source})"), 77);
+    let mut md_cache = crate::kit::markdown::MarkdownRenderCache::default();
+    let (lines, _, _, image_lines, _, _, _, image_anchors) = render::vm_to_lines_with_options(
+        &vm,
+        &GridSpec::grid_for(80),
+        &mut md_cache,
+        None,
+        EntryRenderOptions::message(ZoneTransition::None, None),
+    );
+    assert!(image_lines.is_empty(), "未命中的图片不产生内联放置");
+    let rendered = super::all_text(&lines);
+    assert!(
+        rendered.contains(&format!("[Image: a] ({source})")),
+        "降级标签保留可打开路径，实际 {rendered:?}"
+    );
+    assert_eq!(image_anchors.len(), 1, "图片位置仍需登记供阅读锚点使用");
+    assert!(
+        image_anchors[0].logical_rows > 0,
+        "降级标签的视觉行数参与阅读锚点定位"
     );
 }
 

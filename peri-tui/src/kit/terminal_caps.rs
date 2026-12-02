@@ -8,7 +8,7 @@
 
 /// 终端图片协议能力位。ITerm2 保持「检测但 disabled」语义（§6.3）：
 /// 能力位记录存在，但本期任何渲染层都把 ITerm2 视同 None（未验证不启用）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GraphicsProtocol {
     /// kitty graphics protocol（Kitty / Ghostty / WezTerm / Warp 品牌映射）。
     Kitty,

@@ -1,8 +1,8 @@
-//! 共享绘制几何：水平居中、区域越界拒绝、视口矩形折算。
+//! 共享绘制几何：水平居中、区域越界拒绝、视口矩形折算与可见裁切。
 
 use ratatui::layout::Rect;
 
-use super::draw::{centered_rect, centered_x, screen_rect};
+use super::draw::{VisibleRect, centered_rect, centered_x, visible_rect};
 
 #[test]
 fn centered_rect_centers_horizontally_and_aligns_top() {
@@ -26,15 +26,42 @@ fn centered_rect_rejects_overflow_and_empty() {
 }
 
 #[test]
-fn screen_rect_maps_viewport_rows_and_rejects_edges() {
+fn visible_rect_maps_viewport_rows_and_clips_vertical_edges() {
     let area = Rect::new(2, 4, 60, 20);
     assert_eq!(
-        screen_rect(area, 6, 3, 10, 20, 3),
-        Some(Rect::new(12, 7, 20, 3)),
+        visible_rect(area, 6, 3, 10, 20, 3),
+        Some(VisibleRect {
+            rect: Rect::new(12, 7, 20, 3),
+            skip_rows: 0,
+        }),
         "屏幕行 = 区域顶 + 视觉行 - 滚动偏移"
     );
-    assert_eq!(screen_rect(area, 2, 3, 0, 20, 3), None, "滚出视口上方不画");
-    assert_eq!(screen_rect(area, 22, 0, 0, 20, 3), None, "越过区域底部不画");
-    assert_eq!(screen_rect(area, 4, 0, 50, 20, 3), None, "越过区域右侧不画");
-    assert_eq!(screen_rect(area, 4, 0, 0, 0, 3), None);
+    assert_eq!(
+        visible_rect(area, 2, 3, 0, 20, 3),
+        Some(VisibleRect {
+            rect: Rect::new(2, 4, 20, 2),
+            skip_rows: 1,
+        }),
+        "上方部分可见：裁到可见区并从第 1 行开始画"
+    );
+    assert_eq!(
+        visible_rect(area, 25, 7, 0, 20, 3),
+        Some(VisibleRect {
+            rect: Rect::new(2, 22, 20, 2),
+            skip_rows: 0,
+        }),
+        "下方部分可见：高度裁到区域底"
+    );
+    assert_eq!(visible_rect(area, 2, 5, 0, 20, 3), None, "滚出视口上方不画");
+    assert_eq!(
+        visible_rect(area, 22, 0, 0, 20, 3),
+        None,
+        "越过区域底部不画"
+    );
+    assert_eq!(
+        visible_rect(area, 4, 0, 50, 20, 3),
+        None,
+        "越过区域右侧不画"
+    );
+    assert_eq!(visible_rect(area, 4, 0, 0, 0, 3), None);
 }

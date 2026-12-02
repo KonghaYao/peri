@@ -227,6 +227,9 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         language: LANG_VERSION.get(),
         surface: crate::kit::entry_render_cache::EntrySurface::Message,
         occurrence: BRIDGE_RESET_COUNTER.get(),
+        // 图片行预算取消息区**分配高度**（上一帧 `MsgAreaTracker`），不扣「新输出」
+        // 提示条——提示条只参与当帧裁剪，开关它不得让缩略图跨预算阈值抖动。
+        image_area_height: vis_height,
     };
     self::vm_cache::trace_phase(
         "preparation",
@@ -451,39 +454,30 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
 
     // 内联图片调度（effect 边界——render body 只查表，不读文件不起线程）：
     // 只扫描当前可见 slot；请求去重/尺寸键/陈旧代理由 inline_image 缓存负责。
-    // deps 含可见范围与正文宽度：滚动/resize/内容变化时重新扫描。
+    // deps 含可见范围、正文宽度与消息区高度：滚动/resize/内容变化时重新扫描。
+    //
+    // 图片完成不再在 effect 里直接淘汰缓存：那会把「旧布局」一起丢掉，下一帧
+    // 无法按正文源位置捕获阅读锚点。是否重排由 `Transcript::prepare` 在旧布局
+    // 仍在位时按 `vm_image_signature` 核对，只有实际尺寸/展示状态变化才重建。
     let inline_image_visible =
         slot_index.visible_slots(scroll_state.read().offset(), vis_height as usize);
     let inline_image_start = inline_image_visible.start;
     let inline_image_end = inline_image_visible.end;
     let inline_image_content_cols = u16::try_from(grid.content_width()).unwrap_or(u16::MAX);
     let inline_image_process_cols = u16::try_from(grid.process_content_width()).unwrap_or(u16::MAX);
+    let inline_image_area_height = vis_height;
     let inline_image_revision = crate::kit::image_view::revision();
     {
         let snapshot = snapshot.clone();
         hooks.use_effect(
             move || {
-                // 图片完成后先淘汰可见的图片消息缓存：EntryRenderCache 的版本比较
-                // 只在 ensure 被调用时生效，而内容哈希未变不会触发 ensure。
-                {
-                    let mut caches = vm_caches.write_no_update();
-                    for slot in inline_image_start..inline_image_end {
-                        let Some(cache) = caches.get_mut(slot) else {
-                            continue;
-                        };
-                        if cache.entry.has_inline_image() == Some(true)
-                            && cache.entry.inline_image_revision() != Some(inline_image_revision)
-                        {
-                            cache.evict();
-                        }
-                    }
-                }
                 for slot in inline_image_start..inline_image_end {
                     if let Some(vm) = snapshot.items.get(slot) {
                         crate::kit::inline_image::request_vm_images(
                             vm,
                             inline_image_content_cols,
                             inline_image_process_cols,
+                            inline_image_area_height,
                         );
                     }
                 }
@@ -494,6 +488,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
                 inline_image_end,
                 inline_image_content_cols,
                 inline_image_process_cols,
+                inline_image_area_height,
                 inline_image_revision,
             ),
         );

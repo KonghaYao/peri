@@ -120,6 +120,8 @@ pub(super) struct VmCacheSlot {
     pub(super) copy_button: Option<render::CopyButtonInfo>,
     pub(super) interaction: Option<render::InteractionLayout>,
     pub(super) image_lines: Vec<ImageLineInfo>,
+    /// 图片在消息逻辑行中的位置（含未就绪/降级标签）；阅读锚点使用。
+    pub(super) image_anchors: Vec<render::ImageAnchor>,
     pub(super) genui_buttons: Vec<peri_tui_components::genui::GenUiButtonInfo>,
     /// 本消息内的 Mermaid 围栏及其逻辑行范围（视口调度与阅读锚点共用）。
     pub(super) mermaid_fences: Vec<crate::kit::mermaid::FenceSpan>,
@@ -156,6 +158,7 @@ impl VmCacheSlot {
                 })
                 .sum::<usize>()
             + self.image_lines.capacity() * std::mem::size_of::<ImageLineInfo>()
+            + self.image_anchors.capacity() * std::mem::size_of::<render::ImageAnchor>()
             + self
                 .image_lines
                 .iter()
@@ -170,6 +173,7 @@ impl VmCacheSlot {
         self.copy_button = None;
         self.interaction = None;
         self.image_lines = Vec::new();
+        self.image_anchors = Vec::new();
         self.genui_buttons = Vec::new();
         self.mermaid_fences = Vec::new();
     }

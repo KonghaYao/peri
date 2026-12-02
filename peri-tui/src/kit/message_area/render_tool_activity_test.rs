@@ -1015,14 +1015,14 @@ fn test_tool_card_renders_result_image_even_when_collapsed() {
     assert!(
         crate::kit::image_view::request_until_ready(
             crate::kit::image_view::ImageSource::Uploaded(id),
-            crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::TOOL_IMAGE_ROWS),
+            crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
             std::time::Duration::from_secs(5),
         ),
         "工具图片应能编码就绪"
     );
     let ready_rows = crate::kit::image_view::lookup(
         &crate::kit::image_view::ImageSource::Uploaded(id),
-        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::TOOL_IMAGE_ROWS),
+        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
     )
     .expect("Ready")
     .rows;
@@ -1035,8 +1035,8 @@ fn test_tool_card_renders_result_image_even_when_collapsed() {
     let placement = image_lines[0].inline.as_ref().expect("inline placement");
     assert_eq!(placement.rows, ready_rows, "占位行数 == 实际编码行数");
     assert!(
-        placement.rows <= crate::kit::inline_image::TOOL_IMAGE_ROWS,
-        "单图不超过 8 行"
+        placement.rows <= crate::kit::inline_image::MAX_ROWS,
+        "单图不超过消息区派生的行上限"
     );
     assert!(
         lines.len() >= image_lines[0].logical_idx + usize::from(placement.rows),
@@ -1045,7 +1045,7 @@ fn test_tool_card_renders_result_image_even_when_collapsed() {
     crate::kit::image_view::release_all_uploads();
 }
 
-/// 工具图片总预算 16 行、最多 4 张：超出部分降级为 meta 行，不越界占位。
+/// 工具图片总预算 24 行、最多 4 张：超出部分降级为 meta 行，不越界占位。
 #[test]
 #[serial_test::serial]
 fn test_tool_card_images_beyond_budget_fall_back_to_meta_rows() {
@@ -1056,7 +1056,7 @@ fn test_tool_card_images_beyond_budget_fall_back_to_meta_rows() {
     let cols = u16::try_from(grid.process_content_width()).expect("width fits u16");
     assert!(crate::kit::image_view::request_until_ready(
         crate::kit::image_view::ImageSource::Uploaded(id),
-        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::TOOL_IMAGE_ROWS),
+        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
         std::time::Duration::from_secs(5),
     ));
 
@@ -1069,13 +1069,16 @@ fn test_tool_card_images_beyond_budget_fall_back_to_meta_rows() {
         .map(|info| usize::from(info.inline.as_ref().map_or(0, |p| p.rows)))
         .sum();
     assert!(
-        rows <= usize::from(crate::kit::inline_image::TOOL_IMAGE_TOTAL_ROWS),
-        "工具图片总行数不得超过 16 行，实际 {rows}"
+        rows <= usize::from(crate::kit::inline_image::group_image_rows(
+            crate::kit::inline_image::DEFAULT_AREA_HEIGHT
+        )),
+        "工具图片总行数不得超过 24 行，实际 {rows}"
     );
+    assert_eq!(image_lines.len(), 3, "24 行预算内恰好放下三张 7 行图");
     assert!(image_lines.len() <= crate::kit::inline_image::TOOL_IMAGE_MAX);
     let text = super::all_text(&lines);
     assert!(
-        text.contains("[Image 3] image/png"),
+        text.contains("[Image 4] image/png"),
         "超出预算的图片降级为 meta 行：{text:?}"
     );
     crate::kit::image_view::release_all_uploads();
@@ -1112,7 +1115,7 @@ fn test_tool_card_error_still_renders_result_image() {
     let cols = u16::try_from(grid.process_content_width()).expect("width fits u16");
     assert!(crate::kit::image_view::request_until_ready(
         crate::kit::image_view::ImageSource::Uploaded(id),
-        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::TOOL_IMAGE_ROWS),
+        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
         std::time::Duration::from_secs(5),
     ));
     let mut card = tool_card_with_images(vec![id], FoldState::Collapsed);
@@ -1152,7 +1155,7 @@ fn test_tool_card_pending_skips_but_failed_and_missing_show_meta() {
     let cols = u16::try_from(grid.process_content_width()).expect("width fits u16");
     crate::kit::image_view::request(
         crate::kit::image_view::ImageSource::Uploaded(failed_id),
-        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::TOOL_IMAGE_ROWS),
+        crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
         &crate::kit::terminal_caps::TerminalCaps {
             graphics: crate::kit::terminal_caps::GraphicsProtocol::Kitty,
             ..crate::kit::terminal_caps::TerminalCaps::default()
@@ -1162,7 +1165,7 @@ fn test_tool_card_pending_skips_but_failed_and_missing_show_meta() {
     assert!(
         !crate::kit::image_view::wait_ready(
             crate::kit::image_view::ImageSource::Uploaded(failed_id),
-            crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::TOOL_IMAGE_ROWS),
+            crate::kit::image_view::Budget::new(cols, crate::kit::inline_image::MAX_ROWS),
             std::time::Duration::from_secs(5),
         ),
         "坏载荷应落入 Failed"

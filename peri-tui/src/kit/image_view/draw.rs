@@ -33,33 +33,53 @@ pub(crate) fn draw(buf: &mut Buffer, rect: Rect, image: &InlineImage) {
     image.render(rect, buf);
 }
 
-/// 把槽内视觉行折算成屏幕矩形；越界（区域缩小/滚动偏移变化）返回 `None`。
+/// 一张图片在当帧可见区内的绘制矩形 + 上方需跳过的编码行数。
+///
+/// 命中测试与绘制共用同一份 `placement` 格数；此处只负责把「槽内视觉行」
+/// 折算成屏幕矩形。部分可见时矩形被裁到可见区，`skip_rows` 告诉编码协议
+/// 从第几行开始画。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VisibleRect {
+    pub rect: Rect,
+    pub skip_rows: u16,
+}
+
+/// 把槽内视觉行折算成屏幕矩形；完全不可见、越界（区域缩小/滚动偏移变化）
+/// 或横向越界返回 `None`。部分可见时返回裁剪后的矩形与跳过行数。
 #[must_use]
-pub(crate) fn screen_rect(
+pub(crate) fn visible_rect(
     area: Rect,
     vis_row: usize,
     scroll_y: usize,
     x: u16,
     cols: u16,
     rows: u16,
-) -> Option<Rect> {
+) -> Option<VisibleRect> {
     if cols == 0 || rows == 0 {
         return None;
     }
-    let row = i64::from(area.y) + vis_row as i64 - scroll_y as i64;
-    let top = i64::from(area.y);
-    let bottom = i64::from(area.bottom());
-    if row < top || row + i64::from(rows) > bottom {
+    let top = i64::from(area.y) + vis_row as i64 - scroll_y as i64;
+    let bottom = top + i64::from(rows);
+    let clip_top = i64::from(area.y);
+    let clip_bottom = i64::from(area.bottom());
+    let start = top.max(clip_top);
+    let end = bottom.min(clip_bottom);
+    if start >= end {
         return None;
     }
     let x = i64::from(area.x) + i64::from(x);
     if x + i64::from(cols) > i64::from(area.right()) {
         return None;
     }
-    Some(Rect::new(
-        u16::try_from(x).ok()?,
-        u16::try_from(row).ok()?,
-        cols,
-        rows,
-    ))
+    let skip_rows = u16::try_from(start - top).ok()?;
+    let visible_rows = u16::try_from(end - start).ok()?;
+    Some(VisibleRect {
+        rect: Rect::new(
+            u16::try_from(x).ok()?,
+            u16::try_from(start).ok()?,
+            cols,
+            visible_rows,
+        ),
+        skip_rows,
+    })
 }

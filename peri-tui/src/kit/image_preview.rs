@@ -37,6 +37,7 @@ use ratatui_image::FontSize;
 use ratatui_image::errors::Errors;
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::{Protocol, StatefulProtocol};
+use ratatui_image::sliced::SlicedProtocol;
 use ratatui_image::thread::{ResizeRequest, ResizeResponse, ThreadProtocol};
 use ratatui_image::{Resize, ResizeEncodeRender};
 
@@ -129,10 +130,15 @@ pub fn stateful_protocol(picker: &Picker, img: DynamicImage) -> StatefulProtocol
 /// 滚动、重排与 hover 都不改变图片面积，因此不需要运行时 resize；在后台线程
 /// 编码完成后即可直接绘制。`AsyncImage` 的 resize 完成事件需要额外的唤醒源，
 /// 消息区没有逐帧轮询，固定面积下没必要引入。
+///
+/// 使用 [`SlicedProtocol`] 而非普通 [`Protocol`]：消息区滚动时图片可能只有部分
+/// 行落在视口内，切片协议能按行跳过上方已滚出的部分，避免整图错位或整图跳过。
 pub struct InlineImage {
-    protocol: Protocol,
+    protocol: SlicedProtocol,
     cols: u16,
     rows: u16,
+    /// 编码目的像素尺寸；与 `image_view::sizing::Placement::pixels` 同一份事实。
+    pixels: (u32, u32),
     /// 终端侧保留数据的估算字节（缓存预算用）：编码像素 ≈ 单元格 × 字体像素。
     bytes: usize,
 }
@@ -142,6 +148,7 @@ impl std::fmt::Debug for InlineImage {
         f.debug_struct("InlineImage")
             .field("cols", &self.cols)
             .field("rows", &self.rows)
+            .field("pixels", &self.pixels)
             .finish_non_exhaustive()
     }
 }
@@ -160,8 +167,8 @@ impl InlineImage {
     /// 按显式 resize 策略编码：`cols`/`rows` 是调用方算好的目标单元格。
     ///
     /// [Resize::Scale] 允许放大，`Resize::Fit` 不会——「铺满」的调用方必须先经
-    /// `image_view::sizing::fit` 得到目标格数再用 `Scale`，否则小图永远停在自然尺寸。
-    /// 失败只记日志并返回 `None`（内联路径统一回落到文本降级）。
+    /// `image_view::sizing::placement` 得到目标格数再用 `Scale`，否则小图永远停在
+    /// 自然尺寸。失败只记日志并返回 `None`（内联路径统一回落到文本降级）。
     #[must_use]
     pub fn encode_with(
         picker: &Picker,
@@ -184,13 +191,62 @@ impl InlineImage {
             Resize::Scale(_) => (cols, rows),
             Resize::Fit(_) | Resize::Crop(_) => (target.width, target.height),
         };
-        let protocol = match picker.new_protocol(img, Size::new(cols, rows), resize) {
-            Ok(protocol) => protocol,
-            Err(err) => {
-                tracing::warn!(error = %err, "内联图片 resize/encode 失败，回落文本降级");
-                return None;
-            }
+        // 通用入口没有显式像素目标：按最终格数的编码画布计（含透明填充）。
+        let pixels = (
+            u32::from(cols) * u32::from(font.width.max(1)),
+            u32::from(rows) * u32::from(font.height.max(1)),
+        );
+        Self::encode_cells(picker, img, cols, rows, resize, pixels)
+    }
+
+    /// 按共享放置结果编码：先把原图缩放到 `placement.pixels`，再按 `cols/rows`
+    /// 编码。这样像素目标、格数与绘制矩形来自同一次 `sizing::placement` 计算，
+    /// 不会出现「几何算 384×240、编码按 39×12 格重新推导像素」的第二套口径。
+    #[must_use]
+    pub fn encode_placement(
+        picker: &Picker,
+        img: DynamicImage,
+        placement: &crate::kit::image_view::sizing::Placement,
+    ) -> Option<Self> {
+        if placement.cols == 0 || placement.rows == 0 {
+            return None;
+        }
+        let (target_w, target_h) = placement.pixels;
+        if target_w == 0 || target_h == 0 {
+            return None;
+        }
+        let img = if (img.width(), img.height()) == (target_w, target_h) {
+            img
+        } else {
+            img.resize_exact(target_w, target_h, image::imageops::FilterType::Lanczos3)
         };
+        Self::encode_cells(
+            picker,
+            img,
+            placement.cols,
+            placement.rows,
+            Resize::Fit(None),
+            placement.pixels,
+        )
+    }
+
+    fn encode_cells(
+        picker: &Picker,
+        img: DynamicImage,
+        cols: u16,
+        rows: u16,
+        resize: Resize,
+        pixels: (u32, u32),
+    ) -> Option<Self> {
+        let font = picker.font_size();
+        let protocol =
+            match SlicedProtocol::new_with_resize(picker, img, Size::new(cols, rows), resize) {
+                Ok(protocol) => protocol,
+                Err(err) => {
+                    tracing::warn!(error = %err, "内联图片 resize/encode 失败，回落文本降级");
+                    return None;
+                }
+            };
         let bytes = usize::from(cols)
             .saturating_mul(usize::from(rows))
             .saturating_mul(usize::from(font.width.max(1)))
@@ -200,6 +256,7 @@ impl InlineImage {
             protocol,
             cols,
             rows,
+            pixels,
             bytes,
         })
     }
@@ -216,18 +273,38 @@ impl InlineImage {
         self.rows
     }
 
+    /// 编码目的像素尺寸；与 `sizing::Placement::pixels` 同一份放置结果。
+    #[must_use]
+    pub fn pixel_size(&self) -> (u32, u32) {
+        self.pixels
+    }
+
     /// 终端侧保留数据的估算字节（协议串/占位符），供调用方做缓存预算。
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
         self.bytes
     }
 
-    /// 在 `area` 内绘制当前帧；面积必须不小于编码尺寸（不足时调用方应先裁剪）。
+    /// 在 `area` 内绘制完整图片；面积不足时调用方应先按可见行裁剪。
     pub fn render(&self, area: Rect, buf: &mut Buffer) {
+        self.render_rows(area, 0, buf);
+    }
+
+    /// 绘制图片中从 `skip_rows` 起、落在 `area` 内的可见片段。
+    ///
+    /// `area` 的高度就是本次可见行数；上方已滚出的行由切片协议跳过，不重画。
+    /// Kitty / Sixel / Halfblocks 共用 `SlicedProtocol` 的安全裁切；无法构造切片
+    /// 协议的来源在编码阶段已失败，调用方保留文本/标签反馈。
+    pub fn render_rows(&self, area: Rect, skip_rows: usize, buf: &mut Buffer) {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        ratatui_image::Image::new(&self.protocol).render(area, buf);
+        let skip = i16::try_from(skip_rows).unwrap_or(i16::MAX);
+        ratatui_image::sliced::SlicedImage::new(
+            &self.protocol,
+            ratatui_image::sliced::SignedPosition { x: 0, y: -skip },
+        )
+        .render(area, buf);
     }
 }
 
@@ -266,6 +343,16 @@ impl InlineImageEncoder {
     #[must_use]
     pub fn encode_scaled(&self, img: DynamicImage, cols: u16, rows: u16) -> Option<InlineImage> {
         InlineImage::encode_with(&self.picker, img, cols, rows, Resize::Scale(None))
+    }
+
+    /// 按共享放置结果编码（像素目标 + 格数 + 居中偏移同源）。
+    #[must_use]
+    pub fn encode_placement(
+        &self,
+        img: DynamicImage,
+        placement: &crate::kit::image_view::sizing::Placement,
+    ) -> Option<InlineImage> {
+        InlineImage::encode_placement(&self.picker, img, placement)
     }
 }
 

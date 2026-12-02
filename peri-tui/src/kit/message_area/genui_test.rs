@@ -29,6 +29,7 @@ fn genui_semantic_copy_skips_chrome_in_resident_and_cold_history() {
         language: 0,
         surface: EntrySurface::Message,
         occurrence: 0,
+        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
     };
     let grid = GridSpec::grid_for(80);
     let mut transcript = Transcript::default();

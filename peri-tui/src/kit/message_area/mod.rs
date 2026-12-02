@@ -56,6 +56,10 @@ mod p_matrix_tui_tests;
 mod inline_image_draw_tests;
 
 #[cfg(test)]
+#[path = "image_reflow_test.rs"]
+mod image_reflow_tests;
+
+#[cfg(test)]
 #[path = "mermaid_viewport_test.rs"]
 mod mermaid_viewport_tests;
 

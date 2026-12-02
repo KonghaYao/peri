@@ -20,6 +20,7 @@ mod tests;
 
 mod renderer;
 pub(crate) use renderer::CopyButtonInfo;
+pub(crate) use renderer::ImageAnchor;
 pub(crate) use renderer::ImageLineInfo;
 pub(crate) use renderer::InlineImagePlacement;
 pub(crate) use renderer::is_step_row;

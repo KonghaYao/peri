@@ -451,6 +451,56 @@ impl Transcript {
                 transition,
             );
         }
+        // ── 图片完成/预算变化：旧布局仍在位时核对实际展示状态 ──
+        // 阅读锚点已在上面（`reading_anchor`）按旧索引捕获；这里只重建**实际
+        // 尺寸或展示状态变化**的可见条目。无关图片完成、提示条开关或同尺寸
+        // 重编码不触发重排。
+        let stamp = crate::kit::inline_image::layout_stamp(context.image_area_height);
+        let content_cols = u16::try_from(grid.content_width()).unwrap_or(u16::MAX);
+        let process_cols = u16::try_from(grid.process_content_width()).unwrap_or(u16::MAX);
+        let mut refresh: Vec<usize> = Vec::new();
+        for slot in viewport.clone() {
+            let decision = {
+                let cache = &caches[slot];
+                if cache.lines.is_none() || cache.entry.has_inline_image() != Some(true) {
+                    None
+                } else if cache.entry.image_layout_stamp() == Some(stamp) {
+                    None
+                } else if let Some(vm) = snapshot.items.get(slot) {
+                    let signature = crate::kit::inline_image::vm_image_signature(
+                        vm,
+                        content_cols,
+                        process_cols,
+                        context.image_area_height,
+                    );
+                    Some(cache.entry.image_signature() != signature)
+                } else {
+                    None
+                }
+            };
+            match decision {
+                // 已核对且几何未变：只记印章，避免下一帧重复扫描整条消息。
+                Some(false) => caches[slot].entry.note_image_layout_checked(stamp),
+                Some(true) => {
+                    caches[slot].entry.invalidate_image_layout();
+                    refresh.push(slot);
+                }
+                None => {}
+            }
+        }
+        for slot in refresh {
+            let transition = zone_transition(&snapshot.items, slot);
+            self.ensure_slot(
+                slot,
+                &snapshot.items[slot],
+                caches,
+                grid,
+                width,
+                &context,
+                frame,
+                transition,
+            );
+        }
         for slot in viewport.clone() {
             let preview_stale = caches[slot].lines.is_some()
                 && caches[slot].entry.has_mermaid() == Some(true)
@@ -608,6 +658,7 @@ impl Transcript {
         cache.copy_button = cache.entry.copy_button().cloned();
         cache.interaction = cache.entry.interaction().cloned();
         cache.image_lines = cache.entry.image_lines().to_vec();
+        cache.image_anchors = cache.entry.image_anchors().to_vec();
         cache.genui_buttons = cache.entry.genui_buttons().to_vec();
         cache.mermaid_fences = cache.entry.mermaid_fences().to_vec();
         let lines = Arc::new(SlotLines::from_entry(&cache.entry));

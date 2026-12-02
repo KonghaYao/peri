@@ -26,6 +26,7 @@ fn context() -> EntryRenderContext {
         language: crate::kit::atoms::LANG_VERSION.get(),
         surface: EntrySurface::Message,
         occurrence: 0,
+        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
     }
 }
 
@@ -417,6 +418,85 @@ fn reading_anchor_finds_the_same_paragraph_after_80_40_80_roundtrip() {
         text.is_some_and(|text| text.contains("line-10")),
         "同一阅读位置仍可选中原段落"
     );
+}
+
+/// 图片占位上的阅读位置：图片长高/变矮后仍落在图片内同一相对位置。
+#[test]
+#[serial_test::serial]
+fn reading_anchor_keeps_the_image_row_when_image_grows() {
+    let (before, mut before_cache) = reading_index(10, "text");
+    before_cache.image_anchors = vec![image_anchor(2, 3)];
+    let anchor = ReadingAnchor::capture(&before, 3, &[before_cache]).expect("image anchor");
+
+    let (grown, mut grown_cache) = reading_index(16, "text");
+    grown_cache.image_anchors = vec![image_anchor(2, 8)];
+    assert_eq!(
+        anchor.relocate(&grown, &[grown_cache]),
+        Some(3),
+        "图片内第 1 行在长高后仍是第 1 行"
+    );
+}
+
+/// 图片之后的正文：图片长高时按「距图片末尾的距离」重定位，不落到图片内部。
+#[test]
+#[serial_test::serial]
+fn reading_anchor_keeps_text_after_an_image_when_image_grows() {
+    let (before, mut before_cache) = reading_index(10, "text");
+    before_cache.image_anchors = vec![image_anchor(2, 2)];
+    // 原顶行 = 图片后第一行（逻辑 4）。
+    let anchor = ReadingAnchor::capture(&before, 4, &[before_cache]).expect("after-image anchor");
+
+    let (grown, mut grown_cache) = reading_index(16, "text");
+    grown_cache.image_anchors = vec![image_anchor(2, 8)];
+    assert_eq!(
+        anchor.relocate(&grown, &[grown_cache]),
+        Some(10),
+        "图片占 2..10 后，原正文行移动到 10，而不是留在 4（图片内部）"
+    );
+}
+
+/// 图片之前的正文：图片整体因前文变化而下移时，仍保持与图片的固定距离。
+#[test]
+#[serial_test::serial]
+fn reading_anchor_keeps_text_before_an_image_when_image_shifts() {
+    let (before, mut before_cache) = reading_index(12, "text");
+    before_cache.image_anchors = vec![image_anchor(6, 2)];
+    let anchor = ReadingAnchor::capture(&before, 3, &[before_cache]).expect("before-image anchor");
+
+    let (shifted, mut shifted_cache) = reading_index(16, "text");
+    shifted_cache.image_anchors = vec![image_anchor(8, 2)];
+    assert_eq!(
+        anchor.relocate(&shifted, &[shifted_cache]),
+        Some(5),
+        "图片起点从 6 移到 8，图片前第 3 行跟着移到 5"
+    );
+}
+
+/// 图片变矮时图片内偏移钳制到新高度，不越出图片。
+#[test]
+#[serial_test::serial]
+fn reading_anchor_clamps_image_row_when_image_shrinks() {
+    let (before, mut before_cache) = reading_index(12, "text");
+    before_cache.image_anchors = vec![image_anchor(2, 6)];
+    let anchor = ReadingAnchor::capture(&before, 7, &[before_cache]).expect("image anchor");
+
+    let (shrunk, mut shrunk_cache) = reading_index(10, "text");
+    shrunk_cache.image_anchors = vec![image_anchor(2, 2)];
+    assert_eq!(
+        anchor.relocate(&shrunk, &[shrunk_cache]),
+        Some(3),
+        "原图片内第 5 行钳到新图片最后一行"
+    );
+}
+
+fn image_anchor(
+    logical_idx: usize,
+    logical_rows: usize,
+) -> crate::kit::message_area::render::ImageAnchor {
+    crate::kit::message_area::render::ImageAnchor {
+        logical_idx,
+        logical_rows,
+    }
 }
 
 #[test]

@@ -34,12 +34,26 @@ pub(super) fn render_tool_card_lines(
     data: &TuiToolCard,
     grid: &GridSpec,
     inline_pixels: bool,
-) -> (Vec<Line<'static>>, Vec<ImageLineInfo>) {
+    image_area_height: u16,
+) -> (
+    Vec<Line<'static>>,
+    Vec<ImageLineInfo>,
+    Vec<super::ImageAnchor>,
+) {
     let plan = project_tool_render_plan(data, grid);
     let resolved = resolve_tool_render_plan(data, plan);
     let mut image_lines = Vec::new();
-    let lines = render_tool_plan(data, resolved, grid, inline_pixels, &mut image_lines);
-    (lines, image_lines)
+    let mut image_anchors = Vec::new();
+    let lines = render_tool_plan(
+        data,
+        resolved,
+        grid,
+        inline_pixels,
+        image_area_height,
+        &mut image_lines,
+        &mut image_anchors,
+    );
+    (lines, image_lines, image_anchors)
 }
 
 /// Presentation 只投影 header/detail 候选内容；状态、fold、prefix 与时长由
@@ -139,7 +153,9 @@ fn render_tool_plan(
     plan: ResolvedToolRenderPlan,
     grid: &GridSpec,
     inline_pixels: bool,
+    image_area_height: u16,
     image_lines: &mut Vec<ImageLineInfo>,
+    image_anchors: &mut Vec<super::ImageAnchor>,
 ) -> Vec<Line<'static>> {
     let sem = THEME_ATOM.state().read().semantic;
     let (status_symbol, symbol_color) =
@@ -225,7 +241,15 @@ fn render_tool_plan(
         lines.push(Line::from(spans));
     }
     // 工具返回的图片属于结果本身：错误卡片同样展示（错误文本只占错误 preview 行）。
-    push_tool_image_lines(data, grid, inline_pixels, &mut lines, image_lines);
+    push_tool_image_lines(
+        data,
+        grid,
+        inline_pixels,
+        image_area_height,
+        &mut lines,
+        image_lines,
+        image_anchors,
+    );
     if data.is_error {
         if data.fold != FoldState::Collapsed {
             let width = grid.process_content_width();
@@ -250,18 +274,20 @@ fn render_tool_plan(
 /// 工具结果图片：在输出区之后插入像素占位行（折叠状态不影响——工具返回的
 /// 图片是 agent 回复的一部分，默认折叠也必须可见）。
 ///
-/// 预算：单图 [`TOOL_IMAGE_ROWS`] 行、合计 [`TOOL_IMAGE_TOTAL_ROWS`] 行、最多
+/// 预算：单图 `single_image_rows(H)` 行、合计 `group_image_rows(H)` 行、最多
 /// [`TOOL_IMAGE_MAX`] 张。编码中不占行（展开输出里已有 `[image: mime]` 文本）；
 /// 编码失败、超出数量/行预算、以及服务端展示预算省略的图片降级为 meta 行。
 fn push_tool_image_lines(
     data: &TuiToolCard,
     grid: &GridSpec,
     inline_pixels: bool,
+    image_area_height: u16,
     lines: &mut Vec<Line<'static>>,
     image_lines: &mut Vec<ImageLineInfo>,
+    image_anchors: &mut Vec<super::ImageAnchor>,
 ) {
     use crate::kit::image_view::{Budget, ImageSource};
-    use crate::kit::inline_image::{TOOL_IMAGE_MAX, TOOL_IMAGE_ROWS, TOOL_IMAGE_TOTAL_ROWS};
+    use crate::kit::inline_image::TOOL_IMAGE_MAX;
 
     if !inline_pixels || (data.images.is_empty() && data.images_omitted == 0) {
         return;
@@ -269,9 +295,13 @@ fn push_tool_image_lines(
     let sem = THEME_ATOM.state().read().semantic;
     let cols = u16::try_from(grid.process_content_width()).unwrap_or(u16::MAX);
     let prefix = u16::try_from(grid.process_prefix_width()).unwrap_or(u16::MAX);
-    let budget = Budget::new(cols, TOOL_IMAGE_ROWS);
-    let mut rows_left = TOOL_IMAGE_TOTAL_ROWS;
+    let budget = Budget::new(
+        cols,
+        crate::kit::inline_image::single_image_rows(image_area_height),
+    );
+    let mut rows_left = crate::kit::inline_image::group_image_rows(image_area_height);
     for (index, id) in data.images.iter().enumerate() {
+        let anchor_start = lines.len();
         if index < TOOL_IMAGE_MAX
             && let Some(placement) =
                 crate::kit::image_view::lookup(&ImageSource::Uploaded(*id), budget)
@@ -288,15 +318,21 @@ fn push_tool_image_lines(
             }
             image_lines.push(ImageLineInfo {
                 logical_idx,
+                // 内联像素图没有 meta 语义：路径/大小留空。
                 path: String::new(),
                 managed: false,
                 size_text: String::new(),
                 inline: Some(InlineImagePlacement {
+                    pixels: placement.pixels,
                     cols: placement.cols,
                     rows: placement.rows,
                     x_offset: prefix.saturating_add(placement.x_offset),
                     image: placement.image,
                 }),
+            });
+            image_anchors.push(super::ImageAnchor {
+                logical_idx: anchor_start,
+                logical_rows: usize::from(placement.rows),
             });
             rows_left = rows_left.saturating_sub(placement.rows);
             continue;
@@ -307,7 +343,11 @@ fn push_tool_image_lines(
             && !crate::kit::image_view::failed(&ImageSource::Uploaded(*id), budget)
         {
             // 编码中：输出文本已带 `[image: mime]`，不插入会跳变的占位。
-            // 编码失败、载荷已缺失、行预算不足会落到下面的 meta 行，明确告知不可见。
+            // 位置仍登记为 0 行——图片完成后其后正文按新行数重定位。
+            image_anchors.push(super::ImageAnchor {
+                logical_idx: anchor_start,
+                logical_rows: 0,
+            });
             continue;
         }
         let mut spans = super::helpers::process_cont_prefix(grid, sem.accents.tool);
@@ -328,6 +368,10 @@ fn push_tool_image_lines(
             Style::default().fg(sem.text.dim),
         ));
         lines.push(Line::from(spans));
+        image_anchors.push(super::ImageAnchor {
+            logical_idx: anchor_start,
+            logical_rows: 1,
+        });
     }
     if data.images_omitted > 0 {
         let mut spans = super::helpers::process_cont_prefix(grid, sem.accents.tool);

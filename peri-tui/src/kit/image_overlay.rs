@@ -364,7 +364,7 @@ fn draw_preview_overlay(
         // 否则小图会画在像素区左上角、右侧/下方留白。
         let (iw, ih) = img.dimensions();
         let budget = crate::kit::image_view::Budget::new(pixel_area.width, pixel_area.height);
-        if let Some(cells) = crate::kit::image_view::sizing::fit(
+        if let Some(cells) = crate::kit::image_view::sizing::placement(
             iw,
             ih,
             img.cell_px(),

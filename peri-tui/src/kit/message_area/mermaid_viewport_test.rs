@@ -24,6 +24,7 @@ fn context() -> crate::kit::entry_render_cache::EntryRenderContext {
         language: crate::kit::atoms::LANG_VERSION.get(),
         surface: EntrySurface::Message,
         occurrence: 0,
+        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
     }
 }
 
@@ -513,7 +514,7 @@ fn diagram_width_uses_body_columns_with_a_100_column_cap() {
         message_id: Some("wide".to_string()),
         content_hash: 8811,
     }));
-    let (_, _, _, _, _, fences, _) = super::render::vm_to_lines_with_options(
+    let (_, _, _, _, _, fences, _, _) = super::render::vm_to_lines_with_options(
         &long,
         &grid,
         &mut markdown,
@@ -530,7 +531,7 @@ fn diagram_width_uses_body_columns_with_a_100_column_cap() {
         message_id: Some("brief".to_string()),
         content_hash: 8812,
     }));
-    let (_, _, _, _, _, fences, _) = super::render::vm_to_lines_with_options(
+    let (_, _, _, _, _, fences, _, _) = super::render::vm_to_lines_with_options(
         &short,
         &grid,
         &mut markdown,

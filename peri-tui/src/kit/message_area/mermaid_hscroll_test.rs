@@ -37,6 +37,7 @@ fn context_with(surface: EntrySurface) -> crate::kit::entry_render_cache::EntryR
         language: crate::kit::atoms::LANG_VERSION.get(),
         surface,
         occurrence: 0,
+        image_area_height: crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
     }
 }
 
