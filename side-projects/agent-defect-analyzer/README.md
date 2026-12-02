@@ -2,9 +2,9 @@
 
 Peri 会话数据的只读分析项目。它的目标是把可复核的观测转成 agent 改进候选；统计结果不能直接证明任务失败、用户满意度或修复因果。
 
-分析口径、证据要求和禁止推断见 [ANALYSIS.md](ANALYSIS.md)。数据库 schema 与消息格式以当前 Peri 代码和测试为准，历史报告只作为调查线索，不能代替重新取数。
+分析口径、证据要求和禁止推断见 [分析与复核约定](../../docs/reference/agent-defect-analyzer/analysis.md)。数据库 schema 与消息格式以当前 Peri 代码和测试为准，历史报告只作为调查线索，不能代替重新取数。
 
-持续研究方向：[任务关注点漂移与纠正吸收（RQ-FD-001）](FOCUS-DRIFT.md)，跟踪用户纠正、任务返工，以及后续行动与验收是否重新对齐有效目标。
+持续研究方向：[任务关注点漂移与纠正吸收（RQ-FD-001）](../../docs/reference/agent-defect-analyzer/focus-drift.md)，跟踪用户纠正、任务返工，以及后续行动与验收是否重新对齐有效目标。
 
 ## 当前状态
 
@@ -47,7 +47,7 @@ bun run src/cli.ts task-packet --db ~/.peri/threads/threads.db --out output/task
 bun run src/cli.ts task-review --packets output/task-packets/task-packets.json --reviews reviews.json --out output/task-review
 ```
 
-任务评价口径见 [TASK-EVALUATION.md](TASK-EVALUATION.md)，编排方法见
+任务评价口径见 [任务有效性研究](../../docs/reference/agent-defect-analyzer/task-evaluation.md)，编排方法见
 [agent-behavior-research skill](../../.claude/skills/agent-behavior-research/SKILL.md)。实际评审需对抽样命令显式加
 `--include-content`；metadata 包只能保留未知。review JSON 以 `src/research/task-reviews.ts` 的
 `TaskReviewInput` 为准，保留每个 reviewer 的身份、任务边界、包 hash、五维标签和证据 ID。
@@ -78,7 +78,7 @@ bun test
 | `timeline_study.ts`、`ultracode_prompts.ts` | 移除硬编码/一次性研究入口 | `report` 或历史化 |
 | `optimization_chart.ts`、`tool_token_chart.ts`、`tool_token_charts.ts` | 移除硬编码图表生成器 | 统一报告产物 |
 
-创建窗口变化只能支持描述性差异，不能解释为因果改善。具体复核流程见 [ANALYSIS.md](ANALYSIS.md)。
+创建窗口变化只能支持描述性差异，不能解释为因果改善。具体复核流程见 [分析与复核约定](../../docs/reference/agent-defect-analyzer/analysis.md)。
 
 研究、eval 与 ADLC 的运行日志、审计快照和阶段报告保存在本地 `output/` 或按日期命名的 `reports/YYYY-MM-DD*` 中，不提交到仓库。测试必需的脱敏协议样本存放在 `src/research/fixtures/`。
 

@@ -42,4 +42,6 @@ Workflow 让一段 JavaScript 描述任务之间的依赖、并发与结果汇�
 - [31 任务投递与回填](31-workflow-mcp.md)
 - [32 Ultra-ADLC 交付协议](32-ultra-adlc.md)
 
+- [33 Workflow 集成协议](33-workflow-integration.md)
+
 [返回设计目录](README.md)

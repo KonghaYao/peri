@@ -727,9 +727,9 @@ bun run format:check && bun run check && bun run build && bun run test
 bash scripts/macos-acceptance.sh   # Apple Silicon + OrbStack，Linux VM 验收
 ```
 
-`bun run test:mac -- /absolute/settings.json` 与 `bun run test:mac:programmatic` 需要真实的 Peri/SRT。已实测的版本与边界见 [`COMPATIBILITY.md`](COMPATIBILITY.md)。仓库内架构说明 `peri-sandbox-design.md` 不在 tarball 内。
+`bun run test:mac -- /absolute/settings.json` 与 `bun run test:mac:programmatic` 需要真实的 Peri/SRT。每次构建的兼容性记录随 npm 包提供，安装后可离线读取 `dist/sandbox-compatibility.md`。
 
 ## 参考
 
-- 包内：[兼容性与验收记录](COMPATIBILITY.md)、[MCP 客户端示例](examples/peri-mcp-client.json)
-- 仓库内（不在 tarball 内）：`peri-sandbox-design.md`、`../@peri-sdk/README.md`、`docs/design/60-swarm-host.md`
+- [兼容性与分平台验收记录](https://github.com/KonghaYao/peri/blob/main/docs/verification/sandbox-compatibility.md) · [MCP 客户端示例](examples/peri-mcp-client.json)
+- [单实例设计](https://github.com/KonghaYao/peri/blob/main/docs/design/67-sandbox-instance.md) · [SDK 接入手册](https://github.com/KonghaYao/peri/blob/main/npm-packages/@peri-sdk/README.md) · [Swarm 宿主](https://github.com/KonghaYao/peri/blob/main/docs/design/60-swarm-host.md)

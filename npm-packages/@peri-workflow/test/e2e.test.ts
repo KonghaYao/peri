@@ -369,7 +369,7 @@ return { r1, r2 }`
  * CLI 子命令模式的测试 fixture — 构造真实落盘目录结构。
  *
  * ⚠ 跨侧契约：以下字段与 Rust 侧 `peri-workflow/src/journal.rs` 输出逐字段对齐
- * （依据：DESIGN.md「运行结果落盘格式」节，单一事实源）：
+ * （依据：docs/design/33-workflow-integration.md「运行结果落盘格式」节，单一事实源）：
  * - state.json：RunState 直出（snake_case）— run_id/workflow_name/status/
  *   return_value/script/started_at/finished_at（error 可选省略）
  * - journal.jsonl：每行 JournalEntry{ key, seq, result }；result 为 camelCase wire

@@ -19,11 +19,11 @@
     "scripts/patch-sdk.mjs",
     "scripts/patch-srt-vault.mjs",
     "examples",
-    "COMPATIBILITY.md"
+    "dist/sandbox-compatibility.md"
   ],
   "scripts": {
     "postinstall": "node scripts/patch-sdk.mjs && node scripts/patch-srt-vault.mjs",
-    "prepack": "npm run build",
+    "prepack": "npm run build && cp ../../docs/verification/sandbox-compatibility.md dist/sandbox-compatibility.md",
     "build": "rm -rf dist && tsc",
     "test": "bun run build && node --test dist/tests/*.test.js",
     "test:swarm": "bun run build && node --test dist/tests/swarm/*.test.js",
