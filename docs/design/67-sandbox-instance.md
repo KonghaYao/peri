@@ -1,6 +1,6 @@
-# peri-sandbox 设计（单实例）
+# Sandbox 单实例与工作区边界
 
-> 适用版本：`feat/sandbox-manager` 单实例迁移之后。旧的多 sandbox daemon、control socket、SQLite registry、request receipt、崩溃 recovery、tombstone 与全局 `list` 均已删除，不再出现在本设计中。
+> 状态：现行设计。本章定义 `startSandbox`、进程内实例、provider 与 MCP 边界。宿主可独立使用实例，也可通过 SDK 的资源适配器或 Swarm 桥管理实例。[SDK 执行归属](45-sdk-ownership.md) · [Swarm 环境与 Vault](63-swarm-environments.md)
 
 ## 1. 目标与非目标
 
@@ -18,58 +18,17 @@
 - 不保证稳定 URL；默认 ephemeral port。
 - 不提供多租户隔离；HTTP 端点与宿主同信任边界。
 
-## 2. 架构与数据流
+## 2. 一次工具调用经过哪些进程
 
-```
-Host process (SDK / CLI / 测试)
-  SandboxManager (host resource registry, one per host)
-    └─ SandboxAdapter.start()          ← createPeriSandboxAdapter()
-         └─ startSandbox()
-              ├─ settings/profile → random token → workspace lock
-              ├─ Provider.start() ──> SRT CLI ──> peri mcp-start peri --capability workspace --stdio --confine-to-workspace
-              ├─ PeriBackend (MCP stdio client; capability mirror, request/notification relay, Bash limits, runId)
-              └─ HTTP MCP server 127.0.0.1:<ephemeral>/mcp (Bearer, Host/Origin)
-                   └─ ChatSessionInit.mcpServers
-                        └─ session/new|load { cwd, mcpServers }
-```
+宿主直接调用 `startSandbox`，也可经 `SandboxManager → SandboxAdapter` 创建实例。每个实例有自己的 provider handle、runId、loopback MCP 端点与 Bearer。调用方将工作区与 HTTP descriptor 传给相应 Chat 的 session；共享 Workspace MCP 服务的会话仍各自建立连接。
 
-1. HTTP server 运行在宿主进程内；sandbox 内只有 SRT 包裹的 Peri backend。
-2. 每实例独立端口，`mcpUrl = http://127.0.0.1:<port>/mcp`，不带 sandboxId 路径。
-3. 所有 provider 都传 `--workspace <物理路径> --confine-to-workspace`。Read（含图片）、Write、Edit、Glob 和 `folder_operations` 按规范化后的物理根判断路径；越界请求返回相对路径建议，写入不会创建外部目录。本地 `ChatSessionInit.path` 仍是宿主可见的 `<sandboxRoot>/workspace`；Peri Swarm 的 session cwd 仍是网关路径，文件工具应优先用相对路径。Grep 和 Bash 不经过该解析器，仍取决于实际部署的 SRT/OS 策略。
-4. `SandboxManager` 是宿主级资源注册表，不按会话划分；宿主决定哪个 chat 绑定哪个 handle。SDK 只定义 adapter 契约，`peri-sandbox` 不反向依赖 SDK 类型。
-5. Adapter 的 token 只出现在 `mcpServer.headers.Authorization`；`close()` 停止实例，`deleteData(sandboxId)` 单独删除数据。
+1. HTTP 端点在宿主进程内。它验证 Bearer、Host 和 Origin，再经 stdio 将请求交给 SRT 包裹的 `peri mcp-start`。原生实例在随机端口提供 `/mcp`。Swarm 另在桥上提供 `/sandboxes/{logicalEnvId}/mcp` 并代理到内层端点。
+2. 所有受支持的 provider 都传 `--workspace <物理路径> --confine-to-workspace`。Read、Write、Edit、Glob 与 folder_operations 在 Peri 内部核对物理根。Grep、Bash 的限制取决于部署的 SRT/OS 策略。宿主的会话 cwd 与沙箱内的实际工具目录分别由宿主和桥提供。
+3. Provider 负责单个 unit/进程组的启动、观察与停止；宿主决定哪些 Chat 绑定该实例。Swarm 的环境绑定与空闲策略由外层维护。`doctor` 可以报告残留，用户仅凭相同 sandbox ID 无法接管旧进程。
 
-## 3. 模块职责
+[实例入口](../../npm-packages/peri-sandbox/src/instance/start.ts) · [SDK 适配器](../../npm-packages/peri-sandbox/src/adapter.ts) · [HTTP 代理](../../npm-packages/peri-sandbox/src/server) · [Swarm 沙箱桥](../../npm-packages/peri-sandbox/src/swarm)
 
-| 模块 | 职责 |
-| --- | --- |
-| `src/instance/types.ts` | `SandboxInstance`/`SandboxError`/options/status 类型；`McpBackendPort` |
-| `src/instance/options.ts` | zod settings/profile schema、sandboxId 派生、option 归一化 |
-| `src/instance/settings.ts` | settings 加载/初始化、默认 profile、Peri SHA-256 校验 |
-| `src/instance/workspace.ts` | 目录、`.lock`、tokenFile、`deleteSandboxData`、free-space 检查 |
-| `src/instance/instance.ts` | 状态机、`status()`、`close()`/`deleteData` |
-| `src/instance/start.ts` | 启动编排、失败回卷、测试缝 `startSandboxWith` |
-| `src/adapter.ts` | `createPeriSandboxAdapter()`：结构化实现 SDK `SandboxAdapter` 契约，映射 options、`workspace`（`{ id: sandboxId, hostPath, runtimePath }`，本地两者相同）、token 与 `deleteData`；不 import SDK |
-| `src/server/http.ts` | 单实例 HTTP server、鉴权、大小/超时限制、`subscriptions/listen` SSE relay |
-| `src/server/mcp-handler.ts` | MCP `Server`、能力/identity/instructions 镜像、全部请求与通知透明转发，pinned `2026-07-28` |
-| `src/swarm/manager.ts` | 本地 swarm 的 logicalEnvId→实例表、并发 `ensure` 单飞、默认持久根与 0700 校验 |
-| `src/swarm/bindings.ts` | `<root>/bindings.json` 原子写（0600），只存路由元数据，不存内层 token |
-| `src/swarm/forward.ts` | `/sandboxes/{id}/mcp` 反向代理：剥离外层鉴权、注入内层 Bearer、流式透传 |
-| `src/swarm/server.ts` | swarm HTTP 路由、稳定 JSON 错误、可选 Bearer 鉴权 |
-| `src/swarm/main.ts` | `Bun.serve` 入口、env 解析、SIGINT/SIGTERM 关闭 |
-| `src/runtime/provider.ts` | Provider 接口 + `providerFor(platform, selection)`（`PERI_SANDBOX_PROVIDER`） |
-| `src/runtime/systemd-provider.ts` | Linux transient unit 的 start/stop/inspect |
-| `src/runtime/linux-process-group-provider.ts` | 容器模式的 Linux detached 进程组 start/stop/leader 校验 |
-| `src/runtime/mac-provider.ts` | macOS 进程组 start/stop/leader 校验 |
-| `src/runtime/policy.ts` | SRT `policy.json` 生成、路径/symlink 校验 |
-| `src/runtime/doctor.ts` | cgroup/seccomp/SRT 探针、transient unit 属性 |
-| `src/runtime/backend.ts` | MCP stdio transport、能力/请求/通知/subscription 转发、Bash 预算/并发限制 |
-| `src/runtime/diagnostics.ts` | `<sandboxRoot>/diagnostics` 有界轮转日志 |
-| `src/cli.ts` | `init`/`doctor`/`run` |
-
-Provider 只负责**单个 unit/handle** 的 start/stop/inspect，不持有 registry、不枚举/认领旧进程。`doctor` 的残留 unit 列表只用于报告。
-
-## 4. 公开 API 与 CLI
+## 3. 公开 API 与 CLI
 
 ```ts
 startSandbox(options?: StartSandboxOptions): Promise<SandboxInstance>;
@@ -83,16 +42,16 @@ defaultSettingsPath(): string;
 
 CLI：`init`、`doctor`、`run`。`run` 打印 `{id, mcpUrl, workspacePath, tokenFile}`，等待 SIGTERM/SIGINT 后 `close()`，不自动删除数据。旧 `up/serve/create/start/stop/destroy/inspect/list` 已删除。
 
-## 5. 生命周期
+## 4. 生命周期
 
 ```
 starting -> ready -> stopping -> closed
      \-> failed (startup/backend exit) -> stopping -> closed
 ```
 
-1. 解析 settings/options，校验 id/profile/路径/Peri hash。
+1. 解析 settings/options，校验 id/profile/路径/Peri hash，并探测该二进制确实支持 `--confine-to-workspace`；缺少该选项时在建立工作区与锁之前拒绝启动。
 2. 创建/校验 `<sandboxesRoot>/<sandboxId>/{workspace,home}`（0700），检查 symlink 与 root containment，检查剩余空间。
-3. 获取 `<sandboxRoot>/.lock`（`wx`，0600）；写入 owner pid，backend spawn 后补写 backend pid。任一 pid 仍存活 → `conflict`；都确认死亡 → 清理陈旧 lock 后重试。
+3. 获取 `<sandboxRoot>/.lock`（`wx`，0600）；写入 owner pid，backend spawn 后补写 backend pid。若 owner 或 backend 仍活，或 backend leader 已退出但其进程组仍活，返回 `conflict`；确认不存在活占用后才清理陈旧锁。
 4. 解析 token：默认 32 字节随机 hex（仅内存）；`tokenFile` 必须在 `<sandboxRoot>` 内，`O_EXCL` 创建、0600、拒绝 symlink。
 5. 写 `<sandboxRoot>/policy.json`（0600）。
 6. 绑定 HTTP server（`port: 0` 默认），此阶段请求返回 503。
@@ -112,7 +71,7 @@ starting -> ready -> stopping -> closed
 | 停止未确认 | 状态 `failed`，抛 `stop_incomplete`，不删数据、不释放 lock，可重试 |
 | `signal` abort | 与失败回卷相同，抛 `start_cancelled` |
 
-## 6. 路径、锁与 token
+## 5. 路径、锁与 token
 
 ```
 <sandboxesRoot>/
@@ -129,7 +88,7 @@ starting -> ready -> stopping -> closed
 - macOS 临时目录 `/private/tmp/peri-<id前16位>`；Linux systemd provider 由 `PrivateTmp=yes` 提供；Linux 进程组 provider 使用 `<sandboxRoot>/home/tmp`（`TMPDIR`）与 `home/tmp/claude`（`CLAUDE_CODE_TMPDIR`）。
 - lock 不写在 workspace 内，避免 Agent 误删；删除数据时在停止确认后、持锁状态下进行。
 
-## 7. HTTP MCP（透明代理）
+## 6. HTTP MCP（透明代理）
 
 - 只监听 `127.0.0.1` 或 `::1`；Host 必须匹配绑定端口，Origin 为空或本机来源。
 - 401（token 不匹配）、403（Host/Origin）、404（非 `/mcp`）、405（方法不允许）、413（请求 >8 MiB）、503（starting/stopping/failed）、500（内部）。
@@ -142,7 +101,7 @@ starting -> ready -> stopping -> closed
 - 大小边界：stdio 单条 32 MiB（写侧 pendingBytes 2×）；HTTP 请求 8 MiB、响应 33 MiB；listen 单条通知 1 MiB（超限关闭订阅并记录，不截断）。
 - 失败语义：内层进程退出 ⇒ pending 请求失败、实例 `failed`、新请求 503，不自动重启；内层 JSON-RPC 错误按 `code/message/data` 原样回传；`SandboxError` 映射为 `-32602/-32603`，`data.sandbox` 保留桥接错误码。
 
-## 8. Provider
+## 7. Provider
 
 | 选择 | 平台 | 解析到的 provider | 资源限制 |
 | --- | --- | --- | --- |
@@ -178,9 +137,9 @@ starting -> ready -> stopping -> closed
 - `stop`：`ps` 校验 leader 命令行含 SRT CLI 与 policy 路径、启动时间一致后，对进程组 SIGTERM/SIGKILL，等待组消失；随后清理 `/private/tmp/peri-*`。
 - 不写 process record 文件，不做 `listOwned`/`pruneStopped`。
 
-## 9. 崩溃与父进程退出
+## 8. 崩溃与父进程退出
 
-1. 正常 `close()`：见 §5。
+1. 正常 `close()`：见「生命周期」。
 2. SIGINT/SIGTERM：CLI `run` 捕获并 `close()`；库本身不劫持全局信号。
 3. SIGKILL/宿主崩溃：
    - macOS / Linux 进程组：stdin 管道关闭 → Peri EOF 退出 → SRT wrapper 退出；逃逸进程组可能残留（旧限制）。
@@ -189,12 +148,12 @@ starting -> ready -> stopping -> closed
 
 不提供：`recover()`、receipt 重放、tombstone、PID 自动认领。
 
-## 10. 风险与限制
+## 9. 风险与限制
 
 | 风险 | 缓解 |
 | --- | --- |
 | 端口冲突 | 默认 port 0；显式端口 EADDRINUSE → `conflict`，不 fallback |
-| 同 workspace 双写 | `.lock`（O_EXCL + pid 校验）；同 id 第二实例 conflict |
+| 同一 sandbox ID 双开 | 在 sandboxRoot 建排他锁并核对 owner、backend 和残余进程组。该锁不按外部 workspacePath 加锁，多个 ID 的共享写入需由宿主协调 |
 | token 泄露 | 内存/0600；日志、status、错误不含 token；Host/Origin 校验 |
 | symlink/越界删除 | id 正则、realpath containment、逐级 symlink 检查、只删除受管路径 |
 | backend 静默死亡 | transport close + process exit → `backend_exited`，HTTP 503；不自动重启 |
@@ -202,19 +161,8 @@ starting -> ready -> stopping -> closed
 | Linux unit 残留 | `CollectMode`、`KillMode=control-group`、停后 cgroup 空确认、doctor 报告 |
 | Linux 进程组无资源上限 | 已知取舍：容器模式不提供 memory/CPU/pid 硬限制；需要时改用 systemd provider 或外部配额 |
 
-## 11. 文件布局
+## 验证入口
 
-```
-src/
-  cli.ts
-  index.ts
-  instance/{types,options,settings,workspace,instance,start}.ts
-  server/{http,mcp-handler}.ts
-  swarm/{main,manager,bindings,forward,server,errors}.ts
-  runtime/{provider,systemd-provider,linux-process-group-provider,mac-provider,policy,doctor,diagnostics,backend,srt}.ts
-  util/timeout.ts
-tests/
-  *.test.ts               # 不启动真实 SRT 的单元测试
-  swarm/*.test.ts         # 本地 swarm 服务（fake startSandbox）
-  integration/{mac,programmatic-mac,linux,resources}.ts  # 真实环境验收
-```
+[兼容性与分平台实测记录](../verification/sandbox-compatibility.md) 保留各次验证的环境与范围。使用实例 API 与 CLI 见 [Sandbox 接入手册](../../npm-packages/peri-sandbox/README.md)，独立部署见[沙箱镜像手册](../reference/sandbox-image.md)。
+
+[返回托管环境](63-swarm-environments.md) · [设计目录](README.md)

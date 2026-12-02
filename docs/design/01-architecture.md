@@ -41,4 +41,6 @@
 - [08 系统提醒](08-system-reminder.md)
 - [09 Git 变化提醒](09-git-watch-middleware.md)
 
+观测链路的交付与关闭语义见 [71 遥测导出](71-telemetry-export.md)。
+
 [返回设计目录](README.md)

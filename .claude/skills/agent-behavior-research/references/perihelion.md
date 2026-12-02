@@ -8,7 +8,7 @@
 
 - `docs/code-index/peri-analysis.md`：分析项目、消息生产契约与代码入口。
 - `side-projects/agent-defect-analyzer/README.md`：可运行命令、范围参数、输出和迁移说明。
-- `side-projects/agent-defect-analyzer/ANALYSIS.md`：观测含义、不可推导的指标及复核边界。
+- `docs/reference/agent-defect-analyzer/analysis.md`：观测含义、不可推导的指标及复核边界。
 
 已有读取器是 `agent-defect-analyzer/src/data/loader.ts`，行为指标位于 `src/analysis/metrics.ts`。修改统计前核对生产者与契约测试，不另写一份 legacy/V1 消息解析器。
 

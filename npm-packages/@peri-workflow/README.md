@@ -51,7 +51,7 @@ npm install -g @peri-code/workflow
 
 > **⚠️ npx 必须带显式版本号**：机器上若全局装过旧版（如 0.1.1），`npx -y @peri-code/workflow` 会**静默复用全局旧版**而不下载最新版——旧版没有 CLI 子命令，`list` / `read` / `validate` / `--help` 全部无输出且 exit 0（看似成功实则什么都没跑）。显式 `@0.3.0` 才能强制使用 registry 上的目标版本。清理全局旧版：`npm uninstall -g @peri-code/workflow`。
 >
-> **版本兼容**：0.3.0 的 Node wire 为 `agent/task` + `agent/result`（`periProtocolVersion = 2`），与 0.2.0（`agent/run` 请求/响应）**不兼容**，宿主与引擎必须成对升级（见 [DESIGN.md](./DESIGN.md)「协议版本」）。
+> **版本兼容**：0.3.0 的 Node wire 为 `agent/task` + `agent/result`（`periProtocolVersion = 3`），与 0.2.0（`agent/run` 请求/响应）**不兼容**，宿主与引擎必须成对升级（见 [Workflow 宿主集成协议](https://github.com/KonghaYao/peri/blob/main/docs/design/33-workflow-integration.md)「协议版本」）。
 >
 > 该路径属于手工/调试用法：Peri 自身按上文的 sidecar + 摘要校验消费，不使用 npx 直接执行。
 
@@ -144,7 +144,7 @@ if method == "agent/task" {
 
 ## 协议
 
-完整的 JSON-RPC 2.0 协议规范（传输层、消息类型、请求/响应/错误码约定、时序）见 [DESIGN.md](./DESIGN.md)。
+完整的 JSON-RPC 2.0 协议规范（传输层、消息类型、请求/响应/错误码约定、时序）见 [Workflow 宿主集成协议](https://github.com/KonghaYao/peri/blob/main/docs/design/33-workflow-integration.md)。
 
 ### 宿主 → Runner
 
@@ -211,7 +211,7 @@ Peri 用户可把上述前缀替换为 `peri workflow`，始终使用随二进�
 （随包 sidecar 或已校验缓存 `~/.peri/workflow/<ver>/<内容身份>/`）。
 `boundary` 和 `adlc` 使用请求文件，返回 JSON；非零退出或 `ok: false` 不能当作检查通过。
 请求类型和固定上限见 `src/boundary.ts`、`src/adlc.ts`；编排策略与完整步骤由
-[ultra-adlc skill](../../mcp-packages/workspace/src/resources/builtin/skills/ultra-adlc/SKILL.md) 维护。
+[ultra-adlc skill](https://github.com/KonghaYao/peri/blob/main/mcp-packages/workspace/src/resources/builtin/skills/ultra-adlc/SKILL.md) 维护。
 文件 gate 不评价产品语义，通用 Workflow 仍允许零次 Agent 调用；任何检查都不构成写权限沙箱。
 
 ### validate：agent 写脚本前的语法校验
@@ -310,7 +310,7 @@ npm publish --access public
 `~/.peri/workflow/<ver>/<内容身份>/`（离线，无需 npm/网络）；没有任何来源通过校验时 fail closed，
 不存在网络获取路径。若复用已有缓存，解析会先命中缓存，不能证明 sidecar 可用。
 
-> 若协议有变更，同步更新 [DESIGN.md](./DESIGN.md) 的「协议版本」表。
+> 若协议有变更，同步更新 [Workflow 宿主集成协议](https://github.com/KonghaYao/peri/blob/main/docs/design/33-workflow-integration.md) 的「协议版本」表。
 
 ### 发布内容
 
@@ -320,7 +320,7 @@ npm publish --access public
 |------|------|
 | `dist/` | 可执行主文件（`bin` 指向；含 JSON-RPC 引擎 + read/list 子命令） |
 | `src/` | 源码（`types` 指向 `src/index.ts`，供 TS 宿主获得类型声明） |
-| `README.md` / `DESIGN.md` | 文档 |
+| `README.md` / `dist/DESIGN.md` | 使用手册与打包时生成的宿主集成契约。 |
 
 ### 谁在用、要不要构建
 
@@ -345,7 +345,7 @@ npm publish --access public
 
 ## 架构
 
-详见 [DESIGN.md](./DESIGN.md)。核心原则：
+详见 [Workflow 宿主集成协议](https://github.com/KonghaYao/peri/blob/main/docs/design/33-workflow-integration.md)。核心原则：
 
 - **宿主拥有 agent 执行权**（模型选择、API 密钥、工具、安全）
 - **此包拥有 workflow 编排权**（DAG 调度、并行、重试、journal 回放）

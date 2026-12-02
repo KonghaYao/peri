@@ -1,6 +1,6 @@
 # @peri/memory-plugin
 
-一个 JS 入口，两种职责：`mcp` 提供 Hindsight 长期记忆；`import` 独立导入消息和 compact。完整设计见 [DESIGN.md](DESIGN.md)。
+一个 JS 入口，两种职责：`mcp` 提供 Hindsight 长期记忆；`import` 独立导入消息和 compact。完整设计见 [Hindsight 长期记忆适配](https://github.com/KonghaYao/peri/blob/main/docs/design/70-memory-plugin.md)。
 
 ```bash
 npm ci
@@ -30,4 +30,4 @@ node dist/index.js import --file examples/messages.json
 
 `npm pack` 产物可供 npx/bunx 启动。`./server`、`./stdio` 导出与根入口共用 `dist/index.js`；API 导出 createMemoryServer / startHttp / startStdio / importRecords 等函数。
 
-测试使用本地 Hindsight HTTP 契约替身；真实后端连通性和记忆质量需要在部署环境验收。
+发布包在 `dist/DESIGN.md`、`dist/VALIDATION.md` 附带对应版本的设计和验收记录。测试使用本地 Hindsight HTTP 契约替身，真实后端连通性与记忆质量需要在部署环境验收。[原始验收记录](https://github.com/KonghaYao/peri/blob/main/docs/verification/memory-plugin.md)

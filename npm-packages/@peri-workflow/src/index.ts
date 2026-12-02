@@ -5,7 +5,7 @@
  * ## 双模式
  *
  * 1. **JSON-RPC 模式（默认，无 argv 参数）**：宿主 spawn 本进程后通过 stdin/stdout
- *    对话，执行 workflow 编排（协议见 DESIGN.md）。
+ *    对话，执行 workflow 编排（协议见 docs/design/33-workflow-integration.md）。
  *
  * 2. **CLI 子命令模式**：直接以命令参数运行，读取已落盘的运行结果
  *    （`.claude/workflow-runs/<runId>/` 下的 state.json / outputs / journal.jsonl）：

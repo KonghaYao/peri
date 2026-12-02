@@ -1,14 +1,8 @@
-# User、Workspace、SessionDB、Workspace 环境与 Chat 运行实例
+# SDK 部署中的执行归属
 
-> 状态：SDK、Peri 与使用方共同组成的目标部署模型，不是 SDK 的实现清单。一个 User 对应一个
-> SessionDB 是使用方的业务与部署约束；Peri 持久化的 Workspace / Session 身份遵循
-> [存储 v2 设计](../../docs/design/12-session-storage.md) 与
-> [架构契约](../../docs/standards/architecture-contracts.md)。当前 SDK 接口见
-> [SDK README](README.md)，结构见 [Peri SDK Chat](../../docs/design/44-sdk-chat.md)。
+> 状态：已批准的宿主部署模型。使用方在本模型中为每个 User 专属配置一个 SessionDB，并负责用户授权与 Workspace 环境。SDK 通过宿主注入的 transport 控制 Chat，Peri 写入持久会话与执行事实。单用户独占数据库是该部署的约束；SDK 的构造器不会校验用户归属。
 
-**责任边界：使用方部署 Workspace 环境，Peri 实现 Agent 核心、Session Store 与 Workspace MCP，
-TypeScript SDK 负责 Chat 句柄、动作、运行装配与只读展示。** 图中的组件同处一张部署图，不表示
-它们都由 SDK 实现。
+工作区与会话的持久身份见[存储设计](12-session-storage.md)，控制对象见 [SDK Chat](44-sdk-chat.md)，具体接入见 [SDK 手册](../../npm-packages/@peri-sdk/README.md)。
 
 ## 分层关系
 
@@ -79,7 +73,7 @@ Session。读取历史可以有多个 `ChatView`/`ChatReplica` 观察者，但�
 | ChatView / ChatReplica | 服务端事实到 Yjs 的投影与浏览器只读副本。 | View 由 Chat 所有者释放；Replica 由浏览器释放；断开不停止执行。 |
 | Workspace MCP | Peri 实现的文件、终端、技能等工具与资源服务；使用方部署在 Workspace 环境中，SDK 示例也可连接普通子进程。 | 可以独立于某次 Chat 运行。 |
 
-`ChatManager` 的共享依赖（`store` 的 storage/machineId 快照、数据库/目录、SessionOwnership、runtime 配置）由外部注入；
+`ChatManager` 的共享依赖（`store` 的 storage/machineId 快照、数据库/目录、KV 存储端口、runtime 配置）由外部注入，Manager 以 KV 构建自身的 SessionOwnership；
 外部服务实例默认借用。每个 Chat 独立持有当前绑定、加载状态、输入回执、交互、历史进度、MCP 桥接与
 运行后端所有权。`ChatView` 独立持有 Yjs 文档、投影接入、逻辑同步连接与发送队列。
 
@@ -87,10 +81,10 @@ Session。读取历史可以有多个 `ChatView`/`ChatReplica` 观察者，但�
 
 | 责任方 | 提供什么 |
 | --- | --- |
-| 使用方的业务服务与部署平台 | User 身份和授权；User 与 SessionDB 的 1:1 配置；Workspace 归属；Volume、microVM/远端环境、挂载、网络与生命周期；部署 Workspace MCP。 |
-| 使用方的路由层 | 同一 Session 单实例绑定：串行化 acquire，换绑前 drain 旧实例或清除旧记录，崩溃后清理 `clearSessionOwnership`；KV 故障 fail closed。SDK 的 acquire 是读后写、非原子，路由层不得依赖 KV 记录提供互斥。 |
+| 使用方的业务服务与部署平台 | User 身份和授权；User 与 SessionDB 的一对一配置；Workspace 归属；Volume、microVM/远端环境、挂载、网络与生命周期；部署 Workspace MCP。 |
+| 使用方的路由层 | 串行化同一 Session 的绑定；先确认旧实例已经停止或隔离，再清理遗留归属。KV 访问失败时拒绝新绑定。SDK 的 acquire 是读后写、非原子，路由层不得依赖 KV 记录提供互斥。 |
 | Peri | SessionDB 的 Workspace / Session 归属、消息和执行数据；Agent 执行核心；Workspace MCP 服务程序、工具与任务语义。 |
-| TypeScript SDK | `ChatManager`/`ChatService`/`ChatUserAction`/`ChatView`/`ChatReplica`、SessionOwnership 记录与顺序冲突检测（公开面仅 `KvStorage`/`clearSessionOwnership`）、宿主 transport 注入的 ACP 运行装配、`PostgresStorage` 直接实现 `ChatDatabase` 目录读取、载荷与同步契约。 |
+| TypeScript SDK | `ChatManager`/`ChatService`/`ChatUserAction`/`ChatView`/`ChatReplica`、SessionOwnership 记录与顺序冲突检测、宿主 transport 注入的 ACP 运行装配、`PostgresStorage` 直接实现 `ChatDatabase` 目录读取、载荷与同步契约。 |
 
 因此，审查 SDK 是否符合本图时，microVM、Volume、User 鉴权和专属数据库配置应检查**接入边界是否
 可由使用方提供**，不能把它们列为 SDK 尚未实现的功能。Peri 的 Store 和 Workspace MCP 规则也应在
@@ -120,7 +114,7 @@ Peri 层验证。
    错误映射：加载路径冲突 409 `binding_conflict`、KV 读/写失败 500 `claim_failed`；新会话 claim 阶段失败
    500 `session_creation_failed`（stage `claim`）；没有 ownership 专用 503。
    崩溃遗留记录必须由路由层调用 `clearSessionOwnership` 清理；只在旧实例已停止或已被 fence 后调用。
-   ownership 的公开面只有 `KvStorage` 与 `clearSessionOwnership`；协调器 `SessionOwnership`
+   宿主通过 `KvStorage` 提供记录存储，通过 `readSessionOwnership` 读取、`clearSessionOwnership` 清理；协调器 `SessionOwnership`
    与 `KvSessionOwnership` 是内部实现。
 3. **共享 MCP 地址 ≠ 共享 client**：地址与服务端实例可共享；client、声明路由、审批状态按会话隔离。
    SDK 不启动或销毁外部 Workspace 环境。
@@ -128,6 +122,10 @@ Peri 层验证。
    对象直接传进 Rust Store。
 5. **运行后端回收与句柄身份分开**：当前只做手动 `closeChat`/`shutdown`，不启用自动 idle 回收。活动运行、
    未处理输入、待决交互、未确认清理不可被回收。
-6. **单进程部署**：默认 `createStorage()`（unstorage memory driver），不能宣称多实例接管；
+6. **单进程部署**：`ChatManagerOptions.kv` 由调用方提供；选用 unstorage memory driver 时，记录域限于该进程。
    需要多实例时由部署提供共享 storage，并在路由层完成串行化与崩溃清理。
 7. **运行环境边界**：SDK 只消费宿主注入的 transport；Transport 的承载方式（进程、容器或托管运行时）与可用性由宿主部署决定，SDK 不提供跨平台运行后端。
+
+接口边界见 [Chat 公共入口](../../npm-packages/@peri-sdk/src/entries/chat.ts)、[归属实现](../../npm-packages/@peri-sdk/src/chat/ownership.ts) 与[跨宿主身份](64-remote-execution-identity.md)。
+
+[返回宿主 SDK](44-sdk-chat.md) · [设计目录](README.md)

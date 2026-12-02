@@ -6,13 +6,13 @@
   "license": "Apache-2.0",
   "bin": { "memory-plugin": "dist/index.js" },
   "exports": { ".": "./dist/index.js", "./server": "./dist/index.js", "./stdio": "./dist/index.js" },
-  "files": ["dist/index.js", "README.md", "DESIGN.md", "VALIDATION.md", "examples"],
+  "files": ["dist/index.js", "dist/DESIGN.md", "dist/VALIDATION.md", "README.md", "examples"],
   "engines": { "node": ">=22.22.2" },
   "scripts": {
     "build": "node scripts/build.mjs",
     "check": "tsc --noEmit",
     "test": "npm run build && node --test tests/*.test.mjs",
-    "prepack": "npm run check && npm run build"
+    "prepack": "npm run check && npm run build && node ../../scripts/stage-npm-docs.mjs docs/design/70-memory-plugin.md DESIGN.md docs/verification/memory-plugin.md VALIDATION.md"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.3.1",

@@ -14,10 +14,12 @@
 | [50 TUI 事件与视图](50-tui-data-flow.md) | 用户发出操作后，哪层更新界面，哪层持有事实？ | [对话工作台](51-tui-chat-workbench.md) · [流式 Markdown](53-tui-streaming-markdown.md) |
 | [60 Swarm 托管宿主](60-swarm-host.md) | 同一个 Agent 如何远程运行，资源归谁，断线后如何继续？ | [托管 API](61-swarm-managed-api.md) · [环境与 Vault](63-swarm-environments.md) · [注册表与自动化](62-swarm-registry.md) |
 
+**专门集成**　[70 长期记忆接入](70-memory-plugin.md) · [71 遥测导出](71-telemetry-export.md)。
+
 每章主文给出执行路径、责任归属与专题入口。子文档说明可观察行为、失败边界和验证位置。**现行设计**描述源码已采用的契约；**已批准目标**标出仍需实现或验收的部分。规模、跨平台和长时运行结论以注明版本和负载的验证记录为准。
 
 ## 维护入口
 
 功能变更从[功能目录](../reference/feature-catalog.md)找到唯一契约，同步[验收映射](../verification/feature-acceptance.md)。L1–L4 对应可观察的用户结果，尚未复验的能力保留缺口。评级与 E2E 要求见[分级规则](../standards/features.md)和[测试标准](../standards/testing.md)。
 
-工程不变量由[标准索引](../standards/index.md)维护，源码入口见[代码索引](../code-index/)，实施和验收进度见[GitHub Issues](https://github.com/KonghaYao/peri/issues)。[SDK 部署归属](../../npm-packages/@peri-sdk/OWNERSHIP-MODEL.md)和[Sandbox 实例](../../npm-packages/peri-sandbox/peri-sandbox-design.md)各在所属包维护。
+工程不变量由[标准索引](../standards/index.md)维护，源码入口见[代码索引](../code-index/)，实施和验收进度见[GitHub Issues](https://github.com/KonghaYao/peri/issues)。完整分区见[权威文档总入口](../README.md)。

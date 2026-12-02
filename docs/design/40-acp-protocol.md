@@ -75,4 +75,6 @@ ACP 让客户端提交意图、观察 Agent 和回答交互。Host 管理连接�
 - [43 用户审批与提问](43-interaction-brokers.md)
 - [44 宿主 SDK](44-sdk-chat.md)
 
+- [45 SDK 部署归属](45-sdk-ownership.md)
+
 [返回设计目录](README.md)

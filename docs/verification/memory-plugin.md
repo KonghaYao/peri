@@ -2,7 +2,7 @@
 
 日期：2026-11-16。Peri 基线：`79e7d3ebc95eee30be153ea6b22ebb8ee01ae478`。
 
-环境：Linux x64；Node 24.22.1；npm / npx 11.9.0；Bun / bunx 1.4.4。依赖锁定在 package-lock.json；mcp-use 2.12.4、MCP client/server SDK 2.3.1。没有使用用户现有 Hindsight 的地址、凭据或数据。
+环境：Linux x64；Node 24.22.1；npm / npx 11.9.0；Bun / bunx 1.4.4。依赖锁定在插件的 package-lock.json；mcp-use 2.12.4、MCP client/server SDK 2.3.1。没有使用用户现有 Hindsight 的地址、凭据或数据。
 
 ## 已通过
 
@@ -21,7 +21,7 @@
 | 缓存后的真实 stdio | npx 与 bunx 均通过 0728 发现、4 个工具和 recall→HTTP 契约替身 |
 | 缓存后的独立 CLI | npx 与 bunx 均从 stdin 执行 import dry-run，零后端写入 |
 
-完整测试名和输出见交付 ZIP 的 `validation.log`。分发验证程序在源码 `scripts/distribution-smoke.mjs`；它自行启动临时 tarball HTTP 服务与本地后端替身，并在缓存复用检查前停止 tarball 服务。
+原交付包中的 `validation.log` 对应该次运行。可在 [插件目录](../../npm-packages/memory-plugin/) 重现下列命令；[分发验证程序](../../npm-packages/memory-plugin/scripts/distribution-smoke.mjs) 位于同一包中；它自行启动临时 tarball HTTP 服务与本地后端替身，并在缓存复用检查前停止 tarball 服务。
 
 ```bash
 npm ci
@@ -43,4 +43,4 @@ BUN_BIN=/absolute/path/to/bun node scripts/distribution-smoke.mjs
 6. 维护员应使用单独验收 bank：导入一条测试消息和一条 compact，确认同步 retain 后 recall 可找到来源，再启动 Peri stdio 配置验证上下文更新。通过后使用部署方确认的正式 bank。不要把验收消息写入用户正式记忆。
 7. 应用补丁后在最新 main 重跑检查与测试，提交 PR；是否发布 tarball、启用生产配置和合并由仓库正常流程决定。
 
-补丁应用检查、发布包文件清单和 SHA-256 在交付 ZIP 中附带。设计与限制见 [DESIGN.md](DESIGN.md)。
+原交付包另含补丁应用检查、发布包文件清单与 SHA-256；本文保存对应基线的验证记录。当前契约见 [Hindsight 长期记忆适配](../design/70-memory-plugin.md)。

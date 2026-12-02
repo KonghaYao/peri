@@ -19,7 +19,7 @@
 > `peri-sandbox` 是独立镜像：healthz、预留、真实启动、经 MCP 代理的 Bash/文件工具、
 > 容器重启持久化都已验证；本轮还把整个栈拉起来跑通了
 > 网关 `environments.create` → 会话 attach → agent 在沙箱内执行 Bash 的完整链路。
-> 只运行沙箱服务（不启整个栈）的说明见 [peri-sandbox-image.md](peri-sandbox-image.md)。
+> 只运行沙箱服务（不启整个栈）的说明见 [沙箱镜像手册](../docs/reference/sandbox-image.md)。
 
 ## 前置
 
@@ -495,7 +495,7 @@ docker compose exec --index=2 peri-swarm cat /var/lib/peri-swarm/machine-id
 ### Sandbox 服务
 
 `peri-sandbox` 也可以脱离整个栈单独运行（加载镜像 tar、持久卷、管理 API 与 MCP
-代理的完整说明见 [peri-sandbox-image.md](peri-sandbox-image.md)）。下面的命令验证
+代理的完整说明见 [沙箱镜像手册](../docs/reference/sandbox-image.md)）。下面的命令验证
 它在当前 Compose 内网里的位置。
 
 8081 服务只在内网；下面的命令都从容器内部发起，不需要也不应该发布宿主端口。

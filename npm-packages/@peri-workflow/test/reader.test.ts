@@ -5,7 +5,7 @@
  * 不依赖 process.cwd() 的隐式状态。
  *
  * ⚠ 跨侧契约：本文件构造的 journal.jsonl / outputs fixture 与 Rust 侧
- * `peri-workflow/src/journal.rs` 输出逐字段对齐（依据：DESIGN.md「运行结果落盘格式」节）：
+ * `peri-workflow/src/journal.rs` 输出逐字段对齐（依据：docs/design/33-workflow-integration.md「运行结果落盘格式」节）：
  * - journal.jsonl：JournalEntry{ key, seq, result }；result 的 camelCase wire 字段
  *   （kind/output/usage.outputTokens/tokenCount/durationMs/reason）与 Rust
  *   `AgentRunResult` 序列化一致
