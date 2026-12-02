@@ -727,3 +727,217 @@ async fn reserved_binding_is_visible_after_a_restart() {
     assert_eq!(read_back.workspace_path, reserved.workspace_path);
     assert_eq!(read_back.last_used_at, reserved.last_used_at);
 }
+
+/// 在指定 runtime 的上下文中 poll 一次，但不驱动该 runtime 的调度器。
+///
+/// 用于固定「请求 future 已派生出 owned 提交任务，但任务尚未被调度」这一取消点：
+/// 不依赖 sleep，也不给任务任何先跑的机会。
+fn poll_without_driving<F: std::future::Future>(
+    runtime: &tokio::runtime::Runtime,
+    future: &mut std::pin::Pin<Box<F>>,
+) -> std::task::Poll<F::Output> {
+    let _entered = runtime.enter();
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    future.as_mut().poll(&mut context)
+}
+
+/// 在 tokio 测试的当前 runtime 上 poll 一次；任务只入队，不在这里执行。
+async fn poll_pending_once<F: std::future::Future>(future: &mut std::pin::Pin<Box<F>>) -> bool {
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    matches!(future.as_mut().poll(&mut context), std::task::Poll::Pending)
+}
+
+fn current_thread_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// 只让出调度，不靠延时；上限用于证明有界，不用于掩盖竞态。
+async fn drive_queued_tasks() {
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn restart_manager(root: &Path, launcher: Arc<FakeLauncher>) -> (Manager, Arc<BindingsStore>) {
+    let bindings = Arc::new(BindingsStore::load(root).unwrap());
+    let manager = Manager::new(ManagerConfig {
+        root: root.to_path_buf(),
+        bindings: Arc::clone(&bindings),
+        idle_ms: 30 * 60_000,
+        launcher: launcher as Arc<dyn WorkerLauncher>,
+    })
+    .unwrap();
+    (manager, bindings)
+}
+
+/// A：取消一次 reserve（其补写任务已派生但未运行）后并发 DELETE。
+///
+/// DELETE 成功后不得被迟到的写入复活：同进程 describe、磁盘与重启后 describe 都
+/// 必须为空。旧实现把 record 交给 detached 任务，只按 bindings 表锁排序，因此
+/// forget 可以先完成，record 再把旧绑定写回。
+#[test]
+fn a_cancelled_reserve_cannot_resurrect_the_binding_after_delete() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    let first = current_thread_runtime();
+    let second = current_thread_runtime();
+    first.block_on(async {
+        fixture.manager.reserve("env-a").await.unwrap();
+    });
+    // 保留内存 Reservation、移除磁盘绑定：下一次 reserve 会走「按描述补写」。
+    first.block_on(async {
+        fixture.bindings.forget("env-a").await.unwrap();
+    });
+    assert!(first.block_on(fixture.bindings.get("env-a")).is_none());
+
+    let manager = fixture.manager.clone();
+    let mut reserve = Box::pin(manager.reserve("env-a"));
+    assert!(poll_without_driving(&first, &mut reserve).is_pending());
+    drop(reserve);
+
+    let outcome = second
+        .block_on(fixture.manager.close("env-a", true))
+        .unwrap();
+    assert_eq!(
+        outcome,
+        CloseOutcome {
+            found: true,
+            closed: false,
+            deleted_data: true,
+        }
+    );
+
+    // 让被取消请求留下的 owned 提交任务结算；它必须看到删除代际并放弃。
+    first.block_on(drive_queued_tasks());
+
+    assert!(
+        second.block_on(fixture.bindings.get("env-a")).is_none(),
+        "the cancelled reserve must not write its binding back into memory"
+    );
+    assert!(
+        second.block_on(fixture.manager.describe("env-a")).is_none(),
+        "DELETE must leave no projection for the environment"
+    );
+    let disk = second
+        .block_on(async { BindingsStore::load(&fixture.root) })
+        .unwrap();
+    assert!(
+        second.block_on(disk.get("env-a")).is_none(),
+        "the cancelled reserve must not write its binding back to disk"
+    );
+    let (restarted, _) = restart_manager(&fixture.root, Arc::clone(&launcher));
+    assert!(
+        second.block_on(restarted.describe("env-a")).is_none(),
+        "a restart must not restore the deleted binding"
+    );
+}
+
+/// B：对已运行环境 ensure（运行路径只补写绑定）时取消，再并发 DELETE。
+///
+/// 旧实现的运行路径 `persist_binding` 不取提交锁，迟到的 record 在 forget 之后
+/// 把旧 `runId` 写回；修复后它在删除代际前被丢弃。
+#[test]
+fn b_cancelled_running_ensure_cannot_resurrect_the_binding_after_delete() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    let first = current_thread_runtime();
+    let second = current_thread_runtime();
+    first.block_on(async {
+        fixture.manager.reserve("env-a").await.unwrap();
+        fixture.manager.ensure("env-a").await.unwrap();
+    });
+    let ready = first
+        .block_on(fixture.bindings.get("env-a"))
+        .expect("ready binding");
+    assert!(ready.last_run_id.is_some());
+
+    let manager = fixture.manager.clone();
+    let mut ensure = Box::pin(manager.ensure("env-a"));
+    assert!(poll_without_driving(&first, &mut ensure).is_pending());
+    drop(ensure);
+
+    let outcome = second
+        .block_on(fixture.manager.close("env-a", true))
+        .unwrap();
+    assert_eq!(
+        outcome,
+        CloseOutcome {
+            found: true,
+            closed: true,
+            deleted_data: true,
+        }
+    );
+
+    first.block_on(drive_queued_tasks());
+
+    assert!(
+        second.block_on(fixture.bindings.get("env-a")).is_none(),
+        "the cancelled ensure must not write the old run id back into memory"
+    );
+    assert!(
+        second.block_on(fixture.manager.describe("env-a")).is_none(),
+        "DELETE must leave no projection for the environment"
+    );
+    let disk = second
+        .block_on(async { BindingsStore::load(&fixture.root) })
+        .unwrap();
+    assert!(
+        second.block_on(disk.get("env-a")).is_none(),
+        "the cancelled ensure must not write the old run id back to disk"
+    );
+    let (restarted, _) = restart_manager(&fixture.root, Arc::clone(&launcher));
+    assert!(
+        second.block_on(restarted.describe("env-a")).is_none(),
+        "a restart must not restore the deleted binding"
+    );
+}
+
+/// C：两次 ensure 的请求都在 owned 提交任务创建后立刻取消（任务尚未调度）。
+///
+/// 旧实现在 `commit_start` 里先启动 worker、再 await 提交锁：第二个请求会在拿到
+/// 锁之前被取消，已启动的 worker 随 future 一起被丢弃（没有 stop/settle）。修复
+/// 后 worker 只在该任务持有提交锁并通过代际校验后启动，取消只丢掉等待结果。
+#[tokio::test]
+async fn c_a_cancelled_start_never_abandons_a_worker() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    fixture.manager.reserve("env-a").await.unwrap();
+
+    let manager = fixture.manager.clone();
+    let mut first = Box::pin(manager.ensure("env-a"));
+    assert!(poll_pending_once(&mut first).await);
+    drop(first);
+
+    let manager = fixture.manager.clone();
+    let mut second = Box::pin(manager.ensure("env-a"));
+    assert!(poll_pending_once(&mut second).await);
+    drop(second);
+
+    // 两个请求都只留下 owned 提交任务；取消不会让任何已启动的 worker 失去所有者。
+    let mut ready = None;
+    for _ in 0..1_000 {
+        if let Some(description) = fixture.manager.describe("env-a").await {
+            if description.state == SandboxState::Ready {
+                ready = Some(description);
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    let ready = ready.expect("a cancelled ensure still commits the started instance");
+    assert_eq!(launcher.starts(), 1, "only one worker may be started");
+    assert_eq!(launcher.stops(), 0);
+    assert_eq!(launcher.active(), 1);
+
+    let outcome = fixture.manager.close("env-a", true).await.unwrap();
+    assert!(outcome.deleted_data);
+    assert_eq!(launcher.stops(), 1, "close stops the committed worker");
+    assert_eq!(launcher.active(), 0);
+    assert!(fixture.manager.describe("env-a").await.is_none());
+    assert!(ready.run_id.is_some());
+}

@@ -1332,19 +1332,19 @@ Bun：
   持有它们直到原子写返回。HTTP future 被 RST/abort 取消只 detach JoinHandle，
   `writes_settled` 仍等待，close(delete) 不会在目录删除后被重建，准入槽也不会
   提前释放。
-- 提交取消所有权（B-4）：`BindingsStore::record`/`forget` 把「候选表 → 写盘 →
-  内存表替换」放进 owned 任务，HTTP future 取消只 detach 等待；提交仍由同一把
-  表锁串行（锁随任务移动），写失败保持原表。`ensure` 的「登记 Ready + 持久化 +
-  失败回滚停 worker」同样在一个 owned 任务里，取消一次启动不会留下内存 Ready 而
-  磁盘无绑定；`reserve` 在提前确认 `reserved/starting/ready` 前发现绑定缺失会按
-  描述补写，成功回执始终对应已确认的持久身份。`DELETE ?deleteData=true` 成功返回
-  即代表磁盘已无该绑定（内存缺键也按候选表重写文件），重启不复活旧身份：提交任务
-  在 spawn 之前取得该环境的提交锁并持有到结算，`close` 先持 `start_gate`、再取同一
-  把锁才读取 running/绑定并 `forget`，因此在途 start commit 必然排在删除之前，
-  close 开始后也不会再进入新的提交。已知残余：被取消的 `reserve`（或对已运行环境
-  的 `ensure` 补写）里已 detach 的绑定写入仍只按 bindings 表锁先后结算，与并发
-  DELETE 交错时可能落在 `forget` 之后；关闭它需要把 reserve 的身份确认+写入也放进
-  持锁的 owned 任务。
+- 提交取消所有权（B-4）：绑定写入分两层。`BindingsStore::record`/`forget` 仍把
+  「候选表 → 写盘 → 内存表替换」放进 owned 任务，HTTP future 取消只 detach 等待；
+  manager 的身份写入（reserve 提交、对已运行环境的 `ensure` 补写、start commit）
+  则统一走 `record_inline`/`forget_inline`，在一个持该环境提交锁的 owned 任务里完成
+  「代际校验 + 写盘 + 内存提交」，避免再派生一个只按 bindings 表锁排序的任务。
+  `ensure` 的 worker 启动也在该任务内、且位于取得提交锁与代际校验之后；请求取消
+  不会留下「已启动 worker 却没有 stop/settle 所有者」的窗口。`DELETE ?deleteData=true`
+  先在提交锁内递增该环境的代际（tombstone），再结算已开始执行的提交任务，最后
+  `forget` 并清理运行实例/目录：此后才拿到锁的写入（reserve 补写、ensure 补写、
+  start commit）一律丢弃，未开始执行的任务同样在拿到锁时退出。成功返回即代表磁盘
+  已无该绑定，同进程 `describe`、磁盘回读与重启 `describe` 都不会恢复旧身份或旧
+  `runId`。该语义在 Manager 公开 API 层用可控取消点（不靠延时）覆盖；不额外声称
+  真实 HTTP 交错或非当前平台的进程生命周期已被逐一实测。
 - 路径迁移（B-3）：Bun 不 `realpath` 存储根，macOS `/tmp` 绑定与原生服务的
   `/private/tmp` 根指向同一位置。文件桥在鉴权比较前对两侧做“存在前缀
   canonicalize”（`paths::same_resolved_path`）；读路径（`describe`/list/write）

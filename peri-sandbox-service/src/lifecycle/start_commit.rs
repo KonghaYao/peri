@@ -1,92 +1,126 @@
-//! 启动提交：登记 Ready、持久化绑定与失败回滚在同一个 owned 任务里完成。
+//! 启动提交：登记 Ready、启动 worker、持久化绑定与失败回滚。
 //!
-//! 请求 future 在 `await` 处被丢弃（取消）时任务仍会跑完：要么绑定落盘并清理
-//! 预留，要么回滚 Ready、停 worker 并记录 `failed`。不会留下「内存 Ready 而磁盘
-//! 无绑定」的未提交状态供下一次 `reserve` 直接确认。
+//! 提交体由 [`Manager::run_commit`] 在 owned 任务里调用：任务先取得该环境的提交锁、
+//! 校验代际，然后才进入这里。因此：
 //!
-//! 任务在 spawn **之前**取得该环境的提交锁（[`Manager::commit_lock`]），并持有到
-//! 提交结算；`close` 在读取 `running`/绑定与 `forget` 前取同一把锁，因此并发的
-//! `DELETE ?deleteData=true` 必然排在这一次提交之后，不会被写回旧绑定。
+//! - 请求 future 被取消不会丢下已启动的 worker：worker 在任务内、且在代际校验
+//!   之后才启动，任务要么完成登记，要么在 close 的 tombstone 前根本不启动；
+//! - 并发（例如被取消的 ensure 任务与一次新的 ensure）由提交锁串行化，先提交者
+//!   登记 Ready，后来者看到已有运行实例后只补写绑定，不会覆盖所有者；
+//! - 提交锁一直持有到写盘与内存登记完成，close 的 `forget` 必然排在其后。
 
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
-
 use super::*;
 
-/// 把已启动的 worker 提交为 Ready。
-///
-/// worker 已经启动，提交任务负责登记 `running`。取消只能发生在提交之前（此时
-/// 没有 Ready 投影），或提交之后（owned 任务保证已完成）。
+/// 把 `reservation` 启动为 Ready；全程持有提交锁。
 pub(super) async fn commit_start(
     manager: &Manager,
     logical_env_id: &str,
-    reservation: &Reservation,
-    run_id: &str,
-    worker: Arc<dyn Worker>,
-    started_at: DateTime<Utc>,
+    reservation: Reservation,
 ) -> Result<SandboxDescription, SwarmError> {
+    // 先提交者已经登记了运行实例：后来者只刷新绑定，不重启 worker。
+    if let Some((sandbox_id, workspace_path, run_id)) = manager.running_snapshot(logical_env_id) {
+        let now = (manager.inner.now)();
+        manager
+            .persist_binding_locked(
+                logical_env_id,
+                &sandbox_id,
+                &workspace_path,
+                Some(&run_id),
+                now,
+            )
+            .await?;
+        return manager.describe(logical_env_id).await.ok_or_else(|| {
+            SwarmError::new(
+                ErrorCode::InternalError,
+                "running sandbox lost its description.",
+            )
+        });
+    }
+
+    let workspace = PathBuf::from(&reservation.workspace_path);
+    let sandbox_root = manager.inner.root.join(&reservation.sandbox_id);
+    if let Err(error) = fs_guard::prepare_workspace(&manager.inner.root, &sandbox_root, &workspace)
+    {
+        let message = error.message().to_owned();
+        let code = error.code();
+        manager.mark_failed(
+            logical_env_id,
+            &reservation,
+            code,
+            message.clone(),
+            (manager.inner.now)(),
+        );
+        return Err(SwarmError::new(code, message));
+    }
+    let run_id = new_run_id();
+    let spec = WorkerSpec {
+        sandbox_id: reservation.sandbox_id.clone(),
+        run_id: run_id.clone(),
+        workspace_path: workspace,
+    };
+    let worker = match manager.inner.launcher.start(spec).await {
+        Ok(worker) => worker,
+        Err(error) => {
+            let code = error.code().as_error_code();
+            manager.mark_failed(
+                logical_env_id,
+                &reservation,
+                code,
+                error.message().to_owned(),
+                (manager.inner.now)(),
+            );
+            return Err(SwarmError::new(code, error.message().to_owned()));
+        }
+    };
+    let started_at = (manager.inner.now)();
     let running = Running {
         worker: Arc::clone(&worker),
-        run_id: run_id.to_owned(),
+        run_id: run_id.clone(),
         sandbox_id: reservation.sandbox_id.clone(),
         workspace_path: reservation.workspace_path.clone(),
         last_used_at: started_at,
         tasks_busy: Arc::new(AtomicBool::new(false)),
     };
-    let commit_manager = manager.clone();
-    let commit_id = logical_env_id.to_owned();
-    let commit_reservation = reservation.clone();
-    let commit_run_id = run_id.to_owned();
-    // 提交锁必须在 spawn 之前取到：否则「任务已创建但还没被调度」的窗口里，
-    // close 会越过这次提交去 forget，随后提交再把旧绑定写回。
-    let commit_guard = manager.commit_lock(logical_env_id).lock_owned().await;
-    let commit = tokio::spawn(async move {
-        let _commit_guard = commit_guard;
-        lock(&commit_manager.inner.state)
-            .running
-            .insert(commit_id.clone(), running);
-        match commit_manager
-            .persist_binding(
-                &commit_id,
-                &commit_reservation.sandbox_id,
-                &commit_reservation.workspace_path,
-                Some(&commit_run_id),
-                started_at,
-            )
-            .await
-        {
-            Ok(()) => {
-                lock(&commit_manager.inner.state)
-                    .reservations
-                    .remove(&commit_id);
-                commit_manager.describe(&commit_id).await.ok_or_else(|| {
-                    SwarmError::new(
-                        ErrorCode::InternalError,
-                        "started sandbox lost its description.",
-                    )
-                })
-            }
-            Err(error) => {
-                lock(&commit_manager.inner.state).running.remove(&commit_id);
-                // 绑定落盘失败：instance 必须清理，失败留在 failed 预留。
-                let _ = worker.stop().await;
-                commit_manager.mark_failed(
-                    &commit_id,
-                    &commit_reservation,
-                    ErrorCode::BindingsInvalid,
-                    error.to_string(),
-                    started_at,
-                );
-                Err(error)
-            }
-        }
-    });
-    commit.await.map_err(|error| {
-        SwarmError::new(
-            ErrorCode::InternalError,
-            format!("sandbox start commit task failed: {error}"),
+    lock(&manager.inner.state)
+        .running
+        .insert(logical_env_id.to_owned(), running);
+    match manager
+        .persist_binding_locked(
+            logical_env_id,
+            &reservation.sandbox_id,
+            &reservation.workspace_path,
+            Some(&run_id),
+            started_at,
         )
-    })?
+        .await
+    {
+        Ok(()) => {
+            lock(&manager.inner.state)
+                .reservations
+                .remove(logical_env_id);
+            manager.describe(logical_env_id).await.ok_or_else(|| {
+                SwarmError::new(
+                    ErrorCode::InternalError,
+                    "started sandbox lost its description.",
+                )
+            })
+        }
+        Err(error) => {
+            lock(&manager.inner.state).running.remove(logical_env_id);
+            // 绑定落盘失败：instance 必须清理，失败留在 failed 预留。
+            let _ = worker.stop().await;
+            manager.mark_failed(
+                logical_env_id,
+                &reservation,
+                ErrorCode::BindingsInvalid,
+                error.to_string(),
+                started_at,
+            );
+            Err(error)
+        }
+    }
 }

@@ -8,9 +8,10 @@
 //!
 //! 删除屏障：close 在触碰 instance、目录或绑定之前先等待所有
 //! [`Manager::acquire_workspace_write`] lease 结算。文件桥（S4/S5）只使用这个接口，
-//! manager 不感知写协议。start commit 另有一道次序：提交任务全程持有该环境的
-//! 提交锁，close 在读取 running/绑定并 `forget` 之前取同一把锁，因此
-//! `DELETE ?deleteData=true` 的 `forget` 必然排在所有在途提交之后，不会被写回。
+//! manager 不感知写协议。绑定写入另有一道次序：所有身份写入（reserve 提交、ensure
+//! 补写、start commit）都在该环境的提交锁内完成「代际校验 + 写盘 + 内存提交」；
+//! close 先递增代际（tombstone）再等待已开始的提交结算，最后 `forget`，因此
+//! `DELETE ?deleteData=true` 成功后不会被在途或迟到写入复活。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,8 @@ use crate::bindings::{Binding, BindingsStore};
 use crate::errors::{ErrorCode, SwarmError};
 use crate::lifecycle::worker::{Worker, WorkerLauncher, WorkerSpec};
 
+mod close;
+mod commit;
 mod description;
 mod fs_guard;
 pub mod launch;
@@ -75,6 +78,8 @@ struct Inner {
     registry: std::sync::Mutex<Registry>,
     close_epoch: tokio::sync::watch::Sender<u64>,
     in_flight: std::sync::Mutex<HashMap<String, usize>>,
+    /// 每个环境的提交代际与在途任务；close 的 tombstone 见 [`commit`]。
+    commits: Arc<commit::Commits>,
 }
 
 #[derive(Default)]
@@ -136,6 +141,7 @@ impl Manager {
                 registry: std::sync::Mutex::new(Registry::default()),
                 close_epoch: tokio::sync::watch::channel(0).0,
                 in_flight: std::sync::Mutex::new(HashMap::new()),
+                commits: Arc::new(commit::Commits::default()),
             }),
         })
     }
@@ -196,14 +202,22 @@ impl Manager {
     /// 预留：只写绑定，不建目录、不起 worker。
     ///
     /// 成功返回以 `bindings.json` 持久写入成功为前提；写失败不留下内存预留，
-    /// 重试会真正再次写盘。
+    /// 重试会真正再次写盘。判定、写盘与内存登记在同一个 owned 提交任务里完成：
+    /// 调用方取消不会中断这次提交，也不会越过 close 的删除代际。
     pub async fn reserve(&self, logical_env_id: &str) -> Result<SandboxDescription, SwarmError> {
         self.when_close_settled(logical_env_id).await;
         let gate = self.start_gate(logical_env_id);
         let _guard = gate.lock().await;
-        // 与在途 start commit 互斥：下面「按描述补写绑定」的判定和写入之间不能
-        // 插进一次尚未结算的提交，否则会留下「内存 Failed + 磁盘带 runId」。
-        let _commit = self.commit_lock(logical_env_id).lock_owned().await;
+        let id = logical_env_id.to_owned();
+        self.run_commit(logical_env_id, move |manager| {
+            Box::pin(async move { manager.reserve_locked(&id).await })
+        })
+        .await?
+        .ok_or_else(|| superseded_commit(logical_env_id))
+    }
+
+    /// 预留提交体：在提交锁内完成「读当前投影 → 写盘 → 内存登记」。
+    async fn reserve_locked(&self, logical_env_id: &str) -> Result<SandboxDescription, SwarmError> {
         if let Some(description) = self.describe(logical_env_id).await {
             if matches!(
                 description.state,
@@ -214,7 +228,7 @@ impl Manager {
                 // 缺失时按描述补写，不新增状态机。
                 if self.inner.bindings.get(logical_env_id).await.is_none() {
                     let now = (self.inner.now)();
-                    self.persist_binding(
+                    self.persist_binding_locked(
                         logical_env_id,
                         &description.sandbox_id,
                         &description.workspace_path,
@@ -242,7 +256,7 @@ impl Manager {
             reservation.last_used_at = now;
             reservation
         };
-        self.persist_binding(
+        self.persist_binding_locked(
             logical_env_id,
             &reservation.sandbox_id,
             &reservation.workspace_path,
@@ -261,26 +275,22 @@ impl Manager {
     }
 
     /// 启动（或复用）实例；并发调用只启动一次。
+    ///
+    /// 绑定补写与 start commit 都在 owned 提交任务里完成；worker 的启动也放在任务
+    /// 内，且位于取得提交锁、校验代际之后。调用方在启动期间被取消不会遗弃已启动的
+    /// worker：任务要么完成登记，要么在 close 的代际屏障前根本不启动。
     pub async fn ensure(&self, logical_env_id: &str) -> Result<SandboxDescription, SwarmError> {
         self.when_close_settled(logical_env_id).await;
         let gate = self.start_gate(logical_env_id);
         let _guard = gate.lock().await;
-        if let Some((sandbox_id, workspace_path, run_id)) = self.running_snapshot(logical_env_id) {
-            let now = (self.inner.now)();
-            self.persist_binding(
-                logical_env_id,
-                &sandbox_id,
-                &workspace_path,
-                Some(&run_id),
-                now,
-            )
-            .await?;
-            return self.describe(logical_env_id).await.ok_or_else(|| {
-                SwarmError::new(
-                    ErrorCode::InternalError,
-                    "running sandbox lost its description.",
-                )
-            });
+        if self.running_snapshot(logical_env_id).is_some() {
+            let id = logical_env_id.to_owned();
+            return self
+                .run_commit(logical_env_id, move |manager| {
+                    Box::pin(async move { manager.touch_running_locked(&id).await })
+                })
+                .await?
+                .ok_or_else(|| superseded_commit(logical_env_id));
         }
         if lock(&self.inner.state).blocked.contains(logical_env_id) {
             return Err(SwarmError::new(
@@ -289,54 +299,41 @@ impl Manager {
             ));
         }
         let reservation = self.begin_reservation(logical_env_id).await?;
-        let started_at = (self.inner.now)();
-        let workspace = PathBuf::from(&reservation.workspace_path);
-        let sandbox_root = self.inner.root.join(&reservation.sandbox_id);
-        if let Err(error) = fs_guard::prepare_workspace(&self.inner.root, &sandbox_root, &workspace)
-        {
-            let message = error.message().to_owned();
-            let code = error.code();
-            self.mark_failed(
-                logical_env_id,
-                &reservation,
-                code,
-                message.clone(),
-                started_at,
-            );
-            return Err(SwarmError::new(code, message));
-        }
-        let run_id = new_run_id();
-        let spec = WorkerSpec {
-            sandbox_id: reservation.sandbox_id.clone(),
-            run_id: run_id.clone(),
-            workspace_path: workspace,
-        };
-        let worker = match self.inner.launcher.start(spec).await {
-            Ok(worker) => worker,
-            Err(error) => {
-                let code = error.code().as_error_code();
-                self.mark_failed(
-                    logical_env_id,
-                    &reservation,
-                    code,
-                    error.message().to_owned(),
-                    (self.inner.now)(),
-                );
-                return Err(SwarmError::new(code, error.message().to_owned()));
-            }
-        };
-        let started_at = (self.inner.now)();
-        // 登记 Ready、持久化绑定与失败回滚放在同一个 owned 任务里：调用方在
-        // `await` 处被取消时任务仍会完成或回滚。
-        start_commit::commit_start(
-            self,
+        let id = logical_env_id.to_owned();
+        self.run_commit(logical_env_id, move |manager| {
+            Box::pin(async move { start_commit::commit_start(&manager, &id, reservation).await })
+        })
+        .await?
+        .ok_or_else(|| superseded_commit(logical_env_id))
+    }
+
+    /// 运行路径的绑定补写：在提交锁内刷新 `lastUsedAt`/`lastRunId`。
+    async fn touch_running_locked(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<SandboxDescription, SwarmError> {
+        let (sandbox_id, workspace_path, run_id) =
+            self.running_snapshot(logical_env_id).ok_or_else(|| {
+                SwarmError::new(
+                    ErrorCode::InternalError,
+                    "running sandbox lost its description.",
+                )
+            })?;
+        let now = (self.inner.now)();
+        self.persist_binding_locked(
             logical_env_id,
-            &reservation,
-            &run_id,
-            worker,
-            started_at,
+            &sandbox_id,
+            &workspace_path,
+            Some(&run_id),
+            now,
         )
-        .await
+        .await?;
+        self.describe(logical_env_id).await.ok_or_else(|| {
+            SwarmError::new(
+                ErrorCode::InternalError,
+                "running sandbox lost its description.",
+            )
+        })
     }
 
     /// 只有「预留中」或「绑定 `lastRunId=null`」才能自动启动；stopped 不复活。
@@ -366,151 +363,6 @@ impl Manager {
             return Ok(None);
         }
         self.ensure(logical_env_id).await.map(Some)
-    }
-
-    /// 关闭一个环境；`delete_data` 时同时删除目录与绑定。
-    pub async fn close(
-        &self,
-        logical_env_id: &str,
-        delete_data: bool,
-    ) -> Result<CloseOutcome, SwarmError> {
-        self.close_internal(logical_env_id, delete_data, false)
-            .await
-    }
-
-    async fn close_internal(
-        &self,
-        logical_env_id: &str,
-        delete_data: bool,
-        require_idle: bool,
-    ) -> Result<CloseOutcome, SwarmError> {
-        let serial = self.close_serial(logical_env_id);
-        let _serial = serial.lock().await;
-        // start gate 持到 close 结束：close 开始后不再有新的 start commit 进入。
-        let gate = self.start_gate(logical_env_id);
-        let _gate = gate.lock().await;
-        self.begin_close(logical_env_id);
-        let registration = CloseRegistration {
-            manager: self,
-            logical_env_id,
-        };
-        let outcome = if require_idle && !self.idle_reclaimable(logical_env_id).await {
-            Ok(CloseOutcome {
-                found: true,
-                closed: false,
-                deleted_data: false,
-            })
-        } else {
-            self.close_locked(logical_env_id, delete_data).await
-        };
-        // 先清 closing 再放闸门：等到闸门的 `ensure`/`reserve` 不会落在
-        // 「闸门已释放、closing 仍在」的窗口里，也不会与本次 close 的尾段交错。
-        drop(registration);
-        outcome
-    }
-
-    async fn close_locked(
-        &self,
-        logical_env_id: &str,
-        delete_data: bool,
-    ) -> Result<CloseOutcome, SwarmError> {
-        // 在途 start commit 必须先结算：提交任务从 spawn 之前就持有该环境的提交
-        // 锁，拿到锁即代表此前的提交已写盘或已回滚。start gate 已在
-        // `close_internal` 持有，因此这里不会与新的提交竞争。
-        let _commit = self.commit_lock(logical_env_id).lock_owned().await;
-        // 删除屏障：写 lease 未结算前不触碰 instance、目录或绑定。
-        self.writes_settled(logical_env_id).await;
-
-        // 运行中的 entry 在停止成功前保留：`describe` 不会在进程仍存活时谎报
-        // stopped，新的 ensure 也会先在 `when_close_settled` 等待本次 close。
-        let running = {
-            let state = lock(&self.inner.state);
-            state.running.get(logical_env_id).map(|running| {
-                (
-                    Arc::clone(&running.worker),
-                    running.sandbox_id.clone(),
-                    running.workspace_path.clone(),
-                    running.run_id.clone(),
-                )
-            })
-        };
-        let reservation = lock(&self.inner.state).reservations.remove(logical_env_id);
-        let binding = self.inner.bindings.get(logical_env_id).await;
-        let found = running.is_some() || reservation.is_some() || binding.is_some();
-        if !found {
-            return Ok(CloseOutcome {
-                found: false,
-                closed: false,
-                deleted_data: false,
-            });
-        }
-        let sandbox_id = running
-            .as_ref()
-            .map(|(_, sandbox_id, _, _)| sandbox_id.clone())
-            .or_else(|| {
-                reservation
-                    .as_ref()
-                    .map(|reservation| reservation.sandbox_id.clone())
-            })
-            .or_else(|| binding.as_ref().map(|binding| binding.sandbox_id.clone()));
-
-        let mut closed = false;
-        if let Some((worker, sandbox_id, workspace_path, run_id)) = running {
-            match worker.stop().await {
-                Ok(()) => {
-                    closed = true;
-                    lock(&self.inner.state).running.remove(logical_env_id);
-                }
-                Err(error) => {
-                    let now = (self.inner.now)();
-                    let failed = Reservation {
-                        sandbox_id,
-                        workspace_path,
-                        last_run_id: Some(run_id),
-                        state: SandboxState::Failed,
-                        last_used_at: now,
-                        last_error: Some(SandboxFailure {
-                            code: ErrorCode::StopIncomplete.as_str().to_owned(),
-                            message: error.message().to_owned(),
-                        }),
-                    };
-                    {
-                        let mut state = lock(&self.inner.state);
-                        state.running.remove(logical_env_id);
-                        state.reservations.insert(logical_env_id.to_owned(), failed);
-                        state.blocked.insert(logical_env_id.to_owned());
-                    }
-                    return Err(SwarmError::new(
-                        ErrorCode::StopIncomplete,
-                        error.message().to_owned(),
-                    ));
-                }
-            }
-        }
-        if delete_data {
-            if let Some(sandbox_id) = sandbox_id.as_deref() {
-                remove_sandbox_dir(&self.inner.root, sandbox_id).await?;
-            }
-        }
-        lock(&self.inner.state).blocked.remove(logical_env_id);
-        if delete_data {
-            self.inner.bindings.forget(logical_env_id).await?;
-        } else if let Some(binding) = binding {
-            let now = (self.inner.now)();
-            self.persist_binding(
-                logical_env_id,
-                &binding.sandbox_id,
-                &binding.workspace_path,
-                binding.last_run_id.as_deref(),
-                now,
-            )
-            .await?;
-        }
-        Ok(CloseOutcome {
-            found: true,
-            closed,
-            deleted_data: delete_data,
-        })
     }
 
     /// idle 扫描：只回收 `ready`、无在途请求、无任务且越过阈值的环境。
@@ -696,7 +548,11 @@ impl Manager {
             })
     }
 
-    async fn persist_binding(
+    /// 身份写盘；调用方必须持有该环境的提交锁（owned 提交任务或 close）。
+    ///
+    /// 走 [`BindingsStore::record_inline`]，写入不派生第二个任务，因此提交锁覆盖
+    /// 「写盘 + 内存表替换」的全过程。
+    async fn persist_binding_locked(
         &self,
         logical_env_id: &str,
         sandbox_id: &str,
@@ -706,7 +562,7 @@ impl Manager {
     ) -> Result<(), SwarmError> {
         self.inner
             .bindings
-            .record(
+            .record_inline(
                 logical_env_id,
                 Binding {
                     sandbox_id: sandbox_id.to_owned(),
@@ -716,6 +572,11 @@ impl Manager {
                 },
             )
             .await
+    }
+
+    /// 删除绑定；调用方必须持有该环境的提交锁（close）。
+    async fn forget_binding_locked(&self, logical_env_id: &str) -> Result<(), SwarmError> {
+        self.inner.bindings.forget_inline(logical_env_id).await
     }
 
     fn touch(&self, logical_env_id: &str) {
@@ -766,10 +627,10 @@ impl Manager {
 
     /// 该环境的身份提交锁。
     ///
-    /// 一次提交包含「内存登记 Ready + 绑定落盘 + 失败回滚」，这三步必须在同一把
-    /// 锁下与 close 的 `forget`、`reserve` 的补写互斥。与 `start_gate` 的区别：
-    /// gate 保护「启动流程」，随调用方 future 取消而释放；提交锁由 owned 提交任务
-    /// 持有到提交结算，因此取消过的启动仍会把它排进 close 之前。
+    /// 一次提交包含「内存登记 + 绑定落盘」，这些步骤必须在同一把锁下与 close 的
+    /// `forget`、reserve 的补写互斥。与 `start_gate` 的区别：gate 保护「启动流程」，
+    /// 随调用方 future 取消而释放；提交锁由 owned 提交任务持有到提交结算，因此
+    /// 取消过的启动仍会把它排进 close 之前。
     fn commit_lock(&self, logical_env_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(
             lock(&self.inner.commit_locks)
@@ -872,19 +733,15 @@ impl Running {
     }
 }
 
-async fn remove_sandbox_dir(root: &Path, sandbox_id: &str) -> Result<(), SwarmError> {
-    let path = root.join(sandbox_id);
-    match tokio::fs::remove_dir_all(&path).await {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(SwarmError::new(
-            ErrorCode::InternalError,
-            format!(
-                "cannot delete the sandbox directory {}: {error}",
-                path.display()
-            ),
-        )),
-    }
+/// 提交任务在拿到提交锁时发现环境已被 close 递增代际：写入被丢弃。
+///
+/// 只有请求 future 已被取消时才会观察到它；正常请求与 close 由 start gate 串行，
+/// 不会在提交中途遇到删除。
+fn superseded_commit(logical_env_id: &str) -> SwarmError {
+    SwarmError::new(
+        ErrorCode::InternalError,
+        format!("sandbox commit was superseded by a delete: {logical_env_id}"),
+    )
 }
 
 /// `run_` + 24 hex；与 Bun `run_${randomBytes(12).toString('hex')}` 同形。
@@ -911,17 +768,6 @@ fn hex_digit(value: u8) -> char {
     } else {
         b'a' + (value - 10)
     })
-}
-
-struct CloseRegistration<'a> {
-    manager: &'a Manager,
-    logical_env_id: &'a str,
-}
-
-impl Drop for CloseRegistration<'_> {
-    fn drop(&mut self) {
-        self.manager.end_close(self.logical_env_id);
-    }
 }
 
 /// 一次在途请求的 RAII 计数；drop 时结算。
