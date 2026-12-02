@@ -162,28 +162,21 @@ fn no_attachment_keeps_height() {
 
 #[test]
 #[serial]
-fn image_attachment_reserves_preview_rows_and_draws_kitty() {
+fn image_attachment_draws_when_ready_within_preview_rows() {
     reset_globals();
     let _caps = CapsGuard::kitty();
     push_attachment("image/png", png_base64(64, 64));
 
-    let buf = render(25, 1);
     let preview = Rect::new(0, 0, 80, PREVIEW_ROWS);
-    if has_protocol_marker(&buf, preview) {
-        // 同一帧快照内的自洽断言：body 在帧首按缓存定预留高度，绘制钩子在同帧
-        // 稍后才查缓存；编码恰在两者之间完成时会「已画标记、高度仍按 Pending
-        // 预留」。已绘制时只要求高度落在预留范围内，避免与编码线程竞速。
-        let top = composer_top(&buf);
-        assert!(
-            top > 0 && top <= PREVIEW_ROWS,
-            "已绘制预览时高度必须在预留范围内，实际 {top}"
-        );
-    } else {
-        assert_eq!(composer_top(&buf), PREVIEW_ROWS, "待编码时预留最大预览高度");
-    }
+    let mut buf = render(25, 1);
+    assert_eq!(
+        composer_top(&buf),
+        0,
+        "等待编码时用现有附件标签，不预留空白预览区"
+    );
+    assert!(!has_protocol_marker(&buf, preview));
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut buf = buf;
     while !has_protocol_marker(&buf, preview) {
         assert!(Instant::now() < deadline, "编码完成后预览应出现在预留区");
         std::thread::sleep(Duration::from_millis(10));
@@ -192,7 +185,7 @@ fn image_attachment_reserves_preview_rows_and_draws_kitty() {
     let top = composer_top(&buf);
     assert!(
         top > 0 && top <= PREVIEW_ROWS,
-        "预览出现在预留区内，实际高度 {top}"
+        "预览出现在 ≤6 行预留区内，实际高度 {top}"
     );
 }
 
@@ -256,6 +249,61 @@ fn removing_attachment_restores_height_and_clears_pixels() {
     assert!(
         !buffer_has_protocol_marker(&buf),
         "移除附件后不得残留协议串/占位符"
+    );
+}
+
+#[test]
+#[serial]
+fn tall_preview_caps_at_six_rows_and_keeps_attachment_labels() {
+    reset_globals();
+    let _caps = CapsGuard::kitty();
+    // 细长图：宽度先受限，行数必须被 6 行上限截住。
+    push_attachment("image/png", png_base64(200, 2000));
+    let preview = Rect::new(0, 0, 80, PREVIEW_ROWS);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut buf = render(25, 1);
+    while !has_protocol_marker(&buf, preview) {
+        assert!(Instant::now() < deadline, "细长图预览应在 10s 内出现");
+        std::thread::sleep(Duration::from_millis(10));
+        buf = render(25, 1);
+    }
+    let budget = preview_budget(preview_cols(80));
+    let placement = image_view::lookup(
+        &ImageSource::Uploaded(
+            target(&PENDING_ATTACHMENTS.state().read())
+                .expect("图片附件")
+                .upload_id(),
+        ),
+        budget,
+    )
+    .expect("预览应已就绪");
+    assert_eq!(placement.rows, PREVIEW_ROWS, "细长图最多 6 行");
+    assert!(placement.cols <= preview_cols(80));
+    assert_eq!(composer_top(&buf), PREVIEW_ROWS, "预览占满 6 行上限");
+    let footer = buffer_text(&buf, composer_top(&buf) + 2);
+    assert!(
+        footer.contains("[Image #1]"),
+        "预览受限时附件标签仍列出全部：{footer}"
+    );
+}
+
+#[test]
+#[serial]
+fn missing_payload_falls_back_to_attachment_label() {
+    reset_globals();
+    let _caps = CapsGuard::kitty();
+    // 不登记上传仓库：载荷缺失，编码永远不会完成。
+    PENDING_ATTACHMENTS
+        .state()
+        .write()
+        .push(PendingAttachment::image("image/png", png_base64(64, 64)));
+    let buf = render(25, 2);
+    assert_eq!(composer_top(&buf), 0, "失败/失效不预留像素区");
+    assert!(!buffer_has_protocol_marker(&buf), "不得写入任何图片协议");
+    let footer = buffer_text(&buf, composer_top(&buf) + 2);
+    assert!(
+        footer.contains("[Image #1]"),
+        "失败时保留现有附件标签：{footer}"
     );
 }
 
