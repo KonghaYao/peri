@@ -480,7 +480,7 @@ docker compose exec --index=1 peri-swarm sh -c \
 
 容器内命令里的 `127.0.0.1:8080` 是容器自己的监听，不能改。
 
-`\dt` 应看到 6 张 `swarm_*` 表（含 `swarm_meta`）；节点列表应看到 **2 个**
+`\dt` 应看到 13 张 `swarm_*` 表（含 `swarm_meta`）与 9 个显式索引；节点列表应看到 **2 个**
 `connected: true` 的 node。两个副本应读到同一个 machine-id：
 
 ```bash

@@ -32,7 +32,9 @@ impl SwarmStateStore {
         match affected {
             1 => Ok(()),
             0 => Err(StoreError::Conflict(
-                "swarm session identity conflict: cwd or rootSessionId differs".to_owned(),
+                "swarm session identity conflict: cwd, rootSessionId or frozen agent snapshot \
+                 differs"
+                    .to_owned(),
             )),
             other => Err(unexplained("upsert_session", other)),
         }

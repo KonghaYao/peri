@@ -187,6 +187,8 @@ impl SwarmService for AcpSwarmService {
             model: model.clone(),
             instructions: command.instructions.clone(),
             mcp_tools: command.mcp_tools.clone(),
+            agent_id: crate::domain::SESSION_AGENT_ROOT_ID.to_owned(),
+            agent: crate::domain::SessionAgentAttributes::default(),
             environment,
             metadata: command.metadata_for_new_row(),
             prompt_cache_options: command.prompt_cache_options_for_new_row(),

@@ -23,8 +23,8 @@ use crate::domain::ItemOrder;
 pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO swarm_sessions (
     logical_id, root_session_id, actor_key, cwd, state, model, instructions,
     mcp_json, environment_json, metadata_json, prompt_cache_options_json,
-    created_at, last_activity_at, last_item_seq)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+    created_at, last_activity_at, last_item_seq, agent_id, agent_json)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 ON CONFLICT (logical_id) DO UPDATE SET
     actor_key = excluded.actor_key,
     state = excluded.state,
@@ -37,19 +37,25 @@ ON CONFLICT (logical_id) DO UPDATE SET
     last_activity_at = excluded.last_activity_at,
     last_item_seq = excluded.last_item_seq
 WHERE swarm_sessions.root_session_id = excluded.root_session_id
-  AND swarm_sessions.cwd = excluded.cwd";
+  AND swarm_sessions.cwd = excluded.cwd
+  AND swarm_sessions.agent_id = excluded.agent_id
+  AND swarm_sessions.agent_json = excluded.agent_json
+  AND swarm_sessions.model IS NOT DISTINCT FROM excluded.model
+  AND swarm_sessions.instructions IS NOT DISTINCT FROM excluded.instructions
+  AND swarm_sessions.mcp_json IS NOT DISTINCT FROM excluded.mcp_json";
 
 /// Unconditional insert of a brand-new hosted session identity.
 pub(super) const INSERT_SESSION_SQL: &str = "INSERT INTO swarm_sessions (
     logical_id, root_session_id, actor_key, cwd, state, model, instructions,
     mcp_json, environment_json, metadata_json, prompt_cache_options_json,
-    created_at, last_activity_at, last_item_seq)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)";
+    created_at, last_activity_at, last_item_seq, agent_id, agent_json)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)";
 
 pub(super) const SELECT_SESSION_SQL: &str =
     "SELECT logical_id, root_session_id, actor_key, cwd, state,
     model, instructions, mcp_json, environment_json, metadata_json,
-    prompt_cache_options_json, created_at, last_activity_at, last_item_seq
+    prompt_cache_options_json, created_at, last_activity_at, last_item_seq,
+    agent_id, agent_json
     FROM swarm_sessions WHERE logical_id = $1";
 
 pub(super) const UPDATE_SESSION_SQL: &str = "UPDATE swarm_sessions
@@ -72,13 +78,15 @@ pub(super) const PATCH_SESSION_SQL: &str = "UPDATE swarm_sessions SET
 /// `limit + 1`.
 const SESSION_LIST_ASC_PREFIX: &str = "SELECT logical_id, root_session_id, actor_key, cwd, state,
     model, instructions, mcp_json, environment_json, metadata_json,
-    prompt_cache_options_json, created_at, last_activity_at, last_item_seq
+    prompt_cache_options_json, created_at, last_activity_at, last_item_seq,
+    agent_id, agent_json
     FROM swarm_sessions s
     WHERE ($1 = '' OR s.logical_id > $1)";
 
 const SESSION_LIST_DESC_PREFIX: &str = "SELECT logical_id, root_session_id, actor_key, cwd, state,
     model, instructions, mcp_json, environment_json, metadata_json,
-    prompt_cache_options_json, created_at, last_activity_at, last_item_seq
+    prompt_cache_options_json, created_at, last_activity_at, last_item_seq,
+    agent_id, agent_json
     FROM swarm_sessions s
     WHERE ($1 = '' OR s.logical_id < $1)";
 

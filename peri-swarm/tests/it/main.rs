@@ -16,6 +16,7 @@ mod openai_compat_test;
 mod openai_environments_test;
 mod openai_hosted_test;
 mod rivet_actor_test;
+mod session_agent_projection_test;
 mod session_resources_test;
 mod session_vaults;
 mod state_store_failure_test;

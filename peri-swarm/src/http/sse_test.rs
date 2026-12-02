@@ -11,8 +11,9 @@ use tokio::sync::broadcast;
 
 use super::{create_response, event_stream};
 use crate::domain::{
-    AgentView, EnvironmentRef, ItemDelta, ItemKind, ItemSource, ItemView, OfficialEvent,
-    OfficialTurn, SessionState, SessionStatus, SessionView, StreamEvent, TurnStatus, TurnView,
+    EnvironmentRef, ItemDelta, ItemKind, ItemSource, ItemView, OfficialEvent, OfficialTurn,
+    SessionAgentResource, SessionState, SessionStatus, SessionView, StreamEvent, TurnStatus,
+    TurnView,
 };
 use crate::service::{CreateSessionResult, EventSubscription};
 
@@ -58,10 +59,7 @@ fn session_view(id: &str) -> SessionView {
         last_item_seq: 0,
         created_at: 100,
         last_active_at: 101,
-        agent: AgentView {
-            model: Some("model-a".to_owned()),
-            instructions: None,
-        },
+        agent: SessionAgentResource::root(Some("model-a".to_owned()), None),
         environment: EnvironmentRef::none(),
         sandbox: None,
         required_actions: Vec::new(),
@@ -260,5 +258,35 @@ async fn a_lagged_subscription_reports_one_gap_and_ends() {
     assert!(
         text.contains("\"fromSeq\":1,\"toSeq\":2"),
         "the gap names the dropped sequence range: {text}"
+    );
+}
+
+#[test]
+fn the_official_session_frame_reuses_the_session_agent_projection() {
+    let mut tool = crate::domain::McpToolSpec::new(
+        "deepwiki",
+        "https://user:secret@mcp.example.test/mcp?token=secret#fragment",
+    );
+    tool.headers = vec![crate::domain::McpHeader {
+        name: "Authorization".to_owned(),
+        value: "Bearer secret".to_owned(),
+    }];
+    tool.allowed_tools = Some(json!(["search"]));
+    let mut view = session_view("agent-1");
+    view.agent
+        .tools
+        .push(crate::domain::SessionAgentToolResource::from_declaration(
+            &tool,
+        ));
+    let official = crate::domain::OfficialSession::from_session_view(&view);
+    assert_eq!(official.agent, view.agent, "one projection, not a copy");
+    let value = serde_json::to_value(&official).expect("serialize");
+    assert_eq!(value["agent"].as_object().expect("agent").len(), 11);
+    let rendered = value.to_string();
+    assert!(!rendered.contains("Bearer"), "{rendered}");
+    assert!(!rendered.contains("secret"), "{rendered}");
+    assert_eq!(
+        value["agent"]["tools"][0]["transport"],
+        json!({"type": "http", "server_url": "https://mcp.example.test/mcp"})
     );
 }

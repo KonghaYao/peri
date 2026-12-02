@@ -56,6 +56,8 @@ async fn deleting_a_none_session_succeeds_and_the_session_becomes_404() {
             model: Some("stub-model".to_owned()),
             instructions: None,
             mcp_tools: Vec::new(),
+            agent_id: "root".to_owned(),
+            agent: peri_swarm::domain::SessionAgentAttributes::default(),
             environment: EnvironmentRef::none(),
             metadata: BTreeMap::from([("tenant".to_owned(), "beta".to_owned())]),
             prompt_cache_options: None,

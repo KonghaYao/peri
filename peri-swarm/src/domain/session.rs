@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::item::ItemOrder;
+use crate::domain::session_agent::SessionAgentResource;
 
 /// Official `metadata` limits (`SessionCreateParams.metadata`).
 pub const MAX_METADATA_PAIRS: usize = 16;
@@ -313,13 +314,6 @@ pub struct TurnView {
     pub started_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentView {
-    pub model: Option<String>,
-    pub instructions: Option<String>,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxState {
@@ -379,7 +373,7 @@ pub struct SessionView {
     /// persisted RFC3339 `last_activity_at` column.
     #[serde(rename = "last_active_at")]
     pub last_active_at: i64,
-    pub agent: AgentView,
+    pub agent: SessionAgentResource,
     pub environment: EnvironmentRef,
     pub sandbox: Option<SandboxView>,
     /// Official `AgentSession.required_actions`.

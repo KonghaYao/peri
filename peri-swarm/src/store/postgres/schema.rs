@@ -22,24 +22,29 @@ use crate::store::StoreError;
 /// Logical schema version recorded in `swarm_meta.version`.
 ///
 /// Bump only together with an explicit, additive migration.
-pub const SWARM_STATE_SCHEMA_VERSION: i64 = 3;
+pub const SWARM_STATE_SCHEMA_VERSION: i64 = 4;
+const V3_SCHEMA_VERSION: i64 = 3;
 const V2_SCHEMA_VERSION: i64 = 2;
 const LEGACY_SCHEMA_VERSION: i64 = 1;
 
 #[path = "swarm_v3_schema.rs"]
 mod swarm_v3_schema;
+#[path = "swarm_v4_schema.rs"]
+mod swarm_v4_schema;
 #[path = "vault_schema.rs"]
 mod vault_schema;
 
 /// One shape generation the initializer can verify.
 ///
 /// Every version **up to** the epoch is authoritative: V2 requires the v1 and
-/// Vault objects, V3 additionally requires the Agents objects.
+/// Vault objects, V3 additionally requires the Agents objects, V4 additionally
+/// requires the session agent snapshot columns and constraint.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum SchemaEpoch {
     V1,
     V2,
     V3,
+    V4,
 }
 
 /// One index this build owns.
@@ -252,6 +257,7 @@ const EXPECTED_V1_COLUMNS: [(&str, &[&str]); 6] = [
 ];
 
 use swarm_v3_schema::EXPECTED_COLUMNS as V3_EXPECTED_COLUMNS;
+use swarm_v4_schema::EXPECTED_COLUMNS as V4_EXPECTED_COLUMNS;
 use vault_schema::EXPECTED_COLUMNS as VAULT_EXPECTED_COLUMNS;
 
 /// Version identity read back from `swarm_meta`.
@@ -296,6 +302,7 @@ pub(super) async fn ensure_schema(
                 swarm_v3_schema::create(transaction).await?;
                 verify_shape(transaction, SchemaEpoch::V3).await?;
                 verify_indexes(transaction, SchemaEpoch::V3, true).await?;
+                migrate_to_v4(transaction).await?;
                 migrate_version(transaction, LEGACY_SCHEMA_VERSION).await
             }
             V2_SCHEMA_VERSION => {
@@ -305,11 +312,18 @@ pub(super) async fn ensure_schema(
                 swarm_v3_schema::create(transaction).await?;
                 verify_shape(transaction, SchemaEpoch::V3).await?;
                 verify_indexes(transaction, SchemaEpoch::V3, true).await?;
+                migrate_to_v4(transaction).await?;
                 migrate_version(transaction, V2_SCHEMA_VERSION).await
             }
-            _ => {
+            V3_SCHEMA_VERSION => {
                 verify_shape(transaction, SchemaEpoch::V3).await?;
-                verify_indexes(transaction, SchemaEpoch::V3, true).await
+                verify_indexes(transaction, SchemaEpoch::V3, true).await?;
+                migrate_to_v4(transaction).await?;
+                migrate_version(transaction, V3_SCHEMA_VERSION).await
+            }
+            _ => {
+                verify_shape(transaction, SchemaEpoch::V4).await?;
+                verify_indexes(transaction, SchemaEpoch::V4, true).await
             }
         }
     } else if !relations.is_empty() {
@@ -318,10 +332,22 @@ pub(super) async fn ensure_schema(
         create_v1_schema(transaction).await?;
         vault_schema::create(transaction).await?;
         swarm_v3_schema::create(transaction).await?;
-        verify_shape(transaction, SchemaEpoch::V3).await?;
-        verify_indexes(transaction, SchemaEpoch::V3, false).await?;
+        swarm_v4_schema::create(transaction).await?;
+        verify_shape(transaction, SchemaEpoch::V4).await?;
+        verify_indexes(transaction, SchemaEpoch::V4, false).await?;
         pin_version(transaction).await
     }
+}
+
+/// Add the v4 snapshot columns to an already-verified v3 schema and verify the
+/// new shape before the caller advances the version row in the same transaction.
+async fn migrate_to_v4(
+    transaction: &mut sqlx::Transaction<'_, Postgres>,
+) -> Result<(), SwarmStateError> {
+    swarm_v4_schema::refuse_existing_names(transaction).await?;
+    swarm_v4_schema::create(transaction).await?;
+    verify_shape(transaction, SchemaEpoch::V4).await?;
+    verify_indexes(transaction, SchemaEpoch::V4, false).await
 }
 
 /// 已持有同一个 schema/维护锁；只核验，不在恢复或重封路径上执行 DDL。
@@ -336,8 +362,8 @@ pub(super) async fn require_current_schema(
             expected: SWARM_STATE_SCHEMA_VERSION,
         });
     }
-    verify_shape(transaction, SchemaEpoch::V3).await?;
-    verify_indexes(transaction, SchemaEpoch::V3, false).await
+    verify_shape(transaction, SchemaEpoch::V4).await?;
+    verify_indexes(transaction, SchemaEpoch::V4, false).await
 }
 
 pub(super) async fn verify_after_commit_error(
@@ -348,9 +374,19 @@ pub(super) async fn verify_after_commit_error(
     if meta.version == SWARM_STATE_SCHEMA_VERSION {
         return require_current_schema(transaction).await;
     }
+    if meta.version == V3_SCHEMA_VERSION {
+        verify_shape(transaction, SchemaEpoch::V3).await?;
+        verify_indexes(transaction, SchemaEpoch::V3, false).await?;
+        swarm_v4_schema::refuse_existing_names(transaction).await?;
+        return Err(SwarmStateError::Schema(
+            "schema advance did not commit; intact v3 found, restart to retry".into(),
+        ));
+    }
     if meta.version == V2_SCHEMA_VERSION {
         verify_shape(transaction, SchemaEpoch::V2).await?;
         verify_indexes(transaction, SchemaEpoch::V2, false).await?;
+        swarm_v3_schema::refuse_existing_names(transaction).await?;
+        swarm_v4_schema::refuse_existing_names(transaction).await?;
         return Err(SwarmStateError::Schema(
             "schema advance did not commit; intact v2 found, restart to retry".into(),
         ));
@@ -358,6 +394,8 @@ pub(super) async fn verify_after_commit_error(
     verify_shape(transaction, SchemaEpoch::V1).await?;
     vault_schema::refuse_existing_names(transaction).await?;
     verify_indexes(transaction, SchemaEpoch::V1, false).await?;
+    swarm_v3_schema::refuse_existing_names(transaction).await?;
+    swarm_v4_schema::refuse_existing_names(transaction).await?;
     Err(SwarmStateError::Schema(
         "schema advance did not commit; intact v1 found, restart to retry".into(),
     ))
@@ -375,7 +413,7 @@ fn require_supported_meta(meta: &MetaRow) -> Result<(), SwarmStateError> {
     }
     if !matches!(
         meta.version,
-        LEGACY_SCHEMA_VERSION | V2_SCHEMA_VERSION | SWARM_STATE_SCHEMA_VERSION
+        LEGACY_SCHEMA_VERSION | V2_SCHEMA_VERSION | V3_SCHEMA_VERSION | SWARM_STATE_SCHEMA_VERSION
     ) {
         return Err(SwarmStateError::SchemaVersion {
             found: meta.version,
@@ -413,11 +451,18 @@ fn relation_list(relations: &[String]) -> String {
 }
 
 /// Authoritative tables the catalog does not own, in declaration order.
+///
+/// Later epochs append columns (and here no new table) to an existing table, so
+/// the table list is de-duplicated instead of repeating `swarm_sessions`.
 fn missing_tables(tables: &[String], epoch: SchemaEpoch) -> Vec<&'static str> {
-    expected_columns(epoch)
-        .map(|(table, _)| table)
-        .filter(|table| !tables.iter().any(|present| present == table))
-        .collect()
+    let mut missing = Vec::new();
+    for (table, _) in expected_columns(epoch) {
+        if tables.iter().any(|present| present == table) || missing.contains(&table) {
+            continue;
+        }
+        missing.push(table);
+    }
+    missing
 }
 
 /// Columns this build requires but `actual` lacks, one `table.column` per entry.
@@ -434,10 +479,16 @@ fn expected_columns(
     } else {
         0
     };
+    let v4 = if epoch >= SchemaEpoch::V4 {
+        V4_EXPECTED_COLUMNS.len()
+    } else {
+        0
+    };
     EXPECTED_V1_COLUMNS
         .into_iter()
         .chain(VAULT_EXPECTED_COLUMNS.into_iter().take(vault))
         .chain(V3_EXPECTED_COLUMNS.into_iter().take(v3))
+        .chain(V4_EXPECTED_COLUMNS.into_iter().take(v4))
 }
 
 fn missing_columns(actual: &BTreeMap<String, BTreeSet<String>>, epoch: SchemaEpoch) -> Vec<String> {
@@ -559,6 +610,9 @@ async fn verify_indexes(
     if epoch >= SchemaEpoch::V3 {
         indexes.extend(swarm_v3_schema::INDEXES);
     }
+    if epoch >= SchemaEpoch::V4 {
+        indexes.push(swarm_v4_schema::INDEX);
+    }
     for index in indexes {
         let correct = sqlx::query_scalar::<_, bool>(
             "SELECT COALESCE(i.indisvalid AND i.indisready AND i.indisunique = $4
@@ -590,6 +644,9 @@ async fn verify_indexes(
                 )))
             }
         }
+    }
+    if epoch >= SchemaEpoch::V4 {
+        swarm_v4_schema::verify_index(transaction).await?;
     }
     Ok(())
 }
@@ -676,6 +733,10 @@ async fn verify_shape(
         }
         if epoch >= SchemaEpoch::V3 {
             swarm_v3_schema::verify_constraints(transaction).await?;
+        }
+        if epoch >= SchemaEpoch::V4 {
+            swarm_v4_schema::verify_columns(transaction).await?;
+            swarm_v4_schema::verify_constraints(transaction).await?;
         }
         return Ok(());
     }

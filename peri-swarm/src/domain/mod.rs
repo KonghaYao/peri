@@ -19,6 +19,8 @@ pub mod page;
 pub mod patch;
 pub mod resource_id;
 pub mod session;
+pub mod session_agent;
+pub mod session_resource;
 pub mod subagent;
 pub mod usage;
 pub mod workspace;
@@ -81,10 +83,14 @@ pub use resource_id::{
     ENVIRONMENT_TEMPLATE_ID_PREFIX,
 };
 pub use session::{
-    AgentView, CreateSessionResponse, EnvironmentKind, EnvironmentRef, PromptCacheOptions,
-    PromptCacheTtl, SandboxState, SandboxView, SessionDeleted, SessionPage, SessionState,
-    SessionStatus, SessionView, SessionsWindow, TurnView, MAX_METADATA_KEY_CHARS,
-    MAX_METADATA_PAIRS, MAX_METADATA_VALUE_CHARS,
+    CreateSessionResponse, EnvironmentKind, EnvironmentRef, PromptCacheOptions, PromptCacheTtl,
+    SandboxState, SandboxView, SessionDeleted, SessionPage, SessionState, SessionStatus,
+    SessionView, SessionsWindow, TurnView, MAX_METADATA_KEY_CHARS, MAX_METADATA_PAIRS,
+    MAX_METADATA_VALUE_CHARS,
+};
+pub use session_agent::{
+    public_server_url, SessionAgentAttributes, SessionAgentResource, SessionAgentToolKind,
+    SessionAgentToolResource, SessionAgentToolTransport, SESSION_AGENT_ROOT_ID,
 };
 pub use subagent::{
     OfficialSubagent, SubagentPage, SubagentRecord, SubagentsWindow, SUBAGENT_OBJECT,

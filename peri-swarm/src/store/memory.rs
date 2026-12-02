@@ -258,9 +258,16 @@ impl SwarmStore for MemorySwarmStore {
     async fn swarm_upsert_session(&self, row: SwarmSessionRow) -> Result<(), StoreError> {
         let mut state = self.lock();
         if let Some(existing) = state.sessions.get(&row.logical_id) {
-            if existing.cwd != row.cwd || existing.root_session_id != row.root_session_id {
+            if existing.cwd != row.cwd
+                || existing.root_session_id != row.root_session_id
+                || existing.agent_id != row.agent_id
+                || existing.agent != row.agent
+                || existing.model != row.model
+                || existing.instructions != row.instructions
+                || existing.mcp_tools != row.mcp_tools
+            {
                 return Err(StoreError::Conflict(format!(
-                    "session {} already exists with a different identity",
+                    "session {} already exists with a different identity or frozen agent snapshot",
                     row.logical_id
                 )));
             }

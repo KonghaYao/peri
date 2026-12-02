@@ -73,6 +73,7 @@ async fn first_open_creates_the_owned_schema() {
             "swarm_automations_by_target_session",
             "swarm_automations_due",
             "swarm_items_by_id",
+            "swarm_sessions_by_agent_id",
             "swarm_turns_by_created",
             "swarm_vault_credentials_by_vault"
         ]
@@ -188,17 +189,17 @@ async fn a_newer_schema_version_fails_closed() {
     };
     let store = fixture.store().await;
     store.close().await.expect("close");
-    fixture.execute("UPDATE swarm_meta SET version = 4").await;
+    fixture.execute("UPDATE swarm_meta SET version = 5").await;
 
     let error = SwarmStateStore::open(&fixture.config())
         .await
-        .expect_err("version 4 must not be accepted");
+        .expect_err("version 5 must not be accepted");
     assert!(
         matches!(
             error,
             SwarmStateError::SchemaVersion {
-                found: 4,
-                expected: 3
+                found: 5,
+                expected: 4
             }
         ),
         "{error:?}"
@@ -210,7 +211,7 @@ async fn a_newer_schema_version_fails_closed() {
     assert_eq!(
         fixture.meta().await,
         vec![(
-            4,
+            5,
             "postgres".to_owned(),
             "peri.swarm.postgres/v1".to_owned()
         )],
@@ -340,6 +341,12 @@ async fn session_rows_round_trip_and_guard_their_identity() {
     assert!(patched.metadata.is_empty());
     assert_eq!(patched.state, SessionState::Running);
     assert_eq!(patched.last_item_seq, 3);
+    assert_eq!(patched.agent_id, "root");
+    assert_eq!(
+        patched.agent,
+        crate::domain::SessionAgentAttributes::default()
+    );
+    assert_eq!(patched.instructions.as_deref(), Some("be concise"));
 
     // A patch of an absent row is NotFound rather than a silent no-op.
     let missing = store
@@ -354,6 +361,76 @@ async fn session_rows_round_trip_and_guard_their_identity() {
         .await
         .expect_err("absent row");
     assert!(matches!(missing, StoreError::NotFound(_)), "{missing:?}");
+
+    store.close().await.expect("close");
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn session_agent_snapshot_is_frozen_and_patch_changes_only_effective_fields() {
+    let Some(fixture) = TestSchema::create().await else {
+        return;
+    };
+    let store = fixture.store().await;
+    let mut row = session("saved", "/workspace/saved");
+    row.agent_id = "agent_saved".to_owned();
+    row.agent.name = Some("Saved".to_owned());
+    row.agent.reasoning.effort = Some(crate::domain::ReasoningEffort::High);
+    row.agent.service_tier = crate::domain::ServiceTier::Flex;
+    store
+        .swarm_upsert_session(row.clone())
+        .await
+        .expect("insert snapshot");
+    assert_eq!(
+        store.swarm_get_session("saved").await.expect("read"),
+        Some(row.clone()),
+        "identity and attributes round-trip"
+    );
+
+    let mut changed = row.clone();
+    changed.agent.name = Some("Renamed".to_owned());
+    let conflict = store
+        .swarm_upsert_session(changed)
+        .await
+        .expect_err("upsert cannot replace a frozen snapshot");
+    assert!(matches!(conflict, StoreError::Conflict(_)), "{conflict:?}");
+    assert_eq!(
+        store.swarm_get_session("saved").await.expect("read"),
+        Some(row.clone())
+    );
+
+    let replacement = vec![crate::domain::McpToolSpec::new(
+        "other",
+        "https://mcp.example.test/v2",
+    )];
+    store
+        .swarm_patch_session(SwarmSessionPatch {
+            logical_id: "saved".to_owned(),
+            model: Some("model-next".to_owned()),
+            mcp_tools: Some(replacement.clone()),
+            metadata: None,
+            prompt_cache_options: None,
+            last_activity_at: None,
+        })
+        .await
+        .expect("patch model and tools");
+    let patched = store
+        .swarm_get_session("saved")
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(patched.model.as_deref(), Some("model-next"));
+    assert_eq!(patched.mcp_tools, replacement);
+    assert_eq!(patched.agent_id, row.agent_id);
+    assert_eq!(patched.agent, row.agent);
+    assert_eq!(patched.instructions, row.instructions);
+    let resource = patched.agent_resource();
+    assert_eq!(resource.id, "agent_saved");
+    assert_eq!(resource.name.as_deref(), Some("Saved"));
+    assert_eq!(resource.model, "model-next");
+    assert_eq!(resource.tools.len(), 1);
+    assert_eq!(resource.tools[0].server_label, "other");
 
     store.close().await.expect("close");
     fixture.close().await;

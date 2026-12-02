@@ -17,13 +17,10 @@
 //!
 //! Field names follow the SDK's snake_case JSON; timestamps are Unix seconds.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::item::ItemOrder;
-use crate::domain::session::{EnvironmentRef, PromptCacheOptions, SessionStatus, SessionView};
 
 #[path = "official_time.rs"]
 mod official_time;
@@ -395,140 +392,7 @@ impl OfficialMessageItem {
     }
 }
 
-/// Minimal `AgentSession.Agent` projection: only what the gateway persists.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OfficialSessionAgent {
-    pub id: String,
-    pub model: Option<String>,
-    pub instructions: Option<String>,
-}
-
-/// Minimal `AgentSession` carried by `agent.session.idle`/`agent.session.failed`.
-///
-/// Required collections are present but empty, and `model`/`instructions` stay
-/// `null` when the deployment did not record them. The gateway never invents a
-/// model name, vault id or metadata entry.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OfficialSession {
-    pub id: String,
-    pub object: String,
-    pub status: String,
-    pub created_at: i64,
-    pub last_active_at: i64,
-    pub error: Option<String>,
-    pub agent: OfficialSessionAgent,
-    /// Official `AgentSession.environment`: the session's declared/bound
-    /// environment. Unknown stays `none` with no id -- never invented.
-    pub environment: EnvironmentRef,
-    pub metadata: BTreeMap<String, String>,
-    /// Optional in `AgentSession`; omitted entirely when the session has no
-    /// configured value instead of sending `null`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_options: Option<PromptCacheOptions>,
-    pub required_actions: Vec<Value>,
-    pub usage: Option<Value>,
-    #[serde(default)]
-    pub vault_ids: Vec<String>,
-}
-
-impl OfficialSession {
-    #[must_use]
-    pub fn new(
-        session_id: &str,
-        status: SessionStatus,
-        created_at: i64,
-        last_active_at: i64,
-        error: Option<String>,
-        model: Option<String>,
-        instructions: Option<String>,
-    ) -> Self {
-        Self {
-            id: session_id.to_owned(),
-            object: "agent.session".to_owned(),
-            status: status.as_str().to_owned(),
-            created_at,
-            last_active_at,
-            error,
-            agent: OfficialSessionAgent {
-                id: "root".to_owned(),
-                model,
-                instructions,
-            },
-            environment: EnvironmentRef::none(),
-            metadata: BTreeMap::new(),
-            prompt_cache_options: None,
-            required_actions: Vec::new(),
-            usage: None,
-            vault_ids: Vec::new(),
-        }
-    }
-
-    /// Fill the current `required_actions` snapshot.
-    #[must_use]
-    pub fn with_required_actions(mut self, required_actions: Vec<Value>) -> Self {
-        self.required_actions = required_actions;
-        self
-    }
-
-    /// Fill the persisted environment projection (`agent.session.*` snapshots).
-    #[must_use]
-    pub fn with_environment(mut self, environment: EnvironmentRef) -> Self {
-        self.environment = environment;
-        self
-    }
-
-    /// 填入持久挂载的公开 Vault ID（不代表对应资源仍存在）。
-    #[must_use]
-    pub fn with_vault_ids(mut self, vault_ids: Vec<String>) -> Self {
-        self.vault_ids = vault_ids;
-        self
-    }
-
-    /// Fill the caller's persisted metadata (`agent.session.idle/failed`).
-    #[must_use]
-    pub fn with_metadata(mut self, metadata: BTreeMap<String, String>) -> Self {
-        self.metadata = metadata;
-        self
-    }
-
-    /// Fill the persisted session-default prompt cache lifetime.
-    #[must_use]
-    pub fn with_prompt_cache_options(
-        mut self,
-        prompt_cache_options: Option<PromptCacheOptions>,
-    ) -> Self {
-        self.prompt_cache_options = prompt_cache_options;
-        self
-    }
-
-    /// Project the public `SessionView` into the official session snapshot.
-    ///
-    /// `POST /sessions?stream=true` has no store read at this layer; the create
-    /// result already carries the persisted projection. Only fields the gateway
-    /// actually recorded are copied; an unknown environment stays `none`.
-    #[must_use]
-    pub fn from_session_view(view: &SessionView) -> Self {
-        Self {
-            id: view.id.clone(),
-            object: "agent.session".to_owned(),
-            status: view.status.as_str().to_owned(),
-            created_at: view.created_at,
-            last_active_at: view.last_active_at,
-            error: view.error.clone(),
-            agent: OfficialSessionAgent {
-                id: "root".to_owned(),
-                model: view.agent.model.clone(),
-                instructions: view.agent.instructions.clone(),
-            },
-            environment: view.environment.clone(),
-            metadata: view.metadata.clone(),
-            prompt_cache_options: view.prompt_cache_options,
-            required_actions: view.required_actions.clone(),
-            usage: view.usage.clone(),
-            vault_ids: view.vault_ids.clone(),
-        }
-    }
-}
+pub use crate::domain::session_resource::OfficialSession;
 
 /// Customer-safe failure carried by the official `error` event (`SessionError`).
 ///

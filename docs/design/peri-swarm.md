@@ -15,6 +15,11 @@
 > `--ignored store::postgres`（26 项）已在临时 role/db 通过；未跑官方 SDK、SIGTERM 排空、
 > 多副本实机或部署验收。进度与缺口见
 > [active issue](../../spec/issues/2026-11-28-swarm-agents-automations-templates.md)。
+>
+> Saved Agent 会话（状态库 v4）：`swarm_sessions` 的 `agent_id`/`agent_json` 快照与
+> 11 键 `SessionAgentResource` 投影已实现，JSON 与 SSE 共用同一投影；v1/v2/v3→v4
+> 回填 `root`。真实 PostgreSQL `--ignored store::postgres`（42 项）已在临时 role/db
+> 通过。`sessions.create.agent_id`、`agent_id` 过滤与 automation 接线尚待后续切片。
 
 Peri Swarm 是服务端部署的实现主线，不是生产就绪声明：Rivet actor 接线、会话托管与沙箱编排由本 crate 唯一实现。
 早期试验性 TS 适配层（`npm-packages/peri-rivet`、`npm-packages/agent-builder`）已于
@@ -51,20 +56,21 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
 | 库 | 所有者 | 版本 | 内容 |
 | --- | --- | --- | --- |
 | Peri 会话库 | Peri 会话存储（`SessionStoreDeployment`） | `peri_store_meta.schema_version=1`，contract `peri.session.postgres/v1` | 线程、消息、MQ、workspace 登记等 Peri 事实；不得出现 `swarm_*` 对象 |
-| Swarm 状态库 | `peri-swarm`（`store::postgres::SwarmStateStore`） | `swarm_meta.version=3`，engine `postgres`，contract `peri.swarm.postgres/v1` | `swarm_sessions`、`swarm_items`、`swarm_inputs`、`swarm_bindings`、`swarm_turns`，Vault、凭据和挂载快照三表，以及 Agents、环境模板、Automations 与 Invocation 四表及索引 |
+| Swarm 状态库 | `peri-swarm`（`store::postgres::SwarmStateStore`） | `swarm_meta.version=4`，engine `postgres`，contract `peri.swarm.postgres/v1` | `swarm_sessions`（含创建时 Agent 快照 `agent_id`/`agent_json`）、`swarm_items`、`swarm_inputs`、`swarm_bindings`、`swarm_turns`，Vault、凭据和挂载快照三表，以及 Agents、环境模板、Automations 与 Invocation 四表及索引 |
 
 - 两个 DSN 都是必填且必须指向不同数据库（比较 host/port/database，忽略凭据与 query）；
   同一数据库、缺失 DSN 或任一库打不开都会让进程启动失败，不复用另一库、不降级。
 - Peri 会话库在打开时检查 PostgreSQL schema，首次写打开在事务内初始化；未知或更高版本 fail closed。
 - Swarm 状态库自带 DDL 与版本判定，初始化在一个 `pg_advisory_xact_lock` 事务里完成：
-  - 完全空的 schema：建 13 张表（含 `swarm_meta`）与 8 个显式索引，登记版本 3；
-  - v1：校验 engine/contract 和旧表必需列，拒绝接管 Vault 与 v3 同名对象；在同一锁与事务下新增 Vault 三表、v3 四表及 6 个索引，并补齐既有派生索引，核验形状后把原身份行 `version` 单步更新为 3。关闭 Vaults 或 Automations 也迁移，不支持混版滚升或在线降级；
-  - v2：核验 v2 形状与索引，拒绝接管 v3 同名对象；补 v3 四表与 5 个索引并单步更新为 3；
-  - v3：核验 13 表、8 个索引与关键约束，只修复缺失的派生索引。缺权威表、列或约束，或同名索引定义错误，均拒绝启动；
+  - 完全空的 schema：建 13 张表（含 `swarm_meta`）与 9 个显式索引，登记版本 4；
+  - v1：校验 engine/contract 和旧表必需列，拒绝接管 Vault 与 v3/v4 同名对象；在同一锁与事务下新增 Vault 三表、v3 四表及 6 个索引，补齐既有派生索引，再给 `swarm_sessions` 加 `agent_id`/`agent_json` 两列、回填 `root` 并建 v4 索引，核验形状后把原身份行 `version` 单步更新为 4。关闭 Vaults 或 Automations 也迁移，不支持混版滚升或在线降级；
+  - v2：核验 v2 形状与索引，拒绝接管 v3/v4 同名对象；补 v3 四表与 5 个索引，再执行同一 v4 迁移并单步更新为 4；
+  - v3：核验 13 表、8 个索引与关键约束，只修复缺失的派生索引；执行 v4 迁移（两列、`root` 回填、一个索引）并单步更新为 4；
+  - v4：核验 13 表、9 个索引、列类型/排序规则/非空与两条 CHECK；缺列、坏 JSON 或同名对象定义不符均拒绝启动；
   - 非空但无 `swarm_meta`：拒绝接管；命中 `peri_store_meta` 时给出「这是 Peri 会话库」
     的专门文案；
   - 版本更高或未知：`SchemaVersion{found,expected}` fail closed。
-- v3 新表统一用 Unix 秒 `BIGINT` 记录时间；`swarm_agents`、`swarm_environment_templates`、`swarm_automations` 与 `swarm_automation_invocations` 的约束见 §4.9–§4.11。迁移只读旧数据，不改既有 6+3 表列/语义，contract 仍 `peri.swarm.postgres/v1`。
+- v3 新表统一用 Unix 秒 `BIGINT` 记录时间；`swarm_agents`、`swarm_environment_templates`、`swarm_automations` 与 `swarm_automation_invocations` 的约束见 §4.9–§4.11。v4 只给 `swarm_sessions` 增加 `agent_id`/`agent_json` 两列并回填 `root`，不改既有 6+3 表的其它列/语义，contract 仍 `peri.swarm.postgres/v1`。
 - Vaults 的存储、公开投影、加密、离线维护、§4.7 HTTP 面、会话装配与 §5.5 私有桥均已在
   工作树实现并通过本机测试；未构建/启动部署栈，未做 Linux、真实 provider 或 TLS 验收，
   生产开关默认关闭（§8 第 17–20 项）。凭据与挂载快照分别绑定不同 AAD；启动启用时及每次
@@ -192,6 +198,13 @@ actor）→ 进程内 Peri ACP Host。Hosted 工具经远程 workspace MCP 使�
 - `agent_id` 过滤按网关唯一的根 agent 约定：所有会话的根 agent 都是 `root`
   （与官方 turn/session 帧的 `agent.id` 相同），因此 `agent_id=root` 返回全部，
   其他值返回空页而不是静默忽略。
+- 每个会话行持久化创建时解析的 Agent 快照：`swarm_sessions.agent_id` 是身份，
+  `agent_json` 只存 `name/reasoning/text/service_tier/multi_agent/compaction/experimental`，
+  而 `model`/`instructions`/`mcp_json` 仍是各自列的唯一存储。官方 `agent` 资源
+  （`id,name,model,reasoning,text,service_tier,instructions,tools,multi_agent,compaction,experimental`
+  共 11 键）只从该行投影，JSON 与 SSE 共用同一函数；工具只回显公开传输与
+  `allowed_tools`，不回显 headers、凭据或审批声明。v4 之前的行回填 `root`，
+  注册表后续改名或删除不改变已建会话。
 - `sessions.update` 以官方 `SessionUpdateParams` 为输入：`agent.model` 写 `model`
   （官方 model 是 string；显式 `null` 返回 `400 invalid_request`，
   `details.field="agent.model"`），`agent.tools` 走与 create 相同的 MCP 规范化
@@ -1362,7 +1375,7 @@ PostgreSQL：
   上限不是预留，`min_connections(0)` 使空闲池回落到 0；重连沿用打开时的策略。
   安装了共享句柄的部署中，`sessions.subagents` 的冷 actor 读取也复用该门面，不会按
   actor 另开池；未安装共享句柄的独立/本地部署才走 `SubagentReader` 的惰性只读打开。
-- 状态库首次启动自动建表并登记 v3，已有 PostgreSQL v1/v2 按 §2 事务单步升级；engine
+- 状态库首次启动自动建表并登记 v4，已有 PostgreSQL v1/v2/v3 按 §2 事务单步升级；engine
   `postgres` 与 contract `peri.swarm.postgres/v1` 不变。误指 Loom/SQLite 文件或会话库会
   显式失败。
 - 从 Loom 割接不做自动迁移，网关不读取旧库文件；需要保留旧状态库内容时停写后取只读

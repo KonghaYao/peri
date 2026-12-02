@@ -31,8 +31,8 @@ fn placeholders(sql: &str) -> Vec<u32> {
 /// `(name, statement, bind_count)` for every static statement.
 fn statements() -> Vec<(&'static str, &'static str, usize)> {
     vec![
-        ("UPSERT_SESSION", UPSERT_SESSION_SQL, 14),
-        ("INSERT_SESSION", INSERT_SESSION_SQL, 14),
+        ("UPSERT_SESSION", UPSERT_SESSION_SQL, 16),
+        ("INSERT_SESSION", INSERT_SESSION_SQL, 16),
         ("SELECT_SESSION", SELECT_SESSION_SQL, 1),
         ("UPDATE_SESSION", UPDATE_SESSION_SQL, 4),
         ("PATCH_SESSION", PATCH_SESSION_SQL, 11),
@@ -139,6 +139,21 @@ fn the_session_identity_guard_compares_root_and_cwd() {
     assert!(UPSERT_SESSION_SQL
         .contains("WHERE swarm_sessions.root_session_id = excluded.root_session_id"));
     assert!(UPSERT_SESSION_SQL.contains("AND swarm_sessions.cwd = excluded.cwd"));
+    // The v4 snapshot is frozen: an upsert may refresh mutable fields only when
+    // the identity and the whole persisted snapshot still agree.
+    assert!(UPSERT_SESSION_SQL.contains("agent_id, agent_json"));
+    assert!(UPSERT_SESSION_SQL.contains("AND swarm_sessions.agent_id = excluded.agent_id"));
+    assert!(UPSERT_SESSION_SQL.contains("AND swarm_sessions.agent_json = excluded.agent_json"));
+    assert!(UPSERT_SESSION_SQL.contains("swarm_sessions.model IS NOT DISTINCT FROM excluded.model"));
+    assert!(UPSERT_SESSION_SQL
+        .contains("swarm_sessions.instructions IS NOT DISTINCT FROM excluded.instructions"));
+    assert!(UPSERT_SESSION_SQL
+        .contains("swarm_sessions.mcp_json IS NOT DISTINCT FROM excluded.mcp_json"));
+    assert!(INSERT_SESSION_SQL.contains("agent_id, agent_json"));
+    assert!(SELECT_SESSION_SQL.contains("agent_id, agent_json"));
+    for order in [ItemOrder::Asc, ItemOrder::Desc] {
+        assert!(session_list_sql(order, 0).contains("agent_id, agent_json"));
+    }
     // The plain insert has no conflict clause: a duplicate identity is a Conflict.
     assert!(!INSERT_SESSION_SQL.contains("ON CONFLICT"));
 }

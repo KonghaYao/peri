@@ -146,6 +146,8 @@ async fn postgres_carries_peri_session_history_mq_and_separate_swarm_state() {
             model: Some("stub-model".to_owned()),
             instructions: Some("state store run".to_owned()),
             mcp_tools: declared_mcp.clone(),
+            agent_id: "root".to_owned(),
+            agent: peri_swarm::domain::SessionAgentAttributes::default(),
             metadata: Default::default(),
             prompt_cache_options: None,
             environment: EnvironmentRef::none(),
@@ -451,6 +453,8 @@ async fn postgres_carries_peri_session_history_mq_and_separate_swarm_state() {
             model: Some("stub-model".to_owned()),
             instructions: Some("state swarm rows".to_owned()),
             mcp_tools: declared_mcp.clone(),
+            agent_id: "root".to_owned(),
+            agent: peri_swarm::domain::SessionAgentAttributes::default(),
             metadata: Default::default(),
             prompt_cache_options: None,
             environment: EnvironmentRef {

@@ -30,6 +30,8 @@ fn session_row(tools: Vec<McpToolSpec>) -> SwarmSessionRow {
         model: None,
         instructions: None,
         mcp_tools: tools,
+        agent_id: "root".to_owned(),
+        agent: crate::domain::SessionAgentAttributes::default(),
         environment: crate::domain::EnvironmentRef::none(),
         metadata: Default::default(),
         prompt_cache_options: None,

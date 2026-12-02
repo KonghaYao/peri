@@ -214,6 +214,8 @@ pub(super) fn session(logical_id: &str, cwd: &str) -> SwarmSessionRow {
         model: Some("stub-model".to_owned()),
         instructions: Some("be concise".to_owned()),
         mcp_tools: vec![McpToolSpec::new("deepwiki", "https://mcp.example.test/mcp")],
+        agent_id: "root".to_owned(),
+        agent: crate::domain::SessionAgentAttributes::default(),
         environment: EnvironmentRef::none(),
         metadata: BTreeMap::from([("tenant".to_owned(), "acme".to_owned())]),
         prompt_cache_options: None,
