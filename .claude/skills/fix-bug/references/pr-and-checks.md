@@ -26,7 +26,7 @@
 
 ## 关联
 
-- 本地问题记录：`spec/issues/YYYY-MM-DD-p1-<slug>.md`（如有）
+- 关联 GitHub Issue：#<编号>（如有；没有关联议题时省略本节）
 ```
 
 ## 等待 CI

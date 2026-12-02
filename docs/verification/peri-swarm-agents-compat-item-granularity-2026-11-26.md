@@ -5,7 +5,7 @@
 > 不构成验收。证据来自实施/部署报告与其中引用的 `/tmp` 回执，本轮未重跑部署。
 >
 > 相关契约：[事件日志与续读](../design/61-swarm-managed-api.md#事件日志与续读)；
-> [active spec](../../spec/issues/2026-11-26-swarm-event-log-granularity.md)。
+> [当时的事件日志设计记录](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/spec/issues/2026-11-26-swarm-event-log-granularity.md)。
 > C=2 官方文本 delta 的验收见[官方文本 delta 验收](peri-swarm-official-text-delta-2026-11-26.md)。
 
 ## 1. 基线与范围
@@ -72,7 +72,7 @@
 ### 2.4 粒度对比
 
 同一部署在改动前测得约 **930 行/turn**（2 会话、4 turn，逐 chunk 落库；见
-[active spec](../../spec/issues/2026-11-26-swarm-event-log-granularity.md) §2）。该数字是
+[当时的事件日志设计记录](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/spec/issues/2026-11-26-swarm-event-log-granularity.md) §2）。该数字是
 **先前测量**，prompt、模型与会话数与本次不同，不是受控对照；本次单 turn 的 3 行也不能
 外推到其他 prompt 或模型。可比较的只有同一事实：新写入不再为每个 chunk 分配 `seq`。
 

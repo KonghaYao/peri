@@ -6,9 +6,8 @@
 # 走完整验证，不需要额外规则。
 #
 # 白名单刻意不用 `**/*.md` 全局匹配：crate 内的 `descriptions/*.md`、`SKILL.md`
-# 等是 `include_str!` 的构建输入，改它们必须触发验证。白名单只列经核实「CI 不读」
-# 的路径（本仓库 CI 步骤只读 Cargo 工程、scripts/import-exemptions.conf 与
-# patches/，没有 include_str!/build.rs 读 docs、spec 或根目录文档）。
+# 等是 `include_str!` 的构建输入，改它们必须触发验证。白名单限于独立的文档路径，
+# 这些文档由文档门禁校验。
 #
 # 用法: ci-classify-changes.sh [--full REASON]
 #
@@ -53,7 +52,6 @@ docs_only_patterns=(
     '^LICENSE$'
     '^\.github/README\.md$'
     '^docs/'
-    '^spec/'
 )
 
 # ─── 解析 base 版本并取一份 `git diff --name-status -M -z` 输出 ──────────────

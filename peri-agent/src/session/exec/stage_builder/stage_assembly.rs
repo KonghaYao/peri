@@ -202,7 +202,7 @@ pub struct AgentComponents {
 //
 // 有 SessionManager 的路径（TUI/stdio）：cron bridge 由
 // `SessionManager::cron_bridge_for` 在 AcpSession 上懒启动（session 级，
-// 跨 turn 存活，见 spec/issues/2026-08-04-cron-trigger-lost-after-turn-error.md），
+// 跨 turn 存活），
 // 本函数不再挂载 turn 级 CronOwner——经注入的 `launch_cron_bridge` 触发。
 //
 // 仅 print 模式（-p，无 SessionManager）走本函数的 turn 级挂载：

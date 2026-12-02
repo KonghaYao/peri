@@ -1,6 +1,6 @@
 # Peri Swarm `requires_action` 实现验收（2026-11-21）
 
-- 设计契约：`spec/issues/2026-11-21-peri-swarm-requires-action-design.md`（修订 4，已批准）。
+- 验收采用[当时批准的修订 4](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/spec/issues/2026-11-21-peri-swarm-requires-action-design.md)；现行契约见[会话审批投影](../design/61-swarm-managed-api.md#会话投影)。
 - 实现基线：`deca51f44`（分支 `feat/swarm-requires-action`，隔离 worktree）。
 - 复验返修基线：`ba52f5c4d`；§1.6、§3 与 §4 的返修结论针对五类复验问题，
   §2 的计数是返修后的最终状态。

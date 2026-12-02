@@ -5,7 +5,7 @@
 
 范围：基线跟踪的根 Markdown、全部 docs Markdown、npm 包文档、两层内 crate/MCP README 与构建指引；
 包含声明权威的设计，也登记参考、代码索引、证据以防其被误用为权威。
-旧过程 `spec/issues/` 由活跃工单与 Git 历史管理，不将所有历史叙事提升成契约。
+进行中的工作由 [GitHub Issues](https://github.com/KonghaYao/peri/issues) 跟踪。已退出的实施记录可按提交检索，运行结论仍以有基线的验收记录为准。
 表中「文档」显示基线时的仓库路径，链接指向当前正文；后续重编文件名只更新链接目标。处置与理由记录盘点当时的结论。已经移除的文件保留原路径和删除说明；盘点后删除的条目注明关联工单。新功能表与验收映射不属于基线旧文档清单。
 
 契约唯一位置：长期不变量归 standards，各领域具体方案归 design/包内 DESIGN；
@@ -106,7 +106,7 @@
 | [docs/standards/testing.md](../standards/testing.md) | 保留 | 保留「Perihelion 测试规范」长期规则及 Verify；功能登记不复制该契约。 |
 | [docs/standards/tui-environment-variables.md](../standards/tui-environment-variables.md) | 保留 | 保留「TUI 环境变量控制表」长期规则及 Verify；功能登记不复制该契约。 |
 | [docs/standards/tui.md](../standards/tui.md) | 保留 | 保留「TUI 规则」长期规则及 Verify；功能登记不复制该契约。 |
-| [docs/verification/benchmarks/README.md](benchmarks/README.md) | 保留 | 「验证基准」是限定基线的证据/用例，不作为新能力规范。 |
+| `docs/verification/benchmarks/README.md`（基线中的历史路径） | 删除 | 唯一条目依赖随 #613 退役的 WASM 宿主，已移除失效的复测入口；[原始容量结果与采样口径](benchmarks/sdk-wasm-capacity.md) 保留。 |
 | [docs/verification/benchmarks/sdk-wasm-capacity.md](benchmarks/sdk-wasm-capacity.md) | 保留 | 「SDK WASM Agent 容量基准（1 GiB 宿主 RSS）」是限定基线的证据/用例，不作为新能力规范。 |
 | [docs/verification/history-v2-acceptance.md](history-v2-acceptance.md) | 保留 | 「History V2 验收与发布说明」是限定基线的证据/用例，不作为新能力规范。 |
 | [docs/verification/tui-integration-cases/01-session.md](tui-integration-cases/01-session.md) | 保留 | 「启动与会话」是限定基线的证据/用例，不作为新能力规范。 |
@@ -144,7 +144,7 @@
 | `npm-packages/peri-rivet/README.md`（基线中的历史路径） | 删除 | 同包随适配层移除（2026-11-22）。 |
 | `npm-packages/peri-rivet/docs/custom-runtime.md`（基线中的历史路径） | 删除 | 同包随适配层移除（2026-11-22）。 |
 | [npm-packages/peri-sandbox/COMPATIBILITY.md](../../npm-packages/peri-sandbox/COMPATIBILITY.md) | 保留 | 「Compatibility and validation ledger」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
-| [npm-packages/peri-sandbox/MCP-TOOL-TEST-ISSUES.md](../../npm-packages/peri-sandbox/MCP-TOOL-TEST-ISSUES.md) | 保留 | 「peri-sandbox MCP 工具测试问题报告」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
+| `npm-packages/peri-sandbox/MCP-TOOL-TEST-ISSUES.md`（基线中的历史路径） | 删除 | 旧多实例 daemon 已退役。[2026-10-27 现场原件](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/npm-packages/peri-sandbox/MCP-TOOL-TEST-ISSUES.md) 保留 P3 越界写错误未提示允许目录的观察，现行实现未复核此项。[单实例验证](../../npm-packages/peri-sandbox/COMPATIBILITY.md) 记录新接口的实测范围。 |
 | [npm-packages/peri-sandbox/README.md](../../npm-packages/peri-sandbox/README.md) | 保留 | 「peri-sandbox」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [npm-packages/peri-sandbox/peri-sandbox-design.md](../../npm-packages/peri-sandbox/peri-sandbox-design.md) | 保留 | 「peri-sandbox 设计（单实例）」在原包维护专属边界，不复制到中央控制表。 |
 | [patches/README.md](../../patches/README.md) | 保留 | 「固定第三方补丁」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
@@ -155,10 +155,4 @@
 | [side-projects/daytona/README.md](../../side-projects/daytona/README.md) | 保留 | 「peri-sandbox」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [side-projects/peri-db-viewer/README.md](../../side-projects/peri-db-viewer/README.md) | 保留 | 「Peri DB Viewer」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 
-补充处置（原盘点范围外、因导航修复实际修改的 active spec）：
-
-| 文档 | 处置 | 理由与结果 |
-| --- | --- | --- |
-| [spec/issues/2026-11-01-thread-mq-implementation.md](../../spec/issues/2026-11-01-thread-mq-implementation.md) | 改写 | 修复两处 Thread MQ 相对链接，不改变实施状态或验收声明。 |
-
-新增 `spec/issues/2026-11-18-session-durability-verification.md` 接收设计中的实施顺序与历史 SQL 仿真记录；这些历史验证本轮未重跑。
+当时的补充处置包括修正 Thread MQ 实施记录的两处链接，并分离会话持久化的实施顺序与历史 SQL 仿真记录。原始出处见 [#446 盘点快照](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/docs/verification/authority-inventory-446.md)。现行契约见 [Thread MQ](../design/14-thread-mq.md) 和[会话持久化](../design/17-session-durability.md)；上述仿真未在本次清理中重跑。

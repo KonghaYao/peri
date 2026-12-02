@@ -288,8 +288,7 @@ pub fn ModelQuickSwitchPopup(mut hooks: Hooks) -> impl Into<AnyElement<'static>>
     });
 
     // ── 鼠标 hover + 点击（Global scope，确保弹窗打开时事件可达）──
-    // hover 仅在行号变化时写选中（避免 Moved 高频事件触发无谓重渲染，
-    // 见 spec/archive-issues/tui-message-area/2026-07-05-mouse-move-cpu-spike）。
+    // hover 仅在行号变化时更新选中项，避免 Moved 高频事件触发无谓重渲染。
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
         if let Event::Mouse(mouse) = event {
             // 被其他前景层遮挡时让路（防御性：遮挡判定集中见 kit/mouse_router.rs）。

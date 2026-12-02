@@ -28,6 +28,6 @@
 | 输入冲突或不可应用 | failed，保留原因 | 保持当前状态 |
 | 上游限流或暂时不可用 | 释放 lease 后重试；超出预算才 failed | 保持当前状态 |
 
-调度行锁与投递 lease 只覆盖本表的抢占；不能提供会话执行的跨宿主停止证明。交互式保存 Agent 的双库重开已验证；automation 加双库的完整投递仍需独立验收。[会话快照证据](../verification/peri-swarm-agent-sessions-v4.md)。其他部署级验证和故障场景见 [注册表与调度验收](../../spec/issues/2026-11-28-swarm-agents-automations-templates.md)。
+调度行锁与投递 lease 只覆盖本表的抢占；不能提供会话执行的跨宿主停止证明。交互式保存 Agent 的双库重开已验证；automation 加双库的完整投递仍需独立验收。[会话快照证据](../verification/peri-swarm-agent-sessions-v4.md)。其他部署级验证和故障场景见 [托管部署验收边界](../verification/feature-acceptance.md#历史记录的验收边界)。
 
 [返回 60 Swarm 托管宿主](60-swarm-host.md) · [设计目录](README.md)

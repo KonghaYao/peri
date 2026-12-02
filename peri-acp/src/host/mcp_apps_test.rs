@@ -316,9 +316,7 @@ async fn invoke_unknown_session_fails_closed() {
 /// **走到 relay 执行面**：第一次取到 relay 的真实回执，第二次的拒绝来自 relay 自己的
 /// 错误面（`upstream_protocol_error`），而不是任何「会话忙」门（那才会是 `policy_denied`）。
 ///
-/// 「prompt 真在飞」这一事实在删除后不再是本面的输入（读 `cancel_token` 的代码已随
-/// R8 消失），因此本用例无法在本层设置它；该场景的证据缺口见
-/// `spec/issues/2026-10-12-mcp-apps-redesign/implementation-log.md` 的「4b 批 G」。
+/// 该方法不读取 prompt 的 cancel_token，因此此层用例只覆盖会话准入。
 #[tokio::test]
 async fn invoke_is_admitted_without_session_busy_refusal() {
     let connection = enabled_connection();

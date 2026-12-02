@@ -1,6 +1,6 @@
 //! HumanInTheLoopMiddleware — 提问通道（"人在环"的主动提问路径）。
 //!
-//! 2026-08-15 职责拆分（`spec/issues/2026-08-15-permission-hitl-split.md`）：
+//! 主动提问与工具审批分开：
 //! 原审批职责（`before_tool` 钩子 + `PermissionMode` + `AutoClassifier` +
 //! `10_hitl` 段落）移交 `PermissionMiddleware`（`crate::permission`）；本
 //! middleware 接管旧名 `HumanInTheLoopMiddleware`，专司人机交互的**提问**
