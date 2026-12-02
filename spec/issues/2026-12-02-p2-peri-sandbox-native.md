@@ -1,6 +1,6 @@
 # P2：peri-sandbox 原生化（普通 TCP 服务先行）
 
-**状态**：任务契约，S1 实施中；切片 S2–S6 未开始。
+**状态**：任务契约；S1 已实现（PR [#660](https://github.com/KonghaYao/peri/pull/660)，draft），S2–S6 未开始。
 **创建日期**：2026-12-02。**优先级**：P2。**类型**：能力迁移（Bun 服务 → 同仓 Rust 二进制）。
 **来源**：TiboDots 交接计划（`/tmp/peri-sandbox-plan.md`，基线 `b6e844f3`）与
 Rust 设计 `.peri/plans/peri-sandbox-native-service.md`（工作笔记，不入库）。
