@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Negative fixtures for feature/acceptance validation; no repository mutation."""
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+
+# Git exports GIT_DIR/GIT_INDEX_FILE to hooks. In a linked worktree those point at
+# the real repository, so temp-repo fixtures must not inherit them.
+for _key in [key for key in os.environ if key.startswith("GIT_")]:
+    del os.environ[_key]
 
 spec = importlib.util.spec_from_file_location("catalog", Path(__file__).with_name("check-feature-catalog.py"))
 guard = importlib.util.module_from_spec(spec)

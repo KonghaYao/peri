@@ -89,13 +89,16 @@ if [[ -z "$python_bin" ]]; then
 fi
 cargo_crate_dir="$crate_dir"
 cargo_config_file="$config_file"
+srt_patch_file="$repo_root/patches/srt-0.0.83-vault-masked-headers.patch"
+srt_source="$(bash "$repo_root/scripts/prepare-peri-srt-patch.sh" "$repo_root" "$(sha256_file "$srt_patch_file")" "$python_bin")"
 if command -v cygpath >/dev/null 2>&1; then
     cargo_crate_dir="$(cygpath -w "$crate_dir")"
     # Git Bash launches a native cargo.exe, which needs the config path in the
     # same Windows form as the patched crate paths inside that config.
     cargo_config_file="$(cygpath -w "$config_file")"
+    srt_source="$(cygpath -w "$srt_source")"
 fi
-"$python_bin" - "$cargo_crate_dir" "$config_file" <<'PY'
+"$python_bin" - "$cargo_crate_dir" "$config_file" "$srt_source" <<'PY'
 import json
 import pathlib
 import sys
@@ -103,6 +106,9 @@ import sys
 pathlib.Path(sys.argv[2]).write_text(
     '[patch.crates-io]\n'
     + 'rmcp = { path = ' + json.dumps(sys.argv[1]) + ' }\n'
+    + '[patch."https://github.com/KonghaYao/sandbox-runtime-rs.git"]\n'
+    + 'srt-core = { path = ' + json.dumps(sys.argv[3] + '/crates/srt-core') + ' }\n'
+    + 'srt-proxy = { path = ' + json.dumps(sys.argv[3] + '/crates/srt-proxy') + ' }\n'
 )
 PY
 

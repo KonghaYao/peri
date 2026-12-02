@@ -42,7 +42,7 @@ pub(super) async fn runtime_config(
             .as_ref()
             .and_then(|sandbox| sandbox.token.as_deref())
             .ok_or(ConfigError::MissingEnv(crate::config::BUN_TOKEN_ENV))?;
-        let bridge = crate::sandbox::vault::BunVaultClient::new(path, bearer)
+        let bridge = crate::sandbox::vault::NativeVaultClient::new(path, bearer)
             .and_then(|client| client.writer())
             .map_err(|_| bridge_unavailable())?;
         bridge.probe().await.map_err(|_| bridge_unavailable())?;
@@ -62,9 +62,9 @@ pub(super) async fn runtime_config(
 
 #[cfg(unix)]
 fn socket_path() -> PathBuf {
-    std::env::var_os("PERI_SWARM_BUN_VAULT_SOCKET")
+    std::env::var_os(peri_sandbox_protocol::VAULT_SOCKET_ENV)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/run/peri-vault/v.sock"))
+        .unwrap_or_else(|| PathBuf::from(peri_sandbox_protocol::VAULT_DEFAULT_SOCKET))
 }
 
 #[cfg(unix)]
@@ -112,7 +112,7 @@ pub async fn vault_drain_from_env(id: &crate::domain::LogicalId) -> Result<(), M
             .ok()
             .map(zeroize::Zeroizing::new)
             .ok_or(ConfigError::MissingEnv(crate::config::BUN_TOKEN_ENV))?;
-        let bridge = crate::sandbox::vault::BunVaultClient::new(path, &bearer)
+        let bridge = crate::sandbox::vault::NativeVaultClient::new(path, &bearer)
             .map_err(|_| MaintenanceError::Drain("私有桥配置不可用"))?;
         let raw = std::env::var(STATE_STORE_ENV)
             .ok()

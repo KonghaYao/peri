@@ -280,7 +280,11 @@ impl SwarmService for AcpSwarmService {
                             .close_best_effort(&workspace.logical_env_id, "create_session_cleanup")
                             .await;
                     } else {
-                        match self.store.swarm_get_session(command.logical_id.as_str()).await {
+                        match self
+                            .store
+                            .swarm_get_session(command.logical_id.as_str())
+                            .await
+                        {
                             Ok(Some(row))
                                 if row.environment.id.as_deref()
                                     == Some(workspace.logical_env_id.as_str()) =>
@@ -676,6 +680,9 @@ impl SwarmService for AcpSwarmService {
             self.ensure_live(logical_id).await?;
             let runtime = self.runtime(logical_id)?;
             runtime.ready_for_input().await?;
+            if runtime.vault.is_none() {
+                self.wake_native_workspace(&row).await?;
+            }
             Some(runtime)
         } else {
             self.sessions.lock().get(logical_id.as_str()).cloned()

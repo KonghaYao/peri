@@ -1,0 +1,474 @@
+{
+  "version": 1,
+  "source": "recorded from npm-packages/peri-sandbox/src/swarm/server.ts (Bun 1.4.4)",
+  "fallbackHost": "127.0.0.1:8081",
+  "normalization": {
+    "root": "<root>",
+    "origin": "<origin>",
+    "timestamp": "<timestamp>",
+    "runId": "<runId>"
+  },
+  "stoppedBindings": [
+    {
+      "logicalEnvId": "env-stopped",
+      "runId": "run_aaaaaaaaaaaaaaaaaaaaaaaa",
+      "lastUsedAt": "2026-12-02T00:00:00.000Z"
+    }
+  ],
+  "workspaces": {
+    "env-files": {
+      "files": [
+        {
+          "path": "a.txt",
+          "contents": "a"
+        },
+        {
+          "path": "b.txt",
+          "contents": "bb"
+        },
+        {
+          "path": "c.txt",
+          "contents": "ccc"
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "healthz",
+      "request": {
+        "method": "GET",
+        "path": "/healthz"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "name": "reserve-lazy",
+      "request": {
+        "method": "POST",
+        "path": "/v1/sandboxes",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "logicalEnvId": "env-reserve",
+          "lazy": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "sandbox": {
+            "logicalEnvId": "env-reserve",
+            "sandboxId": "sbx_6c726d09bc0bf8238b521322c6d37089",
+            "state": "reserved",
+            "runId": null,
+            "workspacePath": "<root>/sbx_6c726d09bc0bf8238b521322c6d37089/workspace",
+            "mcpUrl": "<origin>/sandboxes/env-reserve/mcp",
+            "lastUsedAt": "<timestamp>",
+            "lastError": null,
+            "providerVersion": null
+          }
+        }
+      }
+    },
+    {
+      "name": "describe-reserved",
+      "prepare": [
+        "reserve:env-reserve"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/v1/sandboxes/env-reserve"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "sandbox": {
+            "logicalEnvId": "env-reserve",
+            "sandboxId": "sbx_6c726d09bc0bf8238b521322c6d37089",
+            "state": "reserved",
+            "runId": null,
+            "workspacePath": "<root>/sbx_6c726d09bc0bf8238b521322c6d37089/workspace",
+            "mcpUrl": "<origin>/sandboxes/env-reserve/mcp",
+            "lastUsedAt": "<timestamp>",
+            "lastError": null,
+            "providerVersion": null
+          }
+        }
+      }
+    },
+    {
+      "name": "describe-stopped",
+      "request": {
+        "method": "GET",
+        "path": "/v1/sandboxes/env-stopped"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "sandbox": {
+            "logicalEnvId": "env-stopped",
+            "sandboxId": "sbx_8bacc5d2b17806a8f70db3a41c3ebf40",
+            "state": "stopped",
+            "runId": "<runId>",
+            "workspacePath": "<root>/sbx_8bacc5d2b17806a8f70db3a41c3ebf40/workspace",
+            "mcpUrl": null,
+            "lastUsedAt": "<timestamp>",
+            "lastError": null,
+            "providerVersion": null
+          }
+        }
+      }
+    },
+    {
+      "name": "describe-unknown",
+      "request": {
+        "method": "GET",
+        "path": "/v1/sandboxes/env-missing"
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "sandbox_not_found",
+            "message": "sandbox is not running."
+          }
+        }
+      }
+    },
+    {
+      "name": "sandboxes-method-not-allowed",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/sandboxes"
+      },
+      "response": {
+        "status": 405,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "allow": "POST"
+        },
+        "json": {
+          "error": {
+            "code": "method_not_allowed",
+            "message": "method not allowed."
+          }
+        }
+      }
+    },
+    {
+      "name": "route-not-found",
+      "request": {
+        "method": "GET",
+        "path": "/nope"
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "not_found",
+            "message": "route not found."
+          }
+        }
+      }
+    },
+    {
+      "name": "invalid-body",
+      "request": {
+        "method": "POST",
+        "path": "/v1/sandboxes",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": []
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "invalid_request",
+            "message": "request body must be a JSON object."
+          }
+        }
+      }
+    },
+    {
+      "name": "invalid-logical-env-id",
+      "request": {
+        "method": "POST",
+        "path": "/v1/sandboxes",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "logicalEnvId": "-bad",
+          "lazy": true
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "invalid_logical_env_id",
+            "message": "logicalEnvId must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}."
+          }
+        }
+      }
+    },
+    {
+      "name": "vault-id",
+      "request": {
+        "method": "POST",
+        "path": "/v1/sandboxes",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "logicalEnvId": "env_vlt_conformance",
+          "lazy": true
+        }
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "vault_route_unavailable",
+            "message": "vault environments are only reachable over the private vault socket."
+          }
+        }
+      }
+    },
+    {
+      "name": "unauthorized",
+      "server": {
+        "token": "conformance-token"
+      },
+      "request": {
+        "method": "GET",
+        "path": "/v1/sandboxes/env-reserve"
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "unauthorized",
+            "message": "missing or invalid bearer token."
+          }
+        }
+      }
+    },
+    {
+      "name": "write-envelope",
+      "prepare": [
+        "reserve:env-write"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/sandboxes/env-write/files",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "path": "/workspace/hello.txt",
+          "data": "aGVsbG8="
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "file": {
+            "path": "/workspace/hello.txt",
+            "sizeBytes": 5
+          }
+        }
+      }
+    },
+    {
+      "name": "write-declared-body-too-large",
+      "prepare": [
+        "reserve:env-write"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/sandboxes/env-write/files",
+        "headers": {
+          "content-type": "application/json",
+          "content-length": "12582913"
+        }
+      },
+      "response": {
+        "status": 413,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "file_too_large",
+            "message": "request body exceeds 12582912 bytes."
+          }
+        }
+      }
+    },
+    {
+      "name": "files-list-page-1",
+      "prepare": [
+        "reserve:env-files",
+        "tree:env-files"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/v1/sandboxes/env-files/files?order=asc&limit=2"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "data": [
+            {
+              "path": "/workspace/a.txt",
+              "sizeBytes": 1
+            },
+            {
+              "path": "/workspace/b.txt",
+              "sizeBytes": 2
+            }
+          ],
+          "hasMore": true,
+          "next": "eyJ2IjoxLCJvIjoiYXNjIiwiYSI6Ii93b3Jrc3BhY2UvYi50eHQifQ"
+        }
+      }
+    },
+    {
+      "name": "files-list-page-2",
+      "prepare": [
+        "reserve:env-files",
+        "tree:env-files"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/v1/sandboxes/env-files/files?order=asc&limit=2&page=eyJ2IjoxLCJvIjoiYXNjIiwiYSI6Ii93b3Jrc3BhY2UvYi50eHQifQ"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "data": [
+            {
+              "path": "/workspace/c.txt",
+              "sizeBytes": 3
+            }
+          ],
+          "hasMore": false,
+          "next": null
+        }
+      }
+    },
+    {
+      "name": "files-method-not-allowed",
+      "request": {
+        "method": "DELETE",
+        "path": "/v1/sandboxes/env-files/files"
+      },
+      "response": {
+        "status": 405,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "allow": "GET, POST"
+        },
+        "json": {
+          "error": {
+            "code": "method_not_allowed",
+            "message": "method not allowed."
+          }
+        }
+      }
+    },
+    {
+      "name": "files-invalid-order",
+      "prepare": [
+        "reserve:env-files"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/v1/sandboxes/env-files/files?order=sideways"
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "invalid_request",
+            "message": "order must be asc or desc."
+          }
+        }
+      }
+    },
+    {
+      "name": "files-invalid-cursor",
+      "prepare": [
+        "reserve:env-files"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/v1/sandboxes/env-files/files?page=not-a-cursor"
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "invalid_request",
+            "message": "page must be a cursor returned by a previous list."
+          }
+        }
+      }
+    }
+  ]
+}

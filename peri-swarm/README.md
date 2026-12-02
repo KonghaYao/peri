@@ -66,7 +66,8 @@ Rust 二进制必须经补丁脚本构建；直接 `cargo run -p peri-swarm` 会
 | `PERI_SWARM_SSE_HEARTBEAT_MS` | 否 | `src/config.rs::parse_sse_heartbeat`（bootstrap 调用）→ `src/http/handlers.rs` / `src/http/sse.rs` | `1..=600000`，默认 `15000`；非法值启动失败 |
 
 Vaults 另读 `PERI_SWARM_VAULTS_ENABLED`、`PERI_SWARM_VAULT_KEY_ENV`、
-`PERI_SWARM_BUN_VAULT_SOCKET` 与 `PERI_SWARM_VAULT_TLS_CERT_FILE`/`_KEY_FILE`；离线维护
+`PERI_SANDBOX_VAULT_SOCKET`（Rust 网关与 `vault-drain`；Bun 服务自身读
+`PERI_SWARM_BUN_VAULT_SOCKET`）与 `PERI_SWARM_VAULT_TLS_CERT_FILE`/`_KEY_FILE`；离线维护
 另用 `PERI_SWARM_VAULT_NEXT_KEY_ENV`。有效值、默认名与消费入口以
 [环境变量标准](../docs/standards/environment-variables.md#swarm-vaults) 为准；密钥值
 只注入维护进程或网关，不写入本文、Compose 渲染结果或诊断输出。
@@ -280,7 +281,7 @@ export PERI_SWARM_BUN_TOKEN='<与 Bun 相同的 token>'
 离线排空步骤：
 
 1. 冻结写入和自动重启，确认所有 Swarm 网关、副本及拥有该会话的 actor/宿主进程均已退出，旧 ACP host 和 reader 无存活句柄。不要混跑旧版或其他不参加锁协议的进程。保留 Bun 私桥、原预留、工作区和 v2 状态库；从停写到命令结束，所有参与者必须看到同一稳定的 socket 父目录 inode，不更换目录或卷。目录锁只排斥使用同一 inode 的合规 writers，不能代替进程退出核验。
-2. 在可访问私桥的同 UID 维护进程中，注入 `PERI_SWARM_STATE_STORE`、`PERI_SWARM_BUN_TOKEN` 和与 Bun 一致的 `PERI_SWARM_BUN_VAULT_SOCKET`，运行 `peri-swarm vault-drain <logical-id>`。命令不启动网关、Rivet 或 ACP，不需要主密钥、会话库或普通 TCP 桥地址，也不迁移库。
+2. 在可访问私桥的同 UID 维护进程中，注入 `PERI_SWARM_STATE_STORE`、`PERI_SWARM_BUN_TOKEN` 和指向 Bun 同一私桥的 `PERI_SANDBOX_VAULT_SOCKET`，运行 `peri-swarm vault-drain <logical-id>`。命令不启动网关、Rivet 或 ACP，不需要主密钥、会话库或普通 TCP 桥地址，也不迁移库。
 3. 命令在独占目录锁内撤销旧许可，按原预留回读同 boot 的停止状态，确认没有 run、未终态操作或活动代理/hold；再结清孤儿审批，把未结 turn 写为失败终态并回读。只有确认后才把会话恢复到可重新装配的状态；原 root、工作区和挂载 `generation` 不变。收到成功确认后才恢复受理；若报错、结果不明、私桥不能证明上一 boot 停止或原预留已非 Live，保持停写和隔离，先核对状态，不手改记录、删除工作区或改走普通 sandbox。
 
 **D4 Bun 重启后的平台证明**：`bootId` 是操作登记周期，`fenceEpoch` 在周期内撤销旧许可但不清表，`generation` 是状态库中的挂载代。Bun 重启后的空表不证明旧 run 已停；必须同时保留同一 sandbox 根的 `vault-scope` 与 `vault-reservations.json`，并由 provider 确认全部旧范围已停止，才能重新受理。缺失其一、范围变更或仍有存活进程时，不要伪造身份文件或新建预留绕过停用。当前仅 Linux process-group provider 可用受委派的 cgroup v2 确认（须支持 `cgroup.kill`）；macOS 的普通 detached 进程组不能证明所有后代已退出，故与 systemd、无可信范围的平台一样禁用 Vault 执行，不回退。

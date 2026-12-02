@@ -1,10 +1,6 @@
-use std::net::Ipv4Addr;
-
 use serde_json::Value;
-use url::Host;
 use uuid::{Uuid, Variant};
 
-use crate::config::is_env_var_name;
 use crate::domain::{MAX_METADATA_KEY_CHARS, MAX_METADATA_PAIRS, MAX_METADATA_VALUE_CHARS};
 
 use super::limits::*;
@@ -75,89 +71,15 @@ fn id(value: &str, prefix: &str, field: &'static str) -> Result<(), VaultError> 
 }
 
 pub fn secret_name(value: &str) -> Result<(), VaultError> {
-    if value.len() > MAX_SECRET_NAME_BYTES || !is_env_var_name(value) || reserved_name(value) {
-        return Err(VaultError::Invalid("auth.secret_name"));
-    }
-    Ok(())
-}
-
-fn reserved_name(value: &str) -> bool {
-    let upper = value.to_ascii_uppercase();
-    [
-        "CODEX_",
-        "PERI_",
-        "LD_",
-        "DYLD_",
-        "BASH_FUNC_",
-        "SRT_",
-        "NODE_",
-        "BUN_",
-    ]
-    .iter()
-    .any(|prefix| upper.starts_with(prefix))
-        || matches!(
-            upper.as_str(),
-            "HTTP_PROXY"
-                | "HTTPS_PROXY"
-                | "ALL_PROXY"
-                | "NO_PROXY"
-                | "FTP_PROXY"
-                | "SSL_CERT_FILE"
-                | "SSL_CERT_DIR"
-                | "CURL_CA_BUNDLE"
-                | "REQUESTS_CA_BUNDLE"
-                | "PIP_CERT"
-                | "GIT_SSL_CAINFO"
-                | "AWS_CA_BUNDLE"
-                | "CARGO_HTTP_CAINFO"
-                | "DENO_CERT"
-                | "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE"
-                | "NIX_SSL_CERT_FILE"
-                | "PATH"
-                | "HOME"
-                | "TMPDIR"
-                | "TMP"
-                | "TEMP"
-                | "PWD"
-                | "OLDPWD"
-                | "SHELL"
-                | "ENV"
-                | "BASH_ENV"
-                | "IFS"
-                | "SHELLOPTS"
-                | "BASHOPTS"
-                | "CDPATH"
-                | "ZDOTDIR"
-                | "PYTHONPATH"
-                | "PYTHONHOME"
-                | "RUBYOPT"
-                | "RUBYLIB"
-                | "PERL5OPT"
-                | "PERL5LIB"
-                | "JAVA_TOOL_OPTIONS"
-                | "JDK_JAVA_OPTIONS"
-                | "_JAVA_OPTIONS"
-                | "GCONV_PATH"
-                | "GIT_CONFIG"
-                | "GIT_CONFIG_COUNT"
-                | "GIT_SSH"
-                | "GIT_SSH_COMMAND"
-                | "__PROTO__"
-                | "CONSTRUCTOR"
-                | "PROTOTYPE"
-        )
+    peri_sandbox_protocol::valid_secret_name(value)
+        .then_some(())
+        .ok_or(VaultError::Invalid("auth.secret_name"))
 }
 
 pub(crate) fn secret_value(value: &[u8]) -> Result<(), VaultError> {
-    if value.is_empty()
-        || value.len() > MAX_SECRET_BYTES
-        || value.first() == Some(&b' ')
-        || value.last() == Some(&b' ')
-        || !value.iter().all(|byte| (b' '..=b'~').contains(byte))
-    {
-        return Err(VaultError::Invalid("auth.secret_value"));
-    }
-    Ok(())
+    peri_sandbox_protocol::valid_secret_value(value)
+        .then_some(())
+        .ok_or(VaultError::Invalid("auth.secret_value"))
 }
 
 pub fn networking(value: Networking) -> Result<Networking, VaultError> {
@@ -214,19 +136,7 @@ fn hosts(
 }
 
 fn is_host(value: &str) -> bool {
-    if value.parse::<Ipv4Addr>().is_ok() {
-        return true;
-    }
-    value.len() <= 253
-        && value.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-        // 避免把非规范数字地址当 DNS 名；也拒绝无效的 IDNA A-label。
-        && matches!(Host::parse(value), Ok(Host::Domain(_)))
+    peri_sandbox_protocol::normalized_host(value).is_some()
 }
 
 pub fn mount_vault_ids(mut values: Vec<String>) -> Result<Vec<String>, VaultError> {

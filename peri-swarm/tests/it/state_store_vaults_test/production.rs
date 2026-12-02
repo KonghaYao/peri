@@ -16,7 +16,7 @@ use tokio::time::{sleep, timeout, Instant};
 
 use super::*;
 
-const SOCKET_ENV: &str = "PERI_SWARM_BUN_VAULT_SOCKET";
+const SOCKET_ENV: &str = peri_sandbox_protocol::VAULT_SOCKET_ENV;
 const CERT_FILE: &str = "PERI_SWARM_VAULT_TLS_CERT_FILE";
 const TLS_KEY_FILE: &str = "PERI_SWARM_VAULT_TLS_KEY_FILE";
 const TEST_RIVET: &str = "PERI_TEST_VAULT_RIVET_ENDPOINT";

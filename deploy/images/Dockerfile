@@ -7,6 +7,7 @@ RUN apt-get update \
         ca-certificates \
         cmake \
         curl \
+        git \
         patch \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
@@ -63,20 +64,16 @@ USER 10001:10001
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/peri-swarm-vaults-entrypoint.sh"]
 
 # ---------------------------------------------------------------------------
-# peri-sandbox: the standalone sandbox executor (Bun swarm service + Peri).
-#
-# This stage keeps its own Rust build stage so `--target peri-swarm` never
-# pays for a second binary and vice versa. Both stages share the BuildKit
-# cargo/registry caches above, so a full build compiles the dependency graph
-# once per artifact set instead of on every layer invalidation.
+# peri-sandbox: the Rust service embeds SRT and serves its private Vault socket.
 # ---------------------------------------------------------------------------
-FROM rust:1.99.0-bookworm AS rust-build-peri
+FROM rust:1.99.0-bookworm AS rust-build-peri-sandbox-native
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         cmake \
         curl \
+        git \
         patch \
         pkg-config \
         python3 \
@@ -85,24 +82,20 @@ RUN apt-get update \
 WORKDIR /src
 COPY . .
 
-# cargo-rmcp-patched.sh needs python3 (present in the rust image) and the
-# vendor patch under patches/. The cache mount stays out of the image; the
-# binary is copied to /out in the same layer.
+# Same patch cache, separate artifact: cargo-rmcp-patched.sh needs python3 and
+# patches/; the target mount stays out of the image and only /out is copied.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    ./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-tui --bin peri \
+    ./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox \
     && mkdir -p /out \
-    && cp target/release/peri /out/
+    && cp target/release/peri-sandbox /out/
 
-# Debian-based Bun 1.4.5 (Debian trixie). The swarm entry is Bun.serve and
-# runs TypeScript source directly, so Node cannot replace it. The Peri binary
-# is linked against bookworm glibc and runs forward on trixie.
-FROM oven/bun:1.4.5-debian AS peri-sandbox
+FROM debian:trixie-slim AS peri-sandbox
 
-# bwrap + socat + bash + rg are the Linux sandbox tools: SRT runs
-# bwrap, relays the proxy over socat, executes its policy shell with bash and
-# scans mandatory-deny paths with ripgrep. git is a workspace tool.
+# process-group provider tools: SRT runs bwrap, relays its proxy over socat,
+# executes its policy shell with bash and scans mandatory-deny paths with
+# ripgrep. git is a workspace tool; tini reaps the service.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash \
@@ -121,31 +114,11 @@ RUN apt-get update \
     && chown -R 10001:10001 /var/lib/peri-sandbox \
     && chmod 700 /var/lib/peri-sandbox /var/lib/peri-sandbox/s
 
-WORKDIR /app
-
-# bun.lock pins @anthropic-ai/sandbox-runtime to 0.0.81; srtRuntime() rejects
-# any other version, so the frozen install is a runtime requirement, not a
-# style choice. Scripts are skipped (no install-time side effects) and the
-# explicit patch-sdk.mjs run applies the MCP SDK 2.4.0 compatibility patch.
-COPY npm-packages/peri-sandbox/package.json npm-packages/peri-sandbox/bun.lock ./
-COPY npm-packages/peri-sandbox/scripts ./scripts
-RUN bun install --frozen-lockfile --production --ignore-scripts \
-    && bun scripts/patch-sdk.mjs
-
-COPY npm-packages/peri-sandbox/src ./src
-COPY npm-packages/peri-sandbox/tsconfig.json ./tsconfig.json
-COPY --from=rust-build-peri /out/peri /usr/local/bin/peri
-
-RUN chmod 0755 /usr/local/bin/peri
+COPY --from=rust-build-peri-sandbox-native --chmod=0755 /out/peri-sandbox /usr/local/bin/peri-sandbox
 
 USER 10001:10001
-# The sandboxes root is deliberately a single letter: SRT puts its proxy
-# sockets in <home>/tmp and the AF_UNIX path limit is 108 bytes. A longer root
-# such as /var/lib/peri-sandbox/sandboxes reaches 111 bytes for
-# <root>/<sandboxId>/home/tmp/<name>.sock and start fails with
-# "Failed to create bridge sockets".
+# Keep the state root short to meet the AF_UNIX path limit.
 ENV HOME=/var/lib/peri-sandbox \
-    PERI_PATH=/usr/local/bin/peri \
     PERI_SANDBOX_PROVIDER=process-group \
     PERI_SWARM_SANDBOXES_ROOT=/var/lib/peri-sandbox/s
 EXPOSE 8081
@@ -153,16 +126,14 @@ EXPOSE 8081
 HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=12 \
     CMD curl -fsS http://127.0.0.1:8081/healthz || exit 1
 
-# tini is PID 1 so the Bun service gets SIGTERM and can close every sandbox.
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/bun", "run", "/app/src/swarm/main.ts"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/peri-sandbox", "serve"]
 
-# 安装候选 Vault SRT patch；预置私桥与出站 CA 的独立挂载点。
+FROM peri-sandbox AS peri-sandbox-native
+
 FROM peri-sandbox AS peri-sandbox-vaults
-
 USER root
-RUN install -d -m 0700 -o 10001 -g 10001 /run/peri-vault /run/peri-vault-ca \
-    && bun scripts/patch-srt-vault.mjs
+RUN install -d -m 0700 -o 10001 -g 10001 /run/peri-vault /var/lib/peri-sandbox/v
 USER 10001:10001
+ENV PERI_SANDBOX_VAULT_ROOT=/var/lib/peri-sandbox/v
 
-# 保持未传 --target 时的默认产物为普通 sandbox 镜像。
 FROM peri-sandbox AS default
