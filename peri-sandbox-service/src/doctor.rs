@@ -13,7 +13,7 @@
 //! - `executable`：worker 可执行文件必须存在且可执行。
 //! - `srt`：非 `direct` provider 需要已配置的 SRT CLI（[`SRT_CLI_ENV`]）。
 //! - `provider`：选择值合法、平台匹配、隔离前提可用（`sandbox-exec`、
-//!   `bwrap`/`socat`/`bash`、`systemd-run` + cgroup v2），且要求非特权账户。
+//!   `bwrap`/`socat`/`bash`/`rg`、`systemd-run` + cgroup v2），且要求非特权账户。
 //! - `root`：绝对路径、真实目录、0700；**缺失根目录按仓内既有 doctor 语义算失败**
 //!   （`serve` 会创建它；doctor 不创建、不清理）。
 //! - `bind` / `token`：绑定合法；非 loopback 必须配置 Bearer。
@@ -506,7 +506,7 @@ fn provider_check(
             }
         }
         ProviderKind::LinuxProcessGroup => {
-            for name in ["bwrap", "socat", "bash"] {
+            for name in ["bwrap", "socat", "bash", "rg"] {
                 if !probe.command(name) {
                     return CheckOutcome::failed(format!(
                         "unsupported_environment: required Linux sandbox executable unavailable: {name}"

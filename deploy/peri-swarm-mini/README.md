@@ -2,7 +2,7 @@
 
 ## 裸机启动
 
-准备 `pgx`、`peri-sandbox` 和 Mini 构建的 `peri-swarm`。从源码构建 Rust 服务时使用 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox` 和 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features`。完整构建也可以用 `peri-swarm --mini` 启动。默认 SRT 在 Linux 使用宿主的 `bwrap`、`socat` 和 `bash`，在 macOS 使用 `sandbox-exec`。
+准备 `pgx`、`peri-sandbox` 和 Mini 构建的 `peri-swarm`。从源码构建 Rust 服务时使用 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox` 和 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features`。完整构建也可以用 `peri-swarm --mini` 启动。默认 SRT 在 Linux 使用宿主的 `bwrap`、`socat`、`bash` 和 `rg`，在 macOS 使用 `sandbox-exec`。
 
 先保存状态目录，运行以下三段命令，每段使用一个终端。终端启动前加载同一份环境配置。模型配置沿用 `~/.peri/settings.json`。
 

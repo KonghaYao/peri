@@ -89,8 +89,92 @@ index c724ca7..906a520 100644
  version.workspace = true
  edition.workspace = true
  rust-version.workspace = true
+diff --git a/crates/srt-proxy/src/http.rs b/crates/srt-proxy/src/http.rs
+index 14a76f6..0c78959 100644
+--- a/crates/srt-proxy/src/http.rs
++++ b/crates/srt-proxy/src/http.rs
+@@ -717,6 +717,17 @@ async fn serve_inner_with_watchdog(
+                 };
+             }
+         }
++        if !tunnel && state.source.substitutes_masked_headers() && !unambiguous_target(&target) {
++            return response(
++                &mut write,
++                400,
++                "Bad Request",
++                "invalid or ambiguous request target",
++                false,
++                None,
++            )
++            .await;
++        }
+         if let Err(reason) = state.check(&host, port) {
+             if only {
+                 return only_response(&mut write, 403, ALLOWLIST, "host_not_allowed", tunnel).await;
+@@ -1315,6 +1326,35 @@ async fn serve_inner_with_watchdog(
+         }
+     }
+ }
++fn unambiguous_target(target: &str) -> bool {
++    if target.contains(['\\', '#']) || target.bytes().any(|b| !(b'!'..=b'~').contains(&b)) {
++        return false;
++    }
++    if target == "*" {
++        return true;
++    }
++    if !target.starts_with('/')
++        && target.split_once("://").is_some_and(|(_, rest)| {
++            rest.split(['/', '?'])
++                .next()
++                .is_some_and(|authority| authority.contains(['%', '@']))
++        })
++    {
++        return false;
++    }
++    let Some(spelled) = spelled_target(target) else {
++        return false;
++    };
++    let path = spelled
++        .split_once('?')
++        .map_or(spelled.as_str(), |(path, _)| path);
++    !path.split('/').any(|segment| {
++        [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
++            .iter()
++            .any(|dot| segment.eq_ignore_ascii_case(dot))
++    })
++}
++
+ fn spelled_target(target: &str) -> Option<String> {
+     if target.starts_with('/') && !target.starts_with("//") {
+         return Some(target.into());
+diff --git a/crates/srt-proxy/src/http_tests.rs b/crates/srt-proxy/src/http_tests.rs
+index fab1580..119a9cd 100644
+--- a/crates/srt-proxy/src/http_tests.rs
++++ b/crates/srt-proxy/src/http_tests.rs
+@@ -3,6 +3,21 @@ use serde_json::{Value, json};
+ use std::collections::BTreeMap;
+ use tokio::net::TcpListener;
+ 
++#[test]
++fn masked_header_targets_reject_ambiguous_paths() {
++    assert!(unambiguous_target("/v1/items?label=example.."));
++    assert!(unambiguous_target("https://api.example.com/v1/items"));
++    assert!(unambiguous_target("https://api.example.com?name=sample"));
++    for target in [
++        "//items",
++        "/v1/./items",
++        "/v1/%2E/items",
++        "/v1/items#sample",
++    ] {
++        assert!(!unambiguous_target(target), "{target}");
++    }
++}
++
+ #[tokio::test]
+ async fn guarded_responses_are_bounded_identity_only_and_scan_decoded_chunks() {
+     let cases: &[(&[u8], bool)] = &[
 diff --git a/crates/srt-proxy/src/source.rs b/crates/srt-proxy/src/source.rs
-index 7de3ebb..8f4a0a2 100644
+index 7de3ebb..d9d4036 100644
 --- a/crates/srt-proxy/src/source.rs
 +++ b/crates/srt-proxy/src/source.rs
 @@ -250,6 +250,7 @@ struct Entry {
@@ -142,7 +226,18 @@ index 7de3ebb..8f4a0a2 100644
          });
      }
      if let Some((id, _)) = values.into_iter().next() {
-@@ -380,14 +392,7 @@ impl SourcePolicy {
+@@ -336,6 +348,10 @@ fn compile(
+     Ok(out)
+ }
+ impl SourcePolicy {
++    pub(crate) fn substitutes_masked_headers(&self) -> bool {
++        self.masked_headers
++    }
++
+     pub(crate) fn matches_config(&self, config: &Value) -> bool {
+         self.declarations
+             == ["source", "entries", "hosts"]
+@@ -380,14 +396,7 @@ impl SourcePolicy {
      pub fn mask_env(&self) -> BTreeMap<String, String> {
          self.entries
              .iter()
@@ -158,7 +253,7 @@ index 7de3ebb..8f4a0a2 100644
              .collect()
      }
      pub fn inject(
-@@ -397,6 +402,32 @@ impl SourcePolicy {
+@@ -397,6 +406,32 @@ impl SourcePolicy {
      ) -> Result<Vec<usize>, SourceError> {
          let mut indices = Vec::new();
          if let Some(h) = self.hosts.get(host) {
@@ -191,7 +286,7 @@ index 7de3ebb..8f4a0a2 100644
              for &i in &h.entries {
                  let e = &self.entries[i];
                  let mut value = Zeroizing::new(Vec::with_capacity(
-@@ -433,6 +464,58 @@ mod tests {
+@@ -433,6 +468,58 @@ mod tests {
              "credentials":{"source":{"fd":4},"entries":[{"id":"token","mode":"mask","envVar":"TOKEN","sendAs":{"header":"Authorization","template":"Bearer {{value}}"}}],
              "hosts":{"api.example.com":{"entries":["token"]}}}})
      }

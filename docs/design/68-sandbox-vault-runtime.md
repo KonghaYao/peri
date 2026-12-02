@@ -8,7 +8,7 @@ Vault 挂载与凭据密文由 Swarm 的 PostgreSQL 状态库管理。Vault Work
 | 归属 | `env_vlt_…` 的预留记录保存原会话、根会话、Sandbox ID 对应目录及代数。普通根、Vault 根和 socket 目录分开配置。 |
 | 许可 | reserve 和 prepare 各用独立 operation ID。prepare 颁发 30 秒的一次性许可，绑定启动周期、fence epoch、归属、挂载代及出站计划。操作重放可查询收据。 |
 | 凭据 | 私桥用有界 `PVF1` 接收值，在内存核对精确名称集合并转为 `SRTS1`。SRT 用继承的只读 pipe FD 取值，子进程只收到占位符。 |
-| 网络 | 部署配置同时限定精确连接端点和可注入主机。TLS 代理只替换 `Authorization` 与 `X-API-Key` 中实际提供的占位符。受保护响应在预算内检查后整体发送，触及限制返回 502。每次启动的出站 CA 私钥位于独立的私有 tmpfs。 |
+| 网络 | 部署配置同时限定精确连接端点和可注入主机。TLS 代理拒绝歧义请求目标，只替换 `Authorization` 与 `X-API-Key` 中实际提供的占位符。受保护响应在预算内检查后整体发送，触及限制返回 502。每次启动的出站 CA 私钥位于独立的私有 tmpfs。 |
 | 停止 | 启动器在 exec 前加入专用 cgroup。fence、关闭与回收等待整个组清空和删除。失败保留未确认状态。关闭预留保留工作区。 |
 
 ## 裸机启用

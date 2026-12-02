@@ -89,7 +89,8 @@ fn linux_process_group_report_prints_the_actual_provider_and_quota_warning() {
     input.probe = probe()
         .with_command("bwrap")
         .with_command("socat")
-        .with_command("bash");
+        .with_command("bash")
+        .with_command("rg");
     let report = report(input);
     assert!(report.supported, "{report:?}");
     assert!(report.error.is_none());
@@ -214,7 +215,8 @@ fn isolated_provider_requires_the_srt_cli() {
     input.probe = probe()
         .with_command("bwrap")
         .with_command("socat")
-        .with_command("bash");
+        .with_command("bash")
+        .with_command("rg");
     let report = report(input);
     assert!(!report.supported);
     let error = report.checks["srt"].error.as_deref().unwrap();
@@ -223,6 +225,24 @@ fn isolated_provider_requires_the_srt_cli() {
         report.checks["provider"].ok,
         "provider prerequisites are separate from the SRT CLI check"
     );
+}
+
+#[test]
+fn linux_process_group_requires_ripgrep() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = prepared_root(&directory);
+    let mut input = input(config(&root), "linux", "process-group");
+    input.probe = probe()
+        .with_command("bwrap")
+        .with_command("socat")
+        .with_command("bash");
+    let report = report(input);
+    assert!(!report.supported);
+    assert!(report.checks["provider"]
+        .error
+        .as_deref()
+        .unwrap()
+        .ends_with("unavailable: rg"));
 }
 
 #[test]

@@ -237,7 +237,8 @@ impl Plan {
             policy["network"]["tlsTerminate"] = json!({ "caKeyDir": ca });
             policy["network"]["refuseOpaqueTunnels"] = json!(true);
             policy["network"]["requireHostMatch"] = json!(true);
-            policy["network"]["ambiguousRequestTarget"] = json!("refuse");
+            // The Rust proxy rejects ambiguous targets whenever masked header
+            // substitution is enabled. Its CLI rejects the old network key.
             let mut hosts: BTreeMap<&str, Vec<String>> = BTreeMap::new();
             let mut entries = Vec::new();
             for (index, credential) in self.credentials.iter().enumerate() {
