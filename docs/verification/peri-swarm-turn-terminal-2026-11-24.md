@@ -1189,7 +1189,7 @@ actor::service::service_test::<测试名>`；返工后 `a_steer_admitted_for_a_c
 2 条 Major 与 1 条 Minor（Minor 编号 4688328773），均确认成立并修正。代码改动只落在
 `peri-swarm/src/actor/service.rs`、`peri-swarm/src/actor/service_test.rs`、
 `peri-swarm/src/domain/error.rs`，另加本记录与 issue；`reader.rs`、store trait/schema、`Cargo.toml`、
-`InputState` 与 `docs/design/peri-swarm.md` 零改动。设计文档 §4.4 只承诺「同键同内容重放返回
+`InputState` 与 [旧版 Swarm 托管宿主](https://github.com/KonghaYao/peri/blob/6f80973b09c82ad1a149f1d8bec2e1b25d4f2092/docs/design/peri-swarm.md#L437) 零改动。设计文档 §4.4 只承诺「同键同内容重放返回
 `existing`」与「受理回执前 receipt、user item 与 turn 预留都已持久化」，两条的前提都是输入已被受理；
 C3 的拒绝返回 409 且不写 receipt，不在该承诺范围内。设计文档没有陈述旧的写入顺序，故不改。
 本记录与代码随本轮改动同一提交，head 见 PR #578。

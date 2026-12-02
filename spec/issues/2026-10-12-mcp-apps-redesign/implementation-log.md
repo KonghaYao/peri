@@ -1125,7 +1125,7 @@ no_online_endpoint_is_not_executed_and_never_reported_as_user_rejection` 保持�
 | `peri-acp/src/host/requests_session_endpoint_test.rs` | 新增 `invoke_during_prompt_is_admitted_through_the_real_server_loop`：真实 `ServerLoop` + 真实 `session/new` 装配下**设置**「prompt 在飞」（`SessionState.cancel_token = Some`）后发 `peri/mcp/invoke`，断言拒绝来自 relay 自己的错误面（`unknown_server`）而不是 `policy_denied`（附反向 mutation 证据） |
 | `docs/standards/architecture-contracts.md` | ARC-MCP-APPS-001：宿主调用的错误面改为与现状一致（`approval_unavailable` / `policy_denied` 两分，审批经会话交互门）；「同一判决」补删 gate 的依据与残余（别名未接 `RequestLedger`）；Verify 增两条用例名 |
 | `docs/code-index/peri-acp.md` | 速查表更新段补批 G：`InvokeSessionGate` 只剩 `known` / `open`，别名与 canonical 的差异只剩「不经 ledger」 |
-| `docs/design/mcp-multiplexing.md` | §6.3 宿主调用段最小更正（原文写「没有 canonical 审批上下文时返回 `policy_denied`」，与现状不符） |
+| [旧版 MCP Apps 中继](https://github.com/KonghaYao/peri/blob/a64421f63c441f38000925f582e68775b6c49956/docs/design/mcp-multiplexing.md#L218) | §6.3 宿主调用段最小更正（原文写「没有 canonical 审批上下文时返回 `policy_denied`」，与现状不符） |
 
 ### 「原断言 / 为什么必须变 / 改成什么」
 
@@ -1183,7 +1183,7 @@ no_online_endpoint_is_not_executed_and_never_reported_as_user_rejection` 保持�
 5. **`docs/reference/mcp-ecosystem.md:449` 的文字漂移本批只登记、不改写**（该文件自述「不是仓库架构或协议的
    事实源」）：它写 `peri/mcp/invoke` 会「新的 MCP `tools/call` + 新 lease + `session/update` 投影新 `toolCallId`」，
    与 4a 的 R3（Host 调用不产生合成模型卡片）及 S8（lease 表已删除）都不符。以 `ARC-MCP-APPS-001` 为准。
-   `docs/design/mcp-multiplexing.md`（现行设计、被 ARC 引用）只做 §6.3 宿主调用段的最小更正：原写「没有可用的
+   [旧版 MCP Apps 中继](https://github.com/KonghaYao/peri/blob/a64421f63c441f38000925f582e68775b6c49956/docs/design/mcp-multiplexing.md#L218)（现行设计、被 ARC 引用）只做 §6.3 宿主调用段的最小更正：原写「没有可用的
    canonical 审批上下文时返回 `policy_denied`」，与现状（接入同一 canonical 入口、审批经会话交互门、
    `approval_unavailable` / `policy_denied` 两分）不符。
 

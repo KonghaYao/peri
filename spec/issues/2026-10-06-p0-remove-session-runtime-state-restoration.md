@@ -67,7 +67,7 @@
 4. **Agent / work**：使旧恢复失败不无差别绑架新 work；保留当前批次的身份、预算、授权和副作用校验。旧 work 不自动重新发模型请求或工具；真实当前执行仍可运行、取消和完成。
 5. **迁移与文档**：确定旧记录分类及安全处理契约后实现并验收。同步受影响设计、标准、模块路由与 code-index；本轮只记录此义务，不修改它们。
 
-**设计依赖**：`docs/design/session-async-tasks.md` 区分持久绑定与 owner 事实，并包含执行恢复目标；`docs/design/rcra-message-activation.md` 包含未完成检查点/阶段续接作为可运行来源。本次用户裁决改变“load 默认复活旧执行/投影旧运行态”的目标行为，不能声称既有设计已完全符合。实施须同步受影响条款，并与 `docs/standards/architecture-contracts.md` 对齐；不借机删除可靠投递、owner 对账、去重或当前任务取消。与现有 RCRA active issue、后台 observer 修复协调写集和契约，不覆盖其他线程改动。
+**设计依赖**：`docs/design/16-session-async-tasks.md` 区分持久绑定与 owner 事实，并包含执行恢复目标；`docs/design/10-agent-loop.md` 包含未完成检查点/阶段续接作为可运行来源。本次用户裁决改变“load 默认复活旧执行/投影旧运行态”的目标行为，不能声称既有设计已完全符合。实施须同步受影响条款，并与 `docs/standards/architecture-contracts.md` 对齐；不借机删除可靠投递、owner 对账、去重或当前任务取消。与现有 RCRA active issue、后台 observer 修复协调写集和契约，不覆盖其他线程改动。
 
 ## 5. 安全迁移待决点
 

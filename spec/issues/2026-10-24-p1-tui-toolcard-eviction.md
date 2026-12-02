@@ -339,7 +339,7 @@ ID，把嵌套工具卡挂到外层消息上。外层消息一旦取得持久位
   归属并参与淘汰；释放后历史页没有对应条目可补读。当前只保证归属来自真实消息身份，
   不保证消息已落库；需服务端在提交回执中提供更严格的「可释放」证据或补读兜底。
 - 文档已同步：`docs/code-index/{peri-tui,peri-acp,peri-agent,peri-acp-types}.md`、
-  `docs/design/tui-acp-data-flow.md`，以及 `history_window/budget.rs` 的过时注释。
+  `docs/design/50-tui-data-flow.md`，以及 `history_window/budget.rs` 的过时注释。
 - `live_tool_links` 清理按实际代码：rewind（`handle_rewind_completed`）调
   `forget_session`；replay 的 `handle_session_replay_started` 只调
   `note_turn_boundary`（只清启发式消息身份，不清 `tool_id` 映射；该事件当前是

@@ -560,7 +560,7 @@ async fn test_blocked_writer_and_mutex_waiter_exit_on_eof() {
 // Number(i64)`（无 Null）——域已覆盖 schema 可表示子集。批 0-3 对**域外**
 // 值（小数、u64 溢出 i64、null、bool 等）静默压 `0`（`as_i64().unwrap_or(0)`），
 // 非保真、且与合法 id 0 存在碰撞风险（router 配对/宿主 `send_response(0, ...)`
-// 将响错对象）。批 4 收口（docs/design/acp-host-unify.md §10 决策点 7）：
+// 将响错对象）。请求 ID 的传输语义见 `docs/design/40-acp-protocol.md`。
 // pump 对入站域外 id **拒绝该行**（warn + 丢弃，不中断 pump，与非法 JSON 行
 // 处理语义一致）；id 为 null 的 Request 按 JSON-RPC 2.0 §2.2 视为通知。
 // `send_request` 侧 id 由内部 `RequestId` 生成恒合法，行为不改。

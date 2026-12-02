@@ -1,0 +1,50 @@
+# TUI 与 ACP 数据流
+
+> 状态：现行设计。TUI 管输入、视图和交互，ACP Host 与 Agent 管执行和会话状态。
+
+用户提交输入后，TUI 等待有身份的受理与执行事件；打开历史、浏览子任务或关闭面板都不能凭展示状态改变运行结果。消息区由 bridge 的单一快照发布。布局和细节按[聊天工作台](51-tui-chat-workbench.md)、[面板](52-tui-panels.md)、[流式渲染](53-tui-streaming-markdown.md)和[子 Agent 展示](54-tui-subagent-activity.md)分别维护。
+
+## 一次输入如何变成可见结果
+
+| 阶段 | 行为与所有者 |
+| --- | --- |
+| 输入 | 协商用户输入队列后，composer 将普通输入交给 steer consumer，使用同一个 inputId 入队、交接。用户气泡由 UserInputDelivered 生成。未协商时经 submit consumer 发送 session/prompt。 |
+| 执行 | Host/Agent 发布带身份的开始、输出和终态。新输入回滚记录绑定原提交请求，不能被其他执行的开始或取消取走。 |
+| 解码 | ACP 投影后，客户端通知泵与 notifier 解码 wire，保留 session、message、request 与来源身份。 |
+| 归约 | bridge 检查当前 session 和 generation 后更新 committed、CurrentTurn 及独立的 UI 状态；业务终态和预览分别结算。 |
+| 发布 | VIEW_MODELS 携带 items 与 generation。消息区按 slot 与视口绘制，用户折叠等操作和新发布冲突时重建，避免覆盖已经发生的点击。 |
+
+相邻 chunk 增长同一语义段；新消息或交错的工具、推理、子任务保留各自身份与顺序。真实终态才归档或结束对应运行。暂停保留可见内容并停止 loading；失败留下诊断；reset、加载和 rewind 使旧代次的迟到通知与发布失效。[输入消费](../../peri-tui/src/kit/steer_consumer.rs) · [通知解码](../../peri-tui/src/kit/acp_notifier.rs) · [状态桥](../../peri-tui/src/kit/acp_bridge.rs)
+
+## 历史首屏、翻页和内存
+
+读历史的协议由[ACP 协议](40-acp-protocol.md)定义。下表描述客户端的选择及其后果。
+
+| TUI 启动设置 | 首屏与后续读取 |
+| --- | --- |
+| 缺省 `history-window-v1`，或显式 true | 服务端回显能力后，初次 load 后发 open。滚动按游标读取或回填 gap，seek 用稳定条目身份找回锚点。 |
+| `history-window-v1=false`，且 V2 关闭 | 使用既有历史分页/回放路径；窗口淘汰规则不适用。 |
+| `history-v2=true` | 只请求 V2，服务端未选中会显式失败。load 内嵌 initial；后续只读请求经 `_peri/history`。同视图代次分页替换历史前缀并保留 live 尾部，seek/reopen 换代时按新窗口重建。 |
+
+V1 页面在发送前预留解码与并页预算；返回时校验 session、generation、snapshot 与请求身份，迟到页整页丢弃并退还预留。条目正文由 committed 持有，窗口记录段身份、预算、边界游标、pins 与阅读锚点。只有确认持久化且可释放的段参与淘汰；保护视口邻近内容，留下可逆向回填的 gap。位于轮次分隔线时，用紧邻用户消息及其视觉偏移保持阅读位置。
+
+释放包含 committed、索引、折叠、选择与渲染缓存。bridge 发布结构代次，渲染器确认清除旧引用后才归还预算。TurnDone 或 CompactCompleted 自身不足以证明正文可淘汰。工具卡按真实消息身份归属，子任务预览另有上限。结构代次当前可能失效整个渲染缓存，因此单页预算不能推导出进程 RSS 上限。回归要检查旧强引用释放及阅读位置，而不仅是元素数。[窗口接纳](../../peri-tui/src/kit/acp_events/history_window/) · [V2 投影](../../peri-tui/src/kit/acp_events/history_v2.rs) · [恢复与滚动验证](../verification/history-restore-scroll.md)
+
+超大正文先给 descriptor，打开详情时按票据、偏移与预算分块读取；关闭或切会话释放详情缓存。V1 有界 chunk 和 V2 body 的 wire 编码各自校验。V2 连续更新按 live boundary 匹配 stream、delivery 与序号，存在缺口要提示重新同步。只读展示不能通过完整 load 隐式启动恢复。[V2 客户端](../../peri-tui/src/kit/history_v2/) · [V2 验收记录](../verification/history-v2-acceptance.md)
+
+## 交互、后台与终端恢复
+
+AskUser 和权限请求的面板、弹窗与消息行共享同一个 owner。回复、取消、切换会话与断线竞争同一 owner。响应先认领，再交给 transport；写出成功或失败都只结算该 owner。写失败记为 `ResponseTransportFailed`，面板清理对应 pending，同一 owner 不能再次提交。未声明或过期的会话身份不会生成可提交表单。[审批响应](../../peri-tui/src/kit/hitl_response.rs) · [AskUser 响应](../../peri-tui/src/kit/ask_user_action.rs)
+
+后台任务、Cron、插件和 workflow 列表由各自投影维护；toast 只作提示，不能用作完成证据。[交互 Broker](43-interaction-brokers.md)
+
+支持 Program Resume 的终端可通过 OSC 7577 记住当前会话。TUI 启动时取走令牌，stdout 为 TTY 时按活动会话上报恢复命令；显式正常退出清除记录。终端恢复命令仍需经过通常的会话进入检查。[终端上报实现](../../peri-tui/src/kit/program_resume.rs)
+
+## 本章专题
+
+- [51 对话工作台](51-tui-chat-workbench.md)
+- [52 面板与交互](52-tui-panels.md)
+- [53 流式 Markdown](53-tui-streaming-markdown.md)
+- [54 子 Agent 活动](54-tui-subagent-activity.md)
+
+[返回设计目录](README.md)

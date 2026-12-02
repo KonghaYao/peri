@@ -94,9 +94,9 @@
    - 1000 个新 session 最终无 `creating`，请求无批量 `store operation timed out` 导致的 502。
    - 记录 gateway/postgres/rivet 的 CPU、内存峰值与磁盘增量。
 4. 文档同步：
-   - `docs/design/peri-swarm.md` §2 记录“每进程一份会话存储句柄/池，actor 共享业务句柄，部署持有唯一关闭权；本地 SQLite 仍 per-child”。
-   - `docs/design/peri-swarm.md` §6 PostgreSQL 段记录池上限与连接预算公式。
-   - `docs/design/peri-swarm.md` §8 把“没有吞吐/并发压力证据”更新为本次实测与修复状态，保留未复测边界。
+   - [Swarm 的持久化与故障](../../docs/design/60-swarm-host.md#持久化与故障) 记录“每进程一份会话存储句柄/池，actor 共享业务句柄，部署持有唯一关闭权；本地 SQLite 仍 per-child”。
+   - [Swarm 存储与验收边界](../../docs/design/60-swarm-host.md#专题与验收边界)记录池上限与连接预算公式。
+   - [Swarm 的验收边界](../../docs/design/60-swarm-host.md#专题与验收边界) 把“没有吞吐/并发压力证据”更新为本次实测与修复状态，保留未复测边界。
    - `docs/verification/peri-swarm-1000-concurrent-sessions-2026-11-27.md` 记录环境、测法、原始产物路径、修复前后对比与证据局限。
 
 ## 验证记录

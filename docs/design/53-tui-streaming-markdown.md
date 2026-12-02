@@ -1,0 +1,30 @@
+# TUI 流式渲染与内存预算
+
+> 状态：现行设计。负责 ACP 事件进入 TUI 后的视觉发布、Markdown 布局与视口缓存。[数据流](50-tui-data-flow.md)定义正文和执行状态的所有者。
+
+渲染可以合帧，接收不能跳过 chunk。每个在途文本段按事件顺序写入 CurrentTurn，只在需要发布、冻结或读取时构造 ViewModel。终态与一次性完整解析的结果应一致；每秒帧数和单项缓存上限都不能充当整进程性能结论。
+
+## 发布时序
+
+| 模式或事件 | 可见行为 |
+| --- | --- |
+| Streaming | 每个主/子文本或推理段的首个非空 chunk 立即发布，之后共用 50 ms deadline。新 chunk 不延迟已有 deadline。 |
+| Block | 主流等待既有 Markdown 块边界；子流按 cadence 合帧。 |
+| None | 中间 chunk 只积累，回合终态、交互和其他必要边界仍发布。 |
+| reset、终态、断流 | 旧 pending 不得覆盖新状态；接收端关闭可发布已接收尾部，shutdown 不再向 UI 写入。 |
+
+scheduler 和 bridge 共用串行 owner。工具边界、冻结、开始交互等可能需要先发布再产生其他副作用；已经同步发布的事件结清 pending，避免重复一帧。折叠点击和 bridge 都从同一份已发布 generation 前进，前驱不匹配即重建。[调度](../../peri-tui/src/kit/acp_bridge.rs) · [模式判定](../../peri-tui/src/kit/acp_events/streaming.rs) · [快照发布](../../peri-tui/src/kit/acp_events/render/publication.rs)
+
+## Markdown 和视口
+
+缓存仅冻结已闭合、后续追加不会改义的前缀。表格、图片引用、列表和未闭合代码围栏等保留在可变尾部；源替换、布局宽度和主题变化分别使相关层失效。冻结或 turn 结束要以完整输入解析一次，与一次性解析比较结构，覆盖中文、长行、围栏和语法高亮。Mermaid 中间帧是预览，最终图使用相应的完整状态；按可视宽度裁剪不能修改源内容。[Markdown 组件](../../peri-tui-components/src/markdown/) · [Mermaid 预览](../../peri-tui-components/src/mermaid/preview.rs)
+
+消息区使用 logical/visual slot index 定位条目，再用条目局部行高换算视口坐标。选择、语义复制、点击、滚动、图片与阅读锚点共用这套坐标。连续 generation 可只更新变化后缀，遇到 reset、版本断层或全局布局变化时完整重建。稳定历史可以共享正文与布局片段，已结束活动的耗时在归档时冻结。[slot index](../../peri-tui/src/kit/message_area/slot_index.rs) · [视口测试](../../peri-tui/src/kit/message_area/viewport_anchor_e2e_test.rs)
+
+## 缓存的所有权和验证
+
+主消息与子 Agent 详情复用 EntryRenderCache。缓存按内容、网格、主题、语言、展示位置及转场区分；离开视口可淘汰重型派生条目，保留高度索引以支持重新定位。主消息的派生缓存高水位 8 MiB、回落至 6 MiB；详情缓存有独立 8 MiB 预算。预算覆盖估算的 retained capacity，历史原文、索引、过大可见项、旧帧引用及复制暂态另行计量。[共享缓存](../../peri-tui/src/kit/entry_render_cache.rs) · [渲染 slot](../../peri-tui/src/kit/message_area/vm_cache_slot.rs)
+
+验证看三种结果：事件流与终态正文一致，重排后阅读锚点和复制语义稳定，缓存释放后旧派生对象不可再达。需要比较运行时开销时使用 release 构建、相同输入和相同终端宽度，分别记录流式、终态与恢复。仅凭条目计数不能证明内存回收。[发布测试](../../peri-tui/src/kit/publication_test.rs) · [内存持有者测试](../../peri-tui/src/kit/acp_events_test/memory_retention_audit_test.rs)
+
+[返回 50 TUI 事件与视图](50-tui-data-flow.md) · [设计目录](README.md)

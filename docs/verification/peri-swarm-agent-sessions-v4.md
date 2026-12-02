@@ -2,7 +2,7 @@
 
 - 基线：分支 `feat/swarm-agent-sessions`，C1 `7db67d569`、C2 `2e5089df0`、C3 `b90f3176c`；PR #661。
 - 计划：`.peri/plans/swarm-agent-sessions-v4.md` §2–§8（本地规划，未入库）。
-- 契约：[peri-swarm.md](../design/peri-swarm.md)、[feature-acceptance](feature-acceptance.md) F-SWARM-032。
+- 契约：[Agent 快照绑定到会话](../design/61-swarm-managed-api.md#保存的-agent-如何绑定到会话)、[feature-acceptance](feature-acceptance.md) F-SWARM-032。
 - 范围：C1 状态库 v4/快照投影；C2 顶层 `agent_id`、attach、过滤、update 与读路径统一；C3 automation `new_session` 复用同一选择器、移除 delivery 的 Agents 端口与两库用例（本机临时双库实跑通过）。
 - 结论：本机契约、真实 PostgreSQL 存储层与交互式双库重开通过；不是部署、SDK、真实 Rivet 或多副本验收。F-SWARM-032 仍为“目标/未验收”。
 

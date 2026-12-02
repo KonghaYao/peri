@@ -121,7 +121,7 @@ settings 缺字段无可读错误、SDK 示例两实参丢 `after`、回放无 `
 | items 同时给出 `id`（等于 `itemId`） | `peri-swarm` 单测与 `items_pagination_test` |
 | hosted 会话投影 `sandbox`（sandboxId/workspacePath） | `openai_hosted_test` 创建与 GET 断言 |
 | legacy stub 每个用户轮次一次工具调用 | 本地 stub 两轮请求实测（两次 `tool_calls`，两次 `stop`） |
-| README/设计契约同步 | `peri-swarm/README.md`、`docs/design/peri-swarm.md` §4.2/§4.5、`peri-sandbox/README.md` |
+| README/设计契约同步 | `peri-swarm/README.md`、[旧版 Swarm 托管宿主](https://github.com/KonghaYao/peri/blob/c5bb301554f58238fd08e205821c58721d7f0043/docs/design/peri-swarm.md#L104) §4.2/§4.5、`peri-sandbox/README.md` |
 
 门禁结果（2026-11-21，本工作树）：`cargo test -p peri-swarm` 205 passed / 0 failed
 （3 个真实 Loom 测试仍 `ignored`）；`peri-sandbox` 全量 72 pass、swarm 子集 37 pass。
@@ -142,7 +142,7 @@ settings 缺字段无可读错误、SDK 示例两实参丢 `after`、回放无 `
 | none 与 hosted 会话的 items 都含 user + assistant 帧且 seq 单调 | `http_contract_test::hosted_session_items_carry_user_and_assistant_frames`、`items_pagination_test` 的 asc/desc 分页 |
 | README 实时 SSE 示例改为“先开流再 POST”，补充回放/尾部心跳/终止条件/`Last-Event-ID` 差异 | `peri-swarm/README.md`「官方 SDK 示例」「SSE 帧、终止条件与游标」 |
 | Loom `--run-dir` 私有性、无 `/healthz`、Rivet 6420 共享 engine 的确认/停止方式 | `peri-swarm/README.md`「启动顺序」 |
-| HTTP/items 契约同步 | `docs/design/peri-swarm.md` §4.2/§4.4/§4.5 |
+| HTTP/items 契约同步 | [旧版 Swarm 托管宿主](https://github.com/KonghaYao/peri/blob/c5bb301554f58238fd08e205821c58721d7f0043/docs/design/peri-swarm.md#L104) §4.2/§4.4/§4.5 |
 
 门禁结果（2026-11-21，本工作树）：`./scripts/cargo-rmcp-patched.sh test -p peri-swarm`
 209 passed / 0 failed / 3 ignored（真实 Loom 测试仍 `ignored`）；`clippy -p peri-swarm

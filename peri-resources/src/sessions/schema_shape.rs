@@ -213,7 +213,7 @@ const INHERITED_PAYLOAD_INDEX_COLUMNS: &[&str] = &[
     "raw_len",
     "logical_len",
 ];
-/// Thread MQ 列（`docs/design/thread-mq.md` §3）：待发事实 + 派生的入队时间，没有状态列。
+/// Thread MQ 列（`docs/design/14-thread-mq.md`「队列中的数据」）：待发事实 + 派生的入队时间，没有状态列。
 const THREAD_MQ_COLUMNS: &[&str] = &[
     "thread_id",
     "id",

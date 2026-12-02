@@ -50,7 +50,7 @@ pub(crate) fn enqueue_blocking(
 ///
 /// 中间件 hook 的窄接口仍是同步 `fn`，而 MQ 入队必须 await 持久提交。这里把
 /// 提交投递到当前 runtime；调用方拿不到“已持久”的结论，失败只留日志。
-/// `docs/design/thread-mq.md` §4.1 要求业务方经统一接口入队，待中间件能力
+/// `docs/design/14-thread-mq.md`「生产与消费」要求业务方经统一接口入队，待中间件能力
 /// 改为 async 后删除本桥。
 pub(crate) fn enqueue_detached(producer: ProducerQueue<'_>, message: QueuedMessage) {
     if let Some(result) = producer.enqueue_now(message.clone()) {

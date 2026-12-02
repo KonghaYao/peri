@@ -3,7 +3,7 @@
 //! [`MessageQueue`] 是持久 MQ 的门面：所有事实操作经 [`crate::session::ThreadMqStore`] 落到存储层，
 //! 内存只保留唤醒信号、运行期发送选择与通知版本。破坏性内存 API
 //! （`push` / `drain_all` / `drain_batch` / `suppress` / `clear_batch` / `withdraw`）
-//! 已移除——待发事实的唯一来源是 MQ 行（`docs/design/thread-mq.md` §4.1）。
+//! 已移除——待发事实的唯一来源是 MQ 行（`docs/design/14-thread-mq.md`「生产与消费」）。
 
 #[expect(
     clippy::module_inception,

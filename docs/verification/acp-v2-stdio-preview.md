@@ -198,7 +198,7 @@ python3 scripts/verification/acp_v2_stdio.py target/debug/peri \
   事件；其同 key 重试会等待 `close`/`cancel` 而不是立即确认（不会重复插入）。这是 S2
   留下的边界。
 - 未实现的可选面（`auth/*`、`session/fork`、`providers/*`、`mcp/message`、per-object
-  cancel、自定义 replay cursor）见[设计文档](../design/acp-v2-stdio-preview.md)的
+  cancel、自定义 replay cursor）见[设计文档](../design/41-acp-stdio-preview.md)的
   「Deliberately not implemented」表；它们不是待补的回归缺口。
 - 本轮矩阵在 macOS arm64 运行；Linux CI 未在本阶段重跑。官方 SDK smoke 使用 3.5.0
   未修改示例；不覆盖真实 provider 负载、跨平台终端与其它传输。

@@ -163,7 +163,7 @@ PR：<https://github.com/KonghaYao/peri/pull/264>
 1. 删除无消费者的 mpsc 弹出队列、`Controller::pop_events`，以及只服务于该队列的 `bind_event_health` / `event_health` 记账。
 2. `publish_message` 只投递订阅广播；慢消费者仍经 `SubscriptionError::Lagged` 显式报告。
 3. 新增独立集成回归测试 `peri-controller/tests/controller_event_delivery.rs`：全局 tracing subscriber，避免 callsite 兴趣缓存在并行测试中造成的空洞通过；旧实现稳定复现告警，修复后通过。
-4. 同步 `docs/design/architecture.md`、`docs/code-index/` 与 ACP 注释。
+4. 同步 `docs/design/01-architecture.md`、`docs/code-index/` 与 ACP 注释。
 
 ## 8. 验证
 

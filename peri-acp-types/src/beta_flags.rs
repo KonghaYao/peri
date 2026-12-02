@@ -1,6 +1,6 @@
 //! Beta flag 注册表与投影/冻结值契约。
 //!
-//! 设计单一事实源：`docs/design/beta-flags.md`。flag **存在性**的唯一权威是本模块
+//! 设计单一事实源：`docs/design/05-beta-flags.md`。flag **存在性**的唯一权威是本模块
 //! 的 [`BETA_FLAGS`]（与 MetaHarness 常量表同址，集中声明）：settings 校验、装配方
 //! 与 TUI 都从本表取值，消费方**不写字符串字面量**。当前注册表为空：首个 flag
 //! `full-async-tools` 已转正为 Agent 常态语义并删除条目；新增 flag 仍按本契约接入。

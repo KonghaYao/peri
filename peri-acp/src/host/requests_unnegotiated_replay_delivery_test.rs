@@ -92,7 +92,7 @@ async fn streamed_canonical_replay_wire_carries_no_peri_private_fields_for_a_sta
 }
 
 /// `periLoadGeneration` 的门是 `caps.replay`（回放扩展），**不是**分页能力：这是本切片之前
-/// 就成立的契约（`docs/design/peri-acp-protocol.md`：代次「在协商过 `replay` 的连接上」以
+/// 就成立的契约（`docs/design/40-acp-protocol.md`：代次「在协商过 `replay` 的连接上」以
 /// `_meta.periLoadGeneration` 出现），本切片没有改动它。
 ///
 /// 因此「声明了 `peri.replay`、没声明 `peri.historyPagination`」的连接仍有代次，但**没有**

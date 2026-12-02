@@ -27,7 +27,7 @@
 | 5. resume 不重复执行已记录副作用 | 通过 | `resume_replays_recorded_tool_without_reinvoking_host`：二次 run 的宿主 invoker 调用数仍为 1，回放条目落新 `tools.jsonl`（`toolSeq=0` / `Read`）；前缀选择与 Node 深比较由单测覆盖 |
 | 6. kill 中断执行中的工具后标记未知副作用 | 通过 | `kill_during_tool_marks_unknown_side_effects`：`Killed` 且 `state.json` 的 `unknownSideEffects=true`；`unknown_side_effects_is_projected_only_when_set` 覆盖进度投影（`false` 不落 JSON） |
 | 7. 脚本工具不污染 `maxToolCalls`、不受 `maxConcurrency` 拒绝 | 通过（单测） | `runtime/tasks_test.rs`：`maxConcurrency=1` 时 tool 仍可 claim，agent 受限；tool 任务无 agent 槽位；`note_task_execution` 只接收 `AgentRunResult`，脚本工具不进入 tool-call 计数 |
-| 8. 文档声明非安全边界、`codemode` skill 可加载 | 通过 | `prompt_tool_name_lock_tests::managed_prompt_files_use_direct_builtin_names`；workspace builtin skill 索引测试；`docs/design/workflow.md` 明确边界 |
+| 8. 文档声明非安全边界、`codemode` skill 可加载 | 通过 | `prompt_tool_name_lock_tests::managed_prompt_files_use_direct_builtin_names`；workspace builtin skill 索引测试；`docs/design/30-workflow.md` 明确边界 |
 
 ## 2. 运行命令与结果
 

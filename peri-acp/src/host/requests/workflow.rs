@@ -1,7 +1,7 @@
 //! Workflow 命令 handler：list_runs / kill_agent / kill_run / resume（自
 //! requests.rs 拆出，请求分发见 `host/requests.rs`）。
 //!
-//! 状态源迁移（设计 `docs/design/workflow-mcp.md` §6.3）：四 handler 不再持有
+//! 状态源迁移（设计 `docs/design/31-workflow-mcp.md`「从哪个入口读取或操作」）：四 handler 不再持有
 //! 会话级 middleware，改为经**会话作用域池**对池内 builtin `workflow` 实例做
 //! `resources/read` 与 `tools/call`。`handle_request` 已按请求 sessionId 把 `cfg`
 //! 解析为该会话的环境配置（`SessionEnvironment::cfg`，见 `requests.rs` 的

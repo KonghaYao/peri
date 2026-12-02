@@ -812,7 +812,7 @@ pub trait SessionResources: Send + Sync {
     // 五个方法构成一个行为面：`thread_mq` 只保存「尚未移交」的消息，移交与取消都物理
     // 删除行，不保存终态、墓碑或消费留档。默认实现一律返回 `Unsupported`——后端要么
     // 支持原子移交，要么显式拒绝；回退成「先写历史再删 MQ」的两次独立写入不允许
-    // （见 `docs/design/thread-mq.md` §4.2）。
+    // （见 `docs/design/14-thread-mq.md`「回执与失败」）。
 
     /// 接纳一条入站消息到目标 thread 的 MQ。
     ///

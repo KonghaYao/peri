@@ -5,7 +5,7 @@
 //! Tasks carry lifecycle (`tasks/get`, `tasks/cancel`); event cursors live in
 //! `monitor_read`.
 //!
-//! Design: `docs/design/monitor-mcp.md`.
+//! Design: `docs/design/26-monitor-mcp.md`.
 
 pub mod buffer;
 mod buffer_budget;

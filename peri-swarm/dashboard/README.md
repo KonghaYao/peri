@@ -5,7 +5,7 @@ Peri Swarm 网关的终端管理客户端。crate 与二进制名均为 `peri-sw
 `/v1/agents/sessions` 契约工作。界面文案全部为英文，集中在
 [`src/ui/text.rs`](src/ui/text.rs)；鼠标是主输入方式，键盘提供等价路径。
 
-权威设计见 [Peri Swarm Dashboard 设计](../../docs/design/peri-swarm-dashboard.md)。
+权威设计见 [Peri Swarm Dashboard 设计](../../docs/design/65-swarm-dashboard.md)。
 
 ## 运行
 

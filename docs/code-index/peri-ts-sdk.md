@@ -1,6 +1,6 @@
 # Peri TS SDK 代码索引
 
-状态：现行实现。权威结构见 [Peri SDK Chat 架构](../design/peri-sdk-chat.md)，使用说明见
+状态：现行实现。权威结构见 [Peri SDK Chat 架构](../design/44-sdk-chat.md)，使用说明见
 [SDK README](../../npm-packages/@peri-sdk/README.md)。本文只给入口与职责，不复制动态 inventory 或行号。
 
 ## 发布入口

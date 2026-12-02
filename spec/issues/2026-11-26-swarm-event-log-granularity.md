@@ -16,7 +16,7 @@
 > `approval` 仍逐帧落库；新数据的回放按合并行拼装；取消 turn 的完成行落库失败仍保持
 > `cancelled`。
 >
-> 现行契约：[peri-swarm.md §9](../../docs/design/peri-swarm.md#9-已批准目标事件日志粒度与回放置位已实施)
+> 现行契约：[事件日志与续读](../../docs/design/61-swarm-managed-api.md#事件日志与续读)
 > 与 §4.2；`peri-swarm/README.md`「官方 SDK 差异」「事件流」已同步。
 >
 > 基线：`origin/main` `99260a79d`；实施与合并发生在 `feat/deploy-compose`，部署改动不在本 issue 范围。
@@ -131,7 +131,7 @@ compact 标记与 rewind 删行，不能承担「已投递位置」；网关也�
 
 | 提交 | 内容 |
 | --- | --- |
-| `877a638e2` | 本文改为已实施；`docs/design/peri-swarm.md` §4.2 与 `peri-swarm/README.md` 改按合并行描述 |
+| `877a638e2` | 本文改为已实施；[旧版 Swarm 托管宿主](https://github.com/KonghaYao/peri/blob/3e3a2caa016c942f4c125b218b5e75f51d9e12ce/docs/design/peri-swarm.md#L171) §4.2 与 `peri-swarm/README.md` 改按合并行描述 |
 | `530c137ea` | 完成组按存储批次提交、失败可见；恢复期 `recovered` 行不归属旧 turn；部分失败时已提交批次先广播 |
 | `56897e6ff` | 取消 turn 的完成行落库失败不再改判 `failed`；只记录 warn，终态与持久行保持 `cancelled` |
 
@@ -155,7 +155,7 @@ compact 标记与 rewind 删行，不能承担「已投递位置」；网关也�
 - **旧数据可读**：历史 chunk 行与新 item 行按 `seq` 单调共存，回放不需重写数据。
 - **无版本门禁**：不需要提升状态库 contract 版本；读取路径向后兼容。
 - **回退**：恢复原写入路径即可，期间写入的 item 行仍可被旧代码按帧回放。
-- 裁决并实施后，已同步更新 `docs/design/peri-swarm.md`「回放与游标」、
+- 裁决并实施后，已同步更新 `docs/design/60-swarm-host.md`「回放与游标」、
   `peri-swarm/README.md` 的「事件类型」「回放」章节与 `docs/verification/` 验收记录。
 
 ## 9. 验收矩阵（实施后状态）

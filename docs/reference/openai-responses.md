@@ -1,7 +1,7 @@
 # OpenAI Responses 与 ChatGPT 计划登录
 
-本文是操作参考，不是架构权威。边界见 [model-adapters](../design/model-adapters.md)
-与 [configuration-authority](../design/configuration-authority.md)；配置定义由
+本文是操作参考，不是架构权威。边界见 [model-adapters](../design/06-model-adapters.md)
+与 [configuration-authority](../design/02-configuration-authority.md)；配置定义由
 `peri-config/src/app.rs`、`provider.rs` 维护。
 
 ## 在 TUI 中配置

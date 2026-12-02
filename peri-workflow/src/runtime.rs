@@ -1,6 +1,6 @@
 //! WorkflowRuntime —— workflow 编排的领域控制接口（MCP adapter 背后的唯一控制面）。
 //!
-//! 设计依据：`docs/design/workflow-mcp.md` §3。MCP 对外契约（工具 / 资源 / 订阅）
+//! 设计依据：`docs/design/31-workflow-mcp.md`「从哪个入口读取或操作」。MCP 对外契约（工具 / 资源 / 订阅）
 //! 经 `peri-mcp-workflow` 的 handler 表达；Node wire（`workflow/start`、`agent/task`
 //! 等）是本类型的实现细节。旧 middleware 链在迁移期经本类型复用同一份状态。
 
