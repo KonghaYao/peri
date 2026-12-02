@@ -4361,6 +4361,7 @@ dependencies = [
  "libc",
  "peri-middlewares",
  "peri-process",
+ "peri-sandbox-protocol",
  "reqwest 0.13.4",
  "rmcp",
  "serde",
@@ -4369,6 +4370,8 @@ dependencies = [
  "sha2 0.11.1",
  "sqlx",
  "srt",
+ "srt-proxy",
+ "subtle",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -4377,6 +4380,14 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "peri-sandbox-protocol"
+version = "0.2.0"
+dependencies = [
+ "url",
 ]
 
 [[package]]
@@ -4400,6 +4411,7 @@ dependencies = [
  "peri-acp",
  "peri-acp-types",
  "peri-resources",
+ "peri-sandbox-protocol",
  "peri-time",
  "reqwest 0.12.28",
  "ring",
@@ -6812,7 +6824,6 @@ dependencies = [
 [[package]]
 name = "srt-core"
 version = "0.0.83"
-source = "git+https://github.com/KonghaYao/sandbox-runtime-rs.git?rev=036c6c61bcd3f12c792908c772258e7aa37dbba7#036c6c61bcd3f12c792908c772258e7aa37dbba7"
 dependencies = [
  "libc",
  "regress",
@@ -6836,7 +6847,6 @@ dependencies = [
 [[package]]
 name = "srt-proxy"
 version = "0.0.83"
-source = "git+https://github.com/KonghaYao/sandbox-runtime-rs.git?rev=036c6c61bcd3f12c792908c772258e7aa37dbba7#036c6c61bcd3f12c792908c772258e7aa37dbba7"
 dependencies = [
  "base64 0.22.1",
  "httparse",

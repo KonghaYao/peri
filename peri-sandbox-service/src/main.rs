@@ -14,8 +14,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use peri_sandbox::admin::{router, AdminState};
-use peri_sandbox::bindings::BindingsStore;
 use peri_sandbox::config::{prepare_sandboxes_root, ServeConfig};
 use peri_sandbox::errors::{ErrorCode, SwarmError};
 use peri_sandbox::idle::{sweep_interval, Sweeper};
@@ -23,9 +21,10 @@ use peri_sandbox::lifecycle::launch::{
     service_runtime, EMBEDDED_SRT_COMMAND, SRT_CLI_ENV, SRT_SECCOMP_FLAG,
 };
 use peri_sandbox::lifecycle::provider::service_selection;
-use peri_sandbox::lifecycle::worker::{ProcessLauncher, WorkerLauncher};
-use peri_sandbox::lifecycle::{select_provider, Manager, ManagerConfig};
+use peri_sandbox::lifecycle::worker::ProcessLauncher;
+use peri_sandbox::lifecycle::{select_provider, Manager};
 use peri_sandbox::mcp_start;
+use tokio_util::sync::CancellationToken;
 
 const USAGE: &str = "用法：
   peri-sandbox serve  [--disabled-srt]  启动普通 TCP 服务
@@ -121,6 +120,11 @@ async fn import_bindings(disabled_srt: bool) -> ExitCode {
 
 fn serve(disabled_srt: bool) -> ExitCode {
     init_tracing();
+    if std::env::var_os("PERI_SANDBOX_LEGACY_HTTP").as_deref() == Some(OsStr::new("1"))
+        || std::env::var_os(SRT_CLI_ENV).is_some_and(|value| !value.is_empty())
+    {
+        return failed(&"peri-sandbox requires the native v1 service and embedded SRT");
+    }
     let config = match ServeConfig::from_env() {
         Ok(config) => config,
         Err(error) => return failed(&error),
@@ -166,8 +170,7 @@ fn process_launcher(disabled_srt: bool) -> Result<ProcessLauncher, SwarmError> {
             format!("cannot locate service binary: {error}"),
         )
     })?;
-    let srt_value = std::env::var_os(SRT_CLI_ENV);
-    let srt = service_runtime(provider, srt_value.as_deref(), &executable)?;
+    let srt = service_runtime(provider, None, &executable)?;
     let settings = peri_sandbox::settings::load_from_env()?.settings;
     let launcher = ProcessLauncher::new(provider, srt)
         .map_err(|error| SwarmError::new(error.code().as_error_code(), error.message()))?;
@@ -184,12 +187,34 @@ async fn serve_until_shutdown(
     let display = config.bind.display();
     let url = std::env::var("PERI_SANDBOX_PUBLIC_BASE_URL")
         .unwrap_or_else(|_| format!("http://{display}"));
-    let legacy = std::env::var_os("PERI_SANDBOX_LEGACY_HTTP").as_deref() == Some(OsStr::new("1"));
+    #[cfg(target_os = "linux")]
+    let vault = peri_sandbox::vault::VaultService::from_env(
+        &root,
+        config.token.clone(),
+        config.idle_ms,
+        disabled_srt,
+    )
+    .map_err(|error| {
+        SwarmError::new(
+            ErrorCode::InvalidConfig,
+            format!("Vault startup failed: {error}"),
+        )
+    })?;
+    #[cfg(not(target_os = "linux"))]
+    if std::env::var_os("PERI_SANDBOX_VAULT_ROOT").is_some()
+        || std::env::var_os(peri_sandbox_protocol::VAULT_SOCKET_ENV).is_some()
+    {
+        return Err(SwarmError::new(
+            ErrorCode::UnsupportedEnvironment,
+            "Vault needs Linux cgroup v2",
+        )
+        .into());
+    }
     let (app, manager) = if let Some(inventory) = inventory {
-        if legacy || std::env::var_os("PERI_SANDBOX_NODE_ID").is_some() {
+        if std::env::var_os("PERI_SANDBOX_NODE_ID").is_some() {
             return Err(SwarmError::new(
                 ErrorCode::InvalidConfig,
-                "controller, executor and legacy modes are mutually exclusive",
+                "controller and executor modes are mutually exclusive",
             )
             .into());
         }
@@ -202,30 +227,6 @@ async fn serve_until_shutdown(
         )
         .await?;
         (app, None)
-    } else if legacy {
-        let launcher = launcher.expect("standalone service has a launcher");
-        if std::env::var_os("PERI_SANDBOX_NODE_ID").is_some() {
-            return Err(
-                SwarmError::new(ErrorCode::InvalidConfig, "executor requires the v1 API").into(),
-            );
-        }
-        let bindings = BindingsStore::load(&root)?;
-        let cold = peri_sandbox::mcp::cold::ColdSnapshot::load_for_service(&launcher.direct_copy())
-            .await?;
-        let worker_launcher: Arc<dyn WorkerLauncher> = launcher;
-        let manager = Manager::new(ManagerConfig {
-            root: root.clone(),
-            bindings: Arc::new(bindings),
-            idle_ms: config.idle_ms,
-            launcher: worker_launcher,
-        })?;
-        let state = AdminState::with_cold_snapshot(
-            Arc::new(manager.clone()),
-            config.token.clone(),
-            display.clone(),
-            Arc::new(cold),
-        );
-        (router(state), Some(manager))
     } else {
         let launcher = launcher.expect("standalone service has a launcher");
         let (app, manager) = peri_sandbox::v1::app(
@@ -265,9 +266,16 @@ async fn serve_until_shutdown(
         "swarm server listening"
     );
     let drain_manager = manager.clone();
-    axum::serve(listener, app)
+    let stopping = CancellationToken::new();
+    #[cfg(target_os = "linux")]
+    let vault_task = vault.map(|vault| tokio::spawn(vault.serve(stopping.clone())));
+    let drain_signal = stopping.clone();
+    let outcome = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            tokio::select! {
+                _ = shutdown_signal() => drain_signal.cancel(),
+                _ = drain_signal.cancelled() => {}
+            }
             // Close active MCP streams before axum waits for them to drain.
             if let Some(manager) = drain_manager {
                 tokio::spawn(async move { close_workers(&manager).await });
@@ -279,7 +287,8 @@ async fn serve_until_shutdown(
                 ErrorCode::InternalError,
                 format!("http server failed: {error}"),
             )
-        })?;
+        });
+    stopping.cancel();
     if let Some(sweeper) = sweeper {
         sweeper.stop().await;
     }
@@ -287,6 +296,16 @@ async fn serve_until_shutdown(
     if let Some(manager) = manager {
         close_workers(&manager).await;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(task) = vault_task {
+        task.await.ok().and_then(Result::ok).ok_or_else(|| {
+            SwarmError::new(
+                ErrorCode::StopIncomplete,
+                "Vault runtime shutdown was not confirmed",
+            )
+        })?;
+    }
+    outcome?;
     tracing::info!(
         event = "swarm_server_stopping",
         pid = std::process::id(),

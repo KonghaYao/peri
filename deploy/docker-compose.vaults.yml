@@ -9,7 +9,7 @@ services:
       # 仅透传选择器和它指定的主密钥变量；不设密钥值或默认值。
       - PERI_SWARM_VAULT_KEY_ENV
       - ${PERI_SWARM_VAULT_KEY_ENV:-PERI_SWARM_VAULT_KEY}
-      - PERI_SWARM_BUN_VAULT_SOCKET=/run/peri-vault/v.sock
+      - PERI_SANDBOX_VAULT_SOCKET=/run/peri-vault/v.sock
       - PERI_SWARM_VAULT_TLS_CERT_FILE=/run/secrets/vault_gateway_cert
       - PERI_SWARM_VAULT_TLS_KEY_FILE=/run/secrets/vault_gateway_key
     ports: !reset []
@@ -49,7 +49,8 @@ services:
     build:
       target: peri-sandbox-vaults
     environment:
-      PERI_SWARM_BUN_VAULT_SOCKET: /run/peri-vault/v.sock
+      PERI_SANDBOX_VAULT_SOCKET: /run/peri-vault/v.sock
+      PERI_SANDBOX_VAULT_CA_ROOT: /run/peri-vault-ca
     volumes:
       - type: volume
         source: vault-socket

@@ -348,6 +348,11 @@ impl ProcessLauncher {
         self.provider
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn profile(&self) -> Option<&Profile> {
+        self.profile.as_ref()
+    }
+
     /// 将要执行的二进制。
     #[must_use]
     pub fn executable(&self) -> &Path {
@@ -367,9 +372,28 @@ impl ProcessLauncher {
 
     /// 启动并完成 `initialize` / `tools/list` 握手。
     pub async fn start_with_report(&self, spec: WorkerSpec) -> Result<LaunchedWorker, LaunchError> {
+        self.start_with_scope(
+            spec,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_with_scope(
+        &self,
+        spec: WorkerSpec,
+        #[cfg(target_os = "linux")] vault: Option<crate::vault::launch::Setup>,
+    ) -> Result<LaunchedWorker, LaunchError> {
         let plan = self.plan(&spec)?;
         let layout = layout_for(plan.provider, &spec)?;
         let require_supervisor_exit = self.srt.as_ref().is_some_and(SrtRuntime::is_embedded);
+        #[cfg(target_os = "linux")]
+        if vault.is_some()
+            && (plan.provider != ProviderKind::LinuxProcessGroup || !require_supervisor_exit)
+        {
+            return Err(crate::vault::launch::wrong_launcher());
+        }
         fs_guard::prepare_layout(plan.provider, &layout).map_err(layout_error)?;
         if plan.provider != ProviderKind::Direct {
             if require_supervisor_exit {
@@ -377,8 +401,17 @@ impl ProcessLauncher {
                 let executable = self.executable.clone();
                 let profile = self.profile.clone();
                 let provider = plan.provider;
+                #[cfg(target_os = "linux")]
+                let edit = vault.as_ref().map(|setup| setup.policy_edit());
                 tokio::task::spawn_blocking(move || {
-                    policy::write(&paths, &executable, provider, profile.as_ref())
+                    policy::write(&paths, &executable, provider, profile.as_ref(), |policy| {
+                        #[cfg(target_os = "linux")]
+                        if let Some(edit) = edit {
+                            edit(policy);
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = policy;
+                    })
                 })
                 .await
                 .map_err(|error| LaunchError::start_failed(error.to_string()))??;
@@ -393,6 +426,11 @@ impl ProcessLauncher {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        if let Some(setup) = vault.as_ref() {
+            command.stderr(Stdio::null());
+            setup.prepare_command(&mut command);
+        }
         let mut tree = ProcessTree::try_new().map_err(|error| {
             LaunchError::start_failed(format!("cannot prepare the worker process tree: {error}"))
         })?;
@@ -403,6 +441,8 @@ impl ProcessLauncher {
                 plan.program.display()
             ))
         })?;
+        #[cfg(target_os = "linux")]
+        let vault_ca = vault.map(crate::vault::launch::Setup::send);
         if let Err(error) = tree.attach(&child) {
             tree.terminate();
             let _ = child.start_kill();
@@ -492,6 +532,8 @@ impl ProcessLauncher {
             pid,
             tree,
             child: tokio::sync::Mutex::new(Some(child)),
+            #[cfg(target_os = "linux")]
+            _vault_ca: vault_ca,
             require_supervisor_exit,
             stop_timeout: self.stop_timeout,
             stopped: AtomicBool::new(false),
@@ -710,6 +752,8 @@ pub struct WorkerHandle {
     pid: Option<u32>,
     tree: ProcessTree,
     child: tokio::sync::Mutex<Option<Child>>,
+    #[cfg(target_os = "linux")]
+    _vault_ca: Option<tempfile::TempDir>,
     require_supervisor_exit: bool,
     mcp: Arc<SandboxMcp>,
     server: WorkerServerInfo,

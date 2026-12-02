@@ -28,6 +28,7 @@ futures.workspace = true
 peri-middlewares = { path = "../peri-middlewares" }
 # 整组停止与退出确认复用既有 ProcessTree，不自写杀进程组。
 peri-process = { path = "../peri-process" }
+peri-sandbox-protocol = { path = "../peri-sandbox-protocol" }
 rmcp = { workspace = true, features = [
     "client",
     "transport-streamable-http-server",
@@ -40,6 +41,7 @@ sha2.workspace = true
 sqlx.workspace = true
 srt = { git = "https://github.com/KonghaYao/sandbox-runtime-rs.git", rev = "036c6c61bcd3f12c792908c772258e7aa37dbba7" }
 tempfile.workspace = true
+subtle = "2"
 thiserror.workspace = true
 # 服务入口绑定 TCP、多线程 runtime、SIGTERM；lifecycle 用 process/fs/io-util/sync/time。
 tokio = { workspace = true, features = [
@@ -59,6 +61,7 @@ tracing-subscriber.workspace = true
 tokio-util = { workspace = true, features = ["io"] }
 tower.workspace = true
 uuid.workspace = true
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -66,3 +69,6 @@ libc = "0.2"
 [dev-dependencies]
 tower.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time", "test-util"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+srt-proxy = { git = "https://github.com/KonghaYao/sandbox-runtime-rs.git", rev = "036c6c61bcd3f12c792908c772258e7aa37dbba7" }

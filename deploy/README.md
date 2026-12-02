@@ -11,7 +11,7 @@
 - `llm-gateway-config`：一次性把 `upstreams.json` 渲染成网关与 Peri 配置（`--profile tools`）
 - `mock-upstream`：自检用的假 OpenAI 上游（`--profile tools`）
 - `peri-swarm`：网关二进制（HTTP API + 进程内 ACP Host），默认 2 个副本
-- `peri-sandbox`：独立、单副本、有状态的沙箱执行服务（Bun + SRT/bwrap）
+- `peri-sandbox`：独立、单副本、有状态的沙箱执行服务（Rust + 内嵌 SRT）
 - `nginx`：副本组前面的入口，负责 HTTP 转发与 SSE 透传
 
 > 本机已按下面步骤启动并完成检查（2 副本 + nginx + 一次建/删会话）；
@@ -433,8 +433,8 @@ rm config/llm-gateway/upstreams.routecheck.json
 - [Vaults overlay](docker-compose.vaults.yml) 与 `docker-compose.yml` 一起使用，要求 Docker Compose 2.24.4+。网关要求从环境显式开启 `PERI_SWARM_VAULTS_ENABLED`（`1/true/yes/on`）；不加 overlay 时沿用上面的端口与 HTTP 入口。启用前核对[部署约束与 TLS 要求](../peri-swarm/README.md#vault-部署-overlay-与-tls候选未部署)。
 - 从受控环境注入 `PERI_SWARM_VAULT_KEY_ENV` 指定的变量；未指定时只注入 `PERI_SWARM_VAULT_KEY`。不要用实际凭据渲染或打印 Compose 模型。
 - `PERI_SWARM_VAULT_TLS_DIR` 指向构建上下文之外的绝对目录。`ingress.crt` / `ingress.key` 供 nginx 对外提供 HTTPS；`gateway.crt` / `gateway.key` 供网关 listener 使用。网关启动只接受单一 `DNS:peri-swarm` SAN；`gateway-ca.crt` 对应的专用 CA 只签发这种网关证书，不用于入口或出站。Compose 不挂载 CA 签名私钥；本地文件 secret 保留宿主文件权限，确保 Swarm UID `10001` 和 nginx master 分别可读自己的私钥，不得放宽为所有用户可读。
-- `${PERI_SWARM_PORT:-8080}` 只接受 HTTPS，不发布网关副本端口。两个副本与单个 sandbox 在同一 Docker 主机共享本地 tmpfs 命名卷 `vault-socket`（UID/GID `10001`、目录 `0700`）；Swarm 只读，Bun 创建 `0600` socket。离线排空期间保留 sandbox 和卷挂载，保持父目录 inode 不变。普通 sandbox 请求仍用既有桥；Vault 材料不走 TCP。
-- 出站 TLS 的临时 CA 使用仅挂到 `peri-sandbox` 的 `/run/peri-vault-ca` 专用 tmpfs（`nodev,nosuid,noexec`，UID/GID `10001:10001`、目录 `0700`），不进入 `peri-sandbox-data` 或私桥卷。Bun 验证实际挂载；缺失、不受支持或权限不符时 Vault 不可执行，不回退到磁盘。带凭据的每个 run 使用独立目录，确认停止后清理；沙箱只读信任包。
+- `${PERI_SWARM_PORT:-8080}` 只接受 HTTPS，不发布网关副本端口。两个副本与单个 sandbox 在同一 Docker 主机共享本地 tmpfs 命名卷 `vault-socket`（UID/GID `10001`、目录 `0700`）；Swarm 只读，Sandbox 创建 `0600` socket。离线排空期间保留 sandbox 和卷挂载，保持父目录 inode 不变。普通 sandbox 请求仍用既有桥；Vault 材料不走 TCP。
+- 出站 TLS 的临时 CA 使用仅挂到 `peri-sandbox` 的 `/run/peri-vault-ca` 专用 tmpfs（`nodev,nosuid,noexec`，UID/GID `10001:10001`、目录 `0700`），不进入 `peri-sandbox-data` 或私桥卷。Sandbox 验证实际挂载；缺失、不受支持或权限不符时 Vault 不可执行，不回退到磁盘。带凭据的每个 run 使用独立目录，确认停止后清理；沙箱只读信任包。
 - CA 校验的 `/healthz` 只检查网关 HTTPS，不等于 Vault 就绪。Linux Vault 执行还须通过委派 cgroup v2（含 `cgroup.kill`）、SRT 和停止证明门禁；overlay 不引入宿主全局特权，也不替宿主完成 cgroup 委派。参见 [Vault 运维边界](../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放)，勿在生产启用。
 - [隔离验收 overlay](docker-compose.vaults-test.yml) 作为第三个 `-f` 文件使用。用 `-p` 显式指定独立项目（避免继承已有 `COMPOSE_PROJECT_NAME`），另选未占用的 loopback HTTPS 端口和已构建的候选镜像。Swarm settings 指向 `http://model-stub:9496/v1`，sandbox settings 只允许经批准的独立 HTTPS fixture。验收者另行准备 fixture、证书和隔离 settings，不复用部署配置或凭据；发布包保留 model stub 的相对路径。
 
@@ -703,7 +703,7 @@ agent 在 `session/new.mcpServers` 里只拿到一个内部条目 `workspace`：
   "name": "workspace",
   "type": "http",
   "url": "http://peri-sandbox:8081/sandboxes/<logicalEnvId>/mcp",
-  "headers": [{ "name": "Authorization", "value": "Bearer <outer Bun token>" }],
+  "headers": [{ "name": "Authorization", "value": "Bearer <Sandbox bearer>" }],
   "_meta": { "peri": { "swarmSandbox": true } }
 }
 ```
@@ -716,7 +716,7 @@ URL 由 `PERI_SWARM_BUN_BASE_URL` 推导，不硬编码 loopback。工具调用�
 ## 环境（OpenAI Agents API）
 
 网关实现官方 `agents/environments` 的 create/retrieve/list，并额外提供 Peri 扩展的
-DELETE；形状按官方 Agents API，而不是内部 Bun 桥的 `/v1/sandboxes`。下面的命令经
+DELETE；形状按官方 Agents API，而不是内部 Sandbox v1的 `/v1/sandboxes`。下面的命令经
 网关容器发起：
 
 ```bash
@@ -765,7 +765,7 @@ docker compose exec -T --index=1 peri-swarm sh -c \
 列表是 `logical_env_id` keyset 分页：`limit` 1..=100（默认 20），`after` 取上一页的
 `last_id`，`order` 为 `asc`/`desc`，返回
 `{"object":"list","data":[...],"first_id":...,"last_id":...,"has_more":false}`。
-每个 item 都要实时观察一次 Bun 桥，所以是有界 N+1；桥不可达时整页 `503`，
+每个 item 都要实时查询一次 Sandbox，所以是有界 N+1；桥不可达时整页 `503`，
 不会伪造状态。
 
 环境的停止与删除：
@@ -775,11 +775,9 @@ docker compose exec -T --index=1 peri-swarm sh -c \
   `200 {id,object:"agent.environment.deleted",deleted:true}`；未知或已删除
   `404 unknown_environment`，有引用 `409 environment_in_use`，桥失败
   `503 sandbox_bridge_unavailable`。
-- 对单个环境要真正删除数据，只能用 Bun 私有的
-  `DELETE /v1/sandboxes/{logicalEnvId}?deleteData=true`（见「Sandbox 服务」）；
-  不带 `deleteData=true` 时也只停进程并保留数据。它不会清理网关的
-  `swarm_bindings` 行，之后该环境仍能 retrieve，但显示 `failed` +
-  `sandbox_not_found`。
+- 永久删除已确认停止的工作区由 Sandbox API v1 执行。
+  `POST /v1/sandboxes/{sandbox_id}/stop` 停止执行并保留数据，`DELETE /v1/sandboxes/{sandbox_id}` 清理目录并退役 ID。
+  这些操作作用于 Sandbox 登记。Swarm 的环境关联由网关维护。
 
 本期明确的契约缺口：
 
@@ -803,7 +801,7 @@ docker compose exec -T --index=1 peri-swarm sh -c \
 - `peri-sandbox` 是**单副本有状态**服务，不能 `--scale`。两个网关副本共用它；
   同一个 logical environment 在它内部只对应一个 sandbox 进程。
 - 上述自动恢复只适用于普通会话。Vault 候选跨 actor 实例不继承 ACP 停止确认；
-  停用、故障与 Bun 重启后请按 [Vault 离线排空说明](../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放) 核对，勿直接启用生产开关。
+  停用、故障与 Sandbox 重启后请按 [Vault 离线排空说明](../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放) 核对，勿直接启用生产开关。
 
 ## 沙箱与持久化
 
@@ -878,9 +876,7 @@ docker compose exec -T --index=1 peri-swarm sh -c \
   只 `restart` 不会重新读取 `.env`，两个服务会继续使用旧 token。
 - 不要给 `peri-sandbox` 增加 `ports`、`network_mode: host` 或第二个副本。它没有
   集群协调，两个实例写同一个卷会破坏 bindings 与 workspace 归属。
-- 沙箱镜像必须用 Bun（`Bun.serve` + 直接跑 TypeScript 源码），不能用 Node 替代；
-  `bun.lock` 固定 `@anthropic-ai/sandbox-runtime` 0.0.81，镜像内的 frozen install
-  是运行时要求，不是风格选择。
+- 沙箱镜像使用 Rust 二进制与内嵌 SRT。
 - 上游模型 key 与网关 client key 只在 `config/llm-gateway/gateway.env`（`0600`，
   已被 `.gitignore`）；`settings.json` 只含 client key，且是渲染产物；`.env` 不含任何
   模型凭据。`settings.json` 仍是占位 client key 时 peri-swarm 能启动，但第一次推理

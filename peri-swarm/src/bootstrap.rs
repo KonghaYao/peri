@@ -336,7 +336,6 @@ pub struct BootstrapConfig {
     /// with a diagnosable "bridge not configured" error; `none` sessions are
     /// unaffected.
     pub sandbox: Option<SandboxClientConfig>,
-    sandbox_native_v1: bool,
     pub vaults: crate::config::VaultConfig,
     /// Automations switch and scheduler tuning; parsed once with the rest of
     /// the process configuration so a typo fails startup.
@@ -495,7 +494,7 @@ impl BootstrapConfig {
                 reason: format!("requires {BUN_BASE_URL_ENV}"),
             });
         }
-        if native_v1 && bun_token.is_none() {
+        if bun_base_url.is_some() && bun_token.is_none() {
             return Err(ConfigError::MissingEnv(BUN_TOKEN_ENV));
         }
         // A reachable-from-the-network bridge without a token is an open
@@ -538,7 +537,6 @@ impl BootstrapConfig {
                 bearer_env: bun_bearer_env,
             },
             sandbox,
-            sandbox_native_v1: native_v1,
             vaults,
             automations,
         })
@@ -562,9 +560,10 @@ impl BootstrapConfig {
             model: self.model.clone(),
             channel_capacity: ACTOR_CHANNEL_CAPACITY,
             vaults,
-            sandbox: self.sandbox.clone().map(|config| {
-                crate::sandbox::BunSandboxClient::new(config).with_native_v1(self.sandbox_native_v1)
-            }),
+            sandbox: self
+                .sandbox
+                .clone()
+                .map(|config| crate::sandbox::BunSandboxClient::new(config).with_native_v1(true)),
         }
     }
 

@@ -13,6 +13,6 @@
 
 普通 v1 的测试包含部署内的两执行端拓扑。Herdr 管理的两台真机、`pgx` 与 OpenAI SDK 的完整会话恢复仍需验收。Workspace 空闲唤醒接在新用户输入入口，同一已接收 turn 内的按工具唤醒仍待实现。
 
-旧 Vault UDS 仍使用原桥。Rust 的 Vault 凭据交接、同机排空及迁移验证留待后续。导入命令只对普通登记和目录做离线检查，迁移前仍需核对旧 PG 绑定。Swarm 的新环境目前沿用现有的先预留、后写绑定顺序。
+Vault 私桥与凭据交接见更新后的 [Rust Vault 验收](peri-sandbox-native-vault.md)。普通导入命令对登记和目录做离线检查，迁移前仍需核对 PG 绑定。Swarm 的新环境目前沿用现有的先预留、后写绑定顺序。
 
 [Sandbox v1 契约](../design/peri-sandbox-v1.openapi.yaml) · [裸机启动](../../deploy/peri-swarm-mini/README.md#裸机启动)

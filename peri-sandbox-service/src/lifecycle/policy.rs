@@ -54,6 +54,7 @@ pub(super) fn write(
     executable: &Path,
     provider: ProviderKind,
     profile: Option<&Profile>,
+    edit: impl FnOnce(&mut serde_json::Value),
 ) -> Result<(), LaunchError> {
     let io_error = |error: std::io::Error| {
         LaunchError::start_failed(format!("cannot write {}: {error}", layout.policy.display()))
@@ -126,7 +127,7 @@ pub(super) fn write(
         Some(profile) => profile.allowed_domains.iter().map(String::as_str).collect(),
         None => DEFAULT_DOMAINS.to_vec(),
     };
-    let policy = json!({
+    let mut policy = json!({
         "filesystem": {
             "denyRead": ["/"],
             "allowRead": read,
@@ -141,6 +142,7 @@ pub(super) fn write(
             "allowAllUnixSockets": false
         }
     });
+    edit(&mut policy);
     let mut temporary = tempfile::NamedTempFile::new_in(&layout.sandbox_root).map_err(io_error)?;
     temporary
         .write_all(policy.to_string().as_bytes())

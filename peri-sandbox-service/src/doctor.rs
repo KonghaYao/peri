@@ -300,10 +300,9 @@ pub fn run(disabled_srt: bool) -> DoctorReport {
     let settings_path =
         settings::resolve_settings_path(settings_value.as_deref(), home.as_deref()).ok();
     let settings = settings::load_from_value(settings_value.as_deref(), home.as_deref());
-    let srt_value = std::env::var_os(SRT_CLI_ENV);
     let executable = PathBuf::from(current_executable());
     let srt = select_provider(&platform, &provider_selection)
-        .and_then(|provider| service_runtime(provider, srt_value.as_deref(), &executable));
+        .and_then(|provider| service_runtime(provider, None, &executable));
     report(DoctorInput {
         config,
         platform,

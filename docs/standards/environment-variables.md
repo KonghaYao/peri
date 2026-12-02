@@ -114,7 +114,6 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
 | `PERI_SANDBOX_PROVIDER` | Rust 服务缺省在 macOS 选择 `macos`，在 Linux 选择 `process-group`。显式 `auto` 在 Linux 选择 `systemd`。裸跑由命令行 `--disabled-srt` 显式选择。`systemd` 提供 cgroup 级 CPU、内存和进程数额度。 | `peri-sandbox-service/src/lifecycle/provider.rs` |
-| `PERI_SANDBOX_SRT_CLI` | 外置 SRT 的绝对路径覆盖项。缺省使用同一二进制内嵌的 Rust SRT。裸跑忽略此项。 | `peri-sandbox-service/src/lifecycle/launch.rs` |
 | `PERI_SWARM_SANDBOXES_ROOT` | 沙箱根目录；缺省 `~/.peri-swarm/sandboxes`，必须绝对。`serve` 缺失时按 0700 创建，已存在则必须是真实目录且权限不宽于 0700；非法值报 `invalid_config`。doctor 不创建目录，缺失或权限不符记为失败。 | `peri-sandbox-service/src/config.rs`、`npm-packages/peri-sandbox/src/swarm/manager.ts` |
 | `PERI_SWARM_BUN_BIND` | 监听地址，缺省 `127.0.0.1:8081`；只接受 loopback 三值（`127.0.0.1`/`::1`/`localhost`）或显式 opt-in 的非 loopback，端口 1..65535；非法值报 `invalid_config`。 | `peri-sandbox-service/src/config.rs`、`npm-packages/peri-sandbox/src/swarm/main.ts` |
 | `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK` | 非 loopback 绑定的显式开关；`1/true/yes/on` 或 `0/false/no/off`，其他值报 `invalid_config`。开启后仍要求非空 `PERI_SWARM_BUN_TOKEN`。 | 同上 |
@@ -123,23 +122,28 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `PERI_SANDBOX_NODES_FILE` | 主控的 YAML 节点清单。每项包含 `id`、SSH 转发后的回环 `endpoint` 和凭据所在的 `token_env`。 | `peri-sandbox-service/src/v1/cluster.rs` |
 | `PERI_SANDBOX_NODE_ID` | 执行服务的节点名，内容匹配主控清单，随本地 SQLite 根持久登记。 | `peri-sandbox-service/src/v1/mod.rs` |
 | `PERI_SANDBOX_PUBLIC_BASE_URL` | `mcp_url` 使用的 HTTP(S) origin。缺省取服务监听地址。Swarm 配置的 Sandbox 地址须一致。 | `peri-sandbox-service/src/main.rs` |
-| `PERI_SANDBOX_LEGACY_HTTP` | `1` 启用 #660 的旧普通 HTTP 路由，用于旧客户端过渡。 | `peri-sandbox-service/src/main.rs` |
 | `PERI_SWARM_IDLE_MS` | 空闲回收阈值（毫秒），缺省 30 分钟；非负整数，`0` 关闭回收；非法值报 `invalid_config`。 | `peri-sandbox-service/src/config.rs`、`src/idle.rs` |
 | `PERI_SANDBOX_SETTINGS` | 旧 settings 文档路径，缺省 `~/.peri-sandbox/settings.json`；只读校验 strictObject（`periPath`/`periSha256` 必填），不写回、不新增键。显式路径缺失或 schema 非法在 doctor 中记为失败。 | `peri-sandbox-service/src/settings.rs` |
 
 ## Swarm Vaults
+
+| 变量 | 用途 | 消费入口 |
+| --- | --- | --- |
+| `PERI_SANDBOX_VAULT_ROOT` | Sandbox 的独立 Vault 状态根，和普通根、socket 目录分离。设置后启用私有 Vault 服务。 | `peri-sandbox-service/src/vault/socket.rs` |
+| `PERI_SANDBOX_VAULT_SOCKET` | Sandbox 与 Swarm 共用的同 UID 私有 Unix socket，默认 `/run/peri-vault/v.sock`。 | `peri-sandbox-service/src/vault/socket.rs`、`peri-swarm/src/bootstrap_vaults.rs` |
+| `PERI_SANDBOX_VAULT_CA_ROOT` | Linux 宿主的独立私有 tmpfs，用于每次运行的出站 CA，默认 `/run/user/<uid>/peri-vault-ca`。 | `peri-sandbox-service/src/vault/ca.rs` |
+
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
 | `PERI_SWARM_VAULTS_ENABLED` | Vaults 启动门控，默认 `false`；接受 `1/true/yes/on`、`0/false/no/off`，非法值拒绝启动。开启时核验非空密文的 key ID、强制现有 gateway listener 使用 TLS，并要求在打开数据库前通过 TLS 配置与上一运行周期停止探针。关闭时不读主密钥值或 TLS 文件、不访问私桥，状态库仍初始化或升级到当前 schema 版本（v3）。 | `peri-swarm/src/config_vaults.rs`、`peri-swarm/src/bootstrap_vaults.rs` |
 | `PERI_SWARM_VAULT_KEY_ENV` | 当前主密钥的变量**名**，默认 `PERI_SWARM_VAULT_KEY`；目标值仅在启用启动或离线 `vault-rekey` 时读取。 | `peri-swarm/src/config_vaults.rs` |
 | `PERI_SWARM_VAULT_NEXT_KEY_ENV` | 下一把主密钥的变量**名**，无默认；仅离线 `vault-rekey` 读取，必须与当前目标不同。 | `peri-swarm/src/config_vaults.rs` |
-| `PERI_SWARM_BUN_VAULT_SOCKET` | Rust 与 Bun 共用的绝对 Unix socket 路径，默认 `/run/peri-vault/v.sock`；同 UID、私有父目录 `0700`、socket `0600`。Bun 在显式配置路径时要求已有桥 Bearer；使用默认路径时还要求默认私有目录已存在。网关专用会话与离线 `vault-drain` 只走此私桥。 | `peri-swarm/src/bootstrap_vaults.rs`、`npm-packages/peri-sandbox/src/swarm/main.ts` |
 | `PERI_SWARM_VAULT_TLS_CERT_FILE` | 仅在启用时读取。网关证书链的绝对 PEM 文件路径；部署以只读文件提供，缺失或非法拒绝启动，不退回明文。 | `peri-swarm/src/bootstrap_vaults/tls.rs` |
 | `PERI_SWARM_VAULT_TLS_KEY_FILE` | 仅在启用时读取。与证书匹配的私钥绝对 PEM 文件路径；部署以只读 secret 提供，缺失、非法或不匹配拒绝启动。 | `peri-swarm/src/bootstrap_vaults/tls.rs` |
 | `PERI_SWARM_VAULT_TLS_DIR` | 仅 Vaults Compose overlay 读取，无默认值。指向镜像构建上下文之外的绝对目录；按 [部署说明](../../deploy/README.md#vaults-https-入口候选未部署) 提供专用 CA 与两跳证书，逐文件只读挂载。 | `deploy/docker-compose.vaults.yml` |
 
-启用网关时按既有桥配置提供普通 `PERI_SWARM_BUN_BASE_URL` 和桥 Bearer，两条桥的路由仍隔离。离线 `vault-drain` 只读取 `PERI_SWARM_STATE_STORE`、上述 socket 路径与直接注入的 `PERI_SWARM_BUN_TOKEN`，不继承网关的 Bearer 变量名选择器。专用会话未获发布许可；停用、满表和跨 owner 排空边界见 [Swarm 运维说明](../../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放)。
+启用网关时配置普通 `PERI_SWARM_SANDBOX_BASE_URL` 和桥 Bearer。离线 `vault-drain` 只读取 `PERI_SWARM_STATE_STORE`、上述 socket 路径与直接注入的 `PERI_SWARM_BUN_TOKEN`，不继承网关的 Bearer 变量名选择器。专用会话未获发布许可；停用、满表和跨 owner 排空边界见 [Swarm 运维说明](../../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放)。
 
 `PERI_SWARM_VAULT_TEST_*` 仅供 [隔离验收 overlay](../../deploy/docker-compose.vaults-test.yml) 选定项目、入口端口、候选镜像、settings 路径与回收时长，不由生产部署或应用读取。
 

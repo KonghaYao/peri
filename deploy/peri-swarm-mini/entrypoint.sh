@@ -4,7 +4,7 @@
 # One container hosts the single-node stack:
 #   * an embedded PostgreSQL 17 (the pgx binary carries the installation
 #     archive; the data directory and password file live on the volume),
-#   * the peri-swarm gateway, which spawns its own Rivet engine binary.
+#   * the peri-swarm Mini gateway with its local scheduler.
 #
 # PostgreSQL starts first so the gateway can open both stores immediately.
 # If either child exits the container stops; SIGTERM drains the gateway before
@@ -46,7 +46,7 @@ cp "$SETTINGS_SECRET" "$BUILD_TMP"
 chmod 600 "$BUILD_TMP"
 mv "$BUILD_TMP" "$SETTINGS_PATH"
 
-# The gateway requires a stable machine id; mini runs exactly one replica, but
+# The gateway requires a stable machine id. Mini runs exactly one process, but
 # the id still has to survive restarts. Publish a complete file: an interrupted
 # first start must not leave an empty machine-id that every later start rejects.
 MACHINE_ID_FILE="$HOME_DIR/machine-id"

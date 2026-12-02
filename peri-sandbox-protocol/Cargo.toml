@@ -1,0 +1,9 @@
+[package]
+name = "peri-sandbox-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Shared private Sandbox Vault wire metadata"
+
+[dependencies]
+url = "2"

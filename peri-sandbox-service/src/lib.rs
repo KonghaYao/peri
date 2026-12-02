@@ -1,4 +1,4 @@
-//! peri-sandbox 原生普通服务。
+//! Rust Sandbox v1 和独立的 Linux Vault 私桥。
 //!
 //! 本 crate 接管 `npm-packages/peri-sandbox/src/swarm` 的普通 TCP 面：管理 API
 //! （[`admin`]）、绑定持久化（[`bindings`]）、配置与根目录（[`config`]）、外层
@@ -11,7 +11,7 @@
 //! worker，argv 由 `lifecycle::launch::plan_for` 按 `PERI_SANDBOX_PROVIDER`
 //! 产出（`direct` 为同一二进制的隐藏 `mcp-start`，其余经 SRT CLI），完成
 //! `initialize`/`tools/list` 后标记 `ready`；idle 回收与 `DELETE` 走同一 close
-//! 路径，保留数据目录与 `lastRunId`。Vault 私有桥与裸机切换不在本 crate 范围。
+//! 路径，保留数据目录与 `lastRunId`。Vault 私桥由 Linux 上的一份独立登记、私有 Unix socket 和受管 cgroup 提供。
 //!
 //! 兼容基线是 Bun 的 `swarm/{main,server,manager,bindings,errors}.ts`：错误体恒为
 //! `{error:{code,message}}`，响应头固定 `application/json; charset=utf-8`，
@@ -31,6 +31,8 @@ pub mod mcp_start;
 mod paths;
 pub mod settings;
 pub mod v1;
+#[cfg(target_os = "linux")]
+pub mod vault;
 
 #[cfg(test)]
 mod test_support;

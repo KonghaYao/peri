@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::admin::JSON_CONTENT_TYPE;
 use crate::errors::{ErrorCode, SwarmError};
-use crate::lifecycle::{Manager, RequestGuard, SandboxState};
+use crate::lifecycle::{Manager, SandboxState};
 use crate::mcp::backend::SandboxMcp;
 use crate::mcp::cold::{ColdAnswer, ColdSnapshot};
 use crate::mcp::headers::forward_headers;
@@ -269,7 +269,7 @@ fn build_inner_request(
 ///
 /// body 读完/断开才释放占用；任务观察只解析 SSE `data:` 中的 JSON-RPC 结果，
 /// 不改写任何字节。
-fn finish(response: Response, guard: RequestGuard, backend: Arc<SandboxMcp>) -> Response {
+fn finish(response: Response, guard: impl Send + 'static, backend: Arc<SandboxMcp>) -> Response {
     let (parts, body) = response.into_parts();
     let stream = body.into_data_stream();
     let tap = ResponseTap {
@@ -300,6 +300,36 @@ fn finish(response: Response, guard: RequestGuard, backend: Arc<SandboxMcp>) -> 
         },
     );
     Response::from_parts(parts, Body::from_stream(limited))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn handle_vault(
+    backend: Arc<SandboxMcp>,
+    request: Request,
+    activity: impl Send + 'static,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let bytes = if parts.method == Method::POST {
+        match read_body(body).await {
+            Ok(bytes) => Some(bytes),
+            Err(error) => return proxy_error_response(error),
+        }
+    } else {
+        None
+    };
+    if let Some(payload) = bytes
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+    {
+        observe_payload(&backend, &payload);
+        if let Some(listen) = subscription::parse_listen(&payload) {
+            let response = subscription::open(&backend, listen).await;
+            return finish(response, activity, backend);
+        }
+    }
+    let inner = build_inner_request(parts.method, &parts.headers, backend.inner_token(), bytes);
+    let response = backend.handle_http(inner).await;
+    finish(response, activity, backend)
 }
 
 /// 从转发给外层的 SSE 中读取任务结果/通知；只观察，不缓存业务输出。

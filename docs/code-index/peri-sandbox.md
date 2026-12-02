@@ -53,7 +53,7 @@ close 删除时读不重建、也不返回半成品）。超时是进程内 dead
 （同二进制 worker + 单一权威 Workspace MCP，见任务契约的依赖例外）；
 `rivetkit`/`opentelemetry` 仍禁止。服务与 worker 运行时不初始化 PG/DB。
 
-镜像：`deploy/images/Dockerfile` 的 `rust-build-peri-sandbox-native` / `peri-sandbox-native` 是原生服务 target（`ENTRYPOINT … peri-sandbox serve`、`PERI_SANDBOX_PROVIDER=process-group`、`PERI_SANDBOX_SRT_CLI=/usr/local/bin/peri-sandbox-srt`、根目录 `/var/lib/peri-sandbox/s`）。现有 Bun `peri-sandbox` stage、`peri-sandbox-vaults` 与默认 target `default` 未改动；镜像内使用 `oven/bun:1.4.5-debian` 只为跑 SRT CLI（JS）。SRT policy 生成尚未实现（部署需提供 `<root>/<sandboxId>/policy.json`）。
+镜像 target `peri-sandbox`、`peri-sandbox-native` 与 `peri-sandbox-vaults` 都启动 Rust 二进制。Rust 生成内嵌 SRT 策略。Vault 运行时见 [设计](../design/68-sandbox-vault-runtime.md)。
 
 验证：`./scripts/cargo-rmcp-patched.sh test -p peri-sandbox`、
 `./scripts/cargo-rmcp-patched.sh clippy -p peri-sandbox --all-targets -- -D warnings`、

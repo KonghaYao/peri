@@ -1,6 +1,6 @@
 # Swarm 环境、MCP 与 Vault
 
-> 状态：现行设计。普通沙箱可通过 Rust Sandbox API v1 部署；托管环境、文件子资源与 Vault 均有实现，各自的证据范围不同。此处定义 Swarm 的公开资源与装配契约，沙箱进程及平台隔离由 [Sandbox 设计](67-sandbox-instance.md) 维护。[Sandbox v1](peri-sandbox-v1.openapi.yaml) 定义普通沙箱接口；[旧部署边界](67-sandbox-instance.md) 记录单实例与桥的边界。
+> `peri-sandbox` 同一 Rust 二进制服务普通 Sandbox API v1 和私有 Vault。此处定义 Swarm 的公开资源与装配契约。[实例隔离](67-sandbox-instance.md) · [Sandbox v1](peri-sandbox-v1.openapi.yaml) · [Vault 运行时](68-sandbox-vault-runtime.md)
 
 ## 环境如何附着
 
@@ -21,7 +21,7 @@
 
 `defer_loading` 是 Peri 的 server 级布尔扩展。缺省或 true 维持 deferred，模型通过 ToolSearch/ToolInvoke 发现与执行；false 将该 server 的工具直接列入模型 schema，名称仍为 `mcp__{server}__{tool}`。ACP 显式键 `_meta["peri.openai.defer_loading"]` 是提升依据。非法类型在 HTTP 层拒绝。普通 server 连接可后台完成，direct 不保证第一轮已经看到；内部 workspace 是独立的系统 MCP，其连接按宿主规则等待。[声明装配](../../peri-swarm/src/actor/runtime.rs) · [工具出口](23-mcp-builtin-routing.md)
 
-hosted 的内部 server 名固定为 `workspace`。v1 在装配、重新附着会话和受理新用户输入时显式请求 `start`，等待 Workspace MCP ready。旧桥通过冷快照回答握手和工具清单，并在首个真实 `tools/call` 唤醒 worker。[MCP 注入测试](../../peri-swarm/tests/it/mcp_injection_test.rs)
+hosted 的内部 server 名固定为 `workspace`。v1 在装配、重新附着会话和受理新用户输入时显式请求 `start`，等待 Workspace MCP ready。[MCP 注入测试](../../peri-swarm/tests/it/mcp_injection_test.rs)
 
 ## Sandbox v1
 
@@ -36,7 +36,7 @@ hosted 的内部 server 名固定为 `workspace`。v1 在装配、重新附着�
 
 多机主控用 `PERI_SANDBOX_NODES_FILE` 读取转发端口和执行端 token 的变量名。执行端设置 `PERI_SANDBOX_NODE_ID`，把节点名与状态根独有的身份绑定。主控使用持久存放的分配和命令序号处理重试，执行端独立校验该归属。主控及执行端分别使用本地 SQLite。
 
-切换时停掉旧服务，备份 PG 绑定和沙箱目录，离线对账后运行 `peri-sandbox import-bindings`。导入支持普通旧绑定。Vault 仍由原有 Unix socket 桥处理。参见 [启动命令](../../deploy/peri-swarm-mini/README.md#裸机启动) 与 [验收记录](../verification/peri-sandbox-native-v1.md)。
+切换时停掉原服务，备份 PG 绑定和沙箱目录，离线对账后运行 `peri-sandbox import-bindings`。Vault 独立核对预留日志与 cgroup 归属。[启动命令](../../deploy/peri-swarm-mini/README.md#裸机启动) · [验收记录](../verification/peri-sandbox-native-v1.md)
 
 ## 环境文件
 
@@ -55,6 +55,6 @@ Vault 默认关闭。启用后公开资源仅支持 environment-variable credent
 
 会话创建的 `vault_ids` 冻结本次有效集合；更新省略保留，null 或空数组清除，数组替换。带 Vault 的会话要求专用 hosted 环境并先完成 readiness；网络限制只在创建时接受。凭据和挂载快照使用 AES-256-GCM，各自绑定不同 AAD。删除 Vault 会清除活凭据；已挂载会话的快照仍由该会话持有，删除会话才清理。主密钥轮换需离线排空并在独占维护锁内统一处理活凭据和快照。[装配](../../peri-swarm/src/http/session_vaults.rs) · [换钥实现](../../peri-swarm/src/store/postgres/vault_rekey.rs)
 
-材料只在同宿主私有 Unix socket 与已验证的 SRT provider 间交接。普通 MCP/HTTP 桥拒绝 Vault 专用 namespace。关开关、actor 休眠或桥重启都不构成旧进程停止证明；恢复需核对持久 reservation、workspace 和 provider 确认旧范围全部退出。Linux 委派的 cgroup v2 是当前 Vault 执行边界，macOS 和跨主机接管没有该保证。Vault 本地契约、真实库、TLS、真实模型与部署验证分别登记于 [Vault 验收边界](../verification/feature-acceptance.md#历史记录的验收边界)。
+Swarm 经同宿主 Unix socket 把凭据交给 Rust Sandbox，再经继承的 FD 交给内嵌 SRT。Vault 工作区位于独立根目录，执行受 Linux 委派的 cgroup v2 约束。恢复核对持久归属、工作区与进程范围的停止证明。[Vault 运行时](68-sandbox-vault-runtime.md) · [Vault 验收边界](../verification/feature-acceptance.md#历史记录的验收边界)
 
 [返回 60 Swarm 托管宿主](60-swarm-host.md) · [设计目录](README.md)
