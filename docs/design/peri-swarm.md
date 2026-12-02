@@ -1338,7 +1338,13 @@ Bun：
   失败回滚停 worker」同样在一个 owned 任务里，取消一次启动不会留下内存 Ready 而
   磁盘无绑定；`reserve` 在提前确认 `reserved/starting/ready` 前发现绑定缺失会按
   描述补写，成功回执始终对应已确认的持久身份。`DELETE ?deleteData=true` 成功返回
-  即代表磁盘已无该绑定（内存缺键也按候选表重写文件），重启不复活旧身份。
+  即代表磁盘已无该绑定（内存缺键也按候选表重写文件），重启不复活旧身份：提交任务
+  在 spawn 之前取得该环境的提交锁并持有到结算，`close` 先持 `start_gate`、再取同一
+  把锁才读取 running/绑定并 `forget`，因此在途 start commit 必然排在删除之前，
+  close 开始后也不会再进入新的提交。已知残余：被取消的 `reserve`（或对已运行环境
+  的 `ensure` 补写）里已 detach 的绑定写入仍只按 bindings 表锁先后结算，与并发
+  DELETE 交错时可能落在 `forget` 之后；关闭它需要把 reserve 的身份确认+写入也放进
+  持锁的 owned 任务。
 - 路径迁移（B-3）：Bun 不 `realpath` 存储根，macOS `/tmp` 绑定与原生服务的
   `/private/tmp` 根指向同一位置。文件桥在鉴权比较前对两侧做“存在前缀
   canonicalize”（`paths::same_resolved_path`）；读路径（`describe`/list/write）

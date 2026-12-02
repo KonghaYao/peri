@@ -262,6 +262,83 @@ async fn restart_keeps_stopped_until_reserved_again() {
     assert_eq!(woken.state, SandboxState::Ready);
 }
 
+/// DELETE ?deleteData=true 与「已创建但尚未拿到 bindings 表锁」的 start commit
+/// 并发：删除必须排在在途提交之后，不能在 forget 成功后又被写回旧绑定。
+///
+/// 交错固定为：提交停在拿表锁之前（内存已登记 Ready、磁盘还没有绑定）→ 取消发起
+/// 启动的请求 → 并发删除 → 删除必须等提交结算后才落 forget。
+#[tokio::test]
+async fn delete_waits_for_a_start_commit_that_has_not_persisted_yet() {
+    let launcher = Arc::new(FakeLauncher::new());
+    let fixture = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
+    let sandbox_id = derive_sandbox_id("env-a");
+    let workspace = fixture.workspace(&sandbox_id);
+    fixture.manager.reserve("env-a").await.unwrap();
+
+    let gate = fixture.bindings.commit_gate();
+    gate.arm_before_lock();
+    let manager = fixture.manager.clone();
+    let starting = tokio::spawn(async move { manager.ensure("env-a").await });
+    gate.entered().await;
+    starting.abort();
+    assert!(starting.await.unwrap_err().is_cancelled());
+    assert!(
+        fixture.bindings.get("env-a").await.is_some(),
+        "the cancelled start has not persisted its binding yet"
+    );
+
+    let manager = fixture.manager.clone();
+    let closing = tokio::spawn(async move { manager.close("env-a", true).await });
+    // 只让出调度、不靠延时：close 若不等在途提交，会在这几个调度轮次里跑完。
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !closing.is_finished(),
+        "close must not return before the in-flight start commit settles"
+    );
+
+    gate.release();
+    let outcome = closing.await.unwrap().unwrap();
+    assert_eq!(
+        outcome,
+        CloseOutcome {
+            found: true,
+            closed: true,
+            deleted_data: true,
+        }
+    );
+
+    // 让被取消的提交有机会把它的绑定写回；修复后它在 close 返回前已结算，
+    // 这里观察不到任何东西。只让出调度，不靠延时。
+    let mut resurrected = None;
+    for _ in 0..5_000 {
+        if let Some(binding) = fixture.bindings.get("env-a").await {
+            resurrected = Some(binding);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        resurrected.is_none(),
+        "a cancelled start must not write its binding back after DELETE: {resurrected:?}"
+    );
+    let disk = BindingsStore::load(&fixture.root).unwrap();
+    assert!(disk.get("env-a").await.is_none());
+    assert!(fixture.manager.describe("env-a").await.is_none());
+    assert!(!workspace.exists());
+
+    // 同一 root 上重启：旧身份不复活。
+    let restarted = Manager::new(ManagerConfig {
+        root: fixture.root.clone(),
+        bindings: Arc::new(disk),
+        idle_ms: 30 * 60_000,
+        launcher: Arc::clone(&launcher) as Arc<dyn WorkerLauncher>,
+    })
+    .unwrap();
+    assert!(restarted.describe("env-a").await.is_none());
+}
+
 #[tokio::test]
 async fn a_cancelled_ensure_commits_the_binding_it_announced() {
     let launcher = Arc::new(FakeLauncher::new());

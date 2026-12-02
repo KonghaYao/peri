@@ -3,6 +3,10 @@
 //! 请求 future 在 `await` 处被丢弃（取消）时任务仍会跑完：要么绑定落盘并清理
 //! 预留，要么回滚 Ready、停 worker 并记录 `failed`。不会留下「内存 Ready 而磁盘
 //! 无绑定」的未提交状态供下一次 `reserve` 直接确认。
+//!
+//! 任务在 spawn **之前**取得该环境的提交锁（[`Manager::commit_lock`]），并持有到
+//! 提交结算；`close` 在读取 `running`/绑定与 `forget` 前取同一把锁，因此并发的
+//! `DELETE ?deleteData=true` 必然排在这一次提交之后，不会被写回旧绑定。
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -35,7 +39,11 @@ pub(super) async fn commit_start(
     let commit_id = logical_env_id.to_owned();
     let commit_reservation = reservation.clone();
     let commit_run_id = run_id.to_owned();
+    // 提交锁必须在 spawn 之前取到：否则「任务已创建但还没被调度」的窗口里，
+    // close 会越过这次提交去 forget，随后提交再把旧绑定写回。
+    let commit_guard = manager.commit_lock(logical_env_id).lock_owned().await;
     let commit = tokio::spawn(async move {
+        let _commit_guard = commit_guard;
         lock(&commit_manager.inner.state)
             .running
             .insert(commit_id.clone(), running);

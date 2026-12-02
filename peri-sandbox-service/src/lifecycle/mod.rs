@@ -8,7 +8,9 @@
 //!
 //! 删除屏障：close 在触碰 instance、目录或绑定之前先等待所有
 //! [`Manager::acquire_workspace_write`] lease 结算。文件桥（S4/S5）只使用这个接口，
-//! manager 不感知写协议。
+//! manager 不感知写协议。start commit 另有一道次序：提交任务全程持有该环境的
+//! 提交锁，close 在读取 running/绑定并 `forget` 之前取同一把锁，因此
+//! `DELETE ?deleteData=true` 的 `forget` 必然排在所有在途提交之后，不会被写回。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -66,6 +68,9 @@ struct Inner {
     now: Clock,
     state: std::sync::Mutex<State>,
     start_gates: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// 每个环境的身份提交锁：start commit 任务全程持有，close 与 `reserve` 在读取
+    /// `running`/绑定或写盘前取同一把锁（见 [`Manager::commit_lock`]）。
+    commit_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     close_serials: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     registry: std::sync::Mutex<Registry>,
     close_epoch: tokio::sync::watch::Sender<u64>,
@@ -126,6 +131,7 @@ impl Manager {
                 now: Arc::new(now),
                 state: std::sync::Mutex::new(State::default()),
                 start_gates: std::sync::Mutex::new(HashMap::new()),
+                commit_locks: std::sync::Mutex::new(HashMap::new()),
                 close_serials: std::sync::Mutex::new(HashMap::new()),
                 registry: std::sync::Mutex::new(Registry::default()),
                 close_epoch: tokio::sync::watch::channel(0).0,
@@ -195,6 +201,9 @@ impl Manager {
         self.when_close_settled(logical_env_id).await;
         let gate = self.start_gate(logical_env_id);
         let _guard = gate.lock().await;
+        // 与在途 start commit 互斥：下面「按描述补写绑定」的判定和写入之间不能
+        // 插进一次尚未结算的提交，否则会留下「内存 Failed + 磁盘带 runId」。
+        let _commit = self.commit_lock(logical_env_id).lock_owned().await;
         if let Some(description) = self.describe(logical_env_id).await {
             if matches!(
                 description.state,
@@ -377,19 +386,27 @@ impl Manager {
     ) -> Result<CloseOutcome, SwarmError> {
         let serial = self.close_serial(logical_env_id);
         let _serial = serial.lock().await;
+        // start gate 持到 close 结束：close 开始后不再有新的 start commit 进入。
+        let gate = self.start_gate(logical_env_id);
+        let _gate = gate.lock().await;
         self.begin_close(logical_env_id);
-        let _registration = CloseRegistration {
+        let registration = CloseRegistration {
             manager: self,
             logical_env_id,
         };
-        if require_idle && !self.idle_reclaimable(logical_env_id).await {
-            return Ok(CloseOutcome {
+        let outcome = if require_idle && !self.idle_reclaimable(logical_env_id).await {
+            Ok(CloseOutcome {
                 found: true,
                 closed: false,
                 deleted_data: false,
-            });
-        }
-        self.close_locked(logical_env_id, delete_data).await
+            })
+        } else {
+            self.close_locked(logical_env_id, delete_data).await
+        };
+        // 先清 closing 再放闸门：等到闸门的 `ensure`/`reserve` 不会落在
+        // 「闸门已释放、closing 仍在」的窗口里，也不会与本次 close 的尾段交错。
+        drop(registration);
+        outcome
     }
 
     async fn close_locked(
@@ -397,11 +414,10 @@ impl Manager {
         logical_env_id: &str,
         delete_data: bool,
     ) -> Result<CloseOutcome, SwarmError> {
-        // 先等在途 ensure 结束：它的 close 删除 entry，不能与启动竞态。
-        {
-            let gate = self.start_gate(logical_env_id);
-            let _guard = gate.lock().await;
-        }
+        // 在途 start commit 必须先结算：提交任务从 spawn 之前就持有该环境的提交
+        // 锁，拿到锁即代表此前的提交已写盘或已回滚。start gate 已在
+        // `close_internal` 持有，因此这里不会与新的提交竞争。
+        let _commit = self.commit_lock(logical_env_id).lock_owned().await;
         // 删除屏障：写 lease 未结算前不触碰 instance、目录或绑定。
         self.writes_settled(logical_env_id).await;
 
@@ -743,6 +759,20 @@ impl Manager {
     fn start_gate(&self, logical_env_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(
             lock(&self.inner.start_gates)
+                .entry(logical_env_id.to_owned())
+                .or_default(),
+        )
+    }
+
+    /// 该环境的身份提交锁。
+    ///
+    /// 一次提交包含「内存登记 Ready + 绑定落盘 + 失败回滚」，这三步必须在同一把
+    /// 锁下与 close 的 `forget`、`reserve` 的补写互斥。与 `start_gate` 的区别：
+    /// gate 保护「启动流程」，随调用方 future 取消而释放；提交锁由 owned 提交任务
+    /// 持有到提交结算，因此取消过的启动仍会把它排进 close 之前。
+    fn commit_lock(&self, logical_env_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            lock(&self.inner.commit_locks)
                 .entry(logical_env_id.to_owned())
                 .or_default(),
         )

@@ -17,7 +17,7 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 | --- | --- | --- |
 | 改管理面路由、`Allow` 与错误体 | `peri-sandbox-service/src/admin.rs`、`src/errors.rs` | `router`、`AdminState`、`SandboxView`；错误恒为 `{error:{code,message}}` + `application/json; charset=utf-8`；鉴权先于路由，`/healthz` 免鉴权；`ErrorCode::status` 是状态码唯一映射 |
 | 改预留/启动/关闭语义 | `src/admin.rs`、`src/lifecycle/mod.rs` | `POST /v1/sandboxes`：`lazy:true` 走 `Manager::reserve`，否则 `Manager::ensure`；`GET` 走 `describe`；`DELETE ?deleteData` 走 `close`。`Allow` 为 `GET, DELETE`；未知 404 `sandbox_not_found`，未知路由 404 `not_found` |
-| 改生命周期状态机 | `src/lifecycle/mod.rs`、`src/lifecycle/start_commit.rs` | `Manager`、`ManagerConfig`、`Reservation`、`Running`；`reserved|starting|failed` 预留、`ready` 运行、有 runId 的 `stopped`，`stopping` 不对外；并发 `ensure` 单飞；启动失败 502 `start_failed`/`backend_exited`；`stop_incomplete` 阻止自动重启；`reserve` 成功返回以 `bindings.json` 持久写入成功为前提，写失败不留下内存预留；`ensure` 的「登记 Ready + 持久写入 + 失败回滚停 worker」由 `start_commit::commit_start` 放进同一 owned 任务，请求取消不会留下「内存 Ready 而磁盘无绑定」；`reserve` 提前确认 `reserved|starting|ready` 前若绑定缺失会按描述补写 |
+| 改生命周期状态机 | `src/lifecycle/mod.rs`、`src/lifecycle/start_commit.rs` | `Manager`、`ManagerConfig`、`Reservation`、`Running`；`reserved|starting|failed` 预留、`ready` 运行、有 runId 的 `stopped`，`stopping` 不对外；并发 `ensure` 单飞；启动失败 502 `start_failed`/`backend_exited`；`stop_incomplete` 阻止自动重启；`reserve` 成功返回以 `bindings.json` 持久写入成功为前提，写失败不留下内存预留；`ensure` 的「登记 Ready + 持久写入 + 失败回滚停 worker」由 `start_commit::commit_start` 放进同一 owned 任务，请求取消不会留下「内存 Ready 而磁盘无绑定」；`reserve` 提前确认 `reserved|starting|ready` 前若绑定缺失会按描述补写；`close` 先持有 `start_gate`、再取该环境的提交锁（`Manager::commit_lock`）后才读取 `running`/绑定并 `forget`，因此 `DELETE ?deleteData=true` 排在所有在途 start commit 之后且不与新的提交交错 |
 | 改 idle 回收 | `src/lifecycle/mod.rs`、`src/idle.rs` | `Manager::sweep_idle`、`Sweeper::spawn`、`sweep_interval`；默认 30 分钟、`0` 关闭，周期 `clamp(idle/4,250ms,30s)`；只回收 `ready`、无在途请求/任务；回收保留数据与 `lastRunId`，投影 `stopped` |
 | 改 worker 启动/停止 | `src/lifecycle/worker.rs`、`src/lifecycle/launch.rs`、`src/lifecycle/fs_guard.rs` | `ProcessLauncher`（`current_exe()` + `plan_for`）、`WorkerLauncher`/`Worker` trait、`WorkerHandle::shutdown`；argv/env/cwd 只来自 `launch::plan_for`，`WorkerSpec` 携带 `sandbox_id`/`run_id`/`workspace_path`；启动前由 `fs_guard::prepare_layout` 创建/校验布局（0700、逐级拒绝符号链接；macOS tmp 必须真实目录 + 当前 uid + `mode & 0o077 == 0`，否则 409 `conflict`「untrusted sandbox tmp」）；SRT provider 另查 SRT CLI 可执行位与 `policy.json`，缺任何一项返回 `start_failed` 且不回落到 `direct`；ready 证明是 `initialize` + `tools/list`；stdio 由 `UpstreamProxy` 的 rmcp client 持有，停止顺序为取消上游客户端→SIGTERM 整组→超时 SIGKILL→`ProcessTree` 退出确认→按信任校验清理 macOS tmp（不可信则 `stop_incomplete`） |
 | 改 MCP 转发 | `src/mcp/proxy.rs`、`src/mcp/headers.rs` | `McpProxy::handle`；先 `begin_request` 再等 close 结算；冷态 POST 快照、其余 `ensure_for_request`；404/405/503/502 映射；剥 hop-by-hop/外层凭据、GET/HEAD 无 body、插内层 Bearer；响应体 Drop guard 释放占用并限 33 MiB |
@@ -29,7 +29,7 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 | 改进程内 MCP 服务 | `src/mcp/backend.rs` | `SandboxMcp::new/handle_http/tasks_busy/shutdown`；每沙箱一个 `StreamableHttpService`，上游 `UpstreamProxy`，协议固定 `2026-07-28`，`allowed_hosts` 关闭（不监听端口） |
 | 改 provider 选择与启动形状 | `src/lifecycle/provider.rs`、`src/lifecycle/launch.rs` | `ProviderKind`、`select_provider`、`selection_from_env`；`auto` 保持 darwin→macos、linux→systemd，另接受 `macos`/`direct`；`plan_for` 是四类 provider 的 program/argv/env 唯一来源（`direct` 本 bin；`macos`/`process-group` 为 SRT CLI；`systemd` 为 `systemd-run --user --pipe --wait … env -i …`），`systemd_unit`/`systemd_properties` 复用 Bun 的 unit 名与额度属性；只有 `systemd-user-unit` 有 cgroup 额度，`resource_quota_warning` 是 doctor 的差异告警来源；`PERI_SANDBOX_SRT_CLI` 与 `SRT_SECCOMP_FLAG` 是仓内唯一拼写点（命名待维护者定稿），`direct` 不读取 SRT 变量；`direct` 继承宿主环境但按 `WORKER_ENV_SCRUB` 剔除 `PERI_SWARM_BUN_TOKEN`（SRT plan 用固定环境） |
 | 改隐藏 worker 入口 | `src/mcp_start.rs`、`src/main.rs` | `mcp_start::parse_args/run`；argv 固定 `peri --capability workspace --stdio --confine-to-workspace --workspace <path>`；复用 `peri_middlewares::mcp::standalone::run`；入口在 Tokio 之前分派；`--srt-apply-seccomp` 仍未实现 |
-| 改绑定持久化与身份派生 | `src/bindings.rs` | `BindingsStore::{load,get,record,forget}`、`derive_sandbox_id`、`workspace_path`；`bindings.json` v1 严格 schema、普通文件 + 0600、临时文件 fsync 后 rename；`record`/`forget` 的「候选表 + flush + 内存表替换」在 owned 任务里串行完成（表锁随任务移动），调用方取消不打断提交、写失败保持原表；`forget` 不再把「内存缺键」当 no-op，成功返回即磁盘上已无该绑定；`sandboxId=sbx_+sha256("peri-sandbox-session:"+id)[0..32]` |
+| 改绑定持久化与身份派生 | `src/bindings.rs` | `BindingsStore::{load,get,record,forget}`、`derive_sandbox_id`、`workspace_path`；`bindings.json` v1 严格 schema、普通文件 + 0600、临时文件 fsync 后 rename；`record`/`forget` 的「候选表 + flush + 内存表替换」在 owned 任务里串行完成（表锁随任务移动），调用方取消不打断提交、写失败保持原表；`forget` 不再把「内存缺键」当 no-op，成功返回即磁盘上已无该绑定；测试专用 `CommitGate` 两阶段：`arm_before_lock` 停在拿表锁之前、`arm` 停在持锁写盘之前；`sandboxId=sbx_+sha256("peri-sandbox-session:"+id)[0..32]` |
 | 改启动配置与根目录 | `src/config.rs` | `ServeConfig::{from_env,from_lookup}`、`BindAddress::parse`、`prepare_sandboxes_root`、`inspect_sandboxes_root`；默认 `127.0.0.1:8081`，非 loopback 需 `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK` 真值且 token 非空；根目录真实、0700、启动时创建 |
 | 改外层 Bearer | `src/auth.rs` | `ExpectedToken::{new,from_env_value,matches}`；只接受 `Bearer <token>`，定长常量时间比较，token 不进日志与错误消息 |
 | 改旧 settings 只读解析 | `src/settings.rs` | `resolve_settings_path`、`load`、`load_from_value`；strictObject，`periPath`/`periSha256` 必填；不写新键、不合成默认文件 |
@@ -115,11 +115,17 @@ S6 新增：
 请求取消窗口（B-4）：
 
 - `src/bindings.rs` 的 `CommitGate`（`#[cfg(test)]`，`entered`/`release` 两个
-  `Notify`）让测试把提交精确停在写盘前，不靠延时。
+  `Notify`）让测试把提交精确停在指定阶段，不靠延时：`arm_before_lock` 停在拿
+  bindings 表锁之前（提交已创建、绑定尚未落盘），`arm` 停在持表锁写盘之前。
 - `lifecycle_test.rs::a_cancelled_ensure_commits_the_binding_it_announced`：abort
   停在提交中的 `ensure`，放行后内存与磁盘都落到已宣布的 Ready 状态，
   `BindingsStore::load` 能读回该绑定，下一次 `reserve` 返回 Ok，同一 root 新建
   Manager 后 `describe` 读回同一 `sandboxId`/`workspacePath`/`runId`。
+- `lifecycle_test.rs::delete_waits_for_a_start_commit_that_has_not_persisted_yet`：
+  abort 停在「拿表锁之前」的 `ensure` 后并发 `close(delete_data=true)`，close 在
+  闸门释放前不得返回；放行后 `BindingsStore::load` 读不到该绑定、工作区目录不存在、
+  同一 root 新建 Manager 的 `describe` 为 `None`。修复前该测试在「绑定被写回」
+  处失败（start commit 与 `forget` 之间没有同步边）。
 - `lifecycle_test.rs::reserve_repairs_a_live_identity_missing_its_binding`：内存
   Ready、磁盘无绑定（提交未完成的残留）时，`reserve` 按描述补写后返回，不留
   「成功回执但无持久身份」。
@@ -127,8 +133,8 @@ S6 新增：
   磁盘有绑定时 `forget` 仍重写文件；`DELETE ?deleteData=true` 成功返回后
   `BindingsStore::load` 读不到该绑定，重启不复活旧身份。
 
-规模事实：本 PR 触碰的 Rust 源文件最大是 `src/lifecycle/mod.rs`（956 行），
-`src/lifecycle/worker.rs` 737 行，`src/lifecycle/start_commit.rs` 86 行，均 <1000；
+规模事实：本 PR 触碰的 Rust 源文件最大是 `src/lifecycle/mod.rs`（986 行），
+`src/lifecycle/worker.rs` 737 行，`src/lifecycle/start_commit.rs` 92 行，均 <1000；
 实现并非全部在独立 crate：
 `peri-middlewares/src/mcp/upstream_proxy{,/state}.rs` 有 34 行改动，另含根
 `Cargo.toml`/`Cargo.lock`、`deploy/images/Dockerfile` 与 docs。

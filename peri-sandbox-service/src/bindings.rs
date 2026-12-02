@@ -89,21 +89,39 @@ pub fn workspace_path(root: &Path, sandbox_id: &str) -> Result<String, SwarmErro
     })
 }
 
-/// 提交闸门（测试专用）：把一次提交精确停在「写盘前」，让测试能取消外层请求
-/// 而不依赖延时撞窗口。
+/// 提交闸门（测试专用）：把一次提交精确停在一个阶段上，让测试能取消外层请求或
+/// 并发删除，而不依赖延时撞窗口。
+///
+/// 两个阶段对应两次不同的竞态：`BEFORE_LOCK` 停在拿 bindings 表锁之前（提交任务
+/// 已创建、内存已登记、绑定尚未落盘），`BEFORE_WRITE` 停在持表锁写盘之前。
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct CommitGate {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
-    armed: std::sync::atomic::AtomicBool,
+    armed: std::sync::atomic::AtomicU8,
 }
+
+/// 闸门未武装。
+#[cfg(test)]
+const GATE_OFF: u8 = 0;
+/// 停在拿 bindings 表锁之前。
+#[cfg(test)]
+const GATE_BEFORE_LOCK: u8 = 1;
+/// 停在持表锁写盘之前。
+#[cfg(test)]
+const GATE_BEFORE_WRITE: u8 = 2;
 
 #[cfg(test)]
 impl CommitGate {
-    /// 武装闸门：下一次提交停在写盘前。
+    /// 武装闸门：下一次提交停在写盘前（已持表锁）。
     pub(crate) fn arm(&self) {
-        self.armed.store(true, Ordering::SeqCst);
+        self.armed.store(GATE_BEFORE_WRITE, Ordering::SeqCst);
+    }
+
+    /// 武装闸门：下一次提交停在拿 bindings 表锁之前。
+    pub(crate) fn arm_before_lock(&self) {
+        self.armed.store(GATE_BEFORE_LOCK, Ordering::SeqCst);
     }
 
     /// 等到一次提交进入闸门。
@@ -116,8 +134,12 @@ impl CommitGate {
         self.release.notify_one();
     }
 
-    async fn pass(&self) {
-        if !self.armed.swap(false, Ordering::SeqCst) {
+    async fn pass(&self, phase: u8) {
+        if self
+            .armed
+            .compare_exchange(phase, GATE_OFF, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return;
         }
         self.entered.notify_one();
@@ -211,6 +233,10 @@ impl BindingsStore {
         #[cfg(test)]
         let gate = self.gate();
         let task = tokio::spawn(async move {
+            #[cfg(test)]
+            if let Some(gate) = gate.as_ref() {
+                gate.pass(GATE_BEFORE_LOCK).await;
+            }
             let mut entries = entries.lock_owned().await;
             let mut candidate = entries.clone();
             match change {
@@ -223,8 +249,8 @@ impl BindingsStore {
             }
             let text = render(&candidate)?;
             #[cfg(test)]
-            if let Some(gate) = gate {
-                gate.pass().await;
+            if let Some(gate) = gate.as_ref() {
+                gate.pass(GATE_BEFORE_WRITE).await;
             }
             flush(&path, text).await?;
             *entries = candidate;
