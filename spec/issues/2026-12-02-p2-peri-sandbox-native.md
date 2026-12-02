@@ -1,6 +1,6 @@
 # P2：peri-sandbox 原生化（普通 TCP 服务先行）
 
-**状态**：任务契约；S1、S2、S3 已实现（PR [#660](https://github.com/KonghaYao/peri/pull/660)，draft），S4–S6 未开始。
+**状态**：任务契约；S1、S2、S3、S4 已实现（PR [#660](https://github.com/KonghaYao/peri/pull/660)，draft），S5–S6 未开始。
 **创建日期**：2026-12-02。**优先级**：P2。**类型**：能力迁移（Bun 服务 → 同仓 Rust 二进制）。
 **来源**：TiboDots 交接计划（`/tmp/peri-sandbox-plan.md`，基线 `b6e844f3`）与
 Rust 设计 `.peri/plans/peri-sandbox-native-service.md`（工作笔记，不入库）。
@@ -54,8 +54,10 @@ worker 由同一二进制的隐藏 `mcp-start` 子命令启动，SRT 隔离交�
 | 身份 | `sbx_` + `sha256("peri-sandbox-session:"+id)[0..32]`；`<root>/<sandboxId>/workspace` |
 | `state=stopped` | `mcpUrl:null`，`runId` 为上次运行 |
 
-S1/S2/S3 明确未落地的契约（后续切片补齐，不得被当作已完成）：
-`/v1/sandboxes/{id}/files`（S4/S5）。
+S1–S3 曾明确未落地、现已由 S4 补齐的契约：`GET /v1/sandboxes/{id}/files`
+（锚定列表、UTF-16 游标、`limit`/`order`、5 万预算）。仍属 S5 的写入面：
+`POST /v1/sandboxes/{id}/files`（准入、原子写、删除屏障）；该路由的 405 `Allow`
+已按 Bun 基线写 `GET, POST`。
 
 ## 切片
 
@@ -64,7 +66,7 @@ S1/S2/S3 明确未落地的契约（后续切片补齐，不得被当作已完�
 | S1 | crate 骨架 + 入口分派 + config/auth + `/healthz` + bindings v1 + reserve/describe + settings 只读 + doctor 骨架 | 见下 |
 | S2 | 生命周期：reserve→ensure→ready→close→stopped、idle sweep、重启保持 stopped、`mcp-start` + `direct` launcher | 单次拉起、并发 ensure 只启一次、重启后 404、DELETE 语义 |
 | S3 | MCP 外层转发：冷态快照、POST/GET/DELETE、`202`/`405`/`503`、Bearer 替换、占用释放 | 冷 `tools/list` 不启动；首 `tools/call` 启动；断连释放计数 |
-| S4 | 文件桥读：锚定 list、UTF-16 游标、limit/order、5 万预算 | JS cursor 互相续页；符号链接/保留段 400；缺目录空页 |
+| S4 | 文件桥读：锚定 list、UTF-16 游标、limit/order、5 万预算（已实现，`src/files/{mod,list,walk,path,cursor}.rs`） | 与 JS cursor 互相续页；符号链接/保留段 400；缺目录空页 |
 | S5 | 文件桥写：12/8 MiB、准入、每目标串行、原子写、删除屏障 | 无 Content-Length 超限 413；写删两种顺序；超时不重建目录 |
 | S6 | 平台 launcher + doctor 完整体检 + 镜像目标 + Bun/Rust 对照夹具 | macOS `sandbox-exec`/Linux `process-group` 起停；对照 diff 为空 |
 
@@ -140,6 +142,32 @@ S1/S6 另跑 `… build --locked -p peri-sandbox`。
   覆盖冷态不启动、`tools/call` 启动与工具调用、`mcp-*` 头、405/404/502、订阅 ACK
   与断连释放；订阅溢出/complete/1 MiB 与凭据剥离由 `src/mcp/*_test.rs` 覆盖。
 
+### S4 验收
+
+- 路由：`GET /v1/sandboxes/{id}/files` 注册在 `/v1` Bearer 门禁下；未知 sandbox 404
+  `sandbox_not_found`；其他方法 405 `method_not_allowed` + `Allow: GET, POST`；
+  非法百分号编码 400 `invalid_request`；非法 id/vault id 400/403 与 S1 一致。
+- 锚定：只服务 `<root>/<sandboxId>/workspace`，`sandboxId` 必须匹配
+  `sbx_[a-f0-9]{32}`；`bindings.workspacePath` 只用于比对，被编辑成其他绝对路径时
+  409 `file_conflict`（不按绑定路径读取）。`reserved`/`stopped` 也能列，缺目录空页，
+  不 `ensure`、不起 worker；close 删除目录期间读不重建、不返回半成品。
+- 路径：`/workspace` 起、禁止 `\`/NUL/空段/`.`/`..`、首段保留
+  `.codex`/`.managed-agents*`（ASCII 折叠）、禁止 `/workspace/outputs`、UTF-16
+  长度 4096 与 128 段；过滤路径是符号链接/非目录 400 `invalid_file_path`，布局是
+  符号链接/非目录 409 `file_conflict`。
+- 列表：只返回普通文件、不跟随符号链接；临时名 `.peri-<24 hex>.tmp` 计数不返回；
+  按逻辑路径组件做 UTF-16 code unit 排序；`order` 默认 `desc`、`limit` 1..=100
+  默认 20，非法值 400 且 message 固定；5 万条目录项预算 → 413 `file_too_large`。
+- 游标：base64url(`{v:1,o,a}`) 与 Bun `files.ts` 逐字节互认；跨实现夹具
+  `tests/fixtures/files-list-cursor.json` 覆盖「Bun 生成 cursor → Rust 续页」与
+  「Rust 生成 cursor → Bun 续页」，含补充平面字符与 `E000-FFFF` 混排。
+- 测试：`src/files/mod_test.rs`（路由/Allow/401/404/409/413、close 行为、5 万预算）、
+  `src/files/list_test.rs`（顺序、游标、符号链接、深度、预算边界）、
+  `src/files/{path,cursor}_test.rs`、`src/files/fixture_test.rs`（夹具回放）。
+  验证：`./scripts/cargo-rmcp-patched.sh test -p peri-sandbox`、
+  `… clippy -p peri-sandbox --all-targets -- -D warnings`、
+  `… build --locked -p peri-sandbox`、`bash scripts/check-file-size.sh`。
+
 ## 待确认项
 
 1. `auto` 在 Linux 仍映射 `systemd`，而镜像默认 `process-group`；doctor 报错的判定标准待确认。
@@ -157,6 +185,9 @@ S1/S6 另跑 `… build --locked -p peri-sandbox`。
    启动（启动日志 `swarm_provider_unavailable`）。这是切片内的临时状态。
 7. idle 回收后本实现投影 `stopped`（Bun 在内存里保留 `reserved` 预留）；必须重新
    `POST lazy` 才能唤醒，与 S2 验收一致，但与 Bun 的 canStart 行为不同。
+8. S4 的 405 `Allow` 已按 Bun 基线写 `GET, POST`，但 POST 要等 S5 才实现（中间
+   状态对 POST 返回 405）。非 unix 构建没有 `openat` 锚定，文件桥返回 500
+   `unsupported_environment`；Windows 原生路径留到 S6 评估。
 
 ## 来源
 

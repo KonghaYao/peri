@@ -994,7 +994,9 @@ create；目录条目；环境文件持久化表；`EnvironmentInfo.files` 初�
 桥侧线协议是 `GET/POST /v1/sandboxes/{logicalEnvId}/files`：POST 请求体
 `{path,data}`、响应 `{file:{path,sizeBytes}}`；GET 响应
 `{data:[{path,sizeBytes}],hasMore,next}`。桥只在既有 Bearer 门禁下工作，不返回
-物理路径、token 或内层 URL。
+物理路径、token 或内层 URL。GET 在原生服务里锚定 `<root>/<sandboxId>/workspace`，
+只列普通文件、不跟随符号链接；缺目录是空页，`page` 是 base64url 的
+`{v:1,o,a}` 游标，排序按 UTF-16 code unit 序（§6 原生服务）。
 
 **验证边界**：仓内 Rust 集成使用 BunStub，不是真实 sandbox E2E。真实沙箱内
 `Read` 读取、官方 SDK files 调用、真实桥冷/热切换与多副本未验收。
@@ -1251,7 +1253,7 @@ Bun：
   （macOS `sandbox-exec` 需要父目录 search 权限）；公共 `peri-sandbox` policy
   默认不放行该目录。
 
-原生普通服务（S1–S3 已落地）：
+原生普通服务（S1–S4 已落地）：
 
 - `peri-sandbox-service/`（package/bin `peri-sandbox`）是同一 TCP 面的 Rust 实现，
   沿用上述变量面且不新增变量名。S1 对齐 `GET /healthz`、`POST /v1/sandboxes`
@@ -1281,6 +1283,17 @@ Bun：
   释放；流式 listen 期间 idle 不回收。桥只观察 `tools/call`、取消通知、转发结果中的
   task/`tasks/get` 与 `notifications/tasks`，Bash 取消后保持 busy，直到
   `shell_task_list` 对账。
+- S4 注册 `GET /v1/sandboxes/{id}/files`：`Allow` 按基线写 `GET, POST`（POST 的
+  写入/准入/原子写/删除屏障属 S5）。只读 `<root>/<sandboxId>/workspace`，
+  `bindings.workspacePath` 只参与比对、不参与定位（被改过即 409 `file_conflict`）；
+  `reserved`/`stopped` 也能列，缺失目录返回空页，不 `ensure`、不起 worker。
+- 文件桥的锚定用 `openat(O_NOFOLLOW|O_DIRECTORY)` 链与目录 fd：只返回普通文件，
+  符号链接既不返回也不跟随；布局/过滤目录是符号链接或非目录分别 409/400。逻辑
+  路径沿用 `/workspace` 规则（首段保留 `.codex`/`.managed-agents*`、禁止
+  `/workspace/outputs`、UTF-16 长度 4096 与 128 段），扫描预算 5 万条（超出 413
+  `file_too_large`）。游标是 base64url(`{v:1,o,a}`)，排序按 JS 的 UTF-16 code
+  unit 序；跨实现夹具在 `peri-sandbox-service/tests/fixtures/`（Bun 生成页面与
+  游标，Rust 续页，反向用 Rust 游标让 Bun 续页）。
 - worker 与 service 是同一二进制，因此 Workspace MCP 复用
   `peri_middlewares::mcp::standalone::run`，普通依赖树经 `peri-agent →
   peri-resources` 传递引入 `sqlx`（编译期；运行时不初始化 PG/DB，
@@ -1293,8 +1306,8 @@ Bun：
   `reserved` 预留）；必须重新 `POST lazy` 才能唤醒，与 S2 验收一致。
 - 停止顺序为取消上游客户端 → SIGTERM（整组）→ 超时 SIGKILL → 退出确认；无法
   证实退出返回 `stop_incomplete` 并阻止自动重启。close 在删目录/绑定前等待文件桥
-  的 workspace write lease 结算（S4/S5 接入点）。
-- 文件桥（S4/S5）尚未接管；镜像默认入口仍是 Bun 服务。入口、契约与验证命令见
+  的 workspace write lease 结算（S5 接入点）。
+- 文件桥写入（S5）尚未接管；镜像默认入口仍是 Bun 服务。入口、契约与验证命令见
   [peri-sandbox 代码索引](../code-index/peri-sandbox.md)。
 
 模型：

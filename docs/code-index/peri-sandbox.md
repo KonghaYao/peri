@@ -7,7 +7,8 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 > 执行机上的普通 TCP 服务：管理 API、MCP 转发与文件桥；worker 与 service 是同一
 > 二进制，由隐藏 `mcp-start` 启动。S1 分配身份；S2 已接入 reserve→ensure→ready→
 > close→stopped 的完整生命周期与 idle 回收；S3 已接入 `/sandboxes/{id}/mcp`
-> 转发、冷态工具面与订阅。
+> 转发、冷态工具面与订阅；S4 已接入 `GET /v1/sandboxes/{id}/files` 只读列表
+> （锚定遍历、UTF-16 游标、5 万条扫描预算）。
 
 | 我想做什么 | 主文件 | 稳定入口与契约 |
 | --- | --- | --- |
@@ -20,6 +21,7 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 | 改冷态工具面 | `src/mcp/cold.rs` | `ColdSnapshot::{load,load_for_service,answer}`；启动时短命 `mcp-start` 取 `serverInfo` 与完整工具表；只回答 `initialize`/`server/discover`/`tools/list`/`ping`/通知，其他请求启动实例 |
 | 改订阅 relay | `src/mcp/subscription.rs` | `parse_listen`、`open`；ACK 携带 honoredFilter 与 `io.modelcontextprotocol/subscriptionId`；ACK 前缓冲 64、溢出 200 + `-32603`；10s keepalive；正常结束 `resultType:"complete"`；>1 MiB 关闭订阅；body Drop 取消上游 |
 | 改任务记账 | `src/mcp/tasks.rs` | `TaskTracker::{observe,observe_response,is_busy,spawn_reconcile}`；只观察 `tools/call`、取消通知、转发结果中的 task/`tasks/get` 与 `notifications/tasks`；Bash 取消后不确定即 busy，`shell_task_list` 对账为空才释放；`peri/taskOwner`/`peri/threadOwner` 只读不注入 |
+| 改文件桥只读列表 | `src/files/mod.rs`、`src/files/{list,walk,path,cursor}.rs` | `list_files`、`ListOptions`、`FilePage`；`GET /v1/sandboxes/{id}/files`，405 `Allow: GET, POST`；只读 `<root>/<sandboxId>/workspace`，不信任 `bindings.workspacePath`（不一致 409 `file_conflict`）；`order` 默认 `desc`、`limit` 1..=100 默认 20、`page` 为 base64url(`{v:1,o,a}`)；缺目录空页；符号链接/非目录过滤 400；5 万条 413 `file_too_large`；非 unix 构建返回 500 `unsupported_environment` |
 | 改进程内 MCP 服务 | `src/mcp/backend.rs` | `SandboxMcp::new/handle_http/tasks_busy/shutdown`；每沙箱一个 `StreamableHttpService`，上游 `UpstreamProxy`，协议固定 `2026-07-28`，`allowed_hosts` 关闭（不监听端口） |
 | 改 provider 选择 | `src/lifecycle/provider.rs`、`src/doctor.rs` | `ProviderKind`、`select_provider`、`selection_from_env`；`auto` 保持 darwin→macos、linux→systemd，另接受 `macos`/`direct`；S2 实际只有 direct launcher（S6 接真实隔离） |
 | 改隐藏 worker 入口 | `src/mcp_start.rs`、`src/main.rs` | `mcp_start::parse_args/run`；argv 固定 `peri --capability workspace --stdio --confine-to-workspace --workspace <path>`；复用 `peri_middlewares::mcp::standalone::run`；入口在 Tokio 之前分派；`--srt-apply-seccomp` 仍未实现 |
@@ -29,13 +31,16 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 | 改旧 settings 只读解析 | `src/settings.rs` | `resolve_settings_path`、`load`、`load_from_value`；strictObject，`periPath`/`periSha256` 必填；不写新键、不合成默认文件 |
 | 改 doctor 输出与 provider 检测 | `src/doctor.rs` | `run`、`report`；provider 选择复用 `lifecycle::provider`；`auto` 映射保持 Bun 兼容，退出码 0/1 与 Bun `cli.ts` 一致 |
 
-S1–S3 明确未注册的路由与占用：`/v1/sandboxes/{id}/files`（S4/S5）。Vault 环境
-id（`env_vlt_*`）在 TCP 面固定 403 `vault_route_unavailable`。停止态且无预留的
-环境在 MCP 路由上由 `Manager::ensure_for_request` 返回 `None` 映射 404。
+S4 之后仍未注册的契约：`POST /v1/sandboxes/{id}/files`（S5 的写入、准入、原子写
+与删除屏障），因此该路由的 405 `Allow` 已按基线写 `GET, POST`，但 POST 当前仍回
+405。Vault 环境 id（`env_vlt_*`）在 TCP 面固定 403
+`vault_route_unavailable`。停止态且无预留的环境在 MCP 路由上由
+`Manager::ensure_for_request` 返回 `None` 映射 404；文件桥的 GET 不启动实例，
+`reserved`/`stopped` 也能列。
 
 删除屏障：`Manager::acquire_workspace_write` 返回 `WorkspaceLease`；`close` 在停
-实例、删目录/绑定前等待所有 lease 结算。S4/S5 只使用这个接口，manager 不感知写
-协议。
+实例、删目录/绑定前等待所有 lease 结算。S5 只使用这个接口，manager 不感知写
+协议；S4 的只读列表不取 lease（目录被 close 删除时读不重建、也不返回半成品）。
 
 依赖边界：`sqlx` 允许经 `peri-middlewares → peri-agent → peri-resources` 传递引入
 （同二进制 worker + 单一权威 Workspace MCP，见任务契约的依赖例外）；
@@ -54,3 +59,10 @@ id（`env_vlt_*`）在 TCP 面固定 403 `vault_route_unavailable`。停止态�
 S3 转发在 `tests/mcp_proxy.rs`（临时 root + `CARGO_BIN_EXE_peri-sandbox` 真实
 worker + `oneshot`；冷态不启动、`tools/call`、405/404/502、订阅 ACK 与断连释放），
 凭据剥离/订阅溢出与 1 MiB 上限在 `src/mcp/{headers,subscription,tasks,cold}_test.rs`。
+S4 文件桥在 `src/files/mod_test.rs`（路由/Allow/401/404/409/413、close 不重建目录、
+5 万条预算）、`src/files/list_test.rs`（UTF-16 顺序、游标、符号链接/保留段/深度、
+预算边界）、`src/files/{path,cursor}_test.rs`；跨实现游标夹具
+`tests/fixtures/files-list-cursor.json` 由
+`bun peri-sandbox-service/tests/fixtures/generate-files-list-fixture.ts` 生成（临时
+目录树 → Bun 页面与游标 → Rust 续页；把 Rust 游标写回 `rustCursor.cursor` 后再跑
+一次，记录 Bun 从该游标续出的页面）。
