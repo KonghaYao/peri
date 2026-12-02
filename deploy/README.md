@@ -602,7 +602,7 @@ curl -fsS -u "$OPENOBSERVE_DASHBOARD_EMAIL:$OPENOBSERVE_DASHBOARD_PASSWORD" \
 一节，Chat Completions 直通见下一节）。
 
 `environment.type=none` 直接使用网关宿主的工作区；`openai_hosted` 由独立的
-`peri-sandbox` 服务承载。网关需要 `PERI_SWARM_BUN_BASE_URL=http://peri-sandbox:8081`、
+`peri-sandbox` 服务承载。网关需要 `PERI_SWARM_SANDBOX_BASE_URL=http://peri-sandbox:8081`、
 `PERI_SWARM_BUN_ALLOW_NON_LOOPBACK=1` 和 `PERI_SWARM_BUN_TOKEN` 三项同时存在；
 bridge 未配置或不可达时，环境创建返回 `503 sandbox_bridge_unavailable`，workspace
 工具失败，**不会**回退到网关宿主的文件系统。
@@ -708,7 +708,7 @@ agent 在 `session/new.mcpServers` 里只拿到一个内部条目 `workspace`：
 }
 ```
 
-URL 由 `PERI_SWARM_BUN_BASE_URL` 推导，不硬编码 loopback。工具调用经
+URL 由 `PERI_SWARM_SANDBOX_BASE_URL` 推导，不硬编码 loopback。工具调用经
 `peri-sandbox` 反向代理：代理剥掉 outer `Authorization`/`Host`/`Origin`，注入该
 沙箱的 inner token，工具在 `<sandboxesRoot>/<sandboxId>/workspace` 内执行。agent
 自己完成 `initialize` + `tools/list`，网关不代替它握手。
@@ -836,7 +836,7 @@ docker compose exec -T --index=1 peri-swarm sh -c \
     `.env`/Compose 环境注入，日志只打印 `auth: true|false`，不打印值。
   - 非 loopback 绑定要求 `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK=1` **和**非空
     token；两者缺一，服务启动即失败。网关侧对非 loopback 的
-    `PERI_SWARM_BUN_BASE_URL` 也做同样的双条件校验。
+    `PERI_SWARM_SANDBOX_BASE_URL` 也做同样的双条件校验。
   - `security_opt` 需要 `seccomp=unconfined` **和** `systempaths=unconfined`，
     再加 `no-new-privileges:true`。前者是因为 bwrap 需要
     `unshare(CLONE_NEWUSER)`，OrbStack/Docker 的默认 seccomp 会拒绝；后者是因为
@@ -922,6 +922,6 @@ docker compose exec -T --index=1 peri-swarm sh -c \
     -f images/Dockerfile --target peri-sandbox -t peri-sandbox:local ..
   docker compose up -d --no-build
   ```
-- 没有 `peri-sandbox` 时 `PERI_SWARM_BUN_BASE_URL` 未设置，`openai_hosted`
+- 没有 `peri-sandbox` 时 `PERI_SWARM_SANDBOX_BASE_URL` 未设置，`openai_hosted`
   创建会返回 `503 sandbox_bridge_unavailable`；这是有意的失败，不是回退到宿主
   文件系统。`type=none` 不受影响。

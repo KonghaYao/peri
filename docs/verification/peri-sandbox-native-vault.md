@@ -4,7 +4,7 @@
 
 | 场景 | 本地结果 |
 | --- | --- |
-| Sandbox 回归 | 238 项通过。单机及双执行端实际 MCP Bash 读回、重启和退役通过。 |
+| Sandbox 回归 | 239 项通过（`cargo test -p peri-sandbox --lib` 221 + 集成 18）。单机及双执行端实际 MCP Bash 读回、重启和退役通过。 |
 | 私有路由 | Rust 路由测试通过鉴权、预留、计划核对、一次性许可、启动重放、停止未确认、重新 fence 与退役。测试替身提供 scope 和 worker 回执。 |
 | 凭据交接 | 使用真实 SRT 源读取器验证从 `PVF1` 到继承 pipe 上的 `SRTS1`。通过了占位符、两个请求头、精确主机、响应保护配置和多余帧拒绝检查。 |
 | 二进制启动门控 | 普通 TCP 无 Vault 路由。实际程序拒绝旧 HTTP、外置 SRT 和 Vault 裸跑。Unix socket 创建失败时拒绝启动且未写入新 Vault 预留日志。 |

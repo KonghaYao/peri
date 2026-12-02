@@ -494,7 +494,10 @@ impl BootstrapConfig {
                 reason: format!("requires {BUN_BASE_URL_ENV}"),
             });
         }
-        if bun_base_url.is_some() && bun_token.is_none() {
+        // native v1 (`PERI_SWARM_SANDBOX_BASE_URL`) always requires the outer
+        // Bearer; the legacy loopback bridge keeps its historical exemption,
+        // and the branch below rejects a tokenless non-loopback bridge.
+        if native_v1 && bun_token.is_none() {
             return Err(ConfigError::MissingEnv(BUN_TOKEN_ENV));
         }
         // A reachable-from-the-network bridge without a token is an open
