@@ -462,6 +462,53 @@ pub(crate) fn revision() -> u64 {
     REVISION.load(Ordering::SeqCst)
 }
 
+/// 完整来源版本：文件取 mtime+len 指纹，上传取仓库 epoch。
+///
+/// 独立解码的 surface（图片查看器）用它构造版本门；上传载荷已被会话边界清理或
+/// LRU 淘汰时返回 `None`，调用方应显示降级状态而不是无限等待。
+#[must_use]
+pub(crate) fn source_version(source: ImageSource<'_>) -> Option<u64> {
+    match source {
+        ImageSource::File(raw) => {
+            let path = resolve_local_path(raw)?;
+            let (_path, mtime, len) = file_version(path);
+            Some(version_stamp(mtime, len))
+        }
+        ImageSource::Uploaded(id) => {
+            let mut guard = cache().lock();
+            // `upload` 同时刷新 LRU；载荷存在才认为来源可用。
+            guard.upload(id.digest)?;
+            Some(guard.upload_epoch)
+        }
+    }
+}
+
+/// 读取并解码完整图片（查看器用）：复用 T5 校验、字节/像素上限与上传仓库，
+/// 不写入编码缓存。失败原因与后台编码路径同口径（不泄漏路径）。
+pub(crate) fn load_image(source: ImageSource<'_>) -> Result<DynamicImage, &'static str> {
+    match source {
+        ImageSource::File(raw) => {
+            let path = resolve_local_path(raw).ok_or("source")?;
+            let (_meta, buffer) = read_validated_image(&path).map_err(safety_reason)?;
+            decode_image(buffer)
+        }
+        ImageSource::Uploaded(id) => {
+            let payload = cache().lock().upload(id.digest).ok_or("source")?;
+            decode_upload(&payload)
+        }
+    }
+}
+
+/// mtime+len 的进程内版本指纹（FNV-1a，避免为版本门引入新依赖）。
+fn version_stamp(mtime: u128, len: u64) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in mtime.to_le_bytes().iter().chain(len.to_le_bytes().iter()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn source_ref(
     source: &ImageSource<'_>,
     epoch: u64,

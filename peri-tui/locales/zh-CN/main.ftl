@@ -865,6 +865,22 @@ image-preview-degraded = 仅受管理目录（~/.peri/images）内的图片可�
 image-preview-error = 无法预览此图片
 image-preview-no-protocol = 当前终端无法进行图片像素渲染（缺少图形协议或单元格尺寸），仅显示文本信息
 
+# ---- 缩放查看器（image_viewer，spec §2）----
+# 标题、工具栏动作、比例标签、等待/失败/降级状态，以及图形后端无法自动清理时
+# 的说明。按钮文本保持短标签，便于窄窗口工具栏排布。
+image-viewer-title = 图片查看器 · { $name }
+image-viewer-upload-name = 上传的图片
+image-viewer-action-zoom-out = −
+image-viewer-action-zoom-in = +
+image-viewer-action-fit = 适应
+image-viewer-action-close = ×
+image-viewer-zoom-percent = { $percent }%
+image-viewer-status-loading = 正在加载图片…
+image-viewer-status-error = 无法打开此图片
+image-viewer-status-no-protocol = 当前终端无法进行图片像素渲染，请关闭查看器继续
+image-viewer-status-too-small = 窗口太小，无法显示图片
+image-viewer-cleanup-repaint = 当前终端的图形协议无法保证自动清理，请先重绘该区域再继续
+
 # ---- 消息条目状态后备文案（spec §4.1：符号的文本后备）----
 msg-status-running = 运行中
 msg-status-done = 完成
