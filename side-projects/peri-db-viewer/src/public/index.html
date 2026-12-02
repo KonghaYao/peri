@@ -14,6 +14,7 @@
       <button class="nav-tab" data-page="threads">Thread List</button>
       <button class="nav-tab" data-page="detail">Detail</button>
       <button class="nav-tab" data-page="tools">Tool Analysis</button>
+      <button class="nav-tab" data-page="file-heat">File Heat</button>
       <button class="nav-tab" data-page="search">Search</button>
     </div>
   </nav>
@@ -88,6 +89,28 @@
       </div>
     </section>
 
+    <!-- File Heat -->
+    <section id="page-file-heat" class="page">
+      <div class="controls-bar">
+        <select id="heat-days" class="filter-select" aria-label="Time window">
+          <option value="7">Last 7 days</option>
+          <option value="14" selected>Last 14 days</option>
+          <option value="30">Last 30 days</option>
+          <option value="90">Last 90 days</option>
+        </select>
+        <select id="heat-cwd" class="filter-select" aria-label="Working directory"></select>
+        <label class="checkbox-label">
+          <input type="checkbox" id="heat-unread" checked>
+          Show unread (0)
+        </label>
+        <button id="heat-analyze" class="btn-primary">Analyze</button>
+        <span id="heat-status" class="heat-status"></span>
+      </div>
+      <div class="cards-row" id="heat-summary"></div>
+      <div class="heat-legend" id="heat-legend"></div>
+      <div class="heat-tree" id="heat-tree"></div>
+    </section>
+
     <!-- Search -->
     <section id="page-search" class="page">
       <div class="controls-bar">
@@ -114,6 +137,7 @@
   <script src="/js/threads.js"></script>
   <script src="/js/detail.js"></script>
   <script src="/js/tools.js"></script>
+  <script src="/js/heatmap.js"></script>
   <script src="/js/search.js"></script>
 </body>
 </html>
