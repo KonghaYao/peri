@@ -5,20 +5,21 @@
 ## 证据范围
 
 - [HTTP/Memory + 桥替身](../../peri-swarm/tests/it/template_application_test.rs)：模板 CRUD 安全清单、413/422/400、50 文件 / 4 MiB、整批对象验证、坏回执拒绝发布、无旧桥回退、不热更、既有环境附着、删除保留对象/工作区。
-- [应用服务故障注入](../../peri-swarm/src/service/environment_application_test.rs) 和 [CRUD 写序](../../peri-swarm/src/service/templates_test.rs)：摘要/清单不一致、确定回滚才 abort、提交确认丢失只对账、对象先于 INSERT、失败留下可核查 orphan。
+- [应用服务故障注入](../../peri-swarm/src/service/environment_application_test.rs) 和 [CRUD 写序](../../peri-swarm/src/service/templates_test.rs)：摘要/清单不一致、确定回滚才 abort、提交确认丢失只对账、对象先于 INSERT、失败留下可核查 orphan、延迟清理不复删已被重新引用的对象。
 - [TS seed 单测](../../npm-packages/peri-sandbox/tests/swarm/seed.test.ts)：本机 Node 测试 runner、实际受限文件 writer、fake `startSandbox`；固定摘要、权限、流式体积上限、原子发布与进程重建后的 attach。它不证明 Bun HTTP 生产进程、SRT 隔离或真实 provider 行为。
 
 ## 本机检查（2026-12-02）
 
 - `./scripts/cargo-rmcp-patched.sh fmt --all -- --check`：通过。
 - `./scripts/cargo-rmcp-patched.sh clippy -p peri-swarm --all-targets -- -D warnings`：通过。
-- `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --lib`：755 passed / 0 failed / 51 ignored。
+- `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --lib`：756 passed / 0 failed / 51 ignored（含延迟清理回归 1 项）。
 - `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it -- --test-threads=1`：284 passed / 0 failed / 11 ignored。
 - Bun 构建后 `node --test dist/tests/swarm/*.test.js`：92 passed / 0 failed（含 seed 6 项）。
+- 合并 `origin/main`（#662–#665）后在同一 worktree 复核：fmt、clippy、feature catalog 脚本通过；lib 756 / it 284。
 
 ## 调度方验收
 
-已执行：真实 PostgreSQL 16.16（隔离临时 role/database，未输出 DSN）上的 v5 schema 套件 18 passed / 0 failed（阶段 1 形状与本次迁移）；application 快照套件 1 passed / 0 failed（application 与 binding 同事务提交、模板删除后 manifest 保留）。
+协调方执行（非实现侧自检）：真实 PostgreSQL 16.16（隔离临时 role/database，未输出 DSN）上的 v5 schema 套件 18 passed / 0 failed（阶段 1 形状与本次迁移）；application 快照套件 1 passed / 0 failed（application 与 binding 同事务提交、模板删除后 manifest 保留）。实现侧本机未连接真实 PostgreSQL。
 
 以下为 NOT_RUN：
 

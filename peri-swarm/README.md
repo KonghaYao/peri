@@ -186,7 +186,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 ### 4. Bun 沙箱（仅 hosted）
 
-`openai_hosted` 会话必需；`type=none` 不需要。
+`openai_hosted` 会话和独立环境需要 Bun；`type=none` 不需要。模板 seed 即使走 loopback 也需要网关与 Bun 配置同一外层 Bearer。
 
 ```bash
 cd /Users/mino/code/peri/npm-packages/peri-sandbox

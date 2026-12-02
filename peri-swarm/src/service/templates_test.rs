@@ -108,3 +108,75 @@ async fn insert_fault_never_observes_an_unwritten_object_or_erases_a_possible_co
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_delayed_cleanup_cannot_remove_a_reintroduced_bundle() {
+    use crate::objects::{OpenDalTemplateObjectStore, TemplateObjectConfig};
+
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().canonicalize().unwrap().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let config = TemplateObjectConfig::from_env_map(&workspace, |_| None).unwrap();
+    let objects = OpenDalTemplateObjectStore::open(&config).unwrap();
+    let store = MemorySwarmStore::new();
+    let bundle = |byte| {
+        TemplateBundle::new(vec![InlineSeedFile::new(
+            "/workspace/file".into(),
+            vec![byte],
+        )
+        .unwrap()])
+        .unwrap()
+    };
+    let first = bundle(1);
+    let second = bundle(2);
+    let id = create_template(
+        &store,
+        Some(&objects),
+        TemplateDefinition::default(),
+        Some(&first),
+    )
+    .await
+    .unwrap()
+    .id;
+
+    let (artifact, bytes) = prepare(&id, Some(&objects), &second).unwrap();
+    let replacement = TemplateReplacement {
+        artifact,
+        object: Some((&objects, &bytes)),
+    };
+    let patch = TemplatePatch {
+        updated_at: unix_now(),
+        ..TemplatePatch::default()
+    };
+    let (_, retired) = store
+        .update_template_with_files(&id, patch, Some(replacement))
+        .await
+        .unwrap();
+    let retired = retired.unwrap();
+    // 下一次更新先提交，把第一次更新排队清理的 key 变回 live。
+    update_template(
+        &store,
+        Some(&objects),
+        &id,
+        TemplatePatch::default(),
+        Some(&first),
+    )
+    .await
+    .unwrap();
+    store
+        .delete_retired_template_object(&id, &retired, &objects)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_template(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .artifact
+            .blob_key,
+        retired
+    );
+    assert_eq!(objects.get_bounded(&retired).await.unwrap(), first.encode());
+}

@@ -236,7 +236,7 @@
 | F-SWARM-025 | L1 | 会话 Vault 装配；`vault_ids` 快照、专用 hosted 环境与 readiness 前置 | [契约](../design/63-swarm-environments.md#vault-与凭据) |
 | F-SWARM-026 | L1 | SRT 注入与隔离；同宿主私有 UDS、普通桥拒绝专用 namespace、平台门禁 | [契约](../design/63-swarm-environments.md#vault-与凭据) |
 | F-SWARM-027 | L2 | Agents 注册表；官方全字段 CRUD、默认解析与被引用 409 | [契约](../design/62-swarm-registry.md) |
-| F-SWARM-028 | L2 | 环境模板 CRUD；inline 文件正文存对象存储，读接口只返安全清单，file_id 与秘密仍 422 | [契约](../design/62-swarm-registry.md) |
+| F-SWARM-028 | L2 | 环境模板 CRUD；最多 50 个 inline 文件、单件/整批各 4 MiB；正文存对象存储，读接口只返安全清单，file_id 与秘密仍 422 | [契约](../design/62-swarm-registry.md) |
 | F-SWARM-029 | L2 | 自动化调度；严格 5 字段 cron、IANA 时区与 pause/resume | [契约](../design/62-swarm-registry.md) |
 | F-SWARM-030 | L2 | Invocation 投递；会话目标映射，completed 仅表示受理 | [契约](../design/62-swarm-registry.md) |
 | F-SWARM-031 | L3 | 多副本调度；occurrence 唯一、lease/attempts 与崩溃重抢 | [契约](../design/62-swarm-registry.md) |
