@@ -57,6 +57,7 @@ fn direct_plan_reuses_the_worker_argv() {
     assert!(plan.env.is_none(), "direct inherits the host environment");
 }
 
+#[cfg(unix)]
 #[test]
 fn macos_plan_wraps_the_worker_in_the_srt_cli() {
     let plan = plan(ProviderKind::MacosProcessGroup);
@@ -109,6 +110,7 @@ fn macos_plan_wraps_the_worker_in_the_srt_cli() {
     assert!(path.contains("/opt/homebrew/bin"), "{path}");
 }
 
+#[cfg(unix)]
 #[test]
 fn linux_process_group_plan_matches_the_bun_shape() {
     let plan = plan(ProviderKind::LinuxProcessGroup);
@@ -125,6 +127,7 @@ fn linux_process_group_plan_matches_the_bun_shape() {
     assert!(!plan.env_value("PATH").unwrap().contains("/opt/homebrew"));
 }
 
+#[cfg(unix)]
 #[test]
 fn systemd_plan_carries_unit_limits_and_env_i() {
     let limits = SystemdLimits {
@@ -265,6 +268,7 @@ fn layout_derives_tmp_from_the_platform() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn srt_cli_value_must_be_absolute() {
     let runtime = srt_runtime_from_value(Some(OsStr::new("/opt/srt/bin/srt"))).unwrap();

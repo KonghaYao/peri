@@ -390,6 +390,6 @@ fn decode_base64(value: &str, decoded_size: usize) -> Vec<u8> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "write_test.rs"]
 mod tests;
