@@ -205,6 +205,15 @@ Transcript follow 状态只有 `FollowBottom` 与带稳定 entry anchor 的 `Bro
 与 new output 可在 composer 上方形成有界 Activity strip，激活后跳到 entry/详情，但不得抢
 viewport。
 
+消息区内联图片的缩略图高度取消息区分配高度 `H`：单图最多 `min(18, max(1, floor(0.4×H)))`
+行，用户气泡与工具卡多图合计最多 `min(24, max(1, floor(0.6×H)))` 行（工具卡最多 4 张）；
+底部 New output 提示条只裁剪可见区，不改变预算。放置结果（像素目标、格数、居中偏移）由
+`image_view::sizing` 一次算出，请求、占位、视觉行索引与绘制共用；部分可见时按可见行绘制
+片段，完全滚出视口才停止。图片完成只重建实际尺寸/展示状态变化的可见消息；先按消息身份、
+正文源段落或图片在消息中的位置捕获阅读锚点，再替换行索引。跟随态继续贴底，浏览态保持原
+段落/图片的视觉位置。输入区待发送附件最多预览 6 行且受输入区自身预算约束，等待、失败或
+空间不足时保留现有附件标签。
+
 user prompt、assistant、reasoning 与 system event 延续连续 transcript：同一 message 不按 chunk
 创建 entry；tool/subagent interleaving 仍形成语义段；reasoning 默认弱化并可折叠；来源明确的
 system/background/cron/reminder 不得伪装成 user prompt。composer 在非模态浏览期间保持可用，
