@@ -1,5 +1,5 @@
 /**
- * Deterministic, bounded filesystem boundary evidence for ADLC.
+ * Deterministic, bounded filesystem boundary evidence for workflow runs.
  *
  * This is deliberately a CLI helper. Git remains the source of truth for
  * tracked/index/untracked facts; this module covers ignored files and records
@@ -25,7 +25,7 @@ import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { performance } from 'node:perf_hooks'
 
 export const BOUNDARY_SCHEMA_VERSION = 1
-export const BOUNDARY_SCANNER_VERSION = 'adlc-boundary-v1'
+export const BOUNDARY_SCANNER_VERSION = 'workflow-boundary-v1'
 /** Fixed protocol limits: request/baseline parsing must be bounded before scan limits apply. */
 export const MAX_BOUNDARY_REQUEST_BYTES = 1024 * 1024
 export const MAX_BOUNDARY_BASELINE_BYTES = 64 * 1024 * 1024

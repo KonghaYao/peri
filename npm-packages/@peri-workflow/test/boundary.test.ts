@@ -16,7 +16,7 @@ function git(cwd: string, ...args: string[]): void {
 
 function fixture(): { repo: string; request: () => BoundaryRequest } {
   const repo = mkdtempSync(join(tmpdir(), 'workflow-boundary-'))
-  mkdirSync(join(repo, '.peri', 'adlc', 'tasks', 'task', 'artifacts'), { recursive: true })
+  mkdirSync(join(repo, '.peri', 'boundary-fixtures', 'task', 'artifacts'), { recursive: true })
   mkdirSync(join(repo, '.claude', 'workflow-runs'), { recursive: true })
   mkdirSync(join(repo, 'allowed'), { recursive: true })
   mkdirSync(join(repo, 'ignored'), { recursive: true })
@@ -33,7 +33,7 @@ function fixture(): { repo: string; request: () => BoundaryRequest } {
   git(repo, 'add', '.gitignore', 'tracked.txt', 'allowed', 'tracked-generated')
   git(repo, 'commit', '-qm', 'baseline')
   const id = randomUUID()
-  const baselinePath = `.peri/adlc/tasks/task/artifacts/boundary-${id}.json`
+  const baselinePath = `.peri/boundary-fixtures/task/artifacts/boundary-${id}.json`
   return {
     repo,
     request: () => ({
@@ -44,7 +44,7 @@ function fixture(): { repo: string; request: () => BoundaryRequest } {
       cwd: repo,
       limits: { maxEntries: 1000, maxBytes: 10 * 1024 * 1024, maxDepth: 16, deadlineMs: 10_000 },
       baselinePath,
-      pathAllowlist: ['allowed', '.peri/adlc/tasks/task', '.claude/workflow-runs/run-1'],
+      pathAllowlist: ['allowed', '.peri/boundary-fixtures/task', '.claude/workflow-runs/run-1'],
       generatedRoots: [{ path: '.claude/workflow-runs/run-1', kind: 'host-generated' }],
     }),
   }

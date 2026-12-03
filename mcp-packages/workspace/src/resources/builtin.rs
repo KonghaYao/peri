@@ -43,10 +43,6 @@ pub static BUILTIN_SKILLS: &[BuiltinSkill] = &[
         content: include_str!("builtin/skills/multitask/SKILL.md"),
     },
     BuiltinSkill {
-        name: "ultra-adlc",
-        content: include_str!("builtin/skills/ultra-adlc/SKILL.md"),
-    },
-    BuiltinSkill {
         name: "ultracode",
         content: include_str!("builtin/skills/ultracode/SKILL.md"),
     },
