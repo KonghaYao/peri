@@ -4,11 +4,11 @@ Peri 是终端 AI 编程助手：用户交付任务，Agent 推进工作，过�
 
 ## 项目 v5 大目标
 
-完成分布式资源分离架构。阶段状态以代码、契约测试及 active spec 为准。
+完成分布式资源分离架构。阶段状态以代码、契约测试及权威设计 / GitHub Issues 为准。
 
 - **单机本地：已完成。** 本地 Peri Agent、会话与工具形成可用闭环。
-- **分布式服务化**：未完成，探索中。分布式服务化预备提供一套可以进行部署的服务器端 Agent 方案，达到 1000 Agent 同时运行的吞吐。
-- **整顿Peri内部提示词及长程任务效率**
+- **分布式服务化：主线已完成（现行设计）。** Peri Swarm 提供可部署的托管 Agent；1000 Agent 真推理吞吐、跨机接管与长会话资源治理仍待验收。
+- **整顿 Peri 内部提示词及长程任务效率：部分完成。** MetaHarness → Middleware → Harness 控制链已为现行设计；长程效率与资源治理仍推进。
 
 ### 分布式服务化分层架构
 
@@ -17,18 +17,18 @@ Peri 是终端 AI 编程助手：用户交付任务，Agent 推进工作，过�
   - 基于 Managed Agents Layer 之上，负责构建整个 Agent 社群的通信/认知/记忆等内容
   - 通信：Agent 间消息、任务委派与结果回传，复用 Thread/MQ 与会话归属，不绕过 Session 执行所有权
   - 认知与记忆：共享 Agent 定义、skills 与 Resource Store 目录；Thread/transcript 是历史事实源，不引入平行调度或存储
-  - 规划态：只组合 Managed Agents API，落地前以 active spec 为准
+  - 规划态：只组合 Managed Agents API，落地前以 GitHub Issues / design 为准
   
-- Managed Agents Layer（V5）
+- Managed Agents Layer（V5，现行设计；落地主线为 Peri Swarm）
 
   - Agents API = Harness + Session + Sandbox + Resource Store
     - Harness Actor
-      - 以 Peri wasm 为基础的无状态的 Actor，负责运行控制
+      - 以 Peri Agent / ACP Host 为基础的无状态 Actor，负责运行控制
       - RCRA（Receive → Compact → Reason → Act）循环执行，hook 扩展生命周期，Middleware 承载业务能力。Subagent/Multitask/Ultracode
       - 每次激活重建，激活内持有运行句柄，不持久化执行状态；活动投影按运行中 turn、内部任务、待处理输入/交付/交互等判定 sleep/wake
     - Session Actor
       - 存储会话、消息、配置及冻结上下文，不持久化可重放的 Agent 执行状态；后端可替换；会话、任务运行与计算实例具有独立生命周期。
-      - Peri Loom 项目为顶级支持的数据库后端（libSQL 兼容）
+      - 会话库为本地 SQLite 或远程 PostgreSQL；Swarm 状态库另行配置（两库分离）
       - 会话身份不绑定 actor id 或 activation id；同一 Session 至多一个执行所有者，归属记录标记绑定，跨实例串行化与崩溃清理由路由层负责
     - Sandbox Actor
       - 承载 workspace 与文件/终端 MCP 的计算实例，对 Agent 只暴露 WorkspaceRef 与 HTTP MCP descriptor
@@ -43,7 +43,7 @@ Peri 是终端 AI 编程助手：用户交付任务，Agent 推进工作，过�
     - 观测事件随主事件流旁路消费（Langfuse）；活动快照服务于 sleep/wake 判定，不作为执行状态账本
   - Rivet Actor
     - Rivet Actor 模型是我们遵循的底层模型，在此基础上构建出性能优良的分布式 Agent 架构
-    - 边界：actor 身份、action 路由、唤醒/睡眠、部署与扩缩容归 Rivet；Chat、Session、ACP 运行后端归 Peri SDK；对接层 @peri-code/rivet 只做接线，不实现第三个运行时
+    - 边界：actor 身份、action 路由、唤醒/睡眠、部署与扩缩容归 Rivet；Chat、Session、ACP 运行后端归 Peri SDK；对接与部署主线为 peri-swarm，对接层只接线，不实现第三个运行时
 - Peri Agent Layer （V4）
 
   - 单机版本的 Peri Agent
