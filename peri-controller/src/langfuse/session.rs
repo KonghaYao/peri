@@ -238,8 +238,14 @@ fn compression(value: LangfuseCompression) -> Compression {
 }
 
 impl LangfuseSessionLike for LangfuseSession {
+    /// 同步入队前统一复制 trace 级自定义属性（覆盖 tracer、metrics 等全部生产者）。
+    ///
+    /// Langfuse v4 的 trace upsert 以任一 span 为输入；只写在根 span 上的 metadata/tags
+    /// 会被后到的子 span 覆盖，因此在唯一收口点补齐，避免二十余处构造点各写一份。
+    /// `TraceCreate` 由 body 自身携带，`with_trace_attrs` 跳过；空配置保持 `None`。
     fn try_add(&self, event: IngestionEvent) -> Result<(), LangfuseError> {
-        self.batcher.try_add(event)
+        self.batcher
+            .try_add(event.with_trace_attrs(&self.config.metadata, &self.config.tags))
     }
 
     fn try_freeze(&self, source: Arc<dyn SnapshotSource>) -> Result<InputSource, LangfuseError> {
@@ -247,7 +253,8 @@ impl LangfuseSessionLike for LangfuseSession {
     }
 
     fn try_add_prepared(&self, event: TelemetryEvent) -> Result<(), LangfuseError> {
-        self.batcher.try_add_prepared(event)
+        self.batcher
+            .try_add_prepared(event.with_trace_attrs(&self.config.metadata, &self.config.tags))
     }
 
     fn memory_budget(&self) -> &Arc<MemoryBudget> {

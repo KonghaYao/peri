@@ -817,6 +817,48 @@ fn golden_events() -> Vec<IngestionEvent> {
 
 /// none 编码路径与旧物化入口必须驱动同一 emitter，逐字节等同旧格式。
 #[test]
+fn trace_level_attrs_are_appended_to_observation_span_bytes() {
+    let budget = budget(1024 * 1024);
+    let event = event(json!({
+        "type": "span-create", "id": "span-envelope", "timestamp": "1970-01-01T00:00:00Z",
+        "body": {"id": "2222222222222222", "traceId": TRACE_ID, "name": "span",
+            "startTime": "1970-01-01T00:00:00Z", "endTime": "1970-01-01T00:00:01Z",
+            "traceMetadata": {"b": [1, 2], "a": "值"}, "traceTags": ["prod", "标签"]},
+    }));
+    let telemetry = TelemetryEvent::try_new(event, None, None, &budget).expect("event");
+    let body = write_one(&telemetry);
+    let span = &spans(&body)[0];
+    let keys: Vec<&str> = span["attributes"]
+        .as_array()
+        .expect("attributes")
+        .iter()
+        .map(|attribute| attribute["key"].as_str().expect("key"))
+        .collect();
+    assert_eq!(
+        &keys[keys.len() - 4..],
+        &[
+            "langfuse.trace.metadata",
+            "langfuse.trace.metadata.a",
+            "langfuse.trace.metadata.b",
+            "langfuse.trace.tags",
+        ],
+        "trace 级属性必须逐字节追加在观测属性末尾"
+    );
+    assert_eq!(
+        attr(span, "langfuse.trace.metadata"),
+        Some(&json!({"stringValue": "{\"a\":\"值\",\"b\":[1,2]}"}))
+    );
+    assert_eq!(
+        attr(span, "langfuse.trace.metadata.b"),
+        Some(&json!({"stringValue": "[1,2]"}))
+    );
+    assert_eq!(
+        attr(span, "langfuse.trace.tags"),
+        Some(&json!({"stringValue": "prod,标签"}))
+    );
+}
+
+#[test]
 fn frozen_baseline_bytes_are_stable() {
     let budget = budget(8 * 1024 * 1024);
     let events = golden_events();

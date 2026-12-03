@@ -528,6 +528,68 @@ fn trace_attributes_remain_distinct_and_metadata_has_filterable_fields() {
 }
 
 #[test]
+fn trace_level_attrs_are_copied_to_every_create_family_at_the_end() {
+    for kind in [
+        "span-create",
+        "generation-create",
+        "observation-create",
+        "event-create",
+    ] {
+        let mut body = create_body(kind);
+        body["traceMetadata"] = json!({"team": "core", "attempt": 2});
+        body["traceTags"] = json!(["prod", "beta"]);
+        let wire = wire(&[event(kind, body)]);
+        let span = &spans(&wire)[0];
+        let keys: Vec<&str> = attrs(span).into_iter().map(|(key, _)| key).collect();
+        assert_eq!(
+            &keys[keys.len() - 4..],
+            &[
+                "langfuse.trace.metadata",
+                "langfuse.trace.metadata.attempt",
+                "langfuse.trace.metadata.team",
+                "langfuse.trace.tags",
+            ],
+            "{kind} 的 trace 属性必须排在末尾"
+        );
+        assert_eq!(
+            attr(span, "langfuse.trace.metadata"),
+            Some(&json!({"stringValue": "{\"attempt\":2,\"team\":\"core\"}"}))
+        );
+        assert_eq!(
+            attr(span, "langfuse.trace.metadata.attempt"),
+            Some(&json!({"stringValue": "2"}))
+        );
+        assert_eq!(
+            attr(span, "langfuse.trace.metadata.team"),
+            Some(&json!({"stringValue": "core"}))
+        );
+        assert_eq!(
+            attr(span, "langfuse.trace.tags"),
+            Some(&json!({"stringValue": "prod,beta"}))
+        );
+    }
+}
+
+#[test]
+fn observation_events_without_trace_attrs_emit_no_trace_namespace() {
+    for kind in [
+        "span-create",
+        "generation-create",
+        "observation-create",
+        "event-create",
+    ] {
+        let wire = wire(&[event(kind, create_body(kind))]);
+        let span = &spans(&wire)[0];
+        assert!(
+            attrs(span)
+                .iter()
+                .all(|(key, _)| !key.starts_with("langfuse.trace.")),
+            "{kind} 未配置 trace 属性时不得写出空对象/空数组"
+        );
+    }
+}
+
+#[test]
 fn metadata_blob_is_preserved_alongside_named_filterable_fields() {
     let mut body = common_body();
     let metadata = json!({"label": "tools", "count": 2, "nested": {"ok": true}, "items": [1, 2]});

@@ -156,6 +156,27 @@ pub(crate) fn append_common_obs_attrs(
     Ok(())
 }
 
+/// trace 级自定义属性复制到每个 span（写在观测属性末尾，减少与既有顺序的耦合）。
+///
+/// Langfuse v4 把任一 span 上的 trace 级属性视为同一 trace 的 upsert：只写在根 span 上时，
+/// 后到的子 span 会以不含这些属性的更新体覆盖 trace。故每个 span 都携带同一份
+/// `langfuse.trace.metadata`（整份 JSON + 逐键展开）与逗号串 `langfuse.trace.tags`。
+///
+/// 空配置由调用方保持 `None`，不会写出空对象/空数组；大 metadata 会按 span 数量放大上报体积。
+pub(crate) fn append_trace_attrs(
+    sink: &mut OtlpSink<'_>,
+    trace_metadata: Option<&serde_json::Value>,
+    trace_tags: Option<&[String]>,
+) -> Result<(), LangfuseError> {
+    if let Some(metadata) = trace_metadata {
+        metadata::append_metadata_attrs(sink, "langfuse.trace.metadata", metadata)?;
+    }
+    if let Some(tags) = trace_tags {
+        sink.attr_str("langfuse.trace.tags", &tags.join(","))?;
+    }
+    Ok(())
+}
+
 /// 观测等级映射为 OTLP 状态：只有 Error 带 `code=2` 与可选消息。
 pub(crate) fn build_status<'a>(
     level: Option<&ObservationLevel>,

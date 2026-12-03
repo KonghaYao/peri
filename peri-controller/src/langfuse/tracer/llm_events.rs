@@ -320,6 +320,7 @@ impl LangfuseTracer {
             prompt_name: None,
             prompt_version: None,
             session_id: Some(self.session_id.clone()),
+            ..Default::default()
         };
 
         let event = IngestionEvent::GenerationCreate {
@@ -410,6 +411,7 @@ impl LangfuseTracer {
             version: Some(VERSION.to_string()),
             environment: None,
             parent_observation_id: Some(self.agent_observation_id.clone()),
+            ..Default::default()
         };
         let event = IngestionEvent::EventCreate {
             id: new_uuid(),

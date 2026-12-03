@@ -5,6 +5,7 @@
 //!
 //! 类型均 `Send + Sync`；[`MemoryPermit`]、冻结字节与 [`SnapshotTicket`] 均不可 Clone。
 
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -114,6 +115,20 @@ impl TelemetryEvent {
             output,
             permit,
         })
+    }
+
+    /// 把 trace 级自定义属性复制到事件体（内部载荷，非出入参）。
+    ///
+    /// 部署层在准入前统一调用，覆盖 tracer、metrics 等全部生产者；空配置保持 `None`。
+    /// 属性副本不计入 [`Self::try_new`] 已预约的事件原文额度：自定义 metadata 的规模
+    /// 由配置方控制，转换时还会按 span 数量放大到下线正文。
+    pub fn with_trace_attrs(
+        mut self,
+        metadata: &BTreeMap<String, serde_json::Value>,
+        tags: &[String],
+    ) -> Self {
+        self.event = self.event.with_trace_attrs(metadata, tags);
+        self
     }
 }
 
