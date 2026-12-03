@@ -1,15 +1,16 @@
-# Example consumer pin for peri-sandbox via mise's github backend.
-# Same repo as the peri agent tool; distinguish with version_prefix + matching.
+# Example consumer pin for peri-sandbox via mise.
+# Same GitHub repo as the peri agent tool; use a tool_alias so agent and sandbox
+# pin independently (do not share tools."github:KonghaYao/peri").
 # After a peri-sandbox-v* GitHub Release exists:
 #
-#   mise use -g 'github:KonghaYao/peri[matching=peri-sandbox-,version_prefix=peri-sandbox-v]@0.2.0'
-#   # or copy this file / merge into your mise.toml, then:
+#   mise use -g peri-sandbox@0.2.0
 #   mise install
 #   peri-sandbox serve
 
-[tools]
-"github:KonghaYao/peri" = {
-  version = "0.2.0",
-  version_prefix = "peri-sandbox-v",
-  matching = "peri-sandbox-",
-}
+[tool_alias]
+peri-sandbox = "github:KonghaYao/peri"
+
+[tools.peri-sandbox]
+version = "0.2.0"
+version_prefix = "peri-sandbox-v"
+matching = "peri-sandbox-"

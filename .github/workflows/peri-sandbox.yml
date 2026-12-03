@@ -6,7 +6,8 @@ name: Peri Sandbox
 #
 # 资产命名对齐 mise github backend（与 peri 的 peri-<platform>.tar.gz 同形）：
 #   peri-sandbox-<platform>.tar.gz
-# 消费者：mise use 'github:KonghaYao/peri[matching=peri-sandbox-,version_prefix=peri-sandbox-v]@<ver>'
+# 消费者用 tool_alias `peri-sandbox` → github:KonghaYao/peri（见 peri-sandbox-service/README.md）。
+# checksum 在 dist/ 内生成（对齐 release-agent），避免 .sha256 写入 dist/ 前缀导致 release 校验失败。
 
 on:
     push:
@@ -228,13 +229,18 @@ jobs:
                   # 文件名不含版本号：与 release-agent 的 peri-<platform>.tar.gz 一致，供 mise 按平台选资产。
                   archive="peri-sandbox-${PLATFORM}.tar.gz"
                   tar -czf "dist/${archive}" -C dist/package peri-sandbox
-                  if command -v sha256sum >/dev/null 2>&1; then
-                      sha256sum "dist/${archive}" > "dist/${archive}.sha256"
-                  else
-                      shasum -a 256 "dist/${archive}" > "dist/${archive}.sha256"
-                  fi
-                  ls -l dist/
-                  cat "dist/${archive}.sha256"
+                  # 在 dist/ 内写校验和（文件名无目录前缀），与 upload/download 扁平布局及
+                  # release job 的 sha256sum --check 对齐（同 release-agent）。
+                  (
+                      cd dist
+                      if command -v sha256sum >/dev/null 2>&1; then
+                          sha256sum "${archive}" > "${archive}.sha256"
+                      else
+                          shasum -a 256 "${archive}" > "${archive}.sha256"
+                      fi
+                      ls -l .
+                      cat "${archive}.sha256"
+                  )
 
             - name: Upload binary artifact
               uses: actions/upload-artifact@v4
@@ -268,6 +274,13 @@ jobs:
                   ls -lR .
                   sha256sum --check peri-sandbox-*.tar.gz.sha256
 
+            - name: Resolve release version for notes
+              id: notes
+              shell: bash
+              run: |
+                  version="${GITHUB_REF_NAME#peri-sandbox-v}"
+                  echo "version=$version" >> "$GITHUB_OUTPUT"
+
             - name: Create Release
               uses: softprops/action-gh-release@v2
               with:
@@ -280,11 +293,11 @@ jobs:
 
                       来自 crate `peri-sandbox`（源码目录 `peri-sandbox-service/`）。**无容器镜像。**
 
-                      用 [mise](https://mise.jdx.dev/) 安装（与 `github:KonghaYao/peri` / `agent-v*` 同一后端，靠 `matching` + `version_prefix` 区分）：
+                      用 [mise](https://mise.jdx.dev/) 的 `peri-sandbox` 别名安装（与 agent 的 `github:KonghaYao/peri` / `agent-v*` 分开 pin）：
 
                       ```bash
-                      # tag peri-sandbox-v0.2.0 → 版本号 0.2.0
-                      mise use -g 'github:KonghaYao/peri[matching=peri-sandbox-,version_prefix=peri-sandbox-v]@0.2.0'
+                      mise use -g peri-sandbox@${{ steps.notes.outputs.version }}
+                      # 首次需在配置中声明 alias，见 peri-sandbox-service/README.md
                       mise install
                       peri-sandbox serve
                       ```
