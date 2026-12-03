@@ -109,7 +109,6 @@ impl SessionManager {
                 Arc::new(peri_acp_types::goal::InMemoryGoalStore::new()),
                 session_id.to_string(),
                 v2_message_queue.clone(),
-                crate::session::goal_state::DEFAULT_GOAL_RECOVERY_INTERVAL,
             ),
             v2_message_queue,
             activation: Arc::new(super::SessionActivation::default()),

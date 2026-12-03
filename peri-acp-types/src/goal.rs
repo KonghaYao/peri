@@ -192,6 +192,50 @@ impl GoalStore for InMemoryGoalStore {
 
 // ─── controller ────────────────────────────────────────────────────────────────
 
+/// Per-block reminder interval in whole minutes, validated at the tool boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoalRetryMinutes(u64);
+
+impl GoalRetryMinutes {
+    pub const MIN: u64 = 3;
+    pub const MAX: u64 = 120;
+    pub const DEFAULT: u64 = 15;
+
+    #[must_use]
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for GoalRetryMinutes {
+    fn default() -> Self {
+        Self(Self::DEFAULT)
+    }
+}
+
+impl TryFrom<u64> for GoalRetryMinutes {
+    type Error = String;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        if (Self::MIN..=Self::MAX).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err(format!(
+                "retry_after_minutes must be between {} and {} inclusive",
+                Self::MIN,
+                Self::MAX
+            ))
+        }
+    }
+}
+
+/// Context for this blocked episode, carried to each scheduled wake.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GoalBlockOptions {
+    pub retry_after_minutes: GoalRetryMinutes,
+    pub resume_hint: Option<String>,
+}
+
 /// Goal 读写控制器接口（供 Goal 工具和 GoalMiddleware 依赖注入）。
 #[async_trait]
 pub trait GoalController: Send + Sync {
@@ -213,6 +257,19 @@ pub trait GoalController: Send + Sync {
 
     /// 声明阻塞。reason 必填。状态转换非法时返回 Err。
     async fn block_goal(&self, reason: String) -> Result<(), String>;
+
+    /// Block with a task-specific wake-up. Legacy controllers can handle a plain
+    /// block; they must explicitly support custom options before advertising success.
+    async fn block_goal_with_options(
+        &self,
+        reason: String,
+        options: GoalBlockOptions,
+    ) -> Result<(), String> {
+        if options != GoalBlockOptions::default() {
+            return Err("This goal controller does not support custom block reminders".into());
+        }
+        self.block_goal(reason).await
+    }
 
     /// 清除当前 goal（释放 singleton 槽位，终态也可清除）。
     async fn clear_goal(&self) -> Result<(), String>;

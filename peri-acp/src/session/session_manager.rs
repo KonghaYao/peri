@@ -549,7 +549,7 @@ impl SessionManager {
             // CancellationToken has no reset() — once cancelled it stays cancelled.
             session.cancel_token.cancel();
             session.cancel_token = CancellationToken::new();
-            // 用户取消同样终止当前恢复周期，避免取消后 3 分钟自动唤醒。
+            // 用户取消同样终止当前恢复周期，避免定时器在用户取消后唤醒会话。
             session.goal_state.cancel_recovery();
         }
     }

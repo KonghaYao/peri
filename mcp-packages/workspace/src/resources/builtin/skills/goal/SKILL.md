@@ -10,27 +10,44 @@ argumentHint: "[objective description]"
 
 # Goal Mode
 
-## When to Use
+## Start the goal
 
-- The user gives a complex task that requires multiple rounds to complete
-- The user says "keep going until done", "don't stop midway", "until X"
+Discover `goal` with `ToolSearch` and call it through `ToolInvoke`. Use
+`action=create` with an objective that captures the requested outcome and how
+to verify it. One goal can occupy the session at a time.
 
-## How to Use
+## Continue the work
 
-1. Call the `goal` tool with action=create and a specific, verifiable objective
-2. Work continuously until the goal is achieved
-3. Achieved → `goal` tool, action=complete
-4. Blocked by something you cannot resolve now → `goal` tool, action=block, reason=why you're blocked
-   - The session reopens the goal and wakes you for a recovery attempt every 3 minutes.
-   - When woken, re-check the blocker: if it is resolved, continue working; if not, call `goal(block, reason)` again.
-5. Need to abandon/reset the goal → `goal` tool, action=clear (releases the singleton slot, works on terminal states, and stops automatic recovery)
-6. Check current goal status anytime with action=get
+An automatic Goal reminder resumes the same task. Follow the user's latest
+instructions, including any pause or change of scope. Use the conversation
+or compact summary and the latest results to pick up where work stopped.
+Take the next authorized step with the ordinary task tools. For example,
+after a failed run, inspect the result and try a correction. Recording the
+failure still leaves the requested run outstanding.
 
-## Important Constraints
+Use the Goal tool when one of its actions applies.
 
-- **Objectives must be specific and verifiable**: "improve code" is bad, "raise test coverage to 80%" is good
-- **complete is verified**: The system uses an auxiliary LLM to check if you actually achieved the goal. If verification fails, you'll get the reason back
-- **block is a distress signal**: Only use when truly unable to continue right now (missing permissions, missing dependencies, network outage). Do not use it to end a goal you no longer want—use `clear`
-- **Blocked goals are retried automatically**: the system wakes you every 3 minutes until the goal completes, is cleared, or the user cancels. Do not create a second goal to bypass a blocked one
-- **Self-driven after creation**: Once a goal is created, you'll receive a reminder after each turn. You must decide: continue / complete / block / clear
-- **Singleton**: Only one goal at a time. Use action=clear to release the slot before creating a new one
+- `complete` when the requested outcome is supported by concrete evidence.
+  If a configured verifier identifies a missing result, pursue it.
+- `block` when all remaining work depends on something you cannot resolve.
+  Give the specific dependency in `reason`. Choose `retry_after_minutes` to
+  match when it could change (3–120 whole minutes, default 15). Leave a
+  `resume_hint` naming the resource to check and what to do if the blocker
+  clears. On recovery, check the latest evidence and user instructions before
+  acting on the hint.
+- `clear` when the user abandons, resets or replaces the goal. This stops
+  recovery and frees the slot even for a completed or blocked goal.
+- `get` when you need the stored objective or current status to decide what
+  to do next.
+
+For example, if all runnable batches are verified and only batch D is waiting
+for its owner to grant access, pass these arguments to `goal`.
+
+```json
+{
+  "action": "block",
+  "reason": "Batch D is the only unchecked dataset and the owner must grant read access.",
+  "retry_after_minutes": 30,
+  "resume_hint": "Check read access to batch D. Once granted, run its consistency check and add the result to the report."
+}
+```

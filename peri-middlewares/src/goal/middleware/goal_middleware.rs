@@ -10,7 +10,7 @@ pub struct GoalMiddleware {
     pub(super) controller: Arc<dyn peri_agent::goal::GoalController>,
     /// 辅助 LLM（complete 验证用），None 时跳过验证
     pub(super) auxiliary_model: Option<Arc<dyn peri_model::Model>>,
-    /// 连续 after_agent 注入次数（递增紧迫感用）
+    /// 连续 after_agent 注入次数（提醒轮次元数据）
     pub(super) pending_rounds: AtomicUsize,
 }
 
@@ -34,31 +34,6 @@ impl GoalMiddleware {
             auxiliary_model,
             pending_rounds: AtomicUsize::new(0),
         }
-    }
-
-    /// 渲染递增紧迫感模板
-    pub(super) fn render_steering(objective: &str, round: usize) -> String {
-        let urgency = match round {
-            1 => {
-                "You gave a response without declaring the goal complete. Decide:\n\
-                  - Achieved → goal(complete)\n\
-                  - Blocked → goal(block, reason)\n\
-                  - Need to continue → proceed with the next step"
-            }
-            2 => {
-                "The goal is not yet complete. You must call goal(complete) or goal(block) to end, or continue with the next step."
-            }
-            _ => {
-                "Attention: the goal is still not complete. Decide immediately — keep working or declare a terminal state."
-            }
-        };
-        format!(
-            "<goal-message>\n\
-             [Goal Steering]\n\
-             Objective: {objective}\n\
-             {urgency}\n\
-             </goal-message>"
-        )
     }
 }
 
@@ -103,7 +78,7 @@ impl Middleware for GoalMiddleware {
             return Ok(output.clone());
         }
 
-        // 3. 准入先于接续与紧迫感计数；后台期间不制造主动续跑。
+        // 3. 准入先于接续计数；后台期间不制造主动续跑。
         let Some(admission) = CompletionReminder::admit(state, output) else {
             return Ok(output.clone());
         };
@@ -112,7 +87,7 @@ impl Middleware for GoalMiddleware {
             tracing::warn!(%error, "GoalMiddleware: 主动接续计数更新失败");
         }
         let objective = snap.objective.as_deref().unwrap_or("(unknown)");
-        let template = Self::render_steering(objective, round);
+        let template = peri_agent::goal::render_goal_reminder(objective, "[Goal Steering]");
         let reminder = SystemReminder {
             version: SYSTEM_REMINDER_VERSION,
             category: ReminderCategory::Guidance,

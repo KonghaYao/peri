@@ -327,8 +327,8 @@ impl HardMemorySnapshot {
                 let _ = writeln!(body, "  blocked_reason: {}", one_line(reason, 240));
             }
             body.push_str(
-                "  helper: Continue toward the active goal. Use `goal` with action `get` when the current goal state affects the next step. \
-Use `complete`, `block`, or `clear` when its condition is met.\n",
+                "  helper: Resume from the compact summary and latest task results, within the user's current instructions. \
+Use `goal` with action `get` only if the full objective or current state is needed to choose the next step.\n",
             );
         }
         Some(body)

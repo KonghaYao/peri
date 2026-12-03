@@ -2,10 +2,10 @@
 //!
 //! 两类触发共用同一调度器：
 //! - goal 进入 `Blocked`：公开状态机仍把 Blocked 视为终态；本模块是唯一的
-//!   受控出口，每隔 [`super::DEFAULT_GOAL_RECOVERY_INTERVAL`] 把 goal 重新打开
+//!   受控出口，按本次阻塞选择的间隔把 goal 重新打开
 //!   为 Active；
 //! - goal 仍为 `Active`，但一轮以可恢复错误结束（模型/网络/compact/工具等）：
-//!   下个周期投递恢复提醒。
+//!   三分钟后投递恢复提醒。
 //!
 //! 两种情况都向会话 mailbox 投递一条 Required Defer，经既有 activation /
 //! continuation 通路唤醒 agent。恢复轮次成功运行后由 GoalMiddleware 调用
@@ -19,7 +19,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use parking_lot::RwLock;
-use peri_acp_types::goal::{GoalStatus, GoalStore, ThreadGoal};
+use peri_acp_types::goal::{GoalBlockOptions, GoalStatus, GoalStore, ThreadGoal};
 use peri_acp_types::session::{
     MessageKind, MessagePolicy, MessageQueue, MessageSource, QueuedMessage,
 };
@@ -32,28 +32,14 @@ use tokio_util::sync::CancellationToken;
 
 use super::{GoalState, GoalStateInner};
 
-/// 恢复调度器的固定配置（间隔由构造方注入，测试可缩短）。
-#[derive(Clone)]
-pub(super) struct RecoverySchedule {
-    queue: MessageQueue,
-    interval: Duration,
-}
-
-impl RecoverySchedule {
-    pub(super) fn new(queue: MessageQueue, interval: Duration) -> Self {
-        Self { queue, interval }
-    }
-
-    fn is_enabled(&self) -> bool {
-        !self.interval.is_zero()
-    }
-}
-
-/// 当前恢复周期的触发事实（决定提醒文案；不影响调度）。
+/// 本轮恢复的原因、间隔与接续上下文。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RecoveryTrigger {
     /// Agent 主动宣告 blocked；重开 goal 后尝试解除。
-    Blocked { reason: String },
+    Blocked {
+        reason: String,
+        options: GoalBlockOptions,
+    },
     /// 上一轮以可恢复错误结束（模型/网络/compact 等）；goal 仍为 Active。
     TurnError { reason: String },
 }
@@ -61,7 +47,14 @@ pub(super) enum RecoveryTrigger {
 impl RecoveryTrigger {
     fn reason(&self) -> &str {
         match self {
-            Self::Blocked { reason } | Self::TurnError { reason } => reason,
+            Self::Blocked { reason, .. } | Self::TurnError { reason } => reason,
+        }
+    }
+
+    fn retry_after_minutes(&self) -> u64 {
+        match self {
+            Self::Blocked { options, .. } => options.retry_after_minutes.get(),
+            Self::TurnError { .. } => 3,
         }
     }
 
@@ -82,36 +75,34 @@ pub(super) struct RecoveryControl {
     attempts: u32,
 }
 
-impl GoalState {
-    /// 为 blocked goal 启动（或重启）恢复调度。
-    ///
-    /// 调用方必须已把 goal 置为 `Blocked`。未配置恢复或间隔为 0 时 no-op。
-    pub(super) fn arm_recovery(&self, goal_id: &str, trigger: RecoveryTrigger) {
-        self.start_recovery(goal_id, trigger);
+impl RecoveryControl {
+    pub(super) fn cancel(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.acknowledged = false;
+        self.attempts = 0;
+        if let Some(token) = self.cancel.take() {
+            token.cancel();
+        }
     }
+}
 
+impl GoalState {
     /// 一次终态错误结束了当前 turn，但 goal 仍为 Active：安排下一轮恢复尝试。
     ///
     /// - goal 非 Active / 不存在：no-op；
     /// - 已有恢复周期（例如 blocked 重试或前一次错误重试）：no-op，避免重置间隔；
     /// - 未配置恢复：no-op。
     pub(super) fn arm_error_recovery(&self, reason: &str) {
-        if !self.recovery.as_ref().is_some_and(|s| s.is_enabled()) {
+        let mut guard = self.inner.write();
+        let Some(goal) = guard.goal.as_ref() else {
+            return;
+        };
+        if goal.status != GoalStatus::Active || guard.recovery.cancel.is_some() {
             return;
         }
-        let goal_id = {
-            let guard = self.inner.read();
-            let Some(goal) = guard.goal.as_ref() else {
-                return;
-            };
-            if goal.status != GoalStatus::Active || guard.recovery.cancel.is_some() {
-                return;
-            }
-            goal.goal_id.clone()
-        };
-        // The read-lock check keeps duplicate error notifications from resetting
-        // the interval; start_recovery re-reads state before delivering.
+        let goal_id = goal.goal_id.clone();
         self.start_recovery(
+            &mut guard.recovery,
             &goal_id,
             RecoveryTrigger::TurnError {
                 reason: reason.to_owned(),
@@ -119,25 +110,22 @@ impl GoalState {
         );
     }
 
-    fn start_recovery(&self, goal_id: &str, trigger: RecoveryTrigger) {
-        let Some(schedule) = self.recovery.as_ref().filter(|s| s.is_enabled()) else {
+    // Arm while still holding the same lock as the transition. A delayed store
+    // write from an older episode must never replace a newer timer.
+    pub(super) fn start_recovery(
+        &self,
+        control: &mut RecoveryControl,
+        goal_id: &str,
+        trigger: RecoveryTrigger,
+    ) {
+        let Some(queue) = self.recovery_queue.clone() else {
             return;
         };
-        let (token, generation) = {
-            let mut guard = self.inner.write();
-            if let Some(previous) = guard.recovery.cancel.take() {
-                previous.cancel();
-            }
-            guard.recovery.generation = guard.recovery.generation.wrapping_add(1);
-            guard.recovery.acknowledged = false;
-            guard.recovery.attempts = 0;
-            let token = CancellationToken::new();
-            guard.recovery.cancel = Some(token.clone());
-            (token, guard.recovery.generation)
-        };
-
-        let queue = schedule.queue.clone();
-        let interval = schedule.interval;
+        control.cancel();
+        let token = CancellationToken::new();
+        control.cancel = Some(token.clone());
+        let generation = control.generation;
+        let interval = Duration::from_secs(trigger.retry_after_minutes() * 60);
         let inner = Arc::downgrade(&self.inner);
         let goal_id = goal_id.to_owned();
         tokio::spawn(async move {
@@ -147,13 +135,7 @@ impl GoalState {
 
     /// 停止当前恢复调度（幂等）。会话关闭 / 用户取消 / goal 终态时调用。
     pub(crate) fn cancel_recovery(&self) {
-        let mut guard = self.inner.write();
-        guard.recovery.generation = guard.recovery.generation.wrapping_add(1);
-        guard.recovery.acknowledged = false;
-        guard.recovery.attempts = 0;
-        if let Some(token) = guard.recovery.cancel.take() {
-            token.cancel();
-        }
+        self.inner.write().recovery.cancel();
     }
 
     /// 恢复轮次已成功运行：停止后续重试。
@@ -265,6 +247,10 @@ async fn run_recovery(
                         );
                     }
                 }
+                // The async save can outlive a clear, replacement or re-block.
+                if cancel.is_cancelled() {
+                    return;
+                }
                 if let Err(error) = push_recovery_reminder(&queue, &goal, &trigger, attempt).await {
                     tracing::warn!(
                         error = %error,
@@ -284,29 +270,32 @@ async fn push_recovery_reminder(
     trigger: &RecoveryTrigger,
     attempt: u32,
 ) -> Result<(), String> {
-    // The reason/objective originate from model or user text and can exceed the
-    // canonical reminder budget; bound each field without splitting a char.
     let reason = bounded_field(trigger.reason());
-    let objective = bounded_field(&goal.objective);
-    let body = match trigger {
-        RecoveryTrigger::Blocked { .. } => format!(
-            "<goal-message>\n\
-             [Goal Recovery Attempt {attempt}]\n\
-             The goal was blocked: {reason}\n\
-             Check whether the blocker is resolved now.\n\
-             - Resolved → continue working toward: {objective}\n\
-             - Still blocked → call goal(block, reason) again\n\
-             </goal-message>"
-        ),
+    let quoted_reason = json!(&reason);
+    let minutes = trigger.retry_after_minutes();
+    let wake = match trigger {
+        RecoveryTrigger::Blocked { options, .. } => {
+            let mut context = format!(
+                "Previously reported blocker: {quoted_reason}\n\
+                 Use a fresh check result if available. Check the prerequisite if its status is unknown or stale. \
+                 If this route is blocked, advance other authorized work. When blocking again, keep any user-requested \
+                 cadence and update the check and next step using what you just learned."
+            );
+            if let Some(hint) = options.resume_hint.as_deref().filter(|s| !s.trim().is_empty()) {
+                let quoted_hint = json!(bounded_field(hint));
+                context.push_str(&format!("\nSuggested check and next step recorded at block time: {quoted_hint}"));
+            }
+            context
+        }
         RecoveryTrigger::TurnError { .. } => format!(
-            "<goal-message>\n\
-             [Goal Recovery Attempt {attempt}]\n\
-             The previous turn ended with an error: {reason}\n\
-             The goal is still active. Retry the next step toward: {objective}\n\
-             - If the blocker persists → call goal(block, reason)\n\
-             </goal-message>"
+            "The previous turn ended with an error: {quoted_reason}\n\
+             Before repeating an interrupted action, check its last result or the affected resource. \
+             Keep completed work and resume at the first unfinished step."
         ),
     };
+    let context =
+        format!("[Goal Recovery Attempt {attempt}; retry interval: {minutes} minutes]\n{wake}");
+    let body = peri_agent::goal::render_goal_reminder(&goal.objective, &context);
     let reminder = SystemReminder {
         version: SYSTEM_REMINDER_VERSION,
         category: ReminderCategory::Guidance,
@@ -321,6 +310,7 @@ async fn push_recovery_reminder(
             "goal_id": goal.goal_id,
             "recovery_attempt": attempt,
             "trigger": trigger.kind(),
+            "retry_after_minutes": minutes,
             "trigger_reason": reason,
         }),
     };

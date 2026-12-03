@@ -2,6 +2,7 @@ use super::{
     async_trait, fmt, json, Arc, BaseMessage, BaseTool, CancellationToken, Debug, Formatter,
     GoalController, ModelMessage, ModelRequest, StopReason, ToolContext, Value,
 };
+use peri_acp_types::goal::{GoalBlockOptions, GoalRetryMinutes};
 
 /// Goal 工具
 pub struct GoalTool {
@@ -29,12 +30,12 @@ impl GoalTool {
     }
 
     pub(super) const DESCRIPTION: &'static str =
-        "Long-running goal tracking tool. Use the action parameter to select an operation:\n\
-- create: Create a goal (objective required). Only one goal per session.\n\
-- complete: Declare the goal complete (verified by an auxiliary LLM; returns reason if not met)\n\
-- block: Declare a blocker preventing progress (reason required). The session automatically retries the goal every 3 minutes until it completes or is cleared\n\
-- clear: Clear the current goal (releases the singleton slot, works on terminal states too; also stops automatic recovery)\n\
-- get: Query current goal status";
+        "Track the user's goal across turns. Continue ordinary task work while the goal is active.\n\
+- create: Record the requested outcome and how to verify it (one goal per session).\n\
+- complete: Mark the goal achieved when concrete results meet the objective. A configured verifier checks the evidence.\n\
+- block: Use only when no authorized step can advance the goal. Give the dependency, choose a useful retry interval and leave a resume hint.\n\
+- clear: Stop recovery and free the slot when the user abandons, resets or replaces the goal.\n\
+- get: Read the stored objective or current status when needed for the next step.";
 
     pub(super) async fn handle_create(
         objective: &str,
@@ -46,8 +47,8 @@ impl GoalTool {
             .map(|()| {
                 format!(
                     "Goal created: {objective}\n\n\
-                     Keep working toward this goal. Call goal(complete) when done, \
-                     or goal(block, reason) if blocked."
+                     Take the next task step within the user's latest instructions. \
+                     An automatic reminder will resume this same work."
                 )
             })
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
@@ -171,16 +172,47 @@ impl GoalTool {
 
     pub(super) async fn handle_block(
         &self,
-        reason: &str,
+        input: &Value,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let reason = input
+            .get("reason")
+            .and_then(Value::as_str)
+            .ok_or("goal: block requires 'reason' parameter")?;
+        let retry_after_minutes = match input.get("retry_after_minutes") {
+            Some(value) => GoalRetryMinutes::try_from(
+                value
+                    .as_u64()
+                    .ok_or("goal: retry_after_minutes must be a positive integer")?,
+            )?,
+            None => GoalRetryMinutes::default(),
+        };
+        let resume_hint = match input.get("resume_hint") {
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|hint| !hint.is_empty())
+                    .ok_or("goal: resume_hint must be a nonempty string")?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        let minutes = retry_after_minutes.get();
         self.controller
-            .block_goal(reason.to_string())
+            .block_goal_with_options(
+                reason.to_string(),
+                GoalBlockOptions {
+                    retry_after_minutes,
+                    resume_hint,
+                },
+            )
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
         Ok(format!(
             "Goal marked as blocked: {reason}\n\
-             The session will retry the goal in 3 minutes. When woken, re-check the \
-             blocker: continue if it is resolved, or call goal(block, reason) again."
+             The session will retry the goal in {minutes} minutes. On recovery, use the latest \
+             evidence to resume any authorized work. Block again only if all remaining \
+             progress still depends on an unresolved prerequisite."
         ))
     }
 
@@ -315,7 +347,20 @@ impl BaseTool for GoalTool {
                 },
                 "reason": {
                     "type": "string",
-                    "description": "Required for block. The reason the goal cannot be completed."
+                    "description": "Required for block. Explain why no authorized work can proceed and what must change."
+                },
+                "retry_after_minutes": {
+                    "type": "integer",
+                    "minimum": GoalRetryMinutes::MIN,
+                    "maximum": GoalRetryMinutes::MAX,
+                    "default": GoalRetryMinutes::DEFAULT,
+                    "description": "For block. Choose a delay that fits when the dependency is likely to change."
+                },
+                "resume_hint": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "\\S",
+                    "description": "For block. Name the resource to check and the next authorized action if the blocker clears."
                 }
             },
             "required": ["action"]
@@ -341,13 +386,7 @@ impl BaseTool for GoalTool {
                 Self::handle_create(objective, self.controller.as_ref()).await
             }
             "complete" => self.handle_complete(&ctx).await,
-            "block" => {
-                let reason = input
-                    .get("reason")
-                    .and_then(|v| v.as_str())
-                    .ok_or("goal: block requires 'reason' parameter")?;
-                self.handle_block(reason).await
-            }
+            "block" => self.handle_block(&input).await,
             "clear" => self.handle_clear().await,
             "get" => Ok(Self::handle_get(self.controller.as_ref())),
             other => Err(format!("goal: unknown action '{other}'").into()),

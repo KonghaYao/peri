@@ -14,6 +14,12 @@ System Reminder 让能力变化、任务结果与控制提示携带可验证的�
 
 Envelope 还含 `version`、`body`、可选 `summary` 及受限的对象 `metadata`。source、kind 使用稳定标识。category 是有限枚举，包含 Capability、Task、Lifecycle、Guidance、Security、ExternalEvent、Diagnostic 与历史兼容用的 Legacy。路由按字段判断，正文和本地化标题可以独立演进。
 
+## Goal 续跑与阻塞唤醒
+
+Goal 提醒会唤醒同一个任务。普通接续按用户最新要求、压缩摘要或会话中的工具结果继续执行。轮次只用于记录。只有验收证据覆盖所请求的结果才声明完成；一条路径受阻时，仍可执行的独立工作应继续。
+
+当所有获准步骤都卡住时，调用 `goal` 的 `block`，用 `reason` 记录具体障碍。`resume_hint` 用来交接醒来时要检查的对象、条件满足后的第一步。旧调用只提供 `reason` 时，恢复提醒以已记录的原因和目标为依据。`retry_after_minutes` 接受 3 至 120 的整数，省略时为 15。每次重新 block 可以调整间隔与交接内容。会话中的定时提醒同时携带目标和此次阻塞信息，后来的用户暂停或改动优先。可恢复的 turn 错误沿用独立的 3 分钟重试，中断操作有副作用时先检查回执。[Goal 工具](../../peri-middlewares/src/goal/tool/goal_tool.rs) · [恢复调度](../../peri-acp/src/session/goal_state/recovery.rs)
+
 ## 信任与过滤顺序
 
 可信来源由宿主构造 `TrustedSystemReminder`，反序列化成功只证明资料可解析。外部工具返回或用户粘贴相同的标签均不获得控制权限。边界检查版本、标识、受众唯一性、正文与摘要字节上限，以及 metadata 的大小、深度与节点数。未来版本和无效结构不能沿用当前控制语义。
