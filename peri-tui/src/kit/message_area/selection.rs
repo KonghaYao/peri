@@ -43,13 +43,20 @@ pub(crate) fn build_wrap_map(lines: &[Line<'static>], width: u16) -> (usize, Vec
             // wide glyphs and combined graphemes. A line this short is one row
             // without cloning its spans or allocating ratatui's word wrapper.
             let bytes: usize = line.spans.iter().map(|span| span.content.len()).sum();
+            // 字节数超限不等于显示宽度超限（CJK 3 字节/2 列）：先比一次显示宽度，
+            // 让「正好放得下」的长行（例如宽表的每一行）跳过 Paragraph 折行计算。
             let rows = if width == 0 || bytes <= usize::from(width) {
                 1
             } else {
-                Paragraph::new(line.clone())
-                    .wrap(Wrap { trim: false })
-                    .line_count(width)
-                    .max(1)
+                let cells = line.width();
+                if cells <= usize::from(width) {
+                    1
+                } else {
+                    Paragraph::new(line.clone())
+                        .wrap(Wrap { trim: false })
+                        .line_count(width)
+                        .max(1)
+                }
             };
             wrap_map.push(WrappedLineInfo {
                 logical_idx: idx,

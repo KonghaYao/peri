@@ -653,6 +653,8 @@ pub async fn run_kit_fullscreen(
         //     查找目标期间首次 submit 的 ensure 会等待，选定目标后直接走同一
         //     client gate 的 startup load，不与普通 `/thread` channel 竞争。
         if opts.resume_session.is_some() || opts.continue_session {
+            // 第一帧就按「恢复中」呈现聊天界面；首个非空快照到达后由消息区清除。
+            atoms::SESSION_RESTORING.set(true);
             let restore_client = client.clone();
             let cwd_for_restore = app.services.cwd.clone();
             let resume_id = opts.resume_session.clone();
@@ -667,19 +669,36 @@ pub async fn run_kit_fullscreen(
                 };
                 match thread_id {
                     Ok(Some(id)) => {
-                        if let Err(e) = restore_client
+                        match restore_client
                             .load_startup_session(&id, &cwd_for_restore, None)
                             .await
                         {
-                            tracing::warn!(error = %e, "kit 恢复：startup load_session 失败");
-                            crate::kit::thread_load_consumer::notify_restore_error(&e.to_string());
+                            Ok(_) => {
+                                // 会话可能确实为空：留出充足的投影窗口（慢盘的大页也
+                                // 可能晚于 RPC 响应落地），仍未出现内容才回到欢迎页。
+                                tokio::spawn(async {
+                                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                                    if atoms::VIEW_MODELS.state().read().items.is_empty() {
+                                        atoms::SESSION_RESTORING.set(false);
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                atoms::SESSION_RESTORING.set(false);
+                                tracing::warn!(error = %e, "kit 恢复：startup load_session 失败");
+                                crate::kit::thread_load_consumer::notify_restore_error(
+                                    &e.to_string(),
+                                );
+                            }
                         }
                     }
                     Ok(None) => {
+                        atoms::SESSION_RESTORING.set(false);
                         restore_client.release_startup_restore().await;
                         tracing::warn!("kit 恢复：没有可恢复 thread，允许首次提交创建会话");
                     }
                     Err(error) => {
+                        atoms::SESSION_RESTORING.set(false);
                         restore_client.fail_startup_restore(&error).await;
                         crate::kit::thread_load_consumer::notify_restore_error(&error.to_string());
                     }

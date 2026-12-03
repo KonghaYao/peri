@@ -29,6 +29,7 @@ fn history_page_preserves_cold_geometry_hot_lines_and_relocates_after_release() 
         0,
         0,
         2,
+        false,
     );
     let from = old.slot_visual_start(72).unwrap() + 2;
     transcript.evict_to_budget(&mut caches, &(72..73), 0);
@@ -61,6 +62,7 @@ fn history_page_preserves_cold_geometry_hot_lines_and_relocates_after_release() 
         0,
         from,
         2,
+        false,
     );
     assert_eq!(new.slot_count(), snap.items.len());
     assert_eq!(
@@ -98,6 +100,7 @@ fn history_page_preserves_cold_geometry_hot_lines_and_relocates_after_release() 
         0,
         0,
         2,
+        false,
     );
     for i in 0..snap.items.len() {
         assert_eq!(new.slot_visual_range(i), fresh_index.slot_visual_range(i));
@@ -125,6 +128,7 @@ fn history_page_preserves_cold_geometry_hot_lines_and_relocates_after_release() 
         0,
         0,
         1,
+        false,
     );
     assert_eq!(transcript.scanned_slots, 2);
     let tail = snap.items.len() - 1;
@@ -151,6 +155,7 @@ fn history_page_preserves_cold_geometry_hot_lines_and_relocates_after_release() 
         0,
         0,
         1,
+        false,
     );
     assert_eq!(transcript.scanned_slots, 1);
     assert!(
@@ -198,6 +203,7 @@ fn history_page_worker_measures_exact_markdown_and_invalidates_on_resize() {
         0,
         0,
         1,
+        false,
     );
     let old_y = old.slot_visual_start(10).unwrap();
     let mut next = base.clone();
@@ -244,6 +250,7 @@ fn history_page_worker_measures_exact_markdown_and_invalidates_on_resize() {
         0,
         old_y,
         1,
+        false,
     );
     assert!(caches[0].lines.is_none());
     assert_eq!(
@@ -265,6 +272,7 @@ fn history_page_worker_measures_exact_markdown_and_invalidates_on_resize() {
         0,
         0,
         1,
+        false,
     );
     assert_eq!(page.slot_visual_range(0), reference.slot_visual_range(0));
     assert_eq!(page.total_logical(), reference.total_logical());
@@ -323,6 +331,7 @@ fn history_page_epoch_then_local_fold_then_bridge_commit_preserves_anchor_and_re
         0,
         0,
         1,
+        false,
     );
     let from = old.slot_visual_start(5).unwrap();
     let kept = Arc::downgrade(caches[5].lines.as_ref().unwrap());
@@ -345,6 +354,7 @@ fn history_page_epoch_then_local_fold_then_bridge_commit_preserves_anchor_and_re
         0,
         from,
         1,
+        false,
     );
     assert!(kept.upgrade().is_some());
     assert!(transcript.take_prepend_relocation().is_none());
@@ -371,6 +381,7 @@ fn history_page_epoch_then_local_fold_then_bridge_commit_preserves_anchor_and_re
         0,
         from,
         1,
+        false,
     );
     let moved = transcript
         .take_prepend_relocation()
@@ -393,6 +404,7 @@ fn history_page_epoch_then_local_fold_then_bridge_commit_preserves_anchor_and_re
         0,
         moved.target_offset,
         1,
+        false,
     );
     assert!(
         transcript.take_prepend_relocation().is_none(),

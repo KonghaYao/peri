@@ -1,6 +1,6 @@
 # peri-tui 代码索引
 
-更新：2026-11-24
+更新：2026-12-03
 
 通用输入编辑、固定行高视口、导航与鼠标命中，以及 Markdown/OpenUI 渲染器
 由 `peri-tui-components` 提供，TUI 直接单向消费：`kit/markdown/` 是 crate 内
@@ -21,6 +21,19 @@ Storybook 文档共用 `h_viewport::HorizontalViewport`/`scrollbar::HorizontalBa
 （去色保留 modifier/对齐）由 `style::strip_line_colors`/`style::strip_buffer_colors`
 持有，宿主决定应用时机；TUI 在 `AppShell` 根 hook（`kit/no_color.rs::NoColorFrameHook`）
 每帧绘制后对整帧 Buffer 剥离一次，主区/面板/弹窗共用，不再有 surface 级剥离 pass。
+启动恢复（`--resume <ID>` / `-c`）在首批消息到达前由 `SESSION_RESTORING` 描述：
+`kit::entry` 进入全屏循环前置位，首个非空 `VIEW_MODELS` 由消息区 effect 清除，
+恢复失败/无可恢复会话或成功但 500 ms 内仍为空时由 startup load 结束路径清除；
+消息区据此显示「正在恢复会话」而不是欢迎页（`welcome_visible`，回归
+`message_area/mod_test.rs::test_restoring_session_shows_chat_not_welcome`）。
+整页重排（初次发布、reset、主题/宽度变化）在最终视口确定前不按 8 MiB 淘汰：
+`Transcript::prepare` 接收 `follow_bottom` 并把可见区对准吸底后的实际上缘，
+页面渲染期间只用 `PAGE_RENDER_BUDGET`（32 MiB）兜底，末尾统一
+`enforce_budget`，避免同一帧淘汰后又在 warm 阶段重建可见重内容；回归
+`message_area/transcript_test.rs::follow_bottom_warms_the_tail_viewport_that_the_frame_will_show`。
+Markdown 表格逐行渲染（复用一行 Buffer），不再为整表分配 `行数 × 列宽` 终端缓冲区，
+输出与整表转换逐字节一致；长表行数回归
+`peri-tui-components/src/markdown/table_parse_test.rs::test_long_table_emits_one_line_per_row_without_full_table_buffer`。
 文本选区的显示列→字节换算、
 字素切片与真实 `Paragraph` 折行行首由 `selection` 提供，`SelectionAnchor` 的消息身份、
 历史前插重绑与剪贴板仍在宿主。文本严格列宽截断与省略号预算由 `text::truncate_to_width`

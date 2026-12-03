@@ -12,6 +12,9 @@ use crate::kit::tui_render_unit::{HistoryOverlap, TuiRenderUnit, history_overlap
 
 const HEAVY_CACHE_BUDGET: usize = 8 * 1024 * 1024;
 const HEAVY_CACHE_TARGET: usize = 6 * 1024 * 1024;
+/// 整页重排期间的兜底上限：视口未定时不按 8 MiB 淘汰，但不能无界增长。
+/// 单页正文预算为 512 KiB，正常页面远低于该上限。
+const PAGE_RENDER_BUDGET: usize = 4 * HEAVY_CACHE_BUDGET;
 
 /// entry 在时间轴上的起止列区间（§7）：文本区 = 基准列，过程区 = 右移 `indent`。
 ///
@@ -195,6 +198,7 @@ impl TimelineLayout {
         reset: u64,
         scroll_y: usize,
         height: usize,
+        follow_bottom: bool,
     ) -> Arc<SlotIndex> {
         if snapshot.items.is_empty() {
             self.retract_visible_fences();
@@ -308,6 +312,10 @@ impl TimelineLayout {
         let resizing = self.generation.is_some()
             && self.reset == reset
             && (self.grid != Some(grid) || self.width != width);
+        // 本帧会把整页（而不是增量片段）重排：初次发布、reset、宽度/主题变化。
+        // 这类帧在最终视口确定前不做常规淘汰，否则同一帧里刚排好的重内容会被
+        // 丢掉，随后又为可见区整表重建一次。
+        let page_render = main && run.is_none() && (global || changed_from == 0);
         if self.resize_origin.as_ref().is_some_and(|(top, anchor)| {
             *top != scroll_y
                 || self.reset != reset
@@ -432,7 +440,14 @@ impl TimelineLayout {
                     || transition_flipped
                 {
                     self.ensure_slot(slot, vm, caches, grid, width, &context, frame, transition);
-                    self.enforce_budget(caches, &pinned);
+                    if page_render {
+                        // 整页重建期间先不做常规 8 MiB 淘汰：此刻最终视口尚未确定，
+                        // 提前淘汰会把即将显示的整表丢掉、随后在 warm 阶段整表重建一次。
+                        // 仅保留一个远高于单页正文预算的兜底上限，防止异常页面无限增长。
+                        self.render_page_backstop(caches, &pinned);
+                    } else {
+                        self.enforce_budget(caches, &pinned);
+                    }
                 }
             }
         }
@@ -494,7 +509,15 @@ impl TimelineLayout {
             .prepend
             .map_or(scroll_y, |moved| moved.target_offset)
             .min(self.index.total_visual().saturating_sub(height));
-        let viewport = self.index.visible_slots(scroll_y, height);
+        // 跟随态的实际首帧在底部：本帧的 prepare 早于吸底 effect 执行，调用方传入的
+        // 仍是旧上缘（新建页面时为 0）。可见区必须按「本帧绘制后会停在哪」计算，
+        // 否则会把底部整表当成屏外内容淘汰、再由 warm 整表重建一次。
+        let viewport_top = if follow_bottom {
+            self.index.total_visual().saturating_sub(height)
+        } else {
+            scroll_y
+        };
+        let viewport = self.index.visible_slots(viewport_top, height);
         let animated: Vec<_> = self
             .animations
             .range(viewport.clone())
@@ -605,7 +628,7 @@ impl TimelineLayout {
                     .read()
                     .as_ref()
                     .is_some_and(|viewport| viewport.follow_bottom);
-                if let Some(anchor) = ViewportAnchor::capture(&self.index, scroll_y, caches) {
+                if let Some(anchor) = ViewportAnchor::capture(&self.index, viewport_top, caches) {
                     crate::kit::history_window::publish_viewport_from_token(
                         anchor.window_token(),
                         anchor.offset_within_unit(),
@@ -865,6 +888,18 @@ impl TimelineLayout {
             if self.retained_bytes > vm_target {
                 self.evict_to_budget(caches, pinned, vm_target);
             }
+        }
+    }
+
+    /// 整页重排期间的兜底：只在超过 [`PAGE_RENDER_BUDGET`] 时淘汰，视口留到最后统一固定。
+    fn render_page_backstop(
+        &mut self,
+        caches: &mut [VmCacheSlot],
+        pinned: &std::ops::Range<usize>,
+    ) {
+        if self.retained_bytes.saturating_add(self.mermaid_bytes) > PAGE_RENDER_BUDGET {
+            let target = PAGE_RENDER_BUDGET.saturating_sub(self.mermaid_bytes);
+            self.evict_to_budget(caches, pinned, target);
         }
     }
 

@@ -56,6 +56,7 @@ fn skipped_publications_do_not_rebuild_evicted_unchanged_history() {
         0,
         0,
         2,
+        false,
     );
     transcript.evict_to_budget(&mut caches, &(0..1), 0);
     assert!(caches[1..].iter().all(|cache| cache.lines.is_none()));
@@ -85,6 +86,7 @@ fn skipped_publications_do_not_rebuild_evicted_unchanged_history() {
         0,
         0,
         2,
+        false,
     );
     assert_eq!(transcript.scanned_slots, 256);
     // 2 个内容变化的 slot（128 / 255）+ 1 个视口补建：user 行高 1 行，
@@ -111,6 +113,69 @@ fn skipped_publications_do_not_rebuild_evicted_unchanged_history() {
 
 #[test]
 #[serial_test::serial]
+fn follow_bottom_warms_the_tail_viewport_that_the_frame_will_show() {
+    let snapshot = snapshot(12);
+    let mut transcript = Transcript::default();
+    let mut caches = Vec::new();
+    let grid = GridSpec::grid_for(80);
+    let context = context();
+    let index = transcript.prepare(
+        &snapshot,
+        &TranscriptPublication::default(),
+        &mut caches,
+        grid,
+        grid.line_width(),
+        context.clone(),
+        10,
+        0,
+        0,
+        3,
+        true,
+    );
+    assert_eq!(transcript.updated_slots, snapshot.items.len());
+    assert_eq!(transcript.evictions, 0);
+
+    // 模拟整页缓存被释放（窗口重开/内存压力）：下一帧没有内容变化，
+    // 只需补建本帧真正显示的底部视口——跟随态下 prepare 早于吸底 effect 执行，
+    // 调用方传入的仍是旧上缘 0。
+    transcript.evict_to_budget(&mut caches, &(0..0), 0);
+    assert!(caches.iter().all(|cache| cache.lines.is_none()));
+    let total = index.total_visual();
+    let tail = index.visible_slots(total.saturating_sub(3), 3);
+    let index = transcript.prepare(
+        &snapshot,
+        &TranscriptPublication::default(),
+        &mut caches,
+        grid,
+        grid.line_width(),
+        context,
+        10,
+        0,
+        0,
+        3,
+        true,
+    );
+    assert_eq!(
+        transcript.updated_slots,
+        tail.len(),
+        "跟随态只补建底部视口，不重排顶部"
+    );
+    assert!(
+        caches[tail.clone()]
+            .iter()
+            .all(|cache| cache.lines.is_some())
+    );
+    assert!(
+        caches[..tail.start]
+            .iter()
+            .all(|cache| cache.lines.is_none()),
+        "屏外历史保持冷缓存"
+    );
+    assert_eq!(index.total_visual(), total);
+}
+
+#[test]
+#[serial_test::serial]
 fn cold_history_layout_changes_match_fresh_height_and_semantic_copy() {
     let mut snapshot = snapshot(32);
     snapshot.items.set(
@@ -132,6 +197,7 @@ fn cold_history_layout_changes_match_fresh_height_and_semantic_copy() {
         0,
         0,
         2,
+        false,
     );
     for grid in [GridSpec::grid_for(40), GridSpec::grid_for(40)] {
         transcript.evict_to_budget(&mut caches, &(0..0), 0);
@@ -148,6 +214,7 @@ fn cold_history_layout_changes_match_fresh_height_and_semantic_copy() {
             0,
             0,
             2,
+            false,
         );
         assert_eq!(transcript.updated_slots, snapshot.items.len());
         let mut fresh = Transcript::default();
@@ -162,6 +229,7 @@ fn cold_history_layout_changes_match_fresh_height_and_semantic_copy() {
             0,
             0,
             2,
+            false,
         );
         assert_eq!(current.total_visual(), expected.total_visual());
         assert_eq!(current.total_logical(), expected.total_logical());
@@ -253,6 +321,7 @@ fn immutable_render_snapshot_allows_publication_before_derivation() {
         0,
         0,
         2,
+        false,
     );
     assert_eq!(old_index.slot_count(), 127);
     push_view_models_for_reset();
@@ -286,6 +355,7 @@ fn warm_frames_skip_history_and_reuse_index_for_growing_histories() {
             0,
             0,
             12,
+            false,
         );
         let warm = transcript.prepare(
             &snapshot,
@@ -298,6 +368,7 @@ fn warm_frames_skip_history_and_reuse_index_for_growing_histories() {
             0,
             0,
             12,
+            false,
         );
         assert!(Arc::ptr_eq(&old, &warm));
         assert_eq!(transcript.scanned_slots, 0);
@@ -324,6 +395,7 @@ fn local_publication_and_same_length_replacement_keep_old_version() {
         0,
         0,
         12,
+        false,
     );
     let old_text = old.materialize(127).expect("local publication and same length replacement keep old version: fixture must contain the requested entry").line(0).expect("local publication and same length replacement keep old version: fixture must contain the requested entry").to_string();
     snapshot.items.set(
@@ -348,6 +420,7 @@ fn local_publication_and_same_length_replacement_keep_old_version() {
         0,
         0,
         12,
+        false,
     );
     assert_eq!(transcript.scanned_slots, 1);
     assert_eq!(
@@ -441,6 +514,7 @@ fn bridge_publication_after_local_fold_updates_resident_and_appended_entries() {
             0,
             0,
             100,
+            false,
         );
         let TuiRenderUnit::TuiAssistantBubble(bubble) = &bridge.committed[0] else {
             panic!("expected assistant bubble");
@@ -470,6 +544,7 @@ fn bridge_publication_after_local_fold_updates_resident_and_appended_entries() {
             0,
             0,
             100,
+            false,
         );
         assert_eq!(index.slot_count(), published.items.len());
         let copied = crate::kit::message_area::selection::extract_visual_range_index(
@@ -519,6 +594,7 @@ fn eviction_releases_old_frame_payload_and_cold_unicode_copy_matches_warm() {
         0,
         0,
         4,
+        false,
     );
     let old_lines = Arc::downgrade(caches[0].lines.as_ref().expect("eviction releases old frame payload and cold unicode copy matches warm: fixture must have the expected variant"));
     let end = index.total_visual().saturating_sub(1);
@@ -571,6 +647,7 @@ fn visible_oversize_exception_and_reset_are_explicit() {
         0,
         0,
         2,
+        false,
     );
     transcript.evict_to_budget(&mut caches, &(0..1), 0);
     assert!(caches[0].lines.is_some());
@@ -587,6 +664,7 @@ fn visible_oversize_exception_and_reset_are_explicit() {
         1,
         0,
         2,
+        false,
     );
     assert_eq!(empty.total_visual(), 0);
     assert_eq!(transcript.retained_bytes, 0);
@@ -618,6 +696,7 @@ fn test_viewport_width_correction_rebuilds_visual_index() {
         0,
         0,
         20,
+        false,
     );
     let corrected = transcript.prepare(
         &snapshot,
@@ -630,6 +709,7 @@ fn test_viewport_width_correction_rebuilds_visual_index() {
         0,
         0,
         20,
+        false,
     );
     let fresh = Transcript::default().prepare(
         &snapshot,
@@ -642,6 +722,7 @@ fn test_viewport_width_correction_rebuilds_visual_index() {
         0,
         0,
         20,
+        false,
     );
     assert_eq!(
         corrected.total_visual(),
@@ -723,6 +804,7 @@ fn zone_step_renders_only_at_zone_boundaries() {
         0,
         0,
         2,
+        false,
     );
 
     let line_text_at = |slot: usize, index: usize| -> String {
@@ -783,6 +865,7 @@ fn brief_reply_stays_in_process_zone_without_step() {
         0,
         0,
         2,
+        false,
     );
 
     let line_text_at = |slot: usize, index: usize| -> String {
@@ -921,6 +1004,7 @@ fn first_process_entry_renders_without_dangling_step() {
         0,
         0,
         2,
+        false,
     );
 
     let first_line = |slot: usize| -> String {
@@ -971,6 +1055,7 @@ fn long_timeline_surface_work_main() {
                 0,
                 top,
                 VIEWPORT,
+                false,
             );
             timeline.warm_visible(snap, top, VIEWPORT);
             Work {

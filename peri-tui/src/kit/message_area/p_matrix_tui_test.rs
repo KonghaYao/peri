@@ -215,6 +215,7 @@ impl RenderProbe {
             0,
             0,
             40,
+            false,
         );
         (
             self.transcript.retained_bytes(),

@@ -119,6 +119,7 @@ impl DetailRenderCache {
             0,
             old_body_top,
             body_height,
+            false,
         );
         let body_anchor = self.timeline.layout.take_relocated_row();
         self.relocated = if !switched && self.viewport_top >= old_header {

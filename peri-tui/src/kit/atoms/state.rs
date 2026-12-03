@@ -349,6 +349,12 @@ pub static LOADING_EPOCH: AtomStatic<u64> = AtomStatic::new(|| 0u64);
 /// （成功、失败、超时或 future 被丢弃）；状态栏据此显示「正在准备会话」。这段
 /// 窗口里输入既不在待发送队列、也还没有发出请求，没有别的投影能说明正在做什么。
 pub static SESSION_PREPARING: AtomStatic<bool> = AtomStatic::new(|| false);
+/// 启动参数要求恢复会话（`--resume <ID>` / `-c`），且聊天内容尚未到达。
+///
+/// 由 `kit::entry` 在进入全屏循环前置位；首个非空 `VIEW_MODELS` 发布后由消息区
+/// 清除，恢复失败/没有可恢复会话时由 startup load 结束路径清除。消息区据此在
+/// 第一帧就展示聊天界面与「正在恢复会话」，而不是欢迎页。
+pub static SESSION_RESTORING: AtomStatic<bool> = AtomStatic::new(|| false);
 pub static VIEW_MODELS: AtomStatic<ViewModelsSnapshot> =
     AtomStatic::new(ViewModelsSnapshot::default);
 pub static MODEL_HIGHLIGHT_UNTIL: AtomStatic<Option<Instant>> = AtomStatic::new(|| None);

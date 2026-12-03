@@ -215,3 +215,41 @@ fn themed_table_wrapper_renders_with_theme_palette() {
     assert!(text.contains("name"));
     assert!(text.contains('2'));
 }
+
+#[test]
+fn test_long_table_emits_one_line_per_row_without_full_table_buffer() {
+    use ratatui_kit::components::{ComponentTheme, TableTheme};
+
+    // 长表逐行渲染：输出行数 = 顶边框 + 表头 + 表头分隔 + 数据行 + 行间分隔 + 底边框。
+    // 大表不再分配「行数 × 列宽」的整表缓冲区，行数统计必须保持不变。
+    let rows = 2_000usize;
+    let mut md = String::from("| # | 状态 |\n|---|---|\n");
+    for i in 0..rows {
+        md.push_str(&format!("| {i} | OK |\n"));
+    }
+    let segments = super::parse_markdown(&md, 60, Palette::default(), TEST_BASE_FG);
+    let data = segments
+        .iter()
+        .find_map(|segment| match segment {
+            MarkdownSegment::Table(data) => Some(data),
+            _ => None,
+        })
+        .expect("long table segment");
+    let theme = TableTheme::from_palette(&Palette::default());
+    let lines = super::table_data_to_lines(data, &theme, 60);
+    assert_eq!(lines.len(), rows * 2 + 3, "top/header/sep/rows/sep/bottom");
+
+    let text = |line: &ratatui::text::Line<'static>| -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    };
+    assert!(text(&lines[0]).starts_with('┌') && text(&lines[0]).ends_with('┐'));
+    assert!(
+        text(&lines[lines.len() - 1]).starts_with('└')
+            && text(&lines[lines.len() - 1]).ends_with('┘')
+    );
+    assert!(text(&lines[3]).contains("0"));
+    assert!(text(&lines[lines.len() - 2]).contains(&(rows - 1).to_string()));
+}

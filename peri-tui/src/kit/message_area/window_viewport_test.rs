@@ -68,6 +68,7 @@ fn real_viewport_publishes_window_identity_and_survives_width_change() {
         0,
         0,
         2,
+        false,
     );
     let viewport = crate::kit::atoms::WINDOW_VIEWPORT
         .state()
@@ -99,6 +100,7 @@ fn real_viewport_publishes_window_identity_and_survives_width_change() {
         0,
         0,
         2,
+        false,
     );
     let viewport = crate::kit::atoms::WINDOW_VIEWPORT
         .state()
@@ -142,6 +144,7 @@ fn structural_epoch_with_empty_snapshot_reaches_zero_retained_bytes() {
         0,
         0,
         2,
+        false,
     );
     assert!(transcript.retained_bytes() > 0);
 
@@ -162,6 +165,7 @@ fn structural_epoch_with_empty_snapshot_reaches_zero_retained_bytes() {
         0,
         0,
         2,
+        false,
     );
     assert_eq!(transcript.retained_bytes(), 0);
     assert_eq!(crate::kit::atoms::TUI_RENDER_CACHE_BYTES.get(), 0);
@@ -196,6 +200,7 @@ fn structural_epoch_drops_old_slot_lines_and_uses_8mib_to_6mib_budget() {
         0,
         0,
         2,
+        false,
     );
     let old_lines =
         std::sync::Arc::downgrade(caches[0].lines.as_ref().expect("rendered slot lines"));
@@ -215,6 +220,7 @@ fn structural_epoch_drops_old_slot_lines_and_uses_8mib_to_6mib_budget() {
         0,
         0,
         2,
+        false,
     );
     assert!(
         old_lines.upgrade().is_none(),
