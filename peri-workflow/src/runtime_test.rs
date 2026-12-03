@@ -504,6 +504,64 @@ fn kill_run_only_reports_running_runs_as_killed() {
     );
 }
 
+#[tokio::test]
+async fn kill_agent_settlement_distinguishes_missing_terminal_and_idle() {
+    let dir = tempfile::tempdir().expect("the temporary test directory must be available");
+    let runtime = make_runtime(
+        dir.path()
+            .to_str()
+            .expect("the fixture text must be valid UTF-8"),
+    );
+    let missing_id = uuid::Uuid::now_v7().to_string();
+    let missing = runtime.kill_agent(&missing_id, 1).await;
+    assert!(!missing.accepted);
+    assert!(missing.not_found, "未知 run 才是 notFound: {missing:?}");
+    assert!(!missing.already_terminal);
+    assert!(
+        !missing.registry_signaled,
+        "agent kill 不得冒充 registry 信号: {missing:?}"
+    );
+    assert_eq!(missing.agent_id, Some(1));
+
+    let terminal_id = uuid::Uuid::now_v7().to_string();
+    let _ = runtime.registry().reserve(crate::registry::WorkflowRun {
+        run_id: terminal_id.clone(),
+        workflow_name: "done".into(),
+        script_preview: "return 1".into(),
+        status: crate::registry::WorkflowRunStatus::Completed,
+        started_at: peri_time::monotonic_now(),
+        child_handle: None,
+        kill_tx: None,
+    });
+    let terminal = runtime.kill_agent(&terminal_id, 2).await;
+    assert!(!terminal.accepted);
+    assert!(
+        terminal.already_terminal,
+        "留档终态 run 上的 agent kill 须标 alreadyTerminal: {terminal:?}"
+    );
+    assert!(!terminal.not_found, "终态留档不得标 notFound: {terminal:?}");
+    assert!(!terminal.registry_signaled);
+
+    let live_id = uuid::Uuid::now_v7().to_string();
+    let _ = runtime.registry().reserve(crate::registry::WorkflowRun {
+        run_id: live_id.clone(),
+        workflow_name: "live".into(),
+        script_preview: "return 1".into(),
+        status: crate::registry::WorkflowRunStatus::Running,
+        started_at: peri_time::monotonic_now(),
+        child_handle: None,
+        kill_tx: None,
+    });
+    let idle = runtime.kill_agent(&live_id, 3).await;
+    assert!(!idle.accepted);
+    assert!(
+        !idle.not_found,
+        "registry 仍记 running 时不得把 idle agent 标成 notFound: {idle:?}"
+    );
+    assert!(!idle.already_terminal);
+    assert!(!idle.registry_signaled);
+}
+
 #[test]
 fn kill_run_fences_run_tasks_before_registry_kill() {
     let dir = tempfile::tempdir().expect("the temporary test directory must be available");

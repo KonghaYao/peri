@@ -63,7 +63,8 @@ pub struct KillSettlement {
     /// No registry record and no tasks cancelled.
     pub not_found: bool,
     pub cancelled_task_ids: Vec<String>,
-    /// Registry kill channel was signaled for a still-running run.
+    /// Registry kill channel was signaled for a still-running **run** kill.
+    /// Agent kill never sets this (engine pending-agent cancel ≠ registry).
     pub registry_signaled: bool,
     pub unknown_side_effects: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

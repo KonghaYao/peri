@@ -863,25 +863,71 @@ impl WorkflowRuntime {
     /// 与 [`Self::kill_run`] 同一条路径：先置 agent 级 kill 栅栏并取消该 agent 的
     /// 未终态任务，再向引擎发 kill（design §5.3「单 agent kill 与 run kill 走同一
     /// 任务表与取消句柄路径」）。
+    ///
+    /// Agent kill 不触碰 registry kill 信道，故 `registry_signaled` 恒为 false。
+    /// `not_found` 仅表示 run 本身未知；活跃 run 上的 idle agent 不得标成 notFound。
     #[must_use]
     pub async fn kill_agent(&self, run_id: &str, agent_id: u64) -> crate::protocol::KillSettlement {
+        use crate::registry::WorkflowRunStatus;
+        use crate::runner::AgentKillOutcome;
+
         let cancelled_task_ids =
             self.tasks
                 .cancel_agent(run_id, agent_id, Some(format!("agent {agent_id} killed")));
         let unknown_side_effects = self.tasks.run_unknown_side_effects(run_id);
         let engine = self.runner.kill_agent(run_id, agent_id).await;
-        let accepted = !cancelled_task_ids.is_empty() || engine;
-        let message = if accepted {
-            format!("Agent {agent_id} in workflow run '{run_id}' killed.")
+        let accepted =
+            !cancelled_task_ids.is_empty() || matches!(engine, AgentKillOutcome::Signaled);
+        let registry_status = self
+            .registry
+            .list_runs()
+            .into_iter()
+            .find(|(id, _, _)| id == run_id)
+            .map(|(_, status, _)| status);
+
+        let (already_terminal, not_found, message) = if accepted {
+            (
+                false,
+                false,
+                format!("Agent {agent_id} in workflow run '{run_id}' killed."),
+            )
         } else {
-            format!("No active agent {agent_id} in workflow run '{run_id}'.")
+            match engine {
+                AgentKillOutcome::IdleOnActiveRun | AgentKillOutcome::Signaled => (
+                    false,
+                    false,
+                    format!("No active agent {agent_id} in workflow run '{run_id}'."),
+                ),
+                AgentKillOutcome::RunNotActive => match registry_status {
+                    Some(WorkflowRunStatus::Completed)
+                    | Some(WorkflowRunStatus::Failed)
+                    | Some(WorkflowRunStatus::Killed) => (
+                        true,
+                        false,
+                        format!(
+                            "Workflow run '{run_id}' already terminal; no active agent {agent_id}."
+                        ),
+                    ),
+                    Some(WorkflowRunStatus::Running) => (
+                        false,
+                        false,
+                        format!("No active agent {agent_id} in workflow run '{run_id}'."),
+                    ),
+                    None => (
+                        false,
+                        true,
+                        format!("Workflow run '{run_id}' not found."),
+                    ),
+                },
+            }
         };
+
         crate::protocol::KillSettlement {
             accepted,
-            already_terminal: false,
-            not_found: !accepted,
+            already_terminal,
+            not_found,
             cancelled_task_ids,
-            registry_signaled: engine,
+            registry_signaled: false,
             unknown_side_effects,
             agent_id: Some(agent_id),
             message,
