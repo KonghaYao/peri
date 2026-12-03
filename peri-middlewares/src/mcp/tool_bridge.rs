@@ -488,10 +488,14 @@ impl BaseTool for McpToolBridge {
         let result = match response {
             rmcp::model::CallToolResponse::Complete(result) => {
                 execution_guard.confirm_stopped();
-                // F-COMPACT-002 / #509: after a successful monitor_read page, persist
-                // the handled-page nextSeq onto the live Monitor owner so recovery
-                // helpers can render a real after_seq instead of inventing one.
-                if self.tool_name == "monitor_read" && result.is_error != Some(true) {
+                // F-COMPACT-002 / #509: after a successful builtin monitor_read
+                // page, persist handled-page nextSeq onto the live Monitor owner.
+                // Gate on unforgeable ConfigSource / v5 monitor capability — not
+                // a spoofable tool-name string alone (workspace/other MCP listing
+                // `monitor_read` must not advance recovery cursors).
+                if result.is_error != Some(true)
+                    && is_builtin_monitor_read(&self.client, &self.tool_name)
+                {
                     if let Some(monitor_id) = input.get("task_id").and_then(|value| value.as_str())
                     {
                         if let Some(next_seq) = next_seq_from_monitor_read_result(&result) {
@@ -670,6 +674,24 @@ impl BaseTool for McpToolBridge {
         // 远端 JSON-RPC error 的原始载荷尚未在协议失败分支接线，见该分支注释。
         super::tool_execution::complete(self, text, raw)
     }
+}
+
+/// Whether this completion is the host builtin monitor's `monitor_read`.
+///
+/// Same identity contract as `task_start`'s monitor receipt path: v5 capability
+/// name `monitor`, or migration-era `ConfigSource::Builtin { instance: "monitor" }`.
+fn is_builtin_monitor_read(client: &McpClientHandle, tool_name: &str) -> bool {
+    if tool_name != "monitor_read" {
+        return false;
+    }
+    let capability =
+        super::client::task_owner_metadata::tool_capability(client.source.as_ref(), tool_name);
+    capability.is_some_and(|capability| capability.name == "monitor")
+        || (capability.is_none()
+            && matches!(
+                client.source.as_ref(),
+                Some(super::config::ConfigSource::Builtin { instance }) if instance == "monitor"
+            ))
 }
 
 /// Extract `nextSeq` from a successful `monitor_read` CallToolResult body.
