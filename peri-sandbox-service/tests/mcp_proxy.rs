@@ -3,6 +3,8 @@
 //! Real workers use the peri-sandbox binary and stdio. Tests do not open a
 //! public listener or require external network access.
 
+#![cfg(unix)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
