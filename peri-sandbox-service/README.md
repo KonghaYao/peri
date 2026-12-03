@@ -22,19 +22,20 @@ Peri Swarm 的沙箱执行面：单实例、有状态、以本地 SQLite 为权�
 
 本文是操作与契约说明；字段、状态码和错误码以源码、OpenAPI 与验收记录为准。
 
-### 他人如何安装（mise）
+## 安装（mise）
 
-与根 README 里 `github:KonghaYao/peri`（`version_prefix = "agent-v"`）同一仓库后端；沙箱发行用
-`version_prefix = "peri-sandbox-v"` 与 `matching = "peri-sandbox-"`，避免装到 agent 资产。
+用 [mise](https://mise.jdx.dev/) 从 GitHub Release 安装本二进制（linux-x86_64 / linux-aarch64 / macos-aarch64）。
+与根 README 的 peri agent 工具同一 `github:KonghaYao/peri` 后端；沙箱发行用
+`version_prefix = "peri-sandbox-v"` 与 `matching = "peri-sandbox-"`，避免装到 `agent-v*` 资产。
 
 ```bash
-# 全局安装某一版本（tag peri-sandbox-v0.2.0 → 版本号 0.2.0）
+# tag peri-sandbox-v0.2.0 → 版本号写 0.2.0
 mise use -g 'github:KonghaYao/peri[matching=peri-sandbox-,version_prefix=peri-sandbox-v]@0.2.0'
 mise install
 peri-sandbox serve
 ```
 
-项目内固定版本（示例见 [`mise.example.toml`](mise.example.toml)）：
+项目内固定版本（可复制 [`mise.example.toml`](mise.example.toml) 或并入已有 `mise.toml`）：
 
 ```toml
 [tools]
@@ -46,16 +47,14 @@ peri-sandbox serve
 ```
 
 ```bash
-cp peri-sandbox-service/mise.example.toml ./mise.toml   # 或并入已有 mise.toml
-mise install --locked   # 若已生成锁；否则 mise install
-peri-sandbox doctor     # 或 peri-sandbox serve
+mise install
+peri-sandbox doctor   # 或 peri-sandbox serve
 ```
 
-Release 资产名：`peri-sandbox-linux-x86_64.tar.gz` /
-`peri-sandbox-linux-aarch64.tar.gz` /
-`peri-sandbox-macos-aarch64.tar.gz`（与 `peri-<platform>.tar.gz` 同形，便于 mise 按平台挑选）。
+Release 资产：`peri-sandbox-linux-x86_64.tar.gz`、`peri-sandbox-linux-aarch64.tar.gz`、
+`peri-sandbox-macos-aarch64.tar.gz`（与 `peri-<platform>.tar.gz` 同形）。无 GHCR。
 
-从源码构建仍可用：`./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox`。
+从源码构建：`./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox`。
 
 同名 npm/bun 包 `npm-packages/peri-sandbox` 是进程内 SDK adapter，**不是**本服务的发布面（将由他人另行移除）。
 
