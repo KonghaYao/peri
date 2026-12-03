@@ -257,12 +257,18 @@ impl BackgroundTaskRegistry {
 
     /// Advance a Monitor owner's handled-page cursor (`nextSeq` → `after_seq`).
     ///
-    /// Matches `ExternalTaskOwner::Monitor.task_id` (monitor-side id). Returns
-    /// whether any record was updated.
+    /// Matches `ExternalTaskOwner::Monitor.task_id` (monitor-side id). Cursor is
+    /// monotonic: equal or lower `after_seq` is ignored so out-of-order pages
+    /// cannot rewind recovery. Cursor-only writes do **not** emit
+    /// `BgRegistryEvent::Updated` or bump snapshot `revision` (those signal
+    /// lifecycle/status changes; ACP maps non-`running` Updated to Warning and
+    /// recovery treats revision advances as possible completion).
+    ///
+    /// Returns whether any record's cursor advanced.
     pub fn update_monitor_after_seq(&self, monitor_task_id: &str, after_seq: u64) -> bool {
         use peri_acp_types::tasks::TaskOwnerHandle;
         let mut projection = self.projection.lock();
-        let mut updated_ids = Vec::new();
+        let mut advanced = false;
         for record in projection.records.values_mut() {
             let Some(owner) = record.external_owner.as_mut() else {
                 continue;
@@ -277,31 +283,13 @@ impl BackgroundTaskRegistry {
             if task_id != monitor_task_id {
                 continue;
             }
-            if *cursor == Some(after_seq) {
+            if cursor.is_some_and(|current| after_seq <= current) {
                 continue;
             }
             *cursor = Some(after_seq);
-            updated_ids.push(record.task_id.clone());
+            advanced = true;
         }
-        let updated = !updated_ids.is_empty();
-        let statuses: Vec<(String, String)> = updated_ids
-            .into_iter()
-            .map(|task_id| {
-                let status = projection
-                    .records
-                    .get(&task_id)
-                    .map(|record| record.status.clone())
-                    .unwrap_or_else(|| "running".into());
-                (task_id, status)
-            })
-            .collect();
-        for (task_id, status) in statuses {
-            self.push_event(
-                &mut projection,
-                BgRegistryEvent::Updated { task_id, status },
-            );
-        }
-        updated
+        advanced
     }
 
     /// 设置 ACP 事件推送通道（由 executor 在 run_session_loop 调用）

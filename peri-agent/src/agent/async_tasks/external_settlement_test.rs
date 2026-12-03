@@ -69,6 +69,7 @@ fn update_monitor_after_seq_writes_handled_page_cursor() {
     let ticket = manager
         .register_external(registration)
         .expect("monitor registration must succeed");
+    let revision_before = TaskManagerPort::snapshot(&manager).revision;
 
     assert!(
         manager.update_monitor_after_seq("monitor-server-7", 42),
@@ -78,8 +79,24 @@ fn update_monitor_after_seq_writes_handled_page_cursor() {
         !manager.update_monitor_after_seq("monitor-other", 99),
         "unrelated monitor ids must not match"
     );
+    assert!(
+        !manager.update_monitor_after_seq("monitor-server-7", 40),
+        "lower nextSeq must not rewind the cursor"
+    );
+    assert!(
+        !manager.update_monitor_after_seq("monitor-server-7", 42),
+        "equal nextSeq is a no-op"
+    );
+    assert!(
+        manager.update_monitor_after_seq("monitor-server-7", 50),
+        "higher nextSeq must advance"
+    );
 
     let snapshot: TaskSnapshot = TaskManagerPort::snapshot(&manager);
+    assert_eq!(
+        snapshot.revision, revision_before,
+        "cursor-only writes must not bump revision (avoids false ADVANCED_SNAPSHOT_NOTE / ACP Warning)"
+    );
     let owner = snapshot
         .tasks
         .iter()
@@ -89,7 +106,7 @@ fn update_monitor_after_seq_writes_handled_page_cursor() {
     match &owner.handle {
         peri_acp_types::tasks::TaskOwnerHandle::Monitor { task_id, after_seq } => {
             assert_eq!(task_id, "monitor-server-7");
-            assert_eq!(*after_seq, Some(42));
+            assert_eq!(*after_seq, Some(50));
         }
         other => panic!("expected monitor owner, got {other:?}"),
     }
