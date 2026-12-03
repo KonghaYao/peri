@@ -80,7 +80,7 @@
 | [docs/design/tui-panel-architecture.md](../design/52-tui-panels.md) | 改写 | 修正组件拆分后的代码落点，保留面板业务边界。 |
 | [docs/design/tui-streaming-markdown-performance.md](../design/53-tui-streaming-markdown.md) | 保留 | 保留「TUI 流式 Markdown 性能设计」领域设计；状态与未落地边界不由登记改成已验证。 |
 | [docs/design/tui-subagent-activity.md](../design/54-tui-subagent-activity.md) | 保留 | 保留「TUI SubAgent 活动行设计」领域设计；状态与未落地边界不由登记改成已验证。 |
-| 原 `docs/design/32-*.md`（大型交付编排） | 已移除 | 对应设计稿与 builtin skill 已移出树；本行仅保留 #446 盘点痕迹。 |
+| `docs/design/ultra-adlc.md` / `docs/design/32-ultra-adlc.md`（#686 后已删除） | 保留 | #446 盘点时保留「Ultra-ADLC 设计」领域设计；#686 删除设计稿与 builtin skill。 |
 | [docs/design/user-input-queue.md](../design/15-user-input-queue.md) | 保留 | 保留「用户待发送队列」领域设计；状态与未落地边界不由登记改成已验证。 |
 | [docs/design/workflow-mcp.md](../design/31-workflow-mcp.md) | 保留 | 保留「Workflow as MCP 设计」领域设计；状态与未落地边界不由登记改成已验证。 |
 | [docs/design/workflow.md](../design/30-workflow.md) | 保留 | 保留「Workflow 系统设计」领域设计；状态与未落地边界不由登记改成已验证。 |

@@ -19,6 +19,13 @@ import { startJsonRpc } from './jsonrpc'
 
 const args = process.argv.slice(2)
 
+// Removed CLI surface: reject before JSON-RPC fallback so stale callers fail closed
+// instead of hanging on stdin. Rust `peri workflow` already rejects via allowlist.
+if (args[0] === 'adlc') {
+  console.error('peri-workflow: the `adlc` CLI was removed; use `boundary` or JSON-RPC workflow mode')
+  process.exit(1)
+}
+
 if (isCliCommand(args[0])) {
   cliMain(args)
 } else {
