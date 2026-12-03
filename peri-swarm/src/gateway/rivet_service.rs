@@ -32,7 +32,7 @@ use crate::domain::{
     SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameParser;
-use crate::sandbox::BunSandboxClient;
+use crate::sandbox::SandboxClient;
 use crate::service::{
     ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
     SessionUpdateCommand, SwarmService,
@@ -44,9 +44,9 @@ use crate::store::{store_failure, SwarmStore};
 #[derive(Clone, Debug)]
 pub struct RivetServiceConfig {
     pub channel_capacity: usize,
-    /// Deployment-level bridge for `environments` and the live overlay on
-    /// `sessions.retrieve`. 没有配置时，环境操作按现有桥失败契约返回。
-    pub sandbox: Option<BunSandboxClient>,
+    /// Deployment-level sandbox service for `environments` and the live overlay
+    /// on `sessions.retrieve`. 没有配置时，环境操作按现有桥失败契约返回。
+    pub sandbox: Option<SandboxClient>,
 }
 
 impl Default for RivetServiceConfig {
@@ -603,7 +603,7 @@ mod tests {
 
         // The trait default answers every environment call with a bare 503 that
         // names only the operation. The production adapter delegates to
-        // `service::environments`, which names the missing deployment variable.
+        // `service::environments`, which names the missing sandbox service.
         let store: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
         let service = RivetSwarmService::new(
             Client::new(ClientConfig::new("http://127.0.0.1:1")),
@@ -611,13 +611,16 @@ mod tests {
             RivetServiceConfig::default(),
         );
 
-        let error = service.create_environment().await.expect_err("no bridge");
+        let error = service
+            .create_environment()
+            .await
+            .expect_err("no sandbox service");
         assert_eq!(error.code(), ErrorCode::SandboxBridgeUnavailable);
         assert_eq!(error.details()["reason"], "unconfigured");
         assert_eq!(
             error.details()["variable"],
-            "PERI_SWARM_BUN_BASE_URL",
-            "the delegation must reach the bridge-precondition error, not the trait default"
+            "PERI_SWARM_SANDBOX_BASE_URL",
+            "the delegation must reach the sandbox-precondition error, not the trait default"
         );
     }
 

@@ -217,7 +217,7 @@
 | F-SWARM-004 | L1 | 输入幂等；任意非空 ASCII `Idempotency-Key` 派生 UUIDv5，同键同文复用、异文 409；官方信封单条 message；受理后 202 | [契约](../design/61-swarm-managed-api.md) |
 | F-SWARM-005 | L2 | 双库归属；会话事实与 Swarm 事实互不建表 | [契约](../design/60-swarm-host.md) |
 | F-SWARM-006 | L2 | MCP 注入；agent.tools 官方 `transport` 与平铺别名映射 ACP 声明，`defer_loading` 可提升 direct | [契约](../design/63-swarm-environments.md) |
-| F-SWARM-007 | L2 | 宿主沙箱；Bun 懒预留与 workspace 代理，retrieve 观察实时状态、list 为 `state:null`，最后引用删除后停机保留数据 | [契约](../design/63-swarm-environments.md) |
+| F-SWARM-007 | L2 | 宿主沙箱；沙箱服务懒预留与 workspace 代理，retrieve 观察实时状态、list 为 `state:null`，最后引用删除后停机保留数据 | [契约](../design/63-swarm-environments.md) |
 | F-SWARM-008 | L2 | 空闲回收；请求与后台 MCP 任务保活，保留工作区并按需唤醒 | [契约](../design/63-swarm-environments.md) |
 | F-SWARM-009 | L2 | 宿主恢复；按交互重新挂接，持久 MQ 恢复，同步中断可继续追问 | [契约](../design/60-swarm-host.md) |
 | F-SWARM-010 | L3 | 本地运行面；双库 provision 与启动顺序 | [契约](../design/60-swarm-host.md) |

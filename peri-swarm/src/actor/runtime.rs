@@ -104,7 +104,7 @@ pub struct ChildConfig {
     /// in `session/new.mcpServers`; approval and tool filtering are recorded in
     /// the entry `_meta`, not enforced here (S8a2).
     pub mcp_tools: Vec<McpToolSpec>,
-    /// Internal Bun workspace binding (S8a3a). When present it becomes the
+    /// Internal sandbox workspace binding (S8a3a). When present it becomes the
     /// single `workspace` entry and a caller entry with the same name is
     /// rejected before assembly.
     pub workspace: Option<SandboxMcpBinding>,
@@ -250,14 +250,15 @@ fn mcp_server_entry(tool: &McpToolSpec) -> Value {
     entry
 }
 
-/// One ACP `mcpServers` entry for the internal Bun workspace.
+/// One ACP `mcpServers` entry for the internal sandbox workspace.
 ///
-/// The URL is the Bun bridge proxy (`<bun>/sandboxes/<logicalEnvId>/mcp`); the
-/// `Authorization` value is the deployment's outer Bun token and is only
-/// assembled in memory. `_meta.peri.swarmSandbox` marks the entry as internal.
+/// The URL is the sandbox service MCP endpoint
+/// (`<sandbox-base>/v1/sandboxes/<sandboxId>/mcp`); the `Authorization` value is
+/// the deployment's outer sandbox token and is only assembled in memory.
+/// `_meta.peri.swarmSandbox` marks the entry as internal.
 ///
 /// `_meta["peri.workspacePath"]` carries the binding's workspace path. That value
-/// is the **sandbox-visible** root the bridge reports; the gateway must never use
+/// is the **sandbox-visible** root the service reports; the gateway must never use
 /// it as a host directory. The host forwards it to the agent's environment block
 /// so the reported working directory matches where the sandbox tools execute.
 fn workspace_mcp_entry(binding: &SandboxMcpBinding) -> Value {

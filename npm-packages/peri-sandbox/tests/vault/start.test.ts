@@ -34,11 +34,11 @@ import { linuxProcessGroupSpawnOptions } from '../../src/runtime/linux-process-g
 import { macSpawnOptions } from '../../src/runtime/mac-provider.js';
 import { policyFor } from '../../src/runtime/policy.js';
 import type { SandboxHttpServer, SandboxHttpServerOptions } from '../../src/server/http.js';
-import { SwarmManager } from '../../src/swarm/manager.js';
 import { decodeVaultFrame } from '../../src/vault/credentials.js';
 
 const MARKER = 'vault-marker-7f3a';
 const SANDBOX_ID = `sbx_${'b'.repeat(32)}`;
+const ORDINARY_SANDBOX_ID = `sbx_${'c'.repeat(32)}`;
 const PROFILE_DOMAINS = ['ordinary.example.org', '*.example.com:443', 'upload.example.net:8443'];
 const BARE_VAULT: VaultStartOptions = {
   credentials: [{ name: 'TOKEN_A', injectHosts: ['api.example.com'] }],
@@ -191,19 +191,23 @@ test('共享配置只把裸域名用于普通 TCP 启动，Vault 启动保留提
     assert.equal(ordinary.code, 'invalid_options');
     assert.equal(h.provider.starts.length, 0);
 
-    const manager = new SwarmManager({
-      root: join(h.root, 'sandboxes'),
-      startSandbox: (options) =>
-        startOrdinarySandboxWithVaultSettings({ ...options, settingsPath, minFreeBytes: 0 }, h.deps),
-    });
+    const ordinaryInstance = await startOrdinarySandboxWithVaultSettings(
+      {
+        sandboxId: ORDINARY_SANDBOX_ID,
+        sandboxesRoot: join(h.root, 'sandboxes'),
+        settingsPath,
+        minFreeBytes: 0,
+        allowPeriBinaryDirectory: true,
+      },
+      h.deps,
+    );
     try {
-      await manager.ensure('env_ordinary');
       assert.deepEqual(h.provider.starts[0]?.profile.allowedDomains, ['ordinary.example.org']);
       const policy = JSON.parse(readFileSync(h.provider.starts[0].policyPath, 'utf8'));
       assert.deepEqual(policy.network.allowedDomains, ['ordinary.example.org']);
       assert.equal(policy.network.tlsTerminate, undefined);
     } finally {
-      await manager.closeAll();
+      await ordinaryInstance.close();
     }
 
     const endpoints = ['api.example.com:443', 'upload.example.net:8443'];

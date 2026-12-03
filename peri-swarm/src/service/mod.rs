@@ -346,7 +346,8 @@ pub(crate) fn project_session(
     }
 }
 
-/// Project the booked Bun environment without contacting Bun (`design §4.5`).
+/// Project the booked sandbox environment without contacting the service
+/// (`design §4.5`).
 pub(crate) async fn sandbox_view(
     store: &dyn SwarmStore,
     row: &SwarmSessionRow,
@@ -623,7 +624,7 @@ pub trait SwarmService: Send + Sync {
     /// environment (`env_<uuidv7>`) without starting SRT.
     ///
     /// The default refuses with `503 sandbox_bridge_unavailable`: the
-    /// in-memory fake owns no Bun bridge, and an environment must never be
+    /// in-memory fake owns no sandbox service, and an environment must never be
     /// invented without the bridge that hosts its workspace.
     async fn create_environment(&self) -> Result<OfficialEnvironment, SwarmError> {
         Err(SwarmError::sandbox_bridge_unavailable("create_environment"))

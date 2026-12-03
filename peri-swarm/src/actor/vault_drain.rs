@@ -64,7 +64,7 @@ impl VaultDrain {
             return Err(stop_unconfirmed());
         }
         // 对参与同一 inode 屏障的 Swarm writers，进程退出即结束进程内 ACP；
-        // 不参与屏障的旧版本必须由维护者先排除。Bun 单独确认其所有操作已结束。
+        // 不参与屏障的旧版本必须由维护者先排除。沙箱服务单独确认其所有操作已结束。
         verify_vault_directory(&self.socket_path, &self.directory)?;
         mounts.drain(&row).await?;
         verify_vault_directory(&self.socket_path, &self.directory)?;

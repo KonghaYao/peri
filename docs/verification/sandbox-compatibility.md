@@ -2,6 +2,8 @@
 
 > 状态：历史验收记录。以下结论适用于各节注明的构建、日期及平台。来自旧版 daemon、registry 和 control socket 的结果已作废。现行生命周期与限制见[单实例设计](https://github.com/KonghaYao/peri/blob/main/docs/design/67-sandbox-instance.md)，接入和复跑入口见 [Sandbox README](https://github.com/KonghaYao/peri/blob/main/npm-packages/peri-sandbox/README.md)。
 > 除显式从仓库根运行的 Rust 命令外，下文使用 `npm-packages/peri-sandbox/` 作为原测试工作目录。
+>
+> Bun Swarm 服务已在本变更中移除（2026-12）；本文中的 `bun run test:swarm`、Bun 桥与相关 TypeScript 条目只作历史基线，当前实现是 Rust `peri-sandbox-service`（`peri-sandbox serve`）。
 
 ## Workspace MCP 路径约束
 

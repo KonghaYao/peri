@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Run against a local Swarm gateway with a Bun bridge and a fresh, disposable state store.
+// Run against a local Swarm gateway with the sandbox service and a fresh, disposable state store.
 // npm install --prefix /tmp/peri-sdk openai@7.60.0
 // NODE_PATH=/tmp/peri-sdk/node_modules node peri-swarm/scripts/sdk_shared_binding_delete_e2e.mjs
 import assert from 'node:assert/strict';

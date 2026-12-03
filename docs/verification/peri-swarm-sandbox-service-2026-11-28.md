@@ -8,6 +8,9 @@
 `/v1/agents/environments` 的真实 Compose 链路。未运行真实官方 SDK，未验证 idle
 回收与 amd64。
 
+> 历史记录：Bun 旧服务已删除，Rust `peri-sandbox` 是唯一实现；文中
+> `PERI_SWARM_BUN_BASE_URL` 已移除，现为 `PERI_SWARM_SANDBOX_BASE_URL`。
+
 ## 实现事实（本批）
 
 - 独立服务镜像：`oven/bun:1.4.5-debian` + Peri 二进制 + SRT/bwrap，单副本、有状态；

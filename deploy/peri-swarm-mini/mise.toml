@@ -1,0 +1,3 @@
+[tools]
+node = "22"
+"npm:@usecontextlayer/pgx" = "0.3.0"

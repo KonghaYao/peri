@@ -24,7 +24,7 @@ list 的 `agent_id` 按会话快照精确过滤后才分页。`root` 只匹配 i
 | 读取 | 投影来源与边界 |
 | --- | --- |
 | sessions.list / retrieve | `requires_action` 优先于 `in_progress`，其后为失败或空闲。只有在当前 prompt 代次、未过期且未结算的请求才可答复。失去 actor 后遗留的审批按 `actor_lost` 或 `turn_ended` 结算。 |
-| hosted 环境 / cwd | `environment` 投影公开类型与 ID；有绑定时，公开 cwd 为工具实际运行的沙箱工作目录。持久行的 cwd 用于网关侧 ACP 装配。单条读取仅尽力观察桥状态，列表不会逐条探测沙箱。 |
+| hosted 环境 / cwd | `environment` 投影公开类型与 ID；有绑定时，公开 cwd 为工具实际运行的沙箱工作目录。持久行的 cwd 用于网关侧 ACP 装配。单条读取仅尽力观察沙箱服务状态，列表不会逐条探测沙箱。 |
 | usage | 单个会话按 turn 聚合已观察的用量。缺少 token 事实时不推算；列表固定返回 `usage:null`，避免逐会话扫描 turn。 |
 | turns / subagents | 按会话归属分页；subagents 从 Peri 会话树派生，包含下级与已关闭子线程，排除根。读取接口不提供外部启动或迁移子 Agent 的操作。 |
 

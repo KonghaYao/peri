@@ -205,8 +205,8 @@ impl SwarmService for AcpSwarmService {
             }
             (None, None) => new_root_session_id(),
         };
-        // S8a3a: reserve (never start) the Bun workspace before the host is
-        // assembled, so `session/new` already carries the workspace entry.
+        // S8a3a: bind and start the workspace before the host is assembled, so
+        // `session/new` already carries the workspace entry.
         let attach_vault = if dedicated {
             let guard = self.attach_lock.lock().await;
             self.check_vault_admission()?;
@@ -681,7 +681,7 @@ impl SwarmService for AcpSwarmService {
             let runtime = self.runtime(logical_id)?;
             runtime.ready_for_input().await?;
             if runtime.vault.is_none() {
-                self.wake_native_workspace(&row).await?;
+                self.wake_workspace(&row).await?;
             }
             Some(runtime)
         } else {

@@ -44,7 +44,7 @@ pub const CONTRACT_HEADER: &str = "x-peri-swarm-contract";
 pub const EXPECT_HEADER: &str = "x-peri-swarm-expect";
 pub const OPENAI_BETA_HEADER: &str = "openai-beta";
 
-/// Request bodies are capped at the Bun bridge's 8 MiB (`design §2.1`).
+/// Request bodies are capped at the sandbox service's 8 MiB (`design §2.1`).
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_INSTRUCTIONS_BYTES: usize = 64 * 1024;

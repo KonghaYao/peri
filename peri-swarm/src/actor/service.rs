@@ -54,7 +54,7 @@ use crate::domain::{
     OfficialTurn, SandboxView, SessionPage, SessionState, SessionView, SessionsWindow, StreamEvent,
     SubagentPage, SubagentRecord, SubagentsWindow, SwarmError, TurnPage, TurnView, TurnsWindow,
 };
-use crate::sandbox::{BunSandboxClient, SandboxClientError, SandboxMcpBinding};
+use crate::sandbox::{SandboxClient, SandboxClientError, SandboxMcpBinding};
 use crate::service::official_items::item_page;
 use crate::service::{
     AcceptedInput, CreateSessionCommand, CreateSessionResult, EventSubscription, PendingTurn,
@@ -138,9 +138,9 @@ pub struct ActorServiceConfig {
     /// rejected: one model per actor (`design §0.4-3`).
     pub model: Option<String>,
     pub channel_capacity: usize,
-    /// Bun sandbox bridge (S8a3a). `None` makes `openai_hosted` fail with a
+    /// Rust sandbox service (S8a3a). `None` makes `openai_hosted` fail with a
     /// diagnosable error; `none` sessions never touch it.
-    pub sandbox: Option<BunSandboxClient>,
+    pub sandbox: Option<SandboxClient>,
     /// 只经受信 bridge 装配专用会话；不使用普通 sandbox transport。
     pub vaults: VaultRuntimeConfig,
 }
@@ -803,8 +803,8 @@ fn environment_not_bound_error() -> SwarmError {
     }))
 }
 
-/// Map a Bun bridge failure to the HTTP contract without echoing credentials or
-/// the bridge response body.
+/// Map a sandbox service failure to the HTTP contract without echoing
+/// credentials or the service response body.
 fn sandbox_bridge_error(error: SandboxClientError) -> SwarmError {
     error.warn("reserve_session_environment", None);
     let (status, upstream_code, reason) = match error {

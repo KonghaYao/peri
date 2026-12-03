@@ -254,7 +254,7 @@ impl AcpSwarmService {
     }
 
     /// 调用方持 attach_lock，且已检查 turn 准入。任何未确认结果都保留原 ACP
-    /// owner，并阻止下一次启动。先确认 ACP，避免 Bun 提前暴露可重装的环境。
+    /// owner，并阻止下一次启动。先确认 ACP，避免沙箱服务提前暴露可重装的环境。
     pub(super) async fn stop_vault_session(
         &self,
         row: &SwarmSessionRow,

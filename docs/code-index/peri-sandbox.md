@@ -1,7 +1,7 @@
 # peri-sandbox 代码索引
 
-Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 crate 是它的
-原生替代。任务范围、切片验收与未落地契约以
+本 crate 是生产沙箱服务，也是 Swarm hosted 环境的唯一后端；原 Bun 沙箱服务已移除。
+任务范围、切片验收与未落地契约以
 [P2 任务契约](../verification/2026-12-02-p2-peri-sandbox-native.md) 为准。
 
 > 执行机上的普通 TCP 服务：管理 API、MCP 转发与文件桥；worker 与 service 是同一
@@ -11,7 +11,7 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 > （锚定遍历、UTF-16 游标、5 万条扫描预算）；S5 已接入同一路由的 `POST` 写入
 > （12/8 MiB 闸门、全局准入、每目标串行、锚定原子写、删除屏障）；S6 接入四类
 > provider 的启动 argv（`direct` 与 SRT 三态）、结构化 doctor、`peri-sandbox-native`
-> 镜像 target 与 Bun 录制的 HTTP 对照夹具。
+> 镜像 target 与历史 HTTP 对照夹具（夹具由已移除的 Bun 基线录制，现仅回放 JSON）。
 
 | 我想做什么 | 主文件 | 稳定入口与契约 |
 | --- | --- | --- |
@@ -24,16 +24,16 @@ Bun 服务的行为基线见 `npm-packages/peri-sandbox/src/swarm/*.ts`；本 cr
 | 改冷态工具面 | `src/mcp/cold.rs` | `ColdSnapshot::{load,load_for_service,answer}`；启动时短命 `mcp-start` 取 `serverInfo` 与完整工具表；只回答 `initialize`/`server/discover`/`tools/list`/`ping`/通知，其他请求启动实例 |
 | 改订阅 relay | `src/mcp/subscription.rs` | `parse_listen`、`open`；ACK 携带 honoredFilter 与 `io.modelcontextprotocol/subscriptionId`；ACK 前缓冲 64、溢出 200 + `-32603`；10s keepalive；正常结束 `resultType:"complete"`；>1 MiB 关闭订阅；body Drop 取消上游 |
 | 改任务记账 | `src/mcp/tasks.rs` | `TaskTracker::{observe,observe_response,is_busy,spawn_reconcile}`；只观察 `tools/call`、取消通知、转发结果中的 task/`tasks/get` 与 `notifications/tasks`；Bash 取消后不确定即 busy，`shell_task_list` 对账为空才释放；`peri/taskOwner`/`peri/threadOwner` 只读不注入 |
-| 改文件桥只读列表 | `src/files/mod.rs`、`src/files/{list,walk,path,cursor}.rs`、`src/paths.rs` | `list_files`、`ListOptions`、`FilePage`；`GET /v1/sandboxes/{id}/files`，405 `Allow: GET, POST`；只读 `<root>/<sandboxId>/workspace`，不信任 `bindings.workspacePath`（`paths::same_resolved_path` 规范化比较；不一致 409 `file_conflict`，符号链接根 + Bun 非规范路径仍 200）；`order` 默认 `desc`、`limit` 1..=100 默认 20、`page` 为 base64url(`{v:1,o,a}`)；缺目录空页；符号链接/非目录过滤 400；5 万条 413 `file_too_large`；非 unix 构建返回 500 `unsupported_environment` |
+| 改文件桥只读列表 | `src/files/mod.rs`、`src/files/{list,walk,path,cursor}.rs`、`src/paths.rs` | `list_files`、`ListOptions`、`FilePage`；`GET /v1/sandboxes/{id}/files`，405 `Allow: GET, POST`；只读 `<root>/<sandboxId>/workspace`，不信任 `bindings.workspacePath`（`paths::same_resolved_path` 规范化比较；不一致 409 `file_conflict`，符号链接根 + 旧 Bun 服务遗留的非规范路径仍 200）；`order` 默认 `desc`、`limit` 1..=100 默认 20、`page` 为 base64url(`{v:1,o,a}`)；缺目录空页；符号链接/非目录过滤 400；5 万条 413 `file_too_large`；非 unix 构建返回 500 `unsupported_environment` |
 | 改文件桥写入 | `src/files/write.rs`、`src/files/{bridge,confined}.rs` | `write_file`、`write_workspace_file_admitted`、`FileBridge`、`write_confined`；`POST /v1/sandboxes/{id}/files` 请求 `{path,data}`（data 为标准 base64）、响应 `{file:{path,sizeBytes}}`、`Allow: GET, POST`；声明 `content-length` >12 MiB 时不读 body 直接 413，无/非法声明按 12 MiB 计费，全局 64 请求/64 MiB，满 503 `write_queue_full`；解码 >8 MiB 413；每目标 `sandboxId\0<logical path>` 最多 8 个写在等；同目录 `.peri-<24 hex>.tmp` 独占创建 → fsync → rename，提交前后复核整条 `openat(O_NOFOLLOW)` 链，回滚只删自己的 inode；15s deadline → 503 `write_outcome_unknown`；`WorkspaceLease`/`TargetGuard`/`WriteAdmission` 随 owned 写任务与阻塞 I/O 存活，HTTP future 取消不会提前释放（close 继续等待、不重建目录）；不跟随符号链接、不信任 `bindings.workspacePath`；非 unix 构建返回 500 `unsupported_environment` |
 | 改进程内 MCP 服务 | `src/mcp/backend.rs` | `SandboxMcp::new/handle_http/tasks_busy/shutdown`；每沙箱一个 `StreamableHttpService`，上游 `UpstreamProxy`，协议固定 `2026-07-28`，`allowed_hosts` 关闭（不监听端口） |
-| 改 provider 选择与启动形状 | `src/lifecycle/provider.rs`、`src/lifecycle/launch.rs` | `ProviderKind`、`select_provider`、`selection_from_env`；`auto` 保持 darwin→macos、linux→systemd，另接受 `macos`/`direct`；`plan_for` 是四类 provider 的 program/argv/env 唯一来源（`direct` 本 bin；`macos`/`process-group` 为 SRT CLI；`systemd` 为 `systemd-run --user --pipe --wait … env -i …`），`systemd_unit`/`systemd_properties` 复用 Bun 的 unit 名与额度属性；只有 `systemd-user-unit` 有 cgroup 额度，`resource_quota_warning` 是 doctor 的差异告警来源；`PERI_SANDBOX_SRT_CLI` 与 `SRT_SECCOMP_FLAG` 是仓内唯一拼写点（命名待维护者定稿），`direct` 不读取 SRT 变量；`direct` 继承宿主环境但按 `WORKER_ENV_SCRUB` 剔除 `PERI_SWARM_BUN_TOKEN`（SRT plan 用固定环境） |
+| 改 provider 选择与启动形状 | `src/lifecycle/provider.rs`、`src/lifecycle/launch.rs` | `ProviderKind`、`select_provider`、`selection_from_env`；`auto` 保持 darwin→macos、linux→systemd，另接受 `macos`/`direct`；`plan_for` 是四类 provider 的 program/argv/env 唯一来源（`direct` 本 bin；`macos`/`process-group` 为 SRT CLI；`systemd` 为 `systemd-run --user --pipe --wait … env -i …`），`systemd_unit`/`systemd_properties` 复用已移除 Bun 服务的 unit 名与额度属性（迁移兼容）；只有 `systemd-user-unit` 有 cgroup 额度，`resource_quota_warning` 是 doctor 的差异告警来源；`PERI_SANDBOX_SRT_CLI` 与 `SRT_SECCOMP_FLAG` 是仓内唯一拼写点（命名待维护者定稿），`direct` 不读取 SRT 变量；`direct` 继承宿主环境但按 `WORKER_ENV_SCRUB` 剔除 `PERI_SWARM_BUN_TOKEN`（SRT plan 用固定环境） |
 | 改隐藏 worker 入口 | `src/mcp_start.rs`、`src/main.rs` | `mcp_start::parse_args/run`；argv 固定 `peri --capability workspace --stdio --confine-to-workspace --workspace <path>`；复用 `peri_middlewares::mcp::standalone::run`；入口在 Tokio 之前分派；`--srt-apply-seccomp` 仍未实现 |
 | 改绑定持久化与身份派生 | `src/bindings.rs` | `BindingsStore::{load,get,record,forget}`、`record_inline`/`forget_inline`（manager 提交任务在提交锁内使用）、`derive_sandbox_id`、`workspace_path`；`bindings.json` v1 严格 schema、普通文件 + 0600、临时文件 fsync 后 rename；`record`/`forget` 的「候选表 + flush + 内存表替换」在 owned 任务里串行完成（表锁随任务移动），调用方取消不打断提交、写失败保持原表；manager 走 inline 入口，把同一提交体放进自己的提交锁，不再派生第二个任务；`forget` 不再把「内存缺键」当 no-op，成功返回即磁盘上已无该绑定；测试专用 `CommitGate` 两阶段：`arm_before_lock` 停在拿表锁之前、`arm` 停在持锁写盘之前；`sandboxId=sbx_+sha256("peri-sandbox-session:"+id)[0..32]` |
 | 改启动配置与根目录 | `src/config.rs` | `ServeConfig::{from_env,from_lookup}`、`BindAddress::parse`、`prepare_sandboxes_root`、`inspect_sandboxes_root`；默认 `127.0.0.1:8081`，非 loopback 需 `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK` 真值且 token 非空；根目录真实、0700、启动时创建 |
 | 改外层 Bearer | `src/auth.rs` | `ExpectedToken::{new,from_env_value,matches}`；只接受 `Bearer <token>`，定长常量时间比较，token 不进日志与错误消息 |
 | 改旧 settings 只读解析 | `src/settings.rs` | `resolve_settings_path`、`load`、`load_from_value`；strictObject，`periPath`/`periSha256` 必填；不写新键、不合成默认文件 |
-| 改 doctor 输出与 provider 检测 | `src/doctor.rs`、`src/doctor_test.rs` | `DoctorReport`（`supported`/`platform`/`bind`/`auth`/`rootMode`/`executable`/`srtCli`/`provider`/`providerWarning`/`checks`）、`EnvironmentProbe`（`system`/`fixed` 注入）；检查项 `platform`/`executable`/`srt`/`provider`/`root`/`bind`/`token`/`settings`，未知 provider 值、非 unix（含 Windows）与隔离前提缺失都明确失败；provider 选择复用 `lifecycle::provider`，退出码 0/1 与 Bun `cli.ts` 一致 |
+| 改 doctor 输出与 provider 检测 | `src/doctor.rs`、`src/doctor_test.rs` | `DoctorReport`（`supported`/`platform`/`bind`/`auth`/`rootMode`/`executable`/`srtCli`/`provider`/`providerWarning`/`checks`）、`EnvironmentProbe`（`system`/`fixed` 注入）；检查项 `platform`/`executable`/`srt`/`provider`/`root`/`bind`/`token`/`settings`，未知 provider 值、非 unix（含 Windows）与隔离前提缺失都明确失败；provider 选择复用 `lifecycle::provider`，退出码 0/1 与 `npm-packages/peri-sandbox` 的 CLI 一致 |
 
 文件桥路由的 `GET`/`POST` 均已注册：`GET` 只读、冷态也可列，`POST` 按 S5 契约
 写入（冷态 `reserved`/`stopped` 也能写并创建目录；未知 id 在路径/base64 校验之后
@@ -76,10 +76,9 @@ S4 文件桥在 `src/files/mod_test.rs`（路由/Allow/401/404/409/413、close �
 超时 unknown 与目录不重建）、`src/files/bridge_test.rs`（计费、请求槽、每目标 8 个
 等待者、不同目标互不等待）、`src/files/confined_test.rs`（目录创建/覆盖、符号链接、
 提交前替换目录的回滚、deadline 清临时文件）。跨实现游标夹具
-`tests/fixtures/files-list-cursor.json` 由
-`bun peri-sandbox-service/tests/fixtures/generate-files-list-fixture.ts` 生成（临时
-目录树 → Bun 页面与游标 → Rust 续页；把 Rust 游标写回 `rustCursor.cursor` 后再跑
-一次，记录 Bun 从该游标续出的页面）。
+`tests/fixtures/files-list-cursor.json` 由已移除的 Bun 基线录制
+（`generate-files-list-fixture.ts` 依赖已删除的 Bun Swarm 模块，现不能重新生成）；
+CI 只回放 JSON。
 
 S6 新增：
 - `src/lifecycle/launch_test.rs`：四个 provider 的 argv/env/cwd、systemd unit 与
@@ -87,12 +86,12 @@ S6 新增：
 - `tests/provider_launcher.rs`：假 SRT CLI（记录 argv 后 `exec` `--` 之后的命令）
   → 真实 worker 起停，覆盖 macOS/process-group 形状、`ProcessTree` 停止、缺 SRT
   CLI 与缺 policy 时的明确失败（不覆盖真实 SRT 隔离）。
-- `tests/fixtures/http-conformance.json` + `generate-http-conformance.ts`：
-  `PERI_SANDBOX_BUN_RECORD=1 bun peri-sandbox-service/tests/fixtures/generate-http-conformance.ts`
-  用 Bun 基线录 18 个用例（reserve/describe、错误码→状态、写入信封、列表游标续页）；
+- `tests/fixtures/http-conformance.json`：由已移除的 Bun 基线录制 18 个用例
+  （reserve/describe、错误码→状态、写入信封、列表游标续页）；录制脚本
+  `generate-http-conformance.ts` 依赖已删除的 Bun Swarm 模块，现不能重跑。
   `tests/conformance.rs` 用 `tower::ServiceExt::oneshot` 回放并做归一化 diff
   （`<root>`/`<origin>`/`<timestamp>`/`<runId>` 四类，其余逐字段比较）。CI 只跑 Rust
-  回放；录制脚本受环境变量门控。
+  回放。
 
 复验修复（2026-11-24，B-1/B-2/B-3）：
 - `src/lifecycle/fs_guard.rs` + `fs_guard_test.rs`：macOS tmp 符号链接/属主/权限
@@ -104,7 +103,7 @@ S6 新增：
   不被重建（B-2）。
 - `src/files/mod_test.rs::a_bun_shaped_binding_under_a_symlinked_root_still_serves_the_bridge`
   与 `src/lifecycle/lifecycle_test.rs::a_bun_shaped_binding_starts_under_the_canonical_root`：
-  符号链接根 + Bun 形状 binding 的 list/write 200、`describe` 保留原路径、
+  符号链接根 + 旧 Bun 服务遗留的 binding 形状（兼容夹具）的 list/write 200、`describe` 保留原路径、
   `bindings.json` 不被改写；篡改 binding 路径按 `bindings_invalid` 拒绝且不在
   root 外建目录（B-3）。
 - `src/mcp/proxy_body_test.rs`：代理请求体 8 MiB 413 与虚拟时钟 15s 408。

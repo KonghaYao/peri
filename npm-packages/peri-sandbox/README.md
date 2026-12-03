@@ -205,117 +205,6 @@ curl -i -X POST "$MCP_URL" \
 
 运行时每转发一次 MCP 请求，都会向 **stderr** 写一行 `{"event":"mcp_request",...}`；**stdout 不写事件日志**，宿主可以安全地把自己的 JSON 输出到 stdout。该事件行没有关闭开关，需要静默时由宿主重定向 stderr。
 
-## 本地 swarm 服务（dev:swarm）
-
-`peri-sandbox` 自带一个默认 loopback 的 HTTP 服务，把「逻辑环境 → 沙箱」的映射、懒启动、
-MCP 反向代理和空闲回收放在一个进程里，供 `peri-swarm` 网关使用。单实例 API 仍是
-权威：本服务只加路由与生命周期编排。
-
-```bash
-cd npm-packages/peri-sandbox
-bun install --frozen-lockfile
-PERI_PATH=/path/to/peri bun run dev:swarm   # 默认 127.0.0.1:8081
-bun run test:swarm                          # 构建后只跑 tests/swarm/*.test.js
-```
-
-需要固定 settings（推荐用于可重复运行）时显式传入由 `init` 生成的文件：
-
-```bash
-PERI_SANDBOX_SETTINGS=/absolute/settings.json \
-PERI_SWARM_SANDBOXES_ROOT=/absolute/sandboxes \
-PERI_SWARM_BUN_TOKEN=<outer token> \
-bun run dev:swarm
-```
-
-有 settings 文件时，`periPath` 与 `periSha256` 以文件为准（`PERI_PATH` 只用于没有 settings 文件的默认配置）。settings 中 `periSha256` 必须与当前二进制一致，否则首个沙箱启动会以 `unsupported_environment` 拒绝。
-
-| 变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `PERI_SWARM_BUN_BIND` | `127.0.0.1:8081` | `host:port`；默认只接受 loopback |
-| `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK` | 未设置 | `1/true/yes/on` 时才允许非 loopback；其他值启动失败 |
-| `PERI_SWARM_BUN_TOKEN` | 未设置 | 设置后 `/v1/*` 与 `/sandboxes/*` 要求 `Bearer`；非 loopback 绑定时必填 |
-| `PERI_SANDBOX_PROVIDER` | `auto` | `auto`（darwin=进程组、linux=systemd）\| `systemd` \| `process-group` |
-| `PERI_SWARM_SANDBOXES_ROOT` | `~/.peri-swarm/sandboxes` | 绝对路径，启动时创建/校验 0700 |
-| `PERI_SWARM_IDLE_MS` | 1800000（30 分钟） | 空闲回收阈值；`0` 关闭 |
-| `PERI_PATH` / `PERI_SANDBOX_SETTINGS` | 沿用既有语义 | 沙箱内 Peri 路径与 settings |
-
-非 loopback 绑定必须同时满足两个条件：显式 opt-in 与非空 token。外层 Bearer 是唯一鉴权，
-TLS 由前面的可信 ingress 终止；不要直接把服务暴露到不可信网络。
-
-| 路由 | 行为 |
-| --- | --- |
-| `GET /healthz` | 存活检查，返回 `{"status":"ok"}`，不鉴权 |
-| `POST /v1/sandboxes` | 按 `logicalEnvId` 启动或复用；并发请求只启动一次；`"lazy":true` 只预留 |
-| `GET /v1/sandboxes/{logicalEnvId}` | 读取状态；空闲回收后为 `reserved`，显式停止运行实例后为 `stopped`、`mcpUrl: null` |
-| `DELETE /v1/sandboxes/{logicalEnvId}` | 停止；默认保留目录和绑定，传 `deleteData=true` 才删除 |
-| `POST /v1/sandboxes/{logicalEnvId}/files` | 把内联 base64 写入 `/workspace/...`；冷环境可直接写，不启动沙箱 |
-| `GET /v1/sandboxes/{logicalEnvId}/files` | 按 `path`、`order`、`limit`、`page` 列举 `/workspace` 下的普通文件 |
-| `POST`、`GET`、`DELETE /sandboxes/{logicalEnvId}/mcp` | 代理到内层 `/mcp`，替换为内层 Bearer 并保留流式响应 |
-
-错误形状为 `{"error":{"code":"...","message":"..."}}`。
-
-- 文件路由：`POST /v1/sandboxes/{logicalEnvId}/files` 请求体是
-  `{"path":"/workspace/...","data":"<标准 base64>"}`，成功返回
-  `{"file":{"path":"/workspace/...","sizeBytes":1234}}`；`GET` 返回
-  `{data:[{path,sizeBytes}],hasMore,next}`。`/workspace` 是逻辑根，实际读写
-  `<root>/<sandboxId>/workspace`；逐段拒绝符号链接，写入使用同目录临时文件 +
-  `rename` 原子替换。桥的解码后上限是 8 MiB，单次 list 扫描预算 50,000 条目
-  （超出 `413 file_too_large`）。冷环境不调用 `ensure`、不启动 SRT。
-- `POST /v1/sandboxes` 带 `{"lazy":true}` 时只做预留（分配 `sandboxId` 与绑定，不启动
-  SRT）；不带 `lazy` 时立即启动。`peri-swarm` 网关使用懒预留。
-- 冷态 MCP 面不需要实例：`initialize`/`server/discover`/`tools/list`/`ping` 由快照
-  回答，首个 `tools/call` 才启动实例。
-- 回收要求 `ready`、达到空闲阈值、代理请求已结束且后台任务已结算。Bun 在本次运行内将环境恢复为
-  `reserved`，保留原 MCP URL、`workspace`、`sandboxId` 与上次 `runId`。后续工具调用自动启动新的
-  `runId`，共用环境的会话并发唤醒只启动一次。显式停止已运行环境后仍需管理 API 重新预留或启动。`DELETE ?deleteData=true` 才删除目录与绑定。
-- 任务引用按运行保存。MCP `resultType:"task"` 建立引用，状态为 `completed`、`failed` 或
-  `cancelled` 时释放；空取消回执不代表进程结束。客户端离开后，空闲检查按原 owner 查询
-  `tasks/get`，每实例至多同时查询一次。若 Bash 调用被中断而没有收到任务 ID，检查使用 workspace
-  的 `shell_task_list` 核对各 owner。无法确认结果时保留实例；一直无法核对可能阻止
-  回收。最后一个任务结算后重新计时。
-- 持久布局：`~/.peri-swarm/sandboxes/bindings.json` 只记录 `sandboxId`、
-  `workspacePath`、`lastRunId` 与使用时间，**不保存 token**；每个沙箱的
-  `workspace/` 与 `home/` 位于 `<root>/<sandboxId>/`，`close()` 后保留。Bun 重启后的
-  首次 ensure 可以复用持久目录，不恢复旧的任务引用。
-
-与网关的接线、双 Loom 库与恢复边界见仓库内 `docs/design/60-swarm-host.md`（不在 tarball 内）。
-
-## 容器模式（单镜像）
-
-`dev:swarm` 可以原样打进独立容器：一个容器（单副本、有状态）承载多个 sandbox，每个逻辑环境在
-`<PERI_SWARM_SANDBOXES_ROOT>/<sandboxId>/` 下拥有 `workspace/` 与 `home/`，服务重启后复用目录。
-容器内没有 systemd user manager 与 cgroup 委派，必须显式选择进程组 provider：
-
-```bash
-PERI_SANDBOX_PROVIDER=process-group
-PERI_SWARM_BUN_BIND=0.0.0.0:8081
-PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK=1
-PERI_SWARM_BUN_TOKEN=<outer token>
-PERI_SWARM_SANDBOXES_ROOT=/var/lib/peri-sandbox/s
-```
-
-- 沙箱根目录越短越好：SRT 把代理 socket 放在 `<sandbox home>/tmp`，AF_UNIX 路径上限
-  108 字节；`/var/lib/peri-sandbox/sandboxes` 实测到 111 字节，容器启动即以
-  “Failed to create bridge sockets” 失败。
-
-- 入口是 Bun（`Bun.serve`），镜像需要 `bwrap`、`socat`、`bash` 与 Peri 二进制；进程组 provider
-  的 `doctor` 会检查这四项。bwrap 需要非 root 用户与可用的 user namespace。建议同时安装
-  `ripgrep`：SRT 在 Linux 上用它扫描子目录中的 deny path，缺失时只告警并缩小 deny 覆盖。
-- 每个 sandbox 的 `TMPDIR` 为 `<sandbox home>/tmp`，`CLAUDE_CODE_TMPDIR` 为
-  `<sandbox home>/tmp/claude`；停止实例时 workspace/home 按既有语义保留。
-- 持久卷应覆盖 `PERI_SWARM_SANDBOXES_ROOT` 与 `HOME`；容器重建不丢 workspace。
-- MCP 端点仍走服务自身的 `/sandboxes/{logicalEnvId}/mcp` 反向代理；外层 Bearer 由网关持有，
-  代理会剥离它并注入该 sandbox 的内层 token。
-- 只支持单副本：bindings、进程组与内存中的内层 token 都是进程内状态，多副本会分裂同一逻辑环境。
-
-已知限制：
-
-| 限制 | 说明 |
-| --- | --- |
-| 无 cgroup 限制 | `profile.memoryMax`、`tasksMax`、`cpuQuota` 在进程组 provider 下不生效；需要硬限制时用 systemd provider 或宿主机外部配额 |
-| 共享 `/tmp` 可见性 | Linux policy 仍允许读 `/tmp`、写 `/tmp/claude`；同一容器内的 sandbox 共享该路径的可见性，敏感数据不要放共享 `/tmp` |
-| 单服务实例 | 有状态、不可水平扩容；空闲回收只在当前 Bun 进程内保留冷态路由 |
-
 ## 与 SDK 集成
 
 `@peri-code/sdk/sandbox` 的 `SandboxManager` 必填 `adapter`，SDK 不提供默认实现，也不动态 import 任何具体 sandbox。manager 只做按 `sandboxId` 的注册表，不感知 session；调用方拿到 `SandboxHandle` 后自行决定绑定到哪个会话。
@@ -426,9 +315,7 @@ ready -> stopping -> closed
 7. `status()` 只描述生命周期，不读取 workspace。`close()` 后 `state === "closed"` 且 `endpointActive === false`；`mcpUrl`/`runtime.pid`/路径字段是历史值，不能用于重连。
 
 `SandboxState` 联合还包含 `starting` 与 `stopped`；当前启动路径不会把未就绪的实例交给调用方。
-以上是 `startSandbox()` 管理的单次实例契约，不是 `dev:swarm` 的逻辑预留：后者空闲
-回收后保留原 MCP URL 与工作区，下一次调用开启新 run。显式停止、删除或 Bun 宿主
-重启不属于同一次运行的保活。`dev:swarm` 的恢复边界见仓库内 `docs/design/60-swarm-host.md`（不在 tarball 内）。
+以上是 `startSandbox()` 管理的单次实例契约；多实例的逻辑预留与空闲回收由 Rust `peri-sandbox-service`（`peri-sandbox serve`）承担，见仓库内 `docs/design/60-swarm-host.md`（不在 tarball 内）。
 
 ## API
 

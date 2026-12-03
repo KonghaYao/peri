@@ -36,7 +36,7 @@ impl From<&CredentialDescriptor> for CredentialSpec {
     }
 }
 
-/// Bun 编译出的精确连接计划以及按凭据顺序排列的注入范围。不含秘密。
+/// 沙箱服务返回的精确连接计划以及按凭据顺序排列的注入范围。不含秘密。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkPlan {
     pub endpoints: Vec<String>,

@@ -41,7 +41,7 @@ pub(super) async fn runtime_config(
             .sandbox
             .as_ref()
             .and_then(|sandbox| sandbox.token.as_deref())
-            .ok_or(ConfigError::MissingEnv(crate::config::BUN_TOKEN_ENV))?;
+            .ok_or(ConfigError::MissingEnv(crate::config::SANDBOX_TOKEN_ENV))?;
         let bridge = crate::sandbox::vault::NativeVaultClient::new(path, bearer)
             .and_then(|client| client.writer())
             .map_err(|_| bridge_unavailable())?;
@@ -108,10 +108,10 @@ pub async fn vault_drain_from_env(id: &crate::domain::LogicalId) -> Result<(), M
         let guard = VaultDrain::acquire(&path).map_err(|_| {
             MaintenanceError::Drain("无法锁定私有目录；请确认全部 Swarm 进程已退出")
         })?;
-        let bearer = std::env::var(crate::config::BUN_TOKEN_ENV)
+        let bearer = std::env::var(crate::config::SANDBOX_TOKEN_ENV)
             .ok()
             .map(zeroize::Zeroizing::new)
-            .ok_or(ConfigError::MissingEnv(crate::config::BUN_TOKEN_ENV))?;
+            .ok_or(ConfigError::MissingEnv(crate::config::SANDBOX_TOKEN_ENV))?;
         let bridge = crate::sandbox::vault::NativeVaultClient::new(path, &bearer)
             .map_err(|_| MaintenanceError::Drain("私有桥配置不可用"))?;
         let raw = std::env::var(STATE_STORE_ENV)
@@ -128,7 +128,7 @@ pub async fn vault_drain_from_env(id: &crate::domain::LogicalId) -> Result<(), M
         let result = guard.session(&store, &runtime, id).await;
         let close = store.close().await;
         result.map_err(|_| {
-            MaintenanceError::Drain("未确认 Bun 无操作、会话无未结 turn 或状态写入")
+            MaintenanceError::Drain("未确认沙箱服务无操作、会话无未结 turn 或状态写入")
         })?;
         close.map_err(|_| MaintenanceError::Drain("状态库连接未确认关闭"))
     }

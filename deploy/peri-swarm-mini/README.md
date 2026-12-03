@@ -4,32 +4,47 @@
 
 准备 `pgx`、`peri-sandbox` 和 Mini 构建的 `peri-swarm`。从源码构建 Rust 服务时使用 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox` 和 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features`。完整构建也可以用 `peri-swarm --mini` 启动。默认 SRT 在 Linux 使用宿主的 `bwrap`、`socat`、`bash` 和 `rg`，在 macOS 使用 `sandbox-exec`。
 
-先保存状态目录，运行以下三段命令，每段使用一个终端。终端启动前加载同一份环境配置。模型配置沿用 `~/.peri/settings.json`。
+`pgx` 是外部工具，PostgreSQL 由 pgx 在首次启动时下载，不随网关发布。本目录的 [mise.toml](mise.toml) 固定 node 22 与 `@usecontextlayer/pgx` 0.3.0，先在该目录安装：
+
+```bash
+cd deploy/peri-swarm-mini
+mise install
+```
+
+pgx 0.3.0 的 PostgreSQL 是 **18**。旧 Mini 镜像的 17.12 数据卷不能直接复用：数据目录版本不匹配会让启动失败，需重建数据卷，或先用旧版本 `pg_dump` 后导入。首次启动需要出网：pgx 先下载自身平台二进制，再通过 GitHub 下载 PostgreSQL 18 安装包并安装/启用 `pg_search`，缓存位于 `$HOME/.theseus/postgresql`。`pgx start` 前台运行时会向 stdout 打印含密码的连接 URL，不要把它写进日志或提交。密码和状态 sidecar 由 pgx 放在数据目录同级：`<data-dir>.pgx-password` 与 `<data-dir>.pgx-state.json`（0600）。
+
+先保存状态目录，运行以下三段命令，每段使用一个终端。终端启动前加载同一份环境配置。模型配置沿用 `~/.peri/settings.json`。以下命令都在 `deploy/peri-swarm-mini` 目录执行，`mise exec` 使用该目录的 `mise.toml`。
 
 ```bash
 export PERI_MINI_DATA="$HOME/.local/state/peri-mini"
 mkdir -p "$PERI_MINI_DATA/workspace"
-pgx start --data-dir "$PERI_MINI_DATA/pg" \
-  --installation-dir "$PERI_MINI_DATA/pg-install" \
-  --password-file "$PERI_MINI_DATA/pg.password" \
-  --database peri_session --database peri_swarm_state
+mise exec -- pgx start --data-dir "$PERI_MINI_DATA/pg" \
+  --host 127.0.0.1 --port 5432
 ```
 
 ```bash
+export PERI_MINI_DATA="$HOME/.local/state/peri-mini"
 export PERI_SWARM_BUN_TOKEN='<生成的沙箱凭据>'
 export PERI_SWARM_SANDBOXES_ROOT="$PERI_MINI_DATA/sandboxes"
 peri-sandbox serve
 ```
 
 ```bash
+export PERI_MINI_DATA="$HOME/.local/state/peri-mini"
+PGX_URL="$(mise exec -- pgx url --data-dir "$PERI_MINI_DATA/pg")"
+PSQL="$(find "$HOME/.theseus/postgresql" -type f -path '*/bin/psql' | sort | tail -n 1)"
+for db in peri_session peri_swarm_state; do
+  if [ "$("$PSQL" "$PGX_URL" -tAc "SELECT 1 FROM pg_database WHERE datname = '$db'")" != "1" ]; then
+    "$PSQL" "$PGX_URL" -c "CREATE DATABASE \"$db\""
+  fi
+done
 export PERI_SWARM_BUN_TOKEN='<同一个沙箱凭据>'
 export PERI_SWARM_API_KEY='<独立生成的网关凭据>'
 export PERI_SWARM_MACHINE_ID='<此部署固定的 UUID>'
 export PERI_SWARM_WORKSPACE_ROOT="$PERI_MINI_DATA/workspace"
 export PERI_SWARM_SANDBOX_BASE_URL=http://127.0.0.1:8081
-PGX_PASSWORD="$(cat "$PERI_MINI_DATA/pg.password")"
-export PERI_SWARM_SESSION_STORE="postgresql://postgres:$PGX_PASSWORD@127.0.0.1:5432/peri_session"
-export PERI_SWARM_STATE_STORE="postgresql://postgres:$PGX_PASSWORD@127.0.0.1:5432/peri_swarm_state"
+export PERI_SWARM_SESSION_STORE="${PGX_URL%/postgres}/peri_session"
+export PERI_SWARM_STATE_STORE="${PGX_URL%/postgres}/peri_swarm_state"
 peri-swarm
 ```
 
@@ -57,4 +72,4 @@ Vault 使用同一份 Rust Sandbox，在启用的 Linux 宿主上以独立根和
 
 ## 可选容器运行
 
-保留 [Compose 配置](docker-compose.yml) 以便使用容器运行相同的 Rust Mini。网关镜像包含 Mini 与 pgx，执行镜像包含 peri-sandbox。运行 Vault 的宿主需要为执行服务委派可写的 cgroup v2。
+保留 [Compose 配置](docker-compose.yml) 以便使用容器运行相同的 Rust Mini。网关镜像包含 Mini 与外部 pgx 二进制，不含 node、mise 或 PostgreSQL；首次启动在容器内下载 PostgreSQL 18 与 `pg_search` 到数据卷，需要出网。执行镜像包含 peri-sandbox。运行 Vault 的宿主需要为执行服务委派可写的 cgroup v2。

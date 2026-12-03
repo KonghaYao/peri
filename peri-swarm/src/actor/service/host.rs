@@ -94,7 +94,7 @@ impl AcpSwarmService {
     }
 
     /// 从持久化记录恢复 workspace 绑定。缺少绑定时直接失败，不为旧会话
-    /// 分配新 workspace；Bun 的 `reserve` 复用既有 sandbox，不启动 SRT。
+    /// 分配新 workspace；服务的 start 复用既有 sandbox，不重建工作区。
     pub(super) async fn reattach_workspace(
         &self,
         row: &SwarmSessionRow,
@@ -115,51 +115,26 @@ impl AcpSwarmService {
             SwarmError::new(
                 ErrorKind::Unavailable,
                 ErrorCode::UpstreamUnavailable,
-                "openai_hosted requires the Bun sandbox bridge",
+                "openai_hosted requires the sandbox service",
             )
             .with_details(json!({
                 "field": "environment",
                 "operation": "sandbox_bridge_unconfigured",
-                "reason": "PERI_SWARM_BUN_BASE_URL is not set",
+                "reason": "PERI_SWARM_SANDBOX_BASE_URL is not set",
             }))
         })?;
-        if client.is_native_v1() {
-            let binding = client
-                .start_native(env_id, &bound.sandbox_id)
-                .await
-                .map_err(sandbox_bridge_error)?;
-            if binding.workspace_path != Path::new(&bound.workspace_path) {
-                return Err(SwarmError::upstream_unavailable("sandbox_binding_changed"));
-            }
-            return Ok(Some(binding));
-        }
-        let reservation = client.reserve(env_id).await.map_err(sandbox_bridge_error)?;
-        let same_sandbox = reservation.binding.sandbox_id == bound.sandbox_id;
-        let same_workspace = reservation.binding.workspace_path.as_os_str()
-            == std::ffi::OsStr::new(&bound.workspace_path);
-        if !same_sandbox || !same_workspace {
-            tracing::warn!(
-                logical_env_id = env_id,
-                stored_sandbox = %bound.sandbox_id,
-                bridge_sandbox = %reservation.binding.sandbox_id,
-                "swarm reattach refused a changed sandbox binding"
-            );
+        let binding = client
+            .start_native(env_id, &bound.sandbox_id)
+            .await
+            .map_err(sandbox_bridge_error)?;
+        if binding.workspace_path != Path::new(&bound.workspace_path) {
             return Err(SwarmError::upstream_unavailable("sandbox_binding_changed"));
         }
-        Ok(Some(reservation.binding))
+        Ok(Some(binding))
     }
 
-    pub(super) async fn wake_native_workspace(
-        &self,
-        row: &SwarmSessionRow,
-    ) -> Result<(), SwarmError> {
-        if row.environment.kind != EnvironmentKind::None
-            && self
-                .config
-                .sandbox
-                .as_ref()
-                .is_some_and(crate::sandbox::BunSandboxClient::is_native_v1)
-        {
+    pub(super) async fn wake_workspace(&self, row: &SwarmSessionRow) -> Result<(), SwarmError> {
+        if row.environment.kind != EnvironmentKind::None && self.config.sandbox.is_some() {
             self.reattach_workspace(row).await?;
         }
         Ok(())
@@ -223,13 +198,14 @@ impl AcpSwarmService {
         reports
     }
 
-    /// Resolve the session environment and reserve its Bun workspace (S8a3a).
+    /// Resolve the session environment and bind its workspace (S8a3a).
     ///
-    /// `none` never contacts Bun. `openai_hosted` requires a configured bridge;
+    /// `none` never contacts the sandbox service. `openai_hosted` requires a
+    /// configured service;
     /// a caller-supplied `environment_id` must already exist in
     /// `swarm_bindings`, and an anonymous environment mints `env_<uuid>`. The
-    /// reservation writes no credential: the outer Bun token stays in the
-    /// deployment configuration and the inner token never leaves Bun.
+    /// reservation writes no credential: the outer service token stays in the
+    /// deployment configuration and the inner token never leaves the service.
     pub(super) async fn bind_environment(
         &self,
         command: &CreateSessionCommand,
@@ -262,12 +238,12 @@ impl AcpSwarmService {
             SwarmError::new(
                 ErrorKind::Unavailable,
                 ErrorCode::UpstreamUnavailable,
-                "openai_hosted requires the Bun sandbox bridge",
+                "openai_hosted requires the sandbox service",
             )
             .with_details(json!({
                 "field": "environment",
                 "operation": "sandbox_bridge_unconfigured",
-                "reason": "PERI_SWARM_BUN_BASE_URL is not set",
+                "reason": "PERI_SWARM_SANDBOX_BASE_URL is not set",
             }))
         })?;
 
@@ -302,32 +278,25 @@ impl AcpSwarmService {
             None => (format!("env_{}", Uuid::now_v7()), None),
         };
 
-        let reservation = if client.is_native_v1() {
-            let id = match &existing {
-                Some(bound) => bound.sandbox_id.clone(),
-                None => {
-                    client
-                        .reserve(&logical_env_id)
-                        .await
-                        .map_err(sandbox_bridge_error)?
-                        .binding
-                        .sandbox_id
-                }
-            };
-            crate::sandbox::SandboxReservation {
-                binding: client
-                    .start_native(&logical_env_id, &id)
+        let id = match &existing {
+            Some(bound) => bound.sandbox_id.clone(),
+            None => {
+                client
+                    .reserve(&logical_env_id)
                     .await
-                    .map_err(sandbox_bridge_error)?,
-                run_id: None,
-                last_used_at: None,
-                state: crate::sandbox::SandboxBridgeState::Ready,
+                    .map_err(sandbox_bridge_error)?
+                    .binding
+                    .sandbox_id
             }
-        } else {
-            client
-                .reserve(&logical_env_id)
+        };
+        let reservation = crate::sandbox::SandboxReservation {
+            binding: client
+                .start_native(&logical_env_id, &id)
                 .await
-                .map_err(sandbox_bridge_error)?
+                .map_err(sandbox_bridge_error)?,
+            run_id: None,
+            last_used_at: None,
+            state: crate::sandbox::SandboxBridgeState::Ready,
         };
         let workspace_root = reservation
             .binding

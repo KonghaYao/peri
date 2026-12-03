@@ -433,7 +433,7 @@ rm config/llm-gateway/upstreams.routecheck.json
 - [Vaults overlay](docker-compose.vaults.yml) 与 `docker-compose.yml` 一起使用，要求 Docker Compose 2.24.4+。网关要求从环境显式开启 `PERI_SWARM_VAULTS_ENABLED`（`1/true/yes/on`）；不加 overlay 时沿用上面的端口与 HTTP 入口。启用前核对[部署约束与 TLS 要求](../peri-swarm/README.md#vault-部署-overlay-与-tls候选未部署)。
 - 从受控环境注入 `PERI_SWARM_VAULT_KEY_ENV` 指定的变量；未指定时只注入 `PERI_SWARM_VAULT_KEY`。不要用实际凭据渲染或打印 Compose 模型。
 - `PERI_SWARM_VAULT_TLS_DIR` 指向构建上下文之外的绝对目录。`ingress.crt` / `ingress.key` 供 nginx 对外提供 HTTPS；`gateway.crt` / `gateway.key` 供网关 listener 使用。网关启动只接受单一 `DNS:peri-swarm` SAN；`gateway-ca.crt` 对应的专用 CA 只签发这种网关证书，不用于入口或出站。Compose 不挂载 CA 签名私钥；本地文件 secret 保留宿主文件权限，确保 Swarm UID `10001` 和 nginx master 分别可读自己的私钥，不得放宽为所有用户可读。
-- `${PERI_SWARM_PORT:-8080}` 只接受 HTTPS，不发布网关副本端口。两个副本与单个 sandbox 在同一 Docker 主机共享本地 tmpfs 命名卷 `vault-socket`（UID/GID `10001`、目录 `0700`）；Swarm 只读，Sandbox 创建 `0600` socket。离线排空期间保留 sandbox 和卷挂载，保持父目录 inode 不变。普通 sandbox 请求仍用既有桥；Vault 材料不走 TCP。
+- `${PERI_SWARM_PORT:-8080}` 只接受 HTTPS，不发布网关副本端口。两个副本与单个 sandbox 在同一 Docker 主机共享本地 tmpfs 命名卷 `vault-socket`（UID/GID `10001`、目录 `0700`）；Swarm 只读，Sandbox 创建 `0600` socket。离线排空期间保留 sandbox 和卷挂载，保持父目录 inode 不变。普通 sandbox 请求仍走沙箱服务的 TCP API；Vault 材料不走 TCP。
 - 出站 TLS 的临时 CA 使用仅挂到 `peri-sandbox` 的 `/run/peri-vault-ca` 专用 tmpfs（`nodev,nosuid,noexec`，UID/GID `10001:10001`、目录 `0700`），不进入 `peri-sandbox-data` 或私桥卷。Sandbox 验证实际挂载；缺失、不受支持或权限不符时 Vault 不可执行，不回退到磁盘。带凭据的每个 run 使用独立目录，确认停止后清理；沙箱只读信任包。
 - CA 校验的 `/healthz` 只检查网关 HTTPS，不等于 Vault 就绪。Linux Vault 执行还须通过委派 cgroup v2（含 `cgroup.kill`）、SRT 和停止证明门禁；overlay 不引入宿主全局特权，也不替宿主完成 cgroup 委派。参见 [Vault 运维边界](../peri-swarm/README.md#vault-专用会话停用与满表恢复尚未开放)，勿在生产启用。
 - [隔离验收 overlay](docker-compose.vaults-test.yml) 作为第三个 `-f` 文件使用。用 `-p` 显式指定独立项目（避免继承已有 `COMPOSE_PROJECT_NAME`），另选未占用的 loopback HTTPS 端口和已构建的候选镜像。Swarm settings 指向 `http://model-stub:9496/v1`，sandbox settings 只允许经批准的独立 HTTPS fixture。验收者另行准备 fixture、证书和隔离 settings，不复用部署配置或凭据；发布包保留 model stub 的相对路径。
@@ -603,8 +603,8 @@ curl -fsS -u "$OPENOBSERVE_DASHBOARD_EMAIL:$OPENOBSERVE_DASHBOARD_PASSWORD" \
 
 `environment.type=none` 直接使用网关宿主的工作区；`openai_hosted` 由独立的
 `peri-sandbox` 服务承载。网关需要 `PERI_SWARM_SANDBOX_BASE_URL=http://peri-sandbox:8081`、
-`PERI_SWARM_BUN_ALLOW_NON_LOOPBACK=1` 和 `PERI_SWARM_BUN_TOKEN` 三项同时存在；
-bridge 未配置或不可达时，环境创建返回 `503 sandbox_bridge_unavailable`，workspace
+`PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK=1` 和 `PERI_SWARM_BUN_TOKEN` 三项同时存在；
+沙箱服务未配置或不可达时，环境创建返回 `503 sandbox_bridge_unavailable`，workspace
 工具失败，**不会**回退到网关宿主的文件系统。
 
 最小闭环（在 `deploy` 目录执行）：
@@ -750,9 +750,9 @@ docker compose exec -T --index=1 peri-swarm sh -c \
 创建是**惰性预留**：只分配 logical env、sandboxId 和
 `<root>/<sandboxId>/{workspace,home}` 的路径，不创建目录、不启动 SRT，所以初始
 `status=pending`。
-只有会话附着并真正使用该环境后，桥观察到的 `ready` 才会出现。状态映射：
+只有会话附着并真正使用该环境后，沙箱服务观察到的 `ready` 才会出现。状态映射：
 `pending`（reserved/starting）、`ready`（运行中）、`suspended`（停止中/已停止）、
-`failed`（provider 失败或桥已不认识该 id）。`error` 字段是网关扩展，只在
+`failed`（provider 失败或沙箱服务已不认识该 id）。`error` 字段是网关扩展，只在
 `failed` 时出现。
 
 已注册的创建字段 `files`、`setup_commands`、`packages`、`network`、`env`、
@@ -765,7 +765,7 @@ docker compose exec -T --index=1 peri-swarm sh -c \
 列表是 `logical_env_id` keyset 分页：`limit` 1..=100（默认 20），`after` 取上一页的
 `last_id`，`order` 为 `asc`/`desc`，返回
 `{"object":"list","data":[...],"first_id":...,"last_id":...,"has_more":false}`。
-每个 item 都要实时查询一次 Sandbox，所以是有界 N+1；桥不可达时整页 `503`，
+每个 item 都要实时查询一次 Sandbox，所以是有界 N+1；沙箱服务不可达时整页 `503`，
 不会伪造状态。
 
 环境的停止与删除：
@@ -773,7 +773,7 @@ docker compose exec -T --index=1 peri-swarm sh -c \
 - 网关扩展 `DELETE /v1/agents/environments/{id}` 可用：只停止未被 hosted session
   引用的环境并移除网关绑定，保留 workspace 数据。成功
   `200 {id,object:"agent.environment.deleted",deleted:true}`；未知或已删除
-  `404 unknown_environment`，有引用 `409 environment_in_use`，桥失败
+  `404 unknown_environment`，有引用 `409 environment_in_use`，沙箱服务失败
   `503 sandbox_bridge_unavailable`。
 - 永久删除已确认停止的工作区由 Sandbox API v1 执行。
   `POST /v1/sandboxes/{sandbox_id}/stop` 停止执行并保留数据，`DELETE /v1/sandboxes/{sandbox_id}` 清理目录并退役 ID。
@@ -781,9 +781,9 @@ docker compose exec -T --index=1 peri-swarm sh -c \
 
 本期明确的契约缺口：
 
-- `GET|POST /v1/agents/environments/{id}/files` 返回 `501 unsupported_contract`，
-  `details.resource="environments.files"`。
-- 未知 `environment_id` 返回 `404 unknown_environment`；bridge 未配置或不可达返回
+- `GET|POST /v1/agents/environments/{id}/files` 只支持 inline create/list；
+  `file_id`、下载与删除未实现（`details.resource="environments.files"`）。
+- 未知 `environment_id` 返回 `404 unknown_environment`；沙箱服务未配置或不可达返回
   `503 sandbox_bridge_unavailable`。
 
 ## 副本行为

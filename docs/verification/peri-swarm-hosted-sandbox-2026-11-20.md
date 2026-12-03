@@ -2,6 +2,8 @@
 
 - 状态：验收记录（一次真实本地运行）
 - 日期：2026-11-20
+- 历史说明：Bun 旧服务已移除；文中的 `PERI_SWARM_BUN_URL` 已删除，现用
+  `PERI_SWARM_SANDBOX_BASE_URL`（`PERI_SWARM_BUN_TOKEN` 仍与 Rust 沙箱服务共享）。
 - 工作树：`/Users/konghayao/code/ai/peri/.worktrees/peri-swarm-local-dev`
 - 基线：`5853eae5c4ce7f1ee92a355d99620c0947d65c54`（S1..S9a1）
 - 范围：真实 `openai_hosted` 预留、真实 SRT 沙箱、模型驱动的 workspace `Bash`

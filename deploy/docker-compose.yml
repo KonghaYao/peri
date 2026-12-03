@@ -229,7 +229,7 @@ services:
       # 独立沙箱服务的容器网络地址；非 loopback，必须显式端口且使用 http。
       PERI_SWARM_SANDBOX_BASE_URL: http://peri-sandbox:8081
       # 显式承认非 loopback 的沙箱服务；只用于这个 Compose 内网。
-      PERI_SWARM_BUN_ALLOW_NON_LOOPBACK: "1"
+      PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK: "1"
       # 与 peri-sandbox 的 PERI_SWARM_BUN_TOKEN 相同；这是 MCP 代理的 outer Bearer。
       PERI_SWARM_BUN_TOKEN: ${PERI_SANDBOX_TOKEN:?set PERI_SANDBOX_TOKEN in deploy/.env}
       # 对外暴露 OpenAI 兼容透传（/v1/chat/completions、/v1/models）；
@@ -255,7 +255,7 @@ services:
         condition: service_healthy
       rivet-init:
         condition: service_completed_successfully
-      # 环境创建走 Bun 桥，桥不稳定时 openai_hosted 会 503；先等沙箱服务健康。
+      # 环境创建走沙箱服务，服务不稳定时 openai_hosted 会 503；先等沙箱服务健康。
       peri-sandbox:
         condition: service_healthy
       # 网关镜像没有 shell/HTTP 客户端，做不了 healthcheck，只能等它启动。

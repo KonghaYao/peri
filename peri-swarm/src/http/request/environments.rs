@@ -96,8 +96,8 @@ pub fn resolve_environment(
             }
             Ok((EnvironmentKind::None, None))
         }
-        // S8a3a: hosted environments reserve a Bun workspace. A missing bridge
-        // or an unbound environment id is diagnosed by the service, not here.
+        // S8a3a: hosted environments reserve a sandbox workspace. A missing
+        // service or an unbound environment id is diagnosed by the service, not here.
         "openai_hosted" => Ok((
             EnvironmentKind::OpenAiHosted,
             environment.environment_id.clone(),

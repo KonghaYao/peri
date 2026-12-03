@@ -2,20 +2,21 @@
 # peri-swarm-mini entrypoint.
 #
 # One container hosts the single-node stack:
-#   * an embedded PostgreSQL 17 (the pgx binary carries the installation
-#     archive; the data directory and password file live on the volume),
+#   * PostgreSQL through the external `pgx` CLI. pgx carries no embedded
+#     archive: the first start downloads PostgreSQL 18 and the pg_search
+#     extension into $HOME/.theseus on the data volume. pgx keeps its
+#     password and state sidecars next to the data directory as
+#     <data-dir>.pgx-password and <data-dir>.pgx-state.json (mode 0600),
 #   * the peri-swarm Mini gateway with its local scheduler.
 #
 # PostgreSQL starts first so the gateway can open both stores immediately.
 # If either child exits the container stops; SIGTERM drains the gateway before
-# PostgreSQL is stopped.
+# pgx stops PostgreSQL.
 set -Eeuo pipefail
 
 HOME_DIR="${HOME:?HOME must be set}"
 PG_DATA_DIR="$HOME_DIR/pg"
-PG_INSTALL_DIR="$HOME_DIR/.theseus/postgresql"
-PG_PASSWORD_FILE="$HOME_DIR/pg.password"
-PG_READY_FILE="$HOME_DIR/pg.ready"
+PGX_LOG="$HOME_DIR/pgx.log"
 PG_PORT="${PERI_SWARM_MINI_PG_PORT:-5432}"
 PG_HOST=127.0.0.1
 
@@ -23,18 +24,7 @@ SETTINGS_SECRET="${PERI_SWARM_SETTINGS_SECRET:-/run/secrets/swarm_settings}"
 SETTINGS_PATH="$HOME_DIR/.peri/settings.json"
 
 umask 077
-mkdir -p "$HOME_DIR/.peri" "$PG_DATA_DIR" "$PG_INSTALL_DIR" "$HOME_DIR/workspace"
-
-# postgresql_embedded treats an existing installation directory as complete.
-# A volume that was interrupted mid-extraction would otherwise fail forever;
-# drop a cache that has no runnable postgres binary and extract it again.
-shopt -s nullglob
-postgres_bins=("$PG_INSTALL_DIR"/*/bin/postgres)
-shopt -u nullglob
-if [ "${#postgres_bins[@]}" -eq 0 ] || [ ! -x "${postgres_bins[0]}" ]; then
-    rm -rf "$PG_INSTALL_DIR"
-    mkdir -p "$PG_INSTALL_DIR"
-fi
+mkdir -p "$HOME_DIR/.peri" "$PG_DATA_DIR" "$HOME_DIR/workspace"
 
 if [ ! -r "$SETTINGS_SECRET" ]; then
     echo "peri-swarm-mini: model settings not readable at $SETTINGS_SECRET" >&2
@@ -117,46 +107,85 @@ cleanup() {
     # The gateway only runs its drain-and-close path for SIGINT
     # (tokio::signal::ctrl_c); SIGTERM would kill it without closing the stores.
     stop_child "$SWARM_PID" INT
+    # pgx stops PostgreSQL gracefully on SIGTERM; stop_child keeps the SIGKILL
+    # fallback for a child that does not exit.
     stop_child "$PGX_PID" TERM
 }
 trap cleanup EXIT
 trap 'cleanup; exit 0' TERM INT
 
-echo "peri-swarm-mini: starting embedded PostgreSQL on $PG_HOST:$PG_PORT"
-rm -f "$PG_READY_FILE"
+echo "peri-swarm-mini: starting PostgreSQL 18 through pgx on $PG_HOST:$PG_PORT"
+# pgx prints the password-bearing connection URL on stdout, and `status` and
+# `url` repeat it. Drop stdout, keep stderr (download and init progress) in the
+# log, and never echo either command's output.
+: > "$PGX_LOG"
 /usr/local/bin/pgx start \
     --data-dir "$PG_DATA_DIR" \
-    --installation-dir "$PG_INSTALL_DIR" \
-    --password-file "$PG_PASSWORD_FILE" \
     --host "$PG_HOST" \
     --port "$PG_PORT" \
-    --database peri_session \
-    --database peri_swarm_state \
-    --ready-file "$PG_READY_FILE" &
+    >/dev/null 2>>"$PGX_LOG" &
 PGX_PID=$!
 
 tries=0
-while [ ! -e "$PG_READY_FILE" ]; do
+while ! /usr/local/bin/pgx status --data-dir "$PG_DATA_DIR" 2>/dev/null | grep -qx running; do
     if ! kill -0 "$PGX_PID" 2>/dev/null; then
-        echo "peri-swarm-mini: embedded PostgreSQL exited before becoming ready" >&2
+        echo "peri-swarm-mini: pgx exited before PostgreSQL became ready (see $PGX_LOG)" >&2
         exit 1
     fi
     tries=$((tries + 1))
     if [ "$tries" -gt 1200 ]; then
-        echo "peri-swarm-mini: embedded PostgreSQL was not ready after 600s" >&2
+        echo "peri-swarm-mini: PostgreSQL was not ready after 600s" >&2
         exit 1
     fi
     sleep 0.5
 done
-rm -f "$PG_READY_FILE"
 
-PG_PASSWORD=$(tr -d '\r\n' < "$PG_PASSWORD_FILE")
-if [ -z "$PG_PASSWORD" ]; then
-    echo "peri-swarm-mini: password file $PG_PASSWORD_FILE is empty" >&2
+# The URL contains the generated superuser password. Keep it in a variable,
+# derive both store URLs from it, and never print it.
+if ! PGX_URL="$(/usr/local/bin/pgx url --data-dir "$PG_DATA_DIR")"; then
+    echo "peri-swarm-mini: pgx url failed" >&2
     exit 1
 fi
-export PERI_SWARM_SESSION_STORE="postgresql://postgres:${PG_PASSWORD}@${PG_HOST}:${PG_PORT}/peri_session"
-export PERI_SWARM_STATE_STORE="postgresql://postgres:${PG_PASSWORD}@${PG_HOST}:${PG_PORT}/peri_swarm_state"
+PGX_URL="${PGX_URL%/}"
+case "$PGX_URL" in
+    postgresql://*/postgres)
+        PGX_BASE="${PGX_URL%/postgres}"
+        ;;
+    *)
+        echo "peri-swarm-mini: pgx url did not return a postgresql://.../postgres URL" >&2
+        exit 1
+        ;;
+esac
+
+# pgx only creates the default `postgres` database. Create both stores before
+# the gateway starts; psql comes from the installation pgx downloaded.
+shopt -s nullglob
+psql_bins=("$HOME_DIR"/.theseus/postgresql/*/bin/psql)
+shopt -u nullglob
+if [ "${#psql_bins[@]}" -eq 0 ]; then
+    echo "peri-swarm-mini: psql not found under $HOME_DIR/.theseus/postgresql" >&2
+    exit 1
+fi
+PSQL="$(printf '%s\n' "${psql_bins[@]}" | sort -V | tail -n 1)"
+if [ ! -x "$PSQL" ]; then
+    echo "peri-swarm-mini: selected psql is not executable" >&2
+    exit 1
+fi
+
+# psql receives the URL as an argument, so the password is visible in this
+# container's process list while the command runs. It is never written to a
+# file or the log; the container runs a single user.
+for database in peri_session peri_swarm_state; do
+    exists="$("$PSQL" "$PGX_URL" -v ON_ERROR_STOP=1 -tAc \
+        "SELECT 1 FROM pg_database WHERE datname = '$database'")"
+    if [ "$exists" != "1" ]; then
+        "$PSQL" "$PGX_URL" -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE \"$database\"" >/dev/null
+    fi
+done
+
+export PERI_SWARM_SESSION_STORE="$PGX_BASE/peri_session"
+export PERI_SWARM_STATE_STORE="$PGX_BASE/peri_swarm_state"
 
 echo "peri-swarm-mini: starting peri-swarm"
 /usr/local/bin/peri-swarm &

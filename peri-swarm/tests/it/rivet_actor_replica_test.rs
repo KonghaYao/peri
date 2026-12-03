@@ -168,7 +168,7 @@ async fn an_attaching_registry_recovers_actors_started_by_the_spawning_registry(
     );
 
     // Cursor replay on the rebuilt actor (no host): the actor replays from the
-    // store, so frames arrive without any model or Bun involvement.
+    // store, so frames arrive without any model or sandbox service involvement.
     let (_, mut replay) = service_b
         .subscribe(&logical, EventCursor::START)
         .await

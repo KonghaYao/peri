@@ -1,257 +1,36 @@
-//! S8a3a: `environment.type=openai_hosted` binds a Bun workspace.
+//! S8a3a: `environment.type=openai_hosted` binds a native workspace.
 //!
-//! The Bun bridge is a local Axum fixture that implements exactly the contract
-//! the actor consumes: lazy reservation (`POST /v1/sandboxes` with
-//! `{"lazy":true}`) and the MCP endpoint the injected `workspace` entry points
-//! at. The fake never starts SRT; the assertions cover the reserve request, the
-//! `swarm_bindings` row, the injected `session/new.mcpServers` entry (observed
-//! as the workspace MCP handshake), caller MCP preservation, and the diagnostics
-//! for an unbound environment or a missing bridge.
+//! The native sandbox service is a local Axum fixture that implements exactly
+//! the contract the actor consumes: deterministic `sbx_` registration (`PUT
+//! /v1/sandboxes/{sandboxId}`) plus `start`, and the MCP endpoint the injected
+//! `workspace` entry points at. The fake never starts SRT; the assertions cover
+//! the reserve request, the `swarm_bindings` row, the injected
+//! `session/new.mcpServers` entry (observed as the workspace MCP handshake),
+//! caller MCP preservation, and the diagnostics for an unbound environment or a
+//! missing service.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Bytes;
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, Method, Request, StatusCode, Uri};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
-use parking_lot::Mutex;
+use axum::http::{header, Method, Request, StatusCode};
+use axum::routing::put;
+use axum::Router;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use url::Url;
 use uuid::Uuid;
 
+use crate::sandbox_stub::SandboxStub;
 use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
 use peri_swarm::config::{SwarmConfig, API_KEY_ENV, WORKSPACE_ROOT_ENV};
 use peri_swarm::http::{build_router, AppState};
-use peri_swarm::sandbox::{BunSandboxClient, SandboxClientConfig};
+use peri_swarm::sandbox::{SandboxClient, SandboxClientConfig};
 use peri_swarm::store::{MemorySwarmStore, SwarmStore};
 
 const TOKEN: &str = "test-deployment-key";
-const OUTER_TOKEN: &str = "outer-bun-token";
+const OUTER_TOKEN: &str = "outer-sandbox-token";
 const UNREACHABLE_MODEL: &str = "http://127.0.0.1:9/v1";
-
-// ── Bun bridge fixture ──────────────────────────────────────────────────────
-
-#[derive(Clone, Debug)]
-struct ReserveCall {
-    body: Value,
-    authorization: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-struct McpCall {
-    path: String,
-    authorization: Option<String>,
-    method: String,
-}
-
-#[derive(Default)]
-struct BunStub {
-    reserves: Mutex<Vec<ReserveCall>>,
-    sandboxes: Mutex<HashMap<String, Value>>,
-    observes: Mutex<Vec<String>>,
-    observation_error: Mutex<Option<StatusCode>>,
-    closes: Mutex<Vec<Uri>>,
-    close_error: Mutex<Option<StatusCode>>,
-    mcp: Mutex<Vec<McpCall>>,
-    root: PathBuf,
-}
-
-impl BunStub {
-    fn sandbox_id_for(logical_env_id: &str) -> String {
-        let digest = Sha256::digest(logical_env_id.as_bytes());
-        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        format!("sbx_{}", &hex[..32])
-    }
-
-    fn mcp_methods(&self, path: &str) -> Vec<String> {
-        self.mcp
-            .lock()
-            .iter()
-            .filter(|call| call.path == path)
-            .map(|call| call.method.clone())
-            .collect()
-    }
-
-    fn handshake(&self, path: &str) -> Option<McpCall> {
-        self.mcp
-            .lock()
-            .iter()
-            .find(|call| {
-                call.path == path
-                    && (call.method == "server/discover" || call.method == "initialize")
-            })
-            .cloned()
-    }
-}
-
-async fn reserve(State(stub): State<Arc<BunStub>>, headers: HeaderMap, body: Bytes) -> Response {
-    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    stub.reserves.lock().push(ReserveCall {
-        body: body.clone(),
-        authorization: headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned),
-    });
-    let logical_env_id = body["logicalEnvId"].as_str().unwrap_or_default().to_owned();
-    let sandbox_id = BunStub::sandbox_id_for(&logical_env_id);
-    let workspace = stub
-        .root
-        .join(&sandbox_id)
-        .join("workspace")
-        .to_string_lossy()
-        .into_owned();
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("127.0.0.1:8081");
-    let response = json!({
-        "sandbox": {
-            "logicalEnvId": logical_env_id,
-            "sandboxId": sandbox_id,
-            "state": "reserved",
-            "runId": null,
-            "workspacePath": workspace,
-            "mcpUrl": format!("http://{host}/sandboxes/{logical_env_id}/mcp"),
-            "lastUsedAt": "2026-11-20T00:00:00Z",
-            "lastError": null,
-        }
-    });
-    stub.sandboxes
-        .lock()
-        .insert(logical_env_id, response.clone());
-    Json(response).into_response()
-}
-
-async fn observe(State(stub): State<Arc<BunStub>>, Path(env_id): Path<String>) -> Response {
-    stub.observes.lock().push(env_id.clone());
-    if let Some(status) = *stub.observation_error.lock() {
-        return status.into_response();
-    }
-    match stub.sandboxes.lock().get(&env_id).cloned() {
-        Some(view) => Json(view).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": { "code": "sandbox_not_found" } })),
-        )
-            .into_response(),
-    }
-}
-
-async fn close(
-    State(stub): State<Arc<BunStub>>,
-    Path(env_id): Path<String>,
-    uri: Uri,
-) -> StatusCode {
-    stub.closes.lock().push(uri);
-    if let Some(status) = *stub.close_error.lock() {
-        return status;
-    }
-    if let Some(view) = stub.sandboxes.lock().get_mut(&env_id) {
-        view["sandbox"]["state"] = json!("stopped");
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
-    }
-}
-
-async fn mcp(
-    State(stub): State<Arc<BunStub>>,
-    headers: HeaderMap,
-    uri: Uri,
-    body: Bytes,
-) -> Response {
-    let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let method = message["method"].as_str().unwrap_or_default().to_owned();
-    stub.mcp.lock().push(McpCall {
-        path: uri.path().to_owned(),
-        authorization: headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned),
-        method: method.clone(),
-    });
-    if message.get("id").is_none() {
-        return StatusCode::ACCEPTED.into_response();
-    }
-    let id = message["id"].clone();
-    let response = match method.as_str() {
-        "initialize" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": message["params"]["protocolVersion"]
-                    .as_str()
-                    .unwrap_or("2026-07-28"),
-                "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "bun-workspace-fixture", "version": "1.0.0"}
-            }
-        }),
-        "server/discover" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "resultType": "complete",
-                "supportedVersions": ["2026-07-28"],
-                "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "bun-workspace-fixture", "version": "1.0.0"},
-                "ttlMs": 0,
-                "cacheScope": "private"
-            }
-        }),
-        "tools/list" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {"tools": [{
-                "name": "lookup",
-                "description": "Bun workspace lookup",
-                "inputSchema": {"type": "object", "properties": {}}
-            }]}
-        }),
-        "resources/list" => json!({"jsonrpc": "2.0", "id": id, "result": {"resources": []}}),
-        "prompts/list" => json!({"jsonrpc": "2.0", "id": id, "result": {"prompts": []}}),
-        "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": -32601, "message": "Method not found"}
-        }),
-    };
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        response.to_string(),
-    )
-        .into_response()
-}
-
-async fn start_bun_stub(root: PathBuf) -> (String, Arc<BunStub>) {
-    let stub = Arc::new(BunStub {
-        root,
-        ..BunStub::default()
-    });
-    let router = Router::new()
-        .route("/v1/sandboxes", post(reserve))
-        .route("/v1/sandboxes/{logicalEnvId}", get(observe).delete(close))
-        .route("/sandboxes/{logicalEnvId}/mcp", post(mcp))
-        .route("/caller/mcp", post(mcp))
-        .with_state(Arc::clone(&stub));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind Bun fixture");
-    let addr = listener.local_addr().expect("Bun fixture addr");
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-    (format!("http://{addr}"), stub)
-}
 
 // ── harness ─────────────────────────────────────────────────────────────────
 
@@ -294,7 +73,7 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(bun: Option<(&str, Option<&str>)>) -> Self {
+    fn new(sandbox_url: Option<(&str, Option<&str>)>) -> Self {
         clear_telemetry_env();
         let workspace = tempfile::tempdir().expect("workspace");
         let store_dir = tempfile::tempdir().expect("store dir");
@@ -308,9 +87,9 @@ impl Harness {
         let config =
             Arc::new(SwarmConfig::from_env_map(|name| env.get(name).cloned()).expect("config"));
         let store = Arc::new(MemorySwarmStore::new());
-        let sandbox = bun.map(|(base_url, token)| {
-            BunSandboxClient::new(SandboxClientConfig {
-                base_url: Url::parse(base_url).expect("Bun URL"),
+        let sandbox = sandbox_url.map(|(base_url, token)| {
+            SandboxClient::new(SandboxClientConfig {
+                base_url: Url::parse(base_url).expect("sandbox URL"),
                 token: token.map(str::to_owned),
             })
         });
@@ -400,9 +179,9 @@ impl Harness {
     }
 }
 
-async fn wait_for<F>(stub: &BunStub, within: Duration, predicate: F) -> bool
+async fn wait_for<F>(stub: &SandboxStub, within: Duration, predicate: F) -> bool
 where
-    F: Fn(&BunStub) -> bool,
+    F: Fn(&SandboxStub) -> bool,
 {
     let deadline = tokio::time::Instant::now() + within;
     while tokio::time::Instant::now() < deadline {
@@ -417,10 +196,10 @@ where
 // ── tests ───────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn an_anonymous_hosted_session_reserves_a_bun_workspace() {
+async fn an_anonymous_hosted_session_reserves_a_native_workspace() {
     let root = tempfile::tempdir().expect("sandbox root");
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some((&bun_url, Some(OUTER_TOKEN))));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
 
     let (status, value) = harness
         .create_session(
@@ -430,7 +209,7 @@ async fn an_anonymous_hosted_session_reserves_a_bun_workspace() {
                 "tools": [{
                     "type": "mcp",
                     "server_label": "deepwiki",
-                    "server_url": format!("{bun_url}/caller/mcp"),
+                    "server_url": format!("{sandbox_url}/caller/mcp"),
                 }]
             }),
         )
@@ -447,8 +226,11 @@ async fn an_anonymous_hosted_session_reserves_a_bun_workspace() {
 
     let reserves = stub.reserves.lock().clone();
     assert_eq!(reserves.len(), 1, "{reserves:?}");
-    assert_eq!(reserves[0].body["logicalEnvId"], json!(env_id));
-    assert_eq!(reserves[0].body["lazy"], json!(true));
+    assert_eq!(
+        reserves[0].path,
+        format!("/v1/sandboxes/{}", SandboxStub::sandbox_id_for(&env_id))
+    );
+    assert_eq!(reserves[0].body["profile"], json!("default"));
     assert_eq!(
         reserves[0].authorization,
         Some(format!("Bearer {OUTER_TOKEN}"))
@@ -462,19 +244,17 @@ async fn an_anonymous_hosted_session_reserves_a_bun_workspace() {
         .expect("binding row");
     assert_eq!(binding.logical_env_id, env_id);
     assert_eq!(binding.logical_id, "agent-hosted");
-    assert_eq!(binding.sandbox_id, BunStub::sandbox_id_for(&env_id));
+    assert_eq!(binding.sandbox_id, SandboxStub::sandbox_id_for(&env_id));
     assert_eq!(
         binding.workspace_path,
-        root.path()
-            .join(&binding.sandbox_id)
-            .join("workspace")
+        SandboxStub::workspace_path_for(&binding.sandbox_id)
             .to_string_lossy()
             .into_owned()
     );
     assert_eq!(binding.last_run_id, None);
 
     // The session projection exposes the booked workspace so a client can read
-    // tool output without guessing the Bun-internal layout.
+    // tool output without guessing the service-internal layout.
     assert_eq!(value["sandbox"]["logicalEnvId"], json!(env_id));
     assert_eq!(value["sandbox"]["sandboxId"], json!(binding.sandbox_id));
     assert_eq!(
@@ -507,7 +287,7 @@ async fn an_anonymous_hosted_session_reserves_a_bun_workspace() {
 
     let (status, fetched) = harness.get_session("agent-hosted").await;
     assert_eq!(status, StatusCode::OK, "{fetched}");
-    assert_eq!(fetched["sandbox"]["state"], "cold");
+    assert_eq!(fetched["sandbox"]["state"], "ready");
     assert_eq!(fetched["sandbox"]["sandboxId"], json!(binding.sandbox_id));
     assert_eq!(
         fetched["sandbox"]["workspacePath"],
@@ -531,7 +311,7 @@ async fn an_anonymous_hosted_session_reserves_a_bun_workspace() {
     assert_eq!(listed["cwd"], listed["sandbox"]["workspacePath"]);
     assert_eq!(listed["cwd"], value["cwd"], "三个投影同一 cwd: {listed}");
 
-    let workspace_path = format!("/sandboxes/{env_id}/mcp");
+    let workspace_path = format!("/v1/sandboxes/{}/mcp", binding.sandbox_id);
     // The gateway issues `tools/list` right after each handshake; waiting only
     // for the handshake races with that follow-up call on slow (Windows) hosts.
     assert!(
@@ -571,10 +351,10 @@ async fn an_anonymous_hosted_session_reserves_a_bun_workspace() {
 }
 
 #[tokio::test]
-async fn an_explicit_environment_id_reuses_the_same_bun_binding() {
+async fn an_explicit_environment_id_reuses_the_same_sandbox_binding() {
     let root = tempfile::tempdir().expect("sandbox root");
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some((&bun_url, Some(OUTER_TOKEN))));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
 
     let (status, first) = harness
         .create_session(
@@ -604,9 +384,11 @@ async fn an_explicit_environment_id_reuses_the_same_bun_binding() {
     assert_eq!(second["environment"]["id"], json!(env_id));
 
     let reserves = stub.reserves.lock().clone();
-    assert_eq!(reserves.len(), 2, "{reserves:?}");
-    assert_eq!(reserves[1].body["logicalEnvId"], json!(env_id));
-    assert_eq!(reserves[1].body["lazy"], json!(true));
+    assert_eq!(
+        reserves.len(),
+        1,
+        "an explicit environment id restarts the bound sandbox without re-registering"
+    );
     let reused = harness
         .store
         .swarm_get_binding(&env_id)
@@ -619,10 +401,10 @@ async fn an_explicit_environment_id_reuses_the_same_bun_binding() {
 }
 
 #[tokio::test]
-async fn an_unknown_environment_id_is_diagnosable_and_never_reaches_bun() {
+async fn an_unknown_environment_id_is_diagnosable_and_never_reaches_the_service() {
     let root = tempfile::tempdir().expect("sandbox root");
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some((&bun_url, Some(OUTER_TOKEN))));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
 
     let (status, value) = harness
         .create_session(
@@ -648,8 +430,8 @@ async fn an_unknown_environment_id_is_diagnosable_and_never_reaches_bun() {
 #[tokio::test]
 async fn a_caller_workspace_label_is_a_real_duplicate_conflict() {
     let root = tempfile::tempdir().expect("sandbox root");
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some((&bun_url, Some(OUTER_TOKEN))));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
 
     let (status, value) = harness
         .create_session(
@@ -659,7 +441,7 @@ async fn a_caller_workspace_label_is_a_real_duplicate_conflict() {
                 "tools": [{
                     "type": "mcp",
                     "server_label": "workspace",
-                    "server_url": format!("{bun_url}/caller/mcp"),
+                    "server_url": format!("{sandbox_url}/caller/mcp"),
                 }]
             }),
         )
@@ -676,7 +458,7 @@ async fn a_caller_workspace_label_is_a_real_duplicate_conflict() {
 }
 
 #[tokio::test]
-async fn a_hosted_session_without_a_bun_bridge_fails_diagnosably() {
+async fn a_hosted_session_without_a_sandbox_service_fails_diagnosably() {
     let harness = Harness::new(None);
     let (status, value) = harness
         .create_session(
@@ -693,10 +475,10 @@ async fn a_hosted_session_without_a_bun_bridge_fails_diagnosably() {
 }
 
 #[tokio::test]
-async fn a_none_environment_never_calls_the_bun_bridge() {
+async fn a_none_environment_never_calls_the_sandbox_service() {
     let root = tempfile::tempdir().expect("sandbox root");
-    let (bun_url, stub) = start_bun_stub(root.path().to_path_buf()).await;
-    let harness = Harness::new(Some((&bun_url, Some(OUTER_TOKEN))));
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
 
     let (status, value) = harness
         .create_session("agent-none", json!({ "environment": { "type": "none" } }))
@@ -729,7 +511,7 @@ async fn a_none_environment_never_calls_the_bun_bridge() {
     let (status, deleted) = harness.delete_session("agent-none").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(deleted["deleted"], true);
-    assert!(stub.closes.lock().is_empty());
+    assert!(stub.stops.lock().is_empty());
     assert!(stub.reserves.lock().is_empty());
     assert!(stub.mcp.lock().is_empty());
 }
@@ -738,20 +520,26 @@ async fn a_none_environment_never_calls_the_bun_bridge() {
 mod lifecycle_tests;
 
 #[tokio::test]
-async fn a_bridge_rejection_is_mapped_to_upstream_unavailable() {
+async fn a_sandbox_service_rejection_is_mapped_to_upstream_unavailable() {
     let reject = Router::new().route(
-        "/v1/sandboxes",
-        post(|| async {
+        "/v1/sandboxes/{id}",
+        put(|| async {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                [(header::CONTENT_TYPE, "application/json")],
-                json!({"error": {"code": "bindings_invalid", "message": "disk"}}).to_string(),
+                [(header::CONTENT_TYPE, "application/problem+json")],
+                json!({
+                    "type": "urn:peri:sandbox:problem:bindings_invalid",
+                    "title": "Internal Server Error",
+                    "status": 500,
+                    "detail": "disk"
+                })
+                .to_string(),
             )
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind rejecting bridge");
+        .expect("bind rejecting sandbox service");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
         let _ = axum::serve(listener, reject).await;

@@ -5,12 +5,11 @@
 //! identity, workspace path and MCP URL are private bridge facts and never
 //! enter these projections (`design §4.6`).
 //!
-//! `status` is projected from the Bun bridge observation; the durable binding
+//! `status` is projected from the sandbox service observation; the durable binding
 //! row is only the identity. The official vocabulary is internally
 //! inconsistent, so the gateway uses one mapping: a reservation that never ran
 //! or a start is `pending`, a running sandbox is `ready`, a closing/stopped
-//! sandbox or an idle-reclaimed reservation (one that kept its `runId`) is
-//! `suspended`, and a provider failure is `failed`.
+//! sandbox is `suspended`, and a provider failure is `failed`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

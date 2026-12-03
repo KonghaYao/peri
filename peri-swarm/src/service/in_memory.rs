@@ -208,8 +208,8 @@ impl SwarmService for InMemorySwarmService {
         .await?;
         let model = self.resolve_model(resolved.model.as_deref())?;
         let now = peri_time::now_utc_rfc3339();
-        // The fake records the requested environment but never contacts Bun;
-        // hosted allocation and workspace injection are actor behavior.
+        // The fake records the requested environment but never contacts the
+        // sandbox service; hosted allocation and workspace injection are actor behavior.
         let environment = match command.environment {
             EnvironmentKind::None => EnvironmentRef::none(),
             EnvironmentKind::OpenAiHosted => EnvironmentRef {
