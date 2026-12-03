@@ -305,7 +305,7 @@ async fn kill_during_tool_marks_unknown_side_effects() {
         .await
         .expect("宿主必须收到 tool/task 并开始执行");
     assert!(
-        runtime.kill_run(&started.run_id),
+        runtime.kill_run(&started.run_id).accepted(),
         "进行中的 run 必须可被 kill"
     );
 

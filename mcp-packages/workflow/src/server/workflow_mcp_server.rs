@@ -382,19 +382,11 @@ impl WorkflowMcpServer {
             Err(error) => return DispatchOutcome::tool_err(error),
         };
         if let Some(agent_id) = agent_id {
-            let killed = runtime.kill_agent(run_id, agent_id).await;
-            return DispatchOutcome::tool_ok(if killed {
-                format!("Agent {agent_id} in workflow run '{run_id}' killed.")
-            } else {
-                format!("No active agent {agent_id} in workflow run '{run_id}'.")
-            });
+            let settlement = runtime.kill_agent(run_id, agent_id).await;
+            return encode_json(&settlement, "workflow kill settlement");
         }
-        let killed = runtime.kill_run(run_id);
-        DispatchOutcome::tool_ok(if killed {
-            format!("Workflow run '{run_id}' killed.")
-        } else {
-            format!("Workflow run '{run_id}' not found.")
-        })
+        let settlement = runtime.kill_run(run_id);
+        encode_json(&settlement, "workflow kill settlement")
     }
 
     /// `WorkflowAgentResult`：调用授权 + 单次终态提交（幂等）。

@@ -21,7 +21,7 @@ Workflow 内核持有编排状态，MCP handler 把它映射为工具、资源�
 1. Node 引擎通过 `agent/task` 或 `tool/task` 发布任务。运行内核先在 `(runId, taskId)` 下记录 published 并更新事件流，再发通知。通知仅作唤醒，消费者在建立订阅后先读基线。
 2. 消费者重读资源，对待处理项使用稳定 `claimId`。实例在同一临界区检查容量、归属与任务状态，将唯一认领推进到 executing。脚本工具与 Agent 任务同表，Agent 并发槽只计 Agent。
 3. Agent 任务交给会话的 Workflow Agent 执行器；脚本工具任务用有效名和对象参数进入规范执行管线。结果先提交任务表，随后经 `agent/result` 或 `tool/result` 让 Node 的对应 promise 结算。失败重投同一份结果，避免再次执行业务。
-4. kill 与回填竞争时，以首先提交的终态为准。关机先拒绝新增 run，取消或排空已登记工作，保留回填通道直至结算。运行内核、任务账本与客户端进程的生命期分别处理，协议不承诺跨进程的恰好一次执行。
+4. kill 与回填竞争时，以首先提交的终态为准。`WorkflowKill` 返回结构化结算回执（`KillSettlement`：`accepted` / `alreadyTerminal` / `notFound` / `cancelledTaskIds` / `registrySignaled` / `unknownSideEffects` / `message`）。`accepted` 表示命中了运行中的 run 或取消了未终态任务，不等于副作用已全部排空。ACP `workflow/kill_run` / `kill_agent` 映射 `killed` ← `accepted`，并附带 `settlement`。关机先拒绝新增 run，取消或排空已登记工作，保留回填通道直至结算。运行内核、任务账本与客户端进程的生命期分别处理，协议不承诺跨进程的恰好一次执行。
 
 ## 补读与交付
 

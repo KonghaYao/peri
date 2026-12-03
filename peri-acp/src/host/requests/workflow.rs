@@ -11,7 +11,8 @@
 //!
 //! 工具面契约（工具名 / 参数 / 文本口径）由 `mcp-packages/workflow` 单一定义，
 //! 本文件只做协议映射与文本解读，解读集中在两个 `*_from_*` 函数：
-//! - `WorkflowKill { runId, agentId? }` → 命中文本以 `killed.` 结尾；
+//! - `WorkflowKill { runId, agentId? }` → JSON `KillSettlement.accepted`，或兼容
+//!   旧文本以 `killed.` 结尾；
 //! - `Workflow { resumeFromRunId }` → 启动消息含 `run_id: <uuid>` 行
 //!   （`peri-workflow` 的 `WorkflowStartOutcome::message`）。
 //!
@@ -66,9 +67,21 @@ fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, AcpError> {
         .ok_or_else(|| AcpError::new(-32602, format!("missing {key}")))
 }
 
-/// `WorkflowKill` 工具结果文本 → 是否命中（工具契约见文件头注释）。
+/// `WorkflowKill` 工具结果 → 是否命中（工具契约见文件头注释）。
 fn killed_from_tool_text(text: &str) -> bool {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        if let Some(accepted) = value.get("accepted").and_then(Value::as_bool) {
+            return accepted;
+        }
+    }
     text.trim_end().ends_with("killed.")
+}
+
+/// Prefer the structured kill settlement when the tool returned JSON.
+fn settlement_from_tool_text(text: &str) -> Option<Value> {
+    let value = serde_json::from_str::<Value>(text).ok()?;
+    value.get("accepted")?;
+    Some(value)
 }
 
 /// `Workflow` 启动消息 → 新 run id（工具契约见文件头注释）。
@@ -137,7 +150,10 @@ pub(super) async fn handle_kill_agent(
     } else {
         warn!(run_id, agent_id, "Workflow agent kill failed (not found)");
     }
-    Ok(json!({ "killed": killed }))
+    Ok(match settlement_from_tool_text(&text) {
+        Some(settlement) => json!({ "killed": killed, "settlement": settlement }),
+        None => json!({ "killed": killed }),
+    })
 }
 
 /// 终止整个 run（`WorkflowKill { runId }`）。
@@ -166,7 +182,10 @@ pub(super) async fn handle_kill_run(
     } else {
         warn!(run_id, "Workflow run kill failed (not found)");
     }
-    Ok(json!({ "killed": killed }))
+    Ok(match settlement_from_tool_text(&text) {
+        Some(settlement) => json!({ "killed": killed, "settlement": settlement }),
+        None => json!({ "killed": killed }),
+    })
 }
 
 /// 恢复 run（设计 §6.3：内核完成 state/journal 读取与启动，ACP 不拼装参数）。

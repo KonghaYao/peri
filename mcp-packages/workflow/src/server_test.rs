@@ -823,7 +823,17 @@ async fn kill_tool_reports_missing_run_without_error_flag() {
         Some(true),
         "未命中不是工具级失败（幂等语义）"
     );
-    assert!(test_fixture::first_text(&result).contains("not found"));
+    let text = test_fixture::first_text(&result);
+    let settlement: serde_json::Value =
+        serde_json::from_str(&text).expect("WorkflowKill 必须返回结算 JSON");
+    assert_eq!(settlement["accepted"], false);
+    assert_eq!(settlement["notFound"], true);
+    assert!(
+        settlement["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("not found")),
+        "{text}"
+    );
 
     pair.shutdown().await;
 }
@@ -870,10 +880,16 @@ async fn kill_rejects_string_agent_id_without_killing_the_run() {
     )
     .await;
     assert_ne!(killed.is_error, Some(true));
+    let killed_text = test_fixture::first_text(&killed);
+    let settlement: serde_json::Value =
+        serde_json::from_str(&killed_text).expect("WorkflowKill 必须返回结算 JSON");
+    assert_eq!(settlement["accepted"], true);
+    assert_eq!(settlement["agentId"], 3);
     assert!(
-        test_fixture::first_text(&killed).contains("Agent 3 in workflow run 'run-kill' killed."),
-        "整数 agentId 必须走单 agent kill: {}",
-        test_fixture::first_text(&killed)
+        settlement["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Agent 3 in workflow run 'run-kill' killed.")),
+        "整数 agentId 必须走单 agent kill: {killed_text}"
     );
     assert_eq!(
         runtime

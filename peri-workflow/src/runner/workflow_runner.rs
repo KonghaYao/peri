@@ -9,6 +9,17 @@ use super::{
 
 pub(super) const START_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Outcome of asking the engine to cancel one pending agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentKillOutcome {
+    /// Pending agent cancel channel was signaled.
+    Signaled,
+    /// Active RPC channel exists for the run, but this agent id was not pending.
+    IdleOnActiveRun,
+    /// No active RPC channel for the run.
+    RunNotActive,
+}
+
 // ─── agent/task 发布面（P6：Node → 宿主任务发布）──────────────────
 
 /// `agent/task` 的发布结果（wire 侧视角；design §5.2 第 1 条）。
@@ -382,13 +393,17 @@ impl WorkflowRunner {
     ///
     /// 通过 `active_channels` 找到该 run 的 RpcChannel，
     /// 再通过 `pending_agents` 找到对应 agent 的 cancel 通道。
-    /// 返回 `true` 表示成功杀死，`false` 表示 agent 不存在。
+    /// 区分「run 无活跃信道」与「run 仍在但该 agent 未挂起」，避免结算回执把
+    /// idle agent 误标为 `notFound`。
     #[must_use]
-    pub async fn kill_agent(&self, run_id: &str, agent_id: u64) -> bool {
-        if let Some(channel) = self.active_channels.get(run_id) {
-            channel.kill_agent(run_id, agent_id).await
+    pub async fn kill_agent(&self, run_id: &str, agent_id: u64) -> AgentKillOutcome {
+        let Some(channel) = self.active_channels.get(run_id) else {
+            return AgentKillOutcome::RunNotActive;
+        };
+        if channel.kill_agent(run_id, agent_id).await {
+            AgentKillOutcome::Signaled
         } else {
-            false
+            AgentKillOutcome::IdleOnActiveRun
         }
     }
 

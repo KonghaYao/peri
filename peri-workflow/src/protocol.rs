@@ -50,6 +50,35 @@ pub struct WorkflowKillParams {
     pub run_id: String,
 }
 
+/// Structured settlement returned by `WorkflowKill` / runtime kill paths (#495).
+///
+/// `accepted` means this call stopped a live run and/or cancelled unsettled tasks.
+/// Accepted is **not** the same as “all side effects have fully drained”.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillSettlement {
+    pub accepted: bool,
+    /// Registry held a non-running archived record that was cleaned up.
+    pub already_terminal: bool,
+    /// No registry record and no tasks cancelled.
+    pub not_found: bool,
+    pub cancelled_task_ids: Vec<String>,
+    /// Registry kill channel was signaled for a still-running **run** kill.
+    /// Agent kill never sets this (engine pending-agent cancel ≠ registry).
+    pub registry_signaled: bool,
+    pub unknown_side_effects: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<u64>,
+    pub message: String,
+}
+
+impl KillSettlement {
+    #[must_use]
+    pub fn accepted(&self) -> bool {
+        self.accepted
+    }
+}
+
 // ─── Agent 回调协议类型（3.0 批 2 波 1 迁入 peri-acp-types）──────────
 //
 // `AgentRunParams` / `AgentRunResult` / `Usage` / `ProgressEvent` 为协议纯类型，

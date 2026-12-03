@@ -38,6 +38,8 @@ pub(crate) use limits::RunLimitState;
 
 pub use peri_acp_types::workflow::AgentExecutor;
 
+pub use workflow_runner::AgentKillOutcome;
+
 pub use workflow_runner::AgentTaskPublish;
 
 pub use workflow_runner::AgentTaskSink;
