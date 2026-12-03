@@ -822,32 +822,70 @@ impl WorkflowRuntime {
         })
     }
 
-    /// 终止 run（任务表取消 + registry kill），返回是否命中**运行中**的 run。
+    /// 终止 run（任务表取消 + registry kill），返回结算回执。
     ///
     /// 顺序固定：先在任务表内置 kill 栅栏并取消全部未终态任务（含并发到达的发布），
     /// 再向 registry 发 kill——kill 生效前发布的迟到任务命中栅栏，不逃逸出本轮 kill。
-    /// 已完成 run（仅在 registry 留档）返回 `false`（不是「终止了运行中的 run」）。
-    pub fn kill_run(&self, run_id: &str) -> bool {
-        let cancelled = self
+    /// `accepted` 仅表示命中了运行中的 run 和/或取消了未终态任务；已完成留档清理
+    /// 记为 `already_terminal`，不得把「请求已受理」等同于副作用已全部排空。
+    pub fn kill_run(&self, run_id: &str) -> crate::protocol::KillSettlement {
+        let cancelled_task_ids = self
             .tasks
             .cancel_run(run_id, Some("workflow run killed".into()));
-        let registry_killed = self.registry.kill(run_id).unwrap_or(false);
-        !cancelled.is_empty() || registry_killed
+        let unknown_side_effects = self.tasks.run_unknown_side_effects(run_id);
+        let (registry_signaled, already_terminal, not_found) = match self.registry.kill(run_id) {
+            Ok(true) => (true, false, false),
+            Ok(false) => (false, true, false),
+            Err(_) => (false, false, true),
+        };
+        let accepted = !cancelled_task_ids.is_empty() || registry_signaled;
+        let message = if accepted {
+            format!("Workflow run '{run_id}' killed.")
+        } else if already_terminal {
+            format!("Workflow run '{run_id}' already terminal.")
+        } else {
+            format!("Workflow run '{run_id}' not found.")
+        };
+        crate::protocol::KillSettlement {
+            accepted,
+            already_terminal: already_terminal && !accepted,
+            not_found: not_found && !accepted,
+            cancelled_task_ids,
+            registry_signaled,
+            unknown_side_effects,
+            agent_id: None,
+            message,
+        }
     }
 
-    /// 终止单个 agent（任务表取消 + 引擎 kill），返回是否命中。
+    /// 终止单个 agent（任务表取消 + 引擎 kill），返回结算回执。
     ///
     /// 与 [`Self::kill_run`] 同一条路径：先置 agent 级 kill 栅栏并取消该 agent 的
     /// 未终态任务，再向引擎发 kill（design §5.3「单 agent kill 与 run kill 走同一
     /// 任务表与取消句柄路径」）。
     #[must_use]
-    pub async fn kill_agent(&self, run_id: &str, agent_id: u64) -> bool {
-        let cancelled = !self
-            .tasks
-            .cancel_agent(run_id, agent_id, Some(format!("agent {agent_id} killed")))
-            .is_empty();
+    pub async fn kill_agent(&self, run_id: &str, agent_id: u64) -> crate::protocol::KillSettlement {
+        let cancelled_task_ids =
+            self.tasks
+                .cancel_agent(run_id, agent_id, Some(format!("agent {agent_id} killed")));
+        let unknown_side_effects = self.tasks.run_unknown_side_effects(run_id);
         let engine = self.runner.kill_agent(run_id, agent_id).await;
-        cancelled || engine
+        let accepted = !cancelled_task_ids.is_empty() || engine;
+        let message = if accepted {
+            format!("Agent {agent_id} in workflow run '{run_id}' killed.")
+        } else {
+            format!("No active agent {agent_id} in workflow run '{run_id}'.")
+        };
+        crate::protocol::KillSettlement {
+            accepted,
+            already_terminal: false,
+            not_found: !accepted,
+            cancelled_task_ids,
+            registry_signaled: engine,
+            unknown_side_effects,
+            agent_id: Some(agent_id),
+            message,
+        }
     }
 
     /// 恢复已完成的 workflow（GAP-04）：读 state.json 以 `resume_from` 重启。

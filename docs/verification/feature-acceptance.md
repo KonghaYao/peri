@@ -138,7 +138,7 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-WORKFLOW-001 | 源码存在 | [契约](../design/30-workflow.md) | [源码](../../peri-workflow/src)；缺口：Workflow 执行的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-WORKFLOW-002 | 源码存在 | [契约](../design/30-workflow.md) | [源码](../../peri-workflow/src)；缺口：Workflow 委派的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-WORKFLOW-003 | 源码存在 | [契约](../design/30-workflow.md) | [源码](../../peri-workflow/src)；缺口：Workflow 状态的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
-| F-WORKFLOW-004 | 源码存在 | [契约](../design/30-workflow.md) | [源码](../../peri-workflow/src)；缺口：Workflow 取消的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
+| F-WORKFLOW-004 | 源码存在 | [契约](../design/30-workflow.md) · [MCP 结算](../design/31-workflow-mcp.md) | [源码](../../peri-workflow/src)；`KillSettlement` 单元/MCP/ACP 映射已覆盖（#495 结算回执切片）；缺口：完整取消竞态矩阵与预算恢复仍待对账 | 未复验 |
 | F-WORKFLOW-005 | 源码存在 | [契约](../design/30-workflow.md) | [源码](../../peri-workflow/src)；缺口：Workflow 恢复的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-WORKFLOW-006 | 源码存在 | [契约](../design/30-workflow.md) | [源码](../../peri-workflow/src)；缺口：Workflow 进度的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-WORKFLOW-007 | 源码存在 | [契约](../design/30-workflow.md) | [源码](../../peri-workflow/src)；缺口：Workflow MCP的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |

@@ -404,10 +404,14 @@ async fn workflow_pool_fixture(
 ///
 /// 迁移前按会话 registry 断言；迁移后 ACP 侧保证：①调用落在**请求 sessionId
 /// 对应会话的池**上；②参数只带 `runId`（run 级 kill 不得扩成单 agent kill）；
-/// ③命中文本以 `killed.` 结尾 ⇒ `killed:true`；④池不可用如实报错。
+/// ③JSON `accepted` 或旧文本以 `killed.` 结尾 ⇒ `killed:true`；④池不可用如实报错。
 #[tokio::test]
 async fn test_kill_run_maps_pool_reply_to_killed() {
-    let fixture = workflow_pool_fixture(Ok("Workflow run 'run-b' killed."), Ok("[]")).await;
+    let fixture = workflow_pool_fixture(
+        Ok(r#"{"accepted":true,"alreadyTerminal":false,"notFound":false,"cancelledTaskIds":["t-1"],"registrySignaled":true,"unknownSideEffects":false,"message":"Workflow run 'run-b' killed."}"#),
+        Ok("[]"),
+    )
+    .await;
     let mut sessions = fixture.sessions;
     let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
 
@@ -422,6 +426,7 @@ async fn test_kill_run_maps_pool_reply_to_killed() {
     .await
     .unwrap();
     assert_eq!(resp["killed"], true);
+    assert_eq!(resp["settlement"]["accepted"], true);
     assert_eq!(
         fixture.pool.calls(),
         vec![(
@@ -432,10 +437,10 @@ async fn test_kill_run_maps_pool_reply_to_killed() {
         "kill_run 应只带 runId 调用池内 workflow 实例的 WorkflowKill"
     );
 
-    // 未命中（run 不在该会话实例的 registry）→ 工具级文本，killed:false
-    fixture
-        .pool
-        .set_tool_reply(Ok("Workflow run 'run-a' not found."));
+    // 未命中（run 不在该会话实例的 registry）→ 结算 JSON，killed:false
+    fixture.pool.set_tool_reply(Ok(
+        r#"{"accepted":false,"alreadyTerminal":false,"notFound":true,"cancelledTaskIds":[],"registrySignaled":false,"unknownSideEffects":false,"message":"Workflow run 'run-a' not found."}"#,
+    ));
     let resp = crate::host::requests::handle_request(
         "workflow/kill_run",
         &json!({ "sessionId": fixture.sid, "runId": "run-a" }),
@@ -446,6 +451,7 @@ async fn test_kill_run_maps_pool_reply_to_killed() {
     .await
     .unwrap();
     assert_eq!(resp["killed"], false);
+    assert_eq!(resp["settlement"]["notFound"], true);
 
     // 池不可用（实例未连接等）→ -32603，文本如实透传
     fixture
@@ -669,8 +675,11 @@ async fn test_list_runs_without_pool_is_empty() {
 /// 参数逐字透传（含 agentId），缺失/不存在的 session 如实报错、不触达池。
 #[tokio::test]
 async fn test_kill_agent_maps_pool_reply_to_killed() {
-    let fixture =
-        workflow_pool_fixture(Ok("Agent 3 in workflow run 'run-x' killed."), Ok("[]")).await;
+    let fixture = workflow_pool_fixture(
+        Ok(r#"{"accepted":true,"alreadyTerminal":false,"notFound":false,"cancelledTaskIds":["t-1"],"registrySignaled":true,"unknownSideEffects":false,"agentId":3,"message":"Agent 3 in workflow run 'run-x' killed."}"#),
+        Ok("[]"),
+    )
+    .await;
     let mut sessions = fixture.sessions;
     let transport: Arc<dyn crate::transport::AcpTransport> = Arc::new(MockTransport::default());
 
@@ -695,10 +704,10 @@ async fn test_kill_agent_maps_pool_reply_to_killed() {
         "kill_agent 应带 runId + agentId 调用池内实例"
     );
 
-    // 无该 agent 的活跃通道 → 工具级文本，killed:false（不报错）
-    fixture
-        .pool
-        .set_tool_reply(Ok("No active agent 3 in workflow run 'run-x'."));
+    // 无该 agent 的活跃通道 → 结算 JSON，killed:false（不报错）
+    fixture.pool.set_tool_reply(Ok(
+        r#"{"accepted":false,"alreadyTerminal":false,"notFound":true,"cancelledTaskIds":[],"registrySignaled":false,"unknownSideEffects":false,"agentId":3,"message":"No active agent 3 in workflow run 'run-x'."}"#,
+    ));
     let resp = crate::host::requests::handle_request(
         "workflow/kill_agent",
         &json!({ "sessionId": fixture.sid, "runId": "run-x", "agentId": 3 }),
@@ -709,6 +718,7 @@ async fn test_kill_agent_maps_pool_reply_to_killed() {
     .await
     .unwrap();
     assert_eq!(resp["killed"], false);
+    assert_eq!(resp["settlement"]["notFound"], true);
 
     // 缺失 agentId → -32602，且不触达池
     let err = crate::host::requests::handle_request(

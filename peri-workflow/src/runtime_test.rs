@@ -479,7 +479,9 @@ fn kill_run_only_reports_running_runs_as_killed() {
     let run_id = uuid::Uuid::now_v7().to_string();
 
     // 未登记的 run：不算命中。
-    assert!(!runtime.kill_run(&run_id));
+    let missing = runtime.kill_run(&run_id);
+    assert!(!missing.accepted());
+    assert!(missing.not_found);
 
     // 已完成（仅留档）的 run：记录被移除，但不得报告「终止了运行中的 run」。
     let _ = runtime.registry().reserve(crate::registry::WorkflowRun {
@@ -491,9 +493,14 @@ fn kill_run_only_reports_running_runs_as_killed() {
         child_handle: None,
         kill_tx: None,
     });
+    let terminal = runtime.kill_run(&run_id);
     assert!(
-        !runtime.kill_run(&run_id),
+        !terminal.accepted(),
         "已完成 run 不得报告为「终止了运行中的 run」"
+    );
+    assert!(
+        terminal.already_terminal,
+        "已完成留档清理必须标记 already_terminal"
     );
 }
 
@@ -532,7 +539,10 @@ fn kill_run_fences_run_tasks_before_registry_kill() {
         },
     );
 
-    assert!(runtime.kill_run(&run_id), "运行中的 run 必须报告命中");
+    assert!(
+        runtime.kill_run(&run_id).accepted(),
+        "运行中的 run 必须报告命中"
+    );
     assert!(
         runtime.tasks().active().is_empty(),
         "kill 必须先经由任务表取消全部未终态任务"

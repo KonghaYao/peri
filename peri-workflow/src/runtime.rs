@@ -56,6 +56,8 @@ pub use workflow_runtime::RunExecutionBudget;
 
 pub use workflow_runtime::WorkflowRuntime;
 
+pub use crate::protocol::KillSettlement;
+
 #[cfg(test)]
 #[path = "runtime_test.rs"]
 mod tests;
