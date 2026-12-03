@@ -1,14 +1,11 @@
-//! 旧 settings 的**只读**解析（`PERI_SANDBOX_SETTINGS`，默认
+//! settings 的只读解析（`PERI_SANDBOX_SETTINGS`，默认
 //! `~/.peri-sandbox/settings.json`）。
 //!
-//! schema 与 Bun `instance/options.ts` 的 `settingsSchema`（strictObject）一致：
-//! `periPath`/`periSha256` 必填，未知键拒绝。原生模式不写新键、不生成默认文件；
-//! `periPath`/`periSha256` 只在后续的「外置基线」worker 模式里使用，S1 只证明
-//! 旧文件读得懂、读不懂时报明确错误。
+//! 拒绝未知键。旧文件若包含 `periPath` 与 `periSha256`，仍校验字段格式。
+//! 原生 worker 使用服务自身的二进制，因此这两个字段可以省略。
 //!
-//! 与 Bun 的差异（S1 有意为之）：默认路径缺失时不合成默认 settings，而是报告
-//! `absent`；`sandboxesRoot` 只校验形状，不要求存在——原生服务的根目录以
-//! `PERI_SWARM_SANDBOXES_ROOT` 为准，这个字段不参与守护进程启动。
+//! 默认路径缺失时报告 `absent`。`sandboxesRoot` 只校验形状，原生服务使用
+//! `PERI_SWARM_SANDBOXES_ROOT` 指定的数据根。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -45,10 +42,6 @@ pub struct Profile {
 pub struct Settings {
     /// 单实例沙箱根（本 crate 不使用，只校验形状）。
     pub sandboxes_root: PathBuf,
-    /// 外置 Peri 可执行文件。
-    pub peri_path: PathBuf,
-    /// 外置 Peri 的 sha256（64 位小写 hex）。
-    pub peri_sha256: String,
     /// 默认 profile 名。
     pub default_profile: Option<String>,
     /// systemd unit 前缀。
@@ -66,7 +59,7 @@ pub struct Settings {
 pub enum SettingsSource {
     /// 读到并解析成功。
     File,
-    /// 默认路径不存在（Bun 在此合成默认值；原生 S1 只报告缺失）。
+    /// 默认路径不存在。
     Absent,
 }
 
@@ -165,7 +158,7 @@ pub fn load(path: &Path, explicit: bool) -> Result<SettingsReport, SwarmError> {
     })
 }
 
-/// 解析环境变量并读取 settings；供 `doctor` 使用。
+/// 解析环境变量并读取 settings。
 pub fn load_from_env() -> Result<SettingsReport, SwarmError> {
     let value = std::env::var(SETTINGS_ENV).ok();
     load_from_value(value.as_deref(), home_dir().as_deref())
@@ -198,9 +191,10 @@ fn parse_settings(value: &Value) -> Result<Settings, String> {
         ],
     )?;
     let sandboxes_root = absolute_path_field(object, "sandboxesRoot")?;
-    let peri_path = absolute_path_field(object, "periPath")?;
-    let peri_sha256 = required_string(object, "periSha256")?;
-    if !is_sha256_hex(peri_sha256) {
+    if object.contains_key("periPath") {
+        absolute_path_field(object, "periPath")?;
+    }
+    if optional_string(object, "periSha256")?.is_some_and(|value| !is_sha256_hex(value)) {
         return Err("periSha256 must be 64 lowercase hex characters".to_owned());
     }
     let default_profile = optional_string(object, "defaultProfile")?;
@@ -243,8 +237,6 @@ fn parse_settings(value: &Value) -> Result<Settings, String> {
     }
     Ok(Settings {
         sandboxes_root,
-        peri_path,
-        peri_sha256: peri_sha256.to_owned(),
         default_profile: default_profile.map(str::to_owned),
         unit_prefix: unit_prefix.map(str::to_owned),
         profiles,

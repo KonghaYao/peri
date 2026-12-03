@@ -4,6 +4,8 @@
 
 `peri-sandbox` 同时是 `@peri-code/sdk/sandbox` 的官方 adapter 实现。`createPeriSandboxAdapter()` 返回结构化满足 `SandboxAdapter` 契约的对象，由宿主注入 `SandboxManager`；`peri-sandbox` 不 import SDK 类型，兼容性由 SDK 侧测试保证。adapter 是 SDK 与具体 sandbox 实现之间的交界：SDK 只定义契约与按 `sandboxId` 的资源注册表，进程、workspace 与 MCP descriptor 由本包产生。
 
+本 npm 包提供本地 SDK adapter 和 `peri-sandbox run` 命令。Peri Swarm 使用独立的 Rust 沙箱服务，由 `peri-sandbox serve` 启动。 [Rust 服务部署](https://github.com/KonghaYao/peri/blob/main/peri-sandbox-service/README.md)
+
 > 开发预览。macOS 使用 SRT + 进程组；Linux 默认使用 `systemd-run` transient unit 保留 cgroup 的 CPU/内存/进程数限制，也可用 `PERI_SANDBOX_PROVIDER=process-group` 在容器内以进程组运行（无 cgroup 限制）。适用于本机开发隔离，不是生产级多租户安全边界。
 
 Sandbox provider 启动 workspace MCP 时会传入 `--workspace <物理路径> --confine-to-workspace`。
@@ -315,7 +317,6 @@ ready -> stopping -> closed
 7. `status()` 只描述生命周期，不读取 workspace。`close()` 后 `state === "closed"` 且 `endpointActive === false`；`mcpUrl`/`runtime.pid`/路径字段是历史值，不能用于重连。
 
 `SandboxState` 联合还包含 `starting` 与 `stopped`；当前启动路径不会把未就绪的实例交给调用方。
-以上是 `startSandbox()` 管理的单次实例契约；多实例的逻辑预留与空闲回收由 Rust `peri-sandbox-service`（`peri-sandbox serve`）承担，见仓库内 `docs/design/60-swarm-host.md`（不在 tarball 内）。
 
 ## API
 
@@ -531,7 +532,7 @@ settings 的最小合法形状（四个顶层字段必填；`profiles` 中这个
 
 profile 内必填 `runtimeReadPaths`、`memoryMax`、`tasksMax`、`cpuQuota`；`allowedDomains` 可省略（默认空列表）。`allowedDomains` 只填域名，不支持 URL 或 `*`。`runtimeReadPaths` 必须存在且不能覆盖 `sandboxesRoot`。`memoryMax`、`tasksMax`、`cpuQuota` 只在 Linux 生效。SRT policy 在每次启动时重新生成，因此修改 profile 后需重启实例；同一 workspace 会在新 policy 下启动。
 
-`PERI_PATH`/settings 的 `periPath` 父目录**不会**由公共 policy 自动加入 `allowRead`：默认只放行 profile 的 `runtimeReadPaths`、SRT 包目录与可执行文件本身。若 `sandbox-exec` 需要搜索 `<dir>/peri` 的父目录（macOS 上执行任意布局的二进制都会遇到），调用方必须显式请求：`startSandbox({ allowPeriBinaryDirectory: true })` 会把 `dirname(periPath)` 合并进本次 profile 的 `runtimeReadPaths`（去重、保持规范化），也可以直接把该目录写进 profile 的 `runtimeReadPaths`。默认开发布局 `<repo>/target/debug/peri` 因此需要显式开启该选项或配置 profile 后才能启动；Swarm 链路是显式开启的调用方。
+`PERI_PATH`/settings 的 `periPath` 父目录**不会**由公共 policy 自动加入 `allowRead`：默认只放行 profile 的 `runtimeReadPaths`、SRT 包目录与可执行文件本身。若 `sandbox-exec` 需要搜索 `<dir>/peri` 的父目录（macOS 上执行任意布局的二进制都会遇到），调用方必须显式请求：`startSandbox({ allowPeriBinaryDirectory: true })` 会把 `dirname(periPath)` 合并进本次 profile 的 `runtimeReadPaths`（去重、保持规范化），也可以直接把该目录写进 profile 的 `runtimeReadPaths`。默认开发布局 `<repo>/target/debug/peri` 因此需要显式开启该选项或配置 profile 后才能启动。
 
 `settings.json` 中的路径必须是规范化绝对路径（示例中的 `/Users/you/...` 是占位符）：加载时不展开 `~`，写 `"~/.peri-sandbox/sandboxes"` 会因不是绝对路径而报 `invalid_options`。
 

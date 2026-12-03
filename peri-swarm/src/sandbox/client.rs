@@ -9,7 +9,7 @@
 //!   source of the live state; a `404` means the service lost the environment
 //!   and is reported as [`SandboxClientError::NotFound`].
 //! - `POST /v1/sandboxes/{sandboxId}/start` starts it, `POST .../stop` stops it
-//!   and `POST .../file`/`GET .../files` own the workspace file surface.
+//!   and `PUT .../file`/`GET .../files` own the workspace file surface.
 //! - the outer bearer token (when configured) is the only credential this
 //!   client holds; the inner sandbox token stays inside the service.
 //!
@@ -29,9 +29,10 @@ use crate::domain::{EnvironmentFilesWindow, OFFICIAL_WORKSPACE_ROOT};
 mod native;
 
 const RESERVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Session retrieve can return the persisted view without a live observation.
+const RETRIEVE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// 文件写入与列表的独立上限：列表要在服务内扫描，不能沿用 retrieve 的短超时。
 const FILE_TIMEOUT: Duration = Duration::from_secs(10);
-const SANDBOX_ID_HEX_LEN: usize = 32;
 
 /// Live state reported by the sandbox service.
 ///
@@ -230,15 +231,6 @@ pub fn is_valid_logical_env_id(value: &str) -> bool {
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-fn is_sandbox_id(value: &str) -> bool {
-    value.strip_prefix("sbx_").is_some_and(|hex| {
-        hex.len() == SANDBOX_ID_HEX_LEN
-            && hex
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
-}
-
 #[derive(Deserialize)]
 struct ErrorEnvelope {
     error: ErrorBody,
@@ -306,7 +298,7 @@ impl SandboxClient {
             return self.close(logical_env_id).await;
         }
         let url = self.native_url(&native::sandbox_id(logical_env_id), "")?;
-        self.send(self.http.delete(url), true).await?;
+        self.send(self.http.delete(url)).await?;
         Ok(())
     }
 
@@ -320,7 +312,12 @@ impl SandboxClient {
         &self,
         logical_env_id: &str,
     ) -> Result<SandboxObservation, SandboxClientError> {
-        self.observe_request(logical_env_id, None).await
+        self.native_observe(
+            logical_env_id,
+            &native::sandbox_id(logical_env_id),
+            RESERVE_TIMEOUT,
+        )
+        .await
     }
 
     /// 只接受属于持久绑定的完整观察，用于会话 retrieve。
@@ -330,20 +327,15 @@ impl SandboxClient {
         sandbox_id: &str,
         workspace_path: &str,
     ) -> Result<SandboxObservation, SandboxClientError> {
-        self.observe_request(logical_env_id, Some((sandbox_id, workspace_path)))
-            .await
-    }
-
-    async fn observe_request(
-        &self,
-        logical_env_id: &str,
-        expected_identity: Option<(&str, &str)>,
-    ) -> Result<SandboxObservation, SandboxClientError> {
-        let id = expected_identity.map_or_else(
-            || native::sandbox_id(logical_env_id),
-            |(id, _)| id.to_owned(),
-        );
-        self.native_observe(logical_env_id, &id).await
+        let observation = self
+            .native_observe(logical_env_id, sandbox_id, RETRIEVE_TIMEOUT)
+            .await?;
+        if observation.workspace_path.as_os_str() != std::ffi::OsStr::new(workspace_path) {
+            return Err(SandboxClientError::Invalid(
+                "observation does not match the persisted sandbox identity".to_owned(),
+            ));
+        }
+        Ok(observation)
     }
 
     /// 只停止环境，不请求删除工作区数据。
@@ -380,11 +372,10 @@ impl SandboxClient {
         self.native_list_files(logical_env_id, window).await
     }
 
-    /// 发送已配置认证的请求；retrieve 和 close 需要服务的错误码来确认 404。
+    /// 发送已配置认证的请求；仅将服务的资源缺失错误映射为 `NotFound`。
     async fn send(
         &self,
         mut request: reqwest::RequestBuilder,
-        require_not_found_code: bool,
     ) -> Result<reqwest::Response, SandboxClientError> {
         if let Some(token) = self.config.token.as_deref() {
             request = request.bearer_auth(token);
@@ -396,9 +387,6 @@ impl SandboxClient {
         let status = response.status();
         if status.is_success() {
             return Ok(response);
-        }
-        if status == reqwest::StatusCode::NOT_FOUND && !require_not_found_code {
-            return Err(SandboxClientError::NotFound);
         }
         let bytes = response
             .bytes()

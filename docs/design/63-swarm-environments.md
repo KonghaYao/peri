@@ -9,7 +9,7 @@
 | 操作 | 条件与结果 |
 | --- | --- |
 | 查询独立环境 | 未登记返回 404；有绑定但沙箱服务明确不识别，返回状态为 failed 的资源；沙箱服务不可达返回 503。预留未运行可为 pending，已回收为 suspended。查询不自行重建环境。 |
-| 查询会话 | 单条 retrieve 可补充沙箱状态，超时保留持久投影。工具操作使用沙箱命名空间里的目录，文件 API 另用逻辑根。 |
+| 查询会话 | 单条 retrieve 在 1.5 秒内尽力补充沙箱状态。收到的工作区须与持久绑定一致；超时或路径不符时保留持久投影。工具操作使用沙箱命名空间里的目录，文件 API 另用逻辑根。 |
 | 显式删除环境 | 有 hosted 会话引用返回 409。否则先停止，再核对无引用后删绑定，保留工作区数据；停止无法确认时保留绑定。 |
 | 删除会话 | 最后一个引用释放且复核无新绑定后才尽力停止沙箱。错误上报与会话删除收据按各自的事实处理。 |
 
@@ -21,13 +21,14 @@
 
 `defer_loading` 是 Peri 的 server 级布尔扩展。缺省或 true 维持 deferred，模型通过 ToolSearch/ToolInvoke 发现与执行；false 将该 server 的工具直接列入模型 schema，名称仍为 `mcp__{server}__{tool}`。ACP 显式键 `_meta["peri.openai.defer_loading"]` 是提升依据。非法类型在 HTTP 层拒绝。普通 server 连接可后台完成，direct 不保证第一轮已经看到；内部 workspace 是独立的系统 MCP，其连接按宿主规则等待。[声明装配](../../peri-swarm/src/actor/runtime.rs) · [工具出口](23-mcp-builtin-routing.md)
 
-hosted 的内部 server 名固定为 `workspace`。v1 在装配、重新附着会话和受理新用户输入时显式请求 `start`，等待 Workspace MCP ready。[MCP 注入测试](../../peri-swarm/tests/it/mcp_injection_test.rs)
+hosted 的内部 server 名固定为 `workspace`。装配、重新附着会话和受理新用户输入时显式请求 `start`。Swarm 对直接返回和 `202` 后的轮询使用同一就绪条件：状态为 `ready` 且 MCP URL 与配置的 Sandbox 地址吻合。[MCP 注入测试](../../peri-swarm/tests/it/mcp_injection_test.rs)
 
 ## Sandbox v1
 
 | 项目 | 契约 |
 | --- | --- |
-| 身份 | `sandbox_id` 为 `sbx_` 加 32 位小写十六进制，在主控作用域内唯一且退役后不可复用。它固定绑定到执行机的一个工作区。 |
+| 身份 | `sandbox_id` 为 `sbx_` 加 32 位小写十六进制，在主控作用域内唯一且退役后不可复用。它固定绑定到执行机的一个工作区。Swarm 使用 `peri-sandbox-protocol` 中的共享函数，从 `environment_id` 派生 ID。 |
+| 工作区 | 登记、查询和同步启动的资源响应返回 `x-peri-sandbox-workspace`。值是去填充的 Base64URL 绝对路径。Swarm 校验路径与沙箱 ID，对已绑定环境还核对原路径。 |
 | 备注 | `source` 以首次登记值为准。它只出现在资源投影里。 |
 | 执行 | `peri-sandbox serve` 默认用内嵌 SRT。显式的 `--disabled-srt` 以服务账户运行普通 Workspace。工作区的执行模式在登记后固定。 |
 | 拓扑 | 一份 `peri-sandbox` 可独立登记与执行，也可以作为统一主控连接多个同二进制的执行实例。Herdr 托管启动命令和 SSH 端口转发。 |

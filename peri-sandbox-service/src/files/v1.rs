@@ -69,7 +69,7 @@ pub(crate) async fn list(manager: &Manager, id: &str, q: ListQuery) -> Result<Pa
     .map_err(Problem::internal)??;
     let mut items: Vec<_> = scan
         .into_iter()
-        .flat_map(|scan| scan.entries)
+        .flatten()
         .map(|entry| Entry {
             path: entry.segments.join("/"),
             size_bytes: entry.size_bytes,
@@ -165,7 +165,7 @@ pub(crate) async fn upload(
     .await
     .map_err(|_| Problem::invalid("upload body timed out"))?
     .map_err(|_| Problem::file_too_large())?;
-    let target = super::write::write_workspace_bytes(
+    let size_bytes = super::write::write_workspace_bytes(
         manager,
         bridge,
         id,
@@ -177,7 +177,7 @@ pub(crate) async fn upload(
     .await?;
     Ok(Entry {
         path: relative,
-        size_bytes: target.size_bytes,
+        size_bytes,
     })
 }
 

@@ -190,7 +190,6 @@ struct SpawnRequest<'a> {
 struct SessionRuntime {
     child: Arc<AcpChild>,
     log: Arc<ItemLog>,
-    channel: broadcast::Sender<StreamEvent>,
     vault: Option<VaultLive>,
     /// Serializes turn admission checks; never held across a model turn.
     admission: AsyncMutex<()>,
@@ -220,16 +219,11 @@ struct SessionRuntime {
 }
 
 impl SessionRuntime {
-    fn new(
-        child: Arc<AcpChild>,
-        log: Arc<ItemLog>,
-        channel: broadcast::Sender<StreamEvent>,
-    ) -> Self {
+    fn new(child: Arc<AcpChild>, log: Arc<ItemLog>) -> Self {
         let (turn, _receiver) = watch::channel(None);
         Self {
             child,
             log,
-            channel,
             vault: None,
             admission: AsyncMutex::new(()),
             steer: Arc::new(AsyncMutex::new(())),

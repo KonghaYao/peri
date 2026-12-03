@@ -1,4 +1,4 @@
-//! MCP 外层转发：`/sandboxes/{id}/mcp` 的冷态快照、请求转发与订阅。
+//! MCP request forwarding and subscriptions for Sandbox v1.
 //!
 //! 转发链路（S3）：
 //! - 外层只剥 hop-by-hop/外层凭据，`mcp-*` 原样透传，再插入每实例的内层 Bearer；
@@ -10,13 +10,12 @@
 //! - 请求占用由 [`crate::lifecycle::RequestGuard`] 挂在响应体上，body 读完/断开才释放。
 
 pub mod backend;
-pub mod cold;
 pub mod headers;
 pub mod proxy;
 pub mod subscription;
 pub mod tasks;
 
-/// 内层 MCP 协议版本；冷态应答与 202 通知头都使用它。
+/// 内层 MCP 协议版本；也用于 202 通知的响应头。
 pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
 
 /// 内层请求体上限（Bun `MAX_REQUEST_BYTES`）。

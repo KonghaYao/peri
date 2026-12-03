@@ -17,7 +17,7 @@ import {
 } from '../vault/credentials.js';
 import { ensureSrtVaultPatch } from '../vault/srt-patch.js';
 import { ManagedSandboxInstance } from './instance.js';
-import { resolveOptions, type SettingsProfileMode } from './options.js';
+import { resolveOptions } from './options.js';
 import { loadSandboxStartSettings, verifyPeriRuntime } from './settings.js';
 import { SandboxError, type McpBackendPort, type SandboxInstance, type StartSandboxOptions } from './types.js';
 import {
@@ -111,20 +111,11 @@ export function startSandbox(options: StartSandboxOptions = {}): Promise<Sandbox
   return startSandboxWith(options, {});
 }
 
-/** 仅供启用了私有 Vault listener 的普通 TCP Swarm 使用。 */
-export function startOrdinarySandboxWithVaultSettings(
-  options: StartSandboxOptions,
-  dependencies: StartSandboxDependencies = {},
-): Promise<SandboxInstance> {
-  return startSandboxWith(options, dependencies, 'swarm-with-vault');
-}
-
 export async function startSandboxWith(
   options: StartSandboxOptions,
   dependencies: StartSandboxDependencies,
-  settingsMode: Exclude<SettingsProfileMode, 'vault'> = 'ordinary',
 ): Promise<SandboxInstance> {
-  const settings = loadSandboxStartSettings(options.settingsPath, options.vault === undefined ? settingsMode : 'vault');
+  const settings = loadSandboxStartSettings(options.settingsPath, options.vault === undefined ? 'ordinary' : 'vault');
   const resolved = resolveOptions(options, settings);
   (dependencies.verifyRuntime ?? verifyPeriRuntime)(resolved.periPath, resolved.periSha256);
   if (options.vault !== undefined) assertVaultOptionShape(options.vault);

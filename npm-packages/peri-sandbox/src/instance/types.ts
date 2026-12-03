@@ -70,7 +70,7 @@ export interface VaultCredentialSpec {
  * Vault-only start material.
  *
  * `credentials` and `allowedDomains` are metadata that may be written to the
- * policy file. `credentialEnv` is the already-decoded, in-memory value map:
+ * policy file. `credentialEnv` is the caller-provided, in-memory value map:
  * `startSandbox` turns it into one bounded frame written to the SRT parent's
  * inherited pipe FD. It must never be serialized, logged, written to disk, or
  * placed in argv or a spawn environment.
@@ -127,7 +127,7 @@ export interface SandboxInstance {
   readonly workspacePath: string;
   readonly sandboxRoot: string;
   readonly runtime: SandboxRuntimeInfo;
-  /** Swarm idle policy can opt into run-local MCP task observations. */
+  /** The host can opt into run-local MCP task observations. */
   watchTaskActivity?(onSettled: () => void): () => boolean;
   status(): SandboxStatus;
   close(options?: { deleteData?: boolean }): Promise<void>;
@@ -159,8 +159,7 @@ export interface StartSandboxOptions {
   /**
    * Append `dirname(periPath)` to the effective profile's `runtimeReadPaths`.
    *
-   * Off by default: the shared policy does not widen the public scope. Callers
-   * that execute `<dir>/peri` under `sandbox-exec` (the Swarm manager) opt in.
+   * Callers that execute `<dir>/peri` under `sandbox-exec` can opt in.
    */
   allowPeriBinaryDirectory?: boolean;
   bashCalls?: number;

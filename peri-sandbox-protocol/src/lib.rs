@@ -1,4 +1,42 @@
-//! Shared Vault protocol limits and native build identity.
+//! Shared Sandbox v1 identity and Vault wire metadata.
+
+use sha2::{Digest, Sha256};
+
+pub const WORKSPACE_HEADER: &str = "x-peri-sandbox-workspace";
+const SANDBOX_ID_PREFIX: &str = "sbx_";
+const SANDBOX_ID_SEED: &str = "peri-sandbox-session:";
+const SANDBOX_ID_HEX_LEN: usize = 32;
+
+/// Stable mapping shared by Swarm ordinary workspaces and the Vault runtime.
+#[must_use]
+pub fn derive_sandbox_id(logical_env_id: &str) -> String {
+    let digest = Sha256::digest(format!("{SANDBOX_ID_SEED}{logical_env_id}").as_bytes());
+    let mut id = String::with_capacity(SANDBOX_ID_PREFIX.len() + SANDBOX_ID_HEX_LEN);
+    id.push_str(SANDBOX_ID_PREFIX);
+    for byte in digest.iter().take(SANDBOX_ID_HEX_LEN / 2) {
+        id.push(hex_digit(byte >> 4));
+        id.push(hex_digit(byte & 0x0f));
+    }
+    id
+}
+
+fn hex_digit(value: u8) -> char {
+    char::from(if value < 10 {
+        b'0' + value
+    } else {
+        b'a' + (value - 10)
+    })
+}
+
+#[must_use]
+pub fn is_sandbox_id(value: &str) -> bool {
+    value.strip_prefix(SANDBOX_ID_PREFIX).is_some_and(|hex| {
+        hex.len() == SANDBOX_ID_HEX_LEN
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
 
 pub const VAULT_VERSION: u8 = 1;
 pub const VAULT_VERSION_HEADER: &str = "x-peri-vault-runtime";

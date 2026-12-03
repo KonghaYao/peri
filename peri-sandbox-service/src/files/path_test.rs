@@ -1,4 +1,4 @@
-//! `/workspace` 路径规则与游标键规则的契约测试。
+//! `/workspace` 路径规则的契约测试。
 
 use crate::errors::ErrorCode;
 
@@ -6,11 +6,6 @@ use super::*;
 
 fn path_error(path: &str) -> (ErrorCode, String) {
     let error = validate_workspace_path(path, true).unwrap_err();
-    (error.code(), error.message().to_owned())
-}
-
-fn key_error(path: &str) -> (ErrorCode, String) {
-    let error = validate_listing_key(path).unwrap_err();
     (error.code(), error.message().to_owned())
 }
 
@@ -112,35 +107,6 @@ fn length_and_depth_limits_are_utf16_based() {
             "path must be a plain file path under /workspace.".to_owned()
         )
     );
-}
-
-#[test]
-fn listing_keys_allow_reserved_names_but_keep_the_shape() {
-    assert!(validate_listing_key("/workspace/.codex/state").is_ok());
-    assert!(validate_listing_key("/workspace/outputs/file.txt").is_ok());
-    assert_eq!(
-        validate_listing_key("/workspace/a/b").unwrap(),
-        vec!["a".to_owned(), "b".to_owned()]
-    );
-
-    let invalid = (
-        ErrorCode::InvalidRequest,
-        "page must be a cursor returned by a previous list.".to_owned(),
-    );
-    assert_eq!(key_error(""), invalid);
-    assert_eq!(key_error("/workspace"), invalid);
-    assert_eq!(key_error("/workspace/"), invalid);
-    assert_eq!(key_error("/workspace/a//b"), invalid);
-    assert_eq!(key_error("/workspace/a/../b"), invalid);
-    assert_eq!(key_error("workspace/a"), invalid);
-    let too_long = format!(
-        "/workspace/{}",
-        vec!["a"; MAX_WORKSPACE_SEGMENTS + 1].join("/")
-    );
-    assert_eq!(key_error(&too_long).0, ErrorCode::InvalidRequest);
-    assert_eq!(key_error("/workspace/a\0b"), invalid);
-    let oversized = format!("/workspace/{}", "a".repeat(33_000));
-    assert_eq!(key_error(&oversized), invalid);
 }
 
 #[test]

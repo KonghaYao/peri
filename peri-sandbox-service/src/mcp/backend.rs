@@ -34,7 +34,6 @@ pub struct SandboxMcp {
     peer: Peer<RoleClient>,
     connection: UpstreamConnection,
     proxy: UpstreamProxy,
-    provider_version: String,
     inner_token: String,
     cancellation: CancellationToken,
     tasks: Arc<TaskTracker>,
@@ -44,7 +43,6 @@ impl std::fmt::Debug for SandboxMcp {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SandboxMcp")
-            .field("provider_version", &self.provider_version)
             .field("tasks", &self.tasks.tracked_tasks())
             .finish_non_exhaustive()
     }
@@ -53,11 +51,7 @@ impl std::fmt::Debug for SandboxMcp {
 impl SandboxMcp {
     /// 由已握手的上游代理构造进程内服务。
     #[must_use]
-    pub fn new(
-        proxy: UpstreamProxy,
-        connection: UpstreamConnection,
-        provider_version: String,
-    ) -> Self {
+    pub fn new(proxy: UpstreamProxy, connection: UpstreamConnection) -> Self {
         let cancellation = CancellationToken::new();
         let mut config = StreamableHttpServerConfig::default();
         // GET/DELETE 语义与 Bun inner 对齐；2026-07-28 仍按 SEP-2567 无状态处理。
@@ -79,7 +73,6 @@ impl SandboxMcp {
             peer: connection.peer().clone(),
             connection,
             proxy,
-            provider_version,
             inner_token: inner_token(),
             cancellation,
             tasks: Arc::new(TaskTracker::new()),
@@ -90,12 +83,6 @@ impl SandboxMcp {
     #[must_use]
     pub fn is_available(&self) -> bool {
         self.proxy.is_ready()
-    }
-
-    /// worker 上报的 provider 版本。
-    #[must_use]
-    pub fn provider_version(&self) -> &str {
-        &self.provider_version
     }
 
     /// 内层 Bearer；只用于转发头，不进入日志或管理面投影。

@@ -138,6 +138,7 @@ pub struct AgentBody {
 pub enum CreateInputBody {
     Text(String),
     Blocks(Vec<crate::domain::ContentBlock>),
+    OfficialMessages(Vec<Value>),
 }
 
 /// `POST /sessions/{id}` body (`SessionUpdateParams`).
@@ -533,6 +534,11 @@ pub fn resolve_create_input(body: &CreateSessionBody) -> Result<Option<String>, 
                 .join("\n");
             metadata::check_len("input", &joined, MAX_TEXT_BYTES)?;
             joined
+        }
+        CreateInputBody::OfficialMessages(messages) => {
+            let text = events::resolve_official_input_text(messages, "input")?;
+            metadata::check_len("input", &text, MAX_TEXT_BYTES)?;
+            text
         }
     };
     if text.trim().is_empty() {

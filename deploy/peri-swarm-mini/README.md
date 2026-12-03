@@ -2,7 +2,7 @@
 
 ## 裸机启动
 
-准备 `pgx`、`peri-sandbox` 和 Mini 构建的 `peri-swarm`。从源码构建 Rust 服务时使用 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox` 和 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features`。完整构建也可以用 `peri-swarm --mini` 启动。默认 SRT 在 Linux 使用宿主的 `bwrap`、`socat`、`bash` 和 `rg`，在 macOS 使用 `sandbox-exec`。
+准备 `pgx`、`peri-sandbox` 和 Mini 构建的 `peri-swarm`。从源码构建 Rust 服务时使用 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox` 和 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features`。完整构建也可以用 `peri-swarm --mini` 启动。Mini 跳过 Rivet 环境变量，使用本机调度。默认 SRT 在 Linux 使用宿主的 `bwrap`、`socat`、`bash` 和 `rg`，在 macOS 使用 `sandbox-exec`。
 
 `pgx` 是外部工具，PostgreSQL 由 pgx 在首次启动时下载，不随网关发布。本目录的 [mise.toml](mise.toml) 固定 node 22 与 `@usecontextlayer/pgx` 0.3.0，先在该目录安装：
 

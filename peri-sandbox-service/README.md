@@ -24,7 +24,7 @@ Peri Swarm 的沙箱执行面：单实例、有状态、以本地 SQLite 为权�
 | --- | --- |
 | `peri-sandbox-service`（bin `peri-sandbox`） | v1 API、生命周期、MCP 转发、文件桥、worker 拉起、Linux Vault 私桥 |
 | worker `mcp-start` | 同一二进制的隐藏入口；固定 argv：`mcp-start peri --capability workspace --stdio --confine-to-workspace --workspace <path>` |
-| `peri-sandbox-protocol` | Vault 私桥的版本、socket、SRT 指纹与上限常量 |
+| `peri-sandbox-protocol` | 共享的 Sandbox 身份派生与工作区响应头，以及 Vault 私桥协议 |
 | `SandboxClient`（Swarm 内） | native v1 客户端：reserve/start/observe/stop/delete 与文件读写 |
 
 它是：
@@ -58,14 +58,14 @@ flowchart TB
 | 资源 | 权威位置 |
 | --- | --- |
 | 逻辑环境、`swarm_bindings`、`last_run_id`、`last_used_at` | Swarm PostgreSQL |
-| 沙箱身份派生、目录布局、运行状态 | 本服务的 `sandbox.sqlite` 与进程状态 |
-| `sandbox_id` / `workspace` 的物理路径 | 本服务生成；经 `x-peri-sandbox-workspace` 告知 Swarm，Swarm 只校验 |
+| 已登记的沙箱身份、目录布局、运行状态 | 本服务的 `sandbox.sqlite` 与进程状态 |
+| 普通 `sandbox_id` / `workspace` | 调用方提供 ID，执行端分配物理目录并经 `x-peri-sandbox-workspace` 公布 |
 | 执行机持久状态 | `<root>/sandbox.sqlite`；主控模式另用 `<root>/controller.sqlite` |
 | Vault 密文 | Swarm PostgreSQL；本服务经私有 socket 只接收内存值 |
 
-身份派生是唯一映射：`sandbox_id = "sbx_" + hex`，`hex` 为
+Swarm 派生的普通身份为 `sandbox_id = "sbx_" + hex`，`hex` 为
 `sha256("peri-sandbox-session:" + logicalEnvId)` 的前 32 个小写十六进制字符。
-Swarm 的 `native.rs` 与本服务的 `bindings.rs` 逐字节一致；Swarm 不另造物理 ID。
+`peri-sandbox-protocol` 提供共享派生和格式校验。已绑定环境的状态读取核对原工作区。
 
 执行机**不连接 PostgreSQL**。服务依赖树里可能存在经 `peri-middlewares` 传递引入的
 `sqlx`，但运行时不初始化 PG/数据库连接。
@@ -124,14 +124,15 @@ Swarm 在 `native.rs` 中把 `stopped && !has_started` 映射回逻辑上的 res
 ### workspace 头
 
 `x-peri-sandbox-workspace` 是绝对 workspace 路径的 **base64url-no-pad**。`PUT`、`GET`
-与 `start` 响应携带。Swarm 严格校验：绝对路径、末段 `workspace`、父目录名等于
+与同步 `start` 的资源响应携带。Swarm 校验绝对路径、末段 `workspace`、父目录名等于
 `sandbox_id`、且不含 `..`。路径由 Sandbox 生成，Swarm 不自行拼接。
 
 ### 鉴权
 
 - 所有 `/v1` 与 `/internal/v1/node` 都要求 `Authorization: Bearer <token>`；
   `/healthz` 除外。
-- v1 **必须有 token**；未配置 `PERI_SWARM_BUN_TOKEN` 时 `serve` 启动失败。
+- `serve` 和 `doctor` 都要求 `PERI_SWARM_BUN_TOKEN`。两者共用启动配置校验，并拒绝
+  `PERI_SANDBOX_LEGACY_HTTP=1` 和非空的 `PERI_SANDBOX_SRT_CLI`。
 - 默认监听 `127.0.0.1:8081`。非 loopback 必须同时满足
   `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK=1` 且 token 非空。
 - 主控的节点 endpoint 必须是 loopback HTTP；远端由 Herdr 做 SSH 端口转发。
@@ -166,8 +167,8 @@ Swarm 在 `native.rs` 中把 `stopped && !has_started` 映射回逻辑上的 res
 | `PERI_SANDBOX_VAULT_ROOT` | 无 | Linux Vault 根；未设置即不启用 Vault |
 | `PERI_SANDBOX_VAULT_SOCKET` | `/run/peri-vault/v.sock` | Vault 私有 UDS；需与 Swarm 一致 |
 | `PERI_SANDBOX_VAULT_CA_ROOT` | `/run/user/<uid>/peri-vault-ca` | Vault 出站 CA 私有目录 |
-| `PERI_SANDBOX_SRT_CLI` | 无 | 历史外部 SRT 入口；`serve` 拒绝非空值，要求内嵌 SRT |
-| `PERI_SANDBOX_LEGACY_HTTP` | 无 | 历史开关；设为 `1` 时 `serve` 直接失败 |
+| `PERI_SANDBOX_SRT_CLI` | 无 | 历史外部 SRT 入口；`serve` 和 `doctor` 拒绝非空值 |
+| `PERI_SANDBOX_LEGACY_HTTP` | 无 | 历史开关；设为 `1` 时 `serve` 和 `doctor` 启动失败 |
 
 `PERI_SWARM_BUN_BIND`、`PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK`、
 `PERI_SWARM_BUN_TOKEN` 是保留的历史命名；其中 `PERI_SWARM_BUN_TOKEN` 与 Swarm
@@ -192,7 +193,7 @@ macOS 的 `macos-process-group` 使用 `/private/tmp/peri-<id 后缀>` 作为 tm
 
 | 变量 | 说明 |
 | --- | --- |
-| `PERI_SWARM_SANDBOX_BASE_URL` | 存在即选择 native v1；必须是带显式端口的明文 `http` 地址 |
+| `PERI_SWARM_SANDBOX_BASE_URL` | hosted 环境使用的 native v1 origin，必须是带显式端口的明文 `http` 地址 |
 | `PERI_SWARM_SANDBOX_BEARER_ENV` | **Bearer 环境变量名**，不是值；与直接 token 变量互斥 |
 | `PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK` | 非 loopback 服务地址的显式 opt-in；默认关 |
 
@@ -250,7 +251,7 @@ Vault 与 `--disabled-srt`、执行端模式互斥；Vault 根不得与普通根
   socket 目录。旧版 Compose 注释中的 “Bun 桥” 只是历史字样。
 - `pgx` 是外部工具，用 mise 安装（`mise use -g npm:@usecontextlayer/pgx@0.3.0`）；
   首次启动会下载 PostgreSQL 与 `pg_search`；当前 pgx 0.3.0 为 PostgreSQL 18。
-  沙箱执行不依赖 `pgx`，只依赖 Swarm 的两个 PG 库。裸机步骤见
+  Swarm 使用两个 PG 库。执行端只使用本地 SQLite。裸机步骤见
   [Mini 裸机步骤](../deploy/peri-swarm-mini/README.md)。
 - 容器内 SRT 需要 `seccomp=unconfined` 与 `systempaths=unconfined`（bwrap 的
   namespace/procfs），再加 `no-new-privileges:true`；不需要 privileged。
@@ -279,8 +280,7 @@ nodes:
   `env -i`。外层 Bearer 不会交给沙箱内的 Bash。
 - **Vault**：需要非 root Linux + 委派 cgroup v2；socket 目录 0700、socket 0600，
   连接校验 peer UID、Bearer 与私有协议版本。私桥只传内存值，密文归 Swarm PG。
-- **TLS**：网关与服务之间按部署网络决定；服务本身只提供明文 HTTP。TLS 终止与
-  带 PG 的 OpenAI SDK 全链路仍待部署宿主验收。
+- **TLS**：服务提供明文 HTTP。部署网络负责 TLS 终止。
 
 ## 9. 测试与验收
 
@@ -292,10 +292,10 @@ Rust 命令必须经仓库补丁脚本，直接 `cargo` 可能因 rmcp 补丁解
 ./scripts/cargo-rmcp-patched.sh clippy -p peri-sandbox --all-targets -- -D warnings
 ```
 
-测试面包括 `tests/standalone_v1.rs`（v1 路由与生命周期）、`tests/mcp_proxy.rs`
-（MCP 转发与冷态）、`tests/provider_launcher.rs`（provider 选择到 argv/起停）、
-`tests/mcp_start_smoke.rs` 与 `tests/conformance.rs`（兼容夹具）。`doctor` 打印
-宿主与配置 JSON，非 Unix/Windows 明确返回 `unsupported_environment`。
+测试面包括 `tests/standalone_v1.rs`（v1 路由、生命周期与文件）、`tests/mcp_proxy.rs`
+（就绪后的 MCP 转发与订阅）、`tests/provider_launcher.rs`（provider 选择到 argv/起停）和
+`tests/mcp_start_smoke.rs`（同二进制启动）。`doctor` 打印宿主与配置 JSON。原生 settings
+可省略 `periPath` 和 `periSha256`，旧文件若带这些字段仍校验格式。
 
 验收记录见 [Sandbox v1 / Mini](../docs/verification/peri-sandbox-native-v1.md)、
 [Rust Vault](../docs/verification/peri-sandbox-native-vault.md) 与
@@ -313,11 +313,9 @@ Rust 命令必须经仓库补丁脚本，直接 `cargo` 可能因 rmcp 补丁解
 - 写入的 15s 是进程内 deadline，不会杀死已进入的系统调用；晚到响应可能返回
   `write_outcome_unknown`，调用方必须先核对状态再决定重试。
 - idle 回收只投影 `stopped`，不保留内存 reservation；`/mcp` 不会自动唤醒。
-- 旧管理面 `/sandboxes/{id}/mcp` 的 GET/DELETE 运行期路径没有外层 E2E；v1 只注册
-  POST。代理读体 413/408 有单元测试，但慢客户端经真实 socket 未覆盖。
+- v1 的 MCP 路由仅注册 POST。代理读体 413/408 有单元测试，慢客户端经真实 socket 未覆盖。
 - macOS tmp 不可信时停止拒绝删除目录，服务返回 `stop_incomplete`，不伪装成功。
-- Vault 需要非 root Linux 与委派 cgroup v2；TLS 请求响应与带 PG 的 OpenAI SDK
-  全链路仍待部署宿主验收。
+- Vault 需要非 root Linux 与委派 cgroup v2。TLS 部署验收见独立环境的记录。
 
 ## 11. 权威顺序与相关文档
 
@@ -332,13 +330,5 @@ Rust 命令必须经仓库补丁脚本，直接 `cargo` 可能因 rmcp 补丁解
    [Vault 运行时](../docs/design/68-sandbox-vault-runtime.md)。
 4. **验收**：[`docs/verification/`](../docs/verification/) 中带基线与证据局限的记录。
 
-以下内容只作历史或局部参考，不能覆盖上述入口：
-
-- [`docs/design/67-sandbox-instance.md`](../docs/design/67-sandbox-instance.md) 描述 SDK
-  的进程内 `startSandbox` 单实例，不是 `peri-sandbox serve` 的 v1 契约。
-- [`docs/code-index/peri-sandbox.md`](../docs/code-index/peri-sandbox.md) 里的
-  `POST /v1/sandboxes` 属于 `admin.rs` 兼容路由，不是生产入口。
-- [`deploy/README.md`](../deploy/README.md) 中「`bindings.json` 运行期权威」「POST
-  预留」「无 resume」等说法已被 native v1 的 SQLite、`PUT` 与 `POST /start` 取代。
-- 旧 Compose 注释与旧文档里的 “Bun 桥” 是历史字样；镜像 `target: peri-sandbox`
-  与运行时都是 Rust，相关历史只保留在共享的 `PERI_SWARM_BUN_*` 变量名中。
+还可查阅 [代码索引](../docs/code-index/peri-sandbox.md)、[Compose 部署](../deploy/README.md)
+和 [SDK 进程内 Sandbox](../docs/design/67-sandbox-instance.md)。

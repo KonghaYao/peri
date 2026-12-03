@@ -857,17 +857,21 @@ impl SwarmService for AcpSwarmService {
         logical_id: &LogicalId,
         start: EventCursor,
     ) -> Result<EventSubscription, SwarmError> {
-        self.require_row(logical_id).await?;
-        let runtime = self.runtime(logical_id)?;
-        // Receiver first, then backlog: no event can slip between replay and
-        // live delivery.
-        let live = runtime.channel.subscribe();
+        let (hub, live) = {
+            // Register while deletion is excluded. Unknown sessions should
+            // fail before a hub is allocated, even for a tail subscription.
+            let _attach = self.attach_lock.lock().await;
+            self.require_row(logical_id).await?;
+            let hub = self.hub_for(logical_id.as_str());
+            // A later host attachment uses the same hub. Subscribe before
+            // reading the replay window so concurrent appends can reach us.
+            let live = hub.sender.subscribe();
+            (hub, live)
+        };
         let backlog = self.subscribe_backlog(logical_id, start).await?;
-        let tail = runtime.log.tail();
-        // A host restart rebuilds the log with an empty tail; the store is the
-        // authority for items persisted before this process opened a stream.
-        tail.fetch_max(self.last_seq(logical_id).await?, Ordering::Relaxed);
-        Ok(EventSubscription::new(backlog, live, tail))
+        hub.tail
+            .fetch_max(self.last_seq(logical_id).await?, Ordering::Relaxed);
+        Ok(EventSubscription::new(backlog, live, hub.tail))
     }
 
     async fn respond_required_action(

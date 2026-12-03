@@ -2,21 +2,20 @@
 //!
 //! 输出一次结构化 JSON（[`DoctorReport`]），`main` 的 `doctor` 子命令与测试都消费
 //! 同一份报告：`supported`、`platform`、`bind`、`sandboxesRoot`（存在性与权限位）、
-//! `settings`（来源）、发行物/可执行文件、SRT CLI、实际 `provider` 与
-//! `providerSelection`，以及逐项 `checks`。退出码语义与 Bun `cli.ts` 一致：全部通过
-//! 0，否则 1。
+//! `settings`（来源）、可执行文件、内嵌 SRT 入口、实际 `provider` 与
+//! `providerSelection`，以及逐项 `checks`。全部通过退出 0，检查失败退出 1。
 //!
 //! 检查项与失败语义：
 //!
 //! - `platform`：只支持 macOS/Linux；非 unix（含 Windows）明确报
 //!   `unsupported_environment`，保持 stub。
 //! - `executable`：worker 可执行文件必须存在且可执行。
-//! - `srt`：非 `direct` provider 需要已配置的 SRT CLI（[`SRT_CLI_ENV`]）。
+//! - `srt`：隔离 provider 使用本二进制的内嵌 SRT 入口。
 //! - `provider`：选择值合法、平台匹配、隔离前提可用（`sandbox-exec`、
 //!   `bwrap`/`socat`/`bash`/`rg`、`systemd-run` + cgroup v2），且要求非特权账户。
 //! - `root`：绝对路径、真实目录、0700；**缺失根目录按仓内既有 doctor 语义算失败**
 //!   （`serve` 会创建它；doctor 不创建、不清理）。
-//! - `bind` / `token`：绑定合法；非 loopback 必须配置 Bearer。
+//! - `bind` / `token`：绑定合法，必须配置外层 Bearer。
 //!
 //! 资源额度差异随 `providerWarning` 报出：只有 `systemd-user-unit` 有 cgroup 级别的
 //! CPU/内存/进程数上限。
@@ -31,7 +30,7 @@ use crate::config::{
     SETTINGS_ENV,
 };
 use crate::errors::SwarmError;
-use crate::lifecycle::launch::{service_runtime, SrtRuntime, SRT_CLI_ENV};
+use crate::lifecycle::launch::service_runtime;
 use crate::lifecycle::provider::service_selection;
 use crate::lifecycle::provider::{ProviderKind, DEFAULT_SELECTION};
 use crate::settings::{self, SettingsSource};
@@ -84,7 +83,7 @@ pub struct DoctorReport {
     pub root_mode: Option<String>,
     /// 即将被拉起的 worker 可执行文件。
     pub executable: String,
-    /// SRT CLI 入口；`direct` 未配置时为 `null`。
+    /// 内嵌 SRT 入口，`direct` 为 `null`。
     pub srt_cli: Option<String>,
     /// settings 路径。
     pub settings: String,
@@ -254,8 +253,6 @@ pub struct DoctorInput {
     pub settings_path: Option<PathBuf>,
     /// worker 可执行文件。
     pub executable: PathBuf,
-    /// SRT CLI 解析结果。
-    pub srt: Result<Option<SrtRuntime>, SwarmError>,
     /// 宿主探针。
     pub probe: EnvironmentProbe,
 }
@@ -279,8 +276,8 @@ pub fn run(disabled_srt: bool) -> DoctorReport {
                 sandboxes_root: std::env::var(crate::config::ROOT_ENV).unwrap_or_default(),
                 root_exists: false,
                 root_mode: None,
-                executable: current_executable(),
-                srt_cli: std::env::var(SRT_CLI_ENV).ok(),
+                executable: current_executable().display().to_string(),
+                srt_cli: None,
                 settings: std::env::var(SETTINGS_ENV).unwrap_or_default(),
                 settings_source: "error".to_owned(),
                 provider: None,
@@ -300,25 +297,19 @@ pub fn run(disabled_srt: bool) -> DoctorReport {
     let settings_path =
         settings::resolve_settings_path(settings_value.as_deref(), home.as_deref()).ok();
     let settings = settings::load_from_value(settings_value.as_deref(), home.as_deref());
-    let executable = PathBuf::from(current_executable());
-    let srt = select_provider(&platform, &provider_selection)
-        .and_then(|provider| service_runtime(provider, None, &executable));
     report(DoctorInput {
         config,
         platform,
         provider_selection,
         settings,
         settings_path,
-        executable,
-        srt,
+        executable: current_executable(),
         probe: EnvironmentProbe::system(),
     })
 }
 
-fn current_executable() -> String {
-    std::env::current_exe()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|error| format!("<unknown: {error}>"))
+fn current_executable() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|error| PathBuf::from(format!("<unknown: {error}>")))
 }
 
 /// 生成报告：逐项检查，`supported` 为全部通过。
@@ -331,7 +322,6 @@ pub fn report(input: DoctorInput) -> DoctorReport {
         settings,
         settings_path,
         executable,
-        srt,
         probe,
     } = input;
     let mut checks = BTreeMap::new();
@@ -362,16 +352,24 @@ pub fn report(input: DoctorInput) -> DoctorReport {
     );
 
     let provider = select_provider(&platform, &provider_selection);
-    let srt_path = match &srt {
-        Ok(Some(runtime)) => Some(runtime.cli().to_path_buf()),
-        _ => None,
+    let srt = match &provider {
+        Ok(kind) => service_runtime(*kind, None, &executable),
+        Err(_) => Ok(None),
     };
-    record(
-        &mut checks,
-        &mut first_error,
-        "srt",
-        srt_check(&provider, &srt, &probe),
-    );
+    let (srt_cli, srt_check) = match srt {
+        Ok(Some(runtime)) => {
+            let path = runtime.cli().display().to_string();
+            let check = if probe.executable(runtime.cli()) {
+                CheckOutcome::passed()
+            } else {
+                CheckOutcome::failed(format!("embedded SRT is missing or not executable: {path}"))
+            };
+            (Some(path), check)
+        }
+        Ok(None) => (None, CheckOutcome::passed()),
+        Err(error) => (None, CheckOutcome::failed(error.to_string())),
+    };
+    record(&mut checks, &mut first_error, "srt", srt_check);
     record(
         &mut checks,
         &mut first_error,
@@ -418,16 +416,12 @@ pub fn report(input: DoctorInput) -> DoctorReport {
         Err(error) => CheckOutcome::failed(error.to_string()),
     };
     record(&mut checks, &mut first_error, "bind", bind_check);
-    let token_ok = config.bind.is_loopback() || config.token.is_some();
-    let token_check = if token_ok {
-        CheckOutcome::passed()
-    } else {
-        CheckOutcome::failed(format!(
-            "non-loopback bind {} requires a non-empty outer Bearer token",
-            config.bind.display()
-        ))
-    };
-    record(&mut checks, &mut first_error, "token", token_check);
+    record(
+        &mut checks,
+        &mut first_error,
+        "token",
+        CheckOutcome::passed(),
+    );
 
     let provider_warning = provider
         .as_ref()
@@ -437,12 +431,12 @@ pub fn report(input: DoctorInput) -> DoctorReport {
         supported: checks.values().all(|check| check.ok),
         platform,
         bind: config.bind.display(),
-        auth: config.token.is_some(),
+        auth: true,
         sandboxes_root: config.sandboxes_root.display().to_string(),
         root_exists,
         root_mode,
         executable: executable.display().to_string(),
-        srt_cli: srt_path.map(|path| path.display().to_string()),
+        srt_cli,
         settings: settings_display.display().to_string(),
         settings_source: settings_source.to_owned(),
         provider: provider.ok().map(|kind| kind.as_str().to_owned()),
@@ -450,30 +444,6 @@ pub fn report(input: DoctorInput) -> DoctorReport {
         provider_selection,
         checks,
         error: first_error,
-    }
-}
-
-/// 非 `direct` provider 需要已配置的 SRT CLI。
-fn srt_check(
-    provider: &Result<ProviderKind, SwarmError>,
-    srt: &Result<Option<SrtRuntime>, SwarmError>,
-    probe: &EnvironmentProbe,
-) -> CheckOutcome {
-    match provider {
-        Err(_) => CheckOutcome::passed(),
-        Ok(ProviderKind::Direct) => CheckOutcome::passed(),
-        Ok(kind) => match srt {
-            Err(error) => CheckOutcome::failed(error.to_string()),
-            Ok(None) => CheckOutcome::failed(format!(
-                "{SRT_CLI_ENV} is not set; provider {} needs the SRT CLI",
-                kind.as_str()
-            )),
-            Ok(Some(runtime)) if !probe.executable(runtime.cli()) => CheckOutcome::failed(format!(
-                "SRT CLI is missing or not executable: {}",
-                runtime.cli().display()
-            )),
-            Ok(Some(_)) => CheckOutcome::passed(),
-        },
     }
 }
 

@@ -1,7 +1,7 @@
-//! S3 端到端：线路代理、冷态、订阅与占用释放。
+//! Native Sandbox v1 MCP forwarding, subscriptions, and activity guards.
 //!
-//! 全部使用临时 root 与真实 `mcp-start` worker（`CARGO_BIN_EXE_peri-sandbox`），
-//! 不监听公网端口，也不依赖外部网络。
+//! Real workers use the peri-sandbox binary and stdio. Tests do not open a
+//! public listener or require external network access.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,16 +11,17 @@ use axum::body::{to_bytes, Body, BodyDataStream, Bytes};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use futures::StreamExt;
-use peri_sandbox::admin::{router, AdminState};
-use peri_sandbox::bindings::BindingsStore;
+use peri_sandbox::auth::ExpectedToken;
+use peri_sandbox::derive_sandbox_id;
 use peri_sandbox::lifecycle::worker::{
     ProcessLauncher, Worker, WorkerFuture, WorkerLauncher, WorkerSpec, WorkerStopError,
 };
-use peri_sandbox::lifecycle::{Manager, ManagerConfig};
-use peri_sandbox::mcp::cold::ColdSnapshot;
+use peri_sandbox::lifecycle::Manager;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tower::ServiceExt;
+
+const TOKEN: &str = "sandbox-test-token";
 
 fn meta() -> Value {
     json!({
@@ -37,33 +38,32 @@ struct Fixture {
     router: Router,
 }
 
-fn worker_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_peri-sandbox"))
+async fn fixture(idle_ms: u64) -> Fixture {
+    fixture_with_launcher(
+        idle_ms,
+        Arc::new(ProcessLauncher::direct_with_executable(
+            PathBuf::from(env!("CARGO_BIN_EXE_peri-sandbox")),
+            Duration::from_secs(45),
+            Duration::from_secs(15),
+        )),
+    )
+    .await
 }
 
-async fn fixture(idle_ms: u64, cold: ColdSnapshot) -> Fixture {
+async fn fixture_with_launcher(idle_ms: u64, launcher: Arc<dyn WorkerLauncher>) -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("sandboxes");
     std::fs::create_dir_all(&root).unwrap();
-    let bindings = Arc::new(BindingsStore::load(&root).unwrap());
-    let launcher = Arc::new(ProcessLauncher::direct_with_executable(
-        worker_binary(),
-        Duration::from_secs(45),
-        Duration::from_secs(15),
-    ));
-    let manager = Manager::new(ManagerConfig {
-        root: root.clone(),
-        bindings,
+    let (router, manager) = peri_sandbox::v1::app(
+        root.clone(),
         idle_ms,
-        launcher: launcher as Arc<dyn WorkerLauncher>,
-    })
+        launcher,
+        true,
+        Some(ExpectedToken::new(TOKEN).unwrap()),
+        "http://127.0.0.1:8081".to_owned(),
+    )
+    .await
     .unwrap();
-    let router = router(AdminState::with_cold_snapshot(
-        Arc::new(manager.clone()),
-        None,
-        "127.0.0.1:8081".to_owned(),
-        Arc::new(cold),
-    ));
     Fixture {
         _directory: directory,
         root,
@@ -77,11 +77,11 @@ async fn send(
     method: Method,
     path: &str,
     body: Option<Value>,
-    extra: &[(&str, &str)],
 ) -> (StatusCode, HeaderMap, Bytes) {
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "application/json, text/event-stream")
         .header("mcp-protocol-version", "2026-07-28");
@@ -93,9 +93,6 @@ async fn send(
         if let Some(name) = body.pointer("/params/name").and_then(Value::as_str) {
             builder = builder.header("mcp-name", name);
         }
-    }
-    for (name, value) in extra {
-        builder = builder.header(*name, *value);
     }
     let body = body.map_or_else(Body::empty, |value| Body::from(value.to_string()));
     let response = router
@@ -144,132 +141,64 @@ fn response_message(body: &[u8], id: &Value) -> Value {
     panic!("no JSON-RPC response for {id} in body: {text}");
 }
 
-async fn reserve(fixture: &Fixture, id: &str) {
+fn sandbox_path(id: &str) -> String {
+    format!("/v1/sandboxes/{id}")
+}
+
+async fn reserve(fixture: &Fixture, path: &str) {
+    let (status, _, body) = send(
+        &fixture.router,
+        Method::PUT,
+        path,
+        Some(json!({"profile": "default"})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+async fn start(fixture: &Fixture, path: &str) -> Value {
     let (status, _, body) = send(
         &fixture.router,
         Method::POST,
-        "/v1/sandboxes",
-        Some(json!({"logicalEnvId": id, "lazy": true})),
-        &[],
+        &format!("{path}/start"),
+        None,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let view: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(view["state"], "ready");
+    view
 }
 
 #[tokio::test]
-async fn cold_discovery_does_not_start_the_sandbox() {
-    let binary = worker_binary();
-    let launcher = ProcessLauncher::direct_with_executable(
-        binary,
-        Duration::from_secs(45),
-        Duration::from_secs(15),
-    );
-    let cold_workspace = tempfile::tempdir().unwrap();
-    let cold = ColdSnapshot::load(&launcher, cold_workspace.path().to_path_buf())
-        .await
-        .expect("冷态快照必须可加载");
-    assert!(cold.tool_names().contains(&"Read"));
-    assert!(cold.tool_names().contains(&"Bash"));
-
-    let fixture = fixture(0, cold).await;
-    reserve(&fixture, "env-cold").await;
-    let sandbox_id = peri_sandbox::derive_sandbox_id("env-cold");
-    let workspace = fixture.root.join(&sandbox_id).join("workspace");
-    assert!(!workspace.exists(), "预留不得创建目录");
-
-    let (status, headers, body) = send(
+async fn explicit_start_is_required_before_mcp_forwards_tools() {
+    let fixture = fixture(0).await;
+    let sandbox_id = derive_sandbox_id("env-run");
+    let path = sandbox_path(&sandbox_id);
+    let mcp = format!("{path}/mcp");
+    reserve(&fixture, &path).await;
+    let (status, _, body) = send(
         &fixture.router,
         Method::POST,
-        "/sandboxes/env-cold/mcp",
-        Some(jsonrpc(
-            json!(1),
-            "initialize",
-            json!({
-                "protocolVersion": "2026-07-28",
-                "capabilities": {},
-                "clientInfo": {"name": "s3-test", "version": "1"}
-            }),
-        )),
-        &[],
+        &mcp,
+        Some(jsonrpc(json!(6), "tools/list", with_meta(json!({})))),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers.get("mcp-protocol-version").unwrap(), "2026-07-28");
-    let response = response_message(&body, &json!(1));
-    assert_eq!(response["result"]["protocolVersion"], "2026-07-28");
+    assert_eq!(status, StatusCode::CONFLICT);
+    let problem: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
-        response["result"]["capabilities"]["tools"]["listChanged"],
-        false
+        problem["type"],
+        "urn:peri:sandbox:problem:sandbox-not-ready"
     );
+    assert!(!fixture.manager.is_running(&sandbox_id).await);
 
-    let (status, _, body) = send(
-        &fixture.router,
-        Method::POST,
-        "/sandboxes/env-cold/mcp",
-        Some(jsonrpc(json!(2), "tools/list", json!({}))),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let response = response_message(&body, &json!(2));
-    let tools = response["result"]["tools"].as_array().unwrap();
-    assert!(tools.iter().any(|tool| tool["name"] == "Read"));
-    assert!(!fixture.manager.is_running("env-cold").await);
-    assert!(!workspace.exists(), "冷态 discovery 不得创建 workspace");
-
-    let (status, headers, _) = send(
-        &fixture.router,
-        Method::GET,
-        "/sandboxes/env-cold/mcp",
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(headers.get(header::ALLOW).unwrap(), "POST");
-    let (status, _, body) = send(
-        &fixture.router,
-        Method::GET,
-        "/sandboxes/env-cold/mcp",
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-    assert!(String::from_utf8_lossy(&body).contains("sandbox_cold"));
-
-    let (status, headers, _) = send(
-        &fixture.router,
-        Method::PUT,
-        "/sandboxes/env-cold/mcp",
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(headers.get(header::ALLOW).unwrap(), "POST, GET, DELETE");
-
-    let (status, _, body) = send(
-        &fixture.router,
-        Method::POST,
-        "/sandboxes/missing/mcp",
-        Some(jsonrpc(
-            json!(3),
-            "tools/call",
-            with_meta(json!({"name": "Read", "arguments": {}})),
-        )),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(String::from_utf8_lossy(&body).contains("sandbox_not_found"));
-}
-
-#[tokio::test]
-async fn first_tool_call_starts_worker_and_forwards_tools() {
-    let fixture = fixture(0, ColdSnapshot::empty()).await;
-    reserve(&fixture, "env-run").await;
-    let sandbox_id = peri_sandbox::derive_sandbox_id("env-run");
+    let ready = start(&fixture, &path).await;
+    assert_eq!(ready["mcp_url"], format!("http://127.0.0.1:8081{mcp}"));
     let workspace = fixture.root.join(&sandbox_id).join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let file = workspace.join("hello.txt");
@@ -278,7 +207,7 @@ async fn first_tool_call_starts_worker_and_forwards_tools() {
     let (status, headers, body) = send(
         &fixture.router,
         Method::POST,
-        "/sandboxes/env-run/mcp",
+        &mcp,
         Some(jsonrpc(
             json!(7),
             "tools/call",
@@ -287,7 +216,6 @@ async fn first_tool_call_starts_worker_and_forwards_tools() {
                 "arguments": { "file_path": file.to_string_lossy() }
             })),
         )),
-        &[("authorization", "Bearer outer-swarm-token")],
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -295,18 +223,13 @@ async fn first_tool_call_starts_worker_and_forwards_tools() {
     let response = response_message(&body, &json!(7));
     let text = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("hello from the sandbox"), "{text}");
-    assert!(fixture.manager.is_running("env-run").await);
-    assert!(fixture
-        .manager
-        .provider_version("env-run")
-        .is_some_and(|version| !version.is_empty()));
+    assert!(fixture.manager.is_running(&sandbox_id).await);
 
     let (status, _, body) = send(
         &fixture.router,
         Method::POST,
-        "/sandboxes/env-run/mcp",
+        &mcp,
         Some(jsonrpc(json!(8), "tools/list", with_meta(json!({})))),
-        &[],
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -321,7 +244,7 @@ async fn first_tool_call_starts_worker_and_forwards_tools() {
     let (status, _, body) = send(
         &fixture.router,
         Method::POST,
-        "/sandboxes/env-run/mcp",
+        &mcp,
         Some(jsonrpc(
             json!(9),
             "initialize",
@@ -331,7 +254,6 @@ async fn first_tool_call_starts_worker_and_forwards_tools() {
                 "clientInfo": {"name": "s3-test", "version": "1"}
             }),
         )),
-        &[("mcp-protocol-version", "2026-07-28")],
     )
     .await;
     if status == StatusCode::OK {
@@ -341,38 +263,19 @@ async fn first_tool_call_starts_worker_and_forwards_tools() {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
-    let (status, _, body) = send(
-        &fixture.router,
-        Method::GET,
-        "/v1/sandboxes/env-run",
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(
-        serde_json::from_slice::<Value>(&body).unwrap()["sandbox"]["providerVersion"]
-            .as_str()
-            .is_some_and(|version| !version.is_empty())
-    );
-
-    let (status, _, _) = send(
-        &fixture.router,
-        Method::DELETE,
-        "/v1/sandboxes/env-run",
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(&fixture.router, Method::POST, &format!("{path}/stop"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(&fixture.router, Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]
-async fn listen_streams_ack_complete_and_blocks_idle() {
-    let fixture = fixture(1_000, ColdSnapshot::empty()).await;
-    reserve(&fixture, "env-listen").await;
-    let ensure = fixture.manager.ensure("env-listen").await.unwrap();
-    assert_eq!(ensure.state, peri_sandbox::SandboxState::Ready);
+async fn listen_ack_stream_pins_worker_until_disconnect() {
+    let fixture = fixture(1_000).await;
+    let sandbox_id = derive_sandbox_id("env-listen");
+    let path = sandbox_path(&sandbox_id);
+    reserve(&fixture, &path).await;
+    start(&fixture, &path).await;
 
     let listen = jsonrpc(
         json!("listen-1"),
@@ -391,7 +294,8 @@ async fn listen_streams_ack_complete_and_blocks_idle() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/sandboxes/env-listen/mcp")
+                .uri(format!("{path}/mcp"))
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::ACCEPT, "application/json, text/event-stream")
                 .header("mcp-protocol-version", "2026-07-28")
@@ -419,17 +323,17 @@ async fn listen_streams_ack_complete_and_blocks_idle() {
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let sweep = fixture.manager.sweep_idle().await;
     assert!(sweep.reclaimed.is_empty(), "listen 期间不得回收");
-    assert!(sweep.in_flight.contains(&"env-listen".to_owned()));
+    assert!(sweep.in_flight.contains(&sandbox_id));
 
     // 断开客户端后占用释放；下一轮扫描回收。
     drop(reader);
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     let sweep = fixture.manager.sweep_idle().await;
     assert!(
-        sweep.reclaimed.contains(&"env-listen".to_owned()),
+        sweep.reclaimed.contains(&sandbox_id),
         "断连后应可回收: {sweep:?}"
     );
-    assert!(!fixture.manager.is_running("env-listen").await);
+    assert!(!fixture.manager.is_running(&sandbox_id).await);
 }
 
 #[derive(Debug)]
@@ -455,46 +359,31 @@ impl WorkerLauncher for NoMcpLauncher {
 }
 
 #[tokio::test]
-async fn running_without_inner_service_maps_to_502() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().join("sandboxes");
-    std::fs::create_dir_all(&root).unwrap();
-    let manager = Manager::new(ManagerConfig {
-        root: root.clone(),
-        bindings: Arc::new(BindingsStore::load(&root).unwrap()),
-        idle_ms: 0,
-        launcher: Arc::new(NoMcpLauncher),
-    })
-    .unwrap();
-    let router = router(AdminState::new(
-        Arc::new(manager),
-        None,
-        "127.0.0.1:8081".to_owned(),
-    ));
-    let (status, _, _) = send(
-        &router,
-        Method::POST,
-        "/v1/sandboxes",
-        Some(json!({"logicalEnvId": "env-no-mcp", "lazy": true})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+async fn running_without_inner_service_is_not_mcp_ready() {
+    let fixture = fixture_with_launcher(0, Arc::new(NoMcpLauncher)).await;
+    let id = derive_sandbox_id("env-no-mcp");
+    let path = sandbox_path(&id);
+    reserve(&fixture, &path).await;
+    fixture.manager.ensure(&id).await.unwrap();
+    assert!(fixture.manager.is_running(&id).await);
 
     let (status, _, body) = send(
-        &router,
+        &fixture.router,
         Method::POST,
-        "/sandboxes/env-no-mcp/mcp",
+        &format!("{path}/mcp"),
         Some(jsonrpc(
             json!(1),
             "tools/call",
             with_meta(json!({"name": "Read", "arguments": {}})),
         )),
-        &[],
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert!(String::from_utf8_lossy(&body).contains("mcp_unavailable"));
+    assert_eq!(status, StatusCode::CONFLICT);
+    let problem: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        problem["type"],
+        "urn:peri:sandbox:problem:sandbox-not-ready"
+    );
 }
 
 struct SseReader {

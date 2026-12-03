@@ -12,7 +12,6 @@ import {
   SRT_VAULT_RUNTIME_VERSION,
   SRT_VAULT_VERSION,
   computeVaultPatchFingerprint,
-  srtVaultStatus,
   verifyVaultPatch,
 } from '../../src/vault/srt-patch.js';
 
@@ -174,21 +173,4 @@ test('the fingerprint is independent of file order and covers version fields', (
       files: { 'a.js': 'a'.repeat(64), 'b.js': 'b'.repeat(64) },
     }),
   );
-});
-
-test('srtVaultStatus reports fixed reasons without paths or digests on failure', () => {
-  const status = srtVaultStatus(srtRuntime().packageRoot);
-  assert.equal(status.available, true);
-  assert.equal(status.reason, 'ok');
-  assert.match(status.fingerprint ?? '', /^[a-f0-9]{64}$/);
-  const missing = mkdtempSync(join(tmpdir(), 'peri-srt-status-'));
-  try {
-    const refused = srtVaultStatus(missing);
-    assert.equal(refused.available, false);
-    assert.equal(refused.reason, 'patch_missing');
-    assert.equal(refused.version, null);
-    assert.equal(refused.fingerprint, null);
-  } finally {
-    rmSync(missing, { recursive: true, force: true });
-  }
 });

@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
+use peri_sandbox_protocol::WORKSPACE_HEADER;
 use serde_json::{json, Value};
 use url::Url;
 
@@ -32,9 +33,8 @@ fn config(base_url: &str) -> SandboxClientConfig {
     }
 }
 
-fn workspace_header(id: &str) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(format!("/var/lib/peri-sandbox/sandboxes/{id}/workspace").as_bytes())
+fn workspace_path(id: &str) -> String {
+    format!("/var/lib/peri-sandbox/sandboxes/{id}/workspace")
 }
 
 fn view(state: &str, has_started: bool) -> Value {
@@ -72,6 +72,8 @@ struct Stub {
     status: u16,
     body: Value,
     with_workspace: bool,
+    describe_delay: Duration,
+    start_pending: bool,
     stop_pending: bool,
     seen: Mutex<Vec<(String, Option<String>)>>,
 }
@@ -104,10 +106,11 @@ impl Stub {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::OK);
         let mut response = (status, Json(self.body.clone())).into_response();
         if self.with_workspace {
-            response.headers_mut().insert(
-                "x-peri-sandbox-workspace",
-                workspace_header(id).parse().expect("header"),
-            );
+            let workspace =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(workspace_path(id));
+            response
+                .headers_mut()
+                .insert(WORKSPACE_HEADER, workspace.parse().expect("header"));
         }
         response
     }
@@ -119,6 +122,9 @@ async fn describe(
     headers: HeaderMap,
 ) -> Response {
     stub.record(format!("GET /v1/sandboxes/{id}"), &headers);
+    if !stub.describe_delay.is_zero() {
+        tokio::time::sleep(stub.describe_delay).await;
+    }
     stub.response(&id)
 }
 
@@ -137,6 +143,9 @@ async fn start(
     headers: HeaderMap,
 ) -> Response {
     stub.record(format!("POST /v1/sandboxes/{id}/start"), &headers);
+    if stub.start_pending {
+        return StatusCode::ACCEPTED.into_response();
+    }
     stub.response(&id)
 }
 
@@ -245,6 +254,62 @@ async fn observe_reads_the_native_view_and_sends_the_outer_bearer() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].0, format!("GET /v1/sandboxes/{}", id()));
     assert_eq!(seen[0].1, Some(format!("Bearer {OUTER_TOKEN}")));
+}
+
+#[tokio::test]
+async fn observe_detail_requires_the_persisted_workspace_path() {
+    let stub = Arc::new(Stub::new(200, view("ready", true)).with_workspace());
+    let base_url = start_stub(stub).await;
+    let client = SandboxClient::new(config(&base_url));
+    let id = id();
+
+    let observation = client
+        .observe_detail(ENV, &id, &workspace_path(&id))
+        .await
+        .expect("matching workspace");
+    assert_eq!(observation.state, SandboxBridgeState::Ready);
+
+    let other_workspace = format!("/srv/old-sandbox-volume/{id}/workspace");
+    assert!(matches!(
+        client.observe_detail(ENV, &id, &other_workspace).await,
+        Err(SandboxClientError::Invalid(_))
+    ));
+}
+
+#[tokio::test]
+async fn observe_detail_keeps_retrieve_on_the_short_timeout() {
+    let stub = Arc::new(Stub {
+        describe_delay: Duration::from_secs(2),
+        ..Stub::new(200, view("ready", true)).with_workspace()
+    });
+    let base_url = start_stub(stub).await;
+    let client = SandboxClient::new(config(&base_url));
+    let id = id();
+
+    assert!(matches!(
+        client.observe_detail(ENV, &id, &workspace_path(&id)).await,
+        Err(SandboxClientError::Unavailable(_))
+    ));
+}
+
+#[tokio::test]
+async fn an_accepted_start_requires_a_ready_view_with_an_mcp_url() {
+    let stub = Arc::new(Stub {
+        start_pending: true,
+        ..Stub::new(200, view("ready", true)).with_workspace()
+    });
+    let base_url = start_stub(Arc::clone(&stub)).await;
+    let client = SandboxClient::new(config(&base_url));
+    let id = id();
+
+    assert!(matches!(
+        client.start_native(ENV, &id).await,
+        Err(SandboxClientError::Invalid(_))
+    ));
+    let seen = stub.seen.lock().expect("stub lock");
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, format!("POST /v1/sandboxes/{id}/start"));
+    assert_eq!(seen[1].0, format!("GET /v1/sandboxes/{id}"));
 }
 
 #[tokio::test]

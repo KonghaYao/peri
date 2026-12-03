@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use peri_acp_types::session_store::SessionStoreLocator;
 
+#[cfg(feature = "full")]
+use super::{preflight_external_engine, BootstrapError, RivetConfig};
 use super::{
-    preflight_external_engine, BootstrapConfig, BootstrapError, RivetConfig, RivetEngineSpawn,
-    DEFAULT_BOOTSTRAP_BIND, DEFAULT_RIVET_ENDPOINT, DEFAULT_RIVET_NAMESPACE, DEFAULT_RIVET_POOL,
-    DEFAULT_STORE_ENGINE, MACHINE_ID_ENV, RIVET_ENDPOINT_ENV, RIVET_ENGINE_SPAWN_ENV,
-    RIVET_NAMESPACE_ENV, RIVET_POOL_ENV, RIVET_TOKEN_ENV, SESSION_STORE_ENV, SETTINGS_JSON_ENV,
-    STATE_STORE_ENV, STORE_ENGINE_ENV,
+    BootstrapConfig, RivetEngineSpawn, DEFAULT_BOOTSTRAP_BIND, DEFAULT_RIVET_ENDPOINT,
+    DEFAULT_RIVET_NAMESPACE, DEFAULT_RIVET_POOL, DEFAULT_STORE_ENGINE, MACHINE_ID_ENV,
+    RIVET_ENDPOINT_ENV, RIVET_ENGINE_SPAWN_ENV, RIVET_NAMESPACE_ENV, RIVET_POOL_ENV,
+    RIVET_TOKEN_ENV, SESSION_STORE_ENV, SETTINGS_JSON_ENV, STATE_STORE_ENV, STORE_ENGINE_ENV,
 };
 use crate::config::{
     ConfigError, API_KEY_ENV, BIND_ALLOW_NON_LOOPBACK_ENV, BIND_ENV, DEFAULT_SSE_HEARTBEAT_MS,
@@ -138,6 +139,24 @@ fn complete_environment_parses_with_bootstrap_defaults() {
     assert!(config.settings_json.is_none());
     assert_eq!(config.session_store_locator.as_str(), SESSION_STORE_VALUE);
     assert_eq!(config.state_store_locator.as_str(), STATE_STORE_VALUE);
+}
+
+#[test]
+fn mini_ignores_rivet_credential_references_from_a_full_deployment() {
+    let mut env: HashMap<_, _> = base_env().into_iter().collect();
+    env.extend([
+        (RIVET_ENDPOINT_ENV, EXTERNAL_ENDPOINT.to_owned()),
+        (RIVET_ENGINE_SPAWN_ENV, "never".to_owned()),
+        (RIVET_TOKEN_ENV, RIVET_TOKEN_ENV_NAME.to_owned()),
+    ]);
+    let lookup = |name: &str| env.get(name).cloned();
+    let mini = BootstrapConfig::from_env_map_for_mode(lookup, true).expect("mini config");
+    assert_eq!(mini.rivet.endpoint_string(), DEFAULT_RIVET_ENDPOINT);
+    assert_eq!(mini.session_store_locator.as_str(), SESSION_STORE_VALUE);
+    assert_eq!(mini.state_store_locator.as_str(), STATE_STORE_VALUE);
+
+    let reason = expect_invalid(BootstrapConfig::from_env_map(lookup), RIVET_TOKEN_ENV);
+    assert_eq!(reason, format!("{RIVET_TOKEN_ENV_NAME} is not set"));
 }
 
 #[test]
@@ -776,6 +795,7 @@ fn namespace_and_pool_are_validated_as_deployment_identity() {
     assert_eq!(config.rivet.pool, "swarm-prod");
 }
 
+#[cfg(feature = "full")]
 fn rivet_for(endpoint: &str, spawn: RivetEngineSpawn) -> RivetConfig {
     RivetConfig {
         endpoint: url::Url::parse(endpoint).expect("endpoint"),
@@ -786,6 +806,7 @@ fn rivet_for(endpoint: &str, spawn: RivetEngineSpawn) -> RivetConfig {
     }
 }
 
+#[cfg(feature = "full")]
 #[tokio::test]
 async fn an_unreachable_external_engine_fails_before_any_store_is_opened() {
     // Reserve a loopback port and release it: nothing listens on it afterwards.
@@ -806,6 +827,7 @@ async fn an_unreachable_external_engine_fails_before_any_store_is_opened() {
     }
 }
 
+#[cfg(feature = "full")]
 #[tokio::test]
 async fn a_reachable_external_engine_passes_the_probe_and_local_modes_skip_it() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

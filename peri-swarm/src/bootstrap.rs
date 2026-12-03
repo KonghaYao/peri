@@ -342,8 +342,20 @@ impl BootstrapConfig {
         Self::from_env_map(|name| std::env::var(name).ok())
     }
 
+    /// Mini runs its own local scheduler without a Rivet engine.
+    pub fn from_env_for_mini() -> Result<Self, ConfigError> {
+        Self::from_env_map_for_mode(|name| std::env::var(name).ok(), true)
+    }
+
     /// Parse from an arbitrary lookup so tests and `from_env` share one path.
     pub fn from_env_map<F>(lookup: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::from_env_map_for_mode(lookup, false)
+    }
+
+    fn from_env_map_for_mode<F>(lookup: F, mini: bool) -> Result<Self, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -389,7 +401,11 @@ impl BootstrapConfig {
             });
         }
 
-        let rivet = rivet_config(&lookup)?;
+        let rivet = if mini {
+            rivet_config(&|_| None)?
+        } else {
+            rivet_config(&lookup)?
+        };
 
         let machine_id_raw =
             lookup(MACHINE_ID_ENV).ok_or(ConfigError::MissingEnv(MACHINE_ID_ENV))?;

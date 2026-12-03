@@ -23,15 +23,6 @@ export interface SrtVaultPatch {
   readonly files: Readonly<Record<string, string>>;
 }
 
-export type SrtVaultUnavailableReason = 'patch_missing' | 'patch_mismatch' | 'unsupported_environment';
-
-export interface SrtVaultStatus {
-  readonly available: boolean;
-  readonly reason: 'ok' | SrtVaultUnavailableReason;
-  readonly version: string | null;
-  readonly fingerprint: string | null;
-}
-
 function sha256(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
 }
@@ -136,19 +127,4 @@ export function ensureSrtVaultPatch(): SrtVaultPatch {
     );
   }
   return verifyVaultPatch(root);
-}
-
-/** Non-throwing probe used by the vault runtime facade and the UDS handshake. */
-export function srtVaultStatus(packageRoot?: string): SrtVaultStatus {
-  try {
-    const root = packageRoot ?? srtRuntime().packageRoot;
-    const patch = verifyVaultPatch(root);
-    return { available: true, reason: 'ok', version: patch.version, fingerprint: patch.fingerprint };
-  } catch (error) {
-    if (error instanceof SandboxError && error.code === 'vault_patch_mismatch')
-      return { available: false, reason: 'patch_mismatch', version: null, fingerprint: null };
-    if (error instanceof SandboxError && error.code === 'vault_patch_missing')
-      return { available: false, reason: 'patch_missing', version: null, fingerprint: null };
-    return { available: false, reason: 'unsupported_environment', version: null, fingerprint: null };
-  }
 }
