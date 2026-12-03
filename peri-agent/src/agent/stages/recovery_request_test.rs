@@ -428,6 +428,37 @@ async fn legacy_hard_memory_is_recognized_and_corrected_in_the_request() {
     );
 }
 
+/// Revision advanced after hard snapshot with no matching completion receipt yet:
+/// show the advanced note and do not invent an outcome.
+#[tokio::test]
+async fn advanced_revision_without_receipt_keeps_note_without_invented_outcome() {
+    let sampled =
+        RecoveryTools::from_catalog(&SessionToolCatalog::new(v5_tools(), None).snapshot());
+    let (transcript, _) = transcript_with_full("session-a", &sampled);
+    let task_manager = Arc::new(StaticTaskManager {
+        snapshot: TaskSnapshot {
+            revision: 5,
+            tasks: Vec::new(),
+        },
+    });
+    let fixture = fixture(transcript, v5_tools(), Some(task_manager), None);
+    run(&fixture).await;
+
+    let text = request_text(&last_request(&fixture));
+    assert!(
+        text.contains(crate::agent::compact_v2::ADVANCED_SNAPSHOT_NOTE),
+        "revision 推进且无回执时必须保留推进说明：{text}"
+    );
+    assert!(
+        text.contains("do not infer its outcome from this snapshot"),
+        "不得凭空推断终态：{text}"
+    );
+    assert!(
+        !text.contains("completed with exit"),
+        "没有回执时不得捏造完成正文：{text}"
+    );
+}
+
 /// 压缩期间完成的任务：硬记忆按采样后的终态过滤，完成回执只在请求里出现一次。
 #[tokio::test]
 async fn completed_task_during_compaction_delivers_one_receipt_without_stale_entry() {

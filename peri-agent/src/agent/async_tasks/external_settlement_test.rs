@@ -59,6 +59,59 @@ async fn reconcile_terminal(
     manager.settle_external(ticket, transition, result).await
 }
 
+/// F-COMPACT-002：handled monitor_read nextSeq advances the live owner cursor.
+#[test]
+fn update_monitor_after_seq_writes_handled_page_cursor() {
+    let manager = TaskManager::new();
+    let mut registration = make_registration(ok_notify());
+    registration.owner = ExternalTaskOwner::monitor("monitor-server-7");
+    registration.kind = BgTaskKind::Mcp;
+    let ticket = manager
+        .register_external(registration)
+        .expect("monitor registration must succeed");
+    let revision_before = TaskManagerPort::snapshot(&manager).revision;
+
+    assert!(
+        manager.update_monitor_after_seq("monitor-server-7", 42),
+        "matching monitor owner must update"
+    );
+    assert!(
+        !manager.update_monitor_after_seq("monitor-other", 99),
+        "unrelated monitor ids must not match"
+    );
+    assert!(
+        !manager.update_monitor_after_seq("monitor-server-7", 40),
+        "lower nextSeq must not rewind the cursor"
+    );
+    assert!(
+        !manager.update_monitor_after_seq("monitor-server-7", 42),
+        "equal nextSeq is a no-op"
+    );
+    assert!(
+        manager.update_monitor_after_seq("monitor-server-7", 50),
+        "higher nextSeq must advance"
+    );
+
+    let snapshot: TaskSnapshot = TaskManagerPort::snapshot(&manager);
+    assert_eq!(
+        snapshot.revision, revision_before,
+        "cursor-only writes must not bump revision (avoids false ADVANCED_SNAPSHOT_NOTE / ACP Warning)"
+    );
+    let owner = snapshot
+        .tasks
+        .iter()
+        .find(|task| task.task_id == ticket.task_id())
+        .and_then(|task| task.external_owner.as_ref())
+        .expect("owner must remain on the projection");
+    match &owner.handle {
+        peri_acp_types::tasks::TaskOwnerHandle::Monitor { task_id, after_seq } => {
+            assert_eq!(task_id, "monitor-server-7");
+            assert_eq!(*after_seq, Some(50));
+        }
+        other => panic!("expected monitor owner, got {other:?}"),
+    }
+}
+
 // 回归：未知任务不能以 Ok(false) 让订阅误认为完成投递。
 #[tokio::test]
 async fn test_missing_external_task_reports_unconfirmed_delivery() {

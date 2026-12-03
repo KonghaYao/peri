@@ -255,6 +255,43 @@ impl BackgroundTaskRegistry {
         self.changes.subscribe()
     }
 
+    /// Advance a Monitor owner's handled-page cursor (`nextSeq` → `after_seq`).
+    ///
+    /// Matches `ExternalTaskOwner::Monitor.task_id` (monitor-side id). Cursor is
+    /// monotonic: equal or lower `after_seq` is ignored so out-of-order pages
+    /// cannot rewind recovery. Cursor-only writes do **not** emit
+    /// `BgRegistryEvent::Updated` or bump snapshot `revision` (those signal
+    /// lifecycle/status changes; ACP maps non-`running` Updated to Warning and
+    /// recovery treats revision advances as possible completion).
+    ///
+    /// Returns whether any record's cursor advanced.
+    pub fn update_monitor_after_seq(&self, monitor_task_id: &str, after_seq: u64) -> bool {
+        use peri_acp_types::tasks::TaskOwnerHandle;
+        let mut projection = self.projection.lock();
+        let mut advanced = false;
+        for record in projection.records.values_mut() {
+            let Some(owner) = record.external_owner.as_mut() else {
+                continue;
+            };
+            let TaskOwnerHandle::Monitor {
+                task_id,
+                after_seq: cursor,
+            } = &mut owner.handle
+            else {
+                continue;
+            };
+            if task_id != monitor_task_id {
+                continue;
+            }
+            if cursor.is_some_and(|current| after_seq <= current) {
+                continue;
+            }
+            *cursor = Some(after_seq);
+            advanced = true;
+        }
+        advanced
+    }
+
     /// 设置 ACP 事件推送通道（由 executor 在 run_session_loop 调用）
     pub fn set_event_sender(
         &self,
