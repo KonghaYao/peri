@@ -27,7 +27,9 @@ use peri_theme::atoms::THEME_ATOM;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::{Constraint, Direction, Position, Rect};
 use ratatui_kit::ratatui::style::Modifier;
+use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
+use ratatui_kit::ratatui::text::Span;
 use ratatui_kit::ratatui::text::Text as RatText;
 use ratatui_kit::ratatui::widgets::Block;
 use ratatui_kit::ratatui::widgets::Padding;
@@ -70,8 +72,12 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     // 订阅 IMAGE_HOVER：Moved handler 写入时触发消息区重渲染（hover 行
     // 绝对路径显示/清除）。读取仍在渲染 body 视口循环（读副本，G3 视口级）。
     hooks.use_atom(&IMAGE_HOVER);
+    // 启动恢复（--resume / -c）在首批消息到达前也属于「聊天界面」：先展示
+    // 恢复状态，而不是欢迎页。内容一到即由本组件的 effect 清除标记。
+    let restoring_atom = hooks.use_atom(&crate::kit::atoms::SESSION_RESTORING);
 
     let (snapshot, publication) = self::vm_cache::read_render_snapshot();
+    let items_len = snapshot.items.len();
     let todo_items = todo_atom.read().clone();
     let is_loading = acp_state.read().is_loading;
 
@@ -161,7 +167,24 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         ))
     });
 
-    let empty = snapshot.items.is_empty() && !is_loading && todo_items.is_empty();
+    let restoring = *restoring_atom.read() && snapshot.items.is_empty();
+    // 首批内容已发布：恢复提示的使命结束（写入放在 effect 里，不在渲染 body 内
+    // 触发订阅唤醒）。
+    hooks.use_effect(
+        move || {
+            if items_len > 0 && crate::kit::atoms::SESSION_RESTORING.get() {
+                crate::kit::atoms::SESSION_RESTORING.set(false);
+            }
+        },
+        (items_len, vm_generation),
+    );
+
+    let empty = welcome_visible(
+        snapshot.items.is_empty(),
+        is_loading,
+        todo_items.is_empty(),
+        restoring,
+    );
     // [Why has_content 而非 !footer_lines.is_empty()] footer 常驻渲染后恒非空
     // （idle 态含静止 spinner 占位行），空态若据此判定会让 Welcome 页面被
     // footer 占位行污染；仅当有实质内容（summary/todo）时才在 Welcome 下展示。
@@ -172,6 +195,9 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     };
 
     let scroll_state = hooks.use_state(scroll::ScrollPos::default);
+    // 粘性吸底开关：默认跟随；用户向上滚动即退出（浏览模式），滚回底部才恢复。
+    // 必须在 prepare 之前声明：prepare 依赖它决定本帧实际可见区（吸底时为首帧底部）。
+    let follow_bottom = hooks.use_state(|| true);
     let prev_items_len = hooks.use_state(|| 0usize);
     let _prev_is_loading = hooks.use_state(|| false);
     let _todo_hash = footer::hash_todo_items(&todo_items);
@@ -202,7 +228,6 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
 
     let vis_height = area_rect.map(|r| r.height).unwrap_or(60).max(1);
 
-    let items_len = snapshot.items.len();
     let context = crate::kit::entry_render_cache::EntryRenderContext::capture(
         Arc::clone(&theme.read()),
         *language.read(),
@@ -240,6 +265,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         reset_generation,
         scroll_state.read().offset(),
         vis_height as usize,
+        *follow_bottom.read(),
     );
     let prepare_end = peri_time::monotonic_now();
     *anchor_slot_state.write_no_update() = transcript_guard.layout.anchor();
@@ -314,8 +340,6 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     // slot_arcs_arc / slot_offsets_arc 后续视口裁剪也要用。Arc::clone 是 O(1) 引用计数，
     // ── 吸底自动跟随 ──
     let last_scrolled_at = hooks.use_state(|| 0usize);
-    // 粘性吸底开关：默认跟随；用户向上滚动即退出（浏览模式），滚回底部才恢复。
-    let follow_bottom = hooks.use_state(|| true);
     handlers::register_new_output_indicator_click(
         &mut hooks,
         new_output_rect,
@@ -463,6 +487,26 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
             usize::from(vis_height),
         )),
     );
+
+    if restoring {
+        // 恢复会话的第一帧：显示聊天区与恢复状态，不再先停在欢迎页。
+        let line = Line::from(Span::styled(
+            crate::i18n::tr("session-restoring"),
+            Style::default().fg(semantic.text.muted),
+        ));
+        return element!(
+            View(
+                flex_direction: Direction::Vertical,
+                width: Constraint::Fill(1),
+                height: Constraint::Fill(1),
+            ) {
+                View(width: Constraint::Fill(1), height: Constraint::Fill(1)) {
+                    Text(text: Paragraph::new(RatText::from(vec![line])).wrap(Wrap { trim: false }))
+                }
+            }
+        )
+        .into_any();
+    }
 
     if empty {
         // 重置滚动条字段，避免 Welcome 页面残留旧会话的滚动条
@@ -764,6 +808,19 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         )),
     );
     render_viewport(viewport_lines, scroll_offset_y, new_output_line)
+}
+
+/// 消息区是否应显示欢迎页。
+///
+/// 启动恢复（`--resume` / `-c`）在内容到达前也走聊天界面，由消息区显示
+/// 「正在恢复会话」；只有既无内容、又不在加载/恢复中且无 todo 时才显示欢迎页。
+pub(crate) fn welcome_visible(
+    items_empty: bool,
+    is_loading: bool,
+    todo_empty: bool,
+    restoring: bool,
+) -> bool {
+    items_empty && !is_loading && todo_empty && !restoring
 }
 
 pub(super) fn render_viewport(

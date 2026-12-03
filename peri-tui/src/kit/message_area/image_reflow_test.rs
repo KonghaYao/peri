@@ -68,6 +68,7 @@ impl Harness {
             0,
             scroll_y,
             usize::from(self.height),
+            false,
         )
     }
 

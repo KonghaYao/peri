@@ -36,6 +36,7 @@ impl TimelineStore {
         reset: u64,
         scroll_y: usize,
         height: usize,
+        follow_bottom: bool,
     ) -> Arc<SlotIndex> {
         let index = self.layout.prepare(
             snapshot,
@@ -48,6 +49,7 @@ impl TimelineStore {
             reset,
             scroll_y,
             height,
+            follow_bottom,
         );
         if self.slots.capacity() > self.slots.len().saturating_mul(2) {
             self.slots.shrink_to_fit();

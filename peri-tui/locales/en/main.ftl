@@ -104,6 +104,10 @@ statusbar-hint-popup =  Esc: close | Enter: confirm
 statusbar-hint-menu =  Esc: close | Tab: navigate | Enter: select 
 statusbar-hint-main =  /: commands | Shift+Enter: newline | Shift+Tab: mode 
 
+# ---- Session Restore ----
+
+session-restoring = Restoring session…
+
 # ---- Welcome Page ----
 
 welcome-title = Peri Agent Framework

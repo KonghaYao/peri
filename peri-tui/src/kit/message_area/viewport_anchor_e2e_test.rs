@@ -232,6 +232,7 @@ fn publish_then_relocate(
         reset,
         0,
         10,
+        false,
     );
     let epoch_before = crate::kit::atoms::HISTORY_PREPEND_EPOCH.get();
     // 视口顶行落在锚点单元内（`within_unit` 行），这样「单元内位移」参与判据，不能退化成 0。
@@ -265,6 +266,7 @@ fn publish_then_relocate(
         reset,
         scroll_y,
         10,
+        false,
     );
     let relocation = transcript
         .take_prepend_relocation()

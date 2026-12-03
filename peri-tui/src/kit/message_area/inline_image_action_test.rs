@@ -91,6 +91,7 @@ impl Harness {
             0,
             scroll_y,
             usize::from(HEIGHT),
+            false,
         );
         self.transcript.warm_visible(
             &self.snapshot,

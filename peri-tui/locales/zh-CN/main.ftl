@@ -103,6 +103,10 @@ statusbar-hint-popup =  Esc: 关闭 | Enter: 确认
 statusbar-hint-menu =  Esc: 关闭 | Tab: 导航 | Enter: 选择 
 statusbar-hint-main =  /: 命令 | Shift+Enter: 换行 | Shift+Tab: 模式 
 
+# ---- 会话恢复 ----
+
+session-restoring = 正在恢复会话…
+
 # ---- Welcome Page ----
 
 welcome-title = Peri Agent Framework

@@ -435,101 +435,20 @@ struct RenderedCell {
 struct RenderedRow {
     cells: Vec<RenderedCell>,
     style: Style,
-    is_separator: bool,
 }
 
 impl RenderedRow {
-    #[must_use]
-    fn separator(style: Style) -> Self {
-        Self {
-            cells: vec![],
-            style,
-            is_separator: true,
-        }
-    }
     fn height(&self) -> u16 {
-        if self.is_separator {
-            1
-        } else {
-            self.cells
-                .iter()
-                .map(|c| c.lines.len() as u16)
-                .max()
-                .unwrap_or(1)
-                .max(1)
-        }
+        self.cells
+            .iter()
+            .map(|c| c.lines.len() as u16)
+            .max()
+            .unwrap_or(1)
+            .max(1)
     }
 }
 
 // ── 渲染管线（复刻 ratatui-kit render_table） ──────────────────────
-
-fn render_table_to_buffer(
-    buf: &mut Buffer,
-    area: Rect,
-    rows: &[RenderedRow],
-    col_widths: &[u16],
-    border_style: Style,
-    cell_pad: u16,
-) {
-    let mut y = area.y;
-    render_hline(
-        buf,
-        area.x,
-        y,
-        col_widths,
-        '┌',
-        '┬',
-        '┐',
-        border_style,
-        cell_pad,
-    );
-    y += 1;
-    {
-        let iteration_items = rows.iter().enumerate();
-        for (ri, row) in iteration_items {
-            if y >= area.bottom() {
-                break;
-            }
-            if row.is_separator {
-                if ri > 0 && ri < rows.len() - 1 {
-                    render_hline(
-                        buf,
-                        area.x,
-                        y,
-                        col_widths,
-                        '├',
-                        '┼',
-                        '┤',
-                        border_style,
-                        cell_pad,
-                    );
-                    y += 1;
-                }
-                continue;
-            }
-            for li in 0..row.height() {
-                if y >= area.bottom() {
-                    break;
-                }
-                render_row_line(buf, area.x, y, row, li, col_widths, border_style, cell_pad);
-                y += 1;
-            }
-        }
-    }
-    if y < area.bottom() {
-        render_hline(
-            buf,
-            area.x,
-            y,
-            col_widths,
-            '└',
-            '┴',
-            '┘',
-            border_style,
-            cell_pad,
-        );
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 fn render_hline(
@@ -583,13 +502,11 @@ fn render_row_line(
                 put(buf, cx, y, ' ', row.style);
                 cx += 1;
             }
-            let cl = row
-                .cells
-                .get(i)
-                .and_then(|c| c.lines.get(li as usize))
-                .cloned()
-                .unwrap_or_default();
-            render_cell_line(buf, cx, y, w, cl, row.style);
+            if let Some(cell) = row.cells.get(i).and_then(|c| c.lines.get(li as usize)) {
+                render_cell_line(buf, cx, y, w, cell, row.style);
+            } else {
+                render_cell_line(buf, cx, y, w, &Line::default(), row.style);
+            }
             cx += w;
             for _ in 0..pad {
                 put(buf, cx, y, ' ', row.style);
@@ -605,9 +522,9 @@ fn render_row_line(
 }
 
 /// 渲染 Cell 行，CJK 感知——双宽字符第 2 列填空防残影。
-fn render_cell_line(buf: &mut Buffer, x: u16, y: u16, width: u16, line: Line<'static>, rs: Style) {
+fn render_cell_line(buf: &mut Buffer, x: u16, y: u16, width: u16, line: &Line<'static>, rs: Style) {
     let mut off = 0u16;
-    for span in line.spans {
+    for span in &line.spans {
         let s = rs.patch(span.style);
         for c in span.content.chars() {
             let cw = c.width().unwrap_or(0) as u16;
@@ -638,49 +555,56 @@ fn put(buf: &mut Buffer, x: u16, y: u16, c: char, style: Style) {
 pub(crate) fn buffer_to_lines(buf: &Buffer, area: Rect) -> Vec<Line<'static>> {
     let mut lines = Vec::with_capacity(area.height as usize);
     for y in 0..area.height {
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        let mut text = String::new();
-        let mut cur: Option<Style> = None;
-        // 宽字符或组合符号会占多列：完整追加 cell 符号，再按它的显示宽度跳过
-        // 后续列，避免把组合字符（如 e + U+0301）截成首字符。
-        let mut skip = 0u16;
-
-        for x in 0..area.width {
-            if skip > 0 {
-                skip -= 1;
-                continue;
-            }
-
-            let cell = buf.cell((x, y));
-            let symbol = cell.map_or(" ", |c| c.symbol());
-            let style = cell.map(|c| c.style()).unwrap_or_default();
-            let width = symbol.width();
-            if width == 0 {
-                // 宽字符的 ghost cell 或空符号：没有可打印内容。
-                continue;
-            }
-            skip = (width - 1) as u16;
-
-            match cur {
-                Some(s) if s == style => text.push_str(symbol),
-                _ => {
-                    if !text.is_empty() {
-                        spans.push(Span::styled(
-                            std::mem::take(&mut text),
-                            cur.unwrap_or_default(),
-                        ));
-                    }
-                    text.push_str(symbol);
-                    cur = Some(style);
-                }
-            }
-        }
-        if !text.is_empty() {
-            spans.push(Span::styled(text, cur.unwrap_or_default()));
-        }
-        lines.push(Line::from(spans));
+        lines.push(buffer_row_to_line(buf, y, area.width));
     }
     lines
+}
+
+/// 单行 Buffer → `Line`：相邻同样式单元格合并为一个 span。
+///
+/// 表格逐行渲染复用这一份转换（每次只持有一行 Buffer），输出与整表转换一致。
+fn buffer_row_to_line(buf: &Buffer, y: u16, width: u16) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut text = String::new();
+    let mut cur: Option<Style> = None;
+    // 宽字符或组合符号会占多列：完整追加 cell 符号，再按它的显示宽度跳过
+    // 后续列，避免把组合字符（如 e + U+0301）截成首字符。
+    let mut skip = 0u16;
+
+    for x in 0..width {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+
+        let cell = buf.cell((x, y));
+        let symbol = cell.map_or(" ", |c| c.symbol());
+        let style = cell.map(|c| c.style()).unwrap_or_default();
+        let width = symbol.width();
+        if width == 0 {
+            // 宽字符的 ghost cell 或空符号：没有可打印内容。
+            continue;
+        }
+        skip = (width - 1) as u16;
+
+        match cur {
+            Some(s) if s == style => text.push_str(symbol),
+            _ => {
+                if !text.is_empty() {
+                    spans.push(Span::styled(
+                        std::mem::take(&mut text),
+                        cur.unwrap_or_default(),
+                    ));
+                }
+                text.push_str(symbol);
+                cur = Some(style);
+            }
+        }
+    }
+    if !text.is_empty() {
+        spans.push(Span::styled(text, cur.unwrap_or_default()));
+    }
+    Line::from(spans)
 }
 
 // ── 公开 API ───────────────────────────────────────────────────────
@@ -739,57 +663,105 @@ pub fn table_data_to_lines(
         Some(Alignment::Right) => RAlignment::Right,
         _ => RAlignment::Left,
     };
-
-    let mut rows = Vec::new();
-
-    if !data.headers.is_empty() {
-        let cells: Vec<RenderedCell> = (0..n)
+    let wrap_row = |cells: &[Vec<Span<'static>>]| -> Vec<RenderedCell> {
+        (0..n)
             .map(|i| {
-                let spans = data.headers.get(i).cloned().unwrap_or_default();
+                let spans = cells.get(i).cloned().unwrap_or_default();
                 RenderedCell {
                     lines: wrap_cell_line(Line::from(spans), wa_usize[i], ha(i)),
                 }
             })
-            .collect();
-        rows.push(RenderedRow {
-            cells,
-            style: theme.header_style,
-            is_separator: false,
-        });
-    }
+            .collect()
+    };
+
+    // 逐行渲染：只持有一行 Buffer，避免为整表分配 `行数 × 列宽` 的终端缓冲区。
+    // 长表（数万行）的首帧成本与峰值内存因此只随单行宽度增长；输出与整表
+    // Buffer 转换逐字节一致。
+    let mut lines = Vec::with_capacity(data.rows.len().saturating_mul(2).saturating_add(4));
+    let mut row_buf = Buffer::empty(Rect::new(0, 0, tw, 1));
+    // 复用行缓冲：每次转换后重置为空白，等价于旧实现每行独立的 `Buffer::empty`。
+    // 否则窄列放不下宽字符时 `render_cell_line` 提前返回，上一行（边框或分隔线）
+    // 写在单元格里的字形会残留到下一行。
+    let emit = |lines: &mut Vec<Line<'static>>, row_buf: &mut Buffer| {
+        lines.push(buffer_row_to_line(row_buf, 0, tw));
+        row_buf.reset();
+    };
+
+    render_hline(
+        &mut row_buf,
+        0,
+        0,
+        &wa,
+        '┌',
+        '┬',
+        '┐',
+        theme.border_style,
+        1,
+    );
+    emit(&mut lines, &mut row_buf);
 
     if !data.headers.is_empty() {
-        rows.push(RenderedRow::separator(theme.border_style));
+        let row = RenderedRow {
+            cells: wrap_row(&data.headers),
+            style: theme.header_style,
+        };
+        for li in 0..row.height() {
+            render_row_line(&mut row_buf, 0, 0, &row, li, &wa, theme.border_style, 1);
+            emit(&mut lines, &mut row_buf);
+        }
+        render_hline(
+            &mut row_buf,
+            0,
+            0,
+            &wa,
+            '├',
+            '┼',
+            '┤',
+            theme.border_style,
+            1,
+        );
+        emit(&mut lines, &mut row_buf);
     }
 
-    {
-        let iteration_items = data.rows.iter().enumerate();
-        for (i, row) in iteration_items {
-            let cells: Vec<RenderedCell> = (0..n)
-                .map(|i| {
-                    let spans = row.get(i).cloned().unwrap_or_default();
-                    RenderedCell {
-                        lines: wrap_cell_line(Line::from(spans), wa_usize[i], ha(i)),
-                    }
-                })
-                .collect();
-            rows.push(RenderedRow {
-                cells,
-                style: theme.row_style,
-                is_separator: false,
-            });
-            // 数据行之间的横向分隔线（最后一行之后不画）
-            if i + 1 < data.rows.len() {
-                rows.push(RenderedRow::separator(theme.border_style));
-            }
+    for (i, source) in data.rows.iter().enumerate() {
+        let row = RenderedRow {
+            cells: wrap_row(source),
+            style: theme.row_style,
+        };
+        for li in 0..row.height() {
+            render_row_line(&mut row_buf, 0, 0, &row, li, &wa, theme.border_style, 1);
+            emit(&mut lines, &mut row_buf);
+        }
+        // 数据行之间的横向分隔线（最后一行之后不画）
+        if i + 1 < data.rows.len() {
+            render_hline(
+                &mut row_buf,
+                0,
+                0,
+                &wa,
+                '├',
+                '┼',
+                '┤',
+                theme.border_style,
+                1,
+            );
+            emit(&mut lines, &mut row_buf);
         }
     }
 
-    let th = (rows.iter().map(|r| r.height() as usize).sum::<usize>() + 2) as u16;
-    let area = Rect::new(0, 0, tw, th);
-    let mut buf = Buffer::empty(area);
-    render_table_to_buffer(&mut buf, area, &rows, &wa, theme.border_style, 1);
-    buffer_to_lines(&buf, area)
+    render_hline(
+        &mut row_buf,
+        0,
+        0,
+        &wa,
+        '└',
+        '┴',
+        '┘',
+        theme.border_style,
+        1,
+    );
+    emit(&mut lines, &mut row_buf);
+    lines
 }
 
 /// 用 [`ThemeDefinition`] 的主题色渲染 Markdown 表格。

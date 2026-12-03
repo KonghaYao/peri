@@ -49,6 +49,17 @@ fn test_empty_without_todo_is_truly_empty() {
 }
 
 #[test]
+fn test_restoring_session_shows_chat_not_welcome() {
+    // 恢复中即使没有消息也属于聊天界面（显示「正在恢复会话」）。
+    assert!(!super::welcome_visible(true, false, true, true));
+
+    // 非恢复的空会话仍显示欢迎页；加载中同样不显示。
+    assert!(super::welcome_visible(true, false, true, false));
+    assert!(!super::welcome_visible(true, true, true, false));
+    assert!(!super::welcome_visible(true, false, false, false));
+}
+
+#[test]
 fn test_total_visual_rows_exceeds_u16_max() {
     let core_rows = u16::MAX as usize + 100;
     let footer_rows = 3;

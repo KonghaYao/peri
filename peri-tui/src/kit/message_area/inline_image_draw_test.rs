@@ -81,6 +81,7 @@ impl Harness {
             0,
             scroll_y,
             height,
+            false,
         );
         self.transcript
             .warm_visible(&self.snapshot, &mut self.caches, scroll_y, height)
