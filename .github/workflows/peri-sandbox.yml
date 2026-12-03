@@ -1,8 +1,8 @@
 name: Peri Sandbox
 
-# Rust crate `peri-sandbox`（目录 peri-sandbox-service）与协议 crate peri-sandbox-protocol。
-# PR/路径变更：测试并打包 Linux 二进制 artifact。
-# main / 手动 / peri-sandbox-v* tag：推送 GHCR 镜像；tag 另发 GitHub Release 二进制。
+# Rust crate `peri-sandbox`（目录 peri-sandbox-service）与 peri-sandbox-protocol。
+# 仅发布二进制（无 Docker / GHCR）。矩阵：linux-x86_64、linux-aarch64、macos-aarch64。
+# 不含 macos-x86_64。tag `peri-sandbox-v*` 汇总为 GitHub Release。
 
 on:
     push:
@@ -19,7 +19,6 @@ on:
             - 'patches/**'
             - 'scripts/cargo-rmcp-patched.sh'
             - 'scripts/ci-materialize-patches.sh'
-            - 'deploy/images/**'
             - 'Cargo.toml'
             - 'Cargo.lock'
             - 'rust-toolchain.toml'
@@ -43,7 +42,6 @@ on:
             - 'patches/**'
             - 'scripts/cargo-rmcp-patched.sh'
             - 'scripts/ci-materialize-patches.sh'
-            - 'deploy/images/**'
             - 'Cargo.toml'
             - 'Cargo.lock'
             - 'rust-toolchain.toml'
@@ -68,14 +66,12 @@ permissions:
     contents: read
 
 jobs:
-    test-and-pack:
-        name: Test and pack binary
+    test:
+        name: Test (linux-x86_64)
         env:
             MISE_ENABLE_TOOLS: rust,python,cmake
         runs-on: ubuntu-24.04
         timeout-minutes: 60
-        outputs:
-            version: ${{ steps.version.outputs.version }}
 
         steps:
             - name: Checkout repository
@@ -114,11 +110,71 @@ jobs:
             - name: Cache cargo registry and build
               uses: Swatinem/rust-cache@v2
               with:
-                  shared-key: peri-sandbox-linux-${{ env.PERI_CACHE_GEN }}
+                  shared-key: peri-sandbox-test-linux-${{ env.PERI_CACHE_GEN }}
                   save-if: ${{ github.ref == 'refs/heads/main' }}
 
             - name: Re-materialize patched crates after cache restore
               run: bash scripts/ci-materialize-patches.sh
+
+            - name: Test peri-sandbox crates
+              run: >-
+                  ./scripts/cargo-rmcp-patched.sh test --locked
+                  -p peri-sandbox -p peri-sandbox-protocol
+
+    build:
+        name: Build (${{ matrix.platform }})
+        needs: test
+        env:
+            MISE_ENABLE_TOOLS: rust,python,cmake
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 60
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - os: ubuntu-24.04
+                      target: x86_64-unknown-linux-gnu
+                      platform: linux-x86_64
+                      use_cross: false
+                    - os: ubuntu-24.04
+                      target: aarch64-unknown-linux-gnu
+                      platform: linux-aarch64
+                      use_cross: true
+                    - os: macos-latest
+                      target: aarch64-apple-darwin
+                      platform: macos-aarch64
+                      use_cross: false
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+
+            - name: Set up project tools
+              uses: ./.github/actions/setup-mise
+
+            - name: Install target standard library
+              run: rustup target add ${{ matrix.target }}
+
+            - name: Setup fast linker (Linux native - mold)
+              if: runner.os == 'Linux' && !matrix.use_cross
+              run: |
+                  mise -y --env ci bootstrap packages apply --manager apt
+                  echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+                  echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+
+            - name: Cache cargo registry
+              uses: actions/cache@v4
+              with:
+                  path: |
+                      ~/.cargo/registry/index
+                      ~/.cargo/registry/cache
+                      ~/.cargo/git/db
+                  key: ${{ runner.os }}-${{ matrix.platform }}-cargo-${{ hashFiles('Cargo.lock') }}
+                  restore-keys: |
+                      ${{ runner.os }}-${{ matrix.platform }}-cargo-
+                      ${{ runner.os }}-cargo-
 
             - name: Resolve version
               id: version
@@ -136,133 +192,67 @@ jobs:
                   fi
                   echo "version=$version" >> "$GITHUB_OUTPUT"
 
-            - name: Test peri-sandbox crates
-              run: >-
-                  ./scripts/cargo-rmcp-patched.sh test --locked
-                  -p peri-sandbox -p peri-sandbox-protocol
+            - name: Install cross
+              if: matrix.use_cross
+              run: cargo install cross --locked
 
-            - name: Build release binary
-              run: ./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox
+            - name: Build release binary (cross)
+              if: matrix.use_cross
+              shell: bash
+              run: |
+                  # cross 内部 `cargo metadata` 需读到同一份 patch（对齐 release-agent）。
+                  ./scripts/cargo-rmcp-patched.sh --version > /dev/null
+                  cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+                  mkdir -p "$cargo_home"
+                  cp "$(ls -t target/peri-rmcp-patches/*/cargo-config.toml | head -1)" "$cargo_home/config.toml"
+                  ./scripts/cargo-rmcp-patched.sh --cross build --locked -p peri-sandbox --release --target ${{ matrix.target }}
+
+            - name: Build release binary (native)
+              if: ${{ !matrix.use_cross }}
+              shell: bash
+              run: ./scripts/cargo-rmcp-patched.sh build --locked -p peri-sandbox --release --target ${{ matrix.target }}
 
             - name: Package binary
-              id: pack
               shell: bash
               env:
                   VERSION: ${{ steps.version.outputs.version }}
+                  PLATFORM: ${{ matrix.platform }}
+                  TARGET: ${{ matrix.target }}
               run: |
                   mkdir -p dist/package
-                  cp target/release/peri-sandbox dist/package/peri-sandbox
+                  cp "target/${TARGET}/release/peri-sandbox" dist/package/peri-sandbox
                   chmod +x dist/package/peri-sandbox
-                  archive="peri-sandbox-${VERSION}-linux-x86_64.tar.gz"
+                  archive="peri-sandbox-${VERSION}-${PLATFORM}.tar.gz"
                   tar -czf "dist/${archive}" -C dist/package peri-sandbox
-                  sha256sum "dist/${archive}" > "dist/${archive}.sha256"
-                  ./dist/package/peri-sandbox --help >/dev/null || ./dist/package/peri-sandbox doctor --help >/dev/null || true
+                  if command -v sha256sum >/dev/null 2>&1; then
+                      sha256sum "dist/${archive}" > "dist/${archive}.sha256"
+                  else
+                      shasum -a 256 "dist/${archive}" > "dist/${archive}.sha256"
+                  fi
                   ls -l dist/
-                  echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+                  cat "dist/${archive}.sha256"
 
             - name: Upload binary artifact
               uses: actions/upload-artifact@v4
               with:
-                  name: peri-sandbox-${{ steps.version.outputs.version }}-linux-x86_64
+                  name: peri-sandbox-${{ steps.version.outputs.version }}-${{ matrix.platform }}
                   path: |
                       dist/peri-sandbox-*.tar.gz
                       dist/peri-sandbox-*.tar.gz.sha256
                   if-no-files-found: error
                   retention-days: 14
 
-    image:
-        name: Build and push image
-        # 对齐 deploy-images：PR 不推镜像；main、tag、手动触发才推 GHCR。
-        if: >-
-            github.event_name == 'workflow_dispatch'
-            || github.ref == 'refs/heads/main'
-            || startsWith(github.ref, 'refs/tags/peri-sandbox-v')
-        runs-on: ubuntu-latest
-        timeout-minutes: 60
-        permissions:
-            contents: read
-            packages: write
-
-        steps:
-            - name: Checkout repository
-              uses: actions/checkout@v7
-              with:
-                  persist-credentials: false
-
-            - name: Set up Docker Buildx
-              uses: docker/setup-buildx-action@v3
-
-            - name: Set image options
-              env:
-                  REPOSITORY_OWNER: ${{ github.repository_owner }}
-                  REF_NAME: ${{ github.ref_name }}
-                  REF_TYPE: ${{ github.ref_type }}
-              shell: bash
-              run: |
-                  owner="$(printf '%s' "$REPOSITORY_OWNER" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-                  {
-                      printf 'IMAGE_OWNER=%s\n' "$owner"
-                      printf 'IMAGE_NAME=ghcr.io/%s/peri-sandbox\n' "$owner"
-                      printf 'PUSH_IMAGE=true\n'
-                  } >> "$GITHUB_ENV"
-                  if [[ "$REF_TYPE" == "tag" && "$REF_NAME" == peri-sandbox-v* ]]; then
-                      printf 'IMAGE_VERSION=%s\n' "${REF_NAME#peri-sandbox-v}" >> "$GITHUB_ENV"
-                  else
-                      printf 'IMAGE_VERSION=\n' >> "$GITHUB_ENV"
-                  fi
-
-            - name: Log in to GHCR
-              uses: docker/login-action@v3
-              with:
-                  registry: ghcr.io
-                  username: ${{ github.actor }}
-                  password: ${{ secrets.GITHUB_TOKEN }}
-
-            - name: Generate image metadata
-              id: meta
-              uses: docker/metadata-action@v5
-              with:
-                  images: ${{ env.IMAGE_NAME }}
-                  tags: |
-                      type=sha,format=short
-                      type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
-                      type=raw,value=${{ env.IMAGE_VERSION }},enable=${{ env.IMAGE_VERSION != '' }}
-                      type=raw,value=${{ github.ref_name }},enable=${{ env.IMAGE_VERSION != '' }}
-
-            - name: Build and push peri-sandbox image
-              uses: docker/build-push-action@v6
-              with:
-                  context: .
-                  file: deploy/images/Dockerfile
-                  target: peri-sandbox
-                  push: true
-                  cache-from: type=gha
-                  cache-to: type=gha,mode=max
-                  tags: ${{ steps.meta.outputs.tags }}
-                  labels: ${{ steps.meta.outputs.labels }}
-
-            - name: Summarize image build
-              env:
-                  IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
-              run: |
-                  {
-                      printf '### peri-sandbox 镜像\n\n'
-                      printf -- '- 镜像：`%s`\n' "$IMAGE_NAME"
-                      printf -- '- Dockerfile target：`peri-sandbox`\n'
-                      printf '镜像标签：\n\n```\n%s\n```\n' "$IMAGE_TAGS"
-                  } >> "$GITHUB_STEP_SUMMARY"
-
     release:
         name: GitHub Release
         if: startsWith(github.ref, 'refs/tags/peri-sandbox-v')
-        needs: [test-and-pack, image]
+        needs: build
         runs-on: ubuntu-latest
         timeout-minutes: 10
         permissions:
             contents: write
 
         steps:
-            - name: Download binary artifact
+            - name: Download binary artifacts
               uses: actions/download-artifact@v4
               with:
                   path: artifacts
@@ -282,23 +272,21 @@ jobs:
                   draft: false
                   prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
                   body: |
-                      ## peri-sandbox（Rust）
+                      ## peri-sandbox（Rust 二进制）
 
-                      二进制与 GHCR 镜像均来自 crate `peri-sandbox`（源码目录 `peri-sandbox-service/`）。
+                      来自 crate `peri-sandbox`（源码目录 `peri-sandbox-service/`）。**无容器镜像。**
 
-                      ### 二进制
+                      | 资产 | 平台 |
+                      | --- | --- |
+                      | `peri-sandbox-<version>-linux-x86_64.tar.gz` | Linux x86_64 |
+                      | `peri-sandbox-<version>-linux-aarch64.tar.gz` | Linux aarch64 |
+                      | `peri-sandbox-<version>-macos-aarch64.tar.gz` | macOS Apple Silicon |
 
                       ```bash
-                      tar -xzf peri-sandbox-<version>-linux-x86_64.tar.gz
+                      tar -xzf peri-sandbox-<version>-<platform>.tar.gz
                       ./peri-sandbox serve
                       ```
 
-                      ### 容器
-
-                      ```bash
-                      docker pull ghcr.io/${{ github.repository_owner }}/peri-sandbox:<tag>
-                      ```
-
-                      契约与部署见 `peri-sandbox-service/README.md` 与 `docs/reference/sandbox-image.md`。
+                      操作说明见 `peri-sandbox-service/README.md`。
               env:
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
