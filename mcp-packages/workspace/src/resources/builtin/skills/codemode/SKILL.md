@@ -164,8 +164,9 @@ Codes: `tool_not_found`, `invalid_arguments`, `tool_unavailable`, `policy_denied
 
 - First `Workflow` call fails with "validated workflow artifact … unavailable": the
   host started without a sidecar. From the repo root run `mise run sidecar:build`, then
-  relaunch via `mise run dev` (exports `PERI_WORKFLOW_ARTIFACT_DIR`) or set
-  `PERI_WORKFLOW_ARTIFACT_DIR` to
+  relaunch via `mise run dev` (exports `PERI_WORKFLOW_ARTIFACT_DIR` only when the
+  content-id matches `WORKFLOW_ENTRY_SHA256`’s first 12 hex chars; stale sibling
+  dirs are ignored) or set `PERI_WORKFLOW_ARTIFACT_DIR` to
   `dist/workflow-sidecar/peri-resources/workflow/<content-id>` **before** starting peri.
   Setting the env after the process is running has no effect.
 - Release installs ship `peri-resources/workflow/<content-id>` next to the binary; source

@@ -26,10 +26,22 @@ class DevLaunchers(unittest.TestCase):
             dest.parent.mkdir(exist_ok=True)
             shutil.copy2(ROOT / path, dest)
         self.record = self.caller / "launch.json"
-        # Fake validated sidecar layout so `mise-tasks/dev` can export
-        # PERI_WORKFLOW_ARTIFACT_DIR without running `sidecar:build`.
+        # Pin-matching sidecar only: stale sibling dirs must not be selected.
+        # Identity = first 12 hex of WORKFLOW_ENTRY_SHA256 (same as Rust).
+        pin = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        identity = pin[:12]
+        artifact_rs = self.repo / "peri-workflow/src/runner/artifact.rs"
+        artifact_rs.parent.mkdir(parents=True)
+        artifact_rs.write_text(
+            f'const WORKFLOW_ENTRY_SHA256: &str =\n    "{pin}";\n'
+        )
+        stale = (
+            self.repo / "dist/workflow-sidecar/peri-resources/workflow/zzzzzzzzzzzz"
+        )
+        stale.mkdir(parents=True)
+        (stale / "package.json").write_text("{}\n")
         self.artifact = (
-            self.repo / "dist/workflow-sidecar/peri-resources/workflow/testhash"
+            self.repo / "dist/workflow-sidecar/peri-resources/workflow" / identity
         )
         self.artifact.mkdir(parents=True)
         (self.artifact / "package.json").write_text("{}\n")
