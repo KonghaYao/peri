@@ -32,6 +32,39 @@ if [[ -f "$repo_root/.env" ]]; then
     set -a; source "$repo_root/.env"; set +a
 fi
 
+# #543：源码宿主首次 Workflow 需要已校验 sidecar。只接受与
+# `WORKFLOW_ENTRY_SHA256` 前 12 位一致的内容身份目录；旧 hash 残留不得跳过
+# `sidecar:build`。环境变量必须在宿主进程启动前导出。
+pick_workflow_artifact_dir() {
+    local sidecar_root="$repo_root/dist/workflow-sidecar/peri-resources/workflow"
+    local artifact_rs="$repo_root/peri-workflow/src/runner/artifact.rs"
+    local pin identity candidate
+    [[ -f "$artifact_rs" ]] || return 1
+    # 与 scripts/lib/workflow-identity.sh::workflow_read_str_const 同口径（容忍折行）。
+    pin="$(grep -A 2 '^const WORKFLOW_ENTRY_SHA256: &str =' "$artifact_rs" \
+        | grep -oE '"[^"]+"' | head -1 | tr -d '"')"
+    [[ "$pin" =~ ^[0-9a-f]{64}$ ]] || return 1
+    identity="${pin:0:12}"
+    candidate="$sidecar_root/$identity/package.json"
+    [[ -f "$candidate" ]] || return 1
+    printf '%s\n' "$(cd "$(dirname "$candidate")" && pwd)"
+}
+
+if [[ -z "${PERI_WORKFLOW_ARTIFACT_DIR:-}" ]]; then
+    if ! artifact_dir="$(pick_workflow_artifact_dir)"; then
+        if command -v mise >/dev/null 2>&1; then
+            printf 'workflow sidecar missing under dist/; building via `mise run sidecar:build`…\n' >&2
+            (cd "$repo_root" && mise run sidecar:build) || true
+            artifact_dir="$(pick_workflow_artifact_dir || true)"
+        fi
+    fi
+    if [[ -n "${artifact_dir:-}" ]]; then
+        export PERI_WORKFLOW_ARTIFACT_DIR="$artifact_dir"
+    else
+        printf 'warning: workflow sidecar unavailable; Workflow will fail closed until `mise run sidecar:build` succeeds or PERI_WORKFLOW_ARTIFACT_DIR points at a validated package directory (must be set before the peri process starts)\n' >&2
+    fi
+fi
+
 cd "$cwd"
 
 # 相对日志路径与将启动的进程共享同一工作目录。

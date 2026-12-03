@@ -383,6 +383,18 @@ async fn prepare_fails_closed_without_artifact() {
         "错误须指出显式注入入口: {message}"
     );
     assert!(
+        message.contains("before the peri host process starts"),
+        "错误须说明环境变量必须在宿主启动前设置: {message}"
+    );
+    assert!(
+        message.contains("current_exe="),
+        "错误须打印当前可执行文件路径: {message}"
+    );
+    assert!(
+        message.contains("checked:"),
+        "错误须列出实际检查过的路径: {message}"
+    );
+    assert!(
         !message.contains("PERI_WORKFLOW_ALLOW_NPX_FALLBACK"),
         "错误不得再提示已移除的联网开关: {message}"
     );

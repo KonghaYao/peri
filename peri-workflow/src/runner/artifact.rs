@@ -322,10 +322,41 @@ pub(crate) async fn prepare_workflow_command_with(
         };
         return Ok(node_command(entry));
     }
-    Err(WorkflowError::SpawnFailed(format!(
-        "validated workflow artifact {WORKFLOW_NPM_VERSION} is unavailable: no sidecar at `{SIDECAR_RELATIVE_DIR}/{id}` next to the peri executable and no valid local cache; reinstall peri with the bundled resources or set {ARTIFACT_DIR_ENV} to a validated package directory",
-        id = artifact_id()
+    Err(WorkflowError::SpawnFailed(unavailable_artifact_message(
+        sources,
     )))
+}
+
+/// Fail-closed 诊断：exe 路径、已检查的 sidecar 候选、以及「必须在宿主启动前设置」提示。
+fn unavailable_artifact_message(sources: &ArtifactSources) -> String {
+    let exe = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "<unknown current_exe>".into());
+    let mut checked: Vec<String> = sources
+        .sidecar_dirs
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    if checked.is_empty() {
+        checked.push(format!(
+            "<exe-dir>/{SIDECAR_RELATIVE_DIR}/{id}",
+            id = artifact_id()
+        ));
+    }
+    if let Some(prefix) = sources.cache_prefix.as_deref() {
+        checked.push(prefix.join(artifact_id()).display().to_string());
+    }
+    if let Some(dir) = sources.override_dir.as_deref() {
+        checked.push(format!(
+            "{ARTIFACT_DIR_ENV}={path} (present but failed validation)",
+            path = dir.display()
+        ));
+    }
+    format!(
+        "validated workflow artifact {WORKFLOW_NPM_VERSION} is unavailable: no sidecar at `{SIDECAR_RELATIVE_DIR}/{id}` next to the peri executable and no valid local cache; reinstall peri with the bundled resources, or set {ARTIFACT_DIR_ENV} to a validated package directory before the peri host process starts (current_exe={exe}; checked: {checked})",
+        id = artifact_id(),
+        checked = checked.join(", ")
+    )
 }
 
 /// 把已校验的 artifact 发布到缓存前缀（内容身份目录），不清理同版本下的其他内容
