@@ -15,8 +15,48 @@ Peri Swarm 的沙箱执行面：单实例、有状态、以本地 SQLite 为权�
   [完整 Compose](../deploy/README.md)、[镜像](../docs/reference/sandbox-image.md)。
 - **实现**：[`src/v1/mod.rs`](src/v1/mod.rs)、[`src/lifecycle/`](src/lifecycle/)、
   [`src/files/`](src/files/)、[`src/vault/`](src/vault/)。
+- **CI / 发布**：[`.github/workflows/peri-sandbox.yml`](../.github/workflows/peri-sandbox.yml)
+  对 `-p peri-sandbox` / `-p peri-sandbox-protocol` 跑测试，并构建多平台
+  **二进制**（linux-x86_64、linux-aarch64、macos-aarch64；无 macos-x86、无 GHCR）；
+  `peri-sandbox-v*` tag 汇总为 GitHub Release，供 **mise** `github:` 后端安装。
 
 本文是操作与契约说明；字段、状态码和错误码以源码、OpenAPI 与验收记录为准。
+
+## 安装（mise）
+
+用 [mise](https://mise.jdx.dev/) 从 GitHub Release 安装本二进制（linux-x86_64 / linux-aarch64 / macos-aarch64）。
+与根 README 的 peri agent 工具同一 `github:KonghaYao/peri` 后端；沙箱发行用
+`version_prefix = "peri-sandbox-v"` 与 `matching = "peri-sandbox-"`，避免装到 `agent-v*` 资产。
+
+```bash
+# tag peri-sandbox-v0.2.0 → 版本号写 0.2.0
+mise use -g 'github:KonghaYao/peri[matching=peri-sandbox-,version_prefix=peri-sandbox-v]@0.2.0'
+mise install
+peri-sandbox serve
+```
+
+项目内固定版本（可复制 [`mise.example.toml`](mise.example.toml) 或并入已有 `mise.toml`）：
+
+```toml
+[tools]
+"github:KonghaYao/peri" = {
+  version = "0.2.0",
+  version_prefix = "peri-sandbox-v",
+  matching = "peri-sandbox-",
+}
+```
+
+```bash
+mise install
+peri-sandbox doctor   # 或 peri-sandbox serve
+```
+
+Release 资产：`peri-sandbox-linux-x86_64.tar.gz`、`peri-sandbox-linux-aarch64.tar.gz`、
+`peri-sandbox-macos-aarch64.tar.gz`（与 `peri-<platform>.tar.gz` 同形）。无 GHCR。
+
+从源码构建：`./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox`。
+
+同名 npm/bun 包 `npm-packages/peri-sandbox` 是进程内 SDK adapter，**不是**本服务的发布面（将由他人另行移除）。
 
 ## 1. 是什么 / 不是什么
 

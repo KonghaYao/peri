@@ -1,0 +1,300 @@
+name: Peri Sandbox
+
+# Rust crate `peri-sandbox`（目录 peri-sandbox-service）与 peri-sandbox-protocol。
+# 仅发布二进制（无 Docker / GHCR）。矩阵：linux-x86_64、linux-aarch64、macos-aarch64。
+# 不含 macos-x86_64。tag `peri-sandbox-v*` 汇总为 GitHub Release。
+#
+# 资产命名对齐 mise github backend（与 peri 的 peri-<platform>.tar.gz 同形）：
+#   peri-sandbox-<platform>.tar.gz
+# 消费者：mise use 'github:KonghaYao/peri[matching=peri-sandbox-,version_prefix=peri-sandbox-v]@<ver>'
+
+on:
+    push:
+        branches: [main]
+        paths:
+            - 'peri-sandbox-service/**'
+            - 'peri-sandbox-protocol/**'
+            - 'peri-middlewares/**'
+            - 'peri-process/**'
+            - 'peri-agent/**'
+            - 'peri-resources/**'
+            - 'peri-mcp-core/**'
+            - 'mcp-packages/**'
+            - 'patches/**'
+            - 'scripts/cargo-rmcp-patched.sh'
+            - 'scripts/ci-materialize-patches.sh'
+            - 'Cargo.toml'
+            - 'Cargo.lock'
+            - 'rust-toolchain.toml'
+            - 'mise.toml'
+            - 'mise.lock'
+            - '.github/workflows/peri-sandbox.yml'
+            - '.github/actions/setup-mise/**'
+        tags:
+            - 'peri-sandbox-v*'
+    pull_request:
+        branches: [main]
+        paths:
+            - 'peri-sandbox-service/**'
+            - 'peri-sandbox-protocol/**'
+            - 'peri-middlewares/**'
+            - 'peri-process/**'
+            - 'peri-agent/**'
+            - 'peri-resources/**'
+            - 'peri-mcp-core/**'
+            - 'mcp-packages/**'
+            - 'patches/**'
+            - 'scripts/cargo-rmcp-patched.sh'
+            - 'scripts/ci-materialize-patches.sh'
+            - 'Cargo.toml'
+            - 'Cargo.lock'
+            - 'rust-toolchain.toml'
+            - 'mise.toml'
+            - 'mise.lock'
+            - '.github/workflows/peri-sandbox.yml'
+            - '.github/actions/setup-mise/**'
+    workflow_dispatch:
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+    CARGO_TERM_COLOR: always
+    CARGO_INCREMENTAL: "0"
+    CARGO_PROFILE_DEV_DEBUG: "0"
+    CARGO_PROFILE_TEST_DEBUG: "0"
+    PERI_CACHE_GEN: v3
+
+permissions:
+    contents: read
+
+jobs:
+    test:
+        name: Test (linux-x86_64)
+        env:
+            MISE_ENABLE_TOOLS: rust,python,cmake
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+
+            - name: Set up project tools
+              uses: ./.github/actions/setup-mise
+
+            - name: Setup fast linker (Linux - mold)
+              run: |
+                  mise -y --env ci bootstrap packages apply --manager apt
+                  echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+                  echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+
+            - name: Restore patched crates cache
+              id: patches-cache
+              uses: actions/cache/restore@v4
+              with:
+                  path: |
+                      target/peri-rmcp-patches
+                  key: linux-x86_64-peri-patches-${{ hashFiles('patches/*.patch', 'scripts/cargo-rmcp-patched.sh') }}
+
+            - name: Materialize patched crates & install Cargo patch config
+              run: bash scripts/ci-materialize-patches.sh
+
+            - name: Save patched crates cache
+              if: steps.patches-cache.outputs.cache-hit != 'true'
+              uses: actions/cache/save@v4
+              with:
+                  path: |
+                      target/peri-rmcp-patches
+                  key: ${{ steps.patches-cache.outputs.cache-primary-key }}
+
+            - name: Cache cargo registry and build
+              uses: Swatinem/rust-cache@v2
+              with:
+                  shared-key: peri-sandbox-test-linux-${{ env.PERI_CACHE_GEN }}
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
+
+            - name: Re-materialize patched crates after cache restore
+              run: bash scripts/ci-materialize-patches.sh
+
+            - name: Test peri-sandbox crates
+              run: >-
+                  ./scripts/cargo-rmcp-patched.sh test --locked
+                  -p peri-sandbox -p peri-sandbox-protocol
+
+    build:
+        name: Build (${{ matrix.platform }})
+        needs: test
+        env:
+            MISE_ENABLE_TOOLS: rust,python,cmake
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 60
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - os: ubuntu-24.04
+                      target: x86_64-unknown-linux-gnu
+                      platform: linux-x86_64
+                      use_cross: false
+                    - os: ubuntu-24.04
+                      target: aarch64-unknown-linux-gnu
+                      platform: linux-aarch64
+                      use_cross: true
+                    - os: macos-latest
+                      target: aarch64-apple-darwin
+                      platform: macos-aarch64
+                      use_cross: false
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+
+            - name: Set up project tools
+              uses: ./.github/actions/setup-mise
+
+            - name: Install target standard library
+              run: rustup target add ${{ matrix.target }}
+
+            - name: Setup fast linker (Linux native - mold)
+              if: runner.os == 'Linux' && !matrix.use_cross
+              run: |
+                  mise -y --env ci bootstrap packages apply --manager apt
+                  echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+                  echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+
+            - name: Cache cargo registry
+              uses: actions/cache@v4
+              with:
+                  path: |
+                      ~/.cargo/registry/index
+                      ~/.cargo/registry/cache
+                      ~/.cargo/git/db
+                  key: ${{ runner.os }}-${{ matrix.platform }}-cargo-${{ hashFiles('Cargo.lock') }}
+                  restore-keys: |
+                      ${{ runner.os }}-${{ matrix.platform }}-cargo-
+                      ${{ runner.os }}-cargo-
+
+            - name: Resolve version
+              id: version
+              shell: bash
+              run: |
+                  if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == peri-sandbox-v* ]]; then
+                      version="${GITHUB_REF_NAME#peri-sandbox-v}"
+                  else
+                      version="$(cargo metadata --no-deps --format-version 1 \
+                        | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="peri-sandbox"))')"
+                  fi
+                  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-].+)?$ ]]; then
+                      echo "invalid peri-sandbox version: '$version'" >&2
+                      exit 1
+                  fi
+                  echo "version=$version" >> "$GITHUB_OUTPUT"
+
+            - name: Install cross
+              if: matrix.use_cross
+              run: cargo install cross --locked
+
+            - name: Build release binary (cross)
+              if: matrix.use_cross
+              shell: bash
+              run: |
+                  # cross 内部 `cargo metadata` 需读到同一份 patch（对齐 release-agent）。
+                  ./scripts/cargo-rmcp-patched.sh --version > /dev/null
+                  cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+                  mkdir -p "$cargo_home"
+                  cp "$(ls -t target/peri-rmcp-patches/*/cargo-config.toml | head -1)" "$cargo_home/config.toml"
+                  ./scripts/cargo-rmcp-patched.sh --cross build --locked -p peri-sandbox --release --target ${{ matrix.target }}
+
+            - name: Build release binary (native)
+              if: ${{ !matrix.use_cross }}
+              shell: bash
+              run: ./scripts/cargo-rmcp-patched.sh build --locked -p peri-sandbox --release --target ${{ matrix.target }}
+
+            - name: Package binary
+              shell: bash
+              env:
+                  PLATFORM: ${{ matrix.platform }}
+                  TARGET: ${{ matrix.target }}
+              run: |
+                  mkdir -p dist/package
+                  cp "target/${TARGET}/release/peri-sandbox" dist/package/peri-sandbox
+                  chmod +x dist/package/peri-sandbox
+                  # 文件名不含版本号：与 release-agent 的 peri-<platform>.tar.gz 一致，供 mise 按平台选资产。
+                  archive="peri-sandbox-${PLATFORM}.tar.gz"
+                  tar -czf "dist/${archive}" -C dist/package peri-sandbox
+                  if command -v sha256sum >/dev/null 2>&1; then
+                      sha256sum "dist/${archive}" > "dist/${archive}.sha256"
+                  else
+                      shasum -a 256 "dist/${archive}" > "dist/${archive}.sha256"
+                  fi
+                  ls -l dist/
+                  cat "dist/${archive}.sha256"
+
+            - name: Upload binary artifact
+              uses: actions/upload-artifact@v4
+              with:
+                  name: peri-sandbox-${{ steps.version.outputs.version }}-${{ matrix.platform }}
+                  path: |
+                      dist/peri-sandbox-*.tar.gz
+                      dist/peri-sandbox-*.tar.gz.sha256
+                  if-no-files-found: error
+                  retention-days: 14
+
+    release:
+        name: GitHub Release
+        if: startsWith(github.ref, 'refs/tags/peri-sandbox-v')
+        needs: build
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        permissions:
+            contents: write
+
+        steps:
+            - name: Download binary artifacts
+              uses: actions/download-artifact@v4
+              with:
+                  path: artifacts
+                  merge-multiple: true
+
+            - name: Verify checksums
+              working-directory: artifacts
+              run: |
+                  ls -lR .
+                  sha256sum --check peri-sandbox-*.tar.gz.sha256
+
+            - name: Create Release
+              uses: softprops/action-gh-release@v2
+              with:
+                  files: artifacts/*
+                  generate_release_notes: true
+                  draft: false
+                  prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
+                  body: |
+                      ## peri-sandbox（Rust 二进制 · mise）
+
+                      来自 crate `peri-sandbox`（源码目录 `peri-sandbox-service/`）。**无容器镜像。**
+
+                      用 [mise](https://mise.jdx.dev/) 安装（与 `github:KonghaYao/peri` / `agent-v*` 同一后端，靠 `matching` + `version_prefix` 区分）：
+
+                      ```bash
+                      # tag peri-sandbox-v0.2.0 → 版本号 0.2.0
+                      mise use -g 'github:KonghaYao/peri[matching=peri-sandbox-,version_prefix=peri-sandbox-v]@0.2.0'
+                      mise install
+                      peri-sandbox serve
+                      ```
+
+                      | 资产 | 平台 |
+                      | --- | --- |
+                      | `peri-sandbox-linux-x86_64.tar.gz` | Linux x86_64 |
+                      | `peri-sandbox-linux-aarch64.tar.gz` | Linux aarch64 |
+                      | `peri-sandbox-macos-aarch64.tar.gz` | macOS Apple Silicon |
+
+                      操作说明见 `peri-sandbox-service/README.md`。
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

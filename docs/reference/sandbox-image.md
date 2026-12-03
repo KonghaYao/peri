@@ -4,6 +4,10 @@
 
 ## 容器启动
 
+公开发布面是 **mise 可安装的 GitHub Release 二进制**（`.github/workflows/peri-sandbox.yml`），不是 GHCR。
+安装：`mise use -g 'github:KonghaYao/peri[matching=peri-sandbox-,version_prefix=peri-sandbox-v]@<ver>'`（见 `peri-sandbox-service/README.md`）。
+本地或 Compose 仍可用 Dockerfile target `peri-sandbox` 自建镜像：
+
 ```bash
 docker build -f deploy/images/Dockerfile --target peri-sandbox -t peri-sandbox:local .
 docker run --rm --env-file sandbox.env \
