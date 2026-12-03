@@ -280,7 +280,7 @@ node dist/peri-workflow.js < /dev/null && echo "OK"
 ### 前置条件
 
 - npm 账号已登录且拥有 `@peri-code` scope 的发布权限：`npm login`
-- bun `1.4.5`（release 工作流固定的版本，见 `.github/workflows/workflow-sidecar.yml`；
+- 由仓库根 `mise.toml` 固定的 Bun（本地与 release 使用 `mise run sidecar:build`；
   版本漂移会改变 bundle 字节，使已提交的 `WORKFLOW_ENTRY_SHA256` 在发布时失效）
 
 ### 发布流程（checklist）

@@ -17,6 +17,8 @@ jobs:
 
     build:
         name: Build (${{ matrix.target }})
+        env:
+            MISE_ENABLE_TOOLS: rust,python,cmake
         needs: sidecar
         runs-on: ${{ matrix.os }}
         strategy:
@@ -52,11 +54,11 @@ jobs:
             - name: Checkout repository
               uses: actions/checkout@v7
 
-            - name: Install Rust toolchain
-              uses: dtolnay/rust-toolchain@master
-              with:
-                  toolchain: 1.99.0
-                  targets: ${{ matrix.target }}
+            - name: Set up project tools
+              uses: ./.github/actions/setup-mise
+
+            - name: Install target standard library
+              run: rustup target add ${{ matrix.target }}
 
             # 注册表缓存的恢复排在「需要依赖下载的准备动作」之前：紧随其后的
             # `update --workspace` 与后续 `--locked` 构建都要用索引与 crate 归档。
@@ -185,6 +187,8 @@ jobs:
 
     release:
         name: Create GitHub Release
+        env:
+            MISE_ENABLE_TOOLS: python
         needs: build
         runs-on: ubuntu-latest
         permissions:
@@ -193,6 +197,9 @@ jobs:
         steps:
             - name: Checkout repository
               uses: actions/checkout@v7
+
+            - name: Set up project tools
+              uses: ./.github/actions/setup-mise
 
             - name: Download all artifacts
               uses: actions/download-artifact@v4
@@ -211,10 +218,10 @@ jobs:
                   cd artifacts
                   sha256sum --check peri-*.sha256
                   for archive in peri-*.tar.gz; do
-                      bash ../scripts/verify-workflow-sidecar.sh "$archive" peri
+                      mise run sidecar:verify -- "$PWD/$archive" peri
                   done
                   for archive in peri-*.zip; do
-                      bash ../scripts/verify-workflow-sidecar.sh "$archive" peri.exe
+                      mise run sidecar:verify -- "$PWD/$archive" peri.exe
                   done
 
             - name: Generate checksums

@@ -26,6 +26,8 @@ jobs:
     # 才跳过 Rust 三平台任务。判定规则与白名单见 scripts/ci-classify-changes.sh。
     changes:
         name: Classify changes
+        env:
+            MISE_ENABLE_TOOLS: python
         runs-on: ubuntu-latest
         timeout-minutes: 5
         outputs:
@@ -38,10 +40,14 @@ jobs:
                   fetch-depth: 0
                   persist-credentials: false
 
+            - name: Set up project tools
+              uses: ./.github/actions/setup-mise
+
+            - name: Test developer launchers
+              run: python scripts/test-mise-dev.py
+
             - name: Check feature and authority documentation
-              run: |
-                  python3 scripts/test-feature-catalog.py
-                  python3 scripts/check-feature-catalog.py
+              run: mise run check:docs
 
             - name: Classify changed paths
               id: classify
@@ -64,6 +70,8 @@ jobs:
     # 保留历史 job ID 和名称，避免分支保护与检查标识漂移。本 job 只运行测试和轻量门禁。
     build:
         name: Build (${{ matrix.os }})
+        env:
+            MISE_ENABLE_TOOLS: rust,python,cmake,cargo-nextest
         needs: changes
         if: needs.changes.outputs.docs_only != 'true'
         runs-on: ${{ matrix.runner }}
@@ -91,26 +99,21 @@ jobs:
             - name: Checkout repository
               uses: actions/checkout@v7
 
-            # 平台无关的源码检查只在 Linux 执行，并在工具链和缓存恢复前快速失败。
+            - name: Set up project tools
+              uses: ./.github/actions/setup-mise
+
+            # 平台无关的源码检查只在 Linux 执行，先于 Rust 构建缓存恢复。
             - name: Check §0 layer imports
               if: runner.os == 'Linux'
-              run: bash scripts/check-layer-imports.sh
+              run: mise run check:layers
 
             - name: Check MCP data boundary
               if: runner.os == 'Linux'
-              run: bash scripts/check-mcp-data-boundary.sh
+              run: mise run check:mcp
 
             - name: Check TUI component boundary
               if: runner.os == 'Linux'
-              run: |
-                  python3 scripts/test-tui-components.py
-                  python3 scripts/check-tui-components.py
-
-            - name: Install Rust toolchain
-              uses: dtolnay/rust-toolchain@master
-              with:
-                  toolchain: 1.99.0
-                  targets: ${{ matrix.target }}
+              run: mise run check:tui
 
             - name: Test CI test inventory parser
               if: runner.os == 'Linux'
@@ -122,7 +125,7 @@ jobs:
 
             - name: Verify test inventory
               if: runner.os == 'Linux'
-              run: bash scripts/ci-test-inventory.sh --check
+              run: mise run check:inventory
 
             # ==================================================================
             # 加速点 1：快速链接器（大幅缩短 50+ 测试二进制链接耗时）
@@ -134,8 +137,7 @@ jobs:
             - name: Setup fast linker (Linux - mold)
               if: runner.os == 'Linux'
               run: |
-                  sudo apt-get update -qq
-                  sudo apt-get install -y --no-install-recommends mold clang
+                  mise -y --env ci bootstrap packages apply --manager apt
                   echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
                   echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
@@ -200,12 +202,6 @@ jobs:
             - name: Re-materialize patched crates after cache restore
               shell: bash
               run: bash scripts/ci-materialize-patches.sh
-
-            # 固定 nextest 版本：三平台均由 GitHub Releases 预编译安装。
-            - name: Install cargo-nextest
-              uses: taiki-e/install-action@v2
-              with:
-                  tool: nextest@0.9.148
 
             # ==================================================================
             # 测试执行：1 次主调用跑全部目标（除 Compact 四套对抗），4 套对抗各自再跑
@@ -285,6 +281,8 @@ jobs:
     # 同一套 Linux 依赖缓存 + mold 链接器，同时保持并行执行不拉长 PR 端到端耗时。
     e2e-replay:
         name: E2E replay (Linux)
+        env:
+            MISE_ENABLE_TOOLS: rust,python,cmake,node
         needs: changes
         if: needs.changes.outputs.docs_only != 'true'
         runs-on: ubuntu-24.04
@@ -294,6 +292,9 @@ jobs:
               uses: actions/checkout@v7
               with:
                   persist-credentials: false
+
+            - name: Set up project tools
+              uses: ./.github/actions/setup-mise
 
             - name: Resolve peri-e2e revision
               id: e2e
@@ -314,15 +315,9 @@ jobs:
                   path: peri-e2e
                   persist-credentials: false
 
-            - name: Install Rust toolchain
-              uses: dtolnay/rust-toolchain@master
-              with:
-                  toolchain: 1.99.0
-
             - name: Setup fast linker (Linux - mold)
               run: |
-                  sudo apt-get update -qq
-                  sudo apt-get install -y --no-install-recommends mold clang
+                  mise -y --env ci bootstrap packages apply --manager apt
                   echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
                   echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
@@ -360,12 +355,11 @@ jobs:
             - name: Build peri binary
               run: cargo build --locked -p peri-tui --bin peri
 
-            - name: Install Node.js
-              uses: actions/setup-node@v4
+            - name: Cache replay npm downloads
+              uses: actions/cache@v4
               with:
-                  node-version: 24
-                  cache: npm
-                  cache-dependency-path: peri-e2e/package-lock.json
+                  path: ~/.npm
+                  key: replay-npm-${{ runner.os }}-${{ hashFiles('peri-e2e/package-lock.json') }}
 
             - name: Install peri-e2e dependencies
               run: npm ci --prefix peri-e2e

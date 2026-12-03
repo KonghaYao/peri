@@ -249,7 +249,7 @@ Vault 与 `--disabled-srt`、执行端模式互斥；Vault 根不得与普通根
 
 - 镜像目标 `peri-sandbox` 已是 Rust 二进制；`peri-sandbox-vaults` 追加 Vault 根与
   socket 目录。旧版 Compose 注释中的 “Bun 桥” 只是历史字样。
-- `pgx` 是外部工具，用 mise 安装（`mise use -g npm:@usecontextlayer/pgx@0.3.0`）；
+- `pgx` 是外部工具，在 `deploy/peri-swarm-mini` 目录运行 `mise install --locked github:usecontextlayer/pgx` 安装对应平台的原生二进制；
   首次启动会下载 PostgreSQL 与 `pg_search`；当前 pgx 0.3.0 为 PostgreSQL 18。
   Swarm 使用两个 PG 库。执行端只使用本地 SQLite。裸机步骤见
   [Mini 裸机步骤](../deploy/peri-swarm-mini/README.md)。

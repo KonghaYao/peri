@@ -301,11 +301,29 @@ impl ReactLLM for EchoLLM {
 
 ## 八、运行命令
 
+<a id="project-tools"></a>
+### 项目工具与开发入口
+
+项目维护的外部二进制在 [mise.toml](../../mise.toml) 或使用它们的目录、配置环境中声明。提交对应的 mise 锁文件。Rust 版本、组件与 profile 由 mise 直接读取 [rust-toolchain.toml](../../rust-toolchain.toml)，普通 rustup 用户使用同一份声明。Cargo 包及 `cargo install` 的工具由 Cargo 管理，Node 包使用现有的包管理器与锁文件。
+
+| 工作 | 从仓库根目录执行 |
+| --- | --- |
+| 初始化 | `mise trust`、`mise install --locked`。Debian/Ubuntu 首次编译可先用 `mise bootstrap packages apply --manager apt` 安装宿主构建依赖 |
+| 启动 TUI / 组件预览 | `mise run dev -- --cwd=examples/minimal` / `mise run dev:tui -- --dump` |
+| 本地编译 / 带补丁的 Cargo | `mise run build` / `mise run cargo -- check --locked -p peri-tui` |
+| 本地检查 | `mise run check:changed`、`mise run hooks:install`、`mise run hooks` |
+| 测试 / 后台全量检查 | `mise run test`、`mise run test:doc` / `mise run verify -- start`、`mise run verify -- read` |
+| 交叉编译 / sidecar | `mise -E cross tasks ls` / `mise run sidecar:build` |
+
+新任务优先复用已有脚本，交互式 TUI 使用 raw 模式。CI 的 `MISE_ENABLE_TOOLS` 按 job 选择工具。Linux 链接器读取 [CI 配置](../../mise.ci.toml)，交叉编译的 Zig 读取 [cross 配置](../../mise.cross.toml)。Docker 运行层以 [镜像清单](../../deploy/images/mise.toml) 选择系统包，发行版管理 ABI 和补丁更新。Docker Engine、Xcode SDK 和 Windows MSVC 由宿主提供。
+
+升级工具时修改所属声明，在该配置目录重新生成对应平台的锁。例如在根目录执行 `mise -E cross lock --platform linux-x64,linux-arm64,macos-x64,macos-arm64,windows-x64`。升级 Bun 后用 `mise run sidecar:build` 校验产物身份。
+
 ### TEST-GATES-001
 
 - **Scope**：本地提交、普通 PR／分支 CI、Peri Agent 正式发布。
 - **Rule**：
-  - **本地提交**：按 [Lefthook 配置](../../lefthook.yml) 运行 `lefthook run pre-commit`。格式检查和 `cargo check --locked` 仅由 Rust 文件 glob 触发，类型检查仍采用 Cargo 默认包与目标范围。只有 Clippy 按暂存路径选择直接涉及的 crate，共享构建输入变更时改查整个 workspace；macOS/Linux 用 `--all-targets`，Windows 用 `--lib --bins`，均用 `-D warnings`。Cargo 读取工作树；若局部暂存使工作树与拟提交内容不同，按 [GIT-COMMIT-001](git.md#git-commit-001) 另行验证暂存快照。本地 hook 可跳过，不能代替远端检查。
+  - **本地提交**：按 [Lefthook 配置](../../lefthook.yml) 运行 `mise run hooks`。格式检查和 `cargo check --locked` 仅由 Rust 文件 glob 触发，类型检查仍采用 Cargo 默认包与目标范围。只有 Clippy 按暂存路径选择直接涉及的 crate，共享构建输入变更时改查整个 workspace；macOS/Linux 用 `--all-targets`，Windows 用 `--lib --bins`，均用 `-D warnings`。Cargo 读取工作树；若局部暂存使工作树与拟提交内容不同，按 [GIT-COMMIT-001](git.md#git-commit-001) 另行验证暂存快照。本地 hook 可跳过，不能代替远端检查。
   - **普通 CI**：以 [CI workflow](../../.github/workflows/ci.yml) 的同一提交运行和汇总检查 `CI result` 为准。保留静态检查、三平台 Rust 测试与 doctest、Linux 真实二进制的离线 E2E，以及 Workflow sidecar 构建与身份校验（不上传供发布的 sidecar）；不额外运行 workspace 全目标 Build 或 Clippy。仅按 workflow 允许的策略跳过；分类失败或应运行的检查失败、取消、意外跳过均不能当通过。汇总通过不等于启用了 GitHub required check；启用时保持检查名称稳定，核对分支保护。
   - **发布验证**：以 [Agent release](../../.github/workflows/release-agent.yml) 对候选提交的运行和实际产物为准；普通 CI 绿灯、本地 `--release` 构建均不能替代发布平台矩阵、归档内容及校验和检查。Workflow sidecar 构建和身份校验失败时，不得进入发布构建；校验归档时仍须核对 sidecar 内容身份。发布只编译各流程指定的交付目标，不等同于 workspace 全目标构建；若变更需要验证例程、基准等常规目标的独立编译与链接，手动运行下面的全目标命令。
 - **Verify**：交付报告分别列出本地命令与终态、普通 CI 的提交与汇总结果、发布候选的 tag／提交与产物结果；未执行或未纳入范围的阶段明确标注，不写成已通过。
@@ -353,7 +371,7 @@ cargo nextest run -p <crate> --test <target>
 cargo test -p <crate> --test <target> -- --test-threads=1    # 仅本地 cargo test 兜底
 
 # pre-commit（本地；不运行 workspace Rust 测试套件）
-lefthook run pre-commit    # 实际检查范围见 lefthook.yml
+mise run hooks    # 实际检查范围见 lefthook.yml
 ```
 
 ### 8.2 Peri TUI E2E（外部仓 + 固定 commit）

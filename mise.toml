@@ -1,2 +1,110 @@
+min_version = "2026.12.1"
+
+[settings]
+# The same channel, components and minimal profile also work with plain rustup.
+idiomatic_version_file_enable_tools = ["rust"]
+
 [tools]
-rust = "1.99.0"
+python = "3.12.16"
+cmake = "3.31.12"
+ripgrep = "16.0.0"
+lefthook = "2.2.4"
+cargo-nextest = "0.9.148" # prebuilt runner used by CI
+node = "24.22.3"
+bun = "1.4.5" # changing Bun can change the workflow sidecar digest
+
+# Host build prerequisites on Debian/Ubuntu. Apply explicitly with
+# mise bootstrap packages apply. Other hosts use their native compiler/SDK.
+[bootstrap.packages]
+"apt:build-essential" = "latest"
+"apt:ca-certificates" = "latest"
+"apt:curl" = "latest"
+"apt:git" = "latest"
+"apt:patch" = "latest"
+"apt:pkg-config" = "latest"
+"apt:xz-utils" = "latest"
+
+[tasks.cargo]
+description = "Run Cargo with the repository patches"
+file = "scripts/cargo-rmcp-patched.sh"
+
+[tasks.build]
+description = "Build the local release binary"
+run = "bash scripts/cargo-rmcp-patched.sh build --locked -p peri-tui --release --bin peri"
+
+[tasks.check]
+description = "Type-check the default Cargo targets"
+run = "bash scripts/cargo-rmcp-patched.sh check --locked"
+
+[tasks."check:changed"]
+description = "Type-check changed crates and their dependents"
+file = "scripts/check-changed.sh"
+
+[tasks."check:docs"]
+description = "Check the feature catalog and authority documentation"
+run = ["python scripts/test-feature-catalog.py", "python scripts/check-feature-catalog.py"]
+
+[tasks."check:tui"]
+description = "Check the TUI component boundary"
+run = ["python scripts/test-tui-components.py", "python scripts/check-tui-components.py"]
+
+[tasks."check:layers"]
+description = "Check crate import boundaries"
+file = "scripts/check-layer-imports.sh"
+
+[tasks."check:mcp"]
+description = "Check the MCP data boundary"
+file = "scripts/check-mcp-data-boundary.sh"
+
+[tasks."check:size"]
+description = "Check source file size limits"
+file = "scripts/check-file-size.sh"
+
+[tasks."check:inventory"]
+description = "Verify workspace test targets against the CI filters"
+run = "bash scripts/ci-test-inventory.sh --check"
+
+[tasks.fmt]
+description = "Check Rust formatting"
+run = "cargo fmt --check"
+
+[tasks."fmt:fix"]
+description = "Format Rust sources"
+run = "cargo fmt"
+
+[tasks.lint]
+description = "Run Clippy on all workspace targets"
+run = "bash scripts/cargo-rmcp-patched.sh clippy --locked --workspace --all-targets -- -D warnings"
+
+[tasks.test]
+description = "Run workspace tests with nextest"
+run = "bash scripts/cargo-rmcp-patched.sh nextest run --locked"
+
+[tasks."test:doc"]
+description = "Run workspace doctests"
+run = "bash scripts/cargo-rmcp-patched.sh test --doc --locked"
+
+[tasks.verify]
+description = "Manage background verification (start, read or status)"
+file = "scripts/verify-async.sh"
+
+[tasks."hooks:install"]
+description = "Install this checkout's Git hooks"
+run = "lefthook install"
+
+[tasks.hooks]
+description = "Run the staged pre-commit checks"
+run = "lefthook run pre-commit"
+
+[tasks."cargo:cached"]
+description = "Run patched Cargo with a local sccache"
+tools.sccache = "0.20.1"
+file = "scripts/cargo-sccache.sh"
+
+[tasks."sidecar:build"]
+description = "Build and verify the workflow sidecar with its frozen Bun lockfile"
+file = "scripts/build-workflow-sidecar.sh"
+
+[tasks."sidecar:verify"]
+description = "Verify the workflow sidecar in a release archive"
+file = "scripts/verify-workflow-sidecar.sh"

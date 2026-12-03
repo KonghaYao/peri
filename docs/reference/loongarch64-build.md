@@ -14,12 +14,13 @@ Bash、Node.js 或插件/MCP 程序；相关能力仍需要对应外部命令。
 
 ## 构建
 
-先安装 Rust、Zig（验证过 0.15.2）与 cargo-zigbuild（0.23.4）：
+在仓库根目录加载交叉编译环境。mise 安装工具链，Cargo 安装 cargo-zigbuild。
 
 ```bash
-cargo install cargo-zigbuild --version 0.23.4 --locked
-rustup target add loongarch64-unknown-linux-musl
-./scripts/build-loongarch64.sh
+mise -E cross install --locked
+mise -E cross exec -- cargo install cargo-zigbuild --version 0.23.4 --locked
+mise -E cross exec -- rustup target add loongarch64-unknown-linux-musl
+mise -E cross run build:loongarch64
 ```
 
 脚本从仓库根目录执行 `cargo zigbuild --locked --release`，仅构建 `peri-tui`
@@ -56,9 +57,11 @@ gh workflow run build-loongarch64.yml --ref <branch-or-tag>
 目标机 sysroot：
 
 ```bash
-python3 scripts/test-loongarch64.py
+# Debian/Ubuntu
+mise --env cross,loongarch-smoke bootstrap packages apply --manager apt
+mise -E cross run smoke:loongarch64
 # 或指定产物 / 模拟器：
-python3 scripts/test-loongarch64.py /absolute/path/to/peri --qemu qemu-loongarch64-static
+mise -E cross run smoke:loongarch64 -- /absolute/path/to/peri --qemu qemu-loongarch64-static
 ```
 
 测试使用临时 HOME、配置与 SQLite 数据库，不读取开发者配置或真实凭据。验证包括：

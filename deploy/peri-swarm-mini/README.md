@@ -4,11 +4,11 @@
 
 准备 `pgx`、`peri-sandbox` 和 Mini 构建的 `peri-swarm`。从源码构建 Rust 服务时使用 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox` 和 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features`。完整构建也可以用 `peri-swarm --mini` 启动。Mini 跳过 Rivet 环境变量，使用本机调度。默认 SRT 在 Linux 使用宿主的 `bwrap`、`socat`、`bash` 和 `rg`，在 macOS 使用 `sandbox-exec`。
 
-`pgx` 是外部工具，PostgreSQL 由 pgx 在首次启动时下载，不随网关发布。本目录的 [mise.toml](mise.toml) 固定 node 22 与 `@usecontextlayer/pgx` 0.3.0，先在该目录安装：
+`pgx` 是外部工具，PostgreSQL 由 pgx 在首次启动时下载，不随网关发布。本目录的 [mise.toml](mise.toml) 声明上游 pgx 原生发行包，裸机和镜像共用锁文件，先在该目录安装：
 
 ```bash
 cd deploy/peri-swarm-mini
-mise install
+mise install --locked github:usecontextlayer/pgx
 ```
 
 pgx 0.3.0 的 PostgreSQL 是 **18**。旧 Mini 镜像的 17.12 数据卷不能直接复用：数据目录版本不匹配会让启动失败，需重建数据卷，或先用旧版本 `pg_dump` 后导入。首次启动需要出网：pgx 先下载自身平台二进制，再通过 GitHub 下载 PostgreSQL 18 安装包并安装/启用 `pg_search`，缓存位于 `$HOME/.theseus/postgresql`。`pgx start` 前台运行时会向 stdout 打印含密码的连接 URL，不要把它写进日志或提交。密码和状态 sidecar 由 pgx 放在数据目录同级：`<data-dir>.pgx-password` 与 `<data-dir>.pgx-state.json`（0600）。

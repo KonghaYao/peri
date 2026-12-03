@@ -106,6 +106,8 @@ BUILD_INPUT_FILES = (
     "Cross.toml",
     "rust-toolchain",
     "rust-toolchain.toml",
+    "mise.toml",
+    "mise.lock",
     "scripts/cargo-rmcp-patched.sh",
 )
 BUILD_INPUT_DIRS = ("patches/", ".cargo/")

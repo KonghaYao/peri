@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+#MISE description="Open the TUI component storybook"
+#MISE alias=["dev:tui"]
+#MISE raw=true
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${MISE_ORIGINAL_CWD:-$PWD}"
+exec "$repo_root/scripts/cargo-rmcp-patched.sh" run --locked --manifest-path "$repo_root/Cargo.toml" \
+    -p peri-tui-components --bin storybook -- "$@"

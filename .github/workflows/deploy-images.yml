@@ -36,6 +36,8 @@ on:
             - Cargo.toml
             - Cargo.lock
             - rust-toolchain.toml
+            - mise.toml
+            - mise.lock
             - .github/workflows/deploy-images.yml
     # 手动重发：GHCR 故障或基础镜像需要重建时使用，行为与合入 main 一致。
     workflow_dispatch:

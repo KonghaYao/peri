@@ -1,0 +1,4 @@
+# Packages added to the Alpine fixture that exercises Git-enabled discovery.
+[bootstrap.packages]
+"apk:bash" = "latest"
+"apk:git" = "latest"

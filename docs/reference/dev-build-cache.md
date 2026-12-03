@@ -36,16 +36,9 @@ sccache 源码为准。
 ## 快速开始
 
 ```bash
-# 安装（任选其一）
-brew install sccache          # macOS
-cargo install sccache --locked
-
-# 用法一：包装脚本（推荐；不改变任何全局配置）
-./scripts/cargo-sccache.sh build --locked -p peri-tui --bin peri
-./scripts/cargo-sccache.sh test --locked -p peri-agent
-
-# 用法二：手工设置环境变量
-RUSTC_WRAPPER=sccache ./scripts/cargo-rmcp-patched.sh build --locked -p peri-tui --bin peri
+# 任务按需安装固定版本的 sccache，并使用仓库的 Cargo 补丁
+mise run cargo:cached -- build --locked -p peri-tui --bin peri
+mise run cargo:cached -- test --locked -p peri-agent
 ```
 
 `sccache` 服务端会常驻后台；查看命中率与容量：

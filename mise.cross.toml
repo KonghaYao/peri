@@ -1,0 +1,26 @@
+# Opt in with mise -E cross. cargo-zigbuild is installed by Cargo.
+[tools]
+zig = "0.15.2"
+
+[tasks."build:i386"]
+description = "Build the static i686 Linux binary"
+file = "scripts/build-i386.sh"
+
+[tasks."build:loongarch64"]
+description = "Build the static LoongArch64 Linux binary"
+file = "scripts/build-loongarch64.sh"
+
+[bootstrap.packages]
+"apt:qemu-user-static" = { env = "loongarch-smoke" }
+
+[tasks."smoke:loongarch64"]
+description = "Exercise the LoongArch64 binary under QEMU"
+run = "python scripts/test-loongarch64.py"
+
+[tasks."smoke:i386"]
+description = "Exercise the i686 binary in the Linux/386 Docker fixture"
+run = "python scripts/test-i386.py"
+
+[tasks."smoke:i386:image"]
+description = "Build the Git-enabled Linux/386 smoke image"
+run = "docker build --platform linux/386 -f scripts/i386-smoke.Dockerfile -t peri-i386-smoke:local scripts"

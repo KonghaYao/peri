@@ -169,16 +169,22 @@ See `peri --help` and `peri acp --help` for the options supported by your instal
 <details>
 <summary><strong>Build & contribute</strong></summary>
 
-Requires the Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml) and native build tools.
+Install [mise](https://mise.jdx.dev/getting-started.html) and your platform's native compiler (Xcode Command Line Tools on macOS, Visual Studio C++ Build Tools and Git Bash on Windows).
 
 ```bash
 git clone https://github.com/konghayao/peri.git
 cd peri
-./dev.sh      # Run from source; loads the repository .env if present
-./dev-tui.sh  # Launch the TUI component storybook; q quits, --dump works without a TTY
-# Build an optimized local binary from this checkout (not a publishable release):
-./scripts/cargo-rmcp-patched.sh build --locked -p peri-tui --release --bin peri
+mise trust
+mise bootstrap packages apply --manager apt   # Debian/Ubuntu build prerequisites
+mise install --locked
+mise tasks ls
+mise run dev                                 # loads the optional repository .env
+mise run dev -- --cwd=examples/minimal        # select the TUI workspace
+mise run dev:tui -- --dump                    # component storybook without a TTY
+mise run build                               # optimized local peri binary
 ```
+
+`./dev.sh` and `./dev-tui.sh` forward to the same tasks. Build and verification tasks use the patched Cargo entry point. See the [tool ownership and update instructions](docs/standards/testing.md#project-tools).
 
 AI-assisted development, with human responsibility for review and release.
 
