@@ -8,7 +8,7 @@
 `@peri-code/workflow` 是一个独立的 Node.js 进程，承担两件事：
 
 1. **工作流编排（JSON-RPC 模式，主路径）**——解析用户编写的 workflow 脚本，按 DAG 逻辑调度 agent 调用（`agent()`、`parallel()`、`phase()`），并通过 JSON-RPC 2.0 协议与宿主进程通信。
-2. **运行诊断（CLI 子命令模式）**——读取运行结果、验证脚本，并提供 ADLC 文件边界与阶段产物检查。
+2. **运行诊断（CLI 子命令模式）**——读取运行结果、验证脚本，并提供有界文件边界检查。
 
 宿主进程（Rust、Go、Python 等）负责**执行 agent**——管理 LLM API 密钥、运行 ReAct 循环、执行工具调用。
 
@@ -27,7 +27,7 @@
 └───────────────────┘                  └─────────────────────┘
 ```
 
-无参数运行时为 JSON-RPC 模式；`read`、`list`、`validate`、`boundary`、`adlc` 和 help 使用 CLI 模式。
+无参数运行时为 JSON-RPC 模式；`read`、`list`、`validate`、`boundary` 和 help 使用 CLI 模式。
 
 ## 安装
 
@@ -194,8 +194,6 @@ peri-workflow validate <script.mjs> # 校验 workflow 脚本语法（exit 0/1）
 peri-workflow validate <script.mjs> --json # 结构化校验结果
 peri-workflow boundary snapshot <request.json> # 有界文件基线
 peri-workflow boundary compare <request.json>  # 基线与当前文件对账
-peri-workflow adlc check-stage <request.json>  # 必需产物和身份检查
-peri-workflow adlc plan <request.json>         # 按依赖和缺口生成恢复建议
 peri-workflow --help               # 用法帮助
 ```
 
@@ -209,9 +207,8 @@ npx -y @peri-code/workflow@0.3.0 validate my-workflow.mjs
 
 Peri 用户可把上述前缀替换为 `peri workflow`，始终使用随二进制分发并校验过的同版本 bundle
 （随包 sidecar 或已校验缓存 `~/.peri/workflow/<ver>/<内容身份>/`）。
-`boundary` 和 `adlc` 使用请求文件，返回 JSON；非零退出或 `ok: false` 不能当作检查通过。
-请求类型和固定上限见 `src/boundary.ts`、`src/adlc.ts`；编排策略与完整步骤由
-[ultra-adlc skill](https://github.com/KonghaYao/peri/blob/main/mcp-packages/workspace/src/resources/builtin/skills/ultra-adlc/SKILL.md) 维护。
+`boundary` 使用请求文件，返回 JSON；非零退出或 `ok: false` 不能当作检查通过。
+请求类型和固定上限见 `src/boundary.ts`。
 文件 gate 不评价产品语义，通用 Workflow 仍允许零次 Agent 调用；任何检查都不构成写权限沙箱。
 
 ### validate：agent 写脚本前的语法校验

@@ -25,20 +25,14 @@ Plan delivery. Coordinate agents. Delegate tasks.
 
 <table>
 <tr>
-<td width="33%" valign="top">
-<h3>01 / Ultra-ADLC</h3>
-<strong>From idea to delivery.</strong>
-<p>Discover, design, review, build, and verify.</p>
-<code>/ultra-adlc</code>
-</td>
-<td width="33%" valign="top">
-<h3>02 / Ultracode</h3>
+<td width="50%" valign="top">
+<h3>01 / Ultracode</h3>
 <strong>Work as a team.</strong>
 <p>Run agents in parallel, choose their models, and track progress.</p>
 <code>/ultracode</code>
 </td>
-<td width="33%" valign="top">
-<h3>03 / Multitask <small>(Built-in)</small></h3>
+<td width="50%" valign="top">
+<h3>02 / Multitask <small>(Built-in)</small></h3>
 <strong>Delegate and keep talking.</strong>
 <p>Let agents work in the background while you stay in control.</p>
 <code>/multitask</code>

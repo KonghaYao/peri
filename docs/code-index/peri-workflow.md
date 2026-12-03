@@ -31,8 +31,7 @@ Workflow 的运行耗时、RPC 有界等待和终态时间戳使用 [peri-time](
 | 改启动、host 所有权与取消收敛 | `peri-workflow/src/runner/workflow_runner.rs` | `WorkflowRunner::run`；拥有 message task 的 spawn/abort/join，启动失败先移除 active channel，kill 分支回收进程并等待 message task 后发布 killed |
 | 改 runtime artifact 发现/校验/命令准备 | `peri-workflow/src/runner/artifact.rs` | 零嵌入（ARC-WORKFLOW-DIST-001）：`ArtifactSources` / `resolve_artifact` 按「`PERI_WORKFLOW_ARTIFACT_DIR` → 随包缓存 `~/.peri/workflow/<version>/<内容身份>/` → 随包 sidecar `<exe 目录>/peri-resources/workflow/<内容身份>/`」解析；`validate_workflow_package` 校验包身份（name/version/main/协议/buildId）、入口不越界与入口 sha256（必须等于 `WORKFLOW_ENTRY_SHA256`，只存摘要不存 JS）；`publish_to_cache_in` 以 staging + rename 只写校验摘要对应的内容身份目录；`prepare_workflow_command_with` 离线 fail closed，不访问 npm/registry；HOME 优先非空环境变量，再取平台 home |
 | 改 Workflow CLI 入口 | `peri-workflow/src/cli.rs` + `peri-tui/src/cli_workflow.rs` | `cli::run`（生产解析）、`run_prepared`（测试注入已准备命令）、`validate_args` 白名单；`peri workflow` 在配置/会话初始化前（TUI 启动层直连，不经 ACP）经 `prepare_workflow_command` 使用已校验 artifact 运行 CLI；引擎相关测试经 `PERI_WORKFLOW_ARTIFACT_DIR` 注入构建产出的 bundle（`#[serial]`；dist 不入库，缺失即显式失败）或 `run_prepared` 直跑，缺 bundle 不再跳过；本 crate 的引擎用例只保留不依赖消费者的路径（kill / 自然崩溃），需要 agent 结果的完成与取消生命周期覆盖在宿主层 `peri-acp/src/host/workflow_consumer_test.rs`（执行权在 `WorkflowTaskConsumer`） |
-| 改 ADLC 文件边界证据 | `npm-packages/@peri-workflow/src/boundary.ts` | `snapshotBoundary`、`compareBoundary`；有界扫描、独立基线摘要、字面路径 allowlist、ignored 变化及生成目录身份；不是权限沙箱或写入归属证明 |
-| 改 ADLC 阶段检查与恢复建议 | `npm-packages/@peri-workflow/src/adlc.ts` | `checkAdlcStage`、`planAdlcRecovery`；校验必需产物和 Main 提供的身份/依赖事实，不修改通用引擎终态或代替语义验收；策略由内置 `ultra-adlc/SKILL.md` 维护 |
+| 改文件边界证据 | `npm-packages/@peri-workflow/src/boundary.ts` | `snapshotBoundary`、`compareBoundary`；有界扫描、独立基线摘要、字面路径 allowlist、ignored 变化及生成目录身份；不是权限沙箱或写入归属证明 |
 | 改 run-scoped RPC 校验/启动握手 | `peri-workflow/src/runner/run_protocol.rs` + `peri-workflow/src/protocol.rs` | `parse_run_scoped`、`parse_agent_task_params`、`workflow_start_params`、`validate_start_ack`；请求匹配 active run_id，wire DTO 仍由 `protocol.rs` 定义或 re-export |
 | 改 Node 消息分派 | `peri-workflow/src/runner/message_loop.rs` | `MessageLoop::run`；分派 domain method（`agent/task` 通知 → `AgentTaskSink` 发布任务表，未接线/参数非法/关闭时就地回投 `agent/result`），参数错误继续接收，限额/协议错误终止循环，终态持久化与进度投影完成后发送 done |
 | 改 Workflow 消费者装配与连接竞态 | `peri-acp/src/host/workspace_workflow.rs` + `host/requests/session_lifecycle.rs` | `start_workflow_consumer` 在 MCP 初始化中等待实例注册，初始化完成且无实例才跳过；失败/超时由 `attach_session_workflow` 传播到 new/load/resume/fork 的清理路径。回归：`host::workspace_seam::workflow_consumer`（延迟连接后的真实 MCP claim/回填、bare 缺席） |
@@ -65,7 +64,6 @@ Workflow 的运行耗时、RPC 有界等待和终态时间戳使用 [peri-time](
 cargo test -p peri-workflow --lib
 cargo test -p peri-mcp-workflow --lib
 cargo test -p peri-acp --lib workflow_consumer
-cargo test -p peri-middlewares --lib ultra_adlc
 cargo test -p peri-tui --bin peri cli_workflow
 cargo test -p peri-workflow --doc
 cargo test -p peri-tui --lib workflow_snapshot

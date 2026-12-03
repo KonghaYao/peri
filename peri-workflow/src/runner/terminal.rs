@@ -147,7 +147,7 @@ pub(super) fn project_postcondition(
     };
     // 内核只投影 `blocked` / `unknown`：验收不由运行内核判定（`acceptance_status`
     // 在完成路径恒为 `Unknown`，无生产写入方），`deliverable` 属引擎之外的验收层，
-    // 不在本函数取值域（2026-10-11 用户裁决，见 ADLC-DELIVERY-STATUS-001）。
+    // 不在本函数取值域。
     // 交付未请求（`unknown` + `not_requested`）不阻塞；无证据仍阻塞。
     let blocked_by_execution =
         execution_status != "completed" || acceptance_status == AcceptanceStatus::Failed;

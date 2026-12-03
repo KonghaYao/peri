@@ -23,7 +23,7 @@ fn stub_command(dir: &Path) -> WorkflowCommand {
 #[test]
 fn workflow_cli_accepts_stable_subcommands() {
     for command in [
-        "read", "list", "validate", "boundary", "adlc", "help", "--help",
+        "read", "list", "validate", "boundary", "help", "--help",
     ] {
         crate::cli::validate_args(&[OsString::from(command)])
             .expect("the validate args fixture result is required for this assertion");

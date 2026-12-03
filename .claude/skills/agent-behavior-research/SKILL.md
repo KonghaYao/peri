@@ -4,7 +4,7 @@ description: >
   研究 Agent 行为与任务质量：从 SQLite、JSONL、日志和历史会话核验数据质量与统计口径，
   评价任务的交付、验证、约束、反馈与策略，审计长流程、压缩恢复和特殊编排，产出可复核的
   分级发现、改进候选与验证实验。用于工具错误与使用模式统计、行为变化比较、任务有效性
-  分组、提示词改进、ultracode / multitask / ADLC 效率审计；单个任务执行、普通代码修复或
+  分组、提示词改进、ultracode / multitask 效率审计；单个任务执行、普通代码修复或
   文章润色不需要启动本研究流程。
 ---
 
@@ -21,7 +21,7 @@ description: >
 | --- | --- | --- |
 | 数据研究 | 工具使用、错误与未知状态，数据质量，行为变化比较 | [数据研究方法](references/data-research.md)；Peri 数据入口见 [perihelion](references/perihelion.md) |
 | 任务评价 | 任务交付质量、分组、提示词改进 | [任务评价方法](references/task-evaluation.md)；主张核对见 [claim-ledger](references/claim-ledger.md)；独立评审见 [review-protocol](references/review-protocol.md)；实验见 [experiment-card](references/experiment-card.md) |
-| 长流程审计 | 超长对话、压缩/恢复、`ultracode`、`multitask`、ADLC 效率 | [长流程与恢复审计](references/workflow-bottlenecks.md)，并复用任务评价 |
+| 长流程审计 | 超长对话、压缩/恢复、`ultracode`、`multitask` 效率 | [长流程与恢复审计](references/workflow-bottlenecks.md)，并复用任务评价 |
 | 读取式走查 | 摘要/压缩与下游行为的定性审计；区分正确遗忘、错误遗忘与错误记忆，判断下游影响 | [读取式走查](references/reading-audit.md)，并复用长流程审计 |
 | 混合研究 | 先用数据统计定位行为候选，再评价任务质量 | 先读数据研究，再按任务评价展开；单位、分母和交付分开 |
 | 方法维护 | 只修改本 skill 的判断规则或试用场景 | 本文件与 [evals](evals/evals.json)；不查询生产数据 |

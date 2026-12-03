@@ -35,13 +35,11 @@ Workflow 让一段 JavaScript 描述任务之间的依赖、并发与结果汇�
 - 运行中的任务表与事件窗口属于进程；磁盘 journal 只支持上述显式恢复。缓存命中不会重复计入本次 Agent 执行预算。短期终态及事件有界回收，磁盘审计与热内存分别管理。
 - Rust 选取经过包身份、路径、SHA-256 校验的本机 JS 引擎：依次尝试显式目录、本机已校验缓存和随包 sidecar。全部失败才拒绝启动，不在运行时从 npm 下载引擎。`peri workflow` 的白名单子命令也使用同一 artifact。
 
-[参数与限制](../../peri-workflow/src/runtime/params.rs) · [Workflow Agent 装配](../../peri-middlewares/src/assembly/workflow/workflow_agent_middleware_factory.rs) · [报告提取](../../peri-agent/src/agent/workflow/agent/report.rs) · [引擎脚本协议](../../npm-packages/@peri-workflow/README.md) · [大型交付契约](32-ultra-adlc.md)
+[参数与限制](../../peri-workflow/src/runtime/params.rs) · [Workflow Agent 装配](../../peri-middlewares/src/assembly/workflow/workflow_agent_middleware_factory.rs) · [报告提取](../../peri-agent/src/agent/workflow/agent/report.rs) · [引擎脚本协议](../../npm-packages/@peri-workflow/README.md)
 
 ## 本章专题
 
 - [31 任务投递与回填](31-workflow-mcp.md)
-- [32 Ultra-ADLC 交付协议](32-ultra-adlc.md)
-
 - [33 Workflow 集成协议](33-workflow-integration.md)
 
 [返回设计目录](README.md)

@@ -148,7 +148,7 @@ pub(super) enum Commands {
         #[arg(long = "settings-stdin")]
         settings_stdin: bool,
     },
-    /// 运行 workflow CLI 子命令（read/list/validate/boundary/adlc/help）
+    /// 运行 workflow CLI 子命令（read/list/validate/boundary/help）
     #[command(disable_help_flag = true)]
     Workflow {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

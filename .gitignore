@@ -249,7 +249,7 @@ dsh-tui
 acp-hub/web/test-results/
 peri
 
-# Dated research, eval and ADLC run artifacts
+# Dated research and eval run artifacts
 /side-projects/agent-defect-analyzer/reports/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]*
 
 # 内部工作证据与原始留档（不入版本控制）

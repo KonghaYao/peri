@@ -485,7 +485,7 @@ pub struct GitObservationVisibility {
 /// 引擎级结论：只聚合 execution 与 post-processing/delivery，不代替语义验收。
 ///
 /// `Completed` 仅表示执行完成且 post-condition 未阻断；`acceptance_status` 仍是
-/// 独立字段，内核恒为 `unknown`（ADLC-DELIVERY-STATUS-001）。因此报告不得把
+/// 独立字段，内核恒为 `unknown`。因此报告不得把
 /// `Completed` 读成“任务成功”，三态必须与 acceptance 分开呈现。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -834,7 +834,7 @@ fn acceptance_status_word(status: AcceptanceStatus) -> &'static str {
     match status {
         AcceptanceStatus::Passed => "passed",
         AcceptanceStatus::Failed => "failed",
-        // 内核不判验收（ADLC-DELIVERY-STATUS-001）：`unknown` 是常态，不是缺失。
+        // 内核不判验收：`unknown` 是常态，不是缺失。
         AcceptanceStatus::Unknown => "unknown (not judged by the engine)",
     }
 }
@@ -1019,7 +1019,7 @@ impl WorkflowTaskResult {
         let projection_line = format!(
             "Execution: {}; outcome: {}; acceptance: {}; post-condition: {}; delivery: {}.\n\
              Acceptance is judged outside the engine, so it reads `unknown` unless the calling \
-             layer (ADLC/skill) supplies a verdict; outcome `completed` is engine-level and does \
+             skill or host layer supplies a verdict; outcome `completed` is engine-level and does \
              not mean task success.\n",
             execution_status_word(self.execution_status),
             outcome_word(self.outcome),

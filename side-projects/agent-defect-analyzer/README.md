@@ -80,7 +80,7 @@ bun test
 
 创建窗口变化只能支持描述性差异，不能解释为因果改善。具体复核流程见 [分析与复核约定](../../docs/reference/agent-defect-analyzer/analysis.md)。
 
-研究、eval 与 ADLC 的运行日志、审计快照和阶段报告保存在本地 `output/` 或按日期命名的 `reports/YYYY-MM-DD*` 中，不提交到仓库。测试必需的脱敏协议样本存放在 `src/research/fixtures/`。
+研究与 eval 的运行日志、审计快照和阶段报告保存在本地 `output/` 或按日期命名的 `reports/YYYY-MM-DD*` 中，不提交到仓库。测试必需的脱敏协议样本存放在 `src/research/fixtures/`。
 
 ## 历史产物
 

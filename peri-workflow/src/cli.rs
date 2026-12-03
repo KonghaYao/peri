@@ -51,7 +51,7 @@ fn validate_args(args: &[OsString]) -> Result<(), WorkflowError> {
     };
     let allowed = matches!(
         command,
-        "read" | "list" | "validate" | "boundary" | "adlc" | "help" | "-h" | "--help"
+        "read" | "list" | "validate" | "boundary" | "help" | "-h" | "--help"
     );
     if allowed {
         Ok(())
