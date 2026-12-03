@@ -295,8 +295,8 @@ impl MessageQueue {
         Ok(outcomes)
     }
 
-    /// 就地提交（同步能力面 / 无 runtime）：在途凭证挂在本 future 上。
-    async fn enqueue_inline(&self, message: QueuedMessage) -> Result<MqEnqueueOutcome> {
+    /// 就地提交（同步能力面 / 无 runtime / test-support sync 桥）：在途凭证挂在本 future 上。
+    pub(super) async fn enqueue_inline(&self, message: QueuedMessage) -> Result<MqEnqueueOutcome> {
         let notifies = message.policy.notifies_execution();
         let pending = self.admit_enqueue(&message)?;
         self.commit_inline(pending, message.into_mq_input(), notifies)
