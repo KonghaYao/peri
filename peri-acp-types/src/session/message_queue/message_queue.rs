@@ -238,8 +238,9 @@ impl MessageQueue {
     ///
     /// 取消安全：有 Tokio 运行时时，`DetachedEnqueue` 与存储写入由独立任务持有；
     /// 调用方在 `await` 中被丢弃不会先归零在途计数，也不会让晚提交的行逃过
-    /// [`Self::await_pending_enqueues`] 后再撤回（#512）。无运行时（如
-    /// [`Self::enqueue_now`] 的 `block_on`）仍就地提交。
+    /// [`Self::await_pending_enqueues`] 后再撤回（#512）。[`Self::enqueue_now`]
+    /// 走就地提交，避免 `futures::executor::block_on` 在已有 Handle 时再 spawn
+    /// 等待造成死锁。
     pub async fn enqueue(&self, message: QueuedMessage) -> Result<MqEnqueueOutcome> {
         let notifies = message.policy.notifies_execution();
         let pending = self.admit_enqueue(&message)?;
@@ -263,13 +264,15 @@ impl MessageQueue {
     /// 同步能力面的入队：仅当存储声明无需 I/O 时才就地完成，否则返回 `None`。
     ///
     /// 同步 hook 无法 await；内存存储可以立即提交，调用方据此保持"返回即已存在"
-    /// 的可见性，真实存储仍由调用方投递到 runtime。
+    /// 的可见性，真实存储仍由调用方投递到 runtime。必须就地提交：不得复用
+    /// [`Self::enqueue`] 的 owned-task 路径（`futures::executor::block_on` 不会
+    /// 驱动 Tokio spawn）。
     #[doc(hidden)]
     pub fn enqueue_now(&self, message: QueuedMessage) -> Option<Result<MqEnqueueOutcome>> {
-        self.inner
-            .store
-            .supports_immediate_enqueue()
-            .then(|| futures::executor::block_on(self.enqueue(message)))
+        if !self.inner.store.supports_immediate_enqueue() {
+            return None;
+        }
+        Some(futures::executor::block_on(self.enqueue_inline(message)))
     }
 
     /// 批量入队（逐条提交）；任一失败立即返回，调用方按稳定 ID 重查已提交的部分。
@@ -292,18 +295,49 @@ impl MessageQueue {
         Ok(outcomes)
     }
 
-    /// 把已准入的写入与在途凭证绑在同一 owned 任务（有 runtime 时），直到存储结清。
+    /// 就地提交（同步能力面 / 无 runtime）：在途凭证挂在本 future 上。
+    async fn enqueue_inline(&self, message: QueuedMessage) -> Result<MqEnqueueOutcome> {
+        let notifies = message.policy.notifies_execution();
+        let pending = self.admit_enqueue(&message)?;
+        self.commit_inline(pending, message.into_mq_input(), notifies)
+            .await
+    }
+
+    async fn commit_inline(
+        &self,
+        pending: DetachedEnqueue,
+        input: MqInput,
+        notifies: bool,
+    ) -> Result<MqEnqueueOutcome> {
+        let _pending = pending;
+        let outcome = self
+            .inner
+            .store
+            .mq_enqueue(&self.inner.thread_id, input)
+            .await?;
+        if notifies && outcome.disposition != MqEnqueueDisposition::AlreadyHandedOff {
+            self.notify_wake();
+        }
+        Ok(outcome)
+    }
+
+    /// 把已准入的写入与在途凭证绑在同一 owned 任务（有 runtime 且非即时存储时）。
+    ///
+    /// 即时存储（内存）就地提交：同步 hook / `push_sync` 的 `now_or_never` 依赖
+    /// 首 poll 完成；真实 I/O 才需要 owned 任务扛住调用方取消。
     async fn commit_enqueued(
         &self,
         pending: DetachedEnqueue,
         input: MqInput,
         notifies: bool,
     ) -> Result<MqEnqueueOutcome> {
+        if self.inner.store.supports_immediate_enqueue() {
+            return self.commit_inline(pending, input, notifies).await;
+        }
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let inner = Arc::clone(&self.inner);
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                handle.spawn(async move {
+                let join = handle.spawn(async move {
                     let _pending = pending;
                     let result = inner.store.mq_enqueue(&inner.thread_id, input).await;
                     if let Ok(outcome) = &result {
@@ -312,26 +346,19 @@ impl MessageQueue {
                             Mailbox::publish_wake(&inner);
                         }
                     }
-                    let _ = tx.send(result);
+                    result
                 });
-                match rx.await {
+                // JoinHandle：调用方取消只丢弃等待，owned 写入继续；drop 为 detach。
+                match join.await {
                     Ok(Ok(outcome)) => Ok(outcome),
                     Ok(Err(error)) => Err(error.into()),
-                    Err(_) => anyhow::bail!("enqueue commit task stopped before reporting"),
+                    Err(error) if error.is_cancelled() => {
+                        anyhow::bail!("enqueue commit task was aborted")
+                    }
+                    Err(error) => Err(error.into()),
                 }
             }
-            Err(_) => {
-                let _pending = pending;
-                let outcome = self
-                    .inner
-                    .store
-                    .mq_enqueue(&self.inner.thread_id, input)
-                    .await?;
-                if notifies && outcome.disposition != MqEnqueueDisposition::AlreadyHandedOff {
-                    self.notify_wake();
-                }
-                Ok(outcome)
-            }
+            Err(_) => self.commit_inline(pending, input, notifies).await,
         }
     }
 

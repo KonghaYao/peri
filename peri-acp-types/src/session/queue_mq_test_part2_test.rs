@@ -528,6 +528,68 @@ async fn a_new_bind_for_the_same_thread_admits_enqueue_after_close() {
 
 // ─── #512：enqueue 取消安全 ─────────────────────────────────────────────────
 
+/// 内存后端但声明「非即时」：迫使 `enqueue` 走 owned-task 取消安全路径。
+#[derive(Default)]
+struct DeferredMemoryStore {
+    inner: InMemoryMqStore,
+}
+
+#[async_trait]
+impl ThreadMqStore for DeferredMemoryStore {
+    fn supports_immediate_enqueue(&self) -> bool {
+        false
+    }
+
+    async fn mq_enqueue(
+        &self,
+        thread_id: &ThreadId,
+        input: MqInput,
+    ) -> SessionResourceResult<MqEnqueueOutcome> {
+        self.inner.mq_enqueue(thread_id, input).await
+    }
+
+    async fn mq_query(
+        &self,
+        thread_id: &ThreadId,
+        filter: MqFilter,
+    ) -> SessionResourceResult<Vec<MqEntry>> {
+        self.inner.mq_query(thread_id, filter).await
+    }
+
+    async fn mq_cancel(
+        &self,
+        thread_id: &ThreadId,
+        id: MessageId,
+    ) -> SessionResourceResult<MqCancelOutcome> {
+        self.inner.mq_cancel(thread_id, id).await
+    }
+
+    async fn mq_receive(
+        &self,
+        thread_id: &ThreadId,
+        selection: MqReceiveSelection,
+    ) -> SessionResourceResult<MqReceiveOutcome> {
+        self.inner.mq_receive(thread_id, selection).await
+    }
+
+    async fn mq_clear(&self, thread_id: &ThreadId) -> SessionResourceResult<()> {
+        self.inner.mq_clear(thread_id).await
+    }
+
+    async fn mq_history_contains(
+        &self,
+        thread_id: &ThreadId,
+        id: MessageId,
+    ) -> SessionResourceResult<bool> {
+        self.inner.mq_history_contains(thread_id, id).await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn install_enqueue_gate(&self, gate: crate::session::mq::ReceiveGate) {
+        self.inner.install_enqueue_gate(gate);
+    }
+}
+
 async fn withdraw_until_gone(queue: &MessageQueue, id: MessageId) {
     queue.await_pending_enqueues().await;
     queue.withdraw_send_inputs(&[id]);
@@ -551,7 +613,7 @@ async fn withdraw_until_gone(queue: &MessageQueue, id: MessageId) {
 /// 入队中取消：在途凭证活过调用方 future；提交后可撤回，其他 prompt 保留。
 #[tokio::test]
 async fn cancel_during_enqueue_keeps_pending_until_commit_then_withdraws_once() {
-    let queue = MessageQueue::new();
+    let queue = MessageQueue::from_store(Arc::new(DeferredMemoryStore::default()), "cancel-safety".into());
     let keep = queue.enqueue(prompt("keep-other")).await.unwrap().entry;
     let target = prompt("cancel-during-write");
     let target_id = target.id();
@@ -643,6 +705,10 @@ async fn failed_enqueue_can_retry_with_stable_id() {
 
     #[async_trait]
     impl ThreadMqStore for FailOnceStore {
+        fn supports_immediate_enqueue(&self) -> bool {
+            false
+        }
+
         async fn mq_enqueue(
             &self,
             thread_id: &ThreadId,
