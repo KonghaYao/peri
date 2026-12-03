@@ -6,38 +6,47 @@ Peri 是终端 AI 编程助手：用户交付任务，Agent 推进工作，过�
 
 完成分布式资源分离架构。阶段状态以代码、契约测试及权威设计 / GitHub Issues 为准。
 
-- **单机本地：已完成。** 本地 Peri Agent、会话与工具形成可用闭环。
-- **分布式服务化：主线已完成（现行设计）。** Peri Swarm（网关 + 会话 actor + 进程内 ACP Host + 双 PostgreSQL + 沙箱服务）可部署；已有空会话连接池路径证据。1000 Agent 真推理吞吐、生产多租户、跨机在途接管与长会话资源治理仍待验收。
-- **整顿 Peri 内部提示词及长程任务效率：部分完成。** MetaHarness → Middleware → 执行循环控制链已为现行设计（#443）；ToolSearch/Dynamic MCP 已合入（#449）。长程效率与资源治理（#447）及权威文档验收闭环（#446）仍推进。
+- **单机本地：闭环已完成。** 本地 Peri Agent、会话与工具可用。长程资源治理与提示词效率不在这句完成范围内。
+- **分布式服务化：本地可部署主线已落地，生产目标未完成。** 现行宿主是 `peri-swarm`：唯一 Rivet actor 为 `swarm-session`（key `["agent", logicalId]`）→ 进程内 ACP Host → 同一 Peri Agent；会话库与 Swarm 状态库均为 PostgreSQL 且两 DSN 必须不同库。`agent-v*` 发布资产不分发 Swarm。已有证据含本地网关与 1000 空会话建连（≠ 真推理吞吐）。生产多租户、千 Agent 同时推理、跨机在途接管仍未验收；接管是设计非目标，重建后 running 返回 502。
+- **整顿 Peri 内部提示词及长程任务效率：机制已是现行设计，效率验收未完成。** MetaHarness 在会话创建时冻结能力与提示词，Middleware 按该策略装配，执行循环跑同一条 RCRA（#443）；ToolSearch/Dynamic MCP 已合入（#449）。跨模块长时负载与回收证据仍缺（#447）；权威文档验收闭环仍开（#446）。不要另做一套控制链，也不要把「现行设计」写成效率已交付。
 
 ### 分布式服务化分层架构
 
-- Community Swarms Layer（Planning）
+- Community Swarms Layer（Planning；无独立运行时，下列是组合约束，不是已落地社群服务）
 
   - 基于 Managed Agents Layer 之上，负责构建整个 Agent 社群的通信/认知/记忆等内容
   - 通信：Agent 间消息、任务委派与结果回传，复用 Thread/MQ 与会话归属，不绕过 Session 执行所有权
   - 认知与记忆：共享 Agent 定义、skills 与注册表目录；Thread/transcript 是历史事实源，不引入平行调度或存储
   - 规划态：只组合 Managed Agents API，落地前以 GitHub Issues / design 为准
   
-- Managed Agents Layer（V5，现行设计；落地主线为 Peri Swarm）
+- Managed Agents Layer（V5 目标分层；落地形态是 `peri-swarm` 单 actor + `peri-sandbox` 服务 + 双库，不是四个对等 Actor）
 
-  - 客户端面：OpenAI Managed Agents HTTP；网关按 `logicalId` 路由到 Rivet 会话 actor
-  - 执行面：单一 `swarm-session` actor → 进程内 ACP Host → 同一 Peri Agent（RCRA / Middleware / Subagent / Multitask / Ultracode）
-    - 不另建 Harness / Session / Sandbox 三个 Rivet Actor；子线程不另占外部调度 actor
-    - actor 活动态在内存，可空闲休眠；sleep/wake 归 Rivet idle + keep_awake，不由观测活动快照驱动
+  - 客户端面：OpenAI Managed Agents HTTP（可用 OpenAI SDK 调托管 API）；网关按 `logicalId` 路由到 Rivet 会话 actor
+  - 执行面：单一 `swarm-session` actor → 进程内 ACP Host → 同一 Peri Agent（RCRA / Middleware / Subagent）
+    - 不另建 Harness / Session / Sandbox 三个 Rivet Actor；子线程不另占外部调度 actor；Multitask / Ultracode 不是 Swarm actor 能力
+    - Rivet `has_state: false` 只表示不持久化 actor 内存；激活期内持有 live ACP Host；空闲超时后 `on_sleep` 关掉 host
+    - `on_start` 只恢复只读会话视图；在途 turn 不重建、不跨机接管；新输入前无法确认的旧 turn 记为中断
+    - sleep/wake 归 Rivet idle + `keep_awake`，不由观测活动快照驱动
     - MetaHarness → Middleware 控制能力装配；执行语义仍归 Peri Agent，不维护第二套规则
-  - 持久化：Peri 会话库（thread / 消息 / MQ / 冻结上下文）与 Swarm 状态库（会话映射 / 环境 / turn / 注册表等）分离
-    - Swarm 网关要求两套 PostgreSQL DSN，不回退 SQLite；原生单机会话库仍可选本地 SQLite 或远程 PostgreSQL
-    - 同一 Session 至多一个执行所有者；串行化靠 Rivet 按 key 独占 actor，中断恢复靠状态库映射与 `creating` 核对
-  - 沙箱：`peri-sandbox` HTTP 服务 + 环境绑定（MCP URL / workspace 路径）；实例生命周期独立于会话 actor，不是 Rivet Sandbox Actor
-  - 注册表：Agent 定义、环境模板、Automation、Invocation；定义跨重启复用，运行实例不恢复旧执行；模型 providers 来自部署配置，不是旧 Resource Store 目录项
+  - 持久化：Peri 会话库（thread / 消息 / MQ / 冻结上下文）与 Swarm 状态库（会话映射 / 环境 / turn / 注册表 / Vault 等）分离
+    - Swarm 网关要求两套 PostgreSQL DSN 指向不同库，缺 DSN 或同库失败，不回退 SQLite；本地 SQLite 只属于单机原生 Session Store
+    - 公开身份是 `logicalId`；actor key 绑 `logicalId`，不等于 root session id 或某次 activation
+    - 同一 `logicalId` 同一时刻只在一个副本；归属记录是绑定标记而非互斥锁；跨机在途执行不由「路由层」继续跑
+  - 沙箱：独立 `peri-sandbox` HTTP 服务 + 环境绑定（MCP URL / workspace 路径）；不是 Rivet Sandbox Actor
+    - 实例生命周期独立于会话 actor 与 ACP Host；未配置沙箱地址时 hosted 创建失败
+    - 远程沙箱池、崩溃自动拉起、执行状态恢复仍非已完成能力
+  - 注册表（状态库资源，不是第四个 actor）：Agent 定义、环境模板、Automation / Invocation、Vault
+    - 定义跨重启复用；创建会话时读取 live 定义并冻成快照；运行中 Host 只在 actor 内存，不恢复旧执行
+    - 模型 / provider 来自网关 settings，不单列 ProviderList；非空环境模板实例化成沙箱仍有缺口
   - Standard Observation
-    - 横切标准：统一身份（session_id/session_epoch/turn_id/attempt_id）、事件序号与只读事实投影；各层只发事件，不改业务链路
-    - 观测事件随主事件流旁路消费（Langfuse）；不作为 sleep/wake 或执行状态账本
+    - Agent 执行事件使用 `session_id / session_epoch / turn_id / attempt_id`；Swarm 对外身份是 `logicalId`、`rootSessionId`、item 序号、`turn_id`——不要合成一套主键去改路由
+    - 各层发事件，不改执行归属；Langfuse 旁路消费 Peri 主事件；Swarm 另有 usage / OTel，不充当执行账本
+    - 活动快照不决定 actor 睡眠；睡眠只看 Rivet 空闲超时与 `keep_awake`
   - Rivet 边界
-    - Rivet 负责 actor 身份、action 路由、唤醒/睡眠、部署与扩缩容
-    - `@peri-code/sdk` 是 ACP/Chat 宿主 SDK；Swarm 路径的 ACP Host 在 `peri-swarm` 进程内，客户端走 Managed Agents HTTP
-    - 对接与部署主线为 `peri-swarm`，对接层只接线，不实现第三个运行时
+    - Rivet 负责 actor 放置、按 key 转发、唤醒与引擎侧重调度；睡眠时长、`keep_awake` 与 `on_sleep` 收尾由 `peri-swarm` 规定
+    - Chat / Session / ACP 运行语义在 Peri；Swarm 路径是网关进程内 ACP Host。`@peri-code/sdk` 不承载这条运行时；`@peri-code/rivet` 已移除
+    - `peri-swarm` 是网关、两库、actor 与 ACP 对接的实现，不实现第二套 Agent 循环；生产 engine（多实例 / TLS / LB）与副本编排仍是部署目标
+    - 不把空会话建连写成吞吐已达标；千个 Agent 同时推理没有验收
 - Peri Agent Layer （V4）
 
   - 单机版本的 Peri Agent
