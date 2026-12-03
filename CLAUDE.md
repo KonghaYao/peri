@@ -90,7 +90,7 @@ Peri 是终端 AI 编程助手：用户交付任务，Agent 推进工作，过�
 
 - **事实源分层**
   - 规则看 `docs/standards/index.md`，设计看 `docs/design/README.md`。
-  - 需求看 `spec/issues/`，历史看 `spec/global/problems.md`。
+  - 活跃任务与验收缺口看 [GitHub Issues](https://github.com/KonghaYao/peri/issues)；旧工作记录可按路径在 Git 历史中检索。
   - 历史学习见 `.claude/skills/learn-from-history/SKILL.md`；现状以代码、契约测试和可复现结果为准。
 - **先索引，后搜索**
   - 先按标准索引读规则，再从设计索引找对应设计与代码索引。
@@ -98,9 +98,9 @@ Peri 是终端 AI 编程助手：用户交付任务，Agent 推进工作，过�
   - Peri 的文档加载器不继承父目录，必须显式读取。
 - **主链路固定**
   - `peri-tui → peri-acp → peri-agent::run_react_loop`。
-  - 模块边界与依赖方向以 `docs/design/architecture.md` 为准；工作区以根 `Cargo.toml` 为准。
+  - 模块边界与依赖方向以 `docs/design/01-architecture.md` 为准；工作区以根 `Cargo.toml` 为准。
 - **交付看脚本**
-  - 构建和测试命令见 `patches/README.md`；测试范围与端到端测试见 `docs/standards/testing.md`。
+  - 构建和测试命令见 `docs/standards/testing.md`（含 mise 任务）与 `patches/README.md`。
   - 提交前运行 `lefthook run pre-commit`；交付验证见 `scripts/check-changed.sh`、`scripts/verify-async.sh`。
   - 文档路由按 `DOC-UPDATE-001` 核对；未经要求不提交。
 
