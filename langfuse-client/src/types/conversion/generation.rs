@@ -1,6 +1,6 @@
 use super::{
-    append_common_obs_attrs, build_span, build_status, span_head, CommonAttrs, EventView,
-    LangfuseError, OtlpSink,
+    append_common_obs_attrs, append_trace_attrs, build_span, build_status, span_head, CommonAttrs,
+    EventView, LangfuseError, OtlpSink,
 };
 use crate::stable_json::StableMap;
 use crate::types::GenerationBody;
@@ -75,6 +75,11 @@ pub(super) fn generation_create(
     if let Some(session_id) = body.session_id.as_deref() {
         sink.attr_str("langfuse.session.id", session_id)?;
     }
+    append_trace_attrs(
+        sink,
+        body.trace_metadata.as_ref(),
+        body.trace_tags.as_deref(),
+    )?;
     sink.end_span(build_status(
         body.level.as_ref(),
         body.status_message.as_deref(),

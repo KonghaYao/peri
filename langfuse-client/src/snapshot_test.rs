@@ -46,6 +46,7 @@ fn event(input: Option<serde_json::Value>, output: Option<serde_json::Value>) ->
             parent_observation_id: None,
             version: None,
             environment: None,
+            ..Default::default()
         },
         metadata: None,
     }

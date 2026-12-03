@@ -97,6 +97,7 @@ impl LangfuseTracer {
             environment: None,
             parent_observation_id: Some(self.agent_observation_id.clone()),
             session_id: Some(self.session_id.clone()),
+            ..Default::default()
         };
         let event = IngestionEvent::SpanCreate {
             id: new_uuid(),
@@ -246,6 +247,7 @@ impl LangfuseTracer {
             environment: None,
             parent_observation_id: Some(handle.parent_observation_id.clone()),
             session_id: Some(self.session_id.clone()),
+            ..Default::default()
         };
         let event = IngestionEvent::SpanCreate {
             id: new_uuid(),
@@ -324,6 +326,7 @@ impl LangfuseTracer {
             environment: None,
             parent_observation_id: Some(record.parent_observation_id),
             session_id: Some(self.session_id.clone()),
+            ..Default::default()
         };
         let event = IngestionEvent::SpanCreate {
             id: new_uuid(),
@@ -394,6 +397,7 @@ impl LangfuseTracer {
             environment: None,
             parent_observation_id: Some(self.agent_observation_id.clone()),
             session_id: Some(self.session_id.clone()),
+            ..Default::default()
         };
         let event = IngestionEvent::SpanCreate {
             id: new_uuid(),

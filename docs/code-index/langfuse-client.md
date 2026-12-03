@@ -69,6 +69,7 @@
 
 - `peri-controller/src/langfuse/config.rs` 接受 settings 与环境变量；队列容量、并发及字节预算分别配置，环境变量优先。
 - `TraceBody.metadata`/`tags` 由 Controller 按 `LANGFUSE_METADATA`/`LANGFUSE_TAGS` 提供；client 侧 `types/conversion/trace.rs` 与 `metadata.rs` 负责映射为 `langfuse.trace.metadata`（并逐键展开 `langfuse.trace.metadata.<key>`）与逗号拼接的 `langfuse.trace.tags`，不校验或改写内容。
+- `SpanBody`/`GenerationBody`/`EventBody`/`ObservationBody` 另有内部载荷 `trace_metadata`/`trace_tags`（非 OTLP 协议字段）：`IngestionEvent::with_trace_attrs` 只装饰 Create 类观测（`TraceCreate` 由 body 自身写入而跳过，空配置保持 `None`）；`types/conversion.rs::append_trace_attrs` 在观测属性末尾复制 `langfuse.trace.metadata`/逐键展开与 `langfuse.trace.tags`，使该 trace 的每个 span 都携带同一份 trace 级属性（Langfuse v4 upsert 要求）。`TelemetryEvent::with_trace_attrs` 是该载荷对已冻结事件的唯一入口。
 - `peri-controller/src/langfuse/session.rs::{new,new_owned}` 接受 `Option<Arc<dyn spool::SpoolStore>>`：装配点按 `spool_enabled` 决定是否提供 native 能力，controller 只消费 trait、不打开文件系统；`TelemetryConfig` 与 client 配置一致性由 `Batcher::try_new` 校验。
 - `peri-controller/src/langfuse/session.rs` 验证并装配 client/batcher，失败沿既有 Option 降级；部署关闭权与 turn-facing flush 分离，`map_shutdown` 把 Pending/PersistedPending/DeliveryIncomplete 显式映射而不落 UnexpectedFailure。
 - `peri-controller/src/langfuse/tracer/` 在观测结束后导出完整 Create；输入经 `tracer/input_snapshot.rs` 借用成快照来源，冻结与落盘由 client worker 完成；子 agent 及 Workflow 不依赖服务端 update/dedup。

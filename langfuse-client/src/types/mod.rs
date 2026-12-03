@@ -2,7 +2,7 @@ pub(crate) mod conversion;
 mod otlp;
 pub mod session;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// 物化回归入口（契约 §3.5）：只由 `conversion_test` / `encoding::stream_test` 使用。
 #[cfg(test)]
@@ -28,6 +28,52 @@ impl IngestionEvent {
             IngestionEvent::SessionCreate { timestamp, .. } => timestamp,
             IngestionEvent::SessionUpdate { timestamp, .. } => timestamp,
         }
+    }
+
+    /// 把 trace 级自定义属性复制到观测事件体。
+    ///
+    /// Langfuse v4 用同一个 trace 的任意 span 触发 trace upsert：只把自定义 metadata/tags
+    /// 写在根 span 上时，后到的子 span 会以不含这些属性的更新体覆盖 trace。故每条观测
+    /// 事件都要携带同一份 trace 级属性。`TraceCreate` 已由 body 自身写入，这里跳过。
+    ///
+    /// 空配置保持 `None`，不产生空对象/空数组；携带内容由调用方决定，本方法不校验。
+    pub fn with_trace_attrs(
+        mut self,
+        metadata: &BTreeMap<String, serde_json::Value>,
+        tags: &[String],
+    ) -> Self {
+        if metadata.is_empty() && tags.is_empty() {
+            return self;
+        }
+        let trace_metadata = (!metadata.is_empty()).then(|| {
+            serde_json::Value::Object(
+                metadata
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            )
+        });
+        let trace_tags = (!tags.is_empty()).then(|| tags.to_vec());
+        match &mut self {
+            IngestionEvent::SpanCreate { body, .. } => {
+                body.trace_metadata = trace_metadata;
+                body.trace_tags = trace_tags;
+            }
+            IngestionEvent::GenerationCreate { body, .. } => {
+                body.trace_metadata = trace_metadata;
+                body.trace_tags = trace_tags;
+            }
+            IngestionEvent::EventCreate { body, .. } => {
+                body.trace_metadata = trace_metadata;
+                body.trace_tags = trace_tags;
+            }
+            IngestionEvent::ObservationCreate { body, .. } => {
+                body.trace_metadata = trace_metadata;
+                body.trace_tags = trace_tags;
+            }
+            _ => {}
+        }
+        self
     }
 }
 
@@ -165,6 +211,12 @@ pub struct ObservationBody {
     pub environment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// 内部载荷（非 OTLP 协议字段）：trace 级自定义 metadata，转换时复制到本 span。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_metadata: Option<serde_json::Value>,
+    /// 内部载荷：trace 级自定义 tags，转换时按逗号串写出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_tags: Option<Vec<String>>,
 }
 
 /// Span Body（SpanCreate/SpanUpdate 共用）
@@ -200,6 +252,12 @@ pub struct SpanBody {
     pub environment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// 内部载荷（非 OTLP 协议字段）：trace 级自定义 metadata，转换时复制到本 span。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_metadata: Option<serde_json::Value>,
+    /// 内部载荷：trace 级自定义 tags，转换时按逗号串写出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_tags: Option<Vec<String>>,
 }
 
 /// Generation Body（GenerationCreate/GenerationUpdate 共用）
@@ -253,6 +311,12 @@ pub struct GenerationBody {
     pub prompt_version: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// 内部载荷（非 OTLP 协议字段）：trace 级自定义 metadata，转换时复制到本 span。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_metadata: Option<serde_json::Value>,
+    /// 内部载荷：trace 级自定义 tags，转换时按逗号串写出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_tags: Option<Vec<String>>,
 }
 
 /// Event Body（EventCreate 使用）
@@ -284,6 +348,12 @@ pub struct EventBody {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
+    /// 内部载荷（非 OTLP 协议字段）：trace 级自定义 metadata，转换时复制到本 span。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_metadata: Option<serde_json::Value>,
+    /// 内部载荷：trace 级自定义 tags，转换时按逗号串写出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_tags: Option<Vec<String>>,
 }
 
 /// Score Body（ScoreCreate 使用）
