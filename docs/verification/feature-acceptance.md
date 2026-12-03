@@ -61,7 +61,7 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-SESSION-007 | 源码存在 | [契约](../design/11-session-identity.md) | [源码](../../peri-acp/src/host/requests.rs)；[相关测试](../../peri-acp/src/host/requests_workspace_cases_test_part2_test.rs)；缺口：跨工作区续作：已有相关测试入口；精确断言覆盖和外置场景需对账 | 未复验 |
 | F-SESSION-008 | 源码存在 | [契约](../design/11-session-identity.md) | [源码](../../peri-acp/src/host/requests.rs)；[相关测试](../../peri-acp/src/host/requests_workspace_storage_v2_test.rs)；缺口：会话归档：已有相关测试入口；精确断言覆盖和外置场景需对账 | 未复验 |
 | F-SESSION-009 | 源码存在 | [契约](../design/11-session-identity.md) | [源码](../../peri-acp/src/host/requests.rs)；[相关测试](../../peri-acp/src/host/requests_lifecycle_cases_test.rs)；缺口：会话删除：已有相关测试入口；精确断言覆盖和外置场景需对账 | 未复验 |
-| F-MQ-001 | 源码存在 | [契约](../design/14-thread-mq.md) | [源码](../../peri-resources/src/sessions)；缺口：持久收件箱的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
+| F-MQ-001 | 源码存在 | [契约](../design/14-thread-mq.md) | [源码](../../peri-resources/src/sessions)；共享层入队取消安全（[#512](https://github.com/KonghaYao/peri/issues/512)）回归：`cancel_during_enqueue_keeps_pending_until_commit_then_withdraws_once` / `cancel_after_commit_withdraws_once_and_keeps_others` / `failed_enqueue_can_retry_with_stable_id`（`peri-acp-types` queue MQ 测试）；缺口：持久收件箱外置场景/断言与当前 SHA 尚待测试仓对账 | 部分复验（取消安全） |
 | F-MQ-002 | 源码存在 | [契约](../design/14-thread-mq.md) | [源码](../../peri-resources/src/sessions)；缺口：原子 Receive的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-MQ-003 | 源码存在 | [契约](../design/14-thread-mq.md) | [源码](../../peri-resources/src/sessions)；缺口：子任务结果的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-MQ-004 | 源码存在 | [契约](../design/14-thread-mq.md) | [源码](../../peri-resources/src/sessions)；缺口：用户队列的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
@@ -197,7 +197,7 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-PLATFORM-004 | 源码存在 | [契约](../design/28-time-runtime.md) | [源码](../../peri-time/src)；缺口：时间适配的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-PLATFORM-005 | 源码存在 | [契约](../standards/architecture-contracts.md#arc-workflow-rpc-001) | [源码](../../peri-js-runtime/src)；缺口：JS Runtime的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-PLATFORM-006 | 源码存在 | [契约](../design/01-architecture.md) | [源码](../../langfuse-client/src)；缺口：遥测的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
-| F-PLATFORM-007 | 部分实现 | [契约](../design/19-resource-lifetimes.md) | [源码](../../peri-agent/src/session/memory_probe.rs)；缺口：#447 固定长时负载与资源释放曲线 | 未复验 |
+| F-PLATFORM-007 | 部分实现 | [契约](../design/19-resource-lifetimes.md) | [源码](../../peri-agent/src/session/memory_probe.rs)；[测量剧本](447-long-session-memory-playbook.md)（#447 口径与复现步骤）；缺口：固定长时负载曲线尚未按剧本跑满 | 未复验 |
 | F-PLATFORM-008 | 源码存在 | [契约](../standards/tui.md) | [源码](../../peri-tui-components/src/lib.rs)；缺口：组件消费的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-PLATFORM-009 | 源码存在 | [契约](../design/70-memory-plugin.md) | [源码](../../npm-packages/memory-plugin/src)；缺口：Memory 插件的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-DURABLE-001 | 源码存在 | [契约](../design/13-message-transcript.md) | [源码](../../peri-agent/src/session/transcript.rs)；[相关测试](../../peri-agent/src/session/transcript_persistence_test.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |

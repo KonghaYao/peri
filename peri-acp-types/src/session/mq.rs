@@ -373,7 +373,7 @@ impl MqSendOutcome {
 // ─── ThreadMqStore ───────────────────────────────────────────────────────────
 
 /// 测试用的提交门：(进入通知, 放行信号)。
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub type ReceiveGate = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
@@ -472,7 +472,7 @@ pub trait ThreadMqStore: Send + Sync {
     fn install_receive_gate(&self, _gate: ReceiveGate) {}
 
     /// 仅测试：暂停下一次 enqueue 提交，供“撤回与入队交错”竞态测试使用。
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     fn install_enqueue_gate(&self, _gate: ReceiveGate) {}
 
     /// 仅测试：让下一次 MQ 查询在读取前暂停；默认实现忽略门控。

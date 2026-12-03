@@ -525,3 +525,195 @@ async fn a_new_bind_for_the_same_thread_admits_enqueue_after_close() {
     let outcome = reopened.enqueue(prompt("resume")).await.unwrap();
     assert_eq!(outcome.disposition, MqEnqueueDisposition::Inserted);
 }
+
+// ─── #512：enqueue 取消安全 ─────────────────────────────────────────────────
+
+async fn withdraw_until_gone(queue: &MessageQueue, id: MessageId) {
+    queue.await_pending_enqueues().await;
+    queue.withdraw_send_inputs(&[id]);
+    let mut delay = std::time::Duration::from_millis(5);
+    loop {
+        match queue.cancel_user_input(&id).await {
+            Ok(_) => return,
+            Err(error) => {
+                let rows = queue.query(MqFilter::default()).await.unwrap();
+                if !rows.iter().any(|row| row.id == id) {
+                    return;
+                }
+                tracing::warn!(%error, "cancel-safety withdrawal retry");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// 入队中取消：在途凭证活过调用方 future；提交后可撤回，其他 prompt 保留。
+#[tokio::test]
+async fn cancel_during_enqueue_keeps_pending_until_commit_then_withdraws_once() {
+    let queue = MessageQueue::new();
+    let keep = queue.enqueue(prompt("keep-other")).await.unwrap().entry;
+    let target = prompt("cancel-during-write");
+    let target_id = target.id();
+
+    let (entered, release) = queue.gate_next_enqueue();
+    let mut enqueue = Box::pin(queue.enqueue(target));
+    tokio::select! {
+        result = &mut enqueue => {
+            panic!("enqueue must stay gated until release: {result:?}");
+        }
+        arrived = entered => {
+            arrived.expect("enqueue must reach the store gate");
+        }
+    }
+
+    drop(enqueue);
+
+    let waiter = {
+        let queue = queue.clone();
+        tokio::spawn(async move {
+            queue.await_pending_enqueues().await;
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(
+        !waiter.is_finished(),
+        "pending guard must outlive the cancelled caller future"
+    );
+
+    release.send(()).unwrap();
+    waiter.await.unwrap();
+
+    let rows = queue.query(MqFilter::default()).await.unwrap();
+    assert!(
+        rows.iter().any(|row| row.id == target_id),
+        "owned commit must still land the cancelled caller's row"
+    );
+    assert!(rows.iter().any(|row| row.id == keep.id));
+
+    withdraw_until_gone(&queue, target_id).await;
+
+    let after = queue.query(MqFilter::default()).await.unwrap();
+    assert!(!after.iter().any(|row| row.id == target_id));
+    assert!(after.iter().any(|row| row.id == keep.id));
+
+    match queue.cancel_user_input(&target_id).await {
+        Ok(MqCancelOutcome::NotFound | MqCancelOutcome::AlreadyHandedOff) => {}
+        Ok(other) => panic!("unexpected cancel outcome after withdraw: {other:?}"),
+        Err(error) => {
+            let rows = queue.query(MqFilter::default()).await.unwrap();
+            assert!(
+                !rows.iter().any(|row| row.id == target_id),
+                "idempotent cancel must leave target absent: {error}"
+            );
+        }
+    }
+}
+
+/// 提交后取消：撤回一次即可，其他 prompt 保留。
+#[tokio::test]
+async fn cancel_after_commit_withdraws_once_and_keeps_others() {
+    let queue = MessageQueue::new();
+    let keep = queue
+        .enqueue(prompt("keep-after-commit"))
+        .await
+        .unwrap()
+        .entry;
+    let target = queue
+        .enqueue(prompt("withdraw-after-commit"))
+        .await
+        .unwrap()
+        .entry;
+
+    withdraw_until_gone(&queue, target.id).await;
+
+    let rows = queue.query(MqFilter::default()).await.unwrap();
+    assert!(!rows.iter().any(|row| row.id == target.id));
+    assert!(rows.iter().any(|row| row.id == keep.id));
+}
+
+/// 写入失败后可按稳定 ID 重试；失败不得留行，成功只落一次。
+#[tokio::test]
+async fn failed_enqueue_can_retry_with_stable_id() {
+    #[derive(Default)]
+    struct FailOnceStore {
+        inner: InMemoryMqStore,
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ThreadMqStore for FailOnceStore {
+        async fn mq_enqueue(
+            &self,
+            thread_id: &ThreadId,
+            input: MqInput,
+        ) -> SessionResourceResult<MqEnqueueOutcome> {
+            if self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                return Err(SessionResourceError::new(
+                    SessionResourceErrorKind::Unavailable {
+                        detail: "injected first-write failure".into(),
+                    },
+                ));
+            }
+            self.inner.mq_enqueue(thread_id, input).await
+        }
+
+        async fn mq_query(
+            &self,
+            thread_id: &ThreadId,
+            filter: MqFilter,
+        ) -> SessionResourceResult<Vec<MqEntry>> {
+            self.inner.mq_query(thread_id, filter).await
+        }
+
+        async fn mq_cancel(
+            &self,
+            thread_id: &ThreadId,
+            id: MessageId,
+        ) -> SessionResourceResult<MqCancelOutcome> {
+            self.inner.mq_cancel(thread_id, id).await
+        }
+
+        async fn mq_receive(
+            &self,
+            thread_id: &ThreadId,
+            selection: MqReceiveSelection,
+        ) -> SessionResourceResult<MqReceiveOutcome> {
+            self.inner.mq_receive(thread_id, selection).await
+        }
+
+        async fn mq_clear(&self, thread_id: &ThreadId) -> SessionResourceResult<()> {
+            self.inner.mq_clear(thread_id).await
+        }
+
+        async fn mq_history_contains(
+            &self,
+            thread_id: &ThreadId,
+            id: MessageId,
+        ) -> SessionResourceResult<bool> {
+            self.inner.mq_history_contains(thread_id, id).await
+        }
+    }
+
+    let queue = MessageQueue::from_store(Arc::new(FailOnceStore::default()), "cancel-safety".into());
+    let message = prompt("retry-stable-id");
+    let id = message.id();
+
+    let first = queue.enqueue(message.clone()).await.expect_err("first write fails");
+    assert!(
+        first.to_string().contains("injected first-write failure"),
+        "unexpected first error: {first}"
+    );
+    queue.await_pending_enqueues().await;
+    assert!(queue.query(MqFilter::default()).await.unwrap().is_empty());
+
+    let outcome = queue.enqueue(message).await.unwrap();
+    assert_eq!(outcome.entry.id, id);
+    let rows = queue.query(MqFilter::default()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, id);
+}

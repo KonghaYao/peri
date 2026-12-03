@@ -67,7 +67,7 @@ pub struct InMemoryMqStore {
     state: Arc<Mutex<MemoryState>>,
     #[cfg(feature = "test-support")]
     receive_gate: Arc<Mutex<Option<super::mq::ReceiveGate>>>,
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     enqueue_gate: Arc<Mutex<Option<super::mq::ReceiveGate>>>,
     #[cfg(feature = "test-support")]
     query_gate: Arc<Mutex<Option<super::mq::ReceiveGate>>>,
@@ -92,7 +92,7 @@ impl ThreadMqStore for InMemoryMqStore {
                 "MQ payload id must match the queued message id",
             ));
         }
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         {
             let gate = self.enqueue_gate.lock().take();
             if let Some((entered, release)) = gate {
@@ -378,7 +378,7 @@ impl ThreadMqStore for InMemoryMqStore {
         *self.receive_gate.lock() = Some(gate);
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     fn install_enqueue_gate(&self, gate: super::mq::ReceiveGate) {
         *self.enqueue_gate.lock() = Some(gate);
     }

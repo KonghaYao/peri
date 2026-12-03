@@ -26,7 +26,7 @@
 
 ### 4.1 生产与消费
 
-生产代码用 `MessageQueue::bind` 绑定资源门面与 thread。队列通过 `ThreadMqStore` 使用 `SessionResources` 的 MQ 操作。内存实现供测试和无持久化嵌入使用。同步 hook 分离执行的入队要登记在途写入；关闭先关闸，再等已接纳写入结束，最后结算留下的行。[队列门面](../../peri-acp-types/src/session/message_queue/message_queue.rs) · [存储契约](../../peri-acp-types/src/session/mq.rs)
+生产代码用 `MessageQueue::bind` 绑定资源门面与 thread。队列通过 `ThreadMqStore` 使用 `SessionResources` 的 MQ 操作。内存实现供测试和无持久化嵌入使用。同步 hook 分离执行的入队要登记在途写入；关闭先关闸，再等已接纳写入结束，最后结算留下的行。有 Tokio 运行时时，`enqueue` / `enqueue_batch` 把在途凭证与存储提交放在同一 owned 任务里：调用方在 await 中被取消不会先归零计数，撤回可先 `await_pending_enqueues` 再按稳定 ID 幂等取消（[#512](https://github.com/KonghaYao/peri/issues/512)）。[队列门面](../../peri-acp-types/src/session/message_queue/message_queue.rs) · [存储契约](../../peri-acp-types/src/session/mq.rs)
 
 ### 4.2 回执与失败
 

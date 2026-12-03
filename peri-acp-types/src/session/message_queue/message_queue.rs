@@ -1,7 +1,7 @@
 //! Persistent queue admission, delivery, and wake state.
 
 use super::super::mq::{
-    MqCancelOutcome, MqEnqueueDisposition, MqEnqueueOutcome, MqEntry, MqFilter, MqHeader,
+    MqCancelOutcome, MqEnqueueDisposition, MqEnqueueOutcome, MqEntry, MqFilter, MqHeader, MqInput,
     MqReceiveDisposition, MqReceiveItem, MqReceiveOutcome, MqReceivePurpose, MqReceiveSelection,
     MqReceiveStatus, MqSendItemOutcome, MqSendOutcome, MqSendStatus, MqWatermark,
     SessionResourcesMqStore, ThreadMqStore,
@@ -157,6 +157,25 @@ impl MessageQueue {
         }
     }
 
+    /// 仅本 crate 测试：下一次 enqueue 在写入前暂停；返回（进入通知，放行信号）。
+    ///
+    /// `test-support` 消费者继续用同名公开适配；这里让 `peri-acp-types` 自身的
+    /// #512 回归无需打开 feature。
+    #[cfg(test)]
+    pub(super) fn gate_next_enqueue(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.inner
+            .store
+            .install_enqueue_gate((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
     /// 关闭入队准入；幂等。
     ///
     /// 关闭结算在读取 MQ 快照前调用，随后 [`Self::await_pending_enqueues`] 等到
@@ -216,18 +235,16 @@ impl MessageQueue {
     /// 调用方需要稳定 id 时用返回的 `outcome.entry.id`：未固定的 `SystemReminder`
     /// `delivery_id` 在本次入队时生成，重试必须复用它。关闭结算开始后返回
     /// [`QueueClosed`]，不写存储。
+    ///
+    /// 取消安全：有 Tokio 运行时时，`DetachedEnqueue` 与存储写入由独立任务持有；
+    /// 调用方在 `await` 中被丢弃不会先归零在途计数，也不会让晚提交的行逃过
+    /// [`Self::await_pending_enqueues`] 后再撤回（#512）。无运行时（如
+    /// [`Self::enqueue_now`] 的 `block_on`）仍就地提交。
     pub async fn enqueue(&self, message: QueuedMessage) -> Result<MqEnqueueOutcome> {
         let notifies = message.policy.notifies_execution();
-        let _pending = self.admit_enqueue(&message)?;
-        let outcome = self
-            .inner
-            .store
-            .mq_enqueue(&self.inner.thread_id, message.into_mq_input())
-            .await?;
-        if notifies && outcome.disposition != MqEnqueueDisposition::AlreadyHandedOff {
-            self.notify_wake();
-        }
-        Ok(outcome)
+        let pending = self.admit_enqueue(&message)?;
+        self.commit_enqueued(pending, message.into_mq_input(), notifies)
+            .await
     }
 
     /// 入队并立即放行：非交互入口没有待发送区，用户输入必须在同一步进入发送选择。
@@ -257,30 +274,65 @@ impl MessageQueue {
 
     /// 批量入队（逐条提交）；任一失败立即返回，调用方按稳定 ID 重查已提交的部分。
     ///
-    /// 关闭结算开始后拒绝后续条目，已提交前缀保持持久事实。
+    /// 关闭结算开始后拒绝后续条目，已提交前缀保持持久事实。每条写入与
+    /// [`Self::enqueue`] 相同，在途凭证不随调用方 future 提前归零。
     pub async fn enqueue_batch(
         &self,
         messages: Vec<QueuedMessage>,
     ) -> Result<Vec<MqEnqueueOutcome>> {
         let mut outcomes = Vec::with_capacity(messages.len());
-        let mut wake = false;
         for message in messages {
             let notifies = message.policy.notifies_execution();
-            let _pending = self.admit_enqueue(&message)?;
+            let pending = self.admit_enqueue(&message)?;
             let outcome = self
-                .inner
-                .store
-                .mq_enqueue(&self.inner.thread_id, message.into_mq_input())
+                .commit_enqueued(pending, message.into_mq_input(), notifies)
                 .await?;
-            if notifies && outcome.disposition != MqEnqueueDisposition::AlreadyHandedOff {
-                wake = true;
-            }
             outcomes.push(outcome);
         }
-        if wake {
-            self.notify_wake();
-        }
         Ok(outcomes)
+    }
+
+    /// 把已准入的写入与在途凭证绑在同一 owned 任务（有 runtime 时），直到存储结清。
+    async fn commit_enqueued(
+        &self,
+        pending: DetachedEnqueue,
+        input: MqInput,
+        notifies: bool,
+    ) -> Result<MqEnqueueOutcome> {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let inner = Arc::clone(&self.inner);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                handle.spawn(async move {
+                    let _pending = pending;
+                    let result = inner.store.mq_enqueue(&inner.thread_id, input).await;
+                    if let Ok(outcome) = &result {
+                        if notifies && outcome.disposition != MqEnqueueDisposition::AlreadyHandedOff
+                        {
+                            Mailbox::publish_wake(&inner);
+                        }
+                    }
+                    let _ = tx.send(result);
+                });
+                match rx.await {
+                    Ok(Ok(outcome)) => Ok(outcome),
+                    Ok(Err(error)) => Err(error.into()),
+                    Err(_) => anyhow::bail!("enqueue commit task stopped before reporting"),
+                }
+            }
+            Err(_) => {
+                let _pending = pending;
+                let outcome = self
+                    .inner
+                    .store
+                    .mq_enqueue(&self.inner.thread_id, input)
+                    .await?;
+                if notifies && outcome.disposition != MqEnqueueDisposition::AlreadyHandedOff {
+                    self.notify_wake();
+                }
+                Ok(outcome)
+            }
+        }
     }
 
     /// 按投影用途读取本 thread 的 MQ 行；只读，不消费。
@@ -781,15 +833,21 @@ impl MessageQueue {
     }
 
     pub(super) fn notify_wake(&self) {
-        self.inner.wake.notify_waiters();
-        self.inner
-            .wake_version
-            .send_modify(|version| *version = version.saturating_add(1));
+        Mailbox::publish_wake(&self.inner);
     }
 
     /// 移交后是否仍有本轮可继续消费的工作；调用方据此补一次唤醒。
     pub(super) async fn has_processable_work(&self) -> Result<bool> {
         self.has_ensure_processing().await
+    }
+}
+
+impl Mailbox {
+    fn publish_wake(inner: &Self) {
+        inner.wake.notify_waiters();
+        inner
+            .wake_version
+            .send_modify(|version| *version = version.saturating_add(1));
     }
 }
 
