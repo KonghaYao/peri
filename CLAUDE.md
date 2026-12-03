@@ -7,7 +7,7 @@ Peri 是终端 AI 编程助手：用户交付任务，Agent 推进工作，过�
 完成分布式资源分离架构。阶段状态以代码、契约测试及权威设计 / GitHub Issues 为准。
 
 - **单机本地：闭环已完成。** 本地 Peri Agent、会话与工具可用。长程资源治理与提示词效率不在这句完成范围内。
-- **分布式服务化：本地可部署主线已落地，生产目标未完成。** 现行宿主是 `peri-swarm`：唯一 Rivet actor 为 `swarm-session`（key `["agent", logicalId]`）→ 进程内 ACP Host → 同一 Peri Agent；会话库与 Swarm 状态库均为 PostgreSQL 且两 DSN 必须不同库。`agent-v*` 发布资产不分发 Swarm。已有证据含本地网关与 1000 空会话建连（≠ 真推理吞吐）。生产多租户、千 Agent 同时推理、跨机在途接管仍未验收；接管是设计非目标，重建后 running 返回 502。
+- **分布式服务化：本地可部署主线已落地，生产目标未完成。** 现行宿主是 `peri-swarm`：唯一 Rivet actor 为 `swarm-session`（key `["agent", logicalId]`）→ 进程内 ACP Host → 同一 Peri Agent；会话库与 Swarm 状态库均为 PostgreSQL 且两 DSN 必须不同库。`agent-v*` 发布资产不分发 Swarm。已有证据含本地网关与 1000 空会话建连（≠ 真推理吞吐）。生产多租户、千 Agent 同时推理、跨机在途接管仍属独立验收目标。现状：无 live host 时 update/delete/cancel 返回 502 `session_resume_required`；只读仍可从持久视图回答，新用户输入会重新附着 host——不等于已完成跨机在途接管。
 - **整顿 Peri 内部提示词及长程任务效率：机制已是现行设计，效率验收未完成。** MetaHarness 在会话创建时冻结能力与提示词，Middleware 按该策略装配，执行循环跑同一条 RCRA（#443）；ToolSearch/Dynamic MCP 已合入（#449）。跨模块长时负载与回收证据仍缺（#447）；权威文档验收闭环仍开（#446）。不要另做一套控制链，也不要把「现行设计」写成效率已交付。
 
 ### 分布式服务化分层架构
@@ -35,9 +35,10 @@ Peri 是终端 AI 编程助手：用户交付任务，Agent 推进工作，过�
   - 沙箱：独立 `peri-sandbox` HTTP 服务 + 环境绑定（MCP URL / workspace 路径）；不是 Rivet Sandbox Actor
     - 实例生命周期独立于会话 actor 与 ACP Host；未配置沙箱地址时 hosted 创建失败
     - 远程沙箱池、崩溃自动拉起、执行状态恢复仍非已完成能力
-  - 注册表（状态库资源，不是第四个 actor）：Agent 定义、环境模板、Automation / Invocation、Vault
+  - 注册表（状态库资源，不是第四个 actor）：Agent 定义、环境模板、Automation / Invocation
     - 定义跨重启复用；创建会话时读取 live 定义并冻成快照；运行中 Host 只在 actor 内存，不恢复旧执行
     - 模型 / provider 来自网关 settings，不单列 ProviderList；非空环境模板实例化成沙箱仍有缺口
+    - Vault 绑定同属 Swarm 状态库与沙箱运行时，生命周期独立于注册表目录，不并入注册表资源清单
   - Standard Observation
     - Agent 执行事件使用 `session_id / session_epoch / turn_id / attempt_id`；Swarm 对外身份是 `logicalId`、`rootSessionId`、item 序号、`turn_id`——不要合成一套主键去改路由
     - 各层发事件，不改执行归属；Langfuse 旁路消费 Peri 主事件；Swarm 另有 usage / OTel，不充当执行账本
