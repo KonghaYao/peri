@@ -186,7 +186,7 @@ impl AcpSwarmService {
         let log = Arc::new(ItemLog::new(
             &row.logical_id,
             Arc::clone(&self.store),
-            hub.sender.clone(),
+            hub.sender,
             hub.tail,
         ));
         let config = self.child_config(
@@ -232,7 +232,7 @@ impl AcpSwarmService {
                 let child = Arc::new(child);
                 opening.stop.host.retain(child.clone());
                 if child.session_id() == row.root_session_id {
-                    let mut runtime = SessionRuntime::new(child, log, hub.sender);
+                    let mut runtime = SessionRuntime::new(child, log);
                     runtime.vault = Some(live);
                     return Ok((Arc::new(runtime), opening));
                 }

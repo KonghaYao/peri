@@ -26,7 +26,6 @@ use std::time::Duration;
 use peri_middlewares::mcp::upstream_proxy::UpstreamProxy;
 use peri_process::ProcessTree;
 use rmcp::model::ProtocolVersion;
-use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
 
@@ -189,11 +188,6 @@ pub trait Worker: Send + Sync + std::fmt::Debug {
     fn mcp(&self) -> Option<Arc<SandboxMcp>> {
         None
     }
-
-    /// 运行中 provider 的 `serverInfo.version`。
-    fn provider_version(&self) -> Option<String> {
-        None
-    }
 }
 
 /// worker 启动器；manager 只依赖这个 trait，测试用假实现。
@@ -211,7 +205,7 @@ pub struct WorkerServerInfo {
     pub version: String,
 }
 
-/// 启动报告：供 manager 记录 ready，也供冷态快照与冒烟测试断言工具面。
+/// 启动报告与 worker 就绪信息。
 #[derive(Debug, Clone)]
 pub struct LaunchedWorker {
     /// 已就绪的 worker。
@@ -220,8 +214,6 @@ pub struct LaunchedWorker {
     pub server: WorkerServerInfo,
     /// `tools/list` 的工具名。
     pub tools: Vec<String>,
-    /// `tools/list` 的完整工具对象（冷态快照使用）。
-    pub tool_definitions: Vec<Value>,
 }
 
 /// 平台 launcher：argv 由 [`plan_for`] 唯一产出，停止统一走 [`ProcessTree`]。
@@ -517,17 +509,12 @@ impl ProcessLauncher {
             }
         };
         let server = worker_server_info(&peer);
-        let tool_definitions = tools
-            .tools
-            .iter()
-            .filter_map(|tool| serde_json::to_value(tool).ok())
-            .collect();
         let tools: Vec<String> = tools
             .tools
             .iter()
             .map(|tool| tool.name.to_string())
             .collect();
-        let mcp = Arc::new(SandboxMcp::new(proxy, connection, server.version.clone()));
+        let mcp = Arc::new(SandboxMcp::new(proxy, connection));
         let worker = Arc::new(WorkerHandle {
             pid,
             tree,
@@ -558,7 +545,6 @@ impl ProcessLauncher {
             worker,
             server,
             tools,
-            tool_definitions,
         })
     }
 }
@@ -847,10 +833,6 @@ impl Worker for WorkerHandle {
 
     fn mcp(&self) -> Option<Arc<SandboxMcp>> {
         Some(Arc::clone(&self.mcp))
-    }
-
-    fn provider_version(&self) -> Option<String> {
-        Some(self.mcp.provider_version().to_owned())
     }
 }
 

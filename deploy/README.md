@@ -807,7 +807,7 @@ docker compose exec -T --index=1 peri-swarm sh -c \
 
 - 卷 `peri-sandbox-data` 挂到 `/var/lib/peri-sandbox`，镜像里该目录属于
   `10001:10001` 且为 `0700`。卷内布局：
-  - `/var/lib/peri-sandbox/s/bindings.json`：logical env → sandbox 身份，`0600`；
+  - `/var/lib/peri-sandbox/s/sandbox.sqlite`：沙箱 ID、工作区与运行归属；Swarm 在自身 PostgreSQL 保存逻辑环境和沙箱的绑定；
   - `/var/lib/peri-sandbox/s/<sandboxId>/workspace`：workspace 工具唯一可写的
     项目目录；
   - `/var/lib/peri-sandbox/s/<sandboxId>/home`：该沙箱的 HOME、
@@ -816,16 +816,8 @@ docker compose exec -T --index=1 peri-swarm sh -c \
   `<root>/<sandboxId>/home/tmp`，AF_UNIX 路径上限是 108 字节；用
   `/var/lib/peri-sandbox/sandboxes` 时实测路径到 111 字节，启动以
   “Failed to create bridge sockets” 失败。不要把它改回长名字。
-- 进程与工作区分离：`docker compose restart peri-sandbox`（或容器崩溃）会停止
-  SRT/Peri 进程，但 `bindings.json` 和两个目录都在卷里。实测重启后该 logical env
-  的状态是 `stopped`、`mcpUrl` 为 `null`，代理请求返回
-  `sandbox_not_found: sandbox is not running.`，**不会**隐式重启。用同一
-  `logicalEnvId` 再 POST 一次 `/v1/sandboxes` 可以恢复原来的 sandboxId 和
-  workspace（`sandboxId` 不变），下一次代理请求再拉起进程。网关只在创建
-  environment 时 reserve，没有独立的 resume API，因此网关侧的既有 hosted
-  environment 在沙箱服务重启后需要重新创建；workspace 数据仍在卷里，不会丢失。
-- `PERI_SWARM_IDLE_MS`（默认 `1800000`，即 30 分钟；`0` 关闭）没有任何代理请求
-  的沙箱进程会被回收。回收只停进程，不删工作区、不删绑定；下次请求重新拉起。
+- 服务正常重启后保留 SQLite 登记、沙箱 ID 和工作区。Swarm 在附着 hosted 会话或受理新输入时用 `POST /v1/sandboxes/{sandbox_id}/start` 恢复原工作区的 worker。MCP 请求要求 worker 已就绪。
+- `PERI_SWARM_IDLE_MS` 默认 30 分钟，`0` 关闭。空闲回收停止 worker，保留工作区和绑定，之后可通过 `start` 唤醒。
 - 镜像内置 `HEALTHCHECK`，Compose 也用 `curl -fsS http://127.0.0.1:8081/healthz`
   做 healthcheck（该路径不需要 Bearer）。
 - 安全边界：

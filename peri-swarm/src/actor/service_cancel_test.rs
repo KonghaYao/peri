@@ -29,7 +29,7 @@ async fn cancel_sends_acp_notification_and_the_terminal_settles_pending_approval
         started_at: "2026-01-01T00:00:00Z".to_owned(),
         steer_holds: Vec::new(),
     }));
-    let mut events = fixture.runtime.channel.subscribe();
+    let mut events = fixture.log.channel().subscribe();
     let mut control = steer_submission("0192f0c5-0000-7000-8000-000000000071", "cancel");
     control.kind = InputKind::Control;
     control.mode = InputMode::Turn;

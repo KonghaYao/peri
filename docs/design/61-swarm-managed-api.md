@@ -5,7 +5,7 @@
 ## 从创建到追问
 
 1. 网关用部署级 Bearer 校验数据请求，健康检查独立。支持的 beta 值为 `agents=v1`；另有 `x-peri-swarm-contract` 响应头与 `x-peri-swarm-expect` 请求版本门禁。Vault 的 beta 门禁另见其专题。
-2. `POST /v1/agents/sessions` 创建或复用公开会话；会话 actor 在状态库登记身份后建立 ACP Session。流式创建先建立订阅，再调度首轮，客户端读取响应可能晚于首轮开始。非流式首轮错误可直接返回 HTTP 错误，流式首轮失败通过流报告。
+2. `POST /v1/agents/sessions` 创建或复用公开会话；会话 actor 在状态库登记身份后建立 ACP Session。首轮 `input` 支持一个官方 `user` 消息，按顺序用换行合并非空 `input_text`，也接受已有的字符串和文本对象。流式创建先建立订阅，再调度首轮，客户端读取响应可能晚于首轮开始。非流式首轮错误可直接返回 HTTP 错误，流式首轮失败通过流报告。
 3. `POST .../{id}/events` 接受一条消息、取消或 MCP 审批回复。消息的 `202` 表示已持久化输入收据、用户 item 和 turn 预留。模型的输出和终态从 SSE、items 或 turns 读取。官方 events 信封只受理一条，不提供整批原子提交。
 4. 重试同一输入需复用同一 `inputId` 或 `Idempotency-Key` 字节串。相同内容返回已有回执，不重复执行；不同内容为 `409 input_conflict`。无键的官方消息生成一次性 ID。创建用的幂等键稳定的是 logical ID；对已空闲会话再次提交带初始输入的 create 可能发起新 turn。要保证追问去重，请使用 events 的输入键。
 
@@ -32,7 +32,7 @@ list 的 `agent_id` 按会话快照精确过滤后才分页。`root` 只匹配 i
 
 ## 事件日志与续读
 
-`GET .../{id}/events` 无游标时从当前末尾监听；指定 `afterSeq=0` 才从头回放。有游标时先补读 `seq > after` 的 backlog，再接实时广播。`Last-Event-ID`、`?afterSeq=`、`?after=` 同时给出时必须相等，否则返回 `400 conflicting_cursor`。持久化 item 的 SSE `id` 等于递增的 `seq`。实时 delta、turn、官方事件和 gap 都不推进持久游标。收到 gap 或断流时，用最后一个已处理持久 item 的序号补读；只按实时 delta 的数量续读会遗漏或重复内容。
+`GET .../{id}/events` 无游标时从当前末尾监听；指定 `afterSeq=0` 才从头回放。有游标时先补读 `seq > after` 的 backlog，再接实时广播。网关重启后，即使尚未重新附着 ACP 宿主，已登记的会话也可从持久化日志订阅；当新输入重新附着宿主时，同一订阅继续收到事件。`Last-Event-ID`、`?afterSeq=`、`?after=` 同时给出时必须相等，否则返回 `400 conflicting_cursor`。持久化 item 的 SSE `id` 等于递增的 `seq`。实时 delta、turn、官方事件和 gap 都不推进持久游标。收到 gap 或断流时，用最后一个已处理持久 item 的序号补读；只按实时 delta 的数量续读会遗漏或重复内容。
 
 | 数据 | 实时发送 | PostgreSQL 与回放 |
 | --- | --- | --- |

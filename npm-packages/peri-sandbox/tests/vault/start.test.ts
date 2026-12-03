@@ -16,12 +16,7 @@ import { basename, dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import {
-  startOrdinarySandboxWithVaultSettings,
-  startSandboxWith,
-  type BackendFactoryInput,
-  type StartSandboxDependencies,
-} from '../../src/instance/start.js';
+import { startSandboxWith, type BackendFactoryInput, type StartSandboxDependencies } from '../../src/instance/start.js';
 import {
   SandboxError,
   type McpBackendPort,
@@ -34,11 +29,10 @@ import { linuxProcessGroupSpawnOptions } from '../../src/runtime/linux-process-g
 import { macSpawnOptions } from '../../src/runtime/mac-provider.js';
 import { policyFor } from '../../src/runtime/policy.js';
 import type { SandboxHttpServer, SandboxHttpServerOptions } from '../../src/server/http.js';
-import { decodeVaultFrame } from '../../src/vault/credentials.js';
+import { encodeVaultFrame } from '../../src/vault/credentials.js';
 
 const MARKER = 'vault-marker-7f3a';
 const SANDBOX_ID = `sbx_${'b'.repeat(32)}`;
-const ORDINARY_SANDBOX_ID = `sbx_${'c'.repeat(32)}`;
 const PROFILE_DOMAINS = ['ordinary.example.org', '*.example.com:443', 'upload.example.net:8443'];
 const BARE_VAULT: VaultStartOptions = {
   credentials: [{ name: 'TOKEN_A', injectHosts: ['api.example.com'] }],
@@ -184,36 +178,16 @@ async function withHarness(
   }
 }
 
-test('共享配置只把裸域名用于普通 TCP 启动，Vault 启动保留提交的精确端口', async () => {
+test('普通实例拒绝含端口的出网配置，Vault 实例使用精确端口', async () => {
   await withHarness(async (h) => {
-    const settingsPath = join(h.root, 'settings.json');
     const ordinary = await errorOf(startSandboxWith(optionsFor(h.root, undefined), h.deps));
     assert.equal(ordinary.code, 'invalid_options');
     assert.equal(h.provider.starts.length, 0);
 
-    const ordinaryInstance = await startOrdinarySandboxWithVaultSettings(
-      {
-        sandboxId: ORDINARY_SANDBOX_ID,
-        sandboxesRoot: join(h.root, 'sandboxes'),
-        settingsPath,
-        minFreeBytes: 0,
-        allowPeriBinaryDirectory: true,
-      },
-      h.deps,
-    );
-    try {
-      assert.deepEqual(h.provider.starts[0]?.profile.allowedDomains, ['ordinary.example.org']);
-      const policy = JSON.parse(readFileSync(h.provider.starts[0].policyPath, 'utf8'));
-      assert.deepEqual(policy.network.allowedDomains, ['ordinary.example.org']);
-      assert.equal(policy.network.tlsTerminate, undefined);
-    } finally {
-      await ordinaryInstance.close();
-    }
-
     const endpoints = ['api.example.com:443', 'upload.example.net:8443'];
     const instance = await startSandboxWith(optionsFor(h.root, { credentials: [], allowedDomains: endpoints }), h.deps);
     try {
-      const policy = JSON.parse(readFileSync(h.provider.starts[1].policyPath, 'utf8'));
+      const policy = JSON.parse(readFileSync(h.provider.starts[0].policyPath, 'utf8'));
       assert.deepEqual(policy.network.allowedDomains, endpoints);
     } finally {
       await instance.close();
@@ -228,7 +202,7 @@ test('startSandbox turns credentialEnv into one frame and never writes a value',
       assert.equal(h.provider.starts.length, 1);
       const start = h.provider.starts[0];
       assert.ok(start?.credentialFrame instanceof Uint8Array);
-      assert.deepEqual(decodeVaultFrame(start.credentialFrame), { TOKEN_A: MARKER });
+      assert.deepEqual(start.credentialFrame, encodeVaultFrame({ TOKEN_A: MARKER }));
       const expectedCaRoot = join(h.root, 'ca-tmpfs');
       assert.ok(start.vaultCaDir);
       assert.equal(dirname(start.vaultCaDir), expectedCaRoot);

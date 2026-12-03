@@ -1,10 +1,4 @@
-//! `/sandboxes/{id}/mcp` 外层代理：状态码、冷态、占用与转发。
-//!
-//! 顺序照 Bun `swarm/server.ts::proxyMcp/routeMcp`：
-//! 1. 先 `begin_request`（在途 pin），再等已开始的 close 结算；
-//! 2. 运行中直接转发；无预留/已 stopped 404；冷态非 POST 405 `sandbox_cold`；
-//! 3. 冷态 POST 先尝试快照；其余读 body 后 `ensure_for_request` 复检；
-//! 4. 响应体 Drop guard 在读完/断开/取消后才释放 in-flight。
+//! Forward requests to a ready worker and hold its activity guard until the response ends.
 
 use std::sync::Arc;
 
@@ -15,44 +9,24 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde_json::Value;
 
-use crate::admin::JSON_CONTENT_TYPE;
 use crate::errors::{ErrorCode, SwarmError};
-use crate::lifecycle::{Manager, SandboxState};
+use crate::lifecycle::Manager;
 use crate::mcp::backend::SandboxMcp;
-use crate::mcp::cold::{ColdAnswer, ColdSnapshot};
 use crate::mcp::headers::forward_headers;
 use crate::mcp::subscription;
 use crate::mcp::{
     ProxyError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MCP_PROTOCOL_VERSION, REQUEST_BODY_TIMEOUT,
 };
 
-/// 外层代理状态：manager + 启动时缓存的冷态快照。
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct McpProxy {
     manager: Arc<Manager>,
-    cold: Arc<ColdSnapshot>,
-}
-
-impl std::fmt::Debug for McpProxy {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("McpProxy")
-            .field("manager", &self.manager)
-            .field("cold", &self.cold)
-            .finish()
-    }
 }
 
 impl McpProxy {
-    /// 构造代理。
     #[must_use]
-    pub fn new(manager: Arc<Manager>, cold: Arc<ColdSnapshot>) -> Self {
-        Self { manager, cold }
-    }
-
-    /// 处理一条已通过方法/路径校验的 MCP 请求。
-    pub async fn handle(&self, logical_env_id: &str, request: Request) -> Response {
-        self.forward(logical_env_id, request, true, None).await
+    pub fn new(manager: Arc<Manager>) -> Self {
+        Self { manager }
     }
 
     pub(crate) async fn handle_ready(
@@ -61,100 +35,25 @@ impl McpProxy {
         request: Request,
         expected: Option<&str>,
     ) -> Response {
-        self.forward(logical_env_id, request, false, expected).await
-    }
-
-    async fn forward(
-        &self,
-        logical_env_id: &str,
-        request: Request,
-        allow_cold: bool,
-        expected: Option<&str>,
-    ) -> Response {
         let guard = self.manager.begin_request(logical_env_id);
-        // 先等在途 close 结算：reclaim first wins。
-        if allow_cold {
-            self.manager.when_close_settled(logical_env_id).await;
-        }
-
         let (parts, body) = request.into_parts();
-        let method = parts.method.clone();
-        let mut backend = self.manager.mcp_backend_for(logical_env_id, expected);
-
-        if backend.is_none() {
-            if !allow_cold {
-                return crate::v1::Problem::not_ready().into_response();
-            }
-            if !self.manager.can_start(logical_env_id).await {
-                return SwarmError::new(ErrorCode::SandboxNotFound, "sandbox is not running.")
-                    .into_response();
-            }
-            if method != Method::POST {
-                let mut response = SwarmError::new(
-                    ErrorCode::SandboxCold,
-                    "sandbox is reserved; the first tools/call starts it.",
-                )
-                .into_response();
-                response
-                    .headers_mut()
-                    .insert(header::ALLOW, HeaderValue::from_static("POST"));
-                return response;
-            }
-        }
-
-        // 外层 body 上限与慢 body 超时；Bun inner 先读完整 body 再分派。
-        let mut payload = None;
-        let body_bytes = if method == Method::POST {
-            let declared = parts
-                .headers
-                .get(header::CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<usize>().ok());
-            if declared.is_some_and(|declared| declared > MAX_REQUEST_BYTES) {
-                return proxy_error_response(ProxyError::RequestTooLarge);
-            }
-            let bytes = match read_body(body).await {
-                Ok(bytes) => bytes,
-                Err(error) => return proxy_error_response(error),
-            };
-            payload = serde_json::from_slice::<Value>(&bytes).ok();
-            Some(bytes)
-        } else {
-            None
+        let Some(backend) = self.manager.mcp_backend_for(logical_env_id, expected) else {
+            return crate::v1::Problem::not_ready().into_response();
         };
 
-        if backend.is_none() {
-            let cold_answer = payload.as_ref().and_then(|value| self.cold.answer(value));
-            match cold_answer {
-                Some(ColdAnswer::Json(value)) => return cold_json_response(&value),
-                Some(ColdAnswer::Accepted) => return cold_accepted_response(),
-                None => {}
-            }
-            let description = match self.manager.ensure_for_request(logical_env_id).await {
-                Ok(Some(description)) => description,
-                Ok(None) => {
-                    return SwarmError::new(ErrorCode::SandboxNotFound, "sandbox is not running.")
-                        .into_response();
-                }
-                Err(error) => return error.into_response(),
-            };
-            if description.state != SandboxState::Ready {
-                return SwarmError::new(
-                    ErrorCode::SandboxNotReady,
-                    format!("sandbox is {}.", state_label(description.state)),
-                )
-                .into_response();
-            }
-            backend = self.manager.mcp_backend(logical_env_id);
+        let declared = parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok());
+        if declared.is_some_and(|declared| declared > MAX_REQUEST_BYTES) {
+            return proxy_error_response(ProxyError::RequestTooLarge);
         }
-
-        let Some(backend) = backend else {
-            return SwarmError::new(
-                ErrorCode::McpUnavailable,
-                "sandbox MCP endpoint is unavailable.",
-            )
-            .into_response();
+        let bytes = match read_body(body).await {
+            Ok(bytes) => bytes,
+            Err(error) => return proxy_error_response(error),
         };
+
         if !backend.is_available() {
             return SwarmError::new(
                 ErrorCode::McpUnavailable,
@@ -163,15 +62,20 @@ impl McpProxy {
             .into_response();
         }
 
-        if let Some(payload) = &payload {
-            observe_payload(&backend, payload);
-            if let Some(listen) = subscription::parse_listen(payload) {
+        if let Ok(payload) = serde_json::from_slice::<Value>(&bytes) {
+            observe_payload(&backend, &payload);
+            if let Some(listen) = subscription::parse_listen(&payload) {
                 let response = subscription::open(&backend, listen).await;
                 return finish(response, guard, backend);
             }
         }
 
-        let inner = build_inner_request(method, &parts.headers, backend.inner_token(), body_bytes);
+        let inner = build_inner_request(
+            parts.method,
+            &parts.headers,
+            backend.inner_token(),
+            Some(bytes),
+        );
         let mut response = backend.handle_http(inner).await;
         if response.status() == StatusCode::ACCEPTED {
             response.headers_mut().insert(
@@ -215,33 +119,6 @@ fn proxy_error_response(error: ProxyError) -> Response {
         body,
     )
         .into_response()
-}
-
-fn cold_json_response(value: &Value) -> Response {
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, JSON_CONTENT_TYPE)
-        .header("mcp-protocol-version", MCP_PROTOCOL_VERSION)
-        .body(Body::from(value.to_string()))
-        .expect("cold JSON response is valid")
-}
-
-fn cold_accepted_response() -> Response {
-    Response::builder()
-        .status(StatusCode::ACCEPTED)
-        .header("mcp-protocol-version", MCP_PROTOCOL_VERSION)
-        .body(Body::empty())
-        .expect("cold accepted response is valid")
-}
-
-fn state_label(state: SandboxState) -> &'static str {
-    match state {
-        SandboxState::Reserved => "reserved",
-        SandboxState::Starting => "starting",
-        SandboxState::Ready => "ready",
-        SandboxState::Stopped => "stopped",
-        SandboxState::Failed => "failed",
-    }
 }
 
 fn build_inner_request(

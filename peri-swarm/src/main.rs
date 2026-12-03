@@ -26,8 +26,7 @@ use peri_swarm::telemetry;
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let mut mini = false;
-    match args.next().as_deref() {
+    let mini = match args.next().as_deref() {
         Some(command) if command == OsStr::new("vault-rekey") => {
             if args.next().is_some() {
                 return failed("vault-rekey 不接受参数");
@@ -46,12 +45,17 @@ fn main() -> ExitCode {
                 Err(error) => failed(error),
             };
         }
-        Some(command) if command == OsStr::new("--mini") && args.next().is_none() => mini = true,
+        Some(command) if command == OsStr::new("--mini") && args.next().is_none() => true,
         Some(_) => return failed("usage: peri-swarm [--mini]"),
-        None => {}
-    }
+        None => !cfg!(feature = "full"),
+    };
 
-    let config = match BootstrapConfig::from_env() {
+    let config = if mini {
+        BootstrapConfig::from_env_for_mini()
+    } else {
+        BootstrapConfig::from_env()
+    };
+    let config = match config {
         Ok(config) => config,
         Err(error) => return failed(error),
     };
@@ -64,7 +68,7 @@ fn main() -> ExitCode {
 
 #[tokio::main]
 async fn serve(config: BootstrapConfig, mini: bool) -> ExitCode {
-    if mini || !cfg!(feature = "full") {
+    if mini {
         let _ = tracing_subscriber::fmt().try_init();
         return match run_mini(config).await {
             Ok(()) => ExitCode::SUCCESS,

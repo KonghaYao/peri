@@ -1,7 +1,18 @@
-import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readdirSync, rmdirSync, statfsSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  closeSync,
+  constants,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  rmdirSync,
+  statfsSync,
+  writeFileSync,
+} from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
-import type { VaultScopes } from './provider.js';
 import { SandboxError } from '../instance/types.js';
 
 const CGROUP2_MAGIC = 0x63677270;
@@ -13,8 +24,7 @@ function unconfirmed(): SandboxError {
 }
 
 /** Linux 的可信范围覆盖另建 session / PID namespace 的 bwrap 后端。 */
-export class LinuxVaultScopes implements VaultScopes {
-  readonly identity: string;
+export class LinuxVaultScopes {
   private readonly inode: string;
 
   static forCurrentProcess(root: string): LinuxVaultScopes {
@@ -40,7 +50,6 @@ export class LinuxVaultScopes implements VaultScopes {
       throw unconfirmed();
     this.inode = this.parentIdentity();
     this.assertRoot();
-    this.identity = `cgroup2:${kernel}:${this.inode}:${this.prefix}`;
     // 还要能迁移和终止子组；只读挂载或未委派的容器不会通过。
     accessSync(join(parent, 'cgroup.procs'), constants.W_OK);
     const probe = this.create('sbx_00000000000000000000000000000000');
@@ -69,15 +78,9 @@ export class LinuxVaultScopes implements VaultScopes {
         (entry.mode & 0o777n) !== 0o700n || `${entry.dev}:${entry.ino}` !== this.rootInode) throw unconfirmed();
   }
 
-  assertCurrent(): void {
+  private assertCurrent(): void {
     this.assertParent();
     this.assertRoot();
-  }
-
-  assertNewRoot(): void {
-    this.assertCurrent();
-    // 无范围记录时，不能把同一委派目录中遗留的组当作新根可接管。
-    if (readdirSync(this.parent).some((name) => name.startsWith('peri-vault-'))) throw unconfirmed();
   }
 
   create(sandboxId: string): string {
@@ -90,21 +93,11 @@ export class LinuxVaultScopes implements VaultScopes {
   }
 
   /** rmdir 与入组由内核互斥。迟到的 launcher 不能加入已移除的唯一范围。 */
-  removeEmpty(path: string): void {
+  private removeEmpty(path: string): void {
     this.assertParent();
     if (!lstatSync(path).isDirectory() || !/^populated 0$/m.test(readFileSync(join(path, 'cgroup.events'), 'utf8')))
       throw unconfirmed();
     rmdirSync(path);
-  }
-
-  confirmStopped(sandboxId?: string): void {
-    this.assertCurrent();
-    for (const entry of readdirSync(this.parent, { withFileTypes: true })) {
-      if (!entry.name.startsWith(this.prefix)) continue;
-      const match = SCOPE_NAME.exec(entry.name.slice(this.prefix.length));
-      if (!entry.isDirectory() || match === null) throw unconfirmed();
-      if (sandboxId === undefined || match[1] === sandboxId) this.removeEmpty(join(this.parent, entry.name));
-    }
   }
 
   async stop(path: string, timeoutMs: number): Promise<void> {

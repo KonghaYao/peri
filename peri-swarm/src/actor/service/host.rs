@@ -44,7 +44,7 @@ impl AcpSwarmService {
             ItemLog::new(
                 logical_id.as_str(),
                 Arc::clone(&self.store),
-                hub.sender.clone(),
+                hub.sender,
                 hub.tail,
             )
             .with_approval_declarations(&row.mcp_tools),
@@ -81,7 +81,7 @@ impl AcpSwarmService {
             );
             return Err(SwarmError::upstream_unavailable("session_id_mismatch"));
         }
-        let runtime = Arc::new(SessionRuntime::new(Arc::new(child), log, hub.sender));
+        let runtime = Arc::new(SessionRuntime::new(Arc::new(child), log));
         self.sessions
             .lock()
             .insert(row.logical_id, Arc::clone(&runtime));
@@ -339,7 +339,7 @@ impl AcpSwarmService {
             ItemLog::new(
                 request.logical_id.as_str(),
                 Arc::clone(&self.store),
-                hub.sender.clone(),
+                hub.sender,
                 hub.tail,
             )
             .with_approval_declarations(request.mcp_tools),
@@ -373,11 +373,7 @@ impl AcpSwarmService {
             );
             return Err(SwarmError::upstream_unavailable("session_id_mismatch"));
         }
-        Ok(Arc::new(SessionRuntime::new(
-            Arc::new(child),
-            log,
-            hub.sender,
-        )))
+        Ok(Arc::new(SessionRuntime::new(Arc::new(child), log)))
     }
 
     /// Reconcile a create that was interrupted after its row was persisted.

@@ -16,21 +16,13 @@ pub(crate) struct ScannedEntry {
     pub(crate) size_bytes: u64,
 }
 
-/// 一次扫描的结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ScanOutcome {
-    pub(crate) entries: Vec<ScannedEntry>,
-    /// 访问过的目录项数（预算计数）。
-    pub(crate) visited: usize,
-}
-
 /// 非 unix 宿主没有 `openat` 锚定；文件桥在 S6 之前只支持 unix 目标。
 pub(crate) fn scan_workspace(
     _root: &Path,
     _sandbox_id: &str,
     _filter: &[String],
     _max_entries: usize,
-) -> Result<Option<ScanOutcome>, SwarmError> {
+) -> Result<Option<Vec<ScannedEntry>>, SwarmError> {
     Err(SwarmError::new(
         ErrorCode::UnsupportedEnvironment,
         "the workspace file bridge requires a unix host.",

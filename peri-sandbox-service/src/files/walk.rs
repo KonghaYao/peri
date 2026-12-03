@@ -33,14 +33,6 @@ pub(crate) struct ScannedEntry {
     pub(crate) size_bytes: u64,
 }
 
-/// 一次扫描的结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ScanOutcome {
-    pub(crate) entries: Vec<ScannedEntry>,
-    /// 访问过的目录项数（预算计数）。
-    pub(crate) visited: usize,
-}
-
 const OPEN_DIRECTORY_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
 const EXISTS_LAYER: &str = "cannot open the workspace directory.";
 const INSPECT_ENTRY: &str = "cannot inspect the workspace entry.";
@@ -354,7 +346,7 @@ pub(crate) fn scan_workspace(
     sandbox_id: &str,
     filter: &[String],
     max_entries: usize,
-) -> Result<Option<ScanOutcome>, SwarmError> {
+) -> Result<Option<Vec<ScannedEntry>>, SwarmError> {
     let anchor = Dir::open_root(root)?;
     let mut levels: Vec<(Dir, CString)> = Vec::with_capacity(filter.len() + 2);
     for component in [sandbox_id, "workspace"] {
@@ -395,5 +387,9 @@ pub(crate) fn scan_workspace(
             entries.clear();
         }
     }
-    Ok(Some(ScanOutcome { entries, visited }))
+    Ok(Some(entries))
 }
+
+#[cfg(test)]
+#[path = "walk_test.rs"]
+mod tests;

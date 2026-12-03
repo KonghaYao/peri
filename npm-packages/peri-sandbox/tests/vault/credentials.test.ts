@@ -6,23 +6,14 @@ import {
   assertVaultOptionShape,
   assertVaultSecretName,
   buildCredentialEnv,
-  compileVaultPlan,
-  decodeVaultFrame,
   deploymentCovers,
   encodeVaultFrame,
-  isVaultLogicalEnvId,
   isValidCredentialValue,
-  normalizeCredentialHosts,
   normalizeVaultHost,
   validateVaultPolicy,
 } from '../../src/vault/credentials.js';
 
 const MARKER = 'MARKER-VALUE-9f3c';
-const DEPLOYMENT = {
-  allowedDomains: ['api.example.com', '*.example.org'],
-  credentialHosts: ['api.example.com', 'uploads.example.org'],
-} as const;
-
 function errorOf(operation: () => unknown): SandboxError {
   try {
     operation();
@@ -78,8 +69,6 @@ test('hosts are exact, lowercase and never wildcard injection targets', () => {
     'K.example.com',
   ])
     assert.equal(errorOf(() => normalizeVaultHost(value)).code, 'vault_plan_invalid');
-  assert.deepEqual(normalizeCredentialHosts(['API.Example.COM']), ['api.example.com']);
-  assert.equal(errorOf(() => normalizeCredentialHosts(['a.example.com', 'A.example.com'])).code, 'vault_plan_invalid');
 });
 
 test('deployment wildcards cover strict subdomains only', () => {
@@ -88,79 +77,6 @@ test('deployment wildcards cover strict subdomains only', () => {
   assert.equal(deploymentCovers('api.example.com:443', 'api.example.com', '443'), true);
   assert.equal(deploymentCovers('api.example.com:443', 'api.example.com', '8443'), false);
   assert.equal(deploymentCovers('api.example.com', 'other.example.com', '443'), false);
-});
-
-test('a limited plan compiles exact host:443/host:8443 entries and keeps credentials name-only', () => {
-  const plan = compileVaultPlan(
-    { credentials: [{ name: 'TOKEN_A', networking: 'limited', allowedHosts: ['api.example.com'] }] },
-    DEPLOYMENT,
-  );
-  assert.deepEqual(plan.hosts, ['api.example.com']);
-  assert.deepEqual(plan.allowedDomains, ['api.example.com:443', 'api.example.com:8443']);
-  assert.deepEqual(plan.credentials, [{ name: 'TOKEN_A', injectHosts: ['api.example.com'] }]);
-  assert.equal(JSON.stringify(plan).includes(MARKER), false);
-});
-
-test('空挂载编译为显式的无主机、无端口计划', () => {
-  const denyAll = { hosts: [], allowedDomains: [], credentials: [] };
-  assert.deepEqual(compileVaultPlan({ credentials: [] }, DEPLOYMENT), denyAll);
-  assert.deepEqual(compileVaultPlan({ credentials: [], allowedDomains: [] }, DEPLOYMENT), denyAll);
-});
-
-test('只编译部署规则允许的 HTTPS 端点，连接不要求注入许可', () => {
-  const deployment = {
-    allowedDomains: ['api.example.com:443', '*.example.org:8443', 'unused.example.com:80'],
-    credentialHosts: [],
-  };
-  const request = { credentials: [], allowedDomains: ['api.example.com', 'uploads.example.org'] };
-  assert.deepEqual(compileVaultPlan(request, deployment), {
-    hosts: request.allowedDomains,
-    allowedDomains: ['api.example.com:443', 'uploads.example.org:8443'],
-    credentials: [],
-  });
-  for (const host of ['example.org', 'unused.example.com']) {
-    assert.equal(
-      errorOf(() => compileVaultPlan({ ...request, allowedDomains: [host] }, deployment)).code,
-      'vault_plan_invalid',
-    );
-  }
-});
-
-test('plan compilation requires deployment approval for every host', () => {
-  assert.equal(
-    errorOf(() =>
-      compileVaultPlan(
-        { credentials: [{ name: 'TOKEN_A', networking: 'limited', allowedHosts: ['evil.example.com'] }] },
-        DEPLOYMENT,
-      ),
-    ).code,
-    'vault_plan_invalid',
-  );
-  assert.equal(
-    errorOf(() =>
-      compileVaultPlan(
-        { credentials: [{ name: 'TOKEN_A', networking: 'limited', allowedHosts: ['api.example.com'] }] },
-        { allowedDomains: ['api.example.com'], credentialHosts: [] },
-      ),
-    ).code,
-    'vault_plan_invalid',
-  );
-});
-
-test('plan compilation refuses unrestricted credentials without an explicit egress list', () => {
-  assert.equal(
-    errorOf(() => compileVaultPlan({ credentials: [{ name: 'TOKEN_A', networking: 'unrestricted' }] }, DEPLOYMENT))
-      .code,
-    'vault_plan_invalid',
-  );
-  const plan = compileVaultPlan(
-    {
-      credentials: [{ name: 'TOKEN_A', networking: 'unrestricted' }],
-      allowedDomains: ['api.example.com'],
-    },
-    DEPLOYMENT,
-  );
-  assert.deepEqual(plan.credentials, [{ name: 'TOKEN_A', injectHosts: ['api.example.com'] }]);
 });
 
 test('injectHosts must be a subset of the compiled allowedDomains', () => {
@@ -178,10 +94,7 @@ test('injectHosts must be a subset of the compiled allowedDomains', () => {
 test('injectHosts must be inside the profile egress and the deployment approval list', () => {
   const spec: VaultCredentialSpec[] = [{ name: 'TOKEN_A', injectHosts: ['api.example.com'] }];
   const vault = { credentials: spec, allowedDomains: ['api.example.com:443'] };
-  assert.equal(
-    errorOf(() => validateVaultPolicy(profile({ allowedDomains: [] }), vault)).code,
-    'vault_plan_invalid',
-  );
+  assert.equal(errorOf(() => validateVaultPolicy(profile({ allowedDomains: [] }), vault)).code, 'vault_plan_invalid');
   assert.equal(
     errorOf(() => validateVaultPolicy(profile({ vaultCredentialHosts: [] }), vault)).code,
     'vault_plan_invalid',
@@ -249,55 +162,23 @@ test('buildCredentialEnv returns the declared values and never includes the mark
   assert.equal(bad.message.includes(MARKER), false);
 });
 
-test('the start frame round-trips names, values and order', () => {
+test('the start frame encodes names and values in policy order', () => {
   const values = { TOKEN_A: 'alpha-123', TOKEN_B: 'beta-456' };
   const frame = encodeVaultFrame(values);
-  assert.equal(frame.subarray(0, 4).toString('ascii'), 'PVF1');
-  assert.equal(frame.readUInt16BE(4), 2);
-  assert.equal(frame.readUInt16BE(6), 'TOKEN_A'.length);
-  assert.deepEqual(decodeVaultFrame(frame), values);
-  assert.deepEqual(Object.keys(decodeVaultFrame(frame)), ['TOKEN_A', 'TOKEN_B']);
+  assert.deepEqual(
+    frame,
+    Buffer.concat([
+      Buffer.from([0x50, 0x56, 0x46, 0x31, 0, 2, 0, 7]),
+      Buffer.from('TOKEN_A'),
+      Buffer.from([0, 0, 0, 9]),
+      Buffer.from('alpha-123'),
+      Buffer.from([0, 7]),
+      Buffer.from('TOKEN_B'),
+      Buffer.from([0, 0, 0, 8]),
+      Buffer.from('beta-456'),
+    ]),
+  );
   frame.fill(0);
-});
-
-function rawEntry(name: string, value: string): Buffer {
-  const nameBytes = Buffer.from(name, 'ascii');
-  const valueBytes = Buffer.from(value, 'ascii');
-  const nameLength = Buffer.alloc(2);
-  nameLength.writeUInt16BE(nameBytes.length, 0);
-  const valueLength = Buffer.alloc(4);
-  valueLength.writeUInt32BE(valueBytes.length, 0);
-  return Buffer.concat([nameLength, nameBytes, valueLength, valueBytes]);
-}
-
-function rawFrame(entries: Buffer[]): Buffer {
-  const header = Buffer.alloc(6);
-  header.write('PVF1', 0, 'ascii');
-  header.writeUInt16BE(entries.length, 4);
-  return Buffer.concat([header, ...entries]);
-}
-
-test('the frame decoder rejects every malformed shape', () => {
-  const good = encodeVaultFrame({ TOKEN_A: MARKER });
-  const cases: Uint8Array[] = [
-    Buffer.alloc(0),
-    Buffer.from('NOPE', 'ascii'),
-    good.subarray(0, good.length - 1),
-    Buffer.concat([good, Buffer.from('x')]),
-    rawFrame([rawEntry('TOKEN_A', MARKER), rawEntry('TOKEN_A', MARKER)]),
-    rawFrame([rawEntry('TOKEN-A', MARKER)]),
-  ];
-  const badValue = Buffer.from(good);
-  badValue[badValue.length - 1] = 0x0a;
-  cases.push(badValue);
-  const oversized = rawFrame([rawEntry('TOKEN_A', 'a'.repeat(MAX_CREDENTIAL_VALUE_BYTES + 1))]);
-  cases.push(oversized);
-  for (const frame of cases) {
-    const error = errorOf(() => decodeVaultFrame(frame));
-    assert.equal(error.code, 'vault_plan_invalid');
-    assert.equal(error.message.includes(MARKER), false);
-  }
-  assert.equal(errorOf(() => decodeVaultFrame(Buffer.alloc(512 * 1024 + 1))).code, 'vault_plan_invalid');
 });
 
 test('option shape rejects any value-bearing key', () => {
@@ -313,10 +194,4 @@ test('option shape rejects any value-bearing key', () => {
     allowedDomains: ['api.example.com:443'],
     credentialEnv: { TOKEN_A: MARKER },
   });
-});
-
-test('only env_vlt_ ids are routed to the private vault socket', () => {
-  assert.equal(isVaultLogicalEnvId('env_vlt_abc.1-2'), true);
-  assert.equal(isVaultLogicalEnvId('env-ordinary'), false);
-  assert.equal(isVaultLogicalEnvId('env_vlt'), false);
 });

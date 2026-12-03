@@ -3,7 +3,8 @@ name = "peri-sandbox-protocol"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Shared private Sandbox Vault wire metadata"
+description = "Shared Sandbox v1 identity and Vault wire metadata"
 
 [dependencies]
+sha2.workspace = true
 url = "2"

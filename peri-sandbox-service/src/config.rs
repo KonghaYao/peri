@@ -1,15 +1,15 @@
 //! 环境变量解析：bind、token、沙箱根目录与 idle 阈值。
 //!
-//! 与 Bun `swarm/main.ts`/`manager.ts` 一一对应：默认 `127.0.0.1:8081`，只有
-//! loopback 三值免开关；非 loopback 需显式 `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK`
-//! **且** 非空 `PERI_SWARM_BUN_TOKEN`。所有失败都是 `invalid_config`，消息携带
-//! 实际取值（token 除外）。
+//! 原生服务要求非空 `PERI_SWARM_BUN_TOKEN`，默认监听 `127.0.0.1:8081`。
+//! 非 loopback 还需显式开启 `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK`。
 
+use std::ffi::{OsStr, OsString};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 
 use crate::auth::ExpectedToken;
 use crate::errors::{ErrorCode, SwarmError};
+use crate::lifecycle::launch::SRT_CLI_ENV;
 
 /// 默认监听地址。
 pub const DEFAULT_BIND: &str = "127.0.0.1:8081";
@@ -28,11 +28,12 @@ pub const TOKEN_ENV: &str = "PERI_SWARM_BUN_TOKEN";
 pub const ROOT_ENV: &str = "PERI_SWARM_SANDBOXES_ROOT";
 /// idle 回收阈值（毫秒，`0` 关闭）。
 pub const IDLE_ENV: &str = "PERI_SWARM_IDLE_MS";
-/// 旧 settings 文件路径。
+/// settings 文件路径。
 pub const SETTINGS_ENV: &str = "PERI_SANDBOX_SETTINGS";
 /// provider 选择（`auto`/`systemd`/`process-group`）。
 pub const PROVIDER_ENV: &str = "PERI_SANDBOX_PROVIDER";
 
+const LEGACY_HTTP_ENV: &str = "PERI_SANDBOX_LEGACY_HTTP";
 const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "::1", "localhost"];
 
 /// 一次 `serve` 的完整配置。
@@ -40,8 +41,8 @@ const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "::1", "localhost"];
 pub struct ServeConfig {
     /// 监听地址。
     pub bind: BindAddress,
-    /// 外层 Bearer；`None` 表示不鉴权。
-    pub token: Option<ExpectedToken>,
+    /// 原生服务必需的外层 Bearer。
+    pub token: ExpectedToken,
     /// 沙箱根目录（尚未创建/校验）。
     pub sandboxes_root: PathBuf,
     /// idle 阈值；`0` 关闭回收（扫描在 `idle`/`lifecycle`）。
@@ -51,26 +52,56 @@ pub struct ServeConfig {
 impl ServeConfig {
     /// 从真实进程环境解析；token 只读一次。
     pub fn from_env() -> Result<Self, SwarmError> {
-        Self::from_lookup(&|name| std::env::var(name).ok(), home_dir().as_deref())
+        Self::from_lookup(&|name| std::env::var_os(name), home_dir().as_deref())
     }
 
-    /// 可注入的环境读取入口（测试与 doctor 复用）。
+    /// 可注入的环境读取入口。
     pub fn from_lookup(
-        lookup: &dyn Fn(&str) -> Option<String>,
+        lookup: &dyn Fn(&str) -> Option<OsString>,
         home: Option<&Path>,
     ) -> Result<Self, SwarmError> {
+        if lookup(LEGACY_HTTP_ENV).as_deref() == Some(OsStr::new("1")) {
+            return Err(SwarmError::new(
+                ErrorCode::InvalidConfig,
+                format!("{LEGACY_HTTP_ENV}=1 is unsupported by the native v1 sandbox service."),
+            ));
+        }
+        if lookup(SRT_CLI_ENV).is_some_and(|value| !value.is_empty()) {
+            return Err(SwarmError::new(
+                ErrorCode::InvalidConfig,
+                format!("{SRT_CLI_ENV} must be unset or empty. The sandbox service embeds SRT."),
+            ));
+        }
+        let read_text = |name| {
+            lookup(name)
+                .map(|value| {
+                    value.into_string().map_err(|_| {
+                        SwarmError::new(
+                            ErrorCode::InvalidConfig,
+                            format!("{name} must be valid UTF-8."),
+                        )
+                    })
+                })
+                .transpose()
+        };
+        let token =
+            ExpectedToken::from_env_value(read_text(TOKEN_ENV)?.as_deref())?.ok_or_else(|| {
+                SwarmError::new(
+                    ErrorCode::InvalidConfig,
+                    format!("{TOKEN_ENV} is required."),
+                )
+            })?;
         let allow_non_loopback =
-            parse_allow_non_loopback(lookup(ALLOW_NON_LOOPBACK_ENV).as_deref())?;
-        let token = ExpectedToken::from_env_value(lookup(TOKEN_ENV).as_deref())?;
+            parse_allow_non_loopback(read_text(ALLOW_NON_LOOPBACK_ENV)?.as_deref())?;
         let bind = BindAddress::parse(
-            lookup(BIND_ENV).as_deref().unwrap_or(DEFAULT_BIND),
+            read_text(BIND_ENV)?.as_deref().unwrap_or(DEFAULT_BIND),
             BindPolicy {
                 allow_non_loopback,
-                token_present: token.is_some(),
+                token_present: true,
             },
         )?;
-        let sandboxes_root = resolve_sandboxes_root(lookup(ROOT_ENV).as_deref(), home)?;
-        let idle_ms = resolve_idle_ms(lookup(IDLE_ENV).as_deref())?;
+        let sandboxes_root = resolve_sandboxes_root(read_text(ROOT_ENV)?.as_deref(), home)?;
+        let idle_ms = resolve_idle_ms(read_text(IDLE_ENV)?.as_deref())?;
         Ok(Self {
             bind,
             token,
@@ -201,7 +232,7 @@ impl BindAddress {
         }
     }
 
-    /// 是否 loopback 三值之一（`doctor` 的 bind/token 检查使用）。
+    /// 是否 loopback 三值之一。
     #[must_use]
     pub fn is_loopback(&self) -> bool {
         LOOPBACK_HOSTS.contains(&self.hostname.as_str())

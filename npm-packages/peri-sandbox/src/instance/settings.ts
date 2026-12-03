@@ -157,10 +157,6 @@ export function loadSandboxStartSettings(file: string | undefined, mode: Setting
   return loadSettingsResult(file, true, mode).settings;
 }
 
-export function resolveVaultDeploymentProfile(): SandboxProfile {
-  return resolveProfile(loadSettingsResult(undefined, false, 'vault').settings, {}).profile;
-}
-
 export interface ResolvedSandboxSettings {
   /** Absolute path considered, whether or not the file exists. */
   path: string;

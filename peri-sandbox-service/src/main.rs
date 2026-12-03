@@ -14,12 +14,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use peri_sandbox::config::{prepare_sandboxes_root, ServeConfig};
+use peri_sandbox::config::{
+    home_dir, prepare_sandboxes_root, resolve_sandboxes_root, ServeConfig, ROOT_ENV,
+};
 use peri_sandbox::errors::{ErrorCode, SwarmError};
 use peri_sandbox::idle::{sweep_interval, Sweeper};
-use peri_sandbox::lifecycle::launch::{
-    service_runtime, EMBEDDED_SRT_COMMAND, SRT_CLI_ENV, SRT_SECCOMP_FLAG,
-};
+use peri_sandbox::lifecycle::launch::{service_runtime, EMBEDDED_SRT_COMMAND, SRT_SECCOMP_FLAG};
 use peri_sandbox::lifecycle::provider::service_selection;
 use peri_sandbox::lifecycle::worker::ProcessLauncher;
 use peri_sandbox::lifecycle::{select_provider, Manager};
@@ -103,8 +103,9 @@ fn run_srt(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 #[tokio::main(flavor = "current_thread")]
 async fn import_bindings(disabled_srt: bool) -> ExitCode {
     init_tracing();
-    let root = match ServeConfig::from_env()
-        .and_then(|config| prepare_sandboxes_root(&config.sandboxes_root))
+    let root_setting = std::env::var(ROOT_ENV).ok();
+    let root = match resolve_sandboxes_root(root_setting.as_deref(), home_dir().as_deref())
+        .and_then(|root| prepare_sandboxes_root(&root))
     {
         Ok(root) => root,
         Err(error) => return failed(&error),
@@ -120,11 +121,6 @@ async fn import_bindings(disabled_srt: bool) -> ExitCode {
 
 fn serve(disabled_srt: bool) -> ExitCode {
     init_tracing();
-    if std::env::var_os("PERI_SANDBOX_LEGACY_HTTP").as_deref() == Some(OsStr::new("1"))
-        || std::env::var_os(SRT_CLI_ENV).is_some_and(|value| !value.is_empty())
-    {
-        return failed(&"peri-sandbox requires the native v1 service and embedded SRT");
-    }
     let config = match ServeConfig::from_env() {
         Ok(config) => config,
         Err(error) => return failed(&error),
@@ -190,7 +186,7 @@ async fn serve_until_shutdown(
     #[cfg(target_os = "linux")]
     let vault = peri_sandbox::vault::VaultService::from_env(
         &root,
-        config.token.clone(),
+        Some(config.token.clone()),
         config.idle_ms,
         disabled_srt,
     )
@@ -221,7 +217,7 @@ async fn serve_until_shutdown(
         let app = peri_sandbox::v1::cluster::app(
             root.clone(),
             &inventory,
-            config.token.clone(),
+            Some(config.token),
             url.clone(),
             disabled_srt,
         )
@@ -234,7 +230,7 @@ async fn serve_until_shutdown(
             config.idle_ms,
             launcher,
             disabled_srt,
-            config.token.clone(),
+            Some(config.token),
             url.clone(),
         )
         .await?;
@@ -259,7 +255,7 @@ async fn serve_until_shutdown(
         event = "swarm_server_listening",
         url = %url,
         sandboxes_root = %root.display(),
-        auth = config.token.is_some(),
+        auth = true,
         idle_ms = config.idle_ms,
         idle_sweep_interval_ms = interval_ms,
         pid = std::process::id(),

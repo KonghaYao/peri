@@ -196,7 +196,10 @@ async fn stream_create_subscribes_before_the_first_turn() {
             "/v1/agents/sessions",
             Some(json!({
                 "logicalId": "agent-01",
-                "input": "hello",
+                "input": [{"role": "user", "content": [
+                    {"type": "input_text", "text": "Summarize the work log"},
+                    {"type": "input_text", "text": "Use one sentence"}
+                ]}],
                 "stream": true
             })),
             Some(TOKEN),
@@ -288,6 +291,10 @@ async fn stream_create_subscribes_before_the_first_turn() {
         assert_eq!(value["type"], json!(event), "SSE name and JSON type agree");
     }
     assert_eq!(official[4].1["item"]["role"], json!("user"), "{text}");
+    assert_eq!(
+        official[4].1["item"]["content"][0]["text"],
+        "Summarize the work log\nUse one sentence"
+    );
     assert_eq!(official[5].1["item"]["role"], json!("assistant"), "{text}");
     assert_eq!(
         official[2].1["turn_id"], official[4].1["turn_id"],

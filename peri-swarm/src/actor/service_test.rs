@@ -6,7 +6,6 @@
 //! be open or closed without spawning a host.
 
 use std::future::Future;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +35,8 @@ const LOGICAL_ID: &str = "agent-approval-test";
 mod admission_tests;
 #[path = "service_cancel_test.rs"]
 mod cancel_tests;
+#[path = "service_subscription_test.rs"]
+mod subscription_tests;
 
 struct Fixture {
     service: Arc<AcpSwarmService>,
@@ -116,8 +117,8 @@ async fn fixture(closed_transport: bool) -> Fixture {
         ItemLog::new(
             LOGICAL_ID,
             Arc::clone(&store) as Arc<dyn SwarmStore>,
-            hub.sender.clone(),
-            Arc::new(AtomicU64::new(0)),
+            hub.sender,
+            hub.tail,
         )
         .with_approval_declarations(&tools),
     );
@@ -126,11 +127,7 @@ async fn fixture(closed_transport: bool) -> Fixture {
         client.close();
     }
     let child = AcpChild::for_test(Arc::new(client), "sess-approval-test");
-    let runtime = Arc::new(SessionRuntime::new(
-        Arc::new(child),
-        Arc::clone(&log),
-        hub.sender.clone(),
-    ));
+    let runtime = Arc::new(SessionRuntime::new(Arc::new(child), Arc::clone(&log)));
     service
         .sessions
         .lock()

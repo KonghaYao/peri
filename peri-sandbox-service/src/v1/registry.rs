@@ -249,7 +249,7 @@ impl Registry {
             let mut rows = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for (environment, mut binding) in legacy {
-                if crate::admin::is_vault_logical_env_id(&environment) {
+                if environment.starts_with("env_vlt_") {
                     continue;
                 }
                 if !seen.insert(binding.sandbox_id.clone()) {

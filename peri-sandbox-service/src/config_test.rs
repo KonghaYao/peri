@@ -3,10 +3,10 @@ use std::path::Path;
 
 use super::*;
 
-fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-    let map: HashMap<String, String> = pairs
+fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+    let map: HashMap<String, OsString> = pairs
         .iter()
-        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .map(|(key, value)| ((*key).to_owned(), OsString::from(value)))
         .collect();
     move |name| map.get(name).cloned()
 }
@@ -16,11 +16,11 @@ fn home() -> &'static Path {
 }
 
 #[test]
-fn defaults_match_bun() {
-    let config = ServeConfig::from_lookup(&lookup(&[]), Some(home())).unwrap();
+fn native_service_defaults_to_loopback() {
+    let config = ServeConfig::from_lookup(&lookup(&[(TOKEN_ENV, "token")]), Some(home())).unwrap();
     assert_eq!(config.bind.hostname, "127.0.0.1");
     assert_eq!(config.bind.port, 8081);
-    assert!(config.token.is_none());
+    assert!(config.token.matches(Some("Bearer token")));
     assert_eq!(config.sandboxes_root, home().join(".peri-swarm/sandboxes"));
     assert_eq!(config.idle_ms, DEFAULT_IDLE_MS);
 }
@@ -28,9 +28,40 @@ fn defaults_match_bun() {
 #[test]
 fn loopback_hosts_need_no_opt_in() {
     for bind in ["127.0.0.1:9000", "localhost:9000", "[::1]:9000"] {
-        let config = ServeConfig::from_lookup(&lookup(&[(BIND_ENV, bind)]), Some(home())).unwrap();
+        let config = ServeConfig::from_lookup(
+            &lookup(&[(BIND_ENV, bind), (TOKEN_ENV, "token")]),
+            Some(home()),
+        )
+        .unwrap();
         assert_eq!(config.bind.port, 9000, "{bind}");
     }
+}
+
+#[test]
+fn loopback_requires_a_token() {
+    let error = ServeConfig::from_lookup(&lookup(&[]), Some(home())).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidConfig);
+    assert!(error.message().contains(TOKEN_ENV));
+}
+
+#[test]
+fn native_service_rejects_legacy_runtime_options() {
+    for (name, value) in [(LEGACY_HTTP_ENV, "1"), (SRT_CLI_ENV, "/bin/srt")] {
+        let error = ServeConfig::from_lookup(
+            &lookup(&[(name, value), (TOKEN_ENV, "token")]),
+            Some(home()),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidConfig);
+        assert!(error.message().contains(name));
+    }
+
+    let disabled = [
+        (LEGACY_HTTP_ENV, "0"),
+        (SRT_CLI_ENV, ""),
+        (TOKEN_ENV, "token"),
+    ];
+    assert!(ServeConfig::from_lookup(&lookup(&disabled), Some(home())).is_ok());
 }
 
 #[test]
@@ -146,8 +177,6 @@ fn token_config_rejects_whitespace_and_empty() {
         assert_eq!(error.code(), ErrorCode::InvalidConfig);
         assert!(!error.message().contains(invalid) || invalid.is_empty());
     }
-    let config = ServeConfig::from_lookup(&lookup(&[(TOKEN_ENV, "token")]), Some(home())).unwrap();
-    assert!(config.token.is_some());
 }
 
 #[cfg(unix)]

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statfsSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
 import { SandboxError } from '../instance/types.js';
 
@@ -54,17 +54,4 @@ export function createVaultCaRun(root: string, sandboxesRoot: string, runId: str
   const dir = join(root, `${runPrefix(sandboxesRoot)}${runId}`);
   mkdirSync(dir, { mode: 0o700 });
   return dir;
-}
-
-/** 仅在同一个 sandbox root 的旧 boot 已确认停止、且持有 boot 锁时调用。 */
-export function removeStoppedVaultCaRuns(root: string, sandboxesRoot: string): void {
-  const prefix = runPrefix(sandboxesRoot);
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (
-      entry.isDirectory() &&
-      entry.name.startsWith(prefix) &&
-      /^run_[a-f0-9]{24}$/.test(entry.name.slice(prefix.length))
-    )
-      rmSync(join(root, entry.name), { recursive: true, force: true });
-  }
 }

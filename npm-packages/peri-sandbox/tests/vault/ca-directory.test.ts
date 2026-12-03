@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, chownSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
-import { createVaultCaRun, removeStoppedVaultCaRuns, requireVaultCaRoot } from '../../src/vault/ca-directory.js';
+import { requireVaultCaRoot } from '../../src/vault/ca-directory.js';
 
 function fixture() {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'peri-vault-mount-')));
@@ -54,17 +54,4 @@ test('CA 根只接受权限正确且实际挂载的专用 Linux tmpfs', (t) => {
   );
   chmodSync(mount, 0o750);
   assert.throws(() => requireVaultCaRoot(mount, linux), unsupported);
-});
-
-test('确认旧 boot 停止后只清理对应 sandbox root 的 CA run 目录', (t) => {
-  const { base, mount } = fixture();
-  t.after(() => rmSync(base, { recursive: true, force: true }));
-  const root = join(base, 'sandboxes');
-  const oldRun = createVaultCaRun(mount, root, `run_${'a'.repeat(24)}`);
-  const otherRun = createVaultCaRun(mount, join(base, 'other-sandboxes'), `run_${'b'.repeat(24)}`);
-  assert.equal(dirname(oldRun), mount);
-  assert.equal(existsSync(oldRun), true);
-  removeStoppedVaultCaRuns(mount, root);
-  assert.equal(existsSync(oldRun), false);
-  assert.equal(existsSync(otherRun), true);
 });

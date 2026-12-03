@@ -103,19 +103,11 @@ export function parseProfile(value: unknown, description = 'profile'): SandboxPr
   }
 }
 
-export type SettingsProfileMode = 'ordinary' | 'vault' | 'swarm-with-vault';
+export type SettingsProfileMode = 'ordinary' | 'vault';
 
 export function parseSettings(value: unknown, mode: SettingsProfileMode = 'ordinary'): SandboxSettings {
   try {
-    if (mode === 'ordinary') return settingsSchema.parse(value);
-    const settings = vaultSettingsSchema.parse(value);
-    if (mode === 'swarm-with-vault') {
-      // 共享设置里的 Vault 上限不能扩张普通 TCP sandbox 的出网策略。
-      for (const profile of Object.values(settings.profiles)) {
-        profile.allowedDomains = profile.allowedDomains.filter((domain) => domainName.test(domain));
-      }
-    }
-    return settings;
+    return (mode === 'vault' ? vaultSettingsSchema : settingsSchema).parse(value);
   } catch (error) {
     throw invalidOptions('sandbox settings', error);
   }

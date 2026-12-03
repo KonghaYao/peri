@@ -137,13 +137,17 @@ async fn start_failure_cleans_up_and_records_failed() {
         .unwrap()
         .last_run_id
         .is_none());
-    assert!(fixture.manager.can_start("env-a").await);
     assert_eq!(launcher.starts(), 1);
     assert_eq!(launcher.active(), 0);
+
+    launcher.set_start(StartBehaviour::Ready);
+    let retried = fixture.manager.ensure("env-a").await.unwrap();
+    assert_eq!(retried.state, SandboxState::Ready);
+    assert_eq!(launcher.starts(), 2);
 }
 
 #[tokio::test]
-async fn idle_reclaim_keeps_data_and_requires_a_new_reservation() {
+async fn idle_reclaim_keeps_data_until_explicit_start() {
     let launcher = Arc::new(FakeLauncher::new());
     let fixture = Fixture::with_launcher(Arc::clone(&launcher), IDLE_MS);
     let ready = ready_env(&fixture, "env-a").await;
@@ -169,26 +173,14 @@ async fn idle_reclaim_keeps_data_and_requires_a_new_reservation() {
     let binding = fixture.bindings.get("env-a").await.unwrap();
     assert_eq!(binding.last_run_id, ready.run_id);
 
-    // stopped + 无预留：MCP 路由按 404 处理（`ensure_for_request` 返回 None）。
-    assert!(!fixture.manager.can_start("env-a").await);
-    assert!(fixture
-        .manager
-        .ensure_for_request("env-a")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(!fixture.manager.is_running("env-a").await);
+    assert_eq!(launcher.starts(), 1);
 
-    let reserved = fixture.manager.reserve("env-a").await.unwrap();
-    assert_eq!(reserved.state, SandboxState::Reserved);
-    assert!(reserved.run_id.is_none());
-    assert!(fixture.manager.can_start("env-a").await);
-    let woken = fixture
-        .manager
-        .ensure_for_request("env-a")
-        .await
-        .unwrap()
-        .expect("a fresh reservation can start");
-    assert_eq!(woken.state, SandboxState::Ready);
+    let restarted = fixture.manager.ensure("env-a").await.unwrap();
+    assert_eq!(restarted.state, SandboxState::Ready);
+    assert_eq!(restarted.sandbox_id, ready.sandbox_id);
+    assert_ne!(restarted.run_id, ready.run_id);
+    assert!(workspace.is_dir());
     assert_eq!(launcher.starts(), 2);
 }
 
@@ -222,7 +214,7 @@ async fn in_flight_request_and_tasks_prevent_reclaim() {
 }
 
 #[tokio::test]
-async fn restart_keeps_stopped_until_reserved_again() {
+async fn restart_keeps_stopped_binding_and_allows_explicit_start() {
     let launcher = Arc::new(FakeLauncher::new());
     let first = Fixture::with_launcher(Arc::clone(&launcher), 30 * 60_000);
     let ready = ready_env(&first, "env-a").await;
@@ -246,20 +238,15 @@ async fn restart_keeps_stopped_until_reserved_again() {
     let stopped = second.describe("env-a").await.unwrap();
     assert_eq!(stopped.state, SandboxState::Stopped);
     assert_eq!(stopped.run_id, ready.run_id);
-    assert!(!second.can_start("env-a").await);
-    assert!(second.ensure_for_request("env-a").await.unwrap().is_none());
+    assert!(!second.is_running("env-a").await);
+    assert_eq!(launcher.starts(), 1);
 
-    let reserved = second.reserve("env-a").await.unwrap();
-    assert_eq!(reserved.state, SandboxState::Reserved);
-    assert!(reserved.run_id.is_none());
-    assert_eq!(reserved.sandbox_id, ready.sandbox_id);
-    assert_eq!(reserved.workspace_path, ready.workspace_path);
-    let woken = second
-        .ensure_for_request("env-a")
-        .await
-        .unwrap()
-        .expect("re-reserved environment restarts");
-    assert_eq!(woken.state, SandboxState::Ready);
+    let restarted = second.ensure("env-a").await.unwrap();
+    assert_eq!(restarted.state, SandboxState::Ready);
+    assert_eq!(restarted.sandbox_id, ready.sandbox_id);
+    assert_eq!(restarted.workspace_path, ready.workspace_path);
+    assert_ne!(restarted.run_id, ready.run_id);
+    assert_eq!(launcher.starts(), 2);
 }
 
 /// DELETE ?deleteData=true 与「已创建但尚未拿到 bindings 表锁」的 start commit
@@ -475,8 +462,6 @@ async fn unconfirmed_stop_blocks_restart_until_reserved_again() {
     assert_eq!(failure.code, "stop_incomplete");
     assert!(failure.message.contains("not confirmed"));
 
-    // 不自动重启：既不能 ensure，也不会再 spawn。
-    assert!(!fixture.manager.can_start("env-a").await);
     let error = fixture.manager.ensure("env-a").await.unwrap_err();
     assert_eq!(error.code(), ErrorCode::StopIncomplete);
     assert_eq!(launcher.starts(), 1);

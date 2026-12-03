@@ -366,24 +366,34 @@ fn resolve_official_envelope(
             "input must be an array containing exactly one user message",
         ));
     };
-    if messages.len() != 1 {
-        return Err(official_invalid(
-            "events[0].input",
-            "exactly one user message is supported per event",
-        ));
-    }
+    let text = resolve_official_input_text(messages, "events[0].input")?;
+    check_len("text", &text, MAX_TEXT_BYTES)?;
+    official_submission(logical_id, headers, InputKind::User, text)
+}
 
+pub(super) fn resolve_official_input_text(
+    messages: &[Value],
+    field: &str,
+) -> Result<String, SwarmError> {
+    let [message] = messages else {
+        return Err(official_invalid(
+            field,
+            "exactly one user message is supported",
+        ));
+    };
+
+    let message_path = format!("{field}[0]");
     let message: OfficialInputMessageBody =
-        serde_json::from_value(messages[0].clone()).map_err(|error| {
+        serde_json::from_value(message.clone()).map_err(|error| {
             official_invalid(
-                "events[0].input[0]",
+                &message_path,
                 &format!("unsupported input message shape: {error}"),
             )
         })?;
     if let Some(kind) = message.kind.as_deref() {
         if kind != "message" {
             return Err(official_invalid(
-                "events[0].input[0].type",
+                format!("{message_path}.type"),
                 "only `message` input entries are supported",
             ));
         }
@@ -392,33 +402,33 @@ fn resolve_official_envelope(
         Some("user") => {}
         Some(_) => {
             return Err(official_invalid(
-                "events[0].input[0].role",
+                format!("{message_path}.role"),
                 "only a `user` message is supported",
             ));
         }
         None => {
             return Err(official_invalid(
-                "events[0].input[0].role",
+                format!("{message_path}.role"),
                 "the input message must declare `role: \"user\"`",
             ));
         }
     }
     let Some(content) = message.content else {
         return Err(official_invalid(
-            "events[0].input[0].content",
+            format!("{message_path}.content"),
             "the user message must carry `content`",
         ));
     };
     let Some(blocks) = content.as_array() else {
         return Err(official_invalid(
-            "events[0].input[0].content",
+            format!("{message_path}.content"),
             "content must be an array of `input_text` blocks",
         ));
     };
 
     let mut texts = Vec::with_capacity(blocks.len());
     for (index, block) in blocks.iter().enumerate() {
-        let path = format!("events[0].input[0].content[{index}]");
+        let path = format!("{message_path}.content[{index}]");
         let block: OfficialContentBlockBody =
             serde_json::from_value(block.clone()).map_err(|error| {
                 official_invalid(
@@ -453,11 +463,7 @@ fn resolve_official_envelope(
         texts.push(text);
     }
 
-    // Same join and size/blank checks as the native `input` path; an all-blank
-    // envelope therefore ends at the existing `empty_input`.
-    let text = texts.join("\n");
-    check_len("text", &text, MAX_TEXT_BYTES)?;
-    official_submission(logical_id, headers, InputKind::User, text)
+    Ok(texts.join("\n"))
 }
 
 fn official_submission(

@@ -48,13 +48,6 @@ export interface DoctorOptions {
   startupTimeoutMs: number;
 }
 
-export interface VaultScopes {
-  readonly identity: string;
-  assertCurrent?(): void;
-  assertNewRoot?(): void;
-  confirmStopped(sandboxId?: string): void;
-}
-
 export interface Provider {
   readonly kind: SandboxProviderKind;
   /**
@@ -63,8 +56,6 @@ export interface Provider {
    * its environment through `env -i NAME=value` argv.
    */
   readonly supportsCredentialEnv: boolean;
-  /** 只有同一个 provider 对象能持有范围并用它启动专用 sandbox。 */
-  vaultScopes?(root: string): VaultScopes | undefined;
   /** Environment check; the full isolation probe runs only when options are supplied. */
   doctor(options?: DoctorOptions): Promise<void>;
   start(options: ProviderStartOptions): Promise<ProviderHandle>;

@@ -1,11 +1,8 @@
 //! 每逻辑环境的生命周期：reserve → ensure（single-flight）→ ready → close → stopped。
 //!
-//! 与 Bun `swarm/manager.ts` 对齐的部分：预留只写绑定、不建目录；并发 `ensure`
-//! 只启动一次；idle 回收保留绑定与工作区；启动失败清理 instance 并记录 `failed`。
-//! 对齐后仍**刻意不同**的一点（S2 验收要求）：idle 回收后不再保留内存 reservation，
-//! 投影为 `stopped` 并保留 `lastRunId`；重新 `POST lazy` 才会变成
-//! `reserved/lastRunId=null` 从而可唤醒。
-//!
+//! Workers start on explicit request. Concurrent starts share one worker.
+//! Idle reclaim stops the worker and retains the workspace and last run ID.
+
 //! 删除屏障：close 在触碰 instance、目录或绑定之前先等待所有
 //! [`Manager::acquire_workspace_write`] lease 结算。文件桥（S4/S5）只使用这个接口，
 //! manager 不感知写协议。绑定写入另有一道次序：所有身份写入（reserve 提交、ensure
@@ -207,15 +204,6 @@ impl Manager {
         backend.filter(|mcp| !self.inner.bindings.is_v1() || mcp.is_available())
     }
 
-    /// 运行中 provider 的 `serverInfo.version`（管理面投影使用）。
-    #[must_use]
-    pub fn provider_version(&self, logical_env_id: &str) -> Option<String> {
-        lock(&self.inner.state)
-            .running
-            .get(logical_env_id)
-            .and_then(|running| running.worker.provider_version())
-    }
-
     /// 预留：只写绑定，不建目录、不起 worker。
     ///
     /// 成功返回以 `bindings.json` 持久写入成功为前提；写失败不留下内存预留，
@@ -267,7 +255,6 @@ impl Manager {
                 None => Reservation::new(logical_env_id, binding.as_ref(), &self.inner.root, now)?,
             };
             reservation.state = SandboxState::Reserved;
-            // 重新预留必须回到「从未启动」，否则 stopped 绑定无法唤醒。
             reservation.last_run_id = None;
             reservation.last_error = None;
             reservation.last_used_at = now;
@@ -360,35 +347,6 @@ impl Manager {
                 "running sandbox lost its description.",
             )
         })
-    }
-
-    /// 只有「预留中」或「绑定 `lastRunId=null`」才能自动启动；stopped 不复活。
-    pub async fn can_start(&self, logical_env_id: &str) -> bool {
-        {
-            let state = lock(&self.inner.state);
-            if state.blocked.contains(logical_env_id) {
-                return false;
-            }
-            if state.reservations.contains_key(logical_env_id) {
-                return true;
-            }
-        }
-        matches!(
-            self.inner.bindings.get(logical_env_id).await,
-            Some(binding) if binding.last_run_id.is_none()
-        )
-    }
-
-    /// MCP 路由入口：停止态且无预留时返回 `None`（路由映射 404）。
-    pub async fn ensure_for_request(
-        &self,
-        logical_env_id: &str,
-    ) -> Result<Option<SandboxDescription>, SwarmError> {
-        self.when_close_settled(logical_env_id).await;
-        if !self.is_running(logical_env_id).await && !self.can_start(logical_env_id).await {
-            return Ok(None);
-        }
-        self.ensure(logical_env_id).await.map(Some)
     }
 
     /// idle 扫描：只回收 `ready`、无在途请求、无任务且越过阈值的环境。

@@ -1,36 +1,23 @@
 /**
  * Vault plan and credential boundaries.
  *
- * Everything in this module works on names, hosts and sizes. A credential
- * value is only accepted by {@link buildCredentialEnv} after strict printable
- * ASCII validation, and no function here logs, serializes, or embeds a value
- * in an error message.
+ * Credential values pass through strict printable ASCII validation before
+ * encoding into the inherited pipe's bounded in-memory frame. Error messages
+ * carry plan metadata and fixed failure reasons.
  */
 import { domainToASCII } from 'node:url';
-import { z } from 'zod';
 import { SandboxError, type SandboxProfile, type VaultCredentialSpec } from '../instance/types.js';
-
-/** Dedicated environment ids are only routable over the private vault socket. */
-export const VAULT_ENV_PREFIX = 'env_vlt_';
-export const VAULT_RUNTIME_VERSION = 1;
 
 /** Upper bound for one credential value (printable ASCII bytes). */
 export const MAX_CREDENTIAL_VALUE_BYTES = 8192;
 /** Upper bound for one framed start payload (all credentials together). */
-export const MAX_VAULT_FRAME_BYTES = 512 * 1024;
-/** 不携带计划的 Vault 控制请求上限。 */
-export const MAX_VAULT_JSON_BYTES = 64 * 1024;
-/** 计划请求上限；编译后的计划明列各端点及逐凭据注入主机。 */
-export const MAX_VAULT_PLAN_JSON_BYTES = 512 * 1024;
+const MAX_VAULT_FRAME_BYTES = 512 * 1024;
 /** Per-start plan limits shared with the storage contract. */
-export const MAX_VAULT_CREDENTIALS = 32;
-export const MAX_VAULT_CREDENTIAL_HOSTS = 16;
-export const MAX_VAULT_ALLOWED_DOMAINS = 32;
+const MAX_VAULT_CREDENTIALS = 32;
+const MAX_VAULT_ALLOWED_DOMAINS = 32;
 
-const VAULT_PORTS = ['443', '8443'] as const;
-type VaultPort = (typeof VAULT_PORTS)[number];
-const MAX_COMPILED_HOSTS = Math.max(MAX_VAULT_ALLOWED_DOMAINS, MAX_VAULT_CREDENTIALS * MAX_VAULT_CREDENTIAL_HOSTS);
-const MAX_COMPILED_ENDPOINTS = MAX_COMPILED_HOSTS * VAULT_PORTS.length;
+type VaultPort = '443' | '8443';
+const MAX_COMPILED_ENDPOINTS = 1024;
 
 const SECRET_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -90,51 +77,15 @@ const RESERVED_NAMES = new Set([
   'HASOWNPROPERTY',
 ]);
 
-export interface VaultDeployment {
+interface VaultDeployment {
   /** Exact/wildcard connection caps from the deployment profile. */
   readonly allowedDomains: readonly string[];
   /** Exact hosts this deployment approves for credential injection. */
   readonly credentialHosts: readonly string[];
 }
 
-export type VaultNetworking = 'limited' | 'unrestricted';
-
-/** Credential declaration accepted from the owner (no value field exists). */
-export interface VaultCredentialRequest {
-  readonly name: string;
-  readonly networking: VaultNetworking;
-  readonly allowedHosts?: readonly string[];
-}
-
-export interface VaultPlanRequest {
-  /** Explicit session egress list; absent means "derive from limited hosts". */
-  readonly allowedDomains?: readonly string[];
-  readonly credentials: readonly VaultCredentialRequest[];
-}
-
-export interface CompiledVaultPlan {
-  /** Bare exact hosts, in request order, deduplicated. */
-  readonly hosts: readonly string[];
-  /** Exact `host:443` / `host:8443` entries written to the SRT policy. */
-  readonly allowedDomains: readonly string[];
-  readonly credentials: readonly VaultCredentialSpec[];
-}
-
-const compiledVaultPlanSchema = z.strictObject({
-  hosts: z.array(z.string()).max(MAX_COMPILED_HOSTS),
-  allowedDomains: z.array(z.string()).max(MAX_COMPILED_ENDPOINTS),
-  credentials: z
-    .array(z.strictObject({ name: z.string(), injectHosts: z.array(z.string()).max(MAX_VAULT_ALLOWED_DOMAINS) }))
-    .max(MAX_VAULT_CREDENTIALS),
-});
-
 function planError(message: string): SandboxError {
   return new SandboxError('vault_plan_invalid', message);
-}
-
-/** True for ids that may only be reached over the private vault socket. */
-export function isVaultLogicalEnvId(value: string): boolean {
-  return value.startsWith(VAULT_ENV_PREFIX);
 }
 
 /**
@@ -179,18 +130,6 @@ export function normalizeVaultHost(raw: string, field = 'host'): string {
   return lower;
 }
 
-/** Profile-level approval list: exact hosts only, no wildcard. */
-export function normalizeCredentialHosts(values: readonly string[] | undefined): string[] {
-  if (values === undefined) return [];
-  const hosts: string[] = [];
-  for (const value of values) {
-    const host = normalizeVaultHost(value, 'vaultCredentialHosts entry');
-    if (hosts.includes(host)) throw planError(`vaultCredentialHosts contains a duplicate: ${host}.`);
-    hosts.push(host);
-  }
-  return hosts;
-}
-
 /** 部署规则的通配符只匹配严格子域；显式端口只覆盖该端口。 */
 export function deploymentCovers(entry: string, host: string, port: VaultPort): boolean {
   const raw = entry.trim().toLowerCase();
@@ -210,56 +149,6 @@ function uniqueHosts(values: readonly string[] | undefined, field: string, max: 
     hosts.push(host);
   }
   return hosts;
-}
-
-function compileAllowedDomains(hosts: readonly string[], deployment: VaultDeployment): string[] {
-  const entries: string[] = [];
-  for (const host of hosts) {
-    const ports = VAULT_PORTS.filter((port) =>
-      deployment.allowedDomains.some((entry) => deploymentCovers(entry, host, port)),
-    );
-    if (ports.length === 0) throw planError('an allowed_domains host has no HTTPS port allowed by the deployment.');
-    for (const port of ports) entries.push(`${host}:${port}`);
-  }
-  return entries;
-}
-
-/** 仅编译预检元数据；空计划保留显式空出网列表，连接许可不等于注入许可。 */
-export function compileVaultPlan(request: VaultPlanRequest, deployment: VaultDeployment): CompiledVaultPlan {
-  if (!Array.isArray(request.credentials) || request.credentials.length > MAX_VAULT_CREDENTIALS)
-    throw planError(`credentials must contain at most ${MAX_VAULT_CREDENTIALS} entries.`);
-  const explicit = uniqueHosts(request.allowedDomains, 'allowed_domains', MAX_VAULT_ALLOWED_DOMAINS);
-  const declaredHosts = new Set<string>();
-  const credentials = request.credentials.map((credential): VaultCredentialSpec => {
-    if (credential === null || typeof credential !== 'object') throw planError('each credential must be an object.');
-    const hosts = uniqueHosts(credential.allowedHosts, 'credential allowed_hosts', MAX_VAULT_CREDENTIAL_HOSTS);
-    if (credential.networking === 'limited') {
-      if (hosts.length === 0) throw planError('limited credentials require at least one allowed_hosts entry.');
-      for (const host of hosts) declaredHosts.add(host);
-      return { name: credential.name, injectHosts: hosts };
-    }
-    if (credential.networking !== 'unrestricted') throw planError('credential networking must be limited or unrestricted.');
-    if (hosts.length > 0 || explicit.length === 0)
-      throw planError('unrestricted credentials require explicit allowed_domains and must not declare allowed_hosts.');
-    return { name: credential.name, injectHosts: explicit };
-  });
-  const hosts = request.allowedDomains === undefined ? [...declaredHosts] : explicit;
-  const allowedDomains = compileAllowedDomains(hosts, deployment);
-  return { hosts, allowedDomains, credentials: validateCredentialSpecs(credentials, deployment, new Set(hosts)) };
-}
-
-/** 核对提交的计划，不推导、补齐或扩大其中的任何端点。 */
-export function validateCompiledVaultPlan(input: unknown, deployment: VaultDeployment): CompiledVaultPlan {
-  const parsed = compiledVaultPlanSchema.safeParse(input);
-  if (!parsed.success)
-    throw planError('compiled plan must contain only hosts, allowedDomains and credential declarations.');
-  const plan = parsed.data;
-  const connected = validateCompiledEndpoints(plan.allowedDomains, deployment.allowedDomains);
-  const hosts = new Set(plan.hosts);
-  if (hosts.size !== plan.hosts.length || hosts.size !== connected.size || !plan.hosts.every((host) => connected.has(host)))
-    throw planError('compiled hosts do not match the allowedDomains endpoints.');
-  validateCredentialSpecs(plan.credentials, deployment, connected);
-  return plan;
 }
 
 /** 启动时复核当前 profile，保留调用方提交的精确端点。 */
@@ -399,59 +288,6 @@ export function encodeVaultFrame(values: Readonly<Record<string, string>>): Buff
   const frame = Buffer.concat(parts);
   if (frame.byteLength > MAX_VAULT_FRAME_BYTES) throw planError('vault start frame is too large.');
   return frame;
-}
-
-/**
- * Decode the framed start payload.
- *
- * Layout (big-endian): `PVF1`, u16 count, then per credential a u16 name
- * length, name bytes, u32 value length, value bytes. Frames are capped at
- * 512 KiB, every length is bounds-checked, duplicate names and trailing bytes
- * are rejected, and values must already be printable ASCII. Errors are fixed
- * strings; frame content is never reflected.
- */
-export function decodeVaultFrame(frame: Uint8Array): Record<string, string> {
-  const buffer = Buffer.isBuffer(frame) ? frame : Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength);
-  const invalid = (): SandboxError => planError('vault start frame is malformed or out of bounds.');
-  if (buffer.byteLength < FRAME_MAGIC.length + 2 || buffer.byteLength > MAX_VAULT_FRAME_BYTES) throw invalid();
-  if (!buffer.subarray(0, FRAME_MAGIC.length).equals(FRAME_MAGIC)) throw invalid();
-  let offset = FRAME_MAGIC.length;
-  const count = buffer.readUInt16BE(offset);
-  offset += 2;
-  if (count > MAX_VAULT_CREDENTIALS) throw invalid();
-  const values: Record<string, string> = {};
-  for (let index = 0; index < count; index += 1) {
-    if (offset + 2 > buffer.byteLength) throw invalid();
-    const nameLength = buffer.readUInt16BE(offset);
-    offset += 2;
-    if (nameLength === 0 || nameLength > 128 || offset + nameLength > buffer.byteLength) throw invalid();
-    const nameBytes = buffer.subarray(offset, offset + nameLength);
-    offset += nameLength;
-    if (offset + 4 > buffer.byteLength) throw invalid();
-    const valueLength = buffer.readUInt32BE(offset);
-    offset += 4;
-    if (valueLength === 0 || valueLength > MAX_CREDENTIAL_VALUE_BYTES) throw invalid();
-    if (offset + valueLength > buffer.byteLength) throw invalid();
-    const valueBytes = buffer.subarray(offset, offset + valueLength);
-    offset += valueLength;
-    for (const byte of nameBytes) {
-      if (byte < 0x21 || byte > 0x7e) throw invalid();
-    }
-    for (const byte of valueBytes) {
-      if (byte < 0x20 || byte > 0x7e) throw invalid();
-    }
-    const name = nameBytes.toString('ascii');
-    assertVaultSecretName(name);
-    if (Object.hasOwn(values, name)) throw invalid();
-    values[name] = valueBytes.toString('ascii');
-  }
-  if (offset !== buffer.byteLength) throw invalid();
-  return values;
-}
-
-/** Zero a frame buffer that this process owns. */
-export function wipeVaultBytes(bytes: Uint8Array | undefined): void {
-  if (bytes !== undefined) bytes.fill(0);
 }
 
 /**

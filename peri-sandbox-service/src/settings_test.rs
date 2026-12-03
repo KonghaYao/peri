@@ -54,7 +54,6 @@ fn parses_the_legacy_schema() {
         settings.sandboxes_root,
         std::env::temp_dir().join("sandboxes")
     );
-    assert_eq!(settings.peri_path, std::env::temp_dir().join("peri"));
     assert_eq!(
         settings.default_profile.as_deref(),
         Some("workspace-default")
@@ -103,13 +102,19 @@ fn unknown_key_is_rejected() {
 }
 
 #[test]
-fn required_peri_fields_and_shapes() {
+fn native_settings_do_not_require_an_external_peri() {
+    let mut value = valid_settings();
     for field in ["periPath", "periSha256"] {
-        let mut value = valid_settings();
         value.as_object_mut().unwrap().remove(field);
-        assert!(shell_error(value).message().contains(field));
     }
+    assert_eq!(
+        parse_settings(&value).unwrap(),
+        parse_settings(&valid_settings()).unwrap()
+    );
+}
 
+#[test]
+fn settings_validate_path_and_hash_shapes() {
     let mut relative = valid_settings();
     relative["periPath"] = json!("bin/peri");
     assert!(shell_error(relative).message().contains("periPath"));

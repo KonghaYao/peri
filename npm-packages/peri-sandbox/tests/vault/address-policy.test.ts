@@ -6,7 +6,6 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { policyFor } from '../../src/runtime/policy.js';
 import { srtRuntime } from '../../src/runtime/srt.js';
-import { compileVaultPlan } from '../../src/vault/credentials.js';
 
 interface Network {
   allowedDomains: string[];
@@ -63,13 +62,8 @@ test('生成的 Vault 策略经 SRT 解析后，在离线地址守卫中按地�
       },
     ): AddressGuard;
   };
-  const { credentials, allowedDomains } = compileVaultPlan(
-    {
-      allowedDomains: [HOST, 'localhost', APPROVED, CONNECTION_ONLY],
-      credentials: [{ name: 'TOKEN_A', networking: 'limited', allowedHosts: [HOST, APPROVED] }],
-    },
-    { allowedDomains: profile.allowedDomains, credentialHosts: profile.vaultCredentialHosts },
-  );
+  const credentials = [{ name: 'TOKEN_A', injectHosts: [HOST, APPROVED] }];
+  const allowedDomains = [`${HOST}:443`, `${HOST}:8443`, 'localhost:443', `${APPROVED}:443`, `${CONNECTION_ONLY}:443`];
   const network = SandboxRuntimeConfigSchema.parse(
     JSON.parse(policyFor({ ...inputs, vault: { credentials, allowedDomains } }).json),
   ).network;

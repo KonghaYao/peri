@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine;
+use peri_sandbox_protocol::WORKSPACE_HEADER;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::ExpectedToken;
@@ -23,10 +24,8 @@ use crate::errors::{ErrorCode, SwarmError};
 use crate::files::{v1 as files, FileBridge};
 use crate::lifecycle::worker::WorkerLauncher;
 use crate::lifecycle::{Manager, ManagerConfig, SandboxState};
-use crate::mcp::{cold::ColdSnapshot, proxy::McpProxy};
+use crate::mcp::proxy::McpProxy;
 use registry::{Registration, Registry};
-
-const WORKSPACE_HEADER: &str = "x-peri-sandbox-workspace";
 
 #[derive(Debug, thiserror::Error)]
 #[error("{code}: {detail}")]
@@ -101,14 +100,12 @@ impl From<SwarmError> for Problem {
         match error.code() {
             ErrorCode::InvalidConfig
             | ErrorCode::InvalidOptions
-            | ErrorCode::InvalidLogicalEnvId
             | ErrorCode::InvalidFilePath
             | ErrorCode::InvalidRequest => Self::invalid(detail),
             ErrorCode::FileConflict | ErrorCode::Conflict => Self::binding(detail),
             ErrorCode::FileTooLarge => Self::file_too_large(),
             ErrorCode::NotFound => Self::new(StatusCode::NOT_FOUND, "file-not-found", detail),
             ErrorCode::SandboxNotFound => Self::missing(),
-            ErrorCode::SandboxNotReady => Self::not_ready(),
             ErrorCode::StopIncomplete | ErrorCode::WriteOutcomeUnknown => Self::unknown(detail),
             ErrorCode::StartFailed | ErrorCode::BackendExited => Self::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -318,7 +315,7 @@ pub async fn app(
         token,
         node,
         node_gate: Arc::new(tokio::sync::Mutex::new(())),
-        mcp: McpProxy::new(Arc::new(manager.clone()), Arc::new(ColdSnapshot::empty())),
+        mcp: McpProxy::new(Arc::new(manager.clone())),
         files: Arc::new(FileBridge::default()),
         operations: Operations::default(),
         base_url,

@@ -1,9 +1,9 @@
-//! 写入准入与每目标串行，逐条对齐 Bun `swarm/files.ts`。
+//! 写入准入与每目标串行。
 //!
 //! 两层闸门各自独立：
 //!
 //! - **全局准入**：最多 [`MAX_PENDING_WRITE_REQUESTS`] 个写请求（活动 + 等待）与
-//!   [`MAX_PENDING_WRITE_BYTES`] 声明字节。声明缺失或非法时按请求体上限计费，
+//!   [`MAX_PENDING_WRITE_BYTES`] 声明字节。声明缺失或非法时按固定额度计费，
 //!   绝不低估；请求在 body 读取前取 lease，提交完成才释放。满 → 503
 //!   `write_queue_full`。
 //! - **每目标串行**：key 是 `sandboxId\0<logical path>`，同一目标最多
@@ -11,8 +11,7 @@
 //!   写"最后一次提交获胜"，但提交后的复核不能让先提交者看到后提交者的文件再把它
 //!   删掉；FIFO 链让每个写（含回滚）看到已结算的目标，并限住单个热点路径。
 //!
-//! 生产进程只有一个 [`crate::admin::AdminState`]，所以 bridge 即进程级闸门；
-//! 测试为每个 harness 建一个，避免共享全局状态。
+//! Sandbox v1 在同一进程内共享文件桥与准入额度。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::errors::{ErrorCode, SwarmError};
 
-use super::MAX_FILE_REQUEST_BYTES;
+const UNDECLARED_WRITE_BYTES: u64 = 12 * 1024 * 1024;
 
 /// 同时准入的写请求数（活动 + 等待）。
 pub(crate) const MAX_PENDING_WRITE_REQUESTS: usize = 64;
@@ -106,13 +105,12 @@ impl Drop for TargetGuard {
 impl FileBridge {
     /// 在读取 body 之前占用一个写请求槽。
     ///
-    /// 声明值缺失或非法时按 [`MAX_FILE_REQUEST_BYTES`] 计费，与 Bun
-    /// `billedBytes` 一致：未知大小绝不被低估。
+    /// 声明值缺失或非法时按 [`UNDECLARED_WRITE_BYTES`] 计费。
     pub(crate) fn admit(
         self: &Arc<Self>,
         declared: Option<u64>,
     ) -> Result<WriteAdmission, SwarmError> {
-        let billed = declared.unwrap_or(MAX_FILE_REQUEST_BYTES as u64);
+        let billed = declared.unwrap_or(UNDECLARED_WRITE_BYTES);
         let mut state = lock(&self.admission);
         if state.requests >= MAX_PENDING_WRITE_REQUESTS
             || state.bytes.saturating_add(billed) > MAX_PENDING_WRITE_BYTES

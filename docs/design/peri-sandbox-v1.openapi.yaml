@@ -186,6 +186,13 @@ components:
   responses:
     Sandbox:
       description: Persistent workspace registration and current execution status.
+      headers:
+        x-peri-sandbox-workspace:
+          required: true
+          description: Absolute POSIX workspace path encoded as unpadded base64url.
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]+$'
       content:
         application/json:
           schema:

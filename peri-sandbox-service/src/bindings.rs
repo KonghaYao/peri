@@ -16,20 +16,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use crate::config::is_normalized_absolute;
 use crate::errors::{ErrorCode, SwarmError};
 
+pub use peri_sandbox_protocol::{derive_sandbox_id, is_sandbox_id};
+
 /// 绑定文件名（相对根目录）。
 pub const BINDINGS_FILE: &str = "bindings.json";
-/// 沙箱 id 前缀。
-const SANDBOX_ID_PREFIX: &str = "sbx_";
-/// 派生身份的领域分隔前缀；与 Bun `deriveSandboxId` 逐字节一致。
-const SANDBOX_ID_SEED: &str = "peri-sandbox-session:";
-/// 派生 id 的十六进制长度。
-const SANDBOX_ID_HEX_LEN: usize = 32;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -45,38 +40,6 @@ pub struct Binding {
     pub last_run_id: Option<String>,
     /// 最近一次预留/使用的 RFC3339 时间戳。
     pub last_used_at: String,
-}
-
-/// 由逻辑环境 id 派生稳定沙箱 id：`sbx_` + `sha256("peri-sandbox-session:"+id)[0..32]`。
-#[must_use]
-pub fn derive_sandbox_id(logical_env_id: &str) -> String {
-    let digest = Sha256::digest(format!("{SANDBOX_ID_SEED}{logical_env_id}").as_bytes());
-    let mut id = String::with_capacity(SANDBOX_ID_PREFIX.len() + SANDBOX_ID_HEX_LEN);
-    id.push_str(SANDBOX_ID_PREFIX);
-    for byte in digest.iter().take(SANDBOX_ID_HEX_LEN / 2) {
-        id.push(hex_digit(byte >> 4));
-        id.push(hex_digit(byte & 0x0f));
-    }
-    id
-}
-
-fn hex_digit(value: u8) -> char {
-    char::from(if value < 10 {
-        b'0' + value
-    } else {
-        b'a' + (value - 10)
-    })
-}
-
-/// `sbx_[a-f0-9]{32}`。
-#[must_use]
-pub fn is_sandbox_id(value: &str) -> bool {
-    value.strip_prefix(SANDBOX_ID_PREFIX).is_some_and(|hex| {
-        hex.len() == SANDBOX_ID_HEX_LEN
-            && hex
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
 }
 
 /// 托管工作区路径：`<root>/<sandboxId>/workspace`。
