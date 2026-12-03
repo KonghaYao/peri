@@ -93,11 +93,17 @@ impl MessageQueue {
     }
 
     pub fn push_sync(&self, message: QueuedMessage) {
-        ready_only(self.push_async(message));
+        // 同步桥必须就地提交：`enqueue` 对非即时存储会 spawn owned 任务，
+        // 在 tokio 内 `now_or_never` 会 Pending 并误报「不能 await」。
+        ready_only(self.push_inline_for_sync(message));
     }
 
     pub fn push_batch_sync(&self, messages: Vec<QueuedMessage>) {
-        ready_only(self.push_batch_async(messages));
+        ready_only(async {
+            for message in messages {
+                self.push_inline_for_sync(message).await;
+            }
+        })
     }
 
     /// 仅测试：`push_sync` 的异步等价，可在 tokio 运行时内安全 await。
@@ -115,6 +121,20 @@ impl MessageQueue {
         }
     }
 
+    async fn push_inline_for_sync(&self, message: QueuedMessage) {
+        let id = message.id();
+        let is_user_input = message.source == MessageSource::UserInput;
+        self.enqueue_inline(message)
+            .await
+            .expect("test MQ enqueue");
+        if is_user_input {
+            let mut selection = self.inner.send_selection.lock();
+            if !selection.contains(&id) {
+                selection.push(id);
+            }
+        }
+    }
+
     pub async fn push_batch_async(&self, messages: Vec<QueuedMessage>) {
         for message in messages {
             self.push_async(message).await;
@@ -124,7 +144,9 @@ impl MessageQueue {
     pub fn enqueue_batch_sync(&self, messages: Vec<QueuedMessage>) -> Vec<MqEnqueueOutcome> {
         messages
             .into_iter()
-            .map(|message| ready_only(self.enqueue(message)).expect("test MQ enqueue"))
+            .map(|message| {
+                ready_only(self.enqueue_inline(message)).expect("test MQ enqueue")
+            })
             .collect()
     }
 
