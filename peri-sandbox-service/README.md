@@ -25,25 +25,39 @@ Peri Swarm 的沙箱执行面：单实例、有状态、以本地 SQLite 为权�
 ## 安装（mise）
 
 用 [mise](https://mise.jdx.dev/) 从 GitHub Release 安装本二进制（linux-x86_64 / linux-aarch64 / macos-aarch64）。
-与根 README 的 peri agent 工具同一 `github:KonghaYao/peri` 后端；沙箱发行用
-`version_prefix = "peri-sandbox-v"` 与 `matching = "peri-sandbox-"`，避免装到 `agent-v*` 资产。
+与 peri agent 共用仓库 `github:KonghaYao/peri`，但必须用 **`[tool_alias]` 独立别名** `peri-sandbox`，
+再配 `version_prefix` / `matching`；不要对 agent 与 sandbox 共用同一个 `tools."github:KonghaYao/peri"` 键，
+否则会互相覆盖、无法分开 pin（见 [mise github backend](https://mise.jdx.dev/dev-tools/backends/github.html)）。
+
+全局安装（先写入别名，再 `mise use`；tag `peri-sandbox-v0.2.0` → 版本 `0.2.0`）：
 
 ```bash
-# tag peri-sandbox-v0.2.0 → 版本号写 0.2.0
-mise use -g 'github:KonghaYao/peri[matching=peri-sandbox-,version_prefix=peri-sandbox-v]@0.2.0'
+# ~/.config/mise/config.toml 或项目 mise.toml
+cat >> ~/.config/mise/config.toml <<'EOF'
+[tool_alias]
+peri-sandbox = "github:KonghaYao/peri"
+
+[tools.peri-sandbox]
+version = "0.2.0"
+version_prefix = "peri-sandbox-v"
+matching = "peri-sandbox-"
+EOF
+
+mise use -g peri-sandbox@0.2.0
 mise install
 peri-sandbox serve
 ```
 
-项目内固定版本（可复制 [`mise.example.toml`](mise.example.toml) 或并入已有 `mise.toml`）：
+项目内固定版本（可复制 [`mise.example.toml`](mise.example.toml)）：
 
 ```toml
-[tools]
-"github:KonghaYao/peri" = {
-  version = "0.2.0",
-  version_prefix = "peri-sandbox-v",
-  matching = "peri-sandbox-",
-}
+[tool_alias]
+peri-sandbox = "github:KonghaYao/peri"
+
+[tools.peri-sandbox]
+version = "0.2.0"
+version_prefix = "peri-sandbox-v"
+matching = "peri-sandbox-"
 ```
 
 ```bash

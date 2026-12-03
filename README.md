@@ -138,10 +138,20 @@ For a script-managed install, `peri update --use-proxy` (cross-platform) updates
 Also installable with [mise](https://mise.jdx.dev/) through the `github:KonghaYao/peri` tool;
 set `version_prefix = "agent-v"` to strip the release tag prefix.
 
-The sandbox execution binary (`peri-sandbox`) uses the same mise github backend with a different prefix and asset filter — see [peri-sandbox-service/README.md](peri-sandbox-service/README.md#安装mise):
+The sandbox execution binary (`peri-sandbox`) uses a **separate mise tool alias** on the same github backend — see [peri-sandbox-service/README.md](peri-sandbox-service/README.md#安装mise):
+
+```toml
+[tool_alias]
+peri-sandbox = "github:KonghaYao/peri"
+
+[tools.peri-sandbox]
+version = "0.2.0"
+version_prefix = "peri-sandbox-v"
+matching = "peri-sandbox-"
+```
 
 ```bash
-mise use -g 'github:KonghaYao/peri[matching=peri-sandbox-,version_prefix=peri-sandbox-v]@0.2.0'
+mise use -g peri-sandbox@0.2.0
 mise install
 peri-sandbox serve
 ```
