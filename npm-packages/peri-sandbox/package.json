@@ -2,17 +2,6 @@
   "name": "peri-sandbox",
   "version": "0.1.0",
   "private": true,
-  "description": "In-process Peri sandbox adapter and CLI (SRT-backed local MCP endpoint)",
-  "license": "Apache-2.0",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/KonghaYao/peri.git",
-    "directory": "npm-packages/peri-sandbox"
-  },
-  "homepage": "https://github.com/KonghaYao/peri/tree/main/npm-packages/peri-sandbox#readme",
-  "bugs": {
-    "url": "https://github.com/KonghaYao/peri/issues"
-  },
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
@@ -30,8 +19,7 @@
     "scripts/patch-sdk.mjs",
     "scripts/patch-srt-vault.mjs",
     "examples",
-    "dist/sandbox-compatibility.md",
-    "README.md"
+    "dist/sandbox-compatibility.md"
   ],
   "scripts": {
     "postinstall": "node scripts/patch-sdk.mjs && node scripts/patch-srt-vault.mjs",

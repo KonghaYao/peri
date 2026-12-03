@@ -4,7 +4,14 @@
 
 ## 容器启动
 
+CI（`.github/workflows/peri-sandbox.yml`）在合入 `main` 或打 `peri-sandbox-v*` tag 后推送
+`ghcr.io/<owner>/peri-sandbox`（Dockerfile target `peri-sandbox`）。也可本地构建：
+
 ```bash
+# 发布镜像（示例）
+docker pull ghcr.io/konghayao/peri-sandbox:main
+
+# 或从源码构建
 docker build -f deploy/images/Dockerfile --target peri-sandbox -t peri-sandbox:local .
 docker run --rm --env-file sandbox.env \
   --security-opt seccomp=unconfined --security-opt systempaths=unconfined \

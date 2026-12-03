@@ -15,8 +15,28 @@ Peri Swarm 的沙箱执行面：单实例、有状态、以本地 SQLite 为权�
   [完整 Compose](../deploy/README.md)、[镜像](../docs/reference/sandbox-image.md)。
 - **实现**：[`src/v1/mod.rs`](src/v1/mod.rs)、[`src/lifecycle/`](src/lifecycle/)、
   [`src/files/`](src/files/)、[`src/vault/`](src/vault/)。
+- **CI / 发布**：[`.github/workflows/peri-sandbox.yml`](../.github/workflows/peri-sandbox.yml)
+  对 `-p peri-sandbox` / `-p peri-sandbox-protocol` 跑测试并打包 Linux 二进制；
+  `main` 与 `peri-sandbox-v*` tag 推送 `ghcr.io/<owner>/peri-sandbox`；
+  tag 另附 GitHub Release 二进制归档。
 
 本文是操作与契约说明；字段、状态码和错误码以源码、OpenAPI 与验收记录为准。
+
+### 他人如何获取发布物
+
+```bash
+# GHCR 镜像（合入 main 后有 :main；tag 另有版本标签）
+docker pull ghcr.io/<owner>/peri-sandbox:main
+
+# 或从 Release 解压 Linux 二进制
+tar -xzf peri-sandbox-<version>-linux-x86_64.tar.gz
+./peri-sandbox serve
+
+# 或从源码
+./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox
+```
+
+同名 npm 包 `npm-packages/peri-sandbox` 是进程内 SDK adapter，**不是**本服务的发布面。
 
 ## 1. 是什么 / 不是什么
 

@@ -44,20 +44,9 @@ Read（含图片）、Write、Edit、Glob 和 `folder_operations` 应使用 work
 
 ## 安装
 
-`peri-sandbox` 是仓库内的 `private` 开发包（`private` 只阻止 `npm publish`，不阻止从 tarball 安装），不从 npm registry 安装。CI 在路径变更时构建并上传 tarball artifact；打 `peri-sandbox-v*` tag 时由 [Peri Sandbox](https://github.com/KonghaYao/peri/actions/workflows/peri-sandbox.yml) 工作流发布到 GitHub Release。下面分别是独立消费者和仓库内开发的路径。
+`peri-sandbox` 是仓库内的 `private` 开发包（`private` 只阻止 `npm publish`，不阻止从 tarball 安装），不从 npm registry 安装。下面分别是独立消费者和仓库内开发的路径。
 
-### 从 GitHub Release 安装（推荐独立消费者）
-
-1. 打开 [Releases](https://github.com/KonghaYao/peri/releases)，下载匹配的 `peri-sandbox-<version>.tgz`（可用同名 `.sha256` 校验）。
-2. 在消费者项目中安装：
-
-```bash
-mkdir -p /tmp/peri-consumer && cd /tmp/peri-consumer
-npm init -y
-npm install /absolute/path/peri-sandbox-<version>.tgz --loglevel=info
-```
-
-### 从仓库源码打包
+### 从 tarball 安装（独立消费者）
 
 ```bash
 cd /path/to/peri/npm-packages/peri-sandbox

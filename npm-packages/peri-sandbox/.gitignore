@@ -2,4 +2,3 @@ node_modules/
 dist/
 *.db*
 data/
-*.tgz
