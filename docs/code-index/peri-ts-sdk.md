@@ -10,7 +10,7 @@
 | 主入口 | `npm-packages/@peri-sdk/src/entries/index.ts` → `src/entries/chat.ts` | `ChatManager`、`ChatService`、`ChatUserAction`、`ChatView`、`ChatReplica`、`ChatViewRegistry`、`PostgresStorage`、`ChatActivityTracker`/`ChatActivitySource`、公开类型/错误（含 `ChatManagerContract`）、ownership 公开面（`KvStorage` 类型、`clearSessionOwnership` 函数）、Store/KV/transport 类型 |
 | `/portable` | `src/entries/portable.ts` | 主入口的 Chat 公共面 + 嵌入方驱动的执行准入核心；准入摘要仍依赖 `node:crypto` |
 | `/view` | `src/entries/view.ts` | 浏览器安全展示：`ChatView`、`ChatReplica`、`readSessionView`、载荷读取、同步协议；不引入 Node 运行时依赖，也不导出 `ChatViewRegistry` |
-| `/sandbox` | `src/entries/sandbox.ts` | server-side（Node 22.12+/Bun）；`SandboxAdapter` 契约 + `SandboxManager` 按 `sandboxId` 管理多个 adapter 实例，支持 per-start 预算与创建参数冲突校验；`SandboxHandle` 暴露 `WorkspaceRef` 与 HTTP MCP descriptor，session 由调用方组装并在 `createChat({ workspace, session })` 传入；adapter 由宿主注入，SDK 不 import/动态 import/peer 依赖具体实现；`SandboxManager.snapshot()` 输出脱敏 `SandboxObservation` |
+| `/sandbox` | `src/entries/sandbox.ts` | server-side（Node 22.12+/Bun）；`SandboxAdapter` 契约 + `SandboxManager` 按 `sandboxId` 管理多个 adapter 实例，支持 per-start 预算与创建参数冲突校验；`SandboxHandle` 暴露 `WorkspaceRef` 与 HTTP MCP descriptor，session 由调用方组装并在 `createChat({ workspace, session })` 传入；宿主注入 adapter，可选用本入口导出的 `createPeriSandboxAdapter()` 启动 Rust 二进制；`SandboxManager.snapshot()` 输出脱敏 `SandboxObservation` |
 | `/observe` | `src/entries/observe.ts`、`src/contracts/observability.ts` | 只读轮询快照：`observeBackend({ chats, sandboxes? })` 组合 `ChatManager.observe()` 与 `SandboxManager.snapshot()`，按 MCP endpoint 匹配 sandbox，输出 Agent/Chat/Sandbox 状态、安全 endpoint 与 totals；不启动实例、不改变状态、不新增存储；入口只依赖结构类型，不 import 具体 sandbox 实现 |
 | `/openui` | `src/openui/index.ts` | 轻量门面：围栏切分、主题桥与共享类型 |
 | `/openui/renderer` | `src/openui/renderer.tsx` | `OpenUIProgram`；重出口，消费端应懒加载 |
@@ -34,7 +34,7 @@
 4. `agent` 可依赖 `contracts`/`payload`/`state`/`transport`/`util`，不得依赖 `chat`/`view`。
 5. `chat` 可依赖 `contracts`/`payload`/`state`/`transport`/`agent`/`util`，不得依赖 `view`。
 6. `view` 可依赖 `contracts`/`payload`/`state`/`sync`/`transport`/`util`，不得依赖 `chat`/`agent`。
-7. `sandbox` 只由 `entries/sandbox.ts` 引用；`types.ts` 定义 `SandboxAdapter`/`SandboxAdapterInstance` 契约与错误码，`manager.ts` 持有按 `sandboxId` 的 handle 表、解析 per-start 参数与预算、校验已有 handle 的创建参数冲突（`adapterOptions` 稳定 JSON 比较）并聚合 `closeAll`，`handle.ts` 持有一个 adapter 实例的生命周期、预算执行、loopback/workspace 校验、token 脱敏与 MCP descriptor，不接收 session；SDK 不 import、不动态 import、也不声明具体 adapter 的 peer 依赖，主入口、`/portable`、`/view` 不得包含 `peri-sandbox`、`@anthropic-ai/sandbox-runtime` 或 `better-sqlite3`。
+7. `sandbox` 只由 `entries/sandbox.ts` 引用；`types.ts` 定义 `SandboxAdapter`/`SandboxAdapterInstance` 契约与错误码，`manager.ts` 持有按 `sandboxId` 的 handle 表、解析 per-start 参数与预算、校验已有 handle 的创建参数冲突（`adapterOptions` 稳定 JSON 比较）并聚合 `closeAll`，`handle.ts` 持有一个 adapter 实例的生命周期、预算执行、loopback/workspace 校验、token 脱敏与 MCP descriptor，不接收 session；`createPeriSandboxAdapter()` 通过子进程协议接入 [Rust 本地实例](../design/67-sandbox-instance.md)。主入口、`/portable`、`/view` 不得包含 `peri-sandbox`、`@anthropic-ai/sandbox-runtime` 或 `better-sqlite3`。
 8. `entries` 可依赖所有层；任何模块不得依赖 `entries`。
 
 ## 控制面
@@ -66,7 +66,7 @@
 | 交互 | `src/agent/{interaction-broker,ask-user-question}.ts`、`src/contracts/interaction.ts` | 权限/elicitation/AskUserQuestion 的 ACP 反向请求与回答；turn 结束用安全默认收敛 |
 | MCP over ACP | `src/agent/acp-mcp-bridge.ts`、`src/contracts/acp.ts` | `acp` 声明走反向 `mcp/message`；直接实例单次借用，跨激活必须用工厂；owned 实例由激活关闭 |
 | 载荷 | `src/state/tool-payloads.ts`、`src/chat/payload-access.ts`、`src/payload/reader.ts` | 内容寻址引用、inline/单项/会话预算、`readPayload` 字节与 JSON 校验；错误码 `unauthorized`/`unavailable`/`too_large`/`integrity_error`/`aborted`/`transport_error` |
-| 沙箱 | `src/sandbox/types.ts`、`src/sandbox/manager.ts`、`src/sandbox/handle.ts` | `SandboxAdapter`：宿主注入的 `start({sandboxId, signal, options})` 与可选 `deleteData(sandboxId)`；`SandboxManager`：handle 表、生成 `sbx_<32 hex>`、per-start 覆盖 `adapterOptions`/`serverName`/`startupTimeoutMs`/`stopTimeoutMs`、已有 handle 显式参数冲突返回 `conflict`、`closeAll` 聚合失败；`SandboxHandle`：单实例状态机、start/stop/close（先 `instance.close()` 再可选 `deleteData`）、per-start `signal` 仅作用于本次启动、预算执行、`WorkspaceRef`/loopback 校验、token 脱敏与 `mcpServer()` descriptor（`workspace` 另行读取）；manager 不接收 session，也不持有具体 sandbox 实现细节 |
+| 沙箱 | `src/sandbox/types.ts`、`src/sandbox/manager.ts`、`src/sandbox/handle.ts`、`src/sandbox/native.ts` | `SandboxAdapter`：宿主注入的 `start({sandboxId, signal, startupTimeoutMs, stopTimeoutMs, options})` 与可选 `deleteData(sandboxId, stopTimeoutMs?)`；`SandboxManager`：handle 表、生成 `sbx_<32 hex>`、per-start 覆盖 `adapterOptions`/`serverName`/`startupTimeoutMs`/`stopTimeoutMs`、已有 handle 显式参数冲突返回 `conflict`、`closeAll` 聚合失败；`SandboxHandle`：单实例状态机、可选的子进程退出通知、start/stop/close（先 `instance.close()` 再可选 `deleteData`）、per-start `signal` 仅作用于本次启动、预算执行、`WorkspaceRef`/loopback 校验、token 脱敏与 `mcpServer()` descriptor（`workspace` 另行读取）；manager 不接收 session，也不持有具体 sandbox 实现细节 |
 
 ## 展示与同步
 
@@ -82,7 +82,8 @@
 
 ## 验证入口
 
-- `bun run typecheck`：`tsc --noEmit` + demo tsconfig + `tsconfig.type-tests.json`（仅包含 `tests/sandbox-adapter-compat.test.ts` 的跨包类型兼容检查）；该文件通过 devDependency `peri-sandbox: file:../peri-sandbox` 读取其 `dist` 类型，需先在 `npm-packages/peri-sandbox` 执行 `bun run build`。
+- `bun run typecheck` 检查 SDK、demo 和类型测试。SDK 自身构建无需准备其他沙箱 npm 包。
+- 仓库根运行 `mise run test:sandbox-sdk`。[本地沙箱验收](../verification/peri-sandbox-native-v1.md) 记录如何指定 Rust 二进制，单独复跑 SDK 与真实进程的联测。
 - `bun test tests test`：单元/行为测试；`test/` 覆盖执行准入、Session 关闭/启动与 SessionOwnership。
 - `bun run test`：先 `bun run build`（唯一 TS 构建）再全量测试。
 - 关键回归：`tests/chat-{action,manager,binding,actions,close-bounded,view,replica,document,instance-factory}.test.ts`、`tests/view-registry.test.ts`、`tests/peri-instance.test.ts`、`tests/history-pagination.test.ts`、`tests/acp-mcp-lifecycle.test.ts`、`tests/postgres-storage.test.ts`。

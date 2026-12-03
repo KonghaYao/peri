@@ -31,12 +31,22 @@ pub(crate) fn prepare_layout(
         ))
     })?;
     check_directory(&layout.sandbox_root, root)?;
-    check_directory(&layout.workspace, root)?;
+    let managed = layout.workspace.starts_with(root);
+    if managed {
+        check_directory(&layout.workspace, root)?;
+    } else if root.starts_with(&layout.workspace)
+        || !crate::config::inspect_sandboxes_root(&layout.workspace)?.exists
+        || layout.workspace.canonicalize().ok().as_ref() != Some(&layout.workspace)
+    {
+        return Err(conflict("invalid external workspace".to_owned()));
+    }
     check_directory(&layout.home, root)?;
     check_directory(&layout.policy, root)?;
 
     create_private_dir(&layout.sandbox_root)?;
-    create_private_dir(&layout.workspace)?;
+    if managed {
+        create_private_dir(&layout.workspace)?;
+    }
     create_private_dir(&layout.home)?;
     create_private_dir(&layout.home.join(".config"))?;
     create_private_dir(&layout.home.join(".git-template"))?;

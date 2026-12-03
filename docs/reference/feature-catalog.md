@@ -183,7 +183,7 @@
 | F-SDK-007 | L3 | SDK 数据库；持久事实与运行句柄分离 | [契约](../design/44-sdk-chat.md) |
 | F-PLATFORM-001 | L3 | WASM 运行（已退役）；复用同一 Harness 与协议语义 | [退役记录](../reference/wasm-host-ecosystem.md) |
 | F-PLATFORM-002 | L3 | WASM 执行环境身份（已退役）；宿主实例与会话身份分离 | [退役记录](../reference/wasm-host-ecosystem.md) |
-| F-PLATFORM-003 | L3 | Sandbox 启动；显式工作区和运行策略 | [契约](../design/67-sandbox-instance.md) |
+| F-PLATFORM-003 | L3 | Rust Sandbox 本地启动、SDK 工作区绑定与托管运行策略 | [契约](../design/67-sandbox-instance.md) |
 | F-PLATFORM-004 | L3 | 时间适配；wall 与 monotonic 边界分离 | [契约](../design/28-time-runtime.md) |
 | F-PLATFORM-005 | L3 | JS Runtime；脚本能力不直接持有业务权威 | [契约](../standards/architecture-contracts.md#arc-workflow-rpc-001) |
 | F-PLATFORM-006 | L3 | 遥测；Langfuse 消费观测事实不控制执行 | [契约](../design/01-architecture.md) |

@@ -28,12 +28,13 @@ use peri_process::ProcessTree;
 use rmcp::model::ProtocolVersion;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
+use tokio_util::sync::CancellationToken;
 
 use crate::errors::ErrorCode;
 use crate::lifecycle::fs_guard;
 use crate::lifecycle::launch::{
-    apply_launch_environment, layout_for, plan_for, LaunchPlan, SandboxLayout, SrtRuntime,
-    SystemdLimits,
+    apply_launch_environment, layout_for, plan_for, plan_with_layout, LaunchPlan, SandboxLayout,
+    SrtRuntime, SystemdLimits,
 };
 use crate::lifecycle::policy;
 use crate::lifecycle::provider::ProviderKind;
@@ -377,8 +378,56 @@ impl ProcessLauncher {
         spec: WorkerSpec,
         #[cfg(target_os = "linux")] vault: Option<crate::vault::launch::Setup>,
     ) -> Result<LaunchedWorker, LaunchError> {
-        let plan = self.plan(&spec)?;
-        let layout = layout_for(plan.provider, &spec)?;
+        let layout = layout_for(self.provider, &spec)?;
+        self.start_in_layout(
+            spec,
+            layout,
+            None,
+            CancellationToken::new(),
+            #[cfg(target_os = "linux")]
+            vault,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn start_local(
+        &self,
+        spec: WorkerSpec,
+        workspace: PathBuf,
+        unit_prefix: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<LaunchedWorker, LaunchError> {
+        let mut layout = layout_for(self.provider, &spec)?;
+        layout.workspace = workspace;
+        self.start_in_layout(
+            spec,
+            layout,
+            unit_prefix,
+            cancel,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .await
+    }
+
+    async fn start_in_layout(
+        &self,
+        spec: WorkerSpec,
+        layout: SandboxLayout,
+        unit_prefix: Option<&str>,
+        cancel: CancellationToken,
+        #[cfg(target_os = "linux")] vault: Option<crate::vault::launch::Setup>,
+    ) -> Result<LaunchedWorker, LaunchError> {
+        let plan = plan_with_layout(
+            self.provider,
+            &spec,
+            &self.executable,
+            self.srt.as_ref(),
+            &self.limits,
+            &layout,
+            unit_prefix,
+        )?;
         let require_supervisor_exit = self.srt.as_ref().is_some_and(SrtRuntime::is_embedded);
         #[cfg(target_os = "linux")]
         if vault.is_some()
@@ -427,6 +476,10 @@ impl ProcessLauncher {
             LaunchError::start_failed(format!("cannot prepare the worker process tree: {error}"))
         })?;
         tree.prepare(&mut command);
+        let cancelled = || LaunchError::start_failed("worker launch cancelled");
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
         let mut child = command.spawn().map_err(|error| {
             LaunchError::start_failed(format!(
                 "cannot spawn the worker {}: {error}",
@@ -462,50 +515,35 @@ impl ProcessLauncher {
         // worker 的 stdio 交给 rmcp 上游代理；外层固定 2026-07-28。
         let proxy = UpstreamProxy::new("workspace")
             .with_downstream_protocol_version(ProtocolVersion::V_2026_07_28);
-        let connection = match proxy
-            .connect_upstream::<
-                _,
-                std::io::Error,
-                rmcp::transport::async_rw::TransportAdapterAsyncRW,
-            >((stdout, stdin), self.startup_timeout)
-            .await
-        {
+        let connect = proxy.connect_upstream::<
+            _,
+            std::io::Error,
+            rmcp::transport::async_rw::TransportAdapterAsyncRW,
+        >((stdout, stdin), self.startup_timeout);
+        let connected = tokio::select! {
+            _ = cancel.cancelled() => Err(cancelled()),
+            result = connect => result.map_err(|error| connect_error(error, self.startup_timeout)),
+        };
+        let connection = match connected {
             Ok(connection) => connection,
-            Err(error) => {
-                return Err(abandon(
-                    child,
-                    tree,
-                    require_supervisor_exit,
-                    connect_error(error, self.startup_timeout),
-                )
-                .await);
-            }
+            Err(error) => return Err(abandon(child, tree, require_supervisor_exit, error).await),
         };
         let peer = connection.peer().clone();
-        let tools = match tokio::time::timeout(self.startup_timeout, peer.list_tools(None)).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => {
+        let listed = tokio::select! {
+            _ = cancel.cancelled() => Err(cancelled()),
+            result = tokio::time::timeout(self.startup_timeout, peer.list_tools(None)) => match result {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(error)) => Err(LaunchError::backend_exited(format!("worker tools/list failed: {error}"))),
+                Err(_) => Err(LaunchError::start_failed(format!(
+                    "worker did not answer tools/list within {} ms", self.startup_timeout.as_millis()
+                ))),
+            },
+        };
+        let tools = match listed {
+            Ok(result) => result,
+            Err(error) => {
                 connection.shutdown();
-                return Err(abandon(
-                    child,
-                    tree,
-                    require_supervisor_exit,
-                    LaunchError::backend_exited(format!("worker tools/list failed: {error}")),
-                )
-                .await);
-            }
-            Err(_) => {
-                connection.shutdown();
-                return Err(abandon(
-                    child,
-                    tree,
-                    require_supervisor_exit,
-                    LaunchError::start_failed(format!(
-                        "worker did not answer tools/list within {} ms",
-                        self.startup_timeout.as_millis()
-                    )),
-                )
-                .await);
+                return Err(abandon(child, tree, require_supervisor_exit, error).await);
             }
         };
         let server = worker_server_info(&peer);

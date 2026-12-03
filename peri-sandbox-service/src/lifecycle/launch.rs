@@ -278,12 +278,35 @@ pub fn plan_for(
     srt: Option<&SrtRuntime>,
     limits: &SystemdLimits,
 ) -> Result<LaunchPlan, LaunchError> {
+    let layout = layout_for(provider, spec)?;
+    plan_with_layout(
+        provider,
+        spec,
+        worker_executable,
+        srt,
+        limits,
+        &layout,
+        None,
+    )
+}
+
+/// Local instances may attach a caller-owned workspace outside the managed
+/// directory. Keep home, temporary files and policy anchored to the latter.
+pub(super) fn plan_with_layout(
+    provider: ProviderKind,
+    spec: &WorkerSpec,
+    worker_executable: &Path,
+    srt: Option<&SrtRuntime>,
+    limits: &SystemdLimits,
+    layout: &SandboxLayout,
+    unit_prefix: Option<&str>,
+) -> Result<LaunchPlan, LaunchError> {
     if provider == ProviderKind::Direct {
         return Ok(LaunchPlan {
             provider,
             program: worker_executable.to_path_buf(),
-            args: worker_args(&spec.workspace_path),
-            current_dir: spec.workspace_path.clone(),
+            args: worker_args(&layout.workspace),
+            current_dir: layout.workspace.clone(),
             env: None,
         });
     }
@@ -293,19 +316,18 @@ pub fn plan_for(
             provider.as_str()
         ))
     })?;
-    let layout = layout_for(provider, spec)?;
     match provider {
         ProviderKind::MacosProcessGroup | ProviderKind::LinuxProcessGroup => Ok(LaunchPlan {
             provider,
             program: srt.cli().to_path_buf(),
-            args: srt_args(srt, &layout, worker_executable),
+            args: srt_args(srt, layout, worker_executable),
             current_dir: layout.sandbox_root.clone(),
-            env: Some(srt_environment(provider, &layout, worker_executable)),
+            env: Some(srt_environment(provider, layout, worker_executable)),
         }),
         ProviderKind::SystemdUserUnit => Ok(LaunchPlan {
             provider,
             program: PathBuf::from("systemd-run"),
-            args: systemd_args(spec, &layout, worker_executable, srt, limits),
+            args: systemd_args(spec, layout, worker_executable, srt, limits, unit_prefix),
             current_dir: layout.sandbox_root.clone(),
             // `systemd-run` 自己需要用户的 session 环境；沙箱内层由 `env -i` 固定。
             env: None,
@@ -413,7 +435,11 @@ fn developer_dir() -> Option<OsString> {
 /// systemd unit 名：`peri-sbx-<sandboxId>-<runId>.service`。
 #[must_use]
 pub fn systemd_unit(sandbox_id: &str, run_id: &str) -> String {
-    format!("{SYSTEMD_UNIT_PREFIX}{sandbox_id}-{run_id}.service")
+    named_unit(SYSTEMD_UNIT_PREFIX, sandbox_id, run_id)
+}
+
+fn named_unit(prefix: &str, sandbox_id: &str, run_id: &str) -> String {
+    format!("{prefix}{sandbox_id}-{run_id}.service")
 }
 
 /// transient unit 的固定属性（Bun `transientUnitProperties`）。
@@ -451,6 +477,7 @@ fn systemd_args(
     worker_executable: &Path,
     srt: &SrtRuntime,
     limits: &SystemdLimits,
+    unit_prefix: Option<&str>,
 ) -> Vec<OsString> {
     let runtime_dir = worker_executable
         .parent()
@@ -463,7 +490,11 @@ fn systemd_args(
         OsString::from("--quiet"),
         OsString::from(format!(
             "--unit={}",
-            systemd_unit(&spec.sandbox_id, &spec.run_id)
+            named_unit(
+                unit_prefix.unwrap_or(SYSTEMD_UNIT_PREFIX),
+                &spec.sandbox_id,
+                &spec.run_id
+            )
         )),
         OsString::from(format!(
             "--working-directory={}",

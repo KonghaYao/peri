@@ -1,4 +1,4 @@
-import type { WorkspaceRef } from "../workspace/types";
+import type { WorkspaceRef } from "../workspace/types.js";
 
 /**
  * 只读观测快照的公开类型。

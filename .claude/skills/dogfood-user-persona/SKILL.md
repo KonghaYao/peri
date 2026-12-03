@@ -91,17 +91,20 @@ user agent 的任务提示必须包含：
 - 验收报告写到 `.peri/plans/dogfood-report-<date>.md`。`.peri/*` 已被 `.gitignore` 忽略，属工作区产物，不是仓库长期事实源；稳定结论再回写到对应 issue 或文档。
 - 报告至少包含：环境与输入（commit、tarball digest、运行时版本）、第一轮命令与观察、问题分类、修复清单、第二轮重放判定表、`unverified` 项与残余风险。
 
-## 仓库示例：peri-sandbox
+## 仓库示例：SDK 与 Rust 沙箱
 
 ```bash
-# 从全新 clone 开始
-cd npm-packages/peri-sandbox
-bun install
+# 从全新 clone 开始。把二进制和 SDK 分开交给试用者。
+./scripts/cargo-rmcp-patched.sh build --locked -p peri-sandbox
+export PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug:$PATH"
+cd npm-packages/@peri-sdk
+bun install --frozen-lockfile
 bun run build
-npm pack --pack-destination /tmp/peri-sandbox-pack   # prepack 会重建 dist；只生成本地 tarball，不发布
+pack_dir=$(mktemp -d)
+npm pack --pack-destination "$pack_dir"
 ```
 
-- 在全新临时项目里安装该 tarball，按 README 启动 CLI / MCP server；文档写错或缺失本身就是发现项。
+- 在全新临时项目里安装 SDK tarball，确保 Rust `peri-sandbox` 在 PATH 上。按 SDK README 从 `@peri-code/sdk/sandbox` 导入适配器，检查启动、取得工作区、关闭和重新打开。文档写错或缺失本身就是发现项。
 - 早期 `peri-rivet` 与 `agent-builder` 已移除，不得作为演练对象。
 - 禁止 `npm publish`，禁止 `git push`。
 

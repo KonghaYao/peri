@@ -313,9 +313,8 @@ describe("SandboxManager", () => {
 
     const handle = await manager.start({ sandboxId: SANDBOX_ID });
 
-    expect(adapter.starts).toEqual([
-      { sandboxId: SANDBOX_ID, options: { profileName: "manager", nested: { a: 1 } } },
-    ]);
+    expect(adapter.starts).toHaveLength(1);
+    expect(adapter.starts[0]).toMatchObject({ sandboxId: SANDBOX_ID, options });
     expect(handle.sandboxId).toBe(SANDBOX_ID);
   });
 
@@ -334,10 +333,11 @@ describe("SandboxManager", () => {
     const controller = new AbortController();
 
     await manager.start({ sandboxId: SANDBOX_ID, signal: controller.signal });
-    expect(adapter.starts[0]?.signal).toBe(controller.signal);
+    controller.abort();
+    expect(adapter.starts[0]?.signal?.aborted).toBe(true);
 
     await manager.start({ sandboxId: SECOND_ID });
-    expect(adapter.starts[1]?.signal).toBeUndefined();
+    expect(adapter.starts[1]?.signal?.aborted).toBe(false);
   });
 
   test("manager signal is the default for starts and does not participate in conflict checks", async () => {
@@ -345,7 +345,8 @@ describe("SandboxManager", () => {
     const { adapter, manager } = createManager({ signal: managerSignal.signal });
 
     await manager.start({ sandboxId: SANDBOX_ID });
-    expect(adapter.starts[0]?.signal).toBe(managerSignal.signal);
+    managerSignal.abort();
+    expect(adapter.starts[0]?.signal?.aborted).toBe(true);
 
     const other = new AbortController();
     const handle = await manager.start({ sandboxId: SANDBOX_ID, signal: other.signal });
@@ -365,6 +366,7 @@ describe("SandboxManager", () => {
       "start_failed",
     );
     expect(failure.message).toContain("timed out");
+    expect(adapter.starts[0]?.signal?.aborted).toBe(true);
     expect(manager.size).toBe(0);
 
     release();

@@ -4,7 +4,7 @@
 //! 拒绝未知键。旧文件若包含 `periPath` 与 `periSha256`，仍校验字段格式。
 //! 原生 worker 使用服务自身的二进制，因此这两个字段可以省略。
 //!
-//! 默认路径缺失时报告 `absent`。`sandboxesRoot` 只校验形状，原生服务使用
+//! 默认路径缺失时报告 `absent`。`sandboxesRoot` 用于本地单实例，托管服务使用
 //! `PERI_SWARM_SANDBOXES_ROOT` 指定的数据根。
 
 use std::collections::BTreeMap;
@@ -40,7 +40,7 @@ pub struct Profile {
 /// 解析后的 settings。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// 单实例沙箱根（本 crate 不使用，只校验形状）。
+    /// 本地单实例沙箱根。托管服务单独解析部署根。
     pub sandboxes_root: PathBuf,
     /// 默认 profile 名。
     pub default_profile: Option<String>,
@@ -173,7 +173,7 @@ pub fn load_from_value(
     load(&path, value.is_some_and(|value| !value.is_empty()))
 }
 
-fn parse_settings(value: &Value) -> Result<Settings, String> {
+pub(crate) fn parse_settings(value: &Value) -> Result<Settings, String> {
     let object = value
         .as_object()
         .ok_or_else(|| "root must be an object".to_owned())?;
@@ -245,7 +245,7 @@ fn parse_settings(value: &Value) -> Result<Settings, String> {
     })
 }
 
-fn parse_profile(value: &Value) -> Result<Profile, String> {
+pub(crate) fn parse_profile(value: &Value) -> Result<Profile, String> {
     let object = value
         .as_object()
         .ok_or_else(|| "profile must be an object".to_owned())?;

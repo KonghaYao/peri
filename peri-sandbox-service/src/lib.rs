@@ -15,6 +15,8 @@ pub mod errors;
 pub mod files;
 pub mod idle;
 pub mod lifecycle;
+#[cfg(unix)]
+pub mod local;
 pub mod mcp;
 pub mod mcp_start;
 mod paths;

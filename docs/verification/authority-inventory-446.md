@@ -143,9 +143,9 @@
 | `npm-packages/peri-rivet/DESIGN.md`（基线中的历史路径） | 删除 | 试验性 TS 适配层退役（2026-11-22）；Rivet 对接主线归 peri-swarm。 |
 | `npm-packages/peri-rivet/README.md`（基线中的历史路径） | 删除 | 同包随适配层移除（2026-11-22）。 |
 | `npm-packages/peri-rivet/docs/custom-runtime.md`（基线中的历史路径） | 删除 | 同包随适配层移除（2026-11-22）。 |
-| [npm-packages/peri-sandbox/COMPATIBILITY.md](sandbox-compatibility.md) | 保留 | 「Compatibility and validation ledger」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
-| `npm-packages/peri-sandbox/MCP-TOOL-TEST-ISSUES.md`（基线中的历史路径） | 删除 | 旧多实例 daemon 已退役。[2026-10-27 现场原件](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/npm-packages/peri-sandbox/MCP-TOOL-TEST-ISSUES.md) 保留 P3 越界写错误未提示允许目录的观察，现行实现未复核此项。[单实例验证](sandbox-compatibility.md) 记录新接口的实测范围。 |
-| [npm-packages/peri-sandbox/README.md](../../npm-packages/peri-sandbox/README.md) | 保留 | 「peri-sandbox」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
+| [npm-packages/peri-sandbox/COMPATIBILITY.md](sandbox-compatibility.md) | 保留 | 现仅保留为旧 npm 实现的验收记录。 |
+| `npm-packages/peri-sandbox/MCP-TOOL-TEST-ISSUES.md`（基线中的历史路径） | 删除 | 旧多实例 daemon 已退役。[2026-10-27 现场原件](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/npm-packages/peri-sandbox/MCP-TOOL-TEST-ISSUES.md) 保留 P3 越界写错误未提示允许目录的观察，现行实现未复核此项。[单实例验证](sandbox-compatibility.md) 记录当时 TypeScript 接口的实测范围。 |
+| `npm-packages/peri-sandbox/README.md`（基线中的历史路径） | 删除 | 旧 npm 包已移除，当前入口见 [Rust CLI](../../peri-sandbox-service/README.md) 与 [SDK](../../npm-packages/@peri-sdk/README.md)。 |
 | [npm-packages/peri-sandbox/peri-sandbox-design.md](../design/67-sandbox-instance.md) | 保留 | 「peri-sandbox 设计（单实例）」在此次盘点时位于原包，现行正文见本行链接。 |
 | [patches/README.md](../../patches/README.md) | 保留 | 「固定第三方补丁」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [peri-agent/README.md](../../peri-agent/README.md) | 保留 | 「peri-agent」是使用/开发入口；实现事实由其指向的代码与设计核对。 |

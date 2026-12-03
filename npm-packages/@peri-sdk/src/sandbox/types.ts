@@ -1,5 +1,5 @@
-import type { SandboxObservationState } from "../contracts/observability";
-import type { WorkspaceRef } from "../workspace/types";
+import type { SandboxObservationState } from "../contracts/observability.js";
+import type { WorkspaceRef } from "../workspace/types.js";
 
 /**
  * Lifecycle states reported by one {@link SandboxHandle}.
@@ -44,6 +44,9 @@ export class SandboxManagerError extends Error {
 export interface SandboxAdapterStartOptions<TOptions = unknown> {
   sandboxId: string;
   signal?: AbortSignal;
+  /** Explicit host budgets. Omitted values leave native settings in effect. */
+  startupTimeoutMs?: number;
+  stopTimeoutMs?: number;
   options?: TOptions;
 }
 
@@ -68,6 +71,8 @@ export interface SandboxAdapterInstance {
    */
   readonly workspace: WorkspaceRef;
   readonly mcpServer: SandboxMcpHttpConfig;
+  /** Resolves when an externally supervised instance is gone. */
+  readonly exited?: Promise<void>;
   close(): Promise<void>;
 }
 
@@ -80,7 +85,7 @@ export interface SandboxAdapterInstance {
  */
 export interface SandboxAdapter<TOptions = unknown> {
   start(options: SandboxAdapterStartOptions<TOptions>): Promise<SandboxAdapterInstance>;
-  deleteData?(sandboxId: string): Promise<void>;
+  deleteData?(sandboxId: string, stopTimeoutMs?: number): Promise<void>;
 }
 
 /**

@@ -10,7 +10,7 @@
 | [10 Agent 执行循环](10-agent-loop.md) | 输入何时成为历史，异步结果如何继续原会话？ | [收件箱](14-thread-mq.md) · [中断恢复](17-session-durability.md) · [内存与回收](19-resource-lifetimes.md) |
 | [20 工具发现与调用](20-tool-system.md) | 用户选了插件，模型怎样取得并调用对应能力？ | [插件选择](21-plugin-selection.md) · [MCP 准入](22-mcp-admission.md) · [内置路由](23-mcp-builtin-routing.md) |
 | [30 Workflow 编排](30-workflow.md) | 工作流怎样提交、回填、取消和恢复任务？ | [Workflow MCP](31-workflow-mcp.md) · [集成协议](33-workflow-integration.md) |
-| [40 ACP 连接与会话协议](40-acp-protocol.md) | 客户端与宿主怎样协商、重连、审批和关闭？ | [stdio Preview](41-acp-stdio-preview.md) · [宿主 SDK](44-sdk-chat.md) |
+| [40 ACP 连接与会话协议](40-acp-protocol.md) | 客户端与宿主怎样协商、重连、审批和关闭？ | [stdio Preview](41-acp-stdio-preview.md) · [宿主 SDK](44-sdk-chat.md) · [本地沙箱](67-sandbox-instance.md) |
 | [50 TUI 事件与视图](50-tui-data-flow.md) | 用户发出操作后，哪层更新界面，哪层持有事实？ | [对话工作台](51-tui-chat-workbench.md) · [流式 Markdown](53-tui-streaming-markdown.md) |
 | [60 Swarm 托管宿主](60-swarm-host.md) | 同一个 Agent 如何远程运行，资源归谁，断线后如何继续？ | [托管 API](61-swarm-managed-api.md) · [环境](63-swarm-environments.md) · [Vault 运行时](68-sandbox-vault-runtime.md) · [注册表与自动化](62-swarm-registry.md) |
 

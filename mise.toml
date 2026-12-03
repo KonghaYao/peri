@@ -84,6 +84,10 @@ run = "bash scripts/cargo-rmcp-patched.sh nextest run --locked"
 description = "Run workspace doctests"
 run = "bash scripts/cargo-rmcp-patched.sh test --doc --locked"
 
+[tasks."test:sandbox-sdk"]
+description = "Exercise the TypeScript SDK with the native peri-sandbox binary"
+file = "scripts/test-sandbox-sdk.sh"
+
 [tasks.verify]
 description = "Manage background verification (start, read or status)"
 file = "scripts/verify-async.sh"

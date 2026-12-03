@@ -11,7 +11,7 @@ use super::provider::ProviderKind;
 use super::worker::LaunchError;
 use crate::settings::Profile;
 
-const DEFAULT_READ_PATHS: &[&str] = &[
+pub(crate) const DEFAULT_READ_PATHS: &[&str] = &[
     "/usr",
     "/bin",
     "/sbin",
@@ -26,7 +26,7 @@ const DEFAULT_READ_PATHS: &[&str] = &[
     "/etc",
     "/Applications/Xcode.app",
 ];
-const DEFAULT_DOMAINS: &[&str] = &[
+pub(crate) const DEFAULT_DOMAINS: &[&str] = &[
     "github.com",
     "api.github.com",
     "codeload.github.com",

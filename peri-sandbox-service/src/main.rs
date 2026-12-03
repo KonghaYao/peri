@@ -5,8 +5,7 @@
 //! 二次进入。`mcp-start` 是 worker 的隐藏入口（固定 Workspace 能力 + stdio），
 //! 由 `direct` launcher 用 `current_exe()` 拉起。
 //!
-//! 退出码：`serve`/`doctor` 失败 1（`doctor` 自检不通过同为 1，与 Bun `cli.ts`
-//! 一致），用法错误与未实现入口 2；`mcp-start` 运行期失败 1。
+//! 服务自检失败与运行期失败退出 1；未知命令退出 2。
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
@@ -27,6 +26,13 @@ use peri_sandbox::mcp_start;
 use tokio_util::sync::CancellationToken;
 
 const USAGE: &str = "用法：
+  peri-sandbox init [--settings PATH] [--sandboxes-root ABS]
+  peri-sandbox run [--stdio] [--sandbox-id ID | --session-key KEY] [--workspace ABS]
+      [--settings PATH] [--sandboxes-root ABS] [--profile NAME | --profile-json JSON]
+      [--port N] [--startup-timeout-ms N] [--stop-timeout-ms N] [--bash-calls N]
+      [--min-free-bytes N] [--disabled-srt]
+  peri-sandbox delete (--sandbox-id ID | --session-key KEY) [--settings PATH] [--sandboxes-root ABS]
+  peri-sandbox doctor --local [--settings PATH] [--sandboxes-root ABS] [--disabled-srt]
   peri-sandbox serve  [--disabled-srt]  启动普通 TCP 服务
   peri-sandbox doctor [--disabled-srt]  打印宿主与配置自检 JSON
   peri-sandbox import-bindings [--disabled-srt]  停机导入旧目录登记
@@ -68,10 +74,32 @@ fn main() -> ExitCode {
     if command == OsStr::new(SRT_SECCOMP_FLAG) {
         return run_srt([argv0, command].into_iter().chain(args));
     }
+    let args: Vec<_> = args.collect();
+    if args
+        .iter()
+        .any(|arg| matches!(arg.to_str(), Some("--help" | "-h")))
+    {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let local_doctor = command == OsStr::new("doctor")
+        && args.iter().any(|arg| {
+            matches!(
+                arg.to_str(),
+                Some("--local" | "--settings" | "--sandboxes-root")
+            )
+        });
+    if matches!(command.to_str(), Some("init" | "run" | "delete")) || local_doctor {
+        #[cfg(unix)]
+        return local(command.to_str().expect("known command"), args);
+        #[cfg(not(unix))]
+        return failed(&"local sandbox requires Unix");
+    }
     if ["serve", "doctor", "import-bindings"]
         .iter()
         .any(|name| command == OsStr::new(name))
     {
+        let mut args = args.into_iter();
         let disabled_srt = match (args.next(), args.next()) {
             (None, None) => false,
             (Some(flag), None) if flag == OsStr::new("--disabled-srt") => true,
@@ -91,6 +119,33 @@ fn main() -> ExitCode {
         command.to_string_lossy()
     );
     ExitCode::from(2)
+}
+
+#[cfg(unix)]
+#[tokio::main(flavor = "current_thread")]
+async fn local(command: &str, args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    // The SDK reserves stdout for one ready frame. Only opt into worker
+    // diagnostics, even when the host also enables verbose HTTP tracing.
+    if std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|value| value.parse::<tracing_subscriber::filter::Targets>().ok())
+        .is_some_and(|targets| targets.would_enable("peri_sandbox::worker", &tracing::Level::DEBUG))
+    {
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter("off,peri_sandbox::worker=debug")
+            .try_init();
+    }
+    match peri_sandbox::local::execute(command, args, shutdown_signal()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({"code":error.code().as_str(), "message":error.message()})
+            );
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_srt(args: impl IntoIterator<Item = OsString>) -> ExitCode {

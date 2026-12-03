@@ -36,55 +36,69 @@ impl McpProxy {
         expected: Option<&str>,
     ) -> Response {
         let guard = self.manager.begin_request(logical_env_id);
-        let (parts, body) = request.into_parts();
         let Some(backend) = self.manager.mcp_backend_for(logical_env_id, expected) else {
             return crate::v1::Problem::not_ready().into_response();
         };
 
-        let declared = parts
-            .headers
-            .get(header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<usize>().ok());
-        if declared.is_some_and(|declared| declared > MAX_REQUEST_BYTES) {
-            return proxy_error_response(ProxyError::RequestTooLarge);
-        }
-        let bytes = match read_body(body).await {
-            Ok(bytes) => bytes,
-            Err(error) => return proxy_error_response(error),
-        };
-
-        if !backend.is_available() {
-            return SwarmError::new(
-                ErrorCode::McpUnavailable,
-                "sandbox MCP upstream is unavailable.",
-            )
-            .into_response();
-        }
-
-        if let Ok(payload) = serde_json::from_slice::<Value>(&bytes) {
-            observe_payload(&backend, &payload);
-            if let Some(listen) = subscription::parse_listen(&payload) {
-                let response = subscription::open(&backend, listen).await;
-                return finish(response, guard, backend);
-            }
-        }
-
-        let inner = build_inner_request(
-            parts.method,
-            &parts.headers,
-            backend.inner_token(),
-            Some(bytes),
-        );
-        let mut response = backend.handle_http(inner).await;
-        if response.status() == StatusCode::ACCEPTED {
-            response.headers_mut().insert(
-                "mcp-protocol-version",
-                HeaderValue::from_static(MCP_PROTOCOL_VERSION),
-            );
-        }
-        finish(response, guard, backend)
+        forward(backend, request, guard, |_| Ok(())).await
     }
+}
+
+/// Share the worker transport, subscription semantics and stream bounds.
+/// Only the caller owns admission policy and the request's lifetime guard.
+pub(crate) async fn forward(
+    backend: Arc<SandboxMcp>,
+    request: Request,
+    guard: impl Send + 'static,
+    admit: impl FnOnce(&Value) -> Result<(), StatusCode> + Send,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let declared = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok());
+    if declared.is_some_and(|declared| declared > MAX_REQUEST_BYTES) {
+        return proxy_error_response(ProxyError::RequestTooLarge);
+    }
+    let bytes = match read_body(body).await {
+        Ok(bytes) => bytes,
+        Err(error) => return proxy_error_response(error),
+    };
+
+    if !backend.is_available() {
+        return SwarmError::new(
+            ErrorCode::McpUnavailable,
+            "sandbox MCP upstream is unavailable.",
+        )
+        .into_response();
+    }
+
+    if let Ok(payload) = serde_json::from_slice::<Value>(&bytes) {
+        if let Err(status) = admit(&payload) {
+            return status.into_response();
+        }
+        observe_payload(&backend, &payload);
+        if let Some(listen) = subscription::parse_listen(&payload) {
+            let response = subscription::open(&backend, listen).await;
+            return finish(response, guard, backend);
+        }
+    }
+
+    let inner = build_inner_request(
+        parts.method,
+        &parts.headers,
+        backend.inner_token(),
+        Some(bytes),
+    );
+    let mut response = backend.handle_http(inner).await;
+    if response.status() == StatusCode::ACCEPTED {
+        response.headers_mut().insert(
+            "mcp-protocol-version",
+            HeaderValue::from_static(MCP_PROTOCOL_VERSION),
+        );
+    }
+    finish(response, guard, backend)
 }
 
 fn observe_payload(backend: &SandboxMcp, payload: &Value) {
