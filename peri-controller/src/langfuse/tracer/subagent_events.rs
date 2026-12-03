@@ -282,6 +282,7 @@ impl LangfuseTracer {
             version: Some(VERSION.to_string()),
             environment: None,
             session_id: Some(self.session_id.clone()),
+            ..Default::default()
         };
         let event = IngestionEvent::ObservationCreate {
             id: new_uuid(),

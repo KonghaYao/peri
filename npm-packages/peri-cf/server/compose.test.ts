@@ -154,6 +154,8 @@ describe("chatManagerOptions", () => {
     process.env.LANGFUSE_SECRET_KEY = "sk-test";
     process.env.LANGFUSE_BASE_URL = "https://langfuse.example.com";
     process.env.LANGFUSE_TRACE_SAMPLING = "0.25";
+    process.env.LANGFUSE_METADATA = '{"team":"core"}';
+    process.env.LANGFUSE_TAGS = "prod,beta";
     process.env.LANGFUSE_TRACING = "true";
     process.env.PERI_SERVER_SECRET = "must-not-leak";
     const logged = spyOn(console, "error").mockImplementation(() => {});
@@ -168,6 +170,8 @@ describe("chatManagerOptions", () => {
         LANGFUSE_SECRET_KEY: "sk-test",
         LANGFUSE_BASE_URL: "https://langfuse.example.com",
         LANGFUSE_TRACE_SAMPLING: "0.25",
+        LANGFUSE_METADATA: '{"team":"core"}',
+        LANGFUSE_TAGS: "prod,beta",
       });
 
       const diagnostic = new Error("runtime startup failed");

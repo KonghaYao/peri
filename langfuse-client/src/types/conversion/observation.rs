@@ -1,10 +1,11 @@
 use super::{
-    append_common_obs_attrs, build_span, build_status, span_head, CommonAttrs, EventView,
-    LangfuseError, OtlpSink,
+    append_common_obs_attrs, append_trace_attrs, build_span, build_status, span_head, CommonAttrs,
+    EventView, LangfuseError, OtlpSink,
 };
 use crate::types::{EventBody, ObservationBody, SpanBody};
 
-/// span-create → OTLP span；属性顺序：type、公共观测属性、session、status_message。
+/// span-create → OTLP span；属性顺序：type、公共观测属性、session、status_message、
+/// trace 级自定义属性。
 pub(super) fn span_create(
     body: &SpanBody,
     timestamp: &str,
@@ -38,13 +39,18 @@ pub(super) fn span_create(
     if let Some(message) = body.status_message.as_deref() {
         sink.attr_str("langfuse.observation.status_message", message)?;
     }
+    append_trace_attrs(
+        sink,
+        body.trace_metadata.as_ref(),
+        body.trace_tags.as_deref(),
+    )?;
     sink.end_span(build_status(
         body.level.as_ref(),
         body.status_message.as_deref(),
     ))
 }
 
-/// event-create → OTLP span；没有 end time 与会话属性（与基线一致）。
+/// event-create → OTLP span；没有 end time 与会话属性（与基线一致），末尾复制 trace 级属性。
 pub(super) fn event_create(
     body: &EventBody,
     timestamp: &str,
@@ -71,6 +77,11 @@ pub(super) fn event_create(
             version: body.version.as_ref(),
             environment: body.environment.as_ref(),
         },
+    )?;
+    append_trace_attrs(
+        sink,
+        body.trace_metadata.as_ref(),
+        body.trace_tags.as_deref(),
     )?;
     sink.end_span(build_status(
         body.level.as_ref(),
@@ -118,6 +129,11 @@ pub(super) fn observation_create(
     if let Some(session_id) = body.session_id.as_deref() {
         sink.attr_str("langfuse.session.id", session_id)?;
     }
+    append_trace_attrs(
+        sink,
+        body.trace_metadata.as_ref(),
+        body.trace_tags.as_deref(),
+    )?;
     sink.end_span(build_status(
         body.level.as_ref(),
         body.status_message.as_deref(),

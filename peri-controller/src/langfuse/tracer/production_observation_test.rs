@@ -576,8 +576,9 @@ fn read_http_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
     Some(body)
 }
 
-/// OTLP span 视图：名称与字符串属性。
+/// OTLP span 视图：trace 身份、名称与字符串属性。
 pub(super) struct SpanView {
+    pub(super) trace_id: String,
     pub(super) name: String,
     pub(super) attributes: HashMap<String, String>,
 }
@@ -595,6 +596,10 @@ fn collect_spans(value: &serde_json::Value, spans: &mut Vec<SpanView>) {
             let name = object.get("name").and_then(|value| value.as_str());
             let attributes = object.get("attributes").and_then(|value| value.as_array());
             if let (Some(name), Some(attributes)) = (name, attributes) {
+                let trace_id = object
+                    .get("traceId")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default();
                 let mut map = HashMap::new();
                 for attribute in attributes {
                     let key = attribute.get("key").and_then(|value| value.as_str());
@@ -607,6 +612,7 @@ fn collect_spans(value: &serde_json::Value, spans: &mut Vec<SpanView>) {
                     }
                 }
                 spans.push(SpanView {
+                    trace_id: trace_id.to_string(),
                     name: name.to_string(),
                     attributes: map,
                 });
@@ -626,6 +632,14 @@ fn collect_spans(value: &serde_json::Value, spans: &mut Vec<SpanView>) {
 
 /// 真实部署 session：捕获端点 + 有界内存路径（无暂存），冻结/编码/HTTP 全走产品实现。
 pub(super) async fn capture_session(server: &CaptureServer) -> Arc<dyn LangfuseSessionLike> {
+    capture_session_with_config(server, LangfuseConfig::default()).await
+}
+
+/// 同上，但允许调用方补充 trace 级 metadata/tags 等配置；传输相关字段仍固定为可核对形式。
+pub(super) async fn capture_session_with_config(
+    server: &CaptureServer,
+    config: LangfuseConfig,
+) -> Arc<dyn LangfuseSessionLike> {
     let config = LangfuseConfig {
         public_key: Some("pk-capture".into()),
         secret_key: Some("sk-capture".into()),
@@ -634,7 +648,7 @@ pub(super) async fn capture_session(server: &CaptureServer) -> Arc<dyn LangfuseS
         // 未压缩 OTLP JSON 才能逐字段核对冻结字节；暂存关闭时部署只用内存快照。
         compression: LangfuseCompression::None,
         spool_enabled: false,
-        ..Default::default()
+        ..config
     };
     Arc::new(
         LangfuseSession::new(config, "session-observation".into(), None)

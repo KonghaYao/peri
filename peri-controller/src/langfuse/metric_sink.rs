@@ -59,6 +59,7 @@ impl MetricsSink for LangfuseMetricsSink {
             version: Some(VERSION.to_string()),
             environment: None,
             parent_observation_id,
+            ..Default::default()
         };
         let ingestion_event = IngestionEvent::EventCreate {
             id: new_uuid(),

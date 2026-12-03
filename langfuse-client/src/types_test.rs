@@ -41,6 +41,7 @@ fn make_observation_body() -> ObservationBody {
         version: None,
         environment: None,
         session_id: None,
+        ..Default::default()
     }
 }
 
@@ -80,6 +81,100 @@ fn make_event_body() -> EventBody {
         input: Some(serde_json::json!("hello")),
         output: Some(serde_json::json!("world")),
         ..Default::default()
+    }
+}
+
+#[test]
+fn with_trace_attrs_copies_into_every_observation_body() {
+    let metadata =
+        std::collections::BTreeMap::from([("team".to_string(), serde_json::json!("core"))]);
+    let tags = vec!["prod".to_string()];
+    let events = [
+        IngestionEvent::SpanCreate {
+            id: "env-span".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            body: make_span_body(),
+            metadata: None,
+        },
+        IngestionEvent::GenerationCreate {
+            id: "env-gen".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            body: make_generation_body(),
+            metadata: None,
+        },
+        IngestionEvent::EventCreate {
+            id: "env-event".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            body: make_event_body(),
+            metadata: None,
+        },
+        IngestionEvent::ObservationCreate {
+            id: "env-obs".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            body: make_observation_body(),
+            metadata: None,
+        },
+    ];
+    for event in events {
+        let decorated = event.with_trace_attrs(&metadata, &tags);
+        let (trace_metadata, trace_tags) = match &decorated {
+            IngestionEvent::SpanCreate { body, .. } => {
+                (body.trace_metadata.clone(), body.trace_tags.clone())
+            }
+            IngestionEvent::GenerationCreate { body, .. } => {
+                (body.trace_metadata.clone(), body.trace_tags.clone())
+            }
+            IngestionEvent::EventCreate { body, .. } => {
+                (body.trace_metadata.clone(), body.trace_tags.clone())
+            }
+            IngestionEvent::ObservationCreate { body, .. } => {
+                (body.trace_metadata.clone(), body.trace_tags.clone())
+            }
+            other => panic!("unexpected decorated event: {other:?}"),
+        };
+        assert_eq!(trace_metadata, Some(serde_json::json!({"team": "core"})));
+        assert_eq!(trace_tags, Some(tags.clone()));
+    }
+}
+
+#[test]
+fn with_trace_attrs_skips_trace_create_and_empty_config() {
+    let metadata =
+        std::collections::BTreeMap::from([("team".to_string(), serde_json::json!("core"))]);
+    let tags = vec!["prod".to_string()];
+    let trace = IngestionEvent::TraceCreate {
+        id: "env-trace".into(),
+        timestamp: "2026-01-01T00:00:00Z".into(),
+        body: make_trace_body(),
+        metadata: None,
+    }
+    .with_trace_attrs(&metadata, &tags);
+    match trace {
+        IngestionEvent::TraceCreate { body, .. } => {
+            assert_eq!(
+                body.metadata, None,
+                "TraceCreate 由 body 自身写入，不重复装饰"
+            );
+            assert_eq!(body.tags, None);
+        }
+        other => panic!("expected TraceCreate, got {other:?}"),
+    }
+
+    let empty_metadata = std::collections::BTreeMap::new();
+    let empty_tags: Vec<String> = Vec::new();
+    let span = IngestionEvent::SpanCreate {
+        id: "env-span".into(),
+        timestamp: "2026-01-01T00:00:00Z".into(),
+        body: make_span_body(),
+        metadata: None,
+    }
+    .with_trace_attrs(&empty_metadata, &empty_tags);
+    match span {
+        IngestionEvent::SpanCreate { body, .. } => {
+            assert_eq!(body.trace_metadata, None, "空配置不得产生空对象");
+            assert_eq!(body.trace_tags, None, "空配置不得产生空数组");
+        }
+        other => panic!("expected SpanCreate, got {other:?}"),
     }
 }
 
