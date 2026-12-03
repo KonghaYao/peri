@@ -3,6 +3,10 @@ name: Peri Sandbox
 # Rust crate `peri-sandbox`（目录 peri-sandbox-service）与 peri-sandbox-protocol。
 # 仅发布二进制（无 Docker / GHCR）。矩阵：linux-x86_64、linux-aarch64、macos-aarch64。
 # 不含 macos-x86_64。tag `peri-sandbox-v*` 汇总为 GitHub Release。
+#
+# 资产命名对齐 mise github backend（与 peri 的 peri-<platform>.tar.gz 同形）：
+#   peri-sandbox-<platform>.tar.gz
+# 消费者：mise use 'github:KonghaYao/peri[matching=peri-sandbox-,version_prefix=peri-sandbox-v]@<ver>'
 
 on:
     push:
@@ -215,14 +219,14 @@ jobs:
             - name: Package binary
               shell: bash
               env:
-                  VERSION: ${{ steps.version.outputs.version }}
                   PLATFORM: ${{ matrix.platform }}
                   TARGET: ${{ matrix.target }}
               run: |
                   mkdir -p dist/package
                   cp "target/${TARGET}/release/peri-sandbox" dist/package/peri-sandbox
                   chmod +x dist/package/peri-sandbox
-                  archive="peri-sandbox-${VERSION}-${PLATFORM}.tar.gz"
+                  # 文件名不含版本号：与 release-agent 的 peri-<platform>.tar.gz 一致，供 mise 按平台选资产。
+                  archive="peri-sandbox-${PLATFORM}.tar.gz"
                   tar -czf "dist/${archive}" -C dist/package peri-sandbox
                   if command -v sha256sum >/dev/null 2>&1; then
                       sha256sum "dist/${archive}" > "dist/${archive}.sha256"
@@ -272,20 +276,24 @@ jobs:
                   draft: false
                   prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
                   body: |
-                      ## peri-sandbox（Rust 二进制）
+                      ## peri-sandbox（Rust 二进制 · mise）
 
                       来自 crate `peri-sandbox`（源码目录 `peri-sandbox-service/`）。**无容器镜像。**
 
-                      | 资产 | 平台 |
-                      | --- | --- |
-                      | `peri-sandbox-<version>-linux-x86_64.tar.gz` | Linux x86_64 |
-                      | `peri-sandbox-<version>-linux-aarch64.tar.gz` | Linux aarch64 |
-                      | `peri-sandbox-<version>-macos-aarch64.tar.gz` | macOS Apple Silicon |
+                      用 [mise](https://mise.jdx.dev/) 安装（与 `github:KonghaYao/peri` / `agent-v*` 同一后端，靠 `matching` + `version_prefix` 区分）：
 
                       ```bash
-                      tar -xzf peri-sandbox-<version>-<platform>.tar.gz
-                      ./peri-sandbox serve
+                      # tag peri-sandbox-v0.2.0 → 版本号 0.2.0
+                      mise use -g 'github:KonghaYao/peri[matching=peri-sandbox-,version_prefix=peri-sandbox-v]@0.2.0'
+                      mise install
+                      peri-sandbox serve
                       ```
+
+                      | 资产 | 平台 |
+                      | --- | --- |
+                      | `peri-sandbox-linux-x86_64.tar.gz` | Linux x86_64 |
+                      | `peri-sandbox-linux-aarch64.tar.gz` | Linux aarch64 |
+                      | `peri-sandbox-macos-aarch64.tar.gz` | macOS Apple Silicon |
 
                       操作说明见 `peri-sandbox-service/README.md`。
               env:
