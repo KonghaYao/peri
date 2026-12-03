@@ -2,19 +2,14 @@
 
 use super::async_trait;
 use super::Arc;
-use super::Duration;
 use super::GoalStatus;
 use super::GoalStore;
 use super::MessageQueue;
 use super::RecoveryControl;
-use super::RecoverySchedule;
 use super::RecoveryTrigger;
 use super::RwLock;
 use super::ThreadGoal;
-
-/// Blocked goal 的默认恢复间隔；装配方经 [`GoalState::with_recovery`] 注入，
-/// 测试可缩短。
-pub(crate) const DEFAULT_GOAL_RECOVERY_INTERVAL: Duration = Duration::from_secs(3 * 60);
+use peri_acp_types::goal::GoalBlockOptions;
 
 /// Goal 快照（只读视图，供 middleware / TUI 读取）
 #[derive(Debug, Clone, Default)]
@@ -58,7 +53,7 @@ pub(super) struct GoalStateInner {
     pub(super) pending_token_delta: u64,
     /// 待 flush 的 time 增量（秒）
     pub(super) pending_time_delta_seconds: u64,
-    /// blocked goal 周期恢复控制（队列与间隔在 GoalState 上）。
+    /// 当前恢复周期的取消与计数状态。
     pub(super) recovery: RecoveryControl,
 }
 
@@ -67,7 +62,7 @@ pub(super) struct GoalStateInner {
 pub struct GoalState {
     pub(super) inner: Arc<RwLock<GoalStateInner>>,
     /// None = 本实例不启用 blocked 自动恢复（单测/无宿主场景）。
-    pub(super) recovery: Option<RecoverySchedule>,
+    pub(super) recovery_queue: Option<MessageQueue>,
 }
 
 impl GoalState {
@@ -78,25 +73,19 @@ impl GoalState {
 
     /// 会话装配入口：为 blocked goal 启用周期恢复。
     ///
-    /// `interval` 为 0 时等同于未启用。恢复提醒投递到 `queue`，经既有
-    /// activation / continuation 通路唤醒 agent。
+    /// 恢复提醒投递到 `queue`，经既有 activation / continuation 通路唤醒 agent。
     pub(crate) fn with_recovery(
         store: Arc<dyn GoalStore>,
         thread_id: String,
         queue: MessageQueue,
-        interval: Duration,
     ) -> Self {
-        Self::with_schedule(
-            store,
-            thread_id,
-            Some(RecoverySchedule::new(queue, interval)),
-        )
+        Self::with_schedule(store, thread_id, Some(queue))
     }
 
     pub(super) fn with_schedule(
         store: Arc<dyn GoalStore>,
         thread_id: String,
-        recovery: Option<RecoverySchedule>,
+        recovery_queue: Option<MessageQueue>,
     ) -> Self {
         Self {
             inner: Arc::new(RwLock::new(GoalStateInner {
@@ -109,7 +98,7 @@ impl GoalState {
                 pending_time_delta_seconds: 0,
                 recovery: RecoveryControl::default(),
             })),
-            recovery,
+            recovery_queue,
         }
     }
 
@@ -125,11 +114,9 @@ impl GoalState {
             let mut guard = self.inner.write();
             guard.goal = Some(new_goal.clone());
             guard.objective_just_updated = true;
+            guard.recovery.cancel();
             (guard.thread_id.clone(), guard.store.clone())
         };
-
-        // 新 goal 取代旧 goal：旧 blocked 周期的恢复调度立即失效。
-        self.cancel_recovery();
 
         // 短锁：lock 在块作用域结束即释放，store.save 是长操作但不持锁
         if let Err(e) = store.save(&thread_id, new_goal).await {
@@ -144,13 +131,11 @@ impl GoalState {
         let (thread_id, store) = {
             let mut guard = self.inner.write();
             guard.goal = None;
+            guard.recovery.cancel();
             guard.objective_just_updated = false;
             guard.pending_user_message = None;
             (guard.thread_id.clone(), guard.store.clone())
         };
-
-        // goal 已清空：停止未完成的 blocked 恢复调度。
-        self.cancel_recovery();
 
         if let Err(e) = store.delete(&thread_id).await {
             tracing::warn!(error = %e, "GoalState: store delete 失败");
@@ -170,7 +155,7 @@ impl GoalState {
         target: GoalStatus,
         reason: String,
     ) -> Result<(), String> {
-        self.set_status_with_reason_if_current(target, reason, None)
+        self.set_status_with_reason_if_current(target, reason, None, GoalBlockOptions::default())
             .await
     }
 
@@ -180,8 +165,9 @@ impl GoalState {
         target: GoalStatus,
         reason: String,
         expected_goal_id: Option<&str>,
+        options: GoalBlockOptions,
     ) -> Result<(), String> {
-        let (thread_id, store, goal_clone, blocked) = {
+        let (thread_id, store, goal_clone) = {
             let mut guard = self.inner.write();
             let goal = guard
                 .goal
@@ -212,30 +198,25 @@ impl GoalState {
                 goal.blocked_reason = Some(reason.clone());
             }
             let goal_clone = goal.clone();
-            let blocked = matches!(target, GoalStatus::Blocked)
-                .then(|| (goal.goal_id.clone(), reason.clone()));
+            match target {
+                GoalStatus::Blocked => self.start_recovery(
+                    &mut guard.recovery,
+                    &goal_clone.goal_id,
+                    RecoveryTrigger::Blocked { reason, options },
+                ),
+                GoalStatus::Complete => guard.recovery.cancel(),
+                GoalStatus::Active => {}
+            }
             // 终态清零 pending_user_message（终态不需要用户消息）
             if target.is_terminal() {
                 guard.pending_user_message = None;
             }
-            (
-                guard.thread_id.clone(),
-                guard.store.clone(),
-                goal_clone,
-                blocked,
-            )
+            (guard.thread_id.clone(), guard.store.clone(), goal_clone)
         };
 
         // best-effort store 写入（短锁已释放）
         let _ = store.save(&thread_id, goal_clone).await;
 
-        match blocked {
-            Some((goal_id, reason)) => {
-                self.arm_recovery(&goal_id, RecoveryTrigger::Blocked { reason })
-            }
-            None if target == GoalStatus::Complete => self.cancel_recovery(),
-            None => {}
-        }
         Ok(())
     }
 
@@ -367,12 +348,22 @@ impl peri_acp_types::goal::GoalController for GoalState {
             GoalStatus::Complete,
             String::new(),
             Some(expected_goal_id),
+            GoalBlockOptions::default(),
         )
         .await
     }
 
     async fn block_goal(&self, reason: String) -> Result<(), String> {
         self.set_status_with_reason(GoalStatus::Blocked, reason)
+            .await
+    }
+
+    async fn block_goal_with_options(
+        &self,
+        reason: String,
+        options: GoalBlockOptions,
+    ) -> Result<(), String> {
+        self.set_status_with_reason_if_current(GoalStatus::Blocked, reason, None, options)
             .await
     }
 

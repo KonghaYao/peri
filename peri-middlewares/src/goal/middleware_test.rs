@@ -58,7 +58,7 @@ fn make_complete_snapshot() -> GoalViewSnapshot {
     }
 }
 
-/// [回归测试] 后台任务尚未终态时，旧 after_agent 会注入提醒并增长接续次数与紧迫感。
+/// [回归测试] 后台任务尚未终态时，旧 after_agent 会注入提醒并增长接续次数。
 #[tokio::test]
 async fn test_after_agent_background_tasks_suppress_and_resume_goal() {
     use peri_acp_types::tasks::{BgTaskKind, BgTaskRegistration, TaskManager as _};
@@ -119,7 +119,7 @@ async fn test_after_agent_background_tasks_suppress_and_resume_goal() {
                 assert_eq!(
                     mw.pending_rounds.load(Ordering::Relaxed),
                     1,
-                    "紧迫感不应增长"
+                    "提醒轮次不应增长"
                 );
             }
             manager.confirm_external_execution_stopped(&registration);
@@ -157,27 +157,45 @@ async fn test_after_agent_background_tasks_suppress_and_resume_goal() {
                 panic!("必须使用 canonical reminder");
             };
             assert_eq!(reminder.as_reminder().metadata["round"], 2);
-            assert!(reminder.as_reminder().body.contains("must call"));
+            assert!(reminder
+                .as_reminder()
+                .body
+                .contains("first unfinished step"));
         }
     }
 }
 
-#[test]
-fn test_render_steering_escalates() {
-    let r1 = GoalMiddleware::render_steering("目标", 1);
-    assert!(r1.contains("Decide"));
-
-    let r2 = GoalMiddleware::render_steering("目标", 2);
-    assert!(r2.contains("must call"));
-
-    let r3 = GoalMiddleware::render_steering("目标", 3);
-    assert!(r3.contains("Attention"));
-}
-
-#[test]
-fn test_render_steering_contains_objective() {
-    let r = GoalMiddleware::render_steering("完成重构", 1);
-    assert!(r.contains("完成重构"));
+#[tokio::test]
+async fn every_active_round_carries_the_same_task_continuation() {
+    let controller = Arc::new(MockController {
+        snapshot: parking_lot::Mutex::new(make_active_snapshot()),
+        continuation_count: std::sync::atomic::AtomicU64::new(0),
+        recovery_acknowledged: std::sync::atomic::AtomicU64::new(0),
+    });
+    let mw = GoalMiddleware::new(controller, None);
+    let mut state = AgentState::new("/tmp");
+    let output = AgentOutput::new("已更新状态文档", 1);
+    let mut first_body = None;
+    for round in 1..=4 {
+        Middleware::after_agent(&mw, &mut state, &output)
+            .await
+            .unwrap();
+        let messages = state.v2_queue().drain_all_sync();
+        let [message] = messages.as_slice() else {
+            panic!("expected one reminder")
+        };
+        let peri_agent::session::QueuedPayload::SystemReminder(trusted) = &message.payload else {
+            panic!("expected canonical reminder");
+        };
+        let reminder = trusted.as_reminder();
+        assert_eq!(reminder.metadata["round"], round);
+        assert!(reminder.body.contains("测试目标"));
+        assert!(reminder.body.contains("advance any other authorized work"));
+        assert_eq!(
+            &reminder.body,
+            first_body.get_or_insert_with(|| reminder.body.clone())
+        );
+    }
 }
 
 /// **防漂移不变量**：Goal 面与 MCP 能力面**按构造解耦**，故它**不是** builtin 关闭集
@@ -332,11 +350,7 @@ async fn test_after_agent_terminal_重置_pending_rounds() {
         .await
         .unwrap();
     assert_eq!(r1.block_continue.as_deref(), Some("goal_active"));
-    // v1 MessageQueue 已删除；round1 紧迫感直接由 render_steering(1) 校验
-    let round1_urgency: String = GoalMiddleware::render_steering("测试目标", 1)
-        .lines()
-        .filter(|l| l.contains("Decide") || l.contains("must call") || l.contains("Attention"))
-        .collect();
+    assert_eq!(mw.pending_rounds.load(Ordering::Relaxed), 1);
 
     // 转入终态（Complete）
     {
@@ -346,6 +360,7 @@ async fn test_after_agent_terminal_重置_pending_rounds() {
         .await
         .unwrap();
     assert!(r2.block_continue.is_none(), "终态时不应 block_continue");
+    assert_eq!(mw.pending_rounds.load(Ordering::Relaxed), 0);
 
     // 重新 active：pending_rounds 应已重置，从 round 1 重新开始
     {
@@ -355,16 +370,7 @@ async fn test_after_agent_terminal_重置_pending_rounds() {
         .await
         .unwrap();
     assert_eq!(r3.block_continue.as_deref(), Some("goal_active"));
-    // v1 MessageQueue 已删除；round3 紧迫感直接由 render_steering(1) 校验
-    let round3_urgency: String = GoalMiddleware::render_steering("测试目标", 1)
-        .lines()
-        .filter(|l| l.contains("Decide") || l.contains("must call") || l.contains("Attention"))
-        .collect();
-
-    assert_eq!(
-        round1_urgency, round3_urgency,
-        "终态后重新 active 应从 round 1 开始（递增紧迫感计数器已重置）"
-    );
+    assert_eq!(mw.pending_rounds.load(Ordering::Relaxed), 1);
 
     // 验证 queue 累积：两次 active（r1 / r3）各 push 1 条 Defer，r2 终态不 push
     let drained_msg = state.v2_queue().drain_all_sync();

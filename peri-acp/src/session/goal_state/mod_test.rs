@@ -1,6 +1,6 @@
 use crate::session::goal_state::goal_state::GoalState;
-use peri_acp_types::goal::GoalStatus;
 use peri_acp_types::goal::InMemoryGoalStore;
+use peri_acp_types::goal::{GoalBlockOptions, GoalRetryMinutes, GoalStatus};
 use peri_acp_types::session::{
     MessageKind, MessageQueue, MessageSource, QueuedMessage, QueuedPayload,
 };
@@ -14,34 +14,36 @@ fn make_state() -> GoalState {
     )
 }
 
-fn make_recovery_state(interval: Duration) -> (GoalState, MessageQueue) {
+fn make_recovery_state() -> (GoalState, MessageQueue) {
     let queue = MessageQueue::new();
     let state = GoalState::with_recovery(
         Arc::new(InMemoryGoalStore::new()),
         "recovery-thread".to_string(),
         queue.clone(),
-        interval,
     );
     (state, queue)
 }
 
-/// 等待调度器投递下一条 goal recovery 消息（测试用短间隔）。
+/// Virtual time skips even the longest production interval.
 async fn next_recovery(queue: &MessageQueue) -> QueuedMessage {
-    peri_time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let Some(message) = queue
-                .drain_all_async()
-                .await
-                .into_iter()
-                .find(|message| message.source == MessageSource::GoalSteering)
-            {
-                return message;
-            }
-            peri_time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("等待 blocked goal 恢复提醒超时")
+    peri_time::timeout(Duration::from_secs(121 * 60), queue.await_wake())
+        .await
+        .unwrap();
+    let mut messages = queue.drain_all_async().await;
+    assert_eq!(messages.len(), 1);
+    let message = messages.pop().unwrap();
+    assert_eq!(message.source, MessageSource::GoalSteering);
+    message
+}
+
+async fn recovery_at(queue: &MessageQueue, minutes: u64) -> QueuedMessage {
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(60_000 * minutes - 1)).await;
+    tokio::task::yield_now().await;
+    assert!(queue.is_empty().await.unwrap(), "early recovery");
+    peri_time::timeout(Duration::from_millis(2), next_recovery(queue))
+        .await
+        .expect("missing scheduled recovery")
 }
 
 #[tokio::test]
@@ -361,9 +363,9 @@ async fn test_goal_controller_terminal_cannot_transition() {
 
 // ---- blocked goal 周期恢复 ----
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_blocked_goal_reopens_and_enqueues_recovery_reminder() {
-    let (state, queue) = make_recovery_state(Duration::from_millis(30));
+    let (state, queue) = make_recovery_state();
     state.create_goal("恢复网络任务".to_string()).await.unwrap();
     state
         .block_goal("network outage".to_string())
@@ -371,7 +373,7 @@ async fn test_blocked_goal_reopens_and_enqueues_recovery_reminder() {
         .unwrap();
     assert_eq!(state.snapshot().status, Some(GoalStatus::Blocked));
 
-    let message = next_recovery(&queue).await;
+    let message = recovery_at(&queue, 15).await;
 
     let snap = state.snapshot();
     assert_eq!(snap.status, Some(GoalStatus::Active), "恢复尝试应重开 goal");
@@ -388,18 +390,25 @@ async fn test_blocked_goal_reopens_and_enqueues_recovery_reminder() {
     assert_eq!(reminder.kind, "recovery");
     assert!(reminder.body.contains("network outage"));
     assert!(reminder.body.contains("恢复网络任务"));
+    assert!(reminder.body.contains("retry interval: 15 minutes"));
+    assert!(reminder
+        .body
+        .contains("Previously reported blocker: \"network outage\""));
+    assert!(!reminder.body.contains("Suggested check"));
+    assert_eq!(reminder.metadata["retry_after_minutes"], 15);
     assert_eq!(reminder.metadata["recovery_attempt"], 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_recovery_repeats_until_acknowledged() {
-    let (state, queue) = make_recovery_state(Duration::from_millis(30));
+    let (state, queue) = make_recovery_state();
     state.create_goal("持续阻断".to_string()).await.unwrap();
     state.block_goal("provider down".to_string()).await.unwrap();
 
     let first = next_recovery(&queue).await;
-    // 第一轮唤醒未被确认（模拟模型调用仍失败）：下一周期必须投递新消息。
-    let second = next_recovery(&queue).await;
+    // A provider error on a blocked wake keeps this episode's chosen interval.
+    GoalController::recover_after_error(&state, "model_error").await;
+    let second = recovery_at(&queue, 15).await;
     let first = match &first.payload {
         QueuedPayload::SystemReminder(reminder) => reminder.as_reminder().metadata
             ["recovery_attempt"]
@@ -418,7 +427,7 @@ async fn test_recovery_repeats_until_acknowledged() {
     assert_eq!(second, 2, "未确认时必须继续按周期重试");
 
     GoalController::acknowledge_recovery(&state).await;
-    peri_time::sleep(Duration::from_millis(120)).await;
+    peri_time::sleep(Duration::from_secs(121 * 60)).await;
     assert!(
         queue.is_empty().await.expect("test MQ len"),
         "确认恢复后不应再投递提醒"
@@ -426,14 +435,14 @@ async fn test_recovery_repeats_until_acknowledged() {
     assert_eq!(state.snapshot().status, Some(GoalStatus::Active));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_clear_stops_recovery_schedule() {
-    let (state, queue) = make_recovery_state(Duration::from_millis(20));
+    let (state, queue) = make_recovery_state();
     state.create_goal("放弃目标".to_string()).await.unwrap();
     state.block_goal("缺权限".to_string()).await.unwrap();
     state.clear().await.unwrap();
 
-    peri_time::sleep(Duration::from_millis(100)).await;
+    peri_time::sleep(Duration::from_secs(121 * 60)).await;
     assert!(
         queue.is_empty().await.expect("test MQ len"),
         "clear 后不得继续恢复"
@@ -441,15 +450,15 @@ async fn test_clear_stops_recovery_schedule() {
     assert!(state.snapshot().objective.is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_complete_after_recovery_stops_schedule() {
-    let (state, queue) = make_recovery_state(Duration::from_millis(20));
+    let (state, queue) = make_recovery_state();
     state.create_goal("完成任务".to_string()).await.unwrap();
     state.block_goal("网络中断".to_string()).await.unwrap();
     next_recovery(&queue).await;
     state.complete_goal().await.unwrap();
 
-    peri_time::sleep(Duration::from_millis(100)).await;
+    peri_time::sleep(Duration::from_secs(121 * 60)).await;
     assert!(
         queue.is_empty().await.expect("test MQ len"),
         "complete 后不得继续恢复"
@@ -468,16 +477,16 @@ async fn test_blocked_goal_still_rejects_public_transition_to_active() {
     assert!(!state.snapshot().has_active_goal());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_active_goal_error_schedules_recovery_after_interval() {
-    let (state, queue) = make_recovery_state(Duration::from_millis(30));
+    let (state, queue) = make_recovery_state();
     state
         .create_goal("从模型错误恢复".to_string())
         .await
         .unwrap();
 
     GoalController::recover_after_error(&state, "model_error").await;
-    let message = next_recovery(&queue).await;
+    let message = recovery_at(&queue, 3).await;
 
     assert_eq!(state.snapshot().status, Some(GoalStatus::Active));
     let QueuedPayload::SystemReminder(reminder) = &message.payload else {
@@ -485,14 +494,22 @@ async fn test_active_goal_error_schedules_recovery_after_interval() {
     };
     let reminder = reminder.as_reminder();
     assert_eq!(reminder.metadata["trigger"], "turn_error");
+    assert_eq!(reminder.metadata["retry_after_minutes"], 3);
+    assert!(reminder.body.contains("retry interval: 3 minutes"));
     assert_eq!(reminder.metadata["trigger_reason"], "model_error");
     assert!(reminder.body.contains("previous turn ended with an error"));
     assert!(reminder.body.contains("从模型错误恢复"));
+    assert!(reminder
+        .body
+        .contains("check its last result or the affected resource"));
+    assert!(reminder
+        .body
+        .contains("resume at the first unfinished step"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_error_recovery_is_idempotent_within_one_episode() {
-    let (state, queue) = make_recovery_state(Duration::from_millis(30));
+    let (state, queue) = make_recovery_state();
     state.create_goal("幂等恢复".to_string()).await.unwrap();
 
     // run_on_error 与终态分类可能对同一失败各调用一次；不得重置周期。
@@ -506,38 +523,38 @@ async fn test_error_recovery_is_idempotent_within_one_episode() {
     assert_eq!(reminder.as_reminder().metadata["recovery_attempt"], 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_error_recovery_not_armed_for_terminal_goal() {
-    let (state, queue) = make_recovery_state(Duration::from_millis(20));
+    let (state, queue) = make_recovery_state();
     state.create_goal("已完成".to_string()).await.unwrap();
     state.complete_goal().await.unwrap();
 
     GoalController::recover_after_error(&state, "model_error").await;
-    peri_time::sleep(Duration::from_millis(80)).await;
+    peri_time::sleep(Duration::from_secs(121 * 60)).await;
     assert!(
         queue.is_empty().await.expect("test MQ len"),
         "终态 goal 不应安排恢复"
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_acknowledge_stops_error_recovery() {
-    let (state, queue) = make_recovery_state(Duration::from_millis(20));
+    let (state, queue) = make_recovery_state();
     state.create_goal("错误后恢复".to_string()).await.unwrap();
     GoalController::recover_after_error(&state, "model_error").await;
     next_recovery(&queue).await;
 
     GoalController::acknowledge_recovery(&state).await;
-    peri_time::sleep(Duration::from_millis(100)).await;
+    peri_time::sleep(Duration::from_secs(121 * 60)).await;
     assert!(
         queue.is_empty().await.expect("test MQ len"),
         "成功 turn 确认后不得继续错误重试"
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_long_block_reason_is_bounded_in_recovery_reminder() {
-    let (state, queue) = make_recovery_state(Duration::from_millis(20));
+    let (state, queue) = make_recovery_state();
     state.create_goal("长原因目标".to_string()).await.unwrap();
     state.block_goal("x".repeat(20_000)).await.unwrap();
 
@@ -548,6 +565,76 @@ async fn test_long_block_reason_is_bounded_in_recovery_reminder() {
     let body = &reminder.as_reminder().body;
     assert!(body.chars().count() < 6_000, "恢复提醒必须限制原因长度");
     assert!(body.contains('…'), "截断必须显式标记");
+}
+
+#[tokio::test(start_paused = true)]
+async fn reblock_replaces_the_previous_interval_and_hint() {
+    let (state, queue) = make_recovery_state();
+    state.create_goal("Ship the report".into()).await.unwrap();
+    for (minutes, hint) in [
+        (3_u64, "Check the draft"),
+        (120, "Read receipt 42 then publish"),
+    ] {
+        state
+            .block_goal_with_options(
+                "Awaiting review".into(),
+                GoalBlockOptions {
+                    retry_after_minutes: GoalRetryMinutes::try_from(minutes).unwrap(),
+                    resume_hint: Some(hint.into()),
+                },
+            )
+            .await
+            .unwrap();
+        let message = recovery_at(&queue, minutes).await;
+        let QueuedPayload::SystemReminder(reminder) = message.payload else {
+            panic!("expected reminder")
+        };
+        let reminder = reminder.as_reminder();
+        assert!(reminder
+            .body
+            .contains(&format!("retry interval: {minutes} minutes")));
+        assert!(reminder
+            .body
+            .contains(&format!("recorded at block time: \"{hint}\"")));
+        assert_eq!(reminder.metadata["retry_after_minutes"], minutes);
+        assert_eq!(reminder.metadata["recovery_attempt"], 1);
+        if minutes == 120 {
+            assert!(!reminder.body.contains("Check the draft"));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacing_a_blocked_goal_discards_its_scheduled_wake() {
+    let (state, queue) = make_recovery_state();
+    state.create_goal("Old goal".into()).await.unwrap();
+    state.block_goal("Old blocker".into()).await.unwrap();
+    state.set_goal("New goal".into(), None).await.unwrap();
+    peri_time::sleep(Duration::from_secs(121 * 60)).await;
+    assert!(queue.is_empty().await.unwrap());
+    assert_eq!(state.snapshot().status, Some(GoalStatus::Active));
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_quoted_recovery_fields_fit_the_canonical_wire_budget() {
+    let (state, queue) = make_recovery_state();
+    state.create_goal("\"".repeat(100_000)).await.unwrap();
+    state
+        .block_goal_with_options(
+            "\"".repeat(20_000),
+            GoalBlockOptions {
+                resume_hint: Some("\"".repeat(20_000)),
+                ..GoalBlockOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let message = next_recovery(&queue).await;
+    let QueuedPayload::SystemReminder(reminder) = message.payload else {
+        panic!("expected reminder")
+    };
+    assert!(reminder.as_reminder().body.contains('…'));
+    peri_acp_types::system_reminder::encode_system_reminder(&reminder).unwrap();
 }
 
 // ---- complete_goal_if_current：身份 CAS ----

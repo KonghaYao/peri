@@ -1,5 +1,6 @@
 use super::{json, Arc, BaseMessage, GoalTool};
 use async_trait::async_trait;
+use peri_acp_types::goal::GoalBlockOptions;
 use peri_agent::goal::{GoalController, GoalStatus, GoalViewSnapshot};
 use peri_agent::tools::BaseTool as _;
 use peri_agent::tools::ToolContext;
@@ -21,6 +22,7 @@ struct MockController {
     next_id: std::sync::atomic::AtomicU64,
     /// `complete_goal_if_current` 收到的身份（按调用顺序记录）。
     checked_goal_ids: parking_lot::Mutex<Vec<String>>,
+    last_block: parking_lot::Mutex<Option<(String, GoalBlockOptions)>>,
 }
 
 impl MockController {
@@ -29,6 +31,7 @@ impl MockController {
             goal: parking_lot::Mutex::new(None),
             next_id: std::sync::atomic::AtomicU64::new(1),
             checked_goal_ids: parking_lot::Mutex::new(Vec::new()),
+            last_block: parking_lot::Mutex::new(None),
         }
     }
 
@@ -103,6 +106,16 @@ impl GoalController for MockController {
         Ok(())
     }
 
+    async fn block_goal_with_options(
+        &self,
+        reason: String,
+        options: GoalBlockOptions,
+    ) -> Result<(), String> {
+        self.block_goal(reason.clone()).await?;
+        *self.last_block.lock() = Some((reason, options));
+        Ok(())
+    }
+
     async fn clear_goal(&self) -> Result<(), String> {
         *self.goal.lock() = None;
         Ok(())
@@ -165,8 +178,8 @@ async fn test_goal_get_no_goal() {
 
 #[tokio::test]
 async fn test_goal_block() {
-    let controller = Arc::new(MockController::new()) as Arc<dyn GoalController>;
-    let tool = GoalTool::new(controller, None);
+    let controller = Arc::new(MockController::new());
+    let tool = GoalTool::new(controller.clone(), None);
 
     // 先 create
     tool.invoke(
@@ -184,6 +197,79 @@ async fn test_goal_block() {
         .await
         .unwrap();
     assert!(result.contains("blocked"));
+    assert!(result.contains("15 minutes"));
+    let guard = controller.last_block.lock();
+    let (_, options) = guard.as_ref().unwrap();
+    assert_eq!(options.retry_after_minutes.get(), 15);
+    assert!(options.resume_hint.is_none());
+}
+
+#[tokio::test]
+async fn block_passes_the_selected_interval_and_resume_hint_to_the_controller() {
+    let hint = "Check read access to batch D, then verify its rows.";
+    for minutes in [3, 30, 120] {
+        let controller = Arc::new(MockController::new());
+        controller
+            .create_goal("Check all batches".into())
+            .await
+            .unwrap();
+        let tool = GoalTool::new(controller.clone(), None);
+        let result = tool
+            .invoke(
+                json!({
+                    "action": "block", "reason": "Awaiting access",
+                    "retry_after_minutes": minutes, "resume_hint": hint
+                }),
+                ToolContext::new(&[], "."),
+            )
+            .await
+            .unwrap();
+        let guard = controller.last_block.lock();
+        let (reason, options) = guard.as_ref().unwrap();
+        assert_eq!(reason, "Awaiting access");
+        assert_eq!(options.retry_after_minutes.get(), minutes);
+        assert_eq!(options.resume_hint.as_deref(), Some(hint));
+        assert!(result.contains(&format!("{minutes} minutes")));
+    }
+}
+
+#[tokio::test]
+async fn invalid_block_options_leave_the_goal_active() {
+    let controller = Arc::new(MockController::new());
+    controller
+        .create_goal("Check all batches".into())
+        .await
+        .unwrap();
+    let tool = GoalTool::new(controller.clone(), None);
+    for (key, values) in [
+        (
+            "retry_after_minutes",
+            vec![
+                json!(-1),
+                json!(2),
+                json!(121),
+                json!(3.5),
+                json!("15"),
+                json!(null),
+            ],
+        ),
+        (
+            "resume_hint",
+            vec![json!(""), json!("  "), json!(true), json!(null)],
+        ),
+    ] {
+        for value in values {
+            let mut input = json!({"action": "block", "reason": "Awaiting access"});
+            input[key] = value;
+            let err = tool
+                .invoke(input, ToolContext::new(&[], "."))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(key), "{err}");
+            assert_eq!(controller.snapshot().status, Some(GoalStatus::Active));
+            assert!(controller.last_block.lock().is_none());
+        }
+    }
 }
 
 #[tokio::test]
