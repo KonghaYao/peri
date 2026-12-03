@@ -253,3 +253,110 @@ fn test_long_table_emits_one_line_per_row_without_full_table_buffer() {
     assert!(text(&lines[3]).contains("0"));
     assert!(text(&lines[lines.len() - 2]).contains(&(rows - 1).to_string()));
 }
+
+/// 渲染表格并返回每行的纯文本。
+///
+/// 同时断言：内容行（表头/数据行）不得出现残留的横线字形。逐行渲染复用同一个
+/// 行缓冲，窄列放不下宽字符时 `render_cell_line` 提前返回；若不复位，上一行
+/// 边框或分隔线的 `─` 会留在该单元格里，显示为 `│ ─ │`。
+fn render_table_text(md: &str, width: usize) -> Vec<String> {
+    use ratatui_kit::components::{ComponentTheme, TableTheme};
+
+    let segments = super::parse_markdown(md, width, Palette::default(), TEST_BASE_FG);
+    let data = segments
+        .iter()
+        .find_map(|segment| match segment {
+            MarkdownSegment::Table(data) => Some(data),
+            _ => None,
+        })
+        .expect("应解析出 Table segment");
+    let theme = TableTheme::from_palette(&Palette::default());
+    let rendered: Vec<String> = super::table_data_to_lines(data, &theme, width)
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        })
+        .collect();
+
+    for (i, line) in rendered.iter().enumerate() {
+        let is_rule = line.starts_with('┌') || line.starts_with('├') || line.starts_with('└');
+        if !is_rule {
+            assert!(
+                !line.contains('─'),
+                "第 {i} 行单元格残留上一行字形: {line:?}"
+            );
+        }
+    }
+    rendered
+}
+
+#[test]
+fn test_narrow_cells_with_cjk_clear_row_buffer_8_cols_width_40() {
+    // 8 列 CJK 表在 40 宽下兜底缩放把每列压到 1，双宽字符放不进单元格。
+    // 旧实现整表 Buffer 的空白单元格在这里必须是空格，而不是上一行的边框。
+    let mut md = String::from("|");
+    for i in 0..8 {
+        md.push_str(&format!(" 列{i} |"));
+    }
+    md.push_str("\n|");
+    for _ in 0..8 {
+        md.push_str("---|");
+    }
+    md.push('\n');
+    for row in 0..2 {
+        md.push('|');
+        for _ in 0..8 {
+            md.push_str(&format!(" 列{row} |"));
+        }
+        md.push('\n');
+    }
+
+    let rendered = render_table_text(&md, 40);
+    // 尾部空格是单行行缓冲宽 40 的未写列。
+    assert_eq!(
+        rendered,
+        vec![
+            "┌───┬───┬───┬───┬───┬───┬───┬───┐       ",
+            "│   │   │   │   │   │   │   │   │       ",
+            "│ 0 │ 1 │ 2 │ 3 │ 4 │ 5 │ 6 │ 7 │       ",
+            "├───┼───┼───┼───┼───┼───┼───┼───┤       ",
+            "│   │   │   │   │   │   │   │   │       ",
+            "│ 0 │ 0 │ 0 │ 0 │ 0 │ 0 │ 0 │ 0 │       ",
+            "├───┼───┼───┼───┼───┼───┼───┼───┤       ",
+            "│   │   │   │   │   │   │   │   │       ",
+            "│ 1 │ 1 │ 1 │ 1 │ 1 │ 1 │ 1 │ 1 │       ",
+            "└───┴───┴───┴───┴───┴───┴───┴───┘       ",
+        ]
+    );
+}
+
+#[test]
+fn test_narrow_cells_with_cjk_clear_row_buffer_4_cols_width_17() {
+    // 4 列 CJK 表在 17 宽下同样把列宽压到 1；表头首行与数据行首行都必须为空。
+    let md = concat!(
+        "| 列A | 列B | 列C | 列D |\n",
+        "|---|---|---|---|\n",
+        "| 列1 | 列2 | 列3 | 列4 |\n",
+        "| 值1 | 值2 | 值3 | 值4 |\n",
+    );
+
+    let rendered = render_table_text(md, 17);
+    assert_eq!(
+        rendered,
+        vec![
+            "┌───┬───┬───┬───┐",
+            "│   │   │   │   │",
+            "│ A │ B │ C │ D │",
+            "├───┼───┼───┼───┤",
+            "│   │   │   │   │",
+            "│ 1 │ 2 │ 3 │ 4 │",
+            "├───┼───┼───┼───┤",
+            "│   │   │   │   │",
+            "│ 1 │ 2 │ 3 │ 4 │",
+            "└───┴───┴───┴───┘",
+        ]
+    );
+}

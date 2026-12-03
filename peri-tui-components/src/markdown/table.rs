@@ -679,8 +679,12 @@ pub fn table_data_to_lines(
     // Buffer 转换逐字节一致。
     let mut lines = Vec::with_capacity(data.rows.len().saturating_mul(2).saturating_add(4));
     let mut row_buf = Buffer::empty(Rect::new(0, 0, tw, 1));
-    let emit = |lines: &mut Vec<Line<'static>>, row_buf: &Buffer| {
+    // 复用行缓冲：每次转换后重置为空白，等价于旧实现每行独立的 `Buffer::empty`。
+    // 否则窄列放不下宽字符时 `render_cell_line` 提前返回，上一行（边框或分隔线）
+    // 写在单元格里的字形会残留到下一行。
+    let emit = |lines: &mut Vec<Line<'static>>, row_buf: &mut Buffer| {
         lines.push(buffer_row_to_line(row_buf, 0, tw));
+        row_buf.reset();
     };
 
     render_hline(
@@ -694,7 +698,7 @@ pub fn table_data_to_lines(
         theme.border_style,
         1,
     );
-    emit(&mut lines, &row_buf);
+    emit(&mut lines, &mut row_buf);
 
     if !data.headers.is_empty() {
         let row = RenderedRow {
@@ -703,7 +707,7 @@ pub fn table_data_to_lines(
         };
         for li in 0..row.height() {
             render_row_line(&mut row_buf, 0, 0, &row, li, &wa, theme.border_style, 1);
-            emit(&mut lines, &row_buf);
+            emit(&mut lines, &mut row_buf);
         }
         render_hline(
             &mut row_buf,
@@ -716,7 +720,7 @@ pub fn table_data_to_lines(
             theme.border_style,
             1,
         );
-        emit(&mut lines, &row_buf);
+        emit(&mut lines, &mut row_buf);
     }
 
     for (i, source) in data.rows.iter().enumerate() {
@@ -726,7 +730,7 @@ pub fn table_data_to_lines(
         };
         for li in 0..row.height() {
             render_row_line(&mut row_buf, 0, 0, &row, li, &wa, theme.border_style, 1);
-            emit(&mut lines, &row_buf);
+            emit(&mut lines, &mut row_buf);
         }
         // 数据行之间的横向分隔线（最后一行之后不画）
         if i + 1 < data.rows.len() {
@@ -741,7 +745,7 @@ pub fn table_data_to_lines(
                 theme.border_style,
                 1,
             );
-            emit(&mut lines, &row_buf);
+            emit(&mut lines, &mut row_buf);
         }
     }
 
@@ -756,7 +760,7 @@ pub fn table_data_to_lines(
         theme.border_style,
         1,
     );
-    emit(&mut lines, &row_buf);
+    emit(&mut lines, &mut row_buf);
     lines
 }
 

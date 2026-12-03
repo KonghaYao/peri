@@ -23,7 +23,7 @@ Storybook 文档共用 `h_viewport::HorizontalViewport`/`scrollbar::HorizontalBa
 每帧绘制后对整帧 Buffer 剥离一次，主区/面板/弹窗共用，不再有 surface 级剥离 pass。
 启动恢复（`--resume <ID>` / `-c`）在首批消息到达前由 `SESSION_RESTORING` 描述：
 `kit::entry` 进入全屏循环前置位，首个非空 `VIEW_MODELS` 由消息区 effect 清除，
-恢复失败/无可恢复会话或成功但 500 ms 内仍为空时由 startup load 结束路径清除；
+恢复失败/无可恢复会话或成功但 3 秒内仍为空时由 startup load 结束路径清除；
 消息区据此显示「正在恢复会话」而不是欢迎页（`welcome_visible`，回归
 `message_area/mod_test.rs::test_restoring_session_shows_chat_not_welcome`）。
 整页重排（初次发布、reset、主题/宽度变化）在最终视口确定前不按 8 MiB 淘汰：
