@@ -157,11 +157,11 @@ impl MessageQueue {
         }
     }
 
-    /// 仅本 crate 测试：下一次 enqueue 在写入前暂停；返回（进入通知，放行信号）。
+    /// 仅本 crate 测试（且未开 `test-support`）：下一次 enqueue 在写入前暂停。
     ///
-    /// `test-support` 消费者继续用同名公开适配；这里让 `peri-acp-types` 自身的
-    /// #512 回归无需打开 feature。
-    #[cfg(test)]
+    /// 打开 `test-support` 时由同名公开适配提供，避免 `cfg(test)` + feature
+    /// 双开时重复定义。
+    #[cfg(all(test, not(feature = "test-support")))]
     pub(super) fn gate_next_enqueue(
         &self,
     ) -> (
