@@ -1,0 +1,11 @@
+# Mounted in isolation while building the final Debian images.
+[bootstrap.packages]
+"apt:ca-certificates" = "latest"
+"apt:curl" = "latest"
+"apt:tini" = "latest"
+"apt:bash" = { env = ["mini", "sandbox"] }
+"apt:bubblewrap" = { env = "sandbox" }
+"apt:git" = { env = "sandbox" }
+"apt:ripgrep" = { env = "sandbox" }
+"apt:socat" = { env = "sandbox" }
+"apt:openssl" = { env = "vault" }

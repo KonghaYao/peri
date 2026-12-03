@@ -611,7 +611,7 @@ JSON 而不是栈。例如 Peri 5.5.0：
 ```bash
 bun install
 bun run format:check && bun run check && bun run build && bun run test
-bash scripts/macos-acceptance.sh   # Apple Silicon + OrbStack，Linux VM 验收
+mise -E acceptance run sandbox:acceptance   # 在本包目录，Apple Silicon + OrbStack
 ```
 
 `bun run test:mac -- /absolute/settings.json` 与 `bun run test:mac:programmatic` 需要真实的 Peri/SRT。每次构建的兼容性记录随 npm 包提供，安装后可离线读取 `dist/sandbox-compatibility.md`。

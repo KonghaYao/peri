@@ -8,6 +8,8 @@ permissions:
 
 env:
     CARGO_TERM_COLOR: always
+    MISE_ENV: cross
+    MISE_ENABLE_TOOLS: rust,python,cmake,zig
 
 jobs:
     build:
@@ -24,32 +26,22 @@ jobs:
               with:
                   persist-credentials: false
 
-            - name: Install Rust toolchain
-              uses: dtolnay/rust-toolchain@master
-              with:
-                  toolchain: 1.99.0
-                  targets: i686-unknown-linux-musl
+            - name: Set up project tools
+              uses: ./.github/actions/setup-mise
 
-            - name: Install Zig 0.15.2
-              working-directory: ${{ runner.temp }}
-              run: |
-                  curl --fail --location --retry 3 --connect-timeout 30 --max-time 300 \
-                    https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz \
-                    --output zig.tar.xz
-                  echo "02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239  zig.tar.xz" | sha256sum --check
-                  tar -xf zig.tar.xz
-                  echo "${PWD}/zig-x86_64-linux-0.15.2" >> "$GITHUB_PATH"
+            - name: Install target standard library
+              run: rustup target add i686-unknown-linux-musl
 
             - name: Cache Rust build
               uses: Swatinem/rust-cache@v2
               with:
-                  key: manual-i686-musl-zig-0.15.2-zigbuild-0.23.4
+                  key: manual-i686-musl-zigbuild-0.23.4-${{ hashFiles('mise.cross.lock') }}
 
             - name: Install cargo-zigbuild
               run: cargo install cargo-zigbuild --version 0.23.4 --locked
 
             - name: Build static binary
-              run: ./scripts/build-i386.sh
+              run: mise run build:i386
 
             - name: Package binary
               run: |

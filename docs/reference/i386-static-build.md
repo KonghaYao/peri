@@ -16,12 +16,13 @@ Git 不是创建普通目录会话的前置条件：找不到 Git 可执行文�
 
 ## 构建
 
-先安装 Rust、Zig（验证过 0.15.2）与 cargo-zigbuild（0.23.4）：
+在仓库根目录加载交叉编译环境。mise 安装工具链，Cargo 安装 cargo-zigbuild。
 
 ```bash
-cargo install cargo-zigbuild --version 0.23.4 --locked
-rustup target add i686-unknown-linux-musl
-./scripts/build-i386.sh
+mise -E cross install --locked
+mise -E cross exec -- cargo install cargo-zigbuild --version 0.23.4 --locked
+mise -E cross exec -- rustup target add i686-unknown-linux-musl
+mise -E cross run build:i386
 ```
 
 脚本从仓库根目录执行 `cargo zigbuild --locked --release`，仅构建 `peri-tui`
@@ -57,13 +58,12 @@ gh workflow run build-i386.yml --ref <branch-or-tag>
 Docker 的 x86 模拟；模拟结果不等于物理旧 CPU 兼容性验证。
 
 ```bash
-docker build --platform linux/386 -f scripts/i386-smoke.Dockerfile \
-  -t peri-i386-smoke:local scripts
-python3 scripts/test-i386.py
+mise -E cross run smoke:i386:image
+mise -E cross run smoke:i386
 # 不安装 Git 的精简环境也必须通过同一套会话生命周期测试：
-python3 scripts/test-i386.py --image alpine:3.22
+mise -E cross run smoke:i386 -- --image alpine:3.22
 # 或指定产物 / 测试镜像：
-python3 scripts/test-i386.py /absolute/path/to/peri --image peri-i386-smoke:local
+mise -E cross run smoke:i386 -- /absolute/path/to/peri --image peri-i386-smoke:local
 ```
 
 Git 模式的镜像构建需要网络安装 Git/Bash；普通 Alpine 镜像验证 Git 缺失模式。

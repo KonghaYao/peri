@@ -51,6 +51,8 @@ permissions:
 jobs:
     sidecar:
         name: Build workflow sidecar
+        env:
+            MISE_ENABLE_TOOLS: bun,python
         runs-on: ubuntu-24.04
         timeout-minutes: 15
         outputs:
@@ -61,20 +63,14 @@ jobs:
               with:
                   persist-credentials: false
 
-            # 产物字节（bundle 内联了 workflow-engine）决定内容身份，因此 bun 版本
-            # 必须固定：`bun install --frozen-lockfile` 已锁依赖，工具链不固定时
-            # setup-bun 的 latest 会改变 bundle 字节，使已提交的 pin 在发布时才失效。
-            # 升级 bun 属于有意的身份变更：改这里 → 重建 → 同步 WORKFLOW_ENTRY_SHA256。
-            - name: Install Bun
-              uses: oven-sh/setup-bun@v2
-              with:
-                  bun-version: "1.4.5"
+            - name: Set up project tools
+              uses: ./.github/actions/setup-mise
 
             - name: Build and verify sidecar
               id: build
               env:
                   PERI_SIDECAR_FAULT: ${{ inputs.fault }}
-              run: ./scripts/build-workflow-sidecar.sh --out-dir dist/workflow-sidecar
+              run: mise run sidecar:build -- --out-dir dist/workflow-sidecar
 
             - name: Upload sidecar artifact
               if: inputs.upload_artifact

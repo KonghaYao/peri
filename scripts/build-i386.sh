@@ -15,4 +15,4 @@ if [[ -n ${RUSTFLAGS:-} || -n ${CARGO_ENCODED_RUSTFLAGS:-} ]]; then
     exit 2
 fi
 
-cargo zigbuild --locked --release --target i686-unknown-linux-musl -p peri-tui --bin peri
+exec ./scripts/cargo-rmcp-patched.sh zigbuild --locked --release --target i686-unknown-linux-musl -p peri-tui --bin peri

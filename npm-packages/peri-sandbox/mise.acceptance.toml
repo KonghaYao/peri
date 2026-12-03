@@ -1,0 +1,21 @@
+# Standalone fixture copied from macOS to an Ubuntu ARM64 VM.
+[tools]
+jq = { version = "1.8.1", os = ["macos/arm64"] }
+node = { version = "24.22.1", os = ["linux/arm64"] }
+bun = { version = "1.4.3", os = ["linux/arm64"] }
+"github:KonghaYao/peri" = { version = "4.3.2", version_prefix = "agent-v", asset_pattern = "peri-linux-aarch64.tar.gz", os = ["linux/arm64"] }
+
+[bootstrap.packages]
+"brew-cask:orbstack" = { os = "macos/arm64" }
+"apt:bubblewrap" = "latest"
+"apt:build-essential" = "latest"
+"apt:ca-certificates" = "latest"
+"apt:curl" = "latest"
+"apt:ripgrep" = "latest"
+"apt:socat" = "latest"
+"apt:strace" = "latest"
+"apt:xz-utils" = "latest"
+
+[tasks."sandbox:acceptance"]
+description = "Run the package acceptance suite in its isolated OrbStack VM"
+run = "bash scripts/macos-acceptance.sh"

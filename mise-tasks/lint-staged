@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+#MISE description="Run Clippy on staged workspace changes"
+set -euo pipefail
+
+changed_crates="$(bash scripts/changed-crate-args.sh --staged-only --direct-only)" || exit $?
+if [ -z "$changed_crates" ]; then
+  echo "[clippy] 暂存改动未命中任何 workspace crate 或共享构建输入，跳过"
+  exit 0
+fi
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    ./scripts/cargo-rmcp-patched.sh clippy --locked $changed_crates --lib --bins -- -D warnings
+    ;;
+  *)
+    ./scripts/cargo-rmcp-patched.sh clippy --locked $changed_crates --all-targets -- -D warnings
+    ;;
+esac

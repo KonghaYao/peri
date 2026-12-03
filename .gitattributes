@@ -1,1 +1,2 @@
 patches/*.patch whitespace=-blank-at-eol
+mise-tasks/* text eol=lf

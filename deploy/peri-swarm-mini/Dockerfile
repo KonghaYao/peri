@@ -1,109 +1,62 @@
+# syntax=docker/dockerfile:1
 # peri-swarm-mini: one container for a single-node gateway.
 #
 #   * peri-swarm gateway (local Mini scheduler and PostgreSQL stores)
-#   * PostgreSQL 18 through the external `pgx` CLI (installed from npm via
+#   * PostgreSQL 18 through the external `pgx` CLI (installed by
 #     mise at build time; PostgreSQL and pg_search are downloaded on first
 #     start into the data volume)
 #
 # Build from the repository root:
 #   docker build -f deploy/peri-swarm-mini/Dockerfile -t peri-swarm-mini:local .
 
-ARG RUST_IMAGE=rust:1.99.0-bookworm
+ARG RUST_IMAGE=debian:bookworm
 ARG RUNTIME_IMAGE=debian:trixie-slim
 # ---------------------------------------------------------------------------
 # Gateway binary. Same patched dependency set as deploy/images/Dockerfile.
 # ---------------------------------------------------------------------------
+FROM ghcr.io/jdx/mise:2026.12.1@sha256:df1e7a7765524120a3a86ae2902181f2fa0eccdc302622c83676714ab4ce2c1c AS mise
+
 FROM ${RUST_IMAGE} AS build-peri-swarm
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        cmake \
-        curl \
-        git \
-        python3 \
-        patch \
-        pkg-config \
-    && rm -rf /var/lib/apt/lists/*
-
+COPY --from=mise /usr/local/bin/mise /usr/local/bin/mise
+ENV CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup \
+    MISE_ENABLE_TOOLS=rust,python,cmake MISE_TRUSTED_CONFIG_PATHS=/src
 WORKDIR /src
+COPY mise.toml mise.lock rust-toolchain.toml ./
+RUN --mount=type=bind,source=deploy/images/apt.conf,target=/etc/apt/apt.conf.d/99peri \
+    mise -y bootstrap packages apply --manager apt \
+    && rm -rf /var/lib/apt/lists/* \
+    && mise install --locked
 COPY . .
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    ./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features \
+    mise exec -- ./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features \
     && mkdir -p /out \
     && cp target/release/peri-swarm /out/
 
 # ---------------------------------------------------------------------------
-# pgx: the upstream PostgreSQL runner.
-#
-# pgx is an external tool, not part of the gateway, and its binary carries no
-# PostgreSQL archive. On first start it downloads PostgreSQL 18 and the
-# pg_search extension and caches them under $HOME/.theseus, which lives on the
-# data volume. Only the native pgx binary is copied into the runtime image;
-# node and mise stay in this stage.
-#
-# The installer is downloaded to a file and then executed, so a truncated or
-# replaced download is not piped straight into a shell.
+# pgx's native release is shared with bare-metal installs. Only the verified
+# executable goes into the gateway image. PostgreSQL is fetched on first use.
 # ---------------------------------------------------------------------------
 FROM debian:trixie-slim AS build-pgx
-
-ARG MISE_VERSION=2026.10.2
-
-ENV MISE_VERSION="${MISE_VERSION}" \
-    MISE_DATA_DIR=/opt/mise/data \
-    MISE_CONFIG_DIR=/opt/mise/config \
-    MISE_CACHE_DIR=/opt/mise/cache \
-    MISE_INSTALL_PATH=/opt/mise/bin/mise \
-    MISE_YES=1
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        xz-utils \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL --retry 3 -o /tmp/mise-install.sh https://mise.run \
-    && sh /tmp/mise-install.sh \
-    && rm -f /tmp/mise-install.sh \
-    && "${MISE_INSTALL_PATH}" --version
-
-# Pin the tool set here instead of copying mise.toml: the stage only needs the
-# npm backend and its node runtime, not the bare-metal tool set.
-RUN "${MISE_INSTALL_PATH}" use -g node@22 \
-    && "${MISE_INSTALL_PATH}" use -g "npm:@usecontextlayer/pgx@0.3.0"
-
-# mise's npm backend installs with lifecycle scripts disabled, so the package
-# postinstall has not fetched the platform binary yet. Running the shim once
-# performs that lazy install into <package>/node_modules/.bin_real.
-RUN "${MISE_INSTALL_PATH}" exec -- pgx --help >/dev/null
-
-# The npm backend exposes .bin/pgx as a node shim and keeps the executable
-# itself under .bin_real/. Copy that file, so the runtime image needs neither
-# node nor mise.
-RUN set -eu; \
-    binary="$(find "${MISE_DATA_DIR}" -path '*/.bin_real/pgx' | head -n 1)"; \
-    if [ ! -f "$binary" ]; then \
-        echo "pgx native binary not found under ${MISE_DATA_DIR}" >&2; \
-        exit 1; \
-    fi; \
-    mkdir -p /out; \
-    install -m 0755 "$binary" /out/pgx; \
-    /out/pgx --help >/dev/null
+COPY --from=mise /usr/local/bin/mise /usr/local/bin/mise
+COPY --from=mise /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+WORKDIR /tools
+COPY deploy/peri-swarm-mini/mise.toml deploy/peri-swarm-mini/mise.lock ./
+RUN mise trust && mise install --locked \
+    && install -Dm0755 "$(mise which pgx)" /out/pgx \
+    && /out/pgx --help >/dev/null
 
 # ---------------------------------------------------------------------------
 # Runtime: one container, one user.
 # ---------------------------------------------------------------------------
 FROM ${RUNTIME_IMAGE} AS peri-swarm-mini
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        bash \
-        ca-certificates \
-        curl \
-        tini \
+RUN --mount=from=mise,source=/usr/local/bin/mise,target=/usr/local/bin/mise \
+    --mount=type=bind,source=deploy/images/mise.toml,target=/etc/mise/config.toml \
+    --mount=type=bind,source=deploy/images/apt.conf,target=/etc/apt/apt.conf.d/99peri \
+    mise -y -E mini bootstrap packages apply --manager apt \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 peri \
     && useradd --uid 10001 --gid 10001 --home-dir /var/lib/peri-swarm-mini \

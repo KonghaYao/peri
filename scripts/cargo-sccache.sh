@@ -13,8 +13,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if ! command -v sccache >/dev/null 2>&1; then
     cat >&2 <<'EOF'
 cargo-sccache.sh: sccache is not on PATH.
-  macOS:  brew install sccache
-  other:  cargo install sccache --locked
+  Run mise run cargo:cached -- <cargo arguments> to install and use the project version.
 Or run scripts/cargo-rmcp-patched.sh without the wrapper.
 EOF
     exit 1

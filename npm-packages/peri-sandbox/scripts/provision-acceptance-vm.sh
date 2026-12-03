@@ -8,42 +8,34 @@ fi
 umask 077
 source_dir="$HOME/peri-sandbox-source"
 runtime=/opt/peri-runtime
-node_version=24.22.1
-bun_version=1.4.3
 peri_hash=323a8e491a26e71be93a4e129ef60b18c7a53098b7bf252a5f309affe3af36c1
 cd "$source_dir"
 staging=$(mktemp -d)
 trap 'rm -rf "$staging"' EXIT
 
-sudo -n apt-get update
-sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y bubblewrap curl ca-certificates ripgrep socat build-essential xz-utils strace
+# A fresh OrbStack guest needs mise itself before it can read the fixture.
+export PATH="$HOME/.local/bin:$PATH"
+if ! command -v mise >/dev/null; then
+  curl -fsSL --retry 3 https://mise.run -o "$staging/install-mise.sh"
+  MISE_VERSION=2026.12.1 MISE_INSTALL_PATH="$HOME/.local/bin/mise" sh "$staging/install-mise.sh"
+fi
 for path in "$runtime" /srv/peri /srv/peri/sandboxes; do
   if [[ -L "$path" ]]; then echo "Refusing symlinked acceptance path: $path" >&2; exit 1; fi
 done
 sudo -n install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$runtime" "$runtime/bin"
-if [[ ! -x "$runtime/node/bin/node" || $("$runtime/node/bin/node" --version) != "v$node_version" ]]; then
-  curl -fLS --retry 3 "https://nodejs.org/dist/v${node_version}/node-v${node_version}-linux-arm64.tar.xz" -o "$staging/node.tar.xz"
-  curl -fLS --retry 3 "https://nodejs.org/dist/v${node_version}/SHASUMS256.txt" -o "$staging/SHASUMS256.txt"
-  (cd "$staging" && grep "  node-v${node_version}-linux-arm64.tar.xz$" SHASUMS256.txt | sed 's@node-v.*\.tar\.xz@node.tar.xz@' | sha256sum -c -)
-  tar -xJf "$staging/node.tar.xz" -C "$staging"
-  rm -rf -- "$runtime/node"
-  mv "$staging/node-v${node_version}-linux-arm64" "$runtime/node"
-fi
-ln -sfn "$runtime/node/bin/node" "$runtime/bin/node"
-ln -sfn "$runtime/node/bin/npm" "$runtime/bin/npm"
+export MISE_ENV=acceptance MISE_DATA_DIR="$runtime/mise"
+mise trust "$source_dir/mise.acceptance.toml"
+mise -y bootstrap packages apply --manager apt
+mise install --locked
+
+# The resource tests and sandbox policy use these fixed paths. Keep the
+# managed installs inside the same allowed runtime tree.
+mkdir -p "$runtime/node/bin"
+ln -sfn "$(mise which node)" "$runtime/node/bin/node"
+for command in node npm bun peri; do
+  ln -sfn "$(mise which "$command")" "$runtime/bin/$command"
+done
 export PATH="$runtime/bin:$runtime/node/bin:/usr/bin:/bin"
-
-if [[ ! -x "$runtime/bin/bun" || $("$runtime/bin/bun" --version) != "$bun_version" ]]; then
-  npm install --global --prefix "$runtime" "bun@${bun_version}"
-fi
-test "$(bun --version)" = "$bun_version"
-
-if [[ ! -x "$runtime/bin/peri" ]]; then
-  curl -fLS --retry 3 -H 'Accept: application/octet-stream' \
-    'https://api.github.com/repos/KonghaYao/peri/releases/assets/674268052?download=1' -o "$staging/peri.tar.gz"
-  printf '%s  %s\n' 750db3c41a3eb7d2b65d6ac8b4aedae338a72025cfdd747ef0c43368e9a98a6d "$staging/peri.tar.gz" | sha256sum -c -
-  tar -xzf "$staging/peri.tar.gz" -C "$runtime/bin"
-fi
 printf '%s  %s\n' "$peri_hash" "$runtime/bin/peri" | sha256sum -c -
 bun install --frozen-lockfile
 bun run postinstall

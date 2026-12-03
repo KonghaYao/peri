@@ -1,0 +1,9 @@
+name: Set up Peri tools
+description: Install the tools selected by this job from the repository lockfile
+runs:
+    using: composite
+    steps:
+        - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5
+          with:
+              version: 2026.12.1
+              cache_key_prefix: peri-mise-${{ github.workflow }}-${{ github.job }}

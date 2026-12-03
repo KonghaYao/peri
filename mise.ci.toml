@@ -1,0 +1,4 @@
+# Native linker and driver from the CI runner's Ubuntu release.
+[bootstrap.packages]
+"apt:clang" = "latest"
+"apt:mold" = "latest"

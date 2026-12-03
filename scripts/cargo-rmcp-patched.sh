@@ -131,11 +131,11 @@ if [[ "$1" == "--cross" ]]; then
     export CROSS_CONTAINER_OPTS="-v \"${repo_root}/target:${repo_root}/target\" ${CROSS_CONTAINER_OPTS:-}"
     exec cross "$@" "--config=$cargo_config_file"
 fi
-if [[ "$1" == "clippy" ]]; then
+if [[ "$1" == "clippy" || "$1" == "zigbuild" ]]; then
+    # External Cargo subcommands need to forward --config to their own build.
+    subcommand="$1"
     shift
-    # cargo-clippy is an external subcommand: it does not inherit Cargo's
-    # leading --config flag, so pass the patch config to clippy itself.
-    exec cargo clippy --config "$cargo_config_file" "$@"
+    exec cargo "$subcommand" --config "$cargo_config_file" "$@"
 fi
 if [[ "$1" == "nextest" ]]; then
     shift

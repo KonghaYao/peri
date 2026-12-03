@@ -43,7 +43,7 @@ Peri 是终端 AI 编程助手：用户交付任务，Agent 推进工作，过�
 | 活跃任务与验收缺口 | [GitHub Issues](https://github.com/KonghaYao/peri/issues) 记录范围、进度与待验收项；旧工作记录可按路径在 Git 历史中检索。 |
 | 文档处置证据 | [#446 盘点](docs/verification/authority-inventory-446.md) |
 | 验收记录 | `docs/verification/`；记录必须注明基线与证据局限 |
-| 构建和测试命令 | [patches](patches/README.md)、[testing](docs/standards/testing.md) |
+| 构建和测试命令 | [mise 工具与任务](docs/standards/testing.md#project-tools)、[patches](patches/README.md)、[testing](docs/standards/testing.md) |
 | 文档维护 | [documentation](docs/standards/documentation.md) |
 | Git 操作 | [git](docs/standards/git.md) |
 
