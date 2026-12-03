@@ -488,6 +488,19 @@ impl BaseTool for McpToolBridge {
         let result = match response {
             rmcp::model::CallToolResponse::Complete(result) => {
                 execution_guard.confirm_stopped();
+                // F-COMPACT-002 / #509: after a successful monitor_read page, persist
+                // the handled-page nextSeq onto the live Monitor owner so recovery
+                // helpers can render a real after_seq instead of inventing one.
+                if self.tool_name == "monitor_read" && result.is_error != Some(true) {
+                    if let Some(monitor_id) = input.get("task_id").and_then(|value| value.as_str())
+                    {
+                        if let Some(next_seq) = next_seq_from_monitor_read_result(&result) {
+                            if let Some(manager) = pool.session_task_manager(session_id) {
+                                let _ = manager.update_monitor_after_seq(monitor_id, next_seq);
+                            }
+                        }
+                    }
+                }
                 result
             }
             rmcp::model::CallToolResponse::Task(created) => {
@@ -657,6 +670,16 @@ impl BaseTool for McpToolBridge {
         // 远端 JSON-RPC error 的原始载荷尚未在协议失败分支接线，见该分支注释。
         super::tool_execution::complete(self, text, raw)
     }
+}
+
+/// Extract `nextSeq` from a successful `monitor_read` CallToolResult body.
+fn next_seq_from_monitor_read_result(result: &rmcp::model::CallToolResult) -> Option<u64> {
+    let text = format_contents(&result.content);
+    let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    value
+        .get("nextSeq")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| value.get("next_seq").and_then(serde_json::Value::as_u64))
 }
 
 /// 将 content 列表格式化为纯文本字符串（模型面与宿主面 `call_instance_tool` 共用）。

@@ -271,6 +271,20 @@ impl ExternalTaskOwner {
         })
     }
 
+    /// Attach a handled-page `nextSeq` cursor. Only valid for Monitor owners;
+    /// other owner kinds are unchanged. Never invents `0` — callers must pass
+    /// a real page cursor.
+    #[must_use]
+    pub fn with_after_seq(mut self, after_seq: u64) -> Self {
+        if let TaskOwnerHandle::Monitor {
+            after_seq: cursor, ..
+        } = &mut self.handle
+        {
+            *cursor = Some(after_seq);
+        }
+        self
+    }
+
     #[must_use]
     pub fn with_artifact(mut self, artifact_ref: TaskArtifactRef) -> Self {
         self.artifact_ref = Some(artifact_ref);
@@ -530,6 +544,13 @@ pub trait TaskManager: std::any::Any + Send + Sync {
         false
     }
     fn mark_external_running(&self, _task_id: &str) -> bool {
+        false
+    }
+    /// Update a Monitor owner's `after_seq` from a handled `monitor_read` page's
+    /// `nextSeq`. Matches by monitor-side `task_id` (not the host `mcp-…` id).
+    /// Returns whether any matching owner was updated. Non-monitor owners are
+    /// ignored; never invent a cursor.
+    fn update_monitor_after_seq(&self, _monitor_task_id: &str, _after_seq: u64) -> bool {
         false
     }
     fn snapshot(&self) -> TaskSnapshot {

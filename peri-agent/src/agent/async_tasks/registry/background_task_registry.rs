@@ -255,6 +255,55 @@ impl BackgroundTaskRegistry {
         self.changes.subscribe()
     }
 
+    /// Advance a Monitor owner's handled-page cursor (`nextSeq` → `after_seq`).
+    ///
+    /// Matches `ExternalTaskOwner::Monitor.task_id` (monitor-side id). Returns
+    /// whether any record was updated.
+    pub fn update_monitor_after_seq(&self, monitor_task_id: &str, after_seq: u64) -> bool {
+        use peri_acp_types::tasks::TaskOwnerHandle;
+        let mut projection = self.projection.lock();
+        let mut updated_ids = Vec::new();
+        for record in projection.records.values_mut() {
+            let Some(owner) = record.external_owner.as_mut() else {
+                continue;
+            };
+            let TaskOwnerHandle::Monitor {
+                task_id,
+                after_seq: cursor,
+            } = &mut owner.handle
+            else {
+                continue;
+            };
+            if task_id != monitor_task_id {
+                continue;
+            }
+            if *cursor == Some(after_seq) {
+                continue;
+            }
+            *cursor = Some(after_seq);
+            updated_ids.push(record.task_id.clone());
+        }
+        let updated = !updated_ids.is_empty();
+        let statuses: Vec<(String, String)> = updated_ids
+            .into_iter()
+            .map(|task_id| {
+                let status = projection
+                    .records
+                    .get(&task_id)
+                    .map(|record| record.status.clone())
+                    .unwrap_or_else(|| "running".into());
+                (task_id, status)
+            })
+            .collect();
+        for (task_id, status) in statuses {
+            self.push_event(
+                &mut projection,
+                BgRegistryEvent::Updated { task_id, status },
+            );
+        }
+        updated
+    }
+
     /// 设置 ACP 事件推送通道（由 executor 在 run_session_loop 调用）
     pub fn set_event_sender(
         &self,

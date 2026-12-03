@@ -180,6 +180,10 @@ impl peri_acp_types::tasks::TaskManager for TaskManager {
     fn mark_external_running(&self, task_id: &str) -> bool {
         self.mark_external_running(task_id)
     }
+    fn update_monitor_after_seq(&self, monitor_task_id: &str, after_seq: u64) -> bool {
+        self.registry
+            .update_monitor_after_seq(monitor_task_id, after_seq)
+    }
     fn snapshot(&self) -> TaskSnapshot {
         self.registry.snapshot()
     }

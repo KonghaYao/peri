@@ -94,6 +94,11 @@ impl McpClientPool {
             .bind_initial_manager(session_id, Arc::clone(manager));
     }
 
+    /// Session-bound task manager used to advance monitor recovery cursors.
+    pub(crate) fn session_task_manager(&self, session_id: &str) -> Option<Arc<dyn TaskManager>> {
+        self.session_bindings.read().manager(session_id)
+    }
+
     pub(crate) fn task_owner_meta_for(
         &self,
         server: &str,
