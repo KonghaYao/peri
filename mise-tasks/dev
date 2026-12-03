@@ -32,6 +32,37 @@ if [[ -f "$repo_root/.env" ]]; then
     set -a; source "$repo_root/.env"; set +a
 fi
 
+# #543：源码宿主首次 Workflow 需要已校验 sidecar。优先复用已有
+# dist/workflow-sidecar；缺失时尝试 `mise run sidecar:build`。环境变量必须在
+# 宿主进程启动前导出（运行中再设不会被已启动的 peri 读到）。
+pick_workflow_artifact_dir() {
+    local sidecar_root="$repo_root/dist/workflow-sidecar/peri-resources/workflow"
+    local pkg
+    shopt -s nullglob
+    for pkg in "$sidecar_root"/*/package.json; do
+        shopt -u nullglob
+        printf '%s\n' "$(cd "$(dirname "$pkg")" && pwd)"
+        return 0
+    done
+    shopt -u nullglob
+    return 1
+}
+
+if [[ -z "${PERI_WORKFLOW_ARTIFACT_DIR:-}" ]]; then
+    if ! artifact_dir="$(pick_workflow_artifact_dir)"; then
+        if command -v mise >/dev/null 2>&1; then
+            printf 'workflow sidecar missing under dist/; building via `mise run sidecar:build`…\n' >&2
+            (cd "$repo_root" && mise run sidecar:build) || true
+            artifact_dir="$(pick_workflow_artifact_dir || true)"
+        fi
+    fi
+    if [[ -n "${artifact_dir:-}" ]]; then
+        export PERI_WORKFLOW_ARTIFACT_DIR="$artifact_dir"
+    else
+        printf 'warning: workflow sidecar unavailable; Workflow will fail closed until `mise run sidecar:build` succeeds or PERI_WORKFLOW_ARTIFACT_DIR points at a validated package directory (must be set before the peri process starts)\n' >&2
+    fi
+fi
+
 cd "$cwd"
 
 # 相对日志路径与将启动的进程共享同一工作目录。

@@ -26,13 +26,21 @@ class DevLaunchers(unittest.TestCase):
             dest.parent.mkdir(exist_ok=True)
             shutil.copy2(ROOT / path, dest)
         self.record = self.caller / "launch.json"
+        # Fake validated sidecar layout so `mise-tasks/dev` can export
+        # PERI_WORKFLOW_ARTIFACT_DIR without running `sidecar:build`.
+        self.artifact = (
+            self.repo / "dist/workflow-sidecar/peri-resources/workflow/testhash"
+        )
+        self.artifact.mkdir(parents=True)
+        (self.artifact / "package.json").write_text("{}\n")
         stub = self.repo / "scripts/cargo-rmcp-patched.sh"
         stub.write_text(
             '#!/usr/bin/env python3\n'
             'import json, os, sys\n'
             'with open(os.environ["LAUNCH_RECORD"], "w") as f:\n'
             '    json.dump([os.getcwd(), sys.argv[1:], os.getenv("FROM_DOTENV"),\n'
-            '               [os.isatty(fd) for fd in (0, 1, 2)]], f)\n'
+            '               [os.isatty(fd) for fd in (0, 1, 2)],\n'
+            '               os.getenv("PERI_WORKFLOW_ARTIFACT_DIR")], f)\n'
             'sys.exit(int(os.getenv("PROBE_EXIT", "0")))\n'
         )
         stub.chmod(0o755)
@@ -50,11 +58,12 @@ class DevLaunchers(unittest.TestCase):
         for launcher in (["mise", "-C", str(self.repo), "run", "dev", "--"], [self.repo / "dev.sh"]):
             with self.subTest(launcher=launcher):
                 subprocess.run([*launcher, *args], env=self.env, cwd=self.caller, check=True)
-                cwd, argv, value, _ = json.loads(self.record.read_text())
+                cwd, argv, value, _, artifact = json.loads(self.record.read_text())
                 self.assertEqual(cwd, str(self.workspace))
                 self.assertEqual(argv, ["run", "--locked", "--manifest-path", str(self.repo / "Cargo.toml"),
                                         "-p", "peri-tui", "--", *args[1:]])
                 self.assertEqual(value, "root value")
+                self.assertEqual(artifact, str(self.artifact))
                 self.assertTrue((self.workspace / "logs").is_dir())
 
     def test_storybook_keeps_terminal_and_callers_directory(self):
@@ -69,7 +78,7 @@ class DevLaunchers(unittest.TestCase):
                     os.close(slave)
                     os.close(master)
                 self.assertEqual(result.returncode, 37)
-                cwd, argv, _, tty = json.loads(self.record.read_text())
+                cwd, argv, _, tty, _ = json.loads(self.record.read_text())
                 self.assertEqual(cwd, str(self.caller))
                 self.assertEqual(argv[-5:], ["--bin", "storybook", "--", "--dump", "two words"])
                 self.assertEqual(tty, [True, True, True])

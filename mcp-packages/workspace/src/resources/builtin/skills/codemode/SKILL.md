@@ -34,17 +34,27 @@ if (listing.split('\n').some(line => line.startsWith('[Output truncated:'))) {
 }
 
 const targets = listing.split('\n').filter(Boolean)
+// `Read` returns `cat -n` text today (no raw `structuredContent`). Strip the
+// `^\s*\d+\t` prefix and drop a trailing empty numbered line before counting.
+const stripRead = (text) => text
+  .split('\n')
+  .filter(line => !line.startsWith('[Output truncated:') && !line.startsWith('[Full output saved'))
+  .map(line => line.replace(/^\s*\d+\t/, ''))
+  .filter((line, index, lines) => !(index === lines.length - 1 && line === ''))
 const results = await parallel(targets.map(file => async () => {
   try {
     const text = await tool('Read', { file_path: file })
-    const lines = text.split('\n')
-    // `Read` content lines are numbered; status lines are not. Match only the
-    // latter so a file containing the same literal is still counted.
-    if (lines[0] === '[EMPTY FILE]') return { file, lines: 0 }
-    if (lines.some(line => line.startsWith('[Output truncated:'))) return { file, truncated: true }
-    return { file, lines: lines.length }
+    // Status lines are unnumbered; match them on the raw text first.
+    if (text === '[EMPTY FILE]' || text.startsWith('[EMPTY FILE]\n')) {
+      return { file, lines: 0 }
+    }
+    if (text.split('\n').some(line => line.startsWith('[Output truncated:'))) {
+      return { file, truncated: true }
+    }
+    return { file, lines: stripRead(text).length }
   } catch (error) {
     // Keep the typed failure code instead of letting parallel() drop it.
+    // `parallel` turns an uncaught throw into `null` for that arm.
     if (!error.code) throw error
     return { file, error: error.code }
   }
@@ -87,6 +97,8 @@ const result = await tool('Read', { file_path: '/abs/path' })
   Results are **not truncated**. Text-only tools keep their formatted text: `Glob`
   returns paths joined by newlines and `Grep` returns matching lines, so parse the
   string (for example `listing.split('\n').filter(Boolean)`) before iterating it.
+  `Read` is text-only with `cat -n` line prefixes today — there is no raw
+  `structuredContent` for file bytes; strip `^\s*\d+\t` before content parsing.
 - Failures throw a typed `WorkflowToolError` with `code`, `tool`, `message`, and
   optional `details`. Catch it when a failure is expected:
 
@@ -109,23 +121,55 @@ Codes: `tool_not_found`, `invalid_arguments`, `tool_unavailable`, `policy_denied
   run that cannot obtain an approval waits until the approval times out and then fails
   closed with `approval_unavailable` or `policy_denied`; the tool is not executed.
 - `tool()` calls do not consume `maxConcurrency` slots, `maxAgents`, `maxToolCalls`, or
-  token budgets. They run with no script-level concurrency cap.
+  token budgets. They run with no script-level concurrency cap. Host `budget` /
+  `budgetTotal` / `maxToolCalls` apply to agent stages, not to script `tool()` calls.
+- Determinism: `Date.now`, `new Date`, and `Math.random` throw `NonDeterministicError`.
+  Pass clocks or seeds through `args` when the script needs them.
+- `args` defaults to `undefined` when omitted (not `{}`). Resume-only restores prior
+  `args` from `state.json`; `script` + `resumeFromRunId` does not restore args unless
+  you pass them again.
 - The script is **not a security boundary**: it can use Node built-ins such as
   `process` and `require`. `tool()` routes MCP calls through host approval; it does not
-  sandbox the script or grant new permissions.
+  sandbox the script or grant new permissions. Do not put secrets in the workflow
+  `script`, `args`, or tool arguments — they are persisted in `state.json` /
+  `tools.jsonl` under the run directory.
 - `task_accepted` means the target accepted asynchronous work and v1 does not poll it.
   Treat the side effect as unconfirmed instead of assuming it did not happen.
 
 ## Resume and observability
 
-- Tool results are recorded per run and replayed on resume. Replay stops at the first
-  mismatch (sequence, tool name, or arguments); later calls run live.
+- Tool results are recorded per run (`tools.jsonl`) and replayed on resume. Replay
+  stops at the first mismatch (sequence, tool name, or arguments); later calls run live.
+- `log(...)` appears only under `workflow://runs/<id>/events`, not in `state.json`,
+  `outputs/`, or the completion reminder.
 - `unknownSideEffects: true` in the run state means at least one tool call had no
   settled result (interrupted, accepted, or outcome unknown). Verify external effects
   before trusting the run; a resumed run may retry an unsettled call.
 - Long strings in the `return` value (including a top-level string or array items) are
   externalized to `outputs/`; a `${label}` token in `state.json` is a reference, not the
-  literal result.
+  literal result. The completion reminder may still inline the return value — do not
+  treat externalize as a notification truncate.
+- `writeIntent` (`read_only` / write footprint) and `resumeFromRunId` shapes live on the
+  Workflow tool schema; resume-only restores script/args from `state.json`, while a new
+  `script` plus resume replays the tool journal against the new script.
+
+## Session scope
+
+- Prefer the **main interactive session**. Subagent catalogs and `peri --print` often
+  omit `Workflow`. Independent `peri mcp-start` may list the tools before the session
+  runtime is bound and then fail with `workflow runtime is not bound`. Direct
+  `workflow/start` without a host does not inject `tool()`.
+
+## Troubleshooting (source builds)
+
+- First `Workflow` call fails with "validated workflow artifact … unavailable": the
+  host started without a sidecar. From the repo root run `mise run sidecar:build`, then
+  relaunch via `mise run dev` (exports `PERI_WORKFLOW_ARTIFACT_DIR`) or set
+  `PERI_WORKFLOW_ARTIFACT_DIR` to
+  `dist/workflow-sidecar/peri-resources/workflow/<content-id>` **before** starting peri.
+  Setting the env after the process is running has no effect.
+- Release installs ship `peri-resources/workflow/<content-id>` next to the binary; source
+  `target/debug/peri` does not, unless you export the env or install that layout yourself.
 
 ## Checklist
 
