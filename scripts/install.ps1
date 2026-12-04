@@ -2,7 +2,7 @@
 # Usage: irm https://raw.githubusercontent.com/konghayao/peri/main/scripts/install.ps1 | iex
 #
 # Options:
-#   $env:PERI_INSTALL_VERSION   Specific version tag (e.g. agent-v1.17), empty = latest.
+#   $env:PERI_INSTALL_VERSION   Specific version tag (e.g. agent-v1.17), empty = latest stable.
 #                               Pinned installs skip the GitHub API entirely.
 #   $env:PERI_INSTALL_DIR       Install directory (default: $env:USERPROFILE\.peri)
 #   $env:GITHUB_PROXY           GitHub download proxy prefix (replaces https://github.com)
@@ -90,6 +90,32 @@ function Invoke-GitHubApiOrNull {
     } catch {
         return $null
     }
+}
+
+# 从 releases 列表挑出最高的 stable agent 版本。
+# GitHub 的列表按 created_at 倒序返回，且同时包含 prerelease 与 draft；直接取第一个
+# agent-* tag 会把更新的 rc 当成 latest。这里只保留 draft/prerelease 均为 false 的
+# agent-v<MAJOR>.<MINOR>.<PATCH>（严格三段数值；两段、四段或任何后缀都不自动选中，
+# 只能通过 PERI_INSTALL_VERSION 固定），按数值（而非字符串）比较；无合格条目时返回
+# $null，由调用方报错，不静默回退到 prerelease。
+function Select-LatestStableTag {
+    param($Releases)
+    $bestTag = $null
+    $bestVersion = $null
+    foreach ($release in @($Releases)) {
+        if ($release.draft -eq $true -or $release.prerelease -eq $true) { continue }
+        $match = [regex]::Match([string]$release.tag_name, '^agent-v(\d+)\.(\d+)\.(\d+)$')
+        if (-not $match.Success) { continue }
+        $major = [int]$match.Groups[1].Value
+        $minor = [int]$match.Groups[2].Value
+        $patch = [int]$match.Groups[3].Value
+        $version = New-Object System.Version -ArgumentList @($major, $minor, $patch)
+        if ($null -eq $bestVersion -or $version -gt $bestVersion) {
+            $bestVersion = $version
+            $bestTag = [string]$release.tag_name
+        }
+    }
+    return $bestTag
 }
 
 # API 不可达时给出可行出路：代理需单独配置，或改用固定版本安装（该路径不查询 API）。
@@ -180,7 +206,7 @@ function Main {
         $ChecksumsUrl = "$ReleasesDownloadBase/$VersionTag/checksums.txt"
         info "Found release: $VersionTag (pinned; GitHub API not queried)"
     } else {
-        step "Fetching latest agent release..."
+        step "Fetching latest stable agent release..."
         $Releases = Invoke-GitHubApiOrNull "$GitHubApi/releases?per_page=30"
         if (-not $Releases) {
             error "Failed to fetch releases from GitHub."
@@ -188,10 +214,11 @@ function Main {
             exit 1
         }
 
-        # Find latest agent-* tag
-        $VersionTag = ($Releases | Where-Object { $_.tag_name -like "agent-*" } | Select-Object -First 1).tag_name
+        # 只从 stable 中选最高语义版本（过滤 prerelease/draft，不按 API 顺序取第一条）
+        $VersionTag = Select-LatestStableTag -Releases $Releases
         if (-not $VersionTag) {
-            error "No agent release found."
+            error "No stable agent release found (prerelease/draft ignored)."
+            Write-Host "    - Or pin PERI_INSTALL_VERSION=<tag> to install a specific prerelease"
             exit 1
         }
 

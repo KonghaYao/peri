@@ -6,7 +6,7 @@ export LC_ALL=C
 # Usage: curl -fsSL https://raw.githubusercontent.com/konghayao/peri/main/scripts/install.sh | bash
 #
 # Options:
-#   PERI_INSTALL_VERSION   Specific version tag (e.g. agent-v1.17), empty = latest.
+#   PERI_INSTALL_VERSION   Specific version tag (e.g. agent-v1.17), empty = latest stable.
 #                          Pinned installs skip the GitHub API entirely.
 #   PERI_INSTALL_DIR       Install directory (default: $HOME/.peri)
 #   GITHUB_PROXY           GitHub download proxy prefix (replaces https://github.com in download URL)
@@ -99,6 +99,52 @@ github_api() {
         auth_header="-H Authorization: Bearer ${GITHUB_TOKEN}"
     fi
     curl -fsSL ${auth_header:-} "${url}" 2>/dev/null
+}
+
+# 从 releases 列表 JSON 中挑出最高的 stable agent 版本。
+# GitHub 的列表按 created_at 倒序返回，且同时包含 prerelease 与 draft；直接取第一个
+# agent-* tag 会把更新的 rc 当成 latest。这里只保留 draft=false 且 prerelease=false
+# 的 agent-v<MAJOR>.<MINOR>.<PATCH>（严格三段数值；两段、四段或任何 -rc/-beta/-langfuse
+# 等后缀都不自动选中，只能通过 PERI_INSTALL_VERSION 固定），按数值（而非字符串）比较
+# 选最高版本；没有合格条目时返回非零，由调用方报错，不静默回退到 prerelease。
+# 解析按 GitHub 的 pretty-printed 响应逐行进行：每个 release 的 tag_name、draft、
+# prerelease 各占一行，且该字段顺序稳定。
+select_latest_stable_tag() {
+    awk '
+        /"tag_name"[[:space:]]*:/ {
+            if (tag != "") print tag, draft, prerelease
+            tag = $0
+            sub(/^[^:]*:[[:space:]]*"/, "", tag)
+            sub(/".*$/, "", tag)
+            draft = "false"
+            prerelease = "false"
+            next
+        }
+        /"draft"[[:space:]]*:/ { draft = ($0 ~ /true/) ? "true" : "false"; next }
+        /"prerelease"[[:space:]]*:/ { prerelease = ($0 ~ /true/) ? "true" : "false"; next }
+        END { if (tag != "") print tag, draft, prerelease }
+    ' | awk '
+        $2 == "true" || $3 == "true" { next }
+        {
+            version = $1
+            sub(/^agent-v/, "", version)
+            if (version !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) next
+            split(version, parts, ".")
+            major = parts[1] + 0
+            minor = parts[2] + 0
+            patch = parts[3] + 0
+            if (!found || major > best_major ||
+                (major == best_major && minor > best_minor) ||
+                (major == best_major && minor == best_minor && patch > best_patch)) {
+                found = 1
+                best_major = major
+                best_minor = minor
+                best_patch = patch
+                best = $1
+            }
+        }
+        END { if (!found) exit 1; print best }
+    '
 }
 
 # API 不可达时给出可行出路：代理需单独配置，或改用固定版本安装（该路径不查询 API）。
@@ -246,18 +292,18 @@ main() {
         CHECKSUMS_URL="${RELEASES_DOWNLOAD_BASE}/${VERSION_TAG}/checksums.txt"
         info "Found release: ${VERSION_TAG} (pinned; GitHub API not queried)"
     else
-        step "Fetching latest agent release..."
+        step "Fetching latest stable agent release..."
         RELEASES_JSON=$(github_api "${GITHUB_API}/releases?per_page=30") || {
             error "Failed to fetch releases from GitHub."
             api_unreachable_hint
             exit 1
         }
-        # Find latest agent-* tag
-        VERSION_TAG=$(echo "${RELEASES_JSON}" | tr ',' '\n' | grep -F '"tag_name"' | grep -F '"agent-' | head -1 | cut -d'"' -f4)
-        if [[ -z "${VERSION_TAG}" ]]; then
-            error "No agent release found."
+        # 只从 stable 中选最高语义版本（过滤 prerelease/draft，不按 API 顺序取第一条）
+        VERSION_TAG=$(printf '%s\n' "${RELEASES_JSON}" | select_latest_stable_tag) || {
+            error "No stable agent release found (prerelease/draft ignored)."
+            echo "    - Pin PERI_INSTALL_VERSION=<tag> to install a specific prerelease"
             exit 1
-        fi
+        }
 
         # Fetch the specific release for asset list
         RELEASE_JSON=$(github_api "${GITHUB_API}/releases/tags/${VERSION_TAG}") || {
