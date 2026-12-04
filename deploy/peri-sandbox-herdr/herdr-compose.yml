@@ -3,8 +3,8 @@
 # herdr-compose up → remote serve + port forwards to controller loopbacks.
 # peri-swarm only talks to the controller façade :8081 (not these ports directly).
 #
-# command must be an absolute remote path, or a path inside a declared artifact
-# (herdr-compose rejects a bare `peri-sandbox` on PATH without artifacts).
+# command MUST be an absolute remote path, or a path inside a declared artifact.
+# Bare `peri-sandbox` is invalid without artifacts (herdr-compose #1 / contract).
 version: 1
 name: peri-sandbox
 nodes:

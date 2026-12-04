@@ -16,7 +16,7 @@ peri-swarm → http://127.0.0.1:8081  (主控门面)
 
 ## 步骤
 
-1. 编辑 `herdr-compose.yml`：真实 `ssh`、二进制路径、worker token / 状态根。
+1. 编辑 `herdr-compose.yml`：真实 `ssh`、**绝对路径** `command`（如 `/opt/peri/bin/peri-sandbox`；裸 `peri-sandbox` 无 artifacts 时 compose 校验失败）、worker token / 状态根。
 2. 主控安装 Herdr Core（`hc`）与 herdr-compose（`mise use -g github:KonghaYao/herdr-compose`）。
 3. 启动转发：
 

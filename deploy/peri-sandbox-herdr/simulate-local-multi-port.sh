@@ -24,6 +24,8 @@ if [[ -z "$BIN" ]]; then
 fi
 
 mkdir -p "$WORKDIR"/{a,b,ctrl}
+# peri-sandbox requires sandboxes roots mode 0700 (not world-readable TMPDIR defaults).
+chmod 0700 "$WORKDIR/a" "$WORKDIR/b" "$WORKDIR/ctrl"
 cleanup() {
   [[ -n "${PID_A:-}" ]] && kill "$PID_A" 2>/dev/null || true
   [[ -n "${PID_B:-}" ]] && kill "$PID_B" 2>/dev/null || true
