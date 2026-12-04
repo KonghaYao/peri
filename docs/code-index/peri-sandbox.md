@@ -12,7 +12,7 @@
 | Worker 和设置 | [mcp_start.rs](../../peri-sandbox-service/src/mcp_start.rs)、[launcher](../../peri-sandbox-service/src/lifecycle/launch.rs)、[settings.rs](../../peri-sandbox-service/src/settings.rs) | 同一二进制提供 stdio Workspace worker。设置提供默认和命名 profile。旧文件的 `periPath` 与 `periSha256` 可保留并校验格式。 |
 | MCP | [mcp](../../peri-sandbox-service/src/mcp/) | v1 路由转发现有 worker。响应体 guard 持有在途占用，订阅 relay 和任务记账参与回收判定。 |
 | 文件 | [files](../../peri-sandbox-service/src/files/) | v1 分页列表和原始字节读写。路径锚定在 workspace；写入使用原子提交、准入限额和删除屏障。 |
-| 多机主控 | [v1/cluster.rs](../../peri-sandbox-service/src/v1/cluster.rs) | 通过回环转发连接各执行端，持久化分配与操作序号。 |
+| 多机主控 | [v1/cluster.rs](../../peri-sandbox-service/src/v1/cluster.rs)、[compose_inventory.rs](../../peri-sandbox-service/src/v1/compose_inventory.rs)、[deploy/peri-sandbox-herdr](../../deploy/peri-sandbox-herdr/) | 经 herdr-compose loopback 连接各执行端；`compose-nodes` 从 compose ports 生成清单；持久化分配与操作序号。 |
 | Vault | [vault](../../peri-sandbox-service/src/vault/) | 私有 Unix socket 和继承 FD 交接凭据。Vault 独立根和 cgroup 归属，使用内嵌 SRT。 |
 | Swarm 客户端 | [sandbox/client.rs](../../peri-swarm/src/sandbox/client.rs)、[sandbox/client/native.rs](../../peri-swarm/src/sandbox/client/native.rs) | 核对身份、持久工作区和可信 MCP URL。Swarm 持有逻辑环境与会话，客户端通过 v1 装配 hosted 工作区。 |
 

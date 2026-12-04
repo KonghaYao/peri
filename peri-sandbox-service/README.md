@@ -204,7 +204,7 @@ Swarm 在 `native.rs` 中把 `stopped && !has_started` 映射回逻辑上的 res
   `PERI_SANDBOX_LEGACY_HTTP=1` 和非空的 `PERI_SANDBOX_SRT_CLI`。
 - 默认监听 `127.0.0.1:8081`。非 loopback 必须同时满足
   `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK=1` 且 token 非空。
-- 主控的节点 endpoint 必须是 loopback HTTP；远端由 Herdr 做 SSH 端口转发。
+- 主控的节点 endpoint 必须是 loopback HTTP；远端由 [KonghaYao/herdr-compose](https://github.com/KonghaYao/herdr-compose) 做 SSH 与端口转发。
 
 ### 错误形状
 
@@ -313,7 +313,7 @@ Vault 与 `--disabled-srt`、执行端模式互斥；Vault 根不得与普通根
 | --- | --- | --- |
 | Mini Compose | 网关 + 外部安装的 `pgx`（前台运行 PostgreSQL 18）+ `peri-sandbox`（`process-group`） | 只有 8081 内部 `expose`；`PERI_SWARM_SANDBOX_BASE_URL=http://peri-sandbox:8081` |
 | 完整 Compose | 2 个网关副本 + 单副本有状态 `peri-sandbox` + nginx | 网关共享 PG/engine；sandbox 只在内网，不发布宿主端口 |
-| Herdr 执行池 | 主控 `serve` + 每机一个执行端 `serve` | 各机独立 `PERI_SANDBOX_NODE_ID`、Bearer、状态根；SSH 转发 loopback |
+| herdr-compose 执行池 | compose 管机器/转发；主控 `serve` + 每机执行端 `serve` | 见 [deploy/peri-sandbox-herdr](../deploy/peri-sandbox-herdr/README.md) |
 
 - 镜像目标 `peri-sandbox` 已是 Rust 二进制；`peri-sandbox-vaults` 追加 Vault 根与
   socket 目录。旧版 Compose 注释中的 “Bun 桥” 只是历史字样。
@@ -325,7 +325,11 @@ Vault 与 `--disabled-srt`、执行端模式互斥；Vault 根不得与普通根
   namespace/procfs），再加 `no-new-privileges:true`；不需要 privileged。
 - 完整 Compose 的 sandbox 是**单副本**：不要 `--scale`，不要多宿主机共享同一卷。
   升级时先停旧进程再起新进程，不能滚动替换。
-- Herdr 清单的 `token_env` 是**变量名**，不是 token：
+- **多机：** 用 [KonghaYao/herdr-compose](https://github.com/KonghaYao/herdr-compose) `up`
+  起远端 `peri-sandbox` 并把端口转到主控 loopback；**不要**再手写 Herdr SSH 转发。
+  然后 `python3 deploy/peri-sandbox-herdr/generate-nodes-file.py …`（或
+  `peri-sandbox compose-nodes -f …`）生成只含 loopback 的 `NODES_FILE`。
+  清单里的 `token_env` 是**变量名**，不是 token：
 
 ```yaml
 nodes:
@@ -334,8 +338,10 @@ nodes:
     token_env: BOX_A_TOKEN
 ```
 
-- 主控设置 `PERI_SANDBOX_NODES_FILE` 后运行 `peri-sandbox serve`；执行端设置
-  `PERI_SANDBOX_NODE_ID`。Swarm 仍只连主控的 8081。
+- 主控设置 `PERI_SANDBOX_NODES_FILE` 后运行 `peri-sandbox serve`；执行端由 compose
+  注入 `PERI_SANDBOX_NODE_ID`。Swarm 仍只连主控的 8081
+  （`PERI_SWARM_SANDBOX_BASE_URL`）。完整步骤与无 Herdr 本地模拟见
+  [deploy/peri-sandbox-herdr](../deploy/peri-sandbox-herdr/README.md)。
 
 ## 8. 安全边界
 

@@ -121,7 +121,7 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `PERI_SWARM_SANDBOX_BASE_URL` | Swarm 访问 Sandbox v1 的唯一地址；设置后必须同时提供 Bearer（`PERI_SWARM_BUN_TOKEN` 或 `PERI_SWARM_SANDBOX_BEARER_ENV` 指定的变量）。 | `peri-swarm/src/bootstrap.rs`、`peri-swarm/src/config.rs` |
 | `PERI_SWARM_SANDBOX_BEARER_ENV` | 变量名（非 token）；与 `PERI_SWARM_BUN_TOKEN` 互斥。 | `peri-swarm/src/bootstrap.rs`、`peri-swarm/src/config.rs` |
 | `PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK` | 默认关；允许非 loopback 沙箱地址仍需显式端口、`http`，并拒绝 `0.0.0.0`、`::` 与公网字面地址。 | `peri-swarm/src/bootstrap.rs`、`peri-swarm/src/config.rs` |
-| `PERI_SANDBOX_NODES_FILE` | 主控的 YAML 节点清单。每项包含 `id`、SSH 转发后的回环 `endpoint` 和凭据所在的 `token_env`。 | `peri-sandbox-service/src/v1/cluster.rs` |
+| `PERI_SANDBOX_NODES_FILE` | 主控的 YAML 节点清单。每项包含 `id`、herdr-compose 转到本机的回环 `endpoint` 和凭据所在的 `token_env`（无 SSH 字段）。 | `peri-sandbox-service/src/v1/cluster.rs`、`deploy/peri-sandbox-herdr/` |
 | `PERI_SANDBOX_NODE_ID` | 执行服务的节点名，内容匹配主控清单，随本地 SQLite 根持久登记。 | `peri-sandbox-service/src/v1/mod.rs` |
 | `PERI_SANDBOX_PUBLIC_BASE_URL` | `mcp_url` 使用的 HTTP(S) origin。缺省取服务监听地址。Swarm 配置的 Sandbox 地址须一致。 | `peri-sandbox-service/src/main.rs` |
 | `PERI_SWARM_IDLE_MS` | 空闲回收阈值（毫秒），缺省 30 分钟；非负整数，`0` 关闭回收；非法值报 `invalid_config`。 | `peri-sandbox-service/src/config.rs`、`src/idle.rs` |

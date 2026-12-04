@@ -50,21 +50,14 @@ peri-swarm
 
 网关 `GET http://127.0.0.1:8080/healthz` 可检查进程。OpenAI Agents 客户端使用网关地址和 `PERI_SWARM_API_KEY`。普通工作区显式裸跑时使用 `peri-sandbox serve --disabled-srt`。
 
-### 接入 Herdr 管理的机器
+### 接入多机执行池（herdr-compose）
 
-每台执行机在 Herdr 的 tab 中运行 `peri-sandbox serve`，并设置自己的 `PERI_SANDBOX_NODE_ID`、`PERI_SWARM_BUN_TOKEN` 和状态根。由 Herdr 的 SSH 会话把各台机器的 `127.0.0.1:8081` 分别转发到主控回环端口。主控读取这些转发地址和节点凭据的环境变量名。
+机器登记、SSH、远端 `peri-sandbox serve` 与端口转发交给
+[KonghaYao/herdr-compose](https://github.com/KonghaYao/herdr-compose)，不要手写 Herdr 转发。
+主控只消费 loopback `NODES_FILE`；Swarm 仍只连主控 `PERI_SWARM_SANDBOX_BASE_URL=http://127.0.0.1:8081`。
 
-```yaml
-nodes:
-  - id: box-a
-    endpoint: http://127.0.0.1:18081
-    token_env: BOX_A_TOKEN
-  - id: box-b
-    endpoint: http://127.0.0.1:18082
-    token_env: BOX_B_TOKEN
-```
-
-主控设置 `PERI_SANDBOX_NODES_FILE` 为此 YAML 的绝对路径，再运行 `peri-sandbox serve`。Swarm 仍连接主控的 8081。主控和执行端使用不同的 Bearer 凭据以及各自的状态根。集群显式裸跑时在主控和每个执行端都使用 `--disabled-srt`。
+步骤、样例 manifest、清单生成与无 Herdr 本地模拟见
+[peri-sandbox-herdr](../peri-sandbox-herdr/README.md)。
 
 ## Vault
 

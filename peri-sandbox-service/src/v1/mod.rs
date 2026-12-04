@@ -1,6 +1,7 @@
 //! Stable ordinary sandbox API. Lifecycle ownership stays in Manager.
 
 pub mod cluster;
+pub mod compose_inventory;
 mod registry;
 
 use std::collections::HashMap;
