@@ -1,19 +1,18 @@
-import { DeadlineError, withDeadline } from "../util/deadline";
-import { redactObservationText } from "../util/observability";
-import { normalizeAbsolutePath } from "../workspace/paths";
-import type { WorkspaceRef } from "../workspace/types";
+import { DeadlineError, withDeadline } from "../util/deadline.js";
+import { redactObservationText } from "../util/observability.js";
+import { normalizeAbsolutePath } from "../workspace/paths.js";
+import type { WorkspaceRef } from "../workspace/types.js";
 import {
   SandboxManagerError,
   type SandboxAdapter,
   type SandboxAdapterInstance,
-  type SandboxAdapterStartOptions,
   type SandboxEndpoint,
   type SandboxHandleState,
   type SandboxManagerErrorCode,
   type SandboxMcpHttpConfig,
   type SandboxMcpServer,
   type SandboxStatus,
-} from "./types";
+} from "./types.js";
 
 export const DEFAULT_SANDBOX_SERVER_NAME = "workspace";
 export const DEFAULT_STARTUP_TIMEOUT_MS = 45_000;
@@ -26,8 +25,8 @@ export interface SandboxHandleConfig<TOptions = unknown> {
   sandboxId: string;
   serverName: string;
   adapterOptions?: TOptions;
-  startupTimeoutMs: number;
-  stopTimeoutMs: number;
+  startupTimeoutMs?: number;
+  stopTimeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -39,7 +38,7 @@ export interface SandboxHandleDeps<TOptions = unknown> {
 
 type ErrorOperation = "start" | "stop";
 
-export function positiveTimeout(value: number | undefined, fallback: number): number {
+export function positiveTimeout(value: number | undefined, fallback?: number): number | undefined {
   return value !== undefined && Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
@@ -183,6 +182,7 @@ export class SandboxHandle<TOptions = unknown> {
   private startPromise: Promise<SandboxEndpoint> | null = null;
   private tail: Promise<unknown> = Promise.resolve();
   private closeRequested = false;
+  private pendingStart: AbortController | null = null;
   private instanceValue: SandboxAdapterInstance | null = null;
   private mcpConfigValue: SandboxMcpHttpConfig | null = null;
   private endpointValue: SandboxEndpoint | null = null;
@@ -286,7 +286,7 @@ export class SandboxHandle<TOptions = unknown> {
       }
       this.stateValue = "stopping";
       try {
-        await withDeadline(instance.close(), this.config.stopTimeoutMs, "Sandbox stop");
+        await withDeadline(instance.close(), this.config.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS, "Sandbox stop");
         this.instanceValue = null;
         this.mcpConfigValue = null;
         this.endpointValue = null;
@@ -318,6 +318,7 @@ export class SandboxHandle<TOptions = unknown> {
       return Promise.resolve();
     }
     this.closeRequested = true;
+    this.pendingStart?.abort();
     return this.enqueue(() => this.performClose(deleteData));
   }
 
@@ -338,10 +339,20 @@ export class SandboxHandle<TOptions = unknown> {
     let instance: SandboxAdapterInstance | null = null;
     try {
       const adapter = this.deps.getAdapter();
-      const pending = adapter.start(this.startOptions(signal));
+      if (this.closeRequested) throw new SandboxManagerError("closed", "Sandbox handle is closed.");
+      const attempt = new AbortController();
+      this.pendingStart = attempt;
+      const pending = adapter.start({
+        sandboxId: this.sandboxId,
+        options: this.config.adapterOptions,
+        signal: signal ? AbortSignal.any([signal, attempt.signal]) : attempt.signal,
+        startupTimeoutMs: this.config.startupTimeoutMs,
+        stopTimeoutMs: this.config.stopTimeoutMs,
+      });
       try {
-        instance = await withDeadline(pending, this.config.startupTimeoutMs, "Sandbox start");
+        instance = await withDeadline(pending, this.config.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS, "Sandbox start");
       } catch (error) {
+        attempt.abort();
         void pending.then((late) => late.close()).catch(() => undefined);
         throw error;
       }
@@ -377,6 +388,16 @@ export class SandboxHandle<TOptions = unknown> {
       this.endpointValue = endpoint;
       this.lastErrorValue = null;
       this.stateValue = "ready";
+      const started = instance;
+      const markExited = () => {
+        if (this.instanceValue !== started || this.stateValue !== "ready") return;
+        this.instanceValue = null;
+        this.mcpConfigValue = null;
+        this.endpointValue = null;
+        this.stateValue = "failed";
+        this.lastErrorValue = { code: "not_ready", message: "Sandbox process exited." };
+      };
+      void started.exited?.then(markExited, markExited);
       return endpoint;
     } catch (error) {
       if (instance && this.instanceValue !== instance && typeof instance.close === "function")
@@ -387,6 +408,8 @@ export class SandboxHandle<TOptions = unknown> {
       this.lastErrorValue = { code: mapped.code, message: mapped.message };
       this.endpointValue = null;
       throw mapped;
+    } finally {
+      this.pendingStart = null;
     }
   }
 
@@ -399,7 +422,7 @@ export class SandboxHandle<TOptions = unknown> {
     const instance = this.instanceValue;
     try {
       if (instance) {
-        await withDeadline(instance.close(), this.config.stopTimeoutMs, "Sandbox close");
+        await withDeadline(instance.close(), this.config.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS, "Sandbox close");
         this.instanceValue = null;
         this.mcpConfigValue = null;
       }
@@ -410,6 +433,8 @@ export class SandboxHandle<TOptions = unknown> {
       this.notifyClosed();
     } catch (error) {
       const mapped = this.mapError(error, "stop");
+      // Keep the instance for a retry, but retire the unconfirmed endpoint.
+      this.endpointValue = null;
       this.stateValue = "failed";
       this.lastErrorValue = { code: mapped.code, message: mapped.message };
       throw mapped;
@@ -423,7 +448,11 @@ export class SandboxHandle<TOptions = unknown> {
         this.dataDeleted = true;
         return;
       }
-      await withDeadline(adapter.deleteData(this.sandboxId), this.config.stopTimeoutMs, "Sandbox data delete");
+      await withDeadline(
+        adapter.deleteData(this.sandboxId, this.config.stopTimeoutMs),
+        this.config.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS,
+        "Sandbox data delete",
+      );
       this.dataDeleted = true;
     } catch (error) {
       const mapped = this.mapError(error, "stop");
@@ -437,15 +466,6 @@ export class SandboxHandle<TOptions = unknown> {
     if (this.closedNotified) return;
     this.closedNotified = true;
     this.deps.onClosed?.(this);
-  }
-
-  private startOptions(signal?: AbortSignal): SandboxAdapterStartOptions<TOptions> {
-    const options: SandboxAdapterStartOptions<TOptions> = {
-      sandboxId: this.sandboxId,
-      options: this.config.adapterOptions,
-    };
-    if (signal !== undefined) options.signal = signal;
-    return options;
   }
 
   private mapError(error: unknown, operation: ErrorOperation): SandboxManagerError {

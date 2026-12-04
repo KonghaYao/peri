@@ -1,5 +1,7 @@
 # peri-sandbox 独立服务与 OpenAI `environments` 验收（2026-11-28）
 
+> 文中 TypeScript 沙箱路径和复跑命令对应当时基线。该包已删除，现行命令见 [Rust 沙箱验收](peri-sandbox-native-v1.md)。
+
 **基线**：`94210cb4967d31edbb7415b8434ee8b88a2f1e18`（main）+ 本工作树未提交改动。
 镜像：`peri-sandbox:local`（`d1e1d15d36be`）、`peri-swarm:local`（`f0a6fb55ae44`）。
 平台：macOS 26.6.2，OrbStack；沙箱容器内 `uid=10001(perisbx)`；

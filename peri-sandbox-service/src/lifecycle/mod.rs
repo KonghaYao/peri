@@ -29,7 +29,7 @@ mod commit;
 mod description;
 pub(crate) mod fs_guard;
 pub mod launch;
-mod policy;
+pub(crate) mod policy;
 pub mod provider;
 mod start_commit;
 pub mod worker;
@@ -729,7 +729,7 @@ fn superseded_commit(logical_env_id: &str) -> SwarmError {
 }
 
 /// `run_` + 24 hex；与 Bun `run_${randomBytes(12).toString('hex')}` 同形。
-fn new_run_id() -> String {
+pub(crate) fn new_run_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()

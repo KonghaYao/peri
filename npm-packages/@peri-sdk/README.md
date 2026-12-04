@@ -17,17 +17,23 @@ SDK 主入口不启动或停止 Peri CLI、Workspace 进程，也不提供本地
 ## 安装
 
 `@peri-code/sdk` 是宿主侧 ACP / Chat SDK；它不实现 Swarm 的 OpenAI HTTP 客户端。
-调用 [Peri Swarm](../../peri-swarm/README.md#node-sdk-同会话追问与续读) 时使用 npm
+调用 [Peri Swarm](https://github.com/KonghaYao/peri/blob/main/peri-swarm/README.md#node-sdk-同会话追问与续读) 时使用 npm
 `openai`。两者与 Agent CLI 独立版本化。Emscripten/WASM 构建链移除后，`sdk-v*`
 发布工作流已删除，`@peri-code/sdk` 不再产生新的 npm 版本；仓库内用 `bun run build`
 构建本地产物，`package.json` 的版本占位不是已发布版本。
 
+使用本分支的沙箱适配器时，请从同一检出构建 SDK。以下命令在仓库根运行，最后一行输出供宿主安装的本地包路径。
+
 ```bash
-bun add @peri-code/sdk
-# 使用 npm 的 Node 项目也可以 npm install @peri-code/sdk
-# 宿主自己选择具体实现；SDK 不依赖 unstorage
-bun add unstorage
+cd npm-packages/@peri-sdk
+bun install --frozen-lockfile
+bun run build
+pack_dir=$(mktemp -d)
+npm pack --pack-destination "$pack_dir"
+ls "$pack_dir"/*.tgz
 ```
+
+在宿主项目执行 `bun add /实际路径/包名.tgz` 或 `npm install /实际路径/包名.tgz`。下面的 Store 示例另需安装 `unstorage`，宿主也可自行选择实现。
 
 ## 快速开始
 
@@ -250,102 +256,61 @@ const chat = manager.createChat({
 
 `@peri-code/sdk` 不自带官方 MCP 包，使用方自行安装：v2 用 `bun add @modelcontextprotocol/server`；v1 单包路径为 `@modelcontextprotocol/sdk/server/mcp.js`，两版都可直接传入。
 
-## 沙箱生命周期（可选，server-side / host runtime）
+## 沙箱生命周期（可选，宿主侧）
 
-`@peri-code/sdk/sandbox` 是独立的 server-side（宿主运行时）子入口，提供 `SandboxAdapter` 契约、`SandboxManager` + `SandboxHandle` 三层：SDK 只定义契约与按 `sandboxId` 的资源注册表，具体 sandbox 实现由宿主通过 `adapter` 注入。它不是 daemon、control socket 或 SQLite registry，也不感知 session；sandbox 状态只存在于 manager 跟踪的 handle 和 adapter 自己的持久化数据中。主入口、`/portable`、`/view` 不加载它；SDK 核心不 import、不动态 import、也不声明任何 adapter 的 peer 依赖。
+`@peri-code/sdk/sandbox` 在 Node 22.12+ 或 Bun 宿主中提供 `SandboxManager`、`SandboxHandle`、`SandboxAdapter` 契约与官方适配器工厂。宿主显式注入适配器。官方实现为每个实例启动 Rust `peri-sandbox`，由 Rust 管理工作区、worker、MCP 转发和数据删除。主入口、`/portable`、`/view` 无需加载沙箱。
 
-该入口要求宿主运行时为 Node 22.12+ 或 Bun；浏览器、WASM、Edge 不可用。当前只支持 macOS / Linux；Linux 需要可用的 systemd user session，Windows 不支持。
+### 安装与迁移
 
-`adapterOptions` 是 adapter 私有的启动配置：manager 默认值可被单次 `start` 整体替换，不会与默认值合并。`adapterOptions` 用 key 排序后的稳定 JSON 比较；包含函数、类实例、循环引用等不可序列化值时不会静默视为相同。
-
-### 安装与前置条件
-
-SDK 不声明任何 adapter 依赖。使用 `/sandbox` 时自行安装一个 adapter 实现并注入；官方实现是 `peri-sandbox`：
+1. 将原来从独立 npm 包导入的 `createPeriSandboxAdapter` 改为从 `@peri-code/sdk/sandbox` 导入，删除旧包依赖。升级前停止旧实例，保留所需的数据根和 ID。
+2. 在 Linux 或 macOS 上安装 Rust `peri-sandbox`。SDK 不打包二进制。默认从 PATH 查找，也可传 `binaryPath`。从仓库源码构建时，在仓库根运行下方命令。确保 PATH 中没有同名旧 npm 命令。
+3. `doctor --local` 检查本机配置。Linux 本地默认需要 systemd 用户会话。显式使用进程组时无需 systemd，但没有相应的 cgroup 硬额度。平台依赖与部署见 [Rust CLI 手册](https://github.com/KonghaYao/peri/blob/main/peri-sandbox-service/README.md)。
 
 ```bash
-bun add @peri-code/sdk
-# peri-sandbox 尚未发布到 registry；本仓库内使用时从本地 workspace 链接。
+./scripts/cargo-rmcp-patched.sh build --locked -p peri-sandbox
+export PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug:$PATH"
+peri-sandbox doctor --local
 ```
 
-> 官方 `peri-sandbox` adapter 目前未公开发布；发布前可自行实现并注入 adapter。下列 `peri-sandbox` CLI 命令仅在已从本地 workspace 链接该包后可用。
+可选的 `peri-sandbox init` 创建设置文件。默认路径 `~/.peri-sandbox/settings.json` 缺失时可用内置配置。显式指定 `settingsPath` 或 `PERI_SANDBOX_SETTINGS` 时文件必须存在。适配器的 `sandboxesRoot` 覆盖文件中的数据根。单次 `adapterOptions` 整体替换 manager 默认值。
 
-`init` 是可选的环境固定步骤，不是启动前置条件。不传 `settingsPath` 时，adapter 使用默认 settings 路径（`~/.peri-sandbox/settings.json`，可用 `PERI_SANDBOX_SETTINGS` 覆盖）；该文件不存在则回退到内存默认配置，`start()` 可直接用。前提是 Peri 可被发现：`PERI_PATH` 或默认 `~/.peri/peri`，否则报 `unsupported_environment`。
+| 配置位置 | 可选字段 |
+| --- | --- |
+| `createPeriSandboxAdapter(...)` | `binaryPath`、`settingsPath`、`sandboxesRoot`、`disabledSrt` |
+| `adapterOptions` | `workspacePath`、`profileName` 或 `profile`、`port`、`bashCalls`、`minFreeBytes`、`startupTimeoutMs`、`stopTimeoutMs` |
 
-```bash
-bunx peri-sandbox doctor   # 可选：检查平台、Peri、SRT/cgroup，只报告不清理
-```
-
-需要固定 settings 路径、哈希或自定义 profile 时，再执行 `init`：
-
-```bash
-bunx peri-sandbox init     # 写入 ~/.peri-sandbox/settings.json（0600）与 sandboxes/（0700）
-```
-
-`init` 会把 `periPath` 与 SHA-256 固化进 settings，不生成 token、端口或后台服务。`settingsPath` / `sandboxesRoot` 通过 `createPeriSandboxAdapter({ settingsPath, sandboxesRoot })` 传入，两者都可省略；传递显式 `settingsPath` 时文件必须已存在（先 `init` 或手工创建），否则启动报 `invalid_options`。需要显式指定时用 `node:os` 的 `homedir()` 加 `node:path` 的 `join()` 拼接，不要在 JS 参数里写 `"~/..."`，字符串里的 `~` 不会被展开。per-sandbox 的 `profileName` / `profile` / `port` / `bashCalls` / `minFreeBytes` 等通过 `adapterOptions` 传入。
+`workspacePath` 必须是已存在、与托管根分离的私有绝对目录。删除实例时 Rust 保留该外部目录。旧 `startSandbox()` 的 `token`、`tokenFile`、`host` 和 `vault` 不能传入新适配器。每次连接使用当前实例的 MCP 描述符。需要挂载 Vault 的工作负载请使用 [Swarm 与原生 Vault 私桥](https://github.com/KonghaYao/peri/blob/main/docs/design/68-sandbox-vault-runtime.md)。详见[本地实例契约](https://github.com/KonghaYao/peri/blob/main/docs/design/67-sandbox-instance.md)。
 
 ### 用法
 
-Manager 独立于会话：它不接收 session，也不记录 session 映射。`handle.workspace` 返回 `{ id, hostPath, runtimePath }`，`handle.mcpServer()` 返回 ready sandbox 的 MCP 描述符；调用方把 `workspace` 与 MCP 描述符组装进 `createChat`，绑定到哪个会话也由调用方决定。Workspace 不拥有 sandbox 或 session；token 仍只在 `handle.mcpServer()` 的 descriptor 中。
+先在宿主项目中单独验证沙箱。下例可保存为 `sandbox.mjs` 并用 Node 或 Bun 运行。它不需要 Chat、模型或数据库。停止后会保留工作区，记录输出的 ID 后可用 `start({ sandboxId })` 再次打开。
 
-```ts
-import { ChatManager } from "@peri-code/sdk";
-import { SandboxManager } from "@peri-code/sdk/sandbox";
-import { createPeriSandboxAdapter } from "peri-sandbox";
+```js
+import { SandboxManager, createPeriSandboxAdapter } from "@peri-code/sdk/sandbox";
 
-const sandboxes = new SandboxManager({
-  // adapter 必填；SDK 不提供默认 adapter，也不动态 import 任何实现。
-  // 不传 settingsPath：默认 settings 不存在时回退内存默认配置，无需 init。
-  adapter: createPeriSandboxAdapter(),
-  // manager 默认值；可被单次 start 整体替换。
-  adapterOptions: { profileName: "workspace-default" },
-  serverName: "workspace",
-});
+const sandboxes = new SandboxManager({ adapter: createPeriSandboxAdapter() });
+try {
+  const handle = await sandboxes.start();
+  const server = await handle.mcpServer();
+  console.log(handle.sandboxId, handle.workspace.runtimePath, server.name);
+  // server.config contains the bearer. Keep it in the host process.
+} finally {
+  await sandboxes.closeAll();
+}
+```
 
-const sandbox = await sandboxes.start({
-  sandboxId: "sbx_0123456789abcdef0123456789abcdef", // 可选；不传时生成新的 sbx_<32 hex>
-  // per-start adapterOptions 整体替换 manager 默认值。
-  adapterOptions: {
-    profileName: "workspace-default",
-    minFreeBytes: 512 * 1024 * 1024,
-  },
-  // handle 自身的启动/停止预算；省略时继承 manager 默认值。
-  startupTimeoutMs: 60_000,
-  stopTimeoutMs: 10_000,
-});
-const mcp = await sandbox.mcpServer();
-const workspace = sandbox.workspace!; // { id, hostPath, runtimePath }
+接入 Chat 时，把下面这段放进上面的 `try` 块内。它复用快速开始中的 `manager` 和 `settings`。由宿主选择会话绑定，并在关闭沙箱前完成会话操作和关闭 Chat。
 
-const manager = new ChatManager({
-  // Manager = 部署/Store 边界：Store 与机器身份由整个 Manager 共享。
-  store: {
-    storage: database.storageConfig,
-    machineId,
-  },
-  database,
-  kv,
-  chatConfig: {
-    runtime: { /* ... */ },
-    // 可选默认值；这里不传，由每个 chat 自己决定
-  },
-});
-
-// sandbox 绑定到哪个 chat 由调用方决定。
+```js
+if (!handle.workspace) throw new Error("Missing sandbox workspace");
 const chat = manager.createChat({
-  // workspace 决定 agent.cwd 与会话 cwd；不需要再传 agent.cwd/path。
-  workspace,
+  workspace: handle.workspace,
   agent: { settings },
   session: {
     instructions: "Use the sandbox workspace.",
-    mcpServers: { [mcp.name]: mcp.config },
+    mcpServers: { [server.name]: server.config },
   },
 });
-
-// 先关闭 Chat 控制面，再关闭宿主持有的连接与沙箱
-await manager.shutdown();
-await database.close(); // Manager 不关闭注入的 database
-await sandbox.close(); // 终止实例，保留 workspace
-// 或：await sandbox.close({ deleteData: true }); // 同时删除 <sandboxesRoot>/<sandboxId>
-// 或：await sandboxes.closeAll(); // 关闭 manager 跟踪的全部 handle
 ```
 
 需要固定 settings 路径时，在 adapter 选项中显式传入（文件必须已存在或先 `init`；JS 不展开 `~`）：
@@ -353,9 +318,10 @@ await sandbox.close(); // 终止实例，保留 workspace
 ```ts
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { createPeriSandboxAdapter } from "peri-sandbox";
+import { createPeriSandboxAdapter } from "@peri-code/sdk/sandbox";
 
 const adapter = createPeriSandboxAdapter({
+  binaryPath: "/opt/peri/bin/peri-sandbox", // 可选，改为本机二进制路径
   settingsPath: join(homedir(), ".peri-sandbox", "settings.json"),
   sandboxesRoot: join(homedir(), ".peri-sandbox", "sandboxes"), // 可选：覆盖 settings 中的部署根
 });
@@ -373,14 +339,14 @@ const adapter = createPeriSandboxAdapter({
 | `closeAll({ deleteData? })` | 并发关闭全部 handle；成功的移除，失败的保留并抛 `AggregateError`，可重试。 |
 | `size` | 当前跟踪的 handle 数量。 |
 
-Manager 选项：`adapter`（必填，缺失时构造抛 `invalid_options`）、`adapterOptions`（默认值，per-start 整体替换）、`serverName`（默认 `workspace`，不能使用 `web` / `artifact` / `cron` / `workflow`）、`startupTimeoutMs`、`stopTimeoutMs`、`signal`。`signal` 只作为 `start` 的默认取消信号，`closeAll` 不继承。adapter 实现细节（`settingsPath`、`sandboxesRoot`、`profile`、`port`、`bashCalls`、`minFreeBytes` 等）由 adapter 的 options/start options 定义。
+Manager 选项：`adapter`（必填，缺失时构造抛 `invalid_options`）、`adapterOptions`（默认值，per-start 整体替换）、`serverName`（默认 `workspace`，不能使用 `web` / `artifact` / `cron` / `workflow`）、`startupTimeoutMs`、`stopTimeoutMs`、`signal`。`signal` 只作为 `start` 的默认取消信号，`closeAll` 不继承。manager 独立限制调用等待时间，启动默认 45 秒，停止默认 15 秒。Rust worker 依次采用 `adapterOptions`、单次管理调用显式值、manager 显式值、Rust 设置或内置默认值。延长 worker 预算时应同时核对外层等待时间。若宿主先超时，保留 handle，待原生进程退出后重试关闭。
 
 **`SandboxAdapter`**
 
 ```ts
 interface SandboxAdapter<TOptions = unknown> {
-  start(options: { sandboxId: string; signal?: AbortSignal; options?: TOptions }): Promise<SandboxAdapterInstance>;
-  deleteData?(sandboxId: string): Promise<void>;
+  start(options: { sandboxId: string; signal?: AbortSignal; startupTimeoutMs?: number; stopTimeoutMs?: number; options?: TOptions }): Promise<SandboxAdapterInstance>;
+  deleteData?(sandboxId: string, stopTimeoutMs?: number): Promise<void>;
 }
 
 interface SandboxAdapterInstance {
@@ -391,11 +357,14 @@ interface SandboxAdapterInstance {
     runtimePath: string; // Agent/session 看到的根，必须是绝对路径
   };
   readonly mcpServer: { type: "http"; url: string; headers: Record<string, string> }; // token 只在这里
+  readonly exited?: Promise<void>;
   close(): Promise<void>;
 }
 ```
 
-`peri-sandbox` 的 `createPeriSandboxAdapter()` 返回 `{ id: sandboxId, hostPath: workspacePath, runtimePath: workspacePath }`；本地 sandbox 两个路径相同，远程 sandbox 可让两者不同，由 adapter 自己决定。Adapter 返回的 `sandboxId` 必须与请求一致，`workspace.runtimePath` 必须是绝对路径，`mcpServer` 必须是 loopback HTTP descriptor；否则 `start()` 失败并关闭已返回的实例。
+manager 向适配器传递显式提供的 `startupTimeoutMs` 和 `stopTimeoutMs`。进程型适配器可用 `exited` 报告子进程结束。若当前实例在就绪期间意外退出，handle 会清除旧端点并转入 `failed`。
+
+官方适配器启动 `peri-sandbox run --stdio`，收到就绪消息后将实例的工作区映射为 `{ id: sandboxId, hostPath: workspacePath, runtimePath: workspacePath }`；本地 sandbox 两个路径相同，远程 sandbox 可让两者不同，由 adapter 自己决定。Adapter 返回的 `sandboxId` 必须与请求一致，`workspace.runtimePath` 必须是绝对路径，`mcpServer` 必须是 loopback HTTP descriptor；否则 `start()` 失败并关闭已返回的实例。
 
 **`SandboxHandle`**
 
@@ -421,7 +390,7 @@ interface SandboxAdapterInstance {
 4. `stop()` 只关闭实例，handle 仍可再次 `start()`；`close()` 成功后才从 `get`/`list` 消失。`closeAll()` 部分失败时，失败 handle 保留以便重试。
 5. 生命周期不持久：宿主/实例退出后在途请求、Task 映射与 Bash 预算都会丢失；workspace 文件保留。不要依赖旧实例的 URL 或 token。
 6. `SandboxManager` 构造时缺少 `adapter` 抛 `invalid_options`；环境/配置错误、id 冲突、启动或停止失败分别使用稳定的 `SandboxManagerError.code`。Adapter 抛出的稳定 `code`（如 `conflict`、`start_cancelled`、`limit_exceeded`）会被映射。
-7. 沙箱隔离由 adapter 实现决定；使用 `peri-sandbox` 时由 `adapterOptions.profile` / `profileName` 控制（出站域名、只读路径、内存/CPU/pids 上限）。SDK 不扩大这些权限，也不把 token 写入日志或状态。
+7. 沙箱隔离由 adapter 实现决定；官方适配器把 `profile` 或 `profileName` 交给 Rust，默认使用内嵌 SRT。具体额度取决于 provider。显式 `disabledSrt: true` 只适合受信环境中的直连测试。
 8. 同一 `sandboxId` 的创建参数不可静默改写：显式冲突返回 `conflict`，需先 `close()` 再用新参数创建。`adapterOptions` 按 key 排序的稳定 JSON 比较；不可序列化且不是同一引用时同样按冲突处理。
 
 ## 观测快照（只读轮询）
@@ -470,7 +439,7 @@ tracker.snapshot(); // revision / complete / rootRunning / activeInternalTasks /
 | `@peri-code/sdk` | Chat 控制面、展示契约、活动投影、config/storage 读取工具 |
 | `@peri-code/sdk/view` | 浏览器安全展示出口；需要打包包内 Yjs 依赖 |
 | `@peri-code/sdk/portable` | 不装配 Bun/stdio 进程或本地 SQLite；Chat 控制面 + 执行准入核心 |
-| `@peri-code/sdk/sandbox` | server-side（Node 22.12+ / Bun）；`SandboxAdapter` 契约 + `SandboxManager` 多实例注册表 + `SandboxHandle`；实现由宿主注入，SDK 不加载具体 adapter，session 由调用方组装并在 `createChat` 传入 |
+| `@peri-code/sdk/sandbox` | server-side（Node 22.12+ / Bun）；`SandboxAdapter` 契约 + `SandboxManager` 多实例注册表 + `SandboxHandle`；宿主可注入同一入口的 `createPeriSandboxAdapter()` 调用本地 Rust 二进制，session 由调用方组装并在 `createChat` 传入 |
 | `@peri-code/sdk/observe` | 只读观测快照：`observeBackend({ chats, sandboxes? })`；组合 Chat/Sandbox 状态与安全 endpoint，不启动实例、不新增存储 |
 | `@peri-code/sdk/openui` | 轻量门面：围栏切分、主题桥与共享类型 |
 | `@peri-code/sdk/openui/renderer` | `OpenUIProgram`；重出口，消费端应懒加载 |
@@ -667,9 +636,9 @@ next = Button("展开阻塞项", @ToAssistant("展开阻塞项并给出处理建
 
 ## 示例
 
-- [Chat 架构设计](../../docs/design/44-sdk-chat.md)
+- [Chat 架构设计](https://github.com/KonghaYao/peri/blob/main/docs/design/44-sdk-chat.md)
 - [SDK 执行归属](https://github.com/KonghaYao/peri/blob/main/docs/design/45-sdk-ownership.md)
-- [代码索引](../../docs/code-index/peri-ts-sdk.md)
+- [代码索引](https://github.com/KonghaYao/peri/blob/main/docs/code-index/peri-ts-sdk.md)
 - [demo.ts](https://github.com/KonghaYao/peri/blob/main/npm-packages/@peri-sdk/examples/demo/demo.ts) 使用 `runtime.kind="transport"`，由 `PERI_ACP_TRANSPORT_MODULE` 注入宿主 transport。
 
 示例通过 `ChatView` + 二进制同步帧驱动浏览器 `ChatReplica`；示例用 SSE 适配器承载逻辑帧，生产消费端使用 WebSocket。

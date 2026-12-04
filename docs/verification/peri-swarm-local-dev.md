@@ -1,5 +1,7 @@
 # Peri Swarm 本地开发链路验收（汇总）
 
+> 文中 TypeScript 沙箱路径和复跑命令对应当时基线。该包已删除，现行命令见 [Rust 沙箱验收](peri-sandbox-native-v1.md)。
+
 - 状态：验收记录（汇总 2026-11-20 的多次真实本地运行；不重写历史原始记录）
 - 日期：2026-11-20
 - 工作树：`/Users/konghayao/code/ai/peri/.worktrees/peri-swarm-local-dev`
@@ -89,9 +91,7 @@ Peri 二进制为 `target/debug/peri`。每次运行的二进制 SHA-256 记录�
 
 ## 5. 复现与门禁
 
-操作步骤（环境变量、启动顺序、SDK 示例）见
-[peri-swarm README](../../peri-swarm/README.md)；沙箱服务的独立用法见
-[peri-sandbox README](../../npm-packages/peri-sandbox/README.md)。
+旧步骤请在上述基线查阅。当前操作入口见 [peri-swarm README](../../peri-swarm/README.md) 和 [Rust 沙箱手册](../../peri-sandbox-service/README.md)。
 
 本地可重复的自动化门禁（不依赖 Loom/Rivet/Bun）：
 

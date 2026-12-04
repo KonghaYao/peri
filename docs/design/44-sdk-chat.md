@@ -29,9 +29,9 @@ Manager 使用 `ownership:<base64url(sessionId)>` 记录 owner。KV 协议是读
 | --- | --- |
 | 主入口、`/portable` | Chat 控制面；portable 另导出可由嵌入方驱动的执行准入核心，仍依赖 Node 能力。 |
 | `/view` | 浏览器只读副本、载荷与同步协议。 |
-| `/sandbox` | 宿主显式注入 adapter；manager 按 sandbox ID 管理实例，handle 给出工作区引用与 MCP descriptor，调用方决定附着哪些会话。 |
+| `/sandbox` | 宿主显式注入 adapter。随 SDK 提供的 `createPeriSandboxAdapter()` 启动 [Rust 本地实例](67-sandbox-instance.md)。manager 按 sandbox ID 管理实例，handle 给出工作区引用与 MCP descriptor，调用方决定附着哪些会话。 |
 | `/observe`、`/openui` 及其子入口 | 宿主观测接口与展示组件，按需引入。 |
 
-同一 sandbox ID 的重复启动必须与已有选项相容，冲突显式失败。SDK 不随构建绑定具体沙箱。实际公开导出与支持端以 [包清单](../../npm-packages/@peri-sdk/package.json) 和 [代码索引](../code-index/peri-ts-sdk.md) 为准。
+同一 sandbox ID 的重复启动必须与已有选项相容，冲突显式失败。SDK 不打包沙箱二进制。实际公开导出与支持端以 [包清单](../../npm-packages/@peri-sdk/package.json) 和 [代码索引](../code-index/peri-ts-sdk.md) 为准。
 
 [返回 40 ACP 连接与会话协议](40-acp-protocol.md) · [设计目录](README.md)

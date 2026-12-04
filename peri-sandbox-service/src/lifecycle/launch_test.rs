@@ -333,3 +333,25 @@ fn an_srt_plan_clears_the_host_environment() {
         "SRT plans never carry the outer token"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn local_systemd_plan_keeps_managed_home_and_uses_selected_workspace_and_unit_prefix() {
+    let provider = ProviderKind::SystemdUserUnit;
+    let mut layout = layout_for(provider, &spec()).unwrap();
+    layout.workspace = "/tmp/caller-owned".into();
+    let plan = plan_with_layout(
+        provider,
+        &spec(),
+        &executable(),
+        Some(&srt()),
+        &SystemdLimits::default(),
+        &layout,
+        Some("custom-"),
+    )
+    .unwrap();
+    let args = plan.render_args();
+    assert!(args.contains(&format!("--unit=custom-{SANDBOX_ID}-{RUN_ID}.service")));
+    assert!(args.contains(&format!("HOME={}", sandbox_root().join("home").display())));
+    assert_eq!(args.last().unwrap(), "/tmp/caller-owned");
+}

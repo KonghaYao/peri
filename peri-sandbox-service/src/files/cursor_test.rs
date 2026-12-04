@@ -1,6 +1,6 @@
 //! 游标 wire format 与 UTF-16 排序的契约测试。
 //!
-//! 期望字符串由仓库内的 Bun 实现生成（命令见 `cursor_test` 注释），任何字段
+//! 期望字符串来自旧版本的持久化游标。任何字段
 //! 顺序、padding 或字母表变化都会让跨实现续页失效。
 
 use std::cmp::Ordering;
@@ -21,10 +21,6 @@ fn encoded(json: &[u8]) -> String {
 
 #[test]
 fn bun_cursors_decode_and_reencode_byte_for_byte() {
-    // 生成命令（Bun 1.4.4）：
-    //   bun -e 'import {encodeCursor} from "./npm-packages/peri-sandbox/src/swarm/files.ts";
-    //           console.log(encodeCursor("asc","/workspace/a.txt"));
-    //           console.log(encodeCursor("desc","/workspace/😀.txt"));'
     assert_eq!(
         encode_cursor(FileOrder::Asc, "/workspace/a.txt"),
         BUN_ASC_ASCII

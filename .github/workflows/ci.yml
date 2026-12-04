@@ -71,7 +71,7 @@ jobs:
     build:
         name: Build (${{ matrix.os }})
         env:
-            MISE_ENABLE_TOOLS: rust,python,cmake,cargo-nextest
+            MISE_ENABLE_TOOLS: rust,python,cmake,cargo-nextest${{ matrix.sdk_tools }}
         needs: changes
         if: needs.changes.outputs.docs_only != 'true'
         runs-on: ${{ matrix.runner }}
@@ -86,6 +86,7 @@ jobs:
                       runner: ubuntu-24.04
                       target: x86_64-unknown-linux-gnu
                       cache_key: linux-x86_64
+                      sdk_tools: ',node,bun'
                     - os: macos-latest
                       runner: macos-latest
                       target: aarch64-apple-darwin
@@ -220,6 +221,14 @@ jobs:
                   | package(=peri-agent) & binary(=compact_session_adversarial_test)
                   | package(=peri-agent) & binary(=compact_session_manual_adversarial_test)
                   | package(=peri-agent) & binary(=compact_authority_projection_test))'
+
+            # Cargo builds the CLI for the integration tests above. Exercise that
+            # exact binary through the SDK without a second workspace build.
+            - name: Test native sandbox through the TypeScript SDK
+              if: runner.os == 'Linux'
+              env:
+                  PERI_SANDBOX_TEST_BIN: ${{ github.workspace }}/target/debug/peri-sandbox
+              run: mise run test:sandbox-sdk
 
             - name: Run PostgreSQL session and Swarm state contracts
               if: runner.os == 'Linux'

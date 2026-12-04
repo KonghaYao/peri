@@ -109,11 +109,11 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 
 ## peri-sandbox 原生执行服务
 
-`peri-sandbox-service/`（package/bin `peri-sandbox`）是唯一的沙箱服务实现；变量名沿用已移除的 Bun 服务，下表是这些变量的权威说明。
+`peri-sandbox-service/`（package/bin `peri-sandbox`）同时提供 [本地单实例](../design/67-sandbox-instance.md) 与 Swarm 托管服务。以下 `PERI_SWARM_*` 服务变量用于托管模式。本地 `run` 使用独立工作区根与实例凭据。
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
-| `PERI_SANDBOX_PROVIDER` | Rust 服务缺省在 macOS 选择 `macos`，在 Linux 选择 `process-group`。显式 `auto` 在 Linux 选择 `systemd`。裸跑由命令行 `--disabled-srt` 显式选择。`systemd` 提供 cgroup 级 CPU、内存和进程数额度。 | `peri-sandbox-service/src/lifecycle/provider.rs` |
+| `PERI_SANDBOX_PROVIDER` | 托管 `serve` 缺省在 macOS 使用进程组，在 Linux 选择 `process-group`。本地 `run` 缺省为 `auto`，在 Linux 选择 `systemd`，在 macOS 使用进程组。裸跑由命令行 `--disabled-srt` 显式选择。`systemd` 提供 cgroup 级 CPU、内存和进程数额度。 | `peri-sandbox-service/src/lifecycle/provider.rs` |
 | `PERI_SWARM_SANDBOXES_ROOT` | 沙箱根目录；缺省 `~/.peri-swarm/sandboxes`，必须绝对。`serve` 缺失时按 0700 创建，已存在则必须是真实目录且权限不宽于 0700；非法值报 `invalid_config`。doctor 不创建目录，缺失或权限不符记为失败。 | `peri-sandbox-service/src/config.rs` |
 | `PERI_SWARM_BUN_BIND` | 监听地址，缺省 `127.0.0.1:8081`；只接受 loopback 三值（`127.0.0.1`/`::1`/`localhost`）或显式 opt-in 的非 loopback，端口 1..65535；非法值报 `invalid_config`。名字沿用已移除的 Bun 服务。 | `peri-sandbox-service/src/config.rs` |
 | `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK` | 非 loopback 绑定的显式开关；`1/true/yes/on` 或 `0/false/no/off`，其他值报 `invalid_config`。开启后仍要求非空 `PERI_SWARM_BUN_TOKEN`。 | 同上 |
@@ -125,7 +125,7 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `PERI_SANDBOX_NODE_ID` | 执行服务的节点名，内容匹配主控清单，随本地 SQLite 根持久登记。 | `peri-sandbox-service/src/v1/mod.rs` |
 | `PERI_SANDBOX_PUBLIC_BASE_URL` | `mcp_url` 使用的 HTTP(S) origin。缺省取服务监听地址。Swarm 配置的 Sandbox 地址须一致。 | `peri-sandbox-service/src/main.rs` |
 | `PERI_SWARM_IDLE_MS` | 空闲回收阈值（毫秒），缺省 30 分钟；非负整数，`0` 关闭回收；非法值报 `invalid_config`。 | `peri-sandbox-service/src/config.rs`、`src/idle.rs` |
-| `PERI_SANDBOX_SETTINGS` | 旧 settings 文档路径，缺省 `~/.peri-sandbox/settings.json`；只读校验 strictObject（`periPath`/`periSha256` 必填），不写回、不新增键。显式路径缺失或 schema 非法在 doctor 中记为失败。 | `peri-sandbox-service/src/settings.rs` |
+| `PERI_SANDBOX_SETTINGS` | 本地实例与托管服务共用的 settings 文件，缺省 `~/.peri-sandbox/settings.json`。本地 `--settings` 优先。默认文件缺失时可用内置配置，显式指定的文件必须存在。解析拒绝未知键。旧字段 `periPath` 和 `periSha256` 可省略，若存在仍校验格式。worker 使用当前 Rust 二进制。 | `peri-sandbox-service/src/settings.rs` |
 
 ## Swarm Vaults
 

@@ -149,6 +149,15 @@ pub(crate) fn lock_root(root: &std::path::Path) -> Result<std::fs::File, Problem
         .open(root.join("sandbox.lock"))
         .map_err(Problem::internal)?;
     owner.try_lock().map_err(Problem::internal)?;
+    if root
+        .join(".local-locks")
+        .try_exists()
+        .map_err(Problem::internal)?
+    {
+        return Err(Problem::invalid(
+            "choose a hosted registry root separate from local instances",
+        ));
+    }
     Ok(owner)
 }
 

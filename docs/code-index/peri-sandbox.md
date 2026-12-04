@@ -1,9 +1,10 @@
 # peri-sandbox 代码索引
 
-`peri-sandbox-service` 构建 `peri-sandbox`。同一 Rust 二进制负责执行端、可选的多机主控、Workspace worker 和 Linux Vault 私桥。[操作说明](../../peri-sandbox-service/README.md) · [Sandbox v1](../design/peri-sandbox-v1.openapi.yaml) · [Swarm 对接](../design/63-swarm-environments.md)
+`peri-sandbox-service` 构建 `peri-sandbox`。同一 Rust 二进制负责本地单实例、执行端、可选的多机主控、Workspace worker 和 Linux Vault 私桥。[操作说明](../../peri-sandbox-service/README.md) · [Sandbox v1](../design/peri-sandbox-v1.openapi.yaml) · [Swarm 对接](../design/63-swarm-environments.md)
 
 | 关注点 | 代码入口 | 职责 |
 | --- | --- | --- |
+| 本地单实例 | [本地命令](../../peri-sandbox-service/src/local/)、[SDK 适配器](../../npm-packages/@peri-sdk/src/sandbox/native.ts) | `run` 管理单个工作区。SDK 显式注入 `createPeriSandboxAdapter()`，通过子进程取得 MCP 端点。关闭保留数据，显式删除交给 Rust。 |
 | 服务启动、自检 | [main.rs](../../peri-sandbox-service/src/main.rs)、[config.rs](../../peri-sandbox-service/src/config.rs)、[doctor.rs](../../peri-sandbox-service/src/doctor.rs) | `serve` 与 `doctor` 共用启动配置。默认回环和内嵌 SRT，要求 Bearer。普通工作区可以显式 `--disabled-srt`。 |
 | 原生 API | [v1/mod.rs](../../peri-sandbox-service/src/v1/mod.rs) | 登记、观察、启动、停止与退役。资源返回工作区头。管理和文件失败使用 HTTP Problem。 |
 | 持久身份 | [v1/registry.rs](../../peri-sandbox-service/src/v1/registry.rs)、[bindings.rs](../../peri-sandbox-service/src/bindings.rs)、[protocol](../../peri-sandbox-protocol/src/lib.rs) | SQLite 保存登记和运行绑定。协议 crate 持有 ID 格式、派生函数与工作区响应头。旧普通 `bindings.json` 可离线导入。 |
@@ -15,4 +16,4 @@
 | Vault | [vault](../../peri-sandbox-service/src/vault/) | 私有 Unix socket 和继承 FD 交接凭据。Vault 独立根和 cgroup 归属，使用内嵌 SRT。 |
 | Swarm 客户端 | [sandbox/client.rs](../../peri-swarm/src/sandbox/client.rs)、[sandbox/client/native.rs](../../peri-swarm/src/sandbox/client/native.rs) | 核对身份、持久工作区和可信 MCP URL。Swarm 持有逻辑环境与会话，客户端通过 v1 装配 hosted 工作区。 |
 
-测试入口见 [原生 v1 验收](../verification/peri-sandbox-native-v1.md) 与 [Vault 验收](../verification/peri-sandbox-native-vault.md)。进程内 SDK 适配器见 [单实例工作区](../design/67-sandbox-instance.md)。
+测试入口见 [原生 v1 验收](../verification/peri-sandbox-native-v1.md) 与 [Vault 验收](../verification/peri-sandbox-native-vault.md)。本地 CLI 与 SDK 适配器见 [单实例工作区](../design/67-sandbox-instance.md)。

@@ -1,5 +1,7 @@
 # Peri Swarm 本地会话、沙箱与恢复验收
 
+> 文中 TypeScript 沙箱路径和复跑命令对应当时基线。该包已删除，现行命令见 [Rust 沙箱验收](peri-sandbox-native-v1.md)。
+
 基线为 `3de541f77420d8edb9dc67c9f68b6ffc2410a08c`。持久化使用同一 Loom 部署中的两个逻辑库。全部 SDK 与故障注入测试使用本地确定性模型。
 
 | 用户场景 | 验收观察 |

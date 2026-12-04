@@ -1,4 +1,38 @@
-# Rust Sandbox v1 与 Mini 验收
+# Rust Sandbox 本地实例、v1 与 Mini 验收
+
+## 2026-12-03 本地 CLI 与 TypeScript SDK
+
+本节针对 `2dbf7cbb2` 上的[本地实例迁移](../design/67-sandbox-instance.md)。旧 npm 实现的测试仅保留为[历史记录](sandbox-compatibility.md)。下方 Swarm、Mini 和 Vault 的早期记录各有自己的基线。
+
+从仓库根目录复跑。Linux CI 为 SDK 指定本次构建的 Rust 二进制。macOS 也可手工运行同一任务。
+
+```bash
+./scripts/cargo-rmcp-patched.sh test --locked -p peri-sandbox -p peri-sandbox-protocol
+mise run test:sandbox-sdk
+```
+
+[SDK 联测任务](../../scripts/test-sandbox-sdk.sh) 默认构建原生程序，也可使用环境变量 `PERI_SANDBOX_TEST_BIN` 指向已有构建。脚本按锁文件安装 SDK 依赖，检查类型，构建 SDK，再运行沙箱测试。单独运行 SDK 测试时需确认传入了二进制并实际执行了[进程联测](../../npm-packages/@peri-sdk/tests/sandbox-native.integration.test.ts)。该用例从构建后的 SDK 导入适配器，要求 MCP 可列工具，运行中拒绝删除，重启后可读回工作区文件，凭据更新，并且显式删除可重复执行。
+
+Linux x86_64 本地验证使用 Node 24.22.3、Bun 1.4.5 和 TypeScript 7.0.2。
+
+| 范围 | 结果 |
+| --- | --- |
+| Rust 沙箱与协议 | 两轮各 199 项通过，其中 [本地 CLI](../../peri-sandbox-service/tests/local_cli.rs) 6 项直连测试覆盖前台停止、管道关闭、工作区复用、冲突、显式删除和本地自检。全仓格式检查与沙箱相关 crate 的全目标 Clippy 通过，外部依赖 `srt-proxy` 仍有警告。 |
+| SDK 沙箱 | `mise run test:sandbox-sdk` 通过，含类型检查、构建和 54 项测试。Bun 经真实 MCP 读回文件，Node 确认删除实例保留调用方提供的外部工作区。超时用例确认宿主等待先到期时保留 handle，可在子进程退出后重试关闭。 |
+| 独立项目安装 | 按 [SDK README](../../npm-packages/@peri-sdk/README.md) 构建并执行 `npm pack`，新建 ESM 项目用 npm 安装 tarball。严格类型检查在 bundler 和 NodeNext 解析模式下均通过。Node 并发启动两个实例，均可列工具。运行中删除被拒绝，重启后数据仍在，显式清除后外部文件仍在。 |
+| 旧配置迁移 | 从基线取旧 `settings.example.json`，仅将数据根换为临时目录。按原算法用含中文的会话键预建工作区与标记文件。Rust CLI 通过 `--session-key` 打开，结束后再由独立安装的 SDK 通过相同 ID 打开。两次路径一致，标记文件和原设置内容均保留。 |
+| Node 并发复跑 | 同时运行 6 个工作区，各停止再启动 5 次。各工作区的内容互不混淆，显式清理后对应的托管目录均已移除。 |
+| SDK 全量测试 | 591 项通过、2 项失败。两项均在原基线复现。`chat-document.test.ts` 引用了不存在的 `session-docs`，`chat-action.test.ts` 预期拒绝一条实际被接受的 elicitation 答案。 |
+| Swarm 沙箱相关单元测试 | 18 项通过。7 项 Vault 用例因测试夹具要求的 `/tmp` 目录不存在，在创建临时目录时失败，未执行到私桥协议断言。排除这 7 项后重跑，18 项通过。独立环境检查也观察到创建 Unix socket 返回 `EPERM`。 |
+| 文档 | 功能目录、历史清单、仓内 Markdown 链接检查通过。检查器自身 28 项测试通过。 |
+
+本轮成功的进程联测使用直连 worker，覆盖普通实例的协议和生命周期。平台隔离还需单独验收。
+
+- Linux systemd 本地自检报告 cgroup v2 不可用。
+- Linux 进程组本地自检通过，但实际内嵌 SRT 在 MCP 握手前报告 `Failed to start local proxy`。尚未确定底层原因。
+- 本机没有 macOS 环境。
+
+要在具备平台依赖的宿主上复跑内嵌 SRT，执行 `PERI_SANDBOX_TEST_SRT=1 mise run test:sandbox-sdk`。按所选 provider 分别记录 Linux systemd、Linux 进程组与 macOS 的结果。该任务不覆盖 Vault 私桥、Swarm 部署或镜像。
 
 ## 2026-12-03 Swarm 原生链路
 

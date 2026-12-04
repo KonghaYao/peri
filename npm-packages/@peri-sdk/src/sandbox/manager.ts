@@ -1,32 +1,30 @@
 import { randomBytes } from "node:crypto";
 import {
   DEFAULT_SANDBOX_SERVER_NAME,
-  DEFAULT_STARTUP_TIMEOUT_MS,
-  DEFAULT_STOP_TIMEOUT_MS,
   SandboxHandle,
   assertServerName,
   positiveTimeout,
   type SandboxHandleConfig,
-} from "./handle";
+} from "./handle.js";
 import {
   SandboxManagerError,
   type SandboxAdapter,
   type SandboxManagerOptions,
   type SandboxManagerStartOptions,
-} from "./types";
-import type { SandboxObservation } from "../contracts/observability";
+} from "./types.js";
+import type { SandboxObservation } from "../contracts/observability.js";
 import {
   compareObservationIds,
   redactObservationText,
   safeEndpointUrl,
-} from "../util/observability";
+} from "../util/observability.js";
 
 interface NormalizedOptions<TOptions> {
   adapter: SandboxAdapter<TOptions>;
   adapterOptions?: TOptions;
   serverName: string;
-  startupTimeoutMs: number;
-  stopTimeoutMs: number;
+  startupTimeoutMs?: number;
+  stopTimeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -94,7 +92,7 @@ function adapterOptionsEqual(left: unknown, right: unknown): boolean {
 }
 
 /**
- * Resource registry for in-process sandboxes, keyed by `sandboxId`.
+ * Resource registry for host-managed sandboxes, keyed by `sandboxId`.
  *
  * The manager knows nothing about chat sessions or a concrete sandbox
  * implementation: it neither receives a session key nor stores a session
@@ -116,8 +114,8 @@ export class SandboxManager<TOptions = unknown> {
       adapter: options.adapter,
       ...(options.adapterOptions === undefined ? {} : { adapterOptions: options.adapterOptions }),
       serverName,
-      startupTimeoutMs: positiveTimeout(options.startupTimeoutMs, DEFAULT_STARTUP_TIMEOUT_MS),
-      stopTimeoutMs: positiveTimeout(options.stopTimeoutMs, DEFAULT_STOP_TIMEOUT_MS),
+      startupTimeoutMs: positiveTimeout(options.startupTimeoutMs),
+      stopTimeoutMs: positiveTimeout(options.stopTimeoutMs),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     };
   }

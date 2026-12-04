@@ -1,9 +1,36 @@
 # peri-sandbox
 
-Peri Swarm 的沙箱执行面：单实例、有状态、以本地 SQLite 为权威登记的 Rust 服务，
-二进制名 `peri-sandbox`。它承接普通 Sandbox API v1、生命周期、Workspace MCP 转发、
-文件桥、worker 启动，以及 Linux 上的 Vault 私有 Unix socket 桥。`serve`、隐藏子命令
-`mcp-start`、沙箱 worker 与 Vault 私桥都来自同一二进制。
+Rust 二进制 `peri-sandbox` 同时提供本地单实例和 Swarm 托管服务。两种模式共用
+Workspace worker、启动器和内嵌 SRT。独立 npm 沙箱包已删除。Node 或 Bun 用户
+从 [SDK](../npm-packages/@peri-sdk/README.md) 的 `@peri-code/sdk/sandbox` 入口导入
+`createPeriSandboxAdapter()`，并把 Rust 二进制放在 PATH 上或指定 `binaryPath`。
+
+## 在本机启动一个工作区
+
+在仓库根目录构建。Linux 本地默认使用 systemd 用户单元，macOS 使用进程组。
+请先检查[平台依赖与资源额度](#6-隔离与-provider)。
+
+```bash
+./scripts/cargo-rmcp-patched.sh build --locked -p peri-sandbox
+export PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug:$PATH"
+peri-sandbox doctor --local
+peri-sandbox run --session-key demo
+```
+
+`run` 在前台运行。就绪后输出工作区路径、ID、回环 MCP 地址和本次连接的凭据
+文件路径。按 Ctrl+C 停止，之后用相同的根和键重新打开。若需要固定设置，可先用
+`peri-sandbox init` 创建默认文件。可用 `--settings` 指定文件，用 `--sandboxes-root`
+指定独立的本地数据根。需要清除已停止实例的托管数据时，显式执行
+`peri-sandbox delete --sandbox-id <id>`，并传入与启动时相同的设置和根目录。
+
+SDK 使用 `run --stdio`，就绪行含私密凭据，不能写入日志。宿主关闭输入管道后，
+Rust 停止该实例。实例选项、显式工作区和迁移步骤见[本地实例契约](../docs/design/67-sandbox-instance.md)。
+本地模式无需配置 Swarm 的 Bearer。
+
+## 部署 Swarm 托管服务
+
+下文的服务配置、登记库和 API 均针对 `serve`。服务模式使用独立的数据根，通过
+Sandbox API v1 管理多个工作区，并可在 Linux 上启用 Vault 私桥。
 
 - **契约**：[Sandbox v1 OpenAPI](../docs/design/peri-sandbox-v1.openapi.yaml)、
   [Swarm 环境与 MCP](../docs/design/63-swarm-environments.md)、
@@ -70,9 +97,9 @@ Release 资产：`peri-sandbox-linux-x86_64.tar.gz`、`peri-sandbox-linux-aarch6
 
 从源码构建：`./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox`。
 
-同名 npm/bun 包 `npm-packages/peri-sandbox` 是进程内 SDK adapter，**不是**本服务的发布面（将由他人另行移除）。
+本地 CLI 和 SDK 需要支持 `run --stdio` 的版本。用 `peri-sandbox --help` 确认所装版本列出该命令。若所选发行版尚未包含它，请按本文开头的步骤从源码构建。
 
-## 1. 是什么 / 不是什么
+## 1. 服务职责
 
 | 单元 | 职责 |
 | --- | --- |
@@ -81,19 +108,7 @@ Release 资产：`peri-sandbox-linux-x86_64.tar.gz`、`peri-sandbox-linux-aarch6
 | `peri-sandbox-protocol` | 共享的 Sandbox 身份派生与工作区响应头，以及 Vault 私桥协议 |
 | `SandboxClient`（Swarm 内） | native v1 客户端：reserve/start/observe/stop/delete 与文件读写 |
 
-它是：
-
-- 一台执行机上一个服务实例的**执行面**；一个服务进程托管多个沙箱，每个沙箱有
-  同二进制拉起的 worker 子进程。
-- `workspace`、`home`、`policy.json` 与本地 `sandbox.sqlite` 的持有者。
-- 逻辑环境到物理沙箱身份的唯一落点；Swarm 只保存绑定并校验路径。
-
-它不是：
-
-- Swarm 网关：不持有会话、Rivet actor、`swarm_bindings` 或 PostgreSQL。
-- 可水平扩容的无状态服务：状态根与 SQLite 是单副本事实源。
-- 通用 MCP 服务器：worker 只提供 `workspace` 能力，且只走 stdio。
-- 模板执行器：这里只创建空 workspace，不应用模板或冷态 seed。
+每台执行机运行一个服务实例，由它持有 `workspace`、`home`、`policy.json` 与本地 `sandbox.sqlite`。单个服务可以管理多个 worker。每个 worker 通过 stdio 提供 `workspace` 能力。Swarm 持有会话、Rivet actor、逻辑绑定和模板预置。
 
 ## 2. 拓扑与职责边界
 
@@ -185,7 +200,7 @@ Swarm 在 `native.rs` 中把 `stopped && !has_started` 映射回逻辑上的 res
 
 - 所有 `/v1` 与 `/internal/v1/node` 都要求 `Authorization: Bearer <token>`；
   `/healthz` 除外。
-- `serve` 和 `doctor` 都要求 `PERI_SWARM_BUN_TOKEN`。两者共用启动配置校验，并拒绝
+- `serve` 和托管自检 `doctor` 都要求 `PERI_SWARM_BUN_TOKEN`。两者共用启动配置校验，并拒绝
   `PERI_SANDBOX_LEGACY_HTTP=1` 和非空的 `PERI_SANDBOX_SRT_CLI`。
 - 默认监听 `127.0.0.1:8081`。非 loopback 必须同时满足
   `PERI_SWARM_BUN_BIND_ALLOW_NON_LOOPBACK=1` 且 token 非空。
@@ -272,8 +287,7 @@ Vault 与 `--disabled-srt`、执行端模式互斥；Vault 根不得与普通根
 | `macos` | macOS | `macos-process-group` | 显式值 |
 | `direct` | 任意 | 同二进制 `mcp-start` | 无额外隔离；服务模式必须配 `--disabled-srt` |
 
-`PERI_SANDBOX_PROVIDER` 未设置时，`serve` 的选择不是 `auto`：Linux 回落到
-`process-group`，macOS 才回落到 `auto`。显式 `auto` 在 Linux 会选 systemd。
+上表的未设置行适用于 `serve`。本地 `run` 默认使用 `auto`，在 Linux 上选择 systemd。
 `process-group`、`systemd`、`macos` 的平台不匹配会启动失败；未知值也是
 `invalid_config`。
 
@@ -338,6 +352,10 @@ nodes:
 
 ## 9. 测试与验收
 
+在 Linux 或 macOS 上运行 `mise run test:sandbox-sdk`，验证 SDK 与本地 Rust 子进程交接。
+该任务默认构建二进制，也接受 `PERI_SANDBOX_TEST_BIN` 指向已有构建。默认直连模式联测只覆盖协议和生命周期。
+具备平台依赖时，可执行 `PERI_SANDBOX_TEST_SRT=1 mise run test:sandbox-sdk` 复跑内嵌 SRT 路径。
+
 Rust 命令必须经仓库补丁脚本，直接 `cargo` 可能因 rmcp 补丁解析失败：
 
 ```bash
@@ -385,4 +403,4 @@ Rust 命令必须经仓库补丁脚本，直接 `cargo` 可能因 rmcp 补丁解
 4. **验收**：[`docs/verification/`](../docs/verification/) 中带基线与证据局限的记录。
 
 还可查阅 [代码索引](../docs/code-index/peri-sandbox.md)、[Compose 部署](../deploy/README.md)
-和 [SDK 进程内 Sandbox](../docs/design/67-sandbox-instance.md)。
+和 [SDK 本地 Sandbox](../docs/design/67-sandbox-instance.md)。

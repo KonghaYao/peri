@@ -448,7 +448,7 @@ pub fn report(input: DoctorInput) -> DoctorReport {
 }
 
 /// provider 的平台与隔离前提。
-fn provider_check(
+pub(crate) fn provider_check(
     provider: &Result<ProviderKind, SwarmError>,
     probe: &EnvironmentProbe,
 ) -> CheckOutcome {

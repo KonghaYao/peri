@@ -1,7 +1,6 @@
 //! 路径等价判断。
 //!
-//! Bun 的 `prepareSwarmRoot` 只校验真实目录与权限，不 `realpath` 绑定里存的根字符串
-//! （`npm-packages/peri-sandbox/src/swarm/manager.ts`），所以 macOS 上
+//! 旧绑定保留根目录的原始拼写。例如在 macOS 上
 //! `PERI_SWARM_SANDBOXES_ROOT=/tmp/...` 写入的 `workspacePath` 是 `/tmp/...`；
 //! 原生服务启动时把根目录 canonicalize 成 `/private/tmp/...`。迁移契约不要求读路径
 //! 改写绑定（`describe` 在 reserve/start 前仍返回 Bun 存的字符串），因此比较前要把
