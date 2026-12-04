@@ -3,7 +3,7 @@
 # pin independently (do not share tools."github:KonghaYao/peri").
 # After a peri-sandbox-v* GitHub Release exists:
 #
-#   mise use -g peri-sandbox@0.2.0
+#   mise use -g peri-sandbox@0.2.1
 #   mise install
 #   peri-sandbox serve
 
@@ -11,6 +11,6 @@
 peri-sandbox = "github:KonghaYao/peri"
 
 [tools.peri-sandbox]
-version = "0.2.0"
+version = "0.2.1"
 version_prefix = "peri-sandbox-v"
 matching = "peri-sandbox-"

@@ -1,6 +1,6 @@
 [package]
 name = "peri-sandbox"
-version.workspace = true
+version = "0.2.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "Peri sandbox native service — swarm management API, MCP forwarding and workspace file bridge"
