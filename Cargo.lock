@@ -4351,7 +4351,7 @@ dependencies = [
 
 [[package]]
 name = "peri-sandbox"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum 0.8.9",
  "base64 0.22.1",
@@ -4385,7 +4385,7 @@ dependencies = [
 
 [[package]]
 name = "peri-sandbox-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "sha2 0.11.1",
  "url",
