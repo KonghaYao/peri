@@ -58,10 +58,13 @@ export PERI_SWARM_SANDBOX_BASE_URL=http://127.0.0.1:8081
 ## 无 Herdr 本地模拟
 
 ```bash
+# Prefer a built binary, or the published Linux asset (check uname -m):
+#   peri-sandbox-v0.2.0 / peri-sandbox-linux-x86_64.tar.gz  or …-aarch64.tar.gz
+export PERI_SANDBOX_BIN=/path/to/peri-sandbox
 ./simulate-local-multi-port.sh
 ```
 
-本机起两个执行端（18081 / 18082）+ 主控 8081，用同一生成器写 `NODES_FILE`，再 curl 主控 `/healthz`（即 `PERI_SWARM_SANDBOX_BASE_URL`）。不需要 `hc` / SSH。绑定地址用环境变量 `PERI_SWARM_BUN_BIND`（无 `--bind` 旗标）。
+本机起两个执行端（18081 / 18082）+ 主控 8081，用同一生成器写 `NODES_FILE`，再 curl 主控 `/healthz`（即 `PERI_SWARM_SANDBOX_BASE_URL`）。不需要 `hc` / SSH。绑定地址用环境变量 `PERI_SWARM_BUN_BIND`（无 `--bind` 旗标）；沙箱根需 `0700`（脚本已处理）。
 
 ## 保留与外移
 
