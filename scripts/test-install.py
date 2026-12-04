@@ -6,6 +6,7 @@
 
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -16,6 +17,8 @@ import unittest
 
 INSTALLER = Path(__file__).resolve().with_name("install.sh")
 VERSION_TAG = "agent-v9.9.9"
+# latest 选择只发起一次列表查询；失败时不允许跟任何资产下载。
+LIST_URL = "https://api.github.com/repos/konghayao/peri/releases?per_page=30"
 # 随包 workflow sidecar 的内容身份目录（安装器不解析其值，仅透传布局）。
 SIDECAR_ID = "0123456789ab"
 # 代理测试用镜像前缀：mock curl 剥离它之后按真实 URL 路由，日志里保留实际请求 URL。
@@ -31,7 +34,9 @@ class StableInstallerTests(unittest.TestCase):
         self.assets = self.root / "assets"
         self.install_dir = self.root / "install with spaces"
         self.download_log = self.root / "downloads.txt"
-        for directory in (self.commands, self.assets, self.install_dir):
+        self.releases_dir = self.root / "releases"
+        for directory in (self.commands, self.assets, self.install_dir,
+                          self.releases_dir):
             directory.mkdir()
 
         self.write_command("uname", """#!/bin/sh
@@ -57,24 +62,31 @@ case "$url" in
     https://mirror.test/*) url="${url#https://mirror.test/}" ;;
 esac
 case "$url" in
-    https://api.github.com/*)
-        /bin/cat "$MOCK_RELEASE_JSON"
+    https://api.github.com/repos/konghayao/peri/releases?per_page=30)
+        /bin/cat "$MOCK_RELEASES_JSON"
         exit 0
         ;;
+    https://api.github.com/repos/konghayao/peri/releases/tags/*)
+        tag="${url##*/releases/tags/}"
+        [ -f "$MOCK_RELEASES_DIR/$tag.json" ] || exit 22
+        /bin/cat "$MOCK_RELEASES_DIR/$tag.json"
+        exit 0
+        ;;
+    https://api.github.com/*) exit 22 ;;
 esac
 case "$url" in
     https://github.com/*) ;;
     *) exit 22 ;;
 esac
-# 只有发布清单里列出的资产可下载；未发布返回 404 等价的退出码 22
-grep -qxF "${url##*/}" "$MOCK_PUBLISHED" || exit 22
+# 只有该 tag 的发布清单里列出的资产 URL 可下载；其他 tag/未发布资产返回 404 等价退出码
+grep -qxF "$url" "$MOCK_PUBLISHED" || exit 22
 case "$url" in
     *"$MOCK_DOWNLOAD_FAILURE") [ -z "$MOCK_DOWNLOAD_FAILURE" ] || exit 22 ;;
 esac
 /bin/cp "$MOCK_ASSET_DIR/${url##*/}" "$output"
 """)
 
-        self.release_json = self.root / "release.json"
+        self.releases_json = self.root / "releases.json"
         self.published = self.root / "published.txt"
         self.published.write_text("")
         self.environment = {
@@ -87,7 +99,8 @@ esac
             "PERI_NO_PATH_HINT": "1",
             "MOCK_ASSET_DIR": str(self.assets),
             "MOCK_DOWNLOAD_LOG": str(self.download_log),
-            "MOCK_RELEASE_JSON": str(self.release_json),
+            "MOCK_RELEASES_JSON": str(self.releases_json),
+            "MOCK_RELEASES_DIR": str(self.releases_dir),
             "MOCK_PUBLISHED": str(self.published),
             "MOCK_SYSTEM": "Linux",
             "MOCK_ARCHITECTURE": "x86_64",
@@ -103,22 +116,106 @@ esac
         path.write_text(contents)
         path.chmod(0o755)
 
-    def write_release(self, assets):
-        """assets: [(资产名, 是否随发布附带)]；未附带的资产下载返回 404。"""
-        entries = []
+    def release_object(self, tag, entries, draft, prerelease, release_id,
+                       key_order="github", body=None):
+        """按 GitHub Releases API 的真实字段与 pretty-printed 形态构造 release 对象。
+
+        key_order 可重排顶层键（sorted/reversed），用于验证安装器按对象边界解析、
+        与 JSON 键顺序无关。body 内含花括号与伪装字段文本，确保只认对象层级真实键。
+        body 可覆盖默认发布说明，用于验证字符串内的伪装字段不影响解析。
+        """
+        created_at = "2026-12-03T00:00:00Z"
+        assets = []
+        for index, entry in enumerate(entries, start=1):
+            assets.append({
+                "url": f"https://api.github.com/repos/konghayao/peri/releases/assets/{release_id * 100 + index}",
+                "id": release_id * 100 + index,
+                "node_id": f"RA_{release_id}_{index}",
+                "name": entry["name"],
+                "label": "",
+                "uploader": {
+                    "login": "github-actions[bot]",
+                    "id": 41898282,
+                    "node_id": "MDM6Qm90NDE4OTgyODI=",
+                    "type": "Bot",
+                    "site_admin": False,
+                },
+                "content_type": "application/octet-stream",
+                "state": "uploaded",
+                "size": 1024,
+                "download_count": 1,
+                "created_at": created_at,
+                "updated_at": created_at,
+                "browser_download_url": entry["browser_download_url"],
+            })
+        release = {
+            "url": f"https://api.github.com/repos/konghayao/peri/releases/{release_id}",
+            "assets_url": f"https://api.github.com/repos/konghayao/peri/releases/{release_id}/assets",
+            "upload_url": f"https://uploads.github.com/repos/konghayao/peri/releases/{release_id}/assets{{?name,label}}",
+            "html_url": f"https://github.com/konghayao/peri/releases/tag/{tag}",
+            "id": release_id,
+            "author": {
+                "login": "github-actions[bot]",
+                "id": 41898282,
+                "node_id": "MDM6Qm90NDE4OTgyODI=",
+                "type": "Bot",
+                "site_admin": False,
+            },
+            "node_id": f"RE_{release_id}",
+            "tag_name": tag,
+            "target_commitish": "main",
+            "name": tag,
+            "draft": draft,
+            "prerelease": prerelease,
+            "created_at": created_at,
+            "published_at": None if draft else created_at,
+            "assets": assets,
+            "tarball_url": f"https://api.github.com/repos/konghayao/peri/tarball/{tag}",
+            "zipball_url": f"https://api.github.com/repos/konghayao/peri/zipball/{tag}",
+            "body": ('Notes: {"tag_name": "agent-v0.0.1", "prerelease": true} \\n done'
+                     if body is None else body),
+        }
+        if key_order == "sorted":
+            return {key: release[key] for key in sorted(release)}
+        if key_order == "reversed":
+            return {key: release[key] for key in reversed(list(release))}
+        return release
+
+    def write_release_list(self, releases, key_order="github", compact=False,
+                           bodies=None):
+        """releases: [(tag, assets, draft, prerelease)]，顺序即 API 返回顺序。
+
+        assets 为 [(资产名, 是否随发布附带)]；列表接口与按 tag 查询分别落到
+        releases.json 与 releases/<tag>.json，未附带的资产下载返回 404。
+        compact=True 时列表响应压缩为单行（模拟会改写 JSON 的代理）。
+        bodies 按 tag 覆盖发布说明，用于验证 body 字符串不参与结构解析。
+        """
+        objects = []
         published = []
-        for name, is_published in assets:
-            if not is_published:
-                continue
-            base = f"https://github.com/konghayao/peri/releases/download/{VERSION_TAG}/{name}"
-            entries.append(
-                '{"name":"%s","browser_download_url":"%s"}' % (name, base)
+        for release_id, (tag, assets, draft, prerelease) in enumerate(releases, start=1):
+            entries = []
+            for name, is_published in assets:
+                if not is_published:
+                    continue
+                url = f"https://github.com/konghayao/peri/releases/download/{tag}/{name}"
+                entries.append({"name": name, "browser_download_url": url})
+                published.append(url)
+            objects.append(self.release_object(
+                tag, entries, draft, prerelease, release_id, key_order=key_order,
+                body=(bodies or {}).get(tag)))
+        if compact:
+            self.releases_json.write_text(json.dumps(objects, separators=(",", ":")))
+        else:
+            self.releases_json.write_text(json.dumps(objects, indent=2) + "\n")
+        for obj in objects:
+            (self.releases_dir / f"{obj['tag_name']}.json").write_text(
+                json.dumps(obj, indent=2) + "\n"
             )
-            published.append(name)
-        self.release_json.write_text(
-            '{"tag_name":"%s","assets":[%s]}' % (VERSION_TAG, ",".join(entries))
-        )
-        self.published.write_text("".join(f"{name}\n" for name in published))
+        self.published.write_text("".join(f"{url}\n" for url in published))
+
+    def write_release(self, assets, tag=VERSION_TAG, draft=False, prerelease=False):
+        """单 release：列表接口与按 tag 查询都只看到该 release。"""
+        self.write_release_list([(tag, assets, draft, prerelease)])
 
     def make_archive(self, platform="linux-x86_64", member="peri", exit_code=0,
                      sidecar=True):
@@ -147,12 +244,12 @@ esac
                               stdin=subprocess.DEVNULL, text=True,
                               capture_output=True, timeout=30)
 
-    def installed_binary(self):
-        return self.install_dir / VERSION_TAG / "peri"
+    def installed_binary(self, tag=VERSION_TAG):
+        return self.install_dir / tag / "peri"
 
-    def assert_install_succeeded(self, result, payload):
+    def assert_install_succeeded(self, result, payload, tag=VERSION_TAG):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        binary = self.installed_binary()
+        binary = self.installed_binary(tag)
         self.assertEqual(binary.read_bytes(), payload)
         self.assertTrue(os.access(binary, os.X_OK))
         link = self.install_dir / "peri"
@@ -161,13 +258,109 @@ esac
         self.assertEqual(link.resolve(), binary.resolve())
         self.assertEqual(
             (self.install_dir / "current-version.txt").read_text().strip(),
-            VERSION_TAG,
+            tag,
         )
 
-    def assert_install_rejected(self, result):
+    def assert_install_rejected(self, result, tag=VERSION_TAG):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertFalse(self.installed_binary().exists())
-        self.assertFalse(list((self.install_dir / VERSION_TAG).glob("*.tar.gz")))
+        self.assertFalse(self.installed_binary(tag).exists())
+        self.assertFalse(list((self.install_dir / tag).glob("*.tar.gz")))
+
+    def assert_not_installed(self, tag):
+        self.assertFalse((self.install_dir / tag).exists(), f"{tag} must not be installed")
+
+    def selector_source(self):
+        """把安装器里的 select_latest_stable_tag 抽出来单独 source，用于断言退出码。"""
+        path = self.root / "selector.sh"
+        if not path.exists():
+            text = INSTALLER.read_text()
+            start = text.index("select_latest_stable_tag() {")
+            end = text.index("\n}\n", start) + 3
+            path.write_text(text[start:end])
+        return path
+
+    def run_selector(self, text):
+        """直接执行选择器，返回 (rc, stdout)；rc=2 表示输入不可靠解析。"""
+        result = subprocess.run(
+            ["/bin/bash", "-c", 'source "$1"; select_latest_stable_tag',
+             "selector", str(self.selector_source())],
+            input=text, text=True, capture_output=True, timeout=30,
+        )
+        return result.returncode, result.stdout.strip()
+
+    def pretty_list(self, specs):
+        """specs: [(tag, draft, prerelease)] → GitHub 风格的 pretty-printed 列表文本。"""
+        objects = [self.release_object(tag, [], draft, prerelease, index)
+                   for index, (tag, draft, prerelease) in enumerate(specs, start=1)]
+        return json.dumps(objects, indent=2) + "\n"
+
+    def assert_list_fails_closed(self, text):
+        """畸形列表：选择器 rc=2，安装器拒绝，只发一次列表请求、零资产下载、无安装目录。"""
+        rc, output = self.run_selector(text)
+        self.assertEqual(rc, 2, f"selector must fail closed (rc=2):\n{text[:600]}")
+        self.assertEqual(output, "")
+        self.releases_json.write_text(text)
+        self.download_log.write_text("")
+        self.environment.pop("PERI_INSTALL_VERSION", None)
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Could not parse", result.stderr)
+        self.assertNotIn("No stable agent release found", result.stderr)
+        downloads = [url for url in self.download_log.read_text().splitlines() if url]
+        self.assertEqual(downloads, [LIST_URL], downloads)
+        self.assertEqual(list(self.install_dir.iterdir()), [])
+
+    def malformed_list_fixtures(self):
+        """按第 2 轮验证矩阵构造畸形响应；每一条都必须 fail-closed（rc=2）。"""
+        one = self.pretty_list([("agent-v9.9.10", False, False)])
+        many = self.pretty_list([
+            ("agent-v9.9.12", True, False),
+            ("agent-v9.9.11", False, True),
+            ("agent-v9.9.10", False, False),
+        ])
+        objects = json.loads(many)
+        tag_line = next(line for line in one.splitlines() if '"tag_name"' in line)
+        draft_line = next(line for line in one.splitlines() if '"draft"' in line)
+        prerelease_line = next(line for line in one.splitlines() if '"prerelease"' in line)
+        no_tag = one.replace(tag_line + "\n", "", 1)
+        return {
+            # 压缩单行 / 对象同行开合：无法按行确定对象边界
+            "compact_all": json.dumps(objects, separators=(",", ":")),
+            "same_line_object": "[\n" + ",\n".join(
+                json.dumps(obj, separators=(",", ":")) for obj in objects) + "\n]\n",
+            # 顶层数组被截断或括号不平衡（半截对象、缺失/多余中括号）
+            "truncated_mid_object": many[: len(many) // 2],
+            "truncated_after_object": many[: many.rfind("}") + 1] + "\n",
+            "truncated_after_object_comma": many[: many.rfind("}") + 1] + ",\n",
+            "missing_close_bracket": many[: many.rfind("}") + 1] + "\n",
+            "truncated_array_only": "[\n",
+            "extra_close_bracket": many + "]\n",
+            "extra_open_bracket": "[\n" + many,
+            "missing_open_bracket": many.replace("[", "", 1),
+            "extra_close_brace": many[: many.rfind("}") + 1] + "}\n",
+            "missing_close_brace": many[: many.rfind("}")] + many[many.rfind("}") + 1:],
+            # 顶层不是 releases 数组
+            "single_object": json.dumps(objects[0], indent=2) + "\n",
+            "nested_array": json.dumps([objects], indent=2) + "\n",
+            "jsonl": "\n".join(json.dumps(obj, indent=2) for obj in objects) + "\n",
+            "outer_wrapper_releases": json.dumps({"releases": objects}, indent=2) + "\n",
+            "outer_wrapper_data": json.dumps({"data": objects}, indent=2) + "\n",
+            # 对象层级字段缺失/重复/非法/跨行
+            "missing_draft": one.replace(draft_line + "\n", "", 1),
+            "missing_prerelease": one.replace(prerelease_line + "\n", "", 1),
+            "duplicate_draft": one.replace(
+                draft_line + "\n", draft_line + "\n" + draft_line + "\n", 1),
+            "duplicate_tag": one.replace(
+                tag_line + "\n", tag_line + "\n" + tag_line + "\n", 1),
+            "invalid_bool_string": one.replace('"draft": false', '"draft": "false"', 1),
+            "invalid_bool_null": one.replace('"draft": false', '"draft": null', 1),
+            "invalid_bool_number": one.replace('"draft": false', '"draft": 0', 1),
+            "tag_value_next_line": one.replace(
+                tag_line, '    "tag_name":\n      "agent-v9.9.10",', 1),
+            "unbalanced_quote": one.replace('"agent-v9.9.10"', "agent-v9.9.10", 1),
+            "field_on_open_line": no_tag.replace(
+                "{\n", "{ " + tag_line.strip() + "\n", 1),
+        }
 
     def test_release_layout_installs(self):
         archive, payload = self.make_archive()
@@ -209,6 +402,225 @@ esac
         self.environment.pop("PERI_INSTALL_VERSION")
         result = self.run_installer()
         self.assert_install_succeeded(result, payload)
+
+    def latest_assets(self, archive):
+        return [(archive.name, True), (f"{archive.name}.sha256", True)]
+
+    def test_newest_prerelease_is_ignored(self):
+        # GitHub 列表按 created_at 倒序且含 prerelease：rc 排在最前仍必须被忽略；
+        # 剩余 stable 中按数值比较选 9.9.10（字符串比较会错选 9.9.9）。
+        archive, payload = self.make_archive()
+        assets = self.latest_assets(archive)
+        self.write_release_list([
+            ("agent-v9.9.11-rc.1", assets, False, True),
+            ("peri-sandbox-v0.2.0", [], False, False),
+            ("agent-v9.9.10", assets, False, False),
+            ("agent-v9.9.9", assets, False, False),
+        ])
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assert_not_installed("agent-v9.9.11-rc.1")
+        self.assert_install_succeeded(result, payload, tag="agent-v9.9.10")
+        downloads = self.download_log.read_text()
+        self.assertIn("/releases/tags/agent-v9.9.10", downloads)
+        self.assertNotIn("agent-v9.9.11-rc.1", downloads)
+
+    def test_key_order_does_not_matter(self):
+        # 代理可能把 JSON 重新序列化为 pretty 但键顺序改变（sort_keys / reversed）：
+        # draft/prerelease 出现在 tag_name 之前时，仍须按对象边界结算。使用纯 x.y.z
+        # tag（agent-v9.9.11 标记 prerelease）隔离键顺序问题，避免被后缀过滤掩盖。
+        archive, payload = self.make_archive()
+        assets = self.latest_assets(archive)
+        releases = [
+            ("agent-v9.9.12", assets, True, False),
+            ("agent-v9.9.11", assets, False, True),
+            ("agent-v9.9.10", assets, False, False),
+            ("agent-v9.9.9", assets, False, False),
+        ]
+        self.environment.pop("PERI_INSTALL_VERSION")
+        for key_order in ("sorted", "reversed"):
+            with self.subTest(key_order=key_order):
+                self.download_log.write_text("")
+                self.write_release_list(releases, key_order=key_order)
+                result = self.run_installer()
+                self.assert_not_installed("agent-v9.9.12")
+                self.assert_not_installed("agent-v9.9.11")
+                self.assert_install_succeeded(result, payload, tag="agent-v9.9.10")
+                downloads = self.download_log.read_text()
+                self.assertIn("/releases/tags/agent-v9.9.10", downloads)
+                for ignored in ("agent-v9.9.12", "agent-v9.9.11"):
+                    self.assertNotIn(f"/releases/tags/{ignored}", downloads)
+
+    def test_compact_json_is_rejected(self):
+        # 压缩单行无法按行可靠解析：必须 fail-closed（报错、零资产下载、无安装），
+        # 不能默认取第一个 release。
+        archive, _ = self.make_archive()
+        assets = self.latest_assets(archive)
+        self.write_release_list([
+            ("agent-v9.9.10", assets, False, False),
+            ("agent-v5.6.3", assets, False, False),
+        ], compact=True)
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Could not parse", result.stderr)
+        downloads = [line for line in self.download_log.read_text().splitlines() if line]
+        self.assertTrue(downloads, "expected the release list request")
+        for url in downloads:
+            self.assertIn("api.github.com", url)
+        self.assertEqual(list(self.install_dir.iterdir()), [])
+
+    def test_malformed_release_lists_fail_closed(self):
+        # 第 2 轮验证矩阵的畸形输入：选择器必须 rc=2，安装器不得下载资产或创建安装目录。
+        for name, text in self.malformed_list_fixtures().items():
+            with self.subTest(case=name):
+                self.assert_list_fails_closed(text)
+
+    def test_raw_newline_body_cannot_inject_release_fields(self):
+        # 非法 JSON：body 字符串含裸换行，换行后的 "prerelease"/"draft": false 伪装成
+        # 对象字段。若按行取字段，会把 prerelease/draft 当 stable 安装（v9.9.11/v9.9.12）。
+        for name, tag, draft, prerelease, omit, fake_field, fake_value in (
+            ("raw_body_missing_prerelease", "agent-v9.9.11", False, True,
+             "prerelease", "prerelease", "false"),
+            ("raw_body_missing_draft", "agent-v9.9.12", True, False,
+             "draft", "draft", "false"),
+            ("raw_body_real_prerelease", "agent-v9.9.11", False, True,
+             None, "prerelease", "false"),
+        ):
+            with self.subTest(case=name):
+                injected = self.release_object(tag, [], draft, prerelease, 1)
+                injected["body"] = "PLACEHOLDER"
+                if omit:
+                    injected.pop(omit)
+                baseline = self.release_object("agent-v9.9.10", [], False, False, 2)
+                text = json.dumps([injected, baseline], indent=2) + "\n"
+                body_line = next(line for line in text.splitlines()
+                                 if '"body": "PLACEHOLDER"' in line)
+                raw = f'    "body": "notes\n      "{fake_field}": {fake_value}\n      done",'
+                self.assert_list_fails_closed(text.replace(body_line, raw, 1))
+
+    def test_body_text_is_not_parsed_as_release_fields(self):
+        # 合法 JSON 的 body 含括号、转义引号与伪装字段：仍须按对象真实字段选 9.9.10
+        archive, payload = self.make_archive()
+        assets = self.latest_assets(archive)
+        body = ('Notes: { } [ ] "tag_name": "agent-v0.0.1", "draft": true, '
+                '"prerelease": true, \\n "q": "a\\"b", "bs": "c\\\\d"')
+        self.write_release_list([
+            ("agent-v9.9.12", assets, True, False),
+            ("agent-v9.9.11", assets, False, True),
+            ("agent-v9.9.10", assets, False, False),
+        ], bodies={"agent-v9.9.12": body, "agent-v9.9.11": body, "agent-v9.9.10": body})
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assert_install_succeeded(result, payload, tag="agent-v9.9.10")
+        downloads = self.download_log.read_text()
+        self.assertIn("/releases/tags/agent-v9.9.10", downloads)
+        self.assertNotIn("agent-v9.9.11", downloads)
+
+    def test_empty_array_reports_no_stable(self):
+        # [] 是结构合法的列表：rc=1（No stable），不能误判成解析失败（rc=2）
+        rc, output = self.run_selector("[]\n")
+        self.assertEqual(rc, 1)
+        self.assertEqual(output, "")
+        self.releases_json.write_text("[]\n")
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("No stable agent release found", result.stderr)
+        downloads = [url for url in self.download_log.read_text().splitlines() if url]
+        self.assertEqual(downloads, [LIST_URL], downloads)
+        self.assertEqual(list(self.install_dir.iterdir()), [])
+
+    def test_non_semver_or_suffixed_tags_are_never_latest(self):
+        # latest 自动选择只接受严格 agent-vX.Y.Z：rc/带后缀、两段、四段一律跳过，
+        # 即便 GitHub 没有把它们标记为 prerelease/draft。
+        archive, payload = self.make_archive()
+        assets = self.latest_assets(archive)
+        ignored = [
+            "agent-v4.6.5-rc-langfuse.2",
+            "agent-v9.9.9-langfuse",
+            "agent-v10.0",
+            "agent-v10.0.0.1",
+        ]
+        self.write_release_list([
+            ("agent-v4.6.5-rc-langfuse.2", assets, False, True),
+            ("agent-v9.9.9-langfuse", assets, False, False),
+            ("agent-v10.0", assets, False, False),
+            ("agent-v10.0.0.1", assets, False, False),
+            ("agent-v5.6.2", assets, False, False),
+            ("agent-v5.6.3", assets, False, False),
+        ])
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assert_install_succeeded(result, payload, tag="agent-v5.6.3")
+        downloads = self.download_log.read_text()
+        self.assertIn("/releases/tags/agent-v5.6.3", downloads)
+        for tag in ignored:
+            self.assertNotIn(f"/releases/tags/{tag}", downloads)
+            self.assert_not_installed(tag)
+
+    def test_highest_stable_wins_regardless_of_list_order(self):
+        archive, payload = self.make_archive()
+        assets = self.latest_assets(archive)
+        self.environment.pop("PERI_INSTALL_VERSION")
+        for order in (
+            ["agent-v5.6.2", "agent-v5.6.3", "agent-v9.9.10"],
+            ["agent-v9.9.10", "agent-v5.6.3", "agent-v5.6.2"],
+            ["agent-v5.6.3", "agent-v1.17", "agent-v9.9.10", "agent-v5.6.2"],
+        ):
+            with self.subTest(order=order):
+                self.download_log.write_text("")
+                self.write_release_list([(tag, assets, False, False) for tag in order])
+                result = self.run_installer()
+                self.assert_install_succeeded(result, payload, tag="agent-v9.9.10")
+                downloads = self.download_log.read_text()
+                self.assertIn("/releases/tags/agent-v9.9.10", downloads)
+                self.assertNotIn("agent-v5.6", downloads)
+
+    def test_draft_is_ignored(self):
+        # draft 即便版本最高、且 prerelease=false，也不是可安装的发布
+        archive, payload = self.make_archive()
+        assets = self.latest_assets(archive)
+        self.write_release_list([
+            ("agent-v9.9.12", assets, True, False),
+            ("agent-v9.9.10", assets, False, False),
+        ])
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assert_not_installed("agent-v9.9.12")
+        self.assert_install_succeeded(result, payload, tag="agent-v9.9.10")
+        downloads = self.download_log.read_text()
+        self.assertIn("/releases/tags/agent-v9.9.10", downloads)
+        self.assertNotIn("agent-v9.9.12", downloads)
+
+    def test_no_stable_release_fails_without_download(self):
+        archive, _ = self.make_archive()
+        assets = self.latest_assets(archive)
+        self.write_release_list([
+            ("agent-v9.9.11-rc.1", assets, False, True),
+            ("agent-v9.9.12", assets, True, False),
+            ("agent-v9.9.13-rc.2", assets, False, True),
+        ])
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("No stable agent release found", result.stderr)
+        downloads = [line for line in self.download_log.read_text().splitlines() if line]
+        self.assertTrue(downloads, "expected the release list request")
+        for url in downloads:
+            self.assertIn("api.github.com", url)
+        self.assertEqual(list(self.install_dir.iterdir()), [])
+
+    def test_pinned_prerelease_still_installs(self):
+        # 逃生通道：固定版本路径不筛选 tag，任意后缀版本都能安装，也不查询 API
+        tag = "agent-v4.6.5-rc-langfuse.2"
+        archive, payload = self.make_archive()
+        self.write_release([(archive.name, True), (f"{archive.name}.sha256", True)],
+                           tag=tag, prerelease=True)
+        self.environment["PERI_INSTALL_VERSION"] = tag
+        result = self.run_installer()
+        self.assert_install_succeeded(result, payload, tag=tag)
+        self.assertNotIn("api.github.com", self.download_log.read_text())
 
     def test_pinned_version_skips_api(self):
         # 固定版本按发布命名契约直接拼 URL，api.github.com 不必可达
