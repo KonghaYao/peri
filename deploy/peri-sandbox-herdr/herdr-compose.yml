@@ -1,0 +1,28 @@
+# Controller-side multi-machine peri-sandbox (KonghaYao/herdr-compose).
+# Product: https://github.com/KonghaYao/herdr-compose — not PyPI ropali/herdr-compose.
+# herdr-compose up → remote serve + port forwards to controller loopbacks.
+# peri-swarm only talks to the controller façade :8081 (not these ports directly).
+#
+# command MUST be an absolute remote path, or a path inside a declared artifact.
+# Bare `peri-sandbox` is invalid without artifacts (herdr-compose #1 / contract).
+version: 1
+name: peri-sandbox
+nodes:
+  box-a:
+    ssh: user@host-a.example
+    command: ["/opt/peri/bin/peri-sandbox", "serve"]
+    env:
+      PERI_SANDBOX_NODE_ID: box-a
+      PERI_SWARM_BUN_TOKEN: "replace-worker-a-token"
+      PERI_SWARM_SANDBOXES_ROOT: "/var/lib/peri/sandboxes-box-a"
+      PERI_SWARM_BUN_BIND: "127.0.0.1:8081"
+    ports: ["18081:8081"]
+  box-b:
+    ssh: user@host-b.example
+    command: ["/opt/peri/bin/peri-sandbox", "serve"]
+    env:
+      PERI_SANDBOX_NODE_ID: box-b
+      PERI_SWARM_BUN_TOKEN: "replace-worker-b-token"
+      PERI_SWARM_SANDBOXES_ROOT: "/var/lib/peri/sandboxes-box-b"
+      PERI_SWARM_BUN_BIND: "127.0.0.1:8081"
+    ports: ["18082:8081"]

@@ -196,6 +196,9 @@ export PERI_SWARM_SANDBOX_BASE_URL=http://127.0.0.1:8081
 export PERI_SWARM_BUN_TOKEN='<与沙箱服务相同的 token>'
 ```
 
+多机时仍只设这一个 URL，指向主控 `peri-sandbox` 门面；执行端 loopback 由
+[herdr-compose 部署样例](../deploy/peri-sandbox-herdr/README.md) 提供。
+
 默认监听 `127.0.0.1:8081`，沙箱根默认 `~/.peri-swarm/sandboxes`，空闲回收默认 30 分钟
 （`PERI_SWARM_IDLE_MS=0` 关闭）。settings、provider 与 Vault 配置见
 [peri-sandbox 代码索引](../docs/code-index/peri-sandbox.md) 与

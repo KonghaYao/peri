@@ -31,11 +31,11 @@ hosted 的内部 server 名固定为 `workspace`。装配、重新附着会话�
 | 工作区 | 登记、查询和同步启动的资源响应返回 `x-peri-sandbox-workspace`。值是去填充的 Base64URL 绝对路径。Swarm 校验路径与沙箱 ID，对已绑定环境还核对原路径。 |
 | 备注 | `source` 以首次登记值为准。它只出现在资源投影里。 |
 | 执行 | `peri-sandbox serve` 默认用内嵌 SRT。显式的 `--disabled-srt` 以服务账户运行普通 Workspace。工作区的执行模式在登记后固定。 |
-| 拓扑 | 一份 `peri-sandbox` 可独立登记与执行，也可以作为统一主控连接多个同二进制的执行实例。Herdr 托管启动命令和 SSH 端口转发。 |
+| 拓扑 | 一份 `peri-sandbox` 可独立登记与执行，也可以作为统一主控连接多个同二进制的执行实例。[KonghaYao/herdr-compose](https://github.com/KonghaYao/herdr-compose) 托管启动命令和 SSH 端口转发；主控只读 loopback 清单。 |
 | MCP | ready 时返回固定 `mcp_url`。启停和回收复用同一 URL。在执行端已就绪的实例上转发实际调用。 |
 | 保留与删除 | `stop` 回收运行资源并保留数据。显式 DELETE 在确认已停止后清理并退役。Swarm 释放普通环境只调用 `stop`。 |
 
-多机主控用 `PERI_SANDBOX_NODES_FILE` 读取转发端口和执行端 token 的变量名。执行端设置 `PERI_SANDBOX_NODE_ID`，把节点名与状态根独有的身份绑定。主控使用持久存放的分配和命令序号处理重试，执行端独立校验该归属。主控及执行端分别使用本地 SQLite。
+多机主控用 `PERI_SANDBOX_NODES_FILE` 读取 herdr-compose 转到本机的 loopback 端口和执行端 token 的变量名（可用 `peri-sandbox compose-nodes` 或 `deploy/peri-sandbox-herdr/generate-nodes-file.py` 从 compose manifest 生成）。执行端设置 `PERI_SANDBOX_NODE_ID`，把节点名与状态根独有的身份绑定。主控使用持久存放的分配和命令序号处理重试，执行端独立校验该归属。主控及执行端分别使用本地 SQLite。Swarm 仍只配置单一 `PERI_SWARM_SANDBOX_BASE_URL` 指向主控。
 
 切换时停掉原服务，备份 PG 绑定和沙箱目录，离线对账后运行 `peri-sandbox import-bindings`。Vault 独立核对预留日志与 cgroup 归属。[启动命令](../../deploy/peri-swarm-mini/README.md#裸机启动) · [验收记录](../verification/peri-sandbox-native-v1.md)
 

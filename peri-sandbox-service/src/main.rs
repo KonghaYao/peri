@@ -36,6 +36,7 @@ const USAGE: &str = "用法：
   peri-sandbox serve  [--disabled-srt]  启动普通 TCP 服务
   peri-sandbox doctor [--disabled-srt]  打印宿主与配置自检 JSON
   peri-sandbox import-bindings [--disabled-srt]  停机导入旧目录登记
+  peri-sandbox compose-nodes -f <herdr-compose.yml>  由 compose ports 生成 NODES_FILE
   peri-sandbox mcp-start <args>     沙箱内 Workspace MCP（worker 隐藏入口）
   peri-sandbox --srt-apply-seccomp   SRT seccomp helper";
 
@@ -82,6 +83,9 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
+    if command == OsStr::new("compose-nodes") {
+        return compose_nodes(args);
+    }
     let local_doctor = command == OsStr::new("doctor")
         && args.iter().any(|arg| {
             matches!(
@@ -119,6 +123,54 @@ fn main() -> ExitCode {
         command.to_string_lossy()
     );
     ExitCode::from(2)
+}
+
+fn compose_nodes(args: Vec<OsString>) -> ExitCode {
+    let mut file: Option<PathBuf> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == OsStr::new("-f") || arg == OsStr::new("--file") {
+            index += 1;
+            let Some(path) = args.get(index) else {
+                eprintln!("peri-sandbox compose-nodes: missing value for -f\n{USAGE}");
+                return ExitCode::from(2);
+            };
+            file = Some(PathBuf::from(path));
+        } else if let Some(path) = arg.to_str().and_then(|text| {
+            text.strip_prefix("--file=")
+                .or_else(|| text.strip_prefix("-f="))
+        }) {
+            if path.is_empty() {
+                eprintln!("peri-sandbox compose-nodes: missing value for -f\n{USAGE}");
+                return ExitCode::from(2);
+            }
+            file = Some(PathBuf::from(path));
+        } else if file.is_none() {
+            file = Some(PathBuf::from(arg));
+        } else {
+            eprintln!("peri-sandbox compose-nodes: unexpected argument\n{USAGE}");
+            return ExitCode::from(2);
+        }
+        index += 1;
+    }
+    let Some(path) = file else {
+        eprintln!("peri-sandbox compose-nodes: need herdr-compose.yml path\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    match peri_sandbox::v1::compose_inventory::inventory_from_compose_path(&path) {
+        Ok(nodes) => {
+            print!(
+                "{}",
+                peri_sandbox::v1::compose_inventory::render_nodes_file(&nodes)
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("peri-sandbox compose-nodes: {error}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 #[cfg(unix)]

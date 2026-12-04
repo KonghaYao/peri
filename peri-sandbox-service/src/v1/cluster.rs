@@ -1,4 +1,8 @@
-//! Controller routing over operator-provided loopback SSH forwards.
+//! Thin controller façade over herdr-compose loopback forwards.
+//!
+//! KonghaYao/herdr-compose owns SSH, remote process lifecycle, and port
+//! forwards onto the controller. This module only places sandboxes across the
+//! resulting loopback inventory and proxies Sandbox v1.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -95,7 +99,7 @@ struct Placement {
     retired: bool,
 }
 
-/// Read a static node inventory. Herdr owns the SSH sessions and forwarded ports.
+/// Read a static loopback inventory (typically from `peri-sandbox compose-nodes`).
 pub async fn app(
     root: PathBuf,
     inventory: &Path,
