@@ -115,6 +115,7 @@ fn test_subagent_stopped_freezes_child_trailing_bubble() {
         "子 turn 流式段应持有 started_at（Running 形态）"
     );
     assert_eq!(b.duration_ms, None, "流式期间无冻结值");
+    assert!(b.reasoning.is_none());
 
     super::dispatch_and_notify(
         &mut state,
@@ -143,6 +144,7 @@ fn test_subagent_stopped_freezes_child_trailing_bubble() {
         b.duration_ms.is_some(),
         "stop_subagent 后子 trailing 段 duration_ms 冻结"
     );
+    assert!(b.reasoning.is_none());
 }
 
 #[test]

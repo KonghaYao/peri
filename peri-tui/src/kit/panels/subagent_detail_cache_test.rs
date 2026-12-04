@@ -300,6 +300,7 @@ fn forwarded_reminder_can_expand_inside_child_detail_and_expire_its_fold() {
         "child reminder body\nsecond line".into(),
     );
     reminder.summary = "child reminder".into();
+    reminder.required = true;
     reminder.recompute_hash();
     let key = FoldKey::SystemReminder(reminder.reminder_id);
     transcript.view_models = im::vector![TuiRenderUnit::TuiSystemReminder(reminder)];
@@ -345,7 +346,7 @@ fn detail_fold_is_local_and_survives_stream_update() {
         .insert(1, group("inserted", "before tool").view_models[0].clone());
     cache.prepare(&transcript, &grid, theme, 0, Vec::new());
     assert_eq!(
-        cache.folds.get(&FoldKey::Tool("tool-1".into())),
+        cache.folds.get(&FoldKey::Group("tool:tool-1".into())),
         Some(&FoldState::Expanded)
     );
     assert_eq!(cache.focused(), Some(2));
@@ -408,9 +409,13 @@ fn detail_click_toggles_only_foldable_entry_header() {
     assert!(cache.click_fold_header(tool_row));
     cache.prepare(&transcript, &grid, theme, 0, vec![Line::from("header")]);
     assert_eq!(cache.focused(), Some(1));
-    assert!(!cache.click_fold_header(tool_row + 1));
+    assert!(cache.click_fold_header(tool_row + 1));
     assert_eq!(
         cache.folds.get(&FoldKey::Tool("tool-1".into())),
+        Some(&FoldState::Expanded)
+    );
+    assert_eq!(
+        cache.folds.get(&FoldKey::Group("tool:tool-1".into())),
         Some(&FoldState::Expanded)
     );
 }
@@ -639,7 +644,7 @@ fn panel_navigates_nested_groups_and_folds_interactions_locally() {
     assert!(cache.toggle_focused(false));
     assert_eq!(
         cache.folds.get(&interaction_key),
-        Some(&FoldState::Expanded)
+        Some(&FoldState::Collapsed)
     );
     assert!(
         !cache.folds.contains_key(&subagent_key),
@@ -666,7 +671,7 @@ fn panel_close_and_instance_switch_clear_local_folds() {
     cache.prepare(&transcript, &grid, theme.clone(), 0, Vec::new());
     cache.focus_next(false);
     assert!(cache.toggle_focused(false));
-    let key = FoldKey::Tool("tool-1".into());
+    let key = FoldKey::Group("tool:tool-1".into());
     assert_eq!(cache.folds.get(&key), Some(&FoldState::Expanded));
 
     // 身份变化：切到另一个 subagent → 本地 fold 清空。
@@ -741,6 +746,7 @@ fn panel_prefix_follows_async_mermaid_frame_resize() {
     };
     bubble.recompute_hash();
     let mut transcript = group("mermaid-growth", "");
+    transcript.is_running = true;
     transcript.view_models = im::vector![
         TuiRenderUnit::TuiAssistantBubble(bubble.into()),
         group("mermaid-growth-tail", "tail entry").view_models[0].clone(),
@@ -877,4 +883,42 @@ fn long_timeline_surface_work_detail_evicts_and_reopens_cold_rows() {
     }
     assert_eq!(cache.height(), height);
     assert!(cache.timeline.layout.retained_bytes() <= budget);
+}
+
+#[path = "subagent_detail_group_click_test.rs"]
+mod group_click;
+
+#[test]
+#[serial_test::serial]
+fn image_tool_stays_addressable_when_adjacent_tools_are_grouped() {
+    let mut transcript = group_with_tool();
+    let TuiRenderUnit::TuiToolCard(mut image) = transcript.view_models[1].clone() else {
+        unreachable!();
+    };
+    image.tool_id = "image".into();
+    image
+        .images
+        .push(crate::kit::image_view::UploadId::from_payload(
+            "fixture",
+            "image/png",
+        ));
+    image.recompute_hash();
+    transcript
+        .view_models
+        .push_back(TuiRenderUnit::TuiToolCard(image));
+    let mut cache = DetailRenderCache::default();
+    cache.prepare(
+        &transcript,
+        &GridSpec::grid_for(80),
+        Arc::new(peri_theme::builtin::dark_theme()),
+        0,
+        Vec::new(),
+    );
+    assert!(matches!(
+        &cache.snapshot.items[1],
+        TuiRenderUnit::TuiCollapsedGroup(_)
+    ));
+    assert!(
+        matches!(&cache.snapshot.items[2], TuiRenderUnit::TuiToolCard(card) if card.tool_id == "image")
+    );
 }

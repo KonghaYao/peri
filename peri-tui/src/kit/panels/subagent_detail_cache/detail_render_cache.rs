@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
@@ -11,9 +11,9 @@ use ratatui_kit::ratatui::widgets::{Paragraph, Wrap};
 use super::plain;
 use crate::kit::atoms::{TranscriptPublication, ViewModelsSnapshot};
 use crate::kit::entry_render_cache::{EntryRenderContext, EntrySurface, RenderEnv};
+use crate::kit::message_area::TimelineStore;
 use crate::kit::message_area::grid::GridSpec;
 use crate::kit::message_area::surface_interaction::SurfaceFrame;
-use crate::kit::message_area::{TimelineStore, apply_fold_override};
 use crate::kit::tui_render_unit::{
     FoldKey, FoldState, FoldToggle, TuiRenderUnit, TuiSubAgentGroup, fold_state_of, toggle_fold,
 };
@@ -31,8 +31,10 @@ pub(in super::super) struct DetailRenderCache {
     pub(super) plain: Option<plain::TextLayout>,
     pub(super) folds: HashMap<FoldKey, FoldState>,
     pub(super) focused: Option<usize>,
+    projection: crate::kit::acp_events::render::DetailProjection,
     dirty_from: Option<usize>,
     source_changed: bool,
+    fold_changed: bool,
     viewport_top: usize,
     viewport_height: usize,
     relocated: Option<usize>,
@@ -78,14 +80,24 @@ impl DetailRenderCache {
             };
         }
         let previous_generation = self.snapshot.generation;
-        let stable =
-            crate::kit::tui_render_unit::common_render_prefix(&self.source, &group.view_models);
-        let incoming = stable != self.source.len() || stable != group.view_models.len();
-        self.source_changed = incoming && !switched;
-        let dirty = self.dirty_from.take();
-        let changed_from = dirty.map_or(stable, |slot| slot.min(stable));
-        if incoming || dirty.is_some() {
-            self.update_snapshot(&group.view_models, stable, changed_from);
+        self.fold_changed |= self.dirty_from.is_some();
+        let (changed_from, incoming) = self.projection.update(
+            group,
+            env.language,
+            self.dirty_from.take(),
+            &mut self.folds,
+            &mut self.snapshot.items,
+        );
+        self.source_changed |= incoming && !switched;
+        if changed_from != self.source.len() || changed_from != self.snapshot.items.len() {
+            if let Some(slot) = self.focused.filter(|slot| *slot >= changed_from) {
+                self.focused = self.source.get(slot).and_then(FoldKey::of).and_then(|key| {
+                    (changed_from..self.snapshot.items.len())
+                        .find(|&i| FoldKey::of(&self.snapshot.items[i]).as_ref() == Some(&key))
+                });
+            }
+            self.source = self.snapshot.items.clone();
+            self.snapshot.generation = self.snapshot.generation.wrapping_add(1);
         }
         self.grid = *grid;
         self.header = header;
@@ -130,45 +142,6 @@ impl DetailRenderCache {
             None
         };
         switched
-    }
-
-    fn update_snapshot(
-        &mut self,
-        items: &im::Vector<TuiRenderUnit>,
-        stable: usize,
-        changed_from: usize,
-    ) {
-        if !self.folds.is_empty() && stable < self.source.len() {
-            let mut removed: HashSet<_> = (stable..self.source.len())
-                .filter_map(|i| FoldKey::of(&self.source[i]))
-                .filter(|key| self.folds.contains_key(key))
-                .collect();
-            for key in (stable..items.len()).filter_map(|i| FoldKey::of(&items[i])) {
-                removed.remove(&key);
-            }
-            for key in removed {
-                self.folds.remove(&key);
-            }
-        }
-        if let Some(slot) = self.focused.filter(|slot| *slot >= stable) {
-            self.focused = self.source.get(slot).and_then(FoldKey::of).and_then(|key| {
-                (stable..items.len()).find(|&i| FoldKey::of(&items[i]).as_ref() == Some(&key))
-            });
-        }
-        self.source = items.clone();
-        if self.folds.is_empty() {
-            self.snapshot.items = items.clone();
-        } else {
-            self.snapshot.items.truncate(changed_from);
-            self.snapshot.items.append(items.skip(changed_from));
-            for index in changed_from..items.len() {
-                if let Some(fold) = FoldKey::of(&items[index]).and_then(|key| self.folds.get(&key))
-                {
-                    apply_fold_override(&mut self.snapshot.items[index], *fold);
-                }
-            }
-        }
-        self.snapshot.generation = self.snapshot.generation.wrapping_add(1);
     }
 
     pub(in super::super) fn clear(&mut self, header: Vec<Line<'static>>) {
@@ -216,8 +189,38 @@ impl DetailRenderCache {
         &self.instance_id
     }
 
-    pub(in super::super) fn source_changed(&self) -> bool {
-        self.source_changed
+    /// Consume changes once per draw. Opening a long entry keeps its title in
+    /// place, even if the old content fit on screen and was technically at bottom.
+    pub(in super::super) fn settle_viewport(
+        &mut self,
+        requested: usize,
+        previous_height: usize,
+        previous_viewport: usize,
+        viewport: usize,
+        reset: bool,
+    ) -> usize {
+        use crate::kit::message_area::viewport_policy as policy;
+
+        let height = self.height();
+        let incoming = std::mem::take(&mut self.source_changed);
+        let folded = std::mem::take(&mut self.fold_changed);
+        let relocated = self.take_relocated_top();
+        let following = previous_height > 0
+            && requested >= policy::max_scroll(previous_height, previous_viewport);
+        if reset || folded {
+            policy::clamp_top(requested, height, viewport)
+        } else if following {
+            policy::follow_top(
+                requested,
+                previous_height,
+                previous_viewport,
+                height,
+                viewport,
+                incoming || height != previous_height,
+            )
+        } else {
+            policy::clamp_top(relocated.unwrap_or(requested), height, viewport)
+        }
     }
 
     pub(in super::super) fn focused_subagent(&self) -> Option<&TuiSubAgentGroup> {
@@ -228,7 +231,11 @@ impl DetailRenderCache {
     }
 
     pub(in super::super) fn subagent_at(&self, row: usize) -> Option<&TuiSubAgentGroup> {
-        match self.source.get(self.header_hit(row)?)? {
+        let crate::kit::message_area::EntryClickHit::Header { slot } = self.click_target(row)?
+        else {
+            return None;
+        };
+        match self.snapshot.items.get(slot)? {
             TuiRenderUnit::TuiSubAgentGroup(group) => Some(group),
             _ => None,
         }
@@ -258,11 +265,25 @@ impl DetailRenderCache {
         let Some(index) = self.focused else {
             return false;
         };
-        let vm = &self.source[index];
+        self.toggle_target(index, None, preview)
+    }
+
+    fn toggle_target(&mut self, slot: usize, member: Option<FoldKey>, preview: bool) -> bool {
+        let Some(mut vm) = self.snapshot.items.get(slot) else {
+            return false;
+        };
+        if let Some(key) = member {
+            let TuiRenderUnit::TuiCollapsedGroup(group) = vm else {
+                return false;
+            };
+            let Some(index) = group.member_index(&key) else {
+                return false;
+            };
+            vm = &group.view_models[index];
+        }
         let Some(key) = FoldKey::of(vm) else {
             return false;
         };
-        // Nested groups have their own navigation target, activated by the host.
         if matches!(key, FoldKey::SubAgent(_)) {
             return false;
         }
@@ -275,29 +296,28 @@ impl DetailRenderCache {
             FoldToggle::Expand
         };
         self.folds.insert(key, toggle_fold(current, toggle));
-        self.dirty_from = Some(self.dirty_from.map_or(index, |old| old.min(index)));
+        self.focused = Some(slot);
+        self.dirty_from = Some(self.dirty_from.map_or(slot, |old| old.min(slot)));
         true
     }
 
-    fn header_hit(&self, row: usize) -> Option<usize> {
-        let row = row.checked_sub(self.header.len())?;
-        let index = self.timeline.layout.index();
-        let slot = index.visual_lookup(row)?;
-        (slot.local_logical == index.header_local(slot.slot_index)).then_some(slot.slot_index)
+    fn click_target(&self, row: usize) -> Option<crate::kit::message_area::EntryClickHit> {
+        crate::kit::message_area::scroll::entry_click_target_index(
+            self.timeline.layout.index(),
+            row.checked_sub(self.header.len())?,
+        )
     }
 
     pub(in super::super) fn click_fold_header(&mut self, row: usize) -> bool {
-        let Some(slot) = self.header_hit(row) else {
-            return false;
-        };
-        let Some(key) = FoldKey::of(&self.source[slot]) else {
-            return false;
-        };
-        if matches!(key, FoldKey::SubAgent(_)) {
-            return false;
+        use crate::kit::message_area::EntryClickHit;
+
+        match self.click_target(row) {
+            Some(EntryClickHit::Header { slot }) => self.toggle_target(slot, None, false),
+            Some(EntryClickHit::GroupMember { slot, key }) => {
+                self.toggle_target(slot, Some(key), false)
+            }
+            None => false,
         }
-        self.focused = Some(slot);
-        self.toggle_focused(false)
     }
 
     pub(super) fn slot_start(&self, slot: usize) -> usize {

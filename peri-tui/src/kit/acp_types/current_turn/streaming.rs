@@ -15,9 +15,10 @@ impl CurrentTurn {
         let current_text = self.text.len();
         let current_reasoning = self.reasoning.len();
         if current_text > self.last_text_flush || current_reasoning > self.last_reasoning_flush {
-            let reasoning_duration_ms = self
-                .reasoning_started_at
-                .map(|t| peri_time::elapsed_since(t).as_millis() as u64);
+            let reasoning_duration_ms = self.trailing_reasoning_frozen_ms.or_else(|| {
+                self.reasoning_started_at
+                    .map(|t| peri_time::elapsed_since(t).as_millis() as u64)
+            });
             // [Fix think-end] flush 把旧 trailing 变成新段：缓存尾部残留的是
             // flush 前的 trailing bubble（推理块 Running 形态），索引错位后
             // sync_cache 的 `len() <= i` 守卫会复用陈旧缓存——推理段恒 Running，
@@ -48,6 +49,8 @@ impl CurrentTurn {
             self.trailing_message_id = None;
             // 段切走后新消息的推理重新计时（幂等：无增长时 no-op 不重置）。
             self.trailing_reasoning_frozen_ms = None;
+            self.reasoning_started_at = None;
+            self.text_started_at = None;
         }
         // 必须在缓存尾部截断之后落 note：同步 cache 的 `len() <= i` 守卫要求
         // `segments[i] ↔ cached_view_models[i]` 对齐。无增长时本就无 trailing 可截断。
@@ -120,6 +123,12 @@ impl CurrentTurn {
         {
             self.flush_text_segment();
         }
+        self.last_message_id = message_id.map(str::to_owned);
+        self.note_trailing_message_id(message_id);
+        self.push_text(t);
+    }
+
+    fn push_text(&mut self, t: &str) {
         if self.trailing_reasoning_frozen_ms.is_none()
             && self.reasoning.len() > self.last_reasoning_flush
         {
@@ -129,8 +138,6 @@ impl CurrentTurn {
                 .reasoning_started_at
                 .map(|t| peri_time::elapsed_since(t).as_millis() as u64);
         }
-        self.last_message_id = message_id.map(|s| s.to_string());
-        self.note_trailing_message_id(message_id);
         self.text.push_str(t);
         self.open_text_hash =
             crate::kit::tui_render_unit::tui_hash_roll_update(self.open_text_hash, t);
@@ -154,6 +161,41 @@ impl CurrentTurn {
         }
         self.last_message_id = message_id.map(|s| s.to_string());
         self.note_trailing_message_id(message_id);
+        self.push_reasoning(t);
+    }
+
+    pub(crate) fn starts_child_bubble(&self, message_id: Option<&str>, reasoning: bool) -> bool {
+        crate::kit::subagent_preview::starts_new_bubble(
+            self.last_message_id.as_deref(),
+            message_id,
+            self.text.len() > self.last_text_flush,
+            reasoning,
+        )
+    }
+
+    /// ACP ids delimit messages, but can repeat across child bubbles. Assign a
+    /// stable local fold key per bubble, including when the first chunk lacks an id.
+    pub(crate) fn append_child_chunk(
+        &mut self,
+        t: &str,
+        message_id: Option<&str>,
+        reasoning: bool,
+    ) {
+        if self.starts_child_bubble(message_id, reasoning) {
+            self.flush_text_segment();
+        }
+        if self.trailing_message_id.is_none() || message_id.is_some() {
+            self.last_message_id = message_id.map(str::to_owned);
+        }
+        self.note_trailing_message_id(None);
+        if reasoning {
+            self.push_reasoning(t);
+        } else {
+            self.push_text(t);
+        }
+    }
+
+    fn push_reasoning(&mut self, t: &str) {
         self.reasoning.push_str(t);
         self.open_reasoning_hash =
             crate::kit::tui_render_unit::tui_hash_roll_update(self.open_reasoning_hash, t);

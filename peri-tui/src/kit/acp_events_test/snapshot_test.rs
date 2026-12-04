@@ -1,6 +1,5 @@
 use super::AcpEventData;
 use super::BridgeState;
-use super::EntryStatus;
 use super::FoldState;
 use super::TuiRenderUnit;
 use super::TuiTextChunk;
@@ -481,7 +480,7 @@ fn test_snapshot_semantic_tools_in_group() {
     );
 }
 
-// ── Slice 1：空 reasoning 占位（§6.3）+ assistant 时长冻结（§6.2）────────
+// ── Slice 1：纯正文投影+ assistant 时长冻结（§6.2）────────
 
 fn assistant_of(
     snapshot: &ViewModelsSnapshot,
@@ -493,12 +492,9 @@ fn assistant_of(
     }
 }
 
-/// §6.3 空 reasoning 占位：仅文本（无 reasoning chunk）流式 → 占位块
-/// （text 空、Running、默认 Collapsed 单行）；TurnDone 后翻转 Completed，
-/// 仍保持 Collapsed 单行（过程 entry 高度不变）。
 #[test]
 #[serial]
-fn test_empty_reasoning_placeholder_streams_then_folds() {
+fn text_only_has_no_reasoning_during_stream_or_after_completion() {
     let mut state = super::make_fold_test_state();
 
     super::dispatch_and_notify(
@@ -510,39 +506,16 @@ fn test_empty_reasoning_placeholder_streams_then_folds() {
         }),
     );
     let snap = VIEW_MODELS.state().read().clone();
-    let r = super::reasoning_of(&snap, 0);
-    assert_eq!(
-        r.text, "",
-        "无 reasoning chunk → 空占位块（不出现空白 block）"
-    );
-    assert_eq!(r.status, EntryStatus::Running, "流式中占位块为 Running");
-    assert!(r.is_running);
-    assert_eq!(
-        r.fold,
-        FoldState::Collapsed,
-        "running 占位块同样默认单行折叠"
-    );
+    assert!(assistant_of(&snap, 0).reasoning.is_none());
 
     super::dispatch_and_notify(&mut state, &AcpEventData::TurnDone);
     let snap = VIEW_MODELS.state().read().clone();
-    let r = super::reasoning_of(&snap, 0);
-    assert_eq!(
-        r.status,
-        EntryStatus::Completed,
-        "TurnDone 后空占位块翻转 Completed"
-    );
-    assert_eq!(
-        r.fold,
-        FoldState::Collapsed,
-        "completed 仍保持 Collapsed（高度不因终态改变）"
-    );
+    assert!(assistant_of(&snap, 0).reasoning.is_none());
 }
 
-/// [R6] 空占位块 hash 跨 rebuild 稳定：流式追加（bubble 重建）→ 状态翻转
-/// → 冻结后再次触发快照后处理，hash 保持稳定（秒级）。
 #[test]
 #[serial]
-fn test_empty_reasoning_placeholder_hash_stable_across_rebuild() {
+fn text_only_hash_stable_across_rebuild() {
     let mut state = super::make_fold_test_state();
 
     super::dispatch_and_notify(
@@ -569,7 +542,7 @@ fn test_empty_reasoning_placeholder_hash_stable_across_rebuild() {
     let grown_hash = assistant_of(&snap, 0).content_hash;
     assert_ne!(grown_hash, running_hash, "内容变化 hash 必须变化");
 
-    // TurnDone 冻结（fold/status/duration 翻转）——hash 再变一次
+    // TurnDone 冻结正文时长——hash 再变一次
     super::dispatch_and_notify(&mut state, &AcpEventData::TurnDone);
     let snap = VIEW_MODELS.state().read().clone();
     let frozen_hash = assistant_of(&snap, 0).content_hash;

@@ -52,12 +52,11 @@ pub(super) fn presentation_reserved(
 }
 
 pub(super) fn finish(detail: &mut BgLiveDetail) {
-    super::finalize_nested_reasoning(detail);
+    super::finish_stream(detail);
     super::sync_tool_units(detail);
     // The immutable projected cards are sufficient after termination. Keeping
     // accumulators also retains raw_input and a second copy of tool outputs.
     detail.tool_cards = Vec::new();
-    detail.stream = None;
 }
 
 fn clear_body(detail: &mut BgLiveDetail) {

@@ -87,6 +87,15 @@ def case(binary, output, detail, no_color):
         check("production fixture alive", session.proc.poll() is None)
         check("surface viewport present", session.bounds()[1] > session.bounds()[0])
         end()
+        if detail:
+            start, stop = session.bounds()
+            lines = session.display()
+            for y in reversed(range(start, stop)):
+                match = re.search(r"▸\s+Read\b", lines[y])
+                if match:
+                    session.click(wcswidth(lines[y][: match.start()]), y)
+                    break
+            end()
         snapshot("running-tool-visible")
         check(
             "running tool visible in own surface",
@@ -332,3 +341,99 @@ def case(binary, output, detail, no_color):
         return dict(case=name, passed=all(c["passed"] for c in checks), checks=checks)
     finally:
         session.close()
+
+
+def process_case(binary, output):
+    """Drive identical background events through chat and detail, then compare states."""
+    name = "detail-process"
+    checks = []
+    observations = []
+
+    def check(label, passed, evidence=None):
+        checks.append(dict(check=label, passed=bool(passed), evidence=evidence))
+        return bool(passed)
+
+    for detail in [False, True]:
+        surface = "detail" if detail else "main"
+        session = Session(binary, Path(output) / name / surface, detail, process=True)
+        states = []
+
+        def observe(label):
+            session.snapshot(label)
+            body = session.body()
+            # Compare semantic content while ignoring panel chrome and focus gutters.
+            rows = re.findall(
+                r"Thought · Read|Thought for \d+s · \d+ lines|fixture\.txt|"
+                r"(?:First|Second) private fixture marker|Tool result marker|Visible final prose|Thinking…",
+                body,
+            )
+            states.append([re.sub(r"for \d+s", "for <duration>", r) for r in rows])
+            return rows
+
+        def click(label):
+            pos = session.locate(label)
+            if check(f"{surface} finds {label}", pos is not None):
+                session.click(*pos)
+
+        try:
+            title = "Thought · Read"
+            prose = "Visible final prose"
+            first = "First private fixture marker"
+            second = "Second private fixture marker"
+            collapsed = observe("collapsed")
+            check(
+                f"{surface} keeps the final thought with prose after the process group",
+                len(collapsed) == 3
+                and collapsed[0] == title
+                and collapsed[1].startswith("Thought for ")
+                and collapsed[2] == prose,
+                collapsed,
+            )
+            click("Thought for ")
+            rows = observe("final-open")
+            check(
+                f"{surface} opens only the final thought",
+                second in rows and first not in rows,
+                rows,
+            )
+            click("Thought for ")
+            click(title)
+            rows = observe("members")
+            thoughts = [r for r in rows if r.startswith("Thought for ")]
+            check(
+                f"{surface} both thoughts finished, each member starts collapsed",
+                len(thoughts) == 2
+                and rows == [title, thoughts[0], "fixture.txt", thoughts[1], prose],
+                rows,
+            )
+            session.pump(1.2)
+            check(
+                f"{surface} previous thought durations stay fixed",
+                observe("later") == rows,
+            )
+            click("Thought for ")
+            rows = observe("first-open")
+            check(
+                f"{surface} expands only first thought",
+                first in rows and second not in rows,
+                rows,
+            )
+            click("fixture.txt")
+            rows = observe("tool-open")
+            check(
+                f"{surface} independently expands tool",
+                first in rows and second not in rows and "Tool result marker" in rows,
+                rows,
+            )
+            click(title)
+            check(f"{surface} closes entire group", observe("closed") == collapsed)
+            click(title)
+            check(f"{surface} restores member choices", observe("reopened") == rows)
+            observations.append(states)
+        finally:
+            session.close()
+    check(
+        "chat and detail display the same process at every step",
+        observations[0] == observations[1],
+    )
+    return dict(case=name, checks=checks, passed=all(c["passed"] for c in checks))

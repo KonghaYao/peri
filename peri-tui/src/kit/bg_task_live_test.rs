@@ -269,7 +269,12 @@ fn later_chunks_do_not_mutate_published_snapshot_and_terminal_flushes() {
     };
     assert_eq!(previous.text, "first");
     assert_eq!(bubble.text, "first second");
-    let reasoning = bubble.reasoning.as_ref().expect("later chunks do not mutate published snapshot and terminal flushes: fixture must have the expected variant");
+    assert!(bubble.reasoning.is_none());
+    let TuiRenderUnit::TuiAssistantBubble(next) = &detail.nested_units[1] else {
+        panic!("expected a new reasoning bubble after text");
+    };
+    assert_ne!(next.message_id, bubble.message_id);
+    let reasoning = next.reasoning.as_ref().expect("reasoning");
     assert_eq!(reasoning.text, "reasoning 中文");
     assert!(!reasoning.is_running);
     assert_eq!(detail.status, BgLiveStatus::Succeeded);
@@ -487,3 +492,91 @@ fn stopping_an_agent_preserves_an_independent_running_shell() {
 use crate::kit::atoms::BG_TASK_IDENTITY;
 
 use crate::kit::atoms::BgTaskIdentity;
+
+fn published_bubble(index: usize) -> TuiAssistantBubble {
+    super::publish_pending_streams();
+    let live = BG_LIVE_DETAIL.state();
+    let map = live.read();
+    let TuiRenderUnit::TuiAssistantBubble(bubble) = &map["stream-test"].nested_units[index] else {
+        panic!("expected bubble at {index}");
+    };
+    (**bubble).clone()
+}
+
+#[tokio::test(start_paused = true)]
+#[serial_test::serial]
+async fn background_thoughts_stop_at_text_tool_and_message_boundaries() {
+    use crate::kit::tui_render_unit::{EntryStatus, FoldState};
+    use std::time::Duration;
+
+    let fixture = Fixture::new();
+    let think = |id: Option<&str>| {
+        super::append_bg_reasoning_chunk(
+            "stream-agent",
+            &TuiReasoningChunk {
+                text: "thinking".into(),
+                message_id: id.map(str::to_owned),
+                agent_id: None,
+            },
+        );
+    };
+    let frozen = |bubble: &TuiAssistantBubble, ms| {
+        let block = bubble.reasoning.as_ref().expect("thought");
+        assert_eq!(block.status, EntryStatus::Completed);
+        assert_eq!(block.fold, FoldState::Collapsed);
+        assert!(!block.is_running);
+        assert!(block.started_at.is_none());
+        assert_eq!(block.duration_ms, Some(ms));
+        let mut copy = bubble.clone();
+        copy.recompute_hash();
+        assert_eq!(copy.content_hash, bubble.content_hash);
+    };
+
+    think(None);
+    let first = published_bubble(0);
+    assert!(first.message_id.is_some());
+    assert!(
+        first
+            .reasoning
+            .as_ref()
+            .is_some_and(|r| r.is_running && r.collapsed())
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    fixture.text("answer");
+    let answered = published_bubble(0);
+    assert_eq!(answered.message_id, first.message_id);
+    frozen(&answered, 2000);
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    think(Some("message"));
+    let second = published_bubble(1);
+    assert_ne!(first.message_id, second.message_id);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let tool = TuiToolStarted {
+        tool_id: "tool".into(),
+        tool_name: "Shell".into(),
+        input_summary: "pwd".into(),
+        raw_input: serde_json::Value::Null,
+        agent_id: None,
+        origin_message_id: None,
+        origin_readable: None,
+    };
+    super::handle_bg_tool_started("stream-agent", &tool, None, false);
+    frozen(&published_bubble(0), 2000);
+    frozen(&published_bubble(1), 3000);
+
+    think(Some("message"));
+    let third = published_bubble(3);
+    assert_ne!(third.message_id, second.message_id);
+    super::handle_bg_tool_started("stream-agent", &tool, None, false);
+    super::seed_live_from_started("stream-test", "agent", "refresh", None);
+    assert!(published_bubble(3).reasoning.is_some_and(|r| r.is_running));
+    tokio::time::advance(Duration::from_secs(4)).await;
+    think(Some("next"));
+    frozen(&published_bubble(3), 4000);
+    assert!(published_bubble(4).reasoning.is_some_and(|r| r.is_running));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    super::mark_task_cancelled("stream-test", "cancelled");
+    frozen(&published_bubble(4), 5000);
+    frozen(&published_bubble(0), 2000);
+}

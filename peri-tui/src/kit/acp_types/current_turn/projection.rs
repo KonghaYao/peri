@@ -49,9 +49,7 @@ impl CurrentTurn {
     /// `TuiAssistantBubble.started_at`；冻结段传 None（正文时长由折叠 pass 在
     /// 翻转点冻结，镜像 reasoning 机制）。
     ///
-    /// [§6.3] 空 reasoning：reasoning_running 且 reasoning 为空时仍产出空文本
-    /// 的推理块（`◐ Thinking…` 占位行，不出现空白 block）；`!reasoning_running`
-    /// 的空 reasoning 返回 `None`（冻结段无占位，避免历史噪音）。
+    /// 纯正文没有推理事件，流式和冻结态都不生成思考行。
     fn build_bubble_parts(
         reasoning: &str,
         text_hash: u64,
@@ -61,7 +59,7 @@ impl CurrentTurn {
         reasoning_duration_ms: Option<u64>,
         text_started_at: Option<Instant>,
     ) -> (Option<TuiReasoningBlock>, u64) {
-        let block = if reasoning.is_empty() && !reasoning_running {
+        let block = if reasoning.is_empty() {
             None
         } else {
             let status = if reasoning_running {
@@ -354,21 +352,6 @@ impl CurrentTurn {
                         reasoning_dur,
                         None,
                     );
-                    // 正文先到时已有空 thinking 占位；终态保留 Completed 形态，
-                    // 与此前 snapshot fold 的可见契约一致。
-                    let reasoning = reasoning.or_else(|| {
-                        Some(TuiReasoningBlock {
-                            text: String::new(),
-                            fold: crate::kit::tui_render_unit::fold_for_status(
-                                FoldTarget::Reasoning,
-                                EntryStatus::Completed,
-                            ),
-                            status: EntryStatus::Completed,
-                            is_running: false,
-                            started_at: None,
-                            duration_ms: Some(0),
-                        })
-                    });
                     let mut bubble = TuiAssistantBubble {
                         text: Self::materialize_text(text_slice),
                         reasoning,

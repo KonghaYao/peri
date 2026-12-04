@@ -329,3 +329,121 @@ fn detail_image_pixels_and_click_share_the_clipped_body_frame() {
         "drag cancels the viewer press"
     );
 }
+
+#[test]
+#[serial_test::serial]
+fn panel_release_rejects_replaced_group_and_member_at_same_row() {
+    use crate::kit::tui_render_unit::{TuiRenderUnit, TuiSystemReminder};
+    use ratatui_kit::crossterm::event::{MouseButton, MouseEventKind};
+
+    let _guard = ArtifactGuard::new();
+    let reminder = || TuiRenderUnit::TuiSystemReminder(TuiSystemReminder::legacy("same".into()));
+    let mut transcript = group("click-run", "");
+    transcript.view_models = im::vector![reminder(), reminder()];
+    let grid = GridSpec::grid_for(80);
+    let (mut cache, header, theme) = artifact_cache(&transcript, &grid);
+    let area = Rect::new(4, 7, grid.line_width(), 20);
+    let group_row = cache.focus_next(false).unwrap();
+    let mut rich = painted(&mut cache, area, 0);
+    let release = |cache: &DetailRenderCache, rich: &mut super::DetailInteractions, y| {
+        rich.input(
+            &mouse_event(MouseEventKind::Up(MouseButton::Left), area.x, y),
+            cache.body_frame(area, 0).unwrap(),
+            (area, 0),
+        )
+        .dispatch()
+    };
+    for (member, row) in [(0, group_row), (1, group_row + 2)] {
+        if member == 1 {
+            assert!(cache.click_fold_header(group_row));
+            cache.prepare(&transcript, &grid, theme.clone(), 0, header.clone());
+            rich = painted(&mut cache, area, 0);
+        }
+        let y = area.y + row as u16;
+        click(&cache, &mut rich, area, 0, area.x, y);
+        transcript.view_models.set(member, reminder());
+        cache.prepare(&transcript, &grid, theme.clone(), 0, header.clone());
+        let _ = cache.visible_lines(0..20);
+        rich.draw(
+            &cache,
+            &mut ratatui_kit::ratatui::buffer::Buffer::empty(area),
+            area,
+            0,
+        );
+        assert!(matches!(
+            release(&cache, &mut rich, y),
+            super::DetailEvent::Consumed
+        ));
+        click(&cache, &mut rich, area, 0, area.x, y);
+        assert!(
+            matches!(release(&cache, &mut rich, y), super::DetailEvent::Click(hit) if hit == row)
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn local_expansion_preserves_the_title_and_streaming_still_follows_at_bottom() {
+    use crate::kit::tui_render_unit::{TuiRenderUnit, TuiSystemReminder};
+
+    let _guard = ArtifactGuard::new();
+    let mut transcript = group("fold-run", "intro");
+    transcript.is_running = true;
+    transcript
+        .view_models
+        .push_back(TuiRenderUnit::TuiSystemReminder(TuiSystemReminder::legacy(
+            "detail line\n".repeat(90),
+        )));
+    let grid = GridSpec::grid_for(80);
+    let (mut cache, header, theme) = artifact_cache(&transcript, &grid);
+    let viewport = 12;
+    let prepare = |cache: &mut DetailRenderCache, transcript: &TuiSubAgentGroup| {
+        cache.prepare(transcript, &grid, theme.clone(), 0, header.clone());
+    };
+    let group_row = cache.focus_next(false).unwrap();
+    assert!(cache.click_fold_header(group_row));
+    prepare(&mut cache, &transcript);
+    let before = cache.height();
+    assert!(before <= viewport);
+    assert_eq!(cache.settle_viewport(0, 0, 0, viewport, true), 0);
+    assert!(cache.click_fold_header(group_row + 1));
+    prepare(&mut cache, &transcript);
+    let expanded = cache.height();
+    assert!(expanded > viewport);
+    assert_eq!(
+        cache.settle_viewport(0, before, viewport, viewport, false),
+        0
+    );
+    prepare(&mut cache, &transcript);
+    assert_eq!(
+        cache.settle_viewport(0, expanded, viewport, viewport, false),
+        0
+    );
+
+    transcript
+        .view_models
+        .push_back(transcript.view_models[0].clone());
+    prepare(&mut cache, &transcript);
+    assert_eq!(
+        cache.settle_viewport(0, expanded, viewport, viewport, false),
+        0
+    );
+    let height = cache.height();
+    assert_eq!(
+        cache.settle_viewport(0, height, viewport, viewport, false),
+        0
+    );
+    let bottom = height - viewport;
+    assert_eq!(
+        cache.settle_viewport(usize::MAX, height, viewport, viewport, false),
+        bottom
+    );
+    transcript
+        .view_models
+        .push_back(transcript.view_models[0].clone());
+    prepare(&mut cache, &transcript);
+    assert_eq!(
+        cache.settle_viewport(bottom, height, viewport, viewport, false),
+        cache.height() - viewport
+    );
+}

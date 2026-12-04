@@ -132,3 +132,42 @@ async fn test_tool_projection_cancel_without_output() {
     assert_eq!(card(&mut turn).content_hash, cancelled.content_hash);
     assert_eq!(crate::kit::acp_bridge::perf_counters().tool_hash_calls, 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn child_bubbles_keep_independent_fold_keys_and_thinking_clocks() {
+    use std::time::Duration;
+    let mut turn = CurrentTurn::new();
+    turn.append_child_chunk("first", None, true);
+    let TuiRenderUnit::TuiAssistantBubble(first) = &turn.view_models()[0] else {
+        panic!("expected first thought");
+    };
+    let key = first.message_id.clone();
+    assert!(key.is_some());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    turn.append_child_chunk("answer", Some("same"), false);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    turn.append_child_chunk("second", Some("same"), true);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    turn.start_tool(ToolCardAccumulator::new(
+        "tool".into(),
+        "Shell".into(),
+        "pwd".into(),
+    ));
+    let units = turn.view_models();
+    let TuiRenderUnit::TuiAssistantBubble(first) = &units[0] else {
+        panic!("expected first thought");
+    };
+    let TuiRenderUnit::TuiAssistantBubble(second) = &units[1] else {
+        panic!("expected second thought");
+    };
+    assert_eq!(first.message_id, key);
+    assert_ne!(second.message_id, key);
+    assert_eq!(first.text, "answer");
+    for (bubble, ms) in [(first, 2000), (second, 3000)] {
+        let block = bubble.reasoning.as_ref().expect("thought");
+        assert!(!block.is_running);
+        assert!(block.collapsed());
+        assert_eq!(block.duration_ms, Some(ms));
+        assert!(block.started_at.is_none());
+    }
+}

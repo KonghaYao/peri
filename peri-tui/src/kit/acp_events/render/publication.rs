@@ -20,7 +20,8 @@ mod history_group;
 #[path = "history_group_test.rs"]
 mod history_group_tests;
 use fluent_bundle::FluentValue;
-use history_group::{group_prepended_page, rebuild_grouped_suffix};
+pub(crate) use history_group::DetailProjection;
+use history_group::{group_prepended_page, regroup, reusable_prefix};
 // These replaceable derived snapshots are committed through whole-value assignments.
 use parking_lot::Mutex;
 
@@ -544,7 +545,10 @@ pub(super) fn is_body_unit(
         return true;
     }
     match vm {
-        TuiRenderUnit::TuiAssistantBubble(b) => !b.text.is_empty(),
+        // Group members only publish text and fold hits. Preserve the image viewer target.
+        TuiRenderUnit::TuiToolCard(card) => !card.images.is_empty(),
+        // A zero-line placeholder must not become a visible one-step summary.
+        TuiRenderUnit::TuiAssistantBubble(b) => !b.text.is_empty() || b.reasoning.is_none(),
         TuiRenderUnit::TuiSystemNote(note) => note.level == TuiNoteLevel::Error,
         TuiRenderUnit::TuiSystemReminder(reminder) => {
             reminder.required
@@ -808,48 +812,27 @@ pub(super) fn group_body_gaps(
                 });
                 return 0;
             }
-            match cached
-                .cuts
-                .iter()
-                .rev()
-                .filter(|cut| cut.input <= d)
-                .find(|cut| cut_stable(cut.anchor, &input, cut.input, detail_hashes))
-            {
-                Some(cut) => {
-                    let mut prefix = cached.grouped.clone();
-                    prefix.split_off(cut.output);
-                    let kept = cached
-                        .cuts
-                        .iter()
-                        .copied()
-                        .take_while(|c| c.input <= cut.input)
-                        .collect();
-                    (cut.input, prefix, kept)
-                }
-                None => (0, im::Vector::new(), Vec::new()),
-            }
+            reusable_prefix(
+                &cached.grouped,
+                &cached.cuts,
+                &input,
+                d,
+                usize::MAX,
+                detail_hashes,
+            )
         }
         _ => (0, im::Vector::new(), Vec::new()),
     };
     drop(cache);
-    let changed_from = grouped.len();
-    let suffix = if rebuild_from == 0 {
-        input.clone()
-    } else {
-        input.clone().split_off(rebuild_from)
-    };
-    rebuild_grouped_suffix(
-        suffix,
+    let changed_from = regroup(
+        input.skip(rebuild_from),
         rebuild_from,
         &mut grouped,
         &mut cuts,
         overrides,
         detail_hashes,
+        active_turn,
     );
-    if cuts.len() > GROUP_CUT_CAP {
-        cuts.drain(0..cuts.len() - GROUP_CUT_CAP);
-    }
-    let changed_from = mark_working_group(&mut grouped, changed_from, active_turn);
     *BODY_GAP_GROUP_CACHE.lock() = Some(BodyGapGroupCache {
         input,
         grouped: grouped.clone(),

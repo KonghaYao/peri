@@ -233,7 +233,7 @@ tui_impl_partial_eq!(TuiSubAgentGroup: instance_id, agent_id, agent_name, view_m
 ///
 /// 快照装配时由 `acp_events/render/publication.rs` 的正文空档分组 pass 生成：
 /// 连续非正文单元合成一个组，默认 `Collapsed` 单行；点击/Enter 切换整组折叠，
-/// 展开时组内成员按 `Expanded` 原样渲染（组内不再逐项折叠）。
+/// 展开后组内成员保留各自的折叠状态。
 #[derive(Debug, Clone)]
 pub struct TuiCollapsedGroup {
     /// 稳定组身份——取首个成员的持久/本地身份键（`tool:<id>` / `reasoning:<id>` 等）。
@@ -263,6 +263,18 @@ impl TuiCollapsedGroup {
         let mut child_hash_total: u64 = 0;
         for vm in self.view_models.iter() {
             child_hash_total = super::hash::tui_hash_combine(child_hash_total, vm.content_hash());
+            // Cached member hit rows carry identities omitted by the standalone
+            // bubble and reminder hashes. Tool cards already hash their tool ID.
+            let identity = match vm {
+                TuiRenderUnit::TuiAssistantBubble(b) if b.reasoning.is_some() => {
+                    b.message_id.as_deref().map(super::hash::tui_hash_str)
+                }
+                TuiRenderUnit::TuiSystemReminder(r) => Some(r.reminder_id),
+                _ => None,
+            };
+            if let Some(id) = identity {
+                child_hash_total = super::hash::tui_hash_combine(child_hash_total, id);
+            }
         }
         let mut h = super::hash::tui_hash_combine(0, super::hash::tui_hash_str(&self.key));
         h = super::hash::tui_hash_combine(h, super::hash::tui_hash_str(&self.title));

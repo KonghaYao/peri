@@ -64,6 +64,7 @@ class Session:
         no_color=False,
         width=100,
         rich=False,
+        process=False,
         image=False,
         image_origin="assistant",
     ):
@@ -103,6 +104,10 @@ class Session:
             env.pop("PERI_PTY_IMAGE", None)
             env.pop("PERI_PTY_IMAGE_ORIGIN", None)
             env["PERI_IMAGE"] = "off"
+        if process:
+            env["PERI_PTY_PROCESS"] = "1"
+        else:
+            env.pop("PERI_PTY_PROCESS", None)
         if rich:
             env["PERI_PTY_RICH"] = "1"
         else:

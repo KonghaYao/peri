@@ -35,6 +35,8 @@ mod vm_cache_slot;
 use self::slot_index as transcript_index;
 pub(crate) use self::slot_index::SlotIndex;
 use self::vm_cache_slot as vm_cache;
+pub(crate) use entry_nav::EntryClickHit;
+#[cfg(test)]
 pub(crate) use entry_nav::apply_fold_override;
 pub(crate) use timeline_store::TimelineStore;
 
