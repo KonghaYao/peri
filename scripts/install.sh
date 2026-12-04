@@ -107,11 +107,17 @@ github_api() {
 # 的 agent-v<MAJOR>.<MINOR>.<PATCH>（严格三段数值；两段、四段或任何 -rc/-beta/-langfuse
 # 等后缀都不自动选中，只能通过 PERI_INSTALL_VERSION 固定），按数值（而非字符串）比较
 # 选最高版本。
-# 解析与 JSON 键顺序无关：扫描花括号深度（忽略字符串内的括号）确定每个 release 对象的
-# 边界，在对象结束时统一结算 tag_name/draft/prerelease，因此代理重新序列化键顺序不会
-# 把 prerelease 当成 stable。遇到无法可靠解析的形态（压缩单行、对象与字段跨行错位、
-# 缺失或重复字段、布尔值非法、括号不平衡）一律 fail-closed：退出码 2，调用方报错退出，
-# 绝不回退到第一个 release。退出码 1 表示解析成功但没有合格的 stable release。
+# 解析与 JSON 键顺序无关：用括号栈同时跟踪 {} 与 []（忽略字符串内的括号）确定每个
+# release 对象的边界，在对象结束时统一结算 tag_name/draft/prerelease，因此代理重新
+# 序列化键顺序不会把 prerelease 当成 stable。只接受“顶层是 releases 数组、元素是对象”
+# 的 pretty-printed 形态，并且：
+#   - 合法 JSON 字符串不能跨行，每行结束时字符串必须闭合；
+#   - 字段值必须完整出现在与键同一行；
+#   - 对象只能出现在数组内，数组不能直接嵌套数组；
+#   - EOF 时括号栈必须归零，顶层数组之后不允许再有内容。
+# 任何无法可靠解析的形态（压缩单行、对象同行开合、对象与字段跨行错位、缺失或重复字段、
+# 布尔值非法、括号越界/不匹配、顶层非数组）一律 fail-closed：退出码 2，调用方报错退出，
+# 绝不回退到第一个 release。退出码 1 仅表示结构合法但没有合格的 stable release。
 select_latest_stable_tag() {
     awk '
         function bool_value(line,   value) {
@@ -121,10 +127,30 @@ select_latest_stable_tag() {
             if (value == "true" || value == "false") return value
             return ""
         }
-        BEGIN { depth = 0; in_string = 0; escaped = 0; broken = 0; found = 0 }
+        # 同一行内的字符串值；跨行值（合法 JSON 不允许）或带多余内容时返回空串。
+        function string_value(line,   value) {
+            value = line
+            sub(/^[^:]*:[[:space:]]*/, "", value)
+            sub(/[[:space:]]*,?[[:space:]]*$/, "", value)
+            if (value !~ /^"[^"\\]*"$/) return ""
+            return substr(value, 2, length(value) - 2)
+        }
+        BEGIN {
+            sp = 0          # 括号栈深度：1 = 顶层数组，2 = 顶层数组中的 release 对象
+            in_string = 0
+            escaped = 0
+            broken = 0
+            found = 0
+            started = 0     # 已读到顶层 [
+            closed = 0      # 顶层数组已闭合
+        }
         {
-            start_depth = depth
             line = $0
+            # 合法 JSON 字符串不能跨行：上一行结束时仍在字符串内即为畸形输入
+            if (in_string) broken = 1
+            if (broken) next
+
+            release_level = (sp == 2 && stack[1] == "[" && stack[2] == "{")
             for (i = 1; i <= length(line); i++) {
                 char = substr(line, i, 1)
                 if (in_string) {
@@ -133,17 +159,35 @@ select_latest_stable_tag() {
                     else if (char == "\"") in_string = 0
                 } else if (char == "\"") {
                     in_string = 1
+                } else if (char == " " || char == "\t" || char == "\r") {
+                    continue
                 } else if (char == "{") {
-                    depth++
-                    if (depth == 1) {
+                    # 顶层必须是数组：对象只能出现在数组内
+                    if (sp == 0) { broken = 1; break }
+                    sp++
+                    stack[sp] = "{"
+                    if (sp == 2) {
                         tag = ""; draft = ""; prerelease = ""
+                        seen_tag = 0; seen_draft = 0; seen_prerelease = 0
                         opened_on = NR
                     }
-                } else if (char == "}") {
-                    if (depth == 1) {
+                } else if (char == "[") {
+                    if (sp == 0) {
+                        if (started) { broken = 1; break }
+                        started = 1
+                    } else if (stack[sp] == "[") {
+                        # 顶层数组内直接再嵌套数组（[[{...}]]）不是 releases 列表
+                        broken = 1; break
+                    }
+                    sp++
+                    stack[sp] = "["
+                } else if (char == "}" || char == "]") {
+                    want = (char == "}") ? "{" : "["
+                    if (sp == 0 || stack[sp] != want) { broken = 1; break }
+                    if (char == "}" && sp == 2) {
                         # 对象在同一行内开合（如压缩 JSON）无法按行可靠解析
                         if (opened_on == NR) broken = 1
-                        if (tag == "" || draft == "" || prerelease == "") {
+                        if (!seen_tag || !seen_draft || !seen_prerelease) {
                             broken = 1
                         } else if (draft == "false" && prerelease == "false" &&
                                    tag ~ /^agent-v[0-9]+\.[0-9]+\.[0-9]+$/) {
@@ -162,29 +206,36 @@ select_latest_stable_tag() {
                             }
                         }
                     }
-                    depth--
-                    if (depth < 0) { broken = 1; depth = 0 }
+                    sp--
+                    if (sp == 0) closed = 1
+                } else if (sp == 0) {
+                    # 顶层数组之前/之后只允许空白
+                    broken = 1; break
                 }
             }
-            # 只解析 release 对象自身层级的字段行（嵌套对象/数组内的同名文本不算）
-            if (start_depth == 1) {
+            if (broken) next
+            # 只解析 release 对象自身层级、且行首不在字符串内的字段行
+            if (release_level) {
                 if (line ~ /^[[:space:]]*"tag_name"[[:space:]]*:/) {
-                    if (tag != "") broken = 1
-                    value = line
-                    sub(/^[^:]*:[[:space:]]*"/, "", value)
-                    sub(/".*$/, "", value)
-                    tag = value
+                    if (seen_tag) broken = 1
+                    seen_tag = 1
+                    tag = string_value(line)
+                    if (tag == "") broken = 1
                 } else if (line ~ /^[[:space:]]*"draft"[[:space:]]*:/) {
-                    if (draft != "") broken = 1
+                    if (seen_draft) broken = 1
+                    seen_draft = 1
                     draft = bool_value(line)
+                    if (draft == "") broken = 1
                 } else if (line ~ /^[[:space:]]*"prerelease"[[:space:]]*:/) {
-                    if (prerelease != "") broken = 1
+                    if (seen_prerelease) broken = 1
+                    seen_prerelease = 1
                     prerelease = bool_value(line)
+                    if (prerelease == "") broken = 1
                 }
             }
         }
         END {
-            if (in_string || depth != 0) broken = 1
+            if (in_string || sp != 0 || !started || !closed) broken = 1
             if (broken) exit 2
             if (!found) exit 1
             print best
