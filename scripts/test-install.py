@@ -114,11 +114,12 @@ esac
         path.write_text(contents)
         path.chmod(0o755)
 
-    def release_object(self, tag, entries, draft, prerelease, release_id):
+    def release_object(self, tag, entries, draft, prerelease, release_id,
+                       key_order="github"):
         """按 GitHub Releases API 的真实字段与 pretty-printed 形态构造 release 对象。
 
-        字段顺序与线上响应一致（tag_name 在 draft/prerelease 之前），安装器按行解析
-        依赖这一点，压缩成单行会掩盖解析缺陷。
+        key_order 可重排顶层键（sorted/reversed），用于验证安装器按对象边界解析、
+        与 JSON 键顺序无关。body 内含花括号与伪装字段文本，确保只认对象层级真实键。
         """
         created_at = "2026-12-03T00:00:00Z"
         assets = []
@@ -144,7 +145,7 @@ esac
                 "updated_at": created_at,
                 "browser_download_url": entry["browser_download_url"],
             })
-        return {
+        release = {
             "url": f"https://api.github.com/repos/konghayao/peri/releases/{release_id}",
             "assets_url": f"https://api.github.com/repos/konghayao/peri/releases/{release_id}/assets",
             "upload_url": f"https://uploads.github.com/repos/konghayao/peri/releases/{release_id}/assets{{?name,label}}",
@@ -168,14 +169,20 @@ esac
             "assets": assets,
             "tarball_url": f"https://api.github.com/repos/konghayao/peri/tarball/{tag}",
             "zipball_url": f"https://api.github.com/repos/konghayao/peri/zipball/{tag}",
-            "body": "",
+            "body": 'Notes: {"tag_name": "agent-v0.0.1", "prerelease": true} \\n done',
         }
+        if key_order == "sorted":
+            return {key: release[key] for key in sorted(release)}
+        if key_order == "reversed":
+            return {key: release[key] for key in reversed(list(release))}
+        return release
 
-    def write_release_list(self, releases):
+    def write_release_list(self, releases, key_order="github", compact=False):
         """releases: [(tag, assets, draft, prerelease)]，顺序即 API 返回顺序。
 
         assets 为 [(资产名, 是否随发布附带)]；列表接口与按 tag 查询分别落到
         releases.json 与 releases/<tag>.json，未附带的资产下载返回 404。
+        compact=True 时列表响应压缩为单行（模拟会改写 JSON 的代理）。
         """
         objects = []
         published = []
@@ -188,8 +195,11 @@ esac
                 entries.append({"name": name, "browser_download_url": url})
                 published.append(url)
             objects.append(self.release_object(tag, entries, draft, prerelease,
-                                              release_id))
-        self.releases_json.write_text(json.dumps(objects, indent=2) + "\n")
+                                              release_id, key_order=key_order))
+        if compact:
+            self.releases_json.write_text(json.dumps(objects, separators=(",", ":")))
+        else:
+            self.releases_json.write_text(json.dumps(objects, indent=2) + "\n")
         for obj in objects:
             (self.releases_dir / f"{obj['tag_name']}.json").write_text(
                 json.dumps(obj, indent=2) + "\n"
@@ -314,6 +324,51 @@ esac
         downloads = self.download_log.read_text()
         self.assertIn("/releases/tags/agent-v9.9.10", downloads)
         self.assertNotIn("agent-v9.9.11-rc.1", downloads)
+
+    def test_key_order_does_not_matter(self):
+        # 代理可能把 JSON 重新序列化为 pretty 但键顺序改变（sort_keys / reversed）：
+        # draft/prerelease 出现在 tag_name 之前时，仍须按对象边界结算。使用纯 x.y.z
+        # tag（agent-v9.9.11 标记 prerelease）隔离键顺序问题，避免被后缀过滤掩盖。
+        archive, payload = self.make_archive()
+        assets = self.latest_assets(archive)
+        releases = [
+            ("agent-v9.9.12", assets, True, False),
+            ("agent-v9.9.11", assets, False, True),
+            ("agent-v9.9.10", assets, False, False),
+            ("agent-v9.9.9", assets, False, False),
+        ]
+        self.environment.pop("PERI_INSTALL_VERSION")
+        for key_order in ("sorted", "reversed"):
+            with self.subTest(key_order=key_order):
+                self.download_log.write_text("")
+                self.write_release_list(releases, key_order=key_order)
+                result = self.run_installer()
+                self.assert_not_installed("agent-v9.9.12")
+                self.assert_not_installed("agent-v9.9.11")
+                self.assert_install_succeeded(result, payload, tag="agent-v9.9.10")
+                downloads = self.download_log.read_text()
+                self.assertIn("/releases/tags/agent-v9.9.10", downloads)
+                for ignored in ("agent-v9.9.12", "agent-v9.9.11"):
+                    self.assertNotIn(f"/releases/tags/{ignored}", downloads)
+
+    def test_compact_json_is_rejected(self):
+        # 压缩单行无法按行可靠解析：必须 fail-closed（报错、零资产下载、无安装），
+        # 不能默认取第一个 release。
+        archive, _ = self.make_archive()
+        assets = self.latest_assets(archive)
+        self.write_release_list([
+            ("agent-v9.9.10", assets, False, False),
+            ("agent-v5.6.3", assets, False, False),
+        ], compact=True)
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Could not parse", result.stderr)
+        downloads = [line for line in self.download_log.read_text().splitlines() if line]
+        self.assertTrue(downloads, "expected the release list request")
+        for url in downloads:
+            self.assertIn("api.github.com", url)
+        self.assertEqual(list(self.install_dir.iterdir()), [])
 
     def test_non_semver_or_suffixed_tags_are_never_latest(self):
         # latest 自动选择只接受严格 agent-vX.Y.Z：rc/带后缀、两段、四段一律跳过，

@@ -106,44 +106,89 @@ github_api() {
 # agent-* tag 会把更新的 rc 当成 latest。这里只保留 draft=false 且 prerelease=false
 # 的 agent-v<MAJOR>.<MINOR>.<PATCH>（严格三段数值；两段、四段或任何 -rc/-beta/-langfuse
 # 等后缀都不自动选中，只能通过 PERI_INSTALL_VERSION 固定），按数值（而非字符串）比较
-# 选最高版本；没有合格条目时返回非零，由调用方报错，不静默回退到 prerelease。
-# 解析按 GitHub 的 pretty-printed 响应逐行进行：每个 release 的 tag_name、draft、
-# prerelease 各占一行，且该字段顺序稳定。
+# 选最高版本。
+# 解析与 JSON 键顺序无关：扫描花括号深度（忽略字符串内的括号）确定每个 release 对象的
+# 边界，在对象结束时统一结算 tag_name/draft/prerelease，因此代理重新序列化键顺序不会
+# 把 prerelease 当成 stable。遇到无法可靠解析的形态（压缩单行、对象与字段跨行错位、
+# 缺失或重复字段、布尔值非法、括号不平衡）一律 fail-closed：退出码 2，调用方报错退出，
+# 绝不回退到第一个 release。退出码 1 表示解析成功但没有合格的 stable release。
 select_latest_stable_tag() {
     awk '
-        /"tag_name"[[:space:]]*:/ {
-            if (tag != "") print tag, draft, prerelease
-            tag = $0
-            sub(/^[^:]*:[[:space:]]*"/, "", tag)
-            sub(/".*$/, "", tag)
-            draft = "false"
-            prerelease = "false"
-            next
+        function bool_value(line,   value) {
+            value = line
+            sub(/^[^:]*:[[:space:]]*/, "", value)
+            sub(/[[:space:]]*,?[[:space:]]*$/, "", value)
+            if (value == "true" || value == "false") return value
+            return ""
         }
-        /"draft"[[:space:]]*:/ { draft = ($0 ~ /true/) ? "true" : "false"; next }
-        /"prerelease"[[:space:]]*:/ { prerelease = ($0 ~ /true/) ? "true" : "false"; next }
-        END { if (tag != "") print tag, draft, prerelease }
-    ' | awk '
-        $2 == "true" || $3 == "true" { next }
+        BEGIN { depth = 0; in_string = 0; escaped = 0; broken = 0; found = 0 }
         {
-            version = $1
-            sub(/^agent-v/, "", version)
-            if (version !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) next
-            split(version, parts, ".")
-            major = parts[1] + 0
-            minor = parts[2] + 0
-            patch = parts[3] + 0
-            if (!found || major > best_major ||
-                (major == best_major && minor > best_minor) ||
-                (major == best_major && minor == best_minor && patch > best_patch)) {
-                found = 1
-                best_major = major
-                best_minor = minor
-                best_patch = patch
-                best = $1
+            start_depth = depth
+            line = $0
+            for (i = 1; i <= length(line); i++) {
+                char = substr(line, i, 1)
+                if (in_string) {
+                    if (escaped) escaped = 0
+                    else if (char == "\\") escaped = 1
+                    else if (char == "\"") in_string = 0
+                } else if (char == "\"") {
+                    in_string = 1
+                } else if (char == "{") {
+                    depth++
+                    if (depth == 1) {
+                        tag = ""; draft = ""; prerelease = ""
+                        opened_on = NR
+                    }
+                } else if (char == "}") {
+                    if (depth == 1) {
+                        # 对象在同一行内开合（如压缩 JSON）无法按行可靠解析
+                        if (opened_on == NR) broken = 1
+                        if (tag == "" || draft == "" || prerelease == "") {
+                            broken = 1
+                        } else if (draft == "false" && prerelease == "false" &&
+                                   tag ~ /^agent-v[0-9]+\.[0-9]+\.[0-9]+$/) {
+                            split(substr(tag, 8), parts, ".")
+                            major = parts[1] + 0
+                            minor = parts[2] + 0
+                            patch = parts[3] + 0
+                            if (!found || major > best_major ||
+                                (major == best_major && minor > best_minor) ||
+                                (major == best_major && minor == best_minor && patch > best_patch)) {
+                                found = 1
+                                best = tag
+                                best_major = major
+                                best_minor = minor
+                                best_patch = patch
+                            }
+                        }
+                    }
+                    depth--
+                    if (depth < 0) { broken = 1; depth = 0 }
+                }
+            }
+            # 只解析 release 对象自身层级的字段行（嵌套对象/数组内的同名文本不算）
+            if (start_depth == 1) {
+                if (line ~ /^[[:space:]]*"tag_name"[[:space:]]*:/) {
+                    if (tag != "") broken = 1
+                    value = line
+                    sub(/^[^:]*:[[:space:]]*"/, "", value)
+                    sub(/".*$/, "", value)
+                    tag = value
+                } else if (line ~ /^[[:space:]]*"draft"[[:space:]]*:/) {
+                    if (draft != "") broken = 1
+                    draft = bool_value(line)
+                } else if (line ~ /^[[:space:]]*"prerelease"[[:space:]]*:/) {
+                    if (prerelease != "") broken = 1
+                    prerelease = bool_value(line)
+                }
             }
         }
-        END { if (!found) exit 1; print best }
+        END {
+            if (in_string || depth != 0) broken = 1
+            if (broken) exit 2
+            if (!found) exit 1
+            print best
+        }
     '
 }
 
@@ -298,12 +343,19 @@ main() {
             api_unreachable_hint
             exit 1
         }
-        # 只从 stable 中选最高语义版本（过滤 prerelease/draft，不按 API 顺序取第一条）
-        VERSION_TAG=$(printf '%s\n' "${RELEASES_JSON}" | select_latest_stable_tag) || {
-            error "No stable agent release found (prerelease/draft ignored)."
+        # 只从 stable 中选最高语义版本（过滤 prerelease/draft，不按 API 顺序取第一条）；
+        # 解析失败时 fail-closed，绝不默认选第一个 release。
+        SELECT_RC=0
+        VERSION_TAG=$(printf '%s\n' "${RELEASES_JSON}" | select_latest_stable_tag) || SELECT_RC=$?
+        if [[ "${SELECT_RC}" -ne 0 ]]; then
+            if [[ "${SELECT_RC}" -eq 1 ]]; then
+                error "No stable agent release found (need agent-v<MAJOR>.<MINOR>.<PATCH>; prerelease/draft and non-semver tags are ignored)."
+            else
+                error "Could not parse GitHub releases response (expected pretty-printed JSON)."
+            fi
             echo "    - Pin PERI_INSTALL_VERSION=<tag> to install a specific prerelease"
             exit 1
-        }
+        fi
 
         # Fetch the specific release for asset list
         RELEASE_JSON=$(github_api "${GITHUB_API}/releases/tags/${VERSION_TAG}") || {

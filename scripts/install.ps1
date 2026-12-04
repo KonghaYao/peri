@@ -104,7 +104,7 @@ function Select-LatestStableTag {
     $bestVersion = $null
     foreach ($release in @($Releases)) {
         if ($release.draft -eq $true -or $release.prerelease -eq $true) { continue }
-        $match = [regex]::Match([string]$release.tag_name, '^agent-v(\d+)\.(\d+)\.(\d+)$')
+        $match = [regex]::Match([string]$release.tag_name, '^agent-v([0-9]+)\.([0-9]+)\.([0-9]+)$')
         if (-not $match.Success) { continue }
         $major = [int]$match.Groups[1].Value
         $minor = [int]$match.Groups[2].Value
