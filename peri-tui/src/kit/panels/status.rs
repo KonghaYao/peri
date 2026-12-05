@@ -21,6 +21,7 @@ use ratatui_kit::ratatui::widgets::Paragraph;
 use crate::app::panel_types::PanelKind;
 use crate::i18n;
 
+use crate::kit::memory_pressure::{MemoryPressure, memory_pressure};
 use crate::kit::tui_render_unit::TuiRenderUnit;
 use peri_theme::atoms::THEME_ATOM;
 
@@ -106,6 +107,14 @@ pub fn StatusPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         crate::kit::atoms::McpInitPhase::Failed => "failed",
     };
 
+    // MEM 阈值色：正常态沿用 primary，超阈值取 warning / error；阈值唯一权威
+    // 在 kit::memory_pressure（与 composer footer 共用）。
+    let memory_style = Style::new().fg(match memory_pressure(snap.memory_mb) {
+        MemoryPressure::Normal => theme_def.read().semantic.text.primary,
+        MemoryPressure::Warning => theme_def.read().semantic.status.warning,
+        MemoryPressure::Critical => theme_def.read().semantic.status.error,
+    });
+
     let content_lines: Vec<Line<'_>> = match tab {
         TAB_SERVICE => vec![
             Line::from(vec![
@@ -160,10 +169,7 @@ pub fn StatusPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     i18n::tr("status-label-memory"),
                     Style::new().fg(theme_def.read().semantic.text.muted),
                 ),
-                Span::styled(
-                    format!("{} MB", snap.memory_mb),
-                    Style::new().fg(theme_def.read().semantic.text.primary),
-                ),
+                Span::styled(format!("{} MB", snap.memory_mb), memory_style),
             ]),
             Line::from(vec![
                 Span::styled(

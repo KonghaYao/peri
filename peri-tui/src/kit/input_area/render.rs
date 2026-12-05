@@ -153,7 +153,8 @@ pub(super) fn build_composer_block(
         }
     }
     if show_bottom {
-        // 左侧插件/附件标签 / 右侧资源线（CPU·MEM·ctx，muted + 资源阈值色）。
+        // 左侧插件/附件标签 muted；右侧资源线（CPU·MEM·ctx）除 MEM 超阈值
+        // 取 warning/error 外均为 muted。
         // 右侧 title 不预留空间时会直接覆盖左侧单元格，窄屏必须按右侧宽度截断。
         let right_width = footer_right.as_ref().map_or(0, |line| line.width());
         let left_budget = usize::from(max_width).saturating_sub(right_width + 2);
