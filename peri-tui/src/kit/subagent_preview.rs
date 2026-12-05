@@ -1,4 +1,4 @@
-//! Admission limits for the disposable child transcript shown by both TUI hosts.
+//! Shared rules for the disposable child transcript shown by both TUI hosts.
 
 pub(crate) const FIELD_BYTES: usize = 16 * 1024;
 pub(crate) const DETAIL_BYTES: usize = 256 * 1024;
@@ -34,4 +34,15 @@ pub(crate) fn raw_input(value: &serde_json::Value, omitted: &mut bool) -> serde_
     } else {
         value.clone()
     }
+}
+
+/// A child may reuse or omit ACP ids. Keep reasoning followed by its answer
+/// together, but never append a later thought to an already answered bubble.
+pub(crate) fn starts_new_bubble(
+    previous: Option<&str>,
+    incoming: Option<&str>,
+    has_text: bool,
+    reasoning: bool,
+) -> bool {
+    (reasoning && has_text) || previous.zip(incoming).is_some_and(|(old, new)| old != new)
 }

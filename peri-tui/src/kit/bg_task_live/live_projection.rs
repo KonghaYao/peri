@@ -5,10 +5,10 @@ use super::preview;
 use crate::kit::acp_types::ToolCardAccumulator;
 
 use crate::kit::tui_render_unit::EntryStatus;
-use crate::kit::tui_render_unit::FoldState;
 use crate::kit::tui_render_unit::TuiAssistantBubble;
 use crate::kit::tui_render_unit::TuiReasoningBlock;
 use crate::kit::tui_render_unit::TuiRenderUnit;
+use crate::kit::tui_render_unit::{FoldTarget, fold_for_status, next_local_message_id};
 
 /// `BgLiveDetail` 的分层驻留计量。
 ///
@@ -118,6 +118,7 @@ pub(super) fn layer_bytes(value: &String) -> (usize, usize) {
 
 #[derive(Debug, Clone)]
 pub(crate) struct BgStream {
+    source_message_id: Option<String>,
     pub(super) bubble: TuiAssistantBubble,
     pub(super) text_hash: u64,
     pub(super) reasoning_hash: u64,
@@ -126,45 +127,51 @@ pub(crate) struct BgStream {
 }
 
 impl BgStream {
-    pub(super) fn new(detail: &BgLiveDetail, message_id: Option<String>) -> Self {
-        let (bubble, projected) = match detail.nested_units.back() {
-            Some(TuiRenderUnit::TuiAssistantBubble(bubble)) => ((**bubble).clone(), true),
-            _ => (
-                TuiAssistantBubble {
-                    text: String::new(),
-                    reasoning: None,
-                    message_id,
-                    started_at: None,
-                    duration_ms: None,
-                    content_hash: 0,
-                },
-                false,
-            ),
-        };
+    fn new() -> Self {
         Self {
-            text_hash: crate::kit::tui_render_unit::tui_hash_roll(&bubble.text),
-            reasoning_hash: bubble
-                .reasoning
-                .as_ref()
-                .map(|block| crate::kit::tui_render_unit::tui_hash_roll(&block.text))
-                .unwrap_or(0),
-            bubble,
-            projected,
+            source_message_id: None,
+            bubble: TuiAssistantBubble {
+                text: String::new(),
+                reasoning: None,
+                message_id: Some(next_local_message_id()),
+                started_at: None,
+                duration_ms: None,
+                content_hash: 0,
+            },
+            text_hash: 0,
+            reasoning_hash: 0,
+            projected: false,
             dirty: false,
         }
+    }
+
+    fn finish_reasoning(&mut self) {
+        let Some(block) = self.bubble.reasoning.as_mut().filter(|r| r.is_running) else {
+            return;
+        };
+        block.duration_ms = block
+            .started_at
+            .take()
+            .map(|t| peri_time::elapsed_since(t).as_millis() as u64);
+        block.is_running = false;
+        block.status = EntryStatus::Completed;
+        block.fold = fold_for_status(FoldTarget::Reasoning, block.status);
+        self.dirty = true;
     }
 
     /// stream 的 bubble 是独立分配：投影到 `nested_units` 时使用的是 clone，
     /// 原件仍由 stream 持有，因此 projected 状态也必须计入。
     pub(super) fn memory_bytes(&self) -> (usize, usize) {
-        let body = self.bubble.text.len()
+        let body = self.source_message_id.as_ref().map_or(0, String::len)
+            + self.bubble.text.len()
             + self
                 .bubble
                 .reasoning
                 .as_ref()
                 .map_or(0, |block| block.text.len())
             + self.bubble.message_id.as_ref().map_or(0, String::len);
-        let reserved = self.bubble.text.capacity()
+        let reserved = self.source_message_id.as_ref().map_or(0, String::capacity)
+            + self.bubble.text.capacity()
             + self
                 .bubble
                 .reasoning
@@ -343,20 +350,27 @@ pub(super) fn append_stream(
     if detail.status != BgLiveStatus::Running {
         return;
     }
-    if detail.stream.is_none() {
-        detail.stream = Some(BgStream::new(detail, message_id));
+    if detail.stream.as_ref().is_some_and(|stream| {
+        crate::kit::subagent_preview::starts_new_bubble(
+            stream.source_message_id.as_deref(),
+            message_id.as_deref(),
+            !stream.bubble.text.is_empty(),
+            reasoning,
+        )
+    }) {
+        finish_stream(detail);
     }
-    let stream = detail
-        .stream
-        .as_mut()
-        .expect("a running detail has a stream initialized before appending");
+    let stream = detail.stream.get_or_insert_with(BgStream::new);
+    if message_id.is_some() {
+        stream.source_message_id = message_id;
+    }
     if reasoning {
         let block = stream
             .bubble
             .reasoning
             .get_or_insert_with(|| TuiReasoningBlock {
                 text: String::new(),
-                fold: FoldState::Preview,
+                fold: fold_for_status(FoldTarget::Reasoning, EntryStatus::Running),
                 status: EntryStatus::Running,
                 is_running: true,
                 started_at: Some(peri_time::monotonic_now()),
@@ -370,6 +384,7 @@ pub(super) fn append_stream(
             crate::kit::tui_render_unit::tui_hash_roll(&block.text)
         };
     } else {
+        stream.finish_reasoning();
         stream
             .bubble
             .started_at
@@ -394,9 +409,8 @@ where
     let live = BG_LIVE_DETAIL.state();
     let mut map = live.write();
     let detail = map.entry(task_id.to_string()).or_default();
-    flush_detail(detail);
-    detail.stream = None;
     f(detail);
+    flush_detail(detail);
     preview::touch(detail);
     preview::enforce(&mut map);
 }
@@ -414,9 +428,9 @@ where
         if detail.status != BgLiveStatus::Running {
             return;
         }
-        flush_detail(detail);
-        detail.stream = None;
         f(&task_id, detail);
+        // Metadata and late tool results publish pending chunks without closing the stream.
+        flush_detail(detail);
         preview::touch(detail);
     }
     preview::enforce(&mut map);
@@ -468,38 +482,21 @@ pub(super) fn detail_tool_card(
     card
 }
 
-pub(super) fn finalize_nested_reasoning(detail: &mut BgLiveDetail) {
-    if !detail.nested_units.iter().any(|unit| {
-        matches!(unit, TuiRenderUnit::TuiAssistantBubble(bubble) if bubble.reasoning.as_ref().is_some_and(|block| {
-            block.is_running || block.started_at.is_some() || block.status != EntryStatus::Completed
-        }))
-    }) {
+/// Only the open stream can still be timing. Seal it before appending a new
+/// transcript entry, even when its last chunk has already been published.
+pub(super) fn finish_stream(detail: &mut BgLiveDetail) {
+    let Some(stream) = detail.stream.as_mut() else {
         return;
+    };
+    stream.finish_reasoning();
+    if let Some(start) = stream.bubble.started_at.take() {
+        // CurrentTurn only shows a body duration on the final trailing answer.
+        stream.bubble.duration_ms = (detail.status != BgLiveStatus::Running)
+            .then(|| peri_time::elapsed_since(start).as_millis() as u64);
+        stream.dirty = true;
     }
-    for unit in detail.nested_units.iter_mut() {
-        let TuiRenderUnit::TuiAssistantBubble(bubble) = unit else {
-            continue;
-        };
-        if !bubble.reasoning.as_ref().is_some_and(|block| {
-            block.is_running || block.started_at.is_some() || block.status != EntryStatus::Completed
-        }) {
-            continue;
-        }
-        let mut bubble = (**bubble).clone();
-        if let Some(reasoning) = bubble.reasoning.as_mut() {
-            reasoning.duration_ms = reasoning.duration_ms.or_else(|| {
-                reasoning
-                    .started_at
-                    .map(|started| peri_time::elapsed_since(started).as_millis() as u64)
-            });
-            reasoning.started_at = None;
-            reasoning.is_running = false;
-            reasoning.status = EntryStatus::Completed;
-            reasoning.fold = FoldState::Collapsed;
-        }
-        bubble.recompute_hash();
-        *unit = TuiRenderUnit::TuiAssistantBubble(bubble.into());
-    }
+    flush_detail(detail);
+    detail.stream = None;
 }
 
 pub fn init_agent_live_detail(
@@ -645,7 +642,14 @@ pub(crate) fn attach_pending_live_detail(task_id: &str, agent_id: &str) {
         .or_else(|| pending.cancel_reason.take());
     if pending.status != BgLiveStatus::Running {
         detail.status = pending.status;
-        preview::finish(detail);
+    }
+    match detail.status {
+        BgLiveStatus::Running => {}
+        BgLiveStatus::Unobserved => {
+            finish_stream(detail);
+            sync_tool_units(detail);
+        }
+        _ => preview::finish(detail),
     }
     preview::touch(detail);
     preview::enforce(&mut map);
@@ -693,8 +697,7 @@ pub(crate) fn seed_live_from_running_snapshot(
         preview::enforce(&mut map);
         return;
     }
-    flush_detail(detail);
-    detail.stream = None;
+    finish_stream(detail);
     detail.status = BgLiveStatus::Running;
     sync_tool_units(detail);
     preview::touch(detail);
@@ -777,6 +780,7 @@ pub(crate) fn handle_bg_tool_started(
             }
             return;
         }
+        finish_stream(detail);
         detail.tool_cards.push(tool);
         sync_tool_units(detail);
     });
@@ -824,6 +828,7 @@ pub(crate) fn append_bg_system_reminder(
     omitted: bool,
 ) {
     with_live_detail_for_agent(agent_id, |_, detail| {
+        finish_stream(detail);
         detail.preview_omitted |= omitted;
         detail
             .nested_units
@@ -858,8 +863,6 @@ pub fn mark_task_completed(
     let mut map = live.write();
     // A completion for an evicted detail does not recreate its preview.
     if let Some(d) = map.get_mut(task_id) {
-        flush_detail(d);
-        d.stream = None;
         d.duration_ms = Some(duration_ms);
         d.output_preview = output_preview
             .filter(|s| !s.is_empty())
@@ -879,8 +882,6 @@ pub fn mark_task_cancelled(task_id: &str, reason: &str) {
     let live = BG_LIVE_DETAIL.state();
     let mut map = live.write();
     if let Some(d) = map.get_mut(task_id) {
-        flush_detail(d);
-        d.stream = None;
         d.cancel_reason = Some(preview::text(
             reason,
             preview::FIELD_BYTES,
@@ -899,7 +900,7 @@ pub fn seed_unobserved_snapshot(task_id: &str, kind: &str, summary: &str, pid: O
         detail.summary = preview::text(summary, preview::FIELD_BYTES, &mut detail.preview_omitted);
         detail.pid = pid;
         detail.status = BgLiveStatus::Unobserved;
-        finalize_nested_reasoning(detail);
+        finish_stream(detail);
         sync_tool_units(detail);
     });
 }
@@ -913,11 +914,9 @@ pub(crate) fn reconcile_snapshot_tasks(observed: &std::collections::HashSet<Stri
         // 占位 owner 以 agent_id 为键，本来就不在任务快照中；不能当成 lost 证据。
         if detail.status == BgLiveStatus::Running && !detail.pending_owner && !observed.contains(id)
         {
-            flush_detail(detail);
-            detail.stream = None;
             detail.status = BgLiveStatus::Unobserved;
             detail.preview_omitted = true;
-            finalize_nested_reasoning(detail);
+            finish_stream(detail);
             sync_tool_units(detail);
             preview::touch(detail);
         }

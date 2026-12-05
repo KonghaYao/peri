@@ -112,7 +112,7 @@ pub(in crate::kit::message_area) fn text_selection_accepts_pointer(
 /// 转场台阶占第 0 行，header 顺延到第 1 行——否则「点击工具/thinking 的单行展开」
 /// 在最常见的文本→过程转场处失效。wrap_map 越界（footer 区域无映射）→ `None`。
 /// header 换行成多视觉行时，所属视觉行均反查到同一逻辑行，全部命中。
-pub(in crate::kit::message_area) fn entry_click_target_index(
+pub(crate) fn entry_click_target_index(
     index: &SlotIndex,
     visual_row: usize,
 ) -> Option<EntryClickHit> {

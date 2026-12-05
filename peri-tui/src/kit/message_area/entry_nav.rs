@@ -33,7 +33,7 @@ mod shared_bubble_tests;
 
 /// entry 单击命中：entry 首行（组头 / 工具 header 等）或折叠组内成员标题行。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::kit::message_area) enum EntryClickHit {
+pub(crate) enum EntryClickHit {
     /// entry 可点击 header——整 entry 折叠切换（组 = 整组切换，语义同键盘 Enter）。
     Header { slot: usize },
     /// 正文空档组内的成员标题行——只切换该成员的 fold，不影响同组其他成员。
@@ -312,14 +312,10 @@ pub(super) fn apply_group_member_toggle(
         Some(TuiRenderUnit::TuiCollapsedGroup(group)) => group.clone(),
         _ => return EventResult::Consumed,
     };
-    let Some(member_index) = group
-        .view_models
-        .iter()
-        .position(|vm| fold_key_of(vm).is_some_and(|(member_key, _)| member_key == *key))
-    else {
+    let Some(member_index) = group.member_index(key) else {
         return EventResult::Consumed;
     };
-    let Some((_, current_fold)) = fold_key_of(&group.view_models[member_index]) else {
+    let Some(current_fold) = fold_state_of(&group.view_models[member_index]) else {
         return EventResult::Consumed;
     };
     let next = toggle_fold(current_fold, FoldToggle::Expand);

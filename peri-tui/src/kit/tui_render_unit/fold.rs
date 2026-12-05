@@ -1,8 +1,7 @@
 // ---------------------------------------------------------------------------
 // 折叠状态机——折叠策略的**唯一**定义点（契约见 docs/design/51-tui-chat-workbench.md）
 //
-// 正文空档折叠组是唯一的过程区折叠层级：组行默认 `Collapsed`（由分组 pass 构造），
-// 组内成员强制 `Expanded`；本表的工具 / reasoning 默认值只服务非分组语境。
+// 正文空档组默认折叠。展开组后，成员沿用本表策略及各自的手动覆盖。
 // ---------------------------------------------------------------------------
 
 use super::TuiRenderUnit;
@@ -55,6 +54,14 @@ pub enum FoldKey {
     Interaction(String),
     /// System reminder 使用 TUI session 内分配的稳定身份键控。
     SystemReminder(u64),
+}
+
+impl super::TuiCollapsedGroup {
+    pub(crate) fn member_index(&self, key: &FoldKey) -> Option<usize> {
+        self.view_models
+            .iter()
+            .position(|vm| FoldKey::of(vm).as_ref() == Some(key))
+    }
 }
 
 impl FoldKey {

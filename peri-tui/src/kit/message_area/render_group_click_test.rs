@@ -432,3 +432,19 @@ fn member_fold(group: &TuiCollapsedGroup, index: usize) -> FoldState {
         other => panic!("unexpected member {other:?}"),
     }
 }
+
+#[test]
+fn group_cache_tracks_member_identity_even_when_rendered_text_matches() {
+    let hash = |member| {
+        group(
+            vec![tool("t1", FoldState::Collapsed), member],
+            FoldState::Expanded,
+        )
+        .content_hash
+    };
+    assert_ne!(
+        hash(reasoning("r1", FoldState::Collapsed)),
+        hash(reasoning("r2", FoldState::Collapsed))
+    );
+    assert_ne!(hash(reminder("same").0), hash(reminder("same").0));
+}

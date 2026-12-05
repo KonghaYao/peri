@@ -1,3 +1,7 @@
+use crate::kit::acp_events::{SessionPhase, fold::apply_fold_pass};
+use crate::kit::tui_render_unit::{TuiSubAgentGroup, common_render_prefix};
+use std::collections::{HashMap, HashSet};
+
 use super::{
     BodyGapGroupCache, FoldKey, FoldState, GROUP_CUT_CAP, GroupCut, GroupCutAnchor, TuiRenderUnit,
     build_collapsed_group, is_body_unit,
@@ -107,4 +111,135 @@ pub(super) fn group_prepended_page(
         cuts.drain(..cuts.len() - GROUP_CUT_CAP);
     }
     Some((grouped, cuts))
+}
+
+/// A local fold edit invalidates an output slot. A stream update invalidates an
+/// input unit. Reuse only cuts before both, and reopen the tail if its run grew.
+pub(super) fn reusable_prefix(
+    grouped: &im::Vector<TuiRenderUnit>,
+    cuts: &[GroupCut],
+    input: &im::Vector<TuiRenderUnit>,
+    stable: usize,
+    dirty_slot: usize,
+    details: &HashSet<u64>,
+) -> (usize, im::Vector<TuiRenderUnit>, Vec<GroupCut>) {
+    let Some(index) = cuts.iter().rposition(|cut| {
+        cut.input <= stable
+            && cut.output <= dirty_slot
+            && super::cut_stable(cut.anchor, input, cut.input, details)
+    }) else {
+        return (0, im::Vector::new(), Vec::new());
+    };
+    let cut = cuts[index];
+    let mut prefix = grouped.clone();
+    prefix.truncate(cut.output);
+    (cut.input, prefix, cuts[..=index].to_vec())
+}
+
+pub(super) fn regroup(
+    suffix: im::Vector<TuiRenderUnit>,
+    base: usize,
+    grouped: &mut im::Vector<TuiRenderUnit>,
+    cuts: &mut Vec<GroupCut>,
+    overrides: &HashMap<FoldKey, FoldState>,
+    details: &HashSet<u64>,
+    running: bool,
+) -> usize {
+    let changed_from = grouped.len();
+    rebuild_grouped_suffix(suffix, base, grouped, cuts, overrides, details);
+    if cuts.len() > GROUP_CUT_CAP {
+        cuts.drain(..cuts.len() - GROUP_CUT_CAP);
+    }
+    super::mark_working_group(grouped, changed_from, running)
+}
+
+/// Child transcripts have their own fold overrides and stream lifetime. Keep the
+/// raw input and cuts local so opening a panel cannot displace chat's history cache.
+#[derive(Default)]
+pub(crate) struct DetailProjection {
+    raw: im::Vector<TuiRenderUnit>,
+    cuts: Vec<GroupCut>,
+    running: bool,
+    language: u64,
+}
+
+impl DetailProjection {
+    /// Returns the grouped stable prefix and whether the underlying transcript changed.
+    pub(crate) fn update(
+        &mut self,
+        group: &TuiSubAgentGroup,
+        language: u64,
+        dirty_slot: Option<usize>,
+        folds: &mut HashMap<FoldKey, FoldState>,
+        grouped: &mut im::Vector<TuiRenderUnit>,
+    ) -> (usize, bool) {
+        let input = &group.view_models;
+        let stable = common_render_prefix(&self.raw, input);
+        let incoming = stable != self.raw.len() || stable != input.len();
+        let reset = self.running != group.is_running || self.language != language;
+        if !incoming && !reset && dirty_slot.is_none() {
+            return (grouped.len(), false);
+        }
+        // Parent history detail targets belong to a different transcript.
+        let details = HashSet::new();
+        let (base, mut next, mut cuts) = reusable_prefix(
+            grouped,
+            &self.cuts,
+            input,
+            if reset { 0 } else { stable },
+            dirty_slot.unwrap_or(usize::MAX),
+            &details,
+        );
+        let mut suffix = input.skip(base);
+        let phase = if group.is_running {
+            SessionPhase::PromptRunning
+        } else {
+            SessionPhase::Idle
+        };
+        apply_fold_pass(&mut suffix, phase, folds);
+        regroup(
+            suffix,
+            base,
+            &mut next,
+            &mut cuts,
+            folds,
+            &details,
+            group.is_running,
+        );
+        let unchanged = common_render_prefix(grouped, &next);
+        if !folds.is_empty() && unchanged < grouped.len() {
+            let mut removed = HashSet::new();
+            visit_keys(grouped, unchanged, |key| {
+                if folds.contains_key(&key) {
+                    removed.insert(key);
+                }
+            });
+            visit_keys(&next, unchanged, |key| {
+                removed.remove(&key);
+            });
+            for key in removed {
+                folds.remove(&key);
+            }
+        }
+        self.raw = input.clone();
+        self.cuts = cuts;
+        self.running = group.is_running;
+        self.language = language;
+        *grouped = next;
+        (unchanged, incoming)
+    }
+}
+
+fn visit_keys(items: &im::Vector<TuiRenderUnit>, start: usize, mut visit: impl FnMut(FoldKey)) {
+    for index in start..items.len() {
+        let item = &items[index];
+        if let Some(key) = FoldKey::of(item) {
+            visit(key);
+        }
+        if let TuiRenderUnit::TuiCollapsedGroup(group) = item {
+            for key in group.view_models.iter().filter_map(FoldKey::of) {
+                visit(key);
+            }
+        }
+    }
 }

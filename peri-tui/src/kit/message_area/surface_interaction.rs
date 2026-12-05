@@ -10,6 +10,7 @@ use ratatui_kit::crossterm::event::{
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::{buffer::Buffer, layout::Rect};
 
+use super::EntryClickHit;
 use super::genui_action::{self, GenUiButtonHit, PressedGenuiKey};
 use super::grid::GridSpec;
 use super::handlers::{copy_text_for_hit, mermaid_hit_current};
@@ -24,6 +25,7 @@ use super::vm_cache_slot::VmCacheSlot;
 use crate::kit::atoms::{BRIDGE_RESET_COUNTER, ViewModelsSnapshot};
 use crate::kit::image_viewer::ViewerSourceId;
 use crate::kit::text_selection::TextSelection;
+use crate::kit::tui_render_unit::FoldKey;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SurfaceFrame<'a> {
@@ -33,6 +35,15 @@ pub(crate) struct SurfaceFrame<'a> {
     pub(crate) grid: GridSpec,
     pub(crate) area: Rect,
     pub(crate) top: usize,
+}
+
+impl SurfaceFrame<'_> {
+    fn fold_owner(&self, hit: Option<&EntryClickHit>) -> Option<FoldKey> {
+        let slot = match hit? {
+            EntryClickHit::Header { slot } | EntryClickHit::GroupMember { slot, .. } => *slot,
+        };
+        FoldKey::of(self.snapshot.items.get(slot)?)
+    }
 }
 
 #[derive(Default)]
@@ -216,7 +227,7 @@ pub(crate) struct DetailInteractions {
     bar_drag: Option<MermaidBarDrag>,
     pressed: Option<PressedGenuiKey>,
     selected_action: Option<(usize, TranscriptAction)>,
-    pending: Option<GesturePending>,
+    pending: Option<(GesturePending, Option<FoldKey>)>,
     selection: TextSelection,
     geometry: Option<(Rect, usize)>,
 }
@@ -502,7 +513,9 @@ impl DetailInteractions {
                 if !frame.area.contains((x, y).into()) {
                     return ignored();
                 }
-                self.pending = Some(scroll::freeze_down_index((x, y), visual, frame.index, true));
+                let pending = scroll::freeze_down_index((x, y), visual, frame.index, true);
+                let owner = frame.fold_owner(pending.entry_hit.as_ref());
+                self.pending = Some((pending, owner));
                 consumed()
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -511,7 +524,7 @@ impl DetailInteractions {
                     return ignored();
                 }
                 if let scroll::DragAction::Upgrade(pending) =
-                    scroll::drag_step(self.pending.clone(), (x, y), false)
+                    scroll::drag_step(self.pending.as_ref().map(|(p, _)| p.clone()), (x, y), false)
                 {
                     self.pending = None;
                     self.selection.start_drag_anchored(
@@ -535,7 +548,7 @@ impl DetailInteractions {
                     return ignored();
                 }
                 let pending = self.pending.take();
-                if let Some(pending) = pending {
+                if let Some((pending, owner)) = pending {
                     if !scroll::release_upgrades(&pending, (x, y)) {
                         if pending.screen == (x, y)
                             || matches!(
@@ -543,6 +556,17 @@ impl DetailInteractions {
                                 scroll::DragAction::KeepPending
                             )
                         {
+                            // A stream update can replace a group or move another member
+                            // under the pointer between press and release.
+                            if owner.is_none() || !frame.area.contains(pending.screen.into()) {
+                                return consumed();
+                            }
+                            let row =
+                                scroll::selection_position(frame.area, pending.screen, frame.top).0;
+                            let hit = scroll::entry_click_target_index(frame.index, row);
+                            if hit != pending.entry_hit || frame.fold_owner(hit.as_ref()) != owner {
+                                return consumed();
+                            }
                             return InputOutcome::Event(DetailEvent::Click(
                                 panel_top.saturating_add(usize::from(
                                     pending.screen.1.saturating_sub(panel.y),

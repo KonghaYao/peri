@@ -569,25 +569,13 @@ impl Hook for DetailViewportHook {
         let mut scroll = self.scroll.write_no_update();
         let full_height = viewport.height as usize;
         let reset = std::mem::take(&mut *self.reset_view.write_no_update());
-        let relocated = cache.take_relocated_top();
-        let was_following = !reset
-            && self.last_height > 0
-            && *scroll >= viewport_policy::max_scroll(self.last_height, self.last_viewport_height);
-        let followed = viewport_policy::follow_top(
+        let top = cache.settle_viewport(
             *scroll,
-            if reset { 0 } else { self.last_height },
+            self.last_height,
             self.last_viewport_height,
-            height,
             full_height,
-            cache.source_changed() || self.last_height != height,
+            reset,
         );
-        let top = if reset || was_following {
-            followed
-        } else {
-            relocated.map_or(followed, |top| {
-                viewport_policy::clamp_top(top, height, full_height)
-            })
-        };
         *scroll = top;
         drop(scroll);
         self.last_height = height;

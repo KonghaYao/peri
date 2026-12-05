@@ -170,8 +170,8 @@ fn first_chunk(
             .rev()
             .find(|s| s.agent_id == id)
     }) {
-        // 既有子流 API 没有透传 message_id，使用 occurrence 内的 segment 边界。
-        child.child_turn.starts_stream_block(None, reasoning)
+        child.child_turn.starts_child_bubble(message_id, reasoning)
+            || child.child_turn.starts_stream_block(message_id, reasoning)
     } else {
         state
             .current_turn

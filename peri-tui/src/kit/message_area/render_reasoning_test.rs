@@ -647,7 +647,7 @@ fn test_empty_reasoning_placeholder_running_and_completed() {
     crate::i18n::init(Some("en"));
     let grid = GridSpec::grid_for(80);
 
-    // running 空块（build_bubble_parts 产出形态）
+    // 显式传入的 running 空块
     let vm = TuiRenderUnit::TuiAssistantBubble(
         TuiAssistantBubble {
             started_at: None,

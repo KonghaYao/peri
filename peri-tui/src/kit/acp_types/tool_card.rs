@@ -260,7 +260,7 @@ impl SubAgentAccumulator {
             return;
         }
         let text = self.admit_preview_text(text);
-        self.child_turn.append_text(text, message_id);
+        self.child_turn.append_child_chunk(text, message_id, false);
         self.cached_view_model.replace(None);
         self.bound_preview();
     }
@@ -270,7 +270,7 @@ impl SubAgentAccumulator {
             return;
         }
         let text = self.admit_preview_text(text);
-        self.child_turn.append_reasoning(text, message_id);
+        self.child_turn.append_child_chunk(text, message_id, true);
         self.cached_view_model.replace(None);
         self.bound_preview();
     }

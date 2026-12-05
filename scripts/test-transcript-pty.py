@@ -11,7 +11,7 @@ import os
 from datetime import datetime, timezone
 import sys
 from pathlib import Path
-from transcript_pty_cases import case
+from transcript_pty_cases import case, process_case
 from transcript_pty_rich_cases import rich_case, image_case
 
 
@@ -54,6 +54,8 @@ def main():
     for no_color in [False, True]:
         if case_filter in "detail-tool-image-" + ("mono" if no_color else "color"):
             record(image_case(binary, output, no_color, origin="tool"))
+    if case_filter in "detail-process":
+        record(process_case(binary, output))
     if not report:
         raise ValueError(f"No acceptance cases match {case_filter!r}")
     summary = [

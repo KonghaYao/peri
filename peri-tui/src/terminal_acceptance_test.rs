@@ -19,10 +19,7 @@ fn assistant(text: String) -> TuiRenderUnit {
     )
 }
 
-fn seed_tool_image_event(path: &std::path::Path) {
-    use crate::kit::stream_data::{TuiToolEnded, TuiToolImage, TuiToolStarted};
-    use base64::Engine as _;
-
+fn init_background_child() {
     atoms::BG_TASK_IDENTITY.state().write().insert(
         "pty-bg".into(),
         atoms::BgTaskIdentity {
@@ -38,6 +35,75 @@ fn seed_tool_image_event(path: &std::path::Path) {
         "Acceptance child",
         Some("pty-child-run"),
     );
+}
+
+fn seed_process_group() {
+    use crate::kit::acp_events::{acp_events_test::make_fold_test_state, push_view_models};
+    use crate::kit::bg_task_live as live;
+    use crate::kit::stream_data::{TuiReasoningChunk, TuiTextChunk, TuiToolEnded, TuiToolStarted};
+
+    let mut state = make_fold_test_state();
+    atoms::BG_LIVE_DETAIL.state().write().remove("pty-bg");
+    init_background_child();
+    let thought = |text: &str| {
+        live::append_bg_reasoning_chunk(
+            "pty-child",
+            &TuiReasoningChunk {
+                message_id: None,
+                agent_id: Some("pty-child".into()),
+                text: text.into(),
+            },
+        );
+        live::publish_pending_streams();
+    };
+    thought("First private fixture marker");
+    live::handle_bg_tool_started(
+        "pty-child",
+        &TuiToolStarted {
+            tool_id: "pty-process-tool".into(),
+            tool_name: "Read".into(),
+            input_summary: "fixture.txt".into(),
+            raw_input: serde_json::json!({}),
+            origin_message_id: None,
+            origin_readable: Some(false),
+            agent_id: Some("pty-child".into()),
+        },
+        None,
+        false,
+    );
+    live::handle_bg_tool_ended(
+        "pty-child",
+        &TuiToolEnded {
+            tool_id: "pty-process-tool".into(),
+            output_summary: "Tool result marker".into(),
+            is_error: false,
+            agent_id: Some("pty-child".into()),
+            images_omitted: 0,
+            images: vec![],
+        },
+    );
+    thought("Second private fixture marker");
+    live::append_bg_text_chunk(
+        "pty-child",
+        &TuiTextChunk {
+            message_id: None,
+            agent_id: Some("pty-child".into()),
+            text: "Visible final prose".into(),
+        },
+    );
+    live::publish_pending_streams();
+    // Feed exactly the same pre-fold units to chat's production publication path.
+    state.committed = atoms::BG_LIVE_DETAIL.state().read()["pty-bg"]
+        .nested_units
+        .clone();
+    push_view_models(&mut state);
+}
+
+fn seed_tool_image_event(path: &std::path::Path) {
+    use crate::kit::stream_data::{TuiToolEnded, TuiToolImage, TuiToolStarted};
+    use base64::Engine as _;
+
+    init_background_child();
     crate::kit::bg_task_live::handle_bg_tool_started(
         "pty-child",
         &TuiToolStarted {
@@ -195,14 +261,17 @@ async fn production_app_shell_pty() {
             ..Default::default()
         },
     );
-    if tool_image {
+    let process = std::env::var_os("PERI_PTY_PROCESS").is_some();
+    if process {
+        seed_process_group();
+    } else if tool_image {
         seed_tool_image_event(&std::path::PathBuf::from(
             std::env::var_os("PERI_PTY_IMAGE").expect("tool image fixture"),
         ));
     }
     if std::env::var_os("PERI_PTY_DETAIL").is_some() {
         atoms::SELECTED_SUBAGENT_ID.set(Some(
-            if tool_image {
+            if tool_image || process {
                 "pty-bg"
             } else {
                 "pty-child-run"

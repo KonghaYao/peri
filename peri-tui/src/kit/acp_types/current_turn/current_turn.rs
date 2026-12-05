@@ -92,14 +92,10 @@ pub struct CurrentTurn {
     /// 当前未冻结（trailing）推理区域的滚动哈希——`append_reasoning` 时增量维护。
     pub(super) open_reasoning_hash: u64,
 
-    /// 本 turn 首次 `append_reasoning` 的时刻——推理块 `Thought for Ns` 时长的
-    /// 起点（running 块 elapsed、completed 块在 flush/折叠 pass 时冻结差值）。
-    /// 每次 `reset()` 清空。
+    /// 当前段首个推理块的起点，正文到达或切段时冻结时长。
     pub(super) reasoning_started_at: Option<Instant>,
 
-    /// 本 turn 首次 `append_text` 的时刻——assistant 正文 `12.4s` 时长的起点
-    /// （§6.2；G-Tokens 仅 duration）。trailing bubble 构造时写入 `started_at`，
-    /// 折叠 pass 在 phase 离开 PromptRunning 时冻结差值。每次 `reset()` 清空。
+    /// 当前段首个正文块的起点。切段后下一条消息独立计时。
     pub(super) text_started_at: Option<Instant>,
 
     /// [§6.7] 子 turn 专用冻结标记：`stop_subagent` 调用
@@ -257,8 +253,7 @@ pub(super) enum TurnSegment {
         /// 该段所属 ACP messageId（flush 时冻结）——折叠覆盖键
         /// `FoldKey::Reasoning(message_id)` 用；身份字段，不进 hash。
         message_id: Option<String>,
-        /// 本段推理区的冻结时长（毫秒）——flush 时刻距 `reasoning_started_at`
-        /// 的差值；completed 推理块 `Thought for Ns` 显示用（§6.3）。
+        /// 本段推理区的冻结时长（毫秒），取首个正文或切段时刻。
         /// 无推理的段为 `None`。
         reasoning_duration_ms: Option<u64>,
     },
@@ -356,6 +351,7 @@ impl CurrentTurn {
         self.reasoning_started_at = None;
         self.text_started_at = None;
         self.trailing_frozen = None;
+        self.trailing_reasoning_frozen_ms = None;
         self.cached_view_models = im::Vector::new();
         self.cache_dirty = false;
         self.active = false;
