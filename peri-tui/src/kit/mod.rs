@@ -48,6 +48,7 @@ pub mod input_area;
 pub mod input_history;
 pub mod layout;
 pub(crate) mod markdown;
+pub(crate) mod memory_pressure;
 pub mod mention_popup;
 pub(crate) mod mermaid;
 pub mod message_area;

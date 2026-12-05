@@ -119,6 +119,23 @@ fn buffer_text(buf: &Buffer) -> String {
     out
 }
 
+/// 返回 `needle` 在 buffer 中的起始单元格（needle 为单宽 ASCII）。
+fn cell_of_text(buf: &Buffer, needle: &str) -> Option<(u16, u16)> {
+    let needle = needle.as_bytes();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            let matched = needle.iter().enumerate().all(|(i, byte)| {
+                let cx = x + i as u16;
+                cx < buf.area.width && buf[(cx, y)].symbol().as_bytes().first() == Some(byte)
+            });
+            if matched {
+                return Some((x, y));
+            }
+        }
+    }
+    None
+}
+
 fn user_bubble(text: &str) -> TuiRenderUnit {
     TuiRenderUnit::TuiUserBubble(TuiUserBubble {
         text: text.to_string(),
@@ -224,6 +241,19 @@ fn service_tab_renders_snapshot_values() {
             "Service 页签必须渲染 {needle}：\n{text}"
         );
     }
+    // 512MB ≥ 200MB：MEM 数值取 error 色；阈值唯一权威在 kit::memory_pressure。
+    let error_color = peri_theme::atoms::THEME_ATOM
+        .state()
+        .read()
+        .semantic
+        .status
+        .error;
+    let (x, y) = cell_of_text(&buf, "512 MB").expect("内存数值必须渲染");
+    assert_eq!(
+        buf[(x, y)].fg,
+        error_color,
+        "512MB 必须取 error 色：\n{text}"
+    );
     assert!(
         !text.contains(&i18n::tr("status-label-total-vms")),
         "Service 页签不得渲染 Context 页签内容：\n{text}"

@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::i18n;
 
+use crate::kit::memory_pressure::{MemoryPressure, memory_pressure};
 use crate::kit::mention_popup::MentionPopup;
 use crate::kit::message_area::grid::GridSpec;
 use crate::kit::mouse_router;
@@ -792,7 +793,8 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
     let attachments_handle = hooks.use_atom(&PENDING_ATTACHMENTS);
     let plugin_selections_handle = hooks.use_atom(&PENDING_PLUGIN_SELECTIONS);
     // 右侧资源线：CPU%（>50 显示）→ MEM（恒显）→ ctx，保持原状态栏顺序；
-    // 全部 muted，不启用资源阈值色（与 composer footer 其余文本同色系）。
+    // CPU / ctx 与正常态 MEM 保持 muted；MEM 按 `memory_pressure` 阈值染色
+    // （≥100MB warning、≥200MB error），阈值唯一权威在 kit::memory_pressure。
     let sem = THEME_ATOM.state().read().semantic;
     let footer_right: Option<Line<'static>> = {
         let snap = hooks.use_atom(&SERVICE_SNAPSHOT).read().clone();
@@ -806,9 +808,14 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
         if !spans.is_empty() {
             spans.push(render::footer_separator(sem.text.muted));
         }
+        let mem_color = match memory_pressure(snap.memory_mb) {
+            MemoryPressure::Normal => sem.text.muted,
+            MemoryPressure::Warning => sem.status.warning,
+            MemoryPressure::Critical => sem.status.error,
+        };
         spans.push(Span::styled(
             format!("MEM {}MB", snap.memory_mb),
-            Style::default().fg(sem.text.muted),
+            Style::default().fg(mem_color),
         ));
         if let Some(usage) = ctx_usage.read().as_ref() {
             spans.push(render::footer_separator(sem.text.muted));
