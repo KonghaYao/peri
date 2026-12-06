@@ -552,6 +552,20 @@ impl SwarmService for AcpSwarmService {
             return Err(SwarmError::upstream_unavailable("session_resume_required"));
         }
         let dedicated = is_vault_session(&row);
+        // Captured before the delete transaction: if the stop below fails, the
+        // session row (and with it the binding) is already gone, and this row
+        // is the only proof of the environment's identity. A read failure is
+        // not fatal here; the post-delete recheck still decides whether to
+        // stop.
+        let hosted_binding = match (&row.environment.kind, row.environment.id.as_deref()) {
+            (EnvironmentKind::OpenAiHosted, Some(environment_id)) if !dedicated => self
+                .store
+                .swarm_get_binding(environment_id)
+                .await
+                .ok()
+                .flatten(),
+            _ => None,
+        };
         if dedicated {
             self.close_vault_session(&row, runtime.as_ref()).await?;
         } else {
@@ -580,13 +594,42 @@ impl SwarmService for AcpSwarmService {
             // confirmed absent binding means the last reference is gone.
             match self.store.swarm_get_binding(environment_id).await {
                 Ok(None) => {
-                    client
-                        .close_best_effort(environment_id, "delete_session")
+                    if let Err(error) = client.close_with_retry(environment_id).await {
+                        error.warn("delete_session", Some(environment_id));
+                        let retained = retain_pending_environment(
+                            self.store.as_ref(),
+                            hosted_binding,
+                            environment_id,
+                        )
                         .await;
+                        tracing::warn!(
+                            event = "sandbox_stop_pending",
+                            logical_id = logical_id.as_str(),
+                            environment_id,
+                            retained_binding = retained,
+                            "session deleted but its sandbox stop is still pending; the environment stays addressable and idle sweep remains the last resort"
+                        );
+                        // The session receipt is already a fact, but a 200
+                        // would claim the environment was released. Report the
+                        // two facts separately: the recoverable stop failure
+                        // names the retained environment the caller can retry.
+                        return Err(SwarmError::new(
+                            ErrorKind::Unavailable,
+                            ErrorCode::SandboxBridgeUnavailable,
+                            "session deleted, but its sandbox stop is still pending; the environment was retained for retry",
+                        )
+                        .with_details(json!({
+                            "operation": "delete_session",
+                            "environment_id": environment_id,
+                            "sandbox_stop": "pending",
+                            "retry_with": "delete_environment",
+                        })));
+                    }
                 }
                 Ok(Some(_)) => {}
-                Err(_) => tracing::warn!(
+                Err(error) => tracing::warn!(
                     logical_id = logical_id.as_str(),
+                    error = %error,
                     "could not recheck the binding after session deletion; sandbox not stopped"
                 ),
             }
@@ -960,6 +1003,33 @@ impl SwarmService for AcpSwarmService {
             &window,
         )
         .await
+    }
+}
+
+/// 把 stop 失败的最后一个环境恢复成独立绑定，作为可重试状态。
+///
+/// 只改属主 sentinel：会话行已删除，身份字段必须保持原值，后续
+/// `DELETE /v1/agents/environments/{id}` 才能按同一个 sandbox 停止并清理。
+async fn retain_pending_environment(
+    store: &dyn crate::store::SwarmStore,
+    binding: Option<SwarmBindingRow>,
+    environment_id: &str,
+) -> bool {
+    let Some(mut binding) = binding.filter(|binding| binding.logical_env_id == environment_id)
+    else {
+        return false;
+    };
+    binding.logical_id.clear();
+    match store.swarm_put_binding(binding).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                environment_id,
+                error = %error,
+                "could not retain the environment binding after a failed sandbox stop"
+            );
+            false
+        }
     }
 }
 

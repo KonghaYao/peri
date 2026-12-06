@@ -24,6 +24,9 @@ struct BridgeCalls {
     reservations: Mutex<Vec<String>>,
     deletes: Mutex<Vec<Uri>>,
     stops: Mutex<Vec<Uri>>,
+    /// Cleared by tests that need a confirmed stop; the default keeps every
+    /// release failing so cleanup paths cannot claim success silently.
+    stop_ok: Mutex<bool>,
 }
 
 fn sandbox_id(environment: &str) -> String {
@@ -91,7 +94,11 @@ async fn start(Path(id): Path<String>, headers: axum::http::HeaderMap) -> (Heade
 
 async fn close(State(calls): State<Arc<BridgeCalls>>, uri: Uri) -> StatusCode {
     calls.stops.lock().push(uri);
-    StatusCode::INTERNAL_SERVER_ERROR
+    if *calls.stop_ok.lock() {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
 }
 
 async fn delete_data(State(calls): State<Arc<BridgeCalls>>, uri: Uri) -> StatusCode {
@@ -407,6 +414,7 @@ async fn test_create_session_releases_the_reservation_after_a_deterministic_conf
 #[tokio::test]
 async fn test_delete_session_stops_the_sandbox_when_the_binding_is_gone() {
     let (client, calls) = start_bridge().await;
+    *calls.stop_ok.lock() = true;
     let store = Arc::new(MemorySwarmStore::new());
     let environment_id = "env_delete_last";
     store
@@ -434,6 +442,60 @@ async fn test_delete_session_stops_the_sandbox_when_the_binding_is_gone() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// [回归测试] stop 失败不得再以成功收据返回：binding 保留为可重试状态。
+#[tokio::test]
+async fn test_delete_session_retains_the_environment_when_the_stop_fails() {
+    let (client, calls) = start_bridge().await;
+    let store = Arc::new(MemorySwarmStore::new());
+    let environment_id = "env_delete_pending";
+    store
+        .swarm_create_hosted_session(
+            hosted_row("agent-delete-pending", environment_id),
+            hosted_binding(environment_id, "agent-delete-pending"),
+            false,
+        )
+        .await
+        .unwrap();
+    let service = hosted_service(&store, client);
+    let id = LogicalId::parse("agent-delete-pending").unwrap();
+
+    let error = service.delete_session(&id).await.unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    assert_eq!(error.code(), ErrorCode::SandboxBridgeUnavailable);
+    assert_eq!(error.details()["operation"], "delete_session");
+    assert_eq!(error.details()["environment_id"], environment_id);
+    assert_eq!(error.details()["sandbox_stop"], "pending");
+    assert_eq!(
+        calls.stops.lock().len(),
+        3,
+        "the release is attempted a bounded number of times"
+    );
+    assert!(calls.deletes.lock().is_empty());
+    assert!(
+        store
+            .swarm_get_session(id.as_str())
+            .await
+            .unwrap()
+            .is_none(),
+        "the session receipt is already a fact"
+    );
+    let binding = store
+        .swarm_get_binding(environment_id)
+        .await
+        .unwrap()
+        .expect("the environment stays addressable for retry");
+    assert_eq!(
+        binding.logical_id, "",
+        "no session owns the retained environment"
+    );
+    assert_eq!(
+        binding.sandbox_id,
+        hosted_binding(environment_id, "").sandbox_id,
+        "the identity fields must survive the retry"
+    );
 }
 
 #[tokio::test]
