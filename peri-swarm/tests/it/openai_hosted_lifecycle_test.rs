@@ -1,5 +1,31 @@
 use super::*;
 
+/// [回归测试] ACP Host 重新附着时只核对旧绑定，不显式启动沙箱。
+#[tokio::test]
+async fn reattaching_a_hosted_session_keeps_its_cold_binding() {
+    let root = tempfile::tempdir().unwrap();
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
+    let id = peri_swarm::domain::LogicalId::parse("agent-reattach-cold").unwrap();
+    let env = harness.create_hosted(id.as_str()).await;
+    let before = harness
+        .store
+        .swarm_get_binding(&env)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(harness.service.shutdown(&id).await.unwrap().complete);
+    assert!(!harness.service.is_live(&id));
+    assert!(harness.service.ensure_live(&id).await.unwrap());
+    let (status, session) = harness.get_session(id.as_str()).await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    assert_eq!(session["sandbox"]["state"], "cold");
+    assert_eq!(session["sandbox"]["sandboxId"], before.sandbox_id);
+    assert_eq!(session["sandbox"]["workspacePath"], before.workspace_path);
+    assert_eq!(stub.reserves.lock().len(), 1);
+    assert!(harness.service.shutdown(&id).await.unwrap().complete);
+}
+
 impl Harness {
     pub(super) async fn delete_session(&self, id: &str) -> (StatusCode, Value) {
         self.request(Method::DELETE, &format!("/v1/agents/sessions/{id}"))
@@ -247,6 +273,7 @@ async fn test_delete_hosted_session_reports_a_pending_stop_and_retains_the_envir
     let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
     let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
     let environment_id = harness.create_hosted("agent-delete-degraded").await;
+    stub.set_state(&environment_id, "ready");
     *stub.close_error.lock() = Some(StatusCode::INTERNAL_SERVER_ERROR);
 
     let (status, value) = harness.delete_session("agent-delete-degraded").await;

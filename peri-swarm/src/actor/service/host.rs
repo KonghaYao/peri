@@ -93,8 +93,7 @@ impl AcpSwarmService {
         Ok(true)
     }
 
-    /// 从持久化记录恢复 workspace 绑定。缺少绑定时直接失败，不为旧会话
-    /// 分配新 workspace；服务的 start 复用既有 sandbox，不重建工作区。
+    /// 重新核对原 workspace 绑定，不启动 worker，也不为旧会话重新登记沙箱。
     pub(super) async fn reattach_workspace(
         &self,
         row: &SwarmSessionRow,
@@ -123,21 +122,21 @@ impl AcpSwarmService {
                 "reason": "PERI_SWARM_SANDBOX_BASE_URL is not set",
             }))
         })?;
+        Ok(Some(Self::registered_workspace(client, &bound).await?))
+    }
+
+    async fn registered_workspace(
+        client: &SandboxClient,
+        bound: &SwarmBindingRow,
+    ) -> Result<SandboxMcpBinding, SwarmError> {
         let binding = client
-            .start_native(env_id, &bound.sandbox_id)
+            .registered_binding(&bound.logical_env_id, &bound.sandbox_id)
             .await
             .map_err(sandbox_bridge_error)?;
         if binding.workspace_path != Path::new(&bound.workspace_path) {
             return Err(SwarmError::upstream_unavailable("sandbox_binding_changed"));
         }
-        Ok(Some(binding))
-    }
-
-    pub(super) async fn wake_workspace(&self, row: &SwarmSessionRow) -> Result<(), SwarmError> {
-        if row.environment.kind != EnvironmentKind::None && self.config.sandbox.is_some() {
-            self.reattach_workspace(row).await?;
-        }
-        Ok(())
+        Ok(binding)
     }
 
     pub async fn shutdown(&self, logical_id: &LogicalId) -> Option<ChildShutdown> {
@@ -278,26 +277,21 @@ impl AcpSwarmService {
             None => (format!("env_{}", Uuid::now_v7()), None),
         };
 
-        let id = match &existing {
-            Some(bound) => bound.sandbox_id.clone(),
-            None => {
-                client
-                    .reserve(&logical_env_id)
-                    .await
-                    .map_err(sandbox_bridge_error)?
-                    .binding
-                    .sandbox_id
-            }
-        };
-        let reservation = crate::sandbox::SandboxReservation {
-            binding: client
-                .start_native(&logical_env_id, &id)
-                .await
-                .map_err(sandbox_bridge_error)?,
-            run_id: None,
-            last_used_at: None,
-            state: crate::sandbox::SandboxBridgeState::Ready,
-        };
+        if let Some(mut bound) = existing {
+            let workspace = Self::registered_workspace(client, &bound).await?;
+            bound.logical_id = command.logical_id.as_str().to_owned();
+            return Ok((
+                EnvironmentRef {
+                    kind: EnvironmentKind::OpenAiHosted,
+                    id: Some(logical_env_id),
+                },
+                Some((workspace, bound)),
+            ));
+        }
+        let reservation = client
+            .reserve(&logical_env_id)
+            .await
+            .map_err(sandbox_bridge_error)?;
         let workspace_root = reservation
             .binding
             .workspace_path

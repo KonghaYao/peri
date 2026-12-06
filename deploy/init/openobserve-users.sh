@@ -1,10 +1,9 @@
 #!/bin/sh
-# Create the two dedicated OpenObserve accounts used by peri-swarm.
+# Create the dedicated OpenObserve account used by peri-swarm.
 #
 # OpenObserve OSS v1.2.0 only accepts admin/service_account through the user
-# API; viewer and editor are rejected. Both accounts are therefore admin. This
-# is not a read-only boundary: the dashboard account can write, and the
-# dashboard's SELECT-only check is client-side validation only.
+# API; viewer and editor are rejected. The account is therefore admin, not a
+# read-only boundary.
 #
 # Idempotent: an existing account with the expected admin role is accepted.
 # Never prints passwords. Exits non-zero on real failures.
@@ -19,8 +18,6 @@ OPENOBSERVE_ORG="${OPENOBSERVE_ORG:-default}"
 : "${OPENOBSERVE_ROOT_PASSWORD:?OPENOBSERVE_ROOT_PASSWORD is required}"
 : "${OPENOBSERVE_INGEST_EMAIL:?OPENOBSERVE_INGEST_EMAIL is required}"
 : "${OPENOBSERVE_INGEST_PASSWORD:?OPENOBSERVE_INGEST_PASSWORD is required}"
-: "${OPENOBSERVE_DASHBOARD_EMAIL:?OPENOBSERVE_DASHBOARD_EMAIL is required}"
-: "${OPENOBSERVE_DASHBOARD_PASSWORD:?OPENOBSERVE_DASHBOARD_PASSWORD is required}"
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT HUP INT TERM
@@ -122,5 +119,4 @@ create_user() {
 }
 
 create_user "$OPENOBSERVE_INGEST_EMAIL" "$OPENOBSERVE_INGEST_PASSWORD" "peri-swarm-ingest"
-create_user "$OPENOBSERVE_DASHBOARD_EMAIL" "$OPENOBSERVE_DASHBOARD_PASSWORD" "peri-swarm-dashboard"
 log "openobserve-users: ready"

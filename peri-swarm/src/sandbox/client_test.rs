@@ -73,7 +73,6 @@ struct Stub {
     body: Value,
     with_workspace: bool,
     describe_delay: Duration,
-    start_pending: bool,
     stop_pending: bool,
     /// Fail this many stop requests before answering with `status`.
     stop_failures: Mutex<u32>,
@@ -139,18 +138,6 @@ async fn create(
     stub.response(&id)
 }
 
-async fn start(
-    State(stub): State<Arc<Stub>>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    stub.record(format!("POST /v1/sandboxes/{id}/start"), &headers);
-    if stub.start_pending {
-        return StatusCode::ACCEPTED.into_response();
-    }
-    stub.response(&id)
-}
-
 async fn stop(
     State(stub): State<Arc<Stub>>,
     Path(id): Path<String>,
@@ -201,7 +188,6 @@ async fn start_stub(stub: Arc<Stub>) -> String {
             "/v1/sandboxes/{id}",
             put(create).get(describe).delete(delete),
         )
-        .route("/v1/sandboxes/{id}/start", post(start))
         .route("/v1/sandboxes/{id}/stop", post(stop))
         .with_state(stub);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -306,23 +292,21 @@ async fn observe_detail_keeps_retrieve_on_the_short_timeout() {
 }
 
 #[tokio::test]
-async fn an_accepted_start_requires_a_ready_view_with_an_mcp_url() {
-    let stub = Arc::new(Stub {
-        start_pending: true,
-        ..Stub::new(200, view("ready", true)).with_workspace()
-    });
+async fn an_existing_cold_binding_is_read_without_starting() {
+    let stub = Arc::new(Stub::new(200, view("stopped", false)).with_workspace());
     let base_url = start_stub(Arc::clone(&stub)).await;
     let client = SandboxClient::new(config(&base_url));
     let id = id();
 
-    assert!(matches!(
-        client.start_native(ENV, &id).await,
-        Err(SandboxClientError::Invalid(_))
-    ));
+    let binding = client.registered_binding(ENV, &id).await.unwrap();
+    assert_eq!(
+        binding.workspace_path,
+        std::path::Path::new(&workspace_path(&id))
+    );
+    assert_eq!(binding.mcp_url, format!("{base_url}/v1/sandboxes/{id}/mcp"));
     let seen = stub.seen.lock().expect("stub lock");
-    assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0].0, format!("POST /v1/sandboxes/{id}/start"));
-    assert_eq!(seen[1].0, format!("GET /v1/sandboxes/{id}"));
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, format!("GET /v1/sandboxes/{id}"));
 }
 
 #[tokio::test]

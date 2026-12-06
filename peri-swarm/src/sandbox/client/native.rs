@@ -168,42 +168,15 @@ impl SandboxClient {
         })
     }
 
-    pub(crate) async fn start_native(
+    pub(crate) async fn registered_binding(
         &self,
         environment: &str,
         id: &str,
     ) -> Result<SandboxMcpBinding, SandboxClientError> {
-        let timeout = Duration::from_secs(60);
-        tokio::time::timeout(timeout, async {
-            let response = self
-                .send(
-                    self.http
-                        .post(self.native_url(id, "/start")?)
-                        .timeout(timeout),
-                )
-                .await?;
-            let view = if response.status() == reqwest::StatusCode::ACCEPTED {
-                loop {
-                    let view = self
-                        .native_view(self.http.get(self.native_url(id, "")?), id)
-                        .await?;
-                    if view.state() != SandboxBridgeState::Starting {
-                        break view;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            } else {
-                Self::read_native_view(response, id).await?
-            };
-            if view.state() != SandboxBridgeState::Ready || view.mcp_url.is_none() {
-                return Err(SandboxClientError::Invalid(
-                    "sandbox start did not confirm readiness".to_owned(),
-                ));
-            }
-            self.native_binding(environment, &view)
-        })
-        .await
-        .map_err(|_| SandboxClientError::Unavailable("sandbox start timed out".to_owned()))?
+        let view = self
+            .native_view(self.http.get(self.native_url(id, "")?), id)
+            .await?;
+        self.native_binding(environment, &view)
     }
 
     pub(super) async fn native_stop(&self, id: &str) -> Result<(), SandboxClientError> {

@@ -10,7 +10,7 @@ use futures::StreamExt;
 use serde_json::Value;
 
 use crate::errors::{ErrorCode, SwarmError};
-use crate::lifecycle::Manager;
+use crate::lifecycle::{Manager, RequestGuard};
 use crate::mcp::backend::SandboxMcp;
 use crate::mcp::headers::forward_headers;
 use crate::mcp::subscription;
@@ -34,8 +34,8 @@ impl McpProxy {
         logical_env_id: &str,
         request: Request,
         expected: Option<&str>,
+        guard: RequestGuard,
     ) -> Response {
-        let guard = self.manager.begin_request(logical_env_id);
         let Some(backend) = self.manager.mcp_backend_for(logical_env_id, expected) else {
             return crate::v1::Problem::not_ready().into_response();
         };
