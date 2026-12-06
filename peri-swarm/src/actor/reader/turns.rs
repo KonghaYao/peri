@@ -225,6 +225,72 @@ impl ItemLog {
         }
     }
 
+    pub(in crate::actor) async fn interrupt_turn(
+        &self,
+        request_id: &str,
+        turn_id: &str,
+    ) -> Result<(), SwarmError> {
+        const MESSAGE: &str = "the turn was interrupted before it reached a terminal";
+        let (created_at, started_at) = {
+            let state = self.state.lock();
+            (state.turn_created_at, state.turn_started_at)
+        };
+        self.finish_turn_inner(
+            request_id,
+            TurnOutcome::Failed {
+                code: -32603,
+                message: MESSAGE.to_owned(),
+            },
+            None,
+            None,
+            true,
+        )
+        .await;
+
+        // 被丢弃的 future 可能已经取走内存 turn，但尚未来得及写终态。
+        let _terminal = self.turn_terminal.lock().await;
+        let stored = self
+            .store
+            .swarm_get_turn(&self.logical_id, turn_id)
+            .await
+            .map_err(|error| store_failure("get_turn", error))?;
+        let state = match stored {
+            Some(row) if !row.status.is_open() => match row.status {
+                TurnStatus::Failed => SessionState::Failed,
+                _ => SessionState::Idle,
+            },
+            row => {
+                let completed_at = unix_now();
+                self.persist_terminal_turn(TerminalTurnRow {
+                    turn_id: turn_id.to_owned(),
+                    status: TurnStatus::Failed,
+                    created_at: row
+                        .as_ref()
+                        .map(|row| row.created_at)
+                        .or(created_at)
+                        .unwrap_or(completed_at),
+                    started_at: row.and_then(|row| row.started_at).or(started_at),
+                    completed_at,
+                    error: Some(json!({"code": "internal_error", "message": MESSAGE})),
+                    usage: None,
+                })
+                .await
+                .map_err(|error| store_failure("upsert_turn", error))?;
+                SessionState::Failed
+            }
+        };
+        self.abandon_pending_turn(turn_id);
+        self.set_session_state(state, None).await?;
+        self.active_watch.send_if_modified(|active| {
+            if active.as_deref() != Some(request_id) {
+                return false;
+            }
+            *active = None;
+            true
+        });
+        Ok(())
+    }
+
     /// Close a gateway turn: flush streamed text, then publish the terminal.
     ///
     /// Idempotent: a terminal for a turn that is no longer active (late
@@ -267,6 +333,18 @@ impl ItemLog {
         expected_max_unresolved: Option<u64>,
         source: Option<&str>,
     ) {
+        self.finish_turn_inner(request_id, outcome, expected_max_unresolved, source, false)
+            .await;
+    }
+
+    async fn finish_turn_inner(
+        &self,
+        request_id: &str,
+        outcome: TurnOutcome,
+        expected_max_unresolved: Option<u64>,
+        source: Option<&str>,
+        interrupted: bool,
+    ) {
         let snapshot = {
             let mut state = self.state.lock();
             if state.active.as_deref() != Some(request_id) {
@@ -295,7 +373,10 @@ impl ItemLog {
         // transport but are dispatched to the reader and the request router
         // separately; wait for the reader to go quiet so the completion item
         // carries the whole message rather than the text seen so far.
-        self.settle().await;
+        if !interrupted {
+            self.settle().await;
+        }
+        let _terminal = self.turn_terminal.lock().await;
         let (streams, failure, turn_id, turn_span) = {
             let mut state = self.state.lock();
             if state.active.as_deref() != Some(request_id) {
@@ -326,10 +407,10 @@ impl ItemLog {
                 .continuation
                 .as_ref()
                 .map(|run| run.request_id.as_str());
-            let superseded = (expected_max_unresolved.is_some()
-                && !state.terminal_owner_matches(source))
-                || unresolved > snapshot.0
-                || continuation != snapshot.1.as_deref();
+            let superseded = !interrupted
+                && ((expected_max_unresolved.is_some() && !state.terminal_owner_matches(source))
+                    || unresolved > snapshot.0
+                    || continuation != snapshot.1.as_deref());
             if superseded {
                 state.suppress_terminal(request_id, outcome, source);
                 return;

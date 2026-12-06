@@ -125,16 +125,17 @@ impl ItemLog {
     /// `true` means the terminal was observed; `false` means the timeout
     /// expired first (the caller decides how to close the turn).
     pub async fn wait_turn_closed(&self, request_id: &str, within: Duration) -> bool {
-        if self.active_turn().as_deref() != Some(request_id) {
-            return true;
-        }
+        tokio::time::timeout(within, self.await_turn_closed(request_id))
+            .await
+            .is_ok()
+    }
+
+    pub(in crate::actor) async fn await_turn_closed(&self, request_id: &str) {
+        // active 在持久化前清掉，只有 watch 在终态写入和发布后才清掉。
         let mut receiver = self.active_watch.subscribe();
-        let waited = tokio::time::timeout(
-            within,
-            receiver.wait_for(|active| active.as_deref() != Some(request_id)),
-        )
-        .await;
-        waited.is_ok()
+        let _ = receiver
+            .wait_for(|active| active.as_deref() != Some(request_id))
+            .await;
     }
 
     /// Close a turn whose run no longer reports a terminal.

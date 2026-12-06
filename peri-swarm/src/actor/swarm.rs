@@ -43,7 +43,7 @@ use crate::domain::{
     SwarmError, TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameWriter;
-use crate::service::{ApprovalReceipt, EventSubscription, SwarmService};
+use crate::service::{ApprovalReceipt, EventSubscription, PendingTurn, SwarmService};
 use crate::store::SwarmStore;
 
 mod session_actions;
@@ -149,6 +149,18 @@ impl SwarmActor {
             ));
         }
         Ok(parsed)
+    }
+
+    fn schedule_turn(&self, ctx: &Ctx<Self>, pending: PendingTurn) {
+        // 在 action 返回前取得保活，消除受理结束到后台 turn 首次被 poll 的窗口。
+        let awake = ctx.keep_awake_region();
+        let service = Arc::clone(&self.service);
+        ctx.wait_until(async move {
+            let _awake = awake;
+            if let Err(error) = service.run_pending_turn(pending).await {
+                tracing::warn!(error = %error, "accepted swarm turn failed to run");
+            }
+        });
     }
 
     fn info(&self) -> InfoOutput {
@@ -260,11 +272,14 @@ impl Actor for SwarmActor {
             }
         }
         let store = deployment.store();
-        let service = Arc::new(AcpSwarmService::new_with_session_resources(
-            Arc::clone(&store),
-            deployment.service_config(),
-            deployment.session_resources(),
-        ));
+        let service = Arc::new(
+            AcpSwarmService::new_with_session_resources(
+                Arc::clone(&store),
+                deployment.service_config(),
+                deployment.session_resources(),
+            )
+            .with_actor_stop(ctx.abort_signal()),
+        );
         Ok(Self {
             logical_id,
             service,
@@ -366,6 +381,8 @@ impl Actor for SwarmActor {
 
     /// 退役时原 owner 尝试收尾专用 sandbox 和 ACP；后继实例不得继承确认结果。
     async fn on_sleep(self: Arc<Self>, _ctx: Ctx<Self>) -> Result<()> {
+        // Rivet 已发停止信号；先让持有 slot 的任务结算，再回收旧 Host。
+        self.service.drain_stopping_turn(&self.logical_id).await;
         let reports = self.service.shutdown_all().await;
         tracing::info!(
             logical_id = %self.logical_id,
@@ -376,6 +393,7 @@ impl Actor for SwarmActor {
     }
 
     async fn on_destroy(self: Arc<Self>, _ctx: Ctx<Self>) -> Result<()> {
+        self.service.drain_stopping_turn(&self.logical_id).await;
         self.service.shutdown_all().await;
         Ok(())
     }
@@ -637,15 +655,7 @@ impl Handler<Submit> for SwarmActor {
         match accepted {
             Ok(accepted) => {
                 if let Some(pending) = accepted.pending_turn {
-                    let service = Arc::clone(&self.service);
-                    ctx.wait_until(async move {
-                        if let Err(error) = service.run_pending_turn(pending).await {
-                            tracing::warn!(
-                                error = %error,
-                                "accepted swarm turn failed to run"
-                            );
-                        }
-                    });
+                    self.schedule_turn(&ctx, pending);
                 }
                 Ok(envelope(Ok(accepted.outcome)))
             }
