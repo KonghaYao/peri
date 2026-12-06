@@ -33,6 +33,9 @@ const RESERVE_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRIEVE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// 文件写入与列表的独立上限：列表要在服务内扫描，不能沿用 retrieve 的短超时。
 const FILE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 会话删除触发的一次释放只在有限次数内重试；收据必须停在确定结果上。
+const CLOSE_ATTEMPTS: u32 = 3;
+const CLOSE_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Live state reported by the sandbox service.
 ///
@@ -341,6 +344,29 @@ impl SandboxClient {
     /// 只停止环境，不请求删除工作区数据。
     pub async fn close(&self, logical_env_id: &str) -> Result<(), SandboxClientError> {
         self.native_stop(&native::sandbox_id(logical_env_id)).await
+    }
+
+    /// 删除会话后的释放：有界重试，服务的 `404` 视为已停止。
+    ///
+    /// 会话行一旦删除，停不掉的沙箱无法再经同一 DELETE 会话重试；调用方
+    /// 只有在 `Ok` 后才能声称环境已释放，其余错误必须作为可恢复事实上报。
+    pub(crate) async fn close_with_retry(
+        &self,
+        logical_env_id: &str,
+    ) -> Result<(), SandboxClientError> {
+        let mut last = None;
+        for attempt in 1..=CLOSE_ATTEMPTS {
+            match self.close(logical_env_id).await {
+                Ok(()) | Err(SandboxClientError::NotFound) => return Ok(()),
+                Err(error) => {
+                    if attempt < CLOSE_ATTEMPTS {
+                        tokio::time::sleep(CLOSE_RETRY_BACKOFF).await;
+                    }
+                    last = Some(error);
+                }
+            }
+        }
+        Err(last.expect("close_with_retry makes at least one attempt"))
     }
 
     pub(crate) async fn close_best_effort(&self, logical_env_id: &str, operation: &str) {

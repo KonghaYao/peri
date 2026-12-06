@@ -240,47 +240,116 @@ async fn test_delete_hosted_session_stops_its_sandbox_once() {
         .is_none());
 }
 
+/// [回归测试] 旧实现把 stop 失败吞成 200，调用方以为资源已释放。
 #[tokio::test]
-async fn test_delete_hosted_session_still_succeeds_when_close_fails() {
+async fn test_delete_hosted_session_reports_a_pending_stop_and_retains_the_environment() {
     let root = tempfile::tempdir().unwrap();
     let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
     let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
-    let id = harness.create_hosted("agent-delete-degraded").await;
+    let environment_id = harness.create_hosted("agent-delete-degraded").await;
     *stub.close_error.lock() = Some(StatusCode::INTERNAL_SERVER_ERROR);
 
     let (status, value) = harness.delete_session("agent-delete-degraded").await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(value["error"]["code"], "sandbox_bridge_unavailable");
+    assert_eq!(value["error"]["details"]["operation"], "delete_session");
+    assert_eq!(value["error"]["details"]["environment_id"], environment_id);
+    assert_eq!(value["error"]["details"]["sandbox_stop"], "pending");
     assert_eq!(
-        value,
-        json!({"id":"agent-delete-degraded","object":"agent.session.deleted","deleted":true})
+        value["error"]["details"]["retry_with"],
+        "delete_environment"
     );
+
+    // The session receipt is a fact: the row is gone even though the release
+    // is still pending.
     assert_eq!(
         harness.get_session("agent-delete-degraded").await.0,
         StatusCode::NOT_FOUND
     );
+    let binding = harness
+        .store
+        .swarm_get_binding(&environment_id)
+        .await
+        .unwrap()
+        .expect("the environment stays addressable for retry");
+    assert_eq!(
+        binding.logical_id, "",
+        "the retained environment has no owning session"
+    );
+    assert_eq!(
+        binding.sandbox_id,
+        SandboxStub::sandbox_id_for(&environment_id)
+    );
+    assert_eq!(
+        stub.view(&environment_id).unwrap()["state"],
+        json!("ready"),
+        "a failed stop must not look stopped"
+    );
+    assert_eq!(
+        stub.stops.lock().len(),
+        3,
+        "the release is attempted a bounded number of times"
+    );
+}
+
+/// [回归测试] 残留实例必须有一条能收敛到 stopped 的对账路径。
+#[tokio::test]
+async fn test_delete_hosted_session_pending_stop_is_released_by_environment_delete() {
+    let root = tempfile::tempdir().unwrap();
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
+    let environment_id = harness.create_hosted("agent-delete-retry").await;
+    *stub.close_error.lock() = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        harness.delete_session("agent-delete-retry").await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    *stub.close_error.lock() = None;
+    let (status, value) = harness
+        .request(
+            Method::DELETE,
+            &format!("/v1/agents/environments/{environment_id}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
     assert!(harness
         .store
-        .swarm_get_binding(&id)
+        .swarm_get_binding(&environment_id)
         .await
         .unwrap()
         .is_none());
-    let stops: Vec<String> = stub
-        .stops
-        .lock()
-        .iter()
-        .map(|uri| uri.path().to_owned())
-        .collect();
     assert_eq!(
-        stops,
-        vec![format!(
-            "/v1/sandboxes/{}/stop",
-            SandboxStub::sandbox_id_for(&id)
-        )]
+        stub.view(&environment_id).unwrap()["state"],
+        json!("stopped")
     );
     assert_eq!(
-        stub.view(&id).unwrap()["state"],
-        json!("ready"),
-        "a failed stop must not look stopped"
+        harness.delete_session("agent-delete-retry").await.0,
+        StatusCode::NOT_FOUND,
+        "the session receipt is not replayed as a second deletion"
+    );
+}
+
+#[tokio::test]
+async fn test_delete_hosted_session_succeeds_when_the_service_lost_the_sandbox() {
+    let root = tempfile::tempdir().unwrap();
+    let (sandbox_url, stub) = SandboxStub::start(root.path().to_path_buf()).await;
+    let harness = Harness::new(Some((&sandbox_url, Some(OUTER_TOKEN))));
+    let environment_id = harness.create_hosted("agent-delete-lost").await;
+    stub.lose(&environment_id);
+
+    let (status, value) = harness.delete_session("agent-delete-lost").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(harness
+        .store
+        .swarm_get_binding(&environment_id)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        stub.stops.lock().len(),
+        1,
+        "an environment the service no longer knows needs no retry"
     );
 }
 

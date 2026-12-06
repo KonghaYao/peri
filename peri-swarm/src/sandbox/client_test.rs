@@ -75,6 +75,8 @@ struct Stub {
     describe_delay: Duration,
     start_pending: bool,
     stop_pending: bool,
+    /// Fail this many stop requests before answering with `status`.
+    stop_failures: Mutex<u32>,
     seen: Mutex<Vec<(String, Option<String>)>>,
 }
 
@@ -157,6 +159,17 @@ async fn stop(
     stub.record(format!("POST /v1/sandboxes/{id}/stop"), &headers);
     if stub.stop_pending {
         return StatusCode::ACCEPTED.into_response();
+    }
+    {
+        let mut remaining = stub.stop_failures.lock().expect("stub lock");
+        if *remaining > 0 {
+            *remaining -= 1;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": {"code": "stop_failed", "message": "stop failed"}})),
+            )
+                .into_response();
+        }
     }
     let status = StatusCode::from_u16(stub.status).unwrap_or(StatusCode::OK);
     (status, Json(stub.body.clone())).into_response()
@@ -455,4 +468,63 @@ async fn close_retains_the_rejection_class() {
         client.close(ENV).await,
         Err(SandboxClientError::Rejected { status: 500, code, .. }) if code == "stop_failed"
     ));
+}
+
+fn stop_calls(stub: &Stub) -> usize {
+    stub.seen
+        .lock()
+        .expect("stub lock")
+        .iter()
+        .filter(|(call, _)| call.ends_with("/stop"))
+        .count()
+}
+
+#[tokio::test]
+async fn close_with_retry_is_bounded_and_reports_the_last_rejection() {
+    let stub = Arc::new(Stub::new(
+        500,
+        json!({"error": {"code": "stop_failed", "message": "close failed"}}),
+    ));
+    let base_url = start_stub(Arc::clone(&stub)).await;
+    let client = SandboxClient::new(config(&base_url));
+    let error = client
+        .close_with_retry(ENV)
+        .await
+        .expect_err("a service that never stops must fail");
+    assert!(
+        matches!(error, SandboxClientError::Rejected { status: 500, ref code, .. } if code == "stop_failed"),
+        "{error:?}"
+    );
+    assert_eq!(stop_calls(&stub), 3, "the retry is bounded");
+}
+
+#[tokio::test]
+async fn close_with_retry_returns_ok_when_a_later_attempt_confirms() {
+    let stub = Arc::new(Stub {
+        status: 204,
+        ..Stub::default()
+    });
+    *stub.stop_failures.lock().expect("stub lock") = 2;
+    let base_url = start_stub(Arc::clone(&stub)).await;
+    let client = SandboxClient::new(config(&base_url));
+    client
+        .close_with_retry(ENV)
+        .await
+        .expect("the third attempt stops the sandbox");
+    assert_eq!(stop_calls(&stub), 3);
+}
+
+#[tokio::test]
+async fn close_with_retry_treats_a_lost_sandbox_as_released() {
+    let stub = Arc::new(Stub::new(
+        404,
+        json!({"type": "urn:peri:sandbox:problem:sandbox-not-found"}),
+    ));
+    let base_url = start_stub(Arc::clone(&stub)).await;
+    let client = SandboxClient::new(config(&base_url));
+    client
+        .close_with_retry(ENV)
+        .await
+        .expect("an environment the service lost has no running sandbox");
+    assert_eq!(stop_calls(&stub), 1);
 }
