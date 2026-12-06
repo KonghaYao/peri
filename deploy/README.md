@@ -6,7 +6,7 @@
 - `rivet-engine`：独立运行的 Rivet 3.x 控制面，filesystem 存储
 - `rivet-init`：一次性创建 `peri-swarm` node pool
 - `openobserve`：单节点 OpenObserve v1.2.0，接收 OTLP 并提供查询 UI/API
-- `openobserve-init`：一次性创建 OTLP 与查询用的两个专用 admin 账号
+- `openobserve-init`：一次性创建 OTLP 写入用的专用 admin 账号
 - `llm-gateway`：Respan LLM 网关，只走 Compose 内网；上游 key 只在这个容器里
 - `llm-gateway-config`：一次性把 `upstreams.json` 渲染成网关与 Peri 配置（`--profile tools`）
 - `mock-upstream`：自检用的假 OpenAI 上游（`--profile tools`）
@@ -38,12 +38,12 @@ openssl rand -hex 24   # POSTGRES_PASSWORD
 openssl rand -hex 32   # PERI_SWARM_API_KEY
 openssl rand -hex 32   # RIVET_ADMIN_TOKEN
 openssl rand -hex 32   # PERI_SANDBOX_TOKEN（peri-swarm 与 peri-sandbox 的内部 Bearer）
-printf '%sAa1!' "$(openssl rand -hex 12)"   # OpenObserve root/ingest/dashboard（各跑一次）
+printf '%sAa1!' "$(openssl rand -hex 12)"   # OpenObserve root/ingest（各跑一次）
 ```
 
 把值填进 `.env`；`POSTGRES_PASSWORD` 只用 URL 安全字符，因为它会拼进两个 DSN。
-OpenObserve 密码要求 8–128 位，且包含大写、小写、数字和特殊字符；root、ingest、
-dashboard 各用一个独立值。不要把 `replace-with-*` 占位值直接用于启动：
+OpenObserve 密码要求 8–128 位，且包含大写、小写、数字和特殊字符；root、ingest
+各用一个独立值。不要把 `replace-with-*` 占位值直接用于启动：
 `OPENOBSERVE_ROOT_EMAIL` 必须换成合法邮箱地址（OpenObserve 把它用作 root 登录名，
 保留 `replace-with-root-email` 会导致 `openobserve-init` 失败）；root 密码不满足策略
 会导致 OpenObserve 启动失败。生成 ingest 的 Basic auth：
@@ -120,7 +120,7 @@ macOS / OrbStack 下不需要上面这两条：宿主侧 `config/peri-swarm/sett
 docker compose up -d --build
 ```
 
-`openobserve-init` 会在 OpenObserve healthy 后创建两个账号并退出；`docker compose ps -a`
+`openobserve-init` 会在 OpenObserve healthy 后创建 ingest 账号并退出；`docker compose ps -a`
 中应为 `Exited (0)`。
 
 若本机 buildkit 拉不到基础镜像或解析不了外网域名，改用文末的 host 网络预构建 + `--no-build`。
@@ -577,7 +577,7 @@ docker compose ps -a openobserve-init  # 应为 Exited (0)
 curl -fsS -u "$OPENOBSERVE_ROOT_EMAIL:$OPENOBSERVE_ROOT_PASSWORD" \
   "$OO_URL/api/default/users" \
   | jq -r '.data[] | [.email, .role] | @tsv'   # 需要 jq；也可直接看 JSON
-# 期望 peri-swarm-ingest 和 peri-swarm-dashboard，role 都是 admin
+# 期望 peri-swarm-ingest，role 为 admin
 
 # OTLP/HTTP 写入，与 peri-swarm 使用同一个 ingest 账号
 now=$(($(date +%s) * 1000000))
@@ -585,12 +585,6 @@ curl -fsS -u "$OPENOBSERVE_INGEST_EMAIL:$OPENOBSERVE_INGEST_PASSWORD" \
   -H 'Content-Type: application/json' -H 'stream-name: peri_swarm_logs' \
   -d "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"peri-swarm\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"${now}000\",\"severityText\":\"INFO\",\"body\":{\"stringValue\":\"deploy-check\"}}]}]}]}" \
   "$OO_URL/api/default/v1/logs"
-
-# dashboard 专用账号查询（它能写，见下方注意）
-curl -fsS -u "$OPENOBSERVE_DASHBOARD_EMAIL:$OPENOBSERVE_DASHBOARD_PASSWORD" \
-  -H 'Content-Type: application/json' \
-  -d "{\"query\":{\"sql\":\"SELECT * FROM \\\"peri_swarm_logs\\\"\",\"start_time\":$((now-3600000000)),\"end_time\":$((now+3600000000)),\"size\":10}}" \
-  "$OO_URL/api/default/_search?type=logs"
 ```
 
 ## 会话
@@ -884,17 +878,16 @@ docker compose exec -T --index=1 peri-swarm sh -c \
 - OpenObserve 镜像没有 shell/curl/wget；`openobserve` 的 healthcheck 使用镜像内的
   `/openobserve node metrics`，不要改成 curl。
 - OSS v1.2.0 不能创建 viewer/editor；`openobserve-init` 创建的
-  `peri-swarm-ingest` 和 `peri-swarm-dashboard` 都是 admin。dashboard 账号
-  可以写，dashboard 的 SELECT-only 只是客户端校验，**不是安全边界**；安全性依赖
-  OpenObserve 只在 loopback/内网、专用账号和凭据保密。凭据泄露即等于写权限。
+  `peri-swarm-ingest` 是 admin，**不是只读账号**；安全性依赖 OpenObserve 只在
+  loopback/内网、专用账号和凭据保密。凭据泄露即等于写权限。
 - `openobserve-init` 是幂等的，但**不轮换已存在账号的密码**：改密码需要先在 OpenObserve
   内更新，再把新值同步到 `.env`；只改 `.env` 不会更新已有账号。
 - 网关对 OpenObserve 没有硬依赖：compose 刻意不给 `peri-swarm` 加 `depends_on`，
-  OpenObserve OOM 或重启不阻塞网关启动与请求服务，只影响遥测导出和观测页。
-- OpenObserve 的 root/ingest/dashboard 凭据与 Postgres/Rivet/Peri 的 secret 是
+  OpenObserve OOM 或重启不阻塞网关启动与请求服务，只影响遥测导出与查询。
+- OpenObserve 的 root/ingest 凭据与 Postgres/Rivet/Peri 的 secret 是
   两套秘密，不要复用。这些变量都在 `.env.example` 的 `--- Observability: OpenObserve
   ---` 分组；所有 OpenObserve 凭据都应定期轮换：在 OpenObserve 内更新账号密码，再把
-  新值同步到 `.env`（dashboard 账号还要同步到 dashboard 配置）；root 轮换后要保证
+  新值同步到 `.env`；root 轮换后要保证
   `openobserve-init` 能登录，ingest 密码变化后要重新生成并同步
   `OPENOBSERVE_INGEST_AUTH`。
 - OpenObserve 数据在 `openobserve-data` 卷，按 stream 配置 retention；

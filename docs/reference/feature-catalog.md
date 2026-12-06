@@ -226,8 +226,7 @@
 | F-SWARM-014 | L1 | 官方 items 投影；`data` 为官方条目，`items` 保留原始行，恢复行不投影 | [契约](../design/61-swarm-managed-api.md) |
 | F-SWARM-015 | L1 | 官方取消；cancel 事件受理、收据后写、首次与重发失败可分 | [契约](../design/61-swarm-managed-api.md) |
 | F-SWARM-016 | L1 | 官方文本 delta；实时逐 chunk、回放单条全文，chunk 不落库 | [契约](../design/61-swarm-managed-api.md) |
-| F-SWARM-017 | L3 | Swarm 管理 TUI；onboarding、sessions、actions、settings 四类入口 | [设计](../design/65-swarm-dashboard.md) |
-| F-SWARM-018 | L3 | 观测与查询；usage 记账、OTel 三信号、OpenObserve 部署与 dashboard 观测页 | [dashboard 契约](../design/65-swarm-dashboard.md)、[网关用量契约](../design/60-swarm-host.md) |
+| F-SWARM-018 | L3 | 观测与查询；usage 记账、OTel 三信号、OpenObserve 部署 | [网关用量契约](../design/60-swarm-host.md) |
 | F-SWARM-019 | L1 | 官方环境面；创建/读取/列表与状态观察，不支持字段 422、files inline 写入/列举；Peri 扩展 DELETE 停止并清理无引用绑定，保留数据 | [契约](../design/63-swarm-environments.md) |
 | F-SWARM-020 | L1 | OpenAI Chat Completions 直通；SSE/JSON 透传与别名列表，外部只见 profile 别名、错误归一 | [契约](../design/66-swarm-llm-gateway.md) |
 | F-SWARM-023 | L2 | Vault CRUD；公开投影、ID 游标分页、配额与只写 secret，无归档 | [契约](../design/63-swarm-environments.md#vault-与凭据) |
