@@ -11,8 +11,10 @@
 | 寻址 | HTTP 网关与 Rivet | 客户端用 `logicalId`；actor 名称为 `swarm-session`，key 为 `["agent", logicalId]`。副本共享 engine、namespace 和 pool。 |
 | 创建 | 会话 actor | 先持久化 `logicalId → rootSessionId` 与 `creating`，再用预留的 UUIDv7 调用 ACP `session/new`。成功后写 `idle`。创建中断可用原身份核对。 |
 | 执行 | ACP Host 与 Peri Agent | actor 管一次会话的准入、在途 turn 和事件订阅；Agent 内部处理 subagent。一个子线程不会另占一个供外部调度的 Rivet actor。 |
-| 工作区 | 沙箱服务 | hosted 会话绑定持久环境，首个真实工具调用按需启动实例。多会话可显式共享普通环境；挂载 Vault 的会话需要独占环境。 |
+| 工作区 | 沙箱服务 | 普通 hosted 会话创建时只预留环境并保存绑定，重新附着只核对原绑定。沙箱服务在首个 MCP 请求到达后启动 worker，并发请求共用一次启动。多会话可显式共享普通环境；挂载 Vault 的会话需要独占环境。 |
 | 观察 | 网关 | 客户端断线后执行继续。查询会话、翻页与重连依赖已持久化的身份和游标。 |
+
+首个 MCP 请求包括 `initialize` 和 `tools/list`。ACP 若在会话装配时发起发现，worker 仍可能在创建响应前启动；要把启动推迟到首个工具调用，还需把发现与执行分开。Vault 不走普通沙箱的冷启动路径。
 
 Rivet actor 的活动状态在内存，允许空闲休眠。长会话可以跨多次激活保持相同的逻辑身份与历史。actor 睡眠、数据库事务锁、自动化任务的投递租约分别解决不同的生命周期问题，没有其中任意一项能证明另一个宿主的在途工具已经停止。[会话 actor](../../peri-swarm/src/actor/swarm.rs) · [执行环境身份](64-remote-execution-identity.md)
 

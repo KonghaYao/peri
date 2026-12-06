@@ -170,19 +170,53 @@ enum Action {
     Delete,
 }
 
-type Operations = Arc<Mutex<HashMap<String, Action>>>;
+type Operations = Arc<Mutex<HashMap<String, (Action, usize)>>>;
 
 struct Operation {
     operations: Operations,
     id: String,
 }
 
-impl Drop for Operation {
-    fn drop(&mut self) {
-        self.operations
+impl Operation {
+    fn enter(
+        operations: &Operations,
+        id: &str,
+        action: Action,
+        join_start: bool,
+    ) -> Result<Self, Action> {
+        use std::collections::hash_map::Entry;
+        match operations
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&self.id);
+            .entry(id.to_owned())
+        {
+            Entry::Occupied(mut entry) => {
+                let (current, count) = entry.get_mut();
+                if !join_start || *current != Action::Start || action != Action::Start {
+                    return Err(*current);
+                }
+                *count += 1;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert((action, 1));
+            }
+        }
+        Ok(Self {
+            operations: operations.clone(),
+            id: id.to_owned(),
+        })
+    }
+}
+
+impl Drop for Operation {
+    fn drop(&mut self) {
+        let mut operations = self.operations.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, count)) = operations.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                operations.remove(&self.id);
+            }
+        }
     }
 }
 
@@ -208,22 +242,7 @@ impl Api {
     }
 
     fn enter(&self, id: &str, action: Action) -> Result<Operation, Action> {
-        use std::collections::hash_map::Entry;
-        match self
-            .operations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(id.to_owned())
-        {
-            Entry::Occupied(entry) => Err(*entry.get()),
-            Entry::Vacant(entry) => {
-                entry.insert(action);
-                Ok(Operation {
-                    operations: self.operations.clone(),
-                    id: id.to_owned(),
-                })
-            }
-        }
+        Operation::enter(&self.operations, id, action, false)
     }
 
     async fn registration(&self, id: &str, mutating: bool) -> Result<Registration, Problem> {
@@ -258,7 +277,7 @@ impl Api {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&id)
-            .copied();
+            .map(|(action, _)| *action);
         let live = self.manager.is_running(&id).await;
         let owned = self.bindings.runtime_owned(&id).await?;
         let state = match (action, description.state, live) {
@@ -457,17 +476,28 @@ async fn describe(State(api): State<Api>, Path(id): Path<String>) -> Result<Resp
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(WORKSPACE_HEADER, api.workspace_header(&id)?);
     let view = api.view(id.clone(), row).await?;
-    if api.node.is_some() && view.state == "ready" {
-        if let Some(run) = api
-            .manager
-            .describe(&id)
-            .await
-            .and_then(|value| value.run_id)
-        {
-            headers.insert(
-                cluster::WORKER_HEADER,
-                HeaderValue::from_str(&run).map_err(Problem::internal)?,
-            );
+    if api.node.is_some() {
+        match view.state {
+            "ready" => {
+                if let Some(run) = api
+                    .manager
+                    .describe(&id)
+                    .await
+                    .and_then(|value| value.run_id)
+                {
+                    headers.insert(
+                        cluster::WORKER_HEADER,
+                        HeaderValue::from_str(&run).map_err(Problem::internal)?,
+                    );
+                }
+            }
+            "stopped" | "starting" | "failed" => {
+                headers.insert(
+                    cluster::WORKER_HEADER,
+                    HeaderValue::from_static(cluster::COLD_WORKER),
+                );
+            }
+            _ => {}
         }
     }
     Ok((headers, Json(view)).into_response())
@@ -608,19 +638,42 @@ async fn mcp(
 ) -> Result<Response, Problem> {
     api.registration(&id, false).await?;
     let expected = if api.node.is_some() {
-        Some(
-            request
-                .headers()
-                .get(cluster::WORKER_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(Problem::not_ready)?
-                .to_owned(),
-        )
+        let worker = request
+            .headers()
+            .get(cluster::WORKER_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(Problem::not_ready)?;
+        (worker != cluster::COLD_WORKER).then(|| worker.to_owned())
     } else {
         None
     };
+    let activity = api.manager.begin_request(&id);
+    let expected =
+        if expected.is_none() && (api.node.is_some() || api.manager.mcp_backend(&id).is_none()) {
+            // 保留控制操作护栏直到 ensure 结算；请求断开不能让 delete 越过启动。
+            let start = Operation::enter(&api.operations, &id, Action::Start, true)
+                .map_err(|_| Problem::busy())?;
+            let start_api = api.clone();
+            let start_id = id.clone();
+            Some(
+                tokio::spawn(async move {
+                    let _start = start;
+                    start_api.registration(&start_id, false).await?;
+                    start_api
+                        .manager
+                        .ensure(&start_id)
+                        .await?
+                        .run_id
+                        .ok_or_else(Problem::not_ready)
+                })
+                .await
+                .map_err(Problem::internal)??,
+            )
+        } else {
+            expected
+        };
     Ok(api
         .mcp
-        .handle_ready(&id, request, expected.as_deref())
+        .handle_ready(&id, request, expected.as_deref(), activity)
         .await)
 }

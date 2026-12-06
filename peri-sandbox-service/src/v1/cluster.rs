@@ -27,6 +27,7 @@ use crate::bindings::is_sandbox_id;
 const NODE_HEADER: &str = "x-peri-sandbox-node";
 const SEQUENCE_HEADER: &str = "x-peri-sandbox-command";
 pub(super) const WORKER_HEADER: &str = "x-peri-sandbox-worker";
+pub(super) const COLD_WORKER: &str = "cold";
 const REPLY_LIMIT: usize = 64 * 1024;
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS nodes (
     name TEXT PRIMARY KEY, instance TEXT NOT NULL UNIQUE
@@ -248,25 +249,12 @@ async fn dispatch(
             "stop" => Action::Stop,
             _ => Action::Delete,
         };
-        let guard = {
-            let mut current = controller
-                .operations
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if current.contains_key(&id) {
-                return if current.get(&id) == Some(&action)
-                    && matches!(action, Action::Start | Action::Stop)
-                {
-                    super::pending(&id)
-                } else {
-                    Err(Problem::busy())
-                };
+        let guard = match Operation::enter(&controller.operations, &id, action, false) {
+            Ok(guard) => guard,
+            Err(current) if current == action && matches!(action, Action::Start | Action::Stop) => {
+                return super::pending(&id);
             }
-            current.insert(id.clone(), action);
-            Operation {
-                operations: controller.operations.clone(),
-                id: id.clone(),
-            }
+            Err(_) => return Err(Problem::busy()),
         };
         return tokio::spawn(async move {
             let _guard = guard;
@@ -405,6 +393,9 @@ impl Controller {
         if placement.pending.as_deref() == Some("create") && kind.is_none() {
             return Err(Problem::unknown("sandbox reservation has not settled"));
         }
+        if placement.pending.as_deref() == Some("stop") && operation == "mcp" {
+            return Err(Problem::unknown("executor stop has not settled"));
+        }
         if let Some(kind) = kind {
             if let Some(previous) = &placement.pending {
                 if previous != kind {
@@ -474,10 +465,10 @@ impl Controller {
             if !status.status().is_success() {
                 return relay(status).await;
             }
+            // 仅执行节点能确认允许冷启动；停止中或 run 身份不明时不能改投。
             let worker = status
                 .headers()
                 .get(WORKER_HEADER)
-                .cloned()
                 .ok_or_else(Problem::not_ready)?;
             outbound = outbound.header(WORKER_HEADER, worker);
         }

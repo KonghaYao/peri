@@ -2,8 +2,8 @@
 //!
 //! The native sandbox service is a local Axum fixture that implements exactly
 //! the contract the actor consumes: deterministic `sbx_` registration (`PUT
-//! /v1/sandboxes/{sandboxId}`) plus `start`, and the MCP endpoint the injected
-//! `workspace` entry points at. The fake never starts SRT; the assertions cover
+//! /v1/sandboxes/{sandboxId}`) and the MCP endpoint the injected `workspace`
+//! entry points at. The fake never launches a worker; the assertions cover
 //! the reserve request, the `swarm_bindings` row, the injected
 //! `session/new.mcpServers` entry (observed as the workspace MCP handshake),
 //! caller MCP preservation, and the diagnostics for an unbound environment or a
@@ -67,6 +67,7 @@ fn clear_telemetry_env() {
 
 struct Harness {
     router: Router,
+    service: Arc<AcpSwarmService>,
     store: Arc<MemorySwarmStore>,
     workspace: tempfile::TempDir,
     _store_dir: tempfile::TempDir,
@@ -108,7 +109,8 @@ impl Harness {
             },
         ));
         Self {
-            router: build_router(AppState::new(service, config)),
+            router: build_router(AppState::new(service.clone(), config)),
+            service,
             store,
             workspace,
             _store_dir: store_dir,
@@ -195,6 +197,7 @@ where
 
 // ── tests ───────────────────────────────────────────────────────────────────
 
+/// [回归测试] 创建只预留环境，不再显式调用 Sandbox `/start`。
 #[tokio::test]
 async fn an_anonymous_hosted_session_reserves_a_native_workspace() {
     let root = tempfile::tempdir().expect("sandbox root");
@@ -287,7 +290,7 @@ async fn an_anonymous_hosted_session_reserves_a_native_workspace() {
 
     let (status, fetched) = harness.get_session("agent-hosted").await;
     assert_eq!(status, StatusCode::OK, "{fetched}");
-    assert_eq!(fetched["sandbox"]["state"], "ready");
+    assert_eq!(fetched["sandbox"]["state"], "cold");
     assert_eq!(fetched["sandbox"]["sandboxId"], json!(binding.sandbox_id));
     assert_eq!(
         fetched["sandbox"]["workspacePath"],
@@ -384,11 +387,7 @@ async fn an_explicit_environment_id_reuses_the_same_sandbox_binding() {
     assert_eq!(second["environment"]["id"], json!(env_id));
 
     let reserves = stub.reserves.lock().clone();
-    assert_eq!(
-        reserves.len(),
-        1,
-        "an explicit environment id restarts the bound sandbox without re-registering"
-    );
+    assert_eq!(reserves.len(), 1, "已登记环境只核对原绑定，不重新登记");
     let reused = harness
         .store
         .swarm_get_binding(&env_id)
