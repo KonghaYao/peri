@@ -548,6 +548,8 @@ pub struct ItemLog {
     store: Arc<dyn SwarmStore>,
     channel: broadcast::Sender<StreamEvent>,
     seq_lock: AsyncMutex<()>,
+    /// 关闭时与 reader 的正常终态串行，避免覆盖已经写入的结果。
+    turn_terminal: AsyncMutex<()>,
     /// Shared `MAX(seq)` for SSE heartbeats; updated after each append.
     tail: Arc<AtomicU64>,
     state: Mutex<LogState>,
@@ -602,6 +604,7 @@ impl ItemLog {
             store,
             channel,
             seq_lock: AsyncMutex::new(()),
+            turn_terminal: AsyncMutex::new(()),
             tail,
             state: Mutex::new(LogState::default()),
             active_watch,

@@ -96,25 +96,41 @@ impl AcpSwarmService {
             }));
         }
         // From here on the lease is the only writer of the slot terminal.
-        let _lease = TurnLease {
-            turn: runtime.turn.clone(),
+        let mut lease = TurnLease {
+            runtime: Arc::clone(runtime),
+            request_id: request_id.clone(),
+            turn_id: turn_id.to_owned(),
+            finished: false,
         };
         if let Err(error) = runtime.log.begin_turn(&request_id, turn_id).await {
             // The turn was opened at acceptance; execution cannot start, so do
             // not leave a turn that the stream can never terminate.
             runtime.log.abandon_pending_turn(turn_id);
+            lease.finished = true;
             return Err(error);
         }
-        tokio::select! {
+        let result = tokio::select! {
             biased;
+            _ = self.actor_stop.cancelled() => {
+                runtime.child.close_admission();
+                runtime.log.interrupt_turn(&request_id, turn_id).await?;
+                Err(SwarmError::upstream_unavailable("turn_interrupted"))
+            }
             _ = runtime.wait_vault_loss() => {
                 let (error, outcome) = vault_sessions::vault_turn_failure();
                 let _ = runtime.child.shutdown().await;
                 runtime.log.finish_turn(&request_id, outcome).await;
                 Err(error)
             }
-            result = Self::prompt_turn(runtime, text, &request_id) => result,
-        }
+            result = async {
+                let result = Self::prompt_turn(runtime, text, &request_id).await;
+                // prompt 的兜底可能把终态留给 steer；slot 和 actor 保活不能先释放。
+                runtime.log.await_turn_closed(&request_id).await;
+                result
+            } => result,
+        };
+        lease.finished = true;
+        result
     }
 
     pub(super) async fn prompt_turn(
@@ -155,10 +171,6 @@ impl AcpSwarmService {
                     // future, the turn still has a closer. The task waits for a
                     // continuation terminal first and only force-closes after
                     // its grace.
-                    //
-                    // This does not cover the `wait_turn_closed` above: a
-                    // cancel during that (300s/1800s) wait leaves the turn with
-                    // no closer, an older window this change does not widen.
                     arm_deferred_close(runtime, request_id, outcome.clone());
                     runtime.log.finish_turn(request_id, outcome).await;
                 } else if !steered {

@@ -108,15 +108,7 @@ impl Handler<Create> for SwarmActor {
                 // may still be followed immediately by the turn: `wait_until`
                 // starts it as soon as the action reply is sent (`design §4.3`).
                 if let Some(pending) = result.pending_initial.take() {
-                    let service = Arc::clone(&self.service);
-                    ctx.wait_until(async move {
-                        if let Err(error) = service.run_pending_turn(pending).await {
-                            tracing::warn!(
-                                error = %error,
-                                "deferred swarm first turn failed to run"
-                            );
-                        }
-                    });
+                    self.schedule_turn(&ctx, pending);
                 }
                 Ok(envelope(Ok(result)))
             }

@@ -828,5 +828,7 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
     served.shutdown().await;
 }
 
+#[path = "rivet_actor_idle_turn_test.rs"]
+mod idle_turn_tests;
 #[path = "rivet_actor_replica_test.rs"]
 mod replica_tests;

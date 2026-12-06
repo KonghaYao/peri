@@ -29,6 +29,7 @@ use parking_lot::Mutex;
 use peri_acp_types::session_resources::SessionResources;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod api;
@@ -286,15 +287,31 @@ fn arm_deferred_close(runtime: &Arc<SessionRuntime>, request_id: &str, outcome: 
     });
 }
 
-/// Clears the turn slot on drop so a failed/panicked turn cannot wedge the
-/// session, and so a cancel waiting on this turn is always released.
+/// 正常退出释放 slot；future 被丢弃时，由结算任务持有 slot 直到终态写入。
 struct TurnLease {
-    turn: watch::Sender<Option<TurnSlot>>,
+    runtime: Arc<SessionRuntime>,
+    request_id: String,
+    turn_id: String,
+    finished: bool,
 }
 
 impl Drop for TurnLease {
     fn drop(&mut self) {
-        self.turn.send_replace(None);
+        if self.finished {
+            self.runtime.turn.send_replace(None);
+            return;
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let request_id = std::mem::take(&mut self.request_id);
+        let turn_id = std::mem::take(&mut self.turn_id);
+        // 停止新的 ACP 派发；已收到的终态仍由 ItemLog 与中止结算仲裁。
+        runtime.child.close_admission();
+        tokio::spawn(async move {
+            if let Err(error) = runtime.log.interrupt_turn(&request_id, &turn_id).await {
+                tracing::error!(logical_id = runtime.log.logical_id(), %turn_id, %error, "swarm turn abort settlement failed");
+            }
+            runtime.turn.send_replace(None);
+        });
     }
 }
 
@@ -342,6 +359,7 @@ pub struct AcpSwarmService {
     /// Serializes `ensure_live` so concurrent interactions after a host restart
     /// attach one host, not one per action.
     attach_lock: AsyncMutex<()>,
+    actor_stop: CancellationToken,
     /// Read-only session-store handle for subagents when no live child owns one.
     subagent_reader: SubagentReader,
 }
@@ -387,7 +405,22 @@ impl AcpSwarmService {
             accepted_cancels: Mutex::new(HashMap::new()),
             create_lock: AsyncMutex::new(()),
             attach_lock: AsyncMutex::new(()),
+            actor_stop: CancellationToken::new(),
             subagent_reader,
+        }
+    }
+
+    #[cfg(feature = "full")]
+    pub(super) fn with_actor_stop(mut self, actor_stop: CancellationToken) -> Self {
+        self.actor_stop = actor_stop;
+        self
+    }
+
+    #[cfg(feature = "full")]
+    pub(super) async fn drain_stopping_turn(&self, logical_id: &LogicalId) {
+        if let Ok(runtime) = self.runtime(logical_id) {
+            let mut turn = runtime.turn.subscribe();
+            let _ = turn.wait_for(Option::is_none).await;
         }
     }
 
