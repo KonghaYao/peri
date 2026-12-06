@@ -348,12 +348,8 @@ impl ItemLog {
             let turn_span = state.turn_span.take();
             (streams, state.failure.take(), turn_id, turn_span)
         };
-        // Approvals owned by this turn can no longer be answered: the prompt
-        // attempt (and its ACP waiter) is gone. Persist the settlement and
-        // publish the empty snapshot before the turn terminal, so a reconnecting
-        // client never believes a dead approval is still pending. A store
-        // failure is logged: the turn terminal still has to be published, and
-        // the durable pending row is settled again by actor recovery.
+        // ACP 已无法回答本轮审批。尽量先持久化并清除待审批快照；若失败，
+        // 不阻止已落库的 turn 终态发布，恢复时会再次结算旧审批。
         if let Err(error) = self.settle_turn_approvals(request_id).await {
             tracing::warn!(
                 logical_id = %self.logical_id,
@@ -406,7 +402,7 @@ impl ItemLog {
         // and losing the text does not turn it into a failure. It keeps
         // `turn.completed(status="cancelled")`/`TurnStatus::Cancelled` and the
         // session still returns to idle; only the log records the lost row.
-        let outcome = match outcome {
+        let mut outcome = match outcome {
             TurnOutcome::Completed(stop_reason) if flush_failed && stop_reason != "cancelled" => {
                 TurnOutcome::Failed {
                     code: -32603,
@@ -415,120 +411,117 @@ impl ItemLog {
             }
             outcome => outcome,
         };
-        let turn_status = match &outcome {
-            TurnOutcome::Completed(stop_reason) if stop_reason == "cancelled" => "cancelled",
-            TurnOutcome::Completed(_) => "completed",
-            TurnOutcome::Failed { .. } => "failed",
+        let (status, error) = match &mut outcome {
+            TurnOutcome::Completed(stop_reason) if stop_reason == "cancelled" => {
+                (TurnStatus::Cancelled, None)
+            }
+            TurnOutcome::Completed(_) => (TurnStatus::Completed, None),
+            TurnOutcome::Failed { message, .. } => {
+                if let Some(failure) = failure {
+                    *message = failure;
+                }
+                (
+                    TurnStatus::Failed,
+                    Some(json!({ "code": "internal_error", "message": message })),
+                )
+            }
+        };
+        let turn_status = status.as_str();
+        let completed_at = unix_now();
+        let persisted = self
+            .persist_terminal_turn(TerminalTurnRow {
+                turn_id: turn_id.clone(),
+                status,
+                created_at: created_at.unwrap_or(completed_at),
+                started_at,
+                completed_at,
+                error,
+                usage,
+            })
+            .await;
+        match persisted {
+            Ok(()) => {
+                self.publish_terminal_turn(request_id, &turn_id, outcome)
+                    .await
+            }
+            Err(error) => {
+                // 保留数据库中的恢复标记，不发布 turns.retrieve 无法确认的终态。
+                tracing::warn!(
+                    logical_id = %self.logical_id,
+                    turn_id,
+                    error = %error,
+                    "swarm terminal turn upsert failed; terminal not published"
+                );
+            }
+        }
+        if let Some(span) = turn_span {
+            span.record("status", turn_status);
+            drop(span);
+        }
+        // 发布结束后再唤醒等待者；即使落库失败，本次执行也已结束。
+        self.active_watch.send_replace(None);
+    }
+
+    async fn publish_terminal_turn(&self, request_id: &str, turn_id: &str, outcome: TurnOutcome) {
+        let session_state = match &outcome {
+            TurnOutcome::Completed(_) => SessionState::Idle,
+            TurnOutcome::Failed { .. } => SessionState::Failed,
+        };
+        self.update_state_quiet(session_state).await;
+        // upsert 可能保留已有的 usage 等字段，因此复用 turns.retrieve 的读路径。
+        let turn = match crate::service::get_turn_from_store(
+            self.store.as_ref(),
+            &self.logical_id,
+            turn_id,
+        )
+        .await
+        {
+            Ok(turn) => turn,
+            Err(error) => {
+                tracing::warn!(
+                    logical_id = %self.logical_id,
+                    turn_id,
+                    error = %error,
+                    "swarm persisted terminal turn was not readable; terminal not published"
+                );
+                return;
+            }
         };
         match outcome {
             TurnOutcome::Completed(stop_reason) => {
-                let completed_at = unix_now();
-                // A host-side cancel is still a `turn.completed` frame, but the
-                // official `Turn.status` carries `cancelled`; persisting
-                // `completed` would make `turns.retrieve` disagree with the
-                // official status vocabulary (`turns.d.ts`).
-                let status = if stop_reason == "cancelled" {
-                    TurnStatus::Cancelled
-                } else {
-                    TurnStatus::Completed
-                };
-                if let Err(error) = self
-                    .persist_terminal_turn(TerminalTurnRow {
-                        turn_id: turn_id.clone(),
-                        status,
-                        created_at: created_at.unwrap_or(completed_at),
-                        started_at,
-                        completed_at,
-                        error: None,
-                        usage: usage.clone(),
-                    })
-                    .await
-                {
-                    tracing::warn!(
-                        logical_id = %self.logical_id,
-                        turn_id,
-                        error = %error,
-                        "swarm completed turn row was not persisted"
-                    );
-                }
-                self.update_state_quiet(SessionState::Idle).await;
                 self.broadcast(StreamEvent::Turn(TurnEvent::completed(
                     request_id,
-                    &turn_id,
+                    turn_id,
                     stop_reason,
                 )));
                 self.broadcast(StreamEvent::Official(OfficialEvent::turn_completed(
                     &self.logical_id,
-                    &turn_id,
-                    OfficialTurn::new(
-                        &self.logical_id,
-                        &turn_id,
-                        status,
-                        created_at.unwrap_or(completed_at),
-                        Some(completed_at),
-                    )
-                    // Same object the row now holds: the live terminal and a
-                    // later `turns.retrieve` never disagree about usage.
-                    .with_usage(usage.clone()),
+                    turn_id,
+                    turn,
                 )));
                 // Immediately after the terminal: the SDK's `TurnState` only
                 // treats `agent.session.idle` as terminal after it observed the
                 // matching `turn.completed`.
                 if let Some(session) = self.official_session(SessionStatus::Idle, None).await {
                     self.broadcast(StreamEvent::Official(OfficialEvent::session_idle(
-                        &turn_id, session,
+                        turn_id, session,
                     )));
                 }
             }
             TurnOutcome::Failed { code, message } => {
-                let message = failure.unwrap_or(message);
-                let completed_at = unix_now();
-                if let Err(error) = self
-                    .persist_terminal_turn(TerminalTurnRow {
-                        turn_id: turn_id.clone(),
-                        status: TurnStatus::Failed,
-                        created_at: created_at.unwrap_or(completed_at),
-                        started_at,
-                        completed_at,
-                        error: Some(json!({
-                            "code": "internal_error",
-                            "message": message,
-                        })),
-                        usage: usage.clone(),
-                    })
-                    .await
-                {
-                    tracing::warn!(
-                        logical_id = %self.logical_id,
-                        turn_id,
-                        error = %error,
-                        "swarm failed turn row was not persisted"
-                    );
-                }
-                self.update_state_quiet(SessionState::Failed).await;
                 self.broadcast(StreamEvent::Turn(TurnEvent::failed(
                     request_id,
-                    &turn_id,
+                    turn_id,
                     code,
                     message.clone(),
                 )));
                 self.broadcast(StreamEvent::Official(OfficialEvent::turn_failed(
                     &self.logical_id,
-                    &turn_id,
-                    OfficialTurn::new(
-                        &self.logical_id,
-                        &turn_id,
-                        TurnStatus::Failed,
-                        created_at.unwrap_or(completed_at),
-                        Some(completed_at),
-                    )
-                    // The failure text is now persisted on the turn row; the
-                    // live frame and a later `turns.retrieve` agree.
-                    .with_error(Some(message.clone()))
-                    .with_usage(usage.clone()),
+                    turn_id,
+                    turn,
                 )));
                 self.broadcast(StreamEvent::Official(OfficialEvent::error(
-                    &turn_id,
+                    turn_id,
                     &self.logical_id,
                     &message,
                 )));
@@ -537,18 +530,11 @@ impl ItemLog {
                     .await
                 {
                     self.broadcast(StreamEvent::Official(OfficialEvent::session_failed(
-                        &turn_id, session,
+                        turn_id, session,
                     )));
                 }
             }
         }
-        if let Some(span) = turn_span {
-            span.record("status", turn_status);
-            drop(span);
-        }
-        // Wake `wait_turn_closed` only after the terminal is out, so a caller
-        // that returns from the prompt observes a fully closed turn.
-        self.active_watch.send_replace(None);
     }
 
     /// Persist one terminal turn row, keeping the opening `created_at`.

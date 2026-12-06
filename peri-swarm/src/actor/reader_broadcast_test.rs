@@ -3,6 +3,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Wake, Waker};
 
 use super::*;
+use crate::domain::{ItemOrder, SessionsWindow, TurnsWindow};
+use crate::store::{
+    InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage, SwarmItemRow,
+    SwarmSessionPatch, SwarmSessionUpdate, SwarmTurnRow, SwarmTurnUsageRow,
+};
 
 struct CheckCloseExclusion {
     log: Arc<ItemLog>,
@@ -77,4 +82,137 @@ async fn completion_introduces_an_item_whose_live_send_had_no_receivers() {
         ]
     );
     assert!(frames[2..].contains(&"agent.session.turn.item.done"));
+}
+
+/// [回归测试] 终态 upsert 失败时，不能向客户端广播未落库的完成状态（#702）。
+#[tokio::test(start_paused = true)]
+async fn test_terminal_upsert_failure_suppresses_completed() {
+    assert_terminal_upsert_failure(TurnOutcome::Completed("end_turn".into())).await;
+}
+
+/// [回归测试] ACP 执行失败也不能绕过终态写入（#702）。
+#[tokio::test(start_paused = true)]
+async fn test_terminal_upsert_failure_suppresses_failed() {
+    assert_terminal_upsert_failure(TurnOutcome::Failed {
+        code: -32603,
+        message: "执行失败".into(),
+    })
+    .await;
+}
+
+async fn assert_terminal_upsert_failure(outcome: TurnOutcome) {
+    let store: Arc<dyn SwarmStore> = Arc::new(TerminalUpsertFault(MemorySwarmStore::new()));
+    store.swarm_upsert_session(session_row()).await.unwrap();
+    let (channel, mut events) = broadcast::channel(64);
+    let log = ItemLog::new("agent-1", Arc::clone(&store), channel, Arc::default());
+    log.begin_turn("req-1", "turn_1").await.unwrap();
+    drain(&mut events);
+    log.finish_turn("req-1", outcome).await;
+    let published = drain(&mut events);
+    assert!(
+        published.is_empty(),
+        "终态未落库，不应广播 turn 或 session 终态：{published:?}"
+    );
+    let turn = crate::service::get_turn_from_store(store.as_ref(), "agent-1", "turn_1")
+        .await
+        .unwrap();
+    assert_eq!(turn.status, "in_progress");
+    assert_eq!(turn.completed_at, None);
+    let session = store.swarm_get_session("agent-1").await.unwrap().unwrap();
+    assert_eq!(session.state, SessionState::Running);
+    assert!(!log.has_open_turn(), "应释放本次执行的内存状态");
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_published_terminal_matches_turn_retrieve() {
+    let Fixture {
+        log,
+        store,
+        mut events,
+    } = fixture().await;
+    log.begin_turn("req-1", "turn_1").await.unwrap();
+    let opening = store
+        .swarm_get_turn("agent-1", "turn_1")
+        .await
+        .unwrap()
+        .unwrap();
+    let usage = json!({ "input_tokens": 10, "output_tokens": 3 });
+    // 终态没有新的 usage 时，存储会保留此前写入的值。
+    store
+        .swarm_record_turn_usage(
+            "agent-1",
+            "turn_1",
+            opening.created_at,
+            opening.started_at,
+            &usage,
+        )
+        .await
+        .unwrap();
+    log.finish_turn("req-1", TurnOutcome::Completed("end_turn".into()))
+        .await;
+    let published = drain(&mut events)
+        .into_iter()
+        .find_map(|event| match event {
+            StreamEvent::Official(OfficialEvent::TurnCompleted { turn, .. }) => Some(turn),
+            _ => None,
+        })
+        .expect("应发布已落库的完成终态");
+    let retrieved = crate::service::get_turn_from_store(store.as_ref(), "agent-1", "turn_1")
+        .await
+        .unwrap();
+    assert_eq!(retrieved.status, "completed");
+    assert_eq!(retrieved.usage, Some(usage));
+    assert_eq!(published, retrieved);
+}
+
+struct TerminalUpsertFault(MemorySwarmStore);
+
+// 除终态写入外，全部走真实的内存存储，保留与 turns.retrieve 相同的读路径。
+macro_rules! forward_store_methods {
+    ($(async fn $method:ident($($arg:ident: $arg_type:ty),*) -> $ret:ty;)*) => {
+        #[async_trait::async_trait]
+        impl SwarmStore for TerminalUpsertFault {
+            async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {
+                if !row.status.is_open() {
+                    return Err(StoreError::Unavailable("注入终态 upsert 失败".into()));
+                }
+                self.0.swarm_upsert_turn(row).await
+            }
+
+            $(async fn $method(&self, $($arg: $arg_type),*) -> $ret {
+                self.0.$method($($arg),*).await
+            })*
+        }
+    };
+}
+
+forward_store_methods! {
+    async fn swarm_upsert_session(row: SwarmSessionRow) -> Result<(), StoreError>;
+    async fn swarm_create_hosted_session(row: SwarmSessionRow, binding: SwarmBindingRow, require_existing: bool) -> Result<(), StoreError>;
+    async fn swarm_get_session(logical_id: &str) -> Result<Option<SwarmSessionRow>, StoreError>;
+    async fn swarm_update_session(update: SwarmSessionUpdate) -> Result<(), StoreError>;
+    async fn swarm_patch_session(patch: SwarmSessionPatch) -> Result<(), StoreError>;
+    async fn swarm_list_sessions(window: &SessionsWindow) -> Result<Vec<SwarmSessionRow>, StoreError>;
+    async fn swarm_delete_session(logical_id: &str) -> Result<(), StoreError>;
+    async fn swarm_append_item(row: SwarmItemRow) -> Result<(), StoreError>;
+    async fn swarm_append_items(rows: &[SwarmItemRow], progress: Option<SwarmSessionUpdate>) -> Result<(), StoreError>;
+    async fn swarm_items_after(logical_id: &str, after: u64, limit: u32) -> Result<Vec<SwarmItemRow>, StoreError>;
+    async fn swarm_items_before(logical_id: &str, before: Option<u64>, limit: u32) -> Result<Vec<SwarmItemRow>, StoreError>;
+    async fn swarm_item_page(logical_id: &str, order: ItemOrder, after: Option<u64>, limit: u32) -> Result<SwarmItemPage, StoreError>;
+    async fn swarm_last_seq(logical_id: &str) -> Result<u64, StoreError>;
+    async fn swarm_get_item(logical_id: &str, item_id: &str) -> Result<Option<SwarmItemRow>, StoreError>;
+    async fn swarm_put_input(row: SwarmInputRow) -> Result<InputPut, StoreError>;
+    async fn swarm_get_input(logical_id: &str, input_id: &str) -> Result<Option<SwarmInputRow>, StoreError>;
+    async fn swarm_put_binding(row: SwarmBindingRow) -> Result<(), StoreError>;
+    async fn swarm_get_binding(logical_env_id: &str) -> Result<Option<SwarmBindingRow>, StoreError>;
+    async fn swarm_environment_in_use(logical_env_id: &str) -> Result<bool, StoreError>;
+    async fn swarm_delete_binding_if_unreferenced(logical_env_id: &str) -> Result<bool, StoreError>;
+    async fn swarm_list_bindings(after: Option<&str>, order: ItemOrder, limit: u32) -> Result<Vec<SwarmBindingRow>, StoreError>;
+    async fn swarm_record_turn_usage(logical_id: &str, turn_id: &str, created_at: i64, started_at: Option<i64>, usage: &serde_json::Value) -> Result<(), StoreError>;
+    async fn swarm_get_turn(logical_id: &str, turn_id: &str) -> Result<Option<SwarmTurnRow>, StoreError>;
+    async fn swarm_turn_page(logical_id: &str, window: &TurnsWindow) -> Result<Vec<SwarmTurnRow>, StoreError>;
+    async fn swarm_session_usage_turns(logical_id: &str, limit: u32) -> Result<Vec<SwarmTurnUsageRow>, StoreError>;
+    async fn swarm_turn_usage_window(start_at: i64, end_at: i64, limit: u32) -> Result<Vec<SwarmTurnUsageRow>, StoreError>;
+    async fn swarm_close_open_turns(logical_id: &str, status: TurnStatus, completed_at: i64, error: Option<serde_json::Value>) -> Result<u64, StoreError>;
+    async fn swarm_has_open_turn(logical_id: &str) -> Result<bool, StoreError>;
 }
