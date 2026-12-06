@@ -16,7 +16,9 @@
 //! `Cookie` or idempotency keys. The gateway has no inbound request-id contract,
 //! so a per-request id is generated instead of reading one from a header; the
 //! session id is parsed from the matched path only when it is a plain
-//! identifier.
+//! identifier. That id is the public `logicalId`, not the Peri `rootSessionId`:
+//! the HTTP layer has no root id without a session-store read, so it keeps the
+//! existing `session_id` meaning and leaves `root_session_id` to the turn span.
 
 use std::time::Instant;
 
@@ -84,7 +86,8 @@ fn is_event_stream(route: &str) -> bool {
 
 /// `/v1/agents/sessions/{logical_id}` → `Some(logical_id)` when every byte is a
 /// plain identifier character. Encoded or unexpected input is dropped rather
-/// than decoded or logged.
+/// than decoded or logged. The value is the public logical id; the Peri
+/// `rootSessionId` is not present in the path.
 fn session_id_from_path(path: &str) -> Option<&str> {
     let mut segments = path.split('/').filter(|segment| !segment.is_empty());
     while let Some(segment) = segments.next() {

@@ -34,8 +34,28 @@ impl ItemLog {
         Ok((seq, item_id))
     }
 
+    /// Best-effort Peri root id for the turn span.
+    ///
+    /// The item log only knows the public `logicalId`; reading the row once per
+    /// turn keeps the two identities distinct without adding a field to every
+    /// item. A failed read omits the attribute and never fails the turn.
+    async fn turn_root_session_id(&self) -> Option<String> {
+        match self.store.swarm_get_session(&self.logical_id).await {
+            Ok(row) => row.map(|row| row.root_session_id),
+            Err(error) => {
+                tracing::debug!(
+                    logical_id = %self.logical_id,
+                    error = %error,
+                    "swarm turn span could not read the root session id"
+                );
+                None
+            }
+        }
+    }
+
     pub async fn begin_turn(&self, request_id: &str, turn_id: &str) -> Result<(), SwarmError> {
         let started_at = unix_now();
+        let root_session_id = self.turn_root_session_id().await;
         let (created, added) = {
             let mut state = self.state.lock();
             if state.active.is_some() {
@@ -121,13 +141,11 @@ impl ItemLog {
             state.suppressed_terminal = None;
             state.turn_usage = TurnUsage::default();
             state.turn_started_at = Some(started_at);
-            state.turn_span = Some(tracing::info_span!(
-                target: crate::telemetry::TURN_SPAN_TARGET,
-                "peri_swarm.turn",
-                session_id = %self.logical_id,
-                request_id = request_id,
-                turn_id = turn_id,
-                status = tracing::field::Empty,
+            state.turn_span = Some(turn_span(
+                &self.logical_id,
+                root_session_id.as_deref(),
+                request_id,
+                turn_id,
             ));
             (created, added)
         };
@@ -627,3 +645,33 @@ impl ItemLog {
         )
     }
 }
+
+/// Turn span consumed by the gateway's OTel layer.
+///
+/// `session_id` is the public Swarm identity (`logicalId`); `root_session_id`
+/// is the Peri session identity and is only recorded when the session row was
+/// readable. The two are never substituted for each other.
+fn turn_span(
+    logical_id: &str,
+    root_session_id: Option<&str>,
+    request_id: &str,
+    turn_id: &str,
+) -> tracing::Span {
+    let span = tracing::info_span!(
+        target: crate::telemetry::TURN_SPAN_TARGET,
+        "peri_swarm.turn",
+        session_id = %logical_id,
+        root_session_id = tracing::field::Empty,
+        request_id = request_id,
+        turn_id = turn_id,
+        status = tracing::field::Empty,
+    );
+    if let Some(root_session_id) = root_session_id {
+        span.record("root_session_id", tracing::field::display(root_session_id));
+    }
+    span
+}
+
+#[cfg(test)]
+#[path = "turns_test.rs"]
+mod tests;
