@@ -52,7 +52,7 @@ hosted 的内部 server 名固定为 `workspace`。装配、重新附着会话�
 
 ## Vault 与凭据
 
-Vault 默认关闭。启用后公开资源仅支持 environment-variable credential，数据请求需要部署鉴权与 Agents beta。Vault 与 credential 可按 ID 游标分页；公开投影返回元数据，secret 只写，nonce、密文和主密钥不会进入列表、详情或 Dashboard。归档恢复与嵌入模板不属于已交付的凭据生命周期。[Vault 路由](../../peri-swarm/src/http/vaults.rs) · [领域实现](../../peri-swarm/src/vaults)
+Vault 默认关闭。启用后公开资源仅支持 environment-variable credential，数据请求需要部署鉴权与 Agents beta。Vault 与 credential 可按 ID 游标分页；公开投影返回元数据，secret 只写，nonce、密文和主密钥不会进入列表或详情。归档恢复与嵌入模板不属于已交付的凭据生命周期。[Vault 路由](../../peri-swarm/src/http/vaults.rs) · [领域实现](../../peri-swarm/src/vaults)
 
 会话创建的 `vault_ids` 冻结本次有效集合；更新省略保留，null 或空数组清除，数组替换。带 Vault 的会话要求专用 hosted 环境并先完成 readiness；网络限制只在创建时接受。凭据和挂载快照使用 AES-256-GCM，各自绑定不同 AAD。删除 Vault 会清除活凭据；已挂载会话的快照仍由该会话持有，删除会话才清理。主密钥轮换需离线排空并在独占维护锁内统一处理活凭据和快照。[装配](../../peri-swarm/src/http/session_vaults.rs) · [换钥实现](../../peri-swarm/src/store/postgres/vault_rekey.rs)
 
