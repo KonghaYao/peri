@@ -680,8 +680,8 @@ impl SwarmService for AcpSwarmService {
             self.ensure_live(logical_id).await?;
             let runtime = self.runtime(logical_id)?;
             runtime.ready_for_input().await?;
-            if runtime.vault.is_none() {
-                self.wake_workspace(&row).await?;
+            if runtime.vault.is_none() && self.config.sandbox.is_some() {
+                self.reattach_workspace(&row).await?;
             }
             Some(runtime)
         } else {

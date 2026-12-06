@@ -177,30 +177,60 @@ async fn start(fixture: &Fixture, path: &str) -> Value {
     view
 }
 
+#[derive(Debug)]
+struct CountingLauncher {
+    launcher: ProcessLauncher,
+    starts: std::sync::atomic::AtomicUsize,
+}
+
+impl WorkerLauncher for CountingLauncher {
+    fn start(
+        &self,
+        spec: WorkerSpec,
+    ) -> WorkerFuture<'_, Result<Arc<dyn Worker>, peri_sandbox::lifecycle::worker::LaunchError>>
+    {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.launcher.start(spec)
+    }
+}
+
+/// [回归测试] 登记不启动 worker；并发首个 MCP 请求以前会直接返回 not-ready。
 #[tokio::test]
-async fn explicit_start_is_required_before_mcp_forwards_tools() {
-    let fixture = fixture(0).await;
+async fn concurrent_first_mcp_requests_start_only_one_worker() {
+    use std::sync::atomic::Ordering;
+
+    let launcher = Arc::new(CountingLauncher {
+        launcher: ProcessLauncher::direct_with_executable(
+            PathBuf::from(env!("CARGO_BIN_EXE_peri-sandbox")),
+            Duration::from_secs(45),
+            Duration::from_secs(15),
+        ),
+        starts: Default::default(),
+    });
+    let fixture = fixture_with_launcher(0, launcher.clone()).await;
     let sandbox_id = derive_sandbox_id("env-run");
     let path = sandbox_path(&sandbox_id);
     let mcp = format!("{path}/mcp");
     reserve(&fixture, &path).await;
-    let (status, _, body) = send(
-        &fixture.router,
-        Method::POST,
-        &mcp,
-        Some(jsonrpc(json!(6), "tools/list", with_meta(json!({})))),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let problem: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        problem["type"],
-        "urn:peri:sandbox:problem:sandbox-not-ready"
-    );
+    assert_eq!(launcher.starts.load(Ordering::SeqCst), 0);
     assert!(!fixture.manager.is_running(&sandbox_id).await);
 
-    let ready = start(&fixture, &path).await;
-    assert_eq!(ready["mcp_url"], format!("http://127.0.0.1:8081{mcp}"));
+    let list = |id| {
+        send(
+            &fixture.router,
+            Method::POST,
+            &mcp,
+            Some(jsonrpc(json!(id), "tools/list", with_meta(json!({})))),
+        )
+    };
+    let (first, second) = tokio::join!(list(5), list(6));
+    for (id, (status, _, body)) in [(5, first), (6, second)] {
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(response_message(&body, &json!(id))["result"]["tools"].is_array());
+    }
+    assert_eq!(launcher.starts.load(Ordering::SeqCst), 1);
+    assert!(fixture.manager.is_running(&sandbox_id).await);
     let workspace = fixture.root.join(&sandbox_id).join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let file = workspace.join("hello.txt");
