@@ -45,7 +45,7 @@ cache 缺失时键不出现、显式 0 时键存在且为 0；缺失 usage 的�
 `model_calls`/`request_ids`，不增加 `calls`；`33` 次观测后 `request_ids` 保留最近
 32 条且 `request_ids_omitted=1`；旧 `usage_json`（无新字段）往返不变、聚合
 `coverage=unknown`、`turns_without_model_calls=1`、`model_calls` 仅为已知 turn 的下限；
-外部写入的 `coverage` 键被忽略并按计数重算。
+外部写入的 `coverage` 键在聚合解码时被忽略并按计数重算；`turns.retrieve`/`turns.list` 不重算，原样返回持久值。
 
 ## 3. 门禁命令与结果
 

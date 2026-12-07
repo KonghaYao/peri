@@ -513,7 +513,7 @@ turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
 - `calls` 保持历史语义：**携带 token 计数的调用数**。`model_calls` 是**全部已观察模型
   调用**：token 样本、provider 未上报的调用收据（`tokensReported=false`）与失败调用，
   并包含转发进来的子 Agent 调用。二者都只在有事实时出现，`calls ≤ model_calls`。
-- `coverage` 是派生值（不是独立列，序列化时注入 `usage_json`，读取时重算）：`complete`（全部调用都上报）、
+- `coverage` 是派生值（不是独立列：写入时由 `to_json` 注入 `usage_json`；聚合解码时按计数重算；`turns.retrieve`/`turns.list` 原样返回注入值）：`complete`（全部调用都上报）、
   `partial`（部分上报）、`none`（有调用但一次都没上报）、`unknown`（聚合含旧行）。
   **未知不等于免费**：只有收据的 turn 仍有 `usage` 对象（`model_calls≥1`、
   `coverage:"none"`），不会被当作「没有用量事实」而排除；`total_tokens` 此时缺省而不是 0。
