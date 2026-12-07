@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use peri_config::GlobalMcpServerChange;
+use peri_acp_types::plugin::ConfigSource;
+use peri_config::{validate_global_mcp_instance_name, GlobalMcpServerChange};
 use peri_middlewares::mcp::{
     convert_server_detail, RegistryClient, RegistryClientError, RegistryLifecycleStatus,
 };
@@ -258,6 +259,10 @@ pub(crate) fn dispatch_install(market: State<MarketState>) {
         return;
     };
     let local_name = detail.local_name.clone();
+    if let Err(message) = preflight_market_install(&local_name) {
+        guard.feedback = Some(message);
+        return;
+    }
     guard.submitting = true;
     guard.feedback = None;
     drop(guard);
@@ -265,7 +270,13 @@ pub(crate) fn dispatch_install(market: State<MarketState>) {
     tokio::spawn(async move {
         let persist = persist_install(&local_name, plan.config.clone());
         let apply = match &persist {
-            Ok(()) => reconcile_upsert(&local_name, plan.config).await,
+            Ok(()) => {
+                // 与 CLI 一致：落盘后再读合并视图。同名项目级条目仍优先时置 true，
+                // reconcile 不得停掉项目管理的 live 实例。
+                let project_shadowed = existing_server_source(&local_name)
+                    .is_some_and(|source| matches!(source, ConfigSource::Project(_)));
+                reconcile_upsert(&local_name, plan.config, project_shadowed).await
+            }
             Err(_) => Ok(()),
         };
         let Some(mut state) = market.try_write() else {
@@ -304,10 +315,59 @@ pub(crate) fn dispatch_install(market: State<MarketState>) {
     });
 }
 
+/// 安装前闸门：字符集 / 保留名 / 配置与 live 池冲突（对齐 CLI `validate_local_name`）。
+fn preflight_market_install(name: &str) -> Result<(), String> {
+    validate_global_mcp_instance_name(name).map_err(|error| error.to_string())?;
+    if let Some(source) = existing_server_source(name) {
+        let scope = match source {
+            ConfigSource::Global(_) => "global",
+            ConfigSource::Project(_) => "project",
+            ConfigSource::Plugin => "plugin",
+            ConfigSource::Builtin { .. } => "builtin",
+            ConfigSource::Acp => "acp",
+            ConfigSource::WorkspaceRemote => "remote",
+        };
+        return Err(i18n::tr_args(
+            "panel-mcp-market-conflict",
+            &[(
+                "detail".into(),
+                format!("local name `{name}` already exists (scope={scope})").into(),
+            )],
+        ));
+    }
+    if MCP_SERVERS
+        .state()
+        .read()
+        .iter()
+        .any(|server| server.name == name)
+    {
+        return Err(i18n::tr_args(
+            "panel-mcp-market-conflict",
+            &[(
+                "detail".into(),
+                format!("local name `{name}` already exists in live MCP pool").into(),
+            )],
+        ));
+    }
+    Ok(())
+}
+
+fn existing_server_source(name: &str) -> Option<ConfigSource> {
+    let handle = crate::kit::atoms::CONFIG_SOURCE_HANDLE.get()?;
+    let snapshot = handle.snapshot()?;
+    snapshot
+        .mcp()
+        .mcp_servers
+        .get(name)
+        .and_then(|config| config.source.clone())
+}
+
 fn persist_install(
     name: &str,
     config: peri_acp_types::plugin::McpServerConfig,
 ) -> Result<(), String> {
+    // 落盘层再次校验保留名；Market 不得依赖 UI 闸门单独守住。
+    validate_global_mcp_instance_name(name).map_err(|error| error.to_string())?;
     let source = crate::kit::atoms::CONFIG_SOURCE_HANDLE
         .get()
         .ok_or_else(|| i18n::tr("panel-mcp-market-config-unavailable"))?;
@@ -328,6 +388,7 @@ fn persist_install(
 async fn reconcile_upsert(
     name: &str,
     config: peri_acp_types::plugin::McpServerConfig,
+    project_shadowed: bool,
 ) -> Result<(), String> {
     let client = ACP_CLIENT_HANDLE
         .get()
@@ -346,7 +407,7 @@ async fn reconcile_upsert(
         "target": {
             "kind": "upsert",
             "config": config,
-            "projectShadowed": false,
+            "projectShadowed": project_shadowed,
         }
     });
     let response = client

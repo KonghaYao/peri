@@ -23,9 +23,6 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// 建连超时：短于总超时，区分 DNS/TLS 卡住与慢响应。
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 最大重定向次数。§11：校验重定向并防止循环；目录响应不应深跳。
-pub const MAX_REDIRECTS: usize = 3;
-
 /// 响应体上限（2 MiB）。§11：限制不可信目录内容体积，避免内存膨胀。
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -67,7 +64,7 @@ impl RegistryClient {
         Self::new(OFFICIAL_BASE_URL)
     }
 
-    /// 按基址构造；应用超时、重定向上限，且不附加任何凭据头。
+    /// 按基址构造；应用超时、禁用重定向跟随，且不附加任何凭据头。
     pub fn new(base_url: &str) -> Result<Self, RegistryClientError> {
         let http = build_default_http_client()?;
         Self::with_http_client(base_url, http)
@@ -233,11 +230,14 @@ fn build_default_http_client() -> Result<reqwest::Client, RegistryClientError> {
         HeaderValue::from_static("application/json"),
     );
 
+    // 与其它 Peri 出站客户端一致：不跟随重定向。基址已通过
+    // `ensure_source_transport_policy`（HTTPS / 回环 HTTP）；跟随 30x 会绕过该策略
+    //（例如 HTTPS → 非回环 http，含链路本地 / metadata）。
     reqwest::Client::builder()
         .default_headers(headers)
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| RegistryClientError::Transport(e.to_string()))
 }

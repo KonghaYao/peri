@@ -154,6 +154,54 @@ fn convert_fixture_without_network() {
 
 #[tokio::test]
 #[serial]
+async fn install_rejects_reserved_and_duplicate_local_names() {
+    let _home = IsolatedConfigHome::enter();
+    _home.write_settings(r#"{"config":{"active_alias":"sonnet"}}"#);
+    let json = fixture("design_npm_detail.json");
+
+    let reserved = install_from_detail_json(
+        &json,
+        "https://registry.example.org",
+        Some("peri"),
+        true,
+        &DisconnectedRuntime,
+    )
+    .await
+    .expect_err("builtin reserved name must fail");
+    assert!(
+        reserved.to_string().to_ascii_lowercase().contains("reserved")
+            || reserved.to_string().contains("peri"),
+        "unexpected error: {reserved}"
+    );
+
+    let first = install_from_detail_json(
+        &json,
+        "https://registry.example.org",
+        Some("search"),
+        true,
+        &DisconnectedRuntime,
+    )
+    .await
+    .expect("first install");
+    assert_eq!(first, "search");
+
+    let dup = install_from_detail_json(
+        &json,
+        "https://registry.example.org",
+        Some("search"),
+        true,
+        &DisconnectedRuntime,
+    )
+    .await
+    .expect_err("duplicate local name must fail");
+    assert!(
+        dup.to_string().contains("already exists"),
+        "unexpected error: {dup}"
+    );
+}
+
+#[tokio::test]
+#[serial]
 async fn tempfile_install_uninstall_roundtrip() {
     let _home = IsolatedConfigHome::enter();
     // 空 settings：首次写入应创建 nested mcpServers。

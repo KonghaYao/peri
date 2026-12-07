@@ -255,6 +255,50 @@ fn install_rejects_duplicate_name() {
 }
 
 #[test]
+fn install_rejects_reserved_builtin_name() {
+    let original = json!({"config": {}});
+    let mut document = original.clone();
+    let error = apply_server_change(
+        &mut document,
+        &GlobalMcpServerChange::Install {
+            name: "peri".into(),
+            config: stdio_server("npx"),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, ConfigurationError::InvalidInput { .. }));
+    assert_eq!(document, original);
+    // ASCII 大小写折叠：目录末段 `Peri` 也不能写入。
+    let mut document = original.clone();
+    let error = apply_server_change(
+        &mut document,
+        &GlobalMcpServerChange::Install {
+            name: "Peri".into(),
+            config: stdio_server("npx"),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, ConfigurationError::InvalidInput { .. }));
+    assert_eq!(document, original);
+}
+
+#[test]
+fn install_rejects_shell_unsafe_instance_name() {
+    let original = json!({"config": {}});
+    let mut document = original.clone();
+    let error = apply_server_change(
+        &mut document,
+        &GlobalMcpServerChange::Install {
+            name: "search;id".into(),
+            config: stdio_server("npx"),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, ConfigurationError::InvalidInput { .. }));
+    assert_eq!(document, original);
+}
+
+#[test]
 fn inspect_presence_matrix() {
     assert_eq!(
         inspect_servers_presence(&json!({})).unwrap(),

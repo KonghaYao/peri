@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use peri_acp_types::builtin_mcp::v5::is_reserved_server_name_ignore_ascii_case;
 use peri_acp_types::plugin::{ConfigSource, McpServerConfig};
 use serde_json::{json, Map, Value};
 
@@ -13,6 +14,37 @@ use crate::mcp_registries::{
     OFFICIAL_MCP_REGISTRY_URL,
 };
 use crate::system::{ConfigurationError, SourceIdentity};
+
+/// 全局 MCP 实例名：ASCII 字母数字 / `_` / `-`，且不得占用 builtin 保留名。
+///
+/// Market / CLI / `apply_global_mcp_server` 共用；目录派生名在落盘前必须过这一关。
+pub fn validate_global_mcp_instance_name(name: &str) -> Result<(), ConfigurationError> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    {
+        return Err(ConfigurationError::InvalidInput {
+            source_identity: SourceIdentity::GlobalFile,
+            domain: "config.mcpServers",
+            cause: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid MCP server name '{name}' (use ASCII alphanumeric, _ or -)"),
+            )),
+        });
+    }
+    if is_reserved_server_name_ignore_ascii_case(name) {
+        return Err(ConfigurationError::InvalidInput {
+            source_identity: SourceIdentity::GlobalFile,
+            domain: "config.mcpServers",
+            cause: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("MCP server name '{name}' is reserved"),
+            )),
+        });
+    }
+    Ok(())
+}
 
 /// 全局 `mcpServers` 落盘布局（解析前两处候选均须合法）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,6 +265,14 @@ pub fn apply_server_change(
     document: &mut Value,
     change: &GlobalMcpServerChange,
 ) -> Result<GlobalMcpServerPreview, ConfigurationError> {
+    // 名称闸门先于任何树改写，避免拒绝时留下空 `config.mcpServers`。
+    match change {
+        GlobalMcpServerChange::Install { name, .. } | GlobalMcpServerChange::Update { name, .. } => {
+            validate_global_mcp_instance_name(name)?;
+        }
+        GlobalMcpServerChange::Uninstall { .. } => {}
+    }
+
     let presence_before = inspect_servers_presence(document)?;
     let migrates_top_level_to_nested =
         presence_before == GlobalMcpServersPresence::TopLevelOnly;

@@ -367,6 +367,31 @@ fn official_client_defaults_to_https_base() {
     assert_eq!(client.base_url(), OFFICIAL_BASE_URL);
 }
 
+/// 默认客户端不得跟随重定向：否则 HTTPS/回环基址校验会被 30x 到非回环 http 绕过。
+#[tokio::test]
+async fn default_client_rejects_redirect_to_non_loopback_http() {
+    let path = list_path(30);
+    let mut routes = HashMap::new();
+    let mut redirect = StubResponse::status_body(302, "");
+    redirect.headers.push((
+        "Location".into(),
+        "http://example.invalid/v0.1/servers?version=latest&limit=30".into(),
+    ));
+    routes.insert(path, redirect);
+    let mock = MockRegistry::start(routes).await;
+
+    // 使用默认出站策略（Policy::none），不是测试里宽松的 Client::new()。
+    let client = RegistryClient::new(&mock.base_url).expect("loopback HTTP base allowed");
+    let err = client.list_latest(None).await.expect_err("redirect must not be followed");
+    match err {
+        RegistryClientError::UnexpectedStatus { status: 302, .. }
+        | RegistryClientError::RedirectLimit => {}
+        other => panic!("expected unfollowed 302 / redirect refusal, got {other:?}"),
+    }
+    // 仅应命中 mock 一次；evil Location 主机不得被请求。
+    assert_eq!(mock.requests.lock().await.len(), 1);
+}
+
 #[test]
 fn parse_retry_after_seconds() {
     let mut headers = reqwest::header::HeaderMap::new();

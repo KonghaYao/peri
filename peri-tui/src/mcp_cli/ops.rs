@@ -5,12 +5,12 @@ use std::io::{self, Write};
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
-use peri_acp_types::builtin_mcp::v5::is_reserved_server_name_ignore_ascii_case;
 use peri_acp_types::plugin::{
     ConfigSource, McpRegistryInstallRef, McpRegistryProvenance, McpServerConfig,
 };
 use peri_config::{
-    GlobalMcpServerChange, McpRegistrySourceChange, McpRegistrySourceConfig,
+    validate_global_mcp_instance_name, GlobalMcpServerChange, McpRegistrySourceChange,
+    McpRegistrySourceConfig,
 };
 use peri_mcp_core::registry::{
     convert_server_detail, ConvertError, InstallPlan, RegistryServerDetail,
@@ -874,17 +874,7 @@ fn managed_targets(
 }
 
 fn validate_local_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-    {
-        bail!("invalid local name `{name}` (use ASCII alphanumeric, _ or -)");
-    }
-    if is_reserved_server_name_ignore_ascii_case(name) {
-        bail!("local name `{name}` is reserved");
-    }
-    Ok(())
+    validate_global_mcp_instance_name(name).map_err(|e| anyhow!("{e}"))
 }
 
 fn merge_update(existing: &McpServerConfig, incoming: &McpServerConfig) -> Result<McpServerConfig> {

@@ -9,7 +9,7 @@ mod sources;
 
 pub use client::{
     parse_retry_after, RegistryClient, RegistryDetailResult, RegistryListResult, RegistryRequestId,
-    CONNECT_TIMEOUT, MAX_REDIRECTS, MAX_RESPONSE_BYTES, REQUEST_TIMEOUT,
+    CONNECT_TIMEOUT, MAX_RESPONSE_BYTES, REQUEST_TIMEOUT,
 };
 pub use error::RegistryClientError;
 pub use sources::{

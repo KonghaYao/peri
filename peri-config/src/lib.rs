@@ -15,8 +15,8 @@ mod system;
 pub mod ui;
 
 pub use mcp_global_write::{
-    GlobalMcpServerChange, GlobalMcpServerPreview, GlobalMcpServersPresence,
-    McpRegistrySourceChange,
+    validate_global_mcp_instance_name, GlobalMcpServerChange, GlobalMcpServerPreview,
+    GlobalMcpServersPresence, McpRegistrySourceChange,
 };
 pub use mcp_registries::{
     default_mcp_registries, effective_mcp_registries, is_builtin_registry_alias,
