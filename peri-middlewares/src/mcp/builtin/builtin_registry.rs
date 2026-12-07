@@ -592,6 +592,7 @@ fn apply_v5_single_exit(
                 instance: builtin_mcp::BUILTIN_V5_SERVER_NAME.to_string(),
             }),
             workspace_path: None,
+            allowed_tools: None,
         },
     );
 }
@@ -685,6 +686,7 @@ pub(super) fn builtin_default_entry(instance: &BuiltinMcpInstance) -> McpServerC
             instance: instance.instance.to_string(),
         }),
         workspace_path: None,
+        allowed_tools: None,
     }
 }
 

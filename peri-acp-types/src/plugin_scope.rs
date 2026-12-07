@@ -113,6 +113,7 @@ mod tests {
             defer_loading: None,
             source: None,
             workspace_path: None,
+            allowed_tools: None,
         }
     }
 

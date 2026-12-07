@@ -297,6 +297,43 @@ async fn test_no_catalog_slot_retains_raw_diagnostic_snapshot() {
     );
 }
 
+/// 无目录槽的诊断回退也必须服从会话白名单：被排除的工具名不得经
+/// `mcp/search` / `mcp/list` 泄露给模型。
+#[tokio::test]
+async fn test_no_catalog_slot_fallback_respects_the_session_allowlist() {
+    let pool = make_catalog_pool();
+    let mut config: peri_acp_types::plugin::McpServerConfig =
+        serde_json::from_value(json!({"url": "https://plugin.test/mcp"})).expect("config");
+    config.allowed_tools =
+        peri_acp_types::mcp_tool_policy::ToolAllowlist::parse(&json!(["action"]))
+            .expect("parse")
+            .map(Arc::new);
+    pool.configs
+        .write()
+        .insert("plugin:foo.bar".to_string(), config);
+    let tool = DiscoverMCPTool::new(pool, None);
+
+    assert_eq!(
+        invoke(
+            &tool,
+            "list",
+            json!({"server": "plugin:foo.bar", "domain": "tools"})
+        )
+        .await,
+        json!(["action"]),
+        "diagnostic fallback must not list excluded tool names"
+    );
+    assert_eq!(
+        invoke(&tool, "search", json!({"query": "removed"})).await,
+        json!([]),
+        "search fallback must not match excluded tool names"
+    );
+    assert_eq!(
+        invoke(&tool, "search", json!({"query": "目录专属描述"})).await,
+        json!([{"type": "tool", "server": "plugin:foo.bar", "tool": make_tool("action", "目录专属描述")}])
+    );
+}
+
 struct CatalogState(SharedToolMap);
 
 impl peri_agent::middleware::state::MiddlewareState for CatalogState {

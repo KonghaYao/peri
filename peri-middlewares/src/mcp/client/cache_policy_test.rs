@@ -555,6 +555,7 @@ fn acp_cache_identity_fails_closed_and_excludes_credentials() {
             defer_loading: None,
             workspace_path: None,
             source: None,
+            allowed_tools: None,
         };
         pool.configs.write().insert("acp-srv".to_string(), config);
         pool.cache_origin("acp-srv")

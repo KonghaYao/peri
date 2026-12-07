@@ -303,6 +303,8 @@ pub(crate) fn expand_server_config_with_context(
         system_mcp: config.system_mcp,
         system_mcp_tools: config.system_mcp_tools.clone(),
         system_mcp_timeout: config.system_mcp_timeout,
+        // 会话声明的白名单是运行时绑定（不是模板）：原样复制，展开不得重置。
+        allowed_tools: config.allowed_tools.clone(),
     }
 }
 
@@ -944,6 +946,7 @@ fn test_config() -> McpServerConfig {
         defer_loading: None,
         workspace_path: None,
         source: None,
+        allowed_tools: None,
     }
 }
 

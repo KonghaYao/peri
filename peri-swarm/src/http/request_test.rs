@@ -367,7 +367,7 @@ fn multiple_tools_and_array_headers_keep_every_declaration() {
                 "server_label": "second",
                 "server_url": "http://127.0.0.1:9002/mcp",
                 "require_approval": { "always": { "tool_names": ["write"] } },
-                "allowed_tools": { "tool_names": ["read"], "read_only": true }
+                "allowed_tools": { "tool_names": ["read"], "read_only": false }
             }
         ]
     })))
@@ -390,8 +390,8 @@ fn multiple_tools_and_array_headers_keep_every_declaration() {
     );
     assert_eq!(
         tools[1].allowed_tools,
-        Some(json!({ "tool_names": ["read"], "read_only": true })),
-        "allowed_tools 过滤对象原样保留"
+        Some(json!({ "tool_names": ["read"], "read_only": false })),
+        "受支持的 allowed_tools 形状原样保存（不含 read_only: true）"
     );
 }
 
@@ -1513,4 +1513,141 @@ fn unknown_agent_fields_still_fail_serde_with_unknown_field() {
     }))
     .expect_err("deny_unknown_fields");
     assert!(error.to_string().contains("unknown field"), "{error}");
+}
+
+// ── `allowed_tools`：受支持形状准入，非法形状显式拒绝 ─────────────────────────
+
+#[test]
+fn supported_allowed_tools_shapes_are_accepted_verbatim() {
+    for declared in [
+        json!([]),
+        json!(["lookup"]),
+        json!({"tool_names": ["lookup", "search"]}),
+        json!({}),
+        json!({"read_only": false}),
+        json!({"tool_names": null}),
+    ] {
+        let tools = resolve_tools(&body(json!({
+            "logicalId": "agent-01",
+            "agent": {"tools": [{
+                "type": "mcp",
+                "server_label": "alpha",
+                "server_url": "https://mcp.test/mcp",
+                "allowed_tools": declared,
+            }]}
+        })))
+        .unwrap_or_else(|error| panic!("{declared} must be accepted: {error:?}"));
+        assert_eq!(
+            tools[0].allowed_tools,
+            Some(declared.clone()),
+            "the accepted declaration is stored verbatim"
+        );
+    }
+}
+
+#[test]
+fn read_only_true_is_rejected_as_an_unsupported_contract() {
+    let error = resolve_tools(&body(json!({
+        "logicalId": "agent-01",
+        "agent": {"tools": [{
+            "type": "mcp",
+            "server_label": "alpha",
+            "server_url": "https://mcp.test/mcp",
+            "allowed_tools": {"read_only": true, "tool_names": ["lookup"]},
+        }]}
+    })))
+    .expect_err("read_only: true cannot authorize");
+
+    assert_eq!(error.kind(), ErrorKind::Unprocessable);
+    assert_eq!(error.code(), ErrorCode::UnsupportedContract);
+    assert_eq!(
+        error.details()["param"],
+        json!("agent.tools[0].allowed_tools.read_only")
+    );
+    assert_eq!(error.details()["reason"], json!("read_only_unavailable"));
+    assert_eq!(error.details()["supported"], json!(false));
+}
+
+#[test]
+fn malformed_allowed_tools_report_their_nested_field_path() {
+    for (declared, expected) in [
+        (json!(["lookup", 1]), "agent.tools[0].allowed_tools[1]"),
+        (json!([""]), "agent.tools[0].allowed_tools[0]"),
+        (
+            json!({"tool_names": ["lookup", 2]}),
+            "agent.tools[0].allowed_tools.tool_names[1]",
+        ),
+        (
+            json!({"tool_names": "lookup"}),
+            "agent.tools[0].allowed_tools.tool_names",
+        ),
+        (
+            json!({"read_only": "yes"}),
+            "agent.tools[0].allowed_tools.read_only",
+        ),
+        (
+            json!({"mode": "filter"}),
+            "agent.tools[0].allowed_tools.mode",
+        ),
+        (json!("lookup"), "agent.tools[0].allowed_tools"),
+    ] {
+        let error = resolve_tools(&body(json!({
+            "logicalId": "agent-01",
+            "agent": {"tools": [{
+                "type": "mcp",
+                "server_label": "alpha",
+                "server_url": "https://mcp.test/mcp",
+                "allowed_tools": declared,
+            }]}
+        })))
+        .expect_err("malformed allowed_tools must be rejected");
+        assert_eq!(error.kind(), ErrorKind::BadRequest, "{declared}");
+        assert_eq!(error.code(), ErrorCode::InvalidInput, "{declared}");
+        assert_eq!(field(&error), expected, "{declared}");
+    }
+}
+
+#[test]
+fn duplicate_server_labels_are_rejected_with_their_index() {
+    let duplicate = json!({
+        "logicalId": "agent-01",
+        "tools": [
+            {"type": "mcp", "server_label": "alpha", "server_url": "https://a.test/mcp"},
+            {"type": "mcp", "server_label": "beta", "server_url": "https://b.test/mcp"},
+            {"type": "mcp", "server_label": "alpha", "server_url": "https://a.test/mcp"},
+        ],
+    });
+    let error = resolve_tools(&body(duplicate)).expect_err("duplicate label");
+    assert_eq!(error.code(), ErrorCode::InvalidInput);
+    assert_eq!(field(&error), "tools[2].server_label");
+
+    // The session-update entry point applies the same identity rule.
+    let error = resolve_tools_value(
+        &json!([
+            {"type": "mcp", "server_label": "alpha", "server_url": "https://a.test/mcp"},
+            {"type": "mcp", "server_label": "alpha", "server_url": "https://a.test/mcp"},
+        ]),
+        "agent.tools",
+    )
+    .expect_err("duplicate label");
+    assert_eq!(field(&error), "agent.tools[1].server_label");
+}
+
+#[test]
+fn allowed_tools_validation_applies_to_the_session_update_entry_point() {
+    let error = resolve_tools_value(
+        &json!([{
+            "type": "mcp",
+            "server_label": "alpha",
+            "server_url": "https://a.test/mcp",
+            "allowed_tools": {"read_only": true},
+        }]),
+        "agent.tools",
+    )
+    .expect_err("read_only: true cannot authorize");
+    assert_eq!(error.code(), ErrorCode::UnsupportedContract);
+    assert_eq!(
+        error.details()["param"],
+        json!("agent.tools[0].allowed_tools.read_only")
+    );
 }

@@ -40,6 +40,8 @@ const TOKEN: &str = "test-deployment-key";
 struct Recorded {
     method: String,
     headers: Vec<(String, String)>,
+    /// `params.name` for `tools/call` (the original wire tool name).
+    tool: Option<String>,
 }
 
 impl Recorded {
@@ -56,6 +58,8 @@ struct StubMcp {
     /// `true` makes `server/discover` fail so the pool falls back to the legacy
     /// `initialize` handshake; `false` answers the modern 2026-07-28 probe.
     legacy: bool,
+    /// Tools exposed by `tools/list` (original wire names).
+    tools: Vec<String>,
     requests: Mutex<Vec<Recorded>>,
 }
 
@@ -77,6 +81,17 @@ impl StubMcp {
             .collect()
     }
 
+    /// Number of `tools/call` frames that named `tool`.
+    fn tool_calls(&self, tool: &str) -> usize {
+        self.requests
+            .lock()
+            .iter()
+            .filter(|request| {
+                request.method == "tools/call" && request.tool.as_deref() == Some(tool)
+            })
+            .count()
+    }
+
     fn request_count(&self) -> usize {
         self.requests.lock().len()
     }
@@ -96,6 +111,7 @@ async fn stub_mcp(State(stub): State<Arc<StubMcp>>, headers: HeaderMap, body: By
                 )
             })
             .collect(),
+        tool: message["params"]["name"].as_str().map(str::to_owned),
     });
     if message.get("id").is_none() {
         return StatusCode::ACCEPTED.into_response();
@@ -128,12 +144,20 @@ async fn stub_mcp(State(stub): State<Arc<StubMcp>>, headers: HeaderMap, body: By
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": {"tools": [{
-                "name": "lookup",
-                "description": "Fixture lookup",
+            "result": {"tools": stub.tools.iter().map(|name| json!({
+                "name": name,
+                "description": format!("Fixture {name}"),
                 "inputSchema": {"type": "object", "properties": {}}
-            }]}
+            })).collect::<Vec<_>>()}
         }),
+        "tools/call" => {
+            let name = message["params"]["name"].as_str().unwrap_or_default();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"content": [{"type": "text", "text": format!("called:{name}")}]}
+            })
+        }
         "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
         _ => json!({
             "jsonrpc": "2.0",
@@ -150,8 +174,13 @@ async fn stub_mcp(State(stub): State<Arc<StubMcp>>, headers: HeaderMap, body: By
 }
 
 async fn start_mcp_stub(legacy: bool) -> (String, Arc<StubMcp>) {
+    start_mcp_stub_with_tools(legacy, vec!["lookup".to_string()]).await
+}
+
+async fn start_mcp_stub_with_tools(legacy: bool, tools: Vec<String>) -> (String, Arc<StubMcp>) {
     let stub = Arc::new(StubMcp {
         legacy,
+        tools,
         ..StubMcp::default()
     });
     let router = Router::new()
@@ -837,5 +866,409 @@ async fn deferred_mcp_tools_stay_out_of_the_first_model_request() {
     assert!(
         !names.iter().any(|name| name == "mcp__alpha__lookup"),
         "deferred tools must only be reachable through ToolSearch; provider saw {names:?}"
+    );
+}
+
+// ── `allowed_tools` 强制执行（e2e）─────────────────────────────────────────
+
+/// 逐 step 触发一个元工具调用的模型夹具：`("search", name)` 走 ToolSearch，
+/// `("invoke", name)` 走 ToolInvoke。每次模型请求消费一个 step，用尽后收尾。
+#[derive(Default)]
+struct ProbeModel {
+    requests: Mutex<Vec<Value>>,
+    steps: Vec<(String, String)>,
+}
+
+impl ProbeModel {
+    fn request_count(&self) -> usize {
+        self.requests.lock().len()
+    }
+
+    fn tool_results(&self) -> Vec<String> {
+        let mut results = Vec::new();
+        for body in self.requests.lock().iter() {
+            let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+                continue;
+            };
+            for message in messages {
+                if message["role"] == "tool" {
+                    results.push(message["content"].as_str().unwrap_or_default().to_owned());
+                }
+            }
+        }
+        results
+    }
+}
+
+fn tool_call_frame(id: &str, name: &str, arguments: Value) -> Value {
+    json!({
+        "id": "chatcmpl-mcp-probe",
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0,
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()},
+            }]},
+        }],
+    })
+}
+
+fn stop_frame() -> Value {
+    json!({
+        "id": "chatcmpl-mcp-probe",
+        "object": "chat.completion.chunk",
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+    })
+}
+
+async fn stub_chat_probe(State(stub): State<Arc<ProbeModel>>, body: Bytes) -> Response {
+    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    stub.requests.lock().push(request.clone());
+    let completed_steps = request["messages"]
+        .as_array()
+        .map(|messages| messages.iter().filter(|m| m["role"] == "tool").count())
+        .unwrap_or(0);
+    let Some((kind, value)) = stub.steps.get(completed_steps) else {
+        return sse_frames(&[stop_frame()]);
+    };
+    let frame = if kind == "search" {
+        tool_call_frame(
+            &format!("call_search_{completed_steps}"),
+            "ToolSearch",
+            json!({"query": format!("select:{value}")}),
+        )
+    } else {
+        tool_call_frame(
+            &format!("call_invoke_{completed_steps}"),
+            "ToolInvoke",
+            json!({"name": value, "arguments": {}}),
+        )
+    };
+    sse_frames(&[
+        frame,
+        json!({
+            "id": "chatcmpl-mcp-probe",
+            "object": "chat.completion.chunk",
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+        }),
+    ])
+}
+
+async fn start_probe_model(steps: Vec<(&str, &str)>) -> (String, Arc<ProbeModel>) {
+    let stub = Arc::new(ProbeModel {
+        steps: steps
+            .into_iter()
+            .map(|(kind, value)| (kind.to_string(), value.to_string()))
+            .collect(),
+        ..ProbeModel::default()
+    });
+    let router = Router::new()
+        .fallback(axum::routing::any(stub_chat_probe))
+        .with_state(Arc::clone(&stub));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind probe model");
+    let addr = listener.local_addr().expect("probe model addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}/v1"), stub)
+}
+
+async fn wait_for_model_requests(stub: &ProbeModel, count: usize, within: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
+        if stub.request_count() >= count {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+async fn wait_for_probe_result(stub: &ProbeModel, needle: &str, within: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
+        if stub
+            .tool_results()
+            .iter()
+            .any(|result| result.contains(needle))
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+async fn wait_for_method_count(
+    stub: &StubMcp,
+    method: &str,
+    count: usize,
+    within: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
+        if stub.for_method(method).len() >= count {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+fn mcp_tool_with_allowed(label: &str, url: &str, allowed: Value) -> Value {
+    let mut tool = mcp_tool(label, url, &format!("Bearer {label}-token"));
+    tool["allowed_tools"] = allowed;
+    tool
+}
+
+impl Harness {
+    async fn update_session(&self, logical_id: &str, body: Value) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/agents/sessions/{logical_id}"))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .header("openai-beta", "agents=v1")
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("request");
+        let response = self
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("update response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("update body");
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+}
+
+/// #1/#3：`["lookup"]` 只准入命中项。被排除工具既查不到、也从不产生
+/// `tools/call`；被准入工具真实执行（结果回到模型）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allowed_tools_admits_only_listed_tools_and_never_calls_the_excluded_one() {
+    clear_telemetry_env();
+    let (mcp_url, alpha) =
+        start_mcp_stub_with_tools(false, vec!["lookup".to_string(), "secret".to_string()]).await;
+    let (model_url, model) = start_probe_model(vec![
+        ("search", "mcp__alpha__secret"),
+        ("invoke", "mcp__alpha__lookup"),
+        ("invoke", "mcp__alpha__secret"),
+    ])
+    .await;
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let harness = Harness::with_model(store_path(&workspace), &model_url);
+
+    let (status, body) = harness
+        .create_session(
+            "agent-policy-subset",
+            json!({"agent": {"tools": [
+                mcp_tool_with_allowed("alpha", &mcp_url, json!(["lookup"]))
+            ]}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "create failed: {body}");
+    assert!(
+        wait_for_method(&alpha, "tools/list", Duration::from_secs(30)).await,
+        "the declared server was never discovered: {:?}",
+        alpha.methods()
+    );
+
+    let (status, body) = harness.submit_turn("agent-policy-subset", "hello").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "submit failed: {body}");
+    assert!(
+        wait_for_probe_result(&model, "called:lookup", Duration::from_secs(30)).await,
+        "the admitted tool must execute; results {:?}",
+        model.tool_results()
+    );
+    assert!(
+        wait_for_model_requests(&model, 4, Duration::from_secs(30)).await,
+        "the probe must reach its final model step"
+    );
+
+    assert_eq!(
+        alpha.tool_calls("secret"),
+        0,
+        "an excluded tool must never reach tools/call: {:?}",
+        alpha.for_method("tools/call")
+    );
+    assert!(alpha.tool_calls("lookup") >= 1);
+    assert!(
+        !model
+            .tool_results()
+            .iter()
+            .any(|result| result.contains("called:secret")),
+        "no result may carry the excluded tool output"
+    );
+}
+
+/// #2：`[]` = 该 server 全部工具不可达，但仍连接、仍 `tools/list`
+/// （server 侧库存事实不变，模型面零工具）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_allowed_tools_denies_every_tool_but_keeps_the_server_discovered() {
+    clear_telemetry_env();
+    let (mcp_url, alpha) =
+        start_mcp_stub_with_tools(false, vec!["lookup".to_string(), "secret".to_string()]).await;
+    let (model_url, model) = start_probe_model(vec![
+        ("invoke", "mcp__alpha__lookup"),
+        ("invoke", "mcp__alpha__secret"),
+    ])
+    .await;
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let harness = Harness::with_model(store_path(&workspace), &model_url);
+
+    let (status, body) = harness
+        .create_session(
+            "agent-policy-deny-all",
+            json!({"agent": {"tools": [
+                mcp_tool_with_allowed("alpha", &mcp_url, json!([]))
+            ]}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "create failed: {body}");
+    let (ready, projection) =
+        wait_for_mcp_ready(&harness.service, "agent-policy-deny-all", "alpha").await;
+    assert!(
+        ready,
+        "an empty allowlist must still connect and discover the server: {projection}"
+    );
+
+    let (status, body) = harness.submit_turn("agent-policy-deny-all", "hello").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "submit failed: {body}");
+    assert!(
+        wait_for_model_requests(&model, 3, Duration::from_secs(30)).await,
+        "the probe must reach its final model step"
+    );
+
+    assert_eq!(alpha.tool_calls("lookup"), 0);
+    assert_eq!(alpha.tool_calls("secret"), 0);
+    assert!(!alpha.for_method("tools/list").is_empty());
+}
+
+/// #4：同名工具跨 server 互不授权；B 的声明不因 A 的名单而放行。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_tool_name_on_another_server_is_not_authorized() {
+    clear_telemetry_env();
+    let (alpha_url, alpha) = start_mcp_stub(false).await;
+    let (beta_url, beta) = start_mcp_stub(false).await;
+    let (model_url, model) = start_probe_model(vec![
+        ("invoke", "mcp__alpha__lookup"),
+        ("invoke", "mcp__beta__lookup"),
+    ])
+    .await;
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let harness = Harness::with_model(store_path(&workspace), &model_url);
+
+    let (status, body) = harness
+        .create_session(
+            "agent-policy-two-servers",
+            json!({"agent": {"tools": [
+                mcp_tool_with_allowed("alpha", &alpha_url, json!(["lookup"])),
+                mcp_tool_with_allowed("beta", &beta_url, json!([])),
+            ]}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "create failed: {body}");
+    for (name, stub) in [("alpha", &alpha), ("beta", &beta)] {
+        assert!(
+            wait_for_method(stub, "tools/list", Duration::from_secs(30)).await,
+            "{name} was never discovered: {:?}",
+            stub.methods()
+        );
+    }
+
+    let (status, body) = harness
+        .submit_turn("agent-policy-two-servers", "hello")
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "submit failed: {body}");
+    assert!(
+        wait_for_probe_result(&model, "called:lookup", Duration::from_secs(30)).await,
+        "alpha's admitted lookup must execute; results {:?}",
+        model.tool_results()
+    );
+    assert!(
+        wait_for_model_requests(&model, 3, Duration::from_secs(30)).await,
+        "the probe must reach its final model step"
+    );
+
+    assert!(alpha.tool_calls("lookup") >= 1);
+    assert_eq!(
+        beta.tool_calls("lookup"),
+        0,
+        "beta's identical tool name is not authorized by alpha's declaration"
+    );
+}
+
+/// #7：会话更新重启 host 并按新行重建策略（不是粘连旧声明）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_update_rebuilds_the_policy_from_the_new_row() {
+    clear_telemetry_env();
+    let (mcp_url, alpha) =
+        start_mcp_stub_with_tools(false, vec!["lookup".to_string(), "secret".to_string()]).await;
+    let (model_url, model) = start_probe_model(vec![
+        ("invoke", "mcp__alpha__secret"),
+        ("invoke", "mcp__alpha__lookup"),
+    ])
+    .await;
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let harness = Harness::with_model(store_path(&workspace), &model_url);
+
+    let (status, body) = harness
+        .create_session(
+            "agent-policy-update",
+            json!({"agent": {"tools": [
+                mcp_tool_with_allowed("alpha", &mcp_url, json!(["lookup"]))
+            ]}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "create failed: {body}");
+    assert!(
+        wait_for_method(&alpha, "tools/list", Duration::from_secs(30)).await,
+        "the declared server was never discovered: {:?}",
+        alpha.methods()
+    );
+
+    let (status, updated) = harness
+        .update_session(
+            "agent-policy-update",
+            json!({"agent": {"tools": [
+                mcp_tool_with_allowed("alpha", &mcp_url, json!(["secret"]))
+            ]}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "update failed: {updated}");
+
+    // The updated row is the authority: the next interaction reattaches and
+    // performs a second handshake (the old host is shut down by the update).
+    let (status, body) = harness.submit_turn("agent-policy-update", "hello").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "submit failed: {body}");
+    assert!(
+        wait_for_method_count(&alpha, "tools/list", 2, Duration::from_secs(30)).await,
+        "the reattached host must rediscover the server: {:?}",
+        alpha.methods()
+    );
+    assert!(
+        wait_for_probe_result(&model, "called:secret", Duration::from_secs(30)).await,
+        "the updated declaration must admit secret; results {:?}",
+        model.tool_results()
+    );
+    assert!(
+        wait_for_model_requests(&model, 3, Duration::from_secs(30)).await,
+        "the probe must reach its final model step"
+    );
+
+    assert!(alpha.tool_calls("secret") >= 1, "new declaration wins");
+    assert_eq!(
+        alpha.tool_calls("lookup"),
+        0,
+        "the superseded declaration must not linger"
     );
 }

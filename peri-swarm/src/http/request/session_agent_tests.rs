@@ -254,12 +254,15 @@ fn allowed_tools_are_forwarded_on_create_and_update() {
             "type": "mcp",
             "server_label": "deepwiki",
             "server_url": "https://mcp.example.test/mcp",
-            "allowed_tools": {"mode": "filter"}
+            "allowed_tools": {"tool_names": ["read"], "read_only": false}
         }]}
     })))
-    .expect("update forwards the historical declaration");
+    .expect("update forwards the supported object declaration");
     let tools = command.mcp_tools.expect("replacement");
-    assert_eq!(tools[0].allowed_tools, Some(json!({"mode": "filter"})));
+    assert_eq!(
+        tools[0].allowed_tools,
+        Some(json!({"tool_names": ["read"], "read_only": false}))
+    );
 }
 
 #[test]

@@ -297,6 +297,55 @@ fn no_declaration_keeps_session_new_without_the_mcp_servers_key() {
     );
 }
 
+// ── 历史行的 `allowed_tools`：可解释则原样转发，否则 fail-closed 降级 ──────────
+
+fn params_for_one_tool(allowed_tools: Value) -> Value {
+    let mut spec = McpToolSpec::new("alpha", "https://mcp.example.test/mcp");
+    spec.allowed_tools = Some(allowed_tools);
+    session_new_params("/tmp/ws", json!({}), None, &[spec])
+}
+
+#[test]
+fn interpretable_stored_allowed_tools_are_forwarded_verbatim() {
+    for declared in [
+        json!([]),
+        json!(["lookup", "search"]),
+        json!({"tool_names": ["lookup"]}),
+        json!({}),
+        json!({"read_only": false}),
+    ] {
+        let params = params_for_one_tool(declared.clone());
+        assert_eq!(
+            params["mcpServers"][0]["_meta"][META_ALLOWED_TOOLS], declared,
+            "stored declarations are forwarded byte-faithfully"
+        );
+    }
+}
+
+#[test]
+fn uninterpretable_stored_allowed_tools_fall_back_to_an_empty_list() {
+    for declared in [
+        json!({"mode": "filter"}),
+        json!({"read_only": true}),
+        json!("read"),
+        json!(["lookup", 1]),
+    ] {
+        let tool = {
+            let mut spec = McpToolSpec::new("alpha", "https://mcp.example.test/mcp");
+            spec.allowed_tools = Some(declared.clone());
+            spec
+        };
+        // The row itself is never rewritten: only the forwarded value degrades.
+        assert_eq!(tool.allowed_tools.as_ref(), Some(&declared));
+        let params = session_new_params("/tmp/ws", json!({}), None, &[tool]);
+        assert_eq!(
+            params["mcpServers"][0]["_meta"][META_ALLOWED_TOOLS],
+            json!([]),
+            "an uninterpretable stored declaration must fail closed: {declared}"
+        );
+    }
+}
+
 #[test]
 fn workspace_binding_becomes_the_first_single_http_server() {
     let binding = SandboxMcpBinding {
