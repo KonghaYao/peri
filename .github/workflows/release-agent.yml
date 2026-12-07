@@ -33,7 +33,9 @@ jobs:
                       target: aarch64-unknown-linux-gnu
                       platform: linux-aarch64
                       ext: ""
-                    - os: macos-latest
+                    # macos-latest 已切到 arm64；x86_64 固定到 Intel 池，避免两个
+                    # macOS 目标争抢同一 arm64 runner 时被容量取消。
+                    - os: macos-15-intel
                       target: x86_64-apple-darwin
                       platform: macos-x86_64
                       ext: ""
