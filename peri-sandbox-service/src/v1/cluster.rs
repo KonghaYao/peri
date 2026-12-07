@@ -360,15 +360,21 @@ impl Controller {
 
     /// Mark sticky placement closed. Locality is not moved to another worker.
     async fn retire_sticky(&self, id: &str) -> Result<(), Problem> {
-        sqlx::query("UPDATE placement SET pending = NULL, retired = 1 WHERE id = ? AND retired = 0")
-            .bind(id)
-            .execute(&self.database)
-            .await
-            .map_err(Problem::internal)?;
+        sqlx::query(
+            "UPDATE placement SET pending = NULL, retired = 1 WHERE id = ? AND retired = 0",
+        )
+        .bind(id)
+        .execute(&self.database)
+        .await
+        .map_err(Problem::internal)?;
         Ok(())
     }
 
     /// Resolve the sticky executor or fail-close when it is gone / unreachable.
+    ///
+    /// `result_large_err`：错误分支就是已经构造好的 fail-close HTTP 响应，
+    /// 调用方直接返回它；boxing 只会给热点路径增加一次分配。
+    #[allow(clippy::result_large_err)]
     async fn sticky_node(
         &self,
         id: &str,
@@ -474,10 +480,7 @@ impl Controller {
                     .map_err(Problem::internal)?;
             }
         }
-        let (node, identity) = match self
-            .sticky_node(id, &placement, kind, &parts.method)
-            .await
-        {
+        let (node, identity) = match self.sticky_node(id, &placement, kind, &parts.method).await {
             Ok(resolved) => resolved,
             Err(closed) => return closed,
         };

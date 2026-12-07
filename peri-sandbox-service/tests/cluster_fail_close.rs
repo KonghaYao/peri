@@ -99,11 +99,7 @@ async fn worker_sandbox(
 
 async fn spawn_worker(
     state: WorkerState,
-) -> (
-    SocketAddr,
-    oneshot::Sender<()>,
-    tokio::task::JoinHandle<()>,
-) {
+) -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
     let app = Router::new()
         .route("/internal/v1/node", get(worker_node))
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
@@ -123,19 +119,11 @@ async fn spawn_worker(
     (addr, shutdown_tx, handle)
 }
 
-async fn controller_call(
-    app: &Router,
-    method: Method,
-    path: &str,
-    body: &'static str,
-) -> Response {
+async fn controller_call(app: &Router, method: Method, path: &str, body: &'static str) -> Response {
     let request = Request::builder()
         .method(method)
         .uri(path)
-        .header(
-            header::AUTHORIZATION,
-            format!("Bearer {CONTROLLER_TOKEN}"),
-        )
+        .header(header::AUTHORIZATION, format!("Bearer {CONTROLLER_TOKEN}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body))
         .unwrap();

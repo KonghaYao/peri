@@ -124,9 +124,7 @@ impl MessageQueue {
     async fn push_inline_for_sync(&self, message: QueuedMessage) {
         let id = message.id();
         let is_user_input = message.source == MessageSource::UserInput;
-        self.enqueue_inline(message)
-            .await
-            .expect("test MQ enqueue");
+        self.enqueue_inline(message).await.expect("test MQ enqueue");
         if is_user_input {
             let mut selection = self.inner.send_selection.lock();
             if !selection.contains(&id) {
@@ -144,9 +142,7 @@ impl MessageQueue {
     pub fn enqueue_batch_sync(&self, messages: Vec<QueuedMessage>) -> Vec<MqEnqueueOutcome> {
         messages
             .into_iter()
-            .map(|message| {
-                ready_only(self.enqueue_inline(message)).expect("test MQ enqueue")
-            })
+            .map(|message| ready_only(self.enqueue_inline(message)).expect("test MQ enqueue"))
             .collect()
     }
 
