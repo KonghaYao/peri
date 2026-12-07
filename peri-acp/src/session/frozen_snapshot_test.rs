@@ -26,6 +26,8 @@ fn make_frozen() -> FrozenSessionData {
             section_overrides,
             disabled_middlewares,
             built_in_subagents_enabled: false,
+            session_title_enabled: false,
+            prediction_enabled: false,
         },
         // beta flag 冻结值：随快照持久化，恢复后不重读配置（用合成 id 锁往返语义）。
         beta_flags: peri_acp_types::beta_flags::BetaFlags::from_values([(
@@ -70,6 +72,8 @@ fn test_frozen_snapshot_roundtrip_preserves_all_fields() {
     assert_eq!(restored.date(), original.date());
     assert_eq!(restored.language(), original.language());
     assert_eq!(restored.meta_harness(), original.meta_harness());
+    assert!(!restored.meta_harness().session_title_enabled);
+    assert!(!restored.meta_harness().prediction_enabled);
     assert_eq!(
         restored.v2_frozen().builtin_assembly_mode,
         original.v2_frozen().builtin_assembly_mode
@@ -86,6 +90,31 @@ fn test_frozen_snapshot_roundtrip_preserves_all_fields() {
         restored.v2_frozen().environment_prompt,
         original.v2_frozen().environment_prompt
     );
+}
+
+/// 行为策略开关随冻结块往返；缺少这两个键的旧 blob 按默认开启恢复。
+#[test]
+fn test_frozen_snapshot_behavior_policy_switches_roundtrip() {
+    let raw = crate::session::frozen_snapshot::encode_frozen_snapshot(&make_frozen()).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        value["data"]["meta_harness"]["session_title_enabled"],
+        serde_json::json!(false),
+        "新 blob 必须写出自动标题开关"
+    );
+    assert_eq!(
+        value["data"]["meta_harness"]["prediction_enabled"],
+        serde_json::json!(false),
+        "新 blob 必须写出预测开关"
+    );
+
+    let harness = value["data"]["meta_harness"].as_object_mut().unwrap();
+    harness.remove("session_title_enabled");
+    harness.remove("prediction_enabled");
+    let restored =
+        crate::session::frozen_snapshot::decode_frozen_snapshot(&value.to_string()).unwrap();
+    assert!(restored.meta_harness().session_title_enabled);
+    assert!(restored.meta_harness().prediction_enabled);
 }
 
 /// [回归测试] 客户端扩展必须作为 V2 独立字段逐字往返，不混入内部 prompt。
@@ -171,6 +200,15 @@ fn test_frozen_snapshot_v1_without_runtime_env_decodes_as_unavailable() {
     // V1 旧 blob 缺 beta_flags 键 → 空投影（一切按 false），不按当前配置重建。
     assert!(restored.v2_frozen().beta_flags.is_empty());
     assert!(!restored.v2_frozen().beta_flags.is_enabled(SNAPSHOT_FLAG));
+    // 旧 blob 缺行为策略键 → 两者按开关引入前的行为默认开启。
+    assert!(
+        restored.meta_harness().session_title_enabled,
+        "旧冻结块缺键 = 自动标题开启"
+    );
+    assert!(
+        restored.meta_harness().prediction_enabled,
+        "旧冻结块缺键 = 预测开启"
+    );
 }
 
 #[test]

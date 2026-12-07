@@ -22,6 +22,16 @@ pub struct MetaHarnessState {
     /// 默认开启以保持向后兼容；该值在 session 创建时冻结，catalog 与实际
     /// definition fallback 必须共同遵守。
     pub built_in_subagents_enabled: bool,
+    /// 是否允许会话自动标题请求。
+    ///
+    /// 默认开启以保持交互客户端既有行为；该值在 session 创建时冻结，关闭后
+    /// 两条命名入口都不发起模型请求。手动改名不经过该策略。
+    pub session_title_enabled: bool,
+    /// 是否允许下一步预测请求。
+    ///
+    /// 默认开启以保持交互客户端既有行为；该值在 session 创建时冻结，关闭后
+    /// 调度前即短路，不发起预测模型请求。客户端能力只影响通知投递。
+    pub prediction_enabled: bool,
 }
 
 impl Default for MetaHarnessState {
@@ -30,12 +40,18 @@ impl Default for MetaHarnessState {
             section_overrides: HashMap::new(),
             disabled_middlewares: HashSet::new(),
             built_in_subagents_enabled: true,
+            session_title_enabled: true,
+            prediction_enabled: true,
         }
     }
 }
 
 /// MetaHarness 行为策略键；与 section / middleware 键共享配置 map。
 pub const BUILT_IN_SUBAGENTS_KEY: &str = "BuiltInSubagents";
+/// 自动会话标题策略键：`false` 关闭自动命名请求；缺省 / `true` 开启。
+pub const SESSION_TITLE_KEY: &str = "SessionTitle";
+/// 下一步预测策略键：`false` 关闭预测请求；缺省 / `true` 开启。
+pub const PREDICTION_KEY: &str = "Prediction";
 
 /// 迁移期 builtin 旧 MetaHarness 关闭键（**兼容 adapter，M4 删除**）。
 ///
@@ -45,7 +61,7 @@ pub const BUILT_IN_SUBAGENTS_KEY: &str = "BuiltInSubagents";
 ///
 /// - 解析期校验（`peri-config/src/app.rs::validate_meta_harness`）的「已知键」
 ///   集合 = [`SECTION_IDS`] ∪ [`MIDDLEWARE_NAMES`] ∪ 本表 ∪
-///   [`BUILT_IN_SUBAGENTS_KEY`] ∪ v5 能力名；
+///   [`BUILT_IN_SUBAGENTS_KEY`] ∪ [`SESSION_TITLE_KEY`] ∪ [`PREDICTION_KEY`] ∪ v5 能力名；
 /// - 「全部 middleware 关闭」保险丝的判定面 = [`MIDDLEWARE_NAMES`] ∪ 本表 ∪ 能力名。
 pub static BUILTIN_INSTANCE_POLICY_KEYS: LazyLock<Vec<&'static str>> =
     LazyLock::new(|| crate::builtin_mcp::legacy_policy_keys().collect());
@@ -126,6 +142,17 @@ mod tests {
         assert!(state.section_overrides.is_empty());
         assert!(state.disabled_middlewares.is_empty());
         assert!(state.built_in_subagents_enabled);
+        assert!(state.session_title_enabled, "自动标题默认开启");
+        assert!(state.prediction_enabled, "下一步预测默认开启");
+    }
+
+    #[test]
+    fn behavior_policy_keys_are_stable() {
+        assert_eq!(SESSION_TITLE_KEY, "SessionTitle");
+        assert_eq!(PREDICTION_KEY, "Prediction");
+        assert_ne!(SESSION_TITLE_KEY, PREDICTION_KEY);
+        assert_ne!(SESSION_TITLE_KEY, BUILT_IN_SUBAGENTS_KEY);
+        assert_ne!(PREDICTION_KEY, BUILT_IN_SUBAGENTS_KEY);
     }
 
     #[test]

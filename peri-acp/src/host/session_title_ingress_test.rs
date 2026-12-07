@@ -1,6 +1,7 @@
 use super::*;
 use peri_acp_types::messages::MessageContent;
 use peri_acp_types::session::EnqueueUserInputRequest;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const QUESTION: &str = "Investigate the history restore stall";
@@ -170,6 +171,7 @@ async fn late_generated_title_is_rejected_by_an_existing_title() {
         &h.session_id,
         &h.cfg,
         &h.transport,
+        true,
     );
     naming.observe(&MessageContent::text(QUESTION));
     drop(naming);
@@ -263,6 +265,7 @@ async fn session_title_in_flight_cannot_replace_manual_rename() {
         &h.session_id,
         &h.cfg,
         &h.transport,
+        true,
     );
     naming.observe(&MessageContent::text(QUESTION));
     drop(naming);
@@ -306,4 +309,107 @@ async fn session_title_in_flight_cannot_replace_manual_rename() {
             .as_deref(),
         Some(manual)
     );
+}
+
+/// 冻结的 `SessionTitle=false` 在两条 ingress 之前短路：不发模型请求、不落标题；
+/// 之后的配置变化与恢复轮次不重新解释（ARC-FROZEN-001）。手动改名仍可用。
+#[tokio::test]
+async fn session_title_disabled_by_frozen_meta_harness_makes_no_request() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("POST", mockito::Matcher::Any)
+        .with_header("content-type", "text/event-stream")
+        .with_body_from_request(move |req| {
+            let text = if req
+                .utf8_lossy_body()
+                .unwrap()
+                .contains("<session_title_directive>")
+            {
+                counted.fetch_add(1, Ordering::SeqCst);
+                json!({"title": TITLE}).to_string()
+            } else {
+                "done".to_owned()
+            };
+            let frame = json!({"id":"disabled-title", "choices":[{"index":0, "delta":{"content":text}, "finish_reason":"stop"}]});
+            format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()
+        })
+        .create_async()
+        .await;
+    let url = server.url();
+    let h = ActivationHarness::assemble_with_meta_harness(
+        &url,
+        server,
+        mock,
+        Some(HashMap::from([
+            ("SessionTitle".to_string(), false),
+            ("Prediction".to_string(), false),
+        ])),
+    )
+    .await;
+
+    // 会话准入后修改部署配置：冻结值仍是唯一的判据。
+    h.cfg.peri_config.write().config.meta_harness =
+        Some(HashMap::from([("SessionTitle".to_string(), true)]));
+
+    crate::host::dispatch_prompt_turn(
+        json!({"sessionId": h.session_id, "message": {"role": "user", "content": QUESTION}}),
+        crate::host::PromptOrigin::User,
+        None,
+        &h.sessions,
+        &h.locks,
+        &h.transport,
+        &h.cfg,
+        &h.sender,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "关闭后不得发起标题模型请求"
+    );
+    assert!(
+        h.cfg
+            .session_resources
+            .load_session_meta(&h.session_id)
+            .await
+            .unwrap()
+            .title
+            .is_none(),
+        "关闭后不得自动写入标题"
+    );
+    assert!(
+        h.recorded
+            .notifications()
+            .iter()
+            .all(|(_, p)| p["update"]["title"].is_null()),
+        "关闭后不得发布自动标题通知"
+    );
+
+    // 手动命名不走自动标题策略。
+    let manual = "Manual name";
+    crate::host::requests::handle_request(
+        "session/rename",
+        &json!({"sessionId": h.session_id, "title": manual}),
+        &h.cfg,
+        &mut *h.sessions.lock().await,
+        &h.transport,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        h.cfg
+            .session_resources
+            .load_session_meta(&h.session_id)
+            .await
+            .unwrap()
+            .title
+            .as_deref(),
+        Some(manual)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

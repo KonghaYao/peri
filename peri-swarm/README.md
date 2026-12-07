@@ -90,6 +90,12 @@ Vaults 另读 `PERI_SWARM_VAULTS_ENABLED`、`PERI_SWARM_VAULT_KEY_ENV`、
   一致；token 值只在 `run()` 解析一次，不进入 `Debug`、启动日志或错误消息。
 - 沙箱服务自身的完整变量清单见
   [环境变量标准](../docs/standards/environment-variables.md#peri-sandbox-原生执行服务)。
+- 托管会话默认随主轮发起自动标题与下一步预测两个辅助模型请求。开关写在
+  `PERI_SWARM_SETTINGS_JSON`（或注入的 settings）的 `config.meta_harness`：
+  `"SessionTitle": false`、`"Prediction": false` 分别关闭。缺省 / `true` 开启；
+  值在会话准入时冻结，配置改动只影响新会话，旧配置与旧冻结块默认开启。
+  关闭后不产生对应请求，手动命名与主轮执行不受影响。机制见
+  [MetaHarness 设计](../docs/design/03-meta-harness.md)。
 
 相邻进程变量（不是 `peri-swarm` 读取）：
 

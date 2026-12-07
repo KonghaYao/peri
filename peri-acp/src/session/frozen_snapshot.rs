@@ -72,6 +72,16 @@ struct MetaHarnessSnapshotV1 {
     section_overrides: BTreeMap<String, String>,
     disabled_middlewares: BTreeSet<String>,
     built_in_subagents_enabled: bool,
+    /// V1 可选加性字段：旧 blob 缺键 → `true`（开关引入前的行为 = 自动标题开启）。
+    #[serde(default = "default_true")]
+    session_title_enabled: bool,
+    /// V1 可选加性字段：旧 blob 缺键 → `true`（开关引入前的行为 = 预测开启）。
+    #[serde(default = "default_true")]
+    prediction_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// beta flag 冻结值的持久化形状（与 `BetaFlags` 同构；只存已覆盖条目）。
@@ -111,6 +121,8 @@ pub(crate) fn encode_frozen_snapshot(
                 .collect(),
             disabled_middlewares: meta.disabled_middlewares.iter().cloned().collect(),
             built_in_subagents_enabled: meta.built_in_subagents_enabled,
+            session_title_enabled: meta.session_title_enabled,
+            prediction_enabled: meta.prediction_enabled,
         },
         beta_flags: BetaFlagsSnapshotV1 {
             overrides: frozen
@@ -289,6 +301,8 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
             .into_iter()
             .collect::<HashSet<_>>(),
         built_in_subagents_enabled: data.meta_harness.built_in_subagents_enabled,
+        session_title_enabled: data.meta_harness.session_title_enabled,
+        prediction_enabled: data.meta_harness.prediction_enabled,
     };
     // D5：旧快照的覆盖总预算只诊断、不改写（返回值与正文逐字保持）。
     crate::prompt::section_validation::log_override_budget_audit(&meta_harness);
