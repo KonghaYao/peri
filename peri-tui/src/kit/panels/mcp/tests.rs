@@ -14,8 +14,6 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::panel_types::PanelKind;
 
-use peri_tui_components::list::ListViewport;
-
 use ratatui_kit::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -508,11 +506,11 @@ fn detail_button_columns_match_rendered_lines() {
 fn detail_actions_order_and_default_selection() {
     assert_eq!(
         super::detail::detail_actions(&McpServerSummary::default()),
-        vec![DetailAction::Back]
+        vec![DetailAction::OpenDoctor, DetailAction::Back]
     );
     assert_eq!(
         super::detail::default_detail_btn(&McpServerSummary::default()),
-        0
+        1
     );
 
     let summary = McpServerSummary {
@@ -525,6 +523,7 @@ fn detail_actions_order_and_default_selection() {
         vec![
             DetailAction::CopyError,
             DetailAction::Auth,
+            DetailAction::OpenDoctor,
             DetailAction::Back
         ]
     );
@@ -538,7 +537,7 @@ fn detail_actions_order_and_default_selection() {
             .len(),
         "键盘选择索引空间必须与渲染按钮一一对应"
     );
-    assert_eq!(super::detail::detail_action_at(&summary, 3), None);
+    assert_eq!(super::detail::detail_action_at(&summary, 4), None);
 }
 
 /// 复制按钮相关 key 双语齐备（缺 key 时 tr 回落为 key 原文）。
@@ -636,6 +635,9 @@ pub(super) struct MountedPanel {
     /// 面板滚动状态（详情鼠标命中的行号偏移来源）。
     pub(super) sv: State<ScrollViewState>,
     pub(super) control: State<super::actions::ControlState>,
+    pub(super) active_tab: State<crate::kit::atoms::McpViewTab>,
+    pub(super) market: State<super::market::MarketState>,
+    pub(super) doctor: State<super::doctor::DoctorState>,
 }
 
 /// 卸载时清空 visitor：断言 panic 也不把句柄泄漏给同线程的后续用例。
@@ -672,20 +674,17 @@ const TEST_AREA: Rect = Rect {
 };
 
 impl MountedPanel {
-    /// 走真实事件入口（弹窗让路判定 + 鼠标/键盘分支），视口按测试区域推导。
+    /// 走真实事件入口（弹窗让路判定 + 鼠标/键盘分支）。
     fn event(&self, event: Event) -> EventResult {
         let servers = MCP_SERVERS.state().read().clone();
-        let viewport = ListViewport::for_content_rows(
-            crate::kit::panels::shared::list::content_rows(Some(TEST_AREA), TEST_AREA.height),
-            super::LIST_METRICS,
-            servers.len(),
-            *self.selected.read(),
-        );
         let skills = std::collections::HashMap::new();
         super::handle_mcp_event(
             event,
             &super::McpEventCtx {
                 area: Some(TEST_AREA),
+                active_tab: self.active_tab,
+                market: self.market,
+                doctor: self.doctor,
                 view: self.view,
                 selected: self.selected,
                 detail_key: self.detail_key,
@@ -693,7 +692,6 @@ impl MountedPanel {
                 sv: self.sv,
                 control: self.control,
                 control_scope: super::actions::current_scope(),
-                viewport,
                 servers: &servers,
                 skills_by_server: &skills,
             },
@@ -863,28 +861,28 @@ fn panel_keeps_keys_when_no_popup() {
 
 // ── 动态视口与稳定身份（批次 B）────────────────────────────────────────
 
-/// 视口回归：可见项数由面板内容区行数决定，不再固定为 6。
+/// 视口回归：可见行数由面板高度决定（表格被 ScrollView 裁切），不再固定。
 #[test]
 #[serial]
 fn visible_items_follow_panel_height() {
     let _guard = ForegroundGuard::capture();
     *MCP_SERVERS.state().write() = (0..12).map(|i| server(&format!("mcpsrv{i:02}"))).collect();
 
-    // 60×10：内容区 8 行，度量 (2,2,2) 放得下 2 项
+    // 80×14：内容区 12 行，body 视口 7 行；表格前缀 3 行后放得下 4 项。
     let short = buffer_text(&ratatui_kit::test_util::render_frames(
         element!(super::McpPanel()),
-        60,
-        10,
+        80,
+        14,
         2,
     ));
     assert!(short.contains("mcpsrv00"), "矮面板至少渲染第一项");
-    assert!(short.contains("mcpsrv01"), "内容区 8 行放得下 2 项");
-    assert!(!short.contains("mcpsrv02"), "第三项必须被视口裁掉");
+    assert!(short.contains("mcpsrv03"), "视口内第四项必须可见");
+    assert!(!short.contains("mcpsrv04"), "后续项必须被视口裁掉");
 
-    // 60×40：内容区 38 行 → 17 项，12 个 server 全部渲染
+    // 80×40：body 视口 33 行，12 个 server 全部渲染
     let tall = buffer_text(&ratatui_kit::test_util::render_frames(
         element!(super::McpPanel()),
-        60,
+        80,
         40,
         2,
     ));
@@ -903,10 +901,10 @@ fn click_on_row_opens_detail_for_that_server() {
     *POPUP_KIND.state().write() = None;
     *MCP_SERVERS.state().write() = vec![server("alpha"), server("beta")];
 
-    // 面板 60×18：内容行 4..6 = 第二项（header 2 行 + 每项 2 行）
+    // 面板 60×18：body 前缀 3 行（上边框/表头/分隔线）后，屏幕行 8 = 第二项
     let (tx, rx) = std::sync::mpsc::channel();
     mount_panel(move |panel| {
-        let result = panel.event(left_down(6, 5));
+        let result = panel.event(left_down(8, 5));
         assert_eq!(*panel.selected.read(), 1, "点击必须选中被点的那一项");
         assert_eq!(*panel.view.read(), McpView::Detail);
         assert_eq!(panel.detail_key.read().as_deref(), Some("beta"));
@@ -929,6 +927,134 @@ fn click_on_scrollbar_column_does_not_open_detail() {
         assert_eq!(*panel.selected.read(), 0);
         assert_eq!(*panel.view.read(), McpView::List);
         assert!(panel.detail_key.read().is_none());
+    });
+}
+
+/// Installed 页签必须渲染真正的 Table：7 个表头同处一行、边框完整、行内容成列，
+/// 选中态走表格行高亮而不是 `>` 光标。
+#[test]
+#[serial]
+fn installed_renders_a_bordered_table_with_seven_columns() {
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = vec![McpServerSummary {
+        name: "alpha".into(),
+        transport: "stdio".into(),
+        tools_count: 12,
+        version: Some("1.2.3".into()),
+        status: "connected".into(),
+        ..McpServerSummary::default()
+    }];
+
+    let buf = mount_panel_frames(2, |_, _| {});
+    let text = buffer_text(&buf);
+    for glyph in ['┌', '┬', '┐', '├', '┼', '┤', '└', '┴', '┘', '│'] {
+        assert!(
+            text.contains(glyph),
+            "Installed 页必须用 Table（缺 {glyph}）：\n{text}"
+        );
+    }
+    let header_line = text
+        .lines()
+        .find(|line| {
+            [
+                "#",
+                "name",
+                "transport",
+                "tools",
+                "skills",
+                "version",
+                "status",
+            ]
+            .iter()
+            .all(|header| line.contains(header))
+        })
+        .unwrap_or_else(|| panic!("7 个表头必须同处一行：\n{text}"));
+    assert!(
+        header_line.trim_end().ends_with('│'),
+        "表头行必须收在右边框且不溢出：\n{text}"
+    );
+    for cell in ["alpha", "stdio", "12", "v1.2.3", "✅"] {
+        assert!(text.contains(cell), "表格须渲染 {cell}：\n{text}");
+    }
+    assert!(
+        !text.contains('>') && !text.contains('▶'),
+        "选中态不得用文本光标：\n{text}"
+    );
+
+    let alpha_y = text
+        .lines()
+        .position(|line| line.contains("alpha"))
+        .expect("表格须渲染 alpha 行") as u16;
+    let alpha_x = (0..buf.area.width)
+        .find(|&x| buf[(x, alpha_y)].symbol() == "a")
+        .expect("alpha 单元格");
+    assert_ne!(
+        buf[(alpha_x, alpha_y)].bg,
+        ratatui::style::Color::Reset,
+        "选中行必须有背景高亮：\n{text}"
+    );
+}
+
+/// 空列表仍走文本空态，不画表格。
+#[test]
+#[serial]
+fn installed_empty_list_keeps_text_state() {
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = vec![];
+
+    let text = buffer_text(&mount_panel_frames(2, |_, _| {}));
+    assert!(
+        text.contains("No MCP servers configured"),
+        "空列表必须保留文本空态：\n{text}"
+    );
+    assert!(!text.contains('┌'), "空列表不得渲染表格：\n{text}");
+}
+
+/// 列表滚动后点击：行号必须加回 ScrollView 偏移，命中当前可见项。
+#[test]
+#[serial]
+fn installed_click_accounts_for_scroll_offset() {
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = (0..20).map(|i| server(&format!("mcpsrv{i:02}"))).collect();
+
+    mount_panel(|panel| {
+        *panel.sv.write() = ScrollViewState::with_offset(Position::new(0, 5));
+        // 视口首行（body 行 0）对应表格第 5 行：减去 3 行前缀 = item 2。
+        assert_eq!(panel.event(left_down(4, 5)), EventResult::Consumed);
+        assert_eq!(*panel.selected.read(), 2);
+        assert_eq!(*panel.view.read(), McpView::Detail);
+        assert_eq!(panel.detail_key.read().as_deref(), Some("mcpsrv02"));
+    });
+}
+
+/// 上下键移动选中行后，表格滚动偏移必须把选中行带回视口。
+#[test]
+#[serial]
+fn installed_down_arrow_keeps_selected_row_visible() {
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = (0..20).map(|i| server(&format!("mcpsrv{i:02}"))).collect();
+
+    mount_panel(|panel| {
+        for _ in 0..12 {
+            panel.event(key(KeyCode::Down));
+        }
+        assert_eq!(*panel.selected.read(), 12);
+        let offset = panel.sv.read().offset().y as usize;
+        let viewport = super::installed::body_viewport(TEST_AREA, super::installed::FOOTER_ROWS);
+        let selected_row = 12 + super::installed::TABLE_ROWS_BEFORE_DATA;
+        assert!(offset > 0, "选中行超出视口后必须滚动");
+        assert!(
+            (offset..offset + viewport).contains(&selected_row),
+            "选中行必须落在视口内：offset={offset} viewport={viewport}"
+        );
     });
 }
 
@@ -961,7 +1087,8 @@ fn detail_click_accounts_for_scroll_offset() {
         );
 
         let btn_row = super::detail::detail_btn_row(&server("alpha"), 0, TEST_AREA.width);
-        let screen_row = TEST_AREA.y + 1 + btn_row - offset;
+        // 页签占内容区第 0 行，详情按钮行号相对详情正文，屏幕行需 +1。
+        let screen_row = TEST_AREA.y + 1 + 1 + btn_row - offset;
         assert_eq!(panel.event(left_down(screen_row, 2)), EventResult::Consumed);
         assert_eq!(
             *panel.view.read(),
@@ -979,11 +1106,11 @@ fn entering_and_leaving_detail_resets_scroll_offset() {
     let _guard = ForegroundGuard::capture();
     *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
     *POPUP_KIND.state().write() = None;
-    *MCP_SERVERS.state().write() = vec![server("alpha")];
+    *MCP_SERVERS.state().write() = (0..20).map(|i| server(&format!("mcpsrv{i:02}"))).collect();
 
     mount_panel(|panel| {
         *panel.sv.write() = ScrollViewState::with_offset(Position::new(0, 5));
-        // 内容行 3 = 第一项的第二行（列表 header 2 行 + 每项 2 行）。
+        // 视口首行对应表格第 5 行：减去 3 行前缀 = item 2；进入详情必须重置偏移。
         assert_eq!(panel.event(left_down(4, 5)), EventResult::Consumed);
         assert_eq!(*panel.view.read(), McpView::Detail);
         assert_eq!(panel.sv.read().offset().y, 0, "进入详情必须重置偏移");
@@ -1087,6 +1214,300 @@ fn detail_target_disappearing_returns_to_list() {
             assert_eq!(*panel.detail_btn.read(), 0);
         }
     });
+}
+
+/// Doctor 诊断树必须是真正的 Table：有外框、列分隔和 emoji 状态，
+/// 且实例/类型/传输/结论各自成列，而不是一条拼接文本。
+#[test]
+#[serial]
+fn doctor_renders_a_bordered_table_with_emoji_status() {
+    use peri_middlewares::mcp::{
+        DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticScope, DiagnosticStatus,
+    };
+
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = vec![];
+
+    let buf = mount_panel_frames(2, |frame, panel| {
+        if frame == 0 {
+            *panel.active_tab.write() = crate::kit::atoms::McpViewTab::Doctor;
+            let mut doctor = panel.doctor.write();
+            doctor.checked_once = true;
+            doctor.set_report(DiagnosticReport {
+                mode: DiagnosticMode::Static,
+                observed_at: "now".into(),
+                roots: vec![DiagnosticNode::group(
+                    "server:alpha",
+                    Some("alpha"),
+                    Some(DiagnosticScope::Project),
+                    "dependencies ok (static)",
+                    "now",
+                    DiagnosticMode::Static,
+                    vec![DiagnosticNode::leaf(
+                        "env",
+                        Some("alpha"),
+                        Some(DiagnosticScope::Project),
+                        DiagnosticStatus::Pass,
+                        false,
+                        "env.TOKEN is set",
+                        None,
+                        "now",
+                        DiagnosticMode::Static,
+                    )],
+                )
+                .with_transport("stdio")],
+            });
+        }
+    });
+
+    let text = buffer_text(&buf);
+    for glyph in ['┌', '┬', '┐', '├', '┼', '┤', '└', '┴', '┘', '│'] {
+        assert!(
+            text.contains(glyph),
+            "诊断页必须用 Table 画出表格（缺 {glyph}）：\n{text}"
+        );
+    }
+    assert!(text.contains("alpha"), "表格须渲染实例列：\n{text}");
+    assert!(
+        text.contains("stdio"),
+        "表格须渲染传输列：\n{text}"
+    );
+    assert!(
+        text.contains("dependencies ok (static)"),
+        "表格须渲染结论列：\n{text}"
+    );
+    assert!(text.contains('✅'), "表格须渲染 emoji 状态：\n{text}");
+}
+
+/// Market 目录必须是真正的 Table：五列（序号/名称/版本/描述/状态）各成列，
+/// title 缺失回退 name，描述折成单行，已安装条目的名称前带 ✅。
+#[test]
+#[serial]
+fn market_renders_a_bordered_table_with_five_columns() {
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = vec![];
+
+    let items: Vec<super::market::MarketListItem> = vec![
+        super::market::MarketListItem {
+            name: "alpha".into(),
+            title: Some("Alpha".into()),
+            description: Some("alpha description".into()),
+            version: "1.2.3".into(),
+            status: Some("active".into()),
+            installed_local: Some("alpha-local".into()),
+        },
+        super::market::MarketListItem {
+            name: "beta-cli".into(),
+            title: None,
+            description: Some("beta\ndescription".into()),
+            version: "0.9.0".into(),
+            status: None,
+            installed_local: None,
+        },
+    ];
+
+    let buf = mount_panel_frames(2, move |frame, panel| {
+        if frame == 0 {
+            *panel.active_tab.write() = crate::kit::atoms::McpViewTab::Market;
+            let mut market = panel.market.write();
+            market.status = super::market::MarketFetchStatus::Idle;
+            market.fetched_once = true;
+            market.selected = 0;
+            market.items = items.clone();
+        }
+    });
+
+    let text = buffer_text(&buf);
+    for glyph in ['┌', '┬', '│'] {
+        assert!(
+            text.contains(glyph),
+            "市场页必须用 Table 画出表格（缺 {glyph}）：\n{text}"
+        );
+    }
+    for header in ["#", "name", "version", "description", "status"] {
+        assert!(
+            text.contains(header),
+            "表格须渲染 {header} 列头：\n{text}"
+        );
+    }
+    for cell in ["Alpha", "v1.2.3", "active", "alpha description"] {
+        assert!(text.contains(cell), "表格须渲染条目字段 {cell}：\n{text}");
+    }
+    let alpha_line = text
+        .lines()
+        .find(|line| line.contains("Alpha"))
+        .expect("表格须渲染 Alpha 行");
+    assert!(
+        alpha_line.contains('✅'),
+        "已安装条目须在名称前带 ✅：\n{text}"
+    );
+    assert!(
+        !text.contains("alpha-local"),
+        "已安装列已移除，不得再渲染本地实例名：\n{text}"
+    );
+    // title 缺失回退 name；description 里的换行折成空格，仍在一行内。
+    assert!(text.contains("beta-cli"), "title 缺失须回退 name：\n{text}");
+    assert!(text.contains("v0.9.0"), "第二行版本须渲染：\n{text}");
+    assert!(
+        text.contains("beta description"),
+        "描述必须单行渲染：\n{text}"
+    );
+    // 选中行不再用文本光标，改为表格行高亮（单元格 Span 样式会被 Table 压平）。
+    let alpha_cell = (0..buf.area.height)
+        .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+        .find(|&(x, y)| buf[(x, y)].symbol() == "A")
+        .expect("表格须渲染 Alpha");
+    assert_ne!(
+        buf[alpha_cell].bg,
+        ratatui::style::Color::Reset,
+        "选中行须有行高亮：\n{text}"
+    );
+}
+
+/// Market 默认来源：Peri 市场（netlify），不再默认注入官方 Registry。
+#[test]
+fn market_defaults_to_peri_market_source() {
+    let state = super::market::MarketState::default();
+    assert_eq!(state.source_alias, peri_config::PERI_MARKET_REGISTRY_ALIAS);
+    assert_eq!(state.source_url, peri_config::PERI_MARKET_REGISTRY_URL);
+    assert_eq!(state.source_url, "https://mcp-market.netlify.app");
+}
+
+fn seed_market_sources(panel: &MountedPanel) {
+    let mut market = panel.market.write();
+    market.sources = vec![(
+        peri_config::PERI_MARKET_REGISTRY_ALIAS.to_string(),
+        peri_config::PERI_MARKET_REGISTRY_URL.to_string(),
+        false,
+    )];
+    market.source_alias = peri_config::PERI_MARKET_REGISTRY_ALIAS.to_string();
+    market.source_url = peri_config::PERI_MARKET_REGISTRY_URL.to_string();
+    market.status = super::market::MarketFetchStatus::Idle;
+    market.fetched_once = true;
+}
+
+/// a 打开草稿；Tab 从别名切到 URL；Esc 取消（不保存）。
+#[test]
+#[serial]
+fn market_add_source_draft_opens_edits_and_cancels() {
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = vec![];
+
+    mount_panel_frames(2, |frame, panel| {
+        if frame != 0 {
+            return;
+        }
+        *panel.active_tab.write() = crate::kit::atoms::McpViewTab::Market;
+        seed_market_sources(&panel);
+
+        assert_eq!(
+            panel.event(key(KeyCode::Char('a'))),
+            EventResult::Consumed
+        );
+        assert!(
+            panel.market.read().add_source.is_some(),
+            "a 必须打开新增来源草稿"
+        );
+
+        for ch in "team".chars() {
+            panel.event(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(panel.market.read().add_source.as_ref().unwrap().alias, "team");
+
+        panel.event(key(KeyCode::Tab));
+        for ch in "https://registry.example.org".chars() {
+            panel.event(key(KeyCode::Char(ch)));
+        }
+        let draft = panel.market.read().add_source.clone().expect("draft");
+        assert_eq!(draft.alias, "team", "Tab 后输入不得再写入别名");
+        assert_eq!(draft.url, "https://registry.example.org");
+
+        panel.event(key(KeyCode::Esc));
+        assert!(
+            panel.market.read().add_source.is_none(),
+            "Esc 必须取消草稿"
+        );
+    });
+}
+
+/// 非法 URL：Enter 不保存、草稿停留并给出可见反馈。
+#[test]
+#[serial]
+fn market_add_source_rejects_invalid_url_with_feedback() {
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = vec![];
+
+    mount_panel_frames(2, |frame, panel| {
+        if frame != 0 {
+            return;
+        }
+        *panel.active_tab.write() = crate::kit::atoms::McpViewTab::Market;
+        seed_market_sources(&panel);
+
+        panel.event(key(KeyCode::Char('a')));
+        for ch in "team".chars() {
+            panel.event(key(KeyCode::Char(ch)));
+        }
+        panel.event(key(KeyCode::Tab));
+        for ch in "ftp://registry.example.org".chars() {
+            panel.event(key(KeyCode::Char(ch)));
+        }
+        panel.event(key(KeyCode::Enter));
+
+        let state = panel.market.read();
+        assert!(state.add_source.is_some(), "非法 URL 必须停留草稿");
+        let feedback = state.feedback.clone().expect("非法 URL 必须给出反馈");
+        assert!(feedback.contains("URL"), "反馈须指出 URL 无效：{feedback}");
+    });
+}
+
+/// 草稿态 header 三行：标题、别名、URL（含活动字段光标与底部提示）。
+#[test]
+#[serial]
+fn market_add_source_draft_renders_prompts() {
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = vec![];
+
+    let buf = mount_panel_frames(2, |frame, panel| {
+        if frame != 0 {
+            return;
+        }
+        *panel.active_tab.write() = crate::kit::atoms::McpViewTab::Market;
+        seed_market_sources(&panel);
+
+        panel.event(key(KeyCode::Char('a')));
+        for ch in "team".chars() {
+            panel.event(key(KeyCode::Char(ch)));
+        }
+        panel.event(key(KeyCode::Tab));
+        for ch in "https://registry.example.org".chars() {
+            panel.event(key(KeyCode::Char(ch)));
+        }
+    });
+
+    let text = buffer_text(&buf);
+    assert!(text.contains("Add source"), "草稿须渲染标题：\n{text}");
+    assert!(text.contains("Alias:"), "草稿须渲染别名字段：\n{text}");
+    assert!(text.contains("team"), "草稿须回显别名输入：\n{text}");
+    assert!(text.contains("URL:"), "草稿须渲染 URL 字段：\n{text}");
+    assert!(
+        text.contains("https://registry.example.org"),
+        "草稿须回显 URL 输入：\n{text}"
+    );
+    assert!(
+        text.contains("Tab: next field"),
+        "草稿底部须显示 Tab/Enter/Esc 提示：\n{text}"
+    );
 }
 
 use crate::kit::atoms::McpServerSummary;

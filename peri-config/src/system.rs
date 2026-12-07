@@ -15,6 +15,11 @@ use crate::assembly;
 use crate::betas::BetaFlags;
 use crate::mcp::McpCachePolicy;
 use crate::mcp::McpConfigFile;
+use crate::mcp_global_write::{
+    apply_registry_change, apply_server_change, GlobalMcpServerChange, GlobalMcpServerPreview,
+    McpRegistrySourceChange,
+};
+use crate::mcp_registries::{effective_mcp_registries, McpRegistrySourceConfig};
 use crate::observability::LangfuseConfig;
 use crate::provider::ResolvedProvider;
 use crate::resources::ResourceConfiguration;
@@ -279,6 +284,12 @@ impl ConfigurationSnapshot {
         crate::mcp::builtin_assembly_mode(&self.inputs.environment)
     }
 
+    /// 有效 Market 来源（未配置时含内置 official；不改写磁盘）。
+    #[must_use]
+    pub fn mcp_registries(&self) -> BTreeMap<String, McpRegistrySourceConfig> {
+        effective_mcp_registries(&self.settings.config.mcp_registries)
+    }
+
     #[must_use]
     pub fn explain(&self, field: ConfigurationField) -> FieldExplanation {
         assembly::explain(field, self.revision, &self.inputs)
@@ -453,6 +464,110 @@ impl ConfigurationSystem {
         })
     }
 
+    /// 预览全局单项 MCP 安装/更新/卸载（设计 §6）：含顶层→嵌套迁移提示，不写盘。
+    pub fn preview_global_mcp_server(
+        &self,
+        scope: &ConfigurationScope,
+        expected_revision: ConfigurationRevision,
+        change: &GlobalMcpServerChange,
+    ) -> Result<GlobalMcpServerPreview, ConfigurationError> {
+        let _writer = self
+            .write_gate
+            .lock()
+            .expect("configuration writes must be serialized");
+        let current = self
+            .snapshots
+            .lock()
+            .expect("configuration snapshots must not expose a partially completed update")
+            .get(scope)
+            .cloned()
+            .ok_or(ConfigurationError::UnresolvedScope)?;
+        if current.revision != expected_revision {
+            return Err(ConfigurationError::Conflict);
+        }
+        let inputs = self
+            .source
+            .collect(scope)
+            .map_err(ConfigurationError::InputUnavailable)?;
+        if revision_of(scope, &inputs)? != expected_revision {
+            return Err(ConfigurationError::Conflict);
+        }
+        let mut document =
+            assembly::parse_document(inputs.global.as_deref(), SourceIdentity::GlobalFile)?;
+        apply_server_change(&mut document, change)
+    }
+
+    /// 应用全局单项 MCP 变更：CAS 修订 + 原始字节不变才落盘；失败不发布快照。
+    pub fn apply_global_mcp_server(
+        &self,
+        scope: &ConfigurationScope,
+        expected_revision: ConfigurationRevision,
+        change: &GlobalMcpServerChange,
+    ) -> Result<Arc<ConfigurationSnapshot>, ConfigurationError> {
+        self.update_document(scope, expected_revision, |_, inputs| {
+            let mut document =
+                assembly::parse_document(inputs.global.as_deref(), SourceIdentity::GlobalFile)?;
+            apply_server_change(&mut document, change)?;
+            let expected = inputs.global.clone();
+            let content = serde_json::to_string_pretty(&document)
+                .map_err(ConfigurationError::Serialization)?;
+            inputs.global = Some(content.clone());
+            Ok((scope.global_settings.clone(), expected, content))
+        })
+    }
+
+    /// 预览 `config.mcpRegistries` 变更（不写盘）。
+    pub fn preview_mcp_registries(
+        &self,
+        scope: &ConfigurationScope,
+        expected_revision: ConfigurationRevision,
+        change: &McpRegistrySourceChange,
+    ) -> Result<BTreeMap<String, McpRegistrySourceConfig>, ConfigurationError> {
+        let _writer = self
+            .write_gate
+            .lock()
+            .expect("configuration writes must be serialized");
+        let current = self
+            .snapshots
+            .lock()
+            .expect("configuration snapshots must not expose a partially completed update")
+            .get(scope)
+            .cloned()
+            .ok_or(ConfigurationError::UnresolvedScope)?;
+        if current.revision != expected_revision {
+            return Err(ConfigurationError::Conflict);
+        }
+        let inputs = self
+            .source
+            .collect(scope)
+            .map_err(ConfigurationError::InputUnavailable)?;
+        if revision_of(scope, &inputs)? != expected_revision {
+            return Err(ConfigurationError::Conflict);
+        }
+        let mut document =
+            assembly::parse_document(inputs.global.as_deref(), SourceIdentity::GlobalFile)?;
+        apply_registry_change(&mut document, change)
+    }
+
+    /// 应用 `config.mcpRegistries` 启用/禁用/移除/覆盖；CAS 保护。
+    pub fn apply_mcp_registries(
+        &self,
+        scope: &ConfigurationScope,
+        expected_revision: ConfigurationRevision,
+        change: &McpRegistrySourceChange,
+    ) -> Result<Arc<ConfigurationSnapshot>, ConfigurationError> {
+        self.update_document(scope, expected_revision, |_, inputs| {
+            let mut document =
+                assembly::parse_document(inputs.global.as_deref(), SourceIdentity::GlobalFile)?;
+            apply_registry_change(&mut document, change)?;
+            let expected = inputs.global.clone();
+            let content = serde_json::to_string_pretty(&document)
+                .map_err(ConfigurationError::Serialization)?;
+            inputs.global = Some(content.clone());
+            Ok((scope.global_settings.clone(), expected, content))
+        })
+    }
+
     fn update_document(
         &self,
         scope: &ConfigurationScope,
@@ -540,7 +655,8 @@ fn settings_update_document(
     )?;
     let encoded = serde_json::to_value(layer).map_err(ConfigurationError::Serialization)?;
     let mut settings_document = encoded["config"].clone();
-    for key in ["mcpServers", "mcpCache"] {
+    // MCP / Registry 域不由普通设置保存撰写：从磁盘原文原样带回，保留 x-registry 等扩展。
+    for key in ["mcpServers", "mcpCache", "mcpRegistries"] {
         if let Some(original) = document.get("config").and_then(|config| config.get(key)) {
             settings_document[key] = original.clone();
         } else if let Some(object) = settings_document.as_object_mut() {

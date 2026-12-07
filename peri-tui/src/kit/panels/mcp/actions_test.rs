@@ -240,7 +240,10 @@ fn test_detail_controls_follow_host_capabilities_only() {
     };
     assert_eq!(
         super::super::detail::detail_actions(&server),
-        vec![super::super::detail::DetailAction::Back]
+        vec![
+            super::super::detail::DetailAction::OpenDoctor,
+            super::super::detail::DetailAction::Back
+        ]
     );
     server.control.restart = true;
     server.control.stop = true;
@@ -249,6 +252,7 @@ fn test_detail_controls_follow_host_capabilities_only() {
         vec![
             super::super::detail::DetailAction::Restart,
             super::super::detail::DetailAction::Stop,
+            super::super::detail::DetailAction::OpenDoctor,
             super::super::detail::DetailAction::Back
         ]
     );

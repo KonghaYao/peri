@@ -6,8 +6,11 @@ rust-version.workspace = true
 description = "Shared MCP contract logic independent of capability packages"
 
 [dependencies]
+peri-acp-types = { path = "../peri-acp-types" }
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
+url.workspace = true

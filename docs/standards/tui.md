@@ -26,6 +26,12 @@
 - **Rule**：键盘按当前 focus owner 路由；鼠标按最近完成帧的语义命中区域、z-order 与 pointer capture 路由。弹窗和面板等前景区域必须先于背景处理并消费遮罩/关闭事件，避免背景 click-through；消息区的滚动、点击、拖拽与选择必须复用既有语义 handler，不得以注册偶然顺序形成冲突。
 - **Verify**：`cargo test -p peri-tui --lib`；人工检查 `use_event_handler` 的 scope、`EventPriority`、`EventResult`、命中区域与 pointer capture 生命周期。
 
+### TUI-EVENT-002
+
+- **Scope**：面板（`PanelOverlay`）键盘 handler 与保留快捷键。
+- **Rule**：根层 handler 与面板 handler 同属输入层，同优先级按注册序投递且根层先注册；面板要消费根层已保留的键（如 `BackTab` 权限模式循环），必须注册为 `EventPriority::High`，并在 `focus_router::popup_owns_foreground()` 为真时返回 `Ignored`。一个键只能有一个所有者；面板 footer 的键位提示必须与 handler 分支同源，不得只改文案。
+- **Verify**：`cargo test -p peri-tui --lib`；人工核对面板 `use_event_handler` 的优先级、弹窗让路、键位分支与 footer i18n 一致。
+
 ### TUI-I18N-001
 
 - **Scope**：TUI 面向用户的文本。

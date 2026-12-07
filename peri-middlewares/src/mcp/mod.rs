@@ -15,6 +15,7 @@ pub mod config;
 pub(crate) mod connection_gate;
 pub(crate) mod control;
 pub mod discover_tool;
+pub mod doctor;
 // ClientInitializeError 来自 rmcp crate（504 bytes），无法修改其定义
 #[allow(clippy::result_large_err)]
 pub mod initialize;
@@ -23,6 +24,7 @@ pub(crate) mod loader;
 pub mod middleware;
 pub mod oauth_flow;
 pub mod reconnect;
+pub mod registry;
 pub mod resource_cache;
 // session-owned canonical 调用入口（App 回调与 Host invoke 的共同准入面）。
 pub mod resource_tool;
@@ -62,9 +64,21 @@ pub use config::{
     McpConfigError, McpConfigFile, McpServerConfig, OAuthConfig,
 };
 pub use connection_gate::McpCallGate;
+pub use doctor::{
+    admission_decision, analyze_dependencies, diagnose_deep, diagnose_static,
+    diagnose_static_process_env, ordinary_skip_reason, AdmissionDecision, DeepProbe,
+    DeepProbeOutcome, DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticScope,
+    DiagnosticStatus, EnvPresence, MapEnv, ObservingDeepProbe, PoolDeepProbe, ProcessEnv,
+};
 pub use middleware::McpMiddleware;
 pub use oauth_flow::{
     OAuthCallbackResult, OAuthFailureKind, OAuthFlowError, OAuthFlowEvent, OAuthFlowManager,
+};
+pub use registry::{
+    convert_server_detail, suggested_instance_name, CandidateRejection, ConvertError, InstallPlan,
+    RegistryClient, RegistryClientError, RegistryDetailResult, RegistryLifecycleStatus,
+    RegistryListResult, RegistryRequestId, RegistryServerDetail, RegistryServerListItem,
+    ResolvedRegistrySource, OFFICIAL_ALIAS, OFFICIAL_BASE_URL,
 };
 pub use resource_tool::McpResourceTool;
 pub use rmcp::model::{Resource, Tool};

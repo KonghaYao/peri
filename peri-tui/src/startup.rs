@@ -170,6 +170,11 @@ pub(super) enum Commands {
         #[command(subcommand)]
         action: PluginAction,
     },
+    /// MCP Registry / Doctor / 本地实例管理（设计 §10.2）
+    Mcp {
+        #[command(subcommand)]
+        action: peri_tui::mcp_cli::McpCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1014,6 +1019,14 @@ pub(super) fn run() -> Result<()> {
                     },
                 }
             })
+        }
+        Some(Commands::Mcp { action }) => {
+            let rt = cli_args::build_runtime()?;
+            let code = rt.block_on(peri_tui::mcp_cli::run(action))?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
     }
 }

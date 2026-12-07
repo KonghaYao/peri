@@ -355,6 +355,26 @@ impl ConfigSource {
         Ok(authority.preview_update(scope, expected_revision, merged)?)
     }
 
+    /// 预览全局单项 MCP 变更（不写盘）。
+    pub fn preview_global_mcp_server(
+        &self,
+        expected_revision: crate::ConfigurationRevision,
+        change: &crate::GlobalMcpServerChange,
+    ) -> Result<crate::GlobalMcpServerPreview> {
+        let (authority, scope) = self.writable_authority()?;
+        Ok(authority.preview_global_mcp_server(scope, expected_revision, change)?)
+    }
+
+    /// 应用全局单项 MCP 变更并发布快照。
+    pub fn apply_global_mcp_server(
+        &self,
+        expected_revision: crate::ConfigurationRevision,
+        change: &crate::GlobalMcpServerChange,
+    ) -> Result<Arc<ConfigurationSnapshot>> {
+        let (authority, scope) = self.writable_authority()?;
+        Ok(authority.apply_global_mcp_server(scope, expected_revision, change)?)
+    }
+
     pub(super) fn writable_authority(&self) -> Result<(&ConfigurationSystem, &ConfigurationScope)> {
         if self.layout_error.is_some() {
             return Err(SettingsError::AuthorityUnavailable);

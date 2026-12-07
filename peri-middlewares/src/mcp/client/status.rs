@@ -31,13 +31,15 @@ pub(super) fn mcp_status_label(status: &ClientStatus) -> &'static str {
         ClientStatus::Failed(_) => "failed",
         ClientStatus::Disconnected => "disconnected",
         ClientStatus::Disabled => "disabled",
+        ClientStatus::Skipped(_) => "skipped",
         ClientStatus::Uninitialized => "uninitialized",
     }
 }
 
 pub(super) fn mcp_error_summary(status: &ClientStatus) -> Option<String> {
-    let ClientStatus::Failed(reason) = status else {
-        return None;
+    let reason = match status {
+        ClientStatus::Failed(reason) | ClientStatus::Skipped(reason) => reason.as_str(),
+        _ => return None,
     };
     let summary = reason.trim();
     let summary: String = summary.chars().take(160).collect();
@@ -87,6 +89,9 @@ pub(crate) fn status_change_text(name: &str, status: &ClientStatus, tool_count: 
         ClientStatus::Disabled => {
             format!("MCP: {name} disabled")
         }
+        ClientStatus::Skipped(reason) => {
+            format!("MCP: {name} skipped: {reason}")
+        }
         ClientStatus::Uninitialized => {
             format!("MCP: {name} uninitialized")
         }
@@ -94,6 +99,50 @@ pub(crate) fn status_change_text(name: &str, status: &ClientStatus, tool_count: 
 }
 
 impl McpClientPool {
+    /// 插入因缺必需依赖而跳过启动的普通实例（不改写 `disabled`）。
+    pub(crate) fn insert_skipped(pool: &Arc<Self>, name: &str, reason: String) {
+        let old_status = {
+            let _admission = pool.lifecycle_registration.lock();
+            if !pool.is_open()
+                || pool
+                    .server_slot(name)
+                    .stopped
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return;
+            }
+            let (source, url) = pool
+                .configs
+                .read()
+                .get(name)
+                .map(|c| (c.source.clone(), c.url.clone()))
+                .unwrap_or((None, None));
+            let old_status = pool.clients.read().get(name).map(|c| c.status.clone());
+            let handle = Arc::new(McpClientHandle {
+                call_gate: Default::default(),
+                name: name.to_string(),
+                version: None,
+                connected_at: None,
+                protocol_version: None,
+                cache_version: None,
+                peer: None,
+                tools: vec![],
+                resources: vec![],
+                status: ClientStatus::Skipped(reason),
+                oauth_status: OAuthStatus::default(),
+                source,
+                url,
+                skills_capable: false,
+            });
+            pool.advance_handle_generation(&handle);
+            pool.clients.write().insert(name.to_string(), handle);
+            pool.bump_catalog_generation();
+            old_status
+        };
+        pool.system_readiness.clear_evidence(name);
+        pool.record_status_change(name, old_status.as_ref());
+    }
+
     pub(crate) fn insert_failed(pool: &Arc<Self>, name: &str, reason: String) {
         let old_status = {
             let _admission = pool.lifecycle_registration.lock();
@@ -230,6 +279,9 @@ impl McpClientPool {
                 source: h.source.clone(),
                 url: h.url.clone(),
                 plugin_source: self.plugin_source_of(&h.name),
+                x_registry: configs
+                    .get(&h.name)
+                    .and_then(|config| config.x_registry.clone()),
             })
             .collect()
     }
@@ -268,6 +320,9 @@ impl McpClientPool {
                 source: h.source.clone(),
                 url: h.url.clone(),
                 plugin_source: self.plugin_source_of(&h.name),
+                x_registry: configs
+                    .get(&h.name)
+                    .and_then(|config| config.x_registry.clone()),
             });
         }
 
@@ -301,6 +356,7 @@ impl McpClientPool {
                     source: sc.source.clone(),
                     url: sc.url.clone(),
                     plugin_source: self.plugin_source_of(name),
+                    x_registry: sc.x_registry.clone(),
                 });
             }
         }

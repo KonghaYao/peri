@@ -26,6 +26,7 @@ fn test_config() -> McpServerConfig {
         workspace_path: None,
         source: None,
         allowed_tools: None,
+        x_registry: None,
     }
 }
 
@@ -97,7 +98,7 @@ fn test_try_from_stdio_priority_over_url() {
         command: Some("npx".to_string()),
         url: Some("https://example.com".to_string()),
         ..test_config()
-    };
+};
     let tc = TransportConfig::try_from(&config).unwrap();
     assert!(matches!(tc, TransportConfig::Stdio { .. }));
 }
@@ -108,7 +109,7 @@ fn test_try_from_defaults() {
         events: None,
         command: Some("cat".to_string()),
         ..test_config()
-    };
+};
     let tc = TransportConfig::try_from(&config).unwrap();
     match tc {
         TransportConfig::Stdio { args, env, .. } => {
@@ -143,7 +144,7 @@ fn test_oauth_field_populated_when_enabled() {
             ..Default::default()
         }),
         ..test_config()
-    };
+};
     let tc = TransportConfig::try_from(&config).unwrap();
     match tc {
         TransportConfig::StreamableHttp { oauth, .. } => {
@@ -163,7 +164,7 @@ fn test_oauth_field_skipped_when_disabled() {
             ..Default::default()
         }),
         ..test_config()
-    };
+};
     let tc = TransportConfig::try_from(&config).unwrap();
     match tc {
         TransportConfig::StreamableHttp { oauth, .. } => {
@@ -183,7 +184,7 @@ fn test_system_mcp_transport_rejects_invalid_typed_config() {
             system_mcp: Some(false),
             system_mcp_tools: tools,
             ..test_config()
-        };
+};
         let result = TransportConfig::try_from(&config);
         assert!(
             matches!(
@@ -203,7 +204,7 @@ fn test_system_mcp_transport_rejects_invalid_typed_config() {
         system_mcp: Some(true),
         system_mcp_tools: Some(Vec::new()),
         ..test_config()
-    };
+};
     assert!(TransportConfig::try_from(&valid).is_ok());
 }
 

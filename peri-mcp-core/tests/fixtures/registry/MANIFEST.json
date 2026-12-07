@@ -1,0 +1,18 @@
+{
+  "captured_at": "2026-12-07T03:02:55.049516Z",
+  "source": "https://registry.modelcontextprotocol.io",
+  "api": "/v0.1",
+  "notes": "Desensitized official samples for Phase 1 parse/convert tests. Do not treat live content as stable.",
+  "entries": {
+    "npm_detail": "com.pulsemcp/remote-filesystem",
+    "http_detail": "ac.compare/air-conditioners"
+  },
+  "synthetic": [
+    "design_npm_detail",
+    "design_http_detail",
+    "reject_*",
+    "lifecycle_*",
+    "malformed_list",
+    "expected_*"
+  ]
+}

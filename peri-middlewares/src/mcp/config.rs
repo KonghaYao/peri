@@ -294,6 +294,8 @@ pub(crate) fn expand_server_config_with_context(
         source: config.source.clone(),
         // 沙箱可见工作区根是运行时事实，原样复制（不走 `expand`）。
         workspace_path: config.workspace_path.clone(),
+        // Registry 追踪元数据不是模板：原样复制，展开不得改写或丢弃。
+        x_registry: config.x_registry.clone(),
         subscriptions: config.subscriptions.clone(),
         // events 整块原样复制：`arguments` 是 JSON 数据而不是模板，不能走 `expand`；
         // 但这里若丢字段，配置在环境变量展开后会静默失效。
@@ -947,6 +949,7 @@ fn test_config() -> McpServerConfig {
         workspace_path: None,
         source: None,
         allowed_tools: None,
+        x_registry: None,
     }
 }
 

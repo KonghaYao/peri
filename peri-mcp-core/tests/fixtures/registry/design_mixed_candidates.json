@@ -1,0 +1,35 @@
+{
+  "server": {
+    "name": "org.example/mixed",
+    "version": "3.0.0",
+    "packages": [
+      {
+        "registryType": "pypi",
+        "identifier": "x",
+        "version": "1.0.0",
+        "transport": {
+          "type": "stdio"
+        }
+      },
+      {
+        "registryType": "npm",
+        "identifier": "@ex/ok",
+        "version": "1.2.3",
+        "transport": {
+          "type": "stdio"
+        },
+        "runtimeHint": "npx"
+      }
+    ],
+    "remotes": [
+      {
+        "type": "sse",
+        "url": "https://example.org/sse"
+      },
+      {
+        "type": "streamable-http",
+        "url": "https://example.org/mcp"
+      }
+    ]
+  }
+}

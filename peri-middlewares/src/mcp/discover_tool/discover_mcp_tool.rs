@@ -431,6 +431,7 @@ pub(super) fn status_str(status: &ClientStatus) -> &'static str {
         ClientStatus::Failed(_) => "failed",
         ClientStatus::Disconnected => "disconnected",
         ClientStatus::Disabled => "disabled",
+        ClientStatus::Skipped(_) => "skipped",
         ClientStatus::Uninitialized => "uninitialized",
     }
 }

@@ -44,6 +44,15 @@ impl McpSubscriptionsSummary {
     }
 }
 
+/// Registry 受管安装摘要（`mcp/list` 投影；完整 `x-registry` 留在配置域）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpRegistrySummary {
+    pub registry: String,
+    pub name: String,
+    pub version: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpServerSummary {
     /// 服务端确认的管理能力；缺失时关闭所有动作。
@@ -78,4 +87,6 @@ pub struct McpServerSummary {
     pub url: Option<String>,
     /// 最近一次持久化 MCP cache 结果：hit/live_fetch；None 表示尚无记录。
     pub cache_status: Option<String>,
+    /// Registry 受管时有值；手写/插件等缺 `x-registry` 时为 None。
+    pub registry: Option<McpRegistrySummary>,
 }

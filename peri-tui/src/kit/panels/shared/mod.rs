@@ -10,3 +10,4 @@
 //! - 不建设 JSON 驱动的页面解释器，也不建立覆盖所有面板的巨型 action 枚举。
 
 pub(crate) mod list;
+pub(crate) mod scroll;

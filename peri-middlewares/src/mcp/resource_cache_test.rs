@@ -282,6 +282,7 @@ fn test_cache_origin_does_not_expose_endpoint() {
         system_mcp_timeout: None,
         defer_loading: None,
         workspace_path: None,
+        x_registry: None,
         source: None,
         allowed_tools: None,
     };
@@ -359,6 +360,7 @@ fn test_stdio_cache_origin_changes_with_config_identity() {
         system_mcp_timeout: None,
         defer_loading: None,
         workspace_path: None,
+        x_registry: None,
         source: None,
         allowed_tools: None,
     };
@@ -366,7 +368,7 @@ fn test_stdio_cache_origin_changes_with_config_identity() {
         events: None,
         command: Some("second-server".to_string()),
         ..first.clone()
-    };
+};
     assert_ne!(
         super::cache_origin("filesystem", Some(&first)),
         super::cache_origin("filesystem", Some(&second)),
@@ -376,7 +378,7 @@ fn test_stdio_cache_origin_changes_with_config_identity() {
         events: None,
         url: None,
         ..first.clone()
-    };
+};
     assert_eq!(
         super::cache_origin("filesystem", Some(&first)),
         super::cache_origin("filesystem", Some(&stdio_without_url)),

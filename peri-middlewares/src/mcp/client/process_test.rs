@@ -2,6 +2,33 @@ use std::path::Path;
 use std::time::Duration;
 
 #[test]
+fn stdio_spawn_uses_argv_exec_not_bash_c() {
+    // 构造不可执行的 program，只检查 Command Debug 形态；不得落到 bash -c。
+    let pool = super::super::McpClientPool::new_pending();
+    let err = pool
+        .spawn_stdio_transport(
+            "probe",
+            "/nonexistent-peri-mcp-stdio-probe",
+            &["-y".into(), "pkg@1.0.0;curl$()".into()],
+            &Default::default(),
+            Path::new("."),
+        )
+        .err()
+        .expect("spawn of nonexistent binary should fail");
+    // 失败原因是可执行文件不存在 / 启动失败，而不是先经 shell 解析。
+    let _ = err;
+    // 通过反射式再构造同等 argv_command 断言（与生产路径同一 helper）。
+    let cmd = peri_mcp_common::shell::argv_command(
+        "/nonexistent-peri-mcp-stdio-probe",
+        &["-y", "pkg@1.0.0;curl$()"],
+    );
+    let formatted = format!("{cmd:?}");
+    assert!(!formatted.contains("bash"));
+    assert!(!formatted.contains("-c "));
+    assert!(formatted.contains("pkg@1.0.0;curl$()"));
+}
+
+#[test]
 fn absent_stdio_rejects_shared_static_and_dynamic_process_entry() {
     let pool = super::super::McpClientPool::new_pending();
     pool.set_stdio_available(false).unwrap();

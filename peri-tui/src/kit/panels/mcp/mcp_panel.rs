@@ -24,8 +24,6 @@ use crate::kit::slash_completion::SlashActionKind;
 use crate::kit::slash_projection::SlashCommandEntry;
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
-use peri_tui_components::list::ListMetrics;
-use peri_tui_components::list::ListViewport;
 use peri_tui_components::panel_mouse::AreaTracker;
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::KeyCode;
@@ -49,10 +47,6 @@ pub(super) enum McpView {
     List,
     Detail,
 }
-
-/// 列表视图行度量：header 2 行（池摘要、空行）+ 每项 2 行（名称行、详情行）
-/// + footer 2 行（空行、提示）。
-pub(super) const LIST_METRICS: ListMetrics = ListMetrics::new(2, 2, 2);
 
 /// 详情目标解析——按 server 名（稳定身份）在最新列表中定位。
 ///
@@ -132,7 +126,11 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let _ = cmd_store;
     let _ = hooks.use_atom(&LANG_VERSION);
 
-    // 视图状态：List ⇄ Detail（OAuth 授权入口）
+    // 页签：默认 Installed，打开面板不自动联网。
+    let active_tab = hooks.use_state(|| McpViewTab::Installed);
+    let market = hooks.use_state(market::MarketState::default);
+    let doctor = hooks.use_state(doctor::DoctorState::default);
+    // 视图状态：List ⇄ Detail（Installed 内；OAuth 授权入口）
     let view = hooks.use_state(|| McpView::List);
     // 详情目标身份：server 名（稳定 key）。进入详情时固定，返回列表后清除；
     // 不用列表下标，刷新缩短列表不会把详情切到别的 server。
@@ -140,6 +138,36 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // 详情视图按钮选择：OAuth server 为 0 = 授权、1 = 返回；默认显式落在
     // 返回，避免列表 Enter 与授权 Enter 的含义混杂。
     let detail_btn = hooks.use_state(|| 0usize);
+    market
+        .write_no_update()
+        .reset_session(control_scope.clone());
+    // 首次进入 Market 才浏览 Registry；Installed 默认页签不联网。
+    let tab_for_market = *active_tab.read();
+    hooks.use_effect(
+        move || {
+            if tab_for_market == McpViewTab::Market {
+                let needs_browse = {
+                    let guard = market.read();
+                    !guard.fetched_once
+                        && !matches!(guard.status, market::MarketFetchStatus::Loading)
+                };
+                if needs_browse {
+                    market::dispatch_browse(market);
+                }
+            }
+            if tab_for_market == McpViewTab::Doctor {
+                let needs_check = {
+                    let guard = doctor.read();
+                    !guard.checked_once && !guard.loading
+                };
+                if needs_check {
+                    doctor.write().checked_once = true;
+                    doctor::dispatch_recheck(doctor);
+                }
+            }
+        },
+        (tab_for_market,),
+    );
     // 面板绘制区域（上一帧，绝对坐标）——鼠标命中反推行号
     let area;
     {
@@ -149,14 +177,6 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // 面板内容宽度：header 复制按钮右对齐用（渲染与鼠标命中必须同源——两者都取
     // AreaTracker 的同一区域，仅首帧未测量时兜底）。
     let content_width = area.map_or(DETAIL_FALLBACK_WIDTH, |rect| rect.width);
-    // 列表视口：绘制与鼠标命中共用同一份结果，面板高度变化时可见项数随之变化
-    let (_term_w, term_h) = hooks.use_terminal_size();
-    let viewport = ListViewport::for_content_rows(
-        crate::kit::panels::shared::list::content_rows(area, term_h),
-        LIST_METRICS,
-        servers.len(),
-        *selected.read(),
-    );
     // 详情目标消失（列表刷新）在 effect 边界收敛：渲染只读状态，不写状态
     let detail_missing = *view.read() == McpView::Detail
         && detail_server(&servers, detail_key.read().as_deref()).is_none();
@@ -186,6 +206,9 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 event,
                 &McpEventCtx {
                     area,
+                    active_tab,
+                    market,
+                    doctor,
                     view,
                     selected,
                     detail_key,
@@ -193,7 +216,6 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     sv,
                     control,
                     control_scope: control_scope.clone(),
-                    viewport,
                     servers: &servers_for_closure,
                     skills_by_server: &skills_for_closure,
                 },
@@ -209,19 +231,60 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         detail_btn,
         sv,
         control,
+        active_tab,
+        market,
+        doctor,
     });
 
     let sel = *selected.read();
-    let mut lines: Vec<Line<'_>> = Vec::new();
+    let current_tab = *active_tab.read();
+    let mut header: Vec<Line<'static>> = Vec::new();
+    let mut body: Vec<Line<'static>> = Vec::new();
+    let mut footer: Vec<Line<'static>> = Vec::new();
 
-    if *view.read() == McpView::Detail {
+    // ── tab bar ──
+    {
+        let active_tab_style = Style::new()
+            .fg(theme_def.read().semantic.text.primary)
+            .bg(theme_def.read().semantic.surface.selection)
+            .bold();
+        let inactive_tab_style = Style::new().fg(theme_def.read().semantic.text.muted);
+        let mut tab_spans = Vec::new();
+        for (tab, label) in tabs::tab_labels() {
+            let style = if tab == current_tab {
+                active_tab_style
+            } else {
+                inactive_tab_style
+            };
+            tab_spans.push(Span::styled(format!("  {label}  "), style));
+        }
+        header.push(Line::from(tab_spans));
+    }
+
+    if current_tab == McpViewTab::Market {
+        market::render_market(
+            &mut header,
+            &mut body,
+            &mut footer,
+            &market.read(),
+            &theme_def.read(),
+        );
+    } else if current_tab == McpViewTab::Doctor {
+        doctor::render_doctor(
+            &mut header,
+            &mut body,
+            &mut footer,
+            &doctor.read(),
+            &theme_def.read(),
+        );
+    } else if *view.read() == McpView::Detail {
         // ── 详情视图（OAuth 授权入口）──
         if let Some(summary) = detail_server(&servers, detail_key.read().as_deref()) {
             let skills = skills_by_server
                 .get(&server_domain_key(&summary.name))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            lines = self::detail::build_detail_lines(
+            let mut detail_lines = self::detail::build_detail_lines(
                 summary,
                 skills,
                 *detail_btn.read(),
@@ -229,7 +292,7 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 content_width,
             );
             if !summary.control.restart && !summary.control.stop {
-                lines.push(
+                detail_lines.push(
                     Line::from(actions::unavailable_message(
                         summary.control.unavailable_reason.as_deref(),
                     ))
@@ -237,8 +300,9 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 );
             }
             if let Some(message) = control.read().message(&summary.name) {
-                lines.push(Line::from(message).fg(theme_def.read().semantic.status.warning));
+                detail_lines.push(Line::from(message).fg(theme_def.read().semantic.status.warning));
             }
+            body.extend(detail_lines);
         }
     } else {
         // ── 列表视图 ──
@@ -251,7 +315,7 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             crate::kit::atoms::McpInitPhase::Ready => i18n::tr("panel-mcp-phase-ready"),
             crate::kit::atoms::McpInitPhase::Failed => i18n::tr("panel-mcp-phase-failed"),
         };
-        lines.push(Line::from(vec![
+        header.push(Line::from(vec![
             Span::styled(
                 i18n::tr("panel-mcp-pool-label"),
                 Style::new().fg(theme_def.read().semantic.text.muted),
@@ -276,105 +340,78 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 Style::new().fg(theme_def.read().semantic.text.primary),
             ),
         ]));
-        lines.push(Line::from(""));
+        header.push(Line::from(""));
 
         if servers.is_empty() {
-            lines.push(Line::from(vec![Span::styled(
+            body.push(Line::from(vec![Span::styled(
                 i18n::tr("panel-mcp-empty"),
                 Style::new().fg(theme_def.read().semantic.text.muted),
             )]));
-            lines.push(Line::from(vec![Span::styled(
+            body.push(Line::from(vec![Span::styled(
                 i18n::tr("panel-mcp-empty-hint"),
                 Style::new().fg(theme_def.read().semantic.text.muted),
             )]));
-        } else {
-            for (i, s) in viewport.window(&servers) {
-                let is_selected = i == sel;
-                let cursor = if is_selected { ">" } else { " " };
-                let name_style = if is_selected {
-                    Style::new()
-                        .fg(theme_def.read().component.panel.title)
-                        .bold()
-                } else {
-                    Style::new().fg(theme_def.read().semantic.text.primary)
-                };
-                let (status_icon, status_color) = self::detail::derive_status_style(&s.status);
-                // OAuth 待授权：状态图标用 warning 色强调 + name 后加徽标
-                let auth_badge = if s.needs_auth {
-                    format!(" {}", i18n::tr("panel-mcp-needs-auth"))
-                } else {
-                    String::new()
-                };
-                let badge_style = Style::new().fg(theme_def.read().semantic.status.warning);
-
-                let status_spans = vec![
-                    Span::styled(
-                        format!(" {} ", cursor),
-                        Style::new().fg(theme_def.read().component.panel.title),
-                    ),
-                    Span::styled(s.name.clone(), name_style),
-                    Span::styled(auth_badge, badge_style),
-                    Span::styled(format!("  {}", status_icon), Style::new().fg(status_color)),
-                    Span::styled(format!(" {}", s.status), Style::new().fg(status_color)),
-                ];
-                lines.push(Line::from(status_spans));
-
-                let mut detail_spans = vec![Span::styled(
-                    i18n::tr_args(
-                        "panel-mcp-server-detail",
-                        &[
-                            (
-                                "transport".to_string(),
-                                FluentValue::from(s.transport.as_str()),
-                            ),
-                            ("count".to_string(), FluentValue::from(s.tools_count as i64)),
-                            (
-                                "skills".to_string(),
-                                FluentValue::from(
-                                    skills_by_server
-                                        .get(&server_domain_key(&s.name))
-                                        .map_or(0, Vec::len)
-                                        as i64,
-                                ),
-                            ),
-                        ],
-                    ),
-                    Style::new().fg(theme_def.read().semantic.text.dim),
-                )];
-                if let Some(version) = &s.version {
-                    detail_spans.push(Span::styled(
-                        format!("  ·  {version}"),
-                        Style::new().fg(theme_def.read().semantic.text.dim),
-                    ));
-                }
-                lines.push(Line::from(detail_spans));
-            }
         }
+        // 非空列表由 installed::build_table 渲染成真正的 Table（见下方）。
 
-        lines.push(Line::from(""));
+        footer.push(Line::from(""));
         // 底部提示统一为列表进入详情；授权只能在详情页显式选择按钮后触发。
-        lines.push(
+        footer.push(
             Line::from(i18n::tr("panel-mcp-list-hint")).fg(theme_def.read().semantic.text.dim),
         );
     }
 
     if let Some(error) = projection_error.read().as_ref() {
-        lines.push(Line::styled(
+        footer.push(Line::styled(
             error.clone(),
             Style::new().fg(theme_def.read().semantic.status.warning),
         ));
     }
-    // 内容行数即滚动缓冲区高度：Paragraph 不换行（长行由面板裁切），每行恰占
-    // 1 个视觉行。必须显式传给 `View`——ScrollView 按子节点约束推导内容高度，
-    // 而 `Text` 默认 `Constraint::Percentage(100)` 会与视口等高，内容永不溢出，
-    // 渲染期把外部滚动偏移钳回 0（滚轮因此完全失效）。
-    let content_height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-    let content = Paragraph::new(ratatui::text::Text::from(lines));
+
+    // Installed 列表、诊断树与市场目录用真正的 Table 组件；其余视图仍是 Text。
+    // 三者共用同一个 ScrollView。
+    let installed_table = if current_tab == McpViewTab::Installed
+        && *view.read() == McpView::List
+        && !servers.is_empty()
+    {
+        installed::build_table(&servers, &skills_by_server, sel, &theme_def.read())
+    } else {
+        None
+    };
+    let doctor_table = if current_tab == McpViewTab::Doctor {
+        doctor::build_table(&doctor.read(), &theme_def.read())
+    } else {
+        None
+    };
+    let market_table = if current_tab == McpViewTab::Market {
+        market::build_table(&market.read(), &theme_def.read())
+    } else {
+        None
+    };
+
+    // 只有中间的 body 进入 ScrollView；页签/摘要/提示固定，滚轮不会把它们带出屏幕。
+    let header_height = u16::try_from(header.len()).unwrap_or(u16::MAX);
+    let body_height = installed_table
+        .as_ref()
+        .map(|table| table.height)
+        .or_else(|| doctor_table.as_ref().map(|table| table.height))
+        .or_else(|| market_table.as_ref().map(|table| table.height))
+        .unwrap_or_else(|| u16::try_from(body.len()).unwrap_or(u16::MAX));
+    let footer_height = u16::try_from(footer.len()).unwrap_or(u16::MAX);
+    let header_content = Paragraph::new(ratatui::text::Text::from(header));
+    let body_content = Paragraph::new(ratatui::text::Text::from(body));
+    let footer_content = Paragraph::new(ratatui::text::Text::from(footer));
 
     // 面板滚轮仲裁注册（每帧覆盖写入；区域与列表命中同源，首帧未测量时为 0 尺寸）
     crate::kit::panel_scroll::register_panel_scroll(PanelKind::Mcp, area.unwrap_or_default(), sv);
 
     panel_shell!(PanelKind::Mcp, {
+            View(
+                width: Constraint::Fill(1),
+                height: Constraint::Length(header_height),
+            ) {
+                Text(text: header_content)
+            }
             ScrollView(
                 scrollbars: crate::kit::panel_registry::clean_scrollbars(),
                 state: Some(sv),
@@ -383,10 +420,24 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             ) {
                 View(
                     width: Constraint::Fill(1),
-                    height: Constraint::Length(content_height),
+                    height: Constraint::Length(body_height),
                 ) {
-                    Text(text: content)
+                    if let Some(table) = installed_table {
+                        { table.element }
+                    } else if let Some(table) = doctor_table {
+                        { table.element }
+                    } else if let Some(table) = market_table {
+                        { table.element }
+                    } else {
+                        Text(text: body_content)
+                    }
                 }
+            }
+            View(
+                width: Constraint::Fill(1),
+                height: Constraint::Length(footer_height),
+            ) {
+                Text(text: footer_content)
             }
     })
 }
@@ -405,7 +456,7 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
         return EventResult::Ignored;
     }
 
-    // ── 鼠标 ──
+    // ── 鼠标：页签栏优先 ──
     if let Event::Mouse(mouse) = &event {
         let Some((row, col)) = peri_tui_components::panel_mouse::left_down(mouse) else {
             return EventResult::Ignored;
@@ -413,25 +464,53 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
         let Some(area) = ctx.area else {
             return EventResult::Consumed;
         };
+        let content_row = row.saturating_sub(area.y).saturating_sub(1);
+        if content_row == tabs::TAB_BAR_ROW {
+            // 页签栏从左边框后开始，且页签标签含 CJK 双宽字符，命中按显示列计算。
+            let col_in = col.saturating_sub(area.x).saturating_sub(1);
+            if let Some(tab) = tabs::hit_tab(col_in) {
+                *ctx.active_tab.write() = tab;
+                *ctx.view.write() = McpView::List;
+                *ctx.detail_key.write() = None;
+                *ctx.sv.write() = ScrollViewState::default();
+                return EventResult::Consumed;
+            }
+        }
+
+        if *ctx.active_tab.read() == McpViewTab::Market {
+            return market::handle_market_event(event, ctx.area, ctx.sv, ctx.market);
+        }
+        if *ctx.active_tab.read() == McpViewTab::Doctor {
+            return doctor::handle_doctor_event(
+                event,
+                ctx.area,
+                ctx.doctor,
+                ctx.sv,
+                ctx.active_tab,
+                ctx.view,
+                ctx.detail_key,
+                ctx.selected,
+            );
+        }
 
         if *ctx.view.read() != McpView::Detail {
             // 列表视图：区域内左键点击 = 选中该项并执行 Enter（click as enter）。
-            // 命中布局与绘制窗口同源（viewport）。
-            if !peri_tui_components::panel_mouse::is_scrollbar_column(mouse, area)
-                && let Some(idx) = peri_tui_components::panel_mouse::hit_item(
-                    mouse,
-                    area,
-                    ctx.viewport.hit_layout(),
-                )
-                && let Some(summary) = ctx.servers.get(idx)
-            {
-                *ctx.selected.write() = idx;
-                *ctx.detail_key.write() = Some(summary.name.clone());
-                *ctx.detail_btn.write() = self::detail::default_detail_btn(summary);
-                // 详情总是从顶部开始：列表的滚动偏移不得带入详情（否则按钮
-                // 命中行与可见行错位）。
-                *ctx.sv.write() = ScrollViewState::default();
-                *ctx.view.write() = McpView::Detail;
+            // 命中与表格渲染同源：屏幕行扣掉 body 起点再加 ScrollView 偏移。
+            if !peri_tui_components::panel_mouse::is_scrollbar_column(mouse, area) {
+                let scroll_start = ctx.sv.read().offset().y as usize;
+                let viewport = installed::body_viewport(area, installed_footer_rows());
+                if let Some(idx) =
+                    installed::item_at(row, area, scroll_start, viewport, ctx.servers.len())
+                    && let Some(summary) = ctx.servers.get(idx)
+                {
+                    *ctx.selected.write() = idx;
+                    *ctx.detail_key.write() = Some(summary.name.clone());
+                    *ctx.detail_btn.write() = self::detail::default_detail_btn(summary);
+                    // 详情总是从顶部开始：列表的滚动偏移不得带入详情（否则按钮
+                    // 命中行与可见行错位）。
+                    *ctx.sv.write() = ScrollViewState::default();
+                    *ctx.view.write() = McpView::Detail;
+                }
             }
             return EventResult::Consumed;
         }
@@ -444,10 +523,12 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
         // 内容行号 = 屏幕行 − 边框 + 滚动偏移：ScrollView 滚动后，可见的首行
         // 对应内容区第 offset 行。不加偏移会把滚动后的按钮判成未滚动行，
         // 导致点击失效/误触 header 复制按钮。
+        // 页签栏占内容区第 0 行；详情按钮行号相对详情正文，需扣除页签。
         let content_row = row
             .saturating_sub(area.y)
             .saturating_sub(1)
-            .saturating_add(ctx.sv.read().offset().y);
+            .saturating_add(ctx.sv.read().offset().y)
+            .saturating_sub(1);
         let Some(summary) = detail_server(ctx.servers, ctx.detail_key.read().as_deref()) else {
             return EventResult::Consumed;
         };
@@ -467,7 +548,7 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
             }
             let x = area.x.saturating_add(button.col);
             if col >= x && col < x.saturating_add(button.hit_width) {
-                activate_detail_btn(
+                activate_detail_btn_with_tabs(
                     button.sel,
                     summary,
                     &ctx.view,
@@ -475,7 +556,10 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
                     &ctx.sv,
                     ctx.control,
                     &ctx.control_scope,
+                    Some(ctx.active_tab),
+                    Some(ctx.doctor),
                 );
+                sync_installed_scroll(ctx);
                 return EventResult::Consumed;
             }
         }
@@ -487,6 +571,44 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
     };
     if key.kind != KeyEventKind::Press {
         return EventResult::Ignored;
+    }
+
+    // Tab / BackTab 切页签（详情内先返回列表语义留给 Esc）。
+    // Market 新增来源草稿打开时，Tab 属于草稿字段切换，不得切换页签。
+    let market_draft_open = *ctx.active_tab.read() == McpViewTab::Market
+        && ctx.market.read().add_source.is_some();
+    if !market_draft_open
+        && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+        && (*ctx.active_tab.read() != McpViewTab::Installed || *ctx.view.read() != McpView::Detail)
+    {
+        let next = if key.code == KeyCode::Tab {
+            tabs::cycle_forward(*ctx.active_tab.read())
+        } else {
+            tabs::cycle_backward(*ctx.active_tab.read())
+        };
+        *ctx.active_tab.write() = next;
+        *ctx.view.write() = McpView::List;
+        *ctx.detail_key.write() = None;
+        *ctx.selected.write() = 0;
+        // 新页签从顶部开始，不能继承上一页签的滚动偏移。
+        *ctx.sv.write() = ScrollViewState::default();
+        return EventResult::Consumed;
+    }
+
+    if *ctx.active_tab.read() == McpViewTab::Market {
+        return market::handle_market_event(event, ctx.area, ctx.sv, ctx.market);
+    }
+    if *ctx.active_tab.read() == McpViewTab::Doctor {
+        return doctor::handle_doctor_event(
+            event,
+            ctx.area,
+            ctx.doctor,
+            ctx.sv,
+            ctx.active_tab,
+            ctx.view,
+            ctx.detail_key,
+            ctx.selected,
+        );
     }
 
     if *ctx.view.read() == McpView::Detail {
@@ -504,6 +626,7 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
                 *ctx.detail_key.write() = None;
                 *ctx.sv.write() = ScrollViewState::default();
                 *ctx.view.write() = McpView::List;
+                sync_installed_scroll(ctx);
             }
             KeyCode::Left | KeyCode::Right => {
                 let Some(summary) = detail_server(ctx.servers, ctx.detail_key.read().as_deref())
@@ -526,7 +649,7 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
                 let b = *ctx.detail_btn.read();
                 if let Some(summary) = detail_server(ctx.servers, ctx.detail_key.read().as_deref())
                 {
-                    activate_detail_btn(
+                    activate_detail_btn_with_tabs(
                         b,
                         summary,
                         &ctx.view,
@@ -534,8 +657,21 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
                         &ctx.sv,
                         ctx.control,
                         &ctx.control_scope,
+                        Some(ctx.active_tab),
+                        Some(ctx.doctor),
                     );
+                    sync_installed_scroll(ctx);
                 }
+            }
+            KeyCode::Tab => {
+                *ctx.active_tab.write() = tabs::cycle_forward(*ctx.active_tab.read());
+                *ctx.view.write() = McpView::List;
+                *ctx.detail_key.write() = None;
+            }
+            KeyCode::BackTab => {
+                *ctx.active_tab.write() = tabs::cycle_backward(*ctx.active_tab.read());
+                *ctx.view.write() = McpView::List;
+                *ctx.detail_key.write() = None;
             }
             _ => {}
         }
@@ -555,27 +691,58 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
             }
         }
         KeyCode::Up => {
-            let mut s = ctx.selected.write();
-            *s = peri_tui_components::list_nav::previous_selection(*s);
+            {
+                let mut s = ctx.selected.write();
+                *s = peri_tui_components::list_nav::previous_selection(*s);
+            }
+            sync_installed_scroll(ctx);
         }
         KeyCode::Down => {
-            let mut s = ctx.selected.write();
-            let count = MCP_SERVERS.state().read().len();
-            if count > 0 {
-                *s = peri_tui_components::list_nav::next_selection(*s, count);
+            {
+                let mut s = ctx.selected.write();
+                let count = ctx.servers.len();
+                if count > 0 {
+                    *s = peri_tui_components::list_nav::next_selection(*s, count);
+                }
             }
+            sync_installed_scroll(ctx);
         }
         _ => {}
     }
     EventResult::Consumed
 }
 
-/// 事件处理上下文：本帧视口 + 面板句柄 + 列表快照。
+/// Installed 列表的 footer 行数：错误投影在提示下方另占一行。
+fn installed_footer_rows() -> usize {
+    installed::footer_rows(SERVICE_PROJECTION_ERROR.state().read().is_some())
+}
+
+/// 键盘移动 / 详情返回后把选中行带回视口；其他页签或详情视图不处理。
+fn sync_installed_scroll(ctx: &McpEventCtx<'_>) {
+    if *ctx.active_tab.read() != McpViewTab::Installed || *ctx.view.read() != McpView::List {
+        return;
+    }
+    let Some(area) = ctx.area else {
+        return;
+    };
+    let viewport = installed::body_viewport(area, installed_footer_rows());
+    installed::sync_scroll(
+        &mut ctx.sv.write(),
+        *ctx.selected.read(),
+        ctx.servers.len(),
+        viewport,
+    );
+}
+
+/// 事件处理上下文：面板句柄 + 列表快照。
 ///
 /// `State<T>` 无公开构造 API，只能从组件挂载取得；集中成一个结构体，事件入口
-/// 签名不再随状态/视口增长（渲染与鼠标命中必须共用同一个 `viewport`）。
+/// 签名不再随状态增长。
 pub(super) struct McpEventCtx<'rows> {
     pub(super) area: Option<Rect>,
+    pub(super) active_tab: State<McpViewTab>,
+    pub(super) market: State<market::MarketState>,
+    pub(super) doctor: State<doctor::DoctorState>,
     pub(super) view: State<McpView>,
     pub(super) selected: State<usize>,
     pub(super) detail_key: State<Option<String>>,
@@ -584,7 +751,6 @@ pub(super) struct McpEventCtx<'rows> {
     pub(super) sv: State<ScrollViewState>,
     pub(super) control: State<actions::ControlState>,
     pub(super) control_scope: crate::application::operations::OperationScope,
-    pub(super) viewport: ListViewport,
     pub(super) servers: &'rows [McpServerSummary],
     /// 当前命令面技能快照（详情鼠标命中按 server 域名取行数）。
     pub(super) skills_by_server: &'rows HashMap<String, Vec<SkillEntry>>,
@@ -593,7 +759,9 @@ pub(super) struct McpEventCtx<'rows> {
 /// 激活详情视图按钮：索引对应 `detail_actions`（header 复制 → 底行 授权/返回）。
 /// 键盘 Enter / 鼠标左键点击共用。复制留在详情视图（错误原文仍需对照阅读）；
 /// 授权/返回回到列表，并重置滚动偏移（列表总是从顶部开始）。
-pub(super) fn activate_detail_btn(
+/// 详情按钮激活；可选页签句柄供「诊断」跳到 Doctor。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn activate_detail_btn_with_tabs(
     idx: usize,
     summary: &McpServerSummary,
     view: &ReactiveHandle<McpView, SingleWaker>,
@@ -601,6 +769,8 @@ pub(super) fn activate_detail_btn(
     sv: &ReactiveHandle<ScrollViewState, SingleWaker>,
     control: State<actions::ControlState>,
     scope: &crate::application::operations::OperationScope,
+    active_tab: Option<State<McpViewTab>>,
+    doctor: Option<State<doctor::DoctorState>>,
 ) {
     match self::detail::detail_action_at(summary, idx) {
         Some(DetailAction::CopyError) => copy_error_summary(summary),
@@ -616,6 +786,19 @@ pub(super) fn activate_detail_btn(
             scope.clone(),
             control,
         ),
+        Some(DetailAction::CheckUpdate) => registry_actions::dispatch_check_update(summary),
+        Some(DetailAction::Uninstall) => registry_actions::dispatch_uninstall(summary),
+        Some(DetailAction::OpenDoctor) => {
+            if let Some(tab) = active_tab {
+                *tab.write() = McpViewTab::Doctor;
+            }
+            if let Some(doctor) = doctor {
+                doctor.write().checked_once = false;
+            }
+            *detail_btn.write() = 0;
+            *sv.write() = ScrollViewState::default();
+            *view.write() = McpView::List;
+        }
         Some(DetailAction::Auth) => {
             start_oauth(summary.name.clone());
             *detail_btn.write() = 0;
@@ -734,9 +917,17 @@ use crate::kit::atoms::MCP_SERVERS;
 
 use crate::kit::atoms::McpServerSummary;
 
+use crate::kit::atoms::McpViewTab;
+
 use crate::kit::atoms::SERVICE_PROJECTION_ERROR;
 
 use crate::kit::atoms::SERVICE_SNAPSHOT;
+
+use super::doctor;
+use super::installed;
+use super::market;
+use super::registry_actions;
+use super::tabs;
 
 #[cfg(test)]
 use super::tests;

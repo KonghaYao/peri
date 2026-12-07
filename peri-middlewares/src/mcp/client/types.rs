@@ -16,6 +16,8 @@ pub enum ClientStatus {
     Failed(String),
     Disconnected,
     Disabled,
+    /// 普通实例因缺必需依赖被准入跳过（未写 `disabled`，可修复后重试）。
+    Skipped(String),
     /// 配置存在但从未尝试连接（不在 clients 表中，仅在 configs 表中）
     Uninitialized,
 }
@@ -75,6 +77,8 @@ pub struct ServerInfo {
     pub url: Option<String>,
     /// 插件来源标识（`"name@marketplace"`），非插件 server 为 None
     pub plugin_source: Option<String>,
+    /// Registry 安装追踪（来自配置 `x-registry`）；手写项为 None。
+    pub x_registry: Option<peri_acp_types::plugin::McpRegistryProvenance>,
 }
 
 /// 连接池级别错误

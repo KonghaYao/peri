@@ -70,6 +70,7 @@ base64 = { version = "0.23.1", features = ["alloc"] }
 sha2.workspace = true
 peri-theme = { path = "../peri-theme" }
 peri-config.workspace = true
+peri-mcp-core.workspace = true
 peri-acp = { path = "../peri-acp" }
 peri-acp-types = { path = "../peri-acp-types" }
 agent-client-protocol = { version = "3.5", features = ["unstable"] }

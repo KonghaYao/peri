@@ -1,0 +1,25 @@
+{
+  "server": {
+    "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "name": "ac.compare/air-conditioners",
+    "description": "US space heaters, air purifiers, humidifiers, dehumidifiers and ACs in stock, with dated prices.",
+    "title": "compare.ac: US space heaters, air purifiers, humidifiers, dehumidifiers and air conditioners",
+    "version": "1.1.0",
+    "websiteUrl": "https://compare.ac/ai-assistants",
+    "remotes": [
+      {
+        "type": "streamable-http",
+        "url": "https://compare.ac/api/mcp"
+      }
+    ]
+  },
+  "_meta": {
+    "io.modelcontextprotocol.registry/official": {
+      "status": "active",
+      "statusChangedAt": "2026-11-30T02:53:33.592743Z",
+      "publishedAt": "2026-11-30T02:53:33.592743Z",
+      "updatedAt": "2026-11-30T02:53:33.592743Z",
+      "isLatest": true
+    }
+  }
+}

@@ -61,13 +61,16 @@ pub(in super::super) struct SkillEntry {
     pub(in super::super) description: String,
 }
 
-/// 详情视图可激活操作，视觉顺序：header 复制 → 底行 授权 → 底行 返回。
+/// 详情视图可激活操作，视觉顺序：header 复制 → 底行管理/启停/授权 → 返回。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in super::super) enum DetailAction {
     CopyError,
     Auth,
     Restart,
     Stop,
+    CheckUpdate,
+    Uninstall,
+    OpenDoctor,
     Back,
 }
 
@@ -78,6 +81,9 @@ impl DetailAction {
             Self::Auth => i18n::tr("panel-mcp-detail-btn-auth"),
             Self::Restart => i18n::tr("panel-mcp-detail-btn-restart"),
             Self::Stop => i18n::tr("panel-mcp-detail-btn-stop"),
+            Self::CheckUpdate => i18n::tr("panel-mcp-detail-btn-check-update"),
+            Self::Uninstall => i18n::tr("panel-mcp-detail-btn-uninstall"),
+            Self::OpenDoctor => i18n::tr("panel-mcp-detail-btn-doctor"),
             Self::Back => i18n::tr("panel-mcp-detail-btn-back"),
         }
     }
@@ -91,13 +97,13 @@ impl DetailAction {
         ButtonChrome::Filled.text(label)
     }
 
-    /// 按钮 tone：授权/重启是主操作，停止是破坏性操作，复制/返回是次要操作。
+    /// 按钮 tone：授权/重启/查更是主操作，停止/卸载是破坏性操作，其余次要。
     #[must_use]
     fn tone(self) -> ButtonTone {
         match self {
-            Self::Auth | Self::Restart => ButtonTone::Primary,
-            Self::Stop => ButtonTone::Danger,
-            Self::CopyError | Self::Back => ButtonTone::Secondary,
+            Self::Auth | Self::Restart | Self::CheckUpdate => ButtonTone::Primary,
+            Self::Stop | Self::Uninstall => ButtonTone::Danger,
+            Self::CopyError | Self::OpenDoctor | Self::Back => ButtonTone::Secondary,
         }
     }
 }
@@ -161,7 +167,7 @@ pub(in super::super) fn button_style(
 /// 无错误摘要时不显示复制按钮——没有可复制的内容，且保持常见（连接失败以外的）
 /// 详情布局与行号契约不变。
 pub(in super::super) fn detail_actions(s: &McpServerSummary) -> Vec<DetailAction> {
-    let mut actions = Vec::with_capacity(3);
+    let mut actions = Vec::with_capacity(6);
     if s.error_summary.is_some() {
         actions.push(DetailAction::CopyError);
     }
@@ -174,6 +180,11 @@ pub(in super::super) fn detail_actions(s: &McpServerSummary) -> Vec<DetailAction
     if s.control.stop {
         actions.push(DetailAction::Stop);
     }
+    if s.registry.is_some() {
+        actions.push(DetailAction::CheckUpdate);
+        actions.push(DetailAction::Uninstall);
+    }
+    actions.push(DetailAction::OpenDoctor);
     actions.push(DetailAction::Back);
     actions
 }

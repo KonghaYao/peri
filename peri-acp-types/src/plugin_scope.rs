@@ -113,7 +113,8 @@ mod tests {
             defer_loading: None,
             source: None,
             workspace_path: None,
-            allowed_tools: None,
+        allowed_tools: None,
+        x_registry: None,
         }
     }
 
@@ -151,7 +152,7 @@ mod tests {
             disabled: Some(true),
             system_mcp: Some(true),
             ..empty_config()
-        };
+};
         assert_eq!(
             typed.validate().unwrap_err(),
             McpServerConfigValidationError::DisabledWithSystemMcp
@@ -162,7 +163,7 @@ mod tests {
             events: None,
             disabled: Some(true),
             ..empty_config()
-        }
+}
         .validate()
         .is_ok());
     }

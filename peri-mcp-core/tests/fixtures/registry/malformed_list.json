@@ -1,0 +1,29 @@
+{
+  "servers": [
+    {
+      "server": {
+        "name": "ok/one",
+        "version": "1.0.0",
+        "remotes": [
+          {
+            "type": "streamable-http",
+            "url": "https://a.example/mcp"
+          }
+        ]
+      }
+    },
+    {
+      "not_a_server": true
+    },
+    {
+      "server": {
+        "name": "bad/no-version",
+        "packages": []
+      }
+    }
+  ],
+  "metadata": {
+    "count": 3,
+    "nextCursor": null
+  }
+}

@@ -167,7 +167,12 @@ pub fn SubAgentDetailPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     );
     let event_scope = history_scope.clone();
 
-    hooks.use_event_handler(EventScope::Current, EventPriority::Normal, move |event| {
+    // High：Tab/BackTab 与 Esc 的多级返回属于详情面板；根层 Normal 先注册，
+    // 不提升优先级会被权限模式循环或关闭面板抢走。弹窗前景优先。
+    hooks.use_event_handler(EventScope::Current, EventPriority::High, move |event| {
+        if crate::kit::focus_router::popup_owns_foreground() {
+            return EventResult::Ignored;
+        }
         if matches!(event, Event::FocusLost | Event::Resize(..)) {
             rich.write_no_update().reset();
             *scrollbar_grab.write_no_update() = None;

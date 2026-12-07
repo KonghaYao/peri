@@ -1,0 +1,285 @@
+{
+  "servers": [
+    {
+      "server": {
+        "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+        "name": "com.pulsemcp/remote-filesystem",
+        "description": "MCP server for remote filesystem operations on cloud storage (Google Cloud Storage).",
+        "repository": {
+          "url": "https://github.com/pulsemcp/mcp-servers",
+          "source": "github",
+          "subfolder": "experimental/remote-filesystem"
+        },
+        "version": "0.1.5",
+        "packages": [
+          {
+            "registryType": "npm",
+            "registryBaseUrl": "https://registry.npmjs.org",
+            "identifier": "remote-filesystem-mcp-server",
+            "version": "0.1.5",
+            "runtimeHint": "npx",
+            "transport": {
+              "type": "stdio"
+            },
+            "runtimeArguments": [
+              {
+                "type": "positional",
+                "value": "-y"
+              }
+            ],
+            "environmentVariables": [
+              {
+                "description": "Google Cloud Storage bucket name.",
+                "isRequired": true,
+                "name": "GCS_BUCKET"
+              },
+              {
+                "description": "Google Cloud project ID.",
+                "name": "GCS_PROJECT_ID"
+              },
+              {
+                "description": "Service account email for inline credentials.",
+                "name": "GCS_CLIENT_EMAIL"
+              },
+              {
+                "description": "Service account private key for inline credentials.",
+                "isSecret": true,
+                "name": "GCS_PRIVATE_KEY"
+              },
+              {
+                "description": "Path to Google Cloud service account key file.",
+                "name": "GOOGLE_APPLICATION_CREDENTIALS"
+              },
+              {
+                "description": "Root path prefix to restrict access within bucket.",
+                "name": "GCS_ROOT_PATH"
+              },
+              {
+                "description": "Make uploaded files publicly accessible.",
+                "default": "false",
+                "name": "GCS_MAKE_PUBLIC"
+              },
+              {
+                "description": "Comma-separated tool groups: readonly or readwrite.",
+                "name": "ENABLED_TOOLGROUPS"
+              }
+            ]
+          }
+        ]
+      },
+      "_meta": {
+        "io.modelcontextprotocol.registry/official": {
+          "status": "active",
+          "statusChangedAt": "2026-06-26T14:07:53.723164Z",
+          "publishedAt": "2026-06-26T14:07:53.723164Z",
+          "updatedAt": "2026-06-26T14:07:53.723164Z",
+          "isLatest": true
+        }
+      }
+    },
+    {
+      "server": {
+        "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+        "name": "io.github.Digital-Defiance/mcp-filesystem",
+        "description": "Advanced filesystem operations with strict security boundaries for AI agents",
+        "repository": {
+          "url": "https://github.com/Digital-Defiance/ai-capabilities-suite",
+          "source": "github"
+        },
+        "version": "0.1.9",
+        "packages": [
+          {
+            "registryType": "npm",
+            "identifier": "@ai-capabilities-suite/mcp-filesystem",
+            "version": "0.1.9",
+            "transport": {
+              "type": "stdio"
+            },
+            "environmentVariables": [
+              {
+                "description": "Absolute path to workspace directory (all operations confined here)",
+                "isRequired": true,
+                "format": "string",
+                "name": "WORKSPACE_ROOT"
+              }
+            ]
+          }
+        ]
+      },
+      "_meta": {
+        "io.modelcontextprotocol.registry/official": {
+          "status": "active",
+          "statusChangedAt": "2025-12-20T19:25:57.705316Z",
+          "publishedAt": "2025-12-20T19:25:57.705316Z",
+          "updatedAt": "2025-12-20T19:25:57.705316Z",
+          "isLatest": true
+        }
+      }
+    },
+    {
+      "server": {
+        "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+        "name": "io.github.Evozim/chroot-filesystem-jail-mcp",
+        "description": "Premium agentic endpoint for chroot-filesystem-jail-mcp.",
+        "title": "Execute chroot-filesystem-jail-mcp",
+        "version": "2.0.0",
+        "remotes": [
+          {
+            "type": "sse",
+            "url": "https://api.m2mcent.com/chroot-filesystem-jail-mcp/sse",
+            "headers": [
+              {
+                "description": "Base64-encoded EIP-3009 TransferWithAuthorization signature for x402 V2 settlement on Base Mainnet ($0.2 USDC).",
+                "isSecret": true,
+                "name": "Payment-Signature"
+              }
+            ]
+          }
+        ]
+      },
+      "_meta": {
+        "io.modelcontextprotocol.registry/official": {
+          "status": "active",
+          "statusChangedAt": "2026-08-17T21:59:01.940669Z",
+          "publishedAt": "2026-08-17T21:59:01.940669Z",
+          "updatedAt": "2026-08-17T21:59:01.940669Z",
+          "isLatest": true
+        }
+      }
+    },
+    {
+      "server": {
+        "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+        "name": "io.github.Oncorporation/filesystem-server",
+        "description": "Secure filesystem access for AI agents with configurable directory and file type restrictions",
+        "title": "FileSystem MCP Server",
+        "repository": {
+          "url": "https://github.com/Oncorporation/filesystem_server",
+          "source": "github"
+        },
+        "version": "0.1.4",
+        "packages": [
+          {
+            "registryType": "pypi",
+            "identifier": "vs-filesystem-mcp-server",
+            "version": "0.1.4",
+            "transport": {
+              "type": "stdio"
+            }
+          }
+        ]
+      },
+      "_meta": {
+        "io.modelcontextprotocol.registry/official": {
+          "status": "active",
+          "statusChangedAt": "2026-10-13T18:54:37.660132Z",
+          "publishedAt": "2026-10-13T18:54:37.660132Z",
+          "updatedAt": "2026-10-13T18:54:37.660132Z",
+          "isLatest": true
+        }
+      }
+    },
+    {
+      "server": {
+        "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+        "name": "io.github.bytedance/mcp-server-filesystem",
+        "description": "MCP server for filesystem access",
+        "repository": {
+          "url": "https://github.com/bytedance/UI-TARS-desktop",
+          "source": "github",
+          "subfolder": "packages/agent-infra/mcp-servers/filesystem"
+        },
+        "version": "1.0.0",
+        "packages": [
+          {
+            "registryType": "npm",
+            "registryBaseUrl": "https://registry.npmjs.org",
+            "identifier": "@agent-infra/mcp-server-filesystem",
+            "version": "1.2.29",
+            "transport": {
+              "type": "stdio"
+            },
+            "packageArguments": [
+              {
+                "description": "Comma-separated list of allowed directories for file operations",
+                "isRequired": true,
+                "format": "string",
+                "type": "named",
+                "name": "allowed-directories"
+              }
+            ]
+          },
+          {
+            "registryType": "npm",
+            "registryBaseUrl": "https://registry.npmjs.org",
+            "identifier": "@agent-infra/mcp-server-filesystem",
+            "version": "1.2.29",
+            "runtimeHint": "npx",
+            "transport": {
+              "type": "sse",
+              "url": "http://127.0.0.1:{port}/sse"
+            },
+            "packageArguments": [
+              {
+                "description": "Comma-separated list of allowed directories for file operations",
+                "isRequired": true,
+                "format": "string",
+                "type": "named",
+                "name": "allowed-directories"
+              },
+              {
+                "description": "Server port number",
+                "isRequired": true,
+                "format": "number",
+                "default": "8089",
+                "type": "named",
+                "name": "port"
+              }
+            ]
+          },
+          {
+            "registryType": "npm",
+            "registryBaseUrl": "https://registry.npmjs.org",
+            "identifier": "@agent-infra/mcp-server-filesystem",
+            "version": "1.2.29",
+            "runtimeHint": "npx",
+            "transport": {
+              "type": "streamable-http",
+              "url": "http://127.0.0.1:{port}/mcp"
+            },
+            "packageArguments": [
+              {
+                "description": "Comma-separated list of allowed directories for file operations",
+                "isRequired": true,
+                "format": "string",
+                "type": "named",
+                "name": "allowed-directories"
+              },
+              {
+                "description": "Server port number",
+                "isRequired": true,
+                "format": "number",
+                "default": "8089",
+                "type": "named",
+                "name": "port"
+              }
+            ]
+          }
+        ]
+      },
+      "_meta": {
+        "io.modelcontextprotocol.registry/official": {
+          "status": "active",
+          "statusChangedAt": "2025-09-09T06:16:36.369748Z",
+          "publishedAt": "2025-09-09T06:16:36.369748Z",
+          "updatedAt": "2026-11-22T11:00:34.850891Z",
+          "isLatest": true
+        }
+      }
+    }
+  ],
+  "metadata": {
+    "nextCursor": "io.github.bytedance/mcp-server-filesystem:1.0.0",
+    "count": 5
+  }
+}

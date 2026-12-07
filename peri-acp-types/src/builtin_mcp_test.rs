@@ -44,6 +44,7 @@ fn empty_config() -> McpServerConfig {
         source: None,
         workspace_path: None,
         allowed_tools: None,
+        x_registry: None,
     }
 }
 

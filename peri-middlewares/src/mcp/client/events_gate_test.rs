@@ -230,6 +230,7 @@ fn server_config(
         workspace_path: None,
         source: None,
         allowed_tools: None,
+        x_registry: None,
     }
 }
 

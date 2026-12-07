@@ -244,6 +244,7 @@ fn builtin_entry(instance: &BuiltinMcpInstance) -> McpServerConfig {
             instance: instance.instance.to_string(),
         }),
         allowed_tools: None,
+        x_registry: None,
     }
 }
 

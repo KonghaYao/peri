@@ -188,6 +188,7 @@ fn make_default_mcp_server() -> McpServerConfig {
         source: None,
         workspace_path: None,
         allowed_tools: None,
+        x_registry: None,
     }
 }
 
@@ -927,3 +928,4 @@ fn explanations_omit_environment_secrets_while_debug_preserves_inputs() {
 
 include!("system_test/beta_configuration.rs");
 include!("system_test/concurrency.rs");
+include!("system_test/mcp_global_write.rs");

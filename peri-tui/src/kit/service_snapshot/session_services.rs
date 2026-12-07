@@ -126,6 +126,9 @@ struct McpServer {
     /// 服务器 URL（HTTP 传输）；详情视图展示。
     #[serde(default)]
     url: Option<String>,
+    /// Registry 受管安装摘要；手写项缺省为 None。
+    #[serde(default)]
+    registry: Option<crate::kit::atoms::McpRegistrySummary>,
 }
 
 #[derive(Deserialize)]
@@ -293,6 +296,7 @@ pub(super) fn decode_mcp(
             }),
             error_summary: server.error_summary,
             url: server.url,
+            registry: server.registry,
             ..McpServerSummary::default()
         })
         .collect();

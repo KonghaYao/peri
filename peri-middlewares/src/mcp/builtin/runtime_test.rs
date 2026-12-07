@@ -690,6 +690,7 @@ fn builtin_config(instance: &str) -> McpServerConfig {
         workspace_path: None,
         source: builtin_source(instance),
         allowed_tools: None,
+        x_registry: None,
     }
 }
 

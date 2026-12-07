@@ -227,9 +227,11 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     );
 
     // ── 键盘 ──
+    // High：Tab/BackTab 由面板页签消费，不能被根层 Normal 的权限模式循环抢走。
+    // 搜索框 handler 同优先级且先注册；弹窗让路由两个 handler 自己判定。
     hooks.use_event_handler_with_options(
         EventScope::Current,
-        EventPriority::Normal,
+        EventPriority::High,
         EventOptions { hit_test: true },
         move |event| {
             panel_handler::handle_panel_event(

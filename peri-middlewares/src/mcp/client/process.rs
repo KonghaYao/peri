@@ -112,8 +112,9 @@ impl super::McpClientPool {
         env: &HashMap<String, String>,
         cwd: &Path,
     ) -> io::Result<McpStdioTransport> {
+        // Registry / 用户 MCP 配置里的 args 不可信：必须 argv 直传，禁止 bash -c。
         let arg_strs: Vec<_> = args.iter().map(String::as_str).collect();
-        let mut cmd = peri_mcp_common::shell::shell_command(command, &arg_strs);
+        let mut cmd = peri_mcp_common::shell::argv_command(command, &arg_strs);
         cmd.envs(env).current_dir(cwd);
         self.spawn_process_command(cmd, Some(command), Some(server_name))
     }

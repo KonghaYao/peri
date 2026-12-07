@@ -14,6 +14,11 @@
 
 mod actions;
 mod detail;
+mod doctor;
+mod installed;
+mod market;
+mod registry_actions;
+mod tabs;
 
 #[cfg(test)]
 #[path = "mcp/detail_tables_test.rs"]
@@ -22,6 +27,9 @@ mod detail_tables_test;
 #[cfg(test)]
 #[path = "mcp/scroll_test.rs"]
 mod scroll_test;
+#[cfg(test)]
+#[path = "mcp/tabs_test.rs"]
+mod tabs_test;
 #[cfg(test)]
 mod tests;
 

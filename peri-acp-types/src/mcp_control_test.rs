@@ -44,6 +44,57 @@ fn historical_mcp_notification_reads_and_serializes_only_current_name() {
 }
 
 #[test]
+fn reconcile_dto_roundtrips_and_rejects_system_privileges() {
+    let request: McpControlRequest = serde_json::from_value(serde_json::json!({
+        "sessionId": "s1",
+        "serverName": "docs",
+        "action": "reconcile",
+        "operationId": "op-1",
+        "target": {
+            "kind": "upsert",
+            "config": {
+                "url": "https://example.com/mcp",
+                "dynamic": true
+            },
+            "projectShadowed": false
+        }
+    }))
+    .unwrap();
+    request.validate().unwrap();
+    assert_eq!(request.action(), crate::mcp_control::McpControlAction::Reconcile);
+    assert!(
+        serde_json::from_value::<McpControlRequest>(serde_json::to_value(&request).unwrap())
+            .is_ok()
+    );
+
+    let system: McpControlRequest = serde_json::from_value(serde_json::json!({
+        "sessionId": "s1",
+        "serverName": "docs",
+        "action": "reconcile",
+        "operationId": "op-2",
+        "target": {
+            "kind": "upsert",
+            "config": {
+                "command": "tool",
+                "systemMcp": true
+            }
+        }
+    }))
+    .unwrap();
+    assert!(system.validate().is_err());
+
+    let remove: McpControlRequest = serde_json::from_value(serde_json::json!({
+        "sessionId": "s1",
+        "serverName": "plugin:pack:docs",
+        "action": "reconcile",
+        "operationId": "op-3",
+        "target": { "kind": "remove" }
+    }))
+    .unwrap();
+    remove.validate().unwrap();
+}
+
+#[test]
 fn invalid_transport_configuration_is_rejected_and_opaque_stop_names_are_allowed() {
     for config in [
         serde_json::json!({"type":"http","url":"file:///private/config"}),

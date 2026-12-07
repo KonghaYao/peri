@@ -1,0 +1,12 @@
+{
+  "server": {
+    "name": "org.example/sse-only",
+    "version": "1.0.0",
+    "remotes": [
+      {
+        "type": "sse",
+        "url": "https://example.org/sse"
+      }
+    ]
+  }
+}

@@ -4,7 +4,8 @@
 //! 本模块把身份解析结果与滚动视口对齐，保证高亮可见、动作目标仍是列表成员。
 
 use ratatui_kit::components::scroll_view::ScrollViewState;
-use ratatui_kit::ratatui::layout::Position;
+
+use crate::kit::panels::shared::scroll::keep_selection_visible;
 
 /// 刷新帧的选中行落位：身份解析换行或视口尺寸变化后，把选中行带回视口。
 ///
@@ -36,25 +37,6 @@ pub(super) fn visible_target(
     selected_id
         .filter(|id| threads.iter().any(|thread| thread.id == *id))
         .map(str::to_owned)
-}
-
-pub(super) fn keep_selection_visible(
-    state: &mut ScrollViewState,
-    selected: usize,
-    count: usize,
-    viewport: usize,
-) {
-    if count == 0 || viewport == 0 {
-        return;
-    }
-    let max_start = count.saturating_sub(viewport);
-    let mut start = state.offset().y as usize;
-    if selected < start {
-        start = selected;
-    } else if selected >= start.saturating_add(viewport) {
-        start = selected.saturating_add(1).saturating_sub(viewport);
-    }
-    state.set_offset(Position::new(0, start.min(max_start) as u16));
 }
 
 use crate::kit::atoms::ThreadSummary;

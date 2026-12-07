@@ -139,6 +139,27 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let event_threads = threads.clone();
 
     // ── 键盘 + 鼠标处理 ──
+    // High：确认删除的 Esc 是面板内取消；根层 Normal 的 Esc（关面板）先注册，
+    // 不提升优先级会把取消变成关闭整个面板。仅在确认态消费，其余让根层处理。
+    hooks.use_event_handler(EventScope::Current, EventPriority::High, {
+        move |event| {
+            if crate::kit::focus_router::popup_owns_foreground() {
+                return EventResult::Ignored;
+            }
+            let Event::Key(key) = event else {
+                return EventResult::Ignored;
+            };
+            if key.kind != KeyEventKind::Press || key.code != KeyCode::Esc {
+                return EventResult::Ignored;
+            }
+            if confirm_delete.read().is_some() {
+                *confirm_delete.write() = None;
+                return EventResult::Consumed;
+            }
+            EventResult::Ignored
+        }
+    });
+
     hooks.use_event_handler_with_options(
         EventScope::Current,
         EventPriority::Normal,
@@ -239,9 +260,6 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             }
                             *confirm_delete.write() = None;
                         }
-                        KeyCode::Esc => {
-                            *confirm_delete.write() = None;
-                        }
                         _ => {
                             *confirm_delete.write() = None;
                         }
@@ -302,7 +320,7 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         let selected =
                             peri_tui_components::list_nav::previous_selection(*cursor.read());
                         set_selection(&cursor, &selected_id, selected, &event_threads);
-                        selection::keep_selection_visible(
+                        crate::kit::panels::shared::scroll::keep_selection_visible(
                             &mut sv.write(),
                             selected,
                             item_count,
@@ -312,7 +330,7 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     KeyCode::PageUp => {
                         let selected = cursor.read().saturating_sub(viewport_rows);
                         set_selection(&cursor, &selected_id, selected, &event_threads);
-                        selection::keep_selection_visible(
+                        crate::kit::panels::shared::scroll::keep_selection_visible(
                             &mut sv.write(),
                             selected,
                             item_count,
@@ -321,7 +339,7 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     }
                     KeyCode::Home => {
                         set_selection(&cursor, &selected_id, 0, &event_threads);
-                        selection::keep_selection_visible(
+                        crate::kit::panels::shared::scroll::keep_selection_visible(
                             &mut sv.write(),
                             0,
                             item_count,
@@ -341,7 +359,7 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             _ => item_count.saturating_sub(1),
                         };
                         set_selection(&cursor, &selected_id, selected, &event_threads);
-                        selection::keep_selection_visible(
+                        crate::kit::panels::shared::scroll::keep_selection_visible(
                             &mut sv.write(),
                             selected,
                             item_count,
