@@ -846,11 +846,12 @@ stateDiagram-v2
   工作目录或预留。Loom 存量自动迁移（本版本不支持）、双副本并发首启与删除事务的故障
   边界尚待验收。
 - `turns.usage` 记录宿主上报的每 turn token 累计（只有 context、缺少 `_meta` 时仅写
-  `context_used`/`context_size`；从未上报时仍为 `null`）。协商 `peri.usageCoverage` 后，
-  provider 未返回 usage 的调用会产生一条 `tokensReported=false` 收据：该 turn 有
-  `model_calls` 与 `coverage:"none"`，但仍没有 token 计数。`calls` 保持「有 token 上报
-  的调用数」旧语义，`model_calls` 才是全部已观察调用；聚合含无 `model_calls` 的旧行时
-  `coverage:"unknown"`、`model_calls` 只是下限。辅助调用（标题/预测/compact）不计入
+  `context_used`/`context_size`；从未上报时仍为 `null`）。同时协商 `peri.tokenStats` 与
+  `peri.usageCoverage` 后，provider 未返回 usage 的调用会产生一条 `tokensReported=false`
+  收据：该 turn 的 `model_calls` 计入这次调用，但仍没有 token 计数。`coverage` 由计数
+  派生：该 turn 所有调用都没上报 token 才是 `"none"`，部分上报是 `"partial"`。`calls`
+  保持「有 token 上报的调用数」旧语义，`model_calls` 才是全部已观察调用；聚合含无
+  `model_calls` 的旧行时 `coverage:"unknown"`、`model_calls` 只是下限。辅助调用（标题/预测/compact）不计入
   `turn.usage`；子 Agent 的调用与 token 并入父 turn，`request_ids` 可能混合 root 与
   child，无法按来源拆分成本。`subagent_id` 恒 `null`；
   `prompt_cache_options` 只持久化/回显，本地模型链

@@ -19,7 +19,9 @@ pub struct PeriCaps {
     /// `size=context_window` 是 ACP 必填占位，协商本 cap 的消费者必须在
     /// `tokensReported=false` 时忽略这两个数。仅在 `token_stats == true`
     /// 时生效：二者同时为真才产生收据，单独打开本 flag 不得改变 wire。
-    /// 默认 false —— 旧客户端不会收到收据，wire 与今天一致。
+    /// 默认 false —— 旧客户端不会收到收据。与基线的 wire 差异只在「provider 未
+    /// 返回 usage」这一路：基线把缺失折叠成 0 并发 `used=0` 数值帧，现在不发任何
+    /// 帧（这是不伪造 0 的意图，不是兼容保证）；有 usage 的帧形状不变。
     #[serde(default)]
     pub usage_coverage: bool,
     /// 控制 `AvailableCommandsUpdate._meta.skillNames`

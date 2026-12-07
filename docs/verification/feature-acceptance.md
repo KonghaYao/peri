@@ -398,10 +398,13 @@ ignored，fmt/clippy 通过。以上为阶段记录，本轮文档变更未重�
 
 5. **usage 缺失 vs 显式 0（2026-12-07 追加）**：`ObserveEvent::LlmCallEnd.usage` 改为
    `Option<TokenUsage>`（provider 缺失不再折叠为 0；成功/失败路径都保留 `None`；
-   `request_id` 独立）；新增客户端能力 `peri.usageCoverage`（默认 false）：协商后
-   `usage=None` 的调用发一条 `UsageUpdate` 收据（`used=0`/`size` 为 ACP 占位、
-   `_meta.tokensReported=false`，只带 `model`/`requestId`，不写 token 字段），未协商时
-   wire 与今天一致。`turn.usage` 新增 `model_calls`（全部已观察调用，含收据/失败/子
+   `request_id` 独立）；新增客户端能力 `peri.usageCoverage`（默认 false）。只有同时协商
+   `peri.tokenStats` 与 `peri.usageCoverage` 时，`usage=None` 的调用才发一条
+   `UsageUpdate` 收据（`used=0`/`size` 为 ACP 占位、`_meta.tokensReported=false`，只带
+   `model`/`requestId`，不写 token 字段；只协商其一时不发）。**有意的 wire 变化**：基线
+   对无 usage 的调用会发 `used=0` 的数值帧（`reason.rs` 曾把缺失折叠成 `Some(0,0)`），
+   本变更起该调用不再发数值帧——未协商 `usageCoverage` 的客户端不再收到这条 0 帧，
+   其余帧形状不变。`turn.usage` 新增 `model_calls`（全部已观察调用，含收据/失败/子
    Agent 转发）、`request_ids`（最近 32 个，越界从队首丢弃并计 `request_ids_omitted`）
    与派生 `coverage`（`complete`/`partial`/`none`/`unknown`）；`calls` 保持「有 token
    上报的调用数」旧语义。四组输入（缺失/缺失、0/0、缺失/33、22/33）分别得到

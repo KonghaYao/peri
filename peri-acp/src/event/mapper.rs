@@ -281,7 +281,10 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) ->
             )]
         }
 
-        // 未协商本 cap（旧客户端/SDK/cli_print）：无 UsageUpdate 输出，与今天一致。
+        // 未协商本 cap（旧客户端/SDK/cli_print）：该调用不产生任何 UsageUpdate。
+        // 这是相对基线（`reason.rs` 曾把缺失 usage 折叠成 `Some(0,0)`，因此总会发
+        // 一条 `used=0` 数值帧）的有意 wire 变化：缺失不再被伪装成 0。有 usage 的
+        // 数值帧形状不变。
         ExecutorEvent::LlmCallEnd { usage: None, .. } => vec![MappedEvent::standard(vec![])],
 
         // ── All other variants: no SessionUpdate output ──────────────────────────
