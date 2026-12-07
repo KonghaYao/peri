@@ -14,8 +14,6 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::panel_types::PanelKind;
 
-use peri_tui_components::list::ListViewport;
-
 use ratatui_kit::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -676,15 +674,9 @@ const TEST_AREA: Rect = Rect {
 };
 
 impl MountedPanel {
-    /// 走真实事件入口（弹窗让路判定 + 鼠标/键盘分支），视口按测试区域推导。
+    /// 走真实事件入口（弹窗让路判定 + 鼠标/键盘分支）。
     fn event(&self, event: Event) -> EventResult {
         let servers = MCP_SERVERS.state().read().clone();
-        let viewport = ListViewport::for_content_rows(
-            crate::kit::panels::shared::list::content_rows(Some(TEST_AREA), TEST_AREA.height),
-            super::LIST_METRICS,
-            servers.len(),
-            *self.selected.read(),
-        );
         let skills = std::collections::HashMap::new();
         super::handle_mcp_event(
             event,
@@ -700,7 +692,6 @@ impl MountedPanel {
                 sv: self.sv,
                 control: self.control,
                 control_scope: super::actions::current_scope(),
-                viewport,
                 servers: &servers,
                 skills_by_server: &skills,
             },
@@ -870,31 +861,28 @@ fn panel_keeps_keys_when_no_popup() {
 
 // ── 动态视口与稳定身份（批次 B）────────────────────────────────────────
 
-/// 视口回归：可见项数由面板内容区行数决定，不再固定为 6。
+/// 视口回归：可见行数由面板高度决定（表格被 ScrollView 裁切），不再固定。
 #[test]
 #[serial]
 fn visible_items_follow_panel_height() {
     let _guard = ForegroundGuard::capture();
     *MCP_SERVERS.state().write() = (0..12).map(|i| server(&format!("mcpsrv{i:02}"))).collect();
 
-    // 60×10：内容区 8 行，度量 (3,2,2)（含页签）放得下 1 项
+    // 80×14：内容区 12 行，body 视口 7 行；表格前缀 3 行后放得下 4 项。
     let short = buffer_text(&ratatui_kit::test_util::render_frames(
         element!(super::McpPanel()),
-        60,
-        10,
+        80,
+        14,
         2,
     ));
     assert!(short.contains("mcpsrv00"), "矮面板至少渲染第一项");
-    assert!(
-        !short.contains("mcpsrv01"),
-        "内容区 8 行在页签后只放得下 1 项"
-    );
-    assert!(!short.contains("mcpsrv02"), "后续项必须被视口裁掉");
+    assert!(short.contains("mcpsrv03"), "视口内第四项必须可见");
+    assert!(!short.contains("mcpsrv04"), "后续项必须被视口裁掉");
 
-    // 60×40：内容区 38 行 → 17 项，12 个 server 全部渲染
+    // 80×40：body 视口 33 行，12 个 server 全部渲染
     let tall = buffer_text(&ratatui_kit::test_util::render_frames(
         element!(super::McpPanel()),
-        60,
+        80,
         40,
         2,
     ));
@@ -913,10 +901,10 @@ fn click_on_row_opens_detail_for_that_server() {
     *POPUP_KIND.state().write() = None;
     *MCP_SERVERS.state().write() = vec![server("alpha"), server("beta")];
 
-    // 面板 60×18：内容行 4..6 = 第二项（header 2 行 + 每项 2 行）
+    // 面板 60×18：body 前缀 3 行（上边框/表头/分隔线）后，屏幕行 8 = 第二项
     let (tx, rx) = std::sync::mpsc::channel();
     mount_panel(move |panel| {
-        let result = panel.event(left_down(6, 5));
+        let result = panel.event(left_down(8, 5));
         assert_eq!(*panel.selected.read(), 1, "点击必须选中被点的那一项");
         assert_eq!(*panel.view.read(), McpView::Detail);
         assert_eq!(panel.detail_key.read().as_deref(), Some("beta"));
@@ -939,6 +927,134 @@ fn click_on_scrollbar_column_does_not_open_detail() {
         assert_eq!(*panel.selected.read(), 0);
         assert_eq!(*panel.view.read(), McpView::List);
         assert!(panel.detail_key.read().is_none());
+    });
+}
+
+/// Installed 页签必须渲染真正的 Table：7 个表头同处一行、边框完整、行内容成列，
+/// 选中态走表格行高亮而不是 `>` 光标。
+#[test]
+#[serial]
+fn installed_renders_a_bordered_table_with_seven_columns() {
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = vec![McpServerSummary {
+        name: "alpha".into(),
+        transport: "stdio".into(),
+        tools_count: 12,
+        version: Some("1.2.3".into()),
+        status: "connected".into(),
+        ..McpServerSummary::default()
+    }];
+
+    let buf = mount_panel_frames(2, |_, _| {});
+    let text = buffer_text(&buf);
+    for glyph in ['┌', '┬', '┐', '├', '┼', '┤', '└', '┴', '┘', '│'] {
+        assert!(
+            text.contains(glyph),
+            "Installed 页必须用 Table（缺 {glyph}）：\n{text}"
+        );
+    }
+    let header_line = text
+        .lines()
+        .find(|line| {
+            [
+                "#",
+                "name",
+                "transport",
+                "tools",
+                "skills",
+                "version",
+                "status",
+            ]
+            .iter()
+            .all(|header| line.contains(header))
+        })
+        .unwrap_or_else(|| panic!("7 个表头必须同处一行：\n{text}"));
+    assert!(
+        header_line.trim_end().ends_with('│'),
+        "表头行必须收在右边框且不溢出：\n{text}"
+    );
+    for cell in ["alpha", "stdio", "12", "v1.2.3", "✔ connected"] {
+        assert!(text.contains(cell), "表格须渲染 {cell}：\n{text}");
+    }
+    assert!(
+        !text.contains('>') && !text.contains('▶'),
+        "选中态不得用文本光标：\n{text}"
+    );
+
+    let alpha_y = text
+        .lines()
+        .position(|line| line.contains("alpha"))
+        .expect("表格须渲染 alpha 行") as u16;
+    let alpha_x = (0..buf.area.width)
+        .find(|&x| buf[(x, alpha_y)].symbol() == "a")
+        .expect("alpha 单元格");
+    assert_ne!(
+        buf[(alpha_x, alpha_y)].bg,
+        ratatui::style::Color::Reset,
+        "选中行必须有背景高亮：\n{text}"
+    );
+}
+
+/// 空列表仍走文本空态，不画表格。
+#[test]
+#[serial]
+fn installed_empty_list_keeps_text_state() {
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = vec![];
+
+    let text = buffer_text(&mount_panel_frames(2, |_, _| {}));
+    assert!(
+        text.contains("No MCP servers configured"),
+        "空列表必须保留文本空态：\n{text}"
+    );
+    assert!(!text.contains('┌'), "空列表不得渲染表格：\n{text}");
+}
+
+/// 列表滚动后点击：行号必须加回 ScrollView 偏移，命中当前可见项。
+#[test]
+#[serial]
+fn installed_click_accounts_for_scroll_offset() {
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = (0..20).map(|i| server(&format!("mcpsrv{i:02}"))).collect();
+
+    mount_panel(|panel| {
+        *panel.sv.write() = ScrollViewState::with_offset(Position::new(0, 5));
+        // 视口首行（body 行 0）对应表格第 5 行：减去 3 行前缀 = item 2。
+        assert_eq!(panel.event(left_down(4, 5)), EventResult::Consumed);
+        assert_eq!(*panel.selected.read(), 2);
+        assert_eq!(*panel.view.read(), McpView::Detail);
+        assert_eq!(panel.detail_key.read().as_deref(), Some("mcpsrv02"));
+    });
+}
+
+/// 上下键移动选中行后，表格滚动偏移必须把选中行带回视口。
+#[test]
+#[serial]
+fn installed_down_arrow_keeps_selected_row_visible() {
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = (0..20).map(|i| server(&format!("mcpsrv{i:02}"))).collect();
+
+    mount_panel(|panel| {
+        for _ in 0..12 {
+            panel.event(key(KeyCode::Down));
+        }
+        assert_eq!(*panel.selected.read(), 12);
+        let offset = panel.sv.read().offset().y as usize;
+        let viewport = super::installed::body_viewport(TEST_AREA, super::installed::FOOTER_ROWS);
+        let selected_row = 12 + super::installed::TABLE_ROWS_BEFORE_DATA;
+        assert!(offset > 0, "选中行超出视口后必须滚动");
+        assert!(
+            (offset..offset + viewport).contains(&selected_row),
+            "选中行必须落在视口内：offset={offset} viewport={viewport}"
+        );
     });
 }
 
@@ -990,12 +1106,12 @@ fn entering_and_leaving_detail_resets_scroll_offset() {
     let _guard = ForegroundGuard::capture();
     *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
     *POPUP_KIND.state().write() = None;
-    *MCP_SERVERS.state().write() = vec![server("alpha")];
+    *MCP_SERVERS.state().write() = (0..20).map(|i| server(&format!("mcpsrv{i:02}"))).collect();
 
     mount_panel(|panel| {
         *panel.sv.write() = ScrollViewState::with_offset(Position::new(0, 5));
-        // 内容行 4 = 第一项的第二行（列表 header 3 行含页签 + 每项 2 行）。
-        assert_eq!(panel.event(left_down(5, 5)), EventResult::Consumed);
+        // 视口首行对应表格第 5 行：减去 3 行前缀 = item 2；进入详情必须重置偏移。
+        assert_eq!(panel.event(left_down(4, 5)), EventResult::Consumed);
         assert_eq!(*panel.view.read(), McpView::Detail);
         assert_eq!(panel.sv.read().offset().y, 0, "进入详情必须重置偏移");
 
@@ -1165,8 +1281,8 @@ fn doctor_renders_a_bordered_table_with_emoji_status() {
     assert!(text.contains('✅'), "表格须渲染 emoji 状态：\n{text}");
 }
 
-/// Market 目录必须是真正的 Table：五列（名称/版本/状态/已安装/描述）各成列，
-/// title 缺失回退 name，描述折成单行，选中行带 `>` 光标。
+/// Market 目录必须是真正的 Table：五列（序号/名称/版本/描述/状态）各成列，
+/// title 缺失回退 name，描述折成单行，已安装条目的名称前带 ✅。
 #[test]
 #[serial]
 fn market_renders_a_bordered_table_with_five_columns() {
@@ -1212,15 +1328,27 @@ fn market_renders_a_bordered_table_with_five_columns() {
             "市场页必须用 Table 画出表格（缺 {glyph}）：\n{text}"
         );
     }
-    for header in ["name", "version", "status", "installed", "description"] {
+    for header in ["#", "name", "version", "description", "status"] {
         assert!(
             text.contains(header),
             "表格须渲染 {header} 列头：\n{text}"
         );
     }
-    for cell in ["Alpha", "v1.2.3", "active", "alpha-local", "alpha description"] {
+    for cell in ["Alpha", "v1.2.3", "active", "alpha description"] {
         assert!(text.contains(cell), "表格须渲染条目字段 {cell}：\n{text}");
     }
+    let alpha_line = text
+        .lines()
+        .find(|line| line.contains("Alpha"))
+        .expect("表格须渲染 Alpha 行");
+    assert!(
+        alpha_line.contains('✅'),
+        "已安装条目须在名称前带 ✅：\n{text}"
+    );
+    assert!(
+        !text.contains("alpha-local"),
+        "已安装列已移除，不得再渲染本地实例名：\n{text}"
+    );
     // title 缺失回退 name；description 里的换行折成空格，仍在一行内。
     assert!(text.contains("beta-cli"), "title 缺失须回退 name：\n{text}");
     assert!(text.contains("v0.9.0"), "第二行版本须渲染：\n{text}");
@@ -1228,8 +1356,16 @@ fn market_renders_a_bordered_table_with_five_columns() {
         text.contains("beta description"),
         "描述必须单行渲染：\n{text}"
     );
-    assert!(text.contains("> Alpha"), "选中行须带 > 光标：\n{text}");
-    assert!(text.contains("  beta-cli"), "未选中行不得带光标：\n{text}");
+    // 选中行不再用文本光标，改为表格行高亮（单元格 Span 样式会被 Table 压平）。
+    let alpha_cell = (0..buf.area.height)
+        .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+        .find(|&(x, y)| buf[(x, y)].symbol() == "A")
+        .expect("表格须渲染 Alpha");
+    assert_ne!(
+        buf[alpha_cell].bg,
+        ratatui::style::Color::Reset,
+        "选中行须有行高亮：\n{text}"
+    );
 }
 
 /// Market 默认来源：Peri 市场（netlify），不再默认注入官方 Registry。

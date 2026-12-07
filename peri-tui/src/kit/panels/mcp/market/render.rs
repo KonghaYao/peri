@@ -27,12 +27,12 @@ pub(super) const TABLE_ROWS_BEFORE_DATA: usize = 3;
 /// Grid 表格在数据行之后占用的行数：下边框。
 pub(super) const TABLE_ROWS_AFTER_DATA: usize = 1;
 
+/// 序号列宽：容纳三位数行号。
+const ROW_COL_WIDTH: u16 = 3;
 /// 版本列宽：容纳常见的 `v1.2.3` 与短预发布后缀。
 const VERSION_COL_WIDTH: u16 = 10;
 /// 状态列宽：容纳目录生命周期最长的 `deprecated`。
 const STATUS_COL_WIDTH: u16 = 10;
-/// 已安装列宽：显示本地实例名，超长由表格截断。
-const INSTALLED_COL_WIDTH: u16 = 12;
 
 pub(crate) fn render_market(
     header: &mut Vec<Line<'static>>,
@@ -150,9 +150,10 @@ pub(crate) fn render_market(
     footer.push(Line::from(hint).style(dim));
 }
 
-/// 表格列：名称与描述分走剩余宽度，版本/状态/已安装定宽。
+/// 表格列：序号定宽，名称与描述分走剩余宽度，版本/状态定宽。
 fn table_columns() -> Vec<TableColumn> {
     vec![
+        TableColumn::new(Line::from("#"), Constraint::Length(ROW_COL_WIDTH)),
         TableColumn::new(
             Line::from(i18n::tr("panel-mcp-market-col-name")),
             Constraint::Fill(1),
@@ -162,54 +163,53 @@ fn table_columns() -> Vec<TableColumn> {
             Constraint::Length(VERSION_COL_WIDTH),
         ),
         TableColumn::new(
-            Line::from(i18n::tr("panel-mcp-market-col-status")),
-            Constraint::Length(STATUS_COL_WIDTH),
-        ),
-        TableColumn::new(
-            Line::from(i18n::tr("panel-mcp-market-col-installed")),
-            Constraint::Length(INSTALLED_COL_WIDTH),
-        ),
-        TableColumn::new(
             Line::from(i18n::tr("panel-mcp-market-col-description")),
             Constraint::Fill(2),
+        ),
+        TableColumn::new(
+            Line::from(i18n::tr("panel-mcp-market-col-status")),
+            Constraint::Length(STATUS_COL_WIDTH),
         ),
     ]
 }
 
-/// 目录列表的单行渲染：名称列带选中光标，已安装列标出本地实例。
+/// 目录列表的单行渲染：序号列标出选中，名称列用 ✅ 标记已安装。
 fn market_renderer(
     market: &MarketState,
     theme: &ThemeDefinition,
-) -> RenderTableRow<MarketListItem> {
+) -> RenderTableRow<(usize, MarketListItem)> {
     let primary = Style::new().fg(theme.semantic.text.primary);
     let title = Style::new().fg(theme.component.panel.title).bold();
     let muted = Style::new().fg(theme.semantic.text.muted);
     let dim = Style::new().fg(theme.semantic.text.dim);
-    let warning = Style::new().fg(theme.semantic.status.warning);
     let selected_name = market
         .items
         .get(market.selected)
         .map(|item| item.name.clone());
-    Arc::new(move |item: &MarketListItem, _: bool| {
+    Arc::new(move |(number, item): &(usize, MarketListItem), _: bool| {
         let selected = selected_name.as_deref() == Some(item.name.as_str());
-        let cursor = if selected { "> " } else { "  " };
+        let number_style = if selected { title } else { muted };
         let name_style = if selected { title } else { primary };
         let display = item.title.clone().unwrap_or_else(|| item.name.clone());
-        let installed = item.installed_local.clone().unwrap_or_default();
+        let installed_mark = if item.installed_local.is_some() {
+            "✅ "
+        } else {
+            "   "
+        };
         let status = item.status.clone().unwrap_or_default();
         let description = item.description.clone().unwrap_or_default().replace('\n', " ");
         vec![
+            TableCell::new(Line::from(Span::styled(number.to_string(), number_style))),
             TableCell::new(Line::from(vec![
-                Span::styled(cursor, title),
+                Span::styled(installed_mark, primary),
                 Span::styled(display, name_style),
             ])),
             TableCell::new(Line::from(Span::styled(
                 format!("v{}", item.version),
                 muted,
             ))),
-            TableCell::new(Line::from(Span::styled(status, muted))),
-            TableCell::new(Line::from(Span::styled(installed, warning))),
             TableCell::new(Line::from(Span::styled(description, dim))),
+            TableCell::new(Line::from(Span::styled(status, muted))),
         ]
     })
 }
@@ -234,12 +234,21 @@ pub(crate) fn build_table(market: &MarketState, theme: &ThemeDefinition) -> Opti
         .saturating_add(TABLE_ROWS_AFTER_DATA as u16);
     let border_style = Style::new().fg(theme.semantic.border.dim);
     let header_style = Style::new().fg(theme.semantic.text.dim);
+    let rows: Vec<(usize, MarketListItem)> = market
+        .items
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, item)| (index + 1, item))
+        .collect();
     let element = ratatui_kit::element!(
-        Table<MarketListItem>(
+        Table<(usize, MarketListItem)>(
             columns: table_columns(),
-            rows: market.items.clone(),
+            rows: rows,
             render_row: Some(market_renderer(market, theme)),
             active: false,
+            // ratatui-kit 0.12 的 Table 会压平单元格内 Span 样式，选中态只能走行高亮。
+            default_index: market.selected,
             width: Constraint::Fill(1),
             height: Constraint::Length(height),
             highlight_symbol: None,

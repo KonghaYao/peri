@@ -15,6 +15,7 @@
 mod actions;
 mod detail;
 mod doctor;
+mod installed;
 mod market;
 mod registry_actions;
 mod tabs;
