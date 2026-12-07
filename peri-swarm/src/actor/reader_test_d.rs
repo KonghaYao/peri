@@ -303,6 +303,24 @@ fn usage_update(
     })
 }
 
+/// The call receipt `peri-acp` sends for a call whose provider reported no
+/// usage once `peri.usageCoverage` was negotiated.
+fn usage_receipt(request_id: &str) -> serde_json::Value {
+    json!({
+        "sessionId": "agent-1",
+        "update": {
+            "sessionUpdate": "usage_update",
+            "used": 0,
+            "size": 200_000,
+            "_meta": {
+                "tokensReported": false,
+                "model": "claude-test",
+                "requestId": request_id,
+            },
+        },
+    })
+}
+
 /// The turn accumulator is persisted by every observation and by the terminal;
 /// no write in between may erase it.
 #[tokio::test]
@@ -343,7 +361,10 @@ async fn usage_updates_accumulate_into_the_open_turn_and_survive_the_terminal() 
     assert_eq!(first["context_size"], json!(200_000));
     assert_eq!(first["model"], json!("claude-test"));
     assert_eq!(first["request_id"], json!("req-usage"));
+    assert_eq!(first["request_ids"], json!(["req-usage"]));
     assert_eq!(first["calls"], json!(1));
+    assert_eq!(first["model_calls"], json!(1));
+    assert_eq!(first["coverage"], json!("complete"));
 
     log.ingest(
         "session/update",
@@ -365,6 +386,8 @@ async fn usage_updates_accumulate_into_the_open_turn_and_survive_the_terminal() 
         "context keeps the latest"
     );
     assert_eq!(second["calls"], json!(2));
+    assert_eq!(second["model_calls"], json!(2));
+    assert_eq!(second["request_ids"], json!(["req-usage", "req-usage"]));
 
     log.finish_turn("req-1", TurnOutcome::Completed("end_turn".into()))
         .await;
@@ -378,6 +401,88 @@ async fn usage_updates_accumulate_into_the_open_turn_and_survive_the_terminal() 
         closed.usage,
         Some(second.clone()),
         "the terminal write keeps the accumulated usage"
+    );
+    let frame_usage = drain(&mut events)
+        .into_iter()
+        .find_map(|event| match event {
+            StreamEvent::Official(OfficialEvent::TurnCompleted { usage, .. }) => Some(usage),
+            _ => None,
+        })
+        .expect("turn.completed");
+    assert_eq!(
+        frame_usage,
+        Some(second),
+        "the live frame and turns.retrieve agree"
+    );
+}
+
+/// A receipt-only call must already be visible in `usage_json` after its frame,
+/// and the terminal write must not change it into a token count or drop it.
+#[tokio::test]
+async fn a_call_receipt_is_persisted_frame_by_frame_without_token_counts() {
+    let Fixture {
+        log,
+        store,
+        mut events,
+    } = fixture().await;
+    log.begin_turn("req-1", "turn_1").await.expect("turn");
+
+    log.ingest("session/update", &usage_receipt("req-receipt-1"))
+        .await;
+    let observed = store
+        .swarm_get_turn("agent-1", "turn_1")
+        .await
+        .expect("read")
+        .expect("row");
+    let first = observed
+        .usage
+        .clone()
+        .expect("a call receipt is a usage fact");
+    assert_eq!(first["model_calls"], json!(1));
+    assert_eq!(first["coverage"], json!("none"));
+    assert_eq!(first["model"], json!("claude-test"));
+    assert_eq!(first["request_id"], json!("req-receipt-1"));
+    for key in [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+        "total_tokens",
+        "calls",
+        "context_used",
+        "context_size",
+    ] {
+        assert!(
+            first.get(key).is_none(),
+            "`{key}` must stay absent instead of zero: {first}"
+        );
+    }
+
+    log.ingest("session/update", &usage_receipt("req-receipt-2"))
+        .await;
+    let observed = store
+        .swarm_get_turn("agent-1", "turn_1")
+        .await
+        .expect("read")
+        .expect("row");
+    let second = observed.usage.clone().expect("two receipts");
+    assert_eq!(second["model_calls"], json!(2));
+    assert_eq!(
+        second["request_ids"],
+        json!(["req-receipt-1", "req-receipt-2"])
+    );
+
+    log.finish_turn("req-1", TurnOutcome::Completed("end_turn".into()))
+        .await;
+    let closed = store
+        .swarm_get_turn("agent-1", "turn_1")
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(
+        closed.usage,
+        Some(second.clone()),
+        "the terminal keeps the receipt-only accumulation"
     );
     let frame_usage = drain(&mut events)
         .into_iter()

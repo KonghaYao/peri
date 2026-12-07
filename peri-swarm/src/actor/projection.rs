@@ -190,46 +190,73 @@ fn project_session_update(params: &Value) -> Vec<Projected> {
 /// prompt, so the cache buckets are removed from it before it becomes the
 /// gateway's `input_tokens` — the same rule the TUI print path uses.
 ///
-/// A malformed update with neither context nor tokens produces no event; the
-/// gateway never fabricates counters.
+/// A host that negotiated `peri.usageCoverage` sends an explicit call receipt
+/// (`tokensReported=false`) when the provider reported no usage. Its
+/// `used`/`size` are ACP placeholders, not measurements: they are dropped and
+/// the sample keeps only `call_observed` plus model/request id, so the call
+/// still counts while the absence of tokens stays visible.
+///
+/// A malformed update with neither context nor tokens nor a call marker
+/// produces no event; the gateway never fabricates counters.
 fn usage_sample(update: &Value) -> Option<UsageSample> {
     let meta = update.get("_meta");
+    let model = meta
+        .and_then(|meta| meta.get("model"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let request_id = meta
+        .and_then(|meta| meta.get("requestId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let stop_reason = meta
+        .and_then(|meta| meta.get("stopReason"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let tokens_reported = meta
+        .and_then(|meta| meta.get("tokensReported"))
+        .and_then(Value::as_bool);
     let tokens = meta.and_then(token_sample);
+
+    // 调用收据：host 证明调用发生过，但没有 token 数值（`used`/`size` 是占位）。
+    if tokens_reported == Some(false) {
+        return Some(UsageSample {
+            context_used: None,
+            context_size: None,
+            tokens: None,
+            call_observed: true,
+            model,
+            request_id,
+            stop_reason,
+        });
+    }
+
+    let call_observed = tokens.is_some() || tokens_reported == Some(true);
     let sample = UsageSample {
         context_used: update.get("used").and_then(Value::as_u64),
         context_size: update.get("size").and_then(Value::as_u64),
         tokens,
-        stop_reason: meta
-            .and_then(|meta| meta.get("stopReason"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        call_observed,
+        model,
+        request_id,
+        stop_reason,
     };
-    (sample.context_used.is_some() || sample.tokens.is_some()).then_some(sample)
+    (sample.context_used.is_some() || sample.tokens.is_some() || sample.call_observed)
+        .then_some(sample)
 }
 
 fn token_sample(meta: &Value) -> Option<TokenSample> {
     let input = meta.get("inputTokens").and_then(Value::as_u64)?;
     let output = meta.get("outputTokens").and_then(Value::as_u64)?;
-    let cache_read = meta
-        .get("cacheReadTokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_creation = meta
-        .get("cacheCreationTokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    // cache 键缺失 = provider 未提供；显式 0 = 明确零命中。二者不得折叠。
+    let cache_read = meta.get("cacheReadTokens").and_then(Value::as_u64);
+    let cache_creation = meta.get("cacheCreationTokens").and_then(Value::as_u64);
     Some(TokenSample {
         input_tokens: input
-            .saturating_sub(cache_read)
-            .saturating_sub(cache_creation),
+            .saturating_sub(cache_read.unwrap_or(0))
+            .saturating_sub(cache_creation.unwrap_or(0)),
         output_tokens: output,
         cache_read_tokens: cache_read,
         cache_creation_tokens: cache_creation,
-        model: meta.get("model").and_then(Value::as_str).map(str::to_owned),
-        request_id: meta
-            .get("requestId")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
     })
 }
 
@@ -483,12 +510,86 @@ mod tests {
             "inputTokens contains the cache buckets"
         );
         assert_eq!(tokens.output_tokens, 7);
-        assert_eq!(tokens.cache_read_tokens, 60);
-        assert_eq!(tokens.cache_creation_tokens, 10);
+        assert_eq!(tokens.cache_read_tokens, Some(60));
+        assert_eq!(tokens.cache_creation_tokens, Some(10));
         assert_eq!(tokens.total(), 107);
-        assert_eq!(tokens.model.as_deref(), Some("claude-test"));
-        assert_eq!(tokens.request_id.as_deref(), Some("req-usage-1"));
+        assert!(sample.call_observed, "a token sample proves the call");
+        assert_eq!(sample.model.as_deref(), Some("claude-test"));
+        assert_eq!(sample.request_id.as_deref(), Some("req-usage-1"));
         assert_eq!(sample.stop_reason.as_deref(), Some("tool_use"));
+    }
+
+    #[test]
+    fn usage_update_cache_absent_is_not_an_explicit_zero() {
+        let projected = project(
+            SESSION_UPDATE,
+            &update(json!({
+                "sessionUpdate": "usage_update",
+                "used": 500,
+                "size": 200_000,
+                "_meta": { "inputTokens": 100, "outputTokens": 7, "model": "m" },
+            })),
+        );
+        let [Projected::Usage(sample)] = projected.as_slice() else {
+            panic!("usage_update must project to Projected::Usage: {projected:?}");
+        };
+        let tokens = sample.tokens.as_ref().expect("token meta");
+        assert_eq!(tokens.cache_read_tokens, None, "missing stays missing");
+        assert_eq!(tokens.cache_creation_tokens, None);
+        assert_eq!(tokens.input_tokens, 100);
+        assert_eq!(tokens.total(), 107, "missing cache adds nothing to the sum");
+    }
+
+    #[test]
+    fn usage_update_explicit_zero_cache_stays_some_zero() {
+        let projected = project(
+            SESSION_UPDATE,
+            &update(json!({
+                "sessionUpdate": "usage_update",
+                "used": 500,
+                "size": 200_000,
+                "_meta": {
+                    "inputTokens": 100,
+                    "outputTokens": 7,
+                    "cacheReadTokens": 0,
+                    "cacheCreationTokens": 0,
+                },
+            })),
+        );
+        let [Projected::Usage(sample)] = projected.as_slice() else {
+            panic!("usage_update must project to Projected::Usage: {projected:?}");
+        };
+        let tokens = sample.tokens.as_ref().expect("token meta");
+        assert_eq!(tokens.cache_read_tokens, Some(0));
+        assert_eq!(tokens.cache_creation_tokens, Some(0));
+    }
+
+    #[test]
+    fn a_call_receipt_counts_the_call_without_inventing_numbers() {
+        // host 协商了 usageCoverage 后，无 usage 的调用发 `tokensReported=false`；
+        // used/size 是 ACP 占位，必须丢弃，不能当成 0 上下文或 0 token。
+        let projected = project(
+            SESSION_UPDATE,
+            &update(json!({
+                "sessionUpdate": "usage_update",
+                "used": 0,
+                "size": 200_000,
+                "_meta": {
+                    "tokensReported": false,
+                    "model": "claude-test",
+                    "requestId": "req-receipt",
+                },
+            })),
+        );
+        let [Projected::Usage(sample)] = projected.as_slice() else {
+            panic!("usage_update must project to Projected::Usage: {projected:?}");
+        };
+        assert!(sample.call_observed, "the receipt proves the call happened");
+        assert!(sample.tokens.is_none(), "no token numbers were reported");
+        assert_eq!(sample.context_used, None, "used is a placeholder here");
+        assert_eq!(sample.context_size, None, "size is a placeholder here");
+        assert_eq!(sample.model.as_deref(), Some("claude-test"));
+        assert_eq!(sample.request_id.as_deref(), Some("req-receipt"));
     }
 
     #[test]
@@ -509,6 +610,10 @@ mod tests {
         assert!(
             sample.tokens.is_none(),
             "no token counters may be invented without `_meta`"
+        );
+        assert!(
+            !sample.call_observed,
+            "a legacy context-only update is not attributable to a call"
         );
     }
 

@@ -60,6 +60,23 @@ fn model_progress_leaves_counts_unspecified_and_preserves_collected_usage() {
     );
 }
 
+/// `usage=None` 的调用必须保持「未上报」：`usage_reported=false`，token 计数
+/// 不被当成 0 计入结果。
+#[test]
+fn a_call_without_provider_usage_leaves_the_result_unspecified() {
+    let observation = WorkflowObservation::new(&params(), None, None);
+    let handler = observation.handler();
+    handler.on_event(llm_end("provider", None));
+
+    let stats = observation.snapshot();
+    assert_eq!(stats.output_tokens, 0);
+    assert!(
+        !stats.usage_reported,
+        "provider 未返回 usage 时不得声称上报过"
+    );
+    assert_eq!(stats.reported_output_tokens(), None, "未知不是 0");
+}
+
 #[test]
 fn handler_projects_cumulative_progress_before_langfuse_callback() {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -123,10 +140,7 @@ async fn workflow_forwarder_close_collects_buffered_usage_before_result_snapshot
         step: 0,
         model: "buffered-model".into(),
         output: "done".into(),
-        input_tokens: 10,
-        output_tokens: 23,
-        cache_creation_input_tokens: None,
-        cache_read_input_tokens: None,
+        usage: Some(peri_model::TokenUsage::new(10, 23)),
         request_id: None,
     });
     let forwarder = tokio::spawn(async move {

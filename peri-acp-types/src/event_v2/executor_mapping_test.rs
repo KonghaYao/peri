@@ -373,10 +373,12 @@ fn test_observe_llm_call_end_maps_with_usage() {
         step: 7,
         model: "claude-sonnet-4".to_string(),
         output: "test output".to_string(),
-        input_tokens: 500,
-        output_tokens: 200,
-        cache_creation_input_tokens: Some(30),
-        cache_read_input_tokens: Some(400),
+        usage: Some(peri_model::TokenUsage {
+            input_tokens: 500,
+            output_tokens: 200,
+            cache_creation_input_tokens: Some(30),
+            cache_read_input_tokens: Some(400),
+        }),
         request_id: Some("req-abc".to_string()),
     };
     match crate::event_v2::executor_mapping::observe_event_to_executor(o).unwrap() {
@@ -413,6 +415,38 @@ fn test_observe_llm_call_end_maps_with_usage() {
 }
 
 #[test]
+fn test_observe_llm_call_end_none_usage_stays_none_but_keeps_request_id() {
+    // provider 未返回 usage：v1 必须收到 None（不得构造 Some(0,0)）；
+    // request_id 与 usage 独立，仍须透传；u32 上限外的数值也不再截断
+    // （v1 类型本身就是 u32，超出范围的 provider 值在更上游就是 u32）。
+    let (turn_id, agent_id) = ids();
+    let o = ObserveEvent::LlmCallEnd {
+        turn_id,
+        agent_id,
+        step: 4,
+        model: "claude-sonnet-4".to_string(),
+        output: "no usage".to_string(),
+        usage: None,
+        request_id: Some("req-no-usage".to_string()),
+    };
+    match crate::event_v2::executor_mapping::observe_event_to_executor(o)
+        .expect("LlmCallEnd 应映射")
+    {
+        ExecutorEvent::LlmCallEnd {
+            usage, request_id, ..
+        } => {
+            assert_eq!(usage, None, "缺失的 usage 不得被折叠为 0");
+            assert_eq!(
+                request_id.as_deref(),
+                Some("req-no-usage"),
+                "request_id 与 usage 独立，缺失 usage 也必须保留 id"
+            );
+        }
+        other => panic!("应为 LlmCallEnd，实际 {other:?}"),
+    }
+}
+
+#[test]
 fn test_observe_llm_call_end_maps_with_output() {
     // v2 LlmCallEnd.output 非空 → 共享协议映射 透传到 ExecutorEvent::LlmCallEnd.output 非空
     let (turn_id, agent_id) = ids();
@@ -422,10 +456,12 @@ fn test_observe_llm_call_end_maps_with_output() {
         step: 3,
         model: "claude-sonnet-4".to_string(),
         output: "final answer text".to_string(),
-        input_tokens: 100,
-        output_tokens: 50,
-        cache_creation_input_tokens: None,
-        cache_read_input_tokens: Some(0),
+        usage: Some(peri_model::TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: Some(0),
+        }),
         request_id: None,
     };
     match crate::event_v2::executor_mapping::observe_event_to_executor(o)

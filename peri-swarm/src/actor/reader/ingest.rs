@@ -157,6 +157,10 @@ impl ItemLog {
     /// interrupted still reports what it spent; the write touches only
     /// `usage_json`, so a late frame cannot revive a turn another path already
     /// closed, and the terminal write carries the same accumulated object.
+    ///
+    /// A call receipt (`tokensReported=false`, `tokens = None`) is a non-empty
+    /// fact (`model_calls`), so it is persisted here as well; the turn's
+    /// `usage_json` never claims token counts it did not observe.
     pub(super) async fn observe_usage(&self, sample: &crate::domain::UsageSample) {
         let (turn_id, created_at, started_at, usage) = {
             let mut state = self.state.lock();

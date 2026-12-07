@@ -447,7 +447,7 @@ SELECT logical_id, MIN(seq), MAX(seq), COUNT(*) FROM swarm_items GROUP BY logica
 | P1 | items 形状 | `AgentSessionItem` 联合包含消息、推理、多种工具与 subagent 调用 | `data` 投影 `message`、`reasoning`、`function_call`、`function_call_output`；`items` 保留原始行（新数据每条目一行，历史数据可能包含逐帧 delta）。原始页无投影时继续扫描，`items` 与原始游标一起前进到首个有投影的页或末尾 | 不伪造审批、子 agent 等条目；MCP 调用与结果以 `call_id` 关联，不发 `mcp_call`。完整的原始行遍历应使用 `nextCursor`，不要用 SDK 的 `data` 游标 |
 | P1 | 官方事件覆盖 | `AgentSessionEvent` 共 33 种；`turn.item.done` 是官方 SDK 读取最终文本的来源 | 发 16 种：`turn.created` / `turn.in_progress` / `turn.item.added` / `turn.item.done` / `turn.completed` / `turn.failed` / `content_part.added` / `content_part.done` / `output_text.delta` / `output_text.done` / `session.created`（仅 create 流）/ `session.in_progress` / `session.idle` / `session.failed` / `error` / `requires_action`（仅当前 MCP 待办）；取消在 live 折叠为 `turn.completed(status="cancelled")`，回放固定为 `completed`；`turn.subagent_id` 恒 `null` | 仍缺 17 种：8 种环境生命周期、工具输出增量、subagent 3 种、`turn.cancelled`、reasoning 4 种；文本 delta 已实现但**不持久化**：实时逐 chunk，回放只有一条全文，事件 id 跨投递不一致；reasoning delta 尚未实现；环境与工具增量没有运行时事实 |
 | P1 | 环境投影 | `Environment.EnvironmentResourceOpenAIHosted` 必需字段含 `capability_directories`、`files`、`network`、`packages`、`plugins`、`skills`（`container_size`、`desktop` 可选）；`AgentSession.environment` 必填 | hosted 会话及 SSE 的 `environment` 是 `{type,id}`，`id` 为 logicalEnvId；`none` 不造 id。会话 GET retrieve 尽力观察 `sandbox.state`/`runId`，list 等持久投影的 `state` 仍为 `null`。独立资源提供官方 create/retrieve/list 与 `environments.files` 的 inline create/list，Peri 扩展 DELETE 仅停止无引用环境并移除绑定 | hosted 诸配置无同步通道；`files` 只有 inline create/list（`file_id`、下载、删除未实现）；最后一个引用会话删除后不保留其环境绑定 |
-| P1 | turn 用量与错误 | `Turn.usage` 是 `TokenUsage` 或 `null`；`error` 持久化，`turns.retrieve` 与事件回放一致 | `usage` 是按 turn 累计的网关对象：`input_tokens`/`output_tokens`/`cache_read_tokens`/`cache_creation_tokens`/`total_tokens`/`context_used`/`context_size`/`model`/`request_id`/`calls`；`input_tokens = inputTokens - cacheReadTokens - cacheCreationTokens`（饱和减），`total_tokens` 为四项之和；每次非 replay 的 `usage_update` 累加并立即 upsert，turn 终止写同一累计值，实时 `turn.completed`/`turn.failed` 与 `turns.retrieve` 一致；缺 `_meta` 时只写 `context_used`/`context_size`，不伪造 token；失败 turn 实时发 `error`；回放只在最后一 turn 且会话 `failed` 时发 `error`（`message` 为空），其余已关闭 turn 回放为 `completed`；`turns.retrieve` 读持久 turn 行 | 只记录宿主上报的 token，不做计价；宿主未协商 `token_stats` 或从未上报时 `usage` 仍为 `null`；回放层不读 turn 行，只能重建 `code` / `type`；失败文本只在实时帧与持久 turn 行 |
+| P1 | turn 用量与错误 | `Turn.usage` 是 `TokenUsage` 或 `null`；`error` 持久化，`turns.retrieve` 与事件回放一致 | `usage` 是按 turn 累计的网关对象：`input_tokens`/`output_tokens`/`cache_read_tokens`/`cache_creation_tokens`/`total_tokens`/`context_used`/`context_size`/`model`/`request_id`/`request_ids`/`request_ids_omitted`/`calls`/`model_calls`/`coverage`；`input_tokens = inputTokens - cacheReadTokens - cacheCreationTokens`（饱和减），`total_tokens` 为四项之和；`calls` 是有 token 上报的调用数，`model_calls` 是全部已观察调用（含未上报收据与失败调用），`coverage` 为派生覆盖度；每次非 replay 的 `usage_update` 累加并立即 upsert，turn 终止写同一累计值，实时 `turn.completed`/`turn.failed` 与 `turns.retrieve` 一致；缺 `_meta` 时只写 `context_used`/`context_size`，不伪造 token；失败 turn 实时发 `error`；回放只在最后一 turn 且会话 `failed` 时发 `error`（`message` 为空），其余已关闭 turn 回放为 `completed`；`turns.retrieve` 读持久 turn 行 | 只记录宿主上报的 token，不做计价；宿主未协商 `token_stats` 或从未上报时 `usage` 仍为 `null`（协商 `peri.usageCoverage` 后，未上报的调用产生 `model_calls`/`coverage:"none"`，仍不伪造 token）；辅助调用（标题/预测/compact）不在 turn 计量范围，子 Agent 调用并入父 turn 且不单列来源；回放层不读 turn 行，只能重建 `code` / `type`；失败文本只在实时帧与持久 turn 行 |
 | P1 | 未映射资源 | `turns/{id}/items`、`subagents/{id}/items`、`subagents/{id}/turns*`、`traces`、`artifacts` 都可用 | 这些路由返回 `404 unsupported_contract`（`details.resource` 指资源名）；`subagents` 的 list/retrieve 已按官方页型实现，`subagents/{id}` 的 items/turns 仍不可用 | 官方 item 的 `turn_id` 是必需字段，而子 agent 的逐轮 turn 没有持久化；traces/artifacts 没有产生源；turns items 也没有官方结构映射 |
 | P2 | MCP 工具形状 | `agent.tools[].transport`：`{type:"http", server_url, headers?, authorization?}` 或 `{type:"stdio", command, cwd, ...}`；`allowed_tools` 在调用侧过滤工具 | 接受官方 `transport` 形状：`transport.type="http"` 映射为内部 `server_url`/`headers`，`transport.authorization` 在缺少同名 `Authorization` 头时写入该头——值没有 auth scheme 前缀时补 `Bearer`，已带 `Bearer`/`Basic` 等前缀则原样使用（不会出现 `Bearer Bearer`），空值 → `400 invalid_input`；平铺 `server_url`/`headers` 保留为 deprecated alias（两种形状的 URL 不一致 → `400 invalid_input`，`details.field` 指向 `transport`；一致则接受）。`transport.type="stdio"` 与未知类型 → `422 unsupported_tool`（`details.field` 指向 `transport.type`，`details.value` 是收到的类型）。`require_approval` 经宿主审批通道强制执行（产生 `requires_action`）；`allowed_tools` 接受 `null`/`[]`/字符串数组/`{tool_names, read_only:false}`，由宿主在桥接构建与调用前强制执行：`[]` = 该 server 工具全不可达（仍连接、仍发现），数组 = 仅原始工具名精确命中（区分大小写）。`{read_only:true}` → `422 unsupported_contract`（`details.reason="read_only_unavailable"`）；未知键、非字符串元素、空串与其他形状 → `400 invalid_input`（`details.field` 精确到层）；重复 `server_label` → `400`（`details.field=tools[i].server_label`）。旧行里无法解释的对象形状在转发时降级为 `[]` 并打 `mcp.tool_policy` 警告（行不改写）。Peri 扩展 `defer_loading`（server 级）：`false` → 该 server 全部工具 direct 进入每轮模型 `tools`，省略/`true` → deferred；`null`/非布尔 → `400 invalid_input`（`details.field` 精确到 `tools[i].defer_loading`，`agent.tools` 形状为 `agent.tools[i].defer_loading`）。模型可见名仍是 `mcp__{label}__{tool}`。direct 集合在每个 Reason 边界重算；MCP server 尚未连接时首轮可能看不到这些工具 | 本部署没有 stdio 进程运行时；`allowed_tools` 是**收窄**而非授权：`read_only:true` 不受理（工具注解不能作为授权依据），不覆盖 resources/prompts，不能经 `.mcp.json` 声明；旧对象形状会让该 server 工具在恢复后全部不可达（需用 `POST /v1/agents/sessions/{id}` 重写 `agent.tools` 迁移）；Cluster 形态未实测。官方 `mcp` 工具声明没有 `defer_loading`（只有 `function` 工具上有），该字段是 Peri 扩展 |
 | P2 | `sessions.list` 的 `agent_id` | 可按任意根 agent id 过滤 | 按会话快照身份精确过滤：省略返回全部，`root` 只命中 inline/legacy，未知/已删除 ID 无快照时返回空页、有快照时仍命中，`agent_id=` 为空页；不查注册表，无 trim/前缀/大小写折叠，含 NUL → `400 invalid_query` | 过滤的是保存 Agent 身份，不是子 agent 维度；子 agent 没有可过滤的会话标识 |
@@ -514,13 +514,32 @@ const body = /** @type {any} */ (page).body; // TypeScript 中 body 是 protecte
 | `DELETE` | `/v1/agents/sessions/{logicalId}` | `sessions.delete` → `{id,object:"agent.session.deleted",deleted:true}`；级联 items/inputs/turns，最后一个 hosted 引用释放后移除绑定并尽力停止沙箱 |
 | `GET` | `/v1/agents/sessions/{logicalId}/turns` | `turns.list`：`order`（默认 `desc`）、`limit`（1..=500，默认 20）、`after`（必须是本会话的 turn id，排他；无效 → `400 invalid_query`）；响应同上 |
 | `GET` | `/v1/agents/sessions/{logicalId}/turns/{turnId}` | `turns.retrieve`：官方 Turn JSON；不属于该会话 → 404 |
-| `GET` | `/v1/agents/metrics` | 网关扩展（非官方）：按会话聚合窗口内 turn 的 token 用量。`start_time`/`end_time` 是 Unix 微秒（默认最近 24 小时；窗口上限 31 天；`start_time > end_time` → `400 invalid_query`），`limit` 1..=500（默认 50）；返回 `{start_time,end_time,sessions:[{session_id,agent_id,model,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,total_tokens,turns,calls,last_active_at}],totals,truncated}`，按 `total_tokens` 倒序，只含至少一个带 usage 事实的 turn 的会话 |
+| `GET` | `/v1/agents/metrics` | 网关扩展（非官方）：按会话聚合窗口内 turn 的 token 用量。`start_time`/`end_time` 是 Unix 微秒（默认最近 24 小时；窗口上限 31 天；`start_time > end_time` → `400 invalid_query`），`limit` 1..=500（默认 50）；返回 `{start_time,end_time,sessions:[{session_id,agent_id,model,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,total_tokens,turns,calls,model_calls,coverage,turns_without_model_calls,last_active_at}],totals,truncated}`，按 `total_tokens` 倒序，只含至少一个带 usage 事实的 turn 的会话；`coverage:"unknown"` 表示窗口内含无 `model_calls` 的旧行（`model_calls` 为下限，`calls:0` 由 `coverage` 说明语境） |
 
 turn 用量（`turns.retrieve`/`turns.list` 的 `usage`）按 turn 累计：
-`{input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,total_tokens,context_used,context_size,model,request_id,calls}`；
+`{input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,total_tokens,context_used,context_size,model,request_id,request_ids,request_ids_omitted,calls,model_calls,coverage}`；
 `input_tokens = inputTokens - cacheReadTokens - cacheCreationTokens`（饱和减），`total_tokens`
-为四项之和；缺少 `_meta` 时只写 context 占用。会话 `usage` 在 `sessions.retrieve`
-（及 create/update 回读）上聚合该会话的 turn；`sessions.list` 保持 `usage:null`。
+为四项之和；缺少 `_meta` 时只写 context 占用。
+
+- `calls` 保持历史语义：**携带 token 计数的调用数**。`model_calls` 是**全部已观察模型
+  调用**：token 样本、provider 未上报的调用收据（`tokensReported=false`）与失败调用，
+  并包含转发进来的子 Agent 调用。二者都只在有事实时出现，`calls ≤ model_calls`。
+- `coverage` 是派生值（不是独立列：写入时由 `to_json` 注入 `usage_json`；聚合解码时按计数重算；`turns.retrieve`/`turns.list` 原样返回注入值）：`complete`（全部调用都上报）、
+  `partial`（部分上报）、`none`（有调用但一次都没上报）、`unknown`（聚合含旧行）。
+  **未知不等于免费**：只有收据的 turn 仍有 `usage` 对象（`model_calls≥1`、
+  `coverage:"none"`），不会被当作「没有用量事实」而排除；`total_tokens` 此时缺省而不是 0。
+- `request_id` 是最近一个 provider request id；`request_ids` 按观测顺序保留最近
+  `32` 个（允许重复，id 可能被 provider 复用），超出时从队首丢弃并以
+  `request_ids_omitted` 计数。id 与 usage 独立：没有 token 上报的调用仍记录 id。
+  子 Agent 的调用并入父 turn，因此 `request_ids` 可能混合 root 与 child 的 id。
+- **不在 turn 计量范围**：标题生成、预测、compact 等辅助模型调用不计入 `turn.usage`。
+  这是明确的契约，不是「未知=免费」；未来若纳入，应使用独立的辅助字段/预算。
+- 旧行（无 `model_calls`）不推断、不改写；聚合把它们计入 `turns_without_model_calls`，
+  令 `coverage:"unknown"`，此时 `model_calls` 只是已知 turn 的下限。修复前的历史
+  零值可能来自「缺失被折叠成 0」，无法区分。
+
+会话 `usage` 在 `sessions.retrieve`（及 create/update 回读）上聚合该会话的 turn，
+额外带 `turns` 与 `truncated`；`sessions.list` 保持 `usage:null`。
 `usage_update` 的 `_meta.periReplay` 在投影层丢弃，回放不重复计数；不带 usage 的后续
 写入保留已存值。
 
@@ -838,7 +857,14 @@ stateDiagram-v2
   工作目录或预留。Loom 存量自动迁移（本版本不支持）、双副本并发首启与删除事务的故障
   边界尚待验收。
 - `turns.usage` 记录宿主上报的每 turn token 累计（只有 context、缺少 `_meta` 时仅写
-  `context_used`/`context_size`；从未上报时仍为 `null`）；`subagent_id` 恒 `null`；
+  `context_used`/`context_size`；从未上报时仍为 `null`）。同时协商 `peri.tokenStats` 与
+  `peri.usageCoverage` 后，provider 未返回 usage 的调用会产生一条 `tokensReported=false`
+  收据：该 turn 的 `model_calls` 计入这次调用，但仍没有 token 计数。`coverage` 由计数
+  派生：该 turn 所有调用都没上报 token 才是 `"none"`，部分上报是 `"partial"`。`calls`
+  保持「有 token 上报的调用数」旧语义，`model_calls` 才是全部已观察调用；聚合含无
+  `model_calls` 的旧行时 `coverage:"unknown"`、`model_calls` 只是下限。辅助调用（标题/预测/compact）不计入
+  `turn.usage`；子 Agent 的调用与 token 并入父 turn，`request_ids` 可能混合 root 与
+  child，无法按来源拆分成本。`subagent_id` 恒 `null`；
   `prompt_cache_options` 只持久化/回显，本地模型链
   是否使用未验证。官方 SDK 的删除已通过本地 Rivet engine，后台 `ctx.destroy` 的完成时机仍待独立观测。
 - 沙箱空闲回收关闭运行实例但保留 MCP URL、sandboxId 和工作区；下一次工具调用

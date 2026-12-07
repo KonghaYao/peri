@@ -423,6 +423,11 @@ struct PrintUsage {
 
 impl PrintUsage {
     fn from_meta(meta: &Value) -> Option<Self> {
+        // 调用收据（`tokensReported=false`）没有 token 数值：不得输出 0 用量行。
+        // 防御性显式判断——即使将来宿主在收据里补了别的键，也不能退化成 0。
+        if meta.get("tokensReported").and_then(Value::as_bool) == Some(false) {
+            return None;
+        }
         let total_input = meta.get("inputTokens")?.as_u64()?;
         let cache_read_input_tokens = meta.get("cacheReadTokens").map_or(Some(0), Value::as_u64)?;
         let cache_creation_input_tokens = meta
