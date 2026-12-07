@@ -1,6 +1,6 @@
 # Swarm 托管会话与事件
 
-> 状态：现行设计。本文描述 Swarm 已实现的 Managed Agents 会话子集。具体方法、请求约束及错误体由 [HTTP 路由](../../peri-swarm/src/http/mod.rs) 和 [请求解析](../../peri-swarm/src/http/request.rs) 定义；相邻资源见 [环境与 MCP](63-swarm-environments.md)、[注册表](62-swarm-registry.md)。
+> 状态：现行设计。本文描述 Swarm 已实现的 Managed Agents 会话子集。具体方法、请求约束及错误体由 [HTTP 路由](../../peri-swarm/src/http/mod.rs) 和 [请求解析](../../peri-swarm/src/http/request.rs) 定义；使用者视角的端到端流程见 [外部 Agent 接入指南](../reference/swarm-agent-integration.md)。相邻资源见 [环境与 MCP](63-swarm-environments.md)、[注册表](62-swarm-registry.md)。
 
 ## 从创建到追问
 

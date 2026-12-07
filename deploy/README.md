@@ -593,7 +593,8 @@ curl -fsS -u "$OPENOBSERVE_INGEST_EMAIL:$OPENOBSERVE_INGEST_PASSWORD" \
 `http://${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}:${PERI_SWARM_PORT:-8080}/v1`（默认值；
 多栈机器以 `.env` 为准，不要写死 `8080`），Bearer 为
 `PERI_SWARM_API_KEY`（Agents API；追问示例见 `../peri-swarm/README.md` 的 Node SDK
-一节，Chat Completions 直通见下一节）。
+一节，Chat Completions 直通见下一节）。连接准备、SSE、用量与 MCP 声明的完整流程见
+[外部 Agent 接入指南](../docs/reference/swarm-agent-integration.md)。
 
 `environment.type=none` 直接使用网关宿主的工作区；`openai_hosted` 由独立的
 `peri-sandbox` 服务承载。网关需要 `PERI_SWARM_SANDBOX_BASE_URL=http://peri-sandbox:8081`、

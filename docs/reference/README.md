@@ -10,6 +10,7 @@
 - [mcp-ecosystem.md](mcp-ecosystem.md)：MCP 生态背景与外部互通参考。
 - [wasm-host-ecosystem.md](wasm-host-ecosystem.md)：历史研究（WASM 宿主已随 #613 退役），涵盖协调、鉴权、实时同步、对象存储、模型网关与队列；候选方案不构成已批准设计。
 - [artifact-remote-storage.md](artifact-remote-storage.md)：artifact 上传的远程存储配置与对接契约（使用者视角）。
+- [swarm-agent-integration.md](swarm-agent-integration.md)：外部 Agent 接入 Peri Swarm 的单一入口（连接与门禁、会话、SSE、用量、MCP 声明、部署差异与未验证项）。
 - [langfuse-data-integrity.md](langfuse-data-integrity.md)：Langfuse 数据检查手册。
 - [openai-responses.md](openai-responses.md)：Responses API key、ChatGPT 计划登录、账户身份绑定与 profile 配置。
 - [tui-manual-verification.md](tui-manual-verification.md)：可重复执行的 TUI 手工验证清单。
