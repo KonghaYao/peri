@@ -456,6 +456,7 @@ fn test_extract_mcp_servers() {
             defer_loading: None,
             workspace_path: None,
             source: None,
+            allowed_tools: None,
         })),
     );
     manifest.mcp_servers = Some(servers);
@@ -582,6 +583,7 @@ fn test_extract_mcp_servers_manifest_has_priority_over_fallback() {
             defer_loading: None,
             workspace_path: None,
             source: None,
+            allowed_tools: None,
         })),
     );
     manifest.mcp_servers = Some(servers);
@@ -678,6 +680,7 @@ fn test_merge_plugin_mcp_servers() {
             defer_loading: None,
             workspace_path: None,
             source: None,
+            allowed_tools: None,
         },
     );
 
@@ -714,6 +717,7 @@ fn test_merge_plugin_mcp_servers() {
             defer_loading: None,
             workspace_path: None,
             source: None,
+            allowed_tools: None,
         },
     );
 

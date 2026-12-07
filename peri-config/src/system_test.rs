@@ -187,6 +187,7 @@ fn make_default_mcp_server() -> McpServerConfig {
         defer_loading: None,
         source: None,
         workspace_path: None,
+        allowed_tools: None,
     }
 }
 

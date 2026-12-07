@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -140,6 +141,18 @@ pub struct McpServerConfig {
     /// 用于渲染 agent 可见的环境块；不是网关宿主路径，也不改变会话执行目录。
     #[serde(skip)]
     pub workspace_path: Option<String>,
+    /// **会话声明**的 per-server 工具白名单（运行时标记，不参与配置 wire）。
+    ///
+    /// 只由 ACP `_meta["peri.openai.allowed_tools"]` 填充（见
+    /// `peri_acp::host::requests::session_mcp_setup`），`.mcp.json` / 插件配置的
+    /// wire **不提供**该能力：字段 `#[serde(skip)]`，手写 `Deserialize` 恒为 `None`。
+    ///
+    /// `None` = 无策略（全部工具可见）；`Some(policy)` = 只在 `policy.admits()`
+    /// 为真的原始工具名上建 bridge（`peri-middlewares` 的 `build_bridges`），
+    /// 并在 `McpToolBridge::invoke_output` 复核。语义只收窄：与部署关闭集、
+    /// agent 级 `tools:` 取交集。
+    #[serde(skip)]
+    pub allowed_tools: Option<Arc<crate::mcp_tool_policy::ToolAllowlist>>,
 }
 
 /// `McpServerConfig` 的私有 wire helper。
@@ -257,6 +270,8 @@ impl<'de> Deserialize<'de> for McpServerConfig {
             source: None,
             // `_meta` 的 workspace 路径不属于 `.mcp.json` wire：反序列化一律为空。
             workspace_path: None,
+            // 白名单只由会话 `_meta` 绑定（`#[serde(skip)]`）：配置文件永远无策略。
+            allowed_tools: None,
         };
         // 非法组合在解析期拒绝，错误正文为固定契约文本。
         config.validate_wire().map_err(serde::de::Error::custom)?;

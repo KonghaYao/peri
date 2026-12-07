@@ -3,6 +3,7 @@ use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use peri_acp_types::mcp_tool_policy::ToolAllowlist;
 use peri_acp_types::tool_outcome::RawToolResult;
 use peri_agent::tools::BaseTool;
 use rmcp::model::{ContentBlock, Tool};
@@ -32,6 +33,11 @@ pub enum ToolCallError {
         tool: String,
         timeout_secs: u64,
     },
+    /// 会话声明的 `allowed_tools` 未准入该工具（兜底复核命中，正常路径不可达）。
+    ///
+    /// 与 `CallFailed` 区分：目标存在且可解析，只是本会话的策略不许执行。
+    #[error("MCP 服务器 \"{server}\" 的工具 \"{tool}\" 不在本会话声明的 allowed_tools 内")]
+    PolicyDenied { server: String, tool: String },
 }
 
 /// 将单个 MCP tool 包装为 BaseTool 实现
@@ -58,6 +64,11 @@ pub struct McpToolBridge {
     interaction_broker: Option<Arc<dyn peri_acp_types::interaction::UserInteractionBroker>>,
     /// 连接装配时的能力 profile：0728 单次请求按需声明 Form/URL。
     capability_profile: super::apps::McpCapabilityProfile,
+    /// 会话声明的 per-server 工具白名单（[`build_bridges`] 注入）。
+    ///
+    /// 主拦截在构造前完成（被排除的工具不产生 bridge），这里是**同义复核**：
+    /// 保护未来新增的调用路径或直接 `McpToolBridge::new` 的代码。
+    policy: Option<Arc<ToolAllowlist>>,
 }
 
 impl Debug for McpToolBridge {
@@ -184,7 +195,18 @@ impl McpToolBridge {
             output_session_id: None,
             interaction_broker: None,
             capability_profile: super::apps::McpCapabilityProfile::disabled(),
+            policy: None,
         }
+    }
+
+    /// 注入会话声明的 per-server 白名单（[`build_bridges`] 唯一调用点）。
+    ///
+    /// `invoke_output` 在获取调用许可之前复核它，因此策略拒绝不会消耗 permit、
+    /// 也不依赖 peer 是否已连接。
+    #[must_use]
+    pub(crate) fn with_tool_policy(mut self, policy: Arc<ToolAllowlist>) -> Self {
+        self.policy = Some(policy);
+        self
     }
 
     #[must_use]
@@ -341,6 +363,16 @@ impl BaseTool for McpToolBridge {
         input: serde_json::Value,
         ctx: peri_agent::tools::ToolContext<'_>,
     ) -> Result<peri_agent::tools::ToolOutput, Box<dyn std::error::Error + Send + Sync>> {
+        // 0. 会话白名单复核（**早于** call_gate permit / peer 检查 / 任务登记）：
+        //    被排除的工具不应消耗许可，也不应把「策略拒绝」误报成「未连接」。
+        if let Some(policy) = &self.policy {
+            if !policy.admits(&self.tool_name) {
+                return Err(Box::new(ToolCallError::PolicyDenied {
+                    server: self.server_name.clone(),
+                    tool: self.tool_name.clone(),
+                }));
+            }
+        }
         let _permit = match &self.admission {
             Some(gate) => Some(gate.try_acquire().map_err(|_| {
                 Box::new(ToolCallError::Unavailable {
@@ -798,12 +830,34 @@ fn build_bridges(
                 .read()
                 .get(&client.name)
                 .is_some_and(|config| config.defer_loading == Some(false));
+        // 会话声明的 per-server 白名单：**在建 bridge 之前**生效，因此被排除的
+        // 工具不占用名字（目录冲突裁决只看到 admitted 候选）、不入索引、
+        // 也无法经 Host/App invoke 直达（`session_visible_bridges` 走同一原语）。
+        //
+        // 不在此处复用 catalog `ToolFilter`：它按 effective 名做大小写不敏感
+        // 归一，且不进入 `session_visible_bridges`，无法阻止 Host/App invoke。
+        let allowlist = pool.server_tool_allowlist(&client.name);
+        let mut admitted = 0usize;
+        let mut excluded_names: Vec<String> = Vec::new();
         for tool in &client.tools {
+            if allowlist
+                .as_ref()
+                .is_some_and(|policy| !policy.admits(tool.name.as_ref()))
+            {
+                if excluded_names.len() < TOOL_POLICY_LOG_NAME_LIMIT {
+                    excluded_names.push(tool.name.to_string());
+                }
+                continue;
+            }
+            admitted += 1;
             let mut bridge = McpToolBridge::new(&client.name, tool, Arc::clone(&client))
                 .with_server_generation(generation)
                 .with_binding_leases(Arc::clone(&pool.app_binding_leases))
                 .with_capability_profile(pool.capability_profile.clone())
                 .with_output_store(pool, session_id);
+            if let Some(policy) = &allowlist {
+                bridge = bridge.with_tool_policy(Arc::clone(policy));
+            }
             if let Some(broker) = interaction_broker {
                 bridge = bridge.with_interaction_broker(Arc::clone(broker));
             }
@@ -824,8 +878,82 @@ fn build_bridges(
             }
             bridges.push(bridge);
         }
+        if let Some(policy) = &allowlist {
+            log_tool_policy(
+                session_id,
+                &client.name,
+                policy,
+                &client.tools,
+                admitted,
+                &excluded_names,
+            );
+        }
     }
     bridges
+}
+
+/// 结构化日志里列出的被排除工具名上限（避免策略噪音无限膨胀）。
+const TOOL_POLICY_LOG_NAME_LIMIT: usize = 32;
+
+/// 每个带策略的 server 在准入时输出一次 `mcp.tool_policy` 事实。
+///
+/// 只有“确实收窄了”或“声明的名字本次未命中”才用 `info`，否则 `debug`，
+/// 避免 per-reason 目录重建刷屏。**不输出 headers / 凭据**：这里只有工具名。
+fn log_tool_policy(
+    session_id: Option<&str>,
+    server: &str,
+    policy: &ToolAllowlist,
+    discovered_tools: &[Tool],
+    admitted: usize,
+    excluded: &[String],
+) {
+    use std::collections::BTreeSet;
+
+    let declared = match policy.declared_names() {
+        None => "unrestricted".to_string(),
+        Some(names) if names.is_empty() => "deny_all".to_string(),
+        Some(names) => format!("names={}", names.len()),
+    };
+    let discovered_names: BTreeSet<&str> = discovered_tools
+        .iter()
+        .map(|tool| tool.name.as_ref())
+        .collect();
+    let unmatched: Vec<&str> = policy
+        .declared_names()
+        .map(|names| {
+            names
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !discovered_names.contains(name))
+                .take(TOOL_POLICY_LOG_NAME_LIMIT)
+                .collect()
+        })
+        .unwrap_or_default();
+    let discovered = discovered_tools.len();
+    let narrowed = admitted != discovered || !unmatched.is_empty();
+    if narrowed {
+        tracing::info!(
+            target: "mcp.tool_policy",
+            session_id = session_id.unwrap_or_default(),
+            server = %server,
+            declared = %declared,
+            discovered,
+            admitted,
+            excluded = ?excluded,
+            unmatched_declared = ?unmatched,
+            "session mcp allowed_tools is enforced at bridge construction"
+        );
+    } else {
+        tracing::debug!(
+            target: "mcp.tool_policy",
+            session_id = session_id.unwrap_or_default(),
+            server = %server,
+            declared = %declared,
+            discovered,
+            admitted,
+            "session mcp allowed_tools admits every discovered tool"
+        );
+    }
 }
 
 /// 从 McpClientPool 的所有已连接客户端中批量创建 McpToolBridge

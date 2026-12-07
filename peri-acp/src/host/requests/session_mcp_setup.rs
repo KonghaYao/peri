@@ -1,8 +1,10 @@
 //! ACP session setup MCP declarations consumed before the session pool starts.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use agent_client_protocol::schema::v1::McpServer;
+use peri_acp_types::mcp_tool_policy::ToolAllowlist;
 use peri_acp_types::plugin::{ConfigSource, McpServerConfig};
 use serde_json::{Map, Value};
 
@@ -27,6 +29,13 @@ const WORKSPACE_PATH_META_KEY: &str = "peri.workspacePath";
 /// `false` → 该 server 全部工具 direct；缺失或 `true` → 保持 deferred。
 /// 这里**显式**校验类型：缺失才回落默认，非布尔一律 `-32602`，不做静默忽略。
 const DEFER_LOADING_META_KEY: &str = "peri.openai.defer_loading";
+
+/// ACP `_meta` 中的 per-server 工具白名单（OpenAI `mcp.allowed_tools`）。
+///
+/// 形状与解析规则唯一权威在 [`ToolAllowlist::parse`]：数组 / `{tool_names}` /
+/// `{read_only: false}` 受支持；对象里的未知键、非字符串元素与
+/// `{read_only: true}` 都**显式拒绝**（`-32602`），宿主绝不静默忽略非法策略。
+const ALLOWED_TOOLS_META_KEY: &str = "peri.openai.allowed_tools";
 
 fn with_meta_subscriptions(meta: Option<&Map<String, Value>>, mut entry: Value) -> Value {
     if let Some(subscriptions) = meta.and_then(|meta| meta.get(SUBSCRIPTIONS_META_KEY)) {
@@ -55,6 +64,21 @@ fn defer_loading_from_meta(meta: Option<&Map<String, Value>>) -> Result<Option<b
         Some(Value::Bool(value)) => Ok(Some(*value)),
         Some(_) => Err(AcpError::new(-32602, "Invalid MCP server defer_loading")),
     }
+}
+
+/// 读取 `_meta["peri.openai.allowed_tools"]`（会话声明的 per-server 白名单）。
+///
+/// 缺失 ⇒ `Ok(None)`（不收窄）；可解析 ⇒ 策略（`{}` 这类无收窄声明归一到 `None`）；
+/// 存在但不可解析 ⇒ `-32602`。宿主不“忽略”非法值：忽略会让调用方以为限制已生效。
+/// gateway 已在 HTTP 入口拒绝这些形状，这里覆盖非 swarm 的 ACP 调用方。
+fn allowed_tools_from_meta(
+    meta: Option<&Map<String, Value>>,
+) -> Result<Option<ToolAllowlist>, AcpError> {
+    let Some(value) = meta.and_then(|meta| meta.get(ALLOWED_TOOLS_META_KEY)) else {
+        return Ok(None);
+    };
+    ToolAllowlist::parse(value)
+        .map_err(|_| AcpError::new(-32602, "Invalid MCP server allowed_tools"))
 }
 
 pub(super) fn session_mcp_servers(
@@ -125,6 +149,8 @@ pub(super) fn session_mcp_servers(
         }
         // 显式键是权威；`_meta["peri.openai.extra"]` 里的同名字段只用于保真转发。
         config.defer_loading = defer_loading_from_meta(meta.as_ref())?;
+        // 会话声明的工具白名单：只由 `_meta` 填充，配置 wire 不提供该能力。
+        config.allowed_tools = allowed_tools_from_meta(meta.as_ref())?.map(Arc::new);
         if servers.insert(name.clone(), config).is_some() {
             return Err(AcpError::new(
                 -32602,
@@ -404,5 +430,81 @@ mod acp_setup_tests {
             servers["im"].defer_loading, None,
             "只有显式键是权威：extra 内的副本不参与解析"
         );
+    }
+
+    // ── 会话声明的 per-server 白名单：`_meta["peri.openai.allowed_tools"]` ─────
+
+    fn allowed_tools_meta(
+        value: serde_json::Value,
+    ) -> Result<HashMap<String, McpServerConfig>, AcpError> {
+        session_mcp_servers(&serde_json::json!({"mcpServers": [
+            {
+                "type": "http",
+                "name": "alpha",
+                "url": "https://alpha.test/mcp",
+                "headers": [],
+                "_meta": {"peri.openai.allowed_tools": value}
+            }
+        ]}))
+    }
+
+    #[test]
+    fn allowed_tools_meta_is_parsed_for_every_supported_shape() {
+        let cases = [
+            (serde_json::json!(null), None),
+            (serde_json::json!({}), None),
+            (serde_json::json!({"read_only": false}), None),
+            (serde_json::json!({"tool_names": null}), None),
+            (serde_json::json!([]), Some(vec![])),
+            (serde_json::json!(["lookup"]), Some(vec!["lookup"])),
+            (
+                serde_json::json!({"tool_names": ["lookup", "search"]}),
+                Some(vec!["lookup", "search"]),
+            ),
+        ];
+        for (value, expected) in cases {
+            let servers = allowed_tools_meta(value.clone()).expect("shape must be accepted");
+            let policy = servers["alpha"].allowed_tools.as_ref();
+            match expected {
+                None => assert!(policy.is_none(), "{value} must not narrow"),
+                Some(names) => {
+                    let policy = policy.unwrap_or_else(|| panic!("{value} must narrow"));
+                    let declared: Vec<String> = policy
+                        .declared_names()
+                        .expect("narrowing policy")
+                        .iter()
+                        .cloned()
+                        .collect();
+                    assert_eq!(declared, names, "{value}");
+                }
+            }
+            // 运行期策略不得出现在序列化（wire）视图里。
+            let wire = serde_json::to_value(&servers["alpha"]).unwrap();
+            assert!(wire.get("allowed_tools").is_none(), "{wire}");
+        }
+    }
+
+    #[test]
+    fn unsupported_allowed_tools_meta_is_rejected_not_ignored() {
+        for hint in [
+            serde_json::json!({"read_only": true}),
+            serde_json::json!({"read_only": true, "tool_names": ["lookup"]}),
+            serde_json::json!({"mode": "filter"}),
+            serde_json::json!(["lookup", 1]),
+            serde_json::json!([""]),
+            serde_json::json!("lookup"),
+        ] {
+            let error = allowed_tools_meta(hint.clone()).unwrap_err();
+            assert_eq!(error.code, -32602, "hint {hint} must be rejected");
+        }
+    }
+
+    #[test]
+    fn absent_allowed_tools_meta_keeps_the_server_unrestricted() {
+        let servers = session_mcp_servers(&serde_json::json!({"mcpServers": [
+            {"type":"http", "name":"alpha", "url":"https://alpha.test/mcp", "headers":[]}
+        ]}))
+        .unwrap();
+        assert!(servers["alpha"].allowed_tools.is_none());
     }
 }

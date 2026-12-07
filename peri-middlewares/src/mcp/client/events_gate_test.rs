@@ -229,6 +229,7 @@ fn server_config(
         defer_loading: None,
         workspace_path: None,
         source: None,
+        allowed_tools: None,
     }
 }
 

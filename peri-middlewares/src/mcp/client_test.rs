@@ -648,6 +648,7 @@ fn test_persistent_cache_is_disabled_for_authenticated_servers() {
         defer_loading: None,
         workspace_path: None,
         source: None,
+        allowed_tools: None,
     };
     let pool = McpClientPool::new_empty();
     pool.configs.write().insert(
@@ -738,6 +739,7 @@ fn test_tools_cache_eligible_requires_version_and_allowed_policy() {
         defer_loading: None,
         workspace_path: None,
         source: None,
+        allowed_tools: None,
     };
     let pool = McpClientPool::new_empty();
     pool.configs.write().insert(

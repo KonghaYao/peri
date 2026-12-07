@@ -1210,3 +1210,66 @@ fn workflow_tool_outcome_mapping_is_typed() {
         assert!(!mapped.marks_unknown_side_effects());
     }
 }
+
+// ── 会话白名单：Host invoke 的错误分类 ─────────────────────────────────────
+
+/// 被 `allowed_tools` 排除的工具返回 `PolicyDenied`（而不是 `TargetUnbound`）；
+/// 存在但未绑定的目标维持 `TargetUnbound`。
+#[test]
+fn bind_host_target_distinguishes_policy_denied_from_unbound_targets() {
+    let pool = Arc::new(McpClientPool::new_empty());
+    install_builtin_client(
+        &pool,
+        "app-server",
+        vec![plain_tool("lookup"), plain_tool("secret")],
+    );
+    let mut config: peri_acp_types::plugin::McpServerConfig =
+        serde_json::from_value(serde_json::json!({"url": "https://app.test/mcp"})).expect("config");
+    config.allowed_tools =
+        peri_acp_types::mcp_tool_policy::ToolAllowlist::parse(&serde_json::json!(["lookup"]))
+            .expect("parse")
+            .map(Arc::new);
+    pool.configs
+        .write()
+        .insert("app-server".to_string(), config);
+    let service = Arc::new(SessionInvocationService::new(SessionInvocationInputs {
+        pool,
+        agent_id: peri_acp_types::identity::AgentId::new(),
+        session_id: SESSION.to_string(),
+        cwd: std::sync::Arc::from("/tmp/app-session"),
+        queue: Arc::new(MessageQueue::new),
+        rules: Arc::new(InvocationRuleChain::from_derived_blueprint(
+            MiddlewareChain::new(),
+        )),
+        closed_instances: Default::default(),
+        interaction_broker: None,
+        session_cancel: CancellationToken::new(),
+    }));
+    let origin = InvocationOrigin::Host {
+        namespace: "test".into(),
+        seq: 1,
+    };
+
+    assert_eq!(
+        service
+            .bind_host_target("app-server", "secret", &origin)
+            .err()
+            .expect("excluded tool must be denied"),
+        NotExecutedCause::PolicyDenied
+    );
+    // 被准入的工具不会被策略拦截；夹具没有 peer，因此停在 TargetRevoked。
+    assert_eq!(
+        service
+            .bind_host_target("app-server", "lookup", &origin)
+            .err()
+            .expect("fixture has no peer"),
+        NotExecutedCause::TargetRevoked
+    );
+    assert_eq!(
+        service
+            .bind_host_target("missing", "lookup", &origin)
+            .err()
+            .expect("unknown server"),
+        NotExecutedCause::TargetUnbound
+    );
+}

@@ -295,6 +295,7 @@ impl Fixture {
                 defer_loading: None,
                 workspace_path: None,
                 source: None,
+                allowed_tools: None,
             },
         );
         let pool = Arc::new(pool);

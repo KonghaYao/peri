@@ -21,6 +21,21 @@ impl McpClientPool {
         self.clients.read().get(name).cloned()
     }
 
+    /// 会话声明的 per-server 工具白名单（`None` = 不限制）。
+    ///
+    /// 唯一读取点是 `pool.configs`：`initialize.rs` 把合并后的 `mcp_servers`
+    /// （含会话声明）一次写进这里，因此不存在第二份策略权威。`build_bridges`
+    /// 用它过滤，`discover` 的诊断回退与 Host invoke 的错误分类也复用它。
+    pub(crate) fn server_tool_allowlist(
+        &self,
+        server: &str,
+    ) -> Option<Arc<peri_acp_types::mcp_tool_policy::ToolAllowlist>> {
+        self.configs
+            .read()
+            .get(server)
+            .and_then(|config| config.allowed_tools.clone())
+    }
+
     /// 池内是否配置了 v5 单出口 `peri`（会话声明优先；未连接也算配置事实）。
     pub(crate) fn v5_single_exit_configured(&self) -> bool {
         // 已连接的 `peri` 是比配置快照更早可用的事实：print/bare 路径可能在
