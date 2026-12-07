@@ -397,3 +397,18 @@ fn static_path_does_not_need_probe() {
     let report = diagnose_static(&servers, &MapEnv::default());
     assert_eq!(report.mode, DiagnosticMode::Static);
 }
+
+#[test]
+fn static_root_keeps_scope_transport_and_conclusion_separate() {
+    let secret = "DOCTOR_SPLIT_TOKEN_B7E1";
+    let mut env = MapEnv::default();
+    env.entries.insert(secret.to_string(), "present".into());
+    let mut servers = BTreeMap::new();
+    servers.insert("search".into(), global_npm_registry(secret));
+
+    let report = diagnose_static(&servers, &env);
+    let root = &report.roots[0];
+    assert_eq!(root.scope, Some(super::DiagnosticScope::Global));
+    assert_eq!(root.transport.as_deref(), Some("stdio"));
+    assert_eq!(root.message, "dependencies ok (static)");
+}

@@ -17,7 +17,7 @@ use peri_mcp_core::registry::{
 };
 use peri_middlewares::mcp::doctor::{
     diagnose_deep, diagnose_static, DeepProbe, DeepProbeOutcome, DiagnosticReport,
-    DiagnosticStatus, ProcessEnv,
+    DiagnosticScope, DiagnosticStatus, ProcessEnv,
 };
 use peri_middlewares::mcp::registry::{
     enabled_sources, find_source_by_alias, resolve_registry_sources, RegistryClient,
@@ -774,8 +774,30 @@ fn print_doctor_text(report: &DiagnosticReport) {
 fn print_node(node: &peri_middlewares::mcp::doctor::DiagnosticNode, depth: usize) {
     let indent = "  ".repeat(depth);
     let block = if node.blocking { " BLOCKING" } else { "" };
+    // scope/transport 已从 message 拆成结构化字段，文本输出在这里补回。
+    let scope = node.scope.map(|scope| match scope {
+        DiagnosticScope::Global => "global",
+        DiagnosticScope::Project => "project",
+        DiagnosticScope::Plugin => "plugin",
+        DiagnosticScope::Builtin => "builtin",
+        DiagnosticScope::Acp => "acp",
+        DiagnosticScope::WorkspaceRemote => "workspace-remote",
+        DiagnosticScope::Unknown => "unknown-scope",
+    });
+    let mut meta = Vec::new();
+    if let Some(scope) = scope {
+        meta.push(scope.to_string());
+    }
+    if let Some(transport) = &node.transport {
+        meta.push(transport.clone());
+    }
+    let meta = if meta.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", meta.join(" · "))
+    };
     println!(
-        "{indent}- [{}] {}{} — {}",
+        "{indent}- [{}] {}{}{meta} — {}",
         format!("{:?}", node.status).to_lowercase(),
         node.message,
         block,

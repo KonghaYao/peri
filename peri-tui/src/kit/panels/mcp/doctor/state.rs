@@ -1,6 +1,6 @@
 //! Doctor 页签状态：诊断树、过滤、选中与深度检查反馈。
 
-use peri_middlewares::mcp::{DiagnosticNode, DiagnosticReport, DiagnosticStatus};
+use peri_middlewares::mcp::{DiagnosticNode, DiagnosticReport, DiagnosticScope, DiagnosticStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum DoctorFilter {
@@ -27,6 +27,8 @@ pub(crate) struct VisibleRow {
     /// 从根到当前节点的完整路径；子节点 id 会在不同实例间重复，不能单独作 key。
     pub id: String,
     pub instance: Option<String>,
+    pub scope: Option<DiagnosticScope>,
+    pub transport: Option<String>,
     pub depth: usize,
     pub message: String,
     pub status: DiagnosticStatus,
@@ -140,6 +142,8 @@ impl DoctorState {
         self.visible.push(VisibleRow {
             id: path.clone(),
             instance: node.instance.clone(),
+            scope: node.scope,
+            transport: node.transport.clone(),
             depth,
             message: node.message.clone(),
             status: node.status,

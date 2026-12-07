@@ -1101,12 +1101,12 @@ fn detail_target_disappearing_returns_to_list() {
 }
 
 /// Doctor 诊断树必须是真正的 Table：有外框、列分隔和 emoji 状态，
-/// 而不是手工对齐的若干行文本。
+/// 且实例/类型/传输/结论各自成列，而不是一条拼接文本。
 #[test]
 #[serial]
 fn doctor_renders_a_bordered_table_with_emoji_status() {
     use peri_middlewares::mcp::{
-        DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticStatus,
+        DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticScope, DiagnosticStatus,
     };
 
     let _guard = ForegroundGuard::capture();
@@ -1125,14 +1125,14 @@ fn doctor_renders_a_bordered_table_with_emoji_status() {
                 roots: vec![DiagnosticNode::group(
                     "server:alpha",
                     Some("alpha"),
-                    None,
-                    "dependencies ok",
+                    Some(DiagnosticScope::Project),
+                    "dependencies ok (static)",
                     "now",
                     DiagnosticMode::Static,
                     vec![DiagnosticNode::leaf(
                         "env",
                         Some("alpha"),
-                        None,
+                        Some(DiagnosticScope::Project),
                         DiagnosticStatus::Pass,
                         false,
                         "env.TOKEN is set",
@@ -1140,7 +1140,8 @@ fn doctor_renders_a_bordered_table_with_emoji_status() {
                         "now",
                         DiagnosticMode::Static,
                     )],
-                )],
+                )
+                .with_transport("streamable-http")],
             });
         }
     });
@@ -1152,7 +1153,15 @@ fn doctor_renders_a_bordered_table_with_emoji_status() {
             "诊断页必须用 Table 画出表格（缺 {glyph}）：\n{text}"
         );
     }
-    assert!(text.contains("alpha"), "表格须渲染诊断行：\n{text}");
+    assert!(text.contains("alpha"), "表格须渲染实例列：\n{text}");
+    assert!(
+        text.contains("streamable-http"),
+        "表格须渲染传输列：\n{text}"
+    );
+    assert!(
+        text.contains("dependencies ok (static)"),
+        "表格须渲染结论列：\n{text}"
+    );
     assert!(text.contains('✅'), "表格须渲染 emoji 状态：\n{text}");
 }
 

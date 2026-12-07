@@ -42,6 +42,9 @@ pub struct DiagnosticNode {
     pub instance: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<DiagnosticScope>,
+    /// 实例级传输；只有实例根节点携带，子检查项继承父实例。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
     pub status: DiagnosticStatus,
     pub blocking: bool,
     pub message: String,
@@ -69,6 +72,7 @@ impl DiagnosticNode {
             id: id.as_ref().to_string(),
             instance: instance.map(str::to_string),
             scope,
+            transport: None,
             status,
             blocking,
             message: message.as_ref().to_string(),
@@ -94,6 +98,7 @@ impl DiagnosticNode {
             id: id.as_ref().to_string(),
             instance: instance.map(str::to_string),
             scope,
+            transport: None,
             status,
             blocking,
             message: message.as_ref().to_string(),
@@ -102,6 +107,12 @@ impl DiagnosticNode {
             mode,
             children,
         }
+    }
+
+    /// 实例根节点标注传输方式，报告层不再把 scope/transport 拼进 message。
+    pub fn with_transport(mut self, transport: impl Into<String>) -> Self {
+        self.transport = Some(transport.into());
+        self
     }
 }
 

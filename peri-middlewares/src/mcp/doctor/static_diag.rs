@@ -8,7 +8,7 @@ use super::deps::{
     analyze_dependencies, scope_from_source, EnvPresence, TemplateRefKind,
 };
 use super::tree::{
-    DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticScope, DiagnosticStatus,
+    DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticStatus,
 };
 
 fn now_rfc3339() -> String {
@@ -340,7 +340,7 @@ pub fn diagnose_instance_static(
     };
     children.push(connection);
 
-    let summary = instance_summary(config, scope, &analysis);
+    let summary = instance_summary(config, &analysis);
     DiagnosticNode::group(
         format!("instance.{name}"),
         Some(name),
@@ -350,36 +350,30 @@ pub fn diagnose_instance_static(
         mode,
         children,
     )
+    .with_transport(instance_transport(config))
 }
 
-fn instance_summary(
-    config: &McpServerConfig,
-    scope: DiagnosticScope,
-    analysis: &super::deps::DependencyAnalysis,
-) -> String {
-    let transport = if config.url.is_some() {
+fn instance_transport(config: &McpServerConfig) -> &'static str {
+    if config.url.is_some() {
         "streamable-http"
     } else if config.command.is_some() {
         "stdio"
     } else {
         "unknown-transport"
-    };
-    let scope_label = match scope {
-        DiagnosticScope::Global => "global",
-        DiagnosticScope::Project => "project",
-        DiagnosticScope::Plugin => "plugin",
-        DiagnosticScope::Builtin => "builtin",
-        DiagnosticScope::Acp => "acp",
-        DiagnosticScope::WorkspaceRemote => "workspace-remote",
-        DiagnosticScope::Unknown => "unknown-scope",
-    };
+    }
+}
+
+fn instance_summary(
+    config: &McpServerConfig,
+    analysis: &super::deps::DependencyAnalysis,
+) -> String {
     if let Some(reason) = analysis.blocking_skip_reason() {
-        format!("{scope_label} · {transport} · blocked: {reason}")
+        format!("blocked: {reason}")
     } else if config.disabled.unwrap_or(false) {
-        format!("{scope_label} · {transport} · disabled")
+        "disabled".to_string()
     } else if config.dynamic {
-        format!("{scope_label} · {transport} · dynamic")
+        "dynamic".to_string()
     } else {
-        format!("{scope_label} · {transport} · dependencies ok (static)")
+        "dependencies ok (static)".to_string()
     }
 }

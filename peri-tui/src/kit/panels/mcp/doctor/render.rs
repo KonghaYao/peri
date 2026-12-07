@@ -1,6 +1,6 @@
 //! Doctor 页签渲染。
 
-use peri_middlewares::mcp::DiagnosticStatus;
+use peri_middlewares::mcp::{DiagnosticScope, DiagnosticStatus};
 use peri_theme::theme::ThemeDefinition;
 use ratatui_kit::AnyElement;
 use ratatui_kit::components::table::{
@@ -30,8 +30,33 @@ pub(super) const TABLE_ROWS_AFTER_DATA: usize = 1;
 
 /// 状态单元格内容宽：emoji 2 格 + 阻塞标记 1 格。
 const STATUS_CELL_WIDTH: usize = 3;
-/// 状态列宽：光标 + 状态单元格，另留出 en 表头 `status` 的宽度。
-const STATUS_COL_WIDTH: u16 = 6;
+/// 传输列宽：容纳 `streamable-http` 与 `unknown-transport`。
+const TRANSPORT_COL_WIDTH: u16 = 17;
+
+/// 状态列按当前语言收紧：zh 的「状态」只需 4 格，en 的 `status` 需要 6 格。
+fn status_col_width() -> u16 {
+    let header = UnicodeWidthStr::width(i18n::tr("panel-mcp-doctor-col-status").as_str());
+    header.max(STATUS_CELL_WIDTH + 1) as u16
+}
+
+/// 类型列按当前语言的最长标签收紧，避免固定宽度留下大片空白。
+fn scope_col_width() -> u16 {
+    let header = UnicodeWidthStr::width(i18n::tr("panel-mcp-doctor-col-scope").as_str());
+    let longest = [
+        DiagnosticScope::Global,
+        DiagnosticScope::Project,
+        DiagnosticScope::Plugin,
+        DiagnosticScope::Builtin,
+        DiagnosticScope::Acp,
+        DiagnosticScope::WorkspaceRemote,
+        DiagnosticScope::Unknown,
+    ]
+    .into_iter()
+    .map(|scope| UnicodeWidthStr::width(scope_label(Some(scope)).as_str()))
+    .max()
+    .unwrap_or_default();
+    header.max(longest).max(2) as u16
+}
 
 fn status_icon(status: DiagnosticStatus) -> &'static str {
     match status {
@@ -51,19 +76,53 @@ fn status_cell(status: DiagnosticStatus, blocking: bool) -> String {
     format!("{icon}{}{flag}", " ".repeat(pad))
 }
 
-/// 表格列：状态列定宽，检查项列吃满剩余宽度。
+/// 表格列：状态/类型/传输定宽，实例与结论分走剩余宽度。
 fn table_columns() -> Vec<TableColumn> {
     vec![
         TableColumn::new(
             Line::from(i18n::tr("panel-mcp-doctor-col-status")),
-            Constraint::Length(STATUS_COL_WIDTH),
+            Constraint::Length(status_col_width()),
         )
         .alignment(TableCellAlignment::Center),
         TableColumn::new(
-            Line::from(i18n::tr("panel-mcp-doctor-col-item")),
+            Line::from(i18n::tr("panel-mcp-doctor-col-instance")),
             Constraint::Fill(1),
         ),
+        TableColumn::new(
+            Line::from(i18n::tr("panel-mcp-doctor-col-scope")),
+            Constraint::Length(scope_col_width()),
+        ),
+        TableColumn::new(
+            Line::from(i18n::tr("panel-mcp-doctor-col-transport")),
+            Constraint::Length(TRANSPORT_COL_WIDTH),
+        ),
+        TableColumn::new(
+            Line::from(i18n::tr("panel-mcp-doctor-col-result")),
+            Constraint::Fill(2),
+        ),
     ]
+}
+
+/// 实例列只在根行显示：子行已经由缩进归属父实例，重复实例名只会淹没有效信息。
+fn instance_cell(row: &VisibleRow) -> String {
+    if row.depth == 0 {
+        row.instance.clone().unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+fn scope_label(scope: Option<DiagnosticScope>) -> String {
+    match scope {
+        Some(DiagnosticScope::Global) => i18n::tr("panel-mcp-doctor-scope-global"),
+        Some(DiagnosticScope::Project) => i18n::tr("panel-mcp-doctor-scope-project"),
+        Some(DiagnosticScope::Plugin) => i18n::tr("panel-mcp-doctor-scope-plugin"),
+        Some(DiagnosticScope::Builtin) => i18n::tr("panel-mcp-doctor-scope-builtin"),
+        Some(DiagnosticScope::Acp) => i18n::tr("panel-mcp-doctor-scope-acp"),
+        Some(DiagnosticScope::WorkspaceRemote) => i18n::tr("panel-mcp-doctor-scope-remote"),
+        Some(DiagnosticScope::Unknown) => i18n::tr("panel-mcp-doctor-scope-unknown"),
+        None => String::new(),
+    }
 }
 
 /// 表格行渲染：第一列光标 + 状态 emoji，第二列树缩进 + 名称。
@@ -104,16 +163,28 @@ fn table_renderer(doctor: &DoctorState, theme: &ThemeDefinition) -> RenderTableR
         } else {
             "•"
         };
+        let instance = instance_cell(row);
+        let (scope, transport) = if row.depth == 0 {
+            (
+                scope_label(row.scope),
+                row.transport.clone().unwrap_or_default(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         vec![
             TableCell::new(Line::from(Span::styled(
                 format!("{cursor}{}", status_cell(row.status, row.blocking)),
                 status_style,
             )))
             .alignment(TableCellAlignment::Center),
-            TableCell::new(Line::from(vec![
-                Span::styled(format!("{indent}{marker} "), title),
-                Span::styled(row_label(row), name_style),
-            ])),
+            TableCell::new(Line::from(Span::styled(instance, name_style))),
+            TableCell::new(Line::from(Span::styled(scope, muted))),
+            TableCell::new(Line::from(Span::styled(transport, muted))),
+            TableCell::new(Line::from(Span::styled(
+                format!("{indent}{marker} {}", row.message),
+                name_style,
+            ))),
         ]
     })
 }
@@ -152,22 +223,14 @@ pub(crate) fn build_table(doctor: &DoctorState, theme: &ThemeDefinition) -> Opti
             border_style: Some(border_style),
             header_style: Some(header_style),
             wrap_mode: TableWrapMode::Truncate,
-            cell_padding: 1u16,
+            // 已用 Grid 竖线分列，零内边距把宽度留给结论列，80 列终端才放得下完整诊断信息。
+            cell_padding: 0u16,
             header_separator: true,
             row_separator: false,
         )
     )
     .into_any();
     Some(DoctorTable { element, height })
-}
-
-/// 根行必须带实例名：同一 scope/transport 的两个实例摘要完全相同，
-/// 只显示 message 会看起来像重复行。
-fn row_label(row: &VisibleRow) -> String {
-    match (row.depth, row.instance.as_deref()) {
-        (0, Some(instance)) => format!("{instance}  {}", row.message),
-        _ => row.message.clone(),
-    }
 }
 
 pub(crate) fn render_doctor(
@@ -231,6 +294,8 @@ mod tests {
         VisibleRow {
             id: "id".into(),
             instance: instance.map(str::to_string),
+            scope: Some(DiagnosticScope::Project),
+            transport: Some("stdio".into()),
             depth,
             message: message.into(),
             status: DiagnosticStatus::Pass,
@@ -240,22 +305,23 @@ mod tests {
     }
 
     #[test]
-    fn root_rows_with_same_summary_stay_distinguishable() {
-        let alpha = row(
-            0,
-            Some("alpha"),
-            "global · streamable-http · dependencies ok (static)",
-        );
-        let beta = row(
-            0,
-            Some("beta"),
-            "global · streamable-http · dependencies ok (static)",
-        );
-        assert_ne!(row_label(&alpha), row_label(&beta));
-        assert!(row_label(&alpha).starts_with("alpha"));
+    fn instance_only_renders_on_root_rows() {
+        let alpha = row(0, Some("alpha"), "dependencies ok (static)");
+        let beta = row(0, Some("beta"), "dependencies ok (static)");
+        assert_eq!(instance_cell(&alpha), "alpha");
+        assert_eq!(instance_cell(&beta), "beta");
         // 子行已由缩进归属父实例，不再重复实例名。
         let child = row(1, Some("alpha"), "env.TOKEN is set");
-        assert_eq!(row_label(&child), "env.TOKEN is set");
+        assert_eq!(instance_cell(&child), "");
+    }
+
+    #[test]
+    fn scope_labels_map_to_display_text() {
+        assert_eq!(
+            scope_label(Some(DiagnosticScope::Project)),
+            i18n::tr("panel-mcp-doctor-scope-project")
+        );
+        assert_eq!(scope_label(None), "");
     }
 
     #[test]
