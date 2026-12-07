@@ -126,10 +126,7 @@ impl Harness {
             step,
             model: "claude-4.7".to_string(),
             output: output.to_string(),
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_creation_input_tokens: None,
-            cache_read_input_tokens: None,
+            usage: Some(peri_model::TokenUsage::new(0, 0)),
             request_id: None,
         });
     }
@@ -219,10 +216,7 @@ impl Harness {
             step,
             model: "claude-4.7".to_string(),
             output: output.to_string(),
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_creation_input_tokens: None,
-            cache_read_input_tokens: None,
+            usage: Some(peri_model::TokenUsage::new(0, 0)),
             request_id: None,
         });
     }
@@ -943,4 +937,49 @@ async fn test_parallel_interleaved_producers() {
     );
     // 两信号齐备后全部关闭
     assert_eq!(agent_obs_completions(&events).len(), 2);
+}
+
+/// provider 未返回 usage 的调用：Langfuse 必须记录「未上报」，不得写一条
+/// 0 token 的计费记录。request_id 与 usage 独立，仍须出现在 metadata。
+#[test]
+fn an_llm_call_without_provider_usage_does_not_bill_zero_tokens() {
+    let h = harness();
+    h.main_llm_start(0);
+    h.b1.process_observe_event(&ObserveEvent::LlmCallEnd {
+        turn_id: h.turn,
+        agent_id: h.main,
+        step: 0,
+        model: "claude-4.7".to_string(),
+        output: "no usage".to_string(),
+        usage: None,
+        request_id: Some("req-no-usage".to_string()),
+    });
+
+    let events = h.session.events_snapshot();
+    let generation = events
+        .iter()
+        .find_map(|event| match event {
+            IngestionEvent::GenerationCreate { body, .. } => Some(body),
+            _ => None,
+        })
+        .expect("LlmCallEnd must close a generation");
+    assert!(
+        generation.usage_details.is_none(),
+        "缺失 usage 不得写成 0 计费: {:?}",
+        generation.usage_details
+    );
+    assert!(
+        generation.usage.is_none(),
+        "缺失 usage 不得写 usage 对象: {:?}",
+        generation.usage
+    );
+    assert_eq!(
+        generation
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.get("request_id"))
+            .and_then(serde_json::Value::as_str),
+        Some("req-no-usage"),
+        "request_id 与 usage 独立，必须写入 metadata"
+    );
 }

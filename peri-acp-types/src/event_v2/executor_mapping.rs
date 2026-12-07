@@ -182,24 +182,15 @@ pub fn observe_event_to_executor(event: ObserveEvent) -> Option<ExecutorEvent> {
             step,
             model,
             output,
-            input_tokens,
-            output_tokens,
-            cache_creation_input_tokens,
-            cache_read_input_tokens,
+            usage,
             request_id,
             ..
         } => Some(ExecutorEvent::LlmCallEnd {
             step,
             model,
             output,
-            usage: Some(peri_model::TokenUsage {
-                input_tokens: input_tokens as u32,
-                output_tokens: output_tokens as u32,
-                cache_creation_input_tokens: cache_creation_input_tokens
-                    .and_then(|tokens| tokens.try_into().ok()),
-                cache_read_input_tokens: cache_read_input_tokens
-                    .and_then(|tokens| tokens.try_into().ok()),
-            }),
+            // provider 缺失 usage 时保持 None；v1 类型本就可选，不得在此伪造 0。
+            usage,
             stop_reason: None,
             request_id,
             source_agent_id: None,

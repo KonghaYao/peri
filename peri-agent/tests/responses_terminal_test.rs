@@ -379,9 +379,12 @@ async fn max_output_tokens_preserves_usage_and_continues_without_partial_tool_ov
         .find(|event| matches!(event, ObserveEvent::LlmCallEnd { .. }))
         .expect("the find fixture result is required for this assertion");
     assert!(matches!(first_end, ObserveEvent::LlmCallEnd {
-        input_tokens:30, output_tokens:8, cache_read_input_tokens:Some(12),
-        cache_creation_input_tokens:Some(3), output, ..
-    } if serde_json::from_str::<Value>(output).expect("the output fixture result is required for this assertion")["stop_reason"] == "max_tokens"));
+        usage: Some(usage), output, ..
+    } if usage.input_tokens == 30
+        && usage.output_tokens == 8
+        && usage.cache_read_input_tokens == Some(12)
+        && usage.cache_creation_input_tokens == Some(3)
+        && serde_json::from_str::<Value>(output).expect("the output fixture result is required for this assertion")["stop_reason"] == "max_tokens"));
 }
 
 #[tokio::test]

@@ -297,6 +297,33 @@ async fn test_usage_update_ignores_auxiliary_and_preserves_explicit_zero_cache_r
         .is_none(),
         "missing cacheReadTokens must not clear a prior root sample"
     );
+    // 调用收据（`tokensReported=false`）：不含可显示的 token 数值，不得把
+    // spinner token_count 或 cache 样本覆盖成 0。
+    *crate::kit::atoms::SPINNER_TOKEN_COUNT.state().write() = 42;
+    let receipt = super::handle_session_update(
+        payload(
+            json!({
+                "tokensReported": false,
+                "model": "claude-test",
+                "requestId": "req-receipt",
+                "inputTokens": 0,
+                "outputTokens": 0,
+            }),
+            json!({}),
+        ),
+        &direct_sink(&dummy_tx),
+        "test",
+    )
+    .await;
+    assert!(
+        receipt.is_none(),
+        "a call receipt must not update token or cache display: {receipt:?}"
+    );
+    assert_eq!(
+        *crate::kit::atoms::SPINNER_TOKEN_COUNT.state().read(),
+        42,
+        "a call receipt must not overwrite the spinner token count with 0"
+    );
 }
 
 /// 验证 handle_session_update 能正确解析 plan update 并写入 TODO_ITEMS atom。

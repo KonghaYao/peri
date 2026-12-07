@@ -383,6 +383,35 @@ fn usage_json(input: u64, output: u64, cache_read: u64, cache_creation: u64) -> 
     })
 }
 
+/// The persisted shape of a turn whose only observation is a call receipt
+/// (`tokensReported=false`): a call happened, but no token was reported.
+fn receipt_usage_json(request_id: &str) -> Value {
+    json!({
+        "model": "claude-test",
+        "request_id": request_id,
+        "request_ids": [request_id],
+        "model_calls": 1,
+        "coverage": "none",
+    })
+}
+
+/// The persisted shape of a turn with one fully reported call.
+fn reported_usage_json(input: u64, output: u64) -> Value {
+    json!({
+        "input_tokens": input,
+        "output_tokens": output,
+        "total_tokens": input + output,
+        "context_used": 100,
+        "context_size": 200_000,
+        "model": "claude-test",
+        "request_id": "req-reported",
+        "request_ids": ["req-reported"],
+        "calls": 1,
+        "model_calls": 1,
+        "coverage": "complete",
+    })
+}
+
 async fn seed_turn_with_usage(
     harness: &Harness,
     logical_id: &str,
@@ -459,6 +488,12 @@ async fn retrieve_aggregates_turn_usage_and_metrics_cover_the_window() {
     assert_eq!(usage["turns"], json!(2));
     assert_eq!(usage["calls"], json!(2));
     assert_eq!(usage["model"], json!("claude-test"));
+    // These fixtures are pre-upgrade rows: they carry `calls` but no
+    // `model_calls`, so the aggregate is explicitly unknown instead of claiming
+    // a complete picture.
+    assert_eq!(usage["coverage"], json!("unknown"));
+    assert_eq!(usage["turns_without_model_calls"], json!(2));
+    assert!(usage.get("model_calls").is_none(), "{session}");
 
     let (status, first_turn) = send(
         &harness.router,
@@ -523,6 +558,8 @@ async fn retrieve_aggregates_turn_usage_and_metrics_cover_the_window() {
     assert_eq!(metrics["totals"]["turns"], json!(2));
     assert_eq!(metrics["totals"]["total_tokens"], json!(22));
     assert_eq!(metrics["totals"]["calls"], json!(2));
+    assert_eq!(metrics["totals"]["coverage"], json!("unknown"));
+    assert_eq!(metrics["totals"]["turns_without_model_calls"], json!(2));
     assert_eq!(metrics["truncated"], json!(false));
 
     // [300s, 400s] holds only agent-a's later turn.
@@ -539,6 +576,96 @@ async fn retrieve_aggregates_turn_usage_and_metrics_cover_the_window() {
     assert_eq!(sessions.len(), 1, "{later}");
     assert_eq!(sessions[0]["total_tokens"], json!(24));
     assert_eq!(later["totals"]["turns"], json!(1));
+}
+
+#[tokio::test]
+async fn a_receipt_only_turn_is_usage_not_absence_and_metrics_agree() {
+    let harness = harness();
+    create(&harness, json!({ "logicalId": "agent-mixed" })).await;
+    seed_turn_with_usage(
+        &harness,
+        "agent-mixed",
+        "turn-receipt",
+        100,
+        Some(receipt_usage_json("req-receipt")),
+    )
+    .await;
+    seed_turn_with_usage(
+        &harness,
+        "agent-mixed",
+        "turn-reported",
+        200,
+        Some(reported_usage_json(30, 3)),
+    )
+    .await;
+
+    let (status, session) = send(
+        &harness.router,
+        Method::GET,
+        "/v1/agents/sessions/agent-mixed",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let usage = &session["usage"];
+    assert_eq!(usage["turns"], json!(2), "{session}");
+    assert_eq!(usage["calls"], json!(1), "only one call reported tokens");
+    assert_eq!(usage["model_calls"], json!(2), "both calls were observed");
+    assert_eq!(usage["coverage"], json!("partial"));
+    assert_eq!(usage["total_tokens"], json!(33));
+    assert!(
+        usage.get("turns_without_model_calls").is_none(),
+        "{session}"
+    );
+
+    let (status, receipt_turn) = send(
+        &harness.router,
+        Method::GET,
+        "/v1/agents/sessions/agent-mixed/turns/turn-receipt",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt_turn}");
+    let turn_usage = &receipt_turn["usage"];
+    assert_eq!(turn_usage["model_calls"], json!(1));
+    assert_eq!(turn_usage["coverage"], json!("none"));
+    for key in [
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "calls",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+    ] {
+        assert!(
+            turn_usage.get(key).is_none(),
+            "a receipt must not fabricate `{key}`: {receipt_turn}"
+        );
+    }
+
+    let (status, metrics) = send(
+        &harness.router,
+        Method::GET,
+        "/v1/agents/metrics?start_time=0&end_time=300000000",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{metrics}");
+    let sessions = metrics["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions.len(), 1, "{metrics}");
+    for key in ["turns", "calls", "model_calls", "coverage", "total_tokens"] {
+        assert_eq!(
+            sessions[0][key], usage[key],
+            "metrics and session.usage disagree on `{key}`"
+        );
+        assert_eq!(
+            metrics["totals"][key], usage[key],
+            "totals and session.usage disagree on `{key}`"
+        );
+    }
 }
 
 #[tokio::test]

@@ -229,6 +229,11 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) ->
                 if let Some(ref sr) = stop_reason {
                     meta.insert("stopReason".into(), serde_json::json!(stop_reason_wire(sr)));
                 }
+                // 有真实数值时显式标注「provider 上报了 token」，让消费端能用同一个
+                // 布尔同时识别数值样本与调用收据。
+                if caps.usage_coverage {
+                    meta.insert("tokensReported".into(), serde_json::json!(true));
+                }
                 update.meta(meta)
             } else {
                 update
@@ -251,7 +256,32 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) ->
             }]
         }
 
-        // LlmCallEnd usage=None（LLM 调用失败/异常）：无 UsageUpdate 输出。
+        // LlmCallEnd usage=None：provider 本次未返回 token 统计。协商了
+        // `peri.usageCoverage`（且 `peri.tokenStats`）的消费者会收到一条「调用
+        // 收据」：证明调用发生过，但同时声明没有数值。`used=0`/`size` 是 ACP
+        // 必填占位，消费者必须在 `tokensReported=false` 时忽略，不得当成 0 用量；
+        // 不写 `inputTokens`/`outputTokens`/`cache*`。
+        ExecutorEvent::LlmCallEnd {
+            usage: None,
+            model,
+            request_id,
+            source_agent_id,
+            ..
+        } if caps.token_stats && caps.usage_coverage => {
+            let mut meta = serde_json::Map::new();
+            meta.insert("tokensReported".into(), serde_json::json!(false));
+            meta.insert("model".into(), serde_json::json!(model));
+            if let Some(ref rid) = request_id {
+                meta.insert("requestId".into(), serde_json::json!(rid));
+            }
+            let update = UsageUpdate::new(0, u64::from(context_window)).meta(meta);
+            vec![MappedEvent::standard_with_src(
+                vec![SessionUpdate::UsageUpdate(update)],
+                source_agent_id.clone(),
+            )]
+        }
+
+        // 未协商本 cap（旧客户端/SDK/cli_print）：无 UsageUpdate 输出，与今天一致。
         ExecutorEvent::LlmCallEnd { usage: None, .. } => vec![MappedEvent::standard(vec![])],
 
         // ── All other variants: no SessionUpdate output ──────────────────────────

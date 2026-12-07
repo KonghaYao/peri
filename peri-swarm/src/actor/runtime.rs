@@ -492,6 +492,12 @@ impl AcpChild {
         // Token counts only travel on `usage_update._meta`; the gateway
         // persists them per turn, so the capability must be requested.
         caps.token_stats = true;
+        // Explicit dependency: a call whose provider reports no usage becomes a
+        // `tokensReported=false` receipt, which the projection turns into
+        // `model_calls` (so “unknown” is not read as “free”). Requires
+        // `token_stats`; both are already on through `all_enabled()`, and stating
+        // them here keeps the contract visible if the defaults change.
+        caps.usage_coverage = true;
         let response = self
             .client
             .send_request(
