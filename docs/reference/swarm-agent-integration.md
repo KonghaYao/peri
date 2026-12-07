@@ -39,7 +39,7 @@
 
 | 头 | 方向 | 语义 |
 | --- | --- | --- |
-| `x-peri-swarm-expect: 1` | **请求**（可选） | 客户端声明期望的契约版本。缺省放行；出现但不等于 `1` 时返回 `409 unsupported_contract`，`details` 为 `{received, supported}`（`peri-swarm/src/http/auth.rs` 的 `check_contract`、`peri-swarm/src/domain/error.rs` 的 `SwarmError::unsupported_contract`） |
+| `x-peri-swarm-expect: 1` | **请求**（可选） | 客户端声明期望的契约版本。缺省放行；出现但不等于 `1` 时返回 `409 unsupported_contract`。普通路由 `details` 为 `{received, supported}`（`peri-swarm/src/http/auth.rs` 的 `check_contract`、`peri-swarm/src/domain/error.rs` 的 `SwarmError::unsupported_contract`）；`/v1/vaults*` 走同一校验但用 Vault 错误信封（`check_contract` 的 vault 分支 → `VaultApiError::unsupported_contract`），`details` 为 `{}`，且不回显收到的头值 |
 | `x-peri-swarm-contract: 1` | **响应** | 网关在**所有经过 `auth::guard` 的响应**上注入，包括门禁自身失败的 `401` / `409` / `400`，供客户端核对版本（`peri-swarm/src/http/auth.rs` 的 `guard` 与 `finish`）。门禁之外只有 `GET /healthz` 不带该头 |
 
 不要把两者写反：`x-peri-swarm-contract` 不是请求头，网关也不读取它。
@@ -68,7 +68,8 @@
 | 情形 | HTTP | `code` | 依据 |
 | --- | --- | --- | --- |
 | 普通路由整个 body 超过 8 MiB | 413 | `request_too_large` | `peri-swarm/src/http/error.rs` 的 `from_json_rejection` / `from_bytes_rejection` |
-| 普通路由的字段级超限（`text`、`instructions`、`model` 等） | 400 | `invalid_input`，`details` 带 `field` / `maxBytes` / `actualBytes` | `peri-swarm/src/http/request/metadata.rs` 的 `check_len`，以及 `peri-swarm/src/http/agent_request.rs` 的 `required_string` / `optional_string` |
+| 普通路由字段级超限（`text`、`instructions`、`model` 等） | 400 | `invalid_input`，`details` 带 `field` / `maxBytes` / `actualBytes` | `peri-swarm/src/http/request/metadata.rs` 的 `check_len` |
+| 官方资源字段的形状/长度校验（`required_string` / `optional_string`，含保存 Agent、自动化等） | 400 | `invalid_input`，`details` **只有** `field`；长度范围写在 `message`，不带 `maxBytes` / `actualBytes` | `peri-swarm/src/http/agent_request.rs` 的 `required_string` / `optional_string` |
 | Vault 路由 body 超过 256 KiB | 413 | `body_too_large`（Vault 信封，`type: "invalid_request_error"`、`param: null`） | `peri-swarm/src/http/error.rs` 的 `VaultApiError::body_too_large` 与 `from_vault_body_rejection`；契约测试 `tests/it/http_vaults_test.rs` 的 `methods_media_types_and_request_limits_fail_with_fixed_envelopes` |
 | Vault 请求目标超过 16 KiB | 414 | `query_too_large`（Vault 信封） | `peri-swarm/src/http/auth.rs` 的 `check_target` |
 
@@ -189,9 +190,12 @@ environments 是官方 `CursorPage` 形状：`{object:"list", data, first_id, la
 
 `limit=0` 或超过该资源上限一律 `400 invalid_query`。重复 query 参数**没有统一规则**：
 `sessions.list` / `environments.list` 的 query 以 `HashMap` 解析，重复键由后者覆盖、不报错；
-保存 Agent、模板与自动化列表走 `resource_window`，显式 `400 invalid_query`（`details.field`）；
-items / turns / subagents / metrics 的结构体 query 由 serde 提取，重复或未知字段在提取阶段失败，
-同样映射为 `400 invalid_query`（`peri-swarm/src/http/request/pages.rs` 的 `resolve_*_window`、
+保存 Agent 与模板列表走 `resource_window`，自动化列表走 `automations_window`
+（`peri-swarm/src/http/automation_request.rs`），两者都对重复参数显式 `400 invalid_query`
+（`details.field`）；items / turns / subagents / metrics 的结构体 query 由 serde 提取，重复或未知字段
+在提取阶段失败，同样映射为 `400 invalid_query`（`peri-swarm/src/http/request/pages.rs` 的
+`resolve_*_window`）；invocations 列表才走 `resource_window`
+（`peri-swarm/src/http/automation_request.rs` 的 `invocations_window` →
 `peri-swarm/src/http/agent_request.rs` 的 `resource_window`）。
 
 ## 3. 创建会话
@@ -387,7 +391,7 @@ curl -sS -X POST "$BASE/v1/agents/sessions/agent-demo-01/events" \
 | --- | --- | --- |
 | 404 | `unknown_required_action` | `request_id` 不是本会话当前可答复的动作（从未发出、由上一代 actor 发出或属于别的会话）；`details.requestId` 回显该 id |
 | 409 | `required_action_settled` | 待办已结算或不再可答复：`details.reason` ∈ `answered` / `expired` / `turn_ended` / `actor_lost`；并发答复在途时为 `delivering` |
-| 502 | `upstream_unavailable` | 决策没有送达宿主进程（`details.operation="approval_delivery"`、`details.requestId` 指明请求）；待办**未被结算**，仍可答复 |
+| 502 | `upstream_unavailable` | 决策没有送达宿主进程（`details` 只有 `requestId`，不含 `operation`）；待办**未被结算**，仍可答复 |
 
 结算写库失败返回 `503 required_action_settlement_failed` 并保留待办，可原样重试。依据：
 `peri-swarm/src/domain/error.rs` 的 `unknown_required_action` / `required_action_settled`、
@@ -558,7 +562,7 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 | `unknown_required_action` | 404 | 审批 `request_id` 不是本会话当前可答复的动作 | 重新 `sessions.retrieve` 取当前 `required_actions` |
 | `required_action_settled` | 409 | 审批已结算：`details.reason` ∈ `answered` / `expired` / `turn_ended` / `actor_lost`（并发在途为 `delivering`） | 不再答复；重新读取待办 |
 | `rate_limited` | 429 | **仅** `/v1/chat/completions` 直通：上游模型网关返回 429，网关原样映射并透传 `Retry-After` | 按 `Retry-After` 退避；网关自身没有限流 |
-| `upstream_unavailable` | 502 | 上游/宿主不可用；`details.operation` 指明操作。`session_resume_required` 表示持久 turn 仍开放而没有 live runtime | 不要盲重试；按 `operation` 处理（见下） |
+| `upstream_unavailable` | 502 | 上游/宿主不可用；通常 `details.operation` 指明操作，但审批送达与创建恢复两条路径的 `details` 被整体替换、**不出现 `operation`**。`session_resume_required` 表示持久 turn 仍开放而没有 live runtime | 不要盲重试；先看 `details.operation`，存在则按它处理（见下） |
 | `passthrough_disabled` | 404 | 直通未开启 | 不要重试；改用 Agents 路由 |
 | `registry_unavailable` | 503 | 注册表未接线 | 等待部署修复 |
 | `required_action_settlement_failed` | 503 | 审批结算写库失败 | 原键重试 |
@@ -574,13 +578,18 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 - `429 rate_limited` 只来自直通路由对上游 429 的映射（`peri-swarm/src/http/openai.rs` 的
   `normalize_gateway_failure`），不是网关自己的配额；上游的 400/413/422 映射为 `invalid_input`
   一族，其余失败才折叠为 `502 upstream_unavailable`。
-- `502 upstream_unavailable` 必须先读 `details.operation`，不要按「同键重试」的直觉处理：
+- `502 upstream_unavailable` 不要按「同键重试」的直觉处理：先看 `details.operation`，存在则按它处理；
+  审批送达 502 **没有** `operation`，`details` 只有 `requestId`
+  （`peri-swarm/src/actor/service/turns.rs` 的 `respond_required_action`），只能按该 id 确认待办
+  仍在、保持待办并稍后答复；创建恢复 502 同样没有 `operation`，看 `details.logicalId` /
+  `rootSessionId` / `attach` / `spawn`（`peri-swarm/src/actor/service.rs` 的
+  `create_recovery_failure`）。
   `session_resume_required` 来自 update / delete / cancel 在「无 live runtime 但持久 turn 仍开放」
   时的拒绝（`peri-swarm/src/actor/service/api.rs`）。此时先让会话恢复：用同一 `logicalId`
   提交一次输入会走 `ensure_live` 的 `attach_interrupted` 恢复路径
   （`peri-swarm/src/actor/service/host.rs`），再用 `turns.retrieve` / `turns.list` 核对持久
   turn 的终态；恢复前重复 update/delete 只会继续得到同一 502。
-  其它 `operation`（如 `approval_delivery`、`sandbox_binding_changed`、`session_not_live`）
+  其它带 `operation` 的 502（如 `sandbox_binding_changed`、`session_not_live`）
   同样先按操作定位事实，再决定是否重试。
 
 ## 9. Mini 与 Cluster 的部署差异
@@ -622,7 +631,7 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
 - **版本端点**：没有 `/version`；版本只有响应头 `x-peri-swarm-contract`。
 - **`/usage` 路由**：不存在；用量按 §6 读取。
 - **`traces` / `artifacts` / `turns/{id}/items`**：未映射（§2.2）。
-- **17 种官方事件**：官方 `AgentSessionEvent` 共 33 种，本网关发 16 种；缺环境生命周期
+- **缺 17 种官方事件**：官方 `AgentSessionEvent` 共 33 种，本网关发 16 种；缺环境生命周期
   8 种、工具输出增量、subagent 3 种、`turn.cancelled` 与 reasoning 4 种。取消在实时流折叠为
   `turn.completed(status="cancelled")`；持久行同为 `TurnStatus::Cancelled`，回放按持久状态
   原样发 `turn.completed(status="cancelled")`，**不会改写为 `completed`**
