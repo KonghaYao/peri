@@ -97,14 +97,13 @@ fn test_shell_command_unix_quotes_metacharacters() {
         assert!(formatted.contains("bash") && formatted.contains("-c"));
         // 含 `;` 的参数必须进入单引号，避免 bash 把 `;id` 当新命令。
         assert!(
-            formatted.contains("'pkg@1.0.0;id'")
-                || formatted.contains("pkg@1.0.0;id"),
-            "expected quoted/literal arg retention: {formatted}"
+            formatted.contains("'pkg@1.0.0;id'"),
+            "arg with `;` must be single-quoted: {formatted}"
         );
-        // 整个 -c 脚本里参数应是 quoted token：`npx` 与 args 均单引号包裹。
+        // command 本身不得被单引号包住，否则 bash 把脚本当字面量。
         assert!(
-            formatted.contains("'npx'"),
-            "command token must be single-quoted: {formatted}"
+            !formatted.contains("'npx'"),
+            "command script must stay unquoted: {formatted}"
         );
     }
     #[cfg(windows)]

@@ -561,6 +561,7 @@ async fn test_mcp_list_projects_connection_meta() {
                 protocol_version: Some("2026-07-28".to_string()),
                 error_summary: None,
                 url: None,
+                registry: None,
             },
             McpServerInfo {
                 name: "never-connected".to_string(),
@@ -578,6 +579,7 @@ async fn test_mcp_list_projects_connection_meta() {
                 protocol_version: None,
                 error_summary: Some("connect error: Connection refused (os error 61)".to_string()),
                 url: Some("http://127.0.0.1:9/mcp".to_string()),
+                registry: None,
             },
         ],
     }));

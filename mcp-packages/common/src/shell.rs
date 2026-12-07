@@ -347,10 +347,10 @@ pub fn argv_command(program: &str, args: &[&str]) -> tokio::process::Command {
 /// **Do not use this for Registry-derived MCP stdio launches.** Those must use
 /// [`argv_command`] so untrusted catalog fields never reach a shell parser.
 ///
-/// `command` is intentionally NOT escaped on Windows — wrapping it in single
-/// quotes would turn it into a PowerShell string literal, which `-Command`
-/// would then evaluate as an expression and echo back verbatim instead of
-/// executing it (e.g. `ping -n 60 127.0.0.1` was returned unchanged).
+/// `command` is intentionally NOT escaped on either platform — wrapping the
+/// script in quotes would make the shell treat it as a single literal token
+/// (`command not found` on bash; PowerShell `-Command` echoing the string).
+/// Only `args` are escaped.
 ///
 /// `kill_on_drop` only terminates the PowerShell wrapper process — child
 /// processes (including peri) are NOT killed.
@@ -378,11 +378,14 @@ pub fn shell_command(command: &str, args: &[&str]) -> tokio::process::Command {
             .arg(&shell_cmd);
         cmd
     } else {
-        let mut parts = vec![escape_bash_arg(command)];
+        // command 作为 bash -c 脚本原文拼接；args 单独单引号转义。
+        // 转义 command 会把整段脚本变成一个字面量，导致 `command not found`
+        //（Bash / Monitor / E2E replay 均依赖脚本形态）。
+        let mut shell_cmd = command.to_string();
         for arg in args {
-            parts.push(escape_bash_arg(arg));
+            shell_cmd.push(' ');
+            shell_cmd.push_str(&escape_bash_arg(arg));
         }
-        let shell_cmd = parts.join(" ");
         let mut cmd = tokio::process::Command::new("bash");
         cmd.arg("-c").arg(&shell_cmd);
         cmd
