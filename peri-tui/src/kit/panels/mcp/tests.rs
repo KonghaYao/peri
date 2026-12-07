@@ -975,7 +975,7 @@ fn installed_renders_a_bordered_table_with_seven_columns() {
         header_line.trim_end().ends_with('│'),
         "表头行必须收在右边框且不溢出：\n{text}"
     );
-    for cell in ["alpha", "stdio", "12", "v1.2.3", "✔ connected"] {
+    for cell in ["alpha", "stdio", "12", "v1.2.3", "✅"] {
         assert!(text.contains(cell), "表格须渲染 {cell}：\n{text}");
     }
     assert!(

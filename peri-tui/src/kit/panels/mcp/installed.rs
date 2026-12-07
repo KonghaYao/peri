@@ -39,8 +39,8 @@ const TRANSPORT_COL_WIDTH: u16 = 12;
 const COUNT_COL_WIDTH: u16 = 6;
 /// 版本列宽：容纳常见的 `v1.2.3` 与短预发布后缀。
 const VERSION_COL_WIDTH: u16 = 10;
-/// 状态列宽：图标 + 空格 + 最长的 `uninitialized`。
-const STATUS_COL_WIDTH: u16 = 16;
+/// 状态列宽：容纳英文 `status` 表头；内容只显示状态 emoji。
+const STATUS_COL_WIDTH: u16 = 6;
 
 /// 表格行模型：序号 + server 快照 + 已注入技能数。
 #[derive(Clone)]
@@ -115,7 +115,7 @@ fn installed_renderer(theme: &ThemeDefinition) -> RenderTableRow<InstalledRow> {
             TableCell::new(Line::from(Span::styled(row.skills.to_string(), muted))),
             TableCell::new(Line::from(Span::styled(version, muted))),
             TableCell::new(Line::from(Span::styled(
-                format!("{status_icon} {}", server.status),
+                status_icon,
                 Style::new().fg(status_color),
             ))),
         ]
@@ -332,10 +332,10 @@ mod tests {
             "stdio",
             "12",
             "v1.2.3",
-            "✔ connected",
+            "✅",
             "beta [needs auth]",
             "http",
-            "✗ failed",
+            "❌",
         ] {
             assert!(text.contains(cell), "表格须渲染 {cell}：\n{text}");
         }
@@ -354,7 +354,7 @@ mod tests {
                 "12",
                 "3",
                 "v1.2.3",
-                "✔ connected",
+                "✅",
                 ""
             ],
             "alpha 行内容：\n{alpha_row}"
@@ -373,7 +373,7 @@ mod tests {
                 "0",
                 "0",
                 "",
-                "✗ failed",
+                "❌",
                 ""
             ],
             "beta 行内容：\n{beta_row}"
