@@ -492,13 +492,14 @@ pub fn normalize_streamable_http_url(raw: &str) -> Result<String, String> {
     match parsed.scheme() {
         "https" => {}
         "http" => {
-            // 仅回环允许明文 HTTP；公开目录项必须 HTTPS。
-            let host = parsed.host_str().unwrap_or("");
-            if !(host.eq_ignore_ascii_case("localhost")
-                || host == "127.0.0.1"
-                || host == "::1"
-                || host == "[::1]")
-            {
+            // 仅真回环允许明文 HTTP（localhost / 127.0.0.0/8 / ::1）；公开目录项必须 HTTPS。
+            let loopback = match parsed.host() {
+                Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+                Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+                None => false,
+            };
+            if !loopback {
                 return Err("public endpoints must use https".into());
             }
         }

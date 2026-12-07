@@ -290,3 +290,22 @@ fn convert_rejects_public_http_remote() {
         other => panic!("unexpected: {other:?}"),
     }
 }
+
+#[test]
+fn streamable_http_url_allows_true_loopback_only() {
+    assert!(normalize_streamable_http_url("http://127.0.0.1:8080/mcp").is_ok());
+    assert!(normalize_streamable_http_url("http://[::1]/mcp").is_ok());
+    assert!(normalize_streamable_http_url("http://localhost/mcp").is_ok());
+
+    for url in [
+        "http://[2606:4700:4700::1111]/mcp",
+        "http://[2001:db8::1]/mcp",
+        "http://[fe80::1]/mcp",
+    ] {
+        let err = normalize_streamable_http_url(url).expect_err(url);
+        assert!(
+            err.contains("https"),
+            "{url} should require https, got {err}"
+        );
+    }
+}

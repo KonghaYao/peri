@@ -181,18 +181,21 @@ pub fn ensure_source_transport_policy(base_url: &str) -> Result<(), RegistryClie
     })?;
     match parsed.scheme() {
         "https" => Ok(()),
-        "http" if is_loopback_host(parsed.host_str()) => Ok(()),
+        "http" if is_loopback_url_host(parsed.host()) => Ok(()),
         other => Err(RegistryClientError::InsecurePublicSource {
             scheme: other.to_string(),
         }),
     }
 }
 
-fn is_loopback_host(host: Option<&str>) -> bool {
+/// 仅真回环：`localhost`、`127.0.0.0/8`、精确 `::1`。
+/// 用 typed `url::Host`，禁止 `[fe80::1]` / `[2001:db8::1]` 等含 `::1` 子串的伪匹配。
+fn is_loopback_url_host(host: Option<url::Host<&str>>) -> bool {
     match host {
-        Some("localhost") | Some("127.0.0.1") | Some("::1") => true,
-        Some(h) if h.starts_with('[') && h.contains("::1") => true,
-        _ => false,
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+        None => false,
     }
 }
 
@@ -281,5 +284,26 @@ mod sources_test {
         }))
         .unwrap();
         assert_eq!(sources[0].base_url, "http://127.0.0.1:9/catalog");
+
+        // 精确 IPv6 回环与 127/8 也允许。
+        for url in ["http://[::1]:9/catalog", "http://127.1.2.3:9/catalog"] {
+            ensure_source_transport_policy(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+        }
+    }
+
+    #[test]
+    fn rejects_non_loopback_ipv6_http_even_when_address_contains_colon_one() {
+        // 旧实现用 `contains("::1")`，会把这些误判为回环。
+        for url in [
+            "http://[2606:4700:4700::1111]/catalog",
+            "http://[2001:db8::1]/catalog",
+            "http://[fe80::1]/catalog",
+        ] {
+            let err = ensure_source_transport_policy(url).expect_err(url);
+            assert!(
+                matches!(err, RegistryClientError::InsecurePublicSource { .. }),
+                "{url} → {err:?}"
+            );
+        }
     }
 }
