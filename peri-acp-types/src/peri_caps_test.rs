@@ -183,9 +183,33 @@ fn test_to_agent_meta_roundtrip() {
 }
 
 #[test]
+fn test_usage_coverage_requires_explicit_negotiation() {
+    for value in [
+        serde_json::json!({}),
+        serde_json::json!({"peri.usageCoverage": "true"}),
+        serde_json::json!({"peri.usageCoverage": false}),
+    ] {
+        assert!(
+            !PeriCaps::from_client_meta(value.as_object().unwrap()).usage_coverage,
+            "默认关闭：旧客户端不会收到调用收据"
+        );
+    }
+    let value = serde_json::json!({"peri.usageCoverage": true});
+    let caps = PeriCaps::from_client_meta(value.as_object().unwrap());
+    assert!(caps.usage_coverage);
+    assert_eq!(
+        caps.to_agent_meta()["peri.usageCoverage"],
+        true,
+        "服务端回显能力"
+    );
+    assert!(PeriCaps::all_enabled().usage_coverage);
+}
+
+#[test]
 fn test_all_enabled() {
     let caps = PeriCaps::all_enabled();
     assert!(caps.token_stats);
+    assert!(caps.usage_coverage);
     assert!(caps.skill_names);
     assert!(caps.replay);
     assert!(caps.agent_event);

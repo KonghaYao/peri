@@ -83,6 +83,15 @@ fn test_print_usage_missing_invalid_and_replay_are_not_counted() {
         json!({"update": {"sessionUpdate": "usage_update", "used": 100, "size": 200000}}),
         usage_update(10, 7, 60, 10),
         replay,
+        // 调用收据：`tokensReported=false`，没有任何可计费数值。即使宿主
+        // 附带 0 值字段，也不得输出一条 0 用量行。
+        json!({"update": {"sessionUpdate": "usage_update", "used": 0, "size": 200000, "_meta": {
+            "tokensReported": false,
+            "inputTokens": 0,
+            "outputTokens": 0,
+            "model": "claude-test",
+            "requestId": "req-receipt"
+        }}}),
     ] {
         assert!(output.handle_session_update(&update).is_none());
     }
