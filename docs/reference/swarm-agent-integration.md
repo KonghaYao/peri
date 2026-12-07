@@ -19,8 +19,8 @@
 
 | 形态 | 默认地址 | 依据 |
 | --- | --- | --- |
-| 进程入口（`peri-swarm` / `peri-swarm --mini`） | `127.0.0.1:8080` | `PERI_SWARM_BIND` 缺省值，`peri-swarm/src/bootstrap.rs:123` |
-| 嵌入方直接构造 `SwarmConfig::from_env()` | `127.0.0.1:8787` | `peri-swarm/src/config.rs:45`，仅库/测试入口 |
+| 进程入口（`peri-swarm` / `peri-swarm --mini`） | `127.0.0.1:8080` | `PERI_SWARM_BIND` 缺省值，`peri-swarm/src/bootstrap.rs` 的 `DEFAULT_BOOTSTRAP_BIND` |
+| 嵌入方直接构造 `SwarmConfig::from_env()` | `127.0.0.1:8787` | `peri-swarm/src/config.rs` 的 `DEFAULT_BIND`，仅库/测试入口 |
 | Compose 集群 | nginx 发布的 `${PERI_SWARM_PORT:-8080}` | `deploy/README.md`「端口」 |
 
 客户端只需要 **base URL**（例如 `http://127.0.0.1:8080`）和部署级 API Key。改端口时同时改
@@ -29,41 +29,48 @@
 ### 1.2 鉴权与健康检查
 
 - 所有数据请求带 `Authorization: Bearer <PERI_SWARM_API_KEY>`。scheme 大小写不敏感，
-  比较是常量时间（`peri-swarm/src/http/auth.rs:113`、`peri-swarm/src/config.rs:97`）。
-  失败返回 `401 unauthorized` 并附 `WWW-Authenticate: Bearer`。
-- `GET /healthz` 是唯一免鉴权路由，返回 `{"status":"ok"}`（`peri-swarm/src/http/handlers.rs:21`）。
-  它位于门禁之外，因此响应不带契约头。
+  比较是常量时间（`peri-swarm/src/http/auth.rs` 的 `authorized`、`peri-swarm/src/config.rs`
+  的 `DeploymentApiKey::verify`）。失败返回 `401 unauthorized` 并附 `WWW-Authenticate: Bearer`。
+- `GET /healthz` 是唯一免鉴权路由，返回 `{"status":"ok"}`（`peri-swarm/src/http/handlers.rs`
+  的 `healthz`）。它位于门禁之外，因此响应不带契约头。
 - 没有 `X-Api-Key`、query token 或其他鉴权拼写；没有内置用户体系，部署级 Bearer 即全部权限。
 
 ### 1.3 两个门禁头（方向相反）
 
 | 头 | 方向 | 语义 |
 | --- | --- | --- |
-| `x-peri-swarm-expect: 1` | **请求**（可选） | 客户端声明期望的契约版本。缺省放行；出现但不等于 `1` 时返回 `409 unsupported_contract`，`details` 为 `{received, supported}`（`peri-swarm/src/http/auth.rs:81`、`peri-swarm/src/domain/error.rs:252`） |
-| `x-peri-swarm-contract: 1` | **响应** | 网关在通过门禁的响应上固定注入，供客户端核对版本（`peri-swarm/src/http/auth.rs:72`） |
+| `x-peri-swarm-expect: 1` | **请求**（可选） | 客户端声明期望的契约版本。缺省放行；出现但不等于 `1` 时返回 `409 unsupported_contract`，`details` 为 `{received, supported}`（`peri-swarm/src/http/auth.rs` 的 `check_contract`、`peri-swarm/src/domain/error.rs` 的 `SwarmError::unsupported_contract`） |
+| `x-peri-swarm-contract: 1` | **响应** | 网关在**所有经过 `auth::guard` 的响应**上注入，包括门禁自身失败的 `401` / `409` / `400`，供客户端核对版本（`peri-swarm/src/http/auth.rs` 的 `guard` 与 `finish`）。门禁之外只有 `GET /healthz` 不带该头 |
 
 不要把两者写反：`x-peri-swarm-contract` 不是请求头，网关也不读取它。
 
 ### 1.4 Vault 的 Beta 头
 
 - `/v1/vaults*` 必须带唯一一个 `OpenAI-Beta: agents=v1`；缺失、重复或值不符返回
-  `400 unsupported_beta`（`peri-swarm/src/http/auth.rs:126`）。
+  `400 unsupported_beta`（`peri-swarm/src/http/auth.rs` 的 `require_vault_beta`）。
 - 带 `vault_ids` 或 Vault 网络限制的会话创建走同一 Beta 门禁，并复用 Vault 错误信封
-  （`peri-swarm/src/http/handlers.rs:117`）。
+  （`peri-swarm/src/http/handlers.rs` 的 `create_session` 与 `session_vaults::has_create_intent`）。
 - 普通路由该头**可选**；但一旦出现且值不是 `agents=v1`，同样返回 `400 unsupported_beta`
-  （`peri-swarm/src/http/auth.rs:135`）。普通路由不带该头时不做任何隐含升级。
+  （`peri-swarm/src/http/auth.rs` 的 `check_beta`）。普通路由不带该头时不做任何隐含升级。
 
 ### 1.5 请求体与字段上限
 
 | 范围 | 上限 | 依据 |
 | --- | --- | --- |
-| 普通数据路由请求体 | 8 MiB | `peri-swarm/src/http/mod.rs:48` |
-| Vault 路由请求体 | 256 KiB（请求目标另限 16 KiB） | `peri-swarm/src/http/vaults.rs:23` |
-| 单段 `text` / 附件文本 | 1 MiB | `peri-swarm/src/http/mod.rs` `MAX_TEXT_BYTES` |
-| `instructions` | 64 KiB | `peri-swarm/src/http/mod.rs` `MAX_INSTRUCTIONS_BYTES` |
-| `model` | 256 字节 | `peri-swarm/src/http/mod.rs` `MAX_MODEL_BYTES` |
+| 普通数据路由请求体 | 8 MiB | `peri-swarm/src/http/mod.rs` 的 `MAX_BODY_BYTES` |
+| Vault 路由请求体 | 256 KiB（请求目标另限 16 KiB） | `peri-swarm/src/http/vaults.rs` 的 `MAX_BODY_BYTES` / `MAX_REQUEST_TARGET_BYTES` |
+| 单段 `text` / 附件文本 | 1 MiB | `peri-swarm/src/http/mod.rs` 的 `MAX_TEXT_BYTES` |
+| `instructions` | 64 KiB | `peri-swarm/src/http/mod.rs` 的 `MAX_INSTRUCTIONS_BYTES` |
+| `model` | 256 字节 | `peri-swarm/src/http/mod.rs` 的 `MAX_MODEL_BYTES` |
 
-超限映射为 `413 request_too_large`（Vault 请求目标过长时为 `414 query_too_large`）。
+超限的 `code` 与状态码按**发生位置**区分，不能混用：
+
+| 情形 | HTTP | `code` | 依据 |
+| --- | --- | --- | --- |
+| 普通路由整个 body 超过 8 MiB | 413 | `request_too_large` | `peri-swarm/src/http/error.rs` 的 `from_json_rejection` / `from_bytes_rejection` |
+| 普通路由的字段级超限（`text`、`instructions`、`model` 等） | 400 | `invalid_input`，`details` 带 `field` / `maxBytes` / `actualBytes` | `peri-swarm/src/http/request/metadata.rs` 的 `check_len`，以及 `peri-swarm/src/http/agent_request.rs` 的 `required_string` / `optional_string` |
+| Vault 路由 body 超过 256 KiB | 413 | `body_too_large`（Vault 信封，`type: "invalid_request_error"`、`param: null`） | `peri-swarm/src/http/error.rs` 的 `VaultApiError::body_too_large` 与 `from_vault_body_rejection`；契约测试 `tests/it/http_vaults_test.rs` 的 `methods_media_types_and_request_limits_fail_with_fixed_envelopes` |
+| Vault 请求目标超过 16 KiB | 414 | `query_too_large`（Vault 信封） | `peri-swarm/src/http/auth.rs` 的 `check_target` |
 
 ### 1.6 错误信封
 
@@ -74,21 +81,22 @@
 ```
 
 Vault 路由在 `error` 内额外投影 `type`（`authentication_error` / `invalid_request_error` /
-`api_error`）与 `param`（`peri-swarm/src/http/error.rs:57`）。
+`api_error`）与 `param`（`peri-swarm/src/http/error.rs` 的 `session_vault_response` /
+`VaultApiError::into_response`）。
 
-**没有 `status` 字段**：HTTP 状态码由错误类型决定（`peri-swarm/src/http/error.rs:22`）。
+**没有 `status` 字段**：HTTP 状态码由错误类型决定（`peri-swarm/src/http/error.rs` 的 `status_for`）。
 不要把 `code` 当 HTTP 状态使用，也不要期望 `error.status`。
 
 ## 2. 路由表
 
-以 `peri-swarm/src/http/mod.rs:220` 的路由构造为准。三类路径必须区分：官方已实现、Peri 扩展、
+以 `peri-swarm/src/http/mod.rs` 的 `build_router` 为准。三类路径必须区分：官方已实现、Peri 扩展、
 官方存在但本网关**未映射**（返回 `404 unsupported_contract`，`details.resource` 指明资源）。
 
 ### 2.1 会话与事件（官方）
 
 | 方法 | 路径 | 语义 |
 | --- | --- | --- |
-| `POST` | `/v1/agents/sessions` | `sessions.create`：首次创建 `201`，同 `logicalId` 复用 `200`；`stream=true` 返回 SSE |
+| `POST` | `/v1/agents/sessions` | `sessions.create`：请求体 `"stream": false` 或缺省时，首次创建 `201`、同 `logicalId` attach `200`，两者都是 `application/json` 收据；请求体 `"stream": true` 时返回 `200 text/event-stream` 首轮流。`stream` 只是请求体字段，不接受 query 参数 |
 | `GET` | `/v1/agents/sessions` | `sessions.list`：`after` 为上一页末项 `logicalId`，`agent_id` 按会话快照过滤，`metadata[key]=value` 精确匹配 |
 | `GET` | `/v1/agents/sessions/{logical_id}` | `sessions.retrieve`；hosted 会话尽力观察沙箱状态，并返回聚合 `usage` |
 | `POST` | `/v1/agents/sessions/{logical_id}` | `sessions.update`（官方 SDK 用 POST）；`PATCH` 及其它未注册方法返回 `405` |
@@ -112,7 +120,8 @@ Vault 路由在 `error` 内额外投影 `type`（`authentication_error` / `inval
 | `…/subagents/{id}/turns`、`…/subagents/{id}/turns/{turn_id}`、`…/subagents/{id}/turns/{turn_id}/items` | `sessions.subagents.turns` / `sessions.subagents.turns.items` |
 
 这些路径是**明确的 404**，不是权限错误，也不代表「稍后可用」；不要用重试掩盖
-（`peri-swarm/src/http/handlers.rs:370`、`peri-swarm/src/domain/error.rs:268`）。
+（`peri-swarm/src/http/handlers.rs` 的 `unsupported_resource`、`peri-swarm/src/domain/error.rs`
+的 `SwarmError::unsupported_resource`）。
 
 ### 2.3 Peri 扩展
 
@@ -154,7 +163,10 @@ Vault 路由在 `error` 内额外投影 `type`（`authentication_error` / `inval
 | `POST` | `/v1/chat/completions` | opt-in `PERI_SWARM_OPENAI_PASSTHROUGH`；未开启 `404 passthrough_disabled` |
 | `GET` | `/v1/models` | 同上 |
 
-Vault 未启用时全部 Vault 路由 `503 vaults_disabled`；注册表未接线时为 `503 registry_unavailable`。
+Vault 路由先过 `auth::guard` 的 Beta 门禁：缺失、重复或值不符的 `OpenAI-Beta` 返回
+`400 unsupported_beta`，**先于**「部署是否启用 Vault」的判定。通过门禁后，未启用 Vault 的部署
+才返回 `503 vaults_disabled`（Vault 信封，`type: "api_error"`）；注册表未接线时为
+`503 registry_unavailable`。
 
 ### 2.6 分页
 
@@ -169,14 +181,18 @@ environments 是官方 `CursorPage` 形状：`{object:"list", data, first_id, la
 
 | 资源 | 默认 `limit` | 上限 | 依据 |
 | --- | --- | --- | --- |
-| sessions / turns / subagents | 20 | 500 | `peri-swarm/src/domain/session.rs:78`、`official.rs:285`、`subagent.rs:28` |
-| items | 200 | 500 | `peri-swarm/src/domain/item.rs:184` |
-| saved agents | 20 | 20 | `peri-swarm/src/domain/page.rs:23` |
-| environments / templates / automations / invocations | 20 | 100 | `peri-swarm/src/domain/environment.rs:39`、`page.rs:25` |
-| metrics sessions | 50 | 500 | `peri-swarm/src/domain/usage.rs:423` |
+| sessions / turns / subagents | 20 | 500 | `domain::session` 的 `SessionsWindow`、`domain::official` 的 `TurnsWindow`、`domain::subagent` 的 `SubagentsWindow` |
+| items | 200 | 500 | `domain::item` 的 `ItemsWindow` |
+| saved agents | 20 | 20 | `domain::page` 的 `MAX_AGENT_LIMIT` |
+| environments / templates / automations / invocations | 20 | 100 | `domain::environment` 的 `EnvironmentsWindow`、`domain::page` 的 `MAX_RESOURCE_LIMIT` |
+| metrics sessions | 50 | 500 | `domain::usage` 的 `MetricsWindow` |
 
-`limit=0`、超限或重复 query 参数返回 `400 invalid_query`（`peri-swarm/src/http/request/pages.rs:87`、
-`peri-swarm/src/http/agent_request.rs:486`）。
+`limit=0` 或超过该资源上限一律 `400 invalid_query`。重复 query 参数**没有统一规则**：
+`sessions.list` / `environments.list` 的 query 以 `HashMap` 解析，重复键由后者覆盖、不报错；
+保存 Agent、模板与自动化列表走 `resource_window`，显式 `400 invalid_query`（`details.field`）；
+items / turns / subagents / metrics 的结构体 query 由 serde 提取，重复或未知字段在提取阶段失败，
+同样映射为 `400 invalid_query`（`peri-swarm/src/http/request/pages.rs` 的 `resolve_*_window`、
+`peri-swarm/src/http/agent_request.rs` 的 `resource_window`）。
 
 ## 3. 创建会话
 
@@ -190,11 +206,17 @@ agent（root 或 agent_<uuidv7>）
 
 - 客户端只持有 `logicalId`（或 create 响应里的 `id`）。持久 `rootSessionId` 是内部身份，
   重启与恢复都按它核对。
-- 同 `logicalId` 再次 `POST /v1/agents/sessions` 是 **attach**：返回 `200` 与已有会话；
-  首次创建返回 `201`，并带 `created:true`（`peri-swarm/src/http/handlers.rs:237`）。
+- 同 `logicalId` 再次 `POST /v1/agents/sessions` 是 **attach**：非 stream 时返回 `200` 与已有会话
+  （`created:false`），首次创建返回 `201`（`created:true`）（`peri-swarm/src/http/handlers.rs` 的
+  `create_session` 状态分流）。attach 仍按冻结快照核对，不会静默改配置：
+  - 请求的 `model` 与快照不同 → `400 model_not_supported`，`details` 为 `{configured, requested}`；
+  - `instructions` 或 `tools` 与快照不同，或保存 Agent 的 `agent` 字段（`reasoning`、`text`、
+    `service_tier`、`multi_agent`、`compaction`、`experimental`）不同 → `409 identity_conflict`，
+    `details.field` 指明字段（`peri-swarm/src/service/session_agent.rs` 的 `compare_attach`）。
 - 省略 `logicalId` 时可用 `Idempotency-Key` 派生稳定身份（`agent-` + sha256 前 16 字节），
-  两者都省略则生成一次性 `agent-<uuidv7>`（`peri-swarm/src/http/request.rs:194`、
-  `peri-swarm/src/domain/identity.rs:40`）。
+  两者都省略则生成一次性 `agent-<uuidv7>`（`peri-swarm/src/http/request.rs` 的
+  `resolve_logical_id`、`peri-swarm/src/domain/identity.rs` 的 `LogicalId::generate` 与
+  `LogicalId::derived_from_idempotency_key`）。
 
 ### 3.2 最小创建
 
@@ -216,24 +238,31 @@ curl -fsS -X POST "$BASE/v1/agents/sessions" \
   否则创建显式失败（见 [环境与 MCP](../design/63-swarm-environments.md)）。
 - 可选 `input` 提交首轮输入；首轮同样受「同一时刻一个 turn」约束。
 
-### 3.3 用 `stream=true` 直接读首轮流
+### 3.3 用请求体里的 `"stream": true` 直接读首轮流
 
-`stream=true` 时先建立订阅再调度首轮，响应是 `text/event-stream`：
+`stream` 是 **`POST /v1/agents/sessions` 的请求体字段**（`peri-swarm/src/http/request.rs` 的
+`CreateSessionBody.stream`，缺省 `false`），不是 query 参数；把它拼成 URL 的 query 不会生效。
+请求体 `"stream": true` 时先建立订阅再调度首轮，响应固定为 `200 text/event-stream`
+（与是否新建无关）：
 
 ```bash
-curl -N -X POST "$BASE/v1/agents/sessions?stream=true" \
+curl -N -X POST "$BASE/v1/agents/sessions" \
   -H "Authorization: Bearer $PERI_SWARM_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "logicalId": "agent-demo-02",
     "environment": { "type": "none" },
+    "stream": true,
     "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "只回复 pong" }] }]
   }'
 ```
 
-帧顺序（`peri-swarm/src/http/sse.rs:36`）：真实创建先发官方 `agent.session.created`，再发网关
-`session` 帧，然后是该 turn 的实时帧；attach（`created=false`）只发 `session` 帧，不伪造
-「刚创建」。响应头返回时首轮可能已经开始，读取晚于首轮属于正常情形。
+非 stream（`"stream": false` 或缺省）走 JSON 收据：首次创建 `201`、attach `200`。stream 请求
+不区分这两个状态码，`created` 标志改由首帧 `session` 暴露。
+
+帧顺序（`peri-swarm/src/http/sse.rs` 的 `create_response`）：真实创建先发官方
+`agent.session.created`，再发网关 `session` 帧，然后是该 turn 的实时帧；attach（`created=false`）
+只发 `session` 帧，不伪造「刚创建」。响应头返回时首轮可能已经开始，读取晚于首轮属于正常情形。
 
 ## 4. 读取流式事件
 
@@ -250,7 +279,7 @@ curl -N "$BASE/v1/agents/sessions/agent-demo-01/events?afterSeq=0" \
 ```
 
 响应头固定为 `Content-Type: text/event-stream`、`Cache-Control: no-cache`、
-`x-accel-buffering: no`（`peri-swarm/src/http/sse.rs:68`）。
+`x-accel-buffering: no`（`peri-swarm/src/http/sse.rs` 的 `event_response_with_initial`）。
 
 | 事件名 | 是否持久化 | SSE `id` | 说明 |
 | --- | --- | --- | --- |
@@ -262,21 +291,23 @@ curl -N "$BASE/v1/agents/sessions/agent-demo-01/events?afterSeq=0" \
 | `agent.session.*` | 否 | 无 | 官方帧（16 种，见 §10） |
 
 **只有携带 `id` 的持久化 `item` 才推进持久游标**。不要把实时 delta、`turn`、官方事件或
-`gap` 的到达当作续读位置（`peri-swarm/src/http/sse.rs:76`）。
+`gap` 的到达当作续读位置（`peri-swarm/src/http/sse.rs` 的 `event_stream`）。
 
 ### 4.2 游标规则
 
 - 三个来源：`?afterSeq=`、`?after=`、`Last-Event-ID`。任意一个出现即进入回放模式，
   包括 `0`（从头回放）。
 - 三者同时给出必须相等，否则 `400 conflicting_cursor`
-  （`peri-swarm/src/domain/cursor.rs:58`、`peri-swarm/src/domain/error.rs:402`）。
+  （`peri-swarm/src/domain/cursor.rs` 的 `Cursor::reconcile_events`、
+  `peri-swarm/src/domain/error.rs` 的 `SwarmError::conflicting_cursor`）。
 - 全都不给 = Tail：不读历史，只收订阅之后的实时帧。
 - `after` 等于或超过末尾时只有心跳，流不会自行关闭；用客户端超时或 `items.list` 收尾。
 
 ### 4.3 心跳与 `gap`
 
 心跳默认 15 s（`PERI_SWARM_SSE_HEARTBEAT_MS`，范围 1..=600000），载荷的 `lastItemSeq`
-是会话当前 `MAX(seq)`，不是本流已投递的位置（`peri-swarm/src/http/sse.rs:127`）。
+是会话当前 `MAX(seq)`，不是本流已投递的位置（`peri-swarm/src/http/sse.rs` 的 `event_stream`
+心跳分支）。
 
 订阅落后于广播容量时，网关发一帧 `gap{fromSeq,toSeq}` 后**结束流**。`gap` 的范围是持久化行
 的上界，不精确对应丢失行数（未持久化的 delta 不占 `seq`）。客户端应使用已处理的最后一个
@@ -304,7 +335,7 @@ curl -sS -o /tmp/ack.json -w '%{http_code}\n' \
   }'
 ```
 
-`202` 回执（`peri-swarm/src/domain/input.rs:165`）：
+`202` 回执（`peri-swarm/src/domain/input.rs` 的 `InputOutcome`）：
 
 ```json
 { "inputId": "…", "accepted": true, "disposition": "inserted", "mode": "turn", "lastItemSeq": 3 }
@@ -350,9 +381,18 @@ curl -sS -X POST "$BASE/v1/agents/sessions/agent-demo-01/events" \
 ```
 
 `decision` 只接受 `approve` / `deny` / `cancel`。必须给出当前 pending 的 `request_id`；
-旧 turn 的审批不能重定向到新 turn。过期、turn 结束或宿主丢失后待办会结算
-（`expired` / `turn_ended` / `actor_lost`），不再可答复。结算写库失败返回
-`503 required_action_settlement_failed` 并保留待办，可原样重试。
+旧 turn 的审批不能重定向到新 turn。答复失败的三种事实必须分开处理：
+
+| HTTP | `code` | 含义 |
+| --- | --- | --- |
+| 404 | `unknown_required_action` | `request_id` 不是本会话当前可答复的动作（从未发出、由上一代 actor 发出或属于别的会话）；`details.requestId` 回显该 id |
+| 409 | `required_action_settled` | 待办已结算或不再可答复：`details.reason` ∈ `answered` / `expired` / `turn_ended` / `actor_lost`；并发答复在途时为 `delivering` |
+| 502 | `upstream_unavailable` | 决策没有送达宿主进程（`details.operation="approval_delivery"`、`details.requestId` 指明请求）；待办**未被结算**，仍可答复 |
+
+结算写库失败返回 `503 required_action_settlement_failed` 并保留待办，可原样重试。依据：
+`peri-swarm/src/domain/error.rs` 的 `unknown_required_action` / `required_action_settled`、
+`peri-swarm/src/domain/approval.rs` 的 `SettlementReason`、
+`peri-swarm/src/actor/service/turns.rs` 的 `respond_required_action`。
 
 ## 6. 查询 turn 与用量
 
@@ -371,12 +411,13 @@ curl -sS "$BASE/v1/agents/sessions/agent-demo-01/turns/$TURN_ID" \
 `input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_creation_tokens`、`total_tokens`、
 `context_used`、`context_size`、`model`、`request_id`、`request_ids`、`request_ids_omitted`、
 `calls`、`model_calls`、`coverage`
-（`peri-swarm/src/domain/usage.rs:1`）。
+（`peri-swarm/src/domain/usage.rs` 的 `TurnUsage`）。
 
 ### 6.2 计数规则
 
 - `input_tokens = inputTokens - cacheReadTokens - cacheCreationTokens`（饱和减，缓存桶不重复
-  计入）；`total_tokens` 是四项之和（`peri-swarm/src/domain/usage.rs:96`）。
+  计入；`peri-swarm/src/actor/projection.rs` 的 `token_sample`）；`total_tokens` 是四项之和
+  （`peri-swarm/src/domain/usage.rs` 的 `TokenSample::total` 与 `TurnUsage::observe`）。
 - 宿主没有上报 `_meta` 时只写 `context_used` / `context_size`，不写 token 计数。
 - `calls` = **携带 token 计数的调用数**（历史语义）。
 - `model_calls` = **全部已观察调用**：token 样本、`tokensReported=false` 收据、失败调用与
@@ -394,24 +435,25 @@ curl -sS "$BASE/v1/agents/sessions/agent-demo-01/turns/$TURN_ID" \
 ### 6.3 会话聚合与指标
 
 - `sessions.retrieve` 的 `usage` 是 turn 聚合；扫描上限 10000 个 turn，超出时带
-  `truncated:true`（`peri-swarm/src/service/usage.rs:20`）。
+  `truncated:true`（`peri-swarm/src/service/usage.rs` 的 `MAX_SESSION_USAGE_TURNS`）。
 - `sessions.list` 固定返回 `usage:null`，避免逐会话扫描。
 - 聚合含旧行时 `coverage:"unknown"` 且 `model_calls` 只是下限；`turns_without_model_calls`
   记录这些行数。
 - `GET /v1/agents/metrics` 的窗口默认 24 小时、最长 31 天；扫描上限 50000 个 turn，超出时
-  `truncated:true`，只覆盖最新行。
+  `truncated:true`，只覆盖最新行（`peri-swarm/src/service/usage.rs` 的 `MAX_METRIC_TURNS`）。
 
 ### 6.4 能力协商
 
 Swarm 在 ACP `initialize` 中请求 `peri.tokenStats` 与 `peri.usageCoverage`（以及其余
-`all_enabled()` 能力，仅关闭活动/提醒流；`peri-swarm/src/actor/runtime.rs:532`、
-`peri-acp-types/src/peri_caps.rs:14`）。
+`all_enabled()` 能力，仅关闭活动/提醒流；`peri-swarm/src/actor/runtime.rs` 的 `AcpChild::initialize`、
+`peri-acp-types/src/peri_caps.rs` 的 `PeriCaps::token_stats` 与 `usage_coverage`）。
 
 - 有 token 的观测帧在 `_meta` 带数值与 `tokensReported=true`。
 - 两个能力**同时**协商时，provider 未返回 usage 的调用才发 `tokensReported=false` 收据；
   只开 `peri.usageCoverage` 不改变 wire。
 - 收据的 `used=0` / `size` 是 ACP 必填占位：`tokensReported=false` 时消费端必须忽略，
-  不得当成 0 用量（`peri-acp/src/event/mapper.rs:270`）。
+  不得当成 0 用量（`peri-acp/src/event/mapper.rs` 的 `map_event` 中 `LlmCallEnd { usage: None }`
+  分支）。
 
 ## 7. MCP 工具声明
 
@@ -437,7 +479,7 @@ HTTP MCP server，`stdio` 与未知 transport 返回 `422 unsupported_tool`。
 ### 7.1 `transport`
 
 - `{type:"http", server_url, headers?, authorization?}` 是官方形状
-  （`peri-swarm/src/http/request/mcp.rs:281`）。
+  （`peri-swarm/src/http/request/mcp.rs` 的 `OfficialTransport` / `official_transport`）。
 - `authorization` 没有认证 scheme 前缀时补 `Bearer `；`Bearer …` / `Basic …` 原样保留。
   已显式提供 `Authorization` 头时不重复写入。
 - 平铺 `server_url` / `headers` 是 **deprecated alias**；与 `transport` 同时给出且 URL 不一致
@@ -447,9 +489,9 @@ HTTP MCP server，`stdio` 与未知 transport 返回 `422 unsupported_tool`。
 ### 7.2 `require_approval`
 
 - 取值：字符串 `"never"` / `"always"`，或对象 `{always, never, default}`
-  （`peri-swarm/src/domain/approval.rs:220`）。
+  （`peri-swarm/src/domain/approval.rs` 的 `ApprovalPolicy`）。
 - 对象中未命中且无 `default` 的工具按 **always** 处理（fail-closed）；无法解释的形状同样按
-  `always`，不会降级为「无需审批」（`approval.rs:257`）。
+  `always`，不会降级为「无需审批」（`ApprovalPolicy::requires_approval`）。
 - 只有声明的 MCP 绑定会产生 `requires_action`。纯官方 SDK 入参无法声明审批，因此不会触发
   这一状态（见 §10）。
 - `deny` / `cancel` 只结算当前工具调用，不结束 turn。
@@ -457,16 +499,17 @@ HTTP MCP server，`stdio` 与未知 transport 返回 `422 unsupported_tool`。
 ### 7.3 `defer_loading`（Peri 扩展）
 
 server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true` → deferred；`null` 或非布尔
-→ `400 invalid_input`（`peri-swarm/src/http/request/mcp.rs:194`）。direct 工具仍使用
-`mcp__{label}__{tool}` 名称，不会改名为裸工具名。
+→ `400 invalid_input`（`peri-swarm/src/http/request/mcp.rs` 的 `normalize_tool` 对
+`defer_loading` 的校验）。外部 MCP 的 direct 工具仍使用 `mcp__{label}__{tool}` 名称，
+不会改名为裸工具名。
 
 `defer_loading:false` 依赖 server 已连接：池在后台完成 `initialize` / `tools/list`，连接完成前
 的首轮 Reason 可能看不到这些工具，下一轮自动出现。
 
 ### 7.4 `allowed_tools`（收窄，不是授权）
 
-形状与解析的唯一权威是 `peri-acp-types/src/mcp_tool_policy.rs:66`；HTTP 校验、ACP `_meta`
-消费与桥接准入都调用同一解析器。
+形状与解析的唯一权威是 `peri-acp-types/src/mcp_tool_policy.rs` 的 `ToolAllowlist::parse`；HTTP
+校验、ACP `_meta` 消费与桥接准入都调用同一解析器。
 
 | 取值 | 结果 |
 | --- | --- |
@@ -483,9 +526,14 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 - 它是**收窄**：不产生授权、不替代审批，也不能重新打开被部署关闭的能力。
 - 重复 `server_label` 在 HTTP 层 `400`（策略身份必须唯一）。
 - 旧持久行里无法解释的形状在转发时降级为 `[]` 并打 `mcp.tool_policy` 警告，**不改写行**；
-  同一会话 attach/恢复保持幂等（`peri-swarm/src/actor/runtime.rs:226`）。
-- 模型可见名恒为 `mcp__{label}__{tool}`。内部 workspace MCP 固定名 `workspace`，不携带
-  `allowed_tools` / `require_approval`（`peri-swarm/src/actor/runtime.rs:309`）。
+  同一会话 attach/恢复保持幂等（`peri-swarm/src/actor/runtime.rs` 的 `forwarded_allowed_tools`）。
+- 模型可见名**按来源**区分：外部 MCP server 的工具是 `mcp__{label}__{tool}`（`defer_loading:false`
+  的 declared-direct 也不改名）；内部 workspace / builtin direct 工具沿用原始工具名
+  （`full_name = tool_name`，如 `Read`、`Bash`），不加 `mcp__` 前缀
+  （`peri-middlewares/src/mcp/tool_bridge.rs` 的 `with_system_direct`、
+  `with_declared_direct` 与 `build_bridges` 的分支）。内部 workspace MCP 固定 server 名
+  `workspace`，不携带 `allowed_tools` / `require_approval`
+  （`peri-swarm/src/actor/runtime.rs` 的 `workspace_mcp_entry`）。
 - 更新 `agent.tools` 会重启 host，下一次交互按新声明重建策略，不会在 turn 之间放宽。
 
 ## 8. 错误与重试
@@ -496,13 +544,21 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 | `unsupported_contract` | 409 | `x-peri-swarm-expect` 不匹配 | 对齐契约版本 |
 | `unsupported_beta` | 400 | `OpenAI-Beta` 缺失/重复/值错（Vault 或显式出现） | 发唯一一个 `agents=v1` |
 | `unknown_agent` | 404 | 会话或保存的 Agent 不存在 | 不要重试；重新创建 |
+| `identity_conflict` | 409 | attach 的 `instructions` / `tools` 与冻结快照不同，或保存 Agent 的 `agent` 字段不同 | 改回快照值，或换新 `logicalId` |
+| `model_not_supported` | 400 | attach 请求的 `model` 与已冻结快照不同，或与 actor 的部署模型不同（`details` 为 `{configured, requested}`） | 用快照/部署模型；不要靠重试换 model |
 | `turn_in_progress` | 409 | 已有 turn 占位 | 等终态或取消；不要并发重发 |
 | `input_conflict` | 409 | 同 `inputId`/键、不同内容 | 复用原内容或换新键 |
 | `conflicting_cursor` | 400 | `afterSeq` / `after` / `Last-Event-ID` 不等 | 统一游标 |
 | `items_scan_limit` | 422 | items 扫描预算耗尽 | 缩小 `limit` 或换 `after` |
 | `unsupported_tool` | 422 | 非 MCP 工具或非 `http` transport | 改为 HTTP MCP |
-| `invalid_input` / `invalid_query` / `unknown_field` | 400 | 字段形状或未知键 | 按 `details.field` 修正 |
-| `request_too_large` | 413 | 超过 8 MiB / 256 KiB | 拆分请求 |
+| `invalid_input` / `invalid_query` / `unknown_field` | 400 | 字段形状、字段级超限或未知键 | 按 `details.field` 修正 |
+| `request_too_large` | 413 | **普通路由**整个 body 超过 8 MiB | 拆分请求 |
+| `body_too_large` | 413 | **Vault 路由** body 超过 256 KiB（Vault 信封） | 拆分请求 |
+| `query_too_large` | 414 | Vault 请求目标超过 16 KiB（Vault 信封） | 缩短 path + query |
+| `unknown_required_action` | 404 | 审批 `request_id` 不是本会话当前可答复的动作 | 重新 `sessions.retrieve` 取当前 `required_actions` |
+| `required_action_settled` | 409 | 审批已结算：`details.reason` ∈ `answered` / `expired` / `turn_ended` / `actor_lost`（并发在途为 `delivering`） | 不再答复；重新读取待办 |
+| `rate_limited` | 429 | **仅** `/v1/chat/completions` 直通：上游模型网关返回 429，网关原样映射并透传 `Retry-After` | 按 `Retry-After` 退避；网关自身没有限流 |
+| `upstream_unavailable` | 502 | 上游/宿主不可用；`details.operation` 指明操作。`session_resume_required` 表示持久 turn 仍开放而没有 live runtime | 不要盲重试；按 `operation` 处理（见下） |
 | `passthrough_disabled` | 404 | 直通未开启 | 不要重试；改用 Agents 路由 |
 | `registry_unavailable` | 503 | 注册表未接线 | 等待部署修复 |
 | `required_action_settlement_failed` | 503 | 审批结算写库失败 | 原键重试 |
@@ -515,6 +571,17 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
   追问去重要用 events 的输入键。
 - SSE 断流或 `gap` 后，用最后一个**持久 item** 的 `seq` 重连，不要按 delta 数量推算。
 - 取消、删除、审批都是「先受理、后生效」的语义；以随后的读接口为准。
+- `429 rate_limited` 只来自直通路由对上游 429 的映射（`peri-swarm/src/http/openai.rs` 的
+  `normalize_gateway_failure`），不是网关自己的配额；上游的 400/413/422 映射为 `invalid_input`
+  一族，其余失败才折叠为 `502 upstream_unavailable`。
+- `502 upstream_unavailable` 必须先读 `details.operation`，不要按「同键重试」的直觉处理：
+  `session_resume_required` 来自 update / delete / cancel 在「无 live runtime 但持久 turn 仍开放」
+  时的拒绝（`peri-swarm/src/actor/service/api.rs`）。此时先让会话恢复：用同一 `logicalId`
+  提交一次输入会走 `ensure_live` 的 `attach_interrupted` 恢复路径
+  （`peri-swarm/src/actor/service/host.rs`），再用 `turns.retrieve` / `turns.list` 核对持久
+  turn 的终态；恢复前重复 update/delete 只会继续得到同一 502。
+  其它 `operation`（如 `approval_delivery`、`sandbox_binding_changed`、`session_not_live`）
+  同样先按操作定位事实，再决定是否重试。
 
 ## 9. Mini 与 Cluster 的部署差异
 
@@ -530,7 +597,8 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 
 Cluster 的 Rivet engine 是 3.x、filesystem 存储、单节点，外部 engine 通过
 `PERI_SWARM_RIVET_ENDPOINT` 接入且 `PERI_SWARM_RIVET_ENGINE_SPAWN=never`。状态库 schema 当前为
-`SWARM_STATE_SCHEMA_VERSION=4`（`peri-swarm/src/store/postgres/schema.rs:25`）；同一 PostgreSQL
+`SWARM_STATE_SCHEMA_VERSION=4`（`peri-swarm/src/store/postgres/schema.rs` 的
+`SWARM_STATE_SCHEMA_VERSION`）；同一 PostgreSQL
 实例可承载两库，但 DSN 必须指向**不同数据库**。
 
 **Cluster 尚未验证的项目（不得读作已验收）**：
@@ -556,7 +624,10 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
 - **`traces` / `artifacts` / `turns/{id}/items`**：未映射（§2.2）。
 - **17 种官方事件**：官方 `AgentSessionEvent` 共 33 种，本网关发 16 种；缺环境生命周期
   8 种、工具输出增量、subagent 3 种、`turn.cancelled` 与 reasoning 4 种。取消在实时流折叠为
-  `turn.completed(status="cancelled")`，回放固定为 `completed`。
+  `turn.completed(status="cancelled")`；持久行同为 `TurnStatus::Cancelled`，回放按持久状态
+  原样发 `turn.completed(status="cancelled")`，**不会改写为 `completed`**
+  （`peri-swarm/src/actor/reader/turns.rs` 的终态持久化、`peri-swarm/src/store/mod.rs` 的
+  `SwarmTurnRow::to_official`、`peri-swarm/src/service/replay.rs` 的 `OfficialReplay::push_terminal`）。
 - **`turn.cancelled`**：不存在该官方事件。
 - **stdio MCP**：`422 unsupported_tool`；只支持 HTTP transport。
 - **纯官方 SDK 触发审批**：`require_approval` 是 Peri 扩展，官方入参无法声明，因此

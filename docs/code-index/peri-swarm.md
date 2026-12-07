@@ -66,8 +66,14 @@
 
 ## 执行运行时（actor）
 
-`actor` 是唯一导入 `peri-acp` / `peri-acp-types` / `peri-resources` 的模块；`projection` 是纯
-JSON 映射，`reader` 负责追加持久化与广播。
+`actor` 是 `peri-acp` 运行时装配的主要模块（`actor/runtime/` 打开 ACP 子进程并做
+`session/load` 重附着）；`projection` 是纯 JSON 映射，`reader` 负责追加持久化与广播。
+这两组 crate 还有两处直接消费，不是只有 `actor` 导入：
+
+- `http/request/mcp.rs` 复用 `peri-acp-types` 的 `mcp_tool_policy::ToolAllowlist::parse` 做
+  `allowed_tools` 校验；
+- `bootstrap/stores.rs` 用 `peri-acp-types::session_resources` 与 `peri-resources`
+  （`Resources`、`RemoteWorkspaceEnvironment`、会话存储口岸）装配进程级存储。
 
 | 入口 | 实现文件 |
 | --- | --- |
