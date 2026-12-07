@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use peri_acp_types::plugin::McpServerConfig;
+use peri_acp_types::plugin::{ConfigSource, McpServerConfig};
 
 use super::deps::{
     analyze_dependencies, scope_from_source, EnvPresence, TemplateRefKind,
@@ -313,6 +313,19 @@ pub fn diagnose_instance_static(
             observed_at,
             mode,
         )
+    } else if matches!(config.source, Some(ConfigSource::Builtin { .. })) {
+        // 进程内 ServerHandler 由宿主直接装配，没有可探测的外部连接。
+        DiagnosticNode::leaf(
+            "connection",
+            Some(name),
+            Some(scope),
+            DiagnosticStatus::Pass,
+            false,
+            "in-process server assembled by the host".to_string(),
+            None,
+            observed_at,
+            mode,
+        )
     } else if let Some(reason) = blocking_deps {
         DiagnosticNode::leaf(
             "connection",
@@ -353,13 +366,14 @@ pub fn diagnose_instance_static(
     .with_transport(instance_transport(config))
 }
 
+/// 传输标签保持短小统一：长短悬殊会把表格的窄列撑宽。
 fn instance_transport(config: &McpServerConfig) -> &'static str {
-    if config.url.is_some() {
-        "streamable-http"
-    } else if config.command.is_some() {
-        "stdio"
-    } else {
-        "unknown-transport"
+    match config.source.as_ref() {
+        Some(ConfigSource::Builtin { .. }) => "inproc",
+        Some(ConfigSource::Acp) => "acp",
+        _ if config.url.is_some() => "http",
+        _ if config.command.is_some() => "stdio",
+        _ => "unknown",
     }
 }
 

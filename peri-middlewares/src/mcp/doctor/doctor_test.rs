@@ -412,3 +412,27 @@ fn static_root_keeps_scope_transport_and_conclusion_separate() {
     assert_eq!(root.transport.as_deref(), Some("stdio"));
     assert_eq!(root.message, "dependencies ok (static)");
 }
+
+#[test]
+fn builtin_inproc_instance_passes_without_external_transport() {
+    let mut cfg = blank_config();
+    cfg.system_mcp = Some(true);
+    cfg.source = Some(ConfigSource::Builtin {
+        instance: "peri".into(),
+    });
+    let mut servers = BTreeMap::new();
+    servers.insert("peri".into(), cfg);
+
+    let report = diagnose_static(&servers, &MapEnv::default());
+    let root = &report.roots[0];
+    assert_eq!(root.scope, Some(super::DiagnosticScope::Builtin));
+    assert_eq!(root.transport.as_deref(), Some("inproc"));
+    assert_eq!(root.status, DiagnosticStatus::Pass);
+    let connection = root
+        .children
+        .iter()
+        .find(|node| node.id == "connection")
+        .expect("connection node");
+    assert_eq!(connection.status, DiagnosticStatus::Pass);
+    assert_eq!(connection.message, "in-process server assembled by the host");
+}

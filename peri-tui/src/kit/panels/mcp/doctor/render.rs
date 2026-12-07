@@ -30,8 +30,14 @@ pub(super) const TABLE_ROWS_AFTER_DATA: usize = 1;
 
 /// 状态单元格内容宽：emoji 2 格 + 阻塞标记 1 格。
 const STATUS_CELL_WIDTH: usize = 3;
-/// 传输列宽：容纳 `streamable-http` 与 `unknown-transport`。
-const TRANSPORT_COL_WIDTH: u16 = 17;
+/// 传输列标签最长 `unknown`，en 表头 `transport` 更宽。
+const TRANSPORT_LABEL_WIDTH: usize = 7;
+
+/// 传输列按当前语言表头与最长标签收紧，避免给短标签留出整段空白。
+fn transport_col_width() -> u16 {
+    let header = UnicodeWidthStr::width(i18n::tr("panel-mcp-doctor-col-transport").as_str());
+    header.max(TRANSPORT_LABEL_WIDTH) as u16
+}
 
 /// 状态列按当前语言收紧：zh 的「状态」只需 4 格，en 的 `status` 需要 6 格。
 fn status_col_width() -> u16 {
@@ -94,7 +100,7 @@ fn table_columns() -> Vec<TableColumn> {
         ),
         TableColumn::new(
             Line::from(i18n::tr("panel-mcp-doctor-col-transport")),
-            Constraint::Length(TRANSPORT_COL_WIDTH),
+            Constraint::Length(transport_col_width()),
         ),
         TableColumn::new(
             Line::from(i18n::tr("panel-mcp-doctor-col-result")),
