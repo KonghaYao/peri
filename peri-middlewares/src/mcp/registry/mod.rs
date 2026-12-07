@@ -13,8 +13,8 @@ pub use client::{
 };
 pub use error::RegistryClientError;
 pub use sources::{
-    default_browse_source, detect_repeated_cursor, enabled_sources, ensure_source_transport_policy,
-    find_source_by_alias, find_source_by_base_url, normalize_alias, official_default_source,
+    builtin_default_source, default_browse_source, detect_repeated_cursor, enabled_sources,
+    ensure_source_transport_policy, find_source_by_alias, find_source_by_base_url, normalize_alias,
     resolve_registry_sources, McpRegistrySourceConfig, ResolvedRegistrySource, DEFAULT_PAGE_LIMIT,
     OFFICIAL_ALIAS, OFFICIAL_BASE_URL,
 };

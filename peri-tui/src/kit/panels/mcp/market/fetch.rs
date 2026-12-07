@@ -19,6 +19,12 @@ use crate::kit::panels::mcp::actions::current_scope;
 
 const SHORT_SEARCH_LIMIT: usize = 3;
 
+/// 内置目录（official / peri-market）服务端要求搜索至少 3 个字符。
+fn source_requires_min_query(alias: &str) -> bool {
+    alias == peri_config::OFFICIAL_MCP_REGISTRY_ALIAS
+        || alias == peri_config::PERI_MARKET_REGISTRY_ALIAS
+}
+
 fn map_error(error: RegistryClientError) -> MarketFetchStatus {
     match error {
         RegistryClientError::RateLimited { retry_after, .. } => MarketFetchStatus::RateLimited {
@@ -54,7 +60,7 @@ pub(crate) fn dispatch_browse(market: State<MarketState>) {
     let query = guard.editor.text.trim().to_string();
     if !query.is_empty()
         && query.chars().count() < SHORT_SEARCH_LIMIT
-        && guard.source_alias == peri_config::OFFICIAL_MCP_REGISTRY_ALIAS
+        && source_requires_min_query(&guard.source_alias)
     {
         guard.status = MarketFetchStatus::Error(i18n::tr("panel-mcp-market-search-too-short"));
         return;
@@ -433,4 +439,21 @@ async fn reconcile_upsert(
 
 fn ticket_is_current(ticket: &OperationTicket) -> bool {
     !ticket.is_cancelled() && ticket.scope() == &current_scope()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_sources_require_min_query() {
+        assert!(source_requires_min_query(
+            peri_config::OFFICIAL_MCP_REGISTRY_ALIAS
+        ));
+        assert!(source_requires_min_query(
+            peri_config::PERI_MARKET_REGISTRY_ALIAS
+        ));
+        assert!(!source_requires_min_query("team"));
+        assert!(!source_requires_min_query(""));
+    }
 }

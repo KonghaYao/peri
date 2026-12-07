@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use crate::mcp;
 use crate::mcp_registries::{
-    is_builtin_registry_alias, McpRegistrySourceConfig, OFFICIAL_MCP_REGISTRY_ALIAS,
+    default_mcp_registries, is_builtin_registry_alias, McpRegistrySourceConfig,
     OFFICIAL_MCP_REGISTRY_URL,
 };
 use crate::system::{ConfigurationError, SourceIdentity};
@@ -106,11 +106,11 @@ pub enum McpRegistrySourceChange {
         alias: String,
         entry: McpRegistrySourceConfig,
     },
-    /// 启用（`disabled = false`）；缺省内置表时物化 official。
+    /// 启用（`disabled = false`）；缺省内置表时物化默认来源（`peri-market`）。
     Enable { alias: String },
     /// 禁用（`disabled = true`）。
     Disable { alias: String },
-    /// 移除：内置 official 改为持久禁用；自定义别名删除键。
+    /// 移除：内置别名改为持久禁用；自定义别名删除键。
     Remove { alias: String },
 }
 
@@ -385,13 +385,7 @@ fn materialize_registries_for_edit(
     configured: &BTreeMap<String, McpRegistrySourceConfig>,
 ) -> BTreeMap<String, McpRegistrySourceConfig> {
     if configured.is_empty() {
-        BTreeMap::from([(
-            OFFICIAL_MCP_REGISTRY_ALIAS.to_owned(),
-            McpRegistrySourceConfig {
-                url: OFFICIAL_MCP_REGISTRY_URL.to_owned(),
-                disabled: false,
-            },
-        )])
+        default_mcp_registries()
     } else {
         configured.clone()
     }
@@ -438,8 +432,13 @@ pub fn apply_registry_change(
         McpRegistrySourceChange::Remove { alias } => {
             if is_builtin_registry_alias(alias) {
                 let entry = registries.entry(alias.clone()).or_insert_with(|| {
+                    // 内置别名不在默认表中时（official）回退到官方基址。
+                    let url = default_mcp_registries()
+                        .get(alias)
+                        .map(|default| default.url.clone())
+                        .unwrap_or_else(|| OFFICIAL_MCP_REGISTRY_URL.to_owned());
                     McpRegistrySourceConfig {
-                        url: OFFICIAL_MCP_REGISTRY_URL.to_owned(),
+                        url,
                         disabled: false,
                     }
                 });

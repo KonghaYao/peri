@@ -1,23 +1,26 @@
 use super::{
     default_mcp_registries, effective_mcp_registries, is_builtin_registry_alias,
     McpRegistrySourceConfig, OFFICIAL_MCP_REGISTRY_ALIAS, OFFICIAL_MCP_REGISTRY_URL,
+    PERI_MARKET_REGISTRY_ALIAS, PERI_MARKET_REGISTRY_URL,
 };
 use std::collections::BTreeMap;
 
 #[test]
-fn effective_injects_official_only_when_unset() {
+fn effective_injects_peri_market_only_when_unset() {
     let empty = BTreeMap::new();
     let effective = effective_mcp_registries(&empty);
     assert_eq!(effective, default_mcp_registries());
+    assert_eq!(effective.len(), 1, "默认只注入 peri-market");
     assert_eq!(
-        effective[OFFICIAL_MCP_REGISTRY_ALIAS].url,
-        OFFICIAL_MCP_REGISTRY_URL
+        effective[PERI_MARKET_REGISTRY_ALIAS].url,
+        PERI_MARKET_REGISTRY_URL
     );
-    assert!(!effective[OFFICIAL_MCP_REGISTRY_ALIAS].disabled);
+    assert!(!effective[PERI_MARKET_REGISTRY_ALIAS].disabled);
+    assert!(!effective.contains_key(OFFICIAL_MCP_REGISTRY_ALIAS));
 }
 
 #[test]
-fn effective_keeps_explicit_map_without_injecting_official() {
+fn effective_keeps_explicit_map_without_injecting_default() {
     let mut configured = BTreeMap::new();
     configured.insert(
         "team".into(),
@@ -28,11 +31,13 @@ fn effective_keeps_explicit_map_without_injecting_official() {
     );
     let effective = effective_mcp_registries(&configured);
     assert_eq!(effective, configured);
+    assert!(!effective.contains_key(PERI_MARKET_REGISTRY_ALIAS));
     assert!(!effective.contains_key(OFFICIAL_MCP_REGISTRY_ALIAS));
 }
 
 #[test]
-fn official_alias_is_builtin() {
+fn official_and_peri_market_aliases_are_builtin() {
+    assert!(is_builtin_registry_alias(PERI_MARKET_REGISTRY_ALIAS));
     assert!(is_builtin_registry_alias(OFFICIAL_MCP_REGISTRY_ALIAS));
     assert!(!is_builtin_registry_alias("team"));
 }

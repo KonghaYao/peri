@@ -5,6 +5,7 @@ use crate::mcp_global_write::{
 };
 use crate::mcp_registries::{
     McpRegistrySourceConfig, OFFICIAL_MCP_REGISTRY_ALIAS, OFFICIAL_MCP_REGISTRY_URL,
+    PERI_MARKET_REGISTRY_ALIAS, PERI_MARKET_REGISTRY_URL,
 };
 
 fn registry_install_server() -> McpServerConfig {
@@ -275,8 +276,8 @@ fn mcp_registries_enable_disable_remove_via_system() {
     let (source, system) = make_system(&scope, make_inputs(None, None, None));
     let current = system.resolve(scope.clone()).unwrap();
     assert_eq!(
-        current.mcp_registries()[OFFICIAL_MCP_REGISTRY_ALIAS].url,
-        OFFICIAL_MCP_REGISTRY_URL
+        current.mcp_registries()[PERI_MARKET_REGISTRY_ALIAS].url,
+        PERI_MARKET_REGISTRY_URL
     );
     assert!(current.settings().config.mcp_registries.is_empty());
 
@@ -285,11 +286,11 @@ fn mcp_registries_enable_disable_remove_via_system() {
             &scope,
             current.revision(),
             &McpRegistrySourceChange::Disable {
-                alias: OFFICIAL_MCP_REGISTRY_ALIAS.into(),
+                alias: PERI_MARKET_REGISTRY_ALIAS.into(),
             },
         )
         .unwrap();
-    assert!(disabled.settings().config.mcp_registries[OFFICIAL_MCP_REGISTRY_ALIAS].disabled);
+    assert!(disabled.settings().config.mcp_registries[PERI_MARKET_REGISTRY_ALIAS].disabled);
 
     let with_team = system
         .apply_mcp_registries(
@@ -331,6 +332,10 @@ fn mcp_registries_enable_disable_remove_via_system() {
     assert!(
         removed_official.settings().config.mcp_registries[OFFICIAL_MCP_REGISTRY_ALIAS].disabled
     );
+    assert_eq!(
+        removed_official.settings().config.mcp_registries[OFFICIAL_MCP_REGISTRY_ALIAS].url,
+        OFFICIAL_MCP_REGISTRY_URL
+    );
 
     let document: Value = serde_json::from_str(&source.writes().last().unwrap().2).unwrap();
     assert!(document["config"]["mcpRegistries"].get("team").is_none());
@@ -338,6 +343,9 @@ fn mcp_registries_enable_disable_remove_via_system() {
         document["config"]["mcpRegistries"][OFFICIAL_MCP_REGISTRY_ALIAS]["disabled"],
         true
     );
+    // 移除 peri-market 前它已持久禁用；再次 resolve 不会复活默认源。
+    let resolved = system.resolve(scope.clone()).unwrap();
+    assert!(resolved.mcp_registries()[PERI_MARKET_REGISTRY_ALIAS].disabled);
 }
 
 #[test]
@@ -356,6 +364,6 @@ fn unset_mcp_registries_does_not_materialize_on_settings_save() {
     let document: Value = serde_json::from_str(&source.writes().pop().unwrap().2).unwrap();
     assert!(
         document["config"].get("mcpRegistries").is_none(),
-        "缺省 official 不得仅因设置保存而物化"
+        "缺省内置源不得仅因设置保存而物化"
     );
 }

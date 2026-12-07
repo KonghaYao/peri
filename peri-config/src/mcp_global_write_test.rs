@@ -10,6 +10,7 @@ use super::{
 use crate::mcp;
 use crate::mcp_registries::{
     McpRegistrySourceConfig, OFFICIAL_MCP_REGISTRY_ALIAS, OFFICIAL_MCP_REGISTRY_URL,
+    PERI_MARKET_REGISTRY_ALIAS, PERI_MARKET_REGISTRY_URL,
 };
 use crate::system::ConfigurationError;
 
@@ -329,29 +330,29 @@ fn registries_enable_disable_remove() {
     let after_disable = apply_registry_change(
         &mut document,
         &McpRegistrySourceChange::Disable {
-            alias: OFFICIAL_MCP_REGISTRY_ALIAS.into(),
+            alias: PERI_MARKET_REGISTRY_ALIAS.into(),
         },
     )
     .unwrap();
-    assert!(after_disable[OFFICIAL_MCP_REGISTRY_ALIAS].disabled);
+    assert!(after_disable[PERI_MARKET_REGISTRY_ALIAS].disabled);
     assert_eq!(
-        document["config"]["mcpRegistries"][OFFICIAL_MCP_REGISTRY_ALIAS]["url"],
-        OFFICIAL_MCP_REGISTRY_URL
+        document["config"]["mcpRegistries"][PERI_MARKET_REGISTRY_ALIAS]["url"],
+        PERI_MARKET_REGISTRY_URL
     );
     assert_eq!(
-        document["config"]["mcpRegistries"][OFFICIAL_MCP_REGISTRY_ALIAS]["disabled"],
+        document["config"]["mcpRegistries"][PERI_MARKET_REGISTRY_ALIAS]["disabled"],
         true
     );
 
     apply_registry_change(
         &mut document,
         &McpRegistrySourceChange::Enable {
-            alias: OFFICIAL_MCP_REGISTRY_ALIAS.into(),
+            alias: PERI_MARKET_REGISTRY_ALIAS.into(),
         },
     )
     .unwrap();
     assert_ne!(
-        document["config"]["mcpRegistries"][OFFICIAL_MCP_REGISTRY_ALIAS].get("disabled"),
+        document["config"]["mcpRegistries"][PERI_MARKET_REGISTRY_ALIAS].get("disabled"),
         Some(&json!(true))
     );
 
@@ -378,13 +379,30 @@ fn registries_enable_disable_remove() {
     apply_registry_change(
         &mut document,
         &McpRegistrySourceChange::Remove {
+            alias: PERI_MARKET_REGISTRY_ALIAS.into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        document["config"]["mcpRegistries"][PERI_MARKET_REGISTRY_ALIAS]["disabled"],
+        true,
+        "移除内置源须持久禁用，不得删除键"
+    );
+
+    // 官方别名非默认源：移除时按内置默认表补回 official URL 并持久禁用。
+    apply_registry_change(
+        &mut document,
+        &McpRegistrySourceChange::Remove {
             alias: OFFICIAL_MCP_REGISTRY_ALIAS.into(),
         },
     )
     .unwrap();
     assert_eq!(
+        document["config"]["mcpRegistries"][OFFICIAL_MCP_REGISTRY_ALIAS]["url"],
+        OFFICIAL_MCP_REGISTRY_URL
+    );
+    assert_eq!(
         document["config"]["mcpRegistries"][OFFICIAL_MCP_REGISTRY_ALIAS]["disabled"],
-        true,
-        "移除内置源须持久禁用，不得删除键"
+        true
     );
 }

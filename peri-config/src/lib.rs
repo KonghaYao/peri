@@ -21,6 +21,7 @@ pub use mcp_global_write::{
 pub use mcp_registries::{
     default_mcp_registries, effective_mcp_registries, is_builtin_registry_alias,
     McpRegistrySourceConfig, OFFICIAL_MCP_REGISTRY_ALIAS, OFFICIAL_MCP_REGISTRY_URL,
+    PERI_MARKET_REGISTRY_ALIAS, PERI_MARKET_REGISTRY_URL,
 };
 pub use system::{
     ConfigurationError, ConfigurationField, ConfigurationInputs, ConfigurationRevision,

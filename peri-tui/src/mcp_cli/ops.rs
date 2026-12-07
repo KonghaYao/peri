@@ -10,7 +10,7 @@ use peri_acp_types::plugin::{
 };
 use peri_config::{
     validate_global_mcp_instance_name, GlobalMcpServerChange, McpRegistrySourceChange,
-    McpRegistrySourceConfig,
+    McpRegistrySourceConfig, PERI_MARKET_REGISTRY_ALIAS,
 };
 use peri_mcp_core::registry::{
     convert_server_detail, ConvertError, InstallPlan, RegistryServerDetail,
@@ -322,11 +322,11 @@ async fn cmd_search(
 ) -> Result<()> {
     let (source, client) = open_registry_client(registry).await?;
     let q = query.unwrap_or("").trim();
-    if source.alias == OFFICIAL_ALIAS
-        && !q.is_empty()
-        && q.chars().count() < 3
-    {
-        bail!("official registry search requires at least 3 Unicode characters");
+    // 内置目录（official / peri-market）服务端要求搜索至少 3 个字符。
+    let requires_min_query =
+        source.alias == OFFICIAL_ALIAS || source.alias == PERI_MARKET_REGISTRY_ALIAS;
+    if requires_min_query && !q.is_empty() && q.chars().count() < 3 {
+        bail!("registry search requires at least 3 Unicode characters");
     }
     let result = if let Some(cursor) = cursor {
         client

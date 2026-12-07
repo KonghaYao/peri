@@ -1,6 +1,6 @@
 //! `mcpRegistries` 读取辅助（设计 §3.1）。
 //!
-//! 只读：不写 settings。未配置时提供内置 `official`，显示默认值无需改写用户文件。
+//! 只读：不写 settings。未配置时提供内置 `peri-market`，显示默认值无需改写用户文件。
 
 use crate::mcp::registry::error::RegistryClientError;
 use peri_mcp_core::registry::normalize_registry_base_url;
@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
-/// 内置官方源别名。
+/// 内置官方源别名（非默认；CLI 的 official 短查询规则仍依赖）。
 pub const OFFICIAL_ALIAS: &str = "official";
 
 /// 内置官方 Registry 基址（匿名公开目录）。
@@ -41,11 +41,11 @@ impl ResolvedRegistrySource {
     }
 }
 
-/// 内置官方源（未写入用户文件时的默认视图）。
-pub fn official_default_source() -> ResolvedRegistrySource {
+/// 内置默认源（未写入用户文件时的默认视图）。
+pub fn builtin_default_source() -> ResolvedRegistrySource {
     ResolvedRegistrySource {
-        alias: OFFICIAL_ALIAS.to_string(),
-        base_url: OFFICIAL_BASE_URL.to_string(),
+        alias: peri_config::PERI_MARKET_REGISTRY_ALIAS.to_string(),
+        base_url: peri_config::PERI_MARKET_REGISTRY_URL.to_string(),
         disabled: false,
     }
 }
@@ -53,14 +53,14 @@ pub fn official_default_source() -> ResolvedRegistrySource {
 /// 从 settings JSON 解析来源表。
 ///
 /// 接受整份 settings，或仅 `config` 对象，或直接的 `mcpRegistries` 映射。
-/// `mcpRegistries` 缺失或为空时返回内置 `official`。
+/// `mcpRegistries` 缺失或为空时返回内置 `peri-market`。
 pub fn resolve_registry_sources(
     settings_or_fragment: &Value,
 ) -> Result<Vec<ResolvedRegistrySource>, RegistryClientError> {
     let map = extract_registries_map(settings_or_fragment);
     match map {
-        None => Ok(vec![official_default_source()]),
-        Some(obj) if obj.is_empty() => Ok(vec![official_default_source()]),
+        None => Ok(vec![builtin_default_source()]),
+        Some(obj) if obj.is_empty() => Ok(vec![builtin_default_source()]),
         Some(obj) => resolve_from_map(obj),
     }
 }
@@ -123,7 +123,7 @@ fn resolve_from_map(
     }
 
     if by_base.is_empty() {
-        return Ok(vec![official_default_source()]);
+        return Ok(vec![builtin_default_source()]);
     }
 
     Ok(order
@@ -217,9 +217,11 @@ mod sources_test {
     use serde_json::json;
 
     #[test]
-    fn unset_yields_official_default() {
+    fn unset_yields_builtin_peri_market_default() {
         let sources = resolve_registry_sources(&json!({})).unwrap();
-        assert_eq!(sources, vec![official_default_source()]);
+        assert_eq!(sources, vec![builtin_default_source()]);
+        assert_eq!(sources[0].alias, peri_config::PERI_MARKET_REGISTRY_ALIAS);
+        assert_eq!(sources[0].base_url, peri_config::PERI_MARKET_REGISTRY_URL);
     }
 
     #[test]
