@@ -109,8 +109,14 @@ flowchart LR
 
 ### 1. PostgreSQL（会话库 + 状态库）
 
-两个独立数据库，可以在同一实例上。会话库由 `peri-resources` 的 Peri schema 管理，
+两个独立数据库，可以在同一**进程/实例**上（推荐本地与小型部署：一个 Postgres、两个
+库；不要为了「双库」再起第二套实例）。会话库由 `peri-resources` 的 Peri schema 管理，
 状态库由网关自己建表并记录 `swarm_meta`；两者互不探测对方的 schema。
+
+连接池预算（单网关进程）：状态库 SQLx pool 默认 `max_connections = 8`
+（`peri-swarm/src/store/postgres/mod.rs`）；会话库另有独立 pool。同一 Postgres 上为
+两库合计时，实例 `max_connections` 需覆盖「网关副本数 ×（状态池 + 会话池）+ 运维余量」，
+不要按「两套实例」翻倍规划。
 
 ```bash
 # 示例：本地 PostgreSQL 16（端口按你的实例改）

@@ -70,6 +70,9 @@ export PERI_SANDBOX_BIN=/path/to/peri-sandbox
 
 | 保留 | 外移给 herdr-compose |
 | --- | --- |
-| `cluster.rs` 放置 / 序号 / v1 代理 | SSH、进程启停、端口转发 |
+| `cluster.rs` 放置 / 序号 / v1 代理；sticky 执行端不可达时 fail-close（退役，不迁移） | SSH、进程启停、端口转发 |
 | 执行端 HTTP、本地根、Vault | 手写 Herdr 转发运维 |
 | Swarm 单一 BASE_URL | — |
+
+`generate-nodes-file.py` 与 `peri-sandbox compose-nodes` 必须同规则；有二进制时优先
+`compose-nodes`。

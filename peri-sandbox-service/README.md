@@ -342,6 +342,9 @@ nodes:
   注入 `PERI_SANDBOX_NODE_ID`。Swarm 仍只连主控的 8081
   （`PERI_SWARM_SANDBOX_BASE_URL`）。完整步骤与无 Herdr 本地模拟见
   [deploy/peri-sandbox-herdr](../deploy/peri-sandbox-herdr/README.md)。
+- **Sticky fail-close：** 已放置沙箱的执行端不可达时，主控**退役**该 placement（`409
+  sandbox-id-retired` / `404 sandbox-not-found`），**不**把 workspace 迁到其他
+  worker，也不对 GET/START 等路径持续返回 503。客户端应重建新 sandbox id。
 
 ## 8. 安全边界
 
