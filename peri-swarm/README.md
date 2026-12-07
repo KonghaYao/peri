@@ -9,7 +9,9 @@ Rust `peri-sandbox` 服务托管的 workspace MCP 执行。Peri 会话与 Swarm 
 - **验收**：[本地环境](../docs/verification/peri-swarm-local-dev.md)、
   [追问、空闲回收与宿主中断](../docs/verification/peri-swarm-local-followup-2026-11-23.md)、
   [状态库 PostgreSQL 迁移](../docs/verification/peri-swarm-postgres-state-2026-11-24.md)、
-  [#651 环境文件与 MCP direct](../docs/verification/swarm-issue-651-2026-12-01.md)。
+  [#651 环境文件与 MCP direct](../docs/verification/swarm-issue-651-2026-12-01.md)、
+  [1000 并发空 session](../docs/verification/peri-swarm-1000-concurrent-sessions-2026-11-27.md)
+  （空会话建连 ≠ 千 Agent 同时推理；后者无验收）。
 
 这是从源码构建的本地开发路径。Agent CLI 的 `agent-v*` 发布资产不分发 Swarm 服务；
 Swarm 的 OpenAI 兼容客户端使用 npm `openai`，不是 `@peri-code/sdk`。本文是操作手册，
@@ -843,8 +845,9 @@ stateDiagram-v2
 - `peri-swarm` 默认只绑定 loopback，非 loopback 需显式开关；只有单 Bearer，自身不做
   TLS，入口依赖外部 Nginx/Gateway。外部 engine 配置面已实现，但未在活体 engine 上验收；
   沙箱服务地址默认只接受 loopback，跨容器需显式 `PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK=1` 并配置
-  外层 token，真实 Compose 网络下的可达性、多副本部署、跨机调度、多租户、1000 Agent
-  规模、Linux SRT 与真实第三方 MCP 未验收。
+  外层 token，真实 Compose 网络下的可达性、多副本部署、跨机调度、多租户、Linux SRT
+  与真实第三方 MCP 未验收。已有证据的「1000 并发空 session」只覆盖创建/连接路径，
+  **不是** 1000 个 Agent 同时推理的吞吐或长时内存（见上文验收链接）。
 - Vaults 只在本机单元/契约测试与本机沙箱服务上通过：未构建或启动 Vaults Compose overlay，
   未连隔离 PostgreSQL，未跑真实 Linux provider/SRT 出站、两跳 TLS/NGINX 或 dogfood；
   生产开关保持关闭。首版只支持 `environment_variable`，`static_bearer`/`mcp_oauth` 固定
