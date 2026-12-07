@@ -70,6 +70,11 @@ pub(super) fn handle_list(
                 // HTTP 传输 URL；无失败/stdio 时为 null。
                 "errorSummary": server.error_summary,
                 "url": server.url,
+                "registry": server.registry.as_ref().map(|registry| serde_json::json!({
+                    "registry": registry.registry,
+                    "name": registry.name,
+                    "version": registry.version,
+                })),
                 "control": if control_enabled { server.control } else { peri_acp_types::mcp_control::McpServerControl::unavailable("session_policy") },
             })
         })

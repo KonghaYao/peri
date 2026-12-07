@@ -116,6 +116,17 @@ pub struct McpResourceInfo {
     pub description: Option<String>,
 }
 
+/// `mcp/list` 上的 Registry 安装追踪摘要（完整 `x-registry` 仍在配置域）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpRegistrySummary {
+    /// 规范化目录基址。
+    pub registry: String,
+    /// 目录完整名。
+    pub name: String,
+    /// 已安装的目录记录版本。
+    pub version: String,
+}
+
 /// 单个 MCP 服务器的状态投影（`mcp/list` 命令面数据源）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerInfo {
@@ -144,6 +155,8 @@ pub struct McpServerInfo {
     pub error_summary: Option<String>,
     /// 服务器 URL（HTTP 传输）；stdio/builtin 传输为 None。
     pub url: Option<String>,
+    /// Registry 受管安装摘要；手写/插件等无 `x-registry` 时为 None。
+    pub registry: Option<McpRegistrySummary>,
     pub control: McpServerControl,
 }
 

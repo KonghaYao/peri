@@ -508,11 +508,11 @@ fn detail_button_columns_match_rendered_lines() {
 fn detail_actions_order_and_default_selection() {
     assert_eq!(
         super::detail::detail_actions(&McpServerSummary::default()),
-        vec![DetailAction::Back]
+        vec![DetailAction::OpenDoctor, DetailAction::Back]
     );
     assert_eq!(
         super::detail::default_detail_btn(&McpServerSummary::default()),
-        0
+        1
     );
 
     let summary = McpServerSummary {
@@ -525,6 +525,7 @@ fn detail_actions_order_and_default_selection() {
         vec![
             DetailAction::CopyError,
             DetailAction::Auth,
+            DetailAction::OpenDoctor,
             DetailAction::Back
         ]
     );
@@ -538,7 +539,7 @@ fn detail_actions_order_and_default_selection() {
             .len(),
         "键盘选择索引空间必须与渲染按钮一一对应"
     );
-    assert_eq!(super::detail::detail_action_at(&summary, 3), None);
+    assert_eq!(super::detail::detail_action_at(&summary, 4), None);
 }
 
 /// 复制按钮相关 key 双语齐备（缺 key 时 tr 回落为 key 原文）。
@@ -636,6 +637,9 @@ pub(super) struct MountedPanel {
     /// 面板滚动状态（详情鼠标命中的行号偏移来源）。
     pub(super) sv: State<ScrollViewState>,
     pub(super) control: State<super::actions::ControlState>,
+    pub(super) active_tab: State<crate::kit::atoms::McpViewTab>,
+    pub(super) market: State<super::market::MarketState>,
+    pub(super) doctor: State<super::doctor::DoctorState>,
 }
 
 /// 卸载时清空 visitor：断言 panic 也不把句柄泄漏给同线程的后续用例。
@@ -686,6 +690,9 @@ impl MountedPanel {
             event,
             &super::McpEventCtx {
                 area: Some(TEST_AREA),
+                active_tab: self.active_tab,
+                market: self.market,
+                doctor: self.doctor,
                 view: self.view,
                 selected: self.selected,
                 detail_key: self.detail_key,
@@ -870,7 +877,7 @@ fn visible_items_follow_panel_height() {
     let _guard = ForegroundGuard::capture();
     *MCP_SERVERS.state().write() = (0..12).map(|i| server(&format!("mcpsrv{i:02}"))).collect();
 
-    // 60×10：内容区 8 行，度量 (2,2,2) 放得下 2 项
+    // 60×10：内容区 8 行，度量 (3,2,2)（含页签）放得下 1 项
     let short = buffer_text(&ratatui_kit::test_util::render_frames(
         element!(super::McpPanel()),
         60,
@@ -878,8 +885,8 @@ fn visible_items_follow_panel_height() {
         2,
     ));
     assert!(short.contains("mcpsrv00"), "矮面板至少渲染第一项");
-    assert!(short.contains("mcpsrv01"), "内容区 8 行放得下 2 项");
-    assert!(!short.contains("mcpsrv02"), "第三项必须被视口裁掉");
+    assert!(!short.contains("mcpsrv01"), "内容区 8 行在页签后只放得下 1 项");
+    assert!(!short.contains("mcpsrv02"), "后续项必须被视口裁掉");
 
     // 60×40：内容区 38 行 → 17 项，12 个 server 全部渲染
     let tall = buffer_text(&ratatui_kit::test_util::render_frames(
@@ -961,7 +968,8 @@ fn detail_click_accounts_for_scroll_offset() {
         );
 
         let btn_row = super::detail::detail_btn_row(&server("alpha"), 0, TEST_AREA.width);
-        let screen_row = TEST_AREA.y + 1 + btn_row - offset;
+        // 页签占内容区第 0 行，详情按钮行号相对详情正文，屏幕行需 +1。
+        let screen_row = TEST_AREA.y + 1 + 1 + btn_row - offset;
         assert_eq!(panel.event(left_down(screen_row, 2)), EventResult::Consumed);
         assert_eq!(
             *panel.view.read(),
@@ -983,8 +991,8 @@ fn entering_and_leaving_detail_resets_scroll_offset() {
 
     mount_panel(|panel| {
         *panel.sv.write() = ScrollViewState::with_offset(Position::new(0, 5));
-        // 内容行 3 = 第一项的第二行（列表 header 2 行 + 每项 2 行）。
-        assert_eq!(panel.event(left_down(4, 5)), EventResult::Consumed);
+        // 内容行 4 = 第一项的第二行（列表 header 3 行含页签 + 每项 2 行）。
+        assert_eq!(panel.event(left_down(5, 5)), EventResult::Consumed);
         assert_eq!(*panel.view.read(), McpView::Detail);
         assert_eq!(panel.sv.read().offset().y, 0, "进入详情必须重置偏移");
 

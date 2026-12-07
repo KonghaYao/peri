@@ -77,6 +77,8 @@ pub struct ServerInfo {
     pub url: Option<String>,
     /// 插件来源标识（`"name@marketplace"`），非插件 server 为 None
     pub plugin_source: Option<String>,
+    /// Registry 安装追踪（来自配置 `x-registry`）；手写项为 None。
+    pub x_registry: Option<peri_acp_types::plugin::McpRegistryProvenance>,
 }
 
 /// 连接池级别错误

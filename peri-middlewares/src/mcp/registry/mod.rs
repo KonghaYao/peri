@@ -19,9 +19,11 @@ pub use sources::{
     OFFICIAL_ALIAS, OFFICIAL_BASE_URL,
 };
 
-// 再导出调用方浏览常用的 core DTO，避免每处再开一条 import 路径。
+// 再导出调用方浏览常用的 core DTO / 转换，避免每处再开一条 import 路径。
 pub use peri_mcp_core::registry::{
-    RegistryListMetadata, RegistryListResponse, RegistryServerDetail, RegistryServerListItem,
+    convert_server_detail, suggested_instance_name, CandidateKind, CandidateRejection,
+    ConvertError, InstallPlan, RegistryListMetadata, RegistryListResponse, RegistryServerDetail,
+    RegistryServerListItem, RegistryLifecycleStatus,
 };
 
 #[cfg(test)]

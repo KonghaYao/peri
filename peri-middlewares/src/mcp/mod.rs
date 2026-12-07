@@ -75,8 +75,10 @@ pub use oauth_flow::{
     OAuthCallbackResult, OAuthFailureKind, OAuthFlowError, OAuthFlowEvent, OAuthFlowManager,
 };
 pub use registry::{
-    RegistryClient, RegistryClientError, RegistryDetailResult, RegistryListResult,
-    RegistryRequestId, ResolvedRegistrySource, OFFICIAL_ALIAS, OFFICIAL_BASE_URL,
+    convert_server_detail, suggested_instance_name, CandidateRejection, ConvertError, InstallPlan,
+    RegistryClient, RegistryClientError, RegistryDetailResult, RegistryLifecycleStatus,
+    RegistryListResult, RegistryRequestId, RegistryServerDetail, RegistryServerListItem,
+    ResolvedRegistrySource, OFFICIAL_ALIAS, OFFICIAL_BASE_URL,
 };
 pub use resource_tool::McpResourceTool;
 pub use rmcp::model::{Resource, Tool};

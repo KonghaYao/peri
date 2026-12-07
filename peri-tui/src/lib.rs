@@ -21,6 +21,7 @@ pub mod config;
 pub mod i18n;
 pub mod kit;
 pub mod launch;
+pub mod mcp_cli;
 pub mod thread;
 pub mod truncate;
 pub mod update;

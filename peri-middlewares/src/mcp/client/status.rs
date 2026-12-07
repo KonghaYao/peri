@@ -279,6 +279,9 @@ impl McpClientPool {
                 source: h.source.clone(),
                 url: h.url.clone(),
                 plugin_source: self.plugin_source_of(&h.name),
+                x_registry: configs
+                    .get(&h.name)
+                    .and_then(|config| config.x_registry.clone()),
             })
             .collect()
     }
@@ -317,6 +320,9 @@ impl McpClientPool {
                 source: h.source.clone(),
                 url: h.url.clone(),
                 plugin_source: self.plugin_source_of(&h.name),
+                x_registry: configs
+                    .get(&h.name)
+                    .and_then(|config| config.x_registry.clone()),
             });
         }
 
@@ -350,6 +356,7 @@ impl McpClientPool {
                     source: sc.source.clone(),
                     url: sc.url.clone(),
                     plugin_source: self.plugin_source_of(name),
+                    x_registry: sc.x_registry.clone(),
                 });
             }
         }

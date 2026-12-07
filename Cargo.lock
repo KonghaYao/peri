@@ -4486,6 +4486,7 @@ dependencies = [
  "peri-acp-types",
  "peri-config",
  "peri-genui",
+ "peri-mcp-core",
  "peri-middlewares",
  "peri-resources",
  "peri-theme",

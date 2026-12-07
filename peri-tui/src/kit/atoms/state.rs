@@ -141,6 +141,15 @@ pub enum PluginViewTab {
     Errors = 3,
 }
 
+/// MCP 面板页签（设计 §10.1）：默认 Installed，打开面板不自动联网。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpViewTab {
+    #[default]
+    Installed = 0,
+    Market = 1,
+    Doctor = 2,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct PluginSummary {
     pub name: String,

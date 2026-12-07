@@ -21,8 +21,8 @@ pub use state::*;
 
 pub use crate::kit::acp_types::BgTaskEntry;
 pub use mcp::{
-    McpControlSummary, McpResourceSummary, McpServerSummary, McpSubscriptionsSummary,
-    McpToolSummary,
+    McpControlSummary, McpRegistrySummary, McpResourceSummary, McpServerSummary,
+    McpSubscriptionsSummary, McpToolSummary,
 };
 
 mod input_snapshot;

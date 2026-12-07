@@ -26,7 +26,7 @@
 3. 比较目标文件的原始字节后原子替换，成功才发布新快照。缺文件与空文件有不同的预期值。竞争写者得到冲突，失败不会提前更新 UI 或 pool。
 4. 更新全局来源会使共享该路径的其他 scope 失效，下一次显式 resolve 才生成其新值。已有快照仍可读取原值。
 
-settings 保存保留 MCP、Langfuse 等兄弟域；仅在 provider 的 ID、端点、协议和认证上下文兼容时复用继承的凭据。写项目 MCP 配置只接受属于本项目的输入，避免把全局凭据复制到项目文件。底层锁协调对同一路径使用该协议的写者；这个保证只覆盖单文件。单文件便捷方法也不发布 scope 的快照。
+settings 保存保留 MCP、Langfuse 等兄弟域（含 `config.mcpServers`、`config.mcpCache`、`config.mcpRegistries` 与条目上的 `x-registry`）；仅在 provider 的 ID、端点、协议和认证上下文兼容时复用继承的凭据。写项目 MCP 配置只接受属于本项目的输入，避免把全局凭据复制到项目文件。Registry 安装/更新/卸载走全局单项事务（`preview_global_mcp_server` / `apply_global_mcp_server`）：在原始 JSON 树中只改目标条目，必要时把仅存在于顶层的 `mcpServers` 整表迁到嵌套 `config.mcpServers`，并复用同一写锁与 expected revision；见 [Registry 客户端](27-mcp-registry-client.md)。底层锁协调对同一路径使用该协议的写者；这个保证只覆盖单文件。单文件便捷方法也不发布 scope 的快照。
 
 ## 消费端生效时机
 
