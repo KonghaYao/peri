@@ -54,6 +54,47 @@ pub(crate) enum MarketDetailAction {
     Back,
 }
 
+/// 新增来源草稿的当前字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddSourceField {
+    Alias,
+    Url,
+}
+
+/// 列表页内联「新增来源」草稿：别名 → URL。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AddSourceDraft {
+    pub alias: String,
+    pub url: String,
+    pub field: AddSourceField,
+}
+
+impl Default for AddSourceDraft {
+    fn default() -> Self {
+        Self {
+            alias: String::new(),
+            url: String::new(),
+            field: AddSourceField::Alias,
+        }
+    }
+}
+
+impl AddSourceDraft {
+    pub fn toggle_field(&mut self) {
+        self.field = match self.field {
+            AddSourceField::Alias => AddSourceField::Url,
+            AddSourceField::Url => AddSourceField::Alias,
+        };
+    }
+
+    pub fn active_mut(&mut self) -> &mut String {
+        match self.field {
+            AddSourceField::Alias => &mut self.alias,
+            AddSourceField::Url => &mut self.url,
+        }
+    }
+}
+
 impl MarketDetailAction {
     pub const ALL: [Self; 2] = [Self::Install, Self::Back];
 
@@ -79,6 +120,7 @@ pub(crate) struct MarketState {
     pub next_cursor: Option<String>,
     pub query: String,
     pub detail: Option<MarketDetail>,
+    pub add_source: Option<AddSourceDraft>,
     pub fetched_once: bool,
     pub submitting: bool,
     pub feedback: Option<String>,
@@ -88,8 +130,8 @@ pub(crate) struct MarketState {
 impl Default for MarketState {
     fn default() -> Self {
         Self {
-            source_alias: peri_config::OFFICIAL_MCP_REGISTRY_ALIAS.to_string(),
-            source_url: peri_config::OFFICIAL_MCP_REGISTRY_URL.to_string(),
+            source_alias: peri_config::PERI_MARKET_REGISTRY_ALIAS.to_string(),
+            source_url: peri_config::PERI_MARKET_REGISTRY_URL.to_string(),
             source_index: 0,
             sources: Vec::new(),
             editor: TextAreaState::default(),
@@ -101,6 +143,7 @@ impl Default for MarketState {
             next_cursor: None,
             query: String::new(),
             detail: None,
+            add_source: None,
             fetched_once: false,
             submitting: false,
             feedback: None,
@@ -114,8 +157,19 @@ impl MarketState {
         if self.gate.reset_scope(scope) {
             self.status = MarketFetchStatus::Idle;
             self.detail = None;
+            self.add_source = None;
             self.submitting = false;
         }
+    }
+
+    pub fn begin_add_source(&mut self) {
+        self.add_source = Some(AddSourceDraft::default());
+        self.feedback = None;
+    }
+
+    pub fn cancel_add_source(&mut self) {
+        self.add_source = None;
+        self.feedback = None;
     }
 
     pub fn ensure_sources(&mut self) {
@@ -133,8 +187,8 @@ impl MarketState {
             .collect();
         if self.sources.is_empty() {
             self.sources.push((
-                peri_config::OFFICIAL_MCP_REGISTRY_ALIAS.to_string(),
-                peri_config::OFFICIAL_MCP_REGISTRY_URL.to_string(),
+                peri_config::PERI_MARKET_REGISTRY_ALIAS.to_string(),
+                peri_config::PERI_MARKET_REGISTRY_URL.to_string(),
                 false,
             ));
         }

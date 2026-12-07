@@ -1,21 +1,38 @@
 //! Market 页签渲染。
 
 use peri_theme::theme::ThemeDefinition;
+use ratatui_kit::AnyElement;
+use ratatui_kit::components::table::{
+    HighlightSpacing, RenderTableRow, Table, TableBorderMode, TableCell, TableColumn, TableWrapMode,
+};
+use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
 use ratatui_kit::ratatui::text::Span;
+use std::sync::Arc;
 
-use super::state::{MarketDetailAction, MarketFetchStatus, MarketState};
+use super::state::{
+    AddSourceField, MarketDetailAction, MarketFetchStatus, MarketListItem, MarketState,
+};
 use crate::i18n;
 
-/// 列表页固定头部行数：页签、来源、搜索、空行。
+/// 列表页固定头部行数：页签、来源、搜索、空行（有下一页时显示翻页提示）。
 pub(super) const HEADER_ROWS: usize = 4;
 /// 底部固定行数：空行 + 提示。
 pub(super) const FOOTER_ROWS: usize = 2;
 /// 底部固定行数（带反馈）：空行 + 反馈 + 空行 + 提示。
 pub(super) const FOOTER_ROWS_WITH_FEEDBACK: usize = 4;
-/// 每个市场条目的渲染行数。
-pub(super) const ITEM_ROWS: usize = 2;
+/// Grid 表格在数据行之前占用的行数：上边框、表头、表头分隔线。
+pub(super) const TABLE_ROWS_BEFORE_DATA: usize = 3;
+/// Grid 表格在数据行之后占用的行数：下边框。
+pub(super) const TABLE_ROWS_AFTER_DATA: usize = 1;
+
+/// 版本列宽：容纳常见的 `v1.2.3` 与短预发布后缀。
+const VERSION_COL_WIDTH: u16 = 10;
+/// 状态列宽：容纳目录生命周期最长的 `deprecated`。
+const STATUS_COL_WIDTH: u16 = 10;
+/// 已安装列宽：显示本地实例名，超长由表格截断。
+const INSTALLED_COL_WIDTH: u16 = 12;
 
 pub(crate) fn render_market(
     header: &mut Vec<Line<'static>>,
@@ -26,7 +43,6 @@ pub(crate) fn render_market(
 ) {
     let muted = Style::new().fg(theme.semantic.text.muted);
     let primary = Style::new().fg(theme.semantic.text.primary);
-    let title = Style::new().fg(theme.component.panel.title).bold();
     let dim = Style::new().fg(theme.semantic.text.dim);
     let warning = Style::new().fg(theme.semantic.status.warning);
     let error = Style::new().fg(theme.semantic.status.error);
@@ -40,27 +56,54 @@ pub(crate) fn render_market(
         return;
     }
 
-    // 来源行
-    let source_label = market
-        .sources
-        .get(market.source_index)
-        .map(|(alias, url, disabled)| {
-            let mark = if *disabled { " ✗" } else { "" };
-            format!("{alias}{mark} · {url}")
-        })
-        .unwrap_or_else(|| market.source_alias.clone());
-    header.push(Line::from(vec![
-        Span::styled(i18n::tr("panel-mcp-market-source"), muted),
-        Span::styled(source_label, primary),
-    ]));
+    if let Some(draft) = market.add_source.as_ref() {
+        header.push(Line::from(i18n::tr("panel-mcp-market-add-source-title")).style(primary));
+        let alias_cursor = if draft.field == AddSourceField::Alias {
+            "▌"
+        } else {
+            ""
+        };
+        header.push(Line::from(vec![
+            Span::styled(i18n::tr("panel-mcp-market-add-source-alias"), muted),
+            Span::styled(format!("{}{alias_cursor}", draft.alias), primary),
+        ]));
+        let url_cursor = if draft.field == AddSourceField::Url {
+            "▌"
+        } else {
+            ""
+        };
+        header.push(Line::from(vec![
+            Span::styled(i18n::tr("panel-mcp-market-add-source-url"), muted),
+            Span::styled(format!("{}{url_cursor}", draft.url), primary),
+        ]));
+    } else {
+        // 来源行
+        let source_label = market
+            .sources
+            .get(market.source_index)
+            .map(|(alias, url, disabled)| {
+                let mark = if *disabled { " ✗" } else { "" };
+                format!("{alias}{mark} · {url}")
+            })
+            .unwrap_or_else(|| market.source_alias.clone());
+        header.push(Line::from(vec![
+            Span::styled(i18n::tr("panel-mcp-market-source"), muted),
+            Span::styled(source_label, primary),
+        ]));
 
-    // 搜索行
-    let cursor = if market.search_focused { "▌" } else { "" };
-    header.push(Line::from(vec![
-        Span::styled(i18n::tr("panel-mcp-market-search"), muted),
-        Span::styled(format!("{}{cursor}", market.editor.text), primary),
-    ]));
-    header.push(Line::from(""));
+        // 搜索行
+        let cursor = if market.search_focused { "▌" } else { "" };
+        header.push(Line::from(vec![
+            Span::styled(i18n::tr("panel-mcp-market-search"), muted),
+            Span::styled(format!("{}{cursor}", market.editor.text), primary),
+        ]));
+        // 翻页提示固定在 header，不随列表滚动；没有下一页时留空。
+        if market.next_cursor.is_some() {
+            header.push(Line::from(i18n::tr("panel-mcp-market-more")).style(muted));
+        } else {
+            header.push(Line::from(""));
+        }
+    }
 
     match &market.status {
         MarketFetchStatus::Loading => {
@@ -89,37 +132,8 @@ pub(crate) fn render_market(
         MarketFetchStatus::Idle if !market.fetched_once => {
             body.push(Line::from(i18n::tr("panel-mcp-market-press-to-browse")).style(muted));
         }
-        MarketFetchStatus::Idle => {
-            for (i, item) in market.items.iter().enumerate() {
-                let selected = i == market.selected;
-                let cursor = if selected { ">" } else { " " };
-                let style = if selected { title } else { primary };
-                let installed = item
-                    .installed_local
-                    .as_ref()
-                    .map(|local| format!(" · {}", i18n::tr_args(
-                        "panel-mcp-market-installed-as",
-                        &[("name".into(), local.clone().into())],
-                    )))
-                    .unwrap_or_default();
-                let display = item.title.clone().unwrap_or_else(|| item.name.clone());
-                body.push(Line::from(vec![
-                    Span::styled(format!(" {cursor} "), title),
-                    Span::styled(display, style),
-                    Span::styled(format!("  v{}", item.version), dim),
-                    Span::styled(installed, warning),
-                ]));
-                if let Some(description) = item.description.as_ref() {
-                    let clipped: String = description.chars().take(72).collect();
-                    body.push(Line::from(format!("     {clipped}")).style(dim));
-                } else {
-                    body.push(Line::from(""));
-                }
-            }
-            if market.next_cursor.is_some() {
-                body.push(Line::from(i18n::tr("panel-mcp-market-more")).style(muted));
-            }
-        }
+        // 有条目时正文由 `build_table` 接管。
+        MarketFetchStatus::Idle => {}
     }
 
     if let Some(feedback) = market.feedback.as_ref() {
@@ -128,7 +142,119 @@ pub(crate) fn render_market(
     }
 
     footer.push(Line::from(""));
-    footer.push(Line::from(i18n::tr("panel-mcp-market-hint")).style(dim));
+    let hint = if market.add_source.is_some() {
+        i18n::tr("panel-mcp-market-add-source-hint")
+    } else {
+        i18n::tr("panel-mcp-market-hint")
+    };
+    footer.push(Line::from(hint).style(dim));
+}
+
+/// 表格列：名称与描述分走剩余宽度，版本/状态/已安装定宽。
+fn table_columns() -> Vec<TableColumn> {
+    vec![
+        TableColumn::new(
+            Line::from(i18n::tr("panel-mcp-market-col-name")),
+            Constraint::Fill(1),
+        ),
+        TableColumn::new(
+            Line::from(i18n::tr("panel-mcp-market-col-version")),
+            Constraint::Length(VERSION_COL_WIDTH),
+        ),
+        TableColumn::new(
+            Line::from(i18n::tr("panel-mcp-market-col-status")),
+            Constraint::Length(STATUS_COL_WIDTH),
+        ),
+        TableColumn::new(
+            Line::from(i18n::tr("panel-mcp-market-col-installed")),
+            Constraint::Length(INSTALLED_COL_WIDTH),
+        ),
+        TableColumn::new(
+            Line::from(i18n::tr("panel-mcp-market-col-description")),
+            Constraint::Fill(2),
+        ),
+    ]
+}
+
+/// 目录列表的单行渲染：名称列带选中光标，已安装列标出本地实例。
+fn market_renderer(
+    market: &MarketState,
+    theme: &ThemeDefinition,
+) -> RenderTableRow<MarketListItem> {
+    let primary = Style::new().fg(theme.semantic.text.primary);
+    let title = Style::new().fg(theme.component.panel.title).bold();
+    let muted = Style::new().fg(theme.semantic.text.muted);
+    let dim = Style::new().fg(theme.semantic.text.dim);
+    let warning = Style::new().fg(theme.semantic.status.warning);
+    let selected_name = market
+        .items
+        .get(market.selected)
+        .map(|item| item.name.clone());
+    Arc::new(move |item: &MarketListItem, _: bool| {
+        let selected = selected_name.as_deref() == Some(item.name.as_str());
+        let cursor = if selected { "> " } else { "  " };
+        let name_style = if selected { title } else { primary };
+        let display = item.title.clone().unwrap_or_else(|| item.name.clone());
+        let installed = item.installed_local.clone().unwrap_or_default();
+        let status = item.status.clone().unwrap_or_default();
+        let description = item.description.clone().unwrap_or_default().replace('\n', " ");
+        vec![
+            TableCell::new(Line::from(vec![
+                Span::styled(cursor, title),
+                Span::styled(display, name_style),
+            ])),
+            TableCell::new(Line::from(Span::styled(
+                format!("v{}", item.version),
+                muted,
+            ))),
+            TableCell::new(Line::from(Span::styled(status, muted))),
+            TableCell::new(Line::from(Span::styled(installed, warning))),
+            TableCell::new(Line::from(Span::styled(description, dim))),
+        ]
+    })
+}
+
+/// 目录表格及其占用的 body 行数：高度与元素同源，滚动和命中都按这份高度算。
+pub(crate) struct MarketTable {
+    pub element: AnyElement<'static>,
+    pub height: u16,
+}
+
+/// 目录列表渲染成真正的 Table；加载中/错误/空列表/详情仍由文本绘制。
+pub(crate) fn build_table(market: &MarketState, theme: &ThemeDefinition) -> Option<MarketTable> {
+    if market.detail.is_some()
+        || !matches!(market.status, MarketFetchStatus::Idle)
+        || market.items.is_empty()
+    {
+        return None;
+    }
+    let row_count = u16::try_from(market.items.len()).unwrap_or(u16::MAX);
+    let height = row_count
+        .saturating_add(TABLE_ROWS_BEFORE_DATA as u16)
+        .saturating_add(TABLE_ROWS_AFTER_DATA as u16);
+    let border_style = Style::new().fg(theme.semantic.border.dim);
+    let header_style = Style::new().fg(theme.semantic.text.dim);
+    let element = ratatui_kit::element!(
+        Table<MarketListItem>(
+            columns: table_columns(),
+            rows: market.items.clone(),
+            render_row: Some(market_renderer(market, theme)),
+            active: false,
+            width: Constraint::Fill(1),
+            height: Constraint::Length(height),
+            highlight_symbol: None,
+            highlight_spacing: HighlightSpacing::Never,
+            border_mode: TableBorderMode::Grid,
+            border_style: Some(border_style),
+            header_style: Some(header_style),
+            wrap_mode: TableWrapMode::Truncate,
+            cell_padding: 0u16,
+            header_separator: true,
+            row_separator: false,
+        )
+    )
+    .into_any();
+    Some(MarketTable { element, height })
 }
 
 fn render_detail(

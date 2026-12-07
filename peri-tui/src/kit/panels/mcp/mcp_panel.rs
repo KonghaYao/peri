@@ -444,19 +444,25 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         ));
     }
 
-    // 诊断树用真正的 Table 组件；其余视图仍是 Text。两者共用同一个 ScrollView。
+    // 诊断树与市场目录用真正的 Table 组件；其余视图仍是 Text。两者共用同一个 ScrollView。
     let doctor_table = if current_tab == McpViewTab::Doctor {
         doctor::build_table(&doctor.read(), &theme_def.read())
+    } else {
+        None
+    };
+    let market_table = if current_tab == McpViewTab::Market {
+        market::build_table(&market.read(), &theme_def.read())
     } else {
         None
     };
 
     // 只有中间的 body 进入 ScrollView；页签/摘要/提示固定，滚轮不会把它们带出屏幕。
     let header_height = u16::try_from(header.len()).unwrap_or(u16::MAX);
-    let body_height = match &doctor_table {
-        Some(table) => table.height,
-        None => u16::try_from(body.len()).unwrap_or(u16::MAX),
-    };
+    let body_height = doctor_table
+        .as_ref()
+        .map(|table| table.height)
+        .or_else(|| market_table.as_ref().map(|table| table.height))
+        .unwrap_or_else(|| u16::try_from(body.len()).unwrap_or(u16::MAX));
     let footer_height = u16::try_from(footer.len()).unwrap_or(u16::MAX);
     let header_content = Paragraph::new(ratatui::text::Text::from(header));
     let body_content = Paragraph::new(ratatui::text::Text::from(body));
@@ -483,6 +489,8 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     height: Constraint::Length(body_height),
                 ) {
                     if let Some(table) = doctor_table {
+                        { table.element }
+                    } else if let Some(table) = market_table {
                         { table.element }
                     } else {
                         Text(text: body_content)
@@ -629,7 +637,11 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
     }
 
     // Tab / BackTab 切页签（详情内先返回列表语义留给 Esc）。
-    if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+    // Market 新增来源草稿打开时，Tab 属于草稿字段切换，不得切换页签。
+    let market_draft_open = *ctx.active_tab.read() == McpViewTab::Market
+        && ctx.market.read().add_source.is_some();
+    if !market_draft_open
+        && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
         && (*ctx.active_tab.read() != McpViewTab::Installed || *ctx.view.read() != McpView::Detail)
     {
         let next = if key.code == KeyCode::Tab {
