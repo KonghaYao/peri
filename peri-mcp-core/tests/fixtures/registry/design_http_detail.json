@@ -1,0 +1,26 @@
+{
+  "server": {
+    "name": "org.example/docs",
+    "description": "Read documentation",
+    "version": "2026.12.1",
+    "remotes": [
+      {
+        "type": "streamable-http",
+        "url": "https://docs.example.org/mcp",
+        "headers": [
+          {
+            "name": "Authorization",
+            "value": "Bearer {DOCS_TOKEN}",
+            "isRequired": true,
+            "variables": {
+              "DOCS_TOKEN": {
+                "isRequired": true,
+                "isSecret": true
+              }
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

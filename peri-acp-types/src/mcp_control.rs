@@ -150,6 +150,7 @@ impl McpRegistrationConfig {
             defer_loading: None,
             source: None,
             workspace_path: None,
+            x_registry: None,
         };
         match self {
             Self::Stdio { command, args, env } => {

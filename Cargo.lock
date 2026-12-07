@@ -4090,11 +4090,14 @@ dependencies = [
 name = "peri-mcp-core"
 version = "0.2.0"
 dependencies = [
+ "peri-acp-types",
  "rmcp",
  "serde",
  "serde_json",
  "serde_norway",
+ "thiserror 2.0.20",
  "tracing",
+ "url",
 ]
 
 [[package]]

@@ -455,6 +455,7 @@ fn test_extract_mcp_servers() {
             system_mcp_timeout: None,
             defer_loading: None,
             workspace_path: None,
+            x_registry: None,
             source: None,
         })),
     );
@@ -581,6 +582,7 @@ fn test_extract_mcp_servers_manifest_has_priority_over_fallback() {
             system_mcp_timeout: None,
             defer_loading: None,
             workspace_path: None,
+            x_registry: None,
             source: None,
         })),
     );
@@ -677,6 +679,7 @@ fn test_merge_plugin_mcp_servers() {
             system_mcp_timeout: None,
             defer_loading: None,
             workspace_path: None,
+            x_registry: None,
             source: None,
         },
     );
@@ -713,6 +716,7 @@ fn test_merge_plugin_mcp_servers() {
             system_mcp_timeout: None,
             defer_loading: None,
             workspace_path: None,
+            x_registry: None,
             source: None,
         },
     );

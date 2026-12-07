@@ -243,6 +243,7 @@ fn builtin_entry(instance: &BuiltinMcpInstance) -> McpServerConfig {
         source: Some(ConfigSource::Builtin {
             instance: instance.instance.to_string(),
         }),
+        x_registry: None,
     }
 }
 

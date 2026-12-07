@@ -1,0 +1,22 @@
+{
+  "server": {
+    "name": "org.example/old",
+    "version": "0.9.0",
+    "packages": [
+      {
+        "registryType": "npm",
+        "identifier": "@ex/old",
+        "version": "0.9.0",
+        "transport": {
+          "type": "stdio"
+        }
+      }
+    ]
+  },
+  "_meta": {
+    "io.modelcontextprotocol.registry/official": {
+      "status": "deprecated",
+      "isLatest": true
+    }
+  }
+}

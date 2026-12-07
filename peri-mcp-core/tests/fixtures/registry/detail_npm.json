@@ -1,0 +1,77 @@
+{
+  "server": {
+    "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+    "name": "com.pulsemcp/remote-filesystem",
+    "description": "MCP server for remote filesystem operations on cloud storage (Google Cloud Storage).",
+    "repository": {
+      "url": "https://github.com/pulsemcp/mcp-servers",
+      "source": "github",
+      "subfolder": "experimental/remote-filesystem"
+    },
+    "version": "0.1.5",
+    "packages": [
+      {
+        "registryType": "npm",
+        "registryBaseUrl": "https://registry.npmjs.org",
+        "identifier": "remote-filesystem-mcp-server",
+        "version": "0.1.5",
+        "runtimeHint": "npx",
+        "transport": {
+          "type": "stdio"
+        },
+        "runtimeArguments": [
+          {
+            "type": "positional",
+            "value": "-y"
+          }
+        ],
+        "environmentVariables": [
+          {
+            "description": "Google Cloud Storage bucket name.",
+            "isRequired": true,
+            "name": "GCS_BUCKET"
+          },
+          {
+            "description": "Google Cloud project ID.",
+            "name": "GCS_PROJECT_ID"
+          },
+          {
+            "description": "Service account email for inline credentials.",
+            "name": "GCS_CLIENT_EMAIL"
+          },
+          {
+            "description": "Service account private key for inline credentials.",
+            "isSecret": true,
+            "name": "GCS_PRIVATE_KEY"
+          },
+          {
+            "description": "Path to Google Cloud service account key file.",
+            "name": "GOOGLE_APPLICATION_CREDENTIALS"
+          },
+          {
+            "description": "Root path prefix to restrict access within bucket.",
+            "name": "GCS_ROOT_PATH"
+          },
+          {
+            "description": "Make uploaded files publicly accessible.",
+            "default": "false",
+            "name": "GCS_MAKE_PUBLIC"
+          },
+          {
+            "description": "Comma-separated tool groups: readonly or readwrite.",
+            "name": "ENABLED_TOOLGROUPS"
+          }
+        ]
+      }
+    ]
+  },
+  "_meta": {
+    "io.modelcontextprotocol.registry/official": {
+      "status": "active",
+      "statusChangedAt": "2026-06-26T14:07:53.723164Z",
+      "publishedAt": "2026-06-26T14:07:53.723164Z",
+      "updatedAt": "2026-06-26T14:07:53.723164Z",
+      "isLatest": true
+    }
+  }
+}

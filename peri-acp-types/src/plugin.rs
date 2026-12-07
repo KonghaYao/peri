@@ -140,6 +140,59 @@ pub struct McpServerConfig {
     /// 用于渲染 agent 可见的环境块；不是网关宿主路径，也不改变会话执行目录。
     #[serde(skip)]
     pub workspace_path: Option<String>,
+    /// Registry 安装来源追踪（本地扩展；仅由 Peri 写入，不参与握手或工具描述）。
+    #[serde(
+        default,
+        rename = "x-registry",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub x_registry: Option<McpRegistryProvenance>,
+}
+
+/// `mcpServers.<name>.x-registry`：官方/兼容 Registry 安装追踪元数据。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpRegistryProvenance {
+    /// 规范化目录基址（不含 `/v0.1`）。
+    pub registry: String,
+    /// 目录完整名（区分大小写的原始字符串）。
+    pub name: String,
+    /// 具体目录记录版本。
+    pub version: String,
+    /// 最终选中的安装方式。
+    pub install: McpRegistryInstallRef,
+    /// 离线 Doctor 用的非秘密依赖声明；无输入时可省略。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<McpRegistryInputDecl>,
+}
+
+/// 已确认的安装方式标识（不依赖数组下标）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum McpRegistryInstallRef {
+    /// npm + stdio（经宿主解析的 `npx`）。
+    Npm {
+        #[serde(rename = "registryBaseUrl")]
+        registry_base_url: String,
+        identifier: String,
+        version: String,
+    },
+    /// 远程 Streamable HTTP。
+    #[serde(rename = "streamable-http")]
+    StreamableHttp { url: String },
+}
+
+/// 单项输入依赖声明（只保存引用与必需性，不落盘秘密值）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct McpRegistryInputDecl {
+    /// 宿主环境变量名。
+    pub env: String,
+    /// 相对本实例的 JSON Pointer（如 `/env/SEARCH_TOKEN`）。
+    pub target: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub secret: bool,
 }
 
 /// `McpServerConfig` 的私有 wire helper。
@@ -198,6 +251,8 @@ struct McpServerConfigWire {
         deserialize_with = "deserialize_present_system_mcp_timeout"
     )]
     system_mcp_timeout: Option<u64>,
+    #[serde(default, rename = "x-registry")]
+    x_registry: Option<McpRegistryProvenance>,
 }
 
 /// `system_mcp` 的 wire 反序列化：显式 `null` 拒绝，缺失由 `default` 落到 `None`。
@@ -257,6 +312,7 @@ impl<'de> Deserialize<'de> for McpServerConfig {
             source: None,
             // `_meta` 的 workspace 路径不属于 `.mcp.json` wire：反序列化一律为空。
             workspace_path: None,
+            x_registry: wire.x_registry,
         };
         // 非法组合在解析期拒绝，错误正文为固定契约文本。
         config.validate_wire().map_err(serde::de::Error::custom)?;

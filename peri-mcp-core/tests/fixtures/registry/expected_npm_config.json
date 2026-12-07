@@ -1,0 +1,30 @@
+{
+  "command": "npx",
+  "args": [
+    "-y",
+    "--@example:registry=https://npm.example.org/",
+    "@example/search-mcp@4.7.2"
+  ],
+  "env": {
+    "SEARCH_TOKEN": "${SEARCH_TOKEN}"
+  },
+  "x-registry": {
+    "registry": "https://registry.example.org",
+    "name": "org.example/search",
+    "version": "2.1.0",
+    "install": {
+      "type": "npm",
+      "registryBaseUrl": "https://npm.example.org/",
+      "identifier": "@example/search-mcp",
+      "version": "4.7.2"
+    },
+    "inputs": [
+      {
+        "env": "SEARCH_TOKEN",
+        "target": "/env/SEARCH_TOKEN",
+        "required": true,
+        "secret": true
+      }
+    ]
+  }
+}

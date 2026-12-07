@@ -1,0 +1,33 @@
+{
+  "server": {
+    "name": "org.example/search",
+    "title": "Search",
+    "description": "Search a document index",
+    "version": "2.1.0",
+    "packages": [
+      {
+        "registryType": "npm",
+        "registryBaseUrl": "https://npm.example.org/",
+        "identifier": "@example/search-mcp",
+        "version": "4.7.2",
+        "runtimeHint": "npx",
+        "transport": {
+          "type": "stdio"
+        },
+        "environmentVariables": [
+          {
+            "name": "SEARCH_TOKEN",
+            "isRequired": true,
+            "isSecret": true
+          }
+        ]
+      }
+    ]
+  },
+  "_meta": {
+    "io.modelcontextprotocol.registry/official": {
+      "status": "active",
+      "isLatest": true
+    }
+  }
+}

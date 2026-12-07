@@ -3,4 +3,5 @@
 
 pub mod agent_definition;
 pub mod invocation;
+pub mod registry;
 pub mod task_owner;

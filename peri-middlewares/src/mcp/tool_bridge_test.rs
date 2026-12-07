@@ -1003,6 +1003,7 @@ fn declared_server_config(defer_loading: Option<bool>) -> crate::mcp::config::Mc
         system_mcp: None,
         system_mcp_tools: None,
         system_mcp_timeout: None,
+        x_registry: None,
         source: None,
         workspace_path: None,
     }

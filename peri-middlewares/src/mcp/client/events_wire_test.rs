@@ -294,6 +294,7 @@ impl Fixture {
                 system_mcp_timeout: None,
                 defer_loading: None,
                 workspace_path: None,
+                x_registry: None,
                 source: None,
             },
         );

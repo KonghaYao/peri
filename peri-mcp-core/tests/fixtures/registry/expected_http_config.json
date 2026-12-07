@@ -1,0 +1,23 @@
+{
+  "url": "https://docs.example.org/mcp",
+  "headers": {
+    "Authorization": "Bearer ${DOCS_TOKEN}"
+  },
+  "x-registry": {
+    "registry": "https://registry.example.org",
+    "name": "org.example/docs",
+    "version": "2026.12.1",
+    "install": {
+      "type": "streamable-http",
+      "url": "https://docs.example.org/mcp"
+    },
+    "inputs": [
+      {
+        "env": "DOCS_TOKEN",
+        "target": "/headers/Authorization",
+        "required": true,
+        "secret": true
+      }
+    ]
+  }
+}

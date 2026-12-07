@@ -1,0 +1,22 @@
+{
+  "server": {
+    "name": "org.example/gone",
+    "version": "1.0.0",
+    "packages": [
+      {
+        "registryType": "npm",
+        "identifier": "@ex/gone",
+        "version": "1.0.0",
+        "transport": {
+          "type": "stdio"
+        }
+      }
+    ]
+  },
+  "_meta": {
+    "io.modelcontextprotocol.registry/official": {
+      "status": "deleted",
+      "isLatest": false
+    }
+  }
+}

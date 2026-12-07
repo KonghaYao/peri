@@ -554,6 +554,7 @@ fn acp_cache_identity_fails_closed_and_excludes_credentials() {
             system_mcp_timeout: None,
             defer_loading: None,
             workspace_path: None,
+            x_registry: None,
             source: None,
         };
         pool.configs.write().insert("acp-srv".to_string(), config);

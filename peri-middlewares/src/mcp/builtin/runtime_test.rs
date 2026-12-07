@@ -689,6 +689,7 @@ fn builtin_config(instance: &str) -> McpServerConfig {
         defer_loading: None,
         workspace_path: None,
         source: builtin_source(instance),
+        x_registry: None,
     }
 }
 

@@ -6,6 +6,8 @@ use peri_acp_types::meta_harness::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::mcp_registries::McpRegistrySourceConfig;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PeriConfig {
     #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
@@ -246,6 +248,14 @@ pub struct AppConfig {
     pub show_cache_warning: Option<bool>,
     #[serde(default, skip_serializing_if = "BetasConfig::is_default")]
     pub betas: BetasConfig,
+    /// Market 目录来源（别名 → URL / disabled）。缺省空表；有效投影见
+    /// [`crate::mcp_registries::effective_mcp_registries`]，不得仅因缺省写回。
+    #[serde(
+        default,
+        rename = "mcpRegistries",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub mcp_registries: BTreeMap<String, McpRegistrySourceConfig>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -300,6 +310,9 @@ impl AppConfig {
         }
         if workspace.show_cache_warning.is_some() {
             self.show_cache_warning = workspace.show_cache_warning;
+        }
+        if !workspace.mcp_registries.is_empty() {
+            self.mcp_registries = workspace.mcp_registries;
         }
         self.extra.extend(workspace.extra);
     }
@@ -409,6 +422,9 @@ impl AppConfig {
             .filter(|(id, enabled)| global.betas.get(id) != Some(**enabled))
             .map(|(id, enabled)| (id.clone(), *enabled))
             .collect();
+        if self.mcp_registries != global.mcp_registries {
+            overrides.mcp_registries = self.mcp_registries.clone();
+        }
         overrides.extra = self
             .extra
             .iter()
@@ -542,6 +558,7 @@ impl Default for AppConfig {
             proactiveness: None,
             show_cache_warning: None,
             betas: BetasConfig::default(),
+            mcp_registries: BTreeMap::new(),
             extra: Map::new(),
         }
     }

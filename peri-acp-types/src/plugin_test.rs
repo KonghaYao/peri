@@ -21,6 +21,7 @@ fn empty_config() -> McpServerConfig {
         defer_loading: None,
         source: None,
         workspace_path: None,
+        x_registry: None,
     }
 }
 
@@ -72,7 +73,7 @@ fn test_system_mcp_tools_requires_true() {
         system_mcp: Some(false),
         system_mcp_tools: Some(vec![]),
         ..empty_config()
-    };
+};
     assert_eq!(
         typed.validate().unwrap_err(),
         McpServerConfigValidationError::SystemMcpToolsRequiresSystemMcp
@@ -81,7 +82,7 @@ fn test_system_mcp_tools_requires_true() {
         events: None,
         system_mcp_tools: Some(vec!["Read".to_string()]),
         ..empty_config()
-    };
+};
     assert_eq!(
         missing.validate().unwrap_err(),
         McpServerConfigValidationError::SystemMcpToolsRequiresSystemMcp
@@ -245,7 +246,7 @@ fn test_system_mcp_timeout_requires_true() {
         system_mcp: Some(false),
         system_mcp_timeout: Some(1000),
         ..empty_config()
-    };
+};
     assert_eq!(
         typed.validate().unwrap_err(),
         McpServerConfigValidationError::SystemMcpTimeoutRequiresSystemMcp
@@ -281,7 +282,7 @@ fn test_system_mcp_timeout_range_and_roundtrip() {
             system_mcp: Some(true),
             system_mcp_timeout: Some(ms),
             ..empty_config()
-        };
+};
         assert_eq!(
             typed.validate().unwrap_err(),
             McpServerConfigValidationError::SystemMcpTimeoutOutOfRange
@@ -368,7 +369,7 @@ fn test_dynamic_conflicts_with_system_mcp() {
         dynamic: true,
         system_mcp: Some(true),
         ..empty_config()
-    };
+};
     assert_eq!(
         typed.validate().unwrap_err(),
         McpServerConfigValidationError::DynamicWithSystemMcp
@@ -381,7 +382,7 @@ fn test_dynamic_conflicts_with_system_mcp() {
         disabled: Some(true),
         system_mcp: Some(true),
         ..empty_config()
-    };
+};
     assert_eq!(
         both.validate().unwrap_err(),
         McpServerConfigValidationError::DisabledWithSystemMcp
@@ -392,7 +393,7 @@ fn test_dynamic_conflicts_with_system_mcp() {
         dynamic: true,
         disabled: Some(true),
         ..empty_config()
-    };
+};
     assert_eq!(lazy_disabled.validate(), Ok(()), "dynamic + disabled 合法");
 }
 
@@ -629,5 +630,80 @@ fn test_defer_loading_wire_strictness_and_roundtrip() {
             parse(json).is_err(),
             "显式 null / 非布尔必须解析失败: {json}"
         );
+    }
+}
+
+/// `x-registry` 往返：kebab-case install type 标签（`npm` / `streamable-http`）。
+#[test]
+fn test_x_registry_roundtrip_kebab_install_tags() {
+    let npm_json = r#"{
+        "command": "npx",
+        "args": ["-y", "@example/search-mcp@4.7.2"],
+        "env": {"SEARCH_TOKEN": "${SEARCH_TOKEN}"},
+        "x-registry": {
+            "registry": "https://registry.example.org",
+            "name": "org.example/search",
+            "version": "2.1.0",
+            "install": {
+                "type": "npm",
+                "registryBaseUrl": "https://npm.example.org/",
+                "identifier": "@example/search-mcp",
+                "version": "4.7.2"
+            },
+            "inputs": [
+                {
+                    "env": "SEARCH_TOKEN",
+                    "target": "/env/SEARCH_TOKEN",
+                    "required": true,
+                    "secret": true
+                }
+            ]
+        }
+    }"#;
+    let npm = parse(npm_json).expect("npm x-registry must parse");
+    let npm_wire = serde_json::to_value(&npm).unwrap();
+    assert_eq!(npm_wire["x-registry"]["install"]["type"], "npm");
+    assert_eq!(
+        npm_wire["x-registry"]["install"]["registryBaseUrl"],
+        "https://npm.example.org/"
+    );
+    let npm_again: McpServerConfig = serde_json::from_value(npm_wire).unwrap();
+    assert_eq!(npm_again.x_registry, npm.x_registry);
+
+    let http_json = r#"{
+        "url": "https://docs.example.org/mcp",
+        "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"},
+        "x-registry": {
+            "registry": "https://registry.example.org",
+            "name": "org.example/docs",
+            "version": "2026.12.1",
+            "install": {
+                "type": "streamable-http",
+                "url": "https://docs.example.org/mcp"
+            },
+            "inputs": [
+                {
+                    "env": "DOCS_TOKEN",
+                    "target": "/headers/Authorization",
+                    "required": true,
+                    "secret": true
+                }
+            ]
+        }
+    }"#;
+    let http = parse(http_json).expect("http x-registry must parse");
+    let http_wire = serde_json::to_value(&http).unwrap();
+    assert_eq!(
+        http_wire["x-registry"]["install"]["type"],
+        "streamable-http"
+    );
+    let http_again: McpServerConfig = serde_json::from_value(http_wire).unwrap();
+    assert_eq!(http_again.x_registry, http.x_registry);
+
+    match http.x_registry.unwrap().install {
+        McpRegistryInstallRef::StreamableHttp { url } => {
+            assert_eq!(url, "https://docs.example.org/mcp");
+        }
+        other => panic!("expected streamable-http variant, got {other:?}"),
     }
 }

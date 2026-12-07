@@ -1,0 +1,16 @@
+{
+  "server": {
+    "name": "org.example/bad-npm",
+    "version": "1.0.0",
+    "packages": [
+      {
+        "registryType": "npm",
+        "identifier": "@example/bad",
+        "version": "latest",
+        "transport": {
+          "type": "stdio"
+        }
+      }
+    ]
+  }
+}
