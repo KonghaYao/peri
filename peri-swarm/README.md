@@ -4,7 +4,7 @@
 Rust `peri-sandbox` 服务托管的 workspace MCP 执行。Peri 会话与 Swarm 状态分别保存在两个 PostgreSQL 数据库
 （同一实例、不同数据库即可），只部署 PostgreSQL 就能同时支撑「会话库 + 状态库」。
 
-- **接入**：[启动顺序](#启动顺序)、[Node SDK 示例](#node-sdk-同会话追问与续读)。
+- **接入**：[启动顺序](#启动顺序)、[Node SDK 示例](#node-sdk-同会话追问与续读)；使用者视角的单一入口见 [外部 Agent 接入指南](../docs/reference/swarm-agent-integration.md)。
 - **实现契约**：[Peri Swarm 设计](../docs/design/60-swarm-host.md)；[生产拓扑](#生产部署拓扑目标)仅为目标。
 - **验收**：[本地环境](../docs/verification/peri-swarm-local-dev.md)、
   [追问、空闲回收与宿主中断](../docs/verification/peri-swarm-local-followup-2026-11-23.md)、

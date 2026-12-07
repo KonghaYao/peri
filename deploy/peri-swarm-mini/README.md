@@ -48,7 +48,7 @@ export PERI_SWARM_STATE_STORE="${PGX_URL%/postgres}/peri_swarm_state"
 peri-swarm
 ```
 
-网关 `GET http://127.0.0.1:8080/healthz` 可检查进程。OpenAI Agents 客户端使用网关地址和 `PERI_SWARM_API_KEY`。普通工作区显式裸跑时使用 `peri-sandbox serve --disabled-srt`。
+网关 `GET http://127.0.0.1:8080/healthz` 可检查进程。OpenAI Agents 客户端使用网关地址和 `PERI_SWARM_API_KEY`。连接、会话与流式读取的完整流程见 [外部 Agent 接入指南](../../docs/reference/swarm-agent-integration.md)。普通工作区显式裸跑时使用 `peri-sandbox serve --disabled-srt`。
 
 ### 接入多机执行池（herdr-compose）
 
