@@ -359,6 +359,13 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // ── Content ──
     // 检查 discover detail 模式
     let discover_read = discover.read();
+    // 光标闪烁只在 Discover 列表页聚焦时可见；detail 页没有搜索光标。
+    SEARCH_CURSOR_VISIBLE.store(
+        *active_tab.read() == PluginViewTab::Discover
+            && discover_read.detail.is_none()
+            && discover_read.focused,
+        Ordering::Relaxed,
+    );
     if let Some(dp) = discover_read.detail.as_ref() {
         self::render::render_discover_detail(
             &mut lines,
@@ -595,6 +602,10 @@ pub(super) fn close_panel() {
     crate::kit::panel_registry::close_active_panel();
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::kit::atoms::ACTIVE_PANEL;
+
 use crate::kit::atoms::ACTIVE_SESSION_ID;
 
 use crate::kit::atoms::BRIDGE_RESET_COUNTER;
@@ -610,3 +621,10 @@ use crate::kit::atoms::PluginViewTab;
 use crate::kit::atoms::RENDER_HEARTBEAT;
 
 use crate::kit::atoms::SERVICE_PROJECTION_ERROR;
+
+/// Discover 搜索框光标是否在屏并处于聚焦态；动画心跳的 gate 输入。
+static SEARCH_CURSOR_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn search_cursor_visible() -> bool {
+    SEARCH_CURSOR_VISIBLE.load(Ordering::Relaxed) && ACTIVE_PANEL.get() == Some(PanelKind::Plugin)
+}

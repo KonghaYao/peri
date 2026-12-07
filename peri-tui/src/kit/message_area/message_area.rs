@@ -56,6 +56,17 @@ use scroll::{DragThrottle, ScrollbarDragState};
 
 // ── 组件 ──────────────────────────────────────────────────────────────────
 
+/// 本帧 footer spinner 是否真在视口内；动画心跳的 gate 输入。
+///
+/// 渲染期写普通 atomic 而非 atom：不触发订阅唤醒（TUI-RENDER-001），
+/// 与 SubAgentDetail 的 `VISIBLE_ANIMATION` 同模式。
+static FOOTER_ANIMATION_VISIBLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn footer_animation_visible() -> bool {
+    FOOTER_ANIMATION_VISIBLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[component]
 pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let frame_t0 = peri_time::monotonic_now();
@@ -596,6 +607,13 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     );
     // 指示器独占视口最后一行，正文裁剪预算扣除该行。
     let vp_height = (vis_height as usize).saturating_sub(usize::from(new_output_active));
+
+    // 动画心跳只在 footer spinner 真在屏时推进。用户上滚阅读历史时 spinner
+    // 已滚出视口，继续 10Hz 整树重绘纯属浪费；滚回底部的事件会重绘并重新置位。
+    FOOTER_ANIMATION_VISIBLE.store(
+        is_loading && !new_output_active,
+        std::sync::atomic::Ordering::Relaxed,
+    );
 
     // ── keepgoing 按钮屏幕位置（每帧更新）──
     // 必须在 scroll_y 计算之后、handler 使用之前；write_no_update 避免自激重渲染。

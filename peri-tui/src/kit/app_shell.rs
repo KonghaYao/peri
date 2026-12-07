@@ -20,6 +20,19 @@ use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::layout::Direction;
 use tracing::info;
 
+/// `PERI_RENDER_TIMING` 诊断：统计 AppShell 整树 update/draw 次数。
+struct FrameCounterHook;
+
+impl Hook for FrameCounterHook {
+    fn post_component_update(&mut self, _updater: &mut ComponentUpdater) {
+        crate::kit::render_counters::record_frame_update();
+    }
+
+    fn post_component_draw(&mut self, _drawer: &mut ComponentDrawer) {
+        crate::kit::render_counters::record_frame_draw();
+    }
+}
+
 #[component]
 pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // 订阅全局状态
@@ -35,6 +48,8 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // 触发 read 确保组件被注册为订阅者；read 返回的 u64 值没在其他地方用，
     // 仅用于保证 ratatui-kit 在 wait() 时将本组件 waker 注入 heartbeat 的订阅表。
     let _heartbeat_val = *_heartbeat.read();
+    // `PERI_RENDER_TIMING` 诊断：AppShell 每次整树 update/draw 各计一次。
+    hooks.use_hook(|| FrameCounterHook);
 
     // [§12 / Q5] NO_COLOR 根级单点：整帧绘制完成后一次性剥离颜色，覆盖所有
     // surface（消息区、SubAgent 面板、弹窗）。能力位在这里订阅，hook 内部

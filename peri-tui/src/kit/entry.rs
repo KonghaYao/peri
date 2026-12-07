@@ -38,7 +38,27 @@ use ratatui_kit::crossterm::event::EnableMouseCapture;
 use ratatui_kit::crossterm::execute;
 use ratatui_kit::prelude::*;
 
-/// One clock drives foreground work and the currently visible running child transcript.
+/// 动画心跳的输入。`loading` 单独不够：spinner 滚出视口时重绘纯浪费。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AnimationGate {
+    pub loading: bool,
+    /// MessageArea 本帧确认 footer spinner（loading 行）在视口内。
+    pub footer_visible: bool,
+    /// SubAgentDetail 面板正在显示 running 子代理动画。
+    pub subagent_detail_visible: bool,
+    /// Plugin Discover 搜索框光标闪烁在屏。
+    pub plugin_search_cursor_visible: bool,
+}
+
+/// 是否需要在当前 100ms 帧唤醒整树重绘。纯函数，由心跳任务提供状态。
+pub(crate) fn should_tick_animation(gate: AnimationGate) -> bool {
+    (gate.loading && gate.footer_visible)
+        || gate.subagent_detail_visible
+        || gate.plugin_search_cursor_visible
+}
+
+/// 100ms 动画时钟：仅当 spinner / 子代理详情 / 插件搜索光标真的在屏时写
+/// `RENDER_HEARTBEAT`。空闲或动画滚出视口不写，避免无意义的整树重绘。
 pub(crate) fn spawn_render_heartbeat(shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut active_since: Option<Instant> = None;
@@ -47,12 +67,19 @@ pub(crate) fn spawn_render_heartbeat(shutdown: CancellationToken) -> tokio::task
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = peri_time::sleep(std::time::Duration::from_millis(100)) => {
-                    let foreground = atoms::ACP_STATE.state().read().is_loading;
-                    if foreground || crate::kit::panels::subagent_detail::animation_visible() {
+                    let loading = atoms::ACP_STATE.state().read().is_loading;
+                    let gate = AnimationGate {
+                        loading,
+                        footer_visible: crate::kit::message_area::footer_animation_visible(),
+                        subagent_detail_visible: crate::kit::panels::subagent_detail::animation_visible(),
+                        plugin_search_cursor_visible: crate::kit::panels::plugin::search_cursor_visible(),
+                    };
+                    if should_tick_animation(gate) {
                         let since = *active_since.get_or_insert_with(peri_time::monotonic_now);
                         let frame = peri_time::elapsed_since(since).as_millis() / 100;
                         if last_frame != Some(frame) {
                             last_frame = Some(frame);
+                            crate::kit::render_counters::record_animation_heartbeat();
                             atoms::RENDER_HEARTBEAT.set(atoms::RENDER_HEARTBEAT.get().wrapping_add(1));
                         }
                     } else {
@@ -339,16 +366,17 @@ pub async fn run_kit_fullscreen(
         });
     }
 
-    // 3b. 渲染心跳任务——每 5 秒写一次 RENDER_HEARTBEAT atom，
-    //     确保 ratatui-kit render loop 的 `futures::select` 周期性唤醒。
-    //     即使终端窗口切换导致 EventStream 阻塞，心跳也能在 5 秒内恢复渲染。
+    // 3b. 渲染看门狗——只在极低频写一次 RENDER_HEARTBEAT，兜底「EventStream 在
+    //     终端切走后永久阻塞」的终端。正常空闲不写：FocusGained/Resize 是非鼠标
+    //     事件，ratatui-kit 渲染循环对它们无条件重绘，切回终端/改尺寸无需心跳。
     {
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
-                    _ = peri_time::sleep(std::time::Duration::from_secs(5)) => {
+                    _ = peri_time::sleep(std::time::Duration::from_secs(30)) => {
+                        crate::kit::render_counters::record_watchdog_heartbeat();
                         atoms::RENDER_HEARTBEAT.set(
                             atoms::RENDER_HEARTBEAT.get().wrapping_add(1)
                         );
@@ -357,6 +385,8 @@ pub async fn run_kit_fullscreen(
             }
         });
     }
+
+    let _render_counter_reporter = crate::kit::render_counters::spawn_reporter(shutdown.clone());
 
     let _heartbeat = spawn_render_heartbeat(shutdown.clone());
 
@@ -891,3 +921,7 @@ fn build_snapshot_source(
 #[cfg(test)]
 #[path = "entry_setup_test.rs"]
 mod setup_tests;
+
+#[cfg(test)]
+#[path = "entry_animation_gate_test.rs"]
+mod animation_gate_tests;
