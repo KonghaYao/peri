@@ -167,7 +167,7 @@ Vault 路由在 `error` 内额外投影 `type`（`authentication_error` / `inval
 Vault 路由先过 `auth::guard` 的 Beta 门禁：缺失、重复或值不符的 `OpenAI-Beta` 返回
 `400 unsupported_beta`，**先于**「部署是否启用 Vault」的判定。通过门禁后，未启用 Vault 的部署
 才返回 `503 vaults_disabled`（Vault 信封，`type: "api_error"`）。`503 registry_unavailable`
-属于注册表路由，不适用于 Vault 路由。
+来自需要 `registry` 的路径（注册表路由、创建会话等），不适用于 Vault 路由。
 
 ### 2.6 分页
 
@@ -315,10 +315,10 @@ curl -N "$BASE/v1/agents/sessions/agent-demo-01/events?afterSeq=0" \
   （`peri-swarm/src/domain/cursor.rs` 的 `Cursor::reconcile_events`、
   `peri-swarm/src/domain/error.rs` 的 `SwarmError::conflicting_cursor`）。
 - 全都不给 = Tail：不读历史，只收订阅之后的实时帧。
-- `after` 等于或超过末尾时没有持久 item 可补；若游标处存在上一 turn，服务端仍会**先重发该
-  turn 的终态**（`turn.completed` + `session.idle`，失败 turn 为 `turn.failed` + `error` +
-  `session.failed`；事件 id 与首次相同，空窗口也会重发），随后新到达的持久 item、实时 delta、
-  `turn` 与官方帧照常推送。客户端应按事件 id 去重，不要把旧终态当作新 turn
+- `after` 等于或超过末尾时没有持久 item 可补；若游标处存在**已结束的**上一 turn，服务端仍会
+  **先重发该 turn 的终态**（`turn.completed` + `session.idle`，失败 turn 为 `turn.failed` +
+  `error` + `session.failed`；事件 id 与首次相同，空窗口也会重发），随后新到达的持久 item、
+  实时 delta、`turn` 与官方帧照常推送。客户端应按事件 id 去重，不要把旧终态当作新 turn
   （`peri-swarm/src/service/replay.rs` 的 `seed_for` / `push_terminal`）。用客户端超时或
   `items.list` 收尾，不要等待流自行关闭。
 
