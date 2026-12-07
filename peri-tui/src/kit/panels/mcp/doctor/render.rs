@@ -5,26 +5,39 @@ use peri_theme::theme::ThemeDefinition;
 use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
 use ratatui_kit::ratatui::text::Span;
+use unicode_width::UnicodeWidthStr;
 
 use super::state::{DoctorFilter, DoctorState, VisibleRow};
 use crate::i18n;
 
-/// 固定头部行数：页签、汇总、空行。
-pub(super) const HEADER_ROWS: usize = 3;
+/// 固定头部行数：页签、汇总、表头、空行。
+pub(super) const HEADER_ROWS: usize = 4;
 /// 底部固定行数：空行 + 提示。
 pub(super) const FOOTER_ROWS: usize = 2;
 /// 底部固定行数（带反馈）：空行 + 反馈 + 空行 + 提示。
 pub(super) const FOOTER_ROWS_WITH_FEEDBACK: usize = 4;
 
-fn status_label(status: DiagnosticStatus) -> String {
-    let key = match status {
-        DiagnosticStatus::Pass => "panel-mcp-doctor-status-pass",
-        DiagnosticStatus::Warn => "panel-mcp-doctor-status-warn",
-        DiagnosticStatus::Fail => "panel-mcp-doctor-status-fail",
-        DiagnosticStatus::Unknown => "panel-mcp-doctor-status-unknown",
-        DiagnosticStatus::Skip => "panel-mcp-doctor-status-skip",
-    };
-    i18n::tr(key)
+/// 状态列宽：emoji 2 格 + 阻塞标记 1 格。
+const STATUS_CELL_WIDTH: usize = 3;
+/// 检查项列起点：空格 + 光标 + 空格 + 状态列 + 分隔。
+const TREE_COL_START: usize = 1 + 1 + 1 + STATUS_CELL_WIDTH + 1;
+
+fn status_icon(status: DiagnosticStatus) -> &'static str {
+    match status {
+        DiagnosticStatus::Pass => "✅",
+        DiagnosticStatus::Warn => "⚠️",
+        DiagnosticStatus::Fail => "❌",
+        DiagnosticStatus::Unknown => "❓",
+        DiagnosticStatus::Skip => "⏭️",
+    }
+}
+
+/// 状态单元格定宽：emoji 宽度因字体而异，按显示宽度补空格；阻塞标记占最后一格。
+fn status_cell(status: DiagnosticStatus, blocking: bool) -> String {
+    let icon = status_icon(status);
+    let pad = 2usize.saturating_sub(UnicodeWidthStr::width(icon));
+    let flag = if blocking { '!' } else { ' ' };
+    format!("{icon}{}{flag}", " ".repeat(pad))
 }
 
 /// 根行必须带实例名：同一 scope/transport 的两个实例摘要完全相同，
@@ -73,6 +86,16 @@ pub(crate) fn render_doctor(
         ),
         Span::styled(format!("  ·  {filter_label}"), dim),
     ]));
+    // 表头与行前缀共用 TREE_COL_START：状态列定宽，检查项列从同一列开始。
+    let status_head = i18n::tr("panel-mcp-doctor-col-status");
+    let item_head = i18n::tr("panel-mcp-doctor-col-item");
+    let pad = TREE_COL_START
+        .saturating_sub(UnicodeWidthStr::width(status_head.as_str()))
+        .max(1);
+    header.push(Line::from(vec![
+        Span::styled(status_head, dim),
+        Span::styled(format!("{}{item_head}", " ".repeat(pad)), dim),
+    ]));
     header.push(Line::from(""));
 
     if doctor.loading {
@@ -102,13 +125,10 @@ pub(crate) fn render_doctor(
                 DiagnosticStatus::Unknown | DiagnosticStatus::Skip => muted,
             };
             let name_style = if selected { title } else { primary };
-            let blocking = if row.blocking { " !" } else { "" };
             body.push(Line::from(vec![
-                Span::styled(format!(" {cursor} {indent}{marker} "), title),
-                Span::styled(
-                    format!("{}{blocking} ", status_label(row.status)),
-                    status_style,
-                ),
+                Span::styled(format!(" {cursor} "), title),
+                Span::styled(status_cell(row.status, row.blocking), status_style),
+                Span::styled(format!(" {indent}{marker} "), title),
                 Span::styled(row_label(row), name_style),
             ]));
         }
@@ -155,5 +175,27 @@ mod tests {
         // 子行已由缩进归属父实例，不再重复实例名。
         let child = row(1, Some("alpha"), "env.TOKEN is set");
         assert_eq!(row_label(&child), "env.TOKEN is set");
+    }
+
+    #[test]
+    fn status_cells_keep_a_fixed_column_width() {
+        for status in [
+            DiagnosticStatus::Pass,
+            DiagnosticStatus::Warn,
+            DiagnosticStatus::Fail,
+            DiagnosticStatus::Unknown,
+            DiagnosticStatus::Skip,
+        ] {
+            assert_eq!(
+                UnicodeWidthStr::width(status_cell(status, false).as_str()),
+                STATUS_CELL_WIDTH,
+                "{status:?}"
+            );
+            assert_eq!(
+                UnicodeWidthStr::width(status_cell(status, true).as_str()),
+                STATUS_CELL_WIDTH,
+                "blocking {status:?}"
+            );
+        }
     }
 }

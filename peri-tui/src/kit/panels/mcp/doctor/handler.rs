@@ -185,7 +185,7 @@ mod tests {
         x: 2,
         y: 5,
         width: 60,
-        height: 10,
+        height: 11,
     };
 
     fn mouse(row: u16) -> MouseEvent {
