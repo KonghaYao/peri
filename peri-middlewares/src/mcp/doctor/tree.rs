@@ -105,21 +105,34 @@ impl DiagnosticNode {
     }
 }
 
-fn aggregate_status(children: &[DiagnosticNode]) -> DiagnosticStatus {
+/// 聚合子节点状态。
+///
+/// `Unknown` 表示「本轮没查」，不能盖过已经确认的 `Pass`——否则静态模式下
+/// 每个实例都会因为连接/下载未探测而显示未知。`Skip` 仍优先于 `Pass`，
+/// 表示整组检查未完成（例如实例被禁用）。
+pub(super) fn aggregate_status(children: &[DiagnosticNode]) -> DiagnosticStatus {
     if children.iter().any(|c| c.status == DiagnosticStatus::Fail) {
         return DiagnosticStatus::Fail;
     }
     if children.iter().any(|c| c.status == DiagnosticStatus::Warn) {
         return DiagnosticStatus::Warn;
     }
-    if children.iter().any(|c| c.status == DiagnosticStatus::Unknown) {
+    let has_pass = children.iter().any(|c| c.status == DiagnosticStatus::Pass);
+    let has_skip = children.iter().any(|c| c.status == DiagnosticStatus::Skip);
+    if has_pass {
+        return if has_skip {
+            DiagnosticStatus::Skip
+        } else {
+            DiagnosticStatus::Pass
+        };
+    }
+    if children
+        .iter()
+        .any(|c| c.status == DiagnosticStatus::Unknown)
+    {
         return DiagnosticStatus::Unknown;
     }
-    if children.iter().any(|c| c.status == DiagnosticStatus::Skip)
-        && children
-            .iter()
-            .all(|c| matches!(c.status, DiagnosticStatus::Skip | DiagnosticStatus::Pass))
-    {
+    if has_skip {
         return DiagnosticStatus::Skip;
     }
     DiagnosticStatus::Pass
@@ -153,4 +166,70 @@ impl DiagnosticReport {
 
 fn node_has_blocking(node: &DiagnosticNode) -> bool {
     node.blocking || node.children.iter().any(node_has_blocking)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(status: DiagnosticStatus) -> DiagnosticNode {
+        DiagnosticNode::leaf(
+            "check",
+            Some("alpha"),
+            None,
+            status,
+            false,
+            "message",
+            None,
+            "now",
+            DiagnosticMode::Static,
+        )
+    }
+
+    #[test]
+    fn unknown_does_not_mask_confirmed_pass() {
+        let children = [
+            node(DiagnosticStatus::Pass),
+            node(DiagnosticStatus::Unknown),
+        ];
+        assert_eq!(aggregate_status(&children), DiagnosticStatus::Pass);
+    }
+
+    #[test]
+    fn skip_still_marks_group_incomplete() {
+        let children = [
+            node(DiagnosticStatus::Pass),
+            node(DiagnosticStatus::Skip),
+            node(DiagnosticStatus::Unknown),
+        ];
+        assert_eq!(aggregate_status(&children), DiagnosticStatus::Skip);
+    }
+
+    #[test]
+    fn unknown_only_group_stays_unknown() {
+        assert_eq!(
+            aggregate_status(&[node(DiagnosticStatus::Unknown)]),
+            DiagnosticStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn fail_and_warn_still_dominate() {
+        assert_eq!(
+            aggregate_status(&[
+                node(DiagnosticStatus::Fail),
+                node(DiagnosticStatus::Pass),
+                node(DiagnosticStatus::Unknown),
+            ]),
+            DiagnosticStatus::Fail
+        );
+        assert_eq!(
+            aggregate_status(&[
+                node(DiagnosticStatus::Warn),
+                node(DiagnosticStatus::Pass),
+                node(DiagnosticStatus::Unknown),
+            ]),
+            DiagnosticStatus::Warn
+        );
+    }
 }

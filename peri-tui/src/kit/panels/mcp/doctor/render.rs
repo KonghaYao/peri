@@ -6,11 +6,15 @@ use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
 use ratatui_kit::ratatui::text::Span;
 
-use super::state::{DoctorFilter, DoctorState};
+use super::state::{DoctorFilter, DoctorState, VisibleRow};
 use crate::i18n;
 
-/// 树主体在 ScrollView 内容里的起始行：页签、汇总、空行各占 1 行。
-pub(super) const TREE_START_ROW: usize = 3;
+/// 固定头部行数：页签、汇总、空行。
+pub(super) const HEADER_ROWS: usize = 3;
+/// 底部固定行数：空行 + 提示。
+pub(super) const FOOTER_ROWS: usize = 2;
+/// 底部固定行数（带反馈）：空行 + 反馈 + 空行 + 提示。
+pub(super) const FOOTER_ROWS_WITH_FEEDBACK: usize = 4;
 
 fn status_label(status: DiagnosticStatus) -> String {
     let key = match status {
@@ -23,8 +27,19 @@ fn status_label(status: DiagnosticStatus) -> String {
     i18n::tr(key)
 }
 
+/// 根行必须带实例名：同一 scope/transport 的两个实例摘要完全相同，
+/// 只显示 message 会看起来像重复行。
+fn row_label(row: &VisibleRow) -> String {
+    match (row.depth, row.instance.as_deref()) {
+        (0, Some(instance)) => format!("{instance}  {}", row.message),
+        _ => row.message.clone(),
+    }
+}
+
 pub(crate) fn render_doctor(
-    lines: &mut Vec<Line<'static>>,
+    header: &mut Vec<Line<'static>>,
+    body: &mut Vec<Line<'static>>,
+    footer: &mut Vec<Line<'static>>,
     doctor: &DoctorState,
     theme: &ThemeDefinition,
 ) {
@@ -40,7 +55,7 @@ pub(crate) fn render_doctor(
         DoctorFilter::All => i18n::tr("panel-mcp-doctor-filter-all"),
         DoctorFilter::Problems => i18n::tr("panel-mcp-doctor-filter-problems"),
     };
-    lines.push(Line::from(vec![
+    header.push(Line::from(vec![
         Span::styled(i18n::tr("panel-mcp-doctor-summary"), muted),
         Span::styled(
             i18n::tr_args(
@@ -58,14 +73,14 @@ pub(crate) fn render_doctor(
         ),
         Span::styled(format!("  ·  {filter_label}"), dim),
     ]));
-    lines.push(Line::from(""));
+    header.push(Line::from(""));
 
     if doctor.loading {
-        lines.push(Line::from(i18n::tr("panel-mcp-doctor-loading")).style(muted));
+        body.push(Line::from(i18n::tr("panel-mcp-doctor-loading")).style(muted));
     } else if doctor.report.is_none() {
-        lines.push(Line::from(i18n::tr("panel-mcp-doctor-empty")).style(muted));
+        body.push(Line::from(i18n::tr("panel-mcp-doctor-empty")).style(muted));
     } else if doctor.visible.is_empty() {
-        lines.push(Line::from(i18n::tr("panel-mcp-doctor-no-rows")).style(muted));
+        body.push(Line::from(i18n::tr("panel-mcp-doctor-no-rows")).style(muted));
     } else {
         for (i, row) in doctor.visible.iter().enumerate() {
             let selected = i == doctor.selected;
@@ -88,21 +103,57 @@ pub(crate) fn render_doctor(
             };
             let name_style = if selected { title } else { primary };
             let blocking = if row.blocking { " !" } else { "" };
-            lines.push(Line::from(vec![
+            body.push(Line::from(vec![
                 Span::styled(format!(" {cursor} {indent}{marker} "), title),
                 Span::styled(
                     format!("{}{blocking} ", status_label(row.status)),
                     status_style,
                 ),
-                Span::styled(row.message.clone(), name_style),
+                Span::styled(row_label(row), name_style),
             ]));
         }
     }
 
     if let Some(feedback) = doctor.feedback.as_ref() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(feedback.clone()).style(warning));
+        footer.push(Line::from(""));
+        footer.push(Line::from(feedback.clone()).style(warning));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(i18n::tr("panel-mcp-doctor-hint")).style(dim));
+    footer.push(Line::from(""));
+    footer.push(Line::from(i18n::tr("panel-mcp-doctor-hint")).style(dim));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(depth: usize, instance: Option<&str>, message: &str) -> VisibleRow {
+        VisibleRow {
+            id: "id".into(),
+            instance: instance.map(str::to_string),
+            depth,
+            message: message.into(),
+            status: DiagnosticStatus::Pass,
+            blocking: false,
+            has_children: depth == 0,
+        }
+    }
+
+    #[test]
+    fn root_rows_with_same_summary_stay_distinguishable() {
+        let alpha = row(
+            0,
+            Some("alpha"),
+            "global · streamable-http · dependencies ok (static)",
+        );
+        let beta = row(
+            0,
+            Some("beta"),
+            "global · streamable-http · dependencies ok (static)",
+        );
+        assert_ne!(row_label(&alpha), row_label(&beta));
+        assert!(row_label(&alpha).starts_with("alpha"));
+        // 子行已由缩进归属父实例，不再重复实例名。
+        let child = row(1, Some("alpha"), "env.TOKEN is set");
+        assert_eq!(row_label(&child), "env.TOKEN is set");
+    }
 }

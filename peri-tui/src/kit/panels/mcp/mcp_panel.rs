@@ -251,7 +251,9 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     let sel = *selected.read();
     let current_tab = *active_tab.read();
-    let mut lines: Vec<Line<'_>> = Vec::new();
+    let mut header: Vec<Line<'static>> = Vec::new();
+    let mut body: Vec<Line<'static>> = Vec::new();
+    let mut footer: Vec<Line<'static>> = Vec::new();
 
     // ── tab bar ──
     {
@@ -269,13 +271,25 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             };
             tab_spans.push(Span::styled(format!("  {label}  "), style));
         }
-        lines.push(Line::from(tab_spans));
+        header.push(Line::from(tab_spans));
     }
 
     if current_tab == McpViewTab::Market {
-        market::render_market(&mut lines, &market.read(), &theme_def.read());
+        market::render_market(
+            &mut header,
+            &mut body,
+            &mut footer,
+            &market.read(),
+            &theme_def.read(),
+        );
     } else if current_tab == McpViewTab::Doctor {
-        doctor::render_doctor(&mut lines, &doctor.read(), &theme_def.read());
+        doctor::render_doctor(
+            &mut header,
+            &mut body,
+            &mut footer,
+            &doctor.read(),
+            &theme_def.read(),
+        );
     } else if *view.read() == McpView::Detail {
         // ── 详情视图（OAuth 授权入口）──
         if let Some(summary) = detail_server(&servers, detail_key.read().as_deref()) {
@@ -301,8 +315,7 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             if let Some(message) = control.read().message(&summary.name) {
                 detail_lines.push(Line::from(message).fg(theme_def.read().semantic.status.warning));
             }
-            // 保留页签栏，再拼详情（build_detail_lines 从标题起算）。
-            lines.extend(detail_lines);
+            body.extend(detail_lines);
         }
     } else {
         // ── 列表视图 ──
@@ -315,7 +328,7 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             crate::kit::atoms::McpInitPhase::Ready => i18n::tr("panel-mcp-phase-ready"),
             crate::kit::atoms::McpInitPhase::Failed => i18n::tr("panel-mcp-phase-failed"),
         };
-        lines.push(Line::from(vec![
+        header.push(Line::from(vec![
             Span::styled(
                 i18n::tr("panel-mcp-pool-label"),
                 Style::new().fg(theme_def.read().semantic.text.muted),
@@ -340,14 +353,14 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 Style::new().fg(theme_def.read().semantic.text.primary),
             ),
         ]));
-        lines.push(Line::from(""));
+        header.push(Line::from(""));
 
         if servers.is_empty() {
-            lines.push(Line::from(vec![Span::styled(
+            body.push(Line::from(vec![Span::styled(
                 i18n::tr("panel-mcp-empty"),
                 Style::new().fg(theme_def.read().semantic.text.muted),
             )]));
-            lines.push(Line::from(vec![Span::styled(
+            body.push(Line::from(vec![Span::styled(
                 i18n::tr("panel-mcp-empty-hint"),
                 Style::new().fg(theme_def.read().semantic.text.muted),
             )]));
@@ -381,7 +394,7 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     Span::styled(format!("  {}", status_icon), Style::new().fg(status_color)),
                     Span::styled(format!(" {}", s.status), Style::new().fg(status_color)),
                 ];
-                lines.push(Line::from(status_spans));
+                body.push(Line::from(status_spans));
 
                 let mut detail_spans = vec![Span::styled(
                     i18n::tr_args(
@@ -411,34 +424,42 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         Style::new().fg(theme_def.read().semantic.text.dim),
                     ));
                 }
-                lines.push(Line::from(detail_spans));
+                body.push(Line::from(detail_spans));
             }
         }
 
-        lines.push(Line::from(""));
+        footer.push(Line::from(""));
         // 底部提示统一为列表进入详情；授权只能在详情页显式选择按钮后触发。
-        lines.push(
+        footer.push(
             Line::from(i18n::tr("panel-mcp-list-hint")).fg(theme_def.read().semantic.text.dim),
         );
     }
 
     if let Some(error) = projection_error.read().as_ref() {
-        lines.push(Line::styled(
+        footer.push(Line::styled(
             error.clone(),
             Style::new().fg(theme_def.read().semantic.status.warning),
         ));
     }
-    // 内容行数即滚动缓冲区高度：Paragraph 不换行（长行由面板裁切），每行恰占
-    // 1 个视觉行。必须显式传给 `View`——ScrollView 按子节点约束推导内容高度，
-    // 而 `Text` 默认 `Constraint::Percentage(100)` 会与视口等高，内容永不溢出，
-    // 渲染期把外部滚动偏移钳回 0（滚轮因此完全失效）。
-    let content_height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-    let content = Paragraph::new(ratatui::text::Text::from(lines));
+
+    // 只有中间的 body 进入 ScrollView；页签/摘要/提示固定，滚轮不会把它们带出屏幕。
+    let header_height = u16::try_from(header.len()).unwrap_or(u16::MAX);
+    let body_height = u16::try_from(body.len()).unwrap_or(u16::MAX);
+    let footer_height = u16::try_from(footer.len()).unwrap_or(u16::MAX);
+    let header_content = Paragraph::new(ratatui::text::Text::from(header));
+    let body_content = Paragraph::new(ratatui::text::Text::from(body));
+    let footer_content = Paragraph::new(ratatui::text::Text::from(footer));
 
     // 面板滚轮仲裁注册（每帧覆盖写入；区域与列表命中同源，首帧未测量时为 0 尺寸）
     crate::kit::panel_scroll::register_panel_scroll(PanelKind::Mcp, area.unwrap_or_default(), sv);
 
     panel_shell!(PanelKind::Mcp, {
+            View(
+                width: Constraint::Fill(1),
+                height: Constraint::Length(header_height),
+            ) {
+                Text(text: header_content)
+            }
             ScrollView(
                 scrollbars: crate::kit::panel_registry::clean_scrollbars(),
                 state: Some(sv),
@@ -447,10 +468,16 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             ) {
                 View(
                     width: Constraint::Fill(1),
-                    height: Constraint::Length(content_height),
+                    height: Constraint::Length(body_height),
                 ) {
-                    Text(text: content)
+                    Text(text: body_content)
                 }
+            }
+            View(
+                width: Constraint::Fill(1),
+                height: Constraint::Length(footer_height),
+            ) {
+                Text(text: footer_content)
             }
     })
 }
@@ -491,7 +518,7 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
         }
 
         if *ctx.active_tab.read() == McpViewTab::Market {
-            return market::handle_market_event(event, ctx.area, ctx.market);
+            return market::handle_market_event(event, ctx.area, ctx.sv, ctx.market);
         }
         if *ctx.active_tab.read() == McpViewTab::Doctor {
             return doctor::handle_doctor_event(
@@ -605,7 +632,7 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
     }
 
     if *ctx.active_tab.read() == McpViewTab::Market {
-        return market::handle_market_event(event, ctx.area, ctx.market);
+        return market::handle_market_event(event, ctx.area, ctx.sv, ctx.market);
     }
     if *ctx.active_tab.read() == McpViewTab::Doctor {
         return doctor::handle_doctor_event(

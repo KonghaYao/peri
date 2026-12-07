@@ -5,7 +5,7 @@ use ratatui_kit::crossterm::event::{Event, KeyCode, KeyEventKind};
 use ratatui_kit::prelude::{EventResult, State};
 use ratatui_kit::ratatui::layout::Rect;
 
-use super::render::TREE_START_ROW;
+use super::render::{FOOTER_ROWS, FOOTER_ROWS_WITH_FEEDBACK, HEADER_ROWS};
 use super::run::{dispatch_deep, dispatch_recheck};
 use super::state::DoctorState;
 use crate::kit::atoms::McpViewTab;
@@ -37,9 +37,16 @@ pub(crate) fn handle_doctor_event(
         if !peri_tui_components::panel_mouse::is_scrollbar_column(mouse, area) {
             // 先把偏移与行数取成局部值：read guard 若活到 if-let 块内，下面的
             // doctor.write()/sv.write() 会自锁——点击诊断项会直接卡死。
-            let scroll_start = sv.read().offset().y as usize;
-            let item_count = doctor.read().visible.len();
-            if let Some(idx) = doctor_row_at(mouse, area, scroll_start, item_count) {
+            let (scroll_start, item_count, footer_rows) = {
+                let state = doctor.read();
+                (
+                    sv.read().offset().y as usize,
+                    state.visible.len(),
+                    footer_rows(state.feedback.is_some()),
+                )
+            };
+            let viewport = body_viewport(area, footer_rows);
+            if let Some(idx) = doctor_row_at(mouse, area, scroll_start, viewport, item_count) {
                 doctor.write().selected = idx;
                 doctor.write().toggle_expand();
                 sync_viewport(sv, Some(area), doctor);
@@ -113,26 +120,45 @@ pub(crate) fn handle_doctor_event(
     EventResult::Consumed
 }
 
-/// 鼠标内容行 → 诊断树行号。
+/// 底部固定行数：提示恒在，有反馈时多两行。
+fn footer_rows(with_feedback: bool) -> usize {
+    if with_feedback {
+        FOOTER_ROWS_WITH_FEEDBACK
+    } else {
+        FOOTER_ROWS
+    }
+}
+
+/// body 视口行数：内容区扣除上下边框、固定 header 与 footer。
+fn body_viewport(area: Rect, footer_rows: usize) -> usize {
+    usize::from(area.height)
+        .saturating_sub(2)
+        .saturating_sub(HEADER_ROWS)
+        .saturating_sub(footer_rows)
+}
+
+/// 鼠标屏幕行 → 诊断树行号。
 ///
-/// 页签/汇总/空行不参与命中；`scroll_start` 是 ScrollView 的行偏移，
-/// 与渲染同源，滚动后点击不会错位到别的实例。
+/// header/footer 固定在 ScrollView 之外，不参与命中；`scroll_start` 是 body
+/// 内的行偏移，与 ScrollView 同源，滚动后点击不会错位到别的实例。
 fn doctor_row_at(
     mouse: &ratatui_kit::crossterm::event::MouseEvent,
     area: Rect,
     scroll_start: usize,
+    viewport: usize,
     item_count: usize,
 ) -> Option<usize> {
-    let row = mouse.row.saturating_sub(area.y).saturating_sub(1) as usize;
-    if row >= area.height.saturating_sub(2) as usize {
+    let content_row = mouse.row.saturating_sub(area.y).saturating_sub(1) as usize;
+    let in_body = content_row.checked_sub(HEADER_ROWS)?;
+    if in_body >= viewport {
         return None;
     }
-    let idx = (scroll_start + row).checked_sub(TREE_START_ROW)?;
+    let idx = scroll_start + in_body;
     (idx < item_count).then_some(idx)
 }
 
-/// 键盘移动后把选中行带回视口。内容高度按实际渲染行数计算，
-/// 尾部反馈行不占树行号。
+/// 键盘移动后把选中行带回视口。只有树本身在 ScrollView 内滚动，
+/// 视口高度按固定 header/footer 扣除。
 fn sync_viewport(sv: State<ScrollViewState>, area: Option<Rect>, doctor: State<DoctorState>) {
     let Some(area) = area else {
         return;
@@ -141,14 +167,11 @@ fn sync_viewport(sv: State<ScrollViewState>, area: Option<Rect>, doctor: State<D
     if state.visible.is_empty() {
         return;
     }
-    let tree_rows = state.visible.len();
-    let footer_rows = if state.feedback.is_some() { 4 } else { 2 };
-    let total = TREE_START_ROW + tree_rows + footer_rows;
-    let viewport = area.height.saturating_sub(2) as usize;
+    let viewport = body_viewport(area, footer_rows(state.feedback.is_some()));
     keep_selection_visible(
         &mut sv.write(),
-        TREE_START_ROW + state.selected,
-        total,
+        state.selected,
+        state.visible.len(),
         viewport,
     );
 }
@@ -176,23 +199,49 @@ mod tests {
 
     #[test]
     fn mouse_hit_maps_scroll_offset_to_tree_row() {
-        // 屏幕行 = 边框 1 行 + 内容视觉行；树从内容第 3 行开始。
-        assert_eq!(doctor_row_at(&mouse(AREA.y + 1 + 3), AREA, 0, 10), Some(0));
-        assert_eq!(doctor_row_at(&mouse(AREA.y + 1 + 3), AREA, 4, 10), Some(4));
+        // 内容第 HEADER_ROWS 行是树的第一行；滚动偏移加回后命中对应实例。
+        let viewport = body_viewport(AREA, FOOTER_ROWS);
+        assert_eq!(viewport, 3);
+        assert_eq!(
+            doctor_row_at(
+                &mouse(AREA.y + 1 + HEADER_ROWS as u16),
+                AREA,
+                0,
+                viewport,
+                10
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            doctor_row_at(
+                &mouse(AREA.y + 1 + HEADER_ROWS as u16),
+                AREA,
+                4,
+                viewport,
+                10
+            ),
+            Some(4)
+        );
     }
 
     #[test]
     fn mouse_hit_ignores_header_footer_and_border() {
-        for visual in 0..TREE_START_ROW {
+        let viewport = body_viewport(AREA, FOOTER_ROWS);
+        for visual in 0..HEADER_ROWS {
             assert_eq!(
-                doctor_row_at(&mouse(AREA.y + 1 + visual as u16), AREA, 0, 10),
+                doctor_row_at(&mouse(AREA.y + 1 + visual as u16), AREA, 0, viewport, 10),
                 None
             );
         }
-        // 树只有 3 行时，footer 行按内容行号落空；底部边框同样不可点。
-        assert_eq!(doctor_row_at(&mouse(AREA.y + 1 + 6), AREA, 0, 3), None);
+        // footer 固定在 body 视口之外，即使树还有更多行也不可点。
+        let footer_row = AREA.y + 1 + HEADER_ROWS as u16 + viewport as u16;
         assert_eq!(
-            doctor_row_at(&mouse(AREA.y + 1 + AREA.height - 2), AREA, 0, 10),
+            doctor_row_at(&mouse(footer_row), AREA, 0, viewport, 10),
+            None
+        );
+        // 底部边框同样不可点。
+        assert_eq!(
+            doctor_row_at(&mouse(AREA.y + AREA.height - 1), AREA, 0, viewport, 10),
             None
         );
     }

@@ -10,7 +10,7 @@ use super::admission::ordinary_skip_reason;
 use super::deps::{scope_from_source, EnvPresence, ProcessEnv};
 use super::static_diag::diagnose_instance_static;
 use super::tree::{
-    DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticStatus,
+    aggregate_status, DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticStatus,
 };
 use crate::mcp::client::{ClientStatus, McpClientPool};
 
@@ -197,23 +197,8 @@ pub async fn diagnose_deep(
             .push(deep_connection_node(name, config, env, probe, &observed_at).await);
         // 重新聚合
         let blocking = root.children.iter().any(|c| c.blocking);
-        let status = if root.children.iter().any(|c| c.status == DiagnosticStatus::Fail) {
-            DiagnosticStatus::Fail
-        } else if root.children.iter().any(|c| c.status == DiagnosticStatus::Warn) {
-            DiagnosticStatus::Warn
-        } else if root
-            .children
-            .iter()
-            .any(|c| c.status == DiagnosticStatus::Unknown)
-        {
-            DiagnosticStatus::Unknown
-        } else if root.children.iter().any(|c| c.status == DiagnosticStatus::Skip) {
-            DiagnosticStatus::Skip
-        } else {
-            DiagnosticStatus::Pass
-        };
+        root.status = aggregate_status(&root.children);
         root.blocking = blocking;
-        root.status = status;
         roots.push(root);
     }
 

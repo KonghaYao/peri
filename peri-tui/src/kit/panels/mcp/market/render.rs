@@ -8,8 +8,19 @@ use ratatui_kit::ratatui::text::Span;
 use super::state::{MarketDetailAction, MarketFetchStatus, MarketState};
 use crate::i18n;
 
+/// 列表页固定头部行数：页签、来源、搜索、空行。
+pub(super) const HEADER_ROWS: usize = 4;
+/// 底部固定行数：空行 + 提示。
+pub(super) const FOOTER_ROWS: usize = 2;
+/// 底部固定行数（带反馈）：空行 + 反馈 + 空行 + 提示。
+pub(super) const FOOTER_ROWS_WITH_FEEDBACK: usize = 4;
+/// 每个市场条目的渲染行数。
+pub(super) const ITEM_ROWS: usize = 2;
+
 pub(crate) fn render_market(
-    lines: &mut Vec<Line<'static>>,
+    header: &mut Vec<Line<'static>>,
+    body: &mut Vec<Line<'static>>,
+    footer: &mut Vec<Line<'static>>,
     market: &MarketState,
     theme: &ThemeDefinition,
 ) {
@@ -21,9 +32,10 @@ pub(crate) fn render_market(
     let error = Style::new().fg(theme.semantic.status.error);
 
     if let Some(detail) = market.detail.as_ref() {
-        render_detail(lines, detail, market.submitting, theme);
+        render_detail(body, detail, market.submitting, theme);
         if let Some(feedback) = market.feedback.as_ref() {
-            lines.push(Line::from(feedback.clone()).style(warning));
+            footer.push(Line::from(""));
+            footer.push(Line::from(feedback.clone()).style(warning));
         }
         return;
     }
@@ -37,26 +49,26 @@ pub(crate) fn render_market(
             format!("{alias}{mark} · {url}")
         })
         .unwrap_or_else(|| market.source_alias.clone());
-    lines.push(Line::from(vec![
+    header.push(Line::from(vec![
         Span::styled(i18n::tr("panel-mcp-market-source"), muted),
         Span::styled(source_label, primary),
     ]));
 
     // 搜索行
     let cursor = if market.search_focused { "▌" } else { "" };
-    lines.push(Line::from(vec![
+    header.push(Line::from(vec![
         Span::styled(i18n::tr("panel-mcp-market-search"), muted),
         Span::styled(format!("{}{cursor}", market.editor.text), primary),
     ]));
-    lines.push(Line::from(""));
+    header.push(Line::from(""));
 
     match &market.status {
         MarketFetchStatus::Loading => {
-            lines.push(Line::from(i18n::tr("panel-mcp-market-loading")).style(muted));
+            body.push(Line::from(i18n::tr("panel-mcp-market-loading")).style(muted));
         }
         MarketFetchStatus::Offline(message) => {
-            lines.push(Line::from(i18n::tr("panel-mcp-market-offline")).style(error));
-            lines.push(Line::from(message.clone()).style(dim));
+            body.push(Line::from(i18n::tr("panel-mcp-market-offline")).style(error));
+            body.push(Line::from(message.clone()).style(dim));
         }
         MarketFetchStatus::RateLimited { retry_after } => {
             let text = match retry_after {
@@ -66,16 +78,16 @@ pub(crate) fn render_market(
                 ),
                 None => i18n::tr("panel-mcp-market-rate-limited"),
             };
-            lines.push(Line::from(text).style(warning));
+            body.push(Line::from(text).style(warning));
         }
         MarketFetchStatus::Error(message) => {
-            lines.push(Line::from(message.clone()).style(error));
+            body.push(Line::from(message.clone()).style(error));
         }
         MarketFetchStatus::Idle if market.items.is_empty() && market.fetched_once => {
-            lines.push(Line::from(i18n::tr("panel-mcp-market-empty")).style(muted));
+            body.push(Line::from(i18n::tr("panel-mcp-market-empty")).style(muted));
         }
         MarketFetchStatus::Idle if !market.fetched_once => {
-            lines.push(Line::from(i18n::tr("panel-mcp-market-press-to-browse")).style(muted));
+            body.push(Line::from(i18n::tr("panel-mcp-market-press-to-browse")).style(muted));
         }
         MarketFetchStatus::Idle => {
             for (i, item) in market.items.iter().enumerate() {
@@ -91,7 +103,7 @@ pub(crate) fn render_market(
                     )))
                     .unwrap_or_default();
                 let display = item.title.clone().unwrap_or_else(|| item.name.clone());
-                lines.push(Line::from(vec![
+                body.push(Line::from(vec![
                     Span::styled(format!(" {cursor} "), title),
                     Span::styled(display, style),
                     Span::styled(format!("  v{}", item.version), dim),
@@ -99,24 +111,24 @@ pub(crate) fn render_market(
                 ]));
                 if let Some(description) = item.description.as_ref() {
                     let clipped: String = description.chars().take(72).collect();
-                    lines.push(Line::from(format!("     {clipped}")).style(dim));
+                    body.push(Line::from(format!("     {clipped}")).style(dim));
                 } else {
-                    lines.push(Line::from(""));
+                    body.push(Line::from(""));
                 }
             }
             if market.next_cursor.is_some() {
-                lines.push(Line::from(i18n::tr("panel-mcp-market-more")).style(muted));
+                body.push(Line::from(i18n::tr("panel-mcp-market-more")).style(muted));
             }
         }
     }
 
     if let Some(feedback) = market.feedback.as_ref() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(feedback.clone()).style(warning));
+        footer.push(Line::from(""));
+        footer.push(Line::from(feedback.clone()).style(warning));
     }
 
-    lines.push(Line::from(""));
-    lines.push(Line::from(i18n::tr("panel-mcp-market-hint")).style(dim));
+    footer.push(Line::from(""));
+    footer.push(Line::from(i18n::tr("panel-mcp-market-hint")).style(dim));
 }
 
 fn render_detail(
