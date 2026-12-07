@@ -30,7 +30,8 @@ except ImportError:
     sys.exit(2)
 
 VALID_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-PORT_PAIR = re.compile(r"^([1-9][0-9]*):([1-9][0-9]*)$")
+# Match compose_inventory: any decimal digits, then reject 0 / out-of-range.
+PORT_PAIR = re.compile(r"^([0-9]+):([0-9]+)$")
 
 
 def token_env_for(node_id: str) -> str:
@@ -55,7 +56,7 @@ def parse_local_port(spec: object, node_id: str) -> int:
         )
     local = int(match.group(1))
     remote = int(match.group(2))
-    if local > 65535 or remote > 65535:
+    if local < 1 or remote < 1 or local > 65535 or remote > 65535:
         raise ValueError(f"nodes.{node_id}.ports: TCP port out of range in {spec!r}")
     return local
 
@@ -66,7 +67,9 @@ def main() -> int:
         return 2
     path = Path(sys.argv[1])
     data = yaml.safe_load(path.read_text()) or {}
-    if data.get("version") != 1:
+    version = data.get("version")
+    # Reject bool/float that Python would treat as equal to 1 (compose-nodes is i64).
+    if type(version) is not int or version != 1:
         print("herdr-compose version must be 1", file=sys.stderr)
         return 1
     nodes_map = data.get("nodes") or {}

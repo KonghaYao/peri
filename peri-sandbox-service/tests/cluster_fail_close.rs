@@ -39,11 +39,10 @@ async fn worker_node(State(state): State<WorkerState>) -> Response {
 
 async fn worker_sandbox(
     State(_state): State<WorkerState>,
-    Path(parts): Path<Vec<String>>,
+    Path(path): Path<String>,
     request: Request,
 ) -> Response {
-    let id = parts.first().map(String::as_str).unwrap_or_default();
-    let op = parts.get(1).map(String::as_str).unwrap_or("");
+    let (id, op) = path.split_once('/').unwrap_or((path.as_str(), ""));
     match (request.method(), op) {
         (&Method::PUT, "") => (
             StatusCode::CREATED,

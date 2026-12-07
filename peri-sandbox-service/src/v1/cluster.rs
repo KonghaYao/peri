@@ -393,7 +393,7 @@ impl Controller {
         };
         match self.identify(node).await {
             Ok(identity) => Ok((node, identity)),
-            Err(error) => {
+            Err(error) if error.is_node_unavailable() => {
                 tracing::warn!(
                     sandbox_id = %id,
                     node = %placement.node,
@@ -405,6 +405,8 @@ impl Controller {
                 }
                 Err(closed_after_sticky_loss(kind, method))
             }
+            // Controller-local faults (e.g. sqlite) must stay retryable.
+            Err(error) => Err(Err(error)),
         }
     }
 
@@ -551,8 +553,9 @@ impl Controller {
         let status = response.status();
         if let Some(kind) = kind {
             if status != StatusCode::SERVICE_UNAVAILABLE && status != StatusCode::ACCEPTED {
+                // Do not clear a concurrent fail-close retirement (retired=1).
                 sqlx::query(
-                    "UPDATE placement SET pending=NULL,retired=? WHERE id=? AND sequence=?",
+                    "UPDATE placement SET pending=NULL,retired=? WHERE id=? AND sequence=? AND retired=0",
                 )
                 .bind(kind == "delete" && status == StatusCode::NO_CONTENT)
                 .bind(id)
