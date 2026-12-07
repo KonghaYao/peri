@@ -2,8 +2,11 @@
 
 更新：2026-12-07
 
-`peri-swarm` 是 HTTP 网关 + 进程内 ACP 宿主；路由只依赖 `SwarmService` 端口，替换执行实现
-不改变 HTTP 契约。本页只做定位：字段与错误码以源码和契约测试为准，行为契约见
+`peri-swarm` 是 HTTP 网关 + 进程内 ACP 宿主。会话与事件路由依赖 `SwarmService` 端口，
+替换执行实现不改变这些路径的 HTTP 契约；注册表路由（保存 Agent、模板、自动化）还依赖
+`SwarmStore`，注册表未接线时返回 `503 registry_unavailable`
+（`peri-swarm/src/http/agents.rs` 的 `state.registry()`、`peri-swarm/src/http/mod.rs` 的
+`AppState::registry`）。本页只做定位：字段与错误码以源码和契约测试为准，行为契约见
 [Swarm 托管宿主](../design/60-swarm-host.md)、[托管会话与事件](../design/61-swarm-managed-api.md)、
 [环境与 MCP](../design/63-swarm-environments.md)、[注册表与自动化](../design/62-swarm-registry.md)。
 
@@ -95,7 +98,7 @@
 
 | 入口 | 实现文件 |
 | --- | --- |
-| `service::SwarmService`（HTTP 唯一依赖的端口；`CreateSessionResult`、`EventSubscription`） | [`peri-swarm/src/service/mod.rs`](../../peri-swarm/src/service/mod.rs) |
+| `service::SwarmService`（HTTP 会话/事件路径的端口；`CreateSessionResult`、`EventSubscription`） | [`peri-swarm/src/service/mod.rs`](../../peri-swarm/src/service/mod.rs) |
 | 内存 fake（协议与顺序契约） | [`peri-swarm/src/service/in_memory.rs`](../../peri-swarm/src/service/in_memory.rs)、[`peri-swarm/src/service/in_memory_service_ops.rs`](../../peri-swarm/src/service/in_memory_service_ops.rs) |
 | 回放、游标解析、孤儿审批结算 | [`peri-swarm/src/service/replay.rs`](../../peri-swarm/src/service/replay.rs) |
 | 官方 item 投影与官方翻页语义 | [`peri-swarm/src/service/official_items.rs`](../../peri-swarm/src/service/official_items.rs) |
@@ -122,7 +125,7 @@
 | 契约 | 实现文件 |
 | --- | --- |
 | ACP `session/new` 的 MCP `_meta` 消费：`peri.openai.defer_loading`、`peri.openai.allowed_tools`（`ToolAllowlist::parse`）、`workspace` 固定名 | [`peri-acp/src/host/requests/session_mcp_setup.rs`](../../peri-acp/src/host/requests/session_mcp_setup.rs) |
-| 工具桥准入：`allowed_tools` 在 bridge 构造前排除工具并留同义复核；`defer_loading:false` 的 declared-direct；日志只含工具名 | [`peri-middlewares/src/mcp/tool_bridge.rs`](../../peri-middlewares/src/mcp/tool_bridge.rs) |
+| 工具桥准入：`allowed_tools` 在 bridge 构造前排除工具并留同义复核；`defer_loading:false` 的 declared-direct；`mcp.tool_policy` 日志含 `session_id`、server label、`declared` 形状、`discovered`/`admitted` 计数、被排除的原始工具名（最多 32 个）与未命中的声明名，不含 headers/凭据 | [`peri-middlewares/src/mcp/tool_bridge.rs`](../../peri-middlewares/src/mcp/tool_bridge.rs) |
 | 池侧读取 per-server 策略（`configs` 是唯一合并事实） | [`peri-middlewares/src/mcp/client/queries.rs`](../../peri-middlewares/src/mcp/client/queries.rs) |
 | `allowed_tools` 形状与语义的**唯一**解析权威（含 `read_only_unavailable`） | [`peri-acp-types/src/mcp_tool_policy.rs`](../../peri-acp-types/src/mcp_tool_policy.rs) |
 | 能力协商名：`peri.tokenStats`、`peri.usageCoverage` 与 `tokensReported` 消费规则 | [`peri-acp-types/src/peri_caps.rs`](../../peri-acp-types/src/peri_caps.rs) |
@@ -155,5 +158,8 @@ service/store；`state_store_*`、`rivet_actor_*` 的部分用例与真实 provi
 | `telemetry_test.rs` | OTLP/HTTP 导出到本地 stub collector |
 | `sandbox_stub.rs` | 沙箱服务替身（非测试套件） |
 
-外部依赖缺失时相关用例 `#[ignore]` 或显式失败；`PERI_TEST_POSTGRES_URL` 用于独立 schema 的
-PostgreSQL 契约测试。运行命令与范围见 [testing 标准](../standards/testing.md)。
+外部依赖缺失时相关用例 `#[ignore]` 或显式失败。`PERI_TEST_POSTGRES_URL` 只用于每个用例
+独立 schema 的 store（`store/postgres`）契约测试；`state_store_*` 两库部署套件需要
+`PERI_SWARM_SESSION_STORE` 与 `PERI_SWARM_STATE_STORE`，变量缺失时普通 `--ignored` 运行会
+打印跳过行并返回（只有显式选中的部署用例才失败），不能把绿色结果当作数据库覆盖。运行命令
+与范围见 [testing 标准](../standards/testing.md)。

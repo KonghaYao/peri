@@ -172,9 +172,12 @@ Vault 路由先过 `auth::guard` 的 Beta 门禁：缺失、重复或值不符�
 ### 2.6 分页
 
 会话、turn、子线程、items、保存 Agent 与注册表资源都用 **`after` = 上一页最后一项的 id**
-（排他）翻页。响应同时给出 `hasMore` 与 `has_more`（同值）；`nextCursor` 在还有下一页时给出，
-否则为 `null`（字段仍在）。items 的 `nextCursor` 是页尾条目的最大 `seq`，`after` 也接受十进制
-`seq` 或 `itim_` item id。
+（排他）翻页。响应同时给出 `hasMore` 与 `has_more`（同值）。sessions / turns / subagents /
+items 在末页把 `nextCursor` 置为 `null`（字段仍在）；保存 Agent、模板、自动化与 invocation
+走 `ResourcePage::from_rows`，`has_more=false` 时仍回显末行 ID 作为 `nextCursor`
+（`peri-swarm/src/domain/page.rs`）。客户端必须以 `has_more` 判断是否结束，不能把
+`nextCursor == null` 当停条件，否则末页后会多发一次空页请求。items 的 `nextCursor` 是页尾
+条目的最大 `seq`，`after` 也接受十进制 `seq` 或 `itim_` item id。
 
 environments 是官方 `CursorPage` 形状：`{object:"list", data, first_id, last_id, has_more}`，
 **没有** `nextCursor`/`hasMore`；下一页仍用 `after=<last_id>`。环境文件列表用
@@ -231,13 +234,20 @@ curl -fsS -X POST "$BASE/v1/agents/sessions" \
   -H "Content-Type: application/json" \
   -d '{
     "logicalId": "agent-demo-01",
-    "agent": { "model": "sonnet" },
+    "agent": { "model": "your-deployment-model" },
     "environment": { "type": "none" }
   }'
 ```
 
-- `agent.model` 只写 profile 别名（如 `sonnet`），不要写上游模型名；省略时用部署的
-  `active_alias`。
+- `agent.model` 是**上游 provider 的模型名**（部署实际使用的名称），不是 profile 别名；
+  省略时用部署模型，部署也未配置则沿用 provider 自身模型名。网关不做别名解析：`host_open`
+  用 `with_model_name` 直接替换 provider 的模型名，provider 只把该字符串发给上游
+  （`peri-swarm/src/actor/service.rs` 的 `resolve_model`、
+  `peri-swarm/src/actor/runtime/host_open.rs` 的 `build`、
+  `peri-acp/src/provider/llm_provider.rs` 的 `with_model_name`）。
+- 部署已配置模型（Mini 的 `PERI_SWARM_MODEL`）且请求值不同 → `400 model_not_supported`，
+  `details` 为 `{configured, requested}`；请求值相同则用部署值。部署未配置时请求值原样
+  透传。不确定模型名时省略 `agent.model`，不要写 `sonnet` 这类 profile 别名。
 - `environment.type=none` 使用网关宿主工作区；`openai_hosted` 需要部署配置沙箱服务，
   否则创建显式失败（见 [环境与 MCP](../design/63-swarm-environments.md)）。
 - 可选 `input` 提交首轮输入；首轮同样受「同一时刻一个 turn」约束。
@@ -305,7 +315,9 @@ curl -N "$BASE/v1/agents/sessions/agent-demo-01/events?afterSeq=0" \
   （`peri-swarm/src/domain/cursor.rs` 的 `Cursor::reconcile_events`、
   `peri-swarm/src/domain/error.rs` 的 `SwarmError::conflicting_cursor`）。
 - 全都不给 = Tail：不读历史，只收订阅之后的实时帧。
-- `after` 等于或超过末尾时只有心跳，流不会自行关闭；用客户端超时或 `items.list` 收尾。
+- `after` 等于或超过末尾时没有初始 backlog：先只有心跳，流保持打开；之后新到达的持久
+  item、实时 delta、`turn` 与官方帧仍会推送。用客户端超时或 `items.list` 收尾，不要等待
+  流自行关闭。
 
 ### 4.3 心跳与 `gap`
 
@@ -315,7 +327,10 @@ curl -N "$BASE/v1/agents/sessions/agent-demo-01/events?afterSeq=0" \
 
 订阅落后于广播容量时，网关发一帧 `gap{fromSeq,toSeq}` 后**结束流**。`gap` 的范围是持久化行
 的上界，不精确对应丢失行数（未持久化的 delta 不占 `seq`）。客户端应使用已处理的最后一个
-持久 item `seq` 重连补齐；`turn` 终态可能落在缺口内，静默续读会让官方 SDK 永远等待。
+持久 item `seq` 重连补齐内容；但 `turn` 终态不持久化，若某个 turn 的最后一个持久 item 已
+处理而其终态落在缺口内，重连**不会**补发该 `turn` 终态。对缺口内可能结束的 turn，必须用
+`turns.retrieve`（或 `turns.list`）读取持久状态，不能只等 SSE（`peri-swarm/src/service/replay.rs`
+的 `seed_for` / `render`、`peri-swarm/src/store/mod.rs` 的 `SwarmTurnRow::to_official`）。
 
 ## 5. 追问、取消与审批
 
@@ -349,8 +364,15 @@ curl -sS -o /tmp/ack.json -w '%{http_code}\n' \
   同键异内容在写回执之前就以 `409 input_conflict` 失败。
 - 回执只证明输入、用户 item 与 turn 预留已持久化；模型输出与终态从 SSE 或 `turns` 读取。
 - 要观察本轮，**先开流再 POST**；`lastItemSeq` 已包含用户输入，不能用它开流补看本轮。
-- 重试必须复用同一 `inputId` 或同一 `Idempotency-Key` 字节串。无键的官方消息由客户端生成
-  `inputId`；服务端不代生成事件键。
+- 可重试的**官方消息**必须在首次请求就带 `Idempotency-Key`，重试复用同一字节串。官方
+  `events` 信封不接受 body `inputId`（`peri-swarm/src/http/request/events.rs` 的
+  `resolve_official_envelope` 经 `native_field` 拒绝）；无键时服务端用 `Uuid::now_v7()`
+  生成**一次性** ID（`official_submission`），每次请求都不同，重试不幂等，可能重复输入并
+  开启新 turn。
+- **原生提交**（body 直接给 `inputId`/`kind`/`text`，不带 `events` 信封）必须显式给出
+  `inputId` 或 `Idempotency-Key`；服务端不代生成事件键（同一文件 `resolve_submission` 的
+  `(None, None)` 分支返回 `invalid_input`）。同键同内容返回原回执（`existing`），同键异内容
+  `409 input_conflict`。
 
 ### 5.2 取消
 
@@ -562,7 +584,7 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 | `unknown_required_action` | 404 | 审批 `request_id` 不是本会话当前可答复的动作 | 重新 `sessions.retrieve` 取当前 `required_actions` |
 | `required_action_settled` | 409 | 审批已结算：`details.reason` ∈ `answered` / `expired` / `turn_ended` / `actor_lost`（并发在途为 `delivering`） | 不再答复；重新读取待办 |
 | `rate_limited` | 429 | **仅** `/v1/chat/completions` 直通：上游模型网关返回 429，网关原样映射并透传 `Retry-After` | 按 `Retry-After` 退避；网关自身没有限流 |
-| `upstream_unavailable` | 502 | 上游/宿主不可用；通常 `details.operation` 指明操作，但审批送达与创建恢复两条路径的 `details` 被整体替换、**不出现 `operation`**。`session_resume_required` 表示持久 turn 仍开放而没有 live runtime | 不要盲重试；先看 `details.operation`，存在则按它处理（见下） |
+| `upstream_unavailable` | 502 | 上游/宿主不可用；通常 `details.operation` 指明操作，但审批送达与创建恢复两条路径的**顶层** `details` 被整体替换、**顶层不出现 `operation`**（创建恢复的 `attach.details` / `spawn.details` 内仍可能带）。`session_resume_required` 表示持久 turn 仍开放而没有 live runtime | 不要盲重试；先看 `details.operation`，存在则按它处理（见下） |
 | `passthrough_disabled` | 404 | 直通未开启 | 不要重试；改用 Agents 路由 |
 | `registry_unavailable` | 503 | 注册表未接线 | 等待部署修复 |
 | `required_action_settlement_failed` | 503 | 审批结算写库失败 | 原键重试 |
@@ -570,7 +592,8 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 
 重试要点：
 
-- `202` 只是受理。重试用**同一** `inputId` 或 `Idempotency-Key`；同内容返回原回执，不会重复执行。
+- `202` 只是受理。重试用**同一**输入键：官方 `events` 消息用同一 `Idempotency-Key`，原生
+  提交还可用同一 `inputId`；同内容返回原回执，不会重复执行。
 - 创建幂等键稳定的是 `logicalId`；对已空闲会话再次提交带初始输入的 create 可能发起新 turn。
   追问去重要用 events 的输入键。
 - SSE 断流或 `gap` 后，用最后一个**持久 item** 的 `seq` 重连，不要按 delta 数量推算。
@@ -581,14 +604,16 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 - `502 upstream_unavailable` 不要按「同键重试」的直觉处理：先看 `details.operation`，存在则按它处理；
   审批送达 502 **没有** `operation`，`details` 只有 `requestId`
   （`peri-swarm/src/actor/service/turns.rs` 的 `respond_required_action`），只能按该 id 确认待办
-  仍在、保持待办并稍后答复；创建恢复 502 同样没有 `operation`，看 `details.logicalId` /
-  `rootSessionId` / `attach` / `spawn`（`peri-swarm/src/actor/service.rs` 的
-  `create_recovery_failure`）。
+  仍在、保持待办并稍后答复；创建恢复 502 的**顶层**同样没有 `operation`，看 `details.logicalId` /
+  `rootSessionId` / `attach` / `spawn`（`attach.details` / `spawn.details` 内可能带 `operation`；
+  `peri-swarm/src/actor/service.rs` 的 `create_recovery_failure`）。
   `session_resume_required` 来自 update / delete / cancel 在「无 live runtime 但持久 turn 仍开放」
-  时的拒绝（`peri-swarm/src/actor/service/api.rs`）。此时先让会话恢复：用同一 `logicalId`
-  提交一次输入会走 `ensure_live` 的 `attach_interrupted` 恢复路径
-  （`peri-swarm/src/actor/service/host.rs`），再用 `turns.retrieve` / `turns.list` 核对持久
-  turn 的终态；恢复前重复 update/delete 只会继续得到同一 502。
+  时的拒绝（`peri-swarm/src/actor/service/api.rs`）。此时先让会话恢复：用**新的输入键**
+  （新的 `Idempotency-Key` / 原生 `inputId`；同键重放会在 `accept_input` 早于 `ensure_live`
+  返回旧回执，旧 turn 仍开放，不会触发恢复）向同一 `logicalId` 提交一次用户输入。该输入经
+  `ensure_live` 的 `attach_interrupted` 恢复会话，并**开启一个新 turn**
+  （`peri-swarm/src/actor/service/host.rs`）；随后用 `turns.retrieve` / `turns.list` 核对旧 turn
+  的持久终态。恢复前重复 update/delete 只会继续得到同一 502。
   其它带 `operation` 的 502（如 `sandbox_binding_changed`、`session_not_live`）
   同样先按操作定位事实，再决定是否重试。
 
@@ -637,7 +662,9 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
   原样发 `turn.completed(status="cancelled")`，**不会改写为 `completed`**
   （`peri-swarm/src/actor/reader/turns.rs` 的终态持久化、`peri-swarm/src/store/mod.rs` 的
   `SwarmTurnRow::to_official`、`peri-swarm/src/service/replay.rs` 的 `OfficialReplay::push_terminal`）。
-- **`turn.cancelled`**：不存在该官方事件。
+- **`turn.cancelled`**：官方协议存在该事件，但本网关**不发送**；取消以
+  `turn.completed(status="cancelled")` 表达（官方核验见
+  [事件核验](../verification/peri-swarm-official-events-2026-11-21.md)）。
 - **stdio MCP**：`422 unsupported_tool`；只支持 HTTP transport。
 - **纯官方 SDK 触发审批**：`require_approval` 是 Peri 扩展，官方入参无法声明，因此
   `requires_action` 不会被纯官方调用触发。
