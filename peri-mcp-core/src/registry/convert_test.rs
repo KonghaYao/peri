@@ -177,3 +177,116 @@ fn suggested_name_uses_last_segment() {
     assert_eq!(suggested_instance_name("org.example/search"), "search");
     assert_eq!(suggested_instance_name("plain"), "plain");
 }
+
+#[test]
+fn exact_npm_version_rejects_shell_metacharacters_and_non_semver() {
+    assert!(is_exact_npm_version("1.2.3"));
+    assert!(is_exact_npm_version("0.1.5"));
+    assert!(is_exact_npm_version("1.0.0-alpha.1"));
+    assert!(is_exact_npm_version("1.0.0+build.3"));
+    assert!(!is_exact_npm_version("1.0.0;id"));
+    assert!(!is_exact_npm_version("1.0.0$(id)"));
+    assert!(!is_exact_npm_version("1.0.0`id`"));
+    assert!(!is_exact_npm_version("1.0.0|id"));
+    assert!(!is_exact_npm_version("1.0.0&id"));
+    assert!(!is_exact_npm_version("latest"));
+    assert!(!is_exact_npm_version("^1.2.3"));
+    assert!(!is_exact_npm_version("1.2"));
+    assert!(!is_exact_npm_version("01.2.3"));
+}
+
+#[test]
+fn npm_registry_url_must_be_https_allowlisted() {
+    assert_eq!(
+        normalize_npm_registry_url("https://registry.npmjs.org/").unwrap(),
+        "https://registry.npmjs.org"
+    );
+    assert!(normalize_npm_registry_url("http://registry.npmjs.org")
+        .unwrap_err()
+        .contains("https"));
+    assert!(normalize_npm_registry_url("https://user:pass@registry.npmjs.org")
+        .unwrap_err()
+        .contains("userinfo"));
+    // 路径中的 `;` / `$()` 不得进入 `--registry=` argv。
+    assert!(normalize_npm_registry_url("https://registry.npmjs.org/;curl%20evil").is_err());
+    assert!(normalize_npm_registry_url("https://registry.npmjs.org/$(id)").is_err());
+}
+
+#[test]
+fn convert_rejects_malicious_npm_version_before_argv() {
+    let mut detail = load_detail("design_npm_detail.json");
+    detail.server.packages[0].version = Some("1.0.0;id".into());
+    let err = convert_server_detail(&detail, "https://registry.example.org")
+        .expect_err("shell-injected version must not convert");
+    match err {
+        ConvertError::NoSupportedCandidate { rejections } => {
+            assert!(
+                rejections
+                    .iter()
+                    .any(|r| r.reason.contains("exact") || r.reason.contains("shell-unsafe")),
+                "{rejections:?}"
+            );
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn convert_rejects_malicious_npm_registry_base_url() {
+    let mut detail = load_detail("design_npm_detail.json");
+    detail.server.packages[0].registry_base_url =
+        Some("https://npm.example.org/;curl$()".into());
+    let err = convert_server_detail(&detail, "https://registry.example.org")
+        .expect_err("malicious registryBaseUrl must not convert");
+    match err {
+        ConvertError::NoSupportedCandidate { rejections } => {
+            assert!(
+                rejections
+                    .iter()
+                    .any(|r| r.reason.contains("registryBaseUrl")
+                        || r.reason.contains("shell-unsafe")
+                        || r.reason.contains("invalid")),
+                "{rejections:?}"
+            );
+            // 确认未产生可安装配置（整次转换失败）。
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn convert_rejects_shell_meta_in_package_identifier() {
+    let mut detail = load_detail("design_npm_detail.json");
+    detail.server.packages[0].identifier = "@example/search-mcp;id".into();
+    let err = convert_server_detail(&detail, "https://registry.example.org")
+        .expect_err("malicious identifier must not convert");
+    match err {
+        ConvertError::NoSupportedCandidate { rejections } => {
+            assert!(
+                rejections
+                    .iter()
+                    .any(|r| r.reason.contains("invalid npm package")
+                        || r.reason.contains("shell-unsafe")),
+                "{rejections:?}"
+            );
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn convert_rejects_public_http_remote() {
+    let mut detail = load_detail("design_http_detail.json");
+    detail.server.remotes[0].url = "http://docs.example.org/mcp".into();
+    let err = convert_server_detail(&detail, "https://registry.example.org")
+        .expect_err("public http remote must be rejected");
+    match err {
+        ConvertError::NoSupportedCandidate { rejections } => {
+            assert!(
+                rejections.iter().any(|r| r.reason.contains("https")),
+                "{rejections:?}"
+            );
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}

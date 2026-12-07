@@ -2,7 +2,7 @@
   "command": "npx",
   "args": [
     "-y",
-    "--@example:registry=https://npm.example.org/",
+    "--@example:registry=https://npm.example.org",
     "@example/search-mcp@4.7.2"
   ],
   "env": {
@@ -14,7 +14,7 @@
     "version": "2.1.0",
     "install": {
       "type": "npm",
-      "registryBaseUrl": "https://npm.example.org/",
+      "registryBaseUrl": "https://npm.example.org",
       "identifier": "@example/search-mcp",
       "version": "4.7.2"
     },

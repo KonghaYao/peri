@@ -171,16 +171,29 @@ fn try_convert_npm_package(
 
     ensure_runtime_arguments_supported(&package.runtime_arguments)?;
 
-    let npm_registry = package
+    let npm_registry = match package
         .registry_base_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_NPM_REGISTRY);
+    {
+        Some(raw) => normalize_npm_registry_url(raw)
+            .map_err(|reason| format!("invalid npm registryBaseUrl: {reason}"))?,
+        None => DEFAULT_NPM_REGISTRY.to_string(),
+    };
+
+    let package_spec = format!("{}@{version}", package.identifier);
+    // 进入 argv 前再次确认：标识、版本、源地址均不得含 shell 元字符。
+    ensure_argv_safe("npm package identifier", &package.identifier)?;
+    ensure_argv_safe("npm package version", version)?;
+    ensure_argv_safe("npm registryBaseUrl", &npm_registry)?;
+    ensure_argv_safe("npm package spec", &package_spec)?;
 
     let mut args = vec!["-y".to_string()];
-    args.push(npm_registry_arg(&package.identifier, npm_registry));
-    args.push(format!("{}@{version}", package.identifier));
+    let registry_arg = npm_registry_arg(&package.identifier, &npm_registry);
+    ensure_argv_safe("npm registry argv", &registry_arg)?;
+    args.push(registry_arg);
+    args.push(package_spec);
 
     let (env, inputs) = map_environment_variables(&package.environment_variables)?;
 
@@ -216,15 +229,9 @@ fn try_convert_http_remote(
         ));
     }
 
-    if remote.url.trim().is_empty() {
-        return Err("remote url is empty".into());
-    }
-    // URL 模板：Phase 1 仅接受无 `{var}` 的固定地址，或后续可扩展；
-    // 设计示例 URL 无变量。含换行则拒绝。
-    if remote.url.contains('\n') || remote.url.contains('\r') {
-        return Err("remote url contains newline".into());
-    }
-    if brace_vars_in(&remote.url).next().is_some() {
+    let endpoint = normalize_streamable_http_url(&remote.url)
+        .map_err(|reason| format!("invalid streamable-http url: {reason}"))?;
+    if brace_vars_in(&endpoint).next().is_some() {
         return Err("URL template variables are not supported in Phase 1 convert".into());
     }
 
@@ -234,6 +241,11 @@ fn try_convert_http_remote(
     for header in &remote.headers {
         let mapped = map_header(header, &mut inputs)?;
         if let Some((name, value)) = mapped {
+            ensure_argv_safe("header name", &name)?;
+            // Header 值允许 `${ENV}` 引用；明文秘密不得落盘（map_header 已保证）。
+            if !is_env_ref_template(&value) {
+                ensure_header_value_safe(&value)?;
+            }
             headers.insert(name, value);
         }
     }
@@ -248,15 +260,13 @@ fn try_convert_http_remote(
         None,
         None,
         None,
-        Some(remote.url.clone()),
+        Some(endpoint.clone()),
         headers,
         McpRegistryProvenance {
             registry: registry_base_url.to_string(),
             name: server.name.clone(),
             version: server.version.clone(),
-            install: McpRegistryInstallRef::StreamableHttp {
-                url: remote.url.clone(),
-            },
+            install: McpRegistryInstallRef::StreamableHttp { url: endpoint },
             inputs,
         },
     ))
@@ -409,10 +419,12 @@ fn is_valid_npm_name_segment(s: &str) -> bool {
     })
 }
 
-/// 精确 npm 版本：禁止缺省、范围、通配、dist-tag（含 `latest`）。
+/// 精确 npm 版本：严格 SemVer（可含 pre-release / build），禁止范围、通配、dist-tag。
+///
+/// 故意拒绝 `;|$()` `` ` `` 等 shell 元字符：该字符串会进入 `npx` argv。
 pub fn is_exact_npm_version(version: &str) -> bool {
     let v = version.trim();
-    if v.is_empty() {
+    if v.is_empty() || v.len() > 256 {
         return false;
     }
     let lower = v.to_ascii_lowercase();
@@ -422,26 +434,187 @@ pub fn is_exact_npm_version(version: &str) -> bool {
     ) {
         return false;
     }
-    if v.starts_with('^')
-        || v.starts_with('~')
-        || v.starts_with('>')
-        || v.starts_with('<')
-        || v.starts_with('=')
-        || v.starts_with('*')
-        || v.contains("||")
-        || v.contains(' ')
-        || v.contains('*')
+    // 仅允许 SemVer 字符集，杜绝 `1.0.0;id` / `1.0.0$(id)` 等注入形态。
+    if !v
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'.' | b'-' | b'+'))
     {
         return false;
     }
-    // 拒绝 `1.x` / `1.2.x` 形态。
-    for part in v.split(&['.', '-', '+'][..]) {
-        if part.eq_ignore_ascii_case("x") {
+    is_strict_semver(v)
+}
+
+/// 规范化并校验 npm `registryBaseUrl`（进入 `--registry=` / `--@scope:registry=`）。
+pub fn normalize_npm_registry_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| e.to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("must use https".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("must not contain userinfo".into());
+    }
+    if parsed.query().is_some() {
+        return Err("must not contain a query string".into());
+    }
+    if parsed.fragment().is_some() {
+        return Err("must not contain a fragment".into());
+    }
+    if parsed.host_str().is_none() {
+        return Err("missing host".into());
+    }
+    // 去掉默认 443 端口与尾斜线，保证预览与 argv 一致。
+    let mut out = parsed.to_string();
+    if out.ends_with('/') {
+        out.pop();
+    }
+    ensure_argv_safe("npm registry URL", &out).map_err(|e| e)?;
+    // 额外：主机与路径只允许 URL 安全字符（已由 Url 保证编码形态）。
+    if out.contains(' ') || out.contains(';') || out.contains('|') || out.contains('`') {
+        return Err("contains unsafe characters".into());
+    }
+    Ok(out)
+}
+
+/// 规范化并校验 Streamable HTTP 端点 URL。
+pub fn normalize_streamable_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty".into());
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err("contains newline".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| e.to_string())?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            // 仅回环允许明文 HTTP；公开目录项必须 HTTPS。
+            let host = parsed.host_str().unwrap_or("");
+            if !(host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "::1"
+                || host == "[::1]")
+            {
+                return Err("public endpoints must use https".into());
+            }
+        }
+        _ => return Err("unsupported scheme".into()),
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("must not contain userinfo".into());
+    }
+    if parsed.fragment().is_some() {
+        return Err("must not contain a fragment".into());
+    }
+    let out = parsed.to_string();
+    ensure_argv_safe("streamable-http url", &out)?;
+    Ok(out)
+}
+
+/// 进入进程 argv / 命令模板前的字符白名单检查。
+pub fn ensure_argv_safe(field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if value.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '|'
+                | '&'
+                | '`'
+                | '$'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '\n'
+                | '\r'
+                | '\0'
+                | '\t'
+        ) || c.is_control()
+    }) {
+        return Err(format!("{field} contains shell-unsafe characters"));
+    }
+    Ok(())
+}
+
+fn is_strict_semver(version: &str) -> bool {
+    // major.minor.patch[-pre][+build]，数字段禁止前导零（0 本身除外）。
+    let (core, build) = match version.split_once('+') {
+        Some((core, build)) => (core, Some(build)),
+        None => (version, None),
+    };
+    let (core, pre) = match core.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (core, None),
+    };
+    let mut parts = core.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if !is_semver_numeric_id(major) || !is_semver_numeric_id(minor) || !is_semver_numeric_id(patch)
+    {
+        return false;
+    }
+    if let Some(pre) = pre {
+        if pre.is_empty()
+            || !pre.split('.').all(|id| {
+                !id.is_empty()
+                    && (is_semver_numeric_id(id)
+                        || id
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-'))
+                            && id.bytes().any(|b| !b.is_ascii_digit()))
+            })
+        {
             return false;
         }
     }
-    // 必须以数字开头（SemVer 主版本）。
-    v.chars().next().is_some_and(|c| c.is_ascii_digit())
+    if let Some(build) = build {
+        if build.is_empty()
+            || !build.split('.').all(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-'))
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_semver_numeric_id(id: &str) -> bool {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    // 禁止前导零，但允许单独的 "0"。
+    !(id.len() > 1 && id.starts_with('0'))
+}
+
+fn is_env_ref_template(value: &str) -> bool {
+    // 整值恰好是单个 `${IDENT}` 引用时，允许保留（不按明文头校验）。
+    let trimmed = value.trim();
+    let Some(name) = trimmed.strip_prefix("${").and_then(|rest| rest.strip_suffix('}')) else {
+        return false;
+    };
+    is_valid_env_name(name)
+}
+
+fn ensure_header_value_safe(value: &str) -> Result<(), String> {
+    if value.contains('\n') || value.contains('\r') || value.contains('\0') {
+        return Err("header value contains illegal control characters".into());
+    }
+    Ok(())
 }
 
 fn is_valid_env_name(name: &str) -> bool {

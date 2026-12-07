@@ -10,8 +10,9 @@ mod types;
 mod url;
 
 pub use convert::{
-    convert_server_detail, suggested_instance_name, CandidateKind, CandidateRejection,
-    ConvertError, InstallPlan,
+    convert_server_detail, ensure_argv_safe, is_exact_npm_version, is_valid_npm_package_name,
+    normalize_npm_registry_url, normalize_streamable_http_url, suggested_instance_name,
+    CandidateKind, CandidateRejection, ConvertError, InstallPlan,
 };
 pub use lifecycle::{
     official_meta, parse_lifecycle_status, RegistryLifecycleStatus, OFFICIAL_META_KEY,

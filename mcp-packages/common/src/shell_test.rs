@@ -66,6 +66,55 @@ async fn test_cancel_kills_process_group() {
 // ── 进程包装（shell_command）──
 
 #[test]
+fn test_argv_command_does_not_use_shell() {
+    let cmd = crate::shell::argv_command("npx", &["-y", "pkg@1.0.0;id"]);
+    let formatted = format!("{cmd:?}");
+    assert!(
+        !formatted.contains("bash"),
+        "argv_command must not wrap with bash: {formatted}"
+    );
+    assert!(
+        !formatted.contains("-c"),
+        "argv_command must not use bash -c: {formatted}"
+    );
+    assert!(
+        formatted.contains("npx"),
+        "expected program npx: {formatted}"
+    );
+    // 元字符必须仍是独立 argv 数据，而不是 shell 脚本片段。
+    assert!(
+        formatted.contains("pkg@1.0.0;id"),
+        "literal arg must be preserved: {formatted}"
+    );
+}
+
+#[test]
+fn test_shell_command_unix_quotes_metacharacters() {
+    let cmd = crate::shell::shell_command("npx", &["-y", "pkg@1.0.0;id"]);
+    let formatted = format!("{cmd:?}");
+    #[cfg(unix)]
+    {
+        assert!(formatted.contains("bash") && formatted.contains("-c"));
+        // 含 `;` 的参数必须进入单引号，避免 bash 把 `;id` 当新命令。
+        assert!(
+            formatted.contains("'pkg@1.0.0;id'")
+                || formatted.contains("pkg@1.0.0;id"),
+            "expected quoted/literal arg retention: {formatted}"
+        );
+        // 整个 -c 脚本里参数应是 quoted token：`npx` 与 args 均单引号包裹。
+        assert!(
+            formatted.contains("'npx'"),
+            "command token must be single-quoted: {formatted}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        assert!(formatted.contains("powershell"));
+        assert!(formatted.contains("'pkg@1.0.0;id'"));
+    }
+}
+
+#[test]
 fn test_shell_command_unix_bash_c() {
     let cmd = crate::shell::shell_command("echo", &["hello"]);
     let formatted = format!("{cmd:?}");

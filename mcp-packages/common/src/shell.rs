@@ -317,6 +317,22 @@ fn escape_powershell_arg(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "''"))
 }
 
+/// Build a `tokio::process::Command` that executes `program` with literal `args`
+/// **without** a shell.
+///
+/// Use this for MCP stdio and any other path where arguments come from untrusted
+/// configuration (Registry install plans, user MCP settings). Shell metacharacters
+/// in `args` remain data; they are never parsed as shell syntax.
+///
+/// Prefer this over [`shell_command`] whenever the caller does not intentionally
+/// need shell features (pipes, redirections, `&&`).
+#[must_use]
+pub fn argv_command(program: &str, args: &[&str]) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
+    cmd
+}
+
 /// Build a `tokio::process::Command` that executes the given command through the
 /// platform shell.
 ///
@@ -325,9 +341,11 @@ fn escape_powershell_arg(arg: &str) -> String {
 ///
 /// Semantics mirror `bash -c`/`cmd /C`: `command` is parsed by the shell as a
 /// script (so users may use pipes, `;`, redirections, variables, etc.). `args`
-/// are treated as literal parameter values and are escaped as PowerShell
-/// single-quoted strings to prevent metacharacters (`$`, `` ` ``, `(`, `)`,
-/// `{`, `}`, `;`, `|`, `&`, `@`, `#`) from being interpreted as code.
+/// are treated as literal parameter values and are escaped for the platform
+/// shell so metacharacters cannot break out of a single argument.
+///
+/// **Do not use this for Registry-derived MCP stdio launches.** Those must use
+/// [`argv_command`] so untrusted catalog fields never reach a shell parser.
 ///
 /// `command` is intentionally NOT escaped on Windows — wrapping it in single
 /// quotes would turn it into a PowerShell string literal, which `-Command`
@@ -360,19 +378,23 @@ pub fn shell_command(command: &str, args: &[&str]) -> tokio::process::Command {
             .arg(&shell_cmd);
         cmd
     } else {
-        let mut parts = vec![command.to_string()];
+        let mut parts = vec![escape_bash_arg(command)];
         for arg in args {
-            if arg.contains(' ') || arg.contains('"') || arg.contains('\'') || arg.contains('\\') {
-                parts.push(format!("'{}'", arg.replace('\'', "'\\''")));
-            } else {
-                parts.push(arg.to_string());
-            }
+            parts.push(escape_bash_arg(arg));
         }
         let shell_cmd = parts.join(" ");
         let mut cmd = tokio::process::Command::new("bash");
         cmd.arg("-c").arg(&shell_cmd);
         cmd
     }
+}
+
+/// Escape a single argument for inclusion in `bash -c` text.
+///
+/// Always wraps in single quotes and escapes embedded `'`, so `;`, `|`, `$()`,
+/// backticks, and other metacharacters cannot break out of the argument token.
+fn escape_bash_arg(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 // ── 输出截断落盘（bg shell 执行链共用）───────────────────────────────────────
