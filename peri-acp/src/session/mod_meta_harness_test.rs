@@ -39,6 +39,52 @@ fn build_meta_harness_state_can_disable_built_in_subagents() {
 }
 
 #[test]
+fn build_meta_harness_state_defaults_behavior_switches_on() {
+    let state = super::super::frozen::build_meta_harness_state(
+        Some(&mh_cfg(&[("01_intro", true)])),
+        HashMap::new(),
+    );
+    assert!(
+        state.session_title_enabled,
+        "未配置 SessionTitle = 自动标题开启"
+    );
+    assert!(state.prediction_enabled, "未配置 Prediction = 预测开启");
+}
+
+#[test]
+fn build_meta_harness_state_honors_behavior_switches() {
+    let off = super::super::frozen::build_meta_harness_state(
+        Some(&mh_cfg(&[("SessionTitle", false), ("Prediction", false)])),
+        HashMap::new(),
+    );
+    assert!(!off.session_title_enabled);
+    assert!(!off.prediction_enabled);
+    assert!(
+        off.built_in_subagents_enabled,
+        "关闭行为开关不得影响其他策略键"
+    );
+
+    let on = super::super::frozen::build_meta_harness_state(
+        Some(&mh_cfg(&[("SessionTitle", true), ("Prediction", true)])),
+        HashMap::new(),
+    );
+    assert!(on.session_title_enabled);
+    assert!(on.prediction_enabled);
+}
+
+#[test]
+fn behavior_switches_do_not_join_middleware_disable_set() {
+    let state = super::super::frozen::build_meta_harness_state(
+        Some(&mh_cfg(&[("SessionTitle", false), ("Prediction", false)])),
+        HashMap::new(),
+    );
+    assert!(
+        state.disabled_middlewares.is_empty(),
+        "行为策略键不是 middleware 槽位，不得进入关闭集"
+    );
+}
+
+#[test]
 fn build_meta_harness_state_section_true_with_doc_enters_overrides() {
     let mut docs = HashMap::new();
     docs.insert("01_intro".to_string(), "custom intro".to_string());
@@ -81,9 +127,7 @@ fn build_meta_harness_state_middleware_false_enters_disabled() {
         Some(&mh_cfg(&[("PermissionMiddleware", false)])),
         HashMap::new(),
     );
-    assert!(state
-        .disabled_middlewares
-        .contains("PermissionMiddleware"));
+    assert!(state.disabled_middlewares.contains("PermissionMiddleware"));
     assert!(state.section_overrides.is_empty());
 }
 
@@ -316,7 +360,6 @@ async fn test_frozen_data_does_not_reread_meta_docs() {
     );
 }
 
-
 #[test]
 fn legacy_switches_freeze_to_their_owner_and_conflicts_only_narrow() {
     for owner in peri_acp_types::builtin_mcp::BUILTIN_V5_CAPABILITIES {
@@ -325,8 +368,14 @@ fn legacy_switches_freeze_to_their_owner_and_conflicts_only_narrow() {
             vec![(owner.legacy_policy_key, false), (owner.name, true)],
             vec![(owner.legacy_policy_key, true), (owner.name, false)],
         ] {
-            let state = super::super::frozen::build_meta_harness_state(Some(&mh_cfg(&keys)), HashMap::new());
-            assert_eq!(state.disabled_middlewares, std::collections::HashSet::from([owner.name.to_owned()]));
+            let state = super::super::frozen::build_meta_harness_state(
+                Some(&mh_cfg(&keys)),
+                HashMap::new(),
+            );
+            assert_eq!(
+                state.disabled_middlewares,
+                std::collections::HashSet::from([owner.name.to_owned()])
+            );
         }
     }
 }

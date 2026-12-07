@@ -497,11 +497,18 @@ pub(super) async fn run_prompt_attempt(
             None,
         ),
     };
+    // 自动标题开关来自会话准入时冻结的 MetaHarness；缺 frozen 的会话随后会
+    // fail-closed，这里的缺省只保持「默认开启」语义。
+    let session_title_enabled = frozen
+        .as_ref()
+        .map(|frozen| frozen.meta_harness().session_title_enabled)
+        .unwrap_or(true);
     let naming = super::super::session_title::SessionTitle::new(
         title_slot,
         &session_id,
         deployment,
         transport,
+        session_title_enabled,
     );
     let event_sink = Arc::new(
         match live_delivery {

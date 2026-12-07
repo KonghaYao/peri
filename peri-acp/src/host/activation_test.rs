@@ -122,12 +122,23 @@ impl ActivationHarness {
     }
 
     async fn assemble(base_url: &str, server: mockito::ServerGuard, mock: mockito::Mock) -> Self {
+        Self::assemble_with_meta_harness(base_url, server, mock, None).await
+    }
+
+    /// 允许测试在冻结前写入 `config.meta_harness`：会话准入时的策略值进入 frozen。
+    async fn assemble_with_meta_harness(
+        base_url: &str,
+        server: mockito::ServerGuard,
+        mock: mockito::Mock,
+        meta_harness: Option<std::collections::HashMap<String, bool>>,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let mut provider = crate::host::requests::tests::make_provider_config(
             "local", "openai", "test", "gpt-test",
         );
         provider.base_url = base_url.to_string();
-        let config = crate::host::requests::tests::make_peri_config_with_provider(provider);
+        let mut config = crate::host::requests::tests::make_peri_config_with_provider(provider);
+        config.config.meta_harness = meta_harness;
         let provider = LlmProvider::from_config(&config).unwrap();
         let server_config =
             crate::host::requests::tests::make_server_config(config, provider, &directory).await;

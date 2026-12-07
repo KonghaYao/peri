@@ -31,8 +31,13 @@ middleware 关闭与内置 Agent 定义策略。
 | middleware 名 = `false` | 不装配该 middleware，工具、hook 与提示词贡献随之移除 | 同文件 `MIDDLEWARE_NAMES` |
 | builtin 能力名 = `false` | 关闭该会话的能力面；具体关闭范围按设计约束 | `peri-acp-types/src/builtin_mcp/v5.rs` 的 `BUILTIN_V5_CAPABILITIES` |
 | `BuiltInSubagents` = bool | 控制编译时内置 Agent 定义，默认开启 | [MetaHarness 设计](design/03-meta-harness.md) |
+| `SessionTitle` = bool | 控制自动会话标题请求，默认开启；关闭后手动改名仍可用 | [MetaHarness 设计](design/03-meta-harness.md) |
+| `Prediction` = bool | 控制下一步预测请求，默认开启；关闭后不发起预测模型调用 | [MetaHarness 设计](design/03-meta-harness.md) |
 
 `BuiltInSubagents: false` 不关闭项目/plugin agents、fork/resume 或 Agent 工具。
+`SessionTitle: false` 与 `Prediction: false` 只阻止对应辅助请求，不影响主轮执行；
+开关随会话准入冻结，恢复会话沿用冻结值，旧配置与旧冻结块默认开启。
+
 覆盖不能创建已关闭 middleware 不再持有的段落。
 
 ## 配置与生效时机
