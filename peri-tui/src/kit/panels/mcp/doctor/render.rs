@@ -9,6 +9,20 @@ use ratatui_kit::ratatui::text::Span;
 use super::state::{DoctorFilter, DoctorState};
 use crate::i18n;
 
+/// 树主体在 ScrollView 内容里的起始行：页签、汇总、空行各占 1 行。
+pub(super) const TREE_START_ROW: usize = 3;
+
+fn status_label(status: DiagnosticStatus) -> String {
+    let key = match status {
+        DiagnosticStatus::Pass => "panel-mcp-doctor-status-pass",
+        DiagnosticStatus::Warn => "panel-mcp-doctor-status-warn",
+        DiagnosticStatus::Fail => "panel-mcp-doctor-status-fail",
+        DiagnosticStatus::Unknown => "panel-mcp-doctor-status-unknown",
+        DiagnosticStatus::Skip => "panel-mcp-doctor-status-skip",
+    };
+    i18n::tr(key)
+}
+
 pub(crate) fn render_doctor(
     lines: &mut Vec<Line<'static>>,
     doctor: &DoctorState,
@@ -58,7 +72,7 @@ pub(crate) fn render_doctor(
             let cursor = if selected { ">" } else { " " };
             let indent = "  ".repeat(row.depth);
             let marker = if row.has_children {
-                if selected {
+                if doctor.is_expanded(row) {
                     "▾"
                 } else {
                     "▸"
@@ -76,7 +90,10 @@ pub(crate) fn render_doctor(
             let blocking = if row.blocking { " !" } else { "" };
             lines.push(Line::from(vec![
                 Span::styled(format!(" {cursor} {indent}{marker} "), title),
-                Span::styled(format!("{:?}{blocking} ", row.status), status_style),
+                Span::styled(
+                    format!("{}{blocking} ", status_label(row.status)),
+                    status_style,
+                ),
                 Span::styled(row.message.clone(), name_style),
             ]));
         }

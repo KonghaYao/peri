@@ -479,11 +479,13 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
         };
         let content_row = row.saturating_sub(area.y).saturating_sub(1);
         if content_row == tabs::TAB_BAR_ROW {
-            let col_in = col.saturating_sub(area.x);
+            // 页签栏从左边框后开始，且页签标签含 CJK 双宽字符，命中按显示列计算。
+            let col_in = col.saturating_sub(area.x).saturating_sub(1);
             if let Some(tab) = tabs::hit_tab(col_in) {
                 *ctx.active_tab.write() = tab;
                 *ctx.view.write() = McpView::List;
                 *ctx.detail_key.write() = None;
+                *ctx.sv.write() = ScrollViewState::default();
                 return EventResult::Consumed;
             }
         }
@@ -496,6 +498,7 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
                 event,
                 ctx.area,
                 ctx.doctor,
+                ctx.sv,
                 ctx.active_tab,
                 ctx.view,
                 ctx.detail_key,
@@ -596,6 +599,8 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
         *ctx.view.write() = McpView::List;
         *ctx.detail_key.write() = None;
         *ctx.selected.write() = 0;
+        // 新页签从顶部开始，不能继承上一页签的滚动偏移。
+        *ctx.sv.write() = ScrollViewState::default();
         return EventResult::Consumed;
     }
 
@@ -607,6 +612,7 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
             event,
             ctx.area,
             ctx.doctor,
+            ctx.sv,
             ctx.active_tab,
             ctx.view,
             ctx.detail_key,

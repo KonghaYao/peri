@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use peri_middlewares::mcp::{
     diagnose_static, DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticStatus,
@@ -14,14 +15,17 @@ use crate::i18n;
 use crate::kit::atoms::MCP_SERVERS;
 
 pub(crate) fn dispatch_recheck(doctor: State<DoctorState>) {
-    doctor.write().loading = true;
-    doctor.write().feedback = None;
+    {
+        let mut state = doctor.write();
+        if state.loading {
+            return;
+        }
+        state.loading = true;
+        state.feedback = None;
+    }
     tokio::task::spawn_blocking(move || {
         let report = run_static();
-        let Some(mut state) = doctor.try_write() else {
-            return;
-        };
-        match report {
+        apply_doctor_result(doctor, move |state| match report {
             Ok(report) => {
                 state.feedback = Some(i18n::tr("panel-mcp-doctor-rechecked"));
                 state.set_report(report);
@@ -30,27 +34,30 @@ pub(crate) fn dispatch_recheck(doctor: State<DoctorState>) {
                 state.loading = false;
                 state.feedback = Some(message);
             }
-        }
+        });
     });
 }
 
 pub(crate) fn dispatch_deep(doctor: State<DoctorState>) {
-    let instance = doctor.read().selected_instance();
-    let Some(instance) = instance else {
-        doctor.write().feedback = Some(i18n::tr("panel-mcp-doctor-select-instance"));
-        return;
-    };
-    doctor.write().loading = true;
-    let instance_for_task = instance.clone();
-    tokio::task::spawn_blocking(move || {
-        let report = run_static().and_then(|mut report| {
-            attach_observational_deep(&mut report, &instance_for_task);
-            Ok(report)
-        });
-        let Some(mut state) = doctor.try_write() else {
+    let instance = {
+        let mut state = doctor.write();
+        if state.loading {
+            return;
+        }
+        let Some(instance) = state.selected_instance() else {
+            state.feedback = Some(i18n::tr("panel-mcp-doctor-select-instance"));
             return;
         };
-        match report {
+        state.loading = true;
+        instance
+    };
+    let instance_for_task = instance.clone();
+    tokio::task::spawn_blocking(move || {
+        let report = run_static().map(|mut report| {
+            attach_observational_deep(&mut report, &instance_for_task);
+            report
+        });
+        apply_doctor_result(doctor, move |state| match report {
             Ok(report) => {
                 state.feedback = Some(i18n::tr_args(
                     "panel-mcp-doctor-deep-done",
@@ -62,8 +69,25 @@ pub(crate) fn dispatch_deep(doctor: State<DoctorState>) {
                 state.loading = false;
                 state.feedback = Some(message);
             }
-        }
+        });
     });
+}
+
+/// 后台结果写回必须等渲染释放读守卫。
+///
+/// `State::try_write` 在组件渲染持有读锁或组件已卸载时都会失败；单次尝试
+/// 会把「暂时借出」误判成「没有观察者」，`loading` 永远停在检查中。
+/// 重试窗口覆盖一次长树渲染，卸载时只是多等一会儿，不会 panic。
+fn apply_doctor_result(doctor: State<DoctorState>, apply: impl FnOnce(&mut DoctorState)) {
+    const RETRIES: usize = 500;
+    for _ in 0..RETRIES {
+        if let Some(mut state) = doctor.try_write() {
+            apply(&mut state);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    tracing::warn!("mcp doctor: result dropped; state unavailable for 1s");
 }
 
 fn run_static() -> Result<DiagnosticReport, String> {

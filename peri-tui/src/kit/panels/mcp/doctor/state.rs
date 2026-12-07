@@ -18,12 +18,13 @@ pub(crate) struct DoctorState {
     pub loading: bool,
     /// 是否已自动跑过一次静态检查（进入 Doctor 页签触发）。
     pub checked_once: bool,
-    /// 扁平可见行：node id 路径，用于跳回实例。
+    /// 扁平可见行：完整节点路径（父/子 id），用于稳定选中与展开。
     pub visible: Vec<VisibleRow>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct VisibleRow {
+    /// 从根到当前节点的完整路径；子节点 id 会在不同实例间重复，不能单独作 key。
     pub id: String,
     pub instance: Option<String>,
     pub depth: usize,
@@ -50,9 +51,14 @@ impl Default for DoctorState {
 
 impl DoctorState {
     pub fn set_report(&mut self, report: DiagnosticReport) {
+        // 重检后行号会重排：按节点路径保住用户当前选中的那一项。
+        let keep = self.visible.get(self.selected).map(|row| row.id.clone());
         self.report = Some(report);
         self.rebuild_visible();
-        self.selected = self.selected.min(self.visible.len().saturating_sub(1));
+        self.selected = keep
+            .and_then(|id| self.visible.iter().position(|row| row.id == id))
+            .unwrap_or(0)
+            .min(self.visible.len().saturating_sub(1));
         self.loading = false;
     }
 
@@ -111,11 +117,16 @@ impl DoctorState {
             .map(|report| report.roots.clone())
             .unwrap_or_default();
         for root in &roots {
-            self.push_node(root, 0);
+            self.push_node(root, 0, "");
         }
     }
 
-    fn push_node(&mut self, node: &DiagnosticNode, depth: usize) {
+    fn push_node(&mut self, node: &DiagnosticNode, depth: usize, parent: &str) {
+        let path = if parent.is_empty() {
+            node.id.clone()
+        } else {
+            format!("{parent}/{}", node.id)
+        };
         let is_problem = node.blocking
             || matches!(
                 node.status,
@@ -125,9 +136,9 @@ impl DoctorState {
             // 根节点无问题时整棵跳过；子节点仍可因父展开而出现——过滤只看实例根。
             return;
         }
-        let expanded = self.expanded.iter().any(|id| id == &node.id);
+        let expanded = self.expanded.iter().any(|id| id == &path);
         self.visible.push(VisibleRow {
-            id: node.id.clone(),
+            id: path.clone(),
             instance: node.instance.clone(),
             depth,
             message: node.message.clone(),
@@ -137,8 +148,106 @@ impl DoctorState {
         });
         if expanded {
             for child in &node.children {
-                self.push_node(child, depth + 1);
+                self.push_node(child, depth + 1, &path);
             }
         }
+    }
+
+    /// 树形箭头只表达「是否展开」，不能借用选中态——否则收起的行也显示 ▾。
+    pub fn is_expanded(&self, row: &VisibleRow) -> bool {
+        row.has_children && self.expanded.iter().any(|id| id == &row.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peri_middlewares::mcp::{DiagnosticMode, DiagnosticNode};
+
+    fn leaf(id: &str) -> DiagnosticNode {
+        DiagnosticNode::leaf(
+            id,
+            Some("instance"),
+            None,
+            DiagnosticStatus::Pass,
+            false,
+            id,
+            None,
+            "now",
+            DiagnosticMode::Static,
+        )
+    }
+
+    fn group(id: &str, instance: &str, children: Vec<DiagnosticNode>) -> DiagnosticNode {
+        DiagnosticNode::group(
+            id,
+            Some(instance),
+            None,
+            id,
+            "now",
+            DiagnosticMode::Static,
+            children,
+        )
+    }
+
+    fn report(roots: Vec<DiagnosticNode>) -> DiagnosticReport {
+        DiagnosticReport {
+            mode: DiagnosticMode::Static,
+            observed_at: "now".into(),
+            roots,
+        }
+    }
+
+    fn two_instances() -> DiagnosticReport {
+        report(vec![
+            group("server:a", "a", vec![leaf("probe")]),
+            group("server:b", "b", vec![leaf("probe")]),
+        ])
+    }
+
+    #[test]
+    fn repeated_child_ids_expand_independently_per_instance() {
+        let mut state = DoctorState::default();
+        state.set_report(two_instances());
+
+        state.selected = 0;
+        state.toggle_expand();
+        assert_eq!(state.visible.len(), 3);
+        assert_eq!(state.visible[1].id, "server:a/probe");
+        assert!(state.is_expanded(&state.visible[0]));
+        assert!(!state.is_expanded(&state.visible[1]));
+
+        state.selected = 2;
+        state.toggle_expand();
+        assert_eq!(state.visible.len(), 4);
+        assert_eq!(state.visible[3].id, "server:b/probe");
+
+        // 收起 a 不能连带收起 b 下同名 id 的子节点。
+        state.selected = 0;
+        state.toggle_expand();
+        assert_eq!(
+            state
+                .visible
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["server:a", "server:b", "server:b/probe"]
+        );
+        assert!(!state.is_expanded(&state.visible[0]));
+        assert!(state.is_expanded(&state.visible[1]));
+    }
+
+    #[test]
+    fn set_report_keeps_selected_path_when_rows_reorder() {
+        let mut state = DoctorState::default();
+        state.set_report(two_instances());
+        state.selected = 1;
+        assert_eq!(state.visible[state.selected].id, "server:b");
+
+        let mut reordered = two_instances();
+        reordered.roots.reverse();
+        state.set_report(reordered);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.visible[state.selected].id, "server:b");
     }
 }

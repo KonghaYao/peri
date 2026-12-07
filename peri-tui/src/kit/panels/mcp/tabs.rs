@@ -35,9 +35,12 @@ pub(super) fn tab_labels() -> [(McpViewTab, String); 3] {
 /// 鼠标点中页签栏时返回对应页签。
 #[must_use]
 pub(super) fn hit_tab(col_in_content: u16) -> Option<McpViewTab> {
+    use unicode_width::UnicodeWidthStr;
+
     let mut cursor = 0u16;
     for (tab, label) in tab_labels() {
-        let width = u16::try_from(format!("  {label}  ").chars().count()).unwrap_or(u16::MAX);
+        // 标签含 CJK 双宽字符，必须按终端显示列而不是 chars 计数。
+        let width = u16::try_from(format!("  {label}  ").width()).unwrap_or(u16::MAX);
         if col_in_content >= cursor && col_in_content < cursor.saturating_add(width) {
             return Some(tab);
         }
@@ -71,5 +74,15 @@ mod tests {
     #[test]
     fn hit_tab_hits_first_label() {
         assert_eq!(hit_tab(1), Some(McpViewTab::Installed));
+    }
+
+    #[test]
+    fn hit_tab_boundaries_follow_display_width() {
+        use unicode_width::UnicodeWidthStr;
+
+        let (first, first_label) = tab_labels()[0].clone();
+        let width = format!("  {first_label}  ").width() as u16;
+        assert_eq!(hit_tab(width - 1), Some(first));
+        assert_eq!(hit_tab(width), Some(McpViewTab::Market));
     }
 }

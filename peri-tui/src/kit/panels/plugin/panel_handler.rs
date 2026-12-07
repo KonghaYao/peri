@@ -26,6 +26,11 @@ pub(super) fn handle_panel_event(
     add_marketplace_input: State<TextAreaState>,
     add_marketplace_active: State<bool>,
 ) -> EventResult {
+    // High handler 先于 PopupOverlay 的层内注册序；弹窗占用前景时整体让路，
+    // 否则 Tab/BackTab 等面板键会抢走弹窗输入（focus_router：Popup > Panel）。
+    if crate::kit::focus_router::popup_owns_foreground() {
+        return EventResult::Ignored;
+    }
     if event_scope != &super::current_scope() {
         return EventResult::Consumed;
     }

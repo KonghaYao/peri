@@ -184,7 +184,7 @@ pub fn LoginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     };
     hooks.use_event_handler_with_options(
         EventScope::Current,
-        EventPriority::Normal,
+        EventPriority::High,
         EventOptions { hit_test: true },
         move |event| handle_login_event(event, &event_ctx),
     );
@@ -366,6 +366,10 @@ pub fn LoginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 /// 面板事件处理——判定集中在这里、组件只做注册，测试经 `tests::mount_panel` 取得真实
 /// 句柄后直接投喂事件（`State<T>` 无公开构造 API）。鼠标与键盘共用同一批动作函数。
 pub(super) fn handle_login_event(event: Event, ctx: &LoginEventCtx) -> EventResult {
+    // 弹窗占用前景时让路（focus_router：Popup > Panel）。
+    if crate::kit::focus_router::popup_owns_foreground() {
+        return EventResult::Ignored;
+    }
     // 模式快照：`State::read()` 的读守卫不能跨过本帧的状态写入（同线程自锁）
     let current_mode = *ctx.mode.read();
 

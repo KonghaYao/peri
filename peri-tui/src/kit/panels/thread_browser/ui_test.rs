@@ -64,11 +64,11 @@ fn selection_visibility_clamps_to_resized_viewport() {
     let mut state = ratatui_kit::components::scroll_view::ScrollViewState::with_offset(
         ratatui_kit::ratatui::layout::Position::new(0, 10),
     );
-    selection::keep_selection_visible(&mut state, 3, 20, 5);
+    crate::kit::panels::shared::scroll::keep_selection_visible(&mut state, 3, 20, 5);
     assert_eq!(state.offset().y, 3);
-    selection::keep_selection_visible(&mut state, 19, 20, 5);
+    crate::kit::panels::shared::scroll::keep_selection_visible(&mut state, 19, 20, 5);
     assert_eq!(state.offset().y, 15);
-    selection::keep_selection_visible(&mut state, 0, 0, 5);
+    crate::kit::panels::shared::scroll::keep_selection_visible(&mut state, 0, 0, 5);
     assert_eq!(state.offset().y, 15);
 }
 

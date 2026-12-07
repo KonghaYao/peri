@@ -9,6 +9,7 @@ use crate::app::panel_types::PanelKind;
 use crate::application::operations::{CompletionGate, OperationScope, OperationTicket};
 use crate::i18n;
 
+use crate::kit::focus_router::popup_owns_foreground;
 use crate::kit::workflow_snapshot::TuiRunProgress;
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
@@ -158,7 +159,9 @@ pub fn WorkflowPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let table_columns = AgentTableColumns::for_width(agent_table_width);
 
     // 事件闭包另持一份 run 身份副本（与渲染端共用同一 atom 快照）
-    hooks.use_event_handler(EventScope::Current, EventPriority::Normal, {
+    // High：面板打开时键盘焦点归面板，而根层 Normal 的 BackTab（权限模式循环）
+    // 先注册先消费；只有 High 才能让 Shift+Tab 先到面板。弹窗必须保持前景优先。
+    hooks.use_event_handler(EventScope::Current, EventPriority::High, {
         let run_ids_for_events = run_ids.clone();
         move |event| {
             handle_workflow_event(
@@ -596,6 +599,9 @@ pub(super) struct WorkflowEventCtx<'workflow> {
 
 /// 面板事件处理——判定集中在这里，组件只做注册；测试可经挂载探针取真实句柄后直接投喂。
 pub(super) fn handle_workflow_event(event: Event, ctx: &WorkflowEventCtx<'_>) -> EventResult {
+    if popup_owns_foreground() {
+        return EventResult::Ignored;
+    }
     let Event::Key(key) = event else {
         return EventResult::Ignored;
     };
