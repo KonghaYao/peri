@@ -144,7 +144,9 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // 详情视图按钮选择：OAuth server 为 0 = 授权、1 = 返回；默认显式落在
     // 返回，避免列表 Enter 与授权 Enter 的含义混杂。
     let detail_btn = hooks.use_state(|| 0usize);
-    market.write_no_update().reset_session(control_scope.clone());
+    market
+        .write_no_update()
+        .reset_session(control_scope.clone());
     // 首次进入 Market 才浏览 Registry；Installed 默认页签不联网。
     let tab_for_market = *active_tab.read();
     hooks.use_effect(
@@ -442,9 +444,19 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         ));
     }
 
+    // 诊断树用真正的 Table 组件；其余视图仍是 Text。两者共用同一个 ScrollView。
+    let doctor_table = if current_tab == McpViewTab::Doctor {
+        doctor::build_table(&doctor.read(), &theme_def.read())
+    } else {
+        None
+    };
+
     // 只有中间的 body 进入 ScrollView；页签/摘要/提示固定，滚轮不会把它们带出屏幕。
     let header_height = u16::try_from(header.len()).unwrap_or(u16::MAX);
-    let body_height = u16::try_from(body.len()).unwrap_or(u16::MAX);
+    let body_height = match &doctor_table {
+        Some(table) => table.height,
+        None => u16::try_from(body.len()).unwrap_or(u16::MAX),
+    };
     let footer_height = u16::try_from(footer.len()).unwrap_or(u16::MAX);
     let header_content = Paragraph::new(ratatui::text::Text::from(header));
     let body_content = Paragraph::new(ratatui::text::Text::from(body));
@@ -470,7 +482,11 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     width: Constraint::Fill(1),
                     height: Constraint::Length(body_height),
                 ) {
-                    Text(text: body_content)
+                    if let Some(table) = doctor_table {
+                        { table.element }
+                    } else {
+                        Text(text: body_content)
+                    }
                 }
             }
             View(
@@ -614,8 +630,7 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
 
     // Tab / BackTab 切页签（详情内先返回列表语义留给 Esc）。
     if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
-        && (*ctx.active_tab.read() != McpViewTab::Installed
-            || *ctx.view.read() != McpView::Detail)
+        && (*ctx.active_tab.read() != McpViewTab::Installed || *ctx.view.read() != McpView::Detail)
     {
         let next = if key.code == KeyCode::Tab {
             tabs::cycle_forward(*ctx.active_tab.read())

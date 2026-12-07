@@ -6,6 +6,6 @@ mod run;
 mod state;
 
 pub(crate) use handler::handle_doctor_event;
-pub(crate) use render::render_doctor;
+pub(crate) use render::{build_table, render_doctor};
 pub(crate) use run::dispatch_recheck;
 pub(crate) use state::DoctorState;

@@ -885,7 +885,10 @@ fn visible_items_follow_panel_height() {
         2,
     ));
     assert!(short.contains("mcpsrv00"), "矮面板至少渲染第一项");
-    assert!(!short.contains("mcpsrv01"), "内容区 8 行在页签后只放得下 1 项");
+    assert!(
+        !short.contains("mcpsrv01"),
+        "内容区 8 行在页签后只放得下 1 项"
+    );
     assert!(!short.contains("mcpsrv02"), "后续项必须被视口裁掉");
 
     // 60×40：内容区 38 行 → 17 项，12 个 server 全部渲染
@@ -1095,6 +1098,62 @@ fn detail_target_disappearing_returns_to_list() {
             assert_eq!(*panel.detail_btn.read(), 0);
         }
     });
+}
+
+/// Doctor 诊断树必须是真正的 Table：有外框、列分隔和 emoji 状态，
+/// 而不是手工对齐的若干行文本。
+#[test]
+#[serial]
+fn doctor_renders_a_bordered_table_with_emoji_status() {
+    use peri_middlewares::mcp::{
+        DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticStatus,
+    };
+
+    let _guard = ForegroundGuard::capture();
+    *ACTIVE_PANEL.state().write() = Some(PanelKind::Mcp);
+    *POPUP_KIND.state().write() = None;
+    *MCP_SERVERS.state().write() = vec![];
+
+    let buf = mount_panel_frames(2, |frame, panel| {
+        if frame == 0 {
+            *panel.active_tab.write() = crate::kit::atoms::McpViewTab::Doctor;
+            let mut doctor = panel.doctor.write();
+            doctor.checked_once = true;
+            doctor.set_report(DiagnosticReport {
+                mode: DiagnosticMode::Static,
+                observed_at: "now".into(),
+                roots: vec![DiagnosticNode::group(
+                    "server:alpha",
+                    Some("alpha"),
+                    None,
+                    "dependencies ok",
+                    "now",
+                    DiagnosticMode::Static,
+                    vec![DiagnosticNode::leaf(
+                        "env",
+                        Some("alpha"),
+                        None,
+                        DiagnosticStatus::Pass,
+                        false,
+                        "env.TOKEN is set",
+                        None,
+                        "now",
+                        DiagnosticMode::Static,
+                    )],
+                )],
+            });
+        }
+    });
+
+    let text = buffer_text(&buf);
+    for glyph in ['┌', '┬', '┐', '├', '┼', '┤', '└', '┴', '┘', '│'] {
+        assert!(
+            text.contains(glyph),
+            "诊断页必须用 Table 画出表格（缺 {glyph}）：\n{text}"
+        );
+    }
+    assert!(text.contains("alpha"), "表格须渲染诊断行：\n{text}");
+    assert!(text.contains('✅'), "表格须渲染 emoji 状态：\n{text}");
 }
 
 use crate::kit::atoms::McpServerSummary;

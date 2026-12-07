@@ -5,12 +5,15 @@ use ratatui_kit::crossterm::event::{Event, KeyCode, KeyEventKind};
 use ratatui_kit::prelude::{EventResult, State};
 use ratatui_kit::ratatui::layout::Rect;
 
-use super::render::{FOOTER_ROWS, FOOTER_ROWS_WITH_FEEDBACK, HEADER_ROWS};
+use super::render::{
+    FOOTER_ROWS, FOOTER_ROWS_WITH_FEEDBACK, HEADER_ROWS, TABLE_ROWS_AFTER_DATA,
+    TABLE_ROWS_BEFORE_DATA,
+};
 use super::run::{dispatch_deep, dispatch_recheck};
 use super::state::DoctorState;
 use crate::kit::atoms::McpViewTab;
 use crate::kit::panels::mcp::McpView;
-use crate::kit::panels::shared::scroll::keep_selection_visible;
+use crate::kit::panels::shared::scroll::keep_row_visible;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_doctor_event(
@@ -141,6 +144,8 @@ fn body_viewport(area: Rect, footer_rows: usize) -> usize {
 ///
 /// header/footer 固定在 ScrollView 之外，不参与命中；`scroll_start` 是 body
 /// 内的行偏移，与 ScrollView 同源，滚动后点击不会错位到别的实例。
+/// Table 自己的上边框、表头、表头分隔线也要跳过，数据行从
+/// `TABLE_ROWS_BEFORE_DATA` 之后开始。
 fn doctor_row_at(
     mouse: &ratatui_kit::crossterm::event::MouseEvent,
     area: Rect,
@@ -153,12 +158,14 @@ fn doctor_row_at(
     if in_body >= viewport {
         return None;
     }
-    let idx = scroll_start + in_body;
+    let idx = scroll_start
+        .checked_add(in_body)?
+        .checked_sub(TABLE_ROWS_BEFORE_DATA)?;
     (idx < item_count).then_some(idx)
 }
 
 /// 键盘移动后把选中行带回视口。只有树本身在 ScrollView 内滚动，
-/// 视口高度按固定 header/footer 扣除。
+/// 视口高度按固定 header/footer 扣除；表格上下的固定行也要计入内容总高。
 fn sync_viewport(sv: State<ScrollViewState>, area: Option<Rect>, doctor: State<DoctorState>) {
     let Some(area) = area else {
         return;
@@ -168,11 +175,13 @@ fn sync_viewport(sv: State<ScrollViewState>, area: Option<Rect>, doctor: State<D
         return;
     }
     let viewport = body_viewport(area, footer_rows(state.feedback.is_some()));
-    keep_selection_visible(
+    keep_row_visible(
         &mut sv.write(),
         state.selected,
         state.visible.len(),
         viewport,
+        TABLE_ROWS_BEFORE_DATA,
+        TABLE_ROWS_AFTER_DATA,
     );
 }
 
@@ -199,27 +208,16 @@ mod tests {
 
     #[test]
     fn mouse_hit_maps_scroll_offset_to_tree_row() {
-        // 内容第 HEADER_ROWS 行是树的第一行；滚动偏移加回后命中对应实例。
+        // 第一个数据行在固定 header 与表格上边框/表头/分隔线之后。
         let viewport = body_viewport(AREA, FOOTER_ROWS);
-        assert_eq!(viewport, 3);
+        assert_eq!(viewport, 4);
+        let first_data_row = AREA.y + 1 + HEADER_ROWS as u16 + TABLE_ROWS_BEFORE_DATA as u16;
         assert_eq!(
-            doctor_row_at(
-                &mouse(AREA.y + 1 + HEADER_ROWS as u16),
-                AREA,
-                0,
-                viewport,
-                10
-            ),
+            doctor_row_at(&mouse(first_data_row), AREA, 0, viewport, 10),
             Some(0)
         );
         assert_eq!(
-            doctor_row_at(
-                &mouse(AREA.y + 1 + HEADER_ROWS as u16),
-                AREA,
-                4,
-                viewport,
-                10
-            ),
+            doctor_row_at(&mouse(first_data_row), AREA, 4, viewport, 10),
             Some(4)
         );
     }
@@ -230,6 +228,19 @@ mod tests {
         for visual in 0..HEADER_ROWS {
             assert_eq!(
                 doctor_row_at(&mouse(AREA.y + 1 + visual as u16), AREA, 0, viewport, 10),
+                None
+            );
+        }
+        // 表格自己的上边框/表头/分隔线不可点。
+        for visual in 0..TABLE_ROWS_BEFORE_DATA {
+            assert_eq!(
+                doctor_row_at(
+                    &mouse(AREA.y + 1 + HEADER_ROWS as u16 + visual as u16),
+                    AREA,
+                    0,
+                    viewport,
+                    10
+                ),
                 None
             );
         }
