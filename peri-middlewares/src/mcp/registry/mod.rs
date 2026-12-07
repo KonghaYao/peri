@@ -27,3 +27,7 @@ pub use peri_mcp_core::registry::{
 #[cfg(test)]
 #[path = "client_test.rs"]
 mod client_test;
+
+#[cfg(test)]
+#[path = "live_handshake_test.rs"]
+mod live_handshake_test;
