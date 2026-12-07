@@ -426,7 +426,7 @@ async fn inline_tool_overrides_keep_peri_extensions_in_the_row() {
                     "type": "mcp",
                     "server_label": "inline-mcp",
                     "server_url": "https://inline.example.test/mcp",
-                    "allowed_tools": {"mode": "filter", "tool_names": ["read"]},
+                    "allowed_tools": {"tool_names": ["read"], "read_only": false},
                     "require_approval": "always",
                     "defer_loading": false
                 }]
@@ -447,7 +447,7 @@ async fn inline_tool_overrides_keep_peri_extensions_in_the_row() {
     let declaration = serde_json::to_value(&row.mcp_tools[0]).expect("declaration");
     assert_eq!(
         declaration["allowed_tools"],
-        json!({"mode": "filter", "tool_names": ["read"]})
+        json!({"tool_names": ["read"], "read_only": false})
     );
     assert_eq!(declaration["require_approval"], json!("always"));
     assert_eq!(declaration["defer_loading"], json!(false));

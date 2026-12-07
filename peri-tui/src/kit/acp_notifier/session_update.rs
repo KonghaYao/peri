@@ -309,6 +309,16 @@ pub(super) fn decode_stream_update_with(
             if agent_id.is_some() {
                 return StreamUpdate::default();
             }
+            // 调用收据（`tokensReported=false`）：host 只证明这次调用发生过，
+            // 没有 token 数值。收据不代表可显示的量，也不能把 spinner 的
+            // token_count 或 cache 样本覆盖成 0 —— 缺失与明确 0 必须可区分。
+            if meta_obj
+                .and_then(|m| m.get("tokensReported"))
+                .and_then(|v| v.as_bool())
+                == Some(false)
+            {
+                return StreamUpdate::default();
+            }
             let input = meta_obj
                 .and_then(|m| m.get("inputTokens"))
                 .and_then(|v| v.as_u64())

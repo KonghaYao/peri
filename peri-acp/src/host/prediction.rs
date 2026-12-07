@@ -6,6 +6,15 @@ use peri_acp_types::event_data::PredictionAction;
 
 use super::{prediction_projection, task_scope, AcpServerConfig, SharedSessions};
 
+/// 预测准入：由会话准入时冻结的 MetaHarness 决定；缺 frozen 的异常会话按默认开启。
+///
+/// 调用方必须在 `spawn_prediction` 之前求值——关闭时既不排 task，也不发起模型请求。
+pub(super) fn prediction_admitted(
+    frozen: Option<&crate::session::executor::FrozenSessionData>,
+) -> bool {
+    frozen.is_none_or(|frozen| frozen.meta_harness().prediction_enabled)
+}
+
 pub(super) fn spawn_prediction(
     transport: &Arc<dyn crate::transport::AcpTransport>,
     prompt_session_id: &str,

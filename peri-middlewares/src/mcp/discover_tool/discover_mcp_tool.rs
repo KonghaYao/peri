@@ -172,8 +172,15 @@ impl DiscoverMCPTool {
             let iterated_pool = self.pool.clients_visible_to(self.session_id.as_deref());
             for handle in iterated_pool {
                 {
-                    let uncatalogued_tools =
-                        handle.tools.iter().filter(|_| catalog_tools.is_none());
+                    // 无目录槽时的回退只服务诊断；仍必须服从会话白名单：
+                    // 被排除的工具名不得经 `mcp/search` 泄露给模型。
+                    let allowlist = self.pool.server_tool_allowlist(&handle.name);
+                    let uncatalogued_tools = handle.tools.iter().filter(|tool| {
+                        catalog_tools.is_none()
+                            && allowlist
+                                .as_ref()
+                                .is_none_or(|policy| policy.admits(tool.name.as_ref()))
+                    });
                     for tool in uncatalogued_tools {
                         let name_hit = tool.name.to_lowercase().contains(&needle);
                         let desc_hit = tool
@@ -276,6 +283,12 @@ impl DiscoverMCPTool {
             None => handle
                 .tools
                 .iter()
+                .filter(|tool| {
+                    // 诊断回退同样服从会话白名单（目录分支已天然过滤）。
+                    self.pool
+                        .server_tool_allowlist(server)
+                        .is_none_or(|policy| policy.admits(tool.name.as_ref()))
+                })
                 .map(|t| Value::String(t.name.to_string()))
                 .collect(),
         };

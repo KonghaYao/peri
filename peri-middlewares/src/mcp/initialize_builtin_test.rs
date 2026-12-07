@@ -28,6 +28,7 @@ fn builtin_server_config(instance: &str) -> crate::mcp::config::McpServerConfig 
         source: Some(peri_acp_types::plugin::ConfigSource::Builtin {
             instance: instance.to_string(),
         }),
+        allowed_tools: None,
     }
 }
 

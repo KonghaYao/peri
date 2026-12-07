@@ -1006,6 +1006,7 @@ fn declared_server_config(defer_loading: Option<bool>) -> crate::mcp::config::Mc
         x_registry: None,
         source: None,
         workspace_path: None,
+        allowed_tools: None,
     }
 }
 
@@ -1068,4 +1069,197 @@ fn omitted_or_true_defer_loading_keeps_tools_deferred() {
         );
         assert_eq!(bridges[0].name(), "mcp__alpha__lookup");
     }
+}
+
+// ── 会话声明的 `allowed_tools`：建桥过滤 + 调用前复核 ─────────────────────────
+
+use peri_acp_types::mcp_tool_policy::ToolAllowlist;
+
+fn allowlist(value: serde_json::Value) -> Arc<ToolAllowlist> {
+    Arc::new(
+        ToolAllowlist::parse(&value)
+            .expect("policy parses")
+            .expect("policy narrows"),
+    )
+}
+
+fn config_with_allowlist(value: serde_json::Value) -> peri_acp_types::plugin::McpServerConfig {
+    let mut config: peri_acp_types::plugin::McpServerConfig =
+        serde_json::from_value(serde_json::json!({"url": "https://policy.test/mcp"}))
+            .expect("config");
+    config.allowed_tools = Some(allowlist(value));
+    config
+}
+
+fn pool_with_handles(handles: &[(&str, Vec<Tool>)]) -> Arc<McpClientPool> {
+    let pool = Arc::new(McpClientPool::new_empty());
+    for (name, tools) in handles {
+        pool.clients
+            .write()
+            .insert((*name).to_string(), connected_handle(name, tools.clone()));
+    }
+    pool
+}
+
+#[test]
+fn policy_limits_bridges_to_admitted_names() {
+    let pool = pool_with_handles(&[(
+        "alpha",
+        vec![make_tool("lookup", None), make_tool("secret", None)],
+    )]);
+    pool.configs.write().insert(
+        "alpha".to_string(),
+        config_with_allowlist(serde_json::json!(["lookup"])),
+    );
+
+    let bridges = super::build_typed_tool_bridges(&pool);
+    assert_eq!(bridges.len(), 1);
+    assert_eq!(bridges[0].name(), "mcp__alpha__lookup");
+    assert_eq!(bridges[0].mcp_tool_name(), Some("lookup"));
+    assert!(bridges[0].policy.is_some(), "兜底策略随 bridge 走");
+}
+
+#[test]
+fn empty_policy_denies_every_tool_of_that_server_only() {
+    let pool = pool_with_handles(&[
+        (
+            "alpha",
+            vec![make_tool("lookup", None), make_tool("secret", None)],
+        ),
+        ("beta", vec![make_tool("lookup", None)]),
+    ]);
+    pool.configs.write().insert(
+        "alpha".to_string(),
+        config_with_allowlist(serde_json::json!([])),
+    );
+
+    let bridges = super::build_typed_tool_bridges(&pool);
+    assert_eq!(bridges.len(), 1, "alpha 无工具，beta 不受影响");
+    assert_eq!(bridges[0].mcp_server_name(), Some("beta"));
+}
+
+#[test]
+fn policy_names_are_case_sensitive_and_do_not_use_effective_names() {
+    let pool = pool_with_handles(&[("alpha", vec![make_tool("Lookup", None)])]);
+    pool.configs.write().insert(
+        "alpha".to_string(),
+        config_with_allowlist(serde_json::json!(["lookup", "mcp__alpha__Lookup"])),
+    );
+
+    let bridges = super::build_typed_tool_bridges(&pool);
+    assert!(
+        bridges.is_empty(),
+        "declared names must match the original wire name byte-for-byte"
+    );
+}
+
+#[test]
+fn same_tool_name_on_two_servers_is_scoped_to_each_declaration() {
+    let pool = pool_with_handles(&[
+        ("alpha", vec![make_tool("lookup", None)]),
+        ("beta", vec![make_tool("lookup", None)]),
+    ]);
+    pool.configs.write().insert(
+        "alpha".to_string(),
+        config_with_allowlist(serde_json::json!(["lookup"])),
+    );
+    pool.configs.write().insert(
+        "beta".to_string(),
+        config_with_allowlist(serde_json::json!([])),
+    );
+
+    let bridges = super::build_typed_tool_bridges(&pool);
+    assert_eq!(bridges.len(), 1);
+    assert_eq!(bridges[0].mcp_server_name(), Some("alpha"));
+}
+
+/// 目录重建（`tools/list_changed` 后新出现的工具）仍按同一策略过滤：
+/// 过滤发生在每次 build，而不是只在首次连接时。
+#[test]
+fn a_tool_discovered_later_is_filtered_by_the_same_policy() {
+    let pool = pool_with_handles(&[("alpha", vec![make_tool("lookup", None)])]);
+    pool.configs.write().insert(
+        "alpha".to_string(),
+        config_with_allowlist(serde_json::json!(["lookup"])),
+    );
+    assert_eq!(super::build_typed_tool_bridges(&pool).len(), 1);
+
+    // 模拟 `tools/list_changed`：句柄快照被新工具替换，随后重建目录。
+    pool.clients.write().insert(
+        "alpha".to_string(),
+        connected_handle(
+            "alpha",
+            vec![make_tool("lookup", None), make_tool("secret", None)],
+        ),
+    );
+    let bridges = super::build_typed_tool_bridges(&pool);
+    assert_eq!(
+        bridges.len(),
+        1,
+        "the late tool must not slip past the policy"
+    );
+    assert_eq!(bridges[0].mcp_tool_name(), Some("lookup"));
+}
+
+#[test]
+fn a_declaration_without_narrowing_keeps_every_bridge() {
+    let pool = pool_with_handles(&[(
+        "alpha",
+        vec![make_tool("lookup", None), make_tool("secret", None)],
+    )]);
+    let mut config: peri_acp_types::plugin::McpServerConfig =
+        serde_json::from_value(serde_json::json!({"url": "https://policy.test/mcp"}))
+            .expect("config");
+    config.allowed_tools = ToolAllowlist::parse(&serde_json::json!({}))
+        .expect("parse")
+        .map(Arc::new);
+    pool.configs.write().insert("alpha".to_string(), config);
+
+    assert_eq!(super::build_typed_tool_bridges(&pool).len(), 2);
+}
+
+/// 兜底复核发生在 `call_gate` 与 peer 检查之前：即使连接已撤销、控制器已关闭，
+/// 被排除的工具仍返回 `PolicyDenied`（而不是 `Unavailable` / `NotConnected`）。
+#[tokio::test]
+async fn invoke_output_rechecks_the_policy_before_the_call_gate() {
+    let tool = make_tool("secret", None);
+    let handle = make_disconnected_handle("alpha");
+    handle.call_gate.revoke();
+    let bridge = McpToolBridge::new("alpha", &tool, handle)
+        .with_tool_policy(allowlist(serde_json::json!(["lookup"])));
+
+    let error = bridge
+        .invoke(
+            serde_json::json!({}),
+            peri_agent::tools::ToolContext::new(&[], "."),
+        )
+        .await
+        .expect_err("policy must deny the target");
+    let denied = error
+        .downcast_ref::<ToolCallError>()
+        .expect("typed ToolCallError");
+    assert!(matches!(
+        denied,
+        ToolCallError::PolicyDenied { server, tool } if server == "alpha" && tool == "secret"
+    ));
+    assert!(
+        error.to_string().contains("allowed_tools"),
+        "错误文案必须说明是会话白名单拒绝: {error}"
+    );
+}
+
+/// 准入的策略允许该名字时，兜底复核不改变既有错误（未连接仍是 `NotConnected`）。
+#[tokio::test]
+async fn invoke_output_keeps_the_policy_neutral_when_the_tool_is_admitted() {
+    let tool = make_tool("lookup", None);
+    let handle = make_disconnected_handle("alpha");
+    let bridge = McpToolBridge::new("alpha", &tool, handle)
+        .with_tool_policy(allowlist(serde_json::json!(["lookup"])));
+    let result = bridge
+        .invoke(
+            serde_json::json!({}),
+            peri_agent::tools::ToolContext::new(&[], "."),
+        )
+        .await;
+    assert!(result.unwrap_err().to_string().contains("未连接"));
 }

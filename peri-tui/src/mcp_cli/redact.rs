@@ -206,6 +206,7 @@ mod tests {
             system_mcp_timeout: None,
             source: None,
             workspace_path: None,
+            allowed_tools: None,
             x_registry: Some(McpRegistryProvenance {
                 registry: "https://registry.example.org".into(),
                 name: "org.example/search".into(),

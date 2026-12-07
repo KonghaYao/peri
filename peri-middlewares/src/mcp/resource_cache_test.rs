@@ -284,6 +284,7 @@ fn test_cache_origin_does_not_expose_endpoint() {
         workspace_path: None,
         x_registry: None,
         source: None,
+        allowed_tools: None,
     };
     let origin = super::cache_origin("server", Some(&config));
     assert!(origin.starts_with("mcp-origin:"));
@@ -361,6 +362,7 @@ fn test_stdio_cache_origin_changes_with_config_identity() {
         workspace_path: None,
         x_registry: None,
         source: None,
+        allowed_tools: None,
     };
     let second = McpServerConfig {
         events: None,

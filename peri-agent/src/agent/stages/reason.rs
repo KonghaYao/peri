@@ -286,10 +286,8 @@ pub(super) async fn run_reason_with_admission(
                     step,
                     model: ctx.runtime.llm.model_name(),
                     output: format!("ERROR: {}", e),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_creation_input_tokens: None,
-                    cache_read_input_tokens: None,
+                    // 失败路径没有 provider usage：保持 None，不伪造 0。
+                    usage: None,
                     request_id: None,
                 });
             // TurnError：通知 TUI 显示错误 SystemNote（v2_bridge → AgentExecutionFailed → 红色消息）
@@ -328,22 +326,12 @@ pub(super) async fn run_reason_with_admission(
             });
     }
 
-    // emit LlmCallEnd（带 usage 完整字段：input/output + cache_creation/cache_read + request_id）
-    // [TRAP] cache_read_input_tokens 必须透传，否则 TUI 命中率始终 0%（v2 重做回归）
-    let (in_tok, out_tok, cache_create, cache_read) = reasoning
-        .usage
-        .as_ref()
-        .map(|u| {
-            (
-                u.input_tokens as u64,
-                u.output_tokens as u64,
-                u.cache_creation_input_tokens.map(u64::from),
-                u.cache_read_input_tokens.map(u64::from),
-            )
-        })
-        .unwrap_or((0, 0, None, None));
+    // emit LlmCallEnd：usage 原样透传 Option（provider 未返回时保持 None，
+    // 不得用 0 占位；[TRAP] cache_read_input_tokens 缺失同样不得折叠成 0，
+    // 否则 TUI 命中率与下游 coverage 都会把「未知」当成「零」）。
     // request_id 与 usage 来源独立（provider 可能不返回 usage 但返回 request_id），
-    // 不得随 usage 的 unwrap_or 默认值一起丢弃
+    // 不得随 usage 一起丢弃。
+    let usage = reasoning.usage.clone();
     let req_id = reasoning.request_id.clone();
     // output 改为结构化 JSON：包含 text、thinking、tool_calls、stop_reason
     // 与 v1 llm_step.rs:92-93 对齐：优先 final_answer，否则回退到 thought 作为 text
@@ -388,10 +376,7 @@ pub(super) async fn run_reason_with_admission(
             step,
             model: reasoning.model.clone(),
             output: llm_output,
-            input_tokens: in_tok,
-            output_tokens: out_tok,
-            cache_creation_input_tokens: cache_create,
-            cache_read_input_tokens: cache_read,
+            usage,
             request_id: req_id,
         });
 

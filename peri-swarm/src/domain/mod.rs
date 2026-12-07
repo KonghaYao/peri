@@ -98,6 +98,6 @@ pub use subagent::{
 };
 pub use usage::{
     metrics_session, totals_json, AgentMetrics, AgentMetricsSession, MetricsWindow, TokenSample,
-    TurnUsage, UsageSample, UsageTotals,
+    TurnUsage, UsageCoverage, UsageSample, UsageTotals, MAX_TURN_REQUEST_IDS,
 };
 pub use workspace::resolve_cwd;

@@ -641,11 +641,37 @@ async fn turns_update_and_delete_round_trip_through_the_actor_service() {
     assert!(turn.completed_at.is_some());
     // The stub host reports one `usage_update`; `token_stats` is negotiated, so
     // the turn carries its normalized, cumulative usage.
+    // The stub's SSE carries no provider usage, so the host sends a call receipt
+    // (`usage_update` with `tokensReported=false`) instead of a 0-valued sample.
+    // The turn records that the call happened (`model_calls`/`coverage`) while
+    // every token counter stays absent: a missing count must not read as free.
     let usage = turn.usage.as_ref().expect("turn usage");
-    assert_eq!(usage["model"], json!("stub-model"));
-    assert_eq!(usage["calls"], json!(1));
-    assert_eq!(usage["context_size"], json!(200_000));
-    assert_eq!(usage["total_tokens"], json!(0));
+    assert_eq!(
+        usage,
+        &json!({
+            "model": "stub-model",
+            "request_id": "chatcmpl-stub-main-0-0",
+            "model_calls": 1,
+            "request_ids": ["chatcmpl-stub-main-0-0"],
+            "coverage": "none",
+        }),
+        "a usage-less call is a receipt, not a zero sample: {turn:?}"
+    );
+    for key in [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+        "total_tokens",
+        "calls",
+        "context_used",
+        "context_size",
+    ] {
+        assert!(
+            usage.get(key).is_none(),
+            "a receipt must not fabricate `{key}`: {usage:?}"
+        );
+    }
     assert_eq!(turn.subagent_id, None);
 
     let updated = service

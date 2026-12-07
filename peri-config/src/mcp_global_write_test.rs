@@ -32,6 +32,7 @@ fn stdio_server(command: &str) -> McpServerConfig {
         system_mcp_timeout: None,
         source: None,
         workspace_path: None,
+        allowed_tools: None,
         x_registry: None,
     }
 }

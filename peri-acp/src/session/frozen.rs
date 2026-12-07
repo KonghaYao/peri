@@ -279,7 +279,8 @@ pub(crate) fn policy_from_settings(
     config: Option<&HashMap<String, bool>>,
 ) -> peri_acp_types::meta_harness::MetaHarnessState {
     use peri_acp_types::meta_harness::{
-        MetaHarnessState, BUILT_IN_SUBAGENTS_KEY, MIDDLEWARE_NAMES,
+        MetaHarnessState, BUILT_IN_SUBAGENTS_KEY, MIDDLEWARE_NAMES, PREDICTION_KEY,
+        SESSION_TITLE_KEY,
     };
 
     let mut state = MetaHarnessState::default();
@@ -289,6 +290,10 @@ pub(crate) fn policy_from_settings(
     for (key, enabled) in config {
         if key == BUILT_IN_SUBAGENTS_KEY {
             state.built_in_subagents_enabled = *enabled;
+        } else if key == SESSION_TITLE_KEY {
+            state.session_title_enabled = *enabled;
+        } else if key == PREDICTION_KEY {
+            state.prediction_enabled = *enabled;
         } else if let Ok(capability) = peri_acp_types::builtin_mcp::capability_of_switch(key) {
             if !*enabled {
                 state

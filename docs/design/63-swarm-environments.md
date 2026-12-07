@@ -17,7 +17,7 @@
 
 ## 调用方声明
 
-调用方用 `tools` 或 `agent.tools` 提交 HTTP MCP server；若同时提供，两者必须相同。网关规范化 server 名称、URL 和 headers，保存声明以便重载。首建与 load 均从同一份声明生成 ACP `mcpServers`；网关保留 `require_approval`、`allowed_tools` 等声明，本部署不会据此实施工具过滤；工具调用和实际审批仍走宿主控制链。保存的 Agent 与自动化引用也沿用创建时冻结的 MCP 声明，恢复同一会话不会改读注册表。
+调用方用 `tools` 或 `agent.tools` 提交 HTTP MCP server；若同时提供，两者必须相同。网关规范化 server 名称、URL 和 headers，保存声明以便重载。首建与 load 均从同一份声明生成 ACP `mcpServers`；`require_approval` 经宿主审批通道强制执行。`allowed_tools` 经 `_meta` 转发并由宿主在桥接构建时强制执行：它只收窄该 server 的**工具**面（不含 resources/prompts），与审批正交，也不能重新打开被部署关闭的能力；内部 workspace 条目不携带该策略。支持 `null`/省略、`[]`（该 server 工具全不可达，仍连接、仍发现）、字符串数组与 `{tool_names, read_only:false}`；`{read_only:true}` 返回 `422 unsupported_contract`（rmcp 明确工具注解不得驱动客户端的使用决策），未知键、非字符串元素、空串与其他形状返回 `400 invalid_input`，`details.field` 精确到层。重复 `server_label` 在 HTTP 层 `400`。声明会话冻结：`POST /v1/agents/sessions/{id}` 更新 `agent.tools` 会重启 host，下一次交互按新声明重建策略。旧行里无法解释的对象形状（含 `{"mode":"filter"}`、`read_only:true`）在转发时降级为 `[]` 并打 `mcp.tool_policy` 警告，行本身不改写。`.mcp.json` 不提供该字段。保存的 Agent 与自动化引用也沿用创建时冻结的 MCP 声明，恢复同一会话不会改读注册表。
 
 `defer_loading` 是 Peri 的 server 级布尔扩展。缺省或 true 维持 deferred，模型通过 ToolSearch/ToolInvoke 发现与执行；false 将该 server 的工具直接列入模型 schema，名称仍为 `mcp__{server}__{tool}`。ACP 显式键 `_meta["peri.openai.defer_loading"]` 是提升依据。非法类型在 HTTP 层拒绝。普通 server 连接可后台完成，direct 不保证第一轮已经看到；内部 workspace 是独立的系统 MCP，其连接按宿主规则等待。[声明装配](../../peri-swarm/src/actor/runtime.rs) · [工具出口](23-mcp-builtin-routing.md)
 

@@ -54,3 +54,43 @@ async fn test_lock_is_taken_while_scope_is_open() {
     let guard = super::lock_or_shutdown(&sessions, &CancellationToken::new()).await;
     assert_eq!(*guard.expect("未关停时应取到锁"), 7);
 }
+
+fn frozen_with_prediction(prediction_enabled: bool) -> peri_agent::session::FrozenContext {
+    peri_agent::session::FrozenContext::builder()
+        .meta_harness(peri_acp_types::meta_harness::MetaHarnessState {
+            prediction_enabled,
+            ..Default::default()
+        })
+        .build()
+}
+
+/// 默认（未配置）与显式 true 都准入；只有冻结的 false 在调度前短路。
+#[test]
+fn prediction_admission_follows_frozen_meta_harness() {
+    use peri_agent::session::exec::executor::FrozenSessionData;
+
+    let default_frozen = FrozenSessionData::from_frozen_parts(
+        peri_agent::session::FrozenContext::builder()
+            .meta_harness(peri_acp_types::meta_harness::MetaHarnessState::default())
+            .build(),
+        None,
+    );
+    assert!(
+        super::prediction_admitted(Some(&default_frozen)),
+        "未配置时预测默认开启"
+    );
+
+    let enabled = FrozenSessionData::from_frozen_parts(frozen_with_prediction(true), None);
+    assert!(super::prediction_admitted(Some(&enabled)));
+
+    let disabled = FrozenSessionData::from_frozen_parts(frozen_with_prediction(false), None);
+    assert!(
+        !super::prediction_admitted(Some(&disabled)),
+        "冻结值为 false 时不得调度预测"
+    );
+
+    assert!(
+        super::prediction_admitted(None),
+        "缺 frozen 的异常会话按默认开启，不改变既有行为"
+    );
+}

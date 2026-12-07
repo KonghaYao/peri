@@ -42,6 +42,7 @@
 //! - `plugin` — 插件契约（PluginManifest/LoadedPlugin/PluginLoadResult/PluginManagerPort）
 //! - `builtin_mcp` — builtin MCP 注册表纯数据（实例 / 原始工具名 / effective name / direct / 声明模板；`v5` 子模块为单出口能力声明与迁移映射，默认路径未切换）
 //! - `ports` — 装配注入端口（McpPoolPort/ToolSearchPort/AgentCatalogPort）
+//! - `mcp_tool_policy` — 会话 `allowed_tools` 白名单的严格解析与准入判定（唯一权威）
 
 pub mod acp_mcp;
 pub mod agents;
@@ -77,6 +78,7 @@ pub mod mcp_apps;
 pub mod mcp_apps_facade;
 pub mod mcp_control;
 pub mod mcp_skill_registry;
+pub mod mcp_tool_policy;
 pub use mcp_skill_registry as mcp_skills;
 pub mod messages;
 pub mod meta_harness;

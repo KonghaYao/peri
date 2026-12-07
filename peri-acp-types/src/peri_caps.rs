@@ -12,6 +12,18 @@ pub struct PeriCaps {
     /// 控制 `UsageUpdate._meta.{inputTokens, outputTokens, cacheReadTokens, requestId, model, stopReason}`
     #[serde(default)]
     pub token_stats: bool,
+    /// `peri.usageCoverage`：允许 host 为「provider 未返回 usage」的调用发送
+    /// 调用收据（`UsageUpdate._meta.tokensReported=false`）。
+    ///
+    /// 收据只证明「发生过一次调用、但没有 token 上报」，其 `used=0` /
+    /// `size=context_window` 是 ACP 必填占位，协商本 cap 的消费者必须在
+    /// `tokensReported=false` 时忽略这两个数。仅在 `token_stats == true`
+    /// 时生效：二者同时为真才产生收据，单独打开本 flag 不得改变 wire。
+    /// 默认 false —— 旧客户端不会收到收据。与基线的 wire 差异只在「provider 未
+    /// 返回 usage」这一路：基线把缺失折叠成 0 并发 `used=0` 数值帧，现在不发任何
+    /// 帧（这是不伪造 0 的意图，不是兼容保证）；有 usage 的帧形状不变。
+    #[serde(default)]
+    pub usage_coverage: bool,
     /// 控制 `AvailableCommandsUpdate._meta.skillNames`
     #[serde(default)]
     pub skill_names: bool,
@@ -116,6 +128,7 @@ impl PeriCaps {
         }
         Self {
             token_stats: meta_bool(meta, "peri.tokenStats"),
+            usage_coverage: meta_bool(meta, "peri.usageCoverage"),
             skill_names: meta_bool(meta, "peri.skillNames"),
             replay: meta_bool(meta, "peri.replay"),
             agent_event: meta_bool(meta, "peri.agentEvent"),
@@ -171,6 +184,10 @@ impl PeriCaps {
     pub fn to_agent_meta(&self) -> serde_json::Map<String, Value> {
         let mut m = serde_json::Map::new();
         m.insert("peri.tokenStats".into(), Value::Bool(self.token_stats));
+        m.insert(
+            "peri.usageCoverage".into(),
+            Value::Bool(self.usage_coverage),
+        );
         m.insert("peri.skillNames".into(), Value::Bool(self.skill_names));
         m.insert("peri.replay".into(), Value::Bool(self.replay));
         m.insert("peri.agentEvent".into(), Value::Bool(self.agent_event));
@@ -240,6 +257,7 @@ impl PeriCaps {
     pub fn all_enabled() -> Self {
         Self {
             token_stats: true,
+            usage_coverage: true,
             skill_names: true,
             replay: true,
             agent_event: true,

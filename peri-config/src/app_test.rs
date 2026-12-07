@@ -540,6 +540,53 @@ fn middleware_true_is_valid() {
 }
 
 #[test]
+fn behavior_policy_keys_are_known_and_retain_both_values() {
+    use peri_acp_types::meta_harness::{PREDICTION_KEY, SESSION_TITLE_KEY};
+
+    for enabled in [true, false] {
+        let json = format!(
+            r#"{{"meta_harness":{{"{SESSION_TITLE_KEY}":{enabled},"{PREDICTION_KEY}":{enabled}}}}}"#
+        );
+        let mut cfg: AppConfig = serde_json::from_str(&json).unwrap();
+        cfg.validate_meta_harness();
+        let map = cfg.meta_harness.unwrap();
+        assert_eq!(map.get(SESSION_TITLE_KEY), Some(&enabled));
+        assert_eq!(map.get(PREDICTION_KEY), Some(&enabled));
+        assert_eq!(map.len(), 2, "行为策略键不得被当作未知键剔除");
+    }
+}
+
+#[test]
+fn behavior_policy_keys_reject_non_boolean_values() {
+    for json in [
+        r#"{"meta_harness":{"SessionTitle":"off"}}"#,
+        r#"{"meta_harness":{"Prediction":0}}"#,
+    ] {
+        let error = serde_json::from_str::<AppConfig>(json).unwrap_err();
+        assert!(
+            error.to_string().contains("expected a boolean"),
+            "非布尔值必须沿用既有解析错误路径：{error}"
+        );
+    }
+}
+
+#[test]
+fn behavior_policy_keys_merge_workspace_over_global() {
+    let mut global = AppConfig {
+        meta_harness: Some(mh(&[("SessionTitle", true), ("Prediction", false)])),
+        ..make_global()
+    };
+    let workspace = AppConfig {
+        meta_harness: Some(mh(&[("SessionTitle", false)])),
+        ..Default::default()
+    };
+    global.merge_overrides(workspace);
+    let map = global.meta_harness.unwrap();
+    assert_eq!(map.get("SessionTitle"), Some(&false), "工作区覆盖全局");
+    assert_eq!(map.get("Prediction"), Some(&false), "未覆盖的全局键保留");
+}
+
+#[test]
 fn unknown_key_warns_and_is_ignored() {
     let json = r#"{"meta_harness":{"NotAMiddleware":false,"01_intro":true}}"#;
     let mut cfg: AppConfig = serde_json::from_str(json).unwrap();

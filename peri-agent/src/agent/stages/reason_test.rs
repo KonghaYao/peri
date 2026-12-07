@@ -155,7 +155,8 @@ async fn test_run_reason_emits_turn_error_interrupted_on_null_llm() {
                 );
                 found_turn_error = true;
             }
-            ObserveEvent::LlmCallEnd { .. } => {
+            ObserveEvent::LlmCallEnd { usage, .. } => {
+                assert_eq!(usage, None, "失败路径没有 provider usage，不得伪造 0");
                 found_llm_call_end = true;
             }
             _ => {}
@@ -163,6 +164,110 @@ async fn test_run_reason_emits_turn_error_interrupted_on_null_llm() {
     }
     assert!(found_turn_error, "Interrupted 时应 emit TurnError");
     assert!(found_llm_call_end, "应同时 emit LlmCallEnd（现有行为）");
+}
+
+// ── provider usage 缺失 vs 显式 0（v2 事件形状）─────────────────────────────
+
+/// 成功返回固定 usage/request_id 的 LLM，用来区分「provider 未返回」与
+/// 「provider 明确返回零」。两条路径的 `LlmCallEnd` 必须产生不同事件。
+struct FixedUsageLlm {
+    usage: Option<peri_model::TokenUsage>,
+    request_id: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl crate::agent::react::ReactLLM for FixedUsageLlm {
+    async fn generate_reasoning(
+        &self,
+        _messages: &[BaseMessage],
+        _tools: &[&dyn crate::tools::BaseTool],
+        _streaming: Option<crate::agent::react::StreamingContext>,
+    ) -> crate::error::AgentResult<crate::agent::react::Reasoning> {
+        let mut reasoning = crate::agent::react::Reasoning::with_answer("thinking", "answer");
+        reasoning.usage = self.usage.clone();
+        reasoning.request_id = self.request_id.clone();
+        reasoning.model = "claude-test".to_string();
+        Ok(reasoning)
+    }
+
+    fn model_name(&self) -> String {
+        "claude-test".to_string()
+    }
+}
+
+async fn run_success_reason(
+    usage: Option<peri_model::TokenUsage>,
+    request_id: Option<&str>,
+) -> ObserveEvent {
+    let (bus, mut handles) = EventBus::new(EventBusConfig::default());
+    let cwd: Arc<str> = Arc::from("/tmp/usage-shape");
+    let frozen = FrozenContext::builder().build();
+    let session = Session::new(cwd, frozen, None);
+    let turn = session.start_turn();
+    let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
+        .with_event_bus(Arc::new(bus))
+        .with_llm(Arc::new(FixedUsageLlm {
+            usage,
+            request_id: request_id.map(str::to_owned),
+        }))
+        .build();
+    let result = crate::agent::stages::reason::run_reason(ReasonInput {
+        context: ctx,
+        has_tool_calls: false,
+    })
+    .await;
+    assert!(result.is_ok(), "固定 usage LLM 应成功: {result:?}");
+    while let Some(event) = handles.try_observe() {
+        if matches!(event, ObserveEvent::LlmCallEnd { .. }) {
+            return event;
+        }
+    }
+    panic!("成功路径必须 emit LlmCallEnd");
+}
+
+#[tokio::test]
+async fn a_successful_call_without_provider_usage_keeps_usage_none() {
+    let event = run_success_reason(None, Some("req-no-usage")).await;
+    let ObserveEvent::LlmCallEnd {
+        usage, request_id, ..
+    } = event
+    else {
+        panic!("expected LlmCallEnd");
+    };
+    assert_eq!(usage, None, "provider 未返回 usage 时必须保持 None");
+    assert_eq!(
+        request_id.as_deref(),
+        Some("req-no-usage"),
+        "request_id 与 usage 独立：无 usage 也必须保留 id"
+    );
+}
+
+#[tokio::test]
+async fn a_successful_call_with_explicit_zero_usage_stays_some_zero() {
+    let event = run_success_reason(Some(peri_model::TokenUsage::new(0, 0)), None).await;
+    let ObserveEvent::LlmCallEnd { usage, .. } = event else {
+        panic!("expected LlmCallEnd");
+    };
+    assert_eq!(
+        usage,
+        Some(peri_model::TokenUsage::new(0, 0)),
+        "显式 0 必须与缺失可区分"
+    );
+}
+
+#[tokio::test]
+async fn provider_usage_none_and_explicit_zero_emit_different_events() {
+    let missing = run_success_reason(None, None).await;
+    let zero = run_success_reason(Some(peri_model::TokenUsage::new(0, 0)), None).await;
+    let usage_of = |event: &ObserveEvent| match event {
+        ObserveEvent::LlmCallEnd { usage, .. } => usage.clone(),
+        _ => panic!("expected LlmCallEnd"),
+    };
+    assert_ne!(
+        usage_of(&missing),
+        usage_of(&zero),
+        "缺失与明确 0 不得折叠成同一事件"
+    );
 }
 
 // ── run_on_error 行为断言（S1.3）──────────────────────────────────────────────

@@ -70,6 +70,7 @@ for line in sys.stdin:
         defer_loading: None,
         source: Some(ConfigSource::Global(std::path::PathBuf::from("settings.json"))),
         workspace_path: None,
+        allowed_tools: None,
         x_registry: None,
     }
 }

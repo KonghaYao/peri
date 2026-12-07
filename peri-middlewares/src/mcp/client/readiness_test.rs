@@ -102,6 +102,7 @@ fn system_config(required_tools: Option<Vec<String>>, timeout_ms: Option<u64>) -
         defer_loading: None,
         workspace_path: None,
         source: None,
+        allowed_tools: None,
         x_registry: None,
     }
 }

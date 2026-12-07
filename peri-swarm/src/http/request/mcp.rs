@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use peri_acp_types::mcp_tool_policy::ToolAllowlist;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -33,8 +34,9 @@ struct McpToolBody {
     transport: Option<Value>,
     #[serde(default)]
     require_approval: Option<Value>,
-    /// Echoed as a historical declaration only; the deployment forwards it and
-    /// never treats it as an authorization boundary (`design §5.1`).
+    /// Official `allowed_tools` declaration. Validated by
+    /// [`validate_allowed_tools`] and stored verbatim (arrays and the supported
+    /// object shapes); the host enforces it at bridge construction.
     #[serde(default)]
     allowed_tools: Option<Value>,
     /// Official fields that have no runtime in this deployment. They are
@@ -89,7 +91,8 @@ pub fn resolve_tools(body: &CreateSessionBody) -> Result<Vec<McpToolSpec>, Swarm
         .iter()
         .enumerate()
         .map(|(index, value)| normalize_tool(prefix, index, value))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()
+        .and_then(|specs| ensure_unique_server_labels(specs, prefix))
 }
 
 fn declared_tools<'a>(
@@ -183,10 +186,9 @@ fn normalize_tool(prefix: &str, index: usize, value: &Value) -> Result<McpToolSp
         &format!("{path}.require_approval"),
         &[ValueKind::String, ValueKind::Object],
     )?;
-    spec.allowed_tools = verbatim_tool_value(
+    spec.allowed_tools = validate_allowed_tools(
         body.allowed_tools.as_ref(),
         &format!("{path}.allowed_tools"),
-        &[ValueKind::Array, ValueKind::Object],
     )?;
     ensure_tool_applicable(&body, &path)?;
     // `defer_loading` 是**Peri 扩展**：官方 `AgentToolResourceMcp` 没有这个字段
@@ -211,7 +213,9 @@ fn invalid_tool(field: impl Into<String>, reason: &str) -> SwarmError {
 }
 
 /// Type-check the official MCP capability fields, then run the single shared
-/// rejection matrix. `allowed_tools` is intentionally not part of it.
+/// rejection matrix. `allowed_tools` is validated separately by
+/// [`validate_allowed_tools`] (its shape rules and the `read_only` rejection
+/// live in `peri_acp_types::mcp_tool_policy`, the single parsing authority).
 fn ensure_tool_applicable(body: &McpToolBody, path: &str) -> Result<(), SwarmError> {
     let credential_id = match body.credential_id.as_ref() {
         None | Some(Value::Null) => None,
@@ -460,7 +464,6 @@ fn normalize_headers(value: Option<&Value>, field: &str) -> Result<Vec<McpHeader
 #[derive(Clone, Copy)]
 enum ValueKind {
     String,
-    Array,
     Object,
 }
 
@@ -477,7 +480,6 @@ fn verbatim_tool_value(
     }
     let matches = allowed.iter().any(|kind| match kind {
         ValueKind::String => value.is_string(),
-        ValueKind::Array => value.is_array(),
         ValueKind::Object => value.is_object(),
     });
     if !matches {
@@ -487,6 +489,76 @@ fn verbatim_tool_value(
         ));
     }
     Ok(Some(value.clone()))
+}
+
+/// Validate one `allowed_tools` declaration and keep it **verbatim**.
+///
+/// The shape rules (and the `read_only` rejection) live in
+/// [`ToolAllowlist::parse`], the single parsing authority shared with the ACP
+/// host and the bridge runtime. Only the storage value stays verbatim here: it
+/// is what `compare_attach` compares and what the session row echoes back.
+///
+/// - `null` / absent ⇒ `None` (no narrowing);
+/// - supported shapes ⇒ `Some(original)` (an empty array denies every tool);
+/// - shape errors ⇒ `400 invalid_input` with `details.field` naming the layer;
+/// - `{"read_only": true}` ⇒ `422 unsupported_contract`: rmcp documents that
+///   tool annotations must never drive client tool-use decisions, so a
+///   server-authoritative read-only hint cannot be an authorization boundary.
+fn validate_allowed_tools(value: Option<&Value>, field: &str) -> Result<Option<Value>, SwarmError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    match ToolAllowlist::parse(value) {
+        Ok(_) => Ok(Some(value.clone())),
+        Err(error) => {
+            let path = allowed_tools_error_path(field, &error.path);
+            if error.reason
+                == peri_acp_types::mcp_tool_policy::TOOL_ALLOWLIST_REASON_READ_ONLY_UNAVAILABLE
+            {
+                Err(SwarmError::unsupported_contract_field(
+                    &path,
+                    peri_acp_types::mcp_tool_policy::TOOL_ALLOWLIST_REASON_READ_ONLY_UNAVAILABLE,
+                ))
+            } else {
+                Err(invalid_tool(path, error.reason))
+            }
+        }
+    }
+}
+
+fn allowed_tools_error_path(field: &str, suffix: &str) -> String {
+    if suffix.is_empty() {
+        field.to_owned()
+    } else if suffix.starts_with('[') {
+        format!("{field}{suffix}")
+    } else {
+        format!("{field}.{suffix}")
+    }
+}
+
+/// Reject duplicate `server_label`s before anything reaches ACP.
+///
+/// The label is the policy identity: two entries with the same label would make
+/// `allowed_tools` ambiguous (which declaration applies to which connection?).
+/// ACP rejects the duplicate too, but maps to `-32602` without a field path;
+/// this pre-check keeps the precise `details.field` for the caller.
+fn ensure_unique_server_labels(
+    specs: Vec<McpToolSpec>,
+    prefix: &str,
+) -> Result<Vec<McpToolSpec>, SwarmError> {
+    let mut seen = BTreeMap::new();
+    for (index, spec) in specs.iter().enumerate() {
+        if seen.insert(spec.server_label.as_str(), index).is_some() {
+            return Err(invalid_tool(
+                format!("{prefix}[{index}].server_label"),
+                "duplicate_server_label",
+            ));
+        }
+    }
+    Ok(specs)
 }
 
 pub fn resolve_tools_value(value: &Value, field: &str) -> Result<Vec<McpToolSpec>, SwarmError> {
@@ -499,5 +571,6 @@ pub fn resolve_tools_value(value: &Value, field: &str) -> Result<Vec<McpToolSpec
         .iter()
         .enumerate()
         .map(|(index, value)| normalize_tool(field, index, value))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()
+        .and_then(|specs| ensure_unique_server_labels(specs, field))
 }

@@ -322,17 +322,18 @@ pub enum ObserveEvent {
         /// LLM 输出文本（成功路径：final_answer 或 thought；错误路径：format!("ERROR: {}", e)）
         /// 与 v1 ExecutorEvent::LlmCallEnd.output 对齐，用于 Langfuse Generation 追踪
         output: String,
-        input_tokens: u64,
-        output_tokens: u64,
-        /// Prompt cache 创建/读取的 token 数。
+        /// Provider 本次调用的 token 用量。
         ///
-        /// `Some(0)` 表示 provider 明确报告本次未命中；`None` 表示 provider
-        /// 未提供该统计。二者不得折叠，否则 turn 级 coverage 会漏掉零命中请求。
+        /// `None` = provider 未返回 usage（不得用 0 占位）；`Some(零值)` =
+        /// provider 明确上报零。二者必须保持可区分：把缺失折叠成 0 会让下游
+        /// 把「未知」误读成「免费」。
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        cache_creation_input_tokens: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cache_read_input_tokens: Option<u64>,
+        usage: Option<peri_model::TokenUsage>,
         /// Provider 返回的请求 ID（用于关联日志/遥测；None 表示 Provider 未返回）
+        ///
+        /// 与 `usage` 独立：provider 可能返回 request_id 但不返回 usage，
+        /// 二者不得互相推导或覆盖。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
     /// Compact 阶段开始

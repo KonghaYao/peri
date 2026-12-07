@@ -51,10 +51,15 @@ use crate::sandbox::SandboxMcpBinding;
 /// `_meta` keys carrying the caller's OpenAI tool declaration on one ACP
 /// `mcpServers` entry (S8a2).
 ///
-/// Values are preserved verbatim. S8a2 injects the declaration; it does not
-/// enforce approval or tool filtering, so the host currently reads only
-/// `peri.subscriptions` from that `_meta` and ignores these keys.
+/// Values are preserved verbatim. `require_approval` is forwarded for the host;
+/// `peri.openai.allowed_tools` is parsed by the host
+/// (`peri_acp::host::requests::session_mcp_setup`) into an enforced per-server
+/// allowlist — see [`META_ALLOWED_TOOLS`] for the historical-row rule.
 const META_REQUIRE_APPROVAL: &str = "peri.openai.require_approval";
+/// Per-server allowlist carrier. Stored rows keep the caller's original value;
+/// the host enforces it (only narrowing is possible). A stored value that the
+/// single parser cannot interpret is forwarded as `[]` with a `mcp.tool_policy`
+/// warning: fail-closed, and the row itself is never rewritten (idempotent).
 const META_ALLOWED_TOOLS: &str = "peri.openai.allowed_tools";
 const META_EXTRA: &str = "peri.openai.extra";
 
@@ -209,6 +214,46 @@ pub struct PromptReply {
     pub pending_tasks: u32,
 }
 
+/// `_meta` value for one stored `allowed_tools` declaration.
+///
+/// New requests are validated at the HTTP edge, so an uninterpretable value can
+/// only come from a row written before enforcement. Hard-failing would brick
+/// every attach/recovery path that carries such a row (including callers with no
+/// HTTP surface); the value is therefore downgraded to `[]` — the same
+/// fail-closed outcome without rewriting the row (idempotent, and
+/// `compare_attach` keeps comparing the original value). The server still
+/// connects and is still discovered, only its tools become unreachable.
+fn forwarded_allowed_tools(tool: &McpToolSpec) -> Option<Value> {
+    let value = tool.allowed_tools.as_ref()?;
+    match peri_acp_types::mcp_tool_policy::ToolAllowlist::parse(value) {
+        Ok(_) => Some(value.clone()),
+        Err(error) => {
+            tracing::warn!(
+                target: "mcp.tool_policy",
+                server = %tool.server_label,
+                reason = error.reason,
+                path = %error.path,
+                declared = %truncated_declaration(value),
+                "stored allowed_tools cannot be interpreted; forwarding an empty list \
+                 (migration: rewrite agent.tools with a supported shape)"
+            );
+            Some(Value::Array(Vec::new()))
+        }
+    }
+}
+
+/// 日志用的有界声明文本：只截断，不解析、不改写。
+fn truncated_declaration(value: &Value) -> String {
+    const LIMIT: usize = 256;
+    let rendered = value.to_string();
+    if rendered.chars().count() <= LIMIT {
+        return rendered;
+    }
+    let mut truncated: String = rendered.chars().take(LIMIT).collect();
+    truncated.push('…');
+    truncated
+}
+
 /// One ACP `mcpServers` entry for a caller-declared MCP tool.
 ///
 /// The transport is always HTTP (the OpenAI Agents API MCP tool shape has no
@@ -225,8 +270,8 @@ fn mcp_server_entry(tool: &McpToolSpec) -> Value {
     if let Some(value) = &tool.require_approval {
         meta.insert(META_REQUIRE_APPROVAL.to_owned(), value.clone());
     }
-    if let Some(value) = &tool.allowed_tools {
-        meta.insert(META_ALLOWED_TOOLS.to_owned(), value.clone());
+    if let Some(value) = forwarded_allowed_tools(tool) {
+        meta.insert(META_ALLOWED_TOOLS.to_owned(), value);
     }
     if !tool.extra.is_empty() {
         meta.insert(META_EXTRA.to_owned(), Value::Object(tool.extra.clone()));
@@ -492,6 +537,12 @@ impl AcpChild {
         // Token counts only travel on `usage_update._meta`; the gateway
         // persists them per turn, so the capability must be requested.
         caps.token_stats = true;
+        // Explicit dependency: a call whose provider reports no usage becomes a
+        // `tokensReported=false` receipt, which the projection turns into
+        // `model_calls` (so “unknown” is not read as “free”). Requires
+        // `token_stats`; both are already on through `all_enabled()`, and stating
+        // them here keeps the contract visible if the defaults change.
+        caps.usage_coverage = true;
         let response = self
             .client
             .send_request(

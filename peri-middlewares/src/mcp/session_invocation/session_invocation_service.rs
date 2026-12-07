@@ -513,7 +513,24 @@ impl SessionInvocationService {
                 bridge.mcp_server_name() == Some(server_id)
                     && bridge.mcp_tool_name() == Some(tool_name)
             })
-            .ok_or(NotExecutedCause::TargetUnbound)?;
+            .ok_or_else(|| {
+                // 目录里没有：区分“策略拒绝”与“目标未绑定”。调用方本就知道该
+                // 工具存在（它带着具体 `(server, tool)` 来），报 `PolicyDenied`
+                // 比 `TargetUnbound` 准确；否则维持原语义。
+                if self
+                    .pool
+                    .client_visible_to(server_id, Some(self.session_id.as_str()))
+                    .is_some()
+                    && self
+                        .pool
+                        .server_tool_allowlist(server_id)
+                        .is_some_and(|policy| !policy.admits(tool_name))
+                {
+                    NotExecutedCause::PolicyDenied
+                } else {
+                    NotExecutedCause::TargetUnbound
+                }
+            })?;
         let peer = Arc::clone(bridge.client_handle());
         let server_generation = self.pool.handle_generation(&peer);
         if peer.peer.is_none() {

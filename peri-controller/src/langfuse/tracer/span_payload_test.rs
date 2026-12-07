@@ -456,3 +456,35 @@ async fn test_workflow_span_carries_plan_input() {
         "workflow span 应携带 plan input"
     );
 }
+
+/// v1 路径：`ExecutorEvent::LlmCallEnd.usage` 保持可选。缺失时不得构造
+/// `Some(0,0)`，request_id 仍须独立透传。
+#[test]
+fn test_v1_llm_call_end_without_usage_stays_none() {
+    use crate::langfuse::bridge::UnifiedLangfuseEvent;
+    use peri_agent::agent::events::ExecutorEvent;
+
+    let event = UnifiedLangfuseEvent::from_executor_event(ExecutorEvent::LlmCallEnd {
+        step: 2,
+        model: "claude-4.7".to_string(),
+        output: String::new(),
+        usage: None,
+        stop_reason: None,
+        request_id: Some("req-no-usage".to_string()),
+        source_agent_id: None,
+    })
+    .expect("v1 LlmCallEnd must map to a Langfuse event");
+    match event {
+        UnifiedLangfuseEvent::LlmCallEnd {
+            usage, request_id, ..
+        } => {
+            assert_eq!(usage, None, "缺失 usage 不得伪造 0 计费");
+            assert_eq!(
+                request_id.as_deref(),
+                Some("req-no-usage"),
+                "request_id 与 usage 独立"
+            );
+        }
+        other => panic!("expected LlmCallEnd, got {other:?}"),
+    }
+}

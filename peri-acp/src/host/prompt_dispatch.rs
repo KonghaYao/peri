@@ -681,14 +681,25 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     }
 
     // Prediction remains admitted before pool restoration and while the prompt lock is held.
+    // MetaHarness 在会话准入时冻结；关闭后在这里短路，不排 task、不发预测请求。
     if !is_continuation && result.is_ok() {
-        super::prediction::spawn_prediction(
-            transport,
-            &prompt_session_id,
-            sessions,
-            cfg,
-            prediction_execution,
-        );
+        let prediction_enabled = {
+            let sessions = sessions.lock().await;
+            super::prediction::prediction_admitted(
+                sessions
+                    .get(&prompt_session_id)
+                    .and_then(|state| state.frozen.as_ref()),
+            )
+        };
+        if prediction_enabled {
+            super::prediction::spawn_prediction(
+                transport,
+                &prompt_session_id,
+                sessions,
+                cfg,
+                prediction_execution,
+            );
+        }
     }
 
     let mut abandoned_thread = None;

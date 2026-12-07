@@ -143,6 +143,127 @@ fn test_llm_call_end_no_usage_filtered() {
     );
 }
 
+#[test]
+fn test_llm_call_end_no_usage_emits_receipt_when_coverage_is_negotiated() {
+    let event = ExecutorEvent::LlmCallEnd {
+        step: 3,
+        model: "claude-test".to_string(),
+        output: "ERROR: boom".to_string(),
+        usage: None,
+        stop_reason: None,
+        request_id: Some("req-receipt".to_string()),
+        source_agent_id: None,
+    };
+    let caps = PeriCaps {
+        token_stats: true,
+        usage_coverage: true,
+        ..Default::default()
+    };
+    let mapped = crate::event::mapper::map_event(&event, 200_000, &caps);
+    assert_eq!(mapped.len(), 1);
+    let SessionUpdate::UsageUpdate(usage) = &mapped[0].updates[0] else {
+        panic!("expected UsageUpdate receipt, got {:?}", mapped[0].updates);
+    };
+    assert_eq!(usage.used, 0, "ACP 必填占位");
+    assert_eq!(usage.size, 200_000, "ACP 必填占位");
+    let meta = usage.meta.as_ref().expect("receipt meta");
+    assert_eq!(meta["tokensReported"], serde_json::json!(false));
+    assert_eq!(meta["model"], serde_json::json!("claude-test"));
+    assert_eq!(meta["requestId"], serde_json::json!("req-receipt"));
+    for key in [
+        "inputTokens",
+        "outputTokens",
+        "cacheReadTokens",
+        "cacheCreationTokens",
+        "stopReason",
+    ] {
+        assert!(
+            meta.get(key).is_none(),
+            "收据不得携带数值/结束原因 `{key}`: {meta:?}"
+        );
+    }
+}
+
+#[test]
+fn test_llm_call_end_coverage_without_token_stats_emits_nothing() {
+    // 耦合规则：`usageCoverage` 单独为 true 不产生收据，仅 token_stats 生效。
+    let event = ExecutorEvent::LlmCallEnd {
+        step: 1,
+        model: "test".to_string(),
+        output: "ERROR".to_string(),
+        usage: None,
+        stop_reason: None,
+        request_id: Some("req-receipt".to_string()),
+        source_agent_id: None,
+    };
+    let caps = PeriCaps {
+        token_stats: false,
+        usage_coverage: true,
+        ..Default::default()
+    };
+    let mapped = crate::event::mapper::map_event(&event, 200_000, &caps);
+    assert!(
+        mapped.iter().all(|m| m.updates.is_empty()),
+        "token_stats 未协商时不得产生收据"
+    );
+}
+
+#[test]
+fn test_explicit_zero_usage_marks_tokens_reported_true() {
+    let event = ExecutorEvent::LlmCallEnd {
+        step: 1,
+        model: "claude-test".to_string(),
+        output: "ok".to_string(),
+        usage: Some(TokenUsage::new(0, 0)),
+        stop_reason: Some(StopReason::EndTurn),
+        request_id: None,
+        source_agent_id: None,
+    };
+    let caps = PeriCaps {
+        token_stats: true,
+        usage_coverage: true,
+        ..Default::default()
+    };
+    let mapped = crate::event::mapper::map_event(&event, 100_000, &caps);
+    let SessionUpdate::UsageUpdate(usage) = &mapped[0].updates[0] else {
+        panic!("expected UsageUpdate");
+    };
+    let meta = usage.meta.as_ref().expect("token meta");
+    assert_eq!(meta["inputTokens"], serde_json::json!(0));
+    assert_eq!(meta["outputTokens"], serde_json::json!(0));
+    assert_eq!(
+        meta["tokensReported"],
+        serde_json::json!(true),
+        "显式 0 是上报：必须与收据可区分"
+    );
+}
+
+#[test]
+fn test_usage_without_coverage_cap_keeps_todays_wire_shape() {
+    let event = ExecutorEvent::LlmCallEnd {
+        step: 1,
+        model: "claude-test".to_string(),
+        output: "ok".to_string(),
+        usage: Some(TokenUsage::new(10, 2)),
+        stop_reason: None,
+        request_id: None,
+        source_agent_id: None,
+    };
+    let caps = PeriCaps {
+        token_stats: true,
+        ..Default::default()
+    };
+    let mapped = crate::event::mapper::map_event(&event, 100_000, &caps);
+    let SessionUpdate::UsageUpdate(usage) = &mapped[0].updates[0] else {
+        panic!("expected UsageUpdate");
+    };
+    let meta = usage.meta.as_ref().expect("token meta");
+    assert!(
+        meta.get("tokensReported").is_none(),
+        "旧客户端 wire 不得新增键: {meta:?}"
+    );
+}
+
 // ── Non-Category-① 变体：wildcard 无 SessionUpdate ────────────────────────
 // 所有非 Category ① 变体现在通过 wildcard 产生空 updates
 

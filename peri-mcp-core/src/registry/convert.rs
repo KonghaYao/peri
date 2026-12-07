@@ -710,6 +710,7 @@ fn blank_config(
         system_mcp_timeout: None,
         source: None,
         workspace_path: None,
+        allowed_tools: None,
         x_registry: Some(x_registry),
     }
 }

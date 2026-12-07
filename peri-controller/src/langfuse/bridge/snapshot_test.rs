@@ -114,10 +114,7 @@ async fn observe_raw_request_supersedes_snapshot_for_completed_generation() {
         step: 0,
         model: "provider-model".to_string(),
         output: "answer".to_string(),
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_creation_input_tokens: None,
-        cache_read_input_tokens: None,
+        usage: Some(peri_model::TokenUsage::new(0, 0)),
         request_id: None,
     });
     let end = tracer.lock().on_turn_end(TurnTelemetryOutcome::Completed);

@@ -101,6 +101,8 @@ pub(crate) struct SessionTitle {
     config: Arc<parking_lot::RwLock<crate::provider::PeriConfig>>,
     provider: Arc<parking_lot::RwLock<LlmProvider>>,
     route: Option<peri_acp_types::model::ModelTransportRoute>,
+    /// 会话准入时冻结的 MetaHarness 自动标题策略；关闭后 `observe` 不排队、不 spawn。
+    enabled: bool,
 }
 
 impl SessionTitle {
@@ -109,6 +111,7 @@ impl SessionTitle {
         id: &str,
         cfg: &AcpServerConfig,
         transport: &Arc<dyn AcpTransport>,
+        enabled: bool,
     ) -> Self {
         Self {
             slot,
@@ -119,10 +122,14 @@ impl SessionTitle {
             provider: cfg.provider.clone(),
             config: cfg.peri_config.clone(),
             route: cfg.model_transport_route.clone(),
+            enabled,
         }
     }
 
     pub(crate) fn observe(&self, content: &MessageContent) {
+        if !self.enabled {
+            return;
+        }
         if self.slot.stop.is_cancelled() {
             return;
         }

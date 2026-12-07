@@ -457,6 +457,7 @@ fn test_extract_mcp_servers() {
             workspace_path: None,
             x_registry: None,
             source: None,
+            allowed_tools: None,
         })),
     );
     manifest.mcp_servers = Some(servers);
@@ -584,6 +585,7 @@ fn test_extract_mcp_servers_manifest_has_priority_over_fallback() {
             workspace_path: None,
             x_registry: None,
             source: None,
+            allowed_tools: None,
         })),
     );
     manifest.mcp_servers = Some(servers);
@@ -681,6 +683,7 @@ fn test_merge_plugin_mcp_servers() {
             workspace_path: None,
             x_registry: None,
             source: None,
+            allowed_tools: None,
         },
     );
 
@@ -718,6 +721,7 @@ fn test_merge_plugin_mcp_servers() {
             workspace_path: None,
             x_registry: None,
             source: None,
+            allowed_tools: None,
         },
     );
 
