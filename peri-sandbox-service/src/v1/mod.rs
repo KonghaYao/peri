@@ -93,6 +93,11 @@ impl Problem {
             "file exceeds deployment byte limit",
         )
     }
+
+    /// Sticky fail-close only retires on executor unavailability, not local faults.
+    fn is_node_unavailable(&self) -> bool {
+        self.code == "node-unavailable"
+    }
 }
 
 impl From<SwarmError> for Problem {

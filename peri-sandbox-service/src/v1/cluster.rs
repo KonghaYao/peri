@@ -194,6 +194,18 @@ fn unavailable(reason: impl Into<String>) -> Problem {
     Problem::new(StatusCode::SERVICE_UNAVAILABLE, "node-unavailable", reason)
 }
 
+/// Sticky locality is gone: same shape as an already-retired placement.
+///
+/// Close ≠ migrate — clients must recreate on a new sandbox id.
+fn closed_after_sticky_loss(kind: Option<&str>, method: &Method) -> Result<Response, Problem> {
+    match kind {
+        Some("delete") => Ok(StatusCode::NO_CONTENT.into_response()),
+        Some(_) => Err(Problem::retired()),
+        None if *method == Method::PUT => Err(Problem::retired()),
+        None => Err(Problem::missing()),
+    }
+}
+
 fn control_kind(method: &Method, op: &str) -> Option<&'static str> {
     match (method, op) {
         (&Method::PUT, "") => Some("create"),
@@ -346,6 +358,58 @@ impl Controller {
         .map_err(Problem::internal)
     }
 
+    /// Mark sticky placement closed. Locality is not moved to another worker.
+    async fn retire_sticky(&self, id: &str) -> Result<(), Problem> {
+        sqlx::query("UPDATE placement SET pending = NULL, retired = 1 WHERE id = ? AND retired = 0")
+            .bind(id)
+            .execute(&self.database)
+            .await
+            .map_err(Problem::internal)?;
+        Ok(())
+    }
+
+    /// Resolve the sticky executor or fail-close when it is gone / unreachable.
+    async fn sticky_node(
+        &self,
+        id: &str,
+        placement: &Placement,
+        kind: Option<&str>,
+        method: &Method,
+    ) -> Result<(&Node, NodeIdentity), Result<Response, Problem>> {
+        let Some(node) = self
+            .nodes
+            .iter()
+            .find(|node| node.config.id == placement.node)
+        else {
+            tracing::warn!(
+                sandbox_id = %id,
+                node = %placement.node,
+                "sticky executor missing from inventory; retiring placement"
+            );
+            if let Err(error) = self.retire_sticky(id).await {
+                return Err(Err(error));
+            }
+            return Err(closed_after_sticky_loss(kind, method));
+        };
+        match self.identify(node).await {
+            Ok(identity) => Ok((node, identity)),
+            Err(error) if error.is_node_unavailable() => {
+                tracing::warn!(
+                    sandbox_id = %id,
+                    node = %placement.node,
+                    detail = %error,
+                    "sticky executor unreachable; retiring placement (close ≠ migrate)"
+                );
+                if let Err(retire) = self.retire_sticky(id).await {
+                    return Err(Err(retire));
+                }
+                Err(closed_after_sticky_loss(kind, method))
+            }
+            // Controller-local faults (e.g. sqlite) must stay retryable.
+            Err(error) => Err(Err(error)),
+        }
+    }
+
     async fn forward(
         &self,
         id: &str,
@@ -380,12 +444,7 @@ impl Controller {
         };
         let mut placement = placement.ok_or_else(Problem::missing)?;
         if placement.retired {
-            return match kind {
-                Some("delete") => Ok(StatusCode::NO_CONTENT.into_response()),
-                Some(_) => Err(Problem::retired()),
-                None if parts.method == Method::PUT => Err(Problem::retired()),
-                None => Err(Problem::missing()),
-            };
+            return closed_after_sticky_loss(kind, &parts.method);
         }
         if placement.pending.as_deref() == Some("delete") && kind != Some("delete") {
             return Err(Problem::busy());
@@ -415,12 +474,13 @@ impl Controller {
                     .map_err(Problem::internal)?;
             }
         }
-        let node = self
-            .nodes
-            .iter()
-            .find(|node| node.config.id == placement.node)
-            .ok_or_else(|| unavailable("assigned executor is missing from node inventory"))?;
-        let identity = self.identify(node).await?;
+        let (node, identity) = match self
+            .sticky_node(id, &placement, kind, &parts.method)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(closed) => return closed,
+        };
         let mut url = node
             .config
             .endpoint
@@ -453,7 +513,7 @@ impl Controller {
                 .endpoint
                 .join(&format!("/v1/sandboxes/{id}"))
                 .map_err(Problem::internal)?;
-            let status = self
+            let status = match self
                 .client
                 .get(status_url)
                 .bearer_auth(&node.token)
@@ -461,7 +521,14 @@ impl Controller {
                 .timeout(Duration::from_secs(5))
                 .send()
                 .await
-                .map_err(|_| unavailable("executor status is unavailable"))?;
+            {
+                Ok(status) => status,
+                Err(_) => {
+                    // Status probe never left this process; sticky target is gone.
+                    self.retire_sticky(id).await?;
+                    return closed_after_sticky_loss(kind, &parts.method);
+                }
+            };
             if !status.status().is_success() {
                 return relay(status).await;
             }
@@ -472,18 +539,23 @@ impl Controller {
                 .ok_or_else(Problem::not_ready)?;
             outbound = outbound.header(WORKER_HEADER, worker);
         }
-        let response = outbound.send().await.map_err(|_| {
-            if kind.is_some() || parts.method == Method::PUT || operation == "mcp" {
-                Problem::unknown("executor request outcome is unknown")
-            } else {
-                unavailable("executor is unreachable")
+        let response = match outbound.send().await {
+            Ok(response) => response,
+            Err(_) => {
+                if kind.is_some() || parts.method == Method::PUT || operation == "mcp" {
+                    // Side effect may already have started on the executor.
+                    return Err(Problem::unknown("executor request outcome is unknown"));
+                }
+                self.retire_sticky(id).await?;
+                return closed_after_sticky_loss(kind, &parts.method);
             }
-        })?;
+        };
         let status = response.status();
         if let Some(kind) = kind {
             if status != StatusCode::SERVICE_UNAVAILABLE && status != StatusCode::ACCEPTED {
+                // Do not clear a concurrent fail-close retirement (retired=1).
                 sqlx::query(
-                    "UPDATE placement SET pending=NULL,retired=? WHERE id=? AND sequence=?",
+                    "UPDATE placement SET pending=NULL,retired=? WHERE id=? AND sequence=? AND retired=0",
                 )
                 .bind(kind == "delete" && status == StatusCode::NO_CONTENT)
                 .bind(id)

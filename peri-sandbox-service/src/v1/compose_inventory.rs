@@ -214,4 +214,16 @@ nodes:
         let err = inventory_from_compose_yaml(yaml).unwrap_err();
         assert!(err.to_string().contains("no nodes with ports"));
     }
+
+    #[test]
+    fn accepts_leading_zero_decimal_ports() {
+        let yaml = r#"
+version: 1
+nodes:
+  box-a:
+    ports: ["018081:08081"]
+"#;
+        let nodes = inventory_from_compose_yaml(yaml).unwrap();
+        assert_eq!(nodes[0].endpoint, "http://127.0.0.1:18081");
+    }
 }
