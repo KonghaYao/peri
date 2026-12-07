@@ -41,6 +41,7 @@ pub(super) fn handle_list(
                 McpServerConnectionStatus::Failed => "failed",
                 McpServerConnectionStatus::Disconnected => "disconnected",
                 McpServerConnectionStatus::Disabled => "disabled",
+                McpServerConnectionStatus::Skipped => "skipped",
                 McpServerConnectionStatus::Uninitialized => "uninitialized",
             };
             let oauth_status = match server.oauth_status {

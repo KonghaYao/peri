@@ -16,6 +16,8 @@ pub enum ClientStatus {
     Failed(String),
     Disconnected,
     Disabled,
+    /// 普通实例因缺必需依赖被准入跳过（未写 `disabled`，可修复后重试）。
+    Skipped(String),
     /// 配置存在但从未尝试连接（不在 clients 表中，仅在 configs 表中）
     Uninitialized,
 }

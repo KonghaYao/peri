@@ -81,6 +81,8 @@ pub enum McpServerConnectionStatus {
     Failed,
     Disconnected,
     Disabled,
+    /// 缺必需依赖等准入跳过（与 `disabled` 区分）。
+    Skipped,
     Uninitialized,
 }
 

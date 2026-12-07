@@ -545,6 +545,10 @@ impl McpMiddleware {
                     disabled += 1;
                     lines.push(format!("- {} (disabled)", info.name));
                 }
+                ClientStatus::Skipped(reason) => {
+                    other += 1;
+                    lines.push(format!("- {} (skipped: {})", info.name, reason));
+                }
                 ClientStatus::Disconnected => {
                     other += 1;
                     lines.push(format!("- {} (disconnected)", info.name));

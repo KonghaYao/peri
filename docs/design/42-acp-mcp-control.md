@@ -15,6 +15,7 @@
 | `register` | 以新名称注册严格的 stdio 或 HTTP 配置；不覆盖静态或临时同名服务。完成后状态为 connected 或 needsAuthorization。 |
 | `restart` | 按目录中稳定名称复用原配置，撤销旧调用权并排空旧实例，然后建立新连接。 |
 | `stop` | 撤销新调用、排空关闭、保留配置和 stopped 条目，可重复 stop 或稍后 restart。 |
+| `reconcile` | 宿主在配置已提交后，按有效快照协调**单实例**：`upsert`（新增/替换）或 `remove`（卸载）。携带 `operationId`；同 id 成功重试返回 alreadyApplied，不得重选版本。`projectShadowed` 时不停止项目管理的实例。缺依赖保留诊断且不重连；dynamic 仅进入可发现目录；disabled 保持禁用。响应可带 `apply`（outcome / generation / effectiveSource）。不写全局配置，也不向 Agent 开放新的写盘权。 |
 
 HTTP 注册请求示例：
 

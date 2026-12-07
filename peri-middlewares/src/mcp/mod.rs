@@ -15,6 +15,7 @@ pub mod config;
 pub(crate) mod connection_gate;
 pub(crate) mod control;
 pub mod discover_tool;
+pub mod doctor;
 // ClientInitializeError 来自 rmcp crate（504 bytes），无法修改其定义
 #[allow(clippy::result_large_err)]
 pub mod initialize;
@@ -63,6 +64,12 @@ pub use config::{
     McpConfigError, McpConfigFile, McpServerConfig, OAuthConfig,
 };
 pub use connection_gate::McpCallGate;
+pub use doctor::{
+    admission_decision, analyze_dependencies, diagnose_deep, diagnose_static,
+    diagnose_static_process_env, ordinary_skip_reason, AdmissionDecision, DeepProbe,
+    DeepProbeOutcome, DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticScope,
+    DiagnosticStatus, EnvPresence, MapEnv, ObservingDeepProbe, PoolDeepProbe, ProcessEnv,
+};
 pub use middleware::McpMiddleware;
 pub use oauth_flow::{
     OAuthCallbackResult, OAuthFailureKind, OAuthFlowError, OAuthFlowEvent, OAuthFlowManager,

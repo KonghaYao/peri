@@ -556,6 +556,10 @@ impl McpClientPool {
                 server: server.to_string(),
                 reason: "disconnected".to_string(),
             }),
+            ClientStatus::Skipped(reason) => Err(SystemReadinessError::ConnectionFailed {
+                server: server.to_string(),
+                reason: reason.clone(),
+            }),
             ClientStatus::Uninitialized => Ok(None),
             ClientStatus::Connected => self.evaluate_connected_requirement(requirement, handle),
         }

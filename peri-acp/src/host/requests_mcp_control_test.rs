@@ -52,12 +52,12 @@ impl McpPoolPort for BlockingPool {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.entered.notify_one();
         self.release.notified().await;
-        Ok(McpControlResponse {
-            session_id: request.session_id().into(),
-            server_name: request.server_name().into(),
-            action: request.action(),
-            status: McpControlStatus::Stopped,
-        })
+        Ok(McpControlResponse::basic(
+            request.session_id(),
+            request.server_name(),
+            request.action(),
+            McpControlStatus::Stopped,
+        ))
     }
 }
 

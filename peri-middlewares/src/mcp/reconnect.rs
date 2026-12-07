@@ -95,6 +95,16 @@ impl McpClientPool {
                 server: server_name.to_string(),
                 status: ClientStatus::Disconnected,
             })?;
+        // 与 initialize 共用 Doctor 准入：缺必需依赖时跳过，避免无意义重连循环。
+        if let Some(reason) =
+            super::doctor::ordinary_skip_reason(&server_config, &super::doctor::ProcessEnv)
+        {
+            McpClientPool::insert_skipped(self, server_name, reason.clone());
+            return Err(McpPoolError::ConnectionFailed {
+                server: server_name.into(),
+                reason,
+            });
+        }
         self.close_server_connection(server_name, true)
             .await
             .map_err(|e| McpPoolError::ConnectionFailed {

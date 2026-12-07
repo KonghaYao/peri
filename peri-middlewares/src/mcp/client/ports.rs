@@ -367,6 +367,7 @@ fn mcp_server_info_projection(info: ServerInfo) -> McpServerInfo {
             ClientStatus::Failed(_) => McpServerConnectionStatus::Failed,
             ClientStatus::Disconnected => McpServerConnectionStatus::Disconnected,
             ClientStatus::Disabled => McpServerConnectionStatus::Disabled,
+            ClientStatus::Skipped(_) => McpServerConnectionStatus::Skipped,
             ClientStatus::Uninitialized => McpServerConnectionStatus::Uninitialized,
         },
         oauth_status: match info.oauth_status {

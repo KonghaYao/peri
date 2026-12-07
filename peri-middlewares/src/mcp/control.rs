@@ -12,7 +12,8 @@ use super::OAuthStatus;
 use peri_acp_types::command_registry::CommandRegistry;
 use peri_acp_types::mcp_control::{
     McpControlAction, McpControlError, McpControlRequest, McpControlResponse, McpControlStatus,
-    McpRegistrationConfig, McpServerControl, SessionMcpCatalogPort, SessionMcpCatalogSnapshot,
+    McpReconcileOutcomeKind, McpRegistrationConfig, McpServerControl, SessionMcpCatalogPort,
+    SessionMcpCatalogSnapshot,
 };
 use peri_acp_types::mcp_skills::McpSkillRegistry;
 use peri_acp_types::tools::BaseTool;
@@ -29,6 +30,23 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct PoolControl {
     slots: parking_lot::Mutex<HashMap<String, Arc<ServerSlot>>>,
     projections: parking_lot::Mutex<Vec<ProjectionBinding>>,
+    /// Last reconcile apply per server name (operation_id idempotency / retry).
+    applied_reconcile: parking_lot::Mutex<HashMap<String, AppliedReconcile>>,
+}
+
+/// Record of a reconcile apply used for same-operation retries (§8.2).
+#[derive(Clone)]
+pub(crate) struct AppliedReconcile {
+    pub(crate) operation_id: String,
+    pub(crate) target_fingerprint: u64,
+    pub(crate) outcome: McpReconcileOutcomeKind,
+    pub(crate) status: McpControlStatus,
+    pub(crate) generation: u64,
+    pub(crate) effective_source: Option<String>,
+    pub(crate) detail: Option<String>,
+    /// Successful terminal outcomes are returned as AlreadyApplied on retry.
+    /// Failed/missing-deps outcomes may retry connect without re-picking version.
+    pub(crate) terminal_success: bool,
 }
 
 #[derive(Default)]
@@ -628,6 +646,21 @@ impl McpClientPool {
                     .map_err(|_| McpControlError::invalid("invalid HTTP header value"))?;
             }
         }
+        if let McpControlRequest::Reconcile {
+            target:
+                peri_acp_types::mcp_control::McpReconcileTarget::Upsert { config, .. },
+            ..
+        } = &request
+        {
+            if let Some(headers) = &config.headers {
+                for (name, value) in headers {
+                    reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                        .map_err(|_| McpControlError::invalid("invalid HTTP header name"))?;
+                    reqwest::header::HeaderValue::from_str(value)
+                        .map_err(|_| McpControlError::invalid("invalid HTTP header value"))?;
+                }
+            }
+        }
         let session_id = request.session_id().to_owned();
         let name = request.server_name().to_owned();
         let action = request.action();
@@ -643,6 +676,11 @@ impl McpClientPool {
         let _control = slot.control_operation.try_lock().map_err(|_| {
             McpControlError::new(-32000, "server_busy", "MCP server operation is in progress")
         })?;
+        if action == McpControlAction::Reconcile {
+            return self
+                .reconcile_mcp(request, Arc::clone(&slot), session_id, name)
+                .await;
+        }
         let register_operation = if action == McpControlAction::Register {
             Some(slot.operation.clone().try_lock_owned().map_err(|_| {
                 McpControlError::new(-32000, "server_busy", "MCP server operation is in progress")
@@ -691,6 +729,7 @@ impl McpClientPool {
                     slot.note_config_revision();
                     slot.transient.store(true, Ordering::Release);
                 }
+                McpControlRequest::Reconcile { .. } => unreachable!("reconcile dispatched earlier"),
                 _ => {
                     if !self.configs.read().contains_key(&name) {
                         return Err(McpControlError::new(
@@ -756,12 +795,7 @@ impl McpClientPool {
             }
         };
         self.withdraw_discovery();
-        Ok(McpControlResponse {
-            session_id,
-            server_name: name,
-            action,
-            status,
-        })
+        Ok(McpControlResponse::basic(session_id, name, action, status))
     }
 }
 fn incomplete() -> McpControlError {
@@ -844,9 +878,16 @@ pub(crate) fn catalog_source(
     })
 }
 
+#[path = "control_reconcile.rs"]
+mod reconcile;
+
 #[cfg(test)]
 #[path = "control_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "control_reconcile_test.rs"]
+mod reconcile_tests;
 
 #[cfg(test)]
 #[path = "load_attempt_test.rs"]
