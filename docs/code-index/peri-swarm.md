@@ -160,6 +160,7 @@ service/store；`state_store_*`、`rivet_actor_*` 的部分用例与真实 provi
 
 外部依赖缺失时相关用例 `#[ignore]` 或显式失败。`PERI_TEST_POSTGRES_URL` 只用于每个用例
 独立 schema 的 store（`store/postgres`）契约测试；`state_store_*` 两库部署套件需要
-`PERI_SWARM_SESSION_STORE` 与 `PERI_SWARM_STATE_STORE`，变量缺失时普通 `--ignored` 运行会
-打印跳过行并返回（只有显式选中的部署用例才失败），不能把绿色结果当作数据库覆盖。运行命令
-与范围见 [testing 标准](../standards/testing.md)。
+`PERI_SWARM_SESSION_STORE` 与 `PERI_SWARM_STATE_STORE`。其中
+`state_store_agent_sessions_test` 调用 `required_env_strict()`，变量缺失时**即使走
+`--ignored` 也会 panic**；其余用例调用 `required_env()`，打印跳过行后返回。不能把绿色结果
+当作数据库覆盖。运行命令与范围见 [testing 标准](../standards/testing.md)。

@@ -166,8 +166,8 @@ Vault 路由在 `error` 内额外投影 `type`（`authentication_error` / `inval
 
 Vault 路由先过 `auth::guard` 的 Beta 门禁：缺失、重复或值不符的 `OpenAI-Beta` 返回
 `400 unsupported_beta`，**先于**「部署是否启用 Vault」的判定。通过门禁后，未启用 Vault 的部署
-才返回 `503 vaults_disabled`（Vault 信封，`type: "api_error"`）；注册表未接线时为
-`503 registry_unavailable`。
+才返回 `503 vaults_disabled`（Vault 信封，`type: "api_error"`）。`503 registry_unavailable`
+属于注册表路由，不适用于 Vault 路由。
 
 ### 2.6 分页
 
@@ -315,9 +315,12 @@ curl -N "$BASE/v1/agents/sessions/agent-demo-01/events?afterSeq=0" \
   （`peri-swarm/src/domain/cursor.rs` 的 `Cursor::reconcile_events`、
   `peri-swarm/src/domain/error.rs` 的 `SwarmError::conflicting_cursor`）。
 - 全都不给 = Tail：不读历史，只收订阅之后的实时帧。
-- `after` 等于或超过末尾时没有初始 backlog：先只有心跳，流保持打开；之后新到达的持久
-  item、实时 delta、`turn` 与官方帧仍会推送。用客户端超时或 `items.list` 收尾，不要等待
-  流自行关闭。
+- `after` 等于或超过末尾时没有持久 item 可补；若游标处存在上一 turn，服务端仍会**先重发该
+  turn 的终态**（`turn.completed` + `session.idle`，失败 turn 为 `turn.failed` + `error` +
+  `session.failed`；事件 id 与首次相同，空窗口也会重发），随后新到达的持久 item、实时 delta、
+  `turn` 与官方帧照常推送。客户端应按事件 id 去重，不要把旧终态当作新 turn
+  （`peri-swarm/src/service/replay.rs` 的 `seed_for` / `push_terminal`）。用客户端超时或
+  `items.list` 收尾，不要等待流自行关闭。
 
 ### 4.3 心跳与 `gap`
 
@@ -327,10 +330,13 @@ curl -N "$BASE/v1/agents/sessions/agent-demo-01/events?afterSeq=0" \
 
 订阅落后于广播容量时，网关发一帧 `gap{fromSeq,toSeq}` 后**结束流**。`gap` 的范围是持久化行
 的上界，不精确对应丢失行数（未持久化的 delta 不占 `seq`）。客户端应使用已处理的最后一个
-持久 item `seq` 重连补齐内容；但 `turn` 终态不持久化，若某个 turn 的最后一个持久 item 已
-处理而其终态落在缺口内，重连**不会**补发该 `turn` 终态。对缺口内可能结束的 turn，必须用
-`turns.retrieve`（或 `turns.list`）读取持久状态，不能只等 SSE（`peri-swarm/src/service/replay.rs`
-的 `seed_for` / `render`、`peri-swarm/src/store/mod.rs` 的 `SwarmTurnRow::to_official`）。
+持久 item `seq` 重连补齐内容。turn 终态行会落库（`peri-swarm/src/actor/reader/turns.rs` 的
+`persist_terminal_turn`），但终态**帧**不作为 item 持久、也没有自己的 `seq` 可供补发：重连
+能否重发上一 turn 的终态取决于窗口与 `seed_for`（空窗口或窗口落在上一 turn 内才重发；窗口内
+首个参与 turn 归类的行是 user 且上一 turn 已关闭时不再补发），所以不要依赖它——若终态可能
+落在缺口内，按 item `seq` 重连补齐内容后，用 `turns.retrieve`（或 `turns.list`）核对 turn
+状态，不能只等 SSE（`peri-swarm/src/service/replay.rs` 的 `seed_for` / `render`、
+`peri-swarm/src/store/mod.rs` 的 `SwarmTurnRow::to_official`）。
 
 ## 5. 追问、取消与审批
 
