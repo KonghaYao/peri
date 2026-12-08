@@ -239,47 +239,8 @@ impl PluginManagerPort for PluginManager {
     }
 
     async fn marketplace_remove(&self, name: &str) -> Result<(), String> {
-        // 与迁移前 TUI `cli_plugin::run_marketplace_remove` 逻辑一致：
-        // 过滤 known_marketplaces + 清除磁盘缓存目录。
-        let marketplaces = plugin::load_known_marketplaces(None).map_err(|e| e.to_string())?;
-        let original_len = marketplaces.len();
-
-        let removed_location = marketplaces
-            .iter()
-            .find(|mkt| MarketplaceManager::extract_name(&mkt.source) == name)
-            .filter(|marketplace| {
-                !matches!(
-                    &marketplace.source,
-                    MarketplaceSource::File { .. } | MarketplaceSource::Directory { .. }
-                )
-            })
-            .map(|km| km.install_location.clone());
-
-        let filtered: Vec<KnownMarketplace> = marketplaces
-            .into_iter()
-            .filter(|mkt| MarketplaceManager::extract_name(&mkt.source) != name)
-            .collect();
-
-        if filtered.len() == original_len {
-            return Err(format!("未找到名为 \"{name}\" 的 marketplace"));
-        }
-
-        plugin::save_known_marketplaces(&filtered, None).map_err(|e| e.to_string())?;
-        if let Some(loc) = removed_location {
-            let install_path = std::path::Path::new(&loc);
-            let cache_dir = self.cache_dir();
-            if install_path.exists() && cache_dir.exists() {
-                let cache_root = cache_dir
-                    .canonicalize()
-                    .map_err(|error| error.to_string())?;
-                let installed = install_path
-                    .canonicalize()
-                    .map_err(|error| error.to_string())?;
-                if installed.starts_with(&cache_root) && installed != cache_root {
-                    std::fs::remove_dir_all(installed).map_err(|error| error.to_string())?;
-                }
-            }
-        }
+        plugin::marketplace::remove_marketplace(name, &plugin::plugins_dir())
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -319,9 +280,11 @@ impl PluginManagerPort for PluginManager {
             .iter()
             .map(|km| {
                 let name = MarketplaceManager::extract_name(&km.source);
-                let cache_path = cache_dir.join(&name);
-                let manifest_path = crate::plugin::marketplace::find_marketplace_json(&cache_path);
-                let mut status = if km.install_location.is_empty() || manifest_path.is_none() {
+                let manifest_path = crate::plugin::marketplace::registered_location(km, &cache_dir)
+                    .map(|location| location.manifest)
+                    .filter(|p| p.is_file());
+                // 本地 File 注册可以没有 install_location，状态只取决于解析出的清单。
+                let mut status = if manifest_path.is_none() {
                     "not_found"
                 } else {
                     "cached"
@@ -432,11 +395,11 @@ impl PluginManagerPort for PluginManager {
         let mut discover: Vec<serde_json::Value> = Vec::new();
         for km in &known {
             let mp_name = MarketplaceManager::extract_name(&km.source);
-            let mp_dir = cache_dir.join(&mp_name);
-            let manifest_path = match crate::plugin::marketplace::find_marketplace_json(&mp_dir) {
-                Some(path) => path,
-                None => continue,
+            let Some(location) = crate::plugin::marketplace::registered_location(km, &cache_dir)
+            else {
+                continue;
             };
+            let manifest_path = location.manifest;
             if let Ok(content) = std::fs::read_to_string(&manifest_path) {
                 if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&content) {
                     if let Some(plugin_list) = manifest.get("plugins").and_then(|v| v.as_array()) {

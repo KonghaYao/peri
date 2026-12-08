@@ -164,6 +164,7 @@ async fn run_messages(
         seed(&limit_state);
     }
     let message_loop = MessageLoop {
+        last_replay_seq: None,
         run_scope: Arc::new(crate::runner::scope::RunScope::new()),
         agent_task_sink: Some(sink),
         agent_executor: Arc::new(NoopExecutor),
@@ -889,12 +890,12 @@ async fn tool_replayed_rejects_a_foreign_run() {
     assert!(
         store
             .read_tools_strict("run-1")
-            .expect("缺失 tools.jsonl 时读取为空")
+            .expect("空 tools.jsonl 必须可读")
             .is_empty(),
         "跨 run 的 entry 不得写入"
     );
     assert!(
-        store.read_tools_strict("other-run").unwrap().is_empty(),
+        store.read_tools_strict("other-run").unwrap_err().kind() == std::io::ErrorKind::NotFound,
         "当前消息循环不得为其它 run 写入"
     );
 }

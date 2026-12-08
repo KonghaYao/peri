@@ -299,8 +299,8 @@ pub struct WorkflowTaskEvent {
 /// **非阻塞**（只做移交，例如 spawn 投递任务），且不得回调进入任务表（无重入）。
 pub type TerminalSink = Arc<dyn Fn(&WorkflowTaskRecord) + Send + Sync>;
 
-// The table lock serializes the first terminal transition and later deliveries.
-type TerminalHandler = Arc<dyn Fn(&WorkflowTaskRecord, bool) + Send + Sync>;
+// Runs once before a tool terminal is published, so retries observe the same outcome.
+type ToolCommit = Arc<dyn Fn(&WorkflowTaskRecord) -> Result<(), String> + Send + Sync>;
 
 struct TableInner {
     tasks: HashMap<(String, String), WorkflowTaskEntry>,
@@ -332,7 +332,8 @@ pub struct WorkflowTaskTable {
     /// 与 [`super::WorkflowRuntime`] 共享的关闭门：关闭后拒绝新发布（对抗审查 F6）。
     gate: Arc<CloseGate>,
     /// 终态通知（装配期一次绑定；见 [`TerminalSink`] 契约）。
-    terminal_sink: parking_lot::RwLock<Option<TerminalHandler>>,
+    terminal_sink: parking_lot::RwLock<Option<TerminalSink>>,
+    tool_commit: parking_lot::RwLock<Option<ToolCommit>>,
 }
 
 impl WorkflowTaskTable {
@@ -350,22 +351,23 @@ impl WorkflowTaskTable {
             updates,
             gate,
             terminal_sink: parking_lot::RwLock::new(None),
+            tool_commit: parking_lot::RwLock::new(None),
         }
     }
 
     /// 绑定终态通知（`WorkflowRuntime` 构造期一次绑定；见 [`TerminalSink`] 契约）。
     pub fn set_terminal_sink(&self, sink: TerminalSink) {
-        self.set_terminal_handler(Arc::new(move |record, _| sink(record)));
+        *self.terminal_sink.write() = Some(sink);
     }
 
-    pub(super) fn set_terminal_handler(&self, handler: TerminalHandler) {
-        *self.terminal_sink.write() = Some(handler);
+    pub(super) fn set_tool_commit(&self, commit: ToolCommit) {
+        *self.tool_commit.write() = Some(commit);
     }
 
     /// 通知终态（幂等路径也调用：重复回填是「可重试投递」的入口，Node 侧按 taskId 去重）。
-    fn notify_terminal(&self, record: &WorkflowTaskRecord, first_commit: bool) {
+    fn notify_terminal(&self, record: &WorkflowTaskRecord) {
         if let Some(sink) = self.terminal_sink.read().as_ref() {
-            sink(record, first_commit);
+            sink(record);
         }
     }
 
@@ -638,7 +640,7 @@ impl WorkflowTaskTable {
             let record = entry.record.clone();
             // 重复回填是「可重试投递」的入口（首次投递可能未达 Node）：再投递既有终态，
             // Node 侧按 taskId 去重（design §5.1）。
-            self.notify_terminal(&record, false);
+            self.notify_terminal(&record);
             return SettleOutcome::AlreadyTerminal(record);
         }
         if admission == SettleAdmission::ExecutingOnly
@@ -821,6 +823,9 @@ impl WorkflowTaskTable {
         now: i64,
     ) -> Option<WorkflowTaskRecord> {
         let entry = inner.tasks.get_mut(key)?;
+        if entry.record.state.is_terminal() {
+            return None;
+        }
         entry.record.state = state;
         match payload {
             TerminalPayload::Agent(result) => {
@@ -837,10 +842,37 @@ impl WorkflowTaskTable {
             }
         }
         entry.record.reason = reason;
+        let mut cancel_run = None;
+        if let Some((tool_name, _)) = entry.record.params.tool_call() {
+            let commit_error = self
+                .tool_commit
+                .read()
+                .as_ref()
+                .and_then(|commit| commit(&entry.record).err());
+            if let Some(detail) = commit_error {
+                entry.record.tool_outcome = Some(WorkflowToolOutcome::error(
+                    crate::protocol::WorkflowToolErrorCode::OutcomeUnknown,
+                    tool_name,
+                    &detail,
+                ));
+                entry.record.state = WorkflowTaskState::Failed;
+                entry.record.reason = Some(detail.clone());
+                inner.unknown_side_effects.insert(key.0.clone());
+                if let std::collections::hash_map::Entry::Vacant(fence) =
+                    inner.run_kills.entry(key.0.clone())
+                {
+                    fence.insert(Some(detail.clone()));
+                    cancel_run = Some(detail);
+                }
+            }
+        }
         entry.cancel = None;
         entry.terminal_at_ms = Some(now);
         let record = entry.record.clone();
-        self.commit_locked(inner, state.into(), &record);
+        self.commit_locked(inner, record.state.into(), &record);
+        if let Some(detail) = cancel_run {
+            self.cancel_matching_locked(inner, |other| other.run_id == key.0, Some(detail));
+        }
         Some(record)
     }
 
@@ -1045,7 +1077,7 @@ impl WorkflowTaskTable {
         });
         // 先可见后通知：终态提交已落事件与订阅唤醒，最后通知投递面（`agent/result`）。
         if record.state.is_terminal() {
-            self.notify_terminal(record, true);
+            self.notify_terminal(record);
         }
     }
 }

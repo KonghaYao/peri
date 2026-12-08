@@ -22,33 +22,35 @@ fi
 
 mkdir -p "$(dirname "$SETTINGS_PATH")"
 umask 077
-SETTINGS_TMP="$SETTINGS_PATH.tmp.$$"
-cp "$SETTINGS_SECRET" "$SETTINGS_TMP"
-chmod 600 "$SETTINGS_TMP"
-mv "$SETTINGS_TMP" "$SETTINGS_PATH"
+(
+    # Replicas can have the same PID in different containers.
+    settings_tmp=$(mktemp "$SETTINGS_PATH.tmp.XXXXXXXX")
+    trap 'rm -f "$settings_tmp"' EXIT
+    cp "$SETTINGS_SECRET" "$settings_tmp"
+    mv "$settings_tmp" "$SETTINGS_PATH"
+)
 
 # OpenAI 兼容透传读取同一份文档；这里只导出路径，密钥不进入环境变量。
 export PERI_SWARM_SETTINGS_PATH="$SETTINGS_PATH"
 
-# PERI_SWARM_MACHINE_ID must be a UUID that stays the same across restarts and
-# is shared by every replica. Noclobber makes the create exclusive on Linux.
+# Keep the identity inode stable once published, even across rolling restarts.
 MACHINE_ID_FILE="$HOME/machine-id"
-if [ ! -s "$MACHINE_ID_FILE" ]; then
-    if (set -C; cat /proc/sys/kernel/random/uuid > "$MACHINE_ID_FILE") 2>/dev/null; then
-        :
-    else
-        # Another replica won the create; wait for its write to land.
-        tries=0
-        while [ ! -s "$MACHINE_ID_FILE" ]; do
-            tries=$((tries + 1))
-            if [ "$tries" -gt 100 ]; then
-                echo "peri-swarm-entrypoint: machine id $MACHINE_ID_FILE stayed empty" >&2
-                exit 1
-            fi
-            sleep 0.1
-        done
+(
+    flock -x 9
+    [ ! -s "$MACHINE_ID_FILE" ] || exit 0
+    # Legacy writers did not take this lock; stop them before repairing an empty volume.
+    if [ -f "$MACHINE_ID_FILE" ] && [ ! -s "$MACHINE_ID_FILE" ]; then
+        rm "$MACHINE_ID_FILE"
     fi
-fi
+    id_tmp=$(mktemp "$MACHINE_ID_FILE.tmp.XXXXXXXX")
+    trap 'rm -f "$id_tmp"' EXIT
+    cat /proc/sys/kernel/random/uuid > "$id_tmp"
+    [ -s "$id_tmp" ]
+    sync "$id_tmp"
+    # Hard-link publication cannot overwrite a competing winner.
+    ln -T "$id_tmp" "$MACHINE_ID_FILE" || [ -s "$MACHINE_ID_FILE" ]
+    sync "$HOME"
+) 9>>"$MACHINE_ID_FILE.lock"
 MACHINE_ID=$(tr -d '[:space:]' < "$MACHINE_ID_FILE")
 case "$MACHINE_ID" in
     ????????-????-????-????-????????????) ;;

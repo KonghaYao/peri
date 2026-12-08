@@ -97,7 +97,7 @@
    - `codemode` SKILL 示例把 `Glob` 文本当数组：成立，示例与说明改为按行解析；
    - `tools.jsonl` 追加失败仍投递结果、resume 会重放未记录前缀：不改变，属已文档化
      的 journal 边界（`tool_journal_append_failure_does_not_change_the_terminal`
-     锁定），改变它需要另行裁决磁盘失败时的 run 语义。
+     锁定）。此条记录 2026-11-22 的验收行为。现行错误与恢复语义见 [Workflow Integration](../design/33-workflow-integration.md)。
 8. **CodeRabbit 追加轮 7 条（`codemode` SKILL 示例）**：均成立；前 5 条随 #539
    合并，后 2 条因评审轮次上限在同日后续 PR 修复。
    - `Glob` 无匹配返回 `No files found.`、超限时附 `[Output truncated: ...]` 说明，

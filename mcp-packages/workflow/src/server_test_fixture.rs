@@ -53,11 +53,22 @@ impl AgentExecutor for MockAgentExecutor {
 }
 
 pub(super) fn make_runtime() -> Arc<WorkflowRuntime> {
+    make_runtime_in(&std::env::temp_dir())
+}
+
+pub(super) fn journaled_runtime(run_id: &str) -> (tempfile::TempDir, Arc<WorkflowRuntime>) {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = make_runtime_in(dir.path());
+    runtime.journal_store().init_run(run_id, "").unwrap();
+    (dir, runtime)
+}
+
+fn make_runtime_in(dir: &std::path::Path) -> Arc<WorkflowRuntime> {
     let executor: Arc<dyn AgentExecutor> = Arc::new(MockAgentExecutor);
     let (notification_tx, _notification_rx) = tokio::sync::broadcast::channel(32);
     Arc::new(WorkflowRuntime::new(
         executor,
-        std::env::temp_dir().to_str().expect("temp dir 可用"),
+        dir.to_str().expect("temp dir 可用"),
         notification_tx,
         None,
     ))

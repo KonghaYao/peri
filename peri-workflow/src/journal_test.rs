@@ -163,15 +163,77 @@ fn tool_journal_appends_and_reads_back_in_sorted_order() {
 }
 
 #[test]
-fn missing_tool_journal_reads_as_empty() {
+fn missing_tool_journal_is_distinct_from_an_empty_legacy_journal() {
     let (_tmp, store) = make_store();
+    store.init_run("run-1", "script").unwrap();
+    let dir = store.run_dir("run-1");
+    assert!(store.read_tools_strict("run-1").unwrap().is_empty());
+    std::fs::remove_file(dir.join("tools-issued.jsonl")).unwrap();
+    assert_eq!(
+        store.read_tools_strict("run-1").unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    std::fs::remove_file(dir.join("run-v2.lock")).unwrap();
+    assert!(store.read_tools_strict("run-1").unwrap().is_empty());
+    std::fs::remove_file(dir.join("tools.jsonl")).unwrap();
+    assert_eq!(
+        store.read_tools_strict("run-1").unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn incomplete_inherited_tool_prefix_cannot_be_used_as_a_new_resume_source() {
+    let (_tmp, store) = make_store();
+    let _lease = store.init_run_for("run-1", "script", true).unwrap();
+    assert_eq!(
+        store.read_tools_strict("run-1").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    store.issue_tool("run-1", 0, "tool-1").unwrap();
     store
-        .init_run("run-1", "script")
-        .expect("the init run fixture result is required for this assertion");
-    assert!(store
-        .read_tools_strict("run-1")
-        .expect("缺失 tools.jsonl 不是错误")
-        .is_empty());
+        .append_tool("run-1", &tool_entry(0, 0, "tool-1"))
+        .unwrap();
+    assert!(store.read_tools_strict("run-1").is_err());
+    store.finish_tool_replay("run-1").unwrap();
+    assert_eq!(store.read_tools_strict("run-1").unwrap().len(), 1);
+}
+
+#[test]
+fn retention_only_removes_retired_terminal_runs() {
+    let (_tmp, store) = make_store();
+    let write_state = |id: &str, status: &str| {
+        let state = serde_json::from_value(serde_json::json!({
+            "run_id": id, "workflow_name": "fixture", "script": "", "started_at": "start",
+            "finished_at": "end", "status": status,
+        }))
+        .unwrap();
+        store.write_state(id, &state).unwrap();
+    };
+    let _lease = store.init_run_for("owned", "script", false).unwrap();
+    write_state("owned", "completed");
+    for id in ["running", "unsettled", "broken"] {
+        store.init_run(id, "script").unwrap();
+    }
+    write_state("running", "running");
+    std::fs::write(store.run_dir("broken").join("state.json"), "{").unwrap();
+    for n in 0..52 {
+        let id = format!("terminal-{n:02}");
+        store.init_run(&id, "script").unwrap();
+        write_state(&id, "failed");
+    }
+    store.cleanup_old_runs().unwrap();
+    for id in ["running", "unsettled", "broken", "owned"] {
+        assert!(store.run_dir(id).join("script.js").is_file());
+    }
+    assert_eq!(
+        store
+            .list_runs()
+            .iter()
+            .filter(|id| id.starts_with("terminal-"))
+            .count(),
+        50
+    );
 }
 
 #[test]

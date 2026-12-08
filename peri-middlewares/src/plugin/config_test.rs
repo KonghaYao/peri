@@ -341,6 +341,15 @@ fn test_backfill_write_failure_is_not_reported_as_installed() {
 
     // 恢复可写后回填成功，面板与会话看到同一份登记。
     std::fs::remove_dir(plugins_dir.join("installed_plugins.tmp")).unwrap();
+    // 安装中的登记与设置可能尚未同时更新。读列表不应阻塞或写入旧快照。
+    let install_lock = super::installation_lock_file(&claude_dir).unwrap();
+    install_lock.lock().unwrap();
+    assert!(super::load_installed_plugins(None)
+        .unwrap()
+        .plugins
+        .is_empty());
+    assert!(!installed_path.exists());
+    drop(install_lock);
     let recovered = super::load_installed_plugins(None).unwrap();
     assert_eq!(recovered.plugins.len(), 1);
     assert_eq!(recovered.plugins[0].id, "demo@market");

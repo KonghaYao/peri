@@ -214,7 +214,7 @@ async fn wire_consumer_commands_require_token_and_claim_is_retry_safe() {
 /// （与 run kill / 单 agent kill 路径同口径）。
 #[tokio::test]
 async fn disconnect_settles_executing_tool_task_and_marks_unknown_side_effects() {
-    let runtime = test_fixture::make_runtime();
+    let (_dir, runtime) = test_fixture::journaled_runtime("run-a");
     let _ = runtime.tasks().publish_tool(
         "tool-a".into(),
         "run-a",

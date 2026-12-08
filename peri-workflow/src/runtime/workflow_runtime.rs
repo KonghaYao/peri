@@ -6,7 +6,7 @@ use super::{
     Ordering, ProgressEvent, ProgressExpirySweeper, PublishOutcome, RunLimitBreach, RunProgress,
     RuntimeProgressObserver, RwLock, SettleAdmission, SettleOutcome, TaskManager,
     UnboundedReceiver, WorkflowInput, WorkflowJournalStore, WorkflowProgressStore,
-    WorkflowRunEventLog, WorkflowRunner, WorkflowTaskKind, WorkflowTaskRecord,
+    WorkflowRunEventLog, WorkflowRunner, WorkflowTaskKind, WorkflowTaskPayload, WorkflowTaskRecord,
     WorkflowTaskRegistry, WorkflowTaskResult, WorkflowTaskState, WorkflowTaskTable,
 };
 use crate::protocol::{WorkflowToolErrorCode, WorkflowToolOutcome};
@@ -216,44 +216,37 @@ pub(super) fn cancelled_tool_outcome(record: &WorkflowTaskRecord) -> WorkflowToo
     )
 }
 
-/// 把 tool 终态追加进 `tools.jsonl`（单一写入点；失败只记录，仍照常投递）。
-///
-/// 调用方已按 `(runId, taskId)` 去重；这里只负责编码与写入。写入失败不改变 run
-/// 语义：Node 等待方仍会收到结果，下一次 resume 只是无法复用这条前缀。
+/// Persist the first terminal outcome before making it visible to the consumer.
 fn append_tool_journal_entry(
     journal_store: &WorkflowJournalStore,
     record: &WorkflowTaskRecord,
-    outcome: &WorkflowToolOutcome,
-) {
-    let Some((tool_name, arguments)) = record.params.tool_call() else {
-        tracing::error!(
-            target: "workflow",
-            run_id = %record.run_id,
-            task_id = %record.task_id,
-            "tools.jsonl append skipped: tool task has no tool payload",
-        );
-        return;
-    };
-    let Some((tool_seq, agent_seq)) = record.params.tool_sequence() else {
-        return;
-    };
-    let entry = crate::protocol::ToolJournalEntry {
+) -> std::io::Result<()> {
+    let WorkflowTaskPayload::Tool {
+        tool_name,
+        arguments,
         tool_seq,
         agent_seq,
-        task_id: record.task_id.clone(),
-        tool_name: tool_name.to_string(),
-        arguments: arguments.clone(),
-        outcome: outcome.clone(),
+    } = &record.params
+    else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected tool task",
+        ));
     };
-    if let Err(error) = journal_store.append_tool(&record.run_id, &entry) {
-        tracing::error!(
-            target: "workflow",
-            run_id = %record.run_id,
-            task_id = %record.task_id,
-            error = %error,
-            "tools.jsonl append failed; tool result is still delivered",
-        );
-    }
+    journal_store.append_tool(
+        &record.run_id,
+        &crate::protocol::ToolJournalEntry {
+            tool_seq: *tool_seq,
+            agent_seq: *agent_seq,
+            task_id: record.task_id.clone(),
+            tool_name: tool_name.clone(),
+            arguments: arguments.clone(),
+            outcome: record
+                .tool_outcome
+                .clone()
+                .unwrap_or_else(|| cancelled_tool_outcome(record)),
+        },
+    )
 }
 
 /// tool 终态映射：成功 ⇒ `completed`；准入前取消 ⇒ `cancelled`；其余失败 ⇒ `failed`
@@ -329,9 +322,22 @@ impl WorkflowRuntime {
             tasks: Arc::clone(&tasks),
             budgets: Arc::clone(&budgets),
         }));
-        let delivery_runner = Arc::downgrade(&runner);
+        let journal_runner = Arc::downgrade(&runner);
         let tool_journal = Arc::clone(&journal_store);
-        tasks.set_terminal_handler(Arc::new(move |record, first_commit| {
+        tasks.set_tool_commit(Arc::new(move |record| {
+            append_tool_journal_entry(&tool_journal, record).map_err(|error| {
+                let detail = format!(
+                    "could not persist tool result for {}: {error}",
+                    record.task_id
+                );
+                if let Some(runner) = journal_runner.upgrade() {
+                    runner.note_run_failure(&record.run_id, &detail);
+                }
+                detail
+            })
+        }));
+        let delivery_runner = Arc::downgrade(&runner);
+        tasks.set_terminal_sink(Arc::new(move |record| {
             match record.kind() {
                 WorkflowTaskKind::Agent => {
                     let Some(runner) = delivery_runner.upgrade() else {
@@ -356,19 +362,13 @@ impl WorkflowRuntime {
                     );
                     runner.deliver_agent_result(&record.run_id, &record.task_id, &result);
                 }
-                // tool 任务：不写限额 / token 计数。顺序固定为「取 effective outcome →
-                // 追加 tools.jsonl → 投递脚本工具结果（先提交后投递）」。
+                // 任务表已经结算工具日志。包括重试投递在内，都使用同一终态。
                 // 取消 / 无回填的终态以 `cancelled` 收口 Node 等待方。
                 WorkflowTaskKind::Tool => {
                     let outcome = record
                         .tool_outcome
                         .clone()
                         .unwrap_or_else(|| cancelled_tool_outcome(record));
-                    // A duplicate settlement redelivers the original result. Only the
-                    // first terminal transition writes the append-only journal.
-                    if first_commit {
-                        append_tool_journal_entry(&tool_journal, record, &outcome);
-                    }
                     let Some(runner) = delivery_runner.upgrade() else {
                         return;
                     };
