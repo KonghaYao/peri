@@ -22,8 +22,8 @@ pub use sources::{
 // 再导出调用方浏览常用的 core DTO / 转换，避免每处再开一条 import 路径。
 pub use peri_mcp_core::registry::{
     convert_server_detail, suggested_instance_name, CandidateKind, CandidateRejection,
-    ConvertError, InstallPlan, RegistryListMetadata, RegistryListResponse, RegistryServerDetail,
-    RegistryServerListItem, RegistryLifecycleStatus,
+    ConvertError, InstallPlan, RegistryLifecycleStatus, RegistryListMetadata, RegistryListResponse,
+    RegistryServerDetail, RegistryServerListItem,
 };
 
 #[cfg(test)]

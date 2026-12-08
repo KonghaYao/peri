@@ -105,7 +105,13 @@ impl DoctorState {
                 report
                     .roots
                     .iter()
-                    .filter(|node| node.blocking || matches!(node.status, DiagnosticStatus::Fail | DiagnosticStatus::Warn))
+                    .filter(|node| {
+                        node.blocking
+                            || matches!(
+                                node.status,
+                                DiagnosticStatus::Fail | DiagnosticStatus::Warn
+                            )
+                    })
                     .count()
             })
             .unwrap_or(0)
@@ -129,11 +135,8 @@ impl DoctorState {
         } else {
             format!("{parent}/{}", node.id)
         };
-        let is_problem = node.blocking
-            || matches!(
-                node.status,
-                DiagnosticStatus::Fail | DiagnosticStatus::Warn
-            );
+        let is_problem =
+            node.blocking || matches!(node.status, DiagnosticStatus::Fail | DiagnosticStatus::Warn);
         if self.filter == DoctorFilter::Problems && !is_problem && depth == 0 {
             // 根节点无问题时整棵跳过；子节点仍可因父展开而出现——过滤只看实例根。
             return;

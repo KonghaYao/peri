@@ -61,7 +61,10 @@ fn reconcile_dto_roundtrips_and_rejects_system_privileges() {
     }))
     .unwrap();
     request.validate().unwrap();
-    assert_eq!(request.action(), crate::mcp_control::McpControlAction::Reconcile);
+    assert_eq!(
+        request.action(),
+        crate::mcp_control::McpControlAction::Reconcile
+    );
     assert!(
         serde_json::from_value::<McpControlRequest>(serde_json::to_value(&request).unwrap())
             .is_ok()

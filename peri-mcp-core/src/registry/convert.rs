@@ -306,6 +306,8 @@ fn map_header(
     Ok(Some((header.name.clone(), mapped_value)))
 }
 
+// 返回「可选 env 模板 + 输入声明」的成对结果，仅此一处使用；新增公开别名收益低于命名成本。
+#[allow(clippy::type_complexity)]
 fn map_environment_variables(
     vars: &[RegistryEnvironmentVariable],
 ) -> Result<(Option<HashMap<String, String>>, Vec<McpRegistryInputDecl>), String> {
@@ -341,7 +343,7 @@ fn ensure_runtime_arguments_supported(
         let value = arg.value.as_deref().unwrap_or("");
         match value {
             "-y" | "--yes" => {}
-            other if other.is_empty() => {
+            "" => {
                 return Err("empty runtimeArguments value is not supported".into());
             }
             other => {
@@ -471,7 +473,7 @@ pub fn normalize_npm_registry_url(raw: &str) -> Result<String, String> {
     if out.ends_with('/') {
         out.pop();
     }
-    ensure_argv_safe("npm registry URL", &out).map_err(|e| e)?;
+    ensure_argv_safe("npm registry URL", &out)?;
     // 额外：主机与路径只允许 URL 安全字符（已由 Url 保证编码形态）。
     if out.contains(' ') || out.contains(';') || out.contains('|') || out.contains('`') {
         return Err("contains unsafe characters".into());
@@ -605,7 +607,10 @@ fn is_semver_numeric_id(id: &str) -> bool {
 fn is_env_ref_template(value: &str) -> bool {
     // 整值恰好是单个 `${IDENT}` 引用时，允许保留（不按明文头校验）。
     let trimmed = value.trim();
-    let Some(name) = trimmed.strip_prefix("${").and_then(|rest| rest.strip_suffix('}')) else {
+    let Some(name) = trimmed
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
         return false;
     };
     is_valid_env_name(name)
@@ -663,6 +668,8 @@ struct BraceVarIter<'a> {
 impl<'a> Iterator for BraceVarIter<'a> {
     type Item = &'a str;
 
+    // 找不到闭合 `}` 即结束迭代；写成 `else { return None }` 保留这一终止语义的显式位置。
+    #[allow(clippy::question_mark)]
     fn next(&mut self) -> Option<Self::Item> {
         let bytes = self.input.as_bytes();
         while self.pos < bytes.len() {

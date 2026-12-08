@@ -74,7 +74,7 @@ fn test_system_mcp_tools_requires_true() {
         system_mcp: Some(false),
         system_mcp_tools: Some(vec![]),
         ..empty_config()
-};
+    };
     assert_eq!(
         typed.validate().unwrap_err(),
         McpServerConfigValidationError::SystemMcpToolsRequiresSystemMcp
@@ -83,7 +83,7 @@ fn test_system_mcp_tools_requires_true() {
         events: None,
         system_mcp_tools: Some(vec!["Read".to_string()]),
         ..empty_config()
-};
+    };
     assert_eq!(
         missing.validate().unwrap_err(),
         McpServerConfigValidationError::SystemMcpToolsRequiresSystemMcp
@@ -247,7 +247,7 @@ fn test_system_mcp_timeout_requires_true() {
         system_mcp: Some(false),
         system_mcp_timeout: Some(1000),
         ..empty_config()
-};
+    };
     assert_eq!(
         typed.validate().unwrap_err(),
         McpServerConfigValidationError::SystemMcpTimeoutRequiresSystemMcp
@@ -283,7 +283,7 @@ fn test_system_mcp_timeout_range_and_roundtrip() {
             system_mcp: Some(true),
             system_mcp_timeout: Some(ms),
             ..empty_config()
-};
+        };
         assert_eq!(
             typed.validate().unwrap_err(),
             McpServerConfigValidationError::SystemMcpTimeoutOutOfRange
@@ -370,7 +370,7 @@ fn test_dynamic_conflicts_with_system_mcp() {
         dynamic: true,
         system_mcp: Some(true),
         ..empty_config()
-};
+    };
     assert_eq!(
         typed.validate().unwrap_err(),
         McpServerConfigValidationError::DynamicWithSystemMcp
@@ -383,7 +383,7 @@ fn test_dynamic_conflicts_with_system_mcp() {
         disabled: Some(true),
         system_mcp: Some(true),
         ..empty_config()
-};
+    };
     assert_eq!(
         both.validate().unwrap_err(),
         McpServerConfigValidationError::DisabledWithSystemMcp
@@ -394,7 +394,7 @@ fn test_dynamic_conflicts_with_system_mcp() {
         dynamic: true,
         disabled: Some(true),
         ..empty_config()
-};
+    };
     assert_eq!(lazy_disabled.validate(), Ok(()), "dynamic + disabled 合法");
 }
 

@@ -83,6 +83,8 @@ impl McpClientPool {
         }
     }
 
+    // 私有实现：等待释放的 slot 与重试指纹都是调用方已有状态，抽结构体只会搬运字段。
+    #[allow(clippy::too_many_arguments)]
     async fn reconcile_upsert(
         self: Arc<Self>,
         slot: Arc<ServerSlot>,
@@ -114,7 +116,10 @@ impl McpClientPool {
             return Ok(reconcile_response(session_id, name, operation_id, record));
         }
 
-        if config.command.as_ref().is_some_and(|command| !command.trim().is_empty())
+        if config
+            .command
+            .as_ref()
+            .is_some_and(|command| !command.trim().is_empty())
             && !self.stdio_available.load(Ordering::Acquire)
         {
             return Err(McpControlError::unsupported());
@@ -141,7 +146,8 @@ impl McpClientPool {
                 .keys()
                 .chain(self.clients.read().keys())
                 .any(|existing| {
-                    super::super::tool_bridge::sanitize_name_component(existing).to_ascii_lowercase()
+                    super::super::tool_bridge::sanitize_name_component(existing)
+                        .to_ascii_lowercase()
                         == normalized
                 })
             {

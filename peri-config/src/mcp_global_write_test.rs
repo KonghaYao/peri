@@ -1,6 +1,4 @@
-use peri_acp_types::plugin::{
-    McpRegistryInstallRef, McpRegistryProvenance, McpServerConfig,
-};
+use peri_acp_types::plugin::{McpRegistryInstallRef, McpRegistryProvenance, McpServerConfig};
 use serde_json::{json, Value};
 
 use super::{
@@ -39,10 +37,7 @@ fn stdio_server(command: &str) -> McpServerConfig {
 
 fn registry_server() -> McpServerConfig {
     let mut server = stdio_server("npx");
-    server.args = Some(vec![
-        "-y".into(),
-        "@example/search-mcp@4.7.2".into(),
-    ]);
+    server.args = Some(vec!["-y".into(), "@example/search-mcp@4.7.2".into()]);
     server.env = Some([("SEARCH_TOKEN".into(), "${SEARCH_TOKEN}".into())].into());
     server.x_registry = Some(McpRegistryProvenance {
         registry: "https://registry.example.org".into(),
@@ -71,11 +66,17 @@ fn empty_document_creates_nested_map_on_install() {
     .unwrap();
     assert_eq!(preview.presence_before, GlobalMcpServersPresence::Absent);
     assert!(!preview.migrates_top_level_to_nested);
-    assert_eq!(document["config"]["mcpServers"]["search"]["command"], "echo");
+    assert_eq!(
+        document["config"]["mcpServers"]["search"]["command"],
+        "echo"
+    );
     assert!(document.get("mcpServers").is_none());
     assert_eq!(document["langfuse"]["trace_sampling"], 0.2);
     let parsed = mcp::parse_global(&document).unwrap();
-    assert_eq!(parsed.mcp_servers["search"].command.as_deref(), Some("echo"));
+    assert_eq!(
+        parsed.mcp_servers["search"].command.as_deref(),
+        Some("echo")
+    );
 }
 
 #[test]
@@ -95,11 +96,17 @@ fn top_level_only_migrates_full_map_then_installs() {
         },
     )
     .unwrap();
-    assert_eq!(preview.presence_before, GlobalMcpServersPresence::TopLevelOnly);
+    assert_eq!(
+        preview.presence_before,
+        GlobalMcpServersPresence::TopLevelOnly
+    );
     assert!(preview.migrates_top_level_to_nested);
     assert!(document.get("mcpServers").is_none());
     assert_eq!(document["config"]["mcpServers"]["legacy"]["command"], "uvx");
-    assert_eq!(document["config"]["mcpServers"]["shared"]["command"], "shared-bin");
+    assert_eq!(
+        document["config"]["mcpServers"]["shared"]["command"],
+        "shared-bin"
+    );
     assert_eq!(document["config"]["mcpServers"]["market"]["command"], "npx");
     assert_eq!(document["extension"]["keep"], true);
     let parsed = mcp::parse_global(&document).unwrap();
@@ -125,9 +132,15 @@ fn nested_only_updates_single_item() {
         },
     )
     .unwrap();
-    assert_eq!(preview.presence_before, GlobalMcpServersPresence::NestedOnly);
+    assert_eq!(
+        preview.presence_before,
+        GlobalMcpServersPresence::NestedOnly
+    );
     assert!(!preview.migrates_top_level_to_nested);
-    assert_eq!(document["config"]["mcpServers"]["keep"]["command"], "keep-bin");
+    assert_eq!(
+        document["config"]["mcpServers"]["keep"]["command"],
+        "keep-bin"
+    );
     assert_eq!(document["config"]["mcpServers"]["target"]["command"], "new");
     assert_eq!(document["config"]["active_alias"], "opus");
 }
@@ -154,8 +167,7 @@ fn dual_maps_mutate_nested_keep_top_level_and_empty_object_on_last_remove() {
     assert_eq!(preview.presence_before, GlobalMcpServersPresence::Dual);
     assert!(preview.top_level_shadowed);
     assert_eq!(
-        document["mcpServers"]["shadowed"]["command"],
-        "top-only",
+        document["mcpServers"]["shadowed"]["command"], "top-only",
         "顶层必须保留"
     );
     assert_eq!(
@@ -164,10 +176,7 @@ fn dual_maps_mutate_nested_keep_top_level_and_empty_object_on_last_remove() {
         "最后嵌套移除保留空对象，防止顶层复活"
     );
     let parsed = mcp::parse_global(&document).unwrap();
-    assert!(
-        parsed.mcp_servers.is_empty(),
-        "空嵌套仍优先，顶层不得生效"
-    );
+    assert!(parsed.mcp_servers.is_empty(), "空嵌套仍优先，顶层不得生效");
 }
 
 #[test]
@@ -234,7 +243,11 @@ fn x_registry_survives_install_encode() {
     assert_eq!(entry["env"]["SEARCH_TOKEN"], "${SEARCH_TOKEN}");
     let parsed = mcp::parse_global(&document).unwrap();
     assert_eq!(
-        parsed.mcp_servers["search"].x_registry.as_ref().unwrap().version,
+        parsed.mcp_servers["search"]
+            .x_registry
+            .as_ref()
+            .unwrap()
+            .version,
         "2.1.0"
     );
 }
@@ -385,8 +398,7 @@ fn registries_enable_disable_remove() {
     )
     .unwrap();
     assert_eq!(
-        document["config"]["mcpRegistries"][PERI_MARKET_REGISTRY_ALIAS]["disabled"],
-        true,
+        document["config"]["mcpRegistries"][PERI_MARKET_REGISTRY_ALIAS]["disabled"], true,
         "移除内置源须持久禁用，不得删除键"
     );
 

@@ -10,7 +10,6 @@
 use super::*;
 use peri_acp_types::plugin::McpRegistryInstallRef;
 use peri_mcp_core::registry::{convert_server_detail, RegistryServerDetail};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -53,6 +52,8 @@ async fn load_docs_mcp_detail() -> (RegistryServerDetail, &'static str) {
     }
 }
 
+// 内联超时/握手失败分支只用 panic 消息；`ClientInitializeError` 由 rmcp 定义，测试里无法瘦身。
+#[allow(clippy::result_large_err)]
 #[tokio::test]
 #[ignore = "live Streamable HTTP handshake; set PERI_REGISTRY_LIVE=1 and pass --ignored"]
 async fn live_streamable_http_docs_mcp_handshake() {
@@ -90,11 +91,7 @@ async fn live_streamable_http_docs_mcp_handshake() {
         other => panic!("expected StreamableHttp install ref, got {other:?}"),
     }
 
-    let headers = plan
-        .config
-        .headers
-        .clone()
-        .unwrap_or_else(HashMap::new);
+    let headers = plan.config.headers.clone().unwrap_or_default();
     // docs-mcp 公开条目无 auth header；若将来出现模板，本用例仍不展开真实密钥。
     assert!(
         headers.is_empty(),
@@ -153,7 +150,5 @@ async fn live_streamable_http_docs_mcp_handshake() {
         "capability discovery must surface tools and/or resources"
     );
 
-    let _ = service
-        .close_with_timeout(Duration::from_secs(5))
-        .await;
+    let _ = service.close_with_timeout(Duration::from_secs(5)).await;
 }

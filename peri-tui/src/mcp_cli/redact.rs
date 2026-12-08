@@ -1,7 +1,7 @@
 //! CLI 输出脱敏：日志/预览/JSON 不得泄漏秘密值。
 
 use peri_acp_types::plugin::McpServerConfig;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 const REDACTED: &str = "<redacted>";
 
@@ -230,10 +230,11 @@ mod tests {
         assert!(!redacted.to_string().contains("super-secret"));
 
         let mut leaked = config.clone();
-        leaked.env.as_mut().unwrap().insert(
-            "SEARCH_TOKEN".into(),
-            "super-secret".into(),
-        );
+        leaked
+            .env
+            .as_mut()
+            .unwrap()
+            .insert("SEARCH_TOKEN".into(), "super-secret".into());
         let redacted_plain = redact_server_config(&leaked);
         assert_eq!(redacted_plain["env"]["SEARCH_TOKEN"], REDACTED);
         assert!(!redacted_plain.to_string().contains("super-secret"));

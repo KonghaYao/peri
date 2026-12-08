@@ -137,13 +137,13 @@ pub fn inspect_servers_presence(
 }
 
 fn parse_servers_at(value: &Value, path: &'static str) -> Result<(), ConfigurationError> {
-    mcp::parse_servers(value).map(|_| ()).map_err(|cause| {
-        ConfigurationError::InvalidInput {
+    mcp::parse_servers(value)
+        .map(|_| ())
+        .map_err(|cause| ConfigurationError::InvalidInput {
             source_identity: SourceIdentity::GlobalFile,
             domain: path,
             cause: Box::new(cause),
-        }
-    })
+        })
 }
 
 fn ensure_writable_server(config: &McpServerConfig) -> Result<(), ConfigurationError> {
@@ -166,7 +166,9 @@ fn encode_server(config: &McpServerConfig) -> Result<Value, ConfigurationError> 
     serde_json::to_value(config).map_err(ConfigurationError::Serialization)
 }
 
-fn ensure_config_object(document: &mut Value) -> Result<&mut Map<String, Value>, ConfigurationError> {
+fn ensure_config_object(
+    document: &mut Value,
+) -> Result<&mut Map<String, Value>, ConfigurationError> {
     if document.get("config").is_none() {
         document
             .as_object_mut()
@@ -267,15 +269,15 @@ pub fn apply_server_change(
 ) -> Result<GlobalMcpServerPreview, ConfigurationError> {
     // 名称闸门先于任何树改写，避免拒绝时留下空 `config.mcpServers`。
     match change {
-        GlobalMcpServerChange::Install { name, .. } | GlobalMcpServerChange::Update { name, .. } => {
+        GlobalMcpServerChange::Install { name, .. }
+        | GlobalMcpServerChange::Update { name, .. } => {
             validate_global_mcp_instance_name(name)?;
         }
         GlobalMcpServerChange::Uninstall { .. } => {}
     }
 
     let presence_before = inspect_servers_presence(document)?;
-    let migrates_top_level_to_nested =
-        presence_before == GlobalMcpServersPresence::TopLevelOnly;
+    let migrates_top_level_to_nested = presence_before == GlobalMcpServersPresence::TopLevelOnly;
     let top_level_shadowed = presence_before == GlobalMcpServersPresence::Dual;
 
     if migrates_top_level_to_nested {
@@ -404,29 +406,31 @@ pub fn apply_registry_change(
             registries.insert(alias.clone(), entry.clone());
         }
         McpRegistrySourceChange::Enable { alias } => {
-            let entry = registries.get_mut(alias).ok_or_else(|| {
-                ConfigurationError::InvalidInput {
-                    source_identity: SourceIdentity::GlobalFile,
-                    domain: "config.mcpRegistries",
-                    cause: Box::new(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("registry alias '{alias}' not found"),
-                    )),
-                }
-            })?;
+            let entry =
+                registries
+                    .get_mut(alias)
+                    .ok_or_else(|| ConfigurationError::InvalidInput {
+                        source_identity: SourceIdentity::GlobalFile,
+                        domain: "config.mcpRegistries",
+                        cause: Box::new(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("registry alias '{alias}' not found"),
+                        )),
+                    })?;
             entry.disabled = false;
         }
         McpRegistrySourceChange::Disable { alias } => {
-            let entry = registries.get_mut(alias).ok_or_else(|| {
-                ConfigurationError::InvalidInput {
-                    source_identity: SourceIdentity::GlobalFile,
-                    domain: "config.mcpRegistries",
-                    cause: Box::new(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("registry alias '{alias}' not found"),
-                    )),
-                }
-            })?;
+            let entry =
+                registries
+                    .get_mut(alias)
+                    .ok_or_else(|| ConfigurationError::InvalidInput {
+                        source_identity: SourceIdentity::GlobalFile,
+                        domain: "config.mcpRegistries",
+                        cause: Box::new(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("registry alias '{alias}' not found"),
+                        )),
+                    })?;
             entry.disabled = true;
         }
         McpRegistrySourceChange::Remove { alias } => {

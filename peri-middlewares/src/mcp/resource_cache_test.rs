@@ -368,7 +368,7 @@ fn test_stdio_cache_origin_changes_with_config_identity() {
         events: None,
         command: Some("second-server".to_string()),
         ..first.clone()
-};
+    };
     assert_ne!(
         super::cache_origin("filesystem", Some(&first)),
         super::cache_origin("filesystem", Some(&second)),
@@ -378,7 +378,7 @@ fn test_stdio_cache_origin_changes_with_config_identity() {
         events: None,
         url: None,
         ..first.clone()
-};
+    };
     assert_eq!(
         super::cache_origin("filesystem", Some(&first)),
         super::cache_origin("filesystem", Some(&stdio_without_url)),

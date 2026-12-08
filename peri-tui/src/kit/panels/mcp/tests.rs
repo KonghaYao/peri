@@ -1238,26 +1238,28 @@ fn doctor_renders_a_bordered_table_with_emoji_status() {
             doctor.set_report(DiagnosticReport {
                 mode: DiagnosticMode::Static,
                 observed_at: "now".into(),
-                roots: vec![DiagnosticNode::group(
-                    "server:alpha",
-                    Some("alpha"),
-                    Some(DiagnosticScope::Project),
-                    "dependencies ok (static)",
-                    "now",
-                    DiagnosticMode::Static,
-                    vec![DiagnosticNode::leaf(
-                        "env",
+                roots: vec![
+                    DiagnosticNode::group(
+                        "server:alpha",
                         Some("alpha"),
                         Some(DiagnosticScope::Project),
-                        DiagnosticStatus::Pass,
-                        false,
-                        "env.TOKEN is set",
-                        None,
+                        "dependencies ok (static)",
                         "now",
                         DiagnosticMode::Static,
-                    )],
-                )
-                .with_transport("stdio")],
+                        vec![DiagnosticNode::leaf(
+                            "env",
+                            Some("alpha"),
+                            Some(DiagnosticScope::Project),
+                            DiagnosticStatus::Pass,
+                            false,
+                            "env.TOKEN is set",
+                            None,
+                            "now",
+                            DiagnosticMode::Static,
+                        )],
+                    )
+                    .with_transport("stdio"),
+                ],
             });
         }
     });
@@ -1270,10 +1272,7 @@ fn doctor_renders_a_bordered_table_with_emoji_status() {
         );
     }
     assert!(text.contains("alpha"), "表格须渲染实例列：\n{text}");
-    assert!(
-        text.contains("stdio"),
-        "表格须渲染传输列：\n{text}"
-    );
+    assert!(text.contains("stdio"), "表格须渲染传输列：\n{text}");
     assert!(
         text.contains("dependencies ok (static)"),
         "表格须渲染结论列：\n{text}"
@@ -1329,10 +1328,7 @@ fn market_renders_a_bordered_table_with_five_columns() {
         );
     }
     for header in ["#", "name", "version", "description", "status"] {
-        assert!(
-            text.contains(header),
-            "表格须渲染 {header} 列头：\n{text}"
-        );
+        assert!(text.contains(header), "表格须渲染 {header} 列头：\n{text}");
     }
     for cell in ["Alpha", "v1.2.3", "active", "alpha description"] {
         assert!(text.contains(cell), "表格须渲染条目字段 {cell}：\n{text}");
@@ -1406,10 +1402,7 @@ fn market_add_source_draft_opens_edits_and_cancels() {
         *panel.active_tab.write() = crate::kit::atoms::McpViewTab::Market;
         seed_market_sources(&panel);
 
-        assert_eq!(
-            panel.event(key(KeyCode::Char('a'))),
-            EventResult::Consumed
-        );
+        assert_eq!(panel.event(key(KeyCode::Char('a'))), EventResult::Consumed);
         assert!(
             panel.market.read().add_source.is_some(),
             "a 必须打开新增来源草稿"
@@ -1418,7 +1411,10 @@ fn market_add_source_draft_opens_edits_and_cancels() {
         for ch in "team".chars() {
             panel.event(key(KeyCode::Char(ch)));
         }
-        assert_eq!(panel.market.read().add_source.as_ref().unwrap().alias, "team");
+        assert_eq!(
+            panel.market.read().add_source.as_ref().unwrap().alias,
+            "team"
+        );
 
         panel.event(key(KeyCode::Tab));
         for ch in "https://registry.example.org".chars() {
@@ -1429,10 +1425,7 @@ fn market_add_source_draft_opens_edits_and_cancels() {
         assert_eq!(draft.url, "https://registry.example.org");
 
         panel.event(key(KeyCode::Esc));
-        assert!(
-            panel.market.read().add_source.is_none(),
-            "Esc 必须取消草稿"
-        );
+        assert!(panel.market.read().add_source.is_none(), "Esc 必须取消草稿");
     });
 }
 

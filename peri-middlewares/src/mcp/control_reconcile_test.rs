@@ -68,7 +68,9 @@ for line in sys.stdin:
         system_mcp_tools: None,
         system_mcp_timeout: None,
         defer_loading: None,
-        source: Some(ConfigSource::Global(std::path::PathBuf::from("settings.json"))),
+        source: Some(ConfigSource::Global(std::path::PathBuf::from(
+            "settings.json",
+        ))),
         workspace_path: None,
         allowed_tools: None,
         x_registry: None,
@@ -302,10 +304,7 @@ async fn missing_dependencies_do_not_spin_reconnect() {
         response.apply.as_ref().unwrap().outcome,
         McpReconcileOutcomeKind::MissingDependencies
     );
-    assert!(pool
-        .server_slot("search")
-        .stopped
-        .load(Ordering::Acquire));
+    assert!(pool.server_slot("search").stopped.load(Ordering::Acquire));
     assert!(pool.spawn_reconnect("search".into()).is_err());
     let handle = pool.client("search").unwrap();
     assert!(matches!(
@@ -353,10 +352,7 @@ async fn project_shadowed_global_save_does_not_stop_project_instance() {
         pool.configs.read().get("docs").unwrap().source,
         Some(ConfigSource::Project(std::path::PathBuf::from(".mcp.json")))
     );
-    assert_eq!(
-        pool.catalog_generation.load(Ordering::Acquire),
-        before_gen
-    );
+    assert_eq!(pool.catalog_generation.load(Ordering::Acquire), before_gen);
 
     pool.begin_shutdown();
     assert_eq!(

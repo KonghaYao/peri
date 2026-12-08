@@ -5,8 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use peri_middlewares::mcp::{
-    diagnose_static, DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticStatus,
-    ProcessEnv,
+    DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticStatus, ProcessEnv, diagnose_static,
 };
 use ratatui_kit::prelude::State;
 

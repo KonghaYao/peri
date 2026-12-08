@@ -563,10 +563,9 @@ impl McpClientPool {
                 }
                 // Doctor 准入：普通实例缺必需依赖时跳过连接（不写 disabled）。
                 // system_mcp 保持原启动契约，不做软跳过。
-                if let Some(reason) = super::doctor::ordinary_skip_reason(
-                    server_config,
-                    &super::doctor::ProcessEnv,
-                ) {
+                if let Some(reason) =
+                    super::doctor::ordinary_skip_reason(server_config, &super::doctor::ProcessEnv)
+                {
                     tracing::info!(server = %name, %reason, "MCP 服务器缺必需依赖，跳过连接");
                     McpClientPool::insert_skipped(&pool, name, reason);
                     continue;

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use peri_acp_types::plugin::{
-    ConfigSource, McpRegistryInstallRef, McpRegistryInputDecl, McpServerConfig,
+    ConfigSource, McpRegistryInputDecl, McpRegistryInstallRef, McpServerConfig,
 };
 
 use super::tree::DiagnosticScope;
@@ -55,7 +55,9 @@ pub enum TemplateRefKind {
     },
     PluginRoot,
     PluginData,
-    UserConfig { key: String },
+    UserConfig {
+        key: String,
+    },
 }
 
 /// 单项依赖分析结果（不含任何秘密值）。
@@ -98,9 +100,9 @@ impl DependencyAnalysis {
         self.refs
             .iter()
             .filter_map(|item| match &item.kind {
-                TemplateRefKind::HostEnv {
-                    name, required, ..
-                } if *required && !item.present => Some(name.clone()),
+                TemplateRefKind::HostEnv { name, required, .. } if *required && !item.present => {
+                    Some(name.clone())
+                }
                 _ => None,
             })
             .collect()
@@ -141,15 +143,14 @@ impl DependencyAnalysis {
 }
 
 /// 从原始配置提取并判定依赖（**不**调用 `expand_env_vars`）。
-pub fn analyze_dependencies(
-    config: &McpServerConfig,
-    env: &dyn EnvPresence,
-) -> DependencyAnalysis {
+pub fn analyze_dependencies(config: &McpServerConfig, env: &dyn EnvPresence) -> DependencyAnalysis {
     let input_index = input_decl_index(config);
     let mut refs = collect_template_refs(config, &input_index);
     // 以 inputs 声明补齐模板中未出现但已声明的项（失效映射仍可见）。
     for (name, decl) in &input_index {
-        if refs.iter().any(|r| matches!(&r.kind, TemplateRefKind::HostEnv { name: n, .. } if n == name))
+        if refs
+            .iter()
+            .any(|r| matches!(&r.kind, TemplateRefKind::HostEnv { name: n, .. } if n == name))
         {
             continue;
         }

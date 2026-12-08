@@ -214,7 +214,7 @@ fn test_expand_server_config_oauth_client_secret() {
             ..Default::default()
         }),
         ..super::test_config()
-};
+    };
     let expanded = super::expand_server_config(&config);
     assert_eq!(
         expanded.oauth.unwrap().client_secret.as_deref(),
@@ -239,7 +239,7 @@ fn test_expand_server_config_keeps_events_subscriptions() {
             }],
         }),
         ..super::test_config()
-};
+    };
     let expanded = super::expand_server_config(&config);
     let events = expanded.events.expect("环境变量展开不得丢弃 events");
     assert_eq!(events.subscriptions[0].name, "email.received");
@@ -259,7 +259,7 @@ fn test_merge_project_overrides_global() {
             events: None,
             command: Some("npx".into()),
             ..super::test_config()
-},
+        },
     );
     let mut project = McpConfigFile::default();
     project.mcp_servers.insert(
@@ -268,7 +268,7 @@ fn test_merge_project_overrides_global() {
             events: None,
             command: Some("uvx".into()),
             ..super::test_config()
-},
+        },
     );
     let mut merged = global;
     for (name, server_config) in project.mcp_servers {
@@ -286,7 +286,7 @@ fn test_merge_project_adds_new_server() {
             events: None,
             command: Some("npx".into()),
             ..super::test_config()
-},
+        },
     );
     let mut project = McpConfigFile::default();
     project.mcp_servers.insert(
@@ -295,7 +295,7 @@ fn test_merge_project_adds_new_server() {
             events: None,
             url: Some("https://api.github.com".into()),
             ..super::test_config()
-},
+        },
     );
     let mut merged = global;
     for (name, server_config) in project.mcp_servers {
@@ -403,7 +403,7 @@ fn test_server_config_hash_deterministic() {
         args: Some(vec!["server.js".into()]),
         env: Some(HashMap::from([("KEY".into(), "val".into())])),
         ..super::test_config()
-};
+    };
     let h1 = super::server_config_hash(&cfg);
     let h2 = super::server_config_hash(&cfg);
     assert_eq!(h1, h2);
@@ -415,12 +415,12 @@ fn test_server_config_hash_differs_on_command() {
         events: None,
         command: Some("node".into()),
         ..super::test_config()
-};
+    };
     let b = McpServerConfig {
         events: None,
         command: Some("python".into()),
         ..super::test_config()
-};
+    };
     assert_ne!(super::server_config_hash(&a), super::server_config_hash(&b));
 }
 
@@ -431,13 +431,13 @@ fn test_server_config_hash_differs_on_args() {
         command: Some("node".into()),
         args: Some(vec!["a.js".into()]),
         ..super::test_config()
-};
+    };
     let b = McpServerConfig {
         events: None,
         command: Some("node".into()),
         args: Some(vec!["b.js".into()]),
         ..super::test_config()
-};
+    };
     assert_ne!(super::server_config_hash(&a), super::server_config_hash(&b));
 }
 
@@ -446,15 +446,15 @@ fn test_server_config_hash_only_distinguishes_declared_direct() {
     let deferred = McpServerConfig {
         defer_loading: None,
         ..super::test_config()
-};
+    };
     let explicit_deferred = McpServerConfig {
         defer_loading: Some(true),
         ..super::test_config()
-};
+    };
     let direct = McpServerConfig {
         defer_loading: Some(false),
         ..super::test_config()
-};
+    };
     assert_eq!(
         super::server_config_hash(&deferred),
         super::server_config_hash(&explicit_deferred)

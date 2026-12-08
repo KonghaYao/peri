@@ -15,14 +15,20 @@ fn fixture(name: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read fixture {name}: {e}"))
 }
 
+// 用例表把「argv → 判定闭包」成对存放，别名只会把这一处局部形状搬远。
+#[allow(clippy::type_complexity)]
 #[test]
 fn parses_mcp_command_tree() {
     let cases: &[(&[&str], fn(&McpCommand) -> bool)] = &[
         (&["peri", "mcp", "list"], |c| matches!(c, McpCommand::List)),
-        (
-            &["peri", "mcp", "registry", "list"],
-            |c| matches!(c, McpCommand::Registry { action: RegistryCommand::List }),
-        ),
+        (&["peri", "mcp", "registry", "list"], |c| {
+            matches!(
+                c,
+                McpCommand::Registry {
+                    action: RegistryCommand::List
+                }
+            )
+        }),
         (
             &[
                 "peri",
@@ -42,7 +48,14 @@ fn parses_mcp_command_tree() {
             },
         ),
         (
-            &["peri", "mcp", "search", "filesystem", "--registry", "official"],
+            &[
+                "peri",
+                "mcp",
+                "search",
+                "filesystem",
+                "--registry",
+                "official",
+            ],
             |c| {
                 matches!(
                     c,
@@ -99,23 +112,25 @@ fn parses_mcp_command_tree() {
                 )
             },
         ),
-        (
-            &["peri", "mcp", "check"],
-            |c| matches!(c, McpCommand::Check { local: None }),
-        ),
-        (
-            &["peri", "mcp", "update", "--all", "--yes"],
-            |c| matches!(c, McpCommand::Update { all: true, yes: true, .. }),
-        ),
-        (
-            &["peri", "mcp", "uninstall", "search", "--yes"],
-            |c| {
-                matches!(
-                    c,
-                    McpCommand::Uninstall { local, yes: true } if local == "search"
-                )
-            },
-        ),
+        (&["peri", "mcp", "check"], |c| {
+            matches!(c, McpCommand::Check { local: None })
+        }),
+        (&["peri", "mcp", "update", "--all", "--yes"], |c| {
+            matches!(
+                c,
+                McpCommand::Update {
+                    all: true,
+                    yes: true,
+                    ..
+                }
+            )
+        }),
+        (&["peri", "mcp", "uninstall", "search", "--yes"], |c| {
+            matches!(
+                c,
+                McpCommand::Uninstall { local, yes: true } if local == "search"
+            )
+        }),
         (
             &["peri", "mcp", "doctor", "search", "--deep", "--json"],
             |c| {
@@ -132,8 +147,8 @@ fn parses_mcp_command_tree() {
     ];
 
     for (argv, pred) in cases {
-        let parsed = McpCliParser::try_parse_from(*argv)
-            .unwrap_or_else(|e| panic!("parse {:?}: {e}", argv));
+        let parsed =
+            McpCliParser::try_parse_from(*argv).unwrap_or_else(|e| panic!("parse {:?}: {e}", argv));
         let McpTop::Mcp { action } = parsed.command;
         assert!(pred(&action), "predicate failed for {argv:?}");
     }
@@ -169,7 +184,10 @@ async fn install_rejects_reserved_and_duplicate_local_names() {
     .await
     .expect_err("builtin reserved name must fail");
     assert!(
-        reserved.to_string().to_ascii_lowercase().contains("reserved")
+        reserved
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("reserved")
             || reserved.to_string().contains("peri"),
         "unexpected error: {reserved}"
     );
@@ -249,10 +267,12 @@ async fn tempfile_install_uninstall_roundtrip() {
         .expect("uninstall");
     let settings: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(_home.settings_path()).unwrap()).unwrap();
-    assert!(settings["config"]["mcpServers"]
-        .as_object()
-        .map(|o| !o.contains_key("search"))
-        .unwrap_or(true));
+    assert!(
+        settings["config"]["mcpServers"]
+            .as_object()
+            .map(|o| !o.contains_key("search"))
+            .unwrap_or(true)
+    );
 }
 
 #[tokio::test]
@@ -413,7 +433,10 @@ fn live_official_search_filesystem() {
         .unwrap();
     rt.block_on(async {
         let client = peri_middlewares::mcp::registry::RegistryClient::official().unwrap();
-        let result = client.search("filesystem", Some(5)).await.expect("live search");
+        let result = client
+            .search("filesystem", Some(5))
+            .await
+            .expect("live search");
         assert!(!result.response.servers.is_empty());
     });
 }

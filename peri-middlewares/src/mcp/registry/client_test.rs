@@ -93,7 +93,10 @@ impl MockRegistry {
 
     async fn last_request(&self) -> RecordedRequest {
         let guard = self.requests.lock().await;
-        guard.last().cloned().expect("expected at least one request")
+        guard
+            .last()
+            .cloned()
+            .expect("expected at least one request")
     }
 }
 
@@ -189,7 +192,10 @@ fn list_path(limit: u32) -> String {
 async fn list_latest_uses_accept_json_and_parses_fixture() {
     let path = list_path(5);
     let mut routes = HashMap::new();
-    routes.insert(path.clone(), StubResponse::ok_fixture("list_latest_limit5.json"));
+    routes.insert(
+        path.clone(),
+        StubResponse::ok_fixture("list_latest_limit5.json"),
+    );
     let mock = MockRegistry::start(routes).await;
     let client = mock.client();
 
@@ -246,7 +252,10 @@ async fn search_and_next_page_preserve_filters() {
 async fn empty_search_falls_back_to_list() {
     let path = list_path(30);
     let mut routes = HashMap::new();
-    routes.insert(path.clone(), StubResponse::ok_fixture("list_latest_limit5.json"));
+    routes.insert(
+        path.clone(),
+        StubResponse::ok_fixture("list_latest_limit5.json"),
+    );
     let mock = MockRegistry::start(routes).await;
     let client = mock.client();
     let _ = client.search("   ", None).await.unwrap();
@@ -262,7 +271,10 @@ async fn versions_and_details_encode_name_once() {
     assert!(exact.contains("com.pulsemcp%2Fremote-filesystem"));
 
     let mut routes = HashMap::new();
-    routes.insert(versions.clone(), StubResponse::ok_fixture("versions_npm.json"));
+    routes.insert(
+        versions.clone(),
+        StubResponse::ok_fixture("versions_npm.json"),
+    );
     routes.insert(latest.clone(), StubResponse::ok_fixture("detail_npm.json"));
     routes.insert(exact.clone(), StubResponse::ok_fixture("detail_npm.json"));
     let mock = MockRegistry::start(routes).await;
@@ -291,17 +303,32 @@ async fn versions_and_details_encode_name_once() {
 async fn maps_status_errors_including_retry_after() {
     let path = list_path(30);
     let cases: Vec<(u16, Option<&str>, fn(&RegistryClientError) -> bool)> = vec![
-        (400, None, |e| matches!(e, RegistryClientError::BadRequest { .. })),
-        (401, None, |e| matches!(e, RegistryClientError::Unauthorized { .. })),
-        (403, None, |e| matches!(e, RegistryClientError::Forbidden { .. })),
-        (404, None, |e| matches!(e, RegistryClientError::NotFound { .. })),
-        (422, None, |e| matches!(e, RegistryClientError::Unprocessable { .. })),
-        (500, None, |e| matches!(e, RegistryClientError::Server { status: 500, .. })),
+        (400, None, |e| {
+            matches!(e, RegistryClientError::BadRequest { .. })
+        }),
+        (401, None, |e| {
+            matches!(e, RegistryClientError::Unauthorized { .. })
+        }),
+        (403, None, |e| {
+            matches!(e, RegistryClientError::Forbidden { .. })
+        }),
+        (404, None, |e| {
+            matches!(e, RegistryClientError::NotFound { .. })
+        }),
+        (422, None, |e| {
+            matches!(e, RegistryClientError::Unprocessable { .. })
+        }),
+        (500, None, |e| {
+            matches!(e, RegistryClientError::Server { status: 500, .. })
+        }),
     ];
 
     for (status, _, pred) in cases {
         let mut routes = HashMap::new();
-        routes.insert(path.clone(), StubResponse::status_body(status, r#"{"err":true}"#));
+        routes.insert(
+            path.clone(),
+            StubResponse::status_body(status, r#"{"err":true}"#),
+        );
         let mock = MockRegistry::start(routes).await;
         let err = mock.client().list_latest(None).await.unwrap_err();
         assert!(pred(&err), "status {status} mapped incorrectly: {err:?}");
@@ -310,9 +337,7 @@ async fn maps_status_errors_including_retry_after() {
 
     let mut routes = HashMap::new();
     let mut limited = StubResponse::status_body(429, r#"{"error":"slow down"}"#);
-    limited
-        .headers
-        .push(("Retry-After".into(), "7".into()));
+    limited.headers.push(("Retry-After".into(), "7".into()));
     routes.insert(path.clone(), limited);
     let mock = MockRegistry::start(routes).await;
     let err = mock.client().list_latest(None).await.unwrap_err();
@@ -382,7 +407,10 @@ async fn default_client_rejects_redirect_to_non_loopback_http() {
 
     // 使用默认出站策略（Policy::none），不是测试里宽松的 Client::new()。
     let client = RegistryClient::new(&mock.base_url).expect("loopback HTTP base allowed");
-    let err = client.list_latest(None).await.expect_err("redirect must not be followed");
+    let err = client
+        .list_latest(None)
+        .await
+        .expect_err("redirect must not be followed");
     match err {
         RegistryClientError::UnexpectedStatus { status: 302, .. }
         | RegistryClientError::RedirectLimit => {}

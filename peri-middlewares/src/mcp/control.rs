@@ -647,8 +647,7 @@ impl McpClientPool {
             }
         }
         if let McpControlRequest::Reconcile {
-            target:
-                peri_acp_types::mcp_control::McpReconcileTarget::Upsert { config, .. },
+            target: peri_acp_types::mcp_control::McpReconcileTarget::Upsert { config, .. },
             ..
         } = &request
         {

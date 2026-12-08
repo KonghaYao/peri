@@ -197,7 +197,11 @@ fn market_renderer(
             "   "
         };
         let status = item.status.clone().unwrap_or_default();
-        let description = item.description.clone().unwrap_or_default().replace('\n', " ");
+        let description = item
+            .description
+            .clone()
+            .unwrap_or_default()
+            .replace('\n', " ");
         vec![
             TableCell::new(Line::from(Span::styled(number.to_string(), number_style))),
             TableCell::new(Line::from(vec![
@@ -266,6 +270,8 @@ pub(crate) fn build_table(market: &MarketState, theme: &ThemeDefinition) -> Opti
     Some(MarketTable { element, height })
 }
 
+// 详情行按「有 x_registry → inputs 非空」两层守卫书写，保持字段归属一目了然。
+#[allow(clippy::collapsible_if)]
 fn render_detail(
     lines: &mut Vec<Line<'static>>,
     detail: &super::state::MarketDetail,
@@ -337,9 +343,7 @@ fn render_detail(
                 }
             }
             if plan.lifecycle.is_deprecated() {
-                lines.push(
-                    Line::from(i18n::tr("panel-mcp-market-deprecated")).style(warning),
-                );
+                lines.push(Line::from(i18n::tr("panel-mcp-market-deprecated")).style(warning));
             }
         }
         Err(message) => {
@@ -352,10 +356,13 @@ fn render_detail(
         lines.push(Line::from(reason.clone()).style(error));
     }
     if let Some(local) = detail.already_installed_as.as_ref() {
-        lines.push(Line::from(i18n::tr_args(
-            "panel-mcp-market-installed-as",
-            &[("name".into(), local.clone().into())],
-        )).style(warning));
+        lines.push(
+            Line::from(i18n::tr_args(
+                "panel-mcp-market-installed-as",
+                &[("name".into(), local.clone().into())],
+            ))
+            .style(warning),
+        );
     }
 
     lines.push(Line::from(""));
