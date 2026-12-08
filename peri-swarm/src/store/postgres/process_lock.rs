@@ -31,11 +31,12 @@ use super::{SwarmStateError, SwarmStateStoreConfig};
 /// state databases never block each other.
 pub(crate) const PROCESS_LOCK_KEY: i64 = 0x7065_7269_7377_6d36;
 
-/// The monitor proves the lock session is alive at this cadence.
-pub(crate) const PROCESS_LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// The monitor proves the lock session is alive at this cadence. A lost lock
+/// must stop admission promptly, not after the old 30s window.
+pub(crate) const PROCESS_LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A hung check must be reported promptly instead of waiting for the TCP
-/// retransmission budget; 30s interval + 10s check bounds detection at ~40s.
+/// retransmission budget; a 1s interval plus this budget bounds detection at ~11s.
 const CHECK_BUDGET: Duration = Duration::from_secs(10);
 /// Closing the dedicated session must not hold up shutdown.
 const RELEASE_BUDGET: Duration = Duration::from_secs(5);

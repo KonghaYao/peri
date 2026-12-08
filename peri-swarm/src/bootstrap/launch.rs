@@ -29,6 +29,13 @@ use crate::store::{SwarmStateStoreConfig, SwarmStore};
 /// hosts the same sessions in-process.
 const ALLOCATOR_TRIM_INTERVAL: Duration = Duration::from_secs(600);
 
+/// After a Mini acquires the state-store lock, wait out the previous owner's
+/// fail-close window before opening stores or settling. The old owner checks
+/// its lock every second and then stops hosts/settles; this grace keeps a
+/// successor from scanning that shutdown window. It is a bounded mitigation,
+/// not a fencing lease: a paused old process can still exceed it.
+const LOCK_TAKEOVER_GRACE: Duration = Duration::from_secs(5);
+
 /// Which deployment assembly the runner should build.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LaunchMode {
@@ -103,8 +110,17 @@ where
     // replicas and never takes this exclusive lock. The guard is taken before
     // either store opens, so a second Mini fails at the bind→store boundary.
     let process_lock = acquire_process_lock(&config, mode).await?;
+    if process_lock.is_some() {
+        tracing::info!(
+            grace_ms = LOCK_TAKEOVER_GRACE.as_millis() as u64,
+            "waiting for the previous Mini owner to stop before opening stores"
+        );
+        tokio::time::sleep(LOCK_TAKEOVER_GRACE).await;
+    }
     let stores = stores::Stores::open(&config).await?;
     let shutdown = CancellationToken::new();
+    // The lock gets its own token: release only after host_stop and settlement.
+    let lock_shutdown = CancellationToken::new();
 
     let assembly = match mode {
         LaunchMode::Mini => modes::assemble_mini(&config, &stores, vault_runtime),
@@ -175,7 +191,7 @@ where
         tasks.spawn(
             "mini process lock",
             TaskRole::Lock(BootstrapError::ProcessLock),
-            process_lock::monitor(lock, shutdown.clone()),
+            process_lock::monitor(lock, lock_shutdown.clone()),
         );
     }
     // Maintenance only: a panic or a failed trim is logged and never stops the
@@ -213,6 +229,7 @@ where
         stop_hosts(host_stop).await;
     }
     // Release Mini ownership only after hosts stopped and settled their turns.
+    lock_shutdown.cancel();
     tasks.drain_lock().await;
     tasks.drain_all().await;
 
