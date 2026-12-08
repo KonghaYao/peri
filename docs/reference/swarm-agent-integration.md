@@ -368,7 +368,11 @@ curl -sS -o /tmp/ack.json -w '%{http_code}\n' \
 
 - `disposition` 的 wire 值只有 `inserted`（新受理）与 `existing`（同键同内容重放）；
   同键异内容在写回执之前就以 `409 input_conflict` 失败。
-- 回执只证明输入、用户 item 与 turn 预留已持久化；模型输出与终态从 SSE 或 `turns` 读取。
+- 回执只证明**输入与用户 item 已持久化**；turn 行在后台开始执行时才写入
+  （`peri-swarm/src/actor/reader/turns.rs` 的 `begin_turn`），因此 `202` 之后短时间
+  `turns.list` 仍可能为空。接受后崩溃可能留下一条模型从未收到、同键重试也不会执行的输入
+  （[#731](https://github.com/KonghaYao/peri/issues/731)；恢复流程见 §7）。模型输出与终态从
+  SSE 或 `turns` 读取。
 - 要观察本轮，**先开流再 POST**；`lastItemSeq` 已包含用户输入，不能用它开流补看本轮。
 - 可重试的**官方消息**必须在首次请求就带 `Idempotency-Key`，重试复用同一字节串。官方
   `events` 信封不接受 body `inputId`（`peri-swarm/src/http/request/events.rs` 的
@@ -487,7 +491,178 @@ Swarm 在 ACP `initialize` 中请求 `peri.tokenStats` 与 `peri.usageCoverage`�
   不得当成 0 用量（`peri-acp/src/event/mapper.rs` 的 `map_event` 中 `LlmCallEnd { usage: None }`
   分支）。
 
-## 7. MCP 工具声明
+### 6.5 多会话增量观察
+
+跨会话轮询时，四类读取各有边界：
+
+- `sessions.list`：`after` 是上一页末项的 `logicalId`（排他），排序键是 `logicalId` 而非
+  时间；默认 `desc`，`limit` 1..=500。响应恒带
+  `{object,data,has_more,hasMore,nextCursor}`，`nextCursor` 字段始终存在、末页为 `null`；
+  **以 `has_more` 判停**（`peri-swarm/src/service/mod.rs` 的 `list_sessions_from_store`）。
+  `usage` 恒为 `null`。游标只保证按 id 的集合遍历：并发新建的会话可能落在已翻过的区间，
+  需要新一轮全量扫描，不能把一次翻页当作时间线。
+- 每会话 `turns.list`：`after` 必须是本会话的 turn id（排他），每项带 `usage`；默认 `desc`。
+- `items`：`data` 是官方投影，`items` 是原始行；完整原始遍历用响应体 `nextCursor`
+  （页尾条目的最大 `seq`，末页 `null`），`after` 接受十进制 `seq` 或 `itim_` item id
+  （`peri-swarm/src/domain/item.rs` 的 `ItemPage`、`peri-swarm/src/service/official_items.rs`）。
+- `events`：`afterSeq` / `after` / `Last-Event-ID` 任一出现即回放（含 `0`）；全缺为 Tail。
+  `gap` 后流结束，用最后处理的**持久 item** `seq` 重连；实时 delta、`turn` 与官方帧不推进
+  游标。终态帧可能不补发，收尾用 `turns.retrieve`（§4.2、§4.3）。
+
+多个会话并发观察的建议：
+
+1. 每会话一条独立订阅；不要用一个流覆盖多个会话。6 个以上在途会话时按会话分别限速与重连。
+2. 每会话持久化自己的游标（例如 JSON 文件 `{"<logicalId>": {"lastSeq": N}}`），断流只重连
+   该会话的 `afterSeq`。
+3. 推进进度只用持久 item 的 `seq`。心跳的 `lastItemSeq` 是会话当前 `MAX(seq)`，不是本流
+   已投递位置，也不代表模型在流式输出。
+4. 去重键用 `(logicalId, turn.id, item.id)` 与持久 `seq`；实时 delta 与持久行可能交错，
+   不要按 delta 数量推算进度。
+5. 列表增量不能替代逐会话读取：`sessions.list` 不返回活 turn，终态只在 `turns`。
+
+## 7. 会话状态、恢复与关联
+
+本章回答三个接入问题：读取到的 `in_progress` 是否代表执行者还活着；允许哪些恢复动作；
+同一输入会不会再次触发模型调用。相关缺陷跟踪：
+[#730](https://github.com/KonghaYao/peri/issues/730)（读取侧存活不可判）、
+[#731](https://github.com/KonghaYao/peri/issues/731)（`202` 后未投递）、
+[#732](https://github.com/KonghaYao/peri/issues/732)（终态写失败留下永久 open turn）。
+
+### 7.1 `state` 与 `status` 从哪里派生
+
+- 持久 `state` 是 `swarm_sessions.state`（`creating` / `idle` / `running` / `recovering` /
+  `stopped` / `failed` 与 Vault 专用值）。公开 `status` 是派生值
+  （`peri-swarm/src/domain/session.rs` 的 `SessionStatus::project`）：
+  `requires_action`（当前待审批）优先；否则「有活 turn 槽」或「`state=running`」为
+  `in_progress`；`state=failed` 为 `failed`；其余（含 `creating` / `recovering` / `stopped`）
+  为 `idle`。
+- turn 槽只在 `sessions.retrieve` 投影（`peri-swarm/src/actor/service.rs` 的 `view_by_id`
+  读取运行时 `turn`）。`sessions.list` 永远 `turn: null`，只根据持久行叠加「ACP 正在恢复」
+  与当前审批（`peri-swarm/src/actor/service/api.rs` 的 `list_sessions`）。
+- turn 行在执行开始时才写：`begin_turn` 先置 `state=running`，再 upsert
+  `swarm_turns(status=in_progress)`（`peri-swarm/src/actor/reader/turns.rs`）。因此 `202`
+  之后短时间内可能既没有 turn 行，也还没有 `running`。
+- 终态写入成功后才把会话置 `idle` / `failed`（`publish_terminal_turn`）；终态 upsert 失败
+  只记录 `swarm terminal turn upsert failed; terminal not published`，不回写会话状态
+  （#732）。反过来，崩溃也可能让会话行先被重置而 turn 行仍 open，所以
+  `swarm_has_open_turn` 不能由 `state` 代替（`peri-swarm/src/store/mod.rs`）。
+- **读取不会结算**：`GET sessions` / `turns` / `items` / `events` 只读持久视图，不触发
+  `ensure_live` 或 `attach_interrupted`。只有新键用户输入会触发恢复（§7.3）。
+- **优雅退出也会留下 `running`**：Mini 关闭序列 drain 网关与调度器、停止 ACP host 并关库，
+  不等待后台 turn 写终态（`peri-swarm/src/bootstrap/mini.rs` 的 `run_mini`），所以 SIGTERM
+  与崩溃的读取结果相同（#730）。
+- `session.error` 恒为 `null`；失败原因只在 `turn.error`（`turns.retrieve`）。
+
+### 7.2 唯一活执行信号与调用方判定表
+
+`sessions.retrieve` 的 `turn: {requestId, startedAt}` 是 Peri 扩展字段，也是公开 API 中
+**唯一**的活执行信号：非空表示本进程已为该 turn 写入执行槽
+（`peri-swarm/src/actor/service/turns.rs` 的 `run_turn`）。它不在官方 `AgentSession` 类型里，
+TypeScript 调用方需要类型扩展（见 §7.6 与 `examples/swarm-mini-ops`）。
+
+| 观察 | 含义 | 建议动作 |
+| --- | --- | --- |
+| `in_progress` + `turn.requestId` 非空 | 本进程正在执行该 turn | 等待；不要重投同键，也不要并发发新输入 |
+| `in_progress` + `turn` 为空 | 没有本进程的活 turn：可能是宿主已死、ACP 正在恢复（`recovering` overlay），或终态写失败但进程仍存活 | 视为**未知**：先给观察窗口（重新 retrieve、读 `turns` / `items`），确认没有进展后再按恢复处理 |
+| `idle` / `failed` + `turns.list` 仍有 open turn | 终态未落库或旧写者丢失（#732） | 用 `turns.retrieve` 复核；要恢复仍需新键输入 |
+| `failed` | 失败原因在 `turn.error`，不在 `session.error` | 按错误码处理；不要重投同键 |
+
+- 重启后 `turn` 为 `null`；但「首个模型调用完成前」的活 turn 也可能为 `null`。**不能只凭
+  `turn == null` 判死**。
+- 没有 liveness 字段或端点：`GET /healthz` 只证明进程；`state` 是持久值，不是存活证明；
+  也没有 `/readyz` 或能力端点。
+- SSE 心跳只证明订阅连接活着：默认 15 s 一次，载荷 `lastItemSeq` 是会话当前 `MAX(seq)`，
+  模型思考与流式期间都不变化；死会话也会持续心跳。不要用 `lastItemSeq` 判断思考或流式是否
+  在推进。
+- 没有 per-turn 墙钟。普通 prompt 等待终态的安全上限是 1800 s
+  （`peri-swarm/src/actor/service.rs` 的 `ATTEMPT_REPLY_TERMINAL_TIMEOUT`），steer 续跑为
+  300 s。超时只把 Swarm turn 置 failed，不向 ACP 发 cancel，模型仍可能继续运行与计费。
+- 客户端自己的超时阈值只能得出「未知」，不能当作服务端终态；判定终态必须读 `turns`。
+
+### 7.3 恢复动作：必须用新键投递新输入
+
+同键重试只返回旧回执（`disposition:"existing"`），它在 `ensure_live` **之前**返回，不会
+恢复会话、不会结算旧 turn、也不会重新执行（`peri-swarm/src/actor/service/api.rs` 的
+`accept_input`）。即使旧 turn 后来已被结算为 `failed`，同键重投仍返回 `existing`——这是
+永久 tombstone，必须换新键。
+
+用**新的 `Idempotency-Key`**（或原生提交的新 `inputId`）向同一 `logicalId` 提交一次用户
+输入，才会触发 `ensure_live` → `attach_interrupted`
+（`peri-swarm/src/actor/service/host.rs`、`peri-swarm/src/actor/runtime/host_open.rs`）：
+
+1. 结算 Peri `work_state`（`settle_work_state_after_turn`；durable EnsureProcessing MQ
+   保留工作态）。
+2. 把该 `logicalId` 的**全部** open turn 置 `failed`，错误固定为
+   `{code:"internal_error", message:"the turn was interrupted before it reached a terminal"}`，
+   会话置 `idle`（`peri-swarm/src/actor/reader.rs` 的 `settle_interrupted_turn`）。
+3. ACP 用 `session/resume`（不是 `session/load`）附着持久 root。
+4. 新 turn 由新 `inputId` 派生（`turn_input_<inputId>`），与旧 turn **没有** parent/attempt
+   字段；两者只有时间顺序和旧行的 `failed` 终态。
+
+恢复后的事实：
+
+- 已落库 item 保留：user item、已 flush 的 assistant item 都不会被覆盖。未 flush 的流式
+  文本（内存中的 delta）丢失。
+- 旧 turn `failed` **不代表没有答案**：assistant item 可能已完整落库。先读 `items` 再决定
+  是否重问，避免重复付费调用。
+- 接受后、turn 行写入前崩溃：user item 在日志里，但模型从未收到，恢复也不会补发；同键重试
+  不执行（#731）。要重试必须用新键。
+- `session/resume` 可能先消费 durable EnsureProcessing MQ，产生没有 Swarm turn 的模型调用；
+  其输出以恢复行 flush（`finish_recovered_root`）。
+- 边界：`work_state` 或旧 turn 结算写失败时整个恢复失败，输入不被受理并得到 502；
+  MQ 恢复期间若 5 s 内拿不到 terminal，新输入得到 `409 turn_in_progress`，此时收据尚未写入，
+  同键重试是安全的。
+- `sessions.update` / `sessions.delete` / 无 live runtime 的 cancel 在「持久 turn 仍开放」时
+  返回 `502 session_resume_required`；改配置或删除前必须先按本节恢复，否则只会重复得到同一
+  502。
+
+### 7.4 哪些情形会重复模型调用
+
+| 情形 | 是否执行 | 说明 |
+| --- | --- | --- |
+| 官方 `events` 信封未带 `Idempotency-Key` | **会** | 服务端每次生成一次性 `inputId`，重试即重复输入、重复 turn、重复调用 |
+| 同键、同内容 | 不会 | `202 existing`，返回原回执 |
+| 同键、异内容 | 不会 | `409 input_conflict`，在写回执前失败 |
+| 重启后同键 | 不会 | `existing`；但也**不会恢复**会话 |
+| 同会话、同正文、新键 | **会** | 没有正文去重：新 user item + 新 turn + 新调用 |
+| 新会话、同正文或同键 | **会** | 输入键按 `logicalId` 作用域派生，跨会话不去重 |
+| 新键恢复（§7.3） | 旧轮不再执行 | 但旧轮可能已产生部分模型调用（含已落库答案） |
+| `session/resume` 消费 durable MQ | **会** | 可能产生没有 Swarm turn 的调用 |
+| 终态超时（1800 s / 300 s） | 可能仍在跑 | Swarm 侧 failed，ACP 未取消；调用方重试会再加一次调用 |
+
+### 7.5 关联字段与重投对照
+
+| 维度 | 字段 | 读取位置 | 说明 |
+| --- | --- | --- | --- |
+| 逻辑任务 | `logicalId`、`metadata` | create / `sessions.retrieve` / `sessions.list?metadata[k]=v` | `metadata` 的值必须是字符串；没有 first-class `taskId` |
+| 物理会话 | `rootSessionId` | `sessions.retrieve`、create 响应、创建恢复 502 的 `details` | 服务端分配，只读 |
+| turn | `turn.id` | `turns.list` / `turns.retrieve` / SSE | 事件输入为 `turn_input_<inputId>`；create 首轮是 `turn_<随机 item uuid>`，不能由调用方键派生 |
+| 输入键 | `inputId`（`Idempotency-Key`） | `202` 回执；item `payload.inputId`；`data[].id = itim_input_<inputId>` | 非 UUID 键经 `UUIDv5(logicalId + key)` 派生，按会话作用域；没有公开的收据读接口 |
+| 尝试序号 / 来源 / 原因 / 父 turn | 无 | — | 只能由调用方写进 `metadata`（字符串）并自建账本 |
+| 用量 | `usage.request_id`、`request_ids`、`model_calls`、`calls`、`coverage` | `turns.retrieve` / `turns.list` | 完成的 turn 可精确关联 provider request id；失败的 turn `usage` 可能为 `null` |
+| 错误 | `turn.error = {code, message}` | `turns.retrieve` | `session.error` 恒 `null` |
+
+同键 / 新键 / 新会话对照：
+
+| 操作 | 结果 |
+| --- | --- |
+| 同 `logicalId`、同键、同正文 | `202 existing`；不新增 item / turn / 模型调用 |
+| 同 `logicalId`、同键、异正文 | `409 input_conflict`（`details.inputId`）；不执行 |
+| 同 `logicalId`、新键、同正文 | `202 inserted`；新 user item + 新 turn + 新模型调用 |
+| 新 `logicalId`、同正文或同键 | 照常执行；服务端不跨会话去重 |
+
+调用方必须自己声明逻辑任务、尝试序号、来源与原因（`metadata` 值必须是字符串），并维护
+客户端账本；**不得按正文相同自动判定重复**。重启后收据不可查询，公开可追溯点只有 item 的
+`payload.inputId` 与 `itim_input_<inputId>` 身份。
+
+### 7.6 TypeScript 调用方的类型扩展
+
+官方 `openai@7.60.0` 的 `AgentSession` 不包含 `state`、`rootSessionId`、`lastItemSeq`、
+`turn`。运行时这些字段存在，调用方需要本地类型扩展；`events.create` 的返回类型是 `void`，
+要读 `202` 收据必须调用 `.asResponse()`。可运行示例见
+[`examples/swarm-mini-ops`](../../examples/swarm-mini-ops/README.md)。
+
+## 8. MCP 工具声明
 
 工具声明写在 create 的顶层 `tools` 或 `agent.tools`（两处同时给出必须相同）。只支持
 HTTP MCP server，`stdio` 与未知 transport 返回 `422 unsupported_tool`。
@@ -508,7 +683,7 @@ HTTP MCP server，`stdio` 与未知 transport 返回 `422 unsupported_tool`。
 }
 ```
 
-### 7.1 `transport`
+### 8.1 `transport`
 
 - `{type:"http", server_url, headers?, authorization?}` 是官方形状
   （`peri-swarm/src/http/request/mcp.rs` 的 `OfficialTransport` / `official_transport`）。
@@ -518,17 +693,17 @@ HTTP MCP server，`stdio` 与未知 transport 返回 `422 unsupported_tool`。
   返回 `400 invalid_input`。
 - headers 支持对象与 `[{name,value}]` 数组，按 name 稳定排序后存储。
 
-### 7.2 `require_approval`
+### 8.2 `require_approval`
 
 - 取值：字符串 `"never"` / `"always"`，或对象 `{always, never, default}`
   （`peri-swarm/src/domain/approval.rs` 的 `ApprovalPolicy`）。
 - 对象中未命中且无 `default` 的工具按 **always** 处理（fail-closed）；无法解释的形状同样按
   `always`，不会降级为「无需审批」（`ApprovalPolicy::requires_approval`）。
 - 只有声明的 MCP 绑定会产生 `requires_action`。纯官方 SDK 入参无法声明审批，因此不会触发
-  这一状态（见 §10）。
+  这一状态（见 §11）。
 - `deny` / `cancel` 只结算当前工具调用，不结束 turn。
 
-### 7.3 `defer_loading`（Peri 扩展）
+### 8.3 `defer_loading`（Peri 扩展）
 
 server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true` → deferred；`null` 或非布尔
 → `400 invalid_input`（`peri-swarm/src/http/request/mcp.rs` 的 `normalize_tool` 对
@@ -538,7 +713,7 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 `defer_loading:false` 依赖 server 已连接：池在后台完成 `initialize` / `tools/list`，连接完成前
 的首轮 Reason 可能看不到这些工具，下一轮自动出现。
 
-### 7.4 `allowed_tools`（收窄，不是授权）
+### 8.4 `allowed_tools`（收窄，不是授权）
 
 形状与解析的唯一权威是 `peri-acp-types/src/mcp_tool_policy.rs` 的 `ToolAllowlist::parse`；HTTP
 校验、ACP `_meta` 消费与桥接准入都调用同一解析器。
@@ -568,7 +743,34 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
   （`peri-swarm/src/actor/runtime.rs` 的 `workspace_mcp_entry`）。
 - 更新 `agent.tools` 会重启 host，下一次交互按新声明重建策略，不会在 turn 之间放宽。
 
-## 8. 错误与重试
+### 8.5 权限的声明面与生效面
+
+会话读取里的 `agent.tools` 是**声明**，不是已生效权限。没有能力查询端点，也没有
+`/v1/agents/capabilities` 之类的路由；调用方只能从部署事实与声明推导生效面：
+
+- **部署闭包**：Swarm 宿主固定关闭全部 v5 builtin 能力、stdio MCP、cron、插件与
+  settings hooks（`peri-swarm/src/actor/runtime/host_open.rs` 的 `build` 传入的
+  `HostCapabilities` 全为 `false`；`peri-acp/src/host/assemble/host_capabilities.rs` 的
+  `frozen_closures`）。会话级权限模式固定为 `Bypass`；只有**声明过的 MCP 绑定**被纳入
+  审批通道（同一文件的 `set_mcp_approval_servers`）。
+- **读模型只投影一部分**：`allowed_tools` 只在历史字符串数组形状下回显，过滤对象形状投影为
+  `null`（`peri-swarm/src/domain/session_agent.rs` 的 `SessionAgentToolResource`）。
+  `require_approval`、`defer_loading`、`headers`、`authorization` 与
+  `environment.network` 不在会话读模型中；`transport` 只回显去掉 userinfo、query 与
+  fragment 的 `server_url`。
+- **`state` 不是存活或生效证明**：它只是持久会话状态（§7.1）。
+- **可构造性证明**：`agent.tools: []`（或省略）且 `environment.type: none` 时，会话没有
+  workspace MCP，也没有任何调用方声明的 server；`session/new` 的 `mcpServers` 键被整体省略。
+  再叠加部署闭包，可执行工具集为**空**。`allowed_tools: []` 是 server 级 deny-all：server
+  仍连接、仍发现，但没有可执行工具（§8.4）。
+- **拒绝原因只在写路径可见**：部署不支持的官方字段（`multi_agent.enabled`、
+  `reasoning`、`service_tier`、`text`、`compaction.async`、`experimental.time_awareness`）
+  在 create / update 时返回 `422 unsupported_contract`，`details` 为
+  `{param, supported:false, reason}`（`peri-swarm/src/domain/error.rs` 的
+  `unsupported_contract_field`、`peri-swarm/src/service/agents.rs` 的
+  `ensure_agent_config_applicable`）。读取侧不会重放这些原因。
+
+## 9. 错误与重试
 
 | `code` | HTTP | 何时出现 | 正确处理 |
 | --- | --- | --- | --- |
@@ -618,12 +820,13 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
   （新的 `Idempotency-Key` / 原生 `inputId`；同键重放会在 `accept_input` 早于 `ensure_live`
   返回旧回执，旧 turn 仍开放，不会触发恢复）向同一 `logicalId` 提交一次用户输入。该输入经
   `ensure_live` 的 `attach_interrupted` 恢复会话，并**开启一个新 turn**
-  （`peri-swarm/src/actor/service/host.rs`）；随后用 `turns.retrieve` / `turns.list` 核对旧 turn
+  （`peri-swarm/src/actor/service/host.rs`；完整语义与副作用见 §7.3）；随后用
+  `turns.retrieve` / `turns.list` 核对旧 turn
   的持久终态。恢复前重复 update/delete 只会继续得到同一 502。
   其它带 `operation` 的 502（如 `sandbox_binding_changed`、`session_not_live`）
   同样先按操作定位事实，再决定是否重试。
 
-## 9. Mini 与 Cluster 的部署差异
+## 10. Mini 与 Cluster 的部署差异
 
 | 项 | Mini | Cluster |
 | --- | --- | --- |
@@ -641,6 +844,43 @@ Cluster 的 Rivet engine 是 3.x、filesystem 存储、单节点，外部 engine
 `SWARM_STATE_SCHEMA_VERSION`）；同一 PostgreSQL
 实例可承载两库，但 DSN 必须指向**不同数据库**。
 
+### 10.1 Mini 的配置与 profile 预检
+
+Mini 的模型配置沿用 `~/.peri/settings.json`，也可用 `PERI_SWARM_SETTINGS_JSON` 注入托管
+Agent 的 settings。`PERI_SWARM_SETTINGS_PATH` 只被 OpenAI 直通读取，不影响托管 Agent 的
+provider 解析。启动时只校验环境变量形状与 settings 是否是合法 JSON 文档，**不解析
+provider/profile，也不探测路由**（`peri-swarm/src/bootstrap.rs` 的
+`BootstrapConfig::from_env_map_for_mode`）。相关诊断缺口见
+[#733](https://github.com/KonghaYao/peri/issues/733)。
+
+- **profile 只有四个固定槽**：`fable` / `opus` / `sonnet` / `haiku`
+  （`peri-config/src/app.rs` 的 `Profiles`）。`Profiles` 没有 `deny_unknown_fields`，未知槽名
+  被 serde **静默丢弃**；`active_alias` 指向未知槽时 `resolve_profile` 返回 `None`，
+  provider 解析得到 `None`，没有任何「未知 profile 槽」日志
+  （`peri-config/src/provider.rs` 的 `try_resolve_for_alias`）。
+- **槽名不能推断实际供应商**：`profile.provider` 选择 `providers[]` 的 `id`，
+  `provider.type` 决定协议，`profile.model` 决定上游模型字符串。例如 `sonnet` 槽完全可以
+  指向 `id="codex-host"` 的 provider。
+- **`/v1/models` 不是 Managed Agents 的预检**：开启直通时它用另一套解析器，`profiles` 是
+  `BTreeMap`，接受任意槽名并只校验 `active_alias` 是否在该 map 中
+  （`peri-swarm/src/http/openai.rs` 的 `SettingsConfigDocument`）。因此自定义槽可能
+  `/v1/models` 返回 `200`，而 `POST /v1/agents/sessions` 返回 `502 agent_error`
+  “no LLM provider is configured for this deployment”（`child_error` 的
+  `ProviderUnavailable` 分支）。把同一 provider 改挂到合法槽后可正常创建。
+- **健康/认证通过 ≠ 推理可用**：`/healthz` 是常量 `{"status":"ok"}`，Bearer 门禁只校验部署
+  密钥；创建会话也不做网络探测（不可达路由仍返回 `201`）。首个 turn 才真正调用模型，默认
+  10 次指数退避（单次上限 32 s，`peri-model/src/runtime/retry.rs` 的 `RetryConfig`），期间
+  会话保持 `in_progress`；最终失败只报 “HTTP 502, retry exhausted…”，失败 turn 的
+  `usage` 可能为 `null`。没有默认的预检端点，也没有可选的不发送付费请求的探测。
+- **建会话失败后的残留身份**：身份先持久化再启动宿主，失败时保留 `state=creating` 行
+  （`peri-swarm/src/actor/service/api.rs`）。`GET /v1/agents/sessions/{logicalId}` 能看到
+  `state:"creating"`（`status` 投影为 `idle`）与 `rootSessionId`。用同一 `logicalId` 重试会
+  复用该身份；若仍失败，返回 `502 upstream_unavailable`，`details` 为
+  `{logicalId, rootSessionId, attach:{code,details}, spawn:{code,details}}`
+  （`peri-swarm/src/actor/service.rs` 的 `create_recovery_failure`）。重复重试是安全的：
+  不会新 mint root，也不会重放已持久化的初始用户 item。安全重试建议：先修配置，再复用同一
+  `logicalId` 重试；不要为了「换一个试试」而改身份，否则旧工作区与历史不再关联。
+
 **Cluster 尚未验证的项目（不得读作已验收）**：
 
 - 真实 Compose 网络下的跨容器可达性与故障切换；
@@ -652,7 +892,7 @@ Cluster 的 Rivet engine 是 3.x、filesystem 存储、单节点，外部 engine
 
 Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约测试范围内。
 
-## 10. 限制与未验证项
+## 11. 限制与未验证项
 
 **没有实现、不要依赖**：
 
@@ -674,6 +914,8 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
 - **stdio MCP**：`422 unsupported_tool`；只支持 HTTP transport。
 - **纯官方 SDK 触发审批**：`require_approval` 是 Peri 扩展，官方入参无法声明，因此
   `requires_action` 不会被纯官方调用触发。
+- **没有能力/存活端点**：没有 `/readyz`、`/livez` 或 capabilities 路由；存活判定与生效权限
+  只能按 §7.2、§8.5 推导。
 - **真实 provider 全链路**：仓库内验收使用确定性 stub；真实模型需要部署注入
   provider/profile。
 - **真实 PostgreSQL / Rivet 活体**：两库、Rivet 路由与重连的证据来自受限测试与本地
@@ -682,6 +924,10 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
 **已知行为边界**：
 
 - 同一会话只准入一个普通 turn；并发追问得到 `409 turn_in_progress`。
+- 读取侧的 `in_progress` 可能长期保留：宿主丢失、优雅退出或终态写失败后，读取不会结算，
+  直到用新键输入触发恢复（§7.3、#730、#732）。
+- `202` 之后 `turns.list` 可能为空；接受后崩溃的输入可能从未投递且同键重试不执行（§5.1、#731）。
+- `session.error` 恒为 `null`；失败原因只在 `turn.error`。
 - 实时 delta 不落库，回放只有 turn 终止时的合并行；实时与回放的 delta `event_id` 不保证一致。
 - turn 执行中崩溃会丢失尚未写入的 assistant/thought 文本，恢复从最后一行继续。
 - 合并 payload 超过 1 MiB 时存截断标记，回放与 `items.list` 看不到全文。
