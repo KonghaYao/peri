@@ -624,7 +624,8 @@ PERI_SWARM_BIND=127.0.0.1:0 \
 
 - #735 已于 2026-12-08T05:13:40Z 以 `84c37e497` 合入 main（squash）。
 - #734 以合并提交 `48a8a319e` 合入 main 基座（`git merge origin/main`，不改写已推送历史；
-  合并后的 PR diff 与 rebase 等价）。
+  合并后的 PR diff 与 rebase 等价）；随后合入 `28ca9dba5`（#738 本地 pre-commit 基线门禁），
+  当前 head 为 `1a6d1f6fa`。
 - 冲突仅 3 处：`bootstrap.rs`、`bootstrap/mini.rs`、`docs/code-index/peri-swarm.md`，
   采用隔离工作树中已验证的组合版本。
 - 额外适配 5 处（把 #735 行为落到 #734 的新模块）：
@@ -645,6 +646,8 @@ PERI_SWARM_BIND=127.0.0.1:0 \
 - `PROCESS_LOCK_CHECK_INTERVAL` 30s → 1s；`CHECK_BUDGET` 10s，锁失联检测上限约 11s。
 - 取得锁后 `LOCK_TAKEOVER_GRACE=5s` 再打开双库，避免在上一宿主的失联排空窗口内扫描或结算；
   代价是每次 Mini 启动固定多约 5s。
+- 锁 monitor 在启动结算前启动；宽限后与开库后各做一次存活检查。启动结算与锁失联竞速，
+  失锁立即中止结算并关库退出，不写入任何终态。
 - 锁 monitor 使用独立 `lock_shutdown`，只在 `host_stop` 与结算后释放。
 - 仍是有界缓解，不是 fencing lease：被暂停的旧进程或超过 11s 的挂起检查仍可能造成短时重叠。
 
@@ -657,8 +660,9 @@ PERI_SWARM_BIND=127.0.0.1:0 \
 | `test --locked -p peri-swarm --test it` | `293 passed; 0 failed; 14 ignored`（`ulimit -n 4096`） |
 | pre-commit（check/clippy/fmt/layers/tui/docs） | 通过 |
 
-真实 PostgreSQL 双库、同库异端口双 Mini（`run-734main-r3-20261208-135847`，
-binary sha256 `4220c14a…`，head `48a8a319e`，三场景均在干净会话 `agent-65-r3` 上执行）：
+真实 PostgreSQL 双库、同库异端口双 Mini（`run-734main-r5-20261208-165557`，
+binary sha256 `ae1f0778…`，head `1a6d1f6fa`，工作树干净；S1–S3b 与 S5 在 `agent-65-r5` 上执行，
+S4 使用独立会话 `agent-65-r5-s5`）：
 
 | 场景 | 结果 |
 | --- | --- |
@@ -666,7 +670,8 @@ binary sha256 `4220c14a…`，head `48a8a319e`，三场景均在干净会话 `ag
 | S2 A 收到 SIGTERM、Host 未退出时启动 B | PASS：B 208ms 内被拒；A 2.7s 完成排空退出；锁先释放、store 后关闭 |
 | S3 A 完全退出后启动 B | PASS：B 5.3s 内服务（含 5s 宽限）；旧 turn 字节一致、无模型重放、输入回执不变；B 正常执行新 turn |
 | S3b SIGKILL 留下 open turn 后启动 D | PASS：D 7.3s 内启动并结算遗留 turn，无重放，turn id 保留 |
-| S4 人为终止锁连接 | PASS：D 在 247ms 内检测失联、释放锁并关闭双库；F 取得锁后 5s 宽限、于 5.1s 后开始监听；F 服务时 `kill -0` 已确认 D 退出，D rc=1；无服务重叠 |
+| S4 人为终止锁连接（旧宿主有在飞 turn） | PASS：08:56:39.755 断锁；+708ms 停止受理；旧宿主在 F 服务前退出（rc=1）；旧 turn 终态写于 08:56:40，新宿主首个新 turn 写于 08:56:46（旧写 ≤ 新写）；state DB 全程可访问 |
+| S5 启动宽限期内只断专用锁连接 | PASS：G rc=1，`ProcessLock`；未打开任何 store、未结算、DB 行不变；宽限后检查在断锁 4.7s 内终止启动 |
 
 ### 14.4 未验证与风险
 
@@ -676,4 +681,4 @@ binary sha256 `4220c14a…`，head `48a8a319e`，三场景均在干净会话 `ag
 4. 发布/部署前置：#734 落地前同一状态库只允许一个 Mini 实例，且旧实例必须完全退出。
 5. 本机完整 Rust 工作树存在 49 个未提交的 rustfmt 漂移文件（主基线同样不满足
    `cargo fmt --check`）；它们不属于本次提交，验证二进制与提交内容不受影响。
-6. PR CI（48a8a319e）在本节写入时仍在运行，以 PR 页面为准。
+6. PR CI（1a6d1f6fa）在本节写入时正在运行，以 PR 页面为准。

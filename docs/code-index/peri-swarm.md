@@ -128,7 +128,8 @@
 `BootstrapError::DuplicateInstance`，其中的 target 是脱敏的 `postgres://host:port/db`。
 锁是会话级：关闭连接即释放，不建表、不改 schema。启动顺序是「取得锁 → 5s 接管宽限 →
 打开双库 → `settle_ownerless_sessions` 结算上一宿主 → 开始服务」：拿不到锁不结算，
-settle 失败以 `BootstrapError::StaleTurnSettlement` 关闭 stores 退出。宽限用于覆盖上一宿主的
+settle 失败以 `BootstrapError::StaleTurnSettlement` 关闭 stores 退出。宽限后与开库后各检查一次
+锁会话；启动结算与锁失联竞速，失锁即中止结算并关库退出。宽限用于覆盖上一宿主的
 失联排空窗口，是有界缓解，不是 fencing lease。正常退出时 runner 先 cancel gateway/scheduler
 并 drain，再 `host_stop`（`shutdown_all_and_settle` 有界结算），最后才 cancel monitor 释放锁，
 随后 `Stores::close`。monitor 每 1s 执行 `SELECT 1`（10s 预算，检测上限约 11s）；失联即退出
