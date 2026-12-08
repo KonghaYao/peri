@@ -306,11 +306,11 @@ fn map_header(
     Ok(Some((header.name.clone(), mapped_value)))
 }
 
-type MappedEnvironment = (Option<HashMap<String, String>>, Vec<McpRegistryInputDecl>);
-
+// 返回「可选 env 模板 + 输入声明」的成对结果，仅此一处使用；新增公开别名收益低于命名成本。
+#[allow(clippy::type_complexity)]
 fn map_environment_variables(
     vars: &[RegistryEnvironmentVariable],
-) -> Result<MappedEnvironment, String> {
+) -> Result<(Option<HashMap<String, String>>, Vec<McpRegistryInputDecl>), String> {
     if vars.is_empty() {
         return Ok((None, Vec::new()));
     }
@@ -668,6 +668,8 @@ struct BraceVarIter<'a> {
 impl<'a> Iterator for BraceVarIter<'a> {
     type Item = &'a str;
 
+    // 找不到闭合 `}` 即结束迭代；写成 `else { return None }` 保留这一终止语义的显式位置。
+    #[allow(clippy::question_mark)]
     fn next(&mut self) -> Option<Self::Item> {
         let bytes = self.input.as_bytes();
         while self.pos < bytes.len() {
@@ -676,11 +678,14 @@ impl<'a> Iterator for BraceVarIter<'a> {
                 continue;
             }
             let start = self.pos + 1;
-            let rel = bytes[start..].iter().position(|&b| b == b'}')?;
-            let name = &self.input[start..start + rel];
-            self.pos = start + rel + 1;
-            if is_valid_env_name(name) {
-                return Some(name);
+            if let Some(rel) = bytes[start..].iter().position(|&b| b == b'}') {
+                let name = &self.input[start..start + rel];
+                self.pos = start + rel + 1;
+                if is_valid_env_name(name) {
+                    return Some(name);
+                }
+            } else {
+                return None;
             }
         }
         None

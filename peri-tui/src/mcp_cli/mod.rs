@@ -12,7 +12,7 @@ mod runtime;
 pub use commands::{McpCliParser, McpCommand, McpTop, RegistryCommand};
 pub use context::resolve_global_settings_path;
 pub use ops::{
-    doctor_exit_code, install_from_detail_json, run, run_with_runtime, uninstall_local, DoctorExit,
+    DoctorExit, doctor_exit_code, install_from_detail_json, run, run_with_runtime, uninstall_local,
 };
 pub use runtime::{DisconnectedRuntime, RuntimeApplyReport, SessionRuntime};
 

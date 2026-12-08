@@ -3,9 +3,9 @@
 use std::time::Duration;
 
 use peri_acp_types::plugin::ConfigSource;
-use peri_config::{validate_global_mcp_instance_name, GlobalMcpServerChange};
+use peri_config::{GlobalMcpServerChange, validate_global_mcp_instance_name};
 use peri_middlewares::mcp::{
-    convert_server_detail, RegistryClient, RegistryClientError, RegistryLifecycleStatus,
+    RegistryClient, RegistryClientError, RegistryLifecycleStatus, convert_server_detail,
 };
 use ratatui_kit::prelude::State;
 use serde_json::json;
@@ -305,7 +305,9 @@ pub(crate) fn dispatch_install(market: State<MarketState>) {
                     &[("detail".into(), message.into())],
                 ));
             }
-            (Err(message), _) if message.contains("already exists") || message.contains("Conflict") => {
+            (Err(message), _)
+                if message.contains("already exists") || message.contains("Conflict") =>
+            {
                 state.feedback = Some(i18n::tr_args(
                     "panel-mcp-market-conflict",
                     &[("detail".into(), message.into())],

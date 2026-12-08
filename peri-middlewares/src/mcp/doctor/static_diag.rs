@@ -4,12 +4,8 @@ use std::collections::BTreeMap;
 
 use peri_acp_types::plugin::{ConfigSource, McpServerConfig};
 
-use super::deps::{
-    analyze_dependencies, scope_from_source, EnvPresence, TemplateRefKind,
-};
-use super::tree::{
-    DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticStatus,
-};
+use super::deps::{analyze_dependencies, scope_from_source, EnvPresence, TemplateRefKind};
+use super::tree::{DiagnosticMode, DiagnosticNode, DiagnosticReport, DiagnosticStatus};
 
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
@@ -63,9 +59,8 @@ pub fn diagnose_instance_static(
             } else {
                 "Node.js was not found on PATH".to_string()
             },
-            (!runtime.node_found).then(|| {
-                "Install Node.js on the host that runs Peri, then re-check".to_string()
-            }),
+            (!runtime.node_found)
+                .then(|| "Install Node.js on the host that runs Peri, then re-check".to_string()),
             observed_at,
             mode,
         ));
@@ -84,9 +79,8 @@ pub fn diagnose_instance_static(
             } else {
                 "npx was not found on PATH".to_string()
             },
-            (!runtime.npx_found).then(|| {
-                "Ensure npm/npx is installed and on PATH for the Peri host".to_string()
-            }),
+            (!runtime.npx_found)
+                .then(|| "Ensure npm/npx is installed and on PATH for the Peri host".to_string()),
             observed_at,
             mode,
         ));
@@ -108,7 +102,7 @@ pub fn diagnose_instance_static(
                 Some(scope),
                 DiagnosticStatus::Unknown,
                 false,
-                "package downloadability not checked in static mode".to_string(),
+                "package downloadability not checked in static mode",
                 Some("Run deep diagnose on this instance to probe connect/download".to_string()),
                 observed_at,
                 mode,
@@ -186,7 +180,7 @@ pub fn diagnose_instance_static(
                     Some(scope),
                     DiagnosticStatus::Unknown,
                     false,
-                    "`CLAUDE_PLUGIN_ROOT` is a plugin placeholder; not checked as host env".to_string(),
+                    "`CLAUDE_PLUGIN_ROOT` is a plugin placeholder; not checked as host env",
                     None,
                     observed_at,
                     mode,
@@ -199,7 +193,7 @@ pub fn diagnose_instance_static(
                     Some(scope),
                     DiagnosticStatus::Unknown,
                     false,
-                    "`CLAUDE_PLUGIN_DATA` is a plugin placeholder; not checked as host env".to_string(),
+                    "`CLAUDE_PLUGIN_DATA` is a plugin placeholder; not checked as host env",
                     None,
                     observed_at,
                     mode,
@@ -270,7 +264,7 @@ pub fn diagnose_instance_static(
                 Some(scope),
                 DiagnosticStatus::Pass,
                 false,
-                "header templates are structurally valid".to_string(),
+                "header templates are structurally valid",
                 None,
                 observed_at,
                 mode,
@@ -296,7 +290,7 @@ pub fn diagnose_instance_static(
             Some(scope),
             DiagnosticStatus::Skip,
             false,
-            "instance is disabled; connection not attempted".to_string(),
+            "instance is disabled; connection not attempted",
             None,
             observed_at,
             mode,
@@ -308,7 +302,7 @@ pub fn diagnose_instance_static(
             Some(scope),
             DiagnosticStatus::Unknown,
             false,
-            "dynamic instance not triggered yet".to_string(),
+            "dynamic instance not triggered yet",
             Some("Load on demand, or run deep diagnose after enabling".to_string()),
             observed_at,
             mode,
@@ -321,7 +315,7 @@ pub fn diagnose_instance_static(
             Some(scope),
             DiagnosticStatus::Pass,
             false,
-            "in-process server assembled by the host".to_string(),
+            "in-process server assembled by the host",
             None,
             observed_at,
             mode,
@@ -345,7 +339,7 @@ pub fn diagnose_instance_static(
             Some(scope),
             DiagnosticStatus::Unknown,
             false,
-            "connection not checked in static mode".to_string(),
+            "connection not checked in static mode",
             Some("Run deep diagnose on this instance to probe the connection".to_string()),
             observed_at,
             mode,

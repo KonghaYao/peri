@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-// Rust 1.99 clippy baseline: boxing these fields would change constructors and
-// pattern surfaces across the MCP control call sites.
+// 控制面单次消息：`Reconcile` 携带配置快照而 `Stop`/`Restart` 只有标识符，
+// 变体大小有界且按值构造后立即消费；boxing 只会给公共 ACP 消息类型增加间接层。
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
@@ -120,7 +120,8 @@ impl McpControlRequest {
 }
 
 /// Committed effective outcome for one named instance after persist (§8).
-// Rust 1.99 clippy baseline; see the reason on `McpControlRequest`.
+// 与 `McpControlRequest` 同口径：`Upsert` 需携带完整配置快照，`Remove` 无载荷，
+// 变体大小有界；boxing 会把解引用成本推给所有匹配点而收益有限。
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(

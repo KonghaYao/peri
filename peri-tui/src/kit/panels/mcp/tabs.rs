@@ -26,7 +26,10 @@ pub(super) const TAB_BAR_ROW: u16 = 0;
 /// 三个页签的标签与命中宽度（含两侧空格）。
 pub(super) fn tab_labels() -> [(McpViewTab, String); 3] {
     [
-        (McpViewTab::Installed, crate::i18n::tr("panel-mcp-tab-installed")),
+        (
+            McpViewTab::Installed,
+            crate::i18n::tr("panel-mcp-tab-installed"),
+        ),
         (McpViewTab::Market, crate::i18n::tr("panel-mcp-tab-market")),
         (McpViewTab::Doctor, crate::i18n::tr("panel-mcp-tab-doctor")),
     ]

@@ -6,12 +6,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
+use peri_config::source::McpConfigurationSource;
 use peri_config::{
     ConfigurationScope, ConfigurationSnapshot, ConfigurationSystem, GlobalMcpServerChange,
     GlobalMcpServerPreview, McpRegistrySourceChange,
 };
-use peri_config::source::McpConfigurationSource;
 
 /// 解析本次 MCP CLI 使用的全局 settings 路径。
 ///
@@ -69,10 +69,7 @@ pub struct McpCliContext {
 }
 
 impl McpCliContext {
-    pub fn preview_server(
-        &self,
-        change: &GlobalMcpServerChange,
-    ) -> Result<GlobalMcpServerPreview> {
+    pub fn preview_server(&self, change: &GlobalMcpServerChange) -> Result<GlobalMcpServerPreview> {
         self.system
             .preview_global_mcp_server(&self.scope, self.snapshot.revision(), change)
             .map_err(|e| anyhow!("preview MCP change: {e}"))

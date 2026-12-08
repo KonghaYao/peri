@@ -12,9 +12,9 @@ use peri_acp_types::plugin::{
 };
 
 use super::{
-    admission_decision, analyze_dependencies, diagnose_deep, diagnose_static, extract_template_vars,
-    ordinary_skip_reason, AdmissionDecision, DeepProbe, DeepProbeOutcome, DiagnosticMode,
-    DiagnosticStatus, MapEnv, TemplateRefKind,
+    admission_decision, analyze_dependencies, diagnose_deep, diagnose_static,
+    extract_template_vars, ordinary_skip_reason, AdmissionDecision, DeepProbe, DeepProbeOutcome,
+    DiagnosticMode, DiagnosticStatus, MapEnv, TemplateRefKind,
 };
 
 fn blank_config() -> McpServerConfig {
@@ -43,10 +43,7 @@ fn blank_config() -> McpServerConfig {
 fn global_npm_registry(secret_env: &str) -> McpServerConfig {
     let mut cfg = blank_config();
     cfg.command = Some("npx".into());
-    cfg.args = Some(vec![
-        "-y".into(),
-        "@example/search-mcp@4.7.2".into(),
-    ]);
+    cfg.args = Some(vec!["-y".into(), "@example/search-mcp@4.7.2".into()]);
     cfg.env = Some(HashMap::from([(
         secret_env.to_string(),
         format!("${{{secret_env}}}"),
@@ -114,8 +111,7 @@ fn registry_required_secret_missing_blocks_and_never_leaks_value() {
     let secret_value = "super-secret-value-should-never-appear-zz99";
     let mut env = MapEnv::default();
     // 故意放入值：分析与报告都不得带回。
-    env.entries
-        .insert(secret_name.into(), secret_value.into());
+    env.entries.insert(secret_name.into(), secret_value.into());
 
     let cfg = global_npm_registry(secret_name);
     let analysis = analyze_dependencies(&cfg, &env);
@@ -216,7 +212,10 @@ fn mixed_global_and_handwritten_shapes_in_one_report() {
     let report = diagnose_static(&servers, &empty);
     assert_eq!(report.mode, DiagnosticMode::Static);
     assert_eq!(report.roots.len(), 2);
-    assert!(report.has_blocking(), "registry required missing should block");
+    assert!(
+        report.has_blocking(),
+        "registry required missing should block"
+    );
     let json = report.to_json_string();
     assert!(json.contains("search"));
     assert!(json.contains("docs"));
@@ -253,11 +252,7 @@ struct CountingProbe {
 
 #[async_trait]
 impl DeepProbe for CountingProbe {
-    async fn probe(
-        &self,
-        _name: &str,
-        _config: &McpServerConfig,
-    ) -> DeepProbeOutcome {
+    async fn probe(&self, _name: &str, _config: &McpServerConfig) -> DeepProbeOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.spawned.store(true, Ordering::SeqCst);
         DeepProbeOutcome::ProbedOk { tool_count: 0 }
@@ -378,11 +373,7 @@ struct ForbiddenProbe;
 
 #[async_trait]
 impl DeepProbe for ForbiddenProbe {
-    async fn probe(
-        &self,
-        _name: &str,
-        _config: &McpServerConfig,
-    ) -> DeepProbeOutcome {
+    async fn probe(&self, _name: &str, _config: &McpServerConfig) -> DeepProbeOutcome {
         panic!("static diagnose must not invoke deep probe");
     }
 }
@@ -435,5 +426,8 @@ fn builtin_inproc_instance_passes_without_external_transport() {
         .find(|node| node.id == "connection")
         .expect("connection node");
     assert_eq!(connection.status, DiagnosticStatus::Pass);
-    assert_eq!(connection.message, "in-process server assembled by the host");
+    assert_eq!(
+        connection.message,
+        "in-process server assembled by the host"
+    );
 }

@@ -293,6 +293,8 @@ fn settings_fragment_for_sources(ctx: &McpCliContext) -> Result<serde_json::Valu
     Ok(json!({ "mcpRegistries": regs }))
 }
 
+// 先取 x_registry 再比对来源是两步语义，合并 let-chain 会把条件压成一行长表达式。
+#[allow(clippy::collapsible_if)]
 fn managed_instances_for_alias(ctx: &McpCliContext, alias: &str) -> Result<Vec<String>> {
     let value = settings_fragment_for_sources(ctx)?;
     let sources = resolve_registry_sources(&value).map_err(|e| anyhow!("{e}"))?;
@@ -301,12 +303,10 @@ fn managed_instances_for_alias(ctx: &McpCliContext, alias: &str) -> Result<Vec<S
     };
     let mut out = Vec::new();
     for (name, cfg) in &ctx.snapshot.mcp().mcp_servers {
-        if cfg
-            .x_registry
-            .as_ref()
-            .is_some_and(|p| p.registry == source.base_url)
-        {
-            out.push(name.clone());
+        if let Some(p) = &cfg.x_registry {
+            if p.registry == source.base_url {
+                out.push(name.clone());
+            }
         }
     }
     out.sort();
@@ -414,6 +414,8 @@ async fn cmd_show(name: &str, registry: Option<&str>, version: Option<&str>) -> 
     Ok(())
 }
 
+// 安装前置校验按「来源 → 条目 → 指纹」逐层展开，合并会让失败原因难定位。
+#[allow(clippy::collapsible_if)]
 async fn cmd_install(
     name: &str,
     registry: Option<&str>,
@@ -485,14 +487,12 @@ async fn cmd_install(
     }
     // 同来源条目已安装？
     for (existing_name, cfg) in &ctx.snapshot.mcp().mcp_servers {
-        if cfg
-            .x_registry
-            .as_ref()
-            .is_some_and(|p| p.registry == source.base_url && p.name == exact.server.name)
-        {
-            bail!(
-                "catalog entry already installed as `{existing_name}`; manage/update that instance"
-            );
+        if let Some(p) = &cfg.x_registry {
+            if p.registry == source.base_url && p.name == exact.server.name {
+                bail!(
+                    "catalog entry already installed as `{existing_name}`; manage/update that instance"
+                );
+            }
         }
     }
 
@@ -550,6 +550,8 @@ fn print_install_preview(
     Ok(())
 }
 
+// 检查结果按「条目 → 指纹 → 版本」逐层判定，嵌套分支对应当前 CLI 输出层级。
+#[allow(clippy::collapsible_if)]
 async fn cmd_check(local: Option<&str>) -> Result<()> {
     let ctx = open_authority()?;
     let targets = managed_targets(&ctx, local)?;
@@ -572,19 +574,19 @@ async fn cmd_check(local: Option<&str>) -> Result<()> {
                     "{name}: local={} remote={} → {status}",
                     prov.version, remote.version
                 );
-                let (McpRegistryInstallRef::Npm { .. }, Ok(plan)) = (
+                if let (McpRegistryInstallRef::Npm { .. }, Ok(plan)) = (
                     &prov.install,
                     convert_server_detail(&result.response, &prov.registry),
-                ) else {
-                    continue;
-                };
-                let Some(local_cfg) = ctx.snapshot.mcp().mcp_servers.get(&name) else {
-                    continue;
-                };
-                if install_fingerprint(local_cfg) != install_fingerprint(&plan.config)
-                    && remote.version == prov.version
-                {
-                    println!("  note: same catalog version but install declaration differs");
+                ) {
+                    if let Some(local_cfg) = ctx.snapshot.mcp().mcp_servers.get(&name) {
+                        if install_fingerprint(local_cfg) != install_fingerprint(&plan.config)
+                            && remote.version == prov.version
+                        {
+                            println!(
+                                "  note: same catalog version but install declaration differs"
+                            );
+                        }
+                    }
                 }
             }
             Err(e) => println!("{name}: cannot confirm — {e}"),

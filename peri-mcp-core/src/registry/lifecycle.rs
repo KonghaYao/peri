@@ -42,9 +42,7 @@ impl RegistryLifecycleStatus {
 }
 
 /// 从外层 `_meta` 取出官方生命周期对象。
-pub fn official_meta(
-    meta: Option<&HashMap<String, Value>>,
-) -> Option<RegistryOfficialMeta> {
+pub fn official_meta(meta: Option<&HashMap<String, Value>>) -> Option<RegistryOfficialMeta> {
     let value = meta?.get(OFFICIAL_META_KEY)?;
     serde_json::from_value(value.clone()).ok()
 }

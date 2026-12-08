@@ -16,10 +16,7 @@ pub enum AdmissionDecision {
 }
 
 /// 对单个原始配置做准入判定（展开前分析）。
-pub fn admission_decision(
-    config: &McpServerConfig,
-    env: &dyn EnvPresence,
-) -> AdmissionDecision {
+pub fn admission_decision(config: &McpServerConfig, env: &dyn EnvPresence) -> AdmissionDecision {
     if config.disabled.unwrap_or(false) || config.dynamic {
         // disabled / dynamic 由既有路径处理。
         return AdmissionDecision::Allow;
@@ -35,10 +32,7 @@ pub fn admission_decision(
 }
 
 /// 若应跳过普通实例启动则返回脱敏原因。
-pub fn ordinary_skip_reason(
-    config: &McpServerConfig,
-    env: &dyn EnvPresence,
-) -> Option<String> {
+pub fn ordinary_skip_reason(config: &McpServerConfig, env: &dyn EnvPresence) -> Option<String> {
     match admission_decision(config, env) {
         AdmissionDecision::Skip { reason } => Some(reason),
         _ => None,

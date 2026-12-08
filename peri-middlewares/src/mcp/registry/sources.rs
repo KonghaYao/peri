@@ -81,9 +81,9 @@ fn extract_registries_map(value: &Value) -> Option<&serde_json::Map<String, Valu
         if !obj.contains_key("config")
             && !obj.contains_key("mcpServers")
             && !obj.contains_key("mcpRegistries")
-            && obj.values().all(|v| {
-                v.get("url").and_then(|u| u.as_str()).is_some() || v.as_str().is_some()
-            })
+            && obj
+                .values()
+                .all(|v| v.get("url").and_then(|u| u.as_str()).is_some() || v.as_str().is_some())
         {
             return Some(obj);
         }
@@ -139,9 +139,8 @@ fn parse_source_entry(entry: &Value) -> Result<McpRegistrySourceConfig, Registry
             disabled: false,
         });
     }
-    serde_json::from_value(entry.clone()).map_err(|e| {
-        RegistryClientError::InvalidJson(format!("mcpRegistries entry: {e}"))
-    })
+    serde_json::from_value(entry.clone())
+        .map_err(|e| RegistryClientError::InvalidJson(format!("mcpRegistries entry: {e}")))
 }
 
 /// 别名规范化：去首尾空白；空别名丢弃。

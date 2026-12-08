@@ -57,6 +57,8 @@ pub struct DiagnosticNode {
 }
 
 impl DiagnosticNode {
+    // 构造器逐项对应节点字段，拆成 builder 只是把同一批参数换个位置。
+    #[allow(clippy::too_many_arguments)]
     pub fn leaf(
         id: impl AsRef<str>,
         instance: Option<&str>,
@@ -161,8 +163,7 @@ impl DiagnosticReport {
     /// 是否存在阻塞项（Doctor CLI 退出码用）。
     #[must_use]
     pub fn has_blocking(&self) -> bool {
-        self.roots.iter().any(|r| r.blocking)
-            || self.roots.iter().any(|r| node_has_blocking(r))
+        self.roots.iter().any(|r| r.blocking) || self.roots.iter().any(node_has_blocking)
     }
 
     /// 序列化为脱敏 JSON（节点本身不含秘密值）。

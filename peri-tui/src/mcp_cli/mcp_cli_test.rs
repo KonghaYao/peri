@@ -15,11 +15,11 @@ fn fixture(name: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read fixture {name}: {e}"))
 }
 
-type ParsedCase = (&'static [&'static str], fn(&McpCommand) -> bool);
-
+// 用例表把「argv → 判定闭包」成对存放，别名只会把这一处局部形状搬远。
+#[allow(clippy::type_complexity)]
 #[test]
 fn parses_mcp_command_tree() {
-    let cases: &[ParsedCase] = &[
+    let cases: &[(&[&str], fn(&McpCommand) -> bool)] = &[
         (&["peri", "mcp", "list"], |c| matches!(c, McpCommand::List)),
         (&["peri", "mcp", "registry", "list"], |c| {
             matches!(

@@ -270,6 +270,8 @@ pub(crate) fn build_table(market: &MarketState, theme: &ThemeDefinition) -> Opti
     Some(MarketTable { element, height })
 }
 
+// 详情行按「有 x_registry → inputs 非空」两层守卫书写，保持字段归属一目了然。
+#[allow(clippy::collapsible_if)]
 fn render_detail(
     lines: &mut Vec<Line<'static>>,
     detail: &super::state::MarketDetail,
@@ -324,24 +326,21 @@ fn render_detail(
                     Span::styled(url.clone(), dim),
                 ]));
             }
-            if let Some(x) = plan
-                .config
-                .x_registry
-                .as_ref()
-                .filter(|x| !x.inputs.is_empty())
-            {
-                let deps: Vec<_> = x
-                    .inputs
-                    .iter()
-                    .map(|input| {
-                        let req = if input.required { "*" } else { "" };
-                        format!("{}{req}", input.env)
-                    })
-                    .collect();
-                lines.push(Line::from(vec![
-                    Span::styled(i18n::tr("panel-mcp-market-deps"), muted),
-                    Span::styled(deps.join(", "), warning),
-                ]));
+            if let Some(x) = plan.config.x_registry.as_ref() {
+                if !x.inputs.is_empty() {
+                    let deps: Vec<_> = x
+                        .inputs
+                        .iter()
+                        .map(|input| {
+                            let req = if input.required { "*" } else { "" };
+                            format!("{}{req}", input.env)
+                        })
+                        .collect();
+                    lines.push(Line::from(vec![
+                        Span::styled(i18n::tr("panel-mcp-market-deps"), muted),
+                        Span::styled(deps.join(", "), warning),
+                    ]));
+                }
             }
             if plan.lifecycle.is_deprecated() {
                 lines.push(Line::from(i18n::tr("panel-mcp-market-deprecated")).style(warning));

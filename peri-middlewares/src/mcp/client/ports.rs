@@ -419,13 +419,13 @@ fn mcp_server_info_projection(info: ServerInfo) -> McpServerInfo {
         protocol_version: info.protocol_version,
         error_summary: info.error_summary,
         url: info.url,
-        registry: info.x_registry.map(|x| {
-            peri_acp_types::ports::McpRegistrySummary {
+        registry: info
+            .x_registry
+            .map(|x| peri_acp_types::ports::McpRegistrySummary {
                 registry: x.registry,
                 name: x.name,
                 version: x.version,
-            }
-        }),
+            }),
         control: Default::default(),
     }
 }
