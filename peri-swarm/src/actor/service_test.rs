@@ -126,8 +126,8 @@ async fn fixture(closed_transport: bool) -> Fixture {
         ItemLog::new(
             LOGICAL_ID,
             Arc::clone(&store) as Arc<dyn SwarmStore>,
-            hub.sender,
-            hub.tail,
+            hub.sender(),
+            hub.tail(),
         )
         .with_approval_declarations(&tools),
     );

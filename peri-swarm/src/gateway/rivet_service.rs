@@ -185,12 +185,30 @@ impl RivetDispatch {
                 SwarmError::upstream_unavailable("swarm_actor_stream")
             })?;
         if !response.status().is_success() {
+            let status = response.status().as_u16();
+            // The actor reports why it refused (budget, activation, row); keep
+            // the reason so the public 503 can carry `subscription_budget_exhausted`.
+            let reason = response
+                .text()
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+                .and_then(|body| {
+                    body.pointer("/error/details/reason")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "swarm_actor_stream".to_owned());
             tracing::warn!(
                 logical_id = logical_id.as_str(),
-                status = response.status().as_u16(),
+                status,
+                reason = %reason,
                 "swarm actor refused the event stream"
             );
-            return Err(SwarmError::upstream_unavailable("swarm_actor_stream"));
+            return Err(SwarmError::subscription_unavailable(
+                "swarm_actor_stream",
+                &reason,
+            ));
         }
         let (sender, receiver) = broadcast::channel(self.channel_capacity.max(1));
         // The actor replays from the cursor, so the subscription tail starts at
@@ -484,24 +502,22 @@ impl SessionCommands for RivetDispatch {
         self.open(logical_id, start).await
     }
 
-    async fn open_stream(&self, logical_id: &LogicalId) -> EventSubscription {
+    async fn open_stream(&self, logical_id: &LogicalId) -> Result<EventSubscription, SwarmError> {
         // Tail: the create response must not replay history from before this
-        // stream (`design §4.3`).
-        match self.open(logical_id, EventCursor::Tail).await {
-            Ok(subscription) => subscription,
-            Err(error) => {
-                // The HTTP layer reports `create_session`'s failure as JSON;
-                // this stream never produces events and closes immediately.
-                tracing::warn!(
-                    logical_id = logical_id.as_str(),
-                    code = error.code().as_str(),
-                    "swarm gateway could not open the actor stream before create"
-                );
-                let (sender, receiver) = broadcast::channel(1);
-                drop(sender);
-                EventSubscription::new(Vec::new(), receiver, Arc::new(AtomicU64::new(0)))
-            }
-        }
+        // stream (`design §4.3`). A failure is a pre-subscribe failure: nothing
+        // was created yet, so it must be a retryable 503, never a closed stream.
+        self.open(logical_id, EventCursor::Tail)
+            .await
+            .map_err(|error| {
+                if error.kind() == crate::domain::ErrorKind::BadGateway {
+                    SwarmError::subscription_unavailable(
+                        "swarm_actor_stream",
+                        "upstream_unavailable",
+                    )
+                } else {
+                    error
+                }
+            })
     }
 
     async fn live_overlay(

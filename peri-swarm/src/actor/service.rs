@@ -26,7 +26,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,6 +50,7 @@ mod factory;
 pub(crate) mod handoff;
 mod host;
 mod lifecycle;
+mod subscription;
 pub(crate) mod turn_job;
 mod turns;
 mod vault_sessions;
@@ -57,6 +60,7 @@ use errors::*;
 use activation::Activation;
 use commit::{CommitJob, InflightGuard, PreparedInput};
 use handoff::{LocalHandoff, ManagedTasks, TurnHandoff};
+use subscription::{RegisterMode, StreamHub};
 
 pub use directory::LocalSessionDirectory;
 pub use factory::SessionFactory;
@@ -360,21 +364,13 @@ pub struct HostHistoryPage {
     pub snapshot_token: Option<String>,
 }
 
-/// Per-session SSE hub: the broadcast sender plus the shared item tail.
-///
-/// The tail is updated by the `ItemLog` after each persisted append and read by
-/// SSE heartbeats, so `lastItemSeq` reflects the session, not one viewer.
-#[derive(Clone, Debug)]
-struct StreamHub {
-    logical_id: String,
-    sender: broadcast::Sender<StreamEvent>,
-    tail: Arc<AtomicU64>,
-}
-
+/// One keyed session executor: store, host slot, SSE generation and tasks.
 pub struct AcpSwarmService {
     store: Arc<dyn SwarmStore>,
     /// Shared by every executor the same [`SessionFactory`] assembles.
     config: Arc<ActorServiceConfig>,
+    /// 每会话活动订阅上限；与 Rivet live callback 启动并发分开计数。
+    max_subscriptions: usize,
     /// Deployment-owned session-store handle shared by every child. `None`
     /// keeps the per-child open path.
     session_resources: Option<Arc<dyn SessionResources>>,
@@ -475,6 +471,7 @@ impl AcpSwarmService {
         Self {
             store,
             config,
+            max_subscriptions: crate::service::DEFAULT_MAX_SUBSCRIPTIONS,
             session_resources,
             key,
             slot: Mutex::new(None),
@@ -504,6 +501,17 @@ impl AcpSwarmService {
     #[must_use]
     pub fn defer_turn_execution(self) -> Self {
         self.with_manual_handoff(Arc::new(ManualHandoff::new()))
+    }
+
+    /// Override the per-session active subscription budget (D6 default 32).
+    ///
+    /// Kept out of [`ActorServiceConfig`] so a deployment that never tunes
+    /// streams does not have to repeat the field in every literal; tests use it
+    /// to exercise the limit at a small value.
+    #[must_use]
+    pub fn with_max_subscriptions(mut self, limit: usize) -> Self {
+        self.max_subscriptions = limit.max(1);
+        self
     }
 
     /// Run the oldest accepted-but-not-started turn.
@@ -588,31 +596,6 @@ impl AcpSwarmService {
     #[must_use]
     pub fn in_memory(config: ActorServiceConfig) -> Self {
         Self::new(Arc::new(crate::store::MemorySwarmStore::new()), config)
-    }
-
-    /// SSE channel and tail of a session. Callers register the stream before
-    /// `create_session` runs the first turn (`SessionCommands::open_stream`).
-    fn hub_for(&self, logical_id: &str) -> StreamHub {
-        let mut hub = self.hub.lock();
-        if let Some(current) = hub.as_ref().filter(|hub| hub.logical_id == logical_id) {
-            return current.clone();
-        }
-        let (sender, _receiver) = broadcast::channel(self.config.channel_capacity.max(1));
-        let created = StreamHub {
-            logical_id: logical_id.to_owned(),
-            sender,
-            tail: Arc::new(AtomicU64::new(0)),
-        };
-        *hub = Some(created.clone());
-        created
-    }
-
-    /// End the key's current stream (delete, or a host the update replaced).
-    fn clear_hub(&self, logical_id: &str) {
-        let mut hub = self.hub.lock();
-        if hub.as_ref().is_some_and(|hub| hub.logical_id == logical_id) {
-            *hub = None;
-        }
     }
 
     /// Whether this executor may stop the Vault host of `id`.
@@ -946,38 +929,6 @@ impl AcpSwarmService {
             .slot_for(logical_id)
             .is_some_and(|runtime| runtime.log.has_open_turn());
         crate::service::replay_backlog(self.store.as_ref(), &session, start, live_open_turn).await
-    }
-
-    /// Backlog shared by every SSE subscriber (ACP `subscribe`, the actor's
-    /// production `GET /events`, and the gateway's reconnect path).
-    ///
-    /// Order is part of the contract:
-    ///
-    /// 1. settle approvals whose host wait already expired **before** the
-    ///    replay window is read, so a dead `pending` row cannot be projected as
-    ///    a current action;
-    /// 2. replay the persisted rows after the cursor;
-    /// 3. append the current `required_actions` snapshot. A cursor that points
-    ///    after the opening approval row would otherwise never re-learn a
-    ///    still-answerable action. The snapshot reuses the live `event_id`
-    ///    (the oldest pending row's `seq`), so replay and this frame dedupe.
-    pub(crate) async fn subscribe_backlog(
-        &self,
-        logical_id: &LogicalId,
-        start: EventCursor,
-    ) -> Result<Vec<StreamEvent>, SwarmError> {
-        self.ensure_key(logical_id.as_str())?;
-        let runtime = self.slot_for(logical_id);
-        if let Some(runtime) = &runtime {
-            runtime.log.settle_expired_approvals().await?;
-        }
-        let mut backlog = self.replay_after(logical_id, start).await?;
-        if let Some(runtime) = &runtime {
-            if let Some(snapshot) = runtime.log.approval_snapshot_event().await {
-                backlog.push(StreamEvent::Official(snapshot));
-            }
-        }
-        Ok(backlog)
     }
 }
 

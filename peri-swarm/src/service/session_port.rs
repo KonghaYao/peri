@@ -99,7 +99,10 @@ pub trait SessionCommands: Send + Sync {
     ) -> Result<EventSubscription, SwarmError>;
 
     /// Register a stream before create; must neither read rows nor activate.
-    async fn open_stream(&self, id: &LogicalId) -> EventSubscription;
+    ///
+    /// The registration can fail (budget or key); callers must not run the
+    /// create when it does.
+    async fn open_stream(&self, id: &LogicalId) -> Result<EventSubscription, SwarmError>;
 
     /// Live approval snapshot for the list overlay; `None` when no host is live.
     ///
@@ -215,7 +218,7 @@ impl<T: SessionCommands + ?Sized> SessionCommands for Arc<T> {
         (**self).subscribe(id, start).await
     }
 
-    async fn open_stream(&self, id: &LogicalId) -> EventSubscription {
+    async fn open_stream(&self, id: &LogicalId) -> Result<EventSubscription, SwarmError> {
         (**self).open_stream(id).await
     }
 

@@ -31,7 +31,11 @@ async fn in_process_acp_session_projects_turns_steering_cancel_and_paging() {
     let logical = LogicalId::parse("agent-s4-e2e").expect("logical id");
 
     // Register the stream before the first turn executes (`open_stream`).
-    let (_, mut live) = service.open_stream(&logical).await.into_parts();
+    let (_, mut live) = service
+        .open_stream(&logical)
+        .await
+        .expect("pre-subscribe")
+        .into_parts();
 
     // ── create + first turn ────────────────────────────────────────────────
     let created = service

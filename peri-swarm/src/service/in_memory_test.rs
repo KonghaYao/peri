@@ -498,7 +498,7 @@ async fn subscribe_replays_from_the_cursor() {
 async fn stream_is_opened_before_the_first_turn_executes() {
     let service = InMemorySwarmService::in_memory(ServiceConfig::default());
     let id = LogicalId::parse("agent-01").expect("id");
-    let subscription = service.open_stream(&id).await;
+    let subscription = service.open_stream(&id).await.expect("open stream");
     let mut command = create_command("agent-01", "/tmp/agent-01");
     command.initial_input = Some("hello".to_owned());
     service.create_session(command).await.expect("create");
@@ -636,7 +636,7 @@ async fn deferred_create_returns_the_first_turn_without_running_it() {
         ..ServiceConfig::default()
     });
     let id = LogicalId::parse("agent-01").expect("id");
-    let subscription = service.open_stream(&id).await;
+    let subscription = service.open_stream(&id).await.expect("open stream");
     let mut command = create_command("agent-01", "/tmp/agent-01");
     command.initial_input = Some("hello".to_owned());
     command.defer_initial_turn = true;
@@ -778,7 +778,7 @@ async fn create_result_carries_no_execution_state() {
 async fn first_turn_streams_the_complete_turn() {
     let service = InMemorySwarmService::in_memory(ServiceConfig::default());
     let id = LogicalId::parse("agent-01").expect("id");
-    let subscription = service.open_stream(&id).await;
+    let subscription = service.open_stream(&id).await.expect("open stream");
     let mut command = create_command("agent-01", "/tmp/agent-01");
     command.initial_input = Some("hello".to_owned());
     command.defer_initial_turn = false;

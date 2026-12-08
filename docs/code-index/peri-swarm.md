@@ -83,6 +83,7 @@
 | 入口 | 实现文件 |
 | --- | --- |
 | `actor::service::AcpSwarmService`（单键执行者：一个 `logicalId` 一个实例，持至多一个 runtime、通道与准入；create 路径在 `create.rs`） | [`peri-swarm/src/actor/service.rs`](../../peri-swarm/src/actor/service.rs)、[`peri-swarm/src/actor/service/api.rs`](../../peri-swarm/src/actor/service/api.rs)、[`peri-swarm/src/actor/service/create.rs`](../../peri-swarm/src/actor/service/create.rs)、[`peri-swarm/src/actor/service/turns.rs`](../../peri-swarm/src/actor/service/turns.rs)、[`peri-swarm/src/actor/service/host.rs`](../../peri-swarm/src/actor/service/host.rs) |
+| 每会话 SSE 订阅：通道代次与结束信号（删除/宿主替换明确 EOF）、每会话预算（默认 32，超限 503 `subscription_budget_exhausted`）、可失败预订阅与游标回放 | [`peri-swarm/src/actor/service/subscription.rs`](../../peri-swarm/src/actor/service/subscription.rs) |
 | Mini 按键目录与执行者工厂（`LocalSessionDirectory` 短锁查找/发布，`SessionFactory` 决定共享范围） | [`peri-swarm/src/actor/service/directory.rs`](../../peri-swarm/src/actor/service/directory.rs)、[`peri-swarm/src/actor/service/factory.rs`](../../peri-swarm/src/actor/service/factory.rs) |
 | Vault 会话装配与会话 owner 对账 | [`peri-swarm/src/actor/service/vault_sessions.rs`](../../peri-swarm/src/actor/service/vault_sessions.rs)、[`peri-swarm/src/actor/vault_host.rs`](../../peri-swarm/src/actor/vault_host.rs) |
 | `actor::swarm`（Rivet actor：`ACTOR_NAME`、key `["agent", logicalId]`） | [`peri-swarm/src/actor/swarm.rs`](../../peri-swarm/src/actor/swarm.rs)、[`peri-swarm/src/actor/swarm/session_actions.rs`](../../peri-swarm/src/actor/swarm/session_actions.rs) |

@@ -507,7 +507,7 @@ async fn unreadable_session_row_skips_only_the_in_progress_frame() {
     let service = InMemorySwarmService::new(store.clone(), ServiceConfig::default());
     seed_session(&service, "agent-01").await;
     let id = LogicalId::parse("agent-01").expect("id");
-    let subscription = service.open_stream(&id).await;
+    let subscription = service.open_stream(&id).await.expect("open stream");
 
     store.fail_session_reads_after(0);
     service
@@ -523,7 +523,7 @@ async fn deleted_session_row_skips_only_the_in_progress_frame() {
     let service = InMemorySwarmService::new(store.clone(), ServiceConfig::default());
     seed_session(&service, "agent-01").await;
     let id = LogicalId::parse("agent-01").expect("id");
-    let subscription = service.open_stream(&id).await;
+    let subscription = service.open_stream(&id).await.expect("open stream");
 
     store
         .swarm_delete_session("agent-01")

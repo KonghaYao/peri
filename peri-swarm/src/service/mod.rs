@@ -206,6 +206,77 @@ pub struct CreateSessionResult {
     pub created: bool,
 }
 
+/// Per-session active subscription budget (D6).
+///
+/// It counts live viewers of one session and is independent of the engine's
+/// live-callback start limit: a session may hold 32 streams while the actor
+/// still admits callbacks at its own pace.
+pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 32;
+
+/// Live receiver of one [`EventSubscription`].
+///
+/// The receiver owns the streaming half of the subscription. When the session
+/// generation ends (delete, sleep, or a replaced host), the hub signals through
+/// [`Self::ending`]'s watch channel, so the stream ends promptly even if a
+/// stale writer (the item log of a runtime that is being torn down) still
+/// holds a broadcast sender clone.
+#[derive(Debug)]
+pub struct SubscriptionStream {
+    live: broadcast::Receiver<StreamEvent>,
+    end: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl SubscriptionStream {
+    /// A receiver without a generation signal; the broadcast sender going away
+    /// is the only end condition (test doubles and detached readers).
+    #[must_use]
+    pub fn detached(live: broadcast::Receiver<StreamEvent>) -> Self {
+        Self { live, end: None }
+    }
+
+    /// A receiver that ends as soon as `end` flips or its sender is dropped.
+    #[must_use]
+    pub(crate) fn ending(
+        live: broadcast::Receiver<StreamEvent>,
+        end: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            live,
+            end: Some(end),
+        }
+    }
+
+    /// Next live event; `Closed` once the sender or the generation ends.
+    pub async fn recv(&mut self) -> Result<StreamEvent, broadcast::error::RecvError> {
+        let Self { live, end } = self;
+        let Some(end) = end.as_mut() else {
+            return live.recv().await;
+        };
+        if *end.borrow() {
+            return Err(broadcast::error::RecvError::Closed);
+        }
+        tokio::select! {
+            biased;
+            // 代次结束优先于队列中尚未消费的帧：删除/休眠必须立刻 EOF。
+            changed = end.changed() => {
+                let _ = changed;
+                Err(broadcast::error::RecvError::Closed)
+            }
+            received = live.recv() => received,
+        }
+    }
+
+    /// Non-blocking variant of [`Self::recv`].
+    pub fn try_recv(&mut self) -> Result<StreamEvent, broadcast::error::TryRecvError> {
+        if let Some(end) = self.end.as_ref() {
+            if *end.borrow() {
+                return Err(broadcast::error::TryRecvError::Closed);
+            }
+        }
+        self.live.try_recv()
+    }
+}
+
 /// A live SSE subscription: persisted backlog first, then broadcast events.
 ///
 /// Implementations must create the broadcast receiver **before** reading the
@@ -218,7 +289,7 @@ pub struct CreateSessionResult {
 #[derive(Debug)]
 pub struct EventSubscription {
     backlog: Vec<StreamEvent>,
-    live: broadcast::Receiver<StreamEvent>,
+    live: SubscriptionStream,
     tail: Arc<AtomicU64>,
 }
 
@@ -227,6 +298,15 @@ impl EventSubscription {
     pub fn new(
         backlog: Vec<StreamEvent>,
         live: broadcast::Receiver<StreamEvent>,
+        tail: Arc<AtomicU64>,
+    ) -> Self {
+        Self::with_stream(backlog, SubscriptionStream::detached(live), tail)
+    }
+
+    #[must_use]
+    pub(crate) fn with_stream(
+        backlog: Vec<StreamEvent>,
+        live: SubscriptionStream,
         tail: Arc<AtomicU64>,
     ) -> Self {
         Self {
@@ -243,7 +323,7 @@ impl EventSubscription {
     }
 
     #[must_use]
-    pub fn into_parts(self) -> (Vec<StreamEvent>, broadcast::Receiver<StreamEvent>) {
+    pub fn into_parts(self) -> (Vec<StreamEvent>, SubscriptionStream) {
         (self.backlog, self.live)
     }
 
@@ -683,7 +763,12 @@ pub trait SwarmService: Send + Sync {
 
     /// Register a stream before `POST /sessions` executes the first turn.
     /// Must not create or touch session rows.
-    async fn open_stream(&self, logical_id: &LogicalId) -> EventSubscription;
+    ///
+    /// Failure is reported **before** the create runs, so the HTTP layer can
+    /// answer with a JSON error instead of a `200` SSE body that ends at once.
+    /// A session over its subscription budget fails with `503
+    /// upstream_unavailable` and `reason=subscription_budget_exhausted`.
+    async fn open_stream(&self, logical_id: &LogicalId) -> Result<EventSubscription, SwarmError>;
 
     /// Answer one pending MCP approval (`agent.session.input.mcp_approval_request_result`).
     ///

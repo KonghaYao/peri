@@ -5,7 +5,30 @@
 
 use super::*;
 
+impl StreamHub {
+    /// 注册接收端并检查每会话预算。
+    ///
+    /// 预算按接收端计数：drop receiver 即归还名额，没有需要手动释放的 lease。
+    pub(super) fn register(
+        &self,
+        limit: usize,
+    ) -> Result<broadcast::Receiver<StreamEvent>, SwarmError> {
+        let live = self.sender.subscribe();
+        if self.sender.receiver_count() > limit.max(1) {
+            return Err(SwarmError::subscription_budget_exhausted());
+        }
+        Ok(live)
+    }
+}
+
 impl InMemorySwarmService {
+    /// 覆盖每会话订阅预算；测试用它把上限压到可观察的小值。
+    #[must_use]
+    pub fn with_max_subscriptions(mut self, limit: usize) -> Self {
+        self.config.max_subscriptions = limit.max(1);
+        self
+    }
+
     #[must_use]
     pub fn new(store: std::sync::Arc<dyn SwarmStore>, config: ServiceConfig) -> Self {
         Self {

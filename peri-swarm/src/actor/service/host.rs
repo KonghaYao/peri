@@ -52,8 +52,8 @@ impl AcpSwarmService {
             ItemLog::new(
                 logical_id.as_str(),
                 Arc::clone(&self.store),
-                hub.sender,
-                hub.tail,
+                hub.sender(),
+                hub.tail(),
             )
             .with_approval_declarations(&row.mcp_tools),
         );
@@ -436,8 +436,8 @@ impl AcpSwarmService {
             ItemLog::new(
                 request.logical_id.as_str(),
                 Arc::clone(&self.store),
-                hub.sender,
-                hub.tail,
+                hub.sender(),
+                hub.tail(),
             )
             .with_approval_declarations(request.mcp_tools),
         );

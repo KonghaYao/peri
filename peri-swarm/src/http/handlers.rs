@@ -197,8 +197,9 @@ async fn create_session_inner(
         // Contract: the SSE subscription exists before the first turn is
         // scheduled. The actor may start the turn right after its action reply,
         // so delivery is bounded by the broadcast capacity, not by this
-        // response.
-        let subscription = state.service().open_stream(&logical_id).await;
+        // response. A failed registration answers with a JSON error here and
+        // never starts the first turn: a stream nobody can read is pure loss.
+        let subscription = state.service().open_stream(&logical_id).await?;
         // The receiver is not polled until the response body reaches the
         // client. Running the turn inside `create_session` would buffer every
         // event with no consumer, and a turn longer than the broadcast capacity

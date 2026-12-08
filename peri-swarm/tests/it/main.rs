@@ -34,4 +34,5 @@ mod swarm_p0_scheduling_test;
 mod swarm_p0_subscription_test;
 mod swarm_p2_list_overlay_test;
 mod swarm_p2_shared_resources_test;
+mod swarm_p3_subscription_test;
 mod telemetry_test;

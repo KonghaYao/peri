@@ -184,7 +184,7 @@ impl SessionCommands for LocalOverlay {
         self.inner.subscribe(logical_id, start).await
     }
 
-    async fn open_stream(&self, logical_id: &LogicalId) -> EventSubscription {
+    async fn open_stream(&self, logical_id: &LogicalId) -> Result<EventSubscription, SwarmError> {
         self.inner.open_stream(logical_id).await
     }
 

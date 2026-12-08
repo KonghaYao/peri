@@ -199,7 +199,7 @@ impl SessionCommands for LocalSessionDirectory {
     }
 
     /// Pre-subscribe registers the key before its session exists.
-    async fn open_stream(&self, id: &LogicalId) -> EventSubscription {
+    async fn open_stream(&self, id: &LogicalId) -> Result<EventSubscription, SwarmError> {
         self.executor(id).open_stream(id).await
     }
 

@@ -203,9 +203,9 @@ impl SessionCommands for Recording {
         Ok(subscription())
     }
 
-    async fn open_stream(&self, _id: &LogicalId) -> EventSubscription {
+    async fn open_stream(&self, _id: &LogicalId) -> Result<EventSubscription, SwarmError> {
         self.record("open_stream");
-        subscription()
+        Ok(subscription())
     }
 
     async fn live_overlay(&self, id: &LogicalId) -> Result<Option<SessionOverlay>, SwarmError> {
@@ -420,7 +420,13 @@ async fn open_stream_never_checks_the_row() {
     let service = ProductionSwarmService::with_commands(store, None, Arc::clone(&commands));
 
     async fn consume(_subscription: EventSubscription) {}
-    consume(service.open_stream(&id("agent-not-created")).await).await;
+    consume(
+        service
+            .open_stream(&id("agent-not-created"))
+            .await
+            .expect("pre-subscribe registers a channel"),
+    )
+    .await;
     assert_eq!(
         commands.calls(),
         vec!["open_stream"],

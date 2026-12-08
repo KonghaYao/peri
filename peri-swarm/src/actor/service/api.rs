@@ -118,7 +118,7 @@ impl SessionCommands for AcpSwarmService {
                     "swarm host restarted after a session update"
                 );
             }
-            self.clear_hub(logical_id.as_str());
+            self.end_hub(logical_id.as_str());
         }
         // The final projection runs the read-side reconciliation, which needs
         // this session's admission itself. All mutation checks are done, so the
@@ -183,7 +183,7 @@ impl SessionCommands for AcpSwarmService {
                 "swarm host stopped by session delete"
             );
         }
-        self.clear_hub(logical_id.as_str());
+        self.end_hub(logical_id.as_str());
         // A same-key rebuild is a new generation: it must not inherit this
         // generation's recovered row or its one-shot settlement decision.
         self.reset_activation().await;
@@ -346,23 +346,10 @@ impl SessionCommands for AcpSwarmService {
         logical_id: &LogicalId,
         start: EventCursor,
     ) -> Result<EventSubscription, SwarmError> {
-        self.ensure_key(logical_id.as_str())?;
-        self.activate().await?;
-        let (hub, live) = {
-            // Register while deletion is excluded. Unknown sessions should
-            // fail before a hub is allocated, even for a tail subscription.
-            let _attach = self.attach_lock.lock().await;
-            self.require_row(logical_id).await?;
-            let hub = self.hub_for(logical_id.as_str());
-            // A later host attachment uses the same hub. Subscribe before
-            // reading the replay window so concurrent appends can reach us.
-            let live = hub.sender.subscribe();
-            (hub, live)
-        };
-        let backlog = self.subscribe_backlog(logical_id, start).await?;
-        hub.tail
-            .fetch_max(self.last_seq(logical_id).await?, Ordering::Relaxed);
-        Ok(EventSubscription::new(backlog, live, hub.tail))
+        // Register the receiver before replay; an unknown session fails before
+        // a stream generation is allocated.
+        self.open_subscription(logical_id, start, RegisterMode::Existing)
+            .await
     }
 
     async fn respond_required_action(
@@ -378,18 +365,12 @@ impl SessionCommands for AcpSwarmService {
             .await
     }
 
-    async fn open_stream(&self, logical_id: &LogicalId) -> EventSubscription {
-        // Pre-subscribe deliberately creates the key's entry without reading a
-        // row or activating: `create_session` must not miss its first events.
-        // A mismatched key cannot be reported here; the stream stays empty.
-        let hub = self.hub_for(logical_id.as_str());
-        // Best effort: a new session has no items; an existing one may have
-        // history from before this stream was opened (`stream:true` create).
-        if let Ok(last_seq) = self.store.swarm_last_seq(logical_id.as_str()).await {
-            hub.tail.fetch_max(last_seq, Ordering::Relaxed);
-        }
-        let live = hub.sender.subscribe();
-        EventSubscription::new(Vec::new(), live, hub.tail)
+    async fn open_stream(&self, logical_id: &LogicalId) -> Result<EventSubscription, SwarmError> {
+        // Pre-subscribe deliberately registers without reading a row or
+        // activating: `create_session` must not miss its first events, and a
+        // budget/key failure must be reported before the create runs.
+        self.open_subscription(logical_id, EventCursor::Tail, RegisterMode::PreSubscribe)
+            .await
     }
 }
 

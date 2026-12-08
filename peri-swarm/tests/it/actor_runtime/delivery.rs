@@ -12,7 +12,11 @@ async fn deferred_create_returns_before_the_first_turn_executes() {
     )
     .defer_turn_execution();
     let logical = LogicalId::parse("agent-create-defer").expect("logical id");
-    let (_, mut live) = service.open_stream(&logical).await.into_parts();
+    let (_, mut live) = service
+        .open_stream(&logical)
+        .await
+        .expect("pre-subscribe")
+        .into_parts();
 
     let mut command = create_command(&logical, &cwd, Some("hello"));
     command.defer_initial_turn = true;
@@ -85,7 +89,11 @@ async fn deferred_first_turn_emits_the_official_frames_in_sdk_order() {
     )
     .defer_turn_execution();
     let logical = LogicalId::parse("agent-create-official").expect("logical id");
-    let (_, mut live) = service.open_stream(&logical).await.into_parts();
+    let (_, mut live) = service
+        .open_stream(&logical)
+        .await
+        .expect("pre-subscribe")
+        .into_parts();
 
     let mut command = create_command(&logical, &cwd, Some("hello"));
     command.defer_initial_turn = true;
@@ -231,7 +239,11 @@ async fn replay_matches_live_frames() {
     )
     .defer_turn_execution();
     let logical = LogicalId::parse("agent-replay-live").expect("logical id");
-    let (_, mut live) = service.open_stream(&logical).await.into_parts();
+    let (_, mut live) = service
+        .open_stream(&logical)
+        .await
+        .expect("pre-subscribe")
+        .into_parts();
 
     let mut command = create_command(&logical, &cwd, Some("hello replay"));
     command.defer_initial_turn = true;

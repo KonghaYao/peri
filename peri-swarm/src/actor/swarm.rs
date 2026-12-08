@@ -43,7 +43,7 @@ use crate::domain::{
     SwarmError, TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameWriter;
-use crate::service::{ApprovalReceipt, EventSubscription, SessionCommands, SessionOverlay};
+use crate::service::{ApprovalReceipt, SessionCommands, SessionOverlay, SubscriptionStream};
 
 mod session_actions;
 pub use session_actions::{Create, Delete, Get, Update};
@@ -194,30 +194,30 @@ impl SwarmActor {
             }
         };
         // Receiver first, then backlog: no item can slip between replay and
-        // live delivery (`design §6.1`).
-        let live = self.service.open_stream(&self.logical_id).await;
-        // The production path must behave exactly like `AcpSwarmService::subscribe`:
-        // expiry settlement precedes the replay window, and a reconnect cursor
-        // that points after the opening approval row still receives the current
-        // `required_actions` snapshot.
-        let backlog = match self
+        // live delivery (`design §6.1`). An explicit cursor needs a known
+        // session; a tail subscription must work before the row exists
+        // (`POST /sessions?stream=true`).
+        let subscription = match self
             .service
-            .subscribe_backlog(&self.logical_id, start)
+            .open_actor_stream(&self.logical_id, start)
             .await
         {
-            Ok(backlog) => backlog,
+            Ok(subscription) => subscription,
             Err(error) => {
+                // 发头前失败：503 buffered JSON，绝不交出一个立即关闭的 200 流。
                 return buffered_json(
                     503,
                     &json!({
                         "error": {
                             "code": error.code().as_str(),
                             "message": error.message(),
+                            "details": error.details(),
                         }
                     }),
                 );
             }
         };
+        let (backlog, live) = subscription.into_parts();
         let (sender, receiver) = mpsc::channel(STREAM_CHUNK_CAPACITY);
         tokio::spawn(forward_events(backlog, live, start, sender));
         let headers = HashMap::from([
@@ -387,12 +387,11 @@ impl Actor for SwarmActor {
 /// no cursor, so every live item passes.
 async fn forward_events(
     backlog: Vec<StreamEvent>,
-    live: EventSubscription,
+    mut receiver: SubscriptionStream,
     start: EventCursor,
     sender: mpsc::Sender<ResponseChunk>,
 ) {
     let mut writer = FrameWriter::new(start.cursor().map_or(0, Cursor::value));
-    let (_, mut receiver) = live.into_parts();
     for event in backlog {
         if let Some(frame) = writer.render(&event) {
             if !send_frame(&sender, frame).await {
@@ -960,12 +959,14 @@ impl Handler<Overlay> for SwarmActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::EventSubscription;
     use std::sync::atomic::AtomicU64;
 
     #[tokio::test]
     async fn idle_sse_drops_live_subscription_when_response_closes() {
         let (events, live) = tokio::sync::broadcast::channel(1);
         let live = EventSubscription::new(Vec::new(), live, Arc::new(AtomicU64::new(0)));
+        let (_, live) = live.into_parts();
         let (output, viewer) = mpsc::channel(1);
         let task = forward_events(Vec::new(), live, EventCursor::Tail, output);
         tokio::pin!(task);

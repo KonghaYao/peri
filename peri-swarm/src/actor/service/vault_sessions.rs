@@ -186,8 +186,8 @@ impl AcpSwarmService {
         let log = Arc::new(ItemLog::new(
             &row.logical_id,
             Arc::clone(&self.store),
-            hub.sender,
-            hub.tail,
+            hub.sender(),
+            hub.tail(),
         ));
         let config = self.child_config(
             PathBuf::from(&row.cwd),

@@ -14,7 +14,7 @@ use tokio::sync::broadcast;
 use tokio::time::{interval, Interval, MissedTickBehavior};
 
 use crate::domain::{CreateSessionResponse, OfficialEvent, OfficialSession, StreamEvent};
-use crate::service::{CreateSessionResult, EventSubscription};
+use crate::service::{CreateSessionResult, EventSubscription, SubscriptionStream};
 
 /// Successful `POST /sessions?stream=true` response.
 ///
@@ -139,7 +139,7 @@ pub fn event_stream(
 struct StreamState {
     initial: VecDeque<Event>,
     backlog: VecDeque<StreamEvent>,
-    live: broadcast::Receiver<StreamEvent>,
+    live: SubscriptionStream,
     heartbeat: Interval,
     /// Last seq delivered on this stream (dedupe and gap bookkeeping).
     last_seq: u64,

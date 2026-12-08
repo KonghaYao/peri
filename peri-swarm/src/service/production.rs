@@ -229,8 +229,9 @@ impl<C: SessionCommands + 'static> SwarmService for ProductionSwarmService<C> {
     }
 
     /// Pre-subscribe before create: no row read, no existence check, no
-    /// activation. The executor only registers its channel.
-    async fn open_stream(&self, logical_id: &LogicalId) -> EventSubscription {
+    /// activation. The executor only registers its channel; a registration
+    /// failure is returned before the create can run.
+    async fn open_stream(&self, logical_id: &LogicalId) -> Result<EventSubscription, SwarmError> {
         self.commands.open_stream(logical_id).await
     }
 

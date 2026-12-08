@@ -1,6 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use super::*;
+use crate::actor::service::SessionFactory;
 use crate::service::SwarmService;
 
 /// [回归测试] 网关重启后，订阅先回放持久数据，再跟随新宿主写入。
@@ -40,7 +41,7 @@ async fn a_cold_subscription_replays_persisted_items_and_follows_later_appends()
 
     let (_, mut live) = subscription.into_parts();
     let hub = service.hub_for(LOGICAL_ID);
-    let log = ItemLog::new(LOGICAL_ID, store, hub.sender, hub.tail);
+    let log = ItemLog::new(LOGICAL_ID, store, hub.sender(), hub.tail());
     let (seq, _) = log
         .record_user_input(Some("new-input"), "new message")
         .await
@@ -128,4 +129,127 @@ async fn the_live_pending_approval_is_the_list_overlay() {
     assert_eq!(view.status, SessionStatus::RequiresAction);
     assert_eq!(view.required_actions.len(), 1);
     assert_eq!(view.required_actions[0]["request_id"], json!(request_id));
+}
+
+/// 每会话预算按接收端计数：第 N+1 个 503，drop 即归还名额。
+#[tokio::test]
+async fn the_subscription_budget_rejects_one_over_the_limit_and_a_drop_releases_it() {
+    let service =
+        AcpSwarmService::in_memory(ActorServiceConfig::default()).with_max_subscriptions(2);
+    let id = logical_id();
+
+    let first = service.open_stream(&id).await.expect("first");
+    let second = service.open_stream(&id).await.expect("second");
+    let error = service
+        .open_stream(&id)
+        .await
+        .expect_err("the third registration exceeds the budget");
+    assert_eq!(error.code(), ErrorCode::UpstreamUnavailable);
+    assert_eq!(error.kind(), ErrorKind::Unavailable, "D4: 503, not 502");
+    assert_eq!(
+        error.details()["reason"],
+        json!("subscription_budget_exhausted")
+    );
+
+    drop(first);
+    let replacement = service.open_stream(&id).await.expect("a drop frees a slot");
+    drop((second, replacement));
+    assert_eq!(service.hub_for(LOGICAL_ID).receiver_count(), 0);
+}
+
+/// D6 默认每会话 32 个活动订阅，与宿主无关的预订阅也计数。
+#[tokio::test]
+async fn the_default_budget_is_thirty_two_active_subscriptions() {
+    let service = AcpSwarmService::in_memory(ActorServiceConfig::default());
+    let id = logical_id();
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        held.push(service.open_stream(&id).await.expect("within the budget"));
+    }
+    let error = service
+        .open_stream(&id)
+        .await
+        .expect_err("the 33rd registration exceeds the default budget");
+    assert_eq!(
+        error.details()["reason"],
+        json!("subscription_budget_exhausted")
+    );
+    drop(held);
+    service
+        .open_stream(&id)
+        .await
+        .expect("dropping every viewer returns the budget");
+}
+
+/// 代次结束必须主动通知订阅：旧 runtime 仍持有 sender 克隆时，drop sender
+/// 不足以让接收端 EOF（删除/休眠的“无遗留”依赖这条）。
+#[tokio::test]
+async fn ending_the_hub_closes_subscribers_even_while_a_writer_clone_lives() {
+    let service = AcpSwarmService::in_memory(ActorServiceConfig::default());
+    let id = logical_id();
+    let subscription = service.open_stream(&id).await.expect("pre-subscribe");
+    let (_, mut live) = subscription.into_parts();
+    // 模拟正在拆除的 ItemLog：它持有同一个广播 sender。
+    let _writer = service.hub_for(LOGICAL_ID).sender();
+
+    service.end_hub(LOGICAL_ID);
+
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(2), live.recv())
+        .await
+        .expect("the stream ends promptly");
+    assert!(matches!(
+        closed,
+        Err(tokio::sync::broadcast::error::RecvError::Closed)
+    ));
+    assert_eq!(service.hub_for(LOGICAL_ID).receiver_count(), 0);
+}
+
+/// 删除会话终止订阅并归还预算，重连得到新的空通道。
+#[tokio::test]
+async fn deleting_a_session_ends_its_subscription_and_frees_the_budget() {
+    let store: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
+    store
+        .swarm_upsert_session(session_row(Vec::new()))
+        .await
+        .expect("session row");
+    let service = AcpSwarmService::new(Arc::clone(&store), ActorServiceConfig::default())
+        .with_max_subscriptions(1);
+    let id = logical_id();
+    let subscription = service
+        .subscribe(&id, EventCursor::Tail)
+        .await
+        .expect("subscribed");
+    let (_, mut live) = subscription.into_parts();
+
+    service.delete_session(&id).await.expect("delete");
+
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(2), live.recv())
+        .await
+        .expect("delete ends the stream");
+    assert!(matches!(
+        closed,
+        Err(tokio::sync::broadcast::error::RecvError::Closed)
+    ));
+    // 预算只有一个名额：删除后立刻可以重新预订阅（新代次、新通道）。
+    service
+        .open_stream(&id)
+        .await
+        .expect("the deleted generation released its budget");
+}
+
+/// key 不匹配在分配通道之前失败，不留下 hub。
+#[tokio::test]
+async fn a_key_mismatch_fails_before_a_hub_is_allocated() {
+    let factory = SessionFactory::per_activation(
+        Arc::new(MemorySwarmStore::new()),
+        ActorServiceConfig::default(),
+        None,
+    );
+    let service = factory.executor(logical_id());
+    let error = service
+        .open_stream(&LogicalId::parse("agent-other").expect("id"))
+        .await
+        .expect_err("a keyed executor serves one key");
+    assert_eq!(error.code(), ErrorCode::InvalidRequest);
+    assert!(service.hub.lock().is_none());
 }

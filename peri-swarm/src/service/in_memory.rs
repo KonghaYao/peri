@@ -51,6 +51,8 @@ pub struct ServiceConfig {
     pub model: Option<String>,
     pub turn_policy: TurnPolicy,
     pub channel_capacity: usize,
+    /// 每会话活动订阅上限；测试可设小值观察预算。
+    pub max_subscriptions: usize,
 }
 
 impl Default for ServiceConfig {
@@ -59,6 +61,7 @@ impl Default for ServiceConfig {
             model: None,
             turn_policy: TurnPolicy::Immediate,
             channel_capacity: 256,
+            max_subscriptions: super::DEFAULT_MAX_SUBSCRIPTIONS,
         }
     }
 }
@@ -556,23 +559,24 @@ impl SwarmService for InMemorySwarmService {
         self.record(ServiceCall::Subscribe(logical_id.as_str().to_owned()));
         self.require_session(logical_id).await?;
         let hub = self.hub_for(logical_id.as_str());
-        let live = hub.sender.subscribe();
+        let live = hub.register(self.config.max_subscriptions)?;
         let backlog = self.replay_after(logical_id, start).await?;
         hub.tail
             .fetch_max(self.last_seq(logical_id).await?, Ordering::Relaxed);
         Ok(EventSubscription::new(backlog, live, hub.tail))
     }
 
-    async fn open_stream(&self, logical_id: &LogicalId) -> EventSubscription {
+    async fn open_stream(&self, logical_id: &LogicalId) -> Result<EventSubscription, SwarmError> {
         self.record(ServiceCall::OpenStream(logical_id.as_str().to_owned()));
         let hub = self.hub_for(logical_id.as_str());
+        // 预算在建会话之前就要生效：失败返回给 HTTP，而不是交出一个空流。
+        let live = hub.register(self.config.max_subscriptions)?;
         // Best effort: a new session has no items; an existing one may have
         // history from before this stream was opened (`stream:true` create).
         if let Ok(last_seq) = self.store.swarm_last_seq(logical_id.as_str()).await {
             hub.tail.fetch_max(last_seq, Ordering::Relaxed);
         }
-        let live = hub.sender.subscribe();
-        EventSubscription::new(Vec::new(), live, hub.tail)
+        Ok(EventSubscription::new(Vec::new(), live, hub.tail))
     }
 
     async fn respond_required_action(
