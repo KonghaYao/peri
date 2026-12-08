@@ -111,17 +111,29 @@ where
     // replicas and never takes this exclusive lock. The guard is taken before
     // either store opens, so a second Mini fails at the bind→store boundary.
     let process_lock = acquire_process_lock(&config, mode).await?;
-    if process_lock.is_some() {
-        tracing::info!(
-            grace_ms = LOCK_TAKEOVER_GRACE.as_millis() as u64,
-            "waiting for the previous Mini owner to stop before opening stores"
-        );
-        tokio::time::sleep(LOCK_TAKEOVER_GRACE).await;
-    }
-    let stores = stores::Stores::open(&config).await?;
-    let shutdown = CancellationToken::new();
     // The lock gets its own token: release only after host_stop and settlement.
     let lock_shutdown = CancellationToken::new();
+    // Cancelled by the lock monitor when the session dies, so startup settlement
+    // can abort before it writes anything.
+    let lock_failed = CancellationToken::new();
+    let process_lock = match process_lock {
+        Some(mut lock) => {
+            tracing::info!(
+                grace_ms = LOCK_TAKEOVER_GRACE.as_millis() as u64,
+                "waiting for the previous Mini owner to stop before opening stores"
+            );
+            tokio::time::sleep(LOCK_TAKEOVER_GRACE).await;
+            // The grace is not proof: verify the session survived it before
+            // opening stores or settling.
+            lock.check()
+                .await
+                .map_err(|error| BootstrapError::ProcessLock(error.to_string()))?;
+            Some(lock)
+        }
+        None => None,
+    };
+    let stores = stores::Stores::open(&config).await?;
+    let shutdown = CancellationToken::new();
 
     let assembly = match mode {
         LaunchMode::Mini => modes::assemble_mini(&config, &stores, vault_runtime),
@@ -144,7 +156,30 @@ where
     // The ownership lock is already held, so no successor can scan while this
     // process settles what the previous host left open (#730). Serving first
     // would report `in_progress` for a session no host can execute.
-    if let Err(error) = settle_startup(startup.as_deref()).await {
+    let mut tasks = TaskSet::new();
+    if let Some(mut lock) = process_lock {
+        // Opening stores and assembling can take long enough to lose the lock;
+        // re-check before the monitor takes ownership of the connection.
+        if let Err(error) = lock.check().await {
+            return stores
+                .close(Err(BootstrapError::ProcessLock(error.to_string())))
+                .await;
+        }
+        let failed = lock_failed.clone();
+        let monitor_shutdown = lock_shutdown.clone();
+        tasks.spawn(
+            "mini process lock",
+            TaskRole::Lock(BootstrapError::ProcessLock),
+            async move {
+                let result = process_lock::monitor(lock, monitor_shutdown).await;
+                if result.is_err() {
+                    failed.cancel();
+                }
+                result
+            },
+        );
+    }
+    if let Err(error) = settle_before_serving(startup.as_deref(), &lock_failed).await {
         return stores.close(Err(error)).await;
     }
 
@@ -170,7 +205,6 @@ where
     } else {
         "swarm gateway"
     };
-    let mut tasks = TaskSet::new();
     tasks.spawn(
         gateway_component,
         TaskRole::Required(BootstrapError::Gateway),
@@ -196,13 +230,6 @@ where
     // The lock must outlive the gateway, scheduler and in-process hosts: it is
     // drained explicitly after host_stop so a successor cannot start scanning
     // and settling while the previous host is still closing.
-    if let Some(lock) = process_lock {
-        tasks.spawn(
-            "mini process lock",
-            TaskRole::Lock(BootstrapError::ProcessLock),
-            process_lock::monitor(lock, lock_shutdown.clone()),
-        );
-    }
     // Maintenance only: a panic or a failed trim is logged and never stops the
     // gateway, so this task is optional and drained last.
     tasks.add(NamedTask::new(
@@ -328,6 +355,22 @@ async fn settle_startup(startup: Option<&dyn SessionHostStartup>) -> Result<(), 
             .await
             .map_err(BootstrapError::StaleTurnSettlement),
         None => Ok(()),
+    }
+}
+
+/// Run the mode's pre-serve settlement, aborting if the ownership lock is lost.
+///
+/// Settlement writes assume this process owns the state database; once the lock
+/// session dies, any write could race a successor.
+async fn settle_before_serving(
+    startup: Option<&dyn SessionHostStartup>,
+    lock_failed: &CancellationToken,
+) -> Result<(), BootstrapError> {
+    tokio::select! {
+        result = settle_startup(startup) => result,
+        _ = lock_failed.cancelled() => Err(BootstrapError::ProcessLock(
+            "the Mini ownership lock was lost before startup settlement".to_owned(),
+        )),
     }
 }
 

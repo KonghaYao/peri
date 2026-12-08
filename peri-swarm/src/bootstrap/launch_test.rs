@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use super::{allocator_trim, settle_startup, stop_hosts, LaunchEnv};
+use super::{allocator_trim, settle_before_serving, settle_startup, stop_hosts, LaunchEnv};
 use crate::actor::ChildShutdown;
 use crate::bootstrap::modes::{SessionHostStartup, SessionHostStop};
 use crate::bootstrap::BootstrapError;
@@ -67,6 +67,44 @@ async fn a_failed_startup_settlement_is_a_stale_turn_error() {
 #[tokio::test]
 async fn a_mode_without_startup_settlement_proceeds() {
     assert!(settle_startup(None).await.is_ok());
+}
+
+struct BlockingStartup;
+
+#[async_trait]
+impl SessionHostStartup for BlockingStartup {
+    async fn settle_previous_host(&self) -> Result<(), String> {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_lost_lock_aborts_startup_settlement() {
+    let startup = BlockingStartup;
+    let lock_failed = CancellationToken::new();
+    lock_failed.cancel();
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        settle_before_serving(Some(&startup), &lock_failed),
+    )
+    .await
+    .expect("a lost lock must abort settlement promptly")
+    .expect_err("a lost lock must stop settlement");
+    match error {
+        BootstrapError::ProcessLock(reason) => assert!(reason.contains("lost"), "{reason}"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn startup_settlement_runs_while_the_lock_holds() {
+    let startup = FakeStartup(Ok(()));
+    let lock_failed = CancellationToken::new();
+    assert!(settle_before_serving(Some(&startup), &lock_failed)
+        .await
+        .is_ok());
 }
 
 #[tokio::test]
