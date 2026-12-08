@@ -219,11 +219,12 @@ pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 32;
 /// generation ends (delete, sleep, or a replaced host), the hub signals through
 /// [`Self::ending`]'s watch channel, so the stream ends promptly even if a
 /// stale writer (the item log of a runtime that is being torn down) still
-/// holds a broadcast sender clone.
+/// holds a broadcast sender clone. The watch value is the terminal `gap`
+/// reason: `None` means a plain EOF (the process is simply going away).
 #[derive(Debug)]
 pub struct SubscriptionStream {
     live: broadcast::Receiver<StreamEvent>,
-    end: Option<tokio::sync::watch::Receiver<bool>>,
+    end: Option<tokio::sync::watch::Receiver<Option<crate::domain::GapReason>>>,
 }
 
 impl SubscriptionStream {
@@ -238,12 +239,21 @@ impl SubscriptionStream {
     #[must_use]
     pub(crate) fn ending(
         live: broadcast::Receiver<StreamEvent>,
-        end: tokio::sync::watch::Receiver<bool>,
+        end: tokio::sync::watch::Receiver<Option<crate::domain::GapReason>>,
     ) -> Self {
         Self {
             live,
             end: Some(end),
         }
+    }
+
+    /// The terminal reason written by the generation owner, if any.
+    ///
+    /// Read after [`Self::recv`] returned `Closed`: the stream reports a
+    /// terminal `gap` when a reason exists and a plain EOF otherwise.
+    #[must_use]
+    pub(crate) fn end_reason(&self) -> Option<crate::domain::GapReason> {
+        self.end.as_ref().and_then(|end| *end.borrow())
     }
 
     /// Next live event; `Closed` once the sender or the generation ends.
@@ -252,7 +262,7 @@ impl SubscriptionStream {
         let Some(end) = end.as_mut() else {
             return live.recv().await;
         };
-        if *end.borrow() {
+        if end.borrow().is_some() {
             return Err(broadcast::error::RecvError::Closed);
         }
         tokio::select! {
@@ -269,7 +279,7 @@ impl SubscriptionStream {
     /// Non-blocking variant of [`Self::recv`].
     pub fn try_recv(&mut self) -> Result<StreamEvent, broadcast::error::TryRecvError> {
         if let Some(end) = self.end.as_ref() {
-            if *end.borrow() {
+            if end.borrow().is_some() {
                 return Err(broadcast::error::TryRecvError::Closed);
             }
         }
@@ -282,6 +292,10 @@ impl SubscriptionStream {
 /// Implementations must create the broadcast receiver **before** reading the
 /// backlog so no event can fall between replay and live delivery.
 ///
+/// `start` is the durable position the caller registered with; it is the
+/// initial dedupe cursor. The caller's cursor is never re-derived from the
+/// tail: `tail` is progress information only.
+///
 /// `tail` is the session's current `MAX(seq)`, shared with the writer that
 /// appends items. The SSE heartbeat reports it, so a client can distinguish
 /// "no new items" from "the session is still progressing". It is progress
@@ -291,6 +305,7 @@ pub struct EventSubscription {
     backlog: Vec<StreamEvent>,
     live: SubscriptionStream,
     tail: Arc<AtomicU64>,
+    start: u64,
 }
 
 impl EventSubscription {
@@ -300,19 +315,22 @@ impl EventSubscription {
         live: broadcast::Receiver<StreamEvent>,
         tail: Arc<AtomicU64>,
     ) -> Self {
-        Self::with_stream(backlog, SubscriptionStream::detached(live), tail)
+        Self::starting_at(backlog, SubscriptionStream::detached(live), tail, 0)
     }
 
+    /// Same as [`Self::new`] with an explicit durable start position.
     #[must_use]
-    pub(crate) fn with_stream(
+    pub(crate) fn starting_at(
         backlog: Vec<StreamEvent>,
         live: SubscriptionStream,
         tail: Arc<AtomicU64>,
+        start: u64,
     ) -> Self {
         Self {
             backlog,
             live,
             tail,
+            start,
         }
     }
 
@@ -320,6 +338,12 @@ impl EventSubscription {
     #[must_use]
     pub fn tail(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.tail)
+    }
+
+    /// Durable position the subscription was registered with.
+    #[must_use]
+    pub(crate) fn start(&self) -> u64 {
+        self.start
     }
 
     #[must_use]

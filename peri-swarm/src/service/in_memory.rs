@@ -5,24 +5,24 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use serde_json::json;
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 use uuid::Uuid;
 
 use super::official_items::item_page;
 use super::{
     CreateSessionCommand, CreateSessionResult, EventSubscription, SessionUpdateCommand,
-    SwarmService,
+    SubscriptionStream, SwarmService,
 };
 use crate::config::SwarmConfig;
 use crate::domain::official::{unix_from_rfc3339, unix_now};
 use crate::domain::{
     new_root_session_id, turn_id_for_item, ActorKey, AgentMetrics, Disposition, EnvironmentKind,
-    EnvironmentRef, ErrorCode, ErrorKind, EventCursor, InputKind, InputMode, InputOutcome,
-    InputState, InputSubmission, ItemKind, ItemPage, ItemSource, ItemView, ItemsWindow, LogicalId,
-    MetricsWindow, OfficialEvent, OfficialMessageItem, OfficialSession, OfficialSubagent,
-    OfficialTurn, SessionPage, SessionState, SessionStatus, SessionView, SessionsWindow,
-    StreamEvent, SubagentPage, SubagentsWindow, SwarmError, TurnEvent, TurnPage, TurnStatus,
-    TurnView, TurnsWindow,
+    EnvironmentRef, ErrorCode, ErrorKind, EventCursor, GapReason, InputKind, InputMode,
+    InputOutcome, InputState, InputSubmission, ItemKind, ItemPage, ItemSource, ItemView,
+    ItemsWindow, LogicalId, MetricsWindow, OfficialEvent, OfficialMessageItem, OfficialSession,
+    OfficialSubagent, OfficialTurn, SessionPage, SessionState, SessionStatus, SessionView,
+    SessionsWindow, StreamEvent, SubagentPage, SubagentsWindow, SwarmError, TurnEvent, TurnPage,
+    TurnStatus, TurnView, TurnsWindow,
 };
 use crate::store::{
     store_failure, InputPut, StoreError, SwarmInputRow, SwarmItemRow, SwarmSessionPatch,
@@ -101,6 +101,8 @@ struct StreamHub {
     sender: broadcast::Sender<StreamEvent>,
     /// Session tail reported by SSE heartbeats; updated on every append.
     tail: Arc<AtomicU64>,
+    /// 删除时写入终止原因；订阅据此收到 `gap(deleted)` 而不是静默 EOF。
+    end: watch::Sender<Option<GapReason>>,
 }
 
 #[derive(Debug, Default)]
@@ -343,7 +345,10 @@ impl SwarmService for InMemorySwarmService {
             .map_err(|error| store_failure("delete_session", error))?;
         self.with_inner(|inner| {
             inner.turns.remove(logical_id.as_str());
-            inner.channels.remove(logical_id.as_str());
+            if let Some(hub) = inner.channels.remove(logical_id.as_str()) {
+                // 先写原因再丢 sender：订阅的终止帧带 `deleted`。
+                let _ = hub.end.send(Some(GapReason::Deleted));
+            }
         });
         Ok(())
     }
@@ -563,7 +568,12 @@ impl SwarmService for InMemorySwarmService {
         let backlog = self.replay_after(logical_id, start).await?;
         hub.tail
             .fetch_max(self.last_seq(logical_id).await?, Ordering::Relaxed);
-        Ok(EventSubscription::new(backlog, live, hub.tail))
+        Ok(EventSubscription::starting_at(
+            backlog,
+            live,
+            hub.tail,
+            start.cursor().map_or(0, |cursor| cursor.value()),
+        ))
     }
 
     async fn open_stream(&self, logical_id: &LogicalId) -> Result<EventSubscription, SwarmError> {
@@ -576,7 +586,12 @@ impl SwarmService for InMemorySwarmService {
         if let Ok(last_seq) = self.store.swarm_last_seq(logical_id.as_str()).await {
             hub.tail.fetch_max(last_seq, Ordering::Relaxed);
         }
-        Ok(EventSubscription::new(Vec::new(), live, hub.tail))
+        Ok(EventSubscription::starting_at(
+            Vec::new(),
+            live,
+            hub.tail,
+            0,
+        ))
     }
 
     async fn respond_required_action(

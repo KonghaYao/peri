@@ -338,7 +338,7 @@ async fn collect_until_terminal(receiver: &mut SubscriptionStream, within: Durat
                 }
             }
             StreamEvent::Gap { .. } => {}
-            StreamEvent::Official(_) => {}
+            StreamEvent::Official(_) | StreamEvent::Raw(_) => {}
         }
     }
     events

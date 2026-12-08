@@ -9,15 +9,13 @@ impl StreamHub {
     /// 注册接收端并检查每会话预算。
     ///
     /// 预算按接收端计数：drop receiver 即归还名额，没有需要手动释放的 lease。
-    pub(super) fn register(
-        &self,
-        limit: usize,
-    ) -> Result<broadcast::Receiver<StreamEvent>, SwarmError> {
+    /// 接收端同时带上代次结束信号与终止原因。
+    pub(super) fn register(&self, limit: usize) -> Result<SubscriptionStream, SwarmError> {
         let live = self.sender.subscribe();
         if self.sender.receiver_count() > limit.max(1) {
             return Err(SwarmError::subscription_budget_exhausted());
         }
-        Ok(live)
+        Ok(SubscriptionStream::ending(live, self.end.subscribe()))
     }
 }
 
@@ -72,13 +70,23 @@ impl InMemorySwarmService {
                 .or_insert_with(|| {
                     let (sender, _receiver) =
                         broadcast::channel(self.config.channel_capacity.max(1));
+                    let (end, _receiver) = watch::channel(None);
                     StreamHub {
                         sender,
                         tail: Arc::new(AtomicU64::new(0)),
+                        end,
                     }
                 })
                 .clone()
         })
+    }
+
+    /// 向会话的实时通道注入一条事件。
+    ///
+    /// fake 只产生自己模拟的事件；契约测试用它构造 fake 不产生的帧（未知官方
+    /// 事件、原始透传帧），验证公共 SSE 的转发契约。
+    pub fn broadcast_event(&self, logical_id: &str, event: StreamEvent) {
+        self.broadcast(logical_id, event);
     }
 
     pub(super) fn note_tail(&self, logical_id: &str, seq: u64) {

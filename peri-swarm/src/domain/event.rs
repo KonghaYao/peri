@@ -80,14 +80,53 @@ pub struct TurnFailure {
     pub message: String,
 }
 
+/// Why a subscription ended with a `gap` frame (D3).
+///
+/// A `gap` is always the last frame of its stream and the client resumes from
+/// the last persisted `seq` it rendered, so the reason is diagnostic: it tells
+/// a reconnect whether to expect the session (transport/lag) or not
+/// (deleted/host gone). The field is optional on the wire and a missing
+/// `reason` reads as [`GapReason::Lag`], which keeps older clients and older
+/// gateways compatible.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapReason {
+    /// This reader fell behind the broadcast channel.
+    #[default]
+    Lag,
+    /// The actor→gateway transport failed or ended unexpectedly.
+    Transport,
+    /// The host that owned the generation went away (replaced or stopped).
+    HostGone,
+    /// The session was deleted.
+    Deleted,
+    /// A capacity limit ended the stream.
+    Capacity,
+}
+
+/// A frame the actor→gateway hop could not decode.
+///
+/// It is re-emitted verbatim instead of being dropped: a newer actor may emit
+/// an event family an older gateway does not know yet, and silently discarding
+/// it would hide a real event from the public stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawFrame {
+    /// SSE event name.
+    pub event: String,
+    /// SSE `id`, when the frame carried a numeric one.
+    pub id: Option<u64>,
+    /// Payload exactly as it crossed the hop.
+    pub data: String,
+}
+
 /// Everything the SSE layer can emit for a session.
 ///
 /// Only [`StreamEvent::Item`] carries a persisted `seq`; it is the only event
 /// that advances `Last-Event-ID`. [`StreamEvent::Delta`] is a live-only chunk of
 /// an assistant/thought stream: it has no `seq` and never becomes a row, so a
-/// client cannot resume from it. `turn`/`gap`/official events have no SSE `id`
-/// either, because `swarm_items` is the single replayable record
-/// (`design §6.1`). Official frames are additive: the gateway's own
+/// client cannot resume from it. `turn`/`gap`/official/raw frames have no
+/// persisted position either, because `swarm_items` is the single replayable
+/// record (`design §6.1`). Official frames are additive: the gateway's own
 /// `item`/`turn` frames stay.
 ///
 /// `Official` is the largest variant (the SDK's full turn/session snapshot).
@@ -101,9 +140,11 @@ pub enum StreamEvent {
     Delta(ItemDelta),
     Turn(TurnEvent),
     Official(OfficialEvent),
+    Raw(RawFrame),
     Gap {
         from_seq: u64,
         to_seq: u64,
+        reason: GapReason,
     },
 }
 
@@ -112,7 +153,11 @@ impl StreamEvent {
     pub fn item_seq(&self) -> Option<u64> {
         match self {
             Self::Item(item) => Some(item.seq),
-            Self::Delta(_) | Self::Turn(_) | Self::Official(_) | Self::Gap { .. } => None,
+            Self::Delta(_)
+            | Self::Turn(_)
+            | Self::Official(_)
+            | Self::Raw(_)
+            | Self::Gap { .. } => None,
         }
     }
 }

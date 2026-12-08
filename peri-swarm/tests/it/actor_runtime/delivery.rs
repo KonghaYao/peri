@@ -277,7 +277,7 @@ async fn replay_matches_live_frames() {
             }
             StreamEvent::Official(event) => live_official.push(event),
             // Custom turn frames have no persisted counterpart.
-            StreamEvent::Turn(_) | StreamEvent::Gap { .. } => {}
+            StreamEvent::Turn(_) | StreamEvent::Gap { .. } | StreamEvent::Raw(_) => {}
         }
     }
     assert!(

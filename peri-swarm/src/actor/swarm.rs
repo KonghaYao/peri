@@ -37,13 +37,14 @@ use tokio::sync::mpsc;
 use super::deployment::current_deployment;
 use super::service::AcpSwarmService;
 use crate::domain::{
-    ActorKey, ContentBlock, Cursor, ErrorCode, ErrorKind, EventCursor, InputKind, InputMode,
+    ActorKey, ContentBlock, ErrorCode, ErrorKind, EventCursor, GapReason, InputKind, InputMode,
     InputOutcome, InputSubmission, ItemOrder, ItemPage, ItemView, ItemsWindow, LogicalId,
-    OfficialSubagent, OfficialTurn, SessionState, StreamEvent, SubagentPage, SubagentsWindow,
-    SwarmError, TurnPage, TurnsWindow,
+    OfficialSubagent, OfficialTurn, SessionState, SubagentPage, SubagentsWindow, SwarmError,
+    TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameWriter;
-use crate::service::{ApprovalReceipt, SessionCommands, SessionOverlay, SubscriptionStream};
+use crate::service::{ApprovalReceipt, EventSubscription, SessionCommands, SessionOverlay};
+use crate::stream::{ActiveSubscription, StreamFrame};
 
 mod session_actions;
 pub use session_actions::{Create, Delete, Get, Update};
@@ -217,9 +218,8 @@ impl SwarmActor {
                 );
             }
         };
-        let (backlog, live) = subscription.into_parts();
         let (sender, receiver) = mpsc::channel(STREAM_CHUNK_CAPACITY);
-        tokio::spawn(forward_events(backlog, live, start, sender));
+        tokio::spawn(forward_events(subscription, sender));
         let headers = HashMap::from([
             ("content-type".to_owned(), "text/event-stream".to_owned()),
             ("cache-control".to_owned(), "no-cache".to_owned()),
@@ -365,6 +365,10 @@ impl Actor for SwarmActor {
         // 停止新准入先于扇出：本 actor 的登记表只属于这一代。
         self.service.retire_vault_hosts();
         let reports = self.service.shutdown_all().await;
+        // 休眠后订阅没有可续的代次：明确 gap(host_gone) 再 EOF，客户端按游标
+        // 重连到新实例。
+        self.service
+            .end_hub(self.logical_id.as_str(), GapReason::HostGone);
         tracing::info!(
             logical_id = %self.logical_id,
             hosts = reports.len(),
@@ -377,51 +381,32 @@ impl Actor for SwarmActor {
         self.service.drain_stopping_turn(&self.logical_id).await;
         self.service.retire_vault_hosts();
         self.service.shutdown_all().await;
+        self.service
+            .end_hub(self.logical_id.as_str(), GapReason::HostGone);
         Ok(())
     }
 }
 
 /// Append SSE frames from the replay backlog and then the live channel.
 ///
-/// The writer dedupes items against the replay cursor; a tail subscription has
-/// no cursor, so every live item passes.
-async fn forward_events(
-    backlog: Vec<StreamEvent>,
-    mut receiver: SubscriptionStream,
-    start: EventCursor,
-    sender: mpsc::Sender<ResponseChunk>,
-) {
-    let mut writer = FrameWriter::new(start.cursor().map_or(0, Cursor::value));
-    for event in backlog {
-        if let Some(frame) = writer.render(&event) {
-            if !send_frame(&sender, frame).await {
-                return;
-            }
-        }
-    }
+/// Splicing, dedupe and the terminal `gap` come from [`ActiveSubscription`];
+/// this writer only encodes frames for the gateway. No heartbeat is produced
+/// here: the public layer owns it, and the gateway would ignore it anyway.
+async fn forward_events(subscription: EventSubscription, sender: mpsc::Sender<ResponseChunk>) {
+    let mut writer = FrameWriter::new(subscription.start());
+    let mut active = ActiveSubscription::without_heartbeat(subscription);
     loop {
-        let event = tokio::select! {
+        let frame = tokio::select! {
             biased;
             () = sender.closed() => return,
-            event = receiver.recv() => event,
+            frame = active.next_frame() => frame,
         };
-        match event {
-            Ok(event) => {
-                if let Some(frame) = writer.render(&event) {
-                    if !send_frame(&sender, frame).await {
-                        return;
-                    }
-                }
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                // Events were dropped, possibly including a turn terminal. Report
-                // the loss and end the subscription instead of leaving the client
-                // waiting forever: an official SDK sees EOF (and throws), a native
-                // client reconnects from the last item `seq` it rendered.
-                let _ = send_frame(&sender, writer.gap(skipped)).await;
-                break;
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        let Some(frame) = frame else { break };
+        let Some(rendered) = render_frame(&mut writer, frame) else {
+            continue;
+        };
+        if !send_frame(&sender, rendered).await {
+            return;
         }
     }
     let _ = sender
@@ -430,6 +415,19 @@ async fn forward_events(
             finish: true,
         })
         .await;
+}
+
+fn render_frame(writer: &mut FrameWriter, frame: StreamFrame) -> Option<String> {
+    match frame {
+        StreamFrame::Event(event) => writer.render(&event),
+        StreamFrame::Gap {
+            from_seq,
+            to_seq,
+            reason,
+        } => Some(writer.render_gap(from_seq, to_seq, reason)),
+        // 内层不启用心跳：公共 SSE 另行生成。
+        StreamFrame::Heartbeat { .. } => None,
+    }
 }
 
 /// `false` once the engine dropped the response (gateway or client disconnect).
@@ -966,9 +964,8 @@ mod tests {
     async fn idle_sse_drops_live_subscription_when_response_closes() {
         let (events, live) = tokio::sync::broadcast::channel(1);
         let live = EventSubscription::new(Vec::new(), live, Arc::new(AtomicU64::new(0)));
-        let (_, live) = live.into_parts();
         let (output, viewer) = mpsc::channel(1);
-        let task = forward_events(Vec::new(), live, EventCursor::Tail, output);
+        let task = forward_events(live, output);
         tokio::pin!(task);
         assert!(futures::poll!(&mut task).is_pending());
         drop(viewer);

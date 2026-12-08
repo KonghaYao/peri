@@ -315,7 +315,7 @@ async fn collect_until_terminal(
                 }
             }
             StreamEvent::Gap { .. } => {}
-            StreamEvent::Official(_) => {}
+            StreamEvent::Official(_) | StreamEvent::Raw(_) => {}
         }
     }
     (items, None)
@@ -729,6 +729,7 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
                 StreamEvent::Turn(_)
                 | StreamEvent::Gap { .. }
                 | StreamEvent::Official(_)
+                | StreamEvent::Raw(_)
                 | StreamEvent::Delta(_) => {}
             }
         }

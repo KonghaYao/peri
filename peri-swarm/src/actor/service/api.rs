@@ -1,6 +1,7 @@
 //! Session actor 对 [`SessionCommands`] 的实现。
 
 use super::*;
+use crate::domain::GapReason;
 
 #[async_trait]
 impl SessionCommands for AcpSwarmService {
@@ -118,7 +119,7 @@ impl SessionCommands for AcpSwarmService {
                     "swarm host restarted after a session update"
                 );
             }
-            self.end_hub(logical_id.as_str());
+            self.end_hub(logical_id.as_str(), GapReason::HostGone);
         }
         // The final projection runs the read-side reconciliation, which needs
         // this session's admission itself. All mutation checks are done, so the
@@ -183,7 +184,8 @@ impl SessionCommands for AcpSwarmService {
                 "swarm host stopped by session delete"
             );
         }
-        self.end_hub(logical_id.as_str());
+        // 订阅先收到明确的终止原因：删除后不得再等一个不会出现的帧。
+        self.end_hub(logical_id.as_str(), GapReason::Deleted);
         // A same-key rebuild is a new generation: it must not inherit this
         // generation's recovered row or its one-shot settlement decision.
         self.reset_activation().await;

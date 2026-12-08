@@ -12,6 +12,7 @@
 use std::sync::atomic::Ordering;
 
 use super::*;
+use crate::domain::GapReason;
 use crate::service::{EventSubscription, SubscriptionStream};
 
 /// 一次注册的会话前提。
@@ -25,16 +26,17 @@ pub(super) enum RegisterMode {
 
 /// 一个会话代次的 SSE 通道。
 ///
-/// 通道在宿主装配时创建；删除与宿主替换调用 [`AcpSwarmService::end_hub`]
-/// 先广播结束再丢弃 sender，因此即使正在拆除的 runtime 仍持有 sender 克隆，
-/// 订阅也会立即收到 EOF（S3 在这里附上 gap 原因）。休眠/进程关闭时 hub 随
-/// 执行者一起丢弃，watch sender 的 drop 同样结束订阅。
+/// 通道在宿主装配时创建；删除、休眠与宿主替换调用
+/// [`AcpSwarmService::end_hub`] 先广播终止原因再丢弃 sender，因此即使正在拆除的
+/// runtime 仍持有 sender 克隆，订阅也会立即收到 `gap` 后 EOF（S3）。休眠/进程
+/// 关闭时 hub 随执行者一起丢弃，watch sender 的 drop 结束订阅（无原因即正常
+/// EOF）。
 #[derive(Clone, Debug)]
 pub(super) struct StreamHub {
     logical_id: String,
     sender: broadcast::Sender<StreamEvent>,
     tail: Arc<AtomicU64>,
-    end: watch::Sender<bool>,
+    end: watch::Sender<Option<GapReason>>,
 }
 
 impl StreamHub {
@@ -73,7 +75,7 @@ impl AcpSwarmService {
             return current.clone();
         }
         let (sender, _receiver) = broadcast::channel(self.config.channel_capacity.max(1));
-        let (end, _receiver) = watch::channel(false);
+        let (end, _receiver) = watch::channel(None);
         let created = StreamHub {
             logical_id: logical_id.to_owned(),
             sender,
@@ -86,13 +88,14 @@ impl AcpSwarmService {
 
     /// End the key's current stream generation (delete, sleep, host replaced).
     ///
-    /// Subscribers see EOF on their next poll instead of waiting for every
-    /// writer clone of the broadcast sender to be dropped.
-    pub(super) fn end_hub(&self, logical_id: &str) {
+    /// Subscribers see one terminal `gap` (with `reason`) and EOF on their next
+    /// poll instead of waiting for every writer clone of the broadcast sender to
+    /// be dropped.
+    pub(crate) fn end_hub(&self, logical_id: &str, reason: GapReason) {
         let mut hub = self.hub.lock();
         if hub.as_ref().is_some_and(|hub| hub.logical_id == logical_id) {
             if let Some(current) = hub.take() {
-                let _ = current.end.send(true);
+                let _ = current.end.send(Some(reason));
             }
         }
     }
@@ -157,7 +160,12 @@ impl AcpSwarmService {
                 Vec::new()
             }
         };
-        Ok(EventSubscription::with_stream(backlog, live, hub.tail()))
+        Ok(EventSubscription::starting_at(
+            backlog,
+            live,
+            hub.tail(),
+            start.cursor().map_or(0, |cursor| cursor.value()),
+        ))
     }
 
     /// Backlog shared by every SSE subscriber (ACP `subscribe` and the actor's

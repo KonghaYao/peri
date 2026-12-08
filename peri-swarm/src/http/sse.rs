@@ -1,7 +1,5 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
@@ -10,11 +8,12 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::Stream;
 use serde_json::json;
-use tokio::sync::broadcast;
-use tokio::time::{interval, Interval, MissedTickBehavior};
 
-use crate::domain::{CreateSessionResponse, OfficialEvent, OfficialSession, StreamEvent};
-use crate::service::{CreateSessionResult, EventSubscription, SubscriptionStream};
+use crate::domain::{
+    CreateSessionResponse, GapReason, OfficialEvent, OfficialSession, StreamEvent,
+};
+use crate::service::{CreateSessionResult, EventSubscription};
+use crate::stream::{ActiveSubscription, StreamFrame};
 
 /// Successful `POST /sessions?stream=true` response.
 ///
@@ -76,17 +75,23 @@ fn event_response_with_initial(
 /// Only persisted `item` events carry an SSE `id` equal to `seq`; a live delta
 /// frame (`StreamEvent::Delta`, same `item` event name, no `seq`) is never
 /// stored, so it has no `id` and does **not** advance `Last-Event-ID`. `turn`,
-/// the official `agent.session.*` frames and `gap` are not persisted in
-/// `swarm_items` either. Official frames are additive: the gateway's own
-/// `item`/`turn` events stay on the stream.
+/// the official `agent.session.*` frames, raw passthrough frames and `gap` are
+/// not persisted in `swarm_items` either. Official frames are additive: the
+/// gateway's own `item`/`turn` events stay on the stream.
 ///
-/// A subscription that falls behind the broadcast channel receives one `gap`
-/// frame and the stream ends. The loss may include a turn terminal, so
-/// continuing would leave an official SDK waiting forever; reconnecting with
-/// the last rendered item `seq` replays the dropped rows from the store. Because
-/// the dropped events include unpersisted deltas, the `gap` range
-/// (`fromSeq`/`toSeq`) is an **upper bound** on persisted rows, not an exact
-/// interval.
+/// Splicing, dedupe, heartbeat and the terminal `gap` live in
+/// [`ActiveSubscription`]; this function only encodes [`StreamFrame`]s. A
+/// subscription that falls behind the broadcast channel, loses its host or
+/// generation, or whose transport fails receives one `gap` frame and the
+/// stream ends. The loss may include a turn terminal, so continuing would
+/// leave an official SDK waiting forever; reconnecting with the last rendered
+/// item `seq` replays the dropped rows from the store. Because the dropped
+/// events include unpersisted deltas, the `gap` range (`fromSeq`/`toSeq`) is an
+/// **upper bound** on persisted rows, not an exact interval.
+///
+/// The `reason` field names why the stream ended (`lag`, `transport`,
+/// `host_gone`, `deleted`, `capacity`); a client that predates it reads a
+/// missing value as `lag`.
 ///
 /// The heartbeat payload's `lastItemSeq` is the session's current
 /// `MAX(seq)` (read from the shared tail), not the last seq this stream
@@ -96,117 +101,68 @@ pub fn event_stream(
     heartbeat: Duration,
     initial: Vec<Event>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
-    let state = StreamState::new(subscription, heartbeat, initial);
+    let state = StreamState {
+        initial: initial.into(),
+        active: ActiveSubscription::new(subscription, heartbeat),
+    };
     futures::stream::unfold(Some(state), |slot| async move {
         let mut state = slot?;
-        loop {
-            if let Some(event) = state.next_ready() {
-                return Some((Ok(event), Some(state)));
-            }
-            tokio::select! {
-                received = state.live.recv() => {
-                    match received {
-                        Ok(event) => {
-                            if let Some(event) = state.render(event) {
-                                return Some((Ok(event), Some(state)));
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            // The subscription lost events, possibly including a
-                            // turn terminal. Emit the gap and end the stream: a
-                            // silent continuation would leave an official SDK
-                            // waiting forever, and a native client recovers by
-                            // reconnecting from the last item `seq` it saw.
-                            return Some((Ok(state.gap(skipped)), None));
-                        }
-                        Err(broadcast::error::RecvError::Closed) => return None,
-                    }
-                }
-                _ = state.heartbeat.tick() => {
-                    let event = Event::default()
-                        .event("heartbeat")
-                        .data(
-                            json!({ "lastItemSeq": state.session_tail.load(Ordering::Relaxed) })
-                                .to_string(),
-                        );
-                    return Some((Ok(event), Some(state)));
-                }
-            }
+        if let Some(event) = state.initial.pop_front() {
+            return Some((Ok(event), Some(state)));
         }
+        let frame = state.active.next_frame().await?;
+        Some((Ok(render(frame)), Some(state)))
     })
 }
 
 struct StreamState {
     initial: VecDeque<Event>,
-    backlog: VecDeque<StreamEvent>,
-    live: SubscriptionStream,
-    heartbeat: Interval,
-    /// Last seq delivered on this stream (dedupe and gap bookkeeping).
-    last_seq: u64,
-    /// Session tail shared with the item log, used by heartbeats.
-    session_tail: Arc<AtomicU64>,
+    active: ActiveSubscription,
 }
 
-impl StreamState {
-    fn new(subscription: EventSubscription, heartbeat: Duration, initial: Vec<Event>) -> Self {
-        let session_tail = subscription.tail();
-        let (backlog, live) = subscription.into_parts();
-        let mut heartbeat = interval(heartbeat.max(Duration::from_millis(1)));
-        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        heartbeat.reset();
-        Self {
-            initial: initial.into(),
-            backlog: backlog.into(),
-            live,
-            heartbeat,
-            last_seq: 0,
-            session_tail,
+/// Encode one spliced frame as the public SSE frame.
+fn render(frame: StreamFrame) -> Event {
+    match frame {
+        // A persisted row is the only frame with an SSE id: it is the resume
+        // cursor.
+        StreamFrame::Event(StreamEvent::Item(item)) => {
+            json_event("item", &item).id(item.seq.to_string())
         }
-    }
-
-    fn next_ready(&mut self) -> Option<Event> {
-        if let Some(event) = self.initial.pop_front() {
-            return Some(event);
-        }
-        while let Some(event) = self.backlog.pop_front() {
-            if let Some(rendered) = self.render(event) {
-                return Some(rendered);
+        // A live delta is not a row: no `id`, and the resume cursor must not
+        // move past the last persisted item.
+        StreamFrame::Event(StreamEvent::Delta(delta)) => json_event("item", &delta),
+        StreamFrame::Event(StreamEvent::Turn(turn)) => json_event("turn", &turn),
+        StreamFrame::Event(StreamEvent::Official(event)) => json_event(event.event_type(), &event),
+        // An unknown inner frame is re-emitted with its original name and
+        // payload: a newer actor feature must not vanish behind this gateway.
+        StreamFrame::Event(StreamEvent::Raw(raw)) => {
+            let mut event = Event::default().event(raw.event).data(raw.data);
+            if let Some(id) = raw.id {
+                event = event.id(id.to_string());
             }
+            event
         }
-        None
-    }
-
-    fn render(&mut self, event: StreamEvent) -> Option<Event> {
-        match event {
-            StreamEvent::Item(item) => {
-                // Backlog and the live receiver can overlap; seq is the dedupe key.
-                if item.seq <= self.last_seq {
-                    return None;
-                }
-                self.last_seq = item.seq;
-                Some(json_event("item", &item).id(item.seq.to_string()))
-            }
-            // A live delta is not a row: no `id`, and the resume cursor must not
-            // move past the last persisted item.
-            StreamEvent::Delta(delta) => Some(json_event("item", &delta)),
-            StreamEvent::Turn(turn) => Some(json_event("turn", &turn)),
-            StreamEvent::Official(event) => Some(json_event(event.event_type(), &event)),
-            StreamEvent::Gap { from_seq, to_seq } => Some(json_event(
-                "gap",
-                &json!({ "fromSeq": from_seq, "toSeq": to_seq }),
-            )),
+        StreamFrame::Event(StreamEvent::Gap {
+            from_seq,
+            to_seq,
+            reason,
+        })
+        | StreamFrame::Gap {
+            from_seq,
+            to_seq,
+            reason,
+        } => gap_event(from_seq, to_seq, reason),
+        StreamFrame::Heartbeat { last_item_seq } => {
+            json_event("heartbeat", &json!({ "lastItemSeq": last_item_seq }))
         }
     }
+}
 
-    fn gap(&self, skipped: u64) -> Event {
-        json_event(
-            "gap",
-            &json!({
-                "fromSeq": self.last_seq.saturating_add(1),
-                "toSeq": self.last_seq.saturating_add(skipped),
-            }),
-        )
-    }
+fn gap_event(from_seq: u64, to_seq: u64, reason: GapReason) -> Event {
+    json_event(
+        "gap",
+        &json!({ "fromSeq": from_seq, "toSeq": to_seq, "reason": reason }),
+    )
 }
 
 fn json_event<T: serde::Serialize>(name: &'static str, data: &T) -> Event {

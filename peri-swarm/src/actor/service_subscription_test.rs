@@ -192,7 +192,7 @@ async fn ending_the_hub_closes_subscribers_even_while_a_writer_clone_lives() {
     // 模拟正在拆除的 ItemLog：它持有同一个广播 sender。
     let _writer = service.hub_for(LOGICAL_ID).sender();
 
-    service.end_hub(LOGICAL_ID);
+    service.end_hub(LOGICAL_ID, crate::domain::GapReason::Deleted);
 
     let closed = tokio::time::timeout(std::time::Duration::from_secs(2), live.recv())
         .await

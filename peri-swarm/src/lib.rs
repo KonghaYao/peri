@@ -27,6 +27,7 @@ pub mod sandbox;
 pub mod scheduler;
 pub mod service;
 pub mod store;
+mod stream;
 #[cfg(feature = "full")]
 pub mod telemetry;
 #[cfg(not(feature = "full"))]
