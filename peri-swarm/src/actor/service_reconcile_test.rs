@@ -9,6 +9,7 @@
 use super::settlement_tests::seed_stale_turn;
 use super::*;
 use crate::domain::{SessionStatus, TurnStatus};
+use crate::store::SwarmTurnRow;
 
 fn update_command() -> crate::service::SessionUpdateCommand {
     crate::service::SessionUpdateCommand {
@@ -191,4 +192,59 @@ async fn a_running_turn_is_never_settled_by_a_read() {
         .unwrap()
         .unwrap();
     assert_eq!(row.status, TurnStatus::InProgress);
+}
+
+/// Reconciliation must take the session's admission: an acceptance writes its
+/// `queued` reservation before the in-memory turn is published, so checking
+/// without the lock could settle the row as failed and a later `begin_turn`
+/// would expose `failed → in_progress` to pollers.
+#[tokio::test]
+async fn reconciliation_waits_for_an_acceptance_in_admission() {
+    let fixture = fixture(false).await;
+    let turn_id = "turn_input_raced";
+    let admission = fixture.runtime.admission.lock().await;
+    fixture
+        .store
+        .swarm_upsert_turn(SwarmTurnRow {
+            logical_id: LOGICAL_ID.to_owned(),
+            turn_id: turn_id.to_owned(),
+            status: TurnStatus::Queued,
+            created_at: 100,
+            started_at: None,
+            completed_at: None,
+            error: None,
+            usage: None,
+            subagent_id: None,
+        })
+        .await
+        .unwrap();
+
+    let id = logical_id();
+    let reading = fixture.service.get_session(&id);
+    tokio::pin!(reading);
+    assert!(
+        futures::poll!(&mut reading).is_pending(),
+        "reconciliation must wait for the acceptance's admission"
+    );
+    // Finish the acceptance under the same admission: the user item publishes
+    // the in-memory turn that owns the pushed-before-202 reservation.
+    fixture
+        .log
+        .record_user_input(Some("raced"), "hello")
+        .await
+        .unwrap();
+    drop(admission);
+    reading.await.unwrap();
+
+    let row = fixture
+        .store
+        .swarm_get_turn(LOGICAL_ID, turn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.status,
+        TurnStatus::Queued,
+        "a reservation owned by an acceptance must not be settled"
+    );
 }

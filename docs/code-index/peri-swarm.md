@@ -160,7 +160,7 @@ service/store；`state_store_*`、`rivet_actor_*` 的部分用例与真实 provi
 | `http_vaults_test.rs`、`state_store_vaults_test.rs` | Vault 公开投影、门禁、分页、写只读秘密不入响应 |
 | `http_agents_test.rs`（+ `session_agent.rs`、`no_agents.rs`）、`http_templates_test.rs`、`http_automations_test.rs`（+ `saved_agent.rs`）、`http_route_precedence_test.rs` | 保存 Agent / 模板 / 自动化契约、静态段优先级、405 信封 |
 | `state_store_test.rs`、`state_store_agent_sessions_test.rs`、`state_store_failure_test.rs`、`state_store_none_delete_test.rs` | 双 PostgreSQL 库、保存 Agent 快照跨库重开、失败路径（`#[ignore]`，需 DSN） |
-| `actor_runtime_test.rs`（+ `creation.rs`、`delivery.rs`、`messaging.rs`、`interrupted.rs`、`lifecycle.rs`） | 进程内 ACP 端到端：首轮、追问、steer、取消隔离、重连与分页；`interrupted.rs` 覆盖丢失宿主的同键 tombstone、新键恢复（旧 turn failed、新 turn 执行）、关联 id 与 list/retrieve 活 turn 差异；`lifecycle.rs` 覆盖 202 的 `queued` 预留与单行复用、宿主丢失后的可见性、Mini 启动结算与 `session.error` 投影 |
+| `actor_runtime_test.rs`（+ `creation.rs`、`delivery.rs`、`messaging.rs`、`interrupted.rs`、`lifecycle.rs`、`settlement.rs`） | 进程内 ACP 端到端：首轮、追问、steer、取消隔离、重连与分页；`interrupted.rs` 覆盖丢失宿主的同键 tombstone、新键恢复（旧 turn failed、新 turn 执行）、关联 id 与 list/retrieve 活 turn 差异；`lifecycle.rs` 覆盖 202 的 `queued` 预留、单行复用与宿主丢失后的可见性；`settlement.rs` 覆盖 Mini 启动结算上一宿主遗留的 `running`/open turn，以及 `session.error` 对最近一次 failed turn 的投影 |
 | `rivet_actor_test.rs`、`rivet_actor_replica_test.rs`、`rivet_actor_idle_turn_test.rs` | 真实 Rivet engine：actor 路由、副本组 attach、空闲回收 |
 | `openai_compat_test.rs` | Chat Completions 直通：别名、鉴权改写、SSE 字节转发、开关 |
 | `telemetry_test.rs` | OTLP/HTTP 导出到本地 stub collector |

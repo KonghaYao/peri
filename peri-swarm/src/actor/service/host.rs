@@ -195,10 +195,10 @@ impl AcpSwarmService {
     /// Mini closes the state store right after this call, so a background turn
     /// must not be left to write its terminal into a closed pool. Closing each
     /// child normally fails the in-flight prompt, which writes the real
-    /// terminal; the wait for that is bounded by `grace` (the total shutdown is
-    /// still bounded by the caller's drain). Anything still open after the grace
-    /// is settled as `host_exited`, so a clean SIGTERM never leaves
-    /// `running + in_progress` (#730).
+    /// terminal; the wait for that is bounded by `grace`. A terminal retained
+    /// from an earlier failed write is retried before the synthetic settlement.
+    /// Anything still open is settled as `host_exited`, so with a writable store
+    /// a clean SIGTERM leaves no `running + in_progress` (#730).
     pub async fn shutdown_all_and_settle(&self, grace: Duration) -> Vec<ChildShutdown> {
         let deadline = tokio::time::Instant::now() + grace;
         let mut reports = self.shutdown_vault_hosts().await;
@@ -235,6 +235,20 @@ impl AcpSwarmService {
         }
         for runtime in &runtimes {
             let logical_id = runtime.log.logical_id();
+            // A turn that already finished but could not write its terminal is
+            // owed a real outcome. Persist it before the synthetic settlement
+            // below, which would otherwise overwrite `completed` with
+            // `host_exited` (#732).
+            {
+                let _terminal = runtime.log.lock_terminal().await;
+                if let Err(error) = runtime.log.retry_pending_terminal_locked().await {
+                    tracing::warn!(
+                        logical_id,
+                        error = %error,
+                        "swarm shutdown could not write the retained turn terminal"
+                    );
+                }
+            }
             match self.store.swarm_get_session(logical_id).await {
                 Ok(Some(row)) => {
                     if let Err(error) = crate::service::settle_ownerless_turns(

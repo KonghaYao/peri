@@ -31,9 +31,31 @@ impl AcpSwarmService {
         if existing.fingerprint != fingerprint {
             return Err(SwarmError::input_conflict(input_id));
         }
+        if existing.state == InputState::Failed {
+            return Err(Self::failed_input_replay(input_id));
+        }
         let outcome =
             Self::input_outcome(store, logical_id, submission, Disposition::Existing).await?;
         Ok(Some(AcceptedInput::settled(outcome)))
+    }
+
+    /// `503` for a same-key replay of a receipt whose turn never ran.
+    ///
+    /// The receipt is the only public fact of an input. Answering `202 existing`
+    /// would claim acceptance a second time although no turn row exists (or a
+    /// failed one does), so a caller that lost the first `503` could never learn
+    /// that this key is spent.
+    fn failed_input_replay(input_id: &str) -> SwarmError {
+        SwarmError::new(
+            ErrorKind::Unavailable,
+            ErrorCode::QueueUnavailable,
+            "the input was recorded as failed when its turn could not be reserved or started; resubmit it with a new key",
+        )
+        .with_details(json!({
+            "operation": "replay_failed_input",
+            "inputId": input_id,
+            "receipt": "failed",
+        }))
     }
 
     pub(super) async fn put_input(
@@ -61,10 +83,15 @@ impl AcpSwarmService {
         };
         match put {
             InputPut::Inserted => Ok((Disposition::Inserted, hold)),
-            InputPut::Existing(existing) if existing.fingerprint == fingerprint => {
-                Ok((Disposition::Existing, None))
+            InputPut::Existing(existing) if existing.fingerprint != fingerprint => {
+                Err(SwarmError::input_conflict(&submission.input_id))
             }
-            InputPut::Existing(_) => Err(SwarmError::input_conflict(&submission.input_id)),
+            // A concurrent acceptance may have written the failed receipt after
+            // the early idempotency check; never turn it into `202 existing`.
+            InputPut::Existing(existing) if existing.state == InputState::Failed => {
+                Err(Self::failed_input_replay(&submission.input_id))
+            }
+            InputPut::Existing(_) => Ok((Disposition::Existing, None)),
         }
     }
 
@@ -199,6 +226,16 @@ impl AcpSwarmService {
         vault_hold: Option<Arc<VaultHold>>,
     ) -> Result<(), SwarmError> {
         if !runtime.owns_vault_hold(vault_hold.as_deref()) {
+            // The hold that acceptance used is gone, so this runner can never
+            // start. Close the queued reservation and the receipt here: Vault
+            // sessions are skipped by the startup scan and the read-side
+            // reconciliation, so nothing else would ever settle them.
+            runtime
+                .log
+                .fail_unstarted_turn(turn_id, TURN_NOT_STARTED_MESSAGE)
+                .await;
+            self.note_input_state(runtime, input_id, InputState::Failed)
+                .await;
             return Err(crate::actor::vault_mount::runtime_unavailable());
         }
         let _vault_hold = vault_hold;

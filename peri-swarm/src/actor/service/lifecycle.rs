@@ -75,11 +75,13 @@ impl AcpSwarmService {
     /// executing.
     ///
     /// The ownership proof is a live runtime whose turn slot is empty **and**
-    /// whose in-memory turn is closed. `turn_terminal` serializes the check with
-    /// a `finish_turn` that has already cleared both but not yet persisted, so a
-    /// normally closing turn is never overwritten by the settlement. A retained
-    /// terminal from a failed write is persisted first: its real outcome must
-    /// win over the synthetic `failed` settlement (#732).
+    /// whose in-memory turn is closed. The session admission is taken first so
+    /// the check cannot run between an acceptance's queued reservation and the
+    /// in-memory turn that owns it. `turn_terminal` then serializes the check
+    /// with a `finish_turn` that has already cleared both but not yet persisted,
+    /// so a normally closing turn is never overwritten by the settlement. A
+    /// retained terminal from a failed write is persisted first: its real
+    /// outcome must win over the synthetic `failed` settlement (#732).
     ///
     /// Returns the number of turn rows closed (0 while a live turn exists).
     pub(super) async fn reconcile_ownerless_turns(
@@ -89,11 +91,17 @@ impl AcpSwarmService {
         let Some(runtime) = self.sessions.lock().get(logical_id.as_str()).cloned() else {
             return Ok(0);
         };
-        if runtime.vault.is_some()
-            || runtime.child.recovering()
-            || runtime.is_running()
-            || runtime.log.has_open_turn()
-        {
+        if runtime.vault.is_some() || runtime.child.recovering() {
+            return Ok(0);
+        }
+        // Serialize with acceptance and `begin_turn`: a just-accepted input has
+        // already written its queued reservation and (under this admission)
+        // publishes its in-memory turn before releasing the lock. Checking
+        // without the lock could settle that reservation as failed and a later
+        // `begin_turn` would flip it back to in_progress, exposing a
+        // `failed → in_progress` sequence to pollers.
+        let _admission = runtime.admission.lock().await;
+        if runtime.is_running() || runtime.log.has_open_turn() {
             return Ok(0);
         }
         let _terminal = runtime.log.lock_terminal().await;

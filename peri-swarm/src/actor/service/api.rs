@@ -532,6 +532,10 @@ impl SwarmService for AcpSwarmService {
             }
             self.channels.lock().remove(logical_id.as_str());
         }
+        // The final projection runs the read-side reconciliation, which needs
+        // this session's admission itself. All mutation checks are done, so the
+        // lock was only held to keep an accept from opening a turn during them.
+        drop(_admission);
         self.view_by_id(logical_id).await
     }
 

@@ -38,6 +38,10 @@ pub struct MemorySwarmStore {
     /// modelling a state store that fails right after the model finished (#732).
     #[cfg(test)]
     terminal_write_failures: std::sync::atomic::AtomicUsize,
+    /// Test-only: `queued` turn reservations rejected before any write,
+    /// modelling the 202's reservation failing while later writes succeed.
+    #[cfg(test)]
+    turn_reservation_failures: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     binding_write_failure: std::sync::atomic::AtomicBool,
     /// Test-only: the next hosted create persists its rows and then reports an
@@ -163,6 +167,15 @@ impl MemorySwarmStore {
             .store(count, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Test-only: make the next `count` `queued` reservations fail before the
+    /// row is touched. The input receipt is written first, so the failed receipt
+    /// can be replayed and the store keeps serving the next (new-key) input.
+    #[cfg(test)]
+    pub(crate) fn fail_next_turn_reservations(&self, count: usize) {
+        self.turn_reservation_failures
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
     #[cfg(test)]
     pub(crate) fn fail_next_binding_write(&self) {
         self.binding_write_failure
@@ -243,7 +256,20 @@ impl MemorySwarmStore {
     }
 
     #[cfg(test)]
-    fn check_terminal_write(&self, status: TurnStatus) -> Result<(), StoreError> {
+    fn check_turn_write(&self, status: TurnStatus) -> Result<(), StoreError> {
+        if status == TurnStatus::Queued {
+            let remaining = self
+                .turn_reservation_failures
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if remaining > 0 {
+                self.turn_reservation_failures
+                    .store(remaining - 1, std::sync::atomic::Ordering::SeqCst);
+                return Err(StoreError::Unavailable(
+                    "injected turn reservation failure".to_owned(),
+                ));
+            }
+            return Ok(());
+        }
         if status.is_open() {
             return Ok(());
         }
@@ -862,7 +888,7 @@ impl SwarmStore for MemorySwarmStore {
 
     async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {
         #[cfg(test)]
-        self.check_terminal_write(row.status)?;
+        self.check_turn_write(row.status)?;
         let mut state = self.lock();
         let turns = state.turns.entry(row.logical_id.clone()).or_default();
         // Keep the opening `created_at`: a terminal write carries the same

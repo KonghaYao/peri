@@ -14,7 +14,10 @@ use crate::service::SwarmService;
 use crate::store::SwarmStore;
 
 /// Bound for in-flight turns to write their own terminal before the close path
-/// settles them. The total shutdown stays within the existing 10 s drain.
+/// settles them. Only this wait is bounded by the grace: each settlement write
+/// runs under the store budget, so a stalled state store can keep shutdown open
+/// well past it (and the settlement may still fail). Whatever remains is
+/// settled by the next startup scan.
 const SHUTDOWN_SETTLE_GRACE: Duration = Duration::from_secs(2);
 
 pub async fn run_mini(config: BootstrapConfig) -> Result<(), BootstrapError> {
@@ -76,9 +79,11 @@ pub async fn run_mini(config: BootstrapConfig) -> Result<(), BootstrapError> {
     if let Some(task) = scheduler.as_mut() {
         drain("automation scheduler", task).await;
     }
-    // #730: a clean SIGTERM must not leave `running + in_progress`. The child
-    // close fails the in-flight prompt; turns still open after the bounded
-    // grace are settled as host-exited before the store closes.
+    // #730: with a writable state store a clean SIGTERM must not leave
+    // `running + in_progress`. The child close fails the in-flight prompt; turns
+    // still open after the bounded grace are settled as host-exited before the
+    // store closes. A stalled store can outlast that grace; the next startup
+    // settlement covers what was left.
     for report in local.shutdown_all_and_settle(SHUTDOWN_SETTLE_GRACE).await {
         if !report.complete {
             tracing::warn!(session_id = %report.session_id, report = report.report, "session stop is unconfirmed");

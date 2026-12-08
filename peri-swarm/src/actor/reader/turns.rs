@@ -26,7 +26,7 @@ impl ItemLog {
             payload["inputId"] = json!(input_id);
         }
         let item_id = input_id
-            .map(|input_id| crate::domain::official::user_item_id_for_input(input_id))
+            .map(crate::domain::official::user_item_id_for_input)
             .unwrap_or_else(ItemView::new_item_id);
         let seq = self
             .append_starting_item(

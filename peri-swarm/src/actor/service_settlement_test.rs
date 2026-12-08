@@ -142,3 +142,66 @@ async fn shutdown_settles_the_inflight_turn() {
         // transport the shutdown closed.
     }
 }
+
+/// A turn that finished but could not write its terminal is retried by the
+/// shutdown before the synthetic settlement. `host_exited` must never overwrite
+/// a completed outcome that is still owed to the store.
+#[tokio::test]
+async fn shutdown_writes_a_retained_terminal_before_settling_as_host_exited() {
+    let fixture = fixture(false).await;
+    let pending = accept_turn(&fixture).await;
+    let turn_id = pending.turn_id.clone();
+    let service = Arc::clone(&fixture.service);
+    let running = tokio::spawn(async move { service.run_pending_turn(pending).await });
+    let (prompt, params) = host_request(&fixture.server, "session/prompt").await;
+    let request_id = params["requestId"]
+        .as_str()
+        .expect("prompt names its turn request")
+        .to_owned();
+    // The model finished, but every bounded terminal write fails: the real
+    // outcome is retained in memory and the row stays `in_progress`.
+    fixture.store.fail_next_terminal_writes(3);
+    host_ok(&fixture.server, prompt, json!({ "stopReason": "end_turn" })).await;
+    // The prompt reply is not the terminal: `peri/agent_event_done` is.
+    fixture
+        .log
+        .ingest(
+            "peri/agent_event_done",
+            &json!({
+                "sessionId": LOGICAL_ID,
+                "stopReason": "end_turn",
+                "requestId": request_id,
+            }),
+        )
+        .await;
+    running.await.unwrap().unwrap();
+    let row = fixture
+        .store
+        .swarm_get_turn(LOGICAL_ID, &turn_id)
+        .await
+        .unwrap()
+        .expect("the opening row stays");
+    assert_eq!(row.status, TurnStatus::InProgress);
+
+    let reports = fixture
+        .service
+        .shutdown_all_and_settle(Duration::from_millis(250))
+        .await;
+    assert_eq!(reports.len(), 1);
+    let turn = fixture
+        .service
+        .get_turn(&logical_id(), &turn_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        turn.status, "completed",
+        "the retained terminal wins over host_exited"
+    );
+    let session = fixture
+        .store
+        .swarm_get_session(LOGICAL_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.state, SessionState::Idle);
+}

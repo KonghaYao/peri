@@ -368,17 +368,21 @@ curl -sS -o /tmp/ack.json -w '%{http_code}\n' \
 
 - `disposition` 的 wire 值只有 `inserted`（新受理）与 `existing`（同键同内容重放）；
   同键异内容在写回执之前就以 `409 input_conflict` 失败。
-- 回执只证明**受理**：响应前已持久化收据、用户 item 和一行 `queued` turn 预留。turn id 由
-  输入键派生（`turn_input_<inputId>`），执行开始时 `begin_turn` 把**同一行**提升为
+- 回执只证明**受理**：`inserted` 在响应前已持久化收据、用户 item 和一行 `queued` turn 预留。
+  turn id 由输入键派生（`turn_input_<inputId>`），执行开始时 `begin_turn` 把**同一行**提升为
   `in_progress`，不会出现第二行（`peri-swarm/src/actor/service/turns.rs` 的 `reserve_turn`、
-  `peri-swarm/src/actor/reader/turns.rs` 的 `begin_turn`）。因此 `202` 之后 `turns.list`
-  至少能看到这一行。
+  `peri-swarm/src/actor/reader/turns.rs` 的 `begin_turn`）。因此 `202 inserted` 且预留已持久化时，
+  `turns.list` 一定能看到这一行；预留写失败不会返回 `202`，而是 `503 queue_unavailable`（§9）。
+- `202 existing` 只是同键重放：不新增 item/turn，也不执行。若首次受理的预留写失败，收据已置
+  `failed`，同键重放**仍返回 `503 queue_unavailable`**（`details` 带
+  `operation=replay_failed_input`、`inputId`、`receipt=failed`），`turns.list` 中没有这一行；
+  公开 API 没有收据读接口，调用方必须直接换新键。若首次受理成功后宿主丢失，turn 行会以
+  `failed` tombstone 存在，重放 `202 existing` 不会补执行，同样要换新键
+  （[#731](https://github.com/KonghaYao/peri/issues/731)）。
 - `202` 不表示模型已收到输入：turn 在后台执行，模型输出与终态从 SSE 或 `turns` 读取。
   收据状态随执行推进：受理 `accepted`、开始执行 `handed_off`、开始前失败 `failed`
   （`peri-swarm/src/domain/input.rs` 的 `InputState`）。
-- 接受后宿主崩溃（或预留后未开始执行）：turn 停在 `queued`，恢复（§7.3）把它置 `failed`；
-  **同键重试仍返回 `existing`，不会补执行**（[#731](https://github.com/KonghaYao/peri/issues/731)）。
-  要重试必须换新键。
+- 接受后宿主崩溃（或预留后未开始执行）：turn 停在 `queued`，恢复（§7.3）把它置 `failed`。
 - 要观察本轮，**先开流再 POST**；`lastItemSeq` 已包含用户输入，不能用它开流补看本轮。
 - 可重试的**官方消息**必须在首次请求就带 `Idempotency-Key`，重试复用同一字节串。官方
   `events` 信封不接受 body `inputId`（`peri-swarm/src/http/request/events.rs` 的
@@ -563,12 +567,16 @@ Swarm 在 ACP `initialize` 中请求 `peri.tokenStats` 与 `peri.usageCoverage`�
 - **单进程 Mini 在启动时结算上一宿主留下的 turn**：开始服务前扫描 `state=running` 或存在
   open turn 的会话，统一置 `failed` + `idle`（`settle_ownerless_sessions`，只在 Mini 路径调用）。
   因此重启后的首次读取不再显示 `in_progress`（#730）。
-- **优雅退出也会结算**：`run_mini` 在停止 ACP host 后有界等待在途 turn 写终态，仍未结束的按
-  `host_exited` 结算，再关库（`shutdown_all_and_settle`）；干净 SIGTERM 不再留下
-  `running + in_progress`（#730）。
-- **`session.error`**：`status=failed` 的会话投影最近一次 `failed` turn 的 `message`，去掉控制
-  字符并截断到 512 字符；非 failed 会话仍为 `null`。`sessions.list` 同样投影（只对 failed 行做
-  一次单行查询）。
+- **优雅退出也会结算**：`run_mini` 在停止 ACP host 后有界等待在途 turn 写终态，先重试已保留的
+  待写终态（真实结果优先），仍未结束的按 `host_exited` 结算，再关库
+  （`shutdown_all_and_settle`）；状态库可写时，干净 SIGTERM 不留下 `running + in_progress`
+  （#730）。结算写受 store 预算约束，存储阻塞时退出可能超时且残留 open 行，由下次启动结算兜底
+  （`deploy/peri-swarm-mini/README.md`）。
+- **`session.error`**：`status=failed` 的会话投影最近一次 `failed` turn 的 `message`：控制字符
+  **替换为空格**（不是去掉），再截断到 512 字符。投影文本与 `turns.list` 的
+  `turn.error.message` 相同，除控制字符外不做额外脱敏；`sessions.list` 也会返回该字段，因此
+  provider 错误原文的可见范围从单 turn 扩大到会话列表。非 failed 会话仍为 `null`。
+  `sessions.list` 同样投影（只对 failed 行做一次单行查询）。
 - Cluster / Rivet 的 actor 语义不变：启动扫描只在 `run_mini` 调用；读取结算要求本进程拥有该
   runtime（活槽与内存 turn 为空是所有权证明）。
 
@@ -602,10 +610,11 @@ TypeScript 调用方需要类型扩展（见 §7.6 与 `examples/swarm-mini-ops`
 
 ### 7.3 恢复动作：必须用新键投递新输入
 
-同键重试只返回旧回执（`disposition:"existing"`），它在 `ensure_live` **之前**返回，不会
-恢复会话、不会结算旧 turn、也不会重新执行（`peri-swarm/src/actor/service/api.rs` 的
-`accept_input`）。即使旧 turn 后来已被结算为 `failed`，同键重投仍返回 `existing`——这是
-永久 tombstone，必须换新键。
+同键重试不会恢复会话、不会结算旧 turn、也不会重新执行：收据仍为 `accepted` 时返回旧回执
+（`disposition:"existing"`），并在 `ensure_live` **之前**返回（`peri-swarm/src/actor/service/api.rs`
+的 `accept_input`）；即使旧 turn 后来已被结算为 `failed`，这类收据仍是永久 tombstone。若收据
+本身是 `failed`（受理时预留写失败，或 turn 开始前失败），同键重放返回
+`503 queue_unavailable`（`details.receipt=failed`），同样不执行。两种情况都必须换新键。
 
 用**新的 `Idempotency-Key`**（或原生提交的新 `inputId`）向同一 `logicalId` 提交一次用户
 输入，才会触发 `ensure_live` → `attach_interrupted`
@@ -630,7 +639,8 @@ TypeScript 调用方需要类型扩展（见 §7.6 与 `examples/swarm-mini-ops`
 - 旧 turn `failed` **不代表没有答案**：assistant item 可能已完整落库。先读 `items` 再决定
   是否重问，避免重复付费调用。
 - 接受后、turn 开始前崩溃：`202` 已写入 `queued` turn 预留与 user item，但模型从未收到；
-  恢复把该行置 `failed`，同键重试不执行（#731）。要重试必须用新键。
+  恢复把该行置 `failed`，收据仍是 `accepted`，同键重试只得到 `existing`、不执行（#731）。
+  要重试必须用新键。
 - `session/resume` 可能先消费 durable EnsureProcessing MQ，产生没有 Swarm turn 的模型调用；
   其输出以恢复行 flush（`finish_recovered_root`）。
 - 边界：`work_state` 或旧 turn 结算写失败时整个恢复失败，输入不被受理并得到 502；
@@ -647,9 +657,9 @@ TypeScript 调用方需要类型扩展（见 §7.6 与 `examples/swarm-mini-ops`
 | 情形 | 是否执行 | 说明 |
 | --- | --- | --- |
 | 官方 `events` 信封未带 `Idempotency-Key` | **会** | 服务端每次生成一次性 `inputId`，重试即重复输入、重复 turn、重复调用 |
-| 同键、同内容 | 不会 | `202 existing`，返回原回执 |
+| 同键、同内容 | 不会 | 收据为 `accepted` 时 `202 existing`，为 `failed` 时 `503 queue_unavailable`；都不执行 |
 | 同键、异内容 | 不会 | `409 input_conflict`，在写回执前失败 |
-| 重启后同键 | 不会 | `existing`；但也**不会恢复**会话 |
+| 重启后同键 | 不会 | 收据未失败时 `existing`，失败收据为 `503`；但都**不会恢复**会话 |
 | 同会话、同正文、新键 | **会** | 没有正文去重：新 user item + 新 turn + 新调用 |
 | 新会话、同正文或同键 | **会** | 输入键按 `logicalId` 作用域派生，跨会话不去重 |
 | 新键恢复（§7.3） | 旧轮不再执行 | 但旧轮可能已产生部分模型调用（含已落库答案） |
@@ -666,13 +676,13 @@ TypeScript 调用方需要类型扩展（见 §7.6 与 `examples/swarm-mini-ops`
 | 输入键 | `inputId`（`Idempotency-Key`） | `202` 回执；item `payload.inputId`；`data[].id = itim_input_<inputId>` | 非 UUID 键经 `UUIDv5(logicalId + key)` 派生，按会话作用域；没有公开的收据读接口 |
 | 尝试序号 / 来源 / 原因 / 父 turn | 无 | — | 只能由调用方写进 `metadata`（字符串）并自建账本 |
 | 用量 | `usage.request_id`、`request_ids`、`model_calls`、`calls`、`coverage` | `turns.retrieve` / `turns.list` | 完成的 turn 可精确关联 provider request id；失败的 turn `usage` 可能为 `null` |
-| 错误 | `turn.error = {code, message}` | `turns.retrieve` | `session.error` 在 `status=failed` 时投影最近一次 failed turn 的 message（有界） |
+| 错误 | `turn.error = {code, message}` | `turns.retrieve` | `session.error` 在 `status=failed` 时投影最近一次 failed turn 的 message（控制字符替换为空格、512 字符上限） |
 
 同键 / 新键 / 新会话对照：
 
 | 操作 | 结果 |
 | --- | --- |
-| 同 `logicalId`、同键、同正文 | `202 existing`；不新增 item / turn / 模型调用 |
+| 同 `logicalId`、同键、同正文 | 收据为 `accepted` 时 `202 existing`，为 `failed` 时 `503 queue_unavailable`；都不新增 item / turn，也不调用模型 |
 | 同 `logicalId`、同键、异正文 | `409 input_conflict`（`details.inputId`）；不执行 |
 | 同 `logicalId`、新键、同正文 | `202 inserted`；新 user item + 新 turn + 新模型调用 |
 | 新 `logicalId`、同正文或同键 | 照常执行；服务端不跨会话去重 |
@@ -822,6 +832,7 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 | `upstream_unavailable` | 502 | 上游/宿主不可用；通常 `details.operation` 指明操作，但审批送达与创建恢复两条路径的**顶层** `details` 被整体替换、**顶层不出现 `operation`**（创建恢复的 `attach.details` / `spawn.details` 内仍可能带）。`session_resume_required` 表示持久 turn 仍开放，且当前调用方没有 runtime 能证明它无主（有 runtime 时先结算） | 不要盲重试；先看 `details.operation`，存在则按它处理（见下） |
 | `passthrough_disabled` | 404 | 直通未开启 | 不要重试；改用 Agents 路由 |
 | `registry_unavailable` | 503 | 注册表未接线 | 等待部署修复 |
+| `queue_unavailable` | 503 | 输入未进入会话队列：收据或 turn 预留守卫写库失败（`details.operation` 为 `put_input` / `reserve_turn`）、宿主入队 RPC 失败（`session/input/snapshot` / `enqueue` / `dispatch`），或失败收据的同键重放（`details.operation=replay_failed_input`）。预留失败与失败重放带 `inputId` 和 `receipt=failed`；取消重投失败带 `receipt=accepted` | 按 `details.receipt` 判断：`failed` 表示该输入永久失败，必须换新键；`accepted` 或无 `receipt` 的取消可原键重试 |
 | `required_action_settlement_failed` | 503 | 审批结算写库失败 | 原键重试 |
 | `sandbox_bridge_unavailable` | 503 | 沙箱服务缺失/不可达 | 先核环境状态再重试 |
 
@@ -829,6 +840,9 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 
 - `202` 只是受理。重试用**同一**输入键：官方 `events` 消息用同一 `Idempotency-Key`，原生
   提交还可用同一 `inputId`；同内容返回原回执，不会重复执行。
+- `503 queue_unavailable` 不是一律可原键重试：`details.receipt=failed`（预留失败或失败收据
+  重放）表示该输入永久失败、没有 turn 可补执行，必须换新键；只有取消重投（`receipt=accepted`）
+  与未写收据的取消（无 `receipt`）才保留原键语义。
 - 创建幂等键稳定的是 `logicalId`；对已空闲会话再次提交带初始输入的 create 可能发起新 turn。
   追问去重要用 events 的输入键。
 - SSE 断流或 `gap` 后，用最后一个**持久 item** 的 `seq` 重连，不要按 delta 数量推算。
@@ -901,7 +915,11 @@ provider/profile 的解析发生在配置加载与子宿主装配两处：前者
   `Profiles`。未知槽 warn 后被过滤，不会出现在 `/v1/models`；`POST /v1/chat/completions`
   对它返回 404 `model_not_found`。若 settings 只剩未知槽，直通启动失败并同时列出被忽略键与
   合法槽。`PERI_SWARM_SETTINGS_PATH` 与托管 Agent 的 settings 是两份来源时，仍需操作者保证
-  内容一致；解析规则本身已不再分叉。
+  内容一致；两边共用固定槽集合与未知槽过滤，但**直通仍要求每个已配置 profile 自带非空
+  `provider` 与 `model`**（`peri-swarm/src/http/openai.rs`）：只靠
+  `providers[].models.sonnet` 解析出模型、`profiles.sonnet` 没有 `model` 的配置，托管 Agent
+  解析器接受，直通却以 `profile sonnet must name a model` 拒绝启动。因此两边的槽位和过滤规则
+  相同，直通的可接受配置仍是子集。
 - **健康/认证通过 ≠ 推理可用**：`/healthz` 是常量 `{"status":"ok"}`，Bearer 门禁只校验部署
   密钥；创建会话也不做网络探测（不可达路由仍返回 `201`）。首个 turn 才真正调用模型，默认
   10 次指数退避（单次上限 32 s，`peri-model/src/runtime/retry.rs` 的 `RetryConfig`），期间
@@ -966,9 +984,10 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
   Mini 在启动时结算上一宿主的全部 `running` 会话与 open turn，优雅退出也会结算在途 turn
   （§7.1、#730、#732）。Cluster 中 actor 被卸载、且没有 runtime 可证明时，仍需新键输入恢复。
 - `202` 已持久化 `queued` turn 预留，`turns.list` 能区分“已受理未开始”与“执行中”；接受后
-  崩溃的输入仍从未投递，恢复把它置 `failed`，同键重试不会补执行（§5.1、#731）。
-- `session.error` 在 `status=failed` 时投影最近一次 failed turn 的 message（有界）；非 failed
-  会话为 `null`，细节仍在 `turn.error`。
+  崩溃的输入仍从未投递，恢复把它置 `failed`，同键重试不会补执行（失败收据则返回 503）；
+  要重试必须换新键（§5.1、#731）。
+- `session.error` 在 `status=failed` 时投影最近一次 failed turn 的 message（控制字符替换为空格、
+  截断到 512 字符）；非 failed 会话为 `null`，细节仍在 `turn.error`。
 - `sessions.retrieve` 的 `turn.requestId` / `startedAt` 仍是唯一“本进程正在执行”的活信号；
   `sessions.list` 不返回 `turn`，也不结算 open turn（只做 failed 错误的单行投影）。
 - 实时 delta 不落库，回放只有 turn 终止时的合并行；实时与回放的 delta `event_id` 不保证一致。

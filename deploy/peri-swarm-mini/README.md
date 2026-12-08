@@ -65,8 +65,12 @@ Mini 是单进程部署，状态库里的 `swarm_sessions.state=running` 和 ope
    message:"the host exited before the turn reached a terminal"}`），会话置 `idle`，然后才
    开始监听和接收请求。重启后的首次 `GET /v1/agents/sessions` 不再显示 `in_progress`。
 2. 收到 SIGTERM / Ctrl-C 后停止调度器与 ACP host，并**有界等待**在途 turn 自己写终态；
-   仍未结束的按同一 `host_exited` 规则结算，最后才关闭两个数据库。干净退出不再留下
-   `running + in_progress`。
+   先重试已保留的待写终态（真实结果优先），仍未结束的按同一 `host_exited` 规则结算，最后才
+   关闭两个数据库。**状态库可写时**，干净退出不留下 `running + in_progress`。
+
+等待只有 2 s 上限，结算写库仍受 store 每调用 20 s 预算约束：状态库被阻塞时进程可能明显超过
+2 s 才退出（实测约 40 s，且结算本身可能失败，退出后仍显示 `running + in_progress`）。这种
+残留由下一次启动的扫描结算兜底；不要因为退出慢就手工改库或删表。
 
 Vault 会话不参与启动扫描，仍由 Vault 的专用 stop/opening fence 与 `vault-drain` 负责。
 如果启动日志出现 `cannot settle turns left open by the previous mini host: ...`，进程会退出而
@@ -78,11 +82,12 @@ Vault 会话不参与启动扫描，仍由 Vault 的专用 stop/opening fence �
   为空时 `sessions.retrieve` / `turns.list` 会重试终态并结算无主 open turn（#732）。Mini 假定
   独占状态库；不要让两个 Mini 进程共用同一个 `PERI_SWARM_STATE_STORE`。
 - `turns.list` 出现 `queued` 行：`202` 已受理但执行尚未开始；宿主已退出时该行会在下次恢复
-  时变 `failed`，同键重试不会补执行，需换新 `Idempotency-Key`。
-- `status=failed` 的 `session.error` 现在带最近一次失败 turn 的 message（有界）；完整形状仍
-  看 `turns.retrieve` 的 `error`。
+  时变 `failed`，同键重试不会补执行（收据已 `failed` 时重放继续返回 `503 queue_unavailable`），
+  需换新 `Idempotency-Key`。
+- `status=failed` 的 `session.error` 现在带最近一次失败 turn 的 message（控制字符替换为空格、
+  截断到 512 字符）；完整形状仍看 `turns.retrieve` 的 `error`。
 - 终态写库短暂失败时进程不会丢终态：日志有 `swarm_terminal_write_pending`，下一次读取
-  （`sessions.retrieve` / `turns.list`）、取消或新输入会重试。
+  （`sessions.retrieve` / `turns.list`）、取消、新输入或优雅退出会重试。
 
 ### 接入多机执行池（herdr-compose）
 
