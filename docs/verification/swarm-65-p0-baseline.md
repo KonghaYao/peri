@@ -329,3 +329,69 @@ Cluster 此前只响应 SIGINT；现在 SIGTERM 进入同一 select 分支：记
    `Stores::open` 之前。
 4. 未合并两套启动函数，未引入单一 assembly；属 P1b2b。
 5. 未跑全量 E2E 与 `mise run check`。
+## 11. P1b2b：单启动函数与模式装配（2026-11-11）
+
+> 本节把 Mini 与 Cluster 的两套启动函数收敛为一个共享 runner。不实现 TaskSet 监督（P1b3）
+> 与 Mini advisory lock（P1b4）；`main.rs`、`run`、公开入口签名均未改。
+
+### 11.1 改动
+
+1. 新增 [`bootstrap/launch.rs`](../../peri-swarm/src/bootstrap/launch.rs)：
+   `LaunchMode { Mini, Cluster(full) }`、`LaunchEnv`（full 构建携带可选 telemetry）、
+   `run_process` 与可注入停止信号的 `run_until`；共享顺序与清理都在此处。
+2. 新增 [`bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs)：
+   `Assembly { service, tasks, host_stop }`、`assemble_mini` / `assemble_cluster`（full）、
+   `SessionHostStop` 端口与 Mini 的 `AcpSwarmService::shutdown_all` 适配。具体 ACP/Rivet
+   类型只出现在此模块，runner 不引用。
+3. `run_mini` / `run_with_telemetry` 只做参数转换；Mini 的 `AcpSwarmService`、Cluster 的
+   `StaticDeployment`/`RivetSwarmService`/registry 构造保持原样。
+4. 未改 service/actor/deployment 签名、Cargo feature、依赖、HTTP/SSE、存储或配置契约。
+
+### 11.2 共享顺序
+
+1. 非 loopback 警告。
+2. Cluster：解析 Rivet token、打印配置、外部 engine preflight；Mini 跳过。
+3. Vault runtime。
+4. bind（端口冲突仍先于任何 store）。
+5. `Stores::open`（Mini lock 预留位置）。
+6. 模式装配：Mini 构造 ACP 服务；Cluster 安装 deployment、构造 Rivet 服务与 registry 任务。
+7. AppState（registry/Vault/passthrough/telemetry）→ `build_router`。
+8. 启动 gateway、模式任务、scheduler、allocator trim。
+9. 打印实际 bound 地址；等待信号或任一 server task 结束。
+10. cancel → drain server/mode 任务与 scheduler → `hosts.stop_all`（Mini）→ drain trim →
+    `Stores::close`。
+
+### 11.3 行为差异
+
+1. Mini 现在也打印非 loopback 警告；原先只有 Cluster 打印。
+2. Mini 新增周期 allocator trim（600s）；`trim_allocator` 不再受 `full` feature 限制。
+3. Mini 清理顺序变为 gateway drain → scheduler drain → `shutdown_all` → trim drain →
+   close。原先为 scheduler drain → `shutdown_all` → gateway drain；host stop 前网关已停止
+   接受/排空请求。Cluster 的 scheduler 与 trim drain 顺序互换，语义不变。
+4. Mini 监听日志使用实际 bound 地址（配置端口为 `0` 时与旧日志不同），并新增
+   `shutdown signal received`。
+5. Cluster 的 gateway/scheduler 使用本次启动打开的 `Stores`；若同一进程已安装另一
+   deployment（仅嵌入式/测试可能），actor 服务使用首次安装的状态库，而网关使用本次库。
+   正常进程只启动一次，两者相同。
+6. `/healthz` 与路由构造未变；Mini 调用 `with_optional_telemetry(None)` 与旧默认等价。
+
+### 11.4 测试与检查
+
+新增 `bootstrap::launch::tests`：fake `SessionHostStop` 调用一次、`wait_any` 的完成槽位
+与错误通道、空模式任务保持 pending、trim 任务随 cancel 退出、plain env 无 telemetry。
+
+| 命令 | 真实结果 |
+| --- | --- |
+| `fmt --check -p peri-swarm` / `git diff --check` | 通过（exit 0） |
+| `check --locked -p peri-swarm --features full --lib --bins` | 通过 |
+| `check --locked -p peri-swarm --no-default-features --lib --bins` | 通过 |
+| `test --locked -p peri-swarm --lib -- bootstrap` | `60 passed; 0 failed; 765 filtered out` |
+| 同上 `--no-default-features` | `56 passed; 0 failed; 738 filtered out` |
+| `clippy -p peri-swarm ... --no-deps -- -D warnings`（两种 feature） | 通过 |
+
+### 11.5 未验证与后续
+
+1. 未用真实 PostgreSQL/Rivet 验证成功启动、信号排空与 Vault 顺序；本 worktree 未备双库与
+   Engine。bind 冲突路径仍由既有 Mini/Cluster 用例覆盖。
+2. TaskSet 监督属 P1b3；Mini advisory lock 属 P1b4，保留注释位置，未实现。
+3. 未跑全量 E2E 与 `mise run check`。

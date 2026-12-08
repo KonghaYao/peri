@@ -1,71 +1,11 @@
 //! Single-process Swarm hosting through the same API and ACP service.
+//!
+//! Mini differs from Cluster only in the assembly it contributes; the process
+//! order lives in [`super::launch`].
 
-use std::sync::Arc;
-
-use tokio_util::sync::CancellationToken;
-
-use super::tasks::{drain, task_end};
-use super::{signal, stores, vaults, BootstrapConfig, BootstrapError};
-use crate::actor::AcpSwarmService;
-use crate::http::{build_router, AppState};
-use crate::service::SwarmService;
-use crate::store::SwarmStore;
+use super::launch::{self, LaunchEnv, LaunchMode};
+use super::{BootstrapConfig, BootstrapError};
 
 pub async fn run_mini(config: BootstrapConfig) -> Result<(), BootstrapError> {
-    // Same startup order as the full entry: Vault runtime, then the address,
-    // then the stores. A Vault failure therefore precedes bind; a bind conflict
-    // leaves no store open.
-    let (vault_runtime, gateway_tls) = vaults::runtime_config(&config).await?;
-    let (listener, _bound) = super::bind_listener(config.bind_addr).await?;
-    let stores = stores::Stores::open(&config).await?;
-    let store: Arc<dyn SwarmStore> = stores.state.clone();
-    let local = Arc::new(AcpSwarmService::new_with_session_resources(
-        store.clone(),
-        config.actor_config(vault_runtime),
-        Some(Arc::clone(&stores.resources)),
-    ));
-    let service: Arc<dyn SwarmService> = local.clone();
-    let swarm_config = Arc::new(config.swarm_config());
-    let mut state = AppState::new(service.clone(), swarm_config.clone())
-        .with_registry(store.clone())
-        .with_vaults(Arc::new(crate::vaults::VaultService::new(
-            store.clone(),
-            config.vaults.key().cloned(),
-        )));
-    if let Some(passthrough) = config.openai_passthrough {
-        state = state.with_openai_passthrough(passthrough);
-    }
-    let shutdown = CancellationToken::new();
-    let mut gateway = tokio::spawn(vaults::serve_gateway(
-        listener,
-        build_router(state),
-        gateway_tls,
-        shutdown.clone(),
-    ));
-    let mut scheduler = swarm_config
-        .automations
-        .enabled
-        .then(|| crate::scheduler::spawn(service, store, swarm_config, shutdown.clone()));
-    tracing::info!(addr = %config.bind_addr, "peri-swarm mini gateway is listening");
-    let mut completed = false;
-    let outcome = tokio::select! {
-        result = &mut gateway => {
-            completed = true;
-            Err(BootstrapError::Gateway(task_end("swarm mini gateway", result)))
-        }
-        result = signal::shutdown_signal() => result.map_err(signal::signal_error),
-    };
-    shutdown.cancel();
-    if let Some(task) = scheduler.as_mut() {
-        drain("automation scheduler", task).await;
-    }
-    for report in local.shutdown_all().await {
-        if !report.complete {
-            tracing::warn!(session_id = %report.session_id, report = report.report, "session stop is unconfirmed");
-        }
-    }
-    if !completed {
-        drain("swarm mini gateway", &mut gateway).await;
-    }
-    stores.close(outcome).await
+    launch::run_process(config, LaunchMode::Mini, LaunchEnv::plain()).await
 }
