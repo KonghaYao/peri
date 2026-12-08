@@ -374,6 +374,9 @@ fn completed_text(events: &TurnEvents) -> Vec<(String, String)> {
 #[path = "actor_runtime/messaging.rs"]
 mod messaging;
 
+#[path = "swarm_p3_host_replacement_test.rs"]
+mod swarm_p3_host_replacement_test;
+
 // ── interrupted create: the row is written before the Peri session ─────────
 
 /// Poll `turns.list` until the host's terminal is visible.

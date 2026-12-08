@@ -37,6 +37,8 @@ mod abort_tests;
 mod admission_tests;
 #[path = "service_cancel_test.rs"]
 mod cancel_tests;
+#[path = "service_control_test.rs"]
+mod control_tests;
 #[path = "service_settlement_test.rs"]
 mod settlement_tests;
 #[path = "service_subscription_test.rs"]
@@ -556,11 +558,11 @@ async fn open_turn(runtime: &SessionRuntime, request_id: &str, turn_id: &str) {
         .begin_turn(request_id, turn_id)
         .await
         .expect("turn opens");
-    runtime.turn.send_replace(Some(TurnSlot {
+    runtime.gate.publish(TurnSlot {
         request_id: request_id.to_owned(),
         started_at: "2026-11-24T00:00:00Z".to_owned(),
         steer_holds: Vec::new(),
-    }));
+    });
 }
 
 async fn close_first_turn(runtime: &SessionRuntime) {
@@ -569,7 +571,7 @@ async fn close_first_turn(runtime: &SessionRuntime) {
         .finish_turn("req-1", TurnOutcome::Completed("end_turn".to_owned()))
         .await;
     assert!(runtime.log.active_turn().is_none());
-    runtime.turn.send_replace(None);
+    runtime.gate.clear();
 }
 
 async fn bounded<T>(future: impl Future<Output = T>, reason: &str) -> T {
@@ -745,7 +747,7 @@ fn concurrent_steers_dispatch_in_call_order() {
             assert!(u1.as_mut().now_or_never().is_none());
         }
         wait_for_steer_lock(&runtime).await;
-        let caller_locked_first = runtime.steer.try_lock().is_err();
+        let caller_locked_first = runtime.gate.steer().try_lock().is_err();
         let u2 = spawn_steer(&service, steer_submission("u2", "second"));
         wait_for_steer_lock(&runtime).await;
 
@@ -765,7 +767,7 @@ fn concurrent_steers_dispatch_in_call_order() {
 
         let (dispatch, enqueued, dispatched) = reach_dispatch(&server).await;
         assert!(
-            runtime.steer.try_lock().is_err(),
+            runtime.gate.steer().try_lock().is_err(),
             "u1 handoff still holds the steer lock at dispatch"
         );
         enqueue_order.push(enqueued);
@@ -892,7 +894,11 @@ async fn aborting_after_handoff_still_rolls_back_a_dispatch_error() {
     abort_accept(accepting).await;
     reject_dispatch(&server, dispatch).await;
     // 下一个持锁者只能在独立任务完成派发失败处理之后到达。
-    let _done = bounded(runtime.steer.lock(), "detached handoff releases steer").await;
+    let _done = bounded(
+        runtime.gate.steer().lock(),
+        "detached handoff releases steer",
+    )
+    .await;
     assert!(
         !runtime.log.steer_pending(),
         "dispatch failure must release the unresolved generation even without a caller"
@@ -919,11 +925,11 @@ async fn aborting_before_steer_handoff_leaves_no_trace_and_can_retry() {
         ..
     } = fixture(false).await;
     open_turn(&runtime, "req-1", "turn_1").await;
-    let guard = runtime.steer.lock().await;
+    let guard = runtime.gate.steer().lock().await;
     let submission = steer_submission("u1", "first");
     let accepting = spawn_steer(&service, submission.clone());
     wait_for_steer_lock(&runtime).await;
-    assert!(runtime.admission.try_lock().is_ok());
+    assert!(runtime.gate.admission().try_lock().is_ok());
     abort_accept(accepting).await;
     drop(guard);
     assert_unwritten(&store, "u1").await;
@@ -960,10 +966,10 @@ async fn aborting_after_steer_handoff_still_dispatches_and_continues_the_turn() 
     let (snapshot, _) = host_request(&server, "session/input/snapshot").await;
     assert_written(&store, &submission).await;
     assert!(runtime.log.steer_pending());
-    assert!(runtime.steer.try_lock().is_err());
+    assert!(runtime.gate.steer().try_lock().is_err());
     abort_accept(accepting).await;
     assert!(
-        runtime.steer.try_lock().is_err(),
+        runtime.gate.steer().try_lock().is_err(),
         "the caller no longer owns the guard"
     );
 
@@ -972,7 +978,7 @@ async fn aborting_after_steer_handoff_still_dispatches_and_continues_the_turn() 
     assert_eq!(enqueued, "u1");
     assert_eq!(dispatched, "u1");
     host_ok(&server, dispatch, json!({ "ok": true })).await;
-    let _done = bounded(runtime.steer.lock(), "detached handoff finishes").await;
+    let _done = bounded(runtime.gate.steer().lock(), "detached handoff finishes").await;
     assert_written(&store, &submission).await;
     assert_eq!(runtime.log.steer_generation(), 1);
     finish_steered_turn(&runtime).await;

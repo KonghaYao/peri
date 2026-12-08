@@ -5,7 +5,6 @@
 //! 第二条用户条目或重新发送输入（D1/D5）。任务在 `admission` 释放之后才 handoff，
 //! 否则执行者 claim 时的准入会与提交互相等待。
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -38,7 +37,6 @@ pub(crate) struct CommitJob {
     store: Arc<dyn SwarmStore>,
     actor_stop: CancellationToken,
     handoff: Arc<dyn TurnHandoff>,
-    accepted_cancels: Arc<Mutex<HashMap<String, String>>>,
     prepared: PreparedInput,
     _inflight: InflightGuard,
     /// Keeps the host generation "active" for the whole commit window (P4).
@@ -50,7 +48,6 @@ impl CommitJob {
         store: Arc<dyn SwarmStore>,
         actor_stop: CancellationToken,
         handoff: Arc<dyn TurnHandoff>,
-        accepted_cancels: Arc<Mutex<HashMap<String, String>>>,
         prepared: PreparedInput,
         inflight: InflightGuard,
         activity: Option<ActivityLease>,
@@ -59,7 +56,6 @@ impl CommitJob {
             store,
             actor_stop,
             handoff,
-            accepted_cancels,
             prepared,
             _inflight: inflight,
             _activity: activity,
@@ -71,7 +67,6 @@ impl CommitJob {
             store,
             actor_stop,
             handoff,
-            accepted_cancels,
             mut prepared,
             _inflight,
             _activity,
@@ -85,15 +80,13 @@ impl CommitJob {
             prepared.vault.as_ref(),
         )
         .await?;
-        if let Some(target) = prepared.cancel_target.as_deref() {
-            if let Some(runtime) = prepared.runtime.as_ref() {
-                note_cancel_target(
-                    &accepted_cancels,
-                    runtime,
-                    &prepared.submission.input_id,
-                    target,
-                );
-            }
+        // 取消收据属于受理它的宿主代次：目标已被替换时 note 只清理旧条目。
+        if let (Some(target), Some(runtime)) =
+            (prepared.cancel_target.as_deref(), prepared.runtime.as_ref())
+        {
+            runtime
+                .gate
+                .note_cancel(&prepared.submission.input_id, target);
         }
         if disposition == Disposition::Existing {
             drop(prepared.admission.take());
@@ -303,23 +296,4 @@ pub(crate) fn is_inflight(set: &Mutex<HashSet<String>>, logical_id: &str, input_
 
 pub(crate) fn inflight_key(logical_id: &str, input_id: &str) -> String {
     format!("{logical_id}\u{0}{input_id}")
-}
-
-fn note_cancel_target(
-    map: &Arc<Mutex<HashMap<String, String>>>,
-    runtime: &SessionRuntime,
-    input_id: &str,
-    target: &str,
-) {
-    let live = runtime
-        .turn
-        .borrow()
-        .as_ref()
-        .is_some_and(|slot| slot.request_id == target);
-    let mut cancels = map.lock();
-    if live {
-        cancels.insert(input_id.to_owned(), target.to_owned());
-    } else {
-        cancels.remove(input_id);
-    }
 }

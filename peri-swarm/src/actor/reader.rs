@@ -37,7 +37,7 @@
 //! open until that run terminates (`design §2.5` input/append path).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -556,6 +556,9 @@ impl LogState {
 }
 
 /// Persisted per-session item log shared by the reader, the gateway and SSE.
+///
+/// One instance belongs to one host generation; [`ItemLog::retire`] closes it
+/// for late notifications while the session hub may stay open.
 pub struct ItemLog {
     logical_id: String,
     store: Arc<dyn SwarmStore>,
@@ -576,6 +579,8 @@ pub struct ItemLog {
     /// Current/tombstoned approvals. Loaded once per actor generation: a
     /// restarted actor mints a fresh registry, so old public ids die with it.
     approvals: Mutex<ApprovalState>,
+    /// 宿主代次已退役：迟到通知不得再写库或广播到（可能被保留的）hub。
+    retired: AtomicBool,
 }
 
 /// Maximum settled receipts kept for duplicate-answer detection. Keys are
@@ -627,7 +632,20 @@ impl ItemLog {
             active_watch,
             declarations: Vec::new(),
             approvals: Mutex::new(ApprovalState::default()),
+            retired: AtomicBool::new(false),
         }
+    }
+
+    /// 标记旧宿主代次的日志退役。之后的 append/ingest/broadcast 全部丢弃。
+    ///
+    /// 调用方必须先完成审批结算：结算行仍要经这个日志写入。
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 
     /// Attach the session's declared approval bindings.
@@ -734,6 +752,14 @@ impl ItemLog {
     /// chunk. A non-item projection flushes the staged run first: turn state and
     /// item order must stay exactly as the host emitted them.
     pub async fn ingest_batch(&self, messages: Vec<(String, Value)>) {
+        if self.is_retired() {
+            tracing::debug!(
+                logical_id = %self.logical_id,
+                dropped = messages.len(),
+                "dropping host notifications for a retired item log"
+            );
+            return;
+        }
         let mut staged = StagedItems::default();
         for (method, params) in messages {
             let projected = projection::project(&method, &params);

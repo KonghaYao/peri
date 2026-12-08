@@ -86,8 +86,10 @@ impl AcpSwarmService {
         created
     }
 
-    /// End the key's current stream generation (delete, sleep, host replaced).
+    /// End the key's current stream generation (delete, sleep, process exit).
     ///
+    /// A host replacement keeps the hub: the next `ItemLog` uses the same
+    /// sender and tail, so a subscriber follows the new generation.
     /// Subscribers see one terminal `gap` (with `reason`) and EOF on their next
     /// poll instead of waiting for every writer clone of the broadcast sender to
     /// be dropped.

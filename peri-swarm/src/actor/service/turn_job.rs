@@ -2,8 +2,8 @@
 //!
 //! 任务只持有执行所需的句柄（store、停止令牌、runtime、文本、turn 身份），
 //! 不持有服务对象的借用，因此可以从受管任务或 Rivet `wait_until` 中运行。
-//! `claim_turn` 的持久 CAS 与内存 slot 发布在同一准入内完成，loser 不 prompt、
-//! 不写第二条终态。
+//! `claim_turn` 的持久 CAS 与内存 slot 发布在同一个 `TurnGate.admission` 内
+//! 完成（与取消串行），loser 不 prompt、不写第二条终态。
 
 use std::sync::Arc;
 
@@ -132,7 +132,7 @@ impl TurnJob {
         let request_id = Uuid::now_v7().to_string();
         let started_at = peri_time::now_utc_rfc3339();
         {
-            let _admission = runtime.admission.lock().await;
+            let _admission = runtime.gate.admission().lock().await;
             if require_reservation {
                 let started_unix = crate::domain::official::unix_now();
                 match store
@@ -182,11 +182,11 @@ impl TurnJob {
                 .await;
                 return Err(SwarmError::turn_in_progress());
             }
-            runtime.turn.send_replace(Some(TurnSlot {
+            runtime.gate.publish(TurnSlot {
                 request_id: request_id.clone(),
                 started_at,
                 steer_holds: Vec::new(),
-            }));
+            });
         }
         // From here on the lease is the only writer of the slot terminal.
         let mut lease = TurnLease {

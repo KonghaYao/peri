@@ -150,7 +150,7 @@ impl AcpSwarmService {
         self.settle_unstarted_turns(logical_id).await?;
         runtime.ready_for_input().await?;
         let prepared = {
-            let admission = Arc::clone(&runtime.admission).lock_owned().await;
+            let admission = Arc::clone(runtime.gate.admission()).lock_owned().await;
             // Same rule as `accept_input`: a running turn owns the session.
             if runtime.is_running() {
                 return Err(SwarmError::turn_in_progress());
@@ -322,6 +322,10 @@ impl AcpSwarmService {
         let runtime = self
             .slot_for(logical_id)
             .ok_or_else(|| SwarmError::required_action_settled(request_id, "actor_lost"))?;
+        // 审批属于产生它的宿主代次：旧 runtime 已被替换时不得把答案送进新
+        // log 的 turn；新 log 也不会认识旧 request id。
+        self.require_current_runtime(logical_id, &runtime)
+            .map_err(|_| SwarmError::required_action_settled(request_id, "actor_lost"))?;
         match runtime
             .log
             .claim_approval(request_id, input_id.clone())
@@ -388,7 +392,11 @@ impl AcpSwarmService {
     /// `expected`), and wait for it to leave the slot.
     ///
     /// `expected = Some(request_id)` makes a stale cancel a no-op: it does not
-    /// reach the host and therefore cannot stop a later turn.
+    /// reach the host and therefore cannot stop a later turn. With no running
+    /// slot and no expected target, the accepted-but-unstarted turn is closed
+    /// as `cancelled` under the same gate admission `claim_turn` uses, so a
+    /// queued runner either claims first or observes `Finished(Cancelled)` and
+    /// never prompts.
     pub async fn cancel_turn(
         &self,
         logical_id: &LogicalId,
@@ -397,13 +405,10 @@ impl AcpSwarmService {
         self.ensure_key(logical_id.as_str())?;
         let runtime = self.runtime(logical_id)?;
         let active = {
-            let _admission = runtime.admission.lock().await;
-            let receiver = runtime.turn.subscribe();
-            let Some(slot) = receiver.borrow().clone() else {
-                // No runner has claimed the accepted turn yet: close its queued
-                // reservation so a later `claim_turn` sees `Finished(Cancelled)`
-                // and never prompts. A cancel bound to an older target must not
-                // touch a different accepted turn.
+            let _admission = runtime.gate.admission().lock().await;
+            let Some(slot) = runtime.gate.slot() else {
+                // A cancel bound to an older target must not touch a different
+                // accepted turn.
                 if expected.is_none() {
                     if let Some(turn_id) = runtime.log.accepted_turn_id() {
                         runtime.log.cancel_unstarted_turn(&turn_id).await;
@@ -424,17 +429,11 @@ impl AcpSwarmService {
         // Wait for *this* turn to leave the slot. A new turn cannot occupy it
         // before that happens, and the predicate also releases us if the slot
         // was already taken by a newer turn.
-        let mut receiver = runtime.turn.subscribe();
-        let waited = tokio::time::timeout(
-            cancel_settle_wait(),
-            receiver.wait_for(|slot| {
-                slot.as_ref()
-                    .map(|slot| slot.request_id.as_str())
-                    .is_none_or(|running| running != active.as_str())
-            }),
-        )
-        .await;
-        if waited.is_err() {
+        if !runtime
+            .gate
+            .wait_closed(&active, cancel_settle_wait())
+            .await
+        {
             tracing::warn!(
                 logical_id = logical_id.as_str(),
                 request_id = %active,
@@ -460,26 +459,22 @@ impl AcpSwarmService {
         logical_id: &LogicalId,
         input_id: &str,
     ) -> Result<(), SwarmError> {
-        let Some(target) = self.accepted_cancels.lock().get(input_id).cloned() else {
+        let Some(runtime) = self.slot_for(logical_id) else {
             return Ok(());
         };
-        if self.live_slot_request(logical_id).as_deref() != Some(target.as_str()) {
-            self.accepted_cancels.lock().remove(input_id);
+        let Some(target) = runtime.gate.cancel_target(input_id) else {
+            return Ok(());
+        };
+        if !runtime.gate.is_current(&target) {
+            runtime.gate.forget_cancel(input_id);
             return Ok(());
         }
         self.cancel_turn(logical_id, Some(&target))
             .await
             .map_err(cancel_redelivery_failure)?;
-        if self.live_slot_request(logical_id).as_deref() != Some(target.as_str()) {
-            self.accepted_cancels.lock().remove(input_id);
+        if !runtime.gate.is_current(&target) {
+            runtime.gate.forget_cancel(input_id);
         }
         Ok(())
-    }
-
-    /// The request id currently holding the turn slot, if a live runtime has one.
-    pub(super) fn live_slot_request(&self, logical_id: &LogicalId) -> Option<String> {
-        let runtime = self.slot_for(logical_id)?;
-        let slot = runtime.turn.borrow().clone();
-        slot.map(|slot| slot.request_id)
     }
 }

@@ -75,7 +75,7 @@ async fn dropped_turn_future_settles_a_partially_opened_turn() {
     let turn_id = pending.clone();
     let handoff = Arc::clone(&fixture.handoff);
     let guard = fixture.log.lock_seq_for_test().await;
-    let mut slot = fixture.runtime.turn.subscribe();
+    let mut slot = fixture.runtime.gate.subscribe();
     let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
     drop(
         bounded(slot.wait_for(Option::is_some), "turn 占用 slot")

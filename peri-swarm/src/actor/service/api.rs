@@ -61,7 +61,7 @@ impl SessionCommands for AcpSwarmService {
         // the check and the update.
         let runtime = self.slot_for(logical_id);
         let _admission = match runtime.as_ref() {
-            Some(runtime) => Some(runtime.admission.lock().await),
+            Some(runtime) => Some(runtime.gate.admission().lock().await),
             None => None,
         };
         if let Some(error) = runtime
@@ -111,15 +111,16 @@ impl SessionCommands for AcpSwarmService {
             // `model` and `mcpServers` are fixed at `session/new`; keep the
             // stored row as the authority and let the next interaction
             // reattach with the new values. Keeping the old host would report a
-            // configuration the next turn does not use.
-            if let Some(shutdown) = self.shutdown(logical_id).await {
+            // configuration the next turn does not use. The hub is retained:
+            // subscribers follow the replacement unless the next attach fails
+            // or the session is removed (S3 gap semantics).
+            if let Some(shutdown) = self.shutdown_for_replacement(logical_id).await {
                 tracing::info!(
                     logical_id = logical_id.as_str(),
                     report = shutdown.report,
-                    "swarm host restarted after a session update"
+                    "swarm host replaced after a session update"
                 );
             }
-            self.end_hub(logical_id.as_str(), GapReason::HostGone);
         }
         // The final projection runs the read-side reconciliation, which needs
         // this session's admission itself. All mutation checks are done, so the
@@ -137,7 +138,7 @@ impl SessionCommands for AcpSwarmService {
         let row = self.require_row(logical_id).await?;
         let runtime = self.slot_for(logical_id);
         let _admission = match runtime.as_ref() {
-            Some(runtime) => Some(runtime.admission.lock().await),
+            Some(runtime) => Some(runtime.gate.admission().lock().await),
             None => None,
         };
         if let Some(error) = runtime
@@ -468,16 +469,14 @@ impl AcpSwarmService {
             return Err(SwarmError::upstream_unavailable("session_resume_required"));
         }
         let mut admission = match &runtime {
-            Some(runtime) => Some(Arc::clone(&runtime.admission).lock_owned().await),
+            Some(runtime) => Some(Arc::clone(runtime.gate.admission()).lock_owned().await),
             None => None,
         };
         if let Some(admitted) = &runtime {
             self.require_current_runtime(logical_id, admitted)?;
         }
         // 在 admission 内只读一次 slot；旧 turn 可以不取 admission 就清理 slot。
-        let admitted_slot = runtime
-            .as_ref()
-            .and_then(|runtime| runtime.turn.borrow().clone());
+        let admitted_slot = runtime.as_ref().and_then(|runtime| runtime.gate.slot());
         if submission.kind == InputKind::User {
             let runtime = runtime.as_ref().expect("user input attached a host");
             if let Some(slot) = admitted_slot
@@ -488,7 +487,8 @@ impl AcpSwarmService {
                 #[cfg(test)]
                 runtime.steer_waiting.notify_one();
                 // 在调用方排队，不能让 spawn 调度重排取锁顺序。
-                let guard = Arc::clone(&runtime.steer).lock_owned().await;
+                let guard = Arc::clone(runtime.gate.steer()).lock_owned().await;
+                let activity = self.handoff.begin_activity();
                 let handle = {
                     let store = Arc::clone(&self.store);
                     let runtime = Arc::clone(runtime);
@@ -497,9 +497,11 @@ impl AcpSwarmService {
                     let fingerprint = fingerprint.clone();
                     let admitted_turn = slot.request_id.clone();
                     let inflight = Arc::clone(&self.inflight_commits);
-                    tokio::spawn(async move {
-                        // 丢弃 JoinHandle 不会取消任务；guard 随任务保留至派发或回滚结束。
+                    // 登记到受管任务并持有活动凭证：调用方的 HTTP future 被
+                    // 丢弃时，已开始的 steer 仍完成派发或回滚。
+                    self.tasks.spawn(async move {
                         let _steer = guard;
+                        let _activity = activity;
                         Self::handoff_steer(
                             store.as_ref(),
                             &runtime,
@@ -523,7 +525,7 @@ impl AcpSwarmService {
                     return Ok(outcome);
                 }
                 // NoTurn：任务已经释放 steer，回退必须重新获得普通 turn 的准入权。
-                admission = Some(Arc::clone(&runtime.admission).lock_owned().await);
+                admission = Some(Arc::clone(runtime.gate.admission()).lock_owned().await);
                 self.require_current_runtime(logical_id, runtime)?;
                 if runtime.is_running() || runtime.log.has_open_turn() {
                     return Self::existing_input(

@@ -97,7 +97,7 @@ impl AcpSwarmService {
         // without the lock could settle that reservation as failed and a later
         // `begin_turn` would flip it back to in_progress, exposing a
         // `failed → in_progress` sequence to pollers.
-        let _admission = runtime.admission.lock().await;
+        let _admission = runtime.gate.admission().lock().await;
         if runtime.is_running() || runtime.log.has_open_turn() {
             return Ok(0);
         }

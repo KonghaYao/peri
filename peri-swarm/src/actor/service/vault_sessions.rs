@@ -99,7 +99,7 @@ impl AcpSwarmService {
     ) -> Result<bool, SwarmError> {
         self.require_vault_owner(row).await?;
         if let Some(runtime) = current {
-            let _admission = runtime.admission.lock().await;
+            let _admission = runtime.gate.admission().lock().await;
             if runtime
                 .vault
                 .as_ref()
@@ -422,7 +422,7 @@ impl AcpSwarmService {
         for id in ids {
             let runtime = self.slot_for_key(&id);
             let _admission = match &runtime {
-                Some(runtime) => Some(runtime.admission.lock().await),
+                Some(runtime) => Some(runtime.gate.admission().lock().await),
                 None => None,
             };
             if let Some(live) = runtime.as_ref().and_then(|runtime| runtime.vault.as_ref()) {
@@ -486,13 +486,7 @@ impl SessionRuntime {
     }
 
     pub(super) fn retain_steer_hold(&self, request_id: &str, hold: Arc<VaultHold>) {
-        self.turn.send_if_modified(|slot| {
-            let Some(slot) = slot.as_mut().filter(|slot| slot.request_id == request_id) else {
-                return false;
-            };
-            slot.steer_holds.push(hold);
-            true
-        });
+        self.gate.retain_steer_hold(request_id, hold);
     }
 
     pub(super) async fn wait_vault_loss(&self) {

@@ -44,7 +44,7 @@ async fn a_failed_terminal_write_is_retried_before_the_next_read() {
     assert!(!fixture.log.has_open_turn(), "the in-memory turn is closed");
 
     // The lease would clear the slot after `run_turn`; the test owns it here.
-    fixture.runtime.turn.send_replace(None);
+    fixture.runtime.gate.clear();
     let view = fixture.service.get_session(&logical_id()).await.unwrap();
     assert_eq!(view.status, SessionStatus::Idle);
     assert_eq!(view.state, SessionState::Idle);
@@ -68,7 +68,7 @@ async fn the_next_input_retries_a_failed_terminal_before_opening_a_new_turn() {
         .log
         .finish_turn("req-1", TurnOutcome::Completed("end_turn".to_owned()))
         .await;
-    fixture.runtime.turn.send_replace(None);
+    fixture.runtime.gate.clear();
 
     let mut input = steer_submission("after-failed-terminal", "next request");
     input.mode = InputMode::Turn;
@@ -205,7 +205,7 @@ async fn a_running_turn_is_never_settled_by_a_read() {
 async fn reconciliation_waits_for_an_acceptance_in_admission() {
     let fixture = fixture(false).await;
     let turn_id = "turn_input_raced";
-    let admission = fixture.runtime.admission.lock().await;
+    let admission = fixture.runtime.gate.admission().lock().await;
     fixture
         .store
         .swarm_upsert_turn(SwarmTurnRow {

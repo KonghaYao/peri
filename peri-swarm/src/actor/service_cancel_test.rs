@@ -12,23 +12,23 @@ fn cancel_submission(input_id: &str) -> InputSubmission {
     control
 }
 
-fn running(request_id: &str) -> Option<TurnSlot> {
-    Some(TurnSlot {
+fn running(request_id: &str) -> TurnSlot {
+    TurnSlot {
         request_id: request_id.to_owned(),
         started_at: "2026-01-01T00:00:00Z".to_owned(),
         steer_holds: Vec::new(),
-    })
+    }
 }
 
 #[tokio::test]
 async fn cancel_sends_acp_notification_and_the_terminal_settles_pending_approvals() {
     let fixture = fixture(false).await;
     let approval_id = pending_approval(&fixture).await;
-    fixture.runtime.turn.send_replace(Some(TurnSlot {
+    fixture.runtime.gate.publish(TurnSlot {
         request_id: "prompt-1".to_owned(),
         started_at: "2026-01-01T00:00:00Z".to_owned(),
         steer_holds: Vec::new(),
-    }));
+    });
     let mut events = fixture.log.channel().subscribe();
     let mut control = steer_submission("0192f0c5-0000-7000-8000-000000000071", "cancel");
     control.kind = InputKind::Control;
@@ -49,7 +49,7 @@ async fn cancel_sends_acp_notification_and_the_terminal_settles_pending_approval
         .log
         .finish_turn("prompt-1", TurnOutcome::Completed("cancelled".into()))
         .await;
-    fixture.runtime.turn.send_replace(None);
+    fixture.runtime.gate.clear();
     let accepted = bounded(request, "cancel acceptance did not return")
         .await
         .unwrap()
@@ -83,7 +83,7 @@ async fn cancel_sends_acp_notification_and_the_terminal_settles_pending_approval
 async fn a_cancel_that_never_reaches_the_host_writes_no_receipt() {
     // 关闭的传输：`session/cancel` 下发失败。
     let fixture = fixture(true).await;
-    fixture.runtime.turn.send_replace(running("prompt-1"));
+    fixture.runtime.gate.publish(running("prompt-1"));
     let before = fixture
         .store
         .swarm_last_seq(LOGICAL_ID)
@@ -127,7 +127,7 @@ async fn a_cancel_that_never_reaches_the_host_writes_no_receipt() {
             .expect("last seq"),
         before
     );
-    assert!(fixture.runtime.turn.borrow().is_some(), "turn slot kept");
+    assert!(fixture.runtime.gate.slot().is_some(), "turn slot kept");
 }
 
 #[tokio::test]
@@ -135,7 +135,7 @@ async fn a_failed_cancel_redelivery_reports_the_existing_receipt() {
     set_cancel_settle_wait(Duration::from_millis(50));
     // 首次下发成功：收据已写，取消目标已绑定。
     let fixture = fixture(false).await;
-    fixture.runtime.turn.send_replace(running("prompt-1"));
+    fixture.runtime.gate.publish(running("prompt-1"));
     let before = fixture
         .store
         .swarm_last_seq(LOGICAL_ID)
@@ -197,7 +197,7 @@ async fn a_failed_cancel_redelivery_reports_the_existing_receipt() {
 
     // 传输可用时同键重发成功：202 existing，且不新增 item。
     let fixture = super::fixture(false).await;
-    fixture.runtime.turn.send_replace(running("prompt-1"));
+    fixture.runtime.gate.publish(running("prompt-1"));
     let before = fixture
         .store
         .swarm_last_seq(LOGICAL_ID)
@@ -245,7 +245,7 @@ async fn a_timed_out_cancel_is_delivered_again_on_the_same_key_without_new_items
     let fixture = fixture(false).await;
     // 宿主收到取消但不应答终态：等待窗口到期后仍必须以 202 返回。
     set_cancel_settle_wait(Duration::from_millis(50));
-    fixture.runtime.turn.send_replace(running("prompt-1"));
+    fixture.runtime.gate.publish(running("prompt-1"));
     let before = fixture
         .store
         .swarm_last_seq(LOGICAL_ID)
@@ -277,7 +277,7 @@ async fn a_timed_out_cancel_is_delivered_again_on_the_same_key_without_new_items
         .expect("receipt");
     assert_eq!(receipt.state, InputState::Accepted);
     assert_eq!(
-        fixture.runtime.turn.borrow().as_ref().unwrap().request_id,
+        fixture.runtime.gate.slot().expect("slot").request_id,
         "prompt-1"
     );
 
@@ -309,7 +309,7 @@ async fn a_timed_out_cancel_is_delivered_again_on_the_same_key_without_new_items
     );
 
     // 目标 turn 离开 slot 后，后来的 turn 不会被同键重放误取消。
-    fixture.runtime.turn.send_replace(running("prompt-2"));
+    fixture.runtime.gate.publish(running("prompt-2"));
     let replay = bounded(
         fixture
             .service
