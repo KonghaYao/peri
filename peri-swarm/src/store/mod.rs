@@ -441,6 +441,19 @@ pub trait SwarmStore: Send + Sync {
         &self,
         window: &SessionsWindow,
     ) -> Result<Vec<SwarmSessionRow>, StoreError>;
+    /// Sessions a restarted single-process host must reconcile: a durable
+    /// `state=running` row or at least one open (`queued`/`in_progress`/
+    /// `waiting`) turn.
+    ///
+    /// One keyset page ordered by `logical_id` (`after` exclusive, at most
+    /// `limit` rows). The caller loops until a short page. Mini calls it before
+    /// serving, when every such row provably belongs to a previous process;
+    /// multi-host deployments must not use it as an ownership proof.
+    async fn swarm_unsettled_sessions(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SwarmSessionRow>, StoreError>;
     /// Delete every Swarm-owned row of one session.
     ///
     /// The implementation must delete `swarm_sessions`, `swarm_items`,
@@ -511,6 +524,19 @@ pub trait SwarmStore: Send + Sync {
         logical_id: &str,
         input_id: &str,
     ) -> Result<Option<SwarmInputRow>, StoreError>;
+    /// Advance one receipt's delivery state (`accepted` → `handed_off` /
+    /// `failed`).
+    ///
+    /// Receipts themselves are insert-only, so this is the only writer of the
+    /// two later states. Returns `false` when the receipt no longer exists (the
+    /// session was deleted while the turn ran); callers treat that as
+    /// best-effort and never resurrect the row.
+    async fn swarm_set_input_state(
+        &self,
+        logical_id: &str,
+        input_id: &str,
+        state: InputState,
+    ) -> Result<bool, StoreError>;
 
     async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError>;
     async fn swarm_get_binding(
@@ -564,6 +590,14 @@ pub trait SwarmStore: Send + Sync {
         &self,
         logical_id: &str,
         turn_id: &str,
+    ) -> Result<Option<SwarmTurnRow>, StoreError>;
+    /// Most recent failed turn of one session (`created_at DESC, turn_id DESC`).
+    ///
+    /// The read-side `session.error` projection uses it so a `status=failed`
+    /// session no longer reports `error: null`.
+    async fn swarm_latest_failed_turn(
+        &self,
+        logical_id: &str,
     ) -> Result<Option<SwarmTurnRow>, StoreError>;
     /// Keyset page over `(created_at, turn_id)`; `after` must already be
     /// resolved to an existing turn by the caller. Returns at most

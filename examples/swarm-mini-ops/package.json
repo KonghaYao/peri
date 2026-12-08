@@ -1,0 +1,19 @@
+{
+  "name": "swarm-mini-ops",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Peri Swarm Mini 恢复与跨会话观察示例（官方 OpenAI TypeScript SDK）",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "recover": "bun src/recover.ts",
+    "observe": "bun src/observe.ts"
+  },
+  "dependencies": {
+    "openai": "7.60.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -111,6 +111,7 @@ fn provider_error_field(error: &peri_config::provider::ProviderError) -> LoginFi
         ProviderError::MissingApiKey => LoginField::ApiKey,
         ProviderError::UnknownType
         | ProviderError::UnexpectedAuth
+        | ProviderError::UnknownProfileSlot { .. }
         | ProviderError::MissingModelCapacity => LoginField::ProviderType,
     }
 }

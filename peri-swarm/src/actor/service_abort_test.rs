@@ -62,7 +62,7 @@ async fn actor_stop_settles_the_open_turn_before_releasing_the_slot() {
         .is_none());
 }
 
-/// [回归测试] future 在 begin_turn 写入之前被 abort，也不能遗留已受理的 turn。
+/// [回归测试] future 在 begin_turn 提升预留行之前被 abort，也不能遗留已受理的 turn。
 #[tokio::test]
 async fn dropped_turn_future_settles_a_partially_opened_turn() {
     let fixture = fixture(false).await;
@@ -77,12 +77,18 @@ async fn dropped_turn_future_settles_a_partially_opened_turn() {
             .await
             .unwrap(),
     );
-    assert!(fixture
-        .store
-        .swarm_get_turn(LOGICAL_ID, &turn_id)
-        .await
-        .unwrap()
-        .is_none());
+    // Acceptance persists the queued reservation (#731); `begin_turn` has not
+    // promoted it yet because the seq lock is held.
+    assert_eq!(
+        fixture
+            .store
+            .swarm_get_turn(LOGICAL_ID, &turn_id)
+            .await
+            .unwrap()
+            .expect("acceptance reserves the turn")
+            .status,
+        TurnStatus::Queued
+    );
     running.abort();
     assert!(running.await.unwrap_err().is_cancelled());
     assert!(slot.borrow().is_some(), "终态写入前不能释放 slot");

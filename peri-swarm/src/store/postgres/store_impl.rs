@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::SwarmStateStore;
-use crate::domain::{ItemOrder, SessionsWindow, TurnStatus, TurnsWindow};
+use crate::domain::{InputState, ItemOrder, SessionsWindow, TurnStatus, TurnsWindow};
 use crate::store::{
     InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage, SwarmItemRow,
     SwarmSessionPatch, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
@@ -68,6 +68,14 @@ impl SwarmStore for SwarmStateStore {
         window: &SessionsWindow,
     ) -> Result<Vec<SwarmSessionRow>, StoreError> {
         self.list_sessions(window).await
+    }
+
+    async fn swarm_unsettled_sessions(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SwarmSessionRow>, StoreError> {
+        self.unsettled_sessions(after, limit).await
     }
 
     async fn swarm_delete_session(&self, logical_id: &str) -> Result<(), StoreError> {
@@ -138,6 +146,15 @@ impl SwarmStore for SwarmStateStore {
         self.get_input(logical_id, input_id).await
     }
 
+    async fn swarm_set_input_state(
+        &self,
+        logical_id: &str,
+        input_id: &str,
+        state: InputState,
+    ) -> Result<bool, StoreError> {
+        self.set_input_state(logical_id, input_id, state).await
+    }
+
     async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError> {
         self.put_binding(row).await
     }
@@ -191,6 +208,13 @@ impl SwarmStore for SwarmStateStore {
         turn_id: &str,
     ) -> Result<Option<SwarmTurnRow>, StoreError> {
         self.get_turn(logical_id, turn_id).await
+    }
+
+    async fn swarm_latest_failed_turn(
+        &self,
+        logical_id: &str,
+    ) -> Result<Option<SwarmTurnRow>, StoreError> {
+        self.latest_failed_turn(logical_id).await
     }
 
     async fn swarm_turn_page(

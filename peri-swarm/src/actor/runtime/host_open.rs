@@ -73,7 +73,27 @@ impl AcpChild {
         let cwd = config.cwd.to_string_lossy().into_owned();
         let source = build_config_source(&config)?;
         let peri_config = source.loaded_merged();
-        let provider = LlmProvider::from_source(&source).ok_or(ChildError::ProviderUnavailable)?;
+        let provider = match LlmProvider::try_from_source(&source) {
+            Ok(Some(provider)) => provider,
+            Ok(None) => {
+                tracing::warn!(
+                    cwd = %cwd,
+                    "swarm ACP host has no resolvable LLM provider; the deployment names none"
+                );
+                return Err(ChildError::ProviderUnavailable(
+                    peri_acp::provider::ProviderFailure::unresolved(),
+                ));
+            }
+            Err(failure) => {
+                tracing::warn!(
+                    cwd = %cwd,
+                    reason = failure.reason(),
+                    details = %failure.details(),
+                    "swarm ACP host provider resolution failed"
+                );
+                return Err(ChildError::ProviderUnavailable(failure));
+            }
+        };
         let provider = match config.model.as_deref() {
             Some(model) if model != provider.model_name() => {
                 provider.with_model_name(model.to_owned())

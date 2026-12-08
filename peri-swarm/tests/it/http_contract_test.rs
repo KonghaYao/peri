@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use peri_swarm::config::{SwarmConfig, API_KEY_ENV, SSE_HEARTBEAT_MS_ENV, WORKSPACE_ROOT_ENV};
 use peri_swarm::domain::{
-    ItemOrder, McpHeader, McpToolSpec, SessionState, SessionsWindow, TurnsWindow,
+    InputState, ItemOrder, McpHeader, McpToolSpec, SessionState, SessionsWindow, TurnsWindow,
 };
 use peri_swarm::http::{build_router, AppState};
 use peri_swarm::service::{InMemorySwarmService, ServiceConfig, SwarmService, TurnPolicy};
@@ -1182,6 +1182,14 @@ impl SwarmStore for FailingStore {
         self.inner.swarm_list_sessions(window).await
     }
 
+    async fn swarm_unsettled_sessions(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SwarmSessionRow>, StoreError> {
+        self.inner.swarm_unsettled_sessions(after, limit).await
+    }
+
     async fn swarm_delete_session(&self, logical_id: &str) -> Result<(), StoreError> {
         self.inner.swarm_delete_session(logical_id).await
     }
@@ -1263,6 +1271,17 @@ impl SwarmStore for FailingStore {
         self.inner.swarm_get_input(logical_id, input_id).await
     }
 
+    async fn swarm_set_input_state(
+        &self,
+        logical_id: &str,
+        input_id: &str,
+        state: InputState,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .swarm_set_input_state(logical_id, input_id, state)
+            .await
+    }
+
     async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError> {
         self.inner.swarm_put_binding(row).await
     }
@@ -1319,6 +1338,13 @@ impl SwarmStore for FailingStore {
         turn_id: &str,
     ) -> Result<Option<SwarmTurnRow>, StoreError> {
         self.inner.swarm_get_turn(logical_id, turn_id).await
+    }
+
+    async fn swarm_latest_failed_turn(
+        &self,
+        logical_id: &str,
+    ) -> Result<Option<SwarmTurnRow>, StoreError> {
+        self.inner.swarm_latest_failed_turn(logical_id).await
     }
 
     async fn swarm_turn_page(

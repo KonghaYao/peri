@@ -467,7 +467,26 @@ async fn opened_vault_needs_offline_drain_before_another_owner_can_recover() {
         UNAVAILABLE
     );
 
-    let drain = VaultDrain::acquire(&socket).unwrap();
+    // The writer's shared `flock` is released when its descriptor closes. On
+    // macOS a parallel test process can still observe `WouldBlock` for a short
+    // window after that close (no lock-holding fd remains in this process), so
+    // wait briefly for the barrier instead of asserting it on the first poll.
+    let drain = {
+        let mut tries = 0u32;
+        loop {
+            match VaultDrain::acquire(&socket) {
+                Ok(drain) => break drain,
+                Err(error) => {
+                    tries += 1;
+                    assert!(
+                        tries < 40,
+                        "maintenance never acquired the barrier after the writer exited: {error:?}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    };
     fixture.bridge.refuse_drain(true);
     assert_eq!(
         drain

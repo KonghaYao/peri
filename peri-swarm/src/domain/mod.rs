@@ -71,8 +71,9 @@ pub use input::{
 pub use item::{ItemDelta, ItemKind, ItemOrder, ItemPage, ItemSource, ItemView, ItemsWindow};
 pub use mcp::{McpHeader, McpToolKind, McpToolSpec};
 pub use official::{
-    turn_id_for_item, OfficialContent, OfficialEvent, OfficialMessageItem, OfficialSession,
-    OfficialSessionError, OfficialTurn, TurnPage, TurnStatus, TurnsWindow,
+    turn_id_for_input, turn_id_for_item, user_item_id_for_input, OfficialContent, OfficialEvent,
+    OfficialMessageItem, OfficialSession, OfficialSessionError, OfficialTurn, TurnPage, TurnStatus,
+    TurnsWindow,
 };
 pub use page::{
     ResourcePage, ResourceWindow, DEFAULT_RESOURCE_LIMIT, MAX_AGENT_LIMIT, MAX_RESOURCE_LIMIT,

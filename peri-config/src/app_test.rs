@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use peri_acp_types::meta_harness::{BUILTIN_INSTANCE_POLICY_KEYS, MIDDLEWARE_NAMES};
 
+use super::unknown_profile_slots_in;
+use super::warn_unknown_profile_slots;
 use super::AppConfig;
+use super::PeriConfig;
 use super::ProfileConfig;
 use super::Profiles;
 use super::ProviderAuthConfig;
@@ -1031,4 +1034,63 @@ fn duplicate_meta_harness_sections_are_rejected_before_freeze() {
     assert!(error
         .to_string()
         .contains("duplicate meta_harness key '13_skills'"));
+}
+
+/// [回归测试] 未知 `profiles.*` 槽名必须可见：类型化模型只认四个固定槽，
+/// 其余键被 serde 丢弃；诊断只列键名，不返回值（避免把凭据写进日志）。
+#[test]
+fn unknown_profile_slots_are_reported_without_values() {
+    let document = serde_json::json!({
+        "config": {
+            "profiles": {
+                "sonnet": { "provider": "p", "model": "m" },
+                "custom": { "provider": "p", "model": "m", "apiKey": "must-not-be-logged" }
+            }
+        }
+    });
+    assert_eq!(
+        unknown_profile_slots_in(&document),
+        vec!["custom".to_owned()]
+    );
+
+    let config: PeriConfig = serde_json::from_value(document.clone()).unwrap();
+    assert!(
+        config.config.profiles.get("custom").is_none(),
+        "未知槽不得进入类型化配置"
+    );
+    assert_eq!(config.config.profiles.sonnet.model.as_deref(), Some("m"));
+    let reported = unknown_profile_slots_in(&document).join(", ");
+    assert!(!reported.contains("must-not-be-logged"));
+    // 诊断入口不拒收文档，只发一条 warn。
+    warn_unknown_profile_slots(&document);
+
+    for silent in [
+        serde_json::json!({ "config": { "profiles": { "opus": { "model": "m" } } } }),
+        serde_json::json!({ "config": {} }),
+        serde_json::json!({}),
+        serde_json::json!({ "config": { "profiles": 7 } }),
+    ] {
+        assert!(
+            unknown_profile_slots_in(&silent).is_empty(),
+            "无未知槽的文档不得产生诊断：{silent}"
+        );
+    }
+}
+
+/// 同一份 `Profiles` 投影：只有声明非默认值的固定槽参与路由/预检。
+#[test]
+fn configured_profiles_follow_the_fixed_slots_in_canonical_order() {
+    let profiles: Profiles = serde_json::from_value(serde_json::json!({
+        "sonnet": { "provider": "p", "model": "m" },
+        "custom": { "provider": "p", "model": "m" }
+    }))
+    .unwrap();
+    assert_eq!(
+        profiles
+            .configured()
+            .map(|(alias, _)| alias)
+            .collect::<Vec<_>>(),
+        vec!["sonnet"]
+    );
+    assert_eq!(Profiles::ALL, ["fable", "opus", "sonnet", "haiku"]);
 }

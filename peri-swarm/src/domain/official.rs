@@ -39,6 +39,22 @@ pub fn turn_id_for_item(item_id: &str) -> String {
     format!("turn_{}", item_id.strip_prefix("itim_").unwrap_or(item_id))
 }
 
+/// Stable user-item id of one accepted input (`itim_input_<inputId>`).
+#[must_use]
+pub fn user_item_id_for_input(input_id: &str) -> String {
+    format!("itim_input_{input_id}")
+}
+
+/// Stable turn id of one accepted `POST /events` input (`turn_input_<inputId>`).
+///
+/// The acceptance writes the queued reservation under this id and the reader
+/// derives the same id from the user item, so one input names exactly one turn
+/// in both `turns.list` and the item's `turn_id`.
+#[must_use]
+pub fn turn_id_for_input(input_id: &str) -> String {
+    turn_id_for_item(&user_item_id_for_input(input_id))
+}
+
 #[must_use]
 pub fn turn_created_event_id(turn_id: &str) -> String {
     format!("evt_{turn_id}_created")

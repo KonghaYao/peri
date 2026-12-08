@@ -522,6 +522,9 @@ mod delivery;
 #[path = "actor_runtime/creation.rs"]
 mod creation;
 
+#[path = "actor_runtime/settlement.rs"]
+mod settlement;
+
 /// The actor `GET /events` sequence for `POST /sessions?stream=true`:
 /// `open_stream` (no row yet) → `replay_after(Tail)` → `create_session` runs the
 /// first turn. The tail replay must not read the session row: doing so answered
@@ -843,3 +846,6 @@ async fn a_persisted_unfinished_turn_refuses_update_and_delete_without_a_runtime
 
 #[path = "actor_runtime/interrupted.rs"]
 mod interrupted;
+
+#[path = "actor_runtime/lifecycle.rs"]
+mod lifecycle;

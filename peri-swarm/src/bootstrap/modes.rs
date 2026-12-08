@@ -1,12 +1,14 @@
 //! Mode-specific service assembly for the two supported launch modes.
 //!
 //! The shared runner in [`super::launch`] owns the common process order. A mode
-//! supplies three things: the public [`SwarmService`] the gateway and scheduler
-//! use, the server tasks that mode starts (the Rivet registry for Cluster), and
-//! an optional stop port for hosts the mode keeps in-process (Mini's ACP hosts).
-//! Concrete ACP/Rivet types stay in this module, never in the runner.
+//! supplies the public [`SwarmService`] the gateway and scheduler use, the
+//! server tasks that mode starts (the Rivet registry for Cluster), an optional
+//! startup step that must finish before the router serves, and an optional stop
+//! port for hosts the mode keeps in-process (Mini's ACP hosts). Concrete
+//! ACP/Rivet types stay in this module, never in the runner.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -33,21 +35,40 @@ use rivetkit::ServeConfig;
 #[cfg(feature = "full")]
 use tokio_util::sync::CancellationToken;
 
+/// Bound for in-flight turns to write their own terminal before the close path
+/// settles them. Only this wait is bounded by the grace: each settlement write
+/// runs under the store budget, so a stalled state store can keep shutdown open
+/// well past it (and the settlement may still fail). Whatever remains is
+/// settled by the next startup scan.
+const SHUTDOWN_SETTLE_GRACE: Duration = Duration::from_secs(2);
+
 /// Stop every live session host this mode keeps inside the process.
 #[async_trait]
 pub(super) trait SessionHostStop: Send + Sync {
     async fn stop_all(&self) -> Vec<ChildShutdown>;
 }
 
+/// Work a mode must finish after its service is assembled and before the
+/// router serves the first request.
+#[async_trait]
+pub(super) trait SessionHostStartup: Send + Sync {
+    /// Settle the sessions a previous host of this deployment left open.
+    ///
+    /// An error must stop the process: serving would report `in_progress` for
+    /// a session no host can execute.
+    async fn settle_previous_host(&self) -> Result<(), String>;
+}
+
 /// Everything a mode contributes to the shared process runner.
 pub(super) struct Assembly {
     pub(super) service: Arc<dyn SwarmService>,
     pub(super) tasks: Vec<NamedTask>,
+    pub(super) startup: Option<Arc<dyn SessionHostStartup>>,
     pub(super) host_stop: Option<Arc<dyn SessionHostStop>>,
 }
 
-/// Mini keeps the ACP hosts in this process, so the runner must stop them
-/// before the stores close.
+/// Mini keeps the ACP hosts in this process, so the runner must settle the
+/// previous host's turns before serving and stop them before the stores close.
 pub(super) fn assemble_mini(
     config: &BootstrapConfig,
     stores: &Stores,
@@ -59,21 +80,42 @@ pub(super) fn assemble_mini(
         config.actor_config(vault_runtime),
         Some(Arc::clone(&stores.resources)),
     ));
-    let host_stop: Arc<dyn SessionHostStop> = Arc::new(MiniSessionHostStop(Arc::clone(&local)));
+    let host = Arc::new(MiniSessionHost(Arc::clone(&local)));
+    let startup: Arc<dyn SessionHostStartup> = host.clone();
+    let host_stop: Arc<dyn SessionHostStop> = host;
     let service: Arc<dyn SwarmService> = local;
     Assembly {
         service,
         tasks: Vec::new(),
+        startup: Some(startup),
         host_stop: Some(host_stop),
     }
 }
 
-struct MiniSessionHostStop(Arc<AcpSwarmService>);
+struct MiniSessionHost(Arc<AcpSwarmService>);
 
 #[async_trait]
-impl SessionHostStop for MiniSessionHostStop {
+impl SessionHostStartup for MiniSessionHost {
+    async fn settle_previous_host(&self) -> Result<(), String> {
+        // Mini is one process, so every persisted `running` row and open turn
+        // belongs to the previous host (#730).
+        self.0
+            .settle_ownerless_sessions()
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[async_trait]
+impl SessionHostStop for MiniSessionHost {
     async fn stop_all(&self) -> Vec<ChildShutdown> {
-        self.0.shutdown_all().await
+        // A clean SIGTERM must not leave `running + in_progress`: the child
+        // close fails the in-flight prompt, and turns still open after the
+        // bounded grace are settled as host-exited before the store closes
+        // (#730). A stalled store can outlast the grace; the next startup scan
+        // covers what was left.
+        self.0.shutdown_all_and_settle(SHUTDOWN_SETTLE_GRACE).await
     }
 }
 
@@ -142,6 +184,7 @@ pub(super) fn assemble_cluster(
     Assembly {
         service,
         tasks: vec![registry_task],
+        startup: None,
         host_stop: None,
     }
 }

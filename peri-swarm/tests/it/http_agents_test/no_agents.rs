@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use peri_swarm::domain::{ItemOrder, SessionsWindow, TurnsWindow};
+use peri_swarm::domain::{InputState, ItemOrder, SessionsWindow, TurnsWindow};
 use peri_swarm::store::{
     AgentStore, InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage, SwarmItemRow,
     SwarmSessionPatch, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
@@ -54,6 +54,14 @@ impl SwarmStore for NoAgentsStore {
         window: &SessionsWindow,
     ) -> Result<Vec<SwarmSessionRow>, StoreError> {
         self.inner.swarm_list_sessions(window).await
+    }
+
+    async fn swarm_unsettled_sessions(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SwarmSessionRow>, StoreError> {
+        self.inner.swarm_unsettled_sessions(after, limit).await
     }
 
     async fn swarm_delete_session(&self, logical_id: &str) -> Result<(), StoreError> {
@@ -128,6 +136,17 @@ impl SwarmStore for NoAgentsStore {
         self.inner.swarm_get_input(logical_id, input_id).await
     }
 
+    async fn swarm_set_input_state(
+        &self,
+        logical_id: &str,
+        input_id: &str,
+        state: InputState,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .swarm_set_input_state(logical_id, input_id, state)
+            .await
+    }
+
     async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError> {
         self.inner.swarm_put_binding(row).await
     }
@@ -184,6 +203,13 @@ impl SwarmStore for NoAgentsStore {
         turn_id: &str,
     ) -> Result<Option<SwarmTurnRow>, StoreError> {
         self.inner.swarm_get_turn(logical_id, turn_id).await
+    }
+
+    async fn swarm_latest_failed_turn(
+        &self,
+        logical_id: &str,
+    ) -> Result<Option<SwarmTurnRow>, StoreError> {
+        self.inner.swarm_latest_failed_turn(logical_id).await
     }
 
     async fn swarm_turn_page(

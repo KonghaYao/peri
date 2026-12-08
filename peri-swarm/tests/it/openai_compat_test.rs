@@ -750,17 +750,117 @@ async fn empty_profiles_are_rejected() {
 }
 
 #[tokio::test]
-async fn an_unknown_active_alias_is_rejected() {
+async fn an_unconfigured_or_unknown_active_alias_is_rejected() {
+    for active in ["opus", "custom"] {
+        let document = json!({
+            "config": {
+                "active_alias": active,
+                "providers": [{
+                    "id": "llm-gateway",
+                    "type": "openai",
+                    "apiKey": CLIENT_KEY,
+                    "baseUrl": "http://127.0.0.1:9/v1"
+                }],
+                "profiles": { "sonnet": { "provider": "llm-gateway", "model": "route" } }
+            }
+        })
+        .to_string();
+        let reason = invalid_reason(
+            OpenAiPassthrough::from_settings_document(&document, SETTINGS_JSON_ENV),
+            SETTINGS_JSON_ENV,
+        );
+        assert!(reason.contains("active_alias"), "{active}: {reason}");
+        assert!(
+            reason.contains("fable") && reason.contains("haiku"),
+            "the startup error must name the valid slots: {active}: {reason}"
+        );
+    }
+}
+
+/// `/v1/models` and managed-agent create share one profile model: an unknown
+/// `profiles.*` key is warned about and filtered, never advertised, while the
+/// known slots keep serving and routing.
+#[tokio::test]
+async fn models_derive_from_the_typed_profile_slots_only() {
+    let (base_url, stub) = start_gateway(StubReply::Json).await;
+    let document = settings_document(&base_url, &[(ALIAS, ROUTE)], None);
+    // Add a custom slot next to the known one; the typed model ignores it.
+    let mut value: Value = serde_json::from_str(&document).expect("settings JSON");
+    value["config"]["profiles"]["custom"] = json!({
+        "provider": "llm-gateway",
+        "model": "route-custom",
+    });
+    let document = value.to_string();
+
+    let passthrough = passthrough(&document);
+    assert_eq!(passthrough.aliases().collect::<Vec<_>>(), vec![ALIAS]);
+
+    let (router, _workspace) = router_with(Some(passthrough));
+    let models = send(
+        &router,
+        authorized(Method::GET, "/v1/models")
+            .body(Body::empty())
+            .expect("models request"),
+    )
+    .await;
+    assert_eq!(models.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(models.into_body(), 64 * 1024)
+            .await
+            .expect("models body"),
+    )
+    .expect("models JSON");
+    let ids: Vec<&str> = body["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .filter_map(|model| model["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec![ALIAS], "unknown slots must not be advertised");
+
+    // A custom alias is not routable, exactly like a create would reject it.
+    let chat = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(chat_body("custom"))
+        .expect("chat request");
+    assert_eq!(
+        error_code(send(&router, chat).await).await,
+        (StatusCode::NOT_FOUND, "model_not_found".to_owned())
+    );
+    assert!(
+        stub.requests().is_empty(),
+        "no upstream call for an unknown alias"
+    );
+
+    // The listed alias still routes to its configured model.
+    let chat = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(chat_body(ALIAS))
+        .expect("chat request");
+    assert_eq!(send(&router, chat).await.status(), StatusCode::OK);
+    assert_eq!(stub.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn only_unknown_profile_slots_fail_the_passthrough_start() {
     let document = json!({
         "config": {
-            "active_alias": "opus",
             "providers": [{
                 "id": "llm-gateway",
                 "type": "openai",
                 "apiKey": CLIENT_KEY,
                 "baseUrl": "http://127.0.0.1:9/v1"
             }],
-            "profiles": { "sonnet": { "provider": "llm-gateway", "model": "route" } }
+            "profiles": {
+                "custom": { "provider": "llm-gateway", "model": "route" },
+                "another": { "provider": "llm-gateway", "model": "route" }
+            }
         }
     })
     .to_string();
@@ -768,24 +868,26 @@ async fn an_unknown_active_alias_is_rejected() {
         OpenAiPassthrough::from_settings_document(&document, SETTINGS_JSON_ENV),
         SETTINGS_JSON_ENV,
     );
-    assert!(reason.contains("active_alias"), "{reason}");
+    assert!(reason.contains("at least one alias"), "{reason}");
+    assert!(
+        reason.contains("another") && reason.contains("custom"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("sonnet") && reason.contains("haiku"),
+        "{reason}"
+    );
 }
 
 #[tokio::test]
 async fn settings_path_wins_over_settings_json() {
     let directory = tempfile::tempdir().expect("settings directory");
     let path = directory.path().join("settings.json");
-    let path_document = settings_document(
-        "http://127.0.0.1:9/v1",
-        &[("path-alias", "path-route")],
-        None,
-    );
+    let path_document =
+        settings_document("http://127.0.0.1:9/v1", &[("sonnet", "path-route")], None);
     std::fs::write(&path, path_document).expect("write settings path");
-    let json_document = settings_document(
-        "http://127.0.0.1:9/v1",
-        &[("json-alias", "json-route")],
-        None,
-    );
+    let json_document =
+        settings_document("http://127.0.0.1:9/v1", &[("haiku", "json-route")], None);
     let env = HashMap::from([
         (OPENAI_PASSTHROUGH_ENV.to_owned(), "1".to_owned()),
         (
@@ -798,10 +900,7 @@ async fn settings_path_wins_over_settings_json() {
     let passthrough = parse_config(&env)
         .expect("config")
         .expect("passthrough enabled");
-    assert_eq!(
-        passthrough.aliases().collect::<Vec<_>>(),
-        vec!["path-alias"]
-    );
+    assert_eq!(passthrough.aliases().collect::<Vec<_>>(), vec!["sonnet"]);
 }
 
 #[tokio::test]
