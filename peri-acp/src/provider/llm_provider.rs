@@ -5,15 +5,63 @@ use super::auth;
 use super::config::PeriConfig;
 use std::sync::Arc;
 
-use peri_config::provider::{ResolvedProvider, ResponsesAuthentication};
+use peri_config::provider::{ProviderError, ResolvedProvider, ResponsesAuthentication};
 
 use peri_model::{
     AnthropicConfig, AnthropicModel, OpenAiConfig, OpenAiModel, ResponsesConfig, ResponsesModel,
     ResponsesProfile,
 };
+use serde_json::Value;
 use url::Url;
 
 const DEFAULT_ANTHROPIC_THINKING_BUDGET: u32 = 10_000;
+
+/// 有效 provider 无法构造的脱敏原因。
+///
+/// Host 装配用它给 HTTP 502 提供可判定的 `details`（例如
+/// `reason=unknown_profile_slot` + `activeAlias` + `validSlots`）；从不包含
+/// 密钥、endpoint 或上游载荷。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderFailure {
+    reason: &'static str,
+    details: Value,
+}
+
+impl ProviderFailure {
+    /// 部署没有可解析的 provider（未配置或缺少凭据），不是配置语法错误。
+    #[must_use]
+    pub fn unresolved() -> Self {
+        Self {
+            reason: "provider_unresolved",
+            details: serde_json::json!({ "reason": "provider_unresolved" }),
+        }
+    }
+
+    /// 稳定原因码，便于调用方分支处理。
+    #[must_use]
+    pub fn reason(&self) -> &'static str {
+        self.reason
+    }
+
+    /// 可直接作为 `SwarmError::with_details` 的脱敏字段。
+    #[must_use]
+    pub fn details(&self) -> &Value {
+        &self.details
+    }
+
+    fn from_error(error: &ProviderError) -> Self {
+        Self {
+            reason: error.reason(),
+            details: error.failure_details(),
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "provider resolution failed ({})", self.reason)
+    }
+}
 
 /// Resolved provider settings consumed when constructing a model instance.
 /// Credentials remain part of this in-memory configuration.
@@ -53,14 +101,45 @@ pub enum LlmProvider {
 }
 
 impl LlmProvider {
+    /// 宽松构造：无法解析时记一条 warn 并返回 `None`（TUI/ACP 探测路径）。
     pub fn from_source(source: &peri_config::settings::ConfigSource) -> Option<Self> {
-        if let Some(snapshot) = source.snapshot() {
-            return snapshot.provider().cloned().map(Self::from_resolved);
+        Self::try_from_source(source).unwrap_or_else(|failure| {
+            tracing::warn!(
+                reason = failure.reason(),
+                details = %failure.details(),
+                "provider configuration rejected"
+            );
+            None
+        })
+    }
+
+    /// 严格构造：返回可判定的失败原因，供 host 装配把 502 `details` 说清楚。
+    ///
+    /// 快照解析会容忍“有效档位暂不可用”（例如未完成的容量绑定或未知
+    /// `active_alias`），以便保存配置不被永久阻塞；当快照没有 provider 时，
+    /// 这里用同一份 settings 再做一次严格解析，避免把原因折叠成通用的
+    /// “未配置 provider”。
+    pub fn try_from_source(
+        source: &peri_config::settings::ConfigSource,
+    ) -> Result<Option<Self>, ProviderFailure> {
+        let snapshot = source.snapshot();
+        if let Some(provider) = snapshot.as_deref().and_then(|snapshot| snapshot.provider()) {
+            return Ok(Some(Self::from_resolved(provider.clone())));
         }
-        let environment =
-            peri_config::source::read_environment(peri_config::provider::ENVIRONMENT_KEYS).ok()?;
-        peri_config::provider::resolve(&source.loaded_merged(), &environment)
-            .map(Self::from_resolved)
+        let Ok(environment) =
+            peri_config::source::read_environment(peri_config::provider::ENVIRONMENT_KEYS)
+        else {
+            return Ok(None);
+        };
+        match snapshot.as_deref() {
+            Some(snapshot) => peri_config::provider::try_resolve(snapshot.settings(), &environment),
+            None => {
+                let merged = source.loaded_merged();
+                peri_config::provider::try_resolve(&merged, &environment)
+            }
+        }
+        .map(|resolved| resolved.map(Self::from_resolved))
+        .map_err(|error| ProviderFailure::from_error(&error))
     }
 
     #[must_use]

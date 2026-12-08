@@ -2,10 +2,12 @@
 //!
 //! Two routes only: `POST /v1/chat/completions` and `GET /v1/models`. Callers
 //! name a **profile alias**; the trusted settings document maps each alias to
-//! the internal gateway route (`config.profiles[alias].model`). Before a chat
-//! request leaves the process its `model` is rewritten to that route, the
-//! caller's `Authorization` is dropped and the gateway client key is used
-//! instead, so neither route names nor the upstream key are client-visible.
+//! the internal gateway route (`config.profiles[alias].model`). Aliases come
+//! from the same typed `Profiles` model the ACP provider resolver uses, so an
+//! unknown `profiles.*` key is never advertised here. Before a chat request
+//! leaves the process its `model` is rewritten to that route, the caller's
+//! `Authorization` is dropped and the gateway client key is used instead, so
+//! neither route names nor the upstream key are client-visible.
 //!
 //! The response body is handed to axum as a stream: no total timeout, no
 //! buffering and no background task. When the client disconnects the body is
@@ -52,11 +54,7 @@ struct SettingsDocument {
 #[derive(Deserialize)]
 struct SettingsConfigDocument {
     #[serde(default)]
-    active_alias: Option<String>,
-    #[serde(default)]
     providers: Vec<ProviderDocument>,
-    #[serde(default)]
-    profiles: BTreeMap<String, ProfileDocument>,
 }
 
 #[derive(Deserialize)]
@@ -69,14 +67,6 @@ struct ProviderDocument {
     api_key: String,
     #[serde(rename = "baseUrl", default)]
     base_url: String,
-}
-
-#[derive(Deserialize)]
-struct ProfileDocument {
-    #[serde(default)]
-    provider: String,
-    #[serde(default)]
-    model: String,
 }
 
 /// Resolved passthrough configuration: one gateway, one client key and the
@@ -154,11 +144,30 @@ impl OpenAiPassthrough {
         let config = parsed
             .config
             .ok_or_else(|| ConfigError::invalid(variable, "missing config object"))?;
-        if config.profiles.is_empty() {
-            return Err(ConfigError::invalid(
-                variable,
-                "config.profiles must define at least one alias",
-            ));
+        // Profile slots come from the same typed model the ACP resolver uses.
+        // Unknown `profiles.*` keys are ignored there; here they are warned about
+        // and filtered out, so this route never advertises an alias that
+        // managed-agent create cannot resolve.
+        let profiles = crate::bootstrap::parse_settings_profiles(document)
+            .map_err(|reason| ConfigError::invalid(variable, reason))?;
+        if !profiles.unknown_slots.is_empty() {
+            tracing::warn!(
+                ignored_slots = %profiles.unknown_slots.join(", "),
+                valid_slots = %profiles.valid_slots().join(", "),
+                "config.profiles: unknown profile slot ignored by the OpenAI passthrough"
+            );
+        }
+        if profiles.bindings.is_empty() {
+            let reason = if profiles.unknown_slots.is_empty() {
+                "config.profiles must define at least one alias".to_owned()
+            } else {
+                format!(
+                    "config.profiles must define at least one alias; ignored unknown slot(s): {}; valid slots: {}",
+                    profiles.unknown_slots.join(", "),
+                    profiles.valid_slots().join(", ")
+                )
+            };
+            return Err(ConfigError::invalid(variable, reason));
         }
 
         let mut providers: BTreeMap<String, ProviderDocument> = BTreeMap::new();
@@ -181,34 +190,28 @@ impl OpenAiPassthrough {
         // client key. Two providers would need a routing policy this route
         // deliberately does not have.
         let mut referenced: Option<&str> = None;
-        for (alias, profile) in &config.profiles {
-            if alias.trim().is_empty() {
+        for binding in &profiles.bindings {
+            if binding.provider.trim().is_empty() {
                 return Err(ConfigError::invalid(
                     variable,
-                    "profile aliases must not be empty",
+                    format!("profile `{}` must name a provider", binding.alias),
                 ));
             }
-            if profile.provider.trim().is_empty() {
+            if binding.model.trim().is_empty() {
                 return Err(ConfigError::invalid(
                     variable,
-                    format!("profile `{alias}` must name a provider"),
-                ));
-            }
-            if profile.model.trim().is_empty() {
-                return Err(ConfigError::invalid(
-                    variable,
-                    format!("profile `{alias}` must name a model"),
+                    format!("profile `{}` must name a model", binding.alias),
                 ));
             }
             if let Some(first) = referenced {
-                if first != profile.provider {
+                if first != binding.provider {
                     return Err(ConfigError::invalid(
                         variable,
                         "all profiles must reference the same provider",
                     ));
                 }
             } else {
-                referenced = Some(profile.provider.as_str());
+                referenced = Some(binding.provider.as_str());
             }
         }
         let Some(provider_id) = referenced else {
@@ -217,7 +220,8 @@ impl OpenAiPassthrough {
                 "config.profiles must define at least one alias",
             ));
         };
-        let provider = providers.get(provider_id).ok_or_else(|| {
+        let provider_id = provider_id.to_owned();
+        let provider = providers.get(&provider_id).ok_or_else(|| {
             ConfigError::invalid(
                 variable,
                 format!("profile references unknown provider `{provider_id}`"),
@@ -241,11 +245,18 @@ impl OpenAiPassthrough {
                 format!("provider `{provider_id}` must have a non-empty baseUrl"),
             ));
         }
-        if let Some(active) = config.active_alias.as_deref() {
-            if !config.profiles.contains_key(active) {
+        if let Some(active) = profiles.active_alias.as_deref() {
+            if !profiles
+                .bindings
+                .iter()
+                .any(|binding| binding.alias == active)
+            {
                 return Err(ConfigError::invalid(
                     variable,
-                    "config.active_alias must name a configured profile",
+                    format!(
+                        "config.active_alias must name a configured profile slot ({})",
+                        profiles.valid_slots().join(", ")
+                    ),
                 ));
             }
         }
@@ -267,10 +278,10 @@ impl OpenAiPassthrough {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| ConfigError::invalid(variable, "could not build the gateway client"))?;
-        let routes = config
-            .profiles
+        let routes = profiles
+            .bindings
             .into_iter()
-            .map(|(alias, profile)| (alias, profile.model))
+            .map(|binding| (binding.alias.to_owned(), binding.model))
             .collect();
 
         Ok(Self {

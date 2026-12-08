@@ -93,6 +93,23 @@ const SESSION_LIST_DESC_PREFIX: &str = "SELECT logical_id, root_session_id, acto
 const SESSION_LIST_ASC_SUFFIX: &str = " ORDER BY s.logical_id ASC LIMIT $2";
 const SESSION_LIST_DESC_SUFFIX: &str = " ORDER BY s.logical_id DESC LIMIT $2";
 
+/// Mini startup reconciliation page: durable `running` rows plus rows whose
+/// turn row outlived its writer. `$1` is the exclusive `logical_id` cursor
+/// (`''` = none), `$2` the page limit. The turn predicate matches
+/// [`crate::domain::TurnStatus::is_open`].
+pub(super) const UNSETTLED_SESSIONS_SQL: &str =
+    "SELECT logical_id, root_session_id, actor_key, cwd, state,
+    model, instructions, mcp_json, environment_json, metadata_json,
+    prompt_cache_options_json, created_at, last_activity_at, last_item_seq,
+    agent_id, agent_json
+    FROM swarm_sessions s
+    WHERE ($1 = '' OR s.logical_id > $1)
+      AND (s.state = 'running' OR EXISTS (
+          SELECT 1 FROM swarm_turns t
+          WHERE t.logical_id = s.logical_id
+            AND t.status IN ('queued', 'in_progress', 'waiting')))
+    ORDER BY s.logical_id ASC LIMIT $2";
+
 /// Environment id of one session, read before the binding lock. `NULL` when the
 /// session does not exist or its environment carries no id (for example `none`).
 pub(super) const SELECT_SESSION_ENV_ID_SQL: &str =
@@ -180,6 +197,15 @@ pub(super) const SELECT_TURN_SQL: &str =
     "SELECT logical_id, turn_id, status, created_at, started_at,
     completed_at, error_json, usage_json, subagent_id
     FROM swarm_turns WHERE logical_id = $1 AND turn_id = $2";
+
+/// `session.error` source: the most recent failed turn of one session. Keyset
+/// comes from the same `(created_at, turn_id)` order `turns.list` uses, so the
+/// projection names the same row a caller reading the list would treat as last.
+pub(super) const SELECT_LATEST_FAILED_TURN_SQL: &str =
+    "SELECT logical_id, turn_id, status, created_at, started_at,
+    completed_at, error_json, usage_json, subagent_id
+    FROM swarm_turns WHERE logical_id = $1 AND status = 'failed'
+    ORDER BY created_at DESC, turn_id DESC LIMIT 1";
 
 pub(super) const SELECT_TURNS_ASC_SQL: &str = "SELECT logical_id, turn_id, status, created_at,
     started_at, completed_at, error_json, usage_json, subagent_id
@@ -301,6 +327,11 @@ pub(super) const INSERT_INPUT_SQL: &str = "INSERT INTO swarm_inputs
 pub(super) const SELECT_INPUT_SQL: &str =
     "SELECT logical_id, input_id, fingerprint, state, created_at
     FROM swarm_inputs WHERE logical_id = $1 AND input_id = $2";
+
+/// Receipt delivery-state transition. `state` is the only column a turn
+/// outcome changes; the fingerprint and creation time are fixed at acceptance.
+pub(super) const UPDATE_INPUT_STATE_SQL: &str =
+    "UPDATE swarm_inputs SET state = $3 WHERE logical_id = $1 AND input_id = $2";
 
 pub(super) const INSERT_BINDING_SQL: &str = "INSERT INTO swarm_bindings
     (logical_env_id, logical_id, sandbox_id, workspace_path, sandbox_root,

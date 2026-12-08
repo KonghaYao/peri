@@ -438,6 +438,87 @@ async fn failed_create_keeps_the_creating_row_and_retries_with_the_same_root_id(
     assert_eq!(service.shutdown_all().await[0].session_id, reserved);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_profile_slot_is_a_structured_502_and_the_identity_is_reusable() {
+    if std::env::var_os("SWARM_TRACE_LOG").is_some() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .try_init();
+    }
+    clear_telemetry_env();
+    let (base_url, stub) = start_stub().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp.path().to_path_buf();
+    let store: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
+    let logical = LogicalId::parse("agent-unknown-profile-slot").expect("logical id");
+
+    // `profiles.custom` is ignored by the typed model, and the active alias
+    // names that same custom slot. The create must say why.
+    let unknown_slot = json!({
+        "config": {
+            "active_alias": "custom",
+            "providers": [{
+                "id": "local-stub",
+                "type": "openai",
+                "apiKey": "test-key-not-a-credential",
+                "baseUrl": base_url,
+            }],
+            "profiles": {
+                "sonnet": { "provider": "local-stub", "model": "stub-model" },
+                "custom": { "provider": "local-stub", "model": "stub-model" }
+            }
+        }
+    })
+    .to_string();
+    let failing = AcpSwarmService::new(
+        Arc::clone(&store),
+        ActorServiceConfig {
+            settings_json: Some(unknown_slot),
+            ..service_config(&base_url, &tmp)
+        },
+    );
+    let error = failing
+        .create_session(create_command(&logical, &cwd, Some("hello")))
+        .await
+        .expect_err("the active alias names an unknown profile slot");
+    assert_eq!(error.kind(), ErrorKind::BadGateway);
+    assert_eq!(error.code(), ErrorCode::AgentError);
+    assert_eq!(error.details()["reason"], json!("unknown_profile_slot"));
+    assert_eq!(error.details()["activeAlias"], json!("custom"));
+    assert_eq!(
+        error.details()["validSlots"],
+        json!(["fable", "opus", "sonnet", "haiku"])
+    );
+    assert!(
+        !error
+            .details()
+            .to_string()
+            .contains("test-key-not-a-credential"),
+        "the 502 must not echo credentials: {}",
+        error.details()
+    );
+    assert_eq!(stub.main_calls(), 0, "no provider request was sent");
+
+    let row = store
+        .swarm_get_session(logical.as_str())
+        .await
+        .expect("read the row")
+        .expect("the failed create keeps its row");
+    assert_eq!(row.state, SessionState::Creating);
+
+    // Safe retry: correct the alias, reuse the persisted identity, run once.
+    let service = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp));
+    let recovered = service
+        .create_session(create_command(&logical, &cwd, Some("hello")))
+        .await
+        .expect("the retry completes the create");
+    assert!(!recovered.created);
+    assert_eq!(recovered.session.root_session_id, row.root_session_id);
+    wait_idle(&service, &logical).await;
+    assert_eq!(stub.main_calls(), 1);
+    assert_eq!(service.shutdown_all().await.len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_rejects_a_root_session_id_the_host_could_never_honor() {
     clear_telemetry_env();

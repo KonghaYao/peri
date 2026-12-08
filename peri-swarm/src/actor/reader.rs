@@ -308,7 +308,7 @@ struct ContinuationRun {
 ///
 /// Grouped because the caller already holds all of it in one scope and the
 /// values travel together: the live terminal frame reads the same ones.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct TerminalTurnRow {
     turn_id: String,
     status: TurnStatus,
@@ -319,6 +319,19 @@ struct TerminalTurnRow {
     /// Cumulative usage of the turn; `None` keeps whatever an earlier write
     /// stored.
     usage: Option<Value>,
+}
+
+/// A terminal whose durable write failed every bounded retry.
+///
+/// Kept in memory so the next read, cancel or accepted input can persist it
+/// instead of leaving a permanent open turn (#732). The live frames were not
+/// broadcast (they would announce a terminal `turns.retrieve` cannot confirm);
+/// a reconnect reconstructs them from the row once the retry succeeds.
+#[derive(Clone, Debug)]
+struct PendingTerminal {
+    request_id: String,
+    outcome: TurnOutcome,
+    row: TerminalTurnRow,
 }
 
 /// A terminal deferred by a steer, kept so [`ItemLog::abandon_steer`] can close
@@ -550,6 +563,9 @@ pub struct ItemLog {
     seq_lock: AsyncMutex<()>,
     /// 关闭时与 reader 的正常终态串行，避免覆盖已经写入的结果。
     turn_terminal: AsyncMutex<()>,
+    /// Terminal whose write is still owed to the store (#732). The live slot and
+    /// the in-memory turn are already cleared when this is set.
+    pending_terminal: Mutex<Option<PendingTerminal>>,
     /// Shared `MAX(seq)` for SSE heartbeats; updated after each append.
     tail: Arc<AtomicU64>,
     state: Mutex<LogState>,
@@ -605,6 +621,7 @@ impl ItemLog {
             channel,
             seq_lock: AsyncMutex::new(()),
             turn_terminal: AsyncMutex::new(()),
+            pending_terminal: Mutex::new(None),
             tail,
             state: Mutex::new(LogState::default()),
             active_watch,
@@ -645,20 +662,36 @@ impl ItemLog {
     /// Reconcile the lost host before ACP may launch any new work. A failed
     /// store write can be retried without interrupting a replacement runner.
     pub(super) async fn settle_interrupted_turn(&self) -> Result<(), SwarmError> {
-        let error = json!({
-            "code": "internal_error",
-            "message": "the turn was interrupted before it reached a terminal",
-        });
-        self.store
-            .swarm_close_open_turns(
-                &self.logical_id,
-                TurnStatus::Failed,
-                unix_now(),
-                Some(error),
-            )
+        let cause = crate::service::TurnSettlement::Interrupted;
+        let row = self
+            .store
+            .swarm_get_session(&self.logical_id)
             .await
-            .map_err(|error| store_failure("close_open_turns", error))?;
-        self.set_session_state(SessionState::Idle, None).await
+            .map_err(|error| store_failure("get_session", error))?;
+        let Some(row) = row else {
+            // The session row is gone (a concurrent delete): no state to reset,
+            // only orphan turn rows to close.
+            self.store
+                .swarm_close_open_turns(
+                    &self.logical_id,
+                    TurnStatus::Failed,
+                    unix_now(),
+                    Some(json!({ "code": "internal_error", "message": cause.message() })),
+                )
+                .await
+                .map_err(|error| store_failure("close_open_turns", error))?;
+            return Ok(());
+        };
+        crate::service::settle_ownerless_turns(
+            self.store.as_ref(),
+            &row,
+            cause,
+            // Attach has always returned the row to `idle`, even when the crash
+            // reset the state before an open turn row was written.
+            true,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Recovered output has no new Swarm user turn. Its streams were buffered

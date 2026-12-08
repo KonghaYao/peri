@@ -100,10 +100,12 @@ use crate::store::SwarmStore;
 pub(crate) mod vaults;
 pub use vaults::{vault_drain_from_env, vault_rekey_from_env};
 mod mini;
+mod profile_slots;
 mod stores;
 #[cfg(feature = "full")]
 use mini::drain;
 pub use mini::run_mini;
+pub(crate) use profile_slots::parse_settings_profiles;
 
 /// PostgreSQL DSN for the Peri session store.
 pub const SESSION_STORE_ENV: &str = "PERI_SWARM_SESSION_STORE";
@@ -295,6 +297,10 @@ pub enum BootstrapError {
     StateStoreOpen(String),
     #[error("cannot bind the gateway on {addr}: {reason}")]
     Bind { addr: SocketAddr, reason: String },
+    /// Mini could not reconcile the turns a previous process left open. Serving
+    /// would report `in_progress` for a session no host can execute.
+    #[error("cannot settle turns left open by the previous mini host: {0}")]
+    StaleTurnSettlement(String),
     #[error("cannot wait for a shutdown signal: {0}")]
     Signal(String),
     #[error("swarm gateway failed: {0}")]

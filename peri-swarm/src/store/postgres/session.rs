@@ -13,7 +13,8 @@ use super::sql::{
     session_list_sql, ATTACH_BINDING_SQL, DELETE_BINDINGS_SQL, DELETE_DANGLING_BINDING_SQL,
     DELETE_INPUTS_SQL, DELETE_ITEMS_SQL, DELETE_SESSION_SQL, DELETE_TURNS_SQL, INSERT_SESSION_SQL,
     LOCK_BINDING_SQL, PATCH_SESSION_SQL, REASSIGN_BINDINGS_SQL, SELECT_SESSION_ENV_ID_SQL,
-    SELECT_SESSION_SQL, UPDATE_SESSION_SQL, UPSERT_BINDING_SQL, UPSERT_SESSION_SQL,
+    SELECT_SESSION_SQL, UNSETTLED_SESSIONS_SQL, UPDATE_SESSION_SQL, UPSERT_BINDING_SQL,
+    UPSERT_SESSION_SQL,
 };
 use super::{commit, rollback, SwarmStateStore};
 use crate::domain::SessionsWindow;
@@ -167,6 +168,22 @@ impl SwarmStateStore {
             query = query.bind(key.clone()).bind(value.clone());
         }
         let rows = within_budget("list_sessions", query.fetch_all(self.pool())).await?;
+        rows.iter().map(decode_session).collect()
+    }
+
+    pub(super) async fn unsettled_sessions(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SwarmSessionRow>, StoreError> {
+        let rows = within_budget(
+            "unsettled_sessions",
+            sqlx::query(UNSETTLED_SESSIONS_SQL)
+                .bind(after.unwrap_or_default().to_owned())
+                .bind(i64::from(limit.clamp(1, 500)))
+                .fetch_all(self.pool()),
+        )
+        .await?;
         rows.iter().map(decode_session).collect()
     }
 

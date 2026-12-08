@@ -13,6 +13,13 @@ use crate::http::{build_router, AppState};
 use crate::service::SwarmService;
 use crate::store::SwarmStore;
 
+/// Bound for in-flight turns to write their own terminal before the close path
+/// settles them. Only this wait is bounded by the grace: each settlement write
+/// runs under the store budget, so a stalled state store can keep shutdown open
+/// well past it (and the settlement may still fail). Whatever remains is
+/// settled by the next startup scan.
+const SHUTDOWN_SETTLE_GRACE: Duration = Duration::from_secs(2);
+
 pub async fn run_mini(config: BootstrapConfig) -> Result<(), BootstrapError> {
     let listener =
         TcpListener::bind(config.bind_addr)
@@ -29,6 +36,14 @@ pub async fn run_mini(config: BootstrapConfig) -> Result<(), BootstrapError> {
         config.actor_config(vault_runtime),
         Some(resources),
     ));
+    // #730: Mini is one process, so before this point every persisted `running`
+    // row and open turn belongs to the previous host. Settling them here is what
+    // makes the first read after a restart say `idle`/`failed` instead of
+    // `in_progress`.
+    if let Err(error) = local.settle_ownerless_sessions().await {
+        let outcome = Err(BootstrapError::StaleTurnSettlement(error.to_string()));
+        return stores::close(store_shutdown, &state_store, outcome).await;
+    }
     let service: Arc<dyn SwarmService> = local.clone();
     let swarm_config = Arc::new(config.swarm_config());
     let mut state = AppState::new(service.clone(), swarm_config.clone())
@@ -64,7 +79,12 @@ pub async fn run_mini(config: BootstrapConfig) -> Result<(), BootstrapError> {
     if let Some(task) = scheduler.as_mut() {
         drain("automation scheduler", task).await;
     }
-    for report in local.shutdown_all().await {
+    // #730: with a writable state store a clean SIGTERM must not leave
+    // `running + in_progress`. The child close fails the in-flight prompt; turns
+    // still open after the bounded grace are settled as host-exited before the
+    // store closes. A stalled store can outlast that grace; the next startup
+    // settlement covers what was left.
+    for report in local.shutdown_all_and_settle(SHUTDOWN_SETTLE_GRACE).await {
         if !report.complete {
             tracing::warn!(session_id = %report.session_id, report = report.report, "session stop is unconfirmed");
         }

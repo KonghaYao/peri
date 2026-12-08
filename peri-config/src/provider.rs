@@ -49,6 +49,43 @@ pub enum ProviderError {
     UnexpectedAuth,
     #[error("Responses API key mode requires apiKey; choose chatgpt_plan explicitly for subscription authentication")]
     MissingApiKey,
+    #[error(
+        "profile alias `{alias}` is not a known profile slot; valid slots: fable, opus, sonnet, haiku"
+    )]
+    UnknownProfileSlot { alias: String },
+}
+
+impl ProviderError {
+    /// 稳定的机器可读原因码；不含任何凭据或上游载荷。
+    #[must_use]
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::UnknownType => "unknown_provider_type",
+            Self::MissingModelCapacity => "missing_model_capacity",
+            Self::InvalidEndpoint => "invalid_endpoint",
+            Self::InvalidSubscriptionReference => "invalid_subscription_reference",
+            Self::InvalidSubscriptionEndpoint => "invalid_subscription_endpoint",
+            Self::UnexpectedAuth => "unexpected_auth",
+            Self::MissingApiKey => "missing_api_key",
+            Self::UnknownProfileSlot { .. } => "unknown_profile_slot",
+        }
+    }
+
+    /// 可放进 HTTP 错误 `details` 的脱敏诊断。
+    ///
+    /// 未知槽额外给出 `activeAlias` 与 `validSlots`；其余错误只给原因码，
+    /// 不回显 endpoint、密钥或上游响应。
+    #[must_use]
+    pub fn failure_details(&self) -> serde_json::Value {
+        match self {
+            Self::UnknownProfileSlot { alias } => serde_json::json!({
+                "reason": self.reason(),
+                "activeAlias": alias,
+                "validSlots": crate::app::Profiles::ALL,
+            }),
+            _ => serde_json::json!({ "reason": self.reason() }),
+        }
+    }
 }
 
 /// Provider-level Responses endpoint and authentication, validated independently of any
@@ -234,6 +271,18 @@ fn resolve_with_policy(
             );
             Ok(None)
         }
+        // 持久化边界不因未知 `active_alias` 拒收整份配置（否则用户无法通过一次
+        // 保存修正它），但必须留下明确日志；运行期严格解析仍返回该错误。
+        ProviderError::UnknownProfileSlot { ref alias }
+            if policy == ResolutionPolicy::Snapshot =>
+        {
+            tracing::warn!(
+                alias = %alias,
+                valid_slots = %crate::app::Profiles::ALL.join(", "),
+                "selected profile alias is not a known profile slot; provider unavailable until the alias is corrected"
+            );
+            Ok(None)
+        }
         error => Err(error),
     })
 }
@@ -257,6 +306,11 @@ pub fn try_resolve_for_alias(
     settings: &PeriConfig,
     alias: &str,
 ) -> Result<Option<ResolvedProvider>, ProviderError> {
+    // 空 alias 表示“未选择”，不是未知槽；非空且不在 `Profiles` 时必须是
+    // 可判定错误，不能像旧实现那样通过 `resolve_profile` 返回 `None` 静默降级。
+    if let Some(error) = unknown_profile_slot(&settings.config, alias) {
+        return Err(error);
+    }
     let Some((provider, profile)) = resolve_profile(&settings.config, alias) else {
         return Ok(None);
     };
@@ -267,6 +321,16 @@ pub fn try_resolve_for_alias(
     )
 }
 
+/// 空 alias 视为未选择；非空且不是已知槽才是 [`ProviderError::UnknownProfileSlot`]。
+fn unknown_profile_slot(app: &AppConfig, alias: &str) -> Option<ProviderError> {
+    if alias.trim().is_empty() || app.profiles.get(alias).is_some() {
+        return None;
+    }
+    Some(ProviderError::UnknownProfileSlot {
+        alias: alias.to_owned(),
+    })
+}
+
 /// Explicit environment selection binds a configured provider ID and a model tier.
 /// The selected provider's model mapping owns the model name; a profile.model bound
 /// to another provider must not silently replace it.
@@ -275,6 +339,9 @@ fn resolve_for_provider_alias(
     provider_id: &str,
     alias: &str,
 ) -> Result<Option<ResolvedProvider>, ProviderError> {
+    if let Some(error) = unknown_profile_slot(&settings.config, alias) {
+        return Err(error);
+    }
     let Some(provider) = settings
         .config
         .providers
@@ -522,6 +589,65 @@ mod tests {
                 context_1m: false,
                 context_window: 200_000,
             })
+        );
+    }
+
+    #[test]
+    fn unknown_active_alias_is_a_structured_error() {
+        let mut config = settings("openai");
+        config.config.active_alias = "custom".into();
+        let error = try_resolve(&config, &BTreeMap::new()).expect_err("unknown profile slot");
+        assert_eq!(error.reason(), "unknown_profile_slot");
+        let details = error.failure_details();
+        assert_eq!(details["reason"], "unknown_profile_slot");
+        assert_eq!(details["activeAlias"], "custom");
+        assert_eq!(
+            details["validSlots"],
+            serde_json::json!(["fable", "opus", "sonnet", "haiku"])
+        );
+        for surface in [error.to_string(), details.to_string()] {
+            assert!(
+                !surface.contains("configured-key"),
+                "diagnostics must not echo credentials: {surface}"
+            );
+        }
+
+        // 持久化边界仍容忍该配置：保存不能被永久阻塞，但解析器已 warn。
+        assert_eq!(
+            try_resolve_snapshot(&config, &BTreeMap::new()).unwrap(),
+            None
+        );
+        // 已知但未配置的槽不是未知槽。
+        assert!(
+            matches!(
+                try_resolve_for_alias(&config, "haiku").unwrap(),
+                Some(ResolvedProvider::OpenAi { .. })
+            ),
+            "a known slot must keep resolving"
+        );
+    }
+
+    #[test]
+    fn unknown_environment_profile_alias_is_a_structured_error() {
+        let config = settings("openai");
+        let error = try_resolve(
+            &config,
+            &env(&[("MODEL_PROVIDER", "configured"), ("MODEL_TYPE", "custom")]),
+        )
+        .expect_err("unknown environment profile alias");
+        assert_eq!(error.reason(), "unknown_profile_slot");
+        assert_eq!(error.failure_details()["activeAlias"], "custom");
+    }
+
+    #[test]
+    fn an_empty_alias_is_unset_not_an_unknown_slot() {
+        let mut config = settings("openai");
+        config.config.active_alias.clear();
+        assert_eq!(try_resolve(&config, &BTreeMap::new()).unwrap(), None);
+        assert_eq!(
+            try_resolve_for_alias(&config, "").unwrap(),
+            None,
+            "an empty alias names no profile"
         );
     }
 

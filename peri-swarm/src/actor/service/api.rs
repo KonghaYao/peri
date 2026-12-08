@@ -460,6 +460,11 @@ impl SwarmService for AcpSwarmService {
         command: SessionUpdateCommand,
     ) -> Result<SessionView, SwarmError> {
         let _attach = self.attach_lock.lock().await;
+        // #732: settle a stale open turn this process cannot own before the
+        // resume-required gate; a failure that only lost its terminal write must
+        // not block updates forever. A live turn is untouched (the slot check
+        // follows).
+        self.reconcile_ownerless_turns(logical_id).await?;
         let row = self.require_row(logical_id).await?;
         // Same admission rule as `accept_input`: a running or accepted turn
         // owns the session. Holding the per-session admission lock across the
@@ -527,11 +532,17 @@ impl SwarmService for AcpSwarmService {
             }
             self.channels.lock().remove(logical_id.as_str());
         }
+        // The final projection runs the read-side reconciliation, which needs
+        // this session's admission itself. All mutation checks are done, so the
+        // lock was only held to keep an accept from opening a turn during them.
+        drop(_admission);
         self.view_by_id(logical_id).await
     }
 
     async fn delete_session(&self, logical_id: &LogicalId) -> Result<(), SwarmError> {
         let _attach = self.attach_lock.lock().await;
+        // Same stale-turn reconciliation as `update_session` (#732).
+        self.reconcile_ownerless_turns(logical_id).await?;
         let row = self.require_row(logical_id).await?;
         let runtime = self.sessions.lock().get(logical_id.as_str()).cloned();
         let _admission = match runtime.as_ref() {
@@ -642,6 +653,9 @@ impl SwarmService for AcpSwarmService {
         logical_id: &LogicalId,
         window: TurnsWindow,
     ) -> Result<TurnPage, SwarmError> {
+        // Same retry point as `sessions.retrieve`: a terminal that could not be
+        // persisted must not stay open forever (#732).
+        self.reconcile_ownerless_turns(logical_id).await?;
         self.require_row(logical_id).await?;
         crate::service::list_turns_from_store(self.store.as_ref(), logical_id.as_str(), &window)
             .await
@@ -652,6 +666,7 @@ impl SwarmService for AcpSwarmService {
         logical_id: &LogicalId,
         turn_id: &str,
     ) -> Result<OfficialTurn, SwarmError> {
+        self.reconcile_ownerless_turns(logical_id).await?;
         self.require_row(logical_id).await?;
         crate::service::get_turn_from_store(self.store.as_ref(), logical_id.as_str(), turn_id).await
     }
@@ -719,6 +734,12 @@ impl SwarmService for AcpSwarmService {
 
         // A lost approval or cancellation belongs to the dead host. Neither
         // is authority to start a replacement or schedule its durable queue.
+        if submission.kind == InputKind::Control {
+            // #732: a cancel must reconcile an ownerless open turn instead of
+            // acknowledging a no-op. With a live turn the slot check below
+            // still binds the cancel to that turn.
+            self.reconcile_ownerless_turns(logical_id).await?;
+        }
         let runtime = if submission.kind == InputKind::User {
             self.ensure_live(logical_id).await?;
             let runtime = self.runtime(logical_id)?;
@@ -853,10 +874,21 @@ impl SwarmService for AcpSwarmService {
                 .log
                 .record_user_input(Some(&submission.input_id), &text)
                 .await?;
+            let turn_id = turn_id_for_item(&item_id);
+            debug_assert_eq!(
+                turn_id,
+                crate::domain::turn_id_for_input(&submission.input_id),
+                "the reservation and the user item must name the same turn"
+            );
+            // #731: the 202's promise must be a durable fact. The queued row is
+            // written before the response; `begin_turn` reuses this same row.
+            self.reserve_turn(runtime, &submission.input_id, &turn_id)
+                .await?;
             Some(PendingTurn {
                 logical_id: logical_id.clone(),
                 text,
-                turn_id: turn_id_for_item(&item_id),
+                turn_id,
+                input_id: Some(submission.input_id.clone()),
                 vault_hold,
             })
         } else {
@@ -877,6 +909,7 @@ impl SwarmService for AcpSwarmService {
             &runtime,
             &pending.text,
             &pending.turn_id,
+            pending.input_id.as_deref(),
             pending.vault_hold,
         )
         .await
