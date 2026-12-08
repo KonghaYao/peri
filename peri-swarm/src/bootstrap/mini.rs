@@ -1,13 +1,12 @@
 //! Single-process Swarm hosting through the same API and ACP service.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::{signal, stores, task_end, vaults, BootstrapConfig, BootstrapError};
+use super::tasks::{drain, task_end};
+use super::{signal, stores, vaults, BootstrapConfig, BootstrapError};
 use crate::actor::AcpSwarmService;
 use crate::http::{build_router, AppState};
 use crate::service::SwarmService;
@@ -73,20 +72,4 @@ pub async fn run_mini(config: BootstrapConfig) -> Result<(), BootstrapError> {
         drain("swarm mini gateway", &mut gateway).await;
     }
     stores::close(store_shutdown, &state_store, outcome).await
-}
-
-/// Wait for a cancelled server task to finish its graceful shutdown.
-pub(super) async fn drain(component: &'static str, task: &mut JoinHandle<Result<(), String>>) {
-    match tokio::time::timeout(Duration::from_secs(10), &mut *task).await {
-        Ok(Ok(Ok(()))) => tracing::debug!(component, "task stopped"),
-        Ok(Ok(Err(error))) => tracing::warn!(component, error, "task stopped with an error"),
-        Ok(Err(error)) => tracing::warn!(component, error = %error, "task join failed"),
-        Err(_) => {
-            tracing::warn!(
-                component,
-                "task did not stop within the grace period; aborting"
-            );
-            task.abort();
-        }
-    }
 }

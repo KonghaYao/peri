@@ -102,9 +102,10 @@ pub use vaults::{vault_drain_from_env, vault_rekey_from_env};
 mod mini;
 mod signal;
 mod stores;
-#[cfg(feature = "full")]
-use mini::drain;
+mod tasks;
 pub use mini::run_mini;
+#[cfg(feature = "full")]
+use tasks::{drain, task_end};
 
 /// PostgreSQL DSN for the Peri session store.
 pub const SESSION_STORE_ENV: &str = "PERI_SWARM_SESSION_STORE";
@@ -942,18 +943,6 @@ fn validate_sandbox_token(value: &str, variable: &'static str) -> Result<(), Con
         });
     }
     Ok(())
-}
-
-/// Flatten one finished server task into a diagnosable reason.
-fn task_end(
-    component: &'static str,
-    result: Result<Result<(), String>, tokio::task::JoinError>,
-) -> String {
-    match result {
-        Ok(Ok(())) => format!("{component} stopped without an error"),
-        Ok(Err(error)) => error,
-        Err(error) => format!("{component} task failed: {error}"),
-    }
 }
 
 /// Return free allocator pages to the OS (Linux/glibc only; a no-op elsewhere).
