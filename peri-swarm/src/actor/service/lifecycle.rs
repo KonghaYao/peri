@@ -6,69 +6,66 @@
 
 use super::*;
 
-impl AcpSwarmService {
-    /// Close every persisted open turn that no live process can own.
-    ///
-    /// Mini calls this before it starts serving. One process means every
-    /// `running` row and open turn belongs to a previous host, so the scan is a
-    /// proof; multi-host deployments must not reuse it. Vault sessions keep
-    /// their dedicated stop/opening fences and are skipped.
-    pub async fn settle_ownerless_sessions(&self) -> Result<usize, SwarmError> {
-        const PAGE: u32 = 200;
-        let mut after: Option<String> = None;
-        let mut settled = 0usize;
-        loop {
-            let rows = self
-                .store
-                .swarm_unsettled_sessions(after.as_deref(), PAGE)
-                .await
-                .map_err(|error| store_failure("unsettled_sessions", error))?;
-            let short = rows.len() < PAGE as usize;
-            for row in &rows {
-                if is_vault_session(row) {
-                    tracing::debug!(
-                        logical_id = %row.logical_id,
-                        "vault session left to its dedicated recovery"
-                    );
-                    continue;
-                }
-                crate::service::settle_ownerless_turns(
-                    self.store.as_ref(),
-                    row,
-                    crate::service::TurnSettlement::HostExited,
-                    false,
-                )
-                .await?;
-                settled += 1;
-                tracing::info!(
+/// Close every persisted open turn that no live process can own.
+///
+/// Mini calls this before it starts serving. One process means every `running`
+/// row and open turn belongs to a previous host, so the scan is a proof;
+/// multi-host deployments must not reuse it. Vault sessions keep their
+/// dedicated stop/opening fences and are skipped.
+///
+/// A free function because the scan is process-wide: it belongs to the keyed
+/// directory, not to one session's executor.
+pub(crate) async fn settle_ownerless_sessions(store: &dyn SwarmStore) -> Result<usize, SwarmError> {
+    const PAGE: u32 = 200;
+    let mut after: Option<String> = None;
+    let mut settled = 0usize;
+    loop {
+        let rows = store
+            .swarm_unsettled_sessions(after.as_deref(), PAGE)
+            .await
+            .map_err(|error| store_failure("unsettled_sessions", error))?;
+        let short = rows.len() < PAGE as usize;
+        for row in &rows {
+            if is_vault_session(row) {
+                tracing::debug!(
                     logical_id = %row.logical_id,
-                    "settled a turn left open by the previous mini host"
+                    "vault session left to its dedicated recovery"
                 );
+                continue;
             }
-            match rows.last() {
-                Some(row) => after = Some(row.logical_id.clone()),
-                None => break,
-            }
-            if short {
-                break;
-            }
+            crate::service::settle_ownerless_turns(
+                store,
+                row,
+                crate::service::TurnSettlement::HostExited,
+                false,
+            )
+            .await?;
+            settled += 1;
+            tracing::info!(
+                logical_id = %row.logical_id,
+                "settled a turn left open by the previous mini host"
+            );
         }
-        Ok(settled)
+        match rows.last() {
+            Some(row) => after = Some(row.logical_id.clone()),
+            None => break,
+        }
+        if short {
+            break;
+        }
     }
+    Ok(settled)
+}
 
-    /// Remove every ordinary runtime, so no later input can attach to a host
-    /// that is about to be stopped.
+impl AcpSwarmService {
+    /// Remove the ordinary runtime, so no later input can attach to a host that
+    /// is about to be stopped.
     pub(super) async fn take_ordinary_runtimes(&self) -> Vec<Arc<SessionRuntime>> {
-        let mut sessions = self.sessions.lock();
-        let ordinary: Vec<_> = sessions
-            .iter()
-            .filter(|(_, rt)| rt.vault.is_none())
-            .map(|(id, _)| id.clone())
-            .collect();
-        ordinary
-            .into_iter()
-            .filter_map(|id| sessions.remove(&id))
-            .collect()
+        let mut slot = self.slot.lock();
+        match slot.as_ref() {
+            Some(runtime) if runtime.vault.is_none() => slot.take().into_iter().collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Settle a persistent open turn that this process provably cannot be
@@ -88,7 +85,7 @@ impl AcpSwarmService {
         &self,
         logical_id: &LogicalId,
     ) -> Result<u64, SwarmError> {
-        let Some(runtime) = self.sessions.lock().get(logical_id.as_str()).cloned() else {
+        let Some(runtime) = self.slot_for(logical_id) else {
             return Ok(0);
         };
         if runtime.vault.is_some() || runtime.child.recovering() {

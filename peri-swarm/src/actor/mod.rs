@@ -26,3 +26,4 @@ pub use runtime::{AcpChild, CancelTarget, ChildConfig, ChildShutdown};
 pub use service::{AcpSwarmService, ActorServiceConfig};
 #[cfg(feature = "full")]
 pub use swarm::{SwarmActor, ACTOR_NAME};
+pub(crate) use vault_host::VaultHostStops;

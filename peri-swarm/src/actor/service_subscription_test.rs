@@ -59,7 +59,7 @@ async fn a_tail_subscription_to_an_unknown_session_fails_before_allocating_a_hub
         .await
         .expect_err("a missing persisted session remains unknown");
     assert_eq!(error.code(), ErrorCode::UnknownAgent);
-    assert!(service.channels.lock().is_empty());
+    assert!(service.hub.lock().is_none());
 }
 
 /// `sessions.list` sees a pending approval only through the executor overlay;

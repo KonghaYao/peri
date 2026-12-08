@@ -2,6 +2,7 @@
 //! projection. The model stays the deterministic local stub; no paid provider
 //! is involved.
 use super::*;
+use peri_swarm::actor::service::{LocalSessionDirectory, SessionFactory};
 use peri_swarm::domain::{SessionStatus, SessionsWindow, TurnStatus};
 use peri_swarm::service::SwarmService;
 
@@ -90,16 +91,17 @@ async fn startup_settlement_closes_turns_left_by_a_previous_host() {
         .await
         .expect("open turn");
 
-    let executor = Arc::new(AcpSwarmService::new(
-        store.clone(),
-        ActorServiceConfig::default(),
-    ));
-    assert_eq!(executor.settle_ownerless_sessions().await.unwrap(), 1);
-    let service = ProductionSwarmService::with_commands(store.clone(), None, Arc::clone(&executor));
+    // Mini assembly: the startup scan belongs to the directory, not to a key.
+    let factory =
+        SessionFactory::per_activation(store.clone(), ActorServiceConfig::default(), None);
+    let directory = Arc::new(LocalSessionDirectory::new(factory, store.clone()));
+    assert_eq!(directory.settle_ownerless_sessions().await.unwrap(), 1);
+    let service =
+        ProductionSwarmService::with_commands(store.clone(), None, Arc::clone(&directory));
     let view = service.retrieve_session(&logical).await.unwrap();
     assert_eq!(view.status, SessionStatus::Idle);
     assert_eq!(view.state, SessionState::Idle);
-    let turn = executor.get_turn(&logical, "turn_open").await.unwrap();
+    let turn = service.get_turn(&logical, "turn_open").await.unwrap();
     assert_eq!(turn.status, "failed");
     assert_eq!(
         turn.error.as_ref().unwrap()["message"],

@@ -2,8 +2,8 @@
 //!
 //! A factory fixes the sharing boundary before any key is served: Cluster
 //! builds one per actor so a successor never inherits the previous actor's
-//! stop proofs; Mini will build one per process and share the ledger and stop
-//! token across keyed executors (S3). Executors of one factory share the
+//! stop proofs; Mini builds one per process and shares the ledger and stop
+//! token across every keyed executor. Executors of one factory share the
 //! configuration `Arc` and one lazy [`SubagentReader`], so assembling a key
 //! never copies `settings_json` or opens another read-only pool.
 
@@ -36,9 +36,8 @@ impl SessionFactory {
         )
     }
 
-    /// Mini scope: callers own one ledger and one process stop token. S3 wires
-    /// the keyed directory to this entry point.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Mini scope: callers own one ledger and one process stop token. The keyed
+    /// directory assembles every executor through this entry point.
     #[must_use]
     pub(crate) fn shared_process(
         store: Arc<dyn SwarmStore>,
@@ -69,18 +68,16 @@ impl SessionFactory {
         }
     }
 
-    /// Build the executor for `key`.
-    ///
-    /// S2 keeps the runtime map shared inside the executor; S3 narrows it to
-    /// this key.
+    /// Build the single-key executor for `key`.
     #[must_use]
-    pub fn executor(&self, _key: LogicalId) -> AcpSwarmService {
+    pub fn executor(&self, key: LogicalId) -> AcpSwarmService {
         AcpSwarmService::assemble(
             Arc::clone(&self.store),
             Arc::clone(&self.config),
             self.session_resources.as_ref().map(Arc::clone),
             Arc::clone(&self.subagent_reader),
             self.stop.clone(),
+            Some(key),
         )
     }
 }

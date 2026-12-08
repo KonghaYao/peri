@@ -633,12 +633,10 @@ impl AcpSwarmService {
         decision: ApprovalDecision,
         input_id: Option<String>,
     ) -> Result<ApprovalReceipt, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
         self.require_row(logical_id).await?;
         let runtime = self
-            .sessions
-            .lock()
-            .get(logical_id.as_str())
-            .cloned()
+            .slot_for(logical_id)
             .ok_or_else(|| SwarmError::required_action_settled(request_id, "actor_lost"))?;
         match runtime
             .log
@@ -712,6 +710,7 @@ impl AcpSwarmService {
         logical_id: &LogicalId,
         expected: Option<&str>,
     ) -> Result<(), SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
         let runtime = self.runtime(logical_id)?;
         let active = {
             let _admission = runtime.admission.lock().await;
@@ -759,15 +758,14 @@ impl AcpSwarmService {
     /// The entry survives only while the target turn holds the slot: once the
     /// host left it, a retry is an `existing` no-op and cannot reach a later
     /// turn. The map is in-memory by design — a new actor has no host to
-    /// re-notify.
+    /// re-notify. One executor serves one key, so `inputId` alone is unique.
     pub(super) fn note_cancel_target(&self, logical_id: &LogicalId, input_id: &str, target: &str) {
-        let key = (logical_id.as_str().to_owned(), input_id.to_owned());
         let live = self.live_slot_request(logical_id).as_deref() == Some(target);
         let mut cancels = self.accepted_cancels.lock();
         if live {
-            cancels.insert(key, target.to_owned());
+            cancels.insert(input_id.to_owned(), target.to_owned());
         } else {
-            cancels.remove(&key);
+            cancels.remove(input_id);
         }
     }
 
@@ -780,26 +778,25 @@ impl AcpSwarmService {
         logical_id: &LogicalId,
         input_id: &str,
     ) -> Result<(), SwarmError> {
-        let key = (logical_id.as_str().to_owned(), input_id.to_owned());
-        let Some(target) = self.accepted_cancels.lock().get(&key).cloned() else {
+        let Some(target) = self.accepted_cancels.lock().get(input_id).cloned() else {
             return Ok(());
         };
         if self.live_slot_request(logical_id).as_deref() != Some(target.as_str()) {
-            self.accepted_cancels.lock().remove(&key);
+            self.accepted_cancels.lock().remove(input_id);
             return Ok(());
         }
         self.cancel_turn(logical_id, Some(&target))
             .await
             .map_err(cancel_redelivery_failure)?;
         if self.live_slot_request(logical_id).as_deref() != Some(target.as_str()) {
-            self.accepted_cancels.lock().remove(&key);
+            self.accepted_cancels.lock().remove(input_id);
         }
         Ok(())
     }
 
     /// The request id currently holding the turn slot, if a live runtime has one.
     pub(super) fn live_slot_request(&self, logical_id: &LogicalId) -> Option<String> {
-        let runtime = self.sessions.lock().get(logical_id.as_str()).cloned()?;
+        let runtime = self.slot_for(logical_id)?;
         let slot = runtime.turn.borrow().clone();
         slot.map(|slot| slot.request_id)
     }

@@ -751,8 +751,10 @@ async fn recovery_uses_pinned_value_and_delete_denies_new_input() {
     );
 
     fixture.bridge.check_next_payload(next);
-    fixture
-        .actor
+    // One executor serves one key (Mini's directory creates this one per
+    // logicalId); the pinned host stays live in its own executor.
+    let rotated = fixture.next_owner();
+    rotated
         .create_session(fixture.command("rotated-vault", VaultIds::Replace(vec![vault.clone()])))
         .await
         .expect("新挂载使用轮换后的值");
@@ -801,6 +803,9 @@ async fn recovery_uses_pinned_value_and_delete_denies_new_input() {
             .vault_ids,
         vec![vault]
     );
+    for report in rotated.shutdown_all().await {
+        assert!(report.complete, "测试宿主未退出");
+    }
     fixture.close_hosts().await;
 }
 

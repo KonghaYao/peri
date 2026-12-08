@@ -167,7 +167,7 @@ impl AcpSwarmService {
             stopped?;
             return Err(error);
         }
-        self.sessions.lock().insert(row.logical_id.clone(), runtime);
+        self.publish_runtime(runtime);
         opening.publish();
         Ok(())
     }
@@ -309,7 +309,7 @@ impl AcpSwarmService {
             self.latch_vault_stop(row).await?;
             return Err(stop_unconfirmed());
         }
-        self.sessions.lock().remove(id);
+        self.clear_runtime(id);
         stops.confirmed(id, &row.root_session_id);
         stops.finish(id, &stop);
         Ok(())
@@ -399,18 +399,20 @@ impl AcpSwarmService {
         self.config.vaults.stops.retire();
         let _attach = self.attach_lock.lock().await;
         let mut ids = self.config.vaults.stops.session_ids();
+        // S3 keeps the shared ledger's whole table here; S5 narrows it to this
+        // executor's key when Mini shares one ledger across keyed executors.
         ids.extend(
-            self.sessions
+            self.slot
                 .lock()
                 .iter()
-                .filter(|(_, runtime)| runtime.vault.is_some())
-                .map(|(id, _)| id.clone()),
+                .filter(|runtime| runtime.vault.is_some())
+                .map(|runtime| runtime.log.logical_id().to_owned()),
         );
         ids.sort_unstable();
         ids.dedup();
         let mut reports = Vec::new();
         for id in ids {
-            let runtime = self.sessions.lock().get(&id).cloned();
+            let runtime = self.slot_for_key(&id);
             let _admission = match &runtime {
                 Some(runtime) => Some(runtime.admission.lock().await),
                 None => None,

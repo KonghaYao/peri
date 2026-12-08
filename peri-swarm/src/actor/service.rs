@@ -1,5 +1,10 @@
 //! In-process ACP-backed session executor ([`SessionCommands`], S4).
 //!
+//! One instance serves one `logicalId`: the keyed directory hands out one
+//! executor per key in Mini, and a Rivet actor owns one. The slot therefore
+//! holds at most one [`SessionRuntime`], the hub one stream generation, and the
+//! cancel receipts are keyed by `inputId` alone.
+//!
 //! One [`SessionRuntime`] owns one [`AcpChild`] and its [`ItemLog`]. Turn
 //! admission is serialized per session so that:
 //!
@@ -33,13 +38,20 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod api;
+mod create;
+mod directory;
+mod errors;
 mod factory;
 mod host;
 mod lifecycle;
 mod turns;
 mod vault_sessions;
 
+use errors::*;
+
+pub use directory::LocalSessionDirectory;
 pub use factory::SessionFactory;
+pub(crate) use lifecycle::settle_ownerless_sessions;
 
 use super::reader::{
     ApprovalClaim, ApprovalCompletion, ApprovalReceipt, ItemLog, SteerReservation, TurnOutcome,
@@ -58,7 +70,7 @@ use crate::domain::{
     OfficialSubagent, OfficialTurn, SandboxView, SessionState, SessionView, StreamEvent,
     SubagentPage, SubagentRecord, SubagentsWindow, SwarmError, TurnPage, TurnView, TurnsWindow,
 };
-use crate::sandbox::{SandboxClient, SandboxClientError, SandboxMcpBinding};
+use crate::sandbox::{SandboxClient, SandboxMcpBinding};
 use crate::service::official_items::item_page;
 use crate::service::{
     AcceptedInput, CreateSessionCommand, CreateSessionResult, EventSubscription, PendingTurn,
@@ -344,6 +356,7 @@ pub struct HostHistoryPage {
 /// SSE heartbeats, so `lastItemSeq` reflects the session, not one viewer.
 #[derive(Clone, Debug)]
 struct StreamHub {
+    logical_id: String,
     sender: broadcast::Sender<StreamEvent>,
     tail: Arc<AtomicU64>,
 }
@@ -355,17 +368,23 @@ pub struct AcpSwarmService {
     /// Deployment-owned session-store handle shared by every child. `None`
     /// keeps the per-child open path.
     session_resources: Option<Arc<dyn SessionResources>>,
-    sessions: Mutex<HashMap<String, Arc<SessionRuntime>>>,
-    channels: Mutex<HashMap<String, StreamHub>>,
+    /// The one key this executor serves. `None` is the standalone constructor
+    /// used by tests, which accepts any key (still one live runtime at a time).
+    key: Option<LogicalId>,
+    /// At most one live root session. A keyed executor only ever holds its own.
+    slot: Mutex<Option<Arc<SessionRuntime>>>,
+    /// SSE channel of the current host generation; delete and a host change
+    /// reset it so an old stream never continues into the next host.
+    hub: Mutex<Option<StreamHub>>,
     /// Accepted cancels whose target turn still holds the slot, keyed by
-    /// `(logicalId, inputId)`.
+    /// `inputId`.
     ///
     /// A cancel receipt is written only after `session/cancel` was delivered.
     /// If the host does not leave the slot within the wait bound, a same-key
     /// replay must deliver the notification again — but only to that same turn.
     /// The map is live-only: an actor restart drops it, and a new actor never
     /// re-delivers a cancel addressed to a host that is gone.
-    accepted_cancels: Mutex<HashMap<(String, String), String>>,
+    accepted_cancels: Mutex<HashMap<String, String>>,
     /// Serializes `create_session` so two concurrent creates cannot reserve two
     /// hosts for the same logical id.
     create_lock: AsyncMutex<()>,
@@ -414,6 +433,7 @@ impl AcpSwarmService {
             session_resources,
             subagent_reader,
             CancellationToken::new(),
+            None,
         )
     }
 
@@ -424,13 +444,15 @@ impl AcpSwarmService {
         session_resources: Option<Arc<dyn SessionResources>>,
         subagent_reader: Arc<SubagentReader>,
         actor_stop: CancellationToken,
+        key: Option<LogicalId>,
     ) -> Self {
         Self {
             store,
             config,
             session_resources,
-            sessions: Mutex::new(HashMap::new()),
-            channels: Mutex::new(HashMap::new()),
+            key,
+            slot: Mutex::new(None),
+            hub: Mutex::new(None),
             accepted_cancels: Mutex::new(HashMap::new()),
             create_lock: AsyncMutex::new(()),
             attach_lock: AsyncMutex::new(()),
@@ -461,23 +483,81 @@ impl AcpSwarmService {
     /// SSE channel and tail of a session. Callers register the stream before
     /// `create_session` runs the first turn (`SessionCommands::open_stream`).
     fn hub_for(&self, logical_id: &str) -> StreamHub {
-        let mut channels = self.channels.lock();
-        channels
-            .entry(logical_id.to_owned())
-            .or_insert_with(|| {
-                let (sender, _receiver) = broadcast::channel(self.config.channel_capacity.max(1));
-                StreamHub {
-                    sender,
-                    tail: Arc::new(AtomicU64::new(0)),
-                }
-            })
-            .clone()
+        let mut hub = self.hub.lock();
+        if let Some(current) = hub.as_ref().filter(|hub| hub.logical_id == logical_id) {
+            return current.clone();
+        }
+        let (sender, _receiver) = broadcast::channel(self.config.channel_capacity.max(1));
+        let created = StreamHub {
+            logical_id: logical_id.to_owned(),
+            sender,
+            tail: Arc::new(AtomicU64::new(0)),
+        };
+        *hub = Some(created.clone());
+        created
+    }
+
+    /// End the key's current stream (delete, or a host the update replaced).
+    fn clear_hub(&self, logical_id: &str) {
+        let mut hub = self.hub.lock();
+        if hub.as_ref().is_some_and(|hub| hub.logical_id == logical_id) {
+            *hub = None;
+        }
+    }
+
+    /// Refuse a command addressed to another key.
+    ///
+    /// A key mismatch is a routing bug, not an unknown session: the caller
+    /// reached the wrong executor and must see it instead of another session's
+    /// data. The standalone (test) constructor accepts any key.
+    fn ensure_key(&self, logical_id: &str) -> Result<(), SwarmError> {
+        if self
+            .key
+            .as_ref()
+            .is_none_or(|key| key.as_str() == logical_id)
+        {
+            return Ok(());
+        }
+        Err(SwarmError::new(
+            ErrorKind::BadRequest,
+            ErrorCode::InvalidRequest,
+            "logicalId does not match the executor key",
+        ))
+    }
+
+    /// The live runtime of this key, if the slot currently holds it.
+    fn slot_for(&self, logical_id: &LogicalId) -> Option<Arc<SessionRuntime>> {
+        self.slot_for_key(logical_id.as_str())
+    }
+
+    fn slot_for_key(&self, logical_id: &str) -> Option<Arc<SessionRuntime>> {
+        self.slot
+            .lock()
+            .as_ref()
+            .filter(|runtime| runtime.log.logical_id() == logical_id)
+            .cloned()
+    }
+
+    /// Publish the one runtime this executor may hold.
+    fn publish_runtime(&self, runtime: Arc<SessionRuntime>) {
+        *self.slot.lock() = Some(runtime);
+    }
+
+    /// Drop the runtime of `logical_id` without returning it.
+    fn clear_runtime(&self, logical_id: &str) {
+        let mut slot = self.slot.lock();
+        if slot
+            .as_ref()
+            .is_some_and(|runtime| runtime.log.logical_id() == logical_id)
+        {
+            *slot = None;
+        }
     }
 
     /// Whether this instance owns a live ACP host for `logical_id`.
     #[must_use]
     pub fn is_live(&self, logical_id: &LogicalId) -> bool {
-        self.sessions.lock().contains_key(logical_id.as_str())
+        self.slot_for(logical_id).is_some()
     }
 
     /// Test-only forwarding of the host's `mcp/list` projection for one session.
@@ -486,10 +566,9 @@ impl AcpSwarmService {
     /// wired to any HTTP route and returns the host's existing projection as-is.
     #[doc(hidden)]
     pub async fn mcp_server_list(&self, logical_id: &str) -> Result<Value, SwarmError> {
+        self.ensure_key(logical_id)?;
         let child = self
-            .sessions
-            .lock()
-            .get(logical_id)
+            .slot_for_key(logical_id)
             .map(|runtime| Arc::clone(&runtime.child))
             .ok_or_else(|| SwarmError::unknown_agent(logical_id))?;
         child.mcp_server_list().await.map_err(child_error)
@@ -510,9 +589,7 @@ impl AcpSwarmService {
         root_session_id: &str,
     ) -> Result<Vec<SubagentRecord>, SwarmError> {
         let live = self
-            .sessions
-            .lock()
-            .get(logical_id.as_str())
+            .slot_for(logical_id)
             .and_then(|runtime| runtime.child.session_resources());
         if let Some(resources) = live {
             return records_from(resources.as_ref(), root_session_id).await;
@@ -527,10 +604,7 @@ impl AcpSwarmService {
     }
 
     fn runtime(&self, logical_id: &LogicalId) -> Result<Arc<SessionRuntime>, SwarmError> {
-        self.sessions
-            .lock()
-            .get(logical_id.as_str())
-            .cloned()
+        self.slot_for(logical_id)
             .ok_or_else(|| SwarmError::unknown_agent(logical_id.as_str()))
     }
 
@@ -543,10 +617,8 @@ impl AcpSwarmService {
             self.check_vault_admission()?;
         }
         if self
-            .sessions
-            .lock()
-            .get(logical_id.as_str())
-            .is_some_and(|current| Arc::ptr_eq(current, admitted))
+            .slot_for(logical_id)
+            .is_some_and(|current| Arc::ptr_eq(&current, admitted))
         {
             return Ok(());
         }
@@ -643,7 +715,7 @@ impl AcpSwarmService {
         let mut row = self.require_row(logical_id).await?;
         // Make the persisted approval facts catch up with the host deadline
         // before the row is projected.
-        let runtime = self.sessions.lock().get(logical_id.as_str()).cloned();
+        let runtime = self.slot_for(logical_id);
         if let Some(runtime) = &runtime {
             if runtime.child.recovering() {
                 row.state = SessionState::Running;
@@ -666,9 +738,7 @@ impl AcpSwarmService {
 
     /// Current pending approvals of the live runtime (empty when not live).
     fn live_required_actions(&self, logical_id: &LogicalId) -> Vec<Value> {
-        self.sessions
-            .lock()
-            .get(logical_id.as_str())
+        self.slot_for(logical_id)
             .map_or_else(Vec::new, |runtime| runtime.log.required_actions())
     }
 
@@ -695,6 +765,7 @@ impl AcpSwarmService {
         cursor: Option<&str>,
         limit: Option<u32>,
     ) -> Result<HostHistoryPage, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
         let runtime = self.runtime(logical_id)?;
         let response = match cursor {
             Some(cursor) => runtime.child.load_page(cursor, limit).await,
@@ -737,14 +808,13 @@ impl AcpSwarmService {
         logical_id: &LogicalId,
         start: EventCursor,
     ) -> Result<Vec<StreamEvent>, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
         if start.cursor().is_none() {
             return Ok(Vec::new());
         }
         let session = self.require_row(logical_id).await?;
         let live_open_turn = self
-            .sessions
-            .lock()
-            .get(logical_id.as_str())
+            .slot_for(logical_id)
             .is_some_and(|runtime| runtime.log.has_open_turn());
         crate::service::replay_backlog(self.store.as_ref(), &session, start, live_open_turn).await
     }
@@ -767,7 +837,8 @@ impl AcpSwarmService {
         logical_id: &LogicalId,
         start: EventCursor,
     ) -> Result<Vec<StreamEvent>, SwarmError> {
-        let runtime = self.sessions.lock().get(logical_id.as_str()).cloned();
+        self.ensure_key(logical_id.as_str())?;
+        let runtime = self.slot_for(logical_id);
         if let Some(runtime) = &runtime {
             runtime.log.settle_expired_approvals().await?;
         }
@@ -779,214 +850,6 @@ impl AcpSwarmService {
         }
         Ok(backlog)
     }
-}
-
-/// A caller-reserved root id must be the shape Peri accepts (UUIDv7).
-///
-/// Validating before the row is written keeps a refused identity out of the
-/// store: a `creating` row the host can never honor would make every retry fail
-/// the same way with no way forward.
-fn validate_root_session_id(root_session_id: &str) -> Result<(), SwarmError> {
-    let valid = Uuid::parse_str(root_session_id)
-        .is_ok_and(|id| id.get_version() == Some(uuid::Version::SortRand));
-    if valid {
-        return Ok(());
-    }
-    Err(SwarmError::invalid_input("rootSessionId must be a UUIDv7")
-        .with_details(json!({ "field": "rootSessionId" })))
-}
-
-/// One diagnosable failure for a create that could neither attach nor create
-/// its persisted identity.
-///
-/// Upstream messages are not echoed (they may embed provider payloads); the
-/// contract codes and details stay inspectable so the caller can tell an
-/// unreachable host from a refused identity.
-fn create_recovery_failure(
-    row: &SwarmSessionRow,
-    attach: &SwarmError,
-    spawn: &SwarmError,
-) -> SwarmError {
-    tracing::warn!(
-        logical_id = row.logical_id.as_str(),
-        root_session_id = %row.root_session_id,
-        attach = %attach,
-        spawn = %spawn,
-        "swarm interrupted create could neither attach nor create the peri session"
-    );
-    SwarmError::upstream_unavailable("create_recovery_failed").with_details(json!({
-        "logicalId": row.logical_id,
-        "rootSessionId": row.root_session_id,
-        "attach": { "code": attach.code().as_str(), "details": attach.details() },
-        "spawn": { "code": spawn.code().as_str(), "details": spawn.details() },
-    }))
-}
-
-/// A retried create must address the same environment identity; changing the
-/// kind or the explicit environment id is a real identity conflict.
-fn check_environment_identity(
-    row: &EnvironmentRef,
-    command: &CreateSessionCommand,
-) -> Result<(), SwarmError> {
-    let conflict = |field: &str| {
-        SwarmError::new(
-            ErrorKind::Conflict,
-            ErrorCode::IdentityConflict,
-            "logicalId already exists with a different environment",
-        )
-        .with_details(json!({ "field": field }))
-    };
-    if row.kind != command.environment {
-        return Err(conflict("environment"));
-    }
-    if let (Some(bound), Some(requested)) = (row.id.as_deref(), command.environment_id.as_deref()) {
-        if bound != requested {
-            return Err(conflict("environment.environment_id"));
-        }
-    }
-    Ok(())
-}
-
-/// A reattach must never mint a fresh environment for an existing session.
-///
-/// A hosted session whose stored environment id is absent, or whose binding no
-/// longer exists, is a `404`: the workspace identity is gone and silently
-/// reserving a new one would move the session onto a different filesystem.
-fn environment_not_bound_error() -> SwarmError {
-    SwarmError::new(
-        ErrorKind::NotFound,
-        ErrorCode::UnknownEnvironment,
-        "the session environment is not bound in this deployment",
-    )
-    .with_details(json!({
-        "field": "environment.environment_id",
-        "reason": "not_bound",
-    }))
-}
-
-/// Map a sandbox service failure to the HTTP contract without echoing
-/// credentials or the service response body.
-fn sandbox_bridge_error(error: SandboxClientError) -> SwarmError {
-    error.warn("reserve_session_environment", None);
-    let (status, upstream_code, reason) = match error {
-        SandboxClientError::Unavailable(_) => (None, None, "unreachable"),
-        SandboxClientError::NotFound => {
-            (Some(404), Some("sandbox_not_found".to_owned()), "not_found")
-        }
-        SandboxClientError::Rejected {
-            status,
-            code,
-            message: _,
-        } => (Some(status), Some(code), "rejected"),
-        SandboxClientError::Invalid(_) => (None, None, "invalid_response"),
-    };
-    let mut details = json!({
-        "operation": "sandbox_reserve",
-        "reason": reason,
-    });
-    if let Some(status) = status {
-        details["upstreamStatus"] = json!(status);
-    }
-    if let Some(code) = upstream_code {
-        details["upstreamCode"] = json!(code);
-    }
-    SwarmError::upstream_unavailable("sandbox_reserve").with_details(details)
-}
-
-/// Map a child failure to the HTTP contract. Upstream messages are dropped
-/// from the response body (they may embed provider payloads); the JSON-RPC code
-/// is preserved.
-fn child_error(error: ChildError) -> SwarmError {
-    match error {
-        ChildError::Rpc { code, .. } => SwarmError::from_acp_error(code),
-        ChildError::ProviderUnavailable(failure) => SwarmError::new(
-            ErrorKind::BadGateway,
-            ErrorCode::AgentError,
-            "no LLM provider is configured for this deployment",
-        )
-        .with_details(failure.details().clone()),
-        ChildError::Local(_) => {
-            tracing::warn!("swarm ACP child failed locally");
-            SwarmError::upstream_unavailable("acp_child")
-        }
-        ChildError::Closed => SwarmError::upstream_unavailable("acp_closed"),
-    }
-}
-
-/// Queue handoff failures are always `503 queue_unavailable`; `details.operation`
-/// stays the method that failed, and a missing capability is flagged in
-/// `details.reason` (`capability_not_negotiated`).
-///
-/// The host's reply is **not** echoed: an ACP message may embed provider
-/// payloads or credentials (the same policy as
-/// [`SwarmError::from_acp_error`]). Only the JSON-RPC code and a classified
-/// reason stay inspectable, so a client can still tell a stale generation from a
-/// closed transport without reading the host log.
-fn queue_unavailable(operation: &'static str, error: ChildError) -> SwarmError {
-    tracing::warn!(operation, error = %error, "swarm input handoff failed");
-    match error {
-        ChildError::Rpc { code: -32601, .. } => {
-            // `operation` stays the method that failed; the diagnostic names the
-            // missing capability so a client can tell it apart from a closed
-            // transport.
-            SwarmError::queue_unavailable(operation).with_details(serde_json::json!({
-                "operation": operation,
-                "reason": "capability_not_negotiated",
-            }))
-        }
-        ChildError::Rpc { code, .. } => {
-            SwarmError::queue_unavailable(operation).with_details(serde_json::json!({
-                "operation": operation,
-                "rpcCode": code,
-                // The message is dropped; the code classifies the failure.
-                "reason": "acp_error",
-            }))
-        }
-        other => SwarmError::queue_unavailable(operation).with_details(
-            serde_json::json!({ "operation": operation, "reason": child_reason(&other) }),
-        ),
-    }
-}
-
-/// Classified reason for a child failure; never the upstream text.
-fn child_reason(error: &ChildError) -> &'static str {
-    match error {
-        ChildError::ProviderUnavailable(_) => "provider_unavailable",
-        ChildError::Local(_) => "local_error",
-        ChildError::Rpc { .. } => "acp_error",
-        ChildError::Closed => "closed",
-    }
-}
-
-/// 503 for a cancel whose `session/cancel` never reached the host.
-///
-/// `cancel_turn` builds its error with the generic queue wording ("the
-/// submission was not accepted"); a cancel is not a submission, and no receipt
-/// was written, so the message must name the undelivered cancellation and say
-/// that the same key may be retried. Details (operation/RPC code/reason) are
-/// already redacted by [`queue_unavailable`].
-fn cancel_delivery_failure(error: SwarmError) -> SwarmError {
-    tracing::warn!(error = %error, "swarm cancel was not delivered");
-    SwarmError::cancel_not_delivered("session/cancel").with_details(error.details().clone())
-}
-
-/// 503 for a cancel replay whose `session/cancel` re-delivery failed.
-///
-/// The receipt already exists, so the first-delivery wording (“no receipt was
-/// written”) would be false; the retry still uses the same key. Delivery
-/// details (operation/RPC code/reason) stay as redacted by
-/// [`queue_unavailable`].
-fn cancel_redelivery_failure(error: SwarmError) -> SwarmError {
-    tracing::warn!(error = %error, "swarm cancel redelivery failed");
-    let details = match error.details() {
-        Value::Object(details) => {
-            let mut details = details.clone();
-            details.insert("receipt".to_owned(), json!("accepted"));
-            Value::Object(details)
-        }
-        _ => json!({ "operation": "session/cancel", "receipt": "accepted" }),
-    };
-    SwarmError::cancel_redelivery_failed("session/cancel").with_details(details)
 }
 
 #[cfg(test)]

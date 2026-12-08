@@ -71,8 +71,7 @@ async fn mini_startup_settles_running_sessions_and_open_turns() {
         .expect("running session");
 
     let service = AcpSwarmService::new(store.clone(), ActorServiceConfig::default());
-    let settled = service
-        .settle_ownerless_sessions()
+    let settled = super::super::settle_ownerless_sessions(store.as_ref())
         .await
         .expect("startup settlement");
     assert_eq!(settled, 2);
