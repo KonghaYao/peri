@@ -168,12 +168,13 @@ where
             ),
         );
     }
-    // The lock outlives the gateway and scheduler: registration order keeps it
-    // drained after both, so the session set has one owner until they stop.
+    // The lock must outlive the gateway, scheduler and in-process hosts: it is
+    // drained explicitly after host_stop so a successor cannot start scanning
+    // and settling while the previous host is still closing.
     if let Some(lock) = process_lock {
         tasks.spawn(
             "mini process lock",
-            TaskRole::Required(BootstrapError::ProcessLock),
+            TaskRole::Lock(BootstrapError::ProcessLock),
             process_lock::monitor(lock, shutdown.clone()),
         );
     }
@@ -211,6 +212,8 @@ where
     if let Some(host_stop) = host_stop.as_deref() {
         stop_hosts(host_stop).await;
     }
+    // Release Mini ownership only after hosts stopped and settled their turns.
+    tasks.drain_lock().await;
     tasks.drain_all().await;
 
     stores.close(outcome).await

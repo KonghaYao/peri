@@ -21,13 +21,20 @@ pub(super) enum TaskRole {
     /// The process depends on this task; an early exit fails the process with
     /// the error channel this function builds.
     Required(fn(String) -> BootstrapError),
+    /// The Mini ownership lock. It is required for supervision, but must be
+    /// drained only after the in-process hosts have stopped and settled.
+    Lock(fn(String) -> BootstrapError),
     /// Maintenance only; an early exit is logged and the process continues.
     Optional,
 }
 
 impl TaskRole {
     fn is_required(&self) -> bool {
-        matches!(self, Self::Required(_))
+        matches!(self, Self::Required(_) | Self::Lock(_))
+    }
+
+    fn is_lock(&self) -> bool {
+        matches!(self, Self::Lock(_))
     }
 }
 
@@ -141,7 +148,9 @@ impl TaskSet {
                     };
                     let reason = task_end(entry.component, result);
                     match entry.role {
-                        TaskRole::Required(failure) => return Err(failure(reason)),
+                        TaskRole::Required(failure) | TaskRole::Lock(failure) => {
+                            return Err(failure(reason))
+                        }
                         TaskRole::Optional => {
                             tracing::warn!(
                                 component = entry.component,
@@ -159,10 +168,15 @@ impl TaskSet {
         }
     }
 
-    /// Drain every required task in registration order.
+    /// Drain every required task except the Mini ownership lock.
     pub(super) async fn drain_required(&mut self) {
-        self.drain_matching(TaskRole::is_required, DRAIN_GRACE)
+        self.drain_matching(|role| role.is_required() && !role.is_lock(), DRAIN_GRACE)
             .await;
+    }
+
+    /// Drain the Mini ownership lock after hosts have stopped and settled.
+    pub(super) async fn drain_lock(&mut self) {
+        self.drain_matching(TaskRole::is_lock, DRAIN_GRACE).await;
     }
 
     /// Drain every task still registered, in registration order.
