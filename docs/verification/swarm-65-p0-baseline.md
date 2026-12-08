@@ -210,3 +210,52 @@ bash scripts/check-swarm-mini-deps.sh
 3. Mini 依赖门 `scripts/check-swarm-mini-deps.sh` 已通过（精简特性 tree 无 `rivetkit`/`opentelemetry`，lib+bins 可编译）；`--all-targets` 仍是 P5 前置。
 4. 仍未建用例：空闲释放（P4）、受理后掉线（P3）；Mini 二进制与 OTLP（P5）环境未备。
 5. 本阶段未修改生产代码、未新增依赖、未提交。
+
+## 9. P1a：统一 Mini/Cluster 进程信号（2026-11-11）
+
+> 本节只记录 P1 的第一刀：共享信号与关闭触发。P0 的用例、计数和结论不变；资源装配、
+> 网关/Router/TLS/Registry 收敛等 P1 其余内容未做。
+
+### 9.1 改动
+
+1. 新增 [`bootstrap/signal.rs`](../../peri-swarm/src/bootstrap/signal.rs)：Mini 原有的 `shutdown_signal()` 原样迁入（Unix 同时等待 `SIGINT` 与 `SIGTERM`，非 Unix 仅 Ctrl-C），两套入口共用；失败的映射收敛为 `signal_error()` → `BootstrapError::Signal`。
+2. Mini（[`bootstrap/mini.rs:61`](../../peri-swarm/src/bootstrap/mini.rs)）改为调用共享信号。`shutdown.cancel()` → scheduler drain → `shutdown_all()` → gateway drain → `stores::close` 的顺序与错误归并未改。
+3. Cluster（[`bootstrap.rs:852`](../../peri-swarm/src/bootstrap.rs)）由只等待 `tokio::signal::ctrl_c()` 改为共享信号。成功分支仍打印 `shutdown signal received`，失败仍映射 `BootstrapError::Signal`；`shutdown.cancel()`、HTTP/Registry/trim/scheduler drain 与 `stores::close` 的顺序未改。
+4. [`main.rs`](../../peri-swarm/src/main.rs) 模块注释的退出信号从 SIGINT 更正为 SIGINT 或 SIGTERM。
+5. 未改公共 API、协议、持久化、Cargo feature 与依赖。
+
+### 9.2 Cluster 行为差异
+
+Cluster 此前只响应 SIGINT；现在 SIGTERM 进入同一 select 分支：记录 `shutdown signal received`、返回 `Ok(())`，再按原顺序 cancel/drain/close，进程以成功退出。这是本次统一的目标行为，不是回退。
+
+### 9.3 验证
+
+| 命令 | 真实结果 |
+| --- | --- |
+| `./scripts/cargo-rmcp-patched.sh fmt --check -p peri-swarm` | 通过（exit 0） |
+| `git diff --check` | 通过（exit 0） |
+| `./scripts/cargo-rmcp-patched.sh check --locked -p peri-swarm --features full` | 通过，`Finished dev profile ... in 1m 06s` |
+| `./scripts/cargo-rmcp-patched.sh check --locked -p peri-swarm --no-default-features` | 通过，`Finished dev profile ... in 13.98s` |
+| `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --lib -- bootstrap` | `51 passed; 0 failed; 0 ignored; 765 filtered out` |
+| `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --no-default-features --lib -- bootstrap::signal` | `1 passed; 0 failed`（测试构建 1m 48s） |
+
+新增纯逻辑单测 `bootstrap::signal::tests::signal_error_keeps_the_io_message`：`std::io::Error` 的文本原样进入 `BootstrapError::Signal`；两种特性下均通过。
+
+### 9.4 未验证
+
+1. **真实 SIGTERM 进程级用例未建/未运行**：Mini 与 Cluster 启动都要求双 PostgreSQL DSN（Cluster 还需可用的 Rivet Engine），本 worktree 未建立专用双库，环境不备；未用“启动失败即退出”的进程冒充信号验证。
+2. 环境就绪后的建议命令（Mini，需先构建二进制）：
+
+   ```sh
+   PERI_SWARM_BIND=127.0.0.1:18080 \
+   PERI_SWARM_API_KEY=<deployment-key> \
+   PERI_SWARM_SESSION_STORE='postgres://…/peri_session' \
+   PERI_SWARM_STATE_STORE='postgres://…/peri_swarm' \
+   PERI_SWARM_MACHINE_ID=<uuid> \
+   PERI_SWARM_WORKSPACE_ROOT=/tmp/peri-swarm-ws \
+   ./target/debug/peri-swarm --mini & pid=$!
+   sleep 2 && kill -TERM "$pid" && wait "$pid"
+   ```
+
+   断言：进程退出码为 0；日志出现双库 close 记录（`remote Peri session store closed`、`swarm state store closed`）；无残留监听器或子进程。Cluster 入口用同一组变量再加 Rivet 配置启动，额外断言 `shutdown signal received`。
+3. 未验证 SIGTERM 与在途 turn 的交互（“拒绝新工作、限时结算”属 P1 后续）。

@@ -7,7 +7,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::{stores, task_end, vaults, BootstrapConfig, BootstrapError};
+use super::{signal, stores, task_end, vaults, BootstrapConfig, BootstrapError};
 use crate::actor::AcpSwarmService;
 use crate::http::{build_router, AppState};
 use crate::service::SwarmService;
@@ -58,7 +58,7 @@ pub async fn run_mini(config: BootstrapConfig) -> Result<(), BootstrapError> {
             completed = true;
             Err(BootstrapError::Gateway(task_end("swarm mini gateway", result)))
         }
-        signal = shutdown_signal() => signal.map_err(|error| BootstrapError::Signal(error.to_string())),
+        result = signal::shutdown_signal() => result.map_err(signal::signal_error),
     };
     shutdown.cancel();
     if let Some(task) = scheduler.as_mut() {
@@ -73,20 +73,6 @@ pub async fn run_mini(config: BootstrapConfig) -> Result<(), BootstrapError> {
         drain("swarm mini gateway", &mut gateway).await;
     }
     stores::close(store_shutdown, &state_store, outcome).await
-}
-
-async fn shutdown_signal() -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut terminate = signal(SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result,
-            _ = terminate.recv() => Ok(()),
-        }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await
 }
 
 /// Wait for a cancelled server task to finish its graceful shutdown.

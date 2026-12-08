@@ -100,6 +100,7 @@ use crate::store::SwarmStore;
 pub(crate) mod vaults;
 pub use vaults::{vault_drain_from_env, vault_rekey_from_env};
 mod mini;
+mod signal;
 mod stores;
 #[cfg(feature = "full")]
 use mini::drain;
@@ -848,12 +849,12 @@ pub async fn run_with_telemetry(
     let mut http_done = false;
     let mut registry_done = false;
     let outcome = tokio::select! {
-        signal = tokio::signal::ctrl_c() => match signal {
+        result = signal::shutdown_signal() => match result {
             Ok(()) => {
                 tracing::info!("shutdown signal received");
                 Ok(())
             }
-            Err(error) => Err(BootstrapError::Signal(error.to_string())),
+            Err(error) => Err(signal::signal_error(error)),
         },
         result = &mut http_task => {
             http_done = true;
