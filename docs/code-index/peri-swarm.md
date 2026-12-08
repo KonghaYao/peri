@@ -7,7 +7,7 @@
 `SwarmStore`，注册表未接线时返回 `503 registry_unavailable`
 （`peri-swarm/src/http/agents.rs` 的 `state.registry()`、`peri-swarm/src/http/mod.rs` 的
 `AppState::registry`）。本页只做定位：字段与错误码以源码和契约测试为准，行为契约见
-[Swarm 托管宿主](../design/60-swarm-host.md)、[托管会话与事件](../design/61-swarm-managed-api.md)、
+[Swarm 托管宿主](../design/60-swarm-host.md)、[Mini 与 Cluster 的目标边界](../design/65-swarm-session-scheduling.md)、[托管会话与事件](../design/61-swarm-managed-api.md)、
 [环境与 MCP](../design/63-swarm-environments.md)、[注册表与自动化](../design/62-swarm-registry.md)。
 
 ## 导出入口与实现定位

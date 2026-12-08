@@ -1,14 +1,14 @@
 # peri-swarm-mini：单机部署（两个容器）。
 #
 # peri-swarm-mini 容器同时承载：
-#   * peri-swarm 网关（本地拉起 Rivet engine，PostgreSQL 作为会话库 + 状态库）
+#   * peri-swarm 网关（进程内调度会话，PostgreSQL 作为会话库 + 状态库）
 #   * 外部 pgx 提供的外置 PostgreSQL 18：pgx 二进制不带 PG，首次启动下载
 #     PostgreSQL 与 pg_search，缓存落在数据卷的 $HOME/.theseus
 #
 # peri-sandbox 容器承载 hosted（openai_hosted）会话的沙箱执行服务：
 # Rust `peri-sandbox serve` + Peri + SRT/bwrap，通过 Compose 内网 + 内部 Bearer 访问。
 #
-# 只发布 8080；5432（PostgreSQL）、6420（Rivet）和 8081（沙箱）只监听容器内
+# 只发布 8080；5432（PostgreSQL）和 8081（沙箱）只监听容器内
 # 网络，不对外暴露。
 name: peri-swarm-mini
 
@@ -33,7 +33,7 @@ services:
       - "${PERI_SWARM_PUBLISH_HOST:-127.0.0.1}:${PERI_SWARM_PORT:-8080}:8080"
     volumes:
       # PostgreSQL 数据、pgx 的密码/状态 sidecar、$HOME/.theseus 里的 PG 与
-      # pg_search 下载缓存、machine-id、工作区和 Rivet 状态都在这个卷里；
+      # pg_search 下载缓存、machine-id、工作区都在这个卷里；
       # 删卷等于清空整个 mini 实例。pgx 0.3.0 为 PG 18，旧 PG 17.12 数据卷
       # 不兼容，升级需重建卷或先做 dump/restore。
       - peri-swarm-mini-data:/var/lib/peri-swarm-mini

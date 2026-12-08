@@ -1,0 +1,212 @@
+# Swarm 65 P0 行为基线
+
+> **状态**　P0 进行中。跨键创建、跨键冷附着、旧审批恢复、预订阅失败四例已建立并确认
+> 当前为红色；Mini 依赖门脚本已建立并通过。空闲释放、受理后掉线与 Mini 二进制/OTLP
+> 仍未建用例或环境未备。本文不把未运行项写成通过。
+>
+> - 日期：2026-11-11
+> - 基线：`1525d2103`（分支 `feat/swarm-65`；worktree 内设计补丁尚未提交）
+> - 设计：[Swarm 会话调度与共享运行时](../design/65-swarm-session-scheduling.md)
+> - 范围：`peri-swarm` 的 Mini/Cluster 入口、服务共享粒度、跨键调度、遥测与测试边界。
+
+## 1. 工具链与依赖
+
+| 项 | 值 | 来源 |
+| --- | --- | --- |
+| rustc | 1.99.0 (b940084d7 2026-09-28) | `rustc --version` |
+| cargo | 1.99.0 (5f94df478 2026-08-27) | `cargo --version` |
+| toolchain | 1.99.0，含 rustfmt/clippy | `rust-toolchain.toml` |
+| OS | macOS 26.5.1，arm64 | `sw_vers` / `uname -m` |
+| rivetkit | 3.1.1 | `Cargo.lock` |
+| opentelemetry | 0.28.0 | `Cargo.lock` |
+| sqlx | 0.9.0 | `Cargo.lock` |
+| tokio | 1.53.1 | `Cargo.lock` |
+| reqwest | 0.12.28 | `Cargo.lock` |
+
+## 2. 两套入口与服务路径
+
+| 入口 | 启动链 | 服务对象与会话状态 |
+| --- | --- | --- |
+| Mini | `peri-swarm --mini`（完整构建）或 `--no-default-features` 默认入口 → [`main.rs:48`](../../peri-swarm/src/main.rs) 解析 → [`main.rs:72-75`](../../peri-swarm/src/main.rs) 只初始化 `fmt` 日志 → [`bootstrap/mini.rs:16`](../../peri-swarm/src/bootstrap/mini.rs) `run_mini` | [`bootstrap/mini.rs:27`](../../peri-swarm/src/bootstrap/mini.rs) 构造**一个** `AcpSwarmService`，Router 与 Automation 共享它。`sessions`/`channels` 是进程级多会话 map（[`actor/service.rs:345-346`](../../peri-swarm/src/actor/service.rs)），`create_lock`/`attach_lock` 因而跨所有 `logicalId` 生效 |
+| Cluster | `peri-swarm`（默认 `full`）→ [`main.rs:78-84`](../../peri-swarm/src/main.rs) `telemetry::init` + `run_with_telemetry` → [`bootstrap.rs:681`](../../peri-swarm/src/bootstrap.rs) | [`gateway/rivet_service.rs:61`](../../peri-swarm/src/gateway/rivet_service.rs) 是每请求转发适配器；每个 Rivet actor 在 [`actor/swarm.rs:276`](../../peri-swarm/src/actor/swarm.rs) 单独构造 `AcpSwarmService`。因此同一把 `create_lock`/`attach_lock` 只覆盖该 actor 的一个 `logicalId` |
+
+直接后果：**跨键串行是 Mini 单服务导致的当前差异**，Cluster 的每 actor 服务天然按键隔离。P4 去掉 Mini 的全进程锁后，两套调度器仍使用同一个单会话执行逻辑。
+
+## 3. 构建特性与测试分层
+
+`Cargo.toml` 当前只有两个 feature：
+
+| feature | 内容 |
+| --- | --- |
+| `default` | `["full"]` |
+| `full` | `rivetkit`、`opentelemetry`/`opentelemetry_sdk`/`opentelemetry-otlp`/`opentelemetry-http`、`tracing-opentelemetry` |
+
+没有独立的 `rivet` 或 `telemetry` feature；`gateway`/`telemetry` 模块由 `cfg(feature = "full")` 整体门控（[`lib.rs:23-31`](../../peri-swarm/src/lib.rs)）。`tests/it` 没有 `cfg(feature = ...)` 门控。目标中的四种组合（精简、仅遥测、仅 Rivet、完整）尚未建立。
+
+### 忽略测试清点
+
+| 位置 | 基线 | P0 后 | 性质 |
+| --- | --- | --- | --- |
+| `peri-swarm/tests/it` | 10 | 14 | 真实环境用例 + 新增 4 条红色 P0 基线（2 条跨键调度、1 条旧审批恢复、1 条预订阅失败；按 `#[ignore]` 属性计数） |
+| `peri-swarm/src`（lib 单测） | 44 | 44 | 全部是 `requires PERI_TEST_POSTGRES_URL` 的真实 PostgreSQL 用例（按属性计数） |
+
+`tests/it` 基线 10 条：
+
+- 双 PostgreSQL 库 5 条：`state_store_test`、`state_store_failure_test`（2）、`state_store_none_delete_test`、`state_store_agent_sessions_test`。
+- 本地 Rivet Engine 3 条：`rivet_actor_test`、`rivet_actor_replica_test`、`rivet_actor_idle_turn_test`。
+- Node.js + `openai@7.60.0` 1 条：`items_official_pagination_test`。
+- 本地 ACP 测量 1 条：`actor_runtime/messaging`。
+
+真实/替身分层：默认 `tests/it` 用 `MemorySwarmStore`、模型 stub 与进程内 ACP；真实 PostgreSQL、Rivet、官方 SDK 的用例全部显式 `#[ignore]`。新增的 4 条 P0 用例也使用 `MemorySwarmStore`/`InMemorySwarmService`，但它们验证的是**调度、恢复与订阅边界**，不把内存替身当作持久化或真实传输证据。预订阅用例的 `ClosedStreamProxy` 只替换 `open_stream` 的返回形状并统计 `create_session`，其余方法委托现有 fake。
+
+## 4. P0 差异表
+
+| 场景 | 期望（设计） | 实际与失败位置 | 修复阶段 | 当前 `#[ignore]` |
+| --- | --- | --- | --- | --- |
+| 跨键创建 | A 的 `create_session` 被阻塞时，B 在 A 释放前完成；同键仍只初始化一次 | Mini 一个 `AcpSwarmService`，`create_lock` 在读取 store **之前**取全进程锁（[`actor/service/api.rs:15`](../../peri-swarm/src/actor/service/api.rs)，store 读在 `:25-29`）。新增用例红色 | P4（P2 提取单会话执行者后） | 是：`swarm_p0_scheduling_test::cross_key_create_is_not_serialized` |
+| 跨键冷附着 | B 的冷附着不等待 A；订阅也按单键协调 | Mini 的 `attach_lock` 覆盖 store 读取与 `swarm_has_open_turn`（[`actor/service/host.rs:14`](../../peri-swarm/src/actor/service/host.rs)，恢复判定在 [`service/mod.rs:478-489`](../../peri-swarm/src/service/mod.rs)）；`subscribe` 也取同一把锁（[`actor/service/api.rs:906`](../../peri-swarm/src/actor/service/api.rs)）。新增用例红色 | P4（P2 后） | 是：`swarm_p0_scheduling_test::cross_key_cold_attach_is_not_serialized` |
+| 空闲不释放 | 默认 300 秒；最后一份活动凭证释放后无持有者则停止准入、排空；冷读不启动 ACP | Mini 没有空闲计时或淘汰路径，`sessions` 保留到进程退出；只在关闭时 `shutdown_all`（[`bootstrap/mini.rs:67`](../../peri-swarm/src/bootstrap/mini.rs)）。Cluster 已有 `SLEEP_TIMEOUT = 300s`（[`actor/swarm.rs:56`](../../peri-swarm/src/actor/swarm.rs)、`:84`）与 `on_sleep`（`:383`） | P4 | 未建用例 |
+| 受理后掉线 | 已受理 turn 继续完成或明确中断；断开不取消，进程退出可解释；外部调用不重复 | Mini 在 HTTP 受理后直接 `tokio::spawn(run_pending_turn)`（首次创建 [`http/handlers.rs:224`](../../peri-swarm/src/http/handlers.rs)，追问 `:432-436`），任务未登记、关闭时不结算；简单断线不取消它，但进程退出会丢失。Cluster 用 `keep_awake` + `wait_until`（[`actor/swarm.rs:154-164`](../../peri-swarm/src/actor/swarm.rs)） | P3 | 未建用例/环境未备 |
+| 预订阅失败 | 建会话前预订阅必须确认就绪；失败在发头前报错并释放接收端，不能把关闭通道当成功 | Cluster `open_stream` 捕获订阅错误后返回一个立即关闭的 `broadcast` 通道（[`gateway/rivet_service.rs:528-545`](../../peri-swarm/src/gateway/rivet_service.rs)），HTTP 仍继续 create；Mini 的 `open_stream` 不核对会话行，直接分配 hub（[`actor/service/api.rs:931-939`](../../peri-swarm/src/actor/service/api.rs)）。新增用例红色：关闭接收端后仍调用 `create_session`（count=1），并返回 `200` + `text/event-stream` | P3 | 是：`swarm_p0_subscription_test::failed_pre_subscribe_does_not_start_the_first_turn` |
+| 旧审批恢复 | 激活时按持久事实结算无法作答的旧审批；两端同一逻辑 | 只有 Cluster `on_start` 调用 `settle_orphan_approvals`（[`actor/swarm.rs:295-322`](../../peri-swarm/src/actor/swarm.rs)）。Mini 没有激活钩子，新服务从 START 订阅时旧审批仍保留：seq 1 之后没有 `settled` 行，末尾 `requires_action` 快照仍含 `appr_seeded`。新增用例红色 | P2 | 是：`swarm_p0_recovery_test::mini_restart_settles_the_orphan_approval` |
+| Mini 依赖门 | 精简特性（`--no-default-features`）依赖树不含 `rivetkit`/`opentelemetry`；lib+bins 可编译 | 当前已满足：`scripts/check-swarm-mini-deps.sh` 的 `cargo tree --edges normal` 无命中，`cargo check --lib --bins` 通过。`--all-targets` 因 `tests/it/main.rs` 的 full-only 模块不可用，属 P5 前置，未纳入通过条件 | 无（P5 前置门） | 否：脚本 `scripts/check-swarm-mini-deps.sh` |
+| 无遥测 Mini | 结构化日志始终可用；OTLP 为可选能力，未配置时本地可运行 | Mini 分支只 `tracing_subscriber::fmt().try_init()`（[`main.rs:72-75`](../../peri-swarm/src/main.rs)），不调用 `telemetry::init`，也不传播 OTLP 上下文 | P5 | 未建用例/环境未备 |
+| 完整二进制 `--mini` | 与精简构建共享同一启动与遥测初始化；不连接 Engine | `--mini` 已绕过 `run_with_telemetry`、不连接 Engine；但仍跳过 `telemetry::init`，与 `run_with_telemetry` 是两套启动函数 | P5（P1 收敛后） | 未建用例/环境未备 |
+| Mini OTLP | Mini 可单独启用遥测且依赖树无 Rivet；完整构建跑 Mini 也用同一遥测初始化 | 没有 `telemetry` feature；OTLP 依赖与 `rivetkit` 同在 `full` 下，Mini 路径永不初始化导出器 | P5 | 未建用例/环境未备 |
+
+## 5. P0 用例：执行方式与真实结果
+
+### 5.1 跨键调度（已有基线）
+
+```sh
+cargo fmt --check -p peri-swarm
+ulimit -n 8192
+./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it \
+    -- swarm_p0_scheduling_test
+./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it \
+    -- swarm_p0_scheduling_test --ignored
+```
+
+结果（2026-11-11，本 worktree）：
+
+| 命令 | 真实结果 |
+| --- | --- |
+| `cargo fmt --check -p peri-swarm` | 通过（无 diff） |
+| `test --test it --no-run` | `Finished test profile ... in 12.00s`；只有 `ld: __eh_frame section too large` 链接器警告 |
+| 默认过滤（不加 `--ignored`） | `1 passed; 0 failed; 2 ignored; 292 filtered out; finished in 0.00s`。通过的是 `fixture_gate_and_approval_seed_smoke` |
+| 两条跨键用例 `--ignored` | `0 passed; 2 failed; 0 ignored; 293 filtered out`，`exit 101`，三次复跑结果相同（0.33–0.65s） |
+
+红色失败位置（原文）：
+
+```text
+---- swarm_p0_scheduling_test::cross_key_create_is_not_serialized stdout ----
+panicked at peri-swarm/tests/it/swarm_p0_scheduling_test.rs:155:5:
+cross-key create was serialized: B did not settle while A was blocked in
+swarm_get_session (create_lock in actor/service/api.rs holds across the store read)
+
+---- swarm_p0_scheduling_test::cross_key_cold_attach_is_not_serialized stdout ----
+panicked at peri-swarm/tests/it/swarm_p0_scheduling_test.rs:224:5:
+cross-key cold attach was serialized: B did not settle while A was blocked in
+swarm_has_open_turn (attach_lock in actor/service/host.rs is process-wide)
+```
+
+两条用例在 B 的 300ms 判定窗口内都没有完成；释放 A 后 B 才继续并停在模型校验错误
+（`model_not_supported`），说明失败不是 fixture 提前返回或模型路径造成的。未出现挂死。
+
+### 5.2 旧审批恢复与预订阅失败（本次新增）
+
+```sh
+ulimit -n 8192
+./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it -- swarm_p0_recovery_test
+./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it -- swarm_p0_recovery_test --ignored
+./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it -- swarm_p0_subscription_test
+./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it -- swarm_p0_subscription_test --ignored
+```
+
+结果（2026-11-11，本 worktree；`--no-run` 本次 `Finished test profile ... in 5.85s`）：
+
+| 命令 | 真实结果 |
+| --- | --- |
+| 默认过滤 `swarm_p0_recovery_test` | `0 passed; 0 failed; 1 ignored; 296 filtered out; finished in 0.00s` |
+| `swarm_p0_recovery_test --ignored` | `0 passed; 1 failed; 0 ignored; 296 filtered out`，`exit 101`，0.05s |
+| 默认过滤 `swarm_p0_subscription_test` | `0 passed; 0 failed; 1 ignored; 296 filtered out; finished in 0.00s` |
+| `swarm_p0_subscription_test --ignored` | `0 passed; 1 failed; 0 ignored; 296 filtered out`，`exit 101`，0.03s |
+
+红色失败位置（原文，长行按阅读宽度折行）：
+
+```text
+---- swarm_p0_recovery_test::mini_restart_settles_the_orphan_approval stdout ----
+panicked at peri-swarm/tests/it/swarm_p0_recovery_test.rs:83:9:
+Mini restart left approval appr_seeded pending: no settled row was appended after seq 1;
+restart replay still projects [Object {"type": String("mcp_approval_request"), "request_id":
+String("appr_seeded"), "turn_id": String("turn_seeded"), "request": Object {"type":
+String("mcp_tool_call"), "server_label": String("server-a"), "name": String("search"),
+"arguments": Object {}, "message": String("MCP tool `search` on server `server-a` requires
+approval")}}] (cluster settles it on start; fix in P2/P4)
+
+---- swarm_p0_subscription_test::failed_pre_subscribe_does_not_start_the_first_turn stdout ----
+panicked at peri-swarm/tests/it/swarm_p0_subscription_test.rs:237:5:
+assertion `left == right` failed: the closed pre-subscribe still reached create_session
+(status 200 OK, content-type "text/event-stream"); http/handlers.rs:201-215 continues after
+open_stream
+  left: 1
+ right: 0
+```
+
+恢复用例先确认 `subscribe` 成功并取到重放快照，再断言持久结算：新服务（同一 store、
+没有 `shutdown_all`）收到 START 订阅，但 seq 1 之后没有 `settled` 行，末尾快照仍为
+`appr_seeded`。预订阅用例确认 handler 在关闭接收端后仍调用 `create_session`（count=1）
+并返回 `200` + `text/event-stream`；`open_stream` 本身是 `ClosedStreamProxy` 直接构造的
+“sender 已丢弃”形状，与 `gateway/rivet_service.rs:528-545` 的失败返回一致。
+
+### 5.3 Mini 依赖门
+
+```sh
+bash scripts/check-swarm-mini-deps.sh
+```
+
+真实输出（`exit 0`；首次冷构建 `check` 用 1m 13s，复跑输出相同）：
+
+```text
+[swarm-mini-deps] cargo tree -p peri-swarm --no-default-features --edges normal
+[swarm-mini-deps] OK: 精简特性依赖图不含 rivetkit/opentelemetry
+[swarm-mini-deps] cargo check -p peri-swarm --no-default-features --lib --bins
+[swarm-mini-deps] OK: lib + bins 在 --no-default-features 下编译通过
+[swarm-mini-deps] NOTE: --all-targets 不纳入通过条件（tests/it 的 full-only 模块属 P5 前置）
+```
+
+脚本使用 `scripts/cargo-rmcp-patched.sh` 执行同一条 `cargo tree` / `cargo check`，并加
+`--locked`；`--all-targets` 当前因 `tests/it/main.rs` 的 full-only 模块不可编译，未纳入
+本脚本的通过条件。
+
+## 6. 环境矩阵与未运行项
+
+| 项 | 状态 | 说明 |
+| --- | --- | --- |
+| Docker | 可用 | `docker --version` 29.4.0；daemon 可达。已有与本任务无关的 PostgreSQL 容器，但**未**为本任务创建专用双库 |
+| PostgreSQL 双库 | 未建立 | 未设置 `PERI_SWARM_SESSION_STORE` / `PERI_SWARM_STATE_STORE`；未创建临时数据库、未导出 DSN |
+| psql / pg_isready | 不存在 | 宿主 PATH 无这两个客户端；未通过容器内客户端执行 SQL |
+| Rivet CLI / Engine | 不存在 / 未运行 | 宿主无 `rivet`；未启动本地 Engine，Cluster 真实入口未验证 |
+| peri-sandbox | 不存在 | 宿主无 `peri-sandbox`；Sandbox 路径未运行 |
+| 官方 SDK | 未安装 | Node v26.9.0 / npm 11.19.1 可用，但 `node_modules/openai` 不存在 |
+| 精简构建（lib+bins） | 已运行 | `scripts/check-swarm-mini-deps.sh` 通过（依赖树无 `rivetkit`/`opentelemetry`，`cargo check --lib --bins` 成功）；未启动 Mini 进程，未跑 `--all-targets` |
+| OTLP collector | 未运行 | 无接收端，未验证导出、失败退避或 flush |
+| 真实 300 秒空闲 | 未运行 | 未等待默认期限，也未使用受控时钟替代 |
+
+## 7. 未测量项
+
+以下项目本次**未测量**，不作为基线结论：
+
+- 启动耗时、进程树、监听器数量、连接数/池占用、活动 Host/任务/通道数量。
+- RSS、FD、对象回收和 trim 行为。
+- 真实 HTTP/SSE 的首帧延迟、断线续读、慢读者与预订阅失败轨迹。
+- PostgreSQL 双库下的持久行、事务边界和恢复轨迹。
+- 真实 Rivet 多副本、Sandbox、官方 SDK 的外部调用计数与错误映射。
+
+## 8. 结论与下一步
+
+1. 当前可以稳定复现的 P0 差异有四条红色用例（2 条跨键调度、1 条旧审批恢复、1 条预订阅失败）；它们默认不运行，避免把现状录成通过。
+2. `GatedStore`、`free_addr`、`SessionSeed`/`ApprovalSeed` 已落在测试边界；`ApprovalSeed` 的 session/turn/pending-approval 形状由一条非 ignored 冒烟用例覆盖。预订阅用例新增的 `ClosedStreamProxy` 只在测试内委托现有 `InMemorySwarmService`。
+3. Mini 依赖门 `scripts/check-swarm-mini-deps.sh` 已通过（精简特性 tree 无 `rivetkit`/`opentelemetry`，lib+bins 可编译）；`--all-targets` 仍是 P5 前置。
+4. 仍未建用例：空闲释放（P4）、受理后掉线（P3）；Mini 二进制与 OTLP（P5）环境未备。
+5. 本阶段未修改生产代码、未新增依赖、未提交。
