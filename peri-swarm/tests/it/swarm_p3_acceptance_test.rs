@@ -661,3 +661,68 @@ async fn an_aborted_running_turn_is_never_replayed() {
     }
     assert_eq!(harness.stub.main_calls(), 1, "never re-sent");
 }
+
+/// The accepted response reads the item seq after the turn is reserved. If that
+/// read fails, the reserved turn must be failed explicitly instead of staying
+/// queued while a same-key retry reports `existing`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seq_read_failure_after_reservation_fails_the_turn() {
+    let harness = harness(false).await;
+    create_session(&harness, "agent-p3-seq", None).await;
+    let input_id = uuid(7005);
+    harness.store.fail_next_last_seq_after_turn(1);
+    let (status, value) = call(
+        &harness.router,
+        Method::POST,
+        "/v1/agents/sessions/agent-p3-seq/events",
+        Some(json!({ "inputId": input_id, "text": "cannot read the sequence" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(value["error"]["code"], json!("queue_unavailable"));
+    assert_eq!(harness.stub.main_calls(), 0, "the turn never starts");
+
+    let turn_id = format!("turn_input_{input_id}");
+    let turn = harness
+        .store
+        .swarm_get_turn("agent-p3-seq", &turn_id)
+        .await
+        .expect("turn read")
+        .expect("the reserved turn stays");
+    assert_eq!(
+        turn.status,
+        TurnStatus::Failed,
+        "a reserved turn is closed explicitly, never left queued"
+    );
+    let receipt = harness
+        .store
+        .swarm_get_input("agent-p3-seq", &input_id)
+        .await
+        .expect("receipt read")
+        .expect("the receipt stays");
+    assert_eq!(receipt.state, InputState::Failed);
+
+    let (retry, value) = call(
+        &harness.router,
+        Method::POST,
+        "/v1/agents/sessions/agent-p3-seq/events",
+        Some(json!({ "inputId": input_id, "text": "cannot read the sequence" })),
+    )
+    .await;
+    assert!(
+        retry.is_success() || retry == StatusCode::SERVICE_UNAVAILABLE,
+        "{value}"
+    );
+    let turn = harness
+        .store
+        .swarm_get_turn("agent-p3-seq", &turn_id)
+        .await
+        .expect("turn read")
+        .expect("turn row");
+    assert_eq!(turn.status, TurnStatus::Failed);
+    assert_eq!(
+        harness.stub.main_calls(),
+        0,
+        "a retry never starts the turn"
+    );
+}

@@ -118,6 +118,7 @@ pub(crate) struct GatedStore {
     fail_item_appends: AtomicUsize,
     fail_turn_reservations: AtomicUsize,
     fail_terminal_writes: AtomicUsize,
+    fail_last_seq_after_turn: AtomicUsize,
 }
 
 impl GatedStore {
@@ -129,6 +130,7 @@ impl GatedStore {
             fail_item_appends: AtomicUsize::new(0),
             fail_turn_reservations: AtomicUsize::new(0),
             fail_terminal_writes: AtomicUsize::new(0),
+            fail_last_seq_after_turn: AtomicUsize::new(0),
         }
     }
 
@@ -150,6 +152,15 @@ impl GatedStore {
     /// Fail the next `count` terminal turn writes.
     pub(crate) fn fail_next_terminal_writes(&self, count: usize) {
         self.fail_terminal_writes.store(count, Ordering::SeqCst);
+    }
+
+    /// Fail the next `count` seq reads taken while a turn reservation is open.
+    ///
+    /// The accepted response reads the seq after reserving the turn; this arm
+    /// only fires once the queued row exists, so pre-reservation reads keep
+    /// working.
+    pub(crate) fn fail_next_last_seq_after_turn(&self, count: usize) {
+        self.fail_last_seq_after_turn.store(count, Ordering::SeqCst);
     }
 
     fn take_failure(counter: &AtomicUsize) -> bool {
@@ -303,6 +314,18 @@ impl SwarmStore for GatedStore {
 
     async fn swarm_last_seq(&self, logical_id: &str) -> Result<u64, StoreError> {
         self.pass(GateMethod::LastSeq, logical_id).await;
+        if self.fail_last_seq_after_turn.load(Ordering::SeqCst) > 0
+            && self
+                .inner
+                .swarm_has_open_turn(logical_id)
+                .await
+                .unwrap_or(false)
+            && Self::take_failure(&self.fail_last_seq_after_turn)
+        {
+            return Err(StoreError::Unavailable(
+                "injected post-reservation last seq read failure".to_owned(),
+            ));
+        }
         self.inner.swarm_last_seq(logical_id).await
     }
 

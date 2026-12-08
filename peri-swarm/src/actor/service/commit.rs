@@ -13,7 +13,7 @@ use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 
 use super::handoff::{ActivityLease, TurnHandoff};
-use super::turn_job::{note_input_state, TurnJob};
+use super::turn_job::{note_input_state, TurnJob, TURN_NOT_STARTED_MESSAGE};
 use super::*;
 use crate::domain::{Disposition, ErrorCode, ErrorKind, InputKind, InputState, TurnStatus};
 
@@ -238,14 +238,44 @@ impl CommitJob {
         }
 
         // The 202 reports the user item's seq, so the outcome is read after the
-        // commit writes and before the model starts.
-        let outcome = AcpSwarmService::input_outcome(
+        // commit writes and before the model starts. This read is not part of
+        // execution: a failure must close the reserved turn explicitly instead
+        // of leaving it queued with no executor (and a later same-key retry
+        // returning 202 existing).
+        let outcome = match AcpSwarmService::input_outcome(
             store_ref,
             &prepared.logical_id,
             &prepared.submission,
             disposition,
         )
-        .await?;
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                runtime
+                    .log
+                    .fail_unstarted_turn(&turn_id, TURN_NOT_STARTED_MESSAGE)
+                    .await;
+                note_input_state(
+                    store_ref,
+                    &runtime,
+                    Some(&prepared.submission.input_id),
+                    InputState::Failed,
+                )
+                .await;
+                drop(prepared.admission.take());
+                return Err(SwarmError::new(
+                    ErrorKind::Unavailable,
+                    ErrorCode::QueueUnavailable,
+                    "the committed input could not record its response; this input is recorded as failed and must be resubmitted with a new key",
+                )
+                .with_details(json!({
+                    "operation": "input_outcome",
+                    "inputId": prepared.submission.input_id,
+                    "receipt": "failed",
+                })));
+            }
+        };
         // The turn job takes the same admission to claim and publish its slot;
         // handing off while still holding it would deadlock.
         drop(prepared.admission.take());
