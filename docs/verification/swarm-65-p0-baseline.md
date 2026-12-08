@@ -393,7 +393,7 @@ Cluster 此前只响应 SIGINT；现在 SIGTERM 进入同一 select 分支：记
 
 1. 未用真实 PostgreSQL/Rivet 验证成功启动、信号排空与 Vault 顺序；本 worktree 未备双库与
    Engine。bind 冲突路径仍由既有 Mini/Cluster 用例覆盖。
-2. TaskSet 监督属 P1b3；Mini advisory lock 属 P1b4，保留注释位置，未实现。
+2. TaskSet 监督属 P1b3；Mini advisory lock 属 P1b4，保留注释位置，未实现（已由 §13 实现）。
 3. 未跑全量 E2E 与 `mise run check`。
 
 ## 12. P1b3：必要任务监督与清理（2026-11-11）
@@ -479,5 +479,142 @@ Cluster 此前只响应 SIGINT；现在 SIGTERM 进入同一 select 分支：记
    不改变 `Ok(())`；与 P1b2b 行为一致，未新增确定性优先级。
 4. 若任务卡在不 yield 的同步阻塞段，abort 仍需等其恢复，drain 可能超过宽限期；与旧 `drain`
    语义相同。
-5. Mini advisory lock 属 P1b4，未实现；TaskSet 已提供必要任务入口与错误通道。
+5. Mini advisory lock 属 P1b4，未实现（已由 §13 实现）；TaskSet 已提供必要任务入口与错误通道。
+6. 未跑全量 E2E 与 `mise run check`。
+
+## 13. P1b4：Mini 重复实例拒绝与锁失联监督（2026-11-11）
+
+> 本节在 Mini 启动路径上加入进程期独占锁：状态库上的一条 session-level PostgreSQL
+> advisory lock，由专用长连接持有；第二个 Mini 在 bind 之后、`Stores::open` 之前被拒绝。
+> 锁连接作为必要任务监督，失联即退出并由 `TaskSet` 触发取消与排空。不改表结构/schema/迁移、
+> pool 容量、Cluster 多副本语义或依赖。
+
+### 13.1 改动
+
+1. 新增 [`store/postgres/process_lock.rs`](../../peri-swarm/src/store/postgres/process_lock.rs)：
+   - `PROCESS_LOCK_KEY`：固定 key `0x7065_7269_7377_6d36`
+     （十进制 `8099005302130044214`，即 ASCII `periswm6` 按大端折叠为 `i64`）。单键 advisory
+     lock 与 schema 初始化使用的双 int 键空间不重叠，不会互相阻塞。
+   - `try_process_lock(config, key)`：用一条**专用** `PgConnection`（不是 pool）执行
+     `pg_try_advisory_lock($1)`；连接与取锁各有 20s 预算。已被占用返回 `Ok(None)`。
+   - `ProcessLock::check()`：`SELECT 1`，10s 预算；失败返回 `SwarmStateError::ProcessLock`，
+     消息只含脱敏的 `postgres://host:port/db`。
+   - `ProcessLock::release()`：显式关闭会话（5s 预算），失败只告警，drop 仍会断开 socket。
+   - `monitor()`：每 30s 检查一次；取消时关闭连接并返回 `Ok(())`，检查失败时关闭连接并返回
+     `Err(reason)`。任务拥有锁，退出即释放。
+2. [`bootstrap/launch.rs`](../../peri-swarm/src/bootstrap/launch.rs)：Mini 在 bind 之后、
+   `Stores::open` 之前调用 `acquire_process_lock`。取锁失败（连接/查询）映射
+   `BootstrapError::ProcessLock`；锁被占用映射 `BootstrapError::DuplicateInstance { target }`，
+   target 为脱敏定位串。monitor 在 scheduler 之后注册为 `TaskRole::Required`。
+   Cluster 不取锁，多副本语义不变。
+3. [`bootstrap.rs`](../../peri-swarm/src/bootstrap.rs)：新增 `DuplicateInstance { target }` 与
+   `ProcessLock(String)` 两个错误通道。前者提示停旧宿主并核对会话与外部工具已停止。
+4. [`store/mod.rs`](../../peri-swarm/src/store/mod.rs) 与 `store/postgres/mod.rs` 仅增加
+   `process_lock` 的 crate 内导出与 `SwarmStateError::ProcessLock`；未改任何表、索引、迁移或
+   schema 版本。
+5. 修正 HEAD 上 P1b3 遗留的测试引用：`launch_test.rs` 仍引用已删除的 `wait_any` /
+   `spawn_allocator_trim` / 旧 `NamedTask` 形状，`tasks_test.rs` 仍引用已删除的
+   `drain_with_grace`，导致 `--lib` 测试目标无法编译。按 P1b3 验证文档描述的最小结果删除
+   `wait_any` 与单 handle drain 用例，trim 用例改为直接 await `allocator_trim`。
+
+### 13.2 锁语义
+
+1. **key 与作用域**：固定 key，advisory lock 以数据库为作用域。同一状态库的两个 Mini 互斥；
+   两个使用不同状态库的部署互不影响。lock 不建表、不写 schema，不依赖 `swarm_meta`。
+2. **获取时机**：bind 已成功、双库尚未打开。重复启动既不会碰 session store，也不会建 pool；
+   失败返回时监听端口随 listener drop 释放。
+3. **释放**：正常关闭为 `shutdown.cancel()` → `drain_required`（gateway → 模式任务 → scheduler
+   → monitor，monitor 关闭连接）→ Mini `host_stop` → trim drain → `Stores::close`。
+   进程崩溃时由 PostgreSQL 在会话断开后自动释放。
+4. **失联监督**：monitor 每 30s `SELECT 1`，10s 预算。失败即退出必要任务，`supervise` 返回
+   `BootstrapError::ProcessLock`，runner 取消 token 并按上述顺序排空；不再接受新准入。
+5. **边界**：该锁只防误启，不证明旧宿主的外部工具已退出；切换 Mini/Cluster 仍须停旧宿主并
+   核对停止证明。
+6. **事务池限制（未验证）**：advisory lock 是会话级状态。PgBouncer `pool_mode=transaction`
+   不保证一条客户端连接固定映射到同一条服务端会话，锁可能在连接归还时被重置，monitor 的
+   `SELECT 1` 也可能落到别的会话。该部署方式不支持且未验证；需要直连或 session 模式连接。
+
+### 13.3 测试
+
+新增 `store::postgres::process_lock_tests`：
+
+- `the_process_lock_key_is_the_documented_ascii_bytes`：key 与 `b"periswm6"` 及十进制值一致。
+- `a_connect_error_never_renders_the_password`：带密码的不可达 DSN，错误不含密码且含脱敏 target。
+- `the_process_lock_is_exclusive_and_drop_releases_it`（`#[ignore]`，需 PG）：两个独立连接，
+  第二个返回 `None`；drop 第一个后限时重试可重新获取。
+- `a_lost_backend_fails_the_health_check`（`#[ignore]`）：`pg_terminate_backend` 终止锁会话，
+  `check()` 返回错误且含脱敏 target。
+- `the_monitor_releases_the_lock_on_shutdown`（`#[ignore]`）：cancel 后 monitor 返回 `Ok`，
+  同 key 可重新获取。
+- `the_monitor_exits_when_the_lock_session_is_lost`（`#[ignore]`）：会话被杀后 monitor 以
+  `Err` 退出，错误含脱敏 target。
+- `process_lock_holder_helper` + `a_second_process_is_refused_until_the_holder_exits`
+  （`#[ignore]`）：driver 用 `current_exe()` 派生第二个 OS 进程持有生产 key；driver 再用独立
+  连接与完整 `run_mini` 各验证一次拒绝（`DuplicateInstance` target 正确）；关闭 holder 的
+  stdin 后重新获取成功。helper 只在 `PERI_LOCK_HELPER=1` 时持有，正常 `--ignored` 过滤不会挂起。
+
+隔离 PostgreSQL 上的真实结果：
+
+| 命令 | 真实结果 |
+| --- | --- |
+| `PERI_TEST_POSTGRES_URL=<isolated> ./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --features full --lib -- store::postgres::process_lock` | `2 passed; 0 failed; 6 ignored` |
+| 同上加 `--ignored` | `6 passed; 0 failed; 0 ignored`（含双进程 driver） |
+
+双进程真实二进制实测（本机隔离 PG，`127.0.0.1:55433/peri_swarm_state`）：
+
+`<hash>` 用 `cargo test -p peri-swarm --lib --no-run` 打印的 `Executable unittests ...`
+路径替换；`<isolated>` 是同一隔离库的 DSN。
+
+```bash
+# 终端 A：持有生产 key，等待 stdin 关闭
+PERI_TEST_POSTGRES_URL=<isolated> PERI_LOCK_HELPER=1 \
+  target/debug/deps/peri_swarm-<hash> --ignored --exact \
+  store::postgres::process_lock::process_lock_tests::process_lock_holder_helper --nocapture
+
+# 终端 B：真实入口；session store 指向另一个不可达数据库，锁检查先于 Stores::open
+PERI_SWARM_API_KEY=manual-lock-test \
+PERI_SWARM_SESSION_STORE=postgresql://.../peri_session \
+PERI_SWARM_STATE_STORE=<isolated> \
+PERI_SWARM_MACHINE_ID=<uuid> PERI_SWARM_WORKSPACE_ROOT=<absolute> \
+PERI_SWARM_BIND=127.0.0.1:0 \
+  ./target/debug/peri-swarm --mini
+```
+
+断言与实测：
+
+1. 终端 A 输出 `PERI_LOCK_HELPER_LOCKED`。
+2. 终端 B 退出码 `1`，stderr 含
+   `another Mini instance already holds the swarm state store at postgres://127.0.0.1:55433/peri_swarm_state`；
+   错误串不含 DSN 凭据。
+3. 关闭终端 A 的 stdin 后 holder 退出码 `0`；再次运行终端 B 不再出现 duplicate 行，而是继续
+   执行到 `cannot open the remote Peri session store: ... store operation timed out (NotApplied)`
+   （session store 故意不可达）。这说明锁已在 holder 退出后释放。
+
+### 13.4 检查结果
+
+| 命令 | 真实结果 |
+| --- | --- |
+| `./scripts/cargo-rmcp-patched.sh fmt --check -p peri-swarm` | 通过（exit 0） |
+| `git diff --check` | 通过（exit 0） |
+| `check --locked -p peri-swarm --features full --lib --bins` | 通过 |
+| `check --locked -p peri-swarm --no-default-features --lib --bins` | 通过 |
+| `test --locked -p peri-swarm --features full --lib -- bootstrap` | `61 passed; 0 failed` |
+| 同上 `--no-default-features` | `57 passed; 0 failed` |
+| `test --locked -p peri-swarm --features full --lib -- process_lock` | `2 passed; 6 ignored` |
+| 同上加 `--ignored`（隔离 PG） | `6 passed; 0 failed` |
+
+### 13.5 未验证与风险
+
+1. 未用真实双库完成 Mini 成功启动与信号排空：本 worktree 只有隔离状态库，session store 指向
+   不可达地址。已用真实二进制验证拒绝与释放，未验证成功启动后的完整 drain。
+2. 锁在 `host_stop` **之前**释放（monitor 是必要任务，`drain_required` 先于
+   `SessionHostStop::stop_all`）。旧进程的 ACP 子进程在停止窗口内理论上仍可能写库，而新 Mini
+   此时可能已取得锁。按已确认的释放顺序实现；若要完全消除该窗口，需要把锁的释放移动到
+   `host_stop` 之后。
+3. 事务池（PgBouncer `pool_mode=transaction`）部署未验证，且会破坏会话级锁的前提；没有启动
+   预检能识别这种连接方式。
+4. 只有持有锁的会话能显式解锁；若运维在同一会话上执行 `pg_advisory_unlock_all()`，
+   `SELECT 1` 监督无法发现。实际只能通过连接/服务端故障丢锁。
+5. 进程锁以数据库为作用域而非 schema：同一数据库内不同 schema 的两个部署会互相拒绝。这是
+   符合“一个状态库一个部署”的预期，但没有额外的错误区分。
 6. 未跑全量 E2E 与 `mise run check`。

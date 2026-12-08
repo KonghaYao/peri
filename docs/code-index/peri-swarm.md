@@ -15,7 +15,7 @@
 | 导出入口 | 实现文件 |
 | --- | --- |
 | `peri-swarm/src/main.rs`（进程入口；`--mini`、`vault-rekey`、`vault-drain`） | [`peri-swarm/src/bootstrap.rs`](../../peri-swarm/src/bootstrap.rs) |
-| `peri-swarm/src/bootstrap.rs`（`BootstrapConfig::from_env`、`run`、`run_mini`、共享进程生命周期与必要任务监督） | [`peri-swarm/src/bootstrap/launch.rs`](../../peri-swarm/src/bootstrap/launch.rs)、[`peri-swarm/src/bootstrap/supervise.rs`](../../peri-swarm/src/bootstrap/supervise.rs)、[`peri-swarm/src/bootstrap/tasks.rs`](../../peri-swarm/src/bootstrap/tasks.rs)、[`peri-swarm/src/bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs)、[`peri-swarm/src/bootstrap/stores.rs`](../../peri-swarm/src/bootstrap/stores.rs)、[`peri-swarm/src/bootstrap/mini.rs`](../../peri-swarm/src/bootstrap/mini.rs) |
+| `peri-swarm/src/bootstrap.rs`（`BootstrapConfig::from_env`、`run`、`run_mini`、共享进程生命周期、必要任务监督与 Mini 进程锁） | [`peri-swarm/src/bootstrap/launch.rs`](../../peri-swarm/src/bootstrap/launch.rs)、[`peri-swarm/src/bootstrap/supervise.rs`](../../peri-swarm/src/bootstrap/supervise.rs)、[`peri-swarm/src/bootstrap/tasks.rs`](../../peri-swarm/src/bootstrap/tasks.rs)、[`peri-swarm/src/bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs)、[`peri-swarm/src/bootstrap/stores.rs`](../../peri-swarm/src/bootstrap/stores.rs)、[`peri-swarm/src/bootstrap/mini.rs`](../../peri-swarm/src/bootstrap/mini.rs) |
 | `peri-swarm/src/config.rs`（`SwarmConfig::from_env`、bind/鉴权/SSE 心跳/沙箱开关） | [`peri-swarm/src/config.rs`](../../peri-swarm/src/config.rs)、[`peri-swarm/src/config_vaults.rs`](../../peri-swarm/src/config_vaults.rs)、[`peri-swarm/src/config_automations.rs`](../../peri-swarm/src/config_automations.rs) |
 | `peri-swarm/src/bootstrap_vaults.rs`（Vault 维护子命令与网关 TLS 包装） | [`peri-swarm/src/bootstrap_vaults/tls.rs`](../../peri-swarm/src/bootstrap_vaults/tls.rs) |
 | `peri-swarm/src/lib.rs`（公共重导出与 feature 边界） | [`peri-swarm/src/lib.rs`](../../peri-swarm/src/lib.rs) |
@@ -112,13 +112,27 @@
 | 入口 | 实现文件 |
 | --- | --- |
 | `store::SwarmStore` / `SwarmStateStore` 端口、页与错误映射 | [`peri-swarm/src/store/mod.rs`](../../peri-swarm/src/store/mod.rs) |
-| PostgreSQL 状态库（schema v4、迁移、advisor lock） | [`peri-swarm/src/store/postgres/mod.rs`](../../peri-swarm/src/store/postgres/mod.rs)、[`peri-swarm/src/store/postgres/schema.rs`](../../peri-swarm/src/store/postgres/schema.rs) |
+| PostgreSQL 状态库（schema v4、迁移、advisory lock） | [`peri-swarm/src/store/postgres/mod.rs`](../../peri-swarm/src/store/postgres/mod.rs)、[`peri-swarm/src/store/postgres/schema.rs`](../../peri-swarm/src/store/postgres/schema.rs) |
+| Mini 进程锁（专用连接、`pg_try_advisory_lock`、失联退出） | [`peri-swarm/src/store/postgres/process_lock.rs`](../../peri-swarm/src/store/postgres/process_lock.rs) |
 | 会话行、turn、item 读写 | [`peri-swarm/src/store/postgres/session.rs`](../../peri-swarm/src/store/postgres/session.rs)、[`peri-swarm/src/store/postgres/turn.rs`](../../peri-swarm/src/store/postgres/turn.rs)、[`peri-swarm/src/store/postgres/item.rs`](../../peri-swarm/src/store/postgres/item.rs) |
 | 注册表（Agent / 模板 / 自动化） | [`peri-swarm/src/store/postgres/agents.rs`](../../peri-swarm/src/store/postgres/agents.rs)、[`peri-swarm/src/store/postgres/templates.rs`](../../peri-swarm/src/store/postgres/templates.rs)、[`peri-swarm/src/store/postgres/automations.rs`](../../peri-swarm/src/store/postgres/automations.rs) |
 | Vault 存储、挂载、换钥 | [`peri-swarm/src/store/postgres/vaults.rs`](../../peri-swarm/src/store/postgres/vaults.rs)、[`peri-swarm/src/store/postgres/vault_mounts.rs`](../../peri-swarm/src/store/postgres/vault_mounts.rs)、[`peri-swarm/src/store/postgres/vault_rekey.rs`](../../peri-swarm/src/store/postgres/vault_rekey.rs) |
 | 编解码与 SQL 常量 | [`peri-swarm/src/store/postgres/codec.rs`](../../peri-swarm/src/store/postgres/codec.rs)、[`peri-swarm/src/store/postgres/sql.rs`](../../peri-swarm/src/store/postgres/sql.rs) |
 | 内存 store（含 v3 注册表子状态） | [`peri-swarm/src/store/memory.rs`](../../peri-swarm/src/store/memory.rs)、[`peri-swarm/src/store/memory_v3.rs`](../../peri-swarm/src/store/memory_v3.rs) |
 | Vault 服务与加密（路由背后的领域实现） | [`peri-swarm/src/vaults/service.rs`](../../peri-swarm/src/vaults/service.rs)、[`peri-swarm/src/vaults/session.rs`](../../peri-swarm/src/vaults/session.rs)、[`peri-swarm/src/vaults/crypto.rs`](../../peri-swarm/src/vaults/crypto.rs)、[`peri-swarm/src/vaults/validation.rs`](../../peri-swarm/src/vaults/validation.rs)、[`peri-swarm/src/vaults/snapshot.rs`](../../peri-swarm/src/vaults/snapshot.rs)、[`peri-swarm/src/vaults/limits.rs`](../../peri-swarm/src/vaults/limits.rs) |
+
+**Mini 进程锁**：Mini 在 bind 之后、`Stores::open` 之前，用一条**专用**（非 pool）连接在
+状态库上执行 `pg_try_advisory_lock(8099005302130044214)`（ASCII `periswm6` 按大端折叠为 i64；
+单键 advisory lock 与 schema 的双 int 键空间不重叠）。第二个进程返回
+`BootstrapError::DuplicateInstance`，其中的 target 是脱敏的 `postgres://host:port/db`。
+锁是会话级：关闭连接即释放，不建表、不改 schema。cancel 后 runner 按注册顺序 drain
+（monitor 在 gateway/scheduler 之后），monitor 关闭连接；随后 Mini `host_stop` 与
+`Stores::close`。monitor 每 30s 执行 `SELECT 1`（10s 预算）；失联即退出必要任务，由
+`TaskSet` 监督转为进程失败并排空。Cluster 允许多副本，不加此锁。
+
+advisory lock 是会话状态：事务池（PgBouncer `pool_mode=transaction`）不保证同一条服务端会话
+跨语句保持，该部署方式**未验证**，需要直连或 session 模式连接。锁只防误启，不证明旧宿主的
+外部工具已经退出；切换模式仍须停旧宿主并核对停止证明。
 
 ## 关键跨 crate 落点
 
@@ -163,4 +177,7 @@ service/store；`state_store_*`、`rivet_actor_*` 的部分用例与真实 provi
 套件需要 `PERI_SWARM_SESSION_STORE` 与 `PERI_SWARM_STATE_STORE`。其中
 `state_store_agent_sessions_test` 调用 `required_env_strict()`，变量缺失时**即使走
 `--ignored` 也会 panic**；其余用例调用 `required_env()`，打印跳过行后返回。不能把绿色结果
-当作数据库覆盖。运行命令与范围见 [testing 标准](../standards/testing.md)。
+当作数据库覆盖。`store::postgres::process_lock_tests` 的独占用例同样使用
+`PERI_TEST_POSTGRES_URL`；双进程入口由同一测试二进制派生 `process_lock_holder_helper`，
+命令与断言见 [P1b4 验证](../verification/swarm-65-p0-baseline.md) §13。运行命令与范围见
+[testing 标准](../standards/testing.md)。

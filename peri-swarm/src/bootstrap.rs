@@ -270,6 +270,18 @@ pub enum BootstrapError {
     /// the process does not run against the session store instead.
     #[error("cannot open the swarm state store: {0}")]
     StateStoreOpen(String),
+    /// Another Mini process already holds this state database. Raised after the
+    /// gateway address is bound and before either store is opened, so a
+    /// mis-start leaves no pool behind.
+    #[error(
+        "another Mini instance already holds the swarm state store at {target}: stop it and \
+         verify its sessions and external tools have stopped before starting this one"
+    )]
+    DuplicateInstance { target: String },
+    /// The Mini process lock could not be taken or was lost mid-run. New
+    /// admission stops through the normal required-task drain.
+    #[error("mini process lock failed: {0}")]
+    ProcessLock(String),
     #[error("cannot bind the gateway on {addr}: {reason}")]
     Bind { addr: SocketAddr, reason: String },
     #[error("cannot wait for a shutdown signal: {0}")]

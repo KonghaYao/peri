@@ -16,7 +16,8 @@ use super::modes::{self, Assembly, SessionHostStop};
 use super::supervise::{NamedTask, TaskRole, TaskSet};
 use super::{bind_listener, signal, stores, vaults, BootstrapConfig, BootstrapError};
 use crate::http::{build_router, AppState};
-use crate::store::SwarmStore;
+use crate::store::process_lock::{self, ProcessLock};
+use crate::store::{SwarmStateStoreConfig, SwarmStore};
 
 /// How idle allocator pages are returned to the OS.
 ///
@@ -98,7 +99,10 @@ where
 
     let (vault_runtime, gateway_tls) = vaults::runtime_config(&config).await?;
     let (listener, bound) = bind_listener(config.bind_addr).await?;
-    // P1b4 预留：Mini 的进程期 advisory lock 在打开数据库前取得，失联即停止新准入。
+    // Mini owns the state database for the process lifetime; Cluster keeps
+    // replicas and never takes this exclusive lock. The guard is taken before
+    // either store opens, so a second Mini fails at the bind→store boundary.
+    let process_lock = acquire_process_lock(&config, mode).await?;
     let stores = stores::Stores::open(&config).await?;
     let shutdown = CancellationToken::new();
 
@@ -164,6 +168,15 @@ where
             ),
         );
     }
+    // The lock outlives the gateway and scheduler: registration order keeps it
+    // drained after both, so the session set has one owner until they stop.
+    if let Some(lock) = process_lock {
+        tasks.spawn(
+            "mini process lock",
+            TaskRole::Required(BootstrapError::ProcessLock),
+            process_lock::monitor(lock, shutdown.clone()),
+        );
+    }
     // Maintenance only: a panic or a failed trim is logged and never stops the
     // gateway, so this task is optional and drained last.
     tasks.add(NamedTask::new(
@@ -213,6 +226,34 @@ fn warn_non_loopback(config: &BootstrapConfig) {
              authentication and TLS must be terminated by the trusted ingress in front of \
              this process"
         );
+    }
+}
+
+/// Take the Mini-only process guard on the state database.
+///
+/// Cluster allows replicas and must not serialize on a database lock. Mini has
+/// exactly one host per state database: a second process is refused with the
+/// redacted target instead of racing on the same session set.
+async fn acquire_process_lock(
+    config: &BootstrapConfig,
+    mode: LaunchMode,
+) -> Result<Option<ProcessLock>, BootstrapError> {
+    if mode != LaunchMode::Mini {
+        return Ok(None);
+    }
+    let locator = &config.state_store_locator;
+    let target = locator.target();
+    let lock = process_lock::try_process_lock(
+        &SwarmStateStoreConfig {
+            locator: locator.clone(),
+        },
+        process_lock::PROCESS_LOCK_KEY,
+    )
+    .await
+    .map_err(|error| BootstrapError::ProcessLock(error.to_string()))?;
+    match lock {
+        Some(lock) => Ok(Some(lock)),
+        None => Err(BootstrapError::DuplicateInstance { target }),
     }
 }
 
