@@ -1,5 +1,7 @@
 # Peri 数据分析代码索引
 
+更新：2026-12-08
+
 Peri 运行数据的离线分析归 `side-projects/agent-defect-analyzer/`，该项目独立于根 Cargo workspace。
 使用状态、命令和迁移说明见 [分析器 README](../../side-projects/agent-defect-analyzer/README.md)。
 

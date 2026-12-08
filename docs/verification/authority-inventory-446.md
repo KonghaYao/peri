@@ -19,11 +19,11 @@
 | [CLAUDE.md](../../CLAUDE.md) | 改写 | 收敛项目理念与导航，去掉重复分层清单和工程细则，满足根预算。 |
 | [CONTEXT.md](../reference/glossary.md) | 保留 | 领域术语单一词表；不持有运行调度或能力启用事实。 |
 | [README.md](../../README.md) | 保留 | 「Peri Code」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
-| [docs/code-index/git-stats.md](../code-index/git-stats.md) | 删除 | 随 `side-projects/git-stats` 清理移除（2026-12-08），代码索引文件同步删除。 |
-| [docs/code-index/image-spike.md](../code-index/image-spike.md) | 删除 | 随 `side-projects/image-spike` 清理移除（2026-12-08），代码索引文件同步删除。 |
+| `docs/code-index/git-stats.md`（基线中的历史路径） | 删除 | 随 #737 清理移除（2026-12-08），代码索引文件同步删除。 |
+| `docs/code-index/image-spike.md`（基线中的历史路径） | 删除 | 随 #737 清理移除（2026-12-08），代码索引文件同步删除。 |
 | [docs/code-index/langfuse-client.md](../code-index/langfuse-client.md) | 保留 | 「langfuse-client 代码索引」仅定位实现入口，不授予新增控制权威。 |
 | [docs/code-index/mcp-packages.md](../code-index/mcp-packages.md) | 保留 | 「MCP package 代码索引」仅定位实现入口，不授予新增控制权威。 |
-| [docs/code-index/md-scan-matrix.md](../code-index/md-scan-matrix.md) | 删除 | 随 `side-projects/md-scan-matrix` 清理移除（2026-12-08），代码索引文件同步删除。 |
+| `docs/code-index/md-scan-matrix.md`（基线中的历史路径） | 删除 | 随 #737 清理移除（2026-12-08），代码索引文件同步删除。 |
 | [docs/code-index/peri-acp-types.md](../code-index/peri-acp-types.md) | 保留 | 「peri-acp-types 代码索引」仅定位实现入口，不授予新增控制权威。 |
 | [docs/code-index/peri-acp.md](../code-index/peri-acp.md) | 保留 | 「peri-acp 代码索引」仅定位实现入口，不授予新增控制权威。 |
 | [docs/code-index/peri-agent.md](../code-index/peri-agent.md) | 保留 | 「peri-agent 代码索引」仅定位实现入口，不授予新增控制权威。 |
@@ -152,7 +152,7 @@
 | [peri-tui-components/README.md](../../peri-tui-components/README.md) | 保留 | 「Terminal components」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | `peri-wasm/README.md`（#613 后已删除） | 保留 | 「peri-wasm」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
 | [side-projects/agent-defect-analyzer/README.md](../../side-projects/agent-defect-analyzer/README.md) | 保留 | 「Agent Defect Analyzer」是使用/开发入口；实现事实由其指向的代码与设计核对。 |
-| [side-projects/daytona/README.md](../../side-projects/daytona/README.md) | 删除 | 随 `side-projects/daytona` 清理移除（2026-12-08）；Daytona 沙箱 demo 已由 Rust `peri-sandbox` 取代。 |
-| [side-projects/peri-db-viewer/README.md](../../side-projects/peri-db-viewer/README.md) | 删除 | 随 `side-projects/peri-db-viewer` 清理移除（2026-12-08）。 |
+| `side-projects/daytona/README.md`（基线中的历史路径） | 删除 | 随 #737 清理移除（2026-12-08）；Daytona 沙箱 demo 已由 Rust `peri-sandbox` 取代。 |
+| `side-projects/peri-db-viewer/README.md`（基线中的历史路径） | 删除 | 随 #737 清理移除（2026-12-08）。 |
 
 当时的补充处置包括修正 Thread MQ 实施记录的两处链接，并分离会话持久化的实施顺序与历史 SQL 仿真记录。原始出处见 [#446 盘点快照](https://github.com/KonghaYao/peri/blob/d4ea19c72b401786440c54879c0002c9c05aa7a6/docs/verification/authority-inventory-446.md)。现行契约见 [Thread MQ](../design/14-thread-mq.md) 和[会话持久化](../design/17-session-durability.md)；上述仿真未在本次清理中重跑。
