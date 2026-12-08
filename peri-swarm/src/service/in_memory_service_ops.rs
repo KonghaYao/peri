@@ -121,13 +121,15 @@ impl InMemorySwarmService {
 
         let vault_ids =
             crate::service::session_vaults::public_mount(self.store.as_ref(), &row).await;
-        Ok(crate::service::project_session(
+        Ok(crate::service::project_session_with_error(
+            self.store.as_ref(),
             &row,
             turn,
             sandbox,
             Vec::new(),
             vault_ids,
-        ))
+        )
+        .await)
     }
 
     /// Minimal official session snapshot for `agent.session.idle/failed`.

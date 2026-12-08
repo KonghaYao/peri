@@ -169,19 +169,7 @@ impl AcpSwarmService {
     /// host task outlives its session store.
     pub async fn shutdown_all(&self) -> Vec<ChildShutdown> {
         let mut reports = self.shutdown_vault_hosts().await;
-        let runtimes: Vec<_> = {
-            let mut sessions = self.sessions.lock();
-            let ordinary: Vec<_> = sessions
-                .iter()
-                .filter(|(_, rt)| rt.vault.is_none())
-                .map(|(id, _)| id.clone())
-                .collect();
-            ordinary
-                .into_iter()
-                .filter_map(|id| sessions.remove(&id))
-                .collect()
-        };
-        for runtime in runtimes {
+        for runtime in self.take_ordinary_runtimes().await {
             if let Err(error) = runtime
                 .log
                 .invalidate_approvals(crate::domain::SettlementReason::ActorLost)
@@ -193,6 +181,79 @@ impl AcpSwarmService {
                 );
             }
             reports.push(runtime.child.shutdown().await);
+        }
+        reports
+    }
+
+    /// `shutdown_all` plus the turn settlement a process exit needs.
+    ///
+    /// Mini closes the state store right after this call, so a background turn
+    /// must not be left to write its terminal into a closed pool. Closing each
+    /// child normally fails the in-flight prompt, which writes the real
+    /// terminal; the wait for that is bounded by `grace` (the total shutdown is
+    /// still bounded by the caller's drain). Anything still open after the grace
+    /// is settled as `host_exited`, so a clean SIGTERM never leaves
+    /// `running + in_progress` (#730).
+    pub async fn shutdown_all_and_settle(&self, grace: Duration) -> Vec<ChildShutdown> {
+        let deadline = tokio::time::Instant::now() + grace;
+        let mut reports = self.shutdown_vault_hosts().await;
+        let runtimes = self.take_ordinary_runtimes().await;
+        for runtime in &runtimes {
+            if let Err(error) = runtime
+                .log
+                .invalidate_approvals(crate::domain::SettlementReason::ActorLost)
+                .await
+            {
+                tracing::warn!(
+                    logical_id = %runtime.log.logical_id(),
+                    error = %error,
+                    "swarm approval invalidation on shutdown was not persisted"
+                );
+            }
+        }
+        for runtime in &runtimes {
+            reports.push(runtime.child.shutdown().await);
+        }
+        // Let the prompt tasks observe the closed transport and write their own
+        // terminal; a timed-out turn is settled below instead of being lost.
+        for runtime in &runtimes {
+            let mut slot = runtime.turn.subscribe();
+            if tokio::time::timeout_at(deadline, slot.wait_for(Option::is_none))
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    logical_id = %runtime.log.logical_id(),
+                    "swarm turn did not close within the shutdown grace; settling it"
+                );
+            }
+        }
+        for runtime in &runtimes {
+            let logical_id = runtime.log.logical_id();
+            match self.store.swarm_get_session(logical_id).await {
+                Ok(Some(row)) => {
+                    if let Err(error) = crate::service::settle_ownerless_turns(
+                        self.store.as_ref(),
+                        &row,
+                        crate::service::TurnSettlement::HostExited,
+                        false,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            logical_id,
+                            error = %error,
+                            "swarm shutdown could not settle the interrupted turn"
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    logical_id,
+                    error = %error,
+                    "swarm shutdown could not read the session for settlement"
+                ),
+            }
         }
         reports
     }

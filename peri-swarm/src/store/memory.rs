@@ -462,6 +462,30 @@ impl SwarmStore for MemorySwarmStore {
         Ok(rows)
     }
 
+    async fn swarm_unsettled_sessions(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SwarmSessionRow>, StoreError> {
+        let state = self.lock();
+        let open = |logical_id: &str| {
+            state
+                .turns
+                .get(logical_id)
+                .is_some_and(|turns| turns.values().any(|row| row.status.is_open()))
+        };
+        Ok(state
+            .sessions
+            .values()
+            .filter(|row| after.is_none_or(|after| row.logical_id.as_str() > after))
+            .filter(|row| {
+                row.state == crate::domain::SessionState::Running || open(&row.logical_id)
+            })
+            .take(limit.clamp(1, 500) as usize)
+            .cloned()
+            .collect())
+    }
+
     async fn swarm_delete_session(&self, logical_id: &str) -> Result<(), StoreError> {
         #[cfg(test)]
         let replacement = self
@@ -876,6 +900,19 @@ impl SwarmStore for MemorySwarmStore {
             .turns
             .get(logical_id)
             .and_then(|turns| turns.values().find(|row| row.turn_id == turn_id).cloned()))
+    }
+
+    async fn swarm_latest_failed_turn(
+        &self,
+        logical_id: &str,
+    ) -> Result<Option<SwarmTurnRow>, StoreError> {
+        Ok(self.lock().turns.get(logical_id).and_then(|turns| {
+            turns
+                .values()
+                .rev()
+                .find(|row| row.status == TurnStatus::Failed)
+                .cloned()
+        }))
     }
 
     async fn swarm_turn_page(

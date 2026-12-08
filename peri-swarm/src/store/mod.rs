@@ -440,6 +440,19 @@ pub trait SwarmStore: Send + Sync {
         &self,
         window: &SessionsWindow,
     ) -> Result<Vec<SwarmSessionRow>, StoreError>;
+    /// Sessions a restarted single-process host must reconcile: a durable
+    /// `state=running` row or at least one open (`queued`/`in_progress`/
+    /// `waiting`) turn.
+    ///
+    /// One keyset page ordered by `logical_id` (`after` exclusive, at most
+    /// `limit` rows). The caller loops until a short page. Mini calls it before
+    /// serving, when every such row provably belongs to a previous process;
+    /// multi-host deployments must not use it as an ownership proof.
+    async fn swarm_unsettled_sessions(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SwarmSessionRow>, StoreError>;
     /// Delete every Swarm-owned row of one session.
     ///
     /// The implementation must delete `swarm_sessions`, `swarm_items`,
@@ -576,6 +589,14 @@ pub trait SwarmStore: Send + Sync {
         &self,
         logical_id: &str,
         turn_id: &str,
+    ) -> Result<Option<SwarmTurnRow>, StoreError>;
+    /// Most recent failed turn of one session (`created_at DESC, turn_id DESC`).
+    ///
+    /// The read-side `session.error` projection uses it so a `status=failed`
+    /// session no longer reports `error: null`.
+    async fn swarm_latest_failed_turn(
+        &self,
+        logical_id: &str,
     ) -> Result<Option<SwarmTurnRow>, StoreError>;
     /// Keyset page over `(created_at, turn_id)`; `after` must already be
     /// resolved to an existing turn by the caller. Returns at most

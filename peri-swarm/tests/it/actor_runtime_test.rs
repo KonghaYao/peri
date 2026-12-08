@@ -522,6 +522,9 @@ mod delivery;
 #[path = "actor_runtime/creation.rs"]
 mod creation;
 
+#[path = "actor_runtime/settlement.rs"]
+mod settlement;
+
 /// The actor `GET /events` sequence for `POST /sessions?stream=true`:
 /// `open_stream` (no row yet) → `replay_after(Tail)` → `create_session` runs the
 /// first turn. The tail replay must not read the session row: doing so answered

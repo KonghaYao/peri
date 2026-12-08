@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 mod api;
 mod host;
+mod lifecycle;
 mod turns;
 mod vault_sessions;
 
@@ -587,7 +588,8 @@ impl AcpSwarmService {
     ) -> SessionView {
         let vault_ids =
             crate::service::session_vaults::public_mount(self.store.as_ref(), row).await;
-        crate::service::project_session(
+        crate::service::project_session_with_error(
+            self.store.as_ref(),
             row,
             turn.map(|slot| TurnView {
                 request_id: Some(slot.request_id),
@@ -597,6 +599,7 @@ impl AcpSwarmService {
             required_actions,
             vault_ids,
         )
+        .await
     }
 
     /// 仅从 binding 投影 `sandbox`；找不到 binding 时返回 `null`。

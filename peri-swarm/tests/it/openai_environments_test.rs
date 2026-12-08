@@ -242,6 +242,14 @@ impl SwarmStore for BindingFaultStore {
         self.inner.swarm_list_sessions(window).await
     }
 
+    async fn swarm_unsettled_sessions(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SwarmSessionRow>, StoreError> {
+        self.inner.swarm_unsettled_sessions(after, limit).await
+    }
+
     async fn swarm_delete_session(&self, logical_id: &str) -> Result<(), StoreError> {
         self.inner.swarm_delete_session(logical_id).await
     }
@@ -386,6 +394,13 @@ impl SwarmStore for BindingFaultStore {
         turn_id: &str,
     ) -> Result<Option<SwarmTurnRow>, StoreError> {
         self.inner.swarm_get_turn(logical_id, turn_id).await
+    }
+
+    async fn swarm_latest_failed_turn(
+        &self,
+        logical_id: &str,
+    ) -> Result<Option<SwarmTurnRow>, StoreError> {
+        self.inner.swarm_latest_failed_turn(logical_id).await
     }
 
     async fn swarm_turn_page(

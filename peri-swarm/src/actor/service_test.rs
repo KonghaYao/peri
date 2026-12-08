@@ -37,6 +37,8 @@ mod abort_tests;
 mod admission_tests;
 #[path = "service_cancel_test.rs"]
 mod cancel_tests;
+#[path = "service_settlement_test.rs"]
+mod settlement_tests;
 #[path = "service_subscription_test.rs"]
 mod subscription_tests;
 

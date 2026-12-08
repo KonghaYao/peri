@@ -645,20 +645,36 @@ impl ItemLog {
     /// Reconcile the lost host before ACP may launch any new work. A failed
     /// store write can be retried without interrupting a replacement runner.
     pub(super) async fn settle_interrupted_turn(&self) -> Result<(), SwarmError> {
-        let error = json!({
-            "code": "internal_error",
-            "message": "the turn was interrupted before it reached a terminal",
-        });
-        self.store
-            .swarm_close_open_turns(
-                &self.logical_id,
-                TurnStatus::Failed,
-                unix_now(),
-                Some(error),
-            )
+        let cause = crate::service::TurnSettlement::Interrupted;
+        let row = self
+            .store
+            .swarm_get_session(&self.logical_id)
             .await
-            .map_err(|error| store_failure("close_open_turns", error))?;
-        self.set_session_state(SessionState::Idle, None).await
+            .map_err(|error| store_failure("get_session", error))?;
+        let Some(row) = row else {
+            // The session row is gone (a concurrent delete): no state to reset,
+            // only orphan turn rows to close.
+            self.store
+                .swarm_close_open_turns(
+                    &self.logical_id,
+                    TurnStatus::Failed,
+                    unix_now(),
+                    Some(json!({ "code": "internal_error", "message": cause.message() })),
+                )
+                .await
+                .map_err(|error| store_failure("close_open_turns", error))?;
+            return Ok(());
+        };
+        crate::service::settle_ownerless_turns(
+            self.store.as_ref(),
+            &row,
+            cause,
+            // Attach has always returned the row to `idle`, even when the crash
+            // reset the state before an open turn row was written.
+            true,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Recovered output has no new Swarm user turn. Its streams were buffered

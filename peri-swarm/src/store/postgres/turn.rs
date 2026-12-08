@@ -372,6 +372,24 @@ impl SwarmStateStore {
         Ok(affected)
     }
 
+    pub(super) async fn latest_failed_turn(
+        &self,
+        logical_id: &str,
+    ) -> Result<Option<SwarmTurnRow>, StoreError> {
+        let rows = within_budget(
+            "latest_failed_turn",
+            sqlx::query(super::sql::SELECT_LATEST_FAILED_TURN_SQL)
+                .bind(logical_id.to_owned())
+                .fetch_all(self.pool()),
+        )
+        .await?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [row] => decode_turn(row).map(Some),
+            rows => Err(unexpected_row_count("latest_failed_turn", rows.len())),
+        }
+    }
+
     pub(super) async fn has_open_turn(&self, logical_id: &str) -> Result<bool, StoreError> {
         let open: bool = within_budget(
             "has_open_turn",

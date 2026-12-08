@@ -70,6 +70,14 @@ impl SwarmStore for SwarmStateStore {
         self.list_sessions(window).await
     }
 
+    async fn swarm_unsettled_sessions(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SwarmSessionRow>, StoreError> {
+        self.unsettled_sessions(after, limit).await
+    }
+
     async fn swarm_delete_session(&self, logical_id: &str) -> Result<(), StoreError> {
         self.delete_session(logical_id, None).await
     }
@@ -200,6 +208,13 @@ impl SwarmStore for SwarmStateStore {
         turn_id: &str,
     ) -> Result<Option<SwarmTurnRow>, StoreError> {
         self.get_turn(logical_id, turn_id).await
+    }
+
+    async fn swarm_latest_failed_turn(
+        &self,
+        logical_id: &str,
+    ) -> Result<Option<SwarmTurnRow>, StoreError> {
+        self.latest_failed_turn(logical_id).await
     }
 
     async fn swarm_turn_page(
