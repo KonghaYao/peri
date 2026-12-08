@@ -44,7 +44,6 @@ use crate::domain::{
 };
 use crate::event_stream::FrameWriter;
 use crate::service::{ApprovalReceipt, EventSubscription, PendingTurn, SessionCommands};
-use crate::store::SwarmStore;
 
 mod session_actions;
 pub use session_actions::{Create, Delete, Get, Update};
@@ -108,7 +107,6 @@ pub struct RecoverySnapshot {
 pub struct SwarmActor {
     logical_id: LogicalId,
     service: Arc<AcpSwarmService>,
-    store: Arc<dyn SwarmStore>,
     recovery: Mutex<Option<RecoverySnapshot>>,
 }
 
@@ -271,7 +269,6 @@ impl Actor for SwarmActor {
                 ));
             }
         }
-        let store = deployment.store();
         let service = Arc::new(
             deployment
                 .session_factory()
@@ -281,76 +278,46 @@ impl Actor for SwarmActor {
         Ok(Self {
             logical_id,
             service,
-            store,
             recovery: Mutex::new(None),
         })
     }
 
-    /// Restore the read-only view from `swarm_sessions` and `MAX(seq)`.
+    /// Restore the read-only view from the executor's one-shot activation.
     ///
-    /// The first user interaction owns host attachment. A failed store read
+    /// The first user interaction owns host attachment. A failed recovery read
     /// leaves the actor available for a later request to retry.
     async fn on_start(self: Arc<Self>, _ctx: Ctx<Self>) -> Result<()> {
-        let logical_id = self.logical_id.as_str();
-        match self.store.swarm_get_session(logical_id).await {
-            Ok(Some(mut row)) => {
-                if super::vault_mount::is_vault_session(&row) {
-                    // 新实例没有旧 ACP 的停止证明，不能把旧审批当成孤儿结算。
-                    match self.service.latch_vault_stop(&row).await {
-                        Ok(true) => row.state = SessionState::VaultStopUnconfirmed,
-                        Ok(false) => {}
-                        Err(_) => tracing::warn!(logical_id, "未能记录 Vault 停止未确认态"),
-                    }
-                } else {
-                    // 普通会话保留原恢复语义：恢复尾游标前结算无法作答的审批。
-                    match crate::service::settle_orphan_approvals(self.store.as_ref(), logical_id)
-                        .await
-                    {
-                        Ok(0) => {}
-                        Ok(settled) => tracing::warn!(
-                            logical_id,
-                            settled,
-                            "swarm settled approvals orphaned by the previous actor"
-                        ),
-                        Err(error) => tracing::warn!(
-                            logical_id,
-                            error = %error,
-                            "swarm could not settle orphaned approvals"
-                        ),
-                    }
-                }
-                let last_item_seq = match self.store.swarm_last_seq(logical_id).await {
-                    Ok(seq) => seq,
-                    Err(error) => {
-                        tracing::warn!(
-                            logical_id,
-                            error = %error,
-                            "swarm recovery could not read MAX(seq); using the session row"
+        match self.service.activate().await {
+            Ok(activation) => {
+                let recovery = match activation.row.as_ref() {
+                    Some(row) => {
+                        tracing::info!(
+                            logical_id = %self.logical_id,
+                            root_session_id = %row.root_session_id,
+                            last_item_seq = activation.last_item_seq,
+                            state = ?row.state,
+                            "swarm actor restored a read-only session view"
                         );
-                        row.last_item_seq
+                        Some(RecoverySnapshot {
+                            root_session_id: row.root_session_id.clone(),
+                            state: row.state,
+                            last_item_seq: activation.last_item_seq,
+                            recovered_at: peri_time::now_utc_rfc3339(),
+                        })
+                    }
+                    None => {
+                        tracing::debug!(
+                            logical_id = %self.logical_id,
+                            "swarm actor started before its session row"
+                        );
+                        None
                     }
                 };
-                tracing::info!(
-                    logical_id,
-                    root_session_id = %row.root_session_id,
-                    last_item_seq,
-                    state = ?row.state,
-                    "swarm actor restored a read-only session view"
-                );
-                *self.recovery.lock() = Some(RecoverySnapshot {
-                    root_session_id: row.root_session_id,
-                    state: row.state,
-                    last_item_seq,
-                    recovered_at: peri_time::now_utc_rfc3339(),
-                });
-            }
-            Ok(None) => {
-                tracing::debug!(logical_id, "swarm actor started before its session row");
-                *self.recovery.lock() = None;
+                *self.recovery.lock() = recovery;
             }
             Err(error) => {
                 tracing::warn!(
-                    logical_id,
+                    logical_id = %self.logical_id,
                     error = %error,
                     "swarm recovery could not read the session row"
                 );

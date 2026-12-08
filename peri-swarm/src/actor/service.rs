@@ -3,7 +3,8 @@
 //! One instance serves one `logicalId`: the keyed directory hands out one
 //! executor per key in Mini, and a Rivet actor owns one. The slot therefore
 //! holds at most one [`SessionRuntime`], the hub one stream generation, and the
-//! cancel receipts are keyed by `inputId` alone.
+//! cancel receipts are keyed by `inputId` alone. Each key's first entry runs one
+//! recovery pass (orphan approvals, the Vault stop fence, the durable tail).
 //!
 //! One [`SessionRuntime`] owns one [`AcpChild`] and its [`ItemLog`]. Turn
 //! admission is serialized per session so that:
@@ -37,6 +38,7 @@ use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod activation;
 mod api;
 mod create;
 mod directory;
@@ -48,6 +50,8 @@ mod turns;
 mod vault_sessions;
 
 use errors::*;
+
+use activation::Activation;
 
 pub use directory::LocalSessionDirectory;
 pub use factory::SessionFactory;
@@ -391,6 +395,9 @@ pub struct AcpSwarmService {
     /// Serializes `ensure_live` so concurrent interactions after a host restart
     /// attach one host, not one per action.
     attach_lock: AsyncMutex<()>,
+    /// First-entry recovery of this executor generation (single flight; a
+    /// failure is not cached). `None` between create generations.
+    activation: AsyncMutex<Option<Arc<Activation>>>,
     actor_stop: CancellationToken,
     /// Read-only session-store handle for subagents when no live child owns one.
     subagent_reader: Arc<SubagentReader>,
@@ -456,6 +463,7 @@ impl AcpSwarmService {
             accepted_cancels: Mutex::new(HashMap::new()),
             create_lock: AsyncMutex::new(()),
             attach_lock: AsyncMutex::new(()),
+            activation: AsyncMutex::new(None),
             actor_stop,
             subagent_reader,
         }

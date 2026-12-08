@@ -9,11 +9,13 @@ impl SessionCommands for AcpSwarmService {
         command: CreateSessionCommand,
     ) -> Result<CreateSessionResult, SwarmError> {
         self.ensure_key(command.logical_id.as_str())?;
+        self.activate().await?;
         self.create_session_command(command).await
     }
 
     async fn get_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         self.view_by_id(logical_id).await
     }
 
@@ -24,6 +26,7 @@ impl SessionCommands for AcpSwarmService {
         logical_id: &LogicalId,
     ) -> Result<Option<crate::service::SessionOverlay>, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         let Some(runtime) = self.slot_for(logical_id) else {
             return Ok(None);
         };
@@ -43,6 +46,7 @@ impl SessionCommands for AcpSwarmService {
         command: SessionUpdateCommand,
     ) -> Result<SessionView, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         let _attach = self.attach_lock.lock().await;
         // #732: settle a stale open turn this process cannot own before the
         // resume-required gate; a failure that only lost its terminal write must
@@ -125,6 +129,7 @@ impl SessionCommands for AcpSwarmService {
 
     async fn delete_session(&self, logical_id: &LogicalId) -> Result<(), SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         let _attach = self.attach_lock.lock().await;
         // Same stale-turn reconciliation as `update_session` (#732).
         self.reconcile_ownerless_turns(logical_id).await?;
@@ -179,6 +184,9 @@ impl SessionCommands for AcpSwarmService {
             );
         }
         self.clear_hub(logical_id.as_str());
+        // A same-key rebuild is a new generation: it must not inherit this
+        // generation's recovered row or its one-shot settlement decision.
+        self.reset_activation().await;
         if let (false, EnvironmentKind::OpenAiHosted, Some(environment_id), Some(client)) =
             (dedicated, kind, id.as_deref(), &self.config.sandbox)
         {
@@ -239,6 +247,7 @@ impl SessionCommands for AcpSwarmService {
         window: TurnsWindow,
     ) -> Result<TurnPage, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         // Same retry point as `sessions.retrieve`: a terminal that could not be
         // persisted must not stay open forever (#732).
         self.reconcile_ownerless_turns(logical_id).await?;
@@ -253,6 +262,7 @@ impl SessionCommands for AcpSwarmService {
         turn_id: &str,
     ) -> Result<OfficialTurn, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         self.reconcile_ownerless_turns(logical_id).await?;
         self.require_row(logical_id).await?;
         crate::service::get_turn_from_store(self.store.as_ref(), logical_id.as_str(), turn_id).await
@@ -264,6 +274,7 @@ impl SessionCommands for AcpSwarmService {
         window: SubagentsWindow,
     ) -> Result<SubagentPage, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         let row = self.require_row(logical_id).await?;
         let records = self
             .subagent_records(logical_id, &row.root_session_id)
@@ -282,6 +293,7 @@ impl SessionCommands for AcpSwarmService {
         subagent_id: &str,
     ) -> Result<OfficialSubagent, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         let row = self.require_row(logical_id).await?;
         let records = self
             .subagent_records(logical_id, &row.root_session_id)
@@ -300,6 +312,7 @@ impl SessionCommands for AcpSwarmService {
         submission: InputSubmission,
     ) -> Result<AcceptedInput, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         let row = self.require_row(logical_id).await?;
         if submission.is_empty() {
             return Err(SwarmError::empty_input());
@@ -512,6 +525,7 @@ impl SessionCommands for AcpSwarmService {
         window: ItemsWindow,
     ) -> Result<ItemPage, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         self.require_row(logical_id).await?;
         if window.limit == 0 || window.limit > ItemsWindow::MAX_LIMIT {
             return Err(SwarmError::invalid_query("limit must be within 1..=500"));
@@ -526,6 +540,7 @@ impl SessionCommands for AcpSwarmService {
         start: EventCursor,
     ) -> Result<EventSubscription, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         let (hub, live) = {
             // Register while deletion is excluded. Unknown sessions should
             // fail before a hub is allocated, even for a tail subscription.
@@ -551,6 +566,7 @@ impl SessionCommands for AcpSwarmService {
         input_id: Option<String>,
     ) -> Result<ApprovalReceipt, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         AcpSwarmService::respond_required_action(self, logical_id, request_id, decision, input_id)
             .await
     }
