@@ -259,3 +259,73 @@ Cluster 此前只响应 SIGINT；现在 SIGTERM 进入同一 select 分支：记
 
    断言：进程退出码为 0；日志出现双库 close 记录（`remote Peri session store closed`、`swarm state store closed`）；无残留监听器或子进程。Cluster 入口用同一组变量再加 Rivet 配置启动，额外断言 `shutdown signal received`。
 3. 未验证 SIGTERM 与在途 turn 的交互（“拒绝新工作、限时结算”属 P1 后续）。
+
+## 10. P1b2a：资源所有权与绑定顺序（2026-11-11）
+
+> 本节只记录 P1b 的第一刀：`Stores` 结构体与 Mini/Cluster 的启动顺序对齐。不合并两套
+> 启动函数；Mini 专用数据库锁、单一 assembly 与 P2–P7 未做。
+
+### 10.1 改动
+
+1. [`bootstrap/stores.rs`](../../peri-swarm/src/bootstrap/stores.rs) 的 tuple 返回改为
+   `Stores { resources, session, state }`，提供 `Stores::open` / `Stores::close`。打开仍是
+   会话库 → 状态库；状态库失败时先关会话库并返回原错误。关闭仍是会话库 → 状态库，会话库
+   关闭失败不跳过状态库关闭，错误合并顺序 `outcome.and(session).and(state)` 未变。
+2. [`bootstrap.rs`](../../peri-swarm/src/bootstrap.rs) 新增 `bind_listener(addr)`，统一返回
+   `(TcpListener, SocketAddr)` 与 `BootstrapError::Bind`。Cluster 顺序改为
+   preflight → Vault runtime → bind → `Stores::open` → deployment/service/Router → registry；
+   原先 stores 在 bind 之前。
+3. [`bootstrap/mini.rs`](../../peri-swarm/src/bootstrap/mini.rs) 顺序改为
+   Vault runtime → bind → `Stores::open`（原先 bind 在 Vault/stores 之前）。两端的
+   service/scheduler/gateway 构造与关闭排空顺序未改。
+4. 未改 service/actor/registry 签名，未新增 `launch.rs`/`modes.rs`、依赖、schema 或 feature；
+   HTTP 与存储契约不变。
+
+### 10.2 行为差异
+
+1. Cluster 端口在打开双库前已被占用。store 打开/迁移期间监听端只进入内核 backlog，没有
+   请求被处理；若打开失败，listener 随错误释放，等待中的连接被重置。这是“端口冲突不留
+   已打开 store”的直接结果。
+2. Mini 的 Vault runtime 条件先于 bind：Vault 配置或桥探测失败优先报错，端口冲突只在 Vault
+   通过后出现。这是与 Cluster 对齐的目标顺序，不是回退。
+3. `Stores.resources` 现在随 `Stores` 在 `close` 末尾释放；`session.shutdown()` 与
+   `state.close()` 仍先执行，关闭权与执行顺序不变。
+4. 日志 `opening the remote Peri session store` 仍在 bind 之后打印；其 `bind` 字段仍是配置
+   地址，端口为 `0` 时与 Cluster 监听日志里的实际 `bound` 地址不同（旧行为相同）。
+
+### 10.3 端口冲突优先于 store
+
+新增两条 lib 测试（full 构建同时运行）：
+
+- `bootstrap::tests::a_bind_conflict_fails_before_any_store_is_opened`
+- `bootstrap::tests::mini_reports_a_bind_conflict_before_any_store_is_opened`
+
+两条用例都占用 `127.0.0.1:0`，把双库 DSN 指向已关闭的 `127.0.0.1:1`，断言启动返回
+`BootstrapError::Bind`；随后释放占用端口并再次 bind 成功。全程不依赖 PostgreSQL 或 Rivet。
+
+真实结果：
+
+1. 实现前运行 Cluster 用例为红色：`StoreOpen("无法打开远程会话存储: store operation timed
+   out (NotApplied)")`，20.04s；旧顺序确实先尝试打开 store。
+2. 实现后 `-- bootstrap::tests::` 为 `55 passed; 0 failed`（full）、`52 passed; 0 failed`
+   （`--no-default-features`），两次运行均在 0.1s 内；启动在 bind 即返回，未接触数据库。
+3. 端口释放断言在实现后通过。
+
+| 命令 | 真实结果 |
+| --- | --- |
+| `./scripts/cargo-rmcp-patched.sh fmt --check -p peri-swarm` | 通过（exit 0） |
+| `git diff --check` | 通过（exit 0） |
+| `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --lib -- bootstrap` | `55 passed; 0 failed; 765 filtered out` |
+| `./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --no-default-features --lib -- bootstrap` | `52 passed; 0 failed; 738 filtered out` |
+| `./scripts/cargo-rmcp-patched.sh check --locked -p peri-swarm --features full --lib --bins` | 通过，`Finished dev profile ... in 10.24s` |
+| `./scripts/cargo-rmcp-patched.sh check --locked -p peri-swarm --no-default-features --lib --bins` | 通过，`Finished dev profile ... in 9.14s` |
+
+### 10.4 未验证与后续
+
+1. 未用真实 PostgreSQL/Rivet 验证新顺序下的成功启动路径；本 worktree 未备双库与 Engine。
+   端口冲突路径是纯启动路径，不依赖外部服务。
+2. bind 提前后，真实客户端在 store 打开期间的连接排队、超时与重置行为未测量，未跑 E2E。
+3. Mini 专用 advisory lock（P1b 计划中的 `[Mini lock]`）未实现；目标位置是 bind 之后、
+   `Stores::open` 之前。
+4. 未合并两套启动函数，未引入单一 assembly；属 P1b2b。
+5. 未跑全量 E2E 与 `mise run check`。

@@ -65,7 +65,6 @@ use std::time::Duration;
 use rivetkit::client::{Client, ClientConfig};
 #[cfg(feature = "full")]
 use rivetkit::{EngineSpawnMode, ServeConfig};
-#[cfg(feature = "full")]
 use tokio::net::TcpListener;
 #[cfg(feature = "full")]
 use tokio::task::JoinHandle;
@@ -673,6 +672,25 @@ pub async fn run(config: BootstrapConfig) -> Result<(), BootstrapError> {
     run_with_telemetry(config, None).await
 }
 
+/// Claim the gateway address before any store is opened, so a conflict leaves
+/// no session pool, state pool or registry behind. The bound address is
+/// returned because port `0` is resolved by the OS.
+async fn bind_listener(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), BootstrapError> {
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|error| BootstrapError::Bind {
+            addr,
+            reason: error.to_string(),
+        })?;
+    let bound = listener
+        .local_addr()
+        .map_err(|error| BootstrapError::Bind {
+            addr,
+            reason: error.to_string(),
+        })?;
+    Ok((listener, bound))
+}
+
 /// Run the process and, when configured, observe its HTTP gateway.
 ///
 /// The telemetry handle is the one `telemetry::init` produced; `None` keeps the
@@ -706,13 +724,14 @@ pub async fn run_with_telemetry(
         engine_spawn = config.rivet.engine_spawn.as_str(),
         "rivet engine configuration"
     );
-    // 外置引擎与 Vault 运行条件均须在打开数据库前通过。
+    // 外置引擎与 Vault 运行条件均须在打开数据库前通过；监听地址也必须先拿到，
+    // 这样端口冲突不会留下已打开的会话池或状态库。
     preflight_external_engine(&config.rivet).await?;
     let (vault_runtime, gateway_tls) = vaults::runtime_config(&config).await?;
+    let (listener, bound) = bind_listener(config.bind_addr).await?;
 
-    let (session_resources, store_shutdown, state_store) = stores::open(&config).await?;
-
-    let store: Arc<dyn SwarmStore> = state_store.clone();
+    let stores = stores::Stores::open(&config).await?;
+    let store: Arc<dyn SwarmStore> = stores.state.clone();
 
     if crate::actor::deployment::current_deployment().is_some() {
         tracing::debug!("a swarm deployment was already installed; the first install wins");
@@ -720,7 +739,7 @@ pub async fn run_with_telemetry(
     let deployment = install_deployment(StaticDeployment::new_with_session_resources(
         store,
         config.actor_config(vault_runtime),
-        Some(Arc::clone(&session_resources)),
+        Some(Arc::clone(&stores.resources)),
     ));
     let store = deployment.store();
 
@@ -760,22 +779,6 @@ pub async fn run_with_telemetry(
         state = state.with_openai_passthrough(passthrough);
     }
     let router = build_router(state);
-
-    // Bind before the registry starts so an address conflict fails fast and
-    // does not leave an engine-backed registry behind.
-    let listener =
-        TcpListener::bind(config.bind_addr)
-            .await
-            .map_err(|error| BootstrapError::Bind {
-                addr: config.bind_addr,
-                reason: error.to_string(),
-            })?;
-    let bound = listener
-        .local_addr()
-        .map_err(|error| BootstrapError::Bind {
-            addr: config.bind_addr,
-            reason: error.to_string(),
-        })?;
 
     let shutdown = CancellationToken::new();
     let mut http_task = tokio::spawn(vaults::serve_gateway(
@@ -881,7 +884,7 @@ pub async fn run_with_telemetry(
         drain("automation scheduler", task).await;
     }
 
-    stores::close(store_shutdown, &state_store, outcome).await
+    stores.close(outcome).await
 }
 
 /// A bounded TCP probe of an engine this process must not spawn.

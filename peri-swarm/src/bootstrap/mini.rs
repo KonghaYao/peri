@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use super::tasks::{drain, task_end};
@@ -13,20 +12,17 @@ use crate::service::SwarmService;
 use crate::store::SwarmStore;
 
 pub async fn run_mini(config: BootstrapConfig) -> Result<(), BootstrapError> {
-    let listener =
-        TcpListener::bind(config.bind_addr)
-            .await
-            .map_err(|error| BootstrapError::Bind {
-                addr: config.bind_addr,
-                reason: error.to_string(),
-            })?;
+    // Same startup order as the full entry: Vault runtime, then the address,
+    // then the stores. A Vault failure therefore precedes bind; a bind conflict
+    // leaves no store open.
     let (vault_runtime, gateway_tls) = vaults::runtime_config(&config).await?;
-    let (resources, store_shutdown, state_store) = stores::open(&config).await?;
-    let store: Arc<dyn SwarmStore> = state_store.clone();
+    let (listener, _bound) = super::bind_listener(config.bind_addr).await?;
+    let stores = stores::Stores::open(&config).await?;
+    let store: Arc<dyn SwarmStore> = stores.state.clone();
     let local = Arc::new(AcpSwarmService::new_with_session_resources(
         store.clone(),
         config.actor_config(vault_runtime),
-        Some(resources),
+        Some(Arc::clone(&stores.resources)),
     ));
     let service: Arc<dyn SwarmService> = local.clone();
     let swarm_config = Arc::new(config.swarm_config());
@@ -71,5 +67,5 @@ pub async fn run_mini(config: BootstrapConfig) -> Result<(), BootstrapError> {
     if !completed {
         drain("swarm mini gateway", &mut gateway).await;
     }
-    stores::close(store_shutdown, &state_store, outcome).await
+    stores.close(outcome).await
 }
