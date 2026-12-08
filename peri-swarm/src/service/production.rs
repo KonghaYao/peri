@@ -61,6 +61,18 @@ impl<C: std::fmt::Debug> std::fmt::Debug for ProductionSwarmService<C> {
     }
 }
 
+/// One `sessions.list` page probes at most this many live rows.
+///
+/// The overlay is a convenience projection and `retrieve` stays authoritative,
+/// so a large page must not fan out one actor round trip per row.
+const MAX_LIST_OVERLAY: usize = 32;
+
+/// Only a row that can still own a live host carries overlay facts. Probing
+/// `idle`/`stopped`/vault states would wake an executor just to answer `None`.
+fn overlay_candidate(state: SessionState) -> bool {
+    matches!(state, SessionState::Running | SessionState::Recovering)
+}
+
 #[async_trait]
 impl<C: SessionCommands + 'static> SwarmService for ProductionSwarmService<C> {
     async fn create_session(
@@ -86,9 +98,31 @@ impl<C: SessionCommands + 'static> SwarmService for ProductionSwarmService<C> {
         // The page reads rows; a pending approval or a recovering host lives in
         // the executor. Overlay those live facts so list is never stale for the
         // one state the caller must act on.
+        //
+        // A probe failure only loses the live half of that row: one unreachable
+        // actor must never turn the page into a 503.
+        let mut probes = 0usize;
         for view in &mut page.data {
-            let logical_id = LogicalId::parse(&view.logical_id)?;
-            let Some(overlay) = self.commands.live_overlay(&logical_id).await? else {
+            if probes >= MAX_LIST_OVERLAY || !overlay_candidate(view.state) {
+                continue;
+            }
+            let Ok(logical_id) = LogicalId::parse(&view.logical_id) else {
+                continue;
+            };
+            probes += 1;
+            let overlay = match self.commands.live_overlay(&logical_id).await {
+                Ok(overlay) => overlay,
+                Err(error) => {
+                    tracing::warn!(
+                        logical_id = logical_id.as_str(),
+                        code = error.code().as_str(),
+                        error = %error,
+                        "swarm list overlay probe failed; keeping the row projection"
+                    );
+                    continue;
+                }
+            };
+            let Some(overlay) = overlay else {
                 continue;
             };
             if overlay.recovering {

@@ -18,13 +18,14 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::header::HeaderMap;
 use reqwest::Method;
-use rivetkit::client::{Client, GetOrCreateOptions};
+use rivetkit::client::{Client, GetOptions, GetOrCreateOptions};
 use rivetkit::TypedActorHandle;
 use tokio::sync::broadcast;
 
 use crate::actor::swarm::{
     ActionEnvelope, Create, Delete, Get, GetSubagent, GetTurn, ListItems, ListSubagents, ListTurns,
-    RespondRequiredAction, Submit, Subscribe, SubscribeOutcome, SwarmActor, Update, ACTOR_NAME,
+    Overlay, RespondRequiredAction, Submit, Subscribe, SubscribeOutcome, SwarmActor, Update,
+    ACTOR_NAME,
 };
 use crate::domain::{
     ActorKey, Cursor, EventCursor, InputOutcome, InputSubmission, ItemPage, ItemsWindow, LogicalId,
@@ -87,14 +88,13 @@ impl RivetDispatch {
     }
 
     fn handle(&self, logical_id: &LogicalId) -> Result<TypedActorHandle<SwarmActor>, SwarmError> {
-        let key: Vec<String> = ActorKey::new(logical_id.clone())
-            .segments()
-            .iter()
-            .map(|segment| (*segment).to_owned())
-            .collect();
         let handle = self
             .client
-            .get_or_create(ACTOR_NAME, key, GetOrCreateOptions::default())
+            .get_or_create(
+                ACTOR_NAME,
+                actor_key(logical_id),
+                GetOrCreateOptions::default(),
+            )
             .map_err(|error| {
                 tracing::warn!(
                     logical_id = logical_id.as_str(),
@@ -104,6 +104,28 @@ impl RivetDispatch {
                 SwarmError::upstream_unavailable("swarm_actor_handle")
             })?;
         Ok(TypedActorHandle::new(handle))
+    }
+
+    /// Resolve a handle for an existing key only.
+    ///
+    /// `get` maps to the engine's `GetForKey` query, which fails instead of
+    /// creating. A list overlay probe must never mint an actor, so it is the
+    /// only caller and an unresolvable key is simply "no live host".
+    fn existing_handle(&self, logical_id: &LogicalId) -> Option<TypedActorHandle<SwarmActor>> {
+        match self
+            .client
+            .get(ACTOR_NAME, actor_key(logical_id), GetOptions::default())
+        {
+            Ok(handle) => Some(TypedActorHandle::new(handle)),
+            Err(error) => {
+                tracing::warn!(
+                    logical_id = logical_id.as_str(),
+                    error = %error,
+                    "swarm actor handle lookup failed"
+                );
+                None
+            }
+        }
     }
 
     async fn call<M>(
@@ -212,6 +234,15 @@ impl RivetDispatch {
             .await?;
         envelope.into_result()
     }
+}
+
+/// Routing key segments shared by `get` and `get_or_create` (`design §3.3`).
+fn actor_key(logical_id: &LogicalId) -> Vec<String> {
+    ActorKey::new(logical_id.clone())
+        .segments()
+        .iter()
+        .map(|segment| (*segment).to_owned())
+        .collect()
 }
 
 /// Parse the actor SSE stream and forward domain events. Ends when the client
@@ -475,11 +506,31 @@ impl SessionCommands for RivetDispatch {
 
     async fn live_overlay(
         &self,
-        _logical_id: &LogicalId,
+        logical_id: &LogicalId,
     ) -> Result<Option<SessionOverlay>, SwarmError> {
-        // P2-S6: `Overlay` action. Until then the cluster list keeps exactly
-        // the pre-P2 behavior (no live approval overlay).
-        Ok(None)
+        // A list probe never creates an actor: `get` resolves an existing key
+        // only. An absent, asleep, or unreachable actor has no live facts, which
+        // is the empty overlay, not a page failure.
+        let Some(handle) = self.existing_handle(logical_id) else {
+            return Ok(None);
+        };
+        let action = Overlay {
+            logical_id: logical_id.as_str().to_owned(),
+        };
+        let envelope: ActionEnvelope<SessionOverlay> = match handle.send(action).await {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                tracing::warn!(
+                    logical_id = logical_id.as_str(),
+                    error = %error,
+                    "swarm actor overlay probe failed; the session has no reachable host"
+                );
+                return Ok(None);
+            }
+        };
+        // Domain failures (a routed id mismatch, a store failure inside the
+        // actor) stay errors; only transport absence is `None`.
+        envelope.into_result().map(Some)
     }
 
     async fn respond_required_action(

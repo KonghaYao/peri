@@ -43,7 +43,9 @@ use crate::domain::{
     SwarmError, TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameWriter;
-use crate::service::{ApprovalReceipt, EventSubscription, PendingTurn, SessionCommands};
+use crate::service::{
+    ApprovalReceipt, EventSubscription, PendingTurn, SessionCommands, SessionOverlay,
+};
 
 mod session_actions;
 pub use session_actions::{Create, Delete, Get, Update};
@@ -235,6 +237,7 @@ impl Actor for SwarmActor {
         GetTurn,
         ListSubagents,
         GetSubagent,
+        Overlay,
     );
     type Events = ();
     type ConnParams = ();
@@ -906,6 +909,43 @@ impl Handler<GetSubagent> for SwarmActor {
             self.service
                 .get_subagent(&logical_id, &action.subagent_id)
                 .await,
+        ))
+    }
+}
+
+/// Live approval/recovery snapshot for the `sessions.list` overlay.
+///
+/// The probe is a read: the actor never attaches a host to answer it, and a key
+/// without a live runtime answers an empty snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overlay {
+    pub logical_id: String,
+}
+
+impl rivetkit::Action for Overlay {
+    type Output = ActionEnvelope<SessionOverlay>;
+
+    const NAME: &'static str = "overlay";
+}
+
+impl Handler<Overlay> for SwarmActor {
+    async fn handle(
+        self: Arc<Self>,
+        _ctx: Ctx<Self>,
+        action: Overlay,
+    ) -> Result<ActionEnvelope<SessionOverlay>> {
+        let logical_id = match self.check_logical_id(&action.logical_id) {
+            Ok(logical_id) => logical_id,
+            Err(error) => return Ok(envelope(Err(error))),
+        };
+        // `None` (no live host) flattens to the empty snapshot so the wire
+        // payload has one shape; an empty snapshot changes no list row.
+        Ok(envelope(
+            self.service
+                .live_overlay(&logical_id)
+                .await
+                .map(Option::unwrap_or_default),
         ))
     }
 }

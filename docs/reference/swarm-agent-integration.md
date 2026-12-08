@@ -556,7 +556,9 @@ Swarm 在 ACP `initialize` 中请求 `peri.tokenStats` 与 `peri.usageCoverage`�
   为 `idle`。
 - turn 槽只在 `sessions.retrieve` 投影（`peri-swarm/src/actor/service.rs` 的 `view_by_id`
   读取运行时 `turn`）。`sessions.list` 永远 `turn: null`，只根据持久行叠加「ACP 正在恢复」
-  与当前审批（`peri-swarm/src/actor/service/api.rs` 的 `list_sessions`）。
+  与当前审批（`peri-swarm/src/service/production.rs` 的 `list_sessions`）。Mini 与 Cluster
+  同一规则：只探测 `state ∈ {running, recovering}` 的行、单页最多 32 行；探测失败（无活宿主、
+  actor 不可达）按无叠加处理，整页仍成功返回。`retrieve` 仍是权威读取。
 - turn 行在**受理时**就写入：`accept_input` 先写一行 `swarm_turns(status=queued)`，执行开始时
   `begin_turn` 把同一行提升为 `in_progress` 并置 `state=running`
   （`peri-swarm/src/actor/service/turns.rs` 的 `reserve_turn`、

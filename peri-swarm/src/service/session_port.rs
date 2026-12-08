@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::{
@@ -25,8 +26,11 @@ use super::{
 ///
 /// `recovering` means the attached host is still resuming; `required_actions`
 /// is the current approval snapshot of that host. Both are projected onto a
-/// `sessions.list` page by the shared service.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// `sessions.list` page by the shared service. The camelCase wire shape is the
+/// Cluster `overlay` action payload, so the executor and the dispatcher agree
+/// on one encoding.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionOverlay {
     pub recovering: bool,
     pub required_actions: Vec<Value>,
@@ -101,6 +105,9 @@ pub trait SessionCommands: Send + Sync {
     async fn open_stream(&self, id: &LogicalId) -> EventSubscription;
 
     /// Live approval snapshot for the list overlay; `None` when no host is live.
+    ///
+    /// A list probe is a read: it must not create a host, and an unreachable
+    /// host is reported as `None` rather than failing the page.
     async fn live_overlay(&self, id: &LogicalId) -> Result<Option<SessionOverlay>, SwarmError>;
 
     /// Accept and execute in one call, the same convenience the public port

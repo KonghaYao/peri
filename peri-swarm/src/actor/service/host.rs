@@ -176,6 +176,10 @@ impl AcpSwarmService {
 
     /// Stop every live host. Tests call this before dropping the service so no
     /// host task outlives its session store.
+    ///
+    /// The caller that owns the stop scope must call
+    /// [`Self::retire_vault_hosts`] first: this method fans out stops but does
+    /// not close Vault admission, so a stop would race a new admission.
     pub async fn shutdown_all(&self) -> Vec<ChildShutdown> {
         let mut reports = self.shutdown_vault_hosts().await;
         for runtime in self.take_ordinary_runtimes().await {
@@ -195,6 +199,10 @@ impl AcpSwarmService {
     }
 
     /// `shutdown_all` plus the turn settlement a process exit needs.
+    ///
+    /// Like [`Self::shutdown_all`], the caller must retire Vault admission
+    /// ([`Self::retire_vault_hosts`]) before this call; the settlement below
+    /// assumes no new host can be admitted while the fan-out runs.
     ///
     /// Mini closes the state store right after this call, so a background turn
     /// must not be left to write its terminal into a closed pool. Closing each

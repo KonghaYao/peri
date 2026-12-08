@@ -34,6 +34,10 @@ use crate::store::{MemorySwarmStore, SwarmSessionRow, SwarmStore};
 
 struct Recording {
     calls: Mutex<Vec<&'static str>>,
+    /// Ids the shared list layer asked for a live overlay.
+    probed: Mutex<Vec<String>>,
+    /// One id whose probe fails, to pin the page-level failure rule.
+    fail_overlay_for: Option<String>,
     overlay: Option<SessionOverlay>,
     row: SwarmSessionRow,
     sandbox: Option<SandboxView>,
@@ -43,6 +47,8 @@ impl Default for Recording {
     fn default() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            probed: Mutex::new(Vec::new()),
+            fail_overlay_for: None,
             overlay: None,
             row: row("agent-recording"),
             sandbox: None,
@@ -61,6 +67,10 @@ impl Recording {
 
     fn calls(&self) -> Vec<&'static str> {
         self.calls.lock().clone()
+    }
+
+    fn probed(&self) -> Vec<String> {
+        self.probed.lock().clone()
     }
 
     fn record(&self, call: &'static str) {
@@ -193,19 +203,27 @@ impl SessionCommands for Recording {
         subscription()
     }
 
-    async fn live_overlay(&self, _id: &LogicalId) -> Result<Option<SessionOverlay>, SwarmError> {
+    async fn live_overlay(&self, id: &LogicalId) -> Result<Option<SessionOverlay>, SwarmError> {
         self.record("live_overlay");
+        self.probed.lock().push(id.as_str().to_owned());
+        if self.fail_overlay_for.as_deref() == Some(id.as_str()) {
+            return Err(unused());
+        }
         Ok(self.overlay.clone())
     }
 }
 
 fn row(id: &str) -> SwarmSessionRow {
+    row_in(SessionState::Idle, id)
+}
+
+fn row_in(state: SessionState, id: &str) -> SwarmSessionRow {
     SwarmSessionRow {
         logical_id: id.to_owned(),
         root_session_id: "0192f0c5-0000-7000-8000-0000000000aa".to_owned(),
         actor_key: format!("agent/{id}"),
         cwd: "/tmp".to_owned(),
-        state: SessionState::Idle,
+        state,
         model: None,
         instructions: None,
         mcp_tools: Vec::new(),
@@ -235,10 +253,15 @@ fn id(value: &str) -> LogicalId {
 }
 
 async fn store_with(ids: &[&str]) -> Arc<dyn SwarmStore> {
+    store_with_state(ids, SessionState::Idle).await
+}
+
+/// Rows in `state`; only `running`/`recovering` rows are overlay candidates.
+async fn store_with_state(ids: &[&str], state: SessionState) -> Arc<dyn SwarmStore> {
     let store: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
     for logical_id in ids {
         store
-            .swarm_upsert_session(row(logical_id))
+            .swarm_upsert_session(row_in(state, logical_id))
             .await
             .expect("session row");
     }
@@ -247,7 +270,7 @@ async fn store_with(ids: &[&str]) -> Arc<dyn SwarmStore> {
 
 #[tokio::test]
 async fn list_overlays_live_actions_without_creating_a_session() {
-    let store = store_with(&["agent-one", "agent-two"]).await;
+    let store = store_with_state(&["agent-one", "agent-two"], SessionState::Recovering).await;
     let commands = Arc::new(Recording::with_overlay(
         row("agent-one"),
         Some(SessionOverlay {
@@ -274,15 +297,92 @@ async fn list_overlays_live_actions_without_creating_a_session() {
 
 #[tokio::test]
 async fn list_without_a_live_overlay_keeps_the_row_projection() {
-    let store = store_with(&["agent-cold"]).await;
+    let store = store_with_state(&["agent-cold"], SessionState::Running).await;
     let commands = Arc::new(Recording::with_overlay(row("agent-cold"), None));
     let service = ProductionSwarmService::with_commands(store, None, Arc::clone(&commands));
 
     let page = service.list_sessions(window(10)).await.expect("list");
     assert_eq!(page.data.len(), 1);
-    assert_eq!(page.data[0].status, SessionStatus::Idle);
+    assert_eq!(
+        page.data[0].state,
+        SessionState::Running,
+        "the overlay must not rewrite a row it cannot see"
+    );
+    assert_eq!(page.data[0].status, SessionStatus::InProgress);
     assert!(page.data[0].required_actions.is_empty());
     assert_eq!(commands.calls(), vec!["live_overlay"]);
+}
+
+#[tokio::test]
+async fn list_probes_only_live_rows_and_survives_one_failed_probe() {
+    let store: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
+    store
+        .swarm_upsert_session(row_in(SessionState::Running, "agent-running"))
+        .await
+        .expect("running row");
+    store
+        .swarm_upsert_session(row_in(SessionState::Idle, "agent-idle"))
+        .await
+        .expect("idle row");
+    let commands = Arc::new(Recording {
+        fail_overlay_for: Some("agent-running".to_owned()),
+        ..Recording::default()
+    });
+    let service = ProductionSwarmService::with_commands(store, None, Arc::clone(&commands));
+
+    let page = service.list_sessions(window(10)).await.expect("list");
+    assert_eq!(page.data.len(), 2, "a failed probe must not fail the page");
+    assert_eq!(
+        commands.probed(),
+        vec!["agent-running"],
+        "only a row that can own a live host is probed"
+    );
+    let running = page
+        .data
+        .iter()
+        .find(|view| view.id == "agent-running")
+        .expect("running row");
+    assert_eq!(
+        running.status,
+        SessionStatus::InProgress,
+        "the failed probe leaves the row projection intact"
+    );
+}
+
+#[tokio::test]
+async fn list_probes_at_most_the_overlay_bound() {
+    let ids: Vec<String> = (0..40).map(|index| format!("agent-{index:02}")).collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let store = store_with_state(&refs, SessionState::Running).await;
+    let commands = Arc::new(Recording::default());
+    let service = ProductionSwarmService::with_commands(store, None, Arc::clone(&commands));
+
+    service.list_sessions(window(40)).await.expect("list");
+    assert_eq!(
+        commands.probed().len(),
+        32,
+        "one page bounds the actor round trips by MAX_LIST_OVERLAY"
+    );
+}
+
+/// The Cluster `overlay` action carries this payload verbatim; a rename would
+/// silently drop the live half of the list page across the transport.
+#[test]
+fn session_overlay_keeps_its_camel_case_action_wire_shape() {
+    let overlay = SessionOverlay {
+        recovering: true,
+        required_actions: vec![json!({ "request_id": "appr_wire" })],
+    };
+    let wire = serde_json::to_value(&overlay).expect("serialize");
+    assert_eq!(
+        wire,
+        json!({
+            "recovering": true,
+            "requiredActions": [{ "request_id": "appr_wire" }],
+        })
+    );
+    let decoded: SessionOverlay = serde_json::from_value(wire).expect("deserialize");
+    assert_eq!(decoded, overlay);
 }
 
 #[tokio::test]

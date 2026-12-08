@@ -90,6 +90,21 @@ async fn the_live_pending_approval_is_the_list_overlay() {
         .unwrap();
     assert!(cold_service.live_overlay(&id).await.unwrap().is_none());
 
+    // The overlay probes only rows that can own a live host. An open turn
+    // persists `running`, so make the fixture row match its live runtime.
+    let mut running = fixture
+        .store
+        .swarm_get_session(LOGICAL_ID)
+        .await
+        .unwrap()
+        .expect("fixture row");
+    running.state = SessionState::Running;
+    fixture
+        .store
+        .swarm_upsert_session(running)
+        .await
+        .expect("running row");
+
     let production = crate::service::ProductionSwarmService::with_commands(
         fixture.store.clone(),
         None,
