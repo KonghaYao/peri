@@ -722,12 +722,14 @@ pub(crate) fn mount(hooks: &mut Hooks<'_, '_>, host: State<ViewerHost>) {
         ),
     );
 
+    // ratatui-kit 在派发按键、滚轮和已消费的移动事件后会绘制一帧。
+    // 普通 write 即使查看器关闭也会再唤醒整棵组件树，导致每次滚动绘制两遍。
     let mouse_host = host;
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
         let Event::Mouse(mouse) = event else {
             return EventResult::Ignored;
         };
-        let (result, restore) = mouse_host.write().mouse(&mouse).into_parts();
+        let (result, restore) = mouse_host.write_no_update().mouse(&mouse).into_parts();
         publish_restore_result(restore);
         result
     });
@@ -737,7 +739,7 @@ pub(crate) fn mount(hooks: &mut Hooks<'_, '_>, host: State<ViewerHost>) {
         let Event::Key(key) = event else {
             return EventResult::Ignored;
         };
-        let (result, restore) = key_host.write().key(&key).into_parts();
+        let (result, restore) = key_host.write_no_update().key(&key).into_parts();
         publish_restore_result(restore);
         result
     });

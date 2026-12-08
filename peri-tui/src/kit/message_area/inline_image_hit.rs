@@ -184,12 +184,21 @@ pub(super) fn capture_restore(
     follow_bottom: bool,
     focused: Option<&FocusedEntry>,
 ) -> RestoreTarget {
+    restore_target(top_slot(caches, scroll_y), scroll_y, follow_bottom, focused)
+}
+
+fn restore_target(
+    top: Option<(usize, &VmCacheSlot, usize)>,
+    scroll_y: usize,
+    follow_bottom: bool,
+    focused: Option<&FocusedEntry>,
+) -> RestoreTarget {
     let follow = if follow_bottom {
         ViewerFollow::FollowBottom
     } else {
         ViewerFollow::BrowseHistory
     };
-    let anchor = top_slot(caches, scroll_y).map(|(slot, cache, start)| ReadingAnchorKey {
+    let anchor = top.map(|(slot, cache, start)| ReadingAnchorKey {
         entry: format!("{slot}:{}", cache.content_hash),
         row: scroll_y.saturating_sub(start),
     });
@@ -201,15 +210,36 @@ pub(super) fn capture_restore(
     }
 }
 
+// 每帧复用已测量的行索引。顶行在页脚或底部留白时，沿用最后一个槽位的相对偏移。
+fn indexed_top<'a>(
+    caches: &'a [VmCacheSlot],
+    index: &super::selection::SlotIndex,
+    scroll_y: usize,
+) -> Option<(usize, &'a VmCacheSlot, usize)> {
+    // 索引与槽位缓存由 `TimelineStore::prepare` 同源维护，行数逐槽一致。两者不同源
+    // （索引尚未建立：夹具槽位、或未来的独立缓存路径）时退回线性查找，宁可慢一帧
+    // 也不按错误的行数发布阅读位置。
+    if index.slot_count() != caches.len() {
+        return top_slot(caches, scroll_y);
+    }
+    let slot = if scroll_y < index.total_visual() {
+        index.visual_lookup(scroll_y)?.slot_index
+    } else {
+        index.slot_count().checked_sub(1)?
+    };
+    Some((slot, caches.get(slot)?, index.slot_visual_start(slot)?))
+}
+
 /// 每帧发布当前阅读位置快照：输入区等不知道消息区滚动状态的打开方共用。
 pub(super) fn publish_snapshot(
-    caches: &[VmCacheSlot],
+    caches: &super::TimelineStore,
     scroll_y: usize,
     follow_bottom: bool,
     focused: Option<&FocusedEntry>,
 ) {
-    image_viewer_host::publish_restore_snapshot(Some(capture_restore(
-        caches,
+    let top = indexed_top(caches, caches.layout.index(), scroll_y);
+    image_viewer_host::publish_restore_snapshot(Some(restore_target(
+        top,
         scroll_y,
         follow_bottom,
         focused,
