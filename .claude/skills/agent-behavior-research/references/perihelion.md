@@ -32,7 +32,7 @@
 
 ## 阅读上下文与延伸调查
 
-需要单条消息详情时，用 `bun run evidence` 按 thread/message ID 回查；它只查本线程自有消息，`--radius` 最大 20，没有 page/cursor。长会话先用 `sample` 抽样或从 `report.json` 取消息 ID 再回查，不能一次性拉全量。继承上下文用 `task-packet --include-content`，最多 128 KiB / 160 条消息，省略范围会显式记录。不要另写读取器。
+需要单条消息详情时，用 `bun run evidence` 按 thread/message ID 回查；它只查本线程自有消息，`--radius` 最大 20，没有 page/cursor。`sample` 只返回 thread ID；需要消息 ID 时从 `report.json` 的候选取，或导出 `task-packet --include-content` 后用它给出的自有消息 ID，不能一次性拉全量。继承上下文同样用 `task-packet --include-content` 查看；packet 最多 128 KiB / 160 条消息，超出时记录省略消息数、受影响字段与截断标志，不记录具体省略区间。不要另写读取器。
 
 错误先按证据区分目录/名称不匹配、确定性输入诊断、运行或模型流中断、明确取消等；无法确定就保留未知，不能把某个工具名永久绑定到一种根因。检查后续同类操作与原任务反馈，普通后续成功活动只能说明活动继续了。
 
