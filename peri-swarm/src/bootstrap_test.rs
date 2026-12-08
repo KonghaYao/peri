@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use peri_acp_types::session_store::SessionStoreLocator;
 
+use super::BootstrapError;
 #[cfg(feature = "full")]
-use super::{preflight_external_engine, BootstrapError, RivetConfig};
+use super::{preflight_external_engine, RivetConfig};
 use super::{
     BootstrapConfig, RivetEngineSpawn, DEFAULT_BOOTSTRAP_BIND, DEFAULT_RIVET_ENDPOINT,
     DEFAULT_RIVET_NAMESPACE, DEFAULT_RIVET_POOL, DEFAULT_STORE_ENGINE, MACHINE_ID_ENV,
@@ -45,6 +46,12 @@ fn workspace_root() -> String {
 const SESSION_STORE_VALUE: &str = "postgresql://alice:private-pg-password@127.0.0.1:5432/session";
 /// Same instance, **different database**: the supported deployment.
 const STATE_STORE_VALUE: &str = "postgresql://alice:private-pg-password@127.0.0.1:5432/swarm_state";
+/// Closed loopback port: the bind-order tests must fail on `Bind`, never on a
+/// store error, so a reachable developer database cannot mask the ordering.
+const UNREACHABLE_SESSION_STORE: &str =
+    "postgresql://alice:private-pg-password@127.0.0.1:1/session";
+const UNREACHABLE_STATE_STORE: &str =
+    "postgresql://alice:private-pg-password@127.0.0.1:1/swarm_state";
 
 fn base_env() -> Vec<(&'static str, String)> {
     vec![
@@ -57,6 +64,13 @@ fn base_env() -> Vec<(&'static str, String)> {
 }
 
 fn parse(overrides: &[(&str, Option<&str>)]) -> Result<BootstrapConfig, ConfigError> {
+    parse_for_mode(overrides, false)
+}
+
+fn parse_for_mode(
+    overrides: &[(&str, Option<&str>)],
+    mini: bool,
+) -> Result<BootstrapConfig, ConfigError> {
     let mut env: HashMap<String, String> = base_env()
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value))
@@ -71,7 +85,7 @@ fn parse(overrides: &[(&str, Option<&str>)]) -> Result<BootstrapConfig, ConfigEr
             }
         }
     }
-    BootstrapConfig::from_env_map(|name| env.get(name).cloned())
+    BootstrapConfig::from_env_map_for_mode(|name| env.get(name).cloned(), mini)
 }
 
 fn expect_invalid(result: Result<BootstrapConfig, ConfigError>, variable: &str) -> String {
@@ -838,6 +852,66 @@ async fn a_reachable_external_engine_passes_the_probe_and_local_modes_skip_it() 
     preflight_external_engine(&local)
         .await
         .expect("local modes do not probe");
+}
+
+#[cfg(feature = "full")]
+#[tokio::test]
+async fn a_bind_conflict_fails_before_any_store_is_opened() {
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("occupied port");
+    let addr = occupied.local_addr().expect("occupied addr");
+    let bind = addr.to_string();
+    let config = parse(&[
+        (BIND_ENV, Some(bind.as_str())),
+        (SESSION_STORE_ENV, Some(UNREACHABLE_SESSION_STORE)),
+        (STATE_STORE_ENV, Some(UNREACHABLE_STATE_STORE)),
+    ])
+    .expect("config");
+
+    let error = super::run_with_telemetry(config, None)
+        .await
+        .expect_err("the address is claimed");
+    match error {
+        BootstrapError::Bind { addr: reported, .. } => assert_eq!(reported, addr),
+        other => panic!("expected Bind before any store, got {other:?}"),
+    }
+
+    drop(occupied);
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("the failed start releases the address");
+}
+
+#[tokio::test]
+async fn mini_reports_a_bind_conflict_before_any_store_is_opened() {
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("occupied port");
+    let addr = occupied.local_addr().expect("occupied addr");
+    let bind = addr.to_string();
+    let config = parse_for_mode(
+        &[
+            (BIND_ENV, Some(bind.as_str())),
+            (SESSION_STORE_ENV, Some(UNREACHABLE_SESSION_STORE)),
+            (STATE_STORE_ENV, Some(UNREACHABLE_STATE_STORE)),
+        ],
+        true,
+    )
+    .expect("config");
+
+    let error = super::run_mini(config)
+        .await
+        .expect_err("the address is claimed");
+    match error {
+        BootstrapError::Bind { addr: reported, .. } => assert_eq!(reported, addr),
+        other => panic!("expected Bind before any store, got {other:?}"),
+    }
+
+    drop(occupied);
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("the failed start releases the address");
 }
 
 #[test]

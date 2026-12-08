@@ -28,4 +28,8 @@ mod state_store_test;
 mod state_store_vaults_test;
 mod streaming_test;
 mod subagents_test;
+mod swarm_fixture;
+mod swarm_p0_recovery_test;
+mod swarm_p0_scheduling_test;
+mod swarm_p0_subscription_test;
 mod telemetry_test;
