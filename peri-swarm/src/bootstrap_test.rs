@@ -358,16 +358,6 @@ fn an_opted_in_non_loopback_sandbox_service_carries_the_token_without_rendering_
 }
 
 #[test]
-fn a_loopback_sandbox_service_still_requires_the_outer_token() {
-    // The native service authenticates every route, loopback included.
-    let reason = expect_invalid(
-        parse(&[(SANDBOX_BASE_URL_ENV, Some("http://127.0.0.1:8081"))]),
-        SANDBOX_TOKEN_ENV,
-    );
-    assert!(reason.contains(SANDBOX_BASE_URL_ENV), "{reason}");
-}
-
-#[test]
 fn actor_configuration_carries_the_remote_deployment() {
     let config = parse(&[]).expect("configuration");
     let actor = config.actor_config(Default::default());

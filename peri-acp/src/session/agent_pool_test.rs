@@ -1,5 +1,5 @@
 use crate::provider::LlmProvider;
-use crate::session::agent_pool::AgentPool;
+use crate::session::agent_pool::{fingerprint, AgentPool, CachedLlmInstances};
 use std::sync::Arc;
 fn make_openai_provider(model: &str) -> LlmProvider {
     LlmProvider::OpenAi {
@@ -51,13 +51,17 @@ fn test_invalidate_clears_cache() {
 }
 
 #[test]
-fn test_has_valid_cache_fingerprint_mismatch() {
+fn test_has_valid_cache_only_for_the_stored_provider() {
     let mut pool = AgentPool::new();
-    // 模拟已缓存但 fingerprint 不匹配
-    pool.fingerprint = "OpenAI:gpt-4o".to_string();
-    // cached_llm 为 None，has_valid_cache 应返回 false
     let provider = make_openai_provider("gpt-4o");
-    assert!(!pool.has_valid_cache(&provider));
+    let classifier = Box::new(mock_model(provider.model_name()));
+    pool.store_llm(CachedLlmInstances {
+        auxiliary_model: Arc::new(mock_model(provider.model_name())),
+        auto_classifier_model: Arc::new(tokio::sync::Mutex::new(classifier)),
+        fingerprint: fingerprint(&provider),
+    });
+    assert!(pool.has_valid_cache(&provider));
+    assert!(!pool.has_valid_cache(&make_openai_provider("gpt-4o-mini")));
 }
 
 #[test]
@@ -83,12 +87,10 @@ fn test_fingerprint_anthropic() {
 }
 
 #[test]
-fn test_has_valid_cache_after_fingerprint_only_set() {
+fn test_has_valid_cache_requires_instances_even_with_a_matching_fingerprint() {
     let mut pool = AgentPool::new();
-    // 直接设置 fingerprint 但没有 cached_llm
-    pool.fingerprint = "OpenAI:gpt-4o".to_string();
     let provider = make_openai_provider("gpt-4o");
-    // cached_llm 为 None → false
+    pool.fingerprint = fingerprint(&provider);
     assert!(!pool.has_valid_cache(&provider));
 }
 

@@ -3,7 +3,7 @@
 // Usage: node run_0728_acp_e2e.mjs <scenario> [--json]
 // Scenarios: form_accept_true | form_accept_false | form_decline | form_cancel |
 //   url_accept | url_cancel | mrtr_two_rounds | mrtr_parallel | plain_tool |
-//   no_interaction_host | legacy_handshake
+//   no_interaction_host | legacy_handshake | ask_user_question
 //
 // The driver spawns the production `peri acp` binary, connects the repository's
 // 0728 MCP fixture through the project `.mcp.json`, and answers ACP
@@ -15,6 +15,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 
 const scenario = process.argv[2] ?? "form_accept_true";
 const repoRoot = process.env.PERI_REPO_ROOT ?? process.cwd();
@@ -104,8 +105,38 @@ function redactUrl(url) {
   }
 }
 
+// Attach before the first await so even spawn errors and short-lived peers have a close result.
+function trackChild(child) {
+  const closed = new Promise((resolve) => child.once("close", (code, signal) => resolve({ code, signal })));
+  return { child, closed };
+}
+
+async function stopChild({ child, closed }, endInput = false) {
+  let term;
+  let forcedSignal;
+  const signalChild = (signal) => {
+    if (child.kill(signal)) forcedSignal = signal;
+  };
+  // Match the stdio ACP harness: allow 15 s after EOF, then 5 s after SIGTERM.
+  const graceMs = endInput ? 15_000 : 0;
+  const kill = setTimeout(() => signalChild("SIGKILL"), graceMs + 5000);
+  try {
+    if (endInput) {
+      child.stdin.end();
+      term = setTimeout(() => signalChild("SIGTERM"), graceMs);
+    } else {
+      child.kill("SIGTERM");
+    }
+    const status = await closed;
+    return { ...status, forcedSignal };
+  } finally {
+    clearTimeout(term);
+    clearTimeout(kill);
+  }
+}
+
 async function startMockModel() {
-  const child = spawn(process.execPath, [mockModel], {
+  const model = trackChild(spawn(process.execPath, [mockModel], {
     env: {
       ...process.env,
       MOCK_MODEL_PORT: "0",
@@ -113,22 +144,27 @@ async function startMockModel() {
       MOCK_TOOL_CALLS: JSON.stringify(toolCalls),
     },
     stdio: ["ignore", "pipe", "pipe"],
-  });
-  const port = await new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error("mock model did not start")),
-      10_000,
-    );
-    child.stdout.on("data", (chunk) => {
-      const match = /MOCK_MODEL_PORT=(\d+)/.exec(String(chunk));
-      if (match) {
-        clearTimeout(timer);
-        resolve(Number(match[1]));
-      }
+  }));
+  const lines = readline.createInterface({ input: model.child.stdout });
+  let timer;
+  try {
+    const port = await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("mock model did not start")), 10_000);
+      model.child.once("error", reject);
+      lines.on("line", (line) => {
+        const match = /^MOCK_MODEL_PORT=(\d+)$/.exec(line);
+        if (match) resolve(Number(match[1]));
+      });
+      model.closed.then(({ code, signal }) => reject(new Error(`mock model closed: ${signal ?? code}`)));
     });
-    child.on("error", reject);
-  });
-  return { child, port };
+    return { ...model, port };
+  } catch (error) {
+    await stopChild(model);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    lines.close();
+  }
 }
 
 function startAuthServer() {
@@ -152,7 +188,8 @@ function startAuthServer() {
     res.writeHead(404);
     res.end("not found\n");
   });
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
       const address = server.address();
       resolve({ server, port: address.port });
@@ -230,12 +267,21 @@ function spawnPeri() {
   });
   const logStream = fs.createWriteStream(acpLog);
   child.stderr.pipe(logStream);
-  return child;
+  return trackChild(child);
 }
 
 function createRpc(child) {
   let nextId = 1;
   const pending = new Map();
+  let transportError;
+  function disconnect(error) {
+    transportError ??= error;
+    for (const waiter of pending.values()) waiter.reject(transportError);
+    pending.clear();
+  }
+  child.on("error", disconnect);
+  child.stdin.on("error", disconnect);
+  child.once("close", (code, signal) => disconnect(new Error(`ACP closed: ${signal ?? code}`)));
   const rl = readline.createInterface({ input: child.stdout });
 
   rl.on("line", async (line) => {
@@ -246,17 +292,34 @@ function createRpc(child) {
       report.acpErrors.push({ kind: "non_json", line: line.slice(0, 500) });
       return;
     }
+    if (!message || message.jsonrpc !== "2.0" ||
+        (message.method === undefined ? message.id === undefined : typeof message.method !== "string")) {
+      report.acpErrors.push({ kind: "invalid_rpc_message", line: line.slice(0, 500) });
+      return;
+    }
     if (message.id !== undefined && message.method === undefined) {
       const waiter = pending.get(message.id);
-      if (waiter) {
-        pending.delete(message.id);
-        if (message.error) waiter.reject(new Error(JSON.stringify(message.error)));
-        else waiter.resolve(message.result);
+      if (!waiter) {
+        report.acpErrors.push({ kind: "unexpected_response", id: message.id });
+        return;
+      }
+      pending.delete(message.id);
+      if (Object.hasOwn(message, "result") === Object.hasOwn(message, "error")) {
+        waiter.reject(new Error(`invalid ACP response for id ${message.id}`));
+      } else if (Object.hasOwn(message, "error")) {
+        waiter.reject(new Error(JSON.stringify(message.error)));
+      } else {
+        waiter.resolve(message.result);
       }
       return;
     }
     if (message.id !== undefined && message.method) {
-      await handleServerRequest(message);
+      try {
+        await handleServerRequest(message);
+      } catch (error) {
+        report.acpErrors.push({ kind: "driver_error", error: String(error) });
+        disconnect(error);
+      }
       return;
     }
     if (message.method) {
@@ -411,8 +474,8 @@ function createRpc(child) {
 
   const rpc = {
     request(method, params, timeoutMs = 60_000) {
+      if (transportError) return Promise.reject(transportError);
       const id = nextId++;
-      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(id);
@@ -428,6 +491,7 @@ function createRpc(child) {
             reject(error);
           },
         });
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
       });
     },
     respond(id, result) {
@@ -459,13 +523,14 @@ function mcpRecords() {
 
 async function main() {
   const model = await startMockModel();
-  const auth = await startAuthServer();
-  writeConfig(model.port, auth.port);
-  note("fixture_ready", { modelPort: model.port, authPort: auth.port });
-  const child = spawnPeri();
-  const rpc = createRpc(child);
-
+  let auth;
+  let peer;
   try {
+    auth = await startAuthServer();
+    writeConfig(model.port, auth.port);
+    note("fixture_ready", { modelPort: model.port, authPort: auth.port });
+    peer = spawnPeri();
+    const rpc = createRpc(peer.child);
     const init = await rpc.request("initialize", {
       protocolVersion: 1,
       clientCapabilities: {
@@ -477,23 +542,27 @@ async function main() {
       },
       clientInfo: { name: "peri-0728-e2e", version: "1.0.0" },
     });
-    note("acp_initialize", { protocolVersion: init?.protocolVersion ?? null });
+    if (init?.protocolVersion !== 1) throw new Error("initialize did not negotiate ACP version 1");
+    note("acp_initialize", { protocolVersion: init.protocolVersion });
 
     const session = await rpc.request("session/new", {
       cwd: workspace,
       mcpServers: [],
     });
-    const sessionId = session.sessionId;
+    const sessionId = session?.sessionId;
+    if (typeof sessionId !== "string" || !sessionId) throw new Error("session/new returned no sessionId");
     note("session_new", { sessionId });
 
-    // Wait until the fixture server is connected and tools are listed.
-    const deadline = Date.now() + 20_000;
-    while (Date.now() < deadline) {
-      const records = mcpRecords();
-      if (records.some((record) => record.event === "recv" && record.line.includes('"tools/list"'))) {
-        break;
+    // AskUserQuestion is built in and has no dependency on the external MCP server.
+    if (scenario !== "ask_user_question") {
+      const deadline = performance.now() + 20_000;
+      while (!mcpRecords().some((record) => record.event === "tools_listed")) {
+        if (peer.child.exitCode !== null || peer.child.signalCode !== null) {
+          throw new Error("ACP exited before the fixture answered tools/list");
+        }
+        if (performance.now() >= deadline) throw new Error("timeout waiting for fixture tools/list");
+        await delay(50);
       }
-      await new Promise((resolve) => setTimeout(resolve, 50));
     }
 
     const prompt = await rpc.request(
@@ -506,14 +575,26 @@ async function main() {
     );
     report.prompt = prompt;
     note("prompt_response", { stopReason: prompt?.stopReason ?? null });
+    if (prompt?.stopReason !== "end_turn") {
+      throw new Error(`session/prompt did not end the fixture turn: ${JSON.stringify(prompt)}`);
+    }
   } catch (error) {
     report.acpErrors.push({ kind: "driver_error", error: String(error) });
   } finally {
-    child.stdin.end();
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    child.kill("SIGTERM");
-    model.child.kill("SIGTERM");
-    auth.server.close();
+    try {
+      if (peer) {
+        const { code, signal, forcedSignal } = await stopChild(peer, true);
+        if (code !== 0 || signal || forcedSignal) {
+          const status = forcedSignal ? `forced ${forcedSignal}` : signal ?? code;
+          report.acpErrors.push({ kind: "driver_error", error: `ACP shutdown failed: ${status}` });
+        }
+      }
+    } finally {
+      await Promise.all([
+        auth && new Promise((resolve) => auth.server.close(resolve)),
+        stopChild(model),
+      ]);
+    }
   }
 
   const records = mcpRecords();
@@ -623,8 +704,7 @@ async function main() {
       report.mcp.executions === 1 &&
       executions[0]?.name === "plain_echo" &&
       report.elicitations.length === 0 &&
-      report.acpErrors.some((entry) => entry.kind === "non_interactive_client") &&
-      report.acpErrors.every((entry) => entry.kind !== "driver_error"),
+      report.acpErrors.some((entry) => entry.kind === "non_interactive_client"),
     legacy_handshake: () => {
       const initialize = records.filter((record) => record.event === "initialize");
       return (
@@ -646,21 +726,25 @@ async function main() {
           record.sawToolResult && String(record.lastContent).includes("Edge"),
       ),
   };
-  const check = scenarioChecks[scenario];
-  report.reasons = [];
+  const check = Object.hasOwn(scenarioChecks, scenario) && scenarioChecks[scenario];
+  for (const { kind, error } of report.acpErrors) {
+    if (scenario === "no_interaction_host" && kind === "non_interactive_client") continue;
+    report.reasons.push(error ?? kind);
+  }
   if (!check) {
     report.reasons.push(`unknown scenario: ${scenario}`);
   } else if (!check()) {
     report.reasons.push("scenario assertions failed");
   }
   report.pass = report.reasons.length === 0;
-
-  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  process.exit(report.pass ? 0 : 1);
 }
 
-main().catch((error) => {
+try {
+  await main();
+} catch (error) {
   report.acpErrors.push({ kind: "fatal", error: String(error) });
-  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  process.exit(1);
-});
+  report.reasons.push(String(error));
+  report.pass = false;
+}
+process.exitCode = report.pass ? 0 : 1;
+process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);

@@ -28,12 +28,12 @@ const authUrl = process.env.MCP_AUTH_URL ?? "";
 const authorized = () => authFile !== "" && fs.existsSync(authFile);
 
 
-function send(message) {
-  process.stdout.write(`${JSON.stringify(message)}\n`);
+function send(message, callback) {
+  process.stdout.write(`${JSON.stringify(message)}\n`, callback);
 }
 
-function result(id, payload) {
-  send({ jsonrpc: "2.0", id, result: payload });
+function result(id, payload, callback) {
+  send({ jsonrpc: "2.0", id, result: payload }, callback);
 }
 
 function toolText(text, structured) {
@@ -174,6 +174,8 @@ rl.on("line", async (line) => {
             },
           },
         ],
+      }, (error) => {
+        if (!error) log({ event: "tools_listed", id });
       });
       return;
     case "tools/call": {

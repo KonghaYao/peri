@@ -9,7 +9,6 @@ use serde_json::json;
 
 use super::MonitorAlertAction;
 use super::MonitorAlertState;
-use super::MONITOR_ALERT_MERGE_WINDOW;
 
 fn meta_with(value: serde_json::Value) -> MetaObject {
     let mut fields = JsonObject::new();
@@ -47,20 +46,20 @@ fn first_observation_with_hits_delivers_immediately() {
         "processed starts at zero, so the first cumulative count is delivered"
     );
     assert_eq!(state.processed(), 3);
-    assert_eq!(state.next_allowed(), Some(now + MONITOR_ALERT_MERGE_WINDOW));
+    assert_eq!(state.next_allowed(), Some(now + Duration::from_secs(30)));
 }
 
 #[test]
-fn hits_inside_the_window_are_suppressed_without_advancing() {
+fn accumulated_hits_are_delivered_at_the_30_second_boundary() {
     let mut state = MonitorAlertState::default();
     let start = Instant::now();
     assert_eq!(
         state.decide(1, start, true),
         MonitorAlertAction::Send { hits: 1 }
     );
-    let inside = start + MONITOR_ALERT_MERGE_WINDOW - Duration::from_secs(1);
+    let due = start + Duration::from_secs(30);
     assert_eq!(
-        state.decide(4, inside, true),
+        state.decide(4, due - Duration::from_millis(1), true),
         MonitorAlertAction::Suppressed
     );
     assert_eq!(
@@ -68,17 +67,6 @@ fn hits_inside_the_window_are_suppressed_without_advancing() {
         1,
         "suppressed hits are not marked processed"
     );
-}
-
-#[test]
-fn hits_after_the_window_deliver_the_cumulative_count() {
-    let mut state = MonitorAlertState::default();
-    let start = Instant::now();
-    assert_eq!(
-        state.decide(1, start, true),
-        MonitorAlertAction::Send { hits: 1 }
-    );
-    let due = start + MONITOR_ALERT_MERGE_WINDOW;
     assert_eq!(
         state.decide(4, due, true),
         MonitorAlertAction::Send { hits: 4 },
