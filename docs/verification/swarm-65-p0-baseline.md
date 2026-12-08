@@ -609,8 +609,7 @@ PERI_SWARM_BIND=127.0.0.1:0 \
    不可达地址。已用真实二进制验证拒绝与释放，未验证成功启动后的完整 drain。
 2. 锁在 `host_stop` **之前**释放（monitor 是必要任务，`drain_required` 先于
    `SessionHostStop::stop_all`）。旧进程的 ACP 子进程在停止窗口内理论上仍可能写库，而新 Mini
-   此时可能已取得锁。按已确认的释放顺序实现；若要完全消除该窗口，需要把锁的释放移动到
-   `host_stop` 之后。
+   此时可能已取得锁。已在 §14 修复：锁使用独立 token，`host_stop` 与结算后才释放。
 3. 事务池（PgBouncer `pool_mode=transaction`）部署未验证，且会破坏会话级锁的前提；没有启动
    预检能识别这种连接方式。
 4. 只有持有锁的会话能显式解锁；若运维在同一会话上执行 `pg_advisory_unlock_all()`，
@@ -618,3 +617,63 @@ PERI_SWARM_BIND=127.0.0.1:0 \
 5. 进程锁以数据库为作用域而非 schema：同一数据库内不同 schema 的两个部署会互相拒绝。这是
    符合“一个状态库一个部署”的预期，但没有额外的错误区分。
 6. 未跑全量 E2E 与 `mise run check`。
+
+## 14. #734 × #735 组合、锁加固与双 Mini 复测（2026-12-08）
+
+### 14.1 基座与合并方式
+
+- #735 已于 2026-12-08T05:13:40Z 以 `84c37e497` 合入 main（squash）。
+- #734 以合并提交 `48a8a319e` 合入 main 基座（`git merge origin/main`，不改写已推送历史；
+  合并后的 PR diff 与 rebase 等价）。
+- 冲突仅 3 处：`bootstrap.rs`、`bootstrap/mini.rs`、`docs/code-index/peri-swarm.md`，
+  采用隔离工作树中已验证的组合版本。
+- 额外适配 5 处（把 #735 行为落到 #734 的新模块）：
+  1. `bootstrap/modes.rs`：`SessionHostStartup::settle_previous_host`；Mini 启动结算；
+     `host_stop` 走 `shutdown_all_and_settle(2s)`。
+  2. `bootstrap/launch.rs`：取锁后、serve 前调用 `settle_startup`；失败即关库退出
+     （`StaleTurnSettlement`）。
+  3. `bootstrap/launch_test.rs`：启动结算失败用例。
+  4. `tests/it/swarm_fixture.rs`：补齐 #735 新增的 store trait 方法。
+  5. `docs/reference/swarm-agent-integration.md`：入口改为 `bootstrap/modes.rs`。
+
+启动顺序：bind → advisory lock → 5s 接管宽限 → 打开双库 → 启动结算 → 服务。
+退出顺序：停止准入 → drain required → host_stop（2s 有界结算）→ 释放锁 → 关闭双库。
+拿不到锁：`DuplicateInstance`，rc=1，未打开任何 store，不做结算。
+
+### 14.2 锁加固
+
+- `PROCESS_LOCK_CHECK_INTERVAL` 30s → 1s；`CHECK_BUDGET` 10s，锁失联检测上限约 11s。
+- 取得锁后 `LOCK_TAKEOVER_GRACE=5s` 再打开双库，避免在上一宿主的失联排空窗口内扫描或结算；
+  代价是每次 Mini 启动固定多约 5s。
+- 锁 monitor 使用独立 `lock_shutdown`，只在 `host_stop` 与结算后释放。
+- 仍是有界缓解，不是 fencing lease：被暂停的旧进程或超过 11s 的挂起检查仍可能造成短时重叠。
+
+### 14.3 验证（48a8a319e）
+
+| 检查 | 结果 |
+| --- | --- |
+| `./scripts/cargo-rmcp-patched.sh check --locked --workspace` | 通过 |
+| `test --locked -p peri-swarm --lib` | `796 passed; 0 failed; 50 ignored` |
+| `test --locked -p peri-swarm --test it` | `293 passed; 0 failed; 14 ignored`（`ulimit -n 4096`） |
+| pre-commit（check/clippy/fmt/layers/tui/docs） | 通过 |
+
+真实 PostgreSQL 双库、同库异端口双 Mini（`run-734main-r3-20261208-135847`，
+binary sha256 `4220c14a…`，head `48a8a319e`，三场景均在干净会话 `agent-65-r3` 上执行）：
+
+| 场景 | 结果 |
+| --- | --- |
+| S1 A 活跃时启动 B | PASS：B rc=1，`DuplicateInstance`，未打开 store；turn/session/items 与模型调用数不变 |
+| S2 A 收到 SIGTERM、Host 未退出时启动 B | PASS：B 208ms 内被拒；A 2.7s 完成排空退出；锁先释放、store 后关闭 |
+| S3 A 完全退出后启动 B | PASS：B 5.3s 内服务（含 5s 宽限）；旧 turn 字节一致、无模型重放、输入回执不变；B 正常执行新 turn |
+| S3b SIGKILL 留下 open turn 后启动 D | PASS：D 7.3s 内启动并结算遗留 turn，无重放，turn id 保留 |
+| S4 人为终止锁连接 | PASS：D 在 247ms 内检测失联、释放锁并关闭双库；F 取得锁后 5s 宽限、于 5.1s 后开始监听；F 服务时 `kill -0` 已确认 D 退出，D rc=1；无服务重叠 |
+
+### 14.4 未验证与风险
+
+1. 事务池（PgBouncer `pool_mode=transaction`）部署仍未验证，会破坏会话级锁前提。
+2. 被暂停（SIGSTOP、长 GC）超过检查与宽限窗口的旧进程仍可能与新宿主短暂重叠。
+3. 真实 Rivet Cluster、Rust Sandbox、官方 SDK、OTLP 接收端、隔离部署与回退演练仍未执行。
+4. 发布/部署前置：#734 落地前同一状态库只允许一个 Mini 实例，且旧实例必须完全退出。
+5. 本机完整 Rust 工作树存在 49 个未提交的 rustfmt 漂移文件（主基线同样不满足
+   `cargo fmt --check`）；它们不属于本次提交，验证二进制与提交内容不受影响。
+6. PR CI（48a8a319e）在本节写入时仍在运行，以 PR 页面为准。

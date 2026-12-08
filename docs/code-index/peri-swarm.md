@@ -126,12 +126,13 @@
 状态库上执行 `pg_try_advisory_lock(8099005302130044214)`（ASCII `periswm6` 按大端折叠为 i64；
 单键 advisory lock 与 schema 的双 int 键空间不重叠）。第二个进程返回
 `BootstrapError::DuplicateInstance`，其中的 target 是脱敏的 `postgres://host:port/db`。
-锁是会话级：关闭连接即释放，不建表、不改 schema。启动顺序是「取得锁 → `settle_ownerless_sessions`
-结算上一宿主 → 开始服务」：拿不到锁不结算，settle 失败以 `BootstrapError::StaleTurnSettlement`
-关闭 stores 退出。正常退出时 runner 先 cancel gateway/scheduler 并 drain，再 `host_stop`
-（`shutdown_all_and_settle` 有界结算），最后才 cancel monitor 释放锁，随后 `Stores::close`。
-monitor 每 30s 执行 `SELECT 1`（10s 预算）；失联即退出必要任务，由
-`TaskSet` 监督转为进程失败并排空。Cluster 允许多副本，不加此锁。
+锁是会话级：关闭连接即释放，不建表、不改 schema。启动顺序是「取得锁 → 5s 接管宽限 →
+打开双库 → `settle_ownerless_sessions` 结算上一宿主 → 开始服务」：拿不到锁不结算，
+settle 失败以 `BootstrapError::StaleTurnSettlement` 关闭 stores 退出。宽限用于覆盖上一宿主的
+失联排空窗口，是有界缓解，不是 fencing lease。正常退出时 runner 先 cancel gateway/scheduler
+并 drain，再 `host_stop`（`shutdown_all_and_settle` 有界结算），最后才 cancel monitor 释放锁，
+随后 `Stores::close`。monitor 每 1s 执行 `SELECT 1`（10s 预算，检测上限约 11s）；失联即退出
+必要任务，由 `TaskSet` 监督转为进程失败并排空。Cluster 允许多副本，不加此锁。
 
 advisory lock 是会话状态：事务池（PgBouncer `pool_mode=transaction`）不保证同一条服务端会话
 跨语句保持，该部署方式**未验证**，需要直连或 session 模式连接。锁只防误启，不证明旧宿主的
