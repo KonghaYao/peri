@@ -43,11 +43,11 @@ use crate::domain::{
     TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameWriter;
-use crate::service::{ApprovalReceipt, EventSubscription, SessionCommands, SessionOverlay};
+use crate::service::{ApprovalReceipt, EventSubscription, SessionCommands};
 use crate::stream::{ActiveSubscription, StreamFrame};
 
 mod session_actions;
-pub use session_actions::{Create, Delete, Get, Update};
+pub use session_actions::{Create, Delete, Get, Overlay, Update};
 
 /// Registered actor name. It is part of the routing contract with the gateway.
 pub const ACTOR_NAME: &str = ActorKey::ACTOR_NAME;
@@ -55,8 +55,12 @@ pub const ACTOR_NAME: &str = ActorKey::ACTOR_NAME;
 /// Explicit idle timeout. The engine default is not a contract (`design §6.3`).
 pub const SLEEP_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Maximum concurrent SSE viewers per actor. Each viewer is one HTTP callback.
-const MAX_LIVE_STREAMS: usize = 32;
+/// Bound on concurrent live HTTP callback *starts* per actor.
+///
+/// This is the engine's start semaphore, not the number of active SSE
+/// subscriptions: the executor's per-session `max_subscriptions` counts those
+/// and rejects the N+1th registration.
+const MAX_LIVE_STREAM_STARTS: usize = 32;
 /// Bound of the actor→engine SSE chunk queue.
 const STREAM_CHUNK_CAPACITY: usize = 64;
 /// Upper bound of one `subscribe` page.
@@ -115,6 +119,8 @@ pub struct SwarmActor {
 ///
 /// `wait_until` 的 future 在 action reply 之后开始执行；同步首轮不能等待它，
 /// 因此 [`TurnHandoff::run`] 直接内联执行（action future 不随网关连接取消）。
+/// actor 的关闭等待由 `drain_stopping_turn` 负责；`begin_activity`/`drain` 的
+/// 进程级语义只属于 Mini 的 `LocalHandoff`。
 struct RivetHandoff {
     ctx: Ctx<SwarmActor>,
 }
@@ -258,7 +264,7 @@ impl Actor for SwarmActor {
     /// serialized).
     const CONCURRENT_HTTP_CALLBACKS: bool = true;
     const MAX_CONCURRENT_HTTP_CALLBACKS: usize = 64;
-    const MAX_CONCURRENT_LIVE_HTTP_CALLBACK_STARTS: usize = MAX_LIVE_STREAMS;
+    const MAX_CONCURRENT_LIVE_HTTP_CALLBACK_STARTS: usize = MAX_LIVE_STREAM_STARTS;
 
     fn classify_http_request(request: &Request) -> HttpCallbackClass {
         if request.uri().path() == "/events" {
@@ -913,43 +919,6 @@ impl Handler<GetSubagent> for SwarmActor {
             self.service
                 .get_subagent(&logical_id, &action.subagent_id)
                 .await,
-        ))
-    }
-}
-
-/// Live approval/recovery snapshot for the `sessions.list` overlay.
-///
-/// The probe is a read: the actor never attaches a host to answer it, and a key
-/// without a live runtime answers an empty snapshot.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Overlay {
-    pub logical_id: String,
-}
-
-impl rivetkit::Action for Overlay {
-    type Output = ActionEnvelope<SessionOverlay>;
-
-    const NAME: &'static str = "overlay";
-}
-
-impl Handler<Overlay> for SwarmActor {
-    async fn handle(
-        self: Arc<Self>,
-        _ctx: Ctx<Self>,
-        action: Overlay,
-    ) -> Result<ActionEnvelope<SessionOverlay>> {
-        let logical_id = match self.check_logical_id(&action.logical_id) {
-            Ok(logical_id) => logical_id,
-            Err(error) => return Ok(envelope(Err(error))),
-        };
-        // `None` (no live host) flattens to the empty snapshot so the wire
-        // payload has one shape; an empty snapshot changes no list row.
-        Ok(envelope(
-            self.service
-                .live_overlay(&logical_id)
-                .await
-                .map(Option::unwrap_or_default),
         ))
     }
 }

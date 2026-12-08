@@ -1,4 +1,4 @@
-//! Rivet 会话生命周期 action；编解码和公开 action 名保持在同一边界。
+//! Rivet 会话生命周期与只读 overlay action；编解码和公开 action 名保持在同一边界。
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use super::{envelope, ActionEnvelope, SwarmActor};
 use crate::domain::{EnvironmentKind, McpToolSpec, SessionDeleted, SessionView};
 use crate::service::{
-    CreateSessionCommand, CreateSessionResult, SessionCommands, SessionUpdateCommand,
+    CreateSessionCommand, CreateSessionResult, SessionCommands, SessionOverlay,
+    SessionUpdateCommand,
 };
 
 /// Create (or reopen) the session this actor hosts.
@@ -228,6 +229,43 @@ impl Handler<Delete> for SwarmActor {
             }
             Err(error) => Ok(envelope(Err(error))),
         }
+    }
+}
+
+/// Live approval/recovery snapshot for the `sessions.list` overlay.
+///
+/// The probe is a read: the actor never attaches a host to answer it, and a key
+/// without a live runtime answers an empty snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overlay {
+    pub logical_id: String,
+}
+
+impl rivetkit::Action for Overlay {
+    type Output = ActionEnvelope<SessionOverlay>;
+
+    const NAME: &'static str = "overlay";
+}
+
+impl Handler<Overlay> for SwarmActor {
+    async fn handle(
+        self: Arc<Self>,
+        _ctx: Ctx<Self>,
+        action: Overlay,
+    ) -> Result<ActionEnvelope<SessionOverlay>> {
+        let logical_id = match self.check_logical_id(&action.logical_id) {
+            Ok(logical_id) => logical_id,
+            Err(error) => return Ok(envelope(Err(error))),
+        };
+        // `None` (no live host) flattens to the empty snapshot so the wire
+        // payload has one shape; an empty snapshot changes no list row.
+        Ok(envelope(
+            self.service
+                .live_overlay(&logical_id)
+                .await
+                .map(Option::unwrap_or_default),
+        ))
     }
 }
 
