@@ -780,6 +780,7 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 | `unknown_agent` | 404 | 会话或保存的 Agent 不存在 | 不要重试；重新创建 |
 | `identity_conflict` | 409 | attach 的 `instructions` / `tools` 与冻结快照不同，或保存 Agent 的 `agent` 字段不同 | 改回快照值，或换新 `logicalId` |
 | `model_not_supported` | 400 | attach 请求的 `model` 与已冻结快照不同，或与 actor 的部署模型不同（`details` 为 `{configured, requested}`） | 用快照/部署模型；不要靠重试换 model |
+| `agent_error` | 502 | 子宿主装配找不到可解析的 provider；`details.reason` 为 `unknown_profile_slot` 时还带 `activeAlias` / `validSlots` | 修正 profile 槽或 `active_alias`，再用同一 `logicalId` 重试 |
 | `turn_in_progress` | 409 | 已有 turn 占位 | 等终态或取消；不要并发重发 |
 | `input_conflict` | 409 | 同 `inputId`/键、不同内容 | 复用原内容或换新键 |
 | `conflicting_cursor` | 400 | `afterSeq` / `after` / `Last-Event-ID` 不等 | 统一游标 |
@@ -848,37 +849,46 @@ Cluster 的 Rivet engine 是 3.x、filesystem 存储、单节点，外部 engine
 
 Mini 的模型配置沿用 `~/.peri/settings.json`，也可用 `PERI_SWARM_SETTINGS_JSON` 注入托管
 Agent 的 settings。`PERI_SWARM_SETTINGS_PATH` 只被 OpenAI 直通读取，不影响托管 Agent 的
-provider 解析。启动时只校验环境变量形状与 settings 是否是合法 JSON 文档，**不解析
-provider/profile，也不探测路由**（`peri-swarm/src/bootstrap.rs` 的
-`BootstrapConfig::from_env_map_for_mode`）。相关诊断缺口见
-[#733](https://github.com/KonghaYao/peri/issues/733)。
+provider 解析。启动时只校验环境变量形状与 settings 是否是合法 JSON 文档，**不发送模型请求、
+不探测路由**（`peri-swarm/src/bootstrap.rs` 的 `BootstrapConfig::from_env_map_for_mode`）。
+provider/profile 的解析发生在配置加载与子宿主装配两处：前者对未知槽发 warn，后者严格解析并把
+可判定原因放进 502 `details`。
 
 - **profile 只有四个固定槽**：`fable` / `opus` / `sonnet` / `haiku`
-  （`peri-config/src/app.rs` 的 `Profiles`）。`Profiles` 没有 `deny_unknown_fields`，未知槽名
-  被 serde **静默丢弃**；`active_alias` 指向未知槽时 `resolve_profile` 返回 `None`，
-  provider 解析得到 `None`，没有任何「未知 profile 槽」日志
-  （`peri-config/src/provider.rs` 的 `try_resolve_for_alias`）。
+  （`peri-config/src/app.rs` 的 `Profiles`）。未知槽名仍被 serde 忽略，但不再静默：配置加载
+  会输出一条 warn，含 `ignored_slots`（被忽略的键名）与 `valid_slots`
+  （`warn_unknown_profile_slots`，接入 `peri-config/src/assembly.rs` 的 `parse_settings`
+  与 `peri-config/src/settings/config_source.rs` 的 `load_with_raw`）。文档照常接受，不要求
+  用户迁移。
+- **未知 alias 是可判定错误**：`active_alias` 或环境 `MODEL_TYPE` 指向未知槽时，
+  `peri-config/src/provider.rs` 的 `try_resolve` / `try_resolve_for_alias` 返回
+  `reason="unknown_profile_slot"`、`activeAlias` 与 `validSlots`（
+  `ProviderError::failure_details`）。持久化边界的快照解析仍容忍该配置（只 warn，保存不会被
+  永久阻塞），运行期宿主装配保持严格，所以失败会进入 502。
 - **槽名不能推断实际供应商**：`profile.provider` 选择 `providers[]` 的 `id`，
   `provider.type` 决定协议，`profile.model` 决定上游模型字符串。例如 `sonnet` 槽完全可以
   指向 `id="codex-host"` 的 provider。
-- **`/v1/models` 不是 Managed Agents 的预检**：开启直通时它用另一套解析器，`profiles` 是
-  `BTreeMap`，接受任意槽名并只校验 `active_alias` 是否在该 map 中
-  （`peri-swarm/src/http/openai.rs` 的 `SettingsConfigDocument`）。因此自定义槽可能
-  `/v1/models` 返回 `200`，而 `POST /v1/agents/sessions` 返回 `502 agent_error`
-  “no LLM provider is configured for this deployment”（`child_error` 的
-  `ProviderUnavailable` 分支）。把同一 provider 改挂到合法槽后可正常创建。
+- **`/v1/models` 与 Managed Agents 共用 profile 解析**：开启直通时，模型列表不再用独立的
+  map 解析器，而是经 `peri-swarm/src/bootstrap/profile_slots.rs` 读取同一份类型化
+  `Profiles`。未知槽 warn 后被过滤，不会出现在 `/v1/models`；`POST /v1/chat/completions`
+  对它返回 404 `model_not_found`。若 settings 只剩未知槽，直通启动失败并同时列出被忽略键与
+  合法槽。`PERI_SWARM_SETTINGS_PATH` 与托管 Agent 的 settings 是两份来源时，仍需操作者保证
+  内容一致；解析规则本身已不再分叉。
 - **健康/认证通过 ≠ 推理可用**：`/healthz` 是常量 `{"status":"ok"}`，Bearer 门禁只校验部署
   密钥；创建会话也不做网络探测（不可达路由仍返回 `201`）。首个 turn 才真正调用模型，默认
   10 次指数退避（单次上限 32 s，`peri-model/src/runtime/retry.rs` 的 `RetryConfig`），期间
   会话保持 `in_progress`；最终失败只报 “HTTP 502, retry exhausted…”，失败 turn 的
-  `usage` 可能为 `null`。没有默认的预检端点，也没有可选的不发送付费请求的探测。
+  `usage` 可能为 `null`。默认检查不发送付费请求；没有 `/readyz` 之类的探测端点，也没有
+  可选的无付费预检。
 - **建会话失败后的残留身份**：身份先持久化再启动宿主，失败时保留 `state=creating` 行
   （`peri-swarm/src/actor/service/api.rs`）。`GET /v1/agents/sessions/{logicalId}` 能看到
-  `state:"creating"`（`status` 投影为 `idle`）与 `rootSessionId`。用同一 `logicalId` 重试会
-  复用该身份；若仍失败，返回 `502 upstream_unavailable`，`details` 为
-  `{logicalId, rootSessionId, attach:{code,details}, spawn:{code,details}}`
-  （`peri-swarm/src/actor/service.rs` 的 `create_recovery_failure`）。重复重试是安全的：
-  不会新 mint root，也不会重放已持久化的初始用户 item。安全重试建议：先修配置，再复用同一
+  `state:"creating"`（`status` 投影为 `idle`）与 `rootSessionId`。首次 create 的 502
+  `details` 直接是 provider 诊断（例如 `{reason:"unknown_profile_slot", activeAlias,
+  validSlots}`，`peri-swarm/src/actor/service.rs` 的 `child_error`）；身份已持久化后的重试
+  仍是 `502 upstream_unavailable`，顶层 `details` 为
+  `{logicalId, rootSessionId, attach:{code,details}, spawn:{code,details}}`，provider 原因
+  在 `spawn.details` 内（`create_recovery_failure`）。重复重试是安全的：不会新 mint root，
+  也不会重放已持久化的初始用户 item。安全重试建议：先修 profile/alias，再复用同一
   `logicalId` 重试；不要为了「换一个试试」而改身份，否则旧工作区与历史不再关联。
 
 **Cluster 尚未验证的项目（不得读作已验收）**：

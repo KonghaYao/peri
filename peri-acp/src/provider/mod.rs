@@ -11,8 +11,11 @@ pub mod transport_route;
 
 mod llm_provider;
 
-pub use config::{AppConfig, PeriConfig, ProfileConfig, Profiles, ProviderConfig, ProviderModels};
-pub use llm_provider::LlmProvider;
+pub use config::{
+    unknown_profile_slots_in, AppConfig, PeriConfig, ProfileConfig, Profiles, ProviderConfig,
+    ProviderModels,
+};
+pub use llm_provider::{LlmProvider, ProviderFailure};
 pub use store::{
     config_path, load, load_from, save_to, set_global_config_path, workspace_config_path,
     ConfigSource,

@@ -865,11 +865,12 @@ fn sandbox_bridge_error(error: SandboxClientError) -> SwarmError {
 fn child_error(error: ChildError) -> SwarmError {
     match error {
         ChildError::Rpc { code, .. } => SwarmError::from_acp_error(code),
-        ChildError::ProviderUnavailable => SwarmError::new(
+        ChildError::ProviderUnavailable(failure) => SwarmError::new(
             ErrorKind::BadGateway,
             ErrorCode::AgentError,
             "no LLM provider is configured for this deployment",
-        ),
+        )
+        .with_details(failure.details().clone()),
         ChildError::Local(_) => {
             tracing::warn!("swarm ACP child failed locally");
             SwarmError::upstream_unavailable("acp_child")
@@ -916,7 +917,7 @@ fn queue_unavailable(operation: &'static str, error: ChildError) -> SwarmError {
 /// Classified reason for a child failure; never the upstream text.
 fn child_reason(error: &ChildError) -> &'static str {
     match error {
-        ChildError::ProviderUnavailable => "provider_unavailable",
+        ChildError::ProviderUnavailable(_) => "provider_unavailable",
         ChildError::Local(_) => "local_error",
         ChildError::Rpc { .. } => "acp_error",
         ChildError::Closed => "closed",

@@ -100,10 +100,12 @@ use crate::store::SwarmStore;
 pub(crate) mod vaults;
 pub use vaults::{vault_drain_from_env, vault_rekey_from_env};
 mod mini;
+mod profile_slots;
 mod stores;
 #[cfg(feature = "full")]
 use mini::drain;
 pub use mini::run_mini;
+pub(crate) use profile_slots::parse_settings_profiles;
 
 /// PostgreSQL DSN for the Peri session store.
 pub const SESSION_STORE_ENV: &str = "PERI_SWARM_SESSION_STORE";

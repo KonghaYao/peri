@@ -50,6 +50,12 @@ peri-swarm
 
 网关 `GET http://127.0.0.1:8080/healthz` 可检查进程。OpenAI Agents 客户端使用网关地址和 `PERI_SWARM_API_KEY`。连接、会话与流式读取的完整流程见 [外部 Agent 接入指南](../../docs/reference/swarm-agent-integration.md)。普通工作区显式裸跑时使用 `peri-sandbox serve --disabled-srt`。
 
+### 模型 profile 与 OpenAI 直通
+
+托管 Agent 只认四个 profile 槽：`fable`、`opus`、`sonnet`、`haiku`（见 [settings.example.json](config/settings.example.json)）。`profiles.custom` 这类未知槽不参与解析，但不再静默：配置加载会 warn 并列出被忽略的键与合法槽；`PERI_SWARM_SETTINGS_PATH` 指向的直通文档也会 warn 后过滤，不会出现在 `/v1/models`。`active_alias` 指向未知槽时，创建会话返回 `502 agent_error`，`details` 带 `reason="unknown_profile_slot"`、`activeAlias` 与 `validSlots`。失败的会话身份留在 `creating`；修正配置后用同一 `logicalId` 重试即可，不会多出会话，也不会重放初始输入。
+
+直通的 `/v1/models` 只列出固定槽中已配置的别名，与托管 Agent 使用同一份解析结果；只配置了未知槽时直通启动失败并指出被忽略的键。默认启动与探活都不发送模型请求，也没有 `/readyz` 之类的预检端点。
+
 ### 接入多机执行池（herdr-compose）
 
 机器登记、SSH、远端 `peri-sandbox serve` 与端口转发交给

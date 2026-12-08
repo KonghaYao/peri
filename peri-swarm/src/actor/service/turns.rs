@@ -225,7 +225,7 @@ impl AcpSwarmService {
                 }
                 let (code, message) = match &error {
                     ChildError::Rpc { code, message } => (*code, message.clone()),
-                    ChildError::ProviderUnavailable => (
+                    ChildError::ProviderUnavailable(_) => (
                         -32603,
                         "no LLM provider is configured for this deployment".to_owned(),
                     ),

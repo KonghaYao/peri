@@ -149,7 +149,11 @@ impl std::fmt::Debug for ChildConfig {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChildError {
     /// No resolvable provider/credential in the deployment configuration.
-    ProviderUnavailable,
+    ///
+    /// The payload is the credential-free diagnosis (for example
+    /// `reason=unknown_profile_slot` with `activeAlias` and `validSlots`);
+    /// [`crate::actor::service`] copies it into the HTTP 502 `details`.
+    ProviderUnavailable(peri_acp::provider::ProviderFailure),
     /// Local resource construction failed (session store, configuration I/O).
     Local(String),
     /// A JSON-RPC call returned an error; the code is preserved for
@@ -171,7 +175,13 @@ impl ChildError {
 impl std::fmt::Display for ChildError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ProviderUnavailable => write!(formatter, "no LLM provider is configured"),
+            Self::ProviderUnavailable(failure) => {
+                write!(
+                    formatter,
+                    "no LLM provider is configured ({})",
+                    failure.reason()
+                )
+            }
             Self::Local(message) => write!(formatter, "{message}"),
             Self::Rpc { code, message } => write!(formatter, "{message} (code {code})"),
             Self::Closed => write!(formatter, "ACP transport is closed"),

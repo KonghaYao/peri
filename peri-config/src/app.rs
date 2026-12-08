@@ -131,6 +131,17 @@ pub struct Profiles {
 impl Profiles {
     pub const ALL: [&'static str; 4] = ["fable", "opus", "sonnet", "haiku"];
 
+    /// 已知槽中声明了任何非默认值的条目，按 [`Self::ALL`] 顺序。
+    ///
+    /// 消费方（OpenAI 直通、会话预检）必须用它与 ACP 共用同一份槽集合，
+    /// 不得自行把 `profiles` 当任意 map 解析。
+    pub fn configured(&self) -> impl Iterator<Item = (&'static str, &ProfileConfig)> + '_ {
+        Self::ALL.into_iter().filter_map(move |alias| {
+            let profile = self.get(alias)?;
+            (!profile.is_default()).then_some((alias, profile))
+        })
+    }
+
     pub fn get(&self, alias: &str) -> Option<&ProfileConfig> {
         match alias.to_lowercase().as_str() {
             "fable" => Some(&self.fable),
@@ -215,6 +226,44 @@ pub fn warn_legacy_compact_keys(document: &serde_json::Value) {
             "compact 配置键已移除：{key} 从未参与运行，直接删除即可（本次按默认值继续，不静默换语义）"
         );
     }
+}
+
+/// 原始配置文档里仍存在、但类型化 [`Profiles`] 不认识的槽名。
+///
+/// 在**解析类型之前**调用：`Profiles` 只有四个命名字段，serde 会静默丢弃其余
+/// 键；只靠反序列化无法发现它们。返回值只含键名，不含任何值或凭据。
+#[must_use]
+pub fn unknown_profile_slots_in(document: &serde_json::Value) -> Vec<String> {
+    let Some(profiles) = document
+        .pointer("/config/profiles")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut unknown: Vec<String> = profiles
+        .keys()
+        .filter(|key| !Profiles::ALL.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    // 稳定顺序：同一文档重复加载时日志可比对。
+    unknown.sort();
+    unknown
+}
+
+/// 未知 profile 槽的显式诊断：列出被忽略的键名与合法槽名。
+///
+/// 配置仍按默认值继续解析（不拒收、不要求迁移）；`active_alias` 指向未知槽时
+/// 由 [`crate::provider::try_resolve`] 返回结构化错误，不再静默得到 `None`。
+pub fn warn_unknown_profile_slots(document: &serde_json::Value) {
+    let ignored = unknown_profile_slots_in(document);
+    if ignored.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        ignored_slots = %ignored.join(", "),
+        valid_slots = %Profiles::ALL.join(", "),
+        "config.profiles: unknown profile slot(s) ignored; only the fixed slots resolve"
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
