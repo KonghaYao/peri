@@ -10,8 +10,6 @@ Peri 会话数据的只读分析项目。它的目标是把可复核的观测转
 
 统一 CLI 的 `inspect` 只读检查数据库结构、消息格式、工具调用配对和数据质量，生成 `quality.json` 与 `quality.md`。历史工具事实包含当前被 compact 排除的消息；子会话自己持久化的消息属于自己的工作，继承快照单独计数。
 
-`src/data/read-heatmap.ts` 提供按 cwd 对齐 Read 路径并聚合目录树的纯函数 `buildReadHeatmap`，viewer 的 File Heat 页面复用同一实现。它不改变 `inspect`/`report` 的默认范围、隐私输出或 CLI 行为。
-
 ```bash
 cd side-projects/agent-defect-analyzer
 bun install --frozen-lockfile
