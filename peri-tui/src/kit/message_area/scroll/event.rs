@@ -709,7 +709,8 @@ pub(in crate::kit::message_area) fn handle_event(
         // Up/Down 要先消耗巨大偏移（"滚空气"）才生效。
         let fields = *scrollbar_fields.read();
         let max_scroll = viewport_policy::max_scroll(fields.content_length, fields.viewport_length);
-        let mut st = scroll_state.write();
+        // 与滚轮相同，按键派发结束时已经会绘制这一帧。
+        let mut st = scroll_state.write_no_update();
         if st.offset() > max_scroll {
             st.set_offset(max_scroll);
         }
