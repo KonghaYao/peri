@@ -33,10 +33,13 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod api;
+mod factory;
 mod host;
 mod lifecycle;
 mod turns;
 mod vault_sessions;
+
+pub use factory::SessionFactory;
 
 use super::reader::{
     ApprovalClaim, ApprovalCompletion, ApprovalReceipt, ItemLog, SteerReservation, TurnOutcome,
@@ -170,6 +173,15 @@ fn configured_session_store(config: &ActorServiceConfig) -> SessionStoreDeployme
         .session_store
         .clone()
         .unwrap_or_else(|| local_session_store(config.session_store_path.clone()))
+}
+
+/// Build the lazy read-only reader shared by every executor of one factory.
+fn subagent_reader_for(config: &ActorServiceConfig) -> SubagentReader {
+    SubagentReader::new(
+        configured_session_store(config),
+        config.machine_id,
+        config.workspace_root.clone(),
+    )
 }
 
 /// Everything [`AcpSwarmService::spawn_runtime`] needs to assemble one host.
@@ -338,7 +350,8 @@ struct StreamHub {
 
 pub struct AcpSwarmService {
     store: Arc<dyn SwarmStore>,
-    config: ActorServiceConfig,
+    /// Shared by every executor the same [`SessionFactory`] assembles.
+    config: Arc<ActorServiceConfig>,
     /// Deployment-owned session-store handle shared by every child. `None`
     /// keeps the per-child open path.
     session_resources: Option<Arc<dyn SessionResources>>,
@@ -361,7 +374,7 @@ pub struct AcpSwarmService {
     attach_lock: AsyncMutex<()>,
     actor_stop: CancellationToken,
     /// Read-only session-store handle for subagents when no live child owns one.
-    subagent_reader: SubagentReader,
+    subagent_reader: Arc<SubagentReader>,
 }
 
 impl std::fmt::Debug for AcpSwarmService {
@@ -390,12 +403,28 @@ impl AcpSwarmService {
         mut config: ActorServiceConfig,
         session_resources: Option<Arc<dyn SessionResources>>,
     ) -> Self {
+        // A standalone service owns its stop ledger and stop token; sharing is
+        // only expressible through [`SessionFactory`].
         config.vaults.stops = Arc::default();
-        let subagent_reader = SubagentReader::new(
-            configured_session_store(&config),
-            config.machine_id,
-            config.workspace_root.clone(),
-        );
+        let config = Arc::new(config);
+        let subagent_reader = Arc::new(subagent_reader_for(&config));
+        Self::assemble(
+            store,
+            config,
+            session_resources,
+            subagent_reader,
+            CancellationToken::new(),
+        )
+    }
+
+    /// The single place that materializes a service value.
+    fn assemble(
+        store: Arc<dyn SwarmStore>,
+        config: Arc<ActorServiceConfig>,
+        session_resources: Option<Arc<dyn SessionResources>>,
+        subagent_reader: Arc<SubagentReader>,
+        actor_stop: CancellationToken,
+    ) -> Self {
         Self {
             store,
             config,
@@ -405,7 +434,7 @@ impl AcpSwarmService {
             accepted_cancels: Mutex::new(HashMap::new()),
             create_lock: AsyncMutex::new(()),
             attach_lock: AsyncMutex::new(()),
-            actor_stop: CancellationToken::new(),
+            actor_stop,
             subagent_reader,
         }
     }

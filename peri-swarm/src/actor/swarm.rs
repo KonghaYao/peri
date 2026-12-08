@@ -273,12 +273,10 @@ impl Actor for SwarmActor {
         }
         let store = deployment.store();
         let service = Arc::new(
-            AcpSwarmService::new_with_session_resources(
-                Arc::clone(&store),
-                deployment.service_config(),
-                deployment.session_resources(),
-            )
-            .with_actor_stop(ctx.abort_signal()),
+            deployment
+                .session_factory()
+                .executor(logical_id.clone())
+                .with_actor_stop(ctx.abort_signal()),
         );
         Ok(Self {
             logical_id,

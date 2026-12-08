@@ -34,7 +34,7 @@ impl VaultHostHandoff {
 }
 
 #[derive(Default)]
-pub(super) struct VaultHostStops {
+pub(crate) struct VaultHostStops {
     pending: Mutex<HashMap<String, Arc<VaultHostStop>>>,
     owned: Mutex<HashMap<String, (String, bool)>>,
     retired: AtomicBool,
