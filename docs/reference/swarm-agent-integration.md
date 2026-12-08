@@ -368,12 +368,20 @@ curl -sS -o /tmp/ack.json -w '%{http_code}\n' \
 
 - `disposition` 的 wire 值只有 `inserted`（新受理）与 `existing`（同键同内容重放）；
   同键异内容在写回执之前就以 `409 input_conflict` 失败。
-- 回执只证明**受理**：`inserted` 在响应前已持久化收据、用户 item 和一行 `queued` turn 预留。
+- 回执只证明**受理**：普通用户 turn 输入（`mode=turn`，非 steer、非 control）`inserted` 时，
+  响应前已持久化收据、用户 item 和一行 `queued` turn 预留。
   turn id 由输入键派生（`turn_input_<inputId>`），执行开始时 `begin_turn` 把**同一行**提升为
   `in_progress`，不会出现第二行（`peri-swarm/src/actor/service/turns.rs` 的 `reserve_turn`、
   `peri-swarm/src/actor/reader/turns.rs` 的 `begin_turn`）。因此 `202 inserted` 且预留已持久化时，
   `turns.list` 一定能看到这一行；预留写失败不会返回 `202`，而是 `503 queue_unavailable`（§9）。
-- `202 existing` 只是同键重放：不新增 item/turn，也不执行。若首次受理的预留写失败，收据已置
+  例外：`mode=steer` 且已有活 turn 时走 `handoff_steer`，只写收据与用户 item 并注入现有 turn，
+  不写新的 turn 行；取消、审批答复等 control 输入只写收据。这些输入的 `inserted`
+  不承诺 `turns.list` 出现新行。
+- 预留失败时把收据置 `failed` 是 best-effort（`note_input_state` 只记日志）：若收据写入也失败
+  （整库不可用），收据停在 `accepted`，此时同键重放得到 `202 existing` 且 `turns.list` 没有这一行。
+  该窗口只在首次 `202` 未返回时存在；遇到这种组合必须换新键
+  （`peri-swarm/src/actor/service/turns.rs` 的 `reserve_turn` / `note_input_state`）。
+- `202 existing` 只是同键重放：不新增 item/turn，也不执行。若首次受理的预留写失败，收据通常已置
   `failed`，同键重放**仍返回 `503 queue_unavailable`**（`details` 带
   `operation=replay_failed_input`、`inputId`、`receipt=failed`），`turns.list` 中没有这一行；
   公开 API 没有收据读接口，调用方必须直接换新键。若首次受理成功后宿主丢失，turn 行会以
@@ -563,7 +571,7 @@ Swarm 在 ACP `initialize` 中请求 `peri.tokenStats` 与 `peri.usageCoverage`�
   “本进程有 runtime、但活 turn 槽与内存 turn 都为空”时，用统一结算入口把持久 open turn 置
   `failed`（错误 `{code:"internal_error", message:"the host exited before the turn reached a terminal"}`）
   并把 `running` 会话置 `idle`。正在执行的 turn 有槽或有内存 turn，不会被误结算
-  （`peri-swarm/src/actor/service/host.rs` 的 `reconcile_ownerless_turns`）。
+  （`peri-swarm/src/actor/service/lifecycle.rs` 的 `reconcile_ownerless_turns`）。
 - **单进程 Mini 在启动时结算上一宿主留下的 turn**：开始服务前扫描 `state=running` 或存在
   open turn 的会话，统一置 `failed` + `idle`（`settle_ownerless_sessions`，只在 Mini 路径调用）。
   因此重启后的首次读取不再显示 `in_progress`（#730）。
@@ -573,8 +581,9 @@ Swarm 在 ACP `initialize` 中请求 `peri.tokenStats` 与 `peri.usageCoverage`�
   （#730）。结算写受 store 预算约束，存储阻塞时退出可能超时且残留 open 行，由下次启动结算兜底
   （`deploy/peri-swarm-mini/README.md`）。
 - **`session.error`**：`status=failed` 的会话投影最近一次 `failed` turn 的 `message`：控制字符
-  **替换为空格**（不是去掉），再截断到 512 字符。投影文本与 `turns.list` 的
-  `turn.error.message` 相同，除控制字符外不做额外脱敏；`sessions.list` 也会返回该字段，因此
+  **替换为空格**（不是去掉），再截断到 512 字符。投影文本的内容与 `turns.list` 的
+  `turn.error.message` 相同，但控制字符已被替换、长度被截断（`turns.list` 返回未截断原文）；
+  除此之外不做额外脱敏；`sessions.list` 也会返回该字段，因此
   provider 错误原文的可见范围从单 turn 扩大到会话列表。非 failed 会话仍为 `null`。
   `sessions.list` 同样投影（只对 failed 行做一次单行查询）。
 - Cluster / Rivet 的 actor 语义不变：启动扫描只在 `run_mini` 调用；读取结算要求本进程拥有该
@@ -832,7 +841,8 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 | `upstream_unavailable` | 502 | 上游/宿主不可用；通常 `details.operation` 指明操作，但审批送达与创建恢复两条路径的**顶层** `details` 被整体替换、**顶层不出现 `operation`**（创建恢复的 `attach.details` / `spawn.details` 内仍可能带）。`session_resume_required` 表示持久 turn 仍开放，且当前调用方没有 runtime 能证明它无主（有 runtime 时先结算） | 不要盲重试；先看 `details.operation`，存在则按它处理（见下） |
 | `passthrough_disabled` | 404 | 直通未开启 | 不要重试；改用 Agents 路由 |
 | `registry_unavailable` | 503 | 注册表未接线 | 等待部署修复 |
-| `queue_unavailable` | 503 | 输入未进入会话队列：收据或 turn 预留守卫写库失败（`details.operation` 为 `put_input` / `reserve_turn`）、宿主入队 RPC 失败（`session/input/snapshot` / `enqueue` / `dispatch`），或失败收据的同键重放（`details.operation=replay_failed_input`）。预留失败与失败重放带 `inputId` 和 `receipt=failed`；取消重投失败带 `receipt=accepted` | 按 `details.receipt` 判断：`failed` 表示该输入永久失败，必须换新键；`accepted` 或无 `receipt` 的取消可原键重试 |
+| `queue_unavailable` | 503 | 输入未进入会话队列：收据或 turn 预留守卫写库失败（`details.operation` 为 `put_input` / `reserve_turn`）、宿主入队 RPC 失败（`session/input/snapshot` / `enqueue` / `dispatch`）、失败收据的同键重放（`details.operation=replay_failed_input`），或取消首投未送达（`details.operation=session/cancel`，只受理不写收据，**无** `receipt`）。预留失败与失败重放带 `inputId` 和 `receipt=failed` | 按 `details.receipt` 判断：`failed` 表示该输入永久失败，必须换新键；无 `receipt` 的取消首投失败可原键重试 |
+| `cancel_redelivery_failed` | 503 | 同键重放已受理的取消，但这次重投仍未送达宿主。收据已存在（`details.receipt=accepted`），取消可能已生效、turn 可能仍在运行 | 原键重试（重投成功返回 `202 existing`）；换键会另起一条取消输入，不会复用已写的收据 |
 | `required_action_settlement_failed` | 503 | 审批结算写库失败 | 原键重试 |
 | `sandbox_bridge_unavailable` | 503 | 沙箱服务缺失/不可达 | 先核环境状态再重试 |
 
@@ -841,8 +851,11 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 - `202` 只是受理。重试用**同一**输入键：官方 `events` 消息用同一 `Idempotency-Key`，原生
   提交还可用同一 `inputId`；同内容返回原回执，不会重复执行。
 - `503 queue_unavailable` 不是一律可原键重试：`details.receipt=failed`（预留失败或失败收据
-  重放）表示该输入永久失败、没有 turn 可补执行，必须换新键；只有取消重投（`receipt=accepted`）
-  与未写收据的取消（无 `receipt`）才保留原键语义。
+  重放）表示该输入永久失败、没有 turn 可补执行，必须换新键；只有未写收据的取消首投失败
+  （无 `receipt`）才保留原键语义。
+- `503 cancel_redelivery_failed` 是取消重投失败的特例：首次取消已写收据
+  （`details.receipt=accepted`），本次重投没有送达宿主，取消未必未生效。原键重试即可；
+  不要换键，也不要按 `queue_unavailable` 的 `receipt=failed` 处理。
 - 创建幂等键稳定的是 `logicalId`；对已空闲会话再次提交带初始输入的 create 可能发起新 turn。
   追问去重要用 events 的输入键。
 - SSE 断流或 `gap` 后，用最后一个**持久 item** 的 `seq` 重连，不要按 delta 数量推算。
