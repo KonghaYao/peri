@@ -306,9 +306,11 @@ fn map_header(
     Ok(Some((header.name.clone(), mapped_value)))
 }
 
+type MappedEnvironment = (Option<HashMap<String, String>>, Vec<McpRegistryInputDecl>);
+
 fn map_environment_variables(
     vars: &[RegistryEnvironmentVariable],
-) -> Result<(Option<HashMap<String, String>>, Vec<McpRegistryInputDecl>), String> {
+) -> Result<MappedEnvironment, String> {
     if vars.is_empty() {
         return Ok((None, Vec::new()));
     }
@@ -341,7 +343,7 @@ fn ensure_runtime_arguments_supported(
         let value = arg.value.as_deref().unwrap_or("");
         match value {
             "-y" | "--yes" => {}
-            other if other.is_empty() => {
+            "" => {
                 return Err("empty runtimeArguments value is not supported".into());
             }
             other => {
@@ -471,7 +473,7 @@ pub fn normalize_npm_registry_url(raw: &str) -> Result<String, String> {
     if out.ends_with('/') {
         out.pop();
     }
-    ensure_argv_safe("npm registry URL", &out).map_err(|e| e)?;
+    ensure_argv_safe("npm registry URL", &out)?;
     // 额外：主机与路径只允许 URL 安全字符（已由 Url 保证编码形态）。
     if out.contains(' ') || out.contains(';') || out.contains('|') || out.contains('`') {
         return Err("contains unsafe characters".into());
@@ -605,7 +607,10 @@ fn is_semver_numeric_id(id: &str) -> bool {
 fn is_env_ref_template(value: &str) -> bool {
     // 整值恰好是单个 `${IDENT}` 引用时，允许保留（不按明文头校验）。
     let trimmed = value.trim();
-    let Some(name) = trimmed.strip_prefix("${").and_then(|rest| rest.strip_suffix('}')) else {
+    let Some(name) = trimmed
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
         return false;
     };
     is_valid_env_name(name)
@@ -671,14 +676,11 @@ impl<'a> Iterator for BraceVarIter<'a> {
                 continue;
             }
             let start = self.pos + 1;
-            if let Some(rel) = bytes[start..].iter().position(|&b| b == b'}') {
-                let name = &self.input[start..start + rel];
-                self.pos = start + rel + 1;
-                if is_valid_env_name(name) {
-                    return Some(name);
-                }
-            } else {
-                return None;
+            let rel = bytes[start..].iter().position(|&b| b == b'}')?;
+            let name = &self.input[start..start + rel];
+            self.pos = start + rel + 1;
+            if is_valid_env_name(name) {
+                return Some(name);
             }
         }
         None
