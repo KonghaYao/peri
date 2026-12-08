@@ -72,12 +72,12 @@ async fn the_next_input_retries_a_failed_terminal_before_opening_a_new_turn() {
 
     let mut input = steer_submission("after-failed-terminal", "next request");
     input.mode = InputMode::Turn;
-    let accepted = fixture
+    fixture
         .service
         .accept_input(&logical_id(), input)
         .await
         .expect("a stale terminal must not block the next input");
-    let pending = accepted.pending_turn.expect("a new turn is due");
+    assert_eq!(fixture.handoff.pending(), 1, "a new turn is due");
     let old = fixture
         .store
         .swarm_get_turn(LOGICAL_ID, "turn_1")
@@ -91,7 +91,10 @@ async fn the_next_input_retries_a_failed_terminal_before_opening_a_new_turn() {
     );
     let new = fixture
         .store
-        .swarm_get_turn(LOGICAL_ID, &pending.turn_id)
+        .swarm_get_turn(
+            LOGICAL_ID,
+            &crate::domain::turn_id_for_input("after-failed-terminal"),
+        )
         .await
         .unwrap()
         .expect("the new turn was reserved");
@@ -148,7 +151,7 @@ async fn a_cancel_settles_an_ownerless_open_turn() {
         .accept_input(&logical_id(), cancel)
         .await
         .expect("a cancel reconciles the stale turn");
-    assert_eq!(accepted.outcome.disposition, Disposition::Inserted);
+    assert_eq!(accepted.disposition, Disposition::Inserted);
     let turn = fixture
         .service
         .get_turn(&logical_id(), "turn_stale")

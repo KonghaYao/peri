@@ -146,7 +146,6 @@ impl AcpSwarmService {
                 return Ok(CreateSessionResult {
                     session: self.view_by_id(&command.logical_id).await?,
                     created: false,
-                    pending_initial: None,
                 });
             }
             // A host restart leaves the row but no in-process child; attach it
@@ -162,23 +161,20 @@ impl AcpSwarmService {
             let runtime = self
                 .runtime(&command.logical_id)
                 .map_err(|_| SwarmError::upstream_unavailable("session_not_live"))?;
-            let mut pending_initial = None;
             if let Some(text) = command.initial_input.as_deref() {
-                pending_initial = self
-                    .accept_initial_input(
-                        &runtime,
-                        &command.logical_id,
-                        text,
-                        command.initial_input_id.as_deref(),
-                        command.defer_initial_turn,
-                    )
-                    .await?;
+                self.accept_initial_input(
+                    &runtime,
+                    &command.logical_id,
+                    text,
+                    command.initial_input_id.as_deref(),
+                    command.defer_initial_turn,
+                )
+                .await?;
             }
             let session = self.view_by_id(&command.logical_id).await?;
             return Ok(CreateSessionResult {
                 session,
                 created: false,
-                pending_initial,
             });
         }
 
@@ -393,23 +389,20 @@ impl AcpSwarmService {
         }
         drop(attach_vault);
 
-        let mut pending_initial = None;
         if let Some(text) = command.initial_input.as_deref() {
-            pending_initial = self
-                .accept_initial_input(
-                    &runtime,
-                    &command.logical_id,
-                    text,
-                    command.initial_input_id.as_deref(),
-                    command.defer_initial_turn,
-                )
-                .await?;
+            self.accept_initial_input(
+                &runtime,
+                &command.logical_id,
+                text,
+                command.initial_input_id.as_deref(),
+                command.defer_initial_turn,
+            )
+            .await?;
         }
         let session = self.view_by_id(&command.logical_id).await?;
         Ok(CreateSessionResult {
             session,
             created: true,
-            pending_initial,
         })
     }
 }

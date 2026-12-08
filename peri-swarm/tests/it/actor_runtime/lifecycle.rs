@@ -14,23 +14,22 @@ async fn accepted_input_reserves_a_queued_turn_that_execution_reuses() {
     let cfg = service_config(&base_url, &tmp);
     let store = Arc::new(MemorySwarmStore::new());
     let logical = LogicalId::parse("queued-reservation").expect("logical id");
-    let service = AcpSwarmService::new(store.clone(), cfg);
+    let service = AcpSwarmService::new(store.clone(), cfg).defer_turn_execution();
     service
         .create_session(create_command(&logical, tmp.path(), None))
         .await
         .expect("create");
 
     let input_id = uuid(150);
-    let accepted = service
+    service
         .accept_input(
             &logical,
             user_input(&input_id, InputMode::Turn, "reserved prompt"),
         )
         .await
         .expect("accept");
-    let pending = accepted.pending_turn.expect("the turn is due");
     let turn_id = format!("turn_input_{input_id}");
-    assert_eq!(pending.turn_id, turn_id);
+    assert_eq!(service.deferred_turns(), 1, "the turn is due");
 
     let page = service
         .list_turns(
@@ -56,7 +55,11 @@ async fn accepted_input_reserves_a_queued_turn_that_execution_reuses() {
         InputState::Accepted
     );
 
-    service.run_pending_turn(pending).await.expect("turn runs");
+    service
+        .run_next_turn()
+        .await
+        .expect("a queued turn")
+        .expect("turn runs");
     wait_turn(&service, &logical, &turn_id, "completed").await;
     let page = service
         .list_turns(
@@ -100,15 +103,18 @@ async fn a_queued_turn_survives_a_host_loss_and_is_failed_only_by_recovery() {
     let cfg = service_config(&base_url, &tmp);
     let store = Arc::new(MemorySwarmStore::new());
     let logical = LogicalId::parse("queued-host-loss").expect("logical id");
-    let first = AcpSwarmService::new(store.clone(), cfg.clone());
+    let first = AcpSwarmService::new(store.clone(), cfg.clone()).defer_turn_execution();
     first
         .create_session(create_command(&logical, tmp.path(), None))
         .await
         .expect("create");
     let opener_id = uuid(151);
     let opener = user_input(&opener_id, InputMode::Turn, "never delivered");
-    let accepted = first.accept_input(&logical, opener.clone()).await.unwrap();
-    let old_turn = accepted.pending_turn.unwrap().turn_id;
+    first
+        .accept_input(&logical, opener.clone())
+        .await
+        .expect("accept the opener");
+    let old_turn = format!("turn_input_{opener_id}");
     first.shutdown_all().await;
 
     // The process died between the receipt and the background turn.
@@ -120,7 +126,7 @@ async fn a_queued_turn_survives_a_host_loss_and_is_failed_only_by_recovery() {
     assert_eq!(queued.status, TurnStatus::Queued);
     assert_eq!(stub.main_calls(), 0, "nothing executed");
 
-    let next = AcpSwarmService::new(store.clone(), cfg);
+    let next = AcpSwarmService::new(store.clone(), cfg).defer_turn_execution();
     // A read-only process has no ownership proof, so it must not settle the row.
     let page = next
         .list_turns(
@@ -137,12 +143,11 @@ async fn a_queued_turn_survives_a_host_loss_and_is_failed_only_by_recovery() {
     assert_eq!(page.data[0].status, "queued");
 
     for _ in 0..2 {
-        let replay = next.accept_input(&logical, opener.clone()).await.unwrap();
-        assert_eq!(replay.outcome.disposition, Disposition::Existing);
-        assert!(
-            replay.pending_turn.is_none(),
-            "a same-key replay must not execute the never-delivered input"
-        );
+        let replay = next
+            .accept_input(&logical, opener.clone())
+            .await
+            .expect_err("D5: a spent key is a 503, never a second execution");
+        assert_eq!(replay.code(), ErrorCode::QueueUnavailable);
     }
     assert_eq!(stub.main_calls(), 0);
 
@@ -154,8 +159,11 @@ async fn a_queued_turn_survives_a_host_loss_and_is_failed_only_by_recovery() {
         )
         .await
         .expect("a fresh key recovers the session");
-    let pending = fresh.pending_turn.expect("a new turn");
-    next.run_pending_turn(pending).await.unwrap();
+    assert_eq!(fresh.disposition, Disposition::Inserted);
+    next.run_next_turn()
+        .await
+        .expect("a queued turn")
+        .expect("the fresh key runs");
     wait_turn(
         &next,
         &logical,

@@ -112,7 +112,6 @@ async fn create_stream_starts_with_the_official_session_frame() {
     let result = CreateSessionResult {
         session: session_view("agent-01"),
         created: true,
-        pending_initial: None,
     };
     let response = create_response(&result, subscription, Duration::from_secs(60));
     sender
@@ -148,7 +147,6 @@ async fn attach_stream_does_not_emit_session_created() {
     let result = CreateSessionResult {
         session: session_view("agent-01"),
         created: false,
-        pending_initial: None,
     };
     let response = create_response(&result, subscription, Duration::from_secs(60));
     sender

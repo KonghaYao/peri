@@ -18,15 +18,15 @@ use peri_acp::transport::mpsc::{mpsc_transport_pair, MpscServerTransport};
 use peri_acp::transport::types::{AcpError, IncomingMessage, RequestId};
 use peri_acp::transport::AcpTransport as _;
 
-use super::{AcpSwarmService, ActorServiceConfig, SessionRuntime, TurnSlot};
+use super::{AcpSwarmService, ActorServiceConfig, ManualHandoff, SessionRuntime, TurnSlot};
 use crate::actor::reader::{ItemLog, TurnOutcome};
 use crate::actor::runtime::AcpChild;
 use crate::domain::{
     ApprovalDecision, Disposition, ErrorCode, ErrorKind, EventCursor, InputKind, InputMode,
-    InputState, InputSubmission, ItemKind, ItemSource, LogicalId, McpToolSpec, OfficialEvent,
-    SessionState, StreamEvent, SwarmError,
+    InputOutcome, InputState, InputSubmission, ItemKind, ItemSource, LogicalId, McpToolSpec,
+    OfficialEvent, SessionState, StreamEvent, SwarmError,
 };
-use crate::service::{AcceptedInput, SessionCommands};
+use crate::service::SessionCommands;
 use crate::store::{MemorySwarmStore, SwarmItemRow, SwarmSessionRow, SwarmStore};
 
 const LOGICAL_ID: &str = "agent-approval-test";
@@ -47,6 +47,7 @@ struct Fixture {
     log: Arc<ItemLog>,
     store: Arc<MemorySwarmStore>,
     runtime: Arc<SessionRuntime>,
+    handoff: Arc<ManualHandoff>,
     /// Keeps the in-memory transport's server side alive; dropping it closes the
     /// client write path and turns delivery into a false failure.
     server: MpscServerTransport,
@@ -112,10 +113,14 @@ async fn fixture(closed_transport: bool) -> Fixture {
         .swarm_upsert_session(session_row(tools.clone()))
         .await
         .expect("session row");
-    let service = Arc::new(AcpSwarmService::new(
-        Arc::clone(&store) as Arc<dyn SwarmStore>,
-        ActorServiceConfig::default(),
-    ));
+    let handoff = Arc::new(ManualHandoff::new());
+    let service = Arc::new(
+        AcpSwarmService::new(
+            Arc::clone(&store) as Arc<dyn SwarmStore>,
+            ActorServiceConfig::default(),
+        )
+        .with_manual_handoff(Arc::clone(&handoff)),
+    );
     let hub = service.hub_for(LOGICAL_ID);
     let log = Arc::new(
         ItemLog::new(
@@ -138,6 +143,7 @@ async fn fixture(closed_transport: bool) -> Fixture {
         log,
         store,
         runtime,
+        handoff,
         server,
     }
 }
@@ -575,7 +581,7 @@ async fn bounded<T>(future: impl Future<Output = T>, reason: &str) -> T {
 fn spawn_steer(
     service: &Arc<AcpSwarmService>,
     submission: InputSubmission,
-) -> JoinHandle<Result<AcceptedInput, SwarmError>> {
+) -> JoinHandle<Result<InputOutcome, SwarmError>> {
     let service = Arc::clone(service);
     tokio::spawn(async move { service.accept_input(&logical_id(), submission).await })
 }
@@ -782,8 +788,8 @@ fn concurrent_steers_dispatch_in_call_order() {
             .expect("worker joined")
             .expect("stop received");
 
-        assert_eq!(first.outcome.input_id, "u1");
-        assert_eq!(second.outcome.input_id, "u2");
+        assert_eq!(first.input_id, "u1");
+        assert_eq!(second.input_id, "u2");
         assert_eq!(
             dispatch_order,
             ["u1", "u2"],
@@ -827,7 +833,6 @@ async fn a_failed_dispatch_rolls_back_the_steer_and_the_next_one_advances() {
             .await
             .expect("u2 joined")
             .expect("u2 accepted")
-            .outcome
             .disposition,
         Disposition::Inserted
     );
@@ -896,7 +901,7 @@ async fn aborting_after_handoff_still_rolls_back_a_dispatch_error() {
     assert_no_host_request(&server);
 }
 
-async fn abort_accept(accepting: JoinHandle<Result<AcceptedInput, SwarmError>>) {
+async fn abort_accept(accepting: JoinHandle<Result<InputOutcome, SwarmError>>) {
     accepting.abort();
     let error = bounded(accepting, "accept_input cancellation completes")
         .await
@@ -932,7 +937,6 @@ async fn aborting_before_steer_handoff_leaves_no_trace_and_can_retry() {
             .await
             .expect("retry joined")
             .expect("retry accepted")
-            .outcome
             .disposition,
         Disposition::Inserted
     );

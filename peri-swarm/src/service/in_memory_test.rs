@@ -631,7 +631,10 @@ async fn stream_is_opened_before_the_first_turn_executes() {
 
 #[tokio::test]
 async fn deferred_create_returns_the_first_turn_without_running_it() {
-    let service = InMemorySwarmService::in_memory(ServiceConfig::default());
+    let service = InMemorySwarmService::in_memory(ServiceConfig {
+        turn_policy: TurnPolicy::Deferred,
+        ..ServiceConfig::default()
+    });
     let id = LogicalId::parse("agent-01").expect("id");
     let subscription = service.open_stream(&id).await;
     let mut command = create_command("agent-01", "/tmp/agent-01");
@@ -640,9 +643,6 @@ async fn deferred_create_returns_the_first_turn_without_running_it() {
 
     let created = service.create_session(command).await.expect("create");
     assert!(created.created);
-    let pending = created.pending_initial.clone().expect("deferred turn");
-    assert_eq!(pending.text, "hello");
-    assert_eq!(pending.logical_id, id);
     // Acceptance happened; execution did not. Recording the user item marks
     // the session running, exactly as an accepted `POST /events` does.
     assert_eq!(
@@ -709,23 +709,18 @@ async fn a_keyed_initial_input_replay_records_one_user_item_and_one_turn() {
     command.initial_input_id = Some("input-key-1".to_owned());
     command.defer_initial_turn = true;
 
-    let created = service
+    command.defer_initial_turn = false;
+    service
         .create_session(command.clone())
         .await
         .expect("create");
-    let pending = created.pending_initial.expect("deferred turn");
-    service.run_pending_turn(pending).await.expect("run");
 
     // The same receipt key is a replay: no second user item, no second turn.
     let replay = service
         .create_session(command.clone())
         .await
         .expect("replay");
-    assert!(!replay.created);
-    assert!(
-        replay.pending_initial.is_none(),
-        "a keyed replay must not open a second turn"
-    );
+    assert!(!replay.created, "a keyed replay opens no second turn");
     assert_eq!(replay.session.last_item_seq, 2, "user item plus its reply");
     let page = service
         .list_items(
@@ -753,7 +748,6 @@ async fn a_keyed_initial_input_replay_records_one_user_item_and_one_turn() {
     next.defer_initial_turn = false;
     let accepted = service.create_session(next).await.expect("different key");
     assert!(!accepted.created);
-    assert!(accepted.pending_initial.is_none());
     assert_eq!(
         accepted.session.last_item_seq, 4,
         "the second input ran its own turn"
@@ -761,45 +755,34 @@ async fn a_keyed_initial_input_replay_records_one_user_item_and_one_turn() {
 }
 
 #[tokio::test]
-async fn pending_initial_does_not_cross_the_actor_boundary() {
+async fn create_result_carries_no_execution_state() {
     let service = InMemorySwarmService::in_memory(ServiceConfig::default());
     let mut command = create_command("agent-01", "/tmp/agent-01");
     command.initial_input = Some("hello".to_owned());
     command.defer_initial_turn = true;
     let created = service.create_session(command).await.expect("create");
-    assert!(
-        created.pending_initial.is_some(),
-        "the deferred turn is returned to the caller that runs it"
-    );
 
-    // `#[serde(skip)]` keeps execution state out of the actor envelope: the
-    // gateway deserializes the reply and must not see a pending turn it would
-    // wrongly run (`design §4.3`).
+    // The create reply only names the session and whether it was created; the
+    // executor owns the turn (P3 D1), so nothing executable can cross the
+    // actor envelope.
     let value = serde_json::to_value(&created).expect("serialize");
     assert!(
         value.get("pendingInitial").is_none(),
         "the envelope carries no execution state: {value}"
     );
     let decoded: CreateSessionResult = serde_json::from_value(value).expect("deserialize");
-    assert!(
-        decoded.pending_initial.is_none(),
-        "a decoded create reply never carries a pending turn"
-    );
     assert!(decoded.created, "the durable fields survive the round trip");
 }
 
 #[tokio::test]
-async fn deferred_first_turn_streams_the_complete_turn_when_run() {
+async fn first_turn_streams_the_complete_turn() {
     let service = InMemorySwarmService::in_memory(ServiceConfig::default());
     let id = LogicalId::parse("agent-01").expect("id");
     let subscription = service.open_stream(&id).await;
     let mut command = create_command("agent-01", "/tmp/agent-01");
     command.initial_input = Some("hello".to_owned());
-    command.defer_initial_turn = true;
-    let created = service.create_session(command).await.expect("create");
-    let pending = created.pending_initial.expect("deferred turn");
-
-    service.run_pending_turn(pending).await.expect("run");
+    command.defer_initial_turn = false;
+    service.create_session(command).await.expect("create");
 
     let (backlog, mut live) = subscription.into_parts();
     assert!(backlog.is_empty());

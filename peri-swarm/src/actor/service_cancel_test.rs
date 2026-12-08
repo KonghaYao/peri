@@ -54,8 +54,12 @@ async fn cancel_sends_acp_notification_and_the_terminal_settles_pending_approval
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(accepted.outcome.disposition, Disposition::Inserted);
-    assert!(accepted.pending_turn.is_none());
+    assert_eq!(accepted.disposition, Disposition::Inserted);
+    assert_eq!(
+        fixture.handoff.pending(),
+        0,
+        "a cancel does not open a turn"
+    );
     let turn = fixture
         .store
         .swarm_get_turn(LOGICAL_ID, "turn_1")
@@ -145,7 +149,7 @@ async fn a_failed_cancel_redelivery_reports_the_existing_receipt() {
     )
     .await
     .expect("delivered cancel is accepted");
-    assert_eq!(accepted.outcome.disposition, Disposition::Inserted);
+    assert_eq!(accepted.disposition, Disposition::Inserted);
     assert!(bounded(fixture.server.recv(), "first session/cancel")
         .await
         .is_some());
@@ -207,7 +211,7 @@ async fn a_failed_cancel_redelivery_reports_the_existing_receipt() {
     )
     .await
     .expect("delivered cancel is accepted");
-    assert_eq!(accepted.outcome.disposition, Disposition::Inserted);
+    assert_eq!(accepted.disposition, Disposition::Inserted);
     assert!(bounded(fixture.server.recv(), "first session/cancel")
         .await
         .is_some());
@@ -219,7 +223,7 @@ async fn a_failed_cancel_redelivery_reports_the_existing_receipt() {
     )
     .await
     .expect("replay");
-    assert_eq!(replay.outcome.disposition, Disposition::Existing);
+    assert_eq!(replay.disposition, Disposition::Existing);
     assert!(
         bounded(fixture.server.recv(), "re-delivered session/cancel")
             .await
@@ -256,7 +260,7 @@ async fn a_timed_out_cancel_is_delivered_again_on_the_same_key_without_new_items
     )
     .await
     .expect("delivered cancel is accepted");
-    assert_eq!(accepted.outcome.disposition, Disposition::Inserted);
+    assert_eq!(accepted.disposition, Disposition::Inserted);
     let first = bounded(fixture.server.recv(), "first session/cancel")
         .await
         .expect("notification");
@@ -286,7 +290,7 @@ async fn a_timed_out_cancel_is_delivered_again_on_the_same_key_without_new_items
     )
     .await
     .expect("replay");
-    assert_eq!(replay.outcome.disposition, Disposition::Existing);
+    assert_eq!(replay.disposition, Disposition::Existing);
     let second = bounded(fixture.server.recv(), "re-delivered session/cancel")
         .await
         .expect("notification");
@@ -314,7 +318,7 @@ async fn a_timed_out_cancel_is_delivered_again_on_the_same_key_without_new_items
     )
     .await
     .expect("replay");
-    assert_eq!(replay.outcome.disposition, Disposition::Existing);
+    assert_eq!(replay.disposition, Disposition::Existing);
     let quiet = tokio::time::timeout(Duration::from_millis(100), fixture.server.recv()).await;
     assert!(
         quiet.is_err(),

@@ -18,8 +18,8 @@ use crate::domain::{
 };
 
 use super::{
-    AcceptedInput, ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
-    PendingTurn, SessionUpdateCommand,
+    ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
+    SessionUpdateCommand,
 };
 
 /// Live facts an executor holds that a session row cannot show.
@@ -81,10 +81,7 @@ pub trait SessionCommands: Send + Sync {
         &self,
         id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<AcceptedInput, SwarmError>;
-
-    /// Execute a turn this executor accepted.
-    async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError>;
+    ) -> Result<InputOutcome, SwarmError>;
 
     async fn respond_required_action(
         &self,
@@ -110,19 +107,13 @@ pub trait SessionCommands: Send + Sync {
     /// host is reported as `None` rather than failing the page.
     async fn live_overlay(&self, id: &LogicalId) -> Result<Option<SessionOverlay>, SwarmError>;
 
-    /// Accept and execute in one call, the same convenience the public port
-    /// offers. Production callers use the split form so `202` never waits.
+    /// Accept and wait for the turn terminal in a local executor. A remote
+    /// dispatcher returns once the command is handed to its actor.
     async fn submit_input(
         &self,
         id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<InputOutcome, SwarmError> {
-        let accepted = self.accept_input(id, submission).await?;
-        if let Some(pending) = accepted.pending_turn {
-            self.run_pending_turn(pending).await?;
-        }
-        Ok(accepted.outcome)
-    }
+    ) -> Result<InputOutcome, SwarmError>;
 }
 
 /// Handles are the unit of storage in [`super::ProductionSwarmService`]; this
@@ -192,12 +183,16 @@ impl<T: SessionCommands + ?Sized> SessionCommands for Arc<T> {
         &self,
         id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<AcceptedInput, SwarmError> {
+    ) -> Result<InputOutcome, SwarmError> {
         (**self).accept_input(id, submission).await
     }
 
-    async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError> {
-        (**self).run_pending_turn(pending).await
+    async fn submit_input(
+        &self,
+        id: &LogicalId,
+        submission: InputSubmission,
+    ) -> Result<InputOutcome, SwarmError> {
+        (**self).submit_input(id, submission).await
     }
 
     async fn respond_required_action(

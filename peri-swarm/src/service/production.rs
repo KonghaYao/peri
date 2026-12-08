@@ -11,10 +11,10 @@ use async_trait::async_trait;
 
 use crate::domain::{
     AgentMetrics, EnvironmentFilePage, EnvironmentFileRequest, EnvironmentFilesWindow,
-    EnvironmentPage, EnvironmentsWindow, EventCursor, InputSubmission, ItemPage, ItemsWindow,
-    LogicalId, MetricsWindow, OfficialEnvironment, OfficialEnvironmentFile, OfficialSubagent,
-    OfficialTurn, SessionPage, SessionState, SessionStatus, SessionView, SessionsWindow,
-    SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
+    EnvironmentPage, EnvironmentsWindow, EventCursor, InputOutcome, InputSubmission, ItemPage,
+    ItemsWindow, LogicalId, MetricsWindow, OfficialEnvironment, OfficialEnvironmentFile,
+    OfficialSubagent, OfficialTurn, SessionPage, SessionState, SessionStatus, SessionView,
+    SessionsWindow, SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
 };
 use crate::sandbox::SandboxClient;
 use crate::service::{environments, usage};
@@ -22,8 +22,8 @@ use crate::store::{store_failure, SwarmStore};
 
 use super::session_port::SessionCommands;
 use super::{
-    AcceptedInput, ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
-    PendingTurn, SessionUpdateCommand, SwarmService,
+    ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
+    SessionUpdateCommand, SwarmService,
 };
 
 /// One production service for HTTP and Automation.
@@ -190,12 +190,16 @@ impl<C: SessionCommands + 'static> SwarmService for ProductionSwarmService<C> {
         &self,
         logical_id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<AcceptedInput, SwarmError> {
+    ) -> Result<InputOutcome, SwarmError> {
         self.commands.accept_input(logical_id, submission).await
     }
 
-    async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError> {
-        self.commands.run_pending_turn(pending).await
+    async fn submit_input(
+        &self,
+        logical_id: &LogicalId,
+        submission: InputSubmission,
+    ) -> Result<InputOutcome, SwarmError> {
+        self.commands.submit_input(logical_id, submission).await
     }
 
     async fn list_items(

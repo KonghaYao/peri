@@ -9,46 +9,29 @@ async fn concurrent_turn_inputs_cannot_both_write_receipts_while_idle() {
     let mut second = steer_submission("second", "two");
     second.mode = InputMode::Turn;
 
-    // 卡住首条 user item 的写入；此时 receipt 已写，但 turn 尚未被 item 占住。
-    let seq_guard = fixture.log.lock_seq_for_test().await;
-    let first_accept = fixture.service.accept_input(&id, first.clone());
-    tokio::pin!(first_accept);
-    assert!(futures::poll!(&mut first_accept).is_pending());
-    assert!(fixture
-        .store
-        .swarm_get_input(LOGICAL_ID, &first.input_id)
-        .await
-        .unwrap()
-        .is_some());
-    assert!(!fixture.log.has_open_turn());
-
-    let second_accept = fixture.service.accept_input(&id, second.clone());
-    tokio::pin!(second_accept);
-    assert!(futures::poll!(&mut second_accept).is_pending());
-    assert_unwritten(&fixture.store, &second.input_id).await;
-    drop(seq_guard);
-
-    let pending = bounded(first_accept, "first acceptance must not deadlock")
-        .await
-        .expect("first input accepted")
-        .pending_turn
-        .expect("first input gets the pending turn");
-    let error = bounded(second_accept, "second acceptance must not deadlock")
-        .await
-        .expect_err("a pending turn blocks a competing opener");
+    // Two concurrent openers: the admission lets exactly one commit the
+    // receipt + item + reservation. The other observes the open turn.
+    let (first_result, second_result) = tokio::join!(
+        fixture.service.accept_input(&id, first.clone()),
+        fixture.service.accept_input(&id, second.clone())
+    );
+    first_result.expect("first input accepted");
+    let error = second_result.expect_err("a pending turn blocks a competing opener");
     assert_eq!(error.code(), ErrorCode::TurnInProgress);
+    let pending = crate::domain::turn_id_for_input(&first.input_id);
+    assert!(fixture.log.has_open_turn());
     assert_unwritten(&fixture.store, &second.input_id).await;
     assert_written(&fixture.store, &first).await;
 
-    open_turn(&fixture.runtime, "req-1", &pending.turn_id).await;
+    open_turn(&fixture.runtime, "req-1", &pending).await;
     close_first_turn(&fixture.runtime).await;
     let retried = fixture
         .service
         .accept_input(&id, second.clone())
         .await
         .unwrap();
-    assert_eq!(retried.outcome.disposition, Disposition::Inserted);
-    assert!(retried.pending_turn.is_some());
+    assert_eq!(retried.disposition, Disposition::Inserted);
+    assert_eq!(fixture.handoff.pending(), 2);
     assert_written(&fixture.store, &second).await;
 }
 
@@ -110,16 +93,17 @@ async fn a_failed_reservation_replays_as_503_and_a_new_key_runs_once() {
     // A new key is accepted and executes exactly once.
     let mut fresh = steer_submission("after-reserve-failure", "second attempt");
     fresh.mode = InputMode::Turn;
+    let fresh_turn = crate::domain::turn_id_for_input(&fresh.input_id);
     let accepted = fixture
         .service
         .accept_input(&id, fresh)
         .await
         .expect("a new key is accepted");
-    assert_eq!(accepted.outcome.disposition, Disposition::Inserted);
-    let pending = accepted.pending_turn.expect("a new key opens a turn");
-    let new_turn = pending.turn_id.clone();
-    let service = Arc::clone(&fixture.service);
-    let running = tokio::spawn(async move { service.run_pending_turn(pending).await });
+    assert_eq!(accepted.disposition, Disposition::Inserted);
+    let new_turn = fresh_turn;
+    assert_eq!(fixture.handoff.pending(), 1);
+    let handoff = Arc::clone(&fixture.handoff);
+    let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
     let (prompt, params) = host_request(&fixture.server, "session/prompt").await;
     let request_id = params["requestId"]
         .as_str()

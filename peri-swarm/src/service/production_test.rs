@@ -20,15 +20,16 @@ use serde_json::json;
 use tokio::sync::broadcast;
 
 use crate::domain::{
-    ApprovalDecision, EventCursor, InputSubmission, ItemOrder, ItemPage, ItemsWindow, LogicalId,
-    OfficialSubagent, OfficialTurn, SandboxState, SandboxView, SessionState, SessionStatus,
-    SessionView, SessionsWindow, SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
+    ApprovalDecision, EventCursor, InputOutcome, InputSubmission, ItemOrder, ItemPage, ItemsWindow,
+    LogicalId, OfficialSubagent, OfficialTurn, SandboxState, SandboxView, SessionState,
+    SessionStatus, SessionView, SessionsWindow, SubagentPage, SubagentsWindow, SwarmError,
+    TurnPage, TurnsWindow,
 };
 use crate::sandbox::{SandboxClient, SandboxClientConfig};
 use crate::service::session_port::{SessionCommands, SessionOverlay};
 use crate::service::{
-    project_session, AcceptedInput, ApprovalReceipt, CreateSessionCommand, CreateSessionResult,
-    EventSubscription, PendingTurn, ProductionSwarmService, SessionUpdateCommand, SwarmService,
+    project_session, ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
+    ProductionSwarmService, SessionUpdateCommand, SwarmService,
 };
 use crate::store::{MemorySwarmStore, SwarmSessionRow, SwarmStore};
 
@@ -168,13 +169,17 @@ impl SessionCommands for Recording {
         &self,
         _id: &LogicalId,
         _submission: InputSubmission,
-    ) -> Result<AcceptedInput, SwarmError> {
+    ) -> Result<InputOutcome, SwarmError> {
         self.record("accept_input");
         Err(unused())
     }
 
-    async fn run_pending_turn(&self, _pending: PendingTurn) -> Result<(), SwarmError> {
-        self.record("run_pending_turn");
+    async fn submit_input(
+        &self,
+        _id: &LogicalId,
+        _submission: InputSubmission,
+    ) -> Result<InputOutcome, SwarmError> {
+        self.record("submit_input");
         Err(unused())
     }
 

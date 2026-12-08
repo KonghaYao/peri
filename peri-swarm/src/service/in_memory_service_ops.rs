@@ -789,18 +789,15 @@ impl InMemorySwarmService {
         Ok(())
     }
 
-    /// Persist the create's initial input and either run it or defer it.
-    ///
-    /// The user item is written exactly once in both modes. A deferred turn
-    /// carries the `turn_id` derived from that item, so running it later opens
-    /// the same turn the synchronous path would and cannot duplicate the input.
+    /// Persist the create's initial input and either run it or leave it
+    /// accepted-but-not-started. The fake never returns an execution handle.
     pub(super) async fn accept_initial_turn(
         &self,
         logical_id: &LogicalId,
         text: &str,
         input_id: Option<&str>,
         defer: bool,
-    ) -> Result<Option<PendingTurn>, SwarmError> {
+    ) -> Result<(), SwarmError> {
         let (_, item_id) = match input_id {
             Some(input_id) => {
                 let submission = InputSubmission {
@@ -822,7 +819,7 @@ impl InMemorySwarmService {
                     if existing.fingerprint != fingerprint {
                         return Err(SwarmError::input_conflict(input_id));
                     }
-                    return Ok(None);
+                    return Ok(());
                 }
                 let receipt = SwarmInputRow {
                     logical_id: logical_id.as_str().to_owned(),
@@ -837,7 +834,7 @@ impl InMemorySwarmService {
                         if existing.fingerprint != fingerprint {
                             return Err(SwarmError::input_conflict(input_id));
                         }
-                        return Ok(None);
+                        return Ok(());
                     }
                     Err(error) => {
                         tracing::warn!(error = %error, "swarm input receipt write failed");
@@ -850,17 +847,11 @@ impl InMemorySwarmService {
             None => self.record_user_input(logical_id, None, text).await?,
         };
         let turn_id = turn_id_for_item(&item_id);
-        if defer {
-            return Ok(Some(PendingTurn {
-                logical_id: logical_id.clone(),
-                text: text.to_owned(),
-                turn_id,
-                input_id: input_id.map(str::to_owned),
-                vault_hold: None,
-            }));
+        if defer && self.config.turn_policy == super::TurnPolicy::Deferred {
+            return Ok(());
         }
         self.run_turn(logical_id, text, &turn_id).await?;
-        Ok(None)
+        Ok(())
     }
 
     /// Backlog for a subscription. A tail subscription has no backlog and is

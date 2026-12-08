@@ -183,6 +183,20 @@ pub(super) const UPSERT_TURN_SQL: &str = "INSERT INTO swarm_turns
         usage_json = COALESCE(excluded.usage_json, swarm_turns.usage_json),
         subagent_id = excluded.subagent_id";
 
+/// Registration is insert-only: the first acceptance owns the turn row and a
+/// replay must observe it instead of replacing its status.
+pub(super) const RESERVE_TURN_SQL: &str = "INSERT INTO swarm_turns
+    (logical_id, turn_id, status, created_at, started_at, completed_at,
+     error_json, usage_json, subagent_id)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    ON CONFLICT (logical_id, turn_id) DO NOTHING";
+
+/// The single `queued → in_progress` claim. A runner that affects zero rows
+/// lost the race or found a terminal and must not prompt.
+pub(super) const CLAIM_TURN_SQL: &str = "UPDATE swarm_turns
+    SET status = 'in_progress', started_at = $3
+    WHERE logical_id = $1 AND turn_id = $2 AND status = 'queued'";
+
 /// Usage-only turn write. An observation touches `usage_json` and nothing
 /// else: a late `usage_update` must neither revive a terminal row nor replace
 /// the usage the terminal write recorded. A missing row is created open so a

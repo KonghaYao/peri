@@ -3,6 +3,7 @@
 //! Child module of `memory_test.rs`; shares its fixtures.
 
 use super::*;
+use crate::store::{TurnClaim, TurnReservation};
 
 #[tokio::test]
 async fn turn_page_is_ordered_and_after_is_exclusive_in_both_orders() {
@@ -137,4 +138,103 @@ async fn close_open_turns_only_touches_non_terminal_rows() {
         .expect("turn");
     assert_eq!(done.status, TurnStatus::Completed);
     assert_eq!(done.completed_at, Some(11));
+}
+
+#[tokio::test]
+async fn turn_reservation_is_insert_only_and_claim_is_a_single_winner() {
+    let store = MemorySwarmStore::new();
+    store
+        .swarm_upsert_session(session_row("agent-r", "/tmp"))
+        .await
+        .expect("session");
+
+    let reservation = turn_row("agent-r", "turn-1", 10, TurnStatus::Queued);
+    assert_eq!(
+        store
+            .swarm_reserve_turn(reservation.clone())
+            .await
+            .expect("reserve"),
+        TurnReservation::Inserted
+    );
+    // A replay must not overwrite the row the first acceptance owns.
+    let mut replay = turn_row("agent-r", "turn-1", 99, TurnStatus::Queued);
+    replay.started_at = Some(99);
+    assert_eq!(
+        store.swarm_reserve_turn(replay).await.expect("replay"),
+        TurnReservation::Existing(TurnStatus::Queued)
+    );
+    let stored = store
+        .swarm_get_turn("agent-r", "turn-1")
+        .await
+        .expect("get")
+        .expect("turn");
+    assert_eq!(stored.created_at, 10);
+
+    assert_eq!(
+        store
+            .swarm_claim_turn("agent-r", "turn-1", 11)
+            .await
+            .expect("claim"),
+        TurnClaim::Claimed
+    );
+    let stored = store
+        .swarm_get_turn("agent-r", "turn-1")
+        .await
+        .expect("get")
+        .expect("turn");
+    assert_eq!(stored.status, TurnStatus::InProgress);
+    assert_eq!(stored.started_at, Some(11));
+
+    // Exactly one runner wins the CAS.
+    assert_eq!(
+        store
+            .swarm_claim_turn("agent-r", "turn-1", 12)
+            .await
+            .expect("second claim"),
+        TurnClaim::AlreadyRunning
+    );
+    assert_eq!(
+        store
+            .swarm_claim_turn("agent-r", "missing", 12)
+            .await
+            .expect("missing"),
+        TurnClaim::Missing
+    );
+
+    store
+        .swarm_upsert_turn(turn_row("agent-r", "turn-1", 10, TurnStatus::Completed))
+        .await
+        .expect("terminal");
+    assert_eq!(
+        store
+            .swarm_claim_turn("agent-r", "turn-1", 13)
+            .await
+            .expect("terminal claim"),
+        TurnClaim::Finished(TurnStatus::Completed)
+    );
+}
+
+#[tokio::test]
+async fn a_reservation_never_replaces_a_terminal_row() {
+    let store = MemorySwarmStore::new();
+    store
+        .swarm_upsert_turn(turn_row("agent-t", "turn-1", 10, TurnStatus::Completed))
+        .await
+        .expect("terminal");
+    assert_eq!(
+        store
+            .swarm_reserve_turn(turn_row("agent-t", "turn-1", 20, TurnStatus::Queued))
+            .await
+            .expect("reserve"),
+        TurnReservation::Existing(TurnStatus::Completed)
+    );
+    assert_eq!(
+        store
+            .swarm_get_turn("agent-t", "turn-1")
+            .await
+            .expect("get")
+            .expect("turn")
+            .status,
+        TurnStatus::Completed
+    );
 }

@@ -93,14 +93,13 @@ pub struct CreateSessionCommand {
     /// generates it before routing to the actor so a retried create addresses
     /// the same identity; `None` keeps the S4 behavior (service generates one).
     pub root_session_id: Option<String>,
-    /// Internal `stream:true` switch: record the initial input and return its
-    /// turn as [`CreateSessionResult::pending_initial`] instead of executing it
-    /// before the response. Every other create runs the first turn inside
-    /// `create_session`, so its errors surface as the HTTP status.
+    /// Internal `stream:true` switch: record and hand off the initial input,
+    /// then answer without waiting for the turn. Every other create waits for
+    /// the first turn's terminal, so its errors surface as the HTTP status.
     ///
-    /// The service still owns acceptance: the user item is persisted here, and
-    /// the deferred [`PendingTurn`] reuses its `turn_id`, so running it later
-    /// cannot duplicate the input.
+    /// Both modes write the same receipt (`initial:<rootSessionId>` for a
+    /// create without a caller key), deterministic user item and queued turn
+    /// reservation; only the wait differs.
     pub defer_initial_turn: bool,
 }
 
@@ -205,14 +204,6 @@ impl SessionUpdateCommand {
 pub struct CreateSessionResult {
     pub session: SessionView,
     pub created: bool,
-    /// First turn deferred by [`CreateSessionCommand::defer_initial_turn`].
-    ///
-    /// Never serialized: the actor runs it locally after answering the action,
-    /// and the gateway envelope must not carry execution state across the
-    /// process boundary. An in-process caller (the HTTP handler on the fake)
-    /// consumes it to run the turn after returning the SSE response.
-    #[serde(skip)]
-    pub pending_initial: Option<PendingTurn>,
 }
 
 /// A live SSE subscription: persisted backlog first, then broadcast events.
@@ -259,44 +250,6 @@ impl EventSubscription {
     #[must_use]
     pub fn backlog(&self) -> &[StreamEvent] {
         &self.backlog
-    }
-}
-
-/// A turn that became due during acceptance.
-///
-/// `turn_id` is derived from the persisted user item (see
-/// [`crate::domain::turn_id_for_item`]); it must be reused by replay, so it is
-/// carried here instead of being minted when the execution starts.
-#[derive(Clone, Debug)]
-pub struct PendingTurn {
-    pub logical_id: LogicalId,
-    pub text: String,
-    pub turn_id: String,
-    /// Receipt this turn executes, when the input carried one. Used to advance
-    /// `swarm_inputs.state` to `handed_off`/`failed`; `None` for a create whose
-    /// initial input has no idempotency key.
-    pub input_id: Option<String>,
-    pub(crate) vault_hold: Option<Arc<crate::actor::vault_mount::VaultHold>>,
-}
-
-/// Result of the durable half of `POST /events`.
-///
-/// `outcome` is safe to return with `202`; `pending_turn` is the work the caller
-/// may run after responding. The HTTP layer spawns it, so the response no longer
-/// waits for the turn terminal.
-#[derive(Clone, Debug)]
-pub struct AcceptedInput {
-    pub outcome: InputOutcome,
-    pub pending_turn: Option<PendingTurn>,
-}
-
-impl AcceptedInput {
-    #[must_use]
-    pub fn settled(outcome: InputOutcome) -> Self {
-        Self {
-            outcome,
-            pending_turn: None,
-        }
     }
 }
 
@@ -623,10 +576,10 @@ pub(crate) async fn project_session_with_error(
 pub trait SwarmService: Send + Sync {
     /// Create or reuse the session.
     ///
-    /// With [`CreateSessionCommand::defer_initial_turn`] the initial user item
-    /// is persisted but its turn is returned as
-    /// [`CreateSessionResult::pending_initial`] for the caller to run through
-    /// [`SwarmService::run_pending_turn`].
+    /// [`CreateSessionCommand::defer_initial_turn`] still writes the receipt,
+    /// user item and turn reservation; only the caller's wait differs. The
+    /// first turn is owned by the executor's managed handoff and is never
+    /// returned across the port.
     async fn create_session(
         &self,
         command: CreateSessionCommand,
@@ -691,32 +644,26 @@ pub trait SwarmService: Send + Sync {
     /// restarts and never counts a replayed `usage_update` twice.
     async fn agent_metrics(&self, window: MetricsWindow) -> Result<AgentMetrics, SwarmError>;
 
-    /// Durably accept one input: idempotency resolution, receipt write, and the
-    /// user item. The returned [`AcceptedInput::pending_turn`] is the execution
-    /// the caller runs **after** the `202`.
+    /// Durably accept one input: idempotency resolution, receipt write, the
+    /// user item, and the turn reservation.
+    ///
+    /// The response is a receipt: execution belongs to the session executor's
+    /// managed turn task, which the port never exposes. A same-key replay
+    /// returns the original outcome without executing or appending a second
+    /// item.
     async fn accept_input(
         &self,
         logical_id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<AcceptedInput, SwarmError>;
+    ) -> Result<InputOutcome, SwarmError>;
 
-    /// Execute a turn previously accepted by [`SwarmService::accept_input`].
-    async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError>;
-
-    /// Accept and execute in one call. Tests and internal callers use this;
-    /// the HTTP layer uses [`SwarmService::accept_input`] plus a spawned
-    /// [`SwarmService::run_pending_turn`] so `202` never waits for a terminal.
+    /// Accept and wait for the turn terminal (Mini), or return once the input
+    /// is handed off when the implementation is a remote dispatcher.
     async fn submit_input(
         &self,
         logical_id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<InputOutcome, SwarmError> {
-        let accepted = self.accept_input(logical_id, submission).await?;
-        if let Some(pending) = accepted.pending_turn {
-            self.run_pending_turn(pending).await?;
-        }
-        Ok(accepted.outcome)
-    }
+    ) -> Result<InputOutcome, SwarmError>;
 
     async fn list_items(
         &self,

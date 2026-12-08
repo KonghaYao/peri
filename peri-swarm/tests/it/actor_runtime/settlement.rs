@@ -37,7 +37,7 @@ async fn a_failed_session_projects_its_latest_turn_error() {
     let service = ProductionSwarmService::with_commands(
         store.clone(),
         None,
-        AcpSwarmService::new(store, ActorServiceConfig::default()),
+        AcpSwarmService::new(store, ActorServiceConfig::default()).defer_turn_execution(),
     );
     let view = service.retrieve_session(&logical).await.expect("retrieve");
     assert_eq!(view.status, SessionStatus::Failed);

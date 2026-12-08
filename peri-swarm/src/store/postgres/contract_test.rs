@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::domain::{
     EnvironmentKind, EnvironmentRef, ItemOrder, SessionState, TurnStatus, TurnsWindow,
 };
-use crate::store::{StoreError, SwarmSessionUpdate, SwarmStore};
+use crate::store::{StoreError, SwarmSessionUpdate, SwarmStore, TurnClaim, TurnReservation};
 
 use super::test_fixture::{binding, input, item, now, session, turn, TestSchema};
 
@@ -279,6 +279,78 @@ async fn concurrent_appends_leave_one_row_and_a_conflict() {
 }
 
 // ── turns, bindings, hosted sessions ────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn turn_reservation_is_insert_only_and_claim_is_a_single_winner() {
+    let Some(fixture) = TestSchema::create().await else {
+        return;
+    };
+    let store = fixture.store().await;
+    store
+        .swarm_upsert_session(session("logical-1", "/workspace/a"))
+        .await
+        .expect("seed");
+
+    let reservation = turn("logical-1", "turn-1", TurnStatus::Queued, 100);
+    assert_eq!(
+        store
+            .swarm_reserve_turn(reservation.clone())
+            .await
+            .expect("reserve"),
+        TurnReservation::Inserted
+    );
+    assert_eq!(
+        store
+            .swarm_reserve_turn(turn("logical-1", "turn-1", TurnStatus::Queued, 999))
+            .await
+            .expect("replay"),
+        TurnReservation::Existing(TurnStatus::Queued)
+    );
+    assert_eq!(
+        store
+            .swarm_get_turn("logical-1", "turn-1")
+            .await
+            .expect("read")
+            .expect("row")
+            .created_at,
+        100,
+        "the first reservation owns created_at"
+    );
+
+    assert_eq!(
+        store
+            .swarm_claim_turn("logical-1", "turn-1", 101)
+            .await
+            .expect("claim"),
+        TurnClaim::Claimed
+    );
+    assert_eq!(
+        store
+            .swarm_claim_turn("logical-1", "turn-1", 102)
+            .await
+            .expect("second claim"),
+        TurnClaim::AlreadyRunning
+    );
+    assert_eq!(
+        store
+            .swarm_claim_turn("logical-1", "missing", 102)
+            .await
+            .expect("missing"),
+        TurnClaim::Missing
+    );
+    store
+        .swarm_upsert_turn(turn("logical-1", "turn-1", TurnStatus::Completed, 100))
+        .await
+        .expect("terminal");
+    assert_eq!(
+        store
+            .swarm_claim_turn("logical-1", "turn-1", 103)
+            .await
+            .expect("terminal claim"),
+        TurnClaim::Finished(TurnStatus::Completed)
+    );
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]

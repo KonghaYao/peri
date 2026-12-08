@@ -80,6 +80,30 @@ pub enum InputPut {
     Existing(SwarmInputRow),
 }
 
+/// Outcome of `swarm_reserve_turn` (`INSERT ... ON CONFLICT DO NOTHING`).
+///
+/// The reservation is the durable registration of an accepted turn. Only the
+/// first writer inserts it; a replay observes the row the first acceptance
+/// wrote and must never hand the turn off a second time.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TurnReservation {
+    Inserted,
+    Existing(TurnStatus),
+}
+
+/// Outcome of the `queued → in_progress` compare-and-set.
+///
+/// Exactly one runner may observe [`TurnClaim::Claimed`]. Anything else means
+/// this runner lost the race or the turn already reached a terminal, so it must
+/// exit without prompting or writing another terminal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TurnClaim {
+    Claimed,
+    AlreadyRunning,
+    Finished(TurnStatus),
+    Missing,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SwarmSessionRow {
     pub logical_id: String,
@@ -569,6 +593,52 @@ pub trait SwarmStore: Send + Sync {
     /// keeping the opening `created_at`. A `None` usage keeps the stored value:
     /// a later write cannot erase usage an earlier observation persisted.
     async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError>;
+
+    /// Register an accepted turn exactly once (`INSERT ... ON CONFLICT DO NOTHING`).
+    ///
+    /// Production stores implement this atomically. The default built from
+    /// `get` + `upsert` exists only for test doubles; it is not a substitute for
+    /// the conflict clause.
+    async fn swarm_reserve_turn(&self, row: SwarmTurnRow) -> Result<TurnReservation, StoreError> {
+        if let Some(existing) = self.swarm_get_turn(&row.logical_id, &row.turn_id).await? {
+            return Ok(TurnReservation::Existing(existing.status));
+        }
+        self.swarm_upsert_turn(row).await?;
+        Ok(TurnReservation::Inserted)
+    }
+
+    /// Claim a reserved turn (`queued → in_progress`) exactly once.
+    ///
+    /// Production stores use a single conditional `UPDATE`; the default keeps
+    /// test doubles on the same observable contract.
+    async fn swarm_claim_turn(
+        &self,
+        logical_id: &str,
+        turn_id: &str,
+        started_at: i64,
+    ) -> Result<TurnClaim, StoreError> {
+        let Some(existing) = self.swarm_get_turn(logical_id, turn_id).await? else {
+            return Ok(TurnClaim::Missing);
+        };
+        match existing.status {
+            TurnStatus::Queued => {}
+            TurnStatus::InProgress | TurnStatus::Waiting => return Ok(TurnClaim::AlreadyRunning),
+            status => return Ok(TurnClaim::Finished(status)),
+        }
+        self.swarm_upsert_turn(SwarmTurnRow {
+            logical_id: logical_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            status: TurnStatus::InProgress,
+            created_at: existing.created_at,
+            started_at: Some(started_at),
+            completed_at: None,
+            error: None,
+            usage: None,
+            subagent_id: None,
+        })
+        .await?;
+        Ok(TurnClaim::Claimed)
+    }
     /// Record the open turn's cumulative usage without changing any other
     /// column.
     ///

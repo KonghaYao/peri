@@ -26,14 +26,14 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use peri_swarm::config::{SwarmConfig, API_KEY_ENV, WORKSPACE_ROOT_ENV};
 use peri_swarm::domain::{
-    AgentMetrics, ApprovalDecision, EventCursor, InputSubmission, ItemPage, ItemsWindow, LogicalId,
-    MetricsWindow, OfficialSubagent, OfficialTurn, SessionPage, SessionView, SessionsWindow,
-    SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
+    AgentMetrics, ApprovalDecision, EventCursor, InputOutcome, InputSubmission, ItemPage,
+    ItemsWindow, LogicalId, MetricsWindow, OfficialSubagent, OfficialTurn, SessionPage,
+    SessionView, SessionsWindow, SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
 };
 use peri_swarm::http::{build_router, AppState};
 use peri_swarm::service::{
-    AcceptedInput, ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
-    InMemorySwarmService, PendingTurn, ServiceConfig, SessionUpdateCommand, SwarmService,
+    ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
+    InMemorySwarmService, ServiceConfig, SessionUpdateCommand, SwarmService,
 };
 use tokio::sync::broadcast;
 use tower::ServiceExt as _;
@@ -136,12 +136,16 @@ impl SwarmService for ClosedStreamProxy {
         &self,
         logical_id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<AcceptedInput, SwarmError> {
+    ) -> Result<InputOutcome, SwarmError> {
         self.inner.accept_input(logical_id, submission).await
     }
 
-    async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError> {
-        self.inner.run_pending_turn(pending).await
+    async fn submit_input(
+        &self,
+        logical_id: &LogicalId,
+        submission: InputSubmission,
+    ) -> Result<InputOutcome, SwarmError> {
+        self.inner.submit_input(logical_id, submission).await
     }
 
     async fn list_items(

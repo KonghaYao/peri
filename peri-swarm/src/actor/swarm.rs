@@ -43,9 +43,7 @@ use crate::domain::{
     SwarmError, TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameWriter;
-use crate::service::{
-    ApprovalReceipt, EventSubscription, PendingTurn, SessionCommands, SessionOverlay,
-};
+use crate::service::{ApprovalReceipt, EventSubscription, SessionCommands, SessionOverlay};
 
 mod session_actions;
 pub use session_actions::{Create, Delete, Get, Update};
@@ -112,6 +110,30 @@ pub struct SwarmActor {
     recovery: Mutex<Option<RecoverySnapshot>>,
 }
 
+/// 集群执行移交：先取得 actor 保活，再把 turn 交给 `wait_until`。
+///
+/// `wait_until` 的 future 在 action reply 之后开始执行；同步首轮不能等待它，
+/// 因此 [`TurnHandoff::run`] 直接内联执行（action future 不随网关连接取消）。
+struct RivetHandoff {
+    ctx: Ctx<SwarmActor>,
+}
+
+#[async_trait::async_trait]
+impl crate::actor::service::handoff::TurnHandoff for RivetHandoff {
+    fn hand_off(&self, job: crate::actor::service::turn_job::TurnJob) {
+        // 在 action 返回前取得保活，消除受理结束到 turn 首次被 poll 的窗口。
+        let awake = self.ctx.keep_awake_region();
+        self.ctx.wait_until(async move {
+            let _awake = awake;
+            job.run().await;
+        });
+    }
+
+    async fn run(&self, job: crate::actor::service::turn_job::TurnJob) -> Result<(), SwarmError> {
+        job.run_inline().await
+    }
+}
+
 impl SwarmActor {
     #[must_use]
     pub fn logical_id(&self) -> &LogicalId {
@@ -149,18 +171,6 @@ impl SwarmActor {
             ));
         }
         Ok(parsed)
-    }
-
-    fn schedule_turn(&self, ctx: &Ctx<Self>, pending: PendingTurn) {
-        // 在 action 返回前取得保活，消除受理结束到后台 turn 首次被 poll 的窗口。
-        let awake = ctx.keep_awake_region();
-        let service = Arc::clone(&self.service);
-        ctx.wait_until(async move {
-            let _awake = awake;
-            if let Err(error) = service.run_pending_turn(pending).await {
-                tracing::warn!(error = %error, "accepted swarm turn failed to run");
-            }
-        });
     }
 
     fn info(&self) -> InfoOutput {
@@ -276,6 +286,7 @@ impl Actor for SwarmActor {
             deployment
                 .session_factory()
                 .executor(logical_id.clone())
+                .with_turn_handoff(Arc::new(RivetHandoff { ctx: ctx.clone() }))
                 .with_actor_stop(ctx.abort_signal()),
         );
         Ok(Self {
@@ -617,19 +628,15 @@ impl Handler<Submit> for SwarmActor {
             plugin_selections: action.plugin_selections,
             original_draft: action.original_draft,
         };
-        // Acceptance is the durable half: receipt, user item, and turn
-        // reservation. The turn itself runs out-of-band so the action can
-        // answer `202` without waiting for the terminal.
-        let accepted = ctx
+        // Acceptance is the durable half: receipt, user item, turn reservation
+        // and the handoff to the actor-owned executor. The action answers as
+        // soon as the commit and registration are complete, without waiting for
+        // the model.
+        match ctx
             .keep_awake(self.service.accept_input(&logical_id, submission))
-            .await;
-        match accepted {
-            Ok(accepted) => {
-                if let Some(pending) = accepted.pending_turn {
-                    self.schedule_turn(&ctx, pending);
-                }
-                Ok(envelope(Ok(accepted.outcome)))
-            }
+            .await
+        {
+            Ok(outcome) => Ok(envelope(Ok(outcome))),
             Err(error) => Ok(envelope(Err(error))),
         }
     }

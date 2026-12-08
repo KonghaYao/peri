@@ -24,7 +24,7 @@
 //! therefore enforced here — the running turn holds the slot, a new turn needs
 //! the slot to be empty, and cancel waits for the slot to leave its turn.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -40,21 +40,27 @@ use uuid::Uuid;
 
 mod activation;
 mod api;
+mod commit;
 mod create;
 mod directory;
 mod errors;
 mod factory;
+pub(crate) mod handoff;
 mod host;
 mod lifecycle;
+pub(crate) mod turn_job;
 mod turns;
 mod vault_sessions;
 
 use errors::*;
 
 use activation::Activation;
+use commit::{CommitJob, InflightGuard, PreparedInput};
+use handoff::{LocalHandoff, ManagedTasks, TurnHandoff};
 
 pub use directory::LocalSessionDirectory;
 pub use factory::SessionFactory;
+pub use handoff::ManualHandoff;
 pub(crate) use lifecycle::settle_ownerless_sessions;
 
 use super::reader::{
@@ -77,12 +83,12 @@ use crate::domain::{
 use crate::sandbox::{SandboxClient, SandboxMcpBinding};
 use crate::service::official_items::item_page;
 use crate::service::{
-    AcceptedInput, CreateSessionCommand, CreateSessionResult, EventSubscription, PendingTurn,
-    SessionCommands, SessionUpdateCommand,
+    CreateSessionCommand, CreateSessionResult, EventSubscription, SessionCommands,
+    SessionUpdateCommand,
 };
 use crate::store::{
     store_failure, InputPut, SwarmBindingRow, SwarmInputRow, SwarmSessionPatch, SwarmSessionRow,
-    SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
+    SwarmSessionUpdate, SwarmStore, SwarmTurnRow, TurnClaim, TurnReservation,
 };
 
 /// Upper bound for a steered turn to be continued by the host's queued run.
@@ -216,12 +222,12 @@ struct SpawnRequest<'a> {
 }
 
 /// One live root session: child host, item log, turn slot and SSE channel.
-struct SessionRuntime {
+pub(crate) struct SessionRuntime {
     child: Arc<AcpChild>,
     log: Arc<ItemLog>,
     vault: Option<VaultLive>,
     /// Serializes turn admission checks; never held across a model turn.
-    admission: AsyncMutex<()>,
+    admission: Arc<AsyncMutex<()>>,
     /// Serializes one steer's reservation with its handoff: `note_steer_for` →
     /// `session/input/enqueue` → `session/input/dispatch`, and the rollback
     /// when the handoff fails. The reader claims the oldest unclaimed
@@ -254,7 +260,7 @@ impl SessionRuntime {
             child,
             log,
             vault: None,
-            admission: AsyncMutex::new(()),
+            admission: Arc::new(AsyncMutex::new(())),
             steer: Arc::new(AsyncMutex::new(())),
             #[cfg(test)]
             steer_waiting: tokio::sync::Notify::new(),
@@ -388,7 +394,18 @@ pub struct AcpSwarmService {
     /// replay must deliver the notification again — but only to that same turn.
     /// The map is live-only: an actor restart drops it, and a new actor never
     /// re-delivers a cancel addressed to a host that is gone.
-    accepted_cancels: Mutex<HashMap<String, String>>,
+    accepted_cancels: Arc<Mutex<HashMap<String, String>>>,
+    /// Receipt candidates whose commit task is still running in this process.
+    ///
+    /// A replay must not settle an `accepted` receipt as failed while its
+    /// commit owns the item/turn writes.
+    inflight_commits: Arc<Mutex<HashSet<String>>>,
+    /// Managed commit/turn tasks; registered before the caller can be cancelled.
+    tasks: Arc<ManagedTasks>,
+    /// Who owns background turn execution: Local on Mini, Rivet in the actor.
+    handoff: Arc<dyn TurnHandoff>,
+    /// Set only when a test injected [`ManualHandoff`]; exposes `run_next`.
+    manual_handoff: Option<Arc<ManualHandoff>>,
     /// Serializes `create_session` so two concurrent creates cannot reserve two
     /// hosts for the same logical id.
     create_lock: AsyncMutex<()>,
@@ -453,6 +470,8 @@ impl AcpSwarmService {
         actor_stop: CancellationToken,
         key: Option<LogicalId>,
     ) -> Self {
+        let tasks = ManagedTasks::new();
+        let handoff: Arc<dyn TurnHandoff> = Arc::new(LocalHandoff::new(Arc::clone(&tasks)));
         Self {
             store,
             config,
@@ -460,13 +479,96 @@ impl AcpSwarmService {
             key,
             slot: Mutex::new(None),
             hub: Mutex::new(None),
-            accepted_cancels: Mutex::new(HashMap::new()),
+            accepted_cancels: Arc::new(Mutex::new(HashMap::new())),
+            inflight_commits: Arc::new(Mutex::new(HashSet::new())),
+            tasks,
+            handoff,
+            manual_handoff: None,
             create_lock: AsyncMutex::new(()),
             attach_lock: AsyncMutex::new(()),
             activation: AsyncMutex::new(None),
             actor_stop,
             subagent_reader,
         }
+    }
+
+    /// Inject a test handoff that holds accepted turns until the test runs them.
+    #[must_use]
+    pub fn with_manual_handoff(mut self, handoff: Arc<ManualHandoff>) -> Self {
+        self.handoff = Arc::clone(&handoff) as Arc<dyn TurnHandoff>;
+        self.manual_handoff = Some(handoff);
+        self
+    }
+
+    /// Record accepted turns without starting them; tests drive `run_next_turn`.
+    #[must_use]
+    pub fn defer_turn_execution(self) -> Self {
+        self.with_manual_handoff(Arc::new(ManualHandoff::new()))
+    }
+
+    /// Run the oldest accepted-but-not-started turn.
+    pub async fn run_next_turn(&self) -> Option<Result<(), SwarmError>> {
+        self.manual_handoff.as_ref()?.run_next().await
+    }
+
+    /// Accepted turns still waiting for `run_next_turn`.
+    #[must_use]
+    pub fn deferred_turns(&self) -> usize {
+        self.manual_handoff
+            .as_ref()
+            .map_or(0, |handoff| handoff.pending())
+    }
+
+    /// Inject the deployment's background executor (Rivet in the actor).
+    #[cfg(feature = "full")]
+    #[must_use]
+    pub(crate) fn with_turn_handoff(mut self, handoff: Arc<dyn TurnHandoff>) -> Self {
+        self.handoff = handoff;
+        self
+    }
+
+    /// Wait for managed tasks; returns the number still running at the deadline.
+    pub(crate) async fn drain_tasks(&self, grace: Duration) -> usize {
+        self.handoff.drain(grace).await
+    }
+
+    /// Number of in-flight commit/turn tasks (tests and P4 accounting).
+    #[must_use]
+    pub fn managed_task_count(&self) -> usize {
+        self.tasks.active()
+    }
+
+    /// Spawn the commit outside the caller's future and wait only for it.
+    ///
+    /// The receipt is the commit point: once `put_input` inserts it, dropping
+    /// the HTTP future must not cancel the item/reservation/handoff work. The
+    /// caller awaits the commit result through a one-shot, which is not the
+    /// task itself.
+    pub(super) async fn run_commit(
+        &self,
+        prepared: PreparedInput,
+    ) -> Result<InputOutcome, SwarmError> {
+        let key = commit::inflight_key(prepared.logical_id.as_str(), &prepared.submission.input_id);
+        let inflight = InflightGuard::mark(Arc::clone(&self.inflight_commits), key);
+        let activity = self.handoff.begin_activity();
+        let job = CommitJob::new(
+            Arc::clone(&self.store),
+            self.actor_stop.clone(),
+            Arc::clone(&self.handoff),
+            Arc::clone(&self.accepted_cancels),
+            prepared,
+            inflight,
+            activity,
+        );
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let handle = self.tasks.spawn(async move {
+            let result = job.run().await;
+            let _ = sender.send(result);
+        });
+        drop(handle);
+        receiver
+            .await
+            .map_err(|_| SwarmError::upstream_unavailable("commit_task_lost"))?
     }
 
     #[cfg(feature = "full")]

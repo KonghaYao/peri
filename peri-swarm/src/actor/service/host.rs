@@ -212,6 +212,17 @@ impl AcpSwarmService {
     /// Anything still open is settled as `host_exited`, so with a writable store
     /// a clean SIGTERM leaves no `running + in_progress` (#730).
     pub async fn shutdown_all_and_settle(&self, grace: Duration) -> Vec<ChildShutdown> {
+        // Close the accepted-but-still-running window first: a managed commit
+        // must finish its persistent writes, and a turn job must observe the
+        // host close, before the store is released.
+        let remaining = self.drain_tasks(grace).await;
+        if remaining > 0 {
+            tracing::warn!(
+                logical_id = self.key.as_ref().map_or("<standalone>", |key| key.as_str()),
+                remaining,
+                "swarm managed tasks did not finish within the shutdown grace"
+            );
+        }
         let deadline = tokio::time::Instant::now() + grace;
         let mut reports = self.shutdown_vault_hosts().await;
         let runtimes = self.take_ordinary_runtimes().await;
@@ -496,25 +507,22 @@ impl AcpSwarmService {
         // The initial input runs at most once: a persisted item means the
         // interrupted attempt already recorded it, so replaying it here would
         // duplicate the user message and its turn.
-        let mut pending_initial = None;
         if last_seq == 0 {
             if let Some(text) = command.initial_input.as_deref() {
-                pending_initial = self
-                    .accept_initial_input(
-                        &runtime,
-                        &command.logical_id,
-                        text,
-                        command.initial_input_id.as_deref(),
-                        command.defer_initial_turn,
-                    )
-                    .await?;
+                self.accept_initial_input(
+                    &runtime,
+                    &command.logical_id,
+                    text,
+                    command.initial_input_id.as_deref(),
+                    command.defer_initial_turn,
+                )
+                .await?;
             }
         }
         let session = self.view_by_id(&command.logical_id).await?;
         Ok(CreateSessionResult {
             session,
             created: false,
-            pending_initial,
         })
     }
 

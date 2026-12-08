@@ -420,7 +420,7 @@ impl SessionCommands for RivetDispatch {
         &self,
         logical_id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<crate::service::AcceptedInput, SwarmError> {
+    ) -> Result<InputOutcome, SwarmError> {
         let handle = self.handle(logical_id)?;
         let action = Submit {
             logical_id: logical_id.as_str().to_owned(),
@@ -433,20 +433,20 @@ impl SessionCommands for RivetDispatch {
             original_draft: submission.original_draft,
         };
         let envelope: ActionEnvelope<InputOutcome> = self.call(&handle, action).await?;
-        // The actor runs the accepted turn itself (it owns the ACP host), so the
-        // gateway never receives pending work.
-        envelope
-            .into_result()
-            .map(crate::service::AcceptedInput::settled)
+        // The actor owns the host and the managed turn: the gateway only sees
+        // the receipt, never execution state (P3 D7).
+        envelope.into_result()
     }
 
-    async fn run_pending_turn(
+    /// Cluster semantics: the action returns once the actor committed the
+    /// receipt and handed the turn off. Callers that need a terminal wait on
+    /// the stream (`P3 D7`).
+    async fn submit_input(
         &self,
-        _pending: crate::service::PendingTurn,
-    ) -> Result<(), SwarmError> {
-        // Pending turns are executed inside the actor; a gateway-side call means
-        // the acceptance contract was bypassed.
-        Err(SwarmError::upstream_unavailable("pending_turn_not_routed"))
+        logical_id: &LogicalId,
+        submission: InputSubmission,
+    ) -> Result<InputOutcome, SwarmError> {
+        self.accept_input(logical_id, submission).await
     }
 
     async fn list_items(

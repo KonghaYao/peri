@@ -310,213 +310,20 @@ impl SessionCommands for AcpSwarmService {
         &self,
         logical_id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<AcceptedInput, SwarmError> {
-        self.ensure_key(logical_id.as_str())?;
-        self.activate().await?;
-        let row = self.require_row(logical_id).await?;
-        if submission.is_empty() {
-            return Err(SwarmError::empty_input());
-        }
-        let fingerprint = submission.fingerprint();
-        let store = self.store.as_ref();
-
-        // 幂等重放必须早于 `ensure_live`：接管中断会话会失败丢失的 turn，
-        // 让一次重复受理产生持久化副作用（`actor_runtime_test` 的
-        // `interrupted::*` 三条断言正是这个契约）。
-        if let Some(outcome) =
-            Self::existing_input(store, logical_id, &submission, &fingerprint).await?
-        {
-            // 已送达但宿主没在等待窗口内退出 slot 的取消：重放要重新下发，
-            // 目标仍是受理时绑定的 turn（见 `accepted_cancels`）。
-            if submission.is_cancel() {
-                self.redeliver_cancel(logical_id, &submission.input_id)
-                    .await?;
-            }
-            return Ok(outcome);
-        }
-
-        // A lost approval or cancellation belongs to the dead host. Neither
-        // is authority to start a replacement or schedule its durable queue.
-        if submission.kind == InputKind::Control {
-            // #732: a cancel must reconcile an ownerless open turn instead of
-            // acknowledging a no-op. With a live turn the slot check below
-            // still binds the cancel to that turn.
-            self.reconcile_ownerless_turns(logical_id).await?;
-        }
-        let runtime = if submission.kind == InputKind::User {
-            self.ensure_live(logical_id).await?;
-            let runtime = self.runtime(logical_id)?;
-            runtime.ready_for_input().await?;
-            if runtime.vault.is_none() && self.config.sandbox.is_some() {
-                self.reattach_workspace(&row).await?;
-            }
-            Some(runtime)
-        } else {
-            self.slot_for(logical_id)
-        };
-        let cancel = submission.is_cancel();
-        if cancel
-            && runtime.is_none()
-            && crate::service::persisted_turn_resume_required(store, &row).await?
-        {
-            return Err(SwarmError::upstream_unavailable("session_resume_required"));
-        }
-        let mut admission = match &runtime {
-            Some(runtime) => Some(runtime.admission.lock().await),
-            None => None,
-        };
-        if let Some(admitted) = &runtime {
-            self.require_current_runtime(logical_id, admitted)?;
-        }
-        // 在 admission 内只读一次 slot；旧 turn 可以不取 admission 就清理 slot。
-        let admitted_slot = runtime
-            .as_ref()
-            .and_then(|runtime| runtime.turn.borrow().clone());
-        if submission.kind == InputKind::User {
-            let runtime = runtime.as_ref().expect("user input attached a host");
-            if let Some(slot) = admitted_slot
-                .as_ref()
-                .filter(|_| submission.mode == InputMode::Steer)
-            {
-                drop(admission);
-                #[cfg(test)]
-                runtime.steer_waiting.notify_one();
-                // 在调用方排队，不能让 spawn 调度重排取锁顺序。
-                let guard = Arc::clone(&runtime.steer).lock_owned().await;
-                let handle = {
-                    let store = Arc::clone(&self.store);
-                    let runtime = Arc::clone(runtime);
-                    let submission = submission.clone();
-                    let logical_id = logical_id.clone();
-                    let fingerprint = fingerprint.clone();
-                    let admitted_turn = slot.request_id.clone();
-                    tokio::spawn(async move {
-                        // 丢弃 JoinHandle 不会取消任务；guard 随任务保留至派发或回滚结束。
-                        let _steer = guard;
-                        Self::handoff_steer(
-                            store.as_ref(),
-                            &runtime,
-                            &submission,
-                            &logical_id,
-                            &fingerprint,
-                            &admitted_turn,
-                        )
-                        .await
-                    })
-                };
-                if let Some(accepted) = handle.await.map_err(|_| {
-                    SwarmError::new(
-                        ErrorKind::Unavailable,
-                        ErrorCode::AgentError,
-                        "steer handoff task terminated",
-                    )
-                    .with_details(json!({ "operation": "steer_handoff" }))
-                })?? {
-                    return Ok(accepted);
-                }
-                // NoTurn：任务已经释放 steer，回退必须重新获得普通 turn 的准入权。
-                admission = Some(runtime.admission.lock().await);
-                self.require_current_runtime(logical_id, runtime)?;
-                if runtime.is_running() || runtime.log.has_open_turn() {
-                    return Self::existing_input(store, logical_id, &submission, &fingerprint)
-                        .await?
-                        .ok_or_else(SwarmError::turn_in_progress);
-                }
-            } else if admitted_slot.is_some() || runtime.log.has_open_turn() {
-                return Self::existing_input(store, logical_id, &submission, &fingerprint)
-                    .await?
-                    .ok_or_else(SwarmError::turn_in_progress);
-            }
-        }
-
-        let cancel_target = admitted_slot
-            .as_ref()
-            .filter(|_| cancel)
-            .map(|slot| slot.request_id.clone());
-        // 取消下发会重新取准入锁；普通用户输入则要持锁到 user item 占住待运行的 turn。
-        if submission.kind != InputKind::User {
-            drop(admission.take());
-        }
-
-        // 取消先下发、后写收据：未送达的取消不能留下“已受理”的持久事实，
-        // 否则同键重试会命中收据，再也不会发第二次 `session/cancel`。
-        if let Some(target) = cancel_target.as_deref() {
-            self.cancel_turn(logical_id, Some(target))
-                .await
-                .map_err(cancel_delivery_failure)?;
-        }
-
-        let vault = runtime
-            .as_ref()
-            .filter(|_| submission.kind == InputKind::User)
-            .and_then(|runtime| runtime.vault.as_ref());
-        // A first submission may have completed while this one waited for admission.
-        if vault.is_some() {
-            if let Some(accepted) =
-                Self::existing_input(store, logical_id, &submission, &fingerprint).await?
-            {
-                return Ok(accepted);
-            }
-        }
-        let (disposition, vault_hold) =
-            Self::put_input(store, logical_id, &submission, &fingerprint, vault).await?;
-        if let Some(target) = cancel_target.as_deref() {
-            self.note_cancel_target(logical_id, &submission.input_id, target);
-        }
-        if disposition == Disposition::Existing {
-            drop(admission);
-            let outcome = Self::input_outcome(store, logical_id, &submission, disposition).await?;
-            return Ok(AcceptedInput::settled(outcome));
-        }
-        let pending_turn = if let Some(runtime) = runtime
-            .as_ref()
-            .filter(|_| submission.kind == InputKind::User)
-        {
-            let text = submission.effective_text();
-            let (_, item_id) = runtime
-                .log
-                .record_user_input(Some(&submission.input_id), &text)
-                .await?;
-            let turn_id = turn_id_for_item(&item_id);
-            debug_assert_eq!(
-                turn_id,
-                crate::domain::turn_id_for_input(&submission.input_id),
-                "the reservation and the user item must name the same turn"
-            );
-            // #731: the 202's promise must be a durable fact. The queued row is
-            // written before the response; `begin_turn` reuses this same row.
-            self.reserve_turn(runtime, &submission.input_id, &turn_id)
-                .await?;
-            Some(PendingTurn {
-                logical_id: logical_id.clone(),
-                text,
-                turn_id,
-                input_id: Some(submission.input_id.clone()),
-                vault_hold,
-            })
-        } else {
-            None
-        };
-        drop(admission);
-        let outcome = Self::input_outcome(store, logical_id, &submission, disposition).await?;
-        // 普通 turn 仍由调用方在 202 后运行，不能在受理时等待模型。
-        Ok(AcceptedInput {
-            outcome,
-            pending_turn,
-        })
+    ) -> Result<InputOutcome, SwarmError> {
+        self.accept_input_with(logical_id, submission, false).await
     }
 
-    async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError> {
-        self.ensure_key(pending.logical_id.as_str())?;
-        let runtime = self.runtime(&pending.logical_id)?;
-        self.run_turn(
-            &runtime,
-            &pending.text,
-            &pending.turn_id,
-            pending.input_id.as_deref(),
-            pending.vault_hold,
-        )
-        .await
+    async fn submit_input(
+        &self,
+        logical_id: &LogicalId,
+        submission: InputSubmission,
+    ) -> Result<InputOutcome, SwarmError> {
+        // Mini owns the host: wait for the turn terminal so a caller that uses
+        // the convenience entry observes the same outcome as a synchronous
+        // create. HTTP never uses this path (`POST /events` returns after the
+        // commit), and the Cluster command port keeps "return = handed off".
+        self.accept_input_with(logical_id, submission, true).await
     }
 
     async fn list_items(
@@ -610,5 +417,211 @@ async fn retain_pending_environment(
             );
             false
         }
+    }
+}
+
+impl AcpSwarmService {
+    async fn accept_input_with(
+        &self,
+        logical_id: &LogicalId,
+        submission: InputSubmission,
+        wait_terminal: bool,
+    ) -> Result<InputOutcome, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
+        self.settle_unstarted_turns(logical_id).await?;
+        let row = self.require_row(logical_id).await?;
+        if submission.is_empty() {
+            return Err(SwarmError::empty_input());
+        }
+        let fingerprint = submission.fingerprint();
+        let store = self.store.as_ref();
+
+        // 幂等重放必须早于 `ensure_live`：接管中断会话会失败丢失的 turn，
+        // 让一次重复受理产生持久化副作用（`actor_runtime_test` 的
+        // `interrupted::*` 三条断言正是这个契约）。
+        if let Some(outcome) = Self::existing_input(
+            store,
+            logical_id,
+            &submission,
+            &fingerprint,
+            &self.inflight_commits,
+        )
+        .await?
+        {
+            // 已送达但宿主没在等待窗口内退出 slot 的取消：重放要重新下发，
+            // 目标仍是受理时绑定的 turn（见 `accepted_cancels`）。
+            if submission.is_cancel() {
+                self.redeliver_cancel(logical_id, &submission.input_id)
+                    .await?;
+            }
+            return Ok(outcome);
+        }
+
+        // A lost approval or cancellation belongs to the dead host. Neither
+        // is authority to start a replacement or schedule its durable queue.
+        if submission.kind == InputKind::Control {
+            // #732: a cancel must reconcile an ownerless open turn instead of
+            // acknowledging a no-op. With a live turn the slot check below
+            // still binds the cancel to that turn.
+            self.reconcile_ownerless_turns(logical_id).await?;
+        }
+        let runtime = if submission.kind == InputKind::User {
+            self.ensure_live(logical_id).await?;
+            let runtime = self.runtime(logical_id)?;
+            runtime.ready_for_input().await?;
+            if runtime.vault.is_none() && self.config.sandbox.is_some() {
+                self.reattach_workspace(&row).await?;
+            }
+            Some(runtime)
+        } else {
+            self.slot_for(logical_id)
+        };
+        let cancel = submission.is_cancel();
+        if cancel
+            && runtime.is_none()
+            && crate::service::persisted_turn_resume_required(store, &row).await?
+        {
+            return Err(SwarmError::upstream_unavailable("session_resume_required"));
+        }
+        let mut admission = match &runtime {
+            Some(runtime) => Some(Arc::clone(&runtime.admission).lock_owned().await),
+            None => None,
+        };
+        if let Some(admitted) = &runtime {
+            self.require_current_runtime(logical_id, admitted)?;
+        }
+        // 在 admission 内只读一次 slot；旧 turn 可以不取 admission 就清理 slot。
+        let admitted_slot = runtime
+            .as_ref()
+            .and_then(|runtime| runtime.turn.borrow().clone());
+        if submission.kind == InputKind::User {
+            let runtime = runtime.as_ref().expect("user input attached a host");
+            if let Some(slot) = admitted_slot
+                .as_ref()
+                .filter(|_| submission.mode == InputMode::Steer)
+            {
+                drop(admission);
+                #[cfg(test)]
+                runtime.steer_waiting.notify_one();
+                // 在调用方排队，不能让 spawn 调度重排取锁顺序。
+                let guard = Arc::clone(&runtime.steer).lock_owned().await;
+                let handle = {
+                    let store = Arc::clone(&self.store);
+                    let runtime = Arc::clone(runtime);
+                    let submission = submission.clone();
+                    let logical_id = logical_id.clone();
+                    let fingerprint = fingerprint.clone();
+                    let admitted_turn = slot.request_id.clone();
+                    let inflight = Arc::clone(&self.inflight_commits);
+                    tokio::spawn(async move {
+                        // 丢弃 JoinHandle 不会取消任务；guard 随任务保留至派发或回滚结束。
+                        let _steer = guard;
+                        Self::handoff_steer(
+                            store.as_ref(),
+                            &runtime,
+                            &submission,
+                            &logical_id,
+                            &fingerprint,
+                            &admitted_turn,
+                            &inflight,
+                        )
+                        .await
+                    })
+                };
+                if let Some(outcome) = handle.await.map_err(|_| {
+                    SwarmError::new(
+                        ErrorKind::Unavailable,
+                        ErrorCode::AgentError,
+                        "steer handoff task terminated",
+                    )
+                    .with_details(json!({ "operation": "steer_handoff" }))
+                })?? {
+                    return Ok(outcome);
+                }
+                // NoTurn：任务已经释放 steer，回退必须重新获得普通 turn 的准入权。
+                admission = Some(Arc::clone(&runtime.admission).lock_owned().await);
+                self.require_current_runtime(logical_id, runtime)?;
+                if runtime.is_running() || runtime.log.has_open_turn() {
+                    return Self::existing_input(
+                        store,
+                        logical_id,
+                        &submission,
+                        &fingerprint,
+                        &self.inflight_commits,
+                    )
+                    .await?
+                    .ok_or_else(SwarmError::turn_in_progress);
+                }
+            } else if admitted_slot.is_some() || runtime.log.has_open_turn() {
+                return Self::existing_input(
+                    store,
+                    logical_id,
+                    &submission,
+                    &fingerprint,
+                    &self.inflight_commits,
+                )
+                .await?
+                .ok_or_else(SwarmError::turn_in_progress);
+            }
+        }
+
+        let cancel_target = admitted_slot
+            .as_ref()
+            .filter(|_| cancel)
+            .map(|slot| slot.request_id.clone());
+        // 取消下发会重新取准入锁；普通用户输入则要持锁到 user item 占住待运行的 turn。
+        if submission.kind != InputKind::User {
+            drop(admission.take());
+        }
+
+        // 取消先下发、后写收据：未送达的取消不能留下“已受理”的持久事实，
+        // 否则同键重试会命中收据，再也不会发第二次 `session/cancel`。
+        if let Some(target) = cancel_target.as_deref() {
+            self.cancel_turn(logical_id, Some(target))
+                .await
+                .map_err(cancel_delivery_failure)?;
+        } else if cancel && runtime.is_some() {
+            // No running slot: the accepted-but-unstarted turn is the target.
+            // `cancel_turn(None)` closes its queued reservation as cancelled so
+            // the runner's `claim_turn` exits without prompting.
+            self.cancel_turn(logical_id, None)
+                .await
+                .map_err(cancel_delivery_failure)?;
+        }
+
+        let vault = runtime
+            .as_ref()
+            .filter(|_| submission.kind == InputKind::User)
+            .and_then(|runtime| runtime.vault.clone());
+        // A first submission may have completed while this one waited for admission.
+        if vault.is_some() {
+            if let Some(outcome) = Self::existing_input(
+                store,
+                logical_id,
+                &submission,
+                &fingerprint,
+                &self.inflight_commits,
+            )
+            .await?
+            {
+                return Ok(outcome);
+            }
+        }
+        // The receipt write is the commit point; the managed task owns every
+        // later step, so dropping this HTTP future cannot strand an accepted
+        // input between the receipt and its turn reservation.
+        self.run_commit(PreparedInput {
+            logical_id: logical_id.clone(),
+            submission,
+            fingerprint,
+            runtime,
+            admission,
+            vault,
+            cancel_target,
+            expose_input_id: true,
+            wait_terminal,
+        })
+        .await
     }
 }

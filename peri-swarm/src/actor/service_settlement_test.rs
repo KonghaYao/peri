@@ -8,16 +8,16 @@ use super::*;
 use crate::domain::{SessionStatus, TurnStatus};
 use crate::store::SwarmTurnRow;
 
-pub(super) async fn accept_turn(fixture: &Fixture) -> crate::service::PendingTurn {
+pub(super) async fn accept_turn(fixture: &Fixture) -> String {
     let mut input = steer_submission("settlement-input", "wait for the host");
     input.mode = InputMode::Turn;
     fixture
         .service
         .accept_input(&logical_id(), input)
         .await
-        .unwrap()
-        .pending_turn
-        .expect("输入已受理，尚未执行")
+        .unwrap();
+    assert_eq!(fixture.handoff.pending(), 1, "输入已受理，尚未执行");
+    crate::domain::turn_id_for_input("settlement-input")
 }
 
 /// Persisted half of a turn whose terminal never reached the store: the session
@@ -102,9 +102,9 @@ async fn mini_startup_settles_running_sessions_and_open_turns() {
 async fn shutdown_settles_the_inflight_turn() {
     let fixture = fixture(false).await;
     let pending = accept_turn(&fixture).await;
-    let turn_id = pending.turn_id.clone();
-    let service = Arc::clone(&fixture.service);
-    let running = tokio::spawn(async move { service.run_pending_turn(pending).await });
+    let turn_id = pending.clone();
+    let handoff = Arc::clone(&fixture.handoff);
+    let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
     host_request(&fixture.server, "session/prompt").await;
 
     let reports = fixture
@@ -149,9 +149,9 @@ async fn shutdown_settles_the_inflight_turn() {
 async fn shutdown_writes_a_retained_terminal_before_settling_as_host_exited() {
     let fixture = fixture(false).await;
     let pending = accept_turn(&fixture).await;
-    let turn_id = pending.turn_id.clone();
-    let service = Arc::clone(&fixture.service);
-    let running = tokio::spawn(async move { service.run_pending_turn(pending).await });
+    let turn_id = pending.clone();
+    let handoff = Arc::clone(&fixture.handoff);
+    let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
     let (prompt, params) = host_request(&fixture.server, "session/prompt").await;
     let request_id = params["requestId"]
         .as_str()
