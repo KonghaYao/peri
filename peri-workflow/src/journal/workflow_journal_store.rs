@@ -97,6 +97,7 @@ pub struct RunState {
 #[derive(Debug)]
 pub struct WorkflowJournalStore {
     pub(super) base_dir: PathBuf,
+    tool_io: parking_lot::Mutex<()>,
 }
 
 impl WorkflowJournalStore {
@@ -105,6 +106,7 @@ impl WorkflowJournalStore {
     pub fn new(cwd: &str) -> Self {
         Self {
             base_dir: PathBuf::from(cwd).join(WORKFLOW_RUNS_DIR),
+            tool_io: parking_lot::Mutex::new(()),
         }
     }
 
@@ -135,11 +137,57 @@ impl WorkflowJournalStore {
     ///
     /// Returns the filesystem error if the run directory or script file cannot be created.
     pub fn init_run(&self, run_id: &str, script: &str) -> std::io::Result<()> {
+        self.init_run_for(run_id, script, false).map(drop)
+    }
+
+    pub(crate) fn init_run_for(
+        &self,
+        run_id: &str,
+        script: &str,
+        resuming: bool,
+    ) -> std::io::Result<File> {
         let dir = self.run_dir(run_id);
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("script.js"), script)?;
-        fs::File::create(dir.join("journal.jsonl"))?;
-        fs::File::create(dir.join("tools.jsonl"))?;
+        // The runner owns this lease through host teardown. A terminal snapshot may
+        // already exist while another process is still using the run's files.
+        let lease = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("run-v2.lock"))?;
+        lease.try_lock()?;
+        lease.sync_all()?;
+        if resuming {
+            File::create(dir.join("tool-replay.pending"))?.sync_all()?;
+        }
+        let mut script_file = File::create(dir.join("script.js"))?;
+        script_file.write_all(script.as_bytes())?;
+        script_file.sync_all()?;
+        for name in ["journal.jsonl", "tools.jsonl", "tools-issued.jsonl"] {
+            File::create(dir.join(name))?.sync_all()?;
+        }
+        // mkdir -p may have created all three levels. Persist each name in its
+        // parent, including the .claude entry in the workspace directory.
+        #[cfg(unix)]
+        for parent in dir.ancestors().take(4) {
+            let path = if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            File::open(path)?.sync_all()?;
+        }
+        Ok(lease)
+    }
+
+    /// A resumed run is a trustworthy source after it copied its inherited prefix,
+    /// switched to live execution, or finished without consuming the whole prefix.
+    pub(crate) fn finish_tool_replay(&self, run_id: &str) -> std::io::Result<()> {
+        let dir = self.run_dir(run_id);
+        fs::remove_file(dir.join("tool-replay.pending"))?;
+        #[cfg(unix)]
+        File::open(dir)?.sync_all()?;
         Ok(())
     }
 
@@ -178,20 +226,31 @@ impl WorkflowJournalStore {
         run_id: &str,
         entry: &crate::protocol::ToolJournalEntry,
     ) -> std::io::Result<()> {
-        let path = self.run_dir(run_id).join("tools.jsonl");
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        let mut writer = std::io::BufWriter::new(file);
-        let line = serde_json::to_string(entry)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        writeln!(writer, "{line}")?;
-        // `BufWriter` 在 drop 时忽略 flush 错误；显式 flush 才能把写入失败交给调用方。
-        writer.flush()
+        self.append_tool_row(run_id, "tools.jsonl", entry)
     }
 
-    /// 读取 tools.jsonl 全部条目（严格模式：坏行即失败，按 `toolSeq` 升序返回）。
-    ///
-    /// 文件不存在返回空列表（旧 run 没有工具调用记录）；有坏行返回
-    /// `InvalidData`，与 [`Self::read_all_strict`] 同口径 fail closed。
+    /// Record admission before a live task can be claimed or a replay result copied.
+    pub(crate) fn issue_tool(&self, run_id: &str, seq: u64, task_id: &str) -> std::io::Result<()> {
+        self.append_tool_row(run_id, "tools-issued.jsonl", &(seq, task_id))
+    }
+
+    fn append_tool_row(
+        &self,
+        run_id: &str,
+        name: &str,
+        entry: &impl Serialize,
+    ) -> std::io::Result<()> {
+        let mut row = serde_json::to_vec(entry)?;
+        row.push(b'\n');
+        let _guard = self.tool_io.lock();
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(self.run_dir(run_id).join(name))?;
+        file.write_all(&row)?;
+        file.sync_data()
+    }
+
+    /// 读取工具结果并核对已发布的调用。缺文件、坏行或缺少终态时拒绝恢复。
     /// **按 `toolSeq` 排序**：并发工具调用按完成顺序追加，文件顺序不等于脚本
     /// 调用顺序；回放前缀只认 `toolSeq`，不认写入顺序。
     ///
@@ -202,12 +261,15 @@ impl WorkflowJournalStore {
         &self,
         run_id: &str,
     ) -> std::io::Result<Vec<crate::protocol::ToolJournalEntry>> {
-        let path = self.run_dir(run_id).join("tools.jsonl");
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
+        let _guard = self.tool_io.lock();
+        let dir = self.run_dir(run_id);
+        let file = File::open(dir.join("tools.jsonl"))?;
+        if dir.join("tool-replay.pending").try_exists()? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "incomplete tool journal inherited from a previous run",
+            ));
+        }
         let reader = std::io::BufReader::new(file);
         let mut entries = Vec::new();
         let paired_lines = reader.lines().enumerate();
@@ -229,6 +291,30 @@ impl WorkflowJournalStore {
             entries.push(entry);
         }
         entries.sort_by_key(|entry: &crate::protocol::ToolJournalEntry| entry.tool_seq);
+        // Earlier versions only kept the result journal. Continue to accept those
+        // records, but never infer zero calls from a missing result journal.
+        let issued = match File::open(dir.join("tools-issued.jsonl")) {
+            Ok(file) => file,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !dir.join("run-v2.lock").try_exists()? =>
+            {
+                return Ok(entries)
+            }
+            Err(error) => return Err(error),
+        };
+        for line in std::io::BufReader::new(issued).lines() {
+            let (seq, task_id): (u64, String) = serde_json::from_str(&line?)?;
+            let matched = entries
+                .binary_search_by_key(&seq, |entry| entry.tool_seq)
+                .is_ok_and(|index| entries[index].task_id == task_id);
+            if !matched {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("tool {task_id} at sequence {seq} has no confirmed journal result"),
+                ));
+            }
+        }
         Ok(entries)
     }
 
@@ -327,6 +413,19 @@ impl WorkflowJournalStore {
         fs::rename(&tmp_path, &final_path)
     }
 
+    // Legacy terminal directories have no lease file. A live owner of a v2 run
+    // holds its exclusive lease until teardown, including after terminal state is written.
+    fn retirement_lease(dir: &std::path::Path) -> std::io::Result<Option<File>> {
+        match File::open(dir.join("run-v2.lock")) {
+            Ok(file) => {
+                file.try_lock()?;
+                Ok(Some(file))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// 清理超出 KEEP_MAX_RUNS 的最旧运行目录（按 mtime 排序）。
     pub fn cleanup_old_runs(&self) -> std::io::Result<()> {
         if !self.base_dir.exists() {
@@ -336,22 +435,40 @@ impl WorkflowJournalStore {
         let entries = fs::read_dir(&self.base_dir)?;
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
-                let mtime = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                dirs.push((mtime, path));
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let Some(run_id) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Ok(state) = self.read_state(run_id) else {
+                continue;
+            };
+            if state.run_id == run_id
+                && state.finished_at.is_some()
+                && matches!(state.status.as_str(), "completed" | "failed" | "killed")
+                && Self::retirement_lease(&path).is_ok()
+            {
+                dirs.push((entry.metadata()?.modified()?, path));
             }
         }
         if dirs.len() <= KEEP_MAX_RUNS {
             return Ok(());
         }
-        dirs.sort_by_key(|(t, _)| *t);
+        dirs.sort();
         let to_remove = dirs.len() - KEEP_MAX_RUNS;
         let path_items = dirs.into_iter().take(to_remove);
         for (_, path) in path_items {
-            let _ = fs::remove_dir_all(path);
+            // A retired run ID is never reused. Release the final probe before
+            // deleting its directory so Windows can unlink the lease file.
+            if Self::retirement_lease(&path).is_err() {
+                continue;
+            }
+            if let Err(error) = fs::remove_dir_all(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }

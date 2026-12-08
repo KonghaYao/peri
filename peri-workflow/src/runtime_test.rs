@@ -179,6 +179,10 @@ fn complete_tool_call_is_single_terminal_and_marks_unknown_side_effects() {
             .to_str()
             .expect("the fixture text must be valid UTF-8"),
     );
+    runtime
+        .journal_store()
+        .init_run("run-tools", "script")
+        .unwrap();
     let _ = runtime.tasks().publish_tool(
         "tool-1".into(),
         "run-tools",
@@ -371,18 +375,21 @@ fn tool_terminal_sink_appends_once_to_the_tool_journal() {
     assert_eq!(entries[0].outcome, first);
 }
 
-/// tools.jsonl 追加失败只记录日志：tool 终态照常提交，结果仍会投递。
+/// A valid but incomplete result journal must still block replay after restarting.
 #[test]
-fn tool_journal_append_failure_does_not_change_the_terminal() {
-    use peri_acp_types::workflow::WorkflowToolOutcome;
+fn failed_tool_journal_commit_fences_redelivery_and_resume() {
+    use crate::runtime::SettleOutcome::{AlreadyTerminal, Settled};
+    use peri_acp_types::workflow::{WorkflowToolErrorCode, WorkflowToolOutcome};
 
-    let dir = tempfile::tempdir().expect("the temporary test directory must be available");
-    let runtime = make_runtime(
-        dir.path()
-            .to_str()
-            .expect("the fixture text must be valid UTF-8"),
-    );
-    // 故意不初始化 run 目录：`tools.jsonl` 的父目录不存在，append 必然失败。
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let runtime = make_runtime(cwd);
+    let store = runtime.journal_store();
+    store.init_run("run-tools", "script").unwrap();
+    store.issue_tool("run-tools", 0, "tool-1").unwrap();
+    let journal = store.run_dir("run-tools").join("tools.jsonl");
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
     let _ = runtime.tasks().publish_tool(
         "tool-1".into(),
         "run-tools",
@@ -391,33 +398,51 @@ fn tool_journal_append_failure_does_not_change_the_terminal() {
         0,
         0,
     );
-    assert!(matches!(
-        runtime.tasks().mark_executing(
-            "run-tools",
-            "tool-1",
-            tokio_util::sync::CancellationToken::new()
-        ),
-        crate::runtime::ClaimOutcome::Claimed(_)
-    ));
+    let _ = runtime.tasks().mark_executing(
+        "run-tools",
+        "tool-1",
+        tokio_util::sync::CancellationToken::new(),
+    );
 
-    let outcome = WorkflowToolOutcome::Ok {
+    // An already-published sibling must not acquire execution after the fatal commit.
+    let _ = runtime.tasks().publish_tool(
+        "tool-2".into(),
+        "run-tools",
+        "Read".into(),
+        Default::default(),
+        1,
+        0,
+    );
+    let report = WorkflowToolOutcome::Ok {
         structured_content: None,
-        content: "result survives".into(),
+        content: "done".into(),
     };
-    match runtime.complete_tool_call("run-tools", "tool-1", outcome.clone()) {
-        crate::runtime::SettleOutcome::Settled(record) => {
-            assert_eq!(record.state, crate::runtime::WorkflowTaskState::Completed);
-            assert_eq!(record.tool_outcome, Some(outcome));
-        }
-        other => panic!("追加失败不得改变终态：{other:?}"),
-    }
-    assert!(
-        runtime
-            .journal_store()
-            .read_tools_strict("run-tools")
-            .expect("缺失 tools.jsonl 时读取为空")
-            .is_empty(),
-        "写入失败时不留下半条记录"
+    let Settled(first) = runtime.complete_tool_call("run-tools", "tool-1", report.clone()) else {
+        panic!("the first settlement must commit");
+    };
+    assert_eq!(first.state, crate::runtime::WorkflowTaskState::Failed);
+    assert!(matches!(
+        &first.tool_outcome,
+        Some(WorkflowToolOutcome::Error {
+            code: WorkflowToolErrorCode::OutcomeUnknown,
+            ..
+        })
+    ));
+    assert!(runtime.tasks().run_unknown_side_effects("run-tools"));
+    assert!(runtime
+        .tasks()
+        .claim_for_consumer("run-tools", "tool-2", "late", None)
+        .is_none());
+    std::fs::remove_dir(&journal).unwrap();
+    std::fs::File::create(journal).unwrap();
+    let AlreadyTerminal(retry) = runtime.complete_tool_call("run-tools", "tool-1", report) else {
+        panic!("redelivery must preserve the first settlement");
+    };
+    assert_eq!(retry.tool_outcome, first.tool_outcome);
+    let restored = crate::journal::WorkflowJournalStore::new(cwd);
+    assert_eq!(
+        restored.read_tools_strict("run-tools").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
     );
 }
 

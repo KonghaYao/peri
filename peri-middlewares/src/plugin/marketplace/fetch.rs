@@ -145,18 +145,17 @@ pub(crate) async fn fetch_npm(
 ) -> Result<MarketplaceManifest, MarketplaceError> {
     let cache_dir = cache_base.join(name);
 
-    if let Some(manifest_path) = super::find_marketplace_json(&cache_dir) {
-        return super::read_manifest_from_path(&manifest_path);
+    if let Some(root) = super::npm_marketplace_root(&cache_dir) {
+        return read_directory(&root);
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!("npm-pack-{package}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&tmp_dir)?;
+    let tmp_dir = tempfile::tempdir()?;
     let mut command = tokio::process::Command::new("npm");
     command.args([
         "pack",
         package,
         "--pack-destination",
-        &tmp_dir.display().to_string(),
+        &tmp_dir.path().display().to_string(),
     ]);
     let output = peri_time::timeout(
         std::time::Duration::from_secs(60),
@@ -173,7 +172,7 @@ pub(crate) async fn fetch_npm(
         )));
     }
 
-    let tgz_path = std::fs::read_dir(&tmp_dir)?
+    let tgz_path = std::fs::read_dir(tmp_dir.path())?
         .find_map(|e| {
             e.ok().and_then(|f| {
                 if f.path()
@@ -189,16 +188,36 @@ pub(crate) async fn fetch_npm(
         })
         .ok_or_else(|| MarketplaceError::NpmFailed("未找到 .tgz 文件".into()))?;
 
-    let file = std::fs::File::open(&tgz_path)?;
-    let decoder = flate2::read::GzDecoder::new(file);
-    let mut archive = tar::Archive::new(decoder);
-    std::fs::create_dir_all(&cache_dir)?;
-    archive.unpack(&cache_dir)?;
+    tokio::task::spawn_blocking(move || {
+        // Own the packed archive until extraction has finished.
+        let _packed = tmp_dir;
+        unpack_npm_marketplace(&tgz_path, &cache_dir)
+    })
+    .await
+    .map_err(|e| MarketplaceError::NpmFailed(e.to_string()))?
+}
 
-    let manifest_path = super::find_marketplace_json(&cache_dir).ok_or_else(|| {
-        MarketplaceError::ManifestNotFound {
-            path: cache_dir.display().to_string(),
+pub(super) fn unpack_npm_marketplace(
+    tgz_path: &Path,
+    cache_dir: &Path,
+) -> Result<MarketplaceManifest, MarketplaceError> {
+    let parent = cache_dir
+        .parent()
+        .ok_or_else(|| MarketplaceError::NpmFailed("缺少缓存父目录".into()))?;
+    std::fs::create_dir_all(parent)?;
+    let staging = tempfile::tempdir_in(parent)?;
+    let file = std::fs::File::open(tgz_path)?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    tar::Archive::new(decoder).unpack(staging.path())?;
+    let package = staging.path().join("package");
+    let manifest = read_directory(&package)?;
+    // Publish the whole package as one directory so a concurrent reader cannot
+    // observe its manifest before the relative plugin sources are in place.
+    if let Err(error) = std::fs::rename(&package, cache_dir) {
+        if let Some(root) = super::npm_marketplace_root(cache_dir) {
+            return read_directory(&root);
         }
-    })?;
-    super::read_manifest_from_path(&manifest_path)
+        return Err(error.into());
+    }
+    Ok(manifest)
 }

@@ -2,7 +2,7 @@
 
 #![cfg(unix)]
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Path, Request, State};
@@ -14,7 +14,7 @@ use peri_sandbox::auth::ExpectedToken;
 use peri_sandbox_protocol::WORKSPACE_HEADER;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tower::ServiceExt;
 
 const CONTROLLER_TOKEN: &str = "controller-fail-close-token";
@@ -26,6 +26,7 @@ const SANDBOX_ID: &str = "sbx_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 struct WorkerState {
     name: &'static str,
     instance: &'static str,
+    status_probe: Option<watch::Sender<()>>,
 }
 
 async fn worker_node(State(state): State<WorkerState>) -> Response {
@@ -38,11 +39,17 @@ async fn worker_node(State(state): State<WorkerState>) -> Response {
 }
 
 async fn worker_sandbox(
-    State(_state): State<WorkerState>,
+    State(state): State<WorkerState>,
     Path(path): Path<String>,
     request: Request,
 ) -> Response {
     let (id, op) = path.split_once('/').unwrap_or((path.as_str(), ""));
+    if request.method() == Method::GET && op.is_empty() {
+        if let Some(probe) = &state.status_probe {
+            probe.send_replace(());
+            probe.closed().await;
+        }
+    }
     match (request.method(), op) {
         (&Method::PUT, "") => (
             StatusCode::CREATED,
@@ -92,7 +99,7 @@ async fn worker_sandbox(
             })),
         )
             .into_response(),
-        (&Method::DELETE, "") => StatusCode::NO_CONTENT.into_response(),
+        (&Method::POST, "mcp") | (&Method::DELETE, "") => StatusCode::NO_CONTENT.into_response(),
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
 }
@@ -147,15 +154,18 @@ async fn open_controller_db(root: &std::path::Path) -> sqlx::SqlitePool {
 }
 
 #[tokio::test]
-async fn sticky_worker_down_retires_sandbox_without_503_or_migrate() {
+async fn sticky_placement_survives_mcp_probe_timeout_but_retires_on_lost_worker() {
+    let (probe_started, mut probe) = watch::channel(());
     let (addr_a, stop_a, handle_a) = spawn_worker(WorkerState {
         name: "box-a",
         instance: "instance-a",
+        status_probe: Some(probe_started),
     })
     .await;
     let (addr_b, _stop_b, _handle_b) = spawn_worker(WorkerState {
         name: "box-b",
         instance: "instance-b",
+        status_probe: None,
     })
     .await;
 
@@ -200,6 +210,27 @@ async fn sticky_worker_down_retires_sandbox_without_503_or_migrate() {
             .unwrap();
     assert_eq!(node, "box-a");
     assert_eq!(retired, 0);
+
+    // Identification still succeeds while the following status probe stalls.
+    let mcp_path = format!("/v1/sandboxes/{SANDBOX_ID}/mcp");
+    let failed = controller_call(&app, Method::POST, &mcp_path, "{}");
+    tokio::pin!(failed);
+    tokio::select! {
+        result = probe.changed() => result.unwrap(),
+        response = &mut failed => panic!("MCP returned {} before its probe", response.status()),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let failed = failed.await;
+    tokio::time::resume();
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response_json(failed).await["type"],
+        "urn:peri:sandbox:problem:outcome-unknown"
+    );
+    drop(probe);
+    let retry = controller_call(&app, Method::POST, &mcp_path, "{}").await;
+    assert_eq!(retry.status(), StatusCode::NO_CONTENT);
 
     // Sticky worker A dies; B stays healthy — must close, not migrate to B.
     stop_a.send(()).unwrap();

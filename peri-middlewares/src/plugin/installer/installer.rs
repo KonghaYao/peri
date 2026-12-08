@@ -3,6 +3,10 @@ use super::InstallScope;
 use super::Path;
 use super::PathBuf;
 use super::PluginConfigError;
+use crate::plugin::marketplace::{
+    directory_location, read_manifest_from_path, registered_index, registered_location,
+};
+use crate::plugin::types::MarketplaceManifest;
 
 // ─── Plugin Discovery ──────────────────────────────────────────────────
 
@@ -13,12 +17,15 @@ pub fn find_plugin_in_marketplaces(
     plugin_name: &str,
     marketplace_cache_dir: &Path,
 ) -> Result<String, InstallerError> {
-    let known = crate::plugin::config::load_known_marketplaces(None)
-        .map_err(|e| InstallerError::SettingsError(e.to_string()))?;
+    let registry = marketplace_cache_dir.with_file_name("known_marketplaces.json");
+    let known = crate::plugin::config::load_known_marketplaces(Some(&registry))?;
 
     for mkt in &known {
         let mkt_name = crate::plugin::marketplace::MarketplaceManager::extract_name(&mkt.source);
-        match get_marketplace_manifest(&mkt_name, marketplace_cache_dir) {
+        let Some(location) = registered_location(mkt, marketplace_cache_dir) else {
+            continue;
+        };
+        match read_manifest_from_path(&location.manifest) {
             Ok(manifest) => {
                 if manifest.plugins.iter().any(|p| p.name == plugin_name) {
                     return Ok(mkt_name);
@@ -123,22 +130,35 @@ pub(crate) fn generate_synthetic_manifest(
 pub(crate) fn get_marketplace_manifest(
     marketplace: &str,
     marketplace_cache_dir: &Path,
-) -> Result<crate::plugin::types::MarketplaceManifest, InstallerError> {
-    let path = marketplace_cache_dir.join(marketplace);
-    let root = path.join("marketplace.json");
-    let subdir = path.join(".claude-plugin").join("marketplace.json");
-    let manifest_path = if root.exists() {
-        root
-    } else if subdir.exists() {
-        subdir
-    } else {
-        return Err(InstallerError::PluginNotFound {
-            name: String::new(),
-            marketplace: marketplace.into(),
-        });
-    };
-    super::read_manifest_from_path(&manifest_path)
-        .map_err(|e| InstallerError::SettingsError(e.to_string()))
+    claude_dir: &Path,
+) -> Result<(MarketplaceManifest, Option<PathBuf>), InstallerError> {
+    manifest_from_registry(
+        marketplace,
+        marketplace_cache_dir,
+        &claude_dir.join("plugins/known_marketplaces.json"),
+    )
+}
+
+pub(super) fn manifest_from_registry(
+    marketplace: &str,
+    marketplace_cache_dir: &Path,
+    registry: &Path,
+) -> Result<(MarketplaceManifest, Option<PathBuf>), InstallerError> {
+    let known = crate::plugin::config::load_known_marketplaces(Some(registry))?;
+    let registration = registered_index(marketplace, &known, marketplace_cache_dir)
+        .map_err(|e| InstallerError::SettingsError(e.to_string()))?;
+    let location = match registration {
+        Some(index) => registered_location(&known[index], marketplace_cache_dir),
+        // Older installations can have a cached catalog without a registry entry.
+        None => directory_location(marketplace_cache_dir.join(marketplace)),
+    }
+    .ok_or_else(|| InstallerError::PluginNotFound {
+        name: String::new(),
+        marketplace: marketplace.into(),
+    })?;
+    let manifest = read_manifest_from_path(&location.manifest)
+        .map_err(|e| InstallerError::SettingsError(e.to_string()))?;
+    Ok((manifest, location.source_root))
 }
 
 pub(crate) fn atomic_write_settings(

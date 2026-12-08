@@ -76,7 +76,8 @@ impl MarketplaceManager {
                 super::super::find_marketplace_json(std::path::Path::new(path))
             }
             MarketplaceSource::Npm { .. } => {
-                super::super::find_marketplace_json(&cache_base.join(name))
+                super::super::npm_marketplace_root(&cache_base.join(name))
+                    .and_then(|root| super::super::find_marketplace_json(&root))
             }
         };
         path.and_then(|p| {

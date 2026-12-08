@@ -4,7 +4,6 @@ use thiserror::Error;
 
 #[cfg(test)]
 use crate::plugin::config::{load_installed_plugins, save_installed_plugins};
-use crate::plugin::marketplace::read_manifest_from_path;
 use crate::plugin::types::InstallScope;
 #[cfg(test)]
 use crate::plugin::types::{InstalledPlugin, InstalledPlugins};

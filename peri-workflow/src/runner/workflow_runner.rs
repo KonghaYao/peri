@@ -425,27 +425,40 @@ impl WorkflowRunner {
         let started_at_iso = peri_time::now_utc_rfc3339();
 
         // 1. Persist script
-        match journal_store.init_run(&run_id, &input.script) {
-            Ok(()) => {}
-            Err(e) => {
-                let err = WorkflowError::Io(e);
-                crate::runner::terminal::send_failure(
-                    &done_tx,
-                    Some(&journal_store),
-                    &run_id,
-                    &input,
-                    &started_at_iso,
-                    &err,
-                    None,
-                );
-                return Err(err);
-            }
-        }
+        let run_lease =
+            match journal_store.init_run_for(&run_id, &input.script, input.resume_from.is_some()) {
+                Ok(lease) => lease,
+                Err(e) => {
+                    let err = WorkflowError::Io(e);
+                    crate::runner::terminal::send_failure(
+                        &done_tx,
+                        Some(&journal_store),
+                        &run_id,
+                        &input,
+                        &started_at_iso,
+                        &err,
+                        None,
+                    );
+                    return Err(err);
+                }
+            };
 
         // 2. Resume: read old journal if resume_from is set
         let (resume_entries, resume_tools) = if let Some(ref old_run_id) = input.resume_from {
-            let entries = match journal_store.read_all_strict(old_run_id) {
-                Ok(entries) => entries,
+            let load = || -> std::io::Result<_> {
+                let entries = journal_store.read_all_strict(old_run_id)?;
+                let agent_prefix = crate::runner::run_protocol::reusable_journal_prefix(entries);
+                let count =
+                    u64::try_from(agent_prefix.len()).expect("journal prefix length fits in u64");
+                let tools = journal_store.read_tools_strict(old_run_id)?;
+                let tool_prefix = crate::runner::run_protocol::replayable_tool_prefix(tools, count);
+                if tool_prefix.is_empty() {
+                    journal_store.finish_tool_replay(&run_id)?;
+                }
+                Ok((Some(agent_prefix), Some(tool_prefix)))
+            };
+            match load() {
+                Ok(prefixes) => prefixes,
                 Err(error) => {
                     let err = WorkflowError::Io(error);
                     crate::runner::terminal::send_failure(
@@ -459,38 +472,15 @@ impl WorkflowRunner {
                     );
                     return Err(err);
                 }
-            };
-            let agent_prefix = crate::runner::run_protocol::reusable_journal_prefix(entries);
-            let replayed_agent_prefix_len =
-                u64::try_from(agent_prefix.len()).expect("journal prefix length fits in u64");
-            // tools.jsonl 与 journal.jsonl 同口径 fail closed：坏行意味着工具前缀
-            // 不可确认；静默丢弃会让 Node 重放错位。
-            let tool_entries = match journal_store.read_tools_strict(old_run_id) {
-                Ok(entries) => entries,
-                Err(error) => {
-                    let err = WorkflowError::Io(error);
-                    crate::runner::terminal::send_failure(
-                        &done_tx,
-                        Some(&journal_store),
-                        &run_id,
-                        &input,
-                        &started_at_iso,
-                        &err,
-                        None,
-                    );
-                    return Err(err);
-                }
-            };
-            (
-                Some(agent_prefix),
-                Some(crate::runner::run_protocol::replayable_tool_prefix(
-                    tool_entries,
-                    replayed_agent_prefix_len,
-                )),
-            )
+            }
         } else {
             (None, None)
         };
+
+        let last_replay_seq = resume_tools
+            .as_ref()
+            .and_then(|prefix| prefix.last())
+            .map(|entry| entry.tool_seq);
 
         // 3. Prepare the validated runtime artifact and command.
         let command = match prepare_workflow_command().await {
@@ -668,6 +658,7 @@ impl WorkflowRunner {
         }
 
         let message_loop = MessageLoop {
+            last_replay_seq,
             run_scope: Arc::clone(&run_scope),
             agent_task_sink: self.agent_task_sink(),
             agent_executor: Arc::clone(&self.agent_executor),
@@ -740,7 +731,10 @@ impl WorkflowRunner {
         self.agent_executor.forget_run(&run_id);
 
         // Cleanup old runs from journal
-        let _ = journal_store.cleanup_old_runs();
+        drop(run_lease);
+        if let Err(error) = journal_store.cleanup_old_runs() {
+            tracing::warn!(target: "workflow", %error, "failed to clean up old workflow runs");
+        }
 
         // Cleanup completed runs from progress store（防止内存泄漏 S-PERF4）
         progress_store.cleanup_completed();

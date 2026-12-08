@@ -6,13 +6,22 @@ use thiserror::Error;
 use crate::plugin::types::{MarketplaceManifest, MarketplaceSource, PluginAuthor};
 
 mod fetch;
+mod location;
 mod manager;
+
+use location::npm_marketplace_root;
+pub(crate) use location::{directory_location, registered_index};
+pub use location::{registered_location, remove_marketplace, MarketplaceLocation};
 
 pub use manager::MarketplaceManager;
 
 #[cfg(test)]
 #[path = "marketplace_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "registered_marketplace_test.rs"]
+mod registered_marketplace_tests;
 
 mod marketplace_entry;
 pub use marketplace_entry::find_marketplace_json;

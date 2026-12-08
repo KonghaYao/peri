@@ -514,7 +514,7 @@ impl Controller {
                 .endpoint
                 .join(&format!("/v1/sandboxes/{id}"))
                 .map_err(Problem::internal)?;
-            let status = match self
+            let status = self
                 .client
                 .get(status_url)
                 .bearer_auth(&node.token)
@@ -522,14 +522,15 @@ impl Controller {
                 .timeout(Duration::from_secs(5))
                 .send()
                 .await
-            {
-                Ok(status) => status,
-                Err(_) => {
-                    // Status probe never left this process; sticky target is gone.
-                    self.retire_sticky(id).await?;
-                    return closed_after_sticky_loss(kind, &parts.method);
-                }
-            };
+                .map_err(|error| {
+                    tracing::warn!(
+                        sandbox_id = %id,
+                        node = %placement.node,
+                        %error,
+                        "executor status probe failed"
+                    );
+                    Problem::unknown("could not confirm executor status before forwarding MCP")
+                })?;
             if !status.status().is_success() {
                 return relay(status).await;
             }

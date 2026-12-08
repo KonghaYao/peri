@@ -21,6 +21,7 @@ pub async fn uninstall_plugin(
         project_dir
     };
     let plugins_path = claude_dir.join("plugins").join("installed_plugins.json");
+    let _lock = install::lock_installations(claude_dir).await?;
     let mut installed = config::load_installed_plugins(Some(&plugins_path))?;
 
     let entry = super::installation_for_mutation(&installed, plugin_id, scope, project_dir)?;
@@ -57,30 +58,31 @@ pub async fn uninstall_plugin(
             if scope == crate::plugin::types::InstallScope::User {
                 remove_plugin_options(plugin_id, claude_dir)?;
             }
-
-            let _ = mark_orphaned(&install_path).await;
         }
     }
 
+    if !is_external
+        && !installed
+            .plugins
+            .iter()
+            .any(|p| p.install_path == install_path)
+    {
+        if let Err(error) = mark_orphaned(&install_path) {
+            tracing::warn!(path = %install_path.display(), %error, "plugin cache could not be marked for cleanup");
+        }
+    }
     Ok(())
 }
 
 /// 标记插件版本为孤儿（延迟删除）
-async fn mark_orphaned(install_path: &Path) -> Result<(), InstallerError> {
-    if !install_path.exists() {
-        return Ok(());
+pub(super) fn mark_orphaned(install_path: &Path) -> Result<(), InstallerError> {
+    if install_path.try_exists()? {
+        std::fs::write(
+            install_path.join(".orphaned_at"),
+            peri_time::now_utc_rfc3339(),
+        )?;
     }
-
-    tokio::task::spawn_blocking({
-        let path = install_path.to_path_buf();
-        move || {
-            let orphaned_file = path.join(".orphaned_at");
-            let _ = std::fs::write(&orphaned_file, peri_time::now_utc_rfc3339());
-            Ok::<(), InstallerError>(())
-        }
-    })
-    .await
-    .map_err(|e| InstallerError::SettingsError(format!("spawn_blocking 失败: {e}")))?
+    Ok(())
 }
 
 /// 从 settings.json 删除插件配置选项
@@ -117,9 +119,11 @@ pub async fn check_updates(
         let (name, marketplace) = plugin.id.split_once('@').unwrap_or((&plugin.id, ""));
 
         if !manifest_cache.contains_key(marketplace) {
-            if let Ok(manifest) =
-                super::get_marketplace_manifest(marketplace, marketplace_cache_dir)
-            {
+            if let Ok((manifest, _)) = super::installer::manifest_from_registry(
+                marketplace,
+                marketplace_cache_dir,
+                &marketplace_cache_dir.with_file_name("known_marketplaces.json"),
+            ) {
                 manifest_cache.insert(marketplace.to_string(), manifest);
             } else {
                 continue;

@@ -29,16 +29,15 @@ export class ChatFactHub {
             }
             return () => {};
         }
-        this.observers.add(observer);
         const log = this.log;
         const target = this.target;
+        if (log?.overflowed) {
+            throw new ChatViewReplayOverflowError(
+                "Chat fact log overflowed; rebind before attaching a new view",
+            );
+        }
+        this.observers.add(observer);
         if (target && log) {
-            if (log.overflowed) {
-                this.observers.delete(observer);
-                throw new ChatViewReplayOverflowError(
-                    "Chat fact log overflowed; rebind before attaching a new view",
-                );
-            }
             try {
                 observer.onBinding(target, log.replay());
             } catch {
@@ -53,11 +52,10 @@ export class ChatFactHub {
     /** 提交新绑定：替换日志、回放初始化材料，再进入 live。 */
     bind(target: ChatBindingTarget, initialFacts: readonly ChatFact[]): void {
         const log = new FactLog(this.chatId, target);
-        for (const fact of initialFacts) log.append(fact);
+        // 已挂载的视图需要完整的初始绑定，回放预算仅用于后续订阅。
+        const replay = initialFacts.map((fact) => log.append(fact));
         this.log = log;
         this.target = target;
-        if (log.overflowed) return;
-        const replay = log.replay();
         for (const observer of [...this.observers]) {
             try {
                 observer.onBinding(target, replay);

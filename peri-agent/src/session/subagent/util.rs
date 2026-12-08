@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::agent::react::AgentOutput;
-use crate::messages::BaseMessage;
-use crate::session::Session;
+use crate::messages::{BaseMessage, MessageId};
+use crate::session::{MessageTranscript, Session, TranscriptEntry};
 
 // ─── 工具函数（自 tool/mod.rs / mod.rs 迁移） ──────────────────────────────
 
@@ -11,23 +12,45 @@ use crate::session::Session;
 pub fn extract_last_ai_text(session: &Arc<Session>) -> String {
     let transcript = session.transcript();
     let tx = transcript.read();
-    tx.visible_messages()
-        .iter()
+    last_ai_text(tx.visible_messages().into_iter())
+}
+
+fn last_ai_text<'a>(messages: impl DoubleEndedIterator<Item = &'a BaseMessage>) -> String {
+    messages
         .rev()
-        .find_map(|m| {
-            if matches!(m, BaseMessage::Ai { .. }) {
-                let t = m.content();
-                let trimmed = t.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            } else {
-                None
-            }
-        })
+        .filter(|message| matches!(message, BaseMessage::Ai { .. }))
+        .map(|message| message.content())
+        .find(|text| !text.trim().is_empty())
+        .map(|text| text.trim().to_owned())
         .unwrap_or_default()
+}
+
+fn own_messages(transcript: &MessageTranscript) -> impl DoubleEndedIterator<Item = &BaseMessage> {
+    transcript.entries()[transcript.ancestor_len()..]
+        .iter()
+        .filter_map(TranscriptEntry::as_message)
+}
+
+/// Stable IDs distinguish previous executions even when compaction removes or reorders entries.
+pub(super) struct ChildRunReplies {
+    prior_ai: HashSet<MessageId>,
+}
+
+impl ChildRunReplies {
+    pub(super) fn capture(transcript: &MessageTranscript) -> Self {
+        Self {
+            prior_ai: own_messages(transcript)
+                .filter(|message| matches!(message, BaseMessage::Ai { .. }))
+                .map(BaseMessage::id)
+                .collect(),
+        }
+    }
+
+    pub(super) fn latest_text(&self, transcript: &MessageTranscript) -> String {
+        last_ai_text(own_messages(transcript).filter(|message| {
+            !self.prior_ai.contains(&message.id()) && !transcript.flags(message.id()).excluded
+        }))
+    }
 }
 
 /// 从 session transcript 统计 subagent 实际执行的工具调用次数。

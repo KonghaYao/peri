@@ -147,9 +147,10 @@ fn load_marketplace_data() -> Vec<MsEntry> {
             let name = peri_middlewares::plugin::MarketplaceManager::extract_name(&km.source);
 
             // 确定状态
-            let cache_path = cache_dir.join(&name);
             let manifest_path =
-                peri_middlewares::plugin::marketplace::find_marketplace_json(&cache_path);
+                peri_middlewares::plugin::marketplace::registered_location(km, &cache_dir)
+                    .map(|location| location.manifest)
+                    .filter(|p| p.is_file());
             let mut status = if km.install_location.is_empty() {
                 MsStatus::NotFound
             } else if manifest_path.is_none() {
@@ -268,12 +269,12 @@ fn load_discover_plugins_from_disk() -> Vec<PluginSearchResultItem> {
 
     for km in &known {
         let mp_name = peri_middlewares::plugin::MarketplaceManager::extract_name(&km.source);
-        let mp_dir = cache_dir.join(&mp_name);
-        let manifest_path =
-            match peri_middlewares::plugin::marketplace::find_marketplace_json(&mp_dir) {
-                Some(path) => path,
-                None => continue,
-            };
+        let Some(location) =
+            peri_middlewares::plugin::marketplace::registered_location(km, &cache_dir)
+        else {
+            continue;
+        };
+        let manifest_path = location.manifest;
         if let Ok(content) = std::fs::read_to_string(&manifest_path)
             && let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&content)
             && let Some(plugin_list) = manifest.get("plugins").and_then(|v| v.as_array())

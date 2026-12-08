@@ -3,6 +3,7 @@
 "apt:ca-certificates" = "latest"
 "apt:curl" = "latest"
 "apt:tini" = "latest"
+"apt:util-linux" = { env = "gateway" } # flock for shared-volume identity initialization
 "apt:bash" = { env = ["mini", "sandbox"] }
 "apt:bubblewrap" = { env = "sandbox" }
 "apt:git" = { env = "sandbox" }

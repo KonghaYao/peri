@@ -401,3 +401,69 @@ async fn resume_replays_recorded_tool_without_reinvoking_host() {
 
     consumer.stop().await;
 }
+
+/// A host tool already ran when its result write failed. Catching the script error
+/// must not turn the run green, and restoring an empty file must not re-run the tool.
+#[tokio::test]
+#[serial]
+async fn tool_journal_failure_is_fatal_and_cannot_reexecute_on_resume() {
+    if !require_explicit_engine() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let invoker = Arc::new(RecordingToolInvoker::gated(
+        WorkflowToolOutcome::Ok {
+            structured_content: None,
+            content: "done".into(),
+        },
+        Arc::clone(&entered),
+        Arc::clone(&gate),
+    ));
+    let (runtime, consumer, mut notifications) = start_real_engine_with_tools(
+        dir.path().to_str().unwrap(),
+        invoker.clone(),
+        "session-journal-failure",
+    )
+    .await;
+    let script =
+        "export const meta = { name: 'journal-failure', description: 'journal failure' }; \
+                  try { await tool('Read', {}) } catch (e) { return { code: e.code } }; \
+                  return { code: 'ok' };";
+    let started = runtime
+        .start_run(json!({ "script": script }))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), entered.notified())
+        .await
+        .unwrap();
+    let journal = run_dir(dir.path(), &started.run_id).join("tools.jsonl");
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    gate.notify_one();
+
+    let result = tokio::time::timeout(Duration::from_secs(20), notifications.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.status, WorkflowRunStatus::Failed, "{result:?}");
+    assert!(result.unknown_side_effects);
+    let state = read_run_json(dir.path(), &started.run_id, "state.json");
+    assert_eq!(state["return_value"]["code"], "outcome_unknown");
+    std::fs::remove_dir(&journal).unwrap();
+    std::fs::File::create(&journal).unwrap();
+    let _ = runtime.resume(&started.run_id).await;
+    let resumed = tokio::time::timeout(Duration::from_secs(20), notifications.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.status, WorkflowRunStatus::Failed, "{resumed:?}");
+    assert!(resumed
+        .error
+        .unwrap()
+        .contains("no confirmed journal result"));
+    assert_eq!(invoker.calls().len(), 1);
+    consumer.stop().await;
+}

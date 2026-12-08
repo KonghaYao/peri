@@ -7,14 +7,12 @@ import { dispatcher } from "./dispatch";
 // ---------------------------------------------------------------------------
 const WEBHOOK_SECRET = process.env.GITHUB_WEBHOOK_SECRET;
 
-if (!WEBHOOK_SECRET) {
-    console.warn(
-        "[webhook] GITHUB_WEBHOOK_SECRET not set — signature verification disabled",
-    );
+if (!WEBHOOK_SECRET?.trim()) {
+    throw new Error("GITHUB_WEBHOOK_SECRET is required");
 }
 
 export const webhooks = new Webhooks({
-    secret: WEBHOOK_SECRET || "no-secret-set",
+    secret: WEBHOOK_SECRET,
 });
 
 // ---------------------------------------------------------------------------
