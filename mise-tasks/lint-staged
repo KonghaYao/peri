@@ -9,9 +9,9 @@ if [ -z "$changed_crates" ]; then
 fi
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
-    ./scripts/cargo-rmcp-patched.sh clippy --locked $changed_crates --lib --bins -- -D warnings
+    ./scripts/cargo-rmcp-patched.sh clippy --locked --no-deps $changed_crates --lib --bins -- -D warnings
     ;;
   *)
-    ./scripts/cargo-rmcp-patched.sh clippy --locked $changed_crates --all-targets -- -D warnings
+    ./scripts/cargo-rmcp-patched.sh clippy --locked --no-deps $changed_crates --all-targets -- -D warnings
     ;;
 esac
