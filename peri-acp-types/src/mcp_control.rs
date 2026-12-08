@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+// Rust 1.99 clippy baseline: boxing these fields would change constructors and
+// pattern surfaces across the MCP control call sites.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "action",
@@ -117,6 +120,8 @@ impl McpControlRequest {
 }
 
 /// Committed effective outcome for one named instance after persist (§8).
+// Rust 1.99 clippy baseline; see the reason on `McpControlRequest`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -205,8 +210,8 @@ impl McpRegistrationConfig {
             defer_loading: None,
             source: None,
             workspace_path: None,
-        allowed_tools: None,
-        x_registry: None,
+            allowed_tools: None,
+            x_registry: None,
         };
         match self {
             Self::Stdio { command, args, env } => {
