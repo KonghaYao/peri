@@ -193,6 +193,7 @@ forward_store_methods! {
     async fn swarm_update_session(update: SwarmSessionUpdate) -> Result<(), StoreError>;
     async fn swarm_patch_session(patch: SwarmSessionPatch) -> Result<(), StoreError>;
     async fn swarm_list_sessions(window: &SessionsWindow) -> Result<Vec<SwarmSessionRow>, StoreError>;
+    async fn swarm_unsettled_sessions(after: Option<&str>, limit: u32) -> Result<Vec<SwarmSessionRow>, StoreError>;
     async fn swarm_delete_session(logical_id: &str) -> Result<(), StoreError>;
     async fn swarm_append_item(row: SwarmItemRow) -> Result<(), StoreError>;
     async fn swarm_append_items(rows: &[SwarmItemRow], progress: Option<SwarmSessionUpdate>) -> Result<(), StoreError>;
@@ -203,6 +204,7 @@ forward_store_methods! {
     async fn swarm_get_item(logical_id: &str, item_id: &str) -> Result<Option<SwarmItemRow>, StoreError>;
     async fn swarm_put_input(row: SwarmInputRow) -> Result<InputPut, StoreError>;
     async fn swarm_get_input(logical_id: &str, input_id: &str) -> Result<Option<SwarmInputRow>, StoreError>;
+    async fn swarm_set_input_state(logical_id: &str, input_id: &str, state: crate::domain::InputState) -> Result<bool, StoreError>;
     async fn swarm_put_binding(row: SwarmBindingRow) -> Result<(), StoreError>;
     async fn swarm_get_binding(logical_env_id: &str) -> Result<Option<SwarmBindingRow>, StoreError>;
     async fn swarm_environment_in_use(logical_env_id: &str) -> Result<bool, StoreError>;
@@ -210,6 +212,7 @@ forward_store_methods! {
     async fn swarm_list_bindings(after: Option<&str>, order: ItemOrder, limit: u32) -> Result<Vec<SwarmBindingRow>, StoreError>;
     async fn swarm_record_turn_usage(logical_id: &str, turn_id: &str, created_at: i64, started_at: Option<i64>, usage: &serde_json::Value) -> Result<(), StoreError>;
     async fn swarm_get_turn(logical_id: &str, turn_id: &str) -> Result<Option<SwarmTurnRow>, StoreError>;
+    async fn swarm_latest_failed_turn(logical_id: &str) -> Result<Option<SwarmTurnRow>, StoreError>;
     async fn swarm_turn_page(logical_id: &str, window: &TurnsWindow) -> Result<Vec<SwarmTurnRow>, StoreError>;
     async fn swarm_session_usage_turns(logical_id: &str, limit: u32) -> Result<Vec<SwarmTurnUsageRow>, StoreError>;
     async fn swarm_turn_usage_window(start_at: i64, end_at: i64, limit: u32) -> Result<Vec<SwarmTurnUsageRow>, StoreError>;

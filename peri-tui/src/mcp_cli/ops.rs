@@ -3,33 +3,33 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use peri_acp_types::plugin::{
     ConfigSource, McpRegistryInstallRef, McpRegistryProvenance, McpServerConfig,
 };
 use peri_config::{
-    validate_global_mcp_instance_name, GlobalMcpServerChange, McpRegistrySourceChange,
-    McpRegistrySourceConfig, PERI_MARKET_REGISTRY_ALIAS,
+    GlobalMcpServerChange, McpRegistrySourceChange, McpRegistrySourceConfig,
+    PERI_MARKET_REGISTRY_ALIAS, validate_global_mcp_instance_name,
 };
 use peri_mcp_core::registry::{
-    convert_server_detail, ConvertError, InstallPlan, RegistryServerDetail,
+    ConvertError, InstallPlan, RegistryServerDetail, convert_server_detail,
 };
 use peri_middlewares::mcp::doctor::{
-    diagnose_deep, diagnose_static, DeepProbe, DeepProbeOutcome, DiagnosticReport,
-    DiagnosticScope, DiagnosticStatus, ProcessEnv,
+    DeepProbe, DeepProbeOutcome, DiagnosticReport, DiagnosticScope, DiagnosticStatus, ProcessEnv,
+    diagnose_deep, diagnose_static,
 };
 use peri_middlewares::mcp::registry::{
-    enabled_sources, find_source_by_alias, resolve_registry_sources, RegistryClient,
-    ResolvedRegistrySource, DEFAULT_PAGE_LIMIT, OFFICIAL_ALIAS,
+    DEFAULT_PAGE_LIMIT, OFFICIAL_ALIAS, RegistryClient, ResolvedRegistrySource, enabled_sources,
+    find_source_by_alias, resolve_registry_sources,
 };
 use serde_json::json;
 use uuid::Uuid;
 
 use super::commands::{McpCommand, RegistryCommand};
-use super::context::{open_authority, McpCliContext};
+use super::context::{McpCliContext, open_authority};
 use super::redact::{redact_json_value, redact_server_config};
-use super::runtime::{apply_remove, apply_upsert, DisconnectedRuntime, SessionRuntime};
+use super::runtime::{DisconnectedRuntime, SessionRuntime, apply_remove, apply_upsert};
 
 /// Doctor 退出码：0 无阻塞、1 有阻塞、2 未完成。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +44,7 @@ pub fn doctor_exit_code(report: &DiagnosticReport) -> DoctorExit {
     if report.has_blocking() {
         return DoctorExit::Blocking;
     }
-    if report.mode == peri_middlewares::mcp::doctor::DiagnosticMode::Deep
-        && deep_incomplete(report)
+    if report.mode == peri_middlewares::mcp::doctor::DiagnosticMode::Deep && deep_incomplete(report)
     {
         return DoctorExit::Incomplete;
     }
@@ -67,10 +66,7 @@ pub async fn run(command: McpCommand) -> Result<i32> {
     run_with_runtime(command, &DisconnectedRuntime).await
 }
 
-pub async fn run_with_runtime(
-    command: McpCommand,
-    runtime: &dyn SessionRuntime,
-) -> Result<i32> {
+pub async fn run_with_runtime(command: McpCommand, runtime: &dyn SessionRuntime) -> Result<i32> {
     match command {
         McpCommand::List => {
             cmd_list()?;
@@ -86,7 +82,13 @@ pub async fn run_with_runtime(
             limit,
             cursor,
         } => {
-            cmd_search(query.as_deref(), registry.as_deref(), limit, cursor.as_deref()).await?;
+            cmd_search(
+                query.as_deref(),
+                registry.as_deref(),
+                limit,
+                cursor.as_deref(),
+            )
+            .await?;
             Ok(0)
         }
         McpCommand::Show {
@@ -147,10 +149,7 @@ fn cmd_list() -> Result<()> {
         println!("global: {}", ctx.global_path().display());
         return Ok(());
     }
-    println!(
-        "{:<24} {:<10} {:<12} {}",
-        "NAME", "SCOPE", "SOURCE", "DETAIL"
-    );
+    println!("{:<24} {:<10} {:<12} DETAIL", "NAME", "SCOPE", "SOURCE");
     println!("{}", "-".repeat(72));
     let mut names: Vec<_> = servers.keys().collect();
     names.sort();
@@ -207,7 +206,7 @@ async fn cmd_registry(action: RegistryCommand) -> Result<()> {
             let ctx = open_authority()?;
             let value = settings_fragment_for_sources(&ctx)?;
             let sources = resolve_registry_sources(&value).map_err(|e| anyhow!("{e}"))?;
-            println!("{:<16} {:<8} {}", "ALIAS", "STATUS", "URL");
+            println!("{:<16} {:<8} URL", "ALIAS", "STATUS");
             println!("{}", "-".repeat(72));
             for s in sources {
                 let status = if s.disabled { "disabled" } else { "enabled" };
@@ -256,7 +255,9 @@ async fn cmd_registry(action: RegistryCommand) -> Result<()> {
                     linked.join(", ")
                 );
             }
-            let change = McpRegistrySourceChange::Remove { alias: alias.clone() };
+            let change = McpRegistrySourceChange::Remove {
+                alias: alias.clone(),
+            };
             let _preview = ctx.preview_registries(&change)?;
             if !confirm(&format!("Remove registry `{alias}`?"), yes)? {
                 println!("Cancelled.");
@@ -269,11 +270,7 @@ async fn cmd_registry(action: RegistryCommand) -> Result<()> {
     }
 }
 
-async fn mutate_registry(
-    change: McpRegistrySourceChange,
-    verb: &str,
-    yes: bool,
-) -> Result<()> {
+async fn mutate_registry(change: McpRegistrySourceChange, verb: &str, yes: bool) -> Result<()> {
     let mut ctx = open_authority()?;
     let alias = match &change {
         McpRegistrySourceChange::Enable { alias }
@@ -304,10 +301,12 @@ fn managed_instances_for_alias(ctx: &McpCliContext, alias: &str) -> Result<Vec<S
     };
     let mut out = Vec::new();
     for (name, cfg) in &ctx.snapshot.mcp().mcp_servers {
-        if let Some(p) = &cfg.x_registry {
-            if p.registry == source.base_url {
-                out.push(name.clone());
-            }
+        if cfg
+            .x_registry
+            .as_ref()
+            .is_some_and(|p| p.registry == source.base_url)
+        {
+            out.push(name.clone());
         }
     }
     out.sort();
@@ -343,7 +342,7 @@ async fn cmd_search(
     if result.response.servers.is_empty() {
         println!("(no results)");
     } else {
-        println!("{:<40} {:<12} {}", "NAME", "VERSION", "STATUS");
+        println!("{:<40} {:<12} STATUS", "NAME", "VERSION");
         println!("{}", "-".repeat(72));
         for item in &result.response.servers {
             let status = peri_mcp_core::registry::parse_lifecycle_status(item.meta.as_ref());
@@ -439,10 +438,7 @@ async fn cmd_install(
             .response
     };
     if exact.server.name != name && exact.server.name != requested_name {
-        bail!(
-            "registry returned different name: {}",
-            exact.server.name
-        );
+        bail!("registry returned different name: {}", exact.server.name);
     }
 
     let plan = convert_server_detail(&exact, &source.base_url).map_err(|e| match e {
@@ -469,7 +465,10 @@ async fn cmd_install(
             return Ok(());
         }
     } else if plan.lifecycle.is_deprecated() {
-        println!("warning: installing deprecated version {}", exact.server.version);
+        println!(
+            "warning: installing deprecated version {}",
+            exact.server.version
+        );
     }
 
     let local = as_name
@@ -486,12 +485,14 @@ async fn cmd_install(
     }
     // 同来源条目已安装？
     for (existing_name, cfg) in &ctx.snapshot.mcp().mcp_servers {
-        if let Some(p) = &cfg.x_registry {
-            if p.registry == source.base_url && p.name == exact.server.name {
-                bail!(
-                    "catalog entry already installed as `{existing_name}`; manage/update that instance"
-                );
-            }
+        if cfg
+            .x_registry
+            .as_ref()
+            .is_some_and(|p| p.registry == source.base_url && p.name == exact.server.name)
+        {
+            bail!(
+                "catalog entry already installed as `{existing_name}`; manage/update that instance"
+            );
         }
     }
 
@@ -531,7 +532,10 @@ fn print_install_preview(
     println!("Install preview");
     println!("  local: {local}");
     println!("  registry: {} ({})", source.alias, source.base_url);
-    println!("  catalog: {}@{}", detail.server.name, detail.server.version);
+    println!(
+        "  catalog: {}@{}",
+        detail.server.name, detail.server.version
+    );
     println!("  lifecycle: {}", plan.lifecycle.as_str());
     if preview.migrates_top_level_to_nested {
         println!("  note: will migrate top-level mcpServers → config.mcpServers");
@@ -568,17 +572,19 @@ async fn cmd_check(local: Option<&str>) -> Result<()> {
                     "{name}: local={} remote={} → {status}",
                     prov.version, remote.version
                 );
-                if let (McpRegistryInstallRef::Npm { .. }, Ok(plan)) = (
+                let (McpRegistryInstallRef::Npm { .. }, Ok(plan)) = (
                     &prov.install,
                     convert_server_detail(&result.response, &prov.registry),
-                ) {
-                    if let Some(local_cfg) = ctx.snapshot.mcp().mcp_servers.get(&name) {
-                        if install_fingerprint(local_cfg) != install_fingerprint(&plan.config)
-                            && remote.version == prov.version
-                        {
-                            println!("  note: same catalog version but install declaration differs");
-                        }
-                    }
+                ) else {
+                    continue;
+                };
+                let Some(local_cfg) = ctx.snapshot.mcp().mcp_servers.get(&name) else {
+                    continue;
+                };
+                if install_fingerprint(local_cfg) != install_fingerprint(&plan.config)
+                    && remote.version == prov.version
+                {
+                    println!("  note: same catalog version but install declaration differs");
                 }
             }
             Err(e) => println!("{name}: cannot confirm — {e}"),
@@ -641,8 +647,8 @@ async fn update_one(
         .await
         .map_err(|e| anyhow!("{e}"))?
         .response;
-    let plan = convert_server_detail(&exact, &prov.registry)
-        .map_err(|e| anyhow!("convert: {e}"))?;
+    let plan =
+        convert_server_detail(&exact, &prov.registry).map_err(|e| anyhow!("convert: {e}"))?;
 
     // 安装方式必须匹配原选择。
     if std::mem::discriminant(&plan.config.x_registry.as_ref().unwrap().install)
@@ -739,13 +745,7 @@ async fn cmd_doctor(local: Option<&str>, deep: bool, json: bool) -> Result<Docto
 
     let report = if deep {
         let targets: Vec<String> = filtered.keys().cloned().collect();
-        diagnose_deep(
-            &filtered,
-            &targets,
-            &ProcessEnv,
-            &UnavailableDeepProbe,
-        )
-        .await
+        diagnose_deep(&filtered, &targets, &ProcessEnv, &UnavailableDeepProbe).await
     } else {
         diagnose_static(&filtered, &ProcessEnv)
     };
@@ -1008,11 +1008,6 @@ pub async fn install_from_detail_json(
     Ok(local)
 }
 
-pub async fn uninstall_local(
-    local: &str,
-    yes: bool,
-    runtime: &dyn SessionRuntime,
-) -> Result<()> {
+pub async fn uninstall_local(local: &str, yes: bool, runtime: &dyn SessionRuntime) -> Result<()> {
     cmd_uninstall(local, yes, runtime).await
 }
-

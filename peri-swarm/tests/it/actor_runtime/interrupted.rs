@@ -6,6 +6,8 @@ use peri_acp_types::session_resources::SessionStoreShutdownPort;
 use peri_acp_types::store::PersistedPayload;
 use peri_acp_types::thread::WorkState;
 use peri_resources::Resources;
+use peri_swarm::domain::{SessionStatus, SessionsWindow};
+use peri_swarm::service::UpdateField;
 use peri_swarm::store::SwarmSessionUpdate;
 
 async fn replay_terminals(
@@ -300,4 +302,294 @@ async fn crash_after_user_item_keeps_initial_input_once() {
         "recovery must not replay the initial prompt into the model"
     );
     next.shutdown_all().await;
+}
+
+/// #730/#731: a lost host is read as `in_progress`; the same key replays the old
+/// receipt (a permanent tombstone) and never opens or re-executes a turn. Only a
+/// fresh key settles the old turn and starts a new one.
+///
+/// This pins the idempotency half only: the receipt is not a delivery proof
+/// (#731), so the test never treats `existing` as a recovered turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_same_key_replay_is_a_tombstone_until_a_fresh_key() {
+    clear_telemetry_env();
+    let (base_url, stub) = start_stub().await;
+    let tmp = tempfile::tempdir().expect("workspace");
+    let cfg = service_config(&base_url, &tmp);
+    let store = Arc::new(MemorySwarmStore::new());
+    let logical = LogicalId::parse("interrupted-tombstone").expect("logical id");
+    let first = AcpSwarmService::new(store.clone(), cfg.clone());
+    first
+        .create_session(create_command(&logical, tmp.path(), None))
+        .await
+        .expect("create");
+    let opener_id = uuid(110);
+    let opener = user_input(&opener_id, InputMode::Turn, "original request");
+    let accepted = first.accept_input(&logical, opener.clone()).await.unwrap();
+    let old_turn = accepted.pending_turn.unwrap().turn_id;
+    first.shutdown_all().await;
+
+    // The durable half a killed host leaves: the turn opened, the session is
+    // still `running`, and the user item is the only item.
+    store
+        .swarm_upsert_turn(SwarmTurnRow {
+            logical_id: logical.as_str().to_owned(),
+            turn_id: old_turn.clone(),
+            status: peri_swarm::domain::TurnStatus::InProgress,
+            created_at: 100,
+            started_at: Some(100),
+            completed_at: None,
+            error: None,
+            usage: None,
+            subagent_id: None,
+        })
+        .await
+        .unwrap();
+    store
+        .swarm_update_session(SwarmSessionUpdate {
+            logical_id: logical.as_str().to_owned(),
+            state: SessionState::Running,
+            last_item_seq: 1,
+            last_activity_at: peri_time::now_utc_rfc3339(),
+        })
+        .await
+        .unwrap();
+
+    let next = AcpSwarmService::new(store.clone(), cfg);
+    let before = next.get_session(&logical).await.expect("session view");
+    assert_eq!(before.status, SessionStatus::InProgress);
+    assert_eq!(before.state, SessionState::Running);
+    assert_eq!(
+        before.turn.request_id, None,
+        "a restarted process has no live turn slot"
+    );
+
+    for _ in 0..2 {
+        let replay = next.accept_input(&logical, opener.clone()).await.unwrap();
+        assert_eq!(replay.outcome.disposition, Disposition::Existing);
+        assert!(
+            replay.pending_turn.is_none(),
+            "a same-key replay must not schedule a turn"
+        );
+    }
+    // #731: the receipt is `existing` forever; no turn, item or model call is
+    // added and the old persistent turn stays open.
+    let turns = next
+        .list_turns(
+            &logical,
+            TurnsWindow {
+                order: ItemOrder::Asc,
+                after: None,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(turns.data.len(), 1, "the replay opened no turn");
+    assert_eq!(turns.data[0].id, old_turn);
+    assert_eq!(turns.data[0].status, "in_progress");
+    assert_eq!(items_of(&next, &logical).await.len(), 1);
+    assert_eq!(stub.main_calls(), 0, "the replay re-executed nothing");
+
+    // A fresh key is the only operation that settles the lost turn.
+    let fresh_id = uuid(111);
+    let fresh = next
+        .accept_input(
+            &logical,
+            user_input(&fresh_id, InputMode::Turn, "fresh prompt"),
+        )
+        .await
+        .expect("fresh input recovers the session");
+    let new_turn = fresh.pending_turn.expect("a new turn");
+    assert_eq!(new_turn.turn_id, format!("turn_input_{fresh_id}"));
+    next.run_pending_turn(new_turn).await.unwrap();
+    wait_turn(
+        &next,
+        &logical,
+        &format!("turn_input_{fresh_id}"),
+        "completed",
+    )
+    .await;
+
+    let old = next.get_turn(&logical, &old_turn).await.unwrap();
+    assert_eq!(old.status, "failed");
+    assert_eq!(old.error.unwrap()["code"], json!("internal_error"));
+    let settled = next.get_session(&logical).await.expect("session view");
+    assert_eq!(settled.state, SessionState::Idle);
+    assert_eq!(settled.status, SessionStatus::Idle);
+    assert_eq!(
+        stub.main_calls(),
+        1,
+        "only the fresh input reached the model"
+    );
+    next.shutdown_all().await;
+}
+
+/// Association fields a caller can persist without a private ledger:
+/// `turn_input_<inputId>`, the item `payload.inputId`, and string metadata.
+/// The same key with a different body is a conflict, not a new execution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_associates_inputs_with_turn_and_item_identities() {
+    clear_telemetry_env();
+    let (base_url, stub) = start_stub().await;
+    let tmp = tempfile::tempdir().expect("workspace");
+    let cfg = service_config(&base_url, &tmp);
+    let service = AcpSwarmService::new(Arc::new(MemorySwarmStore::new()), cfg);
+    let logical = LogicalId::parse("recovery-association").expect("logical id");
+
+    let metadata: std::collections::BTreeMap<String, String> = [
+        ("logicalTask".to_owned(), "task-26".to_owned()),
+        ("attempt".to_owned(), "1".to_owned()),
+        ("source".to_owned(), "recovered-controller".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    let mut command = create_command(&logical, tmp.path(), None);
+    command.metadata = UpdateField::Set(metadata.clone());
+    service.create_session(command).await.expect("create");
+
+    let input_id = uuid(120);
+    let accepted = service
+        .accept_input(
+            &logical,
+            user_input(&input_id, InputMode::Turn, "associate me"),
+        )
+        .await
+        .expect("accept input");
+    let pending = accepted.pending_turn.expect("a turn");
+    assert_eq!(pending.turn_id, format!("turn_input_{input_id}"));
+
+    let page = service
+        .list_items(
+            &logical,
+            ItemsWindow {
+                order: ItemOrder::Asc,
+                after: None,
+                after_id: None,
+                limit: ItemsWindow::MAX_LIMIT,
+            },
+        )
+        .await
+        .expect("items");
+    let user = page
+        .items
+        .iter()
+        .find(|item| item.payload["role"] == json!("user"))
+        .expect("the accepted user item");
+    assert_eq!(user.item_id, format!("itim_input_{input_id}"));
+    assert_eq!(user.payload["inputId"], json!(input_id));
+
+    let view = service.get_session(&logical).await.expect("session view");
+    assert_eq!(view.metadata, metadata, "metadata values stay strings");
+
+    // Same key and body: the old receipt, no second item.
+    let replay = service
+        .accept_input(
+            &logical,
+            user_input(&input_id, InputMode::Turn, "associate me"),
+        )
+        .await
+        .expect("replay");
+    assert_eq!(replay.outcome.disposition, Disposition::Existing);
+    assert_eq!(page.items.len(), items_of(&service, &logical).await.len());
+
+    // Same key, different body: conflict before any receipt is written.
+    let conflict = service
+        .accept_input(
+            &logical,
+            user_input(&input_id, InputMode::Turn, "different body"),
+        )
+        .await
+        .expect_err("same key with a different body");
+    assert_eq!(conflict.kind(), ErrorKind::Conflict);
+    assert_eq!(conflict.code(), ErrorCode::InputConflict);
+    assert_eq!(conflict.details()["inputId"], json!(input_id));
+
+    service.run_pending_turn(pending).await.unwrap();
+    wait_turn(
+        &service,
+        &logical,
+        &format!("turn_input_{input_id}"),
+        "completed",
+    )
+    .await;
+    assert_eq!(stub.main_calls(), 1);
+    service.shutdown_all().await;
+}
+
+/// `sessions.list` never carries the live turn slot; `sessions.retrieve` does.
+/// A caller that polls the list cannot tell a running turn from a lost host.
+///
+/// This records the current public shape tracked by #730. It is a limitation
+/// clients must work around, not a contract that the list should stay blind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sessions_list_hides_the_live_turn_retrieve_reports() {
+    clear_telemetry_env();
+    let (base_url, stub) = start_stub().await;
+    // Keep the model in flight so the slot and the persisted turn row overlap.
+    stub.set_delay(1_500);
+    let tmp = tempfile::tempdir().expect("workspace");
+    let cfg = service_config(&base_url, &tmp);
+    let service = Arc::new(AcpSwarmService::new(Arc::new(MemorySwarmStore::new()), cfg));
+    let logical = LogicalId::parse("live-turn-visibility").expect("logical id");
+    service
+        .create_session(create_command(&logical, tmp.path(), None))
+        .await
+        .expect("create");
+
+    let accepted = service
+        .accept_input(
+            &logical,
+            user_input(&uuid(130), InputMode::Turn, "slow request"),
+        )
+        .await
+        .expect("accept input");
+    let pending = accepted.pending_turn.expect("a turn");
+    let runner = {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move { service.run_pending_turn(pending).await })
+    };
+    assert!(
+        wait_for_main_calls(&stub, 1, Duration::from_secs(10)).await,
+        "the turn reached the model"
+    );
+
+    let live = service.get_session(&logical).await.expect("session view");
+    assert_eq!(live.status, SessionStatus::InProgress);
+    assert!(
+        live.turn
+            .request_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty()),
+        "retrieve exposes the live request id: {live:?}"
+    );
+    assert!(live.turn.started_at.is_some());
+
+    let page = service
+        .list_sessions(SessionsWindow {
+            order: ItemOrder::Desc,
+            after: None,
+            limit: 10,
+            agent_id: None,
+            metadata: Default::default(),
+        })
+        .await
+        .expect("sessions");
+    let listed = page
+        .data
+        .iter()
+        .find(|view| view.id == logical.as_str())
+        .expect("the live session is listed");
+    assert_eq!(listed.status, SessionStatus::InProgress);
+    assert_eq!(
+        listed.turn.request_id, None,
+        "sessions.list never joins the live turn slot"
+    );
+
+    runner.await.expect("runner task").expect("turn finishes");
+    wait_idle(&service, &logical).await;
+    let done = service.get_session(&logical).await.expect("session view");
+    assert_eq!(done.status, SessionStatus::Idle);
+    assert_eq!(done.turn.request_id, None);
+    service.shutdown_all().await;
 }

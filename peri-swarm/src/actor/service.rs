@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 mod api;
 mod host;
+mod lifecycle;
 mod turns;
 mod vault_sessions;
 
@@ -63,7 +64,7 @@ use crate::service::{
 };
 use crate::store::{
     store_failure, InputPut, SwarmBindingRow, SwarmInputRow, SwarmSessionPatch, SwarmSessionRow,
-    SwarmSessionUpdate, SwarmStore,
+    SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
 };
 
 /// Upper bound for a steered turn to be continued by the host's queued run.
@@ -587,7 +588,8 @@ impl AcpSwarmService {
     ) -> SessionView {
         let vault_ids =
             crate::service::session_vaults::public_mount(self.store.as_ref(), row).await;
-        crate::service::project_session(
+        crate::service::project_session_with_error(
+            self.store.as_ref(),
             row,
             turn.map(|slot| TurnView {
                 request_id: Some(slot.request_id),
@@ -597,6 +599,7 @@ impl AcpSwarmService {
             required_actions,
             vault_ids,
         )
+        .await
     }
 
     /// 仅从 binding 投影 `sandbox`；找不到 binding 时返回 `null`。
@@ -606,6 +609,9 @@ impl AcpSwarmService {
     }
 
     async fn view_by_id(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
+        // A read is one of the retry points for a terminal whose write failed
+        // (#732): settle an ownerless open turn before projecting it.
+        self.reconcile_ownerless_turns(logical_id).await?;
         let mut row = self.require_row(logical_id).await?;
         // Make the persisted approval facts catch up with the host deadline
         // before the row is projected.
@@ -865,11 +871,12 @@ fn sandbox_bridge_error(error: SandboxClientError) -> SwarmError {
 fn child_error(error: ChildError) -> SwarmError {
     match error {
         ChildError::Rpc { code, .. } => SwarmError::from_acp_error(code),
-        ChildError::ProviderUnavailable => SwarmError::new(
+        ChildError::ProviderUnavailable(failure) => SwarmError::new(
             ErrorKind::BadGateway,
             ErrorCode::AgentError,
             "no LLM provider is configured for this deployment",
-        ),
+        )
+        .with_details(failure.details().clone()),
         ChildError::Local(_) => {
             tracing::warn!("swarm ACP child failed locally");
             SwarmError::upstream_unavailable("acp_child")
@@ -916,7 +923,7 @@ fn queue_unavailable(operation: &'static str, error: ChildError) -> SwarmError {
 /// Classified reason for a child failure; never the upstream text.
 fn child_reason(error: &ChildError) -> &'static str {
     match error {
-        ChildError::ProviderUnavailable => "provider_unavailable",
+        ChildError::ProviderUnavailable(_) => "provider_unavailable",
         ChildError::Local(_) => "local_error",
         ChildError::Rpc { .. } => "acp_error",
         ChildError::Closed => "closed",

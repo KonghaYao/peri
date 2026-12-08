@@ -15,7 +15,7 @@
 | 导出入口 | 实现文件 |
 | --- | --- |
 | `peri-swarm/src/main.rs`（进程入口；`--mini`、`vault-rekey`、`vault-drain`） | [`peri-swarm/src/bootstrap.rs`](../../peri-swarm/src/bootstrap.rs) |
-| `peri-swarm/src/bootstrap.rs`（`BootstrapConfig::from_env`、`run`、`run_mini`、共享进程生命周期、必要任务监督与 Mini 进程锁） | [`peri-swarm/src/bootstrap/launch.rs`](../../peri-swarm/src/bootstrap/launch.rs)、[`peri-swarm/src/bootstrap/supervise.rs`](../../peri-swarm/src/bootstrap/supervise.rs)、[`peri-swarm/src/bootstrap/tasks.rs`](../../peri-swarm/src/bootstrap/tasks.rs)、[`peri-swarm/src/bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs)、[`peri-swarm/src/bootstrap/stores.rs`](../../peri-swarm/src/bootstrap/stores.rs)、[`peri-swarm/src/bootstrap/mini.rs`](../../peri-swarm/src/bootstrap/mini.rs) |
+| `peri-swarm/src/bootstrap.rs`（`BootstrapConfig::from_env`、`run`、`run_mini`、共享进程生命周期、必要任务监督、Mini 进程锁与 profile 槽投影） | [`peri-swarm/src/bootstrap/launch.rs`](../../peri-swarm/src/bootstrap/launch.rs)、[`peri-swarm/src/bootstrap/supervise.rs`](../../peri-swarm/src/bootstrap/supervise.rs)、[`peri-swarm/src/bootstrap/tasks.rs`](../../peri-swarm/src/bootstrap/tasks.rs)、[`peri-swarm/src/bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs)、[`peri-swarm/src/bootstrap/stores.rs`](../../peri-swarm/src/bootstrap/stores.rs)、[`peri-swarm/src/bootstrap/mini.rs`](../../peri-swarm/src/bootstrap/mini.rs)、[`peri-swarm/src/bootstrap/profile_slots.rs`](../../peri-swarm/src/bootstrap/profile_slots.rs) |
 | `peri-swarm/src/config.rs`（`SwarmConfig::from_env`、bind/鉴权/SSE 心跳/沙箱开关） | [`peri-swarm/src/config.rs`](../../peri-swarm/src/config.rs)、[`peri-swarm/src/config_vaults.rs`](../../peri-swarm/src/config_vaults.rs)、[`peri-swarm/src/config_automations.rs`](../../peri-swarm/src/config_automations.rs) |
 | `peri-swarm/src/bootstrap_vaults.rs`（Vault 维护子命令与网关 TLS 包装） | [`peri-swarm/src/bootstrap_vaults/tls.rs`](../../peri-swarm/src/bootstrap_vaults/tls.rs) |
 | `peri-swarm/src/lib.rs`（公共重导出与 feature 边界） | [`peri-swarm/src/lib.rs`](../../peri-swarm/src/lib.rs) |
@@ -43,7 +43,7 @@
 | 环境模板路由与严格解析 | [`peri-swarm/src/http/templates.rs`](../../peri-swarm/src/http/templates.rs)、[`peri-swarm/src/http/template_request.rs`](../../peri-swarm/src/http/template_request.rs) |
 | 自动化路由、暂停/恢复、invocation | [`peri-swarm/src/http/automations.rs`](../../peri-swarm/src/http/automations.rs)、[`peri-swarm/src/http/automation_request.rs`](../../peri-swarm/src/http/automation_request.rs) |
 | Vault REST 路由与手工字段校验 | [`peri-swarm/src/http/vaults.rs`](../../peri-swarm/src/http/vaults.rs)、[`peri-swarm/src/http/vault_request.rs`](../../peri-swarm/src/http/vault_request.rs) |
-| OpenAI 直通（`/v1/chat/completions`、`/v1/models`，opt-in） | [`peri-swarm/src/http/openai.rs`](../../peri-swarm/src/http/openai.rs) |
+| OpenAI 直通（`/v1/chat/completions`、`/v1/models`，opt-in） | [`peri-swarm/src/http/openai.rs`](../../peri-swarm/src/http/openai.rs)；槽位投影 [`peri-swarm/src/bootstrap/profile_slots.rs`](../../peri-swarm/src/bootstrap/profile_slots.rs) |
 | HTTP 遥测中间件（`full` feature） | [`peri-swarm/src/http/telemetry.rs`](../../peri-swarm/src/http/telemetry.rs) |
 
 ## 领域类型
@@ -93,6 +93,7 @@
 | 会话 Vault 装配（preflight / create / start / update / bridge） | [`peri-swarm/src/actor/vault_mount.rs`](../../peri-swarm/src/actor/vault_mount.rs)、[`peri-swarm/src/actor/vault_mount/preflight.rs`](../../peri-swarm/src/actor/vault_mount/preflight.rs)、[`peri-swarm/src/actor/vault_mount/create.rs`](../../peri-swarm/src/actor/vault_mount/create.rs)、[`peri-swarm/src/actor/vault_mount/start.rs`](../../peri-swarm/src/actor/vault_mount/start.rs)、[`peri-swarm/src/actor/vault_mount/update.rs`](../../peri-swarm/src/actor/vault_mount/update.rs)、[`peri-swarm/src/actor/vault_mount/bridge.rs`](../../peri-swarm/src/actor/vault_mount/bridge.rs)、[`peri-swarm/src/actor/vault_mount/config.rs`](../../peri-swarm/src/actor/vault_mount/config.rs) |
 | 离线排空屏障（`vault-drain`） | [`peri-swarm/src/actor/vault_drain.rs`](../../peri-swarm/src/actor/vault_drain.rs) |
 | Rivet 网关适配器（`full` feature；`logicalId` → `rootSessionId`） | [`peri-swarm/src/gateway/rivet_service.rs`](../../peri-swarm/src/gateway/rivet_service.rs)、[`peri-swarm/src/gateway/mod.rs`](../../peri-swarm/src/gateway/mod.rs) |
+| turn 生命周期结算：202 前的 `queued` 预留（`reserve_turn`）、开始前失败、终态有界重试与待写终态（`retry_pending_terminal_locked`）、读侧所有权对账（`reconcile_ownerless_turns`）、Mini 启动/退出结算（`settle_ownerless_sessions`、`shutdown_all_and_settle`）；共享规则在 `service::settle_ownerless_turns` | [`peri-swarm/src/actor/service/turns.rs`](../../peri-swarm/src/actor/service/turns.rs)、[`peri-swarm/src/actor/service/host.rs`](../../peri-swarm/src/actor/service/host.rs)、[`peri-swarm/src/actor/reader/turns.rs`](../../peri-swarm/src/actor/reader/turns.rs)、[`peri-swarm/src/service/mod.rs`](../../peri-swarm/src/service/mod.rs)、[`peri-swarm/src/bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs)、[`peri-swarm/src/bootstrap/launch.rs`](../../peri-swarm/src/bootstrap/launch.rs) |
 
 ## 服务端口与实现
 
@@ -125,9 +126,11 @@
 状态库上执行 `pg_try_advisory_lock(8099005302130044214)`（ASCII `periswm6` 按大端折叠为 i64；
 单键 advisory lock 与 schema 的双 int 键空间不重叠）。第二个进程返回
 `BootstrapError::DuplicateInstance`，其中的 target 是脱敏的 `postgres://host:port/db`。
-锁是会话级：关闭连接即释放，不建表、不改 schema。cancel 后 runner 按注册顺序 drain
-（monitor 在 gateway/scheduler 之后），monitor 关闭连接；随后 Mini `host_stop` 与
-`Stores::close`。monitor 每 30s 执行 `SELECT 1`（10s 预算）；失联即退出必要任务，由
+锁是会话级：关闭连接即释放，不建表、不改 schema。启动顺序是「取得锁 → `settle_ownerless_sessions`
+结算上一宿主 → 开始服务」：拿不到锁不结算，settle 失败以 `BootstrapError::StaleTurnSettlement`
+关闭 stores 退出。正常退出时 runner 先 cancel gateway/scheduler 并 drain，再 `host_stop`
+（`shutdown_all_and_settle` 有界结算），最后才 cancel monitor 释放锁，随后 `Stores::close`。
+monitor 每 30s 执行 `SELECT 1`（10s 预算）；失联即退出必要任务，由
 `TaskSet` 监督转为进程失败并排空。Cluster 允许多副本，不加此锁。
 
 advisory lock 是会话状态：事务池（PgBouncer `pool_mode=transaction`）不保证同一条服务端会话
@@ -145,6 +148,13 @@ advisory lock 是会话状态：事务池（PgBouncer `pool_mode=transaction`）
 | 能力协商名：`peri.tokenStats`、`peri.usageCoverage` 与 `tokensReported` 消费规则 | [`peri-acp-types/src/peri_caps.rs`](../../peri-acp-types/src/peri_caps.rs) |
 | `usage_update._meta` 数值样本与 `tokensReported=false` 收据的发送点 | [`peri-acp/src/event/mapper.rs`](../../peri-acp/src/event/mapper.rs) |
 | 会话库 facade / 关闭权（`SessionResources`） | [`peri-acp-types/src/session_resources/session_resources.rs`](../../peri-acp-types/src/session_resources/session_resources.rs) |
+
+## 接入文档与示例
+
+| 入口 | 位置 |
+| --- | --- |
+| 外部 Agent 接入参考（状态派生、恢复、关联字段、多会话观察） | [`docs/reference/swarm-agent-integration.md`](../reference/swarm-agent-integration.md) |
+| 官方 TypeScript SDK 的恢复与跨会话观察示例 | [`examples/swarm-mini-ops`](../../examples/swarm-mini-ops/README.md) |
 
 ## 测试地图
 
@@ -166,7 +176,7 @@ service/store；`state_store_*`、`rivet_actor_*` 的部分用例与真实 provi
 | `http_vaults_test.rs`、`state_store_vaults_test.rs` | Vault 公开投影、门禁、分页、写只读秘密不入响应 |
 | `http_agents_test.rs`（+ `session_agent.rs`、`no_agents.rs`）、`http_templates_test.rs`、`http_automations_test.rs`（+ `saved_agent.rs`）、`http_route_precedence_test.rs` | 保存 Agent / 模板 / 自动化契约、静态段优先级、405 信封 |
 | `state_store_test.rs`、`state_store_agent_sessions_test.rs`、`state_store_failure_test.rs`、`state_store_none_delete_test.rs` | 双 PostgreSQL 库、保存 Agent 快照跨库重开、失败路径（`#[ignore]`，需 DSN） |
-| `actor_runtime_test.rs`（+ `creation.rs`、`delivery.rs`、`messaging.rs`、`interrupted.rs`） | 进程内 ACP 端到端：首轮、追问、steer、取消隔离、重连与分页 |
+| `actor_runtime_test.rs`（+ `creation.rs`、`delivery.rs`、`messaging.rs`、`interrupted.rs`、`lifecycle.rs`、`settlement.rs`） | 进程内 ACP 端到端：首轮、追问、steer、取消隔离、重连与分页；`interrupted.rs` 覆盖丢失宿主的同键 tombstone、新键恢复（旧 turn failed、新 turn 执行）、关联 id 与 list/retrieve 活 turn 差异；`lifecycle.rs` 覆盖 202 的 `queued` 预留、单行复用与宿主丢失后的可见性；`settlement.rs` 覆盖 Mini 启动结算上一宿主遗留的 `running`/open turn，以及 `session.error` 对最近一次 failed turn 的投影 |
 | `rivet_actor_test.rs`、`rivet_actor_replica_test.rs`、`rivet_actor_idle_turn_test.rs` | 真实 Rivet engine：actor 路由、副本组 attach、空闲回收 |
 | `openai_compat_test.rs` | Chat Completions 直通：别名、鉴权改写、SSE 字节转发、开关 |
 | `telemetry_test.rs` | OTLP/HTTP 导出到本地 stub collector |

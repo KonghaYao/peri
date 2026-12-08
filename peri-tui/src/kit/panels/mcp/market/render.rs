@@ -197,7 +197,11 @@ fn market_renderer(
             "   "
         };
         let status = item.status.clone().unwrap_or_default();
-        let description = item.description.clone().unwrap_or_default().replace('\n', " ");
+        let description = item
+            .description
+            .clone()
+            .unwrap_or_default()
+            .replace('\n', " ");
         vec![
             TableCell::new(Line::from(Span::styled(number.to_string(), number_style))),
             TableCell::new(Line::from(vec![
@@ -320,26 +324,27 @@ fn render_detail(
                     Span::styled(url.clone(), dim),
                 ]));
             }
-            if let Some(x) = plan.config.x_registry.as_ref() {
-                if !x.inputs.is_empty() {
-                    let deps: Vec<_> = x
-                        .inputs
-                        .iter()
-                        .map(|input| {
-                            let req = if input.required { "*" } else { "" };
-                            format!("{}{req}", input.env)
-                        })
-                        .collect();
-                    lines.push(Line::from(vec![
-                        Span::styled(i18n::tr("panel-mcp-market-deps"), muted),
-                        Span::styled(deps.join(", "), warning),
-                    ]));
-                }
+            if let Some(x) = plan
+                .config
+                .x_registry
+                .as_ref()
+                .filter(|x| !x.inputs.is_empty())
+            {
+                let deps: Vec<_> = x
+                    .inputs
+                    .iter()
+                    .map(|input| {
+                        let req = if input.required { "*" } else { "" };
+                        format!("{}{req}", input.env)
+                    })
+                    .collect();
+                lines.push(Line::from(vec![
+                    Span::styled(i18n::tr("panel-mcp-market-deps"), muted),
+                    Span::styled(deps.join(", "), warning),
+                ]));
             }
             if plan.lifecycle.is_deprecated() {
-                lines.push(
-                    Line::from(i18n::tr("panel-mcp-market-deprecated")).style(warning),
-                );
+                lines.push(Line::from(i18n::tr("panel-mcp-market-deprecated")).style(warning));
             }
         }
         Err(message) => {
@@ -352,10 +357,13 @@ fn render_detail(
         lines.push(Line::from(reason.clone()).style(error));
     }
     if let Some(local) = detail.already_installed_as.as_ref() {
-        lines.push(Line::from(i18n::tr_args(
-            "panel-mcp-market-installed-as",
-            &[("name".into(), local.clone().into())],
-        )).style(warning));
+        lines.push(
+            Line::from(i18n::tr_args(
+                "panel-mcp-market-installed-as",
+                &[("name".into(), local.clone().into())],
+            ))
+            .style(warning),
+        );
     }
 
     lines.push(Line::from(""));

@@ -8,19 +8,16 @@ use peri_middlewares::mcp::{
 };
 use peri_tui_components::textarea::TextAreaState;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) enum MarketFetchStatus {
+    #[default]
     Idle,
     Loading,
     Offline(String),
-    RateLimited { retry_after: Option<String> },
+    RateLimited {
+        retry_after: Option<String>,
+    },
     Error(String),
-}
-
-impl Default for MarketFetchStatus {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 #[derive(Debug, Clone)]

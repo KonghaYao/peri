@@ -21,8 +21,8 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use peri_swarm::domain::{
-    EnvironmentRef, ItemKind, ItemOrder, ItemSource, SessionAgentAttributes, SessionState,
-    SessionsWindow, TurnStatus, TurnsWindow,
+    EnvironmentRef, InputState, ItemKind, ItemOrder, ItemSource, SessionAgentAttributes,
+    SessionState, SessionsWindow, TurnStatus, TurnsWindow,
 };
 use peri_swarm::store::{
     InputPut, MemorySwarmStore, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage,
@@ -280,6 +280,17 @@ impl SwarmStore for GatedStore {
         self.inner.swarm_get_input(logical_id, input_id).await
     }
 
+    async fn swarm_set_input_state(
+        &self,
+        logical_id: &str,
+        input_id: &str,
+        state: InputState,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .swarm_set_input_state(logical_id, input_id, state)
+            .await
+    }
+
     async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError> {
         self.inner.swarm_put_binding(row).await
     }
@@ -338,6 +349,13 @@ impl SwarmStore for GatedStore {
         self.inner.swarm_get_turn(logical_id, turn_id).await
     }
 
+    async fn swarm_latest_failed_turn(
+        &self,
+        logical_id: &str,
+    ) -> Result<Option<SwarmTurnRow>, StoreError> {
+        self.inner.swarm_latest_failed_turn(logical_id).await
+    }
+
     async fn swarm_turn_page(
         &self,
         logical_id: &str,
@@ -382,6 +400,14 @@ impl SwarmStore for GatedStore {
     async fn swarm_has_open_turn(&self, logical_id: &str) -> Result<bool, StoreError> {
         self.pass(GateMethod::HasOpenTurn, logical_id).await;
         self.inner.swarm_has_open_turn(logical_id).await
+    }
+
+    async fn swarm_unsettled_sessions(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SwarmSessionRow>, StoreError> {
+        self.inner.swarm_unsettled_sessions(after, limit).await
     }
 }
 

@@ -329,6 +329,7 @@ fn parse_settings(
     source_identity: SourceIdentity,
 ) -> Result<PeriConfig, ConfigurationError> {
     crate::app::warn_legacy_compact_keys(document);
+    crate::app::warn_unknown_profile_slots(document);
     let mut config: PeriConfig = serde_json::from_str(raw.unwrap_or("{}")).map_err(|error| {
         ConfigurationError::InvalidInput {
             cause: Box::new(error),

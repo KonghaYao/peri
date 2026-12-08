@@ -512,6 +512,13 @@ impl SwarmService for InMemorySwarmService {
         // response does not wait for the terminal.
         if self.config.turn_policy == TurnPolicy::Deferred {
             let last_item_seq = self.last_seq(logical_id).await?;
+            let pending_turn = PendingTurn {
+                logical_id: logical_id.clone(),
+                text: submission.effective_text(),
+                turn_id,
+                input_id: Some(input_id.clone()),
+                vault_hold: None,
+            };
             return Ok(AcceptedInput {
                 outcome: InputOutcome::new(
                     input_id,
@@ -519,12 +526,7 @@ impl SwarmService for InMemorySwarmService {
                     submission.mode,
                     last_item_seq,
                 ),
-                pending_turn: Some(PendingTurn {
-                    logical_id: logical_id.clone(),
-                    text: submission.effective_text(),
-                    turn_id,
-                    vault_hold: None,
-                }),
+                pending_turn: Some(pending_turn),
             });
         }
         let seq = self

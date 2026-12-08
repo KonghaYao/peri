@@ -4,7 +4,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::domain::{EnvironmentKind, ItemOrder, SessionsWindow, TurnStatus, TurnsWindow};
+use crate::domain::{
+    EnvironmentKind, InputState, ItemOrder, SessionsWindow, TurnStatus, TurnsWindow,
+};
 
 use super::{
     grouped_item_page, InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage,
@@ -29,9 +31,17 @@ pub struct MemorySwarmStore {
     /// that must fail before the row is accepted.
     #[cfg(test)]
     settlement_failures: std::sync::atomic::AtomicUsize,
-    /// Fault injection for unit tests: item batches rejected before any write.
+    /// Test-only: item batches rejected before any write.
     #[cfg(test)]
     append_failures: std::sync::atomic::AtomicUsize,
+    /// Test-only: terminal (`!is_open`) turn writes rejected before any write,
+    /// modelling a state store that fails right after the model finished (#732).
+    #[cfg(test)]
+    terminal_write_failures: std::sync::atomic::AtomicUsize,
+    /// Test-only: `queued` turn reservations rejected before any write,
+    /// modelling the 202's reservation failing while later writes succeed.
+    #[cfg(test)]
+    turn_reservation_failures: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     binding_write_failure: std::sync::atomic::AtomicBool,
     /// Test-only: the next hosted create persists its rows and then reports an
@@ -148,6 +158,24 @@ impl MemorySwarmStore {
             .store(count, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Test-only: make the next `count` terminal turn writes fail before the row
+    /// is touched. Opening writes (queued/in_progress) still succeed, so a test
+    /// can fail only the close and then let a later read reconcile it (#732).
+    #[cfg(test)]
+    pub(crate) fn fail_next_terminal_writes(&self, count: usize) {
+        self.terminal_write_failures
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: make the next `count` `queued` reservations fail before the
+    /// row is touched. The input receipt is written first, so the failed receipt
+    /// can be replayed and the store keeps serving the next (new-key) input.
+    #[cfg(test)]
+    pub(crate) fn fail_next_turn_reservations(&self, count: usize) {
+        self.turn_reservation_failures
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
     #[cfg(test)]
     pub(crate) fn fail_next_binding_write(&self) {
         self.binding_write_failure
@@ -225,6 +253,37 @@ impl MemorySwarmStore {
             }
             None => Ok(()),
         }
+    }
+
+    #[cfg(test)]
+    fn check_turn_write(&self, status: TurnStatus) -> Result<(), StoreError> {
+        if status == TurnStatus::Queued {
+            let remaining = self
+                .turn_reservation_failures
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if remaining > 0 {
+                self.turn_reservation_failures
+                    .store(remaining - 1, std::sync::atomic::Ordering::SeqCst);
+                return Err(StoreError::Unavailable(
+                    "injected turn reservation failure".to_owned(),
+                ));
+            }
+            return Ok(());
+        }
+        if status.is_open() {
+            return Ok(());
+        }
+        let remaining = self
+            .terminal_write_failures
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if remaining > 0 {
+            self.terminal_write_failures
+                .store(remaining - 1, std::sync::atomic::Ordering::SeqCst);
+            return Err(StoreError::Unavailable(
+                "injected terminal turn write failure".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -458,6 +517,30 @@ impl SwarmStore for MemorySwarmStore {
                 .collect(),
         };
         Ok(rows)
+    }
+
+    async fn swarm_unsettled_sessions(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SwarmSessionRow>, StoreError> {
+        let state = self.lock();
+        let open = |logical_id: &str| {
+            state
+                .turns
+                .get(logical_id)
+                .is_some_and(|turns| turns.values().any(|row| row.status.is_open()))
+        };
+        Ok(state
+            .sessions
+            .values()
+            .filter(|row| after.is_none_or(|after| row.logical_id.as_str() > after))
+            .filter(|row| {
+                row.state == crate::domain::SessionState::Running || open(&row.logical_id)
+            })
+            .take(limit.clamp(1, 500) as usize)
+            .cloned()
+            .collect())
     }
 
     async fn swarm_delete_session(&self, logical_id: &str) -> Result<(), StoreError> {
@@ -726,6 +809,25 @@ impl SwarmStore for MemorySwarmStore {
             .cloned())
     }
 
+    async fn swarm_set_input_state(
+        &self,
+        logical_id: &str,
+        input_id: &str,
+        state: InputState,
+    ) -> Result<bool, StoreError> {
+        let mut store = self.lock();
+        match store
+            .inputs
+            .get_mut(&(logical_id.to_owned(), input_id.to_owned()))
+        {
+            Some(row) => {
+                row.state = state;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError> {
         #[cfg(test)]
         self.check_binding_write()?;
@@ -785,6 +887,8 @@ impl SwarmStore for MemorySwarmStore {
     }
 
     async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {
+        #[cfg(test)]
+        self.check_turn_write(row.status)?;
         let mut state = self.lock();
         let turns = state.turns.entry(row.logical_id.clone()).or_default();
         // Keep the opening `created_at`: a terminal write carries the same
@@ -855,6 +959,19 @@ impl SwarmStore for MemorySwarmStore {
             .turns
             .get(logical_id)
             .and_then(|turns| turns.values().find(|row| row.turn_id == turn_id).cloned()))
+    }
+
+    async fn swarm_latest_failed_turn(
+        &self,
+        logical_id: &str,
+    ) -> Result<Option<SwarmTurnRow>, StoreError> {
+        Ok(self.lock().turns.get(logical_id).and_then(|turns| {
+            turns
+                .values()
+                .rev()
+                .find(|row| row.status == TurnStatus::Failed)
+                .cloned()
+        }))
     }
 
     async fn swarm_turn_page(

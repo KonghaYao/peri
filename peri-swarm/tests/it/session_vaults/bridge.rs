@@ -484,7 +484,7 @@ impl VaultBridge for StrictBridge {
         };
         let child = opened.map_err(|error| {
             match error {
-                peri_swarm::actor::runtime::ChildError::ProviderUnavailable => {
+                peri_swarm::actor::runtime::ChildError::ProviderUnavailable(_) => {
                     eprintln!("Vault 测试 ACP 未打开：provider")
                 }
                 peri_swarm::actor::runtime::ChildError::Rpc { code, .. } => {

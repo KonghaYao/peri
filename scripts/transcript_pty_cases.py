@@ -87,6 +87,29 @@ def case(binary, output, detail, no_color):
         check("production fixture alive", session.proc.poll() is None)
         check("surface viewport present", session.bounds()[1] > session.bounds()[0])
         end()
+        if not detail:
+            # This surface is idle. Count actual AppShell frames so an unrelated
+            # global input handler cannot silently double the cost of every tick.
+            timing = session.directory / "perf-render.log"
+            before = timing.stat().st_size
+            bottom = first_reading()
+            ticks = 4
+            for _ in range(ticks):
+                session.send(b"\x1b[<64;20;10M")
+            earlier = first_reading()
+            for _ in range(ticks):
+                session.send(b"\x1b[<65;20;10M")
+            returned = first_reading()
+            with timing.open("rb") as log:
+                log.seek(before)
+                frames = log.read().count(b'phase="message-body-total"')
+            check(
+                "wheel moves up and back without a second repaint per tick",
+                None not in (bottom, earlier, returned)
+                and earlier < bottom == returned
+                and 2 * ticks <= frames <= 2 * ticks + 2,
+                dict(bottom=bottom, earlier=earlier, returned=returned, frames=frames),
+            )
         if detail:
             start, stop = session.bounds()
             lines = session.display()

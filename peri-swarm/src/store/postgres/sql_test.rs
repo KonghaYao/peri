@@ -66,6 +66,13 @@ fn statements() -> Vec<(&'static str, &'static str, usize)> {
         ("SELECT_TURN_USAGE_WINDOW", SELECT_TURN_USAGE_WINDOW_SQL, 3),
         ("CLOSE_OPEN_TURNS", CLOSE_OPEN_TURNS_SQL, 4),
         ("HAS_OPEN_TURN", HAS_OPEN_TURN_SQL, 1),
+        ("UNSETTLED_SESSIONS", UNSETTLED_SESSIONS_SQL, 2),
+        (
+            "SELECT_LATEST_FAILED_TURN",
+            SELECT_LATEST_FAILED_TURN_SQL,
+            1,
+        ),
+        ("UPDATE_INPUT_STATE", UPDATE_INPUT_STATE_SQL, 3),
         ("INSERT_ITEM", INSERT_ITEM_SQL, 8),
         ("SELECT_ITEMS_AFTER", SELECT_ITEMS_AFTER_SQL, 3),
         ("SELECT_ITEMS_BEFORE", SELECT_ITEMS_BEFORE_SQL, 3),

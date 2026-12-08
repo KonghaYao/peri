@@ -1,10 +1,11 @@
 //! One process lifecycle shared by the Mini and Cluster launch modes.
 //!
-//! The mode supplies its service, server tasks and optional in-process host
-//! stop through [`super::modes::Assembly`]. This module owns the common order:
-//! configuration checks, Vault runtime, bind, stores, router, task supervision,
-//! signal handling, drain and close. It never names a concrete ACP or Rivet
-//! service, so both entries run the same lifecycle.
+//! The mode supplies its service, server tasks, optional pre-serve settlement
+//! and optional in-process host stop through [`super::modes::Assembly`]. This
+//! module owns the common order: configuration checks, Vault runtime, bind,
+//! stores, mode startup settlement, router, task supervision, signal handling,
+//! drain and close. It never names a concrete ACP or Rivet service, so both
+//! entries run the same lifecycle.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::modes::{self, Assembly, SessionHostStop};
+use super::modes::{self, Assembly, SessionHostStartup, SessionHostStop};
 use super::supervise::{NamedTask, TaskRole, TaskSet};
 use super::{bind_listener, signal, stores, vaults, BootstrapConfig, BootstrapError};
 use crate::http::{build_router, AppState};
@@ -136,8 +137,16 @@ where
     let Assembly {
         service,
         tasks: mode_tasks,
+        startup,
         host_stop,
     } = assembly;
+
+    // The ownership lock is already held, so no successor can scan while this
+    // process settles what the previous host left open (#730). Serving first
+    // would report `in_progress` for a session no host can execute.
+    if let Err(error) = settle_startup(startup.as_deref()).await {
+        return stores.close(Err(error)).await;
+    }
 
     // The gateway and the automation scheduler share one service handle and one
     // state store; the scheduler never opens a second path.
@@ -306,6 +315,20 @@ async fn resolve_engine(
 async fn resolve_engine(config: &BootstrapConfig, mode: LaunchMode) -> Result<(), BootstrapError> {
     let _ = (config, mode);
     Ok(())
+}
+
+/// Run the mode's pre-serve settlement, if it has one.
+///
+/// A failure closes the stores instead of serving: continuing would expose
+/// turns no host can execute.
+async fn settle_startup(startup: Option<&dyn SessionHostStartup>) -> Result<(), BootstrapError> {
+    match startup {
+        Some(startup) => startup
+            .settle_previous_host()
+            .await
+            .map_err(BootstrapError::StaleTurnSettlement),
+        None => Ok(()),
+    }
 }
 
 /// Stop every in-process session host and report unconfirmed stops.

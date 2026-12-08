@@ -6,9 +6,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use super::{allocator_trim, stop_hosts, LaunchEnv};
+use super::{allocator_trim, settle_startup, stop_hosts, LaunchEnv};
 use crate::actor::ChildShutdown;
-use crate::bootstrap::modes::SessionHostStop;
+use crate::bootstrap::modes::{SessionHostStartup, SessionHostStop};
+use crate::bootstrap::BootstrapError;
 
 struct FakeHostStop {
     calls: AtomicUsize,
@@ -40,6 +41,32 @@ async fn host_stop_reaches_the_mode_port_once() {
     };
     stop_hosts(&host).await;
     assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+}
+
+struct FakeStartup(Result<(), &'static str>);
+
+#[async_trait]
+impl SessionHostStartup for FakeStartup {
+    async fn settle_previous_host(&self) -> Result<(), String> {
+        self.0.map_err(str::to_owned)
+    }
+}
+
+#[tokio::test]
+async fn a_failed_startup_settlement_is_a_stale_turn_error() {
+    let startup = FakeStartup(Err("store unavailable"));
+    let error = settle_startup(Some(&startup))
+        .await
+        .expect_err("a failed settlement must stop the process");
+    match error {
+        BootstrapError::StaleTurnSettlement(reason) => assert_eq!(reason, "store unavailable"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_mode_without_startup_settlement_proceeds() {
+    assert!(settle_startup(None).await.is_ok());
 }
 
 #[tokio::test]

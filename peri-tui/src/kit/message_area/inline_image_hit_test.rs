@@ -545,3 +545,147 @@ fn restore_effect_applies_and_consumes_the_viewer_result() {
         "effect 消费后必须清空结果槽（否则每帧重复应用）"
     );
 }
+
+#[test]
+fn indexed_viewer_snapshot_matches_open_across_empty_slots_wraps_and_footer() {
+    use crate::kit::message_area::selection::{SlotIndex, SlotLines, WrappedLineInfo};
+    use ratatui::text::Line;
+
+    let mut index = SlotIndex::default();
+    assert!(indexed_top(&[], &index, 0).is_none());
+    let mut caches = Vec::new();
+    for (slot, rows) in [0, 4, 0, 2, 0].into_iter().enumerate() {
+        caches.push(cache(slot as u64, rows));
+        let lines = Arc::new(SlotLines::single(Arc::new(vec![Line::from("row")])));
+        let map = WrappedLineInfo {
+            logical_idx: 0,
+            visual_start: 0,
+            visual_end: rows,
+            slot_index: slot,
+        };
+        index.set_slot(slot, lines, &[map], true);
+    }
+    for top in 0..=index.total_visual() + 2 {
+        let indexed = restore_target(indexed_top(&caches, &index, top), top, false, None);
+        assert_eq!(
+            indexed.anchor,
+            capture_restore(&caches, top, false, None).anchor
+        );
+    }
+}
+
+/// 真实 `TimelineStore`：每帧快照按当帧行索引查找，必须与打开路径的线性查找同值，
+/// 包括空槽、折行槽、页脚与底部留白。
+#[test]
+#[serial_test::serial]
+fn published_snapshot_matches_linear_capture_on_prepared_layout() {
+    use crate::kit::atoms::{
+        LANG_VERSION, STRUCTURAL_EPOCH, TranscriptPublication, ViewModelsSnapshot,
+    };
+    use crate::kit::entry_render_cache::{EntryRenderContext, EntrySurface};
+    use crate::kit::message_area::TimelineStore;
+    use crate::kit::message_area::grid::GridSpec;
+    use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit, TuiUserBubble};
+    use peri_theme::atoms::THEME_ATOM;
+
+    crate::kit::atoms::init_atoms();
+    crate::i18n::init(Some("en"));
+    let empty = || {
+        TuiRenderUnit::TuiAssistantBubble(
+            TuiAssistantBubble {
+                text: String::new(),
+                reasoning: None,
+                message_id: None,
+                started_at: None,
+                duration_ms: None,
+                content_hash: 1,
+            }
+            .into(),
+        )
+    };
+    let wrapped =
+        "Reading anchor wraps at 80 columns 中文🙂 and keeps going for several rows. ".repeat(2);
+    let snapshot = ViewModelsSnapshot {
+        generation: 1,
+        items: vec![
+            empty(),
+            TuiRenderUnit::TuiUserBubble(TuiUserBubble::new(wrapped)),
+            empty(),
+            TuiRenderUnit::TuiUserBubble(TuiUserBubble::new("short".to_string())),
+            empty(),
+        ]
+        .into(),
+    };
+    let publication = TranscriptPublication {
+        structural_epoch: STRUCTURAL_EPOCH.get(),
+        ..Default::default()
+    };
+    let context = EntryRenderContext::capture(
+        Arc::clone(&THEME_ATOM.state().read()),
+        LANG_VERSION.get(),
+        EntrySurface::Message,
+        0,
+        crate::kit::inline_image::DEFAULT_AREA_HEIGHT,
+    );
+    let grid = GridSpec::grid_for(80);
+    let mut store = TimelineStore::default();
+    store.prepare(
+        &snapshot,
+        &publication,
+        grid,
+        grid.line_width(),
+        context,
+        1,
+        0,
+        0,
+        6,
+        false,
+    );
+
+    // 索引与槽位缓存同源：同长、同行数。任一处不等都会让新查找读到错误的槽。
+    assert_eq!(store.layout.index().slot_count(), store.len());
+    let cached_rows: usize = store.iter().map(|slot| slot.visual_rows).sum();
+    assert_eq!(store.layout.index().total_visual(), cached_rows);
+    assert!(
+        store.iter().any(|slot| slot.visual_rows == 0),
+        "夹具必须包含空槽"
+    );
+    assert!(
+        store.iter().any(|slot| slot.visual_rows > 1),
+        "夹具必须包含折行槽"
+    );
+
+    for scroll_y in 0..=cached_rows + 3 {
+        publish_snapshot(&store, scroll_y, false, None);
+        let published = image_viewer_host::restore_snapshot().expect("每帧必须发布阅读位置");
+        assert_eq!(
+            published.anchor,
+            capture_restore(&store, scroll_y, false, None).anchor,
+            "scroll_y={scroll_y}"
+        );
+    }
+    image_viewer_host::publish_restore_snapshot(None);
+}
+
+/// 索引尚未建立（夹具槽位）时退回线性查找：不得因缓存不同源而丢掉阅读位置。
+#[test]
+#[serial_test::serial]
+fn snapshot_falls_back_to_linear_top_when_index_is_missing() {
+    let store = crate::kit::message_area::TimelineStore::from_fixture_slots(vec![
+        cache(7, 10),
+        cache(9, 4),
+        cache(11, 0),
+    ]);
+    assert_eq!(store.layout.index().slot_count(), 0);
+
+    for scroll_y in [0usize, 9, 10, 13, 14, 20] {
+        publish_snapshot(&store, scroll_y, false, None);
+        let published = image_viewer_host::restore_snapshot().expect("快照必须发布");
+        assert_eq!(
+            published.anchor,
+            capture_restore(&store, scroll_y, false, None).anchor,
+            "scroll_y={scroll_y}"
+        );
+    }
+    image_viewer_host::publish_restore_snapshot(None);
+}
