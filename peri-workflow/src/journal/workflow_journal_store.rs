@@ -247,7 +247,11 @@ impl WorkflowJournalStore {
             .append(true)
             .open(self.run_dir(run_id).join(name))?;
         let committed = file.metadata()?.len();
-        file.write_all(&row)?;
+        if let Err(error) = file.write_all(&row) {
+            // 半行会让整个日志无法解析；写入失败同样回滚到追加前。
+            let _ = file.set_len(committed).and_then(|()| file.sync_data());
+            return Err(error);
+        }
         match file.sync_data() {
             Ok(()) => Ok(()),
             Err(error) => {

@@ -650,6 +650,51 @@ async fn test_cleanup_preserves_recent_orphaned() {
 }
 
 #[tokio::test]
+async fn test_cleanup_removes_orphaned_version_of_scoped_marketplace() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude_dir = dir.path();
+
+    // 作用域包的缓存路径比普通 marketplace 多一层 `@scope`。
+    let version_dir = claude_dir
+        .join("plugins")
+        .join("cache")
+        .join("@acme")
+        .join("catalog")
+        .join("sample")
+        .join("2");
+    std::fs::create_dir_all(&version_dir).unwrap();
+
+    let eight_days_ago = chrono::Utc::now() - chrono::Duration::try_days(8).unwrap();
+    std::fs::write(
+        version_dir.join(".orphaned_at"),
+        eight_days_ago.to_rfc3339(),
+    )
+    .unwrap();
+    let eight_days_ago_time = std::time::SystemTime::UNIX_EPOCH
+        + std::time::Duration::from_millis(eight_days_ago.timestamp_millis() as u64);
+    filetime::set_file_mtime(
+        version_dir.join(".orphaned_at"),
+        filetime::FileTime::from_system_time(eight_days_ago_time),
+    )
+    .unwrap();
+
+    let plugins_dir = claude_dir.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    super::save_installed_plugins(
+        &InstalledPlugins {
+            version: 1,
+            plugins: vec![],
+        },
+        Some(&plugins_dir.join("installed_plugins.json")),
+    )
+    .unwrap();
+
+    let deleted = super::cleanup_orphaned_plugins(claude_dir).await.unwrap();
+    assert_eq!(deleted, 1, "scoped marketplace orphan should be cleaned");
+    assert!(!version_dir.exists());
+}
+
+#[tokio::test]
 async fn test_cleanup_preserves_installed_version() {
     let dir = tempfile::tempdir().unwrap();
     let claude_dir = dir.path();

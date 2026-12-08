@@ -225,7 +225,9 @@ impl PluginManagerPort for PluginManager {
             crate::plugin::marketplace::refresh_marketplace(&marketplace_source, &name)
                 .await
                 .map_err(|e| e.to_string())?;
-        let actual_name = manifest.name;
+        if manifest.name != name {
+            tracing::debug!(key = %name, display = %manifest.name, "marketplace 展示名与注册键不同");
+        }
 
         let now = peri_time::now_utc_rfc3339();
         marketplaces.push(KnownMarketplace {
@@ -235,7 +237,8 @@ impl PluginManagerPort for PluginManager {
             last_updated: now,
         });
         plugin::save_known_marketplaces(&marketplaces, None).map_err(|e| e.to_string())?;
-        Ok(actual_name)
+        // 返回注册键：后续 update/remove 用它定位，展示名可能指向另一个注册项。
+        Ok(name)
     }
 
     async fn marketplace_remove(&self, name: &str) -> Result<(), String> {

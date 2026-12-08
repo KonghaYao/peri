@@ -105,6 +105,28 @@ fn canonical_marketplace_name(
     ))
 }
 
+/// 清单展示名可用作旧记录的别名，前提是它没有指向另一个已注册的 marketplace。
+fn alias_marketplace_name(
+    manifest_name: &str,
+    canonical: &str,
+    marketplace_cache_dir: &Path,
+    claude_dir: &Path,
+) -> Option<String> {
+    if manifest_name == canonical {
+        return None;
+    }
+    let registry = claude_dir.join("plugins/known_marketplaces.json");
+    let known = config::load_known_marketplaces(Some(&registry)).ok()?;
+    let index =
+        crate::plugin::marketplace::registered_index(manifest_name, &known, marketplace_cache_dir)
+            .ok()?;
+    let same_registration = index.is_none_or(|index| {
+        crate::plugin::marketplace::MarketplaceManager::extract_name(&known[index].source)
+            == canonical
+    });
+    same_registration.then(|| manifest_name.to_owned())
+}
+
 pub(super) async fn lock_installations(claude_dir: &Path) -> Result<fs::File, InstallerError> {
     let claude_dir = claude_dir.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -232,10 +254,17 @@ async fn install_version(
         project_dir
     };
     let plugin_id = format!("{name}@{marketplace}");
-    // 旧版本可能已按展示名写入记录；迁移时沿用并替换那一行。
-    let alias_id =
-        (typed_marketplace != marketplace).then(|| format!("{name}@{typed_marketplace}"));
     let plugins_path = claude_dir.join("plugins/installed_plugins.json");
+    let (manifest, market_root) =
+        super::get_marketplace_manifest(marketplace, marketplace_cache_dir, claude_dir)?;
+    // 旧版本按清单展示名写入过记录；仅当该别名不指向另一个注册项时才参与替换。
+    let alias_id = alias_marketplace_name(
+        &manifest.name,
+        marketplace,
+        marketplace_cache_dir,
+        claude_dir,
+    )
+    .map(|alias| format!("{name}@{alias}"));
     let selected = |records: &InstalledPlugins| {
         let record = match super::installation_for_mutation(records, &plugin_id, scope, project_dir)
         {
@@ -255,8 +284,6 @@ async fn install_version(
         }
     };
     let starting = selected(&config::load_installed_plugins(Some(&plugins_path))?)?;
-    let (manifest, market_root) =
-        super::get_marketplace_manifest(marketplace, marketplace_cache_dir, claude_dir)?;
     let plugin = manifest
         .plugins
         .into_iter()
@@ -386,6 +413,20 @@ async fn install_version(
             record.install_path = parent.join(format!("{}-{}", record.version, uuid::Uuid::new_v4()));
         }
         fs::rename(staging.path(), &record.install_path)?;
+        // 启用状态按插件 ID 精确匹配；ID 变更时先迁移，失败则不发布本次安装。
+        let renamed = previous
+            .as_ref()
+            .filter(|old| old.id != plugin_id)
+            .map(|old| {
+                super::rename_enabled_plugin(
+                    &old.id,
+                    &record.id,
+                    scope,
+                    &claude_dir,
+                    project_dir.as_deref(),
+                )
+            })
+            .transpose()?;
         // 启用失败要回到"替换前"的登记，因此快照必须早于 retain。
         let registry_before = installed.clone();
         let replaced_id = plugin_id.clone();
@@ -397,6 +438,17 @@ async fn install_version(
         });
         installed.plugins.push(record.clone());
         if let Err(error) = config::save_installed_plugins(&installed, Some(&plugins_path)) {
+            if renamed == Some(true) {
+                if let Some(old) = previous.as_ref() {
+                    let _ = super::rename_enabled_plugin(
+                        &record.id,
+                        &old.id,
+                        scope,
+                        &claude_dir,
+                        project_dir.as_deref(),
+                    );
+                }
+            }
             if let Err(cleanup) = fs::remove_dir_all(&record.install_path) {
                 tracing::warn!(path = %record.install_path.display(), %cleanup, "unpublished plugin cleanup failed");
             }

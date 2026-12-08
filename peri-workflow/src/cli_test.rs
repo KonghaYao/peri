@@ -35,6 +35,7 @@ fn workflow_cli_rejects_empty_and_unknown_subcommands() {
 }
 
 #[tokio::test]
+#[serial]
 async fn workflow_cli_spawns_prepared_artifact_for_help() {
     let tmp =
         tempfile::TempDir::new().expect("the new fixture result is required for this assertion");

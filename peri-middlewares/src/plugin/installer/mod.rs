@@ -45,6 +45,7 @@ pub(crate) use installer::get_marketplace_manifest;
 use installer::installation_for_mutation;
 pub(crate) use installer::match_project_path;
 pub use installer::remove_from_enabled_plugins;
+pub use installer::rename_enabled_plugin;
 pub(crate) use installer::sanitize_plugin_id;
 pub use installer::update_enabled_plugins;
 pub use installer::InstallerError;

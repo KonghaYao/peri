@@ -217,6 +217,36 @@ pub fn update_enabled_plugins(
     atomic_write_settings(&settings_path, &value)
 }
 
+/// 让启用状态跟随插件 ID 的重命名；不新增条目，也不改变已有的布尔值。
+pub fn rename_enabled_plugin(
+    old_id: &str,
+    new_id: &str,
+    scope: InstallScope,
+    claude_dir: &Path,
+    project_dir: Option<&Path>,
+) -> Result<bool, InstallerError> {
+    let settings_path = enabled_plugins_settings_path(scope, claude_dir, project_dir)?;
+    if !settings_path.exists() {
+        return Ok(false);
+    }
+    let content = std::fs::read_to_string(&settings_path)?;
+    let mut value: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|error| InstallerError::SettingsError(error.to_string()))?;
+    let Some(enabled) = value
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("enabledPlugins"))
+        .and_then(|enabled| enabled.as_object_mut())
+    else {
+        return Ok(false);
+    };
+    let Some(state) = enabled.remove(old_id) else {
+        return Ok(false);
+    };
+    enabled.entry(new_id.to_string()).or_insert(state);
+    atomic_write_settings(&settings_path, &value)?;
+    Ok(true)
+}
+
 pub fn remove_from_enabled_plugins(
     plugin_id: &str,
     scope: &InstallScope,

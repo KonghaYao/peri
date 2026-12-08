@@ -193,55 +193,80 @@ pub async fn cleanup_orphaned_plugins(claude_dir: &Path) -> Result<usize, Instal
         let task = tokio::task::spawn_blocking(move || {
             let mut count = 0;
 
-            if let Ok(plugin_entries) = std::fs::read_dir(&marketplace_path) {
-                for plugin_entry in plugin_entries.flatten() {
-                    if !plugin_entry.file_type()?.is_dir() {
-                        continue;
-                    }
+            // 作用域包（`@scope/name`）比普通 marketplace 多一层目录。
+            let mut markets = vec![marketplace_path.clone()];
+            if marketplace_path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('@'))
+            {
+                markets = std::fs::read_dir(&marketplace_path)
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                            .map(|entry| entry.path())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
 
-                    let plugin_path = plugin_entry.path();
+            for market_path in markets {
+                if let Ok(plugin_entries) = std::fs::read_dir(&market_path) {
+                    for plugin_entry in plugin_entries.flatten() {
+                        if !plugin_entry.file_type()?.is_dir() {
+                            continue;
+                        }
 
-                    if let Ok(version_entries) = std::fs::read_dir(&plugin_path) {
-                        for version_entry in version_entries.flatten() {
-                            if !version_entry.file_type()?.is_dir() {
-                                continue;
-                            }
+                        let plugin_path = plugin_entry.path();
 
-                            let version_path = version_entry.path();
+                        if let Ok(version_entries) = std::fs::read_dir(&plugin_path) {
+                            for version_entry in version_entries.flatten() {
+                                if !version_entry.file_type()?.is_dir() {
+                                    continue;
+                                }
 
-                            if installed_paths_clone.contains(&version_path) {
-                                let _ = std::fs::remove_file(version_path.join(".orphaned_at"));
-                                continue;
-                            }
+                                let version_path = version_entry.path();
 
-                            let orphaned_file = version_path.join(".orphaned_at");
-                            if let Ok(metadata) = std::fs::metadata(&orphaned_file) {
-                                if let Ok(modified) = metadata.modified() {
-                                    let age_ms = now
-                                        - modified
-                                            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                                            .unwrap_or_default()
-                                            .as_millis()
-                                            as i64;
+                                if installed_paths_clone.contains(&version_path) {
+                                    let _ = std::fs::remove_file(version_path.join(".orphaned_at"));
+                                    continue;
+                                }
 
-                                    if age_ms > CLEANUP_AGE_MS
-                                        && std::fs::remove_dir_all(&version_path).is_ok()
-                                    {
-                                        count += 1;
+                                let orphaned_file = version_path.join(".orphaned_at");
+                                if let Ok(metadata) = std::fs::metadata(&orphaned_file) {
+                                    if let Ok(modified) = metadata.modified() {
+                                        let age_ms = now
+                                            - modified
+                                                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                                                .unwrap_or_default()
+                                                .as_millis()
+                                                as i64;
+
+                                        if age_ms > CLEANUP_AGE_MS
+                                            && std::fs::remove_dir_all(&version_path).is_ok()
+                                        {
+                                            count += 1;
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        if plugin_path.read_dir()?.count() == 0 {
-                            let _ = std::fs::remove_dir(&plugin_path);
+                            if plugin_path.read_dir()?.count() == 0 {
+                                let _ = std::fs::remove_dir(&plugin_path);
+                            }
                         }
                     }
-                }
 
-                if marketplace_path.read_dir()?.count() == 0 {
-                    let _ = std::fs::remove_dir(&marketplace_path);
+                    if market_path.read_dir()?.count() == 0 {
+                        let _ = std::fs::remove_dir(&market_path);
+                    }
                 }
+            }
+            if marketplace_path
+                .read_dir()
+                .is_ok_and(|mut dir| dir.next().is_none())
+            {
+                let _ = std::fs::remove_dir(&marketplace_path);
             }
 
             Ok::<usize, InstallerError>(count)

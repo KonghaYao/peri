@@ -999,12 +999,7 @@ pub(super) fn run() -> Result<()> {
                     }
                     PluginAction::Info { plugin } => cli_plugin::run_plugin_info(&plugin),
                     PluginAction::Search { query } => cli_plugin::run_plugin_search(&query),
-                    PluginAction::Cleanup => {
-                        let claude_dir = dirs::home_dir()
-                            .unwrap_or_else(|| std::path::PathBuf::from("."))
-                            .join(".claude");
-                        cli_plugin::run_plugin_cleanup(&claude_dir).await
-                    }
+                    PluginAction::Cleanup => cli_plugin::run_plugin_cleanup_default().await,
                     PluginAction::Marketplace { action } => match action {
                         MarketplaceAction::Add { source } => {
                             cli_plugin::run_marketplace_add(&source).await

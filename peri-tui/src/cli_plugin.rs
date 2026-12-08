@@ -196,7 +196,12 @@ pub async fn run_marketplace_add(source: &str) -> Result<()> {
     peri_middlewares::plugin::save_known_marketplaces(&marketplaces, None)
         .map_err(|e| anyhow::anyhow!("保存 marketplace 失败: {e}"))?;
 
-    println!("已添加 marketplace: {}", actual_name);
+    // 注册键用于后续 update/remove；展示名可能指向另一个注册项，只作提示。
+    if actual_name != name {
+        println!("已添加 marketplace: {}（{}）", name, actual_name);
+    } else {
+        println!("已添加 marketplace: {}", name);
+    }
     Ok(())
 }
 
@@ -415,6 +420,11 @@ pub fn run_plugin_info(plugin_id: &str) -> Result<()> {
 }
 
 // ── plugin cleanup ──────────────────────────────────────────────────────
+
+/// 与安装、读取使用同一个 Claude home，供 TUI 启动期调用。
+pub async fn run_plugin_cleanup_default() -> Result<()> {
+    run_plugin_cleanup(&peri_middlewares::plugin::claude_home()).await
+}
 
 pub async fn run_plugin_cleanup(claude_dir: &Path) -> Result<()> {
     let count = peri_middlewares::plugin::cleanup_orphaned_plugins(claude_dir)
