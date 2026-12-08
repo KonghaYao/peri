@@ -328,7 +328,7 @@ async fn test_check_updates() {
         origin: PluginOrigin::PeriInstalled,
     });
 
-    let updates = super::check_updates(&installed, cache_dir.path()).await;
+    let updates = super::check_updates(&installed, cache_dir.path(), claude_dir.path()).await;
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].plugin_id, "test-plugin@test-mkt");
     assert_eq!(updates[0].latest_version, "abc1234");

@@ -283,7 +283,8 @@ impl PluginManagerPort for PluginManager {
                 let manifest_path = crate::plugin::marketplace::registered_location(km, &cache_dir)
                     .map(|location| location.manifest)
                     .filter(|p| p.is_file());
-                let mut status = if km.install_location.is_empty() || manifest_path.is_none() {
+                // 本地 File 注册可以没有 install_location，状态只取决于解析出的清单。
+                let mut status = if manifest_path.is_none() {
                     "not_found"
                 } else {
                     "cached"

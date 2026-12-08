@@ -23,6 +23,8 @@ fn git(dir: &Path, args: &[&str]) {
             "user.name=Test",
             "-c",
             "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
         ])
         .args(args)
         .output()

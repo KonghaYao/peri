@@ -87,6 +87,24 @@ fn validate_marketplace(marketplace: &str) -> Result<(), InstallerError> {
     validate_cache_path_segment("marketplace", marketplace)
 }
 
+/// 安装与发现必须使用同一个 key：清单的展示名最终落回注册表里的 source 名称。
+///
+/// 未注册的旧缓存目录没有可解析的注册项，保留调用方传入的名称。
+fn canonical_marketplace_name(
+    name: &str,
+    marketplace_cache_dir: &Path,
+    claude_dir: &Path,
+) -> Result<String, InstallerError> {
+    let registry = claude_dir.join("plugins/known_marketplaces.json");
+    let known = config::load_known_marketplaces(Some(&registry))?;
+    let index = crate::plugin::marketplace::registered_index(name, &known, marketplace_cache_dir)
+        .map_err(|error| InstallerError::SettingsError(error.to_string()))?;
+    Ok(index.map_or_else(
+        || name.to_owned(),
+        |index| crate::plugin::marketplace::MarketplaceManager::extract_name(&known[index].source),
+    ))
+}
+
 pub(super) async fn lock_installations(claude_dir: &Path) -> Result<fs::File, InstallerError> {
     let claude_dir = claude_dir.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -108,6 +126,16 @@ async fn checkout_url(plugin: &MarketplacePlugin) -> Result<tempfile::TempDir, I
     let url = source["url"]
         .as_str()
         .ok_or_else(|| InstallerError::SettingsError("URL 源缺少 url 字段".into()))?;
+    // `fetch` 在临时 checkout 内运行；本地相对源必须先按调用目录解析，否则会指向临时目录。
+    let resolved_url;
+    let url = if Path::new(url).is_absolute() || url.contains("://") || url.contains(':') {
+        url
+    } else {
+        resolved_url = std::path::absolute(url)?;
+        resolved_url
+            .to_str()
+            .ok_or_else(|| InstallerError::SettingsError("本地 Git 源路径不是合法 UTF-8".into()))?
+    };
     let revision = source_sha(plugin)
         .or(source["ref"].as_str())
         .unwrap_or("HEAD");
@@ -192,22 +220,39 @@ async fn install_version(
     super::enabled_plugins_settings_path(scope, claude_dir, project_dir)?;
     validate_cache_path_segment("名称", name)?;
     validate_marketplace(marketplace)?;
+    // 展示名（清单 name）与注册键可能不同；持久化统一用注册键，避免出现两条同源记录。
+    let typed_marketplace = marketplace;
+    let canonical_marketplace =
+        canonical_marketplace_name(typed_marketplace, marketplace_cache_dir, claude_dir)?;
+    validate_marketplace(&canonical_marketplace)?;
+    let marketplace = canonical_marketplace.as_str();
     let project_dir = if scope == InstallScope::User {
         None
     } else {
         project_dir
     };
     let plugin_id = format!("{name}@{marketplace}");
+    // 旧版本可能已按展示名写入记录；迁移时沿用并替换那一行。
+    let alias_id =
+        (typed_marketplace != marketplace).then(|| format!("{name}@{typed_marketplace}"));
     let plugins_path = claude_dir.join("plugins/installed_plugins.json");
-    let selected = |records: &InstalledPlugins| match super::installation_for_mutation(
-        records,
-        &plugin_id,
-        scope,
-        project_dir,
-    ) {
-        Ok(record) => Ok(Some(record.clone())),
-        Err(InstallerError::PluginNotFound { .. }) if !updating => Ok(None),
-        Err(error) => Err(error),
+    let selected = |records: &InstalledPlugins| {
+        let record = match super::installation_for_mutation(records, &plugin_id, scope, project_dir)
+        {
+            Err(InstallerError::PluginNotFound { .. }) => match alias_id.as_deref() {
+                Some(alias) => super::installation_for_mutation(records, alias, scope, project_dir),
+                None => Err(InstallerError::PluginNotFound {
+                    name: name.to_owned(),
+                    marketplace: marketplace.to_owned(),
+                }),
+            },
+            record => record,
+        };
+        match record {
+            Ok(record) => Ok(Some(record.clone())),
+            Err(InstallerError::PluginNotFound { .. }) if !updating => Ok(None),
+            Err(error) => Err(error),
+        }
     };
     let starting = selected(&config::load_installed_plugins(Some(&plugins_path))?)?;
     let (manifest, market_root) =
@@ -231,7 +276,8 @@ async fn install_version(
         // before reporting the installation that is still active.
         let _lock = lock_installations(claude_dir).await?;
         let current = config::load_installed_plugins(Some(&plugins_path))?;
-        let current = super::installation_for_mutation(&current, &plugin_id, scope, project_dir)?;
+        let current = selected(&current)?
+            .ok_or_else(|| InstallerError::SettingsError("安装记录已变更，请重试".into()))?;
         if current.version == version {
             return Ok(current.clone());
         }
@@ -340,8 +386,13 @@ async fn install_version(
             record.install_path = parent.join(format!("{}-{}", record.version, uuid::Uuid::new_v4()));
         }
         fs::rename(staging.path(), &record.install_path)?;
+        // 启用失败要回到"替换前"的登记，因此快照必须早于 retain。
+        let registry_before = installed.clone();
+        let replaced_id = plugin_id.clone();
+        let alias_id = alias_id.clone();
         installed.plugins.retain(|p| {
-            !(p.id == plugin_id && p.scope == scope
+            !((p.id == replaced_id || alias_id.as_deref() == Some(p.id.as_str()))
+                && p.scope == scope
                 && super::match_project_path(p.project_path.as_deref(), project_dir.as_deref()))
         });
         installed.plugins.push(record.clone());
@@ -352,7 +403,20 @@ async fn install_version(
             return Err(error.into());
         }
         if !updating {
-            super::update_enabled_plugins(&plugin_id, scope, &claude_dir, project_dir.as_deref())?;
+            if let Err(error) =
+                super::update_enabled_plugins(&plugin_id, scope, &claude_dir, project_dir.as_deref())
+            {
+                // 启用失败会把安装留在"已登记但未启用"的半状态，且该版本树无法被回收。
+                // 先恢复替换前的登记，再删除刚发布的树。
+                if let Err(cleanup) =
+                    config::save_installed_plugins(&registry_before, Some(&plugins_path))
+                {
+                    tracing::warn!(%cleanup, "plugin registry rollback failed after enable error");
+                } else if let Err(cleanup) = fs::remove_dir_all(&record.install_path) {
+                    tracing::warn!(path = %record.install_path.display(), %cleanup, "plugin tree cleanup failed after enable error");
+                }
+                return Err(error.into());
+            }
         }
         if let Some(old) = previous {
             if !old.origin.is_external() && !installed.plugins.iter().any(|p| p.install_path == old.install_path) {

@@ -110,7 +110,9 @@ fn remove_plugin_options(plugin_id: &str, claude_dir: &Path) -> Result<(), Insta
 pub async fn check_updates(
     installed: &InstalledPlugins,
     marketplace_cache_dir: &Path,
+    claude_dir: &Path,
 ) -> Vec<PluginUpdateInfo> {
+    let registry = claude_dir.join("plugins/known_marketplaces.json");
     let mut manifest_cache: HashMap<String, crate::plugin::types::MarketplaceManifest> =
         HashMap::new();
     let mut result = Vec::new();
@@ -122,7 +124,7 @@ pub async fn check_updates(
             if let Ok((manifest, _)) = super::installer::manifest_from_registry(
                 marketplace,
                 marketplace_cache_dir,
-                &marketplace_cache_dir.with_file_name("known_marketplaces.json"),
+                &registry,
             ) {
                 manifest_cache.insert(marketplace.to_string(), manifest);
             } else {

@@ -246,8 +246,19 @@ impl WorkflowJournalStore {
         let mut file = OpenOptions::new()
             .append(true)
             .open(self.run_dir(run_id).join(name))?;
+        let committed = file.metadata()?.len();
         file.write_all(&row)?;
-        file.sync_data()
+        match file.sync_data() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // 写入先对同机读者可见，落盘失败时必须撤回，否则恢复会把未确认的结果
+                // 当成已提交前缀复用。
+                if let Err(rollback) = file.set_len(committed).and_then(|()| file.sync_data()) {
+                    tracing::warn!(%rollback, "tool journal rollback after sync failure failed");
+                }
+                Err(error)
+            }
+        }
     }
 
     /// 读取工具结果并核对已发布的调用。缺文件、坏行或缺少终态时拒绝恢复。

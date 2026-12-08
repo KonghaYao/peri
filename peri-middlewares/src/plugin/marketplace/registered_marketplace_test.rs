@@ -76,6 +76,14 @@ async fn registered_local_catalog_installs_relative_sources_for_file_and_directo
             fs::read(installed.install_path.join("component")).unwrap(),
             b"expected"
         );
+        // 展示名只用于定位注册项；持久化与发现共用注册键，避免同一插件出现两条记录。
+        assert_eq!(installed.id, format!("sample@{key}"));
+        let records = plugin::load_installed_plugins(Some(
+            &home.path().join("plugins/installed_plugins.json"),
+        ))
+        .unwrap();
+        assert_eq!(records.plugins.len(), 1);
+        assert_eq!(records.plugins[0].id, installed.id);
     }
 }
 

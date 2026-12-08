@@ -151,9 +151,8 @@ fn load_marketplace_data() -> Vec<MsEntry> {
                 peri_middlewares::plugin::marketplace::registered_location(km, &cache_dir)
                     .map(|location| location.manifest)
                     .filter(|p| p.is_file());
-            let mut status = if km.install_location.is_empty() {
-                MsStatus::NotFound
-            } else if manifest_path.is_none() {
+            // 本地 File 注册可以没有 install_location，状态只取决于解析出的清单。
+            let mut status = if manifest_path.is_none() {
                 MsStatus::NotFound
             } else {
                 MsStatus::Cached
