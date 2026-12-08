@@ -88,6 +88,7 @@ mod mini;
 mod modes;
 mod signal;
 mod stores;
+mod supervise;
 mod tasks;
 pub use mini::run_mini;
 
@@ -277,6 +278,9 @@ pub enum BootstrapError {
     Gateway(String),
     #[error("rivet registry failed: {0}")]
     Registry(String),
+    /// The automation scheduler stopped while the process was still serving.
+    #[error("automation scheduler failed: {0}")]
+    Scheduler(String),
     #[error("cannot close the remote Peri session store: {0}")]
     StoreClose(String),
     #[error("cannot close the swarm state store: {0}")]

@@ -9,10 +9,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tokio::task::JoinHandle;
 
 use super::stores::Stores;
-use super::{BootstrapConfig, BootstrapError};
+use super::supervise::NamedTask;
+#[cfg(feature = "full")]
+use super::supervise::TaskRole;
+use super::BootstrapConfig;
+#[cfg(feature = "full")]
+use super::BootstrapError;
 #[cfg(feature = "full")]
 use crate::actor::deployment::{current_deployment, install_deployment, StaticDeployment};
 use crate::actor::runtime::ChildShutdown;
@@ -28,31 +32,6 @@ use rivetkit::client::{Client, ClientConfig};
 use rivetkit::ServeConfig;
 #[cfg(feature = "full")]
 use tokio_util::sync::CancellationToken;
-
-/// One server task a mode contributed, with the exit channel the runner maps.
-pub(super) struct NamedTask {
-    pub(super) component: &'static str,
-    pub(super) failure: fn(String) -> BootstrapError,
-    pub(super) handle: JoinHandle<Result<(), String>>,
-}
-
-impl NamedTask {
-    pub(super) fn new(
-        component: &'static str,
-        failure: fn(String) -> BootstrapError,
-        handle: JoinHandle<Result<(), String>>,
-    ) -> Self {
-        Self {
-            component,
-            failure,
-            handle,
-        }
-    }
-}
-
-/// The result channel of a server task, kept as one alias for the runner and
-/// its tests.
-pub(super) type TaskResult = Result<Result<(), String>, tokio::task::JoinError>;
 
 /// Stop every live session host this mode keeps inside the process.
 #[async_trait]
@@ -140,31 +119,29 @@ pub(super) fn assemble_cluster(
         },
     ));
 
-    let registry_task = {
-        let registry = crate::actor::swarm::registry();
-        let serve_config = ServeConfig {
-            endpoint,
-            token: Some(rivet_token),
-            namespace: config.rivet.namespace.clone(),
-            pool_name: config.rivet.pool.clone(),
-            engine_spawn: config.rivet.engine_spawn.rivetkit_mode(),
-            ..ServeConfig::default()
-        };
-        tokio::spawn(async move {
+    let registry = crate::actor::swarm::registry();
+    let serve_config = ServeConfig {
+        endpoint,
+        token: Some(rivet_token),
+        namespace: config.rivet.namespace.clone(),
+        pool_name: config.rivet.pool.clone(),
+        engine_spawn: config.rivet.engine_spawn.rivetkit_mode(),
+        ..ServeConfig::default()
+    };
+    let registry_task = NamedTask::new(
+        "rivet registry",
+        TaskRole::Required(BootstrapError::Registry),
+        async move {
             registry
                 .serve_with_config(serve_config, shutdown)
                 .await
                 .map_err(|error| error.to_string())
-        })
-    };
+        },
+    );
 
     Assembly {
         service,
-        tasks: vec![NamedTask::new(
-            "rivet registry",
-            BootstrapError::Registry,
-            registry_task,
-        )],
+        tasks: vec![registry_task],
         host_stop: None,
     }
 }

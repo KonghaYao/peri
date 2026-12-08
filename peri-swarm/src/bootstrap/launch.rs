@@ -10,12 +10,10 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::select_all;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::modes::{self, Assembly, NamedTask, SessionHostStop, TaskResult};
-use super::tasks::{drain, task_end};
+use super::modes::{self, Assembly, SessionHostStop};
+use super::supervise::{NamedTask, TaskRole, TaskSet};
 use super::{bind_listener, signal, stores, vaults, BootstrapConfig, BootstrapError};
 use crate::http::{build_router, AppState};
 use crate::store::SwarmStore;
@@ -143,31 +141,36 @@ where
     } else {
         "swarm gateway"
     };
-    let mut server_tasks = Vec::with_capacity(1 + mode_tasks.len());
-    server_tasks.push(NamedTask::new(
+    let mut tasks = TaskSet::new();
+    tasks.spawn(
         gateway_component,
-        BootstrapError::Gateway,
-        tokio::spawn(vaults::serve_gateway(
-            listener,
-            router,
-            gateway_tls,
-            shutdown.clone(),
-        )),
-    ));
-    server_tasks.extend(mode_tasks);
+        TaskRole::Required(BootstrapError::Gateway),
+        vaults::serve_gateway(listener, router, gateway_tls, shutdown.clone()),
+    );
+    for task in mode_tasks {
+        tasks.add(task);
+    }
     // Automations are enabled by default; the same switch gates the HTTP
     // routes, so a disabled deployment never spawns this task.
-    let mut scheduler_task = swarm_config.automations.enabled.then(|| {
-        crate::scheduler::spawn(
-            Arc::clone(&service),
-            Arc::clone(&store),
-            Arc::clone(&swarm_config),
-            shutdown.clone(),
-        )
-    });
+    if swarm_config.automations.enabled {
+        tasks.spawn(
+            "automation scheduler",
+            TaskRole::Required(BootstrapError::Scheduler),
+            crate::scheduler::run(
+                Arc::clone(&service),
+                Arc::clone(&store),
+                Arc::clone(&swarm_config),
+                shutdown.clone(),
+            ),
+        );
+    }
     // Maintenance only: a panic or a failed trim is logged and never stops the
-    // gateway, so this task is drained on shutdown but not selected on.
-    let mut trim_task = spawn_allocator_trim(shutdown.clone());
+    // gateway, so this task is optional and drained last.
+    tasks.add(NamedTask::new(
+        "allocator trim",
+        TaskRole::Optional,
+        allocator_trim(shutdown.clone()),
+    ));
 
     match mode {
         LaunchMode::Mini => {
@@ -186,37 +189,16 @@ where
         }
     }
 
-    let mut completed = None;
-    let outcome = tokio::select! {
-        result = stop => match result {
-            Ok(()) => {
-                tracing::info!("shutdown signal received");
-                Ok(())
-            }
-            Err(error) => Err(signal::signal_error(error)),
-        },
-        exit = wait_any(&mut server_tasks) => {
-            completed = Some(exit.index);
-            Err((exit.failure)(task_end(exit.component, exit.result)))
-        }
-    };
+    let outcome = tasks.supervise(stop).await;
 
     shutdown.cancel();
-    for (index, task) in server_tasks.iter_mut().enumerate() {
-        if Some(index) == completed {
-            continue;
-        }
-        drain(task.component, &mut task.handle).await;
-    }
-    if let Some(task) = scheduler_task.as_mut() {
-        // No delivery is cancelled mid-flight: the lease and the deterministic
-        // session/input identity make a replica restart idempotent.
-        drain("automation scheduler", task).await;
-    }
+    // No automation delivery is cancelled mid-flight: the invocation lease and
+    // the deterministic session/input identity make a replica restart idempotent.
+    tasks.drain_required().await;
     if let Some(host_stop) = host_stop.as_deref() {
         stop_hosts(host_stop).await;
     }
-    drain("allocator trim", &mut trim_task).await;
+    tasks.drain_all().await;
 
     stores.close(outcome).await
 }
@@ -265,31 +247,6 @@ async fn resolve_engine(config: &BootstrapConfig, mode: LaunchMode) -> Result<()
     Ok(())
 }
 
-/// One finished server task, copied out of the task list before the runner
-/// borrows it again.
-struct TaskExit {
-    index: usize,
-    component: &'static str,
-    failure: fn(String) -> BootstrapError,
-    result: TaskResult,
-}
-
-/// Wait for the first of the mode's server tasks to finish; with none, wait
-/// forever so the signal branch stays the only exit.
-async fn wait_any(tasks: &mut [NamedTask]) -> TaskExit {
-    if tasks.is_empty() {
-        return std::future::pending().await;
-    }
-    let (result, index, _) = select_all(tasks.iter_mut().map(|task| &mut task.handle)).await;
-    let task = &tasks[index];
-    TaskExit {
-        index,
-        component: task.component,
-        failure: task.failure,
-        result,
-    }
-}
-
 /// Stop every in-process session host and report unconfirmed stops.
 async fn stop_hosts(host_stop: &dyn SessionHostStop) {
     for report in host_stop.stop_all().await {
@@ -303,26 +260,24 @@ async fn stop_hosts(host_stop: &dyn SessionHostStop) {
     }
 }
 
-/// Spawn the periodic allocator trim on the process shutdown token.
-fn spawn_allocator_trim(shutdown: CancellationToken) -> JoinHandle<Result<(), String>> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(ALLOCATOR_TRIM_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // `interval` fires once immediately; consume it so the first trim
-        // happens one full interval after start.
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                () = shutdown.cancelled() => return Ok(()),
-                _ = ticker.tick() => {
-                    // Blocking libc call: keep it off the reactor thread.
-                    if tokio::task::spawn_blocking(trim_allocator).await.is_err() {
-                        tracing::warn!("allocator trim task failed");
-                    }
+/// Return allocator pages periodically until the process stops.
+async fn allocator_trim(shutdown: CancellationToken) -> Result<(), String> {
+    let mut ticker = tokio::time::interval(ALLOCATOR_TRIM_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // `interval` fires once immediately; consume it so the first trim
+    // happens one full interval after start.
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            _ = ticker.tick() => {
+                // Blocking libc call: keep it off the reactor thread.
+                if tokio::task::spawn_blocking(trim_allocator).await.is_err() {
+                    tracing::warn!("allocator trim task failed");
                 }
             }
         }
-    })
+    }
 }
 
 /// Return free allocator pages to the OS (Linux/glibc only; a no-op elsewhere).

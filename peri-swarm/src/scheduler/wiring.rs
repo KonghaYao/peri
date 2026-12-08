@@ -3,7 +3,7 @@
 //! The bootstrap keeps this to one call: it passes the same `SwarmService`
 //! handle the gateway serves and the deployment's single `SwarmStore`, so the
 //! scheduler shares the state store and the actor boundary instead of opening
-//! a second path. The returned task resolves `Ok(())` only on cancellation.
+//! a second path. The loop resolves `Ok(())` only on cancellation.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +25,19 @@ pub fn spawn(
     config: Arc<SwarmConfig>,
     shutdown: CancellationToken,
 ) -> JoinHandle<Result<(), String>> {
+    tokio::spawn(run(service, store, config, shutdown))
+}
+
+/// Run the scheduler tick loop until cancellation.
+///
+/// [`spawn`] starts this future; the process runner awaits it directly inside
+/// its supervised task set instead of spawning a second task.
+pub(crate) async fn run(
+    service: Arc<dyn SwarmService>,
+    store: Arc<dyn SwarmStore>,
+    config: Arc<SwarmConfig>,
+    shutdown: CancellationToken,
+) -> Result<(), String> {
     let targets: Arc<dyn DeliveryTargets> = Arc::new(service);
     let scheduler = Scheduler::new(
         targets,
@@ -32,7 +45,7 @@ pub fn spawn(
         config.workspace_root.clone(),
         config.automations,
     );
-    tokio::spawn(async move { scheduler.run(shutdown).await })
+    scheduler.run(shutdown).await
 }
 
 /// Run exactly one scheduler tick at `now`.

@@ -395,3 +395,89 @@ Cluster 此前只响应 SIGINT；现在 SIGTERM 进入同一 select 分支：记
    Engine。bind 冲突路径仍由既有 Mini/Cluster 用例覆盖。
 2. TaskSet 监督属 P1b3；Mini advisory lock 属 P1b4，保留注释位置，未实现。
 3. 未跑全量 E2E 与 `mise run check`。
+
+## 12. P1b3：必要任务监督与清理（2026-11-11）
+
+> 本节把共享 runner 的 `select!` 与手工 handle 集合替换为单一 `TaskSet` 监督。
+> 只改变进程内任务的退出语义与清理入口；不实现 Mini advisory lock（P1b4），不改
+> `SwarmService`/actor/HTTP/SSE/存储/配置契约、Cargo feature 或依赖。
+
+### 12.1 改动
+
+1. 新增 [`bootstrap/supervise.rs`](../../peri-swarm/src/bootstrap/supervise.rs)：
+   - `TaskRole::{Required(failure), Optional}`：必要任务退出映射为进程错误，非必要任务只告警。
+   - `NamedTask { component, role, task }`：由模式贡献的类型化任务描述，从 `modes.rs` 移入。
+   - `TaskSet`：内部持有 `JoinSet<Result<(), String>>`，按注册顺序记录 component/role/abort handle。
+   - `supervise(stop)`：只等待注入的 stop future 或首个必要任务退出；非必要任务退出记录后继续。
+   - `drain_required` / `drain_all`：按注册顺序等待退出，超过 `DRAIN_GRACE`（10s）后 abort
+     并等待 join 完成；等待期间先完成的其他任务立即按 `task_end` 记录。
+2. [`bootstrap/launch.rs`](../../peri-swarm/src/bootstrap/launch.rs) 删除 `wait_any`、`select_all`
+   和手工 handle 集合。注册顺序为 gateway → 模式任务（Cluster registry）→ scheduler → allocator
+   trim；前三个为必要任务，trim 为非必要任务。
+3. [`bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs) 的 `Assembly.tasks` 改为
+   `Vec<NamedTask>`；Cluster registry 不再在装配阶段 `tokio::spawn`，而是把同一 future 交给
+   `TaskSet` 启动。`Assembly` 的 service/host_stop 形状未变。
+4. [`scheduler/wiring.rs`](../../peri-swarm/src/scheduler/wiring.rs) 增加 `pub(crate) run`，
+   `spawn` 改为 `tokio::spawn(run(...))`。runner 直接 await `run` 的 future，避免为受监督任务
+   再套一层 JoinHandle。公开的 `scheduler::spawn` 签名与行为未变。
+5. `BootstrapError` 新增 `Scheduler(String)`；gateway 与 registry 继续使用原有错误通道。
+6. `tasks.rs` 只保留 `DRAIN_GRACE`、`TaskResult`、`task_end` 与新增的 `log_task_end`；
+   单个 `JoinHandle` 的 `drain` 原语由 TaskSet 的 JoinSet 清理替代。
+
+### 12.2 监督语义
+
+1. 必要任务无论以 `Ok(())`、`Err(reason)` 还是 panic/abort 结束，`supervise` 都返回对应的
+   `BootstrapError`；原因经 `task_end` 保留 component 与 join 错误上下文。
+2. `supervise` 不 cancel token、不 drain。`launch` 在它返回后只执行一次
+   `shutdown.cancel()`，顺序为：`drain_required`（gateway → 模式任务/registry → scheduler）→
+   Mini `hosts.stop_all` → `drain_all`（allocator trim）→ `stores.close`。
+3. 信号语义保持原样：成功打印 `shutdown signal received` 并返回 `Ok(())`；等待信号失败仍映射
+   `BootstrapError::Signal`。信号与必要任务同时就绪时仍由 `select!` 决定，未新增优先级。
+4. 非必要任务提前退出只记录 `warn`，不取消进程；全部任务消失后仍只等待信号。
+5. `TaskSet::spawn` 接收 future 而不是预启动的 `JoinHandle`：`JoinSet` 拥有并负责启动任务，
+   无法接管已有 handle。任务仍在注册时立即启动；abort 作用于真实任务，drain 能等待其 join。
+
+### 12.3 行为差异
+
+1. **scheduler 退出从静默变为进程失败**：此前只在关闭时 drain、运行期退出不可见；现在
+   `automations.enabled` 时它是必要任务，提前退出返回 `BootstrapError::Scheduler`。关闭时它
+   在 token cancel 后以 `Ok(())` 结束，属于正常 drain，不会覆盖信号成功的结果。
+2. allocator trim 提前退出（例如 panic）现在会记录 `optional task exited` 警告；进程继续运行。
+   关闭时仍最后 drain，默认 10s 后 abort。
+3. gateway 与 Cluster registry 的语义不变：提前退出仍是进程失败，信号关闭仍成功返回。
+4. 清理等待期间，先结束的其他任务按完成顺序记录，而不是严格的注册顺序；每个任务仍有独立的
+   10s 宽限与 abort 回退，最终关闭顺序不变。
+5. `NamedTask` 从 `modes.rs` 移到 `supervise.rs`；`Assembly.tasks` 字段类型名不变，仍是任务描述。
+6. `scheduler::spawn` 的外部行为不变；新增的 `run` 仅为进程 runner 复用同一循环。
+
+### 12.4 测试与检查
+
+新增 `bootstrap::supervise::tests`（fake task/oneshot，不依赖 PostgreSQL 或 Rivet）：
+
+- `a_required_task_exit_is_a_process_failure`
+- `signal_resolves_without_a_task_exit`
+- `drain_aborts_a_task_that_ignores_cancellation`
+- `an_optional_task_exit_does_not_stop_the_process`
+
+删除已无生产调用的 `wait_any` 用例与单 handle `drain_with_grace` 用例；trim 用例改为直接等待
+`allocator_trim` future。
+
+| 命令 | 真实结果 |
+| --- | --- |
+| `fmt --check -p peri-swarm` / `git diff --check` | 通过（exit 0） |
+| `check --locked -p peri-swarm --features full --lib --bins` | 通过 |
+| `check --locked -p peri-swarm --no-default-features --lib --bins` | 通过 |
+| `test --locked -p peri-swarm --lib -- bootstrap` | `61 passed; 0 failed; 765 filtered out` |
+| 同上 `--no-default-features` | `57 passed; 0 failed; 738 filtered out` |
+| `clippy -p peri-swarm --no-deps -- -D warnings`（两种 feature） | 通过 |
+
+### 12.5 未验证与后续
+
+1. 未用真实 PostgreSQL/Rivet 验证启动、scheduler 失败与信号排空；本 worktree 未备双库与 Engine。
+2. 未建进程级用例验证“必要任务退出导致非零退出码”；当前由 `BootstrapError` 映射与单测覆盖。
+3. 信号与必要任务同时就绪的选择仍是竞态：信号可能胜出，此时已完成的任务在 drain 中记录，
+   不改变 `Ok(())`；与 P1b2b 行为一致，未新增确定性优先级。
+4. 若任务卡在不 yield 的同步阻塞段，abort 仍需等其恢复，drain 可能超过宽限期；与旧 `drain`
+   语义相同。
+5. Mini advisory lock 属 P1b4，未实现；TaskSet 已提供必要任务入口与错误通道。
+6. 未跑全量 E2E 与 `mise run check`。
