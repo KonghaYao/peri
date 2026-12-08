@@ -203,6 +203,7 @@ forward_store_methods! {
     async fn swarm_get_item(logical_id: &str, item_id: &str) -> Result<Option<SwarmItemRow>, StoreError>;
     async fn swarm_put_input(row: SwarmInputRow) -> Result<InputPut, StoreError>;
     async fn swarm_get_input(logical_id: &str, input_id: &str) -> Result<Option<SwarmInputRow>, StoreError>;
+    async fn swarm_set_input_state(logical_id: &str, input_id: &str, state: crate::domain::InputState) -> Result<bool, StoreError>;
     async fn swarm_put_binding(row: SwarmBindingRow) -> Result<(), StoreError>;
     async fn swarm_get_binding(logical_env_id: &str) -> Result<Option<SwarmBindingRow>, StoreError>;
     async fn swarm_environment_in_use(logical_env_id: &str) -> Result<bool, StoreError>;

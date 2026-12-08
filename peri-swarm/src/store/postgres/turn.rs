@@ -17,11 +17,11 @@ use super::sql::{
     ENVIRONMENT_IN_USE_SQL, HAS_OPEN_TURN_SQL, INSERT_INPUT_SQL, LOCK_BINDING_SQL,
     RECORD_TURN_USAGE_SQL, SELECT_BINDING_SQL, SELECT_INPUT_SQL, SELECT_SESSION_USAGE_TURNS_SQL,
     SELECT_TURNS_ASC_AFTER_SQL, SELECT_TURNS_ASC_SQL, SELECT_TURNS_DESC_AFTER_SQL,
-    SELECT_TURNS_DESC_SQL, SELECT_TURN_SQL, SELECT_TURN_USAGE_WINDOW_SQL, UPSERT_BINDING_SQL,
-    UPSERT_TURN_SQL,
+    SELECT_TURNS_DESC_SQL, SELECT_TURN_SQL, SELECT_TURN_USAGE_WINDOW_SQL, UPDATE_INPUT_STATE_SQL,
+    UPSERT_BINDING_SQL, UPSERT_TURN_SQL,
 };
 use super::{commit, SwarmStateStore};
-use crate::domain::{ItemOrder, TurnStatus, TurnsWindow};
+use crate::domain::{InputState, ItemOrder, TurnStatus, TurnsWindow};
 use crate::store::{
     InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmTurnRow, SwarmTurnUsageRow,
     MAX_BINDING_PAGE,
@@ -227,6 +227,28 @@ impl SwarmStateStore {
             [] => Ok(None),
             [row] => decode_turn(row).map(Some),
             rows => Err(unexpected_row_count("get_turn", rows.len())),
+        }
+    }
+
+    pub(super) async fn set_input_state(
+        &self,
+        logical_id: &str,
+        input_id: &str,
+        state: InputState,
+    ) -> Result<bool, StoreError> {
+        let affected = within_budget(
+            "set_input_state",
+            sqlx::query(UPDATE_INPUT_STATE_SQL)
+                .bind(logical_id.to_owned())
+                .bind(input_id.to_owned())
+                .bind(state.as_str())
+                .execute(self.pool()),
+        )
+        .await?
+        .rows_affected();
+        match affected {
+            0 | 1 => Ok(affected == 1),
+            other => Err(unexplained("set_input_state", other)),
         }
     }
 

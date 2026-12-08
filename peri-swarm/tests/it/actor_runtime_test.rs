@@ -843,3 +843,6 @@ async fn a_persisted_unfinished_turn_refuses_update_and_delete_without_a_runtime
 
 #[path = "actor_runtime/interrupted.rs"]
 mod interrupted;
+
+#[path = "actor_runtime/lifecycle.rs"]
+mod lifecycle;

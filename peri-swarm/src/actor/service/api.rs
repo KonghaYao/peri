@@ -853,10 +853,21 @@ impl SwarmService for AcpSwarmService {
                 .log
                 .record_user_input(Some(&submission.input_id), &text)
                 .await?;
+            let turn_id = turn_id_for_item(&item_id);
+            debug_assert_eq!(
+                turn_id,
+                crate::domain::turn_id_for_input(&submission.input_id),
+                "the reservation and the user item must name the same turn"
+            );
+            // #731: the 202's promise must be a durable fact. The queued row is
+            // written before the response; `begin_turn` reuses this same row.
+            self.reserve_turn(runtime, &submission.input_id, &turn_id)
+                .await?;
             Some(PendingTurn {
                 logical_id: logical_id.clone(),
                 text,
-                turn_id: turn_id_for_item(&item_id),
+                turn_id,
+                input_id: Some(submission.input_id.clone()),
                 vault_hold,
             })
         } else {
@@ -877,6 +888,7 @@ impl SwarmService for AcpSwarmService {
             &runtime,
             &pending.text,
             &pending.turn_id,
+            pending.input_id.as_deref(),
             pending.vault_hold,
         )
         .await

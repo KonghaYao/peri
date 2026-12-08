@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use peri_swarm::domain::{ItemOrder, SessionsWindow, TurnsWindow};
+use peri_swarm::domain::{InputState, ItemOrder, SessionsWindow, TurnsWindow};
 use peri_swarm::store::{
     AgentStore, InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage, SwarmItemRow,
     SwarmSessionPatch, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
@@ -126,6 +126,17 @@ impl SwarmStore for NoAgentsStore {
         input_id: &str,
     ) -> Result<Option<SwarmInputRow>, StoreError> {
         self.inner.swarm_get_input(logical_id, input_id).await
+    }
+
+    async fn swarm_set_input_state(
+        &self,
+        logical_id: &str,
+        input_id: &str,
+        state: InputState,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .swarm_set_input_state(logical_id, input_id, state)
+            .await
     }
 
     async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError> {

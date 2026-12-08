@@ -222,6 +222,17 @@ impl crate::store::SwarmStore for CountingStore {
         self.inner.swarm_get_input(logical_id, input_id).await
     }
 
+    async fn swarm_set_input_state(
+        &self,
+        logical_id: &str,
+        input_id: &str,
+        state: crate::domain::InputState,
+    ) -> Result<bool, crate::store::StoreError> {
+        self.inner
+            .swarm_set_input_state(logical_id, input_id, state)
+            .await
+    }
+
     async fn swarm_put_binding(
         &self,
         row: crate::store::SwarmBindingRow,

@@ -302,6 +302,11 @@ pub(super) const SELECT_INPUT_SQL: &str =
     "SELECT logical_id, input_id, fingerprint, state, created_at
     FROM swarm_inputs WHERE logical_id = $1 AND input_id = $2";
 
+/// Receipt delivery-state transition. `state` is the only column a turn
+/// outcome changes; the fingerprint and creation time are fixed at acceptance.
+pub(super) const UPDATE_INPUT_STATE_SQL: &str =
+    "UPDATE swarm_inputs SET state = $3 WHERE logical_id = $1 AND input_id = $2";
+
 pub(super) const INSERT_BINDING_SQL: &str = "INSERT INTO swarm_bindings
     (logical_env_id, logical_id, sandbox_id, workspace_path, sandbox_root,
      settings_profile, token_file, last_run_id, last_used_at)

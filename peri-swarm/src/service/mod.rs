@@ -268,6 +268,10 @@ pub struct PendingTurn {
     pub logical_id: LogicalId,
     pub text: String,
     pub turn_id: String,
+    /// Receipt this turn executes, when the input carried one. Used to advance
+    /// `swarm_inputs.state` to `handed_off`/`failed`; `None` for a create whose
+    /// initial input has no idempotency key.
+    pub input_id: Option<String>,
     pub(crate) vault_hold: Option<Arc<crate::actor::vault_mount::VaultHold>>,
 }
 

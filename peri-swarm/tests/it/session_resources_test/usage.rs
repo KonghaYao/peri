@@ -112,6 +112,17 @@ async fn a_failed_turn_persists_its_customer_safe_error() {
         ) -> Result<Option<SwarmInputRow>, StoreError> {
             self.inner.swarm_get_input(logical_id, input_id).await
         }
+
+        async fn swarm_set_input_state(
+            &self,
+            logical_id: &str,
+            input_id: &str,
+            state: InputState,
+        ) -> Result<bool, StoreError> {
+            self.inner
+                .swarm_set_input_state(logical_id, input_id, state)
+                .await
+        }
         async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError> {
             self.inner.swarm_put_binding(row).await
         }

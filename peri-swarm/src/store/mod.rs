@@ -510,6 +510,19 @@ pub trait SwarmStore: Send + Sync {
         logical_id: &str,
         input_id: &str,
     ) -> Result<Option<SwarmInputRow>, StoreError>;
+    /// Advance one receipt's delivery state (`accepted` → `handed_off` /
+    /// `failed`).
+    ///
+    /// Receipts themselves are insert-only, so this is the only writer of the
+    /// two later states. Returns `false` when the receipt no longer exists (the
+    /// session was deleted while the turn ran); callers treat that as
+    /// best-effort and never resurrect the row.
+    async fn swarm_set_input_state(
+        &self,
+        logical_id: &str,
+        input_id: &str,
+        state: InputState,
+    ) -> Result<bool, StoreError>;
 
     async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError>;
     async fn swarm_get_binding(

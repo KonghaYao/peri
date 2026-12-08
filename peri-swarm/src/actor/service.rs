@@ -63,7 +63,7 @@ use crate::service::{
 };
 use crate::store::{
     store_failure, InputPut, SwarmBindingRow, SwarmInputRow, SwarmSessionPatch, SwarmSessionRow,
-    SwarmSessionUpdate, SwarmStore,
+    SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
 };
 
 /// Upper bound for a steered turn to be continued by the host's queued run.

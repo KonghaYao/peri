@@ -853,6 +853,7 @@ impl InMemorySwarmService {
                 logical_id: logical_id.clone(),
                 text: text.to_owned(),
                 turn_id,
+                input_id: input_id.map(str::to_owned),
                 vault_hold: None,
             }));
         }

@@ -19,7 +19,7 @@ impl ItemLog {
             payload["inputId"] = json!(input_id);
         }
         let item_id = input_id
-            .map(|input_id| format!("itim_input_{input_id}"))
+            .map(|input_id| crate::domain::official::user_item_id_for_input(input_id))
             .unwrap_or_else(ItemView::new_item_id);
         let seq = self
             .append_starting_item(
@@ -227,11 +227,20 @@ impl ItemLog {
         self.state.lock().turn_id.is_some()
     }
 
+    /// Creation time of the turn the accepted user item opened.
+    ///
+    /// `accept_input` persists the queued reservation with the same value, so
+    /// the row, `turn.created` and `turns.retrieve` report one creation time.
+    #[must_use]
+    pub fn pending_turn_created_at(&self) -> Option<i64> {
+        self.state.lock().turn_created_at
+    }
+
     /// Drop a pending turn whose execution never started.
     ///
-    /// No turn row and no official frame exist for it (both wait for
-    /// [`Self::begin_turn`]), so the stream simply never learns about that turn;
-    /// the persisted user item stays readable from `/items`.
+    /// Callers that accepted an input also persisted a `queued` reservation row;
+    /// [`Self::fail_unstarted_turn`] closes that row before calling this. The
+    /// persisted user item stays readable from `/items`.
     pub fn abandon_pending_turn(&self, turn_id: &str) {
         let mut state = self.state.lock();
         if state.active.is_none() && state.turn_id.as_deref() == Some(turn_id) {
@@ -241,6 +250,34 @@ impl ItemLog {
             state.turn_usage = TurnUsage::default();
             state.pending_user_item = None;
         }
+    }
+
+    /// Close the queued reservation of a turn that could not start executing.
+    ///
+    /// Acceptance persists the reservation before the `202`; a dispatch or
+    /// `begin_turn` failure must not leave it open, or every later mutation waits
+    /// for a runner that never existed. Best-effort: if the store rejects this
+    /// write too, the row stays for read-side reconciliation (#732).
+    pub async fn fail_unstarted_turn(&self, turn_id: &str, message: &str) {
+        let created_at = self.state.lock().turn_created_at.unwrap_or_else(unix_now);
+        let row = TerminalTurnRow {
+            turn_id: turn_id.to_owned(),
+            status: TurnStatus::Failed,
+            created_at,
+            started_at: None,
+            completed_at: unix_now(),
+            error: Some(json!({ "code": "internal_error", "message": message })),
+            usage: None,
+        };
+        if let Err(error) = self.persist_terminal_turn(row).await {
+            tracing::warn!(
+                logical_id = %self.logical_id,
+                turn_id,
+                error = %error,
+                "swarm unstarted turn could not be closed; read-side reconciliation owes it"
+            );
+        }
+        self.abandon_pending_turn(turn_id);
     }
 
     pub(in crate::actor) async fn interrupt_turn(

@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::SwarmStateStore;
-use crate::domain::{ItemOrder, SessionsWindow, TurnStatus, TurnsWindow};
+use crate::domain::{InputState, ItemOrder, SessionsWindow, TurnStatus, TurnsWindow};
 use crate::store::{
     InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage, SwarmItemRow,
     SwarmSessionPatch, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
@@ -136,6 +136,15 @@ impl SwarmStore for SwarmStateStore {
         input_id: &str,
     ) -> Result<Option<SwarmInputRow>, StoreError> {
         self.get_input(logical_id, input_id).await
+    }
+
+    async fn swarm_set_input_state(
+        &self,
+        logical_id: &str,
+        input_id: &str,
+        state: InputState,
+    ) -> Result<bool, StoreError> {
+        self.set_input_state(logical_id, input_id, state).await
     }
 
     async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError> {

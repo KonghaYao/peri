@@ -4,7 +4,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::domain::{EnvironmentKind, ItemOrder, SessionsWindow, TurnStatus, TurnsWindow};
+use crate::domain::{
+    EnvironmentKind, InputState, ItemOrder, SessionsWindow, TurnStatus, TurnsWindow,
+};
 
 use super::{
     grouped_item_page, InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage,
@@ -724,6 +726,25 @@ impl SwarmStore for MemorySwarmStore {
             .inputs
             .get(&(logical_id.to_owned(), input_id.to_owned()))
             .cloned())
+    }
+
+    async fn swarm_set_input_state(
+        &self,
+        logical_id: &str,
+        input_id: &str,
+        state: InputState,
+    ) -> Result<bool, StoreError> {
+        let mut store = self.lock();
+        match store
+            .inputs
+            .get_mut(&(logical_id.to_owned(), input_id.to_owned()))
+        {
+            Some(row) => {
+                row.state = state;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     async fn swarm_put_binding(&self, row: SwarmBindingRow) -> Result<(), StoreError> {
