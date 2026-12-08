@@ -26,7 +26,6 @@ use crate::mcp::McpServerConfig;
 use crate::plugin::config;
 use crate::plugin::config::ClaudeSettings;
 use crate::plugin::installer;
-use crate::plugin::marketplace;
 use crate::plugin::types::InstalledPlugins;
 use crate::plugin::types::McpServerEntry;
 use crate::plugin::types::PluginCommandEntry;
@@ -98,21 +97,12 @@ fn try_generate_synthetic_manifest_fallback(
         return false;
     }
 
-    let cache_dir = config::marketplaces_cache_dir().join(marketplace);
-    let manifest_path = cache_dir.join("marketplace.json");
-    let subdir_path = cache_dir.join(".claude-plugin").join("marketplace.json");
-
-    let manifest_file = if manifest_path.exists() {
-        manifest_path
-    } else if subdir_path.exists() {
-        subdir_path
-    } else {
+    let Ok((marketplace_manifest, _)) = super::installer::get_marketplace_manifest(
+        marketplace,
+        &config::marketplaces_cache_dir(),
+        &config::claude_home(),
+    ) else {
         return false;
-    };
-
-    let marketplace_manifest = match marketplace::read_manifest_from_path(&manifest_file) {
-        Ok(m) => m,
-        Err(_) => return false,
     };
 
     let marketplace_plugin = match marketplace_manifest

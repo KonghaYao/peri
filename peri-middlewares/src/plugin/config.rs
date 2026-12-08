@@ -200,8 +200,27 @@ fn atomic_write_json(path: &Path, data: &serde_json::Value) -> Result<(), Plugin
     Ok(())
 }
 
+/// The registry itself is atomically replaced, so lock a stable sibling file.
+pub(super) fn installation_lock_file(claude_dir: &Path) -> std::io::Result<std::fs::File> {
+    let dir = claude_dir.join("plugins");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("installed_plugins.lock"))
+}
+
 pub fn load_installed_plugins(
     override_path: Option<&Path>,
+) -> Result<InstalledPlugins, PluginConfigError> {
+    load_installed_plugins_inner(override_path, false)
+}
+
+fn load_installed_plugins_inner(
+    override_path: Option<&Path>,
+    migration_locked: bool,
 ) -> Result<InstalledPlugins, PluginConfigError> {
     let path = override_path
         .map(|p| p.to_path_buf())
@@ -257,6 +276,22 @@ pub fn load_installed_plugins(
                             .collect();
 
                         if !missing_ids.is_empty() {
+                            if !migration_locked {
+                                // Listing must not block an async runtime while an install
+                                // holds the registry. Retry migration on the next read.
+                                let lock =
+                                    installation_lock_file(&claude_home()).and_then(|file| {
+                                        file.try_lock()?;
+                                        Ok(file)
+                                    });
+                                match lock {
+                                    Ok(_guard) => return load_installed_plugins_inner(None, true),
+                                    Err(error) => {
+                                        tracing::debug!(%error, "插件登记回填延后");
+                                        return Ok(result);
+                                    }
+                                }
+                            }
                             // 创建回填条目（从缓存目录查找实际安装路径）
                             use crate::plugin::types::{
                                 InstallScope, InstalledPlugin, PluginOrigin,

@@ -494,6 +494,8 @@ docker compose exec --index=1 peri-swarm cat /var/lib/peri-swarm/machine-id
 docker compose exec --index=2 peri-swarm cat /var/lib/peri-swarm/machine-id
 ```
 
+卷内已有有效 UUID 时可正常滚动升级，各副本沿用原身份。首次初始化新卷，或修复旧镜像中断后遗留的零字节 `machine-id` 时，应先停止共用该卷的旧版网关入口，再启动新版副本。旧入口直接写最终文件，不参与新版初始化锁；新版副本之间可并行启动。
+
 ### Sandbox 服务
 
 `peri-sandbox` 也可以脱离整个栈单独运行（加载镜像 tar、持久卷、管理 API 与 MCP

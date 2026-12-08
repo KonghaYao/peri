@@ -102,3 +102,32 @@ async fn background_without_resources_fails_closed() {
         outcome.output
     );
 }
+
+#[test]
+fn child_run_replies_omit_inherited_and_previous_execution_text() {
+    use crate::messages::BaseMessage;
+    use crate::session::subagent::util::ChildRunReplies;
+    use crate::session::MessageTranscript;
+    use peri_acp_types::store::PersistedPayload;
+
+    let mut transcript = MessageTranscript::new()
+        .with_ancestor(vec![BaseMessage::ai("parent answer")])
+        .with_own_payloads(vec![PersistedPayload::Message(BaseMessage::ai(
+            "earlier child answer",
+        ))]);
+    let replies = ChildRunReplies::capture(&transcript);
+    assert!(replies.latest_text(&transcript).is_empty());
+
+    let hidden = BaseMessage::ai("excluded answer");
+    let hidden_id = hidden.id();
+    for message in [
+        BaseMessage::ai(" current child answer "),
+        BaseMessage::ai("  "),
+        hidden,
+    ] {
+        transcript.stage_ai_message(message);
+        transcript.commit_staged();
+    }
+    transcript.set_excluded(hidden_id, true);
+    assert_eq!(replies.latest_text(&transcript), "current child answer");
+}

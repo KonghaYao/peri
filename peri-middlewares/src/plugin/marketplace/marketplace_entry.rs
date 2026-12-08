@@ -7,6 +7,12 @@ use super::{
 
 #[derive(Debug, Error)]
 pub enum MarketplaceError {
+    #[error("未找到名为 \"{0}\" 的 marketplace")]
+    NotRegistered(String),
+    #[error("多个 marketplace 声明了相同名称: {0}")]
+    AmbiguousName(String),
+    #[error(transparent)]
+    Config(#[from] crate::plugin::config::PluginConfigError),
     #[error("Git 操作失败: {0}")]
     GitFailed(String),
     #[error("HTTP 请求失败: {0}")]
@@ -134,6 +140,10 @@ pub fn parse_marketplace_input(input: &str) -> Result<MarketplaceSource, String>
             && trimmed.as_bytes()[1] == b':')
     {
         let path = shellexpand::tilde(trimmed).to_string();
+        let path = std::path::absolute(&path)
+            .map_err(|e| e.to_string())?
+            .display()
+            .to_string();
         let path_obj = Path::new(&path);
         if path_obj.ends_with(".json") || path_obj.extension().is_some_and(|e| e == "json") {
             return Ok(MarketplaceSource::File { path });

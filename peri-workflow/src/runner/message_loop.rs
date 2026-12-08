@@ -37,6 +37,7 @@ use peri_acp_types::workflow::WorkflowToolErrorCode;
 use peri_acp_types::workflow::WorkflowToolOutcome;
 
 pub(super) struct MessageLoop {
+    pub(super) last_replay_seq: Option<u64>,
     pub(super) run_scope: Arc<crate::runner::scope::RunScope>,
     /// `agent/task` 发布面（装配期绑定；未接线时一律拒绝并记录）。
     pub(super) agent_task_sink: Option<Arc<dyn AgentTaskSink>>,
@@ -60,6 +61,7 @@ pub(super) struct MessageLoop {
 impl MessageLoop {
     pub(super) async fn run(self) {
         let Self {
+            mut last_replay_seq,
             run_scope,
             agent_task_sink,
             agent_executor,
@@ -338,11 +340,26 @@ impl MessageLoop {
                             }
                             continue;
                         };
+                        if let Err(error) =
+                            journal_store.issue_tool(&run_id, parsed.tool_seq, &parsed.task_id)
+                        {
+                            final_result.error =
+                                Some(format!("could not journal tool admission: {error}"));
+                            break;
+                        }
+                        // The first live tool marks a permanent fork from the inherited prefix.
+                        if last_replay_seq.take().is_some() {
+                            if let Err(error) = journal_store.finish_tool_replay(&run_id) {
+                                final_result.error =
+                                    Some(format!("could not finalize tool replay: {error}"));
+                                break;
+                            }
+                        }
                         match sink.publish_tool_task(
                             parsed.task_id.clone(),
                             parsed.run_id.clone(),
                             parsed.tool_name.clone(),
-                            parsed.arguments,
+                            parsed.arguments.clone(),
                             parsed.tool_seq,
                             parsed.agent_seq,
                         ) {
@@ -354,6 +371,19 @@ impl MessageLoop {
                                     &parsed.tool_name,
                                     "workflow instance is closed and no longer accepts new tasks",
                                 );
+                                let entry = crate::protocol::ToolJournalEntry {
+                                    tool_seq: parsed.tool_seq,
+                                    agent_seq: parsed.agent_seq,
+                                    task_id: parsed.task_id.clone(),
+                                    tool_name: parsed.tool_name,
+                                    arguments: parsed.arguments,
+                                    outcome: outcome.clone(),
+                                };
+                                if let Err(error) = journal_store.append_tool(&run_id, &entry) {
+                                    final_result.error =
+                                        Some(format!("could not journal rejected tool: {error}"));
+                                    break;
+                                }
                                 if let Err(error) =
                                     send_tool_result(&channel, &run_id, &parsed.task_id, &outcome)
                                         .await
@@ -370,32 +400,48 @@ impl MessageLoop {
                         }
                     }
                     // 工具调用回放（issue #407 阶段 2）：Node 重放旧 run 的前缀时逐条上报，
-                    // 宿主把 entry 追加进当前 run 的 tools.jsonl。解析 / 写入失败只记录，
-                    // 不终止 run（下一次 resume 只是无法复用这条前缀）。
+                    // 宿主在当前 run 中登记并记录回放条目，记录失败时终止。
                     "tool/replayed" => {
+                        let from_other_run = params
+                            .as_ref()
+                            .and_then(|value| value.get("runId"))
+                            .and_then(|id| id.as_str())
+                            .is_some_and(|id| id != run_id);
                         match crate::runner::run_protocol::parse_run_scoped::<
                             crate::protocol::ToolReplayedParams,
                         >(params, &run_id)
                         {
                             Ok(parsed) => {
-                                if let Err(error) =
-                                    journal_store.append_tool(&parsed.run_id, &parsed.entry)
+                                let entry = &parsed.entry;
+                                if let Err(error) = journal_store
+                                    .issue_tool(&run_id, entry.tool_seq, &entry.task_id)
+                                    .and_then(|()| journal_store.append_tool(&run_id, entry))
                                 {
-                                    tracing::error!(
-                                        target: "workflow.rpc",
-                                        run_id = %parsed.run_id,
-                                        task_id = %parsed.entry.task_id,
-                                        error = %error,
-                                        "tool/replayed: tools.jsonl append failed",
-                                    );
+                                    final_result.error =
+                                        Some(format!("could not journal replayed tool: {error}"));
+                                    break;
+                                }
+                                if last_replay_seq == Some(entry.tool_seq) {
+                                    if let Err(error) = journal_store.finish_tool_replay(&run_id) {
+                                        final_result.error = Some(format!(
+                                            "could not finalize tool replay: {error}"
+                                        ));
+                                        break;
+                                    }
+                                    last_replay_seq = None;
                                 }
                             }
-                            Err(reason) => warn!(
+                            Err(reason) if from_other_run => warn!(
                                 target: "workflow.rpc",
                                 run_id = %run_id,
                                 error = reason,
                                 "tool/replayed rejected",
                             ),
+                            Err(reason) => {
+                                final_result.error =
+                                    Some(format!("invalid replayed tool: {reason}"));
+                                break;
+                            }
                         }
                     }
                     "progress/event" => {
@@ -467,6 +513,13 @@ impl MessageLoop {
                             WorkflowDoneParams,
                         >(params, &run_id)
                         {
+                            if last_replay_seq.is_some() {
+                                if let Err(error) = journal_store.finish_tool_replay(&run_id) {
+                                    final_result.error =
+                                        Some(format!("could not finalize tool replay: {error}"));
+                                    break;
+                                }
+                            }
                             if done.status != "completed" {
                                 warn!(
                                     target: "workflow",

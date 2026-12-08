@@ -386,7 +386,8 @@ async fn test_check_updates_skips_versionless_marketplace_entry() {
         }],
     };
 
-    let updates = super::check_updates(&installed, cache_dir.path()).await;
+    let claude_dir = tempfile::tempdir().unwrap();
+    let updates = super::check_updates(&installed, cache_dir.path(), claude_dir.path()).await;
     assert!(
         updates.is_empty(),
         "未声明版本的条目无法比较，不应报告更新: {updates:?}"

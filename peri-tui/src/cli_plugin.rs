@@ -46,9 +46,7 @@ struct PluginListEntry {
 }
 
 fn load_plugins() -> Vec<PluginListEntry> {
-    let claude_dir = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".claude");
+    let claude_dir = peri_middlewares::plugin::claude_home();
     let plugins_path = claude_dir.join("plugins").join("installed_plugins.json");
     let installed = peri_middlewares::plugin::config::load_installed_plugins(Some(&plugins_path))
         .unwrap_or_default();
@@ -108,9 +106,7 @@ pub fn run_plugin_list(json: bool) -> Result<()> {
 
 pub async fn run_plugin_install(plugin_name: &str, scope_str: &str) -> Result<()> {
     let context = plugin_scope_context(Some(scope_str), std::env::current_dir)?;
-    let claude_dir = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".claude");
+    let claude_dir = peri_middlewares::plugin::claude_home();
     let cache_dir = peri_middlewares::plugin::config::marketplaces_cache_dir();
 
     let (name, marketplace) = if let Some((name, mkt)) = plugin_name.split_once('@') {
@@ -142,9 +138,7 @@ pub async fn run_plugin_install(plugin_name: &str, scope_str: &str) -> Result<()
 
 pub async fn run_plugin_uninstall(plugin_id: &str, scope_str: Option<&str>) -> Result<()> {
     let context = plugin_scope_context(scope_str, std::env::current_dir)?;
-    let claude_dir = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".claude");
+    let claude_dir = peri_middlewares::plugin::claude_home();
 
     peri_middlewares::plugin::uninstall_plugin(
         plugin_id,
@@ -239,40 +233,12 @@ pub fn run_marketplace_list() -> Result<()> {
 }
 
 pub fn run_marketplace_remove(name: &str) -> Result<()> {
-    let marketplaces = peri_middlewares::plugin::load_known_marketplaces(None)
-        .map_err(|e| anyhow::anyhow!("加载 marketplace 失败: {e}"))?;
-
-    let original_len = marketplaces.len();
-
-    // D-del: 找到被删除的 entry，用于清理磁盘缓存
-    let removed_location = marketplaces
-        .iter()
-        .find(|mkt| peri_middlewares::plugin::MarketplaceManager::extract_name(&mkt.source) == name)
-        .map(|km| km.install_location.clone());
-
-    let filtered: Vec<peri_middlewares::plugin::KnownMarketplace> = marketplaces
-        .into_iter()
-        .filter(|mkt| {
-            peri_middlewares::plugin::MarketplaceManager::extract_name(&mkt.source) != name
-        })
-        .collect();
-
-    if filtered.len() == original_len {
-        anyhow::bail!("未找到名为 \"{}\" 的 marketplace", name);
+    if let Some(removed) = peri_middlewares::plugin::marketplace::remove_marketplace(
+        name,
+        &peri_middlewares::plugin::plugins_dir(),
+    )? {
+        println!("已清除缓存: {}", removed.display());
     }
-
-    peri_middlewares::plugin::save_known_marketplaces(&filtered, None)
-        .map_err(|e| anyhow::anyhow!("保存 marketplace 失败: {e}"))?;
-
-    // D-del: 清除磁盘缓存目录
-    if let Some(ref loc) = removed_location {
-        let install_path = std::path::Path::new(loc);
-        if !loc.is_empty() && install_path.exists() {
-            std::fs::remove_dir_all(install_path)?;
-            println!("已清除缓存目录: {}", install_path.display());
-        }
-    }
-
     println!("已删除 marketplace: {}", name);
     Ok(())
 }
@@ -315,9 +281,7 @@ pub async fn run_marketplace_update(name: &str) -> Result<()> {
 
 pub fn run_plugin_enable(plugin_id: &str, scope_str: &str) -> Result<()> {
     let context = plugin_scope_context(Some(scope_str), std::env::current_dir)?;
-    let claude_dir = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".claude");
+    let claude_dir = peri_middlewares::plugin::claude_home();
 
     peri_middlewares::plugin::update_enabled_plugins(
         plugin_id,
@@ -335,9 +299,7 @@ pub fn run_plugin_enable(plugin_id: &str, scope_str: &str) -> Result<()> {
 
 pub fn run_plugin_disable(plugin_id: &str, scope_str: &str) -> Result<()> {
     let context = plugin_scope_context(Some(scope_str), std::env::current_dir)?;
-    let claude_dir = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".claude");
+    let claude_dir = peri_middlewares::plugin::claude_home();
 
     peri_middlewares::plugin::remove_from_enabled_plugins(
         plugin_id,
@@ -355,9 +317,7 @@ pub fn run_plugin_disable(plugin_id: &str, scope_str: &str) -> Result<()> {
 
 pub async fn run_plugin_update(plugin_id: &str, scope_str: &str) -> Result<()> {
     let context = plugin_scope_context(Some(scope_str), std::env::current_dir)?;
-    let claude_dir = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".claude");
+    let claude_dir = peri_middlewares::plugin::claude_home();
     let cache_dir = peri_middlewares::plugin::config::marketplaces_cache_dir();
 
     match peri_middlewares::plugin::update_plugin(
@@ -388,9 +348,7 @@ pub async fn run_plugin_update(plugin_id: &str, scope_str: &str) -> Result<()> {
 // ── plugin info ─────────────────────────────────────────────────────────
 
 pub fn run_plugin_info(plugin_id: &str) -> Result<()> {
-    let claude_dir = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".claude");
+    let claude_dir = peri_middlewares::plugin::claude_home();
     let plugins_path = claude_dir.join("plugins").join("installed_plugins.json");
     let installed = peri_middlewares::plugin::config::load_installed_plugins(Some(&plugins_path))
         .unwrap_or_default();

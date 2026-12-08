@@ -587,7 +587,7 @@ async fn tool_result_requires_consumer_token_and_rejects_unclaimed_task() {
 
 #[tokio::test]
 async fn tool_result_settles_claimed_task_once_and_marks_unknown_side_effects() {
-    let runtime = test_fixture::make_runtime();
+    let (_dir, runtime) = test_fixture::journaled_runtime("run-tool-exec");
     let _ = runtime.tasks().publish_tool(
         "tool-exec".into(),
         "run-tool-exec",

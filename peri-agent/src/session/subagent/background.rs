@@ -327,12 +327,18 @@ pub(super) async fn spawn_background_subagent(
                 child_thread_id_for_task.clone(),
             );
 
-        let mut outcome = crate::session::subagent::child_runner::run_child_until_terminal(
-            context,
-            max_iterations,
-            &session,
-        )
-        .await;
+        let (mut outcome, reply_text) = {
+            let replies = super::util::ChildRunReplies::capture(&session.transcript().read());
+            let outcome = crate::session::subagent::child_runner::run_child_until_terminal(
+                context,
+                max_iterations,
+                &session,
+            )
+            .await;
+            // Freeze the result while this execution still owns the child session.
+            let text = replies.latest_text(&session.transcript().read());
+            (outcome, text)
+        };
         // 已提交的交接不能替代后续 history flush 的确认。
         let mut history_flush_failed = false;
         if let Err(error) =
@@ -431,9 +437,8 @@ pub(super) async fn spawn_background_subagent(
         // 各自的有界预览并在裁剪时标记省略。
         let (text, mut output_summary, mut status, success, failure) = match &outcome {
             ChildRunOutcome::Settled => {
-                let text = crate::session::subagent::util::extract_last_ai_text(&session);
-                let summary = text.clone();
-                (text, summary, AgentStatus::Done, true, None)
+                let summary = reply_text.clone();
+                (reply_text, summary, AgentStatus::Done, true, None)
             }
             ChildRunOutcome::Interrupted => (
                 "Background sub-agent was interrupted".to_string(),
@@ -449,7 +454,7 @@ pub(super) async fn spawn_background_subagent(
                     receipt.clone(),
                 );
                 (
-                    crate::session::subagent::util::extract_last_ai_text(&session),
+                    reply_text,
                     "delegation incomplete: pending tasks handed off".to_string(),
                     AgentStatus::Error,
                     false,
