@@ -133,7 +133,7 @@ description: 代码库速查索引 —— docs/code-index/ 下的 crate 速查�
 ```
 
 约一半文件没有「速查表」节或使用专题结构，这是允许的；新增文件建议按上表写。
-专题文档（`git-stats.md`、`image-spike.md` 等）不必强制套 crate 模板。
+专题文档（`langfuse-client.md`、`mcp-packages.md` 等）不必强制套 crate 模板。
 
 ## 质量红线
 

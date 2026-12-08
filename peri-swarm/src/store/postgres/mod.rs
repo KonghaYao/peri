@@ -55,6 +55,7 @@ mod automations;
 mod budget;
 mod codec;
 mod item;
+pub(crate) mod process_lock;
 mod schema;
 mod session;
 mod sql;
@@ -109,6 +110,10 @@ pub enum SwarmStateError {
     SchemaVersion { found: i64, expected: i64 },
     #[error("swarm state store schema check failed: {0}")]
     Schema(String),
+    /// The Mini process guard could not be taken or was lost mid-run. The
+    /// detail starts with the redacted target, never the DSN.
+    #[error("swarm state store process lock failed: {0}")]
+    ProcessLock(String),
 }
 
 /// Swarm state database over one shared SQLx pool.

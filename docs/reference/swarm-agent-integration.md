@@ -1024,5 +1024,5 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
   [`peri-swarm/src/actor/service/host.rs`](../../peri-swarm/src/actor/service/host.rs)、
   [`peri-swarm/src/actor/reader/turns.rs`](../../peri-swarm/src/actor/reader/turns.rs)、
   [`peri-swarm/src/service/mod.rs`](../../peri-swarm/src/service/mod.rs)、
-  [`peri-swarm/src/bootstrap/mini.rs`](../../peri-swarm/src/bootstrap/mini.rs)。
+  [`peri-swarm/src/bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs)。
 - 逐文件入口与测试套件：**[peri-swarm 代码索引](../code-index/peri-swarm.md)**。

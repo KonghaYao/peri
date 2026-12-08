@@ -1,5 +1,7 @@
 # Peri Swarm（单机 Compose）
 
+这里在单机演练 Cluster 的 Rivet 副本部署。单进程开发与本地测试见 [Mini](peri-swarm-mini/README.md)。两种部署的目标边界和分别需要验证的行为见[会话调度与共享运行时](../docs/design/65-swarm-session-scheduling.md)。
+
 一个 compose 拉起 Peri Swarm core、OpenObserve 遥测栈和 LLM 网关：
 
 - `postgres`：`peri_session`（Peri 会话库）+ `peri_swarm_state`（Swarm 状态库）

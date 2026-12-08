@@ -27,6 +27,9 @@
 //! must fail visibly when either remote configuration is missing, and every
 //! actor child shares the deployment's remote session-store handle.
 //!
+//! `--mini` and this full entry share the `launch` runner; mode-specific
+//! services, tasks, startup settlement and host stop are assembled in `modes`.
+//!
 //! Environment (secrets are only read by name, never rendered):
 //!
 //! | variable | meaning |
@@ -57,29 +60,16 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-#[cfg(feature = "full")]
-use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "full")]
-use rivetkit::client::{Client, ClientConfig};
-#[cfg(feature = "full")]
-use rivetkit::{EngineSpawnMode, ServeConfig};
-#[cfg(feature = "full")]
+use rivetkit::EngineSpawnMode;
 use tokio::net::TcpListener;
-#[cfg(feature = "full")]
-use tokio::task::JoinHandle;
-#[cfg(feature = "full")]
-use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-#[cfg(feature = "full")]
-use crate::actor::deployment::{install_deployment, StaticDeployment};
 use crate::actor::runtime::SessionStoreDeployment;
 use crate::actor::service::ActorServiceConfig;
-#[cfg(feature = "full")]
-use crate::actor::swarm;
 use crate::config::{
     is_env_var_name, is_loopback_endpoint, optional_non_empty, parse_bind,
     parse_bind_allow_non_loopback, parse_sandbox_allow_non_loopback, parse_sse_heartbeat,
@@ -88,22 +78,19 @@ use crate::config::{
     SessionStoreConfig, StoreAccess, SwarmConfig, API_KEY_ENV, BIND_ENV, MODEL_ENV,
     SANDBOX_BASE_URL_ENV, SANDBOX_BEARER_ENV, SANDBOX_TOKEN_ENV, WORKSPACE_ROOT_ENV,
 };
-#[cfg(feature = "full")]
-use crate::gateway::{RivetServiceConfig, RivetSwarmService};
 use crate::http::openai::OpenAiPassthrough;
-#[cfg(feature = "full")]
-use crate::http::{build_router, AppState};
 use crate::sandbox::SandboxClientConfig;
-#[cfg(feature = "full")]
-use crate::store::SwarmStore;
 #[path = "bootstrap_vaults.rs"]
 pub(crate) mod vaults;
 pub use vaults::{vault_drain_from_env, vault_rekey_from_env};
+mod launch;
 mod mini;
+mod modes;
 mod profile_slots;
+mod signal;
 mod stores;
-#[cfg(feature = "full")]
-use mini::drain;
+mod supervise;
+mod tasks;
 pub use mini::run_mini;
 pub(crate) use profile_slots::parse_settings_profiles;
 
@@ -265,16 +252,6 @@ const ACTOR_CHANNEL_CAPACITY: usize = 256;
 #[cfg(feature = "full")]
 const RIVET_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How often idle allocator pages are returned to the OS.
-///
-/// One burst of 1000 empty sessions leaves roughly 1.3 GiB of freed-but-retained
-/// glibc arena pages behind. The pages are reusable by later allocations, but
-/// glibc never hands them back on its own, so the process keeps that high-water
-/// RSS until restarted. Ten minutes bounds the retention window without adding
-/// scheduling pressure to a maintenance-only task.
-#[cfg(feature = "full")]
-const ALLOCATOR_TRIM_INTERVAL: Duration = Duration::from_secs(600);
-
 /// A parse or validation failure of the process environment.
 #[derive(Debug, thiserror::Error)]
 pub enum BootstrapError {
@@ -295,6 +272,18 @@ pub enum BootstrapError {
     /// the process does not run against the session store instead.
     #[error("cannot open the swarm state store: {0}")]
     StateStoreOpen(String),
+    /// Another Mini process already holds this state database. Raised after the
+    /// gateway address is bound and before either store is opened, so a
+    /// mis-start leaves no pool behind.
+    #[error(
+        "another Mini instance already holds the swarm state store at {target}: stop it and \
+         verify its sessions and external tools have stopped before starting this one"
+    )]
+    DuplicateInstance { target: String },
+    /// The Mini process lock could not be taken or was lost mid-run. New
+    /// admission stops through the normal required-task drain.
+    #[error("mini process lock failed: {0}")]
+    ProcessLock(String),
     #[error("cannot bind the gateway on {addr}: {reason}")]
     Bind { addr: SocketAddr, reason: String },
     /// Mini could not reconcile the turns a previous process left open. Serving
@@ -307,6 +296,9 @@ pub enum BootstrapError {
     Gateway(String),
     #[error("rivet registry failed: {0}")]
     Registry(String),
+    /// The automation scheduler stopped while the process was still serving.
+    #[error("automation scheduler failed: {0}")]
+    Scheduler(String),
     #[error("cannot close the remote Peri session store: {0}")]
     StoreClose(String),
     #[error("cannot close the swarm state store: {0}")]
@@ -677,6 +669,25 @@ pub async fn run(config: BootstrapConfig) -> Result<(), BootstrapError> {
     run_with_telemetry(config, None).await
 }
 
+/// Claim the gateway address before any store is opened, so a conflict leaves
+/// no session pool, state pool or registry behind. The bound address is
+/// returned because port `0` is resolved by the OS.
+async fn bind_listener(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), BootstrapError> {
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|error| BootstrapError::Bind {
+            addr,
+            reason: error.to_string(),
+        })?;
+    let bound = listener
+        .local_addr()
+        .map_err(|error| BootstrapError::Bind {
+            addr,
+            reason: error.to_string(),
+        })?;
+    Ok((listener, bound))
+}
+
 /// Run the process and, when configured, observe its HTTP gateway.
 ///
 /// The telemetry handle is the one `telemetry::init` produced; `None` keeps the
@@ -688,204 +699,12 @@ pub async fn run_with_telemetry(
     config: BootstrapConfig,
     telemetry: Option<crate::telemetry::HttpTelemetry>,
 ) -> Result<(), BootstrapError> {
-    if !config.bind_addr.ip().is_loopback() && config.vaults.key().is_none() {
-        tracing::warn!(
-            bind = %config.bind_addr,
-            "gateway binds a non-loopback address: the deployment Bearer token is the only \
-             authentication and TLS must be terminated by the trusted ingress in front of \
-             this process"
-        );
-    }
-
-    // Resolve the engine token once, before any database connection exists. Only
-    // the endpoint/namespace/pool/spawn are ever logged; the token is not.
-    let rivet_token = config
-        .rivet
-        .resolve_token(|name| std::env::var(name).ok())?;
-    let rivet_endpoint = config.rivet.endpoint_string();
-    tracing::info!(
-        endpoint = %rivet_endpoint,
-        namespace = %config.rivet.namespace,
-        pool = %config.rivet.pool,
-        engine_spawn = config.rivet.engine_spawn.as_str(),
-        "rivet engine configuration"
-    );
-    // 外置引擎与 Vault 运行条件均须在打开数据库前通过。
-    preflight_external_engine(&config.rivet).await?;
-    let (vault_runtime, gateway_tls) = vaults::runtime_config(&config).await?;
-
-    let (session_resources, store_shutdown, state_store) = stores::open(&config).await?;
-
-    let store: Arc<dyn SwarmStore> = state_store.clone();
-
-    if crate::actor::deployment::current_deployment().is_some() {
-        tracing::debug!("a swarm deployment was already installed; the first install wins");
-    }
-    let deployment = install_deployment(StaticDeployment::new_with_session_resources(
-        store,
-        config.actor_config(vault_runtime),
-        Some(Arc::clone(&session_resources)),
-    ));
-    let store = deployment.store();
-
-    let client = Client::new(
-        ClientConfig::new(rivet_endpoint.clone())
-            .token(rivet_token.clone())
-            .namespace(config.rivet.namespace.clone())
-            .pool_name(config.rivet.pool.clone()),
-    );
-    // Vault REST 直接读同一状态库；关闭时 `VaultService` 只保留空 key，所有操作
-    // 固定 503 `vaults_disabled`，不降级到普通路径。
-    let vault_service = Arc::new(crate::vaults::VaultService::new(
-        Arc::clone(&store),
-        config.vaults.key().cloned(),
-    ));
-    let service: Arc<dyn crate::service::SwarmService> = Arc::new(RivetSwarmService::new(
-        client,
-        Arc::clone(&store),
-        RivetServiceConfig {
-            // The standalone environments surface is not actor-owned; the
-            // gateway needs the same bridge the actors use.
-            sandbox: config
-                .sandbox
-                .clone()
-                .map(crate::sandbox::SandboxClient::new),
-            ..RivetServiceConfig::default()
-        },
-    ));
-    let swarm_config = Arc::new(config.swarm_config());
-    // The gateway and the automation scheduler share one service handle and one
-    // state store; the scheduler never opens a second path.
-    let mut state = AppState::new(Arc::clone(&service), Arc::clone(&swarm_config))
-        .with_registry(Arc::clone(&store))
-        .with_vaults(vault_service)
-        .with_optional_telemetry(telemetry);
-    if let Some(passthrough) = config.openai_passthrough.clone() {
-        state = state.with_openai_passthrough(passthrough);
-    }
-    let router = build_router(state);
-
-    // Bind before the registry starts so an address conflict fails fast and
-    // does not leave an engine-backed registry behind.
-    let listener =
-        TcpListener::bind(config.bind_addr)
-            .await
-            .map_err(|error| BootstrapError::Bind {
-                addr: config.bind_addr,
-                reason: error.to_string(),
-            })?;
-    let bound = listener
-        .local_addr()
-        .map_err(|error| BootstrapError::Bind {
-            addr: config.bind_addr,
-            reason: error.to_string(),
-        })?;
-
-    let shutdown = CancellationToken::new();
-    let mut http_task = tokio::spawn(vaults::serve_gateway(
-        listener,
-        router,
-        gateway_tls,
-        shutdown.clone(),
-    ));
-    let mut registry_task = {
-        let shutdown = shutdown.clone();
-        let registry = swarm::registry();
-        let serve_config = ServeConfig {
-            endpoint: rivet_endpoint.clone(),
-            token: Some(rivet_token.clone()),
-            namespace: config.rivet.namespace.clone(),
-            pool_name: config.rivet.pool.clone(),
-            engine_spawn: config.rivet.engine_spawn.rivetkit_mode(),
-            ..ServeConfig::default()
-        };
-        tokio::spawn(async move {
-            registry
-                .serve_with_config(serve_config, shutdown)
-                .await
-                .map_err(|error| error.to_string())
-        })
-    };
-
-    // Maintenance only: a panic or a failed trim is logged and never stops the
-    // gateway, so this task is drained on shutdown but not selected on.
-    let mut trim_task: JoinHandle<Result<(), String>> = {
-        let shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(ALLOCATOR_TRIM_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // `interval` fires once immediately; consume it so the first trim
-            // happens one full interval after start.
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    () = shutdown.cancelled() => return Ok(()),
-                    _ = ticker.tick() => {
-                        // Blocking libc call: keep it off the reactor thread.
-                        if tokio::task::spawn_blocking(trim_allocator).await.is_err() {
-                            tracing::warn!("allocator trim task failed");
-                        }
-                    }
-                }
-            }
-        })
-    };
-
-    // Automations are enabled by default; the same switch gates the HTTP
-    // routes, so a disabled deployment never spawns this task.
-    let mut scheduler_task = swarm_config.automations.enabled.then(|| {
-        crate::scheduler::spawn(
-            Arc::clone(&service),
-            Arc::clone(&store),
-            Arc::clone(&swarm_config),
-            shutdown.clone(),
-        )
-    });
-
-    tracing::info!(
-        addr = %bound,
-        rivet = %rivet_endpoint,
-        namespace = %config.rivet.namespace,
-        pool = %config.rivet.pool,
-        engine_spawn = config.rivet.engine_spawn.as_str(),
-        "peri-swarm gateway is listening"
-    );
-
-    let mut http_done = false;
-    let mut registry_done = false;
-    let outcome = tokio::select! {
-        signal = tokio::signal::ctrl_c() => match signal {
-            Ok(()) => {
-                tracing::info!("shutdown signal received");
-                Ok(())
-            }
-            Err(error) => Err(BootstrapError::Signal(error.to_string())),
-        },
-        result = &mut http_task => {
-            http_done = true;
-            Err(BootstrapError::Gateway(task_end("swarm gateway", result)))
-        }
-        result = &mut registry_task => {
-            registry_done = true;
-            Err(BootstrapError::Registry(task_end("rivet registry", result)))
-        }
-    };
-
-    shutdown.cancel();
-    if !http_done {
-        drain("swarm gateway", &mut http_task).await;
-    }
-    if !registry_done {
-        drain("rivet registry", &mut registry_task).await;
-    }
-    drain("allocator trim", &mut trim_task).await;
-    if let Some(task) = scheduler_task.as_mut() {
-        // No delivery is cancelled mid-flight: the lease and the deterministic
-        // session/input identity make a replica restart idempotent.
-        drain("automation scheduler", task).await;
-    }
-
-    stores::close(store_shutdown, &state_store, outcome).await
+    launch::run_process(
+        config,
+        launch::LaunchMode::Cluster,
+        launch::LaunchEnv::with_telemetry(telemetry),
+    )
+    .await
 }
 
 /// A bounded TCP probe of an engine this process must not spawn.
@@ -948,34 +767,6 @@ fn validate_sandbox_token(value: &str, variable: &'static str) -> Result<(), Con
     }
     Ok(())
 }
-
-/// Flatten one finished server task into a diagnosable reason.
-fn task_end(
-    component: &'static str,
-    result: Result<Result<(), String>, tokio::task::JoinError>,
-) -> String {
-    match result {
-        Ok(Ok(())) => format!("{component} stopped without an error"),
-        Ok(Err(error)) => error,
-        Err(error) => format!("{component} task failed: {error}"),
-    }
-}
-
-/// Return free allocator pages to the OS (Linux/glibc only; a no-op elsewhere).
-///
-/// Only glibc retains trimmed-free arena memory after a burst; elsewhere this
-/// stays a no-op so the maintenance task keeps one shape on every target.
-#[cfg(all(feature = "full", target_os = "linux", target_env = "gnu"))]
-fn trim_allocator() {
-    // SAFETY: glibc's malloc_trim is thread-safe; it only returns free pages
-    // to the OS and never invalidates live allocations.
-    unsafe {
-        libc::malloc_trim(0);
-    }
-}
-
-#[cfg(all(feature = "full", not(all(target_os = "linux", target_env = "gnu"))))]
-fn trim_allocator() {}
 
 #[cfg(test)]
 #[path = "bootstrap_test.rs"]

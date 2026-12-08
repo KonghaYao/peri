@@ -1,6 +1,6 @@
 # Swarm 注册表与自动化投递
 
-> 状态：现行设计。Agent 定义、环境模板、Automation 与 Invocation 属于 Swarm 状态库。调度器只处理定时及手动投递，目标会话继续由 [Swarm 会话 actor](60-swarm-host.md) 执行。[HTTP 入口](../../peri-swarm/src/http/mod.rs) · [状态库模型](../../peri-swarm/src/store/postgres)
+> 状态：现行设计。Agent 定义、环境模板、Automation 与 Invocation 属于 Swarm 状态库。调度器只处理定时及手动投递，目标会话交给 [Swarm 宿主](60-swarm-host.md) 执行。定时投递与[会话调度](65-swarm-session-scheduling.md)各自管理自己的生命周期。[HTTP 入口](../../peri-swarm/src/http/mod.rs) · [状态库模型](../../peri-swarm/src/store/postgres)
 
 ## 已保存的资源何时生效
 

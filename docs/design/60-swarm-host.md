@@ -2,7 +2,14 @@
 
 > 状态：现行设计。Rust 网关、Rivet 会话 actor、进程内 ACP Host、PostgreSQL 与 hosted 沙箱均有实现。生产多租户、跨机在途执行接管和千个 Agent 同时推理属于独立的目标与验收范围。
 
-客户端用 OpenAI Managed Agents HTTP 接口操作会话。网关将请求路由到按会话寻址的 Rivet actor，actor 通过 ACP 调用同一个 Peri Agent。模型选择、工具策略、子 Agent 和持久消息的语义仍由 Peri 负责。运行入口见 [Swarm 使用说明](../../peri-swarm/README.md)。
+客户端用 OpenAI Managed Agents HTTP 接口操作会话。两种部署都通过进程内 ACP Host 调用同一个 Peri Agent。模型选择、工具策略、子 Agent 和持久消息的语义仍由 Peri 负责。
+
+| 现行入口 | 请求如何到达会话 |
+| --- | --- |
+| [Mini 单机开发](../../deploy/peri-swarm-mini/README.md) | [本机入口](../../peri-swarm/src/bootstrap/mini.rs)直接使用进程共享的 `AcpSwarmService`，按 ID 保存活动会话。跳过 Rivet。 |
+| [Cluster 正式部署](../../deploy/README.md) | [完整入口](../../peri-swarm/src/bootstrap.rs)通过 Rivet 定位会话，每个 actor 持有自己的 `AcpSwarmService`。完整 Compose 可在单机演练。 |
+
+[65 会话调度与共享运行时](65-swarm-session-scheduling.md)规定两种部署的目标边界和等价条件。下文的 Rivet 寻址、保活和休眠描述 Cluster 的现行机制。当前 Mini 的并发与回收仍有差异。运行入口见 [Swarm 使用说明](../../peri-swarm/README.md)。
 
 ## 一次请求的归属
 

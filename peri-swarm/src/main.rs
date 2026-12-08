@@ -1,9 +1,9 @@
 //! `peri-swarm` process entry (S6b).
 //!
 //! Parses the deployment environment, opens the remote session store, and runs
-//! the gateway plus the Rivet registry until SIGINT. A missing or invalid remote
-//! configuration is a startup failure; the process never degrades to a local
-//! SQLite store.
+//! the gateway plus the Rivet registry until SIGINT or SIGTERM. A missing or
+//! invalid remote configuration is a startup failure; the process never degrades
+//! to a local SQLite store.
 //!
 //! OpenTelemetry is initialized before serving. The guard installs the process
 //! subscriber (or keeps the pre-telemetry fmt subscriber when OTLP is unset) and

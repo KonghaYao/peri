@@ -22,6 +22,7 @@ mod tests;
 mod wiring;
 
 pub(crate) use cron::{initial_next_run_at, next_occurrence, resumed_next_run_at};
+pub(crate) use wiring::run;
 pub use wiring::{run_once, spawn};
 
 use std::path::PathBuf;
