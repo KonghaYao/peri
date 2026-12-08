@@ -68,6 +68,14 @@ impl SessionFactory {
         }
     }
 
+    /// Stop Vault admission for every executor this factory assembles.
+    ///
+    /// The directory owns the shared Mini ledger, so retirement belongs here
+    /// rather than to any one key's shutdown.
+    pub(crate) fn retire_vaults(&self) {
+        self.config.vaults.stops.retire();
+    }
+
     /// Build the single-key executor for `key`.
     #[must_use]
     pub fn executor(&self, key: LogicalId) -> AcpSwarmService {

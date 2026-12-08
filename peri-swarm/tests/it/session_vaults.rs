@@ -1,7 +1,7 @@
 //! 会话装配契约；只用 MemorySwarmStore、隔离 ACP host 和严格生命周期 fake。
 
 mod agent_guard;
-mod bridge;
+pub(crate) mod bridge;
 mod recovery;
 
 use std::sync::atomic::AtomicU64;

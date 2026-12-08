@@ -396,17 +396,25 @@ impl AcpSwarmService {
     }
 
     pub(super) async fn shutdown_vault_hosts(&self) -> Vec<super::ChildShutdown> {
-        self.config.vaults.stops.retire();
         let _attach = self.attach_lock.lock().await;
-        let mut ids = self.config.vaults.stops.session_ids();
-        // S3 keeps the shared ledger's whole table here; S5 narrows it to this
-        // executor's key when Mini shares one ledger across keyed executors.
+        // The ledger can be shared by every Mini key; a stop is owned by the
+        // key that owns the host. Retiring admission is the scope owner's job
+        // (actor or directory), never one key's shutdown.
+        let mut ids: Vec<String> = self
+            .config
+            .vaults
+            .stops
+            .session_ids()
+            .into_iter()
+            .filter(|id| self.serves_vault_key(id))
+            .collect();
         ids.extend(
             self.slot
                 .lock()
                 .iter()
                 .filter(|runtime| runtime.vault.is_some())
-                .map(|runtime| runtime.log.logical_id().to_owned()),
+                .map(|runtime| runtime.log.logical_id().to_owned())
+                .filter(|id| self.serves_vault_key(id)),
         );
         ids.sort_unstable();
         ids.dedup();

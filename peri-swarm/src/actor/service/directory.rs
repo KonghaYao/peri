@@ -62,18 +62,24 @@ impl LocalSessionDirectory {
 
     /// Stop every key's host before the process closes its stores.
     ///
-    /// One absolute deadline bounds the whole fan-out, so N keys do not multiply
-    /// the grace period; a key that runs out closes immediately and its turns
-    /// are settled as `host_exited`.
+    /// Retirement happens once for the shared ledger before the fan-out: no key
+    /// may start a new Vault host while the others are stopping. One absolute
+    /// deadline bounds the whole fan-out, so N keys do not multiply the grace
+    /// period; a key that runs out closes immediately and its turns are settled
+    /// as `host_exited`.
     pub async fn shutdown_all_and_settle(&self, grace: Duration) -> Vec<ChildShutdown> {
+        self.factory.retire_vaults();
         let executors: Vec<_> = self.entries.lock().values().cloned().collect();
         let deadline = tokio::time::Instant::now() + grace;
-        let mut reports = Vec::new();
-        for executor in executors {
+        let shutdowns = executors.into_iter().map(|executor| {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            reports.extend(executor.shutdown_all_and_settle(remaining).await);
-        }
-        reports
+            async move { executor.shutdown_all_and_settle(remaining).await }
+        });
+        futures::future::join_all(shutdowns)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Number of keys currently held; peek must not add one.

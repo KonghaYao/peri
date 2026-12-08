@@ -348,6 +348,8 @@ impl Actor for SwarmActor {
     async fn on_sleep(self: Arc<Self>, _ctx: Ctx<Self>) -> Result<()> {
         // Rivet 已发停止信号；先让持有 slot 的任务结算，再回收旧 Host。
         self.service.drain_stopping_turn(&self.logical_id).await;
+        // 停止新准入先于扇出：本 actor 的登记表只属于这一代。
+        self.service.retire_vault_hosts();
         let reports = self.service.shutdown_all().await;
         tracing::info!(
             logical_id = %self.logical_id,
@@ -359,6 +361,7 @@ impl Actor for SwarmActor {
 
     async fn on_destroy(self: Arc<Self>, _ctx: Ctx<Self>) -> Result<()> {
         self.service.drain_stopping_turn(&self.logical_id).await;
+        self.service.retire_vault_hosts();
         self.service.shutdown_all().await;
         Ok(())
     }

@@ -513,6 +513,25 @@ impl AcpSwarmService {
         }
     }
 
+    /// Whether this executor may stop the Vault host of `id`.
+    ///
+    /// Mini shares one stop ledger across keyed executors, so a ledger entry
+    /// alone is not ownership. The standalone constructor (`key = None`) serves
+    /// every id.
+    fn serves_vault_key(&self, id: &str) -> bool {
+        self.key.as_ref().is_none_or(|key| key.as_str() == id)
+    }
+
+    /// Stop Vault admission for this executor's scope.
+    ///
+    /// The actor calls this before `shutdown_all`; the keyed directory calls it
+    /// once for its whole shared ledger. A keyed executor must not retire a
+    /// shared ledger on its own, or one key's stop would refuse another key's
+    /// still-valid host.
+    pub fn retire_vault_hosts(&self) {
+        self.config.vaults.stops.retire();
+    }
+
     /// Refuse a command addressed to another key.
     ///
     /// A key mismatch is a routing bug, not an unknown session: the caller
