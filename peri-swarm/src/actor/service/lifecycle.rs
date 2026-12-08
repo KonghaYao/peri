@@ -70,4 +70,61 @@ impl AcpSwarmService {
             .filter_map(|id| sessions.remove(&id))
             .collect()
     }
+
+    /// Settle a persistent open turn that this process provably cannot be
+    /// executing.
+    ///
+    /// The ownership proof is a live runtime whose turn slot is empty **and**
+    /// whose in-memory turn is closed. `turn_terminal` serializes the check with
+    /// a `finish_turn` that has already cleared both but not yet persisted, so a
+    /// normally closing turn is never overwritten by the settlement. A retained
+    /// terminal from a failed write is persisted first: its real outcome must
+    /// win over the synthetic `failed` settlement (#732).
+    ///
+    /// Returns the number of turn rows closed (0 while a live turn exists).
+    pub(super) async fn reconcile_ownerless_turns(
+        &self,
+        logical_id: &LogicalId,
+    ) -> Result<u64, SwarmError> {
+        let Some(runtime) = self.sessions.lock().get(logical_id.as_str()).cloned() else {
+            return Ok(0);
+        };
+        if runtime.vault.is_some()
+            || runtime.child.recovering()
+            || runtime.is_running()
+            || runtime.log.has_open_turn()
+        {
+            return Ok(0);
+        }
+        let _terminal = runtime.log.lock_terminal().await;
+        if runtime.is_running() || runtime.log.has_open_turn() {
+            return Ok(0);
+        }
+        // A terminal kept after its bounded retries failed explains the open
+        // row; write it instead of replacing the real outcome with `failed`.
+        runtime.log.retry_pending_terminal_locked().await?;
+        let Some(row) = self
+            .store
+            .swarm_get_session(logical_id.as_str())
+            .await
+            .map_err(|error| store_failure("get_session", error))?
+        else {
+            return Ok(0);
+        };
+        let open = self
+            .store
+            .swarm_has_open_turn(logical_id.as_str())
+            .await
+            .map_err(|error| store_failure("has_open_turn", error))?;
+        if !open && row.state != SessionState::Running {
+            return Ok(0);
+        }
+        crate::service::settle_ownerless_turns(
+            self.store.as_ref(),
+            &row,
+            crate::service::TurnSettlement::HostExited,
+            false,
+        )
+        .await
+    }
 }

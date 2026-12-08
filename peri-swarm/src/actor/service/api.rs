@@ -460,6 +460,11 @@ impl SwarmService for AcpSwarmService {
         command: SessionUpdateCommand,
     ) -> Result<SessionView, SwarmError> {
         let _attach = self.attach_lock.lock().await;
+        // #732: settle a stale open turn this process cannot own before the
+        // resume-required gate; a failure that only lost its terminal write must
+        // not block updates forever. A live turn is untouched (the slot check
+        // follows).
+        self.reconcile_ownerless_turns(logical_id).await?;
         let row = self.require_row(logical_id).await?;
         // Same admission rule as `accept_input`: a running or accepted turn
         // owns the session. Holding the per-session admission lock across the
@@ -532,6 +537,8 @@ impl SwarmService for AcpSwarmService {
 
     async fn delete_session(&self, logical_id: &LogicalId) -> Result<(), SwarmError> {
         let _attach = self.attach_lock.lock().await;
+        // Same stale-turn reconciliation as `update_session` (#732).
+        self.reconcile_ownerless_turns(logical_id).await?;
         let row = self.require_row(logical_id).await?;
         let runtime = self.sessions.lock().get(logical_id.as_str()).cloned();
         let _admission = match runtime.as_ref() {
@@ -642,6 +649,9 @@ impl SwarmService for AcpSwarmService {
         logical_id: &LogicalId,
         window: TurnsWindow,
     ) -> Result<TurnPage, SwarmError> {
+        // Same retry point as `sessions.retrieve`: a terminal that could not be
+        // persisted must not stay open forever (#732).
+        self.reconcile_ownerless_turns(logical_id).await?;
         self.require_row(logical_id).await?;
         crate::service::list_turns_from_store(self.store.as_ref(), logical_id.as_str(), &window)
             .await
@@ -652,6 +662,7 @@ impl SwarmService for AcpSwarmService {
         logical_id: &LogicalId,
         turn_id: &str,
     ) -> Result<OfficialTurn, SwarmError> {
+        self.reconcile_ownerless_turns(logical_id).await?;
         self.require_row(logical_id).await?;
         crate::service::get_turn_from_store(self.store.as_ref(), logical_id.as_str(), turn_id).await
     }
@@ -719,6 +730,12 @@ impl SwarmService for AcpSwarmService {
 
         // A lost approval or cancellation belongs to the dead host. Neither
         // is authority to start a replacement or schedule its durable queue.
+        if submission.kind == InputKind::Control {
+            // #732: a cancel must reconcile an ownerless open turn instead of
+            // acknowledging a no-op. With a live turn the slot check below
+            // still binds the cancel to that turn.
+            self.reconcile_ownerless_turns(logical_id).await?;
+        }
         let runtime = if submission.kind == InputKind::User {
             self.ensure_live(logical_id).await?;
             let runtime = self.runtime(logical_id)?;

@@ -1,5 +1,12 @@
 use super::*;
 
+/// Bounded attempts for the terminal write (#732). Three attempts with short
+/// backoff ride out a transient connection failure without holding the turn
+/// close for long; a persistent failure is retained for the next read/cancel/
+/// input instead of being lost.
+const TERMINAL_WRITE_ATTEMPTS: u32 = 3;
+const TERMINAL_WRITE_BACKOFF: Duration = Duration::from_millis(50);
+
 impl ItemLog {
     /// Persist one accepted user input as a single-frame `message` item.
     ///
@@ -54,6 +61,10 @@ impl ItemLog {
     }
 
     pub async fn begin_turn(&self, request_id: &str, turn_id: &str) -> Result<(), SwarmError> {
+        // Serialize the opening write with a reconciler. A reader that sees no
+        // live slot must not settle the row this call is about to write: both
+        // the in-memory turn and the durable row are observed under this lock.
+        let _terminal = self.turn_terminal.lock().await;
         let started_at = unix_now();
         let root_session_id = self.turn_root_session_id().await;
         let (created, added) = {
@@ -564,17 +575,34 @@ impl ItemLog {
         };
         let turn_status = status.as_str();
         let completed_at = unix_now();
-        let persisted = self
-            .persist_terminal_turn(TerminalTurnRow {
-                turn_id: turn_id.clone(),
-                status,
-                created_at: created_at.unwrap_or(completed_at),
-                started_at,
-                completed_at,
-                error,
-                usage,
-            })
-            .await;
+        let terminal = TerminalTurnRow {
+            turn_id: turn_id.clone(),
+            status,
+            created_at: created_at.unwrap_or(completed_at),
+            started_at,
+            completed_at,
+            error,
+            usage,
+        };
+        let mut attempt = 0;
+        let persisted = loop {
+            attempt += 1;
+            match self.persist_terminal_turn(terminal.clone()).await {
+                Ok(()) => break Ok(()),
+                Err(error) if attempt < TERMINAL_WRITE_ATTEMPTS => {
+                    tracing::warn!(
+                        event = "swarm_terminal_write_retry",
+                        logical_id = %self.logical_id,
+                        turn_id,
+                        attempt,
+                        error = %error,
+                        "swarm terminal turn upsert failed; retrying"
+                    );
+                    tokio::time::sleep(TERMINAL_WRITE_BACKOFF * attempt).await;
+                }
+                Err(error) => break Err(error),
+            }
+        };
         match persisted {
             Ok(()) => {
                 self.publish_terminal_turn(request_id, &turn_id, outcome)
@@ -582,12 +610,21 @@ impl ItemLog {
             }
             Err(error) => {
                 // 保留数据库中的恢复标记，不发布 turns.retrieve 无法确认的终态。
-                tracing::warn!(
+                // 终态仍欠一次写库：下一次读取、取消或新输入会重试（#732）。
+                tracing::error!(
+                    event = "swarm_terminal_write_pending",
                     logical_id = %self.logical_id,
                     turn_id,
+                    status = turn_status,
+                    attempts = TERMINAL_WRITE_ATTEMPTS,
                     error = %error,
-                    "swarm terminal turn upsert failed; terminal not published"
+                    "swarm terminal turn upsert failed after retries; retained for the next read, cancel or accepted input"
                 );
+                self.pending_terminal.lock().replace(PendingTerminal {
+                    request_id: request_id.to_owned(),
+                    outcome: outcome.clone(),
+                    row: terminal,
+                });
             }
         }
         if let Some(span) = turn_span {
@@ -695,6 +732,57 @@ impl ItemLog {
             })
             .await
     }
+
+    /// Serialize with a terminal writer.
+    ///
+    /// [`Self::finish_turn_inner`] clears the in-memory turn before it starts
+    /// persisting, so a reconciler must take this lock before it concludes that
+    /// no executor exists and settles the row.
+    pub(in crate::actor) async fn lock_terminal(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turn_terminal.lock().await
+    }
+
+    /// Persist the terminal retained after its bounded retries failed.
+    ///
+    /// The caller must hold [`Self::lock_terminal`]. Returns `true` when a
+    /// retained terminal was written and the owed fact is settled. The live
+    /// frames stay unsent: the row is now readable, and replay reconstructs the
+    /// terminal on the next connection.
+    pub(in crate::actor) async fn retry_pending_terminal_locked(&self) -> Result<bool, SwarmError> {
+        let Some(pending) = self.pending_terminal.lock().clone() else {
+            return Ok(false);
+        };
+        self.persist_terminal_turn(pending.row.clone())
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    event = "swarm_terminal_write_pending_retry",
+                    logical_id = %self.logical_id,
+                    request_id = %pending.request_id,
+                    turn_id = %pending.row.turn_id,
+                    error = %error,
+                    "swarm retained terminal turn is still not writable"
+                );
+                store_failure("upsert_turn", error)
+            })?;
+        self.pending_terminal.lock().take();
+        // Only a session without another open turn may take the terminal's
+        // state. Under `turn_terminal` a new `begin_turn` may already have set
+        // its in-memory turn, which this check sees.
+        let quiet = {
+            let state = self.state.lock();
+            state.active.is_none() && state.turn_id.is_none()
+        };
+        if quiet {
+            let state = match &pending.outcome {
+                TurnOutcome::Completed(_) => SessionState::Idle,
+                TurnOutcome::Failed { .. } => SessionState::Failed,
+            };
+            self.update_state_quiet(state).await;
+        }
+        Ok(true)
+    }
+
     /// Official session snapshot for a live `agent.session.*` frame.
     ///
     /// The snapshot is the persisted row itself (`SwarmSessionRow::agent_resource`),

@@ -308,7 +308,7 @@ struct ContinuationRun {
 ///
 /// Grouped because the caller already holds all of it in one scope and the
 /// values travel together: the live terminal frame reads the same ones.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct TerminalTurnRow {
     turn_id: String,
     status: TurnStatus,
@@ -319,6 +319,19 @@ struct TerminalTurnRow {
     /// Cumulative usage of the turn; `None` keeps whatever an earlier write
     /// stored.
     usage: Option<Value>,
+}
+
+/// A terminal whose durable write failed every bounded retry.
+///
+/// Kept in memory so the next read, cancel or accepted input can persist it
+/// instead of leaving a permanent open turn (#732). The live frames were not
+/// broadcast (they would announce a terminal `turns.retrieve` cannot confirm);
+/// a reconnect reconstructs them from the row once the retry succeeds.
+#[derive(Clone, Debug)]
+struct PendingTerminal {
+    request_id: String,
+    outcome: TurnOutcome,
+    row: TerminalTurnRow,
 }
 
 /// A terminal deferred by a steer, kept so [`ItemLog::abandon_steer`] can close
@@ -550,6 +563,9 @@ pub struct ItemLog {
     seq_lock: AsyncMutex<()>,
     /// 关闭时与 reader 的正常终态串行，避免覆盖已经写入的结果。
     turn_terminal: AsyncMutex<()>,
+    /// Terminal whose write is still owed to the store (#732). The live slot and
+    /// the in-memory turn are already cleared when this is set.
+    pending_terminal: Mutex<Option<PendingTerminal>>,
     /// Shared `MAX(seq)` for SSE heartbeats; updated after each append.
     tail: Arc<AtomicU64>,
     state: Mutex<LogState>,
@@ -605,6 +621,7 @@ impl ItemLog {
             channel,
             seq_lock: AsyncMutex::new(()),
             turn_terminal: AsyncMutex::new(()),
+            pending_terminal: Mutex::new(None),
             tail,
             state: Mutex::new(LogState::default()),
             active_watch,

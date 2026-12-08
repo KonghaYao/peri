@@ -31,9 +31,13 @@ pub struct MemorySwarmStore {
     /// that must fail before the row is accepted.
     #[cfg(test)]
     settlement_failures: std::sync::atomic::AtomicUsize,
-    /// Fault injection for unit tests: item batches rejected before any write.
+    /// Test-only: item batches rejected before any write.
     #[cfg(test)]
     append_failures: std::sync::atomic::AtomicUsize,
+    /// Test-only: terminal (`!is_open`) turn writes rejected before any write,
+    /// modelling a state store that fails right after the model finished (#732).
+    #[cfg(test)]
+    terminal_write_failures: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     binding_write_failure: std::sync::atomic::AtomicBool,
     /// Test-only: the next hosted create persists its rows and then reports an
@@ -150,6 +154,15 @@ impl MemorySwarmStore {
             .store(count, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Test-only: make the next `count` terminal turn writes fail before the row
+    /// is touched. Opening writes (queued/in_progress) still succeed, so a test
+    /// can fail only the close and then let a later read reconcile it (#732).
+    #[cfg(test)]
+    pub(crate) fn fail_next_terminal_writes(&self, count: usize) {
+        self.terminal_write_failures
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
     #[cfg(test)]
     pub(crate) fn fail_next_binding_write(&self) {
         self.binding_write_failure
@@ -227,6 +240,24 @@ impl MemorySwarmStore {
             }
             None => Ok(()),
         }
+    }
+
+    #[cfg(test)]
+    fn check_terminal_write(&self, status: TurnStatus) -> Result<(), StoreError> {
+        if status.is_open() {
+            return Ok(());
+        }
+        let remaining = self
+            .terminal_write_failures
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if remaining > 0 {
+            self.terminal_write_failures
+                .store(remaining - 1, std::sync::atomic::Ordering::SeqCst);
+            return Err(StoreError::Unavailable(
+                "injected terminal turn write failure".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -830,6 +861,8 @@ impl SwarmStore for MemorySwarmStore {
     }
 
     async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {
+        #[cfg(test)]
+        self.check_terminal_write(row.status)?;
         let mut state = self.lock();
         let turns = state.turns.entry(row.logical_id.clone()).or_default();
         // Keep the opening `created_at`: a terminal write carries the same

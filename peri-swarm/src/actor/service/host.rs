@@ -9,6 +9,11 @@ impl AcpSwarmService {
             .as_ref()
             .is_some_and(|runtime| runtime.vault.is_none())
         {
+            // #732: a live runtime can still own a persistent open turn whose
+            // terminal write failed. The slot and the in-memory turn are the
+            // ownership proof; both empty means this host cannot be executing
+            // it, so settle it before a new turn is admitted.
+            self.reconcile_ownerless_turns(logical_id).await?;
             return Ok(true);
         }
         let _attach = self.attach_lock.lock().await;

@@ -609,6 +609,9 @@ impl AcpSwarmService {
     }
 
     async fn view_by_id(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
+        // A read is one of the retry points for a terminal whose write failed
+        // (#732): settle an ownerless open turn before projecting it.
+        self.reconcile_ownerless_turns(logical_id).await?;
         let mut row = self.require_row(logical_id).await?;
         // Make the persisted approval facts catch up with the host deadline
         // before the row is projected.

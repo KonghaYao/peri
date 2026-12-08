@@ -56,6 +56,34 @@ peri-swarm
 
 直通的 `/v1/models` 只列出固定槽中已配置的别名，与托管 Agent 使用同一份解析结果；只配置了未知槽时直通启动失败并指出被忽略的键。默认启动与探活都不发送模型请求，也没有 `/readyz` 之类的预检端点。
 
+### 启动与退出时的 turn 结算
+
+Mini 是单进程部署，状态库里的 `swarm_sessions.state=running` 和 open turn（`queued` /
+`in_progress` / `waiting`）在服务开始前只可能属于**上一个**进程。`peri-swarm --mini` 因此：
+
+1. 启动时先扫描这些会话，把 turn 置 `failed`（`{code:"internal_error",
+   message:"the host exited before the turn reached a terminal"}`），会话置 `idle`，然后才
+   开始监听和接收请求。重启后的首次 `GET /v1/agents/sessions` 不再显示 `in_progress`。
+2. 收到 SIGTERM / Ctrl-C 后停止调度器与 ACP host，并**有界等待**在途 turn 自己写终态；
+   仍未结束的按同一 `host_exited` 规则结算，最后才关闭两个数据库。干净退出不再留下
+   `running + in_progress`。
+
+Vault 会话不参与启动扫描，仍由 Vault 的专用 stop/opening fence 与 `vault-drain` 负责。
+如果启动日志出现 `cannot settle turns left open by the previous mini host: ...`，进程会退出而
+不提供服务：先检查 `PERI_SWARM_STATE_STORE` 连接与 schema，不要手工删表。
+
+排障：
+
+- `sessions.retrieve` 仍显示 `in_progress`：看 `turn.requestId`。非空表示本进程正在执行；
+  为空时 `sessions.retrieve` / `turns.list` 会重试终态并结算无主 open turn（#732）。Mini 假定
+  独占状态库；不要让两个 Mini 进程共用同一个 `PERI_SWARM_STATE_STORE`。
+- `turns.list` 出现 `queued` 行：`202` 已受理但执行尚未开始；宿主已退出时该行会在下次恢复
+  时变 `failed`，同键重试不会补执行，需换新 `Idempotency-Key`。
+- `status=failed` 的 `session.error` 现在带最近一次失败 turn 的 message（有界）；完整形状仍
+  看 `turns.retrieve` 的 `error`。
+- 终态写库短暂失败时进程不会丢终态：日志有 `swarm_terminal_write_pending`，下一次读取
+  （`sessions.retrieve` / `turns.list`）、取消或新输入会重试。
+
 ### 接入多机执行池（herdr-compose）
 
 机器登记、SSH、远端 `peri-sandbox serve` 与端口转发交给
