@@ -199,7 +199,7 @@ fn test_system_mcp_typed_validation_includes_disabled() {
                 system_mcp: Some(false),
                 system_mcp_tools: Some(Vec::new()),
                 ..crate::mcp::config::test_config()
-},
+            },
         );
         let config = McpConfigFile {
             mcp_servers: servers,
@@ -434,7 +434,7 @@ fn test_system_mcp_dedup_preserves_required_namespaces() {
         system_mcp: Some(true),
         system_mcp_tools: Some(vec!["t".into()]),
         ..crate::mcp::config::test_config()
-};
+    };
     assert_ne!(
         crate::mcp::config::server_config_hash(&base),
         crate::mcp::config::server_config_hash(&crate::mcp::config::test_config())

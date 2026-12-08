@@ -575,8 +575,8 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
 
     // Tab / BackTab 切页签（详情内先返回列表语义留给 Esc）。
     // Market 新增来源草稿打开时，Tab 属于草稿字段切换，不得切换页签。
-    let market_draft_open = *ctx.active_tab.read() == McpViewTab::Market
-        && ctx.market.read().add_source.is_some();
+    let market_draft_open =
+        *ctx.active_tab.read() == McpViewTab::Market && ctx.market.read().add_source.is_some();
     if !market_draft_open
         && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
         && (*ctx.active_tab.read() != McpViewTab::Installed || *ctx.view.read() != McpView::Detail)

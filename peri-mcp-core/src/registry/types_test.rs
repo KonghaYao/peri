@@ -64,7 +64,11 @@ fn parse_versions_list() {
         .servers
         .iter()
         .all(|s| s.server.name == "com.pulsemcp/remote-filesystem"));
-    let versions: Vec<_> = list.servers.iter().map(|s| s.server.version.as_str()).collect();
+    let versions: Vec<_> = list
+        .servers
+        .iter()
+        .map(|s| s.server.version.as_str())
+        .collect();
     assert!(versions.contains(&"0.1.5"));
 }
 

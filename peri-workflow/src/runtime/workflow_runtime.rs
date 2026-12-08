@@ -913,11 +913,7 @@ impl WorkflowRuntime {
                         false,
                         format!("No active agent {agent_id} in workflow run '{run_id}'."),
                     ),
-                    None => (
-                        false,
-                        true,
-                        format!("Workflow run '{run_id}' not found."),
-                    ),
+                    None => (false, true, format!("Workflow run '{run_id}' not found.")),
                 },
             }
         };

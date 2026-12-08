@@ -9,17 +9,11 @@ use peri_acp_types::plugin::McpServerConfig;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeApplyReport {
     /// 无连接宿主：配置已写入，运行时未应用。
-    Deferred {
-        reason: String,
-    },
+    Deferred { reason: String },
     /// 已向连接宿主提交 reconcile。
-    Applied {
-        detail: String,
-    },
+    Applied { detail: String },
     /// 宿主应用失败（配置仍已保存）。
-    ApplyFailed {
-        detail: String,
-    },
+    ApplyFailed { detail: String },
 }
 
 impl RuntimeApplyReport {

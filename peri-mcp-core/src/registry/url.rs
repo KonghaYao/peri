@@ -63,10 +63,7 @@ pub fn normalize_registry_base_url(raw: &str) -> Result<String, RegistryUrlError
 
     // 基址独立于 API 版本；拒绝已带 /v0.1 的重复前缀。
     let path_lower = path.to_ascii_lowercase();
-    if path_lower == "/v0.1"
-        || path_lower.ends_with("/v0.1")
-        || path_lower.contains("/v0.1/")
-    {
+    if path_lower == "/v0.1" || path_lower.ends_with("/v0.1") || path_lower.contains("/v0.1/") {
         return Err(RegistryUrlError::ApiVersionInBase);
     }
 

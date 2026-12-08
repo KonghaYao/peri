@@ -54,11 +54,7 @@ impl DeepProbe for ObservingDeepProbe {
         }
         match self.pool.client(name).map(|h| h.status.clone()) {
             Some(ClientStatus::Connected) => {
-                let tool_count = self
-                    .pool
-                    .client(name)
-                    .map(|h| h.tools.len())
-                    .unwrap_or(0);
+                let tool_count = self.pool.client(name).map(|h| h.tools.len()).unwrap_or(0);
                 DeepProbeOutcome::ReusedHealthy { tool_count }
             }
             Some(ClientStatus::Skipped(reason)) => DeepProbeOutcome::Skipped { reason },
@@ -90,11 +86,7 @@ impl DeepProbe for PoolDeepProbe {
             return DeepProbeOutcome::Disabled;
         }
         if let Some(ClientStatus::Connected) = self.pool.client(name).map(|h| h.status.clone()) {
-            let tool_count = self
-                .pool
-                .client(name)
-                .map(|h| h.tools.len())
-                .unwrap_or(0);
+            let tool_count = self.pool.client(name).map(|h| h.tools.len()).unwrap_or(0);
             return DeepProbeOutcome::ReusedHealthy { tool_count };
         }
 
@@ -102,11 +94,7 @@ impl DeepProbe for PoolDeepProbe {
         match self.pool.reconnect(name, None).await {
             Ok(()) => {
                 let status = self.pool.client(name).map(|h| h.status.clone());
-                let tool_count = self
-                    .pool
-                    .client(name)
-                    .map(|h| h.tools.len())
-                    .unwrap_or(0);
+                let tool_count = self.pool.client(name).map(|h| h.tools.len()).unwrap_or(0);
                 let outcome = match status {
                     Some(ClientStatus::Connected) => DeepProbeOutcome::ProbedOk { tool_count },
                     Some(ClientStatus::Skipped(reason)) => DeepProbeOutcome::Skipped { reason },
@@ -226,7 +214,7 @@ async fn deep_connection_node(
             Some(scope),
             DiagnosticStatus::Skip,
             false,
-            "disabled instances are not auto-started by deep diagnose".to_string(),
+            "disabled instances are not auto-started by deep diagnose",
             None,
             observed_at,
             mode,
@@ -299,7 +287,7 @@ async fn deep_connection_node(
             Some(scope),
             DiagnosticStatus::Skip,
             false,
-            "instance is disabled".to_string(),
+            "instance is disabled",
             None,
             observed_at,
             mode,

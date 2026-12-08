@@ -346,17 +346,7 @@ mod tests {
             .expect("alpha 行");
         assert_eq!(
             alpha_row.split('│').map(str::trim).collect::<Vec<_>>(),
-            vec![
-                "",
-                "1",
-                "alpha",
-                "stdio",
-                "12",
-                "3",
-                "v1.2.3",
-                "✅",
-                ""
-            ],
+            vec!["", "1", "alpha", "stdio", "12", "3", "v1.2.3", "✅", ""],
             "alpha 行内容：\n{alpha_row}"
         );
         let beta_row = text
@@ -365,17 +355,7 @@ mod tests {
             .expect("beta 行");
         assert_eq!(
             beta_row.split('│').map(str::trim).collect::<Vec<_>>(),
-            vec![
-                "",
-                "2",
-                "beta [needs auth]",
-                "http",
-                "0",
-                "0",
-                "",
-                "❌",
-                ""
-            ],
+            vec!["", "2", "beta [needs auth]", "http", "0", "0", "", "❌", ""],
             "beta 行内容：\n{beta_row}"
         );
         assert!(

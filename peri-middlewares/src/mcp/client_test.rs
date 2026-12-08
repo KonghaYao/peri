@@ -658,7 +658,7 @@ fn test_persistent_cache_is_disabled_for_authenticated_servers() {
             events: None,
             oauth: Some(Default::default()),
             ..config()
-},
+        },
     );
     pool.configs.write().insert(
         "header".to_string(),
@@ -669,7 +669,7 @@ fn test_persistent_cache_is_disabled_for_authenticated_servers() {
                 "present".to_string(),
             )])),
             ..config()
-},
+        },
     );
 
     pool.configs.write().insert(
@@ -681,7 +681,7 @@ fn test_persistent_cache_is_disabled_for_authenticated_servers() {
                 "test".to_string(),
             )])),
             ..config()
-},
+        },
     );
 
     pool.configs.write().insert(
@@ -690,7 +690,7 @@ fn test_persistent_cache_is_disabled_for_authenticated_servers() {
             events: None,
             url: Some("https://example.test/mcp?mode=test".to_string()),
             ..config()
-},
+        },
     );
     pool.configs.write().insert(
         "env".to_string(),
@@ -701,7 +701,7 @@ fn test_persistent_cache_is_disabled_for_authenticated_servers() {
                 "enabled".to_string(),
             )])),
             ..config()
-},
+        },
     );
 
     assert!(!pool.persistent_cache_allowed("oauth"));
@@ -750,7 +750,7 @@ fn test_tools_cache_eligible_requires_version_and_allowed_policy() {
             events: None,
             oauth: Some(Default::default()),
             ..config()
-},
+        },
     );
     pool.configs.write().insert("plain".to_string(), config());
 

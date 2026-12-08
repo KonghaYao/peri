@@ -42,10 +42,7 @@ fn with_query(path: String, pairs: &[(&str, &str)]) -> String {
 pub fn list_servers_path(limit: u32) -> String {
     with_query(
         format!("/{API_VERSION_SEGMENT}/servers"),
-        &[
-            ("version", "latest"),
-            ("limit", &limit.to_string()),
-        ],
+        &[("version", "latest"), ("limit", &limit.to_string())],
     )
 }
 

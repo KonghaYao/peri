@@ -158,8 +158,8 @@ impl RegistryClient {
     async fn get_list(&self, path: &str) -> Result<RegistryListResult, RegistryClientError> {
         let request_id = self.next_request_id();
         let body = self.get_bytes(path).await?;
-        let response: RegistryListResponse =
-            serde_json::from_slice(&body).map_err(|e| RegistryClientError::InvalidJson(e.to_string()))?;
+        let response: RegistryListResponse = serde_json::from_slice(&body)
+            .map_err(|e| RegistryClientError::InvalidJson(e.to_string()))?;
         Ok(RegistryListResult {
             request_id,
             response,
@@ -169,8 +169,8 @@ impl RegistryClient {
     async fn get_detail(&self, path: &str) -> Result<RegistryDetailResult, RegistryClientError> {
         let request_id = self.next_request_id();
         let body = self.get_bytes(path).await?;
-        let response: RegistryServerDetail =
-            serde_json::from_slice(&body).map_err(|e| RegistryClientError::InvalidJson(e.to_string()))?;
+        let response: RegistryServerDetail = serde_json::from_slice(&body)
+            .map_err(|e| RegistryClientError::InvalidJson(e.to_string()))?;
         Ok(RegistryDetailResult {
             request_id,
             response,
@@ -198,10 +198,7 @@ impl RegistryClient {
             }
         }
 
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(map_reqwest_error)?;
+        let bytes = response.bytes().await.map_err(map_reqwest_error)?;
 
         if bytes.len() > MAX_RESPONSE_BYTES {
             return Err(RegistryClientError::ResponseTooLarge {
@@ -273,10 +270,7 @@ fn map_http_status(
         403 => RegistryClientError::Forbidden { status: code, body },
         404 => RegistryClientError::NotFound { status: code, body },
         422 => RegistryClientError::Unprocessable { status: code, body },
-        429 => RegistryClientError::RateLimited {
-            retry_after,
-            body,
-        },
+        429 => RegistryClientError::RateLimited { retry_after, body },
         500..=599 => RegistryClientError::Server { status: code, body },
         _ => RegistryClientError::UnexpectedStatus { status: code, body },
     }
@@ -335,7 +329,8 @@ fn httpdate_to_system_time(value: &str) -> Result<SystemTime, ()> {
 
     // 转为 Unix 秒：使用 chrono 不引入新依赖；手工换算对 Retry-After 足够。
     let days = days_from_civil(year, month, day)?;
-    let secs = i64::from(days) * 86400 + i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec);
+    let secs =
+        i64::from(days) * 86400 + i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec);
     if secs < 0 {
         return Err(());
     }

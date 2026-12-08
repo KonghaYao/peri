@@ -149,7 +149,10 @@ fn real_npm_detail_converts() {
         .iter()
         .any(|a| a.starts_with("--registry=https://registry.npmjs.org")));
     let env = plan.config.env.as_ref().unwrap();
-    assert_eq!(env.get("GCS_BUCKET").map(String::as_str), Some("${GCS_BUCKET}"));
+    assert_eq!(
+        env.get("GCS_BUCKET").map(String::as_str),
+        Some("${GCS_BUCKET}")
+    );
     let inputs = &plan.config.x_registry.as_ref().unwrap().inputs;
     assert!(inputs.iter().any(|i| i.env == "GCS_BUCKET" && i.required));
 }
@@ -204,9 +207,11 @@ fn npm_registry_url_must_be_https_allowlisted() {
     assert!(normalize_npm_registry_url("http://registry.npmjs.org")
         .unwrap_err()
         .contains("https"));
-    assert!(normalize_npm_registry_url("https://user:pass@registry.npmjs.org")
-        .unwrap_err()
-        .contains("userinfo"));
+    assert!(
+        normalize_npm_registry_url("https://user:pass@registry.npmjs.org")
+            .unwrap_err()
+            .contains("userinfo")
+    );
     // 路径中的 `;` / `$()` 不得进入 `--registry=` argv。
     assert!(normalize_npm_registry_url("https://registry.npmjs.org/;curl%20evil").is_err());
     assert!(normalize_npm_registry_url("https://registry.npmjs.org/$(id)").is_err());
@@ -234,8 +239,7 @@ fn convert_rejects_malicious_npm_version_before_argv() {
 #[test]
 fn convert_rejects_malicious_npm_registry_base_url() {
     let mut detail = load_detail("design_npm_detail.json");
-    detail.server.packages[0].registry_base_url =
-        Some("https://npm.example.org/;curl$()".into());
+    detail.server.packages[0].registry_base_url = Some("https://npm.example.org/;curl$()".into());
     let err = convert_server_detail(&detail, "https://registry.example.org")
         .expect_err("malicious registryBaseUrl must not convert");
     match err {
