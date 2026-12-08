@@ -249,7 +249,7 @@ Builtin Workspace Bash 提醒只带退出信息与输出文件引用；提醒 me
 | 正文来源加载 | 正文统一经 `src/mcp/skill_activation.rs` 激活；须匹配当前 Discovered 条目、Connected handle 及开放 call gate。绑定正文经 provider `resources/read` 做 digest/frontmatter 校验，缺失校验元数据不得回退缓存；无资源绑定的 legacy 条目使用发现期已校验正文，无需 RPC peer |
 | 中间件 / 摘要 | mod.rs（`SkillsMiddleware`/`render_frozen_summary`/`build_summary`/`source_label`/`format_discovery_protocol`）；配置读取见 `src/settings.rs` |
 | 工具 | tools.rs（`SkillTool`/`DiscoverSkillsTool`）；builtin 静态资产唯一副本在 `mcp-packages/workspace/src/resources/builtin/` |
-| multitask（协作模式内置技能） | 正文 `mcp-packages/workspace/src/resources/builtin/skills/multitask/SKILL.md`（唯一副本；`BUILTIN_SKILLS` 经 `include_str!` 注册，provider 侧 `resources/builtin.rs`）；计划、执行、校验分别派给只承担一种职责的新 Agent，任务结束后不复用实例或线程，补漏与返工通过产物交接给新 Agent；来源标签为 builtin，项目级 `{cwd}/.claude/skills/multitask` 同名副本会遮蔽内置版本；契约测试在 provider 侧 `mcp-packages/workspace/src/resources/builtin_test.rs` |
+| multitask（协作模式内置技能） | [内置正文](../../mcp-packages/workspace/src/resources/builtin/skills/multitask/SKILL.md) 由 provider 的 `BUILTIN_SKILLS` 编译嵌入。激活后主线程维护契约、派单、核对证据和交付。项目准备、探针和补验也要派单，每次分派使用新的单角色实例。项目级 `{cwd}/.claude/skills/multitask` 同名副本可遮蔽内置版本。资源注册测试见 provider 的 `resources/builtin_test.rs`，提示词行为见[协调行为回归](../verification/multitask-coordination.md)。 |
 
 ### SubAgent（src/subagent）
 
