@@ -3,7 +3,7 @@
 //! Module boundary (`design §1.2`): only [`runtime`] imports `peri-acp` /
 //! `peri-acp-types` / `peri-resources`. [`projection`] is a pure JSON mapper,
 //! [`reader`] owns append-only persistence plus broadcast, and [`service`]
-//! implements [`crate::service::SwarmService`] on top of the two.
+//! implements [`crate::service::SessionCommands`] on top of the two.
 //!
 //! [`swarm`] hosts one session per Rivet actor and exposes the typed action
 //! plane plus the actor-side SSE endpoint; [`deployment`] is the process-level

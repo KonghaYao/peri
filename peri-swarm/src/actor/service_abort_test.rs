@@ -1,5 +1,6 @@
 use super::*;
 use crate::domain::{SessionStatus, TurnStatus};
+use crate::service::{ProductionSwarmService, SwarmService};
 
 async fn accept_turn(fixture: &Fixture) -> crate::service::PendingTurn {
     let mut input = steer_submission("abort-input", "wait for the host");
@@ -44,7 +45,11 @@ async fn actor_stop_settles_the_open_turn_before_releasing_the_slot() {
         .unwrap();
     assert_eq!(turn.status, TurnStatus::Failed.as_str());
     assert!(turn.completed_at.is_some());
-    let service = AcpSwarmService::new(fixture.store.clone(), ActorServiceConfig::default());
+    let service = ProductionSwarmService::with_commands(
+        fixture.store.clone(),
+        None,
+        AcpSwarmService::new(fixture.store.clone(), ActorServiceConfig::default()),
+    );
     let session = service.retrieve_session(&logical_id()).await.unwrap();
     assert_eq!(session.status, SessionStatus::Failed);
     assert!(!fixture.store.swarm_has_open_turn(LOGICAL_ID).await.unwrap());

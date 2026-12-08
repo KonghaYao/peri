@@ -26,7 +26,7 @@ use crate::domain::{
     InputState, InputSubmission, ItemKind, ItemSource, LogicalId, McpToolSpec, OfficialEvent,
     SessionState, StreamEvent, SwarmError,
 };
-use crate::service::{AcceptedInput, SwarmService};
+use crate::service::{AcceptedInput, SessionCommands};
 use crate::store::{MemorySwarmStore, SwarmItemRow, SwarmSessionRow, SwarmStore};
 
 const LOGICAL_ID: &str = "agent-approval-test";

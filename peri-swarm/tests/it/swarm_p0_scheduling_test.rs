@@ -24,7 +24,7 @@ use peri_swarm::domain::{
     ContentBlock, EnvironmentKind, ErrorCode, InputKind, InputMode, InputSubmission, LogicalId,
     SessionState,
 };
-use peri_swarm::service::{CreateSessionCommand, SwarmService};
+use peri_swarm::service::{CreateSessionCommand, SessionCommands};
 use peri_swarm::store::{MemorySwarmStore, SwarmStore};
 use peri_swarm::vaults::session::VaultIds;
 

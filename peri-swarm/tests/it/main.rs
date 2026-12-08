@@ -32,4 +32,5 @@ mod swarm_fixture;
 mod swarm_p0_recovery_test;
 mod swarm_p0_scheduling_test;
 mod swarm_p0_subscription_test;
+mod swarm_p2_list_overlay_test;
 mod telemetry_test;

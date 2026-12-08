@@ -24,6 +24,7 @@ use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
 use peri_swarm::config::{SwarmConfig, API_KEY_ENV, WORKSPACE_ROOT_ENV};
 use peri_swarm::domain::{EnvironmentRef, SessionState};
 use peri_swarm::http::{build_router, AppState};
+use peri_swarm::service::{ProductionSwarmService, SwarmService};
 use peri_swarm::store::{MemorySwarmStore, SwarmSessionRow, SwarmStore};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -301,15 +302,20 @@ async fn fixture() -> Fixture {
     ]);
     let config = SwarmConfig::from_env_map(|name| env.get(name).cloned()).expect("config");
     let service = Arc::new(AcpSwarmService::new(
-        Arc::clone(&store) as Arc<dyn SwarmStore>,
+        store.clone(),
         ActorServiceConfig {
             session_store_path: Some(db_path),
             ..ActorServiceConfig::default()
         },
     ));
+    let served: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(
+        store.clone(),
+        None,
+        service,
+    ));
 
     Fixture {
-        router: build_router(AppState::new(service, Arc::new(config))),
+        router: build_router(AppState::new(served, Arc::new(config))),
         store,
         closed_at,
         _workspace: workspace_root,

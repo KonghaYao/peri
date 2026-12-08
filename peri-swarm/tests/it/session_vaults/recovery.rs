@@ -2,8 +2,8 @@ use peri_swarm::domain::ErrorCode;
 use peri_swarm::service::SessionUpdateCommand;
 
 use super::{
-    logical, Event, Fixture, Pause, SessionState, SwarmService, SwarmStore, VaultBridge, VaultIds,
-    UNAVAILABLE,
+    logical, Event, Fixture, Pause, SessionCommands, SessionState, SwarmStore, VaultBridge,
+    VaultIds, UNAVAILABLE,
 };
 
 #[tokio::test]

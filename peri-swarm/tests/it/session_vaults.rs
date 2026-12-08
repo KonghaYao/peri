@@ -25,7 +25,8 @@ use peri_swarm::domain::{
 };
 use peri_swarm::http::{build_router, AppState};
 use peri_swarm::service::{
-    CreateSessionCommand, InMemorySwarmService, ServiceConfig, SwarmService,
+    CreateSessionCommand, InMemorySwarmService, ProductionSwarmService, ServiceConfig,
+    SessionCommands, SwarmService,
 };
 use peri_swarm::store::{MemorySwarmStore, SwarmStore};
 use peri_swarm::vaults::model::{
@@ -90,7 +91,12 @@ impl Fixture {
             ..ActorServiceConfig::default()
         };
         let actor = Arc::new(AcpSwarmService::new(store.clone(), config.clone()));
-        let router = build_router(AppState::new(actor.clone(), Arc::new(http)));
+        let served: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(
+            store.clone(),
+            None,
+            Arc::clone(&actor),
+        ));
+        let router = build_router(AppState::new(served, Arc::new(http)));
         let vaults = VaultService::new(store.clone(), key);
         Self {
             workspace,

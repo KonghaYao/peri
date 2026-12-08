@@ -10,21 +10,25 @@ pub mod automations;
 pub(crate) mod environments;
 mod in_memory;
 pub(crate) mod official_items;
+mod production;
 #[path = "replay.rs"]
 mod replay;
 pub(crate) mod session_agent;
+mod session_port;
 pub(crate) mod session_vaults;
 pub(crate) mod subagents;
 pub(crate) mod templates;
 pub(crate) mod usage;
 
 pub use in_memory::{InMemorySwarmService, ServiceCall, ServiceConfig, TurnPolicy};
+pub use production::ProductionSwarmService;
 #[cfg(test)]
 pub(crate) use replay::{classify_row, ReplayTurn, RowFrame};
 pub use replay::{replay_backlog, resolve_window_after};
 pub(crate) use replay::{
     settle_orphan_approvals, turn_at_cursor, user_opens_turn, TURN_LOOKBACK_LIMIT,
 };
+pub use session_port::{SessionCommands, SessionOverlay};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

@@ -1,12 +1,9 @@
-//! Session actor 对 SwarmService 的实现。
+//! Session actor 对 [`SessionCommands`] 的实现。
 
 use super::*;
-use crate::domain::{
-    EnvironmentFilePage, EnvironmentFileRequest, EnvironmentFilesWindow, OfficialEnvironmentFile,
-};
 
 #[async_trait]
-impl SwarmService for AcpSwarmService {
+impl SessionCommands for AcpSwarmService {
     async fn create_session(
         &self,
         command: CreateSessionCommand,
@@ -414,44 +411,24 @@ impl SwarmService for AcpSwarmService {
         self.view_by_id(logical_id).await
     }
 
-    async fn retrieve_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
-        let session = self.get_session(logical_id).await?;
-        Ok(
-            crate::service::environments::with_live_sandbox(self.config.sandbox.as_ref(), session)
-                .await,
-        )
-    }
-
-    async fn list_sessions(&self, window: SessionsWindow) -> Result<SessionPage, SwarmError> {
-        let mut page =
-            crate::service::list_sessions_from_store(self.store.as_ref(), &window).await?;
-        // The list reads rows, but a pending approval lives in the live actor.
-        // Overlay it so the list is not stale for the one state the caller must
-        // act on.
-        for view in &mut page.data {
-            let logical_id = LogicalId::parse(&view.logical_id)?;
-            let runtime = self.sessions.lock().get(logical_id.as_str()).cloned();
-            if let Some(runtime) = runtime {
-                if runtime.child.recovering() {
-                    view.state = SessionState::Running;
-                    view.status = crate::domain::SessionStatus::InProgress;
-                }
-                runtime.log.settle_expired_approvals().await?;
-            }
-            let required_actions = self.live_required_actions(&logical_id);
-            if required_actions.is_empty() {
-                continue;
-            }
-            view.status = crate::domain::SessionStatus::RequiresAction;
-            view.required_actions = required_actions;
-        }
-        Ok(page)
-    }
-
-    async fn agent_metrics(&self, window: MetricsWindow) -> Result<AgentMetrics, SwarmError> {
-        // Cross-session by construction: the report is read from the store,
-        // which every live actor writes its turns into.
-        crate::service::usage::agent_metrics(self.store.as_ref(), &window).await
+    /// The list overlay input: a recovering host or a pending approval lives in
+    /// the live runtime, not in the row.
+    async fn live_overlay(
+        &self,
+        logical_id: &LogicalId,
+    ) -> Result<Option<crate::service::SessionOverlay>, SwarmError> {
+        let runtime = self.sessions.lock().get(logical_id.as_str()).cloned();
+        let Some(runtime) = runtime else {
+            return Ok(None);
+        };
+        let recovering = runtime.child.recovering();
+        // Make the persisted approval facts catch up with the host deadline
+        // before the snapshot is read.
+        runtime.log.settle_expired_approvals().await?;
+        Ok(Some(crate::service::SessionOverlay {
+            recovering,
+            required_actions: runtime.log.required_actions(),
+        }))
     }
 
     async fn update_session(
@@ -970,72 +947,6 @@ impl SwarmService for AcpSwarmService {
         }
         let live = hub.sender.subscribe();
         EventSubscription::new(Vec::new(), live, hub.tail)
-    }
-
-    async fn create_environment(&self) -> Result<OfficialEnvironment, SwarmError> {
-        crate::service::environments::create(self.store.as_ref(), self.config.sandbox.as_ref())
-            .await
-    }
-
-    async fn get_environment(
-        &self,
-        environment_id: &str,
-    ) -> Result<OfficialEnvironment, SwarmError> {
-        crate::service::environments::get(
-            self.store.as_ref(),
-            self.config.sandbox.as_ref(),
-            environment_id,
-        )
-        .await
-    }
-
-    async fn delete_environment(&self, environment_id: &str) -> Result<(), SwarmError> {
-        crate::service::environments::delete(
-            self.store.as_ref(),
-            self.config.sandbox.as_ref(),
-            environment_id,
-        )
-        .await
-    }
-
-    async fn list_environments(
-        &self,
-        window: EnvironmentsWindow,
-    ) -> Result<EnvironmentPage, SwarmError> {
-        crate::service::environments::list(
-            self.store.as_ref(),
-            self.config.sandbox.as_ref(),
-            &window,
-        )
-        .await
-    }
-
-    async fn create_environment_file(
-        &self,
-        environment_id: &str,
-        request: EnvironmentFileRequest,
-    ) -> Result<OfficialEnvironmentFile, SwarmError> {
-        crate::service::environments::create_file(
-            self.store.as_ref(),
-            self.config.sandbox.as_ref(),
-            environment_id,
-            request,
-        )
-        .await
-    }
-
-    async fn list_environment_files(
-        &self,
-        environment_id: &str,
-        window: EnvironmentFilesWindow,
-    ) -> Result<EnvironmentFilePage, SwarmError> {
-        crate::service::environments::list_files(
-            self.store.as_ref(),
-            self.config.sandbox.as_ref(),
-            environment_id,
-            &window,
-        )
-        .await
     }
 }
 

@@ -43,7 +43,7 @@ use crate::domain::{
     SwarmError, TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameWriter;
-use crate::service::{ApprovalReceipt, EventSubscription, PendingTurn, SwarmService};
+use crate::service::{ApprovalReceipt, EventSubscription, PendingTurn, SessionCommands};
 use crate::store::SwarmStore;
 
 mod session_actions;

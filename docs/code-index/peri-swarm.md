@@ -92,7 +92,7 @@
 | actor 作用域资源（store、sandbox、session store pool） | [`peri-swarm/src/actor/deployment.rs`](../../peri-swarm/src/actor/deployment.rs) |
 | 会话 Vault 装配（preflight / create / start / update / bridge） | [`peri-swarm/src/actor/vault_mount.rs`](../../peri-swarm/src/actor/vault_mount.rs)、[`peri-swarm/src/actor/vault_mount/preflight.rs`](../../peri-swarm/src/actor/vault_mount/preflight.rs)、[`peri-swarm/src/actor/vault_mount/create.rs`](../../peri-swarm/src/actor/vault_mount/create.rs)、[`peri-swarm/src/actor/vault_mount/start.rs`](../../peri-swarm/src/actor/vault_mount/start.rs)、[`peri-swarm/src/actor/vault_mount/update.rs`](../../peri-swarm/src/actor/vault_mount/update.rs)、[`peri-swarm/src/actor/vault_mount/bridge.rs`](../../peri-swarm/src/actor/vault_mount/bridge.rs)、[`peri-swarm/src/actor/vault_mount/config.rs`](../../peri-swarm/src/actor/vault_mount/config.rs) |
 | 离线排空屏障（`vault-drain`） | [`peri-swarm/src/actor/vault_drain.rs`](../../peri-swarm/src/actor/vault_drain.rs) |
-| Rivet 网关适配器（`full` feature；`logicalId` → `rootSessionId`） | [`peri-swarm/src/gateway/rivet_service.rs`](../../peri-swarm/src/gateway/rivet_service.rs)、[`peri-swarm/src/gateway/mod.rs`](../../peri-swarm/src/gateway/mod.rs) |
+| Rivet 网关适配器（`full` feature；`RivetDispatch` 只做定位、action 编解码与流转发；`RivetSwarmService` 是 `ProductionSwarmService<Arc<RivetDispatch>>` 别名） | [`peri-swarm/src/gateway/rivet_service.rs`](../../peri-swarm/src/gateway/rivet_service.rs)、[`peri-swarm/src/gateway/mod.rs`](../../peri-swarm/src/gateway/mod.rs) |
 | turn 生命周期结算：202 前的 `queued` 预留（`reserve_turn`）、开始前失败、终态有界重试与待写终态（`retry_pending_terminal_locked`）、读侧所有权对账（`reconcile_ownerless_turns`）、Mini 启动/退出结算（`settle_ownerless_sessions`、`shutdown_all_and_settle`）；共享规则在 `service::settle_ownerless_turns` | [`peri-swarm/src/actor/service/turns.rs`](../../peri-swarm/src/actor/service/turns.rs)、[`peri-swarm/src/actor/service/host.rs`](../../peri-swarm/src/actor/service/host.rs)、[`peri-swarm/src/actor/reader/turns.rs`](../../peri-swarm/src/actor/reader/turns.rs)、[`peri-swarm/src/service/mod.rs`](../../peri-swarm/src/service/mod.rs)、[`peri-swarm/src/bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs)、[`peri-swarm/src/bootstrap/launch.rs`](../../peri-swarm/src/bootstrap/launch.rs) |
 
 ## 服务端口与实现
@@ -100,6 +100,7 @@
 | 入口 | 实现文件 |
 | --- | --- |
 | `service::SwarmService`（HTTP 会话/事件路径的端口；`CreateSessionResult`、`EventSubscription`） | [`peri-swarm/src/service/mod.rs`](../../peri-swarm/src/service/mod.rs) |
+| `service::ProductionSwarmService`（唯一跨会话生产实现：list 叠加、metrics、environments、retrieve 实时沙箱）与 `service::SessionCommands`（按 ID 的会话命令端口、`SessionOverlay`） | [`peri-swarm/src/service/production.rs`](../../peri-swarm/src/service/production.rs)、[`peri-swarm/src/service/session_port.rs`](../../peri-swarm/src/service/session_port.rs) |
 | 内存 fake（协议与顺序契约） | [`peri-swarm/src/service/in_memory.rs`](../../peri-swarm/src/service/in_memory.rs)、[`peri-swarm/src/service/in_memory_service_ops.rs`](../../peri-swarm/src/service/in_memory_service_ops.rs) |
 | 回放、游标解析、孤儿审批结算 | [`peri-swarm/src/service/replay.rs`](../../peri-swarm/src/service/replay.rs) |
 | 官方 item 投影与官方翻页语义 | [`peri-swarm/src/service/official_items.rs`](../../peri-swarm/src/service/official_items.rs) |

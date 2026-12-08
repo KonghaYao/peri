@@ -1,4 +1,4 @@
-//! In-process ACP-backed [`SwarmService`] (S4).
+//! In-process ACP-backed session executor ([`SessionCommands`], S4).
 //!
 //! One [`SessionRuntime`] owns one [`AcpChild`] and its [`ItemLog`]. Turn
 //! admission is serialized per session so that:
@@ -49,18 +49,17 @@ use super::vault_mount::{
     is_vault_session, stop_unconfirmed, VaultHold, VaultHostEntry, VaultLive, VaultRuntimeConfig,
 };
 use crate::domain::{
-    new_root_session_id, turn_id_for_item, ActorKey, AgentMetrics, ApprovalDecision, Disposition,
-    EnvironmentKind, EnvironmentPage, EnvironmentRef, EnvironmentsWindow, ErrorCode, ErrorKind,
-    EventCursor, InputKind, InputMode, InputOutcome, InputState, InputSubmission, ItemPage,
-    ItemsWindow, LogicalId, McpToolSpec, MetricsWindow, OfficialEnvironment, OfficialSubagent,
-    OfficialTurn, SandboxView, SessionPage, SessionState, SessionView, SessionsWindow, StreamEvent,
+    new_root_session_id, turn_id_for_item, ActorKey, ApprovalDecision, Disposition,
+    EnvironmentKind, EnvironmentRef, ErrorCode, ErrorKind, EventCursor, InputKind, InputMode,
+    InputOutcome, InputState, InputSubmission, ItemPage, ItemsWindow, LogicalId, McpToolSpec,
+    OfficialSubagent, OfficialTurn, SandboxView, SessionState, SessionView, StreamEvent,
     SubagentPage, SubagentRecord, SubagentsWindow, SwarmError, TurnPage, TurnView, TurnsWindow,
 };
 use crate::sandbox::{SandboxClient, SandboxClientError, SandboxMcpBinding};
 use crate::service::official_items::item_page;
 use crate::service::{
     AcceptedInput, CreateSessionCommand, CreateSessionResult, EventSubscription, PendingTurn,
-    SessionUpdateCommand, SwarmService,
+    SessionCommands, SessionUpdateCommand,
 };
 use crate::store::{
     store_failure, InputPut, SwarmBindingRow, SwarmInputRow, SwarmSessionPatch, SwarmSessionRow,
@@ -431,7 +430,7 @@ impl AcpSwarmService {
     }
 
     /// SSE channel and tail of a session. Callers register the stream before
-    /// `create_session` runs the first turn (`SwarmService::open_stream`).
+    /// `create_session` runs the first turn (`SessionCommands::open_stream`).
     fn hub_for(&self, logical_id: &str) -> StreamHub {
         let mut channels = self.channels.lock();
         channels

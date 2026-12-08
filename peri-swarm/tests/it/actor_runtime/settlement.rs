@@ -3,6 +3,7 @@
 //! is involved.
 use super::*;
 use peri_swarm::domain::{SessionStatus, SessionsWindow, TurnStatus};
+use peri_swarm::service::SwarmService;
 
 /// #730: `status=failed` now carries the latest failed turn's message in
 /// `session.error` (both retrieve and list), bounded and without control
@@ -32,7 +33,11 @@ async fn a_failed_session_projects_its_latest_turn_error() {
         .await
         .expect("failed turn");
 
-    let service = AcpSwarmService::new(store, ActorServiceConfig::default());
+    let service = ProductionSwarmService::with_commands(
+        store.clone(),
+        None,
+        AcpSwarmService::new(store, ActorServiceConfig::default()),
+    );
     let view = service.retrieve_session(&logical).await.expect("retrieve");
     assert_eq!(view.status, SessionStatus::Failed);
     let error = view.error.expect("a failed session carries the turn error");
@@ -85,12 +90,16 @@ async fn startup_settlement_closes_turns_left_by_a_previous_host() {
         .await
         .expect("open turn");
 
-    let service = AcpSwarmService::new(store, ActorServiceConfig::default());
-    assert_eq!(service.settle_ownerless_sessions().await.unwrap(), 1);
+    let executor = Arc::new(AcpSwarmService::new(
+        store.clone(),
+        ActorServiceConfig::default(),
+    ));
+    assert_eq!(executor.settle_ownerless_sessions().await.unwrap(), 1);
+    let service = ProductionSwarmService::with_commands(store.clone(), None, Arc::clone(&executor));
     let view = service.retrieve_session(&logical).await.unwrap();
     assert_eq!(view.status, SessionStatus::Idle);
     assert_eq!(view.state, SessionState::Idle);
-    let turn = service.get_turn(&logical, "turn_open").await.unwrap();
+    let turn = executor.get_turn(&logical, "turn_open").await.unwrap();
     assert_eq!(turn.status, "failed");
     assert_eq!(
         turn.error.as_ref().unwrap()["message"],

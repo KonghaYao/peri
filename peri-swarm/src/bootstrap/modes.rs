@@ -26,7 +26,7 @@ use crate::actor::vault_mount::VaultRuntimeConfig;
 use crate::actor::AcpSwarmService;
 #[cfg(feature = "full")]
 use crate::gateway::{RivetServiceConfig, RivetSwarmService};
-use crate::service::SwarmService;
+use crate::service::{ProductionSwarmService, SwarmService};
 use crate::store::SwarmStore;
 #[cfg(feature = "full")]
 use rivetkit::client::{Client, ClientConfig};
@@ -75,15 +75,20 @@ pub(super) fn assemble_mini(
     vault_runtime: VaultRuntimeConfig,
 ) -> Assembly {
     let store: Arc<dyn SwarmStore> = stores.state.clone();
+    let actor_config = config.actor_config(vault_runtime);
+    // The shared service owns list/metrics/environments; the executor stays the
+    // one this process keeps for per-session commands and shutdown.
+    let sandbox = actor_config.sandbox.clone();
     let local = Arc::new(AcpSwarmService::new_with_session_resources(
-        store,
-        config.actor_config(vault_runtime),
+        Arc::clone(&store),
+        actor_config,
         Some(Arc::clone(&stores.resources)),
     ));
     let host = Arc::new(MiniSessionHost(Arc::clone(&local)));
     let startup: Arc<dyn SessionHostStartup> = host.clone();
     let host_stop: Arc<dyn SessionHostStop> = host;
-    let service: Arc<dyn SwarmService> = local;
+    let service: Arc<dyn SwarmService> =
+        Arc::new(ProductionSwarmService::with_commands(store, sandbox, local));
     Assembly {
         service,
         tasks: Vec::new(),

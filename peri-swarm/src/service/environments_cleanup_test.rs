@@ -14,7 +14,7 @@ use crate::domain::{
     SwarmError,
 };
 use crate::sandbox::{SandboxClient, SandboxClientConfig};
-use crate::service::{CreateSessionCommand, SwarmService, UpdateField};
+use crate::service::{CreateSessionCommand, SessionCommands, UpdateField};
 use crate::store::{MemorySwarmStore, SwarmBindingRow, SwarmSessionRow, SwarmStore};
 
 const WORKSPACE_HEADER: &str = "x-peri-sandbox-workspace";

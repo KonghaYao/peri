@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
 use peri_swarm::domain::{EventCursor, LogicalId, OfficialEvent, StreamEvent};
-use peri_swarm::service::SwarmService;
+use peri_swarm::service::SessionCommands;
 use peri_swarm::store::{MemorySwarmStore, SwarmStore};
 
 use crate::swarm_fixture::ApprovalSeed;

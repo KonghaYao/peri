@@ -1,0 +1,264 @@
+//! Shared production [`SwarmService`] over a session command port.
+//!
+//! Cross-session facts (`sessions.list`, metrics, environments, the live
+//! sandbox overlay of `retrieve`) are decided here exactly once. Session
+//! commands are handed to [`SessionCommands`], which is a local executor on
+//! Mini and a Rivet dispatcher on Cluster; neither adapter decides them.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::domain::{
+    AgentMetrics, EnvironmentFilePage, EnvironmentFileRequest, EnvironmentFilesWindow,
+    EnvironmentPage, EnvironmentsWindow, EventCursor, InputSubmission, ItemPage, ItemsWindow,
+    LogicalId, MetricsWindow, OfficialEnvironment, OfficialEnvironmentFile, OfficialSubagent,
+    OfficialTurn, SessionPage, SessionState, SessionStatus, SessionView, SessionsWindow,
+    SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
+};
+use crate::sandbox::SandboxClient;
+use crate::service::{environments, usage};
+use crate::store::{store_failure, SwarmStore};
+
+use super::session_port::SessionCommands;
+use super::{
+    AcceptedInput, ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
+    PendingTurn, SessionUpdateCommand, SwarmService,
+};
+
+/// One production service for HTTP and Automation.
+pub struct ProductionSwarmService<C> {
+    store: Arc<dyn SwarmStore>,
+    sandbox: Option<SandboxClient>,
+    commands: C,
+}
+
+impl<C> ProductionSwarmService<C> {
+    /// `commands` is the deployment's executor access: a local directory or a
+    /// remote dispatcher. `store` and `sandbox` are the same deployment
+    /// resources both use.
+    #[must_use]
+    pub fn with_commands(
+        store: Arc<dyn SwarmStore>,
+        sandbox: Option<SandboxClient>,
+        commands: C,
+    ) -> Self {
+        Self {
+            store,
+            sandbox,
+            commands,
+        }
+    }
+}
+
+impl<C: std::fmt::Debug> std::fmt::Debug for ProductionSwarmService<C> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProductionSwarmService")
+            .field("sandbox", &self.sandbox.is_some())
+            .field("commands", &self.commands)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl<C: SessionCommands + 'static> SwarmService for ProductionSwarmService<C> {
+    async fn create_session(
+        &self,
+        command: CreateSessionCommand,
+    ) -> Result<CreateSessionResult, SwarmError> {
+        self.commands.create_session(command).await
+    }
+
+    async fn get_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
+        self.commands.get_session(logical_id).await
+    }
+
+    /// `retrieve` adds the live sandbox state; no other projection probes it.
+    async fn retrieve_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
+        let session = self.get_session(logical_id).await?;
+        Ok(environments::with_live_sandbox(self.sandbox.as_ref(), session).await)
+    }
+
+    async fn list_sessions(&self, window: SessionsWindow) -> Result<SessionPage, SwarmError> {
+        let mut page =
+            crate::service::list_sessions_from_store(self.store.as_ref(), &window).await?;
+        // The page reads rows; a pending approval or a recovering host lives in
+        // the executor. Overlay those live facts so list is never stale for the
+        // one state the caller must act on.
+        for view in &mut page.data {
+            let logical_id = LogicalId::parse(&view.logical_id)?;
+            let Some(overlay) = self.commands.live_overlay(&logical_id).await? else {
+                continue;
+            };
+            if overlay.recovering {
+                view.state = SessionState::Running;
+                view.status = SessionStatus::InProgress;
+            }
+            if overlay.required_actions.is_empty() {
+                continue;
+            }
+            view.status = SessionStatus::RequiresAction;
+            view.required_actions = overlay.required_actions;
+        }
+        Ok(page)
+    }
+
+    async fn update_session(
+        &self,
+        logical_id: &LogicalId,
+        command: SessionUpdateCommand,
+    ) -> Result<SessionView, SwarmError> {
+        self.commands.update_session(logical_id, command).await
+    }
+
+    async fn delete_session(&self, logical_id: &LogicalId) -> Result<(), SwarmError> {
+        self.commands.delete_session(logical_id).await
+    }
+
+    async fn list_turns(
+        &self,
+        logical_id: &LogicalId,
+        window: TurnsWindow,
+    ) -> Result<TurnPage, SwarmError> {
+        self.commands.list_turns(logical_id, window).await
+    }
+
+    async fn get_turn(
+        &self,
+        logical_id: &LogicalId,
+        turn_id: &str,
+    ) -> Result<OfficialTurn, SwarmError> {
+        self.commands.get_turn(logical_id, turn_id).await
+    }
+
+    async fn list_subagents(
+        &self,
+        logical_id: &LogicalId,
+        window: SubagentsWindow,
+    ) -> Result<SubagentPage, SwarmError> {
+        self.commands.list_subagents(logical_id, window).await
+    }
+
+    async fn get_subagent(
+        &self,
+        logical_id: &LogicalId,
+        subagent_id: &str,
+    ) -> Result<OfficialSubagent, SwarmError> {
+        self.commands.get_subagent(logical_id, subagent_id).await
+    }
+
+    async fn agent_metrics(&self, window: MetricsWindow) -> Result<AgentMetrics, SwarmError> {
+        usage::agent_metrics(self.store.as_ref(), &window).await
+    }
+
+    async fn accept_input(
+        &self,
+        logical_id: &LogicalId,
+        submission: InputSubmission,
+    ) -> Result<AcceptedInput, SwarmError> {
+        self.commands.accept_input(logical_id, submission).await
+    }
+
+    async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError> {
+        self.commands.run_pending_turn(pending).await
+    }
+
+    async fn list_items(
+        &self,
+        logical_id: &LogicalId,
+        window: ItemsWindow,
+    ) -> Result<ItemPage, SwarmError> {
+        self.commands.list_items(logical_id, window).await
+    }
+
+    /// Unknown sessions are rejected here before any stream is opened; the
+    /// executor checks again so a delete racing with the subscribe still 404s.
+    async fn subscribe(
+        &self,
+        logical_id: &LogicalId,
+        start: EventCursor,
+    ) -> Result<EventSubscription, SwarmError> {
+        let row = self
+            .store
+            .swarm_get_session(logical_id.as_str())
+            .await
+            .map_err(|error| store_failure("get_session", error))?;
+        if row.is_none() {
+            return Err(SwarmError::unknown_agent(logical_id.as_str()));
+        }
+        self.commands.subscribe(logical_id, start).await
+    }
+
+    /// Pre-subscribe before create: no row read, no existence check, no
+    /// activation. The executor only registers its channel.
+    async fn open_stream(&self, logical_id: &LogicalId) -> EventSubscription {
+        self.commands.open_stream(logical_id).await
+    }
+
+    async fn respond_required_action(
+        &self,
+        logical_id: &LogicalId,
+        request_id: &str,
+        decision: crate::domain::ApprovalDecision,
+        input_id: Option<String>,
+    ) -> Result<ApprovalReceipt, SwarmError> {
+        self.commands
+            .respond_required_action(logical_id, request_id, decision, input_id)
+            .await
+    }
+
+    async fn create_environment(&self) -> Result<OfficialEnvironment, SwarmError> {
+        environments::create(self.store.as_ref(), self.sandbox.as_ref()).await
+    }
+
+    async fn get_environment(
+        &self,
+        environment_id: &str,
+    ) -> Result<OfficialEnvironment, SwarmError> {
+        environments::get(self.store.as_ref(), self.sandbox.as_ref(), environment_id).await
+    }
+
+    async fn delete_environment(&self, environment_id: &str) -> Result<(), SwarmError> {
+        environments::delete(self.store.as_ref(), self.sandbox.as_ref(), environment_id).await
+    }
+
+    async fn list_environments(
+        &self,
+        window: EnvironmentsWindow,
+    ) -> Result<EnvironmentPage, SwarmError> {
+        environments::list(self.store.as_ref(), self.sandbox.as_ref(), &window).await
+    }
+
+    async fn create_environment_file(
+        &self,
+        environment_id: &str,
+        request: EnvironmentFileRequest,
+    ) -> Result<OfficialEnvironmentFile, SwarmError> {
+        environments::create_file(
+            self.store.as_ref(),
+            self.sandbox.as_ref(),
+            environment_id,
+            request,
+        )
+        .await
+    }
+
+    async fn list_environment_files(
+        &self,
+        environment_id: &str,
+        window: EnvironmentFilesWindow,
+    ) -> Result<EnvironmentFilePage, SwarmError> {
+        environments::list_files(
+            self.store.as_ref(),
+            self.sandbox.as_ref(),
+            environment_id,
+            &window,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+#[path = "production_test.rs"]
+mod tests;

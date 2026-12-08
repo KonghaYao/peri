@@ -1,14 +1,15 @@
-//! [`SwarmService`] adapter that routes every call to the session's Rivet actor.
+//! Rivet transport for the per-session command port.
 //!
-//! Routing key: `ActorKey::new(logicalId).segments()` (`design §3.3`). The
-//! actor key is stable per `logicalId`, so `open_stream` — which the HTTP layer
-//! calls **before** `create_session` — addresses the same actor the create will
-//! use. `rootSessionId` comes from the store (or is minted once for a brand-new
-//! session) and is passed to the actor as the reserved ACP id.
+//! [`RivetDispatch`] routes every call to the session's Rivet actor. Routing
+//! key: `ActorKey::new(logicalId).segments()` (`design §3.3`). It owns no
+//! session state and makes no business decision: the row's `rootSessionId` is
+//! decided inside the actor, so a create never reads the old row here.
 //!
-//! The adapter keeps no per-session state. Subscriptions are one forwarded task
-//! per SSE client: dropping the client drops its broadcast receiver, the task
-//! stops, and the actor's HTTP callback ends. Turns are unaffected.
+//! [`RivetSwarmService`] is the compatibility alias the bootstrap and the
+//! gateway tests use: the shared [`ProductionSwarmService`] over this
+//! dispatcher. Subscriptions are one forwarded task per SSE client: dropping
+//! the client drops its broadcast receiver, the task stops, and the actor's
+//! HTTP callback ends. Turns are unaffected.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,18 +27,17 @@ use crate::actor::swarm::{
     RespondRequiredAction, Submit, Subscribe, SubscribeOutcome, SwarmActor, Update, ACTOR_NAME,
 };
 use crate::domain::{
-    ActorKey, AgentMetrics, Cursor, EnvironmentPage, EnvironmentsWindow, EventCursor, InputOutcome,
-    InputSubmission, ItemPage, ItemsWindow, LogicalId, MetricsWindow, OfficialEnvironment,
-    OfficialSubagent, OfficialTurn, SessionPage, SessionView, SessionsWindow, StreamEvent,
-    SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
+    ActorKey, Cursor, EventCursor, InputOutcome, InputSubmission, ItemPage, ItemsWindow, LogicalId,
+    OfficialSubagent, OfficialTurn, SessionView, StreamEvent, SubagentPage, SubagentsWindow,
+    SwarmError, TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameParser;
 use crate::sandbox::SandboxClient;
 use crate::service::{
     ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
-    SessionUpdateCommand, SwarmService,
+    ProductionSwarmService, SessionCommands, SessionOverlay, SessionUpdateCommand,
 };
-use crate::store::{store_failure, SwarmStore};
+use crate::store::{store_failure, SwarmSessionRow, SwarmStore};
 
 /// Adapter configuration. The channel capacity bounds how far a slow SSE client
 /// may fall behind before it receives a `gap` event.
@@ -58,30 +58,31 @@ impl Default for RivetServiceConfig {
     }
 }
 
-pub struct RivetSwarmService {
+/// Transport-only dispatcher: typed action encoding, actor event streams and
+/// the incremental `read_items` read. `store` is used only to resolve the SSE
+/// tail and to reject an unknown session before opening a stream.
+pub struct RivetDispatch {
     client: Client,
     store: Arc<dyn SwarmStore>,
-    config: RivetServiceConfig,
+    channel_capacity: usize,
 }
 
-impl std::fmt::Debug for RivetSwarmService {
+impl std::fmt::Debug for RivetDispatch {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("RivetSwarmService")
-            .field("config", &self.config)
+            .debug_struct("RivetDispatch")
+            .field("channel_capacity", &self.channel_capacity)
             .finish_non_exhaustive()
     }
 }
 
-impl RivetSwarmService {
-    /// `client` must be built with the same pool as the registry that serves
-    /// actors; `store` is the same deployment store the actors write.
+impl RivetDispatch {
     #[must_use]
-    pub fn new(client: Client, store: Arc<dyn SwarmStore>, config: RivetServiceConfig) -> Self {
+    pub fn new(client: Client, store: Arc<dyn SwarmStore>, channel_capacity: usize) -> Self {
         Self {
             client,
             store,
-            config,
+            channel_capacity,
         }
     }
 
@@ -124,10 +125,7 @@ impl RivetSwarmService {
         })
     }
 
-    async fn require_row(
-        &self,
-        logical_id: &LogicalId,
-    ) -> Result<crate::store::SwarmSessionRow, SwarmError> {
+    async fn require_row(&self, logical_id: &LogicalId) -> Result<SwarmSessionRow, SwarmError> {
         self.store
             .swarm_get_session(logical_id.as_str())
             .await
@@ -172,7 +170,7 @@ impl RivetSwarmService {
             );
             return Err(SwarmError::upstream_unavailable("swarm_actor_stream"));
         }
-        let (sender, receiver) = broadcast::channel(self.config.channel_capacity.max(1));
+        let (sender, receiver) = broadcast::channel(self.channel_capacity.max(1));
         // The actor replays from the cursor, so the subscription tail starts at
         // the stored MAX(seq) (or the client cursor if the store read fails)
         // and advances with every forwarded item.
@@ -191,6 +189,28 @@ impl RivetSwarmService {
         ));
         tokio::spawn(forward_stream(response, sender, Arc::clone(&tail)));
         Ok(EventSubscription::new(Vec::new(), receiver, tail))
+    }
+
+    /// Incremental read used when a stream reports a gap: returns the next page
+    /// of persisted items after `after`.
+    pub async fn read_items(
+        &self,
+        logical_id: &LogicalId,
+        after: u64,
+        limit: u32,
+    ) -> Result<SubscribeOutcome, SwarmError> {
+        let handle = self.handle(logical_id)?;
+        let envelope: ActionEnvelope<SubscribeOutcome> = self
+            .call(
+                &handle,
+                Subscribe {
+                    logical_id: logical_id.as_str().to_owned(),
+                    after_seq: after,
+                    limit,
+                },
+            )
+            .await?;
+        envelope.into_result()
     }
 }
 
@@ -234,45 +254,13 @@ async fn forward_stream(
     }
 }
 
-impl RivetSwarmService {
-    async fn respond_required_action(
-        &self,
-        logical_id: &LogicalId,
-        request_id: &str,
-        decision: crate::domain::ApprovalDecision,
-        input_id: Option<String>,
-    ) -> Result<ApprovalReceipt, SwarmError> {
-        let handle = self.handle(logical_id)?;
-        let envelope: ActionEnvelope<ApprovalReceipt> = self
-            .call(
-                &handle,
-                RespondRequiredAction {
-                    logical_id: logical_id.as_str().to_owned(),
-                    request_id: request_id.to_owned(),
-                    decision,
-                    input_id,
-                },
-            )
-            .await?;
-        envelope.into_result()
-    }
-}
-
 #[async_trait]
-impl SwarmService for RivetSwarmService {
+impl SessionCommands for RivetDispatch {
     async fn create_session(
         &self,
         command: CreateSessionCommand,
     ) -> Result<CreateSessionResult, SwarmError> {
         let logical_id = command.logical_id.clone();
-        // `logicalId → rootSessionId` comes from the store: a retried create
-        // must address the identity that may already exist, never mint a second
-        // one for the same logical id.
-        let existing = self.require_row_optional(&logical_id).await?;
-        let root_session_id = existing
-            .as_ref()
-            .map(|row| row.root_session_id.clone())
-            .or(command.root_session_id.clone());
         let handle = self.handle(&logical_id)?;
         let action = Create {
             logical_id: logical_id.as_str().to_owned(),
@@ -289,7 +277,7 @@ impl SwarmService for RivetSwarmService {
             environment_id: command.environment_id,
             vault_ids: command.vault_ids,
             vault_allowed_domains: command.vault_allowed_domains,
-            root_session_id,
+            root_session_id: command.root_session_id,
             defer_initial_turn: command.defer_initial_turn,
         };
         let envelope: ActionEnvelope<CreateSessionResult> = self.call(&handle, action).await?;
@@ -307,66 +295,6 @@ impl SwarmService for RivetSwarmService {
             )
             .await?;
         envelope.into_result()
-    }
-
-    async fn retrieve_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
-        let session = self.get_session(logical_id).await?;
-        Ok(
-            crate::service::environments::with_live_sandbox(self.config.sandbox.as_ref(), session)
-                .await,
-        )
-    }
-
-    async fn list_sessions(&self, window: SessionsWindow) -> Result<SessionPage, SwarmError> {
-        // `sessions.list` is cross-session: no actor owns the result set, so
-        // the gateway reads the same store the actors write.
-        crate::service::list_sessions_from_store(self.store.as_ref(), &window).await
-    }
-
-    async fn agent_metrics(&self, window: MetricsWindow) -> Result<AgentMetrics, SwarmError> {
-        // No actor owns a cross-session report: the gateway reads the store the
-        // actors persist their turns into.
-        crate::service::usage::agent_metrics(self.store.as_ref(), &window).await
-    }
-
-    async fn create_environment(&self) -> Result<OfficialEnvironment, SwarmError> {
-        // Standalone environments have no owning actor yet, so the gateway
-        // reserves directly through the same bridge and store the actors use.
-        crate::service::environments::create(self.store.as_ref(), self.config.sandbox.as_ref())
-            .await
-    }
-
-    async fn get_environment(
-        &self,
-        environment_id: &str,
-    ) -> Result<OfficialEnvironment, SwarmError> {
-        crate::service::environments::get(
-            self.store.as_ref(),
-            self.config.sandbox.as_ref(),
-            environment_id,
-        )
-        .await
-    }
-
-    async fn delete_environment(&self, environment_id: &str) -> Result<(), SwarmError> {
-        crate::service::environments::delete(
-            self.store.as_ref(),
-            self.config.sandbox.as_ref(),
-            environment_id,
-        )
-        .await
-    }
-
-    async fn list_environments(
-        &self,
-        window: EnvironmentsWindow,
-    ) -> Result<EnvironmentPage, SwarmError> {
-        crate::service::environments::list(
-            self.store.as_ref(),
-            self.config.sandbox.as_ref(),
-            &window,
-        )
-        .await
     }
 
     async fn update_session(
@@ -545,6 +473,15 @@ impl SwarmService for RivetSwarmService {
         }
     }
 
+    async fn live_overlay(
+        &self,
+        _logical_id: &LogicalId,
+    ) -> Result<Option<SessionOverlay>, SwarmError> {
+        // P2-S6: `Overlay` action. Until then the cluster list keeps exactly
+        // the pre-P2 behavior (no live approval overlay).
+        Ok(None)
+    }
+
     async fn respond_required_action(
         &self,
         logical_id: &LogicalId,
@@ -552,42 +489,36 @@ impl SwarmService for RivetSwarmService {
         decision: crate::domain::ApprovalDecision,
         input_id: Option<String>,
     ) -> Result<ApprovalReceipt, SwarmError> {
-        RivetSwarmService::respond_required_action(self, logical_id, request_id, decision, input_id)
-            .await
-    }
-}
-
-impl RivetSwarmService {
-    async fn require_row_optional(
-        &self,
-        logical_id: &LogicalId,
-    ) -> Result<Option<crate::store::SwarmSessionRow>, SwarmError> {
-        self.store
-            .swarm_get_session(logical_id.as_str())
-            .await
-            .map_err(|error| store_failure("get_session", error))
-    }
-
-    /// Incremental read used when a stream reports a gap: returns the next page
-    /// of persisted items after `after`.
-    pub async fn read_items(
-        &self,
-        logical_id: &LogicalId,
-        after: u64,
-        limit: u32,
-    ) -> Result<SubscribeOutcome, SwarmError> {
         let handle = self.handle(logical_id)?;
-        let envelope: ActionEnvelope<SubscribeOutcome> = self
+        let envelope: ActionEnvelope<ApprovalReceipt> = self
             .call(
                 &handle,
-                Subscribe {
+                RespondRequiredAction {
                     logical_id: logical_id.as_str().to_owned(),
-                    after_seq: after,
-                    limit,
+                    request_id: request_id.to_owned(),
+                    decision,
+                    input_id,
                 },
             )
             .await?;
         envelope.into_result()
+    }
+}
+
+/// Compatibility entry point: the shared production service over Rivet.
+pub type RivetSwarmService = ProductionSwarmService<Arc<RivetDispatch>>;
+
+impl ProductionSwarmService<Arc<RivetDispatch>> {
+    /// `client` must be built with the same pool as the registry that serves
+    /// actors; `store` is the same deployment store the actors write.
+    #[must_use]
+    pub fn new(client: Client, store: Arc<dyn SwarmStore>, config: RivetServiceConfig) -> Self {
+        let dispatch = Arc::new(RivetDispatch::new(
+            client,
+            Arc::clone(&store),
+            config.channel_capacity,
+        ));
+        Self::with_commands(store, config.sandbox, dispatch)
     }
 }
 
@@ -598,6 +529,7 @@ mod tests {
     #[tokio::test]
     async fn environment_surface_delegates_instead_of_falling_back_to_the_trait_default() {
         use crate::domain::ErrorCode;
+        use crate::service::SwarmService;
         use crate::store::MemorySwarmStore;
         use rivetkit::client::ClientConfig;
 
