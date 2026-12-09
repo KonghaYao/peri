@@ -89,7 +89,10 @@ jobs:
                     - image: peri-sandbox-mini
                       arch: amd64
                       platform: linux/amd64
-                      runner: ubuntu-latest
+                      # ubuntu-latest moved to 26.04, whose userns policy
+                      # rejects apply-seccomp under the documented container
+                      # flags; pin the smoke to the arm64 runner's 24.04 line.
+                      runner: ubuntu-24.04
                       dockerfile: deploy/images/Dockerfile
                       target: peri-sandbox
                     - image: peri-sandbox-mini
@@ -257,7 +260,16 @@ jobs:
                   short_sha="${GITHUB_SHA:0:7}"
                   for image in peri-swarm-mini peri-sandbox-mini; do
                       ref="ghcr.io/${OWNER}/${image}:${VERSION}"
-                      digest="$(docker buildx imagetools inspect "$ref" | awk '/^Digest:/ {print $2; exit}')"
+                      # The tags are already published; a transient registry
+                      # error in this summary must not turn the release red.
+                      digest=""
+                      for attempt in 1 2 3; do
+                          if digest="$(docker buildx imagetools inspect "$ref" 2>/dev/null \
+                              | awk '/^Digest:/ {print $2; exit}')" && [ -n "$digest" ]; then
+                              break
+                          fi
+                          sleep 2
+                      done
                       {
                           printf '### %s\n\n' "$image"
                           printf -- '- tag: `%s`\n' "$ref"
@@ -267,6 +279,6 @@ jobs:
                                   printf -- '- tag: `ghcr.io/%s/%s:sha-%s`\n' "$OWNER" "$image" "$short_sha"
                               fi
                           fi
-                          printf -- '- digest: `%s`\n' "$digest"
+                          printf -- '- digest: `%s`\n' "${digest:-unknown}"
                       } >> "$GITHUB_STEP_SUMMARY"
                   done
