@@ -3,6 +3,10 @@
 use super::*;
 use crate::domain::GapReason;
 
+/// Bound for the shared close rule; delete's stop paths carry their own
+/// internal timeouts, and `Delete` never waits for task settlement.
+const DELETE_STOP_GRACE: Duration = Duration::from_secs(5);
+
 #[async_trait]
 impl SessionCommands for AcpSwarmService {
     async fn create_session(
@@ -178,12 +182,65 @@ impl SessionCommands for AcpSwarmService {
                 .map_err(|error| store_failure("delete_session", error))?;
         }
         let EnvironmentRef { kind, id } = row.environment;
-        if let Some(shutdown) = self.shutdown(logical_id).await {
-            tracing::info!(
-                logical_id = logical_id.as_str(),
-                report = shutdown.report,
-                "swarm host stopped by session delete"
-            );
+        // Every reason goes through the shared close rule; a Vault row was
+        // already fenced by `close_vault_session`, so the ordinary stop has
+        // nothing left to do.
+        let outcome = self
+            .close_generation(
+                logical_id,
+                super::retirement::RetirementReason::Delete,
+                DELETE_STOP_GRACE,
+            )
+            .await?;
+        match outcome {
+            super::retirement::RetirementOutcome::Retired { reports } => {
+                for report in reports {
+                    tracing::info!(
+                        logical_id = logical_id.as_str(),
+                        report = report.report,
+                        complete = report.complete,
+                        "swarm host stopped by session delete"
+                    );
+                }
+            }
+            super::retirement::RetirementOutcome::Blocked(blockers) => {
+                // The API rejected an open/running turn above; reaching here
+                // means a concurrent acceptance won the race after the row was
+                // removed. Keep this generation addressable instead of
+                // publishing a second executor.
+                return Err(super::retirement::delete_blocked_error(
+                    logical_id, &blockers,
+                ));
+            }
+            super::retirement::RetirementOutcome::StopUnconfirmed { reports, .. } => {
+                // No subscriber can follow a deleted session; end the stream
+                // generation before reporting the unconfirmed stop.
+                self.end_hub(logical_id.as_str(), GapReason::Deleted);
+                if let (false, EnvironmentKind::OpenAiHosted, Some(environment_id)) =
+                    (dedicated, kind, id.as_deref())
+                {
+                    // The session row is gone; keep the pre-delete binding as
+                    // the only addressable proof so a retry can stop the
+                    // environment instead of leaking it.
+                    let retained = retain_pending_environment(
+                        self.store.as_ref(),
+                        hosted_binding,
+                        environment_id,
+                    )
+                    .await;
+                    tracing::warn!(
+                        logical_id = logical_id.as_str(),
+                        environment_id,
+                        retained_binding = retained,
+                        "session deleted but its host stop is unconfirmed; the generation stays blocked"
+                    );
+                }
+                let report = super::retirement::first_incomplete_report(&reports)
+                    .unwrap_or("vault_stop_unconfirmed");
+                return Err(super::retirement::stop_unconfirmed_error(
+                    logical_id, None, report,
+                ));
+            }
         }
         // 订阅先收到明确的终止原因：删除后不得再等一个不会出现的帧。
         self.end_hub(logical_id.as_str(), GapReason::Deleted);
@@ -488,7 +545,7 @@ impl AcpSwarmService {
                 runtime.steer_waiting.notify_one();
                 // 在调用方排队，不能让 spawn 调度重排取锁顺序。
                 let guard = Arc::clone(runtime.gate.steer()).lock_owned().await;
-                let activity = self.handoff.begin_activity();
+                let activity = self.activity.acquire(ActivityKind::Commit);
                 let handle = {
                     let store = Arc::clone(&self.store);
                     let runtime = Arc::clone(runtime);

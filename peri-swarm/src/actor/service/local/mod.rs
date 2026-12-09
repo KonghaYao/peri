@@ -72,13 +72,18 @@ impl CloseReason {
 /// 条目状态机。
 ///
 /// `Live` 是唯一允许取命令租约的状态；`Closing` 之后要么回到 `Live`（关闭失败），
-/// 要么进入 `Removed`（关闭确认，条目可以按代次移除）。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// 要么进入 `Removed`（关闭确认，条目可以按代次移除），要么进入
+/// `StopUnconfirmed`（停止未确认，保留阻断依据直到进程退出）。
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum EntryState {
     Live,
     Closing {
         reason: CloseReason,
         since: tokio::time::Instant,
+    },
+    StopUnconfirmed {
+        reason: CloseReason,
+        report: String,
     },
     Removed,
 }
@@ -121,6 +126,8 @@ pub struct LocalStats {
     pub live: usize,
     /// 处于 `Closing` 的条目数。
     pub retiring: usize,
+    /// 停止未确认、仍保留阻断的条目数。
+    pub stop_unconfirmed: usize,
     /// 已分配的最后一个代次；0 表示还没有条目。
     pub generations: u64,
     /// 正持有条目租约的命令数。

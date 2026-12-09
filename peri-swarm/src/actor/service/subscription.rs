@@ -49,7 +49,6 @@ impl StreamHub {
     }
 
     /// 活动接收端数；`sender` 只被这个 hub 与 ItemLog 克隆，不参与计数。
-    #[cfg(test)]
     pub(super) fn receiver_count(&self) -> usize {
         self.sender.receiver_count()
     }
@@ -58,16 +57,46 @@ impl StreamHub {
     ///
     /// 预算按接收端计数而不是单独的 lease：接收端 drop 即归还名额，没有
     /// “忘记释放”的路径。先订阅再读计数，并发注册最多只会多拒绝一个。
-    fn register(&self, limit: usize) -> Result<SubscriptionStream, SwarmError> {
+    /// `on_release` 让执行者把接收端生命周期计入活动凭证。
+    fn register(
+        &self,
+        limit: usize,
+        on_release: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<SubscriptionStream, SwarmError> {
         let live = self.sender.subscribe();
         if self.sender.receiver_count() > limit.max(1) {
             return Err(SwarmError::subscription_budget_exhausted());
         }
-        Ok(SubscriptionStream::ending(live, self.end.subscribe()))
+        let stream = SubscriptionStream::ending(live, self.end.subscribe());
+        Ok(match on_release {
+            Some(on_release) => stream.with_release(on_release),
+            None => stream,
+        })
     }
 }
 
 impl AcpSwarmService {
+    /// One scoped subscription proof, released when the last receiver of this
+    /// stream goes away.
+    fn subscription_release(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let lease = self.activity.acquire(ActivityKind::Subscription);
+        let slot = Mutex::new(Some(lease));
+        Arc::new(move || {
+            // `Fn` may run more than once; only the first call owns a lease.
+            drop(slot.lock().take());
+        })
+    }
+
+    /// Active receiver count of the key's current hub; a hub of another key
+    /// cannot be owned by this executor, so it counts as zero.
+    pub(super) fn subscription_receiver_count(&self, logical_id: &str) -> usize {
+        self.hub
+            .lock()
+            .as_ref()
+            .filter(|hub| hub.logical_id == logical_id)
+            .map_or(0, StreamHub::receiver_count)
+    }
+
     /// The SSE channel and tail of one session generation.
     pub(super) fn hub_for(&self, logical_id: &str) -> StreamHub {
         let mut hub = self.hub.lock();
@@ -140,12 +169,14 @@ impl AcpSwarmService {
                 let _structure = self.structure.lock().await;
                 self.require_row(logical_id).await?;
                 let hub = self.hub_for(logical_id.as_str());
-                let live = hub.register(self.max_subscriptions)?;
+                let live =
+                    hub.register(self.max_subscriptions, Some(self.subscription_release()))?;
                 (hub, live)
             }
             RegisterMode::PreSubscribe => {
                 let hub = self.hub_for(logical_id.as_str());
-                let live = hub.register(self.max_subscriptions)?;
+                let live =
+                    hub.register(self.max_subscriptions, Some(self.subscription_release()))?;
                 (hub, live)
             }
         };

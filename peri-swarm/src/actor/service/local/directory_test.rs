@@ -1,15 +1,24 @@
 //! 目录的代次与关闭语义：同键复用、异键不互相等待、删除后重建新代。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use peri_acp::transport::mpsc::mpsc_transport_pair;
 use serde_json::json;
 
 use super::{BeginClose, CloseReason, EntryState, LocalOptions};
-use crate::actor::service::{ActorServiceConfig, LocalSessionDirectory, SessionFactory};
-use crate::domain::{ActorKey, EnvironmentRef, ErrorCode, LogicalId, SessionState, SwarmError};
-use crate::service::SessionCommands;
+use crate::actor::reader::ItemLog;
+use crate::actor::runtime::AcpChild;
+use crate::actor::service::{
+    ActorServiceConfig, LocalSessionDirectory, SessionFactory, SessionRuntime,
+};
+use crate::domain::{
+    ActorKey, EnvironmentKind, EnvironmentRef, ErrorCode, LogicalId, SessionState, SwarmError,
+};
+use crate::service::{CreateSessionCommand, SessionCommands};
 use crate::store::{MemorySwarmStore, SwarmSessionRow, SwarmStore};
+use crate::vaults::session::VaultIds;
 
 fn key(value: &str) -> LogicalId {
     LogicalId::parse(value).expect("logical id")
@@ -175,4 +184,89 @@ async fn delete_then_recreate_uses_a_new_generation() {
     assert_eq!(directory.stats().entries, 1);
     assert_eq!(directory.entry_for(&id).generation(), 2);
     assert_eq!(first.observe().0, EntryState::Removed);
+}
+
+fn create_command(id: &LogicalId) -> CreateSessionCommand {
+    CreateSessionCommand {
+        logical_id: id.clone(),
+        cwd: PathBuf::from("/tmp"),
+        model: None,
+        instructions: None,
+        mcp_tools: Vec::new(),
+        metadata: Default::default(),
+        prompt_cache_options: Default::default(),
+        initial_input: None,
+        initial_input_id: None,
+        saved_agent: None,
+        environment: EnvironmentKind::None,
+        environment_id: None,
+        vault_ids: VaultIds::default(),
+        vault_allowed_domains: None,
+        root_session_id: None,
+        defer_initial_turn: false,
+    }
+}
+
+/// A delete whose stop is not confirmed keeps this exact generation: a rebuild
+/// must observe 502 instead of publishing a second executor.
+#[tokio::test]
+async fn an_unconfirmed_delete_keeps_the_generation_and_blocks_a_rebuild() {
+    let (directory, store) = directory(LocalOptions::default());
+    let id = key("agent-delete-unconfirmed");
+    store
+        .swarm_upsert_session(row(&id))
+        .await
+        .expect("seed the session");
+    let entry = directory.entry_for(&id);
+    let executor = entry.executor();
+    let hub = executor.hub_for(id.as_str());
+    let log = Arc::new(ItemLog::new(
+        id.as_str(),
+        Arc::clone(&store),
+        hub.sender(),
+        hub.tail(),
+    ));
+    let (client, _server) = mpsc_transport_pair();
+    let child = AcpChild::for_test_unconfirmed(Arc::new(client), "sess-delete-unconfirmed");
+    executor.publish_runtime(Arc::new(SessionRuntime::new(Arc::new(child), log)));
+
+    let error = directory
+        .delete_session(&id)
+        .await
+        .expect_err("the stop must be unconfirmed");
+    assert_eq!(error.code(), ErrorCode::UpstreamUnavailable);
+    assert_eq!(
+        error.details()["operation"],
+        json!("local_stop_unconfirmed")
+    );
+
+    let stats = directory.stats();
+    assert_eq!(stats.entries, 1, "the generation stays addressable");
+    assert_eq!(stats.stop_unconfirmed, 1);
+    assert_eq!(stats.generations, 1, "no successor was allocated");
+    assert!(
+        Arc::ptr_eq(&entry, &directory.entry_for(&id)),
+        "the same executor must own the key"
+    );
+
+    // A read after the failed delete is refused before it can start a host.
+    let error = directory.get_session(&id).await.expect_err("blocked");
+    assert_eq!(error.code(), ErrorCode::UpstreamUnavailable);
+    assert_eq!(
+        error.details()["operation"],
+        json!("local_stop_unconfirmed")
+    );
+
+    // The same is true for a rebuild: no second executor, no new generation.
+    let error = directory
+        .create_session(create_command(&id))
+        .await
+        .expect_err("blocked");
+    assert_eq!(error.code(), ErrorCode::UpstreamUnavailable);
+    assert_eq!(
+        error.details()["operation"],
+        json!("local_stop_unconfirmed")
+    );
+    assert_eq!(directory.stats().generations, 1);
+    assert_eq!(directory.stats().entries, 1);
 }

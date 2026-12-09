@@ -16,42 +16,9 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use super::activity::{ActivityKind, ActivityLedger};
 use super::turn_job::TurnJob;
 use super::*;
-
-/// 一个执行者的活动凭证计数，供 P4 休眠判定使用。
-///
-/// 凭证在 `spawn` 之前取得、在任务结束后释放，因此“登记完成但首次 poll 之前”
-/// 也不会被误判为无工作。
-#[derive(Debug, Default)]
-pub(crate) struct ActivityLedger {
-    active: AtomicUsize,
-}
-
-impl ActivityLedger {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    pub(crate) fn acquire(self: &Arc<Self>) -> ActivityLease {
-        self.active.fetch_add(1, Ordering::SeqCst);
-        ActivityLease {
-            ledger: Arc::clone(self),
-        }
-    }
-}
-
-/// 持有期间该执行者被视为有活动。
-#[derive(Debug)]
-pub(crate) struct ActivityLease {
-    ledger: Arc<ActivityLedger>,
-}
-
-impl Drop for ActivityLease {
-    fn drop(&mut self) {
-        self.ledger.active.fetch_sub(1, Ordering::SeqCst);
-    }
-}
 
 /// 执行者登记的所有后台任务。
 ///
@@ -145,12 +112,6 @@ pub(crate) trait TurnHandoff: Send + Sync {
     /// 同步登记；返回前任务必须已被持有（Mini）或已被引擎保活（Rivet）。
     fn hand_off(&self, job: TurnJob);
 
-    /// 受理提交期间的活动凭证。Mini 持有它直到 commit 结束；其它实现由各自
-    /// 的保活机制覆盖受理窗口。
-    fn begin_activity(&self) -> Option<ActivityLease> {
-        None
-    }
-
     /// 同步首轮：执行责任仍归 handoff，调用方只等待终态。
     async fn run(&self, job: TurnJob) -> Result<(), SwarmError> {
         let (sender, receiver) = oneshot::channel();
@@ -174,28 +135,22 @@ pub(crate) struct LocalHandoff {
 }
 
 impl LocalHandoff {
-    pub(crate) fn new(tasks: Arc<ManagedTasks>) -> Self {
-        Self {
-            tasks,
-            activity: ActivityLedger::new(),
-        }
+    pub(crate) fn new(tasks: Arc<ManagedTasks>, activity: Arc<ActivityLedger>) -> Self {
+        Self { tasks, activity }
     }
 }
 
 #[async_trait::async_trait]
 impl TurnHandoff for LocalHandoff {
     fn hand_off(&self, job: TurnJob) {
-        let lease = self.activity.acquire();
+        // 先登记活动再 spawn：任务首次被 poll 之前也不能被当成空闲。
+        let lease = self.activity.acquire(ActivityKind::Turn);
         let handle = self.tasks.spawn(async move {
             let _lease = lease;
             job.run().await;
         });
         // 登记已经完成；丢弃 handle 不会取消任务。
         drop(handle);
-    }
-
-    fn begin_activity(&self) -> Option<ActivityLease> {
-        Some(self.activity.acquire())
     }
 
     async fn drain(&self, grace: Duration) -> usize {

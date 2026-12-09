@@ -243,13 +243,14 @@ impl AcpSwarmService {
         self.stop_runtime(logical_id).await
     }
 
-    async fn stop_runtime(&self, logical_id: &LogicalId) -> Option<ChildShutdown> {
+    /// Stop the ordinary host of `logical_id`.
+    pub(super) async fn stop_runtime(&self, logical_id: &LogicalId) -> Option<ChildShutdown> {
         if self.ensure_key(logical_id.as_str()).is_err() {
             return None;
         }
         let runtime = {
             let mut slot = self.slot.lock();
-            if slot.as_ref()?.vault.is_some() {
+            if slot.as_ref()?.has_vault() {
                 return None; // 专用宿主只能经双侧 stop 路径关停。
             }
             slot.take()?
@@ -306,12 +307,10 @@ impl AcpSwarmService {
     /// assumes no new host can be admitted while the fan-out runs.
     ///
     /// Mini closes the state store right after this call, so a background turn
-    /// must not be left to write its terminal into a closed pool. Closing each
-    /// child normally fails the in-flight prompt, which writes the real
-    /// terminal; the wait for that is bounded by `grace`. A terminal retained
-    /// from an earlier failed write is retried before the synthetic settlement.
-    /// Anything still open is settled as `host_exited`, so with a writable store
-    /// a clean SIGTERM leaves no `running + in_progress` (#730).
+    /// must not be left to write its terminal into a closed pool. The closing
+    /// and settlement themselves are the shared retirement rule
+    /// ([`Self::close_generation`] with `ProcessExit`); this method keeps only
+    /// the caller-owned task drain and report projection.
     pub async fn shutdown_all_and_settle(&self, grace: Duration) -> Vec<ChildShutdown> {
         // Close the accepted-but-still-running window first: a managed commit
         // must finish its persistent writes, and a turn job must observe the
@@ -324,83 +323,57 @@ impl AcpSwarmService {
                 "swarm managed tasks did not finish within the shutdown grace"
             );
         }
-        let deadline = tokio::time::Instant::now() + grace;
-        let mut reports = self.shutdown_vault_hosts().await;
-        let runtimes = self.take_ordinary_runtimes().await;
-        for runtime in &runtimes {
-            if let Err(error) = runtime
-                .log
-                .invalidate_approvals(crate::domain::SettlementReason::ActorLost)
-                .await
-            {
+        let Some(logical_id) = self.close_target_id() else {
+            // A standalone executor may hold Vault hosts but no ordinary
+            // runtime; there is no generation left to close.
+            return self.shutdown_vault_hosts().await;
+        };
+        match self
+            .close_generation(
+                &logical_id,
+                super::retirement::RetirementReason::ProcessExit,
+                grace,
+            )
+            .await
+        {
+            Ok(super::retirement::RetirementOutcome::Retired { reports }) => reports,
+            Ok(super::retirement::RetirementOutcome::StopUnconfirmed { reports, blockers }) => {
                 tracing::warn!(
-                    logical_id = %runtime.log.logical_id(),
-                    error = %error,
-                    "swarm approval invalidation on shutdown was not persisted"
+                    logical_id = logical_id.as_str(),
+                    blockers = %blockers.describe(),
+                    "swarm process exit left a host whose stop was not confirmed"
                 );
+                reports
             }
-            // 进程要退出：旧代次的迟到通知不得写进即将关闭的 store。
-            runtime.log.retire();
-        }
-        for runtime in &runtimes {
-            reports.push(runtime.child.shutdown().await);
-        }
-        // Let the prompt tasks observe the closed transport and write their own
-        // terminal; a timed-out turn is settled below instead of being lost.
-        for runtime in &runtimes {
-            let mut slot = runtime.gate.subscribe();
-            if tokio::time::timeout_at(deadline, slot.wait_for(Option::is_none))
-                .await
-                .is_err()
-            {
+            Ok(super::retirement::RetirementOutcome::Blocked(blockers)) => {
+                // Process exit never consults blockers; keep the diagnostic if
+                // a future reason does.
                 tracing::warn!(
-                    logical_id = %runtime.log.logical_id(),
-                    "swarm turn did not close within the shutdown grace; settling it"
+                    logical_id = logical_id.as_str(),
+                    blockers = %blockers.describe(),
+                    "swarm process exit was unexpectedly blocked"
                 );
+                Vec::new()
             }
-        }
-        for runtime in &runtimes {
-            let logical_id = runtime.log.logical_id();
-            // A turn that already finished but could not write its terminal is
-            // owed a real outcome. Persist it before the synthetic settlement
-            // below, which would otherwise overwrite `completed` with
-            // `host_exited` (#732).
-            {
-                let _terminal = runtime.log.lock_terminal().await;
-                if let Err(error) = runtime.log.retry_pending_terminal_locked().await {
-                    tracing::warn!(
-                        logical_id,
-                        error = %error,
-                        "swarm shutdown could not write the retained turn terminal"
-                    );
-                }
-            }
-            match self.store.swarm_get_session(logical_id).await {
-                Ok(Some(row)) => {
-                    if let Err(error) = crate::service::settle_ownerless_turns(
-                        self.store.as_ref(),
-                        &row,
-                        crate::service::TurnSettlement::HostExited,
-                        false,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            logical_id,
-                            error = %error,
-                            "swarm shutdown could not settle the interrupted turn"
-                        );
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => tracing::warn!(
-                    logical_id,
+            Err(error) => {
+                tracing::warn!(
+                    logical_id = logical_id.as_str(),
                     error = %error,
-                    "swarm shutdown could not read the session for settlement"
-                ),
+                    "swarm process exit could not read the generation"
+                );
+                Vec::new()
             }
         }
-        reports
+    }
+
+    /// The generation this executor owns. Standalone executors derive it from
+    /// the current runtime because they accept any key.
+    fn close_target_id(&self) -> Option<LogicalId> {
+        self.key.clone().or_else(|| {
+            let slot = self.slot.lock();
+            slot.as_ref()
+                .and_then(|runtime| LogicalId::parse(runtime.log.logical_id()).ok())
+        })
     }
 
     /// Resolve the session environment and bind its workspace (S8a3a).

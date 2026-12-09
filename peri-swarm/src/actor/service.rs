@@ -27,7 +27,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -40,6 +40,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod activation;
+mod activity;
 mod api;
 mod commit;
 mod control;
@@ -51,6 +52,7 @@ pub(crate) mod handoff;
 mod host;
 mod lifecycle;
 mod local;
+mod retirement;
 mod subscription;
 pub(crate) mod turn_job;
 mod turns;
@@ -59,6 +61,7 @@ mod vault_sessions;
 use errors::*;
 
 use activation::Activation;
+use activity::{ActivityKind, ActivityLedger};
 use commit::{CommitJob, InflightGuard, PreparedInput};
 use control::{TurnGate, TurnSlot};
 use handoff::{LocalHandoff, ManagedTasks, TurnHandoff};
@@ -226,6 +229,14 @@ pub(crate) struct SessionRuntime {
     child: Arc<AcpChild>,
     log: Arc<ItemLog>,
     vault: Option<VaultLive>,
+    /// The host's last reported `pendingTasks` snapshot (subagents and other
+    /// work that only this host can finish). `0` after a new turn starts; a new
+    /// host starts at `0` because it owns no background work yet.
+    pending_background: AtomicU32,
+    /// Test-only stand-in for [`Self::vault`]: the real Vault host needs a full
+    /// bridge, and retirement routing is what the lib test exercises.
+    #[cfg(test)]
+    vault_marker: bool,
     /// 该宿主代次的控制归属：准入、运行 slot、steer 目标与取消收据。
     /// 宿主替换会换一个新的 gate，旧代次的迟到控制无法命中新 turn。
     gate: TurnGate,
@@ -240,10 +251,43 @@ impl SessionRuntime {
             child,
             log,
             vault: None,
+            pending_background: AtomicU32::new(0),
+            #[cfg(test)]
+            vault_marker: false,
             gate: TurnGate::new(),
             #[cfg(test)]
             steer_waiting: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Background work reported by the host's last prompt reply.
+    pub(super) fn pending_background(&self) -> u32 {
+        self.pending_background.load(Ordering::SeqCst)
+    }
+
+    /// Record the host's `pendingTasks` snapshot; the next turn clears it.
+    pub(super) fn set_pending_background(&self, pending: u32) {
+        self.pending_background.store(pending, Ordering::SeqCst);
+    }
+
+    /// Whether retirement must take the dedicated Vault proof path.
+    pub(super) fn has_vault(&self) -> bool {
+        self.vault.is_some() || self.vault_marker_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_vault_for_test(&mut self) {
+        self.vault_marker = true;
+    }
+
+    #[cfg(test)]
+    fn vault_marker_for_test(&self) -> bool {
+        self.vault_marker
+    }
+
+    #[cfg(not(test))]
+    fn vault_marker_for_test(&self) -> bool {
+        false
     }
 
     async fn ready_for_input(&self) -> Result<(), SwarmError> {
@@ -364,6 +408,8 @@ pub struct AcpSwarmService {
     inflight_commits: Arc<Mutex<HashSet<String>>>,
     /// Managed commit/turn tasks; registered before the caller can be cancelled.
     tasks: Arc<ManagedTasks>,
+    /// Scoped activity proofs of this executor generation (P4 retirement).
+    activity: Arc<ActivityLedger>,
     /// Who owns background turn execution: Local on Mini, Rivet in the actor.
     handoff: Arc<dyn TurnHandoff>,
     /// Set only when a test injected [`ManualHandoff`]; exposes `run_next`.
@@ -455,7 +501,9 @@ impl AcpSwarmService {
         self_ref: Option<Weak<AcpSwarmService>>,
     ) -> Self {
         let tasks = ManagedTasks::new();
-        let handoff: Arc<dyn TurnHandoff> = Arc::new(LocalHandoff::new(Arc::clone(&tasks)));
+        let activity = ActivityLedger::new();
+        let handoff: Arc<dyn TurnHandoff> =
+            Arc::new(LocalHandoff::new(Arc::clone(&tasks), Arc::clone(&activity)));
         Self {
             store,
             config,
@@ -466,6 +514,7 @@ impl AcpSwarmService {
             hub: Mutex::new(None),
             inflight_commits: Arc::new(Mutex::new(HashSet::new())),
             tasks,
+            activity,
             handoff,
             manual_handoff: None,
             structure: AsyncMutex::new(()),
@@ -506,6 +555,18 @@ impl AcpSwarmService {
 
     pub(crate) fn is_retired(&self) -> bool {
         self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Let the keyed directory renew its idle deadline whenever a scoped
+    /// activity proof is released.
+    pub(crate) fn set_activity_release_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.activity.set_release_hook(hook);
+    }
+
+    /// This generation's activity ledger (diagnostics and lib tests).
+    #[cfg(test)]
+    pub(crate) fn activity(&self) -> &Arc<ActivityLedger> {
+        &self.activity
     }
 
     /// A retryable 503 for work that lost its generation to a concurrent close.
@@ -586,14 +647,16 @@ impl AcpSwarmService {
     ) -> Result<InputOutcome, SwarmError> {
         let key = commit::inflight_key(prepared.logical_id.as_str(), &prepared.submission.input_id);
         let inflight = InflightGuard::mark(Arc::clone(&self.inflight_commits), key);
-        let activity = self.handoff.begin_activity();
+        // The receipt write window belongs to this generation: dropping the
+        // caller's HTTP future must not let a retirement start mid-commit.
+        let activity = self.activity.acquire(ActivityKind::Commit);
         let job = CommitJob::new(
             Arc::clone(&self.store),
             self.actor_stop.clone(),
             Arc::clone(&self.handoff),
             prepared,
             inflight,
-            activity,
+            Some(activity),
         );
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let handle = self.tasks.spawn(async move {
@@ -959,6 +1022,12 @@ impl AcpSwarmService {
     }
 }
 
+#[cfg(test)]
+#[path = "service/activity_test.rs"]
+mod activity_test;
+#[cfg(test)]
+#[path = "service/retirement_test.rs"]
+mod retirement_test;
 #[cfg(test)]
 #[path = "service_test.rs"]
 mod service_test;

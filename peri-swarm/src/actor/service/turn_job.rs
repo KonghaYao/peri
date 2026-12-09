@@ -195,6 +195,9 @@ impl TurnJob {
             turn_id: turn_id.clone(),
             finished: false,
         };
+        // A new attempt replaces the previous turn's background snapshot: the
+        // host starts reporting its own tasks from a clean slate.
+        runtime.set_pending_background(0);
         if let Err(error) = runtime.log.begin_turn(&request_id, &turn_id).await {
             // Execution cannot start, so the reservation written at acceptance
             // must not stay open for a stream that can never terminate it.
@@ -252,6 +255,9 @@ impl TurnJob {
     ) -> Result<(), SwarmError> {
         match runtime.child.prompt(text, request_id).await {
             Ok(reply) => {
+                // Subagents and other host-owned work can outlive the turn;
+                // retirement must see the host's last snapshot (P4 sleep).
+                runtime.set_pending_background(reply.pending_tasks);
                 let steered = runtime.log.steer_pending();
                 // A steer cancels this attempt on purpose and the host continues
                 // the turn as a queued run; that run owns the terminal now, so

@@ -1,0 +1,334 @@
+//! P4 共享退役规则：阻断矩阵、停止证明与 Vault 路由。
+//!
+//! 这里只装配一个真实的 [`AcpSwarmService`] + `ItemLog`，ACP 子宿主用内存
+//! transport 代替。停止证明由 `AcpChild::for_test*` 的缓存报告控制：普通 child
+//! 关闭未确认，`for_test_complete` 已确认。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use peri_acp::transport::mpsc::{mpsc_transport_pair, MpscServerTransport};
+use serde_json::{json, Value};
+
+use super::retirement::{RetirementBlockers, RetirementOutcome, RetirementReason};
+use super::*;
+use crate::actor::reader::ItemLog;
+use crate::actor::runtime::AcpChild;
+use crate::domain::{
+    EnvironmentRef, InputKind, InputMode, InputSubmission, LogicalId, McpToolSpec, SessionState,
+};
+use crate::service::SessionCommands;
+use crate::store::{MemorySwarmStore, SwarmSessionRow, SwarmStore};
+
+const LOGICAL_ID: &str = "agent-retirement-test";
+
+fn logical_id() -> LogicalId {
+    LogicalId::parse(LOGICAL_ID).expect("logical id")
+}
+
+fn tool() -> McpToolSpec {
+    let mut spec = McpToolSpec::new("server-a", "https://mcp.example.test/mcp");
+    spec.require_approval = Some(json!("always"));
+    spec
+}
+
+fn permission() -> Value {
+    json!({
+        "_meta": { "peri.mcp": { "server": "server-a", "tool": "search" } },
+        "toolCall": {
+            "toolCallId": "call-1",
+            "title": "search",
+            "rawInput": { "query": "x" },
+        },
+    })
+}
+
+fn session_row(tools: Vec<McpToolSpec>) -> SwarmSessionRow {
+    SwarmSessionRow {
+        logical_id: LOGICAL_ID.to_owned(),
+        root_session_id: "0192f0c5-0000-7000-8000-0000000000f1".to_owned(),
+        actor_key: format!("agent/{LOGICAL_ID}"),
+        cwd: "/tmp".to_owned(),
+        state: SessionState::Idle,
+        model: None,
+        instructions: None,
+        mcp_tools: tools,
+        agent_id: "root".to_owned(),
+        agent: crate::domain::SessionAgentAttributes::default(),
+        environment: EnvironmentRef::none(),
+        metadata: Default::default(),
+        prompt_cache_options: None,
+        created_at: "2026-11-24T00:00:00Z".to_owned(),
+        last_activity_at: "2026-11-24T00:00:00Z".to_owned(),
+        last_item_seq: 0,
+    }
+}
+
+fn turn_submission(input_id: &str) -> InputSubmission {
+    InputSubmission {
+        input_id: input_id.to_owned(),
+        kind: InputKind::User,
+        mode: InputMode::Turn,
+        text: Some("hello".to_owned()),
+        attachments: Vec::new(),
+        plugin_selections: Vec::new(),
+        original_draft: None,
+    }
+}
+
+struct Fixture {
+    service: Arc<AcpSwarmService>,
+    runtime: Arc<SessionRuntime>,
+    log: Arc<ItemLog>,
+    handoff: Option<Arc<ManualHandoff>>,
+    /// Keeps the server half of the in-memory transport alive.
+    _server: MpscServerTransport,
+}
+
+async fn fixture(
+    complete_stop: bool,
+    vault: bool,
+    manual: bool,
+    tools: Vec<McpToolSpec>,
+) -> Fixture {
+    let store = Arc::new(MemorySwarmStore::new());
+    store
+        .swarm_upsert_session(session_row(tools.clone()))
+        .await
+        .expect("session row");
+    let mut service = AcpSwarmService::new(store.clone(), ActorServiceConfig::default());
+    let handoff = manual.then(|| Arc::new(ManualHandoff::new()));
+    if let Some(handoff) = &handoff {
+        service = service.with_manual_handoff(Arc::clone(handoff));
+    }
+    let service = Arc::new(service);
+    let hub = service.hub_for(LOGICAL_ID);
+    let log = Arc::new(
+        ItemLog::new(LOGICAL_ID, store, hub.sender(), hub.tail())
+            .with_approval_declarations(&tools),
+    );
+    let (client, server) = mpsc_transport_pair();
+    let child = if complete_stop {
+        AcpChild::for_test_complete(Arc::new(client), "sess-retirement")
+    } else {
+        AcpChild::for_test_unconfirmed(Arc::new(client), "sess-retirement")
+    };
+    let mut runtime = SessionRuntime::new(Arc::new(child), Arc::clone(&log));
+    if vault {
+        runtime.mark_vault_for_test();
+    }
+    let runtime = Arc::new(runtime);
+    service.publish_runtime(Arc::clone(&runtime));
+    Fixture {
+        service,
+        runtime,
+        log,
+        handoff,
+        _server: server,
+    }
+}
+
+async fn idle(service: &AcpSwarmService) -> RetirementOutcome {
+    service
+        .close_generation(&logical_id(), RetirementReason::Idle, Duration::ZERO)
+        .await
+        .expect("idle blockers")
+}
+
+fn expect_blocked(outcome: RetirementOutcome) -> RetirementBlockers {
+    match outcome {
+        RetirementOutcome::Blocked(blockers) => blockers,
+        other => panic!("expected a blocked retirement, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_open_turn_blocks_idle_retirement() {
+    let fixture = fixture(false, false, false, Vec::new()).await;
+    fixture
+        .log
+        .begin_turn("req-open", "turn-open")
+        .await
+        .expect("turn opens");
+
+    let blockers = expect_blocked(idle(&fixture.service).await);
+    assert!(blockers.open_turn);
+    assert!(!blockers.running_turn, "the slot is not published");
+    assert!(fixture.log.has_open_turn(), "idle must not settle the turn");
+    assert!(fixture.service.is_live(&logical_id()));
+}
+
+#[tokio::test]
+async fn a_queued_turn_blocks_idle_retirement() {
+    let fixture = fixture(false, false, true, Vec::new()).await;
+    fixture
+        .service
+        .accept_input(&logical_id(), turn_submission("input-queued"))
+        .await
+        .expect("input accepted");
+    assert_eq!(
+        fixture.handoff.as_ref().expect("manual handoff").pending(),
+        1,
+        "the turn is accepted but not started"
+    );
+    assert!(fixture.log.has_open_turn());
+
+    let blockers = expect_blocked(idle(&fixture.service).await);
+    assert!(blockers.open_turn);
+    assert!(fixture.service.is_live(&logical_id()));
+}
+
+#[tokio::test]
+async fn a_pending_approval_blocks_idle_retirement() {
+    let fixture = fixture(false, false, false, vec![tool()]).await;
+    fixture
+        .log
+        .begin_turn("req-approval", "turn-approval")
+        .await
+        .expect("turn opens");
+    fixture
+        .log
+        .begin_permission(&json!(1), &permission())
+        .await
+        .expect("pending approval");
+    assert_eq!(fixture.log.required_actions().len(), 1);
+
+    let blockers = expect_blocked(idle(&fixture.service).await);
+    assert_eq!(blockers.pending_approvals, 1);
+    assert!(blockers.open_turn);
+    assert!(fixture.service.is_live(&logical_id()));
+}
+
+#[tokio::test]
+async fn a_subscription_blocks_idle_retirement_until_it_ends() {
+    let fixture = fixture(false, false, false, Vec::new()).await;
+    let stream = fixture
+        .service
+        .open_stream(&logical_id())
+        .await
+        .expect("pre-subscribe");
+
+    let blockers = expect_blocked(idle(&fixture.service).await);
+    assert_eq!(blockers.subscriptions, 1);
+    assert!(blockers.activity >= 1, "the stream owns an activity proof");
+
+    drop(stream);
+    let blockers = fixture
+        .service
+        .retirement_blockers(&logical_id(), true)
+        .await
+        .expect("blockers");
+    assert_eq!(blockers.subscriptions, 0);
+    assert_eq!(blockers.activity, 0);
+}
+
+#[tokio::test]
+async fn an_inflight_commit_blocks_idle_retirement() {
+    let fixture = fixture(false, false, false, Vec::new()).await;
+    fixture
+        .service
+        .inflight_commits
+        .lock()
+        .insert("commit-1".to_owned());
+
+    let blockers = expect_blocked(idle(&fixture.service).await);
+    assert_eq!(blockers.inflight_commits, 1);
+
+    fixture.service.inflight_commits.lock().clear();
+    let blockers = fixture
+        .service
+        .retirement_blockers(&logical_id(), true)
+        .await
+        .expect("blockers");
+    assert_eq!(blockers.inflight_commits, 0);
+}
+
+#[tokio::test]
+async fn a_managed_task_blocks_idle_retirement() {
+    let fixture = fixture(false, false, false, Vec::new()).await;
+    let task = fixture.service.tasks.spawn(std::future::pending::<()>());
+
+    let blockers = expect_blocked(idle(&fixture.service).await);
+    assert_eq!(blockers.tasks, 1);
+
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn background_tasks_block_until_the_snapshot_clears() {
+    let fixture = fixture(false, false, false, Vec::new()).await;
+    fixture.runtime.set_pending_background(2);
+
+    let blockers = expect_blocked(idle(&fixture.service).await);
+    assert_eq!(blockers.pending_background, 2);
+    assert!(fixture.service.is_live(&logical_id()));
+
+    fixture.runtime.set_pending_background(0);
+    let blockers = fixture
+        .service
+        .retirement_blockers(&logical_id(), true)
+        .await
+        .expect("blockers");
+    assert_eq!(blockers.pending_background, 0);
+}
+
+#[tokio::test]
+async fn a_confirmed_stop_retires_the_generation() {
+    let fixture = fixture(true, false, false, Vec::new()).await;
+    match idle(&fixture.service).await {
+        RetirementOutcome::Retired { reports } => {
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].complete);
+            assert_eq!(reports[0].report, "complete");
+        }
+        other => panic!("expected a retired generation, got {other:?}"),
+    }
+    assert!(!fixture.service.is_live(&logical_id()));
+    assert_eq!(fixture.service.activity().total(), 0);
+}
+
+#[tokio::test]
+async fn an_unconfirmed_delete_keeps_the_generation() {
+    let fixture = fixture(false, false, false, Vec::new()).await;
+    let outcome = fixture
+        .service
+        .close_generation(&logical_id(), RetirementReason::Delete, Duration::ZERO)
+        .await
+        .expect("delete blockers");
+    match outcome {
+        RetirementOutcome::StopUnconfirmed { reports, .. } => {
+            assert_eq!(reports.len(), 1);
+            assert!(!reports[0].complete);
+        }
+        other => panic!("expected an unconfirmed stop, got {other:?}"),
+    }
+    // The executor no longer serves the failed generation; the directory keeps
+    // the entry blocked (covered by the keyed-directory test).
+    assert!(!fixture.service.is_live(&logical_id()));
+}
+
+/// The dedicated Vault host never degrades to an ordinary shutdown. A stale
+/// `Delete` must report `StopUnconfirmed` even though the child would have
+/// confirmed an ordinary stop.
+#[tokio::test]
+async fn a_vault_generation_is_never_closed_by_the_ordinary_path() {
+    let fixture = fixture(true, true, false, Vec::new()).await;
+
+    let blockers = expect_blocked(idle(&fixture.service).await);
+    assert!(blockers.vault_live, "idle retirement leaves Vault running");
+
+    let outcome = fixture
+        .service
+        .close_generation(&logical_id(), RetirementReason::Delete, Duration::ZERO)
+        .await
+        .expect("delete blockers");
+    match outcome {
+        RetirementOutcome::StopUnconfirmed { reports, blockers } => {
+            assert!(reports.is_empty(), "the ordinary child was not stopped");
+            assert!(blockers.vault_live);
+        }
+        other => panic!("expected the Vault routing to refuse, got {other:?}"),
+    }
+    assert!(fixture.service.is_live(&logical_id()));
+}

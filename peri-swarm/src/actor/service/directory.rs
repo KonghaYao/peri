@@ -21,6 +21,7 @@ use super::local::{
     AcquireOutcome, BeginClose, CloseReason, CommandClass, EntryLease, EntryState, KeyEntry,
     LocalAdmission, LocalOptions, LocalStats,
 };
+use super::retirement::{is_stop_unconfirmed, stop_report_from_error, stop_unconfirmed_error};
 use super::*;
 use crate::actor::runtime::ChildShutdown;
 
@@ -88,6 +89,7 @@ impl LocalSessionDirectory {
             match state {
                 EntryState::Live => stats.live += 1,
                 EntryState::Closing { .. } => stats.retiring += 1,
+                EntryState::StopUnconfirmed { .. } => stats.stop_unconfirmed += 1,
                 EntryState::Removed => {}
             }
             stats.active_commands += commands;
@@ -107,6 +109,16 @@ impl LocalSessionDirectory {
         executor.set_init_wait_budget(self.options.init_wait_budget);
         executor.install_admission(Arc::clone(&self.admission));
         let entry = Arc::new(KeyEntry::new(generation, executor));
+        // Idle deadlines renew on every scoped release, including subscriptions
+        // and turn tasks; the entry is the only owner of that deadline.
+        let weak = Arc::downgrade(&entry);
+        entry
+            .executor()
+            .set_activity_release_hook(Arc::new(move || {
+                if let Some(entry) = weak.upgrade() {
+                    entry.touch();
+                }
+            }));
         entries.insert(key.as_str().to_owned(), Arc::clone(&entry));
         entry
     }
@@ -131,6 +143,13 @@ impl LocalSessionDirectory {
                 }
                 Err(AcquireOutcome::Closing { since }) => {
                     return Err(closing_timeout(key, since));
+                }
+                Err(AcquireOutcome::StopUnconfirmed { report }) => {
+                    return Err(stop_unconfirmed_error(
+                        key,
+                        Some(entry.generation()),
+                        &report,
+                    ));
                 }
             }
         }
@@ -208,18 +227,45 @@ impl LocalSessionDirectory {
             let entry = self.entry_for(id);
             match entry.begin_closing(CloseReason::Delete) {
                 BeginClose::Started(guard) => {
-                    let result = entry.executor().delete_session(id).await;
-                    if result.is_ok() {
-                        // Remove before waking waiters: a command that saw
-                        // `Removed` re-addresses and must find the successor.
-                        // A late completion of an older generation is refused
-                        // by `remove_if_current`, so it cannot remove this one.
-                        self.remove_if_current(id, &entry);
-                        guard.removed();
-                    } else {
+                    // Entry closed, drain outside the lock: commands that
+                    // entered before the flip may still be reading or
+                    // committing, and the delete transaction must not race
+                    // their writes.
+                    if !entry.wait_commands_drained(budget).await {
+                        let since = match entry.observe().0 {
+                            EntryState::Closing { since, .. } => since,
+                            _ => tokio::time::Instant::now(),
+                        };
                         guard.reopen();
+                        return Err(closing_timeout(id, since));
+                    }
+                    let result = entry.executor().delete_session(id).await;
+                    match &result {
+                        Ok(()) => {
+                            // Remove before waking waiters: a command that saw
+                            // `Removed` re-addresses and must find the successor.
+                            // A late completion of an older generation is
+                            // refused by `remove_if_current`, so it cannot
+                            // remove this one.
+                            self.remove_if_current(id, &entry);
+                            guard.removed();
+                        }
+                        Err(error) if is_stop_unconfirmed(error) => {
+                            // The stop could not be proven: keep this exact
+                            // generation so a rebuild returns 502 instead of
+                            // publishing a second executor.
+                            guard.stop_unconfirmed(stop_report_from_error(error));
+                        }
+                        Err(_) => guard.reopen(),
                     }
                     return result;
+                }
+                BeginClose::StopUnconfirmed { report } => {
+                    return Err(stop_unconfirmed_error(
+                        id,
+                        Some(entry.generation()),
+                        &report,
+                    ));
                 }
                 BeginClose::Removed => tokio::task::yield_now().await,
                 BeginClose::AlreadyClosing => {

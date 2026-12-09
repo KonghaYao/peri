@@ -441,6 +441,47 @@ impl AcpChild {
         }
     }
 
+    /// Test-only: a child whose stop was already confirmed. Retirement tests
+    /// use it to exercise the `Retired` branch without spawning a host.
+    #[cfg(test)]
+    pub(crate) fn for_test_complete(
+        client: Arc<MpscClientTransport>,
+        session_id: impl Into<String>,
+    ) -> Self {
+        let session_id = session_id.into();
+        Self {
+            client,
+            host: AsyncMutex::new(None),
+            reader: AsyncMutex::new(None),
+            recovery_terminal: None,
+            retry_recovery: AsyncMutex::new(false),
+            shutdown: AsyncMutex::new(Some(ChildShutdown {
+                session_id: session_id.clone(),
+                complete: true,
+                report: "complete",
+            })),
+            session_id,
+            session_resources: None,
+        }
+    }
+
+    /// Test-only: a child whose stop could not be confirmed. The report is
+    /// cached so retirement tests observe a stable unconfirmed outcome.
+    #[cfg(test)]
+    pub(crate) fn for_test_unconfirmed(
+        client: Arc<MpscClientTransport>,
+        session_id: impl Into<String>,
+    ) -> Self {
+        let session_id = session_id.into();
+        let mut child = Self::for_test(client, session_id);
+        child.shutdown = AsyncMutex::new(Some(ChildShutdown {
+            session_id: child.session_id.clone(),
+            complete: false,
+            report: "incomplete",
+        }));
+        child
+    }
+
     /// Test-only: close the in-memory transport so the next delivery fails.
     #[cfg(test)]
     pub(crate) fn close_transport(&self) {

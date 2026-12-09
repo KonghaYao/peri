@@ -53,17 +53,19 @@ impl Drop for EntryLease {
     }
 }
 
-/// 取租约失败：条目已被移除（重新寻址）或关闭等待超预算。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// 取租约失败：条目已被移除（重新寻址）、关闭等待超预算，或停止未确认。
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum AcquireOutcome {
     Removed,
     Closing { since: Instant },
+    StopUnconfirmed { report: String },
 }
 
 /// 开始关闭的结果。
 pub(crate) enum BeginClose {
     Started(CloseGuard),
     AlreadyClosing,
+    StopUnconfirmed { report: String },
     Removed,
 }
 
@@ -77,6 +79,12 @@ impl CloseGuard {
     pub(crate) fn removed(mut self) {
         self.settled = true;
         self.entry.mark_removed();
+    }
+
+    /// 关闭未确认：条目保留并阻断重入，直到进程退出。
+    pub(crate) fn stop_unconfirmed(mut self, report: String) {
+        self.settled = true;
+        self.entry.mark_stop_unconfirmed(report);
     }
 
     pub(crate) fn reopen(mut self) {
@@ -148,7 +156,7 @@ impl KeyEntry {
             notified.as_mut().enable();
             let closing_since = {
                 let mut inner = self.inner.lock();
-                match inner.state {
+                let since = match &inner.state {
                     EntryState::Live => {
                         inner.commands += 1;
                         return Ok(EntryLease {
@@ -157,11 +165,15 @@ impl KeyEntry {
                         });
                     }
                     EntryState::Removed => return Err(AcquireOutcome::Removed),
-                    EntryState::Closing { since, .. } => {
-                        inner.waiting += 1;
-                        since
+                    EntryState::StopUnconfirmed { report, .. } => {
+                        return Err(AcquireOutcome::StopUnconfirmed {
+                            report: report.clone(),
+                        });
                     }
-                }
+                    EntryState::Closing { since, .. } => *since,
+                };
+                inner.waiting += 1;
+                since
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             let changed =
@@ -178,7 +190,7 @@ impl KeyEntry {
     /// 只读探测：仅在 `Live` 时取租约，不等待。列表叠加层不得为一次读触发关闭。
     pub(crate) fn try_acquire(self: &Arc<Self>, class: CommandClass) -> Option<EntryLease> {
         let mut inner = self.inner.lock();
-        if !matches!(inner.state, EntryState::Live) {
+        if !matches!(&inner.state, EntryState::Live) {
             return None;
         }
         inner.commands += 1;
@@ -191,7 +203,7 @@ impl KeyEntry {
     /// 封闭入口。状态复核与翻转在同一临界区内完成；实际排空在锁外。
     pub(crate) fn begin_closing(self: &Arc<Self>, reason: CloseReason) -> BeginClose {
         let mut inner = self.inner.lock();
-        match inner.state {
+        match &inner.state {
             EntryState::Live => {
                 inner.state = EntryState::Closing {
                     reason,
@@ -214,6 +226,9 @@ impl KeyEntry {
                 })
             }
             EntryState::Closing { .. } => BeginClose::AlreadyClosing,
+            EntryState::StopUnconfirmed { report, .. } => BeginClose::StopUnconfirmed {
+                report: report.clone(),
+            },
             EntryState::Removed => BeginClose::Removed,
         }
     }
@@ -225,12 +240,32 @@ impl KeyEntry {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !matches!(self.inner.lock().state, EntryState::Closing { .. }) {
+            if !matches!(&self.inner.lock().state, EntryState::Closing { .. }) {
                 return true;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
-                return !matches!(self.inner.lock().state, EntryState::Closing { .. });
+                return !matches!(&self.inner.lock().state, EntryState::Closing { .. });
+            }
+        }
+    }
+
+    /// 等待已进入的命令租约归还；返回 `false` 表示预算内仍有命令。
+    ///
+    /// 删除在锁外排空这一窗口：条目已翻到 `Closing`，不会再有新租约，但删除
+    /// 事务不能与仍在读写的旧命令并行。
+    pub(crate) async fn wait_commands_drained(&self, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inner.lock().commands == 0 {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                return self.inner.lock().commands == 0;
             }
         }
     }
@@ -243,9 +278,25 @@ impl KeyEntry {
         self.notify.notify_waiters();
     }
 
+    fn mark_stop_unconfirmed(self: &Arc<Self>, report: String) {
+        let mut inner = self.inner.lock();
+        let reason = match &inner.state {
+            EntryState::Closing { reason, .. } => *reason,
+            _ => CloseReason::Delete,
+        };
+        inner.state = EntryState::StopUnconfirmed { reason, report };
+        drop(inner);
+        tracing::warn!(
+            generation = self.generation,
+            reason = reason.as_str(),
+            "local key generation stop was not confirmed; it stays addressable"
+        );
+        self.notify.notify_waiters();
+    }
+
     fn reopen(self: &Arc<Self>) {
         let mut inner = self.inner.lock();
-        if matches!(inner.state, EntryState::Removed) {
+        if matches!(&inner.state, EntryState::Removed) {
             return;
         }
         inner.state = EntryState::Live;
@@ -255,9 +306,14 @@ impl KeyEntry {
     }
 
     fn release_command(&self, class: CommandClass) {
-        {
+        let idle = {
             let mut inner = self.inner.lock();
             inner.commands = inner.commands.saturating_sub(1);
+            inner.commands == 0
+        };
+        if idle {
+            // Only the last release can unblock a delete drain.
+            self.notify.notify_waiters();
         }
         if class.renews_idle() {
             self.touch();
@@ -267,7 +323,7 @@ impl KeyEntry {
     /// 当前状态、命令租约数与等待者数（诊断用；一次读取一个条目）。
     pub(crate) fn observe(&self) -> (EntryState, usize, usize) {
         let inner = self.inner.lock();
-        (inner.state, inner.commands, inner.waiting)
+        (inner.state.clone(), inner.commands, inner.waiting)
     }
 
     /// Work/Control 之后续期；slice D 的空闲期限以它为锚点。

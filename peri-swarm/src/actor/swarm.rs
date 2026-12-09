@@ -119,8 +119,8 @@ pub struct SwarmActor {
 ///
 /// `wait_until` 的 future 在 action reply 之后开始执行；同步首轮不能等待它，
 /// 因此 [`TurnHandoff::run`] 直接内联执行（action future 不随网关连接取消）。
-/// actor 的关闭等待由 `drain_stopping_turn` 负责；`begin_activity`/`drain` 的
-/// 进程级语义只属于 Mini 的 `LocalHandoff`。
+/// actor 的关闭等待由 `drain_stopping_turn` 负责；`drain` 的进程级语义只属于
+/// Mini 的 `LocalHandoff`。
 struct RivetHandoff {
     ctx: Ctx<SwarmActor>,
 }

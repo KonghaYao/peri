@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::activity::ActivityKind;
 use super::{
     store_failure, AcpSwarmService, ItemLog, LogicalId, SessionRuntime, SwarmError,
     SwarmSessionPatch, SwarmSessionRow,
@@ -377,6 +378,9 @@ impl AcpSwarmService {
         row: &SwarmSessionRow,
         runtime: Option<&Arc<SessionRuntime>>,
     ) -> Result<(), SwarmError> {
+        // The fence and the mount delete are durable writes owned by this
+        // generation; retirement must see them as activity.
+        let _activity = self.activity.acquire(ActivityKind::StopWrite);
         self.check_vault_admission()?;
         self.move_vault_state(row, row.state, SessionState::VaultMutating)
             .await?;
@@ -396,6 +400,7 @@ impl AcpSwarmService {
     }
 
     pub(super) async fn shutdown_vault_hosts(&self) -> Vec<super::ChildShutdown> {
+        let _activity = self.activity.acquire(ActivityKind::StopWrite);
         let _structure = self.structure.lock().await;
         // The ledger can be shared by every Mini key; a stop is owned by the
         // key that owns the host. Retiring admission is the scope owner's job
