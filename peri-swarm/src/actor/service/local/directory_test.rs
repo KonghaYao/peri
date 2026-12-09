@@ -70,11 +70,16 @@ async fn the_same_key_reuses_one_generation() {
     for _ in 0..2 {
         assert_unknown(&directory.get_session(&id).await.expect_err("no row"));
     }
+    assert_eq!(
+        directory.stats().entries,
+        0,
+        "failed reads must not allocate an executor"
+    );
+    assert_eq!(directory.entry_for(&id).generation(), 1);
     let stats = directory.stats();
     assert_eq!(stats.entries, 1);
     assert_eq!(stats.live, 1);
     assert_eq!(stats.generations, 1);
-    assert_eq!(directory.entry_for(&id).generation(), 1);
 }
 
 /// While A's generation is closing, B must still be served: the directory lock
@@ -171,6 +176,12 @@ async fn delete_then_recreate_uses_a_new_generation() {
     );
     assert_eq!(first.observe().0, EntryState::Removed);
     assert_unknown(&directory.get_session(&id).await.expect_err("deleted"));
+    assert_eq!(
+        directory.stats().entries,
+        0,
+        "a failed read after delete must not allocate the successor"
+    );
+    let _successor = directory.entry_for(&id);
 
     let stats = directory.stats();
     assert_eq!(stats.generations, 2, "the rebuild is a new generation");

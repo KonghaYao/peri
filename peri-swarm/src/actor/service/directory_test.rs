@@ -44,11 +44,16 @@ async fn different_keys_do_not_share_an_executor() {
         second.expect_err("no row was seeded").code(),
         ErrorCode::UnknownAgent
     );
-    assert_eq!(directory.entry_count(), 2);
+    assert_eq!(
+        directory.entry_count(),
+        0,
+        "failed reads must not allocate executors"
+    );
     assert!(!Arc::ptr_eq(
         &directory.executor(&a),
         &directory.executor(&b)
     ));
+    assert_eq!(directory.entry_count(), 2);
 }
 
 /// The list overlay is a read: it must not allocate a host for a cold key.

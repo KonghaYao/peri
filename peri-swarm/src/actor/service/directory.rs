@@ -484,6 +484,21 @@ fn closing_timeout(id: &LogicalId, since: tokio::time::Instant) -> SwarmError {
     }))
 }
 
+/// Reject a missing session before allocating a per-key executor.
+///
+/// Read commands arrive with caller-controlled ids; without this check every
+/// unique missing id would leave an executor behind until idle retirement.
+async fn require_existing(dir: &LocalSessionDirectory, key: &LogicalId) -> Result<(), SwarmError> {
+    if dir.peek(key).is_some() {
+        return Ok(());
+    }
+    match dir.store.swarm_get_session(key.as_str()).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(SwarmError::unknown_agent(key.as_str())),
+        Err(error) => Err(store_failure("get_session", error)),
+    }
+}
+
 #[async_trait]
 impl SessionCommands for LocalSessionDirectory {
     async fn create_session(
@@ -498,6 +513,7 @@ impl SessionCommands for LocalSessionDirectory {
     }
 
     async fn get_session(&self, id: &LogicalId) -> Result<SessionView, SwarmError> {
+        require_existing(self, id).await?;
         self.lease(id, CommandClass::Read)
             .await?
             .executor()
@@ -526,6 +542,7 @@ impl SessionCommands for LocalSessionDirectory {
         id: &LogicalId,
         window: TurnsWindow,
     ) -> Result<TurnPage, SwarmError> {
+        require_existing(self, id).await?;
         self.lease(id, CommandClass::Read)
             .await?
             .executor()
@@ -534,6 +551,7 @@ impl SessionCommands for LocalSessionDirectory {
     }
 
     async fn get_turn(&self, id: &LogicalId, turn_id: &str) -> Result<OfficialTurn, SwarmError> {
+        require_existing(self, id).await?;
         self.lease(id, CommandClass::Read)
             .await?
             .executor()
@@ -546,6 +564,7 @@ impl SessionCommands for LocalSessionDirectory {
         id: &LogicalId,
         window: SubagentsWindow,
     ) -> Result<SubagentPage, SwarmError> {
+        require_existing(self, id).await?;
         self.lease(id, CommandClass::Read)
             .await?
             .executor()
@@ -558,6 +577,7 @@ impl SessionCommands for LocalSessionDirectory {
         id: &LogicalId,
         subagent_id: &str,
     ) -> Result<OfficialSubagent, SwarmError> {
+        require_existing(self, id).await?;
         self.lease(id, CommandClass::Read)
             .await?
             .executor()
@@ -570,6 +590,7 @@ impl SessionCommands for LocalSessionDirectory {
         id: &LogicalId,
         window: ItemsWindow,
     ) -> Result<ItemPage, SwarmError> {
+        require_existing(self, id).await?;
         self.lease(id, CommandClass::Read)
             .await?
             .executor()
@@ -625,6 +646,7 @@ impl SessionCommands for LocalSessionDirectory {
         id: &LogicalId,
         start: EventCursor,
     ) -> Result<EventSubscription, SwarmError> {
+        require_existing(self, id).await?;
         self.lease(id, CommandClass::Work)
             .await?
             .executor()

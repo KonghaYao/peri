@@ -111,11 +111,12 @@ impl AcpSwarmService {
                     settled,
                     "swarm settled approvals orphaned by the previous generation"
                 ),
-                Err(error) => tracing::warn!(
-                    logical_id = key.as_str(),
-                    error = %error,
-                    "swarm could not settle orphaned approvals"
-                ),
+                Err(error) => {
+                    // Do not cache a partial activation: the next command must
+                    // retry the settlement instead of leaving an orphaned
+                    // approval pending forever behind a cached success.
+                    return Err(error);
+                }
             }
         }
         let last_item_seq = match self.store.swarm_last_seq(key.as_str()).await {
