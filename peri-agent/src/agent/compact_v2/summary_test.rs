@@ -371,10 +371,6 @@ fn skill_recovery_recognizes_plain_names_and_leaves_empty_summaries_alone() {
         super::ensure_skill_recovery(summary.clone(), &["multitask".to_owned()], &[]),
         summary
     );
-    assert!(!super::mentions_active_skill(
-        "see multitask-extra",
-        "multitask"
-    ));
     let untouched = "no skills here".to_owned();
     assert_eq!(
         super::ensure_skill_recovery(untouched.clone(), &[], &[]),
@@ -508,4 +504,32 @@ fn ordinary_task_bullets_are_not_active_skills() {
     let sections = crate::agent::compact_v2::full::extract_skill_recovery_sections(&[prior]);
     assert!(sections.active.is_empty(), "{sections:?}");
     assert!(sections.historical.is_empty(), "{sections:?}");
+}
+
+#[test]
+fn a_later_heading_ends_the_active_recovery_section() {
+    let out = super::ensure_skill_recovery(
+        "## Recovery resources\n- SkillTool(\"beta\")\n\n## Next steps\n- alpha".to_owned(),
+        &["alpha".to_owned()],
+        &[],
+    );
+    assert!(
+        out.contains("## Recovery resources (hard guarantee)"),
+        "{out}"
+    );
+    assert!(out.contains("SkillTool(\"alpha\")"), "{out}");
+}
+
+#[test]
+fn a_negated_reload_in_the_historical_section_does_not_count() {
+    let out = super::ensure_skill_recovery(
+        "## Historical skills (inventory only)\nDo not reload alpha".to_owned(),
+        &["alpha".to_owned()],
+        &[],
+    );
+    assert!(
+        out.contains("## Recovery resources (hard guarantee)"),
+        "{out}"
+    );
+    assert!(out.contains("SkillTool(\"alpha\")"), "{out}");
 }

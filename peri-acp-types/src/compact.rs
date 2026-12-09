@@ -226,14 +226,87 @@ pub struct SkillRecoverySections {
     pub historical: Vec<String>,
 }
 
-/// Parse the recovery sections of earlier continuation summaries.
+/// Parse one continuation summary's recovery sections.
 ///
-/// A prior "Recovery resources" line is an active obligation even after the
-/// original activation messages were archived; "Historical skills" stays
-/// inventory. `SkillTool("...")` outside a heading defaults to active so older
-/// summaries (which used that form) keep their obligation.
-pub fn extract_skill_recovery_sections(messages: &[BaseMessage]) -> SkillRecoverySections {
+/// A heading starts a section; the next heading at the same or a higher level
+/// ends it, so a `## Next steps` list after `## Recovery resources` is not an
+/// active skill. Only canonical entries inside the section count. Summaries
+/// without any recovery heading keep the legacy `SkillTool("...")` form (and
+/// an explicit non-negated `reload <name>`) as active.
+pub fn parse_skill_recovery_sections(text: &str) -> SkillRecoverySections {
     let mut sections = SkillRecoverySections::default();
+    let mut legacy = Vec::new();
+    let mut current: Option<(RecoverySection, usize)> = None;
+    let mut saw_section = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        // The continuation hint itself mentions "Recovery resources" and
+        // "reload fails"; it is not part of the model summary.
+        if is_continuation_hint(trimmed) {
+            continue;
+        }
+        if let Some(level) = heading_level(trimmed) {
+            let lowered = trimmed.to_ascii_lowercase();
+            if lowered.contains("recovery resources") {
+                current = Some((RecoverySection::Active, level));
+                saw_section = true;
+            } else if lowered.contains("historical skills") {
+                current = Some((RecoverySection::Historical, level));
+                saw_section = true;
+            } else if current.is_some_and(|(_, current_level)| level <= current_level) {
+                current = None;
+            }
+            continue;
+        }
+        let tool_names = skill_tool_names_in_line(trimmed);
+        let bullet = if tool_names.is_empty() {
+            bullet_name(trimmed)
+        } else {
+            None
+        };
+        match current {
+            Some((RecoverySection::Active, _)) => {
+                for name in tool_names {
+                    push_unique(&mut sections.active, &name);
+                }
+                if let Some(name) = bullet {
+                    push_unique(&mut sections.active, &name);
+                }
+                for name in reload_names(trimmed) {
+                    push_unique(&mut sections.active, &name);
+                }
+            }
+            Some((RecoverySection::Historical, _)) => {
+                for name in tool_names {
+                    push_unique(&mut sections.historical, &name);
+                }
+                if let Some(name) = bullet {
+                    push_unique(&mut sections.historical, &name);
+                }
+            }
+            None => {
+                for name in tool_names {
+                    push_unique(&mut legacy, &name);
+                }
+                for name in reload_names(trimmed) {
+                    push_unique(&mut legacy, &name);
+                }
+            }
+        }
+    }
+    if !saw_section {
+        for name in legacy {
+            push_unique(&mut sections.active, &name);
+        }
+    }
+    let active = sections.active.clone();
+    sections.historical.retain(|name| !active.contains(name));
+    sections
+}
+
+/// Parse the recovery sections of earlier continuation summaries.
+pub fn extract_skill_recovery_sections(messages: &[BaseMessage]) -> SkillRecoverySections {
+    let mut merged = SkillRecoverySections::default();
     for msg in messages {
         let BaseMessage::Human { .. } = msg else {
             continue;
@@ -242,61 +315,28 @@ pub fn extract_skill_recovery_sections(messages: &[BaseMessage]) -> SkillRecover
         if !is_continuation_hint(&content) {
             continue;
         }
-        let mut section = RecoverySection::Outside;
-        for line in content.lines() {
-            let lowered = line.to_ascii_lowercase();
-            let heading = line.trim_start().starts_with('#');
-            if heading && lowered.contains("recovery resources") {
-                section = RecoverySection::Active;
-                continue;
-            }
-            if heading && lowered.contains("historical skills") {
-                section = RecoverySection::Historical;
-                continue;
-            }
-            let tool_names = skill_tool_names_in_line(line);
-            let bullet = if tool_names.is_empty() {
-                bullet_name(line)
-            } else {
-                None
-            };
-            match section {
-                RecoverySection::Active => {
-                    for name in tool_names {
-                        push_unique(&mut sections.active, &name);
-                    }
-                    if let Some(name) = bullet {
-                        push_unique(&mut sections.active, &name);
-                    }
-                }
-                RecoverySection::Historical => {
-                    for name in tool_names {
-                        push_unique(&mut sections.historical, &name);
-                    }
-                    if let Some(name) = bullet {
-                        push_unique(&mut sections.historical, &name);
-                    }
-                }
-                // Legacy summaries only carried the explicit SkillTool form;
-                // ordinary task bullets outside a recovery section are not skills.
-                RecoverySection::Outside => {
-                    for name in tool_names {
-                        push_unique(&mut sections.active, &name);
-                    }
-                }
-            }
+        let sections = parse_skill_recovery_sections(&content);
+        for name in sections.active {
+            push_unique(&mut merged.active, &name);
+        }
+        for name in sections.historical {
+            push_unique(&mut merged.historical, &name);
         }
     }
-    let active = sections.active.clone();
-    sections.historical.retain(|name| !active.contains(name));
-    sections
+    let active = merged.active.clone();
+    merged.historical.retain(|name| !active.contains(name));
+    merged
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecoverySection {
-    Outside,
     Active,
     Historical,
+}
+
+fn heading_level(line: &str) -> Option<usize> {
+    let hashes = line.chars().take_while(|c| *c == '#').count();
+    (hashes > 0 && line[hashes..].starts_with(' ')).then_some(hashes)
 }
 
 fn skill_tool_names_in_line(line: &str) -> Vec<String> {
@@ -322,6 +362,35 @@ fn bullet_name(line: &str) -> Option<String> {
     let head = item.split_whitespace().next()?;
     let name = head.trim_end_matches('`').trim_end_matches(':');
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn reload_names(line: &str) -> Vec<String> {
+    let lowered = line.to_ascii_lowercase();
+    if ["do not reload", "don't reload", "not reload"]
+        .iter()
+        .any(|phrase| lowered.contains(phrase))
+    {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for prefix in ["reload `", "reload "] {
+        let mut rest = line;
+        while let Some(pos) = rest.find(prefix) {
+            let after = &rest[pos + prefix.len()..];
+            let end = after
+                .find(|c: char| c.is_whitespace() || c == '`' || c == ',' || c == '.' || c == ';')
+                .unwrap_or(after.len());
+            let name = after[..end].trim();
+            if !name.is_empty() {
+                push_unique(&mut names, name);
+            }
+            if end >= after.len() {
+                break;
+            }
+            rest = &after[end..];
+        }
+    }
+    names
 }
 
 fn push_unique(skills: &mut Vec<String>, name: &str) {
