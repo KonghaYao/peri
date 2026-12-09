@@ -1,0 +1,282 @@
+//! 目录条目的状态机：代次、命令租约、等待者与关闭入口。
+//!
+//! 状态只在 `parking_lot` 临界区内改变；调用者在拿到 `Arc` 句柄之后才等待，因此
+//! 一个键的 store、ACP 或关闭等待不会占住目录锁。条目与代次一一对应：新一代是
+//! 新的 `KeyEntry`，旧代次迟到的完成只作用于自己的条目。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use tokio::sync::Notify;
+use tokio::time::Instant;
+
+use super::{CloseReason, EntryState};
+use crate::actor::service::AcpSwarmService;
+
+/// 命令的作用域分类。
+///
+/// `Read` 不续期空闲期限；`Work`/`Control` 续期（空闲退役在 slice D 消费）。
+/// 控制命令与工作命令走同一条租约路径，但不会进入 slice B 的准入队列。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CommandClass {
+    Read,
+    Work,
+    Control,
+}
+
+impl CommandClass {
+    fn renews_idle(self) -> bool {
+        !matches!(self, Self::Read)
+    }
+}
+
+/// 一次成功取到的命令租约；drop 时归还计数。
+pub(crate) struct EntryLease {
+    entry: Arc<KeyEntry>,
+    class: CommandClass,
+}
+
+impl EntryLease {
+    pub(crate) fn executor(&self) -> &Arc<AcpSwarmService> {
+        self.entry.executor()
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.entry.generation()
+    }
+}
+
+impl Drop for EntryLease {
+    fn drop(&mut self) {
+        self.entry.release_command(self.class);
+    }
+}
+
+/// 取租约失败：条目已被移除（重新寻址）或关闭等待超预算。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AcquireOutcome {
+    Removed,
+    Closing { since: Instant },
+}
+
+/// 开始关闭的结果。
+pub(crate) enum BeginClose {
+    Started(CloseGuard),
+    AlreadyClosing,
+    Removed,
+}
+
+/// 关闭期间的占位；未结算就被丢弃（调用方取消）时把条目放回 `Live`。
+pub(crate) struct CloseGuard {
+    entry: Arc<KeyEntry>,
+    settled: bool,
+}
+
+impl CloseGuard {
+    pub(crate) fn removed(mut self) {
+        self.settled = true;
+        self.entry.mark_removed();
+    }
+
+    pub(crate) fn reopen(mut self) {
+        self.settled = true;
+        self.entry.reopen();
+    }
+}
+
+impl Drop for CloseGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.entry.reopen();
+        }
+    }
+}
+
+/// 一个键的一个代次。
+pub(crate) struct KeyEntry {
+    generation: u64,
+    executor: Arc<AcpSwarmService>,
+    inner: Mutex<EntryInner>,
+    notify: Notify,
+}
+
+struct EntryInner {
+    state: EntryState,
+    /// 正在执行、持有租约的命令数。
+    commands: usize,
+    /// 正在等待状态变化的命令数（初始化等待由 `InitGate` 单独计数）。
+    waiting: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_active: Instant,
+}
+
+impl KeyEntry {
+    pub(crate) fn new(generation: u64, executor: Arc<AcpSwarmService>) -> Self {
+        Self {
+            generation,
+            executor,
+            inner: Mutex::new(EntryInner {
+                state: EntryState::Live,
+                commands: 0,
+                waiting: 0,
+                last_active: Instant::now(),
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn executor(&self) -> &Arc<AcpSwarmService> {
+        &self.executor
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 取一个命令租约；`Closing` 时按 `budget` 等待状态变化。
+    pub(crate) async fn acquire(
+        self: &Arc<Self>,
+        class: CommandClass,
+        budget: Duration,
+    ) -> Result<EntryLease, AcquireOutcome> {
+        let deadline = Instant::now() + budget;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // 先登记通知再复核状态，避免在两步之间错过一次状态变化。
+            notified.as_mut().enable();
+            let closing_since = {
+                let mut inner = self.inner.lock();
+                match inner.state {
+                    EntryState::Live => {
+                        inner.commands += 1;
+                        return Ok(EntryLease {
+                            entry: Arc::clone(self),
+                            class,
+                        });
+                    }
+                    EntryState::Removed => return Err(AcquireOutcome::Removed),
+                    EntryState::Closing { since, .. } => {
+                        inner.waiting += 1;
+                        since
+                    }
+                }
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let changed =
+                !remaining.is_zero() && tokio::time::timeout(remaining, notified).await.is_ok();
+            self.inner.lock().waiting -= 1;
+            if !changed {
+                return Err(AcquireOutcome::Closing {
+                    since: closing_since,
+                });
+            }
+        }
+    }
+
+    /// 只读探测：仅在 `Live` 时取租约，不等待。列表叠加层不得为一次读触发关闭。
+    pub(crate) fn try_acquire(self: &Arc<Self>, class: CommandClass) -> Option<EntryLease> {
+        let mut inner = self.inner.lock();
+        if !matches!(inner.state, EntryState::Live) {
+            return None;
+        }
+        inner.commands += 1;
+        Some(EntryLease {
+            entry: Arc::clone(self),
+            class,
+        })
+    }
+
+    /// 封闭入口。状态复核与翻转在同一临界区内完成；实际排空在锁外。
+    pub(crate) fn begin_closing(self: &Arc<Self>, reason: CloseReason) -> BeginClose {
+        let mut inner = self.inner.lock();
+        match inner.state {
+            EntryState::Live => {
+                inner.state = EntryState::Closing {
+                    reason,
+                    since: Instant::now(),
+                };
+                drop(inner);
+                // A closing generation must not publish a new host: an
+                // initialization task that is still queued on the structure
+                // lock would otherwise attach the successor's session from the
+                // retired executor after the delete finished.
+                self.executor.set_retired(true);
+                tracing::info!(
+                    generation = self.generation,
+                    reason = reason.as_str(),
+                    "local key generation is closing"
+                );
+                BeginClose::Started(CloseGuard {
+                    entry: Arc::clone(self),
+                    settled: false,
+                })
+            }
+            EntryState::Closing { .. } => BeginClose::AlreadyClosing,
+            EntryState::Removed => BeginClose::Removed,
+        }
+    }
+
+    /// 等待一个正在关闭的条目离开 `Closing`；`true` 表示状态已变化。
+    pub(crate) async fn wait_closed(&self, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !matches!(self.inner.lock().state, EntryState::Closing { .. }) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                return !matches!(self.inner.lock().state, EntryState::Closing { .. });
+            }
+        }
+    }
+
+    fn mark_removed(self: &Arc<Self>) {
+        let mut inner = self.inner.lock();
+        inner.state = EntryState::Removed;
+        drop(inner);
+        tracing::debug!(generation = self.generation, "local key generation removed");
+        self.notify.notify_waiters();
+    }
+
+    fn reopen(self: &Arc<Self>) {
+        let mut inner = self.inner.lock();
+        if matches!(inner.state, EntryState::Removed) {
+            return;
+        }
+        inner.state = EntryState::Live;
+        drop(inner);
+        self.executor.set_retired(false);
+        self.notify.notify_waiters();
+    }
+
+    fn release_command(&self, class: CommandClass) {
+        {
+            let mut inner = self.inner.lock();
+            inner.commands = inner.commands.saturating_sub(1);
+        }
+        if class.renews_idle() {
+            self.touch();
+        }
+    }
+
+    /// 当前状态、命令租约数与等待者数（诊断用；一次读取一个条目）。
+    pub(crate) fn observe(&self) -> (EntryState, usize, usize) {
+        let inner = self.inner.lock();
+        (inner.state, inner.commands, inner.waiting)
+    }
+
+    /// Work/Control 之后续期；slice D 的空闲期限以它为锚点。
+    pub(crate) fn touch(&self) {
+        self.inner.lock().last_active = Instant::now();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_active(&self) -> Instant {
+        self.inner.lock().last_active
+    }
+}

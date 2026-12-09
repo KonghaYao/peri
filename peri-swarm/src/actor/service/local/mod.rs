@@ -1,0 +1,109 @@
+//! 按键目录的本机调度状态（P4 slice A）。
+//!
+//! 目录的每条记录属于一个**代次**：一个 `KeyEntry` 只服务一个执行者，代次在条目
+//! 创建时单调分配、永不复用。命令先取得条目租约再调用执行者；删除先把条目翻到
+//! `Closing`，成功后按代次移除，因此「删除已返回、条目尚未移除」的窗口里不会有
+//! 新的创建复用旧执行者。
+//!
+//! 共享初始化由 [`InitGate`] 承担：一个键同时只有一个初始化任务，等待者共享成功、
+//! 失败、panic 与超时；等待者放弃不会撤销初始化。所有状态锁都在短临界区内使用，
+//! 锁内不做任何 `await`。
+
+mod entry;
+mod init;
+
+#[cfg(test)]
+#[path = "directory_test.rs"]
+mod directory_test;
+#[cfg(test)]
+#[path = "entry_test.rs"]
+mod entry_test;
+#[cfg(test)]
+#[path = "init_test.rs"]
+mod init_test;
+
+pub(crate) use entry::{AcquireOutcome, BeginClose, CommandClass, EntryLease, KeyEntry};
+pub(crate) use init::{spawn_init_task, InitGate};
+
+use std::time::Duration;
+
+/// 单命令等待共享初始化的默认上限（毫秒）。
+pub(crate) const DEFAULT_INIT_WAIT_MS: u64 = 30_000;
+/// 等待正在关闭的旧代次的默认上限（毫秒）。
+pub(crate) const DEFAULT_RETIRE_WAIT_MS: u64 = 10_000;
+
+/// 条目关闭的原因；`Idle` 由 Mini 的空闲退役使用（slice D），`HostLost` 由
+/// Cluster 的宿主丢失回调使用（slice C2）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CloseReason {
+    Idle,
+    Delete,
+    ProcessExit,
+    HostLost,
+}
+
+impl CloseReason {
+    #[must_use]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Delete => "delete",
+            Self::ProcessExit => "process_exit",
+            Self::HostLost => "host_lost",
+        }
+    }
+}
+
+/// 条目状态机。
+///
+/// `Live` 是唯一允许取命令租约的状态；`Closing` 之后要么回到 `Live`（关闭失败），
+/// 要么进入 `Removed`（关闭确认，条目可以按代次移除）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EntryState {
+    Live,
+    Closing {
+        reason: CloseReason,
+        since: tokio::time::Instant,
+    },
+    Removed,
+}
+
+/// 本机目录的等待预算。
+///
+/// 只包含 slice A 用到的两项：共享初始化的单命令等待预算，以及等待旧代次关闭的
+/// 预算。准入饱和（slice B）与空闲退役（slice D）会各自扩展自己的选项。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalOptions {
+    /// 单个命令等待共享初始化的上限。
+    pub init_wait_budget: Duration,
+    /// 命令等待一个正在关闭的旧代次的上限。
+    pub retire_wait_budget: Duration,
+}
+
+impl Default for LocalOptions {
+    fn default() -> Self {
+        Self {
+            init_wait_budget: Duration::from_millis(DEFAULT_INIT_WAIT_MS),
+            retire_wait_budget: Duration::from_millis(DEFAULT_RETIRE_WAIT_MS),
+        }
+    }
+}
+
+/// 目录当前可观察的计数。
+///
+/// 每项都在目录锁内或条目锁内一次读取；它只用于诊断与测试，不参与准入判定。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LocalStats {
+    /// 目录持有的键数。
+    pub entries: usize,
+    /// 处于 `Live` 的条目数。
+    pub live: usize,
+    /// 处于 `Closing` 的条目数。
+    pub retiring: usize,
+    /// 已分配的最后一个代次；0 表示还没有条目。
+    pub generations: u64,
+    /// 正持有条目租约的命令数。
+    pub active_commands: usize,
+    /// 正在等待旧代次关闭的命令数（初始化等待由执行者的门单独计量）。
+    pub waiting_commands: usize,
+}

@@ -35,23 +35,46 @@ impl AcpSwarmService {
     /// 每代执行者只成功一次。
     ///
     /// 独立构造器没有代次 key（它是测试装配，可服务多个 id 并直接注入宿主），
-    /// 因此不激活。失败不写缓存，下一次入口重试。
+    /// 因此不激活。目录拥有的执行者把加载交给共享初始化门：并发入口共享成功、
+    /// 失败、panic 与超时，调用方取消不会撤销初始化。失败不写缓存，下一次入口
+    /// 重试；成功停在门内，直到 `reset_activation`。
     pub(crate) async fn activate(&self) -> Result<Arc<Activation>, SwarmError> {
-        let Some(key) = self.key.as_ref() else {
+        let Some(key) = self.key.clone() else {
             return Ok(Arc::new(Activation::absent()));
         };
-        let mut activation = self.activation.lock().await;
-        if let Some(current) = activation.as_ref() {
+        let Some(this) = self.self_arc() else {
+            return self.activation_inline(&key).await;
+        };
+        let gate = Arc::clone(&this.activation);
+        let tasks = Arc::clone(&this.tasks);
+        let budget = this.init_wait_budget();
+        gate.run(
+            budget,
+            true,
+            move || {
+                let this = Arc::clone(&this);
+                async move { this.load_activation(&key).await.map(Arc::new) }
+            },
+            move |future, publish| spawn_init_task(&tasks, future, publish),
+        )
+        .await
+    }
+
+    /// 非 `Arc` 拥有的执行者（standalone 与 Cluster builder）保持原有串行缓存。
+    async fn activation_inline(&self, key: &LogicalId) -> Result<Arc<Activation>, SwarmError> {
+        let mut cache = self.activation_inline.lock().await;
+        if let Some(current) = cache.as_ref() {
             return Ok(Arc::clone(current));
         }
         let loaded = Arc::new(self.load_activation(key).await?);
-        *activation = Some(Arc::clone(&loaded));
+        *cache = Some(Arc::clone(&loaded));
         Ok(loaded)
     }
 
     /// 同一 key 的重建走新一代激活。
     pub(super) async fn reset_activation(&self) {
-        *self.activation.lock().await = None;
+        self.activation.reset();
+        *self.activation_inline.lock().await = None;
     }
 
     async fn load_activation(&self, key: &LogicalId) -> Result<Activation, SwarmError> {

@@ -48,7 +48,7 @@ impl SessionCommands for AcpSwarmService {
     ) -> Result<SessionView, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
         self.activate().await?;
-        let _attach = self.attach_lock.lock().await;
+        let _structure = self.structure.lock().await;
         // #732: settle a stale open turn this process cannot own before the
         // resume-required gate; a failure that only lost its terminal write must
         // not block updates forever. A live turn is untouched (the slot check
@@ -132,7 +132,7 @@ impl SessionCommands for AcpSwarmService {
     async fn delete_session(&self, logical_id: &LogicalId) -> Result<(), SwarmError> {
         self.ensure_key(logical_id.as_str())?;
         self.activate().await?;
-        let _attach = self.attach_lock.lock().await;
+        let _structure = self.structure.lock().await;
         // Same stale-turn reconciliation as `update_session` (#732).
         self.reconcile_ownerless_turns(logical_id).await?;
         let row = self.require_row(logical_id).await?;

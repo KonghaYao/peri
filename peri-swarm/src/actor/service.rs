@@ -27,10 +27,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -52,6 +50,7 @@ mod factory;
 pub(crate) mod handoff;
 mod host;
 mod lifecycle;
+mod local;
 mod subscription;
 pub(crate) mod turn_job;
 mod turns;
@@ -63,12 +62,14 @@ use activation::Activation;
 use commit::{CommitJob, InflightGuard, PreparedInput};
 use control::{TurnGate, TurnSlot};
 use handoff::{LocalHandoff, ManagedTasks, TurnHandoff};
+use local::{spawn_init_task, InitGate, DEFAULT_INIT_WAIT_MS};
 use subscription::{RegisterMode, StreamHub};
 
 pub use directory::LocalSessionDirectory;
 pub use factory::SessionFactory;
 pub use handoff::ManualHandoff;
 pub(crate) use lifecycle::settle_ownerless_sessions;
+pub use local::{CloseReason, LocalOptions, LocalStats};
 
 use super::reader::{
     ApprovalClaim, ApprovalCompletion, ApprovalReceipt, ItemLog, SteerReservation, TurnOutcome,
@@ -367,15 +368,31 @@ pub struct AcpSwarmService {
     handoff: Arc<dyn TurnHandoff>,
     /// Set only when a test injected [`ManualHandoff`]; exposes `run_next`.
     manual_handoff: Option<Arc<ManualHandoff>>,
-    /// Serializes `create_session` so two concurrent creates cannot reserve two
-    /// hosts for the same logical id.
-    create_lock: AsyncMutex<()>,
-    /// Serializes `ensure_live` so concurrent interactions after a host restart
-    /// attach one host, not one per action.
-    attach_lock: AsyncMutex<()>,
-    /// First-entry recovery of this executor generation (single flight; a
-    /// failure is not cached). `None` between create generations.
-    activation: AsyncMutex<Option<Arc<Activation>>>,
+    /// Serializes every structural change of this key: create, host attach,
+    /// update, delete and subscription registration. Commands that need the
+    /// host from outside this lock go through the initialization gate; a
+    /// caller that already holds it must use `ensure_live_locked`.
+    structure: AsyncMutex<()>,
+    /// One-shot first-entry recovery of this executor generation. Waiters share
+    /// the result and a failure is not cached.
+    activation: Arc<InitGate<Arc<Activation>>>,
+    /// Serialized activation of an executor that is not owned through an `Arc`
+    /// (standalone tests and the Cluster builder); kept so the cluster path
+    /// does not change in this slice.
+    activation_inline: AsyncMutex<Option<Arc<Activation>>>,
+    /// Host assembly single-flight: one key, one `session/new`/`session/load`.
+    live_init: Arc<InitGate<bool>>,
+    /// Per-command budget for waiting on [`Self::live_init`] and
+    /// [`Self::activation`], in milliseconds. The keyed directory injects its
+    /// [`LocalOptions`]; other assemblies keep the default.
+    init_wait_budget_ms: AtomicU64,
+    /// Set only when the directory owns this executor through an `Arc`; the
+    /// initialization gate spawns a managed task and needs an owned `Self`.
+    self_ref: Option<Weak<AcpSwarmService>>,
+    /// A closing generation refuses to publish a host. The directory sets this
+    /// before it deletes the row, so an init task still queued on `structure`
+    /// cannot attach the successor's session after the delete completed.
+    retired: AtomicBool,
     actor_stop: CancellationToken,
     /// Read-only session-store handle for subagents when no live child owns one.
     subagent_reader: Arc<SubagentReader>,
@@ -419,6 +436,7 @@ impl AcpSwarmService {
             subagent_reader,
             CancellationToken::new(),
             None,
+            None,
         )
     }
 
@@ -430,6 +448,7 @@ impl AcpSwarmService {
         subagent_reader: Arc<SubagentReader>,
         actor_stop: CancellationToken,
         key: Option<LogicalId>,
+        self_ref: Option<Weak<AcpSwarmService>>,
     ) -> Self {
         let tasks = ManagedTasks::new();
         let handoff: Arc<dyn TurnHandoff> = Arc::new(LocalHandoff::new(Arc::clone(&tasks)));
@@ -445,12 +464,52 @@ impl AcpSwarmService {
             tasks,
             handoff,
             manual_handoff: None,
-            create_lock: AsyncMutex::new(()),
-            attach_lock: AsyncMutex::new(()),
-            activation: AsyncMutex::new(None),
+            structure: AsyncMutex::new(()),
+            activation: InitGate::new(),
+            activation_inline: AsyncMutex::new(None),
+            live_init: InitGate::new(),
+            init_wait_budget_ms: AtomicU64::new(DEFAULT_INIT_WAIT_MS),
+            self_ref,
+            retired: AtomicBool::new(false),
             actor_stop,
             subagent_reader,
         }
+    }
+
+    /// The owned handle of this executor, when the directory assembled it.
+    fn self_arc(&self) -> Option<Arc<Self>> {
+        self.self_ref.as_ref()?.upgrade()
+    }
+
+    /// Inject the keyed directory's initialization wait budget.
+    pub(crate) fn set_init_wait_budget(&self, budget: Duration) {
+        self.init_wait_budget_ms.store(
+            u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn init_wait_budget(&self) -> Duration {
+        Duration::from_millis(self.init_wait_budget_ms.load(Ordering::Relaxed))
+    }
+
+    /// Mark this generation as closing/closed (or live again after a failed
+    /// close). Only the keyed directory calls this.
+    pub(crate) fn set_retired(&self, retired: bool) {
+        self.retired.store(retired, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    /// A retryable 503 for work that lost its generation to a concurrent close.
+    fn generation_closed() -> SwarmError {
+        SwarmError::queue_unavailable("local_generation_closing").with_details(json!({
+            "operation": "local_generation_closing",
+            "reason": "generation_closed",
+            "retryable": true,
+        }))
     }
 
     /// Inject a test handoff that holds accepted turns until the test runs them.

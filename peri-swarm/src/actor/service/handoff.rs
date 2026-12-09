@@ -100,6 +100,27 @@ impl ManagedTasks {
         })
     }
 
+    /// 登记并启动一个任务，在登记计数归零之后运行 `release`。
+    ///
+    /// 初始化任务用它把「任务已结束」与「共享结果已发布」分开：等待者不得在
+    /// `settle_unstarted_turns` 仍可能把本次初始化读成 turn owner 时被唤醒。
+    pub(crate) fn spawn_releasing<F, R>(self: &Arc<Self>, future: F, release: R) -> JoinHandle<()>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+        R: FnOnce(F::Output) + Send + 'static,
+    {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let guard = TaskGuard {
+            tasks: Arc::clone(self),
+        };
+        tokio::spawn(async move {
+            let output = future.await;
+            drop(guard);
+            release(output);
+        })
+    }
+
     /// 等待所有已登记任务结束；返回超时后仍未完成的数量。
     pub(crate) async fn drain(&self, grace: Duration) -> usize {
         let deadline = tokio::time::Instant::now() + grace;

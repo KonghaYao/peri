@@ -134,7 +134,7 @@ impl AcpSwarmService {
                 self.activate().await?;
                 // 删除与新宿主装配互斥；未知会话在分配通道前失败，注册也
                 // 在同一段排斥内完成，避免返回一个刚被结束的代次。
-                let _attach = self.attach_lock.lock().await;
+                let _structure = self.structure.lock().await;
                 self.require_row(logical_id).await?;
                 let hub = self.hub_for(logical_id.as_str());
                 let live = hub.register(self.max_subscriptions)?;
