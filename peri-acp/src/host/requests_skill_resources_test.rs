@@ -472,6 +472,20 @@ async fn skills_middleware_disabled_hides_all_system_skill_commands() {
             .collect::<Vec<_>>()
     );
     assert!(
+        wait_command(
+            &registry_enabled,
+            "/harness-audit",
+            std::time::Duration::from_secs(15)
+        )
+        .await,
+        "harness-audit builtin 技能必须投影为 /harness-audit；snapshot={:?}",
+        registry_enabled
+            .snapshot()
+            .iter()
+            .map(|e| e.fullname.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
         registry_enabled
             .resolve("/workspace:e2e-project-skill")
             .is_none(),

@@ -62,6 +62,10 @@ pub static BUILTIN_SKILLS: &[BuiltinSkill] = &[
         name: "interview",
         content: include_str!("builtin/skills/interview/SKILL.md"),
     },
+    BuiltinSkill {
+        name: "harness-audit",
+        content: include_str!("builtin/skills/harness-audit/SKILL.md"),
+    },
 ];
 
 /// builtin 技能的原始字节（`SkillRecord::read_file` 的静态读取路径）。

@@ -526,6 +526,70 @@ async fn wire_skills_list_and_get_semantics() {
     pair.shutdown().await;
 }
 
+/// [回归测试] `harness-audit` 必须经 builtin 资源面成为可直接调用、正文自包含的技能。
+///
+/// 该技能来自外部命令迁入；若只注册名字却保留原命令包内的 `shared/*` 引用，
+/// Peri 会公开一个能补全但无法独立执行的 `/harness-audit`。
+#[tokio::test]
+async fn wire_builtin_harness_audit_is_user_invocable_and_self_contained() {
+    let cwd = tempdir();
+    let server = WorkspaceMcpServer::new(cwd.path().to_string_lossy().to_string(), None)
+        .with_resources(WorkspaceResourcesInput::new());
+    let pair = connect(server).await;
+
+    let value = typed_skills_value(skills_list(&pair.peer(), None).await);
+    let response: SkillsListResponse = serde_json::from_value(value).expect("skills/list 形状");
+    let entry = response
+        .skills
+        .iter()
+        .find(|entry| entry.uri == "skill://builtin/harness-audit/SKILL.md")
+        .expect("harness-audit 必须通过 skills/list 公开");
+    assert_eq!(
+        entry.frontmatter.get("userInvocable"),
+        Some(&serde_json::Value::Bool(true)),
+        "harness-audit 必须投影为 /harness-audit"
+    );
+    assert_eq!(
+        entry.resources.as_ref().map(Vec::len),
+        Some(1),
+        "builtin 技能当前只有 SKILL.md，正文必须自包含"
+    );
+
+    let value = typed_skills_value(
+        skills_get(&pair.peer(), "skill://builtin/harness-audit/SKILL.md")
+            .await
+            .expect("harness-audit skills/get 必须成功"),
+    );
+    let get: peri_acp_types::workspace_resources::SkillGetResponse =
+        serde_json::from_value(value).expect("skills/get 形状");
+    assert_eq!(get.skill.uri, "skill://builtin/harness-audit/SKILL.md");
+
+    let result = pair
+        .peer()
+        .read_resource(ReadResourceRequestParams::new(
+            "skill://builtin/harness-audit/SKILL.md",
+        ))
+        .await
+        .expect("harness-audit 正文必须可读");
+    match single_contents(result) {
+        ResourceContents::TextResourceContents { text, .. } => {
+            assert!(text.contains("## Audit report"), "正文必须定义审计报告");
+            assert!(text.contains("## Proposed diff"), "正文必须定义建议 diff");
+            assert!(
+                text.contains("Do not run the harness"),
+                "审计必须保持只读，不执行被审计 harness"
+            );
+            assert!(
+                !text.contains("shared/"),
+                "builtin 无附件，不得保留外部命令包的 shared/* 引用"
+            );
+        }
+        other => panic!("harness-audit 必须是文本内容：{other:?}"),
+    }
+
+    pair.shutdown().await;
+}
+
 #[tokio::test]
 async fn wire_resource_read_error_codes() {
     let cwd = tempdir();
