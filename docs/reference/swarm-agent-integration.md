@@ -915,7 +915,7 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 | 状态库 | pgx 本地 PostgreSQL 18 | Compose `postgres`（会话库 + 状态库分离） |
 | 入口 | 网关自身 `127.0.0.1:8080` | nginx，默认 `${PERI_SWARM_PORT:-8080}` |
 | 沙箱 | `127.0.0.1:8081` | Compose 内网 `peri-sandbox:8081`，由 nginx 后的网关访问 |
-| 遥测 | 无内置收集端 | OpenObserve（OTLP/HTTP） |
+| 遥测 | 默认无 OTLP；可用 `--no-default-features --features telemetry` 编入，与 Cluster 同一 `telemetry::init` | OpenObserve（OTLP/HTTP），`telemetry` feature |
 | 入口文档 | [peri-swarm-mini](../../deploy/peri-swarm-mini/README.md) | [deploy/README.md](../../deploy/README.md) |
 
 Cluster 的 Rivet engine 是 3.x、filesystem 存储、单节点，外部 engine 通过
@@ -923,6 +923,11 @@ Cluster 的 Rivet engine 是 3.x、filesystem 存储、单节点，外部 engine
 `SWARM_STATE_SCHEMA_VERSION=4`（`peri-swarm/src/store/postgres/schema.rs` 的
 `SWARM_STATE_SCHEMA_VERSION`）；同一 PostgreSQL
 实例可承载两库，但 DSN 必须指向**不同数据库**。
+
+构建 feature：`rivet` 决定是否有 Cluster，`telemetry` 决定是否有 OTLP，默认
+`full = ["rivet", "telemetry"]`。`--mini` 在任何构建中都选 Mini 且不解析/探测 engine。
+没有 `telemetry` 却设置了任一 `OTEL_EXPORTER_OTLP_*_ENDPOINT`（`OTEL_SDK_DISABLED` 不为
+`true`）时进程拒绝启动，错误只列变量名。
 
 ### 10.1 Mini 的配置与 profile 预检
 

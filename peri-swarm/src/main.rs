@@ -1,28 +1,37 @@
 //! `peri-swarm` process entry (S6b).
 //!
 //! Parses the deployment environment, opens the remote session store, and runs
-//! the gateway plus the Rivet registry until SIGINT or SIGTERM. A missing or
-//! invalid remote configuration is a startup failure; the process never degrades
-//! to a local SQLite store.
+//! the gateway plus (in Cluster) the Rivet registry until SIGINT or SIGTERM. A
+//! missing or invalid remote configuration is a startup failure; the process
+//! never degrades to a local SQLite store.
 //!
-//! OpenTelemetry is initialized before serving. The guard installs the process
-//! subscriber (or keeps the pre-telemetry fmt subscriber when OTLP is unset) and
-//! stays alive until `start()` has drained the gateway and closed both stores,
-//! so the final flush happens after the store close.
+//! OpenTelemetry is initialized once for both entries when the `telemetry`
+//! feature is compiled. The guard installs the process subscriber (or keeps the
+//! pre-telemetry fmt subscriber when OTLP is unset) and stays alive until the
+//! entry has drained the gateway and closed both stores, so the final flush
+//! happens after the store close.
+//!
+//! `--mini` selects Mini in every build; without `rivet` it is also the
+//! default. A build without `telemetry` fails fast when the environment
+//! explicitly asks for OTLP export instead of silently exporting nothing.
 
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::process::ExitCode;
 
-#[cfg(feature = "full")]
-use peri_swarm::bootstrap::run_with_telemetry;
-use peri_swarm::bootstrap::{
-    run_mini, vault_drain_from_env, vault_rekey_from_env, BootstrapConfig,
-};
+#[cfg(all(feature = "rivet", not(feature = "telemetry")))]
+use peri_swarm::bootstrap::run;
+#[cfg(not(feature = "telemetry"))]
+use peri_swarm::bootstrap::run_mini;
+#[cfg(feature = "telemetry")]
+use peri_swarm::bootstrap::run_mini_with_process_telemetry;
+#[cfg(all(feature = "rivet", feature = "telemetry"))]
+use peri_swarm::bootstrap::run_with_process_telemetry;
+use peri_swarm::bootstrap::{vault_drain_from_env, vault_rekey_from_env, BootstrapConfig};
 use peri_swarm::domain::LogicalId;
 use peri_swarm::store::VaultRekeyOutcome;
-#[cfg(feature = "full")]
-use peri_swarm::telemetry;
+#[cfg(feature = "telemetry")]
+use peri_swarm::telemetry::{self, TelemetryMode};
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
@@ -47,8 +56,20 @@ fn main() -> ExitCode {
         }
         Some(command) if command == OsStr::new("--mini") && args.next().is_none() => true,
         Some(_) => return failed("usage: peri-swarm [--mini]"),
-        None => !cfg!(feature = "full"),
+        None => !cfg!(feature = "rivet"),
     };
+
+    // 精简构建没有导出能力：显式配了 endpoint 就是配置错误，不能静默无遥测。
+    // 错误只列变量名，不回显地址（地址可能带 userinfo）。
+    #[cfg(not(feature = "telemetry"))]
+    if let Some(variable) =
+        peri_swarm::telemetry_env::export_requested(|name| std::env::var(name).ok())
+    {
+        return failed(format!(
+            "{variable} requests OTLP export, but this build has no `telemetry` feature; \
+             rebuild with the feature enabled or unset the variable"
+        ));
+    }
 
     let config = if mini {
         BootstrapConfig::from_env_for_mini()
@@ -66,25 +87,56 @@ fn main() -> ExitCode {
     serve(config, mini)
 }
 
+/// Serve with one telemetry initialization for Mini and Cluster.
 #[tokio::main]
 async fn serve(config: BootstrapConfig, mini: bool) -> ExitCode {
     if mini {
-        let _ = tracing_subscriber::fmt().try_init();
-        return match run_mini(config).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => failed(error),
-        };
+        return serve_mini(config).await;
     }
-    #[cfg(feature = "full")]
-    {
-        let telemetry = telemetry::init();
-        match run_with_telemetry(config, telemetry.http_telemetry()).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => failed(error),
-        }
+    serve_cluster(config).await
+}
+
+#[cfg(feature = "telemetry")]
+async fn serve_mini(config: BootstrapConfig) -> ExitCode {
+    let guard = telemetry::init(TelemetryMode::Mini);
+    let result = run_mini_with_process_telemetry(config, guard.process_telemetry()).await;
+    // The entry closed both stores before returning; only then flush.
+    drop(guard);
+    exit(result)
+}
+
+#[cfg(not(feature = "telemetry"))]
+async fn serve_mini(config: BootstrapConfig) -> ExitCode {
+    let _ = tracing_subscriber::fmt().try_init();
+    exit(run_mini(config).await)
+}
+
+#[cfg(all(feature = "rivet", feature = "telemetry"))]
+async fn serve_cluster(config: BootstrapConfig) -> ExitCode {
+    let guard = telemetry::init(TelemetryMode::Cluster);
+    let result = run_with_process_telemetry(config, guard.process_telemetry()).await;
+    // The entry closed both stores before returning; only then flush.
+    drop(guard);
+    exit(result)
+}
+
+#[cfg(all(feature = "rivet", not(feature = "telemetry")))]
+async fn serve_cluster(config: BootstrapConfig) -> ExitCode {
+    let _ = tracing_subscriber::fmt().try_init();
+    exit(run(config).await)
+}
+
+#[cfg(not(feature = "rivet"))]
+async fn serve_cluster(config: BootstrapConfig) -> ExitCode {
+    let _ = config;
+    failed("cluster mode requires the `rivet` feature; start with --mini")
+}
+
+fn exit(result: Result<(), impl Display>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => failed(error),
     }
-    #[cfg(not(feature = "full"))]
-    unreachable!("mini is the default without full features")
 }
 
 #[tokio::main]
@@ -116,6 +168,5 @@ async fn drain(id: LogicalId) -> ExitCode {
 fn failed(error: impl Display) -> ExitCode {
     // stderr 不受 RUST_LOG 过滤，启动或维护失败始终可见。
     eprintln!("peri-swarm: {error}");
-    tracing::error!(error = %error, "peri-swarm failed");
     ExitCode::FAILURE
 }

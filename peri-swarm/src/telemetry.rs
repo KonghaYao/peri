@@ -10,8 +10,8 @@
 //! explicitly; the OTel global tracer/meter providers are never installed, so
 //! a second telemetry stack cannot observe the gateway by accident. The guard
 //! owns the three providers and flushes them on drop with a bounded wait;
-//! `main` keeps it alive until `run()` has drained the gateway and closed both
-//! stores.
+//! `main` keeps it alive until the selected entry has drained the gateway and
+//! closed both stores, for Mini and Cluster alike.
 //!
 //! Access logs are emitted directly through the local OTel logger (see
 //! [`HttpTelemetry::log_access`]); the `tracing` layer only carries spans from
@@ -76,6 +76,35 @@ pub const HTTP_DURATION_BOUNDARIES_SECONDS: [f64; 11] = [
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const INSTRUMENTATION_SCOPE: &str = "peri-swarm";
+
+/// Which launch mode the process telemetry belongs to.
+///
+/// `full` 构建的 `--mini` 与 `telemetry`-only 构建都走同一套初始化；mode 只用于
+/// 日志归属，不改变 exporter、resource 或采样。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TelemetryMode {
+    Mini,
+    Cluster,
+}
+
+impl TelemetryMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mini => "mini",
+            Self::Cluster => "cluster",
+        }
+    }
+}
+
+/// Process-level telemetry handed from `main` to both launch entries.
+///
+/// S1 只有 HTTP 句柄；S2/S3 会在同一结构上增加导出健康与维护快照所需的计数。
+#[derive(Clone, Default)]
+pub struct ProcessTelemetry {
+    /// HTTP middleware handle; `None` keeps the telemetry-free router.
+    pub http: Option<HttpTelemetry>,
+}
 
 /// Owns the three local providers and flushes them on drop.
 pub struct TelemetryGuard {
@@ -179,6 +208,14 @@ impl TelemetryGuard {
         self.inner.as_ref()?.http.clone()
     }
 
+    /// The handle set both launch entries receive from `main`.
+    #[must_use]
+    pub fn process_telemetry(&self) -> ProcessTelemetry {
+        ProcessTelemetry {
+            http: self.http_telemetry(),
+        }
+    }
+
     /// Flush all providers. Best effort: exporter errors are not logged (their
     /// text may contain the collector URL or response body).
     pub fn force_flush(&self) {
@@ -250,10 +287,18 @@ impl TelemetryInner {
 /// layer only sees spans under [`TELEMETRY_TARGET_PREFIX`]; the fmt layer keeps
 /// the existing `EnvFilter` behaviour. With telemetry disabled the exact
 /// pre-stage-3 `fmt` subscriber is installed.
-pub fn init() -> TelemetryGuard {
+///
+/// `main` calls this once for both entries, so a full build running `--mini`
+/// and a telemetry-only build share this initialization.
+pub fn init(mode: TelemetryMode) -> TelemetryGuard {
     let guard = TelemetryGuard::start(TelemetryConfig::from_env());
     init_subscriber(guard.tracer());
     guard.emit_warnings();
+    tracing::debug!(
+        target: TELEMETRY_TARGET_PREFIX,
+        mode = mode.as_str(),
+        "process telemetry initialized"
+    );
     guard
 }
 

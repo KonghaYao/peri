@@ -133,7 +133,7 @@ impl AcpSwarmService {
 
     /// The actor's `GET /events` entry: a cursor replays an existing session,
     /// no cursor subscribes to the tail and is allowed before the row exists.
-    #[cfg(feature = "full")]
+    #[cfg(feature = "rivet")]
     pub(crate) async fn open_actor_stream(
         &self,
         logical_id: &LogicalId,

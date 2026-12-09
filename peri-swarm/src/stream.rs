@@ -76,7 +76,7 @@ impl ActiveSubscription {
     }
 
     /// actor→gateway 内层流：不产生心跳帧。
-    #[cfg(any(feature = "full", test))]
+    #[cfg(any(feature = "rivet", test))]
     pub(crate) fn without_heartbeat(subscription: EventSubscription) -> Self {
         Self::assemble(subscription, None)
     }

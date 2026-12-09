@@ -527,7 +527,7 @@ impl AcpSwarmService {
     }
 
     /// Inject the deployment's background executor (Rivet in the actor).
-    #[cfg(feature = "full")]
+    #[cfg(feature = "rivet")]
     #[must_use]
     pub(crate) fn with_turn_handoff(mut self, handoff: Arc<dyn TurnHandoff>) -> Self {
         self.handoff = handoff;
@@ -579,13 +579,13 @@ impl AcpSwarmService {
             .map_err(|_| SwarmError::upstream_unavailable("commit_task_lost"))?
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "rivet")]
     pub(super) fn with_actor_stop(mut self, actor_stop: CancellationToken) -> Self {
         self.actor_stop = actor_stop;
         self
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "rivet")]
     pub(super) async fn drain_stopping_turn(&self, logical_id: &LogicalId) {
         if let Ok(runtime) = self.runtime(logical_id) {
             let mut turn = runtime.gate.subscribe();

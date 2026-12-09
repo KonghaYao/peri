@@ -19,7 +19,7 @@ use super::*;
 pub(crate) use super::local::CloseReason as RetirementReason;
 
 /// 引擎回调确认停止的宽限；Rivet 自己的 sleep grace 另计。
-#[cfg_attr(not(feature = "full"), allow(dead_code))]
+#[cfg_attr(not(feature = "rivet"), allow(dead_code))]
 const ENGINE_RETIRE_GRACE: Duration = Duration::from_secs(5);
 
 /// 退役的全部阻断依据；全零才允许 `Idle` 关闭。
@@ -272,7 +272,7 @@ impl AcpSwarmService {
     /// to their own paths; once the engine has decided to suspend the actor
     /// those hosts are being lost, so they are closed with the `HostLost`
     /// reason instead of keeping a live child behind.
-    #[cfg_attr(not(feature = "full"), allow(dead_code))]
+    #[cfg_attr(not(feature = "rivet"), allow(dead_code))]
     pub(crate) async fn retire_for_engine_sleep(&self) -> Result<(), SwarmError> {
         self.retire_vault_hosts();
         let Some(logical_id) = self.close_target_id() else {
@@ -344,7 +344,7 @@ impl AcpSwarmService {
     /// The callback cannot return an error, so an unconfirmed stop is recorded
     /// with its blockers and kept as `StopUnconfirmed`; it must never be
     /// rewritten as a successful retire.
-    #[cfg_attr(not(feature = "full"), allow(dead_code))]
+    #[cfg_attr(not(feature = "rivet"), allow(dead_code))]
     pub(crate) async fn retire_for_engine_destroy(&self) -> RetirementOutcome {
         self.retire_vault_hosts();
         let Some(logical_id) = self.close_target_id() else {

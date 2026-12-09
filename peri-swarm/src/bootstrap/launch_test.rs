@@ -6,7 +6,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use super::{allocator_trim, settle_before_serving, settle_startup, stop_hosts, LaunchEnv};
+#[cfg(feature = "telemetry")]
+use super::LaunchEnv;
+use super::{allocator_trim, settle_before_serving, settle_startup, stop_hosts};
 use crate::actor::ChildShutdown;
 use crate::bootstrap::modes::{SessionHostStartup, SessionHostStop};
 use crate::bootstrap::BootstrapError;
@@ -119,7 +121,7 @@ async fn the_allocator_trim_task_stops_on_cancellation() {
     );
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "telemetry")]
 #[test]
 fn the_plain_env_carries_no_telemetry() {
     assert!(LaunchEnv::plain().telemetry.is_none());

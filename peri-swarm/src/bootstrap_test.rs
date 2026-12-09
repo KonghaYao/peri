@@ -10,7 +10,7 @@ use std::time::Duration;
 use peri_acp_types::session_store::SessionStoreLocator;
 
 use super::BootstrapError;
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 use super::{preflight_external_engine, RivetConfig};
 use super::{
     BootstrapConfig, RivetEngineSpawn, DEFAULT_BOOTSTRAP_BIND, DEFAULT_RIVET_ENDPOINT,
@@ -826,7 +826,7 @@ fn namespace_and_pool_are_validated_as_deployment_identity() {
     assert_eq!(config.rivet.pool, "swarm-prod");
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 fn rivet_for(endpoint: &str, spawn: RivetEngineSpawn) -> RivetConfig {
     RivetConfig {
         endpoint: url::Url::parse(endpoint).expect("endpoint"),
@@ -837,7 +837,7 @@ fn rivet_for(endpoint: &str, spawn: RivetEngineSpawn) -> RivetConfig {
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 #[tokio::test]
 async fn an_unreachable_external_engine_fails_before_any_store_is_opened() {
     // Reserve a loopback port and release it: nothing listens on it afterwards.
@@ -858,7 +858,7 @@ async fn an_unreachable_external_engine_fails_before_any_store_is_opened() {
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 #[tokio::test]
 async fn a_reachable_external_engine_passes_the_probe_and_local_modes_skip_it() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -881,7 +881,7 @@ async fn a_reachable_external_engine_passes_the_probe_and_local_modes_skip_it() 
         .expect("local modes do not probe");
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 #[tokio::test]
 async fn a_bind_conflict_fails_before_any_store_is_opened() {
     let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -896,7 +896,7 @@ async fn a_bind_conflict_fails_before_any_store_is_opened() {
     ])
     .expect("config");
 
-    let error = super::run_with_telemetry(config, None)
+    let error = super::run(config)
         .await
         .expect_err("the address is claimed");
     match error {

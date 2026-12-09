@@ -27,8 +27,11 @@
 //! must fail visibly when either remote configuration is missing, and every
 //! actor child shares the deployment's remote session-store handle.
 //!
-//! `--mini` and this full entry share the `launch` runner; mode-specific
+//! `--mini` and the Cluster entry share the `launch` runner; mode-specific
 //! services, tasks, startup settlement and host stop are assembled in `modes`.
+//! The Rivet registry is only compiled with the `rivet` feature; both entries
+//! receive the process telemetry `main` built when the `telemetry` feature is
+//! compiled.
 //!
 //! Environment (secrets are only read by name, never rendered):
 //!
@@ -63,7 +66,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 use rivetkit::EngineSpawnMode;
 use tokio::net::TcpListener;
 use url::Url;
@@ -175,7 +178,7 @@ impl RivetEngineSpawn {
     }
 
     #[must_use]
-    #[cfg(feature = "full")]
+    #[cfg(feature = "rivet")]
     pub fn rivetkit_mode(self) -> EngineSpawnMode {
         match self {
             Self::Always => EngineSpawnMode::Always,
@@ -211,7 +214,7 @@ impl RivetConfig {
 
     /// Resolve the token value once. A named variable is re-checked at runtime
     /// so a value present at parse time but unset later fails visibly.
-    #[cfg(any(feature = "full", test))]
+    #[cfg(feature = "rivet")]
     fn resolve_token<F>(&self, lookup: F) -> Result<String, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
@@ -250,7 +253,7 @@ impl std::fmt::Debug for RivetConfig {
 const ACTOR_CHANNEL_CAPACITY: usize = 256;
 
 /// Bound on the reachability probe for an engine this process must not spawn.
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 const RIVET_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A parse or validation failure of the process environment.
@@ -667,11 +670,23 @@ where
 
 /// Run the process until shutdown. Errors are startup/runtime failures of this
 /// process; none of them is repaired by opening a local store.
+///
+/// Compatibility wrapper: a `rivet` build serves Cluster without HTTP
+/// telemetry, a build without it serves Mini. Telemetry-owning callers use the
+/// `*_with_process_telemetry` entries so both modes share one initialization.
 pub async fn run(config: BootstrapConfig) -> Result<(), BootstrapError> {
-    #[cfg(not(feature = "full"))]
+    #[cfg(not(feature = "rivet"))]
     return run_mini(config).await;
-    #[cfg(feature = "full")]
-    run_with_telemetry(config, None).await
+    #[cfg(feature = "rivet")]
+    run_cluster(config, launch::LaunchEnv::plain()).await
+}
+
+#[cfg(feature = "rivet")]
+async fn run_cluster(
+    config: BootstrapConfig,
+    env: launch::LaunchEnv,
+) -> Result<(), BootstrapError> {
+    launch::run_process(config, launch::LaunchMode::Cluster, env).await
 }
 
 /// Claim the gateway address before any store is opened, so a conflict leaves
@@ -693,21 +708,40 @@ async fn bind_listener(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), Bo
     Ok((listener, bound))
 }
 
-/// Run the process and, when configured, observe its HTTP gateway.
+/// Run Cluster and, when configured, observe its HTTP gateway.
 ///
 /// The telemetry handle is the one `telemetry::init` produced; `None` keeps the
 /// disabled path (no middleware, no exporters). The guard itself is owned by
 /// `main`, not here: its flush must happen after this function returns and the
 /// stores are closed.
-#[cfg(feature = "full")]
+#[cfg(all(feature = "rivet", feature = "telemetry"))]
 pub async fn run_with_telemetry(
     config: BootstrapConfig,
     telemetry: Option<crate::telemetry::HttpTelemetry>,
 ) -> Result<(), BootstrapError> {
+    run_cluster(config, launch::LaunchEnv::with_telemetry(telemetry)).await
+}
+
+/// Cluster entry for the process-level handle `main` built once for both modes.
+#[cfg(all(feature = "rivet", feature = "telemetry"))]
+pub async fn run_with_process_telemetry(
+    config: BootstrapConfig,
+    telemetry: crate::telemetry::ProcessTelemetry,
+) -> Result<(), BootstrapError> {
+    run_cluster(config, launch::LaunchEnv::with_telemetry(telemetry.http)).await
+}
+
+/// Mini entry for the same process-level handle; a full build running `--mini`
+/// and a telemetry-only build take this path.
+#[cfg(feature = "telemetry")]
+pub async fn run_mini_with_process_telemetry(
+    config: BootstrapConfig,
+    telemetry: crate::telemetry::ProcessTelemetry,
+) -> Result<(), BootstrapError> {
     launch::run_process(
         config,
-        launch::LaunchMode::Cluster,
-        launch::LaunchEnv::with_telemetry(telemetry),
+        launch::LaunchMode::Mini,
+        launch::LaunchEnv::with_telemetry(telemetry.http),
     )
     .await
 }
@@ -718,7 +752,7 @@ pub async fn run_with_telemetry(
 /// handshake still happens in the registry task and reports its own failure.
 /// The probe runs before either database is opened so an unreachable
 /// engine stops the process without a half-initialized deployment.
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 async fn preflight_external_engine(rivet: &RivetConfig) -> Result<(), BootstrapError> {
     if rivet.engine_spawn.is_local() {
         return Ok(());

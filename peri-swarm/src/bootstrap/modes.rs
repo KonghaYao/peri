@@ -15,21 +15,21 @@ use async_trait::async_trait;
 use super::stores::Stores;
 use super::supervise::{NamedTask, TaskRole};
 use super::BootstrapConfig;
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 use super::BootstrapError;
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 use crate::actor::deployment::{current_deployment, install_deployment, StaticDeployment};
 use crate::actor::runtime::ChildShutdown;
 use crate::actor::service::{LocalOptions, LocalSessionDirectory, SessionFactory};
 use crate::actor::vault_mount::VaultRuntimeConfig;
 use crate::actor::VaultHostStops;
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 use crate::gateway::{RivetServiceConfig, RivetSwarmService};
 use crate::service::{ProductionSwarmService, SwarmService};
 use crate::store::SwarmStore;
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 use rivetkit::client::{Client, ClientConfig};
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 use rivetkit::ServeConfig;
 use tokio_util::sync::CancellationToken;
 
@@ -147,7 +147,7 @@ impl SessionHostStop for MiniSessionHost {
 
 /// Cluster hands session ownership to Rivet: the process installs the actor
 /// deployment and serves the registry on the shared shutdown token.
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 pub(super) fn assemble_cluster(
     config: &BootstrapConfig,
     stores: &Stores,

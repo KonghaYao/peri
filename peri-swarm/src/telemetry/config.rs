@@ -12,14 +12,15 @@ use opentelemetry_sdk::resource::Resource;
 /// attribute names one.
 pub const DEFAULT_SERVICE_NAME: &str = "peri-swarm";
 
-pub const ENV_SDK_DISABLED: &str = "OTEL_SDK_DISABLED";
-pub const ENV_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+// Endpoint/disable names are the single authority in `telemetry_env`: the
+// no-telemetry build reads them without compiling this module.
+pub use crate::telemetry_env::{
+    ENV_ENDPOINT, ENV_LOGS_ENDPOINT, ENV_METRICS_ENDPOINT, ENV_SDK_DISABLED, ENV_TRACES_ENDPOINT,
+};
+
 pub const ENV_HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
-pub const ENV_TRACES_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
 pub const ENV_TRACES_HEADERS: &str = "OTEL_EXPORTER_OTLP_TRACES_HEADERS";
-pub const ENV_METRICS_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT";
 pub const ENV_METRICS_HEADERS: &str = "OTEL_EXPORTER_OTLP_METRICS_HEADERS";
-pub const ENV_LOGS_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT";
 pub const ENV_LOGS_HEADERS: &str = "OTEL_EXPORTER_OTLP_LOGS_HEADERS";
 pub const ENV_SERVICE_NAME: &str = "OTEL_SERVICE_NAME";
 pub const ENV_RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";

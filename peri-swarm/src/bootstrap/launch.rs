@@ -41,33 +41,34 @@ const LOCK_TAKEOVER_GRACE: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LaunchMode {
     Mini,
-    #[cfg(feature = "full")]
+    #[cfg(feature = "rivet")]
     Cluster,
 }
 
 /// Per-process inputs that are not part of [`BootstrapConfig`].
 ///
-/// Telemetry is initialized by `main` before the entry runs; Mini keeps the
-/// disabled path, so the field is only compiled into the full build.
+/// Telemetry is initialized by `main` before the entry runs. The field is only
+/// compiled with the `telemetry` feature; a telemetry-free build carries an
+/// empty struct and the router keeps its pre-telemetry shape.
 pub(super) struct LaunchEnv {
-    #[cfg(feature = "full")]
+    #[cfg(feature = "telemetry")]
     pub(super) telemetry: Option<crate::telemetry::HttpTelemetry>,
 }
 
 impl LaunchEnv {
     /// The disabled path: no telemetry middleware or exporters.
     pub(super) const fn plain() -> Self {
-        #[cfg(feature = "full")]
+        #[cfg(feature = "telemetry")]
         {
             Self { telemetry: None }
         }
-        #[cfg(not(feature = "full"))]
+        #[cfg(not(feature = "telemetry"))]
         {
             Self {}
         }
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "telemetry")]
     pub(super) const fn with_telemetry(telemetry: Option<crate::telemetry::HttpTelemetry>) -> Self {
         Self { telemetry }
     }
@@ -97,13 +98,12 @@ where
 
     // [Cluster] Resolve the engine token and probe an external engine before any
     // database connection exists. Neither step applies to Mini.
-    #[cfg(feature = "full")]
+    #[cfg(feature = "rivet")]
     let rivet_token = resolve_engine(&config, mode).await?;
-    #[cfg(not(feature = "full"))]
-    {
-        resolve_engine(&config, mode).await?;
-        let _ = env;
-    }
+    #[cfg(not(feature = "rivet"))]
+    resolve_engine(&config, mode).await?;
+    #[cfg(not(feature = "telemetry"))]
+    let _ = env;
 
     let (vault_runtime, gateway_tls) = vaults::runtime_config(&config).await?;
     let (listener, bound) = bind_listener(config.bind_addr).await?;
@@ -137,7 +137,7 @@ where
 
     let assembly = match mode {
         LaunchMode::Mini => modes::assemble_mini(&config, &stores, vault_runtime, shutdown.clone()),
-        #[cfg(feature = "full")]
+        #[cfg(feature = "rivet")]
         LaunchMode::Cluster => modes::assemble_cluster(
             &config,
             &stores,
@@ -196,7 +196,7 @@ where
     if let Some(passthrough) = config.openai_passthrough.clone() {
         state = state.with_openai_passthrough(passthrough);
     }
-    #[cfg(feature = "full")]
+    #[cfg(feature = "telemetry")]
     let state = state.with_optional_telemetry(env.telemetry);
     let router = build_router(state);
 
@@ -242,7 +242,7 @@ where
         LaunchMode::Mini => {
             tracing::info!(addr = %bound, "peri-swarm mini gateway is listening");
         }
-        #[cfg(feature = "full")]
+        #[cfg(feature = "rivet")]
         LaunchMode::Cluster => {
             tracing::info!(
                 addr = %bound,
@@ -315,7 +315,7 @@ async fn acquire_process_lock(
 
 /// [Cluster] Resolve the engine token and probe an engine this process must not
 /// spawn. The token value is never logged.
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 async fn resolve_engine(
     config: &BootstrapConfig,
     mode: LaunchMode,
@@ -338,7 +338,7 @@ async fn resolve_engine(
 }
 
 /// Mini has no engine configuration to resolve or probe.
-#[cfg(not(feature = "full"))]
+#[cfg(not(feature = "rivet"))]
 async fn resolve_engine(config: &BootstrapConfig, mode: LaunchMode) -> Result<(), BootstrapError> {
     let _ = (config, mode);
     Ok(())
