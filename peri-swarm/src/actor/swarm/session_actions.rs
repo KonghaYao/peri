@@ -1,4 +1,4 @@
-//! Rivet 会话生命周期 action；编解码和公开 action 名保持在同一边界。
+//! Rivet 会话生命周期与只读 overlay action；编解码和公开 action 名保持在同一边界。
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use super::{envelope, ActionEnvelope, SwarmActor};
 use crate::domain::{EnvironmentKind, McpToolSpec, SessionDeleted, SessionView};
 use crate::service::{
-    CreateSessionCommand, CreateSessionResult, SessionCommands, SessionUpdateCommand,
+    CreateSessionCommand, CreateSessionResult, SessionCommands, SessionOverlay,
+    SessionUpdateCommand,
 };
 
 /// Create (or reopen) the session this actor hosts.
@@ -98,20 +99,12 @@ impl Handler<Create> for SwarmActor {
             defer_initial_turn: action.defer_initial_turn,
         };
         // A create may run an initial turn: hold the actor awake for the
-        // durable half (`design §6.3`). A deferred turn is registered below.
+        // durable half (`design §6.3`). A deferred turn is registered inside
+        // the executor's handoff before this action replies, so no pending work
+        // crosses the action envelope.
         let result = ctx.keep_awake(self.service.create_session(command)).await;
         match result {
-            Ok(mut result) => {
-                // A streamed create answered the action before its first turn;
-                // run that turn out-of-band, like `Submit`, so the gateway can
-                // construct the SSE response without waiting for it. The reply
-                // may still be followed immediately by the turn: `wait_until`
-                // starts it as soon as the action reply is sent (`design §4.3`).
-                if let Some(pending) = result.pending_initial.take() {
-                    self.schedule_turn(&ctx, pending);
-                }
-                Ok(envelope(Ok(result)))
-            }
+            Ok(result) => Ok(envelope(Ok(result))),
             Err(error) => Ok(envelope(Err(error))),
         }
     }
@@ -236,6 +229,43 @@ impl Handler<Delete> for SwarmActor {
             }
             Err(error) => Ok(envelope(Err(error))),
         }
+    }
+}
+
+/// Live approval/recovery snapshot for the `sessions.list` overlay.
+///
+/// The probe is a read: the actor never attaches a host to answer it, and a key
+/// without a live runtime answers an empty snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overlay {
+    pub logical_id: String,
+}
+
+impl rivetkit::Action for Overlay {
+    type Output = ActionEnvelope<SessionOverlay>;
+
+    const NAME: &'static str = "overlay";
+}
+
+impl Handler<Overlay> for SwarmActor {
+    async fn handle(
+        self: Arc<Self>,
+        _ctx: Ctx<Self>,
+        action: Overlay,
+    ) -> Result<ActionEnvelope<SessionOverlay>> {
+        let logical_id = match self.check_logical_id(&action.logical_id) {
+            Ok(logical_id) => logical_id,
+            Err(error) => return Ok(envelope(Err(error))),
+        };
+        // `None` (no live host) flattens to the empty snapshot so the wire
+        // payload has one shape; an empty snapshot changes no list row.
+        Ok(envelope(
+            self.service
+                .live_overlay(&logical_id)
+                .await
+                .map(Option::unwrap_or_default),
+        ))
     }
 }
 

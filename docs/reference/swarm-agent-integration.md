@@ -257,7 +257,9 @@ curl -fsS -X POST "$BASE/v1/agents/sessions" \
 `stream` 是 **`POST /v1/agents/sessions` 的请求体字段**（`peri-swarm/src/http/request.rs` 的
 `CreateSessionBody.stream`，缺省 `false`），不是 query 参数；把它拼成 URL 的 query 不会生效。
 请求体 `"stream": true` 时先建立订阅再调度首轮，响应固定为 `200 text/event-stream`
-（与是否新建无关）：
+（与是否新建无关）。预订阅失败发生在发送任何 SSE 头之前：网关返回 JSON `503`
+（`details.reason` 可能是 `subscription_budget_exhausted` 或上游原因），create 不会执行；
+客户端可以用原键重试。
 
 ```bash
 curl -N -X POST "$BASE/v1/agents/sessions" \
@@ -328,8 +330,11 @@ curl -N "$BASE/v1/agents/sessions/agent-demo-01/events?afterSeq=0" \
 是会话当前 `MAX(seq)`，不是本流已投递的位置（`peri-swarm/src/http/sse.rs` 的 `event_stream`
 心跳分支）。
 
-订阅落后于广播容量时，网关发一帧 `gap{fromSeq,toSeq}` 后**结束流**。`gap` 的范围是持久化行
-的上界，不精确对应丢失行数（未持久化的 delta 不占 `seq`）。客户端应使用已处理的最后一个
+订阅落后于广播容量时，网关发一帧 `gap{fromSeq,toSeq}` 后**结束流**。`gap` 可带
+`reason`：`lag`（本读者落后于广播容量）、`transport`（actor→gateway 传输中断或意外 EOF）、
+`host_gone`（宿主替换失败、休眠或销毁）、`deleted`（会话删除）、`capacity`（容量上限）；
+缺省按 `lag` 读取，旧客户端可忽略该字段。`gap` 的范围是持久化行的
+上界，不精确对应丢失行数（未持久化的 delta 不占 `seq`）。客户端应使用已处理的最后一个
 持久 item `seq` 重连补齐内容。turn 终态行会落库（`peri-swarm/src/actor/reader/turns.rs` 的
 `persist_terminal_turn`），但终态**帧**不作为 item 持久、也没有自己的 `seq` 可供补发：重连
 能否重发上一 turn 的终态取决于窗口与 `seed_for`（空窗口或窗口落在上一 turn 内才重发；窗口内
@@ -370,8 +375,10 @@ curl -sS -o /tmp/ack.json -w '%{http_code}\n' \
   同键异内容在写回执之前就以 `409 input_conflict` 失败。
 - 回执只证明**受理**：普通用户 turn 输入（`mode=turn`，非 steer、非 control）`inserted` 时，
   响应前已持久化收据、用户 item 和一行 `queued` turn 预留。
-  turn id 由输入键派生（`turn_input_<inputId>`），执行开始时 `begin_turn` 把**同一行**提升为
-  `in_progress`，不会出现第二行（`peri-swarm/src/actor/service/turns.rs` 的 `reserve_turn`、
+  turn id 由输入键派生（`turn_input_<inputId>`）。`commit.rs` 的 `CommitJob` 以收据 insert
+  为不可撤销提交点，随后写用户条目并 `swarm_reserve_turn`；执行开始时 `turn_job.rs` 在
+  `TurnGate` 准入内 `claim_turn`，把**同一行**提升为 `in_progress`，因此不会出现第二行
+  （`peri-swarm/src/actor/service/commit.rs`、`peri-swarm/src/actor/service/turn_job.rs`、
   `peri-swarm/src/actor/reader/turns.rs` 的 `begin_turn`）。因此 `202 inserted` 且预留已持久化时，
   `turns.list` 一定能看到这一行；预留写失败不会返回 `202`，而是 `503 queue_unavailable`（§9）。
   例外：`mode=steer` 且已有活 turn 时走 `handoff_steer`，只写收据与用户 item 并注入现有 turn，
@@ -380,7 +387,8 @@ curl -sS -o /tmp/ack.json -w '%{http_code}\n' \
 - 预留失败时把收据置 `failed` 是 best-effort（`note_input_state` 只记日志）：若收据写入也失败
   （整库不可用），收据停在 `accepted`，此时同键重放得到 `202 existing` 且 `turns.list` 没有这一行。
   该窗口只在首次 `202` 未返回时存在；遇到这种组合必须换新键
-  （`peri-swarm/src/actor/service/turns.rs` 的 `reserve_turn` / `note_input_state`）。
+  （`peri-swarm/src/actor/service/commit.rs` 的 `CommitJob` /
+  `peri-swarm/src/actor/service/turn_job.rs` 的 `note_input_state`）。
 - `202 existing` 只是同键重放：不新增 item/turn，也不执行。若首次受理的预留写失败，收据通常已置
   `failed`，同键重放**仍返回 `503 queue_unavailable`**（`details` 带
   `operation=replay_failed_input`、`inputId`、`receipt=failed`），`turns.list` 中没有这一行；
@@ -390,6 +398,11 @@ curl -sS -o /tmp/ack.json -w '%{http_code}\n' \
 - `202` 不表示模型已收到输入：turn 在后台执行，模型输出与终态从 SSE 或 `turns` 读取。
   收据状态随执行推进：受理 `accepted`、开始执行 `handed_off`、开始前失败 `failed`
   （`peri-swarm/src/domain/input.rs` 的 `InputState`）。
+- **执行权只在会话执行者**：Mini 的 HTTP 受理把 turn 交给进程内的 `LocalHandoff`；Cluster 的
+  `Submit` action 在收据、用户 item 与 turn 预留完成后返回“已移交”，`RivetHandoff` 在 action
+  reply 之后用 `wait_until` 执行 turn（`peri-swarm/src/actor/swarm.rs`）。网关侧没有可执行的
+  turn 句柄，`submit_input` 在 Cluster 也只返回回执；要等终态必须读 SSE，或用
+  `turns.retrieve` / `turns.list` 轮询（`peri-swarm/src/gateway/rivet_service.rs`）。
 - 接受后宿主崩溃（或预留后未开始执行）：turn 停在 `queued`，恢复（§7.3）把它置 `failed`。
 - 要观察本轮，**先开流再 POST**；`lastItemSeq` 已包含用户输入，不能用它开流补看本轮。
 - 可重试的**官方消息**必须在首次请求就带 `Idempotency-Key`，重试复用同一字节串。官方
@@ -414,6 +427,13 @@ curl -sS -X POST "$BASE/v1/agents/sessions/agent-demo-01/events" \
 
 取消只向已取得 slot 的 turn 投递；空闲时是 no-op。`202` 不证明执行已停止，也不保证工具调用
 已中断——以 `turn` 终态与后续 `turns.retrieve` 为准。
+
+控制命令由会话执行者的 `TurnGate` 裁决（`peri-swarm/src/actor/service/control.rs`）：
+cancel 在准入时绑定当时运行 turn 的 `requestId`，同键重放的取消仍只指向该目标；目标已离开
+slot 时不会命中后来的 turn。没有运行 slot 但存在已受理未启动的 turn 时，取消会在同一准入内
+把它标为 `cancelled`，runner 的 `claim_turn` 看到终态后直接退出，模型调用为 0。宿主替换后
+旧代的取消/审批目标随 gate 丢弃，迟到的控制命令不会再作用于新 turn：取消是 no-op，审批按
+`unknown_required_action` / `required_action_settled` 拒绝。
 
 ### 5.3 审批答复
 
@@ -890,6 +910,8 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 | --- | --- | --- |
 | 启动 | `peri-swarm --mini` | `docker compose up -d --build` |
 | 会话执行 | 本机 `AcpSwarmService`，无 Rivet | 网关 + Rivet actor |
+| 受理回执 | 进程内 `LocalHandoff` 登记后执行；`submit_input` 等终态 | actor action 返回“已移交”；`submit_input` 不等模型，终态走 SSE/`turns` |
+| 订阅 | 进程内 hub，预订阅失败返回 503 JSON | actor `/events` 转发；actor 流异常以 `gap(transport)` 结束 |
 | 状态库 | pgx 本地 PostgreSQL 18 | Compose `postgres`（会话库 + 状态库分离） |
 | 入口 | 网关自身 `127.0.0.1:8080` | nginx，默认 `${PERI_SWARM_PORT:-8080}` |
 | 沙箱 | `127.0.0.1:8081` | Compose 内网 `peri-sandbox:8081`，由 nginx 后的网关访问 |
@@ -1027,4 +1049,11 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
   [`peri-swarm/src/actor/reader/turns.rs`](../../peri-swarm/src/actor/reader/turns.rs)、
   [`peri-swarm/src/service/mod.rs`](../../peri-swarm/src/service/mod.rs)、
   [`peri-swarm/src/bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs)。
+- 受理提交、执行移交与控制归属：[`peri-swarm/src/actor/service/commit.rs`](../../peri-swarm/src/actor/service/commit.rs)、
+  [`peri-swarm/src/actor/service/handoff.rs`](../../peri-swarm/src/actor/service/handoff.rs)、
+  [`peri-swarm/src/actor/service/turn_job.rs`](../../peri-swarm/src/actor/service/turn_job.rs)、
+  [`peri-swarm/src/actor/service/control.rs`](../../peri-swarm/src/actor/service/control.rs)。
+- 事件订阅与 Rivet 转发：[`peri-swarm/src/actor/service/subscription.rs`](../../peri-swarm/src/actor/service/subscription.rs)、
+  [`peri-swarm/src/gateway/rivet_service.rs`](../../peri-swarm/src/gateway/rivet_service.rs)、
+  [`peri-swarm/src/stream.rs`](../../peri-swarm/src/stream.rs)。
 - 逐文件入口与测试套件：**[peri-swarm 代码索引](../code-index/peri-swarm.md)**。

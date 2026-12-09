@@ -26,7 +26,7 @@ use peri_swarm::domain::{
 use peri_swarm::http::{build_router, AppState};
 use peri_swarm::service::{
     CreateSessionCommand, InMemorySwarmService, ProductionSwarmService, ServiceConfig,
-    SessionCommands, SwarmService,
+    SessionCommands, SubscriptionStream, SwarmService,
 };
 use peri_swarm::store::{MemorySwarmStore, SwarmStore};
 use peri_swarm::vaults::model::{
@@ -819,7 +819,7 @@ fn terminal_session(event: &StreamEvent) -> Option<&OfficialSession> {
     }
 }
 
-async fn live_terminal(receiver: &mut broadcast::Receiver<StreamEvent>) -> OfficialSession {
+async fn live_terminal(receiver: &mut SubscriptionStream) -> OfficialSession {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let event = receiver.recv().await.expect("接收 live 事件");
@@ -878,7 +878,11 @@ async fn five_official_projections_agree_and_leave_ordinary_sessions_unchanged()
         assert_eq!(patch["vault_ids"], json!(ids));
 
         // 观察 fake 的官方终态，使用同一个已装配的持久会话，不为它分配第二个 root。
-        let (_, mut fake_live) = fake.open_stream(&logical(id)).await.into_parts();
+        let (_, mut fake_live) = fake
+            .open_stream(&logical(id))
+            .await
+            .expect("pre-subscribe")
+            .into_parts();
         fake.submit_input(&logical(id), user_input(InputMode::Turn))
             .await
             .expect("执行 fake turn");
@@ -888,7 +892,8 @@ async fn five_official_projections_agree_and_leave_ordinary_sessions_unchanged()
             "InMemorySwarmService::official_session"
         );
 
-        let (sender, mut live) = broadcast::channel(64);
+        let (sender, live) = broadcast::channel(64);
+        let mut live = SubscriptionStream::detached(live);
         let log = ItemLog::new(
             id,
             fixture.store.clone(),

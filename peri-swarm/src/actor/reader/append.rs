@@ -2,6 +2,9 @@ use super::*;
 
 impl ItemLog {
     pub(super) fn stage_item(&self, item: ProjectedItem, staged: &mut StagedItems) {
+        if self.is_retired() {
+            return;
+        }
         if let Some((key, message_id, text)) = stream_parts(&item) {
             let created_at = peri_time::now_utc_rfc3339();
             let (delta, official) = {
@@ -133,6 +136,10 @@ impl ItemLog {
             return;
         }
         let entries = std::mem::take(&mut staged.entries);
+        if self.is_retired() {
+            // 已退役代次的文本没有 durable 归属，也不得进入保留的 hub。
+            return;
+        }
         // Entry index of each durable item, in `items` order.
         let mut durable_entries = Vec::new();
         let mut items = Vec::new();
@@ -267,6 +274,14 @@ impl ItemLog {
     ) -> Result<(), SwarmError> {
         if items.is_empty() {
             return Ok(());
+        }
+        if self.is_retired() {
+            return Err(SwarmError::new(
+                ErrorKind::Unavailable,
+                ErrorCode::QueueUnavailable,
+                "the item log belongs to a retired host generation",
+            )
+            .with_details(json!({ "operation": "retired_item_log" })));
         }
         let created_at = peri_time::now_utc_rfc3339();
         let mut keys = Vec::with_capacity(items.len());
@@ -506,6 +521,10 @@ impl ItemLog {
     }
 
     pub(super) fn broadcast(&self, event: StreamEvent) {
+        if self.is_retired() {
+            // 旧代次的事件不得混入下一个宿主的订阅。
+            return;
+        }
         // No receivers is not an error: clients reload from `/items`.
         let _ = self.channel.send(event);
     }

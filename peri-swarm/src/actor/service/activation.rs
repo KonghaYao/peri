@@ -6,6 +6,8 @@
 //! 执行者在首个入口处完成一次；`open_stream` 仍然只注册通道，不读行、不激活。
 
 use super::*;
+use crate::domain::InputState;
+use serde_json::json;
 
 /// 一代执行者恢复出的只读事实。
 ///
@@ -108,6 +110,68 @@ impl AcpSwarmService {
             row: Some(row),
             last_item_seq,
         })
+    }
+    /// D5: fail accepted turns that no runner ever claimed.
+    ///
+    /// Called on the write entry points (`create`/`accept input`), not on reads:
+    /// a read-only process does not settle another process's queued row. The
+    /// scan is one bounded page; a longer backlog is settled by the next write.
+    pub(crate) async fn settle_unstarted_turns(&self, key: &LogicalId) -> Result<(), SwarmError> {
+        // Ownership proof: an unstarted turn can only be owned by a live host
+        // or a registered handoff in this process. Without either, the row is
+        // from a previous generation (D5).
+        if self.slot.lock().is_some() || self.tasks.active() > 0 || self.deferred_turns() > 0 {
+            return Ok(());
+        }
+        let Some(row) = self
+            .store
+            .swarm_get_session(key.as_str())
+            .await
+            .map_err(|error| store_failure("get_session", error))?
+        else {
+            return Ok(());
+        };
+        if is_vault_session(&row) {
+            return Ok(());
+        }
+        let turns = self
+            .store
+            .swarm_turn_page(
+                key.as_str(),
+                &crate::domain::TurnsWindow {
+                    order: crate::domain::ItemOrder::Desc,
+                    after: None,
+                    limit: 200,
+                },
+            )
+            .await
+            .map_err(|error| store_failure("turn_page", error))?;
+        for turn in turns
+            .into_iter()
+            .filter(|turn| turn.status == crate::domain::TurnStatus::Queued)
+        {
+            let mut failed = turn;
+            failed.status = crate::domain::TurnStatus::Failed;
+            failed.completed_at = Some(crate::domain::official::unix_now());
+            failed.error = Some(json!({
+                "code": "internal_error",
+                "message": crate::service::TurnSettlement::Interrupted.message(),
+            }));
+            if let Some(input_id) = failed.turn_id.strip_prefix("turn_input_") {
+                let _ = self
+                    .store
+                    .swarm_set_input_state(key.as_str(), input_id, InputState::Failed)
+                    .await;
+            }
+            if let Err(error) = self.store.swarm_upsert_turn(failed).await {
+                tracing::warn!(
+                    logical_id = key.as_str(),
+                    error = %error,
+                    "swarm could not fail an unstarted turn"
+                );
+            }
+        }
+        Ok(())
     }
 }
 

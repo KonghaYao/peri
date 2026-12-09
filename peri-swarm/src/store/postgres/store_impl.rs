@@ -13,7 +13,7 @@ use crate::domain::{InputState, ItemOrder, SessionsWindow, TurnStatus, TurnsWind
 use crate::store::{
     InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage, SwarmItemRow,
     SwarmSessionPatch, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
-    SwarmTurnUsageRow,
+    SwarmTurnUsageRow, TurnClaim, TurnReservation,
 };
 
 #[async_trait]
@@ -188,6 +188,19 @@ impl SwarmStore for SwarmStateStore {
 
     async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {
         self.upsert_turn(row).await
+    }
+
+    async fn swarm_reserve_turn(&self, row: SwarmTurnRow) -> Result<TurnReservation, StoreError> {
+        self.reserve_turn(row).await
+    }
+
+    async fn swarm_claim_turn(
+        &self,
+        logical_id: &str,
+        turn_id: &str,
+        started_at: i64,
+    ) -> Result<TurnClaim, StoreError> {
+        self.claim_turn(logical_id, turn_id, started_at).await
     }
 
     async fn swarm_record_turn_usage(

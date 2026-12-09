@@ -5,7 +5,23 @@ use super::*;
 use uuid::Uuid;
 
 impl AcpSwarmService {
+    /// Attach (or confirm) the live host for `logical_id`.
+    ///
+    /// A failure after a host replacement cannot guarantee a continuous
+    /// generation, so the hub ends with an explicit `host_gone` gap: the
+    /// subscriber reconnects from its last persisted `seq` instead of waiting
+    /// for a frame that can never arrive.
     pub async fn ensure_live(&self, logical_id: &LogicalId) -> Result<bool, SwarmError> {
+        match self.ensure_live_inner(logical_id).await {
+            Ok(live) => Ok(live),
+            Err(error) => {
+                self.end_hub(logical_id.as_str(), crate::domain::GapReason::HostGone);
+                Err(error)
+            }
+        }
+    }
+
+    async fn ensure_live_inner(&self, logical_id: &LogicalId) -> Result<bool, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
         let current = self.slot_for(logical_id);
         if current
@@ -52,8 +68,8 @@ impl AcpSwarmService {
             ItemLog::new(
                 logical_id.as_str(),
                 Arc::clone(&self.store),
-                hub.sender,
-                hub.tail,
+                hub.sender(),
+                hub.tail(),
             )
             .with_approval_declarations(&row.mcp_tools),
         );
@@ -146,6 +162,21 @@ impl AcpSwarmService {
     }
 
     pub async fn shutdown(&self, logical_id: &LogicalId) -> Option<ChildShutdown> {
+        self.stop_runtime(logical_id).await
+    }
+
+    /// 宿主替换：结算旧审批并退役旧日志，再停止宿主；hub 保留给下一代。
+    ///
+    /// 顺序是契约的一部分：审批结算行仍要经旧 `ItemLog` 写入，所以必须先
+    /// `invalidate_approvals` 再 `retire`；反过来结算行会被拒绝。
+    pub(super) async fn shutdown_for_replacement(
+        &self,
+        logical_id: &LogicalId,
+    ) -> Option<ChildShutdown> {
+        self.stop_runtime(logical_id).await
+    }
+
+    async fn stop_runtime(&self, logical_id: &LogicalId) -> Option<ChildShutdown> {
         if self.ensure_key(logical_id.as_str()).is_err() {
             return None;
         }
@@ -171,6 +202,8 @@ impl AcpSwarmService {
                 "swarm approval invalidation on shutdown was not persisted"
             );
         }
+        // 迟到的 reader 通知属于旧代次：退役后不得再写库或广播到保留的 hub。
+        runtime.log.retire();
         Some(runtime.child.shutdown().await)
     }
 
@@ -193,6 +226,7 @@ impl AcpSwarmService {
                     "swarm approval invalidation on shutdown was not persisted"
                 );
             }
+            runtime.log.retire();
             reports.push(runtime.child.shutdown().await);
         }
         reports
@@ -212,6 +246,17 @@ impl AcpSwarmService {
     /// Anything still open is settled as `host_exited`, so with a writable store
     /// a clean SIGTERM leaves no `running + in_progress` (#730).
     pub async fn shutdown_all_and_settle(&self, grace: Duration) -> Vec<ChildShutdown> {
+        // Close the accepted-but-still-running window first: a managed commit
+        // must finish its persistent writes, and a turn job must observe the
+        // host close, before the store is released.
+        let remaining = self.drain_tasks(grace).await;
+        if remaining > 0 {
+            tracing::warn!(
+                logical_id = self.key.as_ref().map_or("<standalone>", |key| key.as_str()),
+                remaining,
+                "swarm managed tasks did not finish within the shutdown grace"
+            );
+        }
         let deadline = tokio::time::Instant::now() + grace;
         let mut reports = self.shutdown_vault_hosts().await;
         let runtimes = self.take_ordinary_runtimes().await;
@@ -227,6 +272,8 @@ impl AcpSwarmService {
                     "swarm approval invalidation on shutdown was not persisted"
                 );
             }
+            // 进程要退出：旧代次的迟到通知不得写进即将关闭的 store。
+            runtime.log.retire();
         }
         for runtime in &runtimes {
             reports.push(runtime.child.shutdown().await);
@@ -234,7 +281,7 @@ impl AcpSwarmService {
         // Let the prompt tasks observe the closed transport and write their own
         // terminal; a timed-out turn is settled below instead of being lost.
         for runtime in &runtimes {
-            let mut slot = runtime.turn.subscribe();
+            let mut slot = runtime.gate.subscribe();
             if tokio::time::timeout_at(deadline, slot.wait_for(Option::is_none))
                 .await
                 .is_err()
@@ -425,8 +472,8 @@ impl AcpSwarmService {
             ItemLog::new(
                 request.logical_id.as_str(),
                 Arc::clone(&self.store),
-                hub.sender,
-                hub.tail,
+                hub.sender(),
+                hub.tail(),
             )
             .with_approval_declarations(request.mcp_tools),
         );
@@ -496,25 +543,22 @@ impl AcpSwarmService {
         // The initial input runs at most once: a persisted item means the
         // interrupted attempt already recorded it, so replaying it here would
         // duplicate the user message and its turn.
-        let mut pending_initial = None;
         if last_seq == 0 {
             if let Some(text) = command.initial_input.as_deref() {
-                pending_initial = self
-                    .accept_initial_input(
-                        &runtime,
-                        &command.logical_id,
-                        text,
-                        command.initial_input_id.as_deref(),
-                        command.defer_initial_turn,
-                    )
-                    .await?;
+                self.accept_initial_input(
+                    &runtime,
+                    &command.logical_id,
+                    text,
+                    command.initial_input_id.as_deref(),
+                    command.defer_initial_turn,
+                )
+                .await?;
             }
         }
         let session = self.view_by_id(&command.logical_id).await?;
         Ok(CreateSessionResult {
             session,
             created: false,
-            pending_initial,
         })
     }
 

@@ -5,24 +5,24 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use serde_json::json;
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 use uuid::Uuid;
 
 use super::official_items::item_page;
 use super::{
-    AcceptedInput, CreateSessionCommand, CreateSessionResult, EventSubscription, PendingTurn,
-    SessionUpdateCommand, SwarmService,
+    CreateSessionCommand, CreateSessionResult, EventSubscription, SessionUpdateCommand,
+    SubscriptionStream, SwarmService,
 };
 use crate::config::SwarmConfig;
 use crate::domain::official::{unix_from_rfc3339, unix_now};
 use crate::domain::{
     new_root_session_id, turn_id_for_item, ActorKey, AgentMetrics, Disposition, EnvironmentKind,
-    EnvironmentRef, ErrorCode, ErrorKind, EventCursor, InputKind, InputMode, InputOutcome,
-    InputState, InputSubmission, ItemKind, ItemPage, ItemSource, ItemView, ItemsWindow, LogicalId,
-    MetricsWindow, OfficialEvent, OfficialMessageItem, OfficialSession, OfficialSubagent,
-    OfficialTurn, SessionPage, SessionState, SessionStatus, SessionView, SessionsWindow,
-    StreamEvent, SubagentPage, SubagentsWindow, SwarmError, TurnEvent, TurnPage, TurnStatus,
-    TurnView, TurnsWindow,
+    EnvironmentRef, ErrorCode, ErrorKind, EventCursor, GapReason, InputKind, InputMode,
+    InputOutcome, InputState, InputSubmission, ItemKind, ItemPage, ItemSource, ItemView,
+    ItemsWindow, LogicalId, MetricsWindow, OfficialEvent, OfficialMessageItem, OfficialSession,
+    OfficialSubagent, OfficialTurn, SessionPage, SessionState, SessionStatus, SessionView,
+    SessionsWindow, StreamEvent, SubagentPage, SubagentsWindow, SwarmError, TurnEvent, TurnPage,
+    TurnStatus, TurnView, TurnsWindow,
 };
 use crate::store::{
     store_failure, InputPut, StoreError, SwarmInputRow, SwarmItemRow, SwarmSessionPatch,
@@ -34,8 +34,9 @@ mod service_ops;
 
 /// Deterministic fake turn policy. `Manual` leaves the turn `running` so tests
 /// can exercise `turn_in_progress` and steer paths without a real model.
-/// `Deferred` returns the pending turn from acceptance without executing it, so
-/// tests can observe the `202`-before-terminal boundary.
+/// `Deferred` records acceptance and leaves the turn unstarted; it exists only
+/// to observe the `202`-before-terminal boundary in the fake, never to expose
+/// execution to the caller (P3 D1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TurnPolicy {
     Immediate,
@@ -50,6 +51,8 @@ pub struct ServiceConfig {
     pub model: Option<String>,
     pub turn_policy: TurnPolicy,
     pub channel_capacity: usize,
+    /// 每会话活动订阅上限；测试可设小值观察预算。
+    pub max_subscriptions: usize,
 }
 
 impl Default for ServiceConfig {
@@ -58,6 +61,7 @@ impl Default for ServiceConfig {
             model: None,
             turn_policy: TurnPolicy::Immediate,
             channel_capacity: 256,
+            max_subscriptions: super::DEFAULT_MAX_SUBSCRIPTIONS,
         }
     }
 }
@@ -97,6 +101,8 @@ struct StreamHub {
     sender: broadcast::Sender<StreamEvent>,
     /// Session tail reported by SSE heartbeats; updated on every append.
     tail: Arc<AtomicU64>,
+    /// 删除时写入终止原因；订阅据此收到 `gap(deleted)` 而不是静默 EOF。
+    end: watch::Sender<Option<GapReason>>,
 }
 
 #[derive(Debug, Default)]
@@ -178,25 +184,22 @@ impl SwarmService for InMemorySwarmService {
                 )
                 .with_details(json!({ "field": "prompt_cache_options" })));
             }
-            let mut pending_initial = None;
             if let Some(text) = command.initial_input.as_deref() {
                 if row.state == SessionState::Running {
                     return Err(SwarmError::turn_in_progress());
                 }
-                pending_initial = self
-                    .accept_initial_turn(
-                        &command.logical_id,
-                        text,
-                        command.initial_input_id.as_deref(),
-                        command.defer_initial_turn,
-                    )
-                    .await?;
+                self.accept_initial_turn(
+                    &command.logical_id,
+                    text,
+                    command.initial_input_id.as_deref(),
+                    command.defer_initial_turn,
+                )
+                .await?;
             }
             let session = self.view_by_id(&command.logical_id).await?;
             return Ok(CreateSessionResult {
                 session,
                 created: false,
-                pending_initial,
             });
         }
 
@@ -256,22 +259,19 @@ impl SwarmService for InMemorySwarmService {
             Err(error) => return Err(store_failure("upsert_session", error)),
         }
 
-        let mut pending_initial = None;
         if let Some(text) = command.initial_input.as_deref() {
-            pending_initial = self
-                .accept_initial_turn(
-                    &command.logical_id,
-                    text,
-                    command.initial_input_id.as_deref(),
-                    command.defer_initial_turn,
-                )
-                .await?;
+            self.accept_initial_turn(
+                &command.logical_id,
+                text,
+                command.initial_input_id.as_deref(),
+                command.defer_initial_turn,
+            )
+            .await?;
         }
         let session = self.view_by_id(&command.logical_id).await?;
         Ok(CreateSessionResult {
             session,
             created: true,
-            pending_initial,
         })
     }
 
@@ -345,7 +345,10 @@ impl SwarmService for InMemorySwarmService {
             .map_err(|error| store_failure("delete_session", error))?;
         self.with_inner(|inner| {
             inner.turns.remove(logical_id.as_str());
-            inner.channels.remove(logical_id.as_str());
+            if let Some(hub) = inner.channels.remove(logical_id.as_str()) {
+                // 先写原因再丢 sender：订阅的终止帧带 `deleted`。
+                let _ = hub.end.send(Some(GapReason::Deleted));
+            }
         });
         Ok(())
     }
@@ -393,7 +396,7 @@ impl SwarmService for InMemorySwarmService {
         &self,
         logical_id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<AcceptedInput, SwarmError> {
+    ) -> Result<InputOutcome, SwarmError> {
         self.record(ServiceCall::SubmitInput(logical_id.as_str().to_owned()));
         self.require_session(logical_id).await?;
         if submission.is_empty() {
@@ -410,12 +413,12 @@ impl SwarmService for InMemorySwarmService {
         {
             if existing.fingerprint == fingerprint {
                 let last_item_seq = self.last_seq(logical_id).await?;
-                return Ok(AcceptedInput::settled(InputOutcome::new(
+                return Ok(InputOutcome::new(
                     input_id,
                     Disposition::Existing,
                     submission.mode,
                     last_item_seq,
-                )));
+                ));
             }
             return Err(SwarmError::input_conflict(&input_id));
         }
@@ -459,12 +462,12 @@ impl SwarmService for InMemorySwarmService {
                     return Err(SwarmError::input_conflict(&input_id));
                 }
                 let last_item_seq = self.last_seq(logical_id).await?;
-                return Ok(AcceptedInput::settled(InputOutcome::new(
+                return Ok(InputOutcome::new(
                     input_id,
                     Disposition::Existing,
                     submission.mode,
                     last_item_seq,
-                )));
+                ));
             }
             Err(error) => {
                 tracing::warn!(error = %error, "swarm input receipt write failed");
@@ -488,62 +491,55 @@ impl SwarmService for InMemorySwarmService {
         }
         if submission.kind == InputKind::Control || row.state == SessionState::Running {
             let last_item_seq = self.last_seq(logical_id).await?;
-            return Ok(AcceptedInput::settled(InputOutcome::new(
+            return Ok(InputOutcome::new(
                 input_id,
                 Disposition::Inserted,
                 submission.mode,
                 last_item_seq,
-            )));
+            ));
         }
 
         let Some(turn_id) = turn_id else {
             // A non-user input never opens a turn; the branch above returned it.
             let last_item_seq = self.last_seq(logical_id).await?;
-            return Ok(AcceptedInput::settled(InputOutcome::new(
+            return Ok(InputOutcome::new(
                 input_id,
                 Disposition::Inserted,
                 submission.mode,
                 last_item_seq,
-            )));
+            ));
         };
         // The deterministic fake completes the turn inside acceptance; its
         // HTTP response still reports `202` (there is no external model wait).
-        // `Deferred` returns the work instead, so a test can observe that the
-        // response does not wait for the terminal.
+        // `Deferred` records the opener and stops there: the fake never exposes
+        // an execution handle, it only mimics the accepted-not-started boundary.
         if self.config.turn_policy == TurnPolicy::Deferred {
             let last_item_seq = self.last_seq(logical_id).await?;
-            let pending_turn = PendingTurn {
-                logical_id: logical_id.clone(),
-                text: submission.effective_text(),
-                turn_id,
-                input_id: Some(input_id.clone()),
-                vault_hold: None,
-            };
-            return Ok(AcceptedInput {
-                outcome: InputOutcome::new(
-                    input_id,
-                    Disposition::Inserted,
-                    submission.mode,
-                    last_item_seq,
-                ),
-                pending_turn: Some(pending_turn),
-            });
+            return Ok(InputOutcome::new(
+                input_id,
+                Disposition::Inserted,
+                submission.mode,
+                last_item_seq,
+            ));
         }
         let seq = self
             .run_turn(logical_id, &submission.effective_text(), &turn_id)
             .await?;
-        Ok(AcceptedInput::settled(InputOutcome::new(
+        Ok(InputOutcome::new(
             input_id,
             Disposition::Inserted,
             submission.mode,
             seq,
-        )))
+        ))
     }
 
-    async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError> {
-        self.run_turn(&pending.logical_id, &pending.text, &pending.turn_id)
-            .await
-            .map(|_| ())
+    /// The fake executes inside `accept_input`; this entry is the same call.
+    async fn submit_input(
+        &self,
+        logical_id: &LogicalId,
+        submission: InputSubmission,
+    ) -> Result<InputOutcome, SwarmError> {
+        self.accept_input(logical_id, submission).await
     }
 
     async fn list_items(
@@ -568,23 +564,34 @@ impl SwarmService for InMemorySwarmService {
         self.record(ServiceCall::Subscribe(logical_id.as_str().to_owned()));
         self.require_session(logical_id).await?;
         let hub = self.hub_for(logical_id.as_str());
-        let live = hub.sender.subscribe();
+        let live = hub.register(self.config.max_subscriptions)?;
         let backlog = self.replay_after(logical_id, start).await?;
         hub.tail
             .fetch_max(self.last_seq(logical_id).await?, Ordering::Relaxed);
-        Ok(EventSubscription::new(backlog, live, hub.tail))
+        Ok(EventSubscription::starting_at(
+            backlog,
+            live,
+            hub.tail,
+            start.cursor().map_or(0, |cursor| cursor.value()),
+        ))
     }
 
-    async fn open_stream(&self, logical_id: &LogicalId) -> EventSubscription {
+    async fn open_stream(&self, logical_id: &LogicalId) -> Result<EventSubscription, SwarmError> {
         self.record(ServiceCall::OpenStream(logical_id.as_str().to_owned()));
         let hub = self.hub_for(logical_id.as_str());
+        // 预算在建会话之前就要生效：失败返回给 HTTP，而不是交出一个空流。
+        let live = hub.register(self.config.max_subscriptions)?;
         // Best effort: a new session has no items; an existing one may have
         // history from before this stream was opened (`stream:true` create).
         if let Ok(last_seq) = self.store.swarm_last_seq(logical_id.as_str()).await {
             hub.tail.fetch_max(last_seq, Ordering::Relaxed);
         }
-        let live = hub.sender.subscribe();
-        EventSubscription::new(Vec::new(), live, hub.tail)
+        Ok(EventSubscription::starting_at(
+            Vec::new(),
+            live,
+            hub.tail,
+            0,
+        ))
     }
 
     async fn respond_required_action(

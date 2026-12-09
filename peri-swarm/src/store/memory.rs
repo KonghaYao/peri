@@ -11,7 +11,7 @@ use crate::domain::{
 use super::{
     grouped_item_page, InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage,
     SwarmItemRow, SwarmSessionPatch, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
-    SwarmTurnUsageRow, MAX_BINDING_PAGE,
+    SwarmTurnUsageRow, TurnClaim, TurnReservation, MAX_BINDING_PAGE,
 };
 
 #[path = "memory_session_agent.rs"]
@@ -884,6 +884,46 @@ impl SwarmStore for MemorySwarmStore {
             .into_iter()
             .filter_map(|id| state.bindings.get(id).cloned())
             .collect())
+    }
+
+    async fn swarm_reserve_turn(&self, row: SwarmTurnRow) -> Result<TurnReservation, StoreError> {
+        #[cfg(test)]
+        self.check_turn_write(row.status)?;
+        let mut state = self.lock();
+        let turns = state.turns.entry(row.logical_id.clone()).or_default();
+        if let Some(((_, _), existing)) = turns
+            .iter()
+            .find(|((_, turn_id), _)| turn_id == &row.turn_id)
+        {
+            return Ok(TurnReservation::Existing(existing.status));
+        }
+        turns.insert((row.created_at, row.turn_id.clone()), row);
+        Ok(TurnReservation::Inserted)
+    }
+
+    async fn swarm_claim_turn(
+        &self,
+        logical_id: &str,
+        turn_id: &str,
+        started_at: i64,
+    ) -> Result<TurnClaim, StoreError> {
+        let mut state = self.lock();
+        let Some(turns) = state.turns.get_mut(logical_id) else {
+            return Ok(TurnClaim::Missing);
+        };
+        let Some(((_, _), row)) = turns.iter_mut().find(|((_, stored), _)| stored == turn_id)
+        else {
+            return Ok(TurnClaim::Missing);
+        };
+        match row.status {
+            TurnStatus::Queued => {
+                row.status = TurnStatus::InProgress;
+                row.started_at = Some(started_at);
+                Ok(TurnClaim::Claimed)
+            }
+            TurnStatus::InProgress | TurnStatus::Waiting => Ok(TurnClaim::AlreadyRunning),
+            status => Ok(TurnClaim::Finished(status)),
+        }
     }
 
     async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {

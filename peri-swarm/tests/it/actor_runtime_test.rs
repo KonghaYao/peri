@@ -35,7 +35,7 @@ use peri_swarm::domain::{
 };
 use peri_swarm::service::{
     CreateSessionCommand, ProductionSwarmService, SessionCommands, SessionUpdateCommand,
-    UpdateField,
+    SubscriptionStream, UpdateField,
 };
 use peri_swarm::store::{
     MemorySwarmStore, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
@@ -305,10 +305,7 @@ fn uuid(index: u64) -> String {
     format!("0192f0c5-0000-7000-8000-{:012}", index)
 }
 
-async fn next_event(
-    receiver: &mut broadcast::Receiver<StreamEvent>,
-    within: Duration,
-) -> Option<StreamEvent> {
+async fn next_event(receiver: &mut SubscriptionStream, within: Duration) -> Option<StreamEvent> {
     timeout(within, receiver.recv()).await.ok()?.ok()
 }
 
@@ -319,10 +316,7 @@ struct TurnEvents {
     terminal: Option<TurnEvent>,
 }
 
-async fn collect_until_terminal(
-    receiver: &mut broadcast::Receiver<StreamEvent>,
-    within: Duration,
-) -> TurnEvents {
+async fn collect_until_terminal(receiver: &mut SubscriptionStream, within: Duration) -> TurnEvents {
     let mut events = TurnEvents::default();
     let deadline = tokio::time::Instant::now() + within;
     while tokio::time::Instant::now() < deadline {
@@ -344,7 +338,7 @@ async fn collect_until_terminal(
                 }
             }
             StreamEvent::Gap { .. } => {}
-            StreamEvent::Official(_) => {}
+            StreamEvent::Official(_) | StreamEvent::Raw(_) => {}
         }
     }
     events
@@ -379,6 +373,9 @@ fn completed_text(events: &TurnEvents) -> Vec<(String, String)> {
 
 #[path = "actor_runtime/messaging.rs"]
 mod messaging;
+
+#[path = "swarm_p3_host_replacement_test.rs"]
+mod swarm_p3_host_replacement_test;
 
 // ── interrupted create: the row is written before the Peri session ─────────
 
@@ -528,6 +525,9 @@ mod creation;
 #[path = "actor_runtime/settlement.rs"]
 mod settlement;
 
+#[path = "swarm_p3_acceptance_test.rs"]
+mod swarm_p3_acceptance;
+
 /// The actor `GET /events` sequence for `POST /sessions?stream=true`:
 /// `open_stream` (no row yet) → `replay_after(Tail)` → `create_session` runs the
 /// first turn. The tail replay must not read the session row: doing so answered
@@ -559,7 +559,11 @@ async fn tail_subscription_before_the_row_keeps_the_first_turn() {
     assert_eq!(error.code(), ErrorCode::UnknownAgent);
 
     // The actor endpoint registers the live receiver before replaying.
-    let (_, mut live) = service.open_stream(&logical).await.into_parts();
+    let (_, mut live) = service
+        .open_stream(&logical)
+        .await
+        .expect("pre-subscribe")
+        .into_parts();
     let backlog = service
         .replay_after(&logical, EventCursor::Tail)
         .await

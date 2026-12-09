@@ -76,6 +76,7 @@ async fn an_attaching_registry_recovers_actors_started_by_the_spawning_registry(
     let (_, mut first_turn) = timeout(Duration::from_secs(20), service_a.open_stream(&logical))
         .await
         .expect("open_stream returns as soon as the actor sends headers")
+        .expect("pre-subscribe")
         .into_parts();
     let created = service_a
         .create_session(CreateSessionCommand {

@@ -13,18 +13,18 @@ use super::codec::{
     decode_turn, decode_turn_usage, encode,
 };
 use super::sql::{
-    binding_list_sql, CLOSE_OPEN_TURNS_SQL, DELETE_UNREFERENCED_BINDING_SQL,
+    binding_list_sql, CLAIM_TURN_SQL, CLOSE_OPEN_TURNS_SQL, DELETE_UNREFERENCED_BINDING_SQL,
     ENVIRONMENT_IN_USE_SQL, HAS_OPEN_TURN_SQL, INSERT_INPUT_SQL, LOCK_BINDING_SQL,
-    RECORD_TURN_USAGE_SQL, SELECT_BINDING_SQL, SELECT_INPUT_SQL, SELECT_SESSION_USAGE_TURNS_SQL,
-    SELECT_TURNS_ASC_AFTER_SQL, SELECT_TURNS_ASC_SQL, SELECT_TURNS_DESC_AFTER_SQL,
-    SELECT_TURNS_DESC_SQL, SELECT_TURN_SQL, SELECT_TURN_USAGE_WINDOW_SQL, UPDATE_INPUT_STATE_SQL,
-    UPSERT_BINDING_SQL, UPSERT_TURN_SQL,
+    RECORD_TURN_USAGE_SQL, RESERVE_TURN_SQL, SELECT_BINDING_SQL, SELECT_INPUT_SQL,
+    SELECT_SESSION_USAGE_TURNS_SQL, SELECT_TURNS_ASC_AFTER_SQL, SELECT_TURNS_ASC_SQL,
+    SELECT_TURNS_DESC_AFTER_SQL, SELECT_TURNS_DESC_SQL, SELECT_TURN_SQL,
+    SELECT_TURN_USAGE_WINDOW_SQL, UPDATE_INPUT_STATE_SQL, UPSERT_BINDING_SQL, UPSERT_TURN_SQL,
 };
 use super::{commit, SwarmStateStore};
 use crate::domain::{InputState, ItemOrder, TurnStatus, TurnsWindow};
 use crate::store::{
     InputPut, StoreError, SwarmBindingRow, SwarmInputRow, SwarmTurnRow, SwarmTurnUsageRow,
-    MAX_BINDING_PAGE,
+    TurnClaim, TurnReservation, MAX_BINDING_PAGE,
 };
 
 impl SwarmStateStore {
@@ -177,6 +177,64 @@ impl SwarmStateStore {
         match affected {
             1 => Ok(()),
             other => Err(unexplained("upsert_turn", other)),
+        }
+    }
+
+    pub(super) async fn reserve_turn(
+        &self,
+        row: SwarmTurnRow,
+    ) -> Result<TurnReservation, StoreError> {
+        let affected = within_budget(
+            "reserve_turn",
+            bind_turn(sqlx::query(RESERVE_TURN_SQL), &row)?.execute(self.pool()),
+        )
+        .await?
+        .rows_affected();
+        match affected {
+            1 => Ok(TurnReservation::Inserted),
+            0 => {
+                let existing = self
+                    .get_turn(&row.logical_id, &row.turn_id)
+                    .await?
+                    .ok_or_else(|| {
+                        StoreError::Unavailable(
+                            "reserve_turn: conflicting reservation is not readable".to_owned(),
+                        )
+                    })?;
+                Ok(TurnReservation::Existing(existing.status))
+            }
+            other => Err(unexplained("reserve_turn", other)),
+        }
+    }
+
+    pub(super) async fn claim_turn(
+        &self,
+        logical_id: &str,
+        turn_id: &str,
+        started_at: i64,
+    ) -> Result<TurnClaim, StoreError> {
+        let affected = within_budget(
+            "claim_turn",
+            sqlx::query(CLAIM_TURN_SQL)
+                .bind(logical_id.to_owned())
+                .bind(turn_id.to_owned())
+                .bind(started_at)
+                .execute(self.pool()),
+        )
+        .await?
+        .rows_affected();
+        match affected {
+            1 => Ok(TurnClaim::Claimed),
+            0 => match self.get_turn(logical_id, turn_id).await? {
+                None => Ok(TurnClaim::Missing),
+                Some(row) if row.status == TurnStatus::Queued => Err(StoreError::Unavailable(
+                    "claim_turn: the queued row was not claimed by its conditional update"
+                        .to_owned(),
+                )),
+                Some(row) if row.status.is_open() => Ok(TurnClaim::AlreadyRunning),
+                Some(row) => Ok(TurnClaim::Finished(row.status)),
+            },
+            other => Err(unexplained("claim_turn", other)),
         }
     }
 

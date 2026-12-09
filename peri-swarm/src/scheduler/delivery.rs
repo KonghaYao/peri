@@ -13,9 +13,9 @@
 //! applicability check and the snapshot freeze.
 //!
 //! [`DeliveryTargets`] is the narrow adapter over the public [`SwarmService`]
-//! boundary: create/retrieve/accept-input plus running a deferred turn. It adds
-//! no service method and no storage, and it lets the scheduler tests inject the
-//! failure classification without a second service implementation.
+//! boundary: create/retrieve/accept-input only. It adds no service method and
+//! no storage, holds no execution handle (P3 S1), and lets the scheduler tests
+//! inject the failure classification without a second service implementation.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -29,9 +29,7 @@ use crate::domain::{
     InvocationRow, LogicalId, SavedAgentSelection, SessionState, SkipReason, SwarmError,
     UpdateField,
 };
-use crate::service::{
-    AcceptedInput, CreateSessionCommand, CreateSessionResult, PendingTurn, SwarmService,
-};
+use crate::service::{CreateSessionCommand, CreateSessionResult, SwarmService};
 use crate::vaults::session::VaultIds;
 
 /// Outcome of one delivery attempt, before the terminal/retry decision.
@@ -53,9 +51,9 @@ pub(crate) enum DeliveryResult {
 
 /// The public service operations delivery needs.
 ///
-/// `create_session`/`accept_turn` spawn the deferred turn they receive: the
-/// invocation is `completed` once the session accepted the message, so the
-/// turn runs after that write instead of blocking the scheduler tick.
+/// `create_session`/`accept_turn` return once the target committed the message
+/// and handed the turn to its executor: the invocation is `completed` at that
+/// point, and the scheduler never holds an execution handle.
 #[async_trait]
 pub(crate) trait DeliveryTargets: Send + Sync {
     async fn create_session(&self, command: CreateSessionCommand) -> Result<String, SwarmError>;
@@ -70,12 +68,8 @@ pub(crate) trait DeliveryTargets: Send + Sync {
 #[async_trait]
 impl DeliveryTargets for Arc<dyn SwarmService> {
     async fn create_session(&self, command: CreateSessionCommand) -> Result<String, SwarmError> {
-        let mut result: CreateSessionResult = self.as_ref().create_session(command).await?;
-        let session_id = result.session.id.clone();
-        if let Some(pending) = result.pending_initial.take() {
-            spawn_pending(Arc::clone(self), pending);
-        }
-        Ok(session_id)
+        let result: CreateSessionResult = self.as_ref().create_session(command).await?;
+        Ok(result.session.id.clone())
     }
 
     async fn session_state(&self, logical_id: &LogicalId) -> Result<SessionState, SwarmError> {
@@ -87,25 +81,9 @@ impl DeliveryTargets for Arc<dyn SwarmService> {
         logical_id: &LogicalId,
         submission: InputSubmission,
     ) -> Result<(), SwarmError> {
-        let accepted: AcceptedInput = self.as_ref().accept_input(logical_id, submission).await?;
-        if let Some(pending) = accepted.pending_turn {
-            spawn_pending(Arc::clone(self), pending);
-        }
+        self.as_ref().accept_input(logical_id, submission).await?;
         Ok(())
     }
-}
-
-/// Run a deferred turn the service returned; its failure is visible in the
-/// session's items and never changes the invocation's `completed` state.
-fn spawn_pending(service: Arc<dyn SwarmService>, pending: PendingTurn) {
-    tokio::spawn(async move {
-        if let Err(error) = service.run_pending_turn(pending).await {
-            tracing::warn!(
-                error = %error,
-                "deferred automation turn failed; the session carries the terminal"
-            );
-        }
-    });
 }
 
 /// Deliver `invocation` to the target saved on `automation`.

@@ -76,8 +76,8 @@ fn derived_logical_id(invocation: &InvocationRow) -> LogicalId {
     LogicalId::derived_from_idempotency_key(&format!("automation-session:{}", invocation.id))
 }
 
-/// A deferred turn runs after the create write; wait for its terminal so a
-/// follow-up delivery attaches an idle session instead of `turn_in_progress`.
+/// A create with an initial input owns its first turn; wait for the terminal so
+/// a follow-up delivery attaches an idle session instead of `turn_in_progress`.
 async fn wait_idle(store: &MemorySwarmStore, logical_id: &str) {
     for _ in 0..400 {
         let state = store

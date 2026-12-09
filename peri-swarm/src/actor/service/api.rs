@@ -1,6 +1,7 @@
 //! Session actor 对 [`SessionCommands`] 的实现。
 
 use super::*;
+use crate::domain::GapReason;
 
 #[async_trait]
 impl SessionCommands for AcpSwarmService {
@@ -60,7 +61,7 @@ impl SessionCommands for AcpSwarmService {
         // the check and the update.
         let runtime = self.slot_for(logical_id);
         let _admission = match runtime.as_ref() {
-            Some(runtime) => Some(runtime.admission.lock().await),
+            Some(runtime) => Some(runtime.gate.admission().lock().await),
             None => None,
         };
         if let Some(error) = runtime
@@ -110,15 +111,16 @@ impl SessionCommands for AcpSwarmService {
             // `model` and `mcpServers` are fixed at `session/new`; keep the
             // stored row as the authority and let the next interaction
             // reattach with the new values. Keeping the old host would report a
-            // configuration the next turn does not use.
-            if let Some(shutdown) = self.shutdown(logical_id).await {
+            // configuration the next turn does not use. The hub is retained:
+            // subscribers follow the replacement unless the next attach fails
+            // or the session is removed (S3 gap semantics).
+            if let Some(shutdown) = self.shutdown_for_replacement(logical_id).await {
                 tracing::info!(
                     logical_id = logical_id.as_str(),
                     report = shutdown.report,
-                    "swarm host restarted after a session update"
+                    "swarm host replaced after a session update"
                 );
             }
-            self.clear_hub(logical_id.as_str());
         }
         // The final projection runs the read-side reconciliation, which needs
         // this session's admission itself. All mutation checks are done, so the
@@ -136,7 +138,7 @@ impl SessionCommands for AcpSwarmService {
         let row = self.require_row(logical_id).await?;
         let runtime = self.slot_for(logical_id);
         let _admission = match runtime.as_ref() {
-            Some(runtime) => Some(runtime.admission.lock().await),
+            Some(runtime) => Some(runtime.gate.admission().lock().await),
             None => None,
         };
         if let Some(error) = runtime
@@ -183,7 +185,8 @@ impl SessionCommands for AcpSwarmService {
                 "swarm host stopped by session delete"
             );
         }
-        self.clear_hub(logical_id.as_str());
+        // 订阅先收到明确的终止原因：删除后不得再等一个不会出现的帧。
+        self.end_hub(logical_id.as_str(), GapReason::Deleted);
         // A same-key rebuild is a new generation: it must not inherit this
         // generation's recovered row or its one-shot settlement decision.
         self.reset_activation().await;
@@ -310,9 +313,107 @@ impl SessionCommands for AcpSwarmService {
         &self,
         logical_id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<AcceptedInput, SwarmError> {
+    ) -> Result<InputOutcome, SwarmError> {
+        self.accept_input_with(logical_id, submission, false).await
+    }
+
+    async fn submit_input(
+        &self,
+        logical_id: &LogicalId,
+        submission: InputSubmission,
+    ) -> Result<InputOutcome, SwarmError> {
+        // Mini owns the host: wait for the turn terminal so a caller that uses
+        // the convenience entry observes the same outcome as a synchronous
+        // create. HTTP never uses this path (`POST /events` returns after the
+        // commit), and the Cluster command port keeps "return = handed off".
+        self.accept_input_with(logical_id, submission, true).await
+    }
+
+    async fn list_items(
+        &self,
+        logical_id: &LogicalId,
+        window: ItemsWindow,
+    ) -> Result<ItemPage, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
         self.activate().await?;
+        self.require_row(logical_id).await?;
+        if window.limit == 0 || window.limit > ItemsWindow::MAX_LIMIT {
+            return Err(SwarmError::invalid_query("limit must be within 1..=500"));
+        }
+        let last_item_seq = self.last_seq(logical_id).await?;
+        item_page(self.store.as_ref(), logical_id, window, last_item_seq).await
+    }
+
+    async fn subscribe(
+        &self,
+        logical_id: &LogicalId,
+        start: EventCursor,
+    ) -> Result<EventSubscription, SwarmError> {
+        // Register the receiver before replay; an unknown session fails before
+        // a stream generation is allocated.
+        self.open_subscription(logical_id, start, RegisterMode::Existing)
+            .await
+    }
+
+    async fn respond_required_action(
+        &self,
+        logical_id: &LogicalId,
+        request_id: &str,
+        decision: ApprovalDecision,
+        input_id: Option<String>,
+    ) -> Result<ApprovalReceipt, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
+        AcpSwarmService::respond_required_action(self, logical_id, request_id, decision, input_id)
+            .await
+    }
+
+    async fn open_stream(&self, logical_id: &LogicalId) -> Result<EventSubscription, SwarmError> {
+        // Pre-subscribe deliberately registers without reading a row or
+        // activating: `create_session` must not miss its first events, and a
+        // budget/key failure must be reported before the create runs.
+        self.open_subscription(logical_id, EventCursor::Tail, RegisterMode::PreSubscribe)
+            .await
+    }
+}
+
+/// 把 stop 失败的最后一个环境恢复成独立绑定，作为可重试状态。
+///
+/// 只改属主 sentinel：会话行已删除，身份字段必须保持原值，后续
+/// `DELETE /v1/agents/environments/{id}` 才能按同一个 sandbox 停止并清理。
+async fn retain_pending_environment(
+    store: &dyn crate::store::SwarmStore,
+    binding: Option<SwarmBindingRow>,
+    environment_id: &str,
+) -> bool {
+    let Some(mut binding) = binding.filter(|binding| binding.logical_env_id == environment_id)
+    else {
+        return false;
+    };
+    binding.logical_id.clear();
+    match store.swarm_put_binding(binding).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                environment_id,
+                error = %error,
+                "could not retain the environment binding after a failed sandbox stop"
+            );
+            false
+        }
+    }
+}
+
+impl AcpSwarmService {
+    async fn accept_input_with(
+        &self,
+        logical_id: &LogicalId,
+        submission: InputSubmission,
+        wait_terminal: bool,
+    ) -> Result<InputOutcome, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
+        self.settle_unstarted_turns(logical_id).await?;
         let row = self.require_row(logical_id).await?;
         if submission.is_empty() {
             return Err(SwarmError::empty_input());
@@ -323,8 +424,14 @@ impl SessionCommands for AcpSwarmService {
         // 幂等重放必须早于 `ensure_live`：接管中断会话会失败丢失的 turn，
         // 让一次重复受理产生持久化副作用（`actor_runtime_test` 的
         // `interrupted::*` 三条断言正是这个契约）。
-        if let Some(outcome) =
-            Self::existing_input(store, logical_id, &submission, &fingerprint).await?
+        if let Some(outcome) = Self::existing_input(
+            store,
+            logical_id,
+            &submission,
+            &fingerprint,
+            &self.inflight_commits,
+        )
+        .await?
         {
             // 已送达但宿主没在等待窗口内退出 slot 的取消：重放要重新下发，
             // 目标仍是受理时绑定的 turn（见 `accepted_cancels`）。
@@ -362,16 +469,14 @@ impl SessionCommands for AcpSwarmService {
             return Err(SwarmError::upstream_unavailable("session_resume_required"));
         }
         let mut admission = match &runtime {
-            Some(runtime) => Some(runtime.admission.lock().await),
+            Some(runtime) => Some(Arc::clone(runtime.gate.admission()).lock_owned().await),
             None => None,
         };
         if let Some(admitted) = &runtime {
             self.require_current_runtime(logical_id, admitted)?;
         }
         // 在 admission 内只读一次 slot；旧 turn 可以不取 admission 就清理 slot。
-        let admitted_slot = runtime
-            .as_ref()
-            .and_then(|runtime| runtime.turn.borrow().clone());
+        let admitted_slot = runtime.as_ref().and_then(|runtime| runtime.gate.slot());
         if submission.kind == InputKind::User {
             let runtime = runtime.as_ref().expect("user input attached a host");
             if let Some(slot) = admitted_slot
@@ -382,7 +487,8 @@ impl SessionCommands for AcpSwarmService {
                 #[cfg(test)]
                 runtime.steer_waiting.notify_one();
                 // 在调用方排队，不能让 spawn 调度重排取锁顺序。
-                let guard = Arc::clone(&runtime.steer).lock_owned().await;
+                let guard = Arc::clone(runtime.gate.steer()).lock_owned().await;
+                let activity = self.handoff.begin_activity();
                 let handle = {
                     let store = Arc::clone(&self.store);
                     let runtime = Arc::clone(runtime);
@@ -390,9 +496,12 @@ impl SessionCommands for AcpSwarmService {
                     let logical_id = logical_id.clone();
                     let fingerprint = fingerprint.clone();
                     let admitted_turn = slot.request_id.clone();
-                    tokio::spawn(async move {
-                        // 丢弃 JoinHandle 不会取消任务；guard 随任务保留至派发或回滚结束。
+                    let inflight = Arc::clone(&self.inflight_commits);
+                    // 登记到受管任务并持有活动凭证：调用方的 HTTP future 被
+                    // 丢弃时，已开始的 steer 仍完成派发或回滚。
+                    self.tasks.spawn(async move {
                         let _steer = guard;
+                        let _activity = activity;
                         Self::handoff_steer(
                             store.as_ref(),
                             &runtime,
@@ -400,11 +509,12 @@ impl SessionCommands for AcpSwarmService {
                             &logical_id,
                             &fingerprint,
                             &admitted_turn,
+                            &inflight,
                         )
                         .await
                     })
                 };
-                if let Some(accepted) = handle.await.map_err(|_| {
+                if let Some(outcome) = handle.await.map_err(|_| {
                     SwarmError::new(
                         ErrorKind::Unavailable,
                         ErrorCode::AgentError,
@@ -412,20 +522,32 @@ impl SessionCommands for AcpSwarmService {
                     )
                     .with_details(json!({ "operation": "steer_handoff" }))
                 })?? {
-                    return Ok(accepted);
+                    return Ok(outcome);
                 }
                 // NoTurn：任务已经释放 steer，回退必须重新获得普通 turn 的准入权。
-                admission = Some(runtime.admission.lock().await);
+                admission = Some(Arc::clone(runtime.gate.admission()).lock_owned().await);
                 self.require_current_runtime(logical_id, runtime)?;
                 if runtime.is_running() || runtime.log.has_open_turn() {
-                    return Self::existing_input(store, logical_id, &submission, &fingerprint)
-                        .await?
-                        .ok_or_else(SwarmError::turn_in_progress);
-                }
-            } else if admitted_slot.is_some() || runtime.log.has_open_turn() {
-                return Self::existing_input(store, logical_id, &submission, &fingerprint)
+                    return Self::existing_input(
+                        store,
+                        logical_id,
+                        &submission,
+                        &fingerprint,
+                        &self.inflight_commits,
+                    )
                     .await?
                     .ok_or_else(SwarmError::turn_in_progress);
+                }
+            } else if admitted_slot.is_some() || runtime.log.has_open_turn() {
+                return Self::existing_input(
+                    store,
+                    logical_id,
+                    &submission,
+                    &fingerprint,
+                    &self.inflight_commits,
+                )
+                .await?
+                .ok_or_else(SwarmError::turn_in_progress);
             }
         }
 
@@ -444,171 +566,47 @@ impl SessionCommands for AcpSwarmService {
             self.cancel_turn(logical_id, Some(target))
                 .await
                 .map_err(cancel_delivery_failure)?;
+        } else if cancel && runtime.is_some() {
+            // No running slot: the accepted-but-unstarted turn is the target.
+            // `cancel_turn(None)` closes its queued reservation as cancelled so
+            // the runner's `claim_turn` exits without prompting.
+            self.cancel_turn(logical_id, None)
+                .await
+                .map_err(cancel_delivery_failure)?;
         }
 
         let vault = runtime
             .as_ref()
             .filter(|_| submission.kind == InputKind::User)
-            .and_then(|runtime| runtime.vault.as_ref());
+            .and_then(|runtime| runtime.vault.clone());
         // A first submission may have completed while this one waited for admission.
         if vault.is_some() {
-            if let Some(accepted) =
-                Self::existing_input(store, logical_id, &submission, &fingerprint).await?
+            if let Some(outcome) = Self::existing_input(
+                store,
+                logical_id,
+                &submission,
+                &fingerprint,
+                &self.inflight_commits,
+            )
+            .await?
             {
-                return Ok(accepted);
+                return Ok(outcome);
             }
         }
-        let (disposition, vault_hold) =
-            Self::put_input(store, logical_id, &submission, &fingerprint, vault).await?;
-        if let Some(target) = cancel_target.as_deref() {
-            self.note_cancel_target(logical_id, &submission.input_id, target);
-        }
-        if disposition == Disposition::Existing {
-            drop(admission);
-            let outcome = Self::input_outcome(store, logical_id, &submission, disposition).await?;
-            return Ok(AcceptedInput::settled(outcome));
-        }
-        let pending_turn = if let Some(runtime) = runtime
-            .as_ref()
-            .filter(|_| submission.kind == InputKind::User)
-        {
-            let text = submission.effective_text();
-            let (_, item_id) = runtime
-                .log
-                .record_user_input(Some(&submission.input_id), &text)
-                .await?;
-            let turn_id = turn_id_for_item(&item_id);
-            debug_assert_eq!(
-                turn_id,
-                crate::domain::turn_id_for_input(&submission.input_id),
-                "the reservation and the user item must name the same turn"
-            );
-            // #731: the 202's promise must be a durable fact. The queued row is
-            // written before the response; `begin_turn` reuses this same row.
-            self.reserve_turn(runtime, &submission.input_id, &turn_id)
-                .await?;
-            Some(PendingTurn {
-                logical_id: logical_id.clone(),
-                text,
-                turn_id,
-                input_id: Some(submission.input_id.clone()),
-                vault_hold,
-            })
-        } else {
-            None
-        };
-        drop(admission);
-        let outcome = Self::input_outcome(store, logical_id, &submission, disposition).await?;
-        // 普通 turn 仍由调用方在 202 后运行，不能在受理时等待模型。
-        Ok(AcceptedInput {
-            outcome,
-            pending_turn,
+        // The receipt write is the commit point; the managed task owns every
+        // later step, so dropping this HTTP future cannot strand an accepted
+        // input between the receipt and its turn reservation.
+        self.run_commit(PreparedInput {
+            logical_id: logical_id.clone(),
+            submission,
+            fingerprint,
+            runtime,
+            admission,
+            vault,
+            cancel_target,
+            expose_input_id: true,
+            wait_terminal,
         })
-    }
-
-    async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError> {
-        self.ensure_key(pending.logical_id.as_str())?;
-        let runtime = self.runtime(&pending.logical_id)?;
-        self.run_turn(
-            &runtime,
-            &pending.text,
-            &pending.turn_id,
-            pending.input_id.as_deref(),
-            pending.vault_hold,
-        )
         .await
-    }
-
-    async fn list_items(
-        &self,
-        logical_id: &LogicalId,
-        window: ItemsWindow,
-    ) -> Result<ItemPage, SwarmError> {
-        self.ensure_key(logical_id.as_str())?;
-        self.activate().await?;
-        self.require_row(logical_id).await?;
-        if window.limit == 0 || window.limit > ItemsWindow::MAX_LIMIT {
-            return Err(SwarmError::invalid_query("limit must be within 1..=500"));
-        }
-        let last_item_seq = self.last_seq(logical_id).await?;
-        item_page(self.store.as_ref(), logical_id, window, last_item_seq).await
-    }
-
-    async fn subscribe(
-        &self,
-        logical_id: &LogicalId,
-        start: EventCursor,
-    ) -> Result<EventSubscription, SwarmError> {
-        self.ensure_key(logical_id.as_str())?;
-        self.activate().await?;
-        let (hub, live) = {
-            // Register while deletion is excluded. Unknown sessions should
-            // fail before a hub is allocated, even for a tail subscription.
-            let _attach = self.attach_lock.lock().await;
-            self.require_row(logical_id).await?;
-            let hub = self.hub_for(logical_id.as_str());
-            // A later host attachment uses the same hub. Subscribe before
-            // reading the replay window so concurrent appends can reach us.
-            let live = hub.sender.subscribe();
-            (hub, live)
-        };
-        let backlog = self.subscribe_backlog(logical_id, start).await?;
-        hub.tail
-            .fetch_max(self.last_seq(logical_id).await?, Ordering::Relaxed);
-        Ok(EventSubscription::new(backlog, live, hub.tail))
-    }
-
-    async fn respond_required_action(
-        &self,
-        logical_id: &LogicalId,
-        request_id: &str,
-        decision: ApprovalDecision,
-        input_id: Option<String>,
-    ) -> Result<ApprovalReceipt, SwarmError> {
-        self.ensure_key(logical_id.as_str())?;
-        self.activate().await?;
-        AcpSwarmService::respond_required_action(self, logical_id, request_id, decision, input_id)
-            .await
-    }
-
-    async fn open_stream(&self, logical_id: &LogicalId) -> EventSubscription {
-        // Pre-subscribe deliberately creates the key's entry without reading a
-        // row or activating: `create_session` must not miss its first events.
-        // A mismatched key cannot be reported here; the stream stays empty.
-        let hub = self.hub_for(logical_id.as_str());
-        // Best effort: a new session has no items; an existing one may have
-        // history from before this stream was opened (`stream:true` create).
-        if let Ok(last_seq) = self.store.swarm_last_seq(logical_id.as_str()).await {
-            hub.tail.fetch_max(last_seq, Ordering::Relaxed);
-        }
-        let live = hub.sender.subscribe();
-        EventSubscription::new(Vec::new(), live, hub.tail)
-    }
-}
-
-/// 把 stop 失败的最后一个环境恢复成独立绑定，作为可重试状态。
-///
-/// 只改属主 sentinel：会话行已删除，身份字段必须保持原值，后续
-/// `DELETE /v1/agents/environments/{id}` 才能按同一个 sandbox 停止并清理。
-async fn retain_pending_environment(
-    store: &dyn crate::store::SwarmStore,
-    binding: Option<SwarmBindingRow>,
-    environment_id: &str,
-) -> bool {
-    let Some(mut binding) = binding.filter(|binding| binding.logical_env_id == environment_id)
-    else {
-        return false;
-    };
-    binding.logical_id.clear();
-    match store.swarm_put_binding(binding).await {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::warn!(
-                environment_id,
-                error = %error,
-                "could not retain the environment binding after a failed sandbox stop"
-            );
-            false
-        }
     }
 }

@@ -1,17 +1,7 @@
 //! 输入收据、turn 准入和 ACP 派发。
 
 use super::*;
-
-/// `turn.error` of a reserved turn whose runner could not start. The receipt
-/// moves to `failed` at the same time, so the input is never reported as
-/// handed off.
-const TURN_NOT_STARTED_MESSAGE: &str = "the turn was accepted but could not start";
-
-/// Bounded attempts for the 202's turn reservation. The receipt and user item
-/// were just written, so a failure here is a transient store fault; retrying
-/// keeps the "queued row before 202" promise.
-const TURN_RESERVATION_ATTEMPTS: u32 = 3;
-const TURN_RESERVATION_BACKOFF: Duration = Duration::from_millis(50);
+use crate::domain::TurnStatus;
 
 impl AcpSwarmService {
     pub(super) async fn existing_input(
@@ -19,7 +9,8 @@ impl AcpSwarmService {
         logical_id: &LogicalId,
         submission: &InputSubmission,
         fingerprint: &str,
-    ) -> Result<Option<AcceptedInput>, SwarmError> {
+        inflight: &parking_lot::Mutex<std::collections::HashSet<String>>,
+    ) -> Result<Option<InputOutcome>, SwarmError> {
         let input_id = &submission.input_id;
         let Some(existing) = store
             .swarm_get_input(logical_id.as_str(), input_id)
@@ -34,9 +25,39 @@ impl AcpSwarmService {
         if existing.state == InputState::Failed {
             return Err(Self::failed_input_replay(input_id));
         }
+        if existing.state == InputState::Accepted
+            && submission.kind == InputKind::User
+            && submission.mode == InputMode::Turn
+            && !super::commit::is_inflight(inflight, logical_id.as_str(), input_id)
+        {
+            // The commit that wrote this receipt is gone (another process or a
+            // crash before the item/reservation). D5: never replay it; make the
+            // spent key explicit and require a new one.
+            let turn_id = crate::domain::turn_id_for_input(input_id);
+            match store
+                .swarm_get_turn(logical_id.as_str(), &turn_id)
+                .await
+                .map_err(|error| store_failure("get_turn", error))?
+            {
+                Some(row) if row.status.is_open() => {}
+                Some(row) if row.status == TurnStatus::Failed => {
+                    let _ = store
+                        .swarm_set_input_state(logical_id.as_str(), input_id, InputState::Failed)
+                        .await;
+                    return Err(Self::failed_input_replay(input_id));
+                }
+                Some(_) => {}
+                None => {
+                    let _ = store
+                        .swarm_set_input_state(logical_id.as_str(), input_id, InputState::Failed)
+                        .await;
+                    return Err(Self::failed_input_replay(input_id));
+                }
+            }
+        }
         let outcome =
             Self::input_outcome(store, logical_id, submission, Disposition::Existing).await?;
-        Ok(Some(AcceptedInput::settled(outcome)))
+        Ok(Some(outcome))
     }
 
     /// `503` for a same-key replay of a receipt whose turn never ran.
@@ -109,328 +130,14 @@ impl AcpSwarmService {
         ))
     }
 
-    /// Persist the queued turn reservation that backs the `202`.
+    /// Persist the create's initial input through the same commit as
+    /// `POST /events`.
     ///
-    /// The row is keyed by the same `(logicalId, turn_input_<inputId>)` that
-    /// [`Self::run_turn`] later opens, so `begin_turn` reuses it (one row, not
-    /// two). A crash before execution therefore leaves a visible `queued` row
-    /// that recovery settles as `failed`, instead of an accepted input with no
-    /// trace at all (#731).
-    pub(super) async fn reserve_turn(
-        &self,
-        runtime: &SessionRuntime,
-        input_id: &str,
-        turn_id: &str,
-    ) -> Result<(), SwarmError> {
-        let row = SwarmTurnRow {
-            logical_id: runtime.log.logical_id().to_owned(),
-            turn_id: turn_id.to_owned(),
-            status: crate::domain::TurnStatus::Queued,
-            created_at: runtime
-                .log
-                .pending_turn_created_at()
-                .unwrap_or_else(crate::domain::official::unix_now),
-            started_at: None,
-            completed_at: None,
-            error: None,
-            usage: None,
-            subagent_id: None,
-        };
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            match self.store.swarm_upsert_turn(row.clone()).await {
-                Ok(()) => return Ok(()),
-                Err(error) if attempt < TURN_RESERVATION_ATTEMPTS => {
-                    tracing::warn!(
-                        event = "swarm_turn_reservation_retry",
-                        logical_id = row.logical_id,
-                        input_id,
-                        turn_id,
-                        attempt,
-                        error = %error,
-                        "swarm turn reservation failed; retrying"
-                    );
-                    tokio::time::sleep(TURN_RESERVATION_BACKOFF * attempt).await;
-                }
-                Err(error) => {
-                    tracing::error!(
-                        event = "swarm_turn_reservation_failed",
-                        logical_id = row.logical_id,
-                        input_id,
-                        turn_id,
-                        attempts = TURN_RESERVATION_ATTEMPTS,
-                        error = %error,
-                        "swarm turn reservation could not be persisted; the input is recorded as failed"
-                    );
-                    runtime.log.abandon_pending_turn(turn_id);
-                    self.note_input_state(runtime, Some(input_id), InputState::Failed)
-                        .await;
-                    return Err(SwarmError::new(
-                        ErrorKind::Unavailable,
-                        ErrorCode::QueueUnavailable,
-                        "the turn reservation could not be persisted; this input is recorded as failed and must be resubmitted with a new key",
-                    )
-                    .with_details(json!({
-                        "operation": "reserve_turn",
-                        "inputId": input_id,
-                        "receipt": "failed",
-                    })));
-                }
-            }
-        }
-    }
-
-    /// Advance one receipt, logging a store failure instead of failing the turn.
-    ///
-    /// The turn row is the authoritative execution fact; a receipt projection
-    /// that could not follow must not abort a prompt that is otherwise durable.
-    async fn note_input_state(
-        &self,
-        runtime: &SessionRuntime,
-        input_id: Option<&str>,
-        state: InputState,
-    ) {
-        let Some(input_id) = input_id else {
-            return;
-        };
-        let logical_id = runtime.log.logical_id();
-        match self
-            .store
-            .swarm_set_input_state(logical_id, input_id, state)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => tracing::debug!(
-                logical_id,
-                input_id,
-                state = state.as_str(),
-                "swarm input receipt disappeared before its state could advance"
-            ),
-            Err(error) => tracing::warn!(
-                logical_id,
-                input_id,
-                state = state.as_str(),
-                error = %error,
-                "swarm input receipt state was not persisted"
-            ),
-        }
-    }
-
-    pub(super) async fn run_turn(
-        &self,
-        runtime: &Arc<SessionRuntime>,
-        text: &str,
-        turn_id: &str,
-        input_id: Option<&str>,
-        vault_hold: Option<Arc<VaultHold>>,
-    ) -> Result<(), SwarmError> {
-        if !runtime.owns_vault_hold(vault_hold.as_deref()) {
-            // The hold that acceptance used is gone, so this runner can never
-            // start. Close the queued reservation and the receipt here: Vault
-            // sessions are skipped by the startup scan and the read-side
-            // reconciliation, so nothing else would ever settle them.
-            runtime
-                .log
-                .fail_unstarted_turn(turn_id, TURN_NOT_STARTED_MESSAGE)
-                .await;
-            self.note_input_state(runtime, input_id, InputState::Failed)
-                .await;
-            return Err(crate::actor::vault_mount::runtime_unavailable());
-        }
-        let _vault_hold = vault_hold;
-        let request_id = Uuid::now_v7().to_string();
-        let started_at = peri_time::now_utc_rfc3339();
-        {
-            let _admission = runtime.admission.lock().await;
-            if runtime.is_running() {
-                // Acceptance reserved this turn; a competing owner means it can
-                // never start, so close the reservation instead of leaving an
-                // open row behind.
-                runtime
-                    .log
-                    .fail_unstarted_turn(turn_id, TURN_NOT_STARTED_MESSAGE)
-                    .await;
-                self.note_input_state(runtime, input_id, InputState::Failed)
-                    .await;
-                return Err(SwarmError::turn_in_progress());
-            }
-            runtime.turn.send_replace(Some(TurnSlot {
-                request_id: request_id.clone(),
-                started_at,
-                steer_holds: Vec::new(),
-            }));
-        }
-        // From here on the lease is the only writer of the slot terminal.
-        let mut lease = TurnLease {
-            runtime: Arc::clone(runtime),
-            request_id: request_id.clone(),
-            turn_id: turn_id.to_owned(),
-            finished: false,
-        };
-        if let Err(error) = runtime.log.begin_turn(&request_id, turn_id).await {
-            // Execution cannot start, so the reservation written at acceptance
-            // must not stay open for a stream that can never terminate it.
-            runtime
-                .log
-                .fail_unstarted_turn(turn_id, TURN_NOT_STARTED_MESSAGE)
-                .await;
-            self.note_input_state(runtime, input_id, InputState::Failed)
-                .await;
-            lease.finished = true;
-            return Err(error);
-        }
-        // The receipt now names its execution: later failures belong to the
-        // turn terminal, not to the input.
-        self.note_input_state(runtime, input_id, InputState::HandedOff)
-            .await;
-        let result = tokio::select! {
-            biased;
-            _ = self.actor_stop.cancelled() => {
-                runtime.child.close_admission();
-                runtime.log.interrupt_turn(&request_id, turn_id).await?;
-                Err(SwarmError::upstream_unavailable("turn_interrupted"))
-            }
-            _ = runtime.wait_vault_loss() => {
-                let (error, outcome) = vault_sessions::vault_turn_failure();
-                let _ = runtime.child.shutdown().await;
-                runtime.log.finish_turn(&request_id, outcome).await;
-                Err(error)
-            }
-            result = async {
-                let result = Self::prompt_turn(runtime, text, &request_id).await;
-                // prompt 的兜底可能把终态留给 steer；slot 和 actor 保活不能先释放。
-                runtime.log.await_turn_closed(&request_id).await;
-                result
-            } => result,
-        };
-        lease.finished = true;
-        result
-    }
-
-    pub(super) async fn prompt_turn(
-        runtime: &Arc<SessionRuntime>,
-        text: &str,
-        request_id: &str,
-    ) -> Result<(), SwarmError> {
-        match runtime.child.prompt(text, request_id).await {
-            Ok(reply) => {
-                let steered = runtime.log.steer_pending();
-                // A steer cancels this attempt on purpose and the host continues
-                // the turn as a queued run; that run owns the terminal now, so
-                // the turn slot stays occupied until it reports one.
-                if steered
-                    && !runtime
-                        .log
-                        .wait_turn_closed(request_id, STEER_CONTINUATION_TIMEOUT)
-                        .await
-                {
-                    tracing::warn!(
-                        logical_id = %runtime.log.logical_id(),
-                        request_id = %request_id,
-                        "steer continuation reported no terminal; closing the turn"
-                    );
-                    // A steered attempt that was cancelled reports no stop
-                    // reason; leaving the turn open would reject every later
-                    // input with `turn_in_progress`, so close it the same way
-                    // the unsteered timeout does.
-                    let outcome = match reply.stop_reason.clone() {
-                        Some(stop_reason) => TurnOutcome::Completed(stop_reason),
-                        None => TurnOutcome::Failed {
-                            code: -32603,
-                            message: "steer continuation reported no terminal".to_owned(),
-                        },
-                    };
-                    // Arm the detached closer before the first
-                    // `finish_turn().await`: if `settle` is dropped with this
-                    // future, the turn still has a closer. The task waits for a
-                    // continuation terminal first and only force-closes after
-                    // its grace.
-                    arm_deferred_close(runtime, request_id, outcome.clone());
-                    runtime.log.finish_turn(request_id, outcome).await;
-                } else if !steered {
-                    // The prompt reply is **not** the turn terminal:
-                    // `peri/agent_event_done`, ingested in item order, is.
-                    // Closing on the reply flushed live streams as
-                    // `complete:true` while the session's items were still
-                    // queued, then discarded the real terminal as late and left
-                    // the session `in_progress` forever. Wait for the reader's
-                    // terminal; only a lost one trips the safety net.
-                    tracing::debug!(
-                        logical_id = %runtime.log.logical_id(),
-                        request_id = %request_id,
-                        stop_reason = ?reply.stop_reason,
-                        pending_tasks = reply.pending_tasks,
-                        "session/prompt replied; waiting for the turn terminal"
-                    );
-                    if !runtime
-                        .log
-                        .wait_turn_closed(request_id, ATTEMPT_REPLY_TERMINAL_TIMEOUT)
-                        .await
-                    {
-                        tracing::warn!(
-                            logical_id = %runtime.log.logical_id(),
-                            request_id = %request_id,
-                            "agent turn reported no terminal"
-                        );
-                        let outcome = TurnOutcome::Failed {
-                            code: -32603,
-                            message: "agent turn reported no terminal".to_owned(),
-                        };
-                        // Arm before the cancellable close, same as the steer
-                        // path above.
-                        arm_deferred_close(runtime, request_id, outcome.clone());
-                        runtime.log.finish_turn(request_id, outcome).await;
-                    }
-                }
-                if reply.pending_tasks > 0 {
-                    tracing::debug!(
-                        logical_id = %runtime.log.logical_id(),
-                        pending_tasks = reply.pending_tasks,
-                        "swarm turn finished with pending background tasks"
-                    );
-                }
-                Ok(())
-            }
-            Err(error) => {
-                if runtime.vault.is_some() {
-                    let (failure, outcome) = vault_sessions::vault_turn_failure();
-                    runtime.log.finish_turn(request_id, outcome).await;
-                    return Err(failure);
-                }
-                let (code, message) = match &error {
-                    ChildError::Rpc { code, message } => (*code, message.clone()),
-                    ChildError::ProviderUnavailable(_) => (
-                        -32603,
-                        "no LLM provider is configured for this deployment".to_owned(),
-                    ),
-                    ChildError::Local(_) => (-32603, "agent runtime failed locally".to_owned()),
-                    ChildError::Closed => (-32603, "agent transport is closed".to_owned()),
-                };
-                let outcome = TurnOutcome::Failed { code, message };
-                // Arm before the cancellable close: a steer may defer this
-                // terminal, and dropping the prompt future must not drop the
-                // only closer of the turn.
-                arm_deferred_close(runtime, request_id, outcome.clone());
-                runtime.log.finish_turn(request_id, outcome).await;
-                Err(child_error(error))
-            }
-        }
-    }
-
-    /// Persist the create's initial input and either run it or defer it.
-    ///
-    /// The user item is written exactly once in both modes. A deferred turn
-    /// carries the `turn_id` derived from that item, so running it later opens
-    /// the same turn the synchronous path would and cannot duplicate the input.
-    ///
-    /// Admission follows [`Self::accept_input`] and happens **before** the user
-    /// item is recorded: a running turn, or a turn accepted earlier that has not
-    /// started yet, owns the session. Recording the initial input there would
-    /// append an opener whose turn can never start (`run_turn` reports
-    /// `turn_in_progress`), leaving a stray user item and no terminal on a
-    /// streamed create. The in-memory fake answers `409` in the same situation
-    /// (`design §4.3`).
+    /// Every first turn gets a receipt: an explicit `initial_input_id` keeps the
+    /// caller key, otherwise the internal `initial:<rootSessionId>` key is used
+    /// and its `inputId` is not written into the public user item (D2). The
+    /// deterministic item id makes a replay look up the same turn, so a crash
+    /// after the receipt can never append a second opener.
     pub(super) async fn accept_initial_input(
         &self,
         runtime: &Arc<SessionRuntime>,
@@ -438,10 +145,12 @@ impl AcpSwarmService {
         text: &str,
         input_id: Option<&str>,
         defer: bool,
-    ) -> Result<Option<PendingTurn>, SwarmError> {
+    ) -> Result<(), SwarmError> {
+        self.activate().await?;
+        self.settle_unstarted_turns(logical_id).await?;
         runtime.ready_for_input().await?;
-        let (item_id, vault_hold) = {
-            let _admission = runtime.admission.lock().await;
+        let prepared = {
+            let admission = Arc::clone(runtime.gate.admission()).lock_owned().await;
             // Same rule as `accept_input`: a running turn owns the session.
             if runtime.is_running() {
                 return Err(SwarmError::turn_in_progress());
@@ -452,62 +161,36 @@ impl AcpSwarmService {
                 return Err(SwarmError::turn_in_progress());
             }
             self.require_current_runtime(logical_id, runtime)?;
-            // A vault session without a caller key keeps the internal receipt
-            // keyed by its persisted root, so a reattached create replays once.
-            let key = input_id.map(str::to_owned).or_else(|| {
-                runtime
-                    .vault
-                    .is_some()
-                    .then(|| format!("initial:{}", runtime.child.session_id()))
-            });
-            match key {
-                Some(key) => {
-                    let submission = crate::vaults::session::initial_submission(&key, text);
-                    let fingerprint = submission.fingerprint();
-                    if Self::existing_input(
-                        self.store.as_ref(),
-                        logical_id,
-                        &submission,
-                        &fingerprint,
-                    )
-                    .await?
-                    .is_some()
-                    {
-                        return Ok(None);
-                    }
-                    let (disposition, hold) = Self::put_input(
-                        self.store.as_ref(),
-                        logical_id,
-                        &submission,
-                        &fingerprint,
-                        runtime.vault.as_ref(),
-                    )
-                    .await?;
-                    if disposition == Disposition::Existing {
-                        return Ok(None);
-                    }
-                    let (_, item_id) = runtime
-                        .log
-                        .record_user_input(Some(&submission.input_id), text)
-                        .await?;
-                    (item_id, hold)
-                }
-                None => (runtime.log.record_user_input(None, text).await?.1, None),
+            let key = input_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("initial:{}", runtime.child.session_id()));
+            let submission = crate::vaults::session::initial_submission(&key, text);
+            let fingerprint = submission.fingerprint();
+            if Self::existing_input(
+                self.store.as_ref(),
+                logical_id,
+                &submission,
+                &fingerprint,
+                &self.inflight_commits,
+            )
+            .await?
+            .is_some()
+            {
+                return Ok(());
+            }
+            PreparedInput {
+                logical_id: logical_id.clone(),
+                submission,
+                fingerprint,
+                runtime: Some(Arc::clone(runtime)),
+                admission: Some(admission),
+                vault: runtime.vault.clone(),
+                cancel_target: None,
+                expose_input_id: input_id.is_some(),
+                wait_terminal: !defer,
             }
         };
-        let turn_id = turn_id_for_item(&item_id);
-        if defer {
-            return Ok(Some(PendingTurn {
-                logical_id: logical_id.clone(),
-                text: text.to_owned(),
-                turn_id,
-                input_id: input_id.map(str::to_owned),
-                vault_hold,
-            }));
-        }
-        self.run_turn(runtime, text, &turn_id, input_id, vault_hold)
-            .await?;
-        Ok(None)
+        self.run_commit(prepared).await.map(|_| ())
     }
 
     /// 在调用方交出的 guard 内检查幂等、预留 generation 并派发。
@@ -519,11 +202,12 @@ impl AcpSwarmService {
         logical_id: &LogicalId,
         fingerprint: &str,
         admitted_turn: &str,
-    ) -> Result<Option<AcceptedInput>, SwarmError> {
-        if let Some(accepted) =
-            Self::existing_input(store, logical_id, submission, fingerprint).await?
+        inflight: &parking_lot::Mutex<std::collections::HashSet<String>>,
+    ) -> Result<Option<InputOutcome>, SwarmError> {
+        if let Some(outcome) =
+            Self::existing_input(store, logical_id, submission, fingerprint, inflight).await?
         {
-            return Ok(Some(accepted));
+            return Ok(Some(outcome));
         }
 
         // 先预留，才能阻止被 dispatch 取消的原 attempt 提前关闭 turn。
@@ -545,7 +229,7 @@ impl AcpSwarmService {
             // 必须在释放 guard 前回滚，避免下一次派发的 run 认领错误的 generation。
             runtime.log.abandon_steer(epoch).await;
         }
-        result.map(|outcome| Some(AcceptedInput::settled(outcome)))
+        result.map(Some)
     }
 
     pub(super) async fn persist_and_dispatch_steer(
@@ -638,6 +322,10 @@ impl AcpSwarmService {
         let runtime = self
             .slot_for(logical_id)
             .ok_or_else(|| SwarmError::required_action_settled(request_id, "actor_lost"))?;
+        // 审批属于产生它的宿主代次：旧 runtime 已被替换时不得把答案送进新
+        // log 的 turn；新 log 也不会认识旧 request id。
+        self.require_current_runtime(logical_id, &runtime)
+            .map_err(|_| SwarmError::required_action_settled(request_id, "actor_lost"))?;
         match runtime
             .log
             .claim_approval(request_id, input_id.clone())
@@ -704,7 +392,11 @@ impl AcpSwarmService {
     /// `expected`), and wait for it to leave the slot.
     ///
     /// `expected = Some(request_id)` makes a stale cancel a no-op: it does not
-    /// reach the host and therefore cannot stop a later turn.
+    /// reach the host and therefore cannot stop a later turn. With no running
+    /// slot and no expected target, the accepted-but-unstarted turn is closed
+    /// as `cancelled` under the same gate admission `claim_turn` uses, so a
+    /// queued runner either claims first or observes `Finished(Cancelled)` and
+    /// never prompts.
     pub async fn cancel_turn(
         &self,
         logical_id: &LogicalId,
@@ -713,10 +405,15 @@ impl AcpSwarmService {
         self.ensure_key(logical_id.as_str())?;
         let runtime = self.runtime(logical_id)?;
         let active = {
-            let _admission = runtime.admission.lock().await;
-            let receiver = runtime.turn.subscribe();
-            let Some(slot) = receiver.borrow().clone() else {
-                // Nothing is running: a late cancel is accepted as a no-op.
+            let _admission = runtime.gate.admission().lock().await;
+            let Some(slot) = runtime.gate.slot() else {
+                // A cancel bound to an older target must not touch a different
+                // accepted turn.
+                if expected.is_none() {
+                    if let Some(turn_id) = runtime.log.accepted_turn_id() {
+                        runtime.log.cancel_unstarted_turn(&turn_id).await;
+                    }
+                }
                 return Ok(());
             };
             if expected.is_some_and(|expected| expected != slot.request_id) {
@@ -732,17 +429,11 @@ impl AcpSwarmService {
         // Wait for *this* turn to leave the slot. A new turn cannot occupy it
         // before that happens, and the predicate also releases us if the slot
         // was already taken by a newer turn.
-        let mut receiver = runtime.turn.subscribe();
-        let waited = tokio::time::timeout(
-            cancel_settle_wait(),
-            receiver.wait_for(|slot| {
-                slot.as_ref()
-                    .map(|slot| slot.request_id.as_str())
-                    .is_none_or(|running| running != active.as_str())
-            }),
-        )
-        .await;
-        if waited.is_err() {
+        if !runtime
+            .gate
+            .wait_closed(&active, cancel_settle_wait())
+            .await
+        {
             tracing::warn!(
                 logical_id = logical_id.as_str(),
                 request_id = %active,
@@ -759,16 +450,6 @@ impl AcpSwarmService {
     /// host left it, a retry is an `existing` no-op and cannot reach a later
     /// turn. The map is in-memory by design — a new actor has no host to
     /// re-notify. One executor serves one key, so `inputId` alone is unique.
-    pub(super) fn note_cancel_target(&self, logical_id: &LogicalId, input_id: &str, target: &str) {
-        let live = self.live_slot_request(logical_id).as_deref() == Some(target);
-        let mut cancels = self.accepted_cancels.lock();
-        if live {
-            cancels.insert(input_id.to_owned(), target.to_owned());
-        } else {
-            cancels.remove(input_id);
-        }
-    }
-
     /// Re-deliver a cancel that was accepted but did not stop its turn.
     ///
     /// Only the turn bound at acceptance is targeted, so a retry cannot cancel
@@ -778,26 +459,22 @@ impl AcpSwarmService {
         logical_id: &LogicalId,
         input_id: &str,
     ) -> Result<(), SwarmError> {
-        let Some(target) = self.accepted_cancels.lock().get(input_id).cloned() else {
+        let Some(runtime) = self.slot_for(logical_id) else {
             return Ok(());
         };
-        if self.live_slot_request(logical_id).as_deref() != Some(target.as_str()) {
-            self.accepted_cancels.lock().remove(input_id);
+        let Some(target) = runtime.gate.cancel_target(input_id) else {
+            return Ok(());
+        };
+        if !runtime.gate.is_current(&target) {
+            runtime.gate.forget_cancel(input_id);
             return Ok(());
         }
         self.cancel_turn(logical_id, Some(&target))
             .await
             .map_err(cancel_redelivery_failure)?;
-        if self.live_slot_request(logical_id).as_deref() != Some(target.as_str()) {
-            self.accepted_cancels.lock().remove(input_id);
+        if !runtime.gate.is_current(&target) {
+            runtime.gate.forget_cancel(input_id);
         }
         Ok(())
-    }
-
-    /// The request id currently holding the turn slot, if a live runtime has one.
-    pub(super) fn live_slot_request(&self, logical_id: &LogicalId) -> Option<String> {
-        let runtime = self.slot_for(logical_id)?;
-        let slot = runtime.turn.borrow().clone();
-        slot.map(|slot| slot.request_id)
     }
 }

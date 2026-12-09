@@ -165,16 +165,17 @@ impl SessionCommands for LocalSessionDirectory {
         &self,
         id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<AcceptedInput, SwarmError> {
+    ) -> Result<InputOutcome, SwarmError> {
         self.executor(id).accept_input(id, submission).await
     }
 
-    /// The executor that accepted the turn runs it: dispatch by the turn's own
-    /// key, never by a directory-wide queue.
-    async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError> {
-        self.executor(&pending.logical_id)
-            .run_pending_turn(pending)
-            .await
+    /// Mini owns the host: the convenience entry waits for the turn terminal.
+    async fn submit_input(
+        &self,
+        id: &LogicalId,
+        submission: InputSubmission,
+    ) -> Result<InputOutcome, SwarmError> {
+        self.executor(id).submit_input(id, submission).await
     }
 
     async fn respond_required_action(
@@ -198,7 +199,7 @@ impl SessionCommands for LocalSessionDirectory {
     }
 
     /// Pre-subscribe registers the key before its session exists.
-    async fn open_stream(&self, id: &LogicalId) -> EventSubscription {
+    async fn open_stream(&self, id: &LogicalId) -> Result<EventSubscription, SwarmError> {
         self.executor(id).open_stream(id).await
     }
 

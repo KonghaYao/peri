@@ -662,28 +662,22 @@ async fn accepted_input_returns_202_before_the_turn_runs() {
         "acceptance persists the receipt and user item but not the reply: {value}"
     );
 
-    // The turn runs out of band after the response; its assistant frame becomes
-    // visible without the POST ever carrying the terminal.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let (_, _, page) = send(
-            &router,
-            Method::GET,
-            "/v1/agents/sessions/agent-01/items",
-            None,
-            Some(TOKEN),
-            &[],
-        )
-        .await;
-        if page["lastItemSeq"] == json!(2) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the deferred turn did not run: {page}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    // The fake's `Deferred` policy records acceptance and stops: the port no
+    // longer exposes execution work to the HTTP layer (P3 D1).
+    let (_, _, page) = send(
+        &router,
+        Method::GET,
+        "/v1/agents/sessions/agent-01/items",
+        None,
+        Some(TOKEN),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        page["lastItemSeq"],
+        json!(1),
+        "no assistant item without an executor: {page}"
+    );
 }
 
 #[tokio::test]

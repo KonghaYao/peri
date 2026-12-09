@@ -9,19 +9,20 @@ async fn deferred_create_returns_before_the_first_turn_executes() {
     let service = AcpSwarmService::new(
         Arc::new(MemorySwarmStore::new()),
         service_config(&base_url, &tmp),
-    );
+    )
+    .defer_turn_execution();
     let logical = LogicalId::parse("agent-create-defer").expect("logical id");
-    let (_, mut live) = service.open_stream(&logical).await.into_parts();
+    let (_, mut live) = service
+        .open_stream(&logical)
+        .await
+        .expect("pre-subscribe")
+        .into_parts();
 
     let mut command = create_command(&logical, &cwd, Some("hello"));
     command.defer_initial_turn = true;
     let created = service.create_session(command).await.expect("create");
     assert!(created.created);
-    let pending = created
-        .pending_initial
-        .clone()
-        .expect("the first turn is deferred");
-    assert_eq!(pending.text, "hello");
+    assert_eq!(service.deferred_turns(), 1, "the first turn is deferred");
     assert_eq!(
         created.session.state,
         SessionState::Running,
@@ -37,8 +38,9 @@ async fn deferred_create_returns_before_the_first_turn_executes() {
     assert_eq!(before[0].0, 1, "only the user item is persisted");
 
     service
-        .run_pending_turn(pending)
+        .run_next_turn()
         .await
+        .expect("a queued first turn")
         .expect("run the deferred first turn");
     wait_idle(&service, &logical).await;
     assert_eq!(stub.main_calls(), 1, "one turn request after the response");
@@ -84,17 +86,22 @@ async fn deferred_first_turn_emits_the_official_frames_in_sdk_order() {
     let service = AcpSwarmService::new(
         Arc::new(MemorySwarmStore::new()),
         service_config(&base_url, &tmp),
-    );
+    )
+    .defer_turn_execution();
     let logical = LogicalId::parse("agent-create-official").expect("logical id");
-    let (_, mut live) = service.open_stream(&logical).await.into_parts();
+    let (_, mut live) = service
+        .open_stream(&logical)
+        .await
+        .expect("pre-subscribe")
+        .into_parts();
 
     let mut command = create_command(&logical, &cwd, Some("hello"));
     command.defer_initial_turn = true;
-    let created = service.create_session(command).await.expect("create");
-    let pending = created.pending_initial.expect("the first turn is deferred");
+    service.create_session(command).await.expect("create");
     service
-        .run_pending_turn(pending)
+        .run_next_turn()
         .await
+        .expect("a queued first turn")
         .expect("run the deferred first turn");
 
     // The subscription predates the session row, so it observes the whole
@@ -229,17 +236,22 @@ async fn replay_matches_live_frames() {
     let service = AcpSwarmService::new(
         Arc::new(MemorySwarmStore::new()),
         service_config(&base_url, &tmp),
-    );
+    )
+    .defer_turn_execution();
     let logical = LogicalId::parse("agent-replay-live").expect("logical id");
-    let (_, mut live) = service.open_stream(&logical).await.into_parts();
+    let (_, mut live) = service
+        .open_stream(&logical)
+        .await
+        .expect("pre-subscribe")
+        .into_parts();
 
     let mut command = create_command(&logical, &cwd, Some("hello replay"));
     command.defer_initial_turn = true;
-    let created = service.create_session(command).await.expect("create");
-    let pending = created.pending_initial.expect("the first turn is deferred");
+    service.create_session(command).await.expect("create");
     service
-        .run_pending_turn(pending)
+        .run_next_turn()
         .await
+        .expect("a queued first turn")
         .expect("run the deferred first turn");
 
     let mut live_items = Vec::new();
@@ -265,7 +277,7 @@ async fn replay_matches_live_frames() {
             }
             StreamEvent::Official(event) => live_official.push(event),
             // Custom turn frames have no persisted counterpart.
-            StreamEvent::Turn(_) | StreamEvent::Gap { .. } => {}
+            StreamEvent::Turn(_) | StreamEvent::Gap { .. } | StreamEvent::Raw(_) => {}
         }
     }
     assert!(
@@ -342,16 +354,18 @@ async fn reconnect_mid_turn_gets_final_row_once() {
     stub.set_chunk_gap(2_000);
     let tmp = tempfile::tempdir().expect("tempdir");
     let cwd = tmp.path().to_path_buf();
-    let service = Arc::new(AcpSwarmService::new(
-        Arc::new(MemorySwarmStore::new()),
-        service_config(&base_url, &tmp),
-    ));
+    let service = Arc::new(
+        AcpSwarmService::new(
+            Arc::new(MemorySwarmStore::new()),
+            service_config(&base_url, &tmp),
+        )
+        .defer_turn_execution(),
+    );
     let logical = LogicalId::parse("agent-reconnect-mid-turn").expect("logical id");
 
     let mut command = create_command(&logical, &cwd, Some("hello mid turn"));
     command.defer_initial_turn = true;
-    let created = service.create_session(command).await.expect("create");
-    let pending = created.pending_initial.expect("the first turn is deferred");
+    service.create_session(command).await.expect("create");
     let admitted = items_of(&service, &logical).await;
     assert_eq!(
         admitted.len(),
@@ -366,7 +380,7 @@ async fn reconnect_mid_turn_gets_final_row_once() {
         .expect("live subscription")
         .into_parts();
     let runner = Arc::clone(&service);
-    let turn = tokio::spawn(async move { runner.run_pending_turn(pending).await });
+    let turn = tokio::spawn(async move { runner.run_next_turn().await.expect("a queued turn") });
     assert!(
         wait_for_main_calls(&stub, 1, Duration::from_secs(10)).await,
         "the turn reaches the model"

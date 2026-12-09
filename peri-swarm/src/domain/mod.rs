@@ -63,7 +63,7 @@ pub use environment_template::{
     ENVIRONMENT_TEMPLATE_DELETED_OBJECT, ENVIRONMENT_TEMPLATE_OBJECT,
 };
 pub use error::{ErrorCode, ErrorKind, SwarmError};
-pub use event::{StreamEvent, TurnEvent, TurnFailure};
+pub use event::{GapReason, RawFrame, StreamEvent, TurnEvent, TurnFailure};
 pub use identity::{new_root_session_id, ActorKey, LogicalId};
 pub use input::{
     ContentBlock, Disposition, InputKind, InputMode, InputOutcome, InputState, InputSubmission,

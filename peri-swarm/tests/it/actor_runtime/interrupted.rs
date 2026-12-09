@@ -37,7 +37,7 @@ async fn exercise_interrupted_entry(durable_work: bool) {
     let cfg = service_config(&base_url, &tmp);
     let store = Arc::new(MemorySwarmStore::new());
     let logical = LogicalId::parse("interrupted").expect("logical id");
-    let first = AcpSwarmService::new(store.clone(), cfg.clone());
+    let first = AcpSwarmService::new(store.clone(), cfg.clone()).defer_turn_execution();
     let created = first
         .create_session(create_command(&logical, tmp.path(), None))
         .await
@@ -48,8 +48,11 @@ async fn exercise_interrupted_entry(durable_work: bool) {
         InputMode::Turn,
         "original side-effecting request",
     );
-    let accepted = first.accept_input(&logical, opener.clone()).await.unwrap();
-    let old_turn = accepted.pending_turn.unwrap().turn_id;
+    first
+        .accept_input(&logical, opener.clone())
+        .await
+        .expect("accept the opener");
+    let old_turn = format!("turn_input_{}", uuid(94));
     first.shutdown_all().await;
     // The external process-kill verifier covers the actual crash. Here we set
     // both owners' records as they would be after prompt admission.
@@ -108,7 +111,7 @@ async fn exercise_interrupted_entry(durable_work: bool) {
     owner.shutdown().await.unwrap();
     drop(resources);
 
-    let next = AcpSwarmService::new(store.clone(), cfg);
+    let next = AcpSwarmService::new(store.clone(), cfg).defer_turn_execution();
     assert!(replay_terminals(&next, &logical, EventCursor::START)
         .await
         .is_empty());
@@ -140,7 +143,6 @@ async fn exercise_interrupted_entry(durable_work: bool) {
             next.accept_input(&logical, opener.clone())
                 .await
                 .unwrap()
-                .outcome
                 .disposition,
             Disposition::Existing
         );
@@ -158,15 +160,18 @@ async fn exercise_interrupted_entry(durable_work: bool) {
         .await
         .unwrap()
         .is_none());
-    let retry = next
-        .create_session(create_command(
-            &logical,
-            tmp.path(),
-            Some("original side-effecting request"),
-        ))
-        .await
-        .unwrap();
-    assert!(retry.pending_initial.is_none());
+    next.create_session(create_command(
+        &logical,
+        tmp.path(),
+        Some("original side-effecting request"),
+    ))
+    .await
+    .expect("the retried create attaches");
+    assert_eq!(
+        next.deferred_turns(),
+        0,
+        "a persisted user item means the create records no second turn"
+    );
     assert!(!next.is_live(&logical));
     assert_eq!(stub.main_calls(), 0);
 
@@ -175,12 +180,13 @@ async fn exercise_interrupted_entry(durable_work: bool) {
         next.accept_input(&logical, input.clone()),
         next.accept_input(&logical, input)
     );
-    let receipts = [a.unwrap(), b.unwrap()];
-    let mut pending = receipts
-        .into_iter()
-        .filter_map(|accepted| accepted.pending_turn);
-    let new_turn = pending.next().expect("one new turn");
-    assert!(pending.next().is_none(), "concurrent retry duplicated turn");
+    a.expect("first concurrent retry");
+    b.expect("second concurrent retry");
+    assert_eq!(
+        next.deferred_turns(),
+        1,
+        "concurrent retries must open exactly one turn"
+    );
     let failed = next.get_turn(&logical, &old_turn).await.unwrap();
     assert_eq!(failed.status, "failed");
     assert_eq!(failed.error.unwrap()["code"], json!("internal_error"));
@@ -195,8 +201,11 @@ async fn exercise_interrupted_entry(durable_work: bool) {
             .iter()
             .any(|s| s.contains("previously queued result")));
     }
-    let new_id = new_turn.turn_id.clone();
-    next.run_pending_turn(new_turn).await.unwrap();
+    let new_id = format!("turn_input_{}", uuid(96));
+    next.run_next_turn()
+        .await
+        .expect("a queued turn")
+        .expect("the fresh prompt runs");
     // session/prompt 可能先于终态通知返回，终态从调用方看是异步的；与既有
     // `wait_turn` 契约一致，等待 completed 落盘后再断言。
     wait_turn(&next, &logical, &new_id, "completed").await;
@@ -250,11 +259,10 @@ async fn crash_after_user_item_keeps_initial_input_once() {
     let store = Arc::new(MemorySwarmStore::new());
     let logical = LogicalId::parse("interrupted-initial").expect("logical id");
 
-    let first = AcpSwarmService::new(store.clone(), cfg.clone());
+    let first = AcpSwarmService::new(store.clone(), cfg.clone()).defer_turn_execution();
     let mut command = create_command(&logical, tmp.path(), Some("side-effecting initial input"));
     command.defer_initial_turn = true;
-    let created = first.create_session(command).await.expect("create");
-    let deferred = created.pending_initial.expect("the turn is deferred");
+    first.create_session(command).await.expect("create");
     // The durable half of the create ran; the prompt never reached the model.
     let admitted = items_of(&first, &logical).await;
     assert_eq!(
@@ -264,7 +272,6 @@ async fn crash_after_user_item_keeps_initial_input_once() {
     );
     assert_eq!(admitted[0].0, 1);
     assert_eq!(stub.main_calls(), 0, "no turn was executed");
-    drop(deferred);
     first.shutdown_all().await;
 
     // A crash before the create replied leaves the row `Creating`.
@@ -278,17 +285,17 @@ async fn crash_after_user_item_keeps_initial_input_once() {
         .await
         .expect("rewrite the interrupted row");
 
-    let next = AcpSwarmService::new(store.clone(), cfg);
-    let retried = next
-        .create_session(create_command(
-            &logical,
-            tmp.path(),
-            Some("side-effecting initial input"),
-        ))
-        .await
-        .expect("recover the interrupted create");
-    assert!(
-        retried.pending_initial.is_none(),
+    let next = AcpSwarmService::new(store.clone(), cfg).defer_turn_execution();
+    next.create_session(create_command(
+        &logical,
+        tmp.path(),
+        Some("side-effecting initial input"),
+    ))
+    .await
+    .expect("recover the interrupted create");
+    assert_eq!(
+        next.deferred_turns(),
+        0,
         "a persisted user item means the initial input is already recorded"
     );
     assert_eq!(
@@ -318,15 +325,18 @@ async fn interrupted_same_key_replay_is_a_tombstone_until_a_fresh_key() {
     let cfg = service_config(&base_url, &tmp);
     let store = Arc::new(MemorySwarmStore::new());
     let logical = LogicalId::parse("interrupted-tombstone").expect("logical id");
-    let first = AcpSwarmService::new(store.clone(), cfg.clone());
+    let first = AcpSwarmService::new(store.clone(), cfg.clone()).defer_turn_execution();
     first
         .create_session(create_command(&logical, tmp.path(), None))
         .await
         .expect("create");
     let opener_id = uuid(110);
     let opener = user_input(&opener_id, InputMode::Turn, "original request");
-    let accepted = first.accept_input(&logical, opener.clone()).await.unwrap();
-    let old_turn = accepted.pending_turn.unwrap().turn_id;
+    first
+        .accept_input(&logical, opener.clone())
+        .await
+        .expect("accept the opener");
+    let old_turn = format!("turn_input_{}", uuid(110));
     first.shutdown_all().await;
 
     // The durable half a killed host leaves: the turn opened, the session is
@@ -355,7 +365,7 @@ async fn interrupted_same_key_replay_is_a_tombstone_until_a_fresh_key() {
         .await
         .unwrap();
 
-    let next = AcpSwarmService::new(store.clone(), cfg);
+    let next = AcpSwarmService::new(store.clone(), cfg).defer_turn_execution();
     let before = next.get_session(&logical).await.expect("session view");
     assert_eq!(before.status, SessionStatus::InProgress);
     assert_eq!(before.state, SessionState::Running);
@@ -366,9 +376,10 @@ async fn interrupted_same_key_replay_is_a_tombstone_until_a_fresh_key() {
 
     for _ in 0..2 {
         let replay = next.accept_input(&logical, opener.clone()).await.unwrap();
-        assert_eq!(replay.outcome.disposition, Disposition::Existing);
-        assert!(
-            replay.pending_turn.is_none(),
+        assert_eq!(replay.disposition, Disposition::Existing);
+        assert_eq!(
+            next.deferred_turns(),
+            0,
             "a same-key replay must not schedule a turn"
         );
     }
@@ -400,9 +411,11 @@ async fn interrupted_same_key_replay_is_a_tombstone_until_a_fresh_key() {
         )
         .await
         .expect("fresh input recovers the session");
-    let new_turn = fresh.pending_turn.expect("a new turn");
-    assert_eq!(new_turn.turn_id, format!("turn_input_{fresh_id}"));
-    next.run_pending_turn(new_turn).await.unwrap();
+    assert_eq!(fresh.disposition, Disposition::Inserted);
+    next.run_next_turn()
+        .await
+        .expect("a queued turn")
+        .expect("the fresh prompt runs");
     wait_turn(
         &next,
         &logical,
@@ -434,7 +447,8 @@ async fn recovery_associates_inputs_with_turn_and_item_identities() {
     let (base_url, stub) = start_stub().await;
     let tmp = tempfile::tempdir().expect("workspace");
     let cfg = service_config(&base_url, &tmp);
-    let service = AcpSwarmService::new(Arc::new(MemorySwarmStore::new()), cfg);
+    let service =
+        AcpSwarmService::new(Arc::new(MemorySwarmStore::new()), cfg).defer_turn_execution();
     let logical = LogicalId::parse("recovery-association").expect("logical id");
 
     let metadata: std::collections::BTreeMap<String, String> = [
@@ -456,8 +470,8 @@ async fn recovery_associates_inputs_with_turn_and_item_identities() {
         )
         .await
         .expect("accept input");
-    let pending = accepted.pending_turn.expect("a turn");
-    assert_eq!(pending.turn_id, format!("turn_input_{input_id}"));
+    assert_eq!(accepted.disposition, Disposition::Inserted);
+    assert_eq!(service.deferred_turns(), 1, "a turn is due");
 
     let page = service
         .list_items(
@@ -490,7 +504,7 @@ async fn recovery_associates_inputs_with_turn_and_item_identities() {
         )
         .await
         .expect("replay");
-    assert_eq!(replay.outcome.disposition, Disposition::Existing);
+    assert_eq!(replay.disposition, Disposition::Existing);
     assert_eq!(page.items.len(), items_of(&service, &logical).await.len());
 
     // Same key, different body: conflict before any receipt is written.
@@ -505,7 +519,11 @@ async fn recovery_associates_inputs_with_turn_and_item_identities() {
     assert_eq!(conflict.code(), ErrorCode::InputConflict);
     assert_eq!(conflict.details()["inputId"], json!(input_id));
 
-    service.run_pending_turn(pending).await.unwrap();
+    service
+        .run_next_turn()
+        .await
+        .expect("a queued turn")
+        .expect("the turn runs");
     wait_turn(
         &service,
         &logical,
@@ -531,7 +549,7 @@ async fn sessions_list_hides_the_live_turn_retrieve_reports() {
     let tmp = tempfile::tempdir().expect("workspace");
     let cfg = service_config(&base_url, &tmp);
     let store = Arc::new(MemorySwarmStore::new());
-    let executor = Arc::new(AcpSwarmService::new(store.clone(), cfg));
+    let executor = Arc::new(AcpSwarmService::new(store.clone(), cfg).defer_turn_execution());
     let service = Arc::new(ProductionSwarmService::with_commands(
         store.clone(),
         None,
@@ -543,17 +561,16 @@ async fn sessions_list_hides_the_live_turn_retrieve_reports() {
         .await
         .expect("create");
 
-    let accepted = service
+    service
         .accept_input(
             &logical,
             user_input(&uuid(130), InputMode::Turn, "slow request"),
         )
         .await
         .expect("accept input");
-    let pending = accepted.pending_turn.expect("a turn");
     let runner = {
-        let service = Arc::clone(&service);
-        tokio::spawn(async move { service.run_pending_turn(pending).await })
+        let executor = Arc::clone(&executor);
+        tokio::spawn(async move { executor.run_next_turn().await.expect("a queued turn") })
     };
     assert!(
         wait_for_main_calls(&stub, 1, Duration::from_secs(10)).await,

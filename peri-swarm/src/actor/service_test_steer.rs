@@ -10,6 +10,7 @@ async fn an_accepted_steer_is_dispatched_with_the_admission_turn() {
         service,
         runtime,
         server,
+        handoff,
         ..
     } = fixture(false).await;
     open_turn(&runtime, "req-live", "turn_live").await;
@@ -24,9 +25,9 @@ async fn an_accepted_steer_is_dispatched_with_the_admission_turn() {
     )
     .await
     .expect("an input admitted into the open turn is accepted");
-    assert_eq!(accepted.outcome.input_id, "u1");
-    assert_eq!(accepted.outcome.disposition, Disposition::Inserted);
-    assert!(accepted.pending_turn.is_none());
+    assert_eq!(accepted.input_id, "u1");
+    assert_eq!(accepted.disposition, Disposition::Inserted);
+    assert_eq!(handoff.pending(), 0, "a steer does not open a new turn");
     let server = bounded(responder, "the host reports the dispatch")
         .await
         .expect("responder joined");
@@ -51,16 +52,17 @@ async fn a_steer_accepted_into_a_turn_that_is_replaced_while_waiting_is_rejected
         runtime,
         store,
         server,
+        handoff,
         ..
     } = fixture(false).await;
     open_turn(&runtime, "req-1", "turn_1").await;
 
-    let steer_guard = runtime.steer.lock().await;
+    let steer_guard = runtime.gate.steer().lock().await;
     let submission = steer_submission("u1", "stale");
     let accepting = spawn_steer(&service, submission.clone());
     wait_for_steer_lock(&runtime).await;
     assert!(
-        runtime.admission.try_lock().is_ok(),
+        runtime.gate.admission().try_lock().is_ok(),
         "the caller queues on the steer lock only after releasing admission"
     );
 
@@ -73,12 +75,12 @@ async fn a_steer_accepted_into_a_turn_that_is_replaced_while_waiting_is_rejected
         .await
         .expect("replacement turn opens");
     {
-        let _admission = runtime.admission.lock().await;
-        runtime.turn.send_replace(Some(TurnSlot {
+        let _admission = runtime.gate.admission().lock().await;
+        runtime.gate.publish(TurnSlot {
             request_id: "req-2".to_owned(),
             started_at: "2026-11-24T00:00:00Z".to_owned(),
             steer_holds: Vec::new(),
-        }));
+        });
     }
     drop(steer_guard);
 
@@ -117,9 +119,9 @@ async fn a_steer_accepted_into_a_turn_that_is_replaced_while_waiting_is_rejected
         .await
         .expect("retry joined")
         .expect("a clean rejection leaves the inputId retryable");
-    assert_eq!(accepted.outcome.input_id, "u1");
-    assert_eq!(accepted.outcome.disposition, Disposition::Inserted);
-    assert!(accepted.pending_turn.is_none());
+    assert_eq!(accepted.input_id, "u1");
+    assert_eq!(accepted.disposition, Disposition::Inserted);
+    assert_eq!(handoff.pending(), 0, "a steer does not open a new turn");
     assert_written(&store, &submission).await;
     assert_eq!(runtime.log.steer_generation(), 1);
     assert!(runtime.log.steer_pending());
@@ -137,6 +139,7 @@ async fn concurrent_duplicates_of_one_input_dispatch_once() {
         runtime,
         store,
         server,
+        handoff,
         ..
     } = fixture(false).await;
     open_turn(&runtime, "req-1", "turn_1").await;
@@ -155,22 +158,22 @@ async fn concurrent_duplicates_of_one_input_dispatch_once() {
         .expect("second joined")
         .expect("second accepted");
 
-    assert_eq!(first.outcome.input_id, "u1");
-    assert_eq!(second.outcome.input_id, "u1");
-    let inserted = [first.outcome.disposition, second.outcome.disposition]
+    assert_eq!(first.input_id, "u1");
+    assert_eq!(second.input_id, "u1");
+    let inserted = [first.disposition, second.disposition]
         .into_iter()
         .filter(|disposition| *disposition == Disposition::Inserted)
         .count();
     assert_eq!(inserted, 1, "exactly one duplicate inserts the receipt");
     assert_eq!(
-        [first.outcome.disposition, second.outcome.disposition]
+        [first.disposition, second.disposition]
             .into_iter()
             .filter(|disposition| *disposition == Disposition::Existing)
             .count(),
         1,
         "the other duplicate sees the receipt instead of dispatching again"
     );
-    assert!(first.pending_turn.is_none() && second.pending_turn.is_none());
+    assert_eq!(handoff.pending(), 0, "duplicates must not open turns");
     assert_written(&store, &submission).await;
     assert_eq!(
         runtime.log.steer_generation(),
@@ -183,23 +186,24 @@ async fn concurrent_duplicates_of_one_input_dispatch_once() {
 }
 
 /// `NoTurn` 回退：准入 turn 在 handoff 前结束且没有替换者时，输入按普通 turn 受理——
-/// 写 receipt 与 user item，把执行留给调用方（`pending_turn`），不占 generation、不派发。
+/// 写 receipt 与 user item，把执行留给调用方（`accepted turn`），不占 generation、不派发。
 #[tokio::test]
-async fn a_steer_whose_turn_ends_before_the_handoff_becomes_a_pending_turn() {
+async fn a_steer_whose_turn_ends_before_the_handoff_becomes_a_new_turn() {
     let Fixture {
         service,
         runtime,
         store,
         server,
+        handoff,
         ..
     } = fixture(false).await;
     open_turn(&runtime, "req-1", "turn_1").await;
 
-    let steer_guard = runtime.steer.lock().await;
+    let steer_guard = runtime.gate.steer().lock().await;
     let submission = steer_submission("u1", "fallback");
     let accepting = spawn_steer(&service, submission.clone());
     wait_for_steer_lock(&runtime).await;
-    assert!(runtime.admission.try_lock().is_ok());
+    assert!(runtime.gate.admission().try_lock().is_ok());
     close_first_turn(&runtime).await;
     drop(steer_guard);
 
@@ -207,12 +211,12 @@ async fn a_steer_whose_turn_ends_before_the_handoff_becomes_a_pending_turn() {
         .await
         .expect("accept task")
         .expect("a closed turn without a replacement falls back to a normal turn");
-    assert_eq!(accepted.outcome.disposition, Disposition::Inserted);
-    let pending = accepted
-        .pending_turn
-        .expect("the caller runs the fallback turn after 202");
-    assert_eq!(pending.text, "fallback");
-    assert_eq!(pending.logical_id, logical_id());
+    assert_eq!(accepted.disposition, Disposition::Inserted);
+    assert_eq!(
+        handoff.pending(),
+        1,
+        "the caller runs the fallback turn after 202"
+    );
     assert_written(&store, &submission).await;
     assert_eq!(
         runtime.log.steer_generation(),
@@ -238,19 +242,23 @@ async fn a_steer_whose_turn_ends_while_a_replacement_starts_is_rejected_without_
     } = fixture(false).await;
     open_turn(&runtime, "req-1", "turn_1").await;
 
-    let steer_guard = runtime.steer.lock().await;
+    let steer_guard = runtime.gate.steer().lock().await;
     let submission = steer_submission("u1", "raced");
     let accepting = spawn_steer(&service, submission.clone());
     wait_for_steer_lock(&runtime).await;
-    assert!(runtime.admission.try_lock().is_ok());
+    assert!(runtime.gate.admission().try_lock().is_ok());
     close_first_turn(&runtime).await;
 
     // 先占住 admission：handoff 返回 `NoTurn` 后，调用方的回退只能停在这里。
-    let admission = runtime.admission.lock().await;
+    let admission = runtime.gate.admission().lock().await;
     drop(steer_guard);
     // 取得 steer 锁证明调用方已把 guard 交给 handoff 任务且该任务已结束
     // （否则这里会与 handoff 竞争，恰好证明它还没返回）。
-    let handoff_done = bounded(runtime.steer.lock(), "the handoff released the steer lock").await;
+    let handoff_done = bounded(
+        runtime.gate.steer().lock(),
+        "the handoff released the steer lock",
+    )
+    .await;
     drop(handoff_done);
 
     // 仍在 admission 内启动并发布替换 turn。
@@ -570,7 +578,7 @@ async fn an_open_turn_without_a_slot_asks_the_caller_to_retry_instead_of_cancel(
         .expect("turn opens");
     assert!(fixture.log.has_open_turn());
     assert!(
-        fixture.runtime.turn.borrow().is_none(),
+        fixture.runtime.gate.slot().is_none(),
         "no admitted slot can receive the cancel"
     );
 

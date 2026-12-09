@@ -10,14 +10,19 @@
 //! official `agent.session.*` frames and `gap` are not persisted, matching the
 //! public contract (`design §2.5`). Official frames travel under their own
 //! event name (`event_type()`), so the gateway hop preserves them verbatim.
+//! A frame this build cannot decode (an unknown event name, or a payload that
+//! fails to parse) travels as [`StreamEvent::Raw`] instead of disappearing, and
+//! encoding a `Raw` frame reproduces the original bytes.
 //!
-//! A lagging subscription is told once (`gap`) and then closed by both SSE
-//! writers: the dropped events may include a turn terminal, and silently
-//! continuing would leave an official SDK waiting forever.
+//! A lagging subscription is told once (`gap`, carrying its reason) and then
+//! closed by both SSE writers: the dropped events may include a turn terminal,
+//! and silently continuing would leave an official SDK waiting forever.
 
 use serde_json::{json, Value};
 
-use crate::domain::{ItemDelta, ItemView, OfficialEvent, StreamEvent, TurnEvent};
+use crate::domain::{
+    GapReason, ItemDelta, ItemView, OfficialEvent, RawFrame, StreamEvent, TurnEvent,
+};
 
 pub const EVENT_ITEM: &str = "item";
 pub const EVENT_TURN: &str = "turn";
@@ -27,6 +32,8 @@ pub const EVENT_GAP: &str = "gap";
 pub const EVENT_ERROR: &str = "error";
 /// SSE event-name prefix of the official Agents API event family.
 pub const OFFICIAL_PREFIX: &str = "agent.session.";
+/// Transport progress between the actor and the gateway; not a domain event.
+pub const EVENT_HEARTBEAT: &str = "heartbeat";
 
 /// One decoded SSE frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,8 +44,12 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Decode a frame into the domain event the gateway forwards. Unknown
-    /// events (for example heartbeats) are ignored.
+    /// Decode a frame into the domain event the gateway forwards.
+    ///
+    /// Heartbeats are transport progress, not events, and are ignored. Every
+    /// other frame is either decoded or returned as [`StreamEvent::Raw`] with
+    /// its original name, id and payload: dropping an undecodable frame would
+    /// hide a newer actor's event family from the public stream.
     ///
     /// The `item` event carries two shapes on the same name: a persisted
     /// [`ItemView`] (it has `seq` and an SSE `id`) and a live [`ItemDelta`] (no
@@ -46,6 +57,22 @@ impl Frame {
     /// `seq`, not by a failed deserialize.
     #[must_use]
     pub fn into_stream_event(self) -> Option<StreamEvent> {
+        if self.event == EVENT_HEARTBEAT {
+            return None;
+        }
+        match self.decode() {
+            Some(event) => Some(event),
+            None => Some(StreamEvent::Raw(RawFrame {
+                event: self.event,
+                id: self.id,
+                data: self.data,
+            })),
+        }
+    }
+
+    /// `None` for a frame this build cannot decode; the caller passes it
+    /// through verbatim.
+    fn decode(&self) -> Option<StreamEvent> {
         match self.event.as_str() {
             EVENT_ITEM => {
                 let value: Value = serde_json::from_str(&self.data).ok()?;
@@ -66,7 +93,17 @@ impl Frame {
                 let value: Value = serde_json::from_str(&self.data).ok()?;
                 let from_seq = value.get("fromSeq")?.as_u64()?;
                 let to_seq = value.get("toSeq")?.as_u64()?;
-                Some(StreamEvent::Gap { from_seq, to_seq })
+                // An absent or unknown reason reads as `lag` (D3): the frame
+                // stays terminal instead of degrading into a raw passthrough.
+                let reason = value
+                    .get("reason")
+                    .and_then(|reason| serde_json::from_value::<GapReason>(reason.clone()).ok())
+                    .unwrap_or_default();
+                Some(StreamEvent::Gap {
+                    from_seq,
+                    to_seq,
+                    reason,
+                })
             }
             event if event.starts_with(OFFICIAL_PREFIX) || event == EVENT_ERROR => {
                 serde_json::from_str::<OfficialEvent>(&self.data)
@@ -117,23 +154,23 @@ impl FrameWriter {
                 None,
                 &serde_json::to_string(event).ok()?,
             )),
-            StreamEvent::Gap { from_seq, to_seq } => Some(frame(
-                EVENT_GAP,
-                None,
-                &json!({ "fromSeq": from_seq, "toSeq": to_seq }).to_string(),
-            )),
+            // A frame this build cannot decode crosses the hop untouched.
+            StreamEvent::Raw(raw) => Some(frame(&raw.event, raw.id, &raw.data)),
+            StreamEvent::Gap {
+                from_seq,
+                to_seq,
+                reason,
+            } => Some(self.render_gap(*from_seq, *to_seq, *reason)),
         }
     }
 
-    /// Frame for items dropped by a lagging broadcast subscription.
+    /// Frame for a terminal `gap`, including its reason.
     #[must_use]
-    pub fn gap(&self, skipped: u64) -> String {
-        let from_seq = self.last_seq.saturating_add(1);
-        let to_seq = self.last_seq.saturating_add(skipped);
+    pub fn render_gap(&self, from_seq: u64, to_seq: u64, reason: GapReason) -> String {
         frame(
             EVENT_GAP,
             None,
-            &json!({ "fromSeq": from_seq, "toSeq": to_seq }).to_string(),
+            &json!({ "fromSeq": from_seq, "toSeq": to_seq, "reason": reason }).to_string(),
         )
     }
 }
@@ -217,8 +254,14 @@ fn parse_block(block: &[u8]) -> Option<Frame> {
             _ => {}
         }
     }
+    // A block without an event name and without data is a comment/keepalive,
+    // not a frame. A data-only block is an SSE `message` frame: decoding it as
+    // `Raw` keeps it on the public stream instead of dropping it here.
+    if event.is_none() && data.is_empty() {
+        return None;
+    }
     Some(Frame {
-        event: event?,
+        event: event.unwrap_or_else(|| "message".to_owned()),
         id,
         data,
     })
@@ -270,6 +313,17 @@ mod tests {
             StreamEvent::Gap {
                 from_seq: 3,
                 to_seq: 4,
+                reason: GapReason::Lag,
+            },
+            StreamEvent::Raw(RawFrame {
+                event: "agent.session.future".to_owned(),
+                id: None,
+                data: "{\"type\":\"agent.session.future\",\"n\":7}".to_owned(),
+            }),
+            StreamEvent::Gap {
+                from_seq: 5,
+                to_seq: 5,
+                reason: GapReason::Deleted,
             },
         ] {
             encoded.push_str(&writer.render(&event).expect("encode"));
@@ -287,7 +341,7 @@ mod tests {
             .into_iter()
             .map(|frame| frame.into_stream_event().expect("known event"))
             .collect();
-        assert_eq!(events.len(), 5);
+        assert_eq!(events.len(), 7);
         assert_eq!(events[0], StreamEvent::Item(item(1)));
         assert_eq!(
             events[1],
@@ -301,8 +355,27 @@ mod tests {
             events[4],
             StreamEvent::Gap {
                 from_seq: 3,
-                to_seq: 4
+                to_seq: 4,
+                reason: GapReason::Lag,
             }
+        );
+        assert_eq!(
+            events[5],
+            StreamEvent::Raw(RawFrame {
+                event: "agent.session.future".to_owned(),
+                id: None,
+                data: "{\"type\":\"agent.session.future\",\"n\":7}".to_owned(),
+            }),
+            "an unknown frame crosses the hop byte-for-byte"
+        );
+        assert_eq!(
+            events[6],
+            StreamEvent::Gap {
+                from_seq: 5,
+                to_seq: 5,
+                reason: GapReason::Deleted,
+            },
+            "the reason survives the hop"
         );
     }
 
@@ -376,8 +449,77 @@ mod tests {
         assert!(writer.render(&StreamEvent::Item(item(2))).is_none());
         assert!(writer.render(&StreamEvent::Item(item(3))).is_some());
         assert_eq!(
-            writer.gap(2),
-            "event: gap\ndata: {\"fromSeq\":4,\"toSeq\":5}\n\n"
+            writer.render_gap(4, 5, GapReason::Transport),
+            "event: gap\ndata: {\"fromSeq\":4,\"toSeq\":5,\"reason\":\"transport\"}\n\n"
+        );
+    }
+
+    /// An absent reason is `lag` (client compatibility, D3); an unknown reason
+    /// also reads as `lag` so the frame stays terminal instead of degrading
+    /// into a raw passthrough.
+    #[test]
+    fn a_missing_or_unknown_gap_reason_reads_as_lag() {
+        for data in [
+            r#"{"fromSeq":3,"toSeq":4}"#,
+            r#"{"fromSeq":3,"toSeq":4,"reason":"from_the_future"}"#,
+        ] {
+            let frame = Frame {
+                event: EVENT_GAP.to_owned(),
+                id: None,
+                data: data.to_owned(),
+            };
+            assert_eq!(
+                frame.into_stream_event(),
+                Some(StreamEvent::Gap {
+                    from_seq: 3,
+                    to_seq: 4,
+                    reason: GapReason::Lag,
+                }),
+                "{data}"
+            );
+        }
+    }
+
+    /// An unknown event name and a known name with an undecodable payload both
+    /// survive the hop: a newer actor never loses frames behind an older
+    /// gateway.
+    #[test]
+    fn undecodable_frames_are_forwarded_verbatim() {
+        let mut parser = FrameParser::new();
+        let frames = parser.push(
+            b"event: agent.session.future\ndata: {\"type\":\"agent.session.future\"}\n\n\
+              event: item\nid: 9\ndata: not-json\n\n",
+        );
+        assert_eq!(frames.len(), 2);
+        let first = frames[0].clone().into_stream_event().expect("passthrough");
+        assert_eq!(
+            first,
+            StreamEvent::Raw(RawFrame {
+                event: "agent.session.future".to_owned(),
+                id: None,
+                data: "{\"type\":\"agent.session.future\"}".to_owned(),
+            })
+        );
+        let second = frames[1].clone().into_stream_event().expect("passthrough");
+        assert_eq!(
+            second,
+            StreamEvent::Raw(RawFrame {
+                event: "item".to_owned(),
+                id: Some(9),
+                data: "not-json".to_owned(),
+            })
+        );
+
+        // Encoding the passthrough reproduces the original frames.
+        let mut writer = FrameWriter::new(0);
+        let rendered: String = [first, second]
+            .iter()
+            .map(|event| writer.render(event).expect("encode"))
+            .collect();
+        assert_eq!(
+            rendered,
+            "event: agent.session.future\ndata: {\"type\":\"agent.session.future\"}\n\n\
+             event: item\nid: 9\ndata: not-json\n\n"
         );
     }
 
@@ -393,6 +535,24 @@ mod tests {
                 .expect("frame")
                 .into_stream_event(),
             None
+        );
+    }
+
+    /// A data-only block is an SSE `message` frame; a comment-only block is not
+    /// a frame at all. Neither is silently lost behind the hop.
+    #[test]
+    fn a_data_only_frame_defaults_to_the_sse_message_event() {
+        let mut parser = FrameParser::new();
+        let frames = parser.push(b": ready\n\ndata: {\"n\":1}\n\n");
+        assert_eq!(frames.len(), 1, "the keepalive comment is not a frame");
+        assert_eq!(frames[0].event, "message");
+        assert_eq!(
+            frames[0].clone().into_stream_event(),
+            Some(StreamEvent::Raw(RawFrame {
+                event: "message".to_owned(),
+                id: None,
+                data: "{\"n\":1}".to_owned(),
+            }))
         );
     }
 }

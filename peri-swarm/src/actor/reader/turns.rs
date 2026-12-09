@@ -41,6 +41,31 @@ impl ItemLog {
         Ok((seq, item_id))
     }
 
+    /// Persist an internal first-turn input without exposing its receipt key.
+    ///
+    /// The internal key `initial:<rootSessionId>` only exists to make the
+    /// receipt and item deterministic; the public user payload stays
+    /// `{role,text}` (D2), so clients see the same item shape as before.
+    pub async fn record_initial_input(
+        &self,
+        input_key: &str,
+        text: &str,
+    ) -> Result<(u64, String), SwarmError> {
+        let payload = json!({ "role": "user", "text": text });
+        let item_id = crate::domain::official::user_item_id_for_input(input_key);
+        let seq = self
+            .append_starting_item(
+                ProjectedItem {
+                    kind: ItemKind::Message,
+                    source: ItemSource::root(),
+                    payload,
+                },
+                Some(item_id.clone()),
+            )
+            .await?;
+        Ok((seq, item_id))
+    }
+
     /// Best-effort Peri root id for the turn span.
     ///
     /// The item log only knows the public `logicalId`; reading the row once per
@@ -238,12 +263,18 @@ impl ItemLog {
         self.state.lock().turn_id.is_some()
     }
 
+    /// Identity of the turn opened by the accepted user item, if any.
+    #[must_use]
+    pub fn accepted_turn_id(&self) -> Option<String> {
+        self.state.lock().turn_id.clone()
+    }
+
     /// Creation time of the turn the accepted user item opened.
     ///
     /// `accept_input` persists the queued reservation with the same value, so
     /// the row, `turn.created` and `turns.retrieve` report one creation time.
     #[must_use]
-    pub fn pending_turn_created_at(&self) -> Option<i64> {
+    pub fn accepted_turn_created_at(&self) -> Option<i64> {
         self.state.lock().turn_created_at
     }
 
@@ -252,7 +283,7 @@ impl ItemLog {
     /// Callers that accepted an input also persisted a `queued` reservation row;
     /// [`Self::fail_unstarted_turn`] closes that row before calling this. The
     /// persisted user item stays readable from `/items`.
-    pub fn abandon_pending_turn(&self, turn_id: &str) {
+    pub fn abandon_unstarted_turn(&self, turn_id: &str) {
         let mut state = self.state.lock();
         if state.active.is_none() && state.turn_id.as_deref() == Some(turn_id) {
             state.turn_id = None;
@@ -288,7 +319,34 @@ impl ItemLog {
                 "swarm unstarted turn could not be closed; read-side reconciliation owes it"
             );
         }
-        self.abandon_pending_turn(turn_id);
+        self.abandon_unstarted_turn(turn_id);
+    }
+
+    /// Close an accepted-but-not-started turn as `cancelled`.
+    ///
+    /// The queued reservation is the execution's only durable identity; a
+    /// cancel that arrives before the runner claims it must turn that row
+    /// terminal so `claim_turn` sees `Finished(Cancelled)` and never prompts.
+    pub async fn cancel_unstarted_turn(&self, turn_id: &str) {
+        let created_at = self.state.lock().turn_created_at.unwrap_or_else(unix_now);
+        let row = TerminalTurnRow {
+            turn_id: turn_id.to_owned(),
+            status: TurnStatus::Cancelled,
+            created_at,
+            started_at: None,
+            completed_at: unix_now(),
+            error: None,
+            usage: None,
+        };
+        if let Err(error) = self.persist_terminal_turn(row).await {
+            tracing::warn!(
+                logical_id = %self.logical_id,
+                turn_id,
+                error = %error,
+                "swarm cancelled turn could not be closed; read-side reconciliation owes it"
+            );
+        }
+        self.abandon_unstarted_turn(turn_id);
     }
 
     pub(in crate::actor) async fn interrupt_turn(
@@ -345,7 +403,7 @@ impl ItemLog {
                 SessionState::Failed
             }
         };
-        self.abandon_pending_turn(turn_id);
+        self.abandon_unstarted_turn(turn_id);
         self.set_session_state(state, None).await?;
         self.active_watch.send_if_modified(|active| {
             if active.as_deref() != Some(request_id) {

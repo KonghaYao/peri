@@ -37,18 +37,17 @@ use tokio::sync::mpsc;
 use super::deployment::current_deployment;
 use super::service::AcpSwarmService;
 use crate::domain::{
-    ActorKey, ContentBlock, Cursor, ErrorCode, ErrorKind, EventCursor, InputKind, InputMode,
+    ActorKey, ContentBlock, ErrorCode, ErrorKind, EventCursor, GapReason, InputKind, InputMode,
     InputOutcome, InputSubmission, ItemOrder, ItemPage, ItemView, ItemsWindow, LogicalId,
-    OfficialSubagent, OfficialTurn, SessionState, StreamEvent, SubagentPage, SubagentsWindow,
-    SwarmError, TurnPage, TurnsWindow,
+    OfficialSubagent, OfficialTurn, SessionState, SubagentPage, SubagentsWindow, SwarmError,
+    TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameWriter;
-use crate::service::{
-    ApprovalReceipt, EventSubscription, PendingTurn, SessionCommands, SessionOverlay,
-};
+use crate::service::{ApprovalReceipt, EventSubscription, SessionCommands};
+use crate::stream::{ActiveSubscription, StreamFrame};
 
 mod session_actions;
-pub use session_actions::{Create, Delete, Get, Update};
+pub use session_actions::{Create, Delete, Get, Overlay, Update};
 
 /// Registered actor name. It is part of the routing contract with the gateway.
 pub const ACTOR_NAME: &str = ActorKey::ACTOR_NAME;
@@ -56,8 +55,12 @@ pub const ACTOR_NAME: &str = ActorKey::ACTOR_NAME;
 /// Explicit idle timeout. The engine default is not a contract (`design §6.3`).
 pub const SLEEP_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Maximum concurrent SSE viewers per actor. Each viewer is one HTTP callback.
-const MAX_LIVE_STREAMS: usize = 32;
+/// Bound on concurrent live HTTP callback *starts* per actor.
+///
+/// This is the engine's start semaphore, not the number of active SSE
+/// subscriptions: the executor's per-session `max_subscriptions` counts those
+/// and rejects the N+1th registration.
+const MAX_LIVE_STREAM_STARTS: usize = 32;
 /// Bound of the actor→engine SSE chunk queue.
 const STREAM_CHUNK_CAPACITY: usize = 64;
 /// Upper bound of one `subscribe` page.
@@ -112,6 +115,32 @@ pub struct SwarmActor {
     recovery: Mutex<Option<RecoverySnapshot>>,
 }
 
+/// 集群执行移交：先取得 actor 保活，再把 turn 交给 `wait_until`。
+///
+/// `wait_until` 的 future 在 action reply 之后开始执行；同步首轮不能等待它，
+/// 因此 [`TurnHandoff::run`] 直接内联执行（action future 不随网关连接取消）。
+/// actor 的关闭等待由 `drain_stopping_turn` 负责；`begin_activity`/`drain` 的
+/// 进程级语义只属于 Mini 的 `LocalHandoff`。
+struct RivetHandoff {
+    ctx: Ctx<SwarmActor>,
+}
+
+#[async_trait::async_trait]
+impl crate::actor::service::handoff::TurnHandoff for RivetHandoff {
+    fn hand_off(&self, job: crate::actor::service::turn_job::TurnJob) {
+        // 在 action 返回前取得保活，消除受理结束到 turn 首次被 poll 的窗口。
+        let awake = self.ctx.keep_awake_region();
+        self.ctx.wait_until(async move {
+            let _awake = awake;
+            job.run().await;
+        });
+    }
+
+    async fn run(&self, job: crate::actor::service::turn_job::TurnJob) -> Result<(), SwarmError> {
+        job.run_inline().await
+    }
+}
+
 impl SwarmActor {
     #[must_use]
     pub fn logical_id(&self) -> &LogicalId {
@@ -151,18 +180,6 @@ impl SwarmActor {
         Ok(parsed)
     }
 
-    fn schedule_turn(&self, ctx: &Ctx<Self>, pending: PendingTurn) {
-        // 在 action 返回前取得保活，消除受理结束到后台 turn 首次被 poll 的窗口。
-        let awake = ctx.keep_awake_region();
-        let service = Arc::clone(&self.service);
-        ctx.wait_until(async move {
-            let _awake = awake;
-            if let Err(error) = service.run_pending_turn(pending).await {
-                tracing::warn!(error = %error, "accepted swarm turn failed to run");
-            }
-        });
-    }
-
     fn info(&self) -> InfoOutput {
         InfoOutput {
             logical_id: self.logical_id.as_str().to_owned(),
@@ -184,32 +201,31 @@ impl SwarmActor {
             }
         };
         // Receiver first, then backlog: no item can slip between replay and
-        // live delivery (`design §6.1`).
-        let live = self.service.open_stream(&self.logical_id).await;
-        // The production path must behave exactly like `AcpSwarmService::subscribe`:
-        // expiry settlement precedes the replay window, and a reconnect cursor
-        // that points after the opening approval row still receives the current
-        // `required_actions` snapshot.
-        let backlog = match self
+        // live delivery (`design §6.1`). An explicit cursor needs a known
+        // session; a tail subscription must work before the row exists
+        // (`POST /sessions?stream=true`).
+        let subscription = match self
             .service
-            .subscribe_backlog(&self.logical_id, start)
+            .open_actor_stream(&self.logical_id, start)
             .await
         {
-            Ok(backlog) => backlog,
+            Ok(subscription) => subscription,
             Err(error) => {
+                // 发头前失败：503 buffered JSON，绝不交出一个立即关闭的 200 流。
                 return buffered_json(
                     503,
                     &json!({
                         "error": {
                             "code": error.code().as_str(),
                             "message": error.message(),
+                            "details": error.details(),
                         }
                     }),
                 );
             }
         };
         let (sender, receiver) = mpsc::channel(STREAM_CHUNK_CAPACITY);
-        tokio::spawn(forward_events(backlog, live, start, sender));
+        tokio::spawn(forward_events(subscription, sender));
         let headers = HashMap::from([
             ("content-type".to_owned(), "text/event-stream".to_owned()),
             ("cache-control".to_owned(), "no-cache".to_owned()),
@@ -248,7 +264,7 @@ impl Actor for SwarmActor {
     /// serialized).
     const CONCURRENT_HTTP_CALLBACKS: bool = true;
     const MAX_CONCURRENT_HTTP_CALLBACKS: usize = 64;
-    const MAX_CONCURRENT_LIVE_HTTP_CALLBACK_STARTS: usize = MAX_LIVE_STREAMS;
+    const MAX_CONCURRENT_LIVE_HTTP_CALLBACK_STARTS: usize = MAX_LIVE_STREAM_STARTS;
 
     fn classify_http_request(request: &Request) -> HttpCallbackClass {
         if request.uri().path() == "/events" {
@@ -276,6 +292,7 @@ impl Actor for SwarmActor {
             deployment
                 .session_factory()
                 .executor(logical_id.clone())
+                .with_turn_handoff(Arc::new(RivetHandoff { ctx: ctx.clone() }))
                 .with_actor_stop(ctx.abort_signal()),
         );
         Ok(Self {
@@ -354,6 +371,10 @@ impl Actor for SwarmActor {
         // 停止新准入先于扇出：本 actor 的登记表只属于这一代。
         self.service.retire_vault_hosts();
         let reports = self.service.shutdown_all().await;
+        // 休眠后订阅没有可续的代次：明确 gap(host_gone) 再 EOF，客户端按游标
+        // 重连到新实例。
+        self.service
+            .end_hub(self.logical_id.as_str(), GapReason::HostGone);
         tracing::info!(
             logical_id = %self.logical_id,
             hosts = reports.len(),
@@ -366,52 +387,32 @@ impl Actor for SwarmActor {
         self.service.drain_stopping_turn(&self.logical_id).await;
         self.service.retire_vault_hosts();
         self.service.shutdown_all().await;
+        self.service
+            .end_hub(self.logical_id.as_str(), GapReason::HostGone);
         Ok(())
     }
 }
 
 /// Append SSE frames from the replay backlog and then the live channel.
 ///
-/// The writer dedupes items against the replay cursor; a tail subscription has
-/// no cursor, so every live item passes.
-async fn forward_events(
-    backlog: Vec<StreamEvent>,
-    live: EventSubscription,
-    start: EventCursor,
-    sender: mpsc::Sender<ResponseChunk>,
-) {
-    let mut writer = FrameWriter::new(start.cursor().map_or(0, Cursor::value));
-    let (_, mut receiver) = live.into_parts();
-    for event in backlog {
-        if let Some(frame) = writer.render(&event) {
-            if !send_frame(&sender, frame).await {
-                return;
-            }
-        }
-    }
+/// Splicing, dedupe and the terminal `gap` come from [`ActiveSubscription`];
+/// this writer only encodes frames for the gateway. No heartbeat is produced
+/// here: the public layer owns it, and the gateway would ignore it anyway.
+async fn forward_events(subscription: EventSubscription, sender: mpsc::Sender<ResponseChunk>) {
+    let mut writer = FrameWriter::new(subscription.start());
+    let mut active = ActiveSubscription::without_heartbeat(subscription);
     loop {
-        let event = tokio::select! {
+        let frame = tokio::select! {
             biased;
             () = sender.closed() => return,
-            event = receiver.recv() => event,
+            frame = active.next_frame() => frame,
         };
-        match event {
-            Ok(event) => {
-                if let Some(frame) = writer.render(&event) {
-                    if !send_frame(&sender, frame).await {
-                        return;
-                    }
-                }
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                // Events were dropped, possibly including a turn terminal. Report
-                // the loss and end the subscription instead of leaving the client
-                // waiting forever: an official SDK sees EOF (and throws), a native
-                // client reconnects from the last item `seq` it rendered.
-                let _ = send_frame(&sender, writer.gap(skipped)).await;
-                break;
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        let Some(frame) = frame else { break };
+        let Some(rendered) = render_frame(&mut writer, frame) else {
+            continue;
+        };
+        if !send_frame(&sender, rendered).await {
+            return;
         }
     }
     let _ = sender
@@ -420,6 +421,19 @@ async fn forward_events(
             finish: true,
         })
         .await;
+}
+
+fn render_frame(writer: &mut FrameWriter, frame: StreamFrame) -> Option<String> {
+    match frame {
+        StreamFrame::Event(event) => writer.render(&event),
+        StreamFrame::Gap {
+            from_seq,
+            to_seq,
+            reason,
+        } => Some(writer.render_gap(from_seq, to_seq, reason)),
+        // 内层不启用心跳：公共 SSE 另行生成。
+        StreamFrame::Heartbeat { .. } => None,
+    }
 }
 
 /// `false` once the engine dropped the response (gateway or client disconnect).
@@ -617,19 +631,15 @@ impl Handler<Submit> for SwarmActor {
             plugin_selections: action.plugin_selections,
             original_draft: action.original_draft,
         };
-        // Acceptance is the durable half: receipt, user item, and turn
-        // reservation. The turn itself runs out-of-band so the action can
-        // answer `202` without waiting for the terminal.
-        let accepted = ctx
+        // Acceptance is the durable half: receipt, user item, turn reservation
+        // and the handoff to the actor-owned executor. The action answers as
+        // soon as the commit and registration are complete, without waiting for
+        // the model.
+        match ctx
             .keep_awake(self.service.accept_input(&logical_id, submission))
-            .await;
-        match accepted {
-            Ok(accepted) => {
-                if let Some(pending) = accepted.pending_turn {
-                    self.schedule_turn(&ctx, pending);
-                }
-                Ok(envelope(Ok(accepted.outcome)))
-            }
+            .await
+        {
+            Ok(outcome) => Ok(envelope(Ok(outcome))),
             Err(error) => Ok(envelope(Err(error))),
         }
     }
@@ -913,46 +923,10 @@ impl Handler<GetSubagent> for SwarmActor {
     }
 }
 
-/// Live approval/recovery snapshot for the `sessions.list` overlay.
-///
-/// The probe is a read: the actor never attaches a host to answer it, and a key
-/// without a live runtime answers an empty snapshot.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Overlay {
-    pub logical_id: String,
-}
-
-impl rivetkit::Action for Overlay {
-    type Output = ActionEnvelope<SessionOverlay>;
-
-    const NAME: &'static str = "overlay";
-}
-
-impl Handler<Overlay> for SwarmActor {
-    async fn handle(
-        self: Arc<Self>,
-        _ctx: Ctx<Self>,
-        action: Overlay,
-    ) -> Result<ActionEnvelope<SessionOverlay>> {
-        let logical_id = match self.check_logical_id(&action.logical_id) {
-            Ok(logical_id) => logical_id,
-            Err(error) => return Ok(envelope(Err(error))),
-        };
-        // `None` (no live host) flattens to the empty snapshot so the wire
-        // payload has one shape; an empty snapshot changes no list row.
-        Ok(envelope(
-            self.service
-                .live_overlay(&logical_id)
-                .await
-                .map(Option::unwrap_or_default),
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::EventSubscription;
     use std::sync::atomic::AtomicU64;
 
     #[tokio::test]
@@ -960,7 +934,7 @@ mod tests {
         let (events, live) = tokio::sync::broadcast::channel(1);
         let live = EventSubscription::new(Vec::new(), live, Arc::new(AtomicU64::new(0)));
         let (output, viewer) = mpsc::channel(1);
-        let task = forward_events(Vec::new(), live, EventCursor::Tail, output);
+        let task = forward_events(live, output);
         tokio::pin!(task);
         assert!(futures::poll!(&mut task).is_pending());
         drop(viewer);

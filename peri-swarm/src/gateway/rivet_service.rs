@@ -9,7 +9,9 @@
 //! gateway tests use: the shared [`ProductionSwarmService`] over this
 //! dispatcher. Subscriptions are one forwarded task per SSE client: dropping
 //! the client drops its broadcast receiver, the task stops, and the actor's
-//! HTTP callback ends. Turns are unaffected.
+//! HTTP callback ends. Turns are unaffected. A stream the actor closed without
+//! a terminal `gap` (read error, truncated response, engine drop) ends with
+//! `gap(transport)` instead of silently truncating.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -28,15 +30,16 @@ use crate::actor::swarm::{
     ACTOR_NAME,
 };
 use crate::domain::{
-    ActorKey, Cursor, EventCursor, InputOutcome, InputSubmission, ItemPage, ItemsWindow, LogicalId,
-    OfficialSubagent, OfficialTurn, SessionView, StreamEvent, SubagentPage, SubagentsWindow,
-    SwarmError, TurnPage, TurnsWindow,
+    ActorKey, Cursor, EventCursor, GapReason, InputOutcome, InputSubmission, ItemPage, ItemsWindow,
+    LogicalId, OfficialSubagent, OfficialTurn, SessionView, StreamEvent, SubagentPage,
+    SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
 };
 use crate::event_stream::FrameParser;
 use crate::sandbox::SandboxClient;
 use crate::service::{
     ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
     ProductionSwarmService, SessionCommands, SessionOverlay, SessionUpdateCommand,
+    SubscriptionStream,
 };
 use crate::store::{store_failure, SwarmSessionRow, SwarmStore};
 
@@ -60,8 +63,9 @@ impl Default for RivetServiceConfig {
 }
 
 /// Transport-only dispatcher: typed action encoding, actor event streams and
-/// the incremental `read_items` read. `store` is used only to resolve the SSE
-/// tail and to reject an unknown session before opening a stream.
+/// the incremental `read_items` read. `store` is used only to reject an unknown
+/// session before opening a stream; the stream's position always comes from the
+/// caller's cursor, never from a store tail read.
 pub struct RivetDispatch {
     client: Client,
     store: Arc<dyn SwarmStore>,
@@ -185,32 +189,51 @@ impl RivetDispatch {
                 SwarmError::upstream_unavailable("swarm_actor_stream")
             })?;
         if !response.status().is_success() {
+            let status = response.status().as_u16();
+            // The actor reports why it refused (budget, activation, row); keep
+            // the reason so the public 503 can carry `subscription_budget_exhausted`.
+            let reason = response
+                .text()
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+                .and_then(|body| {
+                    body.pointer("/error/details/reason")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "swarm_actor_stream".to_owned());
             tracing::warn!(
                 logical_id = logical_id.as_str(),
-                status = response.status().as_u16(),
+                status,
+                reason = %reason,
                 "swarm actor refused the event stream"
             );
-            return Err(SwarmError::upstream_unavailable("swarm_actor_stream"));
+            return Err(SwarmError::subscription_unavailable(
+                "swarm_actor_stream",
+                &reason,
+            ));
         }
         let (sender, receiver) = broadcast::channel(self.channel_capacity.max(1));
-        // The actor replays from the cursor, so the subscription tail starts at
-        // the stored MAX(seq) (or the client cursor if the store read fails)
-        // and advances with every forwarded item.
-        let tail = Arc::new(AtomicU64::new(
-            match self.store.swarm_last_seq(logical_id.as_str()).await {
-                Ok(seq) => seq,
-                Err(error) => {
-                    tracing::warn!(
-                        logical_id = logical_id.as_str(),
-                        error = %error,
-                        "swarm last seq read failed; heartbeat starts from the cursor"
-                    );
-                    start.cursor().map_or(0, Cursor::value)
-                }
-            },
+        // The caller's cursor is the subscription start; the tail only reports
+        // progress. It starts at the same position and advances with forwarded
+        // items — never from a store read, which would move a heartbeat or a
+        // gap range past the stream's own position.
+        let start_seq = start.cursor().map_or(0, Cursor::value);
+        let tail = Arc::new(AtomicU64::new(start_seq));
+        let (end, end_receiver) = tokio::sync::watch::channel(None);
+        tokio::spawn(forward_stream(
+            response.bytes_stream(),
+            sender,
+            Arc::clone(&tail),
+            end,
         ));
-        tokio::spawn(forward_stream(response, sender, Arc::clone(&tail)));
-        Ok(EventSubscription::new(Vec::new(), receiver, tail))
+        Ok(EventSubscription::starting_at(
+            Vec::new(),
+            SubscriptionStream::ending(receiver, end_receiver),
+            tail,
+            start_seq,
+        ))
     }
 
     /// Incremental read used when a stream reports a gap: returns the next page
@@ -247,24 +270,35 @@ fn actor_key(logical_id: &LogicalId) -> Vec<String> {
 
 /// Parse the actor SSE stream and forward domain events. Ends when the client
 /// side (all broadcast receivers) or the actor stream goes away.
-async fn forward_stream(
-    response: reqwest::Response,
+///
+/// A read error or an EOF that was not preceded by a terminal `gap` sets the
+/// subscription's end reason to `transport`: the viewer then receives one
+/// `gap(transport)` and EOF instead of a silently truncated stream. Ranges are
+/// filled in per reader by [`crate::stream::ActiveSubscription`], which knows
+/// the last `item.seq` that reader actually rendered.
+async fn forward_stream<S, E>(
+    chunks: S,
     sender: broadcast::Sender<StreamEvent>,
     tail: Arc<AtomicU64>,
-) {
+    end: tokio::sync::watch::Sender<Option<GapReason>>,
+) where
+    S: futures::Stream<Item = Result<bytes::Bytes, E>>,
+    E: std::fmt::Display,
+{
+    futures::pin_mut!(chunks);
     let mut parser = FrameParser::new();
-    let mut chunks = response.bytes_stream();
     loop {
         let chunk = tokio::select! {
             biased;
             () = sender.closed() => return,
             chunk = chunks.next() => chunk,
         };
-        let Some(chunk) = chunk else { return };
+        let Some(chunk) = chunk else { break };
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(error) => {
                 tracing::warn!(error = %error, "swarm actor stream read failed");
+                let _ = end.send(Some(GapReason::Transport));
                 return;
             }
         };
@@ -276,13 +310,23 @@ async fn forward_stream(
                 // Persisted by the actor before the frame was sent.
                 tail.fetch_max(seq, Ordering::Relaxed);
             }
+            let terminal = matches!(event, StreamEvent::Gap { .. });
             if sender.send(event).is_err() {
                 // No viewer left: dropping the response closes the actor
                 // callback. The turn itself is not cancelled (`design §6.2`).
                 return;
             }
+            if terminal {
+                // A gap is the last frame of its stream: do not append a
+                // second, transport-level one.
+                return;
+            }
         }
     }
+    // The actor stream ended without a gap (its own generation ended, the
+    // engine dropped the callback, or the response was truncated): the reader
+    // still needs an explicit terminal frame.
+    let _ = end.send(Some(GapReason::Transport));
 }
 
 #[async_trait]
@@ -420,7 +464,7 @@ impl SessionCommands for RivetDispatch {
         &self,
         logical_id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<crate::service::AcceptedInput, SwarmError> {
+    ) -> Result<InputOutcome, SwarmError> {
         let handle = self.handle(logical_id)?;
         let action = Submit {
             logical_id: logical_id.as_str().to_owned(),
@@ -433,20 +477,20 @@ impl SessionCommands for RivetDispatch {
             original_draft: submission.original_draft,
         };
         let envelope: ActionEnvelope<InputOutcome> = self.call(&handle, action).await?;
-        // The actor runs the accepted turn itself (it owns the ACP host), so the
-        // gateway never receives pending work.
-        envelope
-            .into_result()
-            .map(crate::service::AcceptedInput::settled)
+        // The actor owns the host and the managed turn: the gateway only sees
+        // the receipt, never execution state (P3 D7).
+        envelope.into_result()
     }
 
-    async fn run_pending_turn(
+    /// Cluster semantics: the action returns once the actor committed the
+    /// receipt and handed the turn off. Callers that need a terminal wait on
+    /// the stream (`P3 D7`).
+    async fn submit_input(
         &self,
-        _pending: crate::service::PendingTurn,
-    ) -> Result<(), SwarmError> {
-        // Pending turns are executed inside the actor; a gateway-side call means
-        // the acceptance contract was bypassed.
-        Err(SwarmError::upstream_unavailable("pending_turn_not_routed"))
+        logical_id: &LogicalId,
+        submission: InputSubmission,
+    ) -> Result<InputOutcome, SwarmError> {
+        self.accept_input(logical_id, submission).await
     }
 
     async fn list_items(
@@ -484,24 +528,22 @@ impl SessionCommands for RivetDispatch {
         self.open(logical_id, start).await
     }
 
-    async fn open_stream(&self, logical_id: &LogicalId) -> EventSubscription {
+    async fn open_stream(&self, logical_id: &LogicalId) -> Result<EventSubscription, SwarmError> {
         // Tail: the create response must not replay history from before this
-        // stream (`design §4.3`).
-        match self.open(logical_id, EventCursor::Tail).await {
-            Ok(subscription) => subscription,
-            Err(error) => {
-                // The HTTP layer reports `create_session`'s failure as JSON;
-                // this stream never produces events and closes immediately.
-                tracing::warn!(
-                    logical_id = logical_id.as_str(),
-                    code = error.code().as_str(),
-                    "swarm gateway could not open the actor stream before create"
-                );
-                let (sender, receiver) = broadcast::channel(1);
-                drop(sender);
-                EventSubscription::new(Vec::new(), receiver, Arc::new(AtomicU64::new(0)))
-            }
-        }
+        // stream (`design §4.3`). A failure is a pre-subscribe failure: nothing
+        // was created yet, so it must be a retryable 503, never a closed stream.
+        self.open(logical_id, EventCursor::Tail)
+            .await
+            .map_err(|error| {
+                if error.kind() == crate::domain::ErrorKind::BadGateway {
+                    SwarmError::subscription_unavailable(
+                        "swarm_actor_stream",
+                        "upstream_unavailable",
+                    )
+                } else {
+                    error
+                }
+            })
     }
 
     async fn live_overlay(
@@ -613,13 +655,116 @@ mod tests {
         let body = reqwest::Body::wrap_stream(bytes);
         let response = reqwest::Response::from(axum::http::Response::new(body));
         let (events, viewer) = broadcast::channel(1);
+        let (end, _end_receiver) = tokio::sync::watch::channel(None);
         let last_viewer = events.subscribe();
-        let task = forward_stream(response, events, Arc::new(AtomicU64::new(0)));
+        let task = forward_stream(
+            response.bytes_stream(),
+            events,
+            Arc::new(AtomicU64::new(0)),
+            end,
+        );
         tokio::pin!(task);
         assert!(futures::poll!(&mut task).is_pending());
         drop(viewer);
         assert!(futures::poll!(&mut task).is_pending());
         drop(last_viewer);
         assert!(futures::poll!(&mut task).is_ready());
+    }
+
+    fn item_frame(seq: u64) -> String {
+        let item = crate::domain::ItemView {
+            id: format!("itim_{seq}"),
+            seq,
+            item_id: format!("itim_{seq}"),
+            kind: crate::domain::ItemKind::Message,
+            source: crate::domain::ItemSource::root(),
+            payload: serde_json::json!({ "text": format!("item-{seq}") }),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            truncated: false,
+        };
+        format!(
+            "event: item\nid: {seq}\ndata: {}\n\n",
+            serde_json::to_string(&item).expect("item json")
+        )
+    }
+
+    /// An upstream EOF that was not preceded by a terminal `gap` still ends the
+    /// subscription explicitly: the viewer gets `gap(transport)`, never a
+    /// silently truncated stream. The tail follows forwarded items only.
+    #[tokio::test]
+    async fn an_upstream_eof_reports_a_transport_end_and_keeps_unknown_frames() {
+        let body = format!(
+            "{}event: agent.session.future\ndata: {{\"type\":\"agent.session.future\"}}\n\n",
+            item_frame(9)
+        );
+        let chunks = futures::stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from(body))]);
+        let (events, mut viewer) = broadcast::channel(16);
+        let (end, end_reason) = tokio::sync::watch::channel(None);
+        let tail = Arc::new(AtomicU64::new(4));
+        forward_stream(chunks, events, Arc::clone(&tail), end).await;
+
+        let mut seen = Vec::new();
+        while let Ok(event) = viewer.try_recv() {
+            seen.push(event);
+        }
+        assert!(matches!(seen[0], StreamEvent::Item(ref item) if item.seq == 9));
+        assert_eq!(
+            seen[1],
+            StreamEvent::Raw(crate::domain::RawFrame {
+                event: "agent.session.future".to_owned(),
+                id: None,
+                data: "{\"type\":\"agent.session.future\"}".to_owned(),
+            }),
+            "an unknown inner frame reaches the public layer unchanged"
+        );
+        assert_eq!(
+            tail.load(Ordering::Relaxed),
+            9,
+            "the tail advances with forwarded items only"
+        );
+        assert_eq!(
+            *end_reason.borrow(),
+            Some(GapReason::Transport),
+            "an upstream EOF without a gap is a transport end"
+        );
+    }
+
+    /// An actor gap is already the terminal frame: the gateway must not append
+    /// a second, transport-level one.
+    #[tokio::test]
+    async fn an_upstream_gap_is_not_followed_by_a_transport_gap() {
+        let body = "event: gap\ndata: {\"fromSeq\":8,\"toSeq\":9,\"reason\":\"host_gone\"}\n\n";
+        let chunks = futures::stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from(body))]);
+        let (events, mut viewer) = broadcast::channel(16);
+        let (end, end_reason) = tokio::sync::watch::channel(None);
+        forward_stream(chunks, events, Arc::new(AtomicU64::new(0)), end).await;
+
+        assert_eq!(
+            viewer.try_recv().expect("the actor gap is forwarded"),
+            StreamEvent::Gap {
+                from_seq: 8,
+                to_seq: 9,
+                reason: GapReason::HostGone,
+            }
+        );
+        assert!(viewer.try_recv().is_err(), "no second gap");
+        assert_eq!(
+            *end_reason.borrow(),
+            None,
+            "the gap already ended the stream"
+        );
+    }
+
+    /// A read failure is reported the same way as an EOF.
+    #[tokio::test]
+    async fn an_upstream_read_error_reports_a_transport_end() {
+        let chunks = futures::stream::iter(vec![Err::<bytes::Bytes, std::io::Error>(
+            std::io::Error::other("connection reset"),
+        )]);
+        let (events, viewer) = broadcast::channel(16);
+        let (end, end_reason) = tokio::sync::watch::channel(None);
+        forward_stream(chunks, events, Arc::new(AtomicU64::new(0)), end).await;
+        drop(viewer);
+        assert_eq!(*end_reason.borrow(), Some(GapReason::Transport));
     }
 }

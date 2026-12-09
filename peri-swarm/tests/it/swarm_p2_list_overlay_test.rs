@@ -17,15 +17,14 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
 use peri_swarm::domain::{
-    ApprovalDecision, EnvironmentKind, EventCursor, InputSubmission, ItemOrder, ItemPage,
-    ItemsWindow, LogicalId, OfficialSubagent, OfficialTurn, SessionState, SessionStatus,
+    ApprovalDecision, EnvironmentKind, EventCursor, InputOutcome, InputSubmission, ItemOrder,
+    ItemPage, ItemsWindow, LogicalId, OfficialSubagent, OfficialTurn, SessionState, SessionStatus,
     SessionView, SessionsWindow, SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
 };
 use peri_swarm::gateway::{RivetDispatch, RivetServiceConfig, RivetSwarmService};
 use peri_swarm::service::{
-    AcceptedInput, ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
-    PendingTurn, ProductionSwarmService, SessionCommands, SessionOverlay, SessionUpdateCommand,
-    SwarmService,
+    ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
+    ProductionSwarmService, SessionCommands, SessionOverlay, SessionUpdateCommand, SwarmService,
 };
 use peri_swarm::store::{MemorySwarmStore, SwarmSessionRow, SwarmStore};
 
@@ -153,12 +152,16 @@ impl SessionCommands for LocalOverlay {
         &self,
         logical_id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<AcceptedInput, SwarmError> {
+    ) -> Result<InputOutcome, SwarmError> {
         self.inner.accept_input(logical_id, submission).await
     }
 
-    async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError> {
-        self.inner.run_pending_turn(pending).await
+    async fn submit_input(
+        &self,
+        logical_id: &LogicalId,
+        submission: InputSubmission,
+    ) -> Result<InputOutcome, SwarmError> {
+        self.inner.submit_input(logical_id, submission).await
     }
 
     async fn respond_required_action(
@@ -181,7 +184,7 @@ impl SessionCommands for LocalOverlay {
         self.inner.subscribe(logical_id, start).await
     }
 
-    async fn open_stream(&self, logical_id: &LogicalId) -> EventSubscription {
+    async fn open_stream(&self, logical_id: &LogicalId) -> Result<EventSubscription, SwarmError> {
         self.inner.open_stream(logical_id).await
     }
 

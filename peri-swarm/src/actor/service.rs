@@ -2,12 +2,13 @@
 //!
 //! One instance serves one `logicalId`: the keyed directory hands out one
 //! executor per key in Mini, and a Rivet actor owns one. The slot therefore
-//! holds at most one [`SessionRuntime`], the hub one stream generation, and the
-//! cancel receipts are keyed by `inputId` alone. Each key's first entry runs one
-//! recovery pass (orphan approvals, the Vault stop fence, the durable tail).
+//! holds at most one [`SessionRuntime`], the hub spans host replacements, and
+//! each generation's [`control::TurnGate`] owns its cancel receipts. Each key's
+//! first entry runs one recovery pass (orphan approvals, the Vault stop fence,
+//! the durable tail).
 //!
 //! One [`SessionRuntime`] owns one [`AcpChild`] and its [`ItemLog`]. Turn
-//! admission is serialized per session so that:
+//! admission is serialized per session through that generation's gate so that:
 //!
 //! - an idle `mode=turn` input runs `session/prompt` and awaits its reply;
 //! - an input submitted while a turn is running goes through the host's
@@ -24,9 +25,11 @@
 //! therefore enforced here — the running turn holds the slot, a new turn needs
 //! the slot to be empty, and cancel waits for the slot to leave its turn.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,21 +43,31 @@ use uuid::Uuid;
 
 mod activation;
 mod api;
+mod commit;
+mod control;
 mod create;
 mod directory;
 mod errors;
 mod factory;
+pub(crate) mod handoff;
 mod host;
 mod lifecycle;
+mod subscription;
+pub(crate) mod turn_job;
 mod turns;
 mod vault_sessions;
 
 use errors::*;
 
 use activation::Activation;
+use commit::{CommitJob, InflightGuard, PreparedInput};
+use control::{TurnGate, TurnSlot};
+use handoff::{LocalHandoff, ManagedTasks, TurnHandoff};
+use subscription::{RegisterMode, StreamHub};
 
 pub use directory::LocalSessionDirectory;
 pub use factory::SessionFactory;
+pub use handoff::ManualHandoff;
 pub(crate) use lifecycle::settle_ownerless_sessions;
 
 use super::reader::{
@@ -77,12 +90,12 @@ use crate::domain::{
 use crate::sandbox::{SandboxClient, SandboxMcpBinding};
 use crate::service::official_items::item_page;
 use crate::service::{
-    AcceptedInput, CreateSessionCommand, CreateSessionResult, EventSubscription, PendingTurn,
-    SessionCommands, SessionUpdateCommand,
+    CreateSessionCommand, CreateSessionResult, EventSubscription, SessionCommands,
+    SessionUpdateCommand,
 };
 use crate::store::{
     store_failure, InputPut, SwarmBindingRow, SwarmInputRow, SwarmSessionPatch, SwarmSessionRow,
-    SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
+    SwarmSessionUpdate, SwarmStore, SwarmTurnRow, TurnClaim, TurnReservation,
 };
 
 /// Upper bound for a steered turn to be continued by the host's queued run.
@@ -125,14 +138,6 @@ pub(crate) fn set_cancel_settle_wait(wait: Duration) {
         u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
-}
-
-/// Turn identity visible to `GET /sessions` while the turn runs.
-#[derive(Clone, Debug)]
-struct TurnSlot {
-    request_id: String,
-    started_at: String,
-    steer_holds: Vec<Arc<VaultHold>>,
 }
 
 /// Configuration of the in-process runtime.
@@ -216,49 +221,27 @@ struct SpawnRequest<'a> {
 }
 
 /// One live root session: child host, item log, turn slot and SSE channel.
-struct SessionRuntime {
+pub(crate) struct SessionRuntime {
     child: Arc<AcpChild>,
     log: Arc<ItemLog>,
     vault: Option<VaultLive>,
-    /// Serializes turn admission checks; never held across a model turn.
-    admission: AsyncMutex<()>,
-    /// Serializes one steer's reservation with its handoff: `note_steer_for` →
-    /// `session/input/enqueue` → `session/input/dispatch`, and the rollback
-    /// when the handoff fails. The reader claims the oldest unclaimed
-    /// generation for the next run that starts, so the reservation order must
-    /// be the enqueue order; without this lock two concurrent steers can
-    /// enqueue in the opposite order and the earlier dispatch's rollback can
-    /// no longer release the generation the later run claimed, leaving that
-    /// generation unresolved forever.
-    ///
-    /// The reservation also names the turn the input was admitted into, and
-    /// the check runs under this lock, because the turn can close and a
-    /// replacement start while a steer waits here; a steer admitted for the
-    /// closed turn must not be dispatched into its replacement.
-    ///
-    /// 调用方在释放 `admission` 后排队取锁，再把 guard 交给独立任务。
-    /// 此锁不覆盖模型 turn；`NoTurn` 也要先释放它才能重新进入 `admission`。
-    steer: Arc<AsyncMutex<()>>,
+    /// 该宿主代次的控制归属：准入、运行 slot、steer 目标与取消收据。
+    /// 宿主替换会换一个新的 gate，旧代次的迟到控制无法命中新 turn。
+    gate: TurnGate,
     /// 仅供测试观察准入快照已读取；生产路径没有此通知，不改变生产时序。
     #[cfg(test)]
     steer_waiting: tokio::sync::Notify,
-    /// Active turn identity. `Some` means "a turn is running"; the value is
-    /// cleared by the turn owner only.
-    turn: watch::Sender<Option<TurnSlot>>,
 }
 
 impl SessionRuntime {
     fn new(child: Arc<AcpChild>, log: Arc<ItemLog>) -> Self {
-        let (turn, _receiver) = watch::channel(None);
         Self {
             child,
             log,
             vault: None,
-            admission: AsyncMutex::new(()),
-            steer: Arc::new(AsyncMutex::new(())),
+            gate: TurnGate::new(),
             #[cfg(test)]
             steer_waiting: tokio::sync::Notify::new(),
-            turn,
         }
     }
 
@@ -274,7 +257,7 @@ impl SessionRuntime {
     }
 
     fn is_running(&self) -> bool {
-        self.turn.borrow().is_some()
+        self.gate.is_running()
     }
 }
 
@@ -326,7 +309,7 @@ struct TurnLease {
 impl Drop for TurnLease {
     fn drop(&mut self) {
         if self.finished {
-            self.runtime.turn.send_replace(None);
+            self.runtime.gate.clear_if(&self.request_id);
             return;
         }
         let runtime = Arc::clone(&self.runtime);
@@ -338,7 +321,8 @@ impl Drop for TurnLease {
             if let Err(error) = runtime.log.interrupt_turn(&request_id, &turn_id).await {
                 tracing::error!(logical_id = runtime.log.logical_id(), %turn_id, %error, "swarm turn abort settlement failed");
             }
-            runtime.turn.send_replace(None);
+            // 中止结算期间宿主可能已被替换；旧 lease 只清自己的目标。
+            runtime.gate.clear_if(&request_id);
         });
     }
 }
@@ -354,21 +338,13 @@ pub struct HostHistoryPage {
     pub snapshot_token: Option<String>,
 }
 
-/// Per-session SSE hub: the broadcast sender plus the shared item tail.
-///
-/// The tail is updated by the `ItemLog` after each persisted append and read by
-/// SSE heartbeats, so `lastItemSeq` reflects the session, not one viewer.
-#[derive(Clone, Debug)]
-struct StreamHub {
-    logical_id: String,
-    sender: broadcast::Sender<StreamEvent>,
-    tail: Arc<AtomicU64>,
-}
-
+/// One keyed session executor: store, host slot, SSE generation and tasks.
 pub struct AcpSwarmService {
     store: Arc<dyn SwarmStore>,
     /// Shared by every executor the same [`SessionFactory`] assembles.
     config: Arc<ActorServiceConfig>,
+    /// 每会话活动订阅上限；与 Rivet live callback 启动并发分开计数。
+    max_subscriptions: usize,
     /// Deployment-owned session-store handle shared by every child. `None`
     /// keeps the per-child open path.
     session_resources: Option<Arc<dyn SessionResources>>,
@@ -377,18 +353,20 @@ pub struct AcpSwarmService {
     key: Option<LogicalId>,
     /// At most one live root session. A keyed executor only ever holds its own.
     slot: Mutex<Option<Arc<SessionRuntime>>>,
-    /// SSE channel of the current host generation; delete and a host change
-    /// reset it so an old stream never continues into the next host.
+    /// SSE channel of the current host generation; delete, sleep and process
+    /// shutdown end it, a host replacement keeps it so subscriptions continue.
     hub: Mutex<Option<StreamHub>>,
-    /// Accepted cancels whose target turn still holds the slot, keyed by
-    /// `inputId`.
+    /// Receipt candidates whose commit task is still running in this process.
     ///
-    /// A cancel receipt is written only after `session/cancel` was delivered.
-    /// If the host does not leave the slot within the wait bound, a same-key
-    /// replay must deliver the notification again — but only to that same turn.
-    /// The map is live-only: an actor restart drops it, and a new actor never
-    /// re-delivers a cancel addressed to a host that is gone.
-    accepted_cancels: Mutex<HashMap<String, String>>,
+    /// A replay must not settle an `accepted` receipt as failed while its
+    /// commit owns the item/turn writes.
+    inflight_commits: Arc<Mutex<HashSet<String>>>,
+    /// Managed commit/turn tasks; registered before the caller can be cancelled.
+    tasks: Arc<ManagedTasks>,
+    /// Who owns background turn execution: Local on Mini, Rivet in the actor.
+    handoff: Arc<dyn TurnHandoff>,
+    /// Set only when a test injected [`ManualHandoff`]; exposes `run_next`.
+    manual_handoff: Option<Arc<ManualHandoff>>,
     /// Serializes `create_session` so two concurrent creates cannot reserve two
     /// hosts for the same logical id.
     create_lock: AsyncMutex<()>,
@@ -453,20 +431,115 @@ impl AcpSwarmService {
         actor_stop: CancellationToken,
         key: Option<LogicalId>,
     ) -> Self {
+        let tasks = ManagedTasks::new();
+        let handoff: Arc<dyn TurnHandoff> = Arc::new(LocalHandoff::new(Arc::clone(&tasks)));
         Self {
             store,
             config,
+            max_subscriptions: crate::service::DEFAULT_MAX_SUBSCRIPTIONS,
             session_resources,
             key,
             slot: Mutex::new(None),
             hub: Mutex::new(None),
-            accepted_cancels: Mutex::new(HashMap::new()),
+            inflight_commits: Arc::new(Mutex::new(HashSet::new())),
+            tasks,
+            handoff,
+            manual_handoff: None,
             create_lock: AsyncMutex::new(()),
             attach_lock: AsyncMutex::new(()),
             activation: AsyncMutex::new(None),
             actor_stop,
             subagent_reader,
         }
+    }
+
+    /// Inject a test handoff that holds accepted turns until the test runs them.
+    #[must_use]
+    pub fn with_manual_handoff(mut self, handoff: Arc<ManualHandoff>) -> Self {
+        self.handoff = Arc::clone(&handoff) as Arc<dyn TurnHandoff>;
+        self.manual_handoff = Some(handoff);
+        self
+    }
+
+    /// Record accepted turns without starting them; tests drive `run_next_turn`.
+    #[must_use]
+    pub fn defer_turn_execution(self) -> Self {
+        self.with_manual_handoff(Arc::new(ManualHandoff::new()))
+    }
+
+    /// Override the per-session active subscription budget (D6 default 32).
+    ///
+    /// Kept out of [`ActorServiceConfig`] so a deployment that never tunes
+    /// streams does not have to repeat the field in every literal; tests use it
+    /// to exercise the limit at a small value.
+    #[must_use]
+    pub fn with_max_subscriptions(mut self, limit: usize) -> Self {
+        self.max_subscriptions = limit.max(1);
+        self
+    }
+
+    /// Run the oldest accepted-but-not-started turn.
+    pub async fn run_next_turn(&self) -> Option<Result<(), SwarmError>> {
+        self.manual_handoff.as_ref()?.run_next().await
+    }
+
+    /// Accepted turns still waiting for `run_next_turn`.
+    #[must_use]
+    pub fn deferred_turns(&self) -> usize {
+        self.manual_handoff
+            .as_ref()
+            .map_or(0, |handoff| handoff.pending())
+    }
+
+    /// Inject the deployment's background executor (Rivet in the actor).
+    #[cfg(feature = "full")]
+    #[must_use]
+    pub(crate) fn with_turn_handoff(mut self, handoff: Arc<dyn TurnHandoff>) -> Self {
+        self.handoff = handoff;
+        self
+    }
+
+    /// Wait for managed tasks; returns the number still running at the deadline.
+    pub(crate) async fn drain_tasks(&self, grace: Duration) -> usize {
+        self.handoff.drain(grace).await
+    }
+
+    /// Number of in-flight commit/turn tasks (tests and P4 accounting).
+    #[must_use]
+    pub fn managed_task_count(&self) -> usize {
+        self.tasks.active()
+    }
+
+    /// Spawn the commit outside the caller's future and wait only for it.
+    ///
+    /// The receipt is the commit point: once `put_input` inserts it, dropping
+    /// the HTTP future must not cancel the item/reservation/handoff work. The
+    /// caller awaits the commit result through a one-shot, which is not the
+    /// task itself.
+    pub(super) async fn run_commit(
+        &self,
+        prepared: PreparedInput,
+    ) -> Result<InputOutcome, SwarmError> {
+        let key = commit::inflight_key(prepared.logical_id.as_str(), &prepared.submission.input_id);
+        let inflight = InflightGuard::mark(Arc::clone(&self.inflight_commits), key);
+        let activity = self.handoff.begin_activity();
+        let job = CommitJob::new(
+            Arc::clone(&self.store),
+            self.actor_stop.clone(),
+            Arc::clone(&self.handoff),
+            prepared,
+            inflight,
+            activity,
+        );
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let handle = self.tasks.spawn(async move {
+            let result = job.run().await;
+            let _ = sender.send(result);
+        });
+        drop(handle);
+        receiver
+            .await
+            .map_err(|_| SwarmError::upstream_unavailable("commit_task_lost"))?
     }
 
     #[cfg(feature = "full")]
@@ -478,7 +551,7 @@ impl AcpSwarmService {
     #[cfg(feature = "full")]
     pub(super) async fn drain_stopping_turn(&self, logical_id: &LogicalId) {
         if let Ok(runtime) = self.runtime(logical_id) {
-            let mut turn = runtime.turn.subscribe();
+            let mut turn = runtime.gate.subscribe();
             let _ = turn.wait_for(Option::is_none).await;
         }
     }
@@ -486,31 +559,6 @@ impl AcpSwarmService {
     #[must_use]
     pub fn in_memory(config: ActorServiceConfig) -> Self {
         Self::new(Arc::new(crate::store::MemorySwarmStore::new()), config)
-    }
-
-    /// SSE channel and tail of a session. Callers register the stream before
-    /// `create_session` runs the first turn (`SessionCommands::open_stream`).
-    fn hub_for(&self, logical_id: &str) -> StreamHub {
-        let mut hub = self.hub.lock();
-        if let Some(current) = hub.as_ref().filter(|hub| hub.logical_id == logical_id) {
-            return current.clone();
-        }
-        let (sender, _receiver) = broadcast::channel(self.config.channel_capacity.max(1));
-        let created = StreamHub {
-            logical_id: logical_id.to_owned(),
-            sender,
-            tail: Arc::new(AtomicU64::new(0)),
-        };
-        *hub = Some(created.clone());
-        created
-    }
-
-    /// End the key's current stream (delete, or a host the update replaced).
-    fn clear_hub(&self, logical_id: &str) {
-        let mut hub = self.hub.lock();
-        if hub.as_ref().is_some_and(|hub| hub.logical_id == logical_id) {
-            *hub = None;
-        }
     }
 
     /// Whether this executor may stop the Vault host of `id`.
@@ -752,7 +800,7 @@ impl AcpSwarmService {
         // Re-read the sequence so a concurrently appended item is reflected.
         let last_item_seq = self.last_seq(logical_id).await?;
         row.last_item_seq = last_item_seq;
-        let turn = runtime.and_then(|runtime| runtime.turn.borrow().clone());
+        let turn = runtime.and_then(|runtime| runtime.gate.slot());
         let sandbox = self.sandbox_view(&row).await?;
         let required_actions = self.live_required_actions(logical_id);
         let view = self
@@ -844,38 +892,6 @@ impl AcpSwarmService {
             .slot_for(logical_id)
             .is_some_and(|runtime| runtime.log.has_open_turn());
         crate::service::replay_backlog(self.store.as_ref(), &session, start, live_open_turn).await
-    }
-
-    /// Backlog shared by every SSE subscriber (ACP `subscribe`, the actor's
-    /// production `GET /events`, and the gateway's reconnect path).
-    ///
-    /// Order is part of the contract:
-    ///
-    /// 1. settle approvals whose host wait already expired **before** the
-    ///    replay window is read, so a dead `pending` row cannot be projected as
-    ///    a current action;
-    /// 2. replay the persisted rows after the cursor;
-    /// 3. append the current `required_actions` snapshot. A cursor that points
-    ///    after the opening approval row would otherwise never re-learn a
-    ///    still-answerable action. The snapshot reuses the live `event_id`
-    ///    (the oldest pending row's `seq`), so replay and this frame dedupe.
-    pub(crate) async fn subscribe_backlog(
-        &self,
-        logical_id: &LogicalId,
-        start: EventCursor,
-    ) -> Result<Vec<StreamEvent>, SwarmError> {
-        self.ensure_key(logical_id.as_str())?;
-        let runtime = self.slot_for(logical_id);
-        if let Some(runtime) = &runtime {
-            runtime.log.settle_expired_approvals().await?;
-        }
-        let mut backlog = self.replay_after(logical_id, start).await?;
-        if let Some(runtime) = &runtime {
-            if let Some(snapshot) = runtime.log.approval_snapshot_event().await {
-                backlog.push(StreamEvent::Official(snapshot));
-            }
-        }
-        Ok(backlog)
     }
 }
 

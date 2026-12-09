@@ -197,8 +197,9 @@ async fn create_session_inner(
         // Contract: the SSE subscription exists before the first turn is
         // scheduled. The actor may start the turn right after its action reply,
         // so delivery is bounded by the broadcast capacity, not by this
-        // response.
-        let subscription = state.service().open_stream(&logical_id).await;
+        // response. A failed registration answers with a JSON error here and
+        // never starts the first turn: a stream nobody can read is pure loss.
+        let subscription = state.service().open_stream(&logical_id).await?;
         // The receiver is not polled until the response body reaches the
         // client. Running the turn inside `create_session` would buffer every
         // event with no consumer, and a turn longer than the broadcast capacity
@@ -209,28 +210,16 @@ async fn create_session_inner(
         // capacity while the body is unpolled fail with `gap` + EOF; the client
         // reconnects from the last rendered item `seq`.
         command.defer_initial_turn = true;
-        let mut result = state.service().create_session(command).await?;
+        let result = state.service().create_session(command).await?;
         // Build the response (headers plus the initial `session` frame) from
-        // the accepted result; it never waits for the turn to finish.
-        let response = sse::create_response(&result, subscription, state.config().sse_heartbeat);
-        // The actor path schedules the deferred turn itself (`ctx.wait_until`)
-        // and returns no pending turn across the process boundary. The
-        // in-process fake returns it here. Spawn it before answering, mirroring
-        // `submit_event`; the in-process turn does not wait for the response,
-        // whereas the actor's turn may already have started.
-        if let Some(pending) = result.pending_initial.take() {
-            let service = std::sync::Arc::clone(state.service());
-            tokio::spawn(async move {
-                if let Err(error) = service.run_pending_turn(pending).await {
-                    tracing::warn!(
-                        error = %error,
-                        logical_id = %logical_id,
-                        "deferred swarm first turn failed; the stream carries the terminal"
-                    );
-                }
-            });
-        }
-        return Ok(response);
+        // the accepted result; it never waits for the turn to finish. The
+        // executor has already registered the turn before create returned, so
+        // the HTTP layer owns no execution handle.
+        return Ok(sse::create_response(
+            &result,
+            subscription,
+            state.config().sse_heartbeat,
+        ));
     }
 
     let result = state.service().create_session(command).await?;
@@ -423,25 +412,14 @@ pub async fn submit_event(
         }
     };
     // `202` is acceptance, not durable completion: the response is sent once the
-    // receipt, user item, and turn reservation are persisted. The turn itself
-    // runs out-of-band so a slow model cannot hold the HTTP response open.
-    let accepted = state
+    // receipt, user item, turn reservation and handoff are persisted. The turn
+    // itself is owned by the session executor, so this handler never spawns it
+    // and a dropped response future cannot strand an accepted input.
+    let outcome = state
         .service()
         .accept_input(&logical_id, submission)
         .await?;
-    if let Some(pending) = accepted.pending_turn {
-        let service = std::sync::Arc::clone(state.service());
-        tokio::spawn(async move {
-            if let Err(error) = service.run_pending_turn(pending).await {
-                tracing::warn!(
-                    error = %error,
-                    logical_id = %logical_id,
-                    "accepted swarm turn failed; the stream carries the terminal"
-                );
-            }
-        });
-    }
-    Ok((StatusCode::ACCEPTED, Json(accepted.outcome)).into_response())
+    Ok((StatusCode::ACCEPTED, Json(outcome)).into_response())
 }
 
 pub async fn stream_events(

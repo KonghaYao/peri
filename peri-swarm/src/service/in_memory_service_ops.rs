@@ -5,7 +5,28 @@
 
 use super::*;
 
+impl StreamHub {
+    /// 注册接收端并检查每会话预算。
+    ///
+    /// 预算按接收端计数：drop receiver 即归还名额，没有需要手动释放的 lease。
+    /// 接收端同时带上代次结束信号与终止原因。
+    pub(super) fn register(&self, limit: usize) -> Result<SubscriptionStream, SwarmError> {
+        let live = self.sender.subscribe();
+        if self.sender.receiver_count() > limit.max(1) {
+            return Err(SwarmError::subscription_budget_exhausted());
+        }
+        Ok(SubscriptionStream::ending(live, self.end.subscribe()))
+    }
+}
+
 impl InMemorySwarmService {
+    /// 覆盖每会话订阅预算；测试用它把上限压到可观察的小值。
+    #[must_use]
+    pub fn with_max_subscriptions(mut self, limit: usize) -> Self {
+        self.config.max_subscriptions = limit.max(1);
+        self
+    }
+
     #[must_use]
     pub fn new(store: std::sync::Arc<dyn SwarmStore>, config: ServiceConfig) -> Self {
         Self {
@@ -49,13 +70,23 @@ impl InMemorySwarmService {
                 .or_insert_with(|| {
                     let (sender, _receiver) =
                         broadcast::channel(self.config.channel_capacity.max(1));
+                    let (end, _receiver) = watch::channel(None);
                     StreamHub {
                         sender,
                         tail: Arc::new(AtomicU64::new(0)),
+                        end,
                     }
                 })
                 .clone()
         })
+    }
+
+    /// 向会话的实时通道注入一条事件。
+    ///
+    /// fake 只产生自己模拟的事件；契约测试用它构造 fake 不产生的帧（未知官方
+    /// 事件、原始透传帧），验证公共 SSE 的转发契约。
+    pub fn broadcast_event(&self, logical_id: &str, event: StreamEvent) {
+        self.broadcast(logical_id, event);
     }
 
     pub(super) fn note_tail(&self, logical_id: &str, seq: u64) {
@@ -789,18 +820,15 @@ impl InMemorySwarmService {
         Ok(())
     }
 
-    /// Persist the create's initial input and either run it or defer it.
-    ///
-    /// The user item is written exactly once in both modes. A deferred turn
-    /// carries the `turn_id` derived from that item, so running it later opens
-    /// the same turn the synchronous path would and cannot duplicate the input.
+    /// Persist the create's initial input and either run it or leave it
+    /// accepted-but-not-started. The fake never returns an execution handle.
     pub(super) async fn accept_initial_turn(
         &self,
         logical_id: &LogicalId,
         text: &str,
         input_id: Option<&str>,
         defer: bool,
-    ) -> Result<Option<PendingTurn>, SwarmError> {
+    ) -> Result<(), SwarmError> {
         let (_, item_id) = match input_id {
             Some(input_id) => {
                 let submission = InputSubmission {
@@ -822,7 +850,7 @@ impl InMemorySwarmService {
                     if existing.fingerprint != fingerprint {
                         return Err(SwarmError::input_conflict(input_id));
                     }
-                    return Ok(None);
+                    return Ok(());
                 }
                 let receipt = SwarmInputRow {
                     logical_id: logical_id.as_str().to_owned(),
@@ -837,7 +865,7 @@ impl InMemorySwarmService {
                         if existing.fingerprint != fingerprint {
                             return Err(SwarmError::input_conflict(input_id));
                         }
-                        return Ok(None);
+                        return Ok(());
                     }
                     Err(error) => {
                         tracing::warn!(error = %error, "swarm input receipt write failed");
@@ -850,17 +878,11 @@ impl InMemorySwarmService {
             None => self.record_user_input(logical_id, None, text).await?,
         };
         let turn_id = turn_id_for_item(&item_id);
-        if defer {
-            return Ok(Some(PendingTurn {
-                logical_id: logical_id.clone(),
-                text: text.to_owned(),
-                turn_id,
-                input_id: input_id.map(str::to_owned),
-                vault_hold: None,
-            }));
+        if defer && self.config.turn_policy == super::TurnPolicy::Deferred {
+            return Ok(());
         }
         self.run_turn(logical_id, text, &turn_id).await?;
-        Ok(None)
+        Ok(())
     }
 
     /// Backlog for a subscription. A tail subscription has no backlog and is

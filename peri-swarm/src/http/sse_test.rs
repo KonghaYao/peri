@@ -112,7 +112,6 @@ async fn create_stream_starts_with_the_official_session_frame() {
     let result = CreateSessionResult {
         session: session_view("agent-01"),
         created: true,
-        pending_initial: None,
     };
     let response = create_response(&result, subscription, Duration::from_secs(60));
     sender
@@ -148,7 +147,6 @@ async fn attach_stream_does_not_emit_session_created() {
     let result = CreateSessionResult {
         session: session_view("agent-01"),
         created: false,
-        pending_initial: None,
     };
     let response = create_response(&result, subscription, Duration::from_secs(60));
     sender
@@ -256,8 +254,56 @@ async fn a_lagged_subscription_reports_one_gap_and_ends() {
     );
     assert!(text.contains("event: gap"), "{text}");
     assert!(
-        text.contains("\"fromSeq\":1,\"toSeq\":2"),
-        "the gap names the dropped sequence range: {text}"
+        text.contains("\"fromSeq\":1,\"toSeq\":2,\"reason\":\"lag\""),
+        "the gap names the dropped range and why the stream ended: {text}"
+    );
+}
+
+/// An unknown inner frame (a newer actor's event family, or one this build
+/// cannot decode) is re-emitted with its original name, id and payload, and the
+/// stream keeps going: nothing is silently dropped on the way to the client.
+#[tokio::test]
+async fn an_unknown_inner_frame_reaches_the_public_stream_verbatim() {
+    let (sender, receiver) = broadcast::channel(8);
+    let subscription = EventSubscription::new(
+        vec![StreamEvent::Raw(crate::domain::RawFrame {
+            event: "agent.session.future".to_owned(),
+            id: Some(7),
+            data: "{\"type\":\"agent.session.future\",\"n\":1}".to_owned(),
+        })],
+        receiver,
+        Arc::new(AtomicU64::new(0)),
+    );
+    let response = axum::response::Sse::new(event_stream(
+        subscription,
+        Duration::from_secs(60),
+        Vec::new(),
+    ))
+    .into_response();
+    sender.send(item(1)).expect("a later persisted row");
+    drop(sender);
+
+    let body = tokio::time::timeout(
+        Duration::from_secs(5),
+        to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("the closed channel ends the stream")
+    .expect("body");
+    let text = String::from_utf8_lossy(&body);
+    let first = text.split("\n\n").next().expect("first frame");
+    assert!(first.contains("event: agent.session.future"), "{text}");
+    assert!(
+        first.contains("data: {\"type\":\"agent.session.future\",\"n\":1}"),
+        "the raw payload is unchanged: {text}"
+    );
+    assert!(
+        first.contains("id: 7"),
+        "the raw frame keeps its SSE id: {text}"
+    );
+    assert!(
+        text.contains("data: {\"id\":\"itim_test\",\"seq\":1"),
+        "the persisted item after it is still delivered: {text}"
     );
 }
 

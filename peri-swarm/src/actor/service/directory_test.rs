@@ -73,7 +73,7 @@ async fn pre_subscribe_creates_the_key_without_a_row() {
     let (directory, store) = directory();
     let id = key("agent-streaming");
 
-    let subscription = directory.open_stream(&id).await;
+    let subscription = directory.open_stream(&id).await.expect("pre-subscribe");
     assert!(subscription.backlog().is_empty());
     assert_eq!(directory.entry_count(), 1);
     assert!(store

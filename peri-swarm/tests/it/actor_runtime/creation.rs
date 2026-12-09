@@ -15,18 +15,19 @@ async fn create_on_a_reserved_turn_is_refused_before_the_user_item() {
     let service = AcpSwarmService::new(
         Arc::new(MemorySwarmStore::new()),
         service_config(&base_url, &tmp),
-    );
+    )
+    .defer_turn_execution();
     let logical = LogicalId::parse("agent-create-reserved").expect("logical id");
     service
         .create_session(create_command(&logical, &cwd, None))
         .await
         .expect("create");
 
-    let accepted = service
+    service
         .accept_input(&logical, user_input(&uuid(31), InputMode::Turn, "occupied"))
         .await
         .expect("accept");
-    assert!(accepted.pending_turn.is_some(), "the turn is due");
+    assert_eq!(service.deferred_turns(), 1, "the turn is due");
     assert_eq!(stub.main_calls(), 0, "the accepted turn has not run");
     let before = items_of(&service, &logical).await;
     assert_eq!(before.len(), 1, "one user item opened the turn");
@@ -68,26 +69,28 @@ async fn create_on_a_running_turn_is_refused_before_the_user_item() {
     stub.set_delay(3_000);
     let tmp = tempfile::tempdir().expect("tempdir");
     let cwd = tmp.path().to_path_buf();
-    let service = Arc::new(AcpSwarmService::new(
-        Arc::new(MemorySwarmStore::new()),
-        service_config(&base_url, &tmp),
-    ));
+    let service = Arc::new(
+        AcpSwarmService::new(
+            Arc::new(MemorySwarmStore::new()),
+            service_config(&base_url, &tmp),
+        )
+        .defer_turn_execution(),
+    );
     let logical = LogicalId::parse("agent-create-running").expect("logical id");
     service
         .create_session(create_command(&logical, &cwd, None))
         .await
         .expect("create");
-    let accepted = service
+    service
         .accept_input(
             &logical,
             user_input(&uuid(41), InputMode::Turn, "long task"),
         )
         .await
         .expect("accept");
-    let pending = accepted.pending_turn.expect("the turn is due");
     let runner = {
         let service = Arc::clone(&service);
-        tokio::spawn(async move { service.run_pending_turn(pending).await })
+        tokio::spawn(async move { service.run_next_turn().await.expect("a queued turn") })
     };
     // The model request proves the prompt is in flight and holds the slot.
     assert!(
@@ -153,7 +156,8 @@ async fn existing_idle_row_defers_the_first_turn_exactly_once() {
     let service = AcpSwarmService::new(
         Arc::new(MemorySwarmStore::new()),
         service_config(&base_url, &tmp),
-    );
+    )
+    .defer_turn_execution();
     let logical = LogicalId::parse("agent-create-existing-defer").expect("logical id");
     let first = service
         .create_session(create_command(&logical, &cwd, None))
@@ -165,7 +169,7 @@ async fn existing_idle_row_defers_the_first_turn_exactly_once() {
     command.defer_initial_turn = true;
     let reused = service.create_session(command).await.expect("reuse");
     assert!(!reused.created, "an existing row is not a new session");
-    let pending = reused.pending_initial.expect("the first turn is deferred");
+    assert_eq!(service.deferred_turns(), 1, "the first turn is deferred");
     assert_eq!(
         reused.session.last_item_seq, 1,
         "defer persisted only the user item"
@@ -176,8 +180,9 @@ async fn existing_idle_row_defers_the_first_turn_exactly_once() {
     assert_eq!(before.len(), 1, "one user item, no assistant item");
 
     service
-        .run_pending_turn(pending)
+        .run_next_turn()
         .await
+        .expect("a queued first turn")
         .expect("run the deferred first turn");
     wait_idle(&service, &logical).await;
     assert_eq!(stub.main_calls(), 1, "one turn request after the reuse");
@@ -232,7 +237,8 @@ async fn creating_row_resumes_with_the_persisted_root_session_id() {
         .await
         .expect("seed the interrupted create row");
 
-    let service = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp));
+    let service = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp))
+        .defer_turn_execution();
     let resumed = service
         .create_session(create_command(&logical, &cwd, None))
         .await
@@ -277,7 +283,8 @@ async fn creating_row_with_a_persisted_peri_session_reattaches_without_replaying
     let logical = LogicalId::parse("agent-create-reattach").expect("logical id");
     let command = create_command(&logical, &cwd, Some("hello"));
 
-    let first = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp));
+    let first = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp))
+        .defer_turn_execution();
     let created = first
         .create_session(command.clone())
         .await
@@ -307,7 +314,8 @@ async fn creating_row_with_a_persisted_peri_session_reattaches_without_replaying
         .await
         .expect("mark the create as interrupted");
 
-    let second = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp));
+    let second = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp))
+        .defer_turn_execution();
     // `stream:true` retries with the same deferred-create flag; the recovery
     // window must not turn the already persisted input into a second turn.
     let mut retry = command.clone();
@@ -318,8 +326,9 @@ async fn creating_row_with_a_persisted_peri_session_reattaches_without_replaying
         .expect("reattach to the persisted session");
 
     assert!(!resumed.created);
-    assert!(
-        resumed.pending_initial.is_none(),
+    assert_eq!(
+        second.deferred_turns(),
+        0,
         "a persisted item means the interrupted attempt already recorded the input"
     );
     assert_eq!(resumed.session.root_session_id, reserved);
@@ -346,7 +355,8 @@ async fn retried_create_keeps_one_row_and_the_first_root_session_id() {
     let cwd = tmp.path().to_path_buf();
     let store: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
     let logical = LogicalId::parse("agent-create-retry").expect("logical id");
-    let service = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp));
+    let service = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp))
+        .defer_turn_execution();
 
     let created = service
         .create_session(create_command(&logical, &cwd, None))
@@ -395,7 +405,8 @@ async fn failed_create_keeps_the_creating_row_and_retries_with_the_same_root_id(
             settings_json: Some(json!({ "config": {} }).to_string()),
             ..service_config(&base_url, &tmp)
         },
-    );
+    )
+    .defer_turn_execution();
     let mut command = create_command(&logical, &cwd, Some("hello"));
     command.root_session_id = Some(reserved.clone());
     let error = failing
@@ -413,7 +424,8 @@ async fn failed_create_keeps_the_creating_row_and_retries_with_the_same_root_id(
     assert_eq!(row.state, SessionState::Creating);
     assert_eq!(row.root_session_id, reserved);
 
-    let service = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp));
+    let service = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp))
+        .defer_turn_execution();
     let recovered = service
         .create_session(create_command(&logical, &cwd, Some("hello")))
         .await
@@ -476,7 +488,8 @@ async fn unknown_profile_slot_is_a_structured_502_and_the_identity_is_reusable()
             settings_json: Some(unknown_slot),
             ..service_config(&base_url, &tmp)
         },
-    );
+    )
+    .defer_turn_execution();
     let error = failing
         .create_session(create_command(&logical, &cwd, Some("hello")))
         .await
@@ -507,7 +520,8 @@ async fn unknown_profile_slot_is_a_structured_502_and_the_identity_is_reusable()
     assert_eq!(row.state, SessionState::Creating);
 
     // Safe retry: correct the alias, reuse the persisted identity, run once.
-    let service = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp));
+    let service = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp))
+        .defer_turn_execution();
     let recovered = service
         .create_session(create_command(&logical, &cwd, Some("hello")))
         .await
@@ -531,7 +545,8 @@ async fn create_rejects_a_root_session_id_the_host_could_never_honor() {
             channel_capacity: 16,
             ..ActorServiceConfig::default()
         },
-    );
+    )
+    .defer_turn_execution();
     let logical = LogicalId::parse("agent-create-bad-root").expect("logical id");
     let mut command = create_command(&logical, tmp.path(), None);
     command.root_session_id = Some("not-a-uuid".to_owned());

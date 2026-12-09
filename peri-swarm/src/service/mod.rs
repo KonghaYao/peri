@@ -93,14 +93,13 @@ pub struct CreateSessionCommand {
     /// generates it before routing to the actor so a retried create addresses
     /// the same identity; `None` keeps the S4 behavior (service generates one).
     pub root_session_id: Option<String>,
-    /// Internal `stream:true` switch: record the initial input and return its
-    /// turn as [`CreateSessionResult::pending_initial`] instead of executing it
-    /// before the response. Every other create runs the first turn inside
-    /// `create_session`, so its errors surface as the HTTP status.
+    /// Internal `stream:true` switch: record and hand off the initial input,
+    /// then answer without waiting for the turn. Every other create waits for
+    /// the first turn's terminal, so its errors surface as the HTTP status.
     ///
-    /// The service still owns acceptance: the user item is persisted here, and
-    /// the deferred [`PendingTurn`] reuses its `turn_id`, so running it later
-    /// cannot duplicate the input.
+    /// Both modes write the same receipt (`initial:<rootSessionId>` for a
+    /// create without a caller key), deterministic user item and queued turn
+    /// reservation; only the wait differs.
     pub defer_initial_turn: bool,
 }
 
@@ -205,20 +204,97 @@ impl SessionUpdateCommand {
 pub struct CreateSessionResult {
     pub session: SessionView,
     pub created: bool,
-    /// First turn deferred by [`CreateSessionCommand::defer_initial_turn`].
+}
+
+/// Per-session active subscription budget (D6).
+///
+/// It counts live viewers of one session and is independent of the engine's
+/// live-callback start limit: a session may hold 32 streams while the actor
+/// still admits callbacks at its own pace.
+pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 32;
+
+/// Live receiver of one [`EventSubscription`].
+///
+/// The receiver owns the streaming half of the subscription. When the session
+/// generation ends (delete, sleep, or a replaced host), the hub signals through
+/// [`Self::ending`]'s watch channel, so the stream ends promptly even if a
+/// stale writer (the item log of a runtime that is being torn down) still
+/// holds a broadcast sender clone. The watch value is the terminal `gap`
+/// reason: `None` means a plain EOF (the process is simply going away).
+#[derive(Debug)]
+pub struct SubscriptionStream {
+    live: broadcast::Receiver<StreamEvent>,
+    end: Option<tokio::sync::watch::Receiver<Option<crate::domain::GapReason>>>,
+}
+
+impl SubscriptionStream {
+    /// A receiver without a generation signal; the broadcast sender going away
+    /// is the only end condition (test doubles and detached readers).
+    #[must_use]
+    pub fn detached(live: broadcast::Receiver<StreamEvent>) -> Self {
+        Self { live, end: None }
+    }
+
+    /// A receiver that ends as soon as `end` flips or its sender is dropped.
+    #[must_use]
+    pub(crate) fn ending(
+        live: broadcast::Receiver<StreamEvent>,
+        end: tokio::sync::watch::Receiver<Option<crate::domain::GapReason>>,
+    ) -> Self {
+        Self {
+            live,
+            end: Some(end),
+        }
+    }
+
+    /// The terminal reason written by the generation owner, if any.
     ///
-    /// Never serialized: the actor runs it locally after answering the action,
-    /// and the gateway envelope must not carry execution state across the
-    /// process boundary. An in-process caller (the HTTP handler on the fake)
-    /// consumes it to run the turn after returning the SSE response.
-    #[serde(skip)]
-    pub pending_initial: Option<PendingTurn>,
+    /// Read after [`Self::recv`] returned `Closed`: the stream reports a
+    /// terminal `gap` when a reason exists and a plain EOF otherwise.
+    #[must_use]
+    pub(crate) fn end_reason(&self) -> Option<crate::domain::GapReason> {
+        self.end.as_ref().and_then(|end| *end.borrow())
+    }
+
+    /// Next live event; `Closed` once the sender or the generation ends.
+    pub async fn recv(&mut self) -> Result<StreamEvent, broadcast::error::RecvError> {
+        let Self { live, end } = self;
+        let Some(end) = end.as_mut() else {
+            return live.recv().await;
+        };
+        if end.borrow().is_some() {
+            return Err(broadcast::error::RecvError::Closed);
+        }
+        tokio::select! {
+            biased;
+            // 代次结束优先于队列中尚未消费的帧：删除/休眠必须立刻 EOF。
+            changed = end.changed() => {
+                let _ = changed;
+                Err(broadcast::error::RecvError::Closed)
+            }
+            received = live.recv() => received,
+        }
+    }
+
+    /// Non-blocking variant of [`Self::recv`].
+    pub fn try_recv(&mut self) -> Result<StreamEvent, broadcast::error::TryRecvError> {
+        if let Some(end) = self.end.as_ref() {
+            if end.borrow().is_some() {
+                return Err(broadcast::error::TryRecvError::Closed);
+            }
+        }
+        self.live.try_recv()
+    }
 }
 
 /// A live SSE subscription: persisted backlog first, then broadcast events.
 ///
 /// Implementations must create the broadcast receiver **before** reading the
 /// backlog so no event can fall between replay and live delivery.
+///
+/// `start` is the durable position the caller registered with; it is the
+/// initial dedupe cursor. The caller's cursor is never re-derived from the
+/// tail: `tail` is progress information only.
 ///
 /// `tail` is the session's current `MAX(seq)`, shared with the writer that
 /// appends items. The SSE heartbeat reports it, so a client can distinguish
@@ -227,8 +303,9 @@ pub struct CreateSessionResult {
 #[derive(Debug)]
 pub struct EventSubscription {
     backlog: Vec<StreamEvent>,
-    live: broadcast::Receiver<StreamEvent>,
+    live: SubscriptionStream,
     tail: Arc<AtomicU64>,
+    start: u64,
 }
 
 impl EventSubscription {
@@ -238,10 +315,22 @@ impl EventSubscription {
         live: broadcast::Receiver<StreamEvent>,
         tail: Arc<AtomicU64>,
     ) -> Self {
+        Self::starting_at(backlog, SubscriptionStream::detached(live), tail, 0)
+    }
+
+    /// Same as [`Self::new`] with an explicit durable start position.
+    #[must_use]
+    pub(crate) fn starting_at(
+        backlog: Vec<StreamEvent>,
+        live: SubscriptionStream,
+        tail: Arc<AtomicU64>,
+        start: u64,
+    ) -> Self {
         Self {
             backlog,
             live,
             tail,
+            start,
         }
     }
 
@@ -251,52 +340,20 @@ impl EventSubscription {
         Arc::clone(&self.tail)
     }
 
+    /// Durable position the subscription was registered with.
     #[must_use]
-    pub fn into_parts(self) -> (Vec<StreamEvent>, broadcast::Receiver<StreamEvent>) {
+    pub(crate) fn start(&self) -> u64 {
+        self.start
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<StreamEvent>, SubscriptionStream) {
         (self.backlog, self.live)
     }
 
     #[must_use]
     pub fn backlog(&self) -> &[StreamEvent] {
         &self.backlog
-    }
-}
-
-/// A turn that became due during acceptance.
-///
-/// `turn_id` is derived from the persisted user item (see
-/// [`crate::domain::turn_id_for_item`]); it must be reused by replay, so it is
-/// carried here instead of being minted when the execution starts.
-#[derive(Clone, Debug)]
-pub struct PendingTurn {
-    pub logical_id: LogicalId,
-    pub text: String,
-    pub turn_id: String,
-    /// Receipt this turn executes, when the input carried one. Used to advance
-    /// `swarm_inputs.state` to `handed_off`/`failed`; `None` for a create whose
-    /// initial input has no idempotency key.
-    pub input_id: Option<String>,
-    pub(crate) vault_hold: Option<Arc<crate::actor::vault_mount::VaultHold>>,
-}
-
-/// Result of the durable half of `POST /events`.
-///
-/// `outcome` is safe to return with `202`; `pending_turn` is the work the caller
-/// may run after responding. The HTTP layer spawns it, so the response no longer
-/// waits for the turn terminal.
-#[derive(Clone, Debug)]
-pub struct AcceptedInput {
-    pub outcome: InputOutcome,
-    pub pending_turn: Option<PendingTurn>,
-}
-
-impl AcceptedInput {
-    #[must_use]
-    pub fn settled(outcome: InputOutcome) -> Self {
-        Self {
-            outcome,
-            pending_turn: None,
-        }
     }
 }
 
@@ -623,10 +680,10 @@ pub(crate) async fn project_session_with_error(
 pub trait SwarmService: Send + Sync {
     /// Create or reuse the session.
     ///
-    /// With [`CreateSessionCommand::defer_initial_turn`] the initial user item
-    /// is persisted but its turn is returned as
-    /// [`CreateSessionResult::pending_initial`] for the caller to run through
-    /// [`SwarmService::run_pending_turn`].
+    /// [`CreateSessionCommand::defer_initial_turn`] still writes the receipt,
+    /// user item and turn reservation; only the caller's wait differs. The
+    /// first turn is owned by the executor's managed handoff and is never
+    /// returned across the port.
     async fn create_session(
         &self,
         command: CreateSessionCommand,
@@ -691,32 +748,26 @@ pub trait SwarmService: Send + Sync {
     /// restarts and never counts a replayed `usage_update` twice.
     async fn agent_metrics(&self, window: MetricsWindow) -> Result<AgentMetrics, SwarmError>;
 
-    /// Durably accept one input: idempotency resolution, receipt write, and the
-    /// user item. The returned [`AcceptedInput::pending_turn`] is the execution
-    /// the caller runs **after** the `202`.
+    /// Durably accept one input: idempotency resolution, receipt write, the
+    /// user item, and the turn reservation.
+    ///
+    /// The response is a receipt: execution belongs to the session executor's
+    /// managed turn task, which the port never exposes. A same-key replay
+    /// returns the original outcome without executing or appending a second
+    /// item.
     async fn accept_input(
         &self,
         logical_id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<AcceptedInput, SwarmError>;
+    ) -> Result<InputOutcome, SwarmError>;
 
-    /// Execute a turn previously accepted by [`SwarmService::accept_input`].
-    async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError>;
-
-    /// Accept and execute in one call. Tests and internal callers use this;
-    /// the HTTP layer uses [`SwarmService::accept_input`] plus a spawned
-    /// [`SwarmService::run_pending_turn`] so `202` never waits for a terminal.
+    /// Accept and wait for the turn terminal (Mini), or return once the input
+    /// is handed off when the implementation is a remote dispatcher.
     async fn submit_input(
         &self,
         logical_id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<InputOutcome, SwarmError> {
-        let accepted = self.accept_input(logical_id, submission).await?;
-        if let Some(pending) = accepted.pending_turn {
-            self.run_pending_turn(pending).await?;
-        }
-        Ok(accepted.outcome)
-    }
+    ) -> Result<InputOutcome, SwarmError>;
 
     async fn list_items(
         &self,
@@ -736,7 +787,12 @@ pub trait SwarmService: Send + Sync {
 
     /// Register a stream before `POST /sessions` executes the first turn.
     /// Must not create or touch session rows.
-    async fn open_stream(&self, logical_id: &LogicalId) -> EventSubscription;
+    ///
+    /// Failure is reported **before** the create runs, so the HTTP layer can
+    /// answer with a JSON error instead of a `200` SSE body that ends at once.
+    /// A session over its subscription budget fails with `503
+    /// upstream_unavailable` and `reason=subscription_budget_exhausted`.
+    async fn open_stream(&self, logical_id: &LogicalId) -> Result<EventSubscription, SwarmError>;
 
     /// Answer one pending MCP approval (`agent.session.input.mcp_approval_request_result`).
     ///

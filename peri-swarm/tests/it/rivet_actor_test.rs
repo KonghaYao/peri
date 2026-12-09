@@ -35,14 +35,13 @@ use peri_swarm::domain::{
     LogicalId, McpToolSpec, SessionState, StreamEvent, TurnEvent,
 };
 use peri_swarm::gateway::{RivetDispatch, RivetServiceConfig, RivetSwarmService};
-use peri_swarm::service::{CreateSessionCommand, SwarmService};
+use peri_swarm::service::{CreateSessionCommand, SubscriptionStream, SwarmService};
 use peri_swarm::store::{MemorySwarmStore, SwarmSessionRow, SwarmStore};
 use reqwest::header::HeaderMap;
 use reqwest::Method;
 use rivetkit::client::{Client, ClientConfig, GetOrCreateOptions};
 use rivetkit::{EngineSpawnMode, ServeConfig, TypedActorHandle};
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
 use tokio::time::{timeout, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -293,7 +292,7 @@ fn user_input(id: &str, text: &str) -> InputSubmission {
 }
 
 async fn collect_until_terminal(
-    receiver: &mut broadcast::Receiver<StreamEvent>,
+    receiver: &mut SubscriptionStream,
     within: Duration,
 ) -> (Vec<peri_swarm::domain::ItemView>, Option<TurnEvent>) {
     let mut items = Vec::new();
@@ -316,7 +315,7 @@ async fn collect_until_terminal(
                 }
             }
             StreamEvent::Gap { .. } => {}
-            StreamEvent::Official(_) => {}
+            StreamEvent::Official(_) | StreamEvent::Raw(_) => {}
         }
     }
     (items, None)
@@ -413,7 +412,8 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
     // engine buffered the actor's SSE response, this call would never return.
     let pre_create = timeout(Duration::from_secs(20), service.open_stream(&logical_a))
         .await
-        .expect("open_stream returns as soon as the actor sends headers");
+        .expect("open_stream returns as soon as the actor sends headers")
+        .expect("pre-subscribe");
     let (_, mut first_turn) = pre_create.into_parts();
 
     // S8a1: the caller-declared MCP declaration crosses the gateway/actor
@@ -729,6 +729,7 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
                 StreamEvent::Turn(_)
                 | StreamEvent::Gap { .. }
                 | StreamEvent::Official(_)
+                | StreamEvent::Raw(_)
                 | StreamEvent::Delta(_) => {}
             }
         }
@@ -831,5 +832,7 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
 
 #[path = "rivet_actor_idle_turn_test.rs"]
 mod idle_turn_tests;
+#[path = "rivet_actor_p3_test.rs"]
+mod p3_tests;
 #[path = "rivet_actor_replica_test.rs"]
 mod replica_tests;

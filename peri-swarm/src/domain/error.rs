@@ -722,6 +722,30 @@ impl SwarmError {
         .with_details(serde_json::json!({ "operation": operation }))
     }
 
+    /// 503 for an event subscription the caller can safely retry later.
+    ///
+    /// Unlike [`Self::upstream_unavailable`] (a `502` for a failed upstream
+    /// call), the subscription was never handed out: no stream headers were
+    /// sent, so the caller may retry the same create/attach request.
+    #[must_use]
+    pub fn subscription_unavailable(operation: &str, reason: &str) -> Self {
+        Self::new(
+            ErrorKind::Unavailable,
+            ErrorCode::UpstreamUnavailable,
+            "the event subscription could not be opened; retry after the session settles",
+        )
+        .with_details(serde_json::json!({ "operation": operation, "reason": reason }))
+    }
+
+    /// 503 when a session holds its maximum number of live subscriptions (D4).
+    ///
+    /// The budget is per session and per layer, separate from the engine's
+    /// live-callback start limit.
+    #[must_use]
+    pub fn subscription_budget_exhausted() -> Self {
+        Self::subscription_unavailable("open_subscription", "subscription_budget_exhausted")
+    }
+
     /// The caller named a profile alias outside the configured set.
     ///
     /// Only the caller-supplied alias is echoed; upstream route names never

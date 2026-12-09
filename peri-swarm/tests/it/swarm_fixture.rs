@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ use peri_swarm::domain::{
 use peri_swarm::store::{
     InputPut, MemorySwarmStore, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage,
     SwarmItemRow, SwarmSessionPatch, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
-    SwarmTurnUsageRow, VaultStore,
+    SwarmTurnUsageRow, TurnClaim, TurnReservation, VaultStore,
 };
 use peri_swarm::vaults::VaultError;
 
@@ -42,6 +42,7 @@ pub(crate) enum GateMethod {
     GetSession,
     HasOpenTurn,
     LastSeq,
+    ReserveTurn,
 }
 
 /// One releasable block point, shared by the store and the test.
@@ -113,6 +114,11 @@ impl Gate {
 pub(crate) struct GatedStore {
     inner: Arc<MemorySwarmStore>,
     gates: Mutex<HashMap<(GateMethod, String), Arc<Gate>>>,
+    fail_input_reads: AtomicUsize,
+    fail_item_appends: AtomicUsize,
+    fail_turn_reservations: AtomicUsize,
+    fail_terminal_writes: AtomicUsize,
+    fail_last_seq_after_turn: AtomicUsize,
 }
 
 impl GatedStore {
@@ -120,7 +126,53 @@ impl GatedStore {
         Self {
             inner,
             gates: Mutex::new(HashMap::new()),
+            fail_input_reads: AtomicUsize::new(0),
+            fail_item_appends: AtomicUsize::new(0),
+            fail_turn_reservations: AtomicUsize::new(0),
+            fail_terminal_writes: AtomicUsize::new(0),
+            fail_last_seq_after_turn: AtomicUsize::new(0),
         }
+    }
+
+    /// Fail the next `count` receipt reads before touching the store.
+    pub(crate) fn fail_next_input_reads(&self, count: usize) {
+        self.fail_input_reads.store(count, Ordering::SeqCst);
+    }
+
+    /// Fail the next `count` item appends before touching the store.
+    pub(crate) fn fail_next_item_appends(&self, count: usize) {
+        self.fail_item_appends.store(count, Ordering::SeqCst);
+    }
+
+    /// Fail the next `count` queued-turn reservations.
+    pub(crate) fn fail_next_turn_reservations(&self, count: usize) {
+        self.fail_turn_reservations.store(count, Ordering::SeqCst);
+    }
+
+    /// Fail the next `count` terminal turn writes.
+    pub(crate) fn fail_next_terminal_writes(&self, count: usize) {
+        self.fail_terminal_writes.store(count, Ordering::SeqCst);
+    }
+
+    /// Fail the next `count` seq reads taken while a turn reservation is open.
+    ///
+    /// The accepted response reads the seq after reserving the turn; this arm
+    /// only fires once the queued row exists, so pre-reservation reads keep
+    /// working.
+    pub(crate) fn fail_next_last_seq_after_turn(&self, count: usize) {
+        self.fail_last_seq_after_turn.store(count, Ordering::SeqCst);
+    }
+
+    fn take_failure(counter: &AtomicUsize) -> bool {
+        let mut current = counter.load(Ordering::SeqCst);
+        while current > 0 {
+            match counter.compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(next) => current = next,
+            }
+        }
+        false
     }
 
     /// Install (or reuse) a gate for one method and logical id.
@@ -220,6 +272,11 @@ impl SwarmStore for GatedStore {
         rows: &[SwarmItemRow],
         progress: Option<SwarmSessionUpdate>,
     ) -> Result<(), StoreError> {
+        if Self::take_failure(&self.fail_item_appends) {
+            return Err(StoreError::Unavailable(
+                "injected item append failure".into(),
+            ));
+        }
         self.inner.swarm_append_items(rows, progress).await
     }
 
@@ -257,6 +314,18 @@ impl SwarmStore for GatedStore {
 
     async fn swarm_last_seq(&self, logical_id: &str) -> Result<u64, StoreError> {
         self.pass(GateMethod::LastSeq, logical_id).await;
+        if self.fail_last_seq_after_turn.load(Ordering::SeqCst) > 0
+            && self
+                .inner
+                .swarm_has_open_turn(logical_id)
+                .await
+                .unwrap_or(false)
+            && Self::take_failure(&self.fail_last_seq_after_turn)
+        {
+            return Err(StoreError::Unavailable(
+                "injected post-reservation last seq read failure".to_owned(),
+            ));
+        }
         self.inner.swarm_last_seq(logical_id).await
     }
 
@@ -277,6 +346,11 @@ impl SwarmStore for GatedStore {
         logical_id: &str,
         input_id: &str,
     ) -> Result<Option<SwarmInputRow>, StoreError> {
+        if Self::take_failure(&self.fail_input_reads) {
+            return Err(StoreError::Unavailable(
+                "injected input read failure".into(),
+            ));
+        }
         self.inner.swarm_get_input(logical_id, input_id).await
     }
 
@@ -325,7 +399,33 @@ impl SwarmStore for GatedStore {
     }
 
     async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError> {
+        if !row.status.is_open() && Self::take_failure(&self.fail_terminal_writes) {
+            return Err(StoreError::Unavailable(
+                "injected terminal turn write failure".into(),
+            ));
+        }
         self.inner.swarm_upsert_turn(row).await
+    }
+
+    async fn swarm_reserve_turn(&self, row: SwarmTurnRow) -> Result<TurnReservation, StoreError> {
+        if Self::take_failure(&self.fail_turn_reservations) {
+            return Err(StoreError::Unavailable(
+                "injected turn reservation failure".into(),
+            ));
+        }
+        self.pass(GateMethod::ReserveTurn, &row.logical_id).await;
+        self.inner.swarm_reserve_turn(row).await
+    }
+
+    async fn swarm_claim_turn(
+        &self,
+        logical_id: &str,
+        turn_id: &str,
+        started_at: i64,
+    ) -> Result<TurnClaim, StoreError> {
+        self.inner
+            .swarm_claim_turn(logical_id, turn_id, started_at)
+            .await
     }
 
     async fn swarm_record_turn_usage(

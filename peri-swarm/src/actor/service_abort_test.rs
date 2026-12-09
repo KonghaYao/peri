@@ -2,16 +2,16 @@ use super::*;
 use crate::domain::{SessionStatus, TurnStatus};
 use crate::service::{ProductionSwarmService, SwarmService};
 
-async fn accept_turn(fixture: &Fixture) -> crate::service::PendingTurn {
+async fn accept_turn(fixture: &Fixture) -> String {
     let mut input = steer_submission("abort-input", "wait for the host");
     input.mode = InputMode::Turn;
     fixture
         .service
         .accept_input(&logical_id(), input)
         .await
-        .unwrap()
-        .pending_turn
-        .expect("输入已受理，尚未执行")
+        .unwrap();
+    assert_eq!(fixture.handoff.pending(), 1, "输入已受理，尚未执行");
+    crate::domain::turn_id_for_input("abort-input")
 }
 
 /// [回归测试] actor 停止时，不等 ACP prompt 应答也会先写 failed 终态。
@@ -19,9 +19,9 @@ async fn accept_turn(fixture: &Fixture) -> crate::service::PendingTurn {
 async fn actor_stop_settles_the_open_turn_before_releasing_the_slot() {
     let fixture = fixture(false).await;
     let pending = accept_turn(&fixture).await;
-    let turn_id = pending.turn_id.clone();
-    let service = Arc::clone(&fixture.service);
-    let running = tokio::spawn(async move { service.run_pending_turn(pending).await });
+    let turn_id = pending.clone();
+    let handoff = Arc::clone(&fixture.handoff);
+    let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
     host_request(&fixture.server, "session/prompt").await;
     assert_eq!(
         fixture
@@ -57,7 +57,7 @@ async fn actor_stop_settles_the_open_turn_before_releasing_the_slot() {
     cancel.kind = InputKind::Control;
     cancel.mode = InputMode::Turn;
     let accepted = service.accept_input(&logical_id(), cancel).await.unwrap();
-    assert_eq!(accepted.outcome.disposition, Disposition::Inserted);
+    assert_eq!(accepted.disposition, Disposition::Inserted);
     service.delete_session(&logical_id()).await.unwrap();
     assert!(fixture
         .store
@@ -72,18 +72,19 @@ async fn actor_stop_settles_the_open_turn_before_releasing_the_slot() {
 async fn dropped_turn_future_settles_a_partially_opened_turn() {
     let fixture = fixture(false).await;
     let pending = accept_turn(&fixture).await;
-    let turn_id = pending.turn_id.clone();
-    let service = Arc::clone(&fixture.service);
+    let turn_id = pending.clone();
+    let handoff = Arc::clone(&fixture.handoff);
     let guard = fixture.log.lock_seq_for_test().await;
-    let mut slot = fixture.runtime.turn.subscribe();
-    let running = tokio::spawn(async move { service.run_pending_turn(pending).await });
+    let mut slot = fixture.runtime.gate.subscribe();
+    let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
     drop(
         bounded(slot.wait_for(Option::is_some), "turn 占用 slot")
             .await
             .unwrap(),
     );
-    // Acceptance persists the queued reservation (#731); `begin_turn` has not
-    // promoted it yet because the seq lock is held.
+    // The runner claimed the reservation (`queued → in_progress`) inside the
+    // admission before it blocked on the seq lock; `begin_turn` has not written
+    // the terminal yet.
     assert_eq!(
         fixture
             .store
@@ -92,7 +93,7 @@ async fn dropped_turn_future_settles_a_partially_opened_turn() {
             .unwrap()
             .expect("acceptance reserves the turn")
             .status,
-        TurnStatus::Queued
+        TurnStatus::InProgress
     );
     running.abort();
     assert!(running.await.unwrap_err().is_cancelled());

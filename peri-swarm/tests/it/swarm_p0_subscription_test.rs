@@ -1,24 +1,21 @@
 //! Swarm 65 P0: a failed pre-subscribe must not start the first turn.
 //!
 //! `POST /v1/agents/sessions` with `stream:true` registers the stream before
-//! `create_session`. The service port cannot report that registration failed:
-//! `open_stream` returns an [`EventSubscription`] even when the actor gateway
-//! could not open one, in which case it returns a receiver whose sender was
-//! already dropped (`gateway/rivet_service.rs:528-545`). The HTTP handler
-//! (`http/handlers.rs:201-215`) cannot tell the difference, so it returns a
-//! `200 text/event-stream` whose body ends after the initial frame and still
-//! runs the first turn with no consumer.
+//! `create_session`. Historically `open_stream` could not report failure: it
+//! returned an [`EventSubscription`] whose sender was already dropped, so the
+//! handler answered `200 text/event-stream`, ended the body after the initial
+//! frame, and still ran the first turn with no consumer.
+//!
+//! P3 S2 makes registration fallible (`Result<EventSubscription, SwarmError>`)
+//! and the handler returns that error as JSON **before** the create. This case
+//! stays as the regression proof: no create, no SSE headers.
 //!
 //! `ClosedStreamProxy` below is a minimal pass-through over the existing
-//! `InMemorySwarmService`; only `open_stream` returns the closed shape and only
-//! `create_session` is counted. Everything else delegates unchanged.
-//!
-//! The case stays `#[ignore]` until P3 gives the port a failure signal (or a
-//! readiness check) before create; the default suite must not encode the
-//! current leak as a pass.
+//! `InMemorySwarmService`; only `open_stream` fails and only `create_session`
+//! is counted. Everything else delegates unchanged.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -26,16 +23,15 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use peri_swarm::config::{SwarmConfig, API_KEY_ENV, WORKSPACE_ROOT_ENV};
 use peri_swarm::domain::{
-    AgentMetrics, ApprovalDecision, EventCursor, InputSubmission, ItemPage, ItemsWindow, LogicalId,
-    MetricsWindow, OfficialSubagent, OfficialTurn, SessionPage, SessionView, SessionsWindow,
-    SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
+    AgentMetrics, ApprovalDecision, EventCursor, InputOutcome, InputSubmission, ItemPage,
+    ItemsWindow, LogicalId, MetricsWindow, OfficialSubagent, OfficialTurn, SessionPage,
+    SessionView, SessionsWindow, SubagentPage, SubagentsWindow, SwarmError, TurnPage, TurnsWindow,
 };
 use peri_swarm::http::{build_router, AppState};
 use peri_swarm::service::{
-    AcceptedInput, ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
-    InMemorySwarmService, PendingTurn, ServiceConfig, SessionUpdateCommand, SwarmService,
+    ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
+    InMemorySwarmService, ServiceConfig, SessionUpdateCommand, SwarmService,
 };
-use tokio::sync::broadcast;
 use tower::ServiceExt as _;
 
 const TOKEN: &str = "test-deployment-key";
@@ -136,12 +132,16 @@ impl SwarmService for ClosedStreamProxy {
         &self,
         logical_id: &LogicalId,
         submission: InputSubmission,
-    ) -> Result<AcceptedInput, SwarmError> {
+    ) -> Result<InputOutcome, SwarmError> {
         self.inner.accept_input(logical_id, submission).await
     }
 
-    async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError> {
-        self.inner.run_pending_turn(pending).await
+    async fn submit_input(
+        &self,
+        logical_id: &LogicalId,
+        submission: InputSubmission,
+    ) -> Result<InputOutcome, SwarmError> {
+        self.inner.submit_input(logical_id, submission).await
     }
 
     async fn list_items(
@@ -160,12 +160,13 @@ impl SwarmService for ClosedStreamProxy {
         self.inner.subscribe(logical_id, start).await
     }
 
-    async fn open_stream(&self, _logical_id: &LogicalId) -> EventSubscription {
-        // Mirrors the gateway failure shape: the sender is dropped before the
-        // receiver is returned, so no live event can ever arrive.
-        let (sender, receiver) = broadcast::channel(1);
-        drop(sender);
-        EventSubscription::new(Vec::new(), receiver, Arc::new(AtomicU64::new(0)))
+    async fn open_stream(&self, _logical_id: &LogicalId) -> Result<EventSubscription, SwarmError> {
+        // Mirrors a gateway that could not open the actor stream: the failure
+        // must reach the handler before the create runs.
+        Err(SwarmError::subscription_unavailable(
+            "swarm_actor_stream",
+            "test_closed_stream",
+        ))
     }
 
     async fn respond_required_action(
@@ -210,7 +211,6 @@ fn stream_create_request() -> Request<Body> {
         .expect("request")
 }
 
-#[ignore = "P0 red: failed pre-subscribe still creates the first turn; fix in P3"]
 #[tokio::test]
 async fn failed_pre_subscribe_does_not_start_the_first_turn() {
     let proxy = Arc::new(ClosedStreamProxy::new());
@@ -228,19 +228,29 @@ async fn failed_pre_subscribe_does_not_start_the_first_turn() {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_owned();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("json error body");
     let calls = proxy.create_calls();
-    drop(response);
 
     // No consumer can exist, so starting the first turn is pure loss. The
-    // observed status/content type is echoed here so a red run shows both
-    // halves of the leak without a second assertion.
+    // failure must be visible as JSON before the create, not as a 200 SSE body
+    // that ends after the initial frame.
     assert_eq!(
         calls, 0,
-        "the closed pre-subscribe still reached create_session (status {status}, \
-         content-type {content_type:?}); http/handlers.rs:201-215 continues after open_stream"
+        "a failed pre-subscribe still reached create_session (status {status}, \
+         content-type {content_type:?})"
+    );
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a retryable pre-subscribe failure is 503, got {status}: {value}"
     );
     assert!(
-        !(status == StatusCode::OK && content_type.starts_with("text/event-stream")),
-        "a closed pre-subscribe was reported as a 200 SSE create"
+        content_type.starts_with("application/json"),
+        "the failure must be JSON, got content-type {content_type:?}"
     );
+    assert_eq!(value["error"]["code"], "upstream_unavailable");
+    assert_eq!(value["error"]["details"]["reason"], "test_closed_stream");
 }

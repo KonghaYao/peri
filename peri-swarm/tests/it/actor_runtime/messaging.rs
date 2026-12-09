@@ -11,24 +11,31 @@ async fn in_process_acp_session_projects_turns_steering_cancel_and_paging() {
     let (base_url, stub) = start_stub().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let cwd = tmp.path().to_path_buf();
-    let service = Arc::new(AcpSwarmService::new(
-        Arc::new(MemorySwarmStore::new()),
-        ActorServiceConfig {
-            settings_json: Some(settings_json(&base_url)),
-            session_store_path: Some(session_store_path(&tmp)),
-            session_store: None,
-            machine_id: None,
-            workspace_root: None,
-            model: None,
-            channel_capacity: 512,
-            sandbox: None,
-            vaults: Default::default(),
-        },
-    ));
+    let service = Arc::new(
+        AcpSwarmService::new(
+            Arc::new(MemorySwarmStore::new()),
+            ActorServiceConfig {
+                settings_json: Some(settings_json(&base_url)),
+                session_store_path: Some(session_store_path(&tmp)),
+                session_store: None,
+                machine_id: None,
+                workspace_root: None,
+                model: None,
+                channel_capacity: 512,
+                sandbox: None,
+                vaults: Default::default(),
+            },
+        )
+        .defer_turn_execution(),
+    );
     let logical = LogicalId::parse("agent-s4-e2e").expect("logical id");
 
     // Register the stream before the first turn executes (`open_stream`).
-    let (_, mut live) = service.open_stream(&logical).await.into_parts();
+    let (_, mut live) = service
+        .open_stream(&logical)
+        .await
+        .expect("pre-subscribe")
+        .into_parts();
 
     // ── create + first turn ────────────────────────────────────────────────
     let created = service
@@ -556,7 +563,8 @@ async fn model_unavailable_is_a_diagnosable_error() {
             sandbox: None,
             vaults: Default::default(),
         },
-    );
+    )
+    .defer_turn_execution();
     let logical = LogicalId::parse("agent-s4-no-model").expect("logical id");
     let error = service
         .create_session(CreateSessionCommand {

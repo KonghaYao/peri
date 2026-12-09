@@ -846,10 +846,14 @@ async fn a_lagged_subscriber_can_resume_from_the_last_item() {
     // The SSE writer ends here: one gap frame names the dropped upper bound.
     // Non-persisted official/delta frames inflate the count, so `toSeq` may
     // exceed the session cursor; the durable item stays readable.
-    let gap = crate::event_stream::FrameWriter::new(0).gap(skipped);
+    let gap = crate::event_stream::FrameWriter::new(0).render_gap(
+        1,
+        skipped,
+        crate::domain::GapReason::Lag,
+    );
     assert!(gap.starts_with("event: gap"), "{gap}");
     assert_eq!(
-        gap, "event: gap\ndata: {\"fromSeq\":1,\"toSeq\":5}\n\n",
+        gap, "event: gap\ndata: {\"fromSeq\":1,\"toSeq\":5,\"reason\":\"lag\"}\n\n",
         "the gap starts after the last delivered item seq"
     );
 
