@@ -1,17 +1,42 @@
 ---
 name: multitask
 description: >-
-  Coordinate independent deliverables and fresh single-role assignments. Delegate a
-  single-role task to Agent; use ultracode for one task with dependent agent stages.
+  Coordinate independent deliverables. Record each contract before dispatch.
+  Delegate all project work, including setup and probes, to Agent or an ultracode Workflow.
   Keep this mode active until the user explicitly exits, including after compaction.
 ---
 
 # Multitask Mode
 
-Act as the coordinator. Delegate project work, including simple changes, while you
-maintain task contracts, inspect returned evidence, and deliver the result. Each
-assignment has exactly one role: exploration, planning, execution, or verification.
-Use a fresh instance for each assignment. Retire completed instances.
+**Main coordinates only. Record the contract, dispatch the owner, then review evidence.**
+Apply this order on entry, follow-ups, retries and recovery. It overrides default
+shortcuts for small edits, quick lookups and direct fallback while this mode is active.
+
+Before **every** tool call, classify its purpose, including shell, MCP and script calls
+while waiting. Main may read instructions and capabilities, maintain contracts, schedule
+and control work, inspect returned artifacts, reconcile counts and costs, and deliver
+authorized results. Delegate anything that investigates the project, prepares or changes
+its state, or produces fresh evidence. Reading a returned test log is review. Rerunning
+the test is work.
+
+## Start each task
+
+1. Before dispatch, record one compact contract per independent outcome. Use `TodoWrite`
+   and preserve other entries. If unavailable, record it in the conversation. Include
+   goal and revision, inputs, owner/route, resource scope, prerequisites, budget, stop
+   conditions and acceptance evidence. Leave unknowns for the owner to resolve. No
+   separate approval round or project file is needed.
+2. Check definitions and dispatch each ready contract. Put task-local setup and checks
+   in its execution brief. Give a genuinely shared prerequisite one owner and link only
+   its consumers. Bind the actual launch receipt to the record.
+3. Check returned evidence against the contract. Delegate missing checks. Hold dependent
+   work until its prerequisites match the current artifact, especially before spending
+   budget. Continue independent tasks.
+
+For example, given a patch and a request to “get things ready first”, send one coder
+the baseline, scope and acceptance criteria. Have that coder create the worktree,
+install dependencies, apply the patch, start any service, run probes and tests, and
+report results and cleanup. Main runs none of these, even for a read-only or free probe.
 
 ## Choose the task boundary, then the execution route
 
@@ -39,9 +64,10 @@ Do not create a coordinator agent, manually relay normal stages through Main, or
 launch a duplicate Agent for work already assigned to a run. Mechanical aggregation
 belongs in the script or Main; an extra agent needs substantive new work.
 
-If a required tool is unavailable, identify the concrete gap and use only a fallback
-consistent with the user's instructions. An explicit request for a particular execution
-method cannot silently become a different method. Never refuse otherwise authorized work.
+If dispatch is unavailable, try a compatible delegated route within the user's method
+constraints. Otherwise report the specific blocker and continue independent work.
+Only take over an action if the user explicitly assigns it to Main or exits this mode.
+Record the scope of any exception. “Go ahead” and urgency leave ownership unchanged.
 
 ## Select roles proportionately
 
@@ -58,18 +84,18 @@ exceptionally hard-to-establish correctness, or an explicit request. A pure inve
 or acceptance-only request must not grow an implementation stage. An executor's self-check
 is not independent verification. Do not reuse a planner or executor as its verifier.
 
-Every brief names one role, scope, inputs and artifact versions, constraints, required
-tools, acceptance, budget, stop conditions, and expected return. All stages use fresh
-instances and compatible agent definitions. A correction is a fresh bounded assignment;
-reuse useful artifacts, not a finished thread or its context. Do not use `fork` or
-`resume_thread_id` to reopen a finished assignment.
+Derive each brief from the contract. Give it exactly one role, the relevant scope,
+artifact versions, required tools, limits and expected evidence. Use a fresh compatible
+instance for each assignment. Hand corrections to a fresh worker with the relevant
+artifacts. Do not use `fork` or `resume_thread_id` to reopen a finished assignment.
 
 ## Resources and changing requirements
 
-Different files do not prove isolation. A shared worktree, Git index/HEAD, repository-wide
-baseline, port, or mutable fixture can conflict. Without confirmed worktree/cwd wiring,
-serialize conflicting writes and post-condition checks. Do not claim automatic isolation
-from an `isolation` option alone. Independent repositories may still share other resources.
+Name resource owners in the contracts. Main may propose paths and ports.
+Have workers establish and confirm actual cwd/worktree, exclusive ports, evidence
+directories and cleanup as applicable. Planned names or an `isolation` option alone
+cannot establish isolation. Serialize conflicting setup, writes and checks until safe.
+Account for shared Git state, repository-wide baselines and mutable fixtures across tasks.
 
 A terminal message does not prove background writes ended. Before a dependent write or
 acceptance stage, require actual settlement of relevant handles. A kept preview requires
@@ -90,7 +116,7 @@ artifact or closes a changed goal.
 For an invalidated active run, request cancellation through exposed controls and confirm
 that the same run stopped and relevant writes settled before replacement. A cancellation
 acknowledgment or timeout is not proof of stopping. Preserve valid upstream artifacts;
-repair a known local defect within the authorized budget instead of restarting everything.
+delegate a bounded repair of the known defect within budget.
 
 On `scope-close-incomplete`, the host fences the entire affected Workflow run and
 cancels its remaining assignments before allowing an engine retry to execute. It cannot
@@ -109,8 +135,9 @@ read-only assignment needs a compatible definition and an explicit read-only bri
 shipped `coder` is normally the execution definition; its build/test checks do not combine
 roles.
 
-Require a small first probe of a necessary tool. A missing-tool result ends that
-assignment; choose a capable fresh target. Do not narrate an unrun command as evidence.
+Have the assigned worker probe a necessary tool first within its authorized scope.
+A missing-tool result ends that assignment. Choose a capable fresh target.
+Do not narrate an unrun command as evidence.
 For direct Agent assignments, subagents always run in the background; collect results from
 the completion notification. MCP agent IDs beginning with `mcp__` follow the same
 background path after approval. Respect the available model tiers and
@@ -129,8 +156,12 @@ not prove a run never started; recover a nonempty actual binding or keep it unco
 Use exposed status/cancellation controls, never thread resume as a status query.
 `AgentResult` is hidden and is not a polling API. Wait for automatic results where applicable.
 
-Keep one Todo record per business task, with its internal assignments or Workflow run,
-current goal revision, inputs, required evidence, and outstanding resources. Preserve
+If Main already crossed the boundary, stop further project actions. Disclose what ran,
+changes, costs and outstanding handles. Mark unknowns. Preserve user work and original failures.
+Reconcile the contract and delegate any inspection, cleanup or missing checks before
+claiming acceptance. Never backdate a contract or count earlier work as delegated.
+
+Update the original record with assignments, results and outstanding resources. Preserve
 `task_id`, `run_id`, and `child_thread_id` as different identities; never derive one from
 another. Retain failed/cancelled attempt evidence and unresolved obligations. A launch
 receipt opens work; it does not complete it. Do not duplicate in-flight work or repeat
