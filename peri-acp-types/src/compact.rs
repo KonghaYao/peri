@@ -209,7 +209,104 @@ pub fn extract_skill_tool_names(messages: &[BaseMessage]) -> Vec<String> {
 /// Full 提交后原始 `SkillTool` 调用会被 shrink 掉，后续 compact 只能从摘要
 /// 文本里继承这份历史清单；否则第二次 Full 会把它们遗忘。
 pub fn extract_skill_names_from_summaries(messages: &[BaseMessage]) -> Vec<String> {
-    let mut skills = Vec::new();
+    let sections = extract_skill_recovery_sections(messages);
+    let mut skills = sections.active;
+    for name in sections.historical {
+        push_unique(&mut skills, &name);
+    }
+    skills
+}
+
+/// Skill names carried by earlier continuation summaries, split by section.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SkillRecoverySections {
+    /// Recovery resources: still-active reload obligations.
+    pub active: Vec<String>,
+    /// Historical skills: inventory only, not reload obligations.
+    pub historical: Vec<String>,
+}
+
+/// Parse one continuation summary's recovery sections.
+///
+/// A heading starts a section; the next heading at the same or a higher level
+/// ends it, so a `## Next steps` list after `## Recovery resources` is not an
+/// active skill. Only canonical entries inside the section count. Summaries
+/// without any recovery heading keep the legacy `SkillTool("...")` form (and
+/// an explicit non-negated `reload <name>`) as active.
+pub fn parse_skill_recovery_sections(text: &str) -> SkillRecoverySections {
+    let mut sections = SkillRecoverySections::default();
+    let mut legacy = Vec::new();
+    let mut current: Option<(RecoverySection, usize)> = None;
+    let mut saw_section = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        // The continuation hint itself mentions "Recovery resources" and
+        // "reload fails"; it is not part of the model summary.
+        if is_continuation_hint(trimmed) {
+            continue;
+        }
+        if let Some(level) = heading_level(trimmed) {
+            let lowered = trimmed.to_ascii_lowercase();
+            if lowered.contains("recovery resources") {
+                current = Some((RecoverySection::Active, level));
+                saw_section = true;
+            } else if lowered.contains("historical skills") {
+                current = Some((RecoverySection::Historical, level));
+                saw_section = true;
+            } else if current.is_some_and(|(_, current_level)| level <= current_level) {
+                current = None;
+            }
+            continue;
+        }
+        let tool_names = skill_tool_names_in_line(trimmed);
+        let bullet = if tool_names.is_empty() {
+            bullet_name(trimmed)
+        } else {
+            None
+        };
+        match current {
+            Some((RecoverySection::Active, _)) => {
+                for name in tool_names {
+                    push_unique(&mut sections.active, &name);
+                }
+                if let Some(name) = bullet {
+                    push_unique(&mut sections.active, &name);
+                }
+                for name in reload_names(trimmed) {
+                    push_unique(&mut sections.active, &name);
+                }
+            }
+            Some((RecoverySection::Historical, _)) => {
+                for name in tool_names {
+                    push_unique(&mut sections.historical, &name);
+                }
+                if let Some(name) = bullet {
+                    push_unique(&mut sections.historical, &name);
+                }
+            }
+            None => {
+                for name in tool_names {
+                    push_unique(&mut legacy, &name);
+                }
+                for name in reload_names(trimmed) {
+                    push_unique(&mut legacy, &name);
+                }
+            }
+        }
+    }
+    if !saw_section {
+        for name in legacy {
+            push_unique(&mut sections.active, &name);
+        }
+    }
+    let active = sections.active.clone();
+    sections.historical.retain(|name| !active.contains(name));
+    sections
+}
+
+/// Parse the recovery sections of earlier continuation summaries.
+pub fn extract_skill_recovery_sections(messages: &[BaseMessage]) -> SkillRecoverySections {
+    let mut merged = SkillRecoverySections::default();
     for msg in messages {
         let BaseMessage::Human { .. } = msg else {
             continue;
@@ -218,17 +315,82 @@ pub fn extract_skill_names_from_summaries(messages: &[BaseMessage]) -> Vec<Strin
         if !is_continuation_hint(&content) {
             continue;
         }
-        let mut rest = content.as_str();
-        while let Some(start) = rest.find("SkillTool(\"") {
-            let after = &rest[start + "SkillTool(\"".len()..];
-            let Some(end) = after.find('"') else {
-                break;
-            };
-            push_unique(&mut skills, &after[..end]);
-            rest = &after[end + 1..];
+        let sections = parse_skill_recovery_sections(&content);
+        for name in sections.active {
+            push_unique(&mut merged.active, &name);
+        }
+        for name in sections.historical {
+            push_unique(&mut merged.historical, &name);
         }
     }
-    skills
+    let active = merged.active.clone();
+    merged.historical.retain(|name| !active.contains(name));
+    merged
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoverySection {
+    Active,
+    Historical,
+}
+
+fn heading_level(line: &str) -> Option<usize> {
+    let hashes = line.chars().take_while(|c| *c == '#').count();
+    (hashes > 0 && line[hashes..].starts_with(' ')).then_some(hashes)
+}
+
+fn skill_tool_names_in_line(line: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find("SkillTool(\"") {
+        let after = &rest[start + "SkillTool(\"".len()..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        push_unique(&mut names, &after[..end]);
+        rest = &after[end + 1..];
+    }
+    names
+}
+
+fn bullet_name(line: &str) -> Option<String> {
+    let item = line
+        .trim()
+        .strip_prefix("- ")
+        .or_else(|| line.trim().strip_prefix("* "))?;
+    let item = item.trim().trim_start_matches('`');
+    let head = item.split_whitespace().next()?;
+    let name = head.trim_end_matches('`').trim_end_matches(':');
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn reload_names(line: &str) -> Vec<String> {
+    let lowered = line.to_ascii_lowercase();
+    if ["do not reload", "don't reload", "not reload"]
+        .iter()
+        .any(|phrase| lowered.contains(phrase))
+    {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for prefix in ["reload `", "reload "] {
+        let mut rest = line;
+        while let Some(pos) = rest.find(prefix) {
+            let after = &rest[pos + prefix.len()..];
+            let end = after
+                .find(|c: char| c.is_whitespace() || c == '`' || c == ',' || c == '.' || c == ';')
+                .unwrap_or(after.len());
+            let name = after[..end].trim();
+            if !name.is_empty() {
+                push_unique(&mut names, name);
+            }
+            if end >= after.len() {
+                break;
+            }
+            rest = &after[end..];
+        }
+    }
+    names
 }
 
 fn push_unique(skills: &mut Vec<String>, name: &str) {

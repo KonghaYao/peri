@@ -229,14 +229,16 @@ pub(super) fn ensure_skill_recovery(
     active: &[String],
     historical: &[String],
 ) -> String {
+    let sections = peri_acp_types::compact::parse_skill_recovery_sections(&summary);
     let missing_active: Vec<&String> = active
         .iter()
-        .filter(|name| !mentions_skill(&summary, name))
+        .filter(|name| !sections.active.iter().any(|existing| existing == *name))
         .collect();
     let missing_historical: Vec<&String> = historical
         .iter()
         .filter(|name| {
-            !active.iter().any(|active| active == *name) && !mentions_skill(&summary, name)
+            !active.iter().any(|active| active == *name)
+                && !sections.historical.iter().any(|existing| existing == *name)
         })
         .collect();
     if missing_active.is_empty() && missing_historical.is_empty() {
@@ -267,25 +269,6 @@ pub(super) fn ensure_skill_recovery(
         }
     }
     summary
-}
-
-fn mentions_skill(summary: &str, name: &str) -> bool {
-    if summary.contains(&format!("SkillTool(\"{name}\")")) || summary.contains(&format!("`{name}`"))
-    {
-        return true;
-    }
-    summary.lines().any(|raw| {
-        let line = raw.trim();
-        if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-            if item == name
-                || item.starts_with(&format!("{name} "))
-                || item.starts_with(&format!("{name} —"))
-            {
-                return true;
-            }
-        }
-        line.contains(&format!("reload {name}")) || line.contains(&format!("reload `{name}`"))
-    })
 }
 
 #[cfg(test)]

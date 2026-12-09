@@ -371,7 +371,6 @@ fn skill_recovery_recognizes_plain_names_and_leaves_empty_summaries_alone() {
         super::ensure_skill_recovery(summary.clone(), &["multitask".to_owned()], &[]),
         summary
     );
-    assert!(!super::mentions_skill("see multitask-extra", "multitask"));
     let untouched = "no skills here".to_owned();
     assert_eq!(
         super::ensure_skill_recovery(untouched.clone(), &[], &[]),
@@ -418,4 +417,119 @@ fn prior_summary_skill_lines_are_carried_forward() {
     ));
     let names = crate::agent::compact_v2::full::extract_skill_names_from_summaries(&[prior]);
     assert_eq!(names, vec!["alpha".to_owned()]);
+}
+
+#[test]
+fn prose_backtick_does_not_suppress_active_recovery() {
+    let out = super::ensure_skill_recovery(
+        "we used `alpha` earlier for the plan".to_owned(),
+        &["alpha".to_owned()],
+        &[],
+    );
+    assert!(
+        out.contains("## Recovery resources (hard guarantee)"),
+        "{out}"
+    );
+    assert!(out.contains("SkillTool(\"alpha\")"), "{out}");
+
+    let bullet = super::ensure_skill_recovery(
+        "## Recovery resources\n- `alpha` — active in this session".to_owned(),
+        &["alpha".to_owned()],
+        &[],
+    );
+    assert!(
+        !bullet.contains("## Recovery resources (hard guarantee)"),
+        "{bullet}"
+    );
+}
+
+#[test]
+fn prior_active_recovery_survives_a_second_full() {
+    use peri_acp_types::messages::BaseMessage;
+
+    let first = super::ensure_skill_recovery(
+        "summary one".to_owned(),
+        &["alpha".to_owned()],
+        &["beta".to_owned()],
+    );
+    let prior = BaseMessage::human(format!(
+        "{}\n\n{first}",
+        peri_acp_types::compact::CONTINUATION_HINT
+    ));
+    let sections = crate::agent::compact_v2::full::extract_skill_recovery_sections(&[prior]);
+    assert_eq!(sections.active, vec!["alpha".to_owned()]);
+    assert_eq!(sections.historical, vec!["beta".to_owned()]);
+
+    // The second Full summary omits both; the prior active obligation must be
+    // restored, while the historical entry stays inventory-only.
+    let second = super::ensure_skill_recovery(
+        "summary two".to_owned(),
+        &sections.active,
+        &sections.historical,
+    );
+    assert!(
+        second.contains("## Recovery resources (hard guarantee)"),
+        "{second}"
+    );
+    assert!(second.contains("SkillTool(\"alpha\")"), "{second}");
+    assert!(
+        second.contains("## Historical skills (inventory only)"),
+        "{second}"
+    );
+    assert!(second.contains("`beta`"), "{second}");
+    assert!(!second.contains("SkillTool(\"beta\")"), "{second}");
+}
+
+#[test]
+fn active_skill_listed_under_historical_still_gets_reload() {
+    let out = super::ensure_skill_recovery(
+        "## Historical skills (inventory only)\n- `alpha`".to_owned(),
+        &["alpha".to_owned()],
+        &[],
+    );
+    assert!(
+        out.contains("## Recovery resources (hard guarantee)"),
+        "{out}"
+    );
+    assert!(out.contains("SkillTool(\"alpha\")"), "{out}");
+}
+
+#[test]
+fn ordinary_task_bullets_are_not_active_skills() {
+    use peri_acp_types::messages::BaseMessage;
+    let prior = BaseMessage::human(format!(
+        "{}\n\n## Next steps\n- alpha\n- beta",
+        peri_acp_types::compact::CONTINUATION_HINT
+    ));
+    let sections = crate::agent::compact_v2::full::extract_skill_recovery_sections(&[prior]);
+    assert!(sections.active.is_empty(), "{sections:?}");
+    assert!(sections.historical.is_empty(), "{sections:?}");
+}
+
+#[test]
+fn a_later_heading_ends_the_active_recovery_section() {
+    let out = super::ensure_skill_recovery(
+        "## Recovery resources\n- SkillTool(\"beta\")\n\n## Next steps\n- alpha".to_owned(),
+        &["alpha".to_owned()],
+        &[],
+    );
+    assert!(
+        out.contains("## Recovery resources (hard guarantee)"),
+        "{out}"
+    );
+    assert!(out.contains("SkillTool(\"alpha\")"), "{out}");
+}
+
+#[test]
+fn a_negated_reload_in_the_historical_section_does_not_count() {
+    let out = super::ensure_skill_recovery(
+        "## Historical skills (inventory only)\nDo not reload alpha".to_owned(),
+        &["alpha".to_owned()],
+        &[],
+    );
+    assert!(
+        out.contains("## Recovery resources (hard guarantee)"),
+        "{out}"
+    );
+    assert!(out.contains("SkillTool(\"alpha\")"), "{out}");
 }

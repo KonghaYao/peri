@@ -41,7 +41,7 @@ use full_compact::build_summary_message;
 /// 提取旧格式压缩文件/Skill 元信息（事实源 peri-acp-types::compact）
 pub use peri_acp_types::compact::{
     extract_file_info, extract_skill_names, extract_skill_names_from_summaries,
-    extract_skill_tool_names,
+    extract_skill_recovery_sections, extract_skill_tool_names,
 };
 
 #[cfg(test)]
