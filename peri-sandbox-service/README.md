@@ -44,8 +44,12 @@ Sandbox API v1 管理多个工作区，并可在 Linux 上启用 Vault 私桥。
   [`src/files/`](src/files/)、[`src/vault/`](src/vault/)。
 - **CI / 发布**：[`.github/workflows/peri-sandbox.yml`](../.github/workflows/peri-sandbox.yml)
   对 `-p peri-sandbox` / `-p peri-sandbox-protocol` 跑测试，并构建多平台
-  **二进制**（linux-x86_64、linux-aarch64、macos-aarch64；无 macos-x86、无 GHCR）；
+  **二进制**（linux-x86_64、linux-aarch64、macos-aarch64；无 macos-x86）；
   `peri-sandbox-v*` tag 汇总为 GitHub Release，供 **mise** `github:` 后端安装。
+- **Mini 镜像**：`agent-v*` tag 由
+  [`release-mini-image.yml`](../.github/workflows/release-mini-image.yml) 发布
+  `ghcr.io/<owner>/peri-sandbox-mini` manifest list（linux/amd64 + linux/arm64）；
+  多架构由 native runner 构建，打 tag 前逐平台运行真实 worker 冒烟。
 
 本文是操作与契约说明；字段、状态码和错误码以源码、OpenAPI 与验收记录为准。
 
@@ -93,7 +97,8 @@ peri-sandbox doctor   # 或 peri-sandbox serve
 ```
 
 Release 资产：`peri-sandbox-linux-x86_64.tar.gz`、`peri-sandbox-linux-aarch64.tar.gz`、
-`peri-sandbox-macos-aarch64.tar.gz`（与 `peri-<platform>.tar.gz` 同形）。无 GHCR。
+`peri-sandbox-macos-aarch64.tar.gz`（与 `peri-<platform>.tar.gz` 同形）；容器镜像不在该
+Release 中，见上文 Mini 镜像发布线。
 
 从源码构建：`./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox`。
 
@@ -388,8 +393,11 @@ Rust 命令必须经仓库补丁脚本，直接 `cargo` 可能因 rmcp 补丁解
 
 ## 10. 已知限制 / NOT_RUN
 
-- 真实 macOS `sandbox-exec`、Linux `process-group`/systemd 启动、真实 SRT 隔离与
-  `docker build` 均为 **NOT_RUN**；现有测试用假 SRT CLI 覆盖 argv 与起停。
+- 真实 macOS `sandbox-exec`、Linux `process-group`/systemd 启动与真实 SRT 隔离在
+  本地单测中仍为 **NOT_RUN**；现有测试用假 SRT CLI 覆盖 argv 与起停，不依赖 bwrap
+  或真实镜像。发布工作流在 native amd64/arm64 runner 上构建真实镜像，并用
+  `scripts/sandbox-image-smoke.sh` 执行 process-group worker 冒烟（PUT 201、POST
+  start 200、`state=ready`、日志 ready）。
 - `doctor` 在非 macOS/Linux 返回 `unsupported_environment`；文件桥在非 Unix 的
   读写返回 500。
 - 文件桥没有删除、重命名：只有 list、download、upload。列表预算 5 万条目录项，

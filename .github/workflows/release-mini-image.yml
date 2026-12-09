@@ -4,6 +4,12 @@
 # deploy-images.yml publishes the Cluster gateway from main pushes. Mini has
 # its own Dockerfile and compose file, so it gets a tag-triggered job (plus
 # workflow_dispatch for backfilling an existing release tag).
+#
+# The sandbox image is published for linux/amd64 and linux/arm64 from native
+# runners. Under emulation bwrap's mount syscalls return ENOSYS on arm64 hosts,
+# so an amd64-only sandbox image cannot start a worker there. The gateway stays
+# amd64-only: it runs under emulation and this fix only needs native sandbox
+# images.
 name: Release Mini images
 
 on:
@@ -30,27 +36,14 @@ concurrency:
     cancel-in-progress: false
 
 jobs:
-    images:
-        name: Build ${{ matrix.image }}
+    meta:
+        name: Resolve release metadata
         runs-on: ubuntu-latest
-        timeout-minutes: 90
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - image: peri-swarm-mini
-                      dockerfile: deploy/peri-swarm-mini/Dockerfile
-                      target: peri-swarm-mini
-                    - image: peri-sandbox-mini
-                      dockerfile: deploy/images/Dockerfile
-                      target: peri-sandbox
+        outputs:
+            owner: ${{ steps.meta.outputs.owner }}
+            version: ${{ steps.meta.outputs.version }}
+            tag_push: ${{ steps.meta.outputs.tag_push }}
         steps:
-            - name: Checkout repository
-              uses: actions/checkout@v7
-              with:
-                  ref: ${{ github.event.inputs.ref || github.ref }}
-                  persist-credentials: false
-
             - name: Resolve version and owner
               id: meta
               shell: bash
@@ -66,21 +59,53 @@ jobs:
                       version="${GITHUB_REF_NAME#agent-v}"
                       tag_push=true
                   fi
-                  image="ghcr.io/${owner}/${{ matrix.image }}"
                   {
-                      echo "image=$image"
+                      echo "owner=$owner"
                       echo "version=$version"
-                      echo "tags<<EOF"
-                      echo "${image}:${version}"
-                      if [ "$tag_push" = true ]; then echo "${image}:latest"; fi
-                      echo "EOF"
+                      echo "tag_push=$tag_push"
                   } >> "$GITHUB_OUTPUT"
                   {
-                      printf '### %s\n\n' "${{ matrix.image }}"
-                      printf -- '- image: `%s`\n' "$image"
+                      printf '### Release metadata\n\n'
+                      printf -- '- owner: `%s`\n' "$owner"
                       printf -- '- version: `%s`\n' "$version"
-                      printf -- '- latest tag: `%s`\n' "$tag_push"
+                      printf -- '- tag push: `%s`\n' "$tag_push"
                   } >> "$GITHUB_STEP_SUMMARY"
+
+    build:
+        name: Build ${{ matrix.image }} (${{ matrix.platform }})
+        needs: meta
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 120
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - image: peri-swarm-mini
+                      arch: amd64
+                      platform: linux/amd64
+                      runner: ubuntu-latest
+                      dockerfile: deploy/peri-swarm-mini/Dockerfile
+                      target: peri-swarm-mini
+                    - image: peri-sandbox-mini
+                      arch: amd64
+                      platform: linux/amd64
+                      runner: ubuntu-latest
+                      dockerfile: deploy/images/Dockerfile
+                      target: peri-sandbox
+                    - image: peri-sandbox-mini
+                      arch: arm64
+                      platform: linux/arm64
+                      runner: ubuntu-24.04-arm
+                      dockerfile: deploy/images/Dockerfile
+                      target: peri-sandbox
+        env:
+            IMAGE: ghcr.io/${{ needs.meta.outputs.owner }}/${{ matrix.image }}
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+              with:
+                  ref: ${{ github.event.inputs.ref || github.ref }}
+                  persist-credentials: false
 
             - name: Set up Docker Buildx
               uses: docker/setup-buildx-action@v3
@@ -92,28 +117,156 @@ jobs:
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
 
-            - name: Build and push
+            - name: Build and push by digest
               id: build
               uses: docker/build-push-action@v6
               with:
                   context: .
                   file: ${{ matrix.dockerfile }}
                   target: ${{ matrix.target }}
-                  push: true
-                  tags: ${{ steps.meta.outputs.tags }}
+                  platforms: ${{ matrix.platform }}
+                  outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
                   labels: |
                       org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-                      org.opencontainers.image.version=${{ steps.meta.outputs.version }}
-                  cache-from: type=gha,scope=${{ matrix.image }}
-                  cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+                      org.opencontainers.image.version=${{ needs.meta.outputs.version }}
+                  cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+                  cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
 
-            - name: Summarize digest
+            # GitHub-hosted runners restrict unprivileged user namespaces. The
+            # sandbox smoke runs bwrap inside the container, so relax the
+            # restriction for this ephemeral runner only.
+            - name: Relax unprivileged user namespaces
+              if: matrix.image == 'peri-sandbox-mini'
+              shell: bash
+              run: |
+                  if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+                      sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+                  fi
+                  if [ -f /proc/sys/kernel/unprivileged_userns_clone ]; then
+                      sudo sysctl -w kernel.unprivileged_userns_clone=1
+                  fi
+
+            # A workflow_dispatch may build an older ref that predates the smoke
+            # script. Keep the requested ref as the build context and take the
+            # script from the revision that defines this workflow.
+            - name: Checkout the workflow revision for the smoke script
+              if: matrix.image == 'peri-sandbox-mini'
+              uses: actions/checkout@v7
+              with:
+                  ref: ${{ github.sha }}
+                  path: workflow
+                  persist-credentials: false
+                  sparse-checkout: scripts
+
+            # A platform only earns its digest artifact after a real worker
+            # starts, so a failed smoke blocks the manifest list and its tags.
+            - name: Smoke test the sandbox worker
+              if: matrix.image == 'peri-sandbox-mini'
+              shell: bash
+              env:
+                  IMAGE_REF: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+              run: |
+                  docker pull "$IMAGE_REF"
+                  bash workflow/scripts/sandbox-image-smoke.sh "$IMAGE_REF" "${{ matrix.arch }}"
+
+            - name: Export digest
+              shell: bash
               env:
                   DIGEST: ${{ steps.build.outputs.digest }}
-                  IMAGE: ${{ steps.meta.outputs.image }}
-                  VERSION: ${{ steps.meta.outputs.version }}
               run: |
-                  {
-                      printf -- '- digest: `%s`\n' "$DIGEST"
-                      printf -- '- pull: `docker pull %s:%s`\n' "$IMAGE" "$VERSION"
-                  } >> "$GITHUB_STEP_SUMMARY"
+                  mkdir -p "$RUNNER_TEMP/digests"
+                  printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests/${{ matrix.image }}-${{ matrix.arch }}"
+
+            - name: Upload digest
+              uses: actions/upload-artifact@v4
+              with:
+                  name: digest-${{ matrix.image }}-${{ matrix.arch }}
+                  path: ${{ runner.temp }}/digests/${{ matrix.image }}-${{ matrix.arch }}
+                  if-no-files-found: error
+                  retention-days: 1
+
+    merge:
+        name: Merge manifest lists
+        needs: [meta, build]
+        runs-on: ubuntu-latest
+        steps:
+            - name: Set up Docker Buildx
+              uses: docker/setup-buildx-action@v3
+
+            - name: Log in to GHCR
+              uses: docker/login-action@v3
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Download digests
+              uses: actions/download-artifact@v4
+              with:
+                  path: ${{ runner.temp }}/digests
+                  pattern: digest-*
+                  merge-multiple: true
+
+            - name: Create manifest lists
+              shell: bash
+              env:
+                  OWNER: ${{ needs.meta.outputs.owner }}
+                  VERSION: ${{ needs.meta.outputs.version }}
+                  TAG_PUSH: ${{ needs.meta.outputs.tag_push }}
+              run: |
+                  short_sha="${GITHUB_SHA:0:7}"
+                  for image in peri-swarm-mini peri-sandbox-mini; do
+                      ref="ghcr.io/${OWNER}/${image}"
+                      sources=()
+                      for digest_file in "$RUNNER_TEMP"/digests/"${image}"-*; do
+                          [ -f "$digest_file" ] || continue
+                          sources+=("${ref}@$(cat "$digest_file")")
+                      done
+                      if [ "${#sources[@]}" -eq 0 ]; then
+                          echo "no digests found for ${image}" >&2
+                          exit 1
+                      fi
+                      tags=(-t "${ref}:${VERSION}")
+                      if [ "$TAG_PUSH" = "true" ]; then
+                          tags+=(-t "${ref}:latest")
+                          if [ "$image" = "peri-sandbox-mini" ]; then
+                              tags+=(-t "${ref}:sha-${short_sha}")
+                          fi
+                      fi
+                      docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+                  done
+
+            - name: Verify sandbox manifest list
+              shell: bash
+              env:
+                  OWNER: ${{ needs.meta.outputs.owner }}
+                  VERSION: ${{ needs.meta.outputs.version }}
+              run: |
+                  ref="ghcr.io/${OWNER}/peri-sandbox-mini:${VERSION}"
+                  manifest="$(docker buildx imagetools inspect "$ref")"
+                  grep -q 'linux/amd64' <<< "$manifest"
+                  grep -q 'linux/arm64' <<< "$manifest"
+
+            - name: Summarize tags and digests
+              shell: bash
+              env:
+                  OWNER: ${{ needs.meta.outputs.owner }}
+                  VERSION: ${{ needs.meta.outputs.version }}
+                  TAG_PUSH: ${{ needs.meta.outputs.tag_push }}
+              run: |
+                  short_sha="${GITHUB_SHA:0:7}"
+                  for image in peri-swarm-mini peri-sandbox-mini; do
+                      ref="ghcr.io/${OWNER}/${image}:${VERSION}"
+                      digest="$(docker buildx imagetools inspect "$ref" | awk '/^Digest:/ {print $2; exit}')"
+                      {
+                          printf '### %s\n\n' "$image"
+                          printf -- '- tag: `%s`\n' "$ref"
+                          if [ "$TAG_PUSH" = "true" ]; then
+                              printf -- '- tag: `ghcr.io/%s/%s:latest`\n' "$OWNER" "$image"
+                              if [ "$image" = "peri-sandbox-mini" ]; then
+                                  printf -- '- tag: `ghcr.io/%s/%s:sha-%s`\n' "$OWNER" "$image" "$short_sha"
+                              fi
+                          fi
+                          printf -- '- digest: `%s`\n' "$digest"
+                      } >> "$GITHUB_STEP_SUMMARY"
+                  done

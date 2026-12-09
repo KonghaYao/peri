@@ -14,6 +14,7 @@
 //! S3 起 stdio 由 `UpstreamProxy` 的 rmcp client 持有，同时构造每沙箱的进程内
 //! `StreamableHttpService`；worker 本身协议仍由两侧协商，外层固定 2026-07-28。
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -131,6 +132,14 @@ impl LaunchError {
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// 在消息后追加诊断细节（仅启动失败路径使用）。
+    fn with_detail(self, detail: impl std::fmt::Display) -> Self {
+        Self {
+            code: self.code,
+            message: format!("{} ({detail})", self.message),
+        }
     }
 }
 
@@ -504,14 +513,7 @@ impl ProcessLauncher {
                 abandon(child, tree, require_supervisor_exit, disconnected("stdout")).await,
             );
         };
-        if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::debug!(target: STDERR_TARGET, line = %line, "worker stderr");
-                }
-            });
-        }
+        let stderr = child.stderr.take().map(WorkerStderr::spawn);
         // worker 的 stdio 交给 rmcp 上游代理；外层固定 2026-07-28。
         let proxy = UpstreamProxy::new("workspace")
             .with_downstream_protocol_version(ProtocolVersion::V_2026_07_28);
@@ -526,7 +528,13 @@ impl ProcessLauncher {
         };
         let connection = match connected {
             Ok(connection) => connection,
-            Err(error) => return Err(abandon(child, tree, require_supervisor_exit, error).await),
+            Err(error) => {
+                return Err(failed_launch(
+                    abandon(child, tree, require_supervisor_exit, error).await,
+                    stderr,
+                )
+                .await)
+            }
         };
         let peer = connection.peer().clone();
         let listed = tokio::select! {
@@ -543,7 +551,11 @@ impl ProcessLauncher {
             Ok(result) => result,
             Err(error) => {
                 connection.shutdown();
-                return Err(abandon(child, tree, require_supervisor_exit, error).await);
+                return Err(failed_launch(
+                    abandon(child, tree, require_supervisor_exit, error).await,
+                    stderr,
+                )
+                .await);
             }
         };
         let server = worker_server_info(&peer);
@@ -676,6 +688,72 @@ fn disconnected(stream: &str) -> LaunchError {
     LaunchError::start_failed(format!("worker {stream} is not piped"))
 }
 
+/// worker stderr 的有界尾部：启动失败时随错误返回，正常启动只保留 debug 日志。
+struct WorkerStderr {
+    lines: Arc<std::sync::Mutex<VecDeque<String>>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+/// 尾部保留的行数与单行字符上限；超出部分截断，避免错误体被无关输出淹没。
+const STDERR_TAIL_LINES: usize = 8;
+const STDERR_LINE_CHARS: usize = 512;
+/// 失败路径等待 reader 排空的窗口；超时后直接用已有尾部。
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+impl WorkerStderr {
+    fn spawn(stderr: tokio::process::ChildStderr) -> Self {
+        let lines = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        let sink = Arc::clone(&lines);
+        let reader = tokio::spawn(async move {
+            let mut stderr = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = stderr.next_line().await {
+                tracing::debug!(target: STDERR_TARGET, line = %line, "worker stderr");
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let mut chars = line.chars();
+                let mut text: String = chars.by_ref().take(STDERR_LINE_CHARS).collect();
+                if chars.next().is_some() {
+                    text.push('…');
+                }
+                if let Ok(mut tail) = sink.lock() {
+                    if tail.len() == STDERR_TAIL_LINES {
+                        tail.pop_front();
+                    }
+                    tail.push_back(text);
+                }
+            }
+        });
+        Self { lines, reader }
+    }
+
+    async fn finish(self) -> String {
+        let Self { lines, reader } = self;
+        let _ = tokio::time::timeout(STDERR_DRAIN_TIMEOUT, reader).await;
+        let Ok(tail) = lines.lock() else {
+            return String::new();
+        };
+        tail.iter().cloned().collect::<Vec<_>>().join(" | ")
+    }
+}
+
+/// 启动失败统一出口：先追加有界 stderr 尾部，再记录 warn 日志。
+async fn failed_launch(error: LaunchError, stderr: Option<WorkerStderr>) -> LaunchError {
+    let error = match stderr {
+        Some(stderr) => {
+            let tail = stderr.finish().await;
+            if tail.is_empty() {
+                error
+            } else {
+                error.with_detail(format!("worker stderr: {tail}"))
+            }
+        }
+        None => error,
+    };
+    tracing::warn!(target: STDERR_TARGET, detail = %error.message(), "sandbox worker launch failed");
+    error
+}
+
 async fn abandon(
     mut child: Child,
     tree: ProcessTree,
@@ -685,21 +763,33 @@ async fn abandon(
     if require_supervisor_exit {
         // SRT reaps bwrap and its host bridges in its normal exit path.
         terminate_gracefully(&tree, child.id());
-        if wait_for_scope(Some(&mut child), &tree, KILL_GRACE)
-            .await
-            .is_some_and(|status| status.code().is_some())
-        {
-            return error;
+        if let Some(status) = wait_for_scope(Some(&mut child), &tree, KILL_GRACE).await {
+            tracing::warn!(target: STDERR_TARGET, %status, "worker supervisor exited");
+            if status.code().is_some() {
+                return error.with_detail(format!("worker {status}"));
+            }
         }
     }
     tree.terminate();
     let waited = wait_for_scope(Some(&mut child), &tree, KILL_GRACE).await;
-    if require_supervisor_exit || waited.is_none() {
+    if let Some(status) = waited.as_ref() {
+        tracing::warn!(target: STDERR_TARGET, %status, "worker exited while abandoning the launch");
+    }
+    if require_supervisor_exit {
+        let status = waited
+            .as_ref()
+            .map(|status| format!("; worker {status}"))
+            .unwrap_or_default();
         return LaunchError::stop_incomplete(format!(
-            "sandbox launch failed and its execution scope has no confirmed exit: {error}"
+            "sandbox launch failed and its execution scope has no confirmed exit: {error}{status}"
         ));
     }
-    error
+    match waited {
+        Some(status) => error.with_detail(format!("worker {status}")),
+        None => LaunchError::stop_incomplete(format!(
+            "sandbox launch failed and its execution scope has no confirmed exit: {error}"
+        )),
+    }
 }
 
 fn terminate_gracefully(tree: &ProcessTree, pid: Option<u32>) {
