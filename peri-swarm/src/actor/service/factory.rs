@@ -86,7 +86,27 @@ impl SessionFactory {
             Arc::clone(&self.subagent_reader),
             self.stop.clone(),
             Some(key),
+            None,
         )
+    }
+
+    /// Build the single-key executor the keyed directory owns through an `Arc`.
+    ///
+    /// The shared form installs the executor's weak self reference. Host
+    /// assembly then runs in one managed task, so a caller that is cancelled
+    /// (HTTP drop, actor stop) cannot cancel the assembly other waiters share.
+    pub(crate) fn shared_executor(&self, key: LogicalId) -> Arc<AcpSwarmService> {
+        Arc::new_cyclic(|weak| {
+            AcpSwarmService::assemble(
+                Arc::clone(&self.store),
+                Arc::clone(&self.config),
+                self.session_resources.as_ref().map(Arc::clone),
+                Arc::clone(&self.subagent_reader),
+                self.stop.clone(),
+                Some(key),
+                Some(weak.clone()),
+            )
+        })
     }
 }
 

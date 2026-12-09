@@ -12,12 +12,49 @@ impl AcpSwarmService {
     /// Kept in its own module: the create path resolves the identity, persists
     /// it before `session/new` and reconciles an interrupted attempt, while
     /// `api.rs` answers only for the port itself.
+    ///
+    /// The command has two phases. Identity resolution, row writes, host
+    /// assembly and publication run under the single-key `structure` lock;
+    /// the first turn is accepted **outside** it. Holding the lock across a
+    /// model turn made a same-key cancel (and every other key's host) wait for
+    /// the opener, and it forced the attach path to re-enter the lock.
     pub(super) async fn create_session_command(
         &self,
         command: CreateSessionCommand,
     ) -> Result<CreateSessionResult, SwarmError> {
+        let (created, initial_runtime) = {
+            // Cold-key admission covers the store reads, the identity writes and
+            // the host assembly. It is released before the initial turn: the
+            // pool must not be held across a reasoning turn.
+            let _admission = self.admit_cold_key(&command.logical_id).await?;
+            let _structure = self.structure.lock().await;
+            self.create_structure(&command).await?
+        };
+        if let (Some(runtime), Some(text)) = (initial_runtime, command.initial_input.as_deref()) {
+            self.accept_initial_input(
+                &runtime,
+                &command.logical_id,
+                text,
+                command.initial_input_id.as_deref(),
+                command.defer_initial_turn,
+            )
+            .await?;
+        }
+        let session = self.view_by_id(&command.logical_id).await?;
+        Ok(CreateSessionResult { session, created })
+    }
+
+    /// The structure phase; returns `(created, runtime for the initial input)`.
+    async fn create_structure(
+        &self,
+        command: &CreateSessionCommand,
+    ) -> Result<(bool, Option<Arc<SessionRuntime>>), SwarmError> {
+        if self.is_retired() {
+            // The entry was closed while this create waited for `structure`;
+            // the successor owns the key now.
+            return Err(Self::generation_closed());
+        }
         let cwd = command.cwd.to_string_lossy().into_owned();
-        let _create = self.create_lock.lock().await;
 
         let vaults = self.vaults();
         let legacy = crate::service::session_agent::SessionAgentFields {
@@ -46,7 +83,7 @@ impl AcpSwarmService {
                 Ok(resolved) => {
                     let model = self.resolve_model(resolved.model.as_deref())?;
                     let effective = with_effective_agent(
-                        &command,
+                        command,
                         resolved.model.clone(),
                         resolved.instructions.clone(),
                         resolved.mcp_tools.clone(),
@@ -90,7 +127,7 @@ impl AcpSwarmService {
             let model = self.resolve_model(effective.model.as_deref())?;
             crate::service::session_agent::compare_attach(&row, &effective, model.clone())?;
             let command = with_effective_agent(
-                &command,
+                command,
                 effective.model.clone(),
                 effective.instructions.clone(),
                 effective.mcp_tools.clone(),
@@ -131,8 +168,10 @@ impl AcpSwarmService {
             ) {
                 // The previous attempt persisted the identity before starting
                 // the Peri session and never reached `Idle`; reconcile against
-                // that row instead of creating a second identity.
-                return self.recover_creating_row(&command, &row, model).await;
+                // that row instead of creating a second identity. The first
+                // turn is accepted by the caller after the structure lock.
+                let plan = self.recover_creating_row(&command, &row, model).await?;
+                return Ok((false, plan));
             }
             // A cold retry with an unkeyed initial input cannot distinguish the
             // interrupted command from new intent. Return the stored session;
@@ -143,15 +182,14 @@ impl AcpSwarmService {
                     || crate::service::persisted_turn_resume_required(self.store.as_ref(), &row)
                         .await?)
             {
-                return Ok(CreateSessionResult {
-                    session: self.view_by_id(&command.logical_id).await?,
-                    created: false,
-                });
+                return Ok((false, None));
             }
             // A host restart leaves the row but no in-process child; attach it
             // with the persisted identity before running an initial input
-            // (`design §6.4-2`, S9a4b). `ensure_live` never prompts or replays.
-            if !self.ensure_live(&command.logical_id).await? {
+            // (`design §6.4-2`, S9a4b). `ensure_live_locked` never prompts or
+            // replays; it is the locked form because this path holds
+            // `structure` already.
+            if !self.ensure_live_locked(&command.logical_id).await? {
                 tracing::warn!(
                     logical_id = command.logical_id.as_str(),
                     "session row disappeared during reattach"
@@ -161,27 +199,13 @@ impl AcpSwarmService {
             let runtime = self
                 .runtime(&command.logical_id)
                 .map_err(|_| SwarmError::upstream_unavailable("session_not_live"))?;
-            if let Some(text) = command.initial_input.as_deref() {
-                self.accept_initial_input(
-                    &runtime,
-                    &command.logical_id,
-                    text,
-                    command.initial_input_id.as_deref(),
-                    command.defer_initial_turn,
-                )
-                .await?;
-            }
-            let session = self.view_by_id(&command.logical_id).await?;
-            return Ok(CreateSessionResult {
-                session,
-                created: false,
-            });
+            return Ok((false, Some(runtime)));
         }
 
         let (resolved, model, dedicated, retry_root) =
             pending_create.expect("the create resolution is kept while no session row exists");
         let command = with_effective_agent(
-            &command,
+            command,
             resolved.model.clone(),
             resolved.instructions.clone(),
             resolved.mcp_tools.clone(),
@@ -208,13 +232,9 @@ impl AcpSwarmService {
         };
         // S8a3a: bind and start the workspace before the host is assembled, so
         // `session/new` already carries the workspace entry.
-        let attach_vault = if dedicated {
-            let guard = self.attach_lock.lock().await;
+        if dedicated {
             self.check_vault_admission()?;
-            Some(guard)
-        } else {
-            None
-        };
+        }
         let (environment, reservation) = if dedicated {
             (EnvironmentRef::none(), None)
         } else {
@@ -387,23 +407,7 @@ impl AcpSwarmService {
         } else {
             self.publish_runtime(Arc::clone(&runtime));
         }
-        drop(attach_vault);
-
-        if let Some(text) = command.initial_input.as_deref() {
-            self.accept_initial_input(
-                &runtime,
-                &command.logical_id,
-                text,
-                command.initial_input_id.as_deref(),
-                command.defer_initial_turn,
-            )
-            .await?;
-        }
-        let session = self.view_by_id(&command.logical_id).await?;
-        Ok(CreateSessionResult {
-            session,
-            created: true,
-        })
+        Ok((true, Some(runtime)))
     }
 }
 

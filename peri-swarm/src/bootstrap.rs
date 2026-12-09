@@ -52,6 +52,7 @@
 //! | `PERI_SWARM_BUN_TOKEN` | sandbox service outer bearer token (value; not rendered); required whenever the base URL is set; name shared with the native service |
 //! | `PERI_SWARM_SANDBOX_BEARER_ENV` | alternative: **name** of the variable holding that token |
 //! | `PERI_SWARM_SSE_HEARTBEAT_MS` | SSE heartbeat in milliseconds, default `15000` |
+//! | `PERI_SWARM_SESSION_IDLE_SECS` | Mini session idle retirement in seconds, default `300`; `0` disables it |
 //! | `PERI_SWARM_RIVET_ENDPOINT` | engine endpoint, default `http://127.0.0.1:6420` (plaintext `http` only) |
 //! | `PERI_SWARM_RIVET_TOKEN_ENV` | **name** of the variable holding the engine token; required for a non-loopback endpoint |
 //! | `PERI_SWARM_RIVET_NAMESPACE` | engine namespace (deployment identity), default `default` |
@@ -72,8 +73,8 @@ use crate::actor::runtime::SessionStoreDeployment;
 use crate::actor::service::ActorServiceConfig;
 use crate::config::{
     is_env_var_name, is_loopback_endpoint, optional_non_empty, parse_bind,
-    parse_bind_allow_non_loopback, parse_sandbox_allow_non_loopback, parse_sse_heartbeat,
-    validate_rivet_endpoint, validate_rivet_identity, validate_sandbox_url,
+    parse_bind_allow_non_loopback, parse_sandbox_allow_non_loopback, parse_session_idle,
+    parse_sse_heartbeat, validate_rivet_endpoint, validate_rivet_identity, validate_sandbox_url,
     validate_state_store_locator, ConfigError, DeploymentApiKey, ModelConfig, PostgresLocator,
     SessionStoreConfig, StoreAccess, SwarmConfig, API_KEY_ENV, BIND_ENV, MODEL_ENV,
     SANDBOX_BASE_URL_ENV, SANDBOX_BEARER_ENV, SANDBOX_TOKEN_ENV, WORKSPACE_ROOT_ENV,
@@ -325,6 +326,9 @@ pub struct BootstrapConfig {
     /// two routes but answers `404 passthrough_disabled`.
     pub openai_passthrough: Option<OpenAiPassthrough>,
     pub sse_heartbeat: Duration,
+    /// Mini session idle retirement (`PERI_SWARM_SESSION_IDLE_SECS`). `None`
+    /// disables it; Cluster ignores it because Rivet owns actor sleep.
+    pub session_idle: Option<Duration>,
     /// Configured Rust sandbox service. `None` means an `openai_hosted`
     /// request fails with a diagnosable "bridge not configured" error; `none`
     /// sessions are unaffected.
@@ -522,6 +526,7 @@ impl BootstrapConfig {
             settings_json,
             openai_passthrough,
             sse_heartbeat: parse_sse_heartbeat(&lookup)?,
+            session_idle: parse_session_idle(&lookup)?,
             sandbox,
             vaults,
             automations,

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::activity::ActivityKind;
 use super::{
     store_failure, AcpSwarmService, ItemLog, LogicalId, SessionRuntime, SwarmError,
     SwarmSessionPatch, SwarmSessionRow,
@@ -253,7 +254,7 @@ impl AcpSwarmService {
         Err(error)
     }
 
-    /// 调用方持 attach_lock，且已检查 turn 准入。任何未确认结果都保留原 ACP
+    /// 调用方持结构锁（`structure`），且已检查 turn 准入。任何未确认结果都保留原 ACP
     /// owner，并阻止下一次启动。先确认 ACP，避免沙箱服务提前暴露可重装的环境。
     pub(super) async fn stop_vault_session(
         &self,
@@ -377,6 +378,9 @@ impl AcpSwarmService {
         row: &SwarmSessionRow,
         runtime: Option<&Arc<SessionRuntime>>,
     ) -> Result<(), SwarmError> {
+        // The fence and the mount delete are durable writes owned by this
+        // generation; retirement must see them as activity.
+        let _activity = self.activity.acquire(ActivityKind::StopWrite);
         self.check_vault_admission()?;
         self.move_vault_state(row, row.state, SessionState::VaultMutating)
             .await?;
@@ -396,7 +400,8 @@ impl AcpSwarmService {
     }
 
     pub(super) async fn shutdown_vault_hosts(&self) -> Vec<super::ChildShutdown> {
-        let _attach = self.attach_lock.lock().await;
+        let _activity = self.activity.acquire(ActivityKind::StopWrite);
+        let _structure = self.structure.lock().await;
         // The ledger can be shared by every Mini key; a stop is owned by the
         // key that owns the host. Retiring admission is the scope owner's job
         // (actor or directory), never one key's shutdown.

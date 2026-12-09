@@ -221,10 +221,31 @@ pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 32;
 /// stale writer (the item log of a runtime that is being torn down) still
 /// holds a broadcast sender clone. The watch value is the terminal `gap`
 /// reason: `None` means a plain EOF (the process is simply going away).
-#[derive(Debug)]
+///
+/// `release` is the scoped-activity callback of the owning session executor:
+/// it must run when this receiver goes away, including a dropped HTTP body.
 pub struct SubscriptionStream {
     live: broadcast::Receiver<StreamEvent>,
     end: Option<tokio::sync::watch::Receiver<Option<crate::domain::GapReason>>>,
+    release: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for SubscriptionStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SubscriptionStream")
+            .field("ending", &self.end.is_some())
+            .field("released", &self.release.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SubscriptionStream {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
 }
 
 impl SubscriptionStream {
@@ -232,7 +253,11 @@ impl SubscriptionStream {
     /// is the only end condition (test doubles and detached readers).
     #[must_use]
     pub fn detached(live: broadcast::Receiver<StreamEvent>) -> Self {
-        Self { live, end: None }
+        Self {
+            live,
+            end: None,
+            release: None,
+        }
     }
 
     /// A receiver that ends as soon as `end` flips or its sender is dropped.
@@ -244,7 +269,15 @@ impl SubscriptionStream {
         Self {
             live,
             end: Some(end),
+            release: None,
         }
+    }
+
+    /// Run `release` once when this receiver is dropped (owner activity scope).
+    #[must_use]
+    pub(crate) fn with_release(mut self, release: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.release = Some(release);
+        self
     }
 
     /// The terminal reason written by the generation owner, if any.
@@ -258,7 +291,7 @@ impl SubscriptionStream {
 
     /// Next live event; `Closed` once the sender or the generation ends.
     pub async fn recv(&mut self) -> Result<StreamEvent, broadcast::error::RecvError> {
-        let Self { live, end } = self;
+        let Self { live, end, .. } = self;
         let Some(end) = end.as_mut() else {
             return live.recv().await;
         };

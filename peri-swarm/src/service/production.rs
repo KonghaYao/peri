@@ -6,6 +6,7 @@
 //! Mini and a Rivet dispatcher on Cluster; neither adapter decides them.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -67,6 +68,9 @@ impl<C: std::fmt::Debug> std::fmt::Debug for ProductionSwarmService<C> {
 /// so a large page must not fan out one actor round trip per row.
 const MAX_LIST_OVERLAY: usize = 32;
 
+/// A stalled actor must not hold the whole list page open.
+const LIST_OVERLAY_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Only a row that can still own a live host carries overlay facts. Probing
 /// `idle`/`stopped`/vault states would wake an executor just to answer `None`.
 fn overlay_candidate(state: SessionState) -> bool {
@@ -110,14 +114,27 @@ impl<C: SessionCommands + 'static> SwarmService for ProductionSwarmService<C> {
                 continue;
             };
             probes += 1;
-            let overlay = match self.commands.live_overlay(&logical_id).await {
-                Ok(overlay) => overlay,
-                Err(error) => {
+            let overlay = match tokio::time::timeout(
+                LIST_OVERLAY_TIMEOUT,
+                self.commands.live_overlay(&logical_id),
+            )
+            .await
+            {
+                Ok(Ok(overlay)) => overlay,
+                Ok(Err(error)) => {
                     tracing::warn!(
                         logical_id = logical_id.as_str(),
                         code = error.code().as_str(),
                         error = %error,
                         "swarm list overlay probe failed; keeping the row projection"
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        logical_id = logical_id.as_str(),
+                        timeout_ms = LIST_OVERLAY_TIMEOUT.as_millis() as u64,
+                        "swarm list overlay probe timed out; keeping the row projection"
                     );
                     continue;
                 }

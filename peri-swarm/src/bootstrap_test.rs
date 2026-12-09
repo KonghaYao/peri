@@ -19,9 +19,10 @@ use super::{
     RIVET_TOKEN_ENV, SESSION_STORE_ENV, SETTINGS_JSON_ENV, STATE_STORE_ENV, STORE_ENGINE_ENV,
 };
 use crate::config::{
-    ConfigError, API_KEY_ENV, BIND_ALLOW_NON_LOOPBACK_ENV, BIND_ENV, DEFAULT_SSE_HEARTBEAT_MS,
-    MODEL_ENV, SANDBOX_ALLOW_NON_LOOPBACK_ENV, SANDBOX_BASE_URL_ENV, SANDBOX_BEARER_ENV,
-    SANDBOX_TOKEN_ENV, SSE_HEARTBEAT_MS_ENV, WORKSPACE_ROOT_ENV,
+    ConfigError, API_KEY_ENV, BIND_ALLOW_NON_LOOPBACK_ENV, BIND_ENV, DEFAULT_SESSION_IDLE_SECS,
+    DEFAULT_SSE_HEARTBEAT_MS, MODEL_ENV, SANDBOX_ALLOW_NON_LOOPBACK_ENV, SANDBOX_BASE_URL_ENV,
+    SANDBOX_BEARER_ENV, SANDBOX_TOKEN_ENV, SESSION_IDLE_SECS_ENV, SSE_HEARTBEAT_MS_ENV,
+    WORKSPACE_ROOT_ENV,
 };
 
 /// A named variable for the sandbox bearer-token indirection.
@@ -203,6 +204,32 @@ fn invalid_heartbeat_fails_the_start() {
             SSE_HEARTBEAT_MS_ENV,
         );
         assert!(reason.contains("1..=600000"), "{reason}");
+    }
+}
+
+#[test]
+fn session_idle_defaults_to_five_minutes_and_zero_disables_it() {
+    let config = parse(&[]).expect("configuration");
+    assert_eq!(
+        config.session_idle,
+        Some(Duration::from_secs(DEFAULT_SESSION_IDLE_SECS))
+    );
+
+    let config = parse(&[(SESSION_IDLE_SECS_ENV, Some("0"))]).expect("configuration");
+    assert_eq!(config.session_idle, None, "0 disables idle retirement");
+
+    let config = parse(&[(SESSION_IDLE_SECS_ENV, Some("7"))]).expect("configuration");
+    assert_eq!(config.session_idle, Some(Duration::from_secs(7)));
+}
+
+#[test]
+fn invalid_session_idle_fails_the_start() {
+    for value in ["abc", "-1", ""] {
+        let reason = expect_invalid(
+            parse(&[(SESSION_IDLE_SECS_ENV, Some(value))]),
+            SESSION_IDLE_SECS_ENV,
+        );
+        assert!(reason.contains("seconds"), "{reason}");
     }
 }
 

@@ -326,6 +326,9 @@ impl AcpSwarmService {
         // log 的 turn；新 log 也不会认识旧 request id。
         self.require_current_runtime(logical_id, &runtime)
             .map_err(|_| SwarmError::required_action_settled(request_id, "actor_lost"))?;
+        // A decision in flight is activity: retirement must not stop the host
+        // between claiming the pending row and persisting its settlement.
+        let _activity = self.activity.acquire(ActivityKind::Approval);
         match runtime
             .log
             .claim_approval(request_id, input_id.clone())

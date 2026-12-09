@@ -13,16 +13,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use super::stores::Stores;
-use super::supervise::NamedTask;
-#[cfg(feature = "full")]
-use super::supervise::TaskRole;
+use super::supervise::{NamedTask, TaskRole};
 use super::BootstrapConfig;
 #[cfg(feature = "full")]
 use super::BootstrapError;
 #[cfg(feature = "full")]
 use crate::actor::deployment::{current_deployment, install_deployment, StaticDeployment};
 use crate::actor::runtime::ChildShutdown;
-use crate::actor::service::{LocalSessionDirectory, SessionFactory};
+use crate::actor::service::{LocalOptions, LocalSessionDirectory, SessionFactory};
 use crate::actor::vault_mount::VaultRuntimeConfig;
 use crate::actor::VaultHostStops;
 #[cfg(feature = "full")]
@@ -73,6 +71,7 @@ pub(super) fn assemble_mini(
     config: &BootstrapConfig,
     stores: &Stores,
     vault_runtime: VaultRuntimeConfig,
+    shutdown: CancellationToken,
 ) -> Assembly {
     let store: Arc<dyn SwarmStore> = stores.state.clone();
     let actor_config = config.actor_config(vault_runtime);
@@ -88,7 +87,23 @@ pub(super) fn assemble_mini(
         Arc::new(VaultHostStops::default()),
         CancellationToken::new(),
     );
-    let directory = Arc::new(LocalSessionDirectory::new(factory, Arc::clone(&store)));
+    // Idle retirement is Mini-only: Cluster keeps Rivet's actor sleep. `0`
+    // disables it, so a deployment that wants hosts to live until delete or
+    // process exit keeps the previous behavior.
+    let options = LocalOptions {
+        idle_after: config.session_idle,
+        ..LocalOptions::default()
+    };
+    let directory = LocalSessionDirectory::with_idle(factory, Arc::clone(&store), options);
+    let mut tasks = Vec::new();
+    if config.session_idle.is_some() {
+        let idle_directory = Arc::clone(&directory);
+        tasks.push(NamedTask::new(
+            "session idle scheduler",
+            TaskRole::Optional,
+            async move { idle_directory.run_idle_sessions(shutdown).await },
+        ));
+    }
     let host = Arc::new(MiniSessionHost(Arc::clone(&directory)));
     let startup: Arc<dyn SessionHostStartup> = host.clone();
     let host_stop: Arc<dyn SessionHostStop> = host;
@@ -97,7 +112,7 @@ pub(super) fn assemble_mini(
     ));
     Assembly {
         service,
-        tasks: Vec::new(),
+        tasks,
         startup: Some(startup),
         host_stop: Some(host_stop),
     }

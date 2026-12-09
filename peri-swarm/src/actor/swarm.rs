@@ -119,8 +119,8 @@ pub struct SwarmActor {
 ///
 /// `wait_until` 的 future 在 action reply 之后开始执行；同步首轮不能等待它，
 /// 因此 [`TurnHandoff::run`] 直接内联执行（action future 不随网关连接取消）。
-/// actor 的关闭等待由 `drain_stopping_turn` 负责；`begin_activity`/`drain` 的
-/// 进程级语义只属于 Mini 的 `LocalHandoff`。
+/// actor 的关闭等待由 `drain_stopping_turn` 负责；`drain` 的进程级语义只属于
+/// Mini 的 `LocalHandoff`。
 struct RivetHandoff {
     ctx: Ctx<SwarmActor>,
 }
@@ -366,27 +366,24 @@ impl Actor for SwarmActor {
 
     /// 退役时原 owner 尝试收尾专用 sandbox 和 ACP；后继实例不得继承确认结果。
     async fn on_sleep(self: Arc<Self>, _ctx: Ctx<Self>) -> Result<()> {
-        // Rivet 已发停止信号；先让持有 slot 的任务结算，再回收旧 Host。
+        // Rivet 已发停止信号；先让持有 slot 的任务结算，再交给共享退役规则。
         self.service.drain_stopping_turn(&self.logical_id).await;
-        // 停止新准入先于扇出：本 actor 的登记表只属于这一代。
-        self.service.retire_vault_hosts();
-        let reports = self.service.shutdown_all().await;
+        let result = self.service.retire_for_engine_sleep().await;
         // 休眠后订阅没有可续的代次：明确 gap(host_gone) 再 EOF，客户端按游标
-        // 重连到新实例。
+        // 重连到新实例。未确认的停止同样结束这一代，不能被报告为可续。
         self.service
             .end_hub(self.logical_id.as_str(), GapReason::HostGone);
-        tracing::info!(
-            logical_id = %self.logical_id,
-            hosts = reports.len(),
-            "swarm actor sleeping; live hosts shut down"
-        );
-        Ok(())
+        result.map_err(|error| {
+            anyhow!(
+                "swarm actor sleep did not confirm host shutdown ({})",
+                error.code().as_str()
+            )
+        })
     }
 
     async fn on_destroy(self: Arc<Self>, _ctx: Ctx<Self>) -> Result<()> {
         self.service.drain_stopping_turn(&self.logical_id).await;
-        self.service.retire_vault_hosts();
-        self.service.shutdown_all().await;
+        self.service.retire_for_engine_destroy().await;
         self.service
             .end_hub(self.logical_id.as_str(), GapReason::HostGone);
         Ok(())

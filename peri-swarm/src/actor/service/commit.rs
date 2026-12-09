@@ -12,7 +12,8 @@ use parking_lot::Mutex;
 use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 
-use super::handoff::{ActivityLease, TurnHandoff};
+use super::activity::ActivityLease;
+use super::handoff::TurnHandoff;
 use super::turn_job::{note_input_state, TurnJob, TURN_NOT_STARTED_MESSAGE};
 use super::*;
 use crate::domain::{Disposition, ErrorCode, ErrorKind, InputKind, InputState, TurnStatus};
