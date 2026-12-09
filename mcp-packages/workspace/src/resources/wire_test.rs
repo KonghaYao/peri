@@ -583,6 +583,14 @@ async fn wire_builtin_harness_audit_is_user_invocable_and_self_contained() {
                 !text.contains("shared/"),
                 "builtin 无附件，不得保留外部命令包的 shared/* 引用"
             );
+            assert!(
+                text.contains("Report mixed configuration files by path only"),
+                "混合配置可能同一行含凭据，技能不得读取其局部行"
+            );
+            assert!(
+                text.contains("report the result as inconclusive"),
+                "缺少目标模型兼容证据时不得声称 harness 已适配"
+            );
         }
         other => panic!("harness-audit 必须是文本内容：{other:?}"),
     }
