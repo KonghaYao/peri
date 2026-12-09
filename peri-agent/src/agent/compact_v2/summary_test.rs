@@ -331,3 +331,91 @@ fn classify_preserves_plain_text_and_similar_tag_names() {
     );
     assert!(text.ends_with(body), "只识别精确控制标签，不剥除相近正文");
 }
+
+#[test]
+fn skill_recovery_appends_missing_tool_and_marker_names_once() {
+    use peri_acp_types::messages::{BaseMessage, ToolCallRequest};
+
+    let marker = BaseMessage::system("[激活的 Skill 指令: /skills/alpha/SKILL.md]\nbody");
+    let ai = BaseMessage::ai_with_tool_calls(
+        "loading another skill",
+        vec![ToolCallRequest::new(
+            "call-1",
+            "SkillTool",
+            serde_json::json!({ "skill_name": "beta" }),
+        )],
+    );
+    let names = super::merged_skill_names(
+        crate::agent::compact_v2::full::extract_skill_names(&[marker]),
+        crate::agent::compact_v2::full::extract_skill_tool_names(&[ai]),
+    );
+    assert_eq!(
+        names,
+        vec!["/skills/alpha/SKILL.md".to_owned(), "beta".to_owned()]
+    );
+
+    let summary = "## Recovery resources\n- SkillTool(\"/skills/alpha/SKILL.md\")".to_owned();
+    let out = super::ensure_skill_recovery(summary, &names, &[]);
+    assert!(out.contains("SkillTool(\"beta\")"));
+    assert_eq!(
+        out.matches("SkillTool(\"/skills/alpha/SKILL.md\")").count(),
+        1
+    );
+    assert_eq!(super::ensure_skill_recovery(out.clone(), &names, &[]), out);
+}
+
+#[test]
+fn skill_recovery_recognizes_plain_names_and_leaves_empty_summaries_alone() {
+    let summary = "Recovery: reload multitask before delegating".to_owned();
+    assert_eq!(
+        super::ensure_skill_recovery(summary.clone(), &["multitask".to_owned()], &[]),
+        summary
+    );
+    assert!(!super::mentions_skill("see multitask-extra", "multitask"));
+    let untouched = "no skills here".to_owned();
+    assert_eq!(
+        super::ensure_skill_recovery(untouched.clone(), &[], &[]),
+        untouched
+    );
+}
+
+#[test]
+fn skill_recovery_separates_historical_inventory_from_reload_obligations() {
+    let out = super::ensure_skill_recovery(
+        "## Recovery resources\n- SkillTool(\"alpha\")".to_owned(),
+        &["alpha".to_owned()],
+        &["alpha".to_owned(), "beta".to_owned()],
+    );
+    assert_eq!(out.matches("SkillTool(\"alpha\")").count(), 1);
+    assert!(out.contains("## Historical skills (inventory only)"));
+    assert!(out.contains("`beta`"));
+    assert!(!out.contains("SkillTool(\"beta\")"));
+}
+
+#[test]
+fn skill_recovery_does_not_let_prose_suppress_a_reload_entry() {
+    let out = super::ensure_skill_recovery(
+        "Next, plan the implementation".to_owned(),
+        &["plan".to_owned()],
+        &[],
+    );
+    assert!(out.contains("## Recovery resources (hard guarantee)"));
+    assert!(out.contains("SkillTool(\"plan\")"));
+    let out = super::ensure_skill_recovery(
+        "Recovery: reload multitask before delegating".to_owned(),
+        &["multitask".to_owned()],
+        &[],
+    );
+    assert!(!out.contains("## Recovery resources (hard guarantee)"));
+}
+
+#[test]
+fn prior_summary_skill_lines_are_carried_forward() {
+    use peri_acp_types::messages::BaseMessage;
+    let prior = BaseMessage::human(format!(
+        "{}\n\n## Recovery resources\n- SkillTool(\"alpha\")",
+        peri_acp_types::compact::CONTINUATION_HINT
+    ));
+    let names = crate::agent::compact_v2::full::extract_skill_names_from_summaries(&[prior]);
+    assert_eq!(names, vec!["alpha".to_owned()]);
+}
