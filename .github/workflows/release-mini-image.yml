@@ -146,6 +146,18 @@ jobs:
                       sudo sysctl -w kernel.unprivileged_userns_clone=1
                   fi
 
+            # A workflow_dispatch may build an older ref that predates the smoke
+            # script. Keep the requested ref as the build context and take the
+            # script from the revision that defines this workflow.
+            - name: Checkout the workflow revision for the smoke script
+              if: matrix.image == 'peri-sandbox-mini'
+              uses: actions/checkout@v7
+              with:
+                  ref: ${{ github.sha }}
+                  path: workflow
+                  persist-credentials: false
+                  sparse-checkout: scripts
+
             # A platform only earns its digest artifact after a real worker
             # starts, so a failed smoke blocks the manifest list and its tags.
             - name: Smoke test the sandbox worker
@@ -155,7 +167,7 @@ jobs:
                   IMAGE_REF: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
               run: |
                   docker pull "$IMAGE_REF"
-                  bash scripts/sandbox-image-smoke.sh "$IMAGE_REF" "${{ matrix.arch }}"
+                  bash workflow/scripts/sandbox-image-smoke.sh "$IMAGE_REF" "${{ matrix.arch }}"
 
             - name: Export digest
               shell: bash

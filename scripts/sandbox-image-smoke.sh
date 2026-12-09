@@ -106,7 +106,7 @@ while [ "$SECONDS" -lt "$deadline" ]; do
         echo "container exited before /healthz became ready" >&2
         exit 1
     fi
-    if curl -fsS "${base_url}/healthz" >/dev/null 2>&1; then
+    if curl -fsS --connect-timeout 5 --max-time 10 "${base_url}/healthz" >/dev/null 2>&1; then
         ready=true
         break
     fi
@@ -132,14 +132,14 @@ curl_auth() {
     path="$2"
     body="${3:-}"
     if [ -n "$body" ]; then
-        curl -sS -o "$response_file" -w '%{http_code}' \
+        curl -sS --connect-timeout 5 --max-time 120 -o "$response_file" -w '%{http_code}' \
             -X "$method" \
             -H "Authorization: Bearer $token" \
             -H 'Content-Type: application/json' \
             --data "$body" \
             "${base_url}${path}"
     else
-        curl -sS -o "$response_file" -w '%{http_code}' \
+        curl -sS --connect-timeout 5 --max-time 120 -o "$response_file" -w '%{http_code}' \
             -X "$method" \
             -H "Authorization: Bearer $token" \
             "${base_url}${path}"
