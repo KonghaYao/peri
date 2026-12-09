@@ -377,6 +377,10 @@ mod messaging;
 #[path = "swarm_p3_host_replacement_test.rs"]
 mod swarm_p3_host_replacement_test;
 
+// Mini's idle scheduler over the production keyed directory (P4 slice D).
+#[path = "swarm_p4_idle_test.rs"]
+mod swarm_p4_idle;
+
 // ── interrupted create: the row is written before the Peri session ─────────
 
 /// Poll `turns.list` until the host's terminal is visible.

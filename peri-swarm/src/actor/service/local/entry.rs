@@ -69,6 +69,21 @@ pub(crate) enum BeginClose {
     Removed,
 }
 
+/// 空闲到期复核的结果。
+///
+/// 复核代次、期限、状态与命令租约都在同一个条目临界区内完成；只有
+/// [`Self::Started`] 会让调用方在锁外关闭宿主。
+pub(crate) enum IdleBegin {
+    Started(CloseGuard),
+    /// 尚未到期或仍有命令租约；`Instant` 是下一次复核的绝对时间。
+    NotDue(Instant),
+    /// 代次已被移除/替换，或另一条路径已经在关闭它。
+    Stale,
+    StopUnconfirmed {
+        report: String,
+    },
+}
+
 /// 关闭期间的占位；未结算就被丢弃（调用方取消）时把条目放回 `Live`。
 pub(crate) struct CloseGuard {
     entry: Arc<KeyEntry>,
@@ -97,9 +112,15 @@ impl Drop for CloseGuard {
     fn drop(&mut self) {
         if !self.settled {
             self.entry.reopen();
+            // A cancelled close leaves a live generation that still needs an
+            // idle deadline; nothing else may arm it until the next Work.
+            self.entry.touch();
         }
     }
 }
+
+/// 续期回调：`(generation, 最新活动时间)`。
+type TouchHook = Arc<dyn Fn(u64, Instant) + Send + Sync>;
 
 /// 一个键的一个代次。
 pub(crate) struct KeyEntry {
@@ -107,6 +128,8 @@ pub(crate) struct KeyEntry {
     executor: Arc<AcpSwarmService>,
     inner: Mutex<EntryInner>,
     notify: Notify,
+    /// 续期之后的回调；目录装入空闲调度器的 `arm`。
+    on_touch: Mutex<Option<TouchHook>>,
 }
 
 struct EntryInner {
@@ -115,7 +138,7 @@ struct EntryInner {
     commands: usize,
     /// 正在等待状态变化的命令数（初始化等待由 `InitGate` 单独计数）。
     waiting: usize,
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// 最近一次 Work/Control 的活动时间；空闲期限以它为锚点。
     last_active: Instant,
 }
 
@@ -131,6 +154,7 @@ impl KeyEntry {
                 last_active: Instant::now(),
             }),
             notify: Notify::new(),
+            on_touch: Mutex::new(None),
         }
     }
 
@@ -233,6 +257,56 @@ impl KeyEntry {
         }
     }
 
+    /// 空闲到期的关闭入口：代次、期限、状态与租约在同一临界区内复核。
+    ///
+    /// 返回 [`IdleBegin::Started`] 之后宿主关闭在锁外进行；`NotDue` 让调用方
+    /// 按最新活动时间或复审间隔重新排期。
+    pub(crate) fn begin_idle_close(
+        self: &Arc<Self>,
+        generation: u64,
+        now: Instant,
+        idle_after: Duration,
+        retry: Duration,
+    ) -> IdleBegin {
+        let mut inner = self.inner.lock();
+        if self.generation != generation {
+            return IdleBegin::Stale;
+        }
+        match &inner.state {
+            EntryState::Live => {
+                if inner.commands > 0 {
+                    // A lease that entered before the deadline still wins: a
+                    // Read does not renew, so re-check shortly after it leaves.
+                    return IdleBegin::NotDue(now + retry);
+                }
+                let due = inner.last_active + idle_after;
+                if due > now {
+                    return IdleBegin::NotDue(due);
+                }
+                inner.state = EntryState::Closing {
+                    reason: CloseReason::Idle,
+                    since: now,
+                };
+                drop(inner);
+                self.executor.set_retired(true);
+                tracing::info!(
+                    generation = self.generation,
+                    reason = CloseReason::Idle.as_str(),
+                    "local key generation is closing"
+                );
+                IdleBegin::Started(CloseGuard {
+                    entry: Arc::clone(self),
+                    settled: false,
+                })
+            }
+            EntryState::Closing { .. } => IdleBegin::Stale,
+            EntryState::StopUnconfirmed { report, .. } => IdleBegin::StopUnconfirmed {
+                report: report.clone(),
+            },
+            EntryState::Removed => IdleBegin::Stale,
+        }
+    }
+
     /// 等待一个正在关闭的条目离开 `Closing`；`true` 表示状态已变化。
     pub(crate) async fn wait_closed(&self, budget: Duration) -> bool {
         let deadline = Instant::now() + budget;
@@ -327,8 +401,31 @@ impl KeyEntry {
     }
 
     /// Work/Control 之后续期；slice D 的空闲期限以它为锚点。
+    ///
+    /// 续期与“推入新的调度期限”是同一动作：目录装入的 hook 会把最新活动
+    /// 时间交给空闲调度器，读取路径不调用它。
     pub(crate) fn touch(&self) {
-        self.inner.lock().last_active = Instant::now();
+        let at = Instant::now();
+        let live = {
+            let mut inner = self.inner.lock();
+            inner.last_active = at;
+            matches!(inner.state, EntryState::Live)
+        };
+        // A closing or blocked generation must not arm another deadline: the
+        // stop proof owns what happens next.
+        if !live {
+            return;
+        }
+        let hook = self.on_touch.lock().clone();
+        if let Some(hook) = hook {
+            hook(self.generation, at);
+        }
+    }
+
+    /// 装入续期回调；目录用它把每一次 Work/Control（含活动凭证释放）排进
+    /// 空闲调度器。后装覆盖先装。
+    pub(crate) fn set_touch_hook(&self, hook: TouchHook) {
+        *self.on_touch.lock() = Some(hook);
     }
 
     #[cfg(test)]

@@ -15,6 +15,7 @@
 
 mod admission;
 mod entry;
+mod idle;
 mod init;
 
 #[cfg(test)]
@@ -27,11 +28,15 @@ mod directory_test;
 #[path = "entry_test.rs"]
 mod entry_test;
 #[cfg(test)]
+#[path = "idle_test.rs"]
+mod idle_test;
+#[cfg(test)]
 #[path = "init_test.rs"]
 mod init_test;
 
 pub(crate) use admission::LocalAdmission;
-pub(crate) use entry::{AcquireOutcome, BeginClose, CommandClass, EntryLease, KeyEntry};
+pub(crate) use entry::{AcquireOutcome, BeginClose, CommandClass, EntryLease, IdleBegin, KeyEntry};
+pub(crate) use idle::{IdleScheduler, IdleStep};
 pub(crate) use init::{spawn_init_task, InitGate};
 
 use std::time::Duration;
@@ -46,6 +51,10 @@ pub(crate) const DEFAULT_MAX_INITIALIZING: usize = 32;
 pub(crate) const DEFAULT_MAX_INIT_WAITERS: usize = 128;
 /// 单命令等待准入名额的默认上限（毫秒）。
 pub(crate) const DEFAULT_ADMISSION_WAIT_MS: u64 = 30_000;
+/// 空闲退役被活动阻断后的复审间隔（毫秒）。
+pub(crate) const DEFAULT_IDLE_RETRY_MS: u64 = 5_000;
+/// 单键关闭的默认宽限（毫秒）。
+pub(crate) const DEFAULT_RETIRE_GRACE_MS: u64 = 5_000;
 
 /// 条目关闭的原因；`Idle` 由 Mini 的空闲退役使用（slice D），`HostLost` 由
 /// Cluster 的宿主丢失回调使用（slice C2）。
@@ -101,6 +110,14 @@ pub struct LocalOptions {
     pub max_init_waiters: usize,
     /// 单命令等待准入名额的上限。
     pub admission_wait_budget: Duration,
+    /// 空闲多久后退役该键的宿主；`None` 关闭（`new()` 与既有测试语义）。
+    ///
+    /// 只有 Mini 装配会启用它（`assemble_mini` + `PERI_SWARM_SESSION_IDLE_SECS`）。
+    pub idle_after: Option<Duration>,
+    /// 空闲退役被活动阻断后的复审间隔。
+    pub idle_retry: Duration,
+    /// 单键关闭的宽限，也用作进程关闭时等待在途退役的上限。
+    pub retire_grace: Duration,
 }
 
 impl Default for LocalOptions {
@@ -111,6 +128,9 @@ impl Default for LocalOptions {
             max_initializing: DEFAULT_MAX_INITIALIZING,
             max_init_waiters: DEFAULT_MAX_INIT_WAITERS,
             admission_wait_budget: Duration::from_millis(DEFAULT_ADMISSION_WAIT_MS),
+            idle_after: None,
+            idle_retry: Duration::from_millis(DEFAULT_IDLE_RETRY_MS),
+            retire_grace: Duration::from_millis(DEFAULT_RETIRE_GRACE_MS),
         }
     }
 }
@@ -138,4 +158,6 @@ pub struct LocalStats {
     pub admission_active: usize,
     /// 正在准入队列中等待的键数。
     pub admission_waiting: usize,
+    /// 空闲调度器中待触发的期限数（含已过期的旧条目）。
+    pub armed_deadlines: usize,
 }

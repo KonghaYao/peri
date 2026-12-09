@@ -11,17 +11,22 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::local::{
-    AcquireOutcome, BeginClose, CloseReason, CommandClass, EntryLease, EntryState, KeyEntry,
-    LocalAdmission, LocalOptions, LocalStats,
+    AcquireOutcome, BeginClose, CloseReason, CommandClass, EntryLease, EntryState, IdleBegin,
+    IdleScheduler, IdleStep, KeyEntry, LocalAdmission, LocalOptions, LocalStats,
 };
-use super::retirement::{is_stop_unconfirmed, stop_report_from_error, stop_unconfirmed_error};
+use super::retirement::{
+    first_incomplete_report, is_stop_unconfirmed, stop_report_from_error, stop_unconfirmed_error,
+    RetirementOutcome,
+};
 use super::*;
 use crate::actor::runtime::ChildShutdown;
 
@@ -34,6 +39,8 @@ pub struct LocalSessionDirectory {
     entries: Mutex<HashMap<String, Arc<KeyEntry>>>,
     /// 已分配的最后一个代次；只在目录锁内推进，永不复用。
     generations: AtomicU64,
+    /// 空闲退役调度器；只有 [`Self::with_idle`] 在 `idle_after` 启用时装入。
+    idle: OnceLock<Arc<IdleScheduler>>,
 }
 
 impl LocalSessionDirectory {
@@ -42,6 +49,8 @@ impl LocalSessionDirectory {
         Self::with_options(factory, store, LocalOptions::default())
     }
 
+    /// The plain directory; the idle scheduler is installed only by
+    /// [`Self::with_idle`], so `idle_after` alone does not arm a timer here.
     #[must_use]
     pub fn with_options(
         factory: SessionFactory,
@@ -59,7 +68,53 @@ impl LocalSessionDirectory {
             ),
             entries: Mutex::new(HashMap::new()),
             generations: AtomicU64::new(0),
+            idle: OnceLock::new(),
         }
+    }
+
+    /// Mini assembly: the same directory with the idle scheduler enabled.
+    ///
+    /// `LocalOptions::idle_after` is the only switch; `None` builds the plain
+    /// directory so existing call sites keep their exact semantics. The
+    /// returned `Arc` owns the scheduler, which only holds a `Weak` back to the
+    /// directory.
+    #[must_use]
+    pub fn with_idle(
+        factory: SessionFactory,
+        store: Arc<dyn SwarmStore>,
+        options: LocalOptions,
+    ) -> Arc<Self> {
+        let directory = Arc::new(Self::with_options(factory, store, options));
+        if let Some(idle_after) = options.idle_after {
+            let scheduler = IdleScheduler::new(
+                Arc::downgrade(&directory),
+                idle_after,
+                options.idle_retry,
+                options.retire_grace,
+            );
+            let _ = directory.idle.set(scheduler);
+        }
+        directory
+    }
+
+    /// Run the idle scheduler until the process cancels `token`.
+    ///
+    /// Mini registers this as an optional supervised task; a plain directory
+    /// (no `idle_after`) returns immediately, so the caller may always spawn it.
+    pub async fn run_idle_sessions(&self, token: CancellationToken) -> Result<(), String> {
+        let Some(scheduler) = self.idle.get() else {
+            return Ok(());
+        };
+        scheduler.run(token).await;
+        Ok(())
+    }
+
+    /// Deadlines still armed; a drained scheduler reports zero.
+    #[must_use]
+    pub fn armed_deadlines(&self) -> usize {
+        self.idle
+            .get()
+            .map_or(0, |scheduler| scheduler.pending_deadlines())
     }
 
     /// The key's executor, assembled with a fresh generation on first use.
@@ -82,6 +137,7 @@ impl LocalSessionDirectory {
             generations: self.generations.load(Ordering::SeqCst),
             admission_active,
             admission_waiting,
+            armed_deadlines: self.armed_deadlines(),
             ..LocalStats::default()
         };
         for entry in entries.values() {
@@ -120,6 +176,17 @@ impl LocalSessionDirectory {
                 }
             }));
         entries.insert(key.as_str().to_owned(), Arc::clone(&entry));
+        // A new generation starts one idle period at creation: a pure read
+        // leaves a retirable shell, and every later Work/Control release arms
+        // the next deadline through the touch hook.
+        if let Some(scheduler) = self.idle.get() {
+            let key_owned = key.as_str().to_owned();
+            let scheduler = Arc::clone(scheduler);
+            entry.set_touch_hook(Arc::new(move |generation, active_at| {
+                scheduler.arm(&key_owned, generation, active_at);
+            }));
+            entry.touch();
+        }
         entry
     }
 
@@ -186,6 +253,12 @@ impl LocalSessionDirectory {
     /// period; a key that runs out closes immediately and its turns are settled
     /// as `host_exited`.
     pub async fn shutdown_all_and_settle(&self, grace: Duration) -> Vec<ChildShutdown> {
+        // Close the idle timer before the fan-out: a sweep that already owns an
+        // entry must finish (bounded by `grace`) so the process exit does not
+        // close the same host twice.
+        if let Some(idle) = self.idle.get() {
+            idle.drain(grace).await;
+        }
         self.factory.retire_vaults();
         let executors: Vec<_> = self
             .entries
@@ -217,8 +290,106 @@ impl LocalSessionDirectory {
         &self.admission
     }
 
+    /// The idle scheduler; lib tests drive `sweep_once` without a task.
+    #[cfg(test)]
+    pub(crate) fn idle_scheduler(&self) -> Option<&Arc<IdleScheduler>> {
+        self.idle.get()
+    }
+
     fn peek(&self, key: &LogicalId) -> Option<Arc<KeyEntry>> {
         self.entries.lock().get(key.as_str()).cloned()
+    }
+
+    fn peek_key(&self, key: &str) -> Option<Arc<KeyEntry>> {
+        self.entries.lock().get(key).cloned()
+    }
+
+    /// One idle expiry: re-check under the entry lock, close outside it.
+    ///
+    /// The scheduler is the only caller. A stale `(key, generation, deadline)`
+    /// tuple is dropped, a blocked generation is re-armed, and an unconfirmed
+    /// stop keeps this exact generation addressable (a successor must observe
+    /// 502 instead of publishing a second executor).
+    pub(crate) async fn retire_idle_generation(
+        &self,
+        key: &str,
+        generation: u64,
+        now: Instant,
+        idle_after: Duration,
+        retry: Duration,
+        grace: Duration,
+    ) -> IdleStep {
+        let Some(entry) = self.peek_key(key) else {
+            return IdleStep::Stale;
+        };
+        if entry.generation() != generation {
+            return IdleStep::Stale;
+        }
+        let guard = match entry.begin_idle_close(generation, now, idle_after, retry) {
+            IdleBegin::Started(guard) => guard,
+            IdleBegin::NotDue(at) => return IdleStep::Rearmed(at),
+            IdleBegin::StopUnconfirmed { report } => {
+                tracing::debug!(
+                    logical_id = key,
+                    generation,
+                    report,
+                    "idle retirement skipped: the stop is still unconfirmed"
+                );
+                return IdleStep::StopUnconfirmed;
+            }
+            IdleBegin::Stale => return IdleStep::Stale,
+        };
+        let Ok(id) = LogicalId::parse(key) else {
+            guard.reopen();
+            return IdleStep::Stale;
+        };
+        match entry
+            .executor()
+            .close_generation(&id, CloseReason::Idle, grace)
+            .await
+        {
+            Ok(RetirementOutcome::Retired { .. }) => {
+                // Remove before waking waiters, exactly like delete: a command
+                // that observes `Removed` must find the successor.
+                self.remove_if_current(&id, &entry);
+                guard.removed();
+                IdleStep::Retired
+            }
+            Ok(RetirementOutcome::Blocked(blockers)) => {
+                guard.reopen();
+                tracing::debug!(
+                    logical_id = key,
+                    generation,
+                    blockers = %blockers.describe(),
+                    "idle retirement is blocked; re-arming"
+                );
+                IdleStep::Rearmed(now + retry)
+            }
+            Ok(RetirementOutcome::StopUnconfirmed { reports, blockers }) => {
+                let report = first_incomplete_report(&reports)
+                    .unwrap_or("stop_unconfirmed")
+                    .to_owned();
+                tracing::warn!(
+                    logical_id = key,
+                    generation,
+                    report,
+                    blockers = %blockers.describe(),
+                    "idle retirement could not confirm the stop; the generation stays blocked"
+                );
+                guard.stop_unconfirmed(report);
+                IdleStep::StopUnconfirmed
+            }
+            Err(error) => {
+                guard.reopen();
+                tracing::warn!(
+                    logical_id = key,
+                    generation,
+                    error = %error,
+                    "idle retirement could not read the generation; re-arming"
+                );
+                IdleStep::Rearmed(now + retry)
+            }
+        }
     }
 
     async fn delete_generation(&self, id: &LogicalId) -> Result<(), SwarmError> {
@@ -237,6 +408,7 @@ impl LocalSessionDirectory {
                             _ => tokio::time::Instant::now(),
                         };
                         guard.reopen();
+                        entry.touch();
                         return Err(closing_timeout(id, since));
                     }
                     let result = entry.executor().delete_session(id).await;
@@ -256,7 +428,10 @@ impl LocalSessionDirectory {
                             // publishing a second executor.
                             guard.stop_unconfirmed(stop_report_from_error(error));
                         }
-                        Err(_) => guard.reopen(),
+                        Err(_) => {
+                            guard.reopen();
+                            entry.touch();
+                        }
                     }
                     return result;
                 }

@@ -136,7 +136,7 @@ where
     let shutdown = CancellationToken::new();
 
     let assembly = match mode {
-        LaunchMode::Mini => modes::assemble_mini(&config, &stores, vault_runtime),
+        LaunchMode::Mini => modes::assemble_mini(&config, &stores, vault_runtime, shutdown.clone()),
         #[cfg(feature = "full")]
         LaunchMode::Cluster => modes::assemble_cluster(
             &config,
