@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use opentelemetry::Key;
 
+use super::config::parse_key_value_list;
+use super::export::validate_endpoint;
 use super::{
-    parse_key_value_list, validate_endpoint, SamplerConfig, SignalConfig, TelemetryConfig,
-    DEFAULT_LOG_FILTER, DEFAULT_SERVICE_NAME,
+    SamplerConfig, SignalConfig, TelemetryConfig, DEFAULT_LOG_FILTER, DEFAULT_SERVICE_NAME,
 };
 
 const PID: u32 = 4242;

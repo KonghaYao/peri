@@ -53,6 +53,7 @@ mod host;
 mod lifecycle;
 mod local;
 mod retirement;
+mod session_runtime;
 mod subscription;
 pub(crate) mod turn_job;
 mod turns;
@@ -73,6 +74,8 @@ pub use factory::SessionFactory;
 pub use handoff::ManualHandoff;
 pub(crate) use lifecycle::settle_ownerless_sessions;
 pub use local::{CloseReason, LocalOptions, LocalStats};
+pub use session_runtime::HostHistoryPage;
+pub(crate) use session_runtime::SessionRuntime;
 
 use super::reader::{
     ApprovalClaim, ApprovalCompletion, ApprovalReceipt, ItemLog, SteerReservation, TurnOutcome,
@@ -224,88 +227,6 @@ struct SpawnRequest<'a> {
     root_session_id: String,
 }
 
-/// One live root session: child host, item log, turn slot and SSE channel.
-pub(crate) struct SessionRuntime {
-    child: Arc<AcpChild>,
-    log: Arc<ItemLog>,
-    vault: Option<VaultLive>,
-    /// The host's last reported `pendingTasks` snapshot (subagents and other
-    /// work that only this host can finish). `0` after a new turn starts; a new
-    /// host starts at `0` because it owns no background work yet.
-    pending_background: AtomicU32,
-    /// Test-only stand-in for [`Self::vault`]: the real Vault host needs a full
-    /// bridge, and retirement routing is what the lib test exercises.
-    #[cfg(test)]
-    vault_marker: bool,
-    /// 该宿主代次的控制归属：准入、运行 slot、steer 目标与取消收据。
-    /// 宿主替换会换一个新的 gate，旧代次的迟到控制无法命中新 turn。
-    gate: TurnGate,
-    /// 仅供测试观察准入快照已读取；生产路径没有此通知，不改变生产时序。
-    #[cfg(test)]
-    steer_waiting: tokio::sync::Notify,
-}
-
-impl SessionRuntime {
-    fn new(child: Arc<AcpChild>, log: Arc<ItemLog>) -> Self {
-        Self {
-            child,
-            log,
-            vault: None,
-            pending_background: AtomicU32::new(0),
-            #[cfg(test)]
-            vault_marker: false,
-            gate: TurnGate::new(),
-            #[cfg(test)]
-            steer_waiting: tokio::sync::Notify::new(),
-        }
-    }
-
-    /// Background work reported by the host's last prompt reply.
-    pub(super) fn pending_background(&self) -> u32 {
-        self.pending_background.load(Ordering::SeqCst)
-    }
-
-    /// Record the host's `pendingTasks` snapshot; the next turn clears it.
-    pub(super) fn set_pending_background(&self, pending: u32) {
-        self.pending_background.store(pending, Ordering::SeqCst);
-    }
-
-    /// Whether retirement must take the dedicated Vault proof path.
-    pub(super) fn has_vault(&self) -> bool {
-        self.vault.is_some() || self.vault_marker_for_test()
-    }
-
-    #[cfg(test)]
-    pub(super) fn mark_vault_for_test(&mut self) {
-        self.vault_marker = true;
-    }
-
-    #[cfg(test)]
-    fn vault_marker_for_test(&self) -> bool {
-        self.vault_marker
-    }
-
-    #[cfg(not(test))]
-    fn vault_marker_for_test(&self) -> bool {
-        false
-    }
-
-    async fn ready_for_input(&self) -> Result<(), SwarmError> {
-        if self.child.wait_for_recovery().await.map_err(child_error)? {
-            return Ok(());
-        }
-        Err(SwarmError::new(
-            ErrorKind::Conflict,
-            ErrorCode::TurnInProgress,
-            "the recovered session is processing durable work; retry this input after the turn",
-        ))
-    }
-
-    fn is_running(&self) -> bool {
-        self.gate.is_running()
-    }
-}
-
 /// `409` for `sessions.update`/`sessions.delete`, or `None` when the mutation is
 /// admitted.
 ///
@@ -370,17 +291,6 @@ impl Drop for TurnLease {
             runtime.gate.clear_if(&request_id);
         });
     }
-}
-
-/// A history page read back from the ACP host (`session/load`).
-///
-/// Paging is read-only and never becomes `swarm_items`; `swarm_items` stays the
-/// single replayable record (`design §6.1`, §6.5).
-#[derive(Clone, Debug, PartialEq)]
-pub struct HostHistoryPage {
-    pub items: usize,
-    pub next_cursor: Option<String>,
-    pub snapshot_token: Option<String>,
 }
 
 /// One keyed session executor: store, host slot, SSE generation and tasks.
