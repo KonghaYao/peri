@@ -21,7 +21,7 @@ use tower::ServiceExt;
 use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
 use peri_swarm::config::{SwarmConfig, API_KEY_ENV, WORKSPACE_ROOT_ENV};
 use peri_swarm::http::{build_router, AppState};
-use peri_swarm::service::SwarmService;
+use peri_swarm::service::{ProductionSwarmService, SwarmService};
 use peri_swarm::store::{SwarmStateStore, SwarmStore};
 
 use crate::state_store_support::{
@@ -55,8 +55,9 @@ fn service_router(
     root: &Path,
     machine: &uuid::Uuid,
 ) -> (Router, Arc<AcpSwarmService>) {
+    let store: Arc<dyn SwarmStore> = store;
     let service = Arc::new(AcpSwarmService::new(
-        store.clone(),
+        Arc::clone(&store),
         ActorServiceConfig {
             settings_json: Some(settings_json(base_url)),
             session_store: Some(deployment(session_dsn)),
@@ -66,7 +67,11 @@ fn service_router(
             ..ActorServiceConfig::default()
         },
     ));
-    let served: Arc<dyn SwarmService> = service.clone();
+    let served: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(
+        Arc::clone(&store),
+        None,
+        Arc::clone(&service),
+    ));
     let registry: Arc<dyn SwarmStore> = store;
     let router = build_router(AppState::new(served, config(root)).with_registry(registry));
     (router, service)

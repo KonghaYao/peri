@@ -167,7 +167,7 @@ impl AcpSwarmService {
             stopped?;
             return Err(error);
         }
-        self.sessions.lock().insert(row.logical_id.clone(), runtime);
+        self.publish_runtime(runtime);
         opening.publish();
         Ok(())
     }
@@ -309,7 +309,7 @@ impl AcpSwarmService {
             self.latch_vault_stop(row).await?;
             return Err(stop_unconfirmed());
         }
-        self.sessions.lock().remove(id);
+        self.clear_runtime(id);
         stops.confirmed(id, &row.root_session_id);
         stops.finish(id, &stop);
         Ok(())
@@ -396,21 +396,31 @@ impl AcpSwarmService {
     }
 
     pub(super) async fn shutdown_vault_hosts(&self) -> Vec<super::ChildShutdown> {
-        self.config.vaults.stops.retire();
         let _attach = self.attach_lock.lock().await;
-        let mut ids = self.config.vaults.stops.session_ids();
+        // The ledger can be shared by every Mini key; a stop is owned by the
+        // key that owns the host. Retiring admission is the scope owner's job
+        // (actor or directory), never one key's shutdown.
+        let mut ids: Vec<String> = self
+            .config
+            .vaults
+            .stops
+            .session_ids()
+            .into_iter()
+            .filter(|id| self.serves_vault_key(id))
+            .collect();
         ids.extend(
-            self.sessions
+            self.slot
                 .lock()
                 .iter()
-                .filter(|(_, runtime)| runtime.vault.is_some())
-                .map(|(id, _)| id.clone()),
+                .filter(|runtime| runtime.vault.is_some())
+                .map(|runtime| runtime.log.logical_id().to_owned())
+                .filter(|id| self.serves_vault_key(id)),
         );
         ids.sort_unstable();
         ids.dedup();
         let mut reports = Vec::new();
         for id in ids {
-            let runtime = self.sessions.lock().get(&id).cloned();
+            let runtime = self.slot_for_key(&id);
             let _admission = match &runtime {
                 Some(runtime) => Some(runtime.admission.lock().await),
                 None => None,

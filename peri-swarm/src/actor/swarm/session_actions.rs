@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::{envelope, ActionEnvelope, SwarmActor};
 use crate::domain::{EnvironmentKind, McpToolSpec, SessionDeleted, SessionView};
 use crate::service::{
-    CreateSessionCommand, CreateSessionResult, SessionUpdateCommand, SwarmService,
+    CreateSessionCommand, CreateSessionResult, SessionCommands, SessionUpdateCommand,
 };
 
 /// Create (or reopen) the session this actor hosts.

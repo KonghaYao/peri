@@ -28,7 +28,8 @@ use tower::ServiceExt;
 use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
 use peri_swarm::config::{SwarmConfig, API_KEY_ENV, WORKSPACE_ROOT_ENV};
 use peri_swarm::http::{build_router, AppState};
-use peri_swarm::store::MemorySwarmStore;
+use peri_swarm::service::ProductionSwarmService;
+use peri_swarm::store::{MemorySwarmStore, SwarmStore};
 use peri_swarm::SwarmService;
 
 const TOKEN: &str = "test-deployment-key";
@@ -287,8 +288,9 @@ impl Harness {
         ]);
         let config =
             Arc::new(SwarmConfig::from_env_map(|name| env.get(name).cloned()).expect("config"));
+        let store: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
         let service = Arc::new(AcpSwarmService::new(
-            Arc::new(MemorySwarmStore::new()),
+            Arc::clone(&store),
             ActorServiceConfig {
                 settings_json: Some(settings_json(base_url)),
                 session_store_path: Some(store_path),
@@ -301,7 +303,11 @@ impl Harness {
                 vaults: Default::default(),
             },
         ));
-        let app_service: Arc<dyn SwarmService> = service.clone();
+        let app_service: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(
+            store,
+            None,
+            Arc::clone(&service),
+        ));
         let router = build_router(AppState::new(app_service, config));
         Self {
             router,

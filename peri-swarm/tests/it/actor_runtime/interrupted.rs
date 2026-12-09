@@ -7,7 +7,7 @@ use peri_acp_types::store::PersistedPayload;
 use peri_acp_types::thread::WorkState;
 use peri_resources::Resources;
 use peri_swarm::domain::{SessionStatus, SessionsWindow};
-use peri_swarm::service::UpdateField;
+use peri_swarm::service::{SwarmService, UpdateField};
 use peri_swarm::store::SwarmSessionUpdate;
 
 async fn replay_terminals(
@@ -530,7 +530,13 @@ async fn sessions_list_hides_the_live_turn_retrieve_reports() {
     stub.set_delay(1_500);
     let tmp = tempfile::tempdir().expect("workspace");
     let cfg = service_config(&base_url, &tmp);
-    let service = Arc::new(AcpSwarmService::new(Arc::new(MemorySwarmStore::new()), cfg));
+    let store = Arc::new(MemorySwarmStore::new());
+    let executor = Arc::new(AcpSwarmService::new(store.clone(), cfg));
+    let service = Arc::new(ProductionSwarmService::with_commands(
+        store.clone(),
+        None,
+        Arc::clone(&executor),
+    ));
     let logical = LogicalId::parse("live-turn-visibility").expect("logical id");
     service
         .create_session(create_command(&logical, tmp.path(), None))
@@ -587,9 +593,9 @@ async fn sessions_list_hides_the_live_turn_retrieve_reports() {
     );
 
     runner.await.expect("runner task").expect("turn finishes");
-    wait_idle(&service, &logical).await;
+    wait_idle(&executor, &logical).await;
     let done = service.get_session(&logical).await.expect("session view");
     assert_eq!(done.status, SessionStatus::Idle);
     assert_eq!(done.turn.request_id, None);
-    service.shutdown_all().await;
+    executor.shutdown_all().await;
 }

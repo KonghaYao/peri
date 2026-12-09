@@ -1,21 +1,24 @@
 //! Swarm 65 P0: a restarted Mini must settle approvals it can no longer answer.
 //!
-//! The store is the only thing that survives a Mini restart. A new
-//! `AcpSwarmService` builds no activation hook, so the persisted `pending`
-//! approval is replayed as a current action even though the host that could
-//! answer it is gone. Cluster settles the same rows in `on_start`
-//! (`actor/swarm.rs:295-322` via `settle_orphan_approvals`): with an open turn
-//! the settlement is `actor_lost`, and the last `requires_action` snapshot is
-//! empty.
+//! The store is the only thing that survives a Mini restart. The shared
+//! activation (P2 S4) settles the persisted `pending` approval before the new
+//! executor recovers its tail cursor, so replay/retrieve/list stop projecting an
+//! action that no host can answer. Cluster settled the same rows in `on_start`
+//! via `settle_orphan_approvals`; both entry points now share that path. With an
+//! open turn the settlement is `actor_lost`, and the last `requires_action`
+//! snapshot is empty.
 //!
-//! The case stays `#[ignore]` until P2/P4 give both entry points one activation
-//! path; the default suite must not encode the current leak as a pass.
+//! ```sh
+//! ulimit -n 4096
+//! ./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it -- \
+//!     swarm_p0_recovery_test
+//! ```
 
 use std::sync::Arc;
 
-use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
+use peri_swarm::actor::service::{ActorServiceConfig, LocalSessionDirectory, SessionFactory};
 use peri_swarm::domain::{EventCursor, LogicalId, OfficialEvent, StreamEvent};
-use peri_swarm::service::SwarmService;
+use peri_swarm::service::{ProductionSwarmService, SwarmService};
 use peri_swarm::store::{MemorySwarmStore, SwarmStore};
 
 use crate::swarm_fixture::ApprovalSeed;
@@ -34,6 +37,19 @@ fn service_config(tmp: &tempfile::TempDir) -> ActorServiceConfig {
     }
 }
 
+/// Production Mini assembly for one test store: one factory, one directory,
+/// one shared service.
+fn production_service(
+    store: Arc<dyn SwarmStore>,
+    tmp: &tempfile::TempDir,
+) -> Arc<ProductionSwarmService<Arc<LocalSessionDirectory>>> {
+    let factory = SessionFactory::per_activation(Arc::clone(&store), service_config(tmp), None);
+    let directory = Arc::new(LocalSessionDirectory::new(factory, Arc::clone(&store)));
+    Arc::new(ProductionSwarmService::with_commands(
+        store, None, directory,
+    ))
+}
+
 /// The last approval snapshot the subscription would render.
 fn last_required_actions(events: &[StreamEvent]) -> Option<&[serde_json::Value]> {
     events.iter().rev().find_map(|event| match event {
@@ -44,7 +60,6 @@ fn last_required_actions(events: &[StreamEvent]) -> Option<&[serde_json::Value]>
     })
 }
 
-#[ignore = "P0 red: Mini restart does not settle orphan approvals; fix in P2/P4"]
 #[tokio::test]
 async fn mini_restart_settles_the_orphan_approval() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -54,7 +69,7 @@ async fn mini_restart_settles_the_orphan_approval() {
 
     // Same store, no previous runtime and no `shutdown_all`: this is the Mini
     // process after a hard restart. Only persisted rows remain.
-    let service = AcpSwarmService::new(Arc::clone(&store), service_config(&tmp));
+    let service = production_service(Arc::clone(&store), &tmp);
     let logical = LogicalId::parse(LOGICAL_ID).expect("logical id");
     let subscription = service
         .subscribe(&logical, EventCursor::START)
@@ -82,8 +97,7 @@ async fn mini_restart_settles_the_orphan_approval() {
     let Some(settlement) = settlement else {
         panic!(
             "Mini restart left approval {} pending: no settled row was appended after seq 1; \
-             restart replay still projects {replayed:?} (cluster settles it on start; fix in \
-             P2/P4)",
+             restart replay still projects {replayed:?}",
             seed.request_id
         );
     };

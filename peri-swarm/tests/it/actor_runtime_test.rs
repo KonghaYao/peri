@@ -33,7 +33,10 @@ use peri_swarm::domain::{
     EventCursor, InputKind, InputMode, InputSubmission, ItemKind, ItemOrder, ItemsWindow,
     LogicalId, OfficialEvent, SessionState, StreamEvent, TurnEvent, TurnsWindow,
 };
-use peri_swarm::service::{CreateSessionCommand, SessionUpdateCommand, SwarmService, UpdateField};
+use peri_swarm::service::{
+    CreateSessionCommand, ProductionSwarmService, SessionCommands, SessionUpdateCommand,
+    UpdateField,
+};
 use peri_swarm::store::{
     MemorySwarmStore, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
 };

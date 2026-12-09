@@ -95,13 +95,22 @@ impl Reservation {
 }
 
 #[derive(Default)]
-pub(super) struct StrictBridge {
+pub(crate) struct StrictBridge {
     state: Mutex<State>,
     gates: Mutex<BTreeMap<Pause, Arc<Gate>>>,
     refuse_drain: AtomicBool,
 }
 
 impl StrictBridge {
+    pub(crate) fn fence_count(&self) -> usize {
+        self.state
+            .lock()
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Revoked(_)))
+            .count()
+    }
+
     pub(super) fn refuse_drain(&self, refuse: bool) {
         self.refuse_drain.store(refuse, Ordering::Relaxed);
     }

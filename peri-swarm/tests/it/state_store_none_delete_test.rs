@@ -20,7 +20,7 @@ use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
 use peri_swarm::config::{SwarmConfig, API_KEY_ENV, WORKSPACE_ROOT_ENV};
 use peri_swarm::domain::{EnvironmentRef, InputState, ItemKind, ItemSource, SessionState};
 use peri_swarm::http::{build_router, AppState};
-use peri_swarm::service::SwarmService;
+use peri_swarm::service::{ProductionSwarmService, SwarmService};
 use peri_swarm::store::{
     SwarmInputRow, SwarmItemRow, SwarmSessionRow, SwarmStateStore, SwarmStore,
 };
@@ -91,9 +91,10 @@ async fn deleting_a_none_session_succeeds_and_the_session_becomes_404() {
         .await
         .expect("seed a receipt");
 
-    let service: Arc<dyn SwarmService> = Arc::new(AcpSwarmService::new(
+    let service: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(
         Arc::clone(&store) as Arc<dyn SwarmStore>,
-        ActorServiceConfig::default(),
+        None,
+        AcpSwarmService::new(store.clone(), ActorServiceConfig::default()),
     ));
     let workspace = tempfile::tempdir().expect("workspace root");
     let env = HashMap::from([

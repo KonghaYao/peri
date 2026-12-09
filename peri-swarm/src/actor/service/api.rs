@@ -1,457 +1,43 @@
-//! Session actor 对 SwarmService 的实现。
+//! Session actor 对 [`SessionCommands`] 的实现。
 
 use super::*;
-use crate::domain::{
-    EnvironmentFilePage, EnvironmentFileRequest, EnvironmentFilesWindow, OfficialEnvironmentFile,
-};
 
 #[async_trait]
-impl SwarmService for AcpSwarmService {
+impl SessionCommands for AcpSwarmService {
     async fn create_session(
         &self,
         command: CreateSessionCommand,
     ) -> Result<CreateSessionResult, SwarmError> {
-        let cwd = command.cwd.to_string_lossy().into_owned();
-        let _create = self.create_lock.lock().await;
-
-        let vaults = self.vaults();
-        let legacy = crate::service::session_agent::SessionAgentFields {
-            model: command.model.clone(),
-            instructions: command.instructions.clone(),
-            mcp_tools: command.mcp_tools.clone(),
-        };
-        // Read the row before any registry lookup: an existing session is
-        // addressed by its frozen snapshot, never by the current definition.
-        let mut existing = self
-            .store
-            .swarm_get_session(command.logical_id.as_str())
-            .await
-            .map_err(|error| store_failure("get_session", error))?;
-        // The create resolution is only consumed when no row appears. A row
-        // reconciled from an interrupted commit is an attach.
-        let mut pending_create = None;
-        if existing.is_none() {
-            match crate::service::session_agent::resolve_create(
-                self.store.as_ref(),
-                command.saved_agent.as_ref(),
-                legacy.clone(),
-            )
-            .await
-            {
-                Ok(resolved) => {
-                    let model = self.resolve_model(resolved.model.as_deref())?;
-                    let effective = with_effective_agent(
-                        &command,
-                        resolved.model.clone(),
-                        resolved.instructions.clone(),
-                        resolved.mcp_tools.clone(),
-                    );
-                    // The dedicated-mount decision consumes the effective tools,
-                    // so it must see the saved definition rather than an empty
-                    // request list.
-                    let dedicated = vaults.create_intent(&effective)?;
-                    if dedicated {
-                        self.check_vault_admission()?;
-                    }
-                    let (reconciled, retry_root) = vaults
-                        .reconcile_create(command.logical_id.as_str(), dedicated)
-                        .await?;
-                    existing = reconciled;
-                    pending_create = Some((resolved, model, dedicated, retry_root));
-                }
-                Err(error) => {
-                    // A COMMIT whose result was lost may have persisted the row
-                    // while this attempt resolved. Re-read before reporting the
-                    // lookup failure; a row that is now visible is the attach
-                    // authority, not the candidate definition.
-                    existing = self
-                        .store
-                        .swarm_get_session(command.logical_id.as_str())
-                        .await
-                        .map_err(|read_error| store_failure("get_session", read_error))?;
-                    if existing.is_none() {
-                        return Err(error);
-                    }
-                }
-            }
-        }
-        if let Some(row) = existing {
-            self.require_vault_owner(&row).await?;
-            let effective = crate::service::session_agent::resolve_attach(
-                &row,
-                command.saved_agent.as_ref(),
-                legacy,
-            )?;
-            let model = self.resolve_model(effective.model.as_deref())?;
-            crate::service::session_agent::compare_attach(&row, &effective, model.clone())?;
-            let command = with_effective_agent(
-                &command,
-                effective.model.clone(),
-                effective.instructions.clone(),
-                effective.mcp_tools.clone(),
-            );
-            let dedicated = vaults.create_intent(&command)?;
-            if dedicated {
-                self.check_vault_admission()?;
-            }
-            vaults.check_create_identity(&row, &command).await?;
-            if row.cwd != cwd {
-                return Err(SwarmError::new(
-                    ErrorKind::Conflict,
-                    ErrorCode::IdentityConflict,
-                    "logicalId already exists with a different cwd",
-                )
-                .with_details(json!({ "field": "cwd" })));
-            }
-            if command.metadata_conflicts_with(&row.metadata) {
-                return Err(SwarmError::new(
-                    ErrorKind::Conflict,
-                    ErrorCode::IdentityConflict,
-                    "logicalId already exists with different metadata",
-                )
-                .with_details(json!({ "field": "metadata" })));
-            }
-            if command.prompt_cache_options_conflict_with(&row.prompt_cache_options) {
-                return Err(SwarmError::new(
-                    ErrorKind::Conflict,
-                    ErrorCode::IdentityConflict,
-                    "logicalId already exists with different prompt cache options",
-                )
-                .with_details(json!({ "field": "prompt_cache_options" })));
-            }
-            check_environment_identity(&row.environment, &command)?;
-            if matches!(
-                row.state,
-                SessionState::Creating | SessionState::VaultCreating
-            ) {
-                // The previous attempt persisted the identity before starting
-                // the Peri session and never reached `Idle`; reconcile against
-                // that row instead of creating a second identity.
-                return self.recover_creating_row(&command, &row, model).await;
-            }
-            // A cold retry with an unkeyed initial input cannot distinguish the
-            // interrupted command from new intent. Return the stored session;
-            // a keyed user submission is the unambiguous re-entry operation.
-            if !self.is_live(&command.logical_id)
-                && (command.initial_input.is_none()
-                    || self.last_seq(&command.logical_id).await? > 0
-                    || crate::service::persisted_turn_resume_required(self.store.as_ref(), &row)
-                        .await?)
-            {
-                return Ok(CreateSessionResult {
-                    session: self.view_by_id(&command.logical_id).await?,
-                    created: false,
-                    pending_initial: None,
-                });
-            }
-            // A host restart leaves the row but no in-process child; attach it
-            // with the persisted identity before running an initial input
-            // (`design §6.4-2`, S9a4b). `ensure_live` never prompts or replays.
-            if !self.ensure_live(&command.logical_id).await? {
-                tracing::warn!(
-                    logical_id = command.logical_id.as_str(),
-                    "session row disappeared during reattach"
-                );
-                return Err(SwarmError::upstream_unavailable("session_not_live"));
-            }
-            let runtime = self
-                .runtime(&command.logical_id)
-                .map_err(|_| SwarmError::upstream_unavailable("session_not_live"))?;
-            let mut pending_initial = None;
-            if let Some(text) = command.initial_input.as_deref() {
-                pending_initial = self
-                    .accept_initial_input(
-                        &runtime,
-                        &command.logical_id,
-                        text,
-                        command.initial_input_id.as_deref(),
-                        command.defer_initial_turn,
-                    )
-                    .await?;
-            }
-            let session = self.view_by_id(&command.logical_id).await?;
-            return Ok(CreateSessionResult {
-                session,
-                created: false,
-                pending_initial,
-            });
-        }
-
-        let (resolved, model, dedicated, retry_root) =
-            pending_create.expect("the create resolution is kept while no session row exists");
-        let command = with_effective_agent(
-            &command,
-            resolved.model.clone(),
-            resolved.instructions.clone(),
-            resolved.mcp_tools.clone(),
-        );
-        // Resolve the identity before any reservation: a caller-supplied id the
-        // host can never honor must not leave a workspace binding behind.
-        let root_session_id = match (retry_root, command.root_session_id.as_deref()) {
-            (Some(root), requested) => {
-                validate_root_session_id(&root)?;
-                if requested.is_some_and(|requested| requested != root) {
-                    return Err(SwarmError::new(
-                        ErrorKind::Conflict,
-                        ErrorCode::IdentityConflict,
-                        "requested root differs from the closed Vault reservation",
-                    ));
-                }
-                root
-            }
-            (None, Some(reserved)) => {
-                validate_root_session_id(reserved)?;
-                reserved.to_owned()
-            }
-            (None, None) => new_root_session_id(),
-        };
-        // S8a3a: bind and start the workspace before the host is assembled, so
-        // `session/new` already carries the workspace entry.
-        let attach_vault = if dedicated {
-            let guard = self.attach_lock.lock().await;
-            self.check_vault_admission()?;
-            Some(guard)
-        } else {
-            None
-        };
-        let (environment, reservation) = if dedicated {
-            (EnvironmentRef::none(), None)
-        } else {
-            self.bind_environment(&command).await?
-        };
-        let now = peri_time::now_utc_rfc3339();
-        let mut row = SwarmSessionRow {
-            logical_id: command.logical_id.as_str().to_owned(),
-            root_session_id: root_session_id.clone(),
-            actor_key: ActorKey::new(command.logical_id.clone()).storage_key(),
-            cwd: cwd.clone(),
-            state: SessionState::Creating,
-            model: model.clone(),
-            instructions: resolved.instructions,
-            mcp_tools: resolved.mcp_tools,
-            agent_id: resolved.agent_id,
-            agent: resolved.attributes,
-            environment,
-            metadata: command.metadata_for_new_row(),
-            prompt_cache_options: command.prompt_cache_options_for_new_row(),
-            created_at: now.clone(),
-            last_activity_at: now,
-            last_item_seq: 0,
-        };
-        // Persist the reserved identity **before** `session/new` (`design §3`).
-        // A crash between the two writes then leaves a row that names the root
-        // id, and the retry reconciles against it instead of minting a second
-        // one. The row is also the precondition for starting a host: without an
-        // addressable mapping there is no session to create.
-        if dedicated {
-            row = vaults.create(row, &command).await?;
-        }
-        let (workspace, persisted) = match reservation {
-            _ if dedicated => (None, Ok(())),
-            Some((workspace, binding)) => (
-                Some(workspace),
-                self.store
-                    .swarm_create_hosted_session(
-                        row.clone(),
-                        binding,
-                        command.environment_id.is_some(),
-                    )
-                    .await,
-            ),
-            None => (None, self.store.swarm_upsert_session(row.clone()).await),
-        };
-        if let Err(error) = persisted {
-            if command.environment_id.is_none() {
-                if let (Some(client), Some(workspace)) = (&self.config.sandbox, &workspace) {
-                    // Cleanup policy for a reservation whose persistence failed:
-                    //
-                    // - `Conflict` is a deterministic rollback (another create won
-                    //   the same logical id): this transaction did not commit and
-                    //   the winner only references its own environment.
-                    // - Every other error leaves the COMMIT result unknown. The
-                    //   recheck runs on another connection and does not wait for
-                    //   an in-flight COMMIT, so `Ok(None)` cannot prove a rollback
-                    //   either; a row landing later would point at a stopped
-                    //   sandbox. Release the reservation only when the visible row
-                    //   belongs to another environment; keep it when the row
-                    //   references this reservation or the outcome is unknown.
-                    if matches!(error, crate::store::StoreError::Conflict(_)) {
-                        client
-                            .close_best_effort(&workspace.logical_env_id, "create_session_cleanup")
-                            .await;
-                    } else {
-                        match self
-                            .store
-                            .swarm_get_session(command.logical_id.as_str())
-                            .await
-                        {
-                            Ok(Some(row))
-                                if row.environment.id.as_deref()
-                                    == Some(workspace.logical_env_id.as_str()) =>
-                            {
-                                tracing::warn!(
-                                    logical_id = command.logical_id.as_str(),
-                                    "hosted session create reported failure but its own row is persisted; keeping the sandbox for the retry"
-                                );
-                            }
-                            Ok(Some(_)) => {
-                                tracing::warn!(
-                                    logical_id = command.logical_id.as_str(),
-                                    "hosted session create lost the identity race to another environment; releasing this reservation"
-                                );
-                                client
-                                    .close_best_effort(
-                                        &workspace.logical_env_id,
-                                        "create_session_cleanup",
-                                    )
-                                    .await;
-                            }
-                            Ok(None) => tracing::warn!(
-                                logical_id = command.logical_id.as_str(),
-                                "hosted session create failed and its COMMIT result is unknown; sandbox kept"
-                            ),
-                            Err(recheck) => tracing::warn!(
-                                logical_id = command.logical_id.as_str(),
-                                error = %recheck,
-                                "could not verify whether the hosted session create persisted; sandbox not stopped"
-                            ),
-                        }
-                    }
-                }
-            }
-            return Err(match error {
-                crate::store::StoreError::Conflict(_) => SwarmError::new(
-                    ErrorKind::Conflict,
-                    ErrorCode::IdentityConflict,
-                    "logicalId was created concurrently with a different identity",
-                )
-                .with_details(json!({ "field": "logicalId" })),
-                crate::store::StoreError::NotFound(_) if command.environment_id.is_some() => {
-                    SwarmError::upstream_unavailable("sandbox_binding_changed")
-                }
-                error => store_failure("upsert_session", error),
-            });
-        }
-        let spawned = if dedicated {
-            self.spawn_vault_runtime(&row, model, VaultHostEntry::New, false)
-                .await
-                .map(|(runtime, opening)| (runtime, Some(opening)))
-        } else {
-            self.spawn_runtime(SpawnRequest {
-                logical_id: &command.logical_id,
-                cwd: &command.cwd,
-                model,
-                instructions: command.instructions.clone(),
-                mcp_tools: &command.mcp_tools,
-                workspace: workspace.as_ref(),
-                root_session_id: root_session_id.clone(),
-            })
-            .await
-            .map(|runtime| (runtime, None))
-        };
-        let (runtime, opening) = match spawned {
-            Ok(result) => result,
-            Err(error) => {
-                // Keep the `Creating` row: it is the durable record of the
-                // reserved id, so the retry addresses the same session and
-                // never re-derives an identity from a fresh UUID.
-                tracing::warn!(
-                    logical_id = command.logical_id.as_str(),
-                    root_session_id = %root_session_id,
-                    "swarm session create failed after the identity was persisted; the row stays creating"
-                );
-                return Err(error);
-            }
-        };
-        if let Some(opening) = opening {
-            self.publish_vault_runtime(&row, Arc::clone(&runtime), opening)
-                .await?;
-        } else if let Err(error) = self
-            .store
-            .swarm_update_session(SwarmSessionUpdate {
-                logical_id: row.logical_id.clone(),
-                state: SessionState::Idle,
-                last_item_seq: row.last_item_seq,
-                last_activity_at: peri_time::now_utc_rfc3339(),
-            })
-            .await
-        {
-            let shutdown = runtime.child.shutdown().await;
-            tracing::warn!(
-                logical_id = command.logical_id.as_str(),
-                report = shutdown.report,
-                "swarm session row promotion failed; host shut down"
-            );
-            return Err(store_failure("update_session", error));
-        } else {
-            self.sessions
-                .lock()
-                .insert(row.logical_id, Arc::clone(&runtime));
-        }
-        drop(attach_vault);
-
-        let mut pending_initial = None;
-        if let Some(text) = command.initial_input.as_deref() {
-            pending_initial = self
-                .accept_initial_input(
-                    &runtime,
-                    &command.logical_id,
-                    text,
-                    command.initial_input_id.as_deref(),
-                    command.defer_initial_turn,
-                )
-                .await?;
-        }
-        let session = self.view_by_id(&command.logical_id).await?;
-        Ok(CreateSessionResult {
-            session,
-            created: true,
-            pending_initial,
-        })
+        self.ensure_key(command.logical_id.as_str())?;
+        self.activate().await?;
+        self.create_session_command(command).await
     }
 
     async fn get_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         self.view_by_id(logical_id).await
     }
 
-    async fn retrieve_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
-        let session = self.get_session(logical_id).await?;
-        Ok(
-            crate::service::environments::with_live_sandbox(self.config.sandbox.as_ref(), session)
-                .await,
-        )
-    }
-
-    async fn list_sessions(&self, window: SessionsWindow) -> Result<SessionPage, SwarmError> {
-        let mut page =
-            crate::service::list_sessions_from_store(self.store.as_ref(), &window).await?;
-        // The list reads rows, but a pending approval lives in the live actor.
-        // Overlay it so the list is not stale for the one state the caller must
-        // act on.
-        for view in &mut page.data {
-            let logical_id = LogicalId::parse(&view.logical_id)?;
-            let runtime = self.sessions.lock().get(logical_id.as_str()).cloned();
-            if let Some(runtime) = runtime {
-                if runtime.child.recovering() {
-                    view.state = SessionState::Running;
-                    view.status = crate::domain::SessionStatus::InProgress;
-                }
-                runtime.log.settle_expired_approvals().await?;
-            }
-            let required_actions = self.live_required_actions(&logical_id);
-            if required_actions.is_empty() {
-                continue;
-            }
-            view.status = crate::domain::SessionStatus::RequiresAction;
-            view.required_actions = required_actions;
-        }
-        Ok(page)
-    }
-
-    async fn agent_metrics(&self, window: MetricsWindow) -> Result<AgentMetrics, SwarmError> {
-        // Cross-session by construction: the report is read from the store,
-        // which every live actor writes its turns into.
-        crate::service::usage::agent_metrics(self.store.as_ref(), &window).await
+    /// The list overlay input: a recovering host or a pending approval lives in
+    /// the live runtime, not in the row.
+    async fn live_overlay(
+        &self,
+        logical_id: &LogicalId,
+    ) -> Result<Option<crate::service::SessionOverlay>, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
+        let Some(runtime) = self.slot_for(logical_id) else {
+            return Ok(None);
+        };
+        let recovering = runtime.child.recovering();
+        // Make the persisted approval facts catch up with the host deadline
+        // before the snapshot is read.
+        runtime.log.settle_expired_approvals().await?;
+        Ok(Some(crate::service::SessionOverlay {
+            recovering,
+            required_actions: runtime.log.required_actions(),
+        }))
     }
 
     async fn update_session(
@@ -459,6 +45,8 @@ impl SwarmService for AcpSwarmService {
         logical_id: &LogicalId,
         command: SessionUpdateCommand,
     ) -> Result<SessionView, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         let _attach = self.attach_lock.lock().await;
         // #732: settle a stale open turn this process cannot own before the
         // resume-required gate; a failure that only lost its terminal write must
@@ -470,7 +58,7 @@ impl SwarmService for AcpSwarmService {
         // owns the session. Holding the per-session admission lock across the
         // store write keeps a concurrent accept from starting a turn between
         // the check and the update.
-        let runtime = self.sessions.lock().get(logical_id.as_str()).cloned();
+        let runtime = self.slot_for(logical_id);
         let _admission = match runtime.as_ref() {
             Some(runtime) => Some(runtime.admission.lock().await),
             None => None,
@@ -530,7 +118,7 @@ impl SwarmService for AcpSwarmService {
                     "swarm host restarted after a session update"
                 );
             }
-            self.channels.lock().remove(logical_id.as_str());
+            self.clear_hub(logical_id.as_str());
         }
         // The final projection runs the read-side reconciliation, which needs
         // this session's admission itself. All mutation checks are done, so the
@@ -540,11 +128,13 @@ impl SwarmService for AcpSwarmService {
     }
 
     async fn delete_session(&self, logical_id: &LogicalId) -> Result<(), SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         let _attach = self.attach_lock.lock().await;
         // Same stale-turn reconciliation as `update_session` (#732).
         self.reconcile_ownerless_turns(logical_id).await?;
         let row = self.require_row(logical_id).await?;
-        let runtime = self.sessions.lock().get(logical_id.as_str()).cloned();
+        let runtime = self.slot_for(logical_id);
         let _admission = match runtime.as_ref() {
             Some(runtime) => Some(runtime.admission.lock().await),
             None => None,
@@ -593,7 +183,10 @@ impl SwarmService for AcpSwarmService {
                 "swarm host stopped by session delete"
             );
         }
-        self.channels.lock().remove(logical_id.as_str());
+        self.clear_hub(logical_id.as_str());
+        // A same-key rebuild is a new generation: it must not inherit this
+        // generation's recovered row or its one-shot settlement decision.
+        self.reset_activation().await;
         if let (false, EnvironmentKind::OpenAiHosted, Some(environment_id), Some(client)) =
             (dedicated, kind, id.as_deref(), &self.config.sandbox)
         {
@@ -653,6 +246,8 @@ impl SwarmService for AcpSwarmService {
         logical_id: &LogicalId,
         window: TurnsWindow,
     ) -> Result<TurnPage, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         // Same retry point as `sessions.retrieve`: a terminal that could not be
         // persisted must not stay open forever (#732).
         self.reconcile_ownerless_turns(logical_id).await?;
@@ -666,6 +261,8 @@ impl SwarmService for AcpSwarmService {
         logical_id: &LogicalId,
         turn_id: &str,
     ) -> Result<OfficialTurn, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         self.reconcile_ownerless_turns(logical_id).await?;
         self.require_row(logical_id).await?;
         crate::service::get_turn_from_store(self.store.as_ref(), logical_id.as_str(), turn_id).await
@@ -676,6 +273,8 @@ impl SwarmService for AcpSwarmService {
         logical_id: &LogicalId,
         window: SubagentsWindow,
     ) -> Result<SubagentPage, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         let row = self.require_row(logical_id).await?;
         let records = self
             .subagent_records(logical_id, &row.root_session_id)
@@ -693,6 +292,8 @@ impl SwarmService for AcpSwarmService {
         logical_id: &LogicalId,
         subagent_id: &str,
     ) -> Result<OfficialSubagent, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         let row = self.require_row(logical_id).await?;
         let records = self
             .subagent_records(logical_id, &row.root_session_id)
@@ -710,6 +311,8 @@ impl SwarmService for AcpSwarmService {
         logical_id: &LogicalId,
         submission: InputSubmission,
     ) -> Result<AcceptedInput, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         let row = self.require_row(logical_id).await?;
         if submission.is_empty() {
             return Err(SwarmError::empty_input());
@@ -749,7 +352,7 @@ impl SwarmService for AcpSwarmService {
             }
             Some(runtime)
         } else {
-            self.sessions.lock().get(logical_id.as_str()).cloned()
+            self.slot_for(logical_id)
         };
         let cancel = submission.is_cancel();
         if cancel
@@ -904,6 +507,7 @@ impl SwarmService for AcpSwarmService {
     }
 
     async fn run_pending_turn(&self, pending: PendingTurn) -> Result<(), SwarmError> {
+        self.ensure_key(pending.logical_id.as_str())?;
         let runtime = self.runtime(&pending.logical_id)?;
         self.run_turn(
             &runtime,
@@ -920,6 +524,8 @@ impl SwarmService for AcpSwarmService {
         logical_id: &LogicalId,
         window: ItemsWindow,
     ) -> Result<ItemPage, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         self.require_row(logical_id).await?;
         if window.limit == 0 || window.limit > ItemsWindow::MAX_LIMIT {
             return Err(SwarmError::invalid_query("limit must be within 1..=500"));
@@ -933,6 +539,8 @@ impl SwarmService for AcpSwarmService {
         logical_id: &LogicalId,
         start: EventCursor,
     ) -> Result<EventSubscription, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         let (hub, live) = {
             // Register while deletion is excluded. Unknown sessions should
             // fail before a hub is allocated, even for a tail subscription.
@@ -957,11 +565,16 @@ impl SwarmService for AcpSwarmService {
         decision: ApprovalDecision,
         input_id: Option<String>,
     ) -> Result<ApprovalReceipt, SwarmError> {
+        self.ensure_key(logical_id.as_str())?;
+        self.activate().await?;
         AcpSwarmService::respond_required_action(self, logical_id, request_id, decision, input_id)
             .await
     }
 
     async fn open_stream(&self, logical_id: &LogicalId) -> EventSubscription {
+        // Pre-subscribe deliberately creates the key's entry without reading a
+        // row or activating: `create_session` must not miss its first events.
+        // A mismatched key cannot be reported here; the stream stays empty.
         let hub = self.hub_for(logical_id.as_str());
         // Best effort: a new session has no items; an existing one may have
         // history from before this stream was opened (`stream:true` create).
@@ -970,72 +583,6 @@ impl SwarmService for AcpSwarmService {
         }
         let live = hub.sender.subscribe();
         EventSubscription::new(Vec::new(), live, hub.tail)
-    }
-
-    async fn create_environment(&self) -> Result<OfficialEnvironment, SwarmError> {
-        crate::service::environments::create(self.store.as_ref(), self.config.sandbox.as_ref())
-            .await
-    }
-
-    async fn get_environment(
-        &self,
-        environment_id: &str,
-    ) -> Result<OfficialEnvironment, SwarmError> {
-        crate::service::environments::get(
-            self.store.as_ref(),
-            self.config.sandbox.as_ref(),
-            environment_id,
-        )
-        .await
-    }
-
-    async fn delete_environment(&self, environment_id: &str) -> Result<(), SwarmError> {
-        crate::service::environments::delete(
-            self.store.as_ref(),
-            self.config.sandbox.as_ref(),
-            environment_id,
-        )
-        .await
-    }
-
-    async fn list_environments(
-        &self,
-        window: EnvironmentsWindow,
-    ) -> Result<EnvironmentPage, SwarmError> {
-        crate::service::environments::list(
-            self.store.as_ref(),
-            self.config.sandbox.as_ref(),
-            &window,
-        )
-        .await
-    }
-
-    async fn create_environment_file(
-        &self,
-        environment_id: &str,
-        request: EnvironmentFileRequest,
-    ) -> Result<OfficialEnvironmentFile, SwarmError> {
-        crate::service::environments::create_file(
-            self.store.as_ref(),
-            self.config.sandbox.as_ref(),
-            environment_id,
-            request,
-        )
-        .await
-    }
-
-    async fn list_environment_files(
-        &self,
-        environment_id: &str,
-        window: EnvironmentFilesWindow,
-    ) -> Result<EnvironmentFilePage, SwarmError> {
-        crate::service::environments::list_files(
-            self.store.as_ref(),
-            self.config.sandbox.as_ref(),
-            environment_id,
-            &window,
-        )
-        .await
     }
 }
 
@@ -1064,19 +611,4 @@ async fn retain_pending_environment(
             false
         }
     }
-}
-
-/// Clone a create command with the resolved saved-agent fields.
-fn with_effective_agent(
-    command: &CreateSessionCommand,
-    model: Option<String>,
-    instructions: Option<String>,
-    mcp_tools: Vec<crate::domain::McpToolSpec>,
-) -> CreateSessionCommand {
-    let mut effective = command.clone();
-    effective.model = model;
-    effective.instructions = instructions;
-    effective.mcp_tools = mcp_tools;
-    effective.saved_agent = None;
-    effective
 }

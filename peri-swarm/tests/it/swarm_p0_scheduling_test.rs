@@ -1,30 +1,27 @@
 //! Swarm 65 P0: the two cross-key scheduling baselines.
 //!
-//! Both cases intentionally exercise today's production `AcpSwarmService`. The
-//! service serializes every `create_session` on one process-wide `create_lock`
-//! and every cold attach on one `attach_lock`, so a session blocked inside the
-//! store prevents an unrelated session from making progress. These tests hold
-//! A at a store read and require B to settle first.
-//!
-//! They stay `#[ignore]` until P2/P4 move the locks into the per-session
-//! scheduler; the default suite must not encode the current defect as a pass.
-//! Run them with `--ignored` to see the red assertions:
+//! Both cases drive production assembly: the shared `ProductionSwarmService`
+//! over Mini's keyed `LocalSessionDirectory`. Each `logicalId` owns one executor,
+//! so a session blocked inside the store must not prevent an unrelated session
+//! from making progress. These tests hold A at a store read and require B to
+//! settle first; the same cases were red while one multi-key executor held a
+//! process-wide `create_lock`/`attach_lock`.
 //!
 //! ```sh
-//! ulimit -n 8192
+//! ulimit -n 4096
 //! ./scripts/cargo-rmcp-patched.sh test --locked -p peri-swarm --test it -- \
-//!     swarm_p0_scheduling_test --ignored
+//!     swarm_p0_scheduling_test
 //! ```
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
+use peri_swarm::actor::service::{ActorServiceConfig, LocalSessionDirectory, SessionFactory};
 use peri_swarm::domain::{
     ContentBlock, EnvironmentKind, ErrorCode, InputKind, InputMode, InputSubmission, LogicalId,
     SessionState,
 };
-use peri_swarm::service::{CreateSessionCommand, SwarmService};
+use peri_swarm::service::{CreateSessionCommand, ProductionSwarmService, SwarmService};
 use peri_swarm::store::{MemorySwarmStore, SwarmStore};
 use peri_swarm::vaults::session::VaultIds;
 
@@ -34,7 +31,8 @@ const ROOT_A: &str = "0192f0c5-0000-7000-8000-00000000aa01";
 const ROOT_B: &str = "0192f0c5-0000-7000-8000-00000000aa02";
 /// The deployment model is fixed per service; a request/row that names another
 /// one stops after the gate, before any ACP host is spawned. That makes B's
-/// settlement an observable "passed the lock" signal with no model traffic.
+/// settlement an observable "passed the key's own path" signal with no model
+/// traffic.
 const CONFIGURED_MODEL: &str = "configured-model";
 const OTHER_MODEL: &str = "other-model";
 /// Green B does only in-memory reads and one validation error. Red B waits for
@@ -50,6 +48,19 @@ fn service_config(tmp: &tempfile::TempDir) -> ActorServiceConfig {
         channel_capacity: 16,
         ..ActorServiceConfig::default()
     }
+}
+
+/// Production Mini assembly for one test store: one factory, one directory,
+/// one shared service.
+fn production_service(
+    store: Arc<dyn SwarmStore>,
+    tmp: &tempfile::TempDir,
+) -> Arc<ProductionSwarmService<Arc<LocalSessionDirectory>>> {
+    let factory = SessionFactory::per_activation(Arc::clone(&store), service_config(tmp), None);
+    let directory = Arc::new(LocalSessionDirectory::new(factory, Arc::clone(&store)));
+    Arc::new(ProductionSwarmService::with_commands(
+        store, None, directory,
+    ))
 }
 
 fn tempdir() -> tempfile::TempDir {
@@ -99,17 +110,17 @@ async fn settle_before_release<T>(
     }
 }
 
-#[ignore = "P0 red: cross-key serialized by create_lock/attach_lock; fix in P2/P4"]
 #[tokio::test]
 async fn cross_key_create_is_not_serialized() {
     let tmp = tempdir();
-    let store = Arc::new(GatedStore::new(Arc::new(MemorySwarmStore::new())));
-    let service = Arc::new(AcpSwarmService::new(store.port(), service_config(&tmp)));
+    let gated = Arc::new(GatedStore::new(Arc::new(MemorySwarmStore::new())));
+    let service = production_service(gated.port(), &tmp);
     let a = LogicalId::parse("agent-create-a").expect("A logical id");
     let b = LogicalId::parse("agent-create-b").expect("B logical id");
 
-    // A holds `create_lock` while parked in its first store read.
-    let a_gate = store.gate(GateMethod::GetSession, a.as_str());
+    // A holds its own executor's create lock while parked in its first store
+    // read.
+    let a_gate = gated.gate(GateMethod::GetSession, a.as_str());
     let a_task = {
         let service = Arc::clone(&service);
         let command = create_command(&a, tmp.path());
@@ -120,7 +131,7 @@ async fn cross_key_create_is_not_serialized() {
         "A never reached swarm_get_session; the fixture or the create path changed"
     );
 
-    // B is an unrelated key. In the target design it must not wait for A.
+    // B is an unrelated key with its own executor; it must not wait for A.
     let mut b_task = {
         let service = Arc::clone(&service);
         let command = create_command(&b, tmp.path());
@@ -155,15 +166,14 @@ async fn cross_key_create_is_not_serialized() {
     assert!(
         b_settled,
         "cross-key create was serialized: B did not settle while A was blocked in \
-         swarm_get_session (create_lock in actor/service/api.rs holds across the store read)"
+         swarm_get_session (the create lock must be scoped to A's executor)"
     );
 }
 
-#[ignore = "P0 red: cross-key serialized by create_lock/attach_lock; fix in P2/P4"]
 #[tokio::test]
 async fn cross_key_cold_attach_is_not_serialized() {
     let tmp = tempdir();
-    let store = Arc::new(GatedStore::new(Arc::new(MemorySwarmStore::new())));
+    let gated = Arc::new(GatedStore::new(Arc::new(MemorySwarmStore::new())));
     let a = LogicalId::parse("agent-attach-a").expect("A logical id");
     let b = LogicalId::parse("agent-attach-b").expect("B logical id");
     for (logical, root) in [(a.as_str(), ROOT_A), (b.as_str(), ROOT_B)] {
@@ -173,15 +183,15 @@ async fn cross_key_cold_attach_is_not_serialized() {
             cwd: tmp.path(),
             model: Some(OTHER_MODEL),
         }
-        .apply(store.as_ref())
+        .apply(gated.as_ref())
         .await
         .expect("seed idle session");
     }
-    let service = Arc::new(AcpSwarmService::new(store.port(), service_config(&tmp)));
+    let service = production_service(gated.port(), &tmp);
 
-    // A cold-attaches first. `ensure_live` holds `attach_lock` while deciding
+    // A cold-attaches first. Its executor holds the attach lock while deciding
     // whether the persisted turn needs recovery.
-    let a_gate = store.gate(GateMethod::HasOpenTurn, a.as_str());
+    let a_gate = gated.gate(GateMethod::HasOpenTurn, a.as_str());
     let a_task = {
         let service = Arc::clone(&service);
         let input = user_input("input-attach-a", "hello from A");
@@ -192,7 +202,7 @@ async fn cross_key_cold_attach_is_not_serialized() {
         "A never reached swarm_has_open_turn; the fixture or the attach path changed"
     );
 
-    // B has no live runtime either. It needs the attach path, not A's turn.
+    // B has no live runtime either. It needs its own attach path, not A's turn.
     let mut b_task = {
         let service = Arc::clone(&service);
         let input = user_input("input-attach-b", "hello from B");
@@ -224,7 +234,7 @@ async fn cross_key_cold_attach_is_not_serialized() {
     assert!(
         b_settled,
         "cross-key cold attach was serialized: B did not settle while A was blocked in \
-         swarm_has_open_turn (attach_lock in actor/service/host.rs is process-wide)"
+         swarm_has_open_turn (the attach lock must be scoped to A's executor)"
     );
 }
 

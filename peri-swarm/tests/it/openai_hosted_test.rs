@@ -26,6 +26,7 @@ use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
 use peri_swarm::config::{SwarmConfig, API_KEY_ENV, WORKSPACE_ROOT_ENV};
 use peri_swarm::http::{build_router, AppState};
 use peri_swarm::sandbox::{SandboxClient, SandboxClientConfig};
+use peri_swarm::service::{ProductionSwarmService, SwarmService};
 use peri_swarm::store::{MemorySwarmStore, SwarmStore};
 
 const TOKEN: &str = "test-deployment-key";
@@ -104,12 +105,17 @@ impl Harness {
                 workspace_root: None,
                 model: None,
                 channel_capacity: 256,
-                sandbox,
+                sandbox: sandbox.clone(),
                 vaults: Default::default(),
             },
         ));
+        let served: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(
+            store.clone(),
+            sandbox,
+            Arc::clone(&service),
+        ));
         Self {
-            router: build_router(AppState::new(service.clone(), config)),
+            router: build_router(AppState::new(served, config)),
             service,
             store,
             workspace,

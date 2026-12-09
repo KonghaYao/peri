@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 
 use peri_acp_types::session_resources::SessionResources;
 
-use super::service::ActorServiceConfig;
+use super::service::{ActorServiceConfig, SessionFactory};
 use crate::store::SwarmStore;
 
 /// Resources every actor instance of this process shares.
@@ -37,6 +37,19 @@ pub trait ActorDeployment: Send + Sync {
     /// (local SQLite, tests, standalone actors).
     fn session_resources(&self) -> Option<Arc<dyn SessionResources>> {
         None
+    }
+
+    /// Resource scope for the executors this deployment assembles.
+    ///
+    /// The Cluster default is one factory per actor activation: a fresh Vault
+    /// stop ledger and a fresh shutdown token, so a successor instance never
+    /// inherits the previous actor's stop proofs.
+    fn session_factory(&self) -> SessionFactory {
+        SessionFactory::per_activation(
+            self.store(),
+            self.service_config(),
+            self.session_resources(),
+        )
     }
 }
 

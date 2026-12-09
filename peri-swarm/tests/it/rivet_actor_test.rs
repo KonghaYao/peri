@@ -34,7 +34,7 @@ use peri_swarm::domain::{
     EventCursor, InputKind, InputMode, InputSubmission, ItemKind, ItemOrder, ItemsWindow,
     LogicalId, McpToolSpec, SessionState, StreamEvent, TurnEvent,
 };
-use peri_swarm::gateway::{RivetServiceConfig, RivetSwarmService};
+use peri_swarm::gateway::{RivetDispatch, RivetServiceConfig, RivetSwarmService};
 use peri_swarm::service::{CreateSessionCommand, SwarmService};
 use peri_swarm::store::{MemorySwarmStore, SwarmSessionRow, SwarmStore};
 use reqwest::header::HeaderMap;
@@ -650,7 +650,8 @@ async fn actor_hosts_sessions_streams_events_and_recovers_max_seq() {
     assert_eq!(unknown.code(), ErrorCode::UnknownAgent);
 
     // The actor's incremental read (subscribe action) returns the same page.
-    let replay = service
+    let dispatch = RivetDispatch::new(served.client.clone(), Arc::clone(&store), 256);
+    let replay = dispatch
         .read_items(&logical_a, 0, ItemsWindow::MAX_LIMIT)
         .await
         .expect("incremental read through the actor");

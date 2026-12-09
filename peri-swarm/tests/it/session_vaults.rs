@@ -1,7 +1,7 @@
 //! 会话装配契约；只用 MemorySwarmStore、隔离 ACP host 和严格生命周期 fake。
 
 mod agent_guard;
-mod bridge;
+pub(crate) mod bridge;
 mod recovery;
 
 use std::sync::atomic::AtomicU64;
@@ -25,7 +25,8 @@ use peri_swarm::domain::{
 };
 use peri_swarm::http::{build_router, AppState};
 use peri_swarm::service::{
-    CreateSessionCommand, InMemorySwarmService, ServiceConfig, SwarmService,
+    CreateSessionCommand, InMemorySwarmService, ProductionSwarmService, ServiceConfig,
+    SessionCommands, SwarmService,
 };
 use peri_swarm::store::{MemorySwarmStore, SwarmStore};
 use peri_swarm::vaults::model::{
@@ -90,7 +91,12 @@ impl Fixture {
             ..ActorServiceConfig::default()
         };
         let actor = Arc::new(AcpSwarmService::new(store.clone(), config.clone()));
-        let router = build_router(AppState::new(actor.clone(), Arc::new(http)));
+        let served: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(
+            store.clone(),
+            None,
+            Arc::clone(&actor),
+        ));
+        let router = build_router(AppState::new(served, Arc::new(http)));
         let vaults = VaultService::new(store.clone(), key);
         Self {
             workspace,
@@ -745,8 +751,10 @@ async fn recovery_uses_pinned_value_and_delete_denies_new_input() {
     );
 
     fixture.bridge.check_next_payload(next);
-    fixture
-        .actor
+    // One executor serves one key (Mini's directory creates this one per
+    // logicalId); the pinned host stays live in its own executor.
+    let rotated = fixture.next_owner();
+    rotated
         .create_session(fixture.command("rotated-vault", VaultIds::Replace(vec![vault.clone()])))
         .await
         .expect("新挂载使用轮换后的值");
@@ -795,6 +803,9 @@ async fn recovery_uses_pinned_value_and_delete_denies_new_input() {
             .vault_ids,
         vec![vault]
     );
+    for report in rotated.shutdown_all().await {
+        assert!(report.complete, "测试宿主未退出");
+    }
     fixture.close_hosts().await;
 }
 

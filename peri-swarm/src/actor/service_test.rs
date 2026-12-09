@@ -26,7 +26,7 @@ use crate::domain::{
     InputState, InputSubmission, ItemKind, ItemSource, LogicalId, McpToolSpec, OfficialEvent,
     SessionState, StreamEvent, SwarmError,
 };
-use crate::service::{AcceptedInput, SwarmService};
+use crate::service::{AcceptedInput, SessionCommands};
 use crate::store::{MemorySwarmStore, SwarmItemRow, SwarmSessionRow, SwarmStore};
 
 const LOGICAL_ID: &str = "agent-approval-test";
@@ -132,10 +132,7 @@ async fn fixture(closed_transport: bool) -> Fixture {
     }
     let child = AcpChild::for_test(Arc::new(client), "sess-approval-test");
     let runtime = Arc::new(SessionRuntime::new(Arc::new(child), Arc::clone(&log)));
-    service
-        .sessions
-        .lock()
-        .insert(LOGICAL_ID.to_owned(), Arc::clone(&runtime));
+    service.publish_runtime(Arc::clone(&runtime));
     Fixture {
         service,
         log,

@@ -22,17 +22,17 @@ use super::BootstrapError;
 #[cfg(feature = "full")]
 use crate::actor::deployment::{current_deployment, install_deployment, StaticDeployment};
 use crate::actor::runtime::ChildShutdown;
+use crate::actor::service::{LocalSessionDirectory, SessionFactory};
 use crate::actor::vault_mount::VaultRuntimeConfig;
-use crate::actor::AcpSwarmService;
+use crate::actor::VaultHostStops;
 #[cfg(feature = "full")]
 use crate::gateway::{RivetServiceConfig, RivetSwarmService};
-use crate::service::SwarmService;
+use crate::service::{ProductionSwarmService, SwarmService};
 use crate::store::SwarmStore;
 #[cfg(feature = "full")]
 use rivetkit::client::{Client, ClientConfig};
 #[cfg(feature = "full")]
 use rivetkit::ServeConfig;
-#[cfg(feature = "full")]
 use tokio_util::sync::CancellationToken;
 
 /// Bound for in-flight turns to write their own terminal before the close path
@@ -75,15 +75,26 @@ pub(super) fn assemble_mini(
     vault_runtime: VaultRuntimeConfig,
 ) -> Assembly {
     let store: Arc<dyn SwarmStore> = stores.state.clone();
-    let local = Arc::new(AcpSwarmService::new_with_session_resources(
-        store,
-        config.actor_config(vault_runtime),
+    let actor_config = config.actor_config(vault_runtime);
+    // The shared service owns list/metrics/environments; session commands go
+    // through the keyed directory, one single-key executor per logicalId. The
+    // process owns the Vault stop ledger and the stop token, so every executor
+    // borrows the same resources instead of minting its own.
+    let sandbox = actor_config.sandbox.clone();
+    let factory = SessionFactory::shared_process(
+        Arc::clone(&store),
+        actor_config,
         Some(Arc::clone(&stores.resources)),
-    ));
-    let host = Arc::new(MiniSessionHost(Arc::clone(&local)));
+        Arc::new(VaultHostStops::default()),
+        CancellationToken::new(),
+    );
+    let directory = Arc::new(LocalSessionDirectory::new(factory, Arc::clone(&store)));
+    let host = Arc::new(MiniSessionHost(Arc::clone(&directory)));
     let startup: Arc<dyn SessionHostStartup> = host.clone();
     let host_stop: Arc<dyn SessionHostStop> = host;
-    let service: Arc<dyn SwarmService> = local;
+    let service: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(
+        store, sandbox, directory,
+    ));
     Assembly {
         service,
         tasks: Vec::new(),
@@ -92,7 +103,7 @@ pub(super) fn assemble_mini(
     }
 }
 
-struct MiniSessionHost(Arc<AcpSwarmService>);
+struct MiniSessionHost(Arc<LocalSessionDirectory>);
 
 #[async_trait]
 impl SessionHostStartup for MiniSessionHost {

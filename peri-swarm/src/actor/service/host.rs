@@ -1,10 +1,13 @@
 //! ACP 宿主装配、环境绑定与关停。
 
+use super::create::create_recovery_failure;
 use super::*;
+use uuid::Uuid;
 
 impl AcpSwarmService {
     pub async fn ensure_live(&self, logical_id: &LogicalId) -> Result<bool, SwarmError> {
-        let current = self.sessions.lock().get(logical_id.as_str()).cloned();
+        self.ensure_key(logical_id.as_str())?;
+        let current = self.slot_for(logical_id);
         if current
             .as_ref()
             .is_some_and(|runtime| runtime.vault.is_none())
@@ -20,7 +23,7 @@ impl AcpSwarmService {
         if self.config.vaults.stops.get(logical_id.as_str()).is_some() {
             return Err(stop_unconfirmed());
         }
-        let current = self.sessions.lock().get(logical_id.as_str()).cloned();
+        let current = self.slot_for(logical_id);
         if current
             .as_ref()
             .is_some_and(|runtime| runtime.vault.is_none())
@@ -87,9 +90,7 @@ impl AcpSwarmService {
             return Err(SwarmError::upstream_unavailable("session_id_mismatch"));
         }
         let runtime = Arc::new(SessionRuntime::new(Arc::new(child), log));
-        self.sessions
-            .lock()
-            .insert(row.logical_id, Arc::clone(&runtime));
+        self.publish_runtime(Arc::clone(&runtime));
         tracing::info!(
             logical_id = logical_id.as_str(),
             root_session_id = %row.root_session_id,
@@ -145,12 +146,15 @@ impl AcpSwarmService {
     }
 
     pub async fn shutdown(&self, logical_id: &LogicalId) -> Option<ChildShutdown> {
+        if self.ensure_key(logical_id.as_str()).is_err() {
+            return None;
+        }
         let runtime = {
-            let mut sessions = self.sessions.lock();
-            if sessions.get(logical_id.as_str())?.vault.is_some() {
+            let mut slot = self.slot.lock();
+            if slot.as_ref()?.vault.is_some() {
                 return None; // 专用宿主只能经双侧 stop 路径关停。
             }
-            sessions.remove(logical_id.as_str())?
+            slot.take()?
         };
         // No answer can reach a host that is going away: settle first so the
         // durable log and `sessions.retrieve` agree that the id is dead. A
@@ -172,6 +176,10 @@ impl AcpSwarmService {
 
     /// Stop every live host. Tests call this before dropping the service so no
     /// host task outlives its session store.
+    ///
+    /// The caller that owns the stop scope must call
+    /// [`Self::retire_vault_hosts`] first: this method fans out stops but does
+    /// not close Vault admission, so a stop would race a new admission.
     pub async fn shutdown_all(&self) -> Vec<ChildShutdown> {
         let mut reports = self.shutdown_vault_hosts().await;
         for runtime in self.take_ordinary_runtimes().await {
@@ -191,6 +199,10 @@ impl AcpSwarmService {
     }
 
     /// `shutdown_all` plus the turn settlement a process exit needs.
+    ///
+    /// Like [`Self::shutdown_all`], the caller must retire Vault admission
+    /// ([`Self::retire_vault_hosts`]) before this call; the settlement below
+    /// assumes no new host can be admitted while the fan-out runs.
     ///
     /// Mini closes the state store right after this call, so a background turn
     /// must not be left to write its terminal into a closed pool. Closing each
@@ -550,9 +562,7 @@ impl AcpSwarmService {
             .await
         {
             Ok(runtime) => {
-                self.sessions
-                    .lock()
-                    .insert(row.logical_id.clone(), Arc::clone(&runtime));
+                self.publish_runtime(Arc::clone(&runtime));
                 return Ok(runtime);
             }
             Err(error) => error,

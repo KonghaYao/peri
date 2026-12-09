@@ -2,8 +2,8 @@ use peri_swarm::domain::ErrorCode;
 use peri_swarm::service::SessionUpdateCommand;
 
 use super::{
-    logical, Event, Fixture, Pause, SessionState, SwarmService, SwarmStore, VaultBridge, VaultIds,
-    UNAVAILABLE,
+    logical, Event, Fixture, Pause, SessionCommands, SessionState, SwarmStore, VaultBridge,
+    VaultIds, UNAVAILABLE,
 };
 
 #[tokio::test]
@@ -168,6 +168,7 @@ async fn retired_owner_cannot_start_after_prepare_completes() {
     let create = tokio::spawn(async move { actor.create_session(command).await });
     gate.entered().await;
 
+    fixture.actor.retire_vault_hosts();
     let shutdown = fixture.actor.shutdown_all();
     tokio::pin!(shutdown);
     // Poll 一次确定退役已置位，关停正在等待在途 create 交回 attach_lock。
@@ -205,6 +206,7 @@ async fn retired_owner_does_not_publish_an_acp_host_still_opening() {
     let create = tokio::spawn(async move { actor.create_session(command).await });
     gate.entered().await;
 
+    fixture.actor.retire_vault_hosts();
     let shutdown = fixture.actor.shutdown_all();
     tokio::pin!(shutdown);
     assert!(futures::poll!(&mut shutdown).is_pending());

@@ -1,5 +1,6 @@
 use peri_swarm::actor::{AcpSwarmService, ActorServiceConfig};
 use peri_swarm::domain::{turn_id_for_item, EnvironmentRef, TurnStatus};
+use peri_swarm::service::ProductionSwarmService;
 
 use super::*;
 
@@ -128,9 +129,10 @@ async fn idle_cancel_is_a_receipted_no_op() {
 #[tokio::test]
 async fn actor_cancel_without_a_host_refuses_a_persisted_open_turn_before_receipting() {
     let store = Arc::new(MemorySwarmStore::new());
-    let service = Arc::new(AcpSwarmService::new(
+    let service: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(
         store.clone(),
-        ActorServiceConfig::default(),
+        None,
+        AcpSwarmService::new(store.clone(), ActorServiceConfig::default()),
     ));
     let (router, workspace) = harness_with_service(service, 15_000);
     let id = "agent-cancel";

@@ -1,6 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use super::*;
+use crate::service::SwarmService;
 
 /// [回归测试] 网关重启后，订阅先回放持久数据，再跟随新宿主写入。
 #[tokio::test]
@@ -58,5 +59,73 @@ async fn a_tail_subscription_to_an_unknown_session_fails_before_allocating_a_hub
         .await
         .expect_err("a missing persisted session remains unknown");
     assert_eq!(error.code(), ErrorCode::UnknownAgent);
-    assert!(service.channels.lock().is_empty());
+    assert!(service.hub.lock().is_none());
+}
+
+/// `sessions.list` sees a pending approval only through the executor overlay;
+/// the shared production layer applies it to the row projection.
+#[tokio::test]
+async fn the_live_pending_approval_is_the_list_overlay() {
+    use crate::domain::{ItemOrder, SessionStatus, SessionsWindow};
+
+    let fixture = fixture(false).await;
+    let request_id = pending_approval(&fixture).await;
+    let id = logical_id();
+
+    let overlay = fixture
+        .service
+        .live_overlay(&id)
+        .await
+        .unwrap()
+        .expect("a live runtime reports an overlay");
+    assert!(!overlay.recovering);
+    assert_eq!(overlay.required_actions.len(), 1);
+    assert_eq!(overlay.required_actions[0]["request_id"], json!(request_id));
+
+    // A cold executor holds no live approval: the overlay is runtime state.
+    let cold: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
+    let cold_service = AcpSwarmService::new(Arc::clone(&cold), ActorServiceConfig::default());
+    cold.swarm_upsert_session(session_row(Vec::new()))
+        .await
+        .unwrap();
+    assert!(cold_service.live_overlay(&id).await.unwrap().is_none());
+
+    // The overlay probes only rows that can own a live host. An open turn
+    // persists `running`, so make the fixture row match its live runtime.
+    let mut running = fixture
+        .store
+        .swarm_get_session(LOGICAL_ID)
+        .await
+        .unwrap()
+        .expect("fixture row");
+    running.state = SessionState::Running;
+    fixture
+        .store
+        .swarm_upsert_session(running)
+        .await
+        .expect("running row");
+
+    let production = crate::service::ProductionSwarmService::with_commands(
+        fixture.store.clone(),
+        None,
+        Arc::clone(&fixture.service),
+    );
+    let page = production
+        .list_sessions(SessionsWindow {
+            order: ItemOrder::Asc,
+            after: None,
+            limit: 10,
+            agent_id: None,
+            metadata: Default::default(),
+        })
+        .await
+        .expect("list");
+    let view = page
+        .data
+        .iter()
+        .find(|view| view.id == LOGICAL_ID)
+        .expect("the live session is listed");
+    assert_eq!(view.status, SessionStatus::RequiresAction);
+    assert_eq!(view.required_actions.len(), 1);
+    assert_eq!(view.required_actions[0]["request_id"], json!(request_id));
 }
