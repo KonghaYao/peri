@@ -28,7 +28,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -62,7 +62,7 @@ use activation::Activation;
 use commit::{CommitJob, InflightGuard, PreparedInput};
 use control::{TurnGate, TurnSlot};
 use handoff::{LocalHandoff, ManagedTasks, TurnHandoff};
-use local::{spawn_init_task, InitGate, DEFAULT_INIT_WAIT_MS};
+use local::{spawn_init_task, InitGate, LocalAdmission, DEFAULT_INIT_WAIT_MS};
 use subscription::{RegisterMode, StreamHub};
 
 pub use directory::LocalSessionDirectory;
@@ -386,6 +386,10 @@ pub struct AcpSwarmService {
     /// [`Self::activation`], in milliseconds. The keyed directory injects its
     /// [`LocalOptions`]; other assemblies keep the default.
     init_wait_budget_ms: AtomicU64,
+    /// Directory-wide cold-key admission, installed once when the keyed
+    /// directory assembles this executor. Standalone and Cluster executors have
+    /// none and never queue on it.
+    admission: OnceLock<Arc<LocalAdmission>>,
     /// Set only when the directory owns this executor through an `Arc`; the
     /// initialization gate spawns a managed task and needs an owned `Self`.
     self_ref: Option<Weak<AcpSwarmService>>,
@@ -469,6 +473,7 @@ impl AcpSwarmService {
             activation_inline: AsyncMutex::new(None),
             live_init: InitGate::new(),
             init_wait_budget_ms: AtomicU64::new(DEFAULT_INIT_WAIT_MS),
+            admission: OnceLock::new(),
             self_ref,
             retired: AtomicBool::new(false),
             actor_stop,

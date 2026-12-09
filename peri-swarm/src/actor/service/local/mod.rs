@@ -1,4 +1,4 @@
-//! 按键目录的本机调度状态（P4 slice A）。
+//! 按键目录的本机调度状态（P4 slice A 状态机 + slice B 准入）。
 //!
 //! 目录的每条记录属于一个**代次**：一个 `KeyEntry` 只服务一个执行者，代次在条目
 //! 创建时单调分配、永不复用。命令先取得条目租约再调用执行者；删除先把条目翻到
@@ -8,10 +8,18 @@
 //! 共享初始化由 [`InitGate`] 承担：一个键同时只有一个初始化任务，等待者共享成功、
 //! 失败、panic 与超时；等待者放弃不会撤销初始化。所有状态锁都在短临界区内使用，
 //! 锁内不做任何 `await`。
+//!
+//! 冷键的初始化还受目录级准入约束（[`LocalAdmission`]）：同时初始化的键数有上限，
+//! 超出的命令按 FIFO 排队或收到 503；同一键的并发命令共享一个名额，已有宿主的
+//! 命令与控制命令不进入队列。
 
+mod admission;
 mod entry;
 mod init;
 
+#[cfg(test)]
+#[path = "admission_test.rs"]
+mod admission_test;
 #[cfg(test)]
 #[path = "directory_test.rs"]
 mod directory_test;
@@ -22,6 +30,7 @@ mod entry_test;
 #[path = "init_test.rs"]
 mod init_test;
 
+pub(crate) use admission::LocalAdmission;
 pub(crate) use entry::{AcquireOutcome, BeginClose, CommandClass, EntryLease, KeyEntry};
 pub(crate) use init::{spawn_init_task, InitGate};
 
@@ -31,6 +40,12 @@ use std::time::Duration;
 pub(crate) const DEFAULT_INIT_WAIT_MS: u64 = 30_000;
 /// 等待正在关闭的旧代次的默认上限（毫秒）。
 pub(crate) const DEFAULT_RETIRE_WAIT_MS: u64 = 10_000;
+/// 同时初始化的键数默认上限。
+pub(crate) const DEFAULT_MAX_INITIALIZING: usize = 32;
+/// 准入队列默认上限（键数）。
+pub(crate) const DEFAULT_MAX_INIT_WAITERS: usize = 128;
+/// 单命令等待准入名额的默认上限（毫秒）。
+pub(crate) const DEFAULT_ADMISSION_WAIT_MS: u64 = 30_000;
 
 /// 条目关闭的原因；`Idle` 由 Mini 的空闲退役使用（slice D），`HostLost` 由
 /// Cluster 的宿主丢失回调使用（slice C2）。
@@ -68,16 +83,19 @@ pub(crate) enum EntryState {
     Removed,
 }
 
-/// 本机目录的等待预算。
-///
-/// 只包含 slice A 用到的两项：共享初始化的单命令等待预算，以及等待旧代次关闭的
-/// 预算。准入饱和（slice B）与空闲退役（slice D）会各自扩展自己的选项。
+/// 本机目录的等待预算与容量。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LocalOptions {
     /// 单个命令等待共享初始化的上限。
     pub init_wait_budget: Duration,
     /// 命令等待一个正在关闭的旧代次的上限。
     pub retire_wait_budget: Duration,
+    /// 同时初始化的键数上限；同一键的并发命令共享一个名额。
+    pub max_initializing: usize,
+    /// 准入队列能容纳的键数上限；再多的冷键命令直接 503。
+    pub max_init_waiters: usize,
+    /// 单命令等待准入名额的上限。
+    pub admission_wait_budget: Duration,
 }
 
 impl Default for LocalOptions {
@@ -85,6 +103,9 @@ impl Default for LocalOptions {
         Self {
             init_wait_budget: Duration::from_millis(DEFAULT_INIT_WAIT_MS),
             retire_wait_budget: Duration::from_millis(DEFAULT_RETIRE_WAIT_MS),
+            max_initializing: DEFAULT_MAX_INITIALIZING,
+            max_init_waiters: DEFAULT_MAX_INIT_WAITERS,
+            admission_wait_budget: Duration::from_millis(DEFAULT_ADMISSION_WAIT_MS),
         }
     }
 }
@@ -106,4 +127,8 @@ pub struct LocalStats {
     pub active_commands: usize,
     /// 正在等待旧代次关闭的命令数（初始化等待由执行者的门单独计量）。
     pub waiting_commands: usize,
+    /// 正持有准入名额的键数（同一键的并发命令只计一次）。
+    pub admission_active: usize,
+    /// 正在准入队列中等待的键数。
+    pub admission_waiting: usize,
 }

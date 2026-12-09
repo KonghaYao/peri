@@ -23,6 +23,10 @@ impl AcpSwarmService {
         command: CreateSessionCommand,
     ) -> Result<CreateSessionResult, SwarmError> {
         let (created, initial_runtime) = {
+            // Cold-key admission covers the store reads, the identity writes and
+            // the host assembly. It is released before the initial turn: the
+            // pool must not be held across a reasoning turn.
+            let _admission = self.admit_cold_key(&command.logical_id).await?;
             let _structure = self.structure.lock().await;
             self.create_structure(&command).await?
         };

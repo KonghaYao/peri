@@ -16,6 +16,10 @@ impl AcpSwarmService {
     /// arrive.
     pub async fn ensure_live(&self, logical_id: &LogicalId) -> Result<bool, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        // A cold key takes the directory's admission before any store read or
+        // assembly; a live key and every control command skip it. The slot is
+        // released as soon as this attach returns, before any turn runs.
+        let _admission = self.admit_cold_key(logical_id).await?;
         // A live ordinary host is its own proof: no task, no gate.
         if self
             .slot_for(logical_id)

@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 
 use super::local::{
     AcquireOutcome, BeginClose, CloseReason, CommandClass, EntryLease, EntryState, KeyEntry,
-    LocalOptions, LocalStats,
+    LocalAdmission, LocalOptions, LocalStats,
 };
 use super::*;
 use crate::actor::runtime::ChildShutdown;
@@ -28,6 +28,8 @@ pub struct LocalSessionDirectory {
     factory: SessionFactory,
     store: Arc<dyn SwarmStore>,
     options: LocalOptions,
+    /// 唯一键洪峰的共享准入池；容量与队列来自 [`LocalOptions`]。
+    admission: Arc<LocalAdmission>,
     entries: Mutex<HashMap<String, Arc<KeyEntry>>>,
     /// 已分配的最后一个代次；只在目录锁内推进，永不复用。
     generations: AtomicU64,
@@ -49,6 +51,11 @@ impl LocalSessionDirectory {
             factory,
             store,
             options,
+            admission: LocalAdmission::new(
+                options.max_initializing,
+                options.max_init_waiters,
+                options.admission_wait_budget,
+            ),
             entries: Mutex::new(HashMap::new()),
             generations: AtomicU64::new(0),
         }
@@ -67,10 +74,13 @@ impl LocalSessionDirectory {
     /// Current counters; each entry is read once and no lock is held across it.
     #[must_use]
     pub fn stats(&self) -> LocalStats {
+        let (admission_active, admission_waiting) = self.admission.stats();
         let entries = self.entries.lock();
         let mut stats = LocalStats {
             entries: entries.len(),
             generations: self.generations.load(Ordering::SeqCst),
+            admission_active,
+            admission_waiting,
             ..LocalStats::default()
         };
         for entry in entries.values() {
@@ -95,6 +105,7 @@ impl LocalSessionDirectory {
         let generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
         let executor = self.factory.shared_executor(key.clone());
         executor.set_init_wait_budget(self.options.init_wait_budget);
+        executor.install_admission(Arc::clone(&self.admission));
         let entry = Arc::new(KeyEntry::new(generation, executor));
         entries.insert(key.as_str().to_owned(), Arc::clone(&entry));
         entry
@@ -179,6 +190,12 @@ impl LocalSessionDirectory {
     #[cfg(test)]
     pub(super) fn entry_count(&self) -> usize {
         self.entries.lock().len()
+    }
+
+    /// The shared admission pool; tests hold a slot to drive saturation.
+    #[cfg(test)]
+    pub(crate) fn admission(&self) -> &Arc<LocalAdmission> {
+        &self.admission
     }
 
     fn peek(&self, key: &LogicalId) -> Option<Arc<KeyEntry>> {

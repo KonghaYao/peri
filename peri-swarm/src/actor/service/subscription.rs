@@ -129,6 +129,9 @@ impl AcpSwarmService {
         mode: RegisterMode,
     ) -> Result<EventSubscription, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        // A cold-key subscription shares the bounded admission with create and
+        // attach; a live key never queues behind a burst.
+        let _admission = self.admit_cold_key(logical_id).await?;
         let (hub, live) = match mode {
             RegisterMode::Existing => {
                 self.activate().await?;
