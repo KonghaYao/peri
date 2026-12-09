@@ -16,8 +16,8 @@ use crate::actor::service::AcpSwarmService;
 
 /// 命令的作用域分类。
 ///
-/// `Read` 不续期空闲期限；`Work`/`Control` 续期（空闲退役在 slice D 消费）。
-/// 控制命令与工作命令走同一条租约路径，但不会进入 slice B 的准入队列。
+/// `Read` 不续期空闲期限；`Work`/`Control` 续期。控制命令与工作命令走同一条
+/// 租约路径，但不会进入冷键的准入队列。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CommandClass {
     Read,
@@ -400,7 +400,7 @@ impl KeyEntry {
         (inner.state.clone(), inner.commands, inner.waiting)
     }
 
-    /// Work/Control 之后续期；slice D 的空闲期限以它为锚点。
+    /// Work/Control 之后续期；空闲期限以它为锚点。
     ///
     /// 续期与“推入新的调度期限”是同一动作：目录装入的 hook 会把最新活动
     /// 时间交给空闲调度器，读取路径不调用它。

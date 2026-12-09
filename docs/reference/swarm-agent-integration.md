@@ -332,7 +332,7 @@ curl -N "$BASE/v1/agents/sessions/agent-demo-01/events?afterSeq=0" \
 
 订阅落后于广播容量时，网关发一帧 `gap{fromSeq,toSeq}` 后**结束流**。`gap` 可带
 `reason`：`lag`（本读者落后于广播容量）、`transport`（actor→gateway 传输中断或意外 EOF）、
-`host_gone`（宿主替换失败、休眠或销毁）、`deleted`（会话删除）、`capacity`（容量上限）；
+`host_gone`（Mini 空闲退役、宿主替换失败、休眠或销毁）、`deleted`（会话删除）、`capacity`（容量上限）；
 缺省按 `lag` 读取，旧客户端可忽略该字段。`gap` 的范围是持久化行的
 上界，不精确对应丢失行数（未持久化的 delta 不占 `seq`）。客户端应使用已处理的最后一个
 持久 item `seq` 重连补齐内容。turn 终态行会落库（`peri-swarm/src/actor/reader/turns.rs` 的
@@ -860,10 +860,10 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 | `unknown_required_action` | 404 | 审批 `request_id` 不是本会话当前可答复的动作 | 重新 `sessions.retrieve` 取当前 `required_actions` |
 | `required_action_settled` | 409 | 审批已结算：`details.reason` ∈ `answered` / `expired` / `turn_ended` / `actor_lost`（并发在途为 `delivering`） | 不再答复；重新读取待办 |
 | `rate_limited` | 429 | **仅** `/v1/chat/completions` 直通：上游模型网关返回 429，网关原样映射并透传 `Retry-After` | 按 `Retry-After` 退避；网关自身没有限流 |
-| `upstream_unavailable` | 502 | 上游/宿主不可用；通常 `details.operation` 指明操作，但审批送达与创建恢复两条路径的**顶层** `details` 被整体替换、**顶层不出现 `operation`**（创建恢复的 `attach.details` / `spawn.details` 内仍可能带）。`session_resume_required` 表示持久 turn 仍开放，且当前调用方没有 runtime 能证明它无主（有 runtime 时先结算） | 不要盲重试；先看 `details.operation`，存在则按它处理（见下） |
+| `upstream_unavailable` | 502 | 上游/宿主不可用；通常 `details.operation` 指明操作，但审批送达与创建恢复两条路径的**顶层** `details` 被整体替换、**顶层不出现 `operation`**（创建恢复的 `attach.details` / `spawn.details` 内仍可能带）。`session_resume_required` 表示持久 turn 仍开放，且当前调用方没有 runtime 能证明它无主（有 runtime 时先结算）。`local_stop_unconfirmed` 表示宿主停止未确认，该代次保留阻断依据（`details.report` 为稳定原因）；重试同一命令仍得到 502，直到确认关闭或删除证明，不要换键另起执行者 | 不要盲重试；先看 `details.operation`，存在则按它处理（见下） |
 | `passthrough_disabled` | 404 | 直通未开启 | 不要重试；改用 Agents 路由 |
 | `registry_unavailable` | 503 | 注册表未接线 | 等待部署修复 |
-| `queue_unavailable` | 503 | 输入未进入会话队列：收据或 turn 预留守卫写库失败（`details.operation` 为 `put_input` / `reserve_turn`）、宿主入队 RPC 失败（`session/input/snapshot` / `enqueue` / `dispatch`）、失败收据的同键重放（`details.operation=replay_failed_input`），或取消首投未送达（`details.operation=session/cancel`，只受理不写收据，**无** `receipt`）。预留失败与失败重放带 `inputId` 和 `receipt=failed` | 按 `details.receipt` 判断：`failed` 表示该输入永久失败，必须换新键；无 `receipt` 的取消首投失败可原键重试 |
+| `queue_unavailable` | 503 | 输入未进入会话队列：收据或 turn 预留守卫写库失败（`details.operation` 为 `put_input` / `reserve_turn`）、宿主入队 RPC 失败（`session/input/snapshot` / `enqueue` / `dispatch`）、失败收据的同键重放（`details.operation=replay_failed_input`），或取消首投未送达（`details.operation=session/cancel`，只受理不写收据，**无** `receipt`）。Mini 冷键初始化准入饱和/超时为 `local_attach_admission`（`reason=local_admission_saturated` / `local_admission_timeout`），等待旧代关闭超时为 `local_generation_closing`（`reason=generation_closing_timeout`），两者都可重试。预留失败与失败重放带 `inputId` 和 `receipt=failed` | 按 `details.receipt` 判断：`failed` 表示该输入永久失败，必须换新键；无 `receipt` 的取消首投失败可原键重试 |
 | `cancel_redelivery_failed` | 503 | 同键重放已受理的取消，但这次重投仍未送达宿主。收据已存在（`details.receipt=accepted`），取消可能已生效、turn 可能仍在运行 | 原键重试（重投成功返回 `202 existing`）；换键会另起一条取消输入，不会复用已写的收据 |
 | `required_action_settlement_failed` | 503 | 审批结算写库失败 | 原键重试 |
 | `sandbox_bridge_unavailable` | 503 | 沙箱服务缺失/不可达 | 先核环境状态再重试 |
@@ -973,6 +973,28 @@ provider/profile 的解析发生在配置加载与子宿主装配两处：前者
   在 `spawn.details` 内（`create_recovery_failure`）。重复重试是安全的：不会新 mint root，
   也不会重放已持久化的初始用户 item。安全重试建议：先修 profile/alias，再复用同一
   `logicalId` 重试；不要为了「换一个试试」而改身份，否则旧工作区与历史不再关联。
+
+### 10.2 空闲退役、休眠与停止证明
+
+- **Mini 默认 300 秒空闲退役**：最后一份活动释放后计时，`PERI_SWARM_SESSION_IDLE_SECS`
+  调整秒数，`0` 关闭（保持进程退出前常驻）。冷读、列表、指标和健康检查**不**续期。
+  提交与 turn 执行、可答复审批、已建立订阅、受管提交、恢复中的宿主、持久 `running` 行或
+  open turn、宿主最后报告的后台任务、Vault 宿主任一存在都阻断退役。
+- 退役只关闭这一代的 ACP 宿主与转发通道，不写 session/turn 行；root、cwd、环境绑定、
+  历史、游标与冻结配置保留。下一次输入按原身份重新附着（普通 `session/load`，不走
+  `attach_interrupted`），不重放已持久化的工具或 item。公开 `state` 不新增 `sleeping`。
+- 退役后再次读取是冷读：不启动 ACP，`sessions.retrieve` 的 `turn` 为空；订阅从游标回放
+  持久 item。
+- **停止未确认**：宿主关闭未得到停止证明时，Mini 的该代次保留阻断依据，后续命令返回
+  `502 upstream_unavailable`，`details.operation=local_stop_unconfirmed`（含 `report`，
+  不含宿主输出与凭据）。控制命令（cancel/审批/steer）不进入准入队列，但在同一阻断期间
+  同样失败，不会转交给第二个执行者；只有确认关闭或删除证明后才允许新代。
+- **Cluster 使用 Rivet 原生 300 秒 idle 与保活**，不运行第二套淘汰器。`on_sleep` 先让
+  正在结束的 turn 离开 slot，再调用共享退役规则：静默代次按空闲关闭；仍有持有者（含
+  Vault 专用宿主）时按宿主丢失强制关闭并结算，记录为 loss 而不是 idle。未确认的停止
+  不会被报告为休眠成功（回调返回错误）；`on_destroy` 无法返回错误，但会以 error 级记录
+  `logicalId`、`report` 与阻断计数，并保留未确认结局。回调本身不发布第二个执行者；
+  同一进程内旧宿主 task 是否仍存活属于跨 activation 风险，需真实 engine 验收。
 
 **Cluster 尚未验证的项目（不得读作已验收）**：
 

@@ -159,8 +159,8 @@ impl AcpSwarmService {
         }
         // The generation closed while this attach was running. The close path
         // waits on `structure`, so this host is the abandoned initialization's
-        // result: stop it with a proof instead of publishing a host nobody may
-        // use. `slice C1` records the same report as a durable blocker.
+        // result: stop it with a proof and keep an unconfirmed report in the log
+        // instead of publishing a host nobody may use.
         if self.is_retired() {
             let shutdown = child.shutdown().await;
             if !shutdown.complete {
@@ -368,7 +368,7 @@ impl AcpSwarmService {
 
     /// The generation this executor owns. Standalone executors derive it from
     /// the current runtime because they accept any key.
-    fn close_target_id(&self) -> Option<LogicalId> {
+    pub(super) fn close_target_id(&self) -> Option<LogicalId> {
         self.key.clone().or_else(|| {
             let slot = self.slot.lock();
             slot.as_ref()

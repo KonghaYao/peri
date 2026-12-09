@@ -377,7 +377,7 @@ mod messaging;
 #[path = "swarm_p3_host_replacement_test.rs"]
 mod swarm_p3_host_replacement_test;
 
-// Mini's idle scheduler over the production keyed directory (P4 slice D).
+// Mini's idle scheduler over the production keyed directory.
 #[path = "swarm_p4_idle_test.rs"]
 mod swarm_p4_idle;
 

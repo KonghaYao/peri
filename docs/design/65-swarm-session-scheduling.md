@@ -118,6 +118,20 @@ flowchart TD
 
 Sandbox worker 的空闲计时和工作区保留由 [67](67-sandbox-instance.md) 管理。Swarm 休眠不隐式删除环境。普通环境可以共享。Vault 走专用关闭、证明与恢复路径。
 
+### 实现入口
+
+Mini 的按键代次、命令租约、单飞初始化、有界准入与空闲堆在
+[`actor/service/local/`](../../peri-swarm/src/actor/service/local/)；共享阻断判定与停止证明在
+[`actor/service/retirement.rs`](../../peri-swarm/src/actor/service/retirement.rs)；分类活动凭证在
+[`actor/service/activity.rs`](../../peri-swarm/src/actor/service/activity.rs)。Mini 由
+`PERI_SWARM_SESSION_IDLE_SECS` 装配空闲期限（默认 300，`0` 关闭），Cluster 的
+`on_sleep`/`on_destroy` 只调用同一套退役规则，不新增计时器。
+
+`Idle` 只关闭静默代次且不结算 open turn；仍有持有者时保持原状并稍后复审。停止未确认时保留
+该代次的阻断依据，拒绝重建并返回可定位的 502，直到确认关闭或删除证明。Cluster 的引擎空闲
+属于宿主即将失去：静默代次按空闲关闭，仍有持有者（含 Vault 专用宿主）时改按宿主丢失强制
+收尾，不能报告为空闲成功；销毁回调无法返回错误，但保留未确认结局并记录最小阻断信息。
+
 ## 4. 输入、流和故障语义
 
 ### 受理与执行必须由同一会话负责

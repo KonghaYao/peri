@@ -1,4 +1,4 @@
-//! Swarm 65 P4 slice D：Mini 空闲退役、身份恢复与关闭中的订阅。
+//! Swarm 65 P4：Mini 空闲退役、身份恢复与关闭中的订阅。
 //!
 //! 这里用真实的进程内 ACP 宿主和模型 stub，装配与 `assemble_mini` 等价的目录：
 //! `SessionFactory::per_activation`、`LocalSessionDirectory::with_idle` 与一个

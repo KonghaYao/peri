@@ -6,8 +6,8 @@
 //! 只关闭调用方已确认无 turn 的代次，进程退出才做 `host_exited` 结算。
 //!
 //! 目录负责把条目翻到 `Closing` 并在成功后按代次移除；本模块只做执行者侧的
-//! 排空与停止证明，因此同一套规则可以同时服务 Mini 的空闲退役（slice D）与
-//! Cluster 的 `on_sleep`/`on_destroy`（slice C2）。
+//! 排空与停止证明，因此同一套规则可以同时服务 Mini 的空闲退役与 Cluster 的
+//! `on_sleep`/`on_destroy`。
 
 use std::time::Duration;
 
@@ -17,6 +17,10 @@ use super::activity::ActivityKind;
 use super::*;
 
 pub(crate) use super::local::CloseReason as RetirementReason;
+
+/// 引擎回调确认停止的宽限；Rivet 自己的 sleep grace 另计。
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+const ENGINE_RETIRE_GRACE: Duration = Duration::from_secs(5);
 
 /// 退役的全部阻断依据；全零才允许 `Idle` 关闭。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -257,6 +261,142 @@ impl AcpSwarmService {
             RetirementReason::Delete => self.close_delete(logical_id).await,
             RetirementReason::ProcessExit | RetirementReason::HostLost => {
                 Ok(self.close_process_exit(logical_id, grace).await)
+            }
+        }
+    }
+
+    /// Close this generation for an engine idle-sleep callback (`on_sleep`).
+    ///
+    /// Only a confirmed stop is a clean sleep. The shared idle rule closes a
+    /// quiescent generation and deliberately leaves Vault hosts and any holder
+    /// to their own paths; once the engine has decided to suspend the actor
+    /// those hosts are being lost, so they are closed with the `HostLost`
+    /// reason instead of keeping a live child behind.
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
+    pub(crate) async fn retire_for_engine_sleep(&self) -> Result<(), SwarmError> {
+        self.retire_vault_hosts();
+        let Some(logical_id) = self.close_target_id() else {
+            // The engine callback always owns a key; a standalone executor has
+            // no generation left to close.
+            return Ok(());
+        };
+        let outcome = match self
+            .close_generation(&logical_id, RetirementReason::Idle, ENGINE_RETIRE_GRACE)
+            .await
+        {
+            Ok(RetirementOutcome::Blocked(blockers)) => {
+                tracing::warn!(
+                    logical_id = logical_id.as_str(),
+                    blockers = %blockers.describe(),
+                    "swarm actor sleep found holders; closing the host as lost"
+                );
+                self.close_generation(&logical_id, RetirementReason::HostLost, ENGINE_RETIRE_GRACE)
+                    .await?
+            }
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // The engine is already suspending the actor; an unreadable
+                // blocker set must not leave a live child behind. The forced
+                // close is logged as a loss, never as a clean idle retirement.
+                tracing::error!(
+                    logical_id = logical_id.as_str(),
+                    error = %error,
+                    "swarm actor sleep could not verify idle blockers; closing the host as lost"
+                );
+                self.close_generation(&logical_id, RetirementReason::HostLost, ENGINE_RETIRE_GRACE)
+                    .await?
+            }
+        };
+        match &outcome {
+            RetirementOutcome::Retired { reports } => {
+                tracing::info!(
+                    logical_id = logical_id.as_str(),
+                    hosts = reports.len(),
+                    "swarm actor sleeping; live hosts shut down"
+                );
+                Ok(())
+            }
+            RetirementOutcome::StopUnconfirmed { reports, blockers } => {
+                let report = first_incomplete_report(reports).unwrap_or("stop_unconfirmed");
+                tracing::error!(
+                    logical_id = logical_id.as_str(),
+                    report,
+                    blockers = %blockers.describe(),
+                    "swarm actor sleep left a host whose stop was not confirmed"
+                );
+                Err(stop_unconfirmed_error(&logical_id, None, report))
+            }
+            // The forced close above never blocks; keep a failure visible rather
+            // than reporting an unclean sleep as success.
+            RetirementOutcome::Blocked(blockers) => {
+                tracing::error!(
+                    logical_id = logical_id.as_str(),
+                    blockers = %blockers.describe(),
+                    "swarm actor sleep could not close the generation"
+                );
+                Err(stop_unconfirmed_error(&logical_id, None, "blocked"))
+            }
+        }
+    }
+
+    /// Close this generation for an engine destroy callback (`on_destroy`).
+    ///
+    /// The callback cannot return an error, so an unconfirmed stop is recorded
+    /// with its blockers and kept as `StopUnconfirmed`; it must never be
+    /// rewritten as a successful retire.
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
+    pub(crate) async fn retire_for_engine_destroy(&self) -> RetirementOutcome {
+        self.retire_vault_hosts();
+        let Some(logical_id) = self.close_target_id() else {
+            let reports = self.shutdown_vault_hosts().await;
+            return if reports_complete(&reports) {
+                RetirementOutcome::Retired { reports }
+            } else {
+                RetirementOutcome::StopUnconfirmed {
+                    reports,
+                    blockers: RetirementBlockers::default(),
+                }
+            };
+        };
+        match self
+            .close_generation(&logical_id, RetirementReason::HostLost, ENGINE_RETIRE_GRACE)
+            .await
+        {
+            Ok(outcome) => {
+                match &outcome {
+                    RetirementOutcome::Retired { reports } => tracing::info!(
+                        logical_id = logical_id.as_str(),
+                        hosts = reports.len(),
+                        "swarm actor destroyed; live hosts shut down"
+                    ),
+                    RetirementOutcome::StopUnconfirmed { reports, blockers } => {
+                        tracing::error!(
+                            logical_id = logical_id.as_str(),
+                            report = first_incomplete_report(reports).unwrap_or("stop_unconfirmed"),
+                            blockers = %blockers.describe(),
+                            "swarm actor destroyed with a host whose stop was not confirmed"
+                        );
+                    }
+                    RetirementOutcome::Blocked(blockers) => tracing::error!(
+                        logical_id = logical_id.as_str(),
+                        blockers = %blockers.describe(),
+                        "swarm actor destroy was unexpectedly blocked"
+                    ),
+                }
+                outcome
+            }
+            Err(error) => {
+                // `HostLost` closes without a fallible store read; if that ever
+                // changes, keep the failure visible instead of a clean destroy.
+                tracing::error!(
+                    logical_id = logical_id.as_str(),
+                    error = %error,
+                    "swarm actor destroy could not close the generation"
+                );
+                RetirementOutcome::StopUnconfirmed {
+                    reports: Vec::new(),
+                    blockers: RetirementBlockers::default(),
+                }
             }
         }
     }

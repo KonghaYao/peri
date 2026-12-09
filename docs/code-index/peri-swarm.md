@@ -1,6 +1,6 @@
 # peri-swarm 代码索引
 
-更新：2026-12-07
+更新：2026-12-08
 
 `peri-swarm` 是 HTTP 网关 + 进程内 ACP 宿主。会话与事件路由依赖 `SwarmService` 端口，
 替换执行实现不改变这些路径的 HTTP 契约；注册表路由（保存 Agent、模板、自动化）还依赖
@@ -16,7 +16,7 @@
 | --- | --- |
 | `peri-swarm/src/main.rs`（进程入口；`--mini`、`vault-rekey`、`vault-drain`） | [`peri-swarm/src/bootstrap.rs`](../../peri-swarm/src/bootstrap.rs) |
 | `peri-swarm/src/bootstrap.rs`（`BootstrapConfig::from_env`、`run`、`run_mini`、共享进程生命周期、必要任务监督、Mini 进程锁与 profile 槽投影） | [`peri-swarm/src/bootstrap/launch.rs`](../../peri-swarm/src/bootstrap/launch.rs)、[`peri-swarm/src/bootstrap/supervise.rs`](../../peri-swarm/src/bootstrap/supervise.rs)、[`peri-swarm/src/bootstrap/tasks.rs`](../../peri-swarm/src/bootstrap/tasks.rs)、[`peri-swarm/src/bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs)、[`peri-swarm/src/bootstrap/stores.rs`](../../peri-swarm/src/bootstrap/stores.rs)、[`peri-swarm/src/bootstrap/mini.rs`](../../peri-swarm/src/bootstrap/mini.rs)、[`peri-swarm/src/bootstrap/profile_slots.rs`](../../peri-swarm/src/bootstrap/profile_slots.rs) |
-| `peri-swarm/src/config.rs`（`SwarmConfig::from_env`、bind/鉴权/SSE 心跳/沙箱开关） | [`peri-swarm/src/config.rs`](../../peri-swarm/src/config.rs)、[`peri-swarm/src/config_vaults.rs`](../../peri-swarm/src/config_vaults.rs)、[`peri-swarm/src/config_automations.rs`](../../peri-swarm/src/config_automations.rs) |
+| `peri-swarm/src/config.rs`（`SwarmConfig::from_env`、bind/鉴权/SSE 心跳/沙箱开关；Mini 空闲秒数 `PERI_SWARM_SESSION_IDLE_SECS`，默认 300，`0` 关闭） | [`peri-swarm/src/config.rs`](../../peri-swarm/src/config.rs)、[`peri-swarm/src/config_vaults.rs`](../../peri-swarm/src/config_vaults.rs)、[`peri-swarm/src/config_automations.rs`](../../peri-swarm/src/config_automations.rs) |
 | `peri-swarm/src/bootstrap_vaults.rs`（Vault 维护子命令与网关 TLS 包装） | [`peri-swarm/src/bootstrap_vaults/tls.rs`](../../peri-swarm/src/bootstrap_vaults/tls.rs) |
 | `peri-swarm/src/lib.rs`（公共重导出与 feature 边界） | [`peri-swarm/src/lib.rs`](../../peri-swarm/src/lib.rs) |
 
@@ -87,9 +87,12 @@
 | 控制归属：`TurnGate` 的准入/steer 锁、运行 slot、取消目标绑定与未启动 turn 的取消；旧目标的控制命令不命中新 turn | [`peri-swarm/src/actor/service/control.rs`](../../peri-swarm/src/actor/service/control.rs) |
 | 每会话 SSE 订阅：通道代次与结束信号（删除/宿主替换/休眠明确 `gap` + EOF）、每会话活动订阅预算（默认 32，超限 503 `subscription_budget_exhausted`）、可失败预订阅与游标回放 | [`peri-swarm/src/actor/service/subscription.rs`](../../peri-swarm/src/actor/service/subscription.rs) |
 | 传输无关的事件拼接：backlog/live 按持久 `seq` 去重、单次 `gap`、heartbeat 只报告 tail；actor 内层与公开 SSE 共用 | [`peri-swarm/src/stream.rs`](../../peri-swarm/src/stream.rs) |
-| Mini 按键目录与执行者工厂（`LocalSessionDirectory` 短锁查找/发布，`SessionFactory` 决定共享范围） | [`peri-swarm/src/actor/service/directory.rs`](../../peri-swarm/src/actor/service/directory.rs)、[`peri-swarm/src/actor/service/factory.rs`](../../peri-swarm/src/actor/service/factory.rs) |
+| Mini 按键目录与执行者工厂（`LocalSessionDirectory` 短锁查找/发布，`SessionFactory` 决定共享范围；`with_idle` 装配空闲调度器，`stats` 暴露 live/retiring/stop_unconfirmed/armed_deadlines） | [`peri-swarm/src/actor/service/directory.rs`](../../peri-swarm/src/actor/service/directory.rs)、[`peri-swarm/src/actor/service/factory.rs`](../../peri-swarm/src/actor/service/factory.rs) |
+| Mini 本机调度状态（`local/`）：按键代次与命令租约、单飞初始化（共享成功/失败/panic/超时）、FIFO 有界准入、单调时间空闲堆与旧代复核 | [`peri-swarm/src/actor/service/local/mod.rs`](../../peri-swarm/src/actor/service/local/mod.rs)、[`peri-swarm/src/actor/service/local/entry.rs`](../../peri-swarm/src/actor/service/local/entry.rs)、[`peri-swarm/src/actor/service/local/init.rs`](../../peri-swarm/src/actor/service/local/init.rs)、[`peri-swarm/src/actor/service/local/idle.rs`](../../peri-swarm/src/actor/service/local/idle.rs)、[`peri-swarm/src/actor/service/local/admission.rs`](../../peri-swarm/src/actor/service/local/admission.rs) |
+| 共享退役规则：`RetirementBlockers` 的阻断矩阵、`RetirementOutcome`（`Retired`/`Blocked`/`StopUnconfirmed`）、四种关闭原因、停止证明完整性；Mini 空闲/删除/进程退出与 Cluster `on_sleep`/`on_destroy` 共用 | [`peri-swarm/src/actor/service/retirement.rs`](../../peri-swarm/src/actor/service/retirement.rs) |
+| 活动凭证：commit/turn/approval/stop-write/subscription 分类计数、释放通知与空闲续期 hook | [`peri-swarm/src/actor/service/activity.rs`](../../peri-swarm/src/actor/service/activity.rs) |
 | Vault 会话装配与会话 owner 对账 | [`peri-swarm/src/actor/service/vault_sessions.rs`](../../peri-swarm/src/actor/service/vault_sessions.rs)、[`peri-swarm/src/actor/vault_host.rs`](../../peri-swarm/src/actor/vault_host.rs) |
-| `actor::swarm`（Rivet actor：`ACTOR_NAME`、key `["agent", logicalId]`；`Submit`/`Create` 只返回受理回执，`RivetHandoff` 在 action reply 后用 `wait_until` 执行 turn；`/events` 由 `ActiveSubscription` 编码内层 SSE） | [`peri-swarm/src/actor/swarm.rs`](../../peri-swarm/src/actor/swarm.rs)、[`peri-swarm/src/actor/swarm/session_actions.rs`](../../peri-swarm/src/actor/swarm/session_actions.rs) |
+| `actor::swarm`（Rivet actor：`ACTOR_NAME`、key `["agent", logicalId]`；`Submit`/`Create` 只返回受理回执，`RivetHandoff` 在 action reply 后用 `wait_until` 执行 turn；`/events` 由 `ActiveSubscription` 编码内层 SSE；`on_sleep`/`on_destroy` 只转发共享退役规则，未确认的停止不报告为成功） | [`peri-swarm/src/actor/swarm.rs`](../../peri-swarm/src/actor/swarm.rs)、[`peri-swarm/src/actor/swarm/session_actions.rs`](../../peri-swarm/src/actor/swarm/session_actions.rs) |
 | ACP 子进程生命周期、`session/new` 参数与 MCP 注入 | [`peri-swarm/src/actor/runtime.rs`](../../peri-swarm/src/actor/runtime.rs)、[`peri-swarm/src/actor/runtime/session_open.rs`](../../peri-swarm/src/actor/runtime/session_open.rs)、[`peri-swarm/src/actor/runtime/host_open.rs`](../../peri-swarm/src/actor/runtime/host_open.rs) |
 | 历史恢复、子线程读取、spawn guard | [`peri-swarm/src/actor/runtime/history.rs`](../../peri-swarm/src/actor/runtime/history.rs)、[`peri-swarm/src/actor/runtime/subagents.rs`](../../peri-swarm/src/actor/runtime/subagents.rs)、[`peri-swarm/src/actor/runtime/spawn_guard.rs`](../../peri-swarm/src/actor/runtime/spawn_guard.rs) |
 | item 日志：追加、审批结算、帧、ingest、steer、turn 投影 | [`peri-swarm/src/actor/reader.rs`](../../peri-swarm/src/actor/reader.rs)、[`peri-swarm/src/actor/reader/append.rs`](../../peri-swarm/src/actor/reader/append.rs)、[`peri-swarm/src/actor/reader/approvals.rs`](../../peri-swarm/src/actor/reader/approvals.rs)、[`peri-swarm/src/actor/reader/frames.rs`](../../peri-swarm/src/actor/reader/frames.rs)、[`peri-swarm/src/actor/reader/ingest.rs`](../../peri-swarm/src/actor/reader/ingest.rs)、[`peri-swarm/src/actor/reader/steer.rs`](../../peri-swarm/src/actor/reader/steer.rs)、[`peri-swarm/src/actor/reader/turns.rs`](../../peri-swarm/src/actor/reader/turns.rs) |
@@ -184,8 +187,10 @@ service/store；`state_store_*`、`rivet_actor_*` 的部分用例与真实 provi
 | `http_vaults_test.rs`、`state_store_vaults_test.rs` | Vault 公开投影、门禁、分页、写只读秘密不入响应 |
 | `http_agents_test.rs`（+ `session_agent.rs`、`no_agents.rs`）、`http_templates_test.rs`、`http_automations_test.rs`（+ `saved_agent.rs`）、`http_route_precedence_test.rs` | 保存 Agent / 模板 / 自动化契约、静态段优先级、405 信封 |
 | `state_store_test.rs`、`state_store_agent_sessions_test.rs`、`state_store_failure_test.rs`、`state_store_none_delete_test.rs` | 双 PostgreSQL 库、保存 Agent 快照跨库重开、失败路径（`#[ignore]`，需 DSN） |
-| `actor_runtime_test.rs`（+ `creation.rs`、`delivery.rs`、`messaging.rs`、`interrupted.rs`、`lifecycle.rs`、`settlement.rs`、`swarm_p3_acceptance_test.rs`、`swarm_p3_host_replacement_test.rs`） | 进程内 ACP 端到端：首轮、追问、steer、取消隔离、重连与分页；`interrupted.rs` 覆盖丢失宿主的同键 tombstone、新键恢复（旧 turn failed、新 turn 执行）、关联 id 与 list/retrieve 活 turn 差异；`lifecycle.rs` 覆盖 202 的 `queued` 预留、单行复用与宿主丢失后的可见性；`settlement.rs` 覆盖 Mini 启动结算上一宿主遗留的 `running`/open turn，以及 `session.error` 对最近一次 failed turn 的投影；P3 子模块覆盖受理提交点、故障矩阵、未启动 turn 的取消与宿主替换时的订阅连续 |
+| `actor_runtime_test.rs`（+ `creation.rs`、`delivery.rs`、`messaging.rs`、`interrupted.rs`、`lifecycle.rs`、`settlement.rs`、`swarm_p3_acceptance_test.rs`、`swarm_p3_host_replacement_test.rs`、`swarm_p4_idle_test.rs`） | 进程内 ACP 端到端：首轮、追问、steer、取消隔离、重连与分页；`interrupted.rs` 覆盖丢失宿主的同键 tombstone、新键恢复（旧 turn failed、新 turn 执行）、关联 id 与 list/retrieve 活 turn 差异；`lifecycle.rs` 覆盖 202 的 `queued` 预留、单行复用与宿主丢失后的可见性；`settlement.rs` 覆盖 Mini 启动结算上一宿主遗留的 `running`/open turn，以及 `session.error` 对最近一次 failed turn 的投影；P3 子模块覆盖受理提交点、故障矩阵、未启动 turn 的取消与宿主替换时的订阅连续；`swarm_p4_idle_test.rs` 覆盖 Mini 空闲退役与再附着 |
 | `swarm_p3_subscription_test.rs`、`swarm_p3_event_contract_test.rs` | 预订阅失败/预算/慢读者/删除与重连；回放+实时拼接、游标固定、gap 原因、未知内层帧透传 |
+| `swarm_p4_idle_test.rs` | Mini 真实 ACP 宿主上的空闲退役：到期后 `entries/live==0`、同一身份重新附着且不重放工具、关闭中订阅以 `gap(host_gone)` 结束；休眠后首轮只新增一次模型调用 |
+| lib `actor/service/local/*_test.rs`、`retirement_test.rs`、`activity_test.rs` | 受控时间下的代次/租约、单飞初始化、FIFO 准入、空闲期限与旧代复核；阻断矩阵、四种关闭原因与停止证明；engine 两种回调的结局投影（未确认睡眠返回错误、销毁保留 `StopUnconfirmed`）；活动凭证分类计数与释放通知 |
 | `rivet_actor_test.rs`（+ `rivet_actor_p3_test.rs`、`rivet_actor_replica_test.rs`、`rivet_actor_idle_turn_test.rs`） | 真实 Rivet engine：actor 路由、副本组 attach、空闲回收；P3 子模块逐一验证 `submit_input` 已移交、预建订阅可读首轮、旧取消不命中新 turn、32 活动订阅后第 33 个被拒 |
 | `openai_compat_test.rs` | Chat Completions 直通：别名、鉴权改写、SSE 字节转发、开关 |
 | `telemetry_test.rs` | OTLP/HTTP 导出到本地 stub collector |
@@ -200,4 +205,5 @@ service/store；`state_store_*`、`rivet_actor_*` 的部分用例与真实 provi
 `PERI_TEST_POSTGRES_URL`；双进程入口由同一测试二进制派生 `process_lock_holder_helper`，
 命令与断言见 [P1b4 验证](../verification/swarm-65-p0-baseline.md) §13。运行命令与范围见
 [testing 标准](../standards/testing.md)。P3 的 engine 逐条结果与未运行项见
-[P3 验收记录](../verification/swarm-65-p3-acceptance-events.md)。
+[P3 验收记录](../verification/swarm-65-p3-acceptance-events.md)。P4 的 lib/it 计数、空闲与退役
+用例及 engine 结果见 [P4 验收记录](../verification/swarm-65-p4-local-scheduling.md)。

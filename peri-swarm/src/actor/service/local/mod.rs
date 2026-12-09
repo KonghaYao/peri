@@ -1,4 +1,4 @@
-//! 按键目录的本机调度状态（P4 slice A 状态机 + slice B 准入）。
+//! 按键目录的本机调度状态：代次、命令租约、单飞初始化、有界准入与空闲期限。
 //!
 //! 目录的每条记录属于一个**代次**：一个 `KeyEntry` 只服务一个执行者，代次在条目
 //! 创建时单调分配、永不复用。命令先取得条目租约再调用执行者；删除先把条目翻到
@@ -56,8 +56,8 @@ pub(crate) const DEFAULT_IDLE_RETRY_MS: u64 = 5_000;
 /// 单键关闭的默认宽限（毫秒）。
 pub(crate) const DEFAULT_RETIRE_GRACE_MS: u64 = 5_000;
 
-/// 条目关闭的原因；`Idle` 由 Mini 的空闲退役使用（slice D），`HostLost` 由
-/// Cluster 的宿主丢失回调使用（slice C2）。
+/// 条目关闭的原因；`Idle` 由 Mini 的空闲退役使用，`HostLost` 由 Cluster 的
+/// 宿主丢失回调使用。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CloseReason {
     Idle,

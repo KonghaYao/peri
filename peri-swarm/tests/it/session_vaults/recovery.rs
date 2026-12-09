@@ -171,7 +171,7 @@ async fn retired_owner_cannot_start_after_prepare_completes() {
     fixture.actor.retire_vault_hosts();
     let shutdown = fixture.actor.shutdown_all();
     tokio::pin!(shutdown);
-    // Poll 一次确定退役已置位，关停正在等待在途 create 交回 attach_lock。
+    // Poll 一次确定退役已置位，关停正在等待在途 create 交回 structure 锁。
     assert!(futures::poll!(&mut shutdown).is_pending());
     gate.resume();
     assert_eq!(

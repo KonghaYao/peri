@@ -10,12 +10,15 @@ use std::time::Duration;
 use peri_acp::transport::mpsc::{mpsc_transport_pair, MpscServerTransport};
 use serde_json::{json, Value};
 
-use super::retirement::{RetirementBlockers, RetirementOutcome, RetirementReason};
+use super::retirement::{
+    first_incomplete_report, RetirementBlockers, RetirementOutcome, RetirementReason,
+};
 use super::*;
 use crate::actor::reader::ItemLog;
 use crate::actor::runtime::AcpChild;
 use crate::domain::{
-    EnvironmentRef, InputKind, InputMode, InputSubmission, LogicalId, McpToolSpec, SessionState,
+    EnvironmentRef, ErrorCode, InputKind, InputMode, InputSubmission, LogicalId, McpToolSpec,
+    SessionState,
 };
 use crate::service::SessionCommands;
 use crate::store::{MemorySwarmStore, SwarmSessionRow, SwarmStore};
@@ -331,4 +334,57 @@ async fn a_vault_generation_is_never_closed_by_the_ordinary_path() {
         other => panic!("expected the Vault routing to refuse, got {other:?}"),
     }
     assert!(fixture.service.is_live(&logical_id()));
+}
+
+/// The engine sleep callback must not report an unconfirmed stop as success.
+#[tokio::test]
+async fn an_unconfirmed_engine_sleep_stop_is_an_error() {
+    let fixture = fixture(false, false, false, Vec::new()).await;
+    let error = fixture
+        .service
+        .retire_for_engine_sleep()
+        .await
+        .expect_err("an unconfirmed stop must not report a clean sleep");
+    assert_eq!(error.code(), ErrorCode::UpstreamUnavailable);
+    assert_eq!(
+        error.details()["operation"],
+        json!("local_stop_unconfirmed")
+    );
+    assert!(!fixture.service.is_live(&logical_id()));
+}
+
+#[tokio::test]
+async fn a_confirmed_engine_sleep_stop_closes_the_host() {
+    let fixture = fixture(true, false, false, Vec::new()).await;
+    fixture
+        .service
+        .retire_for_engine_sleep()
+        .await
+        .expect("confirmed stop");
+    assert!(!fixture.service.is_live(&logical_id()));
+}
+
+/// The idle rule leaves a Vault host to its dedicated proof, but the engine is
+/// already suspending the actor: the callback closes it as a lost host.
+#[tokio::test]
+async fn a_vault_engine_sleep_falls_back_to_host_loss() {
+    let fixture = fixture(true, true, false, Vec::new()).await;
+    fixture
+        .service
+        .retire_for_engine_sleep()
+        .await
+        .expect("the forced close confirms the stop");
+    assert!(!fixture.service.is_live(&logical_id()));
+}
+
+#[tokio::test]
+async fn an_unconfirmed_engine_destroy_keeps_the_unconfirmed_outcome() {
+    let fixture = fixture(false, false, false, Vec::new()).await;
+    match fixture.service.retire_for_engine_destroy().await {
+        RetirementOutcome::StopUnconfirmed { reports, .. } => {
+            assert_eq!(first_incomplete_report(&reports), Some("incomplete"));
+        }
+        other => panic!("destroy must keep the unconfirmed outcome, got {other:?}"),
+    }
+    assert!(!fixture.service.is_live(&logical_id()));
 }
