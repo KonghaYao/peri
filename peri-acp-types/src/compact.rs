@@ -242,27 +242,47 @@ pub fn extract_skill_recovery_sections(messages: &[BaseMessage]) -> SkillRecover
         if !is_continuation_hint(&content) {
             continue;
         }
-        let mut section = RecoverySection::Active;
+        let mut section = RecoverySection::Outside;
         for line in content.lines() {
             let lowered = line.to_ascii_lowercase();
-            if lowered.contains("recovery resources") {
+            let heading = line.trim_start().starts_with('#');
+            if heading && lowered.contains("recovery resources") {
                 section = RecoverySection::Active;
                 continue;
             }
-            if lowered.contains("historical skills") {
+            if heading && lowered.contains("historical skills") {
                 section = RecoverySection::Historical;
                 continue;
             }
-            let mut names = skill_tool_names_in_line(line);
-            if names.is_empty() {
-                if let Some(name) = bullet_name(line) {
-                    names.push(name);
+            let tool_names = skill_tool_names_in_line(line);
+            let bullet = if tool_names.is_empty() {
+                bullet_name(line)
+            } else {
+                None
+            };
+            match section {
+                RecoverySection::Active => {
+                    for name in tool_names {
+                        push_unique(&mut sections.active, &name);
+                    }
+                    if let Some(name) = bullet {
+                        push_unique(&mut sections.active, &name);
+                    }
                 }
-            }
-            for name in names {
-                match section {
-                    RecoverySection::Active => push_unique(&mut sections.active, &name),
-                    RecoverySection::Historical => push_unique(&mut sections.historical, &name),
+                RecoverySection::Historical => {
+                    for name in tool_names {
+                        push_unique(&mut sections.historical, &name);
+                    }
+                    if let Some(name) = bullet {
+                        push_unique(&mut sections.historical, &name);
+                    }
+                }
+                // Legacy summaries only carried the explicit SkillTool form;
+                // ordinary task bullets outside a recovery section are not skills.
+                RecoverySection::Outside => {
+                    for name in tool_names {
+                        push_unique(&mut sections.active, &name);
+                    }
                 }
             }
         }
@@ -274,6 +294,7 @@ pub fn extract_skill_recovery_sections(messages: &[BaseMessage]) -> SkillRecover
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecoverySection {
+    Outside,
     Active,
     Historical,
 }

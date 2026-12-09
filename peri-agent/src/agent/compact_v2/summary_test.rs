@@ -371,7 +371,10 @@ fn skill_recovery_recognizes_plain_names_and_leaves_empty_summaries_alone() {
         super::ensure_skill_recovery(summary.clone(), &["multitask".to_owned()], &[]),
         summary
     );
-    assert!(!super::mentions_skill("see multitask-extra", "multitask"));
+    assert!(!super::mentions_active_skill(
+        "see multitask-extra",
+        "multitask"
+    ));
     let untouched = "no skills here".to_owned();
     assert_eq!(
         super::ensure_skill_recovery(untouched.clone(), &[], &[]),
@@ -434,7 +437,7 @@ fn prose_backtick_does_not_suppress_active_recovery() {
     assert!(out.contains("SkillTool(\"alpha\")"), "{out}");
 
     let bullet = super::ensure_skill_recovery(
-        "- `alpha` — active in this session".to_owned(),
+        "## Recovery resources\n- `alpha` — active in this session".to_owned(),
         &["alpha".to_owned()],
         &[],
     );
@@ -479,4 +482,30 @@ fn prior_active_recovery_survives_a_second_full() {
     );
     assert!(second.contains("`beta`"), "{second}");
     assert!(!second.contains("SkillTool(\"beta\")"), "{second}");
+}
+
+#[test]
+fn active_skill_listed_under_historical_still_gets_reload() {
+    let out = super::ensure_skill_recovery(
+        "## Historical skills (inventory only)\n- `alpha`".to_owned(),
+        &["alpha".to_owned()],
+        &[],
+    );
+    assert!(
+        out.contains("## Recovery resources (hard guarantee)"),
+        "{out}"
+    );
+    assert!(out.contains("SkillTool(\"alpha\")"), "{out}");
+}
+
+#[test]
+fn ordinary_task_bullets_are_not_active_skills() {
+    use peri_acp_types::messages::BaseMessage;
+    let prior = BaseMessage::human(format!(
+        "{}\n\n## Next steps\n- alpha\n- beta",
+        peri_acp_types::compact::CONTINUATION_HINT
+    ));
+    let sections = crate::agent::compact_v2::full::extract_skill_recovery_sections(&[prior]);
+    assert!(sections.active.is_empty(), "{sections:?}");
+    assert!(sections.historical.is_empty(), "{sections:?}");
 }

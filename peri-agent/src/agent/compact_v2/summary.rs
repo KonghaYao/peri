@@ -231,12 +231,13 @@ pub(super) fn ensure_skill_recovery(
 ) -> String {
     let missing_active: Vec<&String> = active
         .iter()
-        .filter(|name| !mentions_skill(&summary, name))
+        .filter(|name| !mentions_active_skill(&summary, name))
         .collect();
     let missing_historical: Vec<&String> = historical
         .iter()
         .filter(|name| {
-            !active.iter().any(|active| active == *name) && !mentions_skill(&summary, name)
+            !active.iter().any(|active| active == *name)
+                && !mentions_historical_skill(&summary, name)
         })
         .collect();
     if missing_active.is_empty() && missing_historical.is_empty() {
@@ -269,27 +270,65 @@ pub(super) fn ensure_skill_recovery(
     summary
 }
 
-fn mentions_skill(summary: &str, name: &str) -> bool {
+fn mentions_active_skill(summary: &str, name: &str) -> bool {
     if summary.contains(&format!("SkillTool(\"{name}\")")) {
         return true;
     }
-    summary.lines().any(|raw| {
+    let mut in_active = false;
+    for raw in summary.lines() {
         let line = raw.trim();
-        let bullet = line
-            .strip_prefix("- ")
-            .or_else(|| line.strip_prefix("* "))
-            .is_some_and(|item| {
-                let item = item.trim().trim_start_matches('`');
-                let head = item.split_whitespace().next().unwrap_or("");
-                let head = head.trim_end_matches('`').trim_end_matches(':');
-                head == name
-                    || item.starts_with(&format!("{name} "))
-                    || item.starts_with(&format!("{name} —"))
-            });
-        bullet
-            || line.contains(&format!("reload {name}"))
-            || line.contains(&format!("reload `{name}`"))
-    })
+        let lowered = line.to_ascii_lowercase();
+        let heading = line.starts_with('#');
+        if heading && lowered.contains("recovery resources") {
+            in_active = true;
+            continue;
+        }
+        if heading && lowered.contains("historical skills") {
+            in_active = false;
+            continue;
+        }
+        if line.contains(&format!("reload {name}")) || line.contains(&format!("reload `{name}`")) {
+            return true;
+        }
+        if in_active && bullet_mentions(line, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mentions_historical_skill(summary: &str, name: &str) -> bool {
+    let mut in_historical = false;
+    for raw in summary.lines() {
+        let line = raw.trim();
+        let lowered = line.to_ascii_lowercase();
+        let heading = line.starts_with('#');
+        if heading && lowered.contains("historical skills") {
+            in_historical = true;
+            continue;
+        }
+        if heading && lowered.contains("recovery resources") {
+            in_historical = false;
+            continue;
+        }
+        if in_historical && bullet_mentions(line, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn bullet_mentions(line: &str, name: &str) -> bool {
+    line.strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .is_some_and(|item| {
+            let item = item.trim().trim_start_matches('`');
+            let head = item.split_whitespace().next().unwrap_or("");
+            let head = head.trim_end_matches('`').trim_end_matches(':');
+            head == name
+                || item.starts_with(&format!("{name} "))
+                || item.starts_with(&format!("{name} —"))
+        })
 }
 
 #[cfg(test)]
