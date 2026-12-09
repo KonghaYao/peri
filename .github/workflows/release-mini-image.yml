@@ -89,7 +89,10 @@ jobs:
                     - image: peri-sandbox-mini
                       arch: amd64
                       platform: linux/amd64
-                      runner: ubuntu-latest
+                      # ubuntu-latest moved to 26.04, whose userns policy
+                      # rejects apply-seccomp under the documented container
+                      # flags; pin the smoke to the arm64 runner's 24.04 line.
+                      runner: ubuntu-24.04
                       dockerfile: deploy/images/Dockerfile
                       target: peri-sandbox
                     - image: peri-sandbox-mini
