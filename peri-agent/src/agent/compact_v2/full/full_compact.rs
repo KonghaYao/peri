@@ -245,18 +245,30 @@ pub(in crate::agent::compact_v2) async fn full_compact_inner_with_hard_memory(
         "No conversation history to compact.".to_owned()
     };
     // 硬保证：摘要提示词要求 Recovery resources，但模型可能漏写某个 skill。
-    // 从整条 transcript（含已 excluded 的历史）聚合激活标记与 SkillTool 调用，
-    // 补齐缺失项，让恢复不依赖摘要质量或 micro 投影；ensure_skill_recovery 幂等。
+    // active 来自当前可见上下文（激活标记 + SkillTool 调用），作为重载义务；
+    // historical 来自整条 transcript 与上一份 continuation 摘要，只作为清单，
+    // 不把显式结束的 mode 变成重载指令。ensure_skill_recovery 幂等。
     let skill_messages: Vec<BaseMessage> = transcript
         .entries()
         .iter()
         .filter_map(|entry| entry.as_message().cloned())
         .collect();
-    let skills = super::summary::merged_skill_names(
-        super::extract_skill_names(&skill_messages),
-        super::extract_skill_tool_names(&skill_messages),
+    let active = super::summary::merged_skill_names(
+        super::extract_skill_names(&visible),
+        super::extract_skill_tool_names(&visible),
     );
-    let summary = super::summary::ensure_skill_recovery(summary, &skills);
+    let historical = super::summary::merged_skill_names(
+        super::summary::merged_skill_names(
+            super::extract_skill_names(&skill_messages),
+            super::extract_skill_tool_names(&skill_messages),
+        ),
+        super::extract_skill_names_from_summaries(&skill_messages),
+    );
+    let historical: Vec<String> = historical
+        .into_iter()
+        .filter(|name| !active.contains(name))
+        .collect();
+    let summary = super::summary::ensure_skill_recovery(summary, &active, &historical);
 
     if !archive_roots.is_empty() {
         flag_updates.push((

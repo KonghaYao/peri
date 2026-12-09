@@ -198,13 +198,44 @@ pub fn extract_skill_tool_names(messages: &[BaseMessage]) -> Vec<String> {
             else {
                 continue;
             };
-            let name = name.trim();
-            if !name.is_empty() && !skills.iter().any(|existing| existing == name) {
-                skills.push(name.to_owned());
-            }
+            push_unique(&mut skills, name);
         }
     }
     skills
+}
+
+/// 从早期 continuation 摘要的 `SkillTool("name")` 恢复 skill 清单。
+///
+/// Full 提交后原始 `SkillTool` 调用会被 shrink 掉，后续 compact 只能从摘要
+/// 文本里继承这份历史清单；否则第二次 Full 会把它们遗忘。
+pub fn extract_skill_names_from_summaries(messages: &[BaseMessage]) -> Vec<String> {
+    let mut skills = Vec::new();
+    for msg in messages {
+        let BaseMessage::Human { .. } = msg else {
+            continue;
+        };
+        let content = msg.content();
+        if !is_continuation_hint(&content) {
+            continue;
+        }
+        let mut rest = content.as_str();
+        while let Some(start) = rest.find("SkillTool(\"") {
+            let after = &rest[start + "SkillTool(\"".len()..];
+            let Some(end) = after.find('"') else {
+                break;
+            };
+            push_unique(&mut skills, &after[..end]);
+            rest = &after[end + 1..];
+        }
+    }
+    skills
+}
+
+fn push_unique(skills: &mut Vec<String>, name: &str) {
+    let name = name.trim();
+    if !name.is_empty() && !skills.iter().any(|existing| existing == name) {
+        skills.push(name.to_owned());
+    }
 }
 
 // ─── CompactConfig（自 peri-agent 迁入；`peri-agent::agent::compact_v2::config`

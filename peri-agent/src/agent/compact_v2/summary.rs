@@ -219,41 +219,72 @@ pub(super) fn merged_skill_names(
     names
 }
 
-/// Ensure the compact message lists every skill seen in the visible context.
+/// Ensure the compact message carries the skill inventory.
 ///
-/// The summary prompt asks for a Recovery resources section, but the model can
-/// omit a line. Append only the missing names so recovery does not depend on
-/// summary quality; the appended list is idempotent and names the reload call.
-pub(super) fn ensure_skill_recovery(mut summary: String, skills: &[String]) -> String {
-    let missing: Vec<&String> = skills
+/// `active` names become a reload obligation; `historical` names are listed as
+/// inventory only, so an explicitly ended mode is not turned into a reload
+/// instruction. Both lists are idempotent against the summary text.
+pub(super) fn ensure_skill_recovery(
+    mut summary: String,
+    active: &[String],
+    historical: &[String],
+) -> String {
+    let missing_active: Vec<&String> = active
         .iter()
         .filter(|name| !mentions_skill(&summary, name))
         .collect();
-    if missing.is_empty() {
+    let missing_historical: Vec<&String> = historical
+        .iter()
+        .filter(|name| {
+            !active.iter().any(|active| active == *name) && !mentions_skill(&summary, name)
+        })
+        .collect();
+    if missing_active.is_empty() && missing_historical.is_empty() {
         return summary;
     }
-    summary.push_str("\n\n## Recovery resources (hard guarantee)\n");
-    summary.push_str(
-        "The following skills were used in this session. Their bodies may be archived; \
-         reload each by exact canonical name in the current environment before dependent work.\n",
-    );
-    for name in missing {
-        summary.push_str("- `SkillTool(\"");
-        summary.push_str(name);
-        summary.push_str("\")`\n");
+    if !missing_active.is_empty() {
+        summary.push_str("\n\n## Recovery resources (hard guarantee)\n");
+        summary.push_str(
+            "Skills still active in this session. Reload each by exact canonical name in the \
+             current environment before dependent work; a reloaded body is authoritative.\n",
+        );
+        for name in missing_active {
+            summary.push_str("- `SkillTool(\"");
+            summary.push_str(name);
+            summary.push_str("\")`\n");
+        }
+    }
+    if !missing_historical.is_empty() {
+        summary.push_str("\n\n## Historical skills (inventory only)\n");
+        summary.push_str(
+            "Skills used earlier in this session. Do not reload an explicitly ended mode; \
+             reload only if the mode is still active.\n",
+        );
+        for name in missing_historical {
+            summary.push_str("- `");
+            summary.push_str(name);
+            summary.push_str("`\n");
+        }
     }
     summary
 }
 
 fn mentions_skill(summary: &str, name: &str) -> bool {
-    if summary.contains(&format!("SkillTool(\"{name}\")")) {
+    if summary.contains(&format!("SkillTool(\"{name}\")")) || summary.contains(&format!("`{name}`"))
+    {
         return true;
     }
-    let is_name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | ':' | '.');
-    summary.match_indices(name).any(|(start, _)| {
-        let before = summary[..start].chars().next_back();
-        let after = summary[start + name.len()..].chars().next();
-        !before.is_some_and(is_name_char) && !after.is_some_and(is_name_char)
+    summary.lines().any(|raw| {
+        let line = raw.trim();
+        if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            if item == name
+                || item.starts_with(&format!("{name} "))
+                || item.starts_with(&format!("{name} —"))
+            {
+                return true;
+            }
+        }
+        line.contains(&format!("reload {name}")) || line.contains(&format!("reload `{name}`"))
     })
 }
 
