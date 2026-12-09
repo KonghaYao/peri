@@ -163,13 +163,79 @@ pub fn extract_skill_names(messages: &[BaseMessage]) -> Vec<String> {
     for msg in messages {
         let content = msg.content();
         if let Some(rest) = content.strip_prefix("[激活的 Skill 指令: ") {
-            let name = rest.lines().next().unwrap_or("");
+            // The canonical activation header closes with `]`; strip it so the
+            // recovery list carries the reloadable name, not the marker syntax.
+            let name = rest
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(']')
+                .trim();
             if !name.is_empty() {
                 skills.push(name.to_string());
             }
         }
     }
     skills
+}
+
+/// 从 `SkillTool` 调用中提取 skill 名（去重，保持首次出现顺序）。
+///
+/// 激活标记覆盖预加载/用户显式激活的 skill；本函数覆盖模型在对话中主动
+/// 通过 `SkillTool(skill_name)` 加载的 skill。两者合并后才能保证 compact
+/// 后的恢复清单不依赖摘要模型是否记得每一行。
+pub fn extract_skill_tool_names(messages: &[BaseMessage]) -> Vec<String> {
+    let mut skills = Vec::new();
+    for msg in messages {
+        for call in msg.tool_calls() {
+            if call.name != "SkillTool" {
+                continue;
+            }
+            let Some(name) = call
+                .arguments
+                .get("skill_name")
+                .and_then(|value| value.as_str())
+            else {
+                continue;
+            };
+            push_unique(&mut skills, name);
+        }
+    }
+    skills
+}
+
+/// 从早期 continuation 摘要的 `SkillTool("name")` 恢复 skill 清单。
+///
+/// Full 提交后原始 `SkillTool` 调用会被 shrink 掉，后续 compact 只能从摘要
+/// 文本里继承这份历史清单；否则第二次 Full 会把它们遗忘。
+pub fn extract_skill_names_from_summaries(messages: &[BaseMessage]) -> Vec<String> {
+    let mut skills = Vec::new();
+    for msg in messages {
+        let BaseMessage::Human { .. } = msg else {
+            continue;
+        };
+        let content = msg.content();
+        if !is_continuation_hint(&content) {
+            continue;
+        }
+        let mut rest = content.as_str();
+        while let Some(start) = rest.find("SkillTool(\"") {
+            let after = &rest[start + "SkillTool(\"".len()..];
+            let Some(end) = after.find('"') else {
+                break;
+            };
+            push_unique(&mut skills, &after[..end]);
+            rest = &after[end + 1..];
+        }
+    }
+    skills
+}
+
+fn push_unique(skills: &mut Vec<String>, name: &str) {
+    let name = name.trim();
+    if !name.is_empty() && !skills.iter().any(|existing| existing == name) {
+        skills.push(name.to_owned());
+    }
 }
 
 // ─── CompactConfig（自 peri-agent 迁入；`peri-agent::agent::compact_v2::config`
