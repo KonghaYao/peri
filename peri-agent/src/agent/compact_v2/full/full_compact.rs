@@ -253,16 +253,20 @@ pub(in crate::agent::compact_v2) async fn full_compact_inner_with_hard_memory(
         .iter()
         .filter_map(|entry| entry.as_message().cloned())
         .collect();
+    let prior = super::extract_skill_recovery_sections(&skill_messages);
     let active = super::summary::merged_skill_names(
-        super::extract_skill_names(&visible),
-        super::extract_skill_tool_names(&visible),
+        super::summary::merged_skill_names(
+            super::extract_skill_names(&visible),
+            super::extract_skill_tool_names(&visible),
+        ),
+        prior.active,
     );
     let historical = super::summary::merged_skill_names(
         super::summary::merged_skill_names(
             super::extract_skill_names(&skill_messages),
             super::extract_skill_tool_names(&skill_messages),
         ),
-        super::extract_skill_names_from_summaries(&skill_messages),
+        prior.historical,
     );
     let historical: Vec<String> = historical
         .into_iter()

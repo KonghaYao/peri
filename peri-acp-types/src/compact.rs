@@ -209,7 +209,31 @@ pub fn extract_skill_tool_names(messages: &[BaseMessage]) -> Vec<String> {
 /// Full 提交后原始 `SkillTool` 调用会被 shrink 掉，后续 compact 只能从摘要
 /// 文本里继承这份历史清单；否则第二次 Full 会把它们遗忘。
 pub fn extract_skill_names_from_summaries(messages: &[BaseMessage]) -> Vec<String> {
-    let mut skills = Vec::new();
+    let sections = extract_skill_recovery_sections(messages);
+    let mut skills = sections.active;
+    for name in sections.historical {
+        push_unique(&mut skills, &name);
+    }
+    skills
+}
+
+/// Skill names carried by earlier continuation summaries, split by section.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SkillRecoverySections {
+    /// Recovery resources: still-active reload obligations.
+    pub active: Vec<String>,
+    /// Historical skills: inventory only, not reload obligations.
+    pub historical: Vec<String>,
+}
+
+/// Parse the recovery sections of earlier continuation summaries.
+///
+/// A prior "Recovery resources" line is an active obligation even after the
+/// original activation messages were archived; "Historical skills" stays
+/// inventory. `SkillTool("...")` outside a heading defaults to active so older
+/// summaries (which used that form) keep their obligation.
+pub fn extract_skill_recovery_sections(messages: &[BaseMessage]) -> SkillRecoverySections {
+    let mut sections = SkillRecoverySections::default();
     for msg in messages {
         let BaseMessage::Human { .. } = msg else {
             continue;
@@ -218,17 +242,65 @@ pub fn extract_skill_names_from_summaries(messages: &[BaseMessage]) -> Vec<Strin
         if !is_continuation_hint(&content) {
             continue;
         }
-        let mut rest = content.as_str();
-        while let Some(start) = rest.find("SkillTool(\"") {
-            let after = &rest[start + "SkillTool(\"".len()..];
-            let Some(end) = after.find('"') else {
-                break;
-            };
-            push_unique(&mut skills, &after[..end]);
-            rest = &after[end + 1..];
+        let mut section = RecoverySection::Active;
+        for line in content.lines() {
+            let lowered = line.to_ascii_lowercase();
+            if lowered.contains("recovery resources") {
+                section = RecoverySection::Active;
+                continue;
+            }
+            if lowered.contains("historical skills") {
+                section = RecoverySection::Historical;
+                continue;
+            }
+            let mut names = skill_tool_names_in_line(line);
+            if names.is_empty() {
+                if let Some(name) = bullet_name(line) {
+                    names.push(name);
+                }
+            }
+            for name in names {
+                match section {
+                    RecoverySection::Active => push_unique(&mut sections.active, &name),
+                    RecoverySection::Historical => push_unique(&mut sections.historical, &name),
+                }
+            }
         }
     }
-    skills
+    let active = sections.active.clone();
+    sections.historical.retain(|name| !active.contains(name));
+    sections
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoverySection {
+    Active,
+    Historical,
+}
+
+fn skill_tool_names_in_line(line: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find("SkillTool(\"") {
+        let after = &rest[start + "SkillTool(\"".len()..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        push_unique(&mut names, &after[..end]);
+        rest = &after[end + 1..];
+    }
+    names
+}
+
+fn bullet_name(line: &str) -> Option<String> {
+    let item = line
+        .trim()
+        .strip_prefix("- ")
+        .or_else(|| line.trim().strip_prefix("* "))?;
+    let item = item.trim().trim_start_matches('`');
+    let head = item.split_whitespace().next()?;
+    let name = head.trim_end_matches('`').trim_end_matches(':');
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn push_unique(skills: &mut Vec<String>, name: &str) {

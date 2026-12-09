@@ -270,21 +270,25 @@ pub(super) fn ensure_skill_recovery(
 }
 
 fn mentions_skill(summary: &str, name: &str) -> bool {
-    if summary.contains(&format!("SkillTool(\"{name}\")")) || summary.contains(&format!("`{name}`"))
-    {
+    if summary.contains(&format!("SkillTool(\"{name}\")")) {
         return true;
     }
     summary.lines().any(|raw| {
         let line = raw.trim();
-        if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-            if item == name
-                || item.starts_with(&format!("{name} "))
-                || item.starts_with(&format!("{name} —"))
-            {
-                return true;
-            }
-        }
-        line.contains(&format!("reload {name}")) || line.contains(&format!("reload `{name}`"))
+        let bullet = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .is_some_and(|item| {
+                let item = item.trim().trim_start_matches('`');
+                let head = item.split_whitespace().next().unwrap_or("");
+                let head = head.trim_end_matches('`').trim_end_matches(':');
+                head == name
+                    || item.starts_with(&format!("{name} "))
+                    || item.starts_with(&format!("{name} —"))
+            });
+        bullet
+            || line.contains(&format!("reload {name}"))
+            || line.contains(&format!("reload `{name}`"))
     })
 }
 
