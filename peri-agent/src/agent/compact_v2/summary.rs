@@ -204,6 +204,59 @@ fn extract(raw: &str) -> Option<Extracted> {
     Some(Extracted::Unclosed(result))
 }
 
+/// Merge activation-marker names and `SkillTool` call names in first-seen order.
+pub(super) fn merged_skill_names(
+    markers: impl IntoIterator<Item = String>,
+    tool_calls: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for name in markers.into_iter().chain(tool_calls) {
+        let name = name.trim();
+        if !name.is_empty() && !names.iter().any(|existing| existing == name) {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+/// Ensure the compact message lists every skill seen in the visible context.
+///
+/// The summary prompt asks for a Recovery resources section, but the model can
+/// omit a line. Append only the missing names so recovery does not depend on
+/// summary quality; the appended list is idempotent and names the reload call.
+pub(super) fn ensure_skill_recovery(mut summary: String, skills: &[String]) -> String {
+    let missing: Vec<&String> = skills
+        .iter()
+        .filter(|name| !mentions_skill(&summary, name))
+        .collect();
+    if missing.is_empty() {
+        return summary;
+    }
+    summary.push_str("\n\n## Recovery resources (hard guarantee)\n");
+    summary.push_str(
+        "The following skills were used in this session. Their bodies may be archived; \
+         reload each by exact canonical name in the current environment before dependent work.\n",
+    );
+    for name in missing {
+        summary.push_str("- `SkillTool(\"");
+        summary.push_str(name);
+        summary.push_str("\")`\n");
+    }
+    summary
+}
+
+fn mentions_skill(summary: &str, name: &str) -> bool {
+    if summary.contains(&format!("SkillTool(\"{name}\")")) {
+        return true;
+    }
+    let is_name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | ':' | '.');
+    summary.match_indices(name).any(|(start, _)| {
+        let before = summary[..start].chars().next_back();
+        let after = summary[start + name.len()..].chars().next();
+        !before.is_some_and(is_name_char) && !after.is_some_and(is_name_char)
+    })
+}
+
 #[cfg(test)]
 #[path = "summary_test.rs"]
 mod tests;

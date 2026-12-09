@@ -244,6 +244,19 @@ pub(in crate::agent::compact_v2) async fn full_compact_inner_with_hard_memory(
         // 全 System / 空历史仍保持命令输出 Human-first 的既有契约。
         "No conversation history to compact.".to_owned()
     };
+    // 硬保证：摘要提示词要求 Recovery resources，但模型可能漏写某个 skill。
+    // 从整条 transcript（含已 excluded 的历史）聚合激活标记与 SkillTool 调用，
+    // 补齐缺失项，让恢复不依赖摘要质量或 micro 投影；ensure_skill_recovery 幂等。
+    let skill_messages: Vec<BaseMessage> = transcript
+        .entries()
+        .iter()
+        .filter_map(|entry| entry.as_message().cloned())
+        .collect();
+    let skills = super::summary::merged_skill_names(
+        super::extract_skill_names(&skill_messages),
+        super::extract_skill_tool_names(&skill_messages),
+    );
+    let summary = super::summary::ensure_skill_recovery(summary, &skills);
 
     if !archive_roots.is_empty() {
         flag_updates.push((
