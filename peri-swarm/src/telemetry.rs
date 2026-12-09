@@ -29,13 +29,20 @@
 
 mod config;
 mod export;
+mod health;
 
 pub use config::{
-    SamplerConfig, SignalConfig, TelemetryConfig, DEFAULT_SERVICE_NAME, ENV_BLRP_SCHEDULE_DELAY,
+    SamplerConfig, SignalConfig, TelemetryConfig, TelemetryConfigError, DEFAULT_SERVICE_NAME,
+    ENV_BLRP_MAX_EXPORT_BATCH_SIZE, ENV_BLRP_MAX_QUEUE_SIZE, ENV_BLRP_SCHEDULE_DELAY,
+    ENV_BSP_MAX_CONCURRENT_EXPORTS, ENV_BSP_MAX_EXPORT_BATCH_SIZE, ENV_BSP_MAX_QUEUE_SIZE,
     ENV_BSP_SCHEDULE_DELAY, ENV_ENDPOINT, ENV_HEADERS, ENV_HOSTNAME, ENV_LOGS_ENDPOINT,
     ENV_LOGS_HEADERS, ENV_METRICS_ENDPOINT, ENV_METRICS_HEADERS, ENV_METRIC_EXPORT_INTERVAL,
     ENV_RESOURCE_ATTRIBUTES, ENV_SDK_DISABLED, ENV_SERVICE_NAME, ENV_TRACES_ENDPOINT,
     ENV_TRACES_HEADERS, ENV_TRACES_SAMPLER, ENV_TRACES_SAMPLER_ARG,
+};
+pub use health::{
+    CountingLogExporter, CountingMetricExporter, CountingSpanExporter, ExportHealth,
+    ExportSnapshot, Signal, SignalHealth,
 };
 
 use std::sync::Arc;
@@ -99,7 +106,9 @@ impl TelemetryMode {
 
 /// Process-level telemetry handed from `main` to both launch entries.
 ///
-/// S1 只有 HTTP 句柄；S2/S3 会在同一结构上增加导出健康与维护快照所需的计数。
+/// Only the HTTP handle is shared with the launch path; export health stays on
+/// [`TelemetryGuard`] and S3 will add the lifecycle counters a maintenance
+/// snapshot needs.
 #[derive(Clone, Default)]
 pub struct ProcessTelemetry {
     /// HTTP middleware handle; `None` keeps the telemetry-free router.
@@ -109,14 +118,15 @@ pub struct ProcessTelemetry {
 /// Owns the three local providers and flushes them on drop.
 pub struct TelemetryGuard {
     inner: Option<TelemetryInner>,
+    health: ExportHealth,
     warnings: Vec<String>,
 }
 
 struct TelemetryInner {
     tracer: Option<SdkTracer>,
-    tracer_provider: Option<SdkTracerProvider>,
-    meter_provider: Option<SdkMeterProvider>,
-    logger_provider: Option<SdkLoggerProvider>,
+    tracer_provider: Option<Arc<SdkTracerProvider>>,
+    meter_provider: Option<Arc<SdkMeterProvider>>,
+    logger_provider: Option<Arc<SdkLoggerProvider>>,
     http: Option<HttpTelemetry>,
 }
 
@@ -128,20 +138,22 @@ impl TelemetryGuard {
         if !config.is_enabled() {
             return Self {
                 inner: None,
+                health: ExportHealth::new(),
                 warnings: Vec::new(),
             };
         }
 
         let resource = config.resource();
+        let health = ExportHealth::new();
         let mut warnings = Vec::new();
 
         let mut tracer = None;
         let mut tracer_provider = None;
         if let Some(endpoint) = config.traces.endpoint.as_deref() {
-            match build_tracer_provider(&config, endpoint, &resource) {
+            match build_tracer_provider(&config, endpoint, &resource, &health) {
                 Ok(provider) => {
                     tracer = Some(provider.tracer(INSTRUMENTATION_SCOPE));
-                    tracer_provider = Some(provider);
+                    tracer_provider = Some(Arc::new(provider));
                 }
                 Err(()) => warnings.push(
                     "traces export disabled: the OTLP trace exporter could not be initialized"
@@ -153,10 +165,10 @@ impl TelemetryGuard {
         let mut meter = None;
         let mut meter_provider = None;
         if let Some(endpoint) = config.metrics.endpoint.as_deref() {
-            match build_meter_provider(&config, endpoint, &resource) {
+            match build_meter_provider(&config, endpoint, &resource, &health) {
                 Ok(provider) => {
                     meter = Some(provider.meter(INSTRUMENTATION_SCOPE));
-                    meter_provider = Some(provider);
+                    meter_provider = Some(Arc::new(provider));
                 }
                 Err(()) => warnings.push(
                     "metrics export disabled: the OTLP metric exporter could not be initialized"
@@ -168,10 +180,10 @@ impl TelemetryGuard {
         let mut logger = None;
         let mut logger_provider = None;
         if let Some(endpoint) = config.logs.endpoint.as_deref() {
-            match build_logger_provider(&config, endpoint, &resource) {
+            match build_logger_provider(&config, endpoint, &resource, &health) {
                 Ok(provider) => {
                     logger = Some(provider.logger(INSTRUMENTATION_SCOPE));
-                    logger_provider = Some(provider);
+                    logger_provider = Some(Arc::new(provider));
                 }
                 Err(()) => warnings.push(
                     "logs export disabled: the OTLP log exporter could not be initialized"
@@ -193,7 +205,18 @@ impl TelemetryGuard {
             } else {
                 None
             };
-        Self { inner, warnings }
+        Self {
+            inner,
+            health,
+            warnings,
+        }
+    }
+
+    /// Process-local export counters. The handle stays valid after the guard is
+    /// dropped; it only reads what the wrappers already recorded.
+    #[must_use]
+    pub fn export_health(&self) -> ExportHealth {
+        self.health.clone()
     }
 
     /// Span tracer for the `tracing` layer, when trace export is enabled.
@@ -216,21 +239,28 @@ impl TelemetryGuard {
         }
     }
 
-    /// Flush all providers. Best effort: exporter errors are not logged (their
-    /// text may contain the collector URL or response body).
+    /// Flush all providers, waiting at most [`SHUTDOWN_TIMEOUT`]. Best effort:
+    /// exporter errors are not logged (their text may contain the collector URL
+    /// or response body), and a stuck collector keeps flushing in the
+    /// background instead of blocking the caller.
     pub fn force_flush(&self) {
         let Some(inner) = self.inner.as_ref() else {
             return;
         };
-        if let Some(provider) = inner.tracer_provider.as_ref() {
-            let _ = provider.force_flush();
-        }
-        if let Some(provider) = inner.meter_provider.as_ref() {
-            let _ = provider.force_flush();
-        }
-        if let Some(provider) = inner.logger_provider.as_ref() {
-            let _ = provider.force_flush();
-        }
+        let tracer_provider = inner.tracer_provider.clone();
+        let meter_provider = inner.meter_provider.clone();
+        let logger_provider = inner.logger_provider.clone();
+        run_bounded("otel-flush", move || {
+            if let Some(provider) = tracer_provider.as_ref() {
+                let _ = provider.force_flush();
+            }
+            if let Some(provider) = meter_provider.as_ref() {
+                let _ = provider.force_flush();
+            }
+            if let Some(provider) = logger_provider.as_ref() {
+                let _ = provider.force_flush();
+            }
+        });
     }
 
     /// Non-secret build warnings (for example an invalid endpoint).
@@ -255,16 +285,23 @@ impl Drop for TelemetryGuard {
         };
         // Provider shutdown blocks on the exporter; run it off the async thread
         // and bound the wait so a dead collector cannot hold the process open.
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("otel-shutdown".to_owned())
-            .spawn(move || {
-                inner.shutdown();
-                let _ = sender.send(());
-            });
-        if spawned.is_ok() {
-            let _ = receiver.recv_timeout(SHUTDOWN_TIMEOUT);
-        }
+        run_bounded("otel-shutdown", move || inner.shutdown());
+    }
+}
+
+/// Run a blocking provider operation on its own thread and wait at most
+/// [`SHUTDOWN_TIMEOUT`]. The operation owns cloned provider handles, so a timed
+/// out flush cannot keep the guard alive.
+fn run_bounded(name: &str, task: impl FnOnce() + Send + 'static) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            task();
+            let _ = sender.send(());
+        });
+    if spawned.is_ok() {
+        let _ = receiver.recv_timeout(SHUTDOWN_TIMEOUT);
     }
 }
 
@@ -283,13 +320,23 @@ impl TelemetryInner {
     }
 }
 
+/// Validate the process environment before [`init`] builds any provider.
+///
+/// `main` calls this once; a process without OTLP endpoints stays a valid no-op.
+pub fn validate_from_env() -> Result<(), TelemetryConfigError> {
+    TelemetryConfig::from_env().validate()
+}
+
 /// Install the process subscriber. With telemetry enabled the `tracing` OTel
 /// layer only sees spans under [`TELEMETRY_TARGET_PREFIX`]; the fmt layer keeps
 /// the existing `EnvFilter` behaviour. With telemetry disabled the exact
 /// pre-stage-3 `fmt` subscriber is installed.
 ///
 /// `main` calls this once for both entries, so a full build running `--mini`
-/// and a telemetry-only build share this initialization.
+/// and a telemetry-only build share this initialization. Configuration errors
+/// are rejected by [`validate_from_env`] first; this function only builds
+/// providers (and keeps the existing per-signal warning fallback for build
+/// failures).
 pub fn init(mode: TelemetryMode) -> TelemetryGuard {
     let guard = TelemetryGuard::start(TelemetryConfig::from_env());
     init_subscriber(guard.tracer());

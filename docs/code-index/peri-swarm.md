@@ -33,10 +33,13 @@
 | `rivet` | Cluster | 编译 | 不编译 |
 | `full` | Cluster | 编译 | 编译 |
 
-`main` 只初始化一次遥测：`telemetry::init(TelemetryMode)` 返回 `ProcessTelemetry`，
+`main` 先由 `telemetry::validate_from_env()` 校验显式 OTLP 配置（错误只含变量名与固定
+reason），再初始化一次遥测：`telemetry::init(TelemetryMode)` 返回 `ProcessTelemetry`，
 Mini 与 Cluster 分别交给 `run_mini_with_process_telemetry` / `run_with_process_telemetry`；
-guard 在两个库关闭之后 drop。`--mini` 在任何构建中都选 Mini 且不探测 Engine。无
-`telemetry` 构建由 [`peri-swarm/src/telemetry_env.rs`](../../peri-swarm/src/telemetry_env.rs)
+guard 在两个库关闭之后 drop，flush 与 drop 都有 5s 上界；`ExportHealth` 按信号记录导出
+attempts/success/partial/failure，只在后台计数、不改变请求结果。`--mini` 在任何构建中都选
+Mini 且不探测 Engine。无 `telemetry` 构建由
+[`peri-swarm/src/telemetry_env.rs`](../../peri-swarm/src/telemetry_env.rs)
 在启动前检查 endpoint 变量，显式请求 OTLP 时 fail fast，错误只列变量名。
 
 ## HTTP 层
@@ -212,7 +215,7 @@ service/store；`state_store_*`、`rivet_actor_*` 的部分用例与真实 provi
 | lib `actor/service/local/*_test.rs`、`retirement_test.rs`、`activity_test.rs` | 受控时间下的代次/租约、单飞初始化、FIFO 准入、空闲期限与旧代复核；阻断矩阵、四种关闭原因与停止证明；engine 两种回调的结局投影（未确认睡眠返回错误、销毁保留 `StopUnconfirmed`）；活动凭证分类计数与释放通知 |
 | `rivet_actor_test.rs`（`rivet` feature；+ `rivet_actor_p3_test.rs`、`rivet_actor_replica_test.rs`、`rivet_actor_idle_turn_test.rs`） | 真实 Rivet engine：actor 路由、副本组 attach、空闲回收；P3 子模块逐一验证 `submit_input` 已移交、预建订阅可读首轮、旧取消不命中新 turn、32 活动订阅后第 33 个被拒 |
 | `openai_compat_test.rs` | Chat Completions 直通：别名、鉴权改写、SSE 字节转发、开关 |
-| `telemetry_test.rs`（`telemetry` feature） | OTLP/HTTP 导出到本地 stub collector |
+| `telemetry_test.rs`（`telemetry` feature） | OTLP/HTTP 导出到本地 stub collector；死接收端不阻塞请求与关闭、503 每批只尝试一次、小队列不影响请求、指标标签不含会话/请求 id |
 | `sandbox_stub.rs` | 沙箱服务替身（非测试套件） |
 
 外部依赖缺失时相关用例 `#[ignore]` 或显式失败。`PERI_TEST_POSTGRES_URL` 在 peri-swarm 内

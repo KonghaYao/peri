@@ -6,14 +6,20 @@ use std::time::Duration;
 use axum::http::{HeaderName, HeaderValue};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::logs::log_processor_with_async_runtime::BatchLogProcessor;
-use opentelemetry_sdk::logs::{BatchConfigBuilder, SdkLoggerProvider};
+use opentelemetry_sdk::logs::BatchConfigBuilder as LogBatchConfigBuilder;
+use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::metrics::periodic_reader_with_async_runtime::PeriodicReader;
 use opentelemetry_sdk::metrics::{SdkMeterProvider, Temporality};
 use opentelemetry_sdk::resource::Resource;
 use opentelemetry_sdk::runtime::Tokio;
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
+use opentelemetry_sdk::trace::BatchConfigBuilder as TraceBatchConfigBuilder;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 
+use super::config::validate_endpoint;
+use super::health::{
+    CountingLogExporter, CountingMetricExporter, CountingSpanExporter, ExportHealth,
+};
 use super::TelemetryConfig;
 
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,8 +28,9 @@ pub(super) fn build_tracer_provider(
     config: &TelemetryConfig,
     endpoint: &str,
     resource: &Resource,
+    health: &ExportHealth,
 ) -> Result<SdkTracerProvider, ()> {
-    let endpoint = validate_endpoint(endpoint)?;
+    validate_endpoint(endpoint).map_err(|_| ())?;
     let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
         .with_http_client(TelemetryHttpClient::new(&config.traces.headers))
@@ -31,12 +38,9 @@ pub(super) fn build_tracer_provider(
         .with_timeout(EXPORT_TIMEOUT)
         .build()
         .map_err(|_| ())?;
+    let exporter = CountingSpanExporter::new(exporter, health.clone());
     let batch = BatchSpanProcessor::builder(exporter, Tokio)
-        .with_batch_config(
-            opentelemetry_sdk::trace::BatchConfigBuilder::default()
-                .with_scheduled_delay(config.trace_batch_delay)
-                .build(),
-        )
+        .with_batch_config(trace_batch_config(config))
         .build();
     Ok(SdkTracerProvider::builder()
         .with_resource(resource.clone())
@@ -49,8 +53,9 @@ pub(super) fn build_meter_provider(
     config: &TelemetryConfig,
     endpoint: &str,
     resource: &Resource,
+    health: &ExportHealth,
 ) -> Result<SdkMeterProvider, ()> {
-    let endpoint = validate_endpoint(endpoint)?;
+    validate_endpoint(endpoint).map_err(|_| ())?;
     let exporter = opentelemetry_otlp::MetricExporter::builder()
         .with_http()
         .with_http_client(TelemetryHttpClient::new(&config.metrics.headers))
@@ -59,6 +64,7 @@ pub(super) fn build_meter_provider(
         .with_timeout(EXPORT_TIMEOUT)
         .build()
         .map_err(|_| ())?;
+    let exporter = CountingMetricExporter::new(exporter, health.clone());
     let reader = PeriodicReader::builder(exporter, Tokio)
         .with_interval(config.metric_export_interval)
         .build();
@@ -72,8 +78,9 @@ pub(super) fn build_logger_provider(
     config: &TelemetryConfig,
     endpoint: &str,
     resource: &Resource,
+    health: &ExportHealth,
 ) -> Result<SdkLoggerProvider, ()> {
-    let endpoint = validate_endpoint(endpoint)?;
+    validate_endpoint(endpoint).map_err(|_| ())?;
     let exporter = opentelemetry_otlp::LogExporter::builder()
         .with_http()
         .with_http_client(TelemetryHttpClient::new(&config.logs.headers))
@@ -81,17 +88,40 @@ pub(super) fn build_logger_provider(
         .with_timeout(EXPORT_TIMEOUT)
         .build()
         .map_err(|_| ())?;
+    let exporter = CountingLogExporter::new(exporter, health.clone());
     let batch = BatchLogProcessor::builder(exporter, Tokio)
-        .with_batch_config(
-            BatchConfigBuilder::default()
-                .with_scheduled_delay(config.log_batch_delay)
-                .build(),
-        )
+        .with_batch_config(log_batch_config(config))
         .build();
     Ok(SdkLoggerProvider::builder()
         .with_resource(resource.clone())
         .with_log_processor(batch)
         .build())
+}
+
+fn trace_batch_config(config: &TelemetryConfig) -> opentelemetry_sdk::trace::BatchConfig {
+    let mut builder =
+        TraceBatchConfigBuilder::default().with_scheduled_delay(config.trace_batch_delay);
+    if let Some(value) = config.trace_max_queue_size {
+        builder = builder.with_max_queue_size(value);
+    }
+    if let Some(value) = config.max_export_batch_size {
+        builder = builder.with_max_export_batch_size(value);
+    }
+    if let Some(value) = config.max_concurrent_exports {
+        builder = builder.with_max_concurrent_exports(value);
+    }
+    builder.build()
+}
+
+fn log_batch_config(config: &TelemetryConfig) -> opentelemetry_sdk::logs::BatchConfig {
+    let mut builder = LogBatchConfigBuilder::default().with_scheduled_delay(config.log_batch_delay);
+    if let Some(value) = config.log_max_queue_size {
+        builder = builder.with_max_queue_size(value);
+    }
+    if let Some(value) = config.log_max_export_batch_size {
+        builder = builder.with_max_export_batch_size(value);
+    }
+    builder.build()
 }
 
 /// Async HTTP client shared by the three exporters.
@@ -153,18 +183,4 @@ impl opentelemetry_http::HttpClient for TelemetryHttpClient {
         *http_response.headers_mut() = headers;
         Ok(http_response)
     }
-}
-
-/// Only plain HTTP(S) origins with a host. Userinfo is allowed (some
-/// collectors use basic auth) but is never logged.
-pub(super) fn validate_endpoint(raw: &str) -> Result<String, ()> {
-    let url = url::Url::parse(raw).map_err(|_| ())?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(());
-    }
-    Ok(raw.to_owned())
 }

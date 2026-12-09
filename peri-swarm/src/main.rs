@@ -84,6 +84,12 @@ fn main() -> ExitCode {
         // 在单线程入口移除目标变量；禁用时也不让残留的值被子进程继承。
         std::env::remove_var(name);
     }
+    // 显式 OTLP 配置非法时在构建 provider 之前失败；未配置 endpoint 的本地
+    // 模式不受影响，错误只含变量名与固定原因。
+    #[cfg(feature = "telemetry")]
+    if let Err(error) = telemetry::validate_from_env() {
+        return failed(error);
+    }
     serve(config, mini)
 }
 

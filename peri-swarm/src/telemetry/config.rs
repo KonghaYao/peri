@@ -3,8 +3,10 @@
 //! 只解析进程环境，不构建导出器；构建在 [`super::export`]，生命周期在
 //! [`super::TelemetryGuard`]。
 
+use std::fmt;
 use std::time::Duration;
 
+use axum::http::HeaderName;
 use opentelemetry::KeyValue;
 use opentelemetry_sdk::resource::Resource;
 
@@ -29,6 +31,11 @@ pub const ENV_TRACES_SAMPLER_ARG: &str = "OTEL_TRACES_SAMPLER_ARG";
 pub const ENV_BSP_SCHEDULE_DELAY: &str = "OTEL_BSP_SCHEDULE_DELAY";
 pub const ENV_BLRP_SCHEDULE_DELAY: &str = "OTEL_BLRP_SCHEDULE_DELAY";
 pub const ENV_METRIC_EXPORT_INTERVAL: &str = "OTEL_METRIC_EXPORT_INTERVAL";
+pub const ENV_BSP_MAX_QUEUE_SIZE: &str = "OTEL_BSP_MAX_QUEUE_SIZE";
+pub const ENV_BLRP_MAX_QUEUE_SIZE: &str = "OTEL_BLRP_MAX_QUEUE_SIZE";
+pub const ENV_BSP_MAX_EXPORT_BATCH_SIZE: &str = "OTEL_BSP_MAX_EXPORT_BATCH_SIZE";
+pub const ENV_BLRP_MAX_EXPORT_BATCH_SIZE: &str = "OTEL_BLRP_MAX_EXPORT_BATCH_SIZE";
+pub const ENV_BSP_MAX_CONCURRENT_EXPORTS: &str = "OTEL_BSP_MAX_CONCURRENT_EXPORTS";
 /// Not an OTel variable: the machine host name is used only for the local
 /// `service.instance.id`. `PERI_SWARM_MACHINE_ID` is deliberately never read:
 /// both gateway replicas share it, so it cannot identify one process.
@@ -37,6 +44,50 @@ pub const ENV_HOSTNAME: &str = "HOSTNAME";
 const DEFAULT_BATCH_DELAY: Duration = Duration::from_secs(5);
 const DEFAULT_METRIC_INTERVAL: Duration = Duration::from_secs(60);
 
+// Local guards, not OTel-spec limits: an explicit value outside these bounds is
+// more likely a typo (or a zero that would spin the batch processor) than a
+// deliberate deployment choice. Values are kept below `usize::MAX` so the SDK
+// can still allocate its queue.
+const MAX_BATCH_DELAY: Duration = Duration::from_secs(600);
+const MAX_METRIC_INTERVAL: Duration = Duration::from_secs(3600);
+const MAX_QUEUE_SIZE: usize = 1_048_576;
+const MAX_EXPORT_BATCH_SIZE: usize = 1_048_576;
+const MAX_CONCURRENT_EXPORTS: usize = 64;
+
+const REASON_ENDPOINT: &str = "must be an http(s) URL with a host and without a query or fragment";
+const REASON_INTERVAL: &str = "must be a positive duration within the supported range";
+const REASON_LIMIT: &str = "must be within the supported range";
+const REASON_SAMPLER_RATIO: &str = "must be a number between 0.0 and 1.0";
+const REASON_HEADER_NAME: &str = "must be a valid HTTP header name";
+
+/// A configuration problem that can be reported without rendering the value.
+///
+/// The endpoint may carry userinfo and header values are credentials, so the
+/// error carries only the variable and a fixed reason.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TelemetryConfigError {
+    pub variable: &'static str,
+    pub reason: &'static str,
+}
+
+impl TelemetryConfigError {
+    const fn new(variable: &'static str, reason: &'static str) -> Self {
+        Self { variable, reason }
+    }
+}
+
+impl fmt::Display for TelemetryConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "invalid value for {}: {}",
+            self.variable, self.reason
+        )
+    }
+}
+
+impl std::error::Error for TelemetryConfigError {}
+
 /// One signal's OTLP/HTTP destination.
 #[derive(Clone, Default)]
 pub struct SignalConfig {
@@ -44,6 +95,11 @@ pub struct SignalConfig {
     /// exactly the signal-specific endpoint when one was configured.
     pub endpoint: Option<String>,
     pub headers: Vec<(String, String)>,
+    /// Variable that supplied `endpoint`, set by the environment parser so a
+    /// validation error can name it without rendering the URL.
+    pub endpoint_variable: Option<&'static str>,
+    /// Variable whose header list contains an invalid name, when known.
+    pub headers_variable: Option<&'static str>,
 }
 
 impl std::fmt::Debug for SignalConfig {
@@ -85,6 +141,17 @@ pub struct TelemetryConfig {
     pub trace_batch_delay: Duration,
     pub log_batch_delay: Duration,
     pub metric_export_interval: Duration,
+    /// `OTEL_BSP_MAX_QUEUE_SIZE`; `None` keeps the SDK default (2048).
+    pub trace_max_queue_size: Option<usize>,
+    /// `OTEL_BLRP_MAX_QUEUE_SIZE`; `None` keeps the SDK default (2048).
+    pub log_max_queue_size: Option<usize>,
+    /// `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`; `None` keeps the SDK default (512).
+    pub max_export_batch_size: Option<usize>,
+    /// `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE`; `None` keeps the SDK default (512).
+    pub log_max_export_batch_size: Option<usize>,
+    /// `OTEL_BSP_MAX_CONCURRENT_EXPORTS`; `None` keeps the SDK default (1).
+    /// The 0.28 log batch processor has no equivalent knob.
+    pub max_concurrent_exports: Option<usize>,
     /// Host component of `service.instance.id`; `None` renders `unknown`.
     pub hostname: Option<String>,
     /// Process component of `service.instance.id`.
@@ -104,6 +171,11 @@ impl Default for TelemetryConfig {
             trace_batch_delay: DEFAULT_BATCH_DELAY,
             log_batch_delay: DEFAULT_BATCH_DELAY,
             metric_export_interval: DEFAULT_METRIC_INTERVAL,
+            trace_max_queue_size: None,
+            log_max_queue_size: None,
+            max_export_batch_size: None,
+            log_max_export_batch_size: None,
+            max_concurrent_exports: None,
             hostname: std::env::var(ENV_HOSTNAME)
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
@@ -126,6 +198,11 @@ impl std::fmt::Debug for TelemetryConfig {
             .field("trace_batch_delay", &self.trace_batch_delay)
             .field("log_batch_delay", &self.log_batch_delay)
             .field("metric_export_interval", &self.metric_export_interval)
+            .field("trace_max_queue_size", &self.trace_max_queue_size)
+            .field("log_max_queue_size", &self.log_max_queue_size)
+            .field("max_export_batch_size", &self.max_export_batch_size)
+            .field("log_max_export_batch_size", &self.log_max_export_batch_size)
+            .field("max_concurrent_exports", &self.max_concurrent_exports)
             .field("hostname_configured", &self.hostname.is_some())
             .finish()
     }
@@ -165,6 +242,11 @@ impl TelemetryConfig {
             lookup(ENV_METRIC_EXPORT_INTERVAL).as_deref(),
             DEFAULT_METRIC_INTERVAL,
         );
+        let trace_max_queue_size = parse_limit(lookup(ENV_BSP_MAX_QUEUE_SIZE));
+        let log_max_queue_size = parse_limit(lookup(ENV_BLRP_MAX_QUEUE_SIZE));
+        let max_export_batch_size = parse_limit(lookup(ENV_BSP_MAX_EXPORT_BATCH_SIZE));
+        let log_max_export_batch_size = parse_limit(lookup(ENV_BLRP_MAX_EXPORT_BATCH_SIZE));
+        let max_concurrent_exports = parse_limit(lookup(ENV_BSP_MAX_CONCURRENT_EXPORTS));
 
         let (traces, metrics, logs) = if disabled {
             // Disabled means disabled: never build an exporter from the rest
@@ -181,23 +263,29 @@ impl TelemetryConfig {
                 signal_config(
                     endpoint.as_deref(),
                     lookup(ENV_TRACES_ENDPOINT).as_deref(),
+                    ENV_TRACES_ENDPOINT,
                     "traces",
                     &headers,
                     lookup(ENV_TRACES_HEADERS).as_deref(),
+                    ENV_TRACES_HEADERS,
                 ),
                 signal_config(
                     endpoint.as_deref(),
                     lookup(ENV_METRICS_ENDPOINT).as_deref(),
+                    ENV_METRICS_ENDPOINT,
                     "metrics",
                     &headers,
                     lookup(ENV_METRICS_HEADERS).as_deref(),
+                    ENV_METRICS_HEADERS,
                 ),
                 signal_config(
                     endpoint.as_deref(),
                     lookup(ENV_LOGS_ENDPOINT).as_deref(),
+                    ENV_LOGS_ENDPOINT,
                     "logs",
                     &headers,
                     lookup(ENV_LOGS_HEADERS).as_deref(),
+                    ENV_LOGS_HEADERS,
                 ),
             )
         };
@@ -212,6 +300,11 @@ impl TelemetryConfig {
             trace_batch_delay,
             log_batch_delay,
             metric_export_interval,
+            trace_max_queue_size,
+            log_max_queue_size,
+            max_export_batch_size,
+            log_max_export_batch_size,
+            max_concurrent_exports,
             hostname: lookup(ENV_HOSTNAME).filter(|value| !value.trim().is_empty()),
             pid: std::process::id(),
         }
@@ -224,6 +317,69 @@ impl TelemetryConfig {
             && (self.traces.endpoint.is_some()
                 || self.metrics.endpoint.is_some()
                 || self.logs.endpoint.is_some())
+    }
+
+    /// Reject explicitly configured values that would misroute export or spin a
+    /// batch processor.
+    ///
+    /// A process without an OTLP endpoint is a supported local mode, so an
+    /// unconfigured or `OTEL_SDK_DISABLED=true` configuration always passes:
+    /// unused settings cannot break startup. Errors never include the value.
+    pub fn validate(&self) -> Result<(), TelemetryConfigError> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        if self.traces.endpoint.is_some() {
+            validate_signal_config(&self.traces)?;
+            validate_delay(
+                self.trace_batch_delay,
+                ENV_BSP_SCHEDULE_DELAY,
+                MAX_BATCH_DELAY,
+            )?;
+            validate_limit(
+                self.trace_max_queue_size,
+                ENV_BSP_MAX_QUEUE_SIZE,
+                MAX_QUEUE_SIZE,
+            )?;
+            validate_limit(
+                self.max_export_batch_size,
+                ENV_BSP_MAX_EXPORT_BATCH_SIZE,
+                MAX_EXPORT_BATCH_SIZE,
+            )?;
+            validate_limit(
+                self.max_concurrent_exports,
+                ENV_BSP_MAX_CONCURRENT_EXPORTS,
+                MAX_CONCURRENT_EXPORTS,
+            )?;
+            validate_sampler(self.sampler)?;
+        }
+        if self.metrics.endpoint.is_some() {
+            validate_signal_config(&self.metrics)?;
+            validate_delay(
+                self.metric_export_interval,
+                ENV_METRIC_EXPORT_INTERVAL,
+                MAX_METRIC_INTERVAL,
+            )?;
+        }
+        if self.logs.endpoint.is_some() {
+            validate_signal_config(&self.logs)?;
+            validate_delay(
+                self.log_batch_delay,
+                ENV_BLRP_SCHEDULE_DELAY,
+                MAX_BATCH_DELAY,
+            )?;
+            validate_limit(
+                self.log_max_queue_size,
+                ENV_BLRP_MAX_QUEUE_SIZE,
+                MAX_QUEUE_SIZE,
+            )?;
+            validate_limit(
+                self.log_max_export_batch_size,
+                ENV_BLRP_MAX_EXPORT_BATCH_SIZE,
+                MAX_EXPORT_BATCH_SIZE,
+            )?;
+        }
+        Ok(())
     }
 
     /// Build the resource shared by all three providers.
@@ -290,18 +446,105 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
 }
 
+/// Parse a millisecond variable. An unset or empty value keeps the SDK
+/// default; an explicit value that is not a positive integer becomes zero so
+/// [`TelemetryConfig::validate`] can name the variable instead of silently
+/// replacing it.
 fn parse_millis(value: Option<&str>, fallback: Duration) -> Duration {
-    value
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|millis| *millis > 0)
-        .map(Duration::from_millis)
-        .unwrap_or(fallback)
+    match value.map(str::trim) {
+        None | Some("") => fallback,
+        Some(value) => value
+            .parse::<u64>()
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::ZERO),
+    }
+}
+
+/// Parse a queue/batch limit. An explicit non-numeric value becomes zero for
+/// the same reason as [`parse_millis`].
+fn parse_limit(value: Option<String>) -> Option<usize> {
+    let value = non_empty(value)?;
+    Some(value.trim().parse::<usize>().unwrap_or(0))
+}
+
+/// Only plain HTTP(S) URLs with a host. Userinfo is allowed (some collectors
+/// use basic auth) but is never logged.
+pub(super) fn validate_endpoint(raw: &str) -> Result<(), &'static str> {
+    let url = url::Url::parse(raw).map_err(|_| REASON_ENDPOINT)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(REASON_ENDPOINT);
+    }
+    Ok(())
+}
+
+fn validate_signal_config(signal: &SignalConfig) -> Result<(), TelemetryConfigError> {
+    if let Some(endpoint) = signal.endpoint.as_deref() {
+        validate_endpoint(endpoint).map_err(|reason| {
+            TelemetryConfigError::new(signal.endpoint_variable.unwrap_or(ENV_ENDPOINT), reason)
+        })?;
+    }
+    if signal
+        .headers
+        .iter()
+        .any(|(name, _)| !valid_header_name(name))
+    {
+        return Err(TelemetryConfigError::new(
+            signal.headers_variable.unwrap_or(ENV_HEADERS),
+            REASON_HEADER_NAME,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_delay(
+    value: Duration,
+    variable: &'static str,
+    max: Duration,
+) -> Result<(), TelemetryConfigError> {
+    if value.is_zero() || value > max {
+        return Err(TelemetryConfigError::new(variable, REASON_INTERVAL));
+    }
+    Ok(())
+}
+
+fn validate_limit(
+    value: Option<usize>,
+    variable: &'static str,
+    max: usize,
+) -> Result<(), TelemetryConfigError> {
+    if value.is_some_and(|value| value == 0 || value > max) {
+        return Err(TelemetryConfigError::new(variable, REASON_LIMIT));
+    }
+    Ok(())
+}
+
+fn validate_sampler(sampler: SamplerConfig) -> Result<(), TelemetryConfigError> {
+    let ratio = match sampler {
+        SamplerConfig::TraceIdRatio(ratio) | SamplerConfig::ParentBasedTraceIdRatio(ratio) => ratio,
+        _ => return Ok(()),
+    };
+    if !(0.0..=1.0).contains(&ratio) {
+        return Err(TelemetryConfigError::new(
+            ENV_TRACES_SAMPLER_ARG,
+            REASON_SAMPLER_RATIO,
+        ));
+    }
+    Ok(())
+}
+
+fn valid_header_name(name: &str) -> bool {
+    HeaderName::from_bytes(name.as_bytes()).is_ok()
 }
 
 fn parse_sampler(name: Option<&str>, argument: Option<&str>) -> SamplerConfig {
+    // Keep an out-of-range ratio so `validate` can reject it; a missing ratio
+    // means 1.0, matching the SDK default.
     let ratio = argument
         .and_then(|value| value.trim().parse::<f64>().ok())
-        .filter(|value| (0.0..=1.0).contains(value))
         .unwrap_or(1.0);
     match name.map(str::trim) {
         Some("always_on") => SamplerConfig::AlwaysOn,
@@ -317,17 +560,43 @@ fn parse_sampler(name: Option<&str>, argument: Option<&str>) -> SamplerConfig {
 fn signal_config(
     generic_endpoint: Option<&str>,
     specific_endpoint: Option<&str>,
+    specific_endpoint_variable: &'static str,
     signal_path: &str,
     generic_headers: &[(String, String)],
     specific_headers: Option<&str>,
+    specific_headers_variable: &'static str,
 ) -> SignalConfig {
-    let endpoint = non_empty(specific_endpoint.map(str::to_owned)).or_else(|| {
-        generic_endpoint
-            .map(|endpoint| format!("{}/v1/{signal_path}", endpoint.trim_end_matches('/')))
-    });
+    let specific = non_empty(specific_endpoint.map(str::to_owned));
+    let (endpoint, endpoint_variable) = match specific {
+        Some(endpoint) => (Some(endpoint), Some(specific_endpoint_variable)),
+        None => (
+            generic_endpoint
+                .map(|endpoint| format!("{}/v1/{signal_path}", endpoint.trim_end_matches('/'))),
+            generic_endpoint.map(|_| ENV_ENDPOINT),
+        ),
+    };
     let mut headers = generic_headers.to_vec();
-    merge_headers(&mut headers, parse_key_value_list(specific_headers));
-    SignalConfig { endpoint, headers }
+    let extra = parse_key_value_list(specific_headers);
+    // Attribute an invalid name to the list that introduced it, so the startup
+    // error names the variable instead of rendering the header value.
+    let generic_invalid = headers.iter().any(|(name, _)| !valid_header_name(name));
+    let extra_invalid = extra.iter().any(|(name, _)| !valid_header_name(name));
+    let headers_variable = if generic_invalid {
+        Some(ENV_HEADERS)
+    } else if extra_invalid {
+        Some(specific_headers_variable)
+    } else if extra.is_empty() {
+        Some(ENV_HEADERS)
+    } else {
+        Some(specific_headers_variable)
+    };
+    merge_headers(&mut headers, extra);
+    SignalConfig {
+        endpoint,
+        headers,
+        endpoint_variable,
+        headers_variable,
+    }
 }
 
 fn merge_headers(headers: &mut Vec<(String, String)>, extra: Vec<(String, String)>) {
