@@ -300,6 +300,16 @@ fn test_running_receipt_and_unconsumed_terminal_are_hard_protected() {
 }
 
 #[test]
+fn test_skill_body_is_state_bearing_and_protected_from_micro_preview() {
+    let mut transcript = MessageTranscript::new();
+    step(&mut transcript, 0, "SkillTool", &"skill-body ".repeat(3000));
+    let facts = facts(&transcript, ContextRetention::StateBearing);
+    let plan = plan(&transcript, &facts);
+    assert!(plan.actions.is_empty());
+    assert!(plan.diagnostics.protected_tokens_by_reason["effective_state_without_replacement"] > 0);
+}
+
+#[test]
 fn test_similar_error_prefixes_remain_distinct_diagnostics() {
     let mut transcript = MessageTranscript::new();
     let paired_items = ["E0308", "E0599"].iter().enumerate();
