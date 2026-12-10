@@ -91,6 +91,8 @@ pub struct BgTaskAreaProps {
     pub max_width: usize,
     /// 本次可用的总行数；0 表示回收全部高度。
     pub max_height: u16,
+    /// 与输入预算共用的本帧时刻；`None` 时组件自行采样（独立挂载/测试）。
+    pub now: Option<Instant>,
 }
 
 #[component]
@@ -142,7 +144,7 @@ pub fn BgTaskArea(props: &BgTaskAreaProps, mut hooks: Hooks) -> impl Into<AnyEle
         error: theme.semantic.status.error,
     };
 
-    let now = peri_time::monotonic_now();
+    let now = props.now.unwrap_or_else(peri_time::monotonic_now);
 
     let active = crate::kit::bg_task_click::visible_bg_display_entries(&entries, now);
     let sorted = crate::kit::bg_task_click::sort_bg_display_rows(active);

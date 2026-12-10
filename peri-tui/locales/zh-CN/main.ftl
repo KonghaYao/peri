@@ -1153,6 +1153,7 @@ panel-tasks-cron-unknown = 未知
 panel-tasks-cron-loading =   Cron：正在读取计划…
 panel-tasks-cron-unavailable =   Cron：暂不可用
 panel-tasks-cron-failed =   Cron 读取失败：{ $detail }
+panel-tasks-cron-stale =   Cron：过期只读值（上次刷新失败：{ $detail }）
 status-cron-loading = 读取中…
 status-cron-unavailable = 不可用
 status-cron-failed = 读取失败

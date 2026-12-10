@@ -30,8 +30,8 @@ pub(crate) async fn refresh_cron_projection(
         return Ok(false);
     }
     // 动作触发的重读先 bump 自己的修订号：先开始的周期采样与更早的重读一律失效，
-    // 不能再用旧结果覆盖这次（或之后）的视图。
-    let revision = super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    // 不能再用旧结果覆盖这次（或之后）的视图。领取与发布共用临界区。
+    let revision = commit::claim_cron_revision();
     let expected = commit::ProjectionIdentity {
         active_cwd: ACTIVE_EXECUTION_CWD.state().read().clone(),
         session_id: identity.0.clone(),
@@ -55,10 +55,14 @@ pub(crate) async fn refresh_cron_projection(
     // 传输/超时与解码失败一样必须落到失败发布：重试没有可见结果就等于没有重试。
     let (phase, error, jobs) = match &outcome {
         Ok(value) => match super::session_services::decode_cron(value.clone()) {
-            Ok(jobs) => (CronProjectionPhase::Ready, None, jobs),
-            Err(error) => failure_state(&identity.0, bridge_reset, error),
+            Ok(jobs) => {
+                // 能力仍可用：清掉另一条读取路径可能留下的否定记录。
+                super::session_services::clear_cron_capability_denied();
+                (CronProjectionPhase::Ready, None, jobs)
+            }
+            Err(error) => failure_state(identity, bridge_reset, error),
         },
-        Err(error) => failure_state(&identity.0, bridge_reset, error.clone()),
+        Err(error) => failure_state(identity, bridge_reset, error.clone()),
     };
     let cron = CronProjection {
         phase,
@@ -76,13 +80,16 @@ pub(crate) async fn refresh_cron_projection(
 /// 失败发布：能力关闭进入「不可用」；同作用域已有可读值时保留为标记过期的只读值，
 /// 否则标记读取失败。
 fn failure_state(
-    session_id: &str,
+    identity: &(String, u64),
     bridge_reset: u64,
     error: peri_acp::transport::types::AcpError,
 ) -> (CronProjectionPhase, Option<String>, Vec<CronJobSummary>) {
     if super::session_services::cron_capability_unsupported(&error) {
+        // 能力关闭是会话实例的稳定事实：记下来，周期采样据此停止重发。
+        super::session_services::mark_cron_capability_denied(identity, bridge_reset);
         return (CronProjectionPhase::Unavailable, None, Vec::new());
     }
+    let session_id = identity.0.as_str();
     let previous = CRON_PROJECTION.state().read().clone();
     let readable = previous.matches_scope(session_id, bridge_reset) && previous.has_readable_jobs();
     let jobs = if readable {

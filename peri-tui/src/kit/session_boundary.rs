@@ -45,6 +45,8 @@ fn project_session_boundary_inner(target_session_id: Option<&str>, retire_histor
     });
     *atoms::CRON_LOCATE_JOB_ID.state().write() = None;
     atoms::CRON_ACTION_ERROR.set(None);
+    // 能力事实属于上一实例：新实例的资格由首个查询重新判定。
+    crate::kit::service_snapshot::clear_cron_capability_denied();
     atoms::PLUGIN_PROJECTION_ERROR.set(None);
     atoms::MCP_PROJECTION_ERROR.set(None);
     // 计划计数同样属于上一实例的观察值：Status 面板不能在新实例的首个成功快照

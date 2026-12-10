@@ -464,6 +464,7 @@ fn composed_layout_keeps_three_transcript_rows_with_a_multiline_composer() {
         &jobs,
         SESSION,
         BRIDGE_RESET_COUNTER.get(),
+        peri_time::monotonic_now(),
         budget,
     );
     assert_eq!(bottom_rows, 2, "两条计划占两行");
@@ -532,6 +533,7 @@ fn planned_rows_match_the_rendered_height_without_a_previous_frame() {
             &jobs,
             SESSION,
             BRIDGE_RESET_COUNTER.get(),
+            peri_time::monotonic_now(),
             budget,
         ),
         1,
@@ -549,6 +551,7 @@ fn planned_rows_match_the_rendered_height_without_a_previous_frame() {
             &jobs,
             SESSION,
             BRIDGE_RESET_COUNTER.get(),
+            peri_time::monotonic_now(),
             budget,
         ),
         3,
@@ -562,6 +565,7 @@ fn planned_rows_match_the_rendered_height_without_a_previous_frame() {
             &jobs,
             "",
             BRIDGE_RESET_COUNTER.get(),
+            peri_time::monotonic_now(),
             budget,
         ),
         0

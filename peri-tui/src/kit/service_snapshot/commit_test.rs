@@ -258,6 +258,34 @@ fn test_mcp_refresh_preserves_other_projection_owners() {
 
 #[test]
 #[serial]
+fn cron_revision_change_does_not_reject_narrow_mcp_publication() {
+    let expected = reset();
+    // MCP 动作刷新只承载 MCP 结果；期间的 Cron 重读 bump 不得把它判成过期。
+    super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let servers = vec![McpServerSummary {
+        name: "narrow".into(),
+        ..Default::default()
+    }];
+    assert!(super::commit_projection(
+        None,
+        &expected,
+        &[],
+        ProjectionUpdate::Mcp(servers.clone())
+    ));
+    assert_eq!(MCP_SERVERS.state().read().as_slice(), servers.as_slice());
+
+    // 整批采样同时携带 Cron：同一修订号变化必须整批拒绝。
+    let expected = reset();
+    super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    assert!(
+        !super::commit_projection(None, &expected, &[], ProjectionAtoms::default()),
+        "整批发布必须同时校验 Cron 修订号"
+    );
+    reset();
+}
+
+#[test]
+#[serial]
 fn test_action_refresh_invalidates_older_periodic_projection() {
     let stale = reset();
     let current = SERVICE_SNAPSHOT.state().read().clone();

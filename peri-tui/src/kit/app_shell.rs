@@ -216,12 +216,15 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let bridge_reset_rows = hooks.use_atom(&atoms::BRIDGE_RESET_COUNTER);
     let bottom_budget =
         crate::kit::bg_task_area::rows::bottom_area_budget(term_h, plan.status_bar.height());
+    // 同一时刻同时交给预算与绘制组件：完成 3s 缓冲的判定不会各读一次时钟。
+    let bottom_now = peri_time::monotonic_now();
     let bottom_rows = crate::kit::bg_task_area::planned_bottom_rows(
         &display_rows.read(),
         &cron_projection_rows.read(),
         &cron_jobs_rows.read(),
         active_session_handle.read().as_str(),
         *bridge_reset_rows.read(),
+        bottom_now,
         bottom_budget,
     );
 
@@ -276,6 +279,7 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             BgTaskArea(
                                 max_width: grid.line_width() as usize,
                                 max_height: bottom_budget,
+                                now: Some(bottom_now),
                             )
                         }
                     }

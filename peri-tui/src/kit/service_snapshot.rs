@@ -39,6 +39,7 @@ pub use refresh::*;
 pub(crate) use commit::{SessionFieldUpdate, publish_session_fields};
 pub(crate) use cron_refresh::refresh_cron_projection;
 pub(crate) use cron_refresh::spawn_cron_refresh;
+pub(crate) use session_services::clear_cron_capability_denied;
 
 #[cfg(test)]
 pub(crate) use cron_refresh::RefreshGuard;

@@ -196,13 +196,37 @@ impl From<ProjectionAtoms> for ProjectionUpdate {
     }
 }
 
+/// Cron 视图的修订号校验与发布在同一临界区完成。
+///
+/// TUI 有多个 worker：若不串行化，「校验通过」与「写入 atom」之间可插入另一个
+/// 发布者（bump 修订号、发布更新的结果），旧响应随后覆盖新响应。周期整批与按需
+/// 重读使用同一把锁，锁内没有 await。
+static CRON_PUBLISH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_cron_publication() -> std::sync::MutexGuard<'static, ()> {
+    CRON_PUBLISH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 在发布临界区内领取新的 Cron 修订号。
+pub(super) fn claim_cron_revision() -> u64 {
+    let _publication = lock_cron_publication();
+    super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
 pub(super) fn commit_projection(
     src_client: Option<&AcpTuiClient>,
     expected: &ProjectionIdentity,
     patches: &[SnapshotPatch],
     atoms: impl Into<ProjectionUpdate>,
 ) -> bool {
-    if !identity_is_current(src_client, expected) {
+    let atoms = atoms.into();
+    // 窄 MCP 发布只承载 MCP 结果：Cron 修订号变化不应淘汰它。整批采样同时
+    // 携带 Cron，必须校验两个来源的修订号。
+    let narrow_mcp = matches!(atoms, ProjectionUpdate::Mcp(_));
+    let _publication = lock_cron_publication();
+    if !identity_is_current(src_client, expected, !narrow_mcp) {
         return false;
     }
 
@@ -264,15 +288,13 @@ pub(super) fn commit_projection(
         }
     }
 
-    let atoms = match atoms.into() {
+    let atoms = match atoms {
         ProjectionUpdate::Mcp(servers) => {
             write_if_changed(&MCP_SERVERS.state(), servers);
             return true;
         }
         ProjectionUpdate::All(atoms) => *atoms,
     };
-    // 周期批发布 Cron 视图：无论成功或失败，它都不再是「按需重读刚发布的结果」。
-    super::CRON_REREAD_PUBLISHED.store(0, std::sync::atomic::Ordering::Release);
     write_if_changed(&CURRENT_SESSION_TITLE.state(), atoms.title);
     write_if_changed(&SERVICE_PROJECTION_ERROR.state(), atoms.projection_error);
     write_if_changed(&PLUGIN_PROJECTION_ERROR.state(), atoms.plugin_error);
@@ -301,7 +323,9 @@ pub(super) fn publish_cron_projection(
     cron: CronProjection,
     jobs: Vec<CronJobSummary>,
 ) -> bool {
-    if !identity_is_current(client, expected) {
+    // 校验与写入同一临界区：另一个重读/周期批不能在这两步之间插入并发布。
+    let _publication = lock_cron_publication();
+    if !identity_is_current(client, expected, true) {
         return false;
     }
     let total = jobs.len();
@@ -322,13 +346,14 @@ pub(super) fn publish_cron_projection(
     }
     write_if_changed(&CRON_JOBS.state(), jobs);
     write_if_changed(&CRON_PROJECTION.state(), cron);
-    // 标记当前视图由按需重读发布：周期批失败不得降级它。
-    super::CRON_REREAD_PUBLISHED
-        .store(expected.cron_revision, std::sync::atomic::Ordering::Release);
     true
 }
 
-fn identity_is_current(client: Option<&AcpTuiClient>, expected: &ProjectionIdentity) -> bool {
+fn identity_is_current(
+    client: Option<&AcpTuiClient>,
+    expected: &ProjectionIdentity,
+    check_cron_revision: bool,
+) -> bool {
     let current_cwd = ACTIVE_EXECUTION_CWD.state().read().clone();
     let current_session = ACTIVE_SESSION_ID.state().read().clone();
     let current_generation = client.and_then(AcpTuiClient::stable_session_identity);
@@ -344,7 +369,7 @@ fn identity_is_current(client: Option<&AcpTuiClient>, expected: &ProjectionIdent
         && current_page_count == expected.page_count
         && current_bridge_reset == expected.bridge_reset
         && super::mcp_revision() == expected.mcp_revision
-        && super::cron_revision() == expected.cron_revision
+        && (!check_cron_revision || super::cron_revision() == expected.cron_revision)
 }
 
 fn write_if_changed<T>(state: &Handle<T>, next: T)

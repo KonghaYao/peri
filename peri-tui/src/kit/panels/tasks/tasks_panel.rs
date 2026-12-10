@@ -87,13 +87,12 @@ pub fn TasksPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let cron_jobs: Vec<CronJobSummary> = cron_store.read().clone();
     let _ = cron_store;
     let cron_projection = hooks.use_atom(&CRON_PROJECTION);
-    let (cron_rows, cron_notice) = cron_section_state(
+    let (cron_rows, cron_known, cron_notice) = cron_section_state(
         &cron_projection.read(),
         ACTIVE_SESSION_ID.state().read().as_str(),
         BRIDGE_RESET_COUNTER.get(),
         cron_jobs.len(),
     );
-    let cron_known = cron_notice.is_none();
 
     // SubAgent（从 VIEW_MODELS 扫描）
     let vm_store = hooks.use_atom(&VIEW_MODELS);
@@ -711,28 +710,48 @@ pub(super) fn hint_line(key: &str, theme: &ThemeDefinition) -> Line<'static> {
     )])
 }
 
-/// Cron 段的读取状态与有效计数：`notice == None` 表示取得过成功的计划快照
-/// （含标记过期的只读值），此时列表长度就是真实项数。
+/// Cron 段的读取状态与有效计数：`(项数, 计数可信, 状态行)`。
 ///
-/// 来源不连续、读取中、不可用与读取失败各自给出文案；它们的列表长度都**不**表示
-/// 「零项」，有效计数一律为 0。
+/// - 成功快照（含标记过期的只读值）报真实项数；过期值另行给出带原因的标记，
+///   不能只显示列表而不说明它已过期。
+/// - 来源不连续、读取中、不可用与读取失败都不报告项数（计数可信 = false）：
+///   它们的列表长度**不**表示「零项」。
 pub(super) fn cron_section_state(
     projection: &crate::kit::atoms::CronProjection,
     session_id: &str,
     bridge_reset: u64,
     job_count: usize,
-) -> (usize, Option<String>) {
+) -> (usize, bool, Option<String>) {
     use crate::kit::atoms::CronProjectionPhase;
 
     if !projection.is_same_scope(session_id, bridge_reset) {
-        return (0, Some(i18n::tr("panel-tasks-cron-unavailable")));
+        return (0, false, Some(i18n::tr("panel-tasks-cron-unavailable")));
     }
     match projection.phase {
-        CronProjectionPhase::Ready | CronProjectionPhase::Stale => (job_count, None),
-        CronProjectionPhase::Loading => (0, Some(i18n::tr("panel-tasks-cron-loading"))),
-        CronProjectionPhase::Unavailable => (0, Some(i18n::tr("panel-tasks-cron-unavailable"))),
+        CronProjectionPhase::Ready => (job_count, true, None),
+        CronProjectionPhase::Stale => (
+            job_count,
+            true,
+            Some(i18n::tr_args(
+                "panel-tasks-cron-stale",
+                &[(
+                    "detail".to_string(),
+                    FluentValue::from(
+                        projection
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| i18n::tr("bg-task-cron-stale-reason")),
+                    ),
+                )],
+            )),
+        ),
+        CronProjectionPhase::Loading => (0, false, Some(i18n::tr("panel-tasks-cron-loading"))),
+        CronProjectionPhase::Unavailable => {
+            (0, false, Some(i18n::tr("panel-tasks-cron-unavailable")))
+        }
         CronProjectionPhase::Failed => (
             0,
+            false,
             Some(i18n::tr_args(
                 "panel-tasks-cron-failed",
                 &[(

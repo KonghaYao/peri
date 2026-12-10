@@ -78,26 +78,70 @@ pub(super) struct SourceErrors {
     pub mcp: Option<String>,
 }
 
+/// 已确认「本会话实例没有 Cron 能力」的事实。
+///
+/// 按需重读与周期采样是两条独立路径：重读收到 `-32601` 后若只改已发布 atom，
+/// 周期采样仍会重发 `cron/list`，下一次超时又会把「不可用」翻成「读取失败」。
+/// 事实按 ACP 稳定会话实例记录：实例变化后不再匹配，会话边界同步清除。
+static CRON_CAPABILITY_DENIED: std::sync::Mutex<Option<(String, u64, u64)>> =
+    std::sync::Mutex::new(None);
+
+pub(super) fn mark_cron_capability_denied(identity: &(String, u64), bridge_reset: u64) {
+    *CRON_CAPABILITY_DENIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((identity.0.clone(), identity.1, bridge_reset));
+}
+
+pub(crate) fn clear_cron_capability_denied() {
+    *CRON_CAPABILITY_DENIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+pub(super) fn cron_capability_denied(identity: &(String, u64), bridge_reset: u64) -> bool {
+    CRON_CAPABILITY_DENIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|(session, generation, reset)| {
+            session == &identity.0 && *generation == identity.1 && *reset == bridge_reset
+        })
+}
+
 impl SessionServices {
     pub(super) async fn refresh(
         &mut self,
         source: &super::SnapshotSource,
         session_id: &str,
         identity: Option<&(String, u64)>,
+        bridge_reset: u64,
     ) -> ServiceObservation {
         if let Some(client) = &source.client
             && !session_id.is_empty()
-            && identity.is_some_and(|owner| owner.0 == session_id)
+            && let Some(identity) = identity
+            && identity.0 == session_id
         {
-            // 本实例首次进入可查询状态：先标 Loading，空列表不能顶替「读取中」。
-            // 已判定的能力缺失不再回到 Loading——它不表示「这次正在读」。
-            if self.cron.phase == CronProjectionPhase::Unavailable
+            if cron_capability_denied(identity, bridge_reset) {
+                // 另一条读取路径已确认能力关闭：本实例不再重发查询，也不把
+                // 「不可用」降级成「读取失败」。
+                self.cron.phase = CronProjectionPhase::Unavailable;
+                self.cron.jobs.clear();
+                self.cron.error = None;
+                self.cron.capability_unsupported = true;
+            } else if self.cron.phase == CronProjectionPhase::Unavailable
                 && !self.cron.capability_unsupported
             {
+                // 本实例首次进入可查询状态：先标 Loading，空列表不能顶替「读取中」。
+                // 已判定的能力缺失不再回到 Loading——它不表示「这次正在读」。
                 self.cron.phase = CronProjectionPhase::Loading;
                 self.cron.error = None;
             }
             let errors = query(client, session_id, self).await;
+            if self.cron.phase == CronProjectionPhase::Ready {
+                // 查询成功证明能力仍在：清掉另一条路径留下的否定记录。
+                clear_cron_capability_denied();
+            }
             return ServiceObservation {
                 hooks: self.hooks.clone(),
                 plugins: self.plugins.clone(),
@@ -319,11 +363,13 @@ pub(super) async fn query(
 /// 周期采样失败时，优先采用同作用域最近一次可读发布值。
 ///
 /// 采用方向是单向的：
-/// - 当前视图由按需重读发布（`CRON_REREAD_PUBLISHED`）且可读时，本批失败不降级它
-///   （`Ready` 保持成功，`Stale` 保持过期）；
-/// - 否则本批失败可采用最近的可读发布列表，但必须标为 `Stale` 并带本批原因；
+/// - 本批失败可采用最近的可读发布列表，但必须标为 `Stale` 并带**本批**原因；
 /// - `Unavailable`（没有可查询实例）与 `Loading` 观察值不参与合并，避免产出
 ///   「过期但没有失败原因」的状态。
+///
+/// 更早开始的周期批不会走到可发布状态：提交门按修订号整批拒绝它。能通过门的
+/// 失败批至少与最近一次重读同样新，因此它必须把视图标为过期并报告本次失败，
+/// 而不是沿用重读的 `Ready` 把失败藏起来。
 pub(super) fn merge_published_cron(
     observation: &mut CronObservation,
     published: &crate::kit::atoms::CronProjection,
@@ -341,24 +387,6 @@ pub(super) fn merge_published_cron(
         return;
     }
     if !published.matches_scope(session_id, bridge_reset) {
-        return;
-    }
-    // 当前视图由按需重读发布：它发布的可读结果不能被本批失败降级。
-    // 周期批自己发布时会清空该标记，因此周期成功→周期失败仍按过期呈现。
-    let reread_owns_view = super::cron_reread_published() != 0;
-    if reread_owns_view && published.has_readable_jobs() {
-        observation.jobs = published_jobs.to_vec();
-        observation.phase = published.phase;
-        observation.capability_unsupported = false;
-        if published.phase == Phase::Ready {
-            observation.error = None;
-        } else {
-            observation.error = observation
-                .error
-                .clone()
-                .or_else(|| published.error.clone())
-                .or_else(stale_reason);
-        }
         return;
     }
     if published.has_readable_jobs() {

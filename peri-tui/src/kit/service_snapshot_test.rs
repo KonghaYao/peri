@@ -1075,32 +1075,21 @@ async fn cron_capability_off_is_unavailable_and_not_retried_periodically() {
     src.client.expect("fixture client is present").close();
 }
 
-/// 「当前视图由按需重读发布」标记的保存/恢复。
-struct RereadPublishedGuard(u64);
-
-impl RereadPublishedGuard {
-    fn install() -> Self {
-        Self(super::CRON_REREAD_PUBLISHED.swap(1, std::sync::atomic::Ordering::AcqRel))
-    }
-}
-
-impl Drop for RereadPublishedGuard {
-    fn drop(&mut self) {
-        super::CRON_REREAD_PUBLISHED.store(self.0, std::sync::atomic::Ordering::Release);
-    }
-}
-
-/// 旧修订的周期批失败后晚到：整批丢弃，不得把按需重读的 Ready 降级为 Stale。
+/// 更晚开始的周期批失败：保留重读的列表，但必须标为过期并报告本次失败。
+///
+/// 提交门保证更早开始的批次到不了发布：这里第一轮 tick 从重读修订号之后开始，
+/// 它的失败是可发布的最新证据；第二轮 tick 在另一重读 bump 前开始、之后返回，
+/// 整批被修订门丢弃，不能改写第一轮的结果。
 #[tokio::test]
 #[serial]
-async fn late_periodic_batch_does_not_downgrade_the_newer_reread() {
+async fn later_periodic_failure_marks_the_reread_view_stale() {
     reset_snapshot_atoms();
     let tmp = tempfile::tempdir()
-        .expect("late periodic batch: isolated fixture workspace must remain accessible");
+        .expect("later periodic failure: isolated fixture workspace must remain accessible");
     let cwd = tmp
         .path()
         .to_str()
-        .expect("late periodic batch: fixture paths and protocol text must be valid UTF-8");
+        .expect("later periodic failure: fixture paths and protocol text must be valid UTF-8");
     let (client, _cron_requests) = snapshot_client_with_cron(
         cwd,
         vec![CronReply::Failed, CronReply::FailedAfterRereadBump],
@@ -1123,37 +1112,95 @@ async fn late_periodic_batch_does_not_downgrade_the_newer_reread() {
         session_id: session.into(),
         bridge_reset: BRIDGE_RESET_COUNTER.get(),
     };
-    CRON_PROJECTION.set(ready.clone());
-    // 按需重读先 bump 自己的修订号；其成功结果已发布（视图由重读发布）。
+    CRON_PROJECTION.set(ready);
+    // 按需重读先 bump 自己的修订号；其成功结果已发布。
     super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    let _reread = RereadPublishedGuard::install();
 
-    // 随后开始的周期 tick 读取失败：合并方向必须是单向的——已发布成功快照不被降级。
+    // 随后开始的周期 tick 读取失败：保留较新的列表，但本次失败必须可见。
     super::tick_once(&src, &mut isolated_refresh())
         .await
-        .expect("late periodic batch: tick must complete");
+        .expect("later periodic failure: tick must complete");
+    let after_failure = CRON_PROJECTION.state().read().clone();
     assert_eq!(
-        CRON_PROJECTION.state().read().phase,
-        crate::kit::atoms::CronProjectionPhase::Ready,
-        "周期失败不得把较新的成功快照降级为过期"
+        after_failure.phase,
+        crate::kit::atoms::CronProjectionPhase::Stale,
+        "能通过修订门的本批失败必须标为过期，不能把失败藏进 Ready"
+    );
+    assert!(
+        after_failure
+            .error
+            .as_deref()
+            .is_some_and(|reason| reason.contains("cron/list")),
+        "过期状态必须带本次失败原因：{after_failure:?}"
     );
     assert_eq!(CRON_JOBS.state().read()[0].id, "job-reread");
-    assert!(
-        CRON_PROJECTION.state().read().error.is_none(),
-        "成功快照不带失败原因"
-    );
 
-    // 周期批在另一个重读 bump 之前开始、之后返回：整批身份失效，同样不能降级。
+    // 周期批在另一个重读 bump 之前开始、之后返回：整批身份失效，不能改写结果。
     super::tick_once(&src, &mut isolated_refresh())
         .await
-        .expect("late periodic batch: second tick must complete");
+        .expect("later periodic failure: second tick must complete");
     assert_eq!(
-        CRON_PROJECTION.state().read().phase,
-        crate::kit::atoms::CronProjectionPhase::Ready,
+        *CRON_PROJECTION.state().read(),
+        after_failure,
         "旧修订的周期批必须整批丢弃"
     );
     assert_eq!(CRON_JOBS.state().read()[0].id, "job-reread");
     src.client.expect("fixture client is present").close();
+}
+
+/// 按需重读确认能力关闭后，周期采样共享该事实：不发 cron/list，也不翻成读取失败。
+#[tokio::test]
+#[serial]
+async fn reread_capability_denial_stops_periodic_cron_queries() {
+    reset_snapshot_atoms();
+    let tmp = tempfile::tempdir()
+        .expect("capability denial: isolated fixture workspace must remain accessible");
+    let cwd = tmp
+        .path()
+        .to_str()
+        .expect("capability denial: fixture paths and protocol text must be valid UTF-8");
+    let (client, cron_requests) =
+        snapshot_client_with_cron(cwd, vec![CronReply::Unsupported]).await;
+    let identity = client
+        .stable_session_identity()
+        .expect("capability denial: fixture session identity must be stable");
+    let _denied = CapabilityDenialGuard::install(&identity, BRIDGE_RESET_COUNTER.get());
+    let mut src = make_minimal_source(Some(client));
+    src.cwd = cwd.into();
+    ACTIVE_SESSION_ID.set(identity.0.clone());
+
+    super::tick_once(&src, &mut isolated_refresh())
+        .await
+        .expect("capability denial: tick must complete");
+    assert_eq!(
+        cron_requests.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "已确认能力关闭的会话实例不得周期重发 cron/list"
+    );
+    assert_eq!(
+        CRON_PROJECTION.state().read().phase,
+        crate::kit::atoms::CronProjectionPhase::Unavailable,
+        "共享的能力事实必须保持不可用，不能翻成读取失败"
+    );
+    assert!(CRON_PROJECTION.state().read().error.is_none());
+    assert!(CRON_JOBS.state().read().is_empty());
+    src.client.expect("fixture client is present").close();
+}
+
+/// 能力否定记录的保存/恢复：避免影响同线程后续用例。
+struct CapabilityDenialGuard;
+
+impl CapabilityDenialGuard {
+    fn install(identity: &(String, u64), bridge_reset: u64) -> Self {
+        super::session_services::mark_cron_capability_denied(identity, bridge_reset);
+        Self
+    }
+}
+
+impl Drop for CapabilityDenialGuard {
+    fn drop(&mut self) {
+        super::clear_cron_capability_denied();
+    }
 }
 
 use crate::kit::atoms::McpInitPhase;

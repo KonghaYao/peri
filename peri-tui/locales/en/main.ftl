@@ -1158,6 +1158,7 @@ panel-tasks-cron-unknown = unknown
 panel-tasks-cron-loading =   Cron: reading plans…
 panel-tasks-cron-unavailable =   Cron: unavailable
 panel-tasks-cron-failed =   Cron read failed: { $detail }
+panel-tasks-cron-stale =   Cron: stale read-only values (last refresh failed: { $detail })
 status-cron-loading = loading…
 status-cron-unavailable = unavailable
 status-cron-failed = read failed

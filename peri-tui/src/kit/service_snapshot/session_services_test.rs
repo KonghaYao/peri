@@ -9,25 +9,6 @@ use peri_acp::transport::types::AcpError;
 use peri_acp::transport::types::IncomingMessage;
 use serial_test::serial;
 
-/// 「当前视图由按需重读发布」标记的保存/恢复：合并方向依赖它。
-struct RereadPublishedGuard(u64);
-
-impl RereadPublishedGuard {
-    fn install() -> Self {
-        Self(super::super::CRON_REREAD_PUBLISHED.swap(0, std::sync::atomic::Ordering::AcqRel))
-    }
-
-    fn mark_reread() {
-        super::super::CRON_REREAD_PUBLISHED.store(1, std::sync::atomic::Ordering::Release);
-    }
-}
-
-impl Drop for RereadPublishedGuard {
-    fn drop(&mut self) {
-        super::super::CRON_REREAD_PUBLISHED.store(self.0, std::sync::atomic::Ordering::Release);
-    }
-}
-
 #[tokio::test]
 async fn successful_projection_then_partial_failure_preserves_last_good_and_reports_errors() {
     let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
@@ -340,8 +321,7 @@ async fn plugin_and_mcp_failure_do_not_fail_cron() {
 
 #[test]
 #[serial]
-fn published_newer_success_wins_over_the_periodic_cache() {
-    let _marker = RereadPublishedGuard::install();
+fn periodic_failure_keeps_newer_published_jobs_but_marks_stale() {
     let published = crate::kit::atoms::CronProjection {
         phase: crate::kit::atoms::CronProjectionPhase::Ready,
         error: None,
@@ -361,8 +341,6 @@ fn published_newer_success_wins_over_the_periodic_cache() {
         error: Some("cron/list: boom".into()),
         capability_unsupported: false,
     };
-    // 当前视图由按需重读发布：它的成功结果不得被本批失败降级。
-    RereadPublishedGuard::mark_reread();
     super::merge_published_cron(
         &mut observation,
         &published,
@@ -376,10 +354,10 @@ fn published_newer_success_wins_over_the_periodic_cache() {
     );
     assert_eq!(
         observation.phase,
-        super::CronProjectionPhase::Ready,
-        "已发布的成功快照不因本批失败降级为过期"
+        super::CronProjectionPhase::Stale,
+        "能通过修订门的本批失败必须标为过期并报告本次失败，不能把失败藏进 Ready"
     );
-    assert!(observation.error.is_none());
+    assert_eq!(observation.error.as_deref(), Some("cron/list: boom"));
 
     // 已发布的 Stale 只读值同样可能比周期缓存新（按需重读失败后保留的列表）。
     let stale_published = crate::kit::atoms::CronProjection {
@@ -440,7 +418,6 @@ fn published_newer_success_wins_over_the_periodic_cache() {
 #[test]
 #[serial]
 fn unavailable_observation_does_not_merge_into_stale() {
-    let _marker = RereadPublishedGuard::install();
     let published = crate::kit::atoms::CronProjection {
         phase: crate::kit::atoms::CronProjectionPhase::Ready,
         error: None,
@@ -478,7 +455,6 @@ fn unavailable_observation_does_not_merge_into_stale() {
 #[test]
 #[serial]
 fn merged_stale_always_carries_a_reason() {
-    let _marker = RereadPublishedGuard::install();
     let published = crate::kit::atoms::CronProjection {
         phase: crate::kit::atoms::CronProjectionPhase::Stale,
         error: None,
@@ -555,4 +531,24 @@ async fn capability_unsupported_is_unavailable_and_stops_periodic_retry() {
     server_task
         .await
         .expect("capability fixture exits with the client");
+}
+
+/// 会话边界（含同号重载）清除能力否定记录：新实例必须重新判定。
+#[test]
+#[serial]
+fn session_boundary_clears_capability_denial() {
+    let identity = ("capability-boundary".to_string(), 21);
+    let bridge_reset = crate::kit::atoms::BRIDGE_RESET_COUNTER.get();
+    super::mark_cron_capability_denied(&identity, bridge_reset);
+    assert!(super::cron_capability_denied(&identity, bridge_reset));
+
+    let previous_session = crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone();
+    let previous_reset = crate::kit::atoms::BRIDGE_RESET_COUNTER.get();
+    crate::kit::session_boundary::project_session_boundary(Some("capability-boundary"));
+    assert!(
+        !super::cron_capability_denied(&identity, bridge_reset),
+        "边界后的新实例必须重新判定能力，不能沿用上一实例的否定记录"
+    );
+    crate::kit::atoms::ACTIVE_SESSION_ID.set(previous_session);
+    crate::kit::atoms::BRIDGE_RESET_COUNTER.set(previous_reset);
 }
