@@ -50,32 +50,45 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let theme_def = hooks.use_atom(&THEME_ATOM);
     let selected = hooks.use_state(|| 0usize);
     let action_gates = hooks.use_state(actions::ActionGates::default);
+    // 待删任务的稳定身份（job.id）；None = 不在确认模式。
+    // 进入确认时固定 id，确认执行按 id 定位——确认期间列表刷新/重排不会把删除落到别的任务。
+    let confirm_delete = hooks.use_state(|| Option::<String>::None);
     let session = hooks.use_atom(&crate::kit::atoms::ACTIVE_SESSION_ID);
     let reset = hooks.use_atom(&crate::kit::atoms::BRIDGE_RESET_COUNTER);
     let action_scope =
         crate::application::operations::OperationScope::new(session.read().clone(), *reset.read());
+    // 会话实例变化（切换或**同号重载**）时清空本面板的局部选择：上一实例的选中下标
+    // 与待删目标都指向旧列表，重载后列表内容可能完全不同。动作门同样在此撤销。
     hooks.use_effect(
         {
             let scope = action_scope.clone();
-            move || actions::reset_scope(&mut action_gates.write(), scope)
+            move || {
+                actions::reset_scope(&mut action_gates.write(), scope);
+                *selected.write() = 0;
+                *confirm_delete.write() = None;
+            }
         },
         action_scope.clone(),
     );
-    // 待删任务的稳定身份（job.id）；None = 不在确认模式。
-    // 进入确认时固定 id，确认执行按 id 定位——确认期间列表刷新/重排不会把删除落到别的任务。
-    let confirm_delete = hooks.use_state(|| Option::<String>::None);
     // 外部滚动状态——面板滚轮仲裁（panel_scroll.rs）驱动，统一 3 行/格
     let sv = hooks.use_state(ScrollViewState::default);
 
     // S6c: 订阅 CRON_JOBS atom——后台 service_snapshot 2s 派生一次
     let jobs_store = hooks.use_atom(&CRON_JOBS);
-    let jobs: Vec<CronJobSummary> = jobs_store.read().clone();
-    let _ = jobs_store; // StoreState 是 Copy，无需显式 drop
     let _ = hooks.use_atom(&LANG_VERSION);
     let projection_error = hooks.use_atom(&SERVICE_PROJECTION_ERROR);
     let action_error = hooks.use_atom(&CRON_ACTION_ERROR);
     let cron_projection = hooks.use_atom(&CRON_PROJECTION);
     let projection = cron_projection.read().clone();
+    // 列表与来源作用域同源：读取阶段描述的是某个会话实例的观察值，列表也只在来源
+    // 连续时展示。边界撤下与发布临界区已覆盖主要窗口，这里再加一道渲染侧校验，
+    // 保证「文案说旧值不算数、列表却继续可操作」不会重新出现。
+    let in_scope = projection.is_same_scope(&session.read().clone(), *reset.read());
+    let jobs: Vec<CronJobSummary> = if in_scope {
+        jobs_store.read().clone()
+    } else {
+        Vec::new()
+    };
     // 读取失败后保留的只读值：只能查看/定位与重新读取，不能启停或删除。
     let read_only = phase_is_read_only(&projection, &session.read().clone(), *reset.read());
 

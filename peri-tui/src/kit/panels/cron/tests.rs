@@ -92,7 +92,14 @@ impl PanelAtomsGuard {
         };
         *CRON_JOBS.state().write() = jobs;
         *CRON_ACTION_ERROR.state().write() = None;
-        CRON_PROJECTION.set(crate::kit::atoms::CronProjection::default());
+        // 面板只渲染与当前会话实例同源的列表：夹具的作用域必须取当前会话/代次，
+        // 否则「默认投影为无来源」会让所有列表断言依赖 ambient（可能非空）会话号。
+        CRON_PROJECTION.set(crate::kit::atoms::CronProjection {
+            phase: crate::kit::atoms::CronProjectionPhase::Unavailable,
+            error: None,
+            session_id: crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone(),
+            bridge_reset: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
+        });
         *CRON_LOCATE_JOB_ID.state().write() = None;
         previous
     }
@@ -213,6 +220,72 @@ fn reset_effect_cancels_pending_ticket_on_next_frame() {
     });
 }
 
+/// 同号会话重载（会话号不变、边界代次前进）必须撤下面板的局部选择与确认态。
+///
+/// 上一实例的选中下标与待删目标都指向旧列表；重载后列表可能完全不同，残留的
+/// 确认态会在下一次 Enter 时删掉新列表里同一位序的计划。
+#[test]
+#[serial]
+fn same_session_reload_clears_panel_selection_and_armed_delete() {
+    let _atoms = PanelAtomsGuard::install(vec![job(0), job(1), job(2)]);
+    let _reset = ResetGuard(crate::kit::atoms::BRIDGE_RESET_COUNTER.get());
+    mount_panel_frames(3, move |frame, panel| match frame {
+        1 => {
+            *panel.selected.write() = 2;
+            *panel.confirm_delete.write() = Some("job2".into());
+            crate::kit::atoms::BRIDGE_RESET_COUNTER
+                .set(crate::kit::atoms::BRIDGE_RESET_COUNTER.get() + 1);
+        }
+        2 => {
+            assert_eq!(
+                *panel.selected.read(),
+                0,
+                "重载后不得保留上一实例的选中下标"
+            );
+            assert!(
+                panel.confirm_delete.read().is_none(),
+                "重载后不得保留待删目标"
+            );
+        }
+        _ => {}
+    });
+}
+
+/// 列表只在来源连续时渲染与响应：别的会话实例的计划不能借当前面板显示或操作。
+#[test]
+#[serial]
+fn plans_from_another_scope_are_neither_rendered_nor_actionable() {
+    let _atoms = PanelAtomsGuard::install(vec![job(0), job(1)]);
+    // 列表 atom 里仍有旧实例的数据，但读取阶段的来源代次已前进。
+    CRON_PROJECTION.set(crate::kit::atoms::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone(),
+        bridge_reset: crate::kit::atoms::BRIDGE_RESET_COUNTER.get() + 1,
+    });
+    let actions = captured();
+    let buffer = mount_panel({
+        let actions = actions.clone();
+        move |panel| {
+            assert_eq!(
+                panel.event(key(KeyCode::Enter), &actions),
+                EventResult::Consumed,
+                "事件仍被面板消费，但不得产生动作"
+            );
+        }
+    });
+    let text = buffer_text(&buffer);
+    assert!(
+        !text.contains("expr00") && !text.contains("expr01"),
+        "来源不连续时不得渲染旧实例的计划：{text}"
+    );
+    assert!(
+        actions.borrow().is_empty(),
+        "来源不连续时不得对旧实例计划派发动作：{:?}",
+        actions.borrow()
+    );
+}
+
 impl MountedPanel {
     /// 走真实事件入口（动作出口注入捕获闭包）：视口按 `TEST_AREA` 推导，与组件渲染同源。
     fn event(&self, event: Event, captured: &Captured) -> EventResult {
@@ -221,14 +294,16 @@ impl MountedPanel {
 
     /// 指定面板区域的同一入口——用于断言矮面板的命中窗口。
     fn event_in(&self, event: Event, area: Rect, captured: &Captured) -> EventResult {
-        let jobs = CRON_JOBS.state().read().clone();
         let projection = CRON_PROJECTION.state().read().clone();
         let session = crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone();
-        let read_only = super::phase_is_read_only(
-            &projection,
-            &session,
-            crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
-        );
+        let reset = crate::kit::atoms::BRIDGE_RESET_COUNTER.get();
+        // 与组件同源的可见列表：来源不连续时不展示、也不命中旧列表。
+        let jobs = if projection.is_same_scope(&session, reset) {
+            CRON_JOBS.state().read().clone()
+        } else {
+            Vec::new()
+        };
+        let read_only = super::phase_is_read_only(&projection, &session, reset);
         let viewport = ListViewport::for_content_rows(
             crate::kit::panels::shared::list::content_rows(Some(area), area.height),
             super::list_metrics(jobs.is_empty()),
