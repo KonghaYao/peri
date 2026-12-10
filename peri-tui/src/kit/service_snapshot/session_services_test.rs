@@ -351,6 +351,33 @@ fn published_newer_success_wins_over_the_periodic_cache() {
     );
     assert_eq!(observation.phase, super::CronProjectionPhase::Stale);
 
+    // 已发布的 Stale 只读值同样可能比周期缓存新（按需重读失败后保留的列表）。
+    let stale_published = crate::kit::atoms::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Stale,
+        error: Some("cron/list: timeout".into()),
+        session_id: "session-a".into(),
+        bridge_reset: 3,
+    };
+    let mut stale_local = super::CronObservation {
+        phase: super::CronProjectionPhase::Stale,
+        jobs: vec![CronJobSummary {
+            id: "older".into(),
+            ..Default::default()
+        }],
+        error: Some("cron/list: boom".into()),
+    };
+    super::merge_published_cron(
+        &mut stale_local,
+        &stale_published,
+        &published_jobs,
+        "session-a",
+        3,
+    );
+    assert_eq!(
+        stale_local.jobs[0].id, "newer",
+        "可读的过期发布值也不得被更旧的缓存覆盖"
+    );
+
     // 另一个会话实例的发布值不得被采用。
     let mut other = super::CronObservation {
         phase: super::CronProjectionPhase::Failed,

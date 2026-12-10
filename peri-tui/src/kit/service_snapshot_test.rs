@@ -36,6 +36,9 @@ fn reset_snapshot_atoms() {
     THREAD_LIST_ERROR.set(None);
     THREAD_LIST.state().write().clear();
     SERVICE_PROJECTION_ERROR.set(None);
+    // 失败合并会参考已发布的 Cron 快照；隔离上一用例留下的列表与阶段。
+    CRON_JOBS.state().write().clear();
+    CRON_PROJECTION.set(crate::kit::atoms::CronProjection::default());
 }
 
 fn isolated_refresh() -> SlowSnapshotRefresh {

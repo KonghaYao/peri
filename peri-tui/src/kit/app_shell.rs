@@ -207,9 +207,11 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let grid = GridSpec::grid_for(term_w);
     // 底部任务区的高度预算同时约束输入区：消息、输入与底部行共享终端高度。
     // 预算限制底部区域最多能占多少；输入区按它最近一帧的实际行数收紧。
+    // 订阅上报值——底部行数变化必须触发本组件重算 composer 预算。
+    let reported_bottom_rows = hooks.use_atom(&atoms::BG_TASK_AREA_ROWS);
     let bottom_budget =
         crate::kit::bg_task_area::rows::bottom_area_budget(term_h, plan.status_bar.height());
-    let bottom_rows = crate::kit::atoms::BG_TASK_AREA_ROWS.get();
+    let bottom_rows = *reported_bottom_rows.read();
 
     if wizard_active {
         element! {

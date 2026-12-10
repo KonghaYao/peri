@@ -83,6 +83,25 @@ pub struct InputAreaProps {
     pub grid: GridSpec,
 }
 
+/// 点击的视觉行 → 文本视觉行：与渲染共用 [`viewport_window`]。
+///
+/// composer 只渲染以光标为中心的窗口（高度 = 可见编辑行数）；点击行必须加上同一
+/// 窗口起点。填充行（窗口外）返回 `None`。
+#[must_use]
+pub(crate) fn clicked_visual_row(
+    wrap: &peri_tui_components::textarea::WrapResult,
+    click_visual_row: usize,
+    viewport_height: usize,
+) -> Option<usize> {
+    let (start, end) = peri_tui_components::textarea::viewport_window(
+        wrap.total_visual_rows,
+        wrap.cursor_visual_row,
+        viewport_height,
+    );
+    let row = start.checked_add(click_visual_row)?;
+    (row < end).then_some(row)
+}
+
 /// composer 编辑行数上限：降级上限与底部任务区剩余空间取更小者。
 ///
 /// `hard_cap == None` 表示没有额外限制；结果至少为 1 行（composer 至少显示一行）。
@@ -473,6 +492,9 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
         // [Slice 3a] §3.1/§10 对齐：正文起点 = prompt 前缀宽度（outer1+accent1+gap），
         // 随 grid gap 变化（gap=1 → 3，gap=2 → 4）。
         let grid_cl = props.grid;
+        // 点击映射按当帧文本重新推导可见行数（底部区域收紧后的值）。
+        let max_lines_cl = props.max_lines;
+        let max_editor_rows_cl = props.max_editor_rows;
         hooks.use_event_handler(
             ratatui_kit::prelude::EventScope::Global,
             ratatui_kit::prelude::EventPriority::High,
@@ -518,8 +540,13 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
                                     .max(1) as usize;
                                 let wr =
                                     peri_tui_components::textarea::wrap_text(&s.text, s.cursor, tw);
-                                if click_visual_row < wr.total_visual_rows {
-                                    let vl = &wr.visual_lines[click_visual_row];
+                                let viewport_rows =
+                                    effective_max_editor_rows(max_lines_cl, max_editor_rows_cl)
+                                        as usize;
+                                if let Some(visual_row) =
+                                    clicked_visual_row(&wr, click_visual_row, viewport_rows)
+                                {
+                                    let vl = &wr.visual_lines[visual_row];
                                     let mut col = 0usize;
                                     let mut target_char = vl.char_range.0;
                                     for (i, ch) in vl.text.char_indices() {

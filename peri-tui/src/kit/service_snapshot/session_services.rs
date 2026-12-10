@@ -272,11 +272,12 @@ pub(super) async fn query(
     errors
 }
 
-/// 周期采样失败时，优先采用同作用域最近一次成功发布值。
+/// 周期采样失败时，优先采用同作用域最近一次可读发布值。
 ///
-/// 按需重读（`refresh_cron_projection`）成功后写的是 atom，周期采样缓存仍是旧值；
-/// 若直接按旧缓存发布「过期只读值」，界面会回退到更旧的列表。已发布快照为
-/// `Ready` 时它必然是最新成功值，采用它并降级为 `Stale`。
+/// 按需重读（`refresh_cron_projection`）写到 atom 的列表（成功为 `Ready`，
+/// 失败但保留只读值为 `Stale`）可能比周期采样缓存更新；若直接按旧缓存发布
+/// 「过期只读值」，界面会回退到更旧的列表。可读发布值不早于周期缓存，采用它
+/// 并保持/降级为 `Stale`。
 pub(super) fn merge_published_cron(
     observation: &mut CronObservation,
     published: &crate::kit::atoms::CronProjection,
@@ -287,9 +288,7 @@ pub(super) fn merge_published_cron(
     if observation.phase == CronProjectionPhase::Ready {
         return;
     }
-    if published.phase != CronProjectionPhase::Ready
-        || !published.matches_scope(session_id, bridge_reset)
-    {
+    if !published.has_readable_jobs() || !published.matches_scope(session_id, bridge_reset) {
         return;
     }
     observation.jobs = published_jobs.to_vec();
