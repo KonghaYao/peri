@@ -329,6 +329,49 @@ pub(super) fn publish_cron_projection(
     if !identity_is_current(client, expected, false, true) {
         return false;
     }
+    write_cron_publication(cron, jobs);
+    true
+}
+
+/// 发布一次读取失败：在发布临界区内决定是否保留当前可读值。
+///
+/// 失败回退必须在锁内选值：重读在读到列表 A 之后可能被更晚开始的周期批抢先
+/// 发布更新的列表 B；若在锁外克隆 A，重读会用旧列表覆盖 B。锁内读取当前
+/// `CRON_JOBS`/`CRON_PROJECTION`，能保留的就是最新可读值。
+pub(super) fn publish_cron_failure(
+    client: Option<&AcpTuiClient>,
+    expected: &ProjectionIdentity,
+    error: String,
+) -> bool {
+    let _publication = lock_cron_publication();
+    if !identity_is_current(client, expected, false, true) {
+        return false;
+    }
+    let published = CRON_PROJECTION.state().read().clone();
+    let readable = published.matches_scope(&expected.session_id, expected.bridge_reset)
+        && published.has_readable_jobs();
+    let (phase, jobs) = if readable {
+        (
+            crate::kit::atoms::CronProjectionPhase::Stale,
+            CRON_JOBS.state().read().clone(),
+        )
+    } else {
+        (crate::kit::atoms::CronProjectionPhase::Failed, Vec::new())
+    };
+    write_cron_publication(
+        CronProjection {
+            phase,
+            error: Some(error),
+            session_id: expected.session_id.clone(),
+            bridge_reset: expected.bridge_reset,
+        },
+        jobs,
+    );
+    true
+}
+
+/// 写入一次 Cron 发布；调用方须持有 [`CRON_PUBLISH_LOCK`]。
+fn write_cron_publication(cron: CronProjection, jobs: Vec<CronJobSummary>) {
     let total = jobs.len();
     let enabled = jobs.iter().filter(|job| job.enabled).count();
     let handle = SERVICE_SNAPSHOT.state();
@@ -347,7 +390,6 @@ pub(super) fn publish_cron_projection(
     }
     write_if_changed(&CRON_JOBS.state(), jobs);
     write_if_changed(&CRON_PROJECTION.state(), cron);
-    true
 }
 
 fn identity_is_current(

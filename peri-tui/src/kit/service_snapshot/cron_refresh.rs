@@ -8,7 +8,6 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::acp_client::AcpTuiClient;
-use crate::kit::atoms::CronJobSummary;
 use crate::kit::atoms::CronProjection;
 use crate::kit::atoms::CronProjectionPhase;
 
@@ -52,30 +51,70 @@ pub(crate) async fn refresh_cron_projection(
     // 传输/超时与解码失败一样必须落到失败发布：重试没有可见结果就等于没有重试。
     // 能力事实只允许当前会话实例改写：迟到的旧实例结果不能清除或覆盖新实例的记录。
     let current = reread_scope_is_current(client, identity, bridge_reset);
-    let (phase, error, jobs) = match &outcome {
+    let published = match &outcome {
         Ok(value) => match super::session_services::decode_cron(value.clone()) {
             Ok(jobs) => {
                 // 能力仍可用：清掉另一条读取路径在**本实例**留下的否定记录。
                 if current {
                     super::session_services::clear_cron_capability_denied();
                 }
-                (CronProjectionPhase::Ready, None, jobs)
+                let cron = CronProjection {
+                    phase: CronProjectionPhase::Ready,
+                    error: None,
+                    session_id: identity.0.clone(),
+                    bridge_reset,
+                };
+                commit::publish_cron_projection(Some(client), &expected, cron, jobs)
             }
-            Err(error) => failure_state(identity, bridge_reset, error, current),
+            Err(error) => {
+                publish_failure(client, &expected, identity, bridge_reset, &error, current)
+            }
         },
-        Err(error) => failure_state(identity, bridge_reset, error.clone(), current),
+        Err(error) => publish_failure(client, &expected, identity, bridge_reset, error, current),
     };
-    let cron = CronProjection {
-        phase,
-        error,
-        session_id: identity.0.clone(),
-        bridge_reset,
-    };
-    let published = commit::publish_cron_projection(Some(client), &expected, cron, jobs);
     match outcome {
         Ok(_) => Ok(published),
         Err(error) => Err(error),
     }
+}
+
+/// 失败发布：能力关闭进入「不可用」；普通失败交给发布临界区选择保留值。
+fn publish_failure(
+    client: &AcpTuiClient,
+    expected: &commit::ProjectionIdentity,
+    identity: &(String, u64),
+    bridge_reset: u64,
+    error: &peri_acp::transport::types::AcpError,
+    current: bool,
+) -> bool {
+    if record_capability_unsupported(identity, bridge_reset, error, current) {
+        let cron = CronProjection {
+            phase: CronProjectionPhase::Unavailable,
+            error: None,
+            session_id: identity.0.clone(),
+            bridge_reset,
+        };
+        return commit::publish_cron_projection(Some(client), expected, cron, Vec::new());
+    }
+    commit::publish_cron_failure(Some(client), expected, format!("cron/list: {error}"))
+}
+
+/// `-32601` 是会话实例的稳定事实；只有当前实例可以写入。
+///
+/// 返回是否为能力关闭——是则调用方发布「不可用」，不再走保留只读值的失败路径。
+fn record_capability_unsupported(
+    identity: &(String, u64),
+    bridge_reset: u64,
+    error: &peri_acp::transport::types::AcpError,
+    current: bool,
+) -> bool {
+    if !super::session_services::cron_capability_unsupported(error) {
+        return false;
+    }
+    if current {
+        super::session_services::mark_cron_capability_denied(identity, bridge_reset);
+    }
+    true
 }
 
 /// 重读是否仍属于当前会话实例（响应返回后再次核对，避免迟到结果改写新实例状态）。
@@ -87,38 +126,6 @@ fn reread_scope_is_current(
     client.stable_session_identity().as_ref() == Some(identity)
         && ACTIVE_SESSION_ID.state().read().as_str() == identity.0
         && BRIDGE_RESET_COUNTER.get() == bridge_reset
-}
-
-/// 失败发布：能力关闭进入「不可用」；同作用域已有可读值时保留为标记过期的只读值，
-/// 否则标记读取失败。
-fn failure_state(
-    identity: &(String, u64),
-    bridge_reset: u64,
-    error: peri_acp::transport::types::AcpError,
-    current: bool,
-) -> (CronProjectionPhase, Option<String>, Vec<CronJobSummary>) {
-    if super::session_services::cron_capability_unsupported(&error) {
-        // 能力关闭是会话实例的稳定事实：记下来，周期采样据此停止重发。
-        // 只允许当前实例写入，旧实例的迟到结果不得覆盖新实例。
-        if current {
-            super::session_services::mark_cron_capability_denied(identity, bridge_reset);
-        }
-        return (CronProjectionPhase::Unavailable, None, Vec::new());
-    }
-    let session_id = identity.0.as_str();
-    let previous = CRON_PROJECTION.state().read().clone();
-    let readable = previous.matches_scope(session_id, bridge_reset) && previous.has_readable_jobs();
-    let jobs = if readable {
-        CRON_JOBS.state().read().clone()
-    } else {
-        Vec::new()
-    };
-    let phase = if readable {
-        CronProjectionPhase::Stale
-    } else {
-        CronProjectionPhase::Failed
-    };
-    (phase, Some(format!("cron/list: {error}")), jobs)
 }
 
 /// 用户主动重试：按当前客户端身份发起一次重读；没有可证明的会话实例时什么都不做。
@@ -155,10 +162,6 @@ use crate::kit::atoms::ACP_CLIENT_HANDLE;
 use crate::kit::atoms::ACTIVE_SESSION_ID;
 
 use crate::kit::atoms::BRIDGE_RESET_COUNTER;
-
-use crate::kit::atoms::CRON_JOBS;
-
-use crate::kit::atoms::CRON_PROJECTION;
 
 use crate::kit::atoms::THREAD_BROWSER_ARCHIVED;
 

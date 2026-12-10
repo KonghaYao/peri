@@ -295,16 +295,23 @@ fn stale_failure_state_does_not_write_the_capability_fact() {
     let unsupported =
         peri_acp::transport::types::AcpError::new(-32601, "session cron capability unsupported");
 
-    let (phase, error, jobs) =
-        super::failure_state(&identity, bridge_reset, unsupported.clone(), false);
-    assert_eq!(phase, CronProjectionPhase::Unavailable);
-    assert!(error.is_none() && jobs.is_empty());
+    assert!(super::record_capability_unsupported(
+        &identity,
+        bridge_reset,
+        &unsupported,
+        false
+    ));
     assert!(
         !super::super::session_services::cron_capability_denied(&identity, bridge_reset),
         "旧实例的迟到结果不得写入能力事实"
     );
 
-    let (_, _, _) = super::failure_state(&identity, bridge_reset, unsupported, true);
+    assert!(super::record_capability_unsupported(
+        &identity,
+        bridge_reset,
+        &unsupported,
+        true
+    ));
     assert!(
         super::super::session_services::cron_capability_denied(&identity, bridge_reset),
         "当前实例的结果必须写入能力事实"

@@ -319,6 +319,46 @@ fn mcp_revision_change_does_not_reject_cron_narrow_publication() {
 
 #[test]
 #[serial]
+fn failure_publication_retains_the_latest_readable_jobs() {
+    let mut identity = reset();
+    let session = "session-failure";
+    ACTIVE_SESSION_ID.set(session.into());
+    identity.session_id = session.into();
+    let bridge_reset = BRIDGE_RESET_COUNTER.get();
+    let latest = vec![super::CronJobSummary {
+        id: "job-latest".into(),
+        ..Default::default()
+    }];
+    *CRON_JOBS.state().write() = latest.clone();
+    CRON_PROJECTION.set(super::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: session.into(),
+        bridge_reset,
+    });
+
+    assert!(super::publish_cron_failure(
+        None,
+        &identity,
+        "cron/list: timeout".into()
+    ));
+    let projection = CRON_PROJECTION.state().read().clone();
+    assert_eq!(
+        projection.phase,
+        crate::kit::atoms::CronProjectionPhase::Stale
+    );
+    assert_eq!(projection.error.as_deref(), Some("cron/list: timeout"));
+    assert_eq!(
+        CRON_JOBS.state().read().as_slice(),
+        latest.as_slice(),
+        "失败回退必须在发布临界区内选取最新可读列表"
+    );
+    assert_eq!(SERVICE_SNAPSHOT.state().read().cron_total, 1);
+    reset();
+}
+
+#[test]
+#[serial]
 fn test_action_refresh_invalidates_older_periodic_projection() {
     let stale = reset();
     let current = SERVICE_SNAPSHOT.state().read().clone();
