@@ -15,6 +15,12 @@ pub struct AsyncContext {
     pub unprocessed_tool_calls: Arc<parking_lot::Mutex<Vec<String>>>,
     pub idle_wait_enabled: bool,
     pub idle_should_wait: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// 完成提醒准入使用的后台活动事实。
+    ///
+    /// 不复用 `idle_should_wait`：coordinator 的 turn 退出忽略 detach 的 Agent，
+    /// 但 Todo/Goal 仍须看到这些 Agent 在运行，不能在后台期间主动续跑。
+    /// `None` 时回落 `idle_should_wait`，保持 child/测试的既有语义。
+    pub background_activity: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// 有界等待到期且仍有未结算任务时返回交接快照（只返回一次）。
     /// `idle_should_wait` 返回 false 后由 loop 退出路径消费。
     pub pending_handoff: Option<
@@ -59,6 +65,13 @@ impl StageContextBuilder {
         self
     }
 
+    /// 设置完成提醒可见的后台活动探针（见 [`AsyncContext::background_activity`]）。
+    #[must_use]
+    pub fn with_background_activity(mut self, probe: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.async_ctx.background_activity = Some(probe);
+        self
+    }
+
     /// 有界等待到期时的交接快照探针（见 [`AsyncContext::pending_handoff`]）。
     #[must_use]
     pub fn with_pending_handoff(
@@ -97,6 +110,10 @@ impl Debug for AsyncContext {
             .field("child_settlement_present", &self.child_settlement.is_some())
             .field("idle_wait_enabled", &self.idle_wait_enabled)
             .field("idle_should_wait_present", &self.idle_should_wait.is_some())
+            .field(
+                "background_activity_present",
+                &self.background_activity.is_some(),
+            )
             .field("pending_handoff_present", &self.pending_handoff.is_some())
             .field("handoff_deadline_present", &self.handoff_deadline.is_some())
             .field("idle_registry_present", &self.idle_registry.is_some())

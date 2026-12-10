@@ -844,6 +844,12 @@ impl TaskManager {
         self.registry.count_by_kind(kind)
     }
 
+    /// 排除某类后的运行中任务数（单次加锁，供 turn 等待策略使用）。
+    #[must_use]
+    pub fn active_count_excluding(&self, kind: BgTaskKind) -> usize {
+        self.registry.active_count_excluding(kind)
+    }
+
     pub fn register_with_kind(
         &self,
         task: BackgroundTask,

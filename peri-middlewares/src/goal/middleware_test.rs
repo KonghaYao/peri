@@ -165,6 +165,67 @@ async fn test_after_agent_background_tasks_suppress_and_resume_goal() {
     }
 }
 
+/// [回归] coordinator 的 turn 退出探针忽略 detach 的 Agent 时，Goal 仍须把
+/// 后台活动视为忙碌：不注入主动续跑，也不推进 pending round。
+#[tokio::test]
+async fn test_coordinator_turn_wait_ignoring_agent_still_suppresses_goal_continuation() {
+    use peri_acp_types::tasks::{BgTaskKind, BgTaskRegistration, TaskManager as _};
+    use peri_agent::agent::agent_context::AgentContext;
+    use peri_agent::agent::async_tasks::TaskManager;
+    use peri_agent::agent::stages::StageContext;
+    use peri_agent::session::{FrozenContext, Session};
+
+    let manager = Arc::new(TaskManager::new());
+    manager
+        .register(BgTaskRegistration {
+            task_id: "detached-explorer".into(),
+            kind: BgTaskKind::Agent,
+            summary: "coordinator dispatch".into(),
+            pid: None,
+            kill: Some(Box::new(|| {})),
+        })
+        .unwrap();
+    let session = Session::new(
+        Arc::from("/tmp/goal-reminder-coordinator"),
+        FrozenContext::builder().build(),
+        None,
+    );
+    let ctx = StageContext::builder(
+        session.start_turn(),
+        session.transcript(),
+        session.queue().clone(),
+    )
+    // coordinator turn 退出：Agent 不进入等待。
+    .with_idle_should_wait(Arc::new(|| false))
+    // 完成提醒活动事实独立于 turn 退出策略。
+    .with_background_activity({
+        let manager = manager.clone();
+        Arc::new(move || manager.active_count() > 0)
+    })
+    .build();
+    let mut state = AgentContext::from_stage(&ctx);
+    let controller = Arc::new(MockController {
+        snapshot: parking_lot::Mutex::new(make_active_snapshot()),
+        continuation_count: std::sync::atomic::AtomicU64::new(0),
+        recovery_acknowledged: std::sync::atomic::AtomicU64::new(0),
+    });
+    let mw = GoalMiddleware::new(controller.clone(), None);
+    let output = AgentOutput::new("等待后台完成", 1);
+    let result = Middleware::after_agent(&mw, &mut state, &output)
+        .await
+        .unwrap();
+    assert!(
+        result.block_continue.is_none(),
+        "Agent 仍在运行时不得主动续跑"
+    );
+    assert!(
+        session.queue().drain_all_sync().is_empty(),
+        "后台期间不应注入 goal steering"
+    );
+    assert_eq!(controller.continuation_count.load(Ordering::Relaxed), 0);
+    assert_eq!(mw.pending_rounds.load(Ordering::Relaxed), 0);
+}
+
 #[tokio::test]
 async fn every_active_round_carries_the_same_task_continuation() {
     let controller = Arc::new(MockController {

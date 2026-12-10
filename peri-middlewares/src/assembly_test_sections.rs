@@ -411,6 +411,24 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
                     kill: Some(Box::new(|| {})),
                 })
                 .unwrap();
+            if kind == BgTaskKind::Agent {
+                // 生产装配的 coordinator 分支：turn 退出忽略 detach 的 Agent，
+                // 完成提醒仍看到同一活动。
+                input.coordinator_mode.set_active(true);
+                let idle = built.context.async_ctx.idle_should_wait.as_ref().unwrap()();
+                let active = built
+                    .context
+                    .async_ctx
+                    .background_activity
+                    .as_ref()
+                    .unwrap()();
+                input.coordinator_mode.set_active(false);
+                assert!(
+                    !idle,
+                    "supplied={supplied}: coordinator turn 不得等待 detach 的 Agent"
+                );
+                assert!(active, "supplied={supplied}: 完成提醒仍须看到 Agent 活动");
+            }
             let output = AgentOutput::new("等待后台完成", 1);
             let result = middleware_runner::run_after_agent(&built.context, output.clone())
                 .await

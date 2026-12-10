@@ -127,6 +127,71 @@ async fn test_after_agent_background_tasks_suppress_and_resume_todo() {
     }
 }
 
+/// [回归] coordinator 的 turn 退出探针忽略 detach 的 Agent 时，Todo 完成提醒
+/// 仍须看到后台活动：不得注入 todo_require_completion，也不得主动续跑。
+#[tokio::test]
+async fn test_coordinator_turn_wait_ignoring_agent_still_suppresses_todo_reminder() {
+    use peri_acp_types::tasks::{BgTaskKind, BgTaskRegistration, TaskManager as _};
+    use peri_agent::agent::agent_context::AgentContext;
+    use peri_agent::agent::async_tasks::TaskManager;
+    use peri_agent::agent::stages::StageContext;
+    use peri_agent::session::{FrozenContext, Session};
+
+    let manager = Arc::new(TaskManager::new());
+    manager
+        .register(BgTaskRegistration {
+            task_id: "detached-explorer".into(),
+            kind: BgTaskKind::Agent,
+            summary: "coordinator dispatch".into(),
+            pid: None,
+            kill: Some(Box::new(|| {})),
+        })
+        .unwrap();
+    let session = Session::new(
+        Arc::from("/tmp/todo-reminder-coordinator"),
+        FrozenContext::builder().build(),
+        None,
+    );
+    let ctx = StageContext::builder(
+        session.start_turn(),
+        session.transcript(),
+        session.queue().clone(),
+    )
+    // coordinator turn 退出：Agent 不进入等待。
+    .with_idle_should_wait(Arc::new(|| false))
+    // 完成提醒活动事实独立于 turn 退出策略。
+    .with_background_activity({
+        let manager = manager.clone();
+        Arc::new(move || manager.active_count() > 0)
+    })
+    .build();
+    let mut state = AgentContext::from_stage(&ctx);
+    let (mw, todo) = make_mw_with_items(
+        vec![TodoItem {
+            content: "等待交付".into(),
+            active_form: None,
+            status: TodoStatus::InProgress,
+        }],
+        true,
+    )
+    .await;
+    let output = AgentOutput::new("等待后台完成", 1);
+    let result = Middleware::after_agent(&mw, &mut state, &output)
+        .await
+        .unwrap();
+    assert!(
+        result.block_continue.is_none(),
+        "Agent 仍在运行时不得主动续跑"
+    );
+    assert!(
+        session.queue().drain_all_sync().is_empty(),
+        "后台期间不应注入 todo_require_completion"
+    );
+    let todo = todo.lock().await;
+    assert!(todo.require_completion);
+    assert_eq!(todo.items[0].status, TodoStatus::InProgress);
+}
+
 #[test]
 fn test_render_steering_包含当前todo状态() {
     let items = vec![

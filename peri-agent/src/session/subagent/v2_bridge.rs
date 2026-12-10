@@ -363,9 +363,11 @@ pub fn build_v2_subagent_context(
                     return None;
                 }
                 let tasks = manager.pending_handoff_tasks();
-                (!tasks.is_empty()).then(|| crate::agent::async_tasks::handoff::PendingHandoff {
-                    tasks,
-                    waited: wait.waited(),
+                (!tasks.is_empty()).then(|| {
+                    crate::agent::async_tasks::handoff::PendingHandoff::bounded_wait(
+                        tasks,
+                        wait.waited(),
+                    )
                 })
             }));
     }

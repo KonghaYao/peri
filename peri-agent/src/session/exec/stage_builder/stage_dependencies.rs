@@ -14,6 +14,9 @@ pub(super) struct StageDependencies {
     pub(super) compact_llm_for_v2: Option<Arc<dyn peri_model::Model>>,
     pub(super) idle_inbox: Option<Arc<SessionInbox>>,
     pub(super) idle_should_wait: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// 完成提醒可见的后台活动事实；与 `idle_should_wait` 分开，避免 coordinator
+    /// 的 turn 退出策略影响 Todo/Goal。
+    pub(super) has_active_background_tasks: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 pub(super) fn configure_stage(
@@ -28,6 +31,7 @@ pub(super) fn configure_stage(
         compact_llm_for_v2,
         idle_inbox,
         idle_should_wait,
+        has_active_background_tasks,
     } = dependencies;
     if let Some(controller) = goal_controller {
         builder = builder.with_goal_controller(controller);
@@ -46,6 +50,9 @@ pub(super) fn configure_stage(
     }
     if let Some(probe) = idle_should_wait {
         builder = builder.with_idle_should_wait(probe);
+    }
+    if let Some(probe) = has_active_background_tasks {
+        builder = builder.with_background_activity(probe);
     }
     if let Some(flag) = input.idle_suspended_flag.clone() {
         builder = builder.with_idle_suspended_flag(flag);
