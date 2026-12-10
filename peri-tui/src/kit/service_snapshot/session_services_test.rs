@@ -533,22 +533,130 @@ async fn capability_unsupported_is_unavailable_and_stops_periodic_retry() {
         .expect("capability fixture exits with the client");
 }
 
-/// 会话边界（含同号重载）清除能力否定记录：新实例必须重新判定。
+/// 会话边界的 Cron 撤下步骤：列表、阶段、错误、能力事实与计数同步清空。
+///
+/// `project_session_boundary` 调用同一函数；这里直接验证该步骤，避免为一条断言
+/// 改动边界负责的全部进程级状态。
 #[test]
 #[serial]
-fn session_boundary_clears_capability_denial() {
+fn cron_boundary_withdrawal_clears_capability_denial_and_counts() {
+    let _guard = CronBoundaryGuard::install();
+    let bridge_reset = 77;
     let identity = ("capability-boundary".to_string(), 21);
-    let bridge_reset = crate::kit::atoms::BRIDGE_RESET_COUNTER.get();
     super::mark_cron_capability_denied(&identity, bridge_reset);
-    assert!(super::cron_capability_denied(&identity, bridge_reset));
+    *crate::kit::atoms::CRON_JOBS.state().write() = vec![CronJobSummary {
+        id: "job-a".into(),
+        ..Default::default()
+    }];
+    crate::kit::atoms::CRON_PROJECTION.set(crate::kit::atoms::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: identity.0.clone(),
+        bridge_reset,
+    });
+    {
+        let handle = crate::kit::atoms::SERVICE_SNAPSHOT.state();
+        let mut snapshot = handle.write();
+        snapshot.cron_total = 1;
+        snapshot.cron_enabled = 1;
+    }
+    crate::kit::atoms::CRON_LOCATE_JOB_ID.set(Some("job-a".into()));
+    crate::kit::atoms::CRON_ACTION_ERROR.set(Some("boom".into()));
+    crate::kit::atoms::PLUGIN_PROJECTION_ERROR.set(Some("plugin/list: boom".into()));
+    crate::kit::atoms::MCP_PROJECTION_ERROR.set(Some("mcp/list: boom".into()));
 
-    let previous_session = crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone();
-    let previous_reset = crate::kit::atoms::BRIDGE_RESET_COUNTER.get();
-    crate::kit::session_boundary::project_session_boundary(Some("capability-boundary"));
+    crate::kit::session_boundary::withdraw_cron_session_state(
+        "capability-boundary",
+        bridge_reset + 1,
+    );
+
     assert!(
         !super::cron_capability_denied(&identity, bridge_reset),
         "边界后的新实例必须重新判定能力，不能沿用上一实例的否定记录"
     );
-    crate::kit::atoms::ACTIVE_SESSION_ID.set(previous_session);
-    crate::kit::atoms::BRIDGE_RESET_COUNTER.set(previous_reset);
+    assert!(crate::kit::atoms::CRON_JOBS.state().read().is_empty());
+    let projection = crate::kit::atoms::CRON_PROJECTION.state().read().clone();
+    assert_eq!(
+        projection.phase,
+        crate::kit::atoms::CronProjectionPhase::Loading
+    );
+    assert_eq!(projection.session_id, "capability-boundary");
+    assert_eq!(projection.bridge_reset, bridge_reset + 1);
+    assert!(
+        crate::kit::atoms::CRON_LOCATE_JOB_ID
+            .state()
+            .read()
+            .is_none()
+    );
+    assert!(
+        crate::kit::atoms::CRON_ACTION_ERROR
+            .state()
+            .read()
+            .is_none()
+    );
+    assert!(
+        crate::kit::atoms::PLUGIN_PROJECTION_ERROR
+            .state()
+            .read()
+            .is_none()
+    );
+    assert!(
+        crate::kit::atoms::MCP_PROJECTION_ERROR
+            .state()
+            .read()
+            .is_none()
+    );
+    let snapshot = crate::kit::atoms::SERVICE_SNAPSHOT.state().read().clone();
+    assert_eq!((snapshot.cron_total, snapshot.cron_enabled), (0, 0));
+}
+
+/// 保存/恢复 `withdraw_cron_session_state` 触碰的全局状态（含能力否定记录）。
+struct CronBoundaryGuard {
+    jobs: Vec<CronJobSummary>,
+    projection: crate::kit::atoms::CronProjection,
+    locate: Option<String>,
+    action_error: Option<String>,
+    plugin_error: Option<String>,
+    mcp_error: Option<String>,
+    cron_total: usize,
+    cron_enabled: usize,
+}
+
+impl CronBoundaryGuard {
+    fn install() -> Self {
+        let snapshot = crate::kit::atoms::SERVICE_SNAPSHOT.state().read().clone();
+        Self {
+            jobs: crate::kit::atoms::CRON_JOBS.state().read().clone(),
+            projection: crate::kit::atoms::CRON_PROJECTION.state().read().clone(),
+            locate: crate::kit::atoms::CRON_LOCATE_JOB_ID.state().read().clone(),
+            action_error: crate::kit::atoms::CRON_ACTION_ERROR.state().read().clone(),
+            plugin_error: crate::kit::atoms::PLUGIN_PROJECTION_ERROR
+                .state()
+                .read()
+                .clone(),
+            mcp_error: crate::kit::atoms::MCP_PROJECTION_ERROR
+                .state()
+                .read()
+                .clone(),
+            cron_total: snapshot.cron_total,
+            cron_enabled: snapshot.cron_enabled,
+        }
+    }
+}
+
+impl Drop for CronBoundaryGuard {
+    fn drop(&mut self) {
+        *crate::kit::atoms::CRON_JOBS.state().write() = std::mem::take(&mut self.jobs);
+        crate::kit::atoms::CRON_PROJECTION.set(self.projection.clone());
+        *crate::kit::atoms::CRON_LOCATE_JOB_ID.state().write() = self.locate.take();
+        crate::kit::atoms::CRON_ACTION_ERROR.set(self.action_error.take());
+        crate::kit::atoms::PLUGIN_PROJECTION_ERROR.set(self.plugin_error.take());
+        crate::kit::atoms::MCP_PROJECTION_ERROR.set(self.mcp_error.take());
+        let handle = crate::kit::atoms::SERVICE_SNAPSHOT.state();
+        let mut snapshot = handle.write();
+        snapshot.cron_total = self.cron_total;
+        snapshot.cron_enabled = self.cron_enabled;
+        drop(snapshot);
+        super::clear_cron_capability_denied();
+    }
 }

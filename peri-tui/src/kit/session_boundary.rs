@@ -27,42 +27,10 @@ fn project_session_boundary_inner(target_session_id: Option<&str>, retire_histor
     // 每次会话边界都从「未标记只读」开始：标记由准入方（`session/load` 响应）在本次
     // 准入落定后写入，边界本身不知道下一条会话是否可写。
     atoms::BRIDGE_RESET_COUNTER.set(atoms::BRIDGE_RESET_COUNTER.get().wrapping_add(1));
-    // 会话边界（切换或同号重载）结束上一实例的 Cron 计划快照：列表、读取阶段、
-    // 定位请求与操作错误都不得跨实例残留。新实例的资格查询由周期采样重新发起，
-    // 这里同步撤下旧值，避免边界后仍展示上一实例的计划。
-    atoms::CRON_JOBS.state().write().clear();
-    let target_session = target_session_id.unwrap_or_default().to_string();
-    let phase = if target_session.is_empty() {
-        atoms::CronProjectionPhase::Unavailable
-    } else {
-        atoms::CronProjectionPhase::Loading
-    };
-    atoms::CRON_PROJECTION.set(atoms::CronProjection {
-        phase,
-        error: None,
-        session_id: target_session,
-        bridge_reset: atoms::BRIDGE_RESET_COUNTER.get(),
-    });
-    *atoms::CRON_LOCATE_JOB_ID.state().write() = None;
-    atoms::CRON_ACTION_ERROR.set(None);
-    // 能力事实属于上一实例：新实例的资格由首个查询重新判定。
-    crate::kit::service_snapshot::clear_cron_capability_denied();
-    atoms::PLUGIN_PROJECTION_ERROR.set(None);
-    atoms::MCP_PROJECTION_ERROR.set(None);
-    // 计划计数同样属于上一实例的观察值：Status 面板不能在新实例的首个成功快照
-    // 到达前显示旧会话的数量。只清本来源字段，其它快照字段保留。
-    {
-        let handle = atoms::SERVICE_SNAPSHOT.state();
-        let stale_counts = {
-            let snapshot = handle.read();
-            snapshot.cron_total != 0 || snapshot.cron_enabled != 0
-        };
-        if stale_counts {
-            let mut snapshot = handle.write();
-            snapshot.cron_total = 0;
-            snapshot.cron_enabled = 0;
-        }
-    }
+    withdraw_cron_session_state(
+        target_session_id.unwrap_or_default(),
+        atoms::BRIDGE_RESET_COUNTER.get(),
+    );
     crate::kit::steer_state::session_boundary(
         target_session_id.unwrap_or_default(),
         atoms::BRIDGE_RESET_COUNTER.get(),
@@ -161,6 +129,47 @@ fn project_session_boundary_inner(target_session_id: Option<&str>, retire_histor
         crate::kit::message_area::clear_inline_image_action();
     }
     input_history::reset_history_cursor();
+}
+
+/// 会话边界撤下的 Cron 与服务来源状态。
+///
+/// 会话边界（切换或同号重载）结束上一实例的 Cron 计划快照：列表、读取阶段、
+/// 定位请求、操作错误、两个来源错误、能力事实与计划计数都不得跨实例残留。
+/// 新实例的资格查询由周期采样重新发起；这里同步撤下旧值，避免边界后仍展示
+/// 上一实例的计划。单独成函数便于按同一组状态做隔离测试。
+pub(crate) fn withdraw_cron_session_state(target_session_id: &str, bridge_reset: u64) {
+    atoms::CRON_JOBS.state().write().clear();
+    let phase = if target_session_id.is_empty() {
+        atoms::CronProjectionPhase::Unavailable
+    } else {
+        atoms::CronProjectionPhase::Loading
+    };
+    atoms::CRON_PROJECTION.set(atoms::CronProjection {
+        phase,
+        error: None,
+        session_id: target_session_id.to_string(),
+        bridge_reset,
+    });
+    *atoms::CRON_LOCATE_JOB_ID.state().write() = None;
+    atoms::CRON_ACTION_ERROR.set(None);
+    // 能力事实属于上一实例：新实例的资格由首个查询重新判定。
+    crate::kit::service_snapshot::clear_cron_capability_denied();
+    atoms::PLUGIN_PROJECTION_ERROR.set(None);
+    atoms::MCP_PROJECTION_ERROR.set(None);
+    // 计划计数同样属于上一实例的观察值：Status 面板不能在新实例的首个成功快照
+    // 到达前显示旧会话的数量。只清本来源字段，其它快照字段保留。
+    {
+        let handle = atoms::SERVICE_SNAPSHOT.state();
+        let stale_counts = {
+            let snapshot = handle.read();
+            snapshot.cron_total != 0 || snapshot.cron_enabled != 0
+        };
+        if stale_counts {
+            let mut snapshot = handle.write();
+            snapshot.cron_total = 0;
+            snapshot.cron_enabled = 0;
+        }
+    }
 }
 
 #[cfg(test)]

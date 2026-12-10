@@ -286,6 +286,39 @@ fn cron_revision_change_does_not_reject_narrow_mcp_publication() {
 
 #[test]
 #[serial]
+fn mcp_revision_change_does_not_reject_cron_narrow_publication() {
+    let expected = reset();
+    // Cron 重读只承载 Cron 结果；期间的 MCP 动作刷新 bump 不得把它判成过期。
+    super::super::MCP_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let jobs = vec![super::CronJobSummary {
+        id: "job-cron-retry".into(),
+        ..Default::default()
+    }];
+    assert!(super::publish_cron_projection(
+        None,
+        &expected,
+        super::CronProjection {
+            phase: crate::kit::atoms::CronProjectionPhase::Ready,
+            error: None,
+            session_id: String::new(),
+            bridge_reset: BRIDGE_RESET_COUNTER.get(),
+        },
+        jobs.clone(),
+    ));
+    assert_eq!(CRON_JOBS.state().read().as_slice(), jobs.as_slice());
+
+    // 整批采样同时携带 MCP：同一修订号变化必须整批拒绝。
+    let expected = reset();
+    super::super::MCP_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    assert!(
+        !super::commit_projection(None, &expected, &[], ProjectionAtoms::default()),
+        "整批发布必须同时校验 MCP 修订号"
+    );
+    reset();
+}
+
+#[test]
+#[serial]
 fn test_action_refresh_invalidates_older_periodic_projection() {
     let stale = reset();
     let current = SERVICE_SNAPSHOT.state().read().clone();

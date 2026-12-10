@@ -222,11 +222,11 @@ pub(super) fn commit_projection(
     atoms: impl Into<ProjectionUpdate>,
 ) -> bool {
     let atoms = atoms.into();
-    // 窄 MCP 发布只承载 MCP 结果：Cron 修订号变化不应淘汰它。整批采样同时
-    // 携带 Cron，必须校验两个来源的修订号。
+    // 窄发布只承载单一来源的结果：另一个来源的修订号变化不应淘汰它。整批采样
+    // 同时携带两个来源，必须校验两个修订号。
     let narrow_mcp = matches!(atoms, ProjectionUpdate::Mcp(_));
     let _publication = lock_cron_publication();
-    if !identity_is_current(src_client, expected, !narrow_mcp) {
+    if !identity_is_current(src_client, expected, true, !narrow_mcp) {
         return false;
     }
 
@@ -325,7 +325,8 @@ pub(super) fn publish_cron_projection(
 ) -> bool {
     // 校验与写入同一临界区：另一个重读/周期批不能在这两步之间插入并发布。
     let _publication = lock_cron_publication();
-    if !identity_is_current(client, expected, true) {
+    // Cron 窄发布只校验 Cron 修订号；MCP 动作刷新不应淘汰已发出的重读结果。
+    if !identity_is_current(client, expected, false, true) {
         return false;
     }
     let total = jobs.len();
@@ -352,6 +353,7 @@ pub(super) fn publish_cron_projection(
 fn identity_is_current(
     client: Option<&AcpTuiClient>,
     expected: &ProjectionIdentity,
+    check_mcp_revision: bool,
     check_cron_revision: bool,
 ) -> bool {
     let current_cwd = ACTIVE_EXECUTION_CWD.state().read().clone();
@@ -368,7 +370,7 @@ fn identity_is_current(
         && current_archived == expected.archived
         && current_page_count == expected.page_count
         && current_bridge_reset == expected.bridge_reset
-        && super::mcp_revision() == expected.mcp_revision
+        && (!check_mcp_revision || super::mcp_revision() == expected.mcp_revision)
         && (!check_cron_revision || super::cron_revision() == expected.cron_revision)
 }
 

@@ -23,10 +23,7 @@ pub(crate) async fn refresh_cron_projection(
     identity: &(String, u64),
     bridge_reset: u64,
 ) -> Result<bool, peri_acp::transport::types::AcpError> {
-    if client.stable_session_identity().as_ref() != Some(identity)
-        || ACTIVE_SESSION_ID.state().read().as_str() != identity.0
-        || BRIDGE_RESET_COUNTER.get() != bridge_reset
-    {
+    if !reread_scope_is_current(client, identity, bridge_reset) {
         return Ok(false);
     }
     // 动作触发的重读先 bump 自己的修订号：先开始的周期采样与更早的重读一律失效，
@@ -53,16 +50,20 @@ pub(crate) async fn refresh_cron_projection(
     })
     .and_then(|result| result);
     // 传输/超时与解码失败一样必须落到失败发布：重试没有可见结果就等于没有重试。
+    // 能力事实只允许当前会话实例改写：迟到的旧实例结果不能清除或覆盖新实例的记录。
+    let current = reread_scope_is_current(client, identity, bridge_reset);
     let (phase, error, jobs) = match &outcome {
         Ok(value) => match super::session_services::decode_cron(value.clone()) {
             Ok(jobs) => {
-                // 能力仍可用：清掉另一条读取路径可能留下的否定记录。
-                super::session_services::clear_cron_capability_denied();
+                // 能力仍可用：清掉另一条读取路径在**本实例**留下的否定记录。
+                if current {
+                    super::session_services::clear_cron_capability_denied();
+                }
                 (CronProjectionPhase::Ready, None, jobs)
             }
-            Err(error) => failure_state(identity, bridge_reset, error),
+            Err(error) => failure_state(identity, bridge_reset, error, current),
         },
-        Err(error) => failure_state(identity, bridge_reset, error.clone()),
+        Err(error) => failure_state(identity, bridge_reset, error.clone(), current),
     };
     let cron = CronProjection {
         phase,
@@ -77,16 +78,31 @@ pub(crate) async fn refresh_cron_projection(
     }
 }
 
+/// 重读是否仍属于当前会话实例（响应返回后再次核对，避免迟到结果改写新实例状态）。
+fn reread_scope_is_current(
+    client: &AcpTuiClient,
+    identity: &(String, u64),
+    bridge_reset: u64,
+) -> bool {
+    client.stable_session_identity().as_ref() == Some(identity)
+        && ACTIVE_SESSION_ID.state().read().as_str() == identity.0
+        && BRIDGE_RESET_COUNTER.get() == bridge_reset
+}
+
 /// 失败发布：能力关闭进入「不可用」；同作用域已有可读值时保留为标记过期的只读值，
 /// 否则标记读取失败。
 fn failure_state(
     identity: &(String, u64),
     bridge_reset: u64,
     error: peri_acp::transport::types::AcpError,
+    current: bool,
 ) -> (CronProjectionPhase, Option<String>, Vec<CronJobSummary>) {
     if super::session_services::cron_capability_unsupported(&error) {
         // 能力关闭是会话实例的稳定事实：记下来，周期采样据此停止重发。
-        super::session_services::mark_cron_capability_denied(identity, bridge_reset);
+        // 只允许当前实例写入，旧实例的迟到结果不得覆盖新实例。
+        if current {
+            super::session_services::mark_cron_capability_denied(identity, bridge_reset);
+        }
         return (CronProjectionPhase::Unavailable, None, Vec::new());
     }
     let session_id = identity.0.as_str();

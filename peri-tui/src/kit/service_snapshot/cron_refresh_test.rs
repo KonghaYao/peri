@@ -77,6 +77,7 @@ impl Drop for AtomsGuard {
         CRON_PROJECTION.set(self.projection.clone());
         ACTIVE_SESSION_ID.set(std::mem::take(&mut self.session));
         BRIDGE_RESET_COUNTER.set(self.reset);
+        super::super::session_services::clear_cron_capability_denied();
     }
 }
 
@@ -148,6 +149,76 @@ async fn failed_reread_keeps_same_scope_readable_value_as_stale() {
     );
 }
 
+/// 迟到的旧实例重读成功不得清除新实例的能力否定记录。
+#[tokio::test]
+#[serial]
+async fn stale_successful_reread_does_not_clear_the_new_capability_fact() {
+    use peri_acp::transport::AcpTransport;
+    use peri_acp::transport::types::IncomingMessage;
+
+    let _guard = AtomsGuard::install();
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, _, _) = AcpTuiClient::new(transport);
+    client.force_stable_for_test("session-a", false);
+    let old_identity = client
+        .stable_session_identity()
+        .expect("forced identity is available");
+    let old_reset = BRIDGE_RESET_COUNTER.get();
+    let new_identity = ("session-b".to_string(), old_identity.1 + 1);
+    super::super::session_services::mark_cron_capability_denied(&new_identity, old_reset + 1);
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        let mut entered_tx = Some(entered_tx);
+        let mut reply_rx = Some(reply_rx);
+        while let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await {
+            if method == "cron/list" {
+                if let Some(entered) = entered_tx.take() {
+                    entered.send(()).ok();
+                }
+                if let Some(reply) = reply_rx.take() {
+                    reply.await.ok();
+                }
+                server
+                    .send_response(id, Ok(serde_json::json!({"jobs": []})))
+                    .await
+                    .expect("stale success fixture must answer the reread");
+            }
+        }
+    });
+    let refresh = tokio::spawn({
+        let client = client.clone();
+        async move { super::refresh_cron_projection(&client, &old_identity, old_reset).await }
+    });
+    entered_rx
+        .await
+        .expect("reread request reaches the fixture");
+    // 请求在途时切到新实例：旧实例的成功结果不再属于当前实例。
+    ACTIVE_SESSION_ID.set("session-b".into());
+    BRIDGE_RESET_COUNTER.set(old_reset + 1);
+    reply_tx
+        .send(())
+        .expect("fixture waits for the reply signal");
+    let _ = refresh
+        .await
+        .expect("stale reread task completes without panicking");
+
+    assert!(
+        super::super::session_services::cron_capability_denied(&new_identity, old_reset + 1),
+        "迟到的旧实例成功结果不得清除新实例的能力事实"
+    );
+    assert_ne!(
+        CRON_PROJECTION.state().read().session_id,
+        "session-a",
+        "迟到的旧实例结果不得发布"
+    );
+    client.close();
+    server_task
+        .await
+        .expect("stale success fixture completes when the client closes");
+}
+
 /// `-32601` 不是读取失败：能力关闭/失权时进入不可用、撤下旧值，也不提供重试。
 #[tokio::test]
 #[serial]
@@ -201,8 +272,41 @@ async fn capability_unsupported_reread_publishes_unavailable_and_withdraws_value
         CRON_JOBS.state().read().is_empty(),
         "失权后旧计划值必须撤下"
     );
+    assert!(
+        super::super::session_services::cron_capability_denied(
+            &identity,
+            BRIDGE_RESET_COUNTER.get()
+        ),
+        "能力关闭必须写入共享事实，周期采样据此停止重发"
+    );
     client.close();
     server_task
         .await
         .expect("capability fixture completes when the client closes");
+}
+
+/// 迟到的旧实例重读不得写入能力事实；只有当前实例的结果可以改写它。
+#[test]
+#[serial]
+fn stale_failure_state_does_not_write_the_capability_fact() {
+    let _guard = AtomsGuard::install();
+    let identity = ("session-a".to_string(), 7);
+    let bridge_reset = BRIDGE_RESET_COUNTER.get();
+    let unsupported =
+        peri_acp::transport::types::AcpError::new(-32601, "session cron capability unsupported");
+
+    let (phase, error, jobs) =
+        super::failure_state(&identity, bridge_reset, unsupported.clone(), false);
+    assert_eq!(phase, CronProjectionPhase::Unavailable);
+    assert!(error.is_none() && jobs.is_empty());
+    assert!(
+        !super::super::session_services::cron_capability_denied(&identity, bridge_reset),
+        "旧实例的迟到结果不得写入能力事实"
+    );
+
+    let (_, _, _) = super::failure_state(&identity, bridge_reset, unsupported, true);
+    assert!(
+        super::super::session_services::cron_capability_denied(&identity, bridge_reset),
+        "当前实例的结果必须写入能力事实"
+    );
 }
