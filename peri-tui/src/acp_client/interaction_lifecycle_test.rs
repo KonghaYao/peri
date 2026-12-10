@@ -406,3 +406,51 @@ fn cancelled_local_prompt_lease_does_not_acknowledge_the_execution_terminal() {
     lifecycle.close_prompt_by_wire_identity("s1", Some("run-1"));
     assert!(!lifecycle.should_forward_prompt_terminal("s1", Some("run-1")));
 }
+
+// ── 命令 Done 的 requestId 过滤（Immediate 命令回带发起它的 id）────────────
+
+/// 命令 Done 携带匹配 requestId：放行并关闭 active prompt（loading），清算挂起交互。
+#[test]
+fn command_done_with_matching_request_id_closes_active_prompt() {
+    let (lifecycle, _lease) = started();
+    let request = register(&lifecycle, RequestId::Number(1));
+    assert!(lifecycle.should_forward_prompt_terminal("s1", Some("p1")));
+    let claims = lifecycle.close_prompt_by_wire_identity("s1", Some("p1"));
+    assert_eq!(
+        claims.len(),
+        1,
+        "匹配 id 的 done 应关闭 loading 并清算挂起交互"
+    );
+    assert_eq!(claims[0].cause, ClaimCause::TurnTerminal);
+    assert!(!lifecycle.is_pending_owner(&request.owner));
+}
+
+/// None done（无 request 绑定的旧路径）不得关闭带 marker 的 loading。
+#[test]
+fn done_without_request_id_keeps_marked_loading() {
+    let (lifecycle, _lease) = started();
+    let request = register(&lifecycle, RequestId::Number(1));
+    assert!(!lifecycle.should_forward_prompt_terminal("s1", None));
+    let none_claims = lifecycle.close_prompt_by_wire_identity("s1", None);
+    assert!(none_claims.is_empty());
+    // marker 仍在：随后匹配 id 的 done 仍能关闭并清算，证明 None 未误清 loading。
+    assert_eq!(
+        lifecycle
+            .close_prompt_by_wire_identity("s1", Some("p1"))
+            .len(),
+        1
+    );
+    assert!(!lifecycle.is_pending_owner(&request.owner));
+}
+
+/// 过期/不匹配 requestId 的 done 不得关闭当前 loading。
+#[test]
+fn stale_request_id_done_keeps_current_loading() {
+    let (lifecycle, _lease) = started();
+    let request = register(&lifecycle, RequestId::Number(1));
+    assert!(!lifecycle.should_forward_prompt_terminal("s1", Some("stale")));
+    let stale_claims = lifecycle.close_prompt_by_wire_identity("s1", Some("stale"));
+    assert!(stale_claims.is_empty());
+    assert!(lifecycle.should_forward_prompt_terminal("s1", Some("p1")));
+    assert!(lifecycle.is_pending_owner(&request.owner));
+}

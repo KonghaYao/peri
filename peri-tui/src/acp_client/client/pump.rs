@@ -435,7 +435,7 @@ impl AcpTuiClient {
                             .and_then(|v| v.as_str())
                             .unwrap_or("end_turn")
                             .to_string();
-                        // requestId 为可选字段（缺失路径如 continuation/Immediate 命令/stdio）
+                        // requestId 为可选字段；Immediate 命令 Done 也回带发起它的 id。
                         let request_id = params
                             .get("requestId")
                             .and_then(|v| v.as_str())

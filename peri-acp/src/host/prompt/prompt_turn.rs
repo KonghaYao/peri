@@ -295,7 +295,9 @@ pub(super) async fn run_prompt_attempt(
 
     // Issue 2026-08-05 返工：requestId 透传——TUI 提交时生成、随 prompt RPC 到达，
     // 服务器随 turn 结束事件（peri/agent_event_done）原样回带，供 TUI 侧 stale
-    // TurnInterrupted 的 request_id 配对判定。缺失路径（stdio / continuation 等）为 None。
+    // TurnInterrupted 的 request_id 配对判定。缺失时由
+    // `ExecutionNotifications::from_params` 生成 uuid 并写入 params（continuation
+    // 同样如此），因此本轮始终携带 wire 身份。
     let request_id = params
         .get("requestId")
         .and_then(|v| v.as_str())

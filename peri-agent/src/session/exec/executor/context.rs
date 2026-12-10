@@ -262,8 +262,9 @@ pub struct SessionContext {
     /// 本轮 prompt RPC 的 requestId（TUI 提交时生成、随 `session/prompt`
     /// params 传入）。turn 结束（push_done → `peri/agent_event_done`）时透传
     /// 回带，供 TUI 侧 stale `TurnInterrupted` 的 request_id 配对判定
-    /// （Issue 2026-08-05）。缺失路径（continuation / Immediate 命令 /
-    /// stdio / print 模式）为 None——TUI 侧相应跳过 id 判定、回退代际兜底。
+    /// （Issue 2026-08-05）。缺失时由 `ExecutionNotifications::from_params`
+    /// 生成 uuid；Immediate 命令经 `InterceptRequest` 继承该 id 并在命令
+    /// Done 回带。仅无 RPC 绑定的构造路径（测试等）为 None——TUI 侧回退代际兜底。
     pub request_id: Option<String>,
 
     // ── transport: transport-aware flags ───────────────────────────────────

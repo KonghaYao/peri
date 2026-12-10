@@ -71,6 +71,7 @@ async fn test_cancelled_compact_done_agrees_with_prompt_result() {
         ),
         cwd: "/tmp",
         session_id: "audit-cancel",
+        request_id: None,
         cancel: &cancel,
         coordinator_mode: None,
         session_resources: None,
