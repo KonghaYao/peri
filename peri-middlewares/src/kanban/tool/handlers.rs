@@ -38,7 +38,7 @@ impl KanbanTool {
             description: clean_optional(args.description),
             tasks: Vec::new(),
         };
-        self.store.save_goal(&goal)?;
+        self.save_goal(&goal)?;
         Ok(to_json(json!({
             "goal": GoalView::new(&goal),
             "path": path.display().to_string(),
@@ -112,7 +112,7 @@ impl KanbanTool {
         goal.tasks.push(task);
         self.check_no_cycle(&goal)?;
         goal.updated = peri_time::now_utc_rfc3339();
-        self.store.save_goal(&goal)?;
+        self.save_goal(&goal)?;
 
         let task = goal.tasks.last().expect("task was just pushed");
         Ok(to_json(json!({
@@ -146,7 +146,7 @@ impl KanbanTool {
         };
         goal.tasks[task_index].items.push(item.clone());
         goal.updated = peri_time::now_utc_rfc3339();
-        self.store.save_goal(&goal)?;
+        self.save_goal(&goal)?;
         let task = &goal.tasks[task_index];
         Ok(to_json(json!({
             "item": ItemView::new(&item),
@@ -241,7 +241,7 @@ impl KanbanTool {
         }
 
         goal.updated = peri_time::now_utc_rfc3339();
-        self.store.save_goal(&goal)?;
+        self.save_goal(&goal)?;
         Ok(to_json(json!({
             "goal": GoalView::new(&goal),
             "cancelled_tasks": cancelled_tasks,
@@ -481,10 +481,19 @@ impl KanbanTool {
             if next == TaskStatus::Running && current != TaskStatus::Running {
                 task.attempts = task.attempts.saturating_add(1);
             }
+            // 失败意味着上一轮验收结论失效：已通过/跳过的 item 重开，下一次
+            // verifying → done 必须重新 pass。
+            if next == TaskStatus::Failed && current != TaskStatus::Failed {
+                for item in &mut task.items {
+                    if matches!(item.status, ItemStatus::Done | ItemStatus::Skipped) {
+                        item.status = ItemStatus::Pending;
+                    }
+                }
+            }
             task.status = next;
         }
         goal.updated = peri_time::now_utc_rfc3339();
-        self.store.save_goal(&goal)?;
+        self.save_goal(&goal)?;
 
         let task = &goal.tasks[index];
         Ok(to_json(json!({
@@ -516,7 +525,29 @@ impl KanbanTool {
                 ))
             })?;
         let current = goal.tasks[task_index].items[item_index].status;
-        let next = args.status.unwrap_or(current);
+        let new_text = match args.text {
+            Some(text) => {
+                let text = single_line(&text);
+                if text.is_empty() {
+                    return Err(KanbanError::invalid_argument(
+                        "acceptance item text must not be empty",
+                    ));
+                }
+                Some(text)
+            }
+            None => None,
+        };
+        let text_changed = new_text
+            .as_deref()
+            .is_some_and(|text| text != goal.tasks[task_index].items[item_index].text);
+        let next = match args.status {
+            Some(status) => status,
+            // 文本变化意味着旧验收结论不再成立；未显式指定状态时重开终态 item。
+            None if text_changed && matches!(current, ItemStatus::Done | ItemStatus::Skipped) => {
+                ItemStatus::Pending
+            }
+            None => current,
+        };
         if next != current && !current.can_transition_to(next) {
             let allowed = current
                 .allowed_next()
@@ -532,18 +563,12 @@ impl KanbanTool {
                 allowed
             )));
         }
-        if let Some(text) = args.text {
-            let text = single_line(&text);
-            if text.is_empty() {
-                return Err(KanbanError::invalid_argument(
-                    "acceptance item text must not be empty",
-                ));
-            }
+        if let Some(text) = new_text {
             goal.tasks[task_index].items[item_index].text = text;
         }
         goal.tasks[task_index].items[item_index].status = next;
         goal.updated = peri_time::now_utc_rfc3339();
-        self.store.save_goal(&goal)?;
+        self.save_goal(&goal)?;
         let task = &goal.tasks[task_index];
         let item = &task.items[item_index];
         Ok(to_json(json!({
@@ -553,6 +578,7 @@ impl KanbanTool {
     }
 
     pub(super) fn get_goal(&self, args: GetGoalArgs) -> Result<String, KanbanError> {
+        let _operation = self.operation_lock.lock();
         let goal = self.store.load_goal(&args.goal_id)?;
         let view = args.view.unwrap_or(GoalViewKind::Summary);
         if args.task_id.is_some() && view != GoalViewKind::Task {
@@ -597,6 +623,7 @@ impl KanbanTool {
     }
 
     pub(super) fn list_goals(&self, args: ListGoalsArgs) -> Result<String, KanbanError> {
+        let _operation = self.operation_lock.lock();
         let mut goals = self.store.load_all_goals()?;
         if let Some(status) = args.status {
             goals.retain(|goal| goal.status == status);
@@ -611,6 +638,7 @@ impl KanbanTool {
     }
 
     pub(super) fn query(&self, args: QueryArgs) -> Result<String, KanbanError> {
+        let _operation = self.operation_lock.lock();
         let mut goals = match args.goal_id {
             Some(goal_id) => vec![self.store.load_goal(&goal_id)?],
             None => self.store.load_all_goals()?,

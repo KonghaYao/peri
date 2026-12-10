@@ -3,7 +3,7 @@
 use std::fs;
 
 use crate::kanban::parser::render_goal;
-use crate::kanban::store::{write_atomic_with_temp, KanbanStore};
+use crate::kanban::store::{goal_file_stem, write_atomic_with_temp, KanbanStore};
 use crate::kanban::types::{
     new_goal_id, new_item_id, new_task_id, Goal, GoalStatus, Item, ItemStatus, Priority, Task,
     TaskStatus,
@@ -152,4 +152,74 @@ fn test_kanban_store_rejects_invalid_goal_ids() {
         let error = store.goal_path(invalid).unwrap_err();
         assert_eq!(error.code(), "invalid_argument", "id: {invalid}");
     }
+}
+
+#[test]
+fn test_kanban_store_operation_lock_is_shared_per_workspace_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = KanbanStore::new(directory.path());
+    let second = KanbanStore::new(directory.path());
+    assert!(
+        std::sync::Arc::ptr_eq(&first.operation_lock(), &second.operation_lock()),
+        "同一 workspace root 的新 store 必须命中同一把进程级锁"
+    );
+}
+
+#[test]
+fn test_kanban_store_commit_check_cancels_before_rename() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = KanbanStore::new(directory.path());
+    let mut goal = sample_goal();
+    store.save_goal(&goal).unwrap();
+    goal.title = "changed".to_string();
+
+    // 前两次检查（save 入口、临时文件创建前）通过，第三次检查（rename 前）取消。
+    let checks = AtomicUsize::new(0);
+    let error = store
+        .save_goal_with_check(&goal, &|| checks.fetch_add(1, Ordering::SeqCst) < 2)
+        .unwrap_err();
+    assert_eq!(error.code(), "io_error");
+    assert!(error.to_string().contains("cancelled before commit"));
+    assert_eq!(checks.load(Ordering::SeqCst), 3);
+    assert_eq!(store.load_goal(&goal.id).unwrap().title, "Store goal");
+    let leftovers: Vec<_> = fs::read_dir(store.kanban_dir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "取消后必须清理临时文件: {leftovers:?}"
+    );
+}
+
+#[test]
+fn test_kanban_store_commit_check_allows_write() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = KanbanStore::new(directory.path());
+    let mut goal = sample_goal();
+    store.save_goal(&goal).unwrap();
+    goal.title = "committed".to_string();
+
+    store.save_goal_with_check(&goal, &|| true).unwrap();
+    assert_eq!(store.load_goal(&goal.id).unwrap().title, "committed");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_kanban_store_rejects_non_utf8_goal_file_name() {
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    let mut name = std::ffi::OsString::from_vec(vec![b'g', 0xff]);
+    name.push(".md");
+    let path = PathBuf::from(name);
+
+    let error = goal_file_stem(&path).unwrap_err();
+    assert_eq!(error.code(), "parse_error");
+    assert_eq!(error.path(), Some(path.as_path()));
+    assert!(error.to_string().contains("UTF-8"));
 }

@@ -13,6 +13,7 @@
 /// 子 Agent 事件 handler 工厂类型（事实源 peri-acp-types::frozen）
 pub use peri_acp_types::frozen::ChildHandlerFactory;
 use std::fmt::{self, Debug, Formatter};
+use std::path::PathBuf;
 
 /// Register/Deregister 回调与冻结数据（事实源 peri-acp-types::frozen）
 pub use peri_acp_types::frozen::{
@@ -249,6 +250,8 @@ pub struct AssemblyContext {
     // ── 会话级 ──
     /// 工作目录
     pub cwd: String,
+    /// 看板根目录（宿主解析的 workspace root；子目录会话仍写工作区根）。
+    pub kanban_root: PathBuf,
     /// 取消令牌（子 agent / 工具执行共享）
     pub cancel: AgentCancellationToken,
     /// 用户交互 broker（HITL 审批）
@@ -375,6 +378,7 @@ impl Debug for AssemblyContext {
         formatter
             .debug_struct("AssemblyContext")
             .field("cwd", &self.cwd)
+            .field("kanban_root", &self.kanban_root)
             .field("model_name", &self.model_name)
             .field("provider_name", &self.provider_name)
             .field("auxiliary_model_present", &self.auxiliary_model.is_some())

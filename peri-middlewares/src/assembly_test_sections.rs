@@ -291,6 +291,7 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
             let input = StageBuildInput {
                 agent_catalog: Arc::new(crate::host_ports::NoopAgentCatalog),
                 cwd: fixture.path().to_string_lossy().into_owned(),
+                kanban_root: fixture.path().to_path_buf(),
                 session_id: "completion-assembly".into(),
                 cancel: Default::default(),
                 broker: Arc::new(FakeBroker),

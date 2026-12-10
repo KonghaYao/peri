@@ -80,6 +80,8 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
         }
         let disabled = &ctx.meta_harness_disabled;
         let plan = AssemblyPlan::new(disabled, ExecutionProfile::Main);
+        // 看板根来自宿主解析的 workspace root，不能用会话 cwd（子目录会分叉）。
+        let kanban_root = ctx.kanban_root.clone();
         let selected: Vec<_> = blueprint
             .iter()
             .copied()
@@ -332,7 +334,7 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                 // 两槽由 `kanban-v1` 冻结值开关；Coordinator 必须最后装配，
                 // 才能看到 ToolSearch / SubAgent 等上游完成后的最终工具视图。
                 ChainSlot::Kanban => {
-                    chain.add(Box::new(KanbanMiddleware::new()));
+                    chain.add(Box::new(KanbanMiddleware::new(kanban_root.clone())));
                 }
                 ChainSlot::Coordinator => {
                     chain.add(Box::new(CoordinatorMiddleware::new(Arc::clone(

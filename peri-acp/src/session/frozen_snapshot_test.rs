@@ -12,6 +12,8 @@ fn make_frozen() -> FrozenSessionData {
     section_overrides.insert("persona".to_string(), Arc::<str>::from("custom persona"));
     let mut disabled_middlewares = HashSet::new();
     disabled_middlewares.insert("web".to_string());
+    // 与构造期一致：kanban-v1 = on 时默认下线 Todo，恢复重放策略才是幂等的。
+    disabled_middlewares.insert("TodoMiddleware".to_string());
     let context = peri_agent::session::FrozenContext {
         system_prompt: Arc::from("system-v1"),
         external_instructions: None,
@@ -30,13 +32,22 @@ fn make_frozen() -> FrozenSessionData {
             prediction_enabled: false,
         },
         // beta flag 冻结值：随快照持久化，恢复后不重读配置（用合成 id 锁往返语义）。
-        beta_flags: peri_acp_types::beta_flags::BetaFlags::from_values([(
-            SNAPSHOT_FLAG.to_string(),
-            peri_acp_types::beta_flags::BetaFlagValue {
-                enabled: true,
-                origin: peri_acp_types::beta_flags::BetaFlagOrigin::Workspace,
-            },
-        )]),
+        beta_flags: peri_acp_types::beta_flags::BetaFlags::from_values([
+            (
+                SNAPSHOT_FLAG.to_string(),
+                peri_acp_types::beta_flags::BetaFlagValue {
+                    enabled: true,
+                    origin: peri_acp_types::beta_flags::BetaFlagOrigin::Workspace,
+                },
+            ),
+            (
+                peri_acp_types::beta_flags::KANBAN_V1.to_string(),
+                peri_acp_types::beta_flags::BetaFlagValue {
+                    enabled: true,
+                    origin: peri_acp_types::beta_flags::BetaFlagOrigin::Global,
+                },
+            ),
+        ]),
         builtin_assembly_mode: peri_acp_types::builtin_mcp::BuiltinAssemblyMode::LegacyInstances,
         // H3：冻结运行环境随快照持久化。
         runtime_env: Some(peri_acp_types::frozen::FrozenRuntimeEnv {
@@ -200,6 +211,12 @@ fn test_frozen_snapshot_v1_without_runtime_env_decodes_as_unavailable() {
     // V1 旧 blob 缺 beta_flags 键 → 空投影（一切按 false），不按当前配置重建。
     assert!(restored.v2_frozen().beta_flags.is_empty());
     assert!(!restored.v2_frozen().beta_flags.is_enabled(SNAPSHOT_FLAG));
+    // 恢复必须按持久化的 flag（缺失 = off）重放 kanban 默认装配：旧快照没有
+    // 对应关闭项，若原样恢复会同时装配 Kanban 与 Todo。
+    let disabled = &restored.meta_harness().disabled_middlewares;
+    assert!(disabled.contains("KanbanMiddleware"), "{disabled:?}");
+    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
+    assert!(!crate::session::coordinator_beta_enabled(&restored));
     // 旧 blob 缺行为策略键 → 两者按开关引入前的行为默认开启。
     assert!(
         restored.meta_harness().session_title_enabled,
@@ -209,6 +226,79 @@ fn test_frozen_snapshot_v1_without_runtime_env_decodes_as_unavailable() {
         restored.meta_harness().prediction_enabled,
         "旧冻结块缺键 = 预测开启"
     );
+}
+
+/// kanban-v1 冻结值随快照恢复：flag-on 时重放 Todo 默认关闭，显式关闭仍然优先。
+#[test]
+fn restored_flag_on_snapshot_applies_kanban_policy_and_keeps_explicit_disables() {
+    let raw = crate::session::frozen_snapshot::encode_frozen_snapshot(&make_frozen()).unwrap();
+    let restored = crate::session::frozen_snapshot::decode_frozen_snapshot(&raw).unwrap();
+    let disabled = &restored.meta_harness().disabled_middlewares;
+    assert!(disabled.contains("TodoMiddleware"), "{disabled:?}");
+    assert!(!disabled.contains("KanbanMiddleware"), "{disabled:?}");
+    assert!(!disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
+    assert!(crate::session::coordinator_beta_enabled(&restored));
+
+    // MetaHarness 显式关闭优先：flag 开启也不得把 Coordinator 拉回链上。
+    let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    value["data"]["meta_harness"]["disabled_middlewares"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!("CoordinatorMiddleware"));
+    let explicitly_closed =
+        crate::session::frozen_snapshot::decode_frozen_snapshot(&value.to_string()).unwrap();
+    let disabled = &explicitly_closed.meta_harness().disabled_middlewares;
+    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
+    assert!(disabled.contains("TodoMiddleware"), "{disabled:?}");
+    assert!(!crate::session::coordinator_beta_enabled(
+        &explicitly_closed
+    ));
+}
+
+/// flag 缺失的旧快照：恢复按 off 处理，不得把 Kanban 重新拉回链上。
+#[test]
+fn restored_old_snapshot_without_kanban_flag_stays_off() {
+    let raw = r#"{"version":1,"data":{
+        "system_prompt":"system-v1",
+        "claude_md":"claude-v1",
+        "claude_local_md":null,
+        "skill_summary":"skills-v1",
+        "date":"2026-09-01",
+        "language":null,
+        "meta_harness":{"section_overrides":{},"disabled_middlewares":[],"built_in_subagents_enabled":true}
+    }}"#;
+    let restored =
+        crate::session::frozen_snapshot::decode_frozen_snapshot(raw).expect("旧 V1 blob 必须可读");
+    assert!(restored.v2_frozen().beta_flags.is_empty());
+    let disabled = &restored.meta_harness().disabled_middlewares;
+    assert!(disabled.contains("KanbanMiddleware"), "{disabled:?}");
+    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
+    assert!(!crate::session::coordinator_beta_enabled(&restored));
+}
+
+/// 显式 off 的旧快照与缺键同样处理：恢复后仍是关闭态，不升级为 on。
+#[test]
+fn restored_old_snapshot_with_explicit_kanban_off_stays_off() {
+    let raw = r#"{"version":1,"data":{
+        "system_prompt":"system-v1",
+        "claude_md":"claude-v1",
+        "claude_local_md":null,
+        "skill_summary":"skills-v1",
+        "date":"2026-09-01",
+        "language":null,
+        "meta_harness":{"section_overrides":{},"disabled_middlewares":[],"built_in_subagents_enabled":true},
+        "beta_flags":{"overrides":{"kanban-v1":{"enabled":false,"origin":"Global"}}}
+    }}"#;
+    let restored =
+        crate::session::frozen_snapshot::decode_frozen_snapshot(raw).expect("旧 V1 blob 必须可读");
+    assert!(!restored
+        .v2_frozen()
+        .beta_flags
+        .is_enabled(peri_acp_types::beta_flags::KANBAN_V1));
+    let disabled = &restored.meta_harness().disabled_middlewares;
+    assert!(disabled.contains("KanbanMiddleware"), "{disabled:?}");
+    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
+    assert!(!crate::session::coordinator_beta_enabled(&restored));
 }
 
 #[test]

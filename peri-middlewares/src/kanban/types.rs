@@ -144,6 +144,17 @@ impl KanbanError {
         }
     }
 
+    /// 写入在提交边界前被取消：原文件未变，临时文件已清理。
+    #[must_use]
+    pub fn cancelled(path: &Path) -> Self {
+        Self {
+            kind: KanbanErrorKind::IoError,
+            path: Some(path.to_path_buf()),
+            line: None,
+            message: "kanban write cancelled before commit".to_string(),
+        }
+    }
+
     #[must_use]
     pub fn with_path(mut self, path: &Path) -> Self {
         self.path = Some(path.to_path_buf());

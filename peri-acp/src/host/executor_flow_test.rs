@@ -575,6 +575,7 @@ pub(super) fn make_stage_build(ctx: &SessionContext) -> StageBuildFn {
         );
         crate::host::stage_builder::build_stage_context(
             &ctx_for_stage,
+            std::path::PathBuf::from(&ctx_for_stage.cwd),
             &peri_middlewares::assembly::ProductionChainAssembler, // ZST 装配器
             compact_pre_hook,
             compact_post_hook,

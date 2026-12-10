@@ -273,6 +273,7 @@ fn base_context() -> AssemblyContext {
         // 校验要求它是具体实现。
         agent_catalog: Arc::new(crate::host_ports::AgentCatalogProvider::new()),
         cwd: "/tmp/contract-test".to_string(),
+        kanban_root: std::path::PathBuf::from("/tmp/contract-test"),
         cancel: AgentCancellationToken::new(),
         broker: Arc::new(FakeBroker),
         permission_mode: SharedPermissionMode::new(PermissionMode::Default),

@@ -12,6 +12,7 @@ use super::{
     SubagentLlmFactory, SystemPromptBuilder, TaskManager, ThreadPersistence, TodoItem,
     ToolInvocationResolver, ToolSearchPort, UserInteractionBroker,
 };
+use std::path::PathBuf;
 
 // ── 装配/构建输入（原 SessionContext 投影 + 注入面）──────────────────────────
 
@@ -26,6 +27,8 @@ pub struct StageBuildInput {
     // ── 会话数据 ──
     /// 工作目录
     pub cwd: String,
+    /// 看板根目录（宿主解析的 workspace root；测试夹具默认 cwd）
+    pub kanban_root: PathBuf,
     /// 会话 ID（主 agent LLM session_id 注入 + 事件身份）
     pub session_id: String,
     /// 取消令牌（Session 共享）
@@ -495,6 +498,7 @@ impl Debug for StageBuildInput {
         formatter
             .debug_struct("StageBuildInput")
             .field("cwd", &self.cwd)
+            .field("kanban_root", &self.kanban_root)
             .field("session_id", &self.session_id)
             .field("plugin_skill_roots_len", &self.plugin_skill_roots.len())
             .field("plugin_loaded_len", &self.plugin_loaded.len())

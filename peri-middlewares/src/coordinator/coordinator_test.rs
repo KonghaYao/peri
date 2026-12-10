@@ -160,12 +160,16 @@ fn active_mode_keeps_whitelist_and_replaces_agent_description() {
 
     let mut actual = names(&catalog);
     actual.sort();
-    let mut expected: Vec<String> = COORDINATOR_TOOL_NAMES
-        .iter()
-        .map(|name| (*name).to_string())
-        .collect();
-    expected.sort();
-    assert_eq!(actual, expected, "激活后只保留三工具白名单");
+    // 目录里没有归档恢复工具时，白名单不会凭空创建它：仍是三工具视图。
+    assert_eq!(
+        actual,
+        vec![
+            "Agent".to_string(),
+            "AskUserQuestion".to_string(),
+            "Kanban".to_string()
+        ],
+        "激活后只保留目录中存在的白名单工具"
+    );
 
     let agent_after = catalog.tools.read().get("Agent").cloned().unwrap();
     assert!(!Arc::ptr_eq(&agent_before, &agent_after));
@@ -191,6 +195,10 @@ fn active_mode_keeps_whitelist_and_replaces_agent_description() {
         .expect("激活时应注入模式说明");
     assert!(contribution.contains("Coordinator Mode"));
     assert!(contribution.contains("Kanban"));
+    assert!(
+        contribution.contains("ReadContextArchive"),
+        "提示词必须声明只读归档恢复例外"
+    );
 
     // 同一 turn 的后续 Reason 步复用本地视图：不得嵌套第二层包装。
     let wrapped = catalog.tools.read().get("Agent").cloned().unwrap();
@@ -199,6 +207,37 @@ fn active_mode_keeps_whitelist_and_replaces_agent_description() {
     assert!(
         Arc::ptr_eq(&wrapped, &wrapped_again),
         "重复执行不得重新包装 Agent"
+    );
+}
+
+#[test]
+fn active_mode_keeps_archive_recovery_tool_when_present() {
+    assert!(
+        COORDINATOR_TOOL_NAMES.contains(&"ReadContextArchive"),
+        "只读归档恢复必须在白名单内，否则 v3 archive 会话下一轮会被拒绝"
+    );
+    let mode = Arc::new(CoordinatorMode::new(true));
+    mode.set_active(true);
+    let middleware = CoordinatorMiddleware::new(mode);
+    let mut archive = StubTool::new("ReadContextArchive", "recover archived context", true, None);
+    archive.retention = ContextRetention::ArchiveRead;
+    let mut tools = base_tools();
+    tools.push(Arc::new(archive));
+    let mut catalog = Catalog { tools: map(tools) };
+
+    futures::executor::block_on(middleware.before_reason_catalog(&mut catalog)).unwrap();
+
+    let mut actual = names(&catalog);
+    actual.sort();
+    assert_eq!(
+        actual,
+        vec![
+            "Agent".to_string(),
+            "AskUserQuestion".to_string(),
+            "Kanban".to_string(),
+            "ReadContextArchive".to_string()
+        ],
+        "归档恢复工具是白名单中的只读例外"
     );
 }
 

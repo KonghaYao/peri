@@ -5,9 +5,11 @@
 use std::collections::HashSet;
 use std::fmt::{self, Debug, Formatter};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use peri_agent::tools::{BaseTool, ContextRetention, ToolContext};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -46,8 +48,37 @@ Rules:
 /// 模型可见名固定为 `Kanban`；direct 工具，不经过 ToolSearch。
 pub struct KanbanTool {
     store: Arc<KanbanStore>,
-    /// 同一工具实例的读改写事务串行化；跨工具/跨进程仍按设计为 last-write-wins。
-    operation_lock: parking_lot::Mutex<()>,
+    /// 进程级共享锁（同 workspace root）；每个 action 从 load 到 save 全程持有。
+    operation_lock: Arc<Mutex<()>>,
+    /// 本次 dispatch 的取消位；外层 future 被 drop 时由 [`CancelOnDrop`] 置位。
+    cancelled: Arc<AtomicBool>,
+}
+
+/// 外层 future 被取消（drop）时置位；正常完成必须显式 disarm。
+struct CancelOnDrop {
+    cancelled: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            cancelled,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Debug for KanbanTool {
@@ -62,17 +93,22 @@ impl Debug for KanbanTool {
 impl KanbanTool {
     #[must_use]
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        let store = Arc::new(KanbanStore::new(workspace_root));
+        let operation_lock = store.operation_lock();
         Self {
-            store: Arc::new(KanbanStore::new(workspace_root)),
-            operation_lock: parking_lot::Mutex::new(()),
+            store,
+            operation_lock,
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
 
     #[must_use]
     pub fn from_store(store: Arc<KanbanStore>) -> Self {
+        let operation_lock = store.operation_lock();
         Self {
             store,
-            operation_lock: parking_lot::Mutex::new(()),
+            operation_lock,
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -81,7 +117,28 @@ impl KanbanTool {
         &self.store
     }
 
-    async fn dispatch(&self, input: Value, ctx: &ToolContext<'_>) -> Result<String, KanbanError> {
+    #[cfg(test)]
+    pub(super) fn operation_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.operation_lock)
+    }
+
+    /// spawn_blocking 中的工作副本：共享 store 与 operation lock，携带本次取消位。
+    fn worker(&self, cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+            operation_lock: Arc::clone(&self.operation_lock),
+            cancelled,
+        }
+    }
+
+    /// 提交边界检查：取消位否决即不 rename。
+    fn save_goal(&self, goal: &Goal) -> Result<(), KanbanError> {
+        let cancelled = Arc::clone(&self.cancelled);
+        self.store
+            .save_goal_with_check(goal, &move || !cancelled.load(Ordering::SeqCst))
+    }
+
+    fn dispatch(&self, input: Value, session_id: Option<&str>) -> Result<String, KanbanError> {
         let Value::Object(mut object) = input else {
             return Err(KanbanError::invalid_argument(
                 "Kanban input must be a JSON object",
@@ -98,7 +155,7 @@ impl KanbanTool {
         match action {
             "create_goal" => {
                 let args: CreateGoalArgs = parse_args(arguments)?;
-                self.create_goal(args, ctx.session_id.as_deref())
+                self.create_goal(args, session_id)
             }
             "add_task" => {
                 let args: AddTaskArgs = parse_args(arguments)?;
@@ -222,9 +279,24 @@ impl BaseTool for KanbanTool {
         input: Value,
         ctx: ToolContext<'_>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        self.dispatch(input, &ctx)
-            .await
-            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        // 看板读写是同步 std::fs；移出 async worker，避免阻塞 runtime。
+        // 外层 future 被取消时 Drop guard 置位，工作线程在 rename 前看到并回滚。
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
+        let worker = self.worker(Arc::clone(&cancelled));
+        let session_id = ctx.session_id.clone();
+        let result =
+            tokio::task::spawn_blocking(move || worker.dispatch(input, session_id.as_deref()))
+                .await;
+        cancel_guard.disarm();
+        match result {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(error)) => Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
+            Err(error) => Err(Box::new(KanbanError::new(
+                KanbanErrorKind::IoError,
+                format!("kanban action worker failed: {error}"),
+            )) as Box<dyn std::error::Error + Send + Sync>),
+        }
     }
 }
 

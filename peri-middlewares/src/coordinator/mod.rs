@@ -17,12 +17,17 @@ use peri_agent::tools::BaseTool;
 
 use described_tool::DescribedTool;
 
-/// 协调器可见的三工具白名单（设计 §6）。
-pub const COORDINATOR_TOOL_NAMES: &[&str] = &["Kanban", "Agent", "AskUserQuestion"];
+/// 协调器可见的四工具白名单（设计 §6）。
+///
+/// `ReadContextArchive` 是只读归档恢复例外：v3 archive 的会话在下一轮仍需要它，
+/// 否则 `archive_capability` 校验会以 `context_archive_capability_required` 拒绝。
+/// 白名单只保留目录中已存在的工具，不负责创建它。
+pub const COORDINATOR_TOOL_NAMES: &[&str] =
+    &["Kanban", "Agent", "AskUserQuestion", "ReadContextArchive"];
 
 const PROMPT_CONTRIBUTION: &str = "## Coordinator Mode
 
-You are in coordinator mode. Only `Kanban`, `Agent`, and `AskUserQuestion` are available.
+You are in coordinator mode. Only `Kanban`, `Agent`, and `AskUserQuestion` are available, plus the read-only `ReadContextArchive` when a restored archived context requires recovery.
 Maintain the workspace board first: list goals or read the active goal, check stale dispatches, and only advance `ready` tasks.
 Dispatch execution and verification as separate `Agent` tasks, each naming the board `task_id` and role. Never read or edit files, run commands, mark a task done, or accept a subagent's self-report as evidence.
 Write every state change back to the board; if a write fails, stop dispatching and report it to the user.";

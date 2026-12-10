@@ -103,7 +103,7 @@ async fn poll_loop(
     let mut interval = peri_time::interval(POLL_INTERVAL);
     interval.set_missed_tick_behavior(peri_time::MissedTickBehavior::Delay);
     loop {
-        if !panel_active() {
+        if !poller_should_run(generation, &alive) {
             break;
         }
         request_once(&client, true).await;
@@ -116,13 +116,33 @@ async fn poll_loop(
         }
     }
     alive.store(false, Ordering::SeqCst);
+}
+
+/// 退出判定与 poller 退休必须在 `KANBAN_POLLER` 锁下重新检查面板：
+/// `ensure_poller` 只要看到 `alive` 就会复用本任务，若面板在锁外重开，本任务
+/// 不能在判定后退出并把注册一并移除，否则重开的面板会失去周期刷新。
+///
+/// 锁顺序固定为 `KANBAN_POLLER` → `ACTIVE_PANEL` 读锁。`ensure_poller` /
+/// `stop_poller` 只取前者；面板 effect 在释放 `ACTIVE_PANEL` 后才调用
+/// `ensure_poller`，因此不会反向持有。
+fn poller_should_run(generation: u64, alive: &AtomicBool) -> bool {
     let mut poller = KANBAN_POLLER.lock();
-    if poller
-        .as_ref()
-        .is_some_and(|current| current.generation == generation)
-    {
-        poller.take();
+    let Some(current) = poller.as_ref() else {
+        alive.store(false, Ordering::SeqCst);
+        return false;
+    };
+    // 旧 loop 不得移除 replacement 的注册，也不得替它写 alive。
+    if current.generation != generation {
+        alive.store(false, Ordering::SeqCst);
+        return false;
     }
+    if panel_active() {
+        return true;
+    }
+    let current = poller.take().expect("registration checked above");
+    alive.store(false, Ordering::SeqCst);
+    current.cancel.cancel();
+    false
 }
 
 async fn request_once(client: &AcpTuiClient, require_active: bool) {
@@ -270,5 +290,75 @@ mod tests {
     fn kanban_state_rejects_malformed_snapshot_payload() {
         let state = state_from_result(Ok(json!({"revision": "not-a-number"})));
         assert!(matches!(state, KanbanPanelState::Error { .. }));
+    }
+
+    #[test]
+    fn kanban_state_rejects_snapshot_without_goals() {
+        let state = state_from_result(Ok(json!({"revision": 7})));
+        assert!(
+            matches!(state, KanbanPanelState::Error { .. }),
+            "缺 goals 必须显示解码错误，不能当作空看板"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kanban_poller_gate_rechecks_active_panel_under_lock() {
+        let saved_panel = *ACTIVE_PANEL.state().read();
+        *KANBAN_POLLER.lock() = Some(Poller {
+            generation: 1,
+            alive: Arc::new(AtomicBool::new(true)),
+            cancel: CancellationToken::new(),
+        });
+        let alive = AtomicBool::new(true);
+
+        // 面板在退出判定与退休之间重开：必须继续轮询并保留注册。
+        *ACTIVE_PANEL.state().write() = Some(PanelKind::Kanban);
+        assert!(poller_should_run(1, &alive));
+        assert!(alive.load(Ordering::SeqCst));
+        assert_eq!(
+            KANBAN_POLLER
+                .lock()
+                .as_ref()
+                .map(|poller| poller.generation),
+            Some(1)
+        );
+
+        // 面板确实关闭：在同一把锁下退休，重开时 ensure_poller 才能新建任务。
+        *ACTIVE_PANEL.state().write() = None;
+        assert!(!poller_should_run(1, &alive));
+        assert!(!alive.load(Ordering::SeqCst));
+        assert!(KANBAN_POLLER.lock().is_none());
+
+        *ACTIVE_PANEL.state().write() = saved_panel;
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kanban_stale_poller_cannot_retire_replacement() {
+        let replacement_cancel = CancellationToken::new();
+        *KANBAN_POLLER.lock() = Some(Poller {
+            generation: 2,
+            alive: Arc::new(AtomicBool::new(true)),
+            cancel: replacement_cancel.clone(),
+        });
+        let old_alive = AtomicBool::new(true);
+
+        assert!(!poller_should_run(1, &old_alive));
+        assert!(!old_alive.load(Ordering::SeqCst));
+        assert_eq!(
+            KANBAN_POLLER
+                .lock()
+                .as_ref()
+                .map(|poller| poller.generation),
+            Some(2),
+            "旧 loop 不得移除新 poller 的注册"
+        );
+        assert!(
+            !replacement_cancel.is_cancelled(),
+            "旧 loop 不得取消 replacement"
+        );
+
+        *KANBAN_POLLER.lock() = None;
     }
 }

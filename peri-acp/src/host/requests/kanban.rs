@@ -150,21 +150,86 @@ fn revision_of(goals: &[KanbanGoal]) -> u64 {
 }
 
 /// Keep the board error structured: code, file and line travel in `data`; the
-/// message is the parser/store diagnostic and never a task body the caller added.
+/// message is a fixed kind-level diagnostic, never the parser/store text, which
+/// can embed note bodies the read-only panel must not display.
+type KanbanErrorKind = peri_middlewares::kanban::KanbanErrorKind;
+
 fn board_error(error: peri_middlewares::kanban::KanbanError) -> AcpError {
-    let code = match error.kind() {
-        peri_middlewares::kanban::KanbanErrorKind::InvalidArgument
-        | peri_middlewares::kanban::KanbanErrorKind::NotFound => INVALID_PARAMS,
-        peri_middlewares::kanban::KanbanErrorKind::ParseError
-        | peri_middlewares::kanban::KanbanErrorKind::InvalidTransition
-        | peri_middlewares::kanban::KanbanErrorKind::MissingAcceptance
-        | peri_middlewares::kanban::KanbanErrorKind::DependencyUnmet
-        | peri_middlewares::kanban::KanbanErrorKind::DependencyCycle
-        | peri_middlewares::kanban::KanbanErrorKind::IoError => INTERNAL_ERROR,
+    let kind = error.kind();
+    let code = match kind {
+        KanbanErrorKind::InvalidArgument | KanbanErrorKind::NotFound => INVALID_PARAMS,
+        KanbanErrorKind::ParseError
+        | KanbanErrorKind::InvalidTransition
+        | KanbanErrorKind::MissingAcceptance
+        | KanbanErrorKind::DependencyUnmet
+        | KanbanErrorKind::DependencyCycle
+        | KanbanErrorKind::IoError => INTERNAL_ERROR,
     };
-    AcpError::new(code, error.to_string()).with_data(json!({
+    tracing::warn!(
+        kind = error.code(),
+        path = ?error.path(),
+        line = ?error.line(),
+        "kanban snapshot board read failed"
+    );
+    AcpError::new(code, board_error_message(kind)).with_data(json!({
         "kind": error.code(),
         "path": error.path().map(|path| path.display().to_string()),
         "line": error.line(),
     }))
+}
+
+fn board_error_message(kind: KanbanErrorKind) -> &'static str {
+    match kind {
+        KanbanErrorKind::InvalidArgument => "invalid kanban request",
+        KanbanErrorKind::NotFound => "kanban goal not found",
+        KanbanErrorKind::ParseError => "kanban goal file is malformed",
+        KanbanErrorKind::InvalidTransition => "kanban task transition rejected",
+        KanbanErrorKind::MissingAcceptance => "kanban task lacks acceptance items",
+        KanbanErrorKind::DependencyUnmet => "kanban task dependency is unmet",
+        KanbanErrorKind::DependencyCycle => "kanban task dependency cycle",
+        KanbanErrorKind::IoError => "kanban store read failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Notes 行含 `# ...` 时 parser 的 "unexpected heading" 诊断会复制该行正文；
+    /// 面板只允许固定诊断 + 结构化 path/line（设计 §6 只读视图）。
+    #[test]
+    fn kanban_board_error_redacts_note_like_parser_text() {
+        let path = std::path::Path::new("/w/.peri/kanban/goal-1.md");
+        let content = format!(
+            "# Goal: redaction\n\n- version: 1\n- id: {}\n- status: active\n- priority: P2\n\
+             - created: 2026-12-10T02:30:00Z\n- updated: 2026-12-10T02:30:00Z\n\n\
+             ## Task: t\n\n- id: {}\n- status: pending\n- priority: P2\n- attempts: 0\n\
+             # PRIVATE-NOTE-TEXT\n",
+            peri_middlewares::kanban::types::new_goal_id(),
+            peri_middlewares::kanban::types::new_task_id(),
+        );
+        let error =
+            peri_middlewares::kanban::parse_goal_at(path, &content).expect_err("必须是解析错误");
+        let original_line = error.line();
+        assert!(
+            error.to_string().contains("PRIVATE-NOTE-TEXT"),
+            "前提：原始诊断确实复述了 note 文本"
+        );
+
+        let mapped = board_error(error);
+
+        assert!(
+            !mapped.message.contains("PRIVATE-NOTE-TEXT"),
+            "面板消息不得转发 parser 诊断: {}",
+            mapped.message
+        );
+        assert_eq!(mapped.message, "kanban goal file is malformed");
+        let data = mapped.data.expect("结构化数据必须保留 path/line/kind");
+        assert_eq!(data["kind"], "parse_error");
+        assert_eq!(data["path"], "/w/.peri/kanban/goal-1.md");
+        assert_eq!(
+            data["line"].as_u64().map(|line| line as usize),
+            original_line
+        );
+    }
 }

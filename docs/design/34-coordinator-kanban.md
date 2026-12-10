@@ -118,7 +118,7 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 `<workspace>/.peri/kanban/<goal-id>.md`
 
 1. 工作区根由宿主从会话解析，工具不接受路径参数。
-2. `.peri/*` 已被 git 忽略，因此看板是本地工作区状态，不进入版本库。
+2. 本仓库 `.gitignore` 忽略 `.peri/*`；其他工作区需自行配置忽略规则，Peri 不修改用户 `.gitignore`。看板是本地工作区状态，默认不应提交。
 3. 同一工作区的所有会话共享该目录；不同工作区互不可见；目录不存在视为空看板。
 4. goal id 由工具生成：`goal-<uuid-v7>`；task/item 同理。输入 id 必须匹配固定前缀与 UUID 形状，拒绝路径分隔符。
 
@@ -227,6 +227,7 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 | `Kanban` | 读取、构建、更新看板 |
 | `Agent` | 分派 executor 或 verifier |
 | `AskUserQuestion` | 计划确认、阻塞决策、失败升级 |
+| `ReadContextArchive` | 归档恢复的只读例外；仅在目录中存在时保留，不提供文件或执行能力 |
 
 其他工具全部隐藏，包括 `TodoWrite`、`Read`/`Write`/`Bash`、`SkillTool`、`ToolSearch`/`ToolInvoke`、`Workflow`、`Goal`、`AgentResult`。deferred 索引为空。
 
@@ -284,8 +285,9 @@ sequenceDiagram
   A-->>C: 后台回执(task_id, child_thread_id)
   C->>K: update_task(running, refs)
   A-->>C: 执行结果
-  C->>K: update_task(verifying, result)
   C->>V: Agent(verifier, task_id, 验收项)
+  V-->>C: 后台回执(verifier_task_id)
+  C->>K: update_task(verifying, verifier_task_id, result)
   V-->>C: PASS/FAIL + 证据
   C->>K: update_item + update_task(done/failed)
   C->>K: query ready_candidates
@@ -293,7 +295,7 @@ sequenceDiagram
 
 1. 分派前 task 必须是 `ready` 且有验收 item。
 2. 执行回执到达后立即写 `running` 与引用；写回失败则停止后续分派。
-3. 执行结果到达后进入 `verifying`，不得直接 `done`。
+3. 执行结果到达后派 verifier；拿到 verifier 回执后再写 `verifying`（带 `verifier_task_id`），不得直接 `done`。
 4. verifier 按 item 回传 PASS/FAIL；coordinator 据此更新 item，再更新 task。
 5. 失败时 item 重开为 `pending`，task 置 `failed`；重试走 `failed → ready`。
 6. 依赖 task 完成后，coordinator 重新查询 `ready_candidates`，显式推进。
@@ -378,11 +380,11 @@ sequenceDiagram
 
 已落地验证（基线 `727e2b150`）：
 
-1. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib -- kanban` → 49 passed。
-2. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib -- coordinator` → 5 passed。
+1. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib -- kanban` → 58 passed。
+2. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib -- coordinator` → 6 passed。
 3. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib -- session::command` → 77 passed。
-4. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib -- kanban` → 6 passed。
-5. `./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib -- kanban` → 9 passed。
+4. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib -- kanban` → 10 passed。
+5. `./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib -- kanban` → 12 passed。
 6. `./scripts/check-changed.sh` → 通过。
 
 功能登记与验收：
@@ -397,10 +399,10 @@ sequenceDiagram
 2. `task_id` 是提示词约定，无运行时强制；Kanban 只能强制自身字段与状态迁移。
 3. 第一版只分派 Agent，不支持 Workflow；跨 goal 依赖不支持。
 4. 没有 coordinator 取消工具；运行中任务由用户在 TUI 取消。
-5. 多会话并发写是 last-write-wins；不提供合并、租约或冲突提示。
-6. `.peri/kanban/` 被 git 忽略；跨机器共享需要另定路径与同步方式。
+5. 同一宿主内由共享锁串行化写入；跨进程仍是 last-write-wins，不提供合并、租约或冲突提示。
+6. `.peri/kanban/` 的版本控制状态取决于工作区自身 `.gitignore`；本仓库忽略 `.peri/*`，其他工作区需自行配置。跨机器共享需要另定路径与同步方式。
 7. 看板文件过大时的面板性能与上下文预算未验证；`get_goal` 默认 summary 控制上下文。
 8. 首个实现用 2s 快照轮询 + `r` 手动刷新，不发送 `peri/kanban` 事件；跨会话打开/刷新时取快照，事件通知是后续目标。
-9. 首个实现按会话 cwd 读取 `.peri/kanban`；hosted/远端 workspace 的路径一致性未覆盖，只保证本地会话。
+9. 首个实现使用宿主解析的 workspace root；hosted/远端 workspace 的路径一致性未覆盖，只保证本地会话。
 
 [返回 20 工具发现与调用](20-tool-system.md) · [设计目录](README.md)

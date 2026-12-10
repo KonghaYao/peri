@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub struct KanbanSnapshot {
     /// 看板内容哈希；空看板为 0。
     pub revision: u64,
-    #[serde(default)]
+    /// 线协议必填：缺字段是 malformed 响应，显式空数组才表示空看板。
     pub goals: Vec<KanbanGoal>,
 }
 
@@ -121,5 +121,21 @@ mod tests {
         assert!(decoded.goals[0].tasks[0].depends_on.is_empty());
         assert!(decoded.goals[0].tasks[0].items.is_empty());
         assert!(!decoded.goals[0].tasks[0].stale_dispatch);
+    }
+
+    #[test]
+    fn kanban_snapshot_requires_goals_field() {
+        assert!(
+            serde_json::from_value::<KanbanSnapshot>(serde_json::json!({"revision": 7})).is_err(),
+            "缺 goals 是 malformed 响应，不能静默退化成空看板"
+        );
+    }
+
+    #[test]
+    fn kanban_snapshot_accepts_explicit_empty_goals() {
+        let decoded: KanbanSnapshot =
+            serde_json::from_value(serde_json::json!({"revision": 0, "goals": []})).unwrap();
+        assert!(decoded.goals.is_empty());
+        assert_eq!(decoded.revision, 0);
     }
 }

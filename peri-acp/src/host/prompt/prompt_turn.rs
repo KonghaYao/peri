@@ -29,6 +29,7 @@ use super::TrustedInteractionOwner;
 use super::UserInteractionBroker;
 use super::Value;
 use super::WorkState;
+use std::path::PathBuf;
 
 // ── Prompt execution (spawned into background task) ──────────────────────────
 
@@ -216,6 +217,7 @@ pub(crate) async fn run_prompt(
         cont_tx,
         continuation,
         input_ticket,
+        None,
     )
     .await
     .map(|outcome| outcome.response)
@@ -254,6 +256,7 @@ pub(super) async fn run_prompt_attempt(
         Option<peri_acp_types::session::MqWatermark>,
         u64,
     )>,
+    kanban_root: Option<PathBuf>,
 ) -> Result<outcome::PromptOutcome, AcpError> {
     // Borrow deployment services; turn-owned callbacks clone only their existing handles.
     // Provider/config snapshots remain below, after the session snapshot is captured.
@@ -622,6 +625,9 @@ pub(super) async fn run_prompt_attempt(
         .coordinator_mode_for(&session_id)
         .unwrap_or_else(|| Arc::new(peri_acp_types::coordinator::CoordinatorMode::new(false)));
 
+    // 看板根取宿主准入解析的 workspace root；无宿主路径（测试/print）回退 cwd。
+    let kanban_root = kanban_root.unwrap_or_else(|| PathBuf::from(&cwd));
+
     let ctx = executor::SessionContext {
         cwd,
         provider_name,
@@ -688,6 +694,7 @@ pub(super) async fn run_prompt_attempt(
     //（Langfuse bridge factory 经 turn 级 hooks 构造），再调用 ACP 装配桥。
     let stage_build = stage::build_stage_bridge(
         &ctx,
+        kanban_root,
         langfuse_hooks.as_ref(),
         deployment.host_task_spawner.clone(),
     );

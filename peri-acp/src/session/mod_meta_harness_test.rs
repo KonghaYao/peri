@@ -210,7 +210,9 @@ async fn test_build_frozen_data_applies_meta_harness_state() {
         ("05_using_tools", true),
         ("web", false),
     ]));
-    let provider = LlmProvider::from_config(&peri_config).unwrap();
+    // 显式选择 fixture profile：`from_config` 会读 ambient MODEL_PROVIDER/MODEL_TYPE，
+    // 环境变量只设一半时解析返回 None，unwrap 会在断言前 panic。
+    let provider = LlmProvider::from_config_for_alias(&peri_config, "sonnet").unwrap();
     let config = Arc::new(peri_config);
     let mgr = SessionManager::new(
         session_resources,
@@ -299,7 +301,7 @@ async fn test_frozen_data_does_not_reread_meta_docs() {
         ..Default::default()
     };
     peri_config.config.meta_harness = Some(mh_cfg(&[("01_intro", true)]));
-    let provider = LlmProvider::from_config(&peri_config).unwrap();
+    let provider = LlmProvider::from_config_for_alias(&peri_config, "sonnet").unwrap();
     let config = Arc::new(peri_config);
     let mgr = SessionManager::new(
         session_resources,
@@ -402,7 +404,7 @@ async fn kanban_beta_flag_freezes_middleware_switches() {
         },
         ..Default::default()
     };
-    let provider = LlmProvider::from_config(&peri_config).unwrap();
+    let provider = LlmProvider::from_config_for_alias(&peri_config, "sonnet").unwrap();
     let config = Arc::new(peri_config);
     let mgr = SessionManager::new(
         session_resources,
