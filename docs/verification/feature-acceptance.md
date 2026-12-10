@@ -174,7 +174,7 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-TUI-012 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：插件面板的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-TUI-013 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：MCP 面板的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-TUI-014 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：Workflow 面板的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
-| F-TUI-015 | 已有 Cron 面板。底部任务区缺少计划展示 | [契约](../design/34-session-cron.md) | [服务快照](../../peri-tui/src/kit/service_snapshot_test.rs)、[点击路由](../../peri-tui/src/kit/bg_task_click_test.rs)、[面板检查项 P0-60 与 P1-14](tui-integration-cases/13-panel-display.md)。需覆盖从注册到最底部展示、时区、混合活动、只读定位和会话切换 | 未复验。场景和断言与当前版本仍待测试仓对账 |
+| F-TUI-015 | 已有 Cron 面板；底部任务区展示计划行，执行与计划分列 | [契约](../design/34-session-cron.md) | [服务快照](../../peri-tui/src/kit/service_snapshot_test.rs)、[点击路由](../../peri-tui/src/kit/bg_task_click_test.rs)、[面板检查项 P0-60 与 P1-14](tui-integration-cases/13-panel-display.md)。需覆盖从注册到最底部展示、时区、混合活动、只读定位和会话切换 | 未复验。场景和断言与当前版本仍待测试仓对账 |
 | F-TUI-016 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：会话浏览器的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-TUI-017 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：主题切换的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-TUI-018 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：Markdown 渲染的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |

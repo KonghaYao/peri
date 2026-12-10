@@ -1,6 +1,6 @@
 # 会话 Cron 与后台任务
 
-> **现行设计**　会话 Cron 只在内存中调度。本文定义计划、触发和会话执行各自能证明的事实。第 5 节标明底部任务区的展示缺口，验收状态见[功能验收映射](../verification/feature-acceptance.md)。
+> **现行设计**　会话 Cron 只在内存中调度。本文定义计划、触发和会话执行各自能证明的事实。第 5 节说明计划与执行在底部任务区的分列展示，验收状态见[功能验收映射](../verification/feature-acceptance.md)。
 
 **一条计划可以触发多次。调度器为每次实际生成的触发保留一条待提交指令。** 在交互式 ACP 会话中，宿主复核准入和本次审批后，尝试按原身份向所属会话提交指令。Agent 通过同一条 [RCRA 执行循环](10-agent-loop.md)处理输入。注册成功、输入入队、执行结束和结果送达分别需要证据。
 
@@ -41,7 +41,7 @@
 - 暂停停止产生新触发，旧的 `next_fire` 可能仍在字段中。显示和选择最近时间时必须同时检查 `enabled`。删除移除计划。两者都不会自动撤回已经生成的待发记录、已接收输入或真实后台任务。
 - tick 与变更按调度器锁内的实际顺序生效。因容量不足而尚未生成的点仍属于计划。此时删除不会留下该点的待发记录。现有按计划时刻派生的 ID 本身不保证墙钟回拨后不会再生成同一时刻。
 
-例如 `5 1 * * *` 对应上海时间每日 09:05。若在 12 月 10 日 09:06（UTC+8）注册，首次匹配为 12 月 11 日 09:05（UTC+8）。若计划早已启用，12 月 10 日也可能已经触发过。只看相同的下次时间无法区分两者。[工具回执](../../mcp-packages/cron/src/tools.rs)带 UTC，[当前面板](../../peri-tui/src/kit/panels/cron/cron_panel.rs)格式化时省略了时区。
+例如 `5 1 * * *` 对应上海时间每日 09:05。若在 12 月 10 日 09:06（UTC+8）注册，首次匹配为 12 月 11 日 09:05（UTC+8）。若计划早已启用，12 月 10 日也可能已经触发过。只看相同的下次时间无法区分两者。[工具回执](../../mcp-packages/cron/src/tools.rs)带 UTC，[当前面板](../../peri-tui/src/kit/panels/cron/cron_panel.rs)与底部计划行按[部署本地日历](../../peri-tui/src/kit/cron_format.rs)显示日期和时间，并标注 UTC 偏移（如 `12-10 09:45 UTC+8`）。标注时区只消除「同一天几点」的歧义；仍没有执行或调度健康证据时，这些行只描述计划。
 
 ## 3. 一次 ACP 触发能确认到哪里
 
@@ -96,16 +96,16 @@ flowchart TD
     E --> P["任务面板"]
     S --> P
     E --> U["最底部任务区"]
-    S -.->|"展示缺口"| U
+    S -->|"计划行"| U
 ```
 
 [Monitor](26-monitor-mcp.md)通过[工具桥](../../peri-middlewares/src/mcp/tool_bridge/task_start.rs)登记为通用 MCP 任务。[Workflow](../../peri-acp/src/host/workflow_projection.rs)从运行资源映射到后台任务目录。两者都可以产生执行行。通用 MCP 行的可用操作取决于真实绑定，不能从文案推断专用详情或取消目标。
 
-模型工具 `cron_list` 与资源 `cron://jobs` 读取同一调度器。[ACP `cron/list`](../../peri-acp/src/host/requests/cron.rs)读该资源，TUI [采样会话服务](../../peri-tui/src/kit/service_snapshot/session_services.rs)，再由[快照提交逻辑](../../peri-tui/src/kit/service_snapshot/commit.rs)向 `CRON_JOBS` 发布计划。`/cron-list` 和 `/tasks` 消费计划快照。[最底部逐行区域](../../peri-tui/src/kit/bg_task_area/bg_task_area.rs)当前只消费 `BG_DISPLAY`。[上方状态栏](../../peri-tui/src/kit/status_bar.rs)另从 `BG_TASKS` 按部分类型计数。两处的可见性分别判断。
+模型工具 `cron_list` 与资源 `cron://jobs` 读取同一调度器。[ACP `cron/list`](../../peri-acp/src/host/requests/cron.rs)读该资源，TUI [采样会话服务](../../peri-tui/src/kit/service_snapshot/session_services.rs)，再由[快照提交逻辑](../../peri-tui/src/kit/service_snapshot/commit.rs)向 `CRON_JOBS` 发布计划。`/cron-list` 和 `/tasks` 消费计划快照。[最底部逐行区域](../../peri-tui/src/kit/bg_task_area/bg_task_area.rs)消费 `BG_DISPLAY`，并从 `CRON_JOBS` / `CRON_PROJECTION` 读取计划行：执行行与计划行分列，计划行由同一份[行计划纯函数](../../peri-tui/src/kit/bg_task_area/rows.rs)供绘制与命中共用。[上方状态栏](../../peri-tui/src/kit/status_bar.rs)另从 `BG_TASKS` 按部分类型计数。两处的可见性分别判断。
 
-### 依据现有视图契约判断展示缺口
+### 底部区域分列展示的判据
 
-**在有展示空间、会话有效且已取得成功快照时，仅有一条明天到期的启用计划，也应在最底部可见。** 这项缺口只涉及现有计划的展示。它不要求新增 MCP Task、修改 ACK、增加历史存储或启动新的轮询器。
+**底部任务区已能展示仅计划的情形：在有展示空间、会话有效且已取得成功快照时，仅有一条明天到期的启用计划，也会出现在最底部。** 下列判据沿用这项边界，只涉及现有计划的展示。它不要求新增 MCP Task、修改 ACK、增加历史存储或启动新的轮询器。
 
 | 情形 | 可观察边界 |
 | --- | --- |
@@ -120,7 +120,7 @@ flowchart TD
 
 按[面板契约](52-tui-panels.md)和 [TUI 标准](../standards/tui.md)处理布局、键鼠与前景遮挡。显示和点击共享最近完成帧的几何，动作执行前复核目标。业务投影与副作用留在应用层，公共组件只做展示与局部交互。渲染不请求服务、不写 atom。静态等待不会因每次 tick 唤醒整棵视图。按显示列宽处理截断，复用主题及中英文界面文本，切换语言后更新，不能只靠颜色区分状态。
 
-这些判据不表示客户端已提供全部交互或新鲜度信息。例如，当前服务采样会合并多项查询的错误，[点击路由](../../peri-tui/src/kit/bg_task_click.rs)也缺少 Cron 分支。没有可核对的状态时，保留未知。
+这些判据不表示客户端已提供全部交互或新鲜度信息。[服务采样](../../peri-tui/src/kit/service_snapshot/session_services.rs)分别保存 plugin、MCP 与 Cron 的错误，[快照提交](../../peri-tui/src/kit/service_snapshot/commit.rs)分别发布，一个来源失败不证明另一个失败。[点击路由](../../peri-tui/src/kit/bg_task_click.rs)覆盖计划、摘要与重试目标，动作执行前按稳定 ID 复核。仍没有可核对的状态时，保留未知。
 
 错误详情与诊断遵循 `ARC-SECRET-001`，保留原始错误和原因链。底栏可以只显示状态、短摘要和授权详情入口。受众、长度限制、终端控制字符处理与诊断保真独立。
 
