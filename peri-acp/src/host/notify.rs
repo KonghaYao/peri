@@ -451,6 +451,39 @@ pub(crate) async fn send_available_commands_update(
     .await;
 }
 
+/// TUI attach/load 时重发当前 Coordinator 模式。
+///
+/// 会话边界会清空 TUI 的 footer 开关；宿主若仍保留内存中的模式，必须用当前值
+/// 重新对齐，不能静默把宿主重置为关闭。只走已协商的 `peri/agent_event` 通道。
+pub(crate) async fn send_coordinator_mode_event(
+    transport: &Arc<dyn crate::transport::AcpTransport>,
+    session_id: &str,
+    caps: &PeriCaps,
+    active: bool,
+) {
+    if !caps.agent_event {
+        return;
+    }
+    let event = crate::event::AcpEvent::CoordinatorMode { active };
+    let event_json = match serde_json::to_string(&event) {
+        Ok(event_json) => event_json,
+        Err(error) => {
+            tracing::warn!(session_id, error = %error, "coordinator mode event serialize failed");
+            return;
+        }
+    };
+    let payload = serde_json::json!({
+        "sessionId": session_id,
+        "event_json": event_json,
+    });
+    if let Err(error) = transport
+        .send_notification("peri/agent_event", payload)
+        .await
+    {
+        tracing::warn!(session_id, error = %error, "coordinator mode event send failed");
+    }
+}
+
 /// Push a `SessionInfoUpdate` notification after prompt/compact completes,
 /// or after a session rename.
 pub(crate) async fn send_session_info_update(
@@ -492,6 +525,99 @@ pub(crate) async fn send_session_info_update_with_title(
 #[cfg(test)]
 mod tests {
     use super::command_visible;
+    use super::send_coordinator_mode_event;
+
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use peri_acp_types::PeriCaps;
+    use serde_json::{json, Value};
+
+    use crate::transport::types::{AcpError, IncomingMessage, RequestId};
+    use crate::transport::AcpTransport;
+
+    #[derive(Default)]
+    struct RecordingTransport {
+        notifications: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl RecordingTransport {
+        fn notifications(&self) -> Vec<(String, Value)> {
+            self.notifications.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl AcpTransport for RecordingTransport {
+        async fn send_request(&self, _method: &str, _params: Value) -> Result<Value, AcpError> {
+            Ok(json!({}))
+        }
+        async fn send_notification(&self, method: &str, params: Value) -> Result<(), AcpError> {
+            self.notifications
+                .lock()
+                .unwrap()
+                .push((method.to_string(), params));
+            Ok(())
+        }
+        async fn recv(&self) -> Option<IncomingMessage> {
+            None
+        }
+        async fn send_response(
+            &self,
+            _id: RequestId,
+            _result: Result<Value, AcpError>,
+        ) -> Result<(), AcpError> {
+            Ok(())
+        }
+    }
+
+    fn agent_event_caps(enabled: bool) -> PeriCaps {
+        PeriCaps {
+            agent_event: enabled,
+            ..PeriCaps::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn coordinator_mode_event_reemits_current_state() {
+        let recorder = Arc::new(RecordingTransport::default());
+        let transport: Arc<dyn AcpTransport> = recorder.clone();
+        let caps = agent_event_caps(true);
+
+        send_coordinator_mode_event(&transport, "s1", &caps, true).await;
+        send_coordinator_mode_event(&transport, "s1", &caps, false).await;
+
+        let notifications = recorder.notifications();
+        assert_eq!(notifications.len(), 2, "{notifications:?}");
+        for (index, expected) in [true, false].into_iter().enumerate() {
+            let (method, params) = &notifications[index];
+            assert_eq!(method, "peri/agent_event");
+            assert_eq!(params["sessionId"], "s1");
+            let event: Value =
+                serde_json::from_str(params["event_json"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                event,
+                json!({
+                    "type": "coordinator_mode",
+                    "value": { "active": expected }
+                }),
+                "attach 时必须重发宿主的当前模式，而不是静默重置"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn coordinator_mode_event_respects_agent_event_cap() {
+        let recorder = Arc::new(RecordingTransport::default());
+        let transport: Arc<dyn AcpTransport> = recorder.clone();
+
+        send_coordinator_mode_event(&transport, "s1", &agent_event_caps(false), true).await;
+
+        assert!(
+            recorder.notifications().is_empty(),
+            "未声明 agent_event 的客户端不接收该事件"
+        );
+    }
 
     #[test]
     fn coordinator_command_projection_follows_beta_flag() {

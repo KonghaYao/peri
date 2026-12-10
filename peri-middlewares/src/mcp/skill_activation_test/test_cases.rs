@@ -694,3 +694,210 @@ pub(super) async fn trusted_origin_still_verifies_content_binding() {
         "frontmatter 失败不是 stale，不触发 skills/get"
     );
 }
+
+// ─── coordinator 工具面：真实 skill 工具经过滤后仍可发现、加载与显式失败 ─────
+
+/// 需求证据：coordinator 白名单只按名保留工具，真实 `SkillTool` /
+/// `DiscoverSkillsTool` 必须仍在过滤后的视图里完成各自职责，而不是只被
+/// 名字保留。夹具复用本文件真实 registry + activation 的装配方式。
+mod coordinator_tool_face {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use parking_lot::RwLock;
+    use peri_acp_types::coordinator::CoordinatorMode;
+    use peri_agent::agent::stages::SharedToolMap;
+    use peri_agent::middleware::capabilities::CatalogState;
+    use peri_agent::middleware::Middleware;
+    use peri_agent::tools::{BaseTool, ToolContext};
+
+    use super::{body, bound_meta, entry_json, fixture, fm_json, sha256_hex};
+    use crate::coordinator::CoordinatorMiddleware;
+    use crate::skills::tools::{DiscoverSkillsTool, SkillTool};
+
+    struct NamedTool(&'static str);
+
+    #[async_trait]
+    impl BaseTool for NamedTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn description(&self) -> &str {
+            "coordinator filter fixture"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object", "properties": {} })
+        }
+
+        fn is_direct(&self) -> bool {
+            true
+        }
+
+        async fn invoke(
+            &self,
+            _input: serde_json::Value,
+            _ctx: ToolContext<'_>,
+        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(format!("invoked:{}", self.0))
+        }
+    }
+
+    struct Catalog {
+        tools: SharedToolMap,
+    }
+
+    impl CatalogState for Catalog {
+        fn local_tools(&self) -> Option<&SharedToolMap> {
+            Some(&self.tools)
+        }
+
+        fn push_recall(&mut self, _item: String) {}
+    }
+
+    /// 用激活状态的 CoordinatorMiddleware 过滤一份包含真实 skill 工具的目录。
+    async fn coordinator_catalog(entries: Vec<Arc<dyn BaseTool>>) -> Catalog {
+        let mode = Arc::new(CoordinatorMode::new(true));
+        mode.set_active(true);
+        let middleware = CoordinatorMiddleware::new(mode);
+        let tools = entries
+            .into_iter()
+            .map(|tool| (tool.name().to_string(), tool))
+            .collect::<BTreeMap<_, _>>();
+        let mut catalog = Catalog {
+            tools: Arc::new(RwLock::new(tools)),
+        };
+        middleware
+            .before_reason_catalog(&mut catalog)
+            .await
+            .expect("coordinator 过滤不得失败");
+        catalog
+    }
+
+    fn skill_entries(
+        registry: Option<Arc<peri_acp_types::mcp_skills::McpSkillRegistry>>,
+    ) -> Vec<Arc<dyn BaseTool>> {
+        vec![
+            Arc::new(SkillTool::new(registry.clone())) as Arc<dyn BaseTool>,
+            Arc::new(DiscoverSkillsTool::new(registry)) as Arc<dyn BaseTool>,
+        ]
+    }
+
+    #[tokio::test]
+    async fn coordinator_keeps_real_skill_tools_loadable_and_discoverable() {
+        let text = body("alpha", "Alpha skill");
+        let digest = sha256_hex(&text);
+        let fx = fixture(
+            text,
+            entry_json(&digest, fm_json("alpha", "Alpha skill")),
+            vec![bound_meta(&digest, fm_json("alpha", "Alpha skill"))],
+        )
+        .await;
+        let mut entries = skill_entries(Some(Arc::clone(&fx.registry)));
+        for name in ["Kanban", "Agent", "AskUserQuestion", "Read", "Bash"] {
+            entries.push(Arc::new(NamedTool(name)));
+        }
+        let catalog = coordinator_catalog(entries).await;
+
+        let (skill_tool, discover_tool) = {
+            let tools = catalog.tools.read();
+            assert!(tools.contains_key("SkillTool"), "skill 加载工具必须保留");
+            assert!(
+                tools.contains_key("DiscoverSkillsTool"),
+                "skill 发现工具必须保留"
+            );
+            assert!(!tools.contains_key("Read"), "执行类工具必须被裁剪");
+            assert!(!tools.contains_key("Bash"), "执行类工具必须被裁剪");
+            (
+                Arc::clone(tools.get("SkillTool").unwrap()),
+                Arc::clone(tools.get("DiscoverSkillsTool").unwrap()),
+            )
+        };
+
+        let loaded = skill_tool
+            .invoke(
+                serde_json::json!({ "skill_name": "mcp__srv__alpha" }),
+                ToolContext::new(&[], "/tmp"),
+            )
+            .await
+            .expect("过滤后的真实 SkillTool 必须能加载正文");
+        assert!(!loaded.contains("mcp__srv__"), "不得伪造工具前缀");
+        assert!(loaded.contains("# Body"), "应注入真实正文：{loaded}");
+        assert!(
+            loaded.contains("This skill is served by MCP server \"srv\""),
+            "来源标注必须保留：{loaded}"
+        );
+        assert_eq!(fx.reads(), 1, "正文恰来自一次 activation 读取");
+
+        let found = discover_tool
+            .invoke(
+                serde_json::json!({ "query": "alpha" }),
+                ToolContext::new(&[], "/tmp"),
+            )
+            .await
+            .expect("过滤后的真实 DiscoverSkillsTool 必须能返回目录");
+        let found: serde_json::Value = serde_json::from_str(&found).expect("目录输出是 JSON");
+        assert!(
+            found
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["name"] == "mcp__srv__alpha")),
+            "发现结果必须包含真实 skill：{found}"
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinator_skill_tool_reports_unknown_skill() {
+        let text = body("alpha", "Alpha skill");
+        let digest = sha256_hex(&text);
+        let fx = fixture(
+            text,
+            entry_json(&digest, fm_json("alpha", "Alpha skill")),
+            vec![bound_meta(&digest, fm_json("alpha", "Alpha skill"))],
+        )
+        .await;
+        let catalog = coordinator_catalog(skill_entries(Some(Arc::clone(&fx.registry)))).await;
+        let skill_tool = catalog.tools.read().get("SkillTool").cloned().unwrap();
+
+        let error = skill_tool
+            .invoke(
+                serde_json::json!({ "skill_name": "does-not-exist" }),
+                ToolContext::new(&[], "/tmp"),
+            )
+            .await
+            .expect_err("未知 skill 必须显式失败");
+        assert_eq!(
+            error.to_string(),
+            "Skill 'does-not-exist' not found. Use DiscoverSkillsTool to see available skills."
+        );
+        assert_eq!(fx.reads(), 0, "未命中不得读取正文");
+    }
+
+    #[tokio::test]
+    async fn coordinator_skill_tools_fail_closed_without_registry() {
+        let catalog = coordinator_catalog(skill_entries(None)).await;
+
+        for (name, input) in [
+            ("SkillTool", serde_json::json!({ "skill_name": "alpha" })),
+            ("DiscoverSkillsTool", serde_json::json!({})),
+        ] {
+            let tool = catalog
+                .tools
+                .read()
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("{name} 必须在过滤后的视图中"));
+            let error = tool
+                .invoke(input, ToolContext::new(&[], "/tmp"))
+                .await
+                .expect_err("未装配 registry 时必须 fail-closed");
+            assert!(
+                error
+                    .to_string()
+                    .contains("The skill catalog is not available in this session"),
+                "{name} 必须返回可观察的目录不可用错误：{error}"
+            );
+        }
+    }
+}

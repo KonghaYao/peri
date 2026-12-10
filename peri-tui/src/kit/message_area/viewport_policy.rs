@@ -51,6 +51,28 @@ pub(crate) fn follow_top(
     clamp_top(top, height, viewport)
 }
 
+/// 正文 Paragraph 的滚动偏移。
+///
+/// `core_total == 0`（只有 footer 的视口）必须直接使用 `scroll_y`：此时
+/// Paragraph 内容就是 footer，渲染偏移与 footer 热区的绝对视觉偏移同源。
+/// 否则 core 内截取首行的剩余偏移为 `vp_first_offset`，footer-only 偏移为
+/// `scroll_y - core_total`。
+#[must_use]
+pub(crate) fn paragraph_scroll_offset(
+    core_total_visual_rows: usize,
+    scroll_y: usize,
+    vp_first_offset: usize,
+) -> u16 {
+    let offset = if core_total_visual_rows == 0 {
+        scroll_y
+    } else if scroll_y >= core_total_visual_rows {
+        scroll_y - core_total_visual_rows
+    } else {
+        vp_first_offset
+    };
+    offset.min(usize::from(u16::MAX)) as u16
+}
+
 /// §8.1 `↓ New output` 指示器判定：浏览态（用户滚离底部，follow=false）且
 /// 视口未到**真实内容底**时显示。
 ///

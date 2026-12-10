@@ -14,6 +14,22 @@ pub const GOAL_ID_PREFIX: &str = "goal-";
 pub const TASK_ID_PREFIX: &str = "task-";
 pub const ITEM_ID_PREFIX: &str = "item-";
 
+/// goal/task 标题软上限（按 Unicode 字符计）。超限拒绝写入，不做截断。
+pub const MAX_TITLE_CHARS: usize = 40;
+/// 验收项文本软上限（按 Unicode 字符计）。超限拒绝写入，不做截断。
+pub const MAX_ITEM_TEXT_CHARS: usize = 60;
+
+/// 超限时返回包含字段、上限、当前长度与精简提示的错误消息。
+#[must_use]
+pub fn text_length_error(field: &str, value: &str, limit: usize) -> Option<String> {
+    let length = value.chars().count();
+    (length > limit).then(|| {
+        format!(
+            "{field} is too long: {length} characters (limit {limit}); please shorten it to one short line"
+        )
+    })
+}
+
 // ─── 错误 ──────────────────────────────────────────────────────────────────────
 
 /// 结构化错误码（设计 §5 响应约定）。新增码必须同步错误展示与调用方匹配。

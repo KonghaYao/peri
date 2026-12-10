@@ -839,6 +839,27 @@ genui-partial-state-unsupported = gen-ui: state actions are disabled while the b
 msg-tip-prefix =   ⎿  Tip: 
 msg-todo-available =  (available)
 
+# ---- Coordinator footer (kanban summary replaces todo rows) ----
+footer-kanban-loading = Loading workspace board…
+footer-kanban-empty = No goals on this workspace board
+footer-kanban-empty-hint = Create one with the Kanban tool in coordinator mode
+footer-kanban-disabled = Kanban is disabled for this session
+footer-kanban-error = Board unavailable: { $message }
+footer-kanban-goal = { $title }
+footer-kanban-task = { $title }
+footer-kanban-more = { $count ->
+    [one] … { $count } item not shown
+   *[other] … { $count } items not shown
+}
+footer-kanban-counts = { $goals ->
+    [one] 1 goal
+   *[other] { $goals } goals
+} · { $tasks ->
+    [one] 1 task
+   *[other] { $tasks } tasks
+} · { $running } running
+footer-kanban-click-hint = click rows to toggle
+
 # ---- @image lines (image-p0-p1-spec §4 T4) ----
 # 用户气泡 `@image <path>` 行的 meta 行文案；$name 为文件名（hover 时为绝对路径），
 # $size 为人类可读大小（user-image-size-*）或缺失文案（user-image-missing）。

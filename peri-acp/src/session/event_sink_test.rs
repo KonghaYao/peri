@@ -459,6 +459,46 @@ async fn push_event_forwards_command_feedback_wire() {
 }
 
 #[tokio::test]
+async fn push_event_forwards_coordinator_mode_wire() {
+    let transport = Arc::new(MockTransport::default());
+    let caps: Arc<DashMap<String, PeriCaps>> = Arc::new(DashMap::new());
+    caps.insert(
+        "s1".to_string(),
+        PeriCaps {
+            agent_event: true,
+            ..PeriCaps::default()
+        },
+    );
+    let sink = TransportEventSink::new(transport.clone(), caps);
+
+    let _ = sink
+        .push_event("s1", &ExecutorEvent::CoordinatorMode { active: true }, 0)
+        .await;
+
+    let notifications = transport.notifications.lock().unwrap();
+    assert_eq!(
+        notifications.len(),
+        1,
+        "CoordinatorMode 应走 peri/agent_event: {:?}",
+        notifications
+    );
+    let (method, params) = &notifications[0];
+    assert_eq!(method, "peri/agent_event");
+    let event_json = params
+        .get("event_json")
+        .and_then(|v| v.as_str())
+        .expect("event_json 缺失");
+    let parsed: serde_json::Value = serde_json::from_str(event_json).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "type": "coordinator_mode",
+            "value": { "active": true }
+        })
+    );
+}
+
+#[tokio::test]
 async fn push_event_emits_only_safe_activity_when_cap_is_declared() {
     let transport = Arc::new(MockTransport::default());
     let caps: Arc<DashMap<String, PeriCaps>> = Arc::new(DashMap::new());

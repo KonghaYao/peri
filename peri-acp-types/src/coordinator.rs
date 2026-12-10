@@ -1,6 +1,7 @@
 //! 会话级 Coordinator 模式状态（设计 §6）。
 //!
-//! 只承载「当前会话是否把工具面收缩到 Kanban / Agent / AskUserQuestion」这一内存事实；
+//! 只承载「当前会话是否把工具面收缩到 Kanban / Agent / AskUserQuestion 与只读
+//! skill 指令工具」这一内存事实；
 //! 不持久化、不解释看板语义。`beta_enabled` 来自会话冻结的 `kanban-v1` 值与显式
 //! 槽位关闭集，决定 `/coordinator` 与命令投影是否可用；`active` 由用户命令切换，
 //! 重启后归零。

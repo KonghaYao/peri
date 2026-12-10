@@ -9,6 +9,7 @@
 pub(crate) mod artifact_hits;
 mod entry_nav;
 mod footer;
+mod footer_kanban;
 mod genui_action;
 pub(crate) mod grid;
 mod handlers;

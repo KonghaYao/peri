@@ -18,8 +18,9 @@ use serde_json::{json, Value};
 use crate::kanban::store::KanbanStore;
 use crate::kanban::types::{
     find_dependency_cycle, new_goal_id, new_item_id, new_task_id, normalize_notes,
-    notes_contains_h2, single_line, validate_item_id, validate_task_id, Goal, GoalStatus, Item,
-    ItemStatus, KanbanError, KanbanErrorKind, Priority, Task, TaskStatus,
+    notes_contains_h2, single_line, text_length_error, validate_item_id, validate_task_id, Goal,
+    GoalStatus, Item, ItemStatus, KanbanError, KanbanErrorKind, Priority, Task, TaskStatus,
+    MAX_ITEM_TEXT_CHARS, MAX_TITLE_CHARS,
 };
 
 mod handlers;
@@ -41,7 +42,7 @@ Rules:
 1. The board is the workspace's only persistent task board and is coordinator-owned.
 2. A task must carry acceptance items before it can be ready; record dispatch references when moving to running/verifying.
 3. Keep execution and verification separate; never mark done before independent verification passes.
-4. Write short summaries only; leave full subagent evidence out of the board.
+4. Write short summaries only; leave full subagent evidence out of the board. Goal/task titles are at most 40 characters and acceptance items at most 60 characters, each on one line; over-limit writes are rejected, so shorten the text instead of truncating.
 5. Never write secrets, credentials, tokens, or sensitive content to the board.
 6. ready_candidates are pending/blocked/failed tasks whose dependencies and acceptance preconditions are satisfied; promote them explicitly. blocked_by lists unfinished dependencies. stale_dispatch marks running/verifying tasks whose dispatch references are incomplete; unverified_dispatch means no live dispatch probe is available.";
 
@@ -221,7 +222,7 @@ impl BaseTool for KanbanTool {
                 "goal_id": { "type": "string", "description": "Goal id (goal-<uuid-v7>)." },
                 "task_id": { "type": "string", "description": "Task id (task-<uuid-v7>)." },
                 "item_id": { "type": "string", "description": "Acceptance item id (item-<uuid-v7>)." },
-                "title": { "type": "string", "description": "Goal or task title (single line)." },
+                "title": { "type": "string", "description": "Goal or task title (single line, max 40 characters)." },
                 "description": { "type": "string", "description": "Goal or task description." },
                 "priority": {
                     "type": "string",
@@ -241,7 +242,7 @@ impl BaseTool for KanbanTool {
                 "acceptance": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Acceptance item texts to create with a new task."
+                    "description": "Acceptance item texts to create with a new task; each single line, max 60 characters."
                 },
                 "notes": { "type": "string", "description": "Free-text task notes; empty clears the section." },
                 "result": { "type": "string", "description": "Short execution or verification summary (single line)." },
@@ -249,7 +250,7 @@ impl BaseTool for KanbanTool {
                 "executor_task_id": { "type": "string", "description": "Background executor task id for running." },
                 "child_thread_id": { "type": "string", "description": "Executor child thread id for running." },
                 "verifier_task_id": { "type": "string", "description": "Verifier task id for verifying." },
-                "text": { "type": "string", "description": "Acceptance item text." },
+                "text": { "type": "string", "description": "Acceptance item text (single line, max 60 characters)." },
                 "view": {
                     "type": "string",
                     "enum": ["summary", "full", "task"],
@@ -305,6 +306,7 @@ impl BaseTool for KanbanTool {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateGoalArgs {
+    /// 单行标题，≤ [`MAX_TITLE_CHARS`] 字符。
     title: String,
     #[serde(default)]
     description: Option<String>,
@@ -316,6 +318,7 @@ struct CreateGoalArgs {
 #[serde(deny_unknown_fields)]
 struct AddTaskArgs {
     goal_id: String,
+    /// 单行标题，≤ [`MAX_TITLE_CHARS`] 字符。
     title: String,
     #[serde(default)]
     description: Option<String>,
@@ -325,6 +328,7 @@ struct AddTaskArgs {
     assignee: Option<String>,
     #[serde(default)]
     depends_on: Option<Vec<String>>,
+    /// 每项单行文本，≤ [`MAX_ITEM_TEXT_CHARS`] 字符。
     #[serde(default)]
     acceptance: Option<Vec<String>>,
     #[serde(default)]
@@ -336,6 +340,7 @@ struct AddTaskArgs {
 struct AddItemArgs {
     goal_id: String,
     task_id: String,
+    /// 单行文本，≤ [`MAX_ITEM_TEXT_CHARS`] 字符。
     text: String,
     #[serde(default)]
     status: Option<ItemStatus>,
@@ -347,6 +352,7 @@ struct UpdateGoalArgs {
     goal_id: String,
     #[serde(default)]
     status: Option<GoalStatus>,
+    /// 单行标题，≤ [`MAX_TITLE_CHARS`] 字符。
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -364,6 +370,7 @@ struct UpdateTaskArgs {
     task_id: String,
     #[serde(default)]
     status: Option<TaskStatus>,
+    /// 单行标题，≤ [`MAX_TITLE_CHARS`] 字符。
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -396,6 +403,7 @@ struct UpdateItemArgs {
     item_id: String,
     #[serde(default)]
     status: Option<ItemStatus>,
+    /// 单行文本，≤ [`MAX_ITEM_TEXT_CHARS`] 字符。
     #[serde(default)]
     text: Option<String>,
 }
@@ -661,7 +669,24 @@ fn require_title(value: String, field: &str) -> Result<String, KanbanError> {
             "{field} must not be empty"
         )));
     }
+    if let Some(message) = text_length_error(field, &value, MAX_TITLE_CHARS) {
+        return Err(KanbanError::invalid_argument(message));
+    }
     Ok(value)
+}
+
+/// 验收项文本与标题共用单行规范化，但使用独立的 60 字符上限。
+fn require_item_text(value: String, field: &str) -> Result<String, KanbanError> {
+    let text = single_line(&value);
+    if text.is_empty() {
+        return Err(KanbanError::invalid_argument(format!(
+            "{field} must not be empty"
+        )));
+    }
+    if let Some(message) = text_length_error(field, &text, MAX_ITEM_TEXT_CHARS) {
+        return Err(KanbanError::invalid_argument(message));
+    }
+    Ok(text)
 }
 
 fn clean_notes(value: String) -> Result<Option<String>, KanbanError> {

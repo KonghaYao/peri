@@ -73,12 +73,7 @@ impl KanbanTool {
             .collect();
         let mut items = Vec::new();
         for text in args.acceptance.unwrap_or_default() {
-            let text = single_line(&text);
-            if text.is_empty() {
-                return Err(KanbanError::invalid_argument(
-                    "acceptance item text must not be empty",
-                ));
-            }
+            let text = require_item_text(text, "acceptance item text")?;
             let item_id = loop {
                 let candidate = new_item_id();
                 if used_item_ids.insert(candidate.clone()) {
@@ -133,12 +128,7 @@ impl KanbanTool {
                 goal.tasks[task_index].status.as_str()
             )));
         }
-        let text = single_line(&args.text);
-        if text.is_empty() {
-            return Err(KanbanError::invalid_argument(
-                "acceptance item text must not be empty",
-            ));
-        }
+        let text = require_item_text(args.text, "acceptance item text")?;
         let item = Item {
             id: next_item_id(&goal),
             text,
@@ -526,15 +516,7 @@ impl KanbanTool {
             })?;
         let current = goal.tasks[task_index].items[item_index].status;
         let new_text = match args.text {
-            Some(text) => {
-                let text = single_line(&text);
-                if text.is_empty() {
-                    return Err(KanbanError::invalid_argument(
-                        "acceptance item text must not be empty",
-                    ));
-                }
-                Some(text)
-            }
+            Some(text) => Some(require_item_text(text, "acceptance item text")?),
             None => None,
         };
         let text_changed = new_text

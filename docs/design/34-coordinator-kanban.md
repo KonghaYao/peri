@@ -2,7 +2,7 @@
 
 > 状态：已批准目标设计。适用于工作区级任务协调；不覆盖跨工作区聚合、在途执行恢复与 Workflow 调度。
 
-Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUserQuestion`；`Kanban` 是工作区唯一的 goal → task → item 持久看板。用户通过 `/coordinator` 控制模式，模型不能自行开关。执行由 `Agent` 子任务承担，完成由独立 verifier 判定，coordinator 只维护看板状态。
+Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUserQuestion`，以及只读的 skill 指令工具 `SkillTool` / `DiscoverSkillsTool`；`Kanban` 是工作区唯一的 goal → task → item 持久看板。用户通过 `/coordinator` 控制模式，模型不能自行开关。执行由 `Agent` 子任务承担，完成由独立 verifier 判定，coordinator 只维护看板状态。
 
 ## 1. 目标与边界
 
@@ -50,7 +50,7 @@ flowchart LR
   N --> T[TUI panel]
 ```
 
-模式状态只影响当前会话的工具视图。子 Agent 按各自定义装配工具，不继承 coordinator 的三工具白名单；它们也没有 `Kanban` 工具，看板始终由 coordinator 独占写入。
+模式状态只影响当前会话的工具视图。子 Agent 按各自定义装配工具，不继承 coordinator 的工具白名单；它们也没有 `Kanban` 工具，看板始终由 coordinator 独占写入。
 
 ## 3. 领域模型与状态机
 
@@ -208,6 +208,7 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 3. 执行与验证必须分开；验证通过前不得 done。
 4. 结果只写摘要，不把完整子 Agent 报告抄进看板。
 5. 不把密钥、凭据或敏感内容写进看板。
+6. goal/task 标题不超过 40 个字符，验收项文本不超过 60 个字符；超限返回 `invalid_argument`，消息包含上限、当前长度与精简提示，不做截断或自动改写。
 
 ## 6. Coordinator 模式
 
@@ -215,7 +216,7 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 
 1. 用户输入 `/coordinator`（无参数切换），或 `/coordinator on|off`。
 2. 命令由命令执行器拦截，不进入模型；模型没有切换工具。
-3. 模式是会话内状态，不持久化；重启、resume、休眠唤醒后回到关闭。
+3. 模式是会话内状态，不持久化；新进程或冷恢复后回到关闭。同一宿主内的 warm `session/load`/attach 保留当前值，并重新向 TUI 发送一次当前模式，避免 footer 与宿主状态不一致。
 4. 切换在下一个 turn 边界生效；在途 turn 不打断。TUI 明确提示“下个 turn 生效”。
 5. 进入模式不修改现有会话 Goal；Goal 仍是会话执行意图，kanban goal 是工作区调度目标。
 6. 命令始终注册；beta flag 关闭时从命令投影过滤，显式调用返回 `kanban_disabled`。
@@ -228,8 +229,10 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 | `Agent` | 分派 executor 或 verifier |
 | `AskUserQuestion` | 计划确认、阻塞决策、失败升级 |
 | `ReadContextArchive` | 归档恢复的只读例外；仅在目录中存在时保留，不提供文件或执行能力 |
+| `SkillTool` | 按名加载 skill 正文；只提供指令，不授予执行能力 |
+| `DiscoverSkillsTool` | 发现可用 skill；只提供指令，不授予执行能力 |
 
-其他工具全部隐藏，包括 `TodoWrite`、`Read`/`Write`/`Bash`、`SkillTool`、`ToolSearch`/`ToolInvoke`、`Workflow`、`Goal`、`AgentResult`。deferred 索引为空。
+其他工具全部隐藏，包括 `TodoWrite`、`Read`/`Write`/`Bash`、`ToolSearch`/`ToolInvoke`、`Workflow`、`Goal`、`AgentResult`。deferred 索引为空。skill 正文描述的工作仍必须作为 `Agent` 任务分派并由独立 verifier 判定，coordinator 不因加载 skill 获得文件、终端或执行权限。
 
 **装配与模块归属**
 
@@ -319,25 +322,49 @@ sequenceDiagram
 
 ## 9. ACP 与 TUI
 
-> 首个实现只落地 `kanban/snapshot` 只读请求、2s 快照轮询与 TUI 面板；`peri.kanban` 能力、`peri/kanban` 失效通知和 `peri/coordinator` 状态通知是后续优化。本节保留目标形状，当前实现不发送这些通知。
+> 首个实现只落地 `kanban/snapshot` 只读请求、2s 快照轮询、TUI 面板与 `peri/agent_event` 的 Coordinator 模式事件；`peri.kanban` 能力与 `peri/kanban` 失效通知是后续优化。看板数据仍只经快照读取。
 
 **能力与事件**
 
 1. initialize 协商 `peri.kanban`；只有协商过的客户端接收相关通知。
 2. `peri/kanban` 通知：`{ revision, goal_id? }`，作为看板变更失效信号；客户端重新取快照。
 3. `kanban/snapshot` 请求：`{ sessionId, goalId? }`，宿主从会话解析工作区，返回 `{ revision, goals[] }`；`goals` 是完整 goal 树，`goalId` 可选过滤；只读，要求该会话 `kanban-v1` 开启。
-4. `peri/coordinator` 通知：`{ active: bool }`，驱动状态栏与面板可用态。
+4. Coordinator 模式状态：`/coordinator` 成功后由命令经 `peri/agent_event` 发送 `CoordinatorMode { active }` 事件；`session/load`/attach 完成时宿主重发当前值。TUI 据此在 footer 原 todo 行渲染看板摘要，并启停快照轮询；状态栏标签见本节「模式可见性」；未激活时 Todo/Plan 路径不变。
 5. 事件链按 `ARC-EVENT-001` 覆盖：发射、序列化映射、ACP 转发、能力门控、TUI reducer；映射穷尽，不用 wildcard。
-6. 首个实现不发送 `peri/kanban`；面板用 2s 快照轮询 + `r` 手动刷新，跨会话打开/刷新时取快照。事件通知与跨会话实时 fan-out 是后续目标。
+6. 首个实现不发送 `peri/kanban`；面板/看板摘要用 2s 快照轮询 + `r` 手动刷新，跨会话打开/刷新时取快照。看板变更通知与跨会话实时 fan-out 是后续目标。
 
 **面板**
 
 1. `PanelKind::Kanban`，只读；goal 选择器、task 树、item checkbox、状态图标、`stale_dispatch` 标记。
 2. 覆盖 loading、空状态、错误、重试；错误显示文件路径与原因，不显示敏感内容。
 3. 看板只由 coordinator 写；面板不提供编辑、取消或分派操作。
-4. 开启 `kanban-v1` 时，旧的 Todo footer 不再渲染；关闭时保留原 Todo/Plan 路径。两者不并行显示。
+4. Coordinator 激活时，旧的 Todo footer 行由工作区看板摘要替代；未激活时保留原 Todo/Plan 路径。`kanban-v1` 开启会关闭 Todo 槽，因此激活态不能依赖 TodoWrite。
 5. 新文案同步 `peri-tui/locales/en/main.ftl` 与 `zh-CN/main.ftl`；键位与 footer 同源，遵守 `TUI-EVENT-002`。
 6. 面板入口：快捷键 + `ui:kanban` 命令（UI 域，模型不可见）。
+
+**模式可见性**
+
+目标：Coordinator 激活时，用户无需打开看板面板或阅读 footer 就能确认当前会话处于该模式。现有唯一持久可见差异只有 footer 看板，状态栏、输入区与主题都不读取模式状态；本决策只补状态栏一处，不改变工具面、看板数据或执行语义。本节描述目标行为，标签尚未实现。
+
+1. 事实源：唯一模式状态是 `peri-tui/src/kit/atoms/state.rs` 的 `COORDINATOR_ACTIVE`，由 `peri-tui/src/kit/acp_events/system/system_projection.rs` 写入、`peri-tui/src/kit/session_boundary.rs` 在会话边界复位。标签只读该 atom，不引入第二份模式状态。
+2. 位置与样式：放在状态栏 Row1 权限模式段之后，沿用该段的分隔与纯前景色文本样式；颜色复用现有 `semantic.accent`（状态栏 Goal 段已使用同一 token），不新增主题 token。标签固定显示 `Coordinator`，不展示 goal/task 计数或状态。
+3. 轻量边界：没有常驻动画、闪烁、背景块或图标；输入区、消息区、footer 看板与主题定义都不增加第二个标识。REDUCED_MOTION 下行为不变，因为本就没有动画。
+4. 终端与预算：标签只占 Row1 的文本宽度，不增加状态栏行数，也不占用 footer 看板的 8 行内容预算。终端高度小于 8 时状态栏整体不显示，标签随之不可见；这是既有布局限制，不用浮层补救。
+5. 主题与无色模式：颜色只取主题 token，不硬编码；NO_COLOR 下颜色被根级剥离，标签文本仍然可见。
+6. 文案：经 i18n 提供，`peri-tui/locales/en/main.ftl` 与 `zh-CN/main.ftl` 同时登记；模式名在两种语言中都显示 `Coordinator`。Row1 已订阅 `LANG_VERSION`，语言切换后标签随之刷新。
+7. 缓存取舍：模式开关只写 `COORDINATOR_ACTIVE`，在下一个 Reason 边界生效。激活时工具视图收缩到 5–6 个白名单工具（`ReadContextArchive` 视目录存在与否），`Agent` 描述被 coordinator 变体替换；工具定义位于请求缓存前缀前部，工具段一变，其后前缀失配。静态 system 段由 `combine_system_prompt_with_dynamic` 边界保护，coordinator 指令位于动态尾部。关闭后工具视图恢复为完整工具集，未过期的旧缓存可能重新命中。供应商侧 TTL（Anthropic ephemeral、OpenAI best-effort）属外部行为，仓库只编码 ephemeral 标记，不承诺实际时长。
+8. 不优化决定：mid-turn RPC 切换当前不可达——`prompt_lock` 串行化命令执行，execute-command 不注入模式；工具集每个 Reason 边界重建。模式切换是低频用户动作，单次前缀重建的成本低于维护双前缀或延迟生效的复杂度，因此本次不为切换缓存做优化。若切换频率或前缀成本变化，另立设计。
+9. 被拒方案：
+   1. 常驻动画或闪烁：增加渲染成本，受 REDUCED_MOTION 约束，且不增加信息量。
+   2. coordinator 专用第二 atom：与 `COORDINATOR_ACTIVE` 的单一事实源冲突。
+   3. 新增主题 token：旧主题反序列化会因缺少字段回退默认主题；复用现有 token 即可表达强调。
+   4. 输入区或消息区重复标识：轻量强度下重复；面板打开时输入区隐藏，标识反而不可见。
+10. 验收口径：
+   1. 激活时标签出现，关闭时消失，状态与 `COORDINATOR_ACTIVE` 一致；会话边界复位后不残留。
+   2. 标签位于 Row1，颜色等于 `semantic.accent`；不新增主题字段，旧主题加载不回退。
+   3. NO_COLOR 下无颜色但标签文本仍在；终端高度小于 8 时状态栏与标签一起隐藏，不崩溃、不占位。
+   4. en / zh-CN 都有文案，不出现空标签；REDUCED_MOTION 下无动画。
+   5. 标签不改变 footer 看板、输入区与消息区的布局和行为。
 
 ## 10. Beta flag 与迁移
 
@@ -386,6 +413,16 @@ sequenceDiagram
 4. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib -- kanban` → 10 passed。
 5. `./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib -- kanban` → 12 passed。
 6. `./scripts/check-changed.sh` → 通过。
+
+后续补充（coordinator skill 工具面，按测试名核对）：真实 `McpSkillRegistry` + 真实 `SkillTool`/`DiscoverSkillsTool` 经 CoordinatorMiddleware 过滤后的按名加载、发现、未知 skill、未装配 registry 的显式失败，见 `peri-middlewares/src/mcp/skill_activation_test/test_cases.rs` 的 `coordinator_tool_face`；关闭后下一次 Reason 恢复完整工具集由 `peri-middlewares/src/coordinator/coordinator_test.rs` 的 `deactivated_mode_restores_full_tool_set_on_next_turn_catalog` 覆盖（使用 Stub 工具，不是真实 SkillTool）。
+
+后续补充（Coordinator footer 看板摘要）：footer 在 coordinator 激活时替代原 todo 行，目标/任务/子项按 0/2/4 空格缩进；看板投影区与上方 spinner/耗时行之间保留一行空行，空行不计入 8 行内容预算。每行只在行首渲染一个单宽状态符号，不再输出行尾状态文本：active/running/in_progress 用 `●`，paused/verifying 用 `◐`，ready 用 `◎`，pending 用 `○`，blocked 用 `▲`，done 用 `✓`，failed/cancelled/skipped 用 `✗`，未知状态用 `?`。排序在套用预算前完成且保持同组输入顺序：goal 为 active→paused→done→cancelled，task 为 running→verifying→blocked→ready→pending→failed→done→cancelled，item 为 in_progress→pending→done→skipped。状态色复用主题 token：active/running/in_progress 与 verifying 用 accent，paused/blocked 用 warning，failed 用 error，done/cancelled/skipped 用 dim，pending/ready/未知用 text.primary；即未完成行更亮、终态行整体 dim。目标/任务/子项共享 8 条内容行预算；终态任务子项不渲染也不占预算，终态 goal 只保留 goal 行、不展开任务列表，终态任务即使超出预算也不计入 hidden；截断时按 hidden_goals + hidden_tasks + hidden_items 输出单行提示，文案为 `… N items not shown`（en 单复数）与 `… 还有 N 项未显示`（zh-CN）。
+
+后续补充（footer 看板点击展开）：看板 footer 默认渲染 goal 行与 task 行，验收子项默认折叠。只用鼠标点击，不绑定键盘快捷键：点击 goal 行按 goal id 折叠/展开其任务列表（`KANBAN_FOOTER_COLLAPSED_GOALS`），点击 task 行按 task id 折叠/展开其验收子项（`KANBAN_FOOTER_EXPANDED_TASKS`）。只给非终态且存在子内容的行生成热区；终态 goal/task 保持收起且不可点击。两者状态都是会话内 `HashSet<String>`，会话边界清空，不持久化。热区与绘制同源：由 footer 逻辑行的 `wrap_map` 视觉范围换算屏幕行（`area.y + core_total_visual_rows + visual_start - scroll_y`），折行后的每个视觉行都属于同一目标；footer 滚出视口后不保留热区，弹窗/面板遮挡时点击让路。两种展开状态共用同一 8 条内容行预算：有意折叠的任务与子项不渲染、不占预算、不计入 hidden；展开后的子项在预算耗尽时仍按 hidden_goals + hidden_tasks + hidden_items 汇总为单行截断提示。统计行在存在可点击行时追加 `· click rows to toggle`（zh-CN：`点击行展开/收起`），不新增行。取舍：默认折叠子项因为 footer 是摘要而非看板全量视图；点击 goal 行可进一步收起任务列表，把预算留给其他 goal；不做键盘快捷键，避免再增加一个全局键位所有者与按键提示；不做每个 task 的独立悬浮按钮，行本身就是稳定命中目标，且不新增图标或主题 token。
+
+后续补充（看板文本长度软限制）：goal/task 标题不超过 40 个字符，验收项文本不超过 60 个字符，均要求单行短句。`add_task` / `add_item` / `update_*` 在写入前按 Unicode 字符计数校验；超限返回 `[kanban:invalid_argument]`，消息包含上限、当前长度与精简提示，不做静默截断或自动改写。上限定义在 `peri-middlewares/src/kanban/types.rs`，工具 schema 与 coordinator 注入提示词同步声明。
+
+验证：`./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib footer` → 52 passed；`./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib` → 3242 passed；`./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib kanban` → 59 passed；`./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib coordinator` → 13 passed；`./scripts/cargo-rmcp-patched.sh clippy --no-deps -p peri-tui --all-targets -- -D warnings` 与 `... -p peri-middlewares ...` 均通过。
 
 功能登记与验收：
 

@@ -9,6 +9,8 @@ use async_trait::async_trait;
 use peri_acp_types::command::ArgsSchema;
 use peri_acp_types::command::{ArgKind, ArgSpec};
 use peri_acp_types::coordinator::CoordinatorMode;
+use peri_acp_types::event::ExecutorEvent;
+use tracing::warn;
 
 use super::{
     CommandContext, CommandFeedback, CommandHandler, CommandOutcome, CommandResult,
@@ -21,7 +23,7 @@ pub struct CoordinatorCommand;
 
 impl CoordinatorCommand {
     pub const DESCRIPTION: &'static str =
-        "Toggle coordinator mode (Kanban / Agent / AskUserQuestion)";
+        "Toggle coordinator mode (Kanban / Agent / AskUserQuestion / Skills)";
     pub const ALIASES: &'static [&'static str] = &[];
 
     #[must_use]
@@ -90,6 +92,23 @@ impl CommandHandler for CoordinatorCommand {
         };
 
         let state = if active { "开启" } else { "关闭" };
+        // 模式是会话内内存态，TUI 需要它来切换 footer 看板摘要；本命令与 rewind
+        // 同模式，直接发射状态事件，反馈仍只经 CommandFeedback。
+        if let Err(error) = ctx
+            .event_sink
+            .push_event(
+                &ctx.session_id,
+                &ExecutorEvent::CoordinatorMode { active },
+                0,
+            )
+            .await
+        {
+            warn!(
+                session_id = %ctx.session_id,
+                error = %error,
+                "coordinator mode event send failed"
+            );
+        }
         done(
             ctx,
             FeedbackLevel::Info,

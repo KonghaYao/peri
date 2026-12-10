@@ -1,7 +1,8 @@
 //! Kanban 只读快照：面板状态、2s 轮询与手动刷新。
 //!
-//! 轮询任务只在面板活跃时运行：面板关闭后下一次 tick 退出；再次打开时由面板
-//! effect 重新拉起。全局只允许一个任务，避免重复 poller 叠加请求。
+//! 轮询任务只在有消费者时运行：Kanban 面板打开，或 Coordinator 模式激活后
+//! footer 显示看板摘要。两者都关闭后下一次 tick 退出；重新需要时由面板
+//! effect / 模式事件重新拉起。全局只允许一个任务，避免重复 poller 叠加请求。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -42,14 +43,15 @@ struct Poller {
 static KANBAN_POLLER: Mutex<Option<Poller>> = Mutex::new(None);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// 面板挂载时调用；已有存活 poller 则复用，否则启动新任务。
+/// 任一消费者（面板/Coordinator footer）需要快照时调用；已有存活 poller
+/// 则复用，否则启动新任务。
 pub fn ensure_poller(client: Arc<AcpTuiClient>) {
     let mut poller = KANBAN_POLLER.lock();
     if poller
         .as_ref()
         .is_some_and(|poller| poller.alive.load(Ordering::SeqCst))
     {
-        // 复用的任务可能正在两次 tick 之间；重开面板仍要立即看到一次新快照。
+        // 复用的任务可能正在两次 tick 之间；重新需要快照时仍要立即看到一次新结果。
         drop(poller);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move { request_once(&client, true).await });
@@ -79,10 +81,38 @@ pub fn stop_poller() {
     }
 }
 
+/// Coordinator 模式关闭后调用：面板仍打开时保留轮询，两个消费者都关闭才停。
+///
+/// 锁顺序与 [`poller_should_run`] 一致（`KANBAN_POLLER` → 消费者 atom）。
+pub fn stop_poller_if_idle() {
+    let mut poller = KANBAN_POLLER.lock();
+    if consumer_active() {
+        return;
+    }
+    if let Some(poller) = poller.take() {
+        poller.alive.store(false, Ordering::SeqCst);
+        poller.cancel.cancel();
+    }
+}
+
+/// 发布看板投影。Coordinator footer 活跃时推进 footer 变更信号；
+/// 普通模式只写面板 atom，不触发 MessageArea 重渲染。
+pub(crate) fn set_panel_state(state: KanbanPanelState) {
+    let footer_active = coordinator_active();
+    KANBAN_PANEL.set(state);
+    if footer_active {
+        crate::kit::atoms::KANBAN_FOOTER_REVISION.set(
+            crate::kit::atoms::KANBAN_FOOTER_REVISION
+                .get()
+                .wrapping_add(1),
+        );
+    }
+}
+
 /// `r` 手动刷新：只发一轮，不改变轮询任务。
 pub fn refresh_now() {
     let Some(client) = ACP_CLIENT_HANDLE.get().cloned() else {
-        KANBAN_PANEL.set(KanbanPanelState::Error {
+        set_panel_state(KanbanPanelState::Error {
             message: i18n::tr("panel-kanban-no-client"),
             path: None,
         });
@@ -136,7 +166,7 @@ fn poller_should_run(generation: u64, alive: &AtomicBool) -> bool {
         alive.store(false, Ordering::SeqCst);
         return false;
     }
-    if panel_active() {
+    if consumer_active() {
         return true;
     }
     let current = poller.take().expect("registration checked above");
@@ -147,8 +177,13 @@ fn poller_should_run(generation: u64, alive: &AtomicBool) -> bool {
 
 async fn request_once(client: &AcpTuiClient, require_active: bool) {
     let Some(identity) = client.stable_session_identity() else {
-        if !require_active || panel_active() {
-            KANBAN_PANEL.set(KanbanPanelState::Error {
+        // load/attach 期间会话处于 Transitioning：稳定身份尚未发布，等下一 tick。
+        // 此时写 no-session 会在 footer 上闪一次持续到下次轮询的假错误。
+        if client.current_session_id().is_some() {
+            return;
+        }
+        if !require_active || consumer_active() {
+            set_panel_state(KanbanPanelState::Error {
                 message: i18n::tr("panel-kanban-no-session"),
                 path: None,
             });
@@ -166,14 +201,22 @@ async fn request_once(client: &AcpTuiClient, require_active: bool) {
         debug!("kanban snapshot dropped: session identity changed");
         return;
     }
-    if require_active && !panel_active() {
+    if require_active && !consumer_active() {
         return;
     }
-    KANBAN_PANEL.set(state_from_result(result));
+    set_panel_state(state_from_result(result));
 }
 
 fn panel_active() -> bool {
     *ACTIVE_PANEL.state().read() == Some(PanelKind::Kanban)
+}
+
+fn coordinator_active() -> bool {
+    crate::kit::atoms::COORDINATOR_ACTIVE.get()
+}
+
+fn consumer_active() -> bool {
+    panel_active() || coordinator_active()
 }
 
 fn state_from_result(
@@ -331,6 +374,99 @@ mod tests {
         assert!(KANBAN_POLLER.lock().is_none());
 
         *ACTIVE_PANEL.state().write() = saved_panel;
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kanban_poller_gate_keeps_running_for_coordinator_footer() {
+        use crate::kit::atoms::COORDINATOR_ACTIVE;
+
+        let saved_panel = *ACTIVE_PANEL.state().read();
+        let saved_coordinator = COORDINATOR_ACTIVE.get();
+        *KANBAN_POLLER.lock() = Some(Poller {
+            generation: 3,
+            alive: Arc::new(AtomicBool::new(true)),
+            cancel: CancellationToken::new(),
+        });
+        let alive = AtomicBool::new(true);
+
+        *ACTIVE_PANEL.state().write() = None;
+        COORDINATOR_ACTIVE.set(true);
+        assert!(
+            poller_should_run(3, &alive),
+            "Coordinator 激活时 footer 需要快照，轮询必须继续"
+        );
+
+        COORDINATOR_ACTIVE.set(false);
+        assert!(!poller_should_run(3, &alive));
+        assert!(KANBAN_POLLER.lock().is_none());
+
+        *ACTIVE_PANEL.state().write() = saved_panel;
+        COORDINATOR_ACTIVE.set(saved_coordinator);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn stop_poller_if_idle_respects_open_panel() {
+        use crate::kit::atoms::COORDINATOR_ACTIVE;
+
+        let saved_panel = *ACTIVE_PANEL.state().read();
+        let saved_coordinator = COORDINATOR_ACTIVE.get();
+        let cancel = CancellationToken::new();
+        *KANBAN_POLLER.lock() = Some(Poller {
+            generation: 4,
+            alive: Arc::new(AtomicBool::new(true)),
+            cancel: cancel.clone(),
+        });
+
+        *ACTIVE_PANEL.state().write() = Some(PanelKind::Kanban);
+        COORDINATOR_ACTIVE.set(false);
+        stop_poller_if_idle();
+        assert!(
+            KANBAN_POLLER.lock().is_some(),
+            "面板仍打开时不得因 coordinator 关闭停止轮询"
+        );
+
+        *ACTIVE_PANEL.state().write() = None;
+        stop_poller_if_idle();
+        assert!(KANBAN_POLLER.lock().is_none());
+        assert!(cancel.is_cancelled());
+
+        *ACTIVE_PANEL.state().write() = saved_panel;
+        COORDINATOR_ACTIVE.set(saved_coordinator);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn panel_publish_only_wakes_message_area_when_footer_active() {
+        use crate::kit::atoms::{COORDINATOR_ACTIVE, KANBAN_FOOTER_REVISION};
+
+        let saved_panel = *ACTIVE_PANEL.state().read();
+        let saved_coordinator = COORDINATOR_ACTIVE.get();
+        let saved_revision = KANBAN_FOOTER_REVISION.get();
+        let saved_kanban = KANBAN_PANEL.state().read().clone();
+
+        COORDINATOR_ACTIVE.set(false);
+        let before = KANBAN_FOOTER_REVISION.get();
+        set_panel_state(KanbanPanelState::Loading);
+        assert_eq!(
+            KANBAN_FOOTER_REVISION.get(),
+            before,
+            "普通模式下面板刷新不得触发 MessageArea 重渲染"
+        );
+
+        COORDINATOR_ACTIVE.set(true);
+        set_panel_state(KanbanPanelState::Loading);
+        assert_eq!(
+            KANBAN_FOOTER_REVISION.get(),
+            before.wrapping_add(1),
+            "Coordinator 激活时 footer 必须跟随快照刷新"
+        );
+
+        *ACTIVE_PANEL.state().write() = saved_panel;
+        COORDINATOR_ACTIVE.set(saved_coordinator);
+        KANBAN_FOOTER_REVISION.set(saved_revision);
+        *KANBAN_PANEL.state().write() = saved_kanban;
     }
 
     #[test]

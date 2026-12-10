@@ -17,18 +17,27 @@ use peri_agent::tools::BaseTool;
 
 use described_tool::DescribedTool;
 
-/// 协调器可见的四工具白名单（设计 §6）。
+/// 协调器可见的工具白名单（设计 §6）。
 ///
 /// `ReadContextArchive` 是只读归档恢复例外：v3 archive 的会话在下一轮仍需要它，
 /// 否则 `archive_capability` 校验会以 `context_archive_capability_required` 拒绝。
+/// `SkillTool` / `DiscoverSkillsTool` 只提供指令；skill 正文不授予文件、终端或执行能力。
 /// 白名单只保留目录中已存在的工具，不负责创建它。
-pub const COORDINATOR_TOOL_NAMES: &[&str] =
-    &["Kanban", "Agent", "AskUserQuestion", "ReadContextArchive"];
+pub const COORDINATOR_TOOL_NAMES: &[&str] = &[
+    "Kanban",
+    "Agent",
+    "AskUserQuestion",
+    "ReadContextArchive",
+    peri_acp_types::skills::SKILL_TOOL_NAME,
+    peri_acp_types::skills::DISCOVER_SKILLS_TOOL_NAME,
+];
 
 const PROMPT_CONTRIBUTION: &str = "## Coordinator Mode
 
-You are in coordinator mode. Only `Kanban`, `Agent`, and `AskUserQuestion` are available, plus the read-only `ReadContextArchive` when a restored archived context requires recovery.
+You are in coordinator mode. Only `Kanban`, `Agent`, and `AskUserQuestion` are available, plus the read-only `ReadContextArchive` when a restored archived context requires recovery, and `SkillTool` / `DiscoverSkillsTool` for reading skill instructions.
+Skill instructions never grant file, shell, or execution access: any work they describe must still be dispatched as an `Agent` task and verified by a separate verifier.
 Maintain the workspace board first: list goals or read the active goal, check stale dispatches, and only advance `ready` tasks.
+Keep board goal/task titles at most 40 characters and acceptance items at most 60 characters, each one short single line; the `Kanban` tool rejects longer text.
 Dispatch execution and verification as separate `Agent` tasks, each naming the board `task_id` and role. Never read or edit files, run commands, mark a task done, or accept a subagent's self-report as evidence.
 Write every state change back to the board; if a write fails, stop dispatching and report it to the user.";
 

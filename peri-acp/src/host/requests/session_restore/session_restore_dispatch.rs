@@ -744,6 +744,16 @@ pub(crate) async fn handle_load(
             .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
+    // 进程内/测试入口与生产 load 保持同一 attach 语义：宿主仍激活时补发模式。
+    if let Some(mode) = cfg.session_manager.coordinator_mode_for(req_session_id) {
+        notify::send_coordinator_mode_event(
+            transport,
+            req_session_id,
+            &session_caps,
+            mode.is_active(),
+        )
+        .await;
+    }
     // 与 session/new 同构（决策 B 扩展）：恢复会话同样预热 MCP skill
     // 发现——stdio 宿主 session/load 后无需等首 turn before_agent
     // 装配即有 mcp 命令（广播首发无 mcp 条目属预期，发现完成经注册表
@@ -797,6 +807,10 @@ pub(crate) async fn handle_resume(
             .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
+    if let Some(mode) = cfg.session_manager.coordinator_mode_for(req_session_id) {
+        notify::send_coordinator_mode_event(transport, req_session_id, &caps, mode.is_active())
+            .await;
+    }
     super::super::prewarm_session_mcp_discovery(cfg, req_session_id);
 
     let resp = ResumeSessionResponse::new();

@@ -842,6 +842,154 @@ async fn test_kanban_tool_invalid_inputs_are_structured() {
 }
 
 #[tokio::test]
+async fn test_kanban_tool_rejects_text_over_character_limits() {
+    use crate::kanban::types::{MAX_ITEM_TEXT_CHARS, MAX_TITLE_CHARS};
+
+    let fixture = Fixture::new();
+    let tool = &fixture.tool;
+
+    // 边界值通过：标题 40 字符、验收项 60 字符。
+    let boundary_title = "标".repeat(MAX_TITLE_CHARS);
+    let boundary_item = "验".repeat(MAX_ITEM_TEXT_CHARS);
+    let goal_id = create_goal(tool, &boundary_title, "P2").await;
+    let task_id = add_task(
+        tool,
+        &goal_id,
+        &boundary_title,
+        Some(vec![boundary_item.as_str()]),
+        None,
+        None,
+    )
+    .await;
+    let detail = task_detail(tool, &goal_id, &task_id).await;
+    assert_eq!(detail["task"]["title"], boundary_title);
+    assert_eq!(detail["task"]["items"][0]["text"], boundary_item);
+    let item_id = detail["task"]["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let long_title = "标".repeat(MAX_TITLE_CHARS + 1);
+    let error = err(
+        tool,
+        json!({"action": "create_goal", "title": long_title.clone()}),
+    )
+    .await;
+    assert_eq!(error.code(), "invalid_argument");
+    let message = error.to_string();
+    assert!(
+        message.contains(&format!("{} characters", MAX_TITLE_CHARS + 1)),
+        "错误必须包含当前长度: {message}"
+    );
+    assert!(
+        message.contains(&format!("limit {MAX_TITLE_CHARS}")),
+        "错误必须包含上限: {message}"
+    );
+    assert!(
+        message.contains("shorten"),
+        "错误必须给出精简提示: {message}"
+    );
+
+    let error = err(
+        tool,
+        json!({"action": "update_goal", "goal_id": goal_id, "title": long_title.clone()}),
+    )
+    .await;
+    assert_eq!(error.code(), "invalid_argument");
+    assert!(
+        error.to_string().contains("goal title is too long"),
+        "{error}"
+    );
+
+    let error = err(
+        tool,
+        json!({"action": "add_task", "goal_id": goal_id, "title": long_title}),
+    )
+    .await;
+    assert_eq!(error.code(), "invalid_argument");
+    assert!(
+        error.to_string().contains("task title is too long"),
+        "{error}"
+    );
+
+    let error = err(
+        tool,
+        json!({
+            "action": "update_task",
+            "goal_id": goal_id,
+            "task_id": task_id,
+            "title": "题".repeat(MAX_TITLE_CHARS + 1),
+        }),
+    )
+    .await;
+    assert_eq!(error.code(), "invalid_argument");
+    assert!(
+        error.to_string().contains("task title is too long"),
+        "{error}"
+    );
+
+    let long_item = "验".repeat(MAX_ITEM_TEXT_CHARS + 1);
+    let error = err(
+        tool,
+        json!({
+            "action": "add_task",
+            "goal_id": goal_id,
+            "title": "Task",
+            "acceptance": [long_item.clone()],
+        }),
+    )
+    .await;
+    assert_eq!(error.code(), "invalid_argument");
+    let message = error.to_string();
+    assert!(
+        message.contains("acceptance item text is too long"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("{} characters", MAX_ITEM_TEXT_CHARS + 1))
+            && message.contains(&format!("limit {MAX_ITEM_TEXT_CHARS}")),
+        "{message}"
+    );
+
+    let error = err(
+        tool,
+        json!({
+            "action": "add_item",
+            "goal_id": goal_id,
+            "task_id": task_id,
+            "text": long_item.clone(),
+        }),
+    )
+    .await;
+    assert_eq!(error.code(), "invalid_argument");
+    assert!(
+        error
+            .to_string()
+            .contains("acceptance item text is too long"),
+        "{error}"
+    );
+
+    let error = err(
+        tool,
+        json!({
+            "action": "update_item",
+            "goal_id": goal_id,
+            "task_id": task_id,
+            "item_id": item_id,
+            "text": long_item,
+        }),
+    )
+    .await;
+    assert_eq!(error.code(), "invalid_argument");
+    assert!(
+        error
+            .to_string()
+            .contains("acceptance item text is too long"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn test_kanban_tool_goal_cancel_rejects_running_tasks() {
     let fixture = Fixture::new();
     let tool = &fixture.tool;

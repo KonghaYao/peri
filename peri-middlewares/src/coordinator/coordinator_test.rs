@@ -14,6 +14,7 @@ use peri_agent::tools::{BaseTool, ContextRetention, ToolContext};
 use super::{CoordinatorMiddleware, COORDINATOR_TOOL_NAMES};
 use crate::tool_search::{ToolSearchIndex, ToolSearchMiddleware};
 use peri_acp_types::coordinator::CoordinatorMode;
+use peri_acp_types::skills::{SkillToolAccess, DISCOVER_SKILLS_TOOL_NAME, SKILL_TOOL_NAME};
 
 struct StubTool {
     name: &'static str,
@@ -115,7 +116,21 @@ fn base_tools() -> Vec<Arc<dyn BaseTool>> {
             true,
             Some("interaction"),
         )),
+        Arc::new(StubTool::new(
+            SKILL_TOOL_NAME,
+            "load a skill",
+            true,
+            Some("skills"),
+        )),
+        Arc::new(StubTool::new(
+            DISCOVER_SKILLS_TOOL_NAME,
+            "discover skills",
+            true,
+            Some("skills"),
+        )),
         Arc::new(StubTool::new("Read", "read file", true, None)),
+        Arc::new(StubTool::new("Write", "write file", true, None)),
+        Arc::new(StubTool::new("Bash", "run command", true, None)),
         Arc::new(StubTool::new("TodoWrite", "flat todo", true, None)),
     ]
 }
@@ -135,13 +150,16 @@ fn inactive_mode_has_no_side_effects() {
 
     futures::executor::block_on(middleware.before_reason_catalog(&mut catalog)).unwrap();
 
-    assert_eq!(names(&catalog).len(), 5, "未激活时不得过滤工具");
+    assert_eq!(names(&catalog).len(), 9, "未激活时不得过滤工具");
     let agent_after = catalog.tools.read().get("Agent").cloned().unwrap();
     assert!(
         Arc::ptr_eq(&agent_before, &agent_after),
         "未激活时不得替换工具实例"
     );
     assert_eq!(agent_after.description(), "dispatch subagent");
+    // 普通模式保留 skill 工具：白名单变更不得变成默认裁剪。
+    assert!(catalog.tools.read().contains_key(SKILL_TOOL_NAME));
+    assert!(catalog.tools.read().contains_key(DISCOVER_SKILLS_TOOL_NAME));
     assert!(middleware.prompt_contribution().is_none());
 }
 
@@ -155,21 +173,47 @@ fn active_mode_keeps_whitelist_and_replaces_agent_description() {
     };
     let agent_before = Arc::clone(catalog.tools.read().get("Agent").unwrap());
     let agent_parameters = agent_before.parameters();
+    let skill_before = Arc::clone(catalog.tools.read().get(SKILL_TOOL_NAME).unwrap());
 
     futures::executor::block_on(middleware.before_reason_catalog(&mut catalog)).unwrap();
 
     let mut actual = names(&catalog);
     actual.sort();
-    // 目录里没有归档恢复工具时，白名单不会凭空创建它：仍是三工具视图。
+    // 目录里没有归档恢复工具时，白名单不会凭空创建它。
     assert_eq!(
         actual,
         vec![
             "Agent".to_string(),
             "AskUserQuestion".to_string(),
-            "Kanban".to_string()
+            "DiscoverSkillsTool".to_string(),
+            "Kanban".to_string(),
+            "SkillTool".to_string()
         ],
         "激活后只保留目录中存在的白名单工具"
     );
+    for execution_tool in ["Read", "Write", "Bash", "TodoWrite"] {
+        assert!(
+            !catalog.tools.read().contains_key(execution_tool),
+            "{execution_tool} 必须被裁剪"
+        );
+    }
+    // skill 工具仍是 direct 工具，模型可见也可调用；skill 只提供指令。
+    assert_eq!(
+        SkillToolAccess::from_tools(catalog.tools.read().values().map(|tool| tool.as_ref())),
+        SkillToolAccess::Full,
+        "coordinator 模式下 SkillTool/DiscoverSkillsTool 必须保持模型可见且可调用"
+    );
+    let skill_after = catalog.tools.read().get(SKILL_TOOL_NAME).cloned().unwrap();
+    assert!(
+        Arc::ptr_eq(&skill_before, &skill_after),
+        "skill 工具只按名保留，不得被包装或替换"
+    );
+    assert!(skill_after.is_direct());
+    let output = futures::executor::block_on(
+        skill_after.invoke(serde_json::json!({}), ToolContext::new(&[], "/tmp")),
+    )
+    .unwrap();
+    assert_eq!(output, "invoked:SkillTool");
 
     let agent_after = catalog.tools.read().get("Agent").cloned().unwrap();
     assert!(!Arc::ptr_eq(&agent_before, &agent_after));
@@ -198,6 +242,19 @@ fn active_mode_keeps_whitelist_and_replaces_agent_description() {
     assert!(
         contribution.contains("ReadContextArchive"),
         "提示词必须声明只读归档恢复例外"
+    );
+    assert!(
+        contribution.contains("SkillTool") && contribution.contains("DiscoverSkillsTool"),
+        "提示词必须声明 skill 指令工具可用"
+    );
+    assert!(
+        contribution.contains("never grant file, shell, or execution access"),
+        "skill 指令不得被当成执行授权"
+    );
+    assert!(
+        contribution.contains("at most 40 characters")
+            && contribution.contains("at most 60 characters"),
+        "提示词必须声明看板标题与验收项的长度上限"
     );
 
     // 同一 turn 的后续 Reason 步复用本地视图：不得嵌套第二层包装。
@@ -234,11 +291,55 @@ fn active_mode_keeps_archive_recovery_tool_when_present() {
         vec![
             "Agent".to_string(),
             "AskUserQuestion".to_string(),
+            "DiscoverSkillsTool".to_string(),
             "Kanban".to_string(),
-            "ReadContextArchive".to_string()
+            "ReadContextArchive".to_string(),
+            "SkillTool".to_string()
         ],
-        "归档恢复工具是白名单中的只读例外"
+        "白名单只保留目录中存在的工具；归档恢复是只读例外"
     );
+}
+
+#[test]
+fn skill_tools_are_whitelisted_by_canonical_names() {
+    assert!(
+        COORDINATOR_TOOL_NAMES.contains(&SKILL_TOOL_NAME),
+        "SkillTool 必须在 coordinator 白名单内"
+    );
+    assert!(
+        COORDINATOR_TOOL_NAMES.contains(&DISCOVER_SKILLS_TOOL_NAME),
+        "DiscoverSkillsTool 必须在 coordinator 白名单内"
+    );
+}
+
+#[test]
+fn deactivated_mode_restores_full_tool_set_on_next_turn_catalog() {
+    let mode = Arc::new(CoordinatorMode::new(true));
+    mode.set_active(true);
+    let middleware = CoordinatorMiddleware::new(Arc::clone(&mode));
+    let mut first_turn = Catalog {
+        tools: map(base_tools()),
+    };
+    futures::executor::block_on(middleware.before_reason_catalog(&mut first_turn)).unwrap();
+    assert!(
+        !first_turn.tools.read().contains_key("Read"),
+        "激活时执行类工具被裁剪"
+    );
+
+    mode.set_active(false);
+    // stage_builder 每 turn 重建本地视图；用新目录模拟下一次 Reason。
+    let mut next_turn = Catalog {
+        tools: map(base_tools()),
+    };
+    futures::executor::block_on(middleware.before_reason_catalog(&mut next_turn)).unwrap();
+    assert_eq!(
+        names(&next_turn).len(),
+        9,
+        "关闭后下一次 Reason 必须恢复完整工具集"
+    );
+    assert!(next_turn.tools.read().contains_key("Read"));
+    assert!(next_turn.tools.read().contains_key("SkillTool"));
+    assert!(middleware.prompt_contribution().is_none());
 }
 
 #[test]

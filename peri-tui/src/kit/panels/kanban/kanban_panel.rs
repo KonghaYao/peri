@@ -8,7 +8,7 @@ use crate::i18n;
 use crate::kit::atoms::{
     ACP_CLIENT_HANDLE, ACTIVE_SESSION_ID, BRIDGE_RESET_COUNTER, KANBAN_PANEL, LANG_VERSION,
 };
-use crate::kit::kanban_snapshot::{KanbanPanelState, ensure_poller, refresh_now};
+use crate::kit::kanban_snapshot::{KanbanPanelState, ensure_poller, refresh_now, set_panel_state};
 use fluent_bundle::FluentValue;
 use peri_acp_types::kanban::KanbanGoal;
 use peri_theme::atoms::THEME_ATOM;
@@ -55,10 +55,10 @@ pub fn KanbanPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // kanban_snapshot 保证不重复；关闭后由 tick 自行退出。
     hooks.use_effect(
         move || {
-            KANBAN_PANEL.set(KanbanPanelState::Loading);
+            set_panel_state(KanbanPanelState::Loading);
             match ACP_CLIENT_HANDLE.get().cloned() {
                 Some(client) => ensure_poller(client),
-                None => KANBAN_PANEL.set(KanbanPanelState::Error {
+                None => set_panel_state(KanbanPanelState::Error {
                     message: i18n::tr("panel-kanban-no-client"),
                     path: None,
                 }),

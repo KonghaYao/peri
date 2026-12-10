@@ -6,7 +6,8 @@ use parking_lot::Mutex;
 use super::entry_nav::EntryClickHit;
 use super::grid::GridSpec;
 use super::hits::{
-    CopyButtonHit, ImageHoverState, ImageLineHit, InteractionOptionHit, MermaidActionHit,
+    CopyButtonHit, ImageHoverState, ImageLineHit, InteractionOptionHit, KanbanFooterHitLayer,
+    MermaidActionHit,
 };
 use super::vm_cache_slot::VmCacheSlot;
 
@@ -109,6 +110,37 @@ pub(super) fn register_keepgoing_click(
             *KEEPGOING_BLOCKED_UNTIL.state().write() = None;
             RENDER_HEARTBEAT.set(RENDER_HEARTBEAT.get().wrapping_add(1));
         });
+        EventResult::Consumed
+    });
+}
+
+// ── 看板 footer 行点击（goal/task 展开折叠）──
+// [Why 注册在 scroll handler 之前] 与 keepgoing 同因：scroll handler 对消息区内
+// Down(Left) 一律 Consumed（文本选中起点），在其后注册收不到 footer 点击。
+// 命中 → 翻转对应 id 的展开集合并 Consumed；未命中 → Ignored，滚动/选区照常。
+pub(super) fn register_kanban_footer_click(
+    hooks: &mut Hooks,
+    footer_hits: State<KanbanFooterHitLayer>,
+) {
+    hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
+        let Event::Mouse(mouse) = event else {
+            return EventResult::Ignored;
+        };
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return EventResult::Ignored;
+        }
+        // 弹窗/面板遮挡时不响应（与 keepgoing / scroll handler 一致）
+        if mouse_router::is_occluded() {
+            return EventResult::Ignored;
+        }
+        let target = {
+            let layer = footer_hits.read();
+            super::hits::kanban_footer_click_target(&layer, mouse.column, mouse.row)
+        };
+        let Some(target) = target else {
+            return EventResult::Ignored;
+        };
+        target.toggle();
         EventResult::Consumed
     });
 }
