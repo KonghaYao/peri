@@ -137,7 +137,17 @@ fn project_session_boundary_inner(target_session_id: Option<&str>, retire_histor
 /// 定位请求、操作错误、两个来源错误、能力事实与计划计数都不得跨实例残留。
 /// 新实例的资格查询由周期采样重新发起；这里同步撤下旧值，避免边界后仍展示
 /// 上一实例的计划。单独成函数便于按同一组状态做隔离测试。
+///
+/// 整段清场在 Cron 发布临界区内执行并推进发布纪元：一个已通过身份门的在途发布
+/// 不能在本函数清空后再写回旧作用域数据。（身份门本身也会因代次变化拒绝它，锁
+/// 覆盖的是「已过门、尚未写完」的窗口。）
 pub(crate) fn withdraw_cron_session_state(target_session_id: &str, bridge_reset: u64) {
+    crate::kit::service_snapshot::withdraw_cron_publications(|| {
+        withdraw_cron_session_state_locked(target_session_id, bridge_reset);
+    });
+}
+
+fn withdraw_cron_session_state_locked(target_session_id: &str, bridge_reset: u64) {
     atoms::CRON_JOBS.state().write().clear();
     let phase = if target_session_id.is_empty() {
         atoms::CronProjectionPhase::Unavailable

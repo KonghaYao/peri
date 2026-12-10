@@ -54,23 +54,40 @@ pub(crate) async fn refresh_cron_projection(
     let published = match &outcome {
         Ok(value) => match super::session_services::decode_cron(value.clone()) {
             Ok(jobs) => {
-                // 能力仍可用：清掉另一条读取路径在**本实例**留下的否定记录。
-                if current {
-                    super::session_services::clear_cron_capability_denied();
-                }
                 let cron = CronProjection {
                     phase: CronProjectionPhase::Ready,
                     error: None,
                     session_id: identity.0.clone(),
                     bridge_reset,
                 };
-                commit::publish_cron_projection(Some(client), &expected, cron, jobs)
+                let published =
+                    commit::publish_cron_projection(Some(client), &expected, cron, jobs);
+                // 只有**已发布**的成功结果才能清掉另一条读取路径留下的否定记录，
+                // 且不得清除比本次观察更新的记录（更早发起的旧成功不覆盖新拒绝）。
+                if published {
+                    super::session_services::clear_cron_capability_denied_up_to(revision);
+                }
+                published
             }
-            Err(error) => {
-                publish_failure(client, &expected, identity, bridge_reset, &error, current)
-            }
+            Err(error) => publish_failure(
+                client,
+                &expected,
+                identity,
+                bridge_reset,
+                &error,
+                current,
+                revision,
+            ),
         },
-        Err(error) => publish_failure(client, &expected, identity, bridge_reset, error, current),
+        Err(error) => publish_failure(
+            client,
+            &expected,
+            identity,
+            bridge_reset,
+            error,
+            current,
+            revision,
+        ),
     };
     match outcome {
         Ok(_) => Ok(published),
@@ -86,8 +103,9 @@ fn publish_failure(
     bridge_reset: u64,
     error: &peri_acp::transport::types::AcpError,
     current: bool,
+    revision: u64,
 ) -> bool {
-    if record_capability_unsupported(identity, bridge_reset, error, current) {
+    if record_capability_unsupported(identity, bridge_reset, error, current, revision) {
         let cron = CronProjection {
             phase: CronProjectionPhase::Unavailable,
             error: None,
@@ -102,17 +120,21 @@ fn publish_failure(
 /// `-32601` 是会话实例的稳定事实；只有当前实例可以写入。
 ///
 /// 返回是否为能力关闭——是则调用方发布「不可用」，不再走保留只读值的失败路径。
+///
+/// 记录带上本次重读领取的发布纪元：之后任何成功结果若发起得更早（纪元更小），
+/// 都不得清除它。
 fn record_capability_unsupported(
     identity: &(String, u64),
     bridge_reset: u64,
     error: &peri_acp::transport::types::AcpError,
     current: bool,
+    revision: u64,
 ) -> bool {
     if !super::session_services::cron_capability_unsupported(error) {
         return false;
     }
     if current {
-        super::session_services::mark_cron_capability_denied(identity, bridge_reset);
+        super::session_services::mark_cron_capability_denied(identity, bridge_reset, revision);
     }
     true
 }

@@ -533,6 +533,53 @@ async fn capability_unsupported_is_unavailable_and_stops_periodic_retry() {
         .expect("capability fixture exits with the client");
 }
 
+/// 能力事实按发布纪元定序：更早发起的成功结果不得清掉更新的拒绝。
+///
+/// 场景：周期批捕获纪元 E，期间按需重读领取 E+1 并记录 `-32601`；周期批随后成功。
+/// 记录（E+1）比本批（E）新，必须保留——否则下一 tick 会多发一次 `cron/list`
+/// 才重新判定。只有不比记录旧的成功才能清除（自愈仍由下一次成功完成）。
+#[test]
+#[serial]
+fn older_success_does_not_clear_a_newer_capability_denial() {
+    let _guard = DenialSnapshot::install();
+    let identity = ("session-denial".to_string(), 4);
+    let bridge_reset = 11;
+    super::mark_cron_capability_denied(&identity, bridge_reset, 9);
+
+    assert!(
+        !super::clear_cron_capability_denied_up_to(8),
+        "更早发起的成功结果不得清除记录"
+    );
+    assert!(
+        super::cron_capability_denied(&identity, bridge_reset),
+        "更新的拒绝必须保留"
+    );
+
+    assert!(super::clear_cron_capability_denied_up_to(9));
+    assert!(!super::cron_capability_denied(&identity, bridge_reset));
+    assert!(
+        super::clear_cron_capability_denied_up_to(10),
+        "没有记录时清除是幂等的"
+    );
+}
+
+/// 能力事实的保存/恢复：避免影响同线程后续用例。
+struct DenialSnapshot(Option<super::CapabilityDenial>);
+
+impl DenialSnapshot {
+    fn install() -> Self {
+        let previous = super::snapshot_cron_capability_denied();
+        super::clear_cron_capability_denied();
+        Self(previous)
+    }
+}
+
+impl Drop for DenialSnapshot {
+    fn drop(&mut self) {
+        super::restore_cron_capability_denied(self.0.take());
+    }
+}
+
 /// 会话边界的 Cron 撤下步骤：列表、阶段、错误、能力事实与计数同步清空。
 ///
 /// `project_session_boundary` 调用同一函数；这里直接验证该步骤，避免为一条断言
@@ -543,7 +590,7 @@ fn cron_boundary_withdrawal_clears_capability_denial_and_counts() {
     let _guard = CronBoundaryGuard::install();
     let bridge_reset = 77;
     let identity = ("capability-boundary".to_string(), 21);
-    super::mark_cron_capability_denied(&identity, bridge_reset);
+    super::mark_cron_capability_denied(&identity, bridge_reset, super::super::cron_revision());
     *crate::kit::atoms::CRON_JOBS.state().write() = vec![CronJobSummary {
         id: "job-a".into(),
         ..Default::default()
@@ -565,9 +612,15 @@ fn cron_boundary_withdrawal_clears_capability_denial_and_counts() {
     crate::kit::atoms::PLUGIN_PROJECTION_ERROR.set(Some("plugin/list: boom".into()));
     crate::kit::atoms::MCP_PROJECTION_ERROR.set(Some("mcp/list: boom".into()));
 
+    let revision_before = super::super::cron_revision();
     crate::kit::session_boundary::withdraw_cron_session_state(
         "capability-boundary",
         bridge_reset + 1,
+    );
+
+    assert!(
+        super::super::cron_revision() > revision_before,
+        "边界撤下必须推进发布纪元：在途查询返回时一律被提交门拒绝"
     );
 
     assert!(
@@ -620,7 +673,7 @@ struct CronBoundaryGuard {
     mcp_error: Option<String>,
     cron_total: usize,
     cron_enabled: usize,
-    denial: Option<(String, u64, u64)>,
+    denial: Option<super::CapabilityDenial>,
 }
 
 impl CronBoundaryGuard {

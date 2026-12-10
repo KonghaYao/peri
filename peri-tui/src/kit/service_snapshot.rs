@@ -36,6 +36,7 @@ use session_metadata::derive_provider_and_model;
 mod refresh;
 pub use refresh::*;
 
+pub(crate) use commit::withdraw_cron_publications;
 pub(crate) use commit::{SessionFieldUpdate, publish_session_fields};
 pub(crate) use cron_refresh::refresh_cron_projection;
 pub(crate) use cron_refresh::spawn_cron_refresh;

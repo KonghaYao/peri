@@ -83,20 +83,62 @@ pub(super) struct SourceErrors {
 /// 按需重读与周期采样是两条独立路径：重读收到 `-32601` 后若只改已发布 atom，
 /// 周期采样仍会重发 `cron/list`，下一次超时又会把「不可用」翻成「读取失败」。
 /// 事实按 ACP 稳定会话实例记录：实例变化后不再匹配，会话边界同步清除。
-static CRON_CAPABILITY_DENIED: std::sync::Mutex<Option<(String, u64, u64)>> =
+///
+/// 记录同时带上「观察它的查询发起时的发布纪元」：只有不比它旧的**成功**结果才能
+/// 清除。否则一个更早发起的周期成功会清掉更新的重读刚记下的拒绝，导致下一轮多发
+/// 一次 `cron/list`。
+static CRON_CAPABILITY_DENIED: std::sync::Mutex<Option<CapabilityDenial>> =
     std::sync::Mutex::new(None);
 
-pub(super) fn mark_cron_capability_denied(identity: &(String, u64), bridge_reset: u64) {
-    *CRON_CAPABILITY_DENIED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some((identity.0.clone(), identity.1, bridge_reset));
+/// 一条能力否定记录：来源实例与观察时的 Cron 发布纪元。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CapabilityDenial {
+    session_id: String,
+    generation: u64,
+    bridge_reset: u64,
+    /// 记录该事实的查询在发起时捕获/领取的 Cron 发布纪元。
+    revision: u64,
 }
 
+pub(super) fn mark_cron_capability_denied(
+    identity: &(String, u64),
+    bridge_reset: u64,
+    revision: u64,
+) {
+    *CRON_CAPABILITY_DENIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CapabilityDenial {
+        session_id: identity.0.clone(),
+        generation: identity.1,
+        bridge_reset,
+        revision,
+    });
+}
+
+/// 无条件清除：只用于会话边界（整条事实都属于上一实例）。
 pub(crate) fn clear_cron_capability_denied() {
     *CRON_CAPABILITY_DENIED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// 用一次成功观察清除记录：只有记录不比这次观察更新时才清除。
+///
+/// `revision` 是该成功查询发起时捕获的发布纪元。检查与清除在同一次加锁内完成，
+/// 与 [`mark_cron_capability_denied`] 互斥——期间刚写入的更新记录不会被旧成功清掉。
+/// 返回是否真的清除了记录。
+pub(crate) fn clear_cron_capability_denied_up_to(revision: u64) -> bool {
+    let mut denied = CRON_CAPABILITY_DENIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match denied.as_ref() {
+        Some(record) if record.revision > revision => false,
+        Some(_) => {
+            *denied = None;
+            true
+        }
+        None => true,
+    }
 }
 
 pub(super) fn cron_capability_denied(identity: &(String, u64), bridge_reset: u64) -> bool {
@@ -104,14 +146,16 @@ pub(super) fn cron_capability_denied(identity: &(String, u64), bridge_reset: u64
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
-        .is_some_and(|(session, generation, reset)| {
-            session == &identity.0 && *generation == identity.1 && *reset == bridge_reset
+        .is_some_and(|record| {
+            record.session_id == identity.0
+                && record.generation == identity.1
+                && record.bridge_reset == bridge_reset
         })
 }
 
 /// 测试夹具的原始能力事实快照（恢复用，不参与生产逻辑）。
 #[cfg(test)]
-pub(super) fn snapshot_cron_capability_denied() -> Option<(String, u64, u64)> {
+pub(super) fn snapshot_cron_capability_denied() -> Option<CapabilityDenial> {
     CRON_CAPABILITY_DENIED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -120,7 +164,7 @@ pub(super) fn snapshot_cron_capability_denied() -> Option<(String, u64, u64)> {
 
 /// 恢复 [`snapshot_cron_capability_denied`] 取得的记录。
 #[cfg(test)]
-pub(super) fn restore_cron_capability_denied(record: Option<(String, u64, u64)>) {
+pub(super) fn restore_cron_capability_denied(record: Option<CapabilityDenial>) {
     *CRON_CAPABILITY_DENIED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = record;
@@ -155,10 +199,8 @@ impl SessionServices {
                 self.cron.error = None;
             }
             let errors = query(client, session_id, self).await;
-            if self.cron.phase == CronProjectionPhase::Ready {
-                // 查询成功证明能力仍在：清掉另一条路径留下的否定记录。
-                clear_cron_capability_denied();
-            }
+            // 能力事实的清除不在这里做：本批可能随后被提交门拒绝，而「更新时间」
+            // 只能由发布决定（`tick_once` 在发布成功后按本批纪元清除）。
             return ServiceObservation {
                 hooks: self.hooks.clone(),
                 plugins: self.plugins.clone(),

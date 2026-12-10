@@ -54,7 +54,7 @@ struct AtomsGuard {
     projection: CronProjection,
     session: String,
     reset: u64,
-    denial: Option<(String, u64, u64)>,
+    denial: Option<super::super::session_services::CapabilityDenial>,
 }
 
 impl AtomsGuard {
@@ -167,7 +167,11 @@ async fn stale_successful_reread_does_not_clear_the_new_capability_fact() {
         .expect("forced identity is available");
     let old_reset = BRIDGE_RESET_COUNTER.get();
     let new_identity = ("session-b".to_string(), old_identity.1 + 1);
-    super::super::session_services::mark_cron_capability_denied(&new_identity, old_reset + 1);
+    super::super::session_services::mark_cron_capability_denied(
+        &new_identity,
+        old_reset + 1,
+        super::super::cron_revision(),
+    );
 
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -301,7 +305,8 @@ fn stale_failure_state_does_not_write_the_capability_fact() {
         &identity,
         bridge_reset,
         &unsupported,
-        false
+        false,
+        super::super::cron_revision()
     ));
     assert!(
         !super::super::session_services::cron_capability_denied(&identity, bridge_reset),
@@ -312,7 +317,8 @@ fn stale_failure_state_does_not_write_the_capability_fact() {
         &identity,
         bridge_reset,
         &unsupported,
-        true
+        true,
+        super::super::cron_revision()
     ));
     assert!(
         super::super::session_services::cron_capability_denied(&identity, bridge_reset),

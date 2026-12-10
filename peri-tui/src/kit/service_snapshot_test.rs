@@ -362,6 +362,9 @@ enum CronReply {
     Unsupported,
     /// 在请求处理期间模拟一次按需重读 bump：周期批在 bump 前开始、bump 后失败返回。
     FailedAfterRereadBump,
+    /// 在请求处理期间模拟「更新的按需重读刚记录 `-32601`」：本批成功返回空列表，
+    /// 但发布纪元已经落后于那条拒绝。
+    OkAfterNewerDenial,
 }
 
 /// 只服务周期采样所需请求的客户端；`cron/list` 按轮次取 `replies`。
@@ -401,6 +404,15 @@ async fn snapshot_client_with_cron(
                     round += 1;
                     match &replies[index] {
                         CronReply::Ok(value) => value.clone(),
+                        CronReply::OkAfterNewerDenial => {
+                            // 更新的重读领到更高的纪元，并记下「本实例没有 Cron」。
+                            super::session_services::mark_cron_capability_denied(
+                                &("newer-reread".to_string(), 0),
+                                0,
+                                super::cron_revision() + 1,
+                            );
+                            json!({"jobs":[]})
+                        }
                         reply @ (CronReply::Failed
                         | CronReply::Unsupported
                         | CronReply::FailedAfterRereadBump) => {
@@ -1187,17 +1199,72 @@ async fn reread_capability_denial_stops_periodic_cron_queries() {
     src.client.expect("fixture client is present").close();
 }
 
+/// 周期成功只清除「不比本批旧」的能力拒绝：期间更新的重读记录必须保留。
+///
+/// 旧实现只要相位为 Ready 就无条件清除。若更早发起的周期成功晚于更新的重读返回，
+/// 就会清掉刚记下的 `-32601`，下一 tick 多发一次 `cron/list` 才重新判定。
+#[tokio::test]
+#[serial]
+async fn periodic_success_does_not_clear_a_newer_capability_denial() {
+    reset_snapshot_atoms();
+    let _cleanup = ClearCapabilityDenial;
+    let tmp = tempfile::tempdir()
+        .expect("newer denial: isolated fixture workspace must remain accessible");
+    let cwd = tmp
+        .path()
+        .to_str()
+        .expect("newer denial: fixture paths and protocol text must be valid UTF-8");
+    let (client, cron_requests) =
+        snapshot_client_with_cron(cwd, vec![CronReply::OkAfterNewerDenial]).await;
+    let mut src = make_minimal_source(Some(client));
+    src.cwd = cwd.into();
+    ACTIVE_SESSION_ID.set("00000000-0000-0000-0000-000000000003".into());
+
+    super::tick_once(&src, &mut isolated_refresh())
+        .await
+        .expect("newer denial: tick must complete");
+
+    assert_eq!(
+        cron_requests.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "成功观察仍要发一次查询"
+    );
+    assert_eq!(
+        CRON_PROJECTION.state().read().phase,
+        crate::kit::atoms::CronProjectionPhase::Ready,
+        "成功观察仍要发布"
+    );
+    assert!(
+        super::session_services::cron_capability_denied(&("newer-reread".to_string(), 0), 0),
+        "更早发起的周期成功不得清除更新的能力拒绝"
+    );
+    src.client.expect("fixture client is present").close();
+}
+
 /// 能力否定记录的保存/恢复：避免影响同线程后续用例。
 struct CapabilityDenialGuard;
 
 impl CapabilityDenialGuard {
     fn install(identity: &(String, u64), bridge_reset: u64) -> Self {
-        super::session_services::mark_cron_capability_denied(identity, bridge_reset);
+        super::session_services::mark_cron_capability_denied(
+            identity,
+            bridge_reset,
+            super::cron_revision(),
+        );
         Self
     }
 }
 
 impl Drop for CapabilityDenialGuard {
+    fn drop(&mut self) {
+        super::clear_cron_capability_denied();
+    }
+}
+
+/// 用例结束后清除能力事实，避免泄漏给同线程后续用例。
+struct ClearCapabilityDenial;
+
+impl Drop for ClearCapabilityDenial {
     fn drop(&mut self) {
         super::clear_cron_capability_denied();
     }

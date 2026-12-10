@@ -22,8 +22,11 @@ pub(super) struct ProjectionIdentity {
     /// 边界的批次一律整批放弃；列表面板的回写身份也用同一代次。
     pub(super) bridge_reset: u64,
     pub(super) mcp_revision: u64,
-    /// Cron 来源自己的修订号：动作触发的重读 bump 后，先开始的周期批与更早的重读
-    /// 一律在提交门失效。与 `mcp_revision` 同构，但只由本来源的主动重读推进。
+    /// Cron 来源自己的发布纪元：查询发起时记下当前值，发布时要求它未变。
+    ///
+    /// 按需重读在发请求前领取新纪元（使更早开始的周期批失效）；此外**每一次**被接受
+    /// 的 Cron 发布（周期整批、重读成功、重读失败）都会在写完后推进它，因此任何一次
+    /// 更新都会使更早发起的查询在返回时失效——方向不再依赖「谁 bump 过」。
     pub(super) cron_revision: u64,
 }
 
@@ -209,10 +212,38 @@ fn lock_cron_publication() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// 在发布临界区内领取新的 Cron 修订号。
+/// 在发布临界区内领取新的 Cron 发布纪元。
+///
+/// 按需重读在发请求前调用：先开始的周期批与更早的重读立即失效，重读自己拿到最新
+/// 号位。领取不做任何发布，因此不会使随后到达的、同为「更新」的结果被自己的号位
+/// 提前淘汰——只有真正的发布才会推进纪元（见 [`advance_cron_publication`]）。
 pub(super) fn claim_cron_revision() -> u64 {
     let _publication = lock_cron_publication();
-    super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+    advance_cron_publication();
+    super::cron_revision()
+}
+
+/// 推进 Cron 发布纪元；调用方须持有 [`CRON_PUBLISH_LOCK`]，且在**通过提交门之后**调用。
+///
+/// 自失效安全：发布者先用自己捕获的纪元过门，再写值，最后才推进纪元。门比较发生在
+/// 推进之前、且整个过程持锁，所以发布者不会被自己的写入淘汰，也不会与另一个发布者
+/// 交错出「比较通过、写值前被推进」的窗口。
+fn advance_cron_publication() {
+    super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// 会话边界撤下 Cron 状态时的统一临界区：与所有 Cron 发布互斥，并推进发布纪元。
+///
+/// 只靠身份门（会话号/代次）不足以覆盖「发布者已过门、正在写值」的窗口：边界清空
+/// 后它仍会写回旧作用域数据。这里让清场与发布共用同一把锁，并在锁内推进纪元，
+/// 使所有在途查询返回时一律被提交门拒绝。
+///
+/// 锁序：本锁 → atom 写锁 / 能力事实锁。反向路径不存在（发布与能力事实写入都不
+/// 获取本锁），因此不会与边界清场互相等待。
+pub(crate) fn withdraw_cron_publications<R>(withdraw: impl FnOnce() -> R) -> R {
+    let _publication = lock_cron_publication();
+    advance_cron_publication();
+    withdraw()
 }
 
 pub(super) fn commit_projection(
@@ -310,13 +341,17 @@ pub(super) fn commit_projection(
     write_if_changed(&PROVIDER_LIST.state(), atoms.providers);
     write_if_changed(&MCP_SERVERS.state(), atoms.mcp_servers);
     write_if_changed(&MEMORY_LIST.state(), atoms.memory_entries);
+    // 整批采样总携带一份 Cron 观察（成功、失败或「没有可查询会话」）：发布即为本来源
+    // 的更新点，推进纪元使更早发起的重读不再能覆盖它。
+    advance_cron_publication();
     true
 }
 
 /// 按需重读 Cron 计划后的窄发布入口。
 ///
 /// 与 [`commit_projection`] 共用身份失效门：迟到结果不能覆盖当前视图，也不会
-/// 清空它。只改本来源的快照计数与两个 Cron atom，不触碰其它投影。
+/// 清空它。只改本来源的快照计数与两个 Cron atom，不触碰其它投影。发布本身推进
+/// 发布纪元，使更早发起的查询在返回时失效。
 pub(super) fn publish_cron_projection(
     client: Option<&AcpTuiClient>,
     expected: &ProjectionIdentity,
@@ -330,6 +365,7 @@ pub(super) fn publish_cron_projection(
         return false;
     }
     write_cron_publication(cron, jobs);
+    advance_cron_publication();
     true
 }
 
@@ -341,6 +377,8 @@ pub(super) fn publish_cron_projection(
 ///
 /// 已确认的 `Unavailable`（能力关闭）优先保留：普通失败不得把它翻回可重试的
 /// `Failed`，否则又会出现一次无意义的 `cron/list` 与重试入口。
+///
+/// 失败同样是本来源的一次更新：发布后推进纪元，使更早发起的查询失效。
 pub(super) fn publish_cron_failure(
     client: Option<&AcpTuiClient>,
     expected: &ProjectionIdentity,
@@ -381,6 +419,7 @@ pub(super) fn publish_cron_failure(
         },
         jobs,
     );
+    advance_cron_publication();
     true
 }
 

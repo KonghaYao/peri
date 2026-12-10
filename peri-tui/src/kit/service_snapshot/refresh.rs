@@ -45,11 +45,12 @@ pub(super) fn mcp_revision() -> u64 {
     MCP_REVISION.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Cron 来源自己的修订号：动作触发的重读在发请求前 bump。
+/// Cron 来源自己的发布纪元：查询发起时捕获，发布时在提交门比对。
 ///
-/// 周期批与本来源重读都在提交门比对它——先开始、后返回的旧结果不能覆盖更新的
-/// 视图；同一作用域内「谁更新」由修订号决定，而不是响应到达顺序。修订号的领取
-/// 与发布在同一临界区（见 `commit::claim_cron_revision`）。
+/// 两个推进点：动作触发的重读在发请求前领取（先开始的周期批立即失效）；每一次被
+/// 接受的 Cron 发布在写完后推进（见 `commit::advance_cron_publication`）。因此
+/// 「谁更新」既不看响应到达顺序，也不要求某一方先 bump——任何一次成功或失败的发布
+/// 都会让更早发起的查询在返回时被拒绝。
 pub(super) static CRON_REVISION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -206,6 +207,7 @@ pub(super) async fn tick_once(
         );
     }
     let cron_jobs = slow.services.cron.jobs.clone();
+    let cron_was_ready = slow.services.cron.phase == crate::kit::atoms::CronProjectionPhase::Ready;
     let cron_projection = crate::kit::atoms::CronProjection {
         phase: slow.services.cron.phase,
         error: slow.services.cron.error.clone(),
@@ -269,6 +271,11 @@ pub(super) async fn tick_once(
     );
     if !committed {
         return Ok(());
+    }
+    if cron_was_ready {
+        // 本批成功且已被接受：能力仍在，可清掉另一条路径留下的否定记录。只允许
+        // 清除不比本批观察更新的记录——更早发起的成功结果不能清掉更新的拒绝。
+        session_services::clear_cron_capability_denied_up_to(cron_revision);
     }
     Ok(())
 }

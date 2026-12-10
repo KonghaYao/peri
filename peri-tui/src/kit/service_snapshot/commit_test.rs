@@ -57,6 +57,17 @@ fn reset() -> ProjectionIdentity {
     }
 }
 
+/// 同一观察身份再次发布时必须重新捕获 Cron 发布纪元。
+///
+/// 每一次被接受的发布都会推进纪元（任何更新都让更早发起的查询失效），因此「上一批
+/// 成功之后才发起的新一批」必须按新纪元建模，而不是复用旧身份。
+fn recapture_cron_epoch(identity: &ProjectionIdentity) -> ProjectionIdentity {
+    ProjectionIdentity {
+        cron_revision: super::super::cron_revision(),
+        ..identity.clone()
+    }
+}
+
 #[test]
 #[serial]
 fn partial_patches_preserve_other_owners_and_equal_values_do_not_write() {
@@ -99,7 +110,7 @@ fn partial_patches_preserve_other_owners_and_equal_values_do_not_write() {
     let guard = handle.read();
     assert!(super::commit_projection(
         None,
-        &identity,
+        &recapture_cron_epoch(&identity),
         &patches,
         ProjectionAtoms::default()
     ));
@@ -123,7 +134,7 @@ fn partial_patches_preserve_other_owners_and_equal_values_do_not_write() {
     ];
     assert!(super::commit_projection(
         None,
-        &identity,
+        &recapture_cron_epoch(&identity),
         &patches,
         ProjectionAtoms::default()
     ));
@@ -132,7 +143,7 @@ fn partial_patches_preserve_other_owners_and_equal_values_do_not_write() {
     assert_eq!(guard.cpu_percent, 4.0);
     assert!(super::commit_projection(
         None,
-        &identity,
+        &recapture_cron_epoch(&identity),
         &patches,
         ProjectionAtoms::default()
     ));
@@ -519,6 +530,115 @@ fn older_reread_cannot_overwrite_a_newer_reread() {
     CRON_PROJECTION.set(super::CronProjection::default());
 }
 
+/// 周期批成功发布后，更早发起、更晚返回的重读成功不得覆盖它。
+///
+/// 时序：重读先领取纪元 R 并发出请求 → 周期 tick 随后开始、捕获同一 R、其响应先
+/// 返回并发布 Ready(B) → 重读带着旧列表 A 晚到。典型实现只在重读发起时 bump，
+/// 这里必须由「每一次发布都推进纪元」使旧重读在提交门失效。
+#[test]
+#[serial]
+fn newer_periodic_success_drops_an_older_reread_result() {
+    let mut reread = reset();
+    reread.session_id = "session-a".into();
+    ACTIVE_SESSION_ID.set("session-a".into());
+    // 重读在发请求前领取纪元；周期 tick 在之后开始，捕获到同一个值。
+    reread.cron_revision =
+        super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let mut periodic = reread.clone();
+    periodic.cron_revision = super::super::cron_revision();
+    assert_eq!(
+        periodic.cron_revision, reread.cron_revision,
+        "周期批在重读领取之后开始，捕获同一纪元"
+    );
+
+    let ready = super::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: "session-a".into(),
+        bridge_reset: BRIDGE_RESET_COUNTER.get(),
+    };
+    let periodic_jobs = vec![super::CronJobSummary {
+        id: "job-periodic".into(),
+        ..Default::default()
+    }];
+    let stale_jobs = vec![super::CronJobSummary {
+        id: "job-reread".into(),
+        ..Default::default()
+    }];
+    assert!(super::commit_projection(
+        None,
+        &periodic,
+        &[],
+        ProjectionAtoms {
+            cron_jobs: periodic_jobs.clone(),
+            cron: ready.clone(),
+            ..ProjectionAtoms::default()
+        },
+    ));
+
+    assert!(
+        !super::publish_cron_projection(None, &reread, ready.clone(), stale_jobs),
+        "更早发起的重读成功不得覆盖更新的周期成功"
+    );
+    assert_eq!(
+        CRON_JOBS.state().read().as_slice(),
+        periodic_jobs.as_slice(),
+        "列表必须保持周期批发布的版本"
+    );
+    assert_eq!(*CRON_PROJECTION.state().read(), ready);
+    reset();
+    *CRON_JOBS.state().write() = Vec::new();
+    CRON_PROJECTION.set(super::CronProjection::default());
+}
+
+/// 周期批成功发布后，更早发起、更晚返回的重读失败不得把 Ready 降级为 Stale。
+#[test]
+#[serial]
+fn newer_periodic_success_keeps_a_late_reread_failure_from_marking_stale() {
+    let mut reread = reset();
+    reread.session_id = "session-a".into();
+    ACTIVE_SESSION_ID.set("session-a".into());
+    reread.cron_revision =
+        super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let mut periodic = reread.clone();
+    periodic.cron_revision = super::super::cron_revision();
+
+    let ready = super::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: "session-a".into(),
+        bridge_reset: BRIDGE_RESET_COUNTER.get(),
+    };
+    let periodic_jobs = vec![super::CronJobSummary {
+        id: "job-periodic".into(),
+        ..Default::default()
+    }];
+    assert!(super::commit_projection(
+        None,
+        &periodic,
+        &[],
+        ProjectionAtoms {
+            cron_jobs: periodic_jobs.clone(),
+            cron: ready.clone(),
+            ..ProjectionAtoms::default()
+        },
+    ));
+
+    assert!(
+        !super::publish_cron_failure(None, &reread, "cron/list: timeout".into()),
+        "更早发起的重读失败不得把更新的 Ready 降级为 Stale"
+    );
+    assert_eq!(*CRON_PROJECTION.state().read(), ready);
+    assert_eq!(
+        CRON_JOBS.state().read().as_slice(),
+        periodic_jobs.as_slice(),
+        "失败发布不得改写列表"
+    );
+    reset();
+    *CRON_JOBS.state().write() = Vec::new();
+    CRON_PROJECTION.set(super::CronProjection::default());
+}
+
 /// 各来源错误分开发布：会话级不可用不冒充某个来源的失败，来源失败也不写会话级。
 #[test]
 #[serial]
@@ -550,7 +670,7 @@ fn source_errors_publish_to_their_own_atoms_only() {
 
     assert!(super::commit_projection(
         None,
-        &identity,
+        &recapture_cron_epoch(&identity),
         &[],
         ProjectionAtoms {
             projection_error: Some("session unavailable".into()),
