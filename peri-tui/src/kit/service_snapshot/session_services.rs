@@ -109,6 +109,23 @@ pub(super) fn cron_capability_denied(identity: &(String, u64), bridge_reset: u64
         })
 }
 
+/// 测试夹具的原始能力事实快照（恢复用，不参与生产逻辑）。
+#[cfg(test)]
+pub(super) fn snapshot_cron_capability_denied() -> Option<(String, u64, u64)> {
+    CRON_CAPABILITY_DENIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// 恢复 [`snapshot_cron_capability_denied`] 取得的记录。
+#[cfg(test)]
+pub(super) fn restore_cron_capability_denied(record: Option<(String, u64, u64)>) {
+    *CRON_CAPABILITY_DENIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = record;
+}
+
 impl SessionServices {
     pub(super) async fn refresh(
         &mut self,

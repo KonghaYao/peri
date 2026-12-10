@@ -54,6 +54,7 @@ struct AtomsGuard {
     projection: CronProjection,
     session: String,
     reset: u64,
+    denial: Option<(String, u64, u64)>,
 }
 
 impl AtomsGuard {
@@ -63,6 +64,7 @@ impl AtomsGuard {
             projection: CRON_PROJECTION.state().read().clone(),
             session: ACTIVE_SESSION_ID.state().read().clone(),
             reset: BRIDGE_RESET_COUNTER.get(),
+            denial: super::super::session_services::snapshot_cron_capability_denied(),
         };
         CRON_JOBS.state().write().clear();
         CRON_PROJECTION.set(CronProjection::default());
@@ -77,7 +79,7 @@ impl Drop for AtomsGuard {
         CRON_PROJECTION.set(self.projection.clone());
         ACTIVE_SESSION_ID.set(std::mem::take(&mut self.session));
         BRIDGE_RESET_COUNTER.set(self.reset);
-        super::super::session_services::clear_cron_capability_denied();
+        super::super::session_services::restore_cron_capability_denied(self.denial.take());
     }
 }
 

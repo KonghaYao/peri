@@ -620,6 +620,7 @@ struct CronBoundaryGuard {
     mcp_error: Option<String>,
     cron_total: usize,
     cron_enabled: usize,
+    denial: Option<(String, u64, u64)>,
 }
 
 impl CronBoundaryGuard {
@@ -640,6 +641,7 @@ impl CronBoundaryGuard {
                 .clone(),
             cron_total: snapshot.cron_total,
             cron_enabled: snapshot.cron_enabled,
+            denial: super::snapshot_cron_capability_denied(),
         }
     }
 }
@@ -657,6 +659,6 @@ impl Drop for CronBoundaryGuard {
         snapshot.cron_total = self.cron_total;
         snapshot.cron_enabled = self.cron_enabled;
         drop(snapshot);
-        super::clear_cron_capability_denied();
+        super::restore_cron_capability_denied(self.denial.take());
     }
 }
