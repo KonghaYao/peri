@@ -43,6 +43,6 @@
 - [28 时间与定时能力](28-time-runtime.md)
 - [29 会话元数据查询](29-meta-control.md)
 
-相关集成见 [70 长期记忆 MCP](70-memory-plugin.md)。
+相关集成见 [34 会话 Cron 与后台任务](34-session-cron.md) 和 [70 长期记忆 MCP](70-memory-plugin.md)。
 
 [返回设计目录](README.md)
