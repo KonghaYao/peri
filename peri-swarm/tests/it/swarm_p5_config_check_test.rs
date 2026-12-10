@@ -151,6 +151,16 @@ async fn health(State(stub): State<Arc<HealthStub>>, uri: Uri, headers: HeaderMa
     "ok"
 }
 
+async fn assert_stub_reachable(address: std::net::SocketAddr, label: &str) {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect(address),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{label}: parent TCP connect timed out"))
+    .unwrap_or_else(|error| panic!("{label}: parent TCP connect failed: {error}"));
+}
+
 #[tokio::test]
 async fn cli_check_config_probe_uses_only_the_sandbox_healthz() {
     let stub = Arc::new(HealthStub::default());
@@ -164,6 +174,7 @@ async fn cli_check_config_probe_uses_only_the_sandbox_healthz() {
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
+    assert_stub_reachable(address, "before child").await;
 
     let home = tempfile::tempdir().expect("temp dir");
     let mut command = binary(home.path());
@@ -181,6 +192,7 @@ async fn cli_check_config_probe_uses_only_the_sandbox_healthz() {
             .args(["--mini", "--probe", "--json"]),
     )
     .await;
+    assert_stub_reachable(address, "after child").await;
     assert_eq!(output.status.code(), Some(1));
     let (stdout, stderr) = text(&output);
     let report: Value = serde_json::from_str(&stdout).expect("JSON report");
