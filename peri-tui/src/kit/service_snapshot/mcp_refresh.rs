@@ -33,7 +33,8 @@ pub(crate) async fn refresh_mcp_projection(
         page_count: THREAD_LIST_PAGE_COUNT.get(),
         bridge_reset,
         mcp_revision: revision,
-        // MCP 刷新不改 Cron 修订号；取当前值，避免被本来源之外的变动误判。
+        // MCP 刷新不改 Cron 修订号：取开始时的当前值。期间若有按需重读 bump，
+        // 本批按统一失效门整批放弃（与 MCP 动作刷新淘汰周期批同一规则）。
         cron_revision: super::cron_revision(),
     };
     let value = peri_time::timeout(
