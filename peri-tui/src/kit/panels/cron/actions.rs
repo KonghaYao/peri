@@ -70,40 +70,54 @@ fn dispatch_with_client(
         return;
     }
     let id = id.to_string();
-    tokio::spawn(async move {
-        // 发送前复检投影和目标；不持锁等待，不接管远端变更的生命周期。
-        if ticket.is_cancelled() || ticket.scope() != &current_scope() {
-            tracing::debug!(id, method, "stale cron operation skipped before send");
-            return;
-        }
-        if !CRON_JOBS.state().read().iter().any(|job| job.id == id) {
-            complete(
-                gates,
-                &ticket,
-                &id,
-                Err(peri_acp::transport::types::AcpError::new(
-                    -32602,
-                    "cron target no longer available",
-                )),
-            );
-            return;
-        }
-        let result = request(&client, &identity, method, &id).await;
-        if client.stable_session_identity().as_ref() != Some(&identity) {
-            tracing::warn!(
-                id,
-                method,
-                ?result,
-                "cron result dropped: client identity changed"
-            );
-            return;
-        }
-        // 超时或放弃等待：后端可能已经接受变更，先回读当前列表再报告结果未知。
-        if outcome_unknown(&result) {
-            reread_projection(&client, &identity).await;
-        }
-        complete(gates, &ticket, &id, result);
-    });
+    tokio::spawn(run_cron_action(client, identity, method, id, ticket, gates));
+}
+
+/// 一次已派发的 Cron 动作：发送前复检、发送、未知结果先回读、最后过完成门。
+///
+/// 从 spawn 闭包抽成具名函数，使「超时 → 先回读」这条接线可以被直接驱动：面板
+/// 卸载会取消在途票（`Drop for CompletionGate`），挂载式测试无法让请求跨过时钟
+/// 推进，而这段逻辑本身不依赖面板存活。
+async fn run_cron_action(
+    client: std::sync::Arc<AcpTuiClient>,
+    identity: (String, u64),
+    method: &'static str,
+    id: String,
+    ticket: OperationTicket,
+    gates: State<ActionGates>,
+) {
+    // 发送前复检投影和目标；不持锁等待，不接管远端变更的生命周期。
+    if ticket.is_cancelled() || ticket.scope() != &current_scope() {
+        tracing::debug!(id, method, "stale cron operation skipped before send");
+        return;
+    }
+    if !CRON_JOBS.state().read().iter().any(|job| job.id == id) {
+        complete(
+            gates,
+            &ticket,
+            &id,
+            Err(peri_acp::transport::types::AcpError::new(
+                -32602,
+                "cron target no longer available",
+            )),
+        );
+        return;
+    }
+    let result = request(&client, &identity, method, &id).await;
+    if client.stable_session_identity().as_ref() != Some(&identity) {
+        tracing::warn!(
+            id,
+            method,
+            ?result,
+            "cron result dropped: client identity changed"
+        );
+        return;
+    }
+    // 超时或放弃等待：后端可能已经接受变更，先回读当前列表再报告结果未知。
+    if outcome_unknown(&result) {
+        reread_projection(&client, &identity).await;
+    }
+    complete(gates, &ticket, &id, result);
 }
 
 /// 回执未到（请求超时）不能按失败处理：结果仍是未知。

@@ -421,3 +421,73 @@ async fn unknown_outcome_triggers_a_read_back() {
     super::reread_projection(&client, &identity).await;
     assert_eq!(rereads() - before, 1, "超时后必须先回读当前列表");
 }
+
+/// 超时分支的端到端接线：请求停在未应答的传输上，时钟推进到期限之后必须先回读
+/// 再报告「结果未知」。
+///
+/// 直接调用 `reread_projection` 只能证明回读函数可用，证明不了超时分支是否真的
+/// 接上了它——漏接时用户只会看到「结果未知」而列表永久停在旧值。
+///
+/// [Why 直接驱动 `run_cron_action`] 面板卸载会取消在途票（`Drop for CompletionGate`），
+/// 挂载式测试里请求活不过一帧。这里用独立的门取票，驱动与生产 spawn 完全相同的
+/// 函数；完成门在卸载后取不到写句柄不影响本用例的断言对象（回读发生在它之前）。
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn dispatch_timeout_triggers_a_read_back() {
+    use crate::application::operations::CompletionGate;
+    use crate::application::operations::OperationScope;
+    use crate::kit::atoms::CronJobSummary;
+
+    let _guard = ScopeGuard::install();
+    // 本用例要真实发送请求：关闭请求接缝，只保留回读接缝。
+    REQUESTS.with(|requests| *requests.borrow_mut() = None);
+    let previous_jobs = crate::kit::atoms::CRON_JOBS.state().read().clone();
+    *crate::kit::atoms::CRON_JOBS.state().write() = vec![CronJobSummary {
+        id: "job-a".into(),
+        enabled: true,
+        ..Default::default()
+    }];
+
+    let (transport, _server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, _, _) = AcpTuiClient::new(transport);
+    client.force_stable_for_test("session-a", false);
+    let identity = client
+        .stable_session_identity()
+        .expect("forced identity is available");
+    let mut gate = CompletionGate::<OperationScope>::default();
+    let ticket = gate.begin(super::current_scope());
+    let gates = std::rc::Rc::new(std::cell::RefCell::new(None));
+    super::super::tests::mount_panel_frames(1, {
+        let gates = gates.clone();
+        move |_, panel| *gates.borrow_mut() = Some(panel.action_gates)
+    });
+    let gates = gates
+        .borrow()
+        .expect("mounted panel exposes its action gates");
+
+    let before = rereads();
+    let task = tokio::spawn(super::run_cron_action(
+        client.clone().into(),
+        identity,
+        super::super::CRON_TOGGLE_METHOD,
+        "job-a".into(),
+        ticket,
+        gates,
+    ));
+    // 服务端保持静默：逐秒推进时钟直到越过 10 秒期限。
+    for _ in 0..12 {
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        if rereads() > before {
+            break;
+        }
+    }
+    task.await.expect("action task completes without panicking");
+
+    assert_eq!(
+        rereads() - before,
+        1,
+        "超时结果未知时必须先回读当前列表，而不是只报告未知"
+    );
+    *crate::kit::atoms::CRON_JOBS.state().write() = previous_jobs;
+}
