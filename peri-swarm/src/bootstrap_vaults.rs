@@ -4,6 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 #[path = "bootstrap_vaults/tls.rs"]
 mod tls;
 pub(super) use tls::serve_gateway;
+pub(crate) use tls::validate as validate_tls;
 use tokio_rustls::TlsAcceptor;
 
 use super::{BootstrapConfig, BootstrapError, STATE_STORE_ENV};

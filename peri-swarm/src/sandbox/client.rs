@@ -29,6 +29,9 @@ use crate::domain::{EnvironmentFilesWindow, OFFICIAL_WORKSPACE_ROOT};
 mod native;
 
 const RESERVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Read-only health probe used by `check-config --probe`; it must not reserve
+/// or start anything, so it gets its own short bound.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 /// Session retrieve can return the persisted view without a live observation.
 const RETRIEVE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// 文件写入与列表的独立上限：列表要在服务内扫描，不能沿用 retrieve 的短超时。
@@ -284,6 +287,36 @@ impl SandboxClient {
         logical_env_id: &str,
     ) -> Result<SandboxReservation, SandboxClientError> {
         self.native_reserve(logical_env_id).await
+    }
+
+    /// Read-only reachability check (`GET {base}/healthz`, 3s).
+    ///
+    /// The service's `/healthz` is unauthenticated and constant; this probe
+    /// deliberately sends no bearer and creates no environment. Only the
+    /// transport/client setup errors remain, which is why callers can report a
+    /// fixed reachable/unreachable fact without service text.
+    pub async fn health(&self) -> Result<(), SandboxClientError> {
+        let url = Url::parse(&format!(
+            "{}/healthz",
+            self.config.base_url.as_str().trim_end_matches('/')
+        ))
+        .map_err(|error| SandboxClientError::Invalid(error.to_string()))?;
+        let response = self
+            .http
+            .get(url)
+            .timeout(HEALTH_TIMEOUT)
+            .send()
+            .await
+            .map_err(SandboxClientError::transport)?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(SandboxClientError::Rejected {
+                status: response.status().as_u16(),
+                code: "health_rejected".to_owned(),
+                message: String::new(),
+            })
+        }
     }
 
     /// Release one logical environment at the service.

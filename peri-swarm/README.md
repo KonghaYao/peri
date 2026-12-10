@@ -112,6 +112,40 @@ Vaults 另读 `PERI_SWARM_VAULTS_ENABLED`、`PERI_SWARM_VAULT_KEY_ENV`、
 | `PERI_PATH` | `peri-sandbox` | 沙箱内 Peri 二进制 |
 | `PERI_SWARM_IDLE_MS` | `peri-sandbox` | 空闲回收，`0` 关闭 |
 
+## 配置预检（`check-config`）
+
+`peri-swarm check-config` 与启动入口共用 `BootstrapConfig` 解析，但只读：不绑定端口、不打开
+迁移、不启动调度器、不建会话、不初始化遥测。报告与错误只选择非 secret 字段（变量名、布尔、
+枚举、状态库/会话库的 `target()` 与固定原因），不含 API key、DSN 凭据、沙箱/Vault token、
+settings 密钥或会话身份。
+
+```bash
+# 结构校验（默认不触库；不可达 DSN 也返回完整报告，exit 0）
+peri-swarm check-config --mini
+peri-swarm check-config --mini --json > baseline.json
+
+# 主动探测全部只读：状态库当前 schema、会话库 SELECT 1、sandbox GET /healthz、
+# Rivet/OTLP TCP、Vault 既有握手；每项 3–5s，不重试
+peri-swarm check-config --mini --probe --json
+
+# 只比较 check id/status 与 capabilities；基线 ok、当前 missing/invalid/failed
+# 或 capability 从 true 变 false 才 regression，地址/凭据差异不参与
+peri-swarm check-config --mini --json --compare baseline.json
+```
+
+`--json` 输出稳定 `report_version: 1` 到 stdout，对比诊断与基线错误写 stderr。退出码：
+
+| 状态 | 含义 | 退出码 |
+| --- | --- | --- |
+| `ok` / `skipped` / `unverified` | 结构通过、模式无此项、未选择探测 | 0 |
+| `missing` / `invalid` / `failed` | 必填缺失、值/组合非法、`--probe` 失败 | 1 |
+| `--compare` regression | 基线存在、当前能力/检查退化 | 1 |
+
+解析在首个错误处停止（与启动一致），此时报告只含 `config.parse`、`source` 指向变量名和固定
+原因。`--probe` 的状态库探测要求**当前** `swarm_meta` schema；空库或旧版本会如实报 `failed`，
+本命令不会替它建表或升级。完整字段与退出码见
+[验证记录](../docs/verification/swarm-65-p5-telemetry-maintenance.md#5-s4配置预检)。
+
 ## 启动顺序
 
 ```mermaid

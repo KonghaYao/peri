@@ -22,6 +22,9 @@
 pub mod actor;
 pub mod bootstrap;
 pub mod config;
+// Read-only `check-config` reports and probes (always compiled; probes are
+// feature-aware and only run on demand).
+pub mod config_check;
 pub mod domain;
 #[cfg(any(feature = "rivet", test))]
 mod event_stream;

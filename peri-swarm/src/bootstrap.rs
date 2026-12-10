@@ -88,6 +88,7 @@ use crate::sandbox::SandboxClientConfig;
 #[path = "bootstrap_vaults.rs"]
 pub(crate) mod vaults;
 pub use vaults::{vault_drain_from_env, vault_rekey_from_env};
+pub mod cli;
 mod launch;
 mod maintenance;
 mod mini;
@@ -368,7 +369,7 @@ impl BootstrapConfig {
         Self::from_env_map_for_mode(lookup, false)
     }
 
-    fn from_env_map_for_mode<F>(lookup: F, mini: bool) -> Result<Self, ConfigError>
+    pub(crate) fn from_env_map_for_mode<F>(lookup: F, mini: bool) -> Result<Self, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
     {

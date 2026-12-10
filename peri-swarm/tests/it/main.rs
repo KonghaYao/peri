@@ -38,5 +38,6 @@ mod swarm_p2_list_overlay_test;
 mod swarm_p2_shared_resources_test;
 mod swarm_p3_event_contract_test;
 mod swarm_p3_subscription_test;
+mod swarm_p5_config_check_test;
 #[cfg(feature = "telemetry")]
 mod telemetry_test;
