@@ -62,6 +62,10 @@ struct BottomAtomsGuard {
     reset: u64,
     tasks: Vec<crate::kit::atoms::BgTaskEntry>,
     live: std::collections::HashMap<String, crate::kit::atoms::BgLiveDetail>,
+    program_status: crate::kit::program_status::ProgramStatus,
+    selected_bg_task: Option<String>,
+    selected_workflow: Option<String>,
+    locate: Option<String>,
 }
 
 impl BottomAtomsGuard {
@@ -74,12 +78,23 @@ impl BottomAtomsGuard {
             reset: BRIDGE_RESET_COUNTER.get(),
             tasks: BG_TASKS.state().read().clone(),
             live: BG_LIVE_DETAIL.state().read().clone(),
+            program_status: *crate::kit::atoms::PROGRAM_STATUS.state().read(),
+            selected_bg_task: crate::kit::atoms::SELECTED_BG_TASK_ID
+                .state()
+                .read()
+                .clone(),
+            selected_workflow: crate::kit::atoms::SELECTED_WORKFLOW_RUN_ID
+                .state()
+                .read()
+                .clone(),
+            locate: crate::kit::atoms::CRON_LOCATE_JOB_ID.state().read().clone(),
         };
         BG_DISPLAY.state().write().clear();
         BG_TASKS.state().write().clear();
         BG_LIVE_DETAIL.state().write().clear();
         CRON_JOBS.state().write().clear();
         CRON_PROJECTION.set(CronProjection::default());
+        *crate::kit::atoms::CRON_LOCATE_JOB_ID.state().write() = None;
         ACTIVE_SESSION_ID.set(SESSION.into());
         previous
     }
@@ -94,6 +109,11 @@ impl Drop for BottomAtomsGuard {
         BRIDGE_RESET_COUNTER.set(self.reset);
         *BG_TASKS.state().write() = std::mem::take(&mut self.tasks);
         *BG_LIVE_DETAIL.state().write() = std::mem::take(&mut self.live);
+        *crate::kit::atoms::PROGRAM_STATUS.state().write() = self.program_status;
+        *crate::kit::atoms::SELECTED_BG_TASK_ID.state().write() = self.selected_bg_task.take();
+        *crate::kit::atoms::SELECTED_WORKFLOW_RUN_ID.state().write() =
+            self.selected_workflow.take();
+        *crate::kit::atoms::CRON_LOCATE_JOB_ID.state().write() = self.locate.take();
     }
 }
 
@@ -334,24 +354,111 @@ fn zero_budget_reclaims_height_and_restores_with_space() {
     );
 }
 
+/// 计划行只读：与活动执行同屏时不改忙闲、程序状态、活跃计数与取消资格。
+///
+/// 空 `BG_TASKS` 下断言「没有活动执行」天然成立，不能证明任何事；这里先把一条
+/// 正在运行的后台 agent 放进执行状态，再渲染并点击计划行，逐项证明执行侧未被触碰。
 #[test]
 #[serial]
 fn plans_do_not_touch_execution_state() {
+    use crate::kit::atoms::BgLiveStatus;
+    use crate::kit::program_status::ProgramStatus;
+
     let _guard = BottomAtomsGuard::install();
-    *CRON_JOBS.state().write() = vec![job(
-        "job-tomorrow",
-        true,
-        Some(Utc::now() + ChronoDuration::days(1)),
-    )];
-    CRON_PROJECTION.set(ready_projection());
-    let _ = render_area(80, 24, 2);
+    let _panels = PanelStackGuard::cleared();
+    let next = Utc::now() + ChronoDuration::days(1);
+    *BG_TASKS.state().write() = vec![crate::kit::acp_types::BgTaskEntry {
+        task_id: "task-agent".into(),
+        kind: "agent".into(),
+        summary: "running worker".into(),
+        started_at: String::new(),
+        pid: None,
+        revision: Some(1),
+        status: Some("running".into()),
+        child_thread_id: None,
+    }];
+    *BG_LIVE_DETAIL.state().write() = std::collections::HashMap::from([(
+        "task-agent".to_string(),
+        crate::kit::atoms::BgLiveDetail {
+            status: BgLiveStatus::Running,
+            kind: "agent".into(),
+            summary: "running worker".into(),
+            ..Default::default()
+        },
+    )]);
+    *BG_DISPLAY.state().write() = vec![display_entry("task-agent", "agent")];
+    crate::kit::program_status::publish(ProgramStatus::Working);
+    let execution_selection = crate::kit::atoms::SELECTED_BG_TASK_ID
+        .state()
+        .read()
+        .clone();
     assert!(
-        BG_DISPLAY.state().read().is_empty(),
-        "渲染计划行不得写入执行来源"
+        crate::kit::acp_events::has_active_async_agent(),
+        "夹具必须先有一条活动执行，断言才有证明力"
+    );
+
+    *CRON_JOBS.state().write() = vec![job("job-tomorrow", true, Some(next))];
+    CRON_PROJECTION.set(ready_projection());
+    let text = render_area(80, 24, 2);
+    assert!(
+        text.contains("5 1 * * *"),
+        "计划行必须与执行行同帧可见：{text}"
     );
     assert!(
-        !crate::kit::acp_events::has_active_async_agent(),
-        "等待中的计划不改变忙闲判断"
+        text.contains("running worker") || text.contains("agent"),
+        "执行行必须同时可见：{text}"
+    );
+
+    // 点击计划行只定位完整 ID（打开面板、写定位请求），不属于任何执行动作。
+    crate::kit::bg_task_click::apply_bg_task_click_route(
+        crate::kit::bg_task_click::BgTaskClickRoute::CronPlan {
+            job_id: "job-tomorrow".into(),
+        },
+    );
+
+    assert!(
+        crate::kit::acp_events::has_active_async_agent(),
+        "计划不得改变忙闲判断"
+    );
+    assert_eq!(
+        *crate::kit::atoms::PROGRAM_STATUS.state().read(),
+        ProgramStatus::Working,
+        "计划不得改写程序状态"
+    );
+    let tasks = BG_TASKS.state().read().clone();
+    assert_eq!(tasks.len(), 1, "计划不得增删执行来源");
+    assert_eq!(tasks[0].task_id, "task-agent");
+    assert!(
+        !crate::kit::bg_task_status::BgTaskStatus::classify(tasks[0].status.as_deref())
+            .is_terminal(),
+        "执行仍是活动任务，取消资格不变"
+    );
+    assert_eq!(
+        BG_LIVE_DETAIL.state().read()["task-agent"].status,
+        BgLiveStatus::Running,
+        "计划不得改写执行明细"
+    );
+    let display = BG_DISPLAY.state().read().clone();
+    assert_eq!(display.len(), 1, "计划不得增删显示行");
+    assert!(
+        display[0].is_active,
+        "状态栏活跃计数的唯一来源不得被计划改写"
+    );
+    assert_eq!(
+        crate::kit::atoms::SELECTED_BG_TASK_ID
+            .state()
+            .read()
+            .clone(),
+        execution_selection,
+        "计划点击不得借用执行选择 atom"
+    );
+    assert_eq!(
+        crate::kit::atoms::CRON_LOCATE_JOB_ID
+            .state()
+            .read()
+            .as_deref(),
+        Some("job-tomorrow"),
+        "计划点击只产生一次定位请求"
     );
 }
 
