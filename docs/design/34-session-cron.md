@@ -101,7 +101,7 @@ flowchart TD
 
 [Monitor](26-monitor-mcp.md)通过[工具桥](../../peri-middlewares/src/mcp/tool_bridge/task_start.rs)登记为通用 MCP 任务。[Workflow](../../peri-acp/src/host/workflow_projection.rs)从运行资源映射到后台任务目录。两者都可以产生执行行。通用 MCP 行的可用操作取决于真实绑定，不能从文案推断专用详情或取消目标。
 
-模型工具 `cron_list` 与资源 `cron://jobs` 读取同一调度器。[ACP `cron/list`](../../peri-acp/src/host/requests/cron.rs)读该资源，TUI [采样会话服务](../../peri-tui/src/kit/service_snapshot/session_services.rs)，再由[快照提交逻辑](../../peri-tui/src/kit/service_snapshot/commit.rs)向 `CRON_JOBS` 发布计划。`/cron-list` 和 `/tasks` 消费计划快照。[最底部逐行区域](../../peri-tui/src/kit/bg_task_area/bg_task_area.rs)消费 `BG_DISPLAY`，并从 `CRON_JOBS` / `CRON_PROJECTION` 读取计划行：执行行与计划行分列，计划行由同一份[行计划纯函数](../../peri-tui/src/kit/bg_task_area/rows.rs)供绘制与命中共用。[上方状态栏](../../peri-tui/src/kit/status_bar.rs)另从 `BG_TASKS` 按部分类型计数。两处的可见性分别判断。
+模型工具 `cron_list` 与资源 `cron://jobs` 读取同一调度器。[ACP `cron/list`](../../peri-acp/src/host/requests/cron.rs)读该资源，TUI [采样会话服务](../../peri-tui/src/kit/service_snapshot/session_services.rs)，再由[快照提交逻辑](../../peri-tui/src/kit/service_snapshot/commit.rs)向 `CRON_JOBS` 发布计划。`/cron-list` 和 `/tasks` 消费计划快照。[最底部逐行区域](../../peri-tui/src/kit/bg_task_area/bg_task_area.rs)消费 `BG_DISPLAY`，并从 `CRON_JOBS` / `CRON_PROJECTION` 读取计划行：执行行与计划行分列，计划行由同一份[行计划纯函数](../../peri-tui/src/kit/bg_task_area/rows.rs)供绘制与命中共用。[上方状态栏](../../peri-tui/src/kit/status_bar.rs)另从 `BG_DISPLAY` 的活跃执行行按稳定 `task_id` 去重计数（包含通用 MCP）。两处的可见性分别判断。
 
 ### 底部区域分列展示的判据
 
@@ -116,7 +116,7 @@ flowchart TD
 | 查看与操作 | 查看只定位完整 ID，不能复用会触发 toggle 或取消的行激活动作。顺序改变仍按 ID 定位。目标消失或确认内容改变时停止操作并提示。变更按原操作作用域和完成门去重，超时或放弃等待后先回读 |
 | 可用高度变化 | 维护消息与输入的空间。空间受限时可合并计划摘要。无可用行则回收高度和命中，保留键盘查询入口，尺寸恢复后按当前快照重绘 |
 
-例如，四条启用计划、没有实际执行时，紧凑显示可写作 `Cron · 4 已启用 · 下次 12-10 09:45 UTC+8`。打开列表只查看计划，不改变启停状态。
+例如，四条启用计划、没有实际执行时，紧凑显示可写作 `◷ Cron  4 已启用 · 下次 12-10 09:45 UTC+8`。打开列表只查看计划，不改变启停状态。
 
 按[面板契约](52-tui-panels.md)和 [TUI 标准](../standards/tui.md)处理布局、键鼠与前景遮挡。显示和点击共享最近完成帧的几何，动作执行前复核目标。业务投影与副作用留在应用层，公共组件只做展示与局部交互。渲染不请求服务、不写 atom。静态等待不会因每次 tick 唤醒整棵视图。按显示列宽处理截断，复用主题及中英文界面文本，切换语言后更新，不能只靠颜色区分状态。
 
