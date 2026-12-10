@@ -36,6 +36,7 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-CTRL-004 | 源码存在 | [契约](../design/04-middleware-system.md) | [源码](../../peri-middlewares/src/assembly/hooks.rs)；[相关测试](../../peri-middlewares/src/assembly_once_scope_test.rs)；缺口：中间件生命周期：已有相关测试入口；精确断言覆盖和外置场景需对账 | 未复验 |
 | F-CTRL-005 | 源码存在 | [契约](../design/04-middleware-system.md) | [源码](../../peri-middlewares/src/assembly/preparation.rs)；[相关测试](../../peri-middlewares/src/assembly_test_meta.rs)；缺口：声明诊断：已有相关测试入口；精确断言覆盖和外置场景需对账 | 未复验 |
 | F-CTRL-006 | 源码存在 | [契约](../design/04-middleware-system.md) | [源码](../../peri-middlewares/src/host_ports.rs)；[相关测试](../../peri-middlewares/src/host_ports_test.rs)；缺口：宿主注入：已有相关测试入口；精确断言覆盖和外置场景需对账 | 未复验 |
+| F-CTRL-007 | 源码存在 | [契约](../design/34-coordinator-kanban.md) | [源码](../../peri-middlewares/src/coordinator)；[相关测试](../../peri-middlewares/src/coordinator/coordinator_test.rs)；[命令测试](../../peri-acp/src/session/command/coordinator_test.rs)；[冻结开关测试](../../peri-acp/src/session/mod_meta_harness_test.rs)；缺口：`peri/kanban` 实时事件、RPC `/coordinator` 路径与跨会话看板 fan-out 未覆盖 | 目标测试通过；外置 E2E 未复验 |
 | F-PROMPT-001 | 源码存在 | [契约](../design/07-system-prompt.md) | [源码](../../peri-acp/src/prompt/prompt_template.rs)；[相关测试](../../peri-acp/src/prompt/prompt_sections_test.rs)；缺口：静态段落：已有相关测试入口；精确断言覆盖和外置场景需对账 | 未复验 |
 | F-PROMPT-002 | 源码存在 | [契约](../design/07-system-prompt.md) | [源码](../../peri-acp/src/prompt/prompt_template.rs)；[相关测试](../../peri-acp/src/prompt/prompt_test.rs)；缺口：请求期贡献：已有相关测试入口；精确断言覆盖和外置场景需对账 | 未复验 |
 | F-PROMPT-003 | 源码存在 | [契约](../design/03-meta-harness.md) | [源码](../../peri-acp/src/prompt/section_validation.rs)；[相关测试](../../peri-acp/src/prompt/prompt_overrides_test.rs)；缺口：段落覆盖：已有相关测试入口；精确断言覆盖和外置场景需对账 | 未复验 |
@@ -211,6 +212,7 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-EXT-013 | 源码存在 | [契约](../design/08-system-reminder.md) | [主动续跑](../../peri-middlewares/src/goal/middleware_test.rs)、[工具入参](../../peri-middlewares/src/goal/tool_test.rs)、[定时恢复](../../peri-acp/src/session/goal_state/mod_test.rs) | [15 例 Luna 续接模拟与定时器验证](goal-continuation-2026-12-03.md)；外置端到端场景待对账 |
 | F-EXT-014 | 源码存在 | [契约](../design/20-tool-system.md) | [源码](../../peri-middlewares/src/middleware/todo.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-EXT-015 | 源码存在 | [契约](../design/06-model-adapters.md) | [源码](../../peri-middlewares/src/middleware/image)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
+| F-EXT-017 | 源码存在 | [契约](../design/34-coordinator-kanban.md) | [源码](../../peri-middlewares/src/kanban)；[相关测试](../../peri-middlewares/src/kanban/tool_test.rs)；[ACP 快照测试](../../peri-acp/src/host/requests/kanban_endpoint_test.rs)；[TUI 面板测试](../../peri-tui/src/kit/panels/kanban/tests.rs)；缺口：`peri/kanban` 实时事件与跨会话 fan-out 未实现；hosted/远端 workspace 路径未覆盖 | 目标测试通过；外置 E2E 未复验 |
 | F-CLI-001 | 源码存在 | [契约](../design/01-architecture.md) | [源码](../../peri-tui/src/cli_print.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-CLI-002 | 源码存在 | [契约](../design/02-configuration-authority.md) | [源码](../../peri-tui/src/cli_auth.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |
 | F-CLI-003 | 源码存在 | [契约](../design/01-architecture.md) | [源码](../../peri-tui/src/update.rs)；缺口：精确断言覆盖和外置场景需对账 | 未复验 |

@@ -143,6 +143,10 @@ pub(crate) async fn handle_fork_shared(
         cwd,
         environment.as_ref().map(|env| env.task_manager()),
     );
+    cfg.session_manager.set_coordinator_beta_enabled(
+        &new_session_id,
+        crate::session::coordinator_beta_enabled(&frozen_data),
+    );
     let caps = cfg.session_manager.ensure_session_caps(&new_session_id);
 
     let workflow_chain = if super::super::workflow_face_closed(&frozen_data) {
@@ -247,6 +251,9 @@ pub(crate) async fn handle_fork_shared(
         &caps,
         cfg.session_manager.command_registry_for(&new_session_id),
         cfg.stdio_command_filter,
+        cfg.session_manager
+            .coordinator_mode_for(&new_session_id)
+            .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
     super::super::prewarm_session_mcp_discovery(cfg, &new_session_id);

@@ -245,6 +245,7 @@ pub(crate) fn build_stage_context(
         cancel: ctx.cancel.clone(),
         broker: Arc::clone(&ctx.broker),
         permission_mode: Arc::clone(&ctx.permission_mode),
+        coordinator_mode: Arc::clone(&ctx.coordinator_mode),
         plugin_skill_roots: ctx.plugin_skill_roots.clone(),
         agent_catalog: Arc::clone(&ctx.agent_catalog),
         plugin_loaded: ctx.plugin_loaded.clone(),

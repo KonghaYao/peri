@@ -276,6 +276,7 @@ fn base_context() -> AssemblyContext {
         cancel: AgentCancellationToken::new(),
         broker: Arc::new(FakeBroker),
         permission_mode: SharedPermissionMode::new(PermissionMode::Default),
+        coordinator_mode: Arc::new(peri_acp_types::coordinator::CoordinatorMode::new(false)),
         model_name: "contract-model".to_string(),
         provider_name: "contract-provider".to_string(),
         auxiliary_model: None,
@@ -312,7 +313,14 @@ fn base_context() -> AssemblyContext {
         system_builder,
         todo_tx,
         goal_controller: None,
-        meta_harness_disabled: std::collections::HashSet::new(),
+        // `kanban-v1` 默认关闭：基础夹具等同冻结关闭集；开启路径由
+        // `kanban_flag_enabled_assembles_board_and_coordinator` 专门覆盖。
+        meta_harness_disabled: [
+            ChainSlot::Kanban.name().to_string(),
+            ChainSlot::Coordinator.name().to_string(),
+        ]
+        .into_iter()
+        .collect(),
         // 契约夹具不消费 beta flag 语义：缺省（前台）与 flag 引入前一致。
         agent_overrides: None,
         language: None,
@@ -620,6 +628,8 @@ fn slot_middleware_name(slot: &ChainSlot) -> &'static str {
         ChainSlot::Mcp => "McpMiddleware",
         ChainSlot::ToolSearch => "ToolSearch",
         ChainSlot::Goal => "GoalMiddleware",
+        ChainSlot::Kanban => "KanbanMiddleware",
+        ChainSlot::Coordinator => "CoordinatorMiddleware",
     }
 }
 

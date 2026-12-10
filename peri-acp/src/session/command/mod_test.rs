@@ -164,7 +164,11 @@ fn test_register_builtins_resolves_builtin_commands() {
         "core:rewind"
     );
     assert_eq!(reg.resolve("/loop").unwrap().entry.fullname, "core:loop");
-    assert_eq!(reg.snapshot().len(), 4, "内置命令共 4 条（含 loop 占位）");
+    assert_eq!(
+        reg.snapshot().len(),
+        5,
+        "内置命令共 5 条（含 loop 与 coordinator）"
+    );
 }
 
 // ── ClearCommand 测试 ─────────────────────────────────────────────────────
@@ -321,8 +325,8 @@ fn test_loop_resolve_hits_registry_entry() {
         Arc::strong_count(&resolved.entry.handler) >= 1,
         "占位 handler 必须挂载，保证路由确定性执行"
     );
-    // 注册表共 5 条（compact / bg / clear / rewind / loop），snapshot 断言在
-    // test_register_builtins_resolves_builtin_commands 中保持。
+    // 注册表共 5 条（compact / clear / rewind / loop / coordinator），
+    // snapshot 断言在 test_register_builtins_resolves_builtin_commands 中保持。
 }
 
 /// loop 有参数时注入统一 agent turn；缺参数时返回用法错误。

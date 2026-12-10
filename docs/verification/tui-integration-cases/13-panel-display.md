@@ -103,3 +103,7 @@
    1. 打开 Status、Memory、Goal 与 Threads，记录当前会话和工作目录。
    2. 切换会话并刷新面板，比较标题、数值与详情。
    3. 核对会话相关值随会话变化，宿主配置仍标明宿主来源；无值时不显示旧数据。
+5. **P1-16 Kanban 面板只读投影与状态**
+   1. 开启 `kanban-v1`，用 Kanban 工具创建一个 goal、两个有依赖的 task 和验收 item，再按 `Ctrl+B` 或 `/kanban` 打开面板。
+   2. 核对 goal → task → item 三层、状态、依赖/阻塞、attempts 与 stale 标记；按 `r` 手动刷新，再等待 2s 轮询更新。
+   3. 切换会话核对旧看板清除；关闭 flag 或把 goal 文件改坏，核对 disabled/error、路径与重试提示，且不显示 task 正文。

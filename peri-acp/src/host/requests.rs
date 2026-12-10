@@ -18,6 +18,7 @@ use crate::host::connection::ConnectionFacts;
 pub(crate) mod acp_mcp;
 pub(crate) mod config_options;
 mod cron;
+mod kanban;
 pub(crate) mod mcp_control;
 mod mcp_oauth;
 mod plugin;

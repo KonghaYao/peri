@@ -1641,3 +1641,26 @@ mermaid-open-scope = 分组 { $label } · 已确认 { $count } 条语句
 mermaid-unsupported = 图未内联绘制：{ $reason }。源码可在图详情查看。
 mermaid-open-diagram = 查看图
 mermaid-detail-copied = 已复制图源码。
+
+# ---- Kanban 面板 ----
+
+panel-title-kanban = 看板
+panel-desc-kanban = 工作区目标看板
+panel-kanban-loading = 正在加载工作区看板…
+panel-kanban-empty = 当前工作区看板没有目标
+panel-kanban-empty-hint = 在 coordinator 模式下用 Kanban 工具创建目标
+panel-kanban-disabled = 当前会话未启用 Kanban
+panel-kanban-disabled-hint = 启用 kanban-v1 后新建会话
+panel-kanban-error = 看板不可用：{ $message }
+panel-kanban-error-path =   位置 { $path }
+panel-kanban-retry-hint = 按 r 重试
+panel-kanban-refresh-hint = 按 r 刷新
+panel-kanban-goal-header = { $title }  [{ $status } · { $priority } · { $updated }]
+panel-kanban-task-header = { $title }  [{ $status } · { $priority }]
+panel-kanban-task-meta = id { $id } · 执行者 { $assignee } · 依赖 { $depends } · 尝试 { $attempts }
+panel-kanban-task-blocked = 阻塞于 { $blocked }
+panel-kanban-task-stale = 分派引用已失效
+panel-kanban-item = { $mark } { $text }
+panel-kanban-decode-error = 看板快照格式错误：{ $message }
+panel-kanban-no-client = ACP 客户端不可用
+panel-kanban-no-session = 当前没有活跃会话

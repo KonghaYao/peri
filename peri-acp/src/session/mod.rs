@@ -29,8 +29,8 @@ pub mod state_builders;
 pub use peri_agent::session::async_router::AsyncRouter;
 
 pub(crate) use frozen::{
-    build_collected_sections, build_collected_sections_for_plan, derived_prompt_template,
-    policy_from_settings, prepare_derived_environment,
+    build_collected_sections, build_collected_sections_for_plan, coordinator_beta_enabled,
+    derived_prompt_template, policy_from_settings, prepare_derived_environment,
 };
 pub use retry_events::RetryEventForwarder;
 

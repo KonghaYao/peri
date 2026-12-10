@@ -215,6 +215,8 @@ pub struct SessionContext {
     pub cancel: AgentCancellationToken,
     pub broker: Arc<dyn UserInteractionBroker>,
     pub permission_mode: Arc<peri_acp_types::permission::SharedPermissionMode>,
+    /// 会话级 Coordinator 模式（命令拦截、stage 装配与 ToolSearch 抑制共用）。
+    pub coordinator_mode: Arc<peri_acp_types::coordinator::CoordinatorMode>,
 
     // ── infra: session-level infrastructure（原 session_manager/pool 端口化）─
     /// 会话定位端口（ACP `SessionManager` 实现；None = print mode / 无 session）。

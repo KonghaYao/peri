@@ -379,3 +379,147 @@ fn legacy_switches_freeze_to_their_owner_and_conflicts_only_narrow() {
         }
     }
 }
+
+/// `kanban-v1` 冻结策略：开启时 Todo 下线、Kanban/Coordinator 上链；关闭时反之。
+/// 同一份冻结值还必须能被会话发布点投影到 `CoordinatorMode.beta_enabled`。
+#[tokio::test]
+async fn kanban_beta_flag_freezes_middleware_switches() {
+    use peri_acp_types::beta_flags::{BetaFlagOrigin, BetaFlagValue, BetaFlags, KANBAN_V1};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cwd = tmp.path().to_str().unwrap().to_string();
+    let session_resources =
+        peri_agent::resources::open_session_resources_with(Some(tmp.path().join("threads.db")))
+            .await
+            .unwrap();
+    let mut peri_config = PeriConfig::default();
+    peri_config.config.active_alias = "sonnet".to_string();
+    peri_config.config.providers = vec![crate::session::tests::make_provider_config("a", "gpt-4o")];
+    peri_config.config.profiles = Profiles {
+        sonnet: ProfileConfig {
+            provider: "a".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let provider = LlmProvider::from_config(&peri_config).unwrap();
+    let config = Arc::new(peri_config);
+    let mgr = SessionManager::new(
+        session_resources,
+        provider,
+        Arc::clone(&config),
+        SharedPermissionMode::new(PermissionMode::Bypass),
+        None,
+        None,
+        None,
+        None,
+        Arc::new(peri_middlewares::host_ports::AgentCatalogProvider::new()),
+        Vec::new(),
+    );
+
+    let flags = |enabled: bool| {
+        BetaFlags::from_values([(
+            KANBAN_V1.to_string(),
+            BetaFlagValue {
+                enabled,
+                origin: BetaFlagOrigin::Global,
+            },
+        )])
+    };
+    let build = |enabled: bool| {
+        mgr.build_frozen_data_with_deployment_closure(
+            &config,
+            &cwd,
+            None,
+            &flags(enabled),
+            HashMap::new(),
+            &[],
+            &Default::default(),
+            &Default::default(),
+        )
+    };
+
+    let off = build(false);
+    let disabled = &off.meta_harness().disabled_middlewares;
+    assert!(disabled.contains("KanbanMiddleware"), "{disabled:?}");
+    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
+    assert!(!disabled.contains("TodoMiddleware"), "{disabled:?}");
+    assert!(!crate::session::coordinator_beta_enabled(&off));
+
+    let on = build(true);
+    let disabled = &on.meta_harness().disabled_middlewares;
+    assert!(!disabled.contains("KanbanMiddleware"), "{disabled:?}");
+    assert!(!disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
+    assert!(disabled.contains("TodoMiddleware"), "{disabled:?}");
+    assert!(crate::session::coordinator_beta_enabled(&on));
+
+    // MetaHarness 显式关闭优先：flag 开启也不得把 Coordinator 拉回链上，
+    // 且命令面必须同步关闭（不允许“命令可用但中间件不在链上”）。
+    let mut explicit_config = (*config).clone();
+    explicit_config.config.meta_harness = Some(mh_cfg(&[("CoordinatorMiddleware", false)]));
+    let explicit_config = Arc::new(explicit_config);
+    let explicitly_closed = mgr.build_frozen_data_with_deployment_closure(
+        &explicit_config,
+        &cwd,
+        None,
+        &flags(true),
+        HashMap::new(),
+        &[],
+        &Default::default(),
+        &Default::default(),
+    );
+    let disabled = &explicitly_closed.meta_harness().disabled_middlewares;
+    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
+    assert!(!disabled.contains("KanbanMiddleware"), "{disabled:?}");
+    assert!(disabled.contains("TodoMiddleware"), "{disabled:?}");
+    let beta = crate::session::coordinator_beta_enabled(&explicitly_closed);
+    assert!(!beta, "显式关闭的槽位必须让命令面同步关闭");
+
+    // `/coordinator` 使用同一 beta 值：不可启用、返回 kanban_disabled。
+    use std::any::{Any, TypeId};
+    use peri_acp_types::command::{CommandContext, CommandHandler, CommandOutcome, DependencyBag};
+    use peri_acp_types::coordinator::CoordinatorMode;
+
+    let mode = Arc::new(CoordinatorMode::new(beta));
+    let mut deps = DependencyBag::new();
+    deps.insert(
+        TypeId::of::<Arc<CoordinatorMode>>(),
+        Arc::new(Arc::clone(&mode)) as Arc<dyn Any + Send + Sync>,
+    );
+    let ctx = CommandContext::new(
+        "explicit-close".to_string(),
+        Vec::new(),
+        cwd.clone(),
+        Arc::new(NoopEventSink),
+        tokio_util::sync::CancellationToken::new(),
+        deps,
+    );
+    let outcome = CommandHandler::execute(
+        &crate::session::command::coordinator::CoordinatorCommand,
+        ctx,
+    )
+    .await;
+    let CommandOutcome::Done(result) = outcome else {
+        panic!("/coordinator 应返回 Done 反馈");
+    };
+    let feedback = result.feedback.expect("应携带错误反馈");
+    assert_eq!(feedback.level, peri_acp_types::command::FeedbackLevel::Error);
+    assert!(feedback.message.contains("kanban_disabled"));
+    assert!(!mode.is_active(), "不可用时不得改变模式");
+}
+
+struct NoopEventSink;
+
+#[async_trait::async_trait]
+impl peri_acp_types::event::EventSink for NoopEventSink {
+    async fn push_event(
+        &self,
+        _session_id: &str,
+        _event: &peri_acp_types::event::ExecutorEvent,
+        _context_window: u32,
+    ) -> Result<(), peri_acp_types::event::EventSinkError> {
+        Ok(())
+    }
+
+    async fn push_done(&self, _session_id: &str, _stop_reason: &str, _request_id: Option<&str>) {}
+}

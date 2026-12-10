@@ -42,11 +42,14 @@ AskUser 和权限请求的面板、弹窗与消息行共享同一个 owner。回
 
 支持 Program Resume 的终端可通过 OSC 7577 记住当前会话。TUI 启动时取走令牌，stdout 为 TTY 时按活动会话上报恢复命令；显式正常退出清除记录。终端恢复命令仍需经过通常的会话进入检查。[终端上报实现](../../peri-tui/src/kit/program_resume.rs)
 
+工作区级 Kanban 通过 `kanban/snapshot` 只读请求与 2s 轮询投影到面板；`peri/kanban`/`peri/coordinator` 事件是后续目标。契约见 [34](34-coordinator-kanban.md)。
+
 ## 本章专题
 
 - [51 对话工作台](51-tui-chat-workbench.md)
 - [52 面板与交互](52-tui-panels.md)
 - [53 流式 Markdown](53-tui-streaming-markdown.md)
 - [54 子 Agent 活动](54-tui-subagent-activity.md)
+- [34 Coordinator 模式与 Kanban](34-coordinator-kanban.md)（看板面板已落地）
 
 [返回设计目录](README.md)

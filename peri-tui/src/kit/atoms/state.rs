@@ -18,6 +18,7 @@ pub(crate) use transcript::{TRANSCRIPT_PUBLICATION, TranscriptPublication};
 
 use super::mcp;
 
+use crate::kit::kanban_snapshot::KanbanPanelState;
 use crate::kit::tui_render_unit::{FoldKey, FoldState, TuiRenderUnit};
 use crate::kit::workflow_snapshot::WorkflowSnapshot;
 use chrono::{DateTime, Utc};
@@ -662,6 +663,8 @@ pub static ACP_CLIENT_HANDLE: OnceLock<std::sync::Arc<crate::acp_client::client:
 /// LcRegistry 本体存于 thread_local!（FluentBundle !Send，无法进 static）。
 pub static LANG_VERSION: AtomStatic<u64> = AtomStatic::new(|| 0);
 pub static WORKFLOW_SNAPSHOT: AtomStatic<Option<WorkflowSnapshot>> = AtomStatic::new(|| None);
+/// 工作区 Kanban 只读投影；`Loading` 是面板打开/会话切换后的初始值。
+pub static KANBAN_PANEL: AtomStatic<KanbanPanelState> = AtomStatic::new(KanbanPanelState::default);
 
 /// ACP 服务器下发的可用 slash 命令投影列表（含 skills）。
 /// 由 kit notifier 在收到 `SessionUpdate::AvailableCommandsUpdate` 后写入：

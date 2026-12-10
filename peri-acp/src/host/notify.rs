@@ -321,6 +321,17 @@ pub(crate) async fn send_config_option_update(
     .await;
 }
 
+/// 命令投影的部署/会话过滤：stdio 隐藏 rewind/clear；`core:coordinator` 跟随
+/// 会话冻结的可用值（`kanban-v1` + 槽位关闭集）。命令本身始终注册。
+fn command_visible(
+    fullname: &str,
+    stdio_command_filter: bool,
+    coordinator_beta_enabled: bool,
+) -> bool {
+    !(stdio_command_filter && matches!(fullname, "core:rewind" | "core:clear"))
+        && (coordinator_beta_enabled || fullname != "core:coordinator")
+}
+
 /// Push an `AvailableCommandsUpdate` notification for the given session.
 ///
 /// Phase 6 A4 起投影数据源 = 注册表 `snapshot()`（本地 skills（C1）/ ui
@@ -333,6 +344,7 @@ pub(crate) async fn send_available_commands_update(
     caps: &PeriCaps,
     command_registry: Option<Arc<CommandRegistry>>,
     stdio_command_filter: bool,
+    coordinator_beta_enabled: bool,
 ) {
     if session_id.is_empty() {
         return;
@@ -346,13 +358,13 @@ pub(crate) async fn send_available_commands_update(
     };
     // stdio 部署过滤 rewind/clear（IDE 客户端自管理）：命令列表/补全不显示。
     // 仅 stdio_command_filter 为 true 时生效，其余命令与 TUI 完全一致。
+    // `core:coordinator` 按会话冻结的可用值过滤（命令始终注册，投影才门控）。
     let filtered_snapshot = |reg: &CommandRegistry| {
         let entries: Vec<Arc<RouteEntry>> = reg
             .snapshot()
             .into_iter()
             .filter(|e| {
-                !(stdio_command_filter
-                    && matches!(e.fullname.as_str(), "core:rewind" | "core:clear"))
+                command_visible(&e.fullname, stdio_command_filter, coordinator_beta_enabled)
             })
             .collect();
         entries
@@ -387,9 +399,7 @@ pub(crate) async fn send_available_commands_update(
             let entries: Vec<Arc<RouteEntry>> = reg
                 .snapshot()
                 .into_iter()
-                .filter(|e| {
-                    !(stdio_filter && matches!(e.fullname.as_str(), "core:rewind" | "core:clear"))
-                })
+                .filter(|e| command_visible(&e.fullname, stdio_filter, coordinator_beta_enabled))
                 .collect();
             let update = commands::build_available_commands_update(&entries, &caps);
             let update_value =
@@ -478,3 +488,33 @@ pub(crate) async fn send_session_info_update_with_title(
         .await;
 }
 // test
+
+#[cfg(test)]
+mod tests {
+    use super::command_visible;
+
+    #[test]
+    fn coordinator_command_projection_follows_beta_flag() {
+        assert!(
+            !command_visible("core:coordinator", false, false),
+            "flag 关闭时命令投影必须过滤 core:coordinator"
+        );
+        assert!(
+            command_visible("core:coordinator", false, true),
+            "flag 开启时命令投影保留 core:coordinator"
+        );
+        assert!(
+            command_visible("core:coordinator", true, true),
+            "stdio 过滤不隐藏 flag 已开启的 coordinator"
+        );
+    }
+
+    #[test]
+    fn stdio_filter_only_hides_rewind_and_clear() {
+        for hidden in ["core:rewind", "core:clear"] {
+            assert!(!command_visible(hidden, true, false));
+        }
+        assert!(command_visible("core:compact", true, false));
+        assert!(command_visible("core:rewind", false, false));
+    }
+}

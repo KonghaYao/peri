@@ -185,6 +185,8 @@ pub async fn execute_command(
         cancel_token.clone(),
         // 扩展依赖接口注册表（本步空表；旧字段迁移归消费方适配任务，
         // 迁移前以 deps/dep::<T>() 形态按接口注入）。
+        // `/coordinator` 不走 RPC 注入：handler 缺少 CoordinatorMode 时显式返回
+        // `kanban_disabled`（fail-closed），不伪造无会话状态的开关。
         peri_acp_types::command::DependencyBag::new(),
     );
     // L5：compact 配置由装配点预填（env overrides 每轮重新应用）

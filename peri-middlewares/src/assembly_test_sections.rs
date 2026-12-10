@@ -295,6 +295,9 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
                 cancel: Default::default(),
                 broker: Arc::new(FakeBroker),
                 permission_mode: SharedPermissionMode::new(PermissionMode::Default),
+                coordinator_mode: Arc::new(peri_acp_types::coordinator::CoordinatorMode::new(
+                    false,
+                )),
                 plugin_skill_roots: vec![],
                 plugin_loaded: vec![],
                 hook_groups: vec![],

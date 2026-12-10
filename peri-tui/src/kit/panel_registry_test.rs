@@ -418,7 +418,22 @@ const ALL_PANEL_KINDS: &[PanelKind] = &[
     PanelKind::Goal,
     PanelKind::HistoryDetail,
     PanelKind::MermaidDiagram,
+    PanelKind::Kanban,
 ];
+
+#[test]
+fn test_kanban_panel_registered_session_tools() {
+    let meta = super::meta(PanelKind::Kanban).expect("Kanban 必须注册");
+    assert_eq!(meta.shortcut_letter, 'b');
+    assert_eq!(super::from_shortcut('b'), Some(PanelKind::Kanban));
+    assert_eq!(meta.slash_command, "kanban");
+    assert_eq!(meta.mutex_group, MutexGroup::Tools);
+    assert_eq!(meta.scope, PanelScope::Session);
+    assert_eq!(meta.layout.width, PanelSize::Length(80));
+    assert_eq!(meta.layout.height, PanelSize::Length(20));
+    assert!(!super::panel_title(PanelKind::Kanban).trim().is_empty());
+    assert!(!super::panel_description(PanelKind::Kanban).is_empty());
+}
 
 /// 编译期断言：MutexGroup 实现了 PartialEq（测试需要）。
 #[test]

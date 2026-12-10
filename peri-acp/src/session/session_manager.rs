@@ -43,6 +43,9 @@ pub struct AcpSession {
     pub model_alias: String,
     /// 每会话独立的权限模式
     pub permission_mode: Arc<SharedPermissionMode>,
+    /// 每会话独立的 Coordinator 模式（内存态；`beta_enabled` 来自冻结 flag +
+    /// 显式槽位关闭集）
+    pub coordinator_mode: Arc<peri_acp_types::coordinator::CoordinatorMode>,
     /// 运行时 agent 实例（根 agent + 子 agent）
     pub active_agents: HashMap<ThreadId, AgentRuntime>,
     /// Goal steering 状态（session 级，跨 prompt 共享）
@@ -520,6 +523,25 @@ impl SessionManager {
         session_id: &str,
     ) -> Option<dashmap::mapref::one::Ref<'_, String, AcpSession>> {
         self.inner.sessions.get(session_id)
+    }
+
+    /// 会话级 Coordinator 模式句柄（命令、命令投影与 stage 装配共用同一份）。
+    pub fn coordinator_mode_for(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<peri_acp_types::coordinator::CoordinatorMode>> {
+        self.inner
+            .sessions
+            .get(session_id)
+            .map(|session| Arc::clone(&session.coordinator_mode))
+    }
+
+    /// 用会话冻结值初始化模式：`kanban-v1` 开启且两槽未被显式关闭时可用。
+    /// 只在会话发布点调用。
+    pub(crate) fn set_coordinator_beta_enabled(&self, session_id: &str, enabled: bool) {
+        if let Some(session) = self.inner.sessions.get(session_id) {
+            session.coordinator_mode.set_beta_enabled(enabled);
+        }
     }
 
     pub fn get_session_mut(

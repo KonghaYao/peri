@@ -42,10 +42,22 @@ fn test_registry_ids_are_unique_kebab_case() {
 #[test]
 fn test_removed_full_async_tools_is_not_registered() {
     assert!(
-        BETA_FLAGS.is_empty(),
-        "当前不应再声明 ACP beta flag：{BETA_FLAGS:?}"
+        BETA_FLAGS.iter().all(|flag| flag.id != "full-async-tools"),
+        "full-async-tools 不应再出现在注册表：{BETA_FLAGS:?}"
     );
     assert!(crate::beta_flags::find("full-async-tools").is_none());
+}
+
+/// `kanban-v1` 已注册且默认关闭：注册不等于默认装配。
+#[test]
+fn test_kanban_v1_registered_disabled_by_default() {
+    let flag = crate::beta_flags::find("kanban-v1").expect("kanban-v1 必须注册");
+    assert_eq!(flag.id, "kanban-v1");
+    assert!(!flag.description.trim().is_empty());
+    assert!(
+        !BetaFlags::default().is_enabled("kanban-v1"),
+        "默认投影必须关闭 kanban-v1"
+    );
 }
 
 /// 查找未命中。

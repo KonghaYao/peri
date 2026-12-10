@@ -506,6 +506,10 @@ pub(crate) async fn new_session_from_prepared(
         &cwd,
         environment.as_ref().map(|env| env.task_manager()),
     );
+    cfg.session_manager.set_coordinator_beta_enabled(
+        &session_id,
+        crate::session::coordinator_beta_enabled(&frozen_data),
+    );
 
     // Create session-scoped workflow runtime at session/new (GAP-05: inject frozen data)。
     // P5：关闭集命中 workflow 时不创建运行时、不绑定、不启动消费者（实例也不会 spawn）。
@@ -648,6 +652,9 @@ pub(crate) async fn after_new_response(
         &peri_caps,
         cfg.session_manager.command_registry_for(session_id),
         cfg.stdio_command_filter,
+        cfg.session_manager
+            .coordinator_mode_for(session_id)
+            .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
     prewarm_session_mcp_discovery(cfg, session_id);
@@ -862,6 +869,10 @@ pub(crate) async fn handle_fork(
         cwd,
         environment.as_ref().map(|env| env.task_manager()),
     );
+    cfg.session_manager.set_coordinator_beta_enabled(
+        &new_session_id,
+        crate::session::coordinator_beta_enabled(&frozen_data),
+    );
     let caps = cfg.session_manager.ensure_session_caps(&new_session_id);
     // P5：关闭集命中 workflow 时不创建运行时、不绑定、不启动消费者（实例也不会 spawn）。
     let workflow_chain = if workflow_face_closed(&frozen_data) {
@@ -950,6 +961,9 @@ pub(crate) async fn handle_fork(
         &caps,
         cfg.session_manager.command_registry_for(&new_session_id),
         cfg.stdio_command_filter,
+        cfg.session_manager
+            .coordinator_mode_for(&new_session_id)
+            .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
     prewarm_session_mcp_discovery(cfg, &new_session_id);

@@ -23,6 +23,7 @@
 pub mod agents_md;
 pub mod assembly;
 mod completion_reminder;
+pub mod coordinator;
 pub mod goal;
 /// 装配注入端口实现（3.0 批 2 波 2：`PluginManager` / `AgentCatalogProvider`）。
 pub mod host_ports;
@@ -35,6 +36,8 @@ pub mod hitl;
 pub mod hooks;
 /// 交互归属铸造规则（审批 / 提问共用的单一权威）。
 pub(crate) mod interaction_owner;
+/// 工作区 Kanban 三级任务板（goal → task → item）与 `Kanban` direct 工具。
+pub mod kanban;
 pub mod mcp;
 pub mod middleware;
 pub mod permission;
@@ -69,9 +72,11 @@ pub use ask_user::{
 };
 pub use at_mention::AtMentionMiddleware;
 pub use attribution::GitAttributionMiddleware;
+pub use coordinator::CoordinatorMiddleware;
 pub use default_system_prompt::{DefaultSystemPromptMiddleware, LangMiddleware};
 pub use goal::GoalMiddleware;
 pub use hitl::HumanInTheLoopMiddleware;
+pub use kanban::{KanbanMiddleware, KanbanStore, KanbanTool};
 pub use middleware::image::ImageMiddleware;
 pub use peri_acp_types::agents::AgentOverrides;
 pub use permission::{

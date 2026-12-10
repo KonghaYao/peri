@@ -2,8 +2,8 @@
 //!
 //! 设计单一事实源：`docs/design/05-beta-flags.md`。flag **存在性**的唯一权威是本模块
 //! 的 [`BETA_FLAGS`]（与 MetaHarness 常量表同址，集中声明）：settings 校验、装配方
-//! 与 TUI 都从本表取值，消费方**不写字符串字面量**。当前注册表为空：首个 flag
-//! `full-async-tools` 已转正为 Agent 常态语义并删除条目；新增 flag 仍按本契约接入。
+//! 与 TUI 都从本表取值，消费方**不写字符串字面量**。当前注册 `kanban-v1`（默认关闭）；
+//! 已转正的 `full-async-tools` 不再保留条目，新增 flag 仍按本契约接入。
 //!
 //! 边界（设计 §定位）：
 //! - flag 不是通用配置：常态能力参数用各自领域的 typed 字段表达；
@@ -30,11 +30,17 @@ pub struct BetaFlag {
     pub description: &'static str,
 }
 
+/// `kanban-v1`：工作区 Kanban 看板与 coordinator 模式。
+pub const KANBAN_V1: &str = "kanban-v1";
+
 /// Beta flag 清单（顺序即 TUI 面板区块顺序，发布后保持稳定）。
 ///
-/// 当前没有 ACP beta flag：`full-async-tools` 已转正为 Agent 的常态语义并删除条目。
-/// 注册表保留为空清单，TUI 不渲染空区块；新增 flag 时在此按发布顺序追加。
-pub const BETA_FLAGS: &[BetaFlag] = &[];
+/// `kanban-v1` 默认关闭：开启后 Kanban 替换 TodoWrite，并启用 coordinator 看板事件。
+/// 注册表只为 flag 提供身份；装配方按冻结值消费，不在此处解释能力语义。
+pub const BETA_FLAGS: &[BetaFlag] = &[BetaFlag {
+    id: KANBAN_V1,
+    description: "Workspace kanban board (goal -> task -> item) for coordinator mode.",
+}];
 
 /// 按 id 查注册表条目；未命中返回 `None`（未知 id 不是错误，按未覆盖处理）。
 pub fn find(id: &str) -> Option<&'static BetaFlag> {

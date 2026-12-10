@@ -616,6 +616,11 @@ pub(super) async fn run_prompt_attempt(
     let session_mcp_catalog = mcp_pool.as_ref().and_then(|pool| {
         Arc::clone(pool).catalog_source_with_broker(&session_id, Arc::clone(&broker))
     });
+    // 会话级模式句柄（与命令拦截、命令投影和 stage 装配共用同一 `Arc`）。
+    // 无会话记录（print/测试）时保守落一个关闭态实例，不伪造可用模式。
+    let coordinator_mode = session_manager
+        .coordinator_mode_for(&session_id)
+        .unwrap_or_else(|| Arc::new(peri_acp_types::coordinator::CoordinatorMode::new(false)));
 
     let ctx = executor::SessionContext {
         cwd,
@@ -636,6 +641,7 @@ pub(super) async fn run_prompt_attempt(
         cancel,
         broker,
         permission_mode: permission_mode.clone(),
+        coordinator_mode,
         session_access: Some(Arc::new(session_manager.clone())
             as Arc<dyn peri_acp_types::session::SessionAccessPort>),
         session_resources: Some(session_resources.clone()),

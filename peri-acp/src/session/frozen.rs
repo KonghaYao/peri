@@ -127,6 +127,7 @@ impl SessionManager {
         meta_harness_state
             .disabled_middlewares
             .extend(deployment_closed.iter().cloned());
+        apply_kanban_flag_policy(&mut meta_harness_state, beta_flags);
 
         // 波 4 演进（C2）：收集结果 = 执行面能力事实驱动的段落集合
         // （`prompt_policy`）——基础段（01-06 / 07_runtime / persona）与
@@ -246,6 +247,50 @@ pub(crate) fn derived_prompt_template(
         skill_access,
     );
     crate::prompt::PromptTemplate::new(state, &sections)
+}
+
+/// `kanban-v1` 只控制默认装配：开启时关闭 Todo，关闭时下线 Kanban/Coordinator。
+///
+/// MetaHarness 的显式关闭优先：flag 开启不得把用户显式关闭的 Kanban/Coordinator
+/// 重新拉回链上；`coordinator_beta_enabled` 会据此把命令面一并关闭。
+pub(crate) fn apply_kanban_flag_policy(
+    state: &mut peri_acp_types::meta_harness::MetaHarnessState,
+    beta_flags: &peri_acp_types::beta_flags::BetaFlags,
+) {
+    use peri_acp_types::meta_harness::ChainSlot;
+
+    if beta_flags.is_enabled(peri_acp_types::beta_flags::KANBAN_V1) {
+        state
+            .disabled_middlewares
+            .insert(ChainSlot::Todo.name().to_string());
+    } else {
+        state
+            .disabled_middlewares
+            .insert(ChainSlot::Kanban.name().to_string());
+        state
+            .disabled_middlewares
+            .insert(ChainSlot::Coordinator.name().to_string());
+    }
+}
+
+/// 命令面与 handler 可用的单一判定：flag 开启且两个槽位都未被显式关闭。
+///
+/// 只看冻结后的 `disabled_middlewares`，因此不会出现「命令可用但中间件不在链上」。
+pub(crate) fn coordinator_beta_enabled(
+    frozen: &crate::session::executor::FrozenSessionData,
+) -> bool {
+    use peri_acp_types::meta_harness::ChainSlot;
+
+    if !frozen
+        .v2_frozen()
+        .beta_flags
+        .is_enabled(peri_acp_types::beta_flags::KANBAN_V1)
+    {
+        return false;
+    }
+    let disabled = &frozen.meta_harness().disabled_middlewares;
+    !disabled.contains(ChainSlot::Kanban.name())
+        && !disabled.contains(ChainSlot::Coordinator.name())
 }
 
 /// Assemble the frozen text from the same settings that admitted this workspace.

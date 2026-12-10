@@ -1646,3 +1646,26 @@ mermaid-open-scope = Group { $label } · { $count } statements confirmed
 mermaid-unsupported = Diagram is not drawn inline: { $reason }. Source is in the diagram view.
 mermaid-open-diagram = View diagram
 mermaid-detail-copied = Diagram source copied.
+
+# ---- Kanban panel ----
+
+panel-title-kanban = Kanban
+panel-desc-kanban = Workspace goal board
+panel-kanban-loading = Loading workspace board…
+panel-kanban-empty = No goals on this workspace board
+panel-kanban-empty-hint = Create one with the Kanban tool in coordinator mode
+panel-kanban-disabled = Kanban is disabled for this session
+panel-kanban-disabled-hint = Enable kanban-v1 and start a new session
+panel-kanban-error = Board unavailable: { $message }
+panel-kanban-error-path =   at { $path }
+panel-kanban-retry-hint = Press r to retry
+panel-kanban-refresh-hint = Press r to refresh
+panel-kanban-goal-header = { $title }  [{ $status } · { $priority } · { $updated }]
+panel-kanban-task-header = { $title }  [{ $status } · { $priority }]
+panel-kanban-task-meta = id { $id } · assignee { $assignee } · depends { $depends } · attempts { $attempts }
+panel-kanban-task-blocked = blocked by { $blocked }
+panel-kanban-task-stale = stale dispatch reference
+panel-kanban-item = { $mark } { $text }
+panel-kanban-decode-error = Invalid board snapshot: { $message }
+panel-kanban-no-client = ACP client unavailable
+panel-kanban-no-session = No active session

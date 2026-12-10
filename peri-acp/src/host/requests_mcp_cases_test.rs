@@ -375,6 +375,7 @@ async fn test_available_commands_update_callbacks_do_not_hold_strong_refs() {
         &PeriCaps::all_enabled(),
         Some(command_registry), // 唯一强引用移入函数，返回后即释放
         false,
+        true,
     )
     .await;
 

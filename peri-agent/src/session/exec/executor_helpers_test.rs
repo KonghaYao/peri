@@ -164,6 +164,7 @@ fn make_intercept_request<'a>(
         cwd: "/tmp",
         session_id,
         cancel,
+        coordinator_mode: None,
         session_resources: None,
         thread_id: None,
         frozen_claude_md: None,

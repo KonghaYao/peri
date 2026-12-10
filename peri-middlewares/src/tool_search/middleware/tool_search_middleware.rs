@@ -16,6 +16,8 @@ pub struct ToolSearchMiddleware {
     pub(super) cached_contribution: Arc<StdRwLock<Option<String>>>,
     /// 当前索引绑定的 deferred snapshot 指纹。
     pub(super) deferred_fingerprint: Arc<StdRwLock<Option<String>>>,
+    /// Coordinator 模式抑制门：true 时不重建索引、不替换元工具、不产生贡献。
+    pub(super) suppressed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Debug for ToolSearchMiddleware {
@@ -37,7 +39,19 @@ impl ToolSearchMiddleware {
             shared_tools,
             cached_contribution: Arc::new(StdRwLock::new(None)),
             deferred_fingerprint: Arc::new(StdRwLock::new(None)),
+            suppressed: None,
         }
+    }
+
+    /// 注入 Coordinator 抑制门：激活时 deferred 索引与提示词贡献都为空。
+    #[must_use]
+    pub fn with_suppressed(mut self, suppressed: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.suppressed = Some(suppressed);
+        self
+    }
+
+    fn is_suppressed(&self) -> bool {
+        self.suppressed.as_ref().is_some_and(|check| check())
     }
 
     pub(super) fn deferred_fingerprint(tools: &[Arc<dyn BaseTool>]) -> String {
@@ -54,6 +68,19 @@ impl ToolSearchMiddleware {
         &self,
         state: &mut dyn hook_state::CatalogState,
     ) -> AgentResult<()> {
+        if self.is_suppressed() {
+            // 清空缓存并让下一次未抑制的 turn 强制重建：只清贡献而保留指纹会
+            // 让恢复后的 turn 误判“索引已是最新”而永久丢失贡献。
+            *self
+                .cached_contribution
+                .write()
+                .expect("frozen prompt contribution must not expose an interrupted cache update") =
+                None;
+            *self.deferred_fingerprint.write().expect(
+                "deferred tool catalog fingerprint must remain consistent with its cache",
+            ) = None;
+            return Ok(());
+        }
         // 优先读取 v2 每 turn 本地工具视图（stage_builder 构建，含当前链全部
         // 工具）；无本地视图时回退宿主级 shared_tools（v1 / 测试路径）。
         //
@@ -164,6 +191,9 @@ impl Middleware for ToolSearchMiddleware {
     }
 
     fn prompt_contribution(&self) -> Option<String> {
+        if self.is_suppressed() {
+            return None;
+        }
         self.cached_contribution
             .read()
             .expect("frozen prompt contribution must not expose an interrupted cache update")

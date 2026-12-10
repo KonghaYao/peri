@@ -4,8 +4,8 @@ use peri_agent::session::factory::AssemblyError;
 use super::{
     default_requires_approval, hooks, mcp, preparation, prompt, AgentEventHandler, Arc,
     AssemblyContext, AtMentionMiddleware, BaseMessage, BaseTool, ChainAssembly, ChainSlot,
-    DefaultSystemPromptMiddleware, GitAttributionMiddleware, GoalMiddleware,
-    HumanInTheLoopMiddleware, ImageMiddleware, LangMiddleware, MiddlewareChain,
+    CoordinatorMiddleware, DefaultSystemPromptMiddleware, GitAttributionMiddleware, GoalMiddleware,
+    HumanInTheLoopMiddleware, ImageMiddleware, KanbanMiddleware, LangMiddleware, MiddlewareChain,
     MiddlewareChainAssembler, PermissionMiddleware, PluginMiddleware, RwLock, SubAgentMiddleware,
     SubAgentMiddlewarePort, TodoMiddleware, ToolSearchMiddleware,
 };
@@ -305,16 +305,20 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                 }
                 // ToolSearch 中间件
                 ChainSlot::ToolSearch => {
-                    chain.add(Box::new(ToolSearchMiddleware::new(
-                        Arc::clone(
-                            tool_search_index_concrete
-                                .as_ref()
-                                .expect("selected ToolSearch slot resolved its index"),
-                        ),
-                        Arc::clone(shared_tools),
-                    )));
+                    let coordinator_mode = Arc::clone(&ctx.coordinator_mode);
+                    chain.add(Box::new(
+                        ToolSearchMiddleware::new(
+                            Arc::clone(
+                                tool_search_index_concrete
+                                    .as_ref()
+                                    .expect("selected ToolSearch slot resolved its index"),
+                            ),
+                            Arc::clone(shared_tools),
+                        )
+                        .with_suppressed(Arc::new(move || coordinator_mode.is_active())),
+                    ));
                 }
-                // ── 第七组：Goal（辅助诊断；Goal 链最后） ──
+                // ── 第七组：Goal（辅助诊断） ──
                 // MetaHarness：Goal 关闭 → 即使运行条件满足也不构造。
                 ChainSlot::Goal => {
                     // goal active 时注入递增紧迫感 steering + 设 block_continue 让 agent 自驱续跑
@@ -323,6 +327,17 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                             GoalMiddleware::new(Arc::clone(controller), auxiliary_model.clone());
                         chain.add(Box::new(goal_mw));
                     }
+                }
+                // ── 第八组：工作区 Kanban + Coordinator（链末过滤） ──
+                // 两槽由 `kanban-v1` 冻结值开关；Coordinator 必须最后装配，
+                // 才能看到 ToolSearch / SubAgent 等上游完成后的最终工具视图。
+                ChainSlot::Kanban => {
+                    chain.add(Box::new(KanbanMiddleware::new()));
+                }
+                ChainSlot::Coordinator => {
+                    chain.add(Box::new(CoordinatorMiddleware::new(Arc::clone(
+                        &ctx.coordinator_mode,
+                    ))));
                 }
             }
         }

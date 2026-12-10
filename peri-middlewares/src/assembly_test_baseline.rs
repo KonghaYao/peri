@@ -14,7 +14,7 @@ use peri_acp_types::workflow::AgentExecutor as _;
 
 // ── 契约用例 ─────────────────────────────────────────────────────────────────
 
-/// 蓝本槽位顺序 = 行为契约（7 组 17 槽，禁止重排；波 4 演进 C2 新增
+/// 蓝本槽位顺序 = 行为契约（8 组 19 槽，禁止重排；波 4 演进 C2 新增
 /// DefaultSystemPrompt / Lang 于第一组首位——渲染排序不依赖链序，契约 2）。
 ///
 /// v4-part-2 W3（A7/A14）：`Web` / `Artifact` 两槽位随 `WebMiddleware` /
@@ -67,9 +67,12 @@ fn blueprint_sequence_is_canonical() {
             "ToolSearch",
             // 第七组：Goal（Goal 在链最后）
             "Goal",
+            // 第八组：工作区 Kanban + Coordinator（Coordinator 必须在链末过滤工具视图）
+            "Kanban",
+            "Coordinator",
         ]
     );
-    assert_eq!(slots.len(), 17, "蓝本槽位恰 17 个");
+    assert_eq!(slots.len(), 19, "蓝本槽位恰 19 个");
 }
 
 fn slot_name(slot: &ChainSlot) -> &'static str {
@@ -91,6 +94,8 @@ fn slot_name(slot: &ChainSlot) -> &'static str {
         ChainSlot::Mcp => "Mcp",
         ChainSlot::ToolSearch => "ToolSearch",
         ChainSlot::Goal => "Goal",
+        ChainSlot::Kanban => "Kanban",
+        ChainSlot::Coordinator => "Coordinator",
     }
 }
 
@@ -116,6 +121,42 @@ fn default_config_produces_canonical_chain() {
             "SubAgentMiddleware",
             "ToolSearch",
         ]
+    );
+}
+
+/// `kanban-v1` 开启的装配面：Todo 关闭，Kanban 提供 direct 工具，Coordinator 在链末。
+#[test]
+fn kanban_flag_enabled_assembles_board_and_coordinator() {
+    let mut ctx = super::base_context();
+    ctx.meta_harness_disabled.remove("KanbanMiddleware");
+    ctx.meta_harness_disabled.remove("CoordinatorMiddleware");
+    ctx.meta_harness_disabled
+        .insert("TodoMiddleware".to_string());
+
+    let names = super::assemble_names(&ctx);
+    assert!(
+        !names.iter().any(|name| name == "TodoMiddleware"),
+        "flag 开启时 Todo 必须下线: {names:?}"
+    );
+    assert_eq!(
+        names.get(names.len().saturating_sub(2)..),
+        Some(
+            &[
+                "KanbanMiddleware".to_string(),
+                "CoordinatorMiddleware".to_string()
+            ][..]
+        ),
+        "Kanban 之后必须紧跟链末 Coordinator: {names:?}"
+    );
+
+    let tools = super::assemble_tool_names(&ctx);
+    assert!(
+        tools.iter().any(|name| name == "Kanban"),
+        "Kanban 槽位必须提供 direct 工具: {tools:?}"
+    );
+    assert!(
+        tools.iter().any(|name| name == "Agent"),
+        "Coordinator 模式依赖 Agent 分派工具: {tools:?}"
     );
 }
 

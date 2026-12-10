@@ -629,6 +629,8 @@ fn middleware_tool_names_match_static_tool_sets() {
             // ToolSearch（关闭键与搜索工具同名；一个词两层身份）
             "ToolSearch",
             "ToolInvoke",
+            // KanbanMiddleware（工作区看板 direct 工具）
+            "Kanban",
             // GoalMiddleware
             "goal",
             // McpMiddleware（静态部分）

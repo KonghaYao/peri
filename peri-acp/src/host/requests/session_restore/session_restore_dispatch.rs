@@ -241,6 +241,14 @@ pub(super) async fn prepare_existing_with_context(
             &cwd,
             environment.as_ref().map(|env| env.task_manager()),
         );
+        local.session_manager.set_coordinator_beta_enabled(
+            id,
+            crate::session::coordinator_beta_enabled(
+                frozen
+                    .as_ref()
+                    .expect("restored frozen snapshot is present before session publication"),
+            ),
+        );
         local.session_manager.ensure_session_caps(id);
         // W4b（F4）：workflow middleware 的构造点后移到**会话登记之后**——
         // workflow agent 与主链共用会话级 MCP skill registry，而该 registry 在
@@ -731,6 +739,9 @@ pub(crate) async fn handle_load(
         &session_caps,
         cfg.session_manager.command_registry_for(req_session_id),
         cfg.stdio_command_filter,
+        cfg.session_manager
+            .coordinator_mode_for(req_session_id)
+            .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
     // 与 session/new 同构（决策 B 扩展）：恢复会话同样预热 MCP skill
@@ -781,6 +792,9 @@ pub(crate) async fn handle_resume(
         &caps,
         cfg.session_manager.command_registry_for(req_session_id),
         cfg.stdio_command_filter,
+        cfg.session_manager
+            .coordinator_mode_for(req_session_id)
+            .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
     super::super::prewarm_session_mcp_discovery(cfg, req_session_id);

@@ -34,6 +34,8 @@ pub struct StageBuildInput {
     pub broker: Arc<dyn UserInteractionBroker>,
     /// 权限模式（SharedPermissionMode）
     pub permission_mode: Arc<peri_acp_types::permission::SharedPermissionMode>,
+    /// 会话级 Coordinator 模式（装配器注入 ToolSearch 抑制门与 CoordinatorMiddleware）
+    pub coordinator_mode: Arc<peri_acp_types::coordinator::CoordinatorMode>,
     /// 插件技能根目录
     pub plugin_skill_roots: Vec<SkillRoot>,
     /// Agent 候选目录端口（W5）：链装配点用它绑定会话级 MCP Agent registry

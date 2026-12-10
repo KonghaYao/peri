@@ -647,6 +647,9 @@ async fn serve_view_only_resume(
         &caps,
         cfg.session_manager.command_registry_for(&session_id),
         cfg.stdio_command_filter,
+        cfg.session_manager
+            .coordinator_mode_for(&session_id)
+            .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
     crate::host::requests::session_lifecycle::prewarm_session_mcp_discovery(cfg, &session_id);
@@ -696,6 +699,9 @@ async fn finish_load_response(
         &session_caps,
         cfg.session_manager.command_registry_for(session_id),
         cfg.stdio_command_filter,
+        cfg.session_manager
+            .coordinator_mode_for(session_id)
+            .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
     crate::host::requests::session_lifecycle::prewarm_session_mcp_discovery(cfg, session_id);
@@ -750,6 +756,10 @@ pub(crate) async fn handle_resume_shared(
             &caps,
             local.session_manager.command_registry_for(&prepared.id),
             local.stdio_command_filter,
+            local
+                .session_manager
+                .coordinator_mode_for(&prepared.id)
+                .is_some_and(|mode| mode.beta_enabled()),
         )
         .await;
         crate::host::requests::session_lifecycle::prewarm_session_mcp_discovery(

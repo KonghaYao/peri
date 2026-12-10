@@ -29,9 +29,11 @@ pub use workflow::{
     WorkflowAgentMiddlewareFactory,
 };
 
+use crate::coordinator::CoordinatorMiddleware;
 use crate::default_system_prompt::DefaultSystemPromptMiddleware;
 use crate::default_system_prompt::LangMiddleware;
 use crate::hitl::HumanInTheLoopMiddleware;
+use crate::kanban::KanbanMiddleware;
 use crate::middleware::TodoMiddleware;
 use crate::permission::default_requires_approval;
 use crate::permission::PermissionMiddleware;

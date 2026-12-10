@@ -101,6 +101,10 @@ fn project_session_boundary_inner(target_session_id: Option<&str>, retire_histor
     *atoms::REWIND_QUERY_ERROR.state().write() = None;
     *atoms::TODO_ITEMS.state().write() = Vec::new();
     *atoms::GOAL_SNAPSHOT.state().write() = None;
+    // 看板属于会话工作区：旧投影与轮询都不能跨会话继续。
+    *atoms::KANBAN_PANEL.state().write() = crate::kit::kanban_snapshot::KanbanPanelState::Loading;
+    crate::kit::kanban_snapshot::stop_poller();
+    panel_registry::close_panel(PanelKind::Kanban);
     // 占用展示属于会话：新会话的已保存值由 load 响应重新建立，不能沿用上一会话。
     *atoms::CONTEXT_USAGE.state().write() = None;
     panel_registry::close_panel(PanelKind::Goal);

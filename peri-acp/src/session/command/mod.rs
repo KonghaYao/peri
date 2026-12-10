@@ -21,6 +21,7 @@ use peri_acp_types::command::{ArgsSchema, CommandHandler, CommandOutcome};
 pub mod clear_command;
 pub use clear_command as clear;
 pub mod compact;
+pub mod coordinator;
 pub mod rewind;
 
 /// rewind 持久化提交方式（ACP 请求路径按边界原子提交，见 [`rewind::DurableRewindCommit`]）。
@@ -162,6 +163,15 @@ pub fn register_builtins(reg: &CommandRegistry) {
         Some(ArgsSchema::default()),
     ))
     .expect("core:loop 注册失败：词法合法且无冲突，失败即编程错误");
+    // `/coordinator` 始终注册（注册期早于 frozen）：flag 关闭时由命令投影过滤，
+    // handler 读会话状态返回 `kanban_disabled`（RPC 路径同样 fail-closed）。
+    reg.register(handler_entry::<coordinator::CoordinatorCommand>(
+        "core:coordinator",
+        coordinator::CoordinatorCommand::ALIASES,
+        coordinator::CoordinatorCommand::DESCRIPTION,
+        Some(coordinator::CoordinatorCommand::args_schema()),
+    ))
+    .expect("core:coordinator 注册失败：词法合法且无冲突，失败即编程错误");
 }
 
 #[cfg(test)]

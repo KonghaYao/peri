@@ -31,4 +31,6 @@ TUI 的本地历史开关由 [配置投影](../../peri-config/src/betas.rs) 识�
 
 新 ACP 开关随能力实现登记，转正或退出时删除注册项。残留设置按未知键处理。验证可分别检查 [合并测试](../../peri-config/src/app_betas_test.rs) 和 [来源投影测试](../../peri-config/src/betas_test.rs)。
 
+`kanban-v1` 已在 ACP 注册表登记，默认关闭；开启后 Kanban 替换 TodoWrite。契约见 [34 Coordinator 模式与 Kanban](34-coordinator-kanban.md)。
+
 [返回 01 总体架构](01-architecture.md) · [设计目录](README.md)
