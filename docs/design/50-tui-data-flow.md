@@ -38,7 +38,7 @@ V1 页面在发送前预留解码与并页预算；返回时校验 session、gen
 
 AskUser 和权限请求的面板、弹窗与消息行共享同一个 owner。回复、取消、切换会话与断线竞争同一 owner。响应先认领，再交给 transport；写出成功或失败都只结算该 owner。写失败记为 `ResponseTransportFailed`，面板清理对应 pending，同一 owner 不能再次提交。未声明或过期的会话身份不会生成可提交表单。[审批响应](../../peri-tui/src/kit/hitl_response.rs) · [AskUser 响应](../../peri-tui/src/kit/ask_user_action.rs)
 
-后台任务、Cron、插件和 workflow 列表由各自投影维护；toast 只作提示，不能用作完成证据。[交互 Broker](43-interaction-brokers.md)
+后台任务、Cron、插件和 workflow 列表由各自投影维护。计划与执行的展示边界，见[会话 Cron 与后台任务](34-session-cron.md)。toast 只作提示，不能用作完成证据。[交互 Broker](43-interaction-brokers.md)
 
 支持 Program Resume 的终端可通过 OSC 7577 记住当前会话。TUI 启动时取走令牌，stdout 为 TTY 时按活动会话上报恢复命令；显式正常退出清除记录。终端恢复命令仍需经过通常的会话进入检查。[终端上报实现](../../peri-tui/src/kit/program_resume.rs)
 

@@ -119,7 +119,7 @@
 | F-EXT-001 | L3 | Web 搜索；搜索能力由 web MCP 提供 | [契约](../design/20-tool-system.md) |
 | F-EXT-002 | L3 | Web 抓取；页面结果走统一工具边界 | [契约](../design/20-tool-system.md) |
 | F-EXT-003 | L3 | Artifact；成果读写与资源访问独立于执行 | [契约](../design/20-tool-system.md) |
-| F-EXT-004 | L3 | Cron；触发事实经会话控制路径处理 | [契约](../design/16-session-async-tasks.md) |
+| F-EXT-004 | L3 | 会话 Cron 在内存中调度，到期输入经所属会话准入与移交 | [契约](../design/34-session-cron.md) |
 | F-EXT-005 | L3 | Monitor 启动；command source 返回标准任务 | [契约](../design/26-monitor-mcp.md) |
 | F-EXT-006 | L3 | Monitor 读取；有界事件环显式报告丢弃 | [契约](../design/26-monitor-mcp.md) |
 | F-EXT-007 | L3 | Monitor 提醒；运行命中与终态经订阅投递 | [契约](../design/26-monitor-mcp.md) |
@@ -165,7 +165,7 @@
 | F-TUI-012 | L3 | 插件面板；安装状态与错误可见 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-013 | L3 | MCP 面板；连接状态、鉴权与错误可见 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-014 | L3 | Workflow 面板；运行与节点状态分开投影 | [契约](../design/50-tui-data-flow.md) |
-| F-TUI-015 | L3 | Cron 面板；任务管理消费同一服务事实 | [契约](../design/50-tui-data-flow.md) |
+| F-TUI-015 | L3 | 查看和管理会话计划，区分计划信息与实际执行 | [契约](../design/34-session-cron.md) |
 | F-TUI-016 | L3 | 会话浏览器；列表选择不等于执行所有权 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-017 | L4 | 主题切换；展示配色不改变业务状态 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-018 | L4 | Markdown 渲染；流式增量保持文本语义 | [契约](../design/50-tui-data-flow.md) |
