@@ -206,8 +206,10 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // 与 SessionColumn 内的消息区 / 输入区逐列对齐。
     let grid = GridSpec::grid_for(term_w);
     // 底部任务区的高度预算同时约束输入区：消息、输入与底部行共享终端高度。
-    let bottom_rows =
+    // 预算限制底部区域最多能占多少；输入区按它最近一帧的实际行数收紧。
+    let bottom_budget =
         crate::kit::bg_task_area::rows::bottom_area_budget(term_h, plan.status_bar.height());
+    let bottom_rows = crate::kit::atoms::BG_TASK_AREA_ROWS.get();
 
     if wizard_active {
         element! {
@@ -259,7 +261,7 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         CenterBand(grid: grid) {
                             BgTaskArea(
                                 max_width: grid.line_width() as usize,
-                                max_height: bottom_rows,
+                                max_height: bottom_budget,
                             )
                         }
                     }

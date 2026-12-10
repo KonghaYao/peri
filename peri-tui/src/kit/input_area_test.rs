@@ -984,3 +984,20 @@ use crate::kit::atoms::PendingAttachment;
 use super::{popup, render};
 
 use super::submit;
+
+#[test]
+fn composer_row_cap_respects_degraded_mode_and_remaining_space() {
+    assert_eq!(super::effective_max_editor_rows(None, None), 10);
+    assert_eq!(super::effective_max_editor_rows(Some(2), None), 2);
+    assert_eq!(super::effective_max_editor_rows(None, Some(4)), 4);
+    assert_eq!(
+        super::effective_max_editor_rows(Some(2), Some(5)),
+        2,
+        "降级上限更小时取降级上限"
+    );
+    assert_eq!(
+        super::effective_max_editor_rows(None, Some(0)),
+        1,
+        "剩余空间不足时 composer 至少保留一行"
+    );
+}

@@ -1040,6 +1040,11 @@ pub struct BgDisplayEntry {
 /// 后台显示区域条目列表（仅活跃 + 3s 缓冲中的任务）
 pub static BG_DISPLAY: AtomStatic<Vec<BgDisplayEntry>> = AtomStatic::new(Vec::new);
 
+/// 底部区域最近一帧的实际行数——上层据此收紧输入区预算。
+///
+/// 只由 `BgTaskArea` 的 effect 写入；渲染仍按当帧行计划决定高度。
+pub static BG_TASK_AREA_ROWS: AtomStatic<u16> = AtomStatic::new(|| 0);
+
 /// 后台 agent_id 集合——用于判断 tool 事件是否属于后台任务
 /// key = SubagentStarted.instance_id (is_background=true)
 pub static BG_AGENT_IDS: AtomStatic<std::collections::HashSet<String>> =

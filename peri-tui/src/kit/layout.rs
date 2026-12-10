@@ -234,6 +234,7 @@ pub fn SessionColumn(
                     loading: loading,
                     hidden: panel_open,
                     max_lines: props.plan.composer_max_lines,
+                    max_editor_rows: Some(input_max_height.saturating_sub(2)),
                     session_title_visible: props.plan.session_title_visible,
                     grid: grid,
                     max_total_height: Some(input_max_height),

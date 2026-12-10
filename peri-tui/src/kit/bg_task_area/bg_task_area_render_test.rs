@@ -58,6 +58,7 @@ struct BottomAtomsGuard {
     reset: u64,
     tasks: Vec<crate::kit::atoms::BgTaskEntry>,
     live: std::collections::HashMap<String, crate::kit::atoms::BgLiveDetail>,
+    reported_rows: u16,
 }
 
 impl BottomAtomsGuard {
@@ -70,6 +71,7 @@ impl BottomAtomsGuard {
             reset: BRIDGE_RESET_COUNTER.get(),
             tasks: BG_TASKS.state().read().clone(),
             live: BG_LIVE_DETAIL.state().read().clone(),
+            reported_rows: BG_TASK_AREA_ROWS.get(),
         };
         BG_DISPLAY.state().write().clear();
         BG_TASKS.state().write().clear();
@@ -90,6 +92,7 @@ impl Drop for BottomAtomsGuard {
         BRIDGE_RESET_COUNTER.set(self.reset);
         *BG_TASKS.state().write() = std::mem::take(&mut self.tasks);
         *BG_LIVE_DETAIL.state().write() = std::mem::take(&mut self.live);
+        BG_TASK_AREA_ROWS.set(self.reported_rows);
     }
 }
 
@@ -354,7 +357,31 @@ fn plans_do_not_touch_execution_state() {
 use crate::kit::atoms::ACTIVE_SESSION_ID;
 use crate::kit::atoms::BG_DISPLAY;
 use crate::kit::atoms::BG_LIVE_DETAIL;
+use crate::kit::atoms::BG_TASK_AREA_ROWS;
 use crate::kit::atoms::BG_TASKS;
 use crate::kit::atoms::BRIDGE_RESET_COUNTER;
 use crate::kit::atoms::CRON_JOBS;
 use crate::kit::atoms::CRON_PROJECTION;
+
+#[test]
+#[serial]
+fn bottom_area_reports_its_actual_rows_for_the_input_budget() {
+    let _guard = BottomAtomsGuard::install();
+    *CRON_JOBS.state().write() = vec![job(
+        "job-tomorrow",
+        true,
+        Some(Utc::now() + ChronoDuration::days(1)),
+    )];
+    CRON_PROJECTION.set(ready_projection());
+    let _ = render_area(80, 24, 2);
+    assert_eq!(
+        BG_TASK_AREA_ROWS.get(),
+        1,
+        "一条计划只占一行，输入区只需让出一行"
+    );
+
+    // 没有可查询会话时不展示计划，实际行数回到 0。
+    ACTIVE_SESSION_ID.set(String::new());
+    let _ = render_area(80, 24, 2);
+    assert_eq!(BG_TASK_AREA_ROWS.get(), 0);
+}

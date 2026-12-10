@@ -156,6 +156,15 @@ pub fn BgTaskArea(props: &BgTaskAreaProps, mut hooks: Hooks) -> impl Into<AnyEle
         .collect();
 
     let height = lines.len() as u16;
+    // 实际占用行数交给上层收紧输入区预算（effect 边界，不在渲染体里写 atom）。
+    hooks.use_effect(
+        move || {
+            if atoms::BG_TASK_AREA_ROWS.get() != height {
+                atoms::BG_TASK_AREA_ROWS.set(height);
+            }
+        },
+        height,
+    );
 
     if let Some(area) = area_rect {
         let hits = crate::kit::bg_task_click::build_bg_task_line_hits(area, &plan, &sorted, &jobs);

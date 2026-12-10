@@ -93,9 +93,13 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 CRON_LOCATE_JOB_ID.set(None);
                 match job_ids.iter().position(|job_id| job_id == &id) {
                     Some(index) => {
-                        // 高亮移到另一条计划时撤销待确认删除：否则 Enter 会删掉
-                        // 高亮之外的那一条。定位到已选中项时保留确认状态。
-                        if *selected.read() != index && confirm_delete.read().is_some() {
+                        // 待确认的删除目标不是本次定位的计划就撤销：列表重排后
+                        // 下标可能恰好不变，不能只看选中位置。定位同一条计划时保留。
+                        let armed_for_other = confirm_delete
+                            .read()
+                            .as_deref()
+                            .is_some_and(|armed| armed != id);
+                        if armed_for_other {
                             *confirm_delete.write() = None;
                         }
                         *selected.write() = index;

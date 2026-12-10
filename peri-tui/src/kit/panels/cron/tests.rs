@@ -685,3 +685,25 @@ fn locating_the_selected_plan_keeps_an_armed_delete() {
         }
     });
 }
+
+#[test]
+#[serial]
+fn locating_after_reorder_clears_a_foreign_armed_delete() {
+    // 列表重排后定位目标恰好落在当前下标 0，但待确认删除指向另一条计划。
+    let _guard = PanelAtomsGuard::install(vec![job(1), job(0)]);
+    mount_panel_frames(2, |frame, panel| {
+        if frame == 0 {
+            *panel.selected.write() = 0;
+            *panel.confirm_delete.write() = Some("job0".into());
+            *CRON_LOCATE_JOB_ID.state().write() = Some("job1".into());
+        }
+        if frame == 1 {
+            assert_eq!(*panel.selected.read(), 0);
+            assert_eq!(
+                *panel.confirm_delete.read(),
+                None,
+                "定位到与待确认目标不同的计划时必须撤销删除"
+            );
+        }
+    });
+}

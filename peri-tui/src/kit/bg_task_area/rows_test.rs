@@ -226,3 +226,19 @@ fn successful_empty_snapshot_is_zero_plans() {
         }]
     );
 }
+
+#[test]
+fn twelve_row_terminal_keeps_three_transcript_rows() {
+    let term_h = 12;
+    let status = crate::kit::layout::layout_plan(term_h).status_bar.height();
+    let budget = super::bottom_area_budget(term_h, status);
+    assert_eq!(budget, 2, "12 行终端最多给底部区域 2 行");
+    let jobs = vec![job(0, true, None), job(1, true, None)];
+    let rows = plan_bottom_rows(0, &ready(), &jobs, SESSION, RESET, budget);
+    assert_eq!(rows.len(), 2, "底部行占满预算");
+    assert_eq!(
+        crate::kit::layout::input_height_budget(term_h, status, rows.len() as u16),
+        3,
+        "底部行占满预算时 transcript 仍有 3 行"
+    );
+}
