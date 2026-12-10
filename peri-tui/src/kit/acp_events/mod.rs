@@ -44,6 +44,8 @@ pub(crate) use self::render::drain_input_buffer;
 pub use self::render::handle_plan_update;
 pub(crate) use self::render::push_view_models;
 pub use self::render::push_view_models_for_reset;
+#[cfg(test)]
+pub(crate) use self::system::has_active_async_agent;
 pub(crate) use self::system::request_bg_task_snapshot;
 pub use crate::kit::submit_request::SubmitRequest;
 pub use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit, TuiUserBubble};

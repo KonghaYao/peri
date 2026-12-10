@@ -41,11 +41,10 @@ async fn successful_projection_then_partial_failure_preserves_last_good_and_repo
         }
     });
     let mut services = SessionServices::default();
-    assert!(
-        super::query(&client, "session-a", &mut services)
-            .await
-            .is_none()
-    );
+    let errors = super::query(&client, "session-a", &mut services).await;
+    assert!(errors.plugin.is_none(), "首次采样 plugin/list 成功");
+    assert!(errors.mcp.is_none(), "首次采样 mcp/list 成功");
+    assert_eq!(services.cron.phase, super::CronProjectionPhase::Ready);
     assert_eq!(services.hooks[0].event, "pretooluse");
     assert_eq!(services.mcp.connected, 1);
     assert_eq!(services.mcp_servers[0].version.as_deref(), Some("1.2.3"));
@@ -101,14 +100,60 @@ async fn successful_projection_then_partial_failure_preserves_last_good_and_repo
     assert!(services.mcp_servers[1].resources.is_empty());
     assert_eq!(services.mcp_servers[1].resources_count, 0);
     assert!(services.mcp_servers[1].subscriptions.is_none());
-    assert_eq!(services.cron_jobs[0].id, "job-a");
-    let error = super::query(&client, "session-a", &mut services).await.expect("successful projection then partial failure preserves last good and reports errors: fixture task and request must complete successfully");
-    assert!(!error.is_empty());
+    assert_eq!(services.cron.jobs[0].id, "job-a");
+    let errors = super::query(&client, "session-a", &mut services).await;
+    // 单项失败只影响自己的来源：插件失败不写成 Cron 失败，Cron 失败也不并入插件来源。
+    assert!(errors.plugin.is_some());
+    assert!(errors.mcp.is_none());
+    assert_eq!(services.cron.phase, super::CronProjectionPhase::Stale);
+    assert!(services.cron.error.is_some());
     assert_eq!(services.hooks[0].plugin_name, "first");
-    assert_eq!(services.cron_jobs[0].id, "job-a");
+    assert_eq!(services.cron.jobs[0].id, "job-a");
     assert!(services.mcp_servers.is_empty());
     assert_eq!(services.mcp.init_phase, McpInitPhase::Ready);
     server_task.await.expect("successful projection then partial failure preserves last good and reports errors: fixture task and request must complete successfully");
+}
+
+#[tokio::test]
+async fn first_read_failure_is_failed_not_empty_and_cron_failure_does_not_fail_other_sources() {
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, _, _) = AcpTuiClient::new(transport);
+    let server_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await else {
+                panic!("expected projection request");
+            };
+            let response = match method.as_str() {
+                "plugin/list" => Ok(json!({"hooks":[],"plugins":[]})),
+                "mcp/list" => Ok(json!({"servers":[]})),
+                "cron/list" => Err(AcpError::new(-32601, "cron unavailable")),
+                other => panic!("unexpected projection: {other}"),
+            };
+            server.send_response(id, response).await.expect(
+                "first read failure is failed not empty and cron failure does not fail other sources: fixture task and request must complete successfully",
+            );
+        }
+    });
+    let mut services = SessionServices::default();
+    let errors = super::query(&client, "session-a", &mut services).await;
+    assert!(
+        errors.plugin.is_none(),
+        "cron/list 失败不得写成 plugin 失败"
+    );
+    assert!(errors.mcp.is_none(), "cron/list 失败不得写成 mcp 失败");
+    assert!(services.mcp.init_phase == McpInitPhase::Ready);
+    assert_eq!(services.cron.phase, super::CronProjectionPhase::Failed);
+    assert!(services.cron.jobs.is_empty());
+    assert!(
+        services
+            .cron
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("cron/list"))
+    );
+    server_task.await.expect(
+        "first read failure is failed not empty and cron failure does not fail other sources: fixture task and request must complete successfully",
+    );
 }
 
 #[tokio::test]
@@ -117,16 +162,16 @@ async fn disconnect_keeps_same_owner_data_but_marks_mcp_failed() {
     let (client, _, _) = AcpTuiClient::new(transport);
     client.close();
     let mut services = SessionServices::default();
-    services.cron_jobs.push(CronJobSummary {
+    services.cron.phase = super::CronProjectionPhase::Ready;
+    services.cron.jobs.push(CronJobSummary {
         id: "retained".into(),
         ..Default::default()
     });
-    assert!(
-        super::query(&client, "session-a", &mut services)
-            .await
-            .is_some()
-    );
-    assert_eq!(services.cron_jobs[0].id, "retained");
+    let errors = super::query(&client, "session-a", &mut services).await;
+    assert!(errors.plugin.is_some());
+    assert!(errors.mcp.is_some());
+    assert_eq!(services.cron.jobs[0].id, "retained");
+    assert_eq!(services.cron.phase, super::CronProjectionPhase::Stale);
     assert_eq!(services.mcp.init_phase, McpInitPhase::Failed);
 }
 
@@ -134,20 +179,26 @@ async fn disconnect_keeps_same_owner_data_but_marks_mcp_failed() {
 fn last_good_projection_is_scoped_to_session_generation_not_only_session_id() {
     let mut refresh = super::super::SlowSnapshotRefresh::default();
     refresh.reset_services(Some(("session-a".into(), 1)).as_ref());
-    refresh.services.cron_jobs.push(CronJobSummary {
+    refresh.services.cron.phase = super::CronProjectionPhase::Ready;
+    refresh.services.cron.jobs.push(CronJobSummary {
         id: "last-good".into(),
         ..Default::default()
     });
     refresh.reset_services(Some(("session-a".into(), 1)).as_ref());
-    assert_eq!(refresh.services.cron_jobs.len(), 1);
+    assert_eq!(refresh.services.cron.jobs.len(), 1);
     refresh.reset_services(Some(("session-a".into(), 2)).as_ref());
-    assert!(refresh.services.cron_jobs.is_empty());
-    refresh.services.cron_jobs.push(CronJobSummary::default());
+    assert!(refresh.services.cron.jobs.is_empty());
+    assert_eq!(
+        refresh.services.cron.phase,
+        super::CronProjectionPhase::Unavailable,
+        "新实例不得沿用上一实例的读取阶段"
+    );
+    refresh.services.cron.jobs.push(CronJobSummary::default());
     refresh.reset_services(Some(("session-b".into(), 2)).as_ref());
-    assert!(refresh.services.cron_jobs.is_empty());
-    refresh.services.cron_jobs.push(CronJobSummary::default());
+    assert!(refresh.services.cron.jobs.is_empty());
+    refresh.services.cron.jobs.push(CronJobSummary::default());
     refresh.reset_services(None);
-    assert!(refresh.services.cron_jobs.is_empty());
+    assert!(refresh.services.cron.jobs.is_empty());
 }
 
 #[tokio::test]
@@ -185,11 +236,8 @@ async fn plugin_projection_keeps_writable_scope_and_read_only_entries_distinct()
         }
     });
     let mut services = SessionServices::default();
-    assert!(
-        super::query(&client, "session-a", &mut services)
-            .await
-            .is_none()
-    );
+    let errors = super::query(&client, "session-a", &mut services).await;
+    assert!(errors.plugin.is_none() && errors.mcp.is_none());
     {
         let iteration_items =
             services
@@ -230,5 +278,42 @@ fn test_mcp_management_projection_needs_connection_and_server_capabilities() {
     assert_eq!(
         servers[0].control.unavailable_reason.as_deref(),
         Some("capability_not_negotiated")
+    );
+}
+
+#[tokio::test]
+async fn plugin_and_mcp_failure_do_not_fail_cron() {
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, _, _) = AcpTuiClient::new(transport);
+    let server_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await else {
+                panic!("expected projection request");
+            };
+            let response = match method.as_str() {
+                "plugin/list" => Err(AcpError::new(-32601, "plugin unavailable")),
+                "mcp/list" => Err(AcpError::new(-32601, "mcp unavailable")),
+                "cron/list" => Ok(
+                    json!({"jobs":[{"id":"job-a","expression":"*/5 * * * *","prompt":"p","enabled":true,"next_fire":null}]}),
+                ),
+                other => panic!("unexpected projection: {other}"),
+            };
+            server.send_response(id, response).await.expect(
+                "plugin and mcp failure do not fail cron: fixture task and request must complete successfully",
+            );
+        }
+    });
+    let mut services = SessionServices::default();
+    let errors = super::query(&client, "session-a", &mut services).await;
+    assert!(errors.plugin.is_some() && errors.mcp.is_some());
+    assert_eq!(
+        services.cron.phase,
+        super::CronProjectionPhase::Ready,
+        "其它来源失败不能证明 Cron 失败"
+    );
+    assert_eq!(services.cron.jobs.len(), 1);
+    assert!(services.cron.error.is_none());
+    server_task.await.expect(
+        "plugin and mcp failure do not fail cron: fixture task and request must complete successfully",
     );
 }

@@ -106,6 +106,7 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let sv = hooks.use_state(ScrollViewState::default);
     let store = hooks.use_atom(&MCP_SERVERS);
     let projection_error = hooks.use_atom(&SERVICE_PROJECTION_ERROR);
+    let mcp_projection_error = hooks.use_atom(&MCP_PROJECTION_ERROR);
     let servers: Vec<McpServerSummary> = store.read().clone();
     let _ = store;
 
@@ -361,7 +362,10 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         );
     }
 
-    if let Some(error) = projection_error.read().as_ref() {
+    // 本面板只合并「会话不可用」与本来源（mcp/list）的失败。
+    let projection_error = projection_error.read();
+    let mcp_projection_error = mcp_projection_error.read();
+    if let Some(error) = projection_error.as_ref().or(mcp_projection_error.as_ref()) {
         footer.push(Line::styled(
             error.clone(),
             Style::new().fg(theme_def.read().semantic.status.warning),
@@ -714,7 +718,10 @@ pub(super) fn handle_mcp_event(event: Event, ctx: &McpEventCtx<'_>) -> EventResu
 
 /// Installed 列表的 footer 行数：错误投影在提示下方另占一行。
 fn installed_footer_rows() -> usize {
-    installed::footer_rows(SERVICE_PROJECTION_ERROR.state().read().is_some())
+    installed::footer_rows(
+        SERVICE_PROJECTION_ERROR.state().read().is_some()
+            || MCP_PROJECTION_ERROR.state().read().is_some(),
+    )
 }
 
 /// 键盘移动 / 详情返回后把选中行带回视口；其他页签或详情视图不处理。
@@ -918,6 +925,8 @@ use crate::kit::atoms::MCP_SERVERS;
 use crate::kit::atoms::McpServerSummary;
 
 use crate::kit::atoms::McpViewTab;
+
+use crate::kit::atoms::MCP_PROJECTION_ERROR;
 
 use crate::kit::atoms::SERVICE_PROJECTION_ERROR;
 

@@ -140,6 +140,7 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let marketplace_confirmation = hooks.use_state(|| Option::<MarketplaceIdentity>::None);
     let operation = hooks.use_state(operation::OperationState::default);
     let projection_error = hooks.use_atom(&SERVICE_PROJECTION_ERROR);
+    let plugin_error = hooks.use_atom(&PLUGIN_PROJECTION_ERROR);
     let add_marketplace_input = hooks.use_state(TextAreaState::default);
     let add_marketplace_active = hooks.use_state(|| false);
     // Marketplace detail state
@@ -519,9 +520,14 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     }
 
     // ── footer ──
+    // 本面板只合并「会话不可用」与本来源（plugin/list）的失败；其它服务的错误
+    // 不在这里显示，也不据此判定插件投影失败。
+    let projection_error = projection_error.read();
+    let plugin_error = plugin_error.read();
+    let source_error = projection_error.as_ref().or(plugin_error.as_ref());
     let footer_text = if *add_marketplace_active.read() {
         i18n::tr("panel-plugin-marketplace-add-input-footer").to_string()
-    } else if let Some(error) = projection_error.read().as_ref() {
+    } else if let Some(error) = source_error {
         format!("{}: {}", i18n::tr("panel-plugin-operation-failed"), error)
     } else if let Some(error) = operation.read().error.as_ref() {
         format!("{}: {}", i18n::tr("panel-plugin-operation-status"), error)
@@ -610,5 +616,7 @@ use crate::kit::atoms::PluginSummary;
 use crate::kit::atoms::PluginViewTab;
 
 use crate::kit::atoms::RENDER_HEARTBEAT;
+
+use crate::kit::atoms::PLUGIN_PROJECTION_ERROR;
 
 use crate::kit::atoms::SERVICE_PROJECTION_ERROR;

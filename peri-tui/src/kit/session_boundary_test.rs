@@ -230,3 +230,53 @@ fn session_boundary_clears_the_mermaid_detail_and_full_state() {
 
     *atoms::ACTIVE_SESSION_ID.state().write() = old_active;
 }
+
+#[test]
+#[serial]
+fn session_boundary_withdraws_cron_plans_and_locate_requests() {
+    let old_active = atoms::ACTIVE_SESSION_ID.state().read().clone();
+    let old_reset = atoms::BRIDGE_RESET_COUNTER.get();
+    let old_jobs = atoms::CRON_JOBS.state().read().clone();
+    let old_projection = atoms::CRON_PROJECTION.state().read().clone();
+    let old_locate = atoms::CRON_LOCATE_JOB_ID.state().read().clone();
+    *atoms::CRON_JOBS.state().write() = vec![atoms::CronJobSummary {
+        id: "job-a".into(),
+        expression: "5 1 * * *".into(),
+        ..Default::default()
+    }];
+    atoms::CRON_PROJECTION.set(atoms::CronProjection {
+        phase: atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: "old-session".into(),
+        bridge_reset: old_reset,
+    });
+    *atoms::CRON_LOCATE_JOB_ID.state().write() = Some("job-a".into());
+
+    super::project_session_boundary(Some("new-session"));
+
+    assert!(
+        atoms::CRON_JOBS.state().read().is_empty(),
+        "会话边界必须同步撤下旧计划列表"
+    );
+    let projection = atoms::CRON_PROJECTION.state().read().clone();
+    assert_eq!(
+        projection.phase,
+        atoms::CronProjectionPhase::Loading,
+        "新会话在取得首个成功快照前只能是读取中"
+    );
+    assert!(projection.error.is_none());
+    assert_eq!(*atoms::CRON_LOCATE_JOB_ID.state().read(), None);
+
+    super::project_session_boundary(None);
+    assert_eq!(
+        atoms::CRON_PROJECTION.state().read().phase,
+        atoms::CronProjectionPhase::Unavailable,
+        "关闭会话后计划不可用，而不是零项"
+    );
+
+    *atoms::CRON_JOBS.state().write() = old_jobs;
+    atoms::CRON_PROJECTION.set(old_projection);
+    *atoms::CRON_LOCATE_JOB_ID.state().write() = old_locate;
+    *atoms::ACTIVE_SESSION_ID.state().write() = old_active;
+    atoms::BRIDGE_RESET_COUNTER.set(old_reset);
+}

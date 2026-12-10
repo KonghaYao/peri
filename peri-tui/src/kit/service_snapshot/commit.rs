@@ -167,10 +167,13 @@ impl SnapshotPatch {
 pub(super) struct ProjectionAtoms {
     pub(super) title: String,
     pub(super) projection_error: Option<String>,
+    pub(super) plugin_error: Option<String>,
+    pub(super) mcp_error: Option<String>,
     pub(super) thread_error: Option<String>,
     pub(super) has_more: bool,
     pub(super) threads: Vec<ThreadSummary>,
     pub(super) cron_jobs: Vec<CronJobSummary>,
+    pub(super) cron: CronProjection,
     pub(super) files: Vec<String>,
     pub(super) hooks: Vec<HookSummary>,
     pub(super) plugins: Vec<PluginSummary>,
@@ -267,16 +270,53 @@ pub(super) fn commit_projection(
     };
     write_if_changed(&CURRENT_SESSION_TITLE.state(), atoms.title);
     write_if_changed(&SERVICE_PROJECTION_ERROR.state(), atoms.projection_error);
+    write_if_changed(&PLUGIN_PROJECTION_ERROR.state(), atoms.plugin_error);
+    write_if_changed(&MCP_PROJECTION_ERROR.state(), atoms.mcp_error);
     write_if_changed(&THREAD_LIST_ERROR.state(), atoms.thread_error);
     write_if_changed(&THREAD_LIST_HAS_MORE.state(), atoms.has_more);
     write_if_changed(&THREAD_LIST.state(), atoms.threads);
     write_if_changed(&CRON_JOBS.state(), atoms.cron_jobs);
+    write_if_changed(&CRON_PROJECTION.state(), atoms.cron);
     write_if_changed(&FILE_LIST.state(), atoms.files);
     write_if_changed(&HOOK_LIST.state(), atoms.hooks);
     write_if_changed(&PLUGIN_LIST.state(), atoms.plugins);
     write_if_changed(&PROVIDER_LIST.state(), atoms.providers);
     write_if_changed(&MCP_SERVERS.state(), atoms.mcp_servers);
     write_if_changed(&MEMORY_LIST.state(), atoms.memory_entries);
+    true
+}
+
+/// 按需重读 Cron 计划后的窄发布入口。
+///
+/// 与 [`commit_projection`] 共用身份失效门：迟到结果不能覆盖当前视图，也不会
+/// 清空它。只改本来源的快照计数与两个 Cron atom，不触碰其它投影。
+pub(super) fn publish_cron_projection(
+    client: Option<&AcpTuiClient>,
+    expected: &ProjectionIdentity,
+    cron: CronProjection,
+    jobs: Vec<CronJobSummary>,
+) -> bool {
+    if !identity_is_current(client, expected) {
+        return false;
+    }
+    let total = jobs.len();
+    let enabled = jobs.iter().filter(|job| job.enabled).count();
+    let handle = SERVICE_SNAPSHOT.state();
+    let changed = {
+        let snapshot = handle.read();
+        snapshot.cron_total != total || snapshot.cron_enabled != enabled
+    };
+    if changed {
+        let mut snapshot = handle.write();
+        if snapshot.cron_total != total {
+            snapshot.cron_total = total;
+        }
+        if snapshot.cron_enabled != enabled {
+            snapshot.cron_enabled = enabled;
+        }
+    }
+    write_if_changed(&CRON_JOBS.state(), jobs);
+    write_if_changed(&CRON_PROJECTION.state(), cron);
     true
 }
 
@@ -321,6 +361,10 @@ use crate::kit::atoms::BRIDGE_RESET_COUNTER;
 
 use crate::kit::atoms::CRON_JOBS;
 
+use crate::kit::atoms::CRON_PROJECTION;
+
+use crate::kit::atoms::CronProjection;
+
 use crate::kit::atoms::CURRENT_SESSION_TITLE;
 
 use crate::kit::atoms::FILE_LIST;
@@ -331,6 +375,8 @@ use crate::kit::atoms::Handle;
 
 use crate::kit::atoms::MCP_SERVERS;
 
+use crate::kit::atoms::MCP_PROJECTION_ERROR;
+
 use crate::kit::atoms::MEMORY_LIST;
 
 use crate::kit::atoms::McpServerSummary;
@@ -338,6 +384,8 @@ use crate::kit::atoms::McpServerSummary;
 use crate::kit::atoms::MemoryEntry;
 
 use crate::kit::atoms::PLUGIN_LIST;
+
+use crate::kit::atoms::PLUGIN_PROJECTION_ERROR;
 
 use crate::kit::atoms::PROVIDER_LIST;
 

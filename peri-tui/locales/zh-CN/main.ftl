@@ -1113,6 +1113,7 @@ service-projection-no-client = 服务数据不可用：未连接 ACP 客户端�
 service-projection-session-unavailable = 会话正在切换或尚未就绪，服务数据暂不可用。
 service-projection-failed = 服务数据刷新失败：{ $detail }
 panel-cron-action-failed = 定时任务操作失败：{ $detail }
+panel-cron-outcome-unknown = 定时任务结果未知（已重新读取列表）：{ $detail }
 panel-cron-no-client = 定时任务操作需要连接 ACP 客户端。
 panel-cron-no-session = 定时任务操作需要活跃会话。
 panel-cron-confirm-hint =   Enter::confirm  Esc::close
@@ -1123,6 +1124,26 @@ panel-cron-next-fire =      next: { $time }
 panel-cron-status-on = ON
 panel-cron-status-off = OFF
 panel-cron-status-format = [{ $status }]
+panel-cron-loading =   正在读取定时任务…
+panel-cron-unavailable =   定时任务暂不可用：需要活跃会话。
+panel-cron-failed =   定时任务读取失败：{ $detail }
+panel-cron-stale =   定时任务读取失败，显示上次成功结果（过期）：{ $detail }
+
+# ---- 底部计划行 ----
+bg-task-cron-enabled = 已启用
+bg-task-cron-paused = 已暂停
+bg-task-cron-enabled-count = { $count } 已启用
+bg-task-cron-paused-count = { $count } 暂停
+bg-task-cron-next = 下次 { $time }
+bg-task-cron-no-next = 无下次时间
+bg-task-cron-loading = 读取计划中…
+bg-task-cron-unavailable = 计划暂不可用
+bg-task-cron-failed = 计划读取失败：{ $detail }
+bg-task-cron-stale = 计划读取失败，显示上次成功结果：{ $detail }
+bg-task-cron-stale-mark = 过期
+bg-task-cron-retry = 重试
+bg-task-cron-empty = 无计划
+bg-task-cron-target-gone = 计划已不存在：{ $target }
 
 # ---- MCP Panel ----
 panel-mcp-phase-pending = pending

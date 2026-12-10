@@ -5,6 +5,8 @@
 
 mod status_symbol;
 
+pub(crate) mod rows;
+
 #[expect(
     clippy::module_inception,
     reason = "The style guide keeps the facade declarative and names the implementation leaf after its primary type."

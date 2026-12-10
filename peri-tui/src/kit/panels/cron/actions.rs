@@ -92,8 +92,43 @@ fn dispatch_with_client(
             );
             return;
         }
+        // 超时或放弃等待：后端可能已经接受变更，先回读当前列表再报告结果未知。
+        if outcome_unknown(&result) {
+            reread_projection(&client, &identity).await;
+        }
         complete(gates, &ticket, &id, result);
     });
+}
+
+/// 回执未到（请求超时）不能按失败处理：结果仍是未知。
+fn outcome_unknown(result: &Result<(), peri_acp::transport::types::AcpError>) -> bool {
+    match result {
+        Ok(()) => false,
+        Err(error) => {
+            error
+                .data
+                .as_ref()
+                .and_then(|data| data.get("kind"))
+                .and_then(serde_json::Value::as_str)
+                == Some("request_timeout")
+        }
+    }
+}
+
+async fn reread_projection(client: &AcpTuiClient, identity: &(String, u64)) {
+    #[cfg(test)]
+    if tests::intercept_reread() {
+        return;
+    }
+    if let Err(error) = crate::kit::service_snapshot::refresh_cron_projection(
+        client,
+        identity,
+        BRIDGE_RESET_COUNTER.get(),
+    )
+    .await
+    {
+        tracing::warn!(%error, "cron projection re-read after unknown outcome failed");
+    }
 }
 
 fn complete(
@@ -124,15 +159,24 @@ fn complete(
         return false;
     }
     // 保留该目标的门及请求代次，避免同作用域再次发起时旧票与新票撞代。
+    // 结果未知与失败分开反馈：回执未到不等于后端拒绝。
+    let unknown = outcome_unknown(&result);
     match result {
         Ok(()) => CRON_ACTION_ERROR.set(None),
-        Err(error) => fail(i18n::tr_args(
-            "panel-cron-action-failed",
-            &[(
-                "detail".into(),
-                fluent_bundle::FluentValue::from(error.to_string()),
-            )],
-        )),
+        Err(error) => {
+            let key = if unknown {
+                "panel-cron-outcome-unknown"
+            } else {
+                "panel-cron-action-failed"
+            };
+            fail(i18n::tr_args(
+                key,
+                &[(
+                    "detail".into(),
+                    fluent_bundle::FluentValue::from(error.to_string()),
+                )],
+            ));
+        }
     }
     true
 }

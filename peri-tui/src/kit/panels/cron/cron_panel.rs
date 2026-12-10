@@ -74,6 +74,31 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let _ = hooks.use_atom(&LANG_VERSION);
     let projection_error = hooks.use_atom(&SERVICE_PROJECTION_ERROR);
     let action_error = hooks.use_atom(&CRON_ACTION_ERROR);
+    let cron_projection = hooks.use_atom(&CRON_PROJECTION);
+    let projection = cron_projection.read().clone();
+
+    // 底部任务区的「查看」请求：按完整 ID 定位一次，不改变启停状态。
+    // 请求是消费型：定位成功或目标消失后清空，同一请求不会在后续重绘里重复生效。
+    let locate = hooks.use_atom(&CRON_LOCATE_JOB_ID);
+    let locate_id = locate.read().clone();
+    let job_ids: Vec<String> = jobs.iter().map(|job| job.id.clone()).collect();
+    hooks.use_effect(
+        {
+            let job_ids = job_ids.clone();
+            let locate_id = locate_id.clone();
+            move || {
+                let Some(id) = locate_id else {
+                    return;
+                };
+                CRON_LOCATE_JOB_ID.set(None);
+                match job_ids.iter().position(|job_id| job_id == &id) {
+                    Some(index) => *selected.write() = index,
+                    None => notify_locate_target_missing(&id),
+                }
+            }
+        },
+        (locate_id, job_ids),
+    );
 
     // 面板绘制区域（上一帧）——鼠标行号反推与滚轮仲裁注册共用这一份区域。
     let area = hooks.use_hook(AreaTracker::new).rect;
@@ -121,7 +146,18 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     let enabled_count = jobs.iter().filter(|e| e.enabled).count();
     let mut lines: Vec<Line<'_>> = Vec::new();
-    let errors = [projection_error.read().clone(), action_error.read().clone()];
+    let phase_notice = cron_phase_notice(&projection, &session.read().clone(), *reset.read());
+    let mut errors: Vec<String> = [projection_error.read().clone(), action_error.read().clone()]
+        .into_iter()
+        .flatten()
+        .collect();
+    // 列表非空时把本来源读取状态写进错误行；列表为空时状态行单独占用列表区，
+    // 「读取中/不可用/失败」不会被写成「暂未配置」。
+    if !jobs.is_empty()
+        && let Some(notice) = &phase_notice
+    {
+        errors.push(notice.clone());
+    }
 
     // Stats line
     if !jobs.is_empty() {
@@ -158,20 +194,27 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         )]));
     }
     lines.push(Line::from(Span::styled(
-        errors.into_iter().flatten().collect::<Vec<_>>().join("; "),
+        errors.join("; "),
         Style::new().fg(theme_def.read().semantic.status.warning),
     )));
 
     // Task list
     if jobs.is_empty() {
-        lines.push(Line::from(vec![Span::styled(
-            i18n::tr("panel-cron-empty"),
-            Style::new().fg(theme_def.read().semantic.text.muted),
-        )]));
-        lines.push(Line::from(vec![Span::styled(
-            i18n::tr("panel-cron-empty-hint"),
-            Style::new().fg(theme_def.read().semantic.text.muted),
-        )]));
+        if let Some(notice) = phase_notice {
+            lines.push(Line::from(vec![Span::styled(
+                notice,
+                Style::new().fg(theme_def.read().semantic.status.warning),
+            )]));
+        } else {
+            lines.push(Line::from(vec![Span::styled(
+                i18n::tr("panel-cron-empty"),
+                Style::new().fg(theme_def.read().semantic.text.muted),
+            )]));
+            lines.push(Line::from(vec![Span::styled(
+                i18n::tr("panel-cron-empty-hint"),
+                Style::new().fg(theme_def.read().semantic.text.muted),
+            )]));
+        }
     } else {
         for (i, entry) in viewport.window(&jobs) {
             let is_selected = i == sel;
@@ -227,7 +270,7 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
             // Next fire timestamp (if available)
             if let Some(next) = entry.next_fire {
-                let ts = next.format("%Y-%m-%d %H:%M").to_string();
+                let ts = crate::kit::cron_format::format_plan_time(next);
                 lines.push(Line::from(vec![Span::styled(
                     i18n::tr_args(
                         "panel-cron-next-fire",
@@ -279,6 +322,44 @@ pub(super) fn notify_delete_target_missing(job_id: &str) {
         ),
         until: peri_time::monotonic_now() + std::time::Duration::from_secs(2),
     });
+}
+
+/// 提示「要查看的计划已消失」：底部任务区按 ID 定位时，列表在点击与挂载之间更新。
+///
+/// 查看本身不改变启停，但目标消失后不能把高亮落到同位置的新计划上。
+pub(super) fn notify_locate_target_missing(job_id: &str) {
+    *NOTIFICATION.state().write() = Some(Notification {
+        message: i18n::tr_args(
+            "bg-task-cron-target-gone",
+            &[("target".to_string(), FluentValue::from(job_id))],
+        ),
+        until: peri_time::monotonic_now() + std::time::Duration::from_secs(2),
+    });
+}
+
+/// 本来源的读取状态文案；来源不连续（不是当前会话实例）时不描述旧快照。
+fn cron_phase_notice(
+    projection: &CronProjection,
+    session_id: &str,
+    bridge_reset: u64,
+) -> Option<String> {
+    if !projection.is_same_scope(session_id, bridge_reset) {
+        return None;
+    }
+    let detail = projection.error.clone().unwrap_or_default();
+    match projection.phase {
+        CronProjectionPhase::Ready => None,
+        CronProjectionPhase::Loading => Some(i18n::tr("panel-cron-loading")),
+        CronProjectionPhase::Unavailable => Some(i18n::tr("panel-cron-unavailable")),
+        CronProjectionPhase::Failed => Some(i18n::tr_args(
+            "panel-cron-failed",
+            &[("detail".to_string(), FluentValue::from(detail))],
+        )),
+        CronProjectionPhase::Stale => Some(i18n::tr_args(
+            "panel-cron-stale",
+            &[("detail".to_string(), FluentValue::from(detail))],
+        )),
+    }
 }
 
 /// 面板事件处理——判定集中在这里，组件只做注册；测试可经挂载探针取真实句柄后直接投喂。
@@ -417,7 +498,15 @@ use crate::kit::atoms::CRON_ACTION_ERROR;
 
 use crate::kit::atoms::CRON_JOBS;
 
+use crate::kit::atoms::CRON_LOCATE_JOB_ID;
+
+use crate::kit::atoms::CRON_PROJECTION;
+
 use crate::kit::atoms::CronJobSummary;
+
+use crate::kit::atoms::CronProjection;
+
+use crate::kit::atoms::CronProjectionPhase;
 
 use crate::kit::atoms::LANG_VERSION;
 

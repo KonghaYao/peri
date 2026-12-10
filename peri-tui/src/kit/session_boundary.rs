@@ -27,6 +27,22 @@ fn project_session_boundary_inner(target_session_id: Option<&str>, retire_histor
     // 每次会话边界都从「未标记只读」开始：标记由准入方（`session/load` 响应）在本次
     // 准入落定后写入，边界本身不知道下一条会话是否可写。
     atoms::BRIDGE_RESET_COUNTER.set(atoms::BRIDGE_RESET_COUNTER.get().wrapping_add(1));
+    // 会话边界（切换或同号重载）结束上一实例的 Cron 计划快照：列表、读取阶段、
+    // 定位请求与操作错误都不得跨实例残留。新实例的资格查询由周期采样重新发起，
+    // 这里同步撤下旧值，避免边界后仍展示上一实例的计划。
+    atoms::CRON_JOBS.state().write().clear();
+    atoms::CRON_PROJECTION.set(atoms::CronProjection {
+        phase: if target_session_id.is_some_and(|target| !target.is_empty()) {
+            atoms::CronProjectionPhase::Loading
+        } else {
+            atoms::CronProjectionPhase::Unavailable
+        },
+        ..Default::default()
+    });
+    *atoms::CRON_LOCATE_JOB_ID.state().write() = None;
+    atoms::CRON_ACTION_ERROR.set(None);
+    atoms::PLUGIN_PROJECTION_ERROR.set(None);
+    atoms::MCP_PROJECTION_ERROR.set(None);
     crate::kit::steer_state::session_boundary(
         target_session_id.unwrap_or_default(),
         atoms::BRIDGE_RESET_COUNTER.get(),

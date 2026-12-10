@@ -1118,6 +1118,7 @@ service-projection-no-client = Service data is unavailable: no ACP client is con
 service-projection-session-unavailable = Service data is unavailable while the session is changing or has not become active.
 service-projection-failed = Service data could not be refreshed: { $detail }
 panel-cron-action-failed = Cron operation failed: { $detail }
+panel-cron-outcome-unknown = Cron operation outcome unknown (list re-read): { $detail }
 panel-cron-no-client = Cron operations require a connected ACP client.
 panel-cron-no-session = Cron operations require an active session.
 panel-cron-confirm-hint =   Enter::confirm  Esc::close
@@ -1128,6 +1129,26 @@ panel-cron-next-fire =      next: { $time }
 panel-cron-status-on = ON
 panel-cron-status-off = OFF
 panel-cron-status-format = [{ $status }]
+panel-cron-loading =   Loading cron tasks…
+panel-cron-unavailable =   Cron tasks are unavailable: an active session is required.
+panel-cron-failed =   Cron tasks could not be read: { $detail }
+panel-cron-stale =   Cron tasks could not be refreshed; showing the last successful result (stale): { $detail }
+
+# ---- Bottom plan rows ----
+bg-task-cron-enabled = enabled
+bg-task-cron-paused = paused
+bg-task-cron-enabled-count = { $count } enabled
+bg-task-cron-paused-count = { $count } paused
+bg-task-cron-next = next { $time }
+bg-task-cron-no-next = no next time
+bg-task-cron-loading = reading plans…
+bg-task-cron-unavailable = plans unavailable
+bg-task-cron-failed = plan read failed: { $detail }
+bg-task-cron-stale = plan read failed, showing last successful result: { $detail }
+bg-task-cron-stale-mark = stale
+bg-task-cron-retry = retry
+bg-task-cron-empty = no plans
+bg-task-cron-target-gone = plan no longer exists: { $target }
 
 # ---- MCP Panel ----
 panel-mcp-phase-pending = pending

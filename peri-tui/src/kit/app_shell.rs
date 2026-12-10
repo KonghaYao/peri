@@ -254,7 +254,13 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             )
                         }
                         CenterBand(grid: grid) {
-                            BgTaskArea()
+                            BgTaskArea(
+                                max_width: grid.line_width() as usize,
+                                max_height: crate::kit::bg_task_area::rows::bottom_area_budget(
+                                    term_h,
+                                    plan.status_bar.height(),
+                                ),
+                            )
                         }
                     }
                     // 图片预览浮层（T7）：与 PopupOverlay 同级、不参与 flex；

@@ -2,6 +2,9 @@
 //!
 //! 同一 session-generation 保留 last-good；代次变化由 reset_services 清理缓存。
 //! 无可查询会话时只允许带启动提示的静态 hooks/plugins，不直接发布任何 atom。
+//!
+//! 每个来源的失败只写回自己的字段：`plugin/list` 失败不证明 `cron/list` 失败，
+//! 反之亦然。Cron 另有读取阶段——空列表只有在成功快照里才表示「零项」。
 
 use serde::Deserialize;
 use serde_json::json;
@@ -13,7 +16,27 @@ pub(super) struct SessionServices {
     pub plugins: Vec<PluginSummary>,
     pub mcp_servers: Vec<McpServerSummary>,
     pub mcp: McpStatusSnapshot,
-    pub cron_jobs: Vec<CronJobSummary>,
+    pub cron: CronObservation,
+}
+
+/// Cron 计划快照的本来源观察值。
+///
+/// `jobs` 只在同一实例内保留：作用域变化（会话、客户端代次、前端重置）会整体
+/// 重建本结构，上一实例的列表不会成为新实例的 last-good。
+pub(super) struct CronObservation {
+    pub phase: CronProjectionPhase,
+    pub jobs: Vec<CronJobSummary>,
+    pub error: Option<String>,
+}
+
+impl Default for CronObservation {
+    fn default() -> Self {
+        Self {
+            phase: CronProjectionPhase::Unavailable,
+            jobs: Vec::new(),
+            error: None,
+        }
+    }
 }
 
 impl Default for SessionServices {
@@ -26,7 +49,7 @@ impl Default for SessionServices {
                 init_phase: McpInitPhase::Failed,
                 ..Default::default()
             },
-            cron_jobs: Vec::new(),
+            cron: CronObservation::default(),
         }
     }
 }
@@ -34,7 +57,19 @@ impl Default for SessionServices {
 pub(super) struct ServiceObservation {
     pub hooks: Vec<HookSummary>,
     pub plugins: Vec<PluginSummary>,
+    /// 会话不可用（启动、无客户端或切换中）——服务级状态，不属于任何单一来源。
     pub error: Option<String>,
+    /// `plugin/list` 本来源失败。
+    pub plugin_error: Option<String>,
+    /// `mcp/list` 本来源失败。
+    pub mcp_error: Option<String>,
+}
+
+/// 单次采样里各查询来源的失败摘要。
+#[derive(Default)]
+pub(super) struct SourceErrors {
+    pub plugin: Option<String>,
+    pub mcp: Option<String>,
 }
 
 impl SessionServices {
@@ -48,11 +83,18 @@ impl SessionServices {
             && !session_id.is_empty()
             && identity.is_some_and(|owner| owner.0 == session_id)
         {
-            let error = query(client, session_id, self).await;
+            // 本实例首次进入可查询状态：先标 Loading，空列表不能顶替「读取中」。
+            if self.cron.phase == CronProjectionPhase::Unavailable {
+                self.cron.phase = CronProjectionPhase::Loading;
+                self.cron.error = None;
+            }
+            let errors = query(client, session_id, self).await;
             return ServiceObservation {
                 hooks: self.hooks.clone(),
                 plugins: self.plugins.clone(),
-                error,
+                error: None,
+                plugin_error: errors.plugin,
+                mcp_error: errors.mcp,
             };
         }
         *self = Self::default();
@@ -72,6 +114,8 @@ impl SessionServices {
             hooks,
             plugins,
             error,
+            plugin_error: None,
+            mcp_error: None,
         }
     }
 }
@@ -166,14 +210,14 @@ pub(super) async fn query(
     client: &AcpTuiClient,
     session_id: &str,
     result: &mut SessionServices,
-) -> Option<String> {
+) -> SourceErrors {
     let params = json!({"sessionId":session_id});
     let (plugins, mcp, cron) = tokio::join!(
         request(client, "plugin/list", params.clone()),
         request(client, "mcp/list", params.clone()),
         request(client, "cron/list", params),
     );
-    let mut errors = Vec::new();
+    let mut errors = SourceErrors::default();
     match plugins.and_then(|value| {
         serde_json::from_value::<Plugins>(value)
             .map_err(|error| peri_acp::transport::types::AcpError::new(-32603, error.to_string()))
@@ -189,7 +233,7 @@ pub(super) async fn query(
                 })
                 .collect();
         }
-        Err(error) => errors.push(format!("plugin/list: {error}")),
+        Err(error) => errors.plugin = Some(format!("plugin/list: {error}")),
     }
     match mcp.and_then(|value| decode_mcp(value, client.supports_mcp_control())) {
         Ok((mcp, servers)) => {
@@ -198,38 +242,63 @@ pub(super) async fn query(
         }
         Err(error) => {
             result.mcp.init_phase = McpInitPhase::Failed;
-            errors.push(format!("mcp/list: {error}"));
+            errors.mcp = Some(format!("mcp/list: {error}"));
         }
     }
-    match cron.and_then(|value| {
-        serde_json::from_value::<CronJobs>(value)
-            .map_err(|error| peri_acp::transport::types::AcpError::new(-32603, error.to_string()))
-    }) {
+    match cron.and_then(decode_cron) {
         Ok(jobs) => {
-            result.cron_jobs = jobs
-                .jobs
-                .into_iter()
-                .map(|job| CronJobSummary {
-                    id: job.id,
-                    expression: job.expression,
-                    prompt: job.prompt,
-                    enabled: job.enabled,
-                    next_fire: job.next_fire,
-                })
-                .collect()
+            result.cron.jobs = jobs;
+            result.cron.phase = CronProjectionPhase::Ready;
+            result.cron.error = None;
         }
-        Err(error) => errors.push(format!("cron/list: {error}")),
+        Err(error) => {
+            // 同一实例内的暂时失败保留上次成功值并要求标记过期；从未成功过则是失败。
+            result.cron.phase = if result.cron.has_success_value() {
+                CronProjectionPhase::Stale
+            } else {
+                CronProjectionPhase::Failed
+            };
+            result.cron.error = Some(format!("cron/list: {error}"));
+        }
     }
-    if errors.is_empty() {
-        None
-    } else {
-        let detail = errors.join("; ");
-        tracing::warn!(session_id, %detail, "session service projection failed; retaining same-generation successful data");
-        Some(crate::i18n::tr_args(
-            "service-projection-failed",
-            &[("detail".into(), fluent_bundle::FluentValue::from(detail))],
-        ))
+    if errors.plugin.is_some() || errors.mcp.is_some() {
+        tracing::warn!(
+            session_id,
+            plugin = ?errors.plugin,
+            mcp = ?errors.mcp,
+            "session service projection source failed; other sources keep their own values"
+        );
     }
+    errors
+}
+
+impl CronObservation {
+    /// 本次失败前是否已有同一实例的成功列表（决定保留只读值还是直接报失败）。
+    fn has_success_value(&self) -> bool {
+        matches!(
+            self.phase,
+            CronProjectionPhase::Ready | CronProjectionPhase::Stale
+        )
+    }
+}
+
+/// 解码 `cron/list` 的计划列表；采样与按需重读共用同一份投影。
+pub(super) fn decode_cron(
+    value: serde_json::Value,
+) -> Result<Vec<CronJobSummary>, peri_acp::transport::types::AcpError> {
+    let jobs = serde_json::from_value::<CronJobs>(value)
+        .map_err(|error| peri_acp::transport::types::AcpError::new(-32603, error.to_string()))?;
+    Ok(jobs
+        .jobs
+        .into_iter()
+        .map(|job| CronJobSummary {
+            id: job.id,
+            expression: job.expression,
+            prompt: job.prompt,
+            enabled: job.enabled,
+            next_fire: job.next_fire,
+        })
+        .collect())
 }
 
 pub(super) fn decode_mcp(
@@ -323,6 +392,8 @@ async fn request(
 mod tests;
 
 use crate::kit::atoms::CronJobSummary;
+
+use crate::kit::atoms::CronProjectionPhase;
 
 use crate::kit::atoms::HookSummary;
 

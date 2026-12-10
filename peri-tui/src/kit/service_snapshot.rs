@@ -7,6 +7,7 @@
 //! 叠加相同 key 的刷新，但仍会等待本 tick 其它观察值。
 
 mod commit;
+mod cron_refresh;
 mod file_scan;
 mod mcp_refresh;
 mod memory_scan;
@@ -36,6 +37,11 @@ mod refresh;
 pub use refresh::*;
 
 pub(crate) use commit::{SessionFieldUpdate, publish_session_fields};
+pub(crate) use cron_refresh::refresh_cron_projection;
+pub(crate) use cron_refresh::spawn_cron_refresh;
+
+#[cfg(test)]
+pub(crate) use cron_refresh::RefreshGuard;
 pub(crate) use mcp_refresh::refresh_mcp_projection;
 
 #[cfg(test)]

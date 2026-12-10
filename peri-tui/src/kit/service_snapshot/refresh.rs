@@ -180,7 +180,14 @@ pub(super) async fn tick_once(
         .metadata
         .refresh(src.client.as_ref(), &session_id, base_metadata)
         .await;
-    let cron_jobs = slow.services.cron_jobs.clone();
+    let cron_jobs = slow.services.cron.jobs.clone();
+    let cron_projection = crate::kit::atoms::CronProjection {
+        phase: slow.services.cron.phase,
+        error: slow.services.cron.error.clone(),
+        // 来源作用域取本批观察的身份：提交门保证它与当前会话实例一致。
+        session_id: session_id.clone(),
+        bridge_reset,
+    };
     let services_patch = ServiceSnapshotPatch {
         mcp: slow.services.mcp.clone(),
         cron_total: cron_jobs.len(),
@@ -219,10 +226,13 @@ pub(super) async fn tick_once(
         ProjectionAtoms {
             title: metadata.title,
             projection_error: services.error,
+            plugin_error: services.plugin_error,
+            mcp_error: services.mcp_error,
             thread_error,
             has_more,
             threads: thread_observation.entries,
             cron_jobs,
+            cron: cron_projection,
             files: slow.files.entries.clone(),
             hooks: services.hooks,
             plugins: services.plugins,

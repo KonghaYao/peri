@@ -5,6 +5,7 @@ use super::ACTIVE_SESSION_ID;
 use super::AcpTuiClient;
 use super::BRIDGE_RESET_COUNTER;
 use super::CRON_JOBS;
+use super::CRON_PROJECTION;
 use super::CURRENT_SESSION_TITLE;
 use super::FILE_LIST;
 use super::HOOK_LIST;
@@ -268,3 +269,51 @@ fn test_action_refresh_invalidates_older_periodic_projection() {
 }
 
 use crate::kit::atoms::McpInitPhase;
+
+/// 迟到批次（重置代次已前进）必须整批丢弃：它不能清空当前有效的计划列表，
+/// 也不能把读取阶段改回未就绪。
+#[test]
+#[serial]
+fn late_batch_cannot_clear_the_current_cron_view() {
+    let identity = reset();
+    let ready = super::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: identity.session_id.clone(),
+        bridge_reset: identity.bridge_reset,
+    };
+    *CRON_JOBS.state().write() = vec![super::CronJobSummary {
+        id: "job-a".into(),
+        expression: "5 1 * * *".into(),
+        enabled: true,
+        ..Default::default()
+    }];
+    CRON_PROJECTION.set(ready.clone());
+    BRIDGE_RESET_COUNTER.set(identity.bridge_reset.wrapping_add(1));
+    assert!(
+        !super::commit_projection(
+            None,
+            &identity,
+            &[SnapshotPatch::Cwd("stale".into())],
+            ProjectionAtoms {
+                cron_jobs: Vec::new(),
+                cron: super::CronProjection::default(),
+                ..ProjectionAtoms::default()
+            },
+        ),
+        "身份失效门必须拒绝迟到整批"
+    );
+    assert_eq!(
+        CRON_JOBS.state().read().len(),
+        1,
+        "迟到响应不能清除当前有效视图"
+    );
+    assert_eq!(
+        *CRON_PROJECTION.state().read(),
+        ready,
+        "迟到响应不能改写当前读取阶段"
+    );
+    reset();
+    *CRON_JOBS.state().write() = Vec::new();
+    CRON_PROJECTION.set(super::CronProjection::default());
+}

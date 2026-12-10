@@ -75,6 +75,9 @@ struct PanelAtomsGuard {
     jobs: Vec<CronJobSummary>,
     action_error: Option<String>,
     scroll_owner: Option<crate::kit::panel_scroll::PanelScrollOwner>,
+    projection: crate::kit::atoms::CronProjection,
+    locate: Option<String>,
+    notification: Option<crate::kit::atoms::Notification>,
 }
 
 impl PanelAtomsGuard {
@@ -83,10 +86,25 @@ impl PanelAtomsGuard {
             jobs: CRON_JOBS.state().read().clone(),
             action_error: CRON_ACTION_ERROR.state().read().clone(),
             scroll_owner: PANEL_SCROLL_OWNER.state().read().clone(),
+            projection: CRON_PROJECTION.state().read().clone(),
+            locate: CRON_LOCATE_JOB_ID.state().read().clone(),
+            notification: NOTIFICATION.state().write().take(),
         };
         *CRON_JOBS.state().write() = jobs;
         *CRON_ACTION_ERROR.state().write() = None;
+        CRON_PROJECTION.set(crate::kit::atoms::CronProjection::default());
+        *CRON_LOCATE_JOB_ID.state().write() = None;
         previous
+    }
+
+    /// 当前会话实例下的读取阶段——面板只在来源连续时展示状态文案。
+    fn set_phase(&self, phase: crate::kit::atoms::CronProjectionPhase, error: Option<&str>) {
+        CRON_PROJECTION.set(crate::kit::atoms::CronProjection {
+            phase,
+            error: error.map(str::to_string),
+            session_id: crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone(),
+            bridge_reset: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
+        });
     }
 }
 
@@ -95,6 +113,9 @@ impl Drop for PanelAtomsGuard {
         *CRON_JOBS.state().write() = std::mem::take(&mut self.jobs);
         *CRON_ACTION_ERROR.state().write() = self.action_error.take();
         *PANEL_SCROLL_OWNER.state().write() = self.scroll_owner.take();
+        CRON_PROJECTION.set(self.projection.clone());
+        *CRON_LOCATE_JOB_ID.state().write() = self.locate.take();
+        *NOTIFICATION.state().write() = self.notification.take();
     }
 }
 
@@ -522,3 +543,104 @@ use crate::kit::atoms::CRON_JOBS;
 use crate::kit::atoms::CronJobSummary;
 
 use crate::kit::atoms::PANEL_SCROLL_OWNER;
+
+#[test]
+#[serial]
+fn locate_request_selects_the_full_id_after_reorder() {
+    let _guard = PanelAtomsGuard::install(vec![job(2), job(0), job(1)]);
+    *CRON_LOCATE_JOB_ID.state().write() = Some("job0".into());
+    let buf = mount_panel_frames(2, |frame, panel| {
+        if frame == 1 {
+            assert_eq!(
+                *panel.selected.read(),
+                1,
+                "定位按完整 ID 解析，不按下标或行序"
+            );
+            assert_eq!(
+                *CRON_LOCATE_JOB_ID.state().read(),
+                None,
+                "定位请求是一次性的"
+            );
+        }
+    });
+    let text = buffer_text(&buf);
+    assert!(
+        text.contains("> 2. expr00"),
+        "定位后高亮必须落在 job0 当前所在行：{text}"
+    );
+    assert!(
+        CRON_ACTION_ERROR.state().read().is_none(),
+        "查看不得触发启停动作"
+    );
+}
+
+#[test]
+#[serial]
+fn locate_request_for_a_vanished_plan_notifies_without_selecting() {
+    let _guard = PanelAtomsGuard::install(vec![job(0)]);
+    *CRON_LOCATE_JOB_ID.state().write() = Some("job-gone".into());
+    mount_panel_frames(2, |frame, panel| {
+        if frame == 1 {
+            assert_eq!(*panel.selected.read(), 0, "目标消失时保持原选中项");
+        }
+    });
+    let notification = NOTIFICATION
+        .state()
+        .read()
+        .as_ref()
+        .map(|notification| notification.message.clone())
+        .expect("目标消失必须提示");
+    assert!(notification.contains("job-gone"), "{notification}");
+}
+
+#[test]
+#[serial]
+fn loading_state_is_not_rendered_as_empty() {
+    let guard = PanelAtomsGuard::install(Vec::new());
+    guard.set_phase(crate::kit::atoms::CronProjectionPhase::Loading, None);
+    let text = buffer_text(&mount_panel(|_| {}));
+    assert!(
+        text.contains(crate::i18n::tr("panel-cron-loading").trim()),
+        "加载中必须单独呈现：{text}"
+    );
+    assert!(
+        !text.contains(crate::i18n::tr("panel-cron-empty").trim()),
+        "加载中不得写成暂未配置：{text}"
+    );
+}
+
+#[test]
+#[serial]
+fn read_failure_is_not_rendered_as_empty() {
+    let guard = PanelAtomsGuard::install(Vec::new());
+    guard.set_phase(
+        crate::kit::atoms::CronProjectionPhase::Failed,
+        Some("cron/list: boom"),
+    );
+    let text = buffer_text(&mount_panel(|_| {}));
+    assert!(text.contains("cron/list: boom"), "失败原因必须可见：{text}");
+    assert!(
+        !text.contains(crate::i18n::tr("panel-cron-empty").trim()),
+        "读取失败不得写成暂未配置：{text}"
+    );
+}
+
+#[test]
+#[serial]
+fn next_fire_is_shown_with_date_and_timezone() {
+    let mut entry = job(0);
+    entry.next_fire = Some(
+        chrono::DateTime::parse_from_rfc3339("2026-12-10T01:45:00Z")
+            .expect("panel fixture timestamp is valid RFC3339")
+            .with_timezone(&chrono::Utc),
+    );
+    let _guard = PanelAtomsGuard::install(vec![entry]);
+    let text = buffer_text(&mount_panel(|_| {}));
+    assert!(text.contains("UTC"), "计划时间必须标明时区：{text}");
+}
+
+use crate::kit::atoms::CRON_LOCATE_JOB_ID;
+
+use crate::kit::atoms::CRON_PROJECTION;
+
+use crate::kit::atoms::NOTIFICATION;
