@@ -13,22 +13,13 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use super::maintenance::{self, Maintenance, MaintenanceOptions};
 use super::modes::{self, Assembly, SessionHostStartup, SessionHostStop};
 use super::supervise::{NamedTask, TaskRole, TaskSet};
 use super::{bind_listener, signal, stores, vaults, BootstrapConfig, BootstrapError};
 use crate::http::{build_router, AppState};
 use crate::store::process_lock::{self, ProcessLock};
 use crate::store::{SwarmStateStoreConfig, SwarmStore};
-
-/// How idle allocator pages are returned to the OS.
-///
-/// One burst of 1000 empty sessions leaves roughly 1.3 GiB of freed-but-retained
-/// glibc arena pages behind. The pages are reusable by later allocations, but
-/// glibc never hands them back on its own, so the process keeps that high-water
-/// RSS until restarted. Ten minutes bounds the retention window without adding
-/// scheduling pressure to a maintenance-only task. Both modes need it: Mini
-/// hosts the same sessions in-process.
-const ALLOCATOR_TRIM_INTERVAL: Duration = Duration::from_secs(600);
 
 /// After a Mini acquires the state-store lock, wait out the previous owner's
 /// fail-close window before opening stores or settling. The old owner checks
@@ -53,6 +44,8 @@ pub(super) enum LaunchMode {
 pub(super) struct LaunchEnv {
     #[cfg(feature = "telemetry")]
     pub(super) telemetry: Option<crate::telemetry::HttpTelemetry>,
+    #[cfg(feature = "telemetry")]
+    pub(super) metrics: Option<crate::telemetry::RuntimeMetrics>,
 }
 
 impl LaunchEnv {
@@ -60,7 +53,10 @@ impl LaunchEnv {
     pub(super) const fn plain() -> Self {
         #[cfg(feature = "telemetry")]
         {
-            Self { telemetry: None }
+            Self {
+                telemetry: None,
+                metrics: None,
+            }
         }
         #[cfg(not(feature = "telemetry"))]
         {
@@ -69,8 +65,11 @@ impl LaunchEnv {
     }
 
     #[cfg(feature = "telemetry")]
-    pub(super) const fn with_telemetry(telemetry: Option<crate::telemetry::HttpTelemetry>) -> Self {
-        Self { telemetry }
+    pub(super) fn from_process(process: crate::telemetry::ProcessTelemetry) -> Self {
+        Self {
+            telemetry: process.http,
+            metrics: process.metrics,
+        }
     }
 }
 
@@ -151,6 +150,9 @@ where
         tasks: mode_tasks,
         startup,
         host_stop,
+        stats,
+        counters,
+        limits,
     } = assembly;
 
     // The ownership lock is already held, so no successor can scan while this
@@ -231,12 +233,25 @@ where
     // drained explicitly after host_stop so a successor cannot start scanning
     // and settling while the previous host is still closing.
     // Maintenance only: a panic or a failed trim is logged and never stops the
-    // gateway, so this task is optional and drained last.
-    tasks.add(NamedTask::new(
-        "allocator trim",
-        TaskRole::Optional,
-        allocator_trim(shutdown.clone()),
+    // gateway, so this task is optional and drained last. It reads counters and
+    // the state pool; it never writes either store.
+    let maintenance = Arc::new(Maintenance::new(
+        Arc::clone(&stats),
+        counters.clone(),
+        Some(Arc::clone(&stores.state)),
+        #[cfg(feature = "telemetry")]
+        env.metrics,
+        MaintenanceOptions {
+            stats_interval: config.stats_interval,
+            trim_interval: maintenance::ALLOCATOR_TRIM_INTERVAL,
+            limits,
+        },
     ));
+    tasks.add(NamedTask::new("process maintenance", TaskRole::Optional, {
+        let maintenance = Arc::clone(&maintenance);
+        let shutdown = shutdown.clone();
+        async move { maintenance.run(shutdown).await }
+    }));
 
     match mode {
         LaunchMode::Mini => {
@@ -264,6 +279,9 @@ where
     if let Some(host_stop) = host_stop.as_deref() {
         stop_hosts(host_stop).await;
     }
+    // Post-stop, pre-drain: hosts are gone, and the state pool is still
+    // readable. `live_hosts` therefore reports 0 or the unconfirmed remainder.
+    maintenance.log_snapshot("shutdown");
     // Release Mini ownership only after hosts stopped and settled their turns.
     lock_shutdown.cancel();
     tasks.drain_lock().await;
@@ -386,42 +404,6 @@ async fn stop_hosts(host_stop: &dyn SessionHostStop) {
         }
     }
 }
-
-/// Return allocator pages periodically until the process stops.
-async fn allocator_trim(shutdown: CancellationToken) -> Result<(), String> {
-    let mut ticker = tokio::time::interval(ALLOCATOR_TRIM_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // `interval` fires once immediately; consume it so the first trim
-    // happens one full interval after start.
-    ticker.tick().await;
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => return Ok(()),
-            _ = ticker.tick() => {
-                // Blocking libc call: keep it off the reactor thread.
-                if tokio::task::spawn_blocking(trim_allocator).await.is_err() {
-                    tracing::warn!("allocator trim task failed");
-                }
-            }
-        }
-    }
-}
-
-/// Return free allocator pages to the OS (Linux/glibc only; a no-op elsewhere).
-///
-/// Only glibc retains trimmed-free arena memory after a burst; elsewhere this
-/// stays a no-op so the maintenance task keeps one shape on every target.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn trim_allocator() {
-    // SAFETY: glibc's malloc_trim is thread-safe; it only returns free pages
-    // to the OS and never invalidates live allocations.
-    unsafe {
-        libc::malloc_trim(0);
-    }
-}
-
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn trim_allocator() {}
 
 #[cfg(test)]
 #[path = "launch_test.rs"]

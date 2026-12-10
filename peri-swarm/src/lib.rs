@@ -9,6 +9,7 @@
 //! - [`actor::swarm`] + [`gateway`]：S5 的 Rivet actor 与网关适配器；actor 持有
 //!   会话，网关只做 `logicalId → rootSessionId` 路由与 SSE 转发（`rivet` feature）。
 //! - [`bootstrap`]：S6b 的进程入口（两个 PostgreSQL 库、部署注入、registry + axum）。
+//! - [`observability`]：进程内生命周期计数与稳定运行时快照（维护任务与 OTLP 共用）。
 //! - `telemetry`：OTLP/HTTP 导出（`telemetry` feature）；未配置 endpoint 时为 no-op。
 //! - [`telemetry_env`]：始终编译的 OTel 变量名与“是否请求导出”，供精简构建 fail fast。
 //!
@@ -27,6 +28,8 @@ mod event_stream;
 #[cfg(feature = "rivet")]
 pub mod gateway;
 pub mod http;
+// Process-local lifecycle counters and the stable runtime snapshot schema.
+pub mod observability;
 pub mod sandbox;
 pub mod scheduler;
 pub mod service;

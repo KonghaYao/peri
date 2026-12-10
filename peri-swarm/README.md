@@ -65,6 +65,13 @@ Rust 二进制必须经补丁脚本构建；直接 `cargo run -p peri-swarm` 会
 | `PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK` | 否 | `src/bootstrap.rs` → `src/config.rs::parse_sandbox_allow_non_loopback` → `validate_sandbox_url` | 默认关；跨容器/Compose 服务名需要开启。开启后仍只接受 `http`、显式端口、loopback/RFC1918/ULA/link-local 字面地址或内部域名；`0.0.0.0`、`::` 与公网字面地址拒绝 |
 | `PERI_SWARM_BUN_TOKEN` | 否 | `src/bootstrap.rs` → `SandboxClientConfig.token`；`src/sandbox/client.rs` | 沙箱外层 Bearer 值；设置 base URL 时必填（与上一变量二选一）。名字沿用已移除的 Bun 服务，与 peri-sandbox-service 共享 |
 | `PERI_SWARM_SSE_HEARTBEAT_MS` | 否 | `src/config.rs::parse_sse_heartbeat`（bootstrap 调用）→ `src/http/handlers.rs` / `src/http/sse.rs` | `1..=600000`，默认 `15000`；非法值启动失败 |
+| `PERI_SWARM_SESSION_IDLE_SECS` | 否 | `src/config.rs::parse_session_idle` → `src/bootstrap/modes.rs::LocalOptions` | Mini 空闲退役秒数，默认 `300`；`0` 关闭；非负整数，非法值启动失败；Cluster 忽略（Rivet 负责 actor sleep） |
+| `PERI_SWARM_STATS_INTERVAL_SECS` | 否 | `src/config.rs::parse_stats_interval` → `src/bootstrap/maintenance.rs` | 周期运行状态快照秒数，默认 `60`；`0` 关闭周期日志；非负整数，非法值启动失败。关闭时仍在 `host_stop` 之后输出一次 `shutdown` 快照 |
+
+运行状态快照固定为 `report_version: 1` 的 JSON（`src/observability/snapshot.rs`），每行
+`tracing::info!` 目标 `peri_swarm::maintenance`；字段只含计数、枚举与进程事实，不包含
+`logicalId`、root session、工具名、URL 或凭据。Mini 报告目录 gauge，Cluster 的目录字段为
+`null`；会话库连接池不可观测，固定 `null`。
 
 Vaults 另读 `PERI_SWARM_VAULTS_ENABLED`、`PERI_SWARM_VAULT_KEY_ENV`、
 `PERI_SANDBOX_VAULT_SOCKET`（Rust 网关与 `vault-drain`）与

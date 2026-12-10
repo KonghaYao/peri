@@ -159,6 +159,12 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `PERI_SWARM_AUTOMATION_LEASE_SECS` | 一个副本持有已领取 invocation 的租约秒数，默认 `120`，有效范围 `10..=3600`；过期后可被其他副本重抢。 | 同上 |
 | `PERI_SWARM_AUTOMATION_MAX_ATTEMPTS` | 可重试投递失败的最大尝试次数，默认 `5`，有效范围 `1..=20`；超限写 `failed delivery_attempts_exhausted`。 | 同上 |
 
+## Swarm 网关维护
+
+| 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
+| --- | --- | --- |
+| `PERI_SWARM_STATS_INTERVAL_SECS` | 周期运行状态快照的秒数，默认 `60`；非负整数，`0` 关闭周期日志，非法值拒绝启动。关闭周期日志时仍在进程 `host_stop` 之后输出一次 `shutdown` 快照；快照只含计数、枚举与进程事实，不含会话 ID、工具名、URL 或凭据。完整网关变量表见 [peri-swarm 运维说明](../../peri-swarm/README.md#环境变量网关)。 | `peri-swarm/src/config.rs`、`peri-swarm/src/bootstrap/maintenance.rs`、`peri-swarm/src/observability/snapshot.rs` |
+
 ## 动态环境变量入口
 
 以下机制允许配置决定变量**名称**，因此没有可穷举的固定名字；具体名字由部署或用户配置维护：

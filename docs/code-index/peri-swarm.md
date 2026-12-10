@@ -15,7 +15,7 @@
 | 导出入口 | 实现文件 |
 | --- | --- |
 | `peri-swarm/src/main.rs`（进程入口；统一 telemetry init、`--mini`、`vault-rekey`、`vault-drain`） | [`peri-swarm/src/bootstrap.rs`](../../peri-swarm/src/bootstrap.rs) |
-| `peri-swarm/src/bootstrap.rs`（`BootstrapConfig::from_env`、`run`、`run_mini`、共享进程生命周期、必要任务监督、Mini 进程锁与 profile 槽投影） | [`peri-swarm/src/bootstrap/launch.rs`](../../peri-swarm/src/bootstrap/launch.rs)、[`peri-swarm/src/bootstrap/supervise.rs`](../../peri-swarm/src/bootstrap/supervise.rs)、[`peri-swarm/src/bootstrap/tasks.rs`](../../peri-swarm/src/bootstrap/tasks.rs)、[`peri-swarm/src/bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs)、[`peri-swarm/src/bootstrap/stores.rs`](../../peri-swarm/src/bootstrap/stores.rs)、[`peri-swarm/src/bootstrap/mini.rs`](../../peri-swarm/src/bootstrap/mini.rs)、[`peri-swarm/src/bootstrap/profile_slots.rs`](../../peri-swarm/src/bootstrap/profile_slots.rs) |
+| `peri-swarm/src/bootstrap.rs`（`BootstrapConfig::from_env`、`run`、`run_mini`、共享进程生命周期、必要任务监督、Mini 进程锁与 profile 槽投影；`PERI_SWARM_STATS_INTERVAL_SECS` 快照间隔） | [`peri-swarm/src/bootstrap/launch.rs`](../../peri-swarm/src/bootstrap/launch.rs)、[`peri-swarm/src/bootstrap/maintenance.rs`](../../peri-swarm/src/bootstrap/maintenance.rs)、[`peri-swarm/src/bootstrap/supervise.rs`](../../peri-swarm/src/bootstrap/supervise.rs)、[`peri-swarm/src/bootstrap/tasks.rs`](../../peri-swarm/src/bootstrap/tasks.rs)、[`peri-swarm/src/bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs)、[`peri-swarm/src/bootstrap/stores.rs`](../../peri-swarm/src/bootstrap/stores.rs)、[`peri-swarm/src/bootstrap/mini.rs`](../../peri-swarm/src/bootstrap/mini.rs)、[`peri-swarm/src/bootstrap/profile_slots.rs`](../../peri-swarm/src/bootstrap/profile_slots.rs) |
 | `peri-swarm/src/config.rs`（`SwarmConfig::from_env`、bind/鉴权/SSE 心跳/沙箱开关；Mini 空闲秒数 `PERI_SWARM_SESSION_IDLE_SECS`，默认 300，`0` 关闭） | [`peri-swarm/src/config.rs`](../../peri-swarm/src/config.rs)、[`peri-swarm/src/config_vaults.rs`](../../peri-swarm/src/config_vaults.rs)、[`peri-swarm/src/config_automations.rs`](../../peri-swarm/src/config_automations.rs) |
 | `peri-swarm/src/bootstrap_vaults.rs`（Vault 维护子命令与网关 TLS 包装） | [`peri-swarm/src/bootstrap_vaults/tls.rs`](../../peri-swarm/src/bootstrap_vaults/tls.rs) |
 | `peri-swarm/src/lib.rs`（公共重导出与 feature 边界） | [`peri-swarm/src/lib.rs`](../../peri-swarm/src/lib.rs) |
@@ -41,6 +41,23 @@ attempts/success/partial/failure，只在后台计数、不改变请求结果。
 Mini 且不探测 Engine。无 `telemetry` 构建由
 [`peri-swarm/src/telemetry_env.rs`](../../peri-swarm/src/telemetry_env.rs)
 在启动前检查 endpoint 变量，显式请求 OTLP 时 fail fast，错误只列变量名。
+
+## 运行时观测与维护
+
+`observability/` 只做进程内观测，不参与准入、退役或 turn 结果；计数器饱和减并把无匹配的释放
+记为 `anomalies`。快照 schema（`report_version: 1`）字段顺序固定，模式不适用的字段写 `null`
+而非 `0`。维护任务只读计数、目录 gauge 与状态库连接池，不写库；关闭顺序是 `host_stop` 后写一次
+最终快照，然后 `drain_all` 结束维护任务，最后关闭两个库。
+
+| 入口 | 实现文件 |
+| --- | --- |
+| `observability::LifecycleCounters`（host/turn/init/managed/subscription/gap/lag/stop 原子计数、`StatsSource`、`DirectorySnapshot`） | [`peri-swarm/src/observability/mod.rs`](../../peri-swarm/src/observability/mod.rs) |
+| `observability::RuntimeSnapshot`（稳定 JSON schema、Mini/Cluster 的 `null` 规则、`LimitsSnapshot`） | [`peri-swarm/src/observability/snapshot.rs`](../../peri-swarm/src/observability/snapshot.rs) |
+| 进程 footprint（Linux `/proc/self`，macOS `getrusage` + `proc_pidinfo`，其他 `None`） | [`peri-swarm/src/observability/footprint.rs`](../../peri-swarm/src/observability/footprint.rs) |
+| 600s allocator trim + 周期快照 + 取消即停；`PERI_SWARM_STATS_INTERVAL_SECS`（默认 60，`0` 关闭周期日志） | [`peri-swarm/src/bootstrap/maintenance.rs`](../../peri-swarm/src/bootstrap/maintenance.rs) |
+| 模式统计源（`MiniStatsSource` 目录 gauge、`ClusterStatsSource` 目录 `null`）与 `Assembly` | [`peri-swarm/src/bootstrap/modes.rs`](../../peri-swarm/src/bootstrap/modes.rs) |
+| 状态库连接池读数 `SwarmStateStore::pool_stats()`（`size`/`num_idle`/`max`） | [`peri-swarm/src/store/postgres/mod.rs`](../../peri-swarm/src/store/postgres/mod.rs) |
+| OTLP `peri_swarm.runtime.*` gauges（仅 `telemetry` feature 且 exporter 存在；标签只有 `reason`/`outcome`） | [`peri-swarm/src/telemetry/runtime.rs`](../../peri-swarm/src/telemetry/runtime.rs) |
 
 ## HTTP 层
 

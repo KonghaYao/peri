@@ -37,6 +37,8 @@ pub(super) struct StreamHub {
     sender: broadcast::Sender<StreamEvent>,
     tail: Arc<AtomicU64>,
     end: watch::Sender<Option<GapReason>>,
+    /// Process-level stream counters (subscriber leases and gaps).
+    counters: crate::observability::LifecycleCounters,
 }
 
 impl StreamHub {
@@ -67,7 +69,8 @@ impl StreamHub {
         if self.sender.receiver_count() > limit.max(1) {
             return Err(SwarmError::subscription_budget_exhausted());
         }
-        let stream = SubscriptionStream::ending(live, self.end.subscribe());
+        let stream = SubscriptionStream::ending(live, self.end.subscribe())
+            .with_lag_counter(self.counters.clone());
         Ok(match on_release {
             Some(on_release) => stream.with_release(on_release),
             None => stream,
@@ -110,6 +113,7 @@ impl AcpSwarmService {
             sender,
             tail: Arc::new(AtomicU64::new(0)),
             end,
+            counters: self.counters.clone(),
         };
         *hub = Some(created.clone());
         created
@@ -126,6 +130,7 @@ impl AcpSwarmService {
         let mut hub = self.hub.lock();
         if hub.as_ref().is_some_and(|hub| hub.logical_id == logical_id) {
             if let Some(current) = hub.take() {
+                self.counters.gap_recorded(reason);
                 let _ = current.end.send(Some(reason));
             }
         }

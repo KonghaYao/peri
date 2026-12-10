@@ -56,6 +56,7 @@
 //! | `PERI_SWARM_SANDBOX_BEARER_ENV` | alternative: **name** of the variable holding that token |
 //! | `PERI_SWARM_SSE_HEARTBEAT_MS` | SSE heartbeat in milliseconds, default `15000` |
 //! | `PERI_SWARM_SESSION_IDLE_SECS` | Mini session idle retirement in seconds, default `300`; `0` disables it |
+//! | `PERI_SWARM_STATS_INTERVAL_SECS` | periodic runtime snapshot in seconds, default `60`; `0` disables the periodic log (the shutdown snapshot still runs) |
 //! | `PERI_SWARM_RIVET_ENDPOINT` | engine endpoint, default `http://127.0.0.1:6420` (plaintext `http` only) |
 //! | `PERI_SWARM_RIVET_TOKEN_ENV` | **name** of the variable holding the engine token; required for a non-loopback endpoint |
 //! | `PERI_SWARM_RIVET_NAMESPACE` | engine namespace (deployment identity), default `default` |
@@ -77,10 +78,10 @@ use crate::actor::service::ActorServiceConfig;
 use crate::config::{
     is_env_var_name, is_loopback_endpoint, optional_non_empty, parse_bind,
     parse_bind_allow_non_loopback, parse_sandbox_allow_non_loopback, parse_session_idle,
-    parse_sse_heartbeat, validate_rivet_endpoint, validate_rivet_identity, validate_sandbox_url,
-    validate_state_store_locator, ConfigError, DeploymentApiKey, ModelConfig, PostgresLocator,
-    SessionStoreConfig, StoreAccess, SwarmConfig, API_KEY_ENV, BIND_ENV, MODEL_ENV,
-    SANDBOX_BASE_URL_ENV, SANDBOX_BEARER_ENV, SANDBOX_TOKEN_ENV, WORKSPACE_ROOT_ENV,
+    parse_sse_heartbeat, parse_stats_interval, validate_rivet_endpoint, validate_rivet_identity,
+    validate_sandbox_url, validate_state_store_locator, ConfigError, DeploymentApiKey, ModelConfig,
+    PostgresLocator, SessionStoreConfig, StoreAccess, SwarmConfig, API_KEY_ENV, BIND_ENV,
+    MODEL_ENV, SANDBOX_BASE_URL_ENV, SANDBOX_BEARER_ENV, SANDBOX_TOKEN_ENV, WORKSPACE_ROOT_ENV,
 };
 use crate::http::openai::OpenAiPassthrough;
 use crate::sandbox::SandboxClientConfig;
@@ -88,6 +89,7 @@ use crate::sandbox::SandboxClientConfig;
 pub(crate) mod vaults;
 pub use vaults::{vault_drain_from_env, vault_rekey_from_env};
 mod launch;
+mod maintenance;
 mod mini;
 mod modes;
 mod profile_slots;
@@ -96,6 +98,9 @@ mod stores;
 mod supervise;
 mod tasks;
 pub use mini::run_mini;
+#[cfg(feature = "rivet")]
+pub use modes::ClusterStatsSource;
+pub use modes::MiniStatsSource;
 pub(crate) use profile_slots::parse_settings_profiles;
 
 /// PostgreSQL DSN for the Peri session store.
@@ -332,6 +337,9 @@ pub struct BootstrapConfig {
     /// Mini session idle retirement (`PERI_SWARM_SESSION_IDLE_SECS`). `None`
     /// disables it; Cluster ignores it because Rivet owns actor sleep.
     pub session_idle: Option<Duration>,
+    /// Periodic runtime snapshot interval (`PERI_SWARM_STATS_INTERVAL_SECS`).
+    /// `None` disables the periodic log; the shutdown snapshot still runs.
+    pub stats_interval: Option<Duration>,
     /// Configured Rust sandbox service. `None` means an `openai_hosted`
     /// request fails with a diagnosable "bridge not configured" error; `none`
     /// sessions are unaffected.
@@ -530,6 +538,7 @@ impl BootstrapConfig {
             openai_passthrough,
             sse_heartbeat: parse_sse_heartbeat(&lookup)?,
             session_idle: parse_session_idle(&lookup)?,
+            stats_interval: parse_stats_interval(&lookup)?,
             sandbox,
             vaults,
             automations,
@@ -719,7 +728,11 @@ pub async fn run_with_telemetry(
     config: BootstrapConfig,
     telemetry: Option<crate::telemetry::HttpTelemetry>,
 ) -> Result<(), BootstrapError> {
-    run_cluster(config, launch::LaunchEnv::with_telemetry(telemetry)).await
+    let env = launch::LaunchEnv::from_process(crate::telemetry::ProcessTelemetry {
+        http: telemetry,
+        metrics: None,
+    });
+    run_cluster(config, env).await
 }
 
 /// Cluster entry for the process-level handle `main` built once for both modes.
@@ -728,7 +741,7 @@ pub async fn run_with_process_telemetry(
     config: BootstrapConfig,
     telemetry: crate::telemetry::ProcessTelemetry,
 ) -> Result<(), BootstrapError> {
-    run_cluster(config, launch::LaunchEnv::with_telemetry(telemetry.http)).await
+    run_cluster(config, launch::LaunchEnv::from_process(telemetry)).await
 }
 
 /// Mini entry for the same process-level handle; a full build running `--mini`
@@ -741,7 +754,7 @@ pub async fn run_mini_with_process_telemetry(
     launch::run_process(
         config,
         launch::LaunchMode::Mini,
-        launch::LaunchEnv::with_telemetry(telemetry.http),
+        launch::LaunchEnv::from_process(telemetry),
     )
     .await
 }

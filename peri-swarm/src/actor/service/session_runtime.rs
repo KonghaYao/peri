@@ -5,6 +5,7 @@
 //! 迟到控制无法命中新 turn。
 
 use super::*;
+use crate::observability::LifecycleCounters;
 
 /// One live root session: child host, item log, turn slot and SSE channel.
 pub(crate) struct SessionRuntime {
@@ -28,7 +29,21 @@ pub(crate) struct SessionRuntime {
 }
 
 impl SessionRuntime {
+    #[cfg(test)]
     pub(super) fn new(child: Arc<AcpChild>, log: Arc<ItemLog>) -> Self {
+        Self::assemble(child, log, TurnGate::new())
+    }
+
+    /// 装配进程级 turn 计数；宿主替换仍会换一个新的 gate。
+    pub(super) fn new_counted(
+        child: Arc<AcpChild>,
+        log: Arc<ItemLog>,
+        counters: LifecycleCounters,
+    ) -> Self {
+        Self::assemble(child, log, TurnGate::new_counted(counters))
+    }
+
+    fn assemble(child: Arc<AcpChild>, log: Arc<ItemLog>, gate: TurnGate) -> Self {
         Self {
             child,
             log,
@@ -36,7 +51,7 @@ impl SessionRuntime {
             pending_background: AtomicU32::new(0),
             #[cfg(test)]
             vault_marker: false,
-            gate: TurnGate::new(),
+            gate,
             #[cfg(test)]
             steer_waiting: tokio::sync::Notify::new(),
         }

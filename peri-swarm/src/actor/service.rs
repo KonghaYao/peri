@@ -94,6 +94,7 @@ use crate::domain::{
     OfficialSubagent, OfficialTurn, SandboxView, SessionState, SessionView, StreamEvent,
     SubagentPage, SubagentRecord, SubagentsWindow, SwarmError, TurnPage, TurnView, TurnsWindow,
 };
+use crate::observability::LifecycleCounters;
 use crate::sandbox::{SandboxClient, SandboxMcpBinding};
 use crate::service::official_items::item_page;
 use crate::service::{
@@ -320,6 +321,8 @@ pub struct AcpSwarmService {
     tasks: Arc<ManagedTasks>,
     /// Scoped activity proofs of this executor generation (P4 retirement).
     activity: Arc<ActivityLedger>,
+    /// Process-wide lifecycle counters (P5); one set per deployment.
+    counters: LifecycleCounters,
     /// Who owns background turn execution: Local on Mini, Rivet in the actor.
     handoff: Arc<dyn TurnHandoff>,
     /// Set only when a test injected [`ManualHandoff`]; exposes `run_next`.
@@ -397,10 +400,12 @@ impl AcpSwarmService {
             CancellationToken::new(),
             None,
             None,
+            LifecycleCounters::new(),
         )
     }
 
     /// The single place that materializes a service value.
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         store: Arc<dyn SwarmStore>,
         config: Arc<ActorServiceConfig>,
@@ -409,9 +414,10 @@ impl AcpSwarmService {
         actor_stop: CancellationToken,
         key: Option<LogicalId>,
         self_ref: Option<Weak<AcpSwarmService>>,
+        counters: LifecycleCounters,
     ) -> Self {
-        let tasks = ManagedTasks::new();
-        let activity = ActivityLedger::new();
+        let tasks = ManagedTasks::new_counted(counters.clone());
+        let activity = ActivityLedger::new_counted(counters.clone());
         let handoff: Arc<dyn TurnHandoff> =
             Arc::new(LocalHandoff::new(Arc::clone(&tasks), Arc::clone(&activity)));
         Self {
@@ -425,12 +431,13 @@ impl AcpSwarmService {
             inflight_commits: Arc::new(Mutex::new(HashSet::new())),
             tasks,
             activity,
+            counters: counters.clone(),
             handoff,
             manual_handoff: None,
             structure: AsyncMutex::new(()),
-            activation: InitGate::new(),
+            activation: InitGate::new_counted(counters.clone()),
             activation_inline: AsyncMutex::new(None),
-            live_init: InitGate::new(),
+            live_init: InitGate::new_counted(counters.clone()),
             init_wait_budget_ms: AtomicU64::new(DEFAULT_INIT_WAIT_MS),
             admission: OnceLock::new(),
             self_ref,
@@ -651,8 +658,18 @@ impl AcpSwarmService {
     }
 
     /// Publish the one runtime this executor may hold.
+    ///
+    /// A host replacement publishes over the previous runtime; only the
+    /// `None -> Some` transition is a new live host, so replacing the
+    /// generation cannot double the gauge.
     fn publish_runtime(&self, runtime: Arc<SessionRuntime>) {
-        *self.slot.lock() = Some(runtime);
+        let mut slot = self.slot.lock();
+        let was_empty = slot.is_none();
+        *slot = Some(runtime);
+        drop(slot);
+        if was_empty {
+            self.counters.host_started();
+        }
     }
 
     /// Drop the runtime of `logical_id` without returning it.
@@ -663,6 +680,8 @@ impl AcpSwarmService {
             .is_some_and(|runtime| runtime.log.logical_id() == logical_id)
         {
             *slot = None;
+            drop(slot);
+            self.counters.host_stopped();
         }
     }
 

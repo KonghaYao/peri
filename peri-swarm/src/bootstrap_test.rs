@@ -20,9 +20,9 @@ use super::{
 };
 use crate::config::{
     ConfigError, API_KEY_ENV, BIND_ALLOW_NON_LOOPBACK_ENV, BIND_ENV, DEFAULT_SESSION_IDLE_SECS,
-    DEFAULT_SSE_HEARTBEAT_MS, MODEL_ENV, SANDBOX_ALLOW_NON_LOOPBACK_ENV, SANDBOX_BASE_URL_ENV,
-    SANDBOX_BEARER_ENV, SANDBOX_TOKEN_ENV, SESSION_IDLE_SECS_ENV, SSE_HEARTBEAT_MS_ENV,
-    WORKSPACE_ROOT_ENV,
+    DEFAULT_SSE_HEARTBEAT_MS, DEFAULT_STATS_INTERVAL_SECS, MODEL_ENV,
+    SANDBOX_ALLOW_NON_LOOPBACK_ENV, SANDBOX_BASE_URL_ENV, SANDBOX_BEARER_ENV, SANDBOX_TOKEN_ENV,
+    SESSION_IDLE_SECS_ENV, SSE_HEARTBEAT_MS_ENV, STATS_INTERVAL_SECS_ENV, WORKSPACE_ROOT_ENV,
 };
 
 /// A named variable for the sandbox bearer-token indirection.
@@ -220,6 +220,32 @@ fn session_idle_defaults_to_five_minutes_and_zero_disables_it() {
 
     let config = parse(&[(SESSION_IDLE_SECS_ENV, Some("7"))]).expect("configuration");
     assert_eq!(config.session_idle, Some(Duration::from_secs(7)));
+}
+
+#[test]
+fn stats_interval_defaults_to_one_minute_and_zero_disables_it() {
+    let config = parse(&[]).expect("configuration");
+    assert_eq!(
+        config.stats_interval,
+        Some(Duration::from_secs(DEFAULT_STATS_INTERVAL_SECS))
+    );
+
+    let config = parse(&[(STATS_INTERVAL_SECS_ENV, Some("0"))]).expect("configuration");
+    assert_eq!(config.stats_interval, None, "0 disables periodic snapshots");
+
+    let config = parse(&[(STATS_INTERVAL_SECS_ENV, Some("7"))]).expect("configuration");
+    assert_eq!(config.stats_interval, Some(Duration::from_secs(7)));
+}
+
+#[test]
+fn invalid_stats_interval_fails_the_start() {
+    for value in ["abc", "-1", ""] {
+        let reason = expect_invalid(
+            parse(&[(STATS_INTERVAL_SECS_ENV, Some(value))]),
+            STATS_INTERVAL_SECS_ENV,
+        );
+        assert!(reason.contains("seconds"), "{reason}");
+    }
 }
 
 #[test]

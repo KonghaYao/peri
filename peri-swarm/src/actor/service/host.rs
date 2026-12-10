@@ -172,7 +172,11 @@ impl AcpSwarmService {
             }
             return Err(Self::generation_closed());
         }
-        let runtime = Arc::new(SessionRuntime::new(Arc::new(child), log));
+        let runtime = Arc::new(SessionRuntime::new_counted(
+            Arc::new(child),
+            log,
+            self.counters.clone(),
+        ));
         self.publish_runtime(Arc::clone(&runtime));
         tracing::info!(
             logical_id = logical_id.as_str(),
@@ -255,6 +259,7 @@ impl AcpSwarmService {
             }
             slot.take()?
         };
+        self.counters.host_stopped();
         // No answer can reach a host that is going away: settle first so the
         // durable log and `sessions.retrieve` agree that the id is dead. A
         // store failure is logged: the runtime is already gone, and the
@@ -546,7 +551,11 @@ impl AcpSwarmService {
             );
             return Err(SwarmError::upstream_unavailable("session_id_mismatch"));
         }
-        Ok(Arc::new(SessionRuntime::new(Arc::new(child), log)))
+        Ok(Arc::new(SessionRuntime::new_counted(
+            Arc::new(child),
+            log,
+            self.counters.clone(),
+        )))
     }
 
     /// Reconcile a create that was interrupted after its row was persisted.

@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "telemetry")]
 use super::LaunchEnv;
-use super::{allocator_trim, settle_before_serving, settle_startup, stop_hosts};
+use super::{settle_before_serving, settle_startup, stop_hosts};
 use crate::actor::ChildShutdown;
 use crate::bootstrap::modes::{SessionHostStartup, SessionHostStop};
 use crate::bootstrap::BootstrapError;
@@ -107,18 +107,6 @@ async fn startup_settlement_runs_while_the_lock_holds() {
     assert!(settle_before_serving(Some(&startup), &lock_failed)
         .await
         .is_ok());
-}
-
-#[tokio::test]
-async fn the_allocator_trim_task_stops_on_cancellation() {
-    let shutdown = CancellationToken::new();
-    shutdown.cancel();
-
-    let stopped = tokio::time::timeout(Duration::from_secs(1), allocator_trim(shutdown)).await;
-    assert!(
-        matches!(stopped, Ok(Ok(()))),
-        "allocator trim did not stop cleanly: {stopped:?}"
-    );
 }
 
 #[cfg(feature = "telemetry")]

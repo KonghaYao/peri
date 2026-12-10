@@ -30,6 +30,7 @@
 mod config;
 mod export;
 mod health;
+mod runtime;
 
 pub use config::{
     SamplerConfig, SignalConfig, TelemetryConfig, TelemetryConfigError, DEFAULT_SERVICE_NAME,
@@ -44,6 +45,7 @@ pub use health::{
     CountingLogExporter, CountingMetricExporter, CountingSpanExporter, ExportHealth,
     ExportSnapshot, Signal, SignalHealth,
 };
+pub use runtime::RuntimeMetrics;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -106,19 +108,21 @@ impl TelemetryMode {
 
 /// Process-level telemetry handed from `main` to both launch entries.
 ///
-/// Only the HTTP handle is shared with the launch path; export health stays on
-/// [`TelemetryGuard`] and S3 will add the lifecycle counters a maintenance
-/// snapshot needs.
+/// The HTTP handle is shared with the launch path; the runtime gauges are built
+/// once here and handed to the maintenance task, so no second meter exists.
 #[derive(Clone, Default)]
 pub struct ProcessTelemetry {
     /// HTTP middleware handle; `None` keeps the telemetry-free router.
     pub http: Option<HttpTelemetry>,
+    /// `peri_swarm.runtime.*` gauges; `None` when no metrics exporter exists.
+    pub metrics: Option<RuntimeMetrics>,
 }
 
 /// Owns the three local providers and flushes them on drop.
 pub struct TelemetryGuard {
     inner: Option<TelemetryInner>,
     health: ExportHealth,
+    runtime_metrics: Option<RuntimeMetrics>,
     warnings: Vec<String>,
 }
 
@@ -139,6 +143,7 @@ impl TelemetryGuard {
             return Self {
                 inner: None,
                 health: ExportHealth::new(),
+                runtime_metrics: None,
                 warnings: Vec::new(),
             };
         }
@@ -164,10 +169,15 @@ impl TelemetryGuard {
 
         let mut meter = None;
         let mut meter_provider = None;
+        let mut runtime_metrics = None;
         if let Some(endpoint) = config.metrics.endpoint.as_deref() {
             match build_meter_provider(&config, endpoint, &resource, &health) {
                 Ok(provider) => {
-                    meter = Some(provider.meter(INSTRUMENTATION_SCOPE));
+                    let process_meter = provider.meter(INSTRUMENTATION_SCOPE);
+                    // Built once for the process; the maintenance task records
+                    // into these handles instead of creating a second meter.
+                    runtime_metrics = Some(RuntimeMetrics::new(&process_meter));
+                    meter = Some(process_meter);
                     meter_provider = Some(Arc::new(provider));
                 }
                 Err(()) => warnings.push(
@@ -208,6 +218,7 @@ impl TelemetryGuard {
         Self {
             inner,
             health,
+            runtime_metrics,
             warnings,
         }
     }
@@ -217,6 +228,12 @@ impl TelemetryGuard {
     #[must_use]
     pub fn export_health(&self) -> ExportHealth {
         self.health.clone()
+    }
+
+    /// Runtime gauges, present only when the metrics exporter was built.
+    #[must_use]
+    pub fn runtime_metrics(&self) -> Option<RuntimeMetrics> {
+        self.runtime_metrics.clone()
     }
 
     /// Span tracer for the `tracing` layer, when trace export is enabled.
@@ -236,6 +253,7 @@ impl TelemetryGuard {
     pub fn process_telemetry(&self) -> ProcessTelemetry {
         ProcessTelemetry {
             http: self.http_telemetry(),
+            metrics: self.runtime_metrics(),
         }
     }
 

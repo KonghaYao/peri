@@ -381,6 +381,10 @@ mod swarm_p3_host_replacement_test;
 #[path = "swarm_p4_idle_test.rs"]
 mod swarm_p4_idle;
 
+// P5 S3: lifecycle counters and the runtime snapshot baseline.
+#[path = "swarm_p5_stats_test.rs"]
+mod swarm_p5_stats;
+
 // ── interrupted create: the row is written before the Peri session ─────────
 
 /// Poll `turns.list` until the host's terminal is visible.

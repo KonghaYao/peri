@@ -233,7 +233,8 @@ impl AcpSwarmService {
                 let child = Arc::new(child);
                 opening.stop.host.retain(child.clone());
                 if child.session_id() == row.root_session_id {
-                    let mut runtime = SessionRuntime::new(child, log);
+                    let mut runtime =
+                        SessionRuntime::new_counted(child, log, self.counters.clone());
                     runtime.vault = Some(live);
                     return Ok((Arc::new(runtime), opening));
                 }

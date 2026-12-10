@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use super::activity::ActivityKind;
 use super::*;
+use crate::observability::{StopOutcome, StopReason};
 
 pub(crate) use super::local::CloseReason as RetirementReason;
 
@@ -108,6 +109,16 @@ pub(crate) enum RetirementOutcome {
         reports: Vec<ChildShutdown>,
         blockers: RetirementBlockers,
     },
+}
+
+/// 停止原因的低基数投影；只用于计数与指标标签。
+fn stop_reason(reason: RetirementReason) -> StopReason {
+    match reason {
+        RetirementReason::Idle => StopReason::Idle,
+        RetirementReason::Delete => StopReason::Delete,
+        RetirementReason::ProcessExit => StopReason::ProcessExit,
+        RetirementReason::HostLost => StopReason::HostLost,
+    }
 }
 
 /// 停止未确认的公开投影：沿用 502 `upstream_unavailable` + `operation`。
@@ -256,13 +267,24 @@ impl AcpSwarmService {
         reason: RetirementReason,
         grace: Duration,
     ) -> Result<RetirementOutcome, SwarmError> {
-        match reason {
-            RetirementReason::Idle => self.close_idle(logical_id).await,
-            RetirementReason::Delete => self.close_delete(logical_id).await,
+        let outcome = match reason {
+            RetirementReason::Idle => self.close_idle(logical_id).await?,
+            RetirementReason::Delete => self.close_delete(logical_id).await?,
             RetirementReason::ProcessExit | RetirementReason::HostLost => {
-                Ok(self.close_process_exit(logical_id, grace).await)
+                self.close_process_exit(logical_id, grace).await
             }
+        };
+        // A blocked close attempted no stop; only a real stop proof is counted.
+        match &outcome {
+            RetirementOutcome::Retired { .. } => self
+                .counters
+                .stop_recorded(stop_reason(reason), StopOutcome::Confirmed),
+            RetirementOutcome::StopUnconfirmed { .. } => self
+                .counters
+                .stop_recorded(stop_reason(reason), StopOutcome::Unconfirmed),
+            RetirementOutcome::Blocked(_) => {}
         }
+        Ok(outcome)
     }
 
     /// Close this generation for an engine idle-sleep callback (`on_sleep`).

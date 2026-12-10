@@ -14,6 +14,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
+use crate::observability::LifecycleCounters;
+
 /// 活动凭证的类别；只用于诊断与分项计数，退役判定看总数。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ActivityKind {
@@ -67,6 +69,8 @@ pub(crate) struct ActivityLedger {
     released: Notify,
     /// 释放之后的续期回调；目录装入 `KeyEntry::touch`。
     on_release: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 进程级生命周期计数；`None` 保持纯测试装配的既有行为。
+    counters: Option<LifecycleCounters>,
 }
 
 impl std::fmt::Debug for ActivityLedger {
@@ -84,18 +88,34 @@ impl Default for ActivityLedger {
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             released: Notify::new(),
             on_release: Mutex::new(None),
+            counters: None,
         }
     }
 }
 
 impl ActivityLedger {
+    #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// 装配进程级计数：受理提交、审批、停止写入与订阅按类别汇报。
+    ///
+    /// `Turn` 不在活动账本里计数：它同时覆盖 Mini 的本地移交，而跨模式的
+    /// `active_turns` 由 [`super::control::TurnGate`] 汇报，避免同一 turn 计两次。
+    pub(crate) fn new_counted(counters: LifecycleCounters) -> Arc<Self> {
+        Arc::new(Self {
+            counters: Some(counters),
+            ..Self::default()
+        })
     }
 
     /// 取得一份凭证；调用方必须在登记工作之前完成。
     pub(crate) fn acquire(self: &Arc<Self>, kind: ActivityKind) -> ActivityLease {
         self.counts[kind.index()].fetch_add(1, Ordering::SeqCst);
+        if let Some(counters) = &self.counters {
+            record_start(counters, kind);
+        }
         ActivityLease {
             ledger: Arc::clone(self),
             kind,
@@ -145,11 +165,35 @@ pub(crate) struct ActivityLease {
 impl Drop for ActivityLease {
     fn drop(&mut self) {
         self.ledger.counts[self.kind.index()].fetch_sub(1, Ordering::SeqCst);
+        if let Some(counters) = &self.ledger.counters {
+            record_finish(counters, self.kind);
+        }
         self.ledger.released.notify_waiters();
         // 先取出回调再调用：hook 可能再次登记活动，不能持有锁。
         let hook = self.ledger.on_release.lock().clone();
         if let Some(hook) = hook {
             hook();
         }
+    }
+}
+
+fn record_start(counters: &LifecycleCounters, kind: ActivityKind) {
+    match kind {
+        ActivityKind::Commit => counters.commit_started(),
+        ActivityKind::Approval => counters.approval_started(),
+        ActivityKind::StopWrite => counters.stop_write_started(),
+        ActivityKind::Subscription => counters.subscription_opened(),
+        // `active_turns` is reported by the turn gate for both modes.
+        ActivityKind::Turn => {}
+    }
+}
+
+fn record_finish(counters: &LifecycleCounters, kind: ActivityKind) {
+    match kind {
+        ActivityKind::Commit => counters.commit_finished(),
+        ActivityKind::Approval => counters.approval_finished(),
+        ActivityKind::StopWrite => counters.stop_write_finished(),
+        ActivityKind::Subscription => counters.subscription_closed(),
+        ActivityKind::Turn => {}
     }
 }
