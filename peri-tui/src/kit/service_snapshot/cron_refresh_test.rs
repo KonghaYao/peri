@@ -170,7 +170,7 @@ async fn stale_successful_reread_does_not_clear_the_new_capability_fact() {
     super::super::session_services::mark_cron_capability_denied(
         &new_identity,
         old_reset + 1,
-        super::super::cron_revision(),
+        super::super::claim_cron_query_seq(),
     );
 
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -291,37 +291,51 @@ async fn capability_unsupported_reread_publishes_unavailable_and_withdraws_value
         .expect("capability fixture completes when the client closes");
 }
 
-/// 迟到的旧实例重读不得写入能力事实；只有当前实例的结果可以改写它。
-#[test]
+/// 被发布门拒绝的能力批次不得留下否定事实：否定与发布原子地一起丢弃。
+#[tokio::test]
 #[serial]
-fn stale_failure_state_does_not_write_the_capability_fact() {
+async fn rejected_capability_batch_leaves_no_capability_fact() {
     let _guard = AtomsGuard::install();
-    let identity = ("session-a".to_string(), 7);
+    let client = closed_client().await;
+    let identity = client
+        .stable_session_identity()
+        .expect("forced identity is available");
     let bridge_reset = BRIDGE_RESET_COUNTER.get();
-    let unsupported =
-        peri_acp::transport::types::AcpError::new(-32601, "session cron capability unsupported");
-
-    assert!(super::record_capability_unsupported(
-        &identity,
+    let ready = CronProjection {
+        phase: CronProjectionPhase::Ready,
+        error: None,
+        session_id: identity.0.clone(),
         bridge_reset,
-        &unsupported,
-        false,
-        super::super::cron_revision()
-    ));
+    };
+    CRON_PROJECTION.set(ready.clone());
+    // 本批在更新的查询之前发起；更新的查询已经通过发布门。
+    let stale = super::super::claim_cron_query_seq();
+    let newer = super::super::claim_cron_query_seq();
+    super::super::accept_cron_query_seq(newer);
+    let expected = super::super::commit::ProjectionIdentity {
+        active_cwd: super::ACTIVE_EXECUTION_CWD.state().read().clone(),
+        session_id: identity.0.clone(),
+        session_generation: Some(identity.clone()),
+        scope: super::THREAD_BROWSER_SCOPE.get(),
+        archived: super::THREAD_BROWSER_ARCHIVED.get(),
+        page_count: super::THREAD_LIST_PAGE_COUNT.get(),
+        bridge_reset,
+        mcp_revision: super::super::mcp_revision(),
+        cron_query_seq: stale,
+    };
+
+    assert!(
+        !super::super::commit::publish_cron_capability_denied(Some(&client), &expected),
+        "更早发起的能力批次必须被发布门拒绝"
+    );
     assert!(
         !super::super::session_services::cron_capability_denied(&identity, bridge_reset),
-        "旧实例的迟到结果不得写入能力事实"
+        "被拒绝的批次不得留下任何持久副作用"
     );
-
-    assert!(super::record_capability_unsupported(
-        &identity,
-        bridge_reset,
-        &unsupported,
-        true,
-        super::super::cron_revision()
-    ));
-    assert!(
-        super::super::session_services::cron_capability_denied(&identity, bridge_reset),
-        "当前实例的结果必须写入能力事实"
+    assert_eq!(
+        *CRON_PROJECTION.state().read(),
+        ready,
+        "被拒绝的批次不得撤下当前可读视图"
     );
+    client.close();
 }

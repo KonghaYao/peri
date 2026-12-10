@@ -405,20 +405,24 @@ async fn snapshot_client_with_cron(
                     match &replies[index] {
                         CronReply::Ok(value) => value.clone(),
                         CronReply::OkAfterNewerDenial => {
-                            // 更新的重读领到更高的纪元，并记下「本实例没有 Cron」。
+                            // 更新的重读在本批查询之后发起：领取更大的起始序号，
+                            // 其能力否定随同一次被接受的发布写入。
+                            let newer = super::claim_cron_query_seq();
                             super::session_services::mark_cron_capability_denied(
                                 &("newer-reread".to_string(), 0),
                                 0,
-                                super::cron_revision() + 1,
+                                newer,
                             );
+                            super::accept_cron_query_seq(newer);
                             json!({"jobs":[]})
                         }
                         reply @ (CronReply::Failed
                         | CronReply::Unsupported
                         | CronReply::FailedAfterRereadBump) => {
                             if matches!(reply, CronReply::FailedAfterRereadBump) {
-                                super::CRON_REVISION
-                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                // 期间有更晚发起的查询通过发布门：本批返回时已过期。
+                                let newer = super::claim_cron_query_seq();
+                                super::accept_cron_query_seq(newer);
                             }
                             let (code, message) = match reply {
                                 CronReply::Failed | CronReply::FailedAfterRereadBump => {
@@ -1125,8 +1129,9 @@ async fn later_periodic_failure_marks_the_reread_view_stale() {
         bridge_reset: BRIDGE_RESET_COUNTER.get(),
     };
     CRON_PROJECTION.set(ready);
-    // 按需重读先 bump 自己的修订号；其成功结果已发布。
-    super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    // 按需重读先发起并已成功发布；随后的周期 tick 会领取更大的起始序号。
+    let reread = super::claim_cron_query_seq();
+    super::accept_cron_query_seq(reread);
 
     // 随后开始的周期 tick 读取失败：保留较新的列表，但本次失败必须可见。
     super::tick_once(&src, &mut isolated_refresh())
@@ -1158,6 +1163,191 @@ async fn later_periodic_failure_marks_the_reread_view_stale() {
     );
     assert_eq!(CRON_JOBS.state().read()[0].id, "job-reread");
     src.client.expect("fixture client is present").close();
+}
+
+/// 旧重读的 `-32601` 晚到：能力否定必须与发布在同一临界区内原子地丢弃。
+///
+/// 时序：重读发出 `cron/list` 并挂起 → 期间周期批成功发布 Ready(B) → 重读返回
+/// `-32601`。发布门拒绝该批次，因此否定事实不得写入、列表不得撤下；下一 tick 仍会
+/// 发 `cron/list`，而不是被上一轮迟到结果永久停掉。
+#[tokio::test]
+#[serial]
+async fn late_reread_capability_error_cannot_poison_the_periodic_view() {
+    use peri_acp::transport::types::AcpError;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    reset_snapshot_atoms();
+    let _cleanup = ClearCapabilityDenial;
+    let tmp = tempfile::tempdir()
+        .expect("late capability error: isolated fixture workspace must remain accessible");
+    let cwd = tmp
+        .path()
+        .to_str()
+        .expect("late capability error: fixture paths and protocol text must be valid UTF-8");
+    let session = "00000000-0000-0000-0000-000000000003";
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, _, _) = AcpTuiClient::new(transport);
+    client.force_stable_for_test(session, false);
+    let identity = client
+        .stable_session_identity()
+        .expect("late capability error: fixture session identity must be stable");
+    let cwd = cwd.to_string();
+    let fixture_cwd = cwd.clone();
+    let cron_requests = Arc::new(AtomicUsize::new(0));
+    let counter = cron_requests.clone();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        let mut entered_tx = Some(entered_tx);
+        let mut release_rx = Some(release_rx);
+        let mut round = 0usize;
+        while let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await {
+            let result = match method.as_str() {
+                "initialize" => {
+                    json!({"agentCapabilities":{"_meta":{"peri.sessionWorkspaceV1":true}}})
+                }
+                "peri/session_context" => {
+                    json!({"version":1,"workspace":workspace_json(&fixture_cwd),
+                    "binding":entry_json(&fixture_cwd,"title")["binding"],"title":"Session title"})
+                }
+                "session/metadata" => {
+                    json!({"title":"Session title","permissionMode":"accept_edit","modelAlias":"workspace-model"})
+                }
+                "plugin/list" => json!({"plugins":[],"hooks":[]}),
+                "mcp/list" => json!({"servers":[]}),
+                "cron/list" => {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    round += 1;
+                    if round == 1 {
+                        if let Some(entered) = entered_tx.take() {
+                            entered.send(()).ok();
+                        }
+                        if let Some(release) = release_rx.take() {
+                            release.await.ok();
+                        }
+                        server
+                            .send_response(
+                                id,
+                                Err(AcpError::new(-32601, "session cron capability unsupported")),
+                            )
+                            .await
+                            .expect("late capability error: fixture must answer the reread");
+                    } else {
+                        server
+                            .send_response(
+                                id,
+                                Ok(json!({"jobs":[{"id":"job-tick","expression":"*/5 * * * *",
+                                    "prompt":"tick prompt","enabled":true,"next_fire":null}]})),
+                            )
+                            .await
+                            .expect("late capability error: fixture must answer the next tick");
+                    }
+                    continue;
+                }
+                "session/list" => {
+                    json!({"sessions":[],"_meta":{"peri.sessionWorkspaceV1":{
+                        "threads":[entry_json(&fixture_cwd,"Project thread")],"nextCursor":null}}})
+                }
+                other => panic!("unexpected request: {other}"),
+            };
+            server
+                .send_response(id, Ok(result))
+                .await
+                .expect("late capability error: fixture task must complete successfully");
+        }
+    });
+    client
+        .register_ui_commands(&[])
+        .await
+        .expect("late capability error: fixture must register UI commands");
+
+    let bridge_reset = BRIDGE_RESET_COUNTER.get();
+    let mut src = make_minimal_source(Some(client.clone()));
+    src.cwd = cwd;
+    ACTIVE_SESSION_ID.set(session.into());
+    let reread = tokio::spawn({
+        let client = client.clone();
+        let identity = identity.clone();
+        async move { super::refresh_cron_projection(&client, &identity, bridge_reset).await }
+    });
+    entered_rx
+        .await
+        .expect("late capability error: reread request must reach the fixture");
+
+    // 期间周期批成功发布：它比重读更晚发起，领取更大的起始序号。
+    let periodic_jobs = vec![crate::kit::atoms::CronJobSummary {
+        id: "job-periodic".into(),
+        expression: "5 1 * * *".into(),
+        enabled: true,
+        ..Default::default()
+    }];
+    let periodic = super::commit::ProjectionIdentity {
+        active_cwd: ACTIVE_EXECUTION_CWD.state().read().clone(),
+        session_id: session.into(),
+        session_generation: Some(identity.clone()),
+        scope: THREAD_BROWSER_SCOPE.get(),
+        archived: THREAD_BROWSER_ARCHIVED.get(),
+        page_count: THREAD_LIST_PAGE_COUNT.get(),
+        bridge_reset,
+        mcp_revision: super::mcp_revision(),
+        cron_query_seq: super::claim_cron_query_seq(),
+    };
+    assert!(
+        super::commit::commit_projection(
+            Some(&client),
+            &periodic,
+            &[],
+            super::commit::ProjectionAtoms {
+                cron_jobs: periodic_jobs.clone(),
+                cron: crate::kit::atoms::CronProjection {
+                    phase: crate::kit::atoms::CronProjectionPhase::Ready,
+                    error: None,
+                    session_id: session.into(),
+                    bridge_reset,
+                },
+                ..Default::default()
+            },
+        ),
+        "周期成功必须发布"
+    );
+    release_tx
+        .send(())
+        .expect("late capability error: fixture waits for the release signal");
+    let outcome = reread
+        .await
+        .expect("late capability error: reread task must not panic");
+    assert!(outcome.is_err(), "失败仍要返回给重试调用方");
+
+    assert!(
+        !super::session_services::cron_capability_denied(&identity, bridge_reset),
+        "被发布门拒绝的迟到 -32601 不得写入能力否定"
+    );
+    assert_eq!(
+        CRON_PROJECTION.state().read().phase,
+        crate::kit::atoms::CronProjectionPhase::Ready,
+        "迟到的拒绝不得撤下周期成功发布的视图"
+    );
+    assert_eq!(
+        CRON_JOBS.state().read().as_slice(),
+        periodic_jobs.as_slice(),
+        "迟到的拒绝不得清空计划列表"
+    );
+
+    // 下一 tick 仍要发 cron/list：能力事实没有被迟到结果污染。
+    super::tick_once(&src, &mut isolated_refresh())
+        .await
+        .expect("late capability error: next tick must complete");
+    assert_eq!(
+        cron_requests.load(Ordering::SeqCst),
+        2,
+        "下一 tick 必须继续发 cron/list"
+    );
+    assert_eq!(CRON_JOBS.state().read()[0].id, "job-tick");
+    client.close();
+    server_task
+        .await
+        .expect("late capability error: fixture exits with the client");
 }
 
 /// 按需重读确认能力关闭后，周期采样共享该事实：不发 cron/list，也不翻成读取失败。
@@ -1199,13 +1389,14 @@ async fn reread_capability_denial_stops_periodic_cron_queries() {
     src.client.expect("fixture client is present").close();
 }
 
-/// 周期成功只清除「不比本批旧」的能力拒绝：期间更新的重读记录必须保留。
+/// 更新的能力拒绝已发布时，更早发起的周期成功不得覆盖它。
 ///
-/// 旧实现只要相位为 Ready 就无条件清除。若更早发起的周期成功晚于更新的重读返回，
-/// 就会清掉刚记下的 `-32601`，下一 tick 多发一次 `cron/list` 才重新判定。
+/// 否定事实只在批次通过发布门时写入，并被同一次发布推进为最后已发布序号。因此
+/// 「更新的拒绝」与「更早的成功」不可能同时被接受：后到的旧成功必须整批丢弃，
+/// 否则会清掉刚记下的 `-32601`、下一 tick 多发一次 `cron/list` 才重新判定。
 #[tokio::test]
 #[serial]
-async fn periodic_success_does_not_clear_a_newer_capability_denial() {
+async fn periodic_success_cannot_publish_over_a_newer_capability_denial() {
     reset_snapshot_atoms();
     let _cleanup = ClearCapabilityDenial;
     let tmp = tempfile::tempdir()
@@ -1219,6 +1410,13 @@ async fn periodic_success_does_not_clear_a_newer_capability_denial() {
     let mut src = make_minimal_source(Some(client));
     src.cwd = cwd.into();
     ACTIVE_SESSION_ID.set("00000000-0000-0000-0000-000000000003".into());
+    // 更新的重读已发布能力否定后的视图：不可用、无计划。
+    CRON_PROJECTION.set(crate::kit::atoms::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Unavailable,
+        error: None,
+        session_id: "00000000-0000-0000-0000-000000000003".into(),
+        bridge_reset: BRIDGE_RESET_COUNTER.get(),
+    });
 
     super::tick_once(&src, &mut isolated_refresh())
         .await
@@ -1231,12 +1429,16 @@ async fn periodic_success_does_not_clear_a_newer_capability_denial() {
     );
     assert_eq!(
         CRON_PROJECTION.state().read().phase,
-        crate::kit::atoms::CronProjectionPhase::Ready,
-        "成功观察仍要发布"
+        crate::kit::atoms::CronProjectionPhase::Unavailable,
+        "更早发起的周期成功不得覆盖更新的拒绝"
+    );
+    assert!(
+        CRON_JOBS.state().read().is_empty(),
+        "被拒绝的周期成功不得写回计划列表"
     );
     assert!(
         super::session_services::cron_capability_denied(&("newer-reread".to_string(), 0), 0),
-        "更早发起的周期成功不得清除更新的能力拒绝"
+        "更新的能力拒绝必须保留"
     );
     src.client.expect("fixture client is present").close();
 }
@@ -1249,7 +1451,7 @@ impl CapabilityDenialGuard {
         super::session_services::mark_cron_capability_denied(
             identity,
             bridge_reset,
-            super::cron_revision(),
+            super::claim_cron_query_seq(),
         );
         Self
     }

@@ -25,9 +25,9 @@ pub(crate) async fn refresh_cron_projection(
     if !reread_scope_is_current(client, identity, bridge_reset) {
         return Ok(false);
     }
-    // 动作触发的重读先 bump 自己的修订号：先开始的周期采样与更早的重读一律失效，
-    // 不能再用旧结果覆盖这次（或之后）的视图。领取与发布共用临界区。
-    let revision = commit::claim_cron_revision();
+    // 动作触发的重读先领取自己的查询起始序号：之后发起的查询号位更大，先发起的
+    // （包括正在跑的周期批）无论先到后到都不会淘汰它们，也不会被它们淘汰。
+    let query_seq = super::claim_cron_query_seq();
     let expected = commit::ProjectionIdentity {
         active_cwd: ACTIVE_EXECUTION_CWD.state().read().clone(),
         session_id: identity.0.clone(),
@@ -37,7 +37,7 @@ pub(crate) async fn refresh_cron_projection(
         page_count: THREAD_LIST_PAGE_COUNT.get(),
         bridge_reset,
         mcp_revision: super::mcp_revision(),
-        cron_revision: revision,
+        cron_query_seq: query_seq,
     };
     let outcome = peri_time::timeout(
         Duration::from_secs(10),
@@ -49,8 +49,8 @@ pub(crate) async fn refresh_cron_projection(
     })
     .and_then(|result| result);
     // 传输/超时与解码失败一样必须落到失败发布：重试没有可见结果就等于没有重试。
-    // 能力事实只允许当前会话实例改写：迟到的旧实例结果不能清除或覆盖新实例的记录。
-    let current = reread_scope_is_current(client, identity, bridge_reset);
+    // 能力事实只允许在发布临界区内、随被接受的批次一起写入；迟到的旧批次不会留下
+    // 任何持久副作用（见 `commit::publish_cron_capability_denied`）。
     let published = match &outcome {
         Ok(value) => match super::session_services::decode_cron(value.clone()) {
             Ok(jobs) => {
@@ -60,34 +60,11 @@ pub(crate) async fn refresh_cron_projection(
                     session_id: identity.0.clone(),
                     bridge_reset,
                 };
-                let published =
-                    commit::publish_cron_projection(Some(client), &expected, cron, jobs);
-                // 只有**已发布**的成功结果才能清掉另一条读取路径留下的否定记录，
-                // 且不得清除比本次观察更新的记录（更早发起的旧成功不覆盖新拒绝）。
-                if published {
-                    super::session_services::clear_cron_capability_denied_up_to(revision);
-                }
-                published
+                commit::publish_cron_projection(Some(client), &expected, cron, jobs)
             }
-            Err(error) => publish_failure(
-                client,
-                &expected,
-                identity,
-                bridge_reset,
-                &error,
-                current,
-                revision,
-            ),
+            Err(error) => publish_failure(client, &expected, &error),
         },
-        Err(error) => publish_failure(
-            client,
-            &expected,
-            identity,
-            bridge_reset,
-            error,
-            current,
-            revision,
-        ),
+        Err(error) => publish_failure(client, &expected, error),
     };
     match outcome {
         Ok(_) => Ok(published),
@@ -95,51 +72,23 @@ pub(crate) async fn refresh_cron_projection(
     }
 }
 
-/// 失败发布：能力关闭进入「不可用」；普通失败交给发布临界区选择保留值。
+/// 失败发布：能力关闭进入「不可用」并原子地写入否定事实；普通失败交给发布临界区
+/// 选择保留值。两条路径都与成功发布共用「过门 → 写值/写否定 → 更新序号」。
 fn publish_failure(
     client: &AcpTuiClient,
     expected: &commit::ProjectionIdentity,
-    identity: &(String, u64),
-    bridge_reset: u64,
     error: &peri_acp::transport::types::AcpError,
-    current: bool,
-    revision: u64,
 ) -> bool {
-    if record_capability_unsupported(identity, bridge_reset, error, current, revision) {
-        let cron = CronProjection {
-            phase: CronProjectionPhase::Unavailable,
-            error: None,
-            session_id: identity.0.clone(),
-            bridge_reset,
-        };
-        return commit::publish_cron_projection(Some(client), expected, cron, Vec::new());
+    if super::session_services::cron_capability_unsupported(error) {
+        return commit::publish_cron_capability_denied(Some(client), expected);
     }
     commit::publish_cron_failure(Some(client), expected, format!("cron/list: {error}"))
 }
 
-/// `-32601` 是会话实例的稳定事实；只有当前实例可以写入。
+/// 重读是否仍属于当前会话实例（发出前核对，避免为已经退出的实例发起请求）。
 ///
-/// 返回是否为能力关闭——是则调用方发布「不可用」，不再走保留只读值的失败路径。
-///
-/// 记录带上本次重读领取的发布纪元：之后任何成功结果若发起得更早（纪元更小），
-/// 都不得清除它。
-fn record_capability_unsupported(
-    identity: &(String, u64),
-    bridge_reset: u64,
-    error: &peri_acp::transport::types::AcpError,
-    current: bool,
-    revision: u64,
-) -> bool {
-    if !super::session_services::cron_capability_unsupported(error) {
-        return false;
-    }
-    if current {
-        super::session_services::mark_cron_capability_denied(identity, bridge_reset, revision);
-    }
-    true
-}
-
-/// 重读是否仍属于当前会话实例（响应返回后再次核对，避免迟到结果改写新实例状态）。
+/// 响应返回后的判定由发布门完成：它把会话身份与查询起始序号放在同一临界区里核对，
+/// 迟到的旧批次既不写视图，也不写能力事实。
 fn reread_scope_is_current(
     client: &AcpTuiClient,
     identity: &(String, u64),

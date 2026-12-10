@@ -46,7 +46,7 @@ fn reset() -> ProjectionIdentity {
     THREAD_LIST_PAGE_COUNT.set(1);
     ProjectionIdentity {
         mcp_revision: super::super::mcp_revision(),
-        cron_revision: super::super::cron_revision(),
+        cron_query_seq: super::super::claim_cron_query_seq(),
         active_cwd: None,
         session_id: String::new(),
         session_generation: None,
@@ -57,13 +57,13 @@ fn reset() -> ProjectionIdentity {
     }
 }
 
-/// 同一观察身份再次发布时必须重新捕获 Cron 发布纪元。
+/// 同一观察身份再次发布时必须重新领取 Cron 查询起始序号。
 ///
-/// 每一次被接受的发布都会推进纪元（任何更新都让更早发起的查询失效），因此「上一批
-/// 成功之后才发起的新一批」必须按新纪元建模，而不是复用旧身份。
-fn recapture_cron_epoch(identity: &ProjectionIdentity) -> ProjectionIdentity {
+/// 查询序号只由查询开始时的领取推进，发布门要求它大于最后已发布序号。因此「上一批
+/// 成功之后才发起的新一批」必须按新领取的序号建模，而不是复用旧身份。
+fn recapture_cron_query(identity: &ProjectionIdentity) -> ProjectionIdentity {
     ProjectionIdentity {
-        cron_revision: super::super::cron_revision(),
+        cron_query_seq: super::super::claim_cron_query_seq(),
         ..identity.clone()
     }
 }
@@ -110,7 +110,7 @@ fn partial_patches_preserve_other_owners_and_equal_values_do_not_write() {
     let guard = handle.read();
     assert!(super::commit_projection(
         None,
-        &recapture_cron_epoch(&identity),
+        &recapture_cron_query(&identity),
         &patches,
         ProjectionAtoms::default()
     ));
@@ -134,7 +134,7 @@ fn partial_patches_preserve_other_owners_and_equal_values_do_not_write() {
     ];
     assert!(super::commit_projection(
         None,
-        &recapture_cron_epoch(&identity),
+        &recapture_cron_query(&identity),
         &patches,
         ProjectionAtoms::default()
     ));
@@ -143,7 +143,7 @@ fn partial_patches_preserve_other_owners_and_equal_values_do_not_write() {
     assert_eq!(guard.cpu_percent, 4.0);
     assert!(super::commit_projection(
         None,
-        &recapture_cron_epoch(&identity),
+        &recapture_cron_query(&identity),
         &patches,
         ProjectionAtoms::default()
     ));
@@ -269,10 +269,10 @@ fn test_mcp_refresh_preserves_other_projection_owners() {
 
 #[test]
 #[serial]
-fn cron_revision_change_does_not_reject_narrow_mcp_publication() {
+fn newer_cron_query_does_not_reject_narrow_mcp_publication() {
     let expected = reset();
-    // MCP 动作刷新只承载 MCP 结果；期间的 Cron 重读 bump 不得把它判成过期。
-    super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    // MCP 动作刷新只承载 MCP 结果；期间新领取的 Cron 查询不得把它判成过期。
+    let _in_flight = super::super::claim_cron_query_seq();
     let servers = vec![McpServerSummary {
         name: "narrow".into(),
         ..Default::default()
@@ -285,12 +285,13 @@ fn cron_revision_change_does_not_reject_narrow_mcp_publication() {
     ));
     assert_eq!(MCP_SERVERS.state().read().as_slice(), servers.as_slice());
 
-    // 整批采样同时携带 Cron：同一修订号变化必须整批拒绝。
+    // 整批采样同时携带 Cron：更新的查询已通过发布门后，早发起的整批必须拒绝。
     let expected = reset();
-    super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let newer = super::super::claim_cron_query_seq();
+    super::super::accept_cron_query_seq(newer);
     assert!(
         !super::commit_projection(None, &expected, &[], ProjectionAtoms::default()),
-        "整批发布必须同时校验 Cron 修订号"
+        "整批发布必须同时校验 Cron 查询起始序号"
     );
     reset();
 }
@@ -417,13 +418,15 @@ fn test_action_refresh_invalidates_older_periodic_projection() {
 
 #[test]
 #[serial]
-fn cron_reread_revision_drops_the_older_periodic_batch() {
-    let identity = reset();
+fn later_reread_result_drops_the_earlier_periodic_batch() {
+    let periodic = reset();
+    // 重读在周期批之后发起：领取到更大的起始序号。
+    let reread = recapture_cron_query(&periodic);
     let ready = super::CronProjection {
         phase: crate::kit::atoms::CronProjectionPhase::Ready,
         error: None,
-        session_id: identity.session_id.clone(),
-        bridge_reset: identity.bridge_reset,
+        session_id: periodic.session_id.clone(),
+        bridge_reset: periodic.bridge_reset,
     };
     let newer_jobs = vec![super::CronJobSummary {
         id: "job-reread".into(),
@@ -431,41 +434,43 @@ fn cron_reread_revision_drops_the_older_periodic_batch() {
         enabled: true,
         ..Default::default()
     }];
-    *CRON_JOBS.state().write() = newer_jobs.clone();
-    CRON_PROJECTION.set(ready.clone());
+    assert!(super::publish_cron_projection(
+        None,
+        &reread,
+        ready.clone(),
+        newer_jobs.clone()
+    ));
 
-    // 按需重读 bump 自己的修订号（周期批在 bump 之前开始）。
-    super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     assert!(
         !super::commit_projection(
             None,
-            &identity,
+            &periodic,
             &[SnapshotPatch::Cwd("stale".into())],
             ProjectionAtoms {
                 cron_jobs: Vec::new(),
                 cron: super::CronProjection {
                     phase: crate::kit::atoms::CronProjectionPhase::Stale,
                     error: Some("cron/list: timeout".into()),
-                    session_id: identity.session_id.clone(),
-                    bridge_reset: identity.bridge_reset,
+                    session_id: periodic.session_id.clone(),
+                    bridge_reset: periodic.bridge_reset,
                 },
                 ..ProjectionAtoms::default()
             },
         ),
-        "旧修订的周期批必须整批丢弃，不能把较新的成功快照降级为过期"
+        "更早发起的周期批必须整批丢弃，不能把较新的成功快照降级为过期"
     );
     assert_eq!(CRON_JOBS.state().read().as_slice(), newer_jobs.as_slice());
     assert_eq!(*CRON_PROJECTION.state().read(), ready);
 
-    // 按需重读的窄发布同为过期修订：同样拒绝。
+    // 早发起的窄发布同为过期批次：同样拒绝。
     assert!(!super::publish_cron_projection(
         None,
-        &identity,
+        &periodic,
         super::CronProjection {
             phase: crate::kit::atoms::CronProjectionPhase::Failed,
             error: Some("cron/list: timeout".into()),
-            session_id: identity.session_id.clone(),
-            bridge_reset: identity.bridge_reset,
+            session_id: periodic.session_id.clone(),
+            bridge_reset: periodic.bridge_reset,
         },
         Vec::new(),
     ));
@@ -482,12 +487,8 @@ fn older_reread_cannot_overwrite_a_newer_reread() {
     let mut older = reset();
     older.session_id = "session-a".into();
     ACTIVE_SESSION_ID.set("session-a".into());
-    let mut newer = older.clone();
-    // 两次重读各自 bump：后开始的重读修订号更大。
-    older.cron_revision =
-        super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-    newer.cron_revision =
-        super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    // 后开始的重读领取更大的起始序号。
+    let newer = recapture_cron_query(&older);
 
     let projection = |phase, error: Option<&str>| super::CronProjection {
         phase,
@@ -530,25 +531,22 @@ fn older_reread_cannot_overwrite_a_newer_reread() {
     CRON_PROJECTION.set(super::CronProjection::default());
 }
 
-/// 周期批成功发布后，更早发起、更晚返回的重读成功不得覆盖它。
+/// 更晚发起的周期批成功发布后，更早发起、更晚返回的重读成功不得覆盖它。
 ///
-/// 时序：重读先领取纪元 R 并发出请求 → 周期 tick 随后开始、捕获同一 R、其响应先
-/// 返回并发布 Ready(B) → 重读带着旧列表 A 晚到。典型实现只在重读发起时 bump，
-/// 这里必须由「每一次发布都推进纪元」使旧重读在提交门失效。
+/// 时序：重读先领取起始序号 R 并发出请求 → 周期 tick 随后开始、领取更大的序号 P
+/// → 周期响应先返回并发布 Ready(B) → 重读带着旧列表 A 晚到。发布门按领取序号
+/// 而不是到达顺序判定，因此旧重读在被拒。
 #[test]
 #[serial]
 fn newer_periodic_success_drops_an_older_reread_result() {
     let mut reread = reset();
     reread.session_id = "session-a".into();
     ACTIVE_SESSION_ID.set("session-a".into());
-    // 重读在发请求前领取纪元；周期 tick 在之后开始，捕获到同一个值。
-    reread.cron_revision =
-        super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-    let mut periodic = reread.clone();
-    periodic.cron_revision = super::super::cron_revision();
-    assert_eq!(
-        periodic.cron_revision, reread.cron_revision,
-        "周期批在重读领取之后开始，捕获同一纪元"
+    // 周期 tick 在重读之后开始：领取更大的起始序号。
+    let periodic = recapture_cron_query(&reread);
+    assert!(
+        periodic.cron_query_seq > reread.cron_query_seq,
+        "后发起的周期批必须拿到更大的查询起始序号"
     );
 
     let ready = super::CronProjection {
@@ -591,6 +589,65 @@ fn newer_periodic_success_drops_an_older_reread_result() {
     CRON_PROJECTION.set(super::CronProjection::default());
 }
 
+/// 更早发起的重读先返回并发布时，后发起的周期成功晚到仍必须发布。
+///
+/// 时序：重读领取序号 R 并先发布 Ready(A) → 周期 tick 之后开始、领取更大的 P，
+/// 其响应晚到。已发布序号虽已推进到 R，但 P > R，因此周期结果不是旧批次，必须
+/// 发布；「先到者胜」不能淘汰更晚发起的结果。
+#[test]
+#[serial]
+fn later_periodic_success_overrides_an_earlier_reread_result() {
+    let mut reread = reset();
+    reread.session_id = "session-a".into();
+    ACTIVE_SESSION_ID.set("session-a".into());
+    let periodic = recapture_cron_query(&reread);
+    assert!(periodic.cron_query_seq > reread.cron_query_seq);
+
+    let ready = super::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: "session-a".into(),
+        bridge_reset: BRIDGE_RESET_COUNTER.get(),
+    };
+    let reread_jobs = vec![super::CronJobSummary {
+        id: "job-reread".into(),
+        ..Default::default()
+    }];
+    let periodic_jobs = vec![super::CronJobSummary {
+        id: "job-periodic".into(),
+        ..Default::default()
+    }];
+    assert!(super::publish_cron_projection(
+        None,
+        &reread,
+        ready.clone(),
+        reread_jobs
+    ));
+
+    assert!(
+        super::commit_projection(
+            None,
+            &periodic,
+            &[],
+            ProjectionAtoms {
+                cron_jobs: periodic_jobs.clone(),
+                cron: ready.clone(),
+                ..ProjectionAtoms::default()
+            },
+        ),
+        "更晚发起的周期成功即使晚到也必须发布"
+    );
+    assert_eq!(
+        CRON_JOBS.state().read().as_slice(),
+        periodic_jobs.as_slice(),
+        "周期批必须覆盖更早的重读结果"
+    );
+    assert_eq!(*CRON_PROJECTION.state().read(), ready);
+    reset();
+    *CRON_JOBS.state().write() = Vec::new();
+    CRON_PROJECTION.set(super::CronProjection::default());
+}
+
 /// 周期批成功发布后，更早发起、更晚返回的重读失败不得把 Ready 降级为 Stale。
 #[test]
 #[serial]
@@ -598,10 +655,7 @@ fn newer_periodic_success_keeps_a_late_reread_failure_from_marking_stale() {
     let mut reread = reset();
     reread.session_id = "session-a".into();
     ACTIVE_SESSION_ID.set("session-a".into());
-    reread.cron_revision =
-        super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-    let mut periodic = reread.clone();
-    periodic.cron_revision = super::super::cron_revision();
+    let periodic = recapture_cron_query(&reread);
 
     let ready = super::CronProjection {
         phase: crate::kit::atoms::CronProjectionPhase::Ready,
@@ -670,7 +724,7 @@ fn source_errors_publish_to_their_own_atoms_only() {
 
     assert!(super::commit_projection(
         None,
-        &recapture_cron_epoch(&identity),
+        &recapture_cron_query(&identity),
         &[],
         ProjectionAtoms {
             projection_error: Some("session unavailable".into()),

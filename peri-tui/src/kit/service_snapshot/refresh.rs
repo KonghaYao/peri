@@ -45,17 +45,45 @@ pub(super) fn mcp_revision() -> u64 {
     MCP_REVISION.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Cron 来源自己的发布纪元：查询发起时捕获，发布时在提交门比对。
+/// Cron 查询起始序号：每次 `cron/list` 查询（周期与重读）开始时领取一个更大的值。
 ///
-/// 两个推进点：动作触发的重读在发请求前领取（先开始的周期批立即失效）；每一次被
-/// 接受的 Cron 发布在写完后推进（见 `commit::advance_cron_publication`）。因此
-/// 「谁更新」既不看响应到达顺序，也不要求某一方先 bump——任何一次成功或失败的发布
-/// 都会让更早发起的查询在返回时被拒绝。
-pub(super) static CRON_REVISION: std::sync::atomic::AtomicU64 =
+/// 它只回答「这次查询比哪些查询更晚发起」，与响应到达顺序无关。领取不发布、也不
+/// 淘汰任何在途结果；只有通过发布门的结果才会推进下面的已发布序号。
+pub(super) static CRON_QUERY_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-pub(super) fn cron_revision() -> u64 {
-    CRON_REVISION.load(std::sync::atomic::Ordering::Acquire)
+/// 最后一次通过发布门的查询起始序号。
+///
+/// 发布门只接受「起始序号 > 本值」的结果，接受后把本值更新为该起始序号。于是早发起
+/// 的结果无论先到后到都不能淘汰晚发起的结果，晚发起的结果即使先到也照常发布。
+/// 会话边界把它推进到当前查询序号，使所有在途查询失效。
+pub(super) static CRON_PUBLISHED_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 领取一次查询的起始序号；调用发生在请求发出之前。
+pub(super) fn claim_cron_query_seq() -> u64 {
+    CRON_QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+pub(super) fn cron_published_seq() -> u64 {
+    CRON_PUBLISHED_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// 接受一次发布：把最后已发布序号更新为该查询的起始序号。
+///
+/// 调用方必须已持有发布锁并通过「起始序号 > 最后的已发布序号」的判定；本函数只
+/// 单调推进，不重读、不失效自己。
+pub(super) fn accept_cron_query_seq(seq: u64) {
+    CRON_PUBLISHED_SEQ.store(seq, std::sync::atomic::Ordering::Release);
+}
+
+/// 使所有在途查询失效：把最后已发布序号推进到当前查询序号。调用方须持有发布锁。
+///
+/// 在途查询的起始序号都 ≤ 推进后的值，返回时一律被发布门拒绝；之后领取的查询
+/// 序号更大，不受影响。
+pub(super) fn invalidate_cron_queries() {
+    let latest = CRON_QUERY_SEQ.load(std::sync::atomic::Ordering::Acquire);
+    CRON_PUBLISHED_SEQ.store(latest, std::sync::atomic::Ordering::Release);
 }
 
 /// 快照源——从 `ServiceRegistry` 抽出的可跨 task 共享句柄。
@@ -159,7 +187,6 @@ pub(super) async fn tick_once(
     // 期间发生的会话边界会让提交门拒绝整批。
     let bridge_reset = BRIDGE_RESET_COUNTER.get();
     let mcp_revision = mcp_revision();
-    let cron_revision = cron_revision();
     let active_cwd = ACTIVE_EXECUTION_CWD.state().read().clone();
     let cwd = active_cwd.clone().unwrap_or_else(|| src.cwd.clone());
     let scope = THREAD_BROWSER_SCOPE.get();
@@ -185,6 +212,9 @@ pub(super) async fn tick_once(
         .as_ref()
         .and_then(AcpTuiClient::stable_session_identity);
     slow.reset_services(identity.as_ref());
+    // 本批的 Cron 查询就从这里开始：先领取起始序号，本 tick 的整批 Cron 观察都归
+    // 这一个序号。更早开始的查询即使晚返回也不能淘汰它，反之亦然。
+    let cron_query_seq = claim_cron_query_seq();
     let services = slow
         .services
         .refresh(src, &session_id, identity.as_ref(), bridge_reset)
@@ -207,7 +237,6 @@ pub(super) async fn tick_once(
         );
     }
     let cron_jobs = slow.services.cron.jobs.clone();
-    let cron_was_ready = slow.services.cron.phase == crate::kit::atoms::CronProjectionPhase::Ready;
     let cron_projection = crate::kit::atoms::CronProjection {
         phase: slow.services.cron.phase,
         error: slow.services.cron.error.clone(),
@@ -230,7 +259,7 @@ pub(super) async fn tick_once(
         page_count,
         bridge_reset,
         mcp_revision,
-        cron_revision,
+        cron_query_seq,
     };
     let patches = [
         SnapshotPatch::Cwd(cwd),
@@ -271,11 +300,6 @@ pub(super) async fn tick_once(
     );
     if !committed {
         return Ok(());
-    }
-    if cron_was_ready {
-        // 本批成功且已被接受：能力仍在，可清掉另一条路径留下的否定记录。只允许
-        // 清除不比本批观察更新的记录——更早发起的成功结果不能清掉更新的拒绝。
-        session_services::clear_cron_capability_denied_up_to(cron_revision);
     }
     Ok(())
 }

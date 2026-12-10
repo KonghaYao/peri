@@ -84,26 +84,26 @@ pub(super) struct SourceErrors {
 /// 周期采样仍会重发 `cron/list`，下一次超时又会把「不可用」翻成「读取失败」。
 /// 事实按 ACP 稳定会话实例记录：实例变化后不再匹配，会话边界同步清除。
 ///
-/// 记录同时带上「观察它的查询发起时的发布纪元」：只有不比它旧的**成功**结果才能
-/// 清除。否则一个更早发起的周期成功会清掉更新的重读刚记下的拒绝，导致下一轮多发
-/// 一次 `cron/list`。
+/// 记录同时带上「观察它的查询发起时的起始序号」：它只在写下这条否决的批次通过
+/// 发布门时才存在，因此已发布序号必然 ≥ 它。之后只有起始序号不小于它的**成功**
+/// 结果才能清除；更早发起的成功根本过不了发布门。
 static CRON_CAPABILITY_DENIED: std::sync::Mutex<Option<CapabilityDenial>> =
     std::sync::Mutex::new(None);
 
-/// 一条能力否定记录：来源实例与观察时的 Cron 发布纪元。
+/// 一条能力否定记录：来源实例与观察时的 Cron 查询起始序号。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CapabilityDenial {
     session_id: String,
     generation: u64,
     bridge_reset: u64,
-    /// 记录该事实的查询在发起时捕获/领取的 Cron 发布纪元。
-    revision: u64,
+    /// 记录该事实的查询开始时领取的起始序号。
+    query_seq: u64,
 }
 
 pub(super) fn mark_cron_capability_denied(
     identity: &(String, u64),
     bridge_reset: u64,
-    revision: u64,
+    query_seq: u64,
 ) {
     *CRON_CAPABILITY_DENIED
         .lock()
@@ -111,7 +111,7 @@ pub(super) fn mark_cron_capability_denied(
         session_id: identity.0.clone(),
         generation: identity.1,
         bridge_reset,
-        revision,
+        query_seq,
     });
 }
 
@@ -124,15 +124,15 @@ pub(crate) fn clear_cron_capability_denied() {
 
 /// 用一次成功观察清除记录：只有记录不比这次观察更新时才清除。
 ///
-/// `revision` 是该成功查询发起时捕获的发布纪元。检查与清除在同一次加锁内完成，
+/// `query_seq` 是该成功查询开始时的起始序号。检查与清除在同一次加锁内完成，
 /// 与 [`mark_cron_capability_denied`] 互斥——期间刚写入的更新记录不会被旧成功清掉。
 /// 返回是否真的清除了记录。
-pub(crate) fn clear_cron_capability_denied_up_to(revision: u64) -> bool {
+pub(crate) fn clear_cron_capability_denied_up_to(query_seq: u64) -> bool {
     let mut denied = CRON_CAPABILITY_DENIED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match denied.as_ref() {
-        Some(record) if record.revision > revision => false,
+        Some(record) if record.query_seq > query_seq => false,
         Some(_) => {
             *denied = None;
             true
@@ -200,7 +200,7 @@ impl SessionServices {
             }
             let errors = query(client, session_id, self).await;
             // 能力事实的清除不在这里做：本批可能随后被提交门拒绝，而「更新时间」
-            // 只能由发布决定（`tick_once` 在发布成功后按本批纪元清除）。
+            // 只能由发布决定（`commit_projection` 在成功批次通过门后按本批起始序号清除）。
             return ServiceObservation {
                 hooks: self.hooks.clone(),
                 plugins: self.plugins.clone(),

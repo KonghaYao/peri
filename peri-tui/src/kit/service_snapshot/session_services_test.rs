@@ -590,7 +590,11 @@ fn cron_boundary_withdrawal_clears_capability_denial_and_counts() {
     let _guard = CronBoundaryGuard::install();
     let bridge_reset = 77;
     let identity = ("capability-boundary".to_string(), 21);
-    super::mark_cron_capability_denied(&identity, bridge_reset, super::super::cron_revision());
+    super::mark_cron_capability_denied(
+        &identity,
+        bridge_reset,
+        super::super::claim_cron_query_seq(),
+    );
     *crate::kit::atoms::CRON_JOBS.state().write() = vec![CronJobSummary {
         id: "job-a".into(),
         ..Default::default()
@@ -612,15 +616,16 @@ fn cron_boundary_withdrawal_clears_capability_denial_and_counts() {
     crate::kit::atoms::PLUGIN_PROJECTION_ERROR.set(Some("plugin/list: boom".into()));
     crate::kit::atoms::MCP_PROJECTION_ERROR.set(Some("mcp/list: boom".into()));
 
-    let revision_before = super::super::cron_revision();
+    // 边界前发出、尚未返回的查询：它的起始序号必须在边界后被判为过期。
+    let in_flight = super::super::claim_cron_query_seq();
     crate::kit::session_boundary::withdraw_cron_session_state(
         "capability-boundary",
         bridge_reset + 1,
     );
 
     assert!(
-        super::super::cron_revision() > revision_before,
-        "边界撤下必须推进发布纪元：在途查询返回时一律被提交门拒绝"
+        super::super::cron_published_seq() >= in_flight,
+        "边界撤下必须使所有在途查询失效：已发布序号推进到当前查询序号之后"
     );
 
     assert!(
