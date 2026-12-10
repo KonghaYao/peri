@@ -128,7 +128,7 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-EXT-001 | 源码存在 | [契约](../design/20-tool-system.md) | [源码](../../mcp-packages/web/src/web_search.rs)；缺口：Web 搜索的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-EXT-002 | 源码存在 | [契约](../design/20-tool-system.md) | [源码](../../mcp-packages/web/src/web_fetch.rs)；缺口：Web 抓取的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-EXT-003 | 源码存在 | [契约](../design/20-tool-system.md) | [源码](../../mcp-packages/artifact/src/tool.rs)；缺口：Artifact的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
-| F-EXT-004 | 源码存在 | [契约](../design/16-session-async-tasks.md) | [源码](../../mcp-packages/cron/src)；缺口：Cron的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
+| F-EXT-004 | 已有内存调度和会话转发。当前确认只清理待发项 | [契约](../design/34-session-cron.md) | [调度](../../mcp-packages/cron/src/mod_test.rs)、[真实 MCP](../../mcp-packages/cron/src/server_test.rs)、[会话隔离](../../peri-acp/src/host/requests_cron_test.rs)。宿主控制授权、拒绝与关闭竞态、实例释放待核对 | 未复验。场景和断言与当前版本仍待测试仓对账 |
 | F-EXT-005 | 源码存在 | [契约](../design/26-monitor-mcp.md) | [源码](../../mcp-packages/monitor/src)；缺口：Monitor 启动的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-EXT-006 | 源码存在 | [契约](../design/26-monitor-mcp.md) | [源码](../../mcp-packages/monitor/src/buffer/event_buffer.rs)；缺口：Monitor 读取的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-EXT-007 | 源码存在 | [契约](../design/26-monitor-mcp.md) | [源码](../../mcp-packages/monitor/src)；缺口：Monitor 提醒的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
@@ -174,7 +174,7 @@ PERI_TEST_POSTGRES_URL=postgresql://postgres@localhost/peri_test \
 | F-TUI-012 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：插件面板的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-TUI-013 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：MCP 面板的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-TUI-014 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：Workflow 面板的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
-| F-TUI-015 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：Cron 面板的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
+| F-TUI-015 | 已有 Cron 面板；底部任务区展示计划行，执行与计划分列 | [契约](../design/34-session-cron.md) | [服务快照](../../peri-tui/src/kit/service_snapshot_test.rs)、[点击路由](../../peri-tui/src/kit/bg_task_click_test.rs)、[面板检查项 P0-60 与 P1-14](tui-integration-cases/13-panel-display.md)。需覆盖从注册到最底部展示、时区、混合活动、只读定位和会话切换 | 未复验。场景和断言与当前版本仍待测试仓对账 |
 | F-TUI-016 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：会话浏览器的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-TUI-017 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：主题切换的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |
 | F-TUI-018 | 源码存在 | [契约](../design/50-tui-data-flow.md) | [源码](../../peri-tui/src/kit)；缺口：Markdown 渲染的场景/断言与当前 SHA 尚待测试仓对账 | 未复验 |

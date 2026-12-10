@@ -205,6 +205,28 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // [§3.1] 状态栏与后台任务栏同属 transcript 居中带——在 draw 期收窄，
     // 与 SessionColumn 内的消息区 / 输入区逐列对齐。
     let grid = GridSpec::grid_for(term_w);
+    // 底部任务区的高度预算同时约束输入区：消息、输入与底部行共享终端高度。
+    // 预算限制底部区域最多能占多少；输入区按**本帧**可确定的计划行数收紧。
+    // [Why not 上一帧上报值] 底部区域的高度随计划/执行行数变化，读上一帧实际
+    // 行数会让变高帧少扣一行，把 transcript 压到 3 行以下。这里与组件绘制消费
+    // 同一份纯函数（同一批 atom），预算与当帧渲染一致。
+    let display_rows = hooks.use_atom(&atoms::BG_DISPLAY);
+    let cron_jobs_rows = hooks.use_atom(&atoms::CRON_JOBS);
+    let cron_projection_rows = hooks.use_atom(&atoms::CRON_PROJECTION);
+    let bridge_reset_rows = hooks.use_atom(&atoms::BRIDGE_RESET_COUNTER);
+    let bottom_budget =
+        crate::kit::bg_task_area::rows::bottom_area_budget(term_h, plan.status_bar.height());
+    // 同一时刻同时交给预算与绘制组件：完成 3s 缓冲的判定不会各读一次时钟。
+    let bottom_now = peri_time::monotonic_now();
+    let bottom_rows = crate::kit::bg_task_area::planned_bottom_rows(
+        &display_rows.read(),
+        &cron_projection_rows.read(),
+        &cron_jobs_rows.read(),
+        active_session_handle.read().as_str(),
+        *bridge_reset_rows.read(),
+        bottom_now,
+        bottom_budget,
+    );
 
     if wizard_active {
         element! {
@@ -246,7 +268,7 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         width: Constraint::Fill(1),
                         height: Constraint::Fill(1),
                     ) {
-                        SessionColumn(plan: plan)
+                        SessionColumn(plan: plan, bottom_rows: bottom_rows, term_h: term_h)
                         CenterBand(grid: grid) {
                             StatusBar(
                                 hide_hints: matches!(plan.status_bar, crate::kit::layout::StatusBarMode::Row1Only),
@@ -254,7 +276,11 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             )
                         }
                         CenterBand(grid: grid) {
-                            BgTaskArea()
+                            BgTaskArea(
+                                max_width: grid.line_width() as usize,
+                                max_height: bottom_budget,
+                                now: Some(bottom_now),
+                            )
                         }
                     }
                     // 图片预览浮层（T7）：与 PopupOverlay 同级、不参与 flex；

@@ -75,6 +75,9 @@ struct PanelAtomsGuard {
     jobs: Vec<CronJobSummary>,
     action_error: Option<String>,
     scroll_owner: Option<crate::kit::panel_scroll::PanelScrollOwner>,
+    projection: crate::kit::atoms::CronProjection,
+    locate: Option<String>,
+    notification: Option<crate::kit::atoms::Notification>,
 }
 
 impl PanelAtomsGuard {
@@ -83,10 +86,32 @@ impl PanelAtomsGuard {
             jobs: CRON_JOBS.state().read().clone(),
             action_error: CRON_ACTION_ERROR.state().read().clone(),
             scroll_owner: PANEL_SCROLL_OWNER.state().read().clone(),
+            projection: CRON_PROJECTION.state().read().clone(),
+            locate: CRON_LOCATE_JOB_ID.state().read().clone(),
+            notification: NOTIFICATION.state().write().take(),
         };
         *CRON_JOBS.state().write() = jobs;
         *CRON_ACTION_ERROR.state().write() = None;
+        // 面板只渲染与当前会话实例同源的列表：夹具的作用域必须取当前会话/代次，
+        // 否则「默认投影为无来源」会让所有列表断言依赖 ambient（可能非空）会话号。
+        CRON_PROJECTION.set(crate::kit::atoms::CronProjection {
+            phase: crate::kit::atoms::CronProjectionPhase::Unavailable,
+            error: None,
+            session_id: crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone(),
+            bridge_reset: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
+        });
+        *CRON_LOCATE_JOB_ID.state().write() = None;
         previous
+    }
+
+    /// 当前会话实例下的读取阶段——面板只在来源连续时展示状态文案。
+    fn set_phase(&self, phase: crate::kit::atoms::CronProjectionPhase, error: Option<&str>) {
+        CRON_PROJECTION.set(crate::kit::atoms::CronProjection {
+            phase,
+            error: error.map(str::to_string),
+            session_id: crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone(),
+            bridge_reset: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
+        });
     }
 }
 
@@ -95,6 +120,9 @@ impl Drop for PanelAtomsGuard {
         *CRON_JOBS.state().write() = std::mem::take(&mut self.jobs);
         *CRON_ACTION_ERROR.state().write() = self.action_error.take();
         *PANEL_SCROLL_OWNER.state().write() = self.scroll_owner.take();
+        CRON_PROJECTION.set(self.projection.clone());
+        *CRON_LOCATE_JOB_ID.state().write() = self.locate.take();
+        *NOTIFICATION.state().write() = self.notification.take();
     }
 }
 
@@ -192,6 +220,72 @@ fn reset_effect_cancels_pending_ticket_on_next_frame() {
     });
 }
 
+/// 同号会话重载（会话号不变、边界代次前进）必须撤下面板的局部选择与确认态。
+///
+/// 上一实例的选中下标与待删目标都指向旧列表；重载后列表可能完全不同，残留的
+/// 确认态会在下一次 Enter 时删掉新列表里同一位序的计划。
+#[test]
+#[serial]
+fn same_session_reload_clears_panel_selection_and_armed_delete() {
+    let _atoms = PanelAtomsGuard::install(vec![job(0), job(1), job(2)]);
+    let _reset = ResetGuard(crate::kit::atoms::BRIDGE_RESET_COUNTER.get());
+    mount_panel_frames(3, move |frame, panel| match frame {
+        1 => {
+            *panel.selected.write() = 2;
+            *panel.confirm_delete.write() = Some("job2".into());
+            crate::kit::atoms::BRIDGE_RESET_COUNTER
+                .set(crate::kit::atoms::BRIDGE_RESET_COUNTER.get() + 1);
+        }
+        2 => {
+            assert_eq!(
+                *panel.selected.read(),
+                0,
+                "重载后不得保留上一实例的选中下标"
+            );
+            assert!(
+                panel.confirm_delete.read().is_none(),
+                "重载后不得保留待删目标"
+            );
+        }
+        _ => {}
+    });
+}
+
+/// 列表只在来源连续时渲染与响应：别的会话实例的计划不能借当前面板显示或操作。
+#[test]
+#[serial]
+fn plans_from_another_scope_are_neither_rendered_nor_actionable() {
+    let _atoms = PanelAtomsGuard::install(vec![job(0), job(1)]);
+    // 列表 atom 里仍有旧实例的数据，但读取阶段的来源代次已前进。
+    CRON_PROJECTION.set(crate::kit::atoms::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone(),
+        bridge_reset: crate::kit::atoms::BRIDGE_RESET_COUNTER.get() + 1,
+    });
+    let actions = captured();
+    let buffer = mount_panel({
+        let actions = actions.clone();
+        move |panel| {
+            assert_eq!(
+                panel.event(key(KeyCode::Enter), &actions),
+                EventResult::Consumed,
+                "事件仍被面板消费，但不得产生动作"
+            );
+        }
+    });
+    let text = buffer_text(&buffer);
+    assert!(
+        !text.contains("expr00") && !text.contains("expr01"),
+        "来源不连续时不得渲染旧实例的计划：{text}"
+    );
+    assert!(
+        actions.borrow().is_empty(),
+        "来源不连续时不得对旧实例计划派发动作：{:?}",
+        actions.borrow()
+    );
+}
+
 impl MountedPanel {
     /// 走真实事件入口（动作出口注入捕获闭包）：视口按 `TEST_AREA` 推导，与组件渲染同源。
     fn event(&self, event: Event, captured: &Captured) -> EventResult {
@@ -200,7 +294,16 @@ impl MountedPanel {
 
     /// 指定面板区域的同一入口——用于断言矮面板的命中窗口。
     fn event_in(&self, event: Event, area: Rect, captured: &Captured) -> EventResult {
-        let jobs = CRON_JOBS.state().read().clone();
+        let projection = CRON_PROJECTION.state().read().clone();
+        let session = crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone();
+        let reset = crate::kit::atoms::BRIDGE_RESET_COUNTER.get();
+        // 与组件同源的可见列表：来源不连续时不展示、也不命中旧列表。
+        let jobs = if projection.is_same_scope(&session, reset) {
+            CRON_JOBS.state().read().clone()
+        } else {
+            Vec::new()
+        };
+        let read_only = super::phase_is_read_only(&projection, &session, reset);
         let viewport = ListViewport::for_content_rows(
             crate::kit::panels::shared::list::content_rows(Some(area), area.height),
             super::list_metrics(jobs.is_empty()),
@@ -217,6 +320,7 @@ impl MountedPanel {
                 action_scope: super::actions::current_scope(),
                 viewport,
                 jobs: &jobs,
+                read_only,
             },
             |method, id| captured.borrow_mut().push((method, id.to_string())),
         )
@@ -522,3 +626,269 @@ use crate::kit::atoms::CRON_JOBS;
 use crate::kit::atoms::CronJobSummary;
 
 use crate::kit::atoms::PANEL_SCROLL_OWNER;
+
+#[test]
+#[serial]
+fn locate_request_selects_the_full_id_after_reorder() {
+    let _guard = PanelAtomsGuard::install(vec![job(2), job(0), job(1)]);
+    *CRON_LOCATE_JOB_ID.state().write() = Some("job0".into());
+    let buf = mount_panel_frames(2, |frame, panel| {
+        if frame == 1 {
+            assert_eq!(
+                *panel.selected.read(),
+                1,
+                "定位按完整 ID 解析，不按下标或行序"
+            );
+            assert_eq!(
+                *CRON_LOCATE_JOB_ID.state().read(),
+                None,
+                "定位请求是一次性的"
+            );
+        }
+    });
+    let text = buffer_text(&buf);
+    assert!(
+        text.contains("> 2. expr00"),
+        "定位后高亮必须落在 job0 当前所在行：{text}"
+    );
+    assert!(
+        CRON_ACTION_ERROR.state().read().is_none(),
+        "查看不得触发启停动作"
+    );
+}
+
+#[test]
+#[serial]
+fn locate_request_for_a_vanished_plan_notifies_without_selecting() {
+    let _guard = PanelAtomsGuard::install(vec![job(0)]);
+    *CRON_LOCATE_JOB_ID.state().write() = Some("job-gone".into());
+    mount_panel_frames(2, |frame, panel| {
+        if frame == 1 {
+            assert_eq!(*panel.selected.read(), 0, "目标消失时保持原选中项");
+        }
+    });
+    let notification = NOTIFICATION
+        .state()
+        .read()
+        .as_ref()
+        .map(|notification| notification.message.clone())
+        .expect("目标消失必须提示");
+    assert!(notification.contains("job-gone"), "{notification}");
+}
+
+#[test]
+#[serial]
+fn loading_state_is_not_rendered_as_empty() {
+    let guard = PanelAtomsGuard::install(Vec::new());
+    guard.set_phase(crate::kit::atoms::CronProjectionPhase::Loading, None);
+    let text = buffer_text(&mount_panel(|_| {}));
+    assert!(
+        text.contains(crate::i18n::tr("panel-cron-loading").trim()),
+        "加载中必须单独呈现：{text}"
+    );
+    assert!(
+        !text.contains(crate::i18n::tr("panel-cron-empty").trim()),
+        "加载中不得写成暂未配置：{text}"
+    );
+}
+
+/// 能力关闭（`-32601`）在面板里是「不可用」：不是零项、不是读取失败，也没有启停入口。
+#[test]
+#[serial]
+fn unavailable_capability_is_not_rendered_as_empty_or_failed() {
+    let guard = PanelAtomsGuard::install(Vec::new());
+    guard.set_phase(crate::kit::atoms::CronProjectionPhase::Unavailable, None);
+    let text = buffer_text(&mount_panel(|_| {}));
+    assert!(
+        text.contains(crate::i18n::tr("panel-cron-unavailable").trim()),
+        "能力关闭必须单独呈现：{text}"
+    );
+    assert!(
+        !text.contains(crate::i18n::tr("panel-cron-empty").trim()),
+        "不可用不得写成暂未配置：{text}"
+    );
+    assert!(
+        !text.contains(crate::i18n::tr("panel-cron-failed").trim()),
+        "不可用不是读取失败：{text}"
+    );
+}
+
+#[test]
+#[serial]
+fn read_failure_is_not_rendered_as_empty() {
+    let guard = PanelAtomsGuard::install(Vec::new());
+    guard.set_phase(
+        crate::kit::atoms::CronProjectionPhase::Failed,
+        Some("cron/list: boom"),
+    );
+    let text = buffer_text(&mount_panel(|_| {}));
+    assert!(text.contains("cron/list: boom"), "失败原因必须可见：{text}");
+    assert!(
+        !text.contains(crate::i18n::tr("panel-cron-empty").trim()),
+        "读取失败不得写成暂未配置：{text}"
+    );
+}
+
+#[test]
+#[serial]
+fn next_fire_is_shown_with_date_and_timezone() {
+    let mut entry = job(0);
+    entry.next_fire = Some(
+        chrono::DateTime::parse_from_rfc3339("2026-12-10T01:45:00Z")
+            .expect("panel fixture timestamp is valid RFC3339")
+            .with_timezone(&chrono::Utc),
+    );
+    let _guard = PanelAtomsGuard::install(vec![entry]);
+    // 两帧：首帧建立面板区域，第二帧按实测内容区渲染列表（无 tty 尺寸的环境同样成立）。
+    let text = buffer_text(&mount_panel_frames(2, |_, _| {}));
+    assert!(text.contains("UTC"), "计划时间必须标明时区：{text}");
+}
+
+/// 读取失败后保留的过期只读值：导航/查看可用，启停与删除不派发。
+#[test]
+#[serial]
+fn stale_plans_are_read_only_and_do_not_dispatch_actions() {
+    let guard = PanelAtomsGuard::install(vec![job(0), job(1)]);
+    guard.set_phase(
+        crate::kit::atoms::CronProjectionPhase::Stale,
+        Some("cron/list: timeout"),
+    );
+    let captured = captured();
+
+    let buf = mount_panel({
+        let captured = Rc::clone(&captured);
+        move |panel| {
+            // 导航仍可用。
+            panel.event(key(KeyCode::Down), &captured);
+            assert_eq!(*panel.selected.read(), 1, "过期只读列表仍可导航");
+            // Enter / 空格（启停）不派发。
+            let result = panel.event(key(KeyCode::Enter), &captured);
+            assert_eq!(result, EventResult::Consumed);
+            panel.event(key(KeyCode::Char(' ')), &captured);
+            // d（删除确认）不进入。
+            panel.event(key(KeyCode::Char('d')), &captured);
+            assert!(
+                panel.confirm_delete.read().is_none(),
+                "过期只读值不得进入删除确认"
+            );
+            // 鼠标点击只移动选中项。
+            panel.event(left_down(8, 5), &captured);
+            assert_eq!(*panel.selected.read(), 1, "点击只选中，不触发 toggle");
+        }
+    });
+
+    assert!(
+        captured.borrow().is_empty(),
+        "读取失败后保留的只读列表不得派发启停/删除：{:?}",
+        captured.borrow()
+    );
+    let text = buffer_text(&buf);
+    let hint = crate::i18n::tr("panel-cron-read-only-hint");
+    let hint_prefix: String = hint.trim().chars().take(24).collect();
+    assert!(
+        text.contains(&hint_prefix),
+        "面板必须说明为什么不能变更（期望包含 {hint_prefix:?}）：{text}"
+    );
+    let notification = NOTIFICATION
+        .state()
+        .read()
+        .as_ref()
+        .map(|notification| notification.message.clone())
+        .expect("尝试变更必须提示原因");
+    assert_eq!(
+        notification,
+        crate::i18n::tr("panel-cron-read-only-action"),
+        "提示必须是只读原因，而不是静默失败"
+    );
+}
+
+/// 暂停项不展示残留的 next_fire（设计 §2：显示最近时间必须同时检查 enabled）。
+#[test]
+#[serial]
+fn paused_plan_does_not_render_next_fire() {
+    let next = chrono::DateTime::parse_from_rfc3339("2026-12-10T01:45:00Z")
+        .expect("panel fixture timestamp is valid RFC3339")
+        .with_timezone(&chrono::Utc);
+    let mut entry = job(0);
+    entry.enabled = false;
+    entry.next_fire = Some(next);
+    let _guard = PanelAtomsGuard::install(vec![entry]);
+    let text = buffer_text(&mount_panel_frames(2, |_, _| {}));
+    let stamp = crate::kit::cron_format::format_plan_time(next);
+    assert!(
+        !text.contains(&stamp),
+        "暂停项不得渲染残留时刻 {stamp}：{text}"
+    );
+    assert!(
+        text.contains(&crate::i18n::tr("panel-cron-status-off")),
+        "暂停状态本身必须可见：{text}"
+    );
+}
+
+use crate::kit::atoms::CRON_LOCATE_JOB_ID;
+
+use crate::kit::atoms::CRON_PROJECTION;
+
+use crate::kit::atoms::NOTIFICATION;
+
+#[test]
+#[serial]
+fn locating_another_plan_cancels_an_armed_delete() {
+    let _guard = PanelAtomsGuard::install(vec![job(0), job(1)]);
+    mount_panel_frames(2, |frame, panel| {
+        if frame == 0 {
+            *panel.confirm_delete.write() = Some("job0".into());
+            *CRON_LOCATE_JOB_ID.state().write() = Some("job1".into());
+        }
+        if frame == 1 {
+            assert_eq!(*panel.selected.read(), 1);
+            assert_eq!(
+                *panel.confirm_delete.read(),
+                None,
+                "高亮移到另一条计划时不得保留上一条的待确认删除"
+            );
+        }
+    });
+}
+
+#[test]
+#[serial]
+fn locating_the_selected_plan_keeps_an_armed_delete() {
+    let _guard = PanelAtomsGuard::install(vec![job(0), job(1)]);
+    mount_panel_frames(2, |frame, panel| {
+        if frame == 0 {
+            *panel.confirm_delete.write() = Some("job0".into());
+            *CRON_LOCATE_JOB_ID.state().write() = Some("job0".into());
+        }
+        if frame == 1 {
+            assert_eq!(*panel.selected.read(), 0);
+            assert_eq!(
+                *panel.confirm_delete.read(),
+                Some("job0".into()),
+                "定位到已选中的同一条计划不改变确认状态"
+            );
+        }
+    });
+}
+
+#[test]
+#[serial]
+fn locating_after_reorder_clears_a_foreign_armed_delete() {
+    // 列表重排后定位目标恰好落在当前下标 0，但待确认删除指向另一条计划。
+    let _guard = PanelAtomsGuard::install(vec![job(1), job(0)]);
+    mount_panel_frames(2, |frame, panel| {
+        if frame == 0 {
+            *panel.selected.write() = 0;
+            *panel.confirm_delete.write() = Some("job0".into());
+            *CRON_LOCATE_JOB_ID.state().write() = Some("job1".into());
+        }
+        if frame == 1 {
+            assert_eq!(*panel.selected.read(), 0);
+            assert_eq!(
+                *panel.confirm_delete.read(),
+                None,
+                "定位到与待确认目标不同的计划时必须撤销删除"
+            );
+        }
+    });
+}

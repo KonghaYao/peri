@@ -517,3 +517,44 @@ fn test_status_bar_row1_draws_layout_lines_at_narrow_width() {
         "第三行内容被裁掉：{rows:?}"
     );
 }
+
+fn display_row(id: &str, kind: &str, active: bool) -> atoms::BgDisplayEntry {
+    atoms::BgDisplayEntry {
+        id: id.into(),
+        linked_agent_id: None,
+        agent_type: kind.into(),
+        desc: "work".into(),
+        current_tool: None,
+        tool_count: 0,
+        is_active: active,
+        is_error: false,
+        created_at: std::time::Instant::now(),
+        completed_at: (!active).then(std::time::Instant::now),
+    }
+}
+
+#[test]
+fn active_execution_counts_dedupe_by_identity_and_include_generic_mcp() {
+    let rows = vec![
+        display_row("shell-1", "shell", true),
+        // 同一稳定身份只计一次。
+        display_row("shell-1", "shell", true),
+        // 终态短暂保留行不增加运行数。
+        display_row("shell-done", "shell", false),
+        display_row("mcp-1", "mcp", true),
+        display_row("workflow-1", "workflow", true),
+        display_row("agent-1", "agent", true),
+        display_row("unclassified", "other", true),
+    ];
+    let counts = super::active_execution_counts(&rows);
+    assert_eq!(counts.shell, 1, "重复身份与终态保留行不得重复计数");
+    assert_eq!(counts.mcp, 1, "通用 MCP 活动必须计入");
+    assert_eq!(counts.workflow, 1);
+    assert_eq!(counts.agent, 1);
+    assert_eq!(counts.total(), 4);
+    assert_eq!(
+        super::active_execution_counts(&[]),
+        super::ExecutionCounts::default(),
+        "等待中的计划不进入执行来源"
+    );
+}

@@ -34,7 +34,6 @@ impl Drop for ServiceInfoGuard {
 
 /// `VIEW_MODELS` 的保存/恢复——断言失败也不污染其它测试。
 struct ViewModelsGuard(ViewModelsSnapshot);
-
 impl ViewModelsGuard {
     fn install(items: Vec<TuiRenderUnit>) -> Self {
         let previous = std::mem::take(&mut *VIEW_MODELS.state().write());
@@ -49,6 +48,28 @@ impl ViewModelsGuard {
 impl Drop for ViewModelsGuard {
     fn drop(&mut self) {
         *VIEW_MODELS.state().write() = std::mem::take(&mut self.0);
+    }
+}
+
+/// `CRON_PROJECTION` 的保存/恢复——Cron 计数行只在成功快照上给数字。
+struct CronProjectionGuard(crate::kit::atoms::CronProjection);
+
+impl CronProjectionGuard {
+    fn install(phase: crate::kit::atoms::CronProjectionPhase, error: Option<&str>) -> Self {
+        let previous = CRON_PROJECTION.state().read().clone();
+        CRON_PROJECTION.set(crate::kit::atoms::CronProjection {
+            phase,
+            error: error.map(str::to_string),
+            session_id: crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone(),
+            bridge_reset: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
+        });
+        Self(previous)
+    }
+}
+
+impl Drop for CronProjectionGuard {
+    fn drop(&mut self) {
+        CRON_PROJECTION.set(self.0.clone());
     }
 }
 
@@ -221,6 +242,8 @@ fn service_tab_renders_snapshot_values() {
         cron_enabled: 2,
         ..ServiceSnapshot::default()
     });
+    // Cron 计数只在成功快照上给数字：先发布同作用域的 Ready 计划快照。
+    let _cron = CronProjectionGuard::install(crate::kit::atoms::CronProjectionPhase::Ready, None);
     // 放高缓冲：真实面板固定 18 行，内容超出的尾部行会被裁掉（本面板无滚动能力），
     // 这里只验证「快照取值都进了渲染内容」，不锁定裁剪现状。
     let buf = mount_panel_frames(40, 2, |_| {});
@@ -257,6 +280,92 @@ fn service_tab_renders_snapshot_values() {
     assert!(
         !text.contains(&i18n::tr("status-label-total-vms")),
         "Service 页签不得渲染 Context 页签内容：\n{text}"
+    );
+}
+
+/// Service 页签的 Cron 行：只有成功快照报数字，加载/不可用/失败分别呈现。
+#[test]
+#[serial]
+fn cron_row_reports_counts_only_for_a_successful_snapshot() {
+    use crate::kit::atoms::CronProjectionPhase as Phase;
+
+    let snapshot = ServiceSnapshot {
+        cron_total: 4,
+        cron_enabled: 2,
+        ..ServiceSnapshot::default()
+    };
+    let projection = |phase, error: Option<&str>| crate::kit::atoms::CronProjection {
+        phase,
+        error: error.map(str::to_string),
+        session_id: "session-a".into(),
+        bridge_reset: 3,
+    };
+    let label = |phase, error| {
+        super::cron_snapshot_label(&snapshot, &projection(phase, error), "session-a", 3)
+    };
+    assert_eq!(
+        label(Phase::Ready, None),
+        ("4 (2 enabled)".to_string(), super::CronLabelState::Known),
+        "成功快照给出配置/启用数"
+    );
+    let (stale, state) = label(Phase::Stale, Some("cron/list: boom"));
+    assert!(stale.contains("4 (2 enabled)"), "{stale}");
+    assert!(
+        stale.contains(&i18n::tr("bg-task-cron-stale-mark")),
+        "过期只读值必须标记：{stale}"
+    );
+    assert_eq!(state, super::CronLabelState::Stale);
+    assert_eq!(
+        label(Phase::Loading, None).0,
+        i18n::tr("status-cron-loading")
+    );
+    assert_eq!(
+        label(Phase::Unavailable, None).0,
+        i18n::tr("status-cron-unavailable")
+    );
+    assert_eq!(
+        label(Phase::Failed, Some("cron/list: boom")).0,
+        i18n::tr("status-cron-failed")
+    );
+    // 成功空快照才表示 0 项。
+    assert_eq!(
+        super::cron_snapshot_label(
+            &ServiceSnapshot::default(),
+            &projection(Phase::Ready, None),
+            "session-a",
+            3,
+        )
+        .0,
+        "0 (0 enabled)"
+    );
+    // 来源不连续：不报上一实例的数字。
+    assert_eq!(
+        super::cron_snapshot_label(&snapshot, &projection(Phase::Ready, None), "session-b", 3,).0,
+        i18n::tr("status-cron-unavailable")
+    );
+}
+
+/// 读取失败时 Cron 行不得写成 0。
+#[test]
+#[serial]
+fn cron_row_failure_is_not_rendered_as_zero() {
+    let _snap = ServiceInfoGuard::install(ServiceSnapshot {
+        cron_total: 0,
+        cron_enabled: 0,
+        ..ServiceSnapshot::default()
+    });
+    let _cron = CronProjectionGuard::install(
+        crate::kit::atoms::CronProjectionPhase::Failed,
+        Some("cron/list: boom"),
+    );
+    let text = buffer_text(&mount_panel_frames(40, 2, |_| {}));
+    assert!(
+        text.contains(&i18n::tr("status-cron-failed")),
+        "读取失败必须单独呈现：\n{text}"
+    );
+    assert!(
+        !text.contains("0 (0 enabled)"),
+        "读取失败不得写成零项：\n{text}"
     );
 }
 
@@ -367,3 +476,5 @@ use crate::kit::atoms::McpStatusSnapshot;
 use crate::kit::atoms::ServiceSnapshot;
 
 use crate::kit::atoms::ViewModelsSnapshot;
+
+use crate::kit::atoms::CRON_PROJECTION;

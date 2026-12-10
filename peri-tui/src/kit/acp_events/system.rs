@@ -26,10 +26,11 @@ pub(super) use system_projection::*;
 
 #[cfg(test)]
 pub(crate) use self::bg_task::apply_bg_task_snapshot;
+pub(crate) use self::bg_task::has_active_async_agent;
 pub(crate) use self::bg_task::request_bg_task_snapshot;
 pub(super) use self::bg_task::{
     handle_bg_task_cancelled, handle_bg_task_completed, handle_bg_task_snapshot,
-    handle_bg_task_started, handle_bg_task_updated, has_active_async_agent,
+    handle_bg_task_started, handle_bg_task_updated,
 };
 #[cfg(test)]
 pub(crate) use self::interaction::hitl_input_summary;

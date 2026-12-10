@@ -17,7 +17,7 @@
 ## 三种生命周期
 
 - **单次请求。** 模型桥组合冻结前缀、本轮贡献和当前环境，模型 transport 接收取消令牌。调用失败或中断要保留真实终态，未完成的工具参数不能送入执行器。[System Prompt](07-system-prompt.md)
-- **活跃会话与进程。** Session 持有循环、运行期身份、异步任务句柄和工作中的状态。Subagent 是会话的内部异步委派，子 thread 保留持久父子关系。任务结果按收件人进入 MQ。[异步任务](16-session-async-tasks.md)
+- **活跃会话与进程。** Session 持有循环、运行期身份、异步任务句柄和工作中的状态。Subagent 是会话的内部异步委派，子 thread 保留持久父子关系。任务结果按收件人进入 MQ。[异步任务](16-session-async-tasks.md) · [会话 Cron 与后台任务](34-session-cron.md)
 - **跨进程。** Resources 提供会话数据端口，部署可选本地 SQLite 或远程 PostgreSQL。Transcript、冻结输入、待发 MQ 与工作意图有独立的持久语义。只读浏览不启动执行。显式进入有工作意图的会话时可建立新运行。[会话持久性](17-session-durability.md) · [Thread MQ](14-thread-mq.md)
 
 ## 装配与依赖

@@ -74,6 +74,8 @@ pub(super) enum TasksRow {
     Summary,
     /// 段标题行
     SectionHeader(TaskSegment),
+    /// Cron 来源的读取状态行（加载/不可用/读取失败）——不是零项，也不可点。
+    CronNotice,
     /// 任务行——值是全量下标（三段连续编号，与选中态、鼠标命中同一坐标）
     Item(usize),
     /// 空态标题（列表为空）
@@ -116,23 +118,38 @@ pub(super) struct TasksViewport {
 }
 
 impl TasksViewport {
-    /// 由面板内容区行数（不含上下边框）推导本帧视口。
-    ///
-    /// `selected` 超出当帧列表长度时按 `clamp_selection` 收敛（与 `ListViewport`
-    /// 同语义）：列表刷新缩短后不会留下越界选择，渲染与事件都拿得到高亮行。
+    /// 由面板内容区行数（不含上下边框）推导本帧视口（测试构造当帧视口用；
+    /// 生产路径带 Cron 状态行）。
+    #[cfg(test)]
     pub(super) fn for_content_rows(
         content_rows: u16,
         counts: SegmentCounts,
         selected: usize,
     ) -> Self {
+        Self::for_content_rows_with_notice(content_rows, counts, selected, None)
+    }
+
+    /// 由面板内容区行数推导本帧视口，可带一行 Cron 来源状态行。
+    ///
+    /// `selected` 超出当帧列表长度时按 `clamp_selection` 收敛（与 `ListViewport`
+    /// 同语义）：列表刷新缩短后不会留下越界选择，渲染与事件都拿得到高亮行。
+    /// 状态行是固定行，不占选中下标空间：`counts` 只统计真实计划项，
+    /// 「读取失败」因此不会被写成「0 个计划」。
+    pub(super) fn for_content_rows_with_notice(
+        content_rows: u16,
+        counts: SegmentCounts,
+        selected: usize,
+        cron_notice: Option<&str>,
+    ) -> Self {
         let selected = peri_tui_components::list_nav::clamp_selection(selected, counts.total());
-        let capacity = (content_rows as usize).saturating_sub(fixed_rows(counts));
+        let capacity =
+            (content_rows as usize).saturating_sub(fixed_rows(counts, cron_notice.is_some()));
         let scroll_start = peri_tui_components::list_nav::scroll_start_for_selected(
             selected,
             counts.total(),
             capacity,
         );
-        let mut rows = build_rows(counts, capacity, scroll_start);
+        let mut rows = build_rows(counts, capacity, scroll_start, cron_notice.is_some());
         // 面板矮于固定行时按预算截行：绘制本来也会被裁掉，截断保证行表不会给出
         // 屏幕外的命中（`panel_mouse::hit_row` 同款「越界不可点」语义）。
         rows.truncate(content_rows as usize);
@@ -221,9 +238,12 @@ impl TasksViewport {
 ///
 /// [Why] 可见项数 = 内容区行数 − 固定行，而固定行不是常量：段为空时既无标题也无
 /// 段间空行，SubAgent 段在末尾没有段后空行。按存在性逐段累加才能得到真实的项区容量。
-fn fixed_rows(counts: SegmentCounts) -> usize {
+fn fixed_rows(counts: SegmentCounts, has_cron_notice: bool) -> usize {
     // 摘要 + 空行，末尾空行 + 导航提示
     let mut rows = 4;
+    if has_cron_notice {
+        rows += 1;
+    }
     if counts.total() == 0 {
         // 空态：标题 + 两条引导
         return rows + 3;
@@ -243,8 +263,16 @@ fn fixed_rows(counts: SegmentCounts) -> usize {
 }
 
 /// 本帧行表：段标题与段间空行只在「该段有可见项」时出现——绘制与命中都只认这张表。
-fn build_rows(counts: SegmentCounts, capacity: usize, scroll_start: usize) -> Vec<TasksRow> {
+fn build_rows(
+    counts: SegmentCounts,
+    capacity: usize,
+    scroll_start: usize,
+    has_cron_notice: bool,
+) -> Vec<TasksRow> {
     let mut rows: Vec<TasksRow> = vec![TasksRow::Summary, TasksRow::Blank];
+    if has_cron_notice {
+        rows.push(TasksRow::CronNotice);
+    }
     if counts.total() == 0 {
         rows.push(TasksRow::EmptyTitle);
         rows.push(TasksRow::EmptyHintCron);

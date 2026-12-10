@@ -2,6 +2,8 @@
 
 状态：现行设计。Subagent 是 Agent 内部的委派机制。调用 `Agent` 新建、fork 或恢复非活动的 child 时，执行在后台开始，调用方收到回执后可以继续本轮。已活动的 child 接收追加输入，不另起竞争执行。
 
+周期计划由调度器在内存中持有。获准的 ACP 触发可向所属会话提交输入，随后产生的实际后台任务遵循本章。调度、移交和展示的边界见[会话 Cron 与后台任务](34-session-cron.md)。
+
 ## 1. 委派与归属
 
 工具 schema 不提供同步/异步开关；旧输入中的 `run_in_background` 兼容忽略。缺少任务管理器或必要授权时返回错误。发起后由所属会话的 TaskManager 管理任务、取消和资源，模型 tool-call ID 关联展示，不能代替任务注册票据。主会话可委派只读调查给 explorer；角色与工具随该会话的实际能力装配。[工具实现](../../peri-middlewares/src/subagent/tool/define/sub_agent_tool.rs)

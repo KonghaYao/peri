@@ -15,6 +15,22 @@ use std::cell::RefCell;
 
 thread_local! {
     static REQUESTS: RefCell<Option<Vec<OperationTicket>>> = const { RefCell::new(None) };
+    static REREADS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static REREAD_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GATES: RefCell<Option<ratatui_kit::prelude::State<super::ActionGates>>> = const { RefCell::new(None) };
+}
+
+/// 测试接缝：接管一次结果未知后的回读，不真正发起 RPC。
+pub(super) fn intercept_reread() -> bool {
+    if !REREAD_ARMED.with(std::cell::Cell::get) {
+        return false;
+    }
+    REREADS.with(|count| count.set(count.get() + 1));
+    true
+}
+
+fn rereads() -> u32 {
+    REREADS.with(std::cell::Cell::get)
 }
 
 pub(super) fn intercept_request(ticket: &OperationTicket) -> bool {
@@ -46,6 +62,8 @@ impl ScopeGuard {
         ACTIVE_SESSION_ID.set("session-a".to_string());
         CRON_ACTION_ERROR.set(None);
         REQUESTS.with(|requests| *requests.borrow_mut() = Some(Vec::new()));
+        REREADS.with(|count| count.set(0));
+        REREAD_ARMED.with(|armed| armed.set(true));
         guard
     }
 }
@@ -57,6 +75,8 @@ impl Drop for ScopeGuard {
         CRON_ACTION_ERROR.set(self.error.take());
         crate::kit::atoms::NOTIFICATION.set(self.notice.take());
         REQUESTS.with(|requests| *requests.borrow_mut() = None);
+        REREAD_ARMED.with(|armed| armed.set(false));
+        REREADS.with(|count| count.set(0));
     }
 }
 
@@ -318,4 +338,156 @@ async fn malformed_success_cannot_be_reported_as_mutation_success() {
             .code,
         -32603
     );
+}
+
+/// 超时/放弃等待时结果未知：反馈必须与明确失败分开。
+#[test]
+#[serial]
+fn timeout_outcome_is_reported_as_unknown_not_failure() {
+    let _guard = ScopeGuard::install();
+    super::super::tests::mount_panel_frames(2, |frame, panel| {
+        if frame != 1 {
+            return;
+        }
+        let ticket = panel
+            .action_gates
+            .write()
+            .entry("job-a".into())
+            .or_default()
+            .begin(super::current_scope());
+        let error = AcpError::new(-32603, "session RPC outcome unknown: timed out")
+            .with_data(json!({"kind":"request_timeout"}));
+        let detail = error.to_string();
+        assert!(super::complete(
+            panel.action_gates,
+            &ticket,
+            "job-a",
+            Err(error)
+        ));
+        assert_eq!(
+            CRON_ACTION_ERROR.state().read().clone(),
+            Some(i18n::tr_args(
+                "panel-cron-outcome-unknown",
+                &[("detail".into(), fluent_bundle::FluentValue::from(detail))]
+            )),
+            "回执未到不能写成失败"
+        );
+    });
+}
+
+#[test]
+#[serial]
+fn explicit_failure_is_reported_as_failure() {
+    let _guard = ScopeGuard::install();
+    super::super::tests::mount_panel_frames(2, |frame, panel| {
+        if frame != 1 {
+            return;
+        }
+        let ticket = panel
+            .action_gates
+            .write()
+            .entry("job-a".into())
+            .or_default()
+            .begin(super::current_scope());
+        let error = AcpError::new(-32602, "cron target no longer available");
+        let detail = error.to_string();
+        assert!(super::complete(
+            panel.action_gates,
+            &ticket,
+            "job-a",
+            Err(error)
+        ));
+        assert_eq!(
+            CRON_ACTION_ERROR.state().read().clone(),
+            Some(i18n::tr_args(
+                "panel-cron-action-failed",
+                &[("detail".into(), fluent_bundle::FluentValue::from(detail))]
+            )),
+        );
+    });
+}
+
+#[tokio::test]
+#[serial]
+async fn unknown_outcome_triggers_a_read_back() {
+    let _guard = ScopeGuard::install();
+    let (transport, _server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, _, _) = AcpTuiClient::new(transport);
+    client.force_stable_for_test("session-a", false);
+    let identity = client
+        .stable_session_identity()
+        .expect("forced identity is available");
+    let before = rereads();
+    super::reread_projection(&client, &identity).await;
+    assert_eq!(rereads() - before, 1, "超时后必须先回读当前列表");
+}
+
+/// 超时分支的端到端接线：请求停在未应答的传输上，时钟推进到期限之后必须先回读
+/// 再报告「结果未知」。
+///
+/// 直接调用 `reread_projection` 只能证明回读函数可用，证明不了超时分支是否真的
+/// 接上了它——漏接时用户只会看到「结果未知」而列表永久停在旧值。
+///
+/// [Why 直接驱动 `run_cron_action`] 面板卸载会取消在途票（`Drop for CompletionGate`），
+/// 挂载式测试里请求活不过一帧。这里用独立的门取票，驱动与生产 spawn 完全相同的
+/// 函数；完成门在卸载后取不到写句柄不影响本用例的断言对象（回读发生在它之前）。
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn dispatch_timeout_triggers_a_read_back() {
+    use crate::application::operations::CompletionGate;
+    use crate::application::operations::OperationScope;
+    use crate::kit::atoms::CronJobSummary;
+
+    let _guard = ScopeGuard::install();
+    // 本用例要真实发送请求：关闭请求接缝，只保留回读接缝。
+    REQUESTS.with(|requests| *requests.borrow_mut() = None);
+    let previous_jobs = crate::kit::atoms::CRON_JOBS.state().read().clone();
+    *crate::kit::atoms::CRON_JOBS.state().write() = vec![CronJobSummary {
+        id: "job-a".into(),
+        enabled: true,
+        ..Default::default()
+    }];
+
+    let (transport, _server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, _, _) = AcpTuiClient::new(transport);
+    client.force_stable_for_test("session-a", false);
+    let identity = client
+        .stable_session_identity()
+        .expect("forced identity is available");
+    let mut gate = CompletionGate::<OperationScope>::default();
+    let ticket = gate.begin(super::current_scope());
+    let gates = std::rc::Rc::new(std::cell::RefCell::new(None));
+    super::super::tests::mount_panel_frames(1, {
+        let gates = gates.clone();
+        move |_, panel| *gates.borrow_mut() = Some(panel.action_gates)
+    });
+    let gates = gates
+        .borrow()
+        .expect("mounted panel exposes its action gates");
+
+    let before = rereads();
+    let task = tokio::spawn(super::run_cron_action(
+        client.clone().into(),
+        identity,
+        super::super::CRON_TOGGLE_METHOD,
+        "job-a".into(),
+        ticket,
+        gates,
+    ));
+    // 服务端保持静默：逐秒推进时钟直到越过 10 秒期限。
+    for _ in 0..12 {
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        if rereads() > before {
+            break;
+        }
+    }
+    task.await.expect("action task completes without panicking");
+
+    assert_eq!(
+        rereads() - before,
+        1,
+        "超时结果未知时必须先回读当前列表，而不是只报告未知"
+    );
+    *crate::kit::atoms::CRON_JOBS.state().write() = previous_jobs;
 }

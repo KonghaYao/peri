@@ -45,6 +45,47 @@ pub(super) fn mcp_revision() -> u64 {
     MCP_REVISION.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Cron 查询起始序号：每次 `cron/list` 查询（周期与重读）开始时领取一个更大的值。
+///
+/// 它只回答「这次查询比哪些查询更晚发起」，与响应到达顺序无关。领取不发布、也不
+/// 淘汰任何在途结果；只有通过发布门的结果才会推进下面的已发布序号。
+pub(super) static CRON_QUERY_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 最后一次通过发布门的查询起始序号。
+///
+/// 发布门只接受「起始序号 > 本值」的结果，接受后把本值更新为该起始序号。于是早发起
+/// 的结果无论先到后到都不能淘汰晚发起的结果，晚发起的结果即使先到也照常发布。
+/// 会话边界把它推进到当前查询序号，使所有在途查询失效。
+pub(super) static CRON_PUBLISHED_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 领取一次查询的起始序号；调用发生在请求发出之前。
+pub(super) fn claim_cron_query_seq() -> u64 {
+    CRON_QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+pub(super) fn cron_published_seq() -> u64 {
+    CRON_PUBLISHED_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// 接受一次发布：把最后已发布序号更新为该查询的起始序号。
+///
+/// 调用方必须已持有发布锁并通过「起始序号 > 最后的已发布序号」的判定；本函数只
+/// 单调推进，不重读、不失效自己。
+pub(super) fn accept_cron_query_seq(seq: u64) {
+    CRON_PUBLISHED_SEQ.store(seq, std::sync::atomic::Ordering::Release);
+}
+
+/// 使所有在途查询失效：把最后已发布序号推进到当前查询序号。调用方须持有发布锁。
+///
+/// 在途查询的起始序号都 ≤ 推进后的值，返回时一律被发布门拒绝；之后领取的查询
+/// 序号更大，不受影响。
+pub(super) fn invalidate_cron_queries() {
+    let latest = CRON_QUERY_SEQ.load(std::sync::atomic::Ordering::Acquire);
+    CRON_PUBLISHED_SEQ.store(latest, std::sync::atomic::Ordering::Release);
+}
+
 /// 快照源——从 `ServiceRegistry` 抽出的可跨 task 共享句柄。
 #[derive(Clone)]
 pub struct SnapshotSource {
@@ -171,16 +212,38 @@ pub(super) async fn tick_once(
         .as_ref()
         .and_then(AcpTuiClient::stable_session_identity);
     slow.reset_services(identity.as_ref());
+    // 本批的 Cron 查询就从这里开始：先领取起始序号，本 tick 的整批 Cron 观察都归
+    // 这一个序号。更早开始的查询即使晚返回也不能淘汰它，反之亦然。
+    let cron_query_seq = claim_cron_query_seq();
     let services = slow
         .services
-        .refresh(src, &session_id, identity.as_ref())
+        .refresh(src, &session_id, identity.as_ref(), bridge_reset)
         .await;
 
     let metadata = slow
         .metadata
         .refresh(src.client.as_ref(), &session_id, base_metadata)
         .await;
-    let cron_jobs = slow.services.cron_jobs.clone();
+    // 周期采样失败时采用同作用域最近一次成功发布值，避免回退到更旧的缓存。
+    if slow.services.cron.phase != crate::kit::atoms::CronProjectionPhase::Ready {
+        let published = CRON_PROJECTION.state().read().clone();
+        let published_jobs = CRON_JOBS.state().read().clone();
+        session_services::merge_published_cron(
+            &mut slow.services.cron,
+            &published,
+            &published_jobs,
+            &session_id,
+            bridge_reset,
+        );
+    }
+    let cron_jobs = slow.services.cron.jobs.clone();
+    let cron_projection = crate::kit::atoms::CronProjection {
+        phase: slow.services.cron.phase,
+        error: slow.services.cron.error.clone(),
+        // 来源作用域取本批观察的身份：提交门保证它与当前会话实例一致。
+        session_id: session_id.clone(),
+        bridge_reset,
+    };
     let services_patch = ServiceSnapshotPatch {
         mcp: slow.services.mcp.clone(),
         cron_total: cron_jobs.len(),
@@ -196,6 +259,7 @@ pub(super) async fn tick_once(
         page_count,
         bridge_reset,
         mcp_revision,
+        cron_query_seq,
     };
     let patches = [
         SnapshotPatch::Cwd(cwd),
@@ -219,10 +283,13 @@ pub(super) async fn tick_once(
         ProjectionAtoms {
             title: metadata.title,
             projection_error: services.error,
+            plugin_error: services.plugin_error,
+            mcp_error: services.mcp_error,
             thread_error,
             has_more,
             threads: thread_observation.entries,
             cron_jobs,
+            cron: cron_projection,
             files: slow.files.entries.clone(),
             hooks: services.hooks,
             plugins: services.plugins,
@@ -238,6 +305,10 @@ pub(super) async fn tick_once(
 }
 
 use crate::kit::atoms::ACTIVE_EXECUTION_CWD;
+
+use crate::kit::atoms::CRON_JOBS;
+
+use crate::kit::atoms::CRON_PROJECTION;
 
 use crate::kit::atoms::ACTIVE_SESSION_ID;
 
