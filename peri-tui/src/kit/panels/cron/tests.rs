@@ -635,7 +635,8 @@ fn next_fire_is_shown_with_date_and_timezone() {
             .with_timezone(&chrono::Utc),
     );
     let _guard = PanelAtomsGuard::install(vec![entry]);
-    let text = buffer_text(&mount_panel(|_| {}));
+    // 两帧：首帧建立面板区域，第二帧按实测内容区渲染列表（无 tty 尺寸的环境同样成立）。
+    let text = buffer_text(&mount_panel_frames(2, |_, _| {}));
     assert!(text.contains("UTC"), "计划时间必须标明时区：{text}");
 }
 
