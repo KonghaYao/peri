@@ -359,6 +359,38 @@ fn failure_publication_retains_the_latest_readable_jobs() {
 
 #[test]
 #[serial]
+fn failure_publication_preserves_confirmed_unavailability() {
+    let mut identity = reset();
+    let session = "session-unavailable";
+    ACTIVE_SESSION_ID.set(session.into());
+    identity.session_id = session.into();
+    let bridge_reset = BRIDGE_RESET_COUNTER.get();
+    CRON_PROJECTION.set(super::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Unavailable,
+        error: None,
+        session_id: session.into(),
+        bridge_reset,
+    });
+
+    assert!(super::publish_cron_failure(
+        None,
+        &identity,
+        "cron/list: timeout".into()
+    ));
+    let projection = CRON_PROJECTION.state().read().clone();
+    assert_eq!(
+        projection.phase,
+        crate::kit::atoms::CronProjectionPhase::Unavailable,
+        "已确认的能力关闭不得被普通失败翻成可重试的读取失败"
+    );
+    assert!(projection.error.is_none());
+    assert!(CRON_JOBS.state().read().is_empty());
+    assert_eq!(SERVICE_SNAPSHOT.state().read().cron_total, 0);
+    reset();
+}
+
+#[test]
+#[serial]
 fn test_action_refresh_invalidates_older_periodic_projection() {
     let stale = reset();
     let current = SERVICE_SNAPSHOT.state().read().clone();

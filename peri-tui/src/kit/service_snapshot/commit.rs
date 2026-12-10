@@ -338,6 +338,9 @@ pub(super) fn publish_cron_projection(
 /// 失败回退必须在锁内选值：重读在读到列表 A 之后可能被更晚开始的周期批抢先
 /// 发布更新的列表 B；若在锁外克隆 A，重读会用旧列表覆盖 B。锁内读取当前
 /// `CRON_JOBS`/`CRON_PROJECTION`，能保留的就是最新可读值。
+///
+/// 已确认的 `Unavailable`（能力关闭）优先保留：普通失败不得把它翻回可重试的
+/// `Failed`，否则又会出现一次无意义的 `cron/list` 与重试入口。
 pub(super) fn publish_cron_failure(
     client: Option<&AcpTuiClient>,
     expected: &ProjectionIdentity,
@@ -348,20 +351,31 @@ pub(super) fn publish_cron_failure(
         return false;
     }
     let published = CRON_PROJECTION.state().read().clone();
-    let readable = published.matches_scope(&expected.session_id, expected.bridge_reset)
-        && published.has_readable_jobs();
-    let (phase, jobs) = if readable {
-        (
-            crate::kit::atoms::CronProjectionPhase::Stale,
-            CRON_JOBS.state().read().clone(),
-        )
-    } else {
-        (crate::kit::atoms::CronProjectionPhase::Failed, Vec::new())
-    };
+    let same_scope = published.matches_scope(&expected.session_id, expected.bridge_reset);
+    let (phase, error, jobs) =
+        if same_scope && published.phase == crate::kit::atoms::CronProjectionPhase::Unavailable {
+            (
+                crate::kit::atoms::CronProjectionPhase::Unavailable,
+                None,
+                Vec::new(),
+            )
+        } else if same_scope && published.has_readable_jobs() {
+            (
+                crate::kit::atoms::CronProjectionPhase::Stale,
+                Some(error),
+                CRON_JOBS.state().read().clone(),
+            )
+        } else {
+            (
+                crate::kit::atoms::CronProjectionPhase::Failed,
+                Some(error),
+                Vec::new(),
+            )
+        };
     write_cron_publication(
         CronProjection {
             phase,
-            error: Some(error),
+            error,
             session_id: expected.session_id.clone(),
             bridge_reset: expected.bridge_reset,
         },
