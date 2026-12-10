@@ -184,7 +184,13 @@ async fn cli_check_config_probe_uses_only_the_sandbox_healthz() {
     assert_eq!(output.status.code(), Some(1));
     let (stdout, stderr) = text(&output);
     let report: Value = serde_json::from_str(&stdout).expect("JSON report");
-    assert_eq!(check_status(&report, "probe.sandbox"), "ok");
+    let paths = stub.paths.lock().expect("paths").clone();
+    let authorization = stub.authorization.lock().expect("auth").clone();
+    assert_eq!(
+        check_status(&report, "probe.sandbox"),
+        "ok",
+        "report={report}\nstderr={stderr}\npaths={paths:?}\nauthorization={authorization:?}"
+    );
     assert_eq!(check_status(&report, "probe.state_store"), "failed");
     assert_eq!(check_status(&report, "probe.session_store"), "failed");
     assert_eq!(check_status(&report, "probe.rivet"), "skipped");
