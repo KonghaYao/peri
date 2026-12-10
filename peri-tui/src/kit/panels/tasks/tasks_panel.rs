@@ -86,6 +86,14 @@ pub fn TasksPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let cron_store = hooks.use_atom(&CRON_JOBS);
     let cron_jobs: Vec<CronJobSummary> = cron_store.read().clone();
     let _ = cron_store;
+    let cron_projection = hooks.use_atom(&CRON_PROJECTION);
+    let (cron_rows, cron_notice) = cron_section_state(
+        &cron_projection.read(),
+        ACTIVE_SESSION_ID.state().read().as_str(),
+        BRIDGE_RESET_COUNTER.get(),
+        cron_jobs.len(),
+    );
+    let cron_known = cron_notice.is_none();
 
     // SubAgent（从 VIEW_MODELS 扫描）
     let vm_store = hooks.use_atom(&VIEW_MODELS);
@@ -95,7 +103,7 @@ pub fn TasksPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     let counts = SegmentCounts {
         background: bg_tasks.len(),
-        cron: cron_jobs.len(),
+        cron: cron_rows,
         subagent: subagents.len(),
     };
 
@@ -109,10 +117,11 @@ pub fn TasksPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // 视口：内容区行数 → 三段行表。绘制（`rows`）、鼠标命中（`hit_item`）与取消目标
     // 解析（`cancel_action`）共用这一份结果，绘制与命中不会各算一遍。
     let (_term_w, term_h) = hooks.use_terminal_size();
-    let viewport = TasksViewport::for_content_rows(
+    let viewport = TasksViewport::for_content_rows_with_notice(
         crate::kit::panels::shared::list::content_rows(area, term_h),
         counts,
         *selected.read(),
+        cron_notice.as_deref(),
     );
 
     // 列表刷新（任务完成/取消、SubAgent 数量变化）会让选中下标越界：在 effect 边界收敛
@@ -162,8 +171,12 @@ pub fn TasksPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(viewport.rows().len());
     for row in viewport.rows() {
         lines.push(match *row {
-            TasksRow::Summary => summary_line(&theme, counts),
+            TasksRow::Summary => summary_line(&theme, counts, cron_known),
             TasksRow::SectionHeader(segment) => section_header_line(segment, counts, &theme),
+            TasksRow::CronNotice => Line::from(vec![Span::styled(
+                cron_notice.clone().unwrap_or_default(),
+                Style::new().fg(theme.semantic.status.warning),
+            )]),
             TasksRow::Item(index) => item_line(
                 index, counts, &bg_tasks, &cron_jobs, &subagents, sel, &theme,
             ),
@@ -434,8 +447,15 @@ pub(super) fn notify(message: String) {
 }
 
 /// 摘要行：任务总数与三段明细。
+///
+/// Cron 段只在成功的计划快照（含标记过期的只读值）里报数字；加载/不可用/读取
+/// 失败报未知，不把「没读到」写成「0 个计划」。
 #[must_use]
-pub(super) fn summary_line(theme: &ThemeDefinition, counts: SegmentCounts) -> Line<'static> {
+pub(super) fn summary_line(
+    theme: &ThemeDefinition,
+    counts: SegmentCounts,
+    cron_known: bool,
+) -> Line<'static> {
     Line::from(vec![
         Span::styled(
             i18n::tr("panel-tasks-total-label"),
@@ -453,7 +473,14 @@ pub(super) fn summary_line(theme: &ThemeDefinition, counts: SegmentCounts) -> Li
                         "bg".to_string(),
                         FluentValue::from(counts.background as i64),
                     ),
-                    ("cron".to_string(), FluentValue::from(counts.cron as i64)),
+                    (
+                        "cron".to_string(),
+                        FluentValue::from(if cron_known {
+                            counts.cron.to_string()
+                        } else {
+                            i18n::tr("panel-tasks-cron-unknown")
+                        }),
+                    ),
                     (
                         "subagent".to_string(),
                         FluentValue::from(counts.subagent as i64),
@@ -579,6 +606,10 @@ pub(super) fn bg_task_status_color(
 }
 
 /// Cron 任务行：光标、启用状态、表达式、提示词预览与下次触发时间。
+///
+/// 时间与底部任务区同源（`cron_format`：日期 + 时区）：只写时分秒无法与 UTC
+/// 表达式对照，也无法区分「今天」与「明天」。暂停项的残留 `next_fire` 不贡献
+/// 下次时间（设计 §2）。
 pub(super) fn cron_job_line(
     job: &CronJobSummary,
     selected: bool,
@@ -590,8 +621,10 @@ pub(super) fn cron_job_line(
         ("\u{25cb}", theme.semantic.text.muted)
     };
     let next_str = job
-        .next_fire
-        .map(|t| t.format("%H:%M:%S").to_string())
+        .enabled
+        .then_some(job.next_fire)
+        .flatten()
+        .map(crate::kit::cron_format::format_plan_time)
         .unwrap_or_else(|| i18n::tr("common-na"));
     // 按终端显示宽度截断（CJK 双宽按 2 列计），避免字符数截断导致行溢出
     let prompt_preview: String = crate::truncate::truncate_to_width(&job.prompt, 50);
@@ -678,6 +711,39 @@ pub(super) fn hint_line(key: &str, theme: &ThemeDefinition) -> Line<'static> {
     )])
 }
 
+/// Cron 段的读取状态与有效计数：`notice == None` 表示取得过成功的计划快照
+/// （含标记过期的只读值），此时列表长度就是真实项数。
+///
+/// 来源不连续、读取中、不可用与读取失败各自给出文案；它们的列表长度都**不**表示
+/// 「零项」，有效计数一律为 0。
+pub(super) fn cron_section_state(
+    projection: &crate::kit::atoms::CronProjection,
+    session_id: &str,
+    bridge_reset: u64,
+    job_count: usize,
+) -> (usize, Option<String>) {
+    use crate::kit::atoms::CronProjectionPhase;
+
+    if !projection.is_same_scope(session_id, bridge_reset) {
+        return (0, Some(i18n::tr("panel-tasks-cron-unavailable")));
+    }
+    match projection.phase {
+        CronProjectionPhase::Ready | CronProjectionPhase::Stale => (job_count, None),
+        CronProjectionPhase::Loading => (0, Some(i18n::tr("panel-tasks-cron-loading"))),
+        CronProjectionPhase::Unavailable => (0, Some(i18n::tr("panel-tasks-cron-unavailable"))),
+        CronProjectionPhase::Failed => (
+            0,
+            Some(i18n::tr_args(
+                "panel-tasks-cron-failed",
+                &[(
+                    "detail".to_string(),
+                    FluentValue::from(projection.error.clone().unwrap_or_default()),
+                )],
+            )),
+        ),
+    }
+}
+
 /// 从 ViewModelsSnapshot 派生去重 SubAgent 列表。
 pub(super) fn collect_subagents(
     snap: &crate::kit::atoms::ViewModelsSnapshot,
@@ -725,6 +791,8 @@ use crate::kit::atoms::BRIDGE_RESET_COUNTER;
 use crate::kit::atoms::BgTaskEntry;
 
 use crate::kit::atoms::CRON_JOBS;
+
+use crate::kit::atoms::CRON_PROJECTION;
 
 use crate::kit::atoms::CronJobSummary;
 

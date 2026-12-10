@@ -20,10 +20,13 @@ pub const DONE_KEEP_SECS: u64 = 3;
 const UNKNOWN_KIND_NOTIFY_SECS: u64 = 2;
 const TARGET_GONE_NOTIFY_SECS: u64 = 2;
 
-/// 单行热区目标（屏幕绝对坐标与稳定身份）。
+/// 单行热区目标（稳定身份；行号由最近完成帧的区域在命中时推导）。
+///
+/// [Why 不存绝对行号] `AreaTracker` 在 update 期读到的是上一帧区域，而底部区域的
+/// 高度（因此 y）随计划行数变化：把区域与行号在构建期焊死会让高度变化帧的命中
+/// 整体错位。这里只存行计划里的相对行序，命中时用**最近完成帧**的区域推导绝对行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BgTaskLineHit {
-    pub row: u16,
     pub target: BgTaskRowTarget,
     pub row_index: usize,
 }
@@ -86,11 +89,11 @@ pub fn sort_bg_display_rows(mut active: Vec<&BgDisplayEntry>) -> Vec<&BgDisplayE
     active
 }
 
-/// 由组件 area、行计划与同一帧的输入构建每行热区。
+/// 由行计划与同一帧的输入构建每行热区（行序 = 绘制行序）。
 ///
-/// 只有可操作的行进入命中表：加载中/不可用的状态行不产生点击目标。
+/// 只有可操作的行进入命中表：加载中/不可用的状态行不产生点击目标。绝对行号不在
+/// 这里固定——命中时按最近完成帧的区域推导，高度变化不会错行。
 pub(crate) fn build_bg_task_line_hits(
-    area: Rect,
     rows: &[BottomRow],
     sorted: &[&BgDisplayEntry],
     jobs: &[crate::kit::atoms::CronJobSummary],
@@ -117,16 +120,15 @@ pub(crate) fn build_bg_task_line_hits(
                     BgTaskRowTarget::CronRetry
                 }
             };
-            Some(BgTaskLineHit {
-                row: area.y.saturating_add(row_index as u16),
-                target,
-                row_index,
-            })
+            Some(BgTaskLineHit { target, row_index })
         })
         .collect()
 }
 
 /// 命中测试：列须在 area 宽度内，行须匹配某一热区行（整行可点）。
+///
+/// `area` 必须是**最近完成帧**的区域（事件期读取绘制回填值）；热区行号 = 该区域
+/// 顶边 + 行计划序，和当前帧绘制出来的行逐一对应。
 pub fn hit_test_bg_task_line(
     hits: &[BgTaskLineHit],
     area: Rect,
@@ -137,7 +139,9 @@ pub fn hit_test_bg_task_line(
     if column < area.x || column >= right {
         return None;
     }
-    hits.iter().find(|h| h.row == row)
+    hits.iter().find(|h| {
+        h.row_index < area.height as usize && area.y.saturating_add(h.row_index as u16) == row
+    })
 }
 
 /// 按 `agent_type` 路由；agent 行用 identity 解析 subagent id。
@@ -252,8 +256,12 @@ fn retry_cron_projection() {
     let Some(projection) = current_cron_projection() else {
         return;
     };
-    // 只有失败/过期状态才提供重读；成功快照上的点击不额外请求服务。
-    if projection.phase == crate::kit::atoms::CronProjectionPhase::Ready {
+    // 只有失败/过期状态才提供重读：成功快照与「能力不可用」都不额外请求服务。
+    if !matches!(
+        projection.phase,
+        crate::kit::atoms::CronProjectionPhase::Failed
+            | crate::kit::atoms::CronProjectionPhase::Stale
+    ) {
         return;
     }
     crate::kit::service_snapshot::spawn_cron_refresh();

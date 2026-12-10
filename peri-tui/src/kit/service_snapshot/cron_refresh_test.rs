@@ -147,3 +147,62 @@ async fn failed_reread_keeps_same_scope_readable_value_as_stale() {
         "同作用域的只读值必须保留"
     );
 }
+
+/// `-32601` 不是读取失败：能力关闭/失权时进入不可用、撤下旧值，也不提供重试。
+#[tokio::test]
+#[serial]
+async fn capability_unsupported_reread_publishes_unavailable_and_withdraws_values() {
+    use peri_acp::transport::AcpTransport;
+    use peri_acp::transport::types::AcpError;
+    use peri_acp::transport::types::IncomingMessage;
+
+    let _guard = AtomsGuard::install();
+    *CRON_JOBS.state().write() = vec![CronJobSummary {
+        id: "job-a".into(),
+        enabled: true,
+        ..Default::default()
+    }];
+    CRON_PROJECTION.set(CronProjection {
+        phase: CronProjectionPhase::Ready,
+        error: None,
+        session_id: "session-a".into(),
+        bridge_reset: BRIDGE_RESET_COUNTER.get(),
+    });
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, _, _) = AcpTuiClient::new(transport);
+    client.force_stable_for_test("session-a", false);
+    let server_task = tokio::spawn(async move {
+        while let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await {
+            if method == "cron/list" {
+                server
+                    .send_response(
+                        id,
+                        Err(AcpError::new(-32601, "session cron capability unsupported")),
+                    )
+                    .await
+                    .expect("capability fixture must answer the reread");
+            }
+        }
+    });
+    let identity = client
+        .stable_session_identity()
+        .expect("forced identity is available");
+    let result =
+        super::refresh_cron_projection(&client, &identity, BRIDGE_RESET_COUNTER.get()).await;
+    assert!(result.is_err(), "失败仍要返回给重试调用方");
+    let projection = CRON_PROJECTION.state().read().clone();
+    assert_eq!(
+        projection.phase,
+        CronProjectionPhase::Unavailable,
+        "能力关闭必须进入不可用，而不是读取失败"
+    );
+    assert!(projection.error.is_none(), "不可用不是失败，没有失败原因");
+    assert!(
+        CRON_JOBS.state().read().is_empty(),
+        "失权后旧计划值必须撤下"
+    );
+    client.close();
+    server_task
+        .await
+        .expect("capability fixture completes when the client closes");
+}

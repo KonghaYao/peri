@@ -251,6 +251,13 @@ fn session_boundary_withdraws_cron_plans_and_locate_requests() {
         bridge_reset: old_reset,
     });
     *atoms::CRON_LOCATE_JOB_ID.state().write() = Some("job-a".into());
+    let old_snapshot = atoms::SERVICE_SNAPSHOT.state().read().clone();
+    {
+        let handle = atoms::SERVICE_SNAPSHOT.state();
+        let mut snapshot = handle.write();
+        snapshot.cron_total = 3;
+        snapshot.cron_enabled = 2;
+    }
 
     super::project_session_boundary(Some("new-session"));
 
@@ -258,6 +265,11 @@ fn session_boundary_withdraws_cron_plans_and_locate_requests() {
         atoms::CRON_JOBS.state().read().is_empty(),
         "会话边界必须同步撤下旧计划列表"
     );
+    let snapshot_handle = atoms::SERVICE_SNAPSHOT.state();
+    let snapshot = snapshot_handle.read();
+    assert_eq!(snapshot.cron_total, 0, "边界必须同步撤下旧计划计数");
+    assert_eq!(snapshot.cron_enabled, 0);
+    drop(snapshot);
     let projection = atoms::CRON_PROJECTION.state().read().clone();
     assert_eq!(
         projection.phase,
@@ -284,4 +296,60 @@ fn session_boundary_withdraws_cron_plans_and_locate_requests() {
     *atoms::CRON_LOCATE_JOB_ID.state().write() = old_locate;
     *atoms::ACTIVE_SESSION_ID.state().write() = old_active;
     atoms::BRIDGE_RESET_COUNTER.set(old_reset);
+    atoms::SERVICE_SNAPSHOT.set(old_snapshot);
+}
+
+/// 同号会话重载也是新实例：列表、计数与读取阶段都必须撤下，不能沿用旧的 Ready。
+#[test]
+#[serial]
+fn same_session_reload_withdraws_cron_lists_and_counts() {
+    let old_active = atoms::ACTIVE_SESSION_ID.state().read().clone();
+    let old_reset = atoms::BRIDGE_RESET_COUNTER.get();
+    let old_jobs = atoms::CRON_JOBS.state().read().clone();
+    let old_projection = atoms::CRON_PROJECTION.state().read().clone();
+    let old_snapshot = atoms::SERVICE_SNAPSHOT.state().read().clone();
+
+    atoms::ACTIVE_SESSION_ID.set("session-a".into());
+    *atoms::CRON_JOBS.state().write() = vec![atoms::CronJobSummary {
+        id: "job-a".into(),
+        ..Default::default()
+    }];
+    atoms::CRON_PROJECTION.set(atoms::CronProjection {
+        phase: atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: "session-a".into(),
+        bridge_reset: old_reset,
+    });
+    {
+        let handle = atoms::SERVICE_SNAPSHOT.state();
+        let mut snapshot = handle.write();
+        snapshot.cron_total = 1;
+        snapshot.cron_enabled = 1;
+    }
+
+    // 同一 thread 号重新载入：会话号不变，实例已经不同。
+    super::project_session_boundary(Some("session-a"));
+
+    assert!(
+        atoms::CRON_JOBS.state().read().is_empty(),
+        "同号重载后不得沿用上一实例的计划列表"
+    );
+    let projection = atoms::CRON_PROJECTION.state().read().clone();
+    assert_eq!(projection.phase, atoms::CronProjectionPhase::Loading);
+    assert_ne!(
+        projection.bridge_reset, old_reset,
+        "重载必须推进前端重置代次"
+    );
+    assert_eq!(projection.session_id, "session-a");
+    let snapshot_handle = atoms::SERVICE_SNAPSHOT.state();
+    let snapshot = snapshot_handle.read();
+    assert_eq!(snapshot.cron_total, 0);
+    assert_eq!(snapshot.cron_enabled, 0);
+    drop(snapshot);
+
+    *atoms::CRON_JOBS.state().write() = old_jobs;
+    atoms::CRON_PROJECTION.set(old_projection);
+    *atoms::ACTIVE_SESSION_ID.state().write() = old_active;
+    atoms::BRIDGE_RESET_COUNTER.set(old_reset);
+    atoms::SERVICE_SNAPSHOT.set(old_snapshot);
 }

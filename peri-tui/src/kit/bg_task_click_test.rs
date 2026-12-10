@@ -79,11 +79,9 @@ fn test_bg_task_hit_row_maps_sorted_index() {
         0,
         2,
     );
-    let hits = super::build_bg_task_line_hits(area, &rows, &sorted, &[]);
+    let hits = super::build_bg_task_line_hits(&rows, &sorted, &[]);
     assert_eq!(hits.len(), 2);
-    assert_eq!(hits[0].row, 10);
     assert_eq!(hits[0].row_index, 0);
-    assert_eq!(hits[1].row, 11);
     assert_eq!(hits[1].row_index, 1);
 
     let hit0 = super::hit_test_bg_task_line(&hits, area, 5, 10).expect("row 0");
@@ -134,7 +132,7 @@ fn plan_rows_share_geometry_with_hits_and_carry_full_ids() {
         BRIDGE_RESET_COUNTER.get(),
         4,
     );
-    let hits = super::build_bg_task_line_hits(area, &rows, &[], &jobs);
+    let hits = super::build_bg_task_line_hits(&rows, &[], &jobs);
     assert_eq!(hits.len(), rows.len(), "每一行计划都必须有对应热区");
     assert_eq!(
         hits[0].target,
@@ -148,7 +146,14 @@ fn plan_rows_share_geometry_with_hits_and_carry_full_ids() {
             job_id: "job-b".into()
         }
     );
-    assert_eq!(hits[1].row, 6, "热区行号来自同一份行计划");
+    assert_eq!(hits[1].row_index, 1, "热区行序来自同一份行计划");
+    assert_eq!(
+        super::hit_test_bg_task_line(&hits, area, 5, 6).map(|hit| &hit.target),
+        Some(&BgTaskRowTarget::CronPlan {
+            job_id: "job-b".into()
+        }),
+        "绝对行由最近完成帧区域推导"
+    );
 }
 
 #[test]
@@ -164,8 +169,69 @@ fn non_actionable_plan_notice_has_no_hit() {
         BRIDGE_RESET_COUNTER.get(),
         4,
     );
-    let hits = super::build_bg_task_line_hits(Rect::new(0, 0, 80, 4), &rows, &[], &[]);
+    let hits = super::build_bg_task_line_hits(&rows, &[], &[]);
     assert!(hits.is_empty(), "加载中的状态行不产生点击目标");
+}
+
+#[test]
+#[serial]
+fn hit_rows_follow_the_latest_drawn_area_when_the_bottom_grows() {
+    // 底部区域贴底生长：帧 N-1 只有 1 行（y=11，底边 12），帧 N 变成 3 行（y=9）。
+    // 命中必须按帧 N 绘制出来的区域推导，而不是帧 N-1 的区域。
+    let jobs: Vec<CronJobSummary> = (0..3)
+        .map(|index| CronJobSummary {
+            id: format!("job-{index}"),
+            expression: format!("expr-{index}"),
+            ..Default::default()
+        })
+        .collect();
+    let rows = crate::kit::bg_task_area::rows::plan_bottom_rows(
+        0,
+        &crate::kit::atoms::CronProjection {
+            phase: crate::kit::atoms::CronProjectionPhase::Ready,
+            error: None,
+            session_id: "session-cron".into(),
+            bridge_reset: BRIDGE_RESET_COUNTER.get(),
+        },
+        &jobs,
+        "session-cron",
+        BRIDGE_RESET_COUNTER.get(),
+        10,
+    );
+    assert_eq!(rows.len(), 3);
+    let hits = super::build_bg_task_line_hits(&rows, &[], &jobs);
+
+    let grown = Rect::new(0, 9, 80, 3);
+    assert_eq!(
+        super::hit_test_bg_task_line(&hits, grown, 5, 9)
+            .map(|hit| (hit.row_index, hit.target.clone())),
+        Some((
+            0,
+            BgTaskRowTarget::CronPlan {
+                job_id: "job-0".into()
+            }
+        )),
+        "变高后顶部行命中第一行，而不是上一帧的错位行"
+    );
+    assert_eq!(
+        super::hit_test_bg_task_line(&hits, grown, 5, 11)
+            .map(|hit| (hit.row_index, hit.target.clone())),
+        Some((
+            2,
+            BgTaskRowTarget::CronPlan {
+                job_id: "job-2".into()
+            }
+        )),
+        "底边不变时新增行由最近完成帧区域定位"
+    );
+    assert!(
+        super::hit_test_bg_task_line(&hits, grown, 5, 8).is_none(),
+        "区域外（顶部边框之上）不得命中"
+    );
+    assert!(
+        super::hit_test_bg_task_line(&hits, grown, 5, 12).is_none(),
+        "区域外（底边之下）不得命中"
+    );
 }
 
 #[test]

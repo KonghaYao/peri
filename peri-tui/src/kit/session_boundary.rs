@@ -47,6 +47,20 @@ fn project_session_boundary_inner(target_session_id: Option<&str>, retire_histor
     atoms::CRON_ACTION_ERROR.set(None);
     atoms::PLUGIN_PROJECTION_ERROR.set(None);
     atoms::MCP_PROJECTION_ERROR.set(None);
+    // 计划计数同样属于上一实例的观察值：Status 面板不能在新实例的首个成功快照
+    // 到达前显示旧会话的数量。只清本来源字段，其它快照字段保留。
+    {
+        let handle = atoms::SERVICE_SNAPSHOT.state();
+        let stale_counts = {
+            let snapshot = handle.read();
+            snapshot.cron_total != 0 || snapshot.cron_enabled != 0
+        };
+        if stale_counts {
+            let mut snapshot = handle.write();
+            snapshot.cron_total = 0;
+            snapshot.cron_enabled = 0;
+        }
+    }
     crate::kit::steer_state::session_boundary(
         target_session_id.unwrap_or_default(),
         atoms::BRIDGE_RESET_COUNTER.get(),

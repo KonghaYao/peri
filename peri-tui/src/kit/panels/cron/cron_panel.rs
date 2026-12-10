@@ -76,6 +76,8 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let action_error = hooks.use_atom(&CRON_ACTION_ERROR);
     let cron_projection = hooks.use_atom(&CRON_PROJECTION);
     let projection = cron_projection.read().clone();
+    // 读取失败后保留的只读值：只能查看/定位与重新读取，不能启停或删除。
+    let read_only = phase_is_read_only(&projection, &session.read().clone(), *reset.read());
 
     // 底部任务区的「查看」请求：按完整 ID 定位一次，不改变启停状态。
     // 请求是消费型：定位成功或目标消失后清空，同一请求不会在后续重绘里重复生效。
@@ -140,6 +142,7 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     action_scope: action_scope.clone(),
                     viewport,
                     jobs: &jobs_for_events,
+                    read_only,
                 },
             )
         },
@@ -196,6 +199,12 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     if is_confirming {
         lines.push(Line::from(vec![Span::styled(
             i18n::tr("panel-cron-confirm-hint"),
+            Style::new().fg(theme_def.read().semantic.status.warning),
+        )]));
+    } else if read_only {
+        // 过期只读列表：导航与查看可用，启停/删除不可用。
+        lines.push(Line::from(vec![Span::styled(
+            i18n::tr("panel-cron-read-only-hint"),
             Style::new().fg(theme_def.read().semantic.status.warning),
         )]));
     } else {
@@ -279,8 +288,8 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 Style::new().fg(theme_def.read().semantic.text.primary),
             )]));
 
-            // Next fire timestamp (if available)
-            if let Some(next) = entry.next_fire {
+            // Next fire timestamp（暂停项不贡献下次时间，残留 next_fire 不展示）
+            if let Some(next) = entry.enabled.then_some(entry.next_fire).flatten() {
                 let ts = crate::kit::cron_format::format_plan_time(next);
                 lines.push(Line::from(vec![Span::styled(
                     i18n::tr_args(
@@ -321,6 +330,14 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     })
 }
 
+/// 提示「过期只读列表不能变更」：动作不派发，但用户必须看到原因。
+pub(super) fn notify_read_only() {
+    *NOTIFICATION.state().write() = Some(Notification {
+        message: i18n::tr("panel-cron-read-only-action"),
+        until: peri_time::monotonic_now() + std::time::Duration::from_secs(2),
+    });
+}
+
 /// 提示「确认的删除目标已消失」——走跨面板的确认目标守卫文案。
 ///
 /// 确认期间列表刷新使目标不在列表里时，本次删除不执行（删除不可逆，不回退为按下标
@@ -357,7 +374,10 @@ fn cron_phase_notice(
     if !projection.is_same_scope(session_id, bridge_reset) {
         return None;
     }
-    let detail = projection.error.clone().unwrap_or_default();
+    let detail = projection
+        .error
+        .clone()
+        .unwrap_or_else(|| i18n::tr("bg-task-cron-stale-reason"));
     match projection.phase {
         CronProjectionPhase::Ready => None,
         CronProjectionPhase::Loading => Some(i18n::tr("panel-cron-loading")),
@@ -371,6 +391,16 @@ fn cron_phase_notice(
             &[("detail".to_string(), FluentValue::from(detail))],
         )),
     }
+}
+
+/// 当前列表是否只能只读：同一会话实例的读取失败后保留值（`Stale`）。
+pub(super) fn phase_is_read_only(
+    projection: &CronProjection,
+    session_id: &str,
+    bridge_reset: u64,
+) -> bool {
+    projection.is_same_scope(session_id, bridge_reset)
+        && projection.phase == CronProjectionPhase::Stale
 }
 
 /// 面板事件处理——判定集中在这里，组件只做注册；测试可经挂载探针取真实句柄后直接投喂。
@@ -397,6 +427,11 @@ pub(super) fn handle_cron_event_with(
                 peri_tui_components::panel_mouse::hit_item(&mouse, area, ctx.viewport.hit_layout())
         {
             *ctx.selected.write() = idx;
+            // 过期只读列表：点击只移动选中项，不派发启停。
+            if ctx.read_only {
+                notify_read_only();
+                return EventResult::Consumed;
+            }
             // 目标取自与命中布局同一份列表快照，避免命中行与待执行目标错位
             if let Some(job) = ctx.jobs.get(idx) {
                 action(CRON_TOGGLE_METHOD, &job.id);
@@ -423,7 +458,10 @@ pub(super) fn handle_cron_event_with(
                 // 目标按确认时捕获的 id 定位，不再按当前下标重取。
                 // 完成门：确认态在本分支内一次性清除——同一次确认不会被重复 Enter 连发删除
                 // （第二次 Enter 落到普通模式的 toggle，不会再次 remove）。
-                if ctx.jobs.iter().any(|job| job.id == target) {
+                if ctx.read_only {
+                    // 过期只读列表：即使确认是在成功快照时打开的，也不基于旧值删除。
+                    notify_read_only();
+                } else if ctx.jobs.iter().any(|job| job.id == target) {
                     action(CRON_REMOVE_METHOD, &target);
                 } else {
                     // 目标已不在列表里（刷新/已被别处删除）：放弃本次删除并退出确认模式。
@@ -465,16 +503,24 @@ pub(super) fn handle_cron_event_with(
             }
         }
         KeyCode::Enter | KeyCode::Char(' ') => {
-            let sel = *ctx.selected.read();
-            if let Some(job) = ctx.jobs.get(sel) {
-                action(CRON_TOGGLE_METHOD, &job.id);
+            if ctx.read_only {
+                notify_read_only();
+            } else {
+                let sel = *ctx.selected.read();
+                if let Some(job) = ctx.jobs.get(sel) {
+                    action(CRON_TOGGLE_METHOD, &job.id);
+                }
             }
         }
         KeyCode::Char('d') => {
-            // 进入确认模式即固定目标身份（列表为空或选中项越界时不进入）
-            let sel = *ctx.selected.read();
-            if let Some(job) = ctx.jobs.get(sel) {
-                *ctx.confirm_delete.write() = Some(job.id.clone());
+            if ctx.read_only {
+                notify_read_only();
+            } else {
+                // 进入确认模式即固定目标身份（列表为空或选中项越界时不进入）
+                let sel = *ctx.selected.read();
+                if let Some(job) = ctx.jobs.get(sel) {
+                    *ctx.confirm_delete.write() = Some(job.id.clone());
+                }
             }
         }
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -498,6 +544,8 @@ pub(super) struct CronEventCtx<'label> {
     pub(super) action_scope: crate::application::operations::OperationScope,
     pub(super) viewport: ListViewport,
     pub(super) jobs: &'label [CronJobSummary],
+    /// 读取失败后保留的过期只读列表：只允许查看/定位，禁止启停与删除。
+    pub(super) read_only: bool,
 }
 
 pub(super) fn close_panel() {

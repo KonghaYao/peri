@@ -22,6 +22,9 @@ pub(super) struct ProjectionIdentity {
     /// 边界的批次一律整批放弃；列表面板的回写身份也用同一代次。
     pub(super) bridge_reset: u64,
     pub(super) mcp_revision: u64,
+    /// Cron 来源自己的修订号：动作触发的重读 bump 后，先开始的周期批与更早的重读
+    /// 一律在提交门失效。与 `mcp_revision` 同构，但只由本来源的主动重读推进。
+    pub(super) cron_revision: u64,
 }
 
 /// 进程采样字段，只能更新 `memory_mb` 与 `cpu_percent`。
@@ -268,6 +271,8 @@ pub(super) fn commit_projection(
         }
         ProjectionUpdate::All(atoms) => *atoms,
     };
+    // 周期批发布 Cron 视图：无论成功或失败，它都不再是「按需重读刚发布的结果」。
+    super::CRON_REREAD_PUBLISHED.store(0, std::sync::atomic::Ordering::Release);
     write_if_changed(&CURRENT_SESSION_TITLE.state(), atoms.title);
     write_if_changed(&SERVICE_PROJECTION_ERROR.state(), atoms.projection_error);
     write_if_changed(&PLUGIN_PROJECTION_ERROR.state(), atoms.plugin_error);
@@ -317,6 +322,9 @@ pub(super) fn publish_cron_projection(
     }
     write_if_changed(&CRON_JOBS.state(), jobs);
     write_if_changed(&CRON_PROJECTION.state(), cron);
+    // 标记当前视图由按需重读发布：周期批失败不得降级它。
+    super::CRON_REREAD_PUBLISHED
+        .store(expected.cron_revision, std::sync::atomic::Ordering::Release);
     true
 }
 
@@ -336,6 +344,7 @@ fn identity_is_current(client: Option<&AcpTuiClient>, expected: &ProjectionIdent
         && current_page_count == expected.page_count
         && current_bridge_reset == expected.bridge_reset
         && super::mcp_revision() == expected.mcp_revision
+        && super::cron_revision() == expected.cron_revision
 }
 
 fn write_if_changed<T>(state: &Handle<T>, next: T)

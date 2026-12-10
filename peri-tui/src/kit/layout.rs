@@ -169,6 +169,12 @@ pub struct SessionColumnProps {
     /// 底部任务区占用的行数预算。输入区预算必须扣掉它，否则它的队列/预览会把
     /// transcript 压到 `MIN_TRANSCRIPT_ROWS` 以下。
     pub bottom_rows: u16,
+    /// 终端高度（AppShell 的 `use_terminal_size` 结果）。
+    ///
+    /// [Why 作为 prop] 输入区预算必须与同一帧的布局消费同一个高度；组件内再读
+    /// 一次终端尺寸会让无头渲染与真实终端各算一份，测试也无法确定性地覆盖
+    /// 「底部变高 + 多行 composer」的组合。
+    pub term_h: u16,
 }
 
 /// 输入区高度预算：终端高度扣掉状态栏、transcript 下限与底部区域预算。
@@ -198,17 +204,20 @@ pub fn SessionColumn(
     // [Slice 3] Transcript 统一水平网格（§3.1）——按终端宽度计算 content 列宽
     // （content = min(term_w - 6, 100)）与居中带；content 触顶后余量左右均分
     // （grid.left_pad），替代旧的 width-4 内边距 hack。
-    let (term_w, term_h) = hooks.use_terminal_size();
+    let (term_w, _term_h) = hooks.use_terminal_size();
     let grid = GridSpec::grid_for(term_w);
     // hook 占位——ratatui-kit 要求 hook 数量恒定不可增减
     let _last_width = hooks.use_state(|| 0u16);
 
-    // [Fix §11] 输入区高度预算 = 终端高度 - 状态栏 - transcript 最低 3 行。
+    // [Fix §11] 输入区高度预算 = 终端高度 - 状态栏 - 底部任务区 - transcript 最低 3 行。
     // 队列（queued）/弹出层超过预算时由 InputArea 先截断队列（transcript
     // ≥3 行优先于 composer > status；40×8 + 队列场景 transcript 不再被挤到
     // 2 行）。预算低于 composer 最低需求时 InputArea 保 composer（优雅降级）。
-    let input_max_height =
-        input_height_budget(term_h, props.plan.status_bar.height(), props.bottom_rows);
+    let input_max_height = input_height_budget(
+        props.term_h,
+        props.plan.status_bar.height(),
+        props.bottom_rows,
+    );
 
     element!(
         View(

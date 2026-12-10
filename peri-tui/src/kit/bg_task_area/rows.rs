@@ -117,8 +117,12 @@ pub(crate) fn plan_bottom_rows(
         }
         CronProjectionPhase::Stale => {
             rows.push(BottomRow::CronNotice {
+                // 过期只读值必须带原因；来源缺失时给出明确说明，避免渲染成空的「读取失败：」。
                 notice: CronNotice::Stale {
-                    detail: cron.error.clone().unwrap_or_default(),
+                    detail: cron
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| crate::i18n::tr("bg-task-cron-stale-reason")),
                 },
             });
             remaining -= 1;

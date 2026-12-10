@@ -9,11 +9,13 @@ use super::CRON_PROJECTION;
 use super::CURRENT_SESSION_TITLE;
 use super::FILE_LIST;
 use super::HOOK_LIST;
+use super::MCP_PROJECTION_ERROR;
 use super::MCP_SERVERS;
 use super::MEMORY_LIST;
 use super::McpServerSummary;
 use super::McpStatusSnapshot;
 use super::PLUGIN_LIST;
+use super::PLUGIN_PROJECTION_ERROR;
 use super::PROVIDER_LIST;
 use super::ProcessSnapshotPatch;
 use super::ProjectionAtoms;
@@ -44,6 +46,7 @@ fn reset() -> ProjectionIdentity {
     THREAD_LIST_PAGE_COUNT.set(1);
     ProjectionIdentity {
         mcp_revision: super::super::mcp_revision(),
+        cron_revision: super::super::cron_revision(),
         active_cwd: None,
         session_id: String::new(),
         session_generation: None,
@@ -266,6 +269,173 @@ fn test_action_refresh_invalidates_older_periodic_projection() {
         ProjectionUpdate::Mcp(Vec::new())
     ));
     assert_eq!(*SERVICE_SNAPSHOT.state().read(), current);
+}
+
+#[test]
+#[serial]
+fn cron_reread_revision_drops_the_older_periodic_batch() {
+    let identity = reset();
+    let ready = super::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: identity.session_id.clone(),
+        bridge_reset: identity.bridge_reset,
+    };
+    let newer_jobs = vec![super::CronJobSummary {
+        id: "job-reread".into(),
+        expression: "5 1 * * *".into(),
+        enabled: true,
+        ..Default::default()
+    }];
+    *CRON_JOBS.state().write() = newer_jobs.clone();
+    CRON_PROJECTION.set(ready.clone());
+
+    // 按需重读 bump 自己的修订号（周期批在 bump 之前开始）。
+    super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    assert!(
+        !super::commit_projection(
+            None,
+            &identity,
+            &[SnapshotPatch::Cwd("stale".into())],
+            ProjectionAtoms {
+                cron_jobs: Vec::new(),
+                cron: super::CronProjection {
+                    phase: crate::kit::atoms::CronProjectionPhase::Stale,
+                    error: Some("cron/list: timeout".into()),
+                    session_id: identity.session_id.clone(),
+                    bridge_reset: identity.bridge_reset,
+                },
+                ..ProjectionAtoms::default()
+            },
+        ),
+        "旧修订的周期批必须整批丢弃，不能把较新的成功快照降级为过期"
+    );
+    assert_eq!(CRON_JOBS.state().read().as_slice(), newer_jobs.as_slice());
+    assert_eq!(*CRON_PROJECTION.state().read(), ready);
+
+    // 按需重读的窄发布同为过期修订：同样拒绝。
+    assert!(!super::publish_cron_projection(
+        None,
+        &identity,
+        super::CronProjection {
+            phase: crate::kit::atoms::CronProjectionPhase::Failed,
+            error: Some("cron/list: timeout".into()),
+            session_id: identity.session_id.clone(),
+            bridge_reset: identity.bridge_reset,
+        },
+        Vec::new(),
+    ));
+    assert_eq!(CRON_JOBS.state().read().as_slice(), newer_jobs.as_slice());
+    assert_eq!(*CRON_PROJECTION.state().read(), ready);
+    reset();
+    *CRON_JOBS.state().write() = Vec::new();
+    CRON_PROJECTION.set(super::CronProjection::default());
+}
+
+#[test]
+#[serial]
+fn older_reread_cannot_overwrite_a_newer_reread() {
+    let mut older = reset();
+    older.session_id = "session-a".into();
+    ACTIVE_SESSION_ID.set("session-a".into());
+    let mut newer = older.clone();
+    // 两次重读各自 bump：后开始的重读修订号更大。
+    older.cron_revision =
+        super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    newer.cron_revision =
+        super::super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+
+    let projection = |phase, error: Option<&str>| super::CronProjection {
+        phase,
+        error: error.map(str::to_string),
+        session_id: "session-a".into(),
+        bridge_reset: BRIDGE_RESET_COUNTER.get(),
+    };
+    let newer_jobs = vec![super::CronJobSummary {
+        id: "job-new".into(),
+        ..Default::default()
+    }];
+    let older_jobs = vec![super::CronJobSummary {
+        id: "job-old".into(),
+        ..Default::default()
+    }];
+    // 较新的重读先返回并发布。
+    assert!(super::publish_cron_projection(
+        None,
+        &newer,
+        projection(crate::kit::atoms::CronProjectionPhase::Ready, None),
+        newer_jobs.clone(),
+    ));
+    // 较早的重读后返回：不得覆盖较新结果。
+    assert!(!super::publish_cron_projection(
+        None,
+        &older,
+        projection(
+            crate::kit::atoms::CronProjectionPhase::Stale,
+            Some("cron/list: timeout"),
+        ),
+        older_jobs,
+    ));
+    assert_eq!(CRON_JOBS.state().read().as_slice(), newer_jobs.as_slice());
+    assert_eq!(
+        CRON_PROJECTION.state().read().phase,
+        crate::kit::atoms::CronProjectionPhase::Ready
+    );
+    reset();
+    *CRON_JOBS.state().write() = Vec::new();
+    CRON_PROJECTION.set(super::CronProjection::default());
+}
+
+/// 各来源错误分开发布：会话级不可用不冒充某个来源的失败，来源失败也不写会话级。
+#[test]
+#[serial]
+fn source_errors_publish_to_their_own_atoms_only() {
+    let identity = reset();
+    assert!(super::commit_projection(
+        None,
+        &identity,
+        &[],
+        ProjectionAtoms {
+            projection_error: None,
+            plugin_error: Some("plugin/list: boom".into()),
+            mcp_error: Some("mcp/list: boom".into()),
+            ..ProjectionAtoms::default()
+        },
+    ));
+    assert!(
+        SERVICE_PROJECTION_ERROR.state().read().is_none(),
+        "来源失败不得写成会话级不可用"
+    );
+    assert_eq!(
+        PLUGIN_PROJECTION_ERROR.state().read().as_deref(),
+        Some("plugin/list: boom")
+    );
+    assert_eq!(
+        MCP_PROJECTION_ERROR.state().read().as_deref(),
+        Some("mcp/list: boom")
+    );
+
+    assert!(super::commit_projection(
+        None,
+        &identity,
+        &[],
+        ProjectionAtoms {
+            projection_error: Some("session unavailable".into()),
+            plugin_error: None,
+            mcp_error: None,
+            ..ProjectionAtoms::default()
+        },
+    ));
+    assert_eq!(
+        SERVICE_PROJECTION_ERROR.state().read().as_deref(),
+        Some("session unavailable")
+    );
+    assert!(
+        PLUGIN_PROJECTION_ERROR.state().read().is_none(),
+        "会话级错误不写来源失败"
+    );
+    assert!(MCP_PROJECTION_ERROR.state().read().is_none());
+    reset();
 }
 
 use crate::kit::atoms::McpInitPhase;

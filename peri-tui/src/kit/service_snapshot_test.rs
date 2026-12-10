@@ -356,15 +356,27 @@ async fn test_cron_tasks_collected() {
 /// `cron/list` 的逐轮响应：同一 fixture 会话里模拟成功→失败、首读失败等序列。
 enum CronReply {
     Ok(Value),
+    /// 一般读取失败（`-32603`）：暂时失败，保留只读值或报 Failed。
     Failed,
+    /// 会话没有装配 Cron 能力（`-32601`）：不可用，不是读取失败。
+    Unsupported,
+    /// 在请求处理期间模拟一次按需重读 bump：周期批在 bump 前开始、bump 后失败返回。
+    FailedAfterRereadBump,
 }
 
 /// 只服务周期采样所需请求的客户端；`cron/list` 按轮次取 `replies`。
-async fn snapshot_client_with_cron(cwd: &str, replies: Vec<CronReply>) -> AcpTuiClient {
+///
+/// 返回的计数器统计实际发出的 `cron/list` 请求数——能力关闭后必须停止重发。
+async fn snapshot_client_with_cron(
+    cwd: &str,
+    replies: Vec<CronReply>,
+) -> (AcpTuiClient, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
     let (client, _, _) = AcpTuiClient::new(transport);
     client.force_stable_for_test("00000000-0000-0000-0000-000000000003", false);
     let cwd = cwd.to_string();
+    let cron_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = cron_requests.clone();
     tokio::spawn(async move {
         let mut round = 0usize;
         while let Some(IncomingMessage::Request { id, method, params }) = server.recv().await {
@@ -384,18 +396,28 @@ async fn snapshot_client_with_cron(cwd: &str, replies: Vec<CronReply>) -> AcpTui
                     json!({"servers":[{"name":"target-mcp","transport":"stdio","connectionStatus":"connected","oauthStatus":"none","toolsCount":2}]})
                 }
                 "cron/list" => {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let index = round.min(replies.len().saturating_sub(1));
                     round += 1;
                     match &replies[index] {
                         CronReply::Ok(value) => value.clone(),
-                        CronReply::Failed => {
+                        reply @ (CronReply::Failed
+                        | CronReply::Unsupported
+                        | CronReply::FailedAfterRereadBump) => {
+                            if matches!(reply, CronReply::FailedAfterRereadBump) {
+                                super::CRON_REVISION
+                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            }
+                            let (code, message) = match reply {
+                                CronReply::Failed | CronReply::FailedAfterRereadBump => {
+                                    (-32603, "cron read failed")
+                                }
+                                _ => (-32601, "session cron capability unsupported"),
+                            };
                             server
                                 .send_response(
                                     id,
-                                    Err(peri_acp::transport::types::AcpError::new(
-                                        -32601,
-                                        "cron unavailable",
-                                    )),
+                                    Err(peri_acp::transport::types::AcpError::new(code, message)),
                                 )
                                 .await
                                 .expect(
@@ -422,7 +444,7 @@ async fn snapshot_client_with_cron(cwd: &str, replies: Vec<CronReply>) -> AcpTui
         .register_ui_commands(&[])
         .await
         .expect("cron fixture: fixture task and request must complete successfully");
-    client
+    (client, cron_requests)
 }
 
 #[tokio::test]
@@ -435,7 +457,7 @@ async fn first_cron_read_failure_is_failed_and_other_sources_keep_their_values()
         .path()
         .to_str()
         .expect("first cron read failure: fixture paths and protocol text must be valid UTF-8");
-    let client = snapshot_client_with_cron(cwd, vec![CronReply::Failed]).await;
+    let (client, _cron_requests) = snapshot_client_with_cron(cwd, vec![CronReply::Failed]).await;
     let mut src = make_minimal_source(Some(client));
     src.cwd = cwd.into();
     ACTIVE_SESSION_ID.set("00000000-0000-0000-0000-000000000003".into());
@@ -481,7 +503,7 @@ async fn cron_failure_after_success_keeps_marked_stale_list() {
         .path()
         .to_str()
         .expect("cron failure after success: fixture paths and protocol text must be valid UTF-8");
-    let client = snapshot_client_with_cron(
+    let (client, _cron_requests) = snapshot_client_with_cron(
         cwd,
         vec![
             CronReply::Ok(json!({"jobs":[{"id":"job-1","expression":"*/5 * * * *","prompt":"daily","enabled":true,"next_fire":null}]})),
@@ -530,7 +552,8 @@ async fn successful_empty_cron_snapshot_is_ready_with_zero_plans() {
     let cwd = tmp.path().to_str().expect(
         "successful empty cron snapshot: fixture paths and protocol text must be valid UTF-8",
     );
-    let client = snapshot_client_with_cron(cwd, vec![CronReply::Ok(json!({"jobs":[]}))]).await;
+    let (client, _cron_requests) =
+        snapshot_client_with_cron(cwd, vec![CronReply::Ok(json!({"jobs":[]}))]).await;
     let mut src = make_minimal_source(Some(client));
     src.cwd = cwd.into();
     ACTIVE_SESSION_ID.set("00000000-0000-0000-0000-000000000003".into());
@@ -974,6 +997,163 @@ mod startup {
             .expect("startup snapshot shutdown cancels pending query: fixture task and request must complete successfully");
         source.client.expect("startup snapshot shutdown cancels pending query: the fixture establishes source.client before this assertion").close();
     }
+}
+
+/// 能力关闭（`-32601`）是「不可用」，不是读取失败：撤下计划、不提供重试，
+/// 同一实例内也不再周期重发 `cron/list`。
+///
+/// 只读/禁用 Cron 的会话在协议上只通过这一错误码表达能力缺失，因此这里是
+/// 「只读会话」的同一映射路径。
+#[tokio::test]
+#[serial]
+async fn cron_capability_off_is_unavailable_and_not_retried_periodically() {
+    reset_snapshot_atoms();
+    let tmp = tempfile::tempdir()
+        .expect("cron capability off: isolated fixture workspace must remain accessible");
+    let cwd = tmp
+        .path()
+        .to_str()
+        .expect("cron capability off: fixture paths and protocol text must be valid UTF-8");
+    let (client, cron_requests) =
+        snapshot_client_with_cron(cwd, vec![CronReply::Unsupported]).await;
+    let mut src = make_minimal_source(Some(client));
+    src.cwd = cwd.into();
+    ACTIVE_SESSION_ID.set("00000000-0000-0000-0000-000000000003".into());
+    let mut slow = isolated_refresh();
+    super::tick_once(&src, &mut slow)
+        .await
+        .expect("cron capability off: fixture task and request must complete successfully");
+
+    let projection = CRON_PROJECTION.state().read().clone();
+    assert_eq!(
+        projection.phase,
+        crate::kit::atoms::CronProjectionPhase::Unavailable,
+        "能力关闭必须进入不可用，而不是读取失败"
+    );
+    assert!(projection.error.is_none(), "不可用没有失败原因");
+    assert!(CRON_JOBS.state().read().is_empty());
+    assert_eq!(
+        SERVICE_SNAPSHOT.state().read().cron_total,
+        0,
+        "不可用不是零项，但也不写旧值"
+    );
+    assert_eq!(HOOK_LIST.state().read().len(), 1, "其它来源不受影响");
+    assert_eq!(MCP_SERVERS.state().read().len(), 1);
+
+    // 同实例的下一轮采样：不再重发 cron/list。
+    super::tick_once(&src, &mut slow)
+        .await
+        .expect("cron capability off: second tick must complete");
+    assert_eq!(
+        cron_requests.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "能力关闭后不得周期重试"
+    );
+    assert_eq!(
+        CRON_PROJECTION.state().read().phase,
+        crate::kit::atoms::CronProjectionPhase::Unavailable
+    );
+    // 底部状态行只剩「不可用」，没有重试热区。
+    let jobs = CRON_JOBS.state().read().clone();
+    let rows = crate::kit::bg_task_area::rows::plan_bottom_rows(
+        0,
+        &projection,
+        &jobs,
+        "00000000-0000-0000-0000-000000000003",
+        BRIDGE_RESET_COUNTER.get(),
+        4,
+    );
+    assert_eq!(
+        rows,
+        vec![crate::kit::bg_task_area::rows::BottomRow::CronNotice {
+            notice: crate::kit::bg_task_area::rows::CronNotice::Unavailable
+        }],
+        "不可用只陈述不可用，不写成零项"
+    );
+    let hits = crate::kit::bg_task_click::build_bg_task_line_hits(&rows, &[], &jobs);
+    assert!(hits.is_empty(), "不可用不提供重试/定位热区");
+    src.client.expect("fixture client is present").close();
+}
+
+/// 「当前视图由按需重读发布」标记的保存/恢复。
+struct RereadPublishedGuard(u64);
+
+impl RereadPublishedGuard {
+    fn install() -> Self {
+        Self(super::CRON_REREAD_PUBLISHED.swap(1, std::sync::atomic::Ordering::AcqRel))
+    }
+}
+
+impl Drop for RereadPublishedGuard {
+    fn drop(&mut self) {
+        super::CRON_REREAD_PUBLISHED.store(self.0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// 旧修订的周期批失败后晚到：整批丢弃，不得把按需重读的 Ready 降级为 Stale。
+#[tokio::test]
+#[serial]
+async fn late_periodic_batch_does_not_downgrade_the_newer_reread() {
+    reset_snapshot_atoms();
+    let tmp = tempfile::tempdir()
+        .expect("late periodic batch: isolated fixture workspace must remain accessible");
+    let cwd = tmp
+        .path()
+        .to_str()
+        .expect("late periodic batch: fixture paths and protocol text must be valid UTF-8");
+    let (client, _cron_requests) = snapshot_client_with_cron(
+        cwd,
+        vec![CronReply::Failed, CronReply::FailedAfterRereadBump],
+    )
+    .await;
+    let mut src = make_minimal_source(Some(client));
+    src.cwd = cwd.into();
+    let session = "00000000-0000-0000-0000-000000000003";
+    ACTIVE_SESSION_ID.set(session.into());
+    // 按需重读已经发布成功结果。
+    *CRON_JOBS.state().write() = vec![crate::kit::atoms::CronJobSummary {
+        id: "job-reread".into(),
+        expression: "5 1 * * *".into(),
+        enabled: true,
+        ..Default::default()
+    }];
+    let ready = crate::kit::atoms::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: session.into(),
+        bridge_reset: BRIDGE_RESET_COUNTER.get(),
+    };
+    CRON_PROJECTION.set(ready.clone());
+    // 按需重读先 bump 自己的修订号；其成功结果已发布（视图由重读发布）。
+    super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let _reread = RereadPublishedGuard::install();
+
+    // 随后开始的周期 tick 读取失败：合并方向必须是单向的——已发布成功快照不被降级。
+    super::tick_once(&src, &mut isolated_refresh())
+        .await
+        .expect("late periodic batch: tick must complete");
+    assert_eq!(
+        CRON_PROJECTION.state().read().phase,
+        crate::kit::atoms::CronProjectionPhase::Ready,
+        "周期失败不得把较新的成功快照降级为过期"
+    );
+    assert_eq!(CRON_JOBS.state().read()[0].id, "job-reread");
+    assert!(
+        CRON_PROJECTION.state().read().error.is_none(),
+        "成功快照不带失败原因"
+    );
+
+    // 周期批在另一个重读 bump 之前开始、之后返回：整批身份失效，同样不能降级。
+    super::tick_once(&src, &mut isolated_refresh())
+        .await
+        .expect("late periodic batch: second tick must complete");
+    assert_eq!(
+        CRON_PROJECTION.state().read().phase,
+        crate::kit::atoms::CronProjectionPhase::Ready,
+        "旧修订的周期批必须整批丢弃"
+    );
+    assert_eq!(CRON_JOBS.state().read()[0].id, "job-reread");
+    src.client.expect("fixture client is present").close();
 }
 
 use crate::kit::atoms::McpInitPhase;

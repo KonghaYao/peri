@@ -222,6 +222,13 @@ impl MountedPanel {
     /// 指定面板区域的同一入口——用于断言矮面板的命中窗口。
     fn event_in(&self, event: Event, area: Rect, captured: &Captured) -> EventResult {
         let jobs = CRON_JOBS.state().read().clone();
+        let projection = CRON_PROJECTION.state().read().clone();
+        let session = crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone();
+        let read_only = super::phase_is_read_only(
+            &projection,
+            &session,
+            crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
+        );
         let viewport = ListViewport::for_content_rows(
             crate::kit::panels::shared::list::content_rows(Some(area), area.height),
             super::list_metrics(jobs.is_empty()),
@@ -238,6 +245,7 @@ impl MountedPanel {
                 action_scope: super::actions::current_scope(),
                 viewport,
                 jobs: &jobs,
+                read_only,
             },
             |method, id| captured.borrow_mut().push((method, id.to_string())),
         )
@@ -609,6 +617,27 @@ fn loading_state_is_not_rendered_as_empty() {
     );
 }
 
+/// 能力关闭（`-32601`）在面板里是「不可用」：不是零项、不是读取失败，也没有启停入口。
+#[test]
+#[serial]
+fn unavailable_capability_is_not_rendered_as_empty_or_failed() {
+    let guard = PanelAtomsGuard::install(Vec::new());
+    guard.set_phase(crate::kit::atoms::CronProjectionPhase::Unavailable, None);
+    let text = buffer_text(&mount_panel(|_| {}));
+    assert!(
+        text.contains(crate::i18n::tr("panel-cron-unavailable").trim()),
+        "能力关闭必须单独呈现：{text}"
+    );
+    assert!(
+        !text.contains(crate::i18n::tr("panel-cron-empty").trim()),
+        "不可用不得写成暂未配置：{text}"
+    );
+    assert!(
+        !text.contains(crate::i18n::tr("panel-cron-failed").trim()),
+        "不可用不是读取失败：{text}"
+    );
+}
+
 #[test]
 #[serial]
 fn read_failure_is_not_rendered_as_empty() {
@@ -638,6 +667,87 @@ fn next_fire_is_shown_with_date_and_timezone() {
     // 两帧：首帧建立面板区域，第二帧按实测内容区渲染列表（无 tty 尺寸的环境同样成立）。
     let text = buffer_text(&mount_panel_frames(2, |_, _| {}));
     assert!(text.contains("UTC"), "计划时间必须标明时区：{text}");
+}
+
+/// 读取失败后保留的过期只读值：导航/查看可用，启停与删除不派发。
+#[test]
+#[serial]
+fn stale_plans_are_read_only_and_do_not_dispatch_actions() {
+    let guard = PanelAtomsGuard::install(vec![job(0), job(1)]);
+    guard.set_phase(
+        crate::kit::atoms::CronProjectionPhase::Stale,
+        Some("cron/list: timeout"),
+    );
+    let captured = captured();
+
+    let buf = mount_panel({
+        let captured = Rc::clone(&captured);
+        move |panel| {
+            // 导航仍可用。
+            panel.event(key(KeyCode::Down), &captured);
+            assert_eq!(*panel.selected.read(), 1, "过期只读列表仍可导航");
+            // Enter / 空格（启停）不派发。
+            let result = panel.event(key(KeyCode::Enter), &captured);
+            assert_eq!(result, EventResult::Consumed);
+            panel.event(key(KeyCode::Char(' ')), &captured);
+            // d（删除确认）不进入。
+            panel.event(key(KeyCode::Char('d')), &captured);
+            assert!(
+                panel.confirm_delete.read().is_none(),
+                "过期只读值不得进入删除确认"
+            );
+            // 鼠标点击只移动选中项。
+            panel.event(left_down(8, 5), &captured);
+            assert_eq!(*panel.selected.read(), 1, "点击只选中，不触发 toggle");
+        }
+    });
+
+    assert!(
+        captured.borrow().is_empty(),
+        "读取失败后保留的只读列表不得派发启停/删除：{:?}",
+        captured.borrow()
+    );
+    let text = buffer_text(&buf);
+    let hint = crate::i18n::tr("panel-cron-read-only-hint");
+    let hint_prefix: String = hint.trim().chars().take(24).collect();
+    assert!(
+        text.contains(&hint_prefix),
+        "面板必须说明为什么不能变更（期望包含 {hint_prefix:?}）：{text}"
+    );
+    let notification = NOTIFICATION
+        .state()
+        .read()
+        .as_ref()
+        .map(|notification| notification.message.clone())
+        .expect("尝试变更必须提示原因");
+    assert_eq!(
+        notification,
+        crate::i18n::tr("panel-cron-read-only-action"),
+        "提示必须是只读原因，而不是静默失败"
+    );
+}
+
+/// 暂停项不展示残留的 next_fire（设计 §2：显示最近时间必须同时检查 enabled）。
+#[test]
+#[serial]
+fn paused_plan_does_not_render_next_fire() {
+    let next = chrono::DateTime::parse_from_rfc3339("2026-12-10T01:45:00Z")
+        .expect("panel fixture timestamp is valid RFC3339")
+        .with_timezone(&chrono::Utc);
+    let mut entry = job(0);
+    entry.enabled = false;
+    entry.next_fire = Some(next);
+    let _guard = PanelAtomsGuard::install(vec![entry]);
+    let text = buffer_text(&mount_panel_frames(2, |_, _| {}));
+    let stamp = crate::kit::cron_format::format_plan_time(next);
+    assert!(
+        !text.contains(&stamp),
+        "暂停项不得渲染残留时刻 {stamp}：{text}"
+    );
+    assert!(
+        text.contains(&crate::i18n::tr("panel-cron-status-off")),
+        "暂停状态本身必须可见：{text}"
+    );
 }
 
 use crate::kit::atoms::CRON_LOCATE_JOB_ID;

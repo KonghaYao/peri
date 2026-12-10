@@ -1146,9 +1146,21 @@ bg-task-cron-unavailable = plans unavailable
 bg-task-cron-failed = plan read failed: { $detail }
 bg-task-cron-stale = plan read failed, showing last successful result: { $detail }
 bg-task-cron-stale-mark = stale
+bg-task-cron-stale-reason = last read failed; showing a stale read-only value
 bg-task-cron-retry = retry
 bg-task-cron-empty = no plans
 bg-task-cron-target-gone = plan no longer exists: { $target }
+
+# ---- Plan read state (/tasks and Status panel)----
+panel-cron-read-only-hint =   ↑/↓::navigate  Esc::close  (read-only value kept after a failed read)
+panel-cron-read-only-action = The cron list is a stale read-only value after a failed refresh; toggle and delete are disabled until it is re-read.
+panel-tasks-cron-unknown = unknown
+panel-tasks-cron-loading =   Cron: reading plans…
+panel-tasks-cron-unavailable =   Cron: unavailable
+panel-tasks-cron-failed =   Cron read failed: { $detail }
+status-cron-loading = loading…
+status-cron-unavailable = unavailable
+status-cron-failed = read failed
 
 # ---- MCP Panel ----
 panel-mcp-phase-pending = pending

@@ -44,6 +44,20 @@ pub fn StatusPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let vm_stats = derive_vm_stats(&vm_store.read());
     let _ = vm_store;
 
+    // Cron 段订阅同一份读取阶段：只有成功的计划快照才报数字；加载/不可用/读取
+    // 失败分别呈现，`0` 不能被「没读到」借用。
+    let cron_projection_store = hooks.use_atom(&crate::kit::atoms::CRON_PROJECTION);
+    let cron_projection = cron_projection_store.read().clone();
+    let _ = cron_projection_store;
+    let active_session = hooks.use_atom(&crate::kit::atoms::ACTIVE_SESSION_ID);
+    let session_id = active_session.read().clone();
+    let _ = active_session;
+    let reset = hooks.use_atom(&crate::kit::atoms::BRIDGE_RESET_COUNTER);
+    let bridge_reset = *reset.read();
+    let _ = reset;
+    let (cron_label, cron_state) =
+        cron_snapshot_label(&snap, &cron_projection, &session_id, bridge_reset);
+
     let _lang_ver = hooks.use_atom(&LANG_VERSION);
 
     hooks.use_event_handler(EventScope::Current, EventPriority::Normal, move |event| {
@@ -191,8 +205,12 @@ pub fn StatusPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     Style::new().fg(theme_def.read().semantic.text.muted),
                 ),
                 Span::styled(
-                    format!("{} ({} enabled)", snap.cron_total, snap.cron_enabled),
-                    Style::new().fg(theme_def.read().semantic.text.primary),
+                    cron_label,
+                    Style::new().fg(match cron_state {
+                        CronLabelState::Known => theme_def.read().semantic.text.primary,
+                        CronLabelState::Stale => theme_def.read().semantic.status.warning,
+                        CronLabelState::Unknown => theme_def.read().semantic.text.muted,
+                    }),
                 ),
             ]),
             Line::from(""),
@@ -296,6 +314,42 @@ pub fn StatusPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             Text(text: tab_bar)
             Text(text: content)
     })
+}
+
+/// Cron 计数的可信度：只有成功快照（含标记过期的只读值）能给出数字。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CronLabelState {
+    Known,
+    Stale,
+    Unknown,
+}
+
+/// Service 页签的 Cron 计数行。
+///
+/// 数字只来自成功的计划快照；加载、不可用与读取失败分别显示状态而不是 `0`。
+/// 来源不连续（不是当前会话实例）时不报上一实例的数字。
+fn cron_snapshot_label(
+    snap: &crate::kit::atoms::ServiceSnapshot,
+    projection: &crate::kit::atoms::CronProjection,
+    session_id: &str,
+    bridge_reset: u64,
+) -> (String, CronLabelState) {
+    use crate::kit::atoms::CronProjectionPhase as Phase;
+
+    let counts = || format!("{} ({} enabled)", snap.cron_total, snap.cron_enabled);
+    if !projection.is_same_scope(session_id, bridge_reset) {
+        return (i18n::tr("status-cron-unavailable"), CronLabelState::Unknown);
+    }
+    match projection.phase {
+        Phase::Ready => (counts(), CronLabelState::Known),
+        Phase::Stale => (
+            format!("{} · {}", counts(), i18n::tr("bg-task-cron-stale-mark")),
+            CronLabelState::Stale,
+        ),
+        Phase::Loading => (i18n::tr("status-cron-loading"), CronLabelState::Unknown),
+        Phase::Unavailable => (i18n::tr("status-cron-unavailable"), CronLabelState::Unknown),
+        Phase::Failed => (i18n::tr("status-cron-failed"), CronLabelState::Unknown),
+    }
 }
 
 /// H1a：从 ViewModelsSnapshot 派生按 TuiRenderUnit 类型分类的统计。

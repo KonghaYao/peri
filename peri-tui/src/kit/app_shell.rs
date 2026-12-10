@@ -206,12 +206,24 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // 与 SessionColumn 内的消息区 / 输入区逐列对齐。
     let grid = GridSpec::grid_for(term_w);
     // 底部任务区的高度预算同时约束输入区：消息、输入与底部行共享终端高度。
-    // 预算限制底部区域最多能占多少；输入区按它最近一帧的实际行数收紧。
-    // 订阅上报值——底部行数变化必须触发本组件重算 composer 预算。
-    let reported_bottom_rows = hooks.use_atom(&atoms::BG_TASK_AREA_ROWS);
+    // 预算限制底部区域最多能占多少；输入区按**本帧**可确定的计划行数收紧。
+    // [Why not 上一帧上报值] 底部区域的高度随计划/执行行数变化，读上一帧实际
+    // 行数会让变高帧少扣一行，把 transcript 压到 3 行以下。这里与组件绘制消费
+    // 同一份纯函数（同一批 atom），预算与当帧渲染一致。
+    let display_rows = hooks.use_atom(&atoms::BG_DISPLAY);
+    let cron_jobs_rows = hooks.use_atom(&atoms::CRON_JOBS);
+    let cron_projection_rows = hooks.use_atom(&atoms::CRON_PROJECTION);
+    let bridge_reset_rows = hooks.use_atom(&atoms::BRIDGE_RESET_COUNTER);
     let bottom_budget =
         crate::kit::bg_task_area::rows::bottom_area_budget(term_h, plan.status_bar.height());
-    let bottom_rows = *reported_bottom_rows.read();
+    let bottom_rows = crate::kit::bg_task_area::planned_bottom_rows(
+        &display_rows.read(),
+        &cron_projection_rows.read(),
+        &cron_jobs_rows.read(),
+        active_session_handle.read().as_str(),
+        *bridge_reset_rows.read(),
+        bottom_budget,
+    );
 
     if wizard_active {
         element! {
@@ -253,7 +265,7 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         width: Constraint::Fill(1),
                         height: Constraint::Fill(1),
                     ) {
-                        SessionColumn(plan: plan, bottom_rows: bottom_rows)
+                        SessionColumn(plan: plan, bottom_rows: bottom_rows, term_h: term_h)
                         CenterBand(grid: grid) {
                             StatusBar(
                                 hide_hints: matches!(plan.status_bar, crate::kit::layout::StatusBarMode::Row1Only),

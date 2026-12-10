@@ -29,6 +29,9 @@ pub(crate) async fn refresh_cron_projection(
     {
         return Ok(false);
     }
+    // 动作触发的重读先 bump 自己的修订号：先开始的周期采样与更早的重读一律失效，
+    // 不能再用旧结果覆盖这次（或之后）的视图。
+    let revision = super::CRON_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let expected = commit::ProjectionIdentity {
         active_cwd: ACTIVE_EXECUTION_CWD.state().read().clone(),
         session_id: identity.0.clone(),
@@ -38,6 +41,7 @@ pub(crate) async fn refresh_cron_projection(
         page_count: THREAD_LIST_PAGE_COUNT.get(),
         bridge_reset,
         mcp_revision: super::mcp_revision(),
+        cron_revision: revision,
     };
     let outcome = peri_time::timeout(
         Duration::from_secs(10),
@@ -52,9 +56,9 @@ pub(crate) async fn refresh_cron_projection(
     let (phase, error, jobs) = match &outcome {
         Ok(value) => match super::session_services::decode_cron(value.clone()) {
             Ok(jobs) => (CronProjectionPhase::Ready, None, jobs),
-            Err(error) => failure_state(&identity.0, bridge_reset, format!("cron/list: {error}")),
+            Err(error) => failure_state(&identity.0, bridge_reset, error),
         },
-        Err(error) => failure_state(&identity.0, bridge_reset, format!("cron/list: {error}")),
+        Err(error) => failure_state(&identity.0, bridge_reset, error.clone()),
     };
     let cron = CronProjection {
         phase,
@@ -69,12 +73,16 @@ pub(crate) async fn refresh_cron_projection(
     }
 }
 
-/// 失败发布：同作用域已有可读值时保留为标记过期的只读值，否则标记读取失败。
+/// 失败发布：能力关闭进入「不可用」；同作用域已有可读值时保留为标记过期的只读值，
+/// 否则标记读取失败。
 fn failure_state(
     session_id: &str,
     bridge_reset: u64,
-    detail: String,
+    error: peri_acp::transport::types::AcpError,
 ) -> (CronProjectionPhase, Option<String>, Vec<CronJobSummary>) {
+    if super::session_services::cron_capability_unsupported(&error) {
+        return (CronProjectionPhase::Unavailable, None, Vec::new());
+    }
     let previous = CRON_PROJECTION.state().read().clone();
     let readable = previous.matches_scope(session_id, bridge_reset) && previous.has_readable_jobs();
     let jobs = if readable {
@@ -87,7 +95,7 @@ fn failure_state(
     } else {
         CronProjectionPhase::Failed
     };
-    (phase, Some(detail), jobs)
+    (phase, Some(format!("cron/list: {error}")), jobs)
 }
 
 /// 用户主动重试：按当前客户端身份发起一次重读；没有可证明的会话实例时什么都不做。

@@ -11,6 +11,8 @@ use std::sync::mpsc::Receiver;
 use super::BG_TASKS;
 use super::BgTaskEntry;
 use super::CRON_JOBS;
+
+use super::CRON_PROJECTION;
 use super::CancelGates;
 use super::CancelTarget;
 use super::CronJobSummary;
@@ -183,10 +185,39 @@ impl Drop for ViewModelsGuard {
     }
 }
 
+/// `CRON_PROJECTION` 的保存/恢复：Cron 段的读取状态决定是否多一行状态行，
+/// 布局断言必须按已知的成功快照（或显式指定的阶段）推导。
+struct CronProjectionGuard(crate::kit::atoms::CronProjection);
+
+impl CronProjectionGuard {
+    fn install(phase: crate::kit::atoms::CronProjectionPhase, error: Option<&str>) -> Self {
+        let previous = CRON_PROJECTION.state().read().clone();
+        CRON_PROJECTION.set(crate::kit::atoms::CronProjection {
+            phase,
+            error: error.map(str::to_string),
+            session_id: crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone(),
+            bridge_reset: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
+        });
+        Self(previous)
+    }
+
+    /// 同一会话实例的成功快照——`/tasks` 的默认布局（Cron 段计数可信，无状态行）。
+    fn ready() -> Self {
+        Self::install(crate::kit::atoms::CronProjectionPhase::Ready, None)
+    }
+}
+
+impl Drop for CronProjectionGuard {
+    fn drop(&mut self) {
+        CRON_PROJECTION.set(self.0.clone());
+    }
+}
+
 /// 三段来源的空夹具（只留测试自备的后台任务段）：固定行与行号布局不依赖其它用例
 /// 残留的 Cron / SubAgent，否则「可见项数 = 内容行 − 固定行」的断言会漂移。
 struct TasksSourcesGuard {
     _cron: CronJobsGuard,
+    _cron_projection: CronProjectionGuard,
     _view_models: ViewModelsGuard,
 }
 
@@ -194,6 +225,7 @@ impl TasksSourcesGuard {
     fn empty() -> Self {
         Self {
             _cron: CronJobsGuard::install(Vec::new()),
+            _cron_projection: CronProjectionGuard::ready(),
             _view_models: ViewModelsGuard::install(Vec::new()),
         }
     }
@@ -367,13 +399,26 @@ impl MountedPanel {
 /// 当帧视口与后台任务快照——与组件渲染共用同一份推导与同一批 atom。
 fn frame_state(selected: usize, area: Rect) -> (TasksViewport, Vec<BgTaskEntry>) {
     let bg_tasks: Vec<BgTaskEntry> = BG_TASKS.state().read().clone();
+    let cron_jobs: Vec<CronJobSummary> = CRON_JOBS.state().read().clone();
+    let projection = CRON_PROJECTION.state().read().clone();
+    let session = crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone();
+    let (cron_count, cron_notice) = super::cron_section_state(
+        &projection,
+        &session,
+        crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
+        cron_jobs.len(),
+    );
     let counts = SegmentCounts {
         background: bg_tasks.len(),
-        cron: CRON_JOBS.state().read().len(),
+        cron: cron_count,
         subagent: super::collect_subagents(&VIEW_MODELS.state().read()).len(),
     };
-    let viewport =
-        TasksViewport::for_content_rows(content_rows(Some(area), area.height), counts, selected);
+    let viewport = TasksViewport::for_content_rows_with_notice(
+        content_rows(Some(area), area.height),
+        counts,
+        selected,
+        cron_notice.as_deref(),
+    );
     (viewport, bg_tasks)
 }
 
@@ -450,6 +495,87 @@ fn buffer_row(buf: &Buffer, y: u16) -> String {
     out
 }
 
+/// Cron 行：日期 + 时区（与底部任务区同源）；暂停项不展示残留 next。
+#[test]
+#[serial]
+fn cron_rows_show_date_timezone_and_paused_has_no_next() {
+    let _sources = TasksSourcesGuard::empty();
+    let next = chrono::DateTime::parse_from_rfc3339("2026-12-10T01:45:00Z")
+        .expect("tasks fixture timestamp is valid RFC3339")
+        .with_timezone(&chrono::Utc);
+    let mut enabled = cron_job("cron-on");
+    enabled.enabled = true;
+    enabled.next_fire = Some(next);
+    let mut paused = cron_job("cron-off");
+    paused.enabled = false;
+    paused.next_fire = Some(next);
+    let _cron = CronJobsGuard::install(vec![enabled, paused]);
+
+    let text = buffer_text(&mount_panel_frames(2, |_, _| {}));
+    let stamp = crate::kit::cron_format::format_plan_time(next);
+    assert!(
+        text.contains(&stamp),
+        "下次时间必须带日期与时区（{stamp}）：{text}"
+    );
+    assert_eq!(
+        text.matches(&stamp).count(),
+        1,
+        "暂停项残留的 next_fire 不得展示：{text}"
+    );
+    assert!(
+        text.contains(&crate::i18n::tr("common-na")),
+        "暂停项应显示无下次时间：{text}"
+    );
+}
+
+/// 只有成功的空快照显示 0 项；加载与读取失败分别呈现，且不写成 0。
+#[test]
+#[serial]
+fn cron_loading_and_failure_are_not_rendered_as_zero_items() {
+    let _sources = TasksSourcesGuard::empty();
+    let empty_ready = buffer_text(&mount_panel_frames(2, |_, _| {}));
+    assert!(
+        empty_ready.contains("(0 bg, 0 cron, 0 subagent)"),
+        "成功的空快照才报告 0 项：{empty_ready}"
+    );
+    assert!(
+        !empty_ready.contains(crate::i18n::tr("panel-tasks-cron-loading").trim()),
+        "成功快照不显示加载状态：{empty_ready}"
+    );
+
+    {
+        let _loading =
+            CronProjectionGuard::install(crate::kit::atoms::CronProjectionPhase::Loading, None);
+        let text = buffer_text(&mount_panel_frames(2, |_, _| {}));
+        assert!(
+            text.contains(crate::i18n::tr("panel-tasks-cron-loading").trim()),
+            "加载中必须单独呈现：{text}"
+        );
+        assert!(
+            !text.contains("(0 bg, 0 cron, 0 subagent)"),
+            "加载中不得写成零项：{text}"
+        );
+        assert!(
+            text.contains(&crate::i18n::tr("panel-tasks-cron-unknown")),
+            "加载中的 Cron 计数未知而不是 0：{text}"
+        );
+    }
+
+    let _failed = CronProjectionGuard::install(
+        crate::kit::atoms::CronProjectionPhase::Failed,
+        Some("cron/list: boom"),
+    );
+    let text = buffer_text(&mount_panel_frames(2, |_, _| {}));
+    assert!(
+        text.contains("cron/list: boom"),
+        "读取失败必须给出本来源原因：{text}"
+    );
+    assert!(
+        !text.contains("(0 bg, 0 cron, 0 subagent)"),
+        "读取失败不得写成零项：{text}"
+    );
+}
+
 /// 夹具（8 后台 + 3 Cron + 2 SubAgent）下标 → 预期行身份。
 #[must_use]
 fn expected_identity(index: usize) -> String {
@@ -510,6 +636,7 @@ fn background_task_rows_render_explicit_status_labels() {
 fn drawn_rows_and_hit_testing_agree_across_segments() {
     let _bg = BgTasksGuard::install((0..8).map(|i| bg_task(&format!("bg{i}"))).collect());
     let _cron = CronJobsGuard::install((0..3).map(|i| cron_job(&format!("cron{i}"))).collect());
+    let _cron_projection = CronProjectionGuard::ready();
     let _vm = ViewModelsGuard::install(vec![subagent("sa0"), subagent("sa1")]);
     let _panels = PanelStackGuard::install();
     let _cancel = CancelGuard::install();
@@ -732,6 +859,7 @@ fn enter_cancels_the_row_the_user_saw() {
 #[test]
 #[serial]
 fn cancel_target_gone_notifies_and_keeps_panel_open() {
+    let _cron_projection = CronProjectionGuard::ready();
     let _bg = BgTasksGuard::install(vec![bg_task("bg0"), bg_task("bg1")]);
     let _panels = PanelStackGuard::install();
     let _cancel = CancelGuard::install();
@@ -820,6 +948,7 @@ fn enter_on_cron_row_closes_without_cancel() {
 #[test]
 #[serial]
 fn esc_only_closes_panel() {
+    let _cron_projection = CronProjectionGuard::ready();
     let _bg = BgTasksGuard::install(vec![bg_task("bg0")]);
     let _panels = PanelStackGuard::install();
     let _cancel = CancelGuard::install();

@@ -7,6 +7,26 @@ use super::json;
 use peri_acp::transport::AcpTransport;
 use peri_acp::transport::types::AcpError;
 use peri_acp::transport::types::IncomingMessage;
+use serial_test::serial;
+
+/// 「当前视图由按需重读发布」标记的保存/恢复：合并方向依赖它。
+struct RereadPublishedGuard(u64);
+
+impl RereadPublishedGuard {
+    fn install() -> Self {
+        Self(super::super::CRON_REREAD_PUBLISHED.swap(0, std::sync::atomic::Ordering::AcqRel))
+    }
+
+    fn mark_reread() {
+        super::super::CRON_REREAD_PUBLISHED.store(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for RereadPublishedGuard {
+    fn drop(&mut self) {
+        super::super::CRON_REREAD_PUBLISHED.store(self.0, std::sync::atomic::Ordering::Release);
+    }
+}
 
 #[tokio::test]
 async fn successful_projection_then_partial_failure_preserves_last_good_and_reports_errors() {
@@ -33,7 +53,7 @@ async fn successful_projection_then_partial_failure_preserves_last_good_and_repo
                     ),
                     (1, "plugin/list") => Ok(json!({"hooks":"malformed"})),
                     (1, "mcp/list") => Ok(json!({"servers":[]})),
-                    (1, "cron/list") => Err(AcpError::new(-32601, "unsupported cron")),
+                    (1, "cron/list") => Err(AcpError::new(-32603, "unsupported cron")),
                     other => panic!("unexpected projection: {other:?}"),
                 };
                 server.send_response(id, response).await.expect("successful projection then partial failure preserves last good and reports errors: fixture task and request must complete successfully");
@@ -126,7 +146,7 @@ async fn first_read_failure_is_failed_not_empty_and_cron_failure_does_not_fail_o
             let response = match method.as_str() {
                 "plugin/list" => Ok(json!({"hooks":[],"plugins":[]})),
                 "mcp/list" => Ok(json!({"servers":[]})),
-                "cron/list" => Err(AcpError::new(-32601, "cron unavailable")),
+                "cron/list" => Err(AcpError::new(-32603, "cron read failed")),
                 other => panic!("unexpected projection: {other}"),
             };
             server.send_response(id, response).await.expect(
@@ -319,7 +339,9 @@ async fn plugin_and_mcp_failure_do_not_fail_cron() {
 }
 
 #[test]
+#[serial]
 fn published_newer_success_wins_over_the_periodic_cache() {
+    let _marker = RereadPublishedGuard::install();
     let published = crate::kit::atoms::CronProjection {
         phase: crate::kit::atoms::CronProjectionPhase::Ready,
         error: None,
@@ -337,7 +359,10 @@ fn published_newer_success_wins_over_the_periodic_cache() {
             ..Default::default()
         }],
         error: Some("cron/list: boom".into()),
+        capability_unsupported: false,
     };
+    // 当前视图由按需重读发布：它的成功结果不得被本批失败降级。
+    RereadPublishedGuard::mark_reread();
     super::merge_published_cron(
         &mut observation,
         &published,
@@ -349,7 +374,12 @@ fn published_newer_success_wins_over_the_periodic_cache() {
         observation.jobs[0].id, "newer",
         "显示不得回退到更旧的成功列表"
     );
-    assert_eq!(observation.phase, super::CronProjectionPhase::Stale);
+    assert_eq!(
+        observation.phase,
+        super::CronProjectionPhase::Ready,
+        "已发布的成功快照不因本批失败降级为过期"
+    );
+    assert!(observation.error.is_none());
 
     // 已发布的 Stale 只读值同样可能比周期缓存新（按需重读失败后保留的列表）。
     let stale_published = crate::kit::atoms::CronProjection {
@@ -365,6 +395,7 @@ fn published_newer_success_wins_over_the_periodic_cache() {
             ..Default::default()
         }],
         error: Some("cron/list: boom".into()),
+        capability_unsupported: false,
     };
     super::merge_published_cron(
         &mut stale_local,
@@ -377,12 +408,15 @@ fn published_newer_success_wins_over_the_periodic_cache() {
         stale_local.jobs[0].id, "newer",
         "可读的过期发布值也不得被更旧的缓存覆盖"
     );
+    assert_eq!(stale_local.phase, super::CronProjectionPhase::Stale);
+    assert!(stale_local.error.is_some());
 
     // 另一个会话实例的发布值不得被采用。
     let mut other = super::CronObservation {
         phase: super::CronProjectionPhase::Failed,
         jobs: Vec::new(),
         error: Some("cron/list: boom".into()),
+        capability_unsupported: false,
     };
     super::merge_published_cron(&mut other, &published, &published_jobs, "session-b", 3);
     assert!(other.jobs.is_empty());
@@ -396,7 +430,129 @@ fn published_newer_success_wins_over_the_periodic_cache() {
             ..Default::default()
         }],
         error: None,
+        capability_unsupported: false,
     };
     super::merge_published_cron(&mut ready, &published, &published_jobs, "session-a", 3);
     assert_eq!(ready.jobs[0].id, "local");
+}
+
+/// 不可用观察值不参与合并：它没有失败原因，不能把已发布值变成「过期 + 空 detail」。
+#[test]
+#[serial]
+fn unavailable_observation_does_not_merge_into_stale() {
+    let _marker = RereadPublishedGuard::install();
+    let published = crate::kit::atoms::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: "session-a".into(),
+        bridge_reset: 3,
+    };
+    let published_jobs = vec![CronJobSummary {
+        id: "job-a".into(),
+        ..Default::default()
+    }];
+    for phase in [
+        super::CronProjectionPhase::Unavailable,
+        super::CronProjectionPhase::Loading,
+    ] {
+        let mut observation = super::CronObservation {
+            phase,
+            jobs: Vec::new(),
+            error: None,
+            capability_unsupported: false,
+        };
+        super::merge_published_cron(
+            &mut observation,
+            &published,
+            &published_jobs,
+            "session-a",
+            3,
+        );
+        assert!(observation.jobs.is_empty(), "{phase:?} 不得承接计划列表");
+        assert_eq!(observation.phase, phase, "{phase:?} 不得被改成过期");
+        assert!(observation.error.is_none(), "不得产出无原因的过期状态");
+    }
+}
+
+/// `Stale` 必须有本来源原因：已发布值没有原因时也要补上明确说明。
+#[test]
+#[serial]
+fn merged_stale_always_carries_a_reason() {
+    let _marker = RereadPublishedGuard::install();
+    let published = crate::kit::atoms::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Stale,
+        error: None,
+        session_id: "session-a".into(),
+        bridge_reset: 3,
+    };
+    let mut observation = super::CronObservation {
+        phase: super::CronProjectionPhase::Failed,
+        jobs: Vec::new(),
+        error: None,
+        capability_unsupported: false,
+    };
+    super::merge_published_cron(&mut observation, &published, &[], "session-a", 3);
+    assert_eq!(observation.phase, super::CronProjectionPhase::Stale);
+    assert!(
+        observation
+            .error
+            .as_deref()
+            .is_some_and(|reason| !reason.trim().is_empty()),
+        "过期状态必须带明确原因，不能渲染成空的『读取失败：』"
+    );
+}
+
+/// `-32601` 是能力关闭，不是读取失败：进入不可用、撤下旧值，并在同一实例内停止重发。
+#[tokio::test]
+async fn capability_unsupported_is_unavailable_and_stops_periodic_retry() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, _, _) = AcpTuiClient::new(transport);
+    let cron_requests = Arc::new(AtomicUsize::new(0));
+    let counter = cron_requests.clone();
+    let server_task = tokio::spawn(async move {
+        while let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await {
+            let response = match method.as_str() {
+                "plugin/list" => Ok(json!({"hooks":[],"plugins":[]})),
+                "mcp/list" => Ok(json!({"servers":[]})),
+                "cron/list" => {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Err(AcpError::new(-32601, "session cron capability unsupported"))
+                }
+                other => panic!("unexpected projection: {other}"),
+            };
+            server
+                .send_response(id, response)
+                .await
+                .expect("capability fixture must answer each request");
+        }
+    });
+    let mut services = SessionServices::default();
+    let errors = super::query(&client, "session-a", &mut services).await;
+    assert!(errors.plugin.is_none() && errors.mcp.is_none());
+    assert_eq!(
+        services.cron.phase,
+        super::CronProjectionPhase::Unavailable,
+        "能力关闭必须映射为不可用，而不是 Failed"
+    );
+    assert!(services.cron.jobs.is_empty(), "不可用时不得保留计划列表");
+    assert!(services.cron.error.is_none(), "不可用不是读取失败");
+    assert!(services.cron.capability_unsupported);
+
+    // 第二轮采样：只查询其它来源，不再重发 cron/list。
+    let errors = super::query(&client, "session-a", &mut services).await;
+    assert!(errors.plugin.is_none() && errors.mcp.is_none());
+    assert_eq!(services.cron.phase, super::CronProjectionPhase::Unavailable);
+    assert_eq!(
+        cron_requests.load(Ordering::SeqCst),
+        1,
+        "能力关闭后不得周期重试 cron/list"
+    );
+    client.close();
+    server_task
+        .await
+        .expect("capability fixture exits with the client");
 }

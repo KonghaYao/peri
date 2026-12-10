@@ -1141,9 +1141,21 @@ bg-task-cron-unavailable = 计划暂不可用
 bg-task-cron-failed = 计划读取失败：{ $detail }
 bg-task-cron-stale = 计划读取失败，显示上次成功结果：{ $detail }
 bg-task-cron-stale-mark = 过期
+bg-task-cron-stale-reason = 上次读取失败，显示的是过期只读值
 bg-task-cron-retry = 重试
 bg-task-cron-empty = 无计划
 bg-task-cron-target-gone = 计划已不存在：{ $target }
+
+# ---- 计划读取状态（/tasks 与 Status 面板共用）----
+panel-cron-read-only-hint =   ↑/↓::navigate  Esc::close  （读取失败后保留的只读值）
+panel-cron-read-only-action = 定时任务读取失败后保留的是过期只读值，不能启停或删除；请先重新读取。
+panel-tasks-cron-unknown = 未知
+panel-tasks-cron-loading =   Cron：正在读取计划…
+panel-tasks-cron-unavailable =   Cron：暂不可用
+panel-tasks-cron-failed =   Cron 读取失败：{ $detail }
+status-cron-loading = 读取中…
+status-cron-unavailable = 不可用
+status-cron-failed = 读取失败
 
 # ---- MCP Panel ----
 panel-mcp-phase-pending = pending

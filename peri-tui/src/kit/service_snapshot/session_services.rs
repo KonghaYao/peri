@@ -27,6 +27,11 @@ pub(super) struct CronObservation {
     pub phase: CronProjectionPhase,
     pub jobs: Vec<CronJobSummary>,
     pub error: Option<String>,
+    /// 宿主明确回答「本会话没有 Cron 能力」（JSON-RPC `-32601`）。
+    ///
+    /// 这是稳定的能力事实，不是暂时失败：同一实例内不再重发 `cron/list`，也不再
+    /// 提供重试入口；实例重建（切会话、重连、前端重置）后重新判定。
+    pub capability_unsupported: bool,
 }
 
 impl Default for CronObservation {
@@ -35,6 +40,7 @@ impl Default for CronObservation {
             phase: CronProjectionPhase::Unavailable,
             jobs: Vec::new(),
             error: None,
+            capability_unsupported: false,
         }
     }
 }
@@ -84,7 +90,10 @@ impl SessionServices {
             && identity.is_some_and(|owner| owner.0 == session_id)
         {
             // 本实例首次进入可查询状态：先标 Loading，空列表不能顶替「读取中」。
-            if self.cron.phase == CronProjectionPhase::Unavailable {
+            // 已判定的能力缺失不再回到 Loading——它不表示「这次正在读」。
+            if self.cron.phase == CronProjectionPhase::Unavailable
+                && !self.cron.capability_unsupported
+            {
                 self.cron.phase = CronProjectionPhase::Loading;
                 self.cron.error = None;
             }
@@ -206,16 +215,35 @@ struct McpSubscriptionsWire {
     resources_list_changed: bool,
 }
 
+/// 宿主在会话没有装配 Cron 能力时返回的 JSON-RPC「方法不存在」码。
+///
+/// `cron/list` 的错误码只来自宿主准入检查（`session cron capability unsupported`），
+/// 因此在这里表示「本会话没有 Cron」，而不是读取失败。
+pub(super) const CRON_CAPABILITY_UNSUPPORTED: i64 = -32601;
+
+/// 错误是否表示「Cron 能力关闭/失权」。
+#[must_use]
+pub(super) fn cron_capability_unsupported(error: &peri_acp::transport::types::AcpError) -> bool {
+    error.code == CRON_CAPABILITY_UNSUPPORTED
+}
+
 pub(super) async fn query(
     client: &AcpTuiClient,
     session_id: &str,
     result: &mut SessionServices,
 ) -> SourceErrors {
     let params = json!({"sessionId":session_id});
+    let cron_enabled = !result.cron.capability_unsupported;
     let (plugins, mcp, cron) = tokio::join!(
         request(client, "plugin/list", params.clone()),
         request(client, "mcp/list", params.clone()),
-        request(client, "cron/list", params),
+        async {
+            if cron_enabled {
+                Some(request(client, "cron/list", params).await)
+            } else {
+                None
+            }
+        },
     );
     let mut errors = SourceErrors::default();
     match plugins.and_then(|value| {
@@ -245,20 +273,36 @@ pub(super) async fn query(
             errors.mcp = Some(format!("mcp/list: {error}"));
         }
     }
-    match cron.and_then(decode_cron) {
-        Ok(jobs) => {
-            result.cron.jobs = jobs;
-            result.cron.phase = CronProjectionPhase::Ready;
-            result.cron.error = None;
-        }
-        Err(error) => {
-            // 同一实例内的暂时失败保留上次成功值并要求标记过期；从未成功过则是失败。
-            result.cron.phase = if result.cron.has_success_value() {
-                CronProjectionPhase::Stale
-            } else {
-                CronProjectionPhase::Failed
-            };
-            result.cron.error = Some(format!("cron/list: {error}"));
+    // 能力关闭后不再发起本来源查询；缺失的响应不等于空快照。
+    if let Some(cron) = cron {
+        match cron.and_then(decode_cron) {
+            Ok(jobs) => {
+                result.cron.jobs = jobs;
+                result.cron.phase = CronProjectionPhase::Ready;
+                result.cron.error = None;
+                result.cron.capability_unsupported = false;
+            }
+            Err(error) if cron_capability_unsupported(&error) => {
+                // 能力关闭/失权：撤下旧值与操作，进入「不可用」而不是「读取失败」；
+                // 同一实例内不再重发查询，也不显示重试。
+                result.cron.phase = CronProjectionPhase::Unavailable;
+                result.cron.jobs.clear();
+                result.cron.error = None;
+                result.cron.capability_unsupported = true;
+                tracing::debug!(
+                    session_id,
+                    "cron capability unsupported for this session; projection withdrawn"
+                );
+            }
+            Err(error) => {
+                // 同一实例内的暂时失败保留上次成功值并要求标记过期；从未成功过则是失败。
+                result.cron.phase = if result.cron.has_success_value() {
+                    CronProjectionPhase::Stale
+                } else {
+                    CronProjectionPhase::Failed
+                };
+                result.cron.error = Some(format!("cron/list: {error}"));
+            }
         }
     }
     if errors.plugin.is_some() || errors.mcp.is_some() {
@@ -274,10 +318,12 @@ pub(super) async fn query(
 
 /// 周期采样失败时，优先采用同作用域最近一次可读发布值。
 ///
-/// 按需重读（`refresh_cron_projection`）写到 atom 的列表（成功为 `Ready`，
-/// 失败但保留只读值为 `Stale`）可能比周期采样缓存更新；若直接按旧缓存发布
-/// 「过期只读值」，界面会回退到更旧的列表。可读发布值不早于周期缓存，采用它
-/// 并保持/降级为 `Stale`。
+/// 采用方向是单向的：
+/// - 当前视图由按需重读发布（`CRON_REREAD_PUBLISHED`）且可读时，本批失败不降级它
+///   （`Ready` 保持成功，`Stale` 保持过期）；
+/// - 否则本批失败可采用最近的可读发布列表，但必须标为 `Stale` 并带本批原因；
+/// - `Unavailable`（没有可查询实例）与 `Loading` 观察值不参与合并，避免产出
+///   「过期但没有失败原因」的状态。
 pub(super) fn merge_published_cron(
     observation: &mut CronObservation,
     published: &crate::kit::atoms::CronProjection,
@@ -285,14 +331,54 @@ pub(super) fn merge_published_cron(
     session_id: &str,
     bridge_reset: u64,
 ) {
-    if observation.phase == CronProjectionPhase::Ready {
+    use crate::kit::atoms::CronProjectionPhase as Phase;
+
+    if observation.phase == Phase::Ready {
         return;
     }
-    if !published.has_readable_jobs() || !published.matches_scope(session_id, bridge_reset) {
+    // 不可用/加载中没有失败可合并；只有失败与过期需要采纳发布值。
+    if !matches!(observation.phase, Phase::Stale | Phase::Failed) {
         return;
     }
-    observation.jobs = published_jobs.to_vec();
-    observation.phase = CronProjectionPhase::Stale;
+    if !published.matches_scope(session_id, bridge_reset) {
+        return;
+    }
+    // 当前视图由按需重读发布：它发布的可读结果不能被本批失败降级。
+    // 周期批自己发布时会清空该标记，因此周期成功→周期失败仍按过期呈现。
+    let reread_owns_view = super::cron_reread_published() != 0;
+    if reread_owns_view && published.has_readable_jobs() {
+        observation.jobs = published_jobs.to_vec();
+        observation.phase = published.phase;
+        observation.capability_unsupported = false;
+        if published.phase == Phase::Ready {
+            observation.error = None;
+        } else {
+            observation.error = observation
+                .error
+                .clone()
+                .or_else(|| published.error.clone())
+                .or_else(stale_reason);
+        }
+        return;
+    }
+    if published.has_readable_jobs() {
+        // 本批失败更新：采用最近的可读列表，但必须带本批原因并标为过期。
+        observation.jobs = published_jobs.to_vec();
+        observation.phase = Phase::Stale;
+        observation.error = observation
+            .error
+            .clone()
+            .or_else(|| published.error.clone())
+            .or_else(stale_reason);
+    }
+}
+
+/// 过期只读值的固定说明：`Stale` 必须带原因，不能渲染成空的「读取失败：」。
+fn stale_reason() -> Option<String> {
+    Some(format!(
+        "cron/list: {}",
+        crate::i18n::tr("bg-task-cron-stale-reason")
+    ))
 }
 
 impl CronObservation {

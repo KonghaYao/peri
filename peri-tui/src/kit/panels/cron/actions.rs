@@ -48,6 +48,12 @@ fn dispatch_with_client(
         fail(i18n::tr("panel-cron-no-session"));
         return;
     };
+    // 读取失败后保留的只读值不能作为变更依据：任何入口（含底部定位后的面板操作）
+    // 都不得基于过期快照启停或删除。
+    if stale_read_only() {
+        fail(i18n::tr("panel-cron-read-only-action"));
+        return;
+    };
     let ticket = {
         let mut gates = gates.write();
         let gate = gates.entry(id.to_string()).or_default();
@@ -207,6 +213,16 @@ async fn request(
     Ok(())
 }
 
+/// 当前作用域是否只有过期只读列表（读取失败后保留的上次成功值）。
+fn stale_read_only() -> bool {
+    let projection = CRON_PROJECTION.state().read().clone();
+    projection.phase == crate::kit::atoms::CronProjectionPhase::Stale
+        && projection.matches_scope(
+            ACTIVE_SESSION_ID.state().read().as_str(),
+            BRIDGE_RESET_COUNTER.get(),
+        )
+}
+
 fn fail(message: String) {
     tracing::warn!(%message, "cron panel operation unavailable");
     CRON_ACTION_ERROR.set(Some(message));
@@ -225,3 +241,5 @@ use crate::kit::atoms::BRIDGE_RESET_COUNTER;
 use crate::kit::atoms::CRON_ACTION_ERROR;
 
 use crate::kit::atoms::CRON_JOBS;
+
+use crate::kit::atoms::CRON_PROJECTION;

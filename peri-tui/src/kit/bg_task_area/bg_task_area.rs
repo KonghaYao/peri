@@ -19,21 +19,47 @@ use crate::kit::bg_task_click::BgTaskLineHit;
 use crate::kit::cron_format;
 use crate::kit::mouse_router;
 use peri_theme::atoms::THEME_ATOM;
-use peri_tui_components::panel_mouse::AreaTracker;
 use ratatui_kit::crossterm::event::Event;
 use ratatui_kit::crossterm::event::MouseButton;
 use ratatui_kit::crossterm::event::MouseEventKind;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::layout::Direction;
+use ratatui_kit::ratatui::layout::Rect;
 use ratatui_kit::ratatui::style::Color;
 use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
 use ratatui_kit::ratatui::text::Span;
 use ratatui_kit::ratatui::widgets::Paragraph;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
+
+/// 组件最近一次完成绘制的区域（共享句柄）。
+///
+/// [Why 共享句柄而非值拷贝] 组件的 `update` 早于本帧 `draw`：update 期读到的值属于
+/// 上一帧，而事件在最近一帧 draw 之后才分发。把 draw 回填的区域放进共享 cell，事件
+/// 闭包在触发时读取「用户此刻看到的那一帧」的几何，显示与命中不再相差一帧。
+#[derive(Clone)]
+struct LiveArea {
+    cell: Rc<Cell<Option<Rect>>>,
+}
+
+impl LiveArea {
+    fn new() -> Self {
+        Self {
+            cell: Rc::new(Cell::new(None)),
+        }
+    }
+}
+
+impl Hook for LiveArea {
+    fn pre_component_draw(&mut self, drawer: &mut ComponentDrawer) {
+        self.cell.set(Some(drawer.area));
+    }
+}
 
 /// `Instant::duration_since()` 的安全包装。
 /// 当 `earlier > later` 时返回 Duration::ZERO，避免 panic。
@@ -81,37 +107,25 @@ pub fn BgTaskArea(props: &BgTaskAreaProps, mut hooks: Hooks) -> impl Into<AnyEle
     let _heartbeat = hooks.use_atom(&atoms::RENDER_HEARTBEAT);
 
     // [§3.1] 居中带由 AppShell 的 `CenterBand` 包装在 draw 期收窄——与
-    // transcript / composer / 状态栏同宽；`area_rect` 是行命中区域的坐标基准，
+    // transcript / composer / 状态栏同宽；行命中以**最近完成帧**的区域为基准，
     // 行文本按带宽截断/填充（宽度由 props 提供）。
-    let area_tracker = hooks.use_hook(AreaTracker::new);
-    let area_rect = area_tracker.rect;
+    //
+    // [Why 不是 AreaTracker 的值拷贝] 值拷贝在 update 期读到的是上一帧区域，而
+    // 底部区域的高度（因此 y）随计划行数变化：用旧区域 + 当帧行计划会让高度变化帧
+    // 的命中整体错位。事件在最近一帧 draw 之后分发，事件期读取同一份绘制回填值，
+    // 显示与命中共用同一份几何。
+    let live_area = hooks.use_hook(LiveArea::new);
+    let drawn_area = live_area.cell.clone();
+    #[cfg(test)]
+    let probe_area = live_area.cell.clone();
     let line_hits = hooks.use_state(Arc::<Vec<BgTaskLineHit>>::default);
 
     hooks.use_event_handler(EventScope::Global, EventPriority::High, move |event| {
         let Event::Mouse(mouse) = event else {
             return EventResult::Ignored;
         };
-        if mouse.kind != MouseEventKind::Up(MouseButton::Left) {
-            return EventResult::Ignored;
-        }
-        let Some(area) = area_rect else {
-            return EventResult::Ignored;
-        };
         let hits = line_hits.read().clone();
-        let Some(hit) =
-            crate::kit::bg_task_click::hit_test_bg_task_line(&hits, area, mouse.column, mouse.row)
-        else {
-            return EventResult::Ignored;
-        };
-        if !mouse_router::bg_bar_click_allowed(true) {
-            return EventResult::Ignored;
-        }
-        // 动作执行前按稳定身份复核目标：行序变化不影响定位，目标消失则不动新项。
-        let Some(route) = crate::kit::bg_task_click::route_row_target(&hit.target) else {
-            return EventResult::Ignored;
-        };
-        crate::kit::bg_task_click::apply_bg_task_click_route(route);
-        EventResult::Consumed
+        handle_mouse_click(drawn_area.get(), &hits, &mouse)
     });
 
     let entries = display.read().clone();
@@ -156,22 +170,17 @@ pub fn BgTaskArea(props: &BgTaskAreaProps, mut hooks: Hooks) -> impl Into<AnyEle
         .collect();
 
     let height = lines.len() as u16;
-    // 实际占用行数交给上层收紧输入区预算（effect 边界，不在渲染体里写 atom）。
-    hooks.use_effect(
-        move || {
-            if atoms::BG_TASK_AREA_ROWS.get() != height {
-                atoms::BG_TASK_AREA_ROWS.set(height);
-            }
-        },
-        height,
-    );
 
-    if let Some(area) = area_rect {
-        let hits = crate::kit::bg_task_click::build_bg_task_line_hits(area, &plan, &sorted, &jobs);
-        *line_hits.write_no_update() = Arc::new(hits);
-    } else {
-        *line_hits.write_no_update() = Arc::new(Vec::new());
-    }
+    // 热区只存行序与稳定目标；绝对行在事件期按最近完成帧区域推导（见事件处理）。
+    // 首帧尚未绘制时事件闭包拿不到区域，命中自然为空。
+    *line_hits.write_no_update() = Arc::new(crate::kit::bg_task_click::build_bg_task_line_hits(
+        &plan, &sorted, &jobs,
+    ));
+    #[cfg(test)]
+    visit_mounted_area(MountedBottomArea {
+        area: probe_area,
+        hits: line_hits,
+    });
 
     element! {
         View(
@@ -182,6 +191,37 @@ pub fn BgTaskArea(props: &BgTaskAreaProps, mut hooks: Hooks) -> impl Into<AnyEle
             Text(text: Paragraph::new(lines))
         }
     }
+}
+
+/// 底部区域的鼠标左键处理：命中、遮挡、目标复核与路由的唯一链路。
+///
+/// 组件事件闭包只负责取「最近完成帧」的区域与当前热区表；测试可注入同一对照，
+/// 覆盖「鼠标事件 → hit → route → 打开面板/定位」而无需真实 PTY。
+pub(crate) fn handle_mouse_click(
+    area: Option<Rect>,
+    hits: &[BgTaskLineHit],
+    mouse: &ratatui_kit::crossterm::event::MouseEvent,
+) -> EventResult {
+    if mouse.kind != MouseEventKind::Up(MouseButton::Left) {
+        return EventResult::Ignored;
+    }
+    let Some(area) = area else {
+        return EventResult::Ignored;
+    };
+    let Some(hit) =
+        crate::kit::bg_task_click::hit_test_bg_task_line(hits, area, mouse.column, mouse.row)
+    else {
+        return EventResult::Ignored;
+    };
+    if !mouse_router::bg_bar_click_allowed(true) {
+        return EventResult::Ignored;
+    }
+    // 动作执行前按稳定身份复核目标：行序变化不影响定位，目标消失则不动新项。
+    let Some(route) = crate::kit::bg_task_click::route_row_target(&hit.target) else {
+        return EventResult::Ignored;
+    };
+    crate::kit::bg_task_click::apply_bg_task_click_route(route);
+    EventResult::Consumed
 }
 
 /// 渲染计划行/摘要/状态行：`◷ Cron  <body>`，按列宽截断 body。
@@ -473,5 +513,45 @@ pub(super) fn entry_symbol_color(entry: &BgDisplayEntry) -> (&'static str, Color
 #[cfg(test)]
 #[path = "bg_task_area_render_test.rs"]
 mod tests;
+
+/// 测试探针：把最近完成帧的区域与当前热区表交给挂载期访问者。
+///
+/// `State<T>` 没有公开构造 API，热区表只能从真实挂载中取得；区域是共享 cell，
+/// 读到的正是事件期使用的那份绘制回填值。
+#[cfg(test)]
+pub(super) struct MountedBottomArea {
+    pub(super) area: Rc<Cell<Option<Rect>>>,
+    pub(super) hits: State<Arc<Vec<BgTaskLineHit>>>,
+}
+
+#[cfg(test)]
+type ProbeVisitor = Box<dyn FnMut(MountedBottomArea)>;
+
+#[cfg(test)]
+thread_local! {
+    static PROBE: std::cell::RefCell<Option<ProbeVisitor>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 安装挂载期访问者（测试用；每次渲染帧回调一次）。
+#[cfg(test)]
+pub(super) fn install_probe(visitor: ProbeVisitor) {
+    PROBE.with(|slot| *slot.borrow_mut() = Some(visitor));
+}
+
+/// 卸载访问者：断言 panic 也不把句柄泄漏给同线程的后续用例。
+#[cfg(test)]
+pub(super) fn clear_probe() {
+    PROBE.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// 每帧把区域与热区交给测试访问者（不消费）。
+#[cfg(test)]
+pub(super) fn visit_mounted_area(panel: MountedBottomArea) {
+    PROBE.with(|slot| {
+        if let Some(visitor) = slot.borrow_mut().as_mut() {
+            visitor(panel);
+        }
+    });
+}
 
 use crate::kit::atoms::BgDisplayEntry;

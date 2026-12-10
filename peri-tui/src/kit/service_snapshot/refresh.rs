@@ -45,6 +45,29 @@ pub(super) fn mcp_revision() -> u64 {
     MCP_REVISION.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Cron 来源自己的修订号：动作触发的重读在发请求前 bump。
+///
+/// 周期批与本来源重读都在提交门比对它——先开始、后返回的旧结果不能覆盖更新的
+/// 视图；同一作用域内「谁更新」由修订号决定，而不是响应到达顺序。
+pub(super) static CRON_REVISION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn cron_revision() -> u64 {
+    CRON_REVISION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// 最近一次发布 Cron atom 的是按需重读（非 0），而不是周期批。
+///
+/// 周期批的失败可以沿用上次成功值并标为过期；但按需重读刚刚发布的结果不能被
+/// 一次周期失败降级——周期批开始前它就从同一修订号读取过，无法证明自己更新。
+/// 周期批每次发布都会清空本标记，因此它只描述「当前视图由重读发布」。
+pub(super) static CRON_REREAD_PUBLISHED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn cron_reread_published() -> u64 {
+    CRON_REREAD_PUBLISHED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// 快照源——从 `ServiceRegistry` 抽出的可跨 task 共享句柄。
 #[derive(Clone)]
 pub struct SnapshotSource {
@@ -146,6 +169,7 @@ pub(super) async fn tick_once(
     // 期间发生的会话边界会让提交门拒绝整批。
     let bridge_reset = BRIDGE_RESET_COUNTER.get();
     let mcp_revision = mcp_revision();
+    let cron_revision = cron_revision();
     let active_cwd = ACTIVE_EXECUTION_CWD.state().read().clone();
     let cwd = active_cwd.clone().unwrap_or_else(|| src.cwd.clone());
     let scope = THREAD_BROWSER_SCOPE.get();
@@ -215,6 +239,7 @@ pub(super) async fn tick_once(
         page_count,
         bridge_reset,
         mcp_revision,
+        cron_revision,
     };
     let patches = [
         SnapshotPatch::Cwd(cwd),

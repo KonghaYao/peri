@@ -1519,3 +1519,38 @@ use peri_acp_types::event_data::OauthNeeded;
 
 #[path = "tests/status_projection.rs"]
 mod status_projection;
+
+/// footer 只合并「会话不可用」与本来源（mcp/list）的失败：其它来源的错误不在此显示。
+#[test]
+#[serial]
+fn footer_shows_own_source_error_and_session_error_only() {
+    use crate::kit::atoms::MCP_PROJECTION_ERROR;
+    use crate::kit::atoms::PLUGIN_PROJECTION_ERROR;
+    use crate::kit::atoms::SERVICE_PROJECTION_ERROR;
+
+    let previous_session = SERVICE_PROJECTION_ERROR.state().read().clone();
+    let previous_mcp = MCP_PROJECTION_ERROR.state().read().clone();
+    let previous_plugin = PLUGIN_PROJECTION_ERROR.state().read().clone();
+    SERVICE_PROJECTION_ERROR.set(None);
+    MCP_PROJECTION_ERROR.set(Some("mcp/list: boom".into()));
+    PLUGIN_PROJECTION_ERROR.set(Some("plugin/list: other-source".into()));
+
+    let text = buffer_text(&mount_panel_frames(2, |_, _| {}));
+    assert!(
+        text.contains("mcp/list: boom"),
+        "本来源失败必须可见：{text}"
+    );
+    assert!(
+        !text.contains("plugin/list: other-source"),
+        "其它来源失败不得显示在 MCP 面板：{text}"
+    );
+
+    // 会话级不可用优先于本来源失败（它解释的是整组查询的前提）。
+    SERVICE_PROJECTION_ERROR.set(Some("session switching".into()));
+    let text = buffer_text(&mount_panel_frames(2, |_, _| {}));
+    assert!(text.contains("session switching"), "{text}");
+
+    SERVICE_PROJECTION_ERROR.set(previous_session);
+    MCP_PROJECTION_ERROR.set(previous_mcp);
+    PLUGIN_PROJECTION_ERROR.set(previous_plugin);
+}
