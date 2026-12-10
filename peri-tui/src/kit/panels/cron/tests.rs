@@ -645,3 +645,43 @@ use crate::kit::atoms::CRON_LOCATE_JOB_ID;
 use crate::kit::atoms::CRON_PROJECTION;
 
 use crate::kit::atoms::NOTIFICATION;
+
+#[test]
+#[serial]
+fn locating_another_plan_cancels_an_armed_delete() {
+    let _guard = PanelAtomsGuard::install(vec![job(0), job(1)]);
+    mount_panel_frames(2, |frame, panel| {
+        if frame == 0 {
+            *panel.confirm_delete.write() = Some("job0".into());
+            *CRON_LOCATE_JOB_ID.state().write() = Some("job1".into());
+        }
+        if frame == 1 {
+            assert_eq!(*panel.selected.read(), 1);
+            assert_eq!(
+                *panel.confirm_delete.read(),
+                None,
+                "高亮移到另一条计划时不得保留上一条的待确认删除"
+            );
+        }
+    });
+}
+
+#[test]
+#[serial]
+fn locating_the_selected_plan_keeps_an_armed_delete() {
+    let _guard = PanelAtomsGuard::install(vec![job(0), job(1)]);
+    mount_panel_frames(2, |frame, panel| {
+        if frame == 0 {
+            *panel.confirm_delete.write() = Some("job0".into());
+            *CRON_LOCATE_JOB_ID.state().write() = Some("job0".into());
+        }
+        if frame == 1 {
+            assert_eq!(*panel.selected.read(), 0);
+            assert_eq!(
+                *panel.confirm_delete.read(),
+                Some("job0".into()),
+                "定位到已选中的同一条计划不改变确认状态"
+            );
+        }
+    });
+}

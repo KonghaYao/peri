@@ -521,10 +521,12 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     // ── footer ──
     // 本面板只合并「会话不可用」与本来源（plugin/list）的失败；其它服务的错误
-    // 不在这里显示，也不据此判定插件投影失败。
-    let projection_error = projection_error.read();
-    let plugin_error = plugin_error.read();
-    let source_error = projection_error.as_ref().or(plugin_error.as_ref());
+    // 不在这里显示，也不据此判定插件投影失败。只复制必要文本，不跨渲染持有读锁。
+    let projection_error_text = projection_error.read().clone();
+    let plugin_error_text = plugin_error.read().clone();
+    let source_error = projection_error_text
+        .as_ref()
+        .or(plugin_error_text.as_ref());
     let footer_text = if *add_marketplace_active.read() {
         i18n::tr("panel-plugin-marketplace-add-input-footer").to_string()
     } else if let Some(error) = source_error {

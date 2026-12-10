@@ -180,6 +180,18 @@ pub(super) async fn tick_once(
         .metadata
         .refresh(src.client.as_ref(), &session_id, base_metadata)
         .await;
+    // 周期采样失败时采用同作用域最近一次成功发布值，避免回退到更旧的缓存。
+    if slow.services.cron.phase != crate::kit::atoms::CronProjectionPhase::Ready {
+        let published = CRON_PROJECTION.state().read().clone();
+        let published_jobs = CRON_JOBS.state().read().clone();
+        session_services::merge_published_cron(
+            &mut slow.services.cron,
+            &published,
+            &published_jobs,
+            &session_id,
+            bridge_reset,
+        );
+    }
     let cron_jobs = slow.services.cron.jobs.clone();
     let cron_projection = crate::kit::atoms::CronProjection {
         phase: slow.services.cron.phase,
@@ -248,6 +260,10 @@ pub(super) async fn tick_once(
 }
 
 use crate::kit::atoms::ACTIVE_EXECUTION_CWD;
+
+use crate::kit::atoms::CRON_JOBS;
+
+use crate::kit::atoms::CRON_PROJECTION;
 
 use crate::kit::atoms::ACTIVE_SESSION_ID;
 

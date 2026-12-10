@@ -299,6 +299,7 @@ struct CronAtomsGuard {
     projection: CronProjection,
     locate: Option<String>,
     panel: Option<PanelKind>,
+    open_panels: Vec<PanelKind>,
     notification: Option<Notification>,
     action_error: Option<String>,
     session: String,
@@ -312,6 +313,7 @@ impl CronAtomsGuard {
             projection: CRON_PROJECTION.state().read().clone(),
             locate: CRON_LOCATE_JOB_ID.state().read().clone(),
             panel: *ACTIVE_PANEL.state().read(),
+            open_panels: OPEN_PANELS.state().read().clone(),
             notification: NOTIFICATION.state().write().take(),
             action_error: CRON_ACTION_ERROR.state().read().clone(),
             session: ACTIVE_SESSION_ID.state().read().clone(),
@@ -321,6 +323,7 @@ impl CronAtomsGuard {
         CRON_PROJECTION.set(CronProjection::default());
         *CRON_LOCATE_JOB_ID.state().write() = None;
         *ACTIVE_PANEL.state().write() = None;
+        OPEN_PANELS.state().write().clear();
         *NOTIFICATION.state().write() = None;
         CRON_ACTION_ERROR.set(None);
         ACTIVE_SESSION_ID.set("session-cron".into());
@@ -334,6 +337,7 @@ impl Drop for CronAtomsGuard {
         CRON_PROJECTION.set(self.projection.clone());
         *CRON_LOCATE_JOB_ID.state().write() = self.locate.take();
         *ACTIVE_PANEL.state().write() = self.panel.take();
+        *OPEN_PANELS.state().write() = std::mem::take(&mut self.open_panels);
         *NOTIFICATION.state().write() = self.notification.take();
         CRON_ACTION_ERROR.set(self.action_error.take());
         ACTIVE_SESSION_ID.set(std::mem::take(&mut self.session));
@@ -373,6 +377,8 @@ use crate::kit::atoms::CronProjection;
 use crate::kit::atoms::CronProjectionPhase;
 
 use crate::kit::atoms::NOTIFICATION;
+
+use crate::kit::atoms::OPEN_PANELS;
 
 use crate::kit::atoms::Notification;
 

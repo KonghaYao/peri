@@ -92,7 +92,14 @@ pub fn CronPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 };
                 CRON_LOCATE_JOB_ID.set(None);
                 match job_ids.iter().position(|job_id| job_id == &id) {
-                    Some(index) => *selected.write() = index,
+                    Some(index) => {
+                        // 高亮移到另一条计划时撤销待确认删除：否则 Enter 会删掉
+                        // 高亮之外的那一条。定位到已选中项时保留确认状态。
+                        if *selected.read() != index && confirm_delete.read().is_some() {
+                            *confirm_delete.write() = None;
+                        }
+                        *selected.write() = index;
+                    }
                     None => notify_locate_target_missing(&id),
                 }
             }

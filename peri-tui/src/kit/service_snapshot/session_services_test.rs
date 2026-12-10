@@ -317,3 +317,59 @@ async fn plugin_and_mcp_failure_do_not_fail_cron() {
         "plugin and mcp failure do not fail cron: fixture task and request must complete successfully",
     );
 }
+
+#[test]
+fn published_newer_success_wins_over_the_periodic_cache() {
+    let published = crate::kit::atoms::CronProjection {
+        phase: crate::kit::atoms::CronProjectionPhase::Ready,
+        error: None,
+        session_id: "session-a".into(),
+        bridge_reset: 3,
+    };
+    let published_jobs = vec![CronJobSummary {
+        id: "newer".into(),
+        ..Default::default()
+    }];
+    let mut observation = super::CronObservation {
+        phase: super::CronProjectionPhase::Stale,
+        jobs: vec![CronJobSummary {
+            id: "older".into(),
+            ..Default::default()
+        }],
+        error: Some("cron/list: boom".into()),
+    };
+    super::merge_published_cron(
+        &mut observation,
+        &published,
+        &published_jobs,
+        "session-a",
+        3,
+    );
+    assert_eq!(
+        observation.jobs[0].id, "newer",
+        "显示不得回退到更旧的成功列表"
+    );
+    assert_eq!(observation.phase, super::CronProjectionPhase::Stale);
+
+    // 另一个会话实例的发布值不得被采用。
+    let mut other = super::CronObservation {
+        phase: super::CronProjectionPhase::Failed,
+        jobs: Vec::new(),
+        error: Some("cron/list: boom".into()),
+    };
+    super::merge_published_cron(&mut other, &published, &published_jobs, "session-b", 3);
+    assert!(other.jobs.is_empty());
+    assert_eq!(other.phase, super::CronProjectionPhase::Failed);
+
+    // 本轮查询成功时本地值最新，不合并。
+    let mut ready = super::CronObservation {
+        phase: super::CronProjectionPhase::Ready,
+        jobs: vec![CronJobSummary {
+            id: "local".into(),
+            ..Default::default()
+        }],
+        error: None,
+    };
+    super::merge_published_cron(&mut ready, &published, &published_jobs, "session-a", 3);
+    assert_eq!(ready.jobs[0].id, "local");
+}

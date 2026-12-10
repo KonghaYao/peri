@@ -166,6 +166,22 @@ pub fn layout_plan(h: u16) -> HeightPlan {
 pub struct SessionColumnProps {
     /// 高度降级计划（AppShell 由 `layout_plan(term_h)` 推导后传入）。
     pub plan: HeightPlan,
+    /// 底部任务区占用的行数预算。输入区预算必须扣掉它，否则它的队列/预览会把
+    /// transcript 压到 `MIN_TRANSCRIPT_ROWS` 以下。
+    pub bottom_rows: u16,
+}
+
+/// 输入区高度预算：终端高度扣掉状态栏、transcript 下限与底部区域预算。
+///
+/// 底部区域是第三个高度消费者；只扣状态栏会让它的行数与输入区叠加后挤掉
+/// transcript 的最低行数。
+#[must_use]
+pub fn input_height_budget(term_h: u16, status_rows: u16, bottom_rows: u16) -> u16 {
+    term_h.saturating_sub(
+        status_rows
+            .saturating_add(MIN_TRANSCRIPT_ROWS)
+            .saturating_add(bottom_rows),
+    )
 }
 
 #[component]
@@ -192,7 +208,7 @@ pub fn SessionColumn(
     // ≥3 行优先于 composer > status；40×8 + 队列场景 transcript 不再被挤到
     // 2 行）。预算低于 composer 最低需求时 InputArea 保 composer（优雅降级）。
     let input_max_height =
-        term_h.saturating_sub(props.plan.status_bar.height() + MIN_TRANSCRIPT_ROWS);
+        input_height_budget(term_h, props.plan.status_bar.height(), props.bottom_rows);
 
     element!(
         View(
@@ -230,6 +246,14 @@ pub fn SessionColumn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_budget_reserves_transcript_below_the_bottom_area() {
+        // 24 行终端：状态栏 4 + 底部预算 14 → 输入区只剩 3 行，transcript 下限仍在。
+        assert_eq!(super::input_height_budget(24, 4, 14), 3);
+        assert_eq!(super::input_height_budget(24, 4, 0), 17);
+        assert_eq!(super::input_height_budget(4, 0, 14), 0);
+    }
     use ratatui_kit::ratatui::style::Style;
     use ratatui_kit::test_util::render_frame;
     use std::sync::{Arc, Mutex};

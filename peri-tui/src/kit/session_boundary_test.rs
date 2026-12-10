@@ -265,6 +265,11 @@ fn session_boundary_withdraws_cron_plans_and_locate_requests() {
         "新会话在取得首个成功快照前只能是读取中"
     );
     assert!(projection.error.is_none());
+    assert_eq!(
+        projection.session_id, "new-session",
+        "边界后的读取阶段必须带上新会话作用域"
+    );
+    assert_eq!(projection.bridge_reset, atoms::BRIDGE_RESET_COUNTER.get());
     assert_eq!(*atoms::CRON_LOCATE_JOB_ID.state().read(), None);
 
     super::project_session_boundary(None);

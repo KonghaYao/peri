@@ -31,13 +31,17 @@ fn project_session_boundary_inner(target_session_id: Option<&str>, retire_histor
     // 定位请求与操作错误都不得跨实例残留。新实例的资格查询由周期采样重新发起，
     // 这里同步撤下旧值，避免边界后仍展示上一实例的计划。
     atoms::CRON_JOBS.state().write().clear();
+    let target_session = target_session_id.unwrap_or_default().to_string();
+    let phase = if target_session.is_empty() {
+        atoms::CronProjectionPhase::Unavailable
+    } else {
+        atoms::CronProjectionPhase::Loading
+    };
     atoms::CRON_PROJECTION.set(atoms::CronProjection {
-        phase: if target_session_id.is_some_and(|target| !target.is_empty()) {
-            atoms::CronProjectionPhase::Loading
-        } else {
-            atoms::CronProjectionPhase::Unavailable
-        },
-        ..Default::default()
+        phase,
+        error: None,
+        session_id: target_session,
+        bridge_reset: atoms::BRIDGE_RESET_COUNTER.get(),
     });
     *atoms::CRON_LOCATE_JOB_ID.state().write() = None;
     atoms::CRON_ACTION_ERROR.set(None);

@@ -205,6 +205,9 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // [§3.1] 状态栏与后台任务栏同属 transcript 居中带——在 draw 期收窄，
     // 与 SessionColumn 内的消息区 / 输入区逐列对齐。
     let grid = GridSpec::grid_for(term_w);
+    // 底部任务区的高度预算同时约束输入区：消息、输入与底部行共享终端高度。
+    let bottom_rows =
+        crate::kit::bg_task_area::rows::bottom_area_budget(term_h, plan.status_bar.height());
 
     if wizard_active {
         element! {
@@ -246,7 +249,7 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         width: Constraint::Fill(1),
                         height: Constraint::Fill(1),
                     ) {
-                        SessionColumn(plan: plan)
+                        SessionColumn(plan: plan, bottom_rows: bottom_rows)
                         CenterBand(grid: grid) {
                             StatusBar(
                                 hide_hints: matches!(plan.status_bar, crate::kit::layout::StatusBarMode::Row1Only),
@@ -256,10 +259,7 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         CenterBand(grid: grid) {
                             BgTaskArea(
                                 max_width: grid.line_width() as usize,
-                                max_height: crate::kit::bg_task_area::rows::bottom_area_budget(
-                                    term_h,
-                                    plan.status_bar.height(),
-                                ),
+                                max_height: bottom_rows,
                             )
                         }
                     }

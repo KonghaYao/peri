@@ -362,10 +362,14 @@ pub fn McpPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         );
     }
 
-    // 本面板只合并「会话不可用」与本来源（mcp/list）的失败。
-    let projection_error = projection_error.read();
-    let mcp_projection_error = mcp_projection_error.read();
-    if let Some(error) = projection_error.as_ref().or(mcp_projection_error.as_ref()) {
+    // 本面板只合并「会话不可用」与本来源（mcp/list）的失败。只复制必要文本，
+    // 不跨渲染持有读锁。
+    let projection_error_text = projection_error.read().clone();
+    let mcp_projection_error_text = mcp_projection_error.read().clone();
+    if let Some(error) = projection_error_text
+        .as_ref()
+        .or(mcp_projection_error_text.as_ref())
+    {
         footer.push(Line::styled(
             error.clone(),
             Style::new().fg(theme_def.read().semantic.status.warning),

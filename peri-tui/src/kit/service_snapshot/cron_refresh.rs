@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::acp_client::AcpTuiClient;
+use crate::kit::atoms::CronJobSummary;
 use crate::kit::atoms::CronProjection;
 use crate::kit::atoms::CronProjectionPhase;
 
@@ -38,35 +39,22 @@ pub(crate) async fn refresh_cron_projection(
         bridge_reset,
         mcp_revision: super::mcp_revision(),
     };
-    let value = peri_time::timeout(
+    let outcome = peri_time::timeout(
         Duration::from_secs(10),
         client.send_session_request(identity, "cron/list", json!({"sessionId": identity.0})),
     )
     .await
     .map_err(|_| {
         peri_acp::transport::types::AcpError::new(-32603, "Cron projection refresh timed out")
-    })??;
-    let (phase, error, jobs) = match super::session_services::decode_cron(value) {
-        Ok(jobs) => (CronProjectionPhase::Ready, None, jobs),
-        Err(error) => {
-            let previous = CRON_PROJECTION.state().read().clone();
-            let readable =
-                previous.matches_scope(&identity.0, bridge_reset) && previous.has_readable_jobs();
-            let jobs = if readable {
-                CRON_JOBS.state().read().clone()
-            } else {
-                Vec::new()
-            };
-            (
-                if readable {
-                    CronProjectionPhase::Stale
-                } else {
-                    CronProjectionPhase::Failed
-                },
-                Some(format!("cron/list: {error}")),
-                jobs,
-            )
-        }
+    })
+    .and_then(|result| result);
+    // 传输/超时与解码失败一样必须落到失败发布：重试没有可见结果就等于没有重试。
+    let (phase, error, jobs) = match &outcome {
+        Ok(value) => match super::session_services::decode_cron(value.clone()) {
+            Ok(jobs) => (CronProjectionPhase::Ready, None, jobs),
+            Err(error) => failure_state(&identity.0, bridge_reset, format!("cron/list: {error}")),
+        },
+        Err(error) => failure_state(&identity.0, bridge_reset, format!("cron/list: {error}")),
     };
     let cron = CronProjection {
         phase,
@@ -74,12 +62,32 @@ pub(crate) async fn refresh_cron_projection(
         session_id: identity.0.clone(),
         bridge_reset,
     };
-    Ok(commit::publish_cron_projection(
-        Some(client),
-        &expected,
-        cron,
-        jobs,
-    ))
+    let published = commit::publish_cron_projection(Some(client), &expected, cron, jobs);
+    match outcome {
+        Ok(_) => Ok(published),
+        Err(error) => Err(error),
+    }
+}
+
+/// 失败发布：同作用域已有可读值时保留为标记过期的只读值，否则标记读取失败。
+fn failure_state(
+    session_id: &str,
+    bridge_reset: u64,
+    detail: String,
+) -> (CronProjectionPhase, Option<String>, Vec<CronJobSummary>) {
+    let previous = CRON_PROJECTION.state().read().clone();
+    let readable = previous.matches_scope(session_id, bridge_reset) && previous.has_readable_jobs();
+    let jobs = if readable {
+        CRON_JOBS.state().read().clone()
+    } else {
+        Vec::new()
+    };
+    let phase = if readable {
+        CronProjectionPhase::Stale
+    } else {
+        CronProjectionPhase::Failed
+    };
+    (phase, Some(detail), jobs)
 }
 
 /// 用户主动重试：按当前客户端身份发起一次重读；没有可证明的会话实例时什么都不做。

@@ -272,6 +272,30 @@ pub(super) async fn query(
     errors
 }
 
+/// 周期采样失败时，优先采用同作用域最近一次成功发布值。
+///
+/// 按需重读（`refresh_cron_projection`）成功后写的是 atom，周期采样缓存仍是旧值；
+/// 若直接按旧缓存发布「过期只读值」，界面会回退到更旧的列表。已发布快照为
+/// `Ready` 时它必然是最新成功值，采用它并降级为 `Stale`。
+pub(super) fn merge_published_cron(
+    observation: &mut CronObservation,
+    published: &crate::kit::atoms::CronProjection,
+    published_jobs: &[CronJobSummary],
+    session_id: &str,
+    bridge_reset: u64,
+) {
+    if observation.phase == CronProjectionPhase::Ready {
+        return;
+    }
+    if published.phase != CronProjectionPhase::Ready
+        || !published.matches_scope(session_id, bridge_reset)
+    {
+        return;
+    }
+    observation.jobs = published_jobs.to_vec();
+    observation.phase = CronProjectionPhase::Stale;
+}
+
 impl CronObservation {
     /// 本次失败前是否已有同一实例的成功列表（决定保留只读值还是直接报失败）。
     fn has_success_value(&self) -> bool {
