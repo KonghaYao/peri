@@ -1,15 +1,15 @@
 # Coordinator 模式与 Kanban 三层任务模型
 
-> 状态：已批准目标设计；状态栏 Coordinator 标签已实现。适用于工作区级任务协调；不覆盖跨工作区聚合、在途执行恢复与 Workflow 调度。
+> 状态：已批准目标设计；状态栏 Coordinator 标签已实现。适用于工作区级任务协调；覆盖工具面例外（ToolSearch / Monitor / Workflow / Goal），不覆盖跨工作区聚合与在途执行恢复。
 
-Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUserQuestion`，以及只读的 skill 指令工具 `SkillTool` / `DiscoverSkillsTool`；`Kanban` 是工作区唯一的 goal → task → item 持久看板。`coordinator-v1` 开启且 `kanban` 能力可用时，新会话在发布时默认进入该模式；模型不能自行开关。执行由 `Agent` 子任务承担，完成由独立 verifier 判定，coordinator 只维护看板状态。
+Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUserQuestion`，以及只读的 skill 指令工具 `SkillTool` / `DiscoverSkillsTool`；`ToolSearch` / `ToolInvoke` 作为受限入口保留，只暴露能力开启的 Monitor、Workflow 与会话 `goal`。`Kanban` 是工作区唯一的 goal → task → item 持久看板。`coordinator-v1` 开启且 `kanban` 能力可用时，新会话在发布时默认进入该模式；模型不能自行开关。执行由 `Agent` 子任务承担，完成由独立 verifier 判定，coordinator 只维护看板状态；Monitor / Workflow 是辅助观察与编排路径，不能替代执行分派或验收。
 
 ## 1. 目标与边界
 
 **目标**
 
 1. 让 coordinator 用一个持久、可审计的三级任务板管理工作区级目标。
-2. 用用户控制的模式切换把 coordinator 的工具面收缩到三个工具。
+2. 用用户控制的模式切换把 coordinator 的工具面收缩到 direct 核心工具与受限 deferred 入口。
 3. 把任务构建、标注、分派、验收串成一条可重放的流程。
 4. 让 TUI 能看到工作区看板，而不是 turn 级的扁平 todo。
 
@@ -17,8 +17,8 @@ Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUse
 
 1. 不做跨工作区聚合、跨 goal 依赖、分布式锁或自动合并。
 2. 不恢复在途 turn、不重建后台任务、不把看板变成执行 journal。
-3. 不使用 Workflow 作为 coordinator 的执行器；第一版只分派 `Agent`。
-4. 不把 kanban goal 并入现有会话 Goal 状态机。
+3. Workflow 不是默认执行器，是可选的编排路径；不能替代独立 verifier 与看板记录。
+4. kanban goal 与会话 Goal 不自动同步；`goal` 只表达续跑/阻塞意图，不参与看板调度。
 5. 不自动迁移已有的 TodoWrite 列表。
 
 ## 2. 责任与执行路径
@@ -26,7 +26,11 @@ Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUse
 | 组件 | 责任 | 不负责 |
 | --- | --- | --- |
 | 用户 / TUI | 查看看板与模式状态；取消后台任务 | 不直接编辑看板、不切换模式 |
-| CoordinatorMiddleware | 持有会话级模式状态；过滤工具视图；注入提示词；替换 Agent 描述 | 不读文件、不执行任务 |
+| CoordinatorMiddleware | 持有会话级模式状态；按单一授权谓词过滤 direct 与允许的 deferred；注入提示词；替换 Agent 描述 | 不读文件、不执行任务 |
+| `ToolSearch` / `ToolInvoke` | 在 Coordinator 下按同一 allowlist 发现与代理调用允许的 deferred 工具 | 不扩大白名单；不绕过审批 |
+| Monitor（v5 能力 `monitor`） | 启动、读取、停止、枚举会话内受监控命令；输出作为观察证据 | 不执行实现工作；输出不是验收结论 |
+| Workflow（v5 能力 `workflow`） | 启动与查询后台 Agent 编排；`WorkflowKill` 终止运行 | 不替代 executor / verifier；不是看板状态权威 |
+| `goal`（GoalMiddleware） | 记录当前会话的续跑/阻塞意图 | 不与 kanban goal 同步、不写看板 |
 | `mcp-packages/kanban`（v5 能力 `kanban`） | 解析、校验、读写 goal/task/item；生成 id；提供 `Kanban` 工具与 `kanban://` 只读资源 | 不分派、不验收；不负责会话能力开关 |
 | Agent 工具 | 分派 executor 或 verifier；返回后台回执 | 不决定任务状态 |
 | Executor | 执行 task，回传改动、命令与证据 | 不自判完成 |
@@ -60,7 +64,7 @@ flowchart LR
 | Goal | 工作区级调度目标；一个文件 | 持久，直到取消 |
 | Task | 可独立分派、独立验收的工作单元 | 持久 |
 | Item | task 内的验收检查项；不是分派单元 | 持久 |
-| Coordinator 模式 | 当前会话是否收窄到三个工具 | 会话内、内存、重启重置 |
+| Coordinator 模式 | 当前会话是否收窄到 direct 核心工具与受限 deferred | 会话内、内存、重启重置 |
 | 会话 Goal | 现有 Goal 工具的当前执行意图 | 会话内、内存 |
 
 **Goal 状态**
@@ -233,8 +237,20 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 | `ReadContextArchive` | 归档恢复的只读例外；仅在目录中存在时保留，不提供文件或执行能力 |
 | `SkillTool` | 按名加载 skill 正文；只提供指令，不授予执行能力 |
 | `DiscoverSkillsTool` | 发现可用 skill；只提供指令，不授予执行能力 |
+| `ToolSearch` / `ToolInvoke` | 受限发现与调用入口；只解析下方允许的 deferred 工具 |
+| `monitor_start` / `monitor_read` / `monitor_stop` / `monitor_list` | `monitor` 能力开启且能力工具存在时经 ToolSearch 暴露；用于观察受控命令 |
+| `Workflow` / `WorkflowStatus` / `WorkflowKill` | `workflow` 能力开启时经 ToolSearch 暴露；其余 workflow 工具 `model_visible=false`，不可见不可调 |
+| `goal` | `GoalMiddleware` 开启时经 ToolSearch 暴露；表达会话续跑/阻塞意图 |
 
-其他工具全部隐藏，包括 `TodoWrite`、`Read`/`Write`/`Bash`、`ToolSearch`/`ToolInvoke`、`Workflow`、`Goal`、`AgentResult`。deferred 索引为空。skill 正文描述的工作仍必须作为 `Agent` 任务分派并由独立 verifier 判定，coordinator 不因加载 skill 获得文件、终端或执行权限。
+其他工具全部隐藏且不可调用，包括 `TodoWrite`、`Read`/`Write`/`Edit`/`Glob`/`Grep`/`Bash`、`AgentResult`、Cron、Web、Artifact、Credentials 与外部 MCP。skill 正文描述的工作仍必须作为 `Agent` 任务分派并由独立 verifier 判定，coordinator 不因加载 skill 获得文件、终端或执行权限。
+
+**ToolSearch 例外**
+
+1. Coordinator 不再抑制 ToolSearch；改为注入同一个授权谓词 `coordinator_tool_allowed`。
+2. 谓词同时约束三层：Coordinator 最终工具视图；ToolSearch 的 direct 声明与 deferred 索引；`ToolInvoke` / `ExecuteExtraTool::invoke` 的最终目标。
+3. deferred 只按能力身份放行 `monitor` 与 `workflow`，并要求可信 `builtin_mcp_instance`；外部 MCP 即使提供同名 `monitor_start` / `WorkflowStatus` 也不进入。`goal` 按工具名放行。
+4. 模型即使猜中 `mcp__peri__cron_*`、`Bash` 等名称，也会在索引、resolver map 与最终目标校验处被拒绝；执行前不会触发审批或工具调用。
+5. 能力关闭时对应工具在目录中不存在，谓词不会凭空合成；直接白名单不得扩展到文件、终端、Todo 或外部 MCP 工具。
 
 **装配与模块归属**
 
@@ -249,10 +265,10 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 
 1. Kanban 不再有链槽：v5 能力表声明 `kanban`，由 builtin MCP bridge 提供 direct `Kanban` 工具与 `kanban://` 资源；只有 `ChainSlot::Coordinator` 保留在链末，确保过滤的是所有 middleware 贡献后的最终工具视图。
 2. `coordinator-v1` 冻结值决定新会话是否激活 Coordinator 与 kanban 能力；能力关闭集（含依赖闭包）优先于 flag。
-3. 开启且能力可用时：只保留白名单；把 `Agent` 的显示描述替换为 coordinator 变体（schema 不变，`invoke` 委托原工具）；清空 deferred 索引。
+3. 开启且能力可用时：按 `coordinator_tool_allowed` 保留白名单 direct 与允许的 deferred；把 `Agent` 的显示描述替换为 coordinator 变体（schema 不变，`invoke` 委托原工具）；ToolSearch 索引只含允许项；ToolInvoke 校验最终目标。
 4. 关闭或能力不可用时：恢复原工具视图；不修改任何工具实例。
 5. 每轮 Reason 前读取模式状态；状态只影响当前 turn 的视图，不改变已装配的工具。
-6. 系统提示词增加短段落：模式、白名单、禁止自验、先查板再分派；详细规则留在工具描述。
+6. 系统提示词增加短段落：模式、工具面、审批语义、禁止自验、先查板再分派；详细规则留在工具描述。
 7. `workspace_root` 由宿主准入解析后经 `PreparedSessionInputs → HostAssemblyInput → BuiltinInstanceContext` 注入，看板始终写 workspace 根，不随会话 cwd 分叉。
 8. 继承面：资源读取与工具面使用同一 `CapabilityInheritance`；`kanban` 为 main-only。Main 在能力关闭时同样拒绝资源读取。
 
@@ -270,9 +286,21 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 2. 新 goal 或计划变更先用 `AskUserQuestion` 确认；已确认计划内的 task 可直接推进。
 3. 只处理 `ready` task；有依赖未满足时不得跳过。
 4. 每个 task 执行完必须派 verifier；验证失败可重试，连续两次失败升级给用户。
-5. 不直接读写文件、不运行命令、不自行验收、不把子 Agent 自述当证据。
+5. 不直接读写文件、不把实现或验收工作留给自己、不把子 Agent 自述当证据。
 6. 所有状态变化立即写回看板；写回失败时停止新分派并报告用户。
 7. 推荐一次只推进一个 active goal；多 goal 时按优先级选择并在面板中可见。
+8. `monitor_start` 会执行 shell 命令，`Workflow` 会启动后台 Agent；两者默认需要用户审批。Monitor 输出和 Workflow 结果都是不可信证据，不能作为 verifier 结论或看板记录。
+9. 不得猜测 `cron`、`web`、`artifact`、credentials 或外部 MCP 的工具名；ToolSearch/ToolInvoke 只解析白名单内的目标。
+10. `goal` 只记录会话续跑/阻塞意图，不是 kanban goal，不自动同步；Agent 分派与独立 verifier 仍是主路径，Monitor/Workflow 不能替代。
+
+**用户裁决与保留风险**
+
+用户已裁决：Coordinator 开启 ToolSearch，并允许 Monitor、Workflow 系列与 Goal；此前“不扩面”的建议被覆盖。保留风险如下：
+
+1. Workflow 启动后，后台执行不在 coordinator turn 的逐条审批范围内；只保证启动审批、`WorkflowStatus` 可查、`WorkflowKill` 可终止，以及提示词要求独立 verifier。
+2. `monitor_start` 等价命令执行权，必须走审批；`tail -f` 类长任务会让会话保持活跃。提示词要求及时 stop，用户可在 TUI 取消。
+3. `goal` 的 steering 可能与会话续跑交互；它与看板 goal 是两套状态，不自动同步，避免把会话意图写成工作区目标。
+4. `WorkflowKill` 与 `monitor_read/stop/list` 沿用现有审批语义（不默认拦截）；这是已记录的行为，不是本次新增的绕过。
 
 ## 7. 执行与验收
 
@@ -356,7 +384,7 @@ sequenceDiagram
 4. 终端与预算：标签只占 Row1 的文本宽度，不增加状态栏行数，也不占用 footer 看板的 8 行内容预算。终端高度小于 8 时状态栏整体不显示，标签随之不可见；这是既有布局限制，不用浮层补救。
 5. 主题与无色模式：颜色只取主题 token，不硬编码；NO_COLOR 下颜色被根级剥离，标签文本仍然可见。
 6. 文案：经 i18n 提供，`peri-tui/locales/en/main.ftl` 与 `zh-CN/main.ftl` 同时登记；模式名在两种语言中都显示 `Coordinator`。Row1 已订阅 `LANG_VERSION`，语言切换后标签随之刷新。
-7. 缓存取舍：模式开关只写 `COORDINATOR_ACTIVE`，在下一个 Reason 边界生效。激活时工具视图收缩到 5–6 个白名单工具（`ReadContextArchive` 视目录存在与否），`Agent` 描述被 coordinator 变体替换；工具定义位于请求缓存前缀前部，工具段一变，其后前缀失配。静态 system 段由 `combine_system_prompt_with_dynamic` 边界保护，coordinator 指令位于动态尾部。关闭后工具视图恢复为完整工具集，未过期的旧缓存可能重新命中。供应商侧 TTL（Anthropic ephemeral、OpenAI best-effort）属外部行为，仓库只编码 ephemeral 标记，不承诺实际时长。
+7. 缓存取舍：模式开关只写 `COORDINATOR_ACTIVE`，在下一个 Reason 边界生效。激活时工具视图收缩到 8 个 direct 白名单工具（含 `ToolSearch` / `ToolInvoke`；`ReadContextArchive` 视目录存在与否）与允许的 deferred 工具，`Agent` 描述被 coordinator 变体替换；工具定义位于请求缓存前缀前部，工具段一变，其后前缀失配。静态 system 段由 `combine_system_prompt_with_dynamic` 边界保护，coordinator 指令位于动态尾部。关闭后工具视图恢复为完整工具集，未过期的旧缓存可能重新命中。供应商侧 TTL（Anthropic ephemeral、OpenAI best-effort）属外部行为，仓库只编码 ephemeral 标记，不承诺实际时长。
 8. 不优化决定：mid-turn RPC 切换当前不可达——`prompt_lock` 串行化命令执行，execute-command 不注入模式；工具集每个 Reason 边界重建。`coordinator-v1` 是 beta flag，决定新会话是否激活，不是用户运行中的模式切换；单次前缀重建的成本低于维护双前缀或延迟生效的复杂度，因此本次不为切换缓存做优化。若未来引入运行中切换，另立设计。
 9. 被拒方案：
    1. 常驻动画或闪烁：增加渲染成本，受 REDUCED_MOTION 约束，且不增加信息量。
@@ -395,6 +423,10 @@ sequenceDiagram
 3. 错误日志记录动作、路径、错误类型；不记录 task 正文或子 Agent 敏感内容。
 4. 观测字段：goal id、task id、状态、task 计数、revision；不把看板当执行账本。
 5. 每次写入更新 goal 的 `updated`；快照带 revision，TUI 据此去重。
+6. Monitor 输出是命令输出，不是可信结论；不得写进看板当作验收证据，也不能替代 verifier。
+7. Workflow 启动需要审批；后台子链不继承 Coordinator 的 root resolver，Coordinator filter 只作用于主视图与入口，不误伤子 Agent / Workflow 的默认工具面。
+8. 猜测未授权工具名不会产生审批或执行：ToolSearch 索引、ToolInvoke resolver map 与 `ExecuteExtraTool::invoke` 三处均拒绝。
+9. Monitor / Workflow 的 owner 隔离、取消与不可信标记沿用现有 MCP bridge 语义，本次不降级；长任务占用会话按已知限制处理。
 
 ## 12. 验证位置
 
@@ -412,11 +444,12 @@ sequenceDiagram
 1. Store/parser：往返、未知字段、重复 id、悬空依赖、依赖环、CRLF、空 Notes、原子写失败。
 2. 状态机：三级迁移、验收门槛、dispatch 引用、goal 完成/取消、paused 阻断、重试。
 3. 工具：每个 action、错误码、summary/full 视图、ready_candidates、stale_dispatch。
-4. Middleware：模式激活、白名单、deferred 清空、Agent 描述替换、提示词段落、退出恢复。
+4. Middleware：模式激活、direct 白名单、允许的 deferred 保留、Agent 描述替换、提示词段落、退出恢复；ToolSearch direct 声明 / deferred 索引 / ToolInvoke 最终目标三层过滤。
 5. 会话发布：beta 开启且能力可用时激活、显式关闭能力不激活、`CoordinatorMode` 事件覆盖 new/fork/load/resume。
 6. ACP：`kanban/snapshot` 作用域、flag 门控与错误载荷；`peri/kanban`/`peri/coordinator` 事件后续补。
 7. TUI：快照解码、goal 树渲染、loading/空/错/disabled/重试、旧 footer 不并行、双语文案。
 8. 集成：执行 → verifying → 验证 PASS/FAIL → done/failed/retry；依赖推进；重启 stale；双会话共享看板。
+9. 工具面例外：允许项可见可调；Cron/Web/Artifact/Credentials/文件终端工具/外部 MCP 不可见且 ToolInvoke 拒绝；能力关闭时不可见；direct 白名单不扩大；提示词包含 Monitor/Workflow/Goal 与审批语义，不含“run commands”绝对禁令。
 
 验证入口：
 
@@ -447,12 +480,15 @@ sequenceDiagram
 
 1. coordinator 模式不持久；重启后按会话冻结的 `coordinator-v1` 值重新激活。
 2. `task_id` 是提示词约定，无运行时强制；Kanban 只能强制自身字段与状态迁移。
-3. 第一版只分派 Agent，不支持 Workflow；跨 goal 依赖不支持。
-4. 没有 coordinator 取消工具；运行中任务由用户在 TUI 取消。
+3. Workflow 是可选的编排路径，不是看板状态权威；后台执行不进入 coordinator turn 的逐条审批，启动后仍需独立 verifier 核对结果。跨 goal 依赖不支持。
+4. 没有 coordinator 取消工具；运行中任务由用户在 TUI 取消，`WorkflowKill` 只能终止 workflow run。
 5. 同一宿主内由共享锁串行化写入；跨进程仍是 last-write-wins，不提供合并、租约或冲突提示。
 6. `.peri/kanban/` 的版本控制状态取决于工作区自身 `.gitignore`；本仓库忽略 `.peri/*`，其他工作区需自行配置。跨机器共享需要另定路径与同步方式。
 7. 看板文件过大时的面板性能与上下文预算未验证；`get_goal` 默认 summary 控制上下文。
 8. 首个实现用 2s 快照轮询，不发送 `peri/kanban` 事件；跨会话打开时取快照，事件通知是后续目标。
 9. 看板只在宿主本地 workspace 提供；远端、Vault 与 bare 会话在冻结期显式关闭 `kanban`，不把宿主路径当远端看板根。
+10. `ToolSearchIndex` 是 host 级缓存；模型实际使用的是每 turn 的 `request_index`。本次不重构 per-session 索引，诊断时不要把控制面缓存当作另一会话的模型面。
+11. Monitor 生命周期跟随会话与后台任务；`tail -f` 类长任务会让会话保持活跃，需要提示 stop 或由用户在 TUI 取消。
+12. `WorkflowKill` 与 `monitor_read` / `monitor_stop` / `monitor_list` 不默认审批；这是现有语义，写进提示词与安全章节以便审计。
 
 [返回 20 工具发现与调用](20-tool-system.md) · [设计目录](README.md)

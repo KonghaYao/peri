@@ -66,10 +66,14 @@ fn test_tool_name_is_tool_search_with_legacy_alias() {
 }
 
 #[test]
-fn test_description_uses_real_deferred_examples() {
+fn test_description_uses_neutral_deferred_examples() {
     let tool = SearchExtraTools::new(build_test_index());
     let description = tool.description();
-    assert!(description.contains("select:mcp__peri__cron_list,mcp__peri__cron_remove"));
+    assert!(description.contains("select:<tool_name>,<tool_name>"));
+    assert!(
+        !description.contains("cron"),
+        "模型可见示例不得点名未授权能力: {description}"
+    );
     assert!(!description.contains("CronCreate"));
     assert!(!description.contains("Snip"));
     assert!(description.contains("`results` is an empty array when nothing matches"));

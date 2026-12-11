@@ -305,7 +305,9 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                 }
                 // ToolSearch 中间件
                 ChainSlot::ToolSearch => {
-                    let coordinator_mode = Arc::clone(&ctx.coordinator_mode);
+                    let mode_for_active = Arc::clone(&ctx.coordinator_mode);
+                    let allowed: Arc<dyn Fn(&dyn BaseTool) -> bool + Send + Sync> =
+                        Arc::new(crate::coordinator::coordinator_tool_allowed);
                     chain.add(Box::new(
                         ToolSearchMiddleware::new(
                             Arc::clone(
@@ -315,7 +317,7 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                             ),
                             Arc::clone(shared_tools),
                         )
-                        .with_suppressed(Arc::new(move || coordinator_mode.is_active())),
+                        .with_face(Arc::new(move || mode_for_active.is_active()), allowed),
                     ));
                 }
                 // ── 第七组：Goal（辅助诊断） ──

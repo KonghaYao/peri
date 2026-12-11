@@ -23,6 +23,7 @@ use super::core_tools::{EXECUTE_EXTRA_TOOL_NAME, TOOL_INVOKE_NAME};
 
 pub struct ExecuteExtraToolResolver {
     direct: DirectToolInvocationResolver,
+    target_filter: Option<Arc<dyn Fn(&dyn BaseTool) -> bool + Send + Sync>>,
 }
 
 impl Debug for ExecuteExtraToolResolver {
@@ -37,6 +38,20 @@ impl Default for ExecuteExtraToolResolver {
     fn default() -> Self {
         Self {
             direct: DirectToolInvocationResolver,
+            target_filter: None,
+        }
+    }
+}
+
+impl ExecuteExtraToolResolver {
+    /// 构造带最终目标过滤的 resolver；`None` 与 `default()` 等价。
+    #[must_use]
+    pub fn with_target_filter(
+        filter: Option<Arc<dyn Fn(&dyn BaseTool) -> bool + Send + Sync>>,
+    ) -> Self {
+        Self {
+            direct: DirectToolInvocationResolver,
+            target_filter: filter,
         }
     }
 }
@@ -45,6 +60,7 @@ fn resolve_extra_tool_target(
     input: &Value,
     tools: &BTreeMap<String, Arc<dyn BaseTool>>,
     outer_name: &str,
+    target_filter: Option<&(dyn Fn(&dyn BaseTool) -> bool + Send + Sync)>,
 ) -> AgentResult<(Arc<dyn BaseTool>, Value)> {
     let call =
         core_tools::parse_proxy_call(input).map_err(|reason| AgentError::ToolExecutionFailed {
@@ -60,6 +76,17 @@ fn resolve_extra_tool_target(
             tool: outer_name.to_string(),
             reason: "ToolInvoke cannot target the host proxy tool itself".to_string(),
         });
+    }
+    if let Some(filter) = target_filter {
+        if !filter(target.as_ref()) {
+            return Err(AgentError::ToolExecutionFailed {
+                tool: outer_name.to_string(),
+                reason: format!(
+                    "tool '{}' is not available in the current session mode",
+                    target.name()
+                ),
+            });
+        }
     }
     let normalized = peri_agent::tools::normalize_params(call.arguments, Some(target.as_ref()));
     Ok((target, normalized))
@@ -80,8 +107,12 @@ impl ToolInvocationResolver for ExecuteExtraToolResolver {
             return Ok(outer);
         }
 
-        let (target, normalized) =
-            resolve_extra_tool_target(&raw_call.input, tools, &raw_call.name)?;
+        let (target, normalized) = resolve_extra_tool_target(
+            &raw_call.input,
+            tools,
+            &raw_call.name,
+            self.target_filter.as_deref(),
+        )?;
         tools::bind_target_invocation(
             raw_call,
             target,
@@ -100,6 +131,8 @@ pub struct ExecuteExtraTool {
     shared_tools: Arc<RwLock<BTreeMap<String, Arc<dyn BaseTool>>>>,
     /// description 基于当前 session 的实际 direct tool 集合构造。
     description: String,
+    /// 最终目标授权；模式激活时拒绝未授权目标，覆盖内部 map 直调路径。
+    target_filter: Option<Arc<dyn Fn(&dyn BaseTool) -> bool + Send + Sync>>,
 }
 
 impl Debug for ExecuteExtraTool {
@@ -129,7 +162,18 @@ impl ExecuteExtraTool {
         Self {
             shared_tools,
             description,
+            target_filter: None,
         }
+    }
+
+    /// 注入最终目标授权；`None` 与默认构造等价。
+    #[must_use]
+    pub fn with_target_filter(
+        mut self,
+        filter: Option<Arc<dyn Fn(&dyn BaseTool) -> bool + Send + Sync>>,
+    ) -> Self {
+        self.target_filter = filter;
+        self
     }
 }
 
@@ -174,7 +218,7 @@ impl BaseTool for ExecuteExtraTool {
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "Exact name, case variant, or declared alias of a registered tool in the current session catalog (for example mcp__peri__cron_list)"
+                    "description": "Exact name, case variant, or declared alias of a registered tool in the current session catalog (for example the name returned by ToolSearch)"
                 },
                 "arguments": {
                     "type": "object",
@@ -192,7 +236,7 @@ impl BaseTool for ExecuteExtraTool {
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let (tool, params) = {
             let tools = self.shared_tools.read();
-            resolve_extra_tool_target(&input, &tools, self.name())
+            resolve_extra_tool_target(&input, &tools, self.name(), self.target_filter.as_deref())
                 .map_err(|error| error.to_string())?
         };
 

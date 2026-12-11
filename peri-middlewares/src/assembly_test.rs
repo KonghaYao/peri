@@ -79,6 +79,9 @@ impl UserInteractionBroker for FakeBroker {
 
 struct FakeEventHandler;
 
+#[path = "assembly_test_coordinator_face.rs"]
+mod coordinator_face;
+
 impl AgentEventHandler for FakeEventHandler {
     fn on_event(&self, _event: ExecutorEvent) {}
 }

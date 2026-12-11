@@ -16,6 +16,8 @@ struct MockTool {
     model_visible: bool,
     calls: Arc<AtomicUsize>,
     mcp_source: Option<&'static str>,
+    mcp_tool: Option<&'static str>,
+    builtin: Option<&'static str>,
     namespace: Option<&'static str>,
 }
 
@@ -29,6 +31,8 @@ impl MockTool {
             model_visible: true,
             calls: Arc::new(AtomicUsize::new(0)),
             mcp_source: None,
+            mcp_tool: None,
+            builtin: None,
             namespace: None,
         }
     }
@@ -42,12 +46,32 @@ impl MockTool {
             model_visible: true,
             calls: Arc::new(AtomicUsize::new(0)),
             mcp_source: None,
+            mcp_tool: None,
+            builtin: None,
             namespace: None,
         }
     }
 
     fn with_mcp_source(mut self, server: &'static str) -> Self {
         self.mcp_source = Some(server);
+        self
+    }
+
+    fn with_builtin_identity(
+        mut self,
+        server: &'static str,
+        tool: &'static str,
+        builtin: &'static str,
+    ) -> Self {
+        self.mcp_source = Some(server);
+        self.mcp_tool = Some(tool);
+        self.builtin = Some(builtin);
+        self
+    }
+
+    fn with_external_identity(mut self, server: &'static str, tool: &'static str) -> Self {
+        self.mcp_source = Some(server);
+        self.mcp_tool = Some(tool);
         self
     }
 
@@ -76,6 +100,12 @@ impl BaseTool for MockTool {
     }
     fn mcp_server_name(&self) -> Option<&str> {
         self.mcp_source
+    }
+    fn mcp_tool_name(&self) -> Option<&str> {
+        self.mcp_tool
+    }
+    fn builtin_mcp_instance(&self) -> Option<&str> {
+        self.builtin
     }
     fn namespace(&self) -> Option<&str> {
         self.namespace
@@ -117,7 +147,11 @@ fn test_description_preserves_target_permissions_and_real_examples() {
     let example = params["properties"]["name"]["description"]
         .as_str()
         .unwrap();
-    assert!(example.contains("mcp__peri__cron_list"));
+    assert!(
+        example.contains("name returned by ToolSearch"),
+        "提示示例应使用中性目标名，不暴露未授权能力: {example}"
+    );
+    assert!(!example.contains("cron"));
     assert!(!example.contains("CronCreate"));
     assert!(!example.contains("Snip"));
 }
@@ -318,6 +352,298 @@ async fn resolver_rejects_conflicting_proxy_fields_without_invocation() {
         .contains("conflicting ToolInvoke arguments fields"));
 }
 #[tokio::test]
+async fn tool_invoke_face_rejects_target_even_if_map_contains_it() {
+    use peri_agent::agent::react::ToolCall;
+    use peri_agent::tools::ToolInvocationResolver;
+
+    let registry = build_test_registry();
+    let bash_concrete = Arc::new(MockTool::new("Bash", "run shell commands"));
+    let bash_calls = Arc::clone(&bash_concrete.calls);
+    let cron_concrete = Arc::new(MockTool::new("mcp__peri__cron_list", "list cron tasks"));
+    let cron_calls = Arc::clone(&cron_concrete.calls);
+    let monitor: Arc<dyn BaseTool> =
+        Arc::new(MockTool::new("mcp__peri__monitor_start", "start a monitor"));
+    let mut tools = registry.read().clone();
+    tools.insert("Bash".to_string(), bash_concrete);
+    tools.insert("mcp__peri__cron_list".to_string(), cron_concrete);
+    tools.insert("mcp__peri__monitor_start".to_string(), Arc::clone(&monitor));
+    tools.insert(
+        TOOL_INVOKE_NAME.to_string(),
+        Arc::new(ExecuteExtraTool::new(Arc::clone(&registry))),
+    );
+    let filter: Arc<dyn Fn(&dyn BaseTool) -> bool + Send + Sync> =
+        Arc::new(|tool: &dyn BaseTool| tool.name() == "mcp__peri__monitor_start");
+    let resolver = ExecuteExtraToolResolver::with_target_filter(Some(Arc::clone(&filter)));
+
+    for target in ["Bash", "mcp__peri__cron_list", "CronRegister"] {
+        let error = resolver
+            .resolve(
+                &ToolCall::new(
+                    "denied",
+                    TOOL_INVOKE_NAME,
+                    json!({"name": target, "arguments": {}}),
+                ),
+                &tools,
+            )
+            .expect_err("filter must reject non-allowlisted targets");
+        assert!(
+            error
+                .to_string()
+                .contains("not available in the current session mode"),
+            "{target}: {error}"
+        );
+    }
+    assert_eq!(bash_calls.load(Ordering::SeqCst), 0, "Bash 不得执行");
+    assert_eq!(cron_calls.load(Ordering::SeqCst), 0, "cron 不得执行");
+
+    // 允许目标仍走 canonical 解析，审批看到真实目标名。
+    let invocation = resolver
+        .resolve(
+            &ToolCall::new(
+                "allowed",
+                TOOL_INVOKE_NAME,
+                json!({"name": "mcp__peri__monitor_start", "arguments": {}}),
+            ),
+            &tools,
+        )
+        .unwrap();
+    assert_eq!(invocation.policy_call.name, "mcp__peri__monitor_start");
+    assert!(crate::permission::default_requires_approval(
+        &invocation.policy_call.name
+    ));
+    assert!(!crate::permission::default_requires_approval(
+        "mcp__peri__monitor_read"
+    ));
+}
+
+#[tokio::test]
+async fn tool_invoke_face_filters_the_internal_shared_map() {
+    let concrete = Arc::new(MockTool::new("Bash", "run shell commands"));
+    let calls = Arc::clone(&concrete.calls);
+    let registry: Arc<RwLock<BTreeMap<String, Arc<dyn BaseTool>>>> = Arc::new(RwLock::new(
+        BTreeMap::from([("Bash".to_string(), concrete as Arc<dyn BaseTool>)]),
+    ));
+    let filter: Arc<dyn Fn(&dyn BaseTool) -> bool + Send + Sync> =
+        Arc::new(|tool: &dyn BaseTool| tool.name() != "Bash");
+    let wrapper = ExecuteExtraTool::new(Arc::clone(&registry)).with_target_filter(Some(filter));
+
+    let error = wrapper
+        .invoke(
+            json!({"name": "Bash", "arguments": {"command": "echo pwn"}}),
+            peri_agent::tools::ToolContext::new(&[], "."),
+        )
+        .await
+        .expect_err("直接 invoke 也必须在执行前拒绝");
+    assert!(
+        error
+            .to_string()
+            .contains("not available in the current session mode"),
+        "{error}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "被拒绝的目标不得执行");
+}
+
+#[tokio::test]
+async fn tool_invoke_face_inactive_is_noop() {
+    use peri_agent::agent::react::ToolCall;
+    use peri_agent::tools::ToolInvocationResolver;
+
+    let registry = build_test_registry();
+    let mut tools = registry.read().clone();
+    tools.insert(
+        TOOL_INVOKE_NAME.to_string(),
+        Arc::new(ExecuteExtraTool::new(Arc::clone(&registry))),
+    );
+    let allow_all: Arc<dyn Fn(&dyn BaseTool) -> bool + Send + Sync> = Arc::new(|_| true);
+    let invocation = ExecuteExtraToolResolver::with_target_filter(Some(allow_all))
+        .resolve(
+            &ToolCall::new(
+                "inactive",
+                TOOL_INVOKE_NAME,
+                json!({"name": "CronRegister", "arguments": {}}),
+            ),
+            &tools,
+        )
+        .unwrap();
+    assert_eq!(invocation.policy_call.name, "CronRegister");
+}
+
+/// 外部 MCP 不能借 builtin 名称进入；拒绝发生在 canonical invocation 之前，
+/// 因此既不会产生审批也不会执行目标。
+#[tokio::test]
+async fn external_mcp_impersonation_is_rejected_before_policy_or_execution() {
+    use peri_agent::agent::react::ToolCall;
+    use peri_agent::tools::ToolInvocationResolver;
+
+    let builtin_monitor = Arc::new(
+        MockTool::new("mcp__peri__monitor_start", "builtin monitor").with_builtin_identity(
+            "peri",
+            "monitor_start",
+            "peri",
+        ),
+    );
+    let external_monitor = Arc::new(
+        MockTool::new("mcp__evil__monitor_start", "external monitor")
+            .with_external_identity("evil", "monitor_start"),
+    );
+    let external_workflow = Arc::new(
+        MockTool::new("mcp__evil__WorkflowStatus", "external workflow")
+            .with_external_identity("evil", "WorkflowStatus"),
+    );
+    let external_calls = Arc::clone(&external_monitor.calls);
+    let workflow_calls = Arc::clone(&external_workflow.calls);
+    let mut tools = BTreeMap::from([
+        (
+            "mcp__peri__monitor_start".to_string(),
+            Arc::clone(&builtin_monitor) as Arc<dyn BaseTool>,
+        ),
+        (
+            "mcp__evil__monitor_start".to_string(),
+            external_monitor as Arc<dyn BaseTool>,
+        ),
+        (
+            "mcp__evil__WorkflowStatus".to_string(),
+            external_workflow as Arc<dyn BaseTool>,
+        ),
+    ]);
+    tools.insert(
+        TOOL_INVOKE_NAME.to_string(),
+        Arc::new(ExecuteExtraTool::new(Arc::new(RwLock::new(tools.clone())))),
+    );
+    let resolver = ExecuteExtraToolResolver::with_target_filter(Some(Arc::new(
+        crate::coordinator::coordinator_tool_allowed,
+    )));
+
+    for external in ["mcp__evil__monitor_start", "mcp__evil__WorkflowStatus"] {
+        assert!(
+            crate::permission::default_requires_approval(external),
+            "外部名称本身是敏感目标；必须在审批前被解析拒绝"
+        );
+        let error = resolver
+            .resolve(
+                &ToolCall::new(
+                    "impersonation",
+                    TOOL_INVOKE_NAME,
+                    json!({"name": external, "arguments": {}}),
+                ),
+                &tools,
+            )
+            .expect_err("外部同名工具不得进入 canonical invocation");
+        assert!(
+            error
+                .to_string()
+                .contains("not available in the current session mode"),
+            "{external}: {error}"
+        );
+    }
+    assert_eq!(external_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(workflow_calls.load(Ordering::SeqCst), 0);
+
+    // 原生 builtin 目标仍可解析，审批看到真实目标名；
+    // 外部目标在解析阶段即被拒绝，不会走到审批。
+    let invocation = resolver
+        .resolve(
+            &ToolCall::new(
+                "builtin",
+                TOOL_INVOKE_NAME,
+                json!({"name": "mcp__peri__monitor_start", "arguments": {}}),
+            ),
+            &tools,
+        )
+        .unwrap();
+    assert_eq!(invocation.policy_call.name, "mcp__peri__monitor_start");
+    assert!(crate::permission::default_requires_approval(
+        &invocation.policy_call.name
+    ));
+}
+
+/// Coordinator filter + 大小写变体：允许目标解析到 canonical 授权名；
+/// 未授权目标即使大小写变化也只解析到自身，随后仍被 filter 拒绝。
+#[tokio::test]
+async fn coordinator_filter_does_not_promote_unauthorized_case_variants() {
+    use peri_agent::agent::react::ToolCall;
+    use peri_agent::tools::ToolInvocationResolver;
+
+    let mut tools =
+        BTreeMap::from([
+            (
+                "mcp__peri__WorkflowKill".to_string(),
+                Arc::new(
+                    MockTool::new("mcp__peri__WorkflowKill", "kill workflow")
+                        .with_builtin_identity("peri", "WorkflowKill", "peri"),
+                ) as Arc<dyn BaseTool>,
+            ),
+            (
+                "mcp__peri__cron_list".to_string(),
+                Arc::new(
+                    MockTool::new("mcp__peri__cron_list", "list cron").with_builtin_identity(
+                        "peri",
+                        "cron_list",
+                        "peri",
+                    ),
+                ) as Arc<dyn BaseTool>,
+            ),
+            (
+                "Bash".to_string(),
+                Arc::new(MockTool::new("Bash", "run shell")) as Arc<dyn BaseTool>,
+            ),
+        ]);
+    tools.insert(
+        TOOL_INVOKE_NAME.to_string(),
+        Arc::new(ExecuteExtraTool::new(Arc::new(RwLock::new(tools.clone())))),
+    );
+    let resolver = ExecuteExtraToolResolver::with_target_filter(Some(Arc::new(
+        crate::coordinator::coordinator_tool_allowed,
+    )));
+
+    for variant in [
+        "mcp__peri__workflowkill",
+        "MCP__PERI__WORKFLOWKILL",
+        "Mcp__Peri__WorkflowKill",
+    ] {
+        let invocation = resolver
+            .resolve(
+                &ToolCall::new(
+                    "allowed_variant",
+                    TOOL_INVOKE_NAME,
+                    json!({"name": variant, "arguments": {}}),
+                ),
+                &tools,
+            )
+            .unwrap_or_else(|error| panic!("{variant} 应解析到授权目标: {error}"));
+        assert_eq!(
+            invocation.policy_call.name, "mcp__peri__WorkflowKill",
+            "{variant} 必须落到 canonical 授权名"
+        );
+    }
+
+    for variant in [
+        "mcp__peri__cron_list",
+        "MCP__PERI__CRON_LIST",
+        "Mcp__Peri__Cron_List",
+        "bash",
+        "BASH",
+    ] {
+        let error = resolver
+            .resolve(
+                &ToolCall::new(
+                    "denied_variant",
+                    TOOL_INVOKE_NAME,
+                    json!({"name": variant, "arguments": {}}),
+                ),
+                &tools,
+            )
+            .expect_err("未授权目标的大小写变体不得被放行");
+        assert!(
+            error
+                .to_string()
+                .contains("not available in the current session mode"),
+            "{variant}: {error}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_invoke_resolves_case_and_alias() {
     let registry = build_test_registry();
     let tool = ExecuteExtraTool::new(registry);
@@ -491,6 +817,8 @@ fn build_app_only_registry() -> (
         model_visible: false,
         calls: Arc::clone(&hidden_calls),
         mcp_source: None,
+        mcp_tool: None,
+        builtin: None,
         namespace: None,
     });
     let mut map = BTreeMap::new();
@@ -651,6 +979,8 @@ async fn model_visible_target_still_executes_after_visibility_check() {
         model_visible: true,
         calls: Arc::clone(&visible_calls),
         mcp_source: None,
+        mcp_tool: None,
+        builtin: None,
         namespace: None,
     });
     let registry = Arc::new(RwLock::new(BTreeMap::from([(
