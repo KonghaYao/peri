@@ -39,6 +39,8 @@ pub const MODEL_CREDENTIAL_ENV: &str = "PERI_SWARM_MODEL_CREDENTIAL_ENV";
 pub const SSE_HEARTBEAT_MS_ENV: &str = "PERI_SWARM_SSE_HEARTBEAT_MS";
 /// Mini 会话空闲退役的秒数；`0` 表示禁用。默认 [`DEFAULT_SESSION_IDLE_SECS`]。
 pub const SESSION_IDLE_SECS_ENV: &str = "PERI_SWARM_SESSION_IDLE_SECS";
+/// 周期运行状态快照日志的秒数；`0` 关闭周期日志，最终关闭快照仍会输出。
+pub const STATS_INTERVAL_SECS_ENV: &str = "PERI_SWARM_STATS_INTERVAL_SECS";
 /// Path of the settings document handed to every child host. For the OpenAI
 /// passthrough it takes precedence over `PERI_SWARM_SETTINGS_JSON`. The value
 /// is a path, never a secret.
@@ -50,6 +52,8 @@ pub const MAX_SSE_HEARTBEAT_MS: u64 = 600_000;
 /// Mini 会话空闲退役的默认周期：一个五分钟的静默窗口后关闭宿主，
 /// 下一次输入按原身份重新附着。
 pub const DEFAULT_SESSION_IDLE_SECS: u64 = 300;
+/// 周期快照默认一分钟一行；日志量只与运行时长有关，与会话数无关。
+pub const DEFAULT_STATS_INTERVAL_SECS: u64 = 60;
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -330,6 +334,23 @@ where
         ConfigError::invalid(
             SESSION_IDLE_SECS_ENV,
             "expected a non-negative number of seconds; 0 disables idle retirement",
+        )
+    })?;
+    Ok((seconds > 0).then(|| Duration::from_secs(seconds)))
+}
+
+/// 周期快照间隔；`0` 关闭周期日志，最终关闭快照仍输出。
+pub(crate) fn parse_stats_interval<F>(lookup: &F) -> Result<Option<Duration>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(value) = lookup(STATS_INTERVAL_SECS_ENV) else {
+        return Ok(Some(Duration::from_secs(DEFAULT_STATS_INTERVAL_SECS)));
+    };
+    let seconds = value.trim().parse::<u64>().map_err(|_| {
+        ConfigError::invalid(
+            STATS_INTERVAL_SECS_ENV,
+            "expected a non-negative number of seconds; 0 disables periodic snapshots",
         )
     })?;
     Ok((seconds > 0).then(|| Duration::from_secs(seconds)))

@@ -100,7 +100,6 @@ fn narrow_space_merges_plans_into_one_summary() {
     let rows = plan_bottom_rows(0, &ready(), &jobs, SESSION, RESET, 2);
     assert_eq!(rows.len(), 1);
     let BottomRow::CronSummary {
-        total,
         enabled,
         paused,
         next,
@@ -109,7 +108,6 @@ fn narrow_space_merges_plans_into_one_summary() {
     else {
         panic!("空间不足时必须合并为摘要: {rows:?}");
     };
-    assert_eq!(*total, 4);
     assert_eq!(*enabled, 3);
     assert_eq!(*paused, 1);
     assert!(!stale);
@@ -213,17 +211,31 @@ fn stale_failure_keeps_marked_read_only_plans() {
 }
 
 #[test]
-fn successful_empty_snapshot_is_zero_plans() {
+fn successful_empty_snapshot_occupies_no_row() {
     let rows = plan_bottom_rows(0, &ready(), &[], SESSION, RESET, 4);
+    assert!(
+        rows.is_empty(),
+        "成功的空快照表示零项，底部区域不为此占行：{rows:?}"
+    );
+    let rows = plan_bottom_rows(0, &ready(), &[], SESSION, RESET, 1);
+    assert!(rows.is_empty(), "只有一行预算时零项同样不占行：{rows:?}");
+}
+
+#[test]
+fn stale_with_no_jobs_keeps_only_the_stale_notice() {
+    let stale = CronProjection {
+        error: Some("cron/list: timeout".into()),
+        ..projection(CronProjectionPhase::Stale)
+    };
+    let rows = plan_bottom_rows(0, &stale, &[], SESSION, RESET, 4);
     assert_eq!(
         rows,
-        vec![BottomRow::CronSummary {
-            total: 0,
-            enabled: 0,
-            paused: 0,
-            next: None,
-            stale: false
-        }]
+        vec![BottomRow::CronNotice {
+            notice: CronNotice::Stale {
+                detail: "cron/list: timeout".into()
+            }
+        }],
+        "过期但没有计划可读时只保留状态行，不额外追加零计划摘要"
     );
 }
 
@@ -241,4 +253,31 @@ fn twelve_row_terminal_keeps_three_transcript_rows() {
         3,
         "底部行占满预算时 transcript 仍有 3 行"
     );
+}
+
+/// AppShell 用 `planned_bottom_rows` 推导输入区预算：零项不得扣掉输入/transcript 行。
+#[test]
+fn empty_snapshot_does_not_consume_the_bottom_budget() {
+    let term_h = 12;
+    let status = crate::kit::layout::layout_plan(term_h).status_bar.height();
+    let budget = super::bottom_area_budget(term_h, status);
+    let bottom_rows = crate::kit::bg_task_area::planned_bottom_rows(
+        &[],
+        &ready(),
+        &[],
+        SESSION,
+        RESET,
+        peri_time::monotonic_now(),
+        budget,
+    );
+    assert_eq!(bottom_rows, 0, "零计划且无执行时底部区域不占用行");
+    assert_eq!(
+        crate::kit::layout::input_height_budget(term_h, status, bottom_rows),
+        crate::kit::layout::input_height_budget(term_h, status, 0),
+        "零项快照不得改变输入区预算"
+    );
+    // 对照：同样的预算下，一条计划真实占行并扣减输入预算。
+    let jobs = vec![job(0, true, None)];
+    let with_plan = plan_bottom_rows(0, &ready(), &jobs, SESSION, RESET, budget);
+    assert_eq!(with_plan.len(), 1, "非空计划仍逐条占行");
 }

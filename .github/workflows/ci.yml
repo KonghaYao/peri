@@ -222,6 +222,13 @@ jobs:
                   | package(=peri-agent) & binary(=compact_session_manual_adversarial_test)
                   | package(=peri-agent) & binary(=compact_authority_projection_test))'
 
+            # Swarm 65 P5：四种 feature 组合都要编译，且精简 Mini 的正常依赖图
+            # 不得出现 rivetkit/opentelemetry。只跑 Linux，避免三平台重复四倍编译。
+            - name: Check peri-swarm feature combinations
+              if: runner.os == 'Linux'
+              shell: bash
+              run: bash scripts/check-swarm-features.sh
+
             # Cargo builds the CLI for the integration tests above. Exercise that
             # exact binary through the SDK without a second workspace build.
             - name: Test native sandbox through the TypeScript SDK

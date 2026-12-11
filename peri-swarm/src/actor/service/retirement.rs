@@ -15,12 +15,16 @@ use serde_json::{json, Value};
 
 use super::activity::ActivityKind;
 use super::*;
+use crate::observability::{StopOutcome, StopReason};
 
 pub(crate) use super::local::CloseReason as RetirementReason;
 
 /// 引擎回调确认停止的宽限；Rivet 自己的 sleep grace 另计。
-#[cfg_attr(not(feature = "full"), allow(dead_code))]
+#[cfg_attr(not(feature = "rivet"), allow(dead_code))]
 const ENGINE_RETIRE_GRACE: Duration = Duration::from_secs(5);
+
+/// 空闲关闭前向宿主核对后台任务的预算；超时保留最后一份快照。
+const BACKGROUND_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 退役的全部阻断依据；全零才允许 `Idle` 关闭。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -43,7 +47,7 @@ pub(crate) struct RetirementBlockers {
     pub(crate) subscriptions: usize,
     /// 宿主正在恢复 durable 工作。
     pub(crate) recovering: bool,
-    /// 宿主最后一次报告的 `pendingTasks`（子 Agent / 后台任务）。
+    /// 由宿主报告（或最近一次核对）的后台工作数；不是续期凭证。
     pub(crate) pending_background: u32,
     /// 持久行仍为 `running`。
     pub(crate) durable_running: bool,
@@ -108,6 +112,16 @@ pub(crate) enum RetirementOutcome {
         reports: Vec<ChildShutdown>,
         blockers: RetirementBlockers,
     },
+}
+
+/// 停止原因的低基数投影；只用于计数与指标标签。
+fn stop_reason(reason: RetirementReason) -> StopReason {
+    match reason {
+        RetirementReason::Idle => StopReason::Idle,
+        RetirementReason::Delete => StopReason::Delete,
+        RetirementReason::ProcessExit => StopReason::ProcessExit,
+        RetirementReason::HostLost => StopReason::HostLost,
+    }
 }
 
 /// 停止未确认的公开投影：沿用 502 `upstream_unavailable` + `operation`。
@@ -256,13 +270,24 @@ impl AcpSwarmService {
         reason: RetirementReason,
         grace: Duration,
     ) -> Result<RetirementOutcome, SwarmError> {
-        match reason {
-            RetirementReason::Idle => self.close_idle(logical_id).await,
-            RetirementReason::Delete => self.close_delete(logical_id).await,
+        let outcome = match reason {
+            RetirementReason::Idle => self.close_idle(logical_id).await?,
+            RetirementReason::Delete => self.close_delete(logical_id).await?,
             RetirementReason::ProcessExit | RetirementReason::HostLost => {
-                Ok(self.close_process_exit(logical_id, grace).await)
+                self.close_process_exit(logical_id, grace).await
             }
+        };
+        // A blocked close attempted no stop; only a real stop proof is counted.
+        match &outcome {
+            RetirementOutcome::Retired { .. } => self
+                .counters
+                .stop_recorded(stop_reason(reason), StopOutcome::Confirmed),
+            RetirementOutcome::StopUnconfirmed { .. } => self
+                .counters
+                .stop_recorded(stop_reason(reason), StopOutcome::Unconfirmed),
+            RetirementOutcome::Blocked(_) => {}
         }
+        Ok(outcome)
     }
 
     /// Close this generation for an engine idle-sleep callback (`on_sleep`).
@@ -272,7 +297,7 @@ impl AcpSwarmService {
     /// to their own paths; once the engine has decided to suspend the actor
     /// those hosts are being lost, so they are closed with the `HostLost`
     /// reason instead of keeping a live child behind.
-    #[cfg_attr(not(feature = "full"), allow(dead_code))]
+    #[cfg_attr(not(feature = "rivet"), allow(dead_code))]
     pub(crate) async fn retire_for_engine_sleep(&self) -> Result<(), SwarmError> {
         self.retire_vault_hosts();
         let Some(logical_id) = self.close_target_id() else {
@@ -344,7 +369,7 @@ impl AcpSwarmService {
     /// The callback cannot return an error, so an unconfirmed stop is recorded
     /// with its blockers and kept as `StopUnconfirmed`; it must never be
     /// rewritten as a successful retire.
-    #[cfg_attr(not(feature = "full"), allow(dead_code))]
+    #[cfg_attr(not(feature = "rivet"), allow(dead_code))]
     pub(crate) async fn retire_for_engine_destroy(&self) -> RetirementOutcome {
         self.retire_vault_hosts();
         let Some(logical_id) = self.close_target_id() else {
@@ -401,12 +426,53 @@ impl AcpSwarmService {
         }
     }
 
+    /// Ask the host which background work it still owns before an idle close.
+    ///
+    /// A zero snapshot skips the probe entirely: it already proves there is no
+    /// host-owned work to verify. A nonzero snapshot is only a hint, so the probe
+    /// replaces it — but never with a result older than a newer turn snapshot
+    /// (see [`SessionRuntime::refresh_pending_background`]). A failed or timed-out
+    /// probe keeps the last snapshot, because a host that cannot answer may still
+    /// own the work.
+    async fn refresh_background_holders(&self, logical_id: &LogicalId) {
+        let Some(runtime) = self.slot_for(logical_id) else {
+            return;
+        };
+        if runtime.pending_background() == 0 {
+            return;
+        }
+        match peri_time::timeout(
+            BACKGROUND_PROBE_TIMEOUT,
+            runtime.refresh_pending_background(),
+        )
+        .await
+        {
+            Ok(Ok(pending)) => tracing::debug!(
+                logical_id = logical_id.as_str(),
+                pending,
+                "host-confirmed background work before an idle close"
+            ),
+            Ok(Err(error)) => tracing::warn!(
+                logical_id = logical_id.as_str(),
+                error = %error,
+                "could not read the host's background work; keeping the last snapshot"
+            ),
+            Err(_) => tracing::warn!(
+                logical_id = logical_id.as_str(),
+                timeout_ms =
+                    u64::try_from(BACKGROUND_PROBE_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+                "the host did not answer the background probe; keeping the last snapshot"
+            ),
+        }
+    }
+
     /// Idle retirement: no open turn, no background work, no Vault host.
     ///
     /// The Vault runtime is deliberately left running until delete or process
     /// exit (approved P4 default): re-opening a fenced Vault host in the same
     /// process is not proven yet, and an idle turn must never settle a turn.
     async fn close_idle(&self, logical_id: &LogicalId) -> Result<RetirementOutcome, SwarmError> {
+        self.refresh_background_holders(logical_id).await;
         let blockers = self.retirement_blockers(logical_id, true).await?;
         if !blockers.all_clear() {
             return Ok(RetirementOutcome::Blocked(blockers));

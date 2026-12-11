@@ -697,7 +697,7 @@ impl ProviderConfig {
 }
 
 #[cfg(test)]
-#[path = "app_test.rs"]
+#[path = "app_test/mod.rs"]
 mod tests;
 
 #[cfg(test)]

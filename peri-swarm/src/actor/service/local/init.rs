@@ -19,6 +19,7 @@ use tokio::sync::watch;
 
 use crate::actor::service::handoff::ManagedTasks;
 use crate::domain::SwarmError;
+use crate::observability::LifecycleCounters;
 
 /// 广播给等待者的结果；`Arc` 让多个等待者共享同一个错误值。
 type Shared<T> = Result<T, Arc<SwarmError>>;
@@ -58,12 +59,44 @@ enum GateState<T> {
 /// 并把成功证明留给调用方自己的状态（例如已发布到 slot 的宿主）。
 pub(crate) struct InitGate<T> {
     state: Mutex<GateState<T>>,
+    /// 进程级等待计数；`None` 保持独立执行者（测试）的既有行为。
+    counters: Option<LifecycleCounters>,
+}
+
+/// 一次 `run` 的等待区间；所有返回路径（成功、失败、超时）都会归零。
+struct WaitGuard(Option<LifecycleCounters>);
+
+impl WaitGuard {
+    fn start(counters: &Option<LifecycleCounters>) -> Self {
+        if let Some(counters) = counters {
+            counters.init_wait_started();
+        }
+        Self(counters.clone())
+    }
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        if let Some(counters) = &self.0 {
+            counters.init_wait_finished();
+        }
+    }
 }
 
 impl<T: Clone + Send + Sync + 'static> InitGate<T> {
+    #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(GateState::Idle),
+            counters: None,
+        })
+    }
+
+    /// 汇报到进程级 `waiting_init`；只观察等待者，不改变单飞语义。
+    pub(crate) fn new_counted(counters: LifecycleCounters) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GateState::Idle),
+            counters: Some(counters),
         })
     }
 
@@ -82,6 +115,7 @@ impl<T: Clone + Send + Sync + 'static> InitGate<T> {
         Fut: Future<Output = Result<T, SwarmError>> + Send + 'static,
         S: FnOnce(Fut, Publish<T>),
     {
+        let _waiting = WaitGuard::start(&self.counters);
         let (receiver, leader) = {
             let mut state = self.state.lock();
             match &*state {
@@ -123,6 +157,14 @@ impl<T: Clone + Send + Sync + 'static> InitGate<T> {
     #[cfg(test)]
     pub(crate) fn is_ready(&self) -> bool {
         matches!(&*self.state.lock(), GateState::Ready(_))
+    }
+
+    /// 是否已有一个存活的共享初始化任务；后续调用者直接加入它，无需再取冷键名额。
+    pub(crate) fn is_running(&self) -> bool {
+        matches!(
+            &*self.state.lock(),
+            GateState::Running(sender) if sender.upgrade().is_some()
+        )
     }
 }
 

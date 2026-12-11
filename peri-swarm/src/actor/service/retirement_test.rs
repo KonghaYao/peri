@@ -4,10 +4,13 @@
 //! transport 代替。停止证明由 `AcpChild::for_test*` 的缓存报告控制：普通 child
 //! 关闭未确认，`for_test_complete` 已确认。
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use peri_acp::transport::mpsc::{mpsc_transport_pair, MpscServerTransport};
+use peri_acp::transport::types::AcpError;
+use peri_acp::transport::AcpTransport as _;
 use serde_json::{json, Value};
 
 use super::retirement::{
@@ -20,6 +23,7 @@ use crate::domain::{
     EnvironmentRef, ErrorCode, InputKind, InputMode, InputSubmission, LogicalId, McpToolSpec,
     SessionState,
 };
+use crate::observability::{LifecycleCounters, StopReason};
 use crate::service::SessionCommands;
 use crate::store::{MemorySwarmStore, SwarmSessionRow, SwarmStore};
 
@@ -84,8 +88,8 @@ struct Fixture {
     runtime: Arc<SessionRuntime>,
     log: Arc<ItemLog>,
     handoff: Option<Arc<ManualHandoff>>,
-    /// Keeps the server half of the in-memory transport alive.
-    _server: MpscServerTransport,
+    /// The fake host side; `session/bg-tasks` probes land here.
+    server: Arc<MpscServerTransport>,
 }
 
 async fn fixture(
@@ -127,8 +131,47 @@ async fn fixture(
         runtime,
         log,
         handoff,
-        _server: server,
+        server: Arc::new(server),
     }
+}
+
+/// The fake host's background-task state; the count is host-owned, not the
+/// runtime's prompt-reply snapshot.
+#[derive(Clone, Default)]
+struct HostBackground {
+    pending: Arc<AtomicU32>,
+}
+
+impl HostBackground {
+    fn set(&self, pending: u32) {
+        self.pending.store(pending, Ordering::SeqCst);
+    }
+}
+
+/// Answer `session/bg-tasks` from [`HostBackground`] until the client closes.
+fn answer_background_probes(
+    server: Arc<MpscServerTransport>,
+) -> (HostBackground, tokio::task::JoinHandle<()>) {
+    let host = HostBackground::default();
+    let pending = Arc::clone(&host.pending);
+    let responder = tokio::spawn(async move {
+        while let Some(message) = server.recv().await {
+            let peri_acp::transport::types::IncomingMessage::Request { id, method, .. } = message
+            else {
+                continue;
+            };
+            let result = if method == "session/bg-tasks" {
+                let tasks: Vec<Value> = (0..pending.load(Ordering::SeqCst))
+                    .map(|index| json!({ "task_id": format!("bg-{index}"), "status": "running" }))
+                    .collect();
+                Ok(json!({ "source": "live", "tasks": tasks }))
+            } else {
+                Err(AcpError::new(-32601, format!("unexpected {method}")))
+            };
+            let _ = server.send_response(id, result).await;
+        }
+    });
+    (host, responder)
 }
 
 async fn idle(service: &AcpSwarmService) -> RetirementOutcome {
@@ -258,22 +301,82 @@ async fn a_managed_task_blocks_idle_retirement() {
     let _ = task.await;
 }
 
+/// The prompt-reply snapshot blocks retirement, but it is not a lease: once the
+/// host reports no unsettled task, the same generation retires without a new
+/// input and without clearing the stored snapshot by hand.
 #[tokio::test]
-async fn background_tasks_block_until_the_snapshot_clears() {
-    let fixture = fixture(false, false, false, Vec::new()).await;
-    fixture.runtime.set_pending_background(2);
+async fn a_background_task_that_finished_unblocks_idle_retirement() {
+    let fixture = fixture(true, false, false, Vec::new()).await;
+    let (host, responder) = answer_background_probes(Arc::clone(&fixture.server));
+    host.set(1);
+    fixture.runtime.set_pending_background(1);
 
     let blockers = expect_blocked(idle(&fixture.service).await);
-    assert_eq!(blockers.pending_background, 2);
+    assert_eq!(blockers.pending_background, 1);
     assert!(fixture.service.is_live(&logical_id()));
 
+    // The task finishes in the host; nothing writes the runtime snapshot.
+    host.set(0);
+    match idle(&fixture.service).await {
+        RetirementOutcome::Retired { reports } => {
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].complete);
+        }
+        other => panic!("expected a retired generation, got {other:?}"),
+    }
+    assert_eq!(
+        fixture.runtime.pending_background(),
+        0,
+        "the host probe replaced the snapshot"
+    );
+    assert!(!fixture.service.is_live(&logical_id()));
+
+    responder.abort();
+    let _ = responder.await;
+}
+
+/// A probe that started before a new turn must not overwrite the newer
+/// snapshot: the host can answer `0` after the turn already reported `1`.
+#[tokio::test]
+async fn a_stale_background_probe_does_not_overwrite_a_newer_turn_snapshot() {
+    use tokio::sync::oneshot;
+
+    let fixture = fixture(true, false, false, Vec::new()).await;
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let server = Arc::clone(&fixture.server);
+    let responder = tokio::spawn(async move {
+        let Some(peri_acp::transport::types::IncomingMessage::Request { id, method, .. }) =
+            server.recv().await
+        else {
+            return;
+        };
+        assert_eq!(method, "session/bg-tasks");
+        let _ = started_tx.send(());
+        let _ = release_rx.await;
+        let _ = server
+            .send_response(id, Ok(json!({ "source": "live", "tasks": [] })))
+            .await;
+    });
+
+    fixture.runtime.set_pending_background(1);
+    let probe_runtime = Arc::clone(&fixture.runtime);
+    let probe = tokio::spawn(async move { probe_runtime.refresh_pending_background().await });
+    started_rx.await.expect("the probe reaches the host");
+
+    // 新 turn 开始（清 0）后 prompt 又报告一条后台任务：1 → 0 → 1。
     fixture.runtime.set_pending_background(0);
-    let blockers = fixture
-        .service
-        .retirement_blockers(&logical_id(), true)
-        .await
-        .expect("blockers");
-    assert_eq!(blockers.pending_background, 0);
+    fixture.runtime.set_pending_background(1);
+
+    release_tx.send(()).expect("the probe is released");
+    let observed = probe.await.expect("probe join").expect("probe result");
+    assert_eq!(observed, 1, "the stale probe reports the newer snapshot");
+    assert_eq!(
+        fixture.runtime.pending_background(),
+        1,
+        "a stale zero must not overwrite the newer turn snapshot"
+    );
+    responder.await.expect("responder join");
 }
 
 #[tokio::test]
@@ -387,4 +490,93 @@ async fn an_unconfirmed_engine_destroy_keeps_the_unconfirmed_outcome() {
         other => panic!("destroy must keep the unconfirmed outcome, got {other:?}"),
     }
     assert!(!fixture.service.is_live(&logical_id()));
+}
+
+/// A counted executor assembled like Cluster's per-activation factory.
+async fn counted_fixture(complete_stop: bool, counters: &LifecycleCounters) -> Fixture {
+    let store = Arc::new(MemorySwarmStore::new());
+    store
+        .swarm_upsert_session(session_row(Vec::new()))
+        .await
+        .expect("session row");
+    let factory = SessionFactory::per_activation_counted(
+        store.clone(),
+        ActorServiceConfig::default(),
+        None,
+        counters.clone(),
+    );
+    let service = Arc::new(factory.executor(logical_id()));
+    let hub = service.hub_for(LOGICAL_ID);
+    let log = Arc::new(ItemLog::new(LOGICAL_ID, store, hub.sender(), hub.tail()));
+    let (client, server) = mpsc_transport_pair();
+    let child = if complete_stop {
+        AcpChild::for_test_complete(Arc::new(client), "sess-retirement")
+    } else {
+        AcpChild::for_test_unconfirmed(Arc::new(client), "sess-retirement")
+    };
+    let runtime = Arc::new(SessionRuntime::new(Arc::new(child), Arc::clone(&log)));
+    service.publish_runtime(Arc::clone(&runtime));
+    Fixture {
+        service,
+        runtime,
+        log,
+        handoff: None,
+        server: Arc::new(server),
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_idle_stop_is_counted_by_reason_and_outcome() {
+    let counters = LifecycleCounters::new();
+    let fixture = counted_fixture(true, &counters).await;
+    assert_eq!(counters.snapshot().live_hosts, 1, "publish adds one host");
+
+    let outcome = idle(&fixture.service).await;
+    assert!(matches!(outcome, RetirementOutcome::Retired { .. }));
+    let snapshot = counters.snapshot();
+    assert_eq!(snapshot.live_hosts, 0);
+    assert_eq!(snapshot.stops_total(), 1);
+    assert_eq!(snapshot.stop_unconfirmed_total(), 0);
+    assert_eq!(snapshot.idle_retired_total(), 1);
+    let idle = snapshot.stops_by_reason[StopReason::Idle.index()];
+    assert_eq!((idle.confirmed, idle.unconfirmed), (1, 0));
+}
+
+#[tokio::test]
+async fn an_unconfirmed_idle_stop_is_counted_without_claiming_a_retire() {
+    let counters = LifecycleCounters::new();
+    let fixture = counted_fixture(false, &counters).await;
+
+    let outcome = idle(&fixture.service).await;
+    assert!(matches!(outcome, RetirementOutcome::StopUnconfirmed { .. }));
+    let snapshot = counters.snapshot();
+    assert_eq!(snapshot.live_hosts, 0);
+    assert_eq!(snapshot.stops_total(), 1);
+    assert_eq!(snapshot.stop_unconfirmed_total(), 1);
+    assert_eq!(snapshot.idle_retired_total(), 0);
+    let idle = snapshot.stops_by_reason[StopReason::Idle.index()];
+    assert_eq!((idle.confirmed, idle.unconfirmed), (0, 1));
+}
+
+#[tokio::test]
+async fn a_process_exit_stop_is_counted_by_its_reason() {
+    let counters = LifecycleCounters::new();
+    let fixture = counted_fixture(true, &counters).await;
+
+    let outcome = fixture
+        .service
+        .close_generation(&logical_id(), RetirementReason::ProcessExit, Duration::ZERO)
+        .await
+        .expect("process exit stop");
+    assert!(matches!(outcome, RetirementOutcome::Retired { .. }));
+    let snapshot = counters.snapshot();
+    assert_eq!(snapshot.live_hosts, 0);
+    assert_eq!(
+        snapshot.stops_by_reason[StopReason::ProcessExit.index()].confirmed,
+        1
+    );
+    assert_eq!(
+        snapshot.stops_by_reason[StopReason::Delete.index()].confirmed,
+        0
+    );
 }

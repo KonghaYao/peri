@@ -78,7 +78,8 @@ function Invoke-GitHubApi {
         $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN"
     }
     $response = Invoke-RestMethod -Uri (Get-ApiUrl $Url) -Headers $headers -ErrorAction SilentlyContinue
-    return $response
+    # 逗号保留空数组：直接 return 会把 `[]` 展开成 `$null`，与请求失败无法区分。
+    return ,$response
 }
 
 # HTTP 错误被 -ErrorAction SilentlyContinue 吞成 $null，网络异常才抛异常；两者都归为不可用，
@@ -86,7 +87,8 @@ function Invoke-GitHubApi {
 function Invoke-GitHubApiOrNull {
     param([string]$Url)
     try {
-        return Invoke-GitHubApi $Url
+        $result = Invoke-GitHubApi $Url
+        return ,$result
     } catch {
         return $null
     }
@@ -207,11 +209,40 @@ function Main {
         info "Found release: $VersionTag (pinned; GitHub API not queried)"
     } else {
         step "Fetching latest stable agent release..."
-        $Releases = Invoke-GitHubApiOrNull "$GitHubApi/releases?per_page=30"
-        if (-not $Releases) {
-            error "Failed to fetch releases from GitHub."
-            Write-ApiHint
-            exit 1
+        # 列表按页返回；逐页扫描到短页/空页或上限，跨页比较版本，避免只看第一页。
+        # 正常历史由短页/空页结束；100 页只是异常分页的保护上限。
+        $MaxReleasePages = 100
+        $ReleasePageSize = 30
+        $Releases = @()
+        for ($Page = 1; $Page -le $MaxReleasePages; $Page++) {
+            $ReleasesUrl = if ($Page -eq 1) {
+                "$GitHubApi/releases?per_page=$ReleasePageSize"
+            } else {
+                "$GitHubApi/releases?per_page=$ReleasePageSize&page=$Page"
+            }
+            $PageReleases = Invoke-GitHubApiOrNull $ReleasesUrl
+            # `@($null)` 在 PowerShell 中是一个元素，不能靠 Count 判断请求失败。
+            if ($null -eq $PageReleases) {
+                if ($Page -eq 1) {
+                    error "Failed to fetch releases from GitHub."
+                    Write-ApiHint
+                    exit 1
+                }
+                # 后续页失败无法继续翻页；保留已收集的版本（现有短页语义）。
+                warn "Failed to fetch release page $Page; keeping the versions collected so far."
+                break
+            }
+            $PageReleases = @($PageReleases)
+            if ($PageReleases.Count -eq 0) {
+                if ($Page -eq 1) {
+                    error "Failed to fetch releases from GitHub."
+                    Write-ApiHint
+                    exit 1
+                }
+                break
+            }
+            $Releases += $PageReleases
+            if ($PageReleases.Count -lt $ReleasePageSize) { break }
         }
 
         # 只从 stable 中选最高语义版本（过滤 prerelease/draft，不按 API 顺序取第一条）

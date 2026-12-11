@@ -26,8 +26,8 @@ use async_trait::async_trait;
 pub use memory::MemorySwarmStore;
 pub(crate) use postgres::process_lock;
 pub use postgres::{
-    SwarmStateError, SwarmStateStore, SwarmStateStoreConfig, VaultRekeyError, VaultRekeyOutcome,
-    SWARM_STATE_SCHEMA_VERSION,
+    PoolStats, SwarmStateError, SwarmStateStore, SwarmStateStoreConfig, VaultRekeyError,
+    VaultRekeyOutcome, SWARM_STATE_SCHEMA_VERSION,
 };
 use serde_json::Value;
 

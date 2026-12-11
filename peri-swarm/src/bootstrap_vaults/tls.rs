@@ -23,6 +23,12 @@ pub(super) fn from_env() -> Result<TlsAcceptor, BootstrapError> {
     load(|name| std::env::var_os(name).map(PathBuf::from)).map_err(Into::into)
 }
 
+/// Read-only validation for `check-config`; never binds or accepts a
+/// connection, but applies the same path/PEM rules as the serving entry.
+pub(crate) fn validate(lookup: impl Fn(&str) -> Option<PathBuf>) -> Result<(), ConfigError> {
+    load(lookup).map(|_| ())
+}
+
 fn load(lookup: impl Fn(&str) -> Option<PathBuf>) -> Result<TlsAcceptor, ConfigError> {
     let path = |variable| {
         lookup(variable)

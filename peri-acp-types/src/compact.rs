@@ -158,7 +158,7 @@ pub fn extract_file_info(messages: &[BaseMessage]) -> Vec<CompactFileInfo> {
 }
 
 /// 从消息历史提取保留的 Skill 名称列表（full compact 输出解析）。
-pub fn extract_skill_names(messages: &[BaseMessage]) -> Vec<String> {
+pub fn extract_skill_names<'a>(messages: impl IntoIterator<Item = &'a BaseMessage>) -> Vec<String> {
     let mut skills = Vec::new();
     for msg in messages {
         let content = msg.content();
@@ -184,7 +184,9 @@ pub fn extract_skill_names(messages: &[BaseMessage]) -> Vec<String> {
 /// 激活标记覆盖预加载/用户显式激活的 skill；本函数覆盖模型在对话中主动
 /// 通过 `SkillTool(skill_name)` 加载的 skill。两者合并后才能保证 compact
 /// 后的恢复清单不依赖摘要模型是否记得每一行。
-pub fn extract_skill_tool_names(messages: &[BaseMessage]) -> Vec<String> {
+pub fn extract_skill_tool_names<'a>(
+    messages: impl IntoIterator<Item = &'a BaseMessage>,
+) -> Vec<String> {
     let mut skills = Vec::new();
     for msg in messages {
         for call in msg.tool_calls() {
@@ -208,7 +210,9 @@ pub fn extract_skill_tool_names(messages: &[BaseMessage]) -> Vec<String> {
 ///
 /// Full 提交后原始 `SkillTool` 调用会被 shrink 掉，后续 compact 只能从摘要
 /// 文本里继承这份历史清单；否则第二次 Full 会把它们遗忘。
-pub fn extract_skill_names_from_summaries(messages: &[BaseMessage]) -> Vec<String> {
+pub fn extract_skill_names_from_summaries<'a>(
+    messages: impl IntoIterator<Item = &'a BaseMessage>,
+) -> Vec<String> {
     let sections = extract_skill_recovery_sections(messages);
     let mut skills = sections.active;
     for name in sections.historical {
@@ -305,7 +309,9 @@ pub fn parse_skill_recovery_sections(text: &str) -> SkillRecoverySections {
 }
 
 /// Parse the recovery sections of earlier continuation summaries.
-pub fn extract_skill_recovery_sections(messages: &[BaseMessage]) -> SkillRecoverySections {
+pub fn extract_skill_recovery_sections<'a>(
+    messages: impl IntoIterator<Item = &'a BaseMessage>,
+) -> SkillRecoverySections {
     let mut merged = SkillRecoverySections::default();
     for msg in messages {
         let BaseMessage::Human { .. } = msg else {

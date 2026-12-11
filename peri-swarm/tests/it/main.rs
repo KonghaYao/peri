@@ -15,6 +15,7 @@ mod mcp_injection_test;
 mod openai_compat_test;
 mod openai_environments_test;
 mod openai_hosted_test;
+#[cfg(feature = "rivet")]
 mod rivet_actor_test;
 mod sandbox_stub;
 mod session_agent_projection_test;
@@ -28,12 +29,16 @@ mod state_store_test;
 mod state_store_vaults_test;
 mod streaming_test;
 mod subagents_test;
+mod swarm_background_idle_test;
 mod swarm_fixture;
 mod swarm_p0_recovery_test;
 mod swarm_p0_scheduling_test;
 mod swarm_p0_subscription_test;
+#[cfg(feature = "rivet")]
 mod swarm_p2_list_overlay_test;
 mod swarm_p2_shared_resources_test;
 mod swarm_p3_event_contract_test;
 mod swarm_p3_subscription_test;
+mod swarm_p5_config_check_test;
+#[cfg(feature = "telemetry")]
 mod telemetry_test;

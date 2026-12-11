@@ -18,6 +18,7 @@ use std::sync::{Arc, OnceLock};
 use peri_acp_types::session_resources::SessionResources;
 
 use super::service::{ActorServiceConfig, SessionFactory};
+use crate::observability::LifecycleCounters;
 use crate::store::SwarmStore;
 
 /// Resources every actor instance of this process shares.
@@ -39,18 +40,33 @@ pub trait ActorDeployment: Send + Sync {
         None
     }
 
+    /// Process-wide lifecycle counters this deployment reports into.
+    ///
+    /// The default is one shared set per process, so a custom deployment that
+    /// does not override it still cannot split the snapshot per actor.
+    fn lifecycle_counters(&self) -> LifecycleCounters {
+        default_lifecycle_counters()
+    }
+
     /// Resource scope for the executors this deployment assembles.
     ///
     /// The Cluster default is one factory per actor activation: a fresh Vault
     /// stop ledger and a fresh shutdown token, so a successor instance never
     /// inherits the previous actor's stop proofs.
     fn session_factory(&self) -> SessionFactory {
-        SessionFactory::per_activation(
+        SessionFactory::per_activation_counted(
             self.store(),
             self.service_config(),
             self.session_resources(),
+            self.lifecycle_counters(),
         )
     }
+}
+
+/// The shared counter set for deployments that do not carry their own.
+pub fn default_lifecycle_counters() -> LifecycleCounters {
+    static COUNTERS: OnceLock<LifecycleCounters> = OnceLock::new();
+    COUNTERS.get_or_init(LifecycleCounters::new).clone()
 }
 
 static DEPLOYMENT: OnceLock<Arc<dyn ActorDeployment>> = OnceLock::new();
@@ -75,6 +91,7 @@ pub struct StaticDeployment {
     store: Arc<dyn SwarmStore>,
     config: ActorServiceConfig,
     session_resources: Option<Arc<dyn SessionResources>>,
+    counters: LifecycleCounters,
 }
 
 impl StaticDeployment {
@@ -95,6 +112,9 @@ impl StaticDeployment {
             store,
             config,
             session_resources,
+            // One set for the whole process: Rivet builds every actor value
+            // itself, so this is the only place the counters can be shared.
+            counters: LifecycleCounters::new(),
         })
     }
 }
@@ -123,5 +143,9 @@ impl ActorDeployment for StaticDeployment {
 
     fn session_resources(&self) -> Option<Arc<dyn SessionResources>> {
         self.session_resources.as_ref().map(Arc::clone)
+    }
+
+    fn lifecycle_counters(&self) -> LifecycleCounters {
+        self.counters.clone()
     }
 }

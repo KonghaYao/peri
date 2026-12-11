@@ -6,6 +6,19 @@ Mini 用于单机开发和本地验证。Swarm 在一个进程中调度会话，
 
 准备 `pgx`、`peri-sandbox` 和 Mini 构建的 `peri-swarm`。从源码构建 Rust 服务时使用 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-sandbox` 和 `scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features`。完整构建也可以用 `peri-swarm --mini` 启动。Mini 跳过 Rivet 环境变量，使用本机调度。默认 SRT 在 Linux 使用宿主的 `bwrap`、`socat`、`bash` 和 `rg`，在 macOS 使用 `sandbox-exec`。
 
+`peri-swarm` 的 feature 决定编入哪些能力：`rivet` 是 Cluster 的 actor 宿主，`telemetry` 是 OTLP/HTTP 导出，`full = ["rivet", "telemetry"]` 是默认值。Mini 只需要网关，因此精简构建固定 `--no-default-features`；要在 Mini 里启用 OTLP，用 `--no-default-features --features telemetry`，它与完整构建的 `--mini` 走同一个初始化。没有 `telemetry` feature 时，如果设置了任一 `OTEL_EXPORTER_OTLP_*_ENDPOINT`（且 `OTEL_SDK_DISABLED` 不是 `true`），进程会启动失败并只报变量名，不会静默无遥测。
+
+启动前可先用同一份环境跑只读预检。`check-config` 不会启动网关、建库、迁移或建会话；默认只做结构校验，`--probe` 才连接依赖：
+
+```bash
+peri-swarm check-config --mini              # 结构校验；不触库
+peri-swarm check-config --mini --json       # 保存为 baseline.json
+peri-swarm check-config --mini --probe      # 状态库只读 schema + 会话库 SELECT 1 + sandbox /healthz
+peri-swarm check-config --mini --json --compare baseline.json
+```
+
+`--probe` 的状态库检查要求当前 `swarm_meta` schema，首次部署（空库）会报 `failed`，因此首次启动前用默认预检；数据库初始化完成后可加 `--probe` 复验。报告与错误只含变量名、布尔、枚举与库 `target()`，不含 API key、DSN 密码、沙箱 token 或 settings 密钥。字段与退出码见 [网关说明](../../peri-swarm/README.md#配置预检check-config)。
+
 `pgx` 是外部工具，PostgreSQL 由 pgx 在首次启动时下载，不随网关发布。本目录的 [mise.toml](mise.toml) 声明上游 pgx 原生发行包，裸机和镜像共用锁文件，先在该目录安装：
 
 ```bash
@@ -107,3 +120,11 @@ Vault 使用同一份 Rust Sandbox，在启用的 Linux 宿主上以独立根和
 ## 可选容器运行
 
 保留 [Compose 配置](docker-compose.yml) 以便使用容器运行相同的 Rust Mini。网关镜像包含 Mini 与外部 pgx 二进制，不含 node、mise 或 PostgreSQL；首次启动在容器内下载 PostgreSQL 18 与 `pg_search` 到数据卷，需要出网。执行镜像包含 peri-sandbox。运行 Vault 的宿主需要为执行服务委派可写的 cgroup v2。
+
+镜像默认用 `--no-default-features` 构建（无 Rivet、无 OTLP）。需要 Mini + OTLP 时改构建参数，产物仍是 Mini：
+
+```bash
+docker build \
+  --build-arg PERI_SWARM_BUILD_FEATURES="--no-default-features --features telemetry" \
+  -f deploy/peri-swarm-mini/Dockerfile -t peri-swarm-mini:telemetry .
+```

@@ -1,23 +1,31 @@
 //! 有界准入：唯一键洪峰、FIFO、等待者放弃、控制命令旁路。
 //!
-//! 前四条直接驱动 [`LocalAdmission`]（不涉及 ACP）；后两条把池子灌满后走真实的
+//! 前四条直接驱动 [`LocalAdmission`]（不涉及 ACP）；后三条把池子灌满后走真实的
 //! 目录与执行者入口，证明饱和错误含 `reason`、不落身份行也不建宿主，且控制命令
-//! 不受满许可影响。
+//! 不受满许可影响。最后一条把初始化任务卡在存储读取上，证明名额随任务而不是
+//! 调用栈存活。
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use serde_json::json;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
 use super::{LocalAdmission, LocalOptions};
 use crate::actor::service::{ActorServiceConfig, LocalSessionDirectory, SessionFactory};
 use crate::domain::{
-    ActorKey, EnvironmentKind, EnvironmentRef, ErrorCode, InputKind, InputMode, InputSubmission,
-    LogicalId, SessionState,
+    ActorKey, EnvironmentKind, EnvironmentRef, ErrorCode, InputKind, InputMode, InputState,
+    InputSubmission, ItemOrder, LogicalId, SessionState, SessionsWindow, TurnStatus, TurnsWindow,
 };
 use crate::service::{CreateSessionCommand, SessionCommands};
-use crate::store::{MemorySwarmStore, SwarmSessionRow, SwarmStore};
+use crate::store::{
+    InputPut, MemorySwarmStore, StoreError, SwarmBindingRow, SwarmInputRow, SwarmItemPage,
+    SwarmItemRow, SwarmSessionPatch, SwarmSessionRow, SwarmSessionUpdate, SwarmStore, SwarmTurnRow,
+    SwarmTurnUsageRow, VaultStore,
+};
+use crate::vaults::VaultError;
 
 fn key(value: &str) -> LogicalId {
     LogicalId::parse(value).expect("logical id")
@@ -352,4 +360,247 @@ async fn a_cancel_is_served_while_the_admission_pool_is_full() {
     assert_eq!(directory.stats().admission_waiting, 0);
 
     drop(held);
+}
+
+/// A store that parks the first `swarm_get_session` for one key.
+///
+/// The gate models a slow initialization step: the caller's future can leave
+/// while the shared task is still inside it.
+struct GatedInitStore {
+    inner: MemorySwarmStore,
+    gated_key: String,
+    entered: Notify,
+    release: Notify,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+    other_reads: AtomicUsize,
+}
+
+impl GatedInitStore {
+    fn new(gated_key: &str) -> Self {
+        Self {
+            inner: MemorySwarmStore::new(),
+            gated_key: gated_key.to_owned(),
+            entered: Notify::new(),
+            release: Notify::new(),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            other_reads: AtomicUsize::new(0),
+        }
+    }
+
+    fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    fn max_in_flight(&self) -> usize {
+        self.max_in_flight.load(Ordering::SeqCst)
+    }
+
+    fn other_reads(&self) -> usize {
+        self.other_reads.load(Ordering::SeqCst)
+    }
+}
+
+macro_rules! forward_store_methods {
+    ($(async fn $method:ident($($arg:ident: $arg_type:ty),*) -> $ret:ty;)*) => {
+        #[async_trait]
+        impl SwarmStore for GatedInitStore {
+            fn swarm_vaults(&self) -> Result<&dyn VaultStore, VaultError> {
+                self.inner.swarm_vaults()
+            }
+
+            async fn swarm_get_session(
+                &self,
+                logical_id: &str,
+            ) -> Result<Option<SwarmSessionRow>, StoreError> {
+                if logical_id != self.gated_key {
+                    self.other_reads.fetch_add(1, Ordering::SeqCst);
+                    return self.inner.swarm_get_session(logical_id).await;
+                }
+                let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+                self.entered.notify_waiters();
+                self.release.notified().await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                self.inner.swarm_get_session(logical_id).await
+            }
+
+            async fn swarm_last_seq(&self, logical_id: &str) -> Result<u64, StoreError> {
+                self.inner.swarm_last_seq(logical_id).await
+            }
+
+            $(async fn $method(&self, $($arg: $arg_type),*) -> $ret {
+                self.inner.$method($($arg),*).await
+            })*
+        }
+    };
+}
+
+forward_store_methods! {
+    async fn swarm_upsert_session(row: SwarmSessionRow) -> Result<(), StoreError>;
+    async fn swarm_create_hosted_session(row: SwarmSessionRow, binding: SwarmBindingRow, require_existing: bool) -> Result<(), StoreError>;
+    async fn swarm_update_session(update: SwarmSessionUpdate) -> Result<(), StoreError>;
+    async fn swarm_patch_session(patch: SwarmSessionPatch) -> Result<(), StoreError>;
+    async fn swarm_list_sessions(window: &SessionsWindow) -> Result<Vec<SwarmSessionRow>, StoreError>;
+    async fn swarm_unsettled_sessions(after: Option<&str>, limit: u32) -> Result<Vec<SwarmSessionRow>, StoreError>;
+    async fn swarm_delete_session(logical_id: &str) -> Result<(), StoreError>;
+    async fn swarm_append_item(row: SwarmItemRow) -> Result<(), StoreError>;
+    async fn swarm_append_items(rows: &[SwarmItemRow], progress: Option<SwarmSessionUpdate>) -> Result<(), StoreError>;
+    async fn swarm_items_after(logical_id: &str, after: u64, limit: u32) -> Result<Vec<SwarmItemRow>, StoreError>;
+    async fn swarm_items_before(logical_id: &str, before: Option<u64>, limit: u32) -> Result<Vec<SwarmItemRow>, StoreError>;
+    async fn swarm_item_page(logical_id: &str, order: ItemOrder, after: Option<u64>, limit: u32) -> Result<SwarmItemPage, StoreError>;
+    async fn swarm_get_item(logical_id: &str, item_id: &str) -> Result<Option<SwarmItemRow>, StoreError>;
+    async fn swarm_put_input(row: SwarmInputRow) -> Result<InputPut, StoreError>;
+    async fn swarm_get_input(logical_id: &str, input_id: &str) -> Result<Option<SwarmInputRow>, StoreError>;
+    async fn swarm_set_input_state(logical_id: &str, input_id: &str, state: InputState) -> Result<bool, StoreError>;
+    async fn swarm_put_binding(row: SwarmBindingRow) -> Result<(), StoreError>;
+    async fn swarm_get_binding(logical_env_id: &str) -> Result<Option<SwarmBindingRow>, StoreError>;
+    async fn swarm_environment_in_use(logical_env_id: &str) -> Result<bool, StoreError>;
+    async fn swarm_delete_binding_if_unreferenced(logical_env_id: &str) -> Result<bool, StoreError>;
+    async fn swarm_list_bindings(after: Option<&str>, order: ItemOrder, limit: u32) -> Result<Vec<SwarmBindingRow>, StoreError>;
+    async fn swarm_upsert_turn(row: SwarmTurnRow) -> Result<(), StoreError>;
+    async fn swarm_record_turn_usage(logical_id: &str, turn_id: &str, created_at: i64, started_at: Option<i64>, usage: &serde_json::Value) -> Result<(), StoreError>;
+    async fn swarm_get_turn(logical_id: &str, turn_id: &str) -> Result<Option<SwarmTurnRow>, StoreError>;
+    async fn swarm_latest_failed_turn(logical_id: &str) -> Result<Option<SwarmTurnRow>, StoreError>;
+    async fn swarm_turn_page(logical_id: &str, window: &TurnsWindow) -> Result<Vec<SwarmTurnRow>, StoreError>;
+    async fn swarm_session_usage_turns(logical_id: &str, limit: u32) -> Result<Vec<SwarmTurnUsageRow>, StoreError>;
+    async fn swarm_turn_usage_window(start_at: i64, end_at: i64, limit: u32) -> Result<Vec<SwarmTurnUsageRow>, StoreError>;
+    async fn swarm_close_open_turns(logical_id: &str, status: TurnStatus, completed_at: i64, error: Option<serde_json::Value>) -> Result<u64, StoreError>;
+    async fn swarm_has_open_turn(logical_id: &str) -> Result<bool, StoreError>;
+}
+
+/// The initialization task owns the cold-key slot, not the caller: a waiter
+/// that leaves must not let a second key initialize past the capacity.
+#[tokio::test]
+async fn an_abandoned_waiter_does_not_free_the_initializing_key_slot() {
+    let store = Arc::new(GatedInitStore::new("agent-slot-a"));
+    let store_port: Arc<dyn SwarmStore> = store.clone();
+    let factory = SessionFactory::per_activation(
+        Arc::clone(&store_port),
+        ActorServiceConfig::default(),
+        None,
+    );
+    let directory = Arc::new(LocalSessionDirectory::with_options(
+        factory,
+        store_port,
+        LocalOptions {
+            max_initializing: 1,
+            max_init_waiters: 4,
+            admission_wait_budget: Duration::from_secs(5),
+            init_wait_budget: Duration::from_secs(5),
+            ..LocalOptions::default()
+        },
+    ));
+    let a = key("agent-slot-a");
+    let b = key("agent-slot-b");
+    let a_executor = directory.executor(&a);
+    let b_executor = directory.executor(&b);
+
+    let first = tokio::spawn(async move { a_executor.ensure_live(&a).await });
+    wait_until("the first initialization is inside the store", || {
+        store.in_flight() == 1
+    })
+    .await;
+
+    // The waiter leaves; the shared task keeps assembling and must keep the
+    // only slot.
+    first.abort();
+    assert!(first.await.expect_err("aborted").is_cancelled());
+    assert_eq!(
+        directory.stats().admission_active,
+        1,
+        "the running initialization still owns the key slot"
+    );
+
+    let second = tokio::spawn(async move { b_executor.ensure_live(&b).await });
+    wait_until("the second key waits for the slot", || {
+        directory.stats().admission_waiting == 1
+    })
+    .await;
+    assert_eq!(
+        store.max_in_flight(),
+        1,
+        "capacity 1 must never run two initializations at once"
+    );
+    assert_eq!(
+        store.other_reads(),
+        0,
+        "the second key never reached the store"
+    );
+
+    // Releasing the first initialization publishes its result, then the
+    // second key is admitted and reads the store itself.
+    store.release.notify_waiters();
+    let second_result = tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .expect("the second initialization finishes")
+        .expect("join");
+    assert!(
+        !second_result.expect("the missing row is not an error"),
+        "a key without a row has no host to attach"
+    );
+    assert_eq!(store.other_reads(), 1, "the second key ran after the first");
+    wait_until("the pool is empty", || {
+        directory.stats().admission_active == 0
+    })
+    .await;
+    assert_eq!(store.in_flight(), 0);
+    assert_eq!(store.max_in_flight(), 1);
+}
+
+/// Pre-admission waiting belongs to the caller: if its last caller gives up,
+/// the queue position is released instead of saturating the pool until timeout.
+#[tokio::test]
+async fn an_abandoned_queued_waiter_releases_its_admission_spot() {
+    let (directory, _store) = directory(LocalOptions {
+        max_initializing: 1,
+        max_init_waiters: 1,
+        admission_wait_budget: Duration::from_secs(5),
+        init_wait_budget: Duration::from_secs(5),
+        ..LocalOptions::default()
+    });
+    let held = directory
+        .admission()
+        .acquire("key-holding-the-only-slot")
+        .await
+        .expect("held");
+    let queued = key("agent-queued-abandoned");
+    let replacement = key("agent-queued-replacement");
+
+    let queued_executor = directory.executor(&queued);
+    let first = tokio::spawn(async move { queued_executor.ensure_live(&queued).await });
+    wait_until("the queued caller waits for admission", || {
+        directory.stats().admission_waiting == 1
+    })
+    .await;
+
+    first.abort();
+    assert!(first.await.expect_err("aborted").is_cancelled());
+    wait_until("the abandoned queue position is released", || {
+        directory.stats().admission_waiting == 0
+    })
+    .await;
+
+    // The freed position must admit a replacement instead of saturating it.
+    let replacement_executor = directory.executor(&replacement);
+    let second = tokio::spawn(async move { replacement_executor.ensure_live(&replacement).await });
+    wait_until("the replacement queues for the only slot", || {
+        directory.stats().admission_waiting == 1
+    })
+    .await;
+    drop(held);
+
+    let result = tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .expect("the replacement finishes")
+        .expect("join");
+    assert!(
+        !result.expect("a key without a row has no host to attach"),
+        "the replacement key acquired its slot and found no host"
+    );
+    wait_until("the pool is empty", || {
+        directory.stats().admission_active == 0
+    })
+    .await;
 }

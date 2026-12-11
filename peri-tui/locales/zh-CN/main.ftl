@@ -1156,7 +1156,6 @@ bg-task-cron-stale = 计划读取失败，显示上次成功结果：{ $detail }
 bg-task-cron-stale-mark = 过期
 bg-task-cron-stale-reason = 上次读取失败，显示的是过期只读值
 bg-task-cron-retry = 重试
-bg-task-cron-empty = 无计划
 bg-task-cron-target-gone = 计划已不存在：{ $target }
 
 # ---- 计划读取状态（/tasks 与 Status 面板共用）----

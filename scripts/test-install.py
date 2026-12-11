@@ -66,6 +66,12 @@ case "$url" in
         /bin/cat "$MOCK_RELEASES_JSON"
         exit 0
         ;;
+    https://api.github.com/repos/konghayao/peri/releases?per_page=30\\&page=*)
+        page="${url##*page=}"
+        page_file="$MOCK_RELEASES_DIR/page-$page.json"
+        if [ -f "$page_file" ]; then /bin/cat "$page_file"; else printf '[]\\n'; fi
+        exit 0
+        ;;
     https://api.github.com/repos/konghayao/peri/releases/tags/*)
         tag="${url##*/releases/tags/}"
         [ -f "$MOCK_RELEASES_DIR/$tag.json" ] || exit 22
@@ -211,6 +217,41 @@ esac
             (self.releases_dir / f"{obj['tag_name']}.json").write_text(
                 json.dumps(obj, indent=2) + "\n"
             )
+        self.published.write_text("".join(f"{url}\n" for url in published))
+
+    def write_release_pages(self, pages, key_order="github"):
+        """pages: [[(tag, assets, draft, prerelease), ...], ...] 模拟 GitHub 分页。
+
+        第一页写入列表桩 releases.json，后续页写入 releases/page-<N>.json；
+        每一页里的 release 仍可按 tag 单独查询。
+        """
+        page_objects = []
+        published = []
+        release_id = 0
+        for releases in pages:
+            objects = []
+            for tag, assets, draft, prerelease in releases:
+                release_id += 1
+                entries = []
+                for name, is_published in assets:
+                    if not is_published:
+                        continue
+                    url = f"https://github.com/konghayao/peri/releases/download/{tag}/{name}"
+                    entries.append({"name": name, "browser_download_url": url})
+                    published.append(url)
+                objects.append(self.release_object(
+                    tag, entries, draft, prerelease, release_id, key_order=key_order))
+            page_objects.append(objects)
+        self.releases_json.write_text(json.dumps(page_objects[0], indent=2) + "\n")
+        for page_index, objects in enumerate(page_objects[1:], start=2):
+            (self.releases_dir / f"page-{page_index}.json").write_text(
+                json.dumps(objects, indent=2) + "\n"
+            )
+        for objects in page_objects:
+            for obj in objects:
+                (self.releases_dir / f"{obj['tag_name']}.json").write_text(
+                    json.dumps(obj, indent=2) + "\n"
+                )
         self.published.write_text("".join(f"{url}\n" for url in published))
 
     def write_release(self, assets, tag=VERSION_TAG, draft=False, prerelease=False):
@@ -576,6 +617,88 @@ esac
                 downloads = self.download_log.read_text()
                 self.assertIn("/releases/tags/agent-v9.9.10", downloads)
                 self.assertNotIn("agent-v5.6", downloads)
+
+    def test_second_page_higher_stable_wins(self):
+        # 第一页凑满 30 条（较低稳定版 + 无关发布），更高稳定版只在第二页：
+        # 只看第一页会安装旧版本，必须继续翻页并跨页比较。
+        archive, payload = self.make_archive()
+        assets = self.latest_assets(archive)
+        page_one = [
+            (f"peri-sandbox-v0.0.{index}", [], False, False)
+            for index in range(29)
+        ] + [("agent-v5.6.2", assets, False, False)]
+        self.write_release_pages([
+            page_one,
+            [("agent-v9.9.10", assets, False, False)],
+        ])
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assert_install_succeeded(result, payload, tag="agent-v9.9.10")
+        downloads = self.download_log.read_text()
+        self.assertIn("page=2", downloads)
+        self.assertIn("/releases/tags/agent-v9.9.10", downloads)
+        self.assert_not_installed("agent-v5.6.2")
+
+    def test_huge_version_component_never_wraps_across_pages(self):
+        # 一个超大数字分量在 `10#` 算术里会回绕成负数，从而错误地被下一页的
+        # 9.9.10 覆盖。跨页比较必须按十进制字符串（长度 → 字典序）。
+        archive, payload = self.make_archive()
+        assets = self.latest_assets(archive)
+        huge = "agent-v9223372036854775808.0.0"
+        page_one = [
+            (f"peri-sandbox-v0.0.{index}", [], False, False)
+            for index in range(29)
+        ] + [(huge, assets, False, False)]
+        self.write_release_pages([
+            page_one,
+            [("agent-v9.9.10", assets, False, False)],
+        ])
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assert_install_succeeded(result, payload, tag=huge)
+        downloads = self.download_log.read_text()
+        self.assertIn("page=2", downloads)
+        self.assertIn(f"/releases/tags/{huge}", downloads)
+        self.assert_not_installed("agent-v9.9.10")
+
+    def test_eleventh_page_stable_is_selected(self):
+        # 前 10 页都只有无关稳定版，合法稳定版只在第 11 页：固定 10 页上限会漏选。
+        archive, payload = self.make_archive()
+        assets = self.latest_assets(archive)
+        pages = [
+            [
+                (f"peri-sandbox-v0.0.{page * 30 + index}", [], False, False)
+                for index in range(30)
+            ]
+            for page in range(10)
+        ]
+        pages.append([("agent-v9.9.10", assets, False, False)])
+        self.write_release_pages(pages)
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assert_install_succeeded(result, payload, tag="agent-v9.9.10")
+        downloads = self.download_log.read_text()
+        self.assertIn("page=11", downloads)
+        self.assertIn("/releases/tags/agent-v9.9.10", downloads)
+
+    def test_first_page_without_stable_continues_to_next_page(self):
+        # 第一页没有任何合法稳定版（全是 prerelease），第二页才有：不能提前报错。
+        archive, payload = self.make_archive()
+        assets = self.latest_assets(archive)
+        page_one = [
+            (f"agent-v9.9.{index}-rc.1", assets, False, True)
+            for index in range(30)
+        ]
+        self.write_release_pages([
+            page_one,
+            [("agent-v5.6.3", assets, False, False)],
+        ])
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assert_install_succeeded(result, payload, tag="agent-v5.6.3")
+        downloads = self.download_log.read_text()
+        self.assertIn("page=2", downloads)
+        self.assertIn("/releases/tags/agent-v5.6.3", downloads)
 
     def test_draft_is_ignored(self):
         # draft 即便版本最高、且 prerelease=false，也不是可安装的发布

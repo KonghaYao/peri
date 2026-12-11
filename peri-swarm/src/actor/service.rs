@@ -27,7 +27,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -53,6 +53,7 @@ mod host;
 mod lifecycle;
 mod local;
 mod retirement;
+mod session_runtime;
 mod subscription;
 pub(crate) mod turn_job;
 mod turns;
@@ -73,6 +74,8 @@ pub use factory::SessionFactory;
 pub use handoff::ManualHandoff;
 pub(crate) use lifecycle::settle_ownerless_sessions;
 pub use local::{CloseReason, LocalOptions, LocalStats};
+pub use session_runtime::HostHistoryPage;
+pub(crate) use session_runtime::SessionRuntime;
 
 use super::reader::{
     ApprovalClaim, ApprovalCompletion, ApprovalReceipt, ItemLog, SteerReservation, TurnOutcome,
@@ -91,6 +94,7 @@ use crate::domain::{
     OfficialSubagent, OfficialTurn, SandboxView, SessionState, SessionView, StreamEvent,
     SubagentPage, SubagentRecord, SubagentsWindow, SwarmError, TurnPage, TurnView, TurnsWindow,
 };
+use crate::observability::LifecycleCounters;
 use crate::sandbox::{SandboxClient, SandboxMcpBinding};
 use crate::service::official_items::item_page;
 use crate::service::{
@@ -224,88 +228,6 @@ struct SpawnRequest<'a> {
     root_session_id: String,
 }
 
-/// One live root session: child host, item log, turn slot and SSE channel.
-pub(crate) struct SessionRuntime {
-    child: Arc<AcpChild>,
-    log: Arc<ItemLog>,
-    vault: Option<VaultLive>,
-    /// The host's last reported `pendingTasks` snapshot (subagents and other
-    /// work that only this host can finish). `0` after a new turn starts; a new
-    /// host starts at `0` because it owns no background work yet.
-    pending_background: AtomicU32,
-    /// Test-only stand-in for [`Self::vault`]: the real Vault host needs a full
-    /// bridge, and retirement routing is what the lib test exercises.
-    #[cfg(test)]
-    vault_marker: bool,
-    /// 该宿主代次的控制归属：准入、运行 slot、steer 目标与取消收据。
-    /// 宿主替换会换一个新的 gate，旧代次的迟到控制无法命中新 turn。
-    gate: TurnGate,
-    /// 仅供测试观察准入快照已读取；生产路径没有此通知，不改变生产时序。
-    #[cfg(test)]
-    steer_waiting: tokio::sync::Notify,
-}
-
-impl SessionRuntime {
-    fn new(child: Arc<AcpChild>, log: Arc<ItemLog>) -> Self {
-        Self {
-            child,
-            log,
-            vault: None,
-            pending_background: AtomicU32::new(0),
-            #[cfg(test)]
-            vault_marker: false,
-            gate: TurnGate::new(),
-            #[cfg(test)]
-            steer_waiting: tokio::sync::Notify::new(),
-        }
-    }
-
-    /// Background work reported by the host's last prompt reply.
-    pub(super) fn pending_background(&self) -> u32 {
-        self.pending_background.load(Ordering::SeqCst)
-    }
-
-    /// Record the host's `pendingTasks` snapshot; the next turn clears it.
-    pub(super) fn set_pending_background(&self, pending: u32) {
-        self.pending_background.store(pending, Ordering::SeqCst);
-    }
-
-    /// Whether retirement must take the dedicated Vault proof path.
-    pub(super) fn has_vault(&self) -> bool {
-        self.vault.is_some() || self.vault_marker_for_test()
-    }
-
-    #[cfg(test)]
-    pub(super) fn mark_vault_for_test(&mut self) {
-        self.vault_marker = true;
-    }
-
-    #[cfg(test)]
-    fn vault_marker_for_test(&self) -> bool {
-        self.vault_marker
-    }
-
-    #[cfg(not(test))]
-    fn vault_marker_for_test(&self) -> bool {
-        false
-    }
-
-    async fn ready_for_input(&self) -> Result<(), SwarmError> {
-        if self.child.wait_for_recovery().await.map_err(child_error)? {
-            return Ok(());
-        }
-        Err(SwarmError::new(
-            ErrorKind::Conflict,
-            ErrorCode::TurnInProgress,
-            "the recovered session is processing durable work; retry this input after the turn",
-        ))
-    }
-
-    fn is_running(&self) -> bool {
-        self.gate.is_running()
-    }
-}
-
 /// `409` for `sessions.update`/`sessions.delete`, or `None` when the mutation is
 /// admitted.
 ///
@@ -372,17 +294,6 @@ impl Drop for TurnLease {
     }
 }
 
-/// A history page read back from the ACP host (`session/load`).
-///
-/// Paging is read-only and never becomes `swarm_items`; `swarm_items` stays the
-/// single replayable record (`design §6.1`, §6.5).
-#[derive(Clone, Debug, PartialEq)]
-pub struct HostHistoryPage {
-    pub items: usize,
-    pub next_cursor: Option<String>,
-    pub snapshot_token: Option<String>,
-}
-
 /// One keyed session executor: store, host slot, SSE generation and tasks.
 pub struct AcpSwarmService {
     store: Arc<dyn SwarmStore>,
@@ -410,6 +321,8 @@ pub struct AcpSwarmService {
     tasks: Arc<ManagedTasks>,
     /// Scoped activity proofs of this executor generation (P4 retirement).
     activity: Arc<ActivityLedger>,
+    /// Process-wide lifecycle counters (P5); one set per deployment.
+    counters: LifecycleCounters,
     /// Who owns background turn execution: Local on Mini, Rivet in the actor.
     handoff: Arc<dyn TurnHandoff>,
     /// Set only when a test injected [`ManualHandoff`]; exposes `run_next`.
@@ -487,10 +400,12 @@ impl AcpSwarmService {
             CancellationToken::new(),
             None,
             None,
+            LifecycleCounters::new(),
         )
     }
 
     /// The single place that materializes a service value.
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         store: Arc<dyn SwarmStore>,
         config: Arc<ActorServiceConfig>,
@@ -499,9 +414,10 @@ impl AcpSwarmService {
         actor_stop: CancellationToken,
         key: Option<LogicalId>,
         self_ref: Option<Weak<AcpSwarmService>>,
+        counters: LifecycleCounters,
     ) -> Self {
-        let tasks = ManagedTasks::new();
-        let activity = ActivityLedger::new();
+        let tasks = ManagedTasks::new_counted(counters.clone());
+        let activity = ActivityLedger::new_counted(counters.clone());
         let handoff: Arc<dyn TurnHandoff> =
             Arc::new(LocalHandoff::new(Arc::clone(&tasks), Arc::clone(&activity)));
         Self {
@@ -515,12 +431,13 @@ impl AcpSwarmService {
             inflight_commits: Arc::new(Mutex::new(HashSet::new())),
             tasks,
             activity,
+            counters: counters.clone(),
             handoff,
             manual_handoff: None,
             structure: AsyncMutex::new(()),
-            activation: InitGate::new(),
+            activation: InitGate::new_counted(counters.clone()),
             activation_inline: AsyncMutex::new(None),
-            live_init: InitGate::new(),
+            live_init: InitGate::new_counted(counters.clone()),
             init_wait_budget_ms: AtomicU64::new(DEFAULT_INIT_WAIT_MS),
             admission: OnceLock::new(),
             self_ref,
@@ -617,7 +534,7 @@ impl AcpSwarmService {
     }
 
     /// Inject the deployment's background executor (Rivet in the actor).
-    #[cfg(feature = "full")]
+    #[cfg(feature = "rivet")]
     #[must_use]
     pub(crate) fn with_turn_handoff(mut self, handoff: Arc<dyn TurnHandoff>) -> Self {
         self.handoff = handoff;
@@ -669,13 +586,13 @@ impl AcpSwarmService {
             .map_err(|_| SwarmError::upstream_unavailable("commit_task_lost"))?
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "rivet")]
     pub(super) fn with_actor_stop(mut self, actor_stop: CancellationToken) -> Self {
         self.actor_stop = actor_stop;
         self
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "rivet")]
     pub(super) async fn drain_stopping_turn(&self, logical_id: &LogicalId) {
         if let Ok(runtime) = self.runtime(logical_id) {
             let mut turn = runtime.gate.subscribe();
@@ -741,8 +658,18 @@ impl AcpSwarmService {
     }
 
     /// Publish the one runtime this executor may hold.
+    ///
+    /// A host replacement publishes over the previous runtime; only the
+    /// `None -> Some` transition is a new live host, so replacing the
+    /// generation cannot double the gauge.
     fn publish_runtime(&self, runtime: Arc<SessionRuntime>) {
-        *self.slot.lock() = Some(runtime);
+        let mut slot = self.slot.lock();
+        let was_empty = slot.is_none();
+        *slot = Some(runtime);
+        drop(slot);
+        if was_empty {
+            self.counters.host_started();
+        }
     }
 
     /// Drop the runtime of `logical_id` without returning it.
@@ -753,6 +680,8 @@ impl AcpSwarmService {
             .is_some_and(|runtime| runtime.log.logical_id() == logical_id)
         {
             *slot = None;
+            drop(slot);
+            self.counters.host_stopped();
         }
     }
 

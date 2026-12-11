@@ -136,7 +136,7 @@ fn create_attach_only_conflicts_on_an_explicit_different_value() {
     assert!(!cleared.prompt_cache_options_conflict_with(&None));
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 #[test]
 fn create_action_keeps_omission_across_the_actor_boundary() {
     let keep = create_command(UpdateField::Keep, UpdateField::Keep);

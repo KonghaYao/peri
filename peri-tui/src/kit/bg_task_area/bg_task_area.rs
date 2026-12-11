@@ -260,35 +260,30 @@ fn render_cron_row(
             )
         }
         BottomRow::CronSummary {
-            total,
             enabled,
             paused,
             next,
             stale,
         } => {
             let mut parts = Vec::new();
-            if *total == 0 {
-                parts.push(crate::i18n::tr("bg-task-cron-empty"));
-            } else {
+            parts.push(crate::i18n::tr_args(
+                "bg-task-cron-enabled-count",
+                &[(
+                    "count".into(),
+                    fluent_bundle::FluentValue::from(*enabled as i64),
+                )],
+            ));
+            if *paused > 0 {
                 parts.push(crate::i18n::tr_args(
-                    "bg-task-cron-enabled-count",
+                    "bg-task-cron-paused-count",
                     &[(
                         "count".into(),
-                        fluent_bundle::FluentValue::from(*enabled as i64),
+                        fluent_bundle::FluentValue::from(*paused as i64),
                     )],
                 ));
-                if *paused > 0 {
-                    parts.push(crate::i18n::tr_args(
-                        "bg-task-cron-paused-count",
-                        &[(
-                            "count".into(),
-                            fluent_bundle::FluentValue::from(*paused as i64),
-                        )],
-                    ));
-                }
-                if let Some(next) = next {
-                    parts.push(next_label(Some(*next)));
-                }
+            }
+            if let Some(next) = next {
+                parts.push(next_label(Some(*next)));
             }
             if *stale {
                 parts.push(crate::i18n::tr("bg-task-cron-stale-mark"));

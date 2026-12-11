@@ -29,7 +29,7 @@ use crate::kit::tui_render_unit::{EntryStatus, FoldKey, FoldState, TuiReasoningB
 // `#[path]` 指向。
 #[path = "acp_events_test/append_probe_test.rs"]
 mod append_probe_test;
-#[path = "acp_events_test/bg_task_live_test.rs"]
+#[path = "acp_events_test/bg_task_live_test/mod.rs"]
 mod bg_task_live_test;
 #[path = "acp_events_test/body_gap_group_test.rs"]
 mod body_gap_group_test;

@@ -62,10 +62,14 @@ impl AcpSwarmService {
     /// is about to be stopped.
     pub(super) async fn take_ordinary_runtimes(&self) -> Vec<Arc<SessionRuntime>> {
         let mut slot = self.slot.lock();
-        match slot.as_ref() {
-            Some(runtime) if runtime.vault.is_none() => slot.take().into_iter().collect(),
-            _ => Vec::new(),
+        let ordinary = slot.as_ref().is_some_and(|runtime| runtime.vault.is_none());
+        if !ordinary {
+            return Vec::new();
         }
+        let taken = slot.take().into_iter().collect();
+        drop(slot);
+        self.counters.host_stopped();
+        taken
     }
 
     /// Settle a persistent open turn that this process provably cannot be

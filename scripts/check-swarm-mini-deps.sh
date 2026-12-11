@@ -5,8 +5,8 @@
 #   1) 精简特性图的正常依赖里不得出现 rivetkit / opentelemetry；
 #   2) lib + bins 必须在 --no-default-features 下编译通过。
 #
-# `--all-targets` 当前不能作为通过条件：`tests/it/main.rs` 仍包含 full-only
-# 模块，精简特性下无法编译；按设计这属于 P5 前置，不纳入本脚本。
+# `--all-targets` 现在由 scripts/check-swarm-features.sh 在四种组合下覆盖；
+# 本脚本仍只守“精简依赖图 + lib/bins 编译”，作为 Mini 依赖的快速门。
 #
 # 用法：bash scripts/check-swarm-mini-deps.sh
 # 退出码：0 通过；1 依赖图命中或编译失败。
@@ -29,4 +29,4 @@ echo "[swarm-mini-deps] cargo check -p peri-swarm --no-default-features --lib --
 "$cargo" check --locked -p peri-swarm --no-default-features --lib --bins
 echo "[swarm-mini-deps] OK: lib + bins 在 --no-default-features 下编译通过"
 
-echo "[swarm-mini-deps] NOTE: --all-targets 不纳入通过条件（tests/it 的 full-only 模块属 P5 前置）"
+echo "[swarm-mini-deps] NOTE: --all-targets 与 telemetry/rivet 组合由 scripts/check-swarm-features.sh 覆盖"
