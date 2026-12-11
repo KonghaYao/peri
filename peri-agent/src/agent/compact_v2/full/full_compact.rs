@@ -248,12 +248,14 @@ pub(in crate::agent::compact_v2) async fn full_compact_inner_with_hard_memory(
     // active 来自当前可见上下文（激活标记 + SkillTool 调用），作为重载义务；
     // historical 来自整条 transcript 与上一份 continuation 摘要，只作为清单，
     // 不把显式结束的 mode 变成重载指令。ensure_skill_recovery 幂等。
-    let skill_messages: Vec<BaseMessage> = transcript
-        .entries()
-        .iter()
-        .filter_map(|entry| entry.as_message().cloned())
-        .collect();
-    let prior = super::extract_skill_recovery_sections(&skill_messages);
+    // 只借用 transcript 条目并复制去重后的名称：整份历史可能很大，这里不需要
+    // BaseMessage 的所有权。
+    let prior = super::extract_skill_recovery_sections(
+        transcript
+            .entries()
+            .iter()
+            .filter_map(|entry| entry.as_message()),
+    );
     let active = super::summary::merged_skill_names(
         super::summary::merged_skill_names(
             super::extract_skill_names(&visible),
@@ -263,8 +265,18 @@ pub(in crate::agent::compact_v2) async fn full_compact_inner_with_hard_memory(
     );
     let historical = super::summary::merged_skill_names(
         super::summary::merged_skill_names(
-            super::extract_skill_names(&skill_messages),
-            super::extract_skill_tool_names(&skill_messages),
+            super::extract_skill_names(
+                transcript
+                    .entries()
+                    .iter()
+                    .filter_map(|entry| entry.as_message()),
+            ),
+            super::extract_skill_tool_names(
+                transcript
+                    .entries()
+                    .iter()
+                    .filter_map(|entry| entry.as_message()),
+            ),
         ),
         prior.historical,
     );

@@ -27,6 +27,11 @@ YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
+# releases 列表分页：GitHub 按页返回，默认只查第一页会漏掉更老的稳定版本。
+# 10 页（300 条）足以覆盖正常发布历史，同时避免异常分页导致无限请求。
+MAX_RELEASE_PAGES=10
+RELEASE_PAGE_SIZE=30
+
 info()    { echo -e "${GREEN}[INFO]${NC}  $*"; }
 warn()    { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
@@ -243,6 +248,17 @@ select_latest_stable_tag() {
     '
 }
 
+# candidate 严格新于 current 时返回 0（两者都是已校验的 agent-vX.Y.Z）。
+tag_version_greater() {
+    local candidate="${1#agent-v}" current="${2#agent-v}"
+    local c_major c_minor c_patch o_major o_minor o_patch
+    IFS=. read -r c_major c_minor c_patch <<< "${candidate}"
+    IFS=. read -r o_major o_minor o_patch <<< "${current}"
+    (( 10#${c_major} > 10#${o_major} ||
+        (10#${c_major} == 10#${o_major} && (10#${c_minor} > 10#${o_minor} ||
+            (10#${c_minor} == 10#${o_minor} && 10#${c_patch} > 10#${o_patch}))) ))
+}
+
 # API 不可达时给出可行出路：代理需单独配置，或改用固定版本安装（该路径不查询 API）。
 api_unreachable_hint() {
     warn "GitHub API (api.github.com) is unreachable."
@@ -389,15 +405,44 @@ main() {
         info "Found release: ${VERSION_TAG} (pinned; GitHub API not queried)"
     else
         step "Fetching latest stable agent release..."
-        RELEASES_JSON=$(github_api "${GITHUB_API}/releases?per_page=30") || {
-            error "Failed to fetch releases from GitHub."
-            api_unreachable_hint
-            exit 1
-        }
-        # 只从 stable 中选最高语义版本（过滤 prerelease/draft，不按 API 顺序取第一条）；
-        # 解析失败时 fail-closed，绝不默认选第一个 release。
-        SELECT_RC=0
-        VERSION_TAG=$(printf '%s\n' "${RELEASES_JSON}" | select_latest_stable_tag) || SELECT_RC=$?
+        # GitHub 列表按页返回（默认每页 30 条）：只看第一页会把更早发布、但仍更高的
+        # 稳定版排除在 latest 之外。逐页扫描到短页/空页或上限，跨页比较版本。
+        VERSION_TAG=""
+        SELECT_RC=1
+        page=1
+        while (( page <= MAX_RELEASE_PAGES )); do
+            if (( page == 1 )); then
+                releases_url="${GITHUB_API}/releases?per_page=${RELEASE_PAGE_SIZE}"
+            else
+                releases_url="${GITHUB_API}/releases?per_page=${RELEASE_PAGE_SIZE}&page=${page}"
+            fi
+            RELEASES_JSON=$(github_api "${releases_url}") || {
+                error "Failed to fetch releases from GitHub."
+                api_unreachable_hint
+                exit 1
+            }
+
+            PAGE_TAG=""
+            PAGE_RC=0
+            PAGE_TAG=$(printf '%s\n' "${RELEASES_JSON}" | select_latest_stable_tag) || PAGE_RC=$?
+            if [[ "${PAGE_RC}" -eq 2 ]]; then
+                SELECT_RC=2
+                break
+            fi
+            if [[ "${PAGE_RC}" -eq 0 ]]; then
+                if [[ -z "${VERSION_TAG}" ]] || tag_version_greater "${PAGE_TAG}" "${VERSION_TAG}"; then
+                    VERSION_TAG="${PAGE_TAG}"
+                fi
+                SELECT_RC=0
+            fi
+
+            page_release_count=$(printf '%s\n' "${RELEASES_JSON}" | grep -c '"tag_name"[[:space:]]*:' || true)
+            if (( page_release_count < RELEASE_PAGE_SIZE )); then
+                break
+            fi
+            page=$((page + 1))
+        done
+
         if [[ "${SELECT_RC}" -ne 0 ]]; then
             if [[ "${SELECT_RC}" -eq 1 ]]; then
                 error "No stable agent release found (need agent-v<MAJOR>.<MINOR>.<PATCH>; prerelease/draft and non-semver tags are ignored)."

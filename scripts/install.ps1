@@ -207,11 +207,27 @@ function Main {
         info "Found release: $VersionTag (pinned; GitHub API not queried)"
     } else {
         step "Fetching latest stable agent release..."
-        $Releases = Invoke-GitHubApiOrNull "$GitHubApi/releases?per_page=30"
-        if (-not $Releases) {
-            error "Failed to fetch releases from GitHub."
-            Write-ApiHint
-            exit 1
+        # 列表按页返回；逐页扫描到短页/空页或上限，跨页比较版本，避免只看第一页。
+        $MaxReleasePages = 10
+        $ReleasePageSize = 30
+        $Releases = @()
+        for ($Page = 1; $Page -le $MaxReleasePages; $Page++) {
+            $ReleasesUrl = if ($Page -eq 1) {
+                "$GitHubApi/releases?per_page=$ReleasePageSize"
+            } else {
+                "$GitHubApi/releases?per_page=$ReleasePageSize&page=$Page"
+            }
+            $PageReleases = @(Invoke-GitHubApiOrNull $ReleasesUrl)
+            if ($PageReleases.Count -eq 0) {
+                if ($Page -eq 1) {
+                    error "Failed to fetch releases from GitHub."
+                    Write-ApiHint
+                    exit 1
+                }
+                break
+            }
+            $Releases += $PageReleases
+            if ($PageReleases.Count -lt $ReleasePageSize) { break }
         }
 
         # 只从 stable 中选最高语义版本（过滤 prerelease/draft，不按 API 顺序取第一条）

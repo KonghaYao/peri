@@ -444,6 +444,48 @@ fn prose_backtick_does_not_suppress_active_recovery() {
 }
 
 #[test]
+fn borrowed_transcript_entries_match_slice_skill_extraction() {
+    use peri_acp_types::messages::BaseMessage;
+
+    let prior = BaseMessage::human(format!(
+        "{}\n\n## Recovery resources\n- SkillTool(\"alpha\")\n\n## Historical skills (inventory only)\n- `beta`",
+        peri_acp_types::compact::CONTINUATION_HINT
+    ));
+    let mut transcript = crate::session::transcript::MessageTranscript::new();
+    transcript.append(prior.clone());
+
+    // Full Compact 只借 transcript 条目：引用迭代器必须与原切片路径逐项等价。
+    let borrowed = transcript
+        .entries()
+        .iter()
+        .filter_map(|entry| entry.as_message());
+    assert_eq!(
+        crate::agent::compact_v2::full::extract_skill_recovery_sections(borrowed),
+        crate::agent::compact_v2::full::extract_skill_recovery_sections(std::slice::from_ref(
+            &prior
+        ))
+    );
+    assert_eq!(
+        crate::agent::compact_v2::full::extract_skill_names(
+            transcript
+                .entries()
+                .iter()
+                .filter_map(|entry| entry.as_message())
+        ),
+        crate::agent::compact_v2::full::extract_skill_names(std::slice::from_ref(&prior))
+    );
+    assert_eq!(
+        crate::agent::compact_v2::full::extract_skill_tool_names(
+            transcript
+                .entries()
+                .iter()
+                .filter_map(|entry| entry.as_message())
+        ),
+        crate::agent::compact_v2::full::extract_skill_tool_names(&[prior])
+    );
+}
+
+#[test]
 fn prior_active_recovery_survives_a_second_full() {
     use peri_acp_types::messages::BaseMessage;
 

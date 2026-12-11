@@ -4,10 +4,14 @@ use super::*;
 use peri_mcp_core::registry::{exact_version_path, list_servers_page_path, search_servers_path};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
+
+/// 分块响应的单块大小；足以让客户端在超过上限时停在传输中途。
+const STUB_CHUNK_BYTES: usize = 16 * 1024;
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -24,6 +28,10 @@ struct StubResponse {
     status: u16,
     body: Vec<u8>,
     headers: Vec<(String, String)>,
+    /// 不发送 Content-Length，改用 chunked 传输（覆盖无长度声明的响应路径）。
+    chunked: bool,
+    /// chunked 路径已成功写入 socket 的正文字节数，用于断言客户端提前停止读取。
+    sent_bytes: Option<Arc<AtomicUsize>>,
 }
 
 impl StubResponse {
@@ -32,6 +40,7 @@ impl StubResponse {
             status: 200,
             body: fixture_bytes(name),
             headers: vec![("Content-Type".into(), "application/json".into())],
+            ..Self::default()
         }
     }
 
@@ -40,7 +49,22 @@ impl StubResponse {
             status,
             body: body.as_bytes().to_vec(),
             headers: vec![("Content-Type".into(), "application/json".into())],
+            ..Self::default()
         }
+    }
+
+    fn chunked(status: u16, body: Vec<u8>) -> (Self, Arc<AtomicUsize>) {
+        let sent = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                status,
+                body,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                chunked: true,
+                sent_bytes: Some(Arc::clone(&sent)),
+            },
+            sent,
+        )
     }
 }
 
@@ -166,12 +190,19 @@ async fn handle_one(
         _ => "Error",
     };
 
-    let mut out = format!(
-        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        response.status,
-        reason,
-        response.body.len()
-    );
+    let mut out = if response.chunked {
+        format!(
+            "HTTP/1.1 {} {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n",
+            response.status, reason
+        )
+    } else {
+        format!(
+            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            response.status,
+            reason,
+            response.body.len()
+        )
+    };
     for (k, v) in &response.headers {
         out.push_str(k);
         out.push_str(": ");
@@ -180,7 +211,21 @@ async fn handle_one(
     }
     out.push_str("\r\n");
     socket.write_all(out.as_bytes()).await?;
-    socket.write_all(&response.body).await?;
+    if response.chunked {
+        for chunk in response.body.chunks(STUB_CHUNK_BYTES) {
+            socket
+                .write_all(format!("{:X}\r\n", chunk.len()).as_bytes())
+                .await?;
+            socket.write_all(chunk).await?;
+            socket.write_all(b"\r\n").await?;
+            if let Some(sent) = &response.sent_bytes {
+                sent.fetch_add(chunk.len(), Ordering::SeqCst);
+            }
+        }
+        socket.write_all(b"0\r\n\r\n").await?;
+    } else {
+        socket.write_all(&response.body).await?;
+    }
     Ok(())
 }
 
@@ -360,6 +405,7 @@ async fn invalid_json_is_typed_error() {
                 status: 200,
                 body: b"{not-json".to_vec(),
                 headers: vec![("Content-Type".into(), "application/json".into())],
+                ..StubResponse::default()
             },
         );
         r
@@ -418,6 +464,61 @@ async fn default_client_rejects_redirect_to_non_loopback_http() {
     }
     // 仅应命中 mock 一次；evil Location 主机不得被请求。
     assert_eq!(mock.requests.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn chunked_response_without_content_length_stops_at_limit() {
+    // §11：没有 Content-Length 时也必须边读边限流；body 远大于 socket 缓冲，
+    // 客户端若等读完再判断，服务端会把整份 body 写完。
+    let path = list_path(30);
+    let body_len = MAX_RESPONSE_BYTES * 8;
+    let (stub, sent) = StubResponse::chunked(200, vec![b'x'; body_len]);
+    let mut routes = HashMap::new();
+    routes.insert(path, stub);
+    let mock = MockRegistry::start(routes).await;
+
+    let err = mock.client().list_latest(None).await.unwrap_err();
+    assert!(matches!(
+        err,
+        RegistryClientError::ResponseTooLarge { limit } if limit == MAX_RESPONSE_BYTES
+    ));
+
+    // 让仍可能缓存中的写先生效，再断言服务端没有写完。
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let sent = sent.load(Ordering::SeqCst);
+    assert!(
+        sent < body_len,
+        "client must stop reading as soon as the limit is crossed (sent {sent} of {body_len})"
+    );
+}
+
+#[tokio::test]
+async fn chunked_error_response_is_limited_but_keeps_preview() {
+    let path = list_path(30);
+    // 小错误体：仍按既有契约只保留 512 字节预览。
+    let (small, _) = StubResponse::chunked(500, vec![b'e'; 600]);
+    let mut routes = HashMap::new();
+    routes.insert(path.clone(), small);
+    let mock = MockRegistry::start(routes).await;
+    let err = mock.client().list_latest(None).await.unwrap_err();
+    match err {
+        RegistryClientError::Server { status, body } => {
+            assert_eq!(status, 500);
+            assert_eq!(body.len(), 512, "error preview stays bounded");
+        }
+        other => panic!("expected bounded preview on HTTP 500, got {other:?}"),
+    }
+
+    // 大错误体同样受 2 MiB 上限，不因状态错误而整份读入。
+    let (large, _) = StubResponse::chunked(500, vec![b'e'; MAX_RESPONSE_BYTES * 8]);
+    let mut routes = HashMap::new();
+    routes.insert(path, large);
+    let mock = MockRegistry::start(routes).await;
+    let err = mock.client().list_latest(None).await.unwrap_err();
+    assert!(matches!(
+        err,
+        RegistryClientError::ResponseTooLarge { limit } if limit == MAX_RESPONSE_BYTES
+    ));
 }
 
 #[test]

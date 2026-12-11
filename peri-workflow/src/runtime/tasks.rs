@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::fmt::{self, Debug, Formatter};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -322,6 +323,41 @@ struct WorkflowTaskEntry {
     claim_id: Option<String>,
     /// 进入终态的时刻（wall clock 毫秒；仅用于保留窗口淘汰，不序列化）。
     terminal_at_ms: Option<i64>,
+    /// 已预留、等待锁外 journal 提交的终态；提交完成前对外仍保持活跃记录。
+    pending_terminal: Option<PendingTerminal>,
+}
+
+/// 两阶段终态的第一阶段：在任务表锁内固定候选终态并独占该任务的提交权。
+///
+/// `record` 是 journal 看到的终态快照；提交成功后才写回任务表并追加事件。
+struct PendingTerminal {
+    reservation_id: u64,
+    record: WorkflowTaskRecord,
+    at_ms: i64,
+}
+
+/// 已释放任务表锁的终态提交权；锁外完成 journal 后凭它发布唯一终态。
+struct ReservedTerminal {
+    key: (String, String),
+    reservation_id: u64,
+    record: WorkflowTaskRecord,
+    cancel: Option<CancellationToken>,
+}
+
+/// 终态准备结果：无 journal 的任务立即提交，tool 任务先预留。
+enum TerminalPreparation {
+    Applied {
+        record: WorkflowTaskRecord,
+        cancel: Option<CancellationToken>,
+    },
+    Reserved(ReservedTerminal),
+}
+
+/// 一批取消预留：非 tool 任务已提交，tool 任务的 journal 提交须在锁外完成。
+struct CancelBatch {
+    cancelled: Vec<String>,
+    reserved: Vec<ReservedTerminal>,
+    tokens: Vec<CancellationToken>,
 }
 
 /// session 级任务表（含任务事件日志、订阅通知与关闭门）。
@@ -334,6 +370,8 @@ pub struct WorkflowTaskTable {
     /// 终态通知（装配期一次绑定；见 [`TerminalSink`] 契约）。
     terminal_sink: parking_lot::RwLock<Option<TerminalSink>>,
     tool_commit: parking_lot::RwLock<Option<ToolCommit>>,
+    /// 终态提交预留的单调标识（只用于核对锁外提交权）。
+    reservations: AtomicU64,
 }
 
 impl WorkflowTaskTable {
@@ -352,6 +390,7 @@ impl WorkflowTaskTable {
             gate,
             terminal_sink: parking_lot::RwLock::new(None),
             tool_commit: parking_lot::RwLock::new(None),
+            reservations: AtomicU64::new(1),
         }
     }
 
@@ -442,7 +481,12 @@ impl WorkflowTaskTable {
         Self::trim_locked(&mut inner, now_ms());
         let key = (run_id.clone(), task_id.clone());
         if let Some(existing) = inner.tasks.get(&key) {
-            return PublishOutcome::AlreadyKnown(existing.record.clone());
+            // 预留中的 tool 终态已经确定，只是 journal 尚未落盘；重复发布看到同一候选。
+            let record = existing
+                .pending_terminal
+                .as_ref()
+                .map_or_else(|| existing.record.clone(), |pending| pending.record.clone());
+            return PublishOutcome::AlreadyKnown(record);
         }
         let now = now_ms();
         // run 级栅栏对两种任务都生效；agent 级栅栏只命中 agent 任务。
@@ -468,25 +512,39 @@ impl WorkflowTaskTable {
                 cancel: None,
                 claim_id: None,
                 terminal_at_ms: None,
+                pending_terminal: None,
             },
         );
         inner.order.push(key.clone());
         self.commit_locked(&mut inner, WorkflowTaskEventKind::Published, &record);
-        if let Some(reason) = kill_reason {
-            // kill 栅栏命中：同一次临界区内补一条终态事件（published → cancelled）。
-            let terminal = self.write_terminal_locked(
+        let terminal = kill_reason.map(|reason| {
+            // kill 栅栏命中：补一条终态事件（published → cancelled）。tool 任务的
+            // journal 提交与普通结算走同一预留 + 锁外提交路径。
+            self.prepare_terminal_locked(
                 &mut inner,
                 &key,
                 WorkflowTaskState::Cancelled,
                 TerminalPayload::Clear,
                 Some(reason.unwrap_or_else(|| "workflow run killed".to_string())),
                 now,
-            );
-            if let Some(record) = terminal {
-                return PublishOutcome::Published(record);
+            )
+        });
+        drop(inner);
+        match terminal {
+            Some(Some(TerminalPreparation::Applied { record, .. })) => {
+                // kill 栅栏命中的发布任务没有执行句柄需要触发。
+                PublishOutcome::Published(record)
             }
+            Some(Some(TerminalPreparation::Reserved(reservation))) => {
+                match self.complete_reserved(reservation, false) {
+                    SettleOutcome::Settled(record) | SettleOutcome::AlreadyTerminal(record) => {
+                        PublishOutcome::Published(record)
+                    }
+                    _ => PublishOutcome::Published(record),
+                }
+            }
+            _ => PublishOutcome::Published(record),
         }
-        PublishOutcome::Published(record)
     }
 
     /// 登记执行：`published → executing`，登记取消句柄（唯一 claim）。
@@ -504,6 +562,9 @@ impl WorkflowTaskTable {
         let Some(entry) = inner.tasks.get_mut(&key) else {
             return ClaimOutcome::NotFound;
         };
+        if let Some(pending) = &entry.pending_terminal {
+            return ClaimOutcome::AlreadyTerminal(pending.record.clone());
+        }
         match entry.record.state {
             WorkflowTaskState::Published => {
                 entry.record.state = WorkflowTaskState::Executing;
@@ -528,6 +589,9 @@ impl WorkflowTaskTable {
         let mut inner = self.inner.lock();
         let key = (run_id.to_owned(), task_id.to_owned());
         let entry = inner.tasks.get(&key)?;
+        if entry.pending_terminal.is_some() {
+            return None;
+        }
         if entry.record.state == WorkflowTaskState::Executing
             && entry.claim_id.as_deref() == Some(claim_id)
         {
@@ -643,6 +707,10 @@ impl WorkflowTaskTable {
             self.notify_terminal(&record);
             return SettleOutcome::AlreadyTerminal(record);
         }
+        if let Some(pending) = &entry.pending_terminal {
+            // 另一路已预留终态（journal 提交中）：候选终态即唯一终态，等待其发布。
+            return SettleOutcome::AlreadyTerminal(pending.record.clone());
+        }
         if admission == SettleAdmission::ExecutingOnly
             && entry.record.state != WorkflowTaskState::Executing
         {
@@ -657,34 +725,53 @@ impl WorkflowTaskTable {
                 .run_kills
                 .insert(run_id.to_string(), Some(detail.clone()));
         }
-        let record = self.write_terminal_locked(&mut inner, &key, state, payload, reason, now_ms());
-        if let Some(detail) = scope_failure {
-            self.cancel_matching_locked(&mut inner, |record| record.run_id == run_id, Some(detail));
-        }
-        match record {
-            Some(record) => SettleOutcome::Settled(record),
+        let prepared =
+            self.prepare_terminal_locked(&mut inner, &key, state, payload, reason, now_ms());
+        let cancelled = scope_failure.map(|detail| {
+            self.cancel_matching_locked(&mut inner, |record| record.run_id == run_id, Some(detail))
+        });
+        drop(inner);
+        let outcome = match prepared {
+            Some(TerminalPreparation::Applied { record, .. }) => {
+                // 结算已完成：只清空句柄，不触发取消。
+                SettleOutcome::Settled(record)
+            }
+            Some(TerminalPreparation::Reserved(reservation)) => {
+                self.complete_reserved(reservation, false)
+            }
             None => SettleOutcome::NotFound,
+        };
+        if let Some(batch) = cancelled {
+            self.finish_cancellation(batch);
         }
+        outcome
     }
 
-    /// 取消单个任务：同一临界区内完成「非终态判断 + 写 cancelled + 取取消句柄」，
-    /// 只有本次提交成功的调用方才触发句柄。
+    /// 取消单个任务：同一临界区内完成「非终态判断 + 预留终态 + 取取消句柄」，
+    /// 只有本次提交成功的调用方才触发句柄。tool 任务的 journal 写入在锁外完成，
+    /// 之后重新取锁核对预留并发布唯一终态。
     ///
-    /// 另一路已先进入终态时返回 `AlreadyTerminal` 且**不**触发取消（句柄仍归
-    /// 首次结算方所有）：不存在「token 已取出但从未触发」的窗口。
+    /// 另一路已先进入终态（或已预留终态）时返回 `AlreadyTerminal` 且**不**触发
+    /// 取消（句柄仍归首次结算方所有）：不存在「token 已取出但从未触发」的窗口。
     pub fn cancel(&self, run_id: &str, task_id: &str, reason: Option<String>) -> SettleOutcome {
         let mut inner = self.inner.lock();
         let key = (run_id.to_string(), task_id.to_string());
-        let Some(entry) = inner.tasks.get_mut(&key) else {
+        let Some(entry) = inner.tasks.get(&key) else {
             return SettleOutcome::NotFound;
         };
         if entry.record.state.is_terminal() {
             return SettleOutcome::AlreadyTerminal(entry.record.clone());
         }
+        if let Some(pending) = &entry.pending_terminal {
+            return SettleOutcome::AlreadyTerminal(pending.record.clone());
+        }
         let marks_unknown = entry.record.state == WorkflowTaskState::Executing
             && entry.record.kind() == WorkflowTaskKind::Tool;
-        let token = entry.cancel.take();
-        let record = self.write_terminal_locked(
+        if marks_unknown {
+            // 执行中的 tool 被取消：调用可能已 dispatch，run 终态标记未知副作用。
+            inner.unknown_side_effects.insert(run_id.to_string());
+        }
+        let prepared = self.prepare_terminal_locked(
             &mut inner,
             &key,
             WorkflowTaskState::Cancelled,
@@ -692,16 +779,17 @@ impl WorkflowTaskTable {
             reason,
             now_ms(),
         );
-        if marks_unknown {
-            // 执行中的 tool 被取消：调用可能已 dispatch，run 终态标记未知副作用。
-            inner.unknown_side_effects.insert(run_id.to_string());
-        }
         drop(inner);
-        if let Some(token) = token {
-            token.cancel();
-        }
-        match record {
-            Some(record) => SettleOutcome::Settled(record),
+        match prepared {
+            Some(TerminalPreparation::Applied { record, cancel }) => {
+                if let Some(token) = cancel {
+                    token.cancel();
+                }
+                SettleOutcome::Settled(record)
+            }
+            Some(TerminalPreparation::Reserved(reservation)) => {
+                self.complete_reserved(reservation, true)
+            }
             None => SettleOutcome::NotFound,
         }
     }
@@ -711,24 +799,30 @@ impl WorkflowTaskTable {
     /// 先原子置 run 级 kill 栅栏，再取未终态任务：kill 期间（Node 仍可能）发布的新
     /// 任务命中栅栏，直接落 `cancelled`，不逃逸出本轮 kill。
     pub fn cancel_run(&self, run_id: &str, reason: Option<String>) -> Vec<String> {
-        let mut inner = self.inner.lock();
-        inner.run_kills.insert(run_id.to_string(), reason.clone());
-        self.cancel_matching_locked(&mut inner, |record| record.run_id == run_id, reason)
+        let batch = {
+            let mut inner = self.inner.lock();
+            inner.run_kills.insert(run_id.to_string(), reason.clone());
+            self.cancel_matching_locked(&mut inner, |record| record.run_id == run_id, reason)
+        };
+        self.finish_cancellation(batch)
     }
 
     /// 取消某 run 下指定 agent 的全部未终态任务（单 agent kill 路径）。
     ///
     /// 与 [`Self::cancel_run`] 同构：先置 agent 级 kill 栅栏，再取消已登记任务。
     pub fn cancel_agent(&self, run_id: &str, agent_id: u64, reason: Option<String>) -> Vec<String> {
-        let mut inner = self.inner.lock();
-        inner
-            .agent_kills
-            .insert((run_id.to_string(), agent_id), reason.clone());
-        self.cancel_matching_locked(
-            &mut inner,
-            |record| record.run_id == run_id && record.agent_id == Some(agent_id),
-            reason,
-        )
+        let batch = {
+            let mut inner = self.inner.lock();
+            inner
+                .agent_kills
+                .insert((run_id.to_string(), agent_id), reason.clone());
+            self.cancel_matching_locked(
+                &mut inner,
+                |record| record.run_id == run_id && record.agent_id == Some(agent_id),
+                reason,
+            )
+        };
+        self.finish_cancellation(batch)
     }
 
     /// 记录该 run 存在不可确认的脚本工具副作用（幂等；不改变任务状态）。
@@ -759,61 +853,84 @@ impl WorkflowTaskTable {
     }
 
     /// 单次临界区内取消全部命中任务：CAS → 追加事件 → 收集取消句柄（锁外触发）。
+    ///
+    /// tool 任务的 journal 落盘不能在表锁内做：这里只登记候选终态并返回预留，
+    /// 调用方释放锁后经 [`Self::finish_cancellation`] 完成提交。
     fn cancel_matching_locked(
         &self,
         inner: &mut TableInner,
         predicate: impl Fn(&WorkflowTaskRecord) -> bool,
         reason: Option<String>,
-    ) -> Vec<String> {
+    ) -> CancelBatch {
         let now = now_ms();
         let keys: Vec<(String, String)> = inner
             .order
             .iter()
             .filter(|key| {
                 inner.tasks.get(*key).is_some_and(|entry| {
-                    !entry.record.state.is_terminal() && predicate(&entry.record)
+                    !entry.record.state.is_terminal()
+                        && entry.pending_terminal.is_none()
+                        && predicate(&entry.record)
                 })
             })
             .cloned()
             .collect();
-        let mut tokens = Vec::new();
-        let mut cancelled = Vec::new();
+        let mut batch = CancelBatch {
+            cancelled: Vec::new(),
+            reserved: Vec::new(),
+            tokens: Vec::new(),
+        };
         for key in keys {
             // 取消一个**执行中**的 tool 任务 = MCP 调用可能已 dispatch 且不强行中断：
             // run 终态必须带「未知副作用」（kill 路径的置位来源）。
-            let mut marks_unknown = false;
-            if let Some(entry) = inner.tasks.get_mut(&key) {
-                marks_unknown = entry.record.state == WorkflowTaskState::Executing
-                    && entry.record.kind() == WorkflowTaskKind::Tool;
-                if let Some(token) = entry.cancel.take() {
-                    tokens.push(token);
-                }
-            }
+            let marks_unknown = inner.tasks.get(&key).is_some_and(|entry| {
+                entry.record.state == WorkflowTaskState::Executing
+                    && entry.record.kind() == WorkflowTaskKind::Tool
+            });
             if marks_unknown {
                 inner.unknown_side_effects.insert(key.0.clone());
             }
-            let Some(record) = self.write_terminal_locked(
+            match self.prepare_terminal_locked(
                 inner,
                 &key,
                 WorkflowTaskState::Cancelled,
                 TerminalPayload::Clear,
                 reason.clone(),
                 now,
-            ) else {
-                continue;
-            };
-            cancelled.push(record.task_id);
+            ) {
+                Some(TerminalPreparation::Applied { record, cancel }) => {
+                    batch.cancelled.push(record.task_id);
+                    if let Some(token) = cancel {
+                        batch.tokens.push(token);
+                    }
+                }
+                Some(TerminalPreparation::Reserved(reservation)) => {
+                    batch.reserved.push(reservation);
+                }
+                None => {}
+            }
         }
-        for token in tokens {
-            token.cancel();
-        }
-        cancelled
+        batch
     }
 
-    /// 持锁内的终态写入：更新记录 → 追加事件 → 发订阅唤醒。
+    /// 锁外完成一批取消：先触发已提交任务的取消句柄，再逐条提交预留的 journal。
+    fn finish_cancellation(&self, mut batch: CancelBatch) -> Vec<String> {
+        for token in batch.tokens.drain(..) {
+            token.cancel();
+        }
+        for reservation in batch.reserved {
+            if let SettleOutcome::Settled(record) = self.complete_reserved(reservation, true) {
+                batch.cancelled.push(record.task_id);
+            }
+        }
+        batch.cancelled
+    }
+
+    /// 在任务表锁内准备终态：无 journal 的任务直接提交；tool 任务只预留提交权。
     ///
-    /// 返回写入后的记录；任务不存在返回 `None`。调用方必须已持有 `inner`。
-    fn write_terminal_locked(
+    /// tool 的 `write_all`/`sync_data` 可能很慢，不能在会话级任务表锁内执行；
+    /// 预留期间记录仍保持活跃，但 claim / 取消 / 再次结算都会读到候选终态并被拒绝。
+    fn prepare_terminal_locked(
         &self,
         inner: &mut TableInner,
         key: &(String, String),
@@ -821,59 +938,155 @@ impl WorkflowTaskTable {
         payload: TerminalPayload,
         reason: Option<String>,
         now: i64,
-    ) -> Option<WorkflowTaskRecord> {
+    ) -> Option<TerminalPreparation> {
         let entry = inner.tasks.get_mut(key)?;
-        if entry.record.state.is_terminal() {
+        if entry.record.state.is_terminal() || entry.pending_terminal.is_some() {
             return None;
         }
-        entry.record.state = state;
+        let record = Self::terminal_record(&entry.record, state, payload, reason);
+        let cancel = entry.cancel.take();
+        if record.params.tool_call().is_some() && self.tool_commit.read().is_some() {
+            let reservation_id = self.reservations.fetch_add(1, Ordering::Relaxed);
+            entry.pending_terminal = Some(PendingTerminal {
+                reservation_id,
+                record: record.clone(),
+                at_ms: now,
+            });
+            return Some(TerminalPreparation::Reserved(ReservedTerminal {
+                key: key.clone(),
+                reservation_id,
+                record,
+                cancel,
+            }));
+        }
+        entry.record = record.clone();
+        entry.terminal_at_ms = Some(now);
+        self.commit_locked(inner, record.state.into(), &record);
+        Some(TerminalPreparation::Applied { record, cancel })
+    }
+
+    /// 应用终态载荷到记录副本；不改任务表状态。
+    fn terminal_record(
+        record: &WorkflowTaskRecord,
+        state: WorkflowTaskState,
+        payload: TerminalPayload,
+        reason: Option<String>,
+    ) -> WorkflowTaskRecord {
+        let mut record = record.clone();
+        record.state = state;
         match payload {
             TerminalPayload::Agent(result) => {
-                entry.record.result = result;
-                entry.record.tool_outcome = None;
+                record.result = result;
+                record.tool_outcome = None;
             }
             TerminalPayload::Tool(outcome) => {
-                entry.record.result = None;
-                entry.record.tool_outcome = outcome;
+                record.result = None;
+                record.tool_outcome = outcome;
             }
             TerminalPayload::Clear => {
-                entry.record.result = None;
-                entry.record.tool_outcome = None;
+                record.result = None;
+                record.tool_outcome = None;
             }
         }
-        entry.record.reason = reason;
-        let mut cancel_run = None;
-        if let Some((tool_name, _)) = entry.record.params.tool_call() {
-            let commit_error = self
-                .tool_commit
-                .read()
-                .as_ref()
-                .and_then(|commit| commit(&entry.record).err());
-            if let Some(detail) = commit_error {
-                entry.record.tool_outcome = Some(WorkflowToolOutcome::error(
+        record.reason = reason;
+        record
+    }
+
+    /// 锁外完成 tool journal 提交，再取锁核对预留并发布唯一终态。
+    fn complete_reserved(
+        &self,
+        reservation: ReservedTerminal,
+        trigger_cancel: bool,
+    ) -> SettleOutcome {
+        let commit = self
+            .tool_commit
+            .read()
+            .as_ref()
+            .map_or(Ok(()), |commit| commit(&reservation.record));
+        self.finish_reserved_terminal(reservation, commit, trigger_cancel)
+    }
+
+    /// 第二阶段：核对提交权 → 写入终态 → 追加事件。
+    ///
+    /// journal 失败时把候选记录改写为 `failed` + `outcome_unknown`，置位 run 的
+    /// 未知副作用与取消栅栏，并取消该 run 其余未终态任务；这样即使日志未落盘，
+    /// 恢复也不会把未确认的工具结果当成已提交前缀复用。
+    fn finish_reserved_terminal(
+        &self,
+        reservation: ReservedTerminal,
+        commit: Result<(), String>,
+        trigger_cancel: bool,
+    ) -> SettleOutcome {
+        let (record, fence_run) = {
+            let mut inner = self.inner.lock();
+            let (mut record, at_ms) = {
+                let Some(entry) = inner.tasks.get_mut(&reservation.key) else {
+                    return SettleOutcome::NotFound;
+                };
+                let Some(pending) = entry.pending_terminal.take() else {
+                    warn!(
+                        target: "workflow",
+                        task_id = %reservation.key.1,
+                        "workflow task terminal reservation disappeared"
+                    );
+                    return if entry.record.state.is_terminal() {
+                        SettleOutcome::AlreadyTerminal(entry.record.clone())
+                    } else {
+                        SettleOutcome::NotFound
+                    };
+                };
+                if pending.reservation_id != reservation.reservation_id {
+                    warn!(
+                        target: "workflow",
+                        task_id = %reservation.key.1,
+                        "workflow task terminal reservation changed before commit"
+                    );
+                    entry.pending_terminal = Some(pending);
+                    return SettleOutcome::AlreadyTerminal(entry.record.clone());
+                }
+                (pending.record, pending.at_ms)
+            };
+
+            let mut fence_run = None;
+            if let Err(detail) = commit {
+                let tool_name = record
+                    .params
+                    .tool_call()
+                    .map_or_else(String::new, |(name, _)| name.to_owned());
+                record.tool_outcome = Some(WorkflowToolOutcome::error(
                     crate::protocol::WorkflowToolErrorCode::OutcomeUnknown,
-                    tool_name,
+                    &tool_name,
                     &detail,
                 ));
-                entry.record.state = WorkflowTaskState::Failed;
-                entry.record.reason = Some(detail.clone());
-                inner.unknown_side_effects.insert(key.0.clone());
+                record.state = WorkflowTaskState::Failed;
+                record.reason = Some(detail.clone());
+                inner.unknown_side_effects.insert(record.run_id.clone());
                 if let std::collections::hash_map::Entry::Vacant(fence) =
-                    inner.run_kills.entry(key.0.clone())
+                    inner.run_kills.entry(record.run_id.clone())
                 {
                     fence.insert(Some(detail.clone()));
-                    cancel_run = Some(detail);
+                    fence_run = Some(detail);
                 }
             }
+            if let Some(entry) = inner.tasks.get_mut(&reservation.key) {
+                entry.record = record.clone();
+                entry.cancel = None;
+                entry.terminal_at_ms = Some(at_ms);
+            }
+            self.commit_locked(&mut inner, record.state.into(), &record);
+            (record, fence_run)
+        };
+
+        if trigger_cancel {
+            if let Some(token) = reservation.cancel {
+                token.cancel();
+            }
         }
-        entry.cancel = None;
-        entry.terminal_at_ms = Some(now);
-        let record = entry.record.clone();
-        self.commit_locked(inner, record.state.into(), &record);
-        if let Some(detail) = cancel_run {
-            self.cancel_matching_locked(inner, |other| other.run_id == key.0, Some(detail));
+        if let Some(detail) = fence_run {
+            // 日志失败后的取消栅栏在锁外收敛其余任务（各自仍走预留 + 锁外提交）。
+            self.cancel_run(&record.run_id, Some(detail));
         }
-        Some(record)
+        SettleOutcome::Settled(record)
     }
 
     pub fn get(&self, run_id: &str, task_id: &str) -> Option<WorkflowTaskRecord> {

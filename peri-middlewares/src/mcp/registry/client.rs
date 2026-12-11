@@ -179,7 +179,7 @@ impl RegistryClient {
 
     async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, RegistryClientError> {
         let url = format!("{}{path}", self.base_url);
-        let response = self
+        let mut response = self
             .http
             .get(&url)
             .header(reqwest::header::ACCEPT, "application/json")
@@ -190,28 +190,35 @@ impl RegistryClient {
         let status = response.status();
         let retry_after = parse_retry_after(response.headers());
 
+        // 有 Content-Length 时先拒绝，避免为不可信响应建立读取循环。
         if let Some(len) = response.content_length() {
             if len as usize > MAX_RESPONSE_BYTES {
-                return Err(RegistryClientError::ResponseTooLarge {
-                    limit: MAX_RESPONSE_BYTES,
-                });
+                return Err(response_too_large());
             }
         }
 
-        let bytes = response.bytes().await.map_err(map_reqwest_error)?;
-
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(RegistryClientError::ResponseTooLarge {
-                limit: MAX_RESPONSE_BYTES,
-            });
+        // 分块读取：无 Content-Length（chunked / 连接关闭定界）的响应也必须在
+        // 累计超限时立即停止，而不是先把整个 body 收进内存再判断（§11）。
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(map_reqwest_error)? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                return Err(response_too_large());
+            }
+            bytes.extend_from_slice(&chunk);
         }
 
         if status.is_success() {
-            return Ok(bytes.to_vec());
+            return Ok(bytes);
         }
 
         let body_preview = truncate_body_preview(&bytes);
         Err(map_http_status(status, body_preview, retry_after))
+    }
+}
+
+fn response_too_large() -> RegistryClientError {
+    RegistryClientError::ResponseTooLarge {
+        limit: MAX_RESPONSE_BYTES,
     }
 }
 

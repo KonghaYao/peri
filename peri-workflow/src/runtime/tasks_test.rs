@@ -1022,6 +1022,80 @@ fn publish_tool_task(table: &WorkflowTaskTable, task_id: &str, run_id: &str, too
 }
 
 #[test]
+fn slow_tool_journal_commit_does_not_block_other_runs() {
+    use crate::protocol::WorkflowToolOutcome;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (table, _rx) = make_table();
+    let table = Arc::new(table);
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    table.set_tool_commit(Arc::new(move |record| {
+        if record.task_id == "slow" {
+            started_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+        Ok(())
+    }));
+
+    publish_tool_task(&table, "slow", "run-slow", "Read");
+    assert!(matches!(
+        table.mark_executing("run-slow", "slow", CancellationToken::new()),
+        ClaimOutcome::Claimed(_)
+    ));
+
+    let settle_table = Arc::clone(&table);
+    let settle = std::thread::spawn(move || {
+        settle_table.settle_tool(
+            "run-slow",
+            "slow",
+            SettleAdmission::ExecutingOnly,
+            WorkflowTaskState::Completed,
+            Some(WorkflowToolOutcome::Ok {
+                structured_content: None,
+                content: "done".into(),
+            }),
+            None,
+        )
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("slow journal commit must start");
+
+    // journal 提交被卡住时，另一 run 的领取与取消必须能立即完成（不能等表锁）。
+    let (done_tx, done_rx) = mpsc::channel();
+    let probe_table = Arc::clone(&table);
+    std::thread::spawn(move || {
+        publish_tool_task(&probe_table, "fast", "run-fast", "Read");
+        let claimed = matches!(
+            probe_table.mark_executing("run-fast", "fast", CancellationToken::new()),
+            ClaimOutcome::Claimed(_)
+        );
+        let cancelled = probe_table.cancel_run("run-fast", Some("killed".into()));
+        done_tx.send((claimed, cancelled)).unwrap();
+    });
+    let (claimed, cancelled) = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("cancel/claim of another run must not wait for the slow journal");
+    assert!(claimed, "other run must be claimable during a slow commit");
+    assert_eq!(cancelled, vec!["fast".to_string()]);
+
+    release_tx.send(()).unwrap();
+    match settle.join().expect("settle thread must finish") {
+        SettleOutcome::Settled(record) => {
+            assert_eq!(record.state, WorkflowTaskState::Completed);
+        }
+        other => panic!("slow commit must publish its terminal once: {other:?}"),
+    }
+}
+
+#[test]
 fn tool_tasks_share_the_table_without_consuming_agent_capacity() {
     let (table, _rx) = make_table();
     let _ = table.publish("a-1".into(), make_params("run-1", 1));
