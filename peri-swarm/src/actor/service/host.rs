@@ -16,11 +16,7 @@ impl AcpSwarmService {
     /// arrive.
     pub async fn ensure_live(&self, logical_id: &LogicalId) -> Result<bool, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
-        // A cold key takes the directory's admission before any store read or
-        // assembly; a live key and every control command skip it. The slot is
-        // released as soon as this attach returns, before any turn runs.
-        let _admission = self.admit_cold_key(logical_id).await?;
-        // A live ordinary host is its own proof: no task, no gate.
+        // A live ordinary host is its own proof: no task, no gate, no admission.
         if self
             .slot_for(logical_id)
             .is_some_and(|runtime| runtime.vault.is_none())
@@ -32,6 +28,7 @@ impl AcpSwarmService {
             // Not owned through an `Arc`: the initialization gate cannot spawn
             // a task, so keep the serialized inline path (standalone tests and
             // the Cluster builder assembled by `SessionFactory::executor`).
+            let _admission = self.admit_cold_key(logical_id).await?;
             let _structure = self.structure.lock().await;
             return self.ensure_live_locked(logical_id).await;
         };
@@ -45,6 +42,10 @@ impl AcpSwarmService {
             move || {
                 let this = Arc::clone(&this);
                 async move {
+                    // The initialization task, not the caller's stack, owns the
+                    // cold-key slot: a waiter that gives up must not free
+                    // capacity while this host is still assembling.
+                    let _admission = this.admit_cold_key(&key).await?;
                     // The init task takes the structure lock itself: `create`
                     // holds it and calls `ensure_live_locked` directly, so a
                     // re-lock here would deadlock.

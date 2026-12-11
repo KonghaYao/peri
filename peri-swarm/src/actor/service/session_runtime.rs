@@ -5,6 +5,7 @@
 //! 迟到控制无法命中新 turn。
 
 use super::*;
+use crate::actor::runtime::ChildError;
 use crate::observability::LifecycleCounters;
 
 /// One live root session: child host, item log, turn slot and SSE channel.
@@ -65,6 +66,16 @@ impl SessionRuntime {
     /// Record the host's `pendingTasks` snapshot; the next turn clears it.
     pub(super) fn set_pending_background(&self, pending: u32) {
         self.pending_background.store(pending, Ordering::SeqCst);
+    }
+
+    /// Re-read the host's background work and replace the snapshot.
+    ///
+    /// The prompt reply only says what was unsettled when the turn ended; a
+    /// task that finished afterwards must stop blocking retirement.
+    pub(super) async fn refresh_pending_background(&self) -> Result<u32, ChildError> {
+        let pending = self.child.unsettled_background_tasks().await?;
+        self.set_pending_background(pending);
+        Ok(pending)
     }
 
     /// Whether retirement must take the dedicated Vault proof path.

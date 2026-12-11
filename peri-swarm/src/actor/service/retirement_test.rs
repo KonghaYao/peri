@@ -4,10 +4,13 @@
 //! transport 代替。停止证明由 `AcpChild::for_test*` 的缓存报告控制：普通 child
 //! 关闭未确认，`for_test_complete` 已确认。
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use peri_acp::transport::mpsc::{mpsc_transport_pair, MpscServerTransport};
+use peri_acp::transport::types::AcpError;
+use peri_acp::transport::AcpTransport as _;
 use serde_json::{json, Value};
 
 use super::retirement::{
@@ -85,8 +88,8 @@ struct Fixture {
     runtime: Arc<SessionRuntime>,
     log: Arc<ItemLog>,
     handoff: Option<Arc<ManualHandoff>>,
-    /// Keeps the server half of the in-memory transport alive.
-    _server: MpscServerTransport,
+    /// The fake host side; `session/bg-tasks` probes land here.
+    server: Arc<MpscServerTransport>,
 }
 
 async fn fixture(
@@ -128,8 +131,47 @@ async fn fixture(
         runtime,
         log,
         handoff,
-        _server: server,
+        server: Arc::new(server),
     }
+}
+
+/// The fake host's background-task state; the count is host-owned, not the
+/// runtime's prompt-reply snapshot.
+#[derive(Clone, Default)]
+struct HostBackground {
+    pending: Arc<AtomicU32>,
+}
+
+impl HostBackground {
+    fn set(&self, pending: u32) {
+        self.pending.store(pending, Ordering::SeqCst);
+    }
+}
+
+/// Answer `session/bg-tasks` from [`HostBackground`] until the client closes.
+fn answer_background_probes(
+    server: Arc<MpscServerTransport>,
+) -> (HostBackground, tokio::task::JoinHandle<()>) {
+    let host = HostBackground::default();
+    let pending = Arc::clone(&host.pending);
+    let responder = tokio::spawn(async move {
+        while let Some(message) = server.recv().await {
+            let peri_acp::transport::types::IncomingMessage::Request { id, method, .. } = message
+            else {
+                continue;
+            };
+            let result = if method == "session/bg-tasks" {
+                let tasks: Vec<Value> = (0..pending.load(Ordering::SeqCst))
+                    .map(|index| json!({ "task_id": format!("bg-{index}"), "status": "running" }))
+                    .collect();
+                Ok(json!({ "source": "live", "tasks": tasks }))
+            } else {
+                Err(AcpError::new(-32601, format!("unexpected {method}")))
+            };
+            let _ = server.send_response(id, result).await;
+        }
+    });
+    (host, responder)
 }
 
 async fn idle(service: &AcpSwarmService) -> RetirementOutcome {
@@ -259,22 +301,38 @@ async fn a_managed_task_blocks_idle_retirement() {
     let _ = task.await;
 }
 
+/// The prompt-reply snapshot blocks retirement, but it is not a lease: once the
+/// host reports no unsettled task, the same generation retires without a new
+/// input and without clearing the stored snapshot by hand.
 #[tokio::test]
-async fn background_tasks_block_until_the_snapshot_clears() {
-    let fixture = fixture(false, false, false, Vec::new()).await;
-    fixture.runtime.set_pending_background(2);
+async fn a_background_task_that_finished_unblocks_idle_retirement() {
+    let fixture = fixture(true, false, false, Vec::new()).await;
+    let (host, responder) = answer_background_probes(Arc::clone(&fixture.server));
+    host.set(1);
+    fixture.runtime.set_pending_background(1);
 
     let blockers = expect_blocked(idle(&fixture.service).await);
-    assert_eq!(blockers.pending_background, 2);
+    assert_eq!(blockers.pending_background, 1);
     assert!(fixture.service.is_live(&logical_id()));
 
-    fixture.runtime.set_pending_background(0);
-    let blockers = fixture
-        .service
-        .retirement_blockers(&logical_id(), true)
-        .await
-        .expect("blockers");
-    assert_eq!(blockers.pending_background, 0);
+    // The task finishes in the host; nothing writes the runtime snapshot.
+    host.set(0);
+    match idle(&fixture.service).await {
+        RetirementOutcome::Retired { reports } => {
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].complete);
+        }
+        other => panic!("expected a retired generation, got {other:?}"),
+    }
+    assert_eq!(
+        fixture.runtime.pending_background(),
+        0,
+        "the host probe replaced the snapshot"
+    );
+    assert!(!fixture.service.is_live(&logical_id()));
+
+    responder.abort();
+    let _ = responder.await;
 }
 
 #[tokio::test]
@@ -419,7 +477,7 @@ async fn counted_fixture(complete_stop: bool, counters: &LifecycleCounters) -> F
         runtime,
         log,
         handoff: None,
-        _server: server,
+        server: Arc::new(server),
     }
 }
 

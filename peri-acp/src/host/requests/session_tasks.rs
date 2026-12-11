@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tracing::info;
 
 use super::super::AcpServerConfig;
@@ -84,5 +84,10 @@ pub(crate) fn handle_bg_tasks(params: &Value, cfg: &AcpServerConfig) -> Result<V
     } else {
         session.task_manager.clone()
     };
-    Ok(super::super::task_snapshot_value(manager.snapshot()))
+    let mut snapshot = super::super::task_snapshot_value(manager.snapshot());
+    // The prompt reply's `pendingTasks` uses the tree-wide count; expose the
+    // same authority so a caller that must keep the host alive (swarm
+    // retirement) does not undercount child-owned work.
+    snapshot["unsettled"] = json!(manager.active_count_including_children());
+    Ok(snapshot)
 }

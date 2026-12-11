@@ -1,0 +1,84 @@
+//! Host-confirmed background work for one session generation.
+//!
+//! `pendingTasks` on a prompt reply is a snapshot taken when the turn ended; a
+//! task may finish long after it. Retirement asks the host for the current set
+//! instead of trusting that snapshot (`session/bg-tasks`).
+
+use peri_acp::transport::AcpTransport as _;
+use serde_json::{json, Value};
+
+use super::{AcpChild, ChildError};
+
+/// Statuses the host still owns; every other status is settled.
+///
+/// This mirrors the agent-side `active_count` behind `pendingTasks`, so the
+/// probe and the turn reply use one definition of "unsettled".
+const UNSETTLED_STATUSES: [&str; 2] = ["running", "completing"];
+
+/// Count unsettled tasks in a `session/bg-tasks` snapshot.
+///
+/// `unsettled` is the host's tree-wide count and matches what `pendingTasks`
+/// reports. Older projections without it fall back to the status filter.
+fn unsettled_tasks(snapshot: &Value) -> u32 {
+    if let Some(unsettled) = snapshot.get("unsettled").and_then(Value::as_u64) {
+        return u32::try_from(unsettled).unwrap_or(u32::MAX);
+    }
+    let Some(tasks) = snapshot.get("tasks").and_then(Value::as_array) else {
+        return 0;
+    };
+    let count = tasks
+        .iter()
+        .filter(|task| {
+            task.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| UNSETTLED_STATUSES.contains(&status))
+        })
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+impl AcpChild {
+    /// Ask the owning host how much background work it still holds.
+    ///
+    /// A failed request is the caller's decision: the last reported snapshot is
+    /// not proof that the host is finished.
+    pub async fn unsettled_background_tasks(&self) -> Result<u32, ChildError> {
+        let snapshot = self
+            .client
+            .send_request("session/bg-tasks", json!({ "sessionId": self.session_id }))
+            .await
+            .map_err(ChildError::rpc)?;
+        Ok(unsettled_tasks(&snapshot))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn only_running_and_completing_tasks_are_unsettled() {
+        let snapshot = json!({
+            "tasks": [
+                { "task_id": "bg-1", "status": "running" },
+                { "task_id": "bg-2", "status": "completing" },
+                { "task_id": "bg-3", "status": "completed" },
+                { "task_id": "bg-4", "status": "cancelled" },
+                { "task_id": "bg-5", "status": "delivery_pending" },
+            ],
+        });
+        assert_eq!(super::unsettled_tasks(&snapshot), 2);
+        assert_eq!(super::unsettled_tasks(&json!({ "tasks": [] })), 0);
+        assert_eq!(super::unsettled_tasks(&json!({})), 0);
+    }
+
+    /// Child-owned work only appears in the host's tree-wide count.
+    #[test]
+    fn the_host_tree_count_wins_over_the_flat_task_list() {
+        let snapshot = json!({
+            "unsettled": 1,
+            "tasks": [{ "task_id": "bg-1", "status": "completed" }],
+        });
+        assert_eq!(super::unsettled_tasks(&snapshot), 1);
+    }
+}

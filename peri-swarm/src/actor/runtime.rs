@@ -25,6 +25,7 @@ mod host_open;
 mod session_open;
 mod spawn_guard;
 mod subagents;
+mod tasks;
 
 pub(crate) use subagents::{records_from, SubagentReader};
 
