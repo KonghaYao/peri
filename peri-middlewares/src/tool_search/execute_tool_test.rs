@@ -131,31 +131,6 @@ impl BaseTool for MockTool {
     }
 }
 
-#[test]
-fn test_description_preserves_target_permissions_and_real_examples() {
-    let tool = ExecuteExtraTool::new(build_test_registry());
-    let description = tool.description().to_lowercase();
-    assert!(!description.contains("runs locally with full permissions"));
-    assert!(!description.contains("not a remote or external tool"));
-    assert!(description.contains("delegates execution"));
-    assert!(description.contains("local tool or a remote mcp tool"));
-    assert!(description.contains("same permission and approval rules"));
-    assert!(description.contains("toolsearch"));
-    assert!(!description.contains("searchextratools"));
-    assert!(!description.contains("executeextratool"));
-    let params = tool.parameters();
-    let example = params["properties"]["name"]["description"]
-        .as_str()
-        .unwrap();
-    assert!(
-        example.contains("name returned by ToolSearch"),
-        "提示示例应使用中性目标名，不暴露未授权能力: {example}"
-    );
-    assert!(!example.contains("cron"));
-    assert!(!example.contains("CronCreate"));
-    assert!(!example.contains("Snip"));
-}
-
 fn build_test_registry() -> Arc<RwLock<BTreeMap<String, Arc<dyn BaseTool>>>> {
     let mut map = BTreeMap::new();
     map.insert(
@@ -185,22 +160,6 @@ fn test_tool_name_is_tool_invoke_with_legacy_alias() {
     let tool = ExecuteExtraTool::new(registry);
     assert_eq!(tool.name(), TOOL_INVOKE_NAME);
     assert_eq!(tool.aliases(), &[EXECUTE_EXTRA_TOOL_NAME]);
-}
-
-#[test]
-fn test_parameters_schema() {
-    let registry = build_test_registry();
-    let tool = ExecuteExtraTool::new(registry);
-    let params = tool.parameters();
-    assert_eq!(params["type"], "object");
-    assert!(params["properties"]["name"].is_object());
-    assert!(params["properties"]["arguments"].is_object());
-    assert!(params["properties"].get("tool_name").is_none());
-    assert!(params["properties"].get("params").is_none());
-    assert!(params.get("additionalProperties").is_none());
-    let required = params["required"].as_array().unwrap();
-    assert!(required.contains(&json!("name")));
-    assert!(required.contains(&json!("arguments")));
 }
 
 #[tokio::test]
@@ -999,3 +958,6 @@ async fn model_visible_target_still_executes_after_visibility_check() {
     assert_eq!(result, "CronRegister executed");
     assert_eq!(visible_calls.load(Ordering::SeqCst), 1);
 }
+
+#[path = "execute_tool_description_test.rs"]
+mod description;

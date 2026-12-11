@@ -149,14 +149,21 @@ async fn coordinator_active_assembly_injects_tool_search_face() {
         .await
         .expect("reason catalog rebind");
 
-    let (search, description) = {
+    let (search, description, invoke_example) = {
         let tools = ctx.shared_tools.read();
         let search = tools
             .get("ToolSearch")
             .cloned()
             .expect("ToolSearch present");
         let description = search.description().to_string();
-        (search, description)
+        let invoke_example = tools
+            .get("ToolInvoke")
+            .expect("ToolInvoke present")
+            .parameters()["properties"]["name"]["description"]
+            .as_str()
+            .expect("ToolInvoke name description")
+            .to_string();
+        (search, description, invoke_example)
     };
 
     assert_eq!(
@@ -173,6 +180,13 @@ async fn coordinator_active_assembly_injects_tool_search_face() {
         !description.contains("Read"),
         "direct 声明不得泄漏 Read: {description}"
     );
+    assert!(
+        description.contains("deferred capabilities managed by the session"),
+        "Coordinator 开启时 ToolSearch 使用中性文案: {description}"
+    );
+    assert!(!description.contains("cron"));
+    assert!(invoke_example.contains("the name returned by ToolSearch"));
+    assert!(!invoke_example.contains("cron"));
 }
 
 /// 装配接线：Coordinator 不激活时 face 是 no-op，普通会话保持完整索引。
@@ -191,7 +205,7 @@ async fn coordinator_inactive_assembly_leaves_tool_search_face_open() {
         .await
         .expect("reason catalog rebind");
 
-    let (search, description, has_read) = {
+    let (search, description, has_read, invoke_example) = {
         let tools = ctx.shared_tools.read();
         let search = tools
             .get("ToolSearch")
@@ -199,7 +213,14 @@ async fn coordinator_inactive_assembly_leaves_tool_search_face_open() {
             .expect("ToolSearch present");
         let description = search.description().to_string();
         let has_read = tools.contains_key("Read");
-        (search, description, has_read)
+        let invoke_example = tools
+            .get("ToolInvoke")
+            .expect("ToolInvoke present")
+            .parameters()["properties"]["name"]["description"]
+            .as_str()
+            .expect("ToolInvoke name description")
+            .to_string();
+        (search, description, has_read, invoke_example)
     };
 
     assert_eq!(
@@ -214,5 +235,11 @@ async fn coordinator_inactive_assembly_leaves_tool_search_face_open() {
         description.contains("Read"),
         "普通会话 direct 声明必须保留 Read: {description}"
     );
+    assert!(
+        description.contains("capabilities like MCP tools, cron scheduling, etc."),
+        "普通会话 ToolSearch 必须保持 main 文案: {description}"
+    );
+    assert!(description.contains("select:mcp__peri__cron_list,mcp__peri__cron_remove"));
+    assert!(invoke_example.contains("mcp__peri__cron_list"));
     assert!(has_read, "普通会话工具面不得被 Coordinator 裁剪");
 }

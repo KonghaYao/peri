@@ -410,6 +410,20 @@ async fn test_before_agent_builds_index_from_local_tools_when_shared_empty() {
             "不得静态宣称 core tools always available：{meta_name}: {description}"
         );
     }
+    assert!(
+        tools
+            .get(TOOL_SEARCH_NAME)
+            .unwrap()
+            .description()
+            .contains("capabilities like MCP tools, cron scheduling, etc."),
+        "无 face 时必须保持 main ToolSearch 文案"
+    );
+    let invoke_params = tools.get(TOOL_INVOKE_NAME).unwrap().parameters();
+    let invoke_description = &invoke_params["properties"]["name"]["description"];
+    let invoke_example = invoke_description
+        .as_str()
+        .expect("ToolInvoke name description");
+    assert!(invoke_example.contains("mcp__peri__cron_list"));
 
     for legacy in [
         crate::tool_search::SEARCH_EXTRA_TOOLS_NAME,
@@ -926,8 +940,19 @@ async fn coordinator_face_filters_index_declarations_and_invoke_targets() {
         !search_description.contains("Read"),
         "direct 说明不得含 Read: {search_description}"
     );
+    assert!(
+        search_description.contains("deferred capabilities managed by the session"),
+        "Coordinator face 必须使用中性文案: {search_description}"
+    );
+    assert!(!search_description.contains("cron"));
 
     let invoke = shared.read()[TOOL_INVOKE_NAME].clone();
+    let invoke_example = invoke.parameters()["properties"]["name"]["description"]
+        .as_str()
+        .expect("ToolInvoke name description")
+        .to_string();
+    assert!(invoke_example.contains("the name returned by ToolSearch"));
+    assert!(!invoke_example.contains("cron"));
     for denied in [
         "mcp__peri__cron_list",
         "mcp__evil__monitor_start",

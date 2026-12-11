@@ -139,9 +139,10 @@ impl ToolSearchMiddleware {
             }) {
                 guard.insert(
                     TOOL_SEARCH_NAME.to_string(),
-                    Arc::new(SearchExtraTools::with_direct_tools(
+                    Arc::new(SearchExtraTools::with_direct_tools_face(
                         Arc::clone(&request_index),
                         direct_names.iter().map(String::as_str),
+                        restricted,
                     )),
                 );
             }
@@ -160,9 +161,10 @@ impl ToolSearchMiddleware {
                 guard.insert(
                     TOOL_INVOKE_NAME.to_string(),
                     Arc::new(
-                        ExecuteExtraTool::with_direct_tools(
+                        ExecuteExtraTool::with_direct_tools_face(
                             request_resolver,
                             direct_names.iter().map(String::as_str),
+                            restricted,
                         )
                         .with_target_filter(self.target_filter()),
                     ),
@@ -225,11 +227,20 @@ impl Middleware for ToolSearchMiddleware {
     }
 
     fn collect_tools(&self, _cwd: &str) -> Vec<Box<dyn BaseTool>> {
+        let restricted = self.face_restricted();
         vec![
-            Box::new(SearchExtraTools::new(Arc::clone(&self.tool_search_index))),
+            Box::new(SearchExtraTools::with_direct_tools_face(
+                Arc::clone(&self.tool_search_index),
+                std::iter::empty(),
+                restricted,
+            )),
             Box::new(
-                ExecuteExtraTool::new(Arc::clone(&self.shared_tools))
-                    .with_target_filter(self.target_filter()),
+                ExecuteExtraTool::with_direct_tools_face(
+                    Arc::clone(&self.shared_tools),
+                    std::iter::empty(),
+                    restricted,
+                )
+                .with_target_filter(self.target_filter()),
             ),
         ]
     }

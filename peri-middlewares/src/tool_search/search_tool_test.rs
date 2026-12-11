@@ -57,6 +57,28 @@ fn build_test_index() -> Arc<ToolSearchIndex> {
     index
 }
 
+/// 普通会话（无 face）必须逐字保留 main 的模型可见描述。
+const PLAIN_DESCRIPTION: &str = r#"Search for deferred tools by name or keyword. LOW PRIORITY — only use this tool when no directly available tool can accomplish the task. No other tools are directly available in this session. Use directly available tools directly. This tool is for discovering additional capabilities like MCP tools, cron scheduling, etc.
+
+Returns matching tools with their full JSON schemas as `{"results": [...], "total_available": N}`; `results` is an empty array when nothing matches.
+
+IMPORTANT: ToolInvoke is available in your tool list. After this search returns tool names, you MUST call ToolInvoke with {"name": "<returned_name>", "arguments": {...}} to invoke the deferred tool. This is the ONLY way to execute deferred tools — do not read source code or analyze whether the tool is callable, just use ToolInvoke directly.
+
+Query forms:
+- "select:mcp__peri__cron_list,mcp__peri__cron_remove" — fetch these exact tools by name
+- "slack send" — keyword search, best matches returned"#;
+
+/// Coordinator face 激活时只替换示例，不点名未授权能力。
+const COORDINATOR_DESCRIPTION: &str = r#"Search for deferred tools by name or keyword. LOW PRIORITY — only use this tool when no directly available tool can accomplish the task. No other tools are directly available in this session. Use directly available tools directly. This tool is for discovering additional deferred capabilities managed by the session.
+
+Returns matching tools with their full JSON schemas as `{"results": [...], "total_available": N}`; `results` is an empty array when nothing matches.
+
+IMPORTANT: ToolInvoke is available in your tool list. After this search returns tool names, you MUST call ToolInvoke with {"name": "<returned_name>", "arguments": {...}} to invoke the deferred tool. This is the ONLY way to execute deferred tools — do not read source code or analyze whether the tool is callable, just use ToolInvoke directly.
+
+Query forms:
+- "select:<tool_name>,<tool_name>" — fetch these exact tools by name
+- "slack send" — keyword search, best matches returned"#;
+
 #[test]
 fn test_tool_name_is_tool_search_with_legacy_alias() {
     let index = build_test_index();
@@ -66,20 +88,17 @@ fn test_tool_name_is_tool_search_with_legacy_alias() {
 }
 
 #[test]
-fn test_description_uses_neutral_deferred_examples() {
+fn test_description_keeps_main_wording_without_face() {
     let tool = SearchExtraTools::new(build_test_index());
-    let description = tool.description();
-    assert!(description.contains("select:<tool_name>,<tool_name>"));
-    assert!(
-        !description.contains("cron"),
-        "模型可见示例不得点名未授权能力: {description}"
-    );
-    assert!(!description.contains("CronCreate"));
-    assert!(!description.contains("Snip"));
-    assert!(description.contains("`results` is an empty array when nothing matches"));
-    assert!(description.contains("ToolInvoke"));
-    assert!(!description.contains("SearchExtraTools"));
-    assert!(!description.contains("ExecuteExtraTool"));
+    assert_eq!(tool.description(), PLAIN_DESCRIPTION);
+}
+
+#[test]
+fn test_description_uses_neutral_examples_in_coordinator_face() {
+    let tool =
+        SearchExtraTools::with_direct_tools_face(build_test_index(), std::iter::empty(), true);
+    assert_eq!(tool.description(), COORDINATOR_DESCRIPTION);
+    assert!(!tool.description().contains("cron"));
 }
 
 #[test]

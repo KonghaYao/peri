@@ -103,6 +103,11 @@ async fn shared_host_index_does_not_leak_across_faces() {
         host_index.search("select:mcp__peri__cron_list", 10).len(),
         1
     );
+    let search_a1 = local_a1.read()[TOOL_SEARCH_NAME].description().to_string();
+    assert!(
+        search_a1.contains("capabilities like MCP tools, cron scheduling, etc."),
+        "普通会话 ToolSearch 必须保持 main 文案: {search_a1}"
+    );
 
     // Coordinator face 使用同一个 host index，但模型面只拿允许项。
     let active = Arc::new(AtomicBool::new(true));
@@ -129,6 +134,14 @@ async fn shared_host_index_does_not_leak_across_faces() {
         "共享缓存被 face 重建为过滤视图"
     );
     let search_b = local_b.read()[TOOL_SEARCH_NAME].clone();
+    assert!(
+        search_b
+            .description()
+            .contains("deferred capabilities managed by the session"),
+        "Coordinator face 必须使用中性文案: {}",
+        search_b.description()
+    );
+    assert!(!search_b.description().contains("cron"));
     assert_eq!(
         search_result_count(&search_b, "select:mcp__peri__monitor_start").await,
         1
@@ -160,6 +173,13 @@ async fn shared_host_index_does_not_leak_across_faces() {
         "普通会话的指纹未变，host 缓存保留过滤视图（已知边界）"
     );
     let search_a2 = local_a2.read()[TOOL_SEARCH_NAME].clone();
+    assert!(
+        search_a2
+            .description()
+            .contains("capabilities like MCP tools, cron scheduling, etc."),
+        "普通会话第二次请求必须恢复 main 文案: {}",
+        search_a2.description()
+    );
     assert_eq!(
         search_result_count(&search_a2, "select:mcp__peri__cron_list").await,
         1,

@@ -133,6 +133,8 @@ pub struct ExecuteExtraTool {
     description: String,
     /// 最终目标授权；模式激活时拒绝未授权目标，覆盖内部 map 直调路径。
     target_filter: Option<Arc<dyn Fn(&dyn BaseTool) -> bool + Send + Sync>>,
+    /// Coordinator face 激活时 `name` 示例改为中性表述；普通会话保持原文案。
+    coordinator_face: bool,
 }
 
 impl Debug for ExecuteExtraTool {
@@ -155,6 +157,16 @@ impl ExecuteExtraTool {
         shared_tools: Arc<RwLock<BTreeMap<String, Arc<dyn BaseTool>>>>,
         direct_tool_names: impl IntoIterator<Item = &'a str>,
     ) -> Self {
+        Self::with_direct_tools_face(shared_tools, direct_tool_names, false)
+    }
+
+    /// `coordinator_face` 关闭时保持 main 原文案；开启时才改用中性目标示例。
+    #[must_use]
+    pub fn with_direct_tools_face<'a>(
+        shared_tools: Arc<RwLock<BTreeMap<String, Arc<dyn BaseTool>>>>,
+        direct_tool_names: impl IntoIterator<Item = &'a str>,
+        coordinator_face: bool,
+    ) -> Self {
         let description = format!(
             "ToolInvoke — a directly available meta tool in this session. It resolves a target tool name and delegates execution; it does not add permissions or bypass approval. You do NOT need to search for it.\n\nThis tool accepts a name and an arguments object, looks up the target tool in the current session's tool registry, and delegates execution to it. The target can be a local tool or a remote MCP tool; the same permission and approval rules apply as a direct call.\n\nWhen to use: After ToolSearch discovers a deferred tool name, call this tool with {{\"name\": \"<name>\", \"arguments\": {{...}}}} to invoke it immediately.\nWhen NOT to use: For tools already in your tool list. {}",
             direct_tools_description(direct_tool_names)
@@ -163,6 +175,7 @@ impl ExecuteExtraTool {
             shared_tools,
             description,
             target_filter: None,
+            coordinator_face,
         }
     }
 
@@ -213,12 +226,17 @@ impl BaseTool for ExecuteExtraTool {
     }
 
     fn parameters(&self) -> Value {
+        let example = if self.coordinator_face {
+            "the name returned by ToolSearch"
+        } else {
+            "mcp__peri__cron_list"
+        };
         json!({
             "type": "object",
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "Exact name, case variant, or declared alias of a registered tool in the current session catalog (for example the name returned by ToolSearch)"
+                    "description": format!("Exact name, case variant, or declared alias of a registered tool in the current session catalog (for example {example})")
                 },
                 "arguments": {
                     "type": "object",
