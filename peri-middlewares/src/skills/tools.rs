@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use peri_acp_types::mcp_skills;
 use peri_acp_types::mcp_skills::McpSkillRegistry;
 use peri_acp_types::skills::{SkillOrigin, DISCOVER_SKILLS_TOOL_NAME, SKILL_TOOL_NAME};
-use peri_agent::tools::{BaseTool, ToolContext};
+use peri_agent::tools::{BaseTool, ContextRetention, ToolContext};
 use serde_json::{json, Value};
 
 use super::SkillMetadata;
@@ -76,6 +76,11 @@ impl BaseTool for SkillTool {
 
     fn is_direct(&self) -> bool {
         true
+    }
+
+    /// Skill 正文是后续控制流的依据；Micro 的头尾预览会截断中间的流程规则。
+    fn context_retention(&self) -> ContextRetention {
+        ContextRetention::StateBearing
     }
 
     /// 提示词层声明分组（design v2 §2.5.1）：skills 工具归入 `skills`。

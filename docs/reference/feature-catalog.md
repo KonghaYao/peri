@@ -27,7 +27,7 @@
 | F-CTRL-004 | L2 | 中间件生命周期；执行 hooks 遵循链序 | [契约](../design/04-middleware-system.md) |
 | F-CTRL-005 | L2 | 声明诊断；重复身份、未知依赖和冲突显式失败 | [契约](../design/04-middleware-system.md) |
 | F-CTRL-006 | L2 | 宿主注入；端口实现不成为第二能力权威 | [契约](../design/04-middleware-system.md) |
-| F-CTRL-007 | L2 | Coordinator 模式；`coordinator-v1` 开启后默认激活，工具面收缩、分派与状态栏轻量标识 | [契约](../design/34-coordinator-kanban.md) |
+| F-CTRL-007 | L2 | Coordinator 模式；`coordinator-v1` 开启后默认激活，工具面收缩、分派与状态栏轻量标识 | [契约](../design/35-coordinator-kanban.md) |
 | F-PROMPT-001 | L2 | 静态段落；只收集已装配能力声明 | [契约](../design/07-system-prompt.md) |
 | F-PROMPT-002 | L2 | 请求期贡献；动态注入服从同源能力事实 | [契约](../design/07-system-prompt.md) |
 | F-PROMPT-003 | L2 | 段落覆盖；不能复活缺席能力 | [契约](../design/03-meta-harness.md) |
@@ -120,7 +120,7 @@
 | F-EXT-001 | L3 | Web 搜索；搜索能力由 web MCP 提供 | [契约](../design/20-tool-system.md) |
 | F-EXT-002 | L3 | Web 抓取；页面结果走统一工具边界 | [契约](../design/20-tool-system.md) |
 | F-EXT-003 | L3 | Artifact；成果读写与资源访问独立于执行 | [契约](../design/20-tool-system.md) |
-| F-EXT-004 | L3 | Cron；触发事实经会话控制路径处理 | [契约](../design/16-session-async-tasks.md) |
+| F-EXT-004 | L3 | 会话 Cron 在内存中调度，到期输入经所属会话准入与移交 | [契约](../design/34-session-cron.md) |
 | F-EXT-005 | L3 | Monitor 启动；command source 返回标准任务 | [契约](../design/26-monitor-mcp.md) |
 | F-EXT-006 | L3 | Monitor 读取；有界事件环显式报告丢弃 | [契约](../design/26-monitor-mcp.md) |
 | F-EXT-007 | L3 | Monitor 提醒；运行命中与终态经订阅投递 | [契约](../design/26-monitor-mcp.md) |
@@ -166,7 +166,7 @@
 | F-TUI-012 | L3 | 插件面板；安装状态与错误可见 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-013 | L3 | MCP 面板；连接状态、鉴权与错误可见 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-014 | L3 | Workflow 面板；运行与节点状态分开投影 | [契约](../design/50-tui-data-flow.md) |
-| F-TUI-015 | L3 | Cron 面板；任务管理消费同一服务事实 | [契约](../design/50-tui-data-flow.md) |
+| F-TUI-015 | L3 | 查看和管理会话计划，区分计划信息与实际执行 | [契约](../design/34-session-cron.md) |
 | F-TUI-016 | L3 | 会话浏览器；列表选择不等于执行所有权 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-017 | L4 | 主题切换；展示配色不改变业务状态 | [契约](../design/50-tui-data-flow.md) |
 | F-TUI-018 | L4 | Markdown 渲染；流式增量保持文本语义 | [契约](../design/50-tui-data-flow.md) |
@@ -203,7 +203,7 @@
 | F-EXT-013 | L3 | Goal 提醒；目标提示不另建执行控制面 | [契约](../design/08-system-reminder.md) |
 | F-EXT-014 | L3 | Todo 管理；任务清单不成为执行调度器 | [契约](../design/20-tool-system.md) |
 | F-EXT-015 | L3 | 图像输入；媒体转换遵循模型协议边界 | [契约](../design/06-model-adapters.md) |
-| F-EXT-017 | L2 | Kanban 看板；工作区唯一的三级任务状态文件 | [契约](../design/34-coordinator-kanban.md) |
+| F-EXT-017 | L2 | Kanban 看板；工作区唯一的三级任务状态文件 | [契约](../design/35-coordinator-kanban.md) |
 | F-CLI-001 | L3 | 非交互输出；print 模式复用 Agent 执行链 | [契约](../design/01-architecture.md) |
 | F-CLI-002 | L3 | 身份登录；认证结果供模型连接使用 | [契约](../design/02-configuration-authority.md) |
 | F-CLI-003 | L4 | 版本更新；升级检查与运行会话分离 | [契约](../design/01-architecture.md) |

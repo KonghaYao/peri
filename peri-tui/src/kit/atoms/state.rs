@@ -125,6 +125,65 @@ pub struct CronJobSummary {
     pub next_fire: Option<DateTime<Utc>>,
 }
 
+/// 会话 Cron 快照的读取阶段——底部任务区据此区分「零项」与其他状态。
+///
+/// 只有 [`Self::Ready`] 的空列表才表示「成功的快照里没有计划」；加载中、
+/// 不可用与读取失败都不能借空列表表达。`Stale` 保留同一作用域上一份成功值，
+/// 但必须按过期只读值呈现。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CronProjectionPhase {
+    /// 没有可查询的会话或客户端；这不是读取失败。
+    #[default]
+    Unavailable,
+    /// 本会话实例尚未取得过成功快照。
+    Loading,
+    /// 最近一次读取成功。
+    Ready,
+    /// 最近一次读取失败，但同一作用域上一份成功值仍可只读展示。
+    Stale,
+    /// 最近一次读取失败，且没有可保留的只读值。
+    Failed,
+}
+
+/// Cron 快照的读取状态，与 [`CRON_JOBS`] 在同一提交点发布。
+///
+/// `session_id` / `bridge_reset` 是该值的来源作用域：渲染与操作前据此证明仍是
+/// 同一会话实例，来源不连续时不得继续展示或操作旧值。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CronProjection {
+    pub phase: CronProjectionPhase,
+    /// 本来源的失败摘要；`Ready` 时为 `None`。
+    pub error: Option<String>,
+    pub session_id: String,
+    pub bridge_reset: u64,
+}
+
+impl CronProjection {
+    /// 是否属于这个会话实例：会话号与前端重置代次都未变化。
+    ///
+    /// 与 [`Self::matches_scope`] 的差别只在「没有会话」：阶段文案仍需要说明
+    /// 不可用，而计划列表在没有会话时不能展示。
+    #[must_use]
+    pub fn is_same_scope(&self, session_id: &str, bridge_reset: u64) -> bool {
+        self.session_id == session_id && self.bridge_reset == bridge_reset
+    }
+
+    /// 是否仍属于当前**有效**会话实例（会话号与前端重置代次都未变化）。
+    #[must_use]
+    pub fn matches_scope(&self, session_id: &str, bridge_reset: u64) -> bool {
+        !session_id.is_empty() && self.is_same_scope(session_id, bridge_reset)
+    }
+
+    /// 是否有可只读展示的计划列表（成功快照或标记过期的上次成功值）。
+    #[must_use]
+    pub fn has_readable_jobs(&self) -> bool {
+        matches!(
+            self.phase,
+            CronProjectionPhase::Ready | CronProjectionPhase::Stale
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct HookSummary {
     pub event: String,
@@ -399,6 +458,14 @@ pub const THREAD_LIST_PAGE_SIZE: u32 = 50;
 
 pub static THREAD_LIST: AtomStatic<Vec<ThreadSummary>> = AtomStatic::new(Vec::new);
 pub static CRON_JOBS: AtomStatic<Vec<CronJobSummary>> = AtomStatic::new(Vec::new);
+/// Cron 计划快照的读取状态（阶段、本来源错误与来源作用域）。
+pub static CRON_PROJECTION: AtomStatic<CronProjection> = AtomStatic::new(CronProjection::default);
+/// 底部任务区「查看」请求：打开 Cron 面板并按完整计划 ID 定位；消费后清空。
+pub static CRON_LOCATE_JOB_ID: AtomStatic<Option<String>> = AtomStatic::new(|| None);
+/// `plugin/list` 本来源失败摘要——不并入其它来源的失败。
+pub static PLUGIN_PROJECTION_ERROR: AtomStatic<Option<String>> = AtomStatic::new(|| None);
+/// `mcp/list` 本来源失败摘要——不并入其它来源的失败。
+pub static MCP_PROJECTION_ERROR: AtomStatic<Option<String>> = AtomStatic::new(|| None);
 pub static HOOK_LIST: AtomStatic<Vec<HookSummary>> = AtomStatic::new(Vec::new);
 pub static PLUGIN_LIST: AtomStatic<Vec<PluginSummary>> = AtomStatic::new(Vec::new);
 pub static MCP_SERVERS: AtomStatic<Vec<McpServerSummary>> = AtomStatic::new(Vec::new);

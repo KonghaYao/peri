@@ -65,6 +65,9 @@ use crate::kit::atoms::BgTaskEntry;
 use crate::kit::atoms::CRON_JOBS;
 
 #[cfg(test)]
+use crate::kit::atoms::CRON_PROJECTION;
+
+#[cfg(test)]
 use crate::kit::atoms::CronJobSummary;
 
 #[cfg(test)]

@@ -67,6 +67,10 @@ pub struct InputAreaProps {
     /// §11 高度降级：composer 编辑行数上限（`None` = 默认 10）。
     /// h<8 时由 `layout_plan` 传 `Some(2)`，钳制 TextArea 行数。
     pub max_lines: Option<u16>,
+    /// 传输（非降级）硬上限：底部任务区占用后剩余给 composer 的编辑行数。
+    /// `None` = 不额外限制；与 `max_lines` 取更小者，至少保留 1 行。
+    /// 它只钳制高度，不启用降级布局。
+    pub max_editor_rows: Option<u16>,
     /// §11 高度降级：session title（composer 上边栏）是否可见。
     /// h<12 时由 `layout_plan` 传 false 隐藏。
     pub session_title_visible: bool,
@@ -77,6 +81,37 @@ pub struct InputAreaProps {
     /// §3.1/§10 水平网格（SessionColumn 传入）——composer prompt 前缀按
     /// gap 对齐 transcript content 起点；标题/footer 行按断点降级。
     pub grid: GridSpec,
+}
+
+/// 点击的视觉行 → 文本视觉行：与渲染共用 [`viewport_window`]。
+///
+/// composer 只渲染以光标为中心的窗口（高度 = 可见编辑行数）；点击行必须加上同一
+/// 窗口起点。填充行（窗口外）返回 `None`。
+#[must_use]
+pub(crate) fn clicked_visual_row(
+    wrap: &peri_tui_components::textarea::WrapResult,
+    click_visual_row: usize,
+    viewport_height: usize,
+) -> Option<usize> {
+    let (start, end) = peri_tui_components::textarea::viewport_window(
+        wrap.total_visual_rows,
+        wrap.cursor_visual_row,
+        viewport_height,
+    );
+    let row = start.checked_add(click_visual_row)?;
+    (row < end).then_some(row)
+}
+
+/// composer 编辑行数上限：降级上限与底部任务区剩余空间取更小者。
+///
+/// `hard_cap == None` 表示没有额外限制；结果至少为 1 行（composer 至少显示一行）。
+#[must_use]
+pub(crate) fn effective_max_editor_rows(max_lines: Option<u16>, hard_cap: Option<u16>) -> u16 {
+    let rows = max_lines.unwrap_or(10);
+    match hard_cap {
+        Some(cap) => rows.min(cap).max(1),
+        None => rows.max(1),
+    }
 }
 
 #[component]
@@ -457,6 +492,9 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
         // [Slice 3a] §3.1/§10 对齐：正文起点 = prompt 前缀宽度（outer1+accent1+gap），
         // 随 grid gap 变化（gap=1 → 3，gap=2 → 4）。
         let grid_cl = props.grid;
+        // 点击映射按当帧文本重新推导可见行数（底部区域收紧后的值）。
+        let max_lines_cl = props.max_lines;
+        let max_editor_rows_cl = props.max_editor_rows;
         hooks.use_event_handler(
             ratatui_kit::prelude::EventScope::Global,
             ratatui_kit::prelude::EventPriority::High,
@@ -502,8 +540,13 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
                                     .max(1) as usize;
                                 let wr =
                                     peri_tui_components::textarea::wrap_text(&s.text, s.cursor, tw);
-                                if click_visual_row < wr.total_visual_rows {
-                                    let vl = &wr.visual_lines[click_visual_row];
+                                let viewport_rows =
+                                    effective_max_editor_rows(max_lines_cl, max_editor_rows_cl)
+                                        as usize;
+                                if let Some(visual_row) =
+                                    clicked_visual_row(&wr, click_visual_row, viewport_rows)
+                                {
+                                    let vl = &wr.visual_lines[visual_row];
                                     let mut col = 0usize;
                                     let mut target_char = vl.char_range.0;
                                     for (i, ch) in vl.text.char_indices() {
@@ -612,8 +655,8 @@ pub fn InputArea(props: &InputAreaProps, mut hooks: Hooks) -> impl Into<AnyEleme
         .unwrap_or(80);
     let wrap = peri_tui_components::textarea::wrap_text(&text, cursor, text_width);
     // [Slice 1c] §11 高度降级：h<8 时钳制编辑行数上限（max_lines），
-    // 默认上限 10 保持不变。
-    let max_editor_rows = props.max_lines.unwrap_or(10);
+    // 默认上限 10 保持不变；底部任务区占用时再按剩余空间收紧。
+    let max_editor_rows = effective_max_editor_rows(props.max_lines, props.max_editor_rows);
     let editor_rows = (wrap.total_visual_rows as u16).clamp(1, max_editor_rows);
 
     // 多行渲染——按 \n 拆分，每行作为独立 Line，光标高亮放在对应行

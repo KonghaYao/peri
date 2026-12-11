@@ -984,3 +984,38 @@ use crate::kit::atoms::PendingAttachment;
 use super::{popup, render};
 
 use super::submit;
+
+#[test]
+fn composer_row_cap_respects_degraded_mode_and_remaining_space() {
+    assert_eq!(super::effective_max_editor_rows(None, None), 10);
+    assert_eq!(super::effective_max_editor_rows(Some(2), None), 2);
+    assert_eq!(super::effective_max_editor_rows(None, Some(4)), 4);
+    assert_eq!(
+        super::effective_max_editor_rows(Some(2), Some(5)),
+        2,
+        "降级上限更小时取降级上限"
+    );
+    assert_eq!(
+        super::effective_max_editor_rows(None, Some(0)),
+        1,
+        "剩余空间不足时 composer 至少保留一行"
+    );
+}
+
+#[test]
+fn composer_click_uses_the_rendered_viewport_window() {
+    let text = "1\n2\n3\n4\n5";
+    let wrap = peri_tui_components::textarea::wrap_text(text, text.chars().count(), 80);
+    assert_eq!(wrap.total_visual_rows, 5);
+    // 可见 3 行时窗口以光标行（4）为中心 → [2,5)：点击第 0 行对应文本第 2 行。
+    assert_eq!(super::clicked_visual_row(&wrap, 0, 3), Some(2));
+    assert_eq!(super::clicked_visual_row(&wrap, 2, 3), Some(4));
+    assert_eq!(
+        super::clicked_visual_row(&wrap, 3, 3),
+        None,
+        "窗口外的填充行不映射到文本"
+    );
+    // 放得下时窗口从 0 开始，点击行即文本行。
+    assert_eq!(super::clicked_visual_row(&wrap, 0, 10), Some(0));
+    assert_eq!(super::clicked_visual_row(&wrap, 4, 10), Some(4));
+}

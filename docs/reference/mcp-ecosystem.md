@@ -737,7 +737,7 @@ Peri 不实现上述 Web Host ↔ App 的 handshake；Peri 只承载下游选择
 | --- | --- |
 | 工具发现、调用与模型可见名 | [工具系统](../design/20-tool-system.md)、[Middleware 索引](../code-index/peri-middlewares.md) |
 | System MCP 启动依赖与 builtin 实例 | [MCP 适配设计](../design/22-mcp-admission.md)、[MCP packages 索引](../code-index/mcp-packages.md) |
-| Kanban 工具与 `kanban://` 资源 | [Coordinator 与 Kanban](../design/34-coordinator-kanban.md)、[MCP v5 单出口](../design/23-mcp-builtin-routing.md) |
+| Kanban 工具与 `kanban://` 资源 | [Coordinator 与 Kanban](../design/35-coordinator-kanban.md)、[MCP v5 单出口](../design/23-mcp-builtin-routing.md) |
 | 会话 MCP 注册、重启与关闭 | [ACP MCP 运行控制](../design/42-acp-mcp-control.md) |
 | 标准 MCP Tasks、任务归属与取消 | [Session 异步任务入口](../design/16-session-async-tasks.md)、[Middleware 索引](../code-index/peri-middlewares.md) |
 | 资源订阅与提醒送达 | [System Reminder](../design/08-system-reminder.md)、[Git Watch](../design/09-git-watch-middleware.md) |

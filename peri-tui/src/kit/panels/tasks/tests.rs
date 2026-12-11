@@ -11,6 +11,8 @@ use std::sync::mpsc::Receiver;
 use super::BG_TASKS;
 use super::BgTaskEntry;
 use super::CRON_JOBS;
+
+use super::CRON_PROJECTION;
 use super::CancelGates;
 use super::CancelTarget;
 use super::CronJobSummary;
@@ -183,10 +185,39 @@ impl Drop for ViewModelsGuard {
     }
 }
 
+/// `CRON_PROJECTION` 的保存/恢复：Cron 段的读取状态决定是否多一行状态行，
+/// 布局断言必须按已知的成功快照（或显式指定的阶段）推导。
+struct CronProjectionGuard(crate::kit::atoms::CronProjection);
+
+impl CronProjectionGuard {
+    fn install(phase: crate::kit::atoms::CronProjectionPhase, error: Option<&str>) -> Self {
+        let previous = CRON_PROJECTION.state().read().clone();
+        CRON_PROJECTION.set(crate::kit::atoms::CronProjection {
+            phase,
+            error: error.map(str::to_string),
+            session_id: crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone(),
+            bridge_reset: crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
+        });
+        Self(previous)
+    }
+
+    /// 同一会话实例的成功快照——`/tasks` 的默认布局（Cron 段计数可信，无状态行）。
+    fn ready() -> Self {
+        Self::install(crate::kit::atoms::CronProjectionPhase::Ready, None)
+    }
+}
+
+impl Drop for CronProjectionGuard {
+    fn drop(&mut self) {
+        CRON_PROJECTION.set(self.0.clone());
+    }
+}
+
 /// 三段来源的空夹具（只留测试自备的后台任务段）：固定行与行号布局不依赖其它用例
 /// 残留的 Cron / SubAgent，否则「可见项数 = 内容行 − 固定行」的断言会漂移。
 struct TasksSourcesGuard {
     _cron: CronJobsGuard,
+    _cron_projection: CronProjectionGuard,
     _view_models: ViewModelsGuard,
 }
 
@@ -194,6 +225,7 @@ impl TasksSourcesGuard {
     fn empty() -> Self {
         Self {
             _cron: CronJobsGuard::install(Vec::new()),
+            _cron_projection: CronProjectionGuard::ready(),
             _view_models: ViewModelsGuard::install(Vec::new()),
         }
     }
@@ -367,13 +399,26 @@ impl MountedPanel {
 /// 当帧视口与后台任务快照——与组件渲染共用同一份推导与同一批 atom。
 fn frame_state(selected: usize, area: Rect) -> (TasksViewport, Vec<BgTaskEntry>) {
     let bg_tasks: Vec<BgTaskEntry> = BG_TASKS.state().read().clone();
+    let cron_jobs: Vec<CronJobSummary> = CRON_JOBS.state().read().clone();
+    let projection = CRON_PROJECTION.state().read().clone();
+    let session = crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone();
+    let (cron_count, _, cron_notice) = super::cron_section_state(
+        &projection,
+        &session,
+        crate::kit::atoms::BRIDGE_RESET_COUNTER.get(),
+        cron_jobs.len(),
+    );
     let counts = SegmentCounts {
         background: bg_tasks.len(),
-        cron: CRON_JOBS.state().read().len(),
+        cron: cron_count,
         subagent: super::collect_subagents(&VIEW_MODELS.state().read()).len(),
     };
-    let viewport =
-        TasksViewport::for_content_rows(content_rows(Some(area), area.height), counts, selected);
+    let viewport = TasksViewport::for_content_rows_with_notice(
+        content_rows(Some(area), area.height),
+        counts,
+        selected,
+        cron_notice.as_deref(),
+    );
     (viewport, bg_tasks)
 }
 
@@ -450,6 +495,9 @@ fn buffer_row(buf: &Buffer, y: u16) -> String {
     out
 }
 
+#[path = "cron_tests.rs"]
+mod cron_tests;
+
 /// 夹具（8 后台 + 3 Cron + 2 SubAgent）下标 → 预期行身份。
 #[must_use]
 fn expected_identity(index: usize) -> String {
@@ -510,6 +558,7 @@ fn background_task_rows_render_explicit_status_labels() {
 fn drawn_rows_and_hit_testing_agree_across_segments() {
     let _bg = BgTasksGuard::install((0..8).map(|i| bg_task(&format!("bg{i}"))).collect());
     let _cron = CronJobsGuard::install((0..3).map(|i| cron_job(&format!("cron{i}"))).collect());
+    let _cron_projection = CronProjectionGuard::ready();
     let _vm = ViewModelsGuard::install(vec![subagent("sa0"), subagent("sa1")]);
     let _panels = PanelStackGuard::install();
     let _cancel = CancelGuard::install();
@@ -732,6 +781,7 @@ fn enter_cancels_the_row_the_user_saw() {
 #[test]
 #[serial]
 fn cancel_target_gone_notifies_and_keeps_panel_open() {
+    let _cron_projection = CronProjectionGuard::ready();
     let _bg = BgTasksGuard::install(vec![bg_task("bg0"), bg_task("bg1")]);
     let _panels = PanelStackGuard::install();
     let _cancel = CancelGuard::install();
@@ -788,38 +838,11 @@ fn cancel_without_session_notifies_and_keeps_panel_open() {
     assert!(PanelStackGuard::panel_is_open(), "不得静默关闭面板");
 }
 
-/// Cron 行的 Enter 沿用 Enter::close：不发出取消请求但关闭面板。
-#[test]
-#[serial]
-fn enter_on_cron_row_closes_without_cancel() {
-    let _sources = TasksSourcesGuard::empty();
-    let _bg = BgTasksGuard::install(vec![bg_task("bg0")]);
-    let _cron = CronJobsGuard::install(vec![cron_job("cron0")]);
-    let _panels = PanelStackGuard::install();
-    let _cancel = CancelGuard::install();
-    let _session = SessionGuard::install(Some("s-1"));
-
-    mount_panel_frames(2, move |frame, panel| {
-        if frame == 1 {
-            *panel.selected.write() = 1;
-            panel.event(key(KeyCode::Enter));
-        }
-    });
-
-    assert!(
-        CancelGuard::requests().is_empty(),
-        "Cron 行不得发出取消请求"
-    );
-    assert!(
-        !PanelStackGuard::panel_is_open(),
-        "Cron 行的 Enter 语义是关闭面板"
-    );
-}
-
 /// Esc 只关闭面板：不发送请求、不写通知。
 #[test]
 #[serial]
 fn esc_only_closes_panel() {
+    let _cron_projection = CronProjectionGuard::ready();
     let _bg = BgTasksGuard::install(vec![bg_task("bg0")]);
     let _panels = PanelStackGuard::install();
     let _cancel = CancelGuard::install();

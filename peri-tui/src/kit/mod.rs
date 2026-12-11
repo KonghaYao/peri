@@ -22,6 +22,7 @@ pub(crate) mod child_run_routing;
 pub(crate) mod clipboard;
 pub(crate) mod config_service;
 pub(crate) mod context_usage;
+pub(crate) mod cron_format;
 pub mod diff_parser;
 pub(crate) mod display_retention;
 pub mod entry;

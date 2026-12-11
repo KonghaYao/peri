@@ -22,6 +22,11 @@ pub(super) struct ProjectionIdentity {
     /// 边界的批次一律整批放弃；列表面板的回写身份也用同一代次。
     pub(super) bridge_reset: u64,
     pub(super) mcp_revision: u64,
+    /// 本批 Cron 查询领取的起始序号：查询开始（周期与重读）时领取，发布时要求它
+    /// **大于**最后已发布序号。它表达「这次查询比哪些查询更晚发起」，与响应到达
+    /// 顺序无关：早发起的结果无论先到后到都被晚发起的结果淘汰，晚发起的结果即使
+    /// 先到也照常发布。
+    pub(super) cron_query_seq: u64,
 }
 
 /// 进程采样字段，只能更新 `memory_mb` 与 `cpu_percent`。
@@ -167,10 +172,13 @@ impl SnapshotPatch {
 pub(super) struct ProjectionAtoms {
     pub(super) title: String,
     pub(super) projection_error: Option<String>,
+    pub(super) plugin_error: Option<String>,
+    pub(super) mcp_error: Option<String>,
     pub(super) thread_error: Option<String>,
     pub(super) has_more: bool,
     pub(super) threads: Vec<ThreadSummary>,
     pub(super) cron_jobs: Vec<CronJobSummary>,
+    pub(super) cron: CronProjection,
     pub(super) files: Vec<String>,
     pub(super) hooks: Vec<HookSummary>,
     pub(super) plugins: Vec<PluginSummary>,
@@ -190,13 +198,45 @@ impl From<ProjectionAtoms> for ProjectionUpdate {
     }
 }
 
+/// Cron 视图的查询序号校验与发布在同一临界区完成。
+///
+/// TUI 有多个 worker：若不串行化，「校验通过」与「写入 atom」之间可插入另一个
+/// 发布者（接受更新的结果、推进已发布序号），旧响应随后覆盖新响应。周期整批与按需
+/// 重读使用同一把锁，锁内没有 await。
+static CRON_PUBLISH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_cron_publication() -> std::sync::MutexGuard<'static, ()> {
+    CRON_PUBLISH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 会话边界撤下 Cron 状态时的统一临界区：与所有 Cron 发布互斥，并使在途查询失效。
+///
+/// 只靠身份门（会话号/代次）不足以覆盖「发布者已过门、正在写值」的窗口：边界清空
+/// 后它仍会写回旧作用域数据。这里让清场与发布共用同一把锁，并在锁内把最后已发布
+/// 序号推进到当前查询序号，使所有在途查询返回时一律被提交门拒绝。
+///
+/// 锁序：本锁 → atom 写锁 / 能力事实锁。反向路径不存在（发布与能力事实写入都不
+/// 获取本锁），因此不会与边界清场互相等待。
+pub(crate) fn withdraw_cron_publications<R>(withdraw: impl FnOnce() -> R) -> R {
+    let _publication = lock_cron_publication();
+    super::invalidate_cron_queries();
+    withdraw()
+}
+
 pub(super) fn commit_projection(
     src_client: Option<&AcpTuiClient>,
     expected: &ProjectionIdentity,
     patches: &[SnapshotPatch],
     atoms: impl Into<ProjectionUpdate>,
 ) -> bool {
-    if !identity_is_current(src_client, expected) {
+    let atoms = atoms.into();
+    // 窄发布只承载单一来源的结果：另一个来源的修订号变化不应淘汰它。整批采样
+    // 同时携带两个来源，必须校验两个修订号。
+    let narrow_mcp = matches!(atoms, ProjectionUpdate::Mcp(_));
+    let _publication = lock_cron_publication();
+    if !identity_is_current(src_client, expected, true, !narrow_mcp) {
         return false;
     }
 
@@ -258,29 +298,182 @@ pub(super) fn commit_projection(
         }
     }
 
-    let atoms = match atoms.into() {
+    let atoms = match atoms {
         ProjectionUpdate::Mcp(servers) => {
             write_if_changed(&MCP_SERVERS.state(), servers);
             return true;
         }
         ProjectionUpdate::All(atoms) => *atoms,
     };
+    // 整批采样总携带一份 Cron 观察（成功、失败或「没有可查询会话」）：通过提交门
+    // 即为本来源的更新点，发布成功观察时顺带清除不比它新的能力否定。
+    let cron_ready = atoms.cron.phase == crate::kit::atoms::CronProjectionPhase::Ready;
     write_if_changed(&CURRENT_SESSION_TITLE.state(), atoms.title);
     write_if_changed(&SERVICE_PROJECTION_ERROR.state(), atoms.projection_error);
+    write_if_changed(&PLUGIN_PROJECTION_ERROR.state(), atoms.plugin_error);
+    write_if_changed(&MCP_PROJECTION_ERROR.state(), atoms.mcp_error);
     write_if_changed(&THREAD_LIST_ERROR.state(), atoms.thread_error);
     write_if_changed(&THREAD_LIST_HAS_MORE.state(), atoms.has_more);
     write_if_changed(&THREAD_LIST.state(), atoms.threads);
     write_if_changed(&CRON_JOBS.state(), atoms.cron_jobs);
+    write_if_changed(&CRON_PROJECTION.state(), atoms.cron);
     write_if_changed(&FILE_LIST.state(), atoms.files);
     write_if_changed(&HOOK_LIST.state(), atoms.hooks);
     write_if_changed(&PLUGIN_LIST.state(), atoms.plugins);
     write_if_changed(&PROVIDER_LIST.state(), atoms.providers);
     write_if_changed(&MCP_SERVERS.state(), atoms.mcp_servers);
     write_if_changed(&MEMORY_LIST.state(), atoms.memory_entries);
+    // 通过门的成功观察证明能力仍在：清除不比本批旧的否定记录。更晚发起的否定早已
+    // 推进已发布序号，本批根本到不了这里。
+    if cron_ready {
+        super::session_services::clear_cron_capability_denied_up_to(expected.cron_query_seq);
+    }
+    // 「写值 → 更新序号」：过门与推进之间没有 await，也不会重读自己的号位。
+    super::accept_cron_query_seq(expected.cron_query_seq);
     true
 }
 
-fn identity_is_current(client: Option<&AcpTuiClient>, expected: &ProjectionIdentity) -> bool {
+/// 按需重读 Cron 计划后的窄发布入口。
+///
+/// 与 [`commit_projection`] 共用身份失效门：迟到结果不能覆盖当前视图，也不会
+/// 清空它。只改本来源的快照计数与两个 Cron atom，不触碰其它投影。成功结果在
+/// 同一临界区内清除不比它新的能力否定，然后推进已发布序号。
+pub(super) fn publish_cron_projection(
+    client: Option<&AcpTuiClient>,
+    expected: &ProjectionIdentity,
+    cron: CronProjection,
+    jobs: Vec<CronJobSummary>,
+) -> bool {
+    // 校验与写入同一临界区：另一个重读/周期批不能在这两步之间插入并发布。
+    let _publication = lock_cron_publication();
+    // Cron 窄发布只校验 Cron 起始序号；MCP 动作刷新不应淘汰已发出的重读结果。
+    if !identity_is_current(client, expected, false, true) {
+        return false;
+    }
+    write_cron_publication(cron, jobs);
+    // 只有**已接受**的成功结果才能清掉另一条读取路径留下的否定记录；更晚发起的
+    // 拒绝必然已推进已发布序号，本批到不了这里。
+    super::session_services::clear_cron_capability_denied_up_to(expected.cron_query_seq);
+    super::accept_cron_query_seq(expected.cron_query_seq);
+    true
+}
+
+/// 发布一次读取失败：在发布临界区内决定是否保留当前可读值。
+///
+/// 失败回退必须在锁内选值：重读在读到列表 A 之后可能被更晚开始的周期批抢先
+/// 发布更新的列表 B；若在锁外克隆 A，重读会用旧列表覆盖 B。锁内读取当前
+/// `CRON_JOBS`/`CRON_PROJECTION`，能保留的就是最新可读值。
+///
+/// 已确认的 `Unavailable`（能力关闭）优先保留：普通失败不得把它翻回可重试的
+/// `Failed`，否则又会出现一次无意义的 `cron/list` 与重试入口。
+///
+/// 失败同样是本来源的一次更新：发布后推进已发布序号，使更早发起的查询失效。
+pub(super) fn publish_cron_failure(
+    client: Option<&AcpTuiClient>,
+    expected: &ProjectionIdentity,
+    error: String,
+) -> bool {
+    let _publication = lock_cron_publication();
+    if !identity_is_current(client, expected, false, true) {
+        return false;
+    }
+    let published = CRON_PROJECTION.state().read().clone();
+    let same_scope = published.matches_scope(&expected.session_id, expected.bridge_reset);
+    let (phase, error, jobs) =
+        if same_scope && published.phase == crate::kit::atoms::CronProjectionPhase::Unavailable {
+            (
+                crate::kit::atoms::CronProjectionPhase::Unavailable,
+                None,
+                Vec::new(),
+            )
+        } else if same_scope && published.has_readable_jobs() {
+            (
+                crate::kit::atoms::CronProjectionPhase::Stale,
+                Some(error),
+                CRON_JOBS.state().read().clone(),
+            )
+        } else {
+            (
+                crate::kit::atoms::CronProjectionPhase::Failed,
+                Some(error),
+                Vec::new(),
+            )
+        };
+    write_cron_publication(
+        CronProjection {
+            phase,
+            error,
+            session_id: expected.session_id.clone(),
+            bridge_reset: expected.bridge_reset,
+        },
+        jobs,
+    );
+    super::accept_cron_query_seq(expected.cron_query_seq);
+    true
+}
+
+/// 发布一次能力否定（`-32601`）：撤下列表、写入共享能力事实。
+///
+/// 否定事实与「不可用」发布在同一临界区内原子地接受或丢弃：只有本批通过发布门
+/// 时才写入否定；被拒绝的迟到批次不留下任何持久副作用。
+pub(super) fn publish_cron_capability_denied(
+    client: Option<&AcpTuiClient>,
+    expected: &ProjectionIdentity,
+) -> bool {
+    let _publication = lock_cron_publication();
+    if !identity_is_current(client, expected, false, true) {
+        return false;
+    }
+    write_cron_publication(
+        CronProjection {
+            phase: crate::kit::atoms::CronProjectionPhase::Unavailable,
+            error: None,
+            session_id: expected.session_id.clone(),
+            bridge_reset: expected.bridge_reset,
+        },
+        Vec::new(),
+    );
+    // 过门后才会走到这里：能力事实与已发布序号属于同一次被接受的更新。
+    // 重读只在有稳定会话实例时发起；缺失代次时没有可记录的实例身份，只撤下视图。
+    if let Some(generation) = expected.session_generation.as_ref() {
+        super::session_services::mark_cron_capability_denied(
+            generation,
+            expected.bridge_reset,
+            expected.cron_query_seq,
+        );
+    }
+    super::accept_cron_query_seq(expected.cron_query_seq);
+    true
+}
+
+/// 写入一次 Cron 发布；调用方须持有 [`CRON_PUBLISH_LOCK`]。
+fn write_cron_publication(cron: CronProjection, jobs: Vec<CronJobSummary>) {
+    let total = jobs.len();
+    let enabled = jobs.iter().filter(|job| job.enabled).count();
+    let handle = SERVICE_SNAPSHOT.state();
+    let changed = {
+        let snapshot = handle.read();
+        snapshot.cron_total != total || snapshot.cron_enabled != enabled
+    };
+    if changed {
+        let mut snapshot = handle.write();
+        if snapshot.cron_total != total {
+            snapshot.cron_total = total;
+        }
+        if snapshot.cron_enabled != enabled {
+            snapshot.cron_enabled = enabled;
+        }
+    }
+    write_if_changed(&CRON_JOBS.state(), jobs);
+    write_if_changed(&CRON_PROJECTION.state(), cron);
+}
+
+fn identity_is_current(
+    client: Option<&AcpTuiClient>,
+    expected: &ProjectionIdentity,
+    check_mcp_revision: bool,
+    check_cron_query: bool,
+) -> bool {
     let current_cwd = ACTIVE_EXECUTION_CWD.state().read().clone();
     let current_session = ACTIVE_SESSION_ID.state().read().clone();
     let current_generation = client.and_then(AcpTuiClient::stable_session_identity);
@@ -295,7 +488,8 @@ fn identity_is_current(client: Option<&AcpTuiClient>, expected: &ProjectionIdent
         && current_archived == expected.archived
         && current_page_count == expected.page_count
         && current_bridge_reset == expected.bridge_reset
-        && super::mcp_revision() == expected.mcp_revision
+        && (!check_mcp_revision || super::mcp_revision() == expected.mcp_revision)
+        && (!check_cron_query || expected.cron_query_seq > super::cron_published_seq())
 }
 
 fn write_if_changed<T>(state: &Handle<T>, next: T)
@@ -321,6 +515,10 @@ use crate::kit::atoms::BRIDGE_RESET_COUNTER;
 
 use crate::kit::atoms::CRON_JOBS;
 
+use crate::kit::atoms::CRON_PROJECTION;
+
+use crate::kit::atoms::CronProjection;
+
 use crate::kit::atoms::CURRENT_SESSION_TITLE;
 
 use crate::kit::atoms::FILE_LIST;
@@ -331,6 +529,8 @@ use crate::kit::atoms::Handle;
 
 use crate::kit::atoms::MCP_SERVERS;
 
+use crate::kit::atoms::MCP_PROJECTION_ERROR;
+
 use crate::kit::atoms::MEMORY_LIST;
 
 use crate::kit::atoms::McpServerSummary;
@@ -338,6 +538,8 @@ use crate::kit::atoms::McpServerSummary;
 use crate::kit::atoms::MemoryEntry;
 
 use crate::kit::atoms::PLUGIN_LIST;
+
+use crate::kit::atoms::PLUGIN_PROJECTION_ERROR;
 
 use crate::kit::atoms::PROVIDER_LIST;
 

@@ -16,6 +16,7 @@ use peri_acp_types::mcp_skills::HandleToken;
 use peri_acp_types::mcp_skills::McpSkillRegistry;
 use peri_acp_types::skills::{SkillMetadata, SkillOrigin, SkillSource};
 use peri_agent::tools::BaseTool as _;
+use peri_agent::tools::ContextRetention;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -67,6 +68,7 @@ fn skill_tool_metadata_is_stable() {
     assert_eq!(tool.name(), "SkillTool");
     assert!(tool.is_direct());
     assert_eq!(tool.namespace(), Some("skills"));
+    assert_eq!(tool.context_retention(), ContextRetention::StateBearing);
     assert!(tool
         .description()
         .contains("Load the full content of a skill"));

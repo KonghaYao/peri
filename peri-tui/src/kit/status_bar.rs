@@ -41,7 +41,7 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let model_hl = hooks.use_atom(&atoms::MODEL_HIGHLIGHT_UNTIL);
     let provider_hl = hooks.use_atom(&atoms::PROVIDER_HIGHLIGHT_UNTIL);
     let mode_hl = hooks.use_atom(&atoms::MODE_HIGHLIGHT_UNTIL);
-    let bg_tasks = hooks.use_atom(&atoms::BG_TASKS);
+    let bg_display = hooks.use_atom(&atoms::BG_DISPLAY);
     let preparing = hooks.use_atom(&atoms::SESSION_PREPARING);
     let goal_store = hooks.use_atom(&atoms::GOAL_SNAPSHOT);
     let coordinator_active = hooks.use_atom(&atoms::COORDINATOR_ACTIVE);
@@ -135,22 +135,26 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         goal_end = spans.len();
     }
 
-    // 6. 后台任务计数
-    let bg = bg_tasks.read();
-    let shell_c = bg.iter().filter(|t| t.kind == "shell").count();
-    let agent_c = bg.iter().filter(|t| t.kind == "agent").count();
-    let wf_c = bg.iter().filter(|t| t.kind == "workflow").count();
-    if shell_c > 0 || agent_c > 0 || wf_c > 0 {
+    // 6. 执行计数
+    //
+    // 唯一来源是当前活跃执行行（`BG_DISPLAY.is_active`），按稳定 `task_id` 去重：
+    // `BG_TASKS` 还包含近期终态行与历史回放，直接按类型相加会把已完成/回放任务
+    // 计成运行中。等待中的 Cron 计划不属于执行，不参与这里的计数。
+    let counts = active_execution_counts(&bg_display.read());
+    if counts.total() > 0 {
         spans.push(separator());
         let mut parts = vec![];
-        if shell_c > 0 {
-            parts.push(format!("{} shell", shell_c));
+        if counts.shell > 0 {
+            parts.push(format!("{} shell", counts.shell));
         }
-        if agent_c > 0 {
-            parts.push(format!("{} agent", agent_c));
+        if counts.agent > 0 {
+            parts.push(format!("{} agent", counts.agent));
         }
-        if wf_c > 0 {
-            parts.push(format!("{} workflow", wf_c));
+        if counts.workflow > 0 {
+            parts.push(format!("{} workflow", counts.workflow));
+        }
+        if counts.mcp > 0 {
+            parts.push(format!("{} mcp", counts.mcp));
         }
         spans.push(Span::styled(
             parts.join(" "),
@@ -761,6 +765,45 @@ fn model_segment_parts(alias: &str, model_name: &str, effort: &str) -> Vec<Strin
         parts.push(effort.to_string());
     }
     parts
+}
+
+/// 当前执行计数（按稳定身份去重后）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ExecutionCounts {
+    pub shell: usize,
+    pub agent: usize,
+    pub workflow: usize,
+    pub mcp: usize,
+}
+
+impl ExecutionCounts {
+    #[must_use]
+    pub(crate) fn total(self) -> usize {
+        self.shell + self.agent + self.workflow + self.mcp
+    }
+}
+
+/// 只统计当前活跃执行：每行必须 `is_active`，并按 `task_id` 去重。
+///
+/// 终态 3s 缓冲行、仅待交付、历史回放与等待中的计划都不增加运行数；
+/// 通用 MCP 活动（kind `mcp`）计入。
+#[must_use]
+pub(crate) fn active_execution_counts(rows: &[atoms::BgDisplayEntry]) -> ExecutionCounts {
+    let mut seen = std::collections::HashSet::new();
+    let mut counts = ExecutionCounts::default();
+    for row in rows.iter().filter(|row| row.is_active) {
+        if !seen.insert(row.id.as_str()) {
+            continue;
+        }
+        match row.agent_type.as_str() {
+            "shell" => counts.shell += 1,
+            "agent" => counts.agent += 1,
+            "workflow" => counts.workflow += 1,
+            "mcp" => counts.mcp += 1,
+            _ => {}
+        }
+    }
+    counts
 }
 
 #[cfg(test)]

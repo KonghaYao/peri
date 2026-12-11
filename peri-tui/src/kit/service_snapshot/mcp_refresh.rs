@@ -33,6 +33,11 @@ pub(crate) async fn refresh_mcp_projection(
         page_count: THREAD_LIST_PAGE_COUNT.get(),
         bridge_reset,
         mcp_revision: revision,
+        // MCP 刷新不观察 Cron：窄发布（`ProjectionUpdate::Mcp`）在提交门不校验
+        // Cron 起始序号——期间即便有按需重读或周期批发布，本批也照常发布。这里
+        // 显式留 0，若将来误把 Cron 校验打开，这批会被拒绝而不是静默通过。
+        // 只有整批采样同时携带 MCP 与 Cron 观察时才需两者都校验（见 `commit_projection`）。
+        cron_query_seq: 0,
     };
     let value = peri_time::timeout(
         Duration::from_secs(10),

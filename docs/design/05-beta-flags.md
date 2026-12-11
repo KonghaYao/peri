@@ -40,6 +40,6 @@ TUI 的本地历史开关由 [配置投影](../../peri-config/src/betas.rs) 识�
 3. 运行时代码只写新 ID；`find("kanban-v1")` 仍解析到新条目，供旧配置校验使用。别名解析只在 `canonical_id` 一处。
 4. 旧 ID 只保留一个发布周期；移除条件是确认不再有需要读取的旧 settings / 冻结快照，并同步删除别名测试与迁移日志。
 
-契约见 [34 Coordinator 模式与 Kanban](34-coordinator-kanban.md)。
+契约见 [35 Coordinator 模式与 Kanban](35-coordinator-kanban.md)。
 
 [返回 01 总体架构](01-architecture.md) · [设计目录](README.md)
