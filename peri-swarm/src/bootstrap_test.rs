@@ -10,7 +10,7 @@ use std::time::Duration;
 use peri_acp_types::session_store::SessionStoreLocator;
 
 use super::BootstrapError;
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 use super::{preflight_external_engine, RivetConfig};
 use super::{
     BootstrapConfig, RivetEngineSpawn, DEFAULT_BOOTSTRAP_BIND, DEFAULT_RIVET_ENDPOINT,
@@ -20,9 +20,9 @@ use super::{
 };
 use crate::config::{
     ConfigError, API_KEY_ENV, BIND_ALLOW_NON_LOOPBACK_ENV, BIND_ENV, DEFAULT_SESSION_IDLE_SECS,
-    DEFAULT_SSE_HEARTBEAT_MS, MODEL_ENV, SANDBOX_ALLOW_NON_LOOPBACK_ENV, SANDBOX_BASE_URL_ENV,
-    SANDBOX_BEARER_ENV, SANDBOX_TOKEN_ENV, SESSION_IDLE_SECS_ENV, SSE_HEARTBEAT_MS_ENV,
-    WORKSPACE_ROOT_ENV,
+    DEFAULT_SSE_HEARTBEAT_MS, DEFAULT_STATS_INTERVAL_SECS, MODEL_ENV,
+    SANDBOX_ALLOW_NON_LOOPBACK_ENV, SANDBOX_BASE_URL_ENV, SANDBOX_BEARER_ENV, SANDBOX_TOKEN_ENV,
+    SESSION_IDLE_SECS_ENV, SSE_HEARTBEAT_MS_ENV, STATS_INTERVAL_SECS_ENV, WORKSPACE_ROOT_ENV,
 };
 
 /// A named variable for the sandbox bearer-token indirection.
@@ -220,6 +220,32 @@ fn session_idle_defaults_to_five_minutes_and_zero_disables_it() {
 
     let config = parse(&[(SESSION_IDLE_SECS_ENV, Some("7"))]).expect("configuration");
     assert_eq!(config.session_idle, Some(Duration::from_secs(7)));
+}
+
+#[test]
+fn stats_interval_defaults_to_one_minute_and_zero_disables_it() {
+    let config = parse(&[]).expect("configuration");
+    assert_eq!(
+        config.stats_interval,
+        Some(Duration::from_secs(DEFAULT_STATS_INTERVAL_SECS))
+    );
+
+    let config = parse(&[(STATS_INTERVAL_SECS_ENV, Some("0"))]).expect("configuration");
+    assert_eq!(config.stats_interval, None, "0 disables periodic snapshots");
+
+    let config = parse(&[(STATS_INTERVAL_SECS_ENV, Some("7"))]).expect("configuration");
+    assert_eq!(config.stats_interval, Some(Duration::from_secs(7)));
+}
+
+#[test]
+fn invalid_stats_interval_fails_the_start() {
+    for value in ["abc", "-1", ""] {
+        let reason = expect_invalid(
+            parse(&[(STATS_INTERVAL_SECS_ENV, Some(value))]),
+            STATS_INTERVAL_SECS_ENV,
+        );
+        assert!(reason.contains("seconds"), "{reason}");
+    }
 }
 
 #[test]
@@ -826,7 +852,7 @@ fn namespace_and_pool_are_validated_as_deployment_identity() {
     assert_eq!(config.rivet.pool, "swarm-prod");
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 fn rivet_for(endpoint: &str, spawn: RivetEngineSpawn) -> RivetConfig {
     RivetConfig {
         endpoint: url::Url::parse(endpoint).expect("endpoint"),
@@ -837,7 +863,7 @@ fn rivet_for(endpoint: &str, spawn: RivetEngineSpawn) -> RivetConfig {
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 #[tokio::test]
 async fn an_unreachable_external_engine_fails_before_any_store_is_opened() {
     // Reserve a loopback port and release it: nothing listens on it afterwards.
@@ -858,7 +884,7 @@ async fn an_unreachable_external_engine_fails_before_any_store_is_opened() {
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 #[tokio::test]
 async fn a_reachable_external_engine_passes_the_probe_and_local_modes_skip_it() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -881,7 +907,7 @@ async fn a_reachable_external_engine_passes_the_probe_and_local_modes_skip_it() 
         .expect("local modes do not probe");
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 #[tokio::test]
 async fn a_bind_conflict_fails_before_any_store_is_opened() {
     let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -896,7 +922,7 @@ async fn a_bind_conflict_fails_before_any_store_is_opened() {
     ])
     .expect("config");
 
-    let error = super::run_with_telemetry(config, None)
+    let error = super::run(config)
         .await
         .expect_err("the address is claimed");
     match error {

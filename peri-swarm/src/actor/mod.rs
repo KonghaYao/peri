@@ -14,7 +14,7 @@ pub mod projection;
 pub mod reader;
 pub mod runtime;
 pub mod service;
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 pub mod swarm;
 pub mod vault_drain;
 mod vault_host;
@@ -24,6 +24,6 @@ pub use deployment::{install_deployment, ActorDeployment, StaticDeployment};
 pub use reader::ItemLog;
 pub use runtime::{AcpChild, CancelTarget, ChildConfig, ChildShutdown};
 pub use service::{AcpSwarmService, ActorServiceConfig};
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 pub use swarm::{SwarmActor, ACTOR_NAME};
 pub(crate) use vault_host::VaultHostStops;

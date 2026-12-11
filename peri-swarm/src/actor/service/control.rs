@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
 use super::super::vault_mount::VaultHold;
+use crate::observability::LifecycleCounters;
 
 /// 当前运行 turn 的身份；`Some` 表示该 turn 独占会话。
 #[derive(Clone, Debug)]
@@ -39,16 +40,29 @@ pub(crate) struct TurnGate {
     /// 已送达但未确认终态的取消：`inputId -> 受理时的目标 requestId`。
     /// 仅内存有效；宿主代次结束即随 gate 丢弃，重试无法命中后来的 turn。
     cancels: Mutex<HashMap<String, String>>,
+    /// 进程级运行 turn 计数；Mini 与 Cluster 同源。
+    counters: Option<LifecycleCounters>,
 }
 
 impl TurnGate {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_counters(None)
+    }
+
+    /// 汇报到进程级 `active_turns`；gate 被整体丢弃时未终态的 turn 也归零。
+    pub(crate) fn new_counted(counters: LifecycleCounters) -> Self {
+        Self::with_counters(Some(counters))
+    }
+
+    fn with_counters(counters: Option<LifecycleCounters>) -> Self {
         let (slot, _receiver) = watch::channel(None);
         Self {
             admission: Arc::new(AsyncMutex::new(())),
             slot,
             steer: Arc::new(AsyncMutex::new(())),
             cancels: Mutex::new(HashMap::new()),
+            counters,
         }
     }
 
@@ -77,7 +91,11 @@ impl TurnGate {
 
     /// 发布由 `claim_turn` 取得的 turn；调用方必须持有 [`Self::admission`]。
     pub(crate) fn publish(&self, slot: TurnSlot) {
+        let was_idle = self.slot.borrow().is_none();
         self.slot.send_replace(Some(slot));
+        if was_idle {
+            self.turn_started();
+        }
     }
 
     /// 只清除指定 turn 的 slot：迟到的旧 lease 不得释放后来的 turn。
@@ -87,6 +105,7 @@ impl TurnGate {
         }
         self.slot.send_replace(None);
         self.forget_target(request_id);
+        self.turn_finished();
         true
     }
 
@@ -98,6 +117,19 @@ impl TurnGate {
         };
         self.slot.send_replace(None);
         self.forget_target(&target);
+        self.turn_finished();
+    }
+
+    fn turn_started(&self) {
+        if let Some(counters) = &self.counters {
+            counters.turn_started();
+        }
+    }
+
+    fn turn_finished(&self) {
+        if let Some(counters) = &self.counters {
+            counters.turn_finished();
+        }
     }
 
     pub(crate) fn current_target(&self) -> Option<String> {
@@ -163,5 +195,15 @@ impl TurnGate {
 
     fn forget_target(&self, target: &str) {
         self.cancels.lock().retain(|_, bound| bound != target);
+    }
+}
+
+impl Drop for TurnGate {
+    fn drop(&mut self) {
+        // A generation can be dropped with a running turn (process exit, host
+        // loss); that turn will never finish, so the gauge must not keep it.
+        if self.slot.borrow().is_some() {
+            self.turn_finished();
+        }
     }
 }

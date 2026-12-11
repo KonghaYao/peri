@@ -27,8 +27,11 @@
 //! must fail visibly when either remote configuration is missing, and every
 //! actor child shares the deployment's remote session-store handle.
 //!
-//! `--mini` and this full entry share the `launch` runner; mode-specific
+//! `--mini` and the Cluster entry share the `launch` runner; mode-specific
 //! services, tasks, startup settlement and host stop are assembled in `modes`.
+//! The Rivet registry is only compiled with the `rivet` feature; both entries
+//! receive the process telemetry `main` built when the `telemetry` feature is
+//! compiled.
 //!
 //! Environment (secrets are only read by name, never rendered):
 //!
@@ -53,6 +56,7 @@
 //! | `PERI_SWARM_SANDBOX_BEARER_ENV` | alternative: **name** of the variable holding that token |
 //! | `PERI_SWARM_SSE_HEARTBEAT_MS` | SSE heartbeat in milliseconds, default `15000` |
 //! | `PERI_SWARM_SESSION_IDLE_SECS` | Mini session idle retirement in seconds, default `300`; `0` disables it |
+//! | `PERI_SWARM_STATS_INTERVAL_SECS` | periodic runtime snapshot in seconds, default `60`; `0` disables the periodic log (the shutdown snapshot still runs) |
 //! | `PERI_SWARM_RIVET_ENDPOINT` | engine endpoint, default `http://127.0.0.1:6420` (plaintext `http` only) |
 //! | `PERI_SWARM_RIVET_TOKEN_ENV` | **name** of the variable holding the engine token; required for a non-loopback endpoint |
 //! | `PERI_SWARM_RIVET_NAMESPACE` | engine namespace (deployment identity), default `default` |
@@ -63,7 +67,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 use rivetkit::EngineSpawnMode;
 use tokio::net::TcpListener;
 use url::Url;
@@ -74,17 +78,19 @@ use crate::actor::service::ActorServiceConfig;
 use crate::config::{
     is_env_var_name, is_loopback_endpoint, optional_non_empty, parse_bind,
     parse_bind_allow_non_loopback, parse_sandbox_allow_non_loopback, parse_session_idle,
-    parse_sse_heartbeat, validate_rivet_endpoint, validate_rivet_identity, validate_sandbox_url,
-    validate_state_store_locator, ConfigError, DeploymentApiKey, ModelConfig, PostgresLocator,
-    SessionStoreConfig, StoreAccess, SwarmConfig, API_KEY_ENV, BIND_ENV, MODEL_ENV,
-    SANDBOX_BASE_URL_ENV, SANDBOX_BEARER_ENV, SANDBOX_TOKEN_ENV, WORKSPACE_ROOT_ENV,
+    parse_sse_heartbeat, parse_stats_interval, validate_rivet_endpoint, validate_rivet_identity,
+    validate_sandbox_url, validate_state_store_locator, ConfigError, DeploymentApiKey, ModelConfig,
+    PostgresLocator, SessionStoreConfig, StoreAccess, SwarmConfig, API_KEY_ENV, BIND_ENV,
+    MODEL_ENV, SANDBOX_BASE_URL_ENV, SANDBOX_BEARER_ENV, SANDBOX_TOKEN_ENV, WORKSPACE_ROOT_ENV,
 };
 use crate::http::openai::OpenAiPassthrough;
 use crate::sandbox::SandboxClientConfig;
 #[path = "bootstrap_vaults.rs"]
 pub(crate) mod vaults;
 pub use vaults::{vault_drain_from_env, vault_rekey_from_env};
+pub mod cli;
 mod launch;
+mod maintenance;
 mod mini;
 mod modes;
 mod profile_slots;
@@ -93,6 +99,9 @@ mod stores;
 mod supervise;
 mod tasks;
 pub use mini::run_mini;
+#[cfg(feature = "rivet")]
+pub use modes::ClusterStatsSource;
+pub use modes::MiniStatsSource;
 pub(crate) use profile_slots::parse_settings_profiles;
 
 /// PostgreSQL DSN for the Peri session store.
@@ -175,7 +184,7 @@ impl RivetEngineSpawn {
     }
 
     #[must_use]
-    #[cfg(feature = "full")]
+    #[cfg(feature = "rivet")]
     pub fn rivetkit_mode(self) -> EngineSpawnMode {
         match self {
             Self::Always => EngineSpawnMode::Always,
@@ -211,7 +220,7 @@ impl RivetConfig {
 
     /// Resolve the token value once. A named variable is re-checked at runtime
     /// so a value present at parse time but unset later fails visibly.
-    #[cfg(any(feature = "full", test))]
+    #[cfg(feature = "rivet")]
     fn resolve_token<F>(&self, lookup: F) -> Result<String, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
@@ -250,7 +259,7 @@ impl std::fmt::Debug for RivetConfig {
 const ACTOR_CHANNEL_CAPACITY: usize = 256;
 
 /// Bound on the reachability probe for an engine this process must not spawn.
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 const RIVET_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A parse or validation failure of the process environment.
@@ -329,6 +338,9 @@ pub struct BootstrapConfig {
     /// Mini session idle retirement (`PERI_SWARM_SESSION_IDLE_SECS`). `None`
     /// disables it; Cluster ignores it because Rivet owns actor sleep.
     pub session_idle: Option<Duration>,
+    /// Periodic runtime snapshot interval (`PERI_SWARM_STATS_INTERVAL_SECS`).
+    /// `None` disables the periodic log; the shutdown snapshot still runs.
+    pub stats_interval: Option<Duration>,
     /// Configured Rust sandbox service. `None` means an `openai_hosted`
     /// request fails with a diagnosable "bridge not configured" error; `none`
     /// sessions are unaffected.
@@ -357,7 +369,7 @@ impl BootstrapConfig {
         Self::from_env_map_for_mode(lookup, false)
     }
 
-    fn from_env_map_for_mode<F>(lookup: F, mini: bool) -> Result<Self, ConfigError>
+    pub(crate) fn from_env_map_for_mode<F>(lookup: F, mini: bool) -> Result<Self, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -527,6 +539,7 @@ impl BootstrapConfig {
             openai_passthrough,
             sse_heartbeat: parse_sse_heartbeat(&lookup)?,
             session_idle: parse_session_idle(&lookup)?,
+            stats_interval: parse_stats_interval(&lookup)?,
             sandbox,
             vaults,
             automations,
@@ -667,11 +680,23 @@ where
 
 /// Run the process until shutdown. Errors are startup/runtime failures of this
 /// process; none of them is repaired by opening a local store.
+///
+/// Compatibility wrapper: a `rivet` build serves Cluster without HTTP
+/// telemetry, a build without it serves Mini. Telemetry-owning callers use the
+/// `*_with_process_telemetry` entries so both modes share one initialization.
 pub async fn run(config: BootstrapConfig) -> Result<(), BootstrapError> {
-    #[cfg(not(feature = "full"))]
+    #[cfg(not(feature = "rivet"))]
     return run_mini(config).await;
-    #[cfg(feature = "full")]
-    run_with_telemetry(config, None).await
+    #[cfg(feature = "rivet")]
+    run_cluster(config, launch::LaunchEnv::plain()).await
+}
+
+#[cfg(feature = "rivet")]
+async fn run_cluster(
+    config: BootstrapConfig,
+    env: launch::LaunchEnv,
+) -> Result<(), BootstrapError> {
+    launch::run_process(config, launch::LaunchMode::Cluster, env).await
 }
 
 /// Claim the gateway address before any store is opened, so a conflict leaves
@@ -693,21 +718,44 @@ async fn bind_listener(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), Bo
     Ok((listener, bound))
 }
 
-/// Run the process and, when configured, observe its HTTP gateway.
+/// Run Cluster and, when configured, observe its HTTP gateway.
 ///
 /// The telemetry handle is the one `telemetry::init` produced; `None` keeps the
 /// disabled path (no middleware, no exporters). The guard itself is owned by
 /// `main`, not here: its flush must happen after this function returns and the
 /// stores are closed.
-#[cfg(feature = "full")]
+#[cfg(all(feature = "rivet", feature = "telemetry"))]
 pub async fn run_with_telemetry(
     config: BootstrapConfig,
     telemetry: Option<crate::telemetry::HttpTelemetry>,
 ) -> Result<(), BootstrapError> {
+    let env = launch::LaunchEnv::from_process(crate::telemetry::ProcessTelemetry {
+        http: telemetry,
+        metrics: None,
+    });
+    run_cluster(config, env).await
+}
+
+/// Cluster entry for the process-level handle `main` built once for both modes.
+#[cfg(all(feature = "rivet", feature = "telemetry"))]
+pub async fn run_with_process_telemetry(
+    config: BootstrapConfig,
+    telemetry: crate::telemetry::ProcessTelemetry,
+) -> Result<(), BootstrapError> {
+    run_cluster(config, launch::LaunchEnv::from_process(telemetry)).await
+}
+
+/// Mini entry for the same process-level handle; a full build running `--mini`
+/// and a telemetry-only build take this path.
+#[cfg(feature = "telemetry")]
+pub async fn run_mini_with_process_telemetry(
+    config: BootstrapConfig,
+    telemetry: crate::telemetry::ProcessTelemetry,
+) -> Result<(), BootstrapError> {
     launch::run_process(
         config,
-        launch::LaunchMode::Cluster,
-        launch::LaunchEnv::with_telemetry(telemetry),
+        launch::LaunchMode::Mini,
+        launch::LaunchEnv::from_process(telemetry),
     )
     .await
 }
@@ -718,7 +766,7 @@ pub async fn run_with_telemetry(
 /// handshake still happens in the registry task and reports its own failure.
 /// The probe runs before either database is opened so an unreachable
 /// engine stops the process without a half-initialized deployment.
-#[cfg(feature = "full")]
+#[cfg(feature = "rivet")]
 async fn preflight_external_engine(rivet: &RivetConfig) -> Result<(), BootstrapError> {
     if rivet.engine_spawn.is_local() {
         return Ok(());

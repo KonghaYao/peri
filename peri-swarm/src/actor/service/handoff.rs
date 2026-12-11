@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 use super::activity::{ActivityKind, ActivityLedger};
 use super::turn_job::TurnJob;
 use super::*;
+use crate::observability::LifecycleCounters;
 
 /// 执行者登记的所有后台任务。
 ///
@@ -28,6 +29,8 @@ use super::*;
 pub(crate) struct ManagedTasks {
     active: AtomicUsize,
     idle: tokio::sync::Notify,
+    /// 进程级在途任务计数；`None` 保持独立执行者（测试）的既有行为。
+    counters: Option<LifecycleCounters>,
 }
 
 struct TaskGuard {
@@ -39,12 +42,24 @@ impl Drop for TaskGuard {
         if self.tasks.active.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.tasks.idle.notify_waiters();
         }
+        if let Some(counters) = &self.tasks.counters {
+            counters.managed_task_finished();
+        }
     }
 }
 
 impl ManagedTasks {
+    #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// 汇报到进程级 `managed_tasks`；只增删计数，不改变任务语义。
+    pub(crate) fn new_counted(counters: LifecycleCounters) -> Arc<Self> {
+        Arc::new(Self {
+            counters: Some(counters),
+            ..Self::default()
+        })
     }
 
     pub(crate) fn active(&self) -> usize {
@@ -57,7 +72,7 @@ impl ManagedTasks {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.active.fetch_add(1, Ordering::SeqCst);
+        self.register();
         let guard = TaskGuard {
             tasks: Arc::clone(self),
         };
@@ -77,7 +92,7 @@ impl ManagedTasks {
         F::Output: Send + 'static,
         R: FnOnce(F::Output) + Send + 'static,
     {
-        self.active.fetch_add(1, Ordering::SeqCst);
+        self.register();
         let guard = TaskGuard {
             tasks: Arc::clone(self),
         };
@@ -86,6 +101,13 @@ impl ManagedTasks {
             drop(guard);
             release(output);
         })
+    }
+
+    fn register(&self) {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        if let Some(counters) = &self.counters {
+            counters.managed_task_started();
+        }
     }
 
     /// 等待所有已登记任务结束；返回超时后仍未完成的数量。

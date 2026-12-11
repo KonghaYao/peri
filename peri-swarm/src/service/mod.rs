@@ -228,6 +228,9 @@ pub struct SubscriptionStream {
     live: broadcast::Receiver<StreamEvent>,
     end: Option<tokio::sync::watch::Receiver<Option<crate::domain::GapReason>>>,
     release: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Process-level lag counter; `None` for detached readers (transport hop,
+    /// tests) that do not belong to a session executor.
+    lag: Option<crate::observability::LifecycleCounters>,
 }
 
 impl std::fmt::Debug for SubscriptionStream {
@@ -257,6 +260,7 @@ impl SubscriptionStream {
             live,
             end: None,
             release: None,
+            lag: None,
         }
     }
 
@@ -270,6 +274,7 @@ impl SubscriptionStream {
             live,
             end: Some(end),
             release: None,
+            lag: None,
         }
     }
 
@@ -277,6 +282,16 @@ impl SubscriptionStream {
     #[must_use]
     pub(crate) fn with_release(mut self, release: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.release = Some(release);
+        self
+    }
+
+    /// Report broadcast lag into the process-level counter.
+    #[must_use]
+    pub(crate) fn with_lag_counter(
+        mut self,
+        counters: crate::observability::LifecycleCounters,
+    ) -> Self {
+        self.lag = Some(counters);
         self
     }
 
@@ -291,14 +306,14 @@ impl SubscriptionStream {
 
     /// Next live event; `Closed` once the sender or the generation ends.
     pub async fn recv(&mut self) -> Result<StreamEvent, broadcast::error::RecvError> {
-        let Self { live, end, .. } = self;
+        let Self { live, end, lag, .. } = self;
         let Some(end) = end.as_mut() else {
-            return live.recv().await;
+            return record_lag(lag.as_ref(), live.recv().await);
         };
         if end.borrow().is_some() {
             return Err(broadcast::error::RecvError::Closed);
         }
-        tokio::select! {
+        let received = tokio::select! {
             biased;
             // 代次结束优先于队列中尚未消费的帧：删除/休眠必须立刻 EOF。
             changed = end.changed() => {
@@ -306,7 +321,8 @@ impl SubscriptionStream {
                 Err(broadcast::error::RecvError::Closed)
             }
             received = live.recv() => received,
-        }
+        };
+        record_lag(lag.as_ref(), received)
     }
 
     /// Non-blocking variant of [`Self::recv`].
@@ -316,8 +332,26 @@ impl SubscriptionStream {
                 return Err(broadcast::error::TryRecvError::Closed);
             }
         }
-        self.live.try_recv()
+        let received = self.live.try_recv();
+        if let Err(broadcast::error::TryRecvError::Lagged(skipped)) = &received {
+            if let Some(counters) = &self.lag {
+                counters.lag_recorded(*skipped);
+            }
+        }
+        received
     }
+}
+
+fn record_lag(
+    counters: Option<&crate::observability::LifecycleCounters>,
+    received: Result<StreamEvent, broadcast::error::RecvError>,
+) -> Result<StreamEvent, broadcast::error::RecvError> {
+    if let Err(broadcast::error::RecvError::Lagged(skipped)) = &received {
+        if let Some(counters) = counters {
+            counters.lag_recorded(*skipped);
+        }
+    }
+    received
 }
 
 /// A live SSE subscription: persisted backlog first, then broadcast events.

@@ -11,9 +11,9 @@ use serde_json::json;
 
 /// 一代执行者恢复出的只读事实。
 ///
-/// 只有 `full` 的 actor 读取这些字段填恢复快照；执行者本身在两种 feature
-/// 组合里都要完成激活副作用，因此非 full 构建允许字段未读。
-#[cfg_attr(not(feature = "full"), allow(dead_code))]
+/// 只有 `rivet` 的 actor 读取这些字段填恢复快照；执行者本身在两种 feature
+/// 组合里都要完成激活副作用，因此非 rivet 构建允许字段未读。
+#[cfg_attr(not(feature = "rivet"), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct Activation {
     /// key 还没有持久行时为 `None`（create 之前的预激活）。

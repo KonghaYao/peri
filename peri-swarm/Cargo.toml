@@ -13,14 +13,18 @@ test = false
 
 [features]
 default = ["full"]
-full = [
-    "dep:rivetkit",
+# Cluster 的 Rivet actor 与 gateway 适配器。没有它时二进制只有 Mini 模式。
+rivet = ["dep:rivetkit"]
+# Mini 与 Cluster 共用的 OTLP/HTTP 导出（traces、metrics、logs）。
+telemetry = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
     "dep:opentelemetry-otlp",
     "dep:opentelemetry-http",
     "dep:tracing-opentelemetry",
 ]
+# 兼容默认值：完整构建 = 两种能力都在。四种组合见 scripts/check-swarm-features.sh。
+full = ["rivet", "telemetry"]
 
 [dependencies]
 peri-time = { path = "../peri-time" }

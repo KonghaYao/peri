@@ -116,6 +116,17 @@ pub enum SwarmStateError {
     ProcessLock(String),
 }
 
+/// One reading of the state-store pool, reported by the runtime snapshot.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PoolStats {
+    /// Connections the pool has opened (idle + checked out).
+    pub size: u32,
+    /// Connections currently idle in the pool.
+    pub num_idle: u32,
+    /// Configured connection ceiling.
+    pub max: u32,
+}
+
 /// Swarm state database over one shared SQLx pool.
 ///
 /// The pool is shared by the gateway and every actor of the process. Each
@@ -200,6 +211,19 @@ impl SwarmStateStore {
     /// The pool shared by the gateway and every actor.
     pub(super) fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// Current pool occupancy; a closed pool reports its last known size.
+    ///
+    /// The session store exposes no comparable counters, so the snapshot
+    /// reports that side as `null` instead of a guessed value.
+    #[must_use]
+    pub fn pool_stats(&self) -> PoolStats {
+        PoolStats {
+            size: self.pool.size(),
+            num_idle: u32::try_from(self.pool.num_idle()).unwrap_or(u32::MAX),
+            max: self.pool.options().get_max_connections(),
+        }
     }
 
     /// Start one explicit transaction. A dropped transaction rolls back.

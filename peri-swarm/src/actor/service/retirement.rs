@@ -15,11 +15,12 @@ use serde_json::{json, Value};
 
 use super::activity::ActivityKind;
 use super::*;
+use crate::observability::{StopOutcome, StopReason};
 
 pub(crate) use super::local::CloseReason as RetirementReason;
 
 /// 引擎回调确认停止的宽限；Rivet 自己的 sleep grace 另计。
-#[cfg_attr(not(feature = "full"), allow(dead_code))]
+#[cfg_attr(not(feature = "rivet"), allow(dead_code))]
 const ENGINE_RETIRE_GRACE: Duration = Duration::from_secs(5);
 
 /// 退役的全部阻断依据；全零才允许 `Idle` 关闭。
@@ -108,6 +109,16 @@ pub(crate) enum RetirementOutcome {
         reports: Vec<ChildShutdown>,
         blockers: RetirementBlockers,
     },
+}
+
+/// 停止原因的低基数投影；只用于计数与指标标签。
+fn stop_reason(reason: RetirementReason) -> StopReason {
+    match reason {
+        RetirementReason::Idle => StopReason::Idle,
+        RetirementReason::Delete => StopReason::Delete,
+        RetirementReason::ProcessExit => StopReason::ProcessExit,
+        RetirementReason::HostLost => StopReason::HostLost,
+    }
 }
 
 /// 停止未确认的公开投影：沿用 502 `upstream_unavailable` + `operation`。
@@ -256,13 +267,24 @@ impl AcpSwarmService {
         reason: RetirementReason,
         grace: Duration,
     ) -> Result<RetirementOutcome, SwarmError> {
-        match reason {
-            RetirementReason::Idle => self.close_idle(logical_id).await,
-            RetirementReason::Delete => self.close_delete(logical_id).await,
+        let outcome = match reason {
+            RetirementReason::Idle => self.close_idle(logical_id).await?,
+            RetirementReason::Delete => self.close_delete(logical_id).await?,
             RetirementReason::ProcessExit | RetirementReason::HostLost => {
-                Ok(self.close_process_exit(logical_id, grace).await)
+                self.close_process_exit(logical_id, grace).await
             }
+        };
+        // A blocked close attempted no stop; only a real stop proof is counted.
+        match &outcome {
+            RetirementOutcome::Retired { .. } => self
+                .counters
+                .stop_recorded(stop_reason(reason), StopOutcome::Confirmed),
+            RetirementOutcome::StopUnconfirmed { .. } => self
+                .counters
+                .stop_recorded(stop_reason(reason), StopOutcome::Unconfirmed),
+            RetirementOutcome::Blocked(_) => {}
         }
+        Ok(outcome)
     }
 
     /// Close this generation for an engine idle-sleep callback (`on_sleep`).
@@ -272,7 +294,7 @@ impl AcpSwarmService {
     /// to their own paths; once the engine has decided to suspend the actor
     /// those hosts are being lost, so they are closed with the `HostLost`
     /// reason instead of keeping a live child behind.
-    #[cfg_attr(not(feature = "full"), allow(dead_code))]
+    #[cfg_attr(not(feature = "rivet"), allow(dead_code))]
     pub(crate) async fn retire_for_engine_sleep(&self) -> Result<(), SwarmError> {
         self.retire_vault_hosts();
         let Some(logical_id) = self.close_target_id() else {
@@ -344,7 +366,7 @@ impl AcpSwarmService {
     /// The callback cannot return an error, so an unconfirmed stop is recorded
     /// with its blockers and kept as `StopUnconfirmed`; it must never be
     /// rewritten as a successful retire.
-    #[cfg_attr(not(feature = "full"), allow(dead_code))]
+    #[cfg_attr(not(feature = "rivet"), allow(dead_code))]
     pub(crate) async fn retire_for_engine_destroy(&self) -> RetirementOutcome {
         self.retire_vault_hosts();
         let Some(logical_id) = self.close_target_id() else {

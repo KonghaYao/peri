@@ -20,6 +20,7 @@ use crate::domain::{
     EnvironmentRef, ErrorCode, InputKind, InputMode, InputSubmission, LogicalId, McpToolSpec,
     SessionState,
 };
+use crate::observability::{LifecycleCounters, StopReason};
 use crate::service::SessionCommands;
 use crate::store::{MemorySwarmStore, SwarmSessionRow, SwarmStore};
 
@@ -387,4 +388,93 @@ async fn an_unconfirmed_engine_destroy_keeps_the_unconfirmed_outcome() {
         other => panic!("destroy must keep the unconfirmed outcome, got {other:?}"),
     }
     assert!(!fixture.service.is_live(&logical_id()));
+}
+
+/// A counted executor assembled like Cluster's per-activation factory.
+async fn counted_fixture(complete_stop: bool, counters: &LifecycleCounters) -> Fixture {
+    let store = Arc::new(MemorySwarmStore::new());
+    store
+        .swarm_upsert_session(session_row(Vec::new()))
+        .await
+        .expect("session row");
+    let factory = SessionFactory::per_activation_counted(
+        store.clone(),
+        ActorServiceConfig::default(),
+        None,
+        counters.clone(),
+    );
+    let service = Arc::new(factory.executor(logical_id()));
+    let hub = service.hub_for(LOGICAL_ID);
+    let log = Arc::new(ItemLog::new(LOGICAL_ID, store, hub.sender(), hub.tail()));
+    let (client, server) = mpsc_transport_pair();
+    let child = if complete_stop {
+        AcpChild::for_test_complete(Arc::new(client), "sess-retirement")
+    } else {
+        AcpChild::for_test_unconfirmed(Arc::new(client), "sess-retirement")
+    };
+    let runtime = Arc::new(SessionRuntime::new(Arc::new(child), Arc::clone(&log)));
+    service.publish_runtime(Arc::clone(&runtime));
+    Fixture {
+        service,
+        runtime,
+        log,
+        handoff: None,
+        _server: server,
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_idle_stop_is_counted_by_reason_and_outcome() {
+    let counters = LifecycleCounters::new();
+    let fixture = counted_fixture(true, &counters).await;
+    assert_eq!(counters.snapshot().live_hosts, 1, "publish adds one host");
+
+    let outcome = idle(&fixture.service).await;
+    assert!(matches!(outcome, RetirementOutcome::Retired { .. }));
+    let snapshot = counters.snapshot();
+    assert_eq!(snapshot.live_hosts, 0);
+    assert_eq!(snapshot.stops_total(), 1);
+    assert_eq!(snapshot.stop_unconfirmed_total(), 0);
+    assert_eq!(snapshot.idle_retired_total(), 1);
+    let idle = snapshot.stops_by_reason[StopReason::Idle.index()];
+    assert_eq!((idle.confirmed, idle.unconfirmed), (1, 0));
+}
+
+#[tokio::test]
+async fn an_unconfirmed_idle_stop_is_counted_without_claiming_a_retire() {
+    let counters = LifecycleCounters::new();
+    let fixture = counted_fixture(false, &counters).await;
+
+    let outcome = idle(&fixture.service).await;
+    assert!(matches!(outcome, RetirementOutcome::StopUnconfirmed { .. }));
+    let snapshot = counters.snapshot();
+    assert_eq!(snapshot.live_hosts, 0);
+    assert_eq!(snapshot.stops_total(), 1);
+    assert_eq!(snapshot.stop_unconfirmed_total(), 1);
+    assert_eq!(snapshot.idle_retired_total(), 0);
+    let idle = snapshot.stops_by_reason[StopReason::Idle.index()];
+    assert_eq!((idle.confirmed, idle.unconfirmed), (0, 1));
+}
+
+#[tokio::test]
+async fn a_process_exit_stop_is_counted_by_its_reason() {
+    let counters = LifecycleCounters::new();
+    let fixture = counted_fixture(true, &counters).await;
+
+    let outcome = fixture
+        .service
+        .close_generation(&logical_id(), RetirementReason::ProcessExit, Duration::ZERO)
+        .await
+        .expect("process exit stop");
+    assert!(matches!(outcome, RetirementOutcome::Retired { .. }));
+    let snapshot = counters.snapshot();
+    assert_eq!(snapshot.live_hosts, 0);
+    assert_eq!(
+        snapshot.stops_by_reason[StopReason::ProcessExit.index()].confirmed,
+        1
+    );
+    assert_eq!(
+        snapshot.stops_by_reason[StopReason::Delete.index()].confirmed,
+        0
+    );
 }

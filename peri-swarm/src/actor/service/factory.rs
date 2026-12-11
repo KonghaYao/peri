@@ -9,6 +9,7 @@
 
 use super::super::vault_host::VaultHostStops;
 use super::*;
+use crate::observability::LifecycleCounters;
 
 /// One activation's resource scope for [`AcpSwarmService`] construction.
 pub struct SessionFactory {
@@ -17,6 +18,7 @@ pub struct SessionFactory {
     session_resources: Option<Arc<dyn SessionResources>>,
     subagent_reader: Arc<SubagentReader>,
     stop: CancellationToken,
+    counters: LifecycleCounters,
 }
 
 impl SessionFactory {
@@ -27,18 +29,34 @@ impl SessionFactory {
         config: ActorServiceConfig,
         session_resources: Option<Arc<dyn SessionResources>>,
     ) -> Self {
+        Self::per_activation_counted(store, config, session_resources, LifecycleCounters::new())
+    }
+
+    /// Cluster scope with the deployment's process-wide counters, so actor
+    /// instances of one process never split the snapshot.
+    #[must_use]
+    pub fn per_activation_counted(
+        store: Arc<dyn SwarmStore>,
+        config: ActorServiceConfig,
+        session_resources: Option<Arc<dyn SessionResources>>,
+        counters: LifecycleCounters,
+    ) -> Self {
         Self::assemble(
             store,
             config,
             session_resources,
             Arc::default(),
             CancellationToken::new(),
+            counters,
         )
     }
 
-    /// Mini scope: callers own one ledger and one process stop token. The keyed
-    /// directory assembles every executor through this entry point.
+    /// Mini scope: callers own one ledger and one process stop token.
+    ///
+    /// Kept as the plain seam for tests and standalone assemblies; the Mini
+    /// directory itself uses [`Self::shared_process_counted`].
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn shared_process(
         store: Arc<dyn SwarmStore>,
         config: ActorServiceConfig,
@@ -46,7 +64,27 @@ impl SessionFactory {
         stops: Arc<VaultHostStops>,
         stop: CancellationToken,
     ) -> Self {
-        Self::assemble(store, config, session_resources, stops, stop)
+        Self::shared_process_counted(
+            store,
+            config,
+            session_resources,
+            stops,
+            stop,
+            LifecycleCounters::new(),
+        )
+    }
+
+    /// Mini scope with the process-wide counters shared by every keyed executor.
+    #[must_use]
+    pub(crate) fn shared_process_counted(
+        store: Arc<dyn SwarmStore>,
+        config: ActorServiceConfig,
+        session_resources: Option<Arc<dyn SessionResources>>,
+        stops: Arc<VaultHostStops>,
+        stop: CancellationToken,
+        counters: LifecycleCounters,
+    ) -> Self {
+        Self::assemble(store, config, session_resources, stops, stop, counters)
     }
 
     fn assemble(
@@ -55,6 +93,7 @@ impl SessionFactory {
         session_resources: Option<Arc<dyn SessionResources>>,
         stops: Arc<VaultHostStops>,
         stop: CancellationToken,
+        counters: LifecycleCounters,
     ) -> Self {
         config.vaults.stops = stops;
         let config = Arc::new(config);
@@ -65,6 +104,7 @@ impl SessionFactory {
             session_resources,
             subagent_reader,
             stop,
+            counters,
         }
     }
 
@@ -87,6 +127,7 @@ impl SessionFactory {
             self.stop.clone(),
             Some(key),
             None,
+            self.counters.clone(),
         )
     }
 
@@ -105,6 +146,7 @@ impl SessionFactory {
                 self.stop.clone(),
                 Some(key),
                 Some(weak.clone()),
+                self.counters.clone(),
             )
         })
     }

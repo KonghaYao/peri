@@ -8,6 +8,11 @@
 #
 # Build from the repository root:
 #   docker build -f deploy/peri-swarm-mini/Dockerfile -t peri-swarm-mini:local .
+# The default image is Mini without OTLP. To compile OTLP into the same Mini
+# binary (still no Rivet, so Mini stays the default mode):
+#   docker build --build-arg \
+#     PERI_SWARM_BUILD_FEATURES="--no-default-features --features telemetry" \
+#     -f deploy/peri-swarm-mini/Dockerfile -t peri-swarm-mini:telemetry .
 
 ARG RUST_IMAGE=debian:bookworm
 ARG RUNTIME_IMAGE=debian:trixie-slim
@@ -28,10 +33,14 @@ RUN --mount=type=bind,source=deploy/images/apt.conf,target=/etc/apt/apt.conf.d/9
     && mise install --locked
 COPY . .
 
+# Mini compiles without Rivet and (by default) without OTLP; override with
+# `--build-arg PERI_SWARM_BUILD_FEATURES="--no-default-features --features telemetry"`.
+ARG PERI_SWARM_BUILD_FEATURES="--no-default-features"
+
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    mise exec -- ./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm --no-default-features \
+    mise exec -- ./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm $PERI_SWARM_BUILD_FEATURES \
     && mkdir -p /out \
     && cp target/release/peri-swarm /out/
 
