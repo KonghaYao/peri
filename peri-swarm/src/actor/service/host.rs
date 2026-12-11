@@ -32,6 +32,14 @@ impl AcpSwarmService {
             let _structure = self.structure.lock().await;
             return self.ensure_live_locked(logical_id).await;
         };
+        // 先在本调用方的栈上等名额：若调用方在排队时全部离开，队列位置随 future
+        // 一起释放。取得的名额再移交共享初始化任务，调用方放弃不会提前释放容量。
+        // 已加入共享初始化的等待者不再排队，避免同键并发命令挤占队列位置。
+        let admission = if this.live_init.is_running() {
+            None
+        } else {
+            self.admit_cold_key(logical_id).await?
+        };
         let gate = Arc::clone(&this.live_init);
         let tasks = Arc::clone(&this.tasks);
         let budget = this.init_wait_budget();
@@ -43,9 +51,8 @@ impl AcpSwarmService {
                 let this = Arc::clone(&this);
                 async move {
                     // The initialization task, not the caller's stack, owns the
-                    // cold-key slot: a waiter that gives up must not free
-                    // capacity while this host is still assembling.
-                    let _admission = this.admit_cold_key(&key).await?;
+                    // cold-key slot while the host is assembling.
+                    let _admission = admission;
                     // The init task takes the structure lock itself: `create`
                     // holds it and calls `ensure_live_locked` directly, so a
                     // re-lock here would deadlock.

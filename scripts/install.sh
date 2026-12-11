@@ -249,14 +249,36 @@ select_latest_stable_tag() {
 }
 
 # candidate 严格新于 current 时返回 0（两者都是已校验的 agent-vX.Y.Z）。
+# 版本分量按十进制字符串比较（长度 → 字典序），避免 `10#` 把超大分量解析成负数。
+normalize_decimal() {
+    local value="$1"
+    value="${value#"${value%%[!0]*}"}"
+    printf '%s' "${value:-0}"
+}
+
+decimal_component_greater() {
+    local left right
+    left="$(normalize_decimal "$1")"
+    right="$(normalize_decimal "$2")"
+    if (( ${#left} > ${#right} )); then
+        return 0
+    fi
+    if (( ${#left} < ${#right} )); then
+        return 1
+    fi
+    [[ "${left}" > "${right}" ]]
+}
+
 tag_version_greater() {
     local candidate="${1#agent-v}" current="${2#agent-v}"
     local c_major c_minor c_patch o_major o_minor o_patch
     IFS=. read -r c_major c_minor c_patch <<< "${candidate}"
     IFS=. read -r o_major o_minor o_patch <<< "${current}"
-    (( 10#${c_major} > 10#${o_major} ||
-        (10#${c_major} == 10#${o_major} && (10#${c_minor} > 10#${o_minor} ||
-            (10#${c_minor} == 10#${o_minor} && 10#${c_patch} > 10#${o_patch}))) ))
+    if decimal_component_greater "${c_major}" "${o_major}"; then return 0; fi
+    if decimal_component_greater "${o_major}" "${c_major}"; then return 1; fi
+    if decimal_component_greater "${c_minor}" "${o_minor}"; then return 0; fi
+    if decimal_component_greater "${o_minor}" "${c_minor}"; then return 1; fi
+    decimal_component_greater "${c_patch}" "${o_patch}"
 }
 
 # API 不可达时给出可行出路：代理需单独配置，或改用固定版本安装（该路径不查询 API）。

@@ -335,6 +335,50 @@ async fn a_background_task_that_finished_unblocks_idle_retirement() {
     let _ = responder.await;
 }
 
+/// A probe that started before a new turn must not overwrite the newer
+/// snapshot: the host can answer `0` after the turn already reported `1`.
+#[tokio::test]
+async fn a_stale_background_probe_does_not_overwrite_a_newer_turn_snapshot() {
+    use tokio::sync::oneshot;
+
+    let fixture = fixture(true, false, false, Vec::new()).await;
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let server = Arc::clone(&fixture.server);
+    let responder = tokio::spawn(async move {
+        let Some(peri_acp::transport::types::IncomingMessage::Request { id, method, .. }) =
+            server.recv().await
+        else {
+            return;
+        };
+        assert_eq!(method, "session/bg-tasks");
+        let _ = started_tx.send(());
+        let _ = release_rx.await;
+        let _ = server
+            .send_response(id, Ok(json!({ "source": "live", "tasks": [] })))
+            .await;
+    });
+
+    fixture.runtime.set_pending_background(1);
+    let probe_runtime = Arc::clone(&fixture.runtime);
+    let probe = tokio::spawn(async move { probe_runtime.refresh_pending_background().await });
+    started_rx.await.expect("the probe reaches the host");
+
+    // 新 turn 开始（清 0）后 prompt 又报告一条后台任务：1 → 0 → 1。
+    fixture.runtime.set_pending_background(0);
+    fixture.runtime.set_pending_background(1);
+
+    release_tx.send(()).expect("the probe is released");
+    let observed = probe.await.expect("probe join").expect("probe result");
+    assert_eq!(observed, 1, "the stale probe reports the newer snapshot");
+    assert_eq!(
+        fixture.runtime.pending_background(),
+        1,
+        "a stale zero must not overwrite the newer turn snapshot"
+    );
+    responder.await.expect("responder join");
+}
+
 #[tokio::test]
 async fn a_confirmed_stop_retires_the_generation() {
     let fixture = fixture(true, false, false, Vec::new()).await;

@@ -428,10 +428,12 @@ impl AcpSwarmService {
 
     /// Ask the host which background work it still owns before an idle close.
     ///
-    /// The turn reply's `pendingTasks` is a snapshot, not a lease: a subagent
-    /// that finished after the turn would otherwise keep the generation alive
-    /// forever. A failed or timed-out probe keeps the last snapshot, because a
-    /// host that cannot answer may still own the work.
+    /// A zero snapshot skips the probe entirely: it already proves there is no
+    /// host-owned work to verify. A nonzero snapshot is only a hint, so the probe
+    /// replaces it — but never with a result older than a newer turn snapshot
+    /// (see [`SessionRuntime::refresh_pending_background`]). A failed or timed-out
+    /// probe keeps the last snapshot, because a host that cannot answer may still
+    /// own the work.
     async fn refresh_background_holders(&self, logical_id: &LogicalId) {
         let Some(runtime) = self.slot_for(logical_id) else {
             return;

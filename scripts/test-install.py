@@ -639,6 +639,28 @@ esac
         self.assertIn("/releases/tags/agent-v9.9.10", downloads)
         self.assert_not_installed("agent-v5.6.2")
 
+    def test_huge_version_component_never_wraps_across_pages(self):
+        # 一个超大数字分量在 `10#` 算术里会回绕成负数，从而错误地被下一页的
+        # 9.9.10 覆盖。跨页比较必须按十进制字符串（长度 → 字典序）。
+        archive, payload = self.make_archive()
+        assets = self.latest_assets(archive)
+        huge = "agent-v9223372036854775808.0.0"
+        page_one = [
+            (f"peri-sandbox-v0.0.{index}", [], False, False)
+            for index in range(29)
+        ] + [(huge, assets, False, False)]
+        self.write_release_pages([
+            page_one,
+            [("agent-v9.9.10", assets, False, False)],
+        ])
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assert_install_succeeded(result, payload, tag=huge)
+        downloads = self.download_log.read_text()
+        self.assertIn("page=2", downloads)
+        self.assertIn(f"/releases/tags/{huge}", downloads)
+        self.assert_not_installed("agent-v9.9.10")
+
     def test_eleventh_page_stable_is_selected(self):
         # 前 10 页都只有无关稳定版，合法稳定版只在第 11 页：固定 10 页上限会漏选。
         archive, payload = self.make_archive()

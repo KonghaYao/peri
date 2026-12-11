@@ -13,7 +13,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -296,8 +296,9 @@ pub struct WorkflowTaskEvent {
 /// 语义（design §5.1/§5.2 第 4 条）：**先提交任务表，再投递结果**——回调发生在
 /// 状态与事件提交之后，调用方（`WorkflowRuntime`）据此向 Node 投递 `agent/result`。
 ///
-/// 契约：回调在任务表临界区内被调用（`commit_locked` / 幂等分支），实现必须
-/// **非阻塞**（只做移交，例如 spawn 投递任务），且不得回调进入任务表（无重入）。
+/// 契约：回调在任务表临界区内被调用（`commit_locked` / 幂等分支），或在预留提交
+/// 完成后的终态补投路径（重试被预留吸收）于锁外调用；实现必须**非阻塞**（只做移交，
+/// 例如 spawn 投递任务），且不得回调进入任务表（无重入）。
 pub type TerminalSink = Arc<dyn Fn(&WorkflowTaskRecord) + Send + Sync>;
 
 // Runs once before a tool terminal is published, so retries observe the same outcome.
@@ -314,6 +315,12 @@ struct TableInner {
     /// 出现过不可确认脚本工具副作用的 run（tool 终态 `outcome_unknown` /
     /// `task_accepted`）。run 退役（`forget_run_fences`）时回收。
     unknown_side_effects: std::collections::HashSet<String>,
+    /// 已退役 run：`forget_run_fences` 之后迟到的终态提交不得重新创建 run 级栅栏。
+    /// 该 run 的任务记录全部淘汰后一并移除（此后提交找不到任务，也不会再写入）。
+    retired_runs: std::collections::HashSet<String>,
+    /// 已预留、尚未发布到任务表的 tool 终态提交数（按 run）。kill 结算必须等这些
+    /// 提交落定后再读取未知副作用，否则会报告一个随后才被置位的 `false`。
+    pending_commits: HashMap<String, usize>,
 }
 
 struct WorkflowTaskEntry {
@@ -334,6 +341,8 @@ struct PendingTerminal {
     reservation_id: u64,
     record: WorkflowTaskRecord,
     at_ms: i64,
+    /// 预留期间有重复回填（投递重试）到达：提交完成后需再投递一次既有终态。
+    redeliver: bool,
 }
 
 /// 已释放任务表锁的终态提交权；锁外完成 journal 后凭它发布唯一终态。
@@ -363,6 +372,8 @@ struct CancelBatch {
 /// session 级任务表（含任务事件日志、订阅通知与关闭门）。
 pub struct WorkflowTaskTable {
     inner: Mutex<TableInner>,
+    /// 与 [`Self::inner`] 配对：tool 终态预留提交完成后唤醒等待中的 kill 结算。
+    commits_done: Condvar,
     events: Arc<BoundedEventLog<WorkflowTaskEvent>>,
     updates: broadcast::Sender<WorkflowResourceUpdate>,
     /// 与 [`super::WorkflowRuntime`] 共享的关闭门：关闭后拒绝新发布（对抗审查 F6）。
@@ -384,7 +395,10 @@ impl WorkflowTaskTable {
                 run_kills: HashMap::new(),
                 agent_kills: HashMap::new(),
                 unknown_side_effects: std::collections::HashSet::new(),
+                retired_runs: std::collections::HashSet::new(),
+                pending_commits: HashMap::new(),
             }),
+            commits_done: Condvar::new(),
             events: Arc::new(BoundedEventLog::new(Self::EVENT_LOG_CAPACITY)),
             updates,
             gate,
@@ -597,6 +611,17 @@ impl WorkflowTaskTable {
         {
             return Some(entry.record.clone());
         }
+        // run / agent kill 栅栏在任务表锁内与取消预留一起发布；claim 必须看不到
+        // 栅栏后的 Published 任务，否则消费者会在取消扫描前启动一次执行。
+        if inner.run_kills.contains_key(run_id)
+            || entry.record.agent_id.is_some_and(|agent_id| {
+                inner
+                    .agent_kills
+                    .contains_key(&(run_id.to_owned(), agent_id))
+            })
+        {
+            return None;
+        }
         if entry.record.state != WorkflowTaskState::Published {
             return None;
         }
@@ -707,8 +732,11 @@ impl WorkflowTaskTable {
             self.notify_terminal(&record);
             return SettleOutcome::AlreadyTerminal(record);
         }
-        if let Some(pending) = &entry.pending_terminal {
+        if let Some(pending) = entry.pending_terminal.as_mut() {
             // 另一路已预留终态（journal 提交中）：候选终态即唯一终态，等待其发布。
+            // 但这次回填仍是一次投递重试：记录请求，提交完成后补一次终态通知；
+            // 不写 candidate，也不追加第二条 journal。
+            pending.redeliver = true;
             return SettleOutcome::AlreadyTerminal(pending.record.clone());
         }
         if admission == SettleAdmission::ExecutingOnly
@@ -721,9 +749,11 @@ impl WorkflowTaskTable {
         // first terminal result can install the fence; rejected reports cannot.
         let scope_failure = payload.agent_scope_failure();
         if let Some(detail) = &scope_failure {
-            inner
-                .run_kills
-                .insert(run_id.to_string(), Some(detail.clone()));
+            if !inner.retired_runs.contains(run_id) {
+                inner
+                    .run_kills
+                    .insert(run_id.to_string(), Some(detail.clone()));
+            }
         }
         let prepared =
             self.prepare_terminal_locked(&mut inner, &key, state, payload, reason, now_ms());
@@ -801,10 +831,16 @@ impl WorkflowTaskTable {
     pub fn cancel_run(&self, run_id: &str, reason: Option<String>) -> Vec<String> {
         let batch = {
             let mut inner = self.inner.lock();
-            inner.run_kills.insert(run_id.to_string(), reason.clone());
+            if !inner.retired_runs.contains(run_id) {
+                inner.run_kills.insert(run_id.to_string(), reason.clone());
+            }
             self.cancel_matching_locked(&mut inner, |record| record.run_id == run_id, reason)
         };
-        self.finish_cancellation(batch)
+        let cancelled = self.finish_cancellation(batch);
+        // 另一路已预留的取消/终态提交可能随后把工具判为 `outcome_unknown`；
+        // 等它们发布后再返回，调用方（kill 结算）读到的未知副作用才是终值。
+        self.await_pending_commits(run_id);
+        cancelled
     }
 
     /// 取消某 run 下指定 agent 的全部未终态任务（单 agent kill 路径）。
@@ -813,24 +849,28 @@ impl WorkflowTaskTable {
     pub fn cancel_agent(&self, run_id: &str, agent_id: u64, reason: Option<String>) -> Vec<String> {
         let batch = {
             let mut inner = self.inner.lock();
-            inner
-                .agent_kills
-                .insert((run_id.to_string(), agent_id), reason.clone());
+            if !inner.retired_runs.contains(run_id) {
+                inner
+                    .agent_kills
+                    .insert((run_id.to_string(), agent_id), reason.clone());
+            }
             self.cancel_matching_locked(
                 &mut inner,
                 |record| record.run_id == run_id && record.agent_id == Some(agent_id),
                 reason,
             )
         };
-        self.finish_cancellation(batch)
+        let cancelled = self.finish_cancellation(batch);
+        self.await_pending_commits(run_id);
+        cancelled
     }
 
     /// 记录该 run 存在不可确认的脚本工具副作用（幂等；不改变任务状态）。
     pub fn mark_unknown_tool_side_effect(&self, run_id: &str) {
-        self.inner
-            .lock()
-            .unknown_side_effects
-            .insert(run_id.to_string());
+        let mut inner = self.inner.lock();
+        if !inner.retired_runs.contains(run_id) {
+            inner.unknown_side_effects.insert(run_id.to_string());
+        }
     }
 
     /// 该 run 是否已记录不可确认的脚本工具副作用。
@@ -847,6 +887,9 @@ impl WorkflowTaskTable {
         let mut inner = self.inner.lock();
         inner.run_kills.remove(run_id);
         inner.unknown_side_effects.remove(run_id);
+        // 迟到的 tool journal 失败仍要发布任务终态，但不得在已退役 run 上重建
+        // run 级簿记（progress store 已不再回收它）。
+        inner.retired_runs.insert(run_id.to_string());
         inner
             .agent_kills
             .retain(|(run_id_key, _), _| run_id_key != run_id);
@@ -868,9 +911,7 @@ impl WorkflowTaskTable {
             .iter()
             .filter(|key| {
                 inner.tasks.get(*key).is_some_and(|entry| {
-                    !entry.record.state.is_terminal()
-                        && entry.pending_terminal.is_none()
-                        && predicate(&entry.record)
+                    !entry.record.state.is_terminal() && predicate(&entry.record)
                 })
             })
             .cloned()
@@ -881,12 +922,24 @@ impl WorkflowTaskTable {
             tokens: Vec::new(),
         };
         for key in keys {
+            let Some(entry) = inner.tasks.get(&key) else {
+                continue;
+            };
+            if entry.record.state.is_terminal() {
+                continue;
+            }
+            if let Some(pending) = &entry.pending_terminal {
+                // 另一路已预留取消：提交权归它，但本次 kill 的结算必须包含这条
+                // 尚未落定的事实；非取消预留（正常结果）不算本轮取消。
+                if pending.record.state == WorkflowTaskState::Cancelled {
+                    batch.cancelled.push(entry.record.task_id.clone());
+                }
+                continue;
+            }
             // 取消一个**执行中**的 tool 任务 = MCP 调用可能已 dispatch 且不强行中断：
             // run 终态必须带「未知副作用」（kill 路径的置位来源）。
-            let marks_unknown = inner.tasks.get(&key).is_some_and(|entry| {
-                entry.record.state == WorkflowTaskState::Executing
-                    && entry.record.kind() == WorkflowTaskKind::Tool
-            });
+            let marks_unknown = entry.record.state == WorkflowTaskState::Executing
+                && entry.record.kind() == WorkflowTaskKind::Tool;
             if marks_unknown {
                 inner.unknown_side_effects.insert(key.0.clone());
             }
@@ -947,10 +1000,15 @@ impl WorkflowTaskTable {
         let cancel = entry.cancel.take();
         if record.params.tool_call().is_some() && self.tool_commit.read().is_some() {
             let reservation_id = self.reservations.fetch_add(1, Ordering::Relaxed);
+            *inner
+                .pending_commits
+                .entry(record.run_id.clone())
+                .or_insert(0) += 1;
             entry.pending_terminal = Some(PendingTerminal {
                 reservation_id,
                 record: record.clone(),
                 at_ms: now,
+                redeliver: false,
             });
             return Some(TerminalPreparation::Reserved(ReservedTerminal {
                 key: key.clone(),
@@ -1008,19 +1066,20 @@ impl WorkflowTaskTable {
 
     /// 第二阶段：核对提交权 → 写入终态 → 追加事件。
     ///
-    /// journal 失败时把候选记录改写为 `failed` + `outcome_unknown`，置位 run 的
-    /// 未知副作用与取消栅栏，并取消该 run 其余未终态任务；这样即使日志未落盘，
-    /// 恢复也不会把未确认的工具结果当成已提交前缀复用。
+    /// journal 失败时把候选记录改写为 `failed` + `outcome_unknown`；未退役的 run
+    /// 还会置位未知副作用与取消栅栏，并取消其余未终态任务。这样即使日志未落盘，
+    /// 恢复也不会把未确认的工具结果当成已提交前缀复用。已退役 run 只发布任务终态。
     fn finish_reserved_terminal(
         &self,
         reservation: ReservedTerminal,
         commit: Result<(), String>,
         trigger_cancel: bool,
     ) -> SettleOutcome {
-        let (record, fence_run) = {
+        let (record, fence_run, redeliver) = {
             let mut inner = self.inner.lock();
-            let (mut record, at_ms) = {
+            let (mut record, at_ms, redeliver) = {
                 let Some(entry) = inner.tasks.get_mut(&reservation.key) else {
+                    self.finish_pending_commit(&mut inner, &reservation.key.0);
                     return SettleOutcome::NotFound;
                 };
                 let Some(pending) = entry.pending_terminal.take() else {
@@ -1029,11 +1088,13 @@ impl WorkflowTaskTable {
                         task_id = %reservation.key.1,
                         "workflow task terminal reservation disappeared"
                     );
-                    return if entry.record.state.is_terminal() {
+                    let outcome = if entry.record.state.is_terminal() {
                         SettleOutcome::AlreadyTerminal(entry.record.clone())
                     } else {
                         SettleOutcome::NotFound
                     };
+                    self.finish_pending_commit(&mut inner, &reservation.key.0);
+                    return outcome;
                 };
                 if pending.reservation_id != reservation.reservation_id {
                     warn!(
@@ -1041,10 +1102,12 @@ impl WorkflowTaskTable {
                         task_id = %reservation.key.1,
                         "workflow task terminal reservation changed before commit"
                     );
+                    let outcome = SettleOutcome::AlreadyTerminal(entry.record.clone());
                     entry.pending_terminal = Some(pending);
-                    return SettleOutcome::AlreadyTerminal(entry.record.clone());
+                    self.finish_pending_commit(&mut inner, &reservation.key.0);
+                    return outcome;
                 }
-                (pending.record, pending.at_ms)
+                (pending.record, pending.at_ms, pending.redeliver)
             };
 
             let mut fence_run = None;
@@ -1060,12 +1123,15 @@ impl WorkflowTaskTable {
                 ));
                 record.state = WorkflowTaskState::Failed;
                 record.reason = Some(detail.clone());
-                inner.unknown_side_effects.insert(record.run_id.clone());
-                if let std::collections::hash_map::Entry::Vacant(fence) =
-                    inner.run_kills.entry(record.run_id.clone())
-                {
-                    fence.insert(Some(detail.clone()));
-                    fence_run = Some(detail);
+                // 已退役 run 的簿记不再被 progress store 回收；只发布任务终态。
+                if !inner.retired_runs.contains(&record.run_id) {
+                    inner.unknown_side_effects.insert(record.run_id.clone());
+                    if let std::collections::hash_map::Entry::Vacant(fence) =
+                        inner.run_kills.entry(record.run_id.clone())
+                    {
+                        fence.insert(Some(detail.clone()));
+                        fence_run = Some(detail);
+                    }
                 }
             }
             if let Some(entry) = inner.tasks.get_mut(&reservation.key) {
@@ -1074,9 +1140,15 @@ impl WorkflowTaskTable {
                 entry.terminal_at_ms = Some(at_ms);
             }
             self.commit_locked(&mut inner, record.state.into(), &record);
-            (record, fence_run)
+            self.finish_pending_commit(&mut inner, &record.run_id);
+            (record, fence_run, redeliver)
         };
 
+        if redeliver {
+            // 预留期间被吸收的投递重试：提交已发布，补一次既有终态通知
+            // （不写 candidate、不追加 journal；Node 按 taskId 去重）。
+            self.notify_terminal(&record);
+        }
         if trigger_cancel {
             if let Some(token) = reservation.cancel {
                 token.cancel();
@@ -1087,6 +1159,39 @@ impl WorkflowTaskTable {
             self.cancel_run(&record.run_id, Some(detail));
         }
         SettleOutcome::Settled(record)
+    }
+
+    /// 终态已发布：归还 run 的待提交计数，并唤醒等待中的 kill 结算。
+    fn finish_pending_commit(&self, inner: &mut TableInner, run_id: &str) {
+        if let Some(count) = inner.pending_commits.get_mut(run_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.pending_commits.remove(run_id);
+            }
+        }
+        self.commits_done.notify_all();
+    }
+
+    /// 等待该 run 已预留的终态提交全部发布；调用方不得持有任务表锁。
+    fn await_pending_commits(&self, run_id: &str) {
+        let mut inner = self.inner.lock();
+        while inner
+            .pending_commits
+            .get(run_id)
+            .is_some_and(|count| *count > 0)
+        {
+            self.commits_done.wait(&mut inner);
+        }
+    }
+
+    /// 测试用：只安装 run 栅栏、不取消任务，用于观察「栅栏已发布、取消扫描
+    /// 尚未开始」的窗口里 claim 的行为。
+    #[cfg(test)]
+    pub(crate) fn fence_run_for_test(&self, run_id: &str) {
+        self.inner
+            .lock()
+            .run_kills
+            .insert(run_id.to_string(), Some("test fence".into()));
     }
 
     pub fn get(&self, run_id: &str, task_id: &str) -> Option<WorkflowTaskRecord> {
@@ -1226,6 +1331,7 @@ impl WorkflowTaskTable {
     fn trim_locked(inner: &mut TableInner, now: i64) {
         let before = inner.tasks.len();
         if before == 0 {
+            inner.retired_runs.clear();
             return;
         }
         inner.tasks.retain(|_, entry| {
@@ -1234,6 +1340,15 @@ impl WorkflowTaskTable {
                 .map(|at| now.saturating_sub(at) < TASK_RETENTION_MS)
                 .unwrap_or(true)
         });
+        // 退役标记只需覆盖仍有任务记录的 run；记录全部淘汰后，迟到的提交
+        // 找不到任务，也不可能再写入 run 级簿记。
+        if !inner.retired_runs.is_empty() {
+            let active_runs: std::collections::HashSet<&String> =
+                inner.tasks.keys().map(|(run_id, _)| run_id).collect();
+            inner
+                .retired_runs
+                .retain(|run_id| active_runs.contains(run_id));
+        }
         if inner.tasks.len() > MAX_TASK_RECORDS || inner.tasks.len() != before {
             inner.order.retain(|key| inner.tasks.contains_key(key));
         }

@@ -1093,6 +1093,263 @@ fn slow_tool_journal_commit_does_not_block_other_runs() {
         }
         other => panic!("slow commit must publish its terminal once: {other:?}"),
     }
+
+    let completed = table
+        .events()
+        .page(None, 32)
+        .entries
+        .into_iter()
+        .filter(|event| event.task_id == "slow" && event.kind == WorkflowTaskEventKind::Completed)
+        .count();
+    assert_eq!(
+        completed, 1,
+        "slow task must publish exactly one Completed event"
+    );
+}
+
+/// A backfill retry that overlaps the journal reservation must still trigger a
+/// terminal delivery after the commit publishes the record.
+#[test]
+fn an_overlapping_settle_retry_redelivers_the_reserved_terminal() {
+    use crate::protocol::WorkflowToolOutcome;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (table, _rx) = make_table();
+    let table = Arc::new(table);
+    let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink_delivered = Arc::clone(&delivered);
+    table.set_terminal_sink(Arc::new(move |record| {
+        sink_delivered
+            .lock()
+            .expect("deliveries lock must remain unpoisoned")
+            .push(record.clone());
+    }));
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    table.set_tool_commit(Arc::new(move |_record| {
+        started_tx.send(()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        Ok(())
+    }));
+
+    publish_tool_task(&table, "tool-1", "run-1", "Read");
+    assert!(matches!(
+        table.mark_executing("run-1", "tool-1", CancellationToken::new()),
+        ClaimOutcome::Claimed(_)
+    ));
+    let outcome = WorkflowToolOutcome::Ok {
+        structured_content: None,
+        content: "done".into(),
+    };
+
+    let first_table = Arc::clone(&table);
+    let first_outcome = outcome.clone();
+    let first = std::thread::spawn(move || {
+        first_table.settle_tool(
+            "run-1",
+            "tool-1",
+            SettleAdmission::ExecutingOnly,
+            WorkflowTaskState::Completed,
+            Some(first_outcome),
+            None,
+        )
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the reservation must start committing");
+
+    // The retry arrives while the first commit holds the reservation.
+    assert!(matches!(
+        table.settle_tool(
+            "run-1",
+            "tool-1",
+            SettleAdmission::ExecutingOnly,
+            WorkflowTaskState::Completed,
+            Some(outcome),
+            None,
+        ),
+        SettleOutcome::AlreadyTerminal(_)
+    ));
+    assert!(
+        delivered.lock().unwrap().is_empty(),
+        "nothing is delivered before the reservation commits"
+    );
+
+    release_tx.send(()).unwrap();
+    assert!(matches!(
+        first.join().expect("settle thread must finish"),
+        SettleOutcome::Settled(record) if record.state == WorkflowTaskState::Completed
+    ));
+    let delivered = delivered.lock().unwrap();
+    assert_eq!(
+        delivered.len(),
+        2,
+        "the commit delivers once and the absorbed retry asks for one redelivery"
+    );
+    assert!(delivered
+        .iter()
+        .all(|record| record.state == WorkflowTaskState::Completed));
+}
+
+/// The run fence is set under the same lock that publishes a journal failure;
+/// a consumer claim in the following window must not start a sibling.
+#[test]
+fn a_run_fence_blocks_consumer_claims_of_published_siblings() {
+    let (table, _rx) = make_table();
+    publish_tool_task(&table, "sibling", "run-1", "Read");
+    table.fence_run_for_test("run-1");
+
+    assert!(
+        table
+            .claim_for_consumer("run-1", "sibling", "claim-1", None)
+            .is_none(),
+        "a published sibling is not claimable once the run is fenced"
+    );
+
+    publish_tool_task(&table, "other", "run-2", "Read");
+    assert!(
+        table
+            .claim_for_consumer("run-2", "other", "claim-2", None)
+            .is_some(),
+        "an unrelated run remains claimable"
+    );
+}
+
+/// A late journal failure after retirement must publish the task terminal but
+/// leave no run-scoped fences behind for the progress store to miss.
+#[test]
+fn a_late_journal_failure_does_not_recreate_fences_after_retirement() {
+    use crate::protocol::WorkflowToolOutcome;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (table, _rx) = make_table();
+    let table = Arc::new(table);
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    table.set_tool_commit(Arc::new(move |_record| {
+        started_tx.send(()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        Err("journal unavailable".into())
+    }));
+
+    publish_tool_task(&table, "tool-1", "run-1", "Read");
+    assert!(matches!(
+        table.mark_executing("run-1", "tool-1", CancellationToken::new()),
+        ClaimOutcome::Claimed(_)
+    ));
+    let settle_table = Arc::clone(&table);
+    let settle = std::thread::spawn(move || {
+        settle_table.settle_tool(
+            "run-1",
+            "tool-1",
+            SettleAdmission::ExecutingOnly,
+            WorkflowTaskState::Completed,
+            Some(WorkflowToolOutcome::Ok {
+                structured_content: None,
+                content: "done".into(),
+            }),
+            None,
+        )
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the journal commit must start");
+
+    table.forget_run_fences("run-1");
+    release_tx.send(()).unwrap();
+    match settle.join().expect("settle thread must finish") {
+        SettleOutcome::Settled(record) => {
+            assert_eq!(record.state, WorkflowTaskState::Failed);
+        }
+        other => panic!("a failed journal must publish a failed terminal: {other:?}"),
+    }
+    assert!(
+        !table.run_unknown_side_effects("run-1"),
+        "a retired run must not regain unknown-side-effect bookkeeping"
+    );
+
+    // No run fence was recreated: a late publish stays claimable.
+    publish_tool_task(&table, "late", "run-1", "Read");
+    assert!(matches!(
+        table.claim_for_consumer("run-1", "late", "claim-late", None),
+        Some(record) if record.state == WorkflowTaskState::Executing
+    ));
+}
+
+/// A second kill must join the first kill's pending cancellation commit before
+/// reporting the run's unknown-side-effect flag.
+#[test]
+fn a_second_kill_waits_for_the_pending_cancellation_commit() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (table, _rx) = make_table();
+    let table = Arc::new(table);
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    table.set_tool_commit(Arc::new(move |_record| {
+        started_tx.send(()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        Err("journal unavailable".into())
+    }));
+
+    // Unclaimed tool task: cancellation itself is not an unknown side effect,
+    // but a failed journal commit turns it into one.
+    publish_tool_task(&table, "tool-1", "run-1", "Read");
+
+    let first_table = Arc::clone(&table);
+    let first = std::thread::spawn(move || first_table.cancel_run("run-1", Some("kill".into())));
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the first kill must reserve the cancellation");
+
+    let second_table = Arc::clone(&table);
+    let (done_tx, done_rx) = mpsc::channel();
+    let second = std::thread::spawn(move || {
+        let cancelled = second_table.cancel_run("run-1", Some("kill".into()));
+        done_tx.send(cancelled).unwrap();
+    });
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "the second kill must wait for the pending terminal commit"
+    );
+
+    release_tx.send(()).unwrap();
+    let second_cancelled = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the second kill finishes after the commit");
+    assert_eq!(
+        second_cancelled,
+        vec!["tool-1".to_string()],
+        "the pending cancellation is part of the second kill's settlement"
+    );
+    assert!(first
+        .join()
+        .expect("first kill thread")
+        .contains(&"tool-1".to_string()));
+    second.join().expect("second kill thread");
+    assert!(
+        table.run_unknown_side_effects("run-1"),
+        "the failed cancellation commit is visible before the kill settles"
+    );
 }
 
 #[test]

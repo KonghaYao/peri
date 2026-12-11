@@ -125,6 +125,9 @@ Mini 的按键代次、命令租约、单飞初始化、有界准入与空闲期
 [`actor/service/retirement.rs`](../../peri-swarm/src/actor/service/retirement.rs)；分类活动凭证在
 [`actor/service/activity.rs`](../../peri-swarm/src/actor/service/activity.rs)。空闲关闭前经
 `session/bg-tasks` 向宿主核对仍未结算的后台任务，turn 回复里的 `pendingTasks` 只作提示。
+宿主探测只在缓存的 `pendingTasks`（`pending_background`）非零时执行；为 `0` 时跳过探测，
+直接进入其他阻断判定，因此 `0` 表示「无需核对」而不是永久事实——新 turn 会清空该快照，
+探测返回的旧值也不得覆盖更晚的 turn 快照。
 Mini 由
 `PERI_SWARM_SESSION_IDLE_SECS` 装配空闲期限（默认 300，`0` 关闭），Cluster 的
 `on_sleep`/`on_destroy` 只调用同一套退役规则，不新增计时器。

@@ -548,3 +548,59 @@ async fn an_abandoned_waiter_does_not_free_the_initializing_key_slot() {
     assert_eq!(store.in_flight(), 0);
     assert_eq!(store.max_in_flight(), 1);
 }
+
+/// Pre-admission waiting belongs to the caller: if its last caller gives up,
+/// the queue position is released instead of saturating the pool until timeout.
+#[tokio::test]
+async fn an_abandoned_queued_waiter_releases_its_admission_spot() {
+    let (directory, _store) = directory(LocalOptions {
+        max_initializing: 1,
+        max_init_waiters: 1,
+        admission_wait_budget: Duration::from_secs(5),
+        init_wait_budget: Duration::from_secs(5),
+        ..LocalOptions::default()
+    });
+    let held = directory
+        .admission()
+        .acquire("key-holding-the-only-slot")
+        .await
+        .expect("held");
+    let queued = key("agent-queued-abandoned");
+    let replacement = key("agent-queued-replacement");
+
+    let queued_executor = directory.executor(&queued);
+    let first = tokio::spawn(async move { queued_executor.ensure_live(&queued).await });
+    wait_until("the queued caller waits for admission", || {
+        directory.stats().admission_waiting == 1
+    })
+    .await;
+
+    first.abort();
+    assert!(first.await.expect_err("aborted").is_cancelled());
+    wait_until("the abandoned queue position is released", || {
+        directory.stats().admission_waiting == 0
+    })
+    .await;
+
+    // The freed position must admit a replacement instead of saturating it.
+    let replacement_executor = directory.executor(&replacement);
+    let second = tokio::spawn(async move { replacement_executor.ensure_live(&replacement).await });
+    wait_until("the replacement queues for the only slot", || {
+        directory.stats().admission_waiting == 1
+    })
+    .await;
+    drop(held);
+
+    let result = tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .expect("the replacement finishes")
+        .expect("join");
+    assert!(
+        !result.expect("a key without a row has no host to attach"),
+        "the replacement key acquired its slot and found no host"
+    );
+    wait_until("the pool is empty", || {
+        directory.stats().admission_active == 0
+    })
+    .await;
+}
