@@ -14,7 +14,7 @@ use std::time::Duration;
 use peri_acp::transport::mpsc::mpsc_transport_pair;
 use serde_json::json;
 
-use super::{EntryState, LocalOptions};
+use super::{CommandClass, EntryState, LocalOptions};
 use crate::actor::reader::ItemLog;
 use crate::actor::runtime::AcpChild;
 use crate::actor::service::activity::ActivityKind;
@@ -135,7 +135,7 @@ async fn a_read_does_not_renew_the_idle_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stale_deadline_cannot_retire_the_successor() {
+async fn a_stale_deadline_cannot_replace_the_successor() {
     let (directory, store) = idle_directory(Duration::from_secs(300), Duration::from_millis(50));
     let id = key("agent-idle-successor");
     store
@@ -149,13 +149,19 @@ async fn a_stale_deadline_cannot_retire_the_successor() {
     assert_eq!(second.generation(), 2);
     assert_eq!(second.observe().0, EntryState::Live);
 
-    // A late timer for the removed generation fires before the successor's own
-    // deadline. It must be dropped without touching the successor's host.
+    // A late renewal for the removed generation is merged into the successor's
+    // single slot instead of queuing another deadline. It must not retire the
+    // successor, and it must not displace the successor's own timer either.
     let scheduler = scheduler(&directory);
     let before_successor = tokio::time::Instant::now()
         .checked_sub(Duration::from_secs(299))
         .expect("paused clock");
     scheduler.arm(id.as_str(), first.generation(), before_successor);
+    assert_eq!(
+        directory.stats().armed_deadlines,
+        1,
+        "the old generation leaves no second deadline"
+    );
     tokio::time::advance(Duration::from_secs(2)).await;
     scheduler.sweep_once(tokio::time::Instant::now()).await;
 
@@ -163,6 +169,48 @@ async fn a_stale_deadline_cannot_retire_the_successor() {
     assert_eq!(directory.stats().entries, 1);
     assert_eq!(directory.stats().live, 1);
     assert_eq!(directory.entry_for(&id).generation(), 2);
+
+    // The successor kept its own deadline and still retires on it.
+    tokio::time::advance(Duration::from_secs(299)).await;
+    scheduler.sweep_once(tokio::time::Instant::now()).await;
+    assert_eq!(directory.stats().entries, 0, "the successor was retired");
+}
+
+/// Renewal replaces the key's deadline instead of appending one: a hot key that
+/// renews on every activity keeps exactly one pending deadline.
+#[tokio::test(start_paused = true)]
+async fn repeated_renewals_keep_one_pending_deadline_per_key() {
+    let (directory, _) = idle_directory(Duration::from_secs(300), Duration::from_millis(50));
+    let id = key("agent-idle-hot");
+    let entry = directory.entry_for(&id);
+
+    for round in 0..10 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let lease = entry
+            .acquire(CommandClass::Work, Duration::from_millis(10))
+            .await
+            .expect("work lease");
+        drop(lease);
+        assert_eq!(
+            directory.stats().armed_deadlines,
+            1,
+            "round {round}: one key keeps one deadline"
+        );
+
+        // The renewal moved the deadline past the current instant.
+        scheduler(&directory)
+            .sweep_once(tokio::time::Instant::now())
+            .await;
+        assert_eq!(entry.observe().0, EntryState::Live, "round {round}");
+    }
+
+    // No new work: the last renewal expires and the generation retires.
+    tokio::time::advance(Duration::from_secs(300)).await;
+    scheduler(&directory)
+        .sweep_once(tokio::time::Instant::now())
+        .await;
+    assert_eq!(entry.observe().0, EntryState::Removed);
+    assert_eq!(directory.stats().armed_deadlines, 0);
 }
 
 #[tokio::test(start_paused = true)]

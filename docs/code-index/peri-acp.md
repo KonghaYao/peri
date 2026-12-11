@@ -298,7 +298,7 @@ Session ID 恢复与生命周期回归：`src/host/requests_workspace_cases_test
 - ARC-COMPACT-001：失败结果仍采纳可信历史；writer 失败要求冷恢复
 - ARC-BOUNDARY-001：TUI 交互主路径经 ACP transport，不得直驱 Agent 运行时；ACP 仅协议化薄壳 + 装配面宿主
 - ARC-TRANSPORT-001：stdio/MPSC terminal 结算当前与后续请求；response、caller cancellation、close 对 pending 至多生效一次；连接静默无隐式 timeout
-- ARC-HOST-SHUTDOWN-001：host/MCP 任务的 non-Clone deployment owner、weak spawner、EOF 会话并集收口与锁外 pool close 契约
+- ARC-HOST-SHUTDOWN-001：host/MCP 任务的 non-Clone deployment owner、weak spawner、EOF 会话并集收口与锁外 pool close 契约；Swarm 空闲退役经 `session/bg-tasks` 核对宿主未结算任务（缓存 `pendingTasks` 为 0 时跳过探测），探测不得覆盖更新的 turn 快照，停止未确认不得报告为成功（[Swarm 会话调度](../design/65-swarm-session-scheduling.md)）
 - ARC-CANCEL-001：cancel 三元组定位（`CancelRequest` 事实源 `peri-acp-types::identity`），幂等与终态归 Agent 层；`SessionManager::cancel_session` 为过渡路径
 - ARC-EVENT-001：事件链路单事实源 Agent 发射（v2 EventBus）→ ACP 映射/转发（`peri-acp/src/event/`）→ 客户端；禁止 v1 中间态与第二套投递
 - ARC-FROZEN-001：frozen 数据会话内不可漂移（`build_frozen_data` 会话创建时构建）

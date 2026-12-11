@@ -5,6 +5,7 @@
 //! 迟到控制无法命中新 turn。
 
 use super::*;
+use crate::actor::runtime::ChildError;
 use crate::observability::LifecycleCounters;
 
 /// One live root session: child host, item log, turn slot and SSE channel.
@@ -15,7 +16,11 @@ pub(crate) struct SessionRuntime {
     /// The host's last reported `pendingTasks` snapshot (subagents and other
     /// work that only this host can finish). `0` after a new turn starts; a new
     /// host starts at `0` because it owns no background work yet.
-    pub(super) pending_background: AtomicU32,
+    ///
+    /// 高 32 位是快照代次，低 32 位是计数。探测在发起前记录代次，返回时只有代次
+    /// 未变才写回；新 turn 的 `0` 或 prompt 回复会递增代次，旧探测因此不能把更晚
+    /// 的 `1` 覆盖成 `0`（仅比较计数无法识别 `1 → 0 → 1`）。
+    pub(super) pending_background: AtomicU64,
     /// Test-only stand-in for [`Self::vault`]: the real Vault host needs a full
     /// bridge, and retirement routing is what the lib test exercises.
     #[cfg(test)]
@@ -48,7 +53,7 @@ impl SessionRuntime {
             child,
             log,
             vault: None,
-            pending_background: AtomicU32::new(0),
+            pending_background: AtomicU64::new(0),
             #[cfg(test)]
             vault_marker: false,
             gate,
@@ -59,12 +64,60 @@ impl SessionRuntime {
 
     /// Background work reported by the host's last prompt reply.
     pub(super) fn pending_background(&self) -> u32 {
-        self.pending_background.load(Ordering::SeqCst)
+        Self::pending_count(self.pending_background.load(Ordering::SeqCst))
     }
 
     /// Record the host's `pendingTasks` snapshot; the next turn clears it.
+    ///
+    /// 递增代次让探测期间已发起的结果失效（见 `pending_background` 字段）。
     pub(super) fn set_pending_background(&self, pending: u32) {
-        self.pending_background.store(pending, Ordering::SeqCst);
+        let mut current = self.pending_background.load(Ordering::SeqCst);
+        loop {
+            let generation = current >> 32;
+            let next = (generation.wrapping_add(1) << 32) | u64::from(pending);
+            match self.pending_background.compare_exchange(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Re-read the host's background work and replace the snapshot.
+    ///
+    /// The prompt reply only says what was unsettled when the turn ended; a
+    /// task that finished afterwards must stop blocking retirement. A probe that
+    /// overlapped a newer turn must not write back: retirement would otherwise
+    /// see an old `0` and shut the host down with unsettled work.
+    pub(super) async fn refresh_pending_background(&self) -> Result<u32, ChildError> {
+        let observed = self.pending_background.load(Ordering::SeqCst);
+        let generation = observed >> 32;
+        let pending = self.child.unsettled_background_tasks().await?;
+        let mut current = self.pending_background.load(Ordering::SeqCst);
+        loop {
+            if current >> 32 != generation {
+                // 探测期间有新 turn 写入快照；保留更晚的值，丢弃本次结果。
+                return Ok(Self::pending_count(current));
+            }
+            let next = (generation << 32) | u64::from(pending);
+            match self.pending_background.compare_exchange(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(pending),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn pending_count(packed: u64) -> u32 {
+        (packed & u64::from(u32::MAX)) as u32
     }
 
     /// Whether retirement must take the dedicated Vault proof path.

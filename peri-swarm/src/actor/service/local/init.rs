@@ -158,6 +158,14 @@ impl<T: Clone + Send + Sync + 'static> InitGate<T> {
     pub(crate) fn is_ready(&self) -> bool {
         matches!(&*self.state.lock(), GateState::Ready(_))
     }
+
+    /// 是否已有一个存活的共享初始化任务；后续调用者直接加入它，无需再取冷键名额。
+    pub(crate) fn is_running(&self) -> bool {
+        matches!(
+            &*self.state.lock(),
+            GateState::Running(sender) if sender.upgrade().is_some()
+        )
+    }
 }
 
 fn complete<T: Clone + Sync>(

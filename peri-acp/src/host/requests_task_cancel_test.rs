@@ -218,6 +218,10 @@ async fn pending_cancel_does_not_block_control_requests() {
     .expect("session/bg-tasks must not wait for the pending cancel")
     .unwrap();
     assert_eq!(bg_tasks["tasks"][0]["task_id"], task_id);
+    assert_eq!(
+        bg_tasks["unsettled"], 1,
+        "the snapshot carries the tree-wide unsettled count"
+    );
 
     let snapshot = tokio::time::timeout(
         std::time::Duration::from_secs(1),

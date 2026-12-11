@@ -23,6 +23,9 @@ pub(crate) use super::local::CloseReason as RetirementReason;
 #[cfg_attr(not(feature = "rivet"), allow(dead_code))]
 const ENGINE_RETIRE_GRACE: Duration = Duration::from_secs(5);
 
+/// 空闲关闭前向宿主核对后台任务的预算；超时保留最后一份快照。
+const BACKGROUND_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// 退役的全部阻断依据；全零才允许 `Idle` 关闭。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RetirementBlockers {
@@ -44,7 +47,7 @@ pub(crate) struct RetirementBlockers {
     pub(crate) subscriptions: usize,
     /// 宿主正在恢复 durable 工作。
     pub(crate) recovering: bool,
-    /// 宿主最后一次报告的 `pendingTasks`（子 Agent / 后台任务）。
+    /// 由宿主报告（或最近一次核对）的后台工作数；不是续期凭证。
     pub(crate) pending_background: u32,
     /// 持久行仍为 `running`。
     pub(crate) durable_running: bool,
@@ -423,12 +426,53 @@ impl AcpSwarmService {
         }
     }
 
+    /// Ask the host which background work it still owns before an idle close.
+    ///
+    /// A zero snapshot skips the probe entirely: it already proves there is no
+    /// host-owned work to verify. A nonzero snapshot is only a hint, so the probe
+    /// replaces it — but never with a result older than a newer turn snapshot
+    /// (see [`SessionRuntime::refresh_pending_background`]). A failed or timed-out
+    /// probe keeps the last snapshot, because a host that cannot answer may still
+    /// own the work.
+    async fn refresh_background_holders(&self, logical_id: &LogicalId) {
+        let Some(runtime) = self.slot_for(logical_id) else {
+            return;
+        };
+        if runtime.pending_background() == 0 {
+            return;
+        }
+        match peri_time::timeout(
+            BACKGROUND_PROBE_TIMEOUT,
+            runtime.refresh_pending_background(),
+        )
+        .await
+        {
+            Ok(Ok(pending)) => tracing::debug!(
+                logical_id = logical_id.as_str(),
+                pending,
+                "host-confirmed background work before an idle close"
+            ),
+            Ok(Err(error)) => tracing::warn!(
+                logical_id = logical_id.as_str(),
+                error = %error,
+                "could not read the host's background work; keeping the last snapshot"
+            ),
+            Err(_) => tracing::warn!(
+                logical_id = logical_id.as_str(),
+                timeout_ms =
+                    u64::try_from(BACKGROUND_PROBE_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+                "the host did not answer the background probe; keeping the last snapshot"
+            ),
+        }
+    }
+
     /// Idle retirement: no open turn, no background work, no Vault host.
     ///
     /// The Vault runtime is deliberately left running until delete or process
     /// exit (approved P4 default): re-opening a fenced Vault host in the same
     /// process is not proven yet, and an idle turn must never settle a turn.
     async fn close_idle(&self, logical_id: &LogicalId) -> Result<RetirementOutcome, SwarmError> {
+        self.refresh_background_holders(logical_id).await;
         let blockers = self.retirement_blockers(logical_id, true).await?;
         if !blockers.all_clear() {
             return Ok(RetirementOutcome::Blocked(blockers));

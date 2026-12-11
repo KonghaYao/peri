@@ -347,7 +347,7 @@ pub(super) async fn rollback(
 mod integration_tests;
 
 #[cfg(test)]
-#[path = "contract_test.rs"]
+#[path = "contract_test/mod.rs"]
 mod contract_tests;
 
 #[cfg(test)]

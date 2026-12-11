@@ -16,7 +16,7 @@ mod render;
 mod submit;
 
 #[cfg(test)]
-#[path = "input_area_test.rs"]
+#[path = "input_area_test/mod.rs"]
 mod tests;
 
 #[cfg(test)]
