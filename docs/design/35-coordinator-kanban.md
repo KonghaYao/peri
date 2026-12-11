@@ -335,16 +335,16 @@ sequenceDiagram
 3. `kanban/snapshot` 请求：`{ sessionId, goalId? }`。宿主只做 gate、会话准入与一次 MCP 资源读取：`kanban://snapshot` 或 `kanban://goals/{goalId}`；资源正文是 `{ok,snapshot}` / `{ok:false,error:{kind,message,path,line}}` envelope，ACP 解包后返回 `{ revision, goals[] }`。只读，要求该会话 kanban 能力可用。
 4. Coordinator 模式状态：`session/new`、fork、load、resume 发布后由宿主经 `peri/agent_event` 发送 `CoordinatorMode { active }` 事件；attach 时重发当前值。TUI 据此在 footer 原 todo 行渲染看板摘要，并启停快照轮询；状态栏标签见本节「模式可见性」；未激活时 Todo/Plan 路径不变。
 5. 事件链按 `ARC-EVENT-001` 覆盖：发射、序列化映射、ACP 转发、能力门控、TUI reducer；映射穷尽，不用 wildcard。
-6. 首个实现不发送 `peri/kanban`；面板/看板摘要用 2s 快照轮询 + `r` 手动刷新，跨会话打开/刷新时取快照。看板变更通知与跨会话实时 fan-out 是后续目标。
+6. 首个实现不发送 `peri/kanban`；面板/看板摘要用 2s 快照轮询，跨会话打开时取快照。看板变更通知与跨会话实时 fan-out 是后续目标。
 
 **面板**
 
 1. `PanelKind::Kanban`，只读；goal 选择器、task 树、item checkbox、状态图标、`stale_dispatch` 标记。面板状态为 `Disabled` 时 `consumer_active` 返回 false，轮询停止；保留显式 Disabled 文案，不伪造空看板。
-2. 覆盖 loading、空状态、错误、重试；错误显示文件路径与原因，不显示敏感内容。
+2. 覆盖 loading、空状态、错误；错误显示文件路径与原因，不显示敏感内容，由 2s 轮询自动重试。
 3. 看板只由 coordinator 写；面板不提供编辑、取消或分派操作。
 4. Coordinator 激活时，旧的 Todo footer 行由工作区看板摘要替代；未激活时保留原 Todo/Plan 路径。`coordinator-v1` 开启会关闭 Todo 槽，因此激活态不能依赖 TodoWrite。
 5. 新文案同步 `peri-tui/locales/en/main.ftl` 与 `zh-CN/main.ftl`；键位与 footer 同源，遵守 `TUI-EVENT-002`。
-6. 面板入口：快捷键 + `ui:kanban` 命令（UI 域，模型不可见）。
+6. 面板入口：`/kanban` 命令（UI 域，模型不可见）。
 
 **模式可见性**
 
@@ -452,7 +452,7 @@ sequenceDiagram
 5. 同一宿主内由共享锁串行化写入；跨进程仍是 last-write-wins，不提供合并、租约或冲突提示。
 6. `.peri/kanban/` 的版本控制状态取决于工作区自身 `.gitignore`；本仓库忽略 `.peri/*`，其他工作区需自行配置。跨机器共享需要另定路径与同步方式。
 7. 看板文件过大时的面板性能与上下文预算未验证；`get_goal` 默认 summary 控制上下文。
-8. 首个实现用 2s 快照轮询 + `r` 手动刷新，不发送 `peri/kanban` 事件；跨会话打开/刷新时取快照，事件通知是后续目标。
+8. 首个实现用 2s 快照轮询，不发送 `peri/kanban` 事件；跨会话打开时取快照，事件通知是后续目标。
 9. 看板只在宿主本地 workspace 提供；远端、Vault 与 bare 会话在冻结期显式关闭 `kanban`，不把宿主路径当远端看板根。
 
 [返回 20 工具发现与调用](20-tool-system.md) · [设计目录](README.md)

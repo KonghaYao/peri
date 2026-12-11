@@ -424,8 +424,8 @@ const ALL_PANEL_KINDS: &[PanelKind] = &[
 #[test]
 fn test_kanban_panel_registered_session_tools() {
     let meta = super::meta(PanelKind::Kanban).expect("Kanban 必须注册");
-    assert_eq!(meta.shortcut_letter, 'b');
-    assert_eq!(super::from_shortcut('b'), Some(PanelKind::Kanban));
+    assert_eq!(meta.shortcut_letter, '\0', "Kanban 不再绑定 Ctrl 快捷键");
+    assert_eq!(super::from_shortcut('b'), None);
     assert_eq!(meta.slash_command, "kanban");
     assert_eq!(meta.mutex_group, MutexGroup::Tools);
     assert_eq!(meta.scope, PanelScope::Session);

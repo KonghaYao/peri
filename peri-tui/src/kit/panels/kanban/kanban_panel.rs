@@ -1,22 +1,18 @@
 //! Kanban 面板：只读展示会话工作区的三层任务板。
 //!
-//! 数据来自 `kanban/snapshot` 投影（`KANBAN_PANEL` atom）。本组件不写看板、不
-//! 触发分派；`r` 只重发一次只读请求。
+//! 数据来自 `kanban/snapshot` 投影（`KANBAN_PANEL` atom），由 2s 轮询刷新。
+//! 本组件不写看板、不触发分派。
 
 use crate::app::panel_types::PanelKind;
 use crate::i18n;
 use crate::kit::atoms::{
     ACP_CLIENT_HANDLE, ACTIVE_SESSION_ID, BRIDGE_RESET_COUNTER, KANBAN_PANEL, LANG_VERSION,
 };
-use crate::kit::kanban_snapshot::{KanbanPanelState, ensure_poller, refresh_now, set_panel_state};
+use crate::kit::kanban_snapshot::{KanbanPanelState, ensure_poller, set_panel_state};
 use fluent_bundle::FluentValue;
 use peri_acp_types::kanban::KanbanGoal;
 use peri_theme::atoms::THEME_ATOM;
 use peri_tui_components::panel_mouse::AreaTracker;
-use ratatui_kit::crossterm::event::Event;
-use ratatui_kit::crossterm::event::KeyCode;
-use ratatui_kit::crossterm::event::KeyEventKind;
-use ratatui_kit::crossterm::event::KeyModifiers;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::layout::Constraint;
 use ratatui_kit::ratatui::style::Style;
@@ -65,24 +61,6 @@ pub fn KanbanPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             }
         },
         (),
-    );
-
-    hooks.use_event_handler_with_options(
-        EventScope::Current,
-        EventPriority::Normal,
-        EventOptions { hit_test: true },
-        move |event| {
-            if let Event::Key(key) = &event
-                && key.kind == KeyEventKind::Press
-                && key.code == KeyCode::Char('r')
-                && !key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key.modifiers.contains(KeyModifiers::ALT)
-            {
-                refresh_now();
-                return EventResult::Consumed;
-            }
-            EventResult::Ignored
-        },
     );
 
     let sv = hooks.use_state(ScrollViewState::default);
@@ -153,7 +131,6 @@ pub(super) fn render_lines(state: &KanbanPanelState) -> Vec<KanbanLine> {
                     &[("path".to_string(), FluentValue::from(path.clone()))],
                 )));
             }
-            lines.push(meta(i18n::tr("panel-kanban-retry-hint")));
         }
         KanbanPanelState::Ready(snapshot) => {
             if snapshot.goals.is_empty() {
@@ -164,7 +141,6 @@ pub(super) fn render_lines(state: &KanbanPanelState) -> Vec<KanbanLine> {
                     push_goal(&mut lines, goal);
                 }
             }
-            lines.push(meta(i18n::tr("panel-kanban-refresh-hint")));
         }
     }
     lines

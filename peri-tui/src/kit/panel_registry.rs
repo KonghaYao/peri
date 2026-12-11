@@ -196,7 +196,6 @@ fn render_kanban_panel() -> AnyElement<'static> {
 /// - Ctrl+W = Workflow
 /// - Ctrl+N = Memory
 /// - Ctrl+X = Mcp
-/// - Ctrl+B = Kanban
 pub const PANELS: &[PanelMeta] = &[
     PanelMeta {
         kind: PanelKind::Model,
@@ -441,7 +440,7 @@ pub const PANELS: &[PanelMeta] = &[
     PanelMeta {
         kind: PanelKind::Kanban,
         title: "Kanban",
-        shortcut_letter: 'b',
+        shortcut_letter: '\0',
         slash_command: "kanban",
         description: "Workspace goal board",
         priority: 20,

@@ -106,7 +106,10 @@ fn kanban_panel_error_state_shows_message_and_path_without_task_body() {
         "{text}"
     );
     assert!(!text.contains("acceptance text"), "{text}");
-    assert!(text.contains("r"), "retry hint must mention manual refresh");
+    assert!(
+        !text.contains("Press r"),
+        "manual retry hint must be removed: {text}"
+    );
 }
 
 #[test]
@@ -166,5 +169,9 @@ fn kanban_panel_ready_state_renders_goal_task_and_items() {
     assert!(
         !joined.contains("description must stay out of the tree"),
         "goal description is not part of the tree projection"
+    );
+    assert!(
+        !joined.contains("Press r"),
+        "manual refresh hint must be removed: {joined}"
     );
 }

@@ -1,4 +1,4 @@
-//! Kanban 只读快照：面板状态、2s 轮询与手动刷新。
+//! Kanban 只读快照：面板状态与 2s 轮询。
 //!
 //! 轮询任务只在有消费者时运行：Kanban 面板打开，或 Coordinator 模式激活后
 //! footer 显示看板摘要。两者都关闭后下一次 tick 退出；重新需要时由面板
@@ -17,7 +17,7 @@ use tracing::{debug, warn};
 use crate::acp_client::client::AcpTuiClient;
 use crate::app::panel_types::PanelKind;
 use crate::i18n;
-use crate::kit::atoms::{ACP_CLIENT_HANDLE, ACTIVE_PANEL, KANBAN_PANEL};
+use crate::kit::atoms::{ACTIVE_PANEL, KANBAN_PANEL};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -54,7 +54,7 @@ pub fn ensure_poller(client: Arc<AcpTuiClient>) {
         // 复用的任务可能正在两次 tick 之间；重新需要快照时仍要立即看到一次新结果。
         drop(poller);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move { request_once(&client, true).await });
+            handle.spawn(async move { request_once(&client).await });
         }
         return;
     }
@@ -109,21 +109,6 @@ pub(crate) fn set_panel_state(state: KanbanPanelState) {
     }
 }
 
-/// `r` 手动刷新：只发一轮，不改变轮询任务。
-pub fn refresh_now() {
-    let Some(client) = ACP_CLIENT_HANDLE.get().cloned() else {
-        set_panel_state(KanbanPanelState::Error {
-            message: i18n::tr("panel-kanban-no-client"),
-            path: None,
-        });
-        return;
-    };
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    handle.spawn(async move { request_once(&client, false).await });
-}
-
 async fn poll_loop(
     client: Arc<AcpTuiClient>,
     generation: u64,
@@ -136,7 +121,7 @@ async fn poll_loop(
         if !poller_should_run(generation, &alive) {
             break;
         }
-        request_once(&client, true).await;
+        request_once(&client).await;
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = interval.tick() => {}
@@ -175,14 +160,14 @@ fn poller_should_run(generation: u64, alive: &AtomicBool) -> bool {
     false
 }
 
-async fn request_once(client: &AcpTuiClient, require_active: bool) {
+async fn request_once(client: &AcpTuiClient) {
     let Some(identity) = client.stable_session_identity() else {
         // load/attach 期间会话处于 Transitioning：稳定身份尚未发布，等下一 tick。
         // 此时写 no-session 会在 footer 上闪一次持续到下次轮询的假错误。
         if client.current_session_id().is_some() {
             return;
         }
-        if !require_active || consumer_active() {
+        if consumer_active() {
             set_panel_state(KanbanPanelState::Error {
                 message: i18n::tr("panel-kanban-no-session"),
                 path: None,
@@ -201,7 +186,7 @@ async fn request_once(client: &AcpTuiClient, require_active: bool) {
         debug!("kanban snapshot dropped: session identity changed");
         return;
     }
-    if require_active && !consumer_active() {
+    if !consumer_active() {
         return;
     }
     set_panel_state(state_from_result(result));
