@@ -172,11 +172,51 @@ impl ServerHandler for ConfigurationMcpServer {
     }
 }
 
+/// 跨进程写锁的最长等待。锁被其他 Peri 进程占用时宁可返回冲突，也不能让
+/// 数据面线程永久阻塞（TUI 的配置读取会一起挂住）。
+const WRITE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub(super) fn write_lock(path: &Path) -> io::Result<WriteLockGuard> {
-    use std::hash::{Hash, Hasher};
+    write_lock_with_wait(path, WRITE_LOCK_WAIT)
+}
+
+fn write_lock_with_wait(path: &Path, wait: std::time::Duration) -> io::Result<WriteLockGuard> {
     let guard = WRITE_LOCK
         .lock()
         .expect("configuration write state must remain consistent after a panic");
+    let lock_path = write_lock_path(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock_file = options.open(lock_path)?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match FileExt::try_lock(&lock_file) {
+            Ok(()) => break,
+            Err(fs4::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "configuration write lock is busy",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(fs4::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Ok(WriteLockGuard {
+        _process: guard,
+        _file: lock_file,
+    })
+}
+
+fn write_lock_path(path: &Path) -> io::Result<PathBuf> {
+    use std::hash::{Hash, Hasher};
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -192,20 +232,7 @@ pub(super) fn write_lock(path: &Path) -> io::Result<WriteLockGuard> {
     let lock_target = canonical_parent.join(filename);
     let mut hasher = DefaultHasher::new();
     lock_target.hash(&mut hasher);
-    let lock_path = std::env::temp_dir().join(format!("peri-config-{:016x}.lock", hasher.finish()));
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let lock_file = options.open(lock_path)?;
-    FileExt::lock(&lock_file)?;
-    Ok(WriteLockGuard {
-        _process: guard,
-        _file: lock_file,
-    })
+    Ok(std::env::temp_dir().join(format!("peri-config-{:016x}.lock", hasher.finish())))
 }
 
 pub(super) fn write_atomic_locked(path: &Path, content: &str) -> io::Result<()> {
@@ -266,5 +293,38 @@ pub(super) fn canonical_path(path: &Path) -> io::Result<Option<PathBuf>> {
         Ok(path) => Ok(Some(path)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod write_lock_test {
+    use super::*;
+
+    #[test]
+    fn a_held_file_lock_times_out_instead_of_blocking_forever() {
+        let dir = std::env::temp_dir().join(format!("peri-config-lock-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let target = dir.join("settings.json");
+        let lock_path = write_lock_path(&target).expect("lock path");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open lock file");
+        FileExt::lock(&held).expect("hold lock");
+
+        let started = std::time::Instant::now();
+        let error = match write_lock_with_wait(&target, std::time::Duration::from_millis(50)) {
+            Ok(_) => panic!("held lock must time out"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(50));
+
+        FileExt::unlock(&held).expect("release lock");
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
