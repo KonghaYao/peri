@@ -203,6 +203,11 @@ impl TransportEventSink {
                 continuation_count: *continuation_count,
                 blocked_reason: blocked_reason.clone(),
             }),
+            // CoordinatorMode：会话发布或 attach 时通知 TUI 当前模式，
+            // 驱动 footer 看板摘要与快照轮询的启停。
+            ExecutorEvent::CoordinatorMode { active } => {
+                Some(AcpEvent::CoordinatorMode { active: *active })
+            }
             // TurnCommitted：messages 载荷（全量消息快照）在本链路无消费者——
             // TUI 仅用 steps 做 ReAct 迭代边界刷新检查点（acp_events/mod.rs:331
             // 丢弃 messages_json），Langfuse bridge 亦不读取（bridge.rs:319）。

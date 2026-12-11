@@ -69,6 +69,10 @@ const fn test_capability_full(
         host_injection: NO_HOST_INJECTION,
         execution: in_process("test://capability"),
         state: NO_STATE,
+        inheritance: CapabilityInheritance {
+            subagent: true,
+            workflow: true,
+        },
     }
 }
 
@@ -133,7 +137,8 @@ fn capability_table_is_frozen_and_matches_v5_names() {
             "artifact",
             "cron",
             "monitor",
-            "workflow"
+            "workflow",
+            "kanban"
         ]
     );
 }
@@ -215,3 +220,46 @@ fn model_names_follow_single_exit_naming() {
 
 #[path = "v5_test/validation_test.rs"]
 mod validation_tests;
+
+#[test]
+fn inheritance_keeps_kanban_main_only() {
+    use crate::meta_harness::ExecutionProfile;
+
+    for capability in BUILTIN_V5_CAPABILITIES {
+        let expected = capability.name != "kanban";
+        assert_eq!(
+            capability.inheritance.subagent, expected,
+            "{} subagent inheritance",
+            capability.name
+        );
+        assert_eq!(
+            capability.inheritance.workflow, expected,
+            "{} workflow inheritance",
+            capability.name
+        );
+        assert!(capability.inherited_in(ExecutionProfile::Main));
+        assert_eq!(capability.inherited_in(ExecutionProfile::Child), expected);
+        assert_eq!(
+            capability.inherited_in(ExecutionProfile::Workflow {
+                broker: true,
+                permission_mode: true,
+            }),
+            expected
+        );
+    }
+}
+
+#[test]
+fn closed_capability_names_close_dependents_transitively() {
+    let closed = closed_capability_names(["workspace"]);
+    assert!(closed.contains("workspace"));
+    assert!(closed.contains("kanban"), "kanban 依赖 workspace");
+
+    // 旧关闭键与能力名映射到同一闭包。
+    let legacy = closed_capability_names(["WorkspaceMiddleware"]);
+    assert_eq!(legacy, closed);
+
+    // 非能力键静默跳过，不制造关闭项。
+    assert!(closed_capability_names(["CoordinatorMiddleware"]).is_empty());
+    assert!(closed_capability_names(std::iter::empty()).is_empty());
+}

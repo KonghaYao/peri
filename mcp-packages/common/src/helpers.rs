@@ -49,6 +49,19 @@ pub async fn invoke_tool_call(
     cwd: &str,
     request: &CallToolRequestParams,
 ) -> Result<CallToolResponse, McpError> {
+    invoke_tool_call_with_context(tools, ToolContext::new(&[], cwd), request).await
+}
+
+/// Invoke a registered tool with a caller-supplied context.
+///
+/// Capability servers that need invocation identity (for example a session id
+/// derived from `_meta`) build the [`ToolContext`] themselves; cwd-only callers
+/// keep using [`invoke_tool_call`].
+pub async fn invoke_tool_call_with_context(
+    tools: &[Arc<dyn BaseTool>],
+    context: ToolContext<'_>,
+    request: &CallToolRequestParams,
+) -> Result<CallToolResponse, McpError> {
     let Some(tool) = tools
         .iter()
         .find(|tool| tool.name() == request.name.as_ref())
@@ -60,7 +73,7 @@ pub async fn invoke_tool_call(
     };
 
     let input = Value::Object(request.arguments.clone().unwrap_or_default());
-    match tool.invoke_output(input, ToolContext::new(&[], cwd)).await {
+    match tool.invoke_output(input, context).await {
         Ok(output) => {
             // raw 中带图片时保留多模态 content（Read 的 png/jpeg/gif/webp）；
             // 其余工具仍走既有纯文本投影。

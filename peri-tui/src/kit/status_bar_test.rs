@@ -518,6 +518,79 @@ fn test_status_bar_row1_draws_layout_lines_at_narrow_width() {
     );
 }
 
+// ── Coordinator 模式标签 ─────────────────────────────────────────────────────
+
+struct CoordinatorActiveGuard(bool);
+
+impl CoordinatorActiveGuard {
+    fn install(active: bool) -> Self {
+        let previous = atoms::COORDINATOR_ACTIVE.get();
+        atoms::COORDINATOR_ACTIVE.set(active);
+        Self(previous)
+    }
+}
+
+impl Drop for CoordinatorActiveGuard {
+    fn drop(&mut self) {
+        atoms::COORDINATOR_ACTIVE.set(self.0);
+    }
+}
+
+fn render_row1() -> Buffer {
+    ratatui_kit::test_util::render_frames(element!(super::StatusBarRow1()), 120, 1, 3)
+}
+
+#[test]
+#[serial]
+fn test_status_bar_row1_shows_coordinator_label_when_active() {
+    crate::kit::atoms::init_atoms();
+    let _snapshot = ServiceSnapshotGuard::install(atoms::ServiceSnapshot {
+        cwd: "/home/user/test-project".into(),
+        permission_mode: "accept-edit".into(),
+        ..Default::default()
+    });
+    let _coordinator = CoordinatorActiveGuard::install(true);
+
+    let buf = render_row1();
+    let row = buffer_rows(&buf)[0].trim_end().to_string();
+    assert!(
+        row.starts_with(" Accept Edit · Coordinator"),
+        "标签应紧跟权限模式段：{row:?}"
+    );
+
+    let start = row.find("Coordinator").expect("激活态标签文本存在") as u16;
+    let accent = peri_theme::atoms::THEME_ATOM.state().read().semantic.accent;
+    assert_eq!(buf[(start, 0)].fg, accent, "标签复用 semantic.accent");
+
+    // NO_COLOR 根级剥离只去色；标签信息不能只靠颜色承载。
+    let mut stripped = buf.clone();
+    peri_tui_components::style::strip_buffer_colors(&mut stripped);
+    assert!(
+        buffer_rows(&stripped)[0].contains("Coordinator"),
+        "去色后标签文本仍在"
+    );
+}
+
+#[test]
+#[serial]
+fn test_status_bar_row1_hides_coordinator_label_when_inactive() {
+    crate::kit::atoms::init_atoms();
+    let _snapshot = ServiceSnapshotGuard::install(atoms::ServiceSnapshot {
+        cwd: "/home/user/test-project".into(),
+        permission_mode: "accept-edit".into(),
+        ..Default::default()
+    });
+    let _coordinator = CoordinatorActiveGuard::install(false);
+
+    let buf = render_row1();
+    let row = buffer_rows(&buf)[0].trim_end().to_string();
+    assert!(
+        row.starts_with(" Accept Edit · "),
+        "未激活时权限段后直接接 cwd：{row:?}"
+    );
+    assert!(!row.contains("Coordinator"), "未激活不得残留标签：{row:?}");
+}
+
 fn display_row(id: &str, kind: &str, active: bool) -> atoms::BgDisplayEntry {
     atoms::BgDisplayEntry {
         id: id.into(),

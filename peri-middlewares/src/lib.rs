@@ -23,6 +23,7 @@
 pub mod agents_md;
 pub mod assembly;
 mod completion_reminder;
+pub mod coordinator;
 pub mod goal;
 /// 装配注入端口实现（3.0 批 2 波 2：`PluginManager` / `AgentCatalogProvider`）。
 pub mod host_ports;
@@ -69,6 +70,7 @@ pub use ask_user::{
 };
 pub use at_mention::AtMentionMiddleware;
 pub use attribution::GitAttributionMiddleware;
+pub use coordinator::CoordinatorMiddleware;
 pub use default_system_prompt::{DefaultSystemPromptMiddleware, LangMiddleware};
 pub use goal::GoalMiddleware;
 pub use hitl::HumanInTheLoopMiddleware;

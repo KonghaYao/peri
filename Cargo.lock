@@ -3884,6 +3884,7 @@ dependencies = [
  "peri-mcp-common",
  "peri-mcp-credentials",
  "peri-mcp-cron",
+ "peri-mcp-kanban",
  "peri-mcp-workflow",
  "peri-mcp-workspace",
  "peri-middlewares",
@@ -4147,6 +4148,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "peri-mcp-kanban"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "parking_lot",
+ "peri-acp-types",
+ "peri-agent",
+ "peri-mcp-common",
+ "peri-time",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "peri-mcp-monitor"
 version = "0.2.0"
 dependencies = [
@@ -4264,6 +4286,7 @@ dependencies = [
  "peri-mcp-core",
  "peri-mcp-credentials",
  "peri-mcp-cron",
+ "peri-mcp-kanban",
  "peri-mcp-monitor",
  "peri-mcp-web",
  "peri-mcp-workflow",

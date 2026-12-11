@@ -44,6 +44,7 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let bg_display = hooks.use_atom(&atoms::BG_DISPLAY);
     let preparing = hooks.use_atom(&atoms::SESSION_PREPARING);
     let goal_store = hooks.use_atom(&atoms::GOAL_SNAPSHOT);
+    let coordinator_active = hooks.use_atom(&atoms::COORDINATOR_ACTIVE);
 
     let snap = snap.read().clone();
     let goal = goal_store.read().clone();
@@ -66,14 +67,23 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         spans.push(Span::styled(format!(" {}", mode_label), style));
     }
 
-    // 2. cwd basename
+    // 2. Coordinator 模式：只读 atom，权限段后单标签；无背景、图标或动画。
+    if *coordinator_active.read() {
+        spans.push(separator());
+        spans.push(Span::styled(
+            i18n::tr("statusbar-coordinator"),
+            Style::default().fg(THEME_ATOM.state().read().semantic.accent),
+        ));
+    }
+
+    // 3. cwd basename
     spans.push(separator());
     spans.push(Span::styled(
         cwd_basename(&snap.cwd),
         Style::default().fg(statusbar().muted),
     ));
 
-    // 3. alias model effort —— 档位名 + 模型名 + 推理力度
+    // 4. alias model effort —— 档位名 + 模型名 + 推理力度
     // 由 model_segment_parts 做去重：alias 与模型名相同时只显示一次；
     // 模型名尾部已含 effort 后缀（如 "gpt-5.6-luna high"）时不重复追加。
     // model_start/model_end 记录模型段在 spans 中的索引范围，供鼠标点击区域计算。
@@ -106,7 +116,7 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         model_end = spans.len();
     }
 
-    // 4. 当前 goal（简洁状态，点击打开详情）
+    // 5. 当前 goal（简洁状态，点击打开详情）
     let mut goal_start = None;
     let mut goal_end = 0usize;
     if let Some(goal) = &goal {
@@ -125,7 +135,7 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         goal_end = spans.len();
     }
 
-    // 5. 执行计数
+    // 6. 执行计数
     //
     // 唯一来源是当前活跃执行行（`BG_DISPLAY.is_active`），按稳定 `task_id` 去重：
     // `BG_TASKS` 还包含近期终态行与历史回放，直接按类型相加会把已完成/回放任务
@@ -152,7 +162,7 @@ fn StatusBarRow1(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         ));
     }
 
-    // 6. 会话建立中
+    // 7. 会话建立中
     //    这段窗口里输入既不在待发送队列、也没有发出请求，只有这里能说明正在做什么。
     if let Some(label) = preparing_label(*preparing.read()) {
         spans.push(separator());

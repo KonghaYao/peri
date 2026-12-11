@@ -63,6 +63,13 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     let view_models = hooks.use_atom(&VIEW_MODELS);
     let acp_state = hooks.use_atom(&crate::kit::atoms::ACP_STATE);
     let todo_atom = hooks.use_atom(&crate::kit::atoms::TODO_ITEMS);
+    let coordinator_atom = hooks.use_atom(&crate::kit::atoms::COORDINATOR_ACTIVE);
+    // 订阅 footer 变更信号而不是看板 atom：面板打开但 Coordinator 未激活时，
+    // 2s 快照不应触发消息区重渲染。
+    let _kanban_footer_revision = hooks.use_atom(&crate::kit::atoms::KANBAN_FOOTER_REVISION);
+    // 展开/折叠是本地展示偏好：点击写 atom 后消息区必须重渲染，不能等下一次快照。
+    let _kanban_footer_goals = hooks.use_atom(&crate::kit::atoms::KANBAN_FOOTER_COLLAPSED_GOALS);
+    let _kanban_footer_tasks = hooks.use_atom(&crate::kit::atoms::KANBAN_FOOTER_EXPANDED_TASKS);
     let language = hooks.use_atom(&LANG_VERSION);
     let theme = hooks.use_atom(&THEME_ATOM);
     // 订阅 TERMINAL_CAPS：NO_COLOR 时选区/焦点改用非颜色 modifier；颜色本身
@@ -79,6 +86,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     let (snapshot, publication) = self::vm_cache::read_render_snapshot();
     let items_len = snapshot.items.len();
     let todo_items = todo_atom.read().clone();
+    let coordinator_active = *coordinator_atom.read();
     let is_loading = acp_state.read().is_loading;
 
     // [Slice 3] Transcript 统一水平网格（§3.1）——content 列宽来自 SessionColumn。
@@ -123,16 +131,25 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         .map(|r| r.width.saturating_sub(1))
         .unwrap_or(grid.line_width())
         .max(1);
-    let (footer_lines, keepgoing_layout, footer_has_content) = footer::build_footer_lines(
-        &mut hooks,
-        is_loading,
-        &todo_items,
-        keepgoing_blocked,
-        vis_width,
-    );
+    let kanban_handle = crate::kit::atoms::KANBAN_PANEL.state();
+    let kanban_state = kanban_handle.read();
+    let (footer_lines, keepgoing_layout, footer_has_content, footer_kanban_targets) =
+        footer::build_footer_lines(
+            &mut hooks,
+            is_loading,
+            &todo_items,
+            &kanban_state,
+            coordinator_active,
+            keepgoing_blocked,
+            vis_width,
+        );
+    drop(kanban_state);
     // keepgoing 按钮屏幕点击区域 (y, x_start, width)，每帧更新，点击 handler 实时读取
     // （handler 闭包捕获的是 State 句柄而非帧快照，滚动后坐标仍正确）
     let keepgoing_rect = hooks.use_state(|| Option::<(u16, u16, u16)>::None);
+    // 看板 footer 逐行点击热区：每帧由渲染 body 用 wrap_map + scroll_y 更新，
+    // handler 实时读取最近一帧坐标（与 keepgoing / CopyButtonHit 同模式）。
+    let footer_kanban_hits = hooks.use_state(hits::KanbanFooterHitLayer::default);
     // md 复制按钮屏幕点击区域（每帧更新，点击 handler 实时读取——同上）
     let rich_hits = hooks.use_state(super::surface_interaction::RichHits::default);
     // Mermaid「查看图」命中区 + Tab 选中动作（Mermaid/内联图片稳定身份）。
@@ -182,7 +199,7 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     let empty = welcome_visible(
         snapshot.items.is_empty(),
         is_loading,
-        todo_items.is_empty(),
+        todo_items.is_empty() && !coordinator_active,
         restoring,
     );
     // [Why has_content 而非 !footer_lines.is_empty()] footer 常驻渲染后恒非空
@@ -305,18 +322,23 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     // ── 总视觉行数 = core + footer ──
     // [Why] 分片缓存命中后 core_total_visual_rows 已是 sum(slot.visual_rows)，无需 line_count。
     // footer 通常几行，单独 build_wrap_map 成本可忽略。
-    let footer_visual_rows: usize = if !empty && !footer_lines.is_empty() {
-        let (_, footer_map) = selection::build_wrap_map(&footer_lines, vis_width);
-        footer_map.last().map(|e| e.visual_end).unwrap_or(0)
+    let footer_wrap_map = if !empty && !footer_lines.is_empty() {
+        let (_, map) = selection::build_wrap_map(&footer_lines, vis_width);
+        map
     } else {
-        0
+        Vec::new()
     };
+    let footer_visual_rows = footer_wrap_map
+        .last()
+        .map(|entry| entry.visual_end)
+        .unwrap_or(0);
     // [Padding] 追加 SCROLL_PADDING 行空白滚动空间，减少流式输出期间因新行到达
     // 导致的视口抖动。这 2 行不计入实际渲染内容，仅影响 max_scroll / content_length；
     // 吸底跟随恢复判定会扣除它们（scroll::should_follow_after_user_scroll）。
     let total_visual_rows =
         total_visual_rows(core_total_visual_rows, footer_visual_rows, is_loading);
 
+    handlers::register_kanban_footer_click(&mut hooks, footer_kanban_hits);
     handlers::register_keepgoing_click(&mut hooks, keepgoing_rect);
 
     super::surface_interaction::register_main_click(
@@ -489,6 +511,8 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
     );
 
     if restoring {
+        // 恢复页没有看板 footer：清掉上一帧热区，避免点击旧坐标触发 toggle。
+        *footer_kanban_hits.write_no_update() = hits::KanbanFooterHitLayer::default();
         // 恢复会话的第一帧：显示聊天区与恢复状态，不再先停在欢迎页。
         let line = Line::from(Span::styled(
             crate::i18n::tr("session-restoring"),
@@ -515,6 +539,8 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         super::inline_image_draw::clear(inline_frame);
         // 清空 md 复制按钮映射——Welcome 页面无消息，防止点击残留按钮复制已消失内容
         *rich_hits.write_no_update() = Default::default();
+        // 清空看板 footer 热区——Welcome 页面不渲染 footer，旧热区必须失效。
+        *footer_kanban_hits.write_no_update() = hits::KanbanFooterHitLayer::default();
         // 清空 @image 行热区映射（同 copy_buttons——Welcome 页面无消息可点）
         *image_rects.write_no_update() = Arc::new(Vec::new());
         *pressed_genui.write_no_update() = None;
@@ -782,13 +808,32 @@ pub fn MessageArea(props: &MessageAreaProps, mut hooks: Hooks) -> impl Into<AnyE
         Some(&format!("vp_lines={}", viewport_lines.len())),
     );
 
-    // Paragraph::scroll 偏移：core 内的偏移 = vp_first_offset
-    // 视口完全在 footer 内时（scroll_y >= core_total_visual_rows），按 footer 内偏移
-    let scroll_offset_y: u16 = if scroll_y >= core_total_visual_rows && core_total_visual_rows > 0 {
-        (scroll_y - core_total_visual_rows) as u16
-    } else {
-        vp_first_offset.min(u16::MAX as usize) as u16
-    };
+    // Paragraph::scroll 偏移与 footer 热区共用同一函数：core 内偏移 =
+    // vp_first_offset；footer-only 视口直接使用 scroll_y。
+    let scroll_offset_y =
+        viewport_policy::paragraph_scroll_offset(core_total_visual_rows, scroll_y, vp_first_offset);
+
+    // ── 看板 footer 行点击热区（每帧更新）──
+    // 与渲染同源：footer 逻辑行 → wrap_map 视觉行 → 屏幕行 - 同一 scroll offset。
+    {
+        let mut layer = footer_kanban_hits.write_no_update();
+        *layer = hits::KanbanFooterHitLayer {
+            visible: !footer_lines.is_empty(),
+            hits: self::hits::compute_kanban_footer_hits(
+                &footer_kanban_targets,
+                &footer_wrap_map,
+                self::hits::KanbanFooterViewport {
+                    empty,
+                    area: area_rect,
+                    core_total_visual_rows,
+                    scroll_y,
+                    viewport_height: vp_height as u16,
+                    vis_width,
+                    paragraph_scroll_offset: scroll_offset_y,
+                },
+            ),
+        };
+    }
 
     // [Why] View 必须保持 `Fill(1)`（占满居中带）——Paragraph 的 wrap 宽度靠右
     // padding 1 列从 band 宽度推出 vis_width；若 View 改为 `Max(vis_width)`，右 padding

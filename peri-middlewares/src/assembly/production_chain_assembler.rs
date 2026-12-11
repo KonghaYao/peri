@@ -4,7 +4,7 @@ use peri_agent::session::factory::AssemblyError;
 use super::{
     default_requires_approval, hooks, mcp, preparation, prompt, AgentEventHandler, Arc,
     AssemblyContext, AtMentionMiddleware, BaseMessage, BaseTool, ChainAssembly, ChainSlot,
-    DefaultSystemPromptMiddleware, GitAttributionMiddleware, GoalMiddleware,
+    CoordinatorMiddleware, DefaultSystemPromptMiddleware, GitAttributionMiddleware, GoalMiddleware,
     HumanInTheLoopMiddleware, ImageMiddleware, LangMiddleware, MiddlewareChain,
     MiddlewareChainAssembler, PermissionMiddleware, PluginMiddleware, RwLock, SubAgentMiddleware,
     SubAgentMiddlewarePort, TodoMiddleware, ToolSearchMiddleware,
@@ -305,16 +305,22 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                 }
                 // ToolSearch 中间件
                 ChainSlot::ToolSearch => {
-                    chain.add(Box::new(ToolSearchMiddleware::new(
-                        Arc::clone(
-                            tool_search_index_concrete
-                                .as_ref()
-                                .expect("selected ToolSearch slot resolved its index"),
-                        ),
-                        Arc::clone(shared_tools),
-                    )));
+                    let mode_for_active = Arc::clone(&ctx.coordinator_mode);
+                    let allowed: Arc<dyn Fn(&dyn BaseTool) -> bool + Send + Sync> =
+                        Arc::new(crate::coordinator::coordinator_tool_allowed);
+                    chain.add(Box::new(
+                        ToolSearchMiddleware::new(
+                            Arc::clone(
+                                tool_search_index_concrete
+                                    .as_ref()
+                                    .expect("selected ToolSearch slot resolved its index"),
+                            ),
+                            Arc::clone(shared_tools),
+                        )
+                        .with_face(Arc::new(move || mode_for_active.is_active()), allowed),
+                    ));
                 }
-                // ── 第七组：Goal（辅助诊断；Goal 链最后） ──
+                // ── 第七组：Goal（辅助诊断） ──
                 // MetaHarness：Goal 关闭 → 即使运行条件满足也不构造。
                 ChainSlot::Goal => {
                     // goal active 时注入递增紧迫感 steering + 设 block_continue 让 agent 自驱续跑
@@ -323,6 +329,14 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                             GoalMiddleware::new(Arc::clone(controller), auxiliary_model.clone());
                         chain.add(Box::new(goal_mw));
                     }
+                }
+                // ── 第八组：Coordinator（链末过滤） ──
+                // Coordinator 必须最后装配，才能看到 ToolSearch / SubAgent 等上游
+                // 完成后的最终工具视图。Kanban 已迁为 builtin `kanban` 能力。
+                ChainSlot::Coordinator => {
+                    chain.add(Box::new(CoordinatorMiddleware::new(Arc::clone(
+                        &ctx.coordinator_mode,
+                    ))));
                 }
             }
         }
@@ -351,17 +365,26 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
 pub(crate) fn open_builtin_bridges(
     pool: &Arc<crate::mcp::McpClientPool>,
     disabled: &std::collections::HashSet<String>,
+    profile: ExecutionProfile,
 ) -> Vec<Box<dyn BaseTool>> {
-    let closed = crate::mcp::builtin::closed_instances(disabled);
+    let closed = crate::mcp::builtin::closed_capabilities(disabled);
     crate::mcp::tool_bridge::build_typed_tool_bridges(pool)
         .into_iter()
         .filter(|bridge| {
-            !bridge.builtin_mcp_instance().is_some_and(|instance| {
-                crate::mcp::builtin::is_tool_closed(
-                    instance,
-                    bridge.mcp_tool_name().unwrap_or(bridge.name()),
-                    &closed,
-                )
+            let Some(instance) = bridge.builtin_mcp_instance() else {
+                return true;
+            };
+            let capability = if peri_acp_types::builtin_mcp::is_v5_server_name(instance) {
+                bridge
+                    .mcp_tool_name()
+                    .and_then(peri_acp_types::builtin_mcp::capability_of_original_tool)
+                    .map(|(capability, _)| capability)
+            } else {
+                peri_acp_types::builtin_mcp::find(instance)
+                    .and_then(|declared| peri_acp_types::builtin_mcp::capability(declared.name))
+            };
+            capability.is_none_or(|capability| {
+                !closed.contains(capability.name) && capability.inherited_in(profile)
             })
         })
         .filter(|bridge| bridge.is_direct())

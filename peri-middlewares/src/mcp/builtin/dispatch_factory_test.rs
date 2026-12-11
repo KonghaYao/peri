@@ -239,6 +239,7 @@ fn all_registered_instances_have_handler() {
             BuiltinServerHandler::Web(_) => "web",
             BuiltinServerHandler::Artifact(_) => "artifact",
             BuiltinServerHandler::Cron(_) => "cron",
+            BuiltinServerHandler::Kanban(_) => "kanban",
             BuiltinServerHandler::Monitor(_) => "monitor",
             BuiltinServerHandler::Workspace(_) => "workspace",
             BuiltinServerHandler::Workflow(_) => "workflow",

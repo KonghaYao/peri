@@ -141,6 +141,7 @@ fn test_default_requires_approval() {
     // Workflow 启动：后台子链无 HITL，等价委派执行权（与 Agent 同规则）
     assert!(super::default_requires_approval("Workflow"));
     assert!(super::default_requires_approval("mcp__workflow__Workflow"));
+    assert!(super::default_requires_approval("mcp__peri__Workflow"));
     // 查询/终止/回填类 workflow 工具不拦截
     assert!(!super::default_requires_approval(
         "mcp__workflow__WorkflowStatus"
@@ -151,6 +152,19 @@ fn test_default_requires_approval() {
     assert!(!super::default_requires_approval(
         "mcp__workflow__WorkflowAgentClaim"
     ));
+    assert!(!super::default_requires_approval(
+        "mcp__peri__WorkflowStatus"
+    ));
+    assert!(!super::default_requires_approval("mcp__peri__WorkflowKill"));
+    // monitor_start 可执行任意 shell，需审批；只读/停止类不拦截。
+    assert!(super::default_requires_approval("monitor_start"));
+    assert!(super::default_requires_approval("mcp__peri__monitor_start"));
+    assert!(super::default_requires_approval(
+        "mcp__monitor__monitor_start"
+    ));
+    assert!(!super::default_requires_approval("mcp__peri__monitor_read"));
+    assert!(!super::default_requires_approval("mcp__peri__monitor_stop"));
+    assert!(!super::default_requires_approval("mcp__peri__monitor_list"));
     // MCP 工具需审批
     assert!(super::default_requires_approval(
         "mcp__filesystem__read_file"

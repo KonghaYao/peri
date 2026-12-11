@@ -42,10 +42,82 @@ fn test_registry_ids_are_unique_kebab_case() {
 #[test]
 fn test_removed_full_async_tools_is_not_registered() {
     assert!(
-        BETA_FLAGS.is_empty(),
-        "当前不应再声明 ACP beta flag：{BETA_FLAGS:?}"
+        BETA_FLAGS.iter().all(|flag| flag.id != "full-async-tools"),
+        "full-async-tools 不应再出现在注册表：{BETA_FLAGS:?}"
     );
     assert!(crate::beta_flags::find("full-async-tools").is_none());
+}
+
+/// 注册表只保留 `coordinator-v1`；旧 `kanban-v1` 只作为别名解析。
+#[test]
+fn test_coordinator_v1_registered_and_legacy_alias_resolves() {
+    assert_eq!(BETA_FLAGS.len(), 1);
+    assert_eq!(BETA_FLAGS[0].id, crate::beta_flags::COORDINATOR_V1);
+    assert!(!BETA_FLAGS[0].description.trim().is_empty());
+    let legacy = crate::beta_flags::find("kanban-v1").expect("旧 ID 仍可解析");
+    assert_eq!(legacy.id, crate::beta_flags::COORDINATOR_V1);
+    assert_eq!(
+        crate::beta_flags::canonical_id("kanban-v1"),
+        Some(crate::beta_flags::COORDINATOR_V1)
+    );
+    assert_eq!(
+        crate::beta_flags::canonical_id("coordinator-v1"),
+        Some(crate::beta_flags::COORDINATOR_V1)
+    );
+    assert!(!BetaFlags::default().is_enabled("coordinator-v1"));
+    assert!(!BetaFlags::default().is_enabled("kanban-v1"));
+}
+
+#[test]
+fn test_from_values_normalizes_legacy_id() {
+    let flags = BetaFlags::from_values([(
+        "kanban-v1".to_string(),
+        BetaFlagValue {
+            enabled: true,
+            origin: BetaFlagOrigin::Global,
+        },
+    )]);
+    let overrides: Vec<_> = flags.overrides().collect();
+    assert_eq!(
+        overrides,
+        vec![(
+            "coordinator-v1",
+            BetaFlagValue {
+                enabled: true,
+                origin: BetaFlagOrigin::Global,
+            }
+        )]
+    );
+    assert!(flags.is_enabled("kanban-v1"));
+}
+
+#[test]
+fn test_new_id_wins_when_both_present() {
+    let both = |new_enabled: bool, old_enabled: bool| {
+        BetaFlags::from_values([
+            (
+                "kanban-v1".to_string(),
+                BetaFlagValue {
+                    enabled: old_enabled,
+                    origin: BetaFlagOrigin::Global,
+                },
+            ),
+            (
+                "coordinator-v1".to_string(),
+                BetaFlagValue {
+                    enabled: new_enabled,
+                    origin: BetaFlagOrigin::Workspace,
+                },
+            ),
+        ])
+    };
+    let new_true_old_false = both(true, false);
+    assert!(new_true_old_false.is_enabled("coordinator-v1"));
+    assert_eq!(new_true_old_false.overrides().count(), 1);
+
+    let new_false_old_true = both(false, true);
+    assert!(!new_false_old_true.is_enabled("coordinator-v1"));
+    assert_eq!(new_false_old_true.overrides().count(), 1);
 }
 
 /// 查找未命中。

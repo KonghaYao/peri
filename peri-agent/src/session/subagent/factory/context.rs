@@ -243,6 +243,7 @@ pub(super) async fn build_subagent_session_v2(
             .disabled_middlewares
             .clone(),
         tool_filter,
+        peri_acp_types::meta_harness::ExecutionProfile::Child,
     );
     let tools = tools
         .into_iter()

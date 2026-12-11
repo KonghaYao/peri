@@ -71,7 +71,8 @@ pub(super) fn register_tool_catalog(
     use peri_acp_types::meta_harness::{AssemblyPlan, ChainSlot, ExecutionProfile};
 
     let plan = AssemblyPlan::new(&disabled, ExecutionProfile::Main);
-    let tool_filter = ToolFilterPolicy::with_mcp_policy(disabled, Arc::new(|_| true));
+    let tool_filter =
+        ToolFilterPolicy::with_mcp_policy(disabled, Arc::new(|_| true), ExecutionProfile::Main);
     let catalog = Arc::new(SessionToolCatalog::try_with_filter(
         session_tools.read().clone(),
         plan.contains(ChainSlot::Mcp)

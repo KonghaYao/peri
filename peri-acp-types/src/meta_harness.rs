@@ -168,6 +168,33 @@ mod tests {
         assert_eq!(unique.len(), MIDDLEWARE_TOOL_NAMES.len());
     }
 
+    /// Coordinator 只在主链可用，且是链末 owner。
+    #[test]
+    fn coordinator_is_main_only_final_owner() {
+        assert_eq!(ChainSlot::Coordinator.name(), "CoordinatorMiddleware");
+        assert!(ChainSlot::Coordinator.tool_names().is_empty());
+        assert!(ChainSlot::Coordinator.sections().is_empty());
+        assert_eq!(
+            ChainSlot::ALL.last(),
+            Some(&ChainSlot::Coordinator),
+            "Coordinator 必须最后装配，才能过滤上游全部工具贡献"
+        );
+
+        let disabled = HashSet::new();
+        for profile in [
+            ExecutionProfile::Child,
+            ExecutionProfile::Workflow {
+                broker: true,
+                permission_mode: true,
+            },
+        ] {
+            let plan = AssemblyPlan::new(&disabled, profile);
+            assert!(!plan.contains(ChainSlot::Coordinator));
+        }
+        let main = AssemblyPlan::new(&disabled, ExecutionProfile::Main);
+        assert!(main.contains(ChainSlot::Coordinator));
+    }
+
     /// R21（IF-P3-10）：cron 工具不得进入 [`MIDDLEWARE_TOOL_NAMES`]（middleware
     /// 静态工具的防御剔除面）；其原始名与 effective name 逐字由 builtin 注册表
     /// （`crate::builtin_mcp` 的 `CRON_TOOLS`）声明。

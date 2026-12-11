@@ -80,6 +80,7 @@ pub(crate) async fn handle_fork_shared(
             .map_err(crate::host::requests::session_lifecycle::session_lifecycle_dispatch::fork_source_error)?;
         let mut prepared =
             PreparedSessionInputs::prepare_fork(cfg, &cwd_owned, fork_source.frozen.as_str())?;
+        prepared.workspace_root = Some(workspace.root.clone());
         prepared.session_mcp_servers = crate::host::requests::session_lifecycle::session_mcp_setup::session_mcp_servers(params)?;
         let frozen_data = prepared
             .frozen
@@ -142,6 +143,10 @@ pub(crate) async fn handle_fork_shared(
         &new_session_id,
         cwd,
         environment.as_ref().map(|env| env.task_manager()),
+    );
+    cfg.session_manager.set_coordinator_beta_enabled(
+        &new_session_id,
+        crate::session::coordinator_beta_enabled(&frozen_data),
     );
     let caps = cfg.session_manager.ensure_session_caps(&new_session_id);
 
@@ -249,6 +254,10 @@ pub(crate) async fn handle_fork_shared(
         cfg.stdio_command_filter,
     )
     .await;
+    if let Some(mode) = cfg.session_manager.coordinator_mode_for(&new_session_id) {
+        notify::send_coordinator_mode_event(transport, &new_session_id, &caps, mode.is_active())
+            .await;
+    }
     super::super::prewarm_session_mcp_discovery(cfg, &new_session_id);
     let resp = ForkSessionResponse::new(SessionId::new(new_session_id.clone()));
     crate::host::requests::session_lifecycle::restore::session_restore_dispatch::identity_response(

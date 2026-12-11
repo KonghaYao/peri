@@ -30,6 +30,12 @@ pub enum ResourceError {
     ReadFailed { server: String, reason: String },
     #[error("MCP 资源读取参数错误: {0}")]
     InvalidParam(String),
+    /// 资源能力未对当前 Agent 开启（关闭或不可继承）。
+    #[error("MCP 资源能力未对当前 Agent 开启: {server}: {uri}")]
+    CapabilityUnavailable { server: String, uri: String },
+    /// URI scheme 不合法（RFC 3986），或含前导/尾随空白 / 控制字符。
+    #[error("MCP 资源 URI 无效: {uri}")]
+    InvalidUri { uri: String },
     /// skill:// 资源内容绑定校验失败（未列入条目 resources / digest 不匹配）。
     /// 语义对齐 SEP-2640：等同发现侧 digest 校验失败，MUST NOT use。
     #[error("MCP 资源完整性校验失败: {server}: {reason}")]
@@ -48,6 +54,8 @@ pub struct McpResourceTool {
     /// session 级 MCP skill 远端注册表（读面完整性校验；空注册表 = 不校验）。
     /// 架构硬约束（issue C 节）：挂 session 装配链，绝不挂 pool/全局。
     registry: Arc<McpSkillRegistry>,
+    /// 当前 Agent 不可读的能力资源 scheme（由能力表 + profile 计算，空 = 不限制）。
+    denied_resource_schemes: Vec<String>,
     cached_description: String,
 }
 
@@ -77,8 +85,22 @@ impl McpResourceTool {
             client_pool,
             registry,
             session_id: None,
+            denied_resource_schemes: Vec::new(),
             cached_description,
         }
+    }
+
+    /// 注入当前 Agent 不可读的能力资源前缀（能力表 + profile 的唯一派生结果）。
+    #[must_use]
+    pub fn with_denied_resource_prefixes(
+        mut self,
+        prefixes: impl IntoIterator<Item = &'static str>,
+    ) -> Self {
+        self.denied_resource_schemes = prefixes
+            .into_iter()
+            .filter_map(|prefix| canonical_uri_scheme(prefix).ok())
+            .collect();
+        self
     }
 
     /// 注入会话 id：读不到其他会话声明的 ACP server 的资源。
@@ -173,6 +195,31 @@ impl McpResourceTool {
     }
 }
 
+/// RFC 3986 scheme 规范化：拒绝空白/控制字符与畸形 scheme，返回 ASCII 小写值。
+///
+/// 资源能力门按 scheme 判定；`KANBAN://`、`kanban:snapshot` 与 `kanban://`
+/// 都归一到同一 scheme。百分号编码、无 `:`、非 alpha 开头等畸形值显式拒绝，
+/// 不落入放行分支。
+fn canonical_uri_scheme(uri: &str) -> Result<String, ()> {
+    if uri.is_empty()
+        || uri.trim() != uri
+        || uri.chars().any(|character| character.is_ascii_control())
+    {
+        return Err(());
+    }
+    let scheme = uri.split_once(':').map(|(scheme, _)| scheme).ok_or(())?;
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(());
+    };
+    if !first.is_ascii_alphabetic()
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return Err(());
+    }
+    Ok(scheme.to_ascii_lowercase())
+}
+
 #[async_trait]
 impl BaseTool for McpResourceTool {
     fn name(&self) -> &str {
@@ -219,7 +266,19 @@ impl BaseTool for McpResourceTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ResourceError::InvalidParam("缺少 uri 参数".into()))?;
 
-        // 2. 获取客户端句柄
+        // 2. 能力关闭 / 继承面：按 RFC 3986 scheme（大小写不敏感）判定，
+        //    不能只做字面前缀匹配。
+        let scheme = canonical_uri_scheme(uri).map_err(|_| ResourceError::InvalidUri {
+            uri: uri.to_string(),
+        })?;
+        if self.denied_resource_schemes.contains(&scheme) {
+            return Err(Box::new(ResourceError::CapabilityUnavailable {
+                server: server_name.to_string(),
+                uri: uri.to_string(),
+            }));
+        }
+
+        // 3. 获取客户端句柄
         let handle = self
             .client_pool
             .client_visible_to(server_name, self.session_id.as_deref())
@@ -228,7 +287,7 @@ impl BaseTool for McpResourceTool {
             })?
             .clone();
 
-        // 3. 检查连接状态
+        // 4. 检查连接状态
         if !matches!(handle.status, ClientStatus::Connected) {
             return Err(Box::new(ResourceError::NotConnected {
                 server: server_name.to_string(),

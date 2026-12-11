@@ -189,6 +189,8 @@ impl RouterTemplate {
         env: &HashMap<String, String>,
         closed: &BTreeSet<String>,
     ) -> Vec<String> {
+        let closed_capabilities =
+            peri_acp_types::builtin_mcp::closed_capability_names(closed.iter().map(String::as_str));
         let configured = env
             .get(BUILTIN_V5_CAPABILITIES_ENV)
             .map(|value| {
@@ -209,7 +211,7 @@ impl RouterTemplate {
             .into_iter()
             .filter(|name| {
                 find_capability(name)
-                    .is_none_or(|capability| !closed.contains(capability.legacy_instance))
+                    .is_none_or(|capability| !closed_capabilities.contains(capability.name))
             })
             .collect()
     }

@@ -23,6 +23,9 @@
 //! 校验实现位于 [`validation`] 子模块，名字归一与执行路由位于 [`naming`] 子模块；
 //! 对外 API 仍经 `v5::*` re-export，调用点不需要感知模块拆分。
 
+use std::collections::BTreeSet;
+
+use crate::meta_harness::ExecutionProfile;
 use crate::tools::ContextRetention;
 
 /// v5 单出口 server 身份：每个会话环境只注入这一个 builtin server。
@@ -84,6 +87,8 @@ pub enum CapabilityStateRoot {
     WorkflowRuntime,
     /// Sandbox 工作区根，由 Sandbox Actor 持有（workspace）。
     SandboxWorkspace,
+    /// 宿主本地 workspace 看板根（`<workspace>/.peri/kanban`，kanban）。
+    WorkspaceBoard,
 }
 
 /// 凭据与状态根声明。
@@ -155,6 +160,18 @@ pub struct CapabilityTool {
     pub completes_on_response: bool,
 }
 
+/// 能力在子 Agent / Workflow 执行面上的继承策略。
+///
+/// 默认能力随子 Agent 与 Workflow 继承；主链独占能力（如 workspace 看板）必须
+/// 显式关闭两路，否则会越过 `ChainSlot` 原有的 main-only 限制。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilityInheritance {
+    /// 是否允许子 Agent 继承。
+    pub subagent: bool,
+    /// 是否允许 Workflow 执行面继承。
+    pub workflow: bool,
+}
+
 /// 一项 builtin 能力声明。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinCapability {
@@ -176,6 +193,20 @@ pub struct BuiltinCapability {
     pub execution: CapabilityExecution,
     /// 凭据与状态根。
     pub state: CapabilityState,
+    /// 子 Agent / Workflow 继承策略。
+    pub inheritance: CapabilityInheritance,
+}
+
+impl BuiltinCapability {
+    /// 该能力是否可在给定执行 profile 下被继承。
+    #[must_use]
+    pub const fn inherited_in(&self, profile: ExecutionProfile) -> bool {
+        match profile {
+            ExecutionProfile::Main => true,
+            ExecutionProfile::Child => self.inheritance.subagent,
+            ExecutionProfile::Workflow { .. } => self.inheritance.workflow,
+        }
+    }
 }
 
 mod naming;
@@ -228,8 +259,9 @@ pub enum CapabilityNameError {
 mod tools;
 
 use tools::{
-    ARTIFACT_CAPABILITY_TOOLS, CRON_CAPABILITY_TOOLS, MONITOR_CAPABILITY_TOOLS,
-    WEB_CAPABILITY_TOOLS, WORKFLOW_CAPABILITY_TOOLS, WORKSPACE_CAPABILITY_TOOLS,
+    ARTIFACT_CAPABILITY_TOOLS, CRON_CAPABILITY_TOOLS, KANBAN_CAPABILITY_TOOLS,
+    MONITOR_CAPABILITY_TOOLS, WEB_CAPABILITY_TOOLS, WORKFLOW_CAPABILITY_TOOLS,
+    WORKSPACE_CAPABILITY_TOOLS,
 };
 
 const NO_RESOURCES: CapabilityResourceSurface = CapabilityResourceSurface {
@@ -279,7 +311,7 @@ macro_rules! declare_builtin_registry {
             pub const fn legacy_policy_key(self) -> &'static str { self.descriptor().legacy_policy_key }
             pub const fn legacy_instance_name(self) -> &'static str { self.descriptor().legacy_instance }
             pub fn from_name(name: &str) -> Option<Self> {
-                Self::ALL.into_iter().find(|id| id.name() == name)
+                Self::ALL.iter().copied().find(|id| id.name() == name)
             }
         }
     }
@@ -340,6 +372,10 @@ declare_builtin_registry! {
             credential_keys: &[],
             state_root: CapabilityStateRoot::SandboxWorkspace,
         },
+        inheritance: CapabilityInheritance {
+            subagent: true,
+            workflow: true,
+        },
     },
     Web {
         name: "web",
@@ -360,6 +396,10 @@ declare_builtin_registry! {
             ],
             state_root: CapabilityStateRoot::Stateless,
         },
+        inheritance: CapabilityInheritance {
+            subagent: true,
+            workflow: true,
+        },
     },
     Artifact {
         name: "artifact",
@@ -374,6 +414,10 @@ declare_builtin_registry! {
             credential_namespace: Some("artifact"),
             credential_keys: &["PERI_ARTIFACTS_URL", "PERI_ARTIFACTS_TOKEN"],
             state_root: CapabilityStateRoot::Stateless,
+        },
+        inheritance: CapabilityInheritance {
+            subagent: true,
+            workflow: true,
         },
     },
     Cron {
@@ -395,6 +439,10 @@ declare_builtin_registry! {
             credential_keys: &[],
             state_root: CapabilityStateRoot::HostScheduler,
         },
+        inheritance: CapabilityInheritance {
+            subagent: true,
+            workflow: true,
+        },
     },
     Monitor {
         name: "monitor",
@@ -414,6 +462,10 @@ declare_builtin_registry! {
             credential_namespace: None,
             credential_keys: &[],
             state_root: CapabilityStateRoot::SessionHostMemory,
+        },
+        inheritance: CapabilityInheritance {
+            subagent: true,
+            workflow: true,
         },
     },
     Workflow {
@@ -447,6 +499,34 @@ declare_builtin_registry! {
             credential_namespace: None,
             credential_keys: &[],
             state_root: CapabilityStateRoot::WorkflowRuntime,
+        },
+        inheritance: CapabilityInheritance {
+            subagent: true,
+            workflow: true,
+        },
+    },
+    Kanban {
+        name: "kanban",
+        legacy_instance: "kanban",
+        legacy_policy_key: "KanbanMiddleware",
+        dependencies: &["workspace"],
+        tools: KANBAN_CAPABILITY_TOOLS,
+        resources: CapabilityResourceSurface {
+            uri_prefixes: &["kanban://"],
+            static_resources: &["kanban://snapshot"],
+            resource_templates: &["kanban://goals/{goalId}"],
+            default_subscriptions: &[],
+        },
+        host_injection: NO_HOST_INJECTION,
+        execution: in_process("host://kanban"),
+        state: CapabilityState {
+            credential_namespace: None,
+            credential_keys: &[],
+            state_root: CapabilityStateRoot::WorkspaceBoard,
+        },
+        inheritance: CapabilityInheritance {
+            subagent: false,
+            workflow: false,
         },
     },
 }
@@ -501,6 +581,40 @@ pub fn legacy_policy_keys() -> impl Iterator<Item = &'static str> + Clone {
     BUILTIN_V5_CAPABILITIES
         .iter()
         .map(|capability| capability.legacy_policy_key)
+}
+
+/// 关闭集的能力身份（依赖传递闭包）。
+///
+/// 输入接受 v5 能力名与迁移期旧关闭键；被依赖能力关闭时，依赖它的能力也进入
+/// 关闭集，直到不动点。这样 `workspace` 关闭时 `kanban` 不会以“依赖缺失”
+/// 让整个 router 启动失败。
+pub fn closed_capability_names<'a>(
+    switches: impl IntoIterator<Item = &'a str>,
+) -> BTreeSet<&'static str> {
+    let mut closed: BTreeSet<&'static str> = switches
+        .into_iter()
+        .filter_map(|switch| capability_of_switch(switch).ok())
+        .map(|capability| capability.name)
+        .collect();
+    loop {
+        let mut changed = false;
+        for capability in BUILTIN_V5_CAPABILITIES {
+            if closed.contains(capability.name) {
+                continue;
+            }
+            if capability
+                .dependencies
+                .iter()
+                .any(|dependency| closed.contains(dependency))
+            {
+                closed.insert(capability.name);
+                changed = true;
+            }
+        }
+        if !changed {
+            return closed;
+        }
+    }
 }
 
 /// 资源 URI → 归属能力（按已声明前缀唯一判定）。

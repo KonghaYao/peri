@@ -125,6 +125,7 @@ fn make_intercept_request<'a>(
         ),
         cwd: "/tmp",
         session_id,
+        request_id: None,
         cancel,
         session_resources: None,
         thread_id: None,
@@ -210,7 +211,7 @@ async fn test_intercept_args_parse_failure_returns_error_feedback() {
     let mock_sink = Arc::new(MockEventSink::new());
     let sink: Arc<dyn EventSink> = Arc::clone(&mock_sink) as Arc<dyn EventSink>;
     let (bg_tx, bg_reg) = make_bg_infra();
-    let req = make_intercept_request(
+    let mut req = make_intercept_request(
         &content,
         &history,
         "test-session",
@@ -220,6 +221,7 @@ async fn test_intercept_args_parse_failure_returns_error_feedback() {
         &bg_reg,
         lookup,
     );
+    req.request_id = Some("req-args-error");
 
     // Act
     let result = crate::session::exec::executor_helpers::intercept_immediate_command(req).await;
@@ -253,6 +255,15 @@ async fn test_intercept_args_parse_failure_returns_error_feedback() {
         mock_sink.push_done_count(),
         1,
         "解析失败路径必须调用 push_done（TRAP 守护）"
+    );
+    assert_eq!(
+        mock_sink
+            .push_done_request_ids
+            .lock()
+            .expect("mock sink push done request ids mutex must remain unpoisoned")
+            .clone(),
+        vec![Some("req-args-error".to_string())],
+        "解析失败路径的 push_done 必须回带发起命令的 request_id"
     );
 }
 

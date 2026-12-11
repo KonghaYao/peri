@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use super::footer::KeepGoingLayout;
+use super::footer_kanban::{KanbanClickTarget, KanbanFooterTargetLine};
 use super::grid::GridSpec;
+use super::selection::WrappedLineInfo;
 use super::vm_cache::VmCacheSlot;
 
 use crate::kit::tui_render_unit::{TuiAssistantBubble, TuiRenderUnit};
@@ -511,6 +513,114 @@ pub(super) fn compute_keepgoing_rect(
         area.x.saturating_add(layout.start_col),
         layout.width,
     ))
+}
+
+/// 看板 footer 某一逻辑行在屏幕上的点击区域。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct KanbanFooterHit {
+    /// 屏幕行范围 [row_start, row_end)。
+    pub(super) row_start: u16,
+    pub(super) row_end: u16,
+    /// 内容列范围 [x_start, x_end)；右侧留白不命中滚动条。
+    pub(super) x_start: u16,
+    pub(super) x_end: u16,
+    pub(super) target: KanbanClickTarget,
+}
+
+/// 看板 footer 热区换算所需的视口事实（一次传入，避免坐标参数散落）。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct KanbanFooterViewport {
+    pub(super) empty: bool,
+    pub(super) area: Option<ratatui_kit::ratatui::layout::Rect>,
+    pub(super) core_total_visual_rows: usize,
+    pub(super) scroll_y: usize,
+    pub(super) viewport_height: u16,
+    pub(super) vis_width: u16,
+    /// 本帧正文 Paragraph 的实际滚动偏移；`core_total == 0` 时热区必须复用它。
+    pub(super) paragraph_scroll_offset: u16,
+}
+
+/// 看板 footer 一帧的命中层：`visible` 是本帧是否实际渲染 footer，
+/// `hits` 是逐行屏幕区域。早退路径整体重置为默认值（隐藏 + 空热区）。
+#[derive(Debug, Default)]
+pub(super) struct KanbanFooterHitLayer {
+    pub(super) visible: bool,
+    pub(super) hits: Vec<KanbanFooterHit>,
+}
+
+/// 取点击目标；footer 本帧不可见时即使残留旧热区也必须放行。
+pub(super) fn kanban_footer_click_target(
+    layer: &KanbanFooterHitLayer,
+    column: u16,
+    row: u16,
+) -> Option<KanbanClickTarget> {
+    if !layer.visible {
+        return None;
+    }
+    kanban_footer_hit_at(&layer.hits, column, row)
+}
+
+/// 把看板逻辑行映射为屏幕命中区域。
+///
+/// 与 `compute_keepgoing_rect` 同源：`footer_map` 给出逻辑行的视觉行范围，
+/// 屏幕行 = area.y + core_total_visual_rows + visual_start - scroll_y。
+/// 只保留与正文视口相交的部分；footer 被滚出视口时返回空集。
+pub(super) fn compute_kanban_footer_hits(
+    targets: &[KanbanFooterTargetLine],
+    footer_map: &[WrappedLineInfo],
+    viewport: KanbanFooterViewport,
+) -> Vec<KanbanFooterHit> {
+    let Some(area) = viewport.area else {
+        return Vec::new();
+    };
+    if viewport.empty
+        || viewport.viewport_height == 0
+        || viewport.vis_width == 0
+        || targets.is_empty()
+    {
+        return Vec::new();
+    }
+    let view_top = i64::from(area.y);
+    let view_bottom = view_top + i64::from(viewport.viewport_height);
+    let x_start = area.x;
+    let x_end = area.x.saturating_add(viewport.vis_width).min(area.right());
+    if x_end <= x_start {
+        return Vec::new();
+    }
+    let footer_top = if viewport.core_total_visual_rows == 0 {
+        // footer 就是 Paragraph 的全部内容，直接复用渲染 offset。
+        view_top - i64::from(viewport.paragraph_scroll_offset)
+    } else {
+        view_top + viewport.core_total_visual_rows as i64 - viewport.scroll_y as i64
+    };
+    targets
+        .iter()
+        .filter_map(|target| {
+            let line = footer_map.get(target.line_index)?;
+            let row_start = (footer_top + line.visual_start as i64).max(view_top);
+            let row_end = (footer_top + line.visual_end as i64).min(view_bottom);
+            (row_start < row_end).then(|| KanbanFooterHit {
+                row_start: row_start as u16,
+                row_end: row_end as u16,
+                x_start,
+                x_end,
+                target: target.target.clone(),
+            })
+        })
+        .collect()
+}
+
+/// 查找鼠标位置命中的看板行；未命中返回 None，事件继续交给滚动/选区。
+pub(super) fn kanban_footer_hit_at(
+    hits: &[KanbanFooterHit],
+    column: u16,
+    row: u16,
+) -> Option<KanbanClickTarget> {
+    hits.iter()
+        .find(|hit| {
+            row >= hit.row_start && row < hit.row_end && column >= hit.x_start && column < hit.x_end
+        })
+        .map(|hit| hit.target.clone())
 }
 
 use crate::kit::atoms::FocusedEntry;

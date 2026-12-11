@@ -207,6 +207,7 @@ pub(super) fn decode_agent_event(event: AcpEvent) -> Option<AcpEventData> {
             continuation_count,
             blocked_reason,
         }),
+        AcpEvent::CoordinatorMode { active } => Some(AcpEventData::CoordinatorMode { active }),
         _ => {
             debug!("kit ACP notifier: AcpEvent variant not yet mapped to AcpEventData, dropping");
             None
@@ -231,5 +232,17 @@ mod tests {
         assert!(matches!(decoded, Some(AcpEventData::ExecutionStarted {
             request_id,
         }) if request_id == "execution"));
+    }
+
+    #[test]
+    fn test_coordinator_mode_decodes_to_footer_state() {
+        let decoded = decode_agent_event(AcpEvent::CoordinatorMode { active: true });
+        assert!(
+            matches!(
+                decoded,
+                Some(AcpEventData::CoordinatorMode { active: true })
+            ),
+            "CoordinatorMode 必须进入 TUI reducer，驱动 footer 切换"
+        );
     }
 }

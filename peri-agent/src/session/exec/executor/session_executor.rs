@@ -285,6 +285,7 @@ pub async fn run_session_loop(ctx: SessionContext, turn: TurnInput) -> PromptRes
         history_payloads: std::borrow::Cow::Borrowed(&history_payloads),
         cwd: &ctx.cwd,
         session_id: &ctx.session_id,
+        request_id: ctx.request_id.as_deref(),
         cancel: &ctx.cancel,
         session_resources: ctx.session_resources.clone(),
         thread_id: ctx.thread_id.clone(),
@@ -348,6 +349,7 @@ pub async fn run_session_loop(ctx: SessionContext, turn: TurnInput) -> PromptRes
                 let filter = crate::session::tool_catalog::ToolFilterPolicy::with_mcp_policy(
                     disabled,
                     Arc::new(|_| true),
+                    peri_acp_types::meta_harness::ExecutionProfile::Main,
                 );
                 let snapshot = catalog.snapshot();
                 plugin_guidance::retain_effective_loaders(

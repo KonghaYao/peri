@@ -300,6 +300,7 @@ pub(crate) async fn handle_new(
     // 一次，发布段消费同一个准备对象。
     let mut prepared =
         super::super::super::prepared::PreparedSessionInputs::prepare_new_deferred(cfg, &cwd)?;
+    prepared.workspace_root = Some(workspace.root.clone());
     prepared.agent_instructions = agent_instructions;
     prepared.session_mcp_servers = session_mcp_setup::session_mcp_servers(params)?;
     prepared.reserved_session_id = reserved_session_id;
@@ -506,6 +507,10 @@ pub(crate) async fn new_session_from_prepared(
         &cwd,
         environment.as_ref().map(|env| env.task_manager()),
     );
+    cfg.session_manager.set_coordinator_beta_enabled(
+        &session_id,
+        crate::session::coordinator_beta_enabled(&frozen_data),
+    );
 
     // Create session-scoped workflow runtime at session/new (GAP-05: inject frozen data)。
     // P5：关闭集命中 workflow 时不创建运行时、不绑定、不启动消费者（实例也不会 spawn）。
@@ -650,6 +655,12 @@ pub(crate) async fn after_new_response(
         cfg.stdio_command_filter,
     )
     .await;
+    // 会话建立后立即对齐 Coordinator 模式：beta 开启的会话默认激活，事件先于
+    // 任何 turn；TUI 在会话边界复位后据此重新点亮 footer/标签。
+    if let Some(mode) = cfg.session_manager.coordinator_mode_for(session_id) {
+        notify::send_coordinator_mode_event(transport, session_id, &peri_caps, mode.is_active())
+            .await;
+    }
     prewarm_session_mcp_discovery(cfg, session_id);
 }
 
@@ -812,6 +823,7 @@ pub(crate) async fn handle_fork(
         cwd,
         fork_source.frozen.as_str(),
     )?;
+    prepared.workspace_root = Some(workspace.root.clone());
     prepared.session_mcp_servers = session_mcp_setup::session_mcp_servers(params)?;
     let frozen_data = prepared
         .frozen
@@ -861,6 +873,10 @@ pub(crate) async fn handle_fork(
         &new_session_id,
         cwd,
         environment.as_ref().map(|env| env.task_manager()),
+    );
+    cfg.session_manager.set_coordinator_beta_enabled(
+        &new_session_id,
+        crate::session::coordinator_beta_enabled(&frozen_data),
     );
     let caps = cfg.session_manager.ensure_session_caps(&new_session_id);
     // P5：关闭集命中 workflow 时不创建运行时、不绑定、不启动消费者（实例也不会 spawn）。
@@ -952,6 +968,11 @@ pub(crate) async fn handle_fork(
         cfg.stdio_command_filter,
     )
     .await;
+    // 会话边界会清空 TUI 的 footer 开关；发布后立即对齐当前模式。
+    if let Some(mode) = cfg.session_manager.coordinator_mode_for(&new_session_id) {
+        notify::send_coordinator_mode_event(transport, &new_session_id, &caps, mode.is_active())
+            .await;
+    }
     prewarm_session_mcp_discovery(cfg, &new_session_id);
     let resp = ForkSessionResponse::new(SessionId::new(new_session_id.clone()));
     restore::identity_response(

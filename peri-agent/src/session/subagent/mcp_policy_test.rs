@@ -353,8 +353,11 @@ fn closed_builtin_does_not_shadow_allowed_remote_in_catalog_generations() {
         generation: 1,
         tools: vec![closed.clone(), remote.clone()],
     });
-    let filter =
-        ToolFilterPolicy::with_mcp_policy(["web".into()].into_iter().collect(), child_filter(true));
+    let filter = ToolFilterPolicy::with_mcp_policy(
+        ["web".into()].into_iter().collect(),
+        child_filter(true),
+        peri_acp_types::meta_harness::ExecutionProfile::Child,
+    );
     let catalog = SessionToolCatalog::with_filter(Default::default(), Some(source.clone()), filter);
     assert!(Arc::ptr_eq(
         &catalog.snapshot().tools["WebSearch"].tool,
@@ -390,8 +393,11 @@ fn startup_merge_ignores_closed_candidates_and_preserves_allowed_same_name() {
         server: Some("remote"),
         builtin: None,
     });
-    let filter =
-        ToolFilterPolicy::with_mcp_policy(["web".into()].into_iter().collect(), child_filter(true));
+    let filter = ToolFilterPolicy::with_mcp_policy(
+        ["web".into()].into_iter().collect(),
+        child_filter(true),
+        peri_acp_types::meta_harness::ExecutionProfile::Child,
+    );
     let catalog = SessionToolCatalog::with_filter(
         [("WebSearch".into(), closed.clone())].into_iter().collect(),
         None,

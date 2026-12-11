@@ -18,13 +18,14 @@ pub(crate) use transcript::{TRANSCRIPT_PUBLICATION, TranscriptPublication};
 
 use super::mcp;
 
+use crate::kit::kanban_snapshot::KanbanPanelState;
 use crate::kit::tui_render_unit::{FoldKey, FoldState, TuiRenderUnit};
 use crate::kit::workflow_snapshot::WorkflowSnapshot;
 use chrono::{DateTime, Utc};
 
 use ratatui_kit::prelude::{Atom as AtomStatic, AtomState};
 use ratatui_kit::ratatui::layout::Rect;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -486,6 +487,33 @@ pub static MEMORY_LIST: AtomStatic<Vec<MemoryEntry>> = AtomStatic::new(Vec::new)
 pub static TODO_ITEMS: AtomStatic<Vec<crate::kit::message_area::TodoItem>> =
     AtomStatic::new(Vec::new);
 
+/// 当前会话是否开启 Coordinator 模式（由 `coordinator-v1` beta flag 决定）。
+///
+/// 由 `peri/agent_event` 的 CoordinatorMode 投影写入；会话边界重置为 false。
+/// 激活时 MessageArea footer 用工作区看板摘要占用原 todo 行并驱动快照轮询，
+/// 状态栏 Row1 在权限模式段后显示轻量标签。
+pub static COORDINATOR_ACTIVE: AtomStatic<bool> = AtomStatic::new(|| false);
+
+/// Coordinator footer 的快照变更信号，仅在看板投影变化且 footer 活跃时递增。
+///
+/// MessageArea 订阅本 atom 而不是 `KANBAN_PANEL`：面板打开但 Coordinator 未激活时，
+/// 2s 快照不应触发消息区重渲染。
+pub static KANBAN_FOOTER_REVISION: AtomStatic<u64> = AtomStatic::new(|| 0);
+
+/// 被用户折叠任务列表的 goal id 集合；空集表示任务列表默认展开。
+///
+/// footer 是摘要，goal 行点击后只保留目标标题，避免长任务列表挤占预算。
+/// 会话内记忆，会话边界清空；不持久化，也不进入看板数据。
+pub static KANBAN_FOOTER_COLLAPSED_GOALS: AtomStatic<HashSet<String>> =
+    AtomStatic::new(HashSet::new);
+
+/// 被用户展开验收子项的 task id 集合；空集表示子项默认折叠。
+///
+/// 验收项常长于任务标题，默认折叠；点击 task 行后展开。会话内记忆，
+/// 会话边界清空；不持久化，也不进入看板数据。
+pub static KANBAN_FOOTER_EXPANDED_TASKS: AtomStatic<HashSet<String>> =
+    AtomStatic::new(HashSet::new);
+
 pub static OPEN_PANELS: AtomStatic<Vec<PanelKind>> = AtomStatic::new(Vec::new);
 pub static ACTIVE_PANEL: AtomStatic<Option<PanelKind>> = AtomStatic::new(|| None);
 /// §6.7 subagent 详情 pane 的选中 agent id——焦点在 `TuiSubAgentGroup` 上按
@@ -729,6 +757,8 @@ pub static ACP_CLIENT_HANDLE: OnceLock<std::sync::Arc<crate::acp_client::client:
 /// LcRegistry 本体存于 thread_local!（FluentBundle !Send，无法进 static）。
 pub static LANG_VERSION: AtomStatic<u64> = AtomStatic::new(|| 0);
 pub static WORKFLOW_SNAPSHOT: AtomStatic<Option<WorkflowSnapshot>> = AtomStatic::new(|| None);
+/// 工作区 Kanban 只读投影；`Loading` 是面板打开/会话切换后的初始值。
+pub static KANBAN_PANEL: AtomStatic<KanbanPanelState> = AtomStatic::new(KanbanPanelState::default);
 
 /// ACP 服务器下发的可用 slash 命令投影列表（含 skills）。
 /// 由 kit notifier 在收到 `SessionUpdate::AvailableCommandsUpdate` 后写入：

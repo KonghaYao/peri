@@ -89,6 +89,7 @@ composer-submitting = Submitting…
 statusbar-permission-accept-edit = Accept Edit
 statusbar-permission-auto = Auto Mode
 statusbar-permission-bypass = Bypass
+statusbar-coordinator = Coordinator
 statusbar-copied =  { $count } chars copied
 statusbar-no-agent = None
 statusbar-bg-indicator = [BG: { $count }]
@@ -838,6 +839,27 @@ genui-action-failed = gen-ui action failed: { $error }
 genui-partial-state-unsupported = gen-ui: state actions are disabled while the block is still streaming.
 msg-tip-prefix =   ⎿  Tip: 
 msg-todo-available =  (available)
+
+# ---- Coordinator footer (kanban summary replaces todo rows) ----
+footer-kanban-loading = Loading workspace board…
+footer-kanban-empty = No goals on this workspace board
+footer-kanban-empty-hint = Create one with the Kanban tool in coordinator mode
+footer-kanban-disabled = Kanban is disabled for this session
+footer-kanban-error = Board unavailable: { $message }
+footer-kanban-goal = { $title }
+footer-kanban-task = { $title }
+footer-kanban-more = { $count ->
+    [one] … { $count } item not shown
+   *[other] … { $count } items not shown
+}
+footer-kanban-counts = { $goals ->
+    [one] 1 goal
+   *[other] { $goals } goals
+} · { $tasks ->
+    [one] 1 task
+   *[other] { $tasks } tasks
+} · { $running } running
+footer-kanban-click-hint = click rows to toggle
 
 # ---- @image lines (image-p0-p1-spec §4 T4) ----
 # 用户气泡 `@image <path>` 行的 meta 行文案；$name 为文件名（hover 时为绝对路径），
@@ -1679,3 +1701,24 @@ mermaid-open-scope = Group { $label } · { $count } statements confirmed
 mermaid-unsupported = Diagram is not drawn inline: { $reason }. Source is in the diagram view.
 mermaid-open-diagram = View diagram
 mermaid-detail-copied = Diagram source copied.
+
+# ---- Kanban panel ----
+
+panel-title-kanban = Kanban
+panel-desc-kanban = Workspace goal board
+panel-kanban-loading = Loading workspace board…
+panel-kanban-empty = No goals on this workspace board
+panel-kanban-empty-hint = Create one with the Kanban tool in coordinator mode
+panel-kanban-disabled = Kanban is disabled for this session
+panel-kanban-disabled-hint = Enable coordinator-v1 and start a new session
+panel-kanban-error = Board unavailable: { $message }
+panel-kanban-error-path =   at { $path }
+panel-kanban-goal-header = { $title }  [{ $status } · { $priority } · { $updated }]
+panel-kanban-task-header = { $title }  [{ $status } · { $priority }]
+panel-kanban-task-meta = id { $id } · assignee { $assignee } · depends { $depends } · attempts { $attempts }
+panel-kanban-task-blocked = blocked by { $blocked }
+panel-kanban-task-stale = stale dispatch reference
+panel-kanban-item = { $mark } { $text }
+panel-kanban-decode-error = Invalid board snapshot: { $message }
+panel-kanban-no-client = ACP client unavailable
+panel-kanban-no-session = No active session

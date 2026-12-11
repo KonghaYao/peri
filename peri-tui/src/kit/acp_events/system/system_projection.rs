@@ -287,6 +287,25 @@ pub(in super::super) fn handle_command_feedback(state: &mut BridgeState, fb: &Tu
     }
 }
 
+pub(in super::super) fn handle_coordinator_mode(active: bool) {
+    // 模式状态是 footer 的唯一开关：未激活时 todo 路径完全不变，也不启动轮询。
+    crate::kit::atoms::COORDINATOR_ACTIVE.set(active);
+    if active {
+        match crate::kit::atoms::ACP_CLIENT_HANDLE.get().cloned() {
+            Some(client) => crate::kit::kanban_snapshot::ensure_poller(client),
+            None => crate::kit::kanban_snapshot::set_panel_state(
+                crate::kit::kanban_snapshot::KanbanPanelState::Error {
+                    message: i18n::tr("panel-kanban-no-client"),
+                    path: None,
+                },
+            ),
+        }
+    } else {
+        // 面板仍打开时保留轮询；footer 和面板都关闭才真正停止。
+        crate::kit::kanban_snapshot::stop_poller_if_idle();
+    }
+}
+
 pub(in super::super) fn handle_prediction(p: &Prediction) {
     let mut summary = None;
     let mut text = p.text.clone();

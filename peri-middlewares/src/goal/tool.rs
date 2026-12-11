@@ -22,3 +22,6 @@ mod tests;
 #[path = "tool/goal_tool.rs"]
 mod goal_tool;
 pub use goal_tool::GoalTool;
+
+/// 模型可见的 Goal 工具名；Coordinator 白名单与本工具共用同一字面量。
+pub const GOAL_TOOL_NAME: &str = "goal";

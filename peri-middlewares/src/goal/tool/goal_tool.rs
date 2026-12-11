@@ -325,7 +325,7 @@ impl BaseTool for GoalTool {
     }
 
     fn name(&self) -> &str {
-        "goal"
+        super::GOAL_TOOL_NAME
     }
 
     fn description(&self) -> &str {

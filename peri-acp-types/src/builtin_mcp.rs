@@ -89,8 +89,8 @@ pub fn is_reserved_instance_name(name: &str) -> bool {
 pub use v5::{
     capability, capability_of_legacy_instance, capability_of_legacy_policy_key,
     capability_of_original_tool, capability_of_resource_uri, capability_of_switch, capability_tool,
-    is_reserved_server_name, is_v5_server_name, legacy_policy_keys, BUILTIN_V5_CAPABILITIES,
-    BUILTIN_V5_CAPABILITIES_ENV, BUILTIN_V5_SERVER_NAME,
+    closed_capability_names, is_reserved_server_name, is_v5_server_name, legacy_policy_keys,
+    BUILTIN_V5_CAPABILITIES, BUILTIN_V5_CAPABILITIES_ENV, BUILTIN_V5_SERVER_NAME,
 };
 
 /// 名字是否为 builtin server（迁移期六实例或 v5 单出口 `peri`）。

@@ -77,6 +77,11 @@ impl PreparedConfiguration {
 pub(crate) struct PreparedSessionInputs {
     /// 规范化后的执行目录。
     pub(crate) cwd: String,
+    /// 宿主解析的 workspace root（kanban 看板根）；由各准入路径在 resolve 后填入。
+    pub(crate) workspace_root: Option<PathBuf>,
+    /// 部署以 bare 语义启动：kanban 在冻结期关闭（会话 cfg 不携带
+    /// `workspace_assembly`，必须在准备输入定格）。
+    pub(crate) workspace_bare: bool,
     /// Frozen from the deployment host before P4 switches to the session-local cfg.
     deployment_capabilities: HostCapabilities,
     /// 从同一 `ConfigSource` 读出并合并一次的配置视图。
@@ -204,7 +209,14 @@ impl PreparedSessionInputs {
                     .and_then(|server| server.workspace_path.as_deref())
             })
             .unwrap_or(&self.cwd);
-        let deployment_closed = self.deployment_capabilities.frozen_closures();
+        let mut deployment_closed = self.deployment_capabilities.frozen_closures();
+        // 远端 / Vault / bare 没有宿主本地 workspace root：冻结期关闭 kanban，
+        // 与 MCP 装配期的同一判定一致，防止 beta 开启时暴露不可执行的看板。
+        if self.workspace_bare
+            || super::workspace::workspace_is_remote(host, &self.session_mcp_servers)
+        {
+            deployment_closed.insert(crate::session::KANBAN_CAPABILITY.to_string());
+        }
         // beta flag 投影：从本次选中的配置来源（快照）派生一次，随冻结载体传播
         // ——此后本会话（含 SubAgent）只消费该冻结值，执行路径不重读配置；生效项与
         // 来源层的装配诊断在会话环境装配点记录（`host/workspace.rs`）。
@@ -266,6 +278,11 @@ impl PreparedSessionInputs {
             Self::discover_plugins(host, cwd, frozen.as_ref(), configuration.config.as_ref())?;
         Ok(Self {
             cwd: cwd.to_owned(),
+            workspace_root: None,
+            workspace_bare: host
+                .workspace_assembly
+                .as_ref()
+                .is_some_and(|source| source.bare),
             deployment_capabilities: host
                 .workspace_assembly
                 .as_ref()

@@ -120,6 +120,11 @@ fn declared_direct_tools_is_derived_from_registry() {
                 7,
                 "workspace 的 7 个本地工具必须全部 declared direct（AW3-03）"
             ),
+            "kanban" => assert_eq!(
+                declared,
+                vec!["Kanban"],
+                "kanban 的看板工具必须在首个请求直连"
+            ),
             // wave 2：cron 零 direct —— `system_mcp_tools` 恒为空集（A5）。
             // monitor 六个工具同形（全部 deferred；其中两个 host-only）。
             // wave 5：workflow 四项同形（模型面 `mcp__workflow__*` 一律 deferred）。
@@ -232,10 +237,10 @@ fn builtin_prompt_declaration_matches_registry() {
                 // wave 2：cron 冻结 `None`（A4：声明段零变化）。
                 // monitor 六个工具同形（无 `BaseTool::prompt_declaration()` 文本）。
                 // wave 5：workflow 四项同形（无 `BaseTool::prompt_declaration()` 文本）。
-                "cron" | "monitor" | "workflow" => {
+                "cron" | "monitor" | "workflow" | "kanban" => {
                     assert_eq!(
                         template, None,
-                        "实例 {} 的工具 {} 必须无声明模板（cron / monitor / workflow）",
+                        "实例 {} 的工具 {} 必须无声明模板（cron / monitor / workflow / kanban）",
                         instance.name, tool.original_name
                     );
                     assert_eq!(
@@ -280,19 +285,26 @@ fn closed_instances_maps_capability_switches() {
     );
 
     // v5 能力名是开关身份；旧 `*Middleware` 键是确定性映射 adapter。
+    // 关闭集含依赖传递闭包（workspace 关闭时 kanban 同步关闭）。
     for capability in peri_acp_types::builtin_mcp::BUILTIN_V5_CAPABILITIES.iter() {
+        let expected: BTreeSet<String> =
+            peri_acp_types::builtin_mcp::closed_capability_names([capability.name])
+                .into_iter()
+                .filter_map(peri_acp_types::builtin_mcp::capability)
+                .map(|closed| closed.legacy_instance.to_string())
+                .collect();
         let by_capability: HashSet<String> = HashSet::from([capability.name.to_string()]);
         assert_eq!(
             super::closed_instances(&by_capability),
-            BTreeSet::from([capability.legacy_instance.to_string()]),
-            "{} 必须关闭对应实例",
+            expected,
+            "{} 必须关闭自身与依赖它的能力",
             capability.name
         );
         let by_legacy_key: HashSet<String> =
             HashSet::from([capability.legacy_policy_key.to_string()]);
         assert_eq!(
             super::closed_instances(&by_legacy_key),
-            BTreeSet::from([capability.legacy_instance.to_string()]),
+            expected,
             "{} 必须映射到 {}（旧键不能 silent no-op）",
             capability.legacy_policy_key,
             capability.name

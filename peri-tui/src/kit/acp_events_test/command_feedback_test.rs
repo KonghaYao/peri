@@ -91,3 +91,26 @@ fn test_command_feedback_injects_system_note() {
 }
 
 use crate::kit::atoms::{VIEW_MODELS, ViewModelsSnapshot};
+
+/// Coordinator 模式事件必须写入 footer 开关 atom；关闭后回到 todo 路径。
+#[test]
+#[serial]
+fn coordinator_mode_event_drives_footer_atom() {
+    use crate::kit::atoms::{COORDINATOR_ACTIVE, KANBAN_PANEL};
+
+    let old_coordinator = COORDINATOR_ACTIVE.get();
+    let old_kanban = KANBAN_PANEL.state().read().clone();
+    let mut state = super::make_fold_test_state();
+
+    super::dispatch_for_bridge(&mut state, &AcpEventData::CoordinatorMode { active: true });
+    assert!(COORDINATOR_ACTIVE.get(), "激活事件必须打开 footer 看板开关");
+
+    super::dispatch_for_bridge(&mut state, &AcpEventData::CoordinatorMode { active: false });
+    assert!(
+        !COORDINATOR_ACTIVE.get(),
+        "关闭事件必须恢复 todo footer 路径"
+    );
+
+    COORDINATOR_ACTIVE.set(old_coordinator);
+    *KANBAN_PANEL.state().write() = old_kanban;
+}

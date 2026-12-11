@@ -163,6 +163,7 @@ fn make_intercept_request<'a>(
         ),
         cwd: "/tmp",
         session_id,
+        request_id: None,
         cancel,
         session_resources: None,
         thread_id: None,
@@ -618,6 +619,77 @@ async fn test_intercept_compact_command_calls_push_done() {
         1,
         "Immediate 命令拦截后必须调用 push_done（TRAP: TUI 永久 loading）"
     );
+}
+
+// ── intercept_immediate_command: request_id 回带（TUI 精确关闭 loading）────
+
+/// 命令 Done 回带发起它的 request_id：TUI 才能按 id 关闭对应 loading。
+#[tokio::test]
+async fn test_intercept_command_done_carries_request_id() {
+    // Arrange
+    let content = MessageContent::text("/compact");
+    let history: Vec<BaseMessage> = vec![];
+    let cancel = AgentCancellationToken::new();
+    let mock_sink = Arc::new(MockEventSink::new());
+    let sink: Arc<dyn EventSink> = Arc::clone(&mock_sink) as Arc<dyn EventSink>;
+    let (bg_tx, bg_reg) = make_bg_infra();
+    let mut req = make_intercept_request(
+        &content,
+        &history,
+        "test-session",
+        &cancel,
+        &sink,
+        &bg_tx,
+        &bg_reg,
+        immediate_lookup(),
+    );
+    req.request_id = Some("req-command-1");
+
+    // Act
+    let result = crate::session::exec::executor_helpers::intercept_immediate_command(req).await;
+
+    // Assert：Handled 且 push_done 原样回带 request_id
+    assert!(matches!(result, InterceptOutcome::Handled(_)));
+    let request_ids = mock_sink
+        .push_done_request_ids
+        .lock()
+        .expect("self push done request ids mutex must remain unpoisoned throughout the test")
+        .clone();
+    assert_eq!(request_ids, vec![Some("req-command-1".to_string())]);
+}
+
+/// 请求没有 request_id 时不得伪造：命令 Done 仍输出 None，TUI 走代际兜底。
+#[tokio::test]
+async fn test_intercept_command_done_without_request_id_stays_none() {
+    // Arrange
+    let content = MessageContent::text("/compact");
+    let history: Vec<BaseMessage> = vec![];
+    let cancel = AgentCancellationToken::new();
+    let mock_sink = Arc::new(MockEventSink::new());
+    let sink: Arc<dyn EventSink> = Arc::clone(&mock_sink) as Arc<dyn EventSink>;
+    let (bg_tx, bg_reg) = make_bg_infra();
+    let req = make_intercept_request(
+        &content,
+        &history,
+        "test-session",
+        &cancel,
+        &sink,
+        &bg_tx,
+        &bg_reg,
+        immediate_lookup(),
+    );
+
+    // Act
+    let result = crate::session::exec::executor_helpers::intercept_immediate_command(req).await;
+
+    // Assert
+    assert!(matches!(result, InterceptOutcome::Handled(_)));
+    let request_ids = mock_sink
+        .push_done_request_ids
+        .lock()
+        .expect("self push done request ids mutex must remain unpoisoned throughout the test")
+        .clone();
+    assert_eq!(request_ids, vec![None]);
 }
 
 /// 未拦截路径不应调用 push_done（push_done 由后续 pump 负责）

@@ -225,12 +225,15 @@ async fn builtin_instances_expose_frozen_effective_names_on_first_model_request(
 
     let sink = Arc::new(MockEventSink::new());
     let model = Arc::new(WireScriptedModel::new(vec![]));
-    let result = mcp_v4_wire_fixture::run_wire_prompt(
+    let result = mcp_v4_wire_fixture::run_wire_prompt_with_frozen(
         harness
             .session_context("mcp-v4-builtin-first-request")
             .await,
         &sink,
         &model,
+        // 默认 `coordinator-v1` 关闭：夹具绕过 host frozen 构建，需显式复刻
+        // `apply_kanban_flag_policy` 的默认关闭集，保持迁移前 19 工具基线。
+        Some(frozen_with_disabled(&["kanban", "CoordinatorMiddleware"])),
     )
     .await;
 

@@ -141,6 +141,7 @@ where
         cancel,
         broker,
         permission_mode: Arc::clone(&cfg.permission_mode),
+        coordinator_mode: Arc::new(peri_acp_types::coordinator::CoordinatorMode::new(false)),
         model_name: provider.model_name().to_string(),
         provider_name: provider.display_name().to_string(),
         auxiliary_model: None,

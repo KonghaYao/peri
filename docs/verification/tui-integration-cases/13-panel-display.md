@@ -70,8 +70,8 @@
 ## P1 补充场景
 
 1. **P1-12 全部面板均可打开与返回**
-   1. 准备问答、子任务、后台 shell 与 Goal 夹具，再依次打开常规设置和资源面板。
-   2. 通过各自实际入口打开 Threads、AskUser、SubAgentDetail、ShellDetail、Goal、MermaidDiagram 等详情。
+   1. 准备问答、子任务、后台 shell、Goal 与 Kanban 夹具，再依次打开常规设置和资源面板。
+   2. 通过各自实际入口打开 Threads、AskUser、SubAgentDetail、ShellDetail、Goal、MermaidDiagram、Kanban 等详情。
    3. 逐个核对标题、空态、滚动与关闭后焦点；无白屏、明显裁切或旧面板残影。
 2. **P1-13 设置类面板窄屏可编辑**
    1. 在窄屏中打开 Model、Login、Config 和 Theme，浏览长名称及多行描述。
@@ -103,3 +103,7 @@
    1. 打开 Status、Memory、Goal 与 Threads，记录当前会话和工作目录。
    2. 切换会话并刷新面板，比较标题、数值与详情。
    3. 核对会话相关值随会话变化，宿主配置仍标明宿主来源；无值时不显示旧数据。
+5. **P1-27 Kanban 面板只读投影与状态**
+   1. 开启 `coordinator-v1`，用 Kanban 工具创建一个 goal、两个有依赖的 task 和验收 item；需要 stale 夹具时，按 tool 测试的构造保留 running 但缺 `executor_task_id`/`child_thread_id` 的 task。输入 `/kanban` 打开面板。
+   2. 核对 goal → task → item 三层、状态、依赖/阻塞、attempts 与 stale 标记；改变一个可见字段后等待 2s 轮询，再改变一次并等待下一轮，分别核对两次更新。
+   3. 切换会话核对旧看板清除；关闭 flag 后新建会话再打开面板核对 disabled；把 goal 文件改坏核对 error 与路径，修复后等待 2s 轮询核对自动恢复，且不显示 task 正文。

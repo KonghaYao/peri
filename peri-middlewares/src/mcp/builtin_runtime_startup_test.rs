@@ -421,7 +421,11 @@ async fn closure_matrix_four_faces_on_real_builtin_pool() {
         }
 
         // 面③：`open_builtin_bridges`（parent_tools 与 workflow builtin_tools 的共同 helper）。
-        let parent_face = super::tool_names(&super::open_builtin_bridges(&pool, &disabled));
+        let parent_face = super::tool_names(&super::open_builtin_bridges(
+            &pool,
+            &disabled,
+            peri_acp_types::meta_harness::ExecutionProfile::Main,
+        ));
         assert_eq!(
             super::sorted(parent_face.clone()),
             expected_open_direct,
@@ -433,12 +437,38 @@ async fn closure_matrix_four_faces_on_real_builtin_pool() {
             super::default_workflow_middleware_factory_with_pool(Some(Arc::clone(&pool)))
                 .build_tools(&cwd, &disabled, None, None);
         let workflow_names = super::tool_names(&workflow);
-        for name in &expected_open_direct {
-            assert!(
-                workflow_names.contains(name),
-                "[{disabled_list:?}] 面④ workflow agent 工具列表必须含 {name}: {workflow_names:?}"
-            );
-        }
+        let expected_workflow_direct: Vec<String> = super::sorted(
+            open_instances
+                .iter()
+                .filter(|instance| {
+                    peri_acp_types::builtin_mcp::capability(instance.name).is_some_and(
+                        |capability| {
+                            capability.inherited_in(
+                                peri_acp_types::meta_harness::ExecutionProfile::Workflow {
+                                    broker: false,
+                                    permission_mode: false,
+                                },
+                            )
+                        },
+                    )
+                })
+                .flat_map(|instance| super::declared_direct_effective_names(instance))
+                .collect(),
+        );
+        let all_direct: std::collections::HashSet<String> = BUILTIN_MCP_INSTANCES
+            .iter()
+            .flat_map(super::declared_direct_effective_names)
+            .collect();
+        let workflow_builtin_names: Vec<String> = workflow_names
+            .iter()
+            .filter(|name| all_direct.contains(*name))
+            .cloned()
+            .collect();
+        assert_eq!(
+            super::sorted(workflow_builtin_names),
+            expected_workflow_direct,
+            "[{disabled_list:?}] 面④ workflow 工具面必须按 inheritance 过滤"
+        );
         {
             let closed_builtin_instances = BUILTIN_MCP_INSTANCES
                 .iter()
@@ -618,7 +648,11 @@ async fn closing_web_keeps_artifact_capability_and_real_call() {
     // 为 `None` 只是「可见但退化」（AW3-11），不改变工具面——所以期望集合是「未关闭实例
     // 声明的全部 direct」，由注册表派生（与 `closure_matrix_four_faces_on_real_builtin_pool`
     // 面③同口径），不在此处第二份硬编码实例名。
-    let bridges = super::open_builtin_bridges(&pool, &disabled);
+    let bridges = super::open_builtin_bridges(
+        &pool,
+        &disabled,
+        peri_acp_types::meta_harness::ExecutionProfile::Main,
+    );
     let bridge_names = super::tool_names(&bridges);
     // 关闭集**只**作用于被点名实例：web 的工具一个不留（对**实际**产出断言，不只看期望）。
     for tool in &web_tools {

@@ -452,7 +452,8 @@ impl EventSink for TransportEventSink {
             debug!(session_id = %session_id, "EventSink: sending agent_event_done");
             let mut payload = json!({ "sessionId": session_id, "stopReason": stop_reason });
             // requestId 为可选字段：有则回带（TUI stale TurnInterrupted 配对），
-            // 无则省略（缺失路径如 continuation/Immediate 命令/stdio 不携带）。
+            // 无则省略（无 request 绑定的路径）。Immediate 命令与 continuation
+            // 均携带本轮 wire id。
             if let Some(rid) = request_id {
                 payload["requestId"] = json!(rid);
             }

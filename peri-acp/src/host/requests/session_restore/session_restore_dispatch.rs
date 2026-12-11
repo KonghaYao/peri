@@ -217,6 +217,7 @@ pub(super) async fn prepare_existing_with_context(
             Some(adoption) => adoption.prepared,
             None => PreparedSessionInputs::prepare_restore(cfg, &cwd, &persisted)?,
         };
+        prepared.workspace_root = Some(workspace.root.clone());
         prepared.session_mcp_servers = effective_servers;
         let frozen = prepared
             .frozen
@@ -240,6 +241,14 @@ pub(super) async fn prepare_existing_with_context(
             id,
             &cwd,
             environment.as_ref().map(|env| env.task_manager()),
+        );
+        local.session_manager.set_coordinator_beta_enabled(
+            id,
+            crate::session::coordinator_beta_enabled(
+                frozen
+                    .as_ref()
+                    .expect("restored frozen snapshot is present before session publication"),
+            ),
         );
         local.session_manager.ensure_session_caps(id);
         // W4b（F4）：workflow middleware 的构造点后移到**会话登记之后**——
@@ -733,6 +742,16 @@ pub(crate) async fn handle_load(
         cfg.stdio_command_filter,
     )
     .await;
+    // 进程内/测试入口与生产 load 保持同一 attach 语义：宿主仍激活时补发模式。
+    if let Some(mode) = cfg.session_manager.coordinator_mode_for(req_session_id) {
+        notify::send_coordinator_mode_event(
+            transport,
+            req_session_id,
+            &session_caps,
+            mode.is_active(),
+        )
+        .await;
+    }
     // 与 session/new 同构（决策 B 扩展）：恢复会话同样预热 MCP skill
     // 发现——stdio 宿主 session/load 后无需等首 turn before_agent
     // 装配即有 mcp 命令（广播首发无 mcp 条目属预期，发现完成经注册表
@@ -783,6 +802,10 @@ pub(crate) async fn handle_resume(
         cfg.stdio_command_filter,
     )
     .await;
+    if let Some(mode) = cfg.session_manager.coordinator_mode_for(req_session_id) {
+        notify::send_coordinator_mode_event(transport, req_session_id, &caps, mode.is_active())
+            .await;
+    }
     super::super::prewarm_session_mcp_discovery(cfg, req_session_id);
 
     let resp = ResumeSessionResponse::new();

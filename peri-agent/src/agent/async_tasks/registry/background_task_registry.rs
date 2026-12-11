@@ -587,6 +587,16 @@ impl BackgroundTaskRegistry {
             .count()
     }
 
+    /// 排除某类后的运行中任务数；在单次加锁内完成，避免两次计数之间的竞态。
+    #[must_use]
+    pub fn active_count_excluding(&self, kind: BgTaskKind) -> usize {
+        self.tasks
+            .lock()
+            .values()
+            .filter(|t| projection::is_active_status(&t.status) && t.kind != kind)
+            .count()
+    }
+
     pub(in crate::agent::async_tasks) async fn send_subagent_message(
         &self,
         thread_id: &str,

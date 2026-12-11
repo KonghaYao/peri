@@ -88,6 +88,7 @@ composer-submitting = 正在提交…
 statusbar-permission-accept-edit = Accept Edit
 statusbar-permission-auto = Auto Mode
 statusbar-permission-bypass = Bypass
+statusbar-coordinator = Coordinator
 statusbar-copied = 已复制 { $count } 个字符
 statusbar-no-agent = 无
 statusbar-bg-indicator = [BG: { $count }]
@@ -838,6 +839,18 @@ genui-action-failed = gen-ui 动作失败：{ $error }
 genui-partial-state-unsupported = gen-ui：块仍在流式生成，状态操作暂不可用。
 msg-tip-prefix =   ⎿  提示: 
 msg-todo-available =  (可开始)
+
+# ---- Coordinator footer（看板摘要占用原 todo 行）----
+footer-kanban-loading = 正在加载工作区看板…
+footer-kanban-empty = 当前工作区看板没有目标
+footer-kanban-empty-hint = 在 coordinator 模式下用 Kanban 工具创建目标
+footer-kanban-disabled = 当前会话未启用 Kanban
+footer-kanban-error = 看板不可用：{ $message }
+footer-kanban-goal = { $title }
+footer-kanban-task = { $title }
+footer-kanban-more = … 还有 { $count } 项未显示
+footer-kanban-counts = { $goals } 个目标 · { $tasks } 个任务 · { $running } 个进行中
+footer-kanban-click-hint = 点击行展开/收起
 
 # ---- @image 行（image-p0-p1-spec §4 T4）----
 # 用户气泡 `@image <path>` 行的 meta 行文案；$name 为文件名（hover 时为绝对路径），
@@ -1674,3 +1687,24 @@ mermaid-open-scope = 分组 { $label } · 已确认 { $count } 条语句
 mermaid-unsupported = 图未内联绘制：{ $reason }。源码可在图详情查看。
 mermaid-open-diagram = 查看图
 mermaid-detail-copied = 已复制图源码。
+
+# ---- Kanban 面板 ----
+
+panel-title-kanban = 看板
+panel-desc-kanban = 工作区目标看板
+panel-kanban-loading = 正在加载工作区看板…
+panel-kanban-empty = 当前工作区看板没有目标
+panel-kanban-empty-hint = 在 coordinator 模式下用 Kanban 工具创建目标
+panel-kanban-disabled = 当前会话未启用 Kanban
+panel-kanban-disabled-hint = 启用 coordinator-v1 后新建会话
+panel-kanban-error = 看板不可用：{ $message }
+panel-kanban-error-path =   位置 { $path }
+panel-kanban-goal-header = { $title }  [{ $status } · { $priority } · { $updated }]
+panel-kanban-task-header = { $title }  [{ $status } · { $priority }]
+panel-kanban-task-meta = id { $id } · 执行者 { $assignee } · 依赖 { $depends } · 尝试 { $attempts }
+panel-kanban-task-blocked = 阻塞于 { $blocked }
+panel-kanban-task-stale = 分派引用已失效
+panel-kanban-item = { $mark } { $text }
+panel-kanban-decode-error = 看板快照格式错误：{ $message }
+panel-kanban-no-client = ACP 客户端不可用
+panel-kanban-no-session = 当前没有活跃会话

@@ -184,7 +184,8 @@ pub async fn execute_command(
         std::sync::Arc::clone(event_sink),
         cancel_token.clone(),
         // 扩展依赖接口注册表（本步空表；旧字段迁移归消费方适配任务，
-        // 迁移前以 deps/dep::<T>() 形态按接口注入）。
+        // 迁移前以 deps/dep::<T>() 形态按接口注入）。RPC 路径无会话级运行时
+        // 依赖时，handler 必须显式失败，不伪造无会话状态。
         peri_acp_types::command::DependencyBag::new(),
     );
     // L5：compact 配置由装配点预填（env overrides 每轮重新应用）

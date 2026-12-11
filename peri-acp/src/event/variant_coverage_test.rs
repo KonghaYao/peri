@@ -35,6 +35,7 @@ fn test_all_executor_event_variants_mapped() {
         "UserInputDelivered",
         "TurnCommitted",
         "StateSnapshotMeta",
+        "CoordinatorMode",
         "TurnSuspended",
         "LlmCallStart",
         "LlmRequestPayload",

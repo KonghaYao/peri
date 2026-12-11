@@ -210,7 +210,9 @@ async fn test_build_frozen_data_applies_meta_harness_state() {
         ("05_using_tools", true),
         ("web", false),
     ]));
-    let provider = LlmProvider::from_config(&peri_config).unwrap();
+    // 显式选择 fixture profile：`from_config` 会读 ambient MODEL_PROVIDER/MODEL_TYPE，
+    // 环境变量只设一半时解析返回 None，unwrap 会在断言前 panic。
+    let provider = LlmProvider::from_config_for_alias(&peri_config, "sonnet").unwrap();
     let config = Arc::new(peri_config);
     let mgr = SessionManager::new(
         session_resources,
@@ -299,7 +301,7 @@ async fn test_frozen_data_does_not_reread_meta_docs() {
         ..Default::default()
     };
     peri_config.config.meta_harness = Some(mh_cfg(&[("01_intro", true)]));
-    let provider = LlmProvider::from_config(&peri_config).unwrap();
+    let provider = LlmProvider::from_config_for_alias(&peri_config, "sonnet").unwrap();
     let config = Arc::new(peri_config);
     let mgr = SessionManager::new(
         session_resources,
@@ -378,4 +380,143 @@ fn legacy_switches_freeze_to_their_owner_and_conflicts_only_narrow() {
             );
         }
     }
+}
+
+/// `coordinator-v1` 冻结策略：开启时 Todo 下线、Kanban/Coordinator 上链；关闭时反之。
+/// 同一份冻结值还必须能被会话发布点投影到 `CoordinatorMode.beta_enabled` 与激活态。
+#[tokio::test]
+async fn kanban_beta_flag_freezes_middleware_switches() {
+    use peri_acp_types::beta_flags::{BetaFlagOrigin, BetaFlagValue, BetaFlags, COORDINATOR_V1};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cwd = tmp.path().to_str().unwrap().to_string();
+    let session_resources =
+        peri_agent::resources::open_session_resources_with(Some(tmp.path().join("threads.db")))
+            .await
+            .unwrap();
+    let mut peri_config = PeriConfig::default();
+    peri_config.config.active_alias = "sonnet".to_string();
+    peri_config.config.providers = vec![crate::session::tests::make_provider_config("a", "gpt-4o")];
+    peri_config.config.profiles = Profiles {
+        sonnet: ProfileConfig {
+            provider: "a".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let provider = LlmProvider::from_config_for_alias(&peri_config, "sonnet").unwrap();
+    let config = Arc::new(peri_config);
+    let mgr = SessionManager::new(
+        session_resources,
+        provider,
+        Arc::clone(&config),
+        SharedPermissionMode::new(PermissionMode::Bypass),
+        None,
+        None,
+        None,
+        None,
+        Arc::new(peri_middlewares::host_ports::AgentCatalogProvider::new()),
+        Vec::new(),
+    );
+
+    let flags = |enabled: bool| {
+        BetaFlags::from_values([(
+            COORDINATOR_V1.to_string(),
+            BetaFlagValue {
+                enabled,
+                origin: BetaFlagOrigin::Global,
+            },
+        )])
+    };
+    let build = |enabled: bool| {
+        mgr.build_frozen_data_with_deployment_closure(
+            &config,
+            &cwd,
+            None,
+            &flags(enabled),
+            HashMap::new(),
+            &[],
+            &Default::default(),
+            &Default::default(),
+        )
+    };
+
+    let off = build(false);
+    let disabled = &off.meta_harness().disabled_middlewares;
+    assert!(disabled.contains("kanban"), "{disabled:?}");
+    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
+    assert!(!disabled.contains("TodoMiddleware"), "{disabled:?}");
+    assert!(!crate::session::coordinator_beta_enabled(&off));
+
+    let on = build(true);
+    let disabled = &on.meta_harness().disabled_middlewares;
+    assert!(!disabled.contains("kanban"), "{disabled:?}");
+    assert!(!disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
+    assert!(disabled.contains("TodoMiddleware"), "{disabled:?}");
+    assert!(crate::session::coordinator_beta_enabled(&on));
+
+    // MetaHarness 显式关闭优先：flag 开启也不得把 Coordinator 拉回链上，
+    // 且命令面必须同步关闭（不允许“命令可用但中间件不在链上”）。
+    let mut explicit_config = (*config).clone();
+    explicit_config.config.meta_harness = Some(mh_cfg(&[("CoordinatorMiddleware", false)]));
+    let explicit_config = Arc::new(explicit_config);
+    let explicitly_closed = mgr.build_frozen_data_with_deployment_closure(
+        &explicit_config,
+        &cwd,
+        None,
+        &flags(true),
+        HashMap::new(),
+        &[],
+        &Default::default(),
+        &Default::default(),
+    );
+    let disabled = &explicitly_closed.meta_harness().disabled_middlewares;
+    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
+    assert!(!disabled.contains("kanban"), "{disabled:?}");
+    assert!(disabled.contains("TodoMiddleware"), "{disabled:?}");
+    let beta = crate::session::coordinator_beta_enabled(&explicitly_closed);
+    assert!(!beta, "显式关闭的槽位必须让模式不激活");
+
+    // flag 开启但 kanban 被显式关闭：保留 Todo，关闭 Coordinator。
+    let mut kanban_closed_config = (*config).clone();
+    kanban_closed_config.config.meta_harness = Some(mh_cfg(&[("kanban", false)]));
+    let kanban_closed_config = Arc::new(kanban_closed_config);
+    let kanban_closed = mgr.build_frozen_data_with_deployment_closure(
+        &kanban_closed_config,
+        &cwd,
+        None,
+        &flags(true),
+        HashMap::new(),
+        &[],
+        &Default::default(),
+        &Default::default(),
+    );
+    let disabled = &kanban_closed.meta_harness().disabled_middlewares;
+    assert!(disabled.contains("kanban"), "{disabled:?}");
+    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
+    assert!(!disabled.contains("TodoMiddleware"), "{disabled:?}");
+    assert!(
+        !crate::session::kanban_capability_enabled(&kanban_closed),
+        "显式关闭的 kanban 不得可用"
+    );
+    assert!(!crate::session::coordinator_beta_enabled(&kanban_closed));
+
+    // 会话发布点：beta 值同时写入可用性与激活态；没有用户命令开关。
+    let mode_for = |session_id: &str, enabled: bool| {
+        mgr.ensure_session(session_id, &cwd);
+        mgr.set_coordinator_beta_enabled(session_id, enabled);
+        mgr.coordinator_mode_for(session_id)
+            .expect("会话已登记，模式句柄应存在")
+    };
+
+    let enabled_mode = mode_for(
+        "coordinator-beta-enabled",
+        crate::session::coordinator_beta_enabled(&on),
+    );
+    assert!(enabled_mode.beta_enabled());
+    assert!(enabled_mode.is_active(), "beta 开启即默认激活");
+
+    let closed_mode = mode_for("coordinator-beta-closed", beta);
+    assert!(!closed_mode.beta_enabled());
+    assert!(!closed_mode.is_active(), "beta 关闭时不得激活");
 }

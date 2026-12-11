@@ -111,7 +111,7 @@ fn builtin_capability_closure_matrix_covers_all_faces() {
             .direct
     };
 
-    for (closed_tools, policy_keys) in &cases {
+    for (_closed_tools, policy_keys) in &cases {
         let disabled: std::collections::HashSet<String> =
             policy_keys.iter().map(|key| key.to_string()).collect();
         assert!(!disabled.is_empty(), "关闭输入必须映射到至少一个策略键");
@@ -130,12 +130,23 @@ fn builtin_capability_closure_matrix_covers_all_faces() {
             .into_iter()
             .map(|tool| (tool.name().to_string(), tool.is_direct()))
             .collect();
+        // 依赖传递闭包：关闭 workspace 时 kanban 同步关闭。
+        let closed_names =
+            peri_acp_types::builtin_mcp::closed_capability_names(policy_keys.iter().copied());
+        let effective_closed_tools: Vec<&str> = all_declarations
+            .iter()
+            .filter(|declaration| {
+                peri_acp_types::builtin_mcp::capability_of_original_tool(declaration.original_name)
+                    .is_some_and(|(capability, _)| closed_names.contains(capability.name))
+            })
+            .map(|declaration| declaration.legacy_name)
+            .collect();
         let survivors: Vec<&str> = all_builtin
             .iter()
             .copied()
-            .filter(|tool| !closed_tools.contains(tool))
+            .filter(|tool| !effective_closed_tools.contains(tool))
             .collect();
-        for tool in closed_tools {
+        for tool in &effective_closed_tools {
             assert!(
                 !collected.iter().any(|(name, _)| name == tool),
                 "[{policy_keys:?}] 关闭后能力面①/②不得含 {tool}: {collected:?}"
@@ -161,8 +172,23 @@ fn builtin_capability_closure_matrix_covers_all_faces() {
         // `is_direct()` 的 bridge，因为 deferred 工具在这两条链上都没有 ToolSearch
         // 可发现，注入它们只会变成模型看不见的注册项。因此按声明表 `direct` 双向
         // 分流——`direct: true` 必须在场，`direct: false` 必须缺席。
+        let child_inherited = |tool: &str| {
+            all_declarations
+                .iter()
+                .find(|declaration| declaration.legacy_name == tool)
+                .and_then(|declaration| {
+                    peri_acp_types::builtin_mcp::capability_of_original_tool(
+                        declaration.original_name,
+                    )
+                    .map(|(capability, _)| capability)
+                })
+                .is_some_and(|capability| {
+                    capability.inherited_in(peri_acp_types::meta_harness::ExecutionProfile::Child)
+                })
+        };
         let direct_only_faces: Vec<(&str, bool)> = survivors
             .iter()
+            .filter(|tool| child_inherited(tool))
             .map(|tool| (*tool, declared_direct(tool)))
             .collect();
 
@@ -174,7 +200,7 @@ fn builtin_capability_closure_matrix_covers_all_faces() {
             .unwrap_or_else(|_| panic!("装配产物必须可还原为 SubAgentMiddleware"));
         let parent_tool = subagent.build_tool("/tmp/contract-test");
         let parent_names: Vec<&str> = parent_tool.parent_tools.iter().map(|t| t.name()).collect();
-        for tool in closed_tools {
+        for tool in &effective_closed_tools {
             assert!(
                 !parent_names.contains(tool),
                 "[{policy_keys:?}] parent_tools（面③）不得含 {tool}: {parent_names:?}"
@@ -202,14 +228,33 @@ fn builtin_capability_closure_matrix_covers_all_faces() {
         ))
         .build_tools("/tmp/contract-test", &disabled, None, None);
         let workflow_names: Vec<&str> = workflow_tools.iter().map(|t| t.name()).collect();
-        for tool in closed_tools {
+        let workflow_inherited = |tool: &str| {
+            all_declarations
+                .iter()
+                .find(|declaration| declaration.legacy_name == tool)
+                .and_then(|declaration| {
+                    peri_acp_types::builtin_mcp::capability_of_original_tool(
+                        declaration.original_name,
+                    )
+                    .map(|(capability, _)| capability)
+                })
+                .is_some_and(|capability| {
+                    capability.inherited_in(
+                        peri_acp_types::meta_harness::ExecutionProfile::Workflow {
+                            broker: false,
+                            permission_mode: false,
+                        },
+                    )
+                })
+        };
+        for tool in &effective_closed_tools {
             assert!(
                 !workflow_names.contains(tool),
                 "[{policy_keys:?}] workflow agent 工具列表（面④）不得含 {tool}: {workflow_names:?}"
             );
         }
         for (tool, direct) in &direct_only_faces {
-            if *direct {
+            if *direct && workflow_inherited(tool) {
                 assert!(
                     workflow_names.contains(tool),
                     "[{policy_keys:?}] workflow agent 工具列表（面④）应保留 direct 工具 {tool}: {workflow_names:?}"
@@ -217,9 +262,7 @@ fn builtin_capability_closure_matrix_covers_all_faces() {
             } else {
                 assert!(
                     !workflow_names.contains(tool),
-                    "[{policy_keys:?}] workflow agent 工具列表（面④）不得含 deferred 工具 {tool}：\
-                     deferred 工具不进 direct-only 面（`open_builtin_bridges` 只保留 direct；\
-                     这两条链没有 ToolSearch 可发现，注入即模型看不见的注册项）: {workflow_names:?}"
+                    "[{policy_keys:?}] workflow agent 工具列表（面④）不得含 deferred 或非继承工具 {tool}: {workflow_names:?}"
                 );
             }
         }
@@ -465,6 +508,11 @@ fn meta_harness_disabled_parent_tools_filtered() {
     let tool = subagent.build_tool("/tmp/contract-test");
     let declared: Vec<(&str, bool)> = peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES
         .iter()
+        .filter(|instance| {
+            peri_acp_types::builtin_mcp::capability(instance.name).is_some_and(|capability| {
+                capability.inherited_in(peri_acp_types::meta_harness::ExecutionProfile::Child)
+            })
+        })
         .flat_map(|instance| instance.tools.iter())
         .map(|declaration| (declaration.legacy_name, declaration.direct))
         .collect();

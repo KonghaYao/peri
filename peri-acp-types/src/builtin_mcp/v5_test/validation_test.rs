@@ -132,6 +132,7 @@ fn user_defined_peri_and_migration_names_are_reserved() {
         "cron",
         "monitor",
         "workflow",
+        "kanban",
     ] {
         assert!(is_reserved_server_name(name), "{name} 必须是保留名");
         assert_eq!(
@@ -362,6 +363,13 @@ fn host_injection_and_resources_are_frozen() {
         .resources
         .static_resources
         .contains(&"workflow://runs"));
+    let kanban = capability("kanban").unwrap();
+    assert_eq!(kanban.resources.static_resources, &["kanban://snapshot"]);
+    assert_eq!(
+        kanban.resources.resource_templates,
+        &["kanban://goals/{goalId}"]
+    );
+    assert_eq!(kanban.dependencies, &["workspace"]);
 
     let mut prefixes = HashSet::new();
     for capability in BUILTIN_V5_CAPABILITIES {
@@ -432,6 +440,12 @@ fn execution_binding_and_state_roots_are_frozen() {
         capability("workflow").unwrap().state.state_root,
         CapabilityStateRoot::WorkflowRuntime
     );
+    let kanban = capability("kanban").unwrap();
+    assert_eq!(
+        kanban.execution.binding,
+        CapabilityExecutionBinding::InProcess
+    );
+    assert_eq!(kanban.state.state_root, CapabilityStateRoot::WorkspaceBoard);
 }
 
 #[test]
@@ -471,6 +485,14 @@ fn resource_ownership_is_unique() {
     assert_eq!(
         capability_of_resource_uri("workflow://runs/abc").map(|capability| capability.name),
         Ok("workflow")
+    );
+    assert_eq!(
+        capability_of_resource_uri("kanban://snapshot").map(|capability| capability.name),
+        Ok("kanban")
+    );
+    assert_eq!(
+        capability_of_resource_uri("kanban://goals/goal-1").map(|capability| capability.name),
+        Ok("kanban")
     );
     assert_eq!(
         capability_of_resource_uri("unknown://x"),

@@ -288,7 +288,7 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
             }
             _ => return Err(FrozenSnapshotError::UnsupportedVersion(version)),
         };
-    let meta_harness = peri_acp_types::meta_harness::MetaHarnessState {
+    let mut meta_harness = peri_acp_types::meta_harness::MetaHarnessState {
         section_overrides: data
             .meta_harness
             .section_overrides
@@ -304,6 +304,29 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
         session_title_enabled: data.meta_harness.session_title_enabled,
         prediction_enabled: data.meta_harness.prediction_enabled,
     };
+    let beta_flags = peri_acp_types::beta_flags::BetaFlags::from_values(
+        data.beta_flags.overrides.into_iter().map(|(id, value)| {
+            (
+                id,
+                peri_acp_types::beta_flags::BetaFlagValue {
+                    enabled: value.enabled,
+                    origin: match value.origin {
+                        BetaFlagOriginSnapshotV1::Global => {
+                            peri_acp_types::beta_flags::BetaFlagOrigin::Global
+                        }
+                        BetaFlagOriginSnapshotV1::Workspace => {
+                            peri_acp_types::beta_flags::BetaFlagOrigin::Workspace
+                        }
+                    },
+                },
+            )
+        }),
+    );
+    // 恢复必须像新建一样按**持久化的** flag 重放默认装配策略：PR 之前的快照既没有
+    // `coordinator-v1` 覆盖也没有对应关闭项，若原样恢复会让关闭态同时启用 kanban 能力与
+    // Todo。旧 blob 的 `kanban-v1` 由 `BetaFlags::from_values` 归一化为新键；新旧同时
+    // 存在时新键胜出。策略只插入关闭项，因此显式关闭仍然优先；不读取当轮 settings。
+    super::frozen::apply_kanban_flag_policy(&mut meta_harness, &beta_flags);
     // D5：旧快照的覆盖总预算只诊断、不改写（返回值与正文逐字保持）。
     crate::prompt::section_validation::log_override_budget_audit(&meta_harness);
     let frozen = peri_agent::session::FrozenContext {
@@ -319,24 +342,7 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
         meta_harness,
         // 旧 blob 缺该键（`#[serde(default)]`）→ 空投影：历史会话保持「全部按 false」，
         // 不按当前配置重建。
-        beta_flags: peri_acp_types::beta_flags::BetaFlags::from_values(
-            data.beta_flags.overrides.into_iter().map(|(id, value)| {
-                (
-                    id,
-                    peri_acp_types::beta_flags::BetaFlagValue {
-                        enabled: value.enabled,
-                        origin: match value.origin {
-                            BetaFlagOriginSnapshotV1::Global => {
-                                peri_acp_types::beta_flags::BetaFlagOrigin::Global
-                            }
-                            BetaFlagOriginSnapshotV1::Workspace => {
-                                peri_acp_types::beta_flags::BetaFlagOrigin::Workspace
-                            }
-                        },
-                    },
-                )
-            }),
-        ),
+        beta_flags,
         builtin_assembly_mode: mode,
         // 旧 blob 缺该键（`#[serde(default)]`）→ None = unavailable；不重探
         // 本地环境冒充历史快照（H3 旧数据策略）。

@@ -430,6 +430,7 @@ pub(super) async fn make_session_context(session_id: &str) -> SessionContext {
         cancel: AgentCancellationToken::new(),
         broker: Arc::new(NoopBroker),
         permission_mode: SharedPermissionMode::new(PermissionMode::Bypass),
+        coordinator_mode: Arc::new(peri_acp_types::coordinator::CoordinatorMode::new(false)),
         session_access: None,
         session_resources: Some(resources),
         thread_id: Some(session_id.into()),

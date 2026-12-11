@@ -104,6 +104,9 @@ impl SessionManager {
                 .unwrap_or_default(),
             model_alias: self.inner.peri_config.config.active_alias.clone(),
             permission_mode: SharedPermissionMode::new(PermissionMode::AutoMode),
+            // 冻结 flag 在会话发布时写入（frozen -> set_coordinator_beta_enabled），
+            // 同一发布点按 beta 值激活模式；未发布前保守关闭。
+            coordinator_mode: Arc::new(peri_acp_types::coordinator::CoordinatorMode::new(false)),
             active_agents: HashMap::new(),
             goal_state: crate::session::goal_state::GoalState::with_recovery(
                 Arc::new(peri_acp_types::goal::InMemoryGoalStore::new()),

@@ -153,6 +153,8 @@ impl AcpChild {
                     .map(|shutdown| Box::new(shutdown) as Box<dyn SessionStoreShutdownPort>),
                 cwd: cwd.clone(),
                 bare: false,
+                workspace_root: None,
+                workspace_remote: false,
                 // 普通沙箱服务冷代理可以延迟发现；Vault 必须探测已启动的当前 run。
                 lazy_workspace: !dedicated,
                 drive_cron_tick: false,

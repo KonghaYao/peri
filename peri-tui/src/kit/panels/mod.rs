@@ -32,6 +32,7 @@ pub mod cron;
 pub mod goal;
 pub mod history_detail;
 pub mod hooks;
+pub mod kanban;
 pub mod login;
 pub mod mcp;
 pub mod memory;

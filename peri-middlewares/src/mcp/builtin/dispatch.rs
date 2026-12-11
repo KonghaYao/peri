@@ -47,6 +47,7 @@ use rmcp::ServerHandler;
 use super::context::BuiltinInstanceContext;
 use peri_mcp_artifact::ArtifactMcpServer;
 use peri_mcp_cron::CronMcpServer;
+use peri_mcp_kanban::KanbanMcpServer;
 use peri_mcp_monitor::MonitorMcpServer;
 use peri_mcp_web::WebMcpServer;
 use peri_mcp_workflow::WorkflowMcpServer;
@@ -63,6 +64,7 @@ pub(crate) enum BuiltinServerHandler {
     Web(WebMcpServer),
     Artifact(ArtifactMcpServer),
     Cron(CronMcpServer),
+    Kanban(KanbanMcpServer),
     Monitor(MonitorMcpServer),
     Workspace(WorkspaceMcpServer),
     Workflow(WorkflowMcpServer),
@@ -76,6 +78,7 @@ impl ServerHandler for BuiltinServerHandler {
             Self::Web(server) => server.get_info(),
             Self::Artifact(server) => server.get_info(),
             Self::Cron(server) => server.get_info(),
+            Self::Kanban(server) => server.get_info(),
             Self::Monitor(server) => server.get_info(),
             Self::Workspace(server) => server.get_info(),
             Self::Workflow(server) => server.get_info(),
@@ -91,6 +94,7 @@ impl ServerHandler for BuiltinServerHandler {
             Self::Web(server) => server.list_tools(request, context).await,
             Self::Artifact(server) => server.list_tools(request, context).await,
             Self::Cron(server) => server.list_tools(request, context).await,
+            Self::Kanban(server) => server.list_tools(request, context).await,
             Self::Monitor(server) => server.list_tools(request, context).await,
             Self::Workspace(server) => server.list_tools(request, context).await,
             Self::Workflow(server) => server.list_tools(request, context).await,
@@ -106,6 +110,7 @@ impl ServerHandler for BuiltinServerHandler {
             Self::Web(server) => server.call_tool(request, context).await,
             Self::Artifact(server) => server.call_tool(request, context).await,
             Self::Cron(server) => server.call_tool(request, context).await,
+            Self::Kanban(server) => server.call_tool(request, context).await,
             Self::Monitor(server) => server.call_tool(request, context).await,
             Self::Workspace(server) => server.call_tool(request, context).await,
             Self::Workflow(server) => server.call_tool(request, context).await,
@@ -129,6 +134,7 @@ impl ServerHandler for BuiltinServerHandler {
         match self {
             Self::Web(server) => server.list_resources(request, context).await,
             Self::Cron(server) => server.list_resources(request, context).await,
+            Self::Kanban(server) => server.list_resources(request, context).await,
             Self::Workspace(server) => server.list_resources(request, context).await,
             Self::Workflow(server) => server.list_resources(request, context).await,
             _ => Ok(ListResourcesResult::default()),
@@ -141,6 +147,7 @@ impl ServerHandler for BuiltinServerHandler {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
         match self {
+            Self::Kanban(server) => server.list_resource_templates(request, context).await,
             Self::Workspace(server) => server.list_resource_templates(request, context).await,
             Self::Workflow(server) => server.list_resource_templates(request, context).await,
             _ => Ok(ListResourceTemplatesResult::default()),
@@ -155,6 +162,7 @@ impl ServerHandler for BuiltinServerHandler {
         match self {
             Self::Web(server) => server.read_resource(request, context).await,
             Self::Cron(server) => server.read_resource(request, context).await,
+            Self::Kanban(server) => server.read_resource(request, context).await,
             Self::Workspace(server) => server.read_resource(request, context).await,
             Self::Workflow(server) => server.read_resource(request, context).await,
             _ => Err(McpError::method_not_found::<
@@ -322,6 +330,9 @@ pub(crate) fn builtin_server_handler_with_env(
         "cron" => ctx.cron.as_ref().map(|cron| {
             BuiltinServerHandler::Cron(CronMcpServer::new(Arc::clone(&cron.scheduler)))
         }),
+        "kanban" => Some(BuiltinServerHandler::Kanban(KanbanMcpServer::new(
+            ctx.workspace_root.clone(),
+        ))),
         "monitor" => Some(BuiltinServerHandler::Monitor(MonitorMcpServer::new(
             ctx.cwd.clone(),
         ))),

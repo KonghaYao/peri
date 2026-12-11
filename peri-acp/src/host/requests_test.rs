@@ -684,6 +684,9 @@ mod skill_resources;
 #[path = "requests_cron_test.rs"]
 mod cron_tests;
 
+#[path = "requests/kanban_endpoint_test.rs"]
+mod kanban_endpoint_tests;
+
 fn seed_plugin_ecc(home: &Path) {
     let claude_dir = home.join(".claude");
     let plugin_dir = claude_dir.join("plugins").join("ecc");

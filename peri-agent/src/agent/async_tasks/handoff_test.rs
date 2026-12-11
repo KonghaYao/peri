@@ -61,25 +61,49 @@ fn task_set() -> Vec<PendingHandoffTask> {
 }
 
 fn handoff(tasks: Vec<PendingHandoffTask>, waited_ms: u64) -> PendingHandoff {
-    PendingHandoff {
-        tasks,
-        waited: Duration::from_millis(waited_ms),
-    }
+    PendingHandoff::bounded_wait(tasks, Duration::from_millis(waited_ms))
+}
+
+fn detached_handoff(tasks: Vec<PendingHandoffTask>) -> PendingHandoff {
+    PendingHandoff::detached_agent(tasks)
 }
 
 fn canonical_payload(tasks: &[PendingHandoffTask]) -> Vec<u8> {
+    canonical_payload_for(
+        tasks,
+        crate::agent::async_tasks::handoff::HandoffReason::BoundedWait,
+    )
+}
+
+fn canonical_payload_for(
+    tasks: &[PendingHandoffTask],
+    reason: crate::agent::async_tasks::handoff::HandoffReason,
+) -> Vec<u8> {
     let normalized = crate::agent::async_tasks::handoff::normalized_pending_tasks(tasks);
     crate::agent::async_tasks::handoff::canonical_handoff_payload(
-        &crate::agent::async_tasks::handoff::handoff_reminder(&normalized)
+        &crate::agent::async_tasks::handoff::handoff_reminder(&normalized, reason)
             .expect("canonical reminder"),
     )
     .expect("canonical payload")
 }
 
 fn delivery_id_for(tasks: &[PendingHandoffTask], thread: &str) -> MessageId {
+    delivery_id_for_reason(
+        tasks,
+        thread,
+        crate::agent::async_tasks::handoff::HandoffReason::BoundedWait,
+    )
+}
+
+fn delivery_id_for_reason(
+    tasks: &[PendingHandoffTask],
+    thread: &str,
+    reason: crate::agent::async_tasks::handoff::HandoffReason,
+) -> MessageId {
     crate::agent::async_tasks::handoff::handoff_delivery_id(
         &thread.to_owned(),
-        &canonical_payload(tasks),
+        reason.kind(),
+        &canonical_payload_for(tasks, reason),
     )
 }
 
@@ -185,6 +209,49 @@ fn test_bounded_wait_expires_once_after_the_bound() {
     assert!(!wait.take_due(), "交接到期只报告一次");
 }
 
+// coordinator 只排除 detach 的 Agent；Shell/Workflow/MCP 与非 coordinator 会话
+// 继续参与有界等待。
+#[test]
+fn test_coordinator_turn_wait_ignores_only_detached_agents() {
+    use crate::agent::async_tasks::handoff::turn_waits_for_background;
+    use peri_acp_types::tasks::{BgTaskRegistration, TaskManager as _};
+
+    fn register(manager: &crate::agent::async_tasks::TaskManager, task_id: &str, kind: BgTaskKind) {
+        manager
+            .register(BgTaskRegistration {
+                task_id: task_id.into(),
+                kind,
+                summary: "turn wait fixture".into(),
+                pid: None,
+                kill: Some(Box::new(|| {})),
+            })
+            .expect("the register fixture result is required for this assertion");
+    }
+
+    let manager = crate::agent::async_tasks::TaskManager::new();
+    assert!(!turn_waits_for_background(&manager, true, false));
+    register(&manager, "agent", BgTaskKind::Agent);
+    assert!(
+        !turn_waits_for_background(&manager, true, false),
+        "coordinator 的 Agent-only 活动不得让 turn 等待"
+    );
+    assert!(
+        turn_waits_for_background(&manager, false, false),
+        "非 coordinator 会话保持原等待语义"
+    );
+    register(&manager, "shell", BgTaskKind::Shell);
+    assert!(
+        turn_waits_for_background(&manager, true, false),
+        "Agent 之外仍有未结算任务时不得退出等待"
+    );
+
+    let empty = crate::agent::async_tasks::TaskManager::new();
+    assert!(
+        turn_waits_for_background(&empty, true, true),
+        "MCP 活动独立于任务类别，仍须等待"
+    );
+}
+
 // 关键路径：任务结算后等待窗口复位，不会被上一轮的历史时长提前触发交接。
 #[test]
 fn test_bounded_wait_resets_when_work_settles() {
@@ -200,8 +267,11 @@ fn test_bounded_wait_resets_when_work_settles() {
 #[test]
 fn test_handoff_reminder_records_pending_tasks_and_scope_owner() {
     let tasks = vec![task("mcp-aaa", Some("root-a")), task("bg-bbb", None)];
-    let reminder = crate::agent::async_tasks::handoff::handoff_reminder(&tasks)
-        .expect("the handoff reminder fixture result is required for this assertion");
+    let reminder = crate::agent::async_tasks::handoff::handoff_reminder(
+        &tasks,
+        crate::agent::async_tasks::handoff::HandoffReason::BoundedWait,
+    )
+    .expect("the handoff reminder fixture result is required for this assertion");
     let body = &reminder.as_reminder().body;
     assert!(body.starts_with("pending: 2"), "{body}");
     assert!(body.contains("mcp-aaa"), "{body}");
@@ -220,6 +290,50 @@ fn test_handoff_reminder_records_pending_tasks_and_scope_owner() {
         "等待时长是本次观测值，必须留在 tracing，不能进入稳定身份的 canonical 载荷"
     );
     assert_eq!(metadata["tasks"][0]["task_id"], "mcp-aaa");
+}
+
+// detach 语义：正常 coordinator 退出使用 Info 级记录，文案不得声称 bounded wait；
+// 同一集合的 detach 身份稳定，且与 bounded-wait 身份隔离。
+#[test]
+fn test_detached_agent_reminder_is_info_and_not_a_bounded_wait_failure() {
+    use crate::agent::async_tasks::handoff::{HandoffReason, DETACHED_AGENT_REMINDER_KIND};
+
+    let tasks = task_set();
+    let reminder =
+        crate::agent::async_tasks::handoff::handoff_reminder(&tasks, HandoffReason::DetachedAgent)
+            .expect("the detached handoff reminder fixture result is required for this assertion");
+    let reminder = reminder.as_reminder();
+    assert_eq!(reminder.kind, DETACHED_AGENT_REMINDER_KIND);
+    assert_eq!(reminder.severity, ReminderSeverity::Info);
+    assert_eq!(reminder.delivery, ReminderDelivery::Required);
+    assert_eq!(
+        reminder.audiences.0,
+        vec![ReminderAudience::Model, ReminderAudience::Tui]
+    );
+    assert!(reminder.body.starts_with("pending: 2"), "{}", reminder.body);
+    assert!(reminder.body.contains("still running"), "{}", reminder.body);
+    assert!(
+        !reminder.body.contains("bounded wait"),
+        "detach 文案不得声称 bounded wait: {}",
+        reminder.body
+    );
+    assert_eq!(
+        reminder.summary.as_deref(),
+        Some("detached agents still running: pending 2")
+    );
+    assert_eq!(reminder.metadata["reason"], "coordinator_detached");
+
+    let detached_first = delivery_id_for_reason(&tasks, "root-a", HandoffReason::DetachedAgent);
+    let detached_again = delivery_id_for_reason(&tasks, "root-a", HandoffReason::DetachedAgent);
+    assert_eq!(
+        detached_first, detached_again,
+        "同一集合 detach 身份必须稳定"
+    );
+    assert_ne!(
+        detached_first,
+        delivery_id_for(&tasks, "root-a"),
+        "detach 与 bounded-wait 身份必须隔离"
+    );
 }
 
 // 身份闭合：同集合换序收敛；kind / owner_identity / 目标 thread 的真实变化必须改变身份。
@@ -355,6 +469,48 @@ async fn test_repeated_handoff_converges_in_the_local_store() {
         None,
         "canonical 载荷不得携带本次等待时长"
     );
+}
+
+// detach 记录同样按 delivery ID 幂等：重复退出只留一条 Info 级记录。
+#[tokio::test]
+async fn test_detached_handoff_is_written_once_and_keeps_info_severity() {
+    let fixture = TestSession::open().await;
+    let thread_id = fixture.thread_id();
+    let handle = session_handle(fixture.resources(), &thread_id);
+    let tasks = task_set();
+
+    let first = crate::agent::async_tasks::handoff::write_pending_handoff(
+        &handle,
+        &detached_handoff(tasks.clone()),
+    )
+    .await
+    .expect("第一次 detach 交接必须成功");
+    let second = crate::agent::async_tasks::handoff::write_pending_handoff(
+        &handle,
+        &detached_handoff(tasks),
+    )
+    .await
+    .expect("同一集合的第二次 detach 交接不得失败");
+    assert_eq!(first, second, "同一 pending 集合必须收敛到同一投递 ID");
+    let HandoffCommit::Committed(delivery_id) = first else {
+        panic!("存在未结任务时必须写成交接");
+    };
+
+    let snapshot = fixture
+        .resources()
+        .load_session_snapshot(&fixture.thread_id())
+        .await
+        .expect("the load session snapshot fixture result is required for this assertion");
+    let reminders = reminder_payloads(&snapshot.payloads);
+    assert_eq!(reminders.len(), 1, "重复 detach 交接不得新增第二条记录");
+    assert_eq!(reminders[0].0, delivery_id);
+    let reminder = reminders[0].1.as_reminder();
+    assert_eq!(
+        reminder.kind,
+        crate::agent::async_tasks::handoff::DETACHED_AGENT_REMINDER_KIND
+    );
+    assert_eq!(reminder.severity, ReminderSeverity::Info);
+    assert!(!reminder.body.contains("bounded wait"));
 }
 
 // T3：数据库已有 v1 交接时，修复后的交接首次写入新 key 成功；重放不再新增，

@@ -4,6 +4,73 @@ use super::TodoItem;
 use super::TodoStatus;
 
 #[test]
+fn kanban_block_has_one_leading_gap_outside_content_budget() {
+    use peri_acp_types::kanban::{KanbanGoal, KanbanSnapshot};
+
+    let goals: Vec<KanbanGoal> = (0..9)
+        .map(|index| KanbanGoal {
+            id: format!("goal-{index}"),
+            title: format!("Goal {index}"),
+            status: "active".into(),
+            priority: "P1".into(),
+            updated: "2026-12-10T02:30:00Z".into(),
+            description: None,
+            tasks: Vec::new(),
+        })
+        .collect();
+    let state =
+        crate::kit::kanban_snapshot::KanbanPanelState::Ready(KanbanSnapshot { revision: 1, goals });
+    let mut lines = Vec::new();
+    super::push_kanban_lines(&mut lines, &state);
+
+    assert_eq!(lines[0].width(), 0, "看板整体上方保留一行空行");
+    assert_eq!(
+        lines.len(),
+        1 + 8 + 1 + 1,
+        "空行不计入 8 行内容预算，截断提示与统计行保持"
+    );
+    assert!(lines[8].width() > 0, "第 8 条目标内容仍在预算内");
+    assert!(lines[9].width() > 0, "截断提示保持");
+    assert!(lines[10].width() > 0, "统计行保持为最后一行");
+}
+
+#[test]
+fn coordinator_active_uses_kanban_body_over_todo() {
+    let items = vec![TodoItem {
+        status: TodoStatus::Pending,
+        content: "旧 todo".into(),
+    }];
+    let state = crate::kit::kanban_snapshot::KanbanPanelState::Loading;
+
+    assert!(matches!(
+        super::footer_body(true, &items, &state, false, false),
+        super::FooterBody::Kanban(_)
+    ));
+}
+
+#[test]
+fn inactive_coordinator_keeps_todo_body() {
+    let items = vec![TodoItem {
+        status: TodoStatus::InProgress,
+        content: "现有 todo".into(),
+    }];
+    let state = crate::kit::kanban_snapshot::KanbanPanelState::Loading;
+
+    assert!(matches!(
+        super::footer_body(false, &items, &state, false, false),
+        super::FooterBody::Todo(_)
+    ));
+    assert!(matches!(
+        super::footer_body(false, &[], &state, false, false),
+        super::FooterBody::Idle
+    ));
+    assert!(matches!(
+        super::footer_body(false, &[], &state, true, false),
+        super::FooterBody::Empty
+    ));
+}
+
+#[test]
 fn test_render_todo_lines_icons_and_crossed() {
     let items = vec![
         TodoItem {

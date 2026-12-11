@@ -33,12 +33,39 @@ impl SearchExtraTools {
         index: Arc<ToolSearchIndex>,
         direct_tool_names: impl IntoIterator<Item = &'a str>,
     ) -> Self {
-        let description = format!(
-            "Search for deferred tools by name or keyword. LOW PRIORITY — only use this tool when no directly available tool can accomplish the task. {} Use directly available tools directly. This tool is for discovering additional capabilities like MCP tools, cron scheduling, etc.\n\nReturns matching tools with their full JSON schemas as `{{\"results\": [...], \"total_available\": N}}`; `results` is an empty array when nothing matches.\n\nIMPORTANT: ToolInvoke is available in your tool list. After this search returns tool names, you MUST call ToolInvoke with {{\"name\": \"<returned_name>\", \"arguments\": {{...}}}} to invoke the deferred tool. This is the ONLY way to execute deferred tools — do not read source code or analyze whether the tool is callable, just use ToolInvoke directly.\n\nQuery forms:\n- \"select:mcp__peri__cron_list,mcp__peri__cron_remove\" — fetch these exact tools by name\n- \"slack send\" — keyword search, best matches returned",
-            direct_tools_description(direct_tool_names)
+        Self::with_direct_tools_face(index, direct_tool_names, false)
+    }
+
+    /// `coordinator_face` 关闭时保持 main 原文案；开启时才改用不点名其它能力的示例。
+    #[must_use]
+    pub fn with_direct_tools_face<'a>(
+        index: Arc<ToolSearchIndex>,
+        direct_tool_names: impl IntoIterator<Item = &'a str>,
+        coordinator_face: bool,
+    ) -> Self {
+        let description = build_description(
+            &direct_tools_description(direct_tool_names),
+            coordinator_face,
         );
         Self { index, description }
     }
+}
+
+fn build_description(direct_tools: &str, coordinator_face: bool) -> String {
+    let (discovery, select_example) = if coordinator_face {
+        (
+            "deferred capabilities managed by the session.",
+            "select:<tool_name>,<tool_name>",
+        )
+    } else {
+        (
+            "capabilities like MCP tools, cron scheduling, etc.",
+            "select:mcp__peri__cron_list,mcp__peri__cron_remove",
+        )
+    };
+    format!(
+        "Search for deferred tools by name or keyword. LOW PRIORITY — only use this tool when no directly available tool can accomplish the task. {direct_tools} Use directly available tools directly. This tool is for discovering additional {discovery}\n\nReturns matching tools with their full JSON schemas as `{{\"results\": [...], \"total_available\": N}}`; `results` is an empty array when nothing matches.\n\nIMPORTANT: ToolInvoke is available in your tool list. After this search returns tool names, you MUST call ToolInvoke with {{\"name\": \"<returned_name>\", \"arguments\": {{...}}}} to invoke the deferred tool. This is the ONLY way to execute deferred tools — do not read source code or analyze whether the tool is callable, just use ToolInvoke directly.\n\nQuery forms:\n- \"{select_example}\" — fetch these exact tools by name\n- \"slack send\" — keyword search, best matches returned"
+    )
 }
 
 #[async_trait]

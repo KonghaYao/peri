@@ -100,6 +100,7 @@ pub fn build_middleware_chain<A: MiddlewareChainAssembler>(
 ///   链上实例会重复提供工具面并写 notifier 副作用 |
 /// | `ToolSearch` | 面向模型 deferred 工具检索，idle 不产生模型可见目录 |
 /// | `Goal` | goal steering 依附模型循环，idle 没有循环 |
+/// | `Coordinator` | 模式过滤只面向模型可见工具视图，idle 不产生目录 |
 #[must_use]
 pub fn invocation_rule_blueprint() -> Vec<ChainSlot> {
     production_blueprint()
@@ -254,6 +255,8 @@ pub struct AssemblyContext {
     pub broker: Arc<dyn UserInteractionBroker>,
     /// 权限模式
     pub permission_mode: Arc<SharedPermissionMode>,
+    /// 会话级 Coordinator 模式（内存态；会话发布时按 `coordinator-v1` 冻结值激活，与装配共用同一 `Arc`）
+    pub coordinator_mode: Arc<peri_acp_types::coordinator::CoordinatorMode>,
     // ── 模型 ──
     /// 模型名称（GitAttribution 注入用）
     pub model_name: String,

@@ -56,6 +56,9 @@ pub struct InterceptRequest<'request> {
     pub cancel: &'request CancellationToken,
     pub session_resources: Option<Arc<dyn SessionResources>>,
     pub thread_id: Option<String>,
+    /// 发起本轮 prompt 的 requestId（TUI 提交时生成）；命令 Done 回带它，
+    /// TUI 才能精确关闭对应 loading。无 RPC 绑定（测试/非 prompt 路径）为 None。
+    pub request_id: Option<&'request str>,
     // ── 冻结数据投影（原 FrozenSessionData；ACP 调用点投影字符串）──
     pub frozen_claude_md: Option<String>,
     pub frozen_claude_local_md: Option<String>,
@@ -219,7 +222,7 @@ pub async fn intercept_immediate_command(req: InterceptRequest<'_>) -> Intercept
                 };
                 emit_command_feedback(req.event_sink, req.session_id, &mut result).await;
                 req.event_sink
-                    .push_done(req.session_id, "end_turn", None)
+                    .push_done(req.session_id, "end_turn", req.request_id)
                     .await;
                 return InterceptOutcome::Handled(Box::new(PromptResult {
                     execution_binding: None,
@@ -353,12 +356,13 @@ pub async fn intercept_immediate_command(req: InterceptRequest<'_>) -> Intercept
             emit_command_feedback(req.event_sink, req.session_id, &mut result).await;
             // Immediate 命令跳过 agent event pump，必须手动发送 push_done
             // 通知 TUI agent 执行完成，否则界面永久卡在 loading 状态。
-            // 命令 turn 无 request_id（None）——TUI 侧跳过 id 配对、回退代际兜底。
+            // 回带发起命令的 request_id，TUI 按 id 精确关闭对应 loading；
+            // 无 RPC 绑定的路径为 None（TUI 回退代际兜底）。
             req.event_sink
                 .push_done(
                     req.session_id,
                     crate::session::exec::executor_helpers::done_stop_reason(result.stop_reason),
-                    None,
+                    req.request_id,
                 )
                 .await;
             let mut persisted_payloads =
@@ -454,6 +458,7 @@ impl<'request> Debug for InterceptRequest<'request> {
                 &self.session_resources.is_some(),
             )
             .field("thread_id_present", &self.thread_id.is_some())
+            .field("request_id_present", &self.request_id.is_some())
             .field("frozen_claude_md_present", &self.frozen_claude_md.is_some())
             .field(
                 "frozen_claude_local_md_present",

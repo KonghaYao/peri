@@ -7,12 +7,22 @@ use super::{
     ResolvedWorkspace, SessionResourceError, ThreadId,
 };
 
+#[path = "session_environment/policy.rs"]
+mod policy;
+pub(crate) use policy::{frozen_runtime_env, workspace_is_remote};
+
 pub(super) enum SessionEndState {
     Pending,
     Running(tokio::task::JoinHandle<()>),
     Finished,
     Skipped,
     Failed,
+}
+
+/// 会话执行目录与 host 解析的 workspace root（kanban 看板根）。
+pub(crate) struct SessionWorkspaceScope<'a> {
+    pub(crate) cwd: &'a str,
+    pub(crate) root: Option<&'a std::path::Path>,
 }
 
 pub(crate) struct SessionEnvironment {
@@ -205,7 +215,10 @@ impl SessionEnvironment {
     ) -> Result<Option<Arc<Self>>, AcpError> {
         Self::assemble_with_frozen(
             host,
-            &inputs.cwd,
+            SessionWorkspaceScope {
+                cwd: &inputs.cwd,
+                root: inputs.workspace_root.as_deref(),
+            },
             session_id,
             None,
             &inputs.plugins(),
@@ -228,7 +241,10 @@ impl SessionEnvironment {
         // 同源收口）；恢复路径的输入由 `prepare_restore` / winner 注入定格，不在这里重建。
         Self::assemble_with_frozen(
             host,
-            &inputs.cwd,
+            SessionWorkspaceScope {
+                cwd: &inputs.cwd,
+                root: inputs.workspace_root.as_deref(),
+            },
             session_id,
             inputs.frozen.as_ref(),
             &inputs.plugins(),
@@ -246,7 +262,7 @@ impl SessionEnvironment {
     /// 已完成会话准入校验，准备阶段本身不启动这些资源。
     pub(crate) async fn assemble_with_frozen(
         host: &AcpServerConfig,
-        cwd: &str,
+        workspace: SessionWorkspaceScope<'_>,
         session_id: &str,
         frozen: Option<&crate::session::executor::FrozenSessionData>,
         plugins: &super::super::assemble::PreparedPlugins,
@@ -267,7 +283,7 @@ impl SessionEnvironment {
         // 配置视图与执行目录来自准备阶段定格的同一份输入：本函数不第二次
         // `ConfigSource::load_at`、不第二次解析 provider（`prepare_new` 的
         // `resolve_configuration` 已按「同目录复用 host 视图 / 异目录只读一次」定过格）。
-        let cwd = cwd.to_owned();
+        let cwd = workspace.cwd.to_owned();
         // ACP 会话任务仍由 SessionManager 登记；Workspace Bash owner 独立，
         // 通过 MCP Tasks 回执和订阅与本会话通信。
         let task_manager = host.session_manager.new_session_task_manager();
@@ -281,7 +297,7 @@ impl SessionEnvironment {
         // 时发现管线的 `core:{skill}` 裸名投影同批撤下（不得留幽灵路由）；workspace
         // 实例本身不受影响；系统来源不注册 `{server}:{skill}` 路由。两个位一次派生、随 builtin 实例
         // 上下文注入 pool，不在别处第三次读配置。
-        let disabled_middlewares: std::collections::HashSet<String> = match frozen {
+        let mut disabled_middlewares: std::collections::HashSet<String> = match frozen {
             Some(frozen) => frozen.meta_harness().disabled_middlewares.clone(),
             None => {
                 crate::session::policy_from_settings(
@@ -290,6 +306,20 @@ impl SessionEnvironment {
                 .disabled_middlewares
             }
         };
+        // 新会话的 MCP 环境早于 frozen 构建；这里必须应用同一 beta 策略，否则
+        // flag 关闭时首个模型请求仍会看到 kanban 工具。远端 / Vault / bare 在
+        // 冻结期关闭 kanban，装配期先按同一事实注入关闭位。
+        let beta_flags = match frozen {
+            Some(frozen) => frozen.v2_frozen().beta_flags.clone(),
+            None => configuration.config_source.beta_flags(),
+        };
+        let workspace_remote = policy::apply_kanban_policy(
+            &mut disabled_middlewares,
+            host,
+            session_mcp_servers,
+            source.bare,
+            &beta_flags,
+        );
         let capabilities = source
             .capabilities
             .limit_session_sources(&disabled_middlewares);
@@ -348,10 +378,6 @@ impl SessionEnvironment {
         // （`prepared.build_frozen_after_activation` 在本环境装配之后），投影取自
         // 同一份选中的配置来源——它与随后冻结的值同源，装配期只读一次。
         // 本层不回退当轮 `peri_config`。生效项在这里记录一次（flag id + 来源层），供诊断。
-        let beta_flags = match frozen {
-            Some(frozen) => frozen.v2_frozen().beta_flags.clone(),
-            None => configuration.config_source.beta_flags(),
-        };
         for (id, origin) in beta_flags.enabled() {
             tracing::info!(flag = %id, origin = ?origin, "beta flag enabled for session");
         }
@@ -387,6 +413,8 @@ impl SessionEnvironment {
             session_store_shutdown: None,
             cwd: cwd.clone(),
             bare: source.bare,
+            workspace_root: workspace.root.map(std::path::Path::to_path_buf),
+            workspace_remote,
             // 部署级 opt-in 原样继承：同一部署的会话 MCP 池按同一 workspace 语义装配。
             lazy_workspace: host.lazy_workspace,
             drive_cron_tick: source.drive_cron_tick,
@@ -887,47 +915,6 @@ impl SessionEnvironment {
         }
         true
     }
-}
-
-/// 内容准入期的冻结运行环境（H3 / D1）。
-///
-/// 判定基于**有效 Workspace 来源**（`McpClientPool::workspace_source`：会话声明
-/// 含持久 owner 装载的结果，以及部署/全局/项目/插件合并配置与 builtin overlay）
-/// 并叠加准备输入的会话声明（initialize 前也可见）：
-/// - 显式远端 Workspace（[`peri_acp_types::plugin::ConfigSource::WorkspaceRemote`]）
-///   ⇒ `None`：工具在远端执行，计算宿主探测值不是它的运行环境——冻结为
-///   unavailable 并显式标记，**不冒充**；
-/// - builtin `workspace`（同进程实例）或无 `workspace` 面 ⇒ 计算宿主即选定执行
-///   环境：准入期探测一次，随后随冻结持久化（ARC-FROZEN-001）。
-pub(crate) fn frozen_runtime_env(
-    host: &AcpServerConfig,
-    session_mcp_servers: &std::collections::HashMap<
-        String,
-        peri_acp_types::plugin::McpServerConfig,
-    >,
-    cwd: &str,
-) -> Option<crate::prompt::PromptRuntimeEnv> {
-    use peri_acp_types::plugin::ConfigSource;
-    if host.vault_workspace.is_some() {
-        return None;
-    }
-    let remote = matches!(
-        session_mcp_servers
-            .get("workspace")
-            .and_then(|config| config.source.as_ref()),
-        Some(ConfigSource::WorkspaceRemote)
-    ) || host
-        .mcp_pool
-        .as_ref()
-        .is_some_and(|pool| pool.workspace_source() == Some(ConfigSource::WorkspaceRemote));
-    if remote {
-        tracing::warn!(
-            cwd = %cwd,
-            "显式远端 Workspace：宿主探测值不是该执行环境，冻结运行环境标记为 unavailable"
-        );
-        return None;
-    }
-    Some(crate::prompt::PromptRuntimeEnv::detect(cwd))
 }
 
 pub(crate) fn workspace_error(error: impl Into<anyhow::Error>) -> AcpError {

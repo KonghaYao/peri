@@ -649,6 +649,15 @@ async fn serve_view_only_resume(
         cfg.stdio_command_filter,
     )
     .await;
+    if let Some(mode) = cfg.session_manager.coordinator_mode_for(&session_id) {
+        crate::host::notify::send_coordinator_mode_event(
+            transport,
+            &session_id,
+            &caps,
+            mode.is_active(),
+        )
+        .await;
+    }
     crate::host::requests::session_lifecycle::prewarm_session_mcp_discovery(cfg, &session_id);
     let identity = super::response_identity(cfg, &session_id)
         .await
@@ -698,6 +707,16 @@ async fn finish_load_response(
         cfg.stdio_command_filter,
     )
     .await;
+    // TUI 在会话边界会清空 footer 开关；宿主仍激活时必须把当前模式重新通知。
+    if let Some(mode) = cfg.session_manager.coordinator_mode_for(session_id) {
+        crate::host::notify::send_coordinator_mode_event(
+            transport,
+            session_id,
+            &session_caps,
+            mode.is_active(),
+        )
+        .await;
+    }
     crate::host::requests::session_lifecycle::prewarm_session_mcp_discovery(cfg, session_id);
     let mut response = super::identity_response(
         serde_json::to_value(resp).map_err(|e| AcpError::new(-32603, e.to_string()))?,
@@ -752,6 +771,15 @@ pub(crate) async fn handle_resume_shared(
             local.stdio_command_filter,
         )
         .await;
+        if let Some(mode) = local.session_manager.coordinator_mode_for(&prepared.id) {
+            crate::host::notify::send_coordinator_mode_event(
+                transport,
+                &prepared.id,
+                &caps,
+                mode.is_active(),
+            )
+            .await;
+        }
         crate::host::requests::session_lifecycle::prewarm_session_mcp_discovery(
             local,
             &prepared.id,
@@ -774,3 +802,7 @@ pub(crate) async fn handle_resume_shared(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "load_shared_coordinator_test.rs"]
+mod coordinator_tests;

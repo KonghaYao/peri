@@ -30,6 +30,8 @@
 //! - `compact` — compact 契约（CompactOutcome/FullEscalationReason + 提取函数）
 //! - `error` — 层边界错误契约（AgentError）
 //! - `permission` — 权限模式契约（PermissionMode/SharedPermissionMode）
+//! - `coordinator` — 会话级 Coordinator 模式开关（Active/BetaEnabled，内存态）
+//! - `kanban` — 工作区 Kanban 只读快照载荷（goal → task → item）
 //! - `agents` — agent 定义契约（AgentOverrides/AgentCapability）
 //! - `command` — slash 命令契约（PromptStopReason/CommandHandler/CommandContext）
 //! - `skills` — skill 契约（SkillSource/SkillRoot/SkillMetadata）
@@ -55,6 +57,7 @@ pub use command::command_registry;
 pub mod compact;
 pub mod compact_reminder;
 pub mod configuration;
+pub mod coordinator;
 pub mod cron;
 pub mod error;
 pub mod event;
@@ -73,6 +76,7 @@ mod history_window_request;
 pub mod hooks;
 pub mod identity;
 pub mod interaction;
+pub mod kanban;
 pub mod mcp;
 pub mod mcp_apps;
 pub mod mcp_apps_facade;

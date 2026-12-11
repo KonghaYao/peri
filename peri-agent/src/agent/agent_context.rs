@@ -173,10 +173,13 @@ impl MiddlewareState for AgentContext<'_> {
     }
 
     fn has_active_background_tasks(&self) -> bool {
+        // 优先使用独立的活动事实：coordinator 的 turn 退出探针会忽略 Agent，
+        // Todo/Goal 不能因此误判「无后台活动」。
         self.ctx
             .async_ctx
-            .idle_should_wait
+            .background_activity
             .as_ref()
+            .or(self.ctx.async_ctx.idle_should_wait.as_ref())
             .is_some_and(|probe| probe())
     }
 

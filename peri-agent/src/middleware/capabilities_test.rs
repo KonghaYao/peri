@@ -120,6 +120,23 @@ async fn test_after_agent_background_capability_keeps_completing_active() {
     assert!(!seen.load(Ordering::SeqCst), "同一适配器应读取实时终态");
 }
 
+/// [回归] coordinator 的 turn 退出探针忽略 detach 的 Agent，但完成提醒
+/// 必须继续看到同一活动；两个事实不得来自同一个 closure。
+#[tokio::test]
+async fn test_completion_activity_is_independent_of_turn_wait_probe() {
+    let seen = Arc::new(AtomicBool::new(false));
+    let mut ctx = context_with(BackgroundProbe(seen.clone()));
+    ctx.async_ctx.idle_should_wait = Some(Arc::new(|| false));
+    ctx.async_ctx.background_activity = Some(Arc::new(|| true));
+    middleware_runner::run_after_agent(&ctx, AgentOutput::new("等待", 1))
+        .await
+        .expect("the run after agent fixture result is required for this assertion");
+    assert!(
+        seen.load(Ordering::SeqCst),
+        "Todo/Goal 不能因 turn 退出策略而误判无后台活动"
+    );
+}
+
 struct ModelProbe(Arc<AtomicBool>);
 
 #[async_trait]

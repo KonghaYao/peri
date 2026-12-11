@@ -284,7 +284,11 @@ pub fn build_v2_subagent_context(
         peri_acp_types::meta_harness::ExecutionProfile::Child,
     );
     let mcp_enabled = plan.contains(peri_acp_types::meta_harness::ChainSlot::Mcp);
-    let tool_filter = ToolFilterPolicy::with_mcp_policy(disabled, tool_filter);
+    let tool_filter = ToolFilterPolicy::with_mcp_policy(
+        disabled,
+        tool_filter,
+        peri_acp_types::meta_harness::ExecutionProfile::Child,
+    );
 
     // 先过滤再合并，关闭的旧 MCP 候选不得占用合法 core 工具的名字。
     let mut tools_map: std::collections::BTreeMap<String, Arc<dyn BaseTool>> =
@@ -363,9 +367,11 @@ pub fn build_v2_subagent_context(
                     return None;
                 }
                 let tasks = manager.pending_handoff_tasks();
-                (!tasks.is_empty()).then(|| crate::agent::async_tasks::handoff::PendingHandoff {
-                    tasks,
-                    waited: wait.waited(),
+                (!tasks.is_empty()).then(|| {
+                    crate::agent::async_tasks::handoff::PendingHandoff::bounded_wait(
+                        tasks,
+                        wait.waited(),
+                    )
                 })
             }));
     }

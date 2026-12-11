@@ -55,7 +55,10 @@ fn selectors_parse() {
         parse_capability_tokens(["none"], CapabilitySource::Cli).unwrap(),
         CapabilityRequest::None
     );
-    assert_eq!(CapabilityRequest::All.selected().unwrap().len(), 6);
+    assert_eq!(
+        CapabilityRequest::All.selected().unwrap().len(),
+        BUILTIN_CAPABILITY_NAMES.len()
+    );
     assert_eq!(CapabilityRequest::None.selected(), None);
 }
 
@@ -67,6 +70,7 @@ fn unknown_capability_is_typed_and_names_the_source() {
         CapabilityError::UnknownCapability {
             name: "sandbox".to_string(),
             origin: CapabilitySource::Cli,
+            expected: expected_capability_names(),
         }
     );
     let message = error.to_string();
@@ -77,6 +81,14 @@ fn unknown_capability_is_typed_and_names_the_source() {
             "message should list {name}: {message}"
         );
     }
+    assert!(
+        message.contains("kanban"),
+        "message must list kanban: {message}"
+    );
+    assert!(
+        message.contains(&expected_capability_names()),
+        "message must use the capability table: {message}"
+    );
 }
 
 #[test]
@@ -165,17 +177,7 @@ fn defaults_enable_every_capability() {
         );
     }
     assert!(resolved.conflicts().is_empty());
-    assert_eq!(
-        resolved.enabled_names(),
-        vec![
-            "workspace",
-            "web",
-            "artifact",
-            "cron",
-            "monitor",
-            "workflow"
-        ]
-    );
+    assert_eq!(resolved.enabled_names(), BUILTIN_CAPABILITY_NAMES.to_vec());
 }
 
 #[test]
@@ -350,8 +352,19 @@ fn legacy_policy_keys_map_or_fail_explicitly() {
         parse_mcp_file_capabilities(&unknown).unwrap_err(),
         CapabilityError::UnknownLegacyPolicyKey {
             key: "SandboxMiddleware".to_string(),
+            expected: expected_legacy_policy_keys(),
         }
     );
+    let message = parse_mcp_file_capabilities(&unknown)
+        .unwrap_err()
+        .to_string();
+    for capability in BuiltinCapability::ALL {
+        assert!(
+            message.contains(capability.legacy_policy_key()),
+            "message should list {}: {message}",
+            capability.legacy_policy_key()
+        );
+    }
     let bad_value = json!({"meta_harness": {"WebMiddleware": "off"}});
     assert_eq!(
         parse_mcp_file_capabilities(&bad_value).unwrap_err(),
@@ -505,7 +518,7 @@ fn none_selector_and_disabling_every_legacy_instance_are_empty_errors() {
         }
     );
 
-    let all_disabled = json!({
+    let legacy_six = json!({
         "mcpServers": {
             "workspace": {"disabled": true},
             "web": {"disabled": true},
@@ -513,6 +526,24 @@ fn none_selector_and_disabling_every_legacy_instance_are_empty_errors() {
             "cron": {"disabled": true},
             "monitor": {"disabled": true},
             "workflow": {"disabled": true}
+        }
+    });
+    let legacy_six_file = parse_mcp_file_capabilities(&legacy_six).unwrap();
+    let legacy_six_resolved = resolve_capabilities(None, Some(&legacy_six_file)).unwrap();
+    assert!(
+        legacy_six_resolved.is_enabled(BuiltinCapability::Kanban),
+        "只禁用旧六项时 kanban 必须仍默认启用"
+    );
+
+    let all_disabled = json!({
+        "mcpServers": {
+            "workspace": {"disabled": true},
+            "web": {"disabled": true},
+            "artifact": {"disabled": true},
+            "cron": {"disabled": true},
+            "monitor": {"disabled": true},
+            "workflow": {"disabled": true},
+            "kanban": {"disabled": true}
         }
     });
     let file = parse_mcp_file_capabilities(&all_disabled).unwrap();

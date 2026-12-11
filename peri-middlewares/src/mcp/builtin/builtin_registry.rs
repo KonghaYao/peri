@@ -218,6 +218,26 @@ pub(crate) fn closed_instances(disabled_middlewares: &HashSet<String>) -> BTreeS
         .collect()
 }
 
+/// 当前执行 profile 下不可读的资源 URI 前缀。
+///
+/// 复用能力表：能力被关闭（含依赖闭包）或不允许继承时，其声明的所有资源前缀
+/// 都从资源读取面移除。Main 只会因关闭而拒绝，Child / Workflow 还会按
+/// `CapabilityInheritance` 拒绝。
+pub(crate) fn denied_resource_prefixes<'a>(
+    switches: impl IntoIterator<Item = &'a str>,
+    profile: peri_acp_types::meta_harness::ExecutionProfile,
+) -> Vec<&'static str> {
+    let closed = builtin_mcp::closed_capability_names(switches);
+    let mut prefixes: Vec<&'static str> = builtin_mcp::BUILTIN_V5_CAPABILITIES
+        .iter()
+        .filter(|capability| closed.contains(capability.name) || !capability.inherited_in(profile))
+        .flat_map(|capability| capability.resources.uri_prefixes.iter().copied())
+        .collect();
+    prefixes.sort_unstable();
+    prefixes.dedup();
+    prefixes
+}
+
 /// 关闭集的能力身份（v5 名字）；供 router / readiness 等后续消费方使用。
 ///
 /// 同时接受能力名与迁移期旧 `*Middleware` 键；旧键经
@@ -225,26 +245,24 @@ pub(crate) fn closed_instances(disabled_middlewares: &HashSet<String>) -> BTreeS
 pub(crate) fn closed_capabilities(
     disabled_middlewares: &HashSet<String>,
 ) -> BTreeSet<&'static str> {
-    disabled_middlewares
-        .iter()
-        .filter_map(|key| builtin_mcp::capability_of_switch(key).ok())
-        .map(|capability| capability.name)
-        .collect()
+    builtin_mcp::closed_capability_names(disabled_middlewares.iter().map(String::as_str))
 }
 
 /// 当前会话可见的能力名（声明顺序）：迁移期关闭集（旧实例名）减去后剩余。
 pub(crate) fn enabled_capabilities(closed: &BTreeSet<String>) -> Vec<&'static str> {
+    let closed = builtin_mcp::closed_capability_names(closed.iter().map(String::as_str));
     builtin_mcp::BUILTIN_V5_CAPABILITIES
         .iter()
-        .filter(|capability| !closed.contains(capability.legacy_instance))
+        .filter(|capability| !closed.contains(capability.name))
         .map(|capability| capability.name)
         .collect()
 }
 
 /// 能力是否被会话关闭集命中（旧实例名身份）。
 pub(crate) fn capability_closed(capability_name: &str, closed: &BTreeSet<String>) -> bool {
-    builtin_mcp::capability(capability_name)
-        .is_some_and(|capability| closed.contains(capability.legacy_instance))
+    builtin_mcp::capability(capability_name).is_some()
+        && builtin_mcp::closed_capability_names(closed.iter().map(String::as_str))
+            .contains(capability_name)
 }
 
 /// 该来源承载的能力是否在关闭集内。
@@ -259,7 +277,7 @@ pub(crate) fn is_capability_closed(
 ) -> bool {
     match source {
         Some(ConfigSource::Builtin { instance }) if instance == capability_name => {
-            closed.contains(capability_name)
+            capability_closed(capability_name, closed)
         }
         Some(ConfigSource::Builtin { instance }) if builtin_mcp::is_v5_server_name(instance) => {
             capability_closed(capability_name, closed)
@@ -275,8 +293,12 @@ pub(crate) fn is_tool_closed(
     closed: &BTreeSet<String>,
 ) -> bool {
     if builtin_mcp::is_v5_server_name(server_name) {
-        return builtin_mcp::capability_of_original_tool(original_tool)
-            .is_some_and(|(capability, _)| closed.contains(capability.legacy_instance));
+        return builtin_mcp::capability_of_original_tool(original_tool).is_some_and(
+            |(capability, _)| {
+                builtin_mcp::closed_capability_names(closed.iter().map(String::as_str))
+                    .contains(capability.name)
+            },
+        );
     }
     closed.contains(server_name)
 }
@@ -302,8 +324,10 @@ pub(crate) fn visible_required_tools(
 
 /// 资源 URI 是否属于关闭的能力（只对 v5 `peri` 有意义）。
 pub(crate) fn is_resource_closed(uri: &str, closed: &BTreeSet<String>) -> bool {
-    builtin_mcp::capability_of_resource_uri(uri)
-        .is_ok_and(|capability| closed.contains(capability.legacy_instance))
+    builtin_mcp::capability_of_resource_uri(uri).is_ok_and(|capability| {
+        builtin_mcp::closed_capability_names(closed.iter().map(String::as_str))
+            .contains(capability.name)
+    })
 }
 
 /// 订阅资源清单按会话关闭集过滤。

@@ -210,6 +210,11 @@ pub struct HostAssemblyInput {
     pub cwd: String,
     /// 跳过 settings hooks / 插件（print --bare 语义）
     pub bare: bool,
+    /// 宿主解析的 workspace root（kanban 看板根）；`None` = 顶层装配无会话，
+    /// 由 `BuiltinInstanceContext` 回退为 cwd。
+    pub workspace_root: Option<std::path::PathBuf>,
+    /// 本会话是否绑定远端 / Vault 执行环境；`true` 时不装配 kanban（防御）。
+    pub workspace_remote: bool,
     /// 宿主显式声明本会话的远端 workspace 是 **lazy**（cold 代理，启动期只有
     /// 工具面）。默认 `false`。
     ///
@@ -417,6 +422,8 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         session_store_shutdown,
         cwd,
         bare,
+        workspace_root,
+        workspace_remote,
         lazy_workspace,
         drive_cron_tick,
         builtin_assembly_mode,
@@ -565,6 +572,10 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         // 失去后台任务那一路），不是「实例不可装配」——无 `instance_input_ready` arm。
         let mut builtin_context =
             peri_middlewares::assembly::BuiltinInstanceContext::new(cwd.clone());
+        if let Some(root) = workspace_root {
+            builtin_context = builtin_context.with_workspace_root(root);
+        }
+        builtin_context = builtin_context.with_workspace_remote(workspace_remote);
         if let Some(scheduler) = &cron_scheduler_concrete {
             builtin_context =
                 builtin_context.with_cron(peri_middlewares::assembly::CronInstanceInput {

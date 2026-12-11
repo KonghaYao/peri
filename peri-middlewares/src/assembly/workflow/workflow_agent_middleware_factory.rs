@@ -182,7 +182,7 @@ impl BuiltinWorkflowAgentFactory {
             return Vec::new();
         }
         match self.builtin.as_ref() {
-            Some(pool) => crate::assembly::open_builtin_bridges(pool, disabled),
+            Some(pool) => crate::assembly::open_builtin_bridges(pool, disabled, TOOLS_PROFILE),
             None => Vec::new(),
         }
     }

@@ -255,6 +255,7 @@ fn project_assembly(input: &StageBuildInput, turn: TurnAssembly) -> AssemblyCont
         cancel: input.cancel.clone(),
         broker: input.broker.clone(),
         permission_mode: input.permission_mode.clone(),
+        coordinator_mode: Arc::clone(&input.coordinator_mode),
         model_name: input.model_name.clone(),
         provider_name: input.provider_name.clone(),
         auxiliary_model: mw_auxiliary_model,

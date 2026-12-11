@@ -29,6 +29,7 @@ use crate::kit::panels::cron::CronPanel;
 use crate::kit::panels::goal::GoalPanel;
 use crate::kit::panels::history_detail::HistoryDetailPanel;
 use crate::kit::panels::hooks::HooksPanel;
+use crate::kit::panels::kanban::KanbanPanel;
 use crate::kit::panels::login::LoginPanel;
 use crate::kit::panels::mcp::McpPanel;
 use crate::kit::panels::memory::MemoryPanel;
@@ -173,6 +174,10 @@ fn render_history_detail_panel() -> AnyElement<'static> {
 
 fn render_mermaid_diagram_panel() -> AnyElement<'static> {
     element!(MermaidDiagramPanel()).into()
+}
+
+fn render_kanban_panel() -> AnyElement<'static> {
+    element!(KanbanPanel()).into()
 }
 
 /// 所有面板的元数据。
@@ -432,6 +437,18 @@ pub const PANELS: &[PanelMeta] = &[
         layout: PanelLayout::fixed(90, 22),
         render: render_mermaid_diagram_panel,
     },
+    PanelMeta {
+        kind: PanelKind::Kanban,
+        title: "Kanban",
+        shortcut_letter: '\0',
+        slash_command: "kanban",
+        description: "Workspace goal board",
+        priority: 20,
+        mutex_group: MutexGroup::Tools,
+        scope: PanelScope::Session,
+        layout: PanelLayout::fixed(80, 20),
+        render: render_kanban_panel,
+    },
 ];
 
 pub fn panel_title(kind: PanelKind) -> String {
@@ -456,6 +473,7 @@ pub fn panel_title(kind: PanelKind) -> String {
         PanelKind::Goal => "panel-title-goal",
         PanelKind::HistoryDetail => "panel-title-history-detail",
         PanelKind::MermaidDiagram => "panel-title-mermaid-diagram",
+        PanelKind::Kanban => "panel-title-kanban",
     };
     if matches!(
         kind,
@@ -507,6 +525,7 @@ pub fn panel_description(kind: PanelKind) -> String {
         PanelKind::Goal => "panel-desc-goal",
         PanelKind::HistoryDetail => "panel-desc-history-detail",
         PanelKind::MermaidDiagram => "panel-desc-mermaid-diagram",
+        PanelKind::Kanban => "panel-desc-kanban",
     };
     i18n::tr(key)
 }

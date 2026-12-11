@@ -65,6 +65,7 @@ fn make_parity_context(
         cancel: AgentCancellationToken::new(),
         broker: Arc::new(NoopBroker),
         permission_mode: SharedPermissionMode::new(PermissionMode::Default),
+        coordinator_mode: Arc::new(peri_acp_types::coordinator::CoordinatorMode::new(false)),
         model_name: "parity-model".to_string(),
         provider_name: "parity-provider".to_string(),
         auxiliary_model: None,

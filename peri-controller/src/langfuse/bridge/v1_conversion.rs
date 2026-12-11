@@ -164,6 +164,7 @@ impl UnifiedLangfuseEvent {
             | ExecutorEvent::UserInputQueueChanged(_)
             | ExecutorEvent::UserInputDelivered { .. }
             | ExecutorEvent::GoalSnapshot { .. }
+            | ExecutorEvent::CoordinatorMode { .. }
             | ExecutorEvent::TurnEnded { .. }
             | ExecutorEvent::StateSnapshotMeta { .. }
             | ExecutorEvent::SubagentStarted { .. }

@@ -111,7 +111,11 @@ pub(super) fn build_parent_tools(
     // `WorkspaceMiddleware`（注册表 `policy_key`，与 Web/Artifact 同一条路径）。
     let mut parent_tools: Vec<Box<dyn BaseTool>> = Vec::new();
     if let Some(pool) = mcp_pool_concrete {
-        parent_tools.extend(super::open_builtin_bridges(pool, disabled));
+        parent_tools.extend(super::open_builtin_bridges(
+            pool,
+            disabled,
+            peri_acp_types::meta_harness::ExecutionProfile::Child,
+        ));
         if pool.has_resources() {
             parent_tools.push(Box::new(
                 McpResourceTool::new(
@@ -120,6 +124,10 @@ pub(super) fn build_parent_tools(
                         .clone()
                         .unwrap_or_else(|| Arc::new(McpSkillRegistry::new())),
                 )
+                .with_denied_resource_prefixes(crate::mcp::builtin::denied_resource_prefixes(
+                    disabled.iter().map(String::as_str),
+                    peri_acp_types::meta_harness::ExecutionProfile::Child,
+                ))
                 .with_session_id(ctx.session_id.clone()),
             ));
         }

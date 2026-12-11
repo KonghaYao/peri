@@ -196,31 +196,10 @@ pub(crate) async fn approve_scheduled_trigger(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)] // Test entry preserving the response-only host contract.
-pub(crate) async fn run_prompt(
-    params: Value,
-    sessions: &SharedSessions,
-    deployment: &super::super::AcpServerConfig,
-    transport: &Arc<dyn crate::transport::AcpTransport>,
-    pool: Arc<parking_lot::Mutex<crate::session::agent_pool::AgentPool>>,
-    cont_tx: Option<tokio::sync::mpsc::UnboundedSender<executor::ContinuationRequest>>,
-    continuation: bool,
-    input_ticket: Option<super::super::user_input::UserInputRun>,
-) -> Result<Value, AcpError> {
-    super::run_prompt_with_outcome(
-        params,
-        sessions,
-        deployment,
-        transport,
-        pool,
-        cont_tx,
-        continuation,
-        input_ticket,
-    )
-    .await
-    .map(|outcome| outcome.response)
-}
-
+#[path = "prompt_turn/test_entry.rs"]
+mod test_entry;
+#[cfg(test)]
+pub(crate) use test_entry::run_prompt;
 /// legacy `session/prompt` 的插件选择准入。
 ///
 /// 未协商 `peri.userInputQueue.pluginSelections` 的会话不得接受非空选择：
@@ -236,6 +215,21 @@ pub(crate) fn ensure_plugin_selections_negotiated(
         ));
     }
     Ok(())
+}
+
+/// 构造 ToolInvoke 的最终目标 resolver：Coordinator 激活时按白名单过滤，
+/// 普通会话闭包恒真。与中间件链共用 `coordinator_tool_allowed`。
+fn build_tool_invocation_resolver(
+    coordinator_mode: &Arc<peri_acp_types::coordinator::CoordinatorMode>,
+) -> Arc<dyn peri_agent::tools::ToolInvocationResolver> {
+    let mode = Arc::clone(coordinator_mode);
+    Arc::new(
+        peri_middlewares::tool_search::ExecuteExtraToolResolver::with_target_filter(Some(
+            Arc::new(move |tool: &dyn peri_agent::tools::BaseTool| {
+                !mode.is_active() || peri_middlewares::coordinator::coordinator_tool_allowed(tool)
+            }),
+        )),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -292,7 +286,9 @@ pub(super) async fn run_prompt_attempt(
 
     // Issue 2026-08-05 返工：requestId 透传——TUI 提交时生成、随 prompt RPC 到达，
     // 服务器随 turn 结束事件（peri/agent_event_done）原样回带，供 TUI 侧 stale
-    // TurnInterrupted 的 request_id 配对判定。缺失路径（stdio / continuation 等）为 None。
+    // TurnInterrupted 的 request_id 配对判定。缺失时由
+    // `ExecutionNotifications::from_params` 生成 uuid 并写入 params（continuation
+    // 同样如此），因此本轮始终携带 wire 身份。
     let request_id = params
         .get("requestId")
         .and_then(|v| v.as_str())
@@ -604,8 +600,12 @@ pub(super) async fn run_prompt_attempt(
         let peri_config = Arc::clone(&peri_config_snapshot);
         Arc::new(move || crate::host::compact_config::load_compact_config(&peri_config))
     };
-    let tool_invocation_resolver: Arc<dyn peri_agent::tools::ToolInvocationResolver> =
-        Arc::new(peri_middlewares::tool_search::ExecuteExtraToolResolver::default());
+    // 会话级模式句柄（与 stage 装配、TUI 模式事件共用同一 `Arc`）。
+    // 无会话记录（print/测试）时保守落一个关闭态实例，不伪造可用模式。
+    let coordinator_mode = session_manager
+        .coordinator_mode_for(&session_id)
+        .unwrap_or_else(|| Arc::new(peri_acp_types::coordinator::CoordinatorMode::new(false)));
+    let tool_invocation_resolver = build_tool_invocation_resolver(&coordinator_mode);
 
     // 同源收口（§6.4）：宿主**不**注入 frozen 构建器。曾经的 `FrozenFallbackBuilder`
     // 会在 `turn.frozen=None` 时按当前目录/配置重冻一份，那是同源规则的第三入口；
@@ -636,6 +636,7 @@ pub(super) async fn run_prompt_attempt(
         cancel,
         broker,
         permission_mode: permission_mode.clone(),
+        coordinator_mode,
         session_access: Some(Arc::new(session_manager.clone())
             as Arc<dyn peri_acp_types::session::SessionAccessPort>),
         session_resources: Some(session_resources.clone()),
@@ -994,3 +995,6 @@ pub(super) fn take_recall_for_turn(
 pub(super) fn recall_overwrite_allowed(continuation: bool) -> bool {
     !continuation
 }
+#[cfg(test)]
+#[path = "prompt_turn/tool_resolver_test.rs"]
+mod tool_resolver_tests;

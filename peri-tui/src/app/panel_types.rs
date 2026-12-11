@@ -31,6 +31,8 @@ pub enum PanelKind {
     HistoryDetail,
     /// 聊天中的 Mermaid 图详情：概览、分组、全图与源码。
     MermaidDiagram,
+    /// 工作区 Kanban 只读看板（goal → task → item）。
+    Kanban,
 }
 
 // ─── EventResult ────────────────────────────────────────────────────────────
