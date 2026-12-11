@@ -639,6 +639,26 @@ esac
         self.assertIn("/releases/tags/agent-v9.9.10", downloads)
         self.assert_not_installed("agent-v5.6.2")
 
+    def test_eleventh_page_stable_is_selected(self):
+        # 前 10 页都只有无关稳定版，合法稳定版只在第 11 页：固定 10 页上限会漏选。
+        archive, payload = self.make_archive()
+        assets = self.latest_assets(archive)
+        pages = [
+            [
+                (f"peri-sandbox-v0.0.{page * 30 + index}", [], False, False)
+                for index in range(30)
+            ]
+            for page in range(10)
+        ]
+        pages.append([("agent-v9.9.10", assets, False, False)])
+        self.write_release_pages(pages)
+        self.environment.pop("PERI_INSTALL_VERSION")
+        result = self.run_installer()
+        self.assert_install_succeeded(result, payload, tag="agent-v9.9.10")
+        downloads = self.download_log.read_text()
+        self.assertIn("page=11", downloads)
+        self.assertIn("/releases/tags/agent-v9.9.10", downloads)
+
     def test_first_page_without_stable_continues_to_next_page(self):
         # 第一页没有任何合法稳定版（全是 prerelease），第二页才有：不能提前报错。
         archive, payload = self.make_archive()

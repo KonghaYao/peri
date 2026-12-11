@@ -208,7 +208,8 @@ function Main {
     } else {
         step "Fetching latest stable agent release..."
         # 列表按页返回；逐页扫描到短页/空页或上限，跨页比较版本，避免只看第一页。
-        $MaxReleasePages = 10
+        # 正常历史由短页/空页结束；100 页只是异常分页的保护上限。
+        $MaxReleasePages = 100
         $ReleasePageSize = 30
         $Releases = @()
         for ($Page = 1; $Page -le $MaxReleasePages; $Page++) {

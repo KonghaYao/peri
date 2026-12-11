@@ -28,8 +28,8 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 # releases 列表分页：GitHub 按页返回，默认只查第一页会漏掉更老的稳定版本。
-# 10 页（300 条）足以覆盖正常发布历史，同时避免异常分页导致无限请求。
-MAX_RELEASE_PAGES=10
+# 正常历史由短页/空页结束；100 页只是异常分页的保护上限。
+MAX_RELEASE_PAGES=100
 RELEASE_PAGE_SIZE=30
 
 info()    { echo -e "${GREEN}[INFO]${NC}  $*"; }
