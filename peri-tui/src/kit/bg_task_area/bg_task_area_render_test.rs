@@ -202,7 +202,7 @@ fn executions_and_plans_are_shown_separately() {
 
 #[test]
 #[serial]
-fn loading_failure_and_empty_snapshot_render_distinctly() {
+fn loading_is_quiet_while_failure_and_empty_render_distinctly() {
     let _guard = BottomAtomsGuard::install();
     // 成功的空快照表示零项：底部不出现任何 Cron 行。
     CRON_PROJECTION.set(ready_projection());
@@ -212,7 +212,7 @@ fn loading_failure_and_empty_snapshot_render_distinctly() {
         "空快照不得渲染计划行或状态行：{empty:?}"
     );
 
-    // 加载中：不是零项，单独占一行状态行。
+    // 加载中：不占行；避免启动时闪出“读取计划中”，加载完成后再决定展示内容。
     CRON_PROJECTION.set(CronProjection {
         phase: CronProjectionPhase::Loading,
         error: None,
@@ -220,18 +220,7 @@ fn loading_failure_and_empty_snapshot_render_distinctly() {
         bridge_reset: BRIDGE_RESET_COUNTER.get(),
     });
     let loading = render_area(80, 24, 2);
-    assert!(
-        (loading.contains("读取") || loading.contains("reading")),
-        "加载中必须单独呈现：{loading}"
-    );
-    assert_eq!(
-        loading
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count(),
-        1,
-        "加载中只占一行状态行：{loading}"
-    );
+    assert!(loading.trim().is_empty(), "加载中不得占行：{loading:?}");
 
     // 读取失败：带原因和重试入口。
     CRON_PROJECTION.set(CronProjection {
@@ -249,7 +238,7 @@ fn loading_failure_and_empty_snapshot_render_distinctly() {
         failed.contains("重试") || failed.contains("retry"),
         "读取失败必须提供重新查询入口：{failed}"
     );
-    assert_ne!(empty, loading);
+    assert_eq!(empty, loading, "加载中与空快照都不占行");
     assert_ne!(loading, failed);
 }
 

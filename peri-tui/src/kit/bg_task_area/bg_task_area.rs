@@ -292,11 +292,6 @@ fn render_cron_row(
             (status_symbol::PLAN, color, parts.join(" · "))
         }
         BottomRow::CronNotice { notice } => match notice {
-            CronNotice::Loading => (
-                status_symbol::PLAN,
-                colors.muted,
-                crate::i18n::tr("bg-task-cron-loading"),
-            ),
             CronNotice::Unavailable => (
                 status_symbol::PLAN,
                 colors.muted,
