@@ -1148,7 +1148,6 @@ bg-task-cron-stale = plan read failed, showing last successful result: { $detail
 bg-task-cron-stale-mark = stale
 bg-task-cron-stale-reason = last read failed; showing a stale read-only value
 bg-task-cron-retry = retry
-bg-task-cron-empty = no plans
 bg-task-cron-target-gone = plan no longer exists: { $target }
 
 # ---- Plan read state (/tasks and Status panel)----
