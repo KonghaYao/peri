@@ -16,7 +16,7 @@ mod session_services;
 mod thread_list_refresh;
 
 #[cfg(test)]
-#[path = "service_snapshot_test.rs"]
+#[path = "service_snapshot_test/mod.rs"]
 mod tests;
 
 #[cfg(test)]

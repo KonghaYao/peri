@@ -1,0 +1,302 @@
+//! 后台任务文本、工具与取消事件投影。
+
+use super::*;
+
+#[test]
+#[serial]
+fn test_mcp_shell_task_events_update_bottom_task_area() {
+    crate::kit::atoms::init_atoms();
+    BG_DISPLAY.state().write().clear();
+    let mut state = make_state();
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::BgTaskStarted(crate::kit::acp_types::BgTaskEntry {
+            task_id: "shell-mcp".into(),
+            kind: "shell".into(),
+            summary: "sleep 1".into(),
+            started_at: "2026-10-03T00:00:00Z".into(),
+            pid: None,
+            revision: None,
+            status: None,
+            child_thread_id: None,
+        }),
+    );
+    let entries = BG_DISPLAY.state();
+    let running = entries.read();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].agent_type, "shell");
+    assert!(running[0].is_active);
+    drop(running);
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::BgTaskCompleted {
+            task_id: "shell-mcp".into(),
+            kind: Some("shell".into()),
+            success: true,
+            duration_ms: 1000,
+            output_preview: None,
+            revision: None,
+        },
+    );
+    let done = entries.read();
+    assert!(!done[0].is_active);
+    assert!(!done[0].is_error);
+}
+
+#[test]
+#[serial]
+fn test_bg_task_cancelled_persists_reason_on_live_detail() {
+    crate::kit::atoms::init_atoms();
+    BG_LIVE_DETAIL.state().write().clear();
+    super::dispatch_and_notify(
+        &mut make_state(),
+        &AcpEventData::BgTaskStarted(crate::kit::acp_types::BgTaskEntry {
+            task_id: "task-shell".into(),
+            kind: "shell".into(),
+            summary: "echo".into(),
+            started_at: String::new(),
+            pid: None,
+            revision: None,
+            status: None,
+            child_thread_id: None,
+        }),
+    );
+    super::dispatch_and_notify(
+        &mut make_state(),
+        &AcpEventData::BgTaskCancelled {
+            task_id: "task-shell".into(),
+            reason: "user cancelled".into(),
+            revision: None,
+        },
+    );
+    let live_store = BG_LIVE_DETAIL.state();
+    let live_guard = live_store.read();
+    let detail = live_guard.get("task-shell").expect("live detail");
+    assert_eq!(detail.cancel_reason.as_deref(), Some("user cancelled"));
+}
+
+#[test]
+#[serial]
+fn test_bg_text_chunk_appends_live_detail_not_view_models() {
+    crate::kit::atoms::init_atoms();
+    *VIEW_MODELS.state().write() = ViewModelsSnapshot::default();
+    BG_DISPLAY.state().write().clear();
+    BG_LIVE_DETAIL.state().write().clear();
+    let mut state = make_state();
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::BgTaskStarted(crate::kit::acp_types::BgTaskEntry {
+            task_id: "task-1".into(),
+            kind: "agent".into(),
+            summary: "bg".into(),
+            started_at: String::new(),
+            pid: None,
+            revision: None,
+            status: None,
+            child_thread_id: None,
+        }),
+    );
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::SubagentStarted {
+            agent_id: "bg-agent".into(),
+            agent_name: "coder".into(),
+            is_background: true,
+            parent_tool_call_id: None,
+        },
+    );
+    super::dispatch_and_notify(&mut state, &AcpEventData::TurnSuspended);
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::TextChunk(TuiTextChunk {
+            text: "live line".into(),
+            message_id: None,
+            agent_id: Some("bg-agent".into()),
+        }),
+    );
+    let live_store = BG_LIVE_DETAIL.state();
+    let live_guard = live_store.read();
+    let detail = live_guard.get("task-1").expect("projection");
+    assert!(
+        !detail.nested_units.is_empty(),
+        "bg chunk should append to BG_LIVE_DETAIL"
+    );
+    assert!(state.current_turn.text.is_empty());
+}
+
+#[test]
+#[serial]
+fn test_bg_tool_sync_preserves_event_order() {
+    crate::kit::atoms::init_atoms();
+    BG_LIVE_DETAIL.state().write().clear();
+    BG_DISPLAY
+        .state()
+        .write()
+        .push(crate::kit::atoms::BgDisplayEntry {
+            id: "task-order".into(),
+            linked_agent_id: Some("bg-order".into()),
+            agent_type: "agent".into(),
+            desc: "bg".into(),
+            current_tool: None,
+            tool_count: 0,
+            is_active: true,
+            is_error: false,
+            created_at: std::time::Instant::now(),
+            completed_at: None,
+        });
+    crate::kit::bg_task_live::seed_live_from_started("task-order", "agent", "bg", None);
+    crate::kit::bg_task_live::init_agent_live_detail("task-order", "bg-order", "coder", None);
+
+    crate::kit::bg_task_live::handle_bg_tool_started(
+        "bg-order",
+        &TuiToolStarted {
+            tool_id: "tool-1".into(),
+            tool_name: "Bash".into(),
+            input_summary: "echo hi".into(),
+            raw_input: serde_json::Value::Null,
+            agent_id: Some("bg-order".into()),
+            origin_message_id: None,
+            origin_readable: None,
+        },
+        None,
+        false,
+    );
+    crate::kit::bg_task_live::append_bg_text_chunk(
+        "bg-order",
+        &TuiTextChunk {
+            text: "after".into(),
+            message_id: Some("m1".into()),
+            agent_id: Some("bg-order".into()),
+        },
+    );
+    crate::kit::bg_task_live::handle_bg_tool_ended(
+        "bg-order",
+        &TuiToolEnded {
+            images: Vec::new(),
+            images_omitted: 0,
+            tool_id: "tool-1".into(),
+            output_summary: "done".into(),
+            is_error: false,
+            agent_id: Some("bg-order".into()),
+        },
+    );
+
+    let live = BG_LIVE_DETAIL.state();
+    let guard = live.read();
+    let units = &guard.get("task-order").expect("detail").nested_units;
+    assert!(matches!(units.get(0), Some(TuiRenderUnit::TuiToolCard(_))));
+    assert!(matches!(
+        units.get(1),
+        Some(TuiRenderUnit::TuiAssistantBubble(_))
+    ));
+}
+
+/// [回归] bg subagent 跨 turn 边界后，VIEW_MODELS 中残留的组被冻结、内容只进
+/// `BG_LIVE_DETAIL`——这是 `SubAgentDetailPanel` 必须以 live detail 为准的原因
+/// （面板侧的解析见 `panels/subagent_detail_test.rs`）。
+///
+/// TurnSuspended/TurnInterrupted 归档 current_turn 时不走 flush 的
+/// running-subagent 守卫，仍然运行的 bg 组会以「下线那一刻的内容 + is_running=true」
+/// 落进 committed 并清空 accumulator；此后该组的子事件路由失败，只有 bg 兜底路径
+/// （BG_LIVE_DETAIL）继续累积。面板若按 VIEW_MODELS 扫描结果渲染，就永久停在冻结
+/// 内容上。
+#[test]
+#[serial]
+fn test_bg_group_frozen_in_view_models_after_turn_suspended() {
+    crate::kit::atoms::init_atoms();
+    *VIEW_MODELS.state().write() = ViewModelsSnapshot::default();
+    BG_DISPLAY.state().write().clear();
+    BG_LIVE_DETAIL.state().write().clear();
+    crate::kit::atoms::BG_AGENT_IDS.state().write().clear();
+    let mut state = make_state();
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::BgTaskStarted(crate::kit::acp_types::BgTaskEntry {
+            task_id: "task-1".into(),
+            kind: "agent".into(),
+            summary: "bg".into(),
+            started_at: String::new(),
+            pid: None,
+            revision: None,
+            status: None,
+            child_thread_id: None,
+        }),
+    );
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::SubagentStarted {
+            agent_id: "bg-agent".into(),
+            agent_name: "coder".into(),
+            is_background: true,
+            parent_tool_call_id: None,
+        },
+    );
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::TextChunk(TuiTextChunk {
+            text: "first".into(),
+            message_id: None,
+            agent_id: Some("bg-agent".into()),
+        }),
+    );
+    super::dispatch_and_notify(&mut state, &AcpEventData::TurnSuspended);
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::TextChunk(TuiTextChunk {
+            text: "+second".into(),
+            message_id: None,
+            agent_id: Some("bg-agent".into()),
+        }),
+    );
+
+    let group = {
+        let snap = VIEW_MODELS.state();
+        let snapshot = snap.read();
+        snapshot
+            .items
+            .iter()
+            .find_map(|item| match item {
+                TuiRenderUnit::TuiSubAgentGroup(g) if g.agent_id == "bg-agent" => Some(g.clone()),
+                _ => None,
+            })
+            .expect("归档后 VIEW_MODELS 仍留有 bg 组")
+    };
+    let group_texts: Vec<String> = group
+        .view_models
+        .iter()
+        .filter_map(|vm| match vm {
+            TuiRenderUnit::TuiAssistantBubble(b) => Some(b.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        group_texts,
+        vec!["first".to_string()],
+        "VIEW_MODELS 组应停在 turn 边界那一刻（冻结）"
+    );
+
+    let live_store = BG_LIVE_DETAIL.state();
+    let live_guard = live_store.read();
+    let detail = live_guard.get("task-1").expect("live detail");
+    let live_texts: Vec<String> = detail
+        .nested_units
+        .iter()
+        .filter_map(|vm| match vm {
+            TuiRenderUnit::TuiAssistantBubble(b) => Some(b.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        live_texts,
+        vec!["first+second".to_string()],
+        "跨边界后的 bg 内容只累积在 BG_LIVE_DETAIL"
+    );
+    // 面板靠这层对应关系把「选中的组」对到「哪一次运行」：agent_id 在 resume 时
+    // 被复用，只有 instance_id 能区分。
+    assert_eq!(
+        detail.subagent_instance_id.as_deref(),
+        Some(group.instance_id.as_str()),
+        "live 明细记录的 occurrence 必须与归档组一致"
+    );
+}
