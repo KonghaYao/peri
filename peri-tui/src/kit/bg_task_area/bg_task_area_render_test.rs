@@ -204,15 +204,15 @@ fn executions_and_plans_are_shown_separately() {
 #[serial]
 fn loading_failure_and_empty_snapshot_render_distinctly() {
     let _guard = BottomAtomsGuard::install();
-    // 空快照：只有成功的空列表才写成「无计划」。
+    // 成功的空快照表示零项：底部不出现任何 Cron 行。
     CRON_PROJECTION.set(ready_projection());
     let empty = render_area(80, 24, 2);
     assert!(
-        empty.contains("无计划") || empty.contains("no plans"),
-        "{empty}"
+        empty.trim().is_empty(),
+        "空快照不得渲染计划行或状态行：{empty:?}"
     );
 
-    // 加载中：不是零项。
+    // 加载中：不是零项，单独占一行状态行。
     CRON_PROJECTION.set(CronProjection {
         phase: CronProjectionPhase::Loading,
         error: None,
@@ -224,9 +224,13 @@ fn loading_failure_and_empty_snapshot_render_distinctly() {
         (loading.contains("读取") || loading.contains("reading")),
         "加载中必须单独呈现：{loading}"
     );
-    assert!(
-        !loading.contains("无计划") && !loading.contains("no plans"),
-        "加载中不得显示零项：{loading}"
+    assert_eq!(
+        loading
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count(),
+        1,
+        "加载中只占一行状态行：{loading}"
     );
 
     // 读取失败：带原因和重试入口。
@@ -264,9 +268,43 @@ fn unavailable_is_not_reported_as_zero_plans() {
         text.contains("不可用") || text.contains("unavailable"),
         "不可用必须单独呈现：{text}"
     );
+    assert_eq!(
+        text.lines().filter(|line| !line.trim().is_empty()).count(),
+        1,
+        "不可用只占一行状态行，不追加零项摘要：{text}"
+    );
+}
+
+/// #757 回归：成功但不含任何计划的快照不得在底部占一行。
+#[test]
+#[serial]
+fn ready_empty_snapshot_occupies_no_bottom_row() {
+    let _guard = BottomAtomsGuard::install();
+    CRON_PROJECTION.set(ready_projection());
+
+    // 1 行视口：旧行为会在这一行画出「◷ Cron  无计划」。
+    let one_row = render_area_with_budget(80, 1, 10);
     assert!(
-        !text.contains("无计划") && !text.contains("no plans"),
-        "{text}"
+        one_row.trim().is_empty(),
+        "零计划时底部区域不得占用任何一行：{one_row:?}"
+    );
+    let full = render_area(80, 24, 2);
+    assert!(full.trim().is_empty(), "零计划且无执行时底部为空：{full:?}");
+
+    // 同场景下执行行照常占行——不是「整体不渲染」。
+    *BG_DISPLAY.state().write() = vec![display_entry("task-shell", "shell")];
+    let with_execution = render_area(80, 24, 2);
+    assert!(
+        with_execution.contains("shell"),
+        "执行行不受零计划影响：{with_execution}"
+    );
+    assert_eq!(
+        with_execution
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count(),
+        1,
+        "零计划只留下执行行：{with_execution}"
     );
 }
 

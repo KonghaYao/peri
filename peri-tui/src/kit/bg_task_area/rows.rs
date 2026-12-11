@@ -53,9 +53,8 @@ pub(crate) enum BottomRow {
     Execution { sorted_index: usize },
     /// 第 `job_index` 条计划。
     CronPlan { job_index: usize, stale: bool },
-    /// 合并后的计划摘要（空间不足以逐条展示时）。
+    /// 合并后的计划摘要（空间不足以逐条展示时；至少两条计划才会产生）。
     CronSummary {
-        total: usize,
         enabled: usize,
         paused: usize,
         next: Option<DateTime<Utc>>,
@@ -69,6 +68,7 @@ pub(crate) enum BottomRow {
 ///
 /// - 执行行优先，保持当前活动的可见性；
 /// - 计划只在来源连续（会话号与重置代次都一致）时展示；
+/// - 成功的空快照表示零项，不为零项占行；
 /// - 空间不足时合并为一条摘要，完全没有可用行时不占用高度。
 #[must_use]
 pub(crate) fn plan_bottom_rows(
@@ -136,16 +136,10 @@ pub(crate) fn plan_bottom_rows(
     rows
 }
 
-/// 计划内容行：能放下就逐条，放不下合并一条摘要。
+/// 计划内容行：能放下就逐条，放不下合并一条摘要；零计划不占行。
 fn plan_rows(jobs: &[CronJobSummary], remaining: usize, stale: bool) -> Vec<BottomRow> {
     if jobs.is_empty() {
-        return vec![BottomRow::CronSummary {
-            total: 0,
-            enabled: 0,
-            paused: 0,
-            next: None,
-            stale,
-        }];
+        return Vec::new();
     }
     if jobs.len() <= remaining {
         return (0..jobs.len())
@@ -153,7 +147,6 @@ fn plan_rows(jobs: &[CronJobSummary], remaining: usize, stale: bool) -> Vec<Bott
             .collect();
     }
     vec![BottomRow::CronSummary {
-        total: jobs.len(),
         enabled: jobs.iter().filter(|job| job.enabled).count(),
         paused: jobs.iter().filter(|job| !job.enabled).count(),
         next: cron_format::nearest_next_fire(jobs),
