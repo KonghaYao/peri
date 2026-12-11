@@ -949,3 +949,6 @@ fn sha256_bytes_hex(bytes: &[u8]) -> String {
 
 #[path = "resource_tool_recovery_test.rs"]
 mod recovery_tests;
+
+#[path = "resource_tool_capability_test.rs"]
+mod capability_tests;

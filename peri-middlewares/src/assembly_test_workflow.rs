@@ -42,6 +42,16 @@ fn workflow_build_tools_filters_disabled() {
     {
         let builtin_tool_declarations = peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES
             .iter()
+            .filter(|instance| {
+                peri_acp_types::builtin_mcp::capability(instance.name).is_some_and(|capability| {
+                    capability.inherited_in(
+                        peri_acp_types::meta_harness::ExecutionProfile::Workflow {
+                            broker: false,
+                            permission_mode: false,
+                        },
+                    )
+                })
+            })
             .flat_map(|instance| instance.tools.iter())
             .map(|declaration| (declaration.legacy_name, declaration.direct));
         for (name, direct) in builtin_tool_declarations {

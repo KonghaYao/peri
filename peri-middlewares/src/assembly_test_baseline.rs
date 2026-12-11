@@ -67,12 +67,11 @@ fn blueprint_sequence_is_canonical() {
             "ToolSearch",
             // 第七组：Goal（Goal 在链最后）
             "Goal",
-            // 第八组：工作区 Kanban + Coordinator（Coordinator 必须在链末过滤工具视图）
-            "Kanban",
+            // 第八组：Coordinator（必须在链末过滤工具视图；Kanban 已迁为 builtin 能力）
             "Coordinator",
         ]
     );
-    assert_eq!(slots.len(), 19, "蓝本槽位恰 19 个");
+    assert_eq!(slots.len(), 18, "蓝本槽位恰 18 个");
 }
 
 fn slot_name(slot: &ChainSlot) -> &'static str {
@@ -94,7 +93,6 @@ fn slot_name(slot: &ChainSlot) -> &'static str {
         ChainSlot::Mcp => "Mcp",
         ChainSlot::ToolSearch => "ToolSearch",
         ChainSlot::Goal => "Goal",
-        ChainSlot::Kanban => "Kanban",
         ChainSlot::Coordinator => "Coordinator",
     }
 }
@@ -124,11 +122,11 @@ fn default_config_produces_canonical_chain() {
     );
 }
 
-/// `kanban-v1` 开启的装配面：Todo 关闭，Kanban 提供 direct 工具，Coordinator 在链末。
+/// `coordinator-v1` 开启的装配面：Todo 关闭，链末只有 Coordinator（Kanban 已迁为
+/// builtin `kanban` 能力，不再由链槽提供静态工具）。
 #[test]
-fn kanban_flag_enabled_assembles_board_and_coordinator() {
+fn kanban_flag_enabled_keeps_coordinator_at_chain_end() {
     let mut ctx = super::base_context();
-    ctx.meta_harness_disabled.remove("KanbanMiddleware");
     ctx.meta_harness_disabled.remove("CoordinatorMiddleware");
     ctx.meta_harness_disabled
         .insert("TodoMiddleware".to_string());
@@ -139,20 +137,19 @@ fn kanban_flag_enabled_assembles_board_and_coordinator() {
         "flag 开启时 Todo 必须下线: {names:?}"
     );
     assert_eq!(
-        names.get(names.len().saturating_sub(2)..),
-        Some(
-            &[
-                "KanbanMiddleware".to_string(),
-                "CoordinatorMiddleware".to_string()
-            ][..]
-        ),
-        "Kanban 之后必须紧跟链末 Coordinator: {names:?}"
+        names.last().map(String::as_str),
+        Some("CoordinatorMiddleware"),
+        "Coordinator 必须在链末: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name == "KanbanMiddleware"),
+        "Kanban 链槽已删除: {names:?}"
     );
 
     let tools = super::assemble_tool_names(&ctx);
     assert!(
-        tools.iter().any(|name| name == "Kanban"),
-        "Kanban 槽位必须提供 direct 工具: {tools:?}"
+        !tools.iter().any(|name| name == "Kanban"),
+        "Kanban 只能经 MCP bridge 提供: {tools:?}"
     );
     assert!(
         tools.iter().any(|name| name == "Agent"),

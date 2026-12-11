@@ -647,9 +647,6 @@ async fn serve_view_only_resume(
         &caps,
         cfg.session_manager.command_registry_for(&session_id),
         cfg.stdio_command_filter,
-        cfg.session_manager
-            .coordinator_mode_for(&session_id)
-            .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
     if let Some(mode) = cfg.session_manager.coordinator_mode_for(&session_id) {
@@ -708,9 +705,6 @@ async fn finish_load_response(
         &session_caps,
         cfg.session_manager.command_registry_for(session_id),
         cfg.stdio_command_filter,
-        cfg.session_manager
-            .coordinator_mode_for(session_id)
-            .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
     // TUI 在会话边界会清空 footer 开关；宿主仍激活时必须把当前模式重新通知。
@@ -775,10 +769,6 @@ pub(crate) async fn handle_resume_shared(
             &caps,
             local.session_manager.command_registry_for(&prepared.id),
             local.stdio_command_filter,
-            local
-                .session_manager
-                .coordinator_mode_for(&prepared.id)
-                .is_some_and(|mode| mode.beta_enabled()),
         )
         .await;
         if let Some(mode) = local.session_manager.coordinator_mode_for(&prepared.id) {

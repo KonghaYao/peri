@@ -420,10 +420,11 @@ pub static MEMORY_LIST: AtomStatic<Vec<MemoryEntry>> = AtomStatic::new(Vec::new)
 pub static TODO_ITEMS: AtomStatic<Vec<crate::kit::message_area::TodoItem>> =
     AtomStatic::new(Vec::new);
 
-/// 当前会话是否开启 Coordinator 模式（`/coordinator`）。
+/// 当前会话是否开启 Coordinator 模式（由 `coordinator-v1` beta flag 决定）。
 ///
 /// 由 `peri/agent_event` 的 CoordinatorMode 投影写入；会话边界重置为 false。
-/// 激活时 MessageArea footer 用工作区看板摘要占用原 todo 行，并驱动快照轮询。
+/// 激活时 MessageArea footer 用工作区看板摘要占用原 todo 行并驱动快照轮询，
+/// 状态栏 Row1 在权限模式段后显示轻量标签。
 pub static COORDINATOR_ACTIVE: AtomStatic<bool> = AtomStatic::new(|| false);
 
 /// Coordinator footer 的快照变更信号，仅在看板投影变化且 footer 活跃时递增。

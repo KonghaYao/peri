@@ -89,7 +89,7 @@ fn plugin_entry(fullname: &str, plugin: &str) -> Arc<RouteEntry> {
 
 // ─── 投影纯函数（Phase 3 步骤 3/7）──────────────────────────────────────────
 
-/// 无 cap（外部客户端）：availableCommands = 仅注册表投影条目（基座 5 条
+/// 无 cap（外部客户端）：availableCommands = 仅注册表投影条目（基座 4 条
 /// 内置），无 ui / skill / mcp 条目；每条 name = Level1 裸名、_meta.periKind /
 /// periLevel 恒有（任务书 Step 7 断言面）。
 #[test]
@@ -100,12 +100,12 @@ fn test_update_no_caps_projects_registry_entries_only() {
     let value = serde_json::to_value(&update).unwrap();
     let commands = value["availableCommands"].as_array().unwrap();
 
-    assert_eq!(commands.len(), 5, "无 cap 时仅注册表投影（基座 5 条内置）");
+    assert_eq!(commands.len(), 4, "无 cap 时仅注册表投影（基座 4 条内置）");
     let names: Vec<&str> = commands
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
-    for base in ["compact", "clear", "rewind", "loop", "coordinator"] {
+    for base in ["compact", "clear", "rewind", "loop"] {
         assert!(names.contains(&base), "基座条目 {base} 应存在: {names:?}");
     }
     for c in commands {
@@ -189,7 +189,7 @@ fn test_update_all_enabled_includes_default_ui_details() {
         .map(|c| c["name"].as_str().unwrap())
         .collect();
 
-    for base in ["compact", "clear", "rewind", "loop", "coordinator"] {
+    for base in ["compact", "clear", "rewind", "loop"] {
         assert!(names.contains(&base), "基座条目 {base} 应存在: {names:?}");
     }
     for ui in [
@@ -205,7 +205,7 @@ fn test_update_all_enabled_includes_default_ui_details() {
             .any(|c| c["name"] == "clear" && c["_meta"]["periKind"] == "panel"),
         "ui:clear 与 core:clear 第一等级裸名冲突，注册应被纯拒绝（warn）"
     );
-    assert_eq!(commands.len(), 15, "基座 5 + ui 注册成功 10 = 15 条");
+    assert_eq!(commands.len(), 14, "基座 4 + ui 注册成功 10 = 14 条");
 
     // 断言每条条目 _meta.periKind / periLevel 存在、name = 投影名（Level1
     // 裸名——core/ui 域均无域前缀，域归属只经 periKind 区分）
@@ -408,8 +408,8 @@ fn test_update_local_skill_same_name_as_builtin_only_builtin_exists() {
     let commands = value["availableCommands"].as_array().unwrap();
     assert_eq!(
         commands.len(),
-        5,
-        "投影 = snapshot 全量：同名 skill 未入表，仅内置 5 条"
+        4,
+        "投影 = snapshot 全量：同名 skill 未入表，仅内置 4 条"
     );
     let names: Vec<&str> = commands
         .iter()

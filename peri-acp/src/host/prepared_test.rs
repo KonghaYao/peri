@@ -584,6 +584,27 @@ async fn remote_workspace_declaration_freezes_unavailable_runtime_env_without_pr
     assert_eq!(decoded.runtime_env(), None);
 }
 
+/// 反例：本地会话未声明 `workspace` url 时不得被误判为远端。
+#[tokio::test]
+async fn local_session_without_workspace_url_is_not_remote() {
+    let tmp = TempDir::new().unwrap();
+    let host = prepared_test_host(&tmp, None).await;
+    assert!(
+        !crate::host::workspace::workspace_is_remote(&host, &HashMap::new()),
+        "无 workspace 声明时必须是本地会话"
+    );
+
+    let local: peri_acp_types::plugin::McpServerConfig =
+        serde_json::from_value(serde_json::json!({"command": "workspace"})).unwrap();
+    assert!(
+        !crate::host::workspace::workspace_is_remote(
+            &host,
+            &HashMap::from([("workspace".to_string(), local)])
+        ),
+        "本地 command workspace 不得被判为 remote"
+    );
+}
+
 /// 绑定声明的沙箱可见根（`_meta["peri.workspacePath"]`）只改写 agent 可见的
 /// 环境块：`Working directory` 渲染沙箱根，会话操作 cwd 保持不变。
 #[tokio::test]

@@ -210,7 +210,7 @@ pub enum AcpEventData {
         blocked_reason: Option<String>,
     },
 
-    /// 会话级 Coordinator 模式状态（`/coordinator` 切换后立即到达）。
+    /// 会话级 Coordinator 模式状态（会话发布或 attach 时到达）。
     /// 激活时 MessageArea footer 用看板摘要占用 todo 行；未激活时保持 todo 路径。
     CoordinatorMode {
         active: bool,

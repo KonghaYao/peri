@@ -93,6 +93,20 @@ impl fmt::Display for CapabilitySource {
     }
 }
 
+/// Expected capability names, derived from the single capability table.
+pub(crate) fn expected_capability_names() -> String {
+    BUILTIN_CAPABILITY_NAMES.join(", ")
+}
+
+/// Expected legacy policy keys, derived from the same capability table.
+pub(crate) fn expected_legacy_policy_keys() -> String {
+    BuiltinCapability::ALL
+        .iter()
+        .map(|capability| capability.legacy_policy_key())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CapabilityError {
     #[error("MCP capability configuration must be a JSON object")]
@@ -116,12 +130,10 @@ pub enum CapabilityError {
     #[error("legacy meta_harness key `{key}` must be a boolean")]
     InvalidLegacyPolicyValue { key: String },
     #[error(
-        "unknown legacy meta_harness policy key `{key}` (expected one of: \
-         WorkspaceMiddleware, WebMiddleware, ArtifactMiddleware, CronMiddleware, \
-         MonitorMiddleware, WorkflowMiddleware); \
+        "unknown legacy meta_harness policy key `{key}` (expected one of: {expected}); \
          map it to a capability or remove it, it is not silently ignored"
     )]
-    UnknownLegacyPolicyKey { key: String },
+    UnknownLegacyPolicyKey { key: String, expected: String },
     #[error("legacy mcpServers.{name} entry must be a JSON object")]
     InvalidLegacyInstance { name: String },
     #[error("legacy mcpServers.{name}.disabled must be a boolean")]
@@ -141,12 +153,12 @@ pub enum CapabilityError {
     },
     #[error(
         "unknown builtin MCP capability: `{name}` \
-         (expected one of: workspace, web, artifact, cron, monitor, workflow; \
-         origin: {origin})"
+         (expected one of: {expected}; origin: {origin})"
     )]
     UnknownCapability {
         name: String,
         origin: CapabilitySource,
+        expected: String,
     },
     #[error("empty capability name from {origin}")]
     EmptyCapabilityToken { origin: CapabilitySource },
@@ -237,6 +249,7 @@ where
                         CapabilityError::UnknownCapability {
                             name: name.to_string(),
                             origin: source,
+                            expected: expected_capability_names(),
                         }
                     })?;
                     if !names.insert(capability) {
@@ -397,7 +410,10 @@ fn parse_legacy_policy_map(
     for (key, value) in map {
         let Some(capability) = capability_from_legacy_policy_key(key) else {
             if key.ends_with("Middleware") {
-                return Err(CapabilityError::UnknownLegacyPolicyKey { key: key.clone() });
+                return Err(CapabilityError::UnknownLegacyPolicyKey {
+                    key: key.clone(),
+                    expected: expected_legacy_policy_keys(),
+                });
             }
             continue;
         };

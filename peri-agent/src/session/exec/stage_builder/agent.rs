@@ -252,7 +252,6 @@ fn project_assembly(input: &StageBuildInput, turn: TurnAssembly) -> AssemblyCont
     } = thread_persistence;
     AssemblyContext {
         cwd: input.cwd.clone(),
-        kanban_root: input.kanban_root.clone(),
         cancel: input.cancel.clone(),
         broker: input.broker.clone(),
         permission_mode: input.permission_mode.clone(),

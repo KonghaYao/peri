@@ -323,8 +323,9 @@ pub(crate) fn decode_frozen_snapshot(raw: &str) -> Result<FrozenSessionData, Fro
         }),
     );
     // 恢复必须像新建一样按**持久化的** flag 重放默认装配策略：PR 之前的快照既没有
-    // `kanban-v1` 覆盖也没有对应关闭项，若原样恢复会让关闭态同时装配 Kanban 与 Todo。
-    // 策略只插入关闭项，因此显式关闭仍然优先；不读取当轮 settings。
+    // `coordinator-v1` 覆盖也没有对应关闭项，若原样恢复会让关闭态同时启用 kanban 能力与
+    // Todo。旧 blob 的 `kanban-v1` 由 `BetaFlags::from_values` 归一化为新键；新旧同时
+    // 存在时新键胜出。策略只插入关闭项，因此显式关闭仍然优先；不读取当轮 settings。
     super::frozen::apply_kanban_flag_policy(&mut meta_harness, &beta_flags);
     // D5：旧快照的覆盖总预算只诊断、不改写（返回值与正文逐字保持）。
     crate::prompt::section_validation::log_override_budget_audit(&meta_harness);

@@ -165,7 +165,6 @@ fn make_intercept_request<'a>(
         session_id,
         request_id: None,
         cancel,
-        coordinator_mode: None,
         session_resources: None,
         thread_id: None,
         frozen_claude_md: None,

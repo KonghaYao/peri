@@ -2,8 +2,9 @@
 //!
 //! 设计单一事实源：`docs/design/05-beta-flags.md`。flag **存在性**的唯一权威是本模块
 //! 的 [`BETA_FLAGS`]（与 MetaHarness 常量表同址，集中声明）：settings 校验、装配方
-//! 与 TUI 都从本表取值，消费方**不写字符串字面量**。当前注册 `kanban-v1`（默认关闭）；
-//! 已转正的 `full-async-tools` 不再保留条目，新增 flag 仍按本契约接入。
+//! 与 TUI 都从本表取值，消费方**不写字符串字面量**。当前注册 `coordinator-v1`
+//! （默认关闭）；旧 `kanban-v1` 只作为 legacy 别名保留一个发布周期，由 [`canonical_id`]
+//! 归一化。已转正的 `full-async-tools` 不再保留条目，新增 flag 仍按本契约接入。
 //!
 //! 边界（设计 §定位）：
 //! - flag 不是通用配置：常态能力参数用各自领域的 typed 字段表达；
@@ -23,28 +24,46 @@ use std::collections::BTreeMap;
 /// 注册表条目：稳定 id 与 canonical 描述。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BetaFlag {
-    /// 稳定 id（kebab-case）。一经发布不得改名（settings 键 / 日志 / 面板身份），
-    /// 改名等同于「废除 + 引入」。
+    /// 稳定 id（kebab-case）。本次为一次性迁移：`kanban-v1` → `coordinator-v1`；
+    /// 旧 id 只作为 legacy 别名保留一个发布周期，之后删除。
     pub id: &'static str,
     /// canonical 描述：面板 i18n key `beta-desc-<id>` 缺失时的回退文本。
     pub description: &'static str,
 }
 
-/// `kanban-v1`：工作区 Kanban 看板与 coordinator 模式。
-pub const KANBAN_V1: &str = "kanban-v1";
+/// `coordinator-v1`：Coordinator（含 Kanban）开关。
+pub const COORDINATOR_V1: &str = "coordinator-v1";
+
+/// 旧 `kanban-v1`：只作为 legacy 别名保留一个发布周期，不再出现在 [`BETA_FLAGS`]。
+pub const LEGACY_KANBAN_V1: &str = "kanban-v1";
+
+/// flag id 的唯一别名归一化入口：旧 id → 新 id。
+///
+/// 配置迁移、[`BetaFlags::from_values`]、[`find`] 与 `is_known` 都经本函数；
+/// 不新增第二份映射。未知 id 返回 `None`。
+#[must_use]
+pub fn canonical_id(id: &str) -> Option<&'static str> {
+    match id {
+        COORDINATOR_V1 | LEGACY_KANBAN_V1 => Some(COORDINATOR_V1),
+        _ => None,
+    }
+}
 
 /// Beta flag 清单（顺序即 TUI 面板区块顺序，发布后保持稳定）。
 ///
-/// `kanban-v1` 默认关闭：开启后 Kanban 替换 TodoWrite，并启用 coordinator 看板事件。
+/// `coordinator-v1` 默认关闭：开启后 Kanban 替换 TodoWrite，并激活 coordinator 模式。
 /// 注册表只为 flag 提供身份；装配方按冻结值消费，不在此处解释能力语义。
 pub const BETA_FLAGS: &[BetaFlag] = &[BetaFlag {
-    id: KANBAN_V1,
+    id: COORDINATOR_V1,
     description: "Workspace kanban board (goal -> task -> item) for coordinator mode.",
 }];
 
-/// 按 id 查注册表条目；未命中返回 `None`（未知 id 不是错误，按未覆盖处理）。
+/// 按 id 查注册表条目；旧 `kanban-v1` 归一化后仍解析到新条目。
+///
+/// 未知 id 不是错误，按未覆盖处理。
 pub fn find(id: &str) -> Option<&'static BetaFlag> {
-    BETA_FLAGS.iter().find(|flag| flag.id == id)
+    let canonical = canonical_id(id)?;
+    BETA_FLAGS.iter().find(|flag| flag.id == canonical)
 }
 
 /// 覆盖来源层（诊断用；`explain` 与装配期日志的事实源）。
@@ -73,21 +92,30 @@ pub struct BetaFlags {
 }
 
 impl BetaFlags {
-    /// 从已覆盖条目构造（键为已由注册表校验过的 flag id）。
+    /// 从已覆盖条目构造：旧 `kanban-v1` 归一化为 `coordinator-v1`，双键时新键胜出。
     pub fn from_values(entries: impl IntoIterator<Item = (String, BetaFlagValue)>) -> Self {
-        Self {
-            overrides: entries.into_iter().collect(),
+        let mut overrides = BTreeMap::new();
+        for (id, value) in entries {
+            if id == LEGACY_KANBAN_V1 && overrides.contains_key(COORDINATOR_V1) {
+                continue;
+            }
+            let canonical = canonical_id(&id).unwrap_or(&id).to_string();
+            overrides.insert(canonical, value);
         }
+        Self { overrides }
     }
 
-    /// 有效值：未覆盖、未知 id 与空投影一律 false。
+    /// 有效值：未覆盖、未知 id 与空投影一律 false；旧 id 读取归一化到新 id。
     pub fn is_enabled(&self, id: &str) -> bool {
-        self.overrides.get(id).is_some_and(|value| value.enabled)
+        self.value(id).is_some_and(|value| value.enabled)
     }
 
     /// 已覆盖条目的值（未覆盖返回 `None`，与「显式 false」区分）。
+    ///
+    /// 读取旧 `kanban-v1` 时回退到规范 id，便于旧配置校验。
     pub fn value(&self, id: &str) -> Option<BetaFlagValue> {
-        self.overrides.get(id).copied()
+        let canonical = canonical_id(id).unwrap_or(id);
+        self.overrides.get(canonical).copied()
     }
 
     /// 已覆盖条目（含值）的只读快照，按 id 稳定顺序（持久化编码与诊断消费）。

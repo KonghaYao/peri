@@ -1,6 +1,6 @@
 //! `config.betas` 覆盖表测试：解析、合并、差异提取（设计 §配置面接入）。
 
-use super::AppConfig;
+use super::{AppConfig, BetasConfig};
 
 /// 覆盖表按 bool 稀疏 map 解析，缺省为空（不落盘）。
 #[test]
@@ -96,4 +96,38 @@ fn betas_extract_overrides_keeps_only_diff() {
         extracted.betas.is_default(),
         "与 global 同值的键不写回工作区"
     );
+}
+
+#[test]
+fn legacy_kanban_key_migrates_to_coordinator_in_memory() {
+    let json = r#"{"betas":{"kanban-v1":true}}"#;
+    let mut cfg: AppConfig = serde_json::from_str(json).unwrap();
+    cfg.betas.validate();
+    assert_eq!(cfg.betas.get("coordinator-v1"), Some(true));
+    assert_eq!(cfg.betas.get("kanban-v1"), Some(true));
+    assert!(!cfg.betas.overrides.contains_key("kanban-v1"));
+}
+
+#[test]
+fn coordinator_key_wins_when_both_present() {
+    let json = r#"{"betas":{"kanban-v1":true,"coordinator-v1":false}}"#;
+    let mut cfg: AppConfig = serde_json::from_str(json).unwrap();
+    cfg.betas.validate();
+    assert_eq!(cfg.betas.get("coordinator-v1"), Some(false));
+    assert!(!cfg.betas.overrides.contains_key("kanban-v1"));
+}
+
+#[test]
+fn set_legacy_key_writes_canonical_and_removes_old() {
+    let mut cfg = BetasConfig::default();
+    cfg.set("kanban-v1", true);
+    assert_eq!(cfg.overrides.get("coordinator-v1"), Some(&true));
+    assert!(!cfg.overrides.contains_key("kanban-v1"));
+    assert_eq!(cfg.get("kanban-v1"), Some(true));
+}
+
+#[test]
+fn get_falls_back_to_legacy_key_before_validation() {
+    let cfg: BetasConfig = serde_json::from_str(r#"{"kanban-v1":true}"#).unwrap();
+    assert_eq!(cfg.get("coordinator-v1"), Some(true));
 }

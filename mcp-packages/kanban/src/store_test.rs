@@ -2,9 +2,9 @@
 
 use std::fs;
 
-use crate::kanban::parser::render_goal;
-use crate::kanban::store::{goal_file_stem, write_atomic_with_temp, KanbanStore};
-use crate::kanban::types::{
+use crate::parser::render_goal;
+use crate::store::{goal_file_stem, write_atomic_with_temp, KanbanStore};
+use crate::types::{
     new_goal_id, new_item_id, new_task_id, Goal, GoalStatus, Item, ItemStatus, Priority, Task,
     TaskStatus,
 };

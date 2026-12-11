@@ -296,3 +296,10 @@ pub(super) const WORKFLOW_CAPABILITY_TOOLS: &[CapabilityTool] = &[
         false
     ),
 ];
+
+pub(super) const KANBAN_CAPABILITY_TOOLS: &[CapabilityTool] = &[direct!(
+    "Kanban",
+    ContextRetention::StateBearing,
+    true,
+    None
+)];

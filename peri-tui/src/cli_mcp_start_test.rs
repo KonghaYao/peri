@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use peri_acp_types::builtin_mcp::BUILTIN_RESERVED_INSTANCE_NAMES;
+use peri_acp_types::builtin_mcp::v5::BUILTIN_CAPABILITY_NAMES;
 use peri_middlewares::mcp::standalone::Target;
 
 use super::{Args, display_path, resolve_options, run};
@@ -171,7 +172,11 @@ fn peri_positional_selects_the_single_exit() {
     ]))
     .unwrap();
     let Target::Capabilities(capabilities) = options.target;
-    assert_eq!(capabilities.len(), 6, "{capabilities:?}");
+    assert_eq!(
+        capabilities.len(),
+        BUILTIN_CAPABILITY_NAMES.len(),
+        "{capabilities:?}"
+    );
 }
 
 #[test]
@@ -286,10 +291,12 @@ fn legacy_six_entries_map_to_caps_in_mcp_file() {
         workspace_arg(dir.path()),
     ]))
     .unwrap();
-    assert_eq!(
-        options.target,
-        Target::Capabilities(vec!["monitor".to_owned()])
-    );
+    let expected: Vec<String> = BUILTIN_CAPABILITY_NAMES
+        .iter()
+        .filter(|name| matches!(**name, "monitor" | "kanban"))
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert_eq!(options.target, Target::Capabilities(expected));
 }
 
 #[test]
@@ -302,20 +309,14 @@ fn no_selection_defaults_to_all_capabilities() {
     ]))
     .unwrap();
     let Target::Capabilities(capabilities) = options.target;
-    for name in [
-        "workspace",
-        "web",
-        "artifact",
-        "cron",
-        "monitor",
-        "workflow",
-    ] {
-        assert!(
-            capabilities.iter().any(|capability| capability == name),
-            "missing {name}: {capabilities:?}"
-        );
-    }
-    assert_eq!(capabilities.len(), 6);
+    assert_eq!(
+        capabilities,
+        BUILTIN_CAPABILITY_NAMES
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>(),
+        "默认选择必须来自能力表"
+    );
 }
 
 #[test]
@@ -357,7 +358,7 @@ fn all_is_parsed_as_every_capability() {
     ]))
     .unwrap();
     let Target::Capabilities(capabilities) = options.target;
-    assert_eq!(capabilities.len(), 6);
+    assert_eq!(capabilities.len(), BUILTIN_CAPABILITY_NAMES.len());
 }
 
 #[test]
@@ -450,6 +451,10 @@ fn misplaced_capabilities_and_legacy_overrides_are_typed_errors() {
     ]))
     .unwrap();
     let Target::Capabilities(capabilities) = options.target;
-    assert_eq!(capabilities.len(), 5, "{capabilities:?}");
-    assert!(!capabilities.iter().any(|name| name == "web"));
+    let expected: Vec<String> = BUILTIN_CAPABILITY_NAMES
+        .iter()
+        .filter(|name| **name != "web")
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert_eq!(capabilities, expected, "{capabilities:?}");
 }

@@ -94,8 +94,6 @@ declare_owners! {
     // `"ToolSearch": false` 同时下线 middleware 与其 meta 工具。
     ToolSearch("ToolSearch", true, false) ["ToolSearch","ToolInvoke"] {},
     Goal("GoalMiddleware", false, false) ["goal"] {},
-    // 工作区 Kanban 看板（`kanban-v1` 冻结值控制）：只在主链提供 direct `Kanban` 工具。
-    Kanban("KanbanMiddleware", false, false) ["Kanban"] {},
     // Coordinator 模式必须最后装配：它的 `before_reason_catalog` 过滤所有上游
     // middleware 贡献后的最终工具视图（设计 §6）。
     Coordinator("CoordinatorMiddleware", false, false) [] {},

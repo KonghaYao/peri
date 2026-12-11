@@ -138,7 +138,6 @@ where
 
     let ctx = AssemblyContext {
         cwd: cwd.to_owned(),
-        kanban_root: std::path::PathBuf::from(cwd),
         cancel,
         broker,
         permission_mode: Arc::clone(&cfg.permission_mode),

@@ -4,17 +4,19 @@
 
 ## 1.2 取代的 v4 条款
 
-默认宿主注入一个 builtin system MCP，wire 名为 `peri`。一个 transport 承载多个 capability，workspace、web、artifact、cron、monitor、workflow 各自拥有 handler、资源根、任务和关闭策略。外部 MCP 保留各自连接和会话来源。迁移期的逐实例装配只经部署开关选择。
+默认宿主注入一个 builtin system MCP，wire 名为 `peri`。一个 transport 承载多个 capability，`workspace`、`web`、`artifact`、`cron`、`monitor`、`workflow`、`kanban` 各自拥有 handler、资源根、任务和关闭策略。外部 MCP 保留各自连接和会话来源。迁移期的逐实例装配只经部署开关选择。
 
 ## 出口如何路由
 
 | 请求 | 选择归属 | 关闭或故障 |
 | --- | --- | --- |
 | 列工具、调用 | 声明表把 wire 原名绑定到 capability；direct 保持原名，deferred 以 `mcp__peri__<原名>` 暴露。 | 投影和服务端执行使用有效能力集，猜到名字也无法调用已关闭能力。 |
-| 读资源、订阅 | URI 和资源模板映射到所属 handler，订阅沿同一路径发往资源所有者。 | 关闭能力应撤下目录、拒绝读取并释放订阅。 |
+| 读资源、订阅 | URI 按 scheme 归属能力：`kanban://` 路由到 `kanban`，`workspace://` / `skill://` / `agent://` / `peri-instruction://` 等路由到 `workspace`；订阅沿同一路径发往资源所有者。 | 关闭能力应撤下目录、拒绝读取并释放订阅；资源继承与工具面使用同一 `CapabilityInheritance`。 |
 | 后台任务 | 创建时记录 task ID 与 capability 归属，保留会话 owner，再路由查询、取消和投递。 | 进程内各能力分开结算；整个出口 transport 中断影响该连接上所有能力。 |
 
 配置冻结能力集，运行时 readiness 在此基础上区分 ready、degraded、disabled。局部失败可收缩有效面，全部失败时启动依赖拒绝放行；能力的继承、实际访问、宿主任务和面板都应反映同一结论。批准的关闭矩阵与真实部署覆盖范围分开记录。
+
+v5 能力表固定七项。`kanban` 依赖 `workspace`；关闭集由 `closed_capability_names` 做依赖传递闭包，因此关闭 `workspace` 会同步关闭 `kanban`，router 不以“依赖缺失”整体失败。`kanban` 的 `CapabilityInheritance` 为 `{subagent:false, workflow:false}`，主链独占；子 Agent / Workflow 的工具面与 `mcp_read_resource` 资源读取都按同一继承策略拒绝 `kanban://`。`McpMiddleware` 关闭、`builtin_mcp` 部署能力缺席、远端 / Vault / bare 会话也在冻结期关闭 `kanban`。
 
 部署 `PERI_MCP_BUILTIN` 缺省使用 v5，`legacy` / `v4` 选择旧实例，`off` / `0` 零注入。兼容表由 v5 声明导出；旧逐实例配置与 middleware 策略键显式映射，旧 transcript 名可展示、过滤，v5 执行不接受旧 builtin 前缀。退出兼容期须确认旧配置可解释、仍需冷恢复的会话能读取、外部 MCP 不受影响。部署开关只影响新会话装配，已有会话不热切换；冷恢复按会话冻结的装配模式解释。Standalone `peri mcp-start peri` 的显式 `--capability` 优先于工作区扩展 `mcpServers.peri.x-peri.capabilities`。
 

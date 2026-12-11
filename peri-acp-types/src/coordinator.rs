@@ -2,9 +2,8 @@
 //!
 //! 只承载「当前会话是否把工具面收缩到 Kanban / Agent / AskUserQuestion 与只读
 //! skill 指令工具」这一内存事实；
-//! 不持久化、不解释看板语义。`beta_enabled` 来自会话冻结的 `kanban-v1` 值与显式
-//! 槽位关闭集，决定 `/coordinator` 与命令投影是否可用；`active` 由用户命令切换，
-//! 重启后归零。
+//! 不持久化、不解释看板语义。`beta_enabled` 来自会话冻结的 `coordinator-v1` 值与显式
+//! 槽位关闭集；会话发布时 `active` 与 `beta_enabled` 同源写入，没有用户命令开关。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,7 +15,8 @@ pub struct CoordinatorMode {
 }
 
 impl CoordinatorMode {
-    /// `beta_enabled` = 会话冻结的 `kanban-v1` 值；模式初始关闭。
+    /// `beta_enabled` = 会话冻结的 `coordinator-v1` 值；裸构造不自动激活，
+    /// 由会话发布点同时写入 `active`。
     #[must_use]
     pub fn new(beta_enabled: bool) -> Self {
         Self {
@@ -30,7 +30,7 @@ impl CoordinatorMode {
         self.beta_enabled.load(Ordering::SeqCst)
     }
 
-    /// 由会话冻结值写入一次；命令与投影都读这一份，不各自解释 flag。
+    /// 由会话冻结值写入一次；beta 决定能力可用性，会话发布点按同值激活。
     pub fn set_beta_enabled(&self, enabled: bool) {
         self.beta_enabled.store(enabled, Ordering::SeqCst);
     }

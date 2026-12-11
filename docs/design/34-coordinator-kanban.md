@@ -1,8 +1,8 @@
 # Coordinator 模式与 Kanban 三层任务模型
 
-> 状态：已批准目标设计。适用于工作区级任务协调；不覆盖跨工作区聚合、在途执行恢复与 Workflow 调度。
+> 状态：已批准目标设计；状态栏 Coordinator 标签已实现。适用于工作区级任务协调；不覆盖跨工作区聚合、在途执行恢复与 Workflow 调度。
 
-Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUserQuestion`，以及只读的 skill 指令工具 `SkillTool` / `DiscoverSkillsTool`；`Kanban` 是工作区唯一的 goal → task → item 持久看板。用户通过 `/coordinator` 控制模式，模型不能自行开关。执行由 `Agent` 子任务承担，完成由独立 verifier 判定，coordinator 只维护看板状态。
+Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUserQuestion`，以及只读的 skill 指令工具 `SkillTool` / `DiscoverSkillsTool`；`Kanban` 是工作区唯一的 goal → task → item 持久看板。`coordinator-v1` 开启且 `kanban` 能力可用时，新会话在发布时默认进入该模式；模型不能自行开关。执行由 `Agent` 子任务承担，完成由独立 verifier 判定，coordinator 只维护看板状态。
 
 ## 1. 目标与边界
 
@@ -25,32 +25,32 @@ Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUse
 
 | 组件 | 责任 | 不负责 |
 | --- | --- | --- |
-| 用户 / TUI | 用 `/coordinator` 开关模式；查看看板；取消后台任务 | 不直接编辑看板 |
+| 用户 / TUI | 查看看板与模式状态；取消后台任务 | 不直接编辑看板、不切换模式 |
 | CoordinatorMiddleware | 持有会话级模式状态；过滤工具视图；注入提示词；替换 Agent 描述 | 不读文件、不执行任务 |
-| Kanban 工具 / Store | 解析、校验、读写 goal/task/item；生成 id；发布变更 | 不分派、不验收 |
+| `mcp-packages/kanban`（v5 能力 `kanban`） | 解析、校验、读写 goal/task/item；生成 id；提供 `Kanban` 工具与 `kanban://` 只读资源 | 不分派、不验收；不负责会话能力开关 |
 | Agent 工具 | 分派 executor 或 verifier；返回后台回执 | 不决定任务状态 |
 | Executor | 执行 task，回传改动、命令与证据 | 不自判完成 |
 | Verifier | 按验收项独立核对，回传 PASS/FAIL | 不改代码、不更新看板 |
-| ACP Host | 处理 `kanban/snapshot`；目标中发送 `peri/kanban`、`peri/coordinator`（首个实现仅快照） | 不解释任务语义 |
+| ACP Host | `kanban/snapshot` 的薄适配器：flag/admission 门控后读一次会话 MCP 资源并解包 envelope | 不读 store、不解释任务语义 |
 | TUI 面板 | 只读展示三层看板与状态 | 不写看板、不触发分派 |
 | 会话 Goal | 当前会话的续跑/阻塞意图 | 不与 kanban goal 自动同步 |
 
 ```mermaid
 flowchart LR
-  U[User] -->|/coordinator| C[Coordinator middleware]
+  U[User] -->|coordinator-v1 开启| C[Coordinator middleware]
   C --> K[Kanban tool]
   K --> F[.peri/kanban/*.md]
+  K --> R[kanban:// resource]
+  R --> T[TUI panel]
   C --> A[Agent]
   A --> E[Executor]
   A --> V[Verifier]
   E --> R[Background result]
   V --> R
   R --> C
-  K --> N[peri/kanban]
-  N --> T[TUI panel]
 ```
 
-模式状态只影响当前会话的工具视图。子 Agent 按各自定义装配工具，不继承 coordinator 的工具白名单；它们也没有 `Kanban` 工具，看板始终由 coordinator 独占写入。
+模式状态只影响当前会话的工具视图。`Kanban` 能力声明 `inheritance.subagent=false`、`inheritance.workflow=false`：子 Agent 与 Workflow 既看不到 `Kanban` 工具，也不能通过 `mcp_read_resource` 读取 `kanban://` 资源。看板始终由 coordinator 独占写入。
 
 ## 3. 领域模型与状态机
 
@@ -181,6 +181,8 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 
 模型可见名：`Kanban`。单个工具 + `action`，避免工具面膨胀。工具是 direct 工具，不经过 `ToolSearch`。
 
+能力归属：v5 单出口能力 `kanban`，依赖 `workspace`，执行绑定 `InProcess("host://kanban")`。能力关闭（flag 关闭、显式关闭、`workspace` 关闭、`McpMiddleware=false`、`builtin_mcp=false`、远端/Vault/bare）时，工具与 `kanban://` 资源读取同时不可用。资源读取按 RFC 3986 scheme 判定，`KANBAN://`、`kanban:snapshot` 等变体不会绕过能力门。
+
 | action | 必填 | 可选 | 结果 |
 | --- | --- | --- | --- |
 | `create_goal` | `title` | `description`、`priority` | 新 goal 与文件 |
@@ -214,12 +216,12 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 
 **进入与退出**
 
-1. 用户输入 `/coordinator`（无参数切换），或 `/coordinator on|off`。
-2. 命令由命令执行器拦截，不进入模型；模型没有切换工具。
-3. 模式是会话内状态，不持久化；新进程或冷恢复后回到关闭。同一宿主内的 warm `session/load`/attach 保留当前值，并重新向 TUI 发送一次当前模式，避免 footer 与宿主状态不一致。
-4. 切换在下一个 turn 边界生效；在途 turn 不打断。TUI 明确提示“下个 turn 生效”。
+1. `coordinator-v1` 是**新会话是否激活**的冻结开关：开启且 kanban 能力未被关闭集（显式关闭、workspace 依赖关闭、`McpMiddleware=false`、`builtin_mcp=false`、远端/Vault/bare）关闭时，会话发布即激活；关闭时不激活。
+2. 模式不是命令，不进入模型；模型没有切换工具。
+3. 模式是会话内状态，不持久化；新进程或冷恢复按会话冻结的 flag 重新激活。同一宿主内的 warm `session/load`/attach 保留当前值，并重新向 TUI 发送一次当前模式，避免 footer 与宿主状态不一致。
+4. 会话发布后立即生效；宿主在 `session/new`、fork、load、resume 发布后发送 `CoordinatorMode` 事件，TUI 据此切换 footer 与状态栏标签。
 5. 进入模式不修改现有会话 Goal；Goal 仍是会话执行意图，kanban goal 是工作区调度目标。
-6. 命令始终注册；beta flag 关闭时从命令投影过滤，显式调用返回 `kanban_disabled`。
+6. 不提供 slash 命令；beta 关闭时没有可显式启用的入口。
 
 **工具面**
 
@@ -238,19 +240,21 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 
 | 模块 | 责任 |
 | --- | --- |
-| `peri-middlewares/src/kanban` | 领域类型、Markdown parser/writer、Kanban store、`Kanban` 工具 |
+| `mcp-packages/kanban` | 领域类型、Markdown parser/writer、Kanban store、`Kanban` 工具、`kanban://` 资源与 envelope |
+| `peri-middlewares` | 能力装配：dispatch / router / `BuiltinInstanceContext.workspace_root`；资源继承门 |
 | `peri-middlewares/src/coordinator` | 模式状态、工具过滤、Agent 描述替换、提示词贡献 |
-| `peri-acp-types` | beta flag、事件/请求载荷、控制器端口 |
-| `peri-acp/src/session/command` | `/coordinator` 注册与执行 |
-| `peri-acp/src/host/requests` | `kanban/snapshot` 读取与事件转发 |
-| `peri-tui/src/kit` | 快照 reducer、Kanban 面板、状态栏、双语文案 |
+| `peri-acp-types` | 能力表、继承策略、依赖闭包、beta flag、事件/请求载荷 |
+| `peri-acp` | `kanban/snapshot` 薄适配、root/remote/bare 关闭策略、CoordinatorMode 发布 |
+| `peri-tui/src/kit` | 快照 reducer、Kanban 面板、状态栏、双语文案、Disabled 停止轮询 |
 
-1. 新增 `ChainSlot::Kanban` 与 `ChainSlot::Coordinator`；Kanban 提供工具与事件，Coordinator 挂在链末，确保过滤的是所有 middleware 贡献后的最终工具视图。
-2. 两个槽都受 `kanban-v1` 冻结值控制；关闭时都不装配。
-3. 开启时：只保留白名单；把 `Agent` 的显示描述替换为 coordinator 变体（schema 不变，`invoke` 委托原工具）；清空 deferred 索引。
-4. 关闭时：恢复原工具视图；不修改任何工具实例。
+1. Kanban 不再有链槽：v5 能力表声明 `kanban`，由 builtin MCP bridge 提供 direct `Kanban` 工具与 `kanban://` 资源；只有 `ChainSlot::Coordinator` 保留在链末，确保过滤的是所有 middleware 贡献后的最终工具视图。
+2. `coordinator-v1` 冻结值决定新会话是否激活 Coordinator 与 kanban 能力；能力关闭集（含依赖闭包）优先于 flag。
+3. 开启且能力可用时：只保留白名单；把 `Agent` 的显示描述替换为 coordinator 变体（schema 不变，`invoke` 委托原工具）；清空 deferred 索引。
+4. 关闭或能力不可用时：恢复原工具视图；不修改任何工具实例。
 5. 每轮 Reason 前读取模式状态；状态只影响当前 turn 的视图，不改变已装配的工具。
 6. 系统提示词增加短段落：模式、白名单、禁止自验、先查板再分派；详细规则留在工具描述。
+7. `workspace_root` 由宿主准入解析后经 `PreparedSessionInputs → HostAssemblyInput → BuiltinInstanceContext` 注入，看板始终写 workspace 根，不随会话 cwd 分叉。
+8. 继承面：资源读取与工具面使用同一 `CapabilityInheritance`；`kanban` 为 main-only。Main 在能力关闭时同样拒绝资源读取。
 
 **Agent 工具描述（coordinator 变体）**
 
@@ -280,7 +284,7 @@ sequenceDiagram
   participant A as Agent
   participant V as Verifier
 
-  U->>C: /coordinator on
+  U->>C: 新会话（coordinator-v1 开启）
   C->>K: get_goal / query ready
   C->>U: AskUserQuestion 确认计划
   C->>K: update_task(ready)
@@ -328,23 +332,23 @@ sequenceDiagram
 
 1. initialize 协商 `peri.kanban`；只有协商过的客户端接收相关通知。
 2. `peri/kanban` 通知：`{ revision, goal_id? }`，作为看板变更失效信号；客户端重新取快照。
-3. `kanban/snapshot` 请求：`{ sessionId, goalId? }`，宿主从会话解析工作区，返回 `{ revision, goals[] }`；`goals` 是完整 goal 树，`goalId` 可选过滤；只读，要求该会话 `kanban-v1` 开启。
-4. Coordinator 模式状态：`/coordinator` 成功后由命令经 `peri/agent_event` 发送 `CoordinatorMode { active }` 事件；`session/load`/attach 完成时宿主重发当前值。TUI 据此在 footer 原 todo 行渲染看板摘要，并启停快照轮询；状态栏标签见本节「模式可见性」；未激活时 Todo/Plan 路径不变。
+3. `kanban/snapshot` 请求：`{ sessionId, goalId? }`。宿主只做 gate、会话准入与一次 MCP 资源读取：`kanban://snapshot` 或 `kanban://goals/{goalId}`；资源正文是 `{ok,snapshot}` / `{ok:false,error:{kind,message,path,line}}` envelope，ACP 解包后返回 `{ revision, goals[] }`。只读，要求该会话 kanban 能力可用。
+4. Coordinator 模式状态：`session/new`、fork、load、resume 发布后由宿主经 `peri/agent_event` 发送 `CoordinatorMode { active }` 事件；attach 时重发当前值。TUI 据此在 footer 原 todo 行渲染看板摘要，并启停快照轮询；状态栏标签见本节「模式可见性」；未激活时 Todo/Plan 路径不变。
 5. 事件链按 `ARC-EVENT-001` 覆盖：发射、序列化映射、ACP 转发、能力门控、TUI reducer；映射穷尽，不用 wildcard。
 6. 首个实现不发送 `peri/kanban`；面板/看板摘要用 2s 快照轮询 + `r` 手动刷新，跨会话打开/刷新时取快照。看板变更通知与跨会话实时 fan-out 是后续目标。
 
 **面板**
 
-1. `PanelKind::Kanban`，只读；goal 选择器、task 树、item checkbox、状态图标、`stale_dispatch` 标记。
+1. `PanelKind::Kanban`，只读；goal 选择器、task 树、item checkbox、状态图标、`stale_dispatch` 标记。面板状态为 `Disabled` 时 `consumer_active` 返回 false，轮询停止；保留显式 Disabled 文案，不伪造空看板。
 2. 覆盖 loading、空状态、错误、重试；错误显示文件路径与原因，不显示敏感内容。
 3. 看板只由 coordinator 写；面板不提供编辑、取消或分派操作。
-4. Coordinator 激活时，旧的 Todo footer 行由工作区看板摘要替代；未激活时保留原 Todo/Plan 路径。`kanban-v1` 开启会关闭 Todo 槽，因此激活态不能依赖 TodoWrite。
+4. Coordinator 激活时，旧的 Todo footer 行由工作区看板摘要替代；未激活时保留原 Todo/Plan 路径。`coordinator-v1` 开启会关闭 Todo 槽，因此激活态不能依赖 TodoWrite。
 5. 新文案同步 `peri-tui/locales/en/main.ftl` 与 `zh-CN/main.ftl`；键位与 footer 同源，遵守 `TUI-EVENT-002`。
 6. 面板入口：快捷键 + `ui:kanban` 命令（UI 域，模型不可见）。
 
 **模式可见性**
 
-目标：Coordinator 激活时，用户无需打开看板面板或阅读 footer 就能确认当前会话处于该模式。现有唯一持久可见差异只有 footer 看板，状态栏、输入区与主题都不读取模式状态；本决策只补状态栏一处，不改变工具面、看板数据或执行语义。本节描述目标行为，标签尚未实现。
+目标：Coordinator 激活时，用户无需打开看板面板或阅读 footer 就能确认当前会话处于该模式。状态栏 Row1 在权限模式段后显示轻量标签；本决策只补状态栏一处，不改变工具面、看板数据或执行语义。
 
 1. 事实源：唯一模式状态是 `peri-tui/src/kit/atoms/state.rs` 的 `COORDINATOR_ACTIVE`，由 `peri-tui/src/kit/acp_events/system/system_projection.rs` 写入、`peri-tui/src/kit/session_boundary.rs` 在会话边界复位。标签只读该 atom，不引入第二份模式状态。
 2. 位置与样式：放在状态栏 Row1 权限模式段之后，沿用该段的分隔与纯前景色文本样式；颜色复用现有 `semantic.accent`（状态栏 Goal 段已使用同一 token），不新增主题 token。标签固定显示 `Coordinator`，不展示 goal/task 计数或状态。
@@ -353,7 +357,7 @@ sequenceDiagram
 5. 主题与无色模式：颜色只取主题 token，不硬编码；NO_COLOR 下颜色被根级剥离，标签文本仍然可见。
 6. 文案：经 i18n 提供，`peri-tui/locales/en/main.ftl` 与 `zh-CN/main.ftl` 同时登记；模式名在两种语言中都显示 `Coordinator`。Row1 已订阅 `LANG_VERSION`，语言切换后标签随之刷新。
 7. 缓存取舍：模式开关只写 `COORDINATOR_ACTIVE`，在下一个 Reason 边界生效。激活时工具视图收缩到 5–6 个白名单工具（`ReadContextArchive` 视目录存在与否），`Agent` 描述被 coordinator 变体替换；工具定义位于请求缓存前缀前部，工具段一变，其后前缀失配。静态 system 段由 `combine_system_prompt_with_dynamic` 边界保护，coordinator 指令位于动态尾部。关闭后工具视图恢复为完整工具集，未过期的旧缓存可能重新命中。供应商侧 TTL（Anthropic ephemeral、OpenAI best-effort）属外部行为，仓库只编码 ephemeral 标记，不承诺实际时长。
-8. 不优化决定：mid-turn RPC 切换当前不可达——`prompt_lock` 串行化命令执行，execute-command 不注入模式；工具集每个 Reason 边界重建。模式切换是低频用户动作，单次前缀重建的成本低于维护双前缀或延迟生效的复杂度，因此本次不为切换缓存做优化。若切换频率或前缀成本变化，另立设计。
+8. 不优化决定：mid-turn RPC 切换当前不可达——`prompt_lock` 串行化命令执行，execute-command 不注入模式；工具集每个 Reason 边界重建。`coordinator-v1` 是 beta flag，决定新会话是否激活，不是用户运行中的模式切换；单次前缀重建的成本低于维护双前缀或延迟生效的复杂度，因此本次不为切换缓存做优化。若未来引入运行中切换，另立设计。
 9. 被拒方案：
    1. 常驻动画或闪烁：增加渲染成本，受 REDUCED_MOTION 约束，且不增加信息量。
    2. coordinator 专用第二 atom：与 `COORDINATOR_ACTIVE` 的单一事实源冲突。
@@ -368,12 +372,21 @@ sequenceDiagram
 
 ## 10. Beta flag 与迁移
 
-1. ID：`kanban-v1`，注册在 `peri-acp-types/src/beta_flags.rs`，默认关闭。
-2. 开启：Kanban 替换 TodoWrite；`/coordinator` 可用；看板快照/面板可用。
-3. 关闭：TodoWrite 与旧 Plan footer 保留；命令投影过滤 `/coordinator`，不提供看板快照。
-4. 会话装配时冻结；修改只影响新会话；子 Agent 与派生执行消费同一冻结策略。
-5. 不自动迁移已有 Todo 列表；首次开启从空看板开始。
-6. 删除条件：看板通过 L3 验收并稳定一个发布周期后，删除 flag、TodoWrite 与旧 Plan footer 路径。兼容不无限期保留。
+1. ID：`coordinator-v1`，注册在 `peri-acp-types/src/beta_flags.rs`，是注册表唯一条目，默认关闭。
+2. 配置迁移：`config.betas` 只有旧 `kanban-v1` 时自动搬到新键；新旧同时存在时新键胜出。旧键在内存中删除并记录 `from/to` 日志，下一次权威保存时落盘清理。
+3. 冻结快照：旧 blob 的 `kanban-v1` 在恢复时归一化为 `coordinator-v1`；新旧同时存在时新键胜出。
+4. 运行时代码只写 `coordinator-v1`；`find("kanban-v1")` 仍可解析到新条目，别名解析只在 `canonical_id` 一处。
+5. 开启：kanban 能力可用时会话发布即激活 Coordinator（含 Kanban）；Todo 槽关闭。
+6. 关闭：Todo 槽保留；kanban 能力关闭、Coordinator 不激活、`kanban/snapshot` 返回 `-32601 kanban_disabled`。
+7. 能力被关闭集关闭时（显式 `kanban=false`、`workspace` 传递关闭、`McpMiddleware=false`、`builtin_mcp=false`、远端/Vault/bare），即使 flag 开启也不激活 Coordinator；Todo 保留。
+8. 会话装配时冻结；修改只影响新会话；子 Agent 与派生执行消费同一冻结策略。
+9. 不做数据迁移：`.peri/kanban` 路径、Markdown 与 `version: 1` 不变；迁移只换 owner/调用路径，旧文件可直接读取。
+10. 移除条件：旧 `kanban-v1` 别名只保留一个发布周期，确认不再有需要读取的旧 settings / 冻结快照后删除；`coordinator-v1` 在看板通过验收并稳定一个发布周期后，与 Todo / 旧 Plan footer 路径一并删除。
+11. 拒绝项：
+   1. 不为旧 ID 保留第二个注册项：注册表只保留 `coordinator-v1`，旧 ID 只做别名归一化。
+   2. 不让资源面绕过继承：`mcp_read_resource` 与工具面共用 `CapabilityInheritance`；否则子 Agent 仍可读取看板。
+   3. 不在远端/Vault/bare 会话读写宿主本地看板：这些会话没有宿主 workspace root，冻结期显式关闭 `kanban`，不回落本地路径。
+   4. 不做数据迁移：`.peri/kanban` 路径、Markdown 与 `version: 1` 不变；迁移只换 owner/调用路径，旧文件可直接读取。
 
 ## 11. 安全与观测
 
@@ -387,32 +400,32 @@ sequenceDiagram
 
 目标模块与测试入口：
 
-- `peri-middlewares/src/kanban`：parser/store/tool。
-- `peri-middlewares/src/coordinator`：模式状态、工具过滤、Agent 描述替换。
-- `peri-acp/src/session/command`：`/coordinator` 注册与执行。
-- `peri-acp/src/host/requests`：`kanban/snapshot` 与事件转发。
-- `peri-acp-types/src/beta_flags.rs`：`kanban-v1` 注册。
-- `peri-tui/src/kit`：快照 reducer、Kanban 面板、状态栏。
+- `mcp-packages/kanban`：parser/store/tool、`KanbanMcpServer` 与 `kanban://` envelope。
+- `peri-middlewares`：v5 dispatch/router/context、能力关闭闭包、资源继承门、Coordinator 过滤。
+- `peri-acp/src/host/requests/kanban.rs`：`kanban/snapshot` 薄适配。
+- `peri-acp-types/src/builtin_mcp/v5.rs`：七项能力、`kanban` 与继承策略。
+- `peri-acp/src/session`：冻结策略、`kanban_capability_enabled`、root/remote/bare 关闭。
+- `peri-tui/src/kit`：快照 reducer、Kanban 面板、状态栏、Disabled 停止轮询。
 
 行为边界：
 
 1. Store/parser：往返、未知字段、重复 id、悬空依赖、依赖环、CRLF、空 Notes、原子写失败。
 2. 状态机：三级迁移、验收门槛、dispatch 引用、goal 完成/取消、paused 阻断、重试。
 3. 工具：每个 action、错误码、summary/full 视图、ready_candidates、stale_dispatch。
-4. Middleware：模式切换、白名单、deferred 清空、Agent 描述替换、提示词段落、退出恢复。
-5. 命令：`/coordinator`、`on|off`、flag 关闭报错、available_commands 投影、事件。
+4. Middleware：模式激活、白名单、deferred 清空、Agent 描述替换、提示词段落、退出恢复。
+5. 会话发布：beta 开启且能力可用时激活、显式关闭能力不激活、`CoordinatorMode` 事件覆盖 new/fork/load/resume。
 6. ACP：`kanban/snapshot` 作用域、flag 门控与错误载荷；`peri/kanban`/`peri/coordinator` 事件后续补。
 7. TUI：快照解码、goal 树渲染、loading/空/错/disabled/重试、旧 footer 不并行、双语文案。
 8. 集成：执行 → verifying → 验证 PASS/FAIL → done/failed/retry；依赖推进；重启 stale；双会话共享看板。
 
-已落地验证（基线 `727e2b150`）：
+验证入口：
 
-1. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib -- kanban` → 58 passed。
-2. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib -- coordinator` → 6 passed。
-3. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib -- session::command` → 77 passed。
-4. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib -- kanban` → 10 passed。
-5. `./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib -- kanban` → 12 passed。
-6. `./scripts/check-changed.sh` → 通过。
+1. `./scripts/cargo-rmcp-patched.sh test -p peri-mcp-kanban`。
+2. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib mcp::builtin`。
+3. `./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib assembly::tests`。
+4. `./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib kanban_endpoint`。
+5. `./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib kanban`。
+6. `bash scripts/check-mcp-data-boundary.sh`。
 
 后续补充（coordinator skill 工具面，按测试名核对）：真实 `McpSkillRegistry` + 真实 `SkillTool`/`DiscoverSkillsTool` 经 CoordinatorMiddleware 过滤后的按名加载、发现、未知 skill、未装配 registry 的显式失败，见 `peri-middlewares/src/mcp/skill_activation_test/test_cases.rs` 的 `coordinator_tool_face`；关闭后下一次 Reason 恢复完整工具集由 `peri-middlewares/src/coordinator/coordinator_test.rs` 的 `deactivated_mode_restores_full_tool_set_on_next_turn_catalog` 覆盖（使用 Stub 工具，不是真实 SkillTool）。
 
@@ -420,9 +433,9 @@ sequenceDiagram
 
 后续补充（footer 看板点击展开）：看板 footer 默认渲染 goal 行与 task 行，验收子项默认折叠。只用鼠标点击，不绑定键盘快捷键：点击 goal 行按 goal id 折叠/展开其任务列表（`KANBAN_FOOTER_COLLAPSED_GOALS`），点击 task 行按 task id 折叠/展开其验收子项（`KANBAN_FOOTER_EXPANDED_TASKS`）。只给非终态且存在子内容的行生成热区；终态 goal/task 保持收起且不可点击。两者状态都是会话内 `HashSet<String>`，会话边界清空，不持久化。热区与绘制同源：由 footer 逻辑行的 `wrap_map` 视觉范围换算屏幕行（`area.y + core_total_visual_rows + visual_start - scroll_y`），折行后的每个视觉行都属于同一目标；footer 滚出视口后不保留热区，弹窗/面板遮挡时点击让路。两种展开状态共用同一 8 条内容行预算：有意折叠的任务与子项不渲染、不占预算、不计入 hidden；展开后的子项在预算耗尽时仍按 hidden_goals + hidden_tasks + hidden_items 汇总为单行截断提示。统计行在存在可点击行时追加 `· click rows to toggle`（zh-CN：`点击行展开/收起`），不新增行。取舍：默认折叠子项因为 footer 是摘要而非看板全量视图；点击 goal 行可进一步收起任务列表，把预算留给其他 goal；不做键盘快捷键，避免再增加一个全局键位所有者与按键提示；不做每个 task 的独立悬浮按钮，行本身就是稳定命中目标，且不新增图标或主题 token。
 
-后续补充（看板文本长度软限制）：goal/task 标题不超过 40 个字符，验收项文本不超过 60 个字符，均要求单行短句。`add_task` / `add_item` / `update_*` 在写入前按 Unicode 字符计数校验；超限返回 `[kanban:invalid_argument]`，消息包含上限、当前长度与精简提示，不做静默截断或自动改写。上限定义在 `peri-middlewares/src/kanban/types.rs`，工具 schema 与 coordinator 注入提示词同步声明。
+后续补充（看板文本长度软限制）：goal/task 标题不超过 40 个字符，验收项文本不超过 60 个字符，均要求单行短句。`add_task` / `add_item` / `update_*` 在写入前按 Unicode 字符计数校验；超限返回 `[kanban:invalid_argument]`，消息包含上限、当前长度与精简提示，不做静默截断或自动改写。上限定义在 `mcp-packages/kanban/src/types.rs`，工具 schema 与 coordinator 注入提示词同步声明。
 
-验证：`./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib footer` → 52 passed；`./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib` → 3242 passed；`./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib kanban` → 59 passed；`./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib coordinator` → 13 passed；`./scripts/cargo-rmcp-patched.sh clippy --no-deps -p peri-tui --all-targets -- -D warnings` 与 `... -p peri-middlewares ...` 均通过。
+验证：`./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib kanban`、`./scripts/cargo-rmcp-patched.sh test -p peri-tui --lib footer_kanban`、`./scripts/cargo-rmcp-patched.sh test -p peri-middlewares --lib mcp::builtin`、`./scripts/cargo-rmcp-patched.sh test -p peri-acp --lib kanban_endpoint`、`./scripts/cargo-rmcp-patched.sh test -p peri-mcp-kanban`。
 
 功能登记与验收：
 
@@ -432,7 +445,7 @@ sequenceDiagram
 
 ## 13. 已知限制
 
-1. coordinator 模式不持久；重启后用户需重新 `/coordinator`。
+1. coordinator 模式不持久；重启后按会话冻结的 `coordinator-v1` 值重新激活。
 2. `task_id` 是提示词约定，无运行时强制；Kanban 只能强制自身字段与状态迁移。
 3. 第一版只分派 Agent，不支持 Workflow；跨 goal 依赖不支持。
 4. 没有 coordinator 取消工具；运行中任务由用户在 TUI 取消。
@@ -440,6 +453,6 @@ sequenceDiagram
 6. `.peri/kanban/` 的版本控制状态取决于工作区自身 `.gitignore`；本仓库忽略 `.peri/*`，其他工作区需自行配置。跨机器共享需要另定路径与同步方式。
 7. 看板文件过大时的面板性能与上下文预算未验证；`get_goal` 默认 summary 控制上下文。
 8. 首个实现用 2s 快照轮询 + `r` 手动刷新，不发送 `peri/kanban` 事件；跨会话打开/刷新时取快照，事件通知是后续目标。
-9. 首个实现使用宿主解析的 workspace root；hosted/远端 workspace 的路径一致性未覆盖，只保证本地会话。
+9. 看板只在宿主本地 workspace 提供；远端、Vault 与 bare 会话在冻结期显式关闭 `kanban`，不把宿主路径当远端看板根。
 
 [返回 20 工具发现与调用](20-tool-system.md) · [设计目录](README.md)

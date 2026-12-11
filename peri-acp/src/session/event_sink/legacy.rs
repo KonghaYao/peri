@@ -203,7 +203,7 @@ impl TransportEventSink {
                 continuation_count: *continuation_count,
                 blocked_reason: blocked_reason.clone(),
             }),
-            // CoordinatorMode：命令 handler 切换会话级模式后立即通知 TUI，
+            // CoordinatorMode：会话发布或 attach 时通知 TUI 当前模式，
             // 驱动 footer 看板摘要与快照轮询的启停。
             ExecutorEvent::CoordinatorMode { active } => {
                 Some(AcpEvent::CoordinatorMode { active: *active })

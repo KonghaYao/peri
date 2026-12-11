@@ -670,7 +670,11 @@ impl Middleware for McpMiddleware {
             self.registry
                 .clone()
                 .unwrap_or_else(|| Arc::new(McpSkillRegistry::new())),
-        );
+        )
+        .with_denied_resource_prefixes(crate::mcp::builtin::denied_resource_prefixes(
+            self.builtin_closures.iter().map(String::as_str),
+            peri_acp_types::meta_harness::ExecutionProfile::Main,
+        ));
         tools.push(Box::new(match self.session_id.clone() {
             Some(session_id) => resource_tool.with_session_id(session_id),
             None => resource_tool,

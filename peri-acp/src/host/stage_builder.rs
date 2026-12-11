@@ -75,7 +75,6 @@ use crate::session;
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn build_stage_context(
     ctx: &crate::session::executor::SessionContext,
-    kanban_root: std::path::PathBuf,
     assembler: &dyn MiddlewareChainAssembler<Context = AssemblyContext, Output = ChainAssembly>,
     compact_pre_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     compact_post_hook: Option<Arc<dyn Fn(bool, usize) + Send + Sync>>,
@@ -242,7 +241,6 @@ pub(crate) fn build_stage_context(
     let input = StageBuildInput {
         // 会话数据
         cwd: ctx.cwd.clone(),
-        kanban_root,
         session_id: ctx.session_id.clone(),
         cancel: ctx.cancel.clone(),
         broker: Arc::clone(&ctx.broker),

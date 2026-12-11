@@ -155,8 +155,6 @@ async fn test_available_commands_update_wire_identical_between_paths() {
         &caps,
         Some(Arc::clone(&reg)),
         false,
-        // 本用例锁 wire 形态：开启 coordinator 以保持与未过滤 snapshot 的参照相等。
-        true,
     )
     .await;
     let notifs = transport.notifications();
@@ -209,7 +207,6 @@ async fn test_stdio_command_filter_hides_rewind_and_clear_from_list() {
         &caps,
         Some(Arc::clone(&reg)),
         true,
-        false,
     )
     .await;
     let (_, payload) = &transport.notifications()[0];
@@ -237,7 +234,6 @@ async fn test_stdio_command_filter_hides_rewind_and_clear_from_list() {
         &caps,
         Some(Arc::clone(&reg)),
         false,
-        false,
     )
     .await;
     let (_, payload) = &transport.notifications()[0];
@@ -257,59 +253,6 @@ async fn test_stdio_command_filter_hides_rewind_and_clear_from_list() {
     );
 }
 
-/// `core:coordinator` 始终注册，但只有会话冻结的 `kanban-v1` 开启时才进入命令投影。
-#[tokio::test]
-async fn test_coordinator_command_projection_follows_beta_flag() {
-    let caps = PeriCaps::default();
-    let reg = Arc::new(CommandRegistry::new());
-    command::register_builtins(&reg);
-
-    let projected_names = |payload: &serde_json::Value| -> Vec<String> {
-        payload["update"]["availableCommands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|c| c["name"].as_str().map(String::from))
-            .collect()
-    };
-
-    let transport = Arc::new(MockTransport::default());
-    let dyn_transport: Arc<dyn AcpTransport> = transport.clone();
-    notify::send_available_commands_update(
-        &dyn_transport,
-        "s-coordinator-off",
-        &caps,
-        Some(Arc::clone(&reg)),
-        false,
-        false,
-    )
-    .await;
-    let (_, payload) = &transport.notifications()[0];
-    let names = projected_names(payload);
-    assert!(
-        !names.iter().any(|n| n == "coordinator"),
-        "flag 关闭时命令投影不得含 coordinator: {names:?}"
-    );
-
-    let transport = Arc::new(MockTransport::default());
-    let dyn_transport: Arc<dyn AcpTransport> = transport.clone();
-    notify::send_available_commands_update(
-        &dyn_transport,
-        "s-coordinator-on",
-        &caps,
-        Some(Arc::clone(&reg)),
-        false,
-        true,
-    )
-    .await;
-    let (_, payload) = &transport.notifications()[0];
-    let names = projected_names(payload);
-    assert!(
-        names.iter().any(|n| n == "coordinator"),
-        "flag 开启时命令投影应含 coordinator: {names:?}"
-    );
-}
-
 /// `_meta`（update 级）省略规则：未协商 `skill_names` 时整个 update 级 `_meta`
 /// 不出现；条目级 `_meta.periKind/periLevel` 恒有（统一宿主发射面 + schema
 /// typed 序列化共享同一 `build_available_commands_update`，此处锁发射面 wire）。
@@ -326,7 +269,6 @@ async fn test_available_commands_update_meta_omission_rules() {
         "s-meta",
         &caps,
         Some(Arc::clone(&reg)),
-        false,
         false,
     )
     .await;

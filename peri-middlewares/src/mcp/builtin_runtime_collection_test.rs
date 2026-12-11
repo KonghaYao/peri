@@ -97,6 +97,16 @@ fn pool_with_builtin_instances() -> Arc<McpClientPool> {
         "monitor".to_string(),
         connected_handle("monitor", &monitor_tools),
     );
+    let kanban_tools: Vec<&str> = peri_acp_types::builtin_mcp::find("kanban")
+        .expect("kanban 已实现")
+        .tools
+        .iter()
+        .map(|tool| tool.original_name)
+        .collect();
+    pool.clients.write().insert(
+        "kanban".to_string(),
+        connected_handle("kanban", &kanban_tools),
+    );
     let workflow_tools: Vec<&str> = peri_acp_types::builtin_mcp::find("workflow")
         .expect("workflow 已实现（wave 5）")
         .tools

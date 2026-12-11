@@ -168,11 +168,9 @@ mod tests {
         assert_eq!(unique.len(), MIDDLEWARE_TOOL_NAMES.len());
     }
 
-    /// Kanban 与 Coordinator 只在主链可用，且 Coordinator 是链末 owner。
+    /// Coordinator 只在主链可用，且是链末 owner。
     #[test]
-    fn kanban_and_coordinator_are_main_only_final_owners() {
-        assert_eq!(ChainSlot::Kanban.name(), "KanbanMiddleware");
-        assert_eq!(ChainSlot::Kanban.tool_names(), &["Kanban"]);
+    fn coordinator_is_main_only_final_owner() {
         assert_eq!(ChainSlot::Coordinator.name(), "CoordinatorMiddleware");
         assert!(ChainSlot::Coordinator.tool_names().is_empty());
         assert!(ChainSlot::Coordinator.sections().is_empty());
@@ -191,11 +189,9 @@ mod tests {
             },
         ] {
             let plan = AssemblyPlan::new(&disabled, profile);
-            assert!(!plan.contains(ChainSlot::Kanban));
             assert!(!plan.contains(ChainSlot::Coordinator));
         }
         let main = AssemblyPlan::new(&disabled, ExecutionProfile::Main);
-        assert!(main.contains(ChainSlot::Kanban));
         assert!(main.contains(ChainSlot::Coordinator));
     }
 

@@ -104,6 +104,6 @@
    2. 切换会话并刷新面板，比较标题、数值与详情。
    3. 核对会话相关值随会话变化，宿主配置仍标明宿主来源；无值时不显示旧数据。
 5. **P1-27 Kanban 面板只读投影与状态**
-   1. 开启 `kanban-v1`，用 Kanban 工具创建一个 goal、两个有依赖的 task 和验收 item；需要 stale 夹具时，按 tool 测试的构造保留 running 但缺 `executor_task_id`/`child_thread_id` 的 task。输入 `/kanban` 打开面板（焦点不在输入区时 Ctrl+B 也可）。
+   1. 开启 `coordinator-v1`，用 Kanban 工具创建一个 goal、两个有依赖的 task 和验收 item；需要 stale 夹具时，按 tool 测试的构造保留 running 但缺 `executor_task_id`/`child_thread_id` 的 task。输入 `/kanban` 打开面板（焦点不在输入区时 Ctrl+B 也可）。
    2. 核对 goal → task → item 三层、状态、依赖/阻塞、attempts 与 stale 标记；改变一个可见字段后按 `r`，再改变一次并等待 2s 轮询，分别核对两次更新。
    3. 切换会话核对旧看板清除；关闭 flag 后新建会话再打开面板核对 disabled；把 goal 文件改坏核对 error、路径与重试提示，且不显示 task 正文。

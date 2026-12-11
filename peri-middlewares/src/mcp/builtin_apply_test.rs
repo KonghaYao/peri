@@ -863,6 +863,10 @@ fn system_mcp_tools_equals_declared_direct_set_for_every_instance() {
                     "workspace wire 目录不得有 deferred 工具（AW3-03：7 项一律 direct）"
                 );
             }
+            "kanban" => {
+                assert_eq!(tools.len(), 1, "kanban 只有一个 direct 工具");
+                assert_eq!(tools[0], "Kanban");
+            }
             other => panic!("新增实例 {other} 必须在本测试内显式登记 direct 语义"),
         }
     }

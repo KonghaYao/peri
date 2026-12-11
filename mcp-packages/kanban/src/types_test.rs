@@ -1,6 +1,6 @@
 //! Kanban 状态机、id 与结构校验的单元测试。
 
-use crate::kanban::types::{
+use crate::types::{
     find_dependency_cycle, new_goal_id, new_item_id, new_task_id, normalize_notes, Goal,
     GoalStatus, Item, ItemStatus, KanbanErrorKind, Priority, Task, TaskStatus,
 };
@@ -141,11 +141,11 @@ fn test_ids_are_prefixed_uuid_v7() {
 #[test]
 fn test_ids_reject_wrong_prefix_paths_and_versions() {
     let v4 = format!("goal-{}", uuid::Uuid::new_v4());
-    assert!(crate::kanban::types::validate_goal_id(&v4).is_err());
-    assert!(crate::kanban::types::validate_task_id(&new_goal_id()).is_err());
-    assert!(crate::kanban::types::validate_goal_id("goal-../../etc/passwd").is_err());
-    assert!(crate::kanban::types::validate_goal_id("goal-").is_err());
-    assert!(crate::kanban::types::validate_goal_id(&new_goal_id()).is_ok());
+    assert!(crate::types::validate_goal_id(&v4).is_err());
+    assert!(crate::types::validate_task_id(&new_goal_id()).is_err());
+    assert!(crate::types::validate_goal_id("goal-../../etc/passwd").is_err());
+    assert!(crate::types::validate_goal_id("goal-").is_err());
+    assert!(crate::types::validate_goal_id(&new_goal_id()).is_ok());
 }
 
 #[test]
@@ -222,7 +222,7 @@ fn test_normalize_notes_trims_boundaries_but_keeps_inner_blank_lines() {
 
 #[test]
 fn test_kanban_error_display_contains_code_path_and_line() {
-    let error = crate::kanban::types::KanbanError::parse(
+    let error = crate::types::KanbanError::parse(
         Some(std::path::Path::new("board.md")),
         7,
         "unknown field",

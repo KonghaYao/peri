@@ -156,6 +156,7 @@ pub(super) async fn prepare_for_restore(
             let persisted = persisted_frozen_bytes(&resources, &id).await?;
             let mut prepared =
                 PreparedSessionInputs::prepare_restore(cfg, &workspace_cwd, &persisted)?;
+            prepared.workspace_root = Some(workspace.root.clone());
             prepared.session_mcp_servers = effective_servers;
             Ok(Some(LegacyAdoption {
                 prepared,
@@ -165,6 +166,7 @@ pub(super) async fn prepare_for_restore(
         FrozenState::LegacyAbsent => {
             let mut prepared =
                 PreparedSessionInputs::prepare_legacy_deferred(cfg, &meta.cwd, &workspace_cwd)?;
+            prepared.workspace_root = Some(workspace.root.clone());
             // 有效 servers（持久 owner 声明 + 本次请求一致性校验后的结果）必须在
             // bootstrap 之前定格：环境的会话 MCP 池只在装配时消费一次（OnceLock），
             // 事后写入 prepared 不会再生效。
@@ -256,6 +258,7 @@ pub(super) async fn prepare_for_restore(
                 }
                 let mut prepared =
                     PreparedSessionInputs::prepare_restore(cfg, &workspace_cwd, &persisted)?;
+                prepared.workspace_root = Some(workspace.root.clone());
                 prepared.session_mcp_servers = effective_servers;
                 Ok(LegacyAdoption {
                     prepared,
@@ -329,6 +332,7 @@ async fn prepare_child_for_restore(
     let persisted = persisted_frozen_bytes(&resources, &meta.id).await?;
     let workspace_cwd = workspace.cwd.to_string_lossy().into_owned();
     let mut prepared = PreparedSessionInputs::prepare_restore(cfg, &workspace_cwd, &persisted)?;
+    prepared.workspace_root = Some(workspace.root.clone());
     prepared.session_mcp_servers = effective_servers;
     Ok(LegacyAdoption {
         prepared,

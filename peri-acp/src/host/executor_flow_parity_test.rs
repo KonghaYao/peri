@@ -62,7 +62,6 @@ fn make_parity_context(
     peri_agent::session::factory::AssemblyContext {
         agent_catalog: Arc::new(peri_middlewares::host_ports::AgentCatalogProvider::new()),
         cwd: "/tmp/parity-test".to_string(),
-        kanban_root: std::path::PathBuf::from("/tmp/parity-test"),
         cancel: AgentCancellationToken::new(),
         broker: Arc::new(NoopBroker),
         permission_mode: SharedPermissionMode::new(PermissionMode::Default),

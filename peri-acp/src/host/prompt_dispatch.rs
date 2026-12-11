@@ -216,20 +216,16 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     }
     #[cfg(test)]
     admission_gate::wait(&format!("{prompt_session_id}:admitted")).await;
-    let kanban_root = match super::workspace::validate_expected(cfg, &prompt_session_id, None).await
-    {
-        Ok(workspace) => Some(workspace.root),
-        Err(error) => {
-            rollback_turn_admission(
-                sessions,
-                &prompt_session_id,
-                is_continuation,
-                admitted_cancel.as_ref(),
-            )
-            .await;
-            return Err(error);
-        }
-    };
+    if let Err(error) = super::workspace::validate_expected(cfg, &prompt_session_id, None).await {
+        rollback_turn_admission(
+            sessions,
+            &prompt_session_id,
+            is_continuation,
+            admitted_cancel.as_ref(),
+        )
+        .await;
+        return Err(error);
+    }
     if let Some(epoch) = continuation_epoch {
         #[cfg(test)]
         admission_gate::wait(&prompt_session_id).await;
@@ -654,7 +650,6 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         Some(cont_tx.clone()),
         is_continuation,
         input_ticket,
-        kanban_root,
     )
     .await;
     let (result, prediction_execution, unstarted) = match outcome {

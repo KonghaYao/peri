@@ -132,14 +132,14 @@ tools 原语在两个协议版本中基本兼容。2026-07-28 的新增与调整
 
 **例外**：声明为启动依赖的 server 用 `system_mcp_tools` 指名必需工具（配置语义见 §9.2）；这些工具的目标行为是不经 tool search、直接进入 RCRA 工具列表，契约见 `docs/design/22-mcp-admission.md`。其余 MCP 工具仍全部落在 deferred 面。
 
-**内置能力（builtin）**：宿主默认自动注入单出口 `peri`，聚合 Web / Artifact / Cron / Monitor / Workspace / Workflow。旧六实例是兼容回滚路径，不是默认装配。见 [MCP v5 单出口](../design/23-mcp-builtin-routing.md) 与 [MCP packages 索引](../code-index/mcp-packages.md)。
+**内置能力（builtin）**：宿主默认自动注入单出口 `peri`，聚合 Web / Artifact / Cron / Monitor / Workspace / Workflow / Kanban。旧实例是兼容回滚路径，不是默认装配。见 [MCP v5 单出口](../design/23-mcp-builtin-routing.md) 与 [MCP packages 索引](../code-index/mcp-packages.md)。
 
 ### 3.3 桥接与命名
 
 MCP 工具经 `McpToolBridge`（`peri-middlewares/src/mcp/tool_bridge.rs`）包装为 `BaseTool`：
 
 - **命名**：普通 MCP 工具与 deferred MCP 工具使用 `mcp__<server>__<tool>`，server / tool 名经 sanitize（非 `[a-zA-Z0-9_-]` 字符替换为 `_`）；技能命令使用独立词法（见 §7.4）。被 `system_mcp_tools` 选中的工具以 wire 原始工具名注入模型面。
-- **内置实例工具名**：builtin `web`、`artifact`、`workspace` 的 direct 工具以原始名出现在模型面（`WebSearch`、`WebFetch`、`artifact`、`Read`、`Write`、`Edit`、`Glob`、`Grep`、`folder_operations`、`Bash`）；builtin `cron` / `monitor` / `workflow` 保持 deferred，默认模型名前缀为 `mcp__peri__`；旧六实例模式下才以对应实例名作为前缀。普通 system MCP 的选中工具同样使用原始名，其余工具仍带前缀。MCP wire `tools/call.name` 始终使用原始工具名，原名注入不创建前缀别名。
+- **内置实例工具名**：builtin `web`、`artifact`、`workspace`、`kanban` 的 direct 工具以原始名出现在模型面（`WebSearch`、`WebFetch`、`artifact`、`Read`、`Write`、`Edit`、`Glob`、`Grep`、`folder_operations`、`Bash`）；builtin `cron` / `monitor` / `workflow` 保持 deferred，默认模型名前缀为 `mcp__peri__`；旧实例模式下才以对应实例名作为前缀。普通 system MCP 的选中工具同样使用原始名，其余工具仍带前缀。MCP wire `tools/call.name` 始终使用原始工具名，原名注入不创建前缀别名。
 - **按绑定来源判定与匹配**：权限按工具来源和原始工具身份处理；未知或外部 MCP 工具不能因名称恰为 `Read`、`Write` 或 `Bash` 获得 builtin 权限。工具名匹配按实际模型可见名进行，不合成额外可调用别名。
 - **描述**：加 `[MCP:<server>]` 前缀，指明来源 server。
 - **参数**：透传 MCP 工具的 `inputSchema`。
@@ -737,6 +737,7 @@ Peri 不实现上述 Web Host ↔ App 的 handshake；Peri 只承载下游选择
 | --- | --- |
 | 工具发现、调用与模型可见名 | [工具系统](../design/20-tool-system.md)、[Middleware 索引](../code-index/peri-middlewares.md) |
 | System MCP 启动依赖与 builtin 实例 | [MCP 适配设计](../design/22-mcp-admission.md)、[MCP packages 索引](../code-index/mcp-packages.md) |
+| Kanban 工具与 `kanban://` 资源 | [Coordinator 与 Kanban](../design/34-coordinator-kanban.md)、[MCP v5 单出口](../design/23-mcp-builtin-routing.md) |
 | 会话 MCP 注册、重启与关闭 | [ACP MCP 运行控制](../design/42-acp-mcp-control.md) |
 | 标准 MCP Tasks、任务归属与取消 | [Session 异步任务入口](../design/16-session-async-tasks.md)、[Middleware 索引](../code-index/peri-middlewares.md) |
 | 资源订阅与提醒送达 | [System Reminder](../design/08-system-reminder.md)、[Git Watch](../design/09-git-watch-middleware.md) |
@@ -761,7 +762,7 @@ Peri 不实现上述 Web Host ↔ App 的 handshake；Peri 只承载下游选择
 无效配置明确失败，不能降级为空配置；启动与工具注入契约由
 [MCP 适配设计](../design/22-mcp-admission.md)维护。
 
-宿主默认注入 `peri` 单出口。会话配置 `{"mcpServers":{"web":{"disabled":true}}}` 将旧条目映射为关闭 `peri` 内的 `web` 能力（不是关闭独立 server）。不要同时声明 `system_mcp: true`，也不要用 `command` / `url` 接管 builtin 保留名。
+宿主默认注入 `peri` 单出口。会话配置 `{"mcpServers":{"web":{"disabled":true}}}` 将旧条目映射为关闭 `peri` 内的 `web` 能力（不是关闭独立 server）。`kanban` 依赖 `workspace`，随 `workspace` 关闭传递关闭；它只对本地 workspace 提供，远端、Vault 与 bare 会话在冻结期关闭。不要同时声明 `system_mcp: true`，也不要用 `command` / `url` 接管 builtin 保留名。
 独立启动 `peri mcp-start peri` 时，`--capability` 优先于 `<workspace>/.mcp.json` 中的 `mcpServers.peri.x-peri.capabilities`（字符串数组，例如 `["workspace"]`）；此数组不是会话内建能力开关，也不是 MCP wire 字段。
 保留名、工具与策略关闭键见 [MCP packages 索引](../code-index/mcp-packages.md)；
 进程级 `PERI_MCP_BUILTIN` 的合法值与关闭边界见

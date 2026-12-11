@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::kanban::types::{
+use crate::types::{
     find_dependency_cycle, is_h2_like, is_h2_line, normalize_notes, notes_contains_h2, single_line,
     validate_goal_id, validate_goal_structure, validate_item_id, validate_task_id,
     validate_timestamp, Goal, GoalStatus, Item, ItemStatus, KanbanError, Priority, Task,

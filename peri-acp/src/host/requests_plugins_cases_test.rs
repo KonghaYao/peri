@@ -81,10 +81,15 @@ async fn test_plugin_install_refreshes_plugin_domain_and_pushes_once() {
     .unwrap();
     let sid = result["sessionId"].as_str().unwrap().to_string();
     crate::host::requests::session_lifecycle::after_new_response(&cfg, &transport_dyn, &sid).await;
+    let notifications = transport.notifications();
     assert_eq!(
-        transport.notifications().len(),
-        1,
-        "session/new response 后首发仅 available_commands_update 一条"
+        notifications.len(),
+        2,
+        "session/new 首发 = available_commands_update + CoordinatorMode 事件"
+    );
+    assert_eq!(
+        notifications[1].0, "peri/agent_event",
+        "第二条必须是 Coordinator 模式事件"
     );
     let registry = cfg
         .session_manager

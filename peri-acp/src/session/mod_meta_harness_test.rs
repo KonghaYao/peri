@@ -382,11 +382,11 @@ fn legacy_switches_freeze_to_their_owner_and_conflicts_only_narrow() {
     }
 }
 
-/// `kanban-v1` 冻结策略：开启时 Todo 下线、Kanban/Coordinator 上链；关闭时反之。
-/// 同一份冻结值还必须能被会话发布点投影到 `CoordinatorMode.beta_enabled`。
+/// `coordinator-v1` 冻结策略：开启时 Todo 下线、Kanban/Coordinator 上链；关闭时反之。
+/// 同一份冻结值还必须能被会话发布点投影到 `CoordinatorMode.beta_enabled` 与激活态。
 #[tokio::test]
 async fn kanban_beta_flag_freezes_middleware_switches() {
-    use peri_acp_types::beta_flags::{BetaFlagOrigin, BetaFlagValue, BetaFlags, KANBAN_V1};
+    use peri_acp_types::beta_flags::{BetaFlagOrigin, BetaFlagValue, BetaFlags, COORDINATOR_V1};
 
     let tmp = tempfile::TempDir::new().unwrap();
     let cwd = tmp.path().to_str().unwrap().to_string();
@@ -421,7 +421,7 @@ async fn kanban_beta_flag_freezes_middleware_switches() {
 
     let flags = |enabled: bool| {
         BetaFlags::from_values([(
-            KANBAN_V1.to_string(),
+            COORDINATOR_V1.to_string(),
             BetaFlagValue {
                 enabled,
                 origin: BetaFlagOrigin::Global,
@@ -443,14 +443,14 @@ async fn kanban_beta_flag_freezes_middleware_switches() {
 
     let off = build(false);
     let disabled = &off.meta_harness().disabled_middlewares;
-    assert!(disabled.contains("KanbanMiddleware"), "{disabled:?}");
+    assert!(disabled.contains("kanban"), "{disabled:?}");
     assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
     assert!(!disabled.contains("TodoMiddleware"), "{disabled:?}");
     assert!(!crate::session::coordinator_beta_enabled(&off));
 
     let on = build(true);
     let disabled = &on.meta_harness().disabled_middlewares;
-    assert!(!disabled.contains("KanbanMiddleware"), "{disabled:?}");
+    assert!(!disabled.contains("kanban"), "{disabled:?}");
     assert!(!disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
     assert!(disabled.contains("TodoMiddleware"), "{disabled:?}");
     assert!(crate::session::coordinator_beta_enabled(&on));
@@ -472,56 +472,51 @@ async fn kanban_beta_flag_freezes_middleware_switches() {
     );
     let disabled = &explicitly_closed.meta_harness().disabled_middlewares;
     assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
-    assert!(!disabled.contains("KanbanMiddleware"), "{disabled:?}");
+    assert!(!disabled.contains("kanban"), "{disabled:?}");
     assert!(disabled.contains("TodoMiddleware"), "{disabled:?}");
     let beta = crate::session::coordinator_beta_enabled(&explicitly_closed);
-    assert!(!beta, "显式关闭的槽位必须让命令面同步关闭");
+    assert!(!beta, "显式关闭的槽位必须让模式不激活");
 
-    // `/coordinator` 使用同一 beta 值：不可启用、返回 kanban_disabled。
-    use std::any::{Any, TypeId};
-    use peri_acp_types::command::{CommandContext, CommandHandler, CommandOutcome, DependencyBag};
-    use peri_acp_types::coordinator::CoordinatorMode;
+    // flag 开启但 kanban 被显式关闭：保留 Todo，关闭 Coordinator。
+    let mut kanban_closed_config = (*config).clone();
+    kanban_closed_config.config.meta_harness = Some(mh_cfg(&[("kanban", false)]));
+    let kanban_closed_config = Arc::new(kanban_closed_config);
+    let kanban_closed = mgr.build_frozen_data_with_deployment_closure(
+        &kanban_closed_config,
+        &cwd,
+        None,
+        &flags(true),
+        HashMap::new(),
+        &[],
+        &Default::default(),
+        &Default::default(),
+    );
+    let disabled = &kanban_closed.meta_harness().disabled_middlewares;
+    assert!(disabled.contains("kanban"), "{disabled:?}");
+    assert!(disabled.contains("CoordinatorMiddleware"), "{disabled:?}");
+    assert!(!disabled.contains("TodoMiddleware"), "{disabled:?}");
+    assert!(
+        !crate::session::kanban_capability_enabled(&kanban_closed),
+        "显式关闭的 kanban 不得可用"
+    );
+    assert!(!crate::session::coordinator_beta_enabled(&kanban_closed));
 
-    let mode = Arc::new(CoordinatorMode::new(beta));
-    let mut deps = DependencyBag::new();
-    deps.insert(
-        TypeId::of::<Arc<CoordinatorMode>>(),
-        Arc::new(Arc::clone(&mode)) as Arc<dyn Any + Send + Sync>,
-    );
-    let ctx = CommandContext::new(
-        "explicit-close".to_string(),
-        Vec::new(),
-        cwd.clone(),
-        Arc::new(NoopEventSink),
-        tokio_util::sync::CancellationToken::new(),
-        deps,
-    );
-    let outcome = CommandHandler::execute(
-        &crate::session::command::coordinator::CoordinatorCommand,
-        ctx,
-    )
-    .await;
-    let CommandOutcome::Done(result) = outcome else {
-        panic!("/coordinator 应返回 Done 反馈");
+    // 会话发布点：beta 值同时写入可用性与激活态；没有用户命令开关。
+    let mode_for = |session_id: &str, enabled: bool| {
+        mgr.ensure_session(session_id, &cwd);
+        mgr.set_coordinator_beta_enabled(session_id, enabled);
+        mgr.coordinator_mode_for(session_id)
+            .expect("会话已登记，模式句柄应存在")
     };
-    let feedback = result.feedback.expect("应携带错误反馈");
-    assert_eq!(feedback.level, peri_acp_types::command::FeedbackLevel::Error);
-    assert!(feedback.message.contains("kanban_disabled"));
-    assert!(!mode.is_active(), "不可用时不得改变模式");
-}
 
-struct NoopEventSink;
+    let enabled_mode = mode_for(
+        "coordinator-beta-enabled",
+        crate::session::coordinator_beta_enabled(&on),
+    );
+    assert!(enabled_mode.beta_enabled());
+    assert!(enabled_mode.is_active(), "beta 开启即默认激活");
 
-#[async_trait::async_trait]
-impl peri_acp_types::event::EventSink for NoopEventSink {
-    async fn push_event(
-        &self,
-        _session_id: &str,
-        _event: &peri_acp_types::event::ExecutorEvent,
-        _context_window: u32,
-    ) -> Result<(), peri_acp_types::event::EventSinkError> {
-        Ok(())
-    }
-
-    async fn push_done(&self, _session_id: &str, _stop_reason: &str, _request_id: Option<&str>) {}
+    let closed_mode = mode_for("coordinator-beta-closed", beta);
+    assert!(!closed_mode.beta_enabled());
+    assert!(!closed_mode.is_active(), "beta 关闭时不得激活");
 }

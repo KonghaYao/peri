@@ -54,8 +54,6 @@ pub struct InterceptRequest<'request> {
     pub cwd: &'request str,
     pub session_id: &'request str,
     pub cancel: &'request CancellationToken,
-    /// 会话级 Coordinator 模式；`None` = 无会话（RPC/测试），`/coordinator` fail-closed。
-    pub coordinator_mode: Option<Arc<peri_acp_types::coordinator::CoordinatorMode>>,
     pub session_resources: Option<Arc<dyn SessionResources>>,
     pub thread_id: Option<String>,
     /// 发起本轮 prompt 的 requestId（TUI 提交时生成）；命令 Done 回带它，
@@ -266,12 +264,6 @@ pub async fn intercept_immediate_command(req: InterceptRequest<'_>) -> Intercept
         deps.insert(
             std::any::TypeId::of::<Arc<dyn peri_acp_types::goal::GoalController>>(),
             Arc::new(goal),
-        );
-    }
-    if let Some(mode) = req.coordinator_mode.clone() {
-        deps.insert(
-            std::any::TypeId::of::<Arc<peri_acp_types::coordinator::CoordinatorMode>>(),
-            Arc::new(mode),
         );
     }
     let mut ctx = CommandContext::new(

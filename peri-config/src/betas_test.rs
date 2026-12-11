@@ -10,7 +10,11 @@ use crate::app::PeriConfig;
 fn config_with(betas: &[(&str, bool)]) -> PeriConfig {
     let mut config = PeriConfig::default();
     for (id, enabled) in betas {
-        config.config.betas.set(*id, *enabled);
+        config
+            .config
+            .betas
+            .overrides
+            .insert((*id).to_string(), *enabled);
     }
     config
 }
@@ -84,4 +88,22 @@ fn test_history_v2_beta_defaults_false_and_accepts_override() {
     enabled.config.betas.set(HISTORY_V2, true);
     enabled.config.betas.validate();
     assert!(from_merged(&enabled).is_enabled(HISTORY_V2));
+}
+
+#[test]
+fn from_merged_normalizes_legacy_key() {
+    let merged = config_with(&[("kanban-v1", true)]);
+    let flags = from_merged(&merged);
+    assert!(flags.is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1));
+    assert!(flags.is_enabled("kanban-v1"));
+    assert_eq!(flags.overrides().count(), 1);
+}
+
+#[test]
+fn resolve_new_key_wins_over_legacy() {
+    let global = config_with(&[("kanban-v1", true)]);
+    let merged = config_with(&[("kanban-v1", true), ("coordinator-v1", false)]);
+    let flags = super::resolve(&global, &merged);
+    assert!(!flags.is_enabled(peri_acp_types::beta_flags::COORDINATOR_V1));
+    assert_eq!(flags.overrides().count(), 1);
 }

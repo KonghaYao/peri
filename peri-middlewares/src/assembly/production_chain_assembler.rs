@@ -5,7 +5,7 @@ use super::{
     default_requires_approval, hooks, mcp, preparation, prompt, AgentEventHandler, Arc,
     AssemblyContext, AtMentionMiddleware, BaseMessage, BaseTool, ChainAssembly, ChainSlot,
     CoordinatorMiddleware, DefaultSystemPromptMiddleware, GitAttributionMiddleware, GoalMiddleware,
-    HumanInTheLoopMiddleware, ImageMiddleware, KanbanMiddleware, LangMiddleware, MiddlewareChain,
+    HumanInTheLoopMiddleware, ImageMiddleware, LangMiddleware, MiddlewareChain,
     MiddlewareChainAssembler, PermissionMiddleware, PluginMiddleware, RwLock, SubAgentMiddleware,
     SubAgentMiddlewarePort, TodoMiddleware, ToolSearchMiddleware,
 };
@@ -80,8 +80,6 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
         }
         let disabled = &ctx.meta_harness_disabled;
         let plan = AssemblyPlan::new(disabled, ExecutionProfile::Main);
-        // 看板根来自宿主解析的 workspace root，不能用会话 cwd（子目录会分叉）。
-        let kanban_root = ctx.kanban_root.clone();
         let selected: Vec<_> = blueprint
             .iter()
             .copied()
@@ -330,12 +328,9 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
                         chain.add(Box::new(goal_mw));
                     }
                 }
-                // ── 第八组：工作区 Kanban + Coordinator（链末过滤） ──
-                // 两槽由 `kanban-v1` 冻结值开关；Coordinator 必须最后装配，
-                // 才能看到 ToolSearch / SubAgent 等上游完成后的最终工具视图。
-                ChainSlot::Kanban => {
-                    chain.add(Box::new(KanbanMiddleware::new(kanban_root.clone())));
-                }
+                // ── 第八组：Coordinator（链末过滤） ──
+                // Coordinator 必须最后装配，才能看到 ToolSearch / SubAgent 等上游
+                // 完成后的最终工具视图。Kanban 已迁为 builtin `kanban` 能力。
                 ChainSlot::Coordinator => {
                     chain.add(Box::new(CoordinatorMiddleware::new(Arc::clone(
                         &ctx.coordinator_mode,
@@ -368,17 +363,26 @@ impl MiddlewareChainAssembler for ProductionChainAssembler {
 pub(crate) fn open_builtin_bridges(
     pool: &Arc<crate::mcp::McpClientPool>,
     disabled: &std::collections::HashSet<String>,
+    profile: ExecutionProfile,
 ) -> Vec<Box<dyn BaseTool>> {
-    let closed = crate::mcp::builtin::closed_instances(disabled);
+    let closed = crate::mcp::builtin::closed_capabilities(disabled);
     crate::mcp::tool_bridge::build_typed_tool_bridges(pool)
         .into_iter()
         .filter(|bridge| {
-            !bridge.builtin_mcp_instance().is_some_and(|instance| {
-                crate::mcp::builtin::is_tool_closed(
-                    instance,
-                    bridge.mcp_tool_name().unwrap_or(bridge.name()),
-                    &closed,
-                )
+            let Some(instance) = bridge.builtin_mcp_instance() else {
+                return true;
+            };
+            let capability = if peri_acp_types::builtin_mcp::is_v5_server_name(instance) {
+                bridge
+                    .mcp_tool_name()
+                    .and_then(peri_acp_types::builtin_mcp::capability_of_original_tool)
+                    .map(|(capability, _)| capability)
+            } else {
+                peri_acp_types::builtin_mcp::find(instance)
+                    .and_then(|declared| peri_acp_types::builtin_mcp::capability(declared.name))
+            };
+            capability.is_none_or(|capability| {
+                !closed.contains(capability.name) && capability.inherited_in(profile)
             })
         })
         .filter(|bridge| bridge.is_direct())

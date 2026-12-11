@@ -118,8 +118,11 @@ fn test_mcp_policy_maps_capability_and_legacy_key_to_same_closure() {
         builtin: Some("peri"),
     };
     for key in ["workspace", "WorkspaceMiddleware"] {
-        let policy =
-            ToolFilterPolicy::with_mcp_policy(HashSet::from([key.to_owned()]), base.clone());
+        let policy = ToolFilterPolicy::with_mcp_policy(
+            HashSet::from([key.to_owned()]),
+            base.clone(),
+            peri_acp_types::meta_harness::ExecutionProfile::Main,
+        );
         assert!(!policy(&builtin), "{key} 必须关闭 builtin workspace");
         assert!(
             !policy(&v5),
@@ -127,7 +130,45 @@ fn test_mcp_policy_maps_capability_and_legacy_key_to_same_closure() {
         );
         assert!(policy(&external), "同名外部 server 不继承 builtin 关闭");
     }
-    let open = ToolFilterPolicy::with_mcp_policy(HashSet::new(), base);
+    let open = ToolFilterPolicy::with_mcp_policy(
+        HashSet::new(),
+        base,
+        peri_acp_types::meta_harness::ExecutionProfile::Main,
+    );
     assert!(open(&builtin), "未命中关闭键时 builtin 工具保持可见");
     assert!(open(&external));
+}
+
+#[test]
+fn kanban_capability_is_main_only() {
+    use peri_acp_types::meta_harness::ExecutionProfile;
+
+    let kanban = SourceTool {
+        name: "Kanban",
+        server: Some("peri"),
+        builtin: Some("peri"),
+    };
+    let base = ToolFilterPolicy::canonical(None, vec![]);
+    let main =
+        ToolFilterPolicy::with_mcp_policy(HashSet::new(), base.clone(), ExecutionProfile::Main);
+    assert!(main(&kanban), "主链必须保留 Kanban");
+
+    for profile in [
+        ExecutionProfile::Child,
+        ExecutionProfile::Workflow {
+            broker: true,
+            permission_mode: true,
+        },
+    ] {
+        let filter = ToolFilterPolicy::with_mcp_policy(HashSet::new(), base.clone(), profile);
+        assert!(!filter(&kanban), "Kanban 不得继承到 {profile:?}");
+    }
+
+    // 依赖闭包：workspace 关闭时 Kanban 同步关闭。
+    let closed = ToolFilterPolicy::with_mcp_policy(
+        HashSet::from(["workspace".to_string()]),
+        base,
+        ExecutionProfile::Main,
+    );
+    assert!(!closed(&kanban));
 }

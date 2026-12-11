@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use crate::kanban::parser::{parse_goal, parse_goal_at, render_goal};
-use crate::kanban::types::{
+use crate::parser::{parse_goal, parse_goal_at, render_goal};
+use crate::types::{
     new_goal_id, new_item_id, new_task_id, Goal, GoalStatus, Item, ItemStatus, Priority, Task,
     TaskStatus,
 };

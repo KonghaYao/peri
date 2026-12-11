@@ -100,6 +100,8 @@ fn set_closed_instances(pool: &Arc<McpClientPool>, instances: &[&str]) {
     pool.set_builtin_instance_context(Arc::new(
         crate::mcp::builtin::context::BuiltinInstanceContext {
             cwd: "/tmp".to_string(),
+            workspace_root: std::path::PathBuf::from("/tmp"),
+            workspace_remote: false,
             cron: None,
             closed: instances.iter().map(|name| name.to_string()).collect(),
             workspace: None,

@@ -13,7 +13,6 @@
 /// 子 Agent 事件 handler 工厂类型（事实源 peri-acp-types::frozen）
 pub use peri_acp_types::frozen::ChildHandlerFactory;
 use std::fmt::{self, Debug, Formatter};
-use std::path::PathBuf;
 
 /// Register/Deregister 回调与冻结数据（事实源 peri-acp-types::frozen）
 pub use peri_acp_types::frozen::{
@@ -101,7 +100,7 @@ pub fn build_middleware_chain<A: MiddlewareChainAssembler>(
 ///   链上实例会重复提供工具面并写 notifier 副作用 |
 /// | `ToolSearch` | 面向模型 deferred 工具检索，idle 不产生模型可见目录 |
 /// | `Goal` | goal steering 依附模型循环，idle 没有循环 |
-/// | `Kanban` / `Coordinator` | 看板工具与模式过滤只面向模型可见工具视图，idle 不产生目录 |
+/// | `Coordinator` | 模式过滤只面向模型可见工具视图，idle 不产生目录 |
 #[must_use]
 pub fn invocation_rule_blueprint() -> Vec<ChainSlot> {
     production_blueprint()
@@ -250,15 +249,13 @@ pub struct AssemblyContext {
     // ── 会话级 ──
     /// 工作目录
     pub cwd: String,
-    /// 看板根目录（宿主解析的 workspace root；子目录会话仍写工作区根）。
-    pub kanban_root: PathBuf,
     /// 取消令牌（子 agent / 工具执行共享）
     pub cancel: AgentCancellationToken,
     /// 用户交互 broker（HITL 审批）
     pub broker: Arc<dyn UserInteractionBroker>,
     /// 权限模式
     pub permission_mode: Arc<SharedPermissionMode>,
-    /// 会话级 Coordinator 模式（内存态；`/coordinator` 与装配共用同一 `Arc`）
+    /// 会话级 Coordinator 模式（内存态；会话发布时按 `coordinator-v1` 冻结值激活，与装配共用同一 `Arc`）
     pub coordinator_mode: Arc<peri_acp_types::coordinator::CoordinatorMode>,
     // ── 模型 ──
     /// 模型名称（GitAttribution 注入用）
@@ -378,7 +375,6 @@ impl Debug for AssemblyContext {
         formatter
             .debug_struct("AssemblyContext")
             .field("cwd", &self.cwd)
-            .field("kanban_root", &self.kanban_root)
             .field("model_name", &self.model_name)
             .field("provider_name", &self.provider_name)
             .field("auxiliary_model_present", &self.auxiliary_model.is_some())

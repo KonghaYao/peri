@@ -15,8 +15,8 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 
-use crate::kanban::parser::{parse_goal_at, render_goal};
-use crate::kanban::types::{validate_goal_id, Goal, KanbanError};
+use crate::parser::{parse_goal_at, render_goal};
+use crate::types::{validate_goal_id, Goal, KanbanError};
 
 const KANBAN_DIR: [&str; 2] = [".peri", "kanban"];
 

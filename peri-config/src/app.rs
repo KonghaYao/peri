@@ -182,25 +182,63 @@ impl BetasConfig {
     }
 
     /// 已覆盖条目的值（未覆盖返回 `None`，与显式 `false` 区分）。
+    ///
+    /// 规范键缺失时回退旧 `kanban-v1`（只读兼容；下一次权威保存会清理旧键）。
     pub fn get(&self, id: &str) -> Option<bool> {
-        self.overrides.get(id).copied()
+        let canonical = peri_acp_types::beta_flags::canonical_id(id).unwrap_or(id);
+        self.overrides.get(canonical).copied().or_else(|| {
+            (canonical == peri_acp_types::beta_flags::COORDINATOR_V1)
+                .then(|| {
+                    self.overrides
+                        .get(peri_acp_types::beta_flags::LEGACY_KANBAN_V1)
+                        .copied()
+                })
+                .flatten()
+        })
     }
 
     /// 写入覆盖（面板与装配层共用的唯一写入口）。
+    ///
+    /// 只写规范 id；传旧 `kanban-v1` 时归一化为 `coordinator-v1` 并删除旧键。
     pub fn set(&mut self, id: impl Into<String>, enabled: bool) {
-        self.overrides.insert(id.into(), enabled);
+        let id = id.into();
+        let canonical = peri_acp_types::beta_flags::canonical_id(&id)
+            .unwrap_or(&id)
+            .to_string();
+        if canonical != id {
+            self.overrides.remove(&id);
+        }
+        self.overrides.insert(canonical, enabled);
     }
 
-    /// 未知键剔除（`validate_meta_harness` 同款语义与接入点）。
+    /// 旧键迁移与未知键剔除（`validate_meta_harness` 同款语义与接入点）。
+    ///
+    /// 迁移只在内存发生；权威保存写回时旧键即落盘清理。新旧同时存在时新键胜出。
     pub(crate) fn validate(&mut self) {
-        self.overrides.retain(|id, _| {
-            if crate::betas::is_known(id) {
-                true
-            } else {
+        let mut canonical = BTreeMap::new();
+        for (id, enabled) in std::mem::take(&mut self.overrides) {
+            if !crate::betas::is_known(&id) {
                 tracing::warn!(flag = %id, "config.betas: unknown flag id ignored");
-                false
+                continue;
             }
-        });
+            let target = peri_acp_types::beta_flags::canonical_id(&id)
+                .unwrap_or(&id)
+                .to_string();
+            if target != id {
+                tracing::info!(
+                    from = %id,
+                    to = %target,
+                    "config.betas: legacy flag id migrated in memory; the next authoritative save removes the old key"
+                );
+            }
+            if id == peri_acp_types::beta_flags::LEGACY_KANBAN_V1
+                && canonical.contains_key(peri_acp_types::beta_flags::COORDINATOR_V1)
+            {
+                continue;
+            }
+            canonical.insert(target, enabled);
+        }
+        self.overrides = canonical;
     }
 }
 

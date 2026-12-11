@@ -6,7 +6,7 @@
 
 ## 定位
 
-ACP 开关的稳定 ID、描述、面板顺序由 [注册表](../../peri-acp-types/src/beta_flags.rs) 声明。条目默认关闭。当前 ACP 注册表为空，旧 `full-async-tools` 已退出注册表，Agent 委派按常态异步运行。[异步任务](16-session-async-tasks.md)
+ACP 开关的稳定 ID、描述、面板顺序由 [注册表](../../peri-acp-types/src/beta_flags.rs) 声明。条目默认关闭。当前 ACP 注册表只有 `coordinator-v1`；旧 `kanban-v1` 只作为 legacy 别名保留一个发布周期。旧 `full-async-tools` 已退出注册表，Agent 委派按常态异步运行。[异步任务](16-session-async-tasks.md)
 
 TUI 的本地历史开关由 [配置投影](../../peri-config/src/betas.rs) 识别，只有客户端启动时消费。有效协议还取决于服务端在 initialize 中的选择。
 
@@ -31,6 +31,15 @@ TUI 的本地历史开关由 [配置投影](../../peri-config/src/betas.rs) 识�
 
 新 ACP 开关随能力实现登记，转正或退出时删除注册项。残留设置按未知键处理。验证可分别检查 [合并测试](../../peri-config/src/app_betas_test.rs) 和 [来源投影测试](../../peri-config/src/betas_test.rs)。
 
-`kanban-v1` 已在 ACP 注册表登记，默认关闭；开启后 Kanban 替换 TodoWrite。契约见 [34 Coordinator 模式与 Kanban](34-coordinator-kanban.md)。
+`coordinator-v1` 是 ACP 注册表中的唯一条目，默认关闭；它决定**新会话是否激活** Coordinator（含 Kanban）能力：开启且 kanban 能力未被关闭集关闭时，Kanban 替换 TodoWrite 并在会话发布时激活 Coordinator 模式。能力关闭优先于 flag：显式 `kanban=false`、`workspace` 传递关闭、`McpMiddleware=false`、`builtin_mcp=false`、远端 / Vault / bare 会话都保留 Todo 且不激活 Coordinator，`kanban/snapshot` 返回 `-32601 kanban_disabled`。
+
+旧 `kanban-v1` 的迁移规则：
+
+1. 配置读取：`config.betas` 只有旧键时自动搬到 `coordinator-v1`；新旧同时存在时新键胜出。旧键在内存中删除并记录 `from/to` 日志，下一次权威保存时落盘清理。
+2. 冻结快照：旧 blob 里的 `kanban-v1` 在恢复时归一化为 `coordinator-v1`；新旧同时存在时新键胜出。
+3. 运行时代码只写新 ID；`find("kanban-v1")` 仍解析到新条目，供旧配置校验使用。别名解析只在 `canonical_id` 一处。
+4. 旧 ID 只保留一个发布周期；移除条件是确认不再有需要读取的旧 settings / 冻结快照，并同步删除别名测试与迁移日志。
+
+契约见 [34 Coordinator 模式与 Kanban](34-coordinator-kanban.md)。
 
 [返回 01 总体架构](01-architecture.md) · [设计目录](README.md)

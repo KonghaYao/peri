@@ -75,7 +75,7 @@ pub enum AcpEvent {
         continuation_count: u64,
         blocked_reason: Option<String>,
     },
-    /// 会话级 Coordinator 模式状态（`/coordinator` 切换后立即通知）。
+    /// 会话级 Coordinator 模式状态（会话发布或 attach 时由宿主通知）。
     CoordinatorMode { active: bool },
     /// Turn 已挂起等待异步事件（bg agent/cron/workflow）。
     ///

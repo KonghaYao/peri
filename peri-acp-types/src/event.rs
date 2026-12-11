@@ -691,9 +691,9 @@ pub enum ExecutorEvent {
         continuation_count: u64,
         blocked_reason: Option<String>,
     },
-    /// 会话级 Coordinator 模式切换（`/coordinator`）。
+    /// 会话级 Coordinator 模式状态（会话发布后由宿主按 beta 值发射）。
     ///
-    /// 模式是会话内内存态，由命令 handler 直接发射；TUI 据此切换 footer
+    /// 模式是会话内内存态，`coordinator-v1` 开启即激活；TUI 据此切换 footer
     /// 看板摘要与快照轮询，不影响下一轮工具视图的装配。
     CoordinatorMode {
         active: bool,

@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 pub(super) fn build_stage_bridge(
     ctx: &executor::SessionContext,
-    kanban_root: std::path::PathBuf,
     langfuse_hooks: Option<&executor::LangfuseHooks>,
     task_spawner: crate::host::task_scope::HostTaskSpawner,
 ) -> StageBuildFn {
@@ -36,7 +35,6 @@ pub(super) fn build_stage_bridge(
         );
         crate::host::stage_builder::build_stage_context(
             &ctx_for_stage,
-            kanban_root.clone(),
             &peri_middlewares::assembly::ProductionChainAssembler, // ZST 装配器
             compact_pre_hook,
             compact_post_hook,

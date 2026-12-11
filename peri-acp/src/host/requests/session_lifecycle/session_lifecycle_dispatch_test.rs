@@ -401,6 +401,8 @@ async fn host_assembly_opt_in_reaches_config() {
                 session_store_shutdown: None,
                 cwd: cwd.to_string_lossy().into_owned(),
                 bare: false,
+                workspace_root: None,
+                workspace_remote: false,
                 lazy_workspace: false,
                 drive_cron_tick: false,
                 builtin_assembly_mode: None,

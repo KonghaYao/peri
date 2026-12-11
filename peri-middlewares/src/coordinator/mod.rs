@@ -1,8 +1,8 @@
 //! `CoordinatorMiddleware`：会话级模式开关、工具面收缩与分派规则提示。
 //!
 //! 该槽位必须最后装配：`before_reason_catalog` 在 ToolSearch / SubAgent 等上游
-//! middleware 完成后才运行，过滤的是最终工具视图。模式状态是内存态，由
-//! `/coordinator` 命令切换；本中间件不读写看板。
+//! middleware 完成后才运行，过滤的是最终工具视图。模式状态是内存态，会话发布时
+//! 由冻结的 `coordinator-v1` 值激活；本中间件不读写看板。
 
 use std::sync::Arc;
 

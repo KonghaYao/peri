@@ -367,6 +367,8 @@ async fn assemble_host_with_workspace_input(
             session_store_shutdown: None,
             cwd: dirs.workspace_str(),
             bare: false,
+            workspace_root: None,
+            workspace_remote: false,
             lazy_workspace: false,
             drive_cron_tick,
             builtin_assembly_mode: None,

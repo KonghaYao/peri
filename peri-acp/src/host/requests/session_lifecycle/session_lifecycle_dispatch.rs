@@ -300,6 +300,7 @@ pub(crate) async fn handle_new(
     // 一次，发布段消费同一个准备对象。
     let mut prepared =
         super::super::super::prepared::PreparedSessionInputs::prepare_new_deferred(cfg, &cwd)?;
+    prepared.workspace_root = Some(workspace.root.clone());
     prepared.agent_instructions = agent_instructions;
     prepared.session_mcp_servers = session_mcp_setup::session_mcp_servers(params)?;
     prepared.reserved_session_id = reserved_session_id;
@@ -652,11 +653,14 @@ pub(crate) async fn after_new_response(
         &peri_caps,
         cfg.session_manager.command_registry_for(session_id),
         cfg.stdio_command_filter,
-        cfg.session_manager
-            .coordinator_mode_for(session_id)
-            .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
+    // 会话建立后立即对齐 Coordinator 模式：beta 开启的会话默认激活，事件先于
+    // 任何 turn；TUI 在会话边界复位后据此重新点亮 footer/标签。
+    if let Some(mode) = cfg.session_manager.coordinator_mode_for(session_id) {
+        notify::send_coordinator_mode_event(transport, session_id, &peri_caps, mode.is_active())
+            .await;
+    }
     prewarm_session_mcp_discovery(cfg, session_id);
 }
 
@@ -819,6 +823,7 @@ pub(crate) async fn handle_fork(
         cwd,
         fork_source.frozen.as_str(),
     )?;
+    prepared.workspace_root = Some(workspace.root.clone());
     prepared.session_mcp_servers = session_mcp_setup::session_mcp_servers(params)?;
     let frozen_data = prepared
         .frozen
@@ -961,11 +966,13 @@ pub(crate) async fn handle_fork(
         &caps,
         cfg.session_manager.command_registry_for(&new_session_id),
         cfg.stdio_command_filter,
-        cfg.session_manager
-            .coordinator_mode_for(&new_session_id)
-            .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
+    // 会话边界会清空 TUI 的 footer 开关；发布后立即对齐当前模式。
+    if let Some(mode) = cfg.session_manager.coordinator_mode_for(&new_session_id) {
+        notify::send_coordinator_mode_event(transport, &new_session_id, &caps, mode.is_active())
+            .await;
+    }
     prewarm_session_mcp_discovery(cfg, &new_session_id);
     let resp = ForkSessionResponse::new(SessionId::new(new_session_id.clone()));
     restore::identity_response(

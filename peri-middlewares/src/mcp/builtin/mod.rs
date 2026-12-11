@@ -57,6 +57,7 @@ pub(crate) use builtin_registry::builtin_injection_policy_from_env;
 pub(crate) use builtin_registry::capability_closed;
 pub(crate) use builtin_registry::closed_capabilities;
 pub(crate) use builtin_registry::closed_instances;
+pub(crate) use builtin_registry::denied_resource_prefixes;
 pub(crate) use builtin_registry::enabled_capabilities;
 pub(crate) use builtin_registry::is_capability_closed;
 pub(crate) use builtin_registry::is_closed;

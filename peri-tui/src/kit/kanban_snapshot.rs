@@ -216,6 +216,11 @@ fn coordinator_active() -> bool {
 }
 
 fn consumer_active() -> bool {
+    // `Disabled` 是终态：面板/Coordinator 之间的切换不能让它继续轮询，
+    // 也不能把关闭态伪装成空看板。
+    if matches!(*KANBAN_PANEL.state().read(), KanbanPanelState::Disabled) {
+        return false;
+    }
     panel_active() || coordinator_active()
 }
 
@@ -319,12 +324,12 @@ mod tests {
         assert_eq!(state_from_result(Err(disabled)), KanbanPanelState::Disabled);
 
         let parse = peri_acp::transport::types::AcpError::new(-32603, "[kanban:parse_error] bad")
-            .with_data(json!({"kind":"parse_error","path":"/w/.peri/kanban/goal-1.md","line":12}));
+            .with_data(json!({"kind":"parse_error","path":"/w/board/goal-1.md","line":12}));
         assert_eq!(
             state_from_result(Err(parse)),
             KanbanPanelState::Error {
                 message: "[kanban:parse_error] bad".to_string(),
-                path: Some("/w/.peri/kanban/goal-1.md:12".to_string()),
+                path: Some("/w/board/goal-1.md:12".to_string()),
             }
         );
     }
@@ -496,5 +501,64 @@ mod tests {
         );
 
         *KANBAN_POLLER.lock() = None;
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kanban_disabled_panel_is_not_a_consumer_and_retires_poller() {
+        use crate::kit::atoms::COORDINATOR_ACTIVE;
+
+        let saved_panel = *ACTIVE_PANEL.state().read();
+        let saved_coordinator = COORDINATOR_ACTIVE.get();
+        let saved_kanban = KANBAN_PANEL.state().read().clone();
+
+        *ACTIVE_PANEL.state().write() = Some(PanelKind::Kanban);
+        COORDINATOR_ACTIVE.set(false);
+        KANBAN_PANEL.set(KanbanPanelState::Disabled);
+        assert!(!consumer_active(), "Disabled 不得继续轮询");
+        assert!(
+            !consumer_active_with_coordinator(true),
+            "Coordinator 激活也不能让 Disabled 继续轮询"
+        );
+
+        let cancel = CancellationToken::new();
+        *KANBAN_POLLER.lock() = Some(Poller {
+            generation: 9,
+            alive: Arc::new(AtomicBool::new(true)),
+            cancel: cancel.clone(),
+        });
+        let alive = AtomicBool::new(true);
+        assert!(!poller_should_run(9, &alive));
+        assert!(KANBAN_POLLER.lock().is_none());
+        assert!(cancel.is_cancelled());
+
+        for state in [
+            KanbanPanelState::Loading,
+            KanbanPanelState::Ready(KanbanSnapshot {
+                revision: 0,
+                goals: Vec::new(),
+            }),
+            KanbanPanelState::Error {
+                message: "boom".to_string(),
+                path: None,
+            },
+        ] {
+            KANBAN_PANEL.set(state);
+            assert!(consumer_active(), "非 Disabled 状态必须保持原有轮询语义");
+        }
+
+        *ACTIVE_PANEL.state().write() = saved_panel;
+        COORDINATOR_ACTIVE.set(saved_coordinator);
+        *KANBAN_PANEL.state().write() = saved_kanban;
+    }
+
+    fn consumer_active_with_coordinator(enabled: bool) -> bool {
+        use crate::kit::atoms::COORDINATOR_ACTIVE;
+
+        let saved = COORDINATOR_ACTIVE.get();
+        COORDINATOR_ACTIVE.set(enabled);
+        let active = consumer_active();
+        COORDINATOR_ACTIVE.set(saved);
+        active
     }
 }

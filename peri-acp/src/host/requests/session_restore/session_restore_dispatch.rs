@@ -217,6 +217,7 @@ pub(super) async fn prepare_existing_with_context(
             Some(adoption) => adoption.prepared,
             None => PreparedSessionInputs::prepare_restore(cfg, &cwd, &persisted)?,
         };
+        prepared.workspace_root = Some(workspace.root.clone());
         prepared.session_mcp_servers = effective_servers;
         let frozen = prepared
             .frozen
@@ -739,9 +740,6 @@ pub(crate) async fn handle_load(
         &session_caps,
         cfg.session_manager.command_registry_for(req_session_id),
         cfg.stdio_command_filter,
-        cfg.session_manager
-            .coordinator_mode_for(req_session_id)
-            .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
     // 进程内/测试入口与生产 load 保持同一 attach 语义：宿主仍激活时补发模式。
@@ -802,9 +800,6 @@ pub(crate) async fn handle_resume(
         &caps,
         cfg.session_manager.command_registry_for(req_session_id),
         cfg.stdio_command_filter,
-        cfg.session_manager
-            .coordinator_mode_for(req_session_id)
-            .is_some_and(|mode| mode.beta_enabled()),
     )
     .await;
     if let Some(mode) = cfg.session_manager.coordinator_mode_for(req_session_id) {

@@ -15,8 +15,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::kanban::store::KanbanStore;
-use crate::kanban::types::{
+use crate::store::KanbanStore;
+use crate::types::{
     find_dependency_cycle, new_goal_id, new_item_id, new_task_id, normalize_notes,
     notes_contains_h2, single_line, text_length_error, validate_item_id, validate_task_id, Goal,
     GoalStatus, Item, ItemStatus, KanbanError, KanbanErrorKind, Priority, Task, TaskStatus,
