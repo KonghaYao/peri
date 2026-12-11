@@ -28,8 +28,6 @@ pub(crate) fn bottom_area_budget(term_h: u16, status_bar_rows: u16) -> u16 {
 /// Cron 状态行（无计划内容可读时）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CronNotice {
-    /// 本实例尚未取得成功快照。
-    Loading,
     /// 没有可查询的会话/客户端。
     Unavailable,
     /// 读取失败且没有可保留的只读值。
@@ -101,9 +99,7 @@ pub(crate) fn plan_bottom_rows(
             return rows;
         }
         CronProjectionPhase::Loading => {
-            rows.push(BottomRow::CronNotice {
-                notice: CronNotice::Loading,
-            });
+            // 首次读取不占行；加载完成后再决定展示计划还是零项。
             return rows;
         }
         CronProjectionPhase::Failed => {

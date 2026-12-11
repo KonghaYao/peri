@@ -142,9 +142,7 @@ fn states_are_distinct_and_only_failures_offer_retry() {
             RESET,
             4
         ),
-        vec![BottomRow::CronNotice {
-            notice: CronNotice::Loading
-        }]
+        Vec::<BottomRow>::new()
     );
     assert_eq!(
         plan_bottom_rows(
@@ -171,7 +169,6 @@ fn states_are_distinct_and_only_failures_offer_retry() {
         }
         .allows_retry()
     );
-    assert!(!CronNotice::Loading.allows_retry());
     assert!(!CronNotice::Unavailable.allows_retry());
 }
 
