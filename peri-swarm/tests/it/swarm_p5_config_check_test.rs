@@ -31,6 +31,13 @@ const MACHINE_ID: &str = "0192f0c4-0000-7000-8000-00000000bb02";
 fn binary(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_peri-swarm"));
     command.env_clear().current_dir(home).kill_on_drop(true);
+    // Windows 缺少 SystemRoot/WINDIR 时 Winsock 初始化失败（10106）；测试只清凭据。
+    #[cfg(windows)]
+    for name in ["SYSTEMROOT", "WINDIR", "SYSTEMDRIVE"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     command
 }
 

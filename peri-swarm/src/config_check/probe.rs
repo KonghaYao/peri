@@ -140,19 +140,13 @@ async fn sandbox(config: &BootstrapConfig) -> CheckEntry {
             crate::config::SANDBOX_BASE_URL_ENV,
             "GET /healthz succeeded",
         ),
-        Err(error) => {
-            eprintln!(
-                "[diag] sandbox probe failed: {error} base={}",
-                sandbox.base_url
-            );
-            CheckEntry::new(
-                SANDBOX_ID,
-                CheckStatus::Failed,
-                false,
-                crate::config::SANDBOX_BASE_URL_ENV,
-                "GET /healthz is unreachable or rejected the request",
-            )
-        }
+        Err(_) => CheckEntry::new(
+            SANDBOX_ID,
+            CheckStatus::Failed,
+            false,
+            crate::config::SANDBOX_BASE_URL_ENV,
+            "GET /healthz is unreachable or rejected the request",
+        ),
     }
 }
 

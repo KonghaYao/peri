@@ -307,16 +307,7 @@ impl SandboxClient {
             .timeout(HEALTH_TIMEOUT)
             .send()
             .await
-            .map_err(|error| {
-                let mut chain = Vec::new();
-                let mut source = std::error::Error::source(&error);
-                while let Some(inner) = source {
-                    chain.push(inner.to_string());
-                    source = inner.source();
-                }
-                eprintln!("[diag] sandbox health send failed: {error} chain={chain:?}");
-                SandboxClientError::transport(error)
-            })?;
+            .map_err(SandboxClientError::transport)?;
         if response.status().is_success() {
             Ok(())
         } else {
