@@ -56,6 +56,30 @@ async fn grant_task(
 }
 
 #[tokio::test]
+async fn queued_same_key_can_join_after_waking_before_the_head() {
+    let pool = admission(1, 2, 5_000);
+    let held = pool.acquire("other").await.expect("occupy the only slot");
+    let head = pool.acquire("same");
+    let follower = pool.acquire("same");
+    tokio::pin!(head, follower);
+    assert!(futures::poll!(&mut head).is_pending());
+    assert!(futures::poll!(&mut follower).is_pending());
+    drop(held);
+    // Force the follower to consume the release notification out of order.
+    assert!(futures::poll!(&mut follower).is_pending());
+    let leader = head.await.expect("head admitted");
+    let joined = tokio::time::timeout(Duration::from_secs(1), follower)
+        .await
+        .expect("join before the leader releases its slot")
+        .expect("same key admitted");
+    assert_eq!(pool.stats(), (1, 0));
+    drop(leader);
+    assert_eq!(pool.stats(), (1, 0));
+    drop(joined);
+    assert_eq!(pool.stats(), (0, 0));
+}
+
+#[tokio::test]
 async fn a_unique_key_burst_is_bounded_and_saturates() {
     let admission = admission(2, 2, 5_000);
     let first = admission.acquire("key-a").await.expect("first");

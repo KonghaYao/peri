@@ -254,3 +254,68 @@ async fn test_kanban_tool_cancelled_before_commit_does_not_write() {
     let goal = tool.store().load_goal(&goal_id).unwrap();
     assert_eq!(goal.status, GoalStatus::Active, "取消后不得提交写入");
 }
+
+#[tokio::test]
+async fn task_and_item_writes_report_saved_time_and_failure_resets_all_items() {
+    let fixture = Fixture::new();
+    let tool = &fixture.tool;
+    let goal_id = create_goal(tool, "Retry", "P2").await;
+    let added = ok(
+        tool,
+        json!({
+            "action": "add_task", "goal_id": goal_id, "title": "Task",
+        }),
+    )
+    .await;
+    let id = added["task"]["id"].as_str().unwrap();
+    let detail = task_detail(tool, &goal_id, id).await;
+    assert!(added["updated"].is_string());
+    assert_eq!(added["updated"], detail["goal"]["updated"]);
+
+    for status in ["pending", "in_progress", "done", "skipped"] {
+        let item = ok(
+            tool,
+            json!({
+                "action": "add_item", "goal_id": goal_id, "task_id": id, "text": status,
+            }),
+        )
+        .await;
+        assert_eq!(
+            item["updated"],
+            task_detail(tool, &goal_id, id).await["goal"]["updated"]
+        );
+        let edited = ok(
+            tool,
+            json!({
+                "action": "update_item", "goal_id": goal_id, "task_id": id,
+                "item_id": item["item"]["id"], "status": status,
+            }),
+        )
+        .await;
+        assert_eq!(
+            edited["updated"],
+            task_detail(tool, &goal_id, id).await["goal"]["updated"]
+        );
+    }
+    ok(
+        tool,
+        json!({
+            "action": "update_task", "goal_id": goal_id, "task_id": id, "status": "ready",
+        }),
+    )
+    .await;
+    mark_running(tool, &goal_id, id).await;
+    let failed = ok(
+        tool,
+        json!({
+            "action": "update_task", "goal_id": goal_id, "task_id": id,
+            "status": "failed", "reason": "retry",
+        }),
+    )
+    .await;
+    let detail = task_detail(tool, &goal_id, id).await;
+    assert_eq!(failed["updated"], detail["goal"]["updated"]);
+    let items = detail["task"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert!(items.iter().all(|item| item["status"] == "pending"));
+}

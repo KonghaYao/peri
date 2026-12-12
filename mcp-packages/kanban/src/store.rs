@@ -11,7 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::Mutex;
 
@@ -24,7 +24,8 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// 进程级共享锁表：每 turn 新建的 tool/store 必须命中同一把锁，否则两个会话
 /// 会基于同一份旧文件互相覆盖。
-static OPERATION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+type OperationLocks = HashMap<PathBuf, Weak<Mutex<()>>>;
+static OPERATION_LOCKS: OnceLock<Mutex<OperationLocks>> = OnceLock::new();
 
 fn operation_lock_key(workspace_root: &Path) -> PathBuf {
     fs::canonicalize(workspace_root).unwrap_or_else(|_| {
@@ -39,13 +40,17 @@ fn operation_lock_key(workspace_root: &Path) -> PathBuf {
 }
 
 fn shared_operation_lock(workspace_root: &Path) -> Arc<Mutex<()>> {
+    let key = operation_lock_key(workspace_root);
     let registry = OPERATION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut locks = registry.lock();
-    Arc::clone(
-        locks
-            .entry(operation_lock_key(workspace_root))
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    // 仅在新增时清理；最后一个 store/tool 或外部锁句柄释放后无需常驻。
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
 }
 
 /// 一个工作区一个 store；工具只通过本类型读写看板文件。

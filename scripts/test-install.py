@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -365,6 +366,11 @@ esac
         prerelease_line = next(line for line in one.splitlines() if '"prerelease"' in line)
         no_tag = one.replace(tag_line + "\n", "", 1)
         return {
+            "blank_tag": self.pretty_list([("  ", False, False)]),
+            "null_element": "[null]",
+            "string_element": '["gateway timeout"]',
+            "trailing_comma": one[:one.rfind("]")] + ",]",
+            "missing_comma": many.replace("\n  },\n  {", "\n  }\n  {", 1),
             # 压缩单行 / 对象同行开合：无法按行确定对象边界
             "compact_all": json.dumps(objects, separators=(",", ":")),
             "same_line_object": "[\n" + ",\n".join(
@@ -638,6 +644,86 @@ esac
         self.assertIn("page=2", downloads)
         self.assertIn("/releases/tags/agent-v9.9.10", downloads)
         self.assert_not_installed("agent-v5.6.2")
+
+    def test_same_page_preserves_decimal_precision_and_first_equal_tag(self):
+        for component in range(3):
+            with self.subTest(component=component):
+                tags = []
+                for digits in ("9007199254740992", "9007199254740993", "09007199254740993"):
+                    parts = ["1", "2", "3"]
+                    parts[component] = digits
+                    tags.append("agent-v" + ".".join(parts))
+                data = self.pretty_list([(tag, False, False) for tag in tags])
+                self.assertEqual(self.run_selector(data), (0, tags[1]))
+
+    def powershell_select(self, pages):
+        # 截在 tag 查询处，覆盖真实的请求包装、空数组、翻页与选版，不下载资产。
+        source = INSTALLER.with_suffix(".ps1").read_text(encoding="utf-8")
+        source, main, _ = source.rpartition("\nMain\n")
+        self.assertTrue(main)
+        fixture = self.root / "mock-install.ps1"
+        for index, page in enumerate(pages, 1):
+            if page is not None:
+                (self.root / f"{index}.json").write_text(json.dumps(page))
+        fixture.write_text(source + r"""
+function Invoke-RestMethod {
+    param($Uri, $Headers, $ErrorAction)
+    if ($Uri -match '/tags/(.+)$') {
+        Write-Host "selected=$($Matches[1])"
+        exit 0
+    }
+    $page = if ($Uri -match '&page=(\d+)') { $Matches[1] } else { '1' }
+    $path = Join-Path $PSScriptRoot "$page.json"
+    if (-not (Test-Path $path)) { throw "offline page unavailable" }
+    $items = Get-Content -Raw $path | ConvertFrom-Json -NoEnumerate
+    return ,$items
+}
+function Invoke-WebRequest { throw "unexpected download" }
+Main
+""", encoding="utf-8-sig")
+        env = {**os.environ, "PERI_INSTALL_PLATFORM": "windows-x86_64",
+               "PERI_INSTALL_DIR": str(self.install_dir)}
+        for key in ("PERI_INSTALL_VERSION", "GITHUB_TOKEN", "GITHUB_API_PROXY", "GITHUB_PROXY"):
+            env.pop(key, None)
+        return subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(fixture)],
+            text=True, capture_output=True, env=env, timeout=30,
+        )
+
+    @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell")
+    def test_powershell_large_versions_and_empty_final_page(self):
+        tags = ["agent-v1.0.0", "agent-v2147483648.9007199254740992.0",
+                "agent-v2147483648.9007199254740993.0"]
+        page = [{"tag_name": tag, "draft": False, "prerelease": False} for tag in tags]
+        result = self.powershell_select([page * 10, []])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("selected=" + tags[-1], result.stdout)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell")
+    def test_powershell_unavailable_later_page_rejects_partial_candidates(self):
+        page = [{"tag_name": VERSION_TAG, "draft": False, "prerelease": False}] * 30
+        result = self.powershell_select([page, None])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("page 2", result.stdout)
+        self.assertNotIn("selected=", result.stdout)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell")
+    def test_powershell_rejects_malformed_success_after_full_page(self):
+        release = {"tag_name": VERSION_TAG, "draft": False, "prerelease": False}
+        for body in (release, "gateway timeout", [None], [[release]], [{"tag_name": VERSION_TAG}],
+                     [{**release, "draft": "false"}]):
+            with self.subTest(body=body):
+                result = self.powershell_select([[release] * 30, body])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("Invalid release", result.stdout)
+                self.assertNotIn("selected=", result.stdout)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell")
+    def test_powershell_empty_first_page_is_not_a_network_error(self):
+        result = self.powershell_select([[]])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("No stable agent release found", result.stdout)
+        self.assertNotIn("unreachable", result.stdout)
 
     def test_huge_version_component_never_wraps_across_pages(self):
         # 一个超大数字分量在 `10#` 算术里会回绕成负数，从而错误地被下一页的

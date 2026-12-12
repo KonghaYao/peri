@@ -78,6 +78,25 @@ impl DispatchOutcome {
     }
 }
 
+fn tool_retry_response(
+    run_id: &str,
+    task_id: &str,
+    published: Option<WorkflowTaskState>,
+) -> DispatchOutcome {
+    match published {
+        Some(state) if state.is_terminal() => DispatchOutcome::tool_ok(format!(
+            "Tool task '{task_id}' already settled as '{}' (idempotent).",
+            state_name(state)
+        )),
+        Some(_) => DispatchOutcome::tool_err(format!(
+            "Tool task '{task_id}' terminal commit pending; retry result delivery."
+        )),
+        None => DispatchOutcome::tool_err(format!(
+            "unknown workflow task '{task_id}' in run '{run_id}'"
+        )),
+    }
+}
+
 /// 取必填字符串参数：字段缺失 / `null` 与类型错误都是协议违约（`invalid_params`）。
 pub(super) fn required_str<'a>(arguments: &'a Value, field: &str) -> Result<&'a str, McpError> {
     match arguments.get(field) {
@@ -505,10 +524,16 @@ impl WorkflowMcpServer {
                 "Tool task '{task_id}' settled as '{}'.",
                 state_name(record.state)
             )),
-            SettleOutcome::AlreadyTerminal(record) => DispatchOutcome::tool_ok(format!(
-                "Tool task '{task_id}' already settled as '{}' (idempotent).",
-                state_name(record.state)
-            )),
+            // 预留中的候选终态也会返回 AlreadyTerminal。日志失败仍可能改写为
+            // failed；只有表中已发布的记录可以向消费者确认。
+            SettleOutcome::AlreadyTerminal(_) => tool_retry_response(
+                run_id,
+                task_id,
+                runtime
+                    .tasks()
+                    .get(run_id, task_id)
+                    .map(|record| record.state),
+            ),
             SettleOutcome::NotFound => DispatchOutcome::tool_err(format!(
                 "unknown workflow task '{task_id}' in run '{run_id}'"
             )),
@@ -840,5 +865,25 @@ pub(super) fn encode_json<T: serde::Serialize>(value: &T, what: &str) -> Dispatc
             format!("{what} encoding failed: {error}"),
             None,
         )),
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn retry_only_acknowledges_a_published_terminal_state() {
+        let response = |state| tool_retry_response("run", "task", state);
+        for state in [WorkflowTaskState::Published, WorkflowTaskState::Executing] {
+            assert!(
+                matches!(response(Some(state)), DispatchOutcome::Tool(Err(message))
+                if message.contains("commit pending"))
+            );
+        }
+        assert!(matches!(response(Some(WorkflowTaskState::Failed)),
+            DispatchOutcome::Tool(Ok(message)) if message.contains("already settled as 'failed'")));
+        assert!(matches!(response(None), DispatchOutcome::Tool(Err(message))
+            if message.contains("unknown workflow task")));
     }
 }

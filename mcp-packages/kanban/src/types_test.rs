@@ -233,3 +233,46 @@ fn test_kanban_error_display_contains_code_path_and_line() {
     assert!(rendered.contains("board.md:7"));
     assert!(rendered.contains("unknown field"));
 }
+
+#[test]
+fn long_dependency_chain_preserves_the_first_back_edge_path() {
+    let count = 12_000;
+    let mut board = goal(
+        (0..count)
+            .map(|i| {
+                let deps = (i + 1 < count).then(|| (i + 1).to_string());
+                task(
+                    i.to_string(),
+                    TaskStatus::Pending,
+                    deps.into_iter().collect(),
+                )
+            })
+            .collect(),
+    );
+    assert_eq!(find_dependency_cycle(&board), None);
+    board.tasks[count - 1]
+        .depends_on
+        .push((count - 3).to_string());
+    assert_eq!(
+        find_dependency_cycle(&board).unwrap(),
+        [count - 3, count - 2, count - 1, count - 3].map(|i| i.to_string())
+    );
+}
+
+#[test]
+fn batch_dependencies_keep_unmet_ids_in_declared_order() {
+    let board = goal(vec![
+        task("a".into(), TaskStatus::Cancelled, vec![]),
+        task("b".into(), TaskStatus::Done, vec![]),
+        task("c".into(), TaskStatus::Pending, vec![]),
+    ]);
+    let dependent = task(
+        "d".into(),
+        TaskStatus::Pending,
+        ["c", "b", "missing", "a"].map(String::from).to_vec(),
+    );
+    assert_eq!(
+        dependent.blocked_by_in(&board.completed_task_ids()),
+        ["c", "missing", "a"]
+    );
+}
