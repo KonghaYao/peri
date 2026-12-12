@@ -1,0 +1,47 @@
+import { expect, open, test } from "nsh/test";
+
+const fake = "nsh-extra/speech";
+
+async function launch() {
+  const app = await open("./App.tsx", { width: 1365, height: 900 });
+  await app.press("新聊天");
+  await app.type("消息", "原文");
+  await app.press("语音输入");
+  await app.waitFor("开始中文听写");
+  expect(await app.fake(fake, "requests")).toEqual([]);
+  await app.type("听写结果", "前缀");
+  await app.press("开始中文听写");
+  await app.waitFor("停止听写");
+  return app;
+}
+
+test("听写只合并一次，用户确认后才写入草稿", async () => {
+  const app = await launch();
+  await app.fake(fake, "hear", ["测试"]);
+  await app.fake(fake, "hear", ["测试语音"]);
+  await app.waitFor("测试语音");
+  await app.press("停止听写");
+  await app.waitFor("插入草稿");
+  expect(app.value("听写结果")).toBe("前缀测试语音");
+  await app.press("插入草稿");
+  expect(app.value("消息")).toBe("原文前缀测试语音");
+  expect(app.shows("分享聊天")).toBe(false);
+});
+
+test("取消或识别失败时丢弃本段，保留之前的文字", async () => {
+  const app = await launch();
+  await app.fake(fake, "hear", ["未完成"]);
+  await app.press("取消本段");
+  expect(app.value("听写结果")).toBe("前缀");
+  await app.press("开始中文听写");
+  await app.fake(fake, "end", ["network"]);
+  await app.waitFor("语音识别服务连接失败，请检查网络。");
+  expect(app.value("听写结果")).toBe("前缀");
+});
+
+test("关闭弹窗停止采集", async () => {
+  const app = await launch();
+  await app.press("关闭");
+  await expect(() => app.fake(fake, "hear", ["迟到"])).rejects.toThrow("no speech session listens");
+  expect(app.value("消息")).toBe("原文");
+});
