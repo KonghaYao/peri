@@ -399,6 +399,8 @@ npm ci --prefix ../peri-e2e
 ```
 
 ```bash
+node --test peri-swarm/scripts/sdk_session_events.test.mjs peri-acp/tests/fixtures/run_0728_acp_e2e.test.mjs
+PERI_E2E_CONTRACT_SELF_TEST=clean node peri-swarm/scripts/sdk_sessions_e2e.mjs
 npm --prefix ../peri-e2e run e2e:replay:check
 export PERI_SOURCE_ROOT="$PWD" PERI_BINARY="$PWD/target/debug/peri"
 npm --prefix ../peri-e2e run e2e:replay:world-check
@@ -423,7 +425,15 @@ npm --prefix ../peri-e2e run e2e:replay:record
 `PERI_BINARY` 是已构建 `peri` 的绝对路径；`PERI_SOURCE_ROOT` 指向 Peri 检出，须与
 `PERI_BINARY` 同次构建，replay 与 world-check 都依赖它读取提示词/工具来源。默认 runner
 不启动录制上游、不生成缺失 cassette、不回退在线模型。fixture 的 seed/configure 约束、
-每场景报告与终态断言以新仓 README 为准，报告落在新仓 `results/replay-v2/`。
+每场景报告与终态断言以新仓 README 为准。未指定输出路径时，报告落在新仓 `results/replay-v2/`。
+
+运行回放时，`TMPDIR` 应指向仓库外的可写目录。Peri 会沿工作目录向上查找 `.git`，
+工作树中的临时目录会改变请求中的 Git 状态，导致封存的 `/system/1/text` 不匹配。
+遇到这类失败先核对实际请求的环境段和临时目录，保留原始录制和匹配规则。
+
+CI 使用 runner 临时目录，逐次分配空的报告目录。回放失败后仍运行目录核验并上传本轮证据。
+本地复跑也要保留首次失败报告，给下一次运行另建目录。验收同时看测试进程退出码、报告和阻塞项。
+Swarm 的本地探针只覆盖流结束、超时和会话状态收敛，实际网关的会话协议仍需独立验证。
 
 插件动态 MCP 的用户闭环由 P01 覆盖：选择插件后提交任务，模型只经 `ToolSearch` / `ToolInvoke`
 调用 Loader，下一轮搜索到业务工具 schema 并执行真实本地 HTTP MCP，同会话复用连接，关闭会话后
