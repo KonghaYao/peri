@@ -2,8 +2,8 @@
 //!
 //! The shared runner in [`super::launch`] owns the common process order. A mode
 //! supplies the public [`SwarmService`] the gateway and scheduler use, the
-//! server tasks that mode starts (the Rivet registry for Cluster), an optional
-//! startup step that must finish before the router serves, and an optional stop
+//! server tasks that mode starts (the Rivet registry for Cluster), a
+//! startup check that must finish before the router serves, and an optional stop
 //! port for hosts the mode keeps in-process (Mini's ACP hosts). Concrete
 //! ACP/Rivet types stay in this module, never in the runner.
 
@@ -14,17 +14,16 @@ use async_trait::async_trait;
 
 use super::stores::Stores;
 use super::supervise::{NamedTask, TaskRole};
-use super::BootstrapConfig;
+use super::{BootstrapConfig, BootstrapError};
 #[cfg(feature = "rivet")]
-use super::BootstrapError;
-#[cfg(feature = "rivet")]
-use crate::actor::deployment::{current_deployment, install_deployment, StaticDeployment};
+use crate::actor::deployment::{install_deployment, ActorDeployment, StaticDeployment};
 use crate::actor::runtime::ChildShutdown;
-use crate::actor::service::{LocalOptions, LocalSessionDirectory, SessionFactory};
+use crate::actor::service::SessionFactory;
 use crate::actor::vault_mount::VaultRuntimeConfig;
 use crate::actor::VaultHostStops;
 #[cfg(feature = "rivet")]
-use crate::gateway::{RivetServiceConfig, RivetSwarmService};
+use crate::dispatch::cluster::{actor, RivetServiceConfig, RivetSwarmService};
+use crate::dispatch::local::{LocalOptions, LocalSessionDirectory, LocalStats};
 use crate::observability::{
     DirectorySnapshot, LifecycleCounters, LimitsSnapshot, Mode, StatsSource,
 };
@@ -47,24 +46,20 @@ const SHUTDOWN_SETTLE_GRACE: Duration = Duration::from_secs(2);
 #[async_trait]
 pub(super) trait SessionHostStop: Send + Sync {
     async fn stop_all(&self) -> Vec<ChildShutdown>;
+    /// A conflicting close can keep the generation in the directory without
+    /// producing a fresh ACP stop report.
+    fn remaining_generations(&self) -> usize;
 }
 
-/// Work a mode must finish after its service is assembled and before the
-/// router serves the first request.
-#[async_trait]
-pub(super) trait SessionHostStartup: Send + Sync {
-    /// Settle the sessions a previous host of this deployment left open.
-    ///
-    /// An error must stop the process: serving would report `in_progress` for
-    /// a session no host can execute.
-    async fn settle_previous_host(&self) -> Result<(), String>;
-}
+/// Executed once under process supervision. Mini settles ownerless turns;
+/// Cluster waits for its deployment-scoped directory to become reachable.
+pub(super) type StartupCheck = futures::future::BoxFuture<'static, Result<(), BootstrapError>>;
 
 /// Everything a mode contributes to the shared process runner.
 pub(super) struct Assembly {
     pub(super) service: Arc<dyn SwarmService>,
     pub(super) tasks: Vec<NamedTask>,
-    pub(super) startup: Option<Arc<dyn SessionHostStartup>>,
+    pub(super) startup: StartupCheck,
     pub(super) host_stop: Option<Arc<dyn SessionHostStop>>,
     pub(super) stats: Arc<dyn StatsSource>,
     pub(super) counters: LifecycleCounters,
@@ -136,7 +131,7 @@ fn count(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-fn directory_snapshot(stats: crate::actor::service::LocalStats) -> DirectorySnapshot {
+fn directory_snapshot(stats: LocalStats) -> DirectorySnapshot {
     DirectorySnapshot {
         resident_keys: count(stats.entries),
         retiring: count(stats.retiring),
@@ -172,6 +167,7 @@ pub(super) fn assemble_mini(
     stores: &Stores,
     vault_runtime: VaultRuntimeConfig,
     shutdown: CancellationToken,
+    owner_lost: CancellationToken,
 ) -> Assembly {
     let store: Arc<dyn SwarmStore> = stores.state.clone();
     let counters = LifecycleCounters::new();
@@ -187,7 +183,10 @@ pub(super) fn assemble_mini(
         actor_config,
         Some(Arc::clone(&stores.resources)),
         Arc::new(VaultHostStops::default()),
-        CancellationToken::new(),
+        // A failed lock monitor must reach active prompts even when an
+        // unrelated gateway task is still draining. A graceful SIGTERM keeps
+        // ownership during that drain so receipts and terminals can finish.
+        owner_lost,
         counters.clone(),
     );
     // Idle retirement is Mini-only: Cluster keeps Rivet's actor sleep. `0`
@@ -204,13 +203,19 @@ pub(super) fn assemble_mini(
         let idle_directory = Arc::clone(&directory);
         tasks.push(NamedTask::new(
             "session idle scheduler",
-            TaskRole::Optional,
+            TaskRole::Required(BootstrapError::SessionIdle),
             async move { idle_directory.run_idle_sessions(shutdown).await },
         ));
     }
-    let host = Arc::new(MiniSessionHost(Arc::clone(&directory)));
-    let startup: Arc<dyn SessionHostStartup> = host.clone();
-    let host_stop: Arc<dyn SessionHostStop> = host;
+    let startup_directory = Arc::clone(&directory);
+    let startup = Box::pin(async move {
+        startup_directory
+            .settle_ownerless_sessions()
+            .await
+            .map(|_| ())
+            .map_err(|error| BootstrapError::StaleTurnSettlement(error.to_string()))
+    });
+    let host_stop = Arc::new(MiniSessionHost(Arc::clone(&directory)));
     let stats = Arc::new(MiniStatsSource::new(
         Arc::clone(&directory),
         counters.clone(),
@@ -221,7 +226,7 @@ pub(super) fn assemble_mini(
     Assembly {
         service,
         tasks,
-        startup: Some(startup),
+        startup,
         host_stop: Some(host_stop),
         stats,
         counters,
@@ -232,19 +237,6 @@ pub(super) fn assemble_mini(
 struct MiniSessionHost(Arc<LocalSessionDirectory>);
 
 #[async_trait]
-impl SessionHostStartup for MiniSessionHost {
-    async fn settle_previous_host(&self) -> Result<(), String> {
-        // Mini is one process, so every persisted `running` row and open turn
-        // belongs to the previous host (#730).
-        self.0
-            .settle_ownerless_sessions()
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-}
-
-#[async_trait]
 impl SessionHostStop for MiniSessionHost {
     async fn stop_all(&self) -> Vec<ChildShutdown> {
         // A clean SIGTERM must not leave `running + in_progress`: the child
@@ -253,6 +245,10 @@ impl SessionHostStop for MiniSessionHost {
         // (#730). A stalled store can outlast the grace; the next startup scan
         // covers what was left.
         self.0.shutdown_all_and_settle(SHUTDOWN_SETTLE_GRACE).await
+    }
+
+    fn remaining_generations(&self) -> usize {
+        self.0.stats().entries
     }
 }
 
@@ -265,20 +261,25 @@ pub(super) fn assemble_cluster(
     vault_runtime: VaultRuntimeConfig,
     rivet_token: String,
     shutdown: CancellationToken,
-) -> Assembly {
+) -> Result<Assembly, BootstrapError> {
     let store: Arc<dyn SwarmStore> = stores.state.clone();
-    if current_deployment().is_some() {
-        tracing::debug!("a swarm deployment was already installed; the first install wins");
-    }
     let actor_config = config.actor_config(vault_runtime);
+    let sandbox = actor_config.sandbox.clone();
     let channel_capacity = actor_config.channel_capacity;
-    let deployment = install_deployment(StaticDeployment::new_with_session_resources(
+    let deployment: Arc<dyn ActorDeployment> = StaticDeployment::new_with_session_resources(
         Arc::clone(&store),
         actor_config,
         Some(Arc::clone(&stores.resources)),
-    ));
+    );
+    // Check the actual install winner, not a separate preflight read. Sharing a
+    // previous process deployment would route actors and HTTP into different
+    // state pools, even after the previous pools have already been closed.
+    if !Arc::ptr_eq(&deployment, &install_deployment(Arc::clone(&deployment))) {
+        return Err(BootstrapError::Registry(
+            "a different Rivet deployment is already installed in this process".to_owned(),
+        ));
+    }
     let counters = deployment.lifecycle_counters();
-    let store = deployment.store();
 
     let endpoint = config.rivet.endpoint_string();
     let client = Client::new(
@@ -287,21 +288,22 @@ pub(super) fn assemble_cluster(
             .namespace(config.rivet.namespace.clone())
             .pool_name(config.rivet.pool.clone()),
     );
+    let startup = Box::pin(super::engine::confirm_directory(
+        client.clone(),
+        config.rivet.engine_spawn,
+    ));
     let service: Arc<dyn SwarmService> = Arc::new(RivetSwarmService::new(
         client,
         Arc::clone(&store),
         RivetServiceConfig {
             // The standalone environments surface is not actor-owned; the
             // gateway needs the same bridge the actors use.
-            sandbox: config
-                .sandbox
-                .clone()
-                .map(crate::sandbox::SandboxClient::new),
-            ..RivetServiceConfig::default()
+            sandbox,
+            channel_capacity,
         },
     ));
 
-    let registry = crate::actor::swarm::registry();
+    let registry = actor::registry();
     let serve_config = ServeConfig {
         endpoint,
         token: Some(rivet_token),
@@ -322,13 +324,13 @@ pub(super) fn assemble_cluster(
     );
 
     let stats = Arc::new(ClusterStatsSource::new(counters.clone()));
-    Assembly {
+    Ok(Assembly {
         service,
         tasks: vec![registry_task],
-        startup: None,
+        startup,
         host_stop: None,
         stats,
         counters,
         limits: limits_snapshot(config, channel_capacity, None),
-    }
+    })
 }

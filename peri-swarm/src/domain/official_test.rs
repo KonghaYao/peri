@@ -77,6 +77,10 @@ fn official_events_serialize_with_the_sdk_type_tag() {
     assert_eq!(value["session"]["metadata"], json!({}));
     assert_eq!(value["session"]["required_actions"], json!([]));
     assert_eq!(value["session"]["vault_ids"], json!([]));
+    assert_eq!(
+        value["session"]["spend_control"],
+        json!({"consumed": null, "limit": null})
+    );
 
     // Round-trip: the gateway hop decodes the same enum from SSE data.
     let decoded: OfficialEvent = serde_json::from_value(value).expect("deserialize");
@@ -152,14 +156,34 @@ fn completion_event_ids_derive_from_the_persisted_facts() {
 
 #[test]
 fn assistant_added_ids_are_item_keyed_and_live_delta_ids_differ_from_replay() {
-    let message = OfficialMessageItem::assistant("itim_msg_x", "turn_a", "hel");
-    let added =
-        OfficialEvent::turn_assistant_item_added("itim_msg_x", "agent-1", "turn_a", message);
+    let [added, part] = OfficialEvent::assistant_start("itim_msg_x", "agent-1", "turn_a", 2);
     assert_eq!(added.event_id(), "evt_item_itim_msg_x_added");
     assert_eq!(added.event_type(), "agent.session.turn.item.added");
-
-    let part = OfficialEvent::turn_content_part_added("itim_msg_x", "agent-1", "turn_a", 0, "hel");
+    let opened = serde_json::to_value(added).unwrap();
+    assert_eq!(opened["output_index"], 2);
+    assert_eq!(opened["item"]["status"], "in_progress");
+    assert_eq!(opened["item"]["phase"], json!(null));
+    assert_eq!(opened["item"]["content"], json!([]));
     assert_eq!(part.event_id(), "evt_item_itim_msg_x_part_added");
+    let part = serde_json::to_value(part).unwrap();
+    assert_eq!(part["output_index"], 2);
+    assert_eq!(part["part"]["text"], "");
+
+    let done = OfficialEvent::assistant_done(
+        7,
+        "agent-1",
+        "turn_a",
+        "itim_msg_x",
+        2,
+        "hello",
+        "final_answer",
+    );
+    let closed = serde_json::to_value(done).unwrap();
+    for frame in closed.as_array().unwrap() {
+        assert_eq!(frame["output_index"], 2);
+    }
+    assert_eq!(closed[2]["item"]["status"], "completed");
+    assert_eq!(closed[2]["item"]["content"][0]["text"], "hello");
 
     let live =
         OfficialEvent::turn_output_text_delta_live("itim_msg_x", 2, "agent-1", "turn_a", 0, "lo");
@@ -388,6 +412,10 @@ fn a_requires_action_snapshot_is_an_official_session_event() {
     assert_eq!(value["session"]["environment"], json!({ "type": "none" }));
     assert_eq!(value["session"]["metadata"], json!({}));
     assert_eq!(value["session"]["vault_ids"], json!([]));
+    assert_eq!(
+        value["session"]["spend_control"],
+        json!({"consumed": null, "limit": null})
+    );
     assert!(value["session"]["usage"].is_null());
     assert_eq!(
         value["session"]["required_actions"][0]["request_id"],

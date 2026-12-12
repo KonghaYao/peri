@@ -13,6 +13,53 @@ use uuid::Uuid;
 
 use super::*;
 
+/// Keep the safety net alive when `finish_turn` deferred the close to a steer.
+/// The retry runs detached, so cancelling the prompt future cannot drop the
+/// only closer of the turn. It first waits one grace period for a continuation
+/// terminal, so a steer that already took over is not pre-empted.
+fn arm_deferred_close(runtime: &Arc<SessionRuntime>, request_id: &str, outcome: TurnOutcome) {
+    if runtime.log.active_turn().as_deref() != Some(request_id) {
+        return;
+    }
+    let runtime = Arc::clone(runtime);
+    let request_id = request_id.to_owned();
+    tokio::spawn(async move {
+        runtime
+            .log
+            .close_lost_turn_after_grace(&request_id, outcome, STEER_CONTINUATION_TIMEOUT)
+            .await;
+    });
+}
+
+/// 正常退出释放 slot；future 被丢弃时，由结算任务持有 slot 直到终态写入。
+struct TurnLease {
+    runtime: Arc<SessionRuntime>,
+    request_id: String,
+    turn_id: String,
+    finished: bool,
+}
+
+impl Drop for TurnLease {
+    fn drop(&mut self) {
+        if self.finished {
+            self.runtime.gate.clear_if(&self.request_id);
+            return;
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let request_id = std::mem::take(&mut self.request_id);
+        let turn_id = std::mem::take(&mut self.turn_id);
+        // 停止新的 ACP 派发；已收到的终态仍由 ItemLog 与中止结算仲裁。
+        runtime.child.close_admission();
+        tokio::spawn(async move {
+            if let Err(error) = runtime.log.interrupt_turn(&request_id, &turn_id).await {
+                tracing::error!(logical_id = runtime.log.logical_id(), %turn_id, %error, "swarm turn abort settlement failed");
+            }
+            // 中止结算期间宿主可能已被替换；旧 lease 只清自己的目标。
+            runtime.gate.clear_if(&request_id);
+        });
+    }
+}
+
 /// `turn.error` of a reserved turn whose runner could not start.
 pub(super) const TURN_NOT_STARTED_MESSAGE: &str = "the turn was accepted but could not start";
 
@@ -25,9 +72,6 @@ pub(crate) struct TurnJob {
     turn_id: String,
     input_id: Option<String>,
     vault_hold: Option<Arc<VaultHold>>,
-    /// `true` for acceptance-created turns (queued row exists); `false` keeps
-    /// the legacy `begin_turn` upsert used by direct test calls.
-    require_reservation: bool,
     completion: Option<oneshot::Sender<Result<(), SwarmError>>>,
 }
 
@@ -37,9 +81,6 @@ pub(crate) struct TurnJobSpec {
     pub(crate) turn_id: String,
     pub(crate) input_id: Option<String>,
     pub(crate) vault_hold: Option<Arc<VaultHold>>,
-    /// `true` for acceptance-created turns (queued row exists); `false` keeps
-    /// the legacy `begin_turn` upsert used by direct test calls.
-    pub(crate) require_reservation: bool,
 }
 
 impl TurnJob {
@@ -57,7 +98,6 @@ impl TurnJob {
             turn_id: spec.turn_id,
             input_id: spec.input_id,
             vault_hold: spec.vault_hold,
-            require_reservation: spec.require_reservation,
             completion: None,
         }
     }
@@ -107,7 +147,6 @@ impl TurnJob {
             turn_id,
             input_id,
             vault_hold,
-            require_reservation,
             ..
         } = self;
         if !runtime.owns_vault_hold(vault_hold.as_deref()) {
@@ -131,20 +170,35 @@ impl TurnJob {
         let _vault_hold = vault_hold;
         let request_id = Uuid::now_v7().to_string();
         let started_at = peri_time::now_utc_rfc3339();
+        let admission = runtime.gate.admission().lock().await;
         {
-            let _admission = runtime.gate.admission().lock().await;
-            if require_reservation {
+            // Every executable job owns one durable reservation. No caller
+            // can opt out of the CAS, including synchronous create.
+            {
                 let started_unix = crate::domain::official::unix_now();
-                match store
+                let claim = match store
                     .swarm_claim_turn(runtime.log.logical_id(), &turn_id, started_unix)
                     .await
-                    .map_err(|error| store_failure("claim_turn", error))?
                 {
+                    Ok(claim) => claim,
+                    Err(error) => {
+                        // A lost response may hide a committed claim. Do not
+                        // replay it. Release our local reservation so the next
+                        // reconciliation can settle the durable fact.
+                        runtime.log.abandon_unstarted_turn(&turn_id);
+                        return Err(store_failure("claim_turn", error));
+                    }
+                };
+                match claim {
                     TurnClaim::Claimed => {}
                     // Another runner owns this turn or it already reached a
                     // terminal. Exit without prompting or writing a terminal.
-                    TurnClaim::AlreadyRunning | TurnClaim::Finished(_) => return Ok(()),
+                    TurnClaim::AlreadyRunning | TurnClaim::Finished(_) => {
+                        runtime.log.abandon_unstarted_turn(&turn_id);
+                        return Ok(());
+                    }
                     TurnClaim::Missing => {
+                        runtime.log.abandon_unstarted_turn(&turn_id);
                         note_input_state(
                             store.as_ref(),
                             &runtime,
@@ -238,7 +292,17 @@ impl TurnJob {
                 Err(error)
             }
             result = async {
-                let result = Self::prompt_turn(&runtime, &text, &request_id).await;
+                // A published slot precedes the durable begin and receipt
+                // updates. Serialize cancellation through the first prompt
+                // poll so a slow database cannot let session/cancel overtake
+                // the request. The model response never holds admission.
+                let mut prompt = std::pin::pin!(Self::prompt_turn(&runtime, &text, &request_id));
+                let initial = futures::poll!(prompt.as_mut());
+                drop(admission);
+                let result = match initial {
+                    std::task::Poll::Ready(result) => result,
+                    std::task::Poll::Pending => prompt.await,
+                };
                 // prompt 的兜底可能把终态留给 steer；slot 和 actor 保活不能先释放。
                 runtime.log.await_turn_closed(&request_id).await;
                 result

@@ -37,7 +37,7 @@ fn row_in(state: SessionState, logical_id: &str) -> SwarmSessionRow {
         logical_id: logical_id.to_owned(),
         root_session_id: "0192f0c5-0000-7000-8000-0000000000b1".to_owned(),
         actor_key: format!("agent/{logical_id}"),
-        cwd: "/tmp".to_owned(),
+        cwd: std::env::temp_dir().to_string_lossy().into_owned(),
         state,
         model: None,
         instructions: None,
@@ -492,4 +492,27 @@ async fn cluster_overlay_reads_the_live_actor_without_creating_one() {
 
     shutdown.cancel();
     let _ = task.await;
+}
+
+/// A just-deleted actor may be unreachable while the registry retires it.
+/// Only a successful state-store lookup proving absence permits a 404.
+#[tokio::test]
+async fn retrieval_during_actor_teardown_distinguishes_absence_from_an_outage() {
+    use peri_swarm::domain::ErrorCode;
+    let store = store_with(&[("agent-live", SessionState::Idle)]).await;
+    let service = RivetSwarmService::new(
+        rivetkit::client::Client::new(rivetkit::client::ClientConfig::new("http://127.0.0.1:1")),
+        store,
+        RivetServiceConfig::default(),
+    );
+    let missing = service
+        .retrieve_session(&id("agent-deleted"))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), ErrorCode::UnknownAgent);
+    let offline = service
+        .retrieve_session(&id("agent-live"))
+        .await
+        .unwrap_err();
+    assert_eq!(offline.code(), ErrorCode::UpstreamUnavailable);
 }

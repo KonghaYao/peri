@@ -9,7 +9,7 @@ use super::vaults::{is_vault_path, MAX_REQUEST_TARGET_BYTES};
 use super::{AppState, CONTRACT_HEADER, CONTRACT_VERSION, EXPECT_HEADER, OPENAI_BETA_HEADER};
 use crate::domain::SwarmError;
 
-/// 门禁失败。旧 Agents 路由保持既有信封；Vault 路由使用带 `type`/`param` 的投影。
+/// Vault 的门禁错误使用固定字段，不回显请求内容。
 enum GateError {
     Swarm(SwarmError),
     Vault(VaultApiError),
@@ -79,9 +79,17 @@ fn finish(mut response: Response, vault: bool) -> Response {
 }
 
 fn check_contract(request: &Request, vault: bool) -> Result<(), GateError> {
-    let Some(value) = request.headers().get(EXPECT_HEADER) else {
+    let mut values = request.headers().get_all(EXPECT_HEADER).iter();
+    let Some(value) = values.next() else {
         return Ok(());
     };
+    if values.next().is_some() {
+        return if vault {
+            Err(VaultApiError::unsupported_contract().into())
+        } else {
+            Err(SwarmError::unsupported_contract("<duplicate>").into())
+        };
+    }
     if vault {
         // Vault 错误不引用收到的任何头值。
         return match value.to_str() {
@@ -111,7 +119,8 @@ fn check_auth(state: &AppState, request: &Request, vault: bool) -> Result<(), Ga
 }
 
 fn authorized(state: &AppState, request: &Request) -> bool {
-    let Some(value) = request.headers().get(AUTHORIZATION) else {
+    let mut values = request.headers().get_all(AUTHORIZATION).iter();
+    let Some(value) = values.next().filter(|_| values.next().is_none()) else {
         return false;
     };
     let Ok(text) = value.to_str() else {
@@ -123,7 +132,7 @@ fn authorized(state: &AppState, request: &Request) -> bool {
     scheme.eq_ignore_ascii_case("bearer") && state.config().api_key.verify(token)
 }
 
-pub(crate) fn require_vault_beta(headers: &HeaderMap) -> Result<(), VaultApiError> {
+pub(crate) fn require_agents_beta(headers: &HeaderMap) -> Result<(), VaultApiError> {
     let mut values = headers.get_all(OPENAI_BETA_HEADER).iter();
     let single = values.next().filter(|_| values.next().is_none());
     match single.and_then(|value| value.to_str().ok()) {
@@ -134,15 +143,12 @@ pub(crate) fn require_vault_beta(headers: &HeaderMap) -> Result<(), VaultApiErro
 
 fn check_beta(request: &Request, vault: bool) -> Result<(), GateError> {
     if vault {
-        return require_vault_beta(request.headers()).map_err(Into::into);
+        return require_agents_beta(request.headers()).map_err(Into::into);
     }
-    let Some(value) = request.headers().get(OPENAI_BETA_HEADER) else {
+    if !request.headers().contains_key(OPENAI_BETA_HEADER) {
         return Ok(());
-    };
-    match value.to_str() {
-        Ok(text) if text.trim() == "agents=v1" => Ok(()),
-        _ => Err(SwarmError::unsupported_beta().into()),
     }
+    require_agents_beta(request.headers()).map_err(|_| SwarmError::unsupported_beta().into())
 }
 
 fn check_target(request: &Request) -> Result<(), VaultApiError> {

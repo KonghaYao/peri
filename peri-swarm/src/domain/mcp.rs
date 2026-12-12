@@ -14,12 +14,11 @@
 //!   produce the same canonical value, and repeated names keep their relative
 //!   order;
 //! - `require_approval` and `allowed_tools` are preserved verbatim (string or
-//!   object): S8a only records them, it never interprets or enforces them;
+//!   object). Peri validates and enforces the effective policy on the host;
 //! - unknown official extension fields are kept in [`McpToolSpec::extra`] and
 //!   flattened back into the canonical JSON.
 //!
-//! S8a does **not** inject these declarations into ACP. Injection is S8a2's
-//! scope (`design §5.1`).
+//! The runtime adapter projects declarations into the ACP host.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -34,7 +33,7 @@ pub enum McpToolKind {
 }
 
 /// One MCP tool declared by the caller.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct McpToolSpec {
     /// Always [`McpToolKind::Mcp`]; present in the canonical JSON.
     #[serde(rename = "type", default)]
@@ -91,10 +90,29 @@ impl McpToolSpec {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct McpHeader {
     pub name: String,
     pub value: String,
+}
+
+// URLs, transport headers and extension fields can all contain credentials.
+// Debug is inherited by host commands and registry snapshots.
+impl std::fmt::Debug for McpToolSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpToolSpec")
+            .field("kind", &self.kind)
+            .field("header_count", &self.headers.len())
+            .field("has_approval_policy", &self.require_approval.is_some())
+            .field("has_allowlist", &self.allowed_tools.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for McpHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpHeader").finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]

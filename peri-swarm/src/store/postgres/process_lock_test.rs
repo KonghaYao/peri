@@ -41,6 +41,7 @@ const EXCLUSIVE_KEY: i64 = PROCESS_LOCK_KEY ^ 0x04;
 const LOST_BACKEND_KEY: i64 = PROCESS_LOCK_KEY ^ 0x01;
 const MONITOR_CANCEL_KEY: i64 = PROCESS_LOCK_KEY ^ 0x02;
 const MONITOR_LOSS_KEY: i64 = PROCESS_LOCK_KEY ^ 0x03;
+const RESET_KEY: i64 = PROCESS_LOCK_KEY ^ 0x05;
 
 fn test_dsn() -> Option<String> {
     match std::env::var(TEST_POSTGRES_ENV) {
@@ -96,6 +97,18 @@ async fn a_connect_error_never_renders_the_password() {
         message.contains("postgres://127.0.0.1:1/peri_swarm_state"),
         "the error must name the redacted target: {message}"
     );
+}
+
+#[tokio::test]
+async fn a_driver_parse_error_never_renders_query_parameters() {
+    let config = test_config("postgres://127.0.0.1:1/sessions?sslmode=unexpected-sensitive-option");
+    let error = match try_process_lock(&config, PROCESS_LOCK_KEY).await {
+        Err(error) => error,
+        Ok(_) => panic!("an invalid sslmode must fail"),
+    };
+    let message = error.to_string();
+    assert!(message.contains("unusable PostgreSQL DSN"));
+    assert!(!message.contains("unexpected-sensitive-option"));
 }
 
 // ── database exclusivity ────────────────────────────────────────────────────
@@ -172,6 +185,26 @@ async fn a_lost_backend_fails_the_health_check() {
         error.to_string().contains(&config.locator.target()),
         "the failure must name the redacted target: {error}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn a_live_backend_without_its_lock_fails_the_health_check() {
+    let dsn = test_dsn().expect("set PERI_TEST_POSTGRES_URL");
+    let mut lock = try_process_lock(&test_config(&dsn), RESET_KEY)
+        .await
+        .expect("connect")
+        .expect("acquire");
+    lock.check().await.expect("we own the lock");
+    // A liveness query would still succeed on this PostgreSQL connection.
+    let unlocked: bool = sqlx::query_scalar("SELECT pg_catalog.pg_advisory_unlock($1)")
+        .bind(RESET_KEY)
+        .fetch_one(&mut lock.connection)
+        .await
+        .expect("unlock");
+    assert!(unlocked);
+    let error = lock.check().await.expect_err("ownership has been lost");
+    assert!(error.to_string().contains("no longer owns"));
 }
 
 // ── monitor ─────────────────────────────────────────────────────────────────
@@ -342,8 +375,8 @@ fn a_second_process_is_refused_until_the_holder_exits() {
 /// runs before `Stores::open`. Both DSNs must parse and name different
 /// databases; only the state one is reachable.
 fn mini_config(state_dsn: &str) -> crate::bootstrap::BootstrapConfig {
+    // The virtual root needs only a platform-absolute identity.
     let root = std::env::temp_dir().join(format!("peri-swarm-lock-{}", std::process::id()));
-    std::fs::create_dir_all(&root).expect("workspace root");
     let env = HashMap::from([
         (
             crate::config::API_KEY_ENV,
@@ -438,5 +471,37 @@ impl Drop for Holder {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn alias_targeting_the_same_database_is_rejected() {
+    let dsn = test_dsn().expect("set PERI_TEST_POSTGRES_URL");
+    let mut alias = url::Url::parse(&dsn).expect("postgres URL");
+    let database = alias.path().trim_start_matches('/').to_owned();
+    assert!(!database.is_empty());
+    alias.set_path("/different_name");
+    alias.query_pairs_mut().append_pair("dbname", &database);
+    let first = test_config(&dsn).locator;
+    let second = test_config(alias.as_str()).locator;
+    assert!(
+        !first.same_database(&second),
+        "the text targets are distinct"
+    );
+    assert!(!distinct_databases(&first, &second)
+        .await
+        .expect("probe completed"));
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_SWARM_SESSION_STORE and PERI_SWARM_STATE_STORE"]
+async fn distinct_databases_accept_the_same_lock_in_parallel() {
+    let session = test_config(&std::env::var("PERI_SWARM_SESSION_STORE").unwrap()).locator;
+    let state = test_config(&std::env::var("PERI_SWARM_STATE_STORE").unwrap()).locator;
+    for result in
+        futures::future::join_all((0..4).map(|_| distinct_databases(&session, &state))).await
+    {
+        assert!(result.expect("probe completed"));
     }
 }

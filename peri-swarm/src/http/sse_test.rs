@@ -9,7 +9,7 @@ use futures::StreamExt;
 use serde_json::json;
 use tokio::sync::broadcast;
 
-use super::{create_response, event_stream};
+use super::{create_response, event_stream, StreamOptions};
 use crate::domain::{
     EnvironmentRef, ItemDelta, ItemKind, ItemSource, ItemView, OfficialEvent, OfficialTurn,
     SessionAgentResource, SessionState, SessionStatus, SessionView, StreamEvent, TurnStatus,
@@ -64,6 +64,7 @@ fn session_view(id: &str) -> SessionView {
         sandbox: None,
         required_actions: Vec::new(),
         vault_ids: Vec::new(),
+        spend_control: Default::default(),
         usage: None,
         error: None,
         metadata: BTreeMap::new(),
@@ -113,7 +114,12 @@ async fn create_stream_starts_with_the_official_session_frame() {
         session: session_view("agent-01"),
         created: true,
     };
-    let response = create_response(&result, subscription, Duration::from_secs(60));
+    let response = create_response(
+        &result,
+        subscription,
+        Duration::from_secs(60),
+        StreamOptions::new(None),
+    );
     sender
         .send(StreamEvent::Official(OfficialEvent::turn_created(
             "agent-01",
@@ -148,7 +154,12 @@ async fn attach_stream_does_not_emit_session_created() {
         session: session_view("agent-01"),
         created: false,
     };
-    let response = create_response(&result, subscription, Duration::from_secs(60));
+    let response = create_response(
+        &result,
+        subscription,
+        Duration::from_secs(60),
+        StreamOptions::new(None),
+    );
     sender
         .send(StreamEvent::Official(OfficialEvent::turn_created(
             "agent-01",
@@ -181,6 +192,7 @@ async fn a_delta_frame_has_no_id_and_does_not_displace_persisted_items() {
         subscription,
         Duration::from_secs(60),
         Vec::new(),
+        StreamOptions::new(None),
     ))
     .into_response();
     sender.send(item(1)).expect("item 1");
@@ -236,6 +248,7 @@ async fn a_lagged_subscription_reports_one_gap_and_ends() {
         subscription,
         Duration::from_secs(60),
         Vec::new(),
+        StreamOptions::new(None),
     ))
     .into_response();
     let body = tokio::time::timeout(
@@ -278,6 +291,7 @@ async fn an_unknown_inner_frame_reaches_the_public_stream_verbatim() {
         subscription,
         Duration::from_secs(60),
         Vec::new(),
+        StreamOptions::new(None),
     ))
     .into_response();
     sender.send(item(1)).expect("a later persisted row");

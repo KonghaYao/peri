@@ -622,24 +622,52 @@ impl OfficialEvent {
         }
     }
 
-    /// Assistant item introduction keyed by the stable item id.
-    ///
-    /// The first live chunk sends this before the first delta; replay sends it
-    /// from the completion row. Both deliveries therefore use the same id.
+    /// The start and completion frames are shared by live and replay.
+    /// Empty introductions let SDKs append each delta exactly once. A phase
+    /// becomes known only when the host flushes the completed message.
     #[must_use]
-    pub fn turn_assistant_item_added(
+    pub fn assistant_start(
         item_id: &str,
         session_id: &str,
         turn_id: &str,
-        item: OfficialMessageItem,
-    ) -> Self {
-        Self::TurnItemAdded {
-            event_id: turn_assistant_item_added_event_id(item_id),
-            session_id: session_id.to_owned(),
-            turn_id: Some(turn_id.to_owned()),
-            output_index: None,
-            item,
-        }
+        output_index: u32,
+    ) -> [Self; 2] {
+        [
+            Self::TurnItemAdded {
+                event_id: turn_assistant_item_added_event_id(item_id),
+                session_id: session_id.to_owned(),
+                turn_id: Some(turn_id.to_owned()),
+                output_index: Some(output_index),
+                item: OfficialMessageItem {
+                    id: item_id.to_owned(),
+                    kind: "message".to_owned(),
+                    role: MessageRole::Assistant.as_str().to_owned(),
+                    status: "in_progress".to_owned(),
+                    phase: None,
+                    content: Vec::new(),
+                    turn_id: turn_id.to_owned(),
+                },
+            },
+            Self::turn_content_part_added(item_id, session_id, turn_id, output_index, ""),
+        ]
+    }
+
+    #[must_use]
+    pub fn assistant_done(
+        seq: u64,
+        session_id: &str,
+        turn_id: &str,
+        item_id: &str,
+        output_index: u32,
+        text: &str,
+        phase: &str,
+    ) -> [Self; 3] {
+        let item = OfficialMessageItem::assistant(item_id, turn_id, text).with_phase(Some(phase));
+        [
+            Self::turn_output_text_done(seq, session_id, turn_id, item_id, output_index, text),
+            Self::turn_content_part_done(seq, session_id, turn_id, item_id, output_index, text),
+            Self::turn_item_done(seq, session_id, turn_id, output_index, item),
+        ]
     }
 
     #[must_use]

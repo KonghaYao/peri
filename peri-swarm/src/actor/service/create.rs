@@ -18,15 +18,27 @@ impl AcpSwarmService {
     /// the first turn is accepted **outside** it. Holding the lock across a
     /// model turn made a same-key cancel (and every other key's host) wait for
     /// the opener, and it forced the attach path to re-enter the lock.
-    pub(super) async fn create_session_command(
+    pub(crate) async fn create_session_command(
         &self,
         command: CreateSessionCommand,
+        reserved: Option<Box<dyn InitPermit>>,
     ) -> Result<CreateSessionResult, SwarmError> {
+        self.ensure_key(command.logical_id.as_str())?;
         let (created, initial_runtime) = {
             // Cold-key admission covers the store reads, the identity writes and
             // the host assembly. It is released before the initial turn: the
             // pool must not be held across a reasoning turn.
-            let _admission = self.admit_cold_key(&command.logical_id).await?;
+            let _admission = match reserved {
+                Some(permit) => Some(permit),
+                None => self.admit_cold_key(&command.logical_id).await?,
+            };
+            self.activate().await?;
+            // An Automation can retry create before any ordinary input wakes
+            // an orphaned queue. Settle it before reading the opener receipt.
+            // The settlement acquires structure and proves absence of an owner.
+            if command.initial_input_id.is_some() {
+                self.settle_unstarted_turns(&command.logical_id).await?;
+            }
             let _structure = self.structure.lock().await;
             self.create_structure(&command).await?
         };
@@ -54,6 +66,7 @@ impl AcpSwarmService {
             // the successor owns the key now.
             return Err(Self::generation_closed());
         }
+        self.confirm_pending_stop(&command.logical_id).await?;
         let cwd = command.cwd.to_string_lossy().into_owned();
 
         let vaults = self.vaults();
@@ -170,13 +183,36 @@ impl AcpSwarmService {
                 // the Peri session and never reached `Idle`; reconcile against
                 // that row instead of creating a second identity. The first
                 // turn is accepted by the caller after the structure lock.
-                let plan = self.recover_creating_row(&command, &row, model).await?;
+                let plan = self.recover_creating_row(&command, &row).await?;
                 return Ok((false, plan));
+            }
+            // An Automation opener has its own stable input key. A lost
+            // acknowledgement is resolved from that receipt even after sleep.
+            // Existing history alone cannot prove this invocation ran.
+            let keyed_opener = command
+                .initial_input_id
+                .as_deref()
+                .zip(command.initial_input.as_deref());
+            if let Some((key, text)) = keyed_opener {
+                let submission = crate::vaults::session::initial_submission(key, text);
+                if Self::existing_input(
+                    self.store.as_ref(),
+                    &command.logical_id,
+                    &submission,
+                    &submission.fingerprint(),
+                    &self.inflight_commits,
+                )
+                .await?
+                .is_some()
+                {
+                    return Ok((false, None));
+                }
             }
             // A cold retry with an unkeyed initial input cannot distinguish the
             // interrupted command from new intent. Return the stored session;
             // a keyed user submission is the unambiguous re-entry operation.
-            if !self.is_live(&command.logical_id)
+            if keyed_opener.is_none()
+                && !self.is_live(&command.logical_id)
                 && (command.initial_input.is_none()
                     || self.last_seq(&command.logical_id).await? > 0
                     || crate::service::persisted_turn_resume_required(self.store.as_ref(), &row)
@@ -359,6 +395,7 @@ impl AcpSwarmService {
                 .map(|(runtime, opening)| (runtime, Some(opening)))
         } else {
             self.spawn_runtime(SpawnRequest {
+                entry: crate::actor::runtime::SessionEntry::New,
                 logical_id: &command.logical_id,
                 cwd: &command.cwd,
                 model,
@@ -397,12 +434,7 @@ impl AcpSwarmService {
             })
             .await
         {
-            let shutdown = runtime.child.shutdown().await;
-            tracing::warn!(
-                logical_id = command.logical_id.as_str(),
-                report = shutdown.report,
-                "swarm session row promotion failed; host shut down"
-            );
+            self.discard_unpublished(&command.logical_id, runtime).await;
             return Err(store_failure("update_session", error));
         } else {
             self.publish_runtime(Arc::clone(&runtime));
@@ -424,32 +456,6 @@ fn validate_root_session_id(root_session_id: &str) -> Result<(), SwarmError> {
     }
     Err(SwarmError::invalid_input("rootSessionId must be a UUIDv7")
         .with_details(json!({ "field": "rootSessionId" })))
-}
-
-/// One diagnosable failure for a create that could neither attach nor create
-/// its persisted identity.
-///
-/// Upstream messages are not echoed (they may embed provider payloads); the
-/// contract codes and details stay inspectable so the caller can tell an
-/// unreachable host from a refused identity.
-pub(super) fn create_recovery_failure(
-    row: &SwarmSessionRow,
-    attach: &SwarmError,
-    spawn: &SwarmError,
-) -> SwarmError {
-    tracing::warn!(
-        logical_id = row.logical_id.as_str(),
-        root_session_id = %row.root_session_id,
-        attach = %attach,
-        spawn = %spawn,
-        "swarm interrupted create could neither attach nor create the peri session"
-    );
-    SwarmError::upstream_unavailable("create_recovery_failed").with_details(json!({
-        "logicalId": row.logical_id,
-        "rootSessionId": row.root_session_id,
-        "attach": { "code": attach.code().as_str(), "details": attach.details() },
-        "spawn": { "code": spawn.code().as_str(), "details": spawn.details() },
-    }))
 }
 
 /// A retried create must address the same environment identity; changing the

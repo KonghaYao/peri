@@ -7,13 +7,12 @@
 
 use std::collections::BTreeMap;
 
-use peri_acp_types::mcp_tool_policy::ToolAllowlist;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::CreateSessionBody;
-use crate::domain::{McpConnectionOrigin, McpHeader, McpToolSpec, SwarmError};
-use crate::service::agents::{ensure_mcp_applicable, McpApplicability};
+use crate::domain::{McpConnectionOrigin, McpHeader, McpToolSpec, SwarmError, UpdateField};
+use crate::service::agents::{ensure_mcp_applicable, validate_allowed_tools, McpApplicability};
 
 /// One raw tool entry. Every known field is read as a [`Value`] so the
 /// normalizer can name the offending path; unknown fields are preserved in
@@ -73,19 +72,20 @@ pub fn resolve_tools(body: &CreateSessionBody) -> Result<Vec<McpToolSpec>, Swarm
     let flat = declared_tools(&body.tools, "tools")?;
     let nested = match body.agent.as_ref() {
         Some(agent) => declared_tools(&agent.tools, "agent.tools")?,
-        None => &[],
+        None => None,
     };
-    let (declared, prefix) = match (flat.is_empty(), nested.is_empty()) {
-        (true, true) => return Ok(Vec::new()),
-        (false, true) => (flat, "tools"),
-        (true, false) => (nested, "agent.tools"),
-        (false, false) if flat == nested => (flat, "tools"),
-        (false, false) => {
+    // Omitted aliases defer to the other spelling. An explicit empty list
+    // or null is a declaration of no tools, never permission to inherit.
+    let (declared, prefix) = match (flat, nested) {
+        (Some(left), Some(right)) if left != right => {
             return Err(
                 SwarmError::invalid_input("flat and nested `agent` tools disagree")
                     .with_details(json!({ "field": "tools" })),
             );
         }
+        (Some(tools), _) => (tools, "tools"),
+        (None, Some(tools)) => (tools, "agent.tools"),
+        (None, None) => return Ok(Vec::new()),
     };
     declared
         .iter()
@@ -96,21 +96,20 @@ pub fn resolve_tools(body: &CreateSessionBody) -> Result<Vec<McpToolSpec>, Swarm
 }
 
 fn declared_tools<'a>(
-    value: &'a crate::domain::UpdateField<Value>,
-    field: &'a str,
-) -> Result<&'a [Value], SwarmError> {
+    value: &'a UpdateField<Value>,
+    field: &str,
+) -> Result<Option<&'a [Value]>, SwarmError> {
     match value {
-        crate::domain::UpdateField::Keep | crate::domain::UpdateField::Clear => Ok(&[]),
-        crate::domain::UpdateField::Set(Value::Array(items)) => Ok(items),
-        crate::domain::UpdateField::Set(_) => {
-            Err(invalid_tool(field.to_owned(), "tools must be an array"))
-        }
+        UpdateField::Keep => Ok(None),
+        UpdateField::Clear => Ok(Some(&[])),
+        UpdateField::Set(Value::Array(items)) => Ok(Some(items)),
+        UpdateField::Set(_) => Err(invalid_tool(field.to_owned(), "tools must be an array")),
     }
 }
 
 fn normalize_tool(prefix: &str, index: usize, value: &Value) -> Result<McpToolSpec, SwarmError> {
     let path = format!("{prefix}[{index}]");
-    let body: McpToolBody = serde_json::from_value(value.clone()).map_err(|_| {
+    let body: McpToolBody = McpToolBody::deserialize(value).map_err(|_| {
         invalid_tool(
             path.clone(),
             "tool entry must be an object in the OpenAI Agents API tool shape",
@@ -214,8 +213,7 @@ fn invalid_tool(field: impl Into<String>, reason: &str) -> SwarmError {
 
 /// Type-check the official MCP capability fields, then run the single shared
 /// rejection matrix. `allowed_tools` is validated separately by
-/// [`validate_allowed_tools`] (its shape rules and the `read_only` rejection
-/// live in `peri_acp_types::mcp_tool_policy`, the single parsing authority).
+/// [`validate_allowed_tools`] through the same policy adapter as saved agents.
 fn ensure_tool_applicable(body: &McpToolBody, path: &str) -> Result<(), SwarmError> {
     let credential_id = match body.credential_id.as_ref() {
         None | Some(Value::Null) => None,
@@ -489,54 +487,6 @@ fn verbatim_tool_value(
         ));
     }
     Ok(Some(value.clone()))
-}
-
-/// Validate one `allowed_tools` declaration and keep it **verbatim**.
-///
-/// The shape rules (and the `read_only` rejection) live in
-/// [`ToolAllowlist::parse`], the single parsing authority shared with the ACP
-/// host and the bridge runtime. Only the storage value stays verbatim here: it
-/// is what `compare_attach` compares and what the session row echoes back.
-///
-/// - `null` / absent ⇒ `None` (no narrowing);
-/// - supported shapes ⇒ `Some(original)` (an empty array denies every tool);
-/// - shape errors ⇒ `400 invalid_input` with `details.field` naming the layer;
-/// - `{"read_only": true}` ⇒ `422 unsupported_contract`: rmcp documents that
-///   tool annotations must never drive client tool-use decisions, so a
-///   server-authoritative read-only hint cannot be an authorization boundary.
-fn validate_allowed_tools(value: Option<&Value>, field: &str) -> Result<Option<Value>, SwarmError> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    if value.is_null() {
-        return Ok(None);
-    }
-    match ToolAllowlist::parse(value) {
-        Ok(_) => Ok(Some(value.clone())),
-        Err(error) => {
-            let path = allowed_tools_error_path(field, &error.path);
-            if error.reason
-                == peri_acp_types::mcp_tool_policy::TOOL_ALLOWLIST_REASON_READ_ONLY_UNAVAILABLE
-            {
-                Err(SwarmError::unsupported_contract_field(
-                    &path,
-                    peri_acp_types::mcp_tool_policy::TOOL_ALLOWLIST_REASON_READ_ONLY_UNAVAILABLE,
-                ))
-            } else {
-                Err(invalid_tool(path, error.reason))
-            }
-        }
-    }
-}
-
-fn allowed_tools_error_path(field: &str, suffix: &str) -> String {
-    if suffix.is_empty() {
-        field.to_owned()
-    } else if suffix.starts_with('[') {
-        format!("{field}{suffix}")
-    } else {
-        format!("{field}.{suffix}")
-    }
 }
 
 /// Reject duplicate `server_label`s before anything reaches ACP.

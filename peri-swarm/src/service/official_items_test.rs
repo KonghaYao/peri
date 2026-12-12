@@ -404,17 +404,6 @@ async fn recovered_output_stays_in_items_and_does_not_move_the_turn_boundary() {
 
 #[tokio::test]
 async fn a_dangling_call_in_a_terminal_turn_is_incomplete() {
-    let store = MemorySwarmStore::new();
-    user(&store, 1, "itim_open").await;
-    append(
-        &store,
-        2,
-        "itim_call",
-        ItemKind::ToolCall,
-        json!({"toolCallId":"call-1","title":"tool","status":"in_progress"}),
-        false,
-    )
-    .await;
     let call_status = |page: &Value| {
         page["data"]
             .as_array()
@@ -432,13 +421,37 @@ async fn a_dangling_call_in_a_terminal_turn_is_incomplete() {
         TurnStatus::Cancelled,
         TurnStatus::Failed,
     ] {
+        let store = MemorySwarmStore::new();
+        user(&store, 1, "itim_open").await;
+        append(
+            &store,
+            2,
+            "itim_call",
+            ItemKind::ToolCall,
+            json!({"toolCallId":"call-1","title":"tool","status":"in_progress"}),
+            false,
+        )
+        .await;
+        turn(&store, "itim_open", TurnStatus::InProgress).await;
+        let running = page(&store, ItemOrder::Asc, None, 10).await;
+        assert_eq!(call_status(&running), "in_progress");
+        let stale = store
+            .swarm_get_turn("agent-01", &turn_id_for_item("itim_open"))
+            .await
+            .unwrap()
+            .unwrap();
+
         turn(&store, "itim_open", terminal).await;
-        let page = page(&store, ItemOrder::Asc, None, 10).await;
-        assert_eq!(call_status(&page), "incomplete", "{terminal:?}");
+        let closed = page(&store, ItemOrder::Asc, None, 10).await;
+        assert_eq!(call_status(&closed), "incomplete", "{terminal:?}");
+        // A delayed opening write cannot make a closed tool look live again.
+        assert!(matches!(
+            store.swarm_upsert_turn(stale).await,
+            Err(crate::store::StoreError::Conflict(_))
+        ));
+        let replay = page(&store, ItemOrder::Asc, None, 10).await;
+        assert_eq!(call_status(&replay), "incomplete", "{terminal:?}");
     }
-    turn(&store, "itim_open", TurnStatus::InProgress).await;
-    let running = page(&store, ItemOrder::Asc, None, 10).await;
-    assert_eq!(call_status(&running), "in_progress");
 }
 
 #[tokio::test]

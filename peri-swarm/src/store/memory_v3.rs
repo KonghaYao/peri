@@ -15,6 +15,10 @@ use crate::domain::{
     AutomationWindow, ClaimAutomation, InvocationDone, InvocationRow, InvocationStatus, ItemOrder,
     ResourceWindow, TemplatePatch, TemplateRow,
 };
+use crate::store::automations::{
+    apply_patch, constraint_violation, matches_occurrence, should_resume, target_digest,
+    validate_automation, validate_claim, validate_finish, validate_invocation, DeliveryBinding,
+};
 use crate::store::{AgentStore, AutomationStore, StoreError, TemplateStore};
 
 /// Rows owned by the v3 port.
@@ -24,6 +28,8 @@ pub(super) struct MemoryV3 {
     pub(super) templates: BTreeMap<String, TemplateRow>,
     pub(super) automations: BTreeMap<String, AutomationRow>,
     pub(super) invocations: BTreeMap<String, BTreeMap<String, InvocationRow>>,
+    /// Mirrors the internal source_json field, never part of the public source.
+    bound_targets: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl MemoryV3 {
@@ -31,89 +37,14 @@ impl MemoryV3 {
     /// `ON DELETE CASCADE`).
     pub(super) fn cascade_automation(&mut self, id: &str) {
         self.invocations.remove(id);
+        self.bound_targets.remove(id);
     }
 }
 
-/// A row the PostgreSQL CHECK constraints would reject is reported as
-/// unavailable in memory too, so both stores fail the same write.
-fn constraint_violation(detail: &str) -> StoreError {
-    StoreError::Unavailable(format!("swarm automation constraint: {detail}"))
-}
-
-fn validate_automation(row: &AutomationRow) -> Result<(), StoreError> {
-    let type_name = row.kind().as_str();
-    match (row.status, row.next_run_at.is_some()) {
-        (AutomationStatus::Active, true) => {}
-        (AutomationStatus::Active, false) => {
-            return Err(constraint_violation("an active schedule needs next_run_at"))
-        }
-        (AutomationStatus::Paused | AutomationStatus::Completed, false) => {}
-        (AutomationStatus::Paused | AutomationStatus::Completed, true) => {
-            return Err(constraint_violation(
-                "a paused or completed schedule must not keep next_run_at",
-            ))
-        }
-    }
-    if row.status == AutomationStatus::Completed && type_name != "once" {
-        return Err(constraint_violation(
-            "only a one-time schedule can complete",
-        ));
-    }
-    if row.pause_reason.is_some() && row.status != AutomationStatus::Paused {
-        return Err(constraint_violation("pause_reason requires paused"));
-    }
-    match &row.target {
-        crate::domain::AutomationTarget::NewSession { session_id, .. } => {
-            if session_id.is_some() {
-                return Err(constraint_violation(
-                    "a new_session target has no session_id",
-                ));
-            }
-        }
-        crate::domain::AutomationTarget::ExistingSession { agent_id, .. } => {
-            if agent_id.is_some() {
-                return Err(constraint_violation(
-                    "an existing_session target has no agent_id",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_invocation(row: &InvocationRow) -> Result<(), StoreError> {
-    if row.claimed_by.is_some() != row.lease_expires_at.is_some() {
-        return Err(constraint_violation(
-            "claimed_by and lease_expires_at are set together",
-        ));
-    }
-    if row.status != InvocationStatus::Queued
-        && (row.claimed_by.is_some() || row.lease_expires_at.is_some())
-    {
-        return Err(constraint_violation(
-            "a terminal invocation must not keep a claim",
-        ));
-    }
-    if row.skip_reason.is_some() && row.status != InvocationStatus::Skipped {
-        return Err(constraint_violation("skip_reason requires skipped"));
-    }
-    if row.error.is_some() && row.status != InvocationStatus::Failed {
-        return Err(constraint_violation("error requires failed"));
-    }
-    Ok(())
-}
-
-fn occurrence_taken(
-    state: &MemoryV3,
-    automation_id: &str,
-    scheduled_at: i64,
-    except_id: Option<&str>,
-) -> bool {
+fn occurrence_taken(state: &MemoryV3, automation_id: &str, scheduled_at: i64) -> bool {
     state.invocations.get(automation_id).is_some_and(|rows| {
-        rows.values().any(|row| {
-            row.scheduled_at == Some(scheduled_at)
-                && except_id.is_none_or(|except| except != row.id)
-        })
+        rows.values()
+            .any(|row| row.scheduled_at == Some(scheduled_at))
     })
 }
 
@@ -395,19 +326,15 @@ impl AutomationStore for MemorySwarmStore {
             .get(id)
             .ok_or_else(|| StoreError::NotFound(format!("automation {id}")))?
             .clone();
-        if let Some(expected) = &patch.expected {
-            if row.schedule != expected.schedule
-                || row.next_run_at != expected.next_run_at
-                || row.target != expected.target
-            {
-                return Err(StoreError::Conflict(format!(
-                    "automation {id} changed since it was read"
-                )));
-            }
-        }
         let mut next = row;
-        patch.apply_to(&mut next);
-        validate_automation(&next)?;
+        let has_history = patch.schedule.is_some()
+            && next.schedule.run_at().is_some()
+            && state
+                .v3
+                .invocations
+                .get(id)
+                .is_some_and(|rows| rows.values().any(|row| row.scheduled_at.is_some()));
+        apply_patch(&mut next, &patch, has_history)?;
         state.v3.automations.insert(id.to_owned(), next.clone());
         Ok(next)
     }
@@ -442,28 +369,35 @@ impl AutomationStore for MemorySwarmStore {
         Ok(row.clone())
     }
 
-    async fn resume_automation(
+    async fn resume_if_unchanged(
         &self,
-        id: &str,
+        expected: &AutomationRow,
         next_run_at: i64,
     ) -> Result<AutomationRow, StoreError> {
+        let id = expected.id.as_str();
         if next_run_at < 0 {
             return Err(constraint_violation("next_run_at must be non-negative"));
         }
         let mut state = self.lock();
+        let last_occurrence = state
+            .v3
+            .invocations
+            .get(id)
+            .and_then(|rows| rows.values().filter_map(|row| row.scheduled_at).max());
         let row = state
             .v3
             .automations
             .get_mut(id)
             .ok_or_else(|| StoreError::NotFound(format!("automation {id}")))?;
-        if row.status == AutomationStatus::Completed {
-            return Err(StoreError::Conflict(format!(
-                "automation {id} is completed"
-            )));
-        }
-        if row.status == AutomationStatus::Active {
+        if !should_resume(row, expected)? {
             return Ok(row.clone());
         }
+        let next_run_at = match (&row.schedule, last_occurrence) {
+            (AutomationSchedule::Once { .. }, Some(last)) if last >= next_run_at => last
+                .checked_add(1)
+                .ok_or_else(|| constraint_violation("occurrence timestamp overflow"))?,
+            _ => next_run_at,
+        };
         row.status = AutomationStatus::Active;
         row.next_run_at = Some(next_run_at);
         row.pause_reason = None;
@@ -471,43 +405,34 @@ impl AutomationStore for MemorySwarmStore {
     }
 
     async fn claim_automation(&self, claim: ClaimAutomation) -> Result<bool, StoreError> {
-        if claim.invocation.automation_id != claim.id
-            || claim.invocation.scheduled_at != Some(claim.expected_next_run_at)
-        {
-            return Err(constraint_violation(
-                "the claimed invocation must match the automation occurrence",
-            ));
-        }
-        validate_invocation(&claim.invocation)?;
-        if claim.invocation.status != InvocationStatus::Queued {
-            return Err(constraint_violation("a claimed invocation must be queued"));
-        }
+        validate_claim(&claim)?;
         let mut state = self.lock();
-        if occurrence_taken(
-            &state.v3,
-            &claim.id,
-            claim.expected_next_run_at,
-            Some(&claim.invocation.id),
-        ) {
-            return Err(StoreError::Conflict(format!(
-                "occurrence {} of @{} already has an invocation",
-                claim.expected_next_run_at, claim.id
-            )));
-        }
-        let Some(row) = state.v3.automations.get_mut(&claim.id) else {
+        let Some(row) = state.v3.automations.get(&claim.id) else {
             return Ok(false);
         };
-        if row.status != AutomationStatus::Active
-            || row.next_run_at != Some(claim.expected_next_run_at)
-        {
+        // Test the CAS before uniqueness, exactly like the transaction. A
+        // replica losing the occurrence is not a duplicate insertion.
+        if !matches_occurrence(row, &claim) {
             return Ok(false);
+        }
+        if state
+            .v3
+            .invocations
+            .get(&claim.id)
+            .is_some_and(|rows| rows.contains_key(&claim.invocation.id))
+            || occurrence_taken(&state.v3, &claim.id, claim.expected_next_run_at)
+        {
+            return Err(StoreError::Conflict(format!(
+                "occurrence {} of @{} already has an invocation or its id is taken",
+                claim.expected_next_run_at, claim.id
+            )));
         }
         let mut next = row.clone();
         next.status = claim.next_status;
         next.next_run_at = claim.next_run_at;
         next.pause_reason = None;
         validate_automation(&next)?;
-        *row = next;
+        state.v3.automations.insert(claim.id.clone(), next);
         state
             .v3
             .invocations
@@ -527,7 +452,7 @@ impl AutomationStore for MemorySwarmStore {
             )));
         }
         if let Some(scheduled_at) = row.scheduled_at {
-            if occurrence_taken(&state.v3, &row.automation_id, scheduled_at, Some(&row.id)) {
+            if occurrence_taken(&state.v3, &row.automation_id, scheduled_at) {
                 return Err(StoreError::Conflict(format!(
                     "occurrence {scheduled_at} of @{} already has an invocation",
                     row.automation_id
@@ -588,16 +513,41 @@ impl AutomationStore for MemorySwarmStore {
         Ok(claimed)
     }
 
+    async fn bind_delivery(&self, claim: &InvocationRow) -> Result<DeliveryBinding, StoreError> {
+        let mut state = self.lock();
+        let v3 = &mut state.v3;
+        let Some(row) = v3
+            .invocations
+            .get(&claim.automation_id)
+            .and_then(|rows| rows.get(&claim.id))
+        else {
+            return Ok(DeliveryBinding::LostClaim);
+        };
+        if row.status != InvocationStatus::Queued
+            || row.claimed_by.is_none()
+            || row.claimed_by != claim.claimed_by
+            || row.attempts != claim.attempts
+        {
+            return Ok(DeliveryBinding::LostClaim);
+        }
+        let Some(automation) = v3.automations.get(&claim.automation_id) else {
+            return Ok(DeliveryBinding::LostClaim);
+        };
+        let digest = target_digest(&automation.target)?;
+        let bound = v3
+            .bound_targets
+            .entry(claim.automation_id.clone())
+            .or_default()
+            .entry(claim.id.clone())
+            .or_insert_with(|| digest.clone());
+        if *bound != digest {
+            return Ok(DeliveryBinding::TargetChanged);
+        }
+        Ok(DeliveryBinding::Ready(Box::new(automation.clone())))
+    }
+
     async fn finish_invocation(&self, done: InvocationDone) -> Result<bool, StoreError> {
-        if done.status == InvocationStatus::Queued {
-            return Err(constraint_violation("a finished invocation is terminal"));
-        }
-        if done.error.is_some() && done.status != InvocationStatus::Failed {
-            return Err(constraint_violation("error requires failed"));
-        }
-        if done.skip_reason.is_some() && done.status != InvocationStatus::Skipped {
-            return Err(constraint_violation("skip_reason requires skipped"));
-        }
+        validate_finish(&done)?;
         let mut state = self.lock();
         let Some(existing) = state
             .v3

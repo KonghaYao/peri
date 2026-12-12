@@ -43,16 +43,16 @@ mod activation;
 mod activity;
 mod api;
 mod commit;
+mod configuration;
 mod control;
 mod create;
-mod directory;
 mod errors;
 mod factory;
 pub(crate) mod handoff;
 mod host;
+mod init;
 mod lifecycle;
-mod local;
-mod retirement;
+pub(crate) mod retirement;
 mod session_runtime;
 mod subscription;
 pub(crate) mod turn_job;
@@ -64,16 +64,19 @@ use errors::*;
 use activation::Activation;
 use activity::{ActivityKind, ActivityLedger};
 use commit::{CommitJob, InflightGuard, PreparedInput};
+pub use configuration::ActorServiceConfig;
+use configuration::{configured_session_store, subagent_reader_for};
 use control::{TurnGate, TurnSlot};
 use handoff::{LocalHandoff, ManagedTasks, TurnHandoff};
-use local::{spawn_init_task, InitGate, LocalAdmission, DEFAULT_INIT_WAIT_MS};
+use init::{spawn_init_task, InitGate};
+pub(crate) use init::{HostAdmission, InitPermit, DEFAULT_INIT_WAIT_MS};
 use subscription::{RegisterMode, StreamHub};
 
-pub use directory::LocalSessionDirectory;
+pub use crate::dispatch::local::{LocalOptions, LocalSessionDirectory, LocalStats};
 pub use factory::SessionFactory;
 pub use handoff::ManualHandoff;
 pub(crate) use lifecycle::settle_ownerless_sessions;
-pub use local::{CloseReason, LocalOptions, LocalStats};
+pub use retirement::CloseReason;
 pub use session_runtime::HostHistoryPage;
 pub(crate) use session_runtime::SessionRuntime;
 
@@ -148,77 +151,13 @@ pub(crate) fn set_cancel_settle_wait(wait: Duration) {
     );
 }
 
-/// Configuration of the in-process runtime.
-#[derive(Clone, Debug)]
-pub struct ActorServiceConfig {
-    /// Trusted settings document (tests / SDK). `None` loads the layered
-    /// configuration from `cwd`; either way credentials come from the
-    /// deployment configuration, never from a request.
-    pub settings_json: Option<String>,
-    /// Local Peri session store used by the host. `None` uses the deployment
-    /// default (`~/.peri/threads/threads.db`). Ignored when
-    /// [`Self::session_store`] is set.
-    pub session_store_path: Option<PathBuf>,
-    /// Remote Peri session store for the child hosts (S6b). When set, a child
-    /// opens this deployment remotely (`design §4.1`); it never falls back to
-    /// the local SQLite file.
-    pub session_store: Option<SessionStoreDeployment>,
-    /// Stable machine UUID required by the remote/virtual-workspace open.
-    pub machine_id: Option<Uuid>,
-    /// Absolute, normalized virtual workspace root for the remote open.
-    pub workspace_root: Option<PathBuf>,
-    /// Deployment default model. A request that names a different model is
-    /// rejected: one model per actor (`design §0.4-3`).
-    pub model: Option<String>,
-    pub channel_capacity: usize,
-    /// Rust sandbox service (S8a3a). `None` makes `openai_hosted` fail with a
-    /// diagnosable error; `none` sessions never touch it.
-    pub sandbox: Option<SandboxClient>,
-    /// 只经受信 bridge 装配专用会话；不使用普通 sandbox transport。
-    pub vaults: VaultRuntimeConfig,
-}
-
-impl Default for ActorServiceConfig {
-    fn default() -> Self {
-        Self {
-            settings_json: None,
-            session_store_path: None,
-            session_store: None,
-            machine_id: None,
-            workspace_root: None,
-            model: None,
-            channel_capacity: 256,
-            sandbox: None,
-            vaults: VaultRuntimeConfig::default(),
-        }
-    }
-}
-
-/// One resolution of the deployment's session store, shared by host assembly
-/// and the read-only subagent reader. A remote deployment never falls back to
-/// the local SQLite file here; the open path decides that.
-fn configured_session_store(config: &ActorServiceConfig) -> SessionStoreDeployment {
-    config
-        .session_store
-        .clone()
-        .unwrap_or_else(|| local_session_store(config.session_store_path.clone()))
-}
-
-/// Build the lazy read-only reader shared by every executor of one factory.
-fn subagent_reader_for(config: &ActorServiceConfig) -> SubagentReader {
-    SubagentReader::new(
-        configured_session_store(config),
-        config.machine_id,
-        config.workspace_root.clone(),
-    )
-}
-
 /// Everything [`AcpSwarmService::spawn_runtime`] needs to assemble one host.
 ///
 /// The create path fills it from the validated command; the interrupted-create
 /// recovery fills it from the persisted row, so a retry cannot drift from the
 /// identity and declaration that row already records.
 struct SpawnRequest<'a> {
+    entry: super::runtime::SessionEntry,
     logical_id: &'a LogicalId,
     cwd: &'a Path,
     model: Option<String>,
@@ -247,53 +186,6 @@ fn mutation_blocked(runtime: &SessionRuntime, logical_id: &LogicalId) -> Option<
     })
 }
 
-/// Keep the safety net alive when `finish_turn` deferred the close to a steer.
-/// The retry runs detached, so cancelling the prompt future cannot drop the
-/// only closer of the turn. It first waits one grace period for a continuation
-/// terminal, so a steer that already took over is not pre-empted.
-fn arm_deferred_close(runtime: &Arc<SessionRuntime>, request_id: &str, outcome: TurnOutcome) {
-    if runtime.log.active_turn().as_deref() != Some(request_id) {
-        return;
-    }
-    let runtime = Arc::clone(runtime);
-    let request_id = request_id.to_owned();
-    tokio::spawn(async move {
-        runtime
-            .log
-            .close_lost_turn_after_grace(&request_id, outcome, STEER_CONTINUATION_TIMEOUT)
-            .await;
-    });
-}
-
-/// 正常退出释放 slot；future 被丢弃时，由结算任务持有 slot 直到终态写入。
-struct TurnLease {
-    runtime: Arc<SessionRuntime>,
-    request_id: String,
-    turn_id: String,
-    finished: bool,
-}
-
-impl Drop for TurnLease {
-    fn drop(&mut self) {
-        if self.finished {
-            self.runtime.gate.clear_if(&self.request_id);
-            return;
-        }
-        let runtime = Arc::clone(&self.runtime);
-        let request_id = std::mem::take(&mut self.request_id);
-        let turn_id = std::mem::take(&mut self.turn_id);
-        // 停止新的 ACP 派发；已收到的终态仍由 ItemLog 与中止结算仲裁。
-        runtime.child.close_admission();
-        tokio::spawn(async move {
-            if let Err(error) = runtime.log.interrupt_turn(&request_id, &turn_id).await {
-                tracing::error!(logical_id = runtime.log.logical_id(), %turn_id, %error, "swarm turn abort settlement failed");
-            }
-            // 中止结算期间宿主可能已被替换；旧 lease 只清自己的目标。
-            runtime.gate.clear_if(&request_id);
-        });
-    }
-}
-
 /// One keyed session executor: store, host slot, SSE generation and tasks.
 pub struct AcpSwarmService {
     store: Arc<dyn SwarmStore>,
@@ -309,6 +201,9 @@ pub struct AcpSwarmService {
     key: Option<LogicalId>,
     /// At most one live root session. A keyed executor only ever holds its own.
     slot: Mutex<Option<Arc<SessionRuntime>>>,
+    /// An ordinary child removed from the live slot still owns its execution
+    /// until shutdown confirms it. Keep the handle across errors and cancellation.
+    stopping: Mutex<Option<Arc<SessionRuntime>>>,
     /// SSE channel of the current host generation; delete, sleep and process
     /// shutdown end it, a host replacement keeps it so subscriptions continue.
     hub: Mutex<Option<StreamHub>>,
@@ -335,9 +230,7 @@ pub struct AcpSwarmService {
     /// One-shot first-entry recovery of this executor generation. Waiters share
     /// the result and a failure is not cached.
     activation: Arc<InitGate<Arc<Activation>>>,
-    /// Serialized activation of an executor that is not owned through an `Arc`
-    /// (standalone tests and the Cluster builder); kept so the cluster path
-    /// does not change in this slice.
+    /// Inline path for standalone test executors without an owned handle.
     activation_inline: AsyncMutex<Option<Arc<Activation>>>,
     /// Host assembly single-flight: one key, one `session/new`/`session/load`.
     live_init: Arc<InitGate<bool>>,
@@ -348,7 +241,7 @@ pub struct AcpSwarmService {
     /// Directory-wide cold-key admission, installed once when the keyed
     /// directory assembles this executor. Standalone and Cluster executors have
     /// none and never queue on it.
-    admission: OnceLock<Arc<LocalAdmission>>,
+    admission: OnceLock<Arc<dyn HostAdmission>>,
     /// Set only when the directory owns this executor through an `Arc`; the
     /// initialization gate spawns a managed task and needs an owned `Self`.
     self_ref: Option<Weak<AcpSwarmService>>,
@@ -427,6 +320,7 @@ impl AcpSwarmService {
             session_resources,
             key,
             slot: Mutex::new(None),
+            stopping: Mutex::new(None),
             hub: Mutex::new(None),
             inflight_commits: Arc::new(Mutex::new(HashSet::new())),
             tasks,
@@ -487,7 +381,7 @@ impl AcpSwarmService {
     }
 
     /// A retryable 503 for work that lost its generation to a concurrent close.
-    fn generation_closed() -> SwarmError {
+    pub(crate) fn generation_closed() -> SwarmError {
         SwarmError::queue_unavailable("local_generation_closing").with_details(json!({
             "operation": "local_generation_closing",
             "reason": "generation_closed",
@@ -587,16 +481,24 @@ impl AcpSwarmService {
     }
 
     #[cfg(feature = "rivet")]
-    pub(super) fn with_actor_stop(mut self, actor_stop: CancellationToken) -> Self {
+    pub(crate) fn with_actor_stop(mut self, actor_stop: CancellationToken) -> Self {
         self.actor_stop = actor_stop;
         self
     }
 
     #[cfg(feature = "rivet")]
-    pub(super) async fn drain_stopping_turn(&self, logical_id: &LogicalId) {
+    pub(crate) async fn drain_stopping_turn(&self, logical_id: &LogicalId) {
         if let Ok(runtime) = self.runtime(logical_id) {
             let mut turn = runtime.gate.subscribe();
-            let _ = turn.wait_for(Option::is_none).await;
+            if tokio::time::timeout(Duration::from_secs(5), turn.wait_for(Option::is_none))
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    logical_id = logical_id.as_str(),
+                    "turn drain expired; forcing host retirement"
+                );
+            }
         }
     }
 

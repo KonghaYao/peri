@@ -169,6 +169,8 @@ claude-blog-cn
 !scripts/test-install.py
 !scripts/test-cargo-patches.py
 !peri-swarm/scripts/provision_state_db.py
+!peri-swarm/scripts/check_architecture.py
+!peri-swarm/scripts/loom_import/*.py
 !deploy/init/rivet-init.py
 build
 .tmp

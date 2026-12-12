@@ -104,17 +104,7 @@ struct SettledApproval {
     input_id: Option<String>,
 }
 
-/// Projection of a settled approval returned to the HTTP layer.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApprovalReceipt {
-    pub request_id: String,
-    pub decision: Option<String>,
-    pub reason: String,
-    pub input_id: Option<String>,
-    /// `duplicate` only when the same idempotency key replayed the answer.
-    pub disposition: String,
-}
+pub use crate::domain::approval::ApprovalReceipt;
 
 impl SettledApproval {
     fn receipt(&self, request_id: &str, disposition: &'static str) -> ApprovalReceipt {

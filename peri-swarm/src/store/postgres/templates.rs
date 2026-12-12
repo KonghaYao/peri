@@ -12,8 +12,8 @@ use sqlx::postgres::PgRow;
 use sqlx::types::Json;
 use sqlx::Row;
 
-use super::budget::{unexplained, unreadable, within_batch, within_budget};
-use super::{commit, SwarmStateStore};
+use super::budget::{commit_batch, unexplained, unreadable, within_budget};
+use super::SwarmStateStore;
 use crate::domain::{
     ResourceWindow, TemplateDefinition, TemplateDesktop, TemplateNetwork, TemplatePackages,
     TemplatePatch, TemplateRow, TemplateSkill,
@@ -162,7 +162,7 @@ impl TemplateStore for SwarmStateStore {
         id: &str,
         patch: TemplatePatch,
     ) -> Result<TemplateRow, StoreError> {
-        within_batch("update_template", 3, async {
+        commit_batch("update_template", 3, async {
             let mut transaction = self.begin("update_template").await?;
             let current = sqlx::query(LOCK_TEMPLATE_SQL)
                 .bind(id.to_owned())
@@ -202,8 +202,7 @@ impl TemplateStore for SwarmStateStore {
             if updated != 1 {
                 return Err(unexplained("update_template", updated));
             }
-            commit("update_template", transaction).await?;
-            Ok(row)
+            Ok((transaction, row))
         })
         .await
     }

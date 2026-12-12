@@ -10,6 +10,9 @@ use crate::vaults::VaultError;
 
 #[derive(Serialize)]
 struct ErrorBody<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    param: Option<&'a str>,
     code: &'a str,
     message: &'a str,
     details: &'a Value,
@@ -39,45 +42,88 @@ pub fn status_for(kind: ErrorKind) -> StatusCode {
     }
 }
 
-#[derive(Serialize)]
-struct SessionVaultErrorBody<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    param: Option<&'a str>,
-    #[serde(flatten)]
-    error: ErrorBody<'a>,
-}
-
-pub(crate) fn session_vault_response(error: SwarmError) -> Response {
-    let envelope = serde_json::json!({ "error": SessionVaultErrorBody {
-        kind: vault_error_type(error.kind()),
-        param: error.details().get("param").and_then(Value::as_str),
-        error: ErrorBody { code: error.code().as_str(), message: error.message(), details: error.details() },
-    }});
-    (status_for(error.kind()), Json(envelope)).into_response()
-}
-
-fn vault_error_type(kind: ErrorKind) -> &'static str {
+/// One error contract for SDK clients and Peri extensions. Vault REST keeps
+/// its own fixed allowlist of parameters and messages.
+fn error_type(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::Unauthorized => "authentication_error",
-        ErrorKind::Unavailable | ErrorKind::BadGateway => "api_error",
+        ErrorKind::TooManyRequests => "rate_limit_error",
+        ErrorKind::Unavailable | ErrorKind::BadGateway | ErrorKind::NotImplemented => "api_error",
         _ => "invalid_request_error",
     }
 }
 
 impl IntoResponse for SwarmError {
     fn into_response(self) -> Response {
-        if self.code().as_str().starts_with("vault_") || self.code() == ErrorCode::VaultsDisabled {
-            return session_vault_response(self);
-        }
+        let details = self.details();
+        let param = details
+            .get("param")
+            .or_else(|| details.get("field"))
+            .and_then(Value::as_str);
         let body = ErrorEnvelope {
             error: ErrorBody {
+                kind: error_type(self.kind()),
+                param,
                 code: self.code().as_str(),
                 message: self.message(),
-                details: self.details(),
+                details,
             },
         };
         (status_for(self.kind()), Json(body)).into_response()
+    }
+}
+
+pub(crate) async fn unknown_route() -> SwarmError {
+    SwarmError::new(
+        ErrorKind::NotFound,
+        ErrorCode::InvalidRequest,
+        "unknown API route",
+    )
+}
+
+pub(crate) async fn method_not_allowed() -> SwarmError {
+    SwarmError::new(
+        ErrorKind::MethodNotAllowed,
+        ErrorCode::MethodNotAllowed,
+        "method not allowed",
+    )
+}
+
+/// Route extractors normally reject invalid UTF-8 with a plain-text body.
+/// Reject unbindable resource ids before a database or actor call.
+pub(crate) struct Path<T>(pub T);
+
+pub(crate) trait ResourceIds {
+    fn valid(&self) -> bool;
+}
+
+impl ResourceIds for String {
+    fn valid(&self) -> bool {
+        !self.chars().any(char::is_control)
+    }
+}
+
+impl ResourceIds for (String, String) {
+    fn valid(&self) -> bool {
+        self.0.valid() && self.1.valid()
+    }
+}
+
+impl<T, S> axum::extract::FromRequestParts<S> for Path<T>
+where
+    T: serde::de::DeserializeOwned + ResourceIds + Send,
+    S: Send + Sync,
+{
+    type Rejection = SwarmError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        match axum::extract::Path::<T>::from_request_parts(parts, state).await {
+            Ok(axum::extract::Path(value)) if value.valid() => Ok(Self(value)),
+            _ => Err(SwarmError::invalid_input("invalid resource identifier")),
+        }
     }
 }
 
@@ -101,12 +147,24 @@ pub fn from_json_rejection(rejection: JsonRejection) -> SwarmError {
         );
     }
     if message.contains("unknown field") {
-        return SwarmError::new(ErrorKind::BadRequest, ErrorCode::UnknownField, message);
+        return SwarmError::new(
+            ErrorKind::BadRequest,
+            ErrorCode::UnknownField,
+            "request body contains an unknown field",
+        );
     }
     if message.contains("unknown variant") {
-        return SwarmError::new(ErrorKind::BadRequest, ErrorCode::InvalidInput, message);
+        return SwarmError::new(
+            ErrorKind::BadRequest,
+            ErrorCode::InvalidInput,
+            "invalid input variant",
+        );
     }
-    SwarmError::new(ErrorKind::BadRequest, ErrorCode::InvalidRequest, message)
+    SwarmError::new(
+        ErrorKind::BadRequest,
+        ErrorCode::InvalidRequest,
+        "invalid JSON request body",
+    )
 }
 
 /// Buffer rejection for handlers that read the raw body to decide whether one
@@ -123,22 +181,22 @@ pub fn from_bytes_rejection(rejection: BytesRejection) -> SwarmError {
     SwarmError::new(
         ErrorKind::BadRequest,
         ErrorCode::InvalidRequest,
-        rejection.to_string(),
+        "could not read the request body",
     )
 }
 
 #[must_use]
-pub fn from_query_rejection(rejection: QueryRejection) -> SwarmError {
+pub fn from_query_rejection(_: QueryRejection) -> SwarmError {
     SwarmError::new(
         ErrorKind::BadRequest,
         ErrorCode::InvalidQuery,
-        rejection.body_text(),
+        "invalid query parameters",
     )
 }
 
 /// Vault REST 的专用错误投影（设计稿 §1.3）。
 ///
-/// 与旧信封不同，Vault 响应带 `type` 与 `param`。所有文字、字段路径与
+/// Vault 错误文字、字段路径与
 /// `details` 都由服务端固定构造；不拼接提取器原文、收到的头、query、body
 /// 或任何输入键值。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -377,7 +435,7 @@ impl VaultApiError {
 
 impl IntoResponse for VaultApiError {
     fn into_response(self) -> Response {
-        let kind = vault_error_type(self.kind);
+        let kind = error_type(self.kind);
         let body = VaultErrorEnvelope {
             error: VaultErrorBody {
                 kind,

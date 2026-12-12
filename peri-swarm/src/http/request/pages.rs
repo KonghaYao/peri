@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, Uri};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -20,9 +20,7 @@ pub struct EventsQuery {
     pub after_seq: Option<u64>,
     #[serde(default)]
     pub after: Option<u64>,
-    /// Official `EventStreamParams.include_obfuscation` (snake_case, defaults to
-    /// `true`). The gateway never emits obfuscation padding, so the value is
-    /// accepted and ignored; it cannot change replay or live frames.
+    /// Connection-local padding for official SSE frames, enabled by default.
     #[serde(default)]
     pub include_obfuscation: Option<bool>,
 }
@@ -84,7 +82,35 @@ pub type SessionsQuery = HashMap<String, String>;
 /// Raw `environments.list` query.
 pub type EnvironmentsQuery = HashMap<String, String>;
 
+/// Form decoding a HashMap would silently accept the last repeated key, even
+/// for an id cursor or metadata filter. Check the decoded keys before merging.
+pub(crate) fn query_fields(uri: &Uri) -> Result<HashMap<String, String>, SwarmError> {
+    let mut fields = HashMap::new();
+    for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+        if key.contains('\0') || value.contains('\0') {
+            return Err(
+                SwarmError::invalid_query("query parameters must not contain NUL")
+                    .with_details(json!({ "field": key })),
+            );
+        }
+        if fields.insert(key.to_string(), value.into_owned()).is_some() {
+            return Err(SwarmError::invalid_query("duplicate query parameter")
+                .with_details(json!({ "field": key })));
+        }
+    }
+    Ok(fields)
+}
+
+fn validate_after(after: Option<&str>) -> Result<(), SwarmError> {
+    if after.is_some_and(|id| id.chars().any(char::is_control)) {
+        return Err(SwarmError::invalid_query("invalid resource cursor")
+            .with_details(json!({ "field": "after" })));
+    }
+    Ok(())
+}
+
 pub fn resolve_items_window(query: &ItemsQuery) -> Result<ItemsWindow, SwarmError> {
+    validate_after(query.after.as_deref())?;
     let after_text = query.after.as_deref();
     let numeric_after = match after_text {
         // The official `CursorPage` sends the last item's `id`, never a seq.
@@ -204,6 +230,7 @@ pub fn resolve_sessions_window(query: &SessionsQuery) -> Result<SessionsWindow, 
 
 /// `GET /v1/agents/sessions/{id}/turns` query. The official default is `desc`.
 pub fn resolve_turns_window(query: &TurnsQuery) -> Result<TurnsWindow, SwarmError> {
+    validate_after(query.after.as_deref())?;
     let limit = query.limit.unwrap_or(TurnsWindow::DEFAULT_LIMIT);
     if limit == 0 || limit > TurnsWindow::MAX_LIMIT {
         return Err(SwarmError::invalid_query(format!(
@@ -227,6 +254,7 @@ pub fn resolve_turns_window(query: &TurnsQuery) -> Result<TurnsWindow, SwarmErro
 /// `desc`; `after` is a subagent id validated against the session's tree by the
 /// service.
 pub fn resolve_subagents_window(query: &SubagentsQuery) -> Result<SubagentsWindow, SwarmError> {
+    validate_after(query.after.as_deref())?;
     let limit = query.limit.unwrap_or(SubagentsWindow::DEFAULT_LIMIT);
     if limit == 0 || limit > SubagentsWindow::MAX_LIMIT {
         return Err(SwarmError::invalid_query(format!(
@@ -297,25 +325,33 @@ pub fn resolve_metrics_window(
 }
 
 pub fn last_event_id(headers: &HeaderMap) -> Result<Option<u64>, SwarmError> {
-    let Some(value) = headers.get("last-event-id") else {
-        return Ok(None);
-    };
-    let text = value.to_str().map_err(|_| {
+    let invalid = || {
         SwarmError::invalid_query("Last-Event-ID must be a decimal sequence number")
-    })?;
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(None);
+            .with_details(json!({ "field": "Last-Event-ID" }))
+    };
+    let mut resolved = None;
+    for value in headers.get_all("last-event-id").iter() {
+        let text = value.to_str().map_err(|_| invalid())?.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let seq = text.parse::<u64>().map_err(|_| invalid())?;
+        resolved = Cursor::reconcile_optional(resolved, Some(seq))?;
     }
-    text.parse::<u64>()
-        .map(Some)
-        .map_err(|_| SwarmError::invalid_query("Last-Event-ID must be a decimal sequence number"))
+    Ok(resolved)
 }
 
 pub fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, SwarmError> {
-    let Some(value) = headers.get("idempotency-key") else {
+    let mut keys = headers.get_all("idempotency-key").iter();
+    let Some(value) = keys.next() else {
         return Ok(None);
     };
+    if keys.next().is_some() {
+        return Err(
+            SwarmError::invalid_input("Idempotency-Key must occur only once")
+                .with_details(json!({ "field": "Idempotency-Key" })),
+        );
+    }
     let text = value
         .to_str()
         .map_err(|_| SwarmError::invalid_input("Idempotency-Key must be ASCII"))?;

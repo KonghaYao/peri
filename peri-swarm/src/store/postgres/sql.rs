@@ -181,7 +181,11 @@ pub(super) const UPSERT_TURN_SQL: &str = "INSERT INTO swarm_turns
         completed_at = excluded.completed_at,
         error_json = excluded.error_json,
         usage_json = COALESCE(excluded.usage_json, swarm_turns.usage_json),
-        subagent_id = excluded.subagent_id";
+        subagent_id = excluded.subagent_id
+    WHERE excluded.status IN ('completed', 'failed', 'cancelled')
+       OR swarm_turns.status = 'queued'
+       OR (swarm_turns.status IN ('in_progress', 'waiting')
+           AND excluded.status IN ('in_progress', 'waiting'))";
 
 /// Registration is insert-only: the first acceptance owns the turn row and a
 /// replay must observe it instead of replacing its status.
@@ -345,7 +349,8 @@ pub(super) const SELECT_INPUT_SQL: &str =
 /// Receipt delivery-state transition. `state` is the only column a turn
 /// outcome changes; the fingerprint and creation time are fixed at acceptance.
 pub(super) const UPDATE_INPUT_STATE_SQL: &str =
-    "UPDATE swarm_inputs SET state = $3 WHERE logical_id = $1 AND input_id = $2";
+    "UPDATE swarm_inputs SET state = $3 WHERE logical_id = $1 AND input_id = $2
+       AND (state = 'accepted' OR state = $3)";
 
 pub(super) const INSERT_BINDING_SQL: &str = "INSERT INTO swarm_bindings
     (logical_env_id, logical_id, sandbox_id, workspace_path, sandbox_root,

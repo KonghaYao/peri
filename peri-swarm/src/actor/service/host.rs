@@ -1,8 +1,14 @@
 //! ACP 宿主装配、环境绑定与关停。
 
-use super::create::create_recovery_failure;
 use super::*;
+use crate::actor::runtime::SessionEntry;
 use uuid::Uuid;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttachIntent {
+    ExistingOnly,
+    ValidatedCreateRetry,
+}
 
 impl AcpSwarmService {
     /// Attach (or confirm) the live host for `logical_id`.
@@ -26,16 +32,15 @@ impl AcpSwarmService {
         }
         let Some(this) = self.self_arc() else {
             // Not owned through an `Arc`: the initialization gate cannot spawn
-            // a task, so keep the serialized inline path (standalone tests and
-            // the Cluster builder assembled by `SessionFactory::executor`).
+            // a task. Standalone callers use the serialized inline path.
             let _admission = self.admit_cold_key(logical_id).await?;
             let _structure = self.structure.lock().await;
             return self.ensure_live_locked(logical_id).await;
         };
         // 先在本调用方的栈上等名额：若调用方在排队时全部离开，队列位置随 future
         // 一起释放。取得的名额再移交共享初始化任务，调用方放弃不会提前释放容量。
-        // 同键共享已有名额。不能先看 gate 是否运行再跳过准入：在加入前，
-        // 上一轮可能已经失败，当前调用者就会成为新一轮的 leader。
+        // 始终先取得同键共享的名额。检查初始化状态后再加入有竞态，
+        // 上一轮若恰好失败，当前调用者就会启动下一轮，仍需受容量限制。
         let admission = self.admit_cold_key(logical_id).await?;
         let gate = Arc::clone(&this.live_init);
         let tasks = Arc::clone(&this.tasks);
@@ -67,7 +72,16 @@ impl AcpSwarmService {
         &self,
         logical_id: &LogicalId,
     ) -> Result<bool, SwarmError> {
-        match self.ensure_live_body(logical_id).await {
+        self.attach_locked(logical_id, AttachIntent::ExistingOnly)
+            .await
+    }
+
+    async fn attach_locked(
+        &self,
+        logical_id: &LogicalId,
+        intent: AttachIntent,
+    ) -> Result<bool, SwarmError> {
+        match self.ensure_live_body(logical_id, intent).await {
             Ok(live) => Ok(live),
             Err(error) => {
                 self.end_hub(logical_id.as_str(), crate::domain::GapReason::HostGone);
@@ -76,11 +90,16 @@ impl AcpSwarmService {
         }
     }
 
-    async fn ensure_live_body(&self, logical_id: &LogicalId) -> Result<bool, SwarmError> {
+    async fn ensure_live_body(
+        &self,
+        logical_id: &LogicalId,
+        intent: AttachIntent,
+    ) -> Result<bool, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
         if self.is_retired() {
             return Err(Self::generation_closed());
         }
+        self.confirm_pending_stop(logical_id).await?;
         let current = self.slot_for(logical_id);
         if current
             .as_ref()
@@ -95,13 +114,6 @@ impl AcpSwarmService {
         }
         if self.config.vaults.stops.get(logical_id.as_str()).is_some() {
             return Err(stop_unconfirmed());
-        }
-        let current = self.slot_for(logical_id);
-        if current
-            .as_ref()
-            .is_some_and(|runtime| runtime.vault.is_none())
-        {
-            return Ok(true);
         }
         let Some(row) = self
             .store
@@ -120,68 +132,27 @@ impl AcpSwarmService {
             crate::service::persisted_turn_resume_required(self.store.as_ref(), &row).await?;
         let model = self.resolve_model(row.model.as_deref())?;
         let workspace = self.reattach_workspace(&row).await?;
-        let hub = self.hub_for(logical_id.as_str());
-        let log = Arc::new(
-            ItemLog::new(
-                logical_id.as_str(),
-                Arc::clone(&self.store),
-                hub.sender(),
-                hub.tail(),
-            )
-            .with_approval_declarations(&row.mcp_tools),
-        );
-        let config = self.child_config(
-            PathBuf::from(&row.cwd),
-            model,
-            row.instructions.clone(),
-            row.mcp_tools.clone(),
-            workspace,
-            row.root_session_id.clone(),
-        );
-        let child = if interrupted {
-            AcpChild::attach_interrupted(config, log.clone()).await
+        let entry = if interrupted {
+            SessionEntry::Interrupted
+        } else if intent == AttachIntent::ValidatedCreateRetry
+            && row.state == SessionState::Creating
+        {
+            SessionEntry::RecoverCreating
         } else {
-            AcpChild::attach(config, log.clone()).await
-        }
-        .map_err(|error| {
-            tracing::warn!(
-                logical_id = logical_id.as_str(),
-                root_session_id = %row.root_session_id,
-                error = %error,
-                "swarm ACP reattach failed"
-            );
-            child_error(error)
-        })?;
-        if child.session_id() != row.root_session_id {
-            let shutdown = child.shutdown().await;
-            tracing::warn!(
-                logical_id = logical_id.as_str(),
-                expected = %row.root_session_id,
-                report = shutdown.report,
-                "session/load returned a different session identity"
-            );
-            return Err(SwarmError::upstream_unavailable("session_id_mismatch"));
-        }
-        // The generation closed while this attach was running. The close path
-        // waits on `structure`, so this host is the abandoned initialization's
-        // result: stop it with a proof and keep an unconfirmed report in the log
-        // instead of publishing a host nobody may use.
-        if self.is_retired() {
-            let shutdown = child.shutdown().await;
-            if !shutdown.complete {
-                tracing::warn!(
-                    logical_id = logical_id.as_str(),
-                    report = shutdown.report,
-                    "a retired generation's host did not stop completely"
-                );
-            }
-            return Err(Self::generation_closed());
-        }
-        let runtime = Arc::new(SessionRuntime::new_counted(
-            Arc::new(child),
-            log,
-            self.counters.clone(),
-        ));
+            SessionEntry::Load
+        };
+        let runtime = self
+            .spawn_runtime(SpawnRequest {
+                entry,
+                logical_id,
+                cwd: Path::new(&row.cwd),
+                model,
+                instructions: row.instructions,
+                mcp_tools: &row.mcp_tools,
+                workspace: workspace.as_ref(),
+                root_session_id: row.root_session_id.clone(),
+            })
+            .await?;
         self.publish_runtime(Arc::clone(&runtime));
         tracing::info!(
             logical_id = logical_id.as_str(),
@@ -252,6 +223,20 @@ impl AcpSwarmService {
         self.stop_runtime(logical_id).await
     }
 
+    /// Mutations and replacement hosts must never pass a previous generation
+    /// whose stop was interrupted. The structural lock serializes retries.
+    pub(super) async fn confirm_pending_stop(&self, id: &LogicalId) -> Result<(), SwarmError> {
+        if self.stopping.lock().is_none() {
+            return Ok(());
+        }
+        if let Some(report) = self.stop_runtime(id).await {
+            if let Some(reason) = super::retirement::first_incomplete_report(&[report]) {
+                return Err(super::retirement::stop_unconfirmed_error(id, None, reason));
+            }
+        }
+        Ok(())
+    }
+
     /// Stop the ordinary host of `logical_id`.
     pub(super) async fn stop_runtime(&self, logical_id: &LogicalId) -> Option<ChildShutdown> {
         if self.ensure_key(logical_id.as_str()).is_err() {
@@ -259,12 +244,20 @@ impl AcpSwarmService {
         }
         let runtime = {
             let mut slot = self.slot.lock();
-            if slot.as_ref()?.has_vault() {
-                return None; // 专用宿主只能经双侧 stop 路径关停。
+            let mut stopping = self.stopping.lock();
+            if let Some(old) = stopping.as_ref() {
+                Arc::clone(old)
+            } else {
+                let current = slot.as_ref()?;
+                if current.has_vault() || current.log.logical_id() != logical_id.as_str() {
+                    return None;
+                }
+                let current = slot.take()?;
+                *stopping = Some(Arc::clone(&current));
+                self.counters.host_stopped();
+                current
             }
-            slot.take()?
         };
-        self.counters.host_stopped();
         // No answer can reach a host that is going away: settle first so the
         // durable log and `sessions.retrieve` agree that the id is dead. A
         // store failure is logged: the runtime is already gone, and the
@@ -282,7 +275,19 @@ impl AcpSwarmService {
         }
         // 迟到的 reader 通知属于旧代次：退役后不得再写库或广播到保留的 hub。
         runtime.log.retire();
-        Some(runtime.child.shutdown().await)
+        let report = runtime.child.shutdown().await;
+        if super::retirement::reports_complete(std::slice::from_ref(&report)) {
+            let mut stopping = self.stopping.lock();
+            if stopping
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, &runtime))
+            {
+                stopping.take();
+            }
+        } else {
+            self.end_hub(logical_id.as_str(), crate::domain::GapReason::HostGone);
+        }
+        Some(report)
     }
 
     /// Stop every live host. Tests call this before dropping the service so no
@@ -325,6 +330,7 @@ impl AcpSwarmService {
         // Close the accepted-but-still-running window first: a managed commit
         // must finish its persistent writes, and a turn job must observe the
         // host close, before the store is released.
+        let deadline = tokio::time::Instant::now() + grace;
         let remaining = self.drain_tasks(grace).await;
         if remaining > 0 {
             tracing::warn!(
@@ -342,7 +348,7 @@ impl AcpSwarmService {
             .close_generation(
                 &logical_id,
                 super::retirement::RetirementReason::ProcessExit,
-                grace,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
             )
             .await
         {
@@ -381,7 +387,9 @@ impl AcpSwarmService {
     pub(super) fn close_target_id(&self) -> Option<LogicalId> {
         self.key.clone().or_else(|| {
             let slot = self.slot.lock();
+            let stopping = self.stopping.lock();
             slot.as_ref()
+                .or(stopping.as_ref())
                 .and_then(|runtime| LogicalId::parse(runtime.log.logical_id()).ok())
         })
     }
@@ -536,7 +544,7 @@ impl AcpSwarmService {
             request.workspace.cloned(),
             root_session_id.clone(),
         );
-        let child = AcpChild::spawn(config, Arc::clone(&log))
+        let child = AcpChild::open_session(config, Arc::clone(&log), request.entry)
             .await
             .map_err(|error| {
                 tracing::warn!(
@@ -546,21 +554,32 @@ impl AcpSwarmService {
                 );
                 child_error(error)
             })?;
-        if child.session_id() != root_session_id {
-            let shutdown = child.shutdown().await;
-            tracing::warn!(
-                logical_id = request.logical_id.as_str(),
-                expected = %root_session_id,
-                report = shutdown.report,
-                "reserved root session id was not honored"
-            );
-            return Err(SwarmError::upstream_unavailable("session_id_mismatch"));
-        }
-        Ok(Arc::new(SessionRuntime::new_counted(
+        let runtime = Arc::new(SessionRuntime::new_counted(
             Arc::new(child),
             log,
             self.counters.clone(),
-        )))
+        ));
+        let error = if runtime.child.session_id() != root_session_id {
+            Some(SwarmError::upstream_unavailable("session_id_mismatch"))
+        } else if self.is_retired() {
+            Some(Self::generation_closed())
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            self.discard_unpublished(request.logical_id, runtime).await;
+            return Err(error);
+        }
+        Ok(runtime)
+    }
+
+    /// The structural lock excludes other opens. Keep a strong reference before
+    /// the first await, including when retirement overtakes session creation.
+    pub(super) async fn discard_unpublished(&self, id: &LogicalId, runtime: Arc<SessionRuntime>) {
+        *self.stopping.lock() = Some(runtime);
+        if let Err(error) = self.confirm_pending_stop(id).await {
+            tracing::warn!(logical_id = id.as_str(), %error, "unpublished host stop pending");
+        }
     }
 
     /// Reconcile a create that was interrupted after its row was persisted.
@@ -574,9 +593,16 @@ impl AcpSwarmService {
         &self,
         command: &CreateSessionCommand,
         row: &SwarmSessionRow,
-        model: Option<String>,
     ) -> Result<Option<Arc<SessionRuntime>>, SwarmError> {
-        let runtime = self.live_for_creating_row(command, row, model).await?;
+        if !self
+            .attach_locked(&command.logical_id, AttachIntent::ValidatedCreateRetry)
+            .await?
+        {
+            return Err(SwarmError::unknown_agent(command.logical_id.as_str()));
+        }
+        let runtime = self
+            .runtime(&command.logical_id)
+            .map_err(|_| SwarmError::upstream_unavailable("session_not_live"))?;
         // Durable progress, not the row copy: an attach can race an interaction
         // that is already appending items.
         let last_seq = self.last_seq(&command.logical_id).await?;
@@ -600,65 +626,6 @@ impl AcpSwarmService {
         // interrupted attempt already recorded it, so replaying it here would
         // duplicate the user message and its turn. The caller owns the actual
         // acceptance, outside the structure lock.
-        Ok((last_seq == 0).then_some(runtime))
-    }
-
-    /// Attach to the persisted root id, and only create the Peri session when
-    /// the interrupted attempt provably never reached `session/new`.
-    ///
-    /// `session/new` reusing an existing id is refused by the host (`-32010`),
-    /// so a failed create is followed by one more attach before the failure is
-    /// reported. Every failure keeps the row `Creating`.
-    pub(super) async fn live_for_creating_row(
-        &self,
-        command: &CreateSessionCommand,
-        row: &SwarmSessionRow,
-        model: Option<String>,
-    ) -> Result<Arc<SessionRuntime>, SwarmError> {
-        let attach_error = match self.ensure_live_locked(&command.logical_id).await {
-            Ok(true) => {
-                return self
-                    .runtime(&command.logical_id)
-                    .map_err(|_| SwarmError::upstream_unavailable("session_not_live"));
-            }
-            Ok(false) => return Err(SwarmError::unknown_agent(command.logical_id.as_str())),
-            Err(error) => error,
-        };
-        if is_vault_session(row) {
-            return Err(attach_error);
-        }
-        tracing::warn!(
-            logical_id = command.logical_id.as_str(),
-            root_session_id = %row.root_session_id,
-            error = %attach_error,
-            "swarm interrupted create could not attach the persisted session"
-        );
-        let workspace = self.reattach_workspace(row).await?;
-        let spawn_error = match self
-            .spawn_runtime(SpawnRequest {
-                logical_id: &command.logical_id,
-                cwd: Path::new(&row.cwd),
-                model,
-                instructions: row.instructions.clone(),
-                mcp_tools: &row.mcp_tools,
-                workspace: workspace.as_ref(),
-                root_session_id: row.root_session_id.clone(),
-            })
-            .await
-        {
-            Ok(runtime) => {
-                self.publish_runtime(Arc::clone(&runtime));
-                return Ok(runtime);
-            }
-            Err(error) => error,
-        };
-        // The interrupted attempt may have created the session before dying;
-        // the attach that just failed can succeed once the store settles.
-        match self.ensure_live_locked(&command.logical_id).await {
-            Ok(true) => self
-                .runtime(&command.logical_id)
-                .map_err(|_| SwarmError::upstream_unavailable("session_not_live")),
-            _ => Err(create_recovery_failure(row, &attach_error, &spawn_error)),
-        }
+        Ok((last_seq == 0 || command.initial_input_id.is_some()).then_some(runtime))
     }
 }

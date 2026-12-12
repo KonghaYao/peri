@@ -29,8 +29,9 @@ use url::Url;
 
 use super::error::from_bytes_rejection;
 use super::AppState;
-use crate::bootstrap::SETTINGS_JSON_ENV;
-use crate::config::{parse_env_switch, ConfigError, DeploymentApiKey, SETTINGS_PATH_ENV};
+use crate::config::{
+    parse_env_switch, ConfigError, DeploymentApiKey, SETTINGS_JSON_ENV, SETTINGS_PATH_ENV,
+};
 use crate::domain::{ErrorCode, ErrorKind, SwarmError};
 
 /// Opt-in switch for the two OpenAI-compatible routes. Default off; a value
@@ -148,7 +149,7 @@ impl OpenAiPassthrough {
         // Unknown `profiles.*` keys are ignored there; here they are warned about
         // and filtered out, so this route never advertises an alias that
         // managed-agent create cannot resolve.
-        let profiles = crate::bootstrap::parse_settings_profiles(document)
+        let profiles = crate::config::parse_settings_profiles(document)
             .map_err(|reason| ConfigError::invalid(variable, reason))?;
         if !profiles.unknown_slots.is_empty() {
             tracing::warn!(

@@ -173,9 +173,11 @@ impl SwarmStateStore {
 
     async fn connect(config: &SwarmStateStoreConfig) -> Result<Self, SwarmStateError> {
         let target = config.locator.target();
-        let options: PgConnectOptions = config.locator.as_str().parse().map_err(|error| {
-            SwarmStateError::Connect(format!("{target}: unusable PostgreSQL DSN: {error}"))
-        })?;
+        // Driver parse errors can echo option values from the DSN.
+        let options: PgConnectOptions =
+            config.locator.as_str().parse().map_err(|_| {
+                SwarmStateError::Connect(format!("{target}: unusable PostgreSQL DSN"))
+            })?;
         let pool = PgPoolOptions::new()
             // The gateway and every actor append through this pool. Eight keeps a
             // burst of concurrent turns from queueing behind one connection while

@@ -13,8 +13,8 @@ use sqlx::postgres::PgRow;
 use sqlx::types::Json;
 use sqlx::Row;
 
-use super::budget::{unexplained, unreadable, within_batch, within_budget};
-use super::{commit, SwarmStateStore};
+use super::budget::{commit_batch, unexplained, unreadable, within_budget};
+use super::SwarmStateStore;
 use crate::domain::{
     AgentDefinition, AgentPatch, AgentReasoning, AgentRow, AgentText, Compaction, Experimental,
     MultiAgent, PersistedAgentTool, ResourceWindow, ServiceTier,
@@ -163,7 +163,7 @@ impl AgentStore for SwarmStateStore {
     }
 
     async fn update_agent(&self, id: &str, patch: AgentPatch) -> Result<AgentRow, StoreError> {
-        within_batch("update_agent", 3, async {
+        commit_batch("update_agent", 3, async {
             let mut transaction = self.begin("update_agent").await?;
             let current = sqlx::query(LOCK_AGENT_SQL)
                 .bind(id.to_owned())
@@ -199,15 +199,14 @@ impl AgentStore for SwarmStateStore {
             if updated != 1 {
                 return Err(unexplained("update_agent", updated));
             }
-            commit("update_agent", transaction).await?;
-            Ok(row)
+            Ok((transaction, row))
         })
         .await
     }
 
     async fn delete_agent(&self, id: &str) -> Result<(), StoreError> {
         let owned = id.to_owned();
-        within_batch("delete_agent", 4, async {
+        commit_batch("delete_agent", 4, async {
             let mut transaction = self.begin("delete_agent").await?;
             let locked = sqlx::query_scalar::<_, String>(LOCK_AGENT_ROW_SQL)
                 .bind(owned.clone())
@@ -245,8 +244,7 @@ impl AgentStore for SwarmStateStore {
                 1 => {}
                 other => return Err(unexplained("delete_agent", other)),
             }
-            commit("delete_agent", transaction).await?;
-            Ok(())
+            Ok((transaction, ()))
         })
         .await
     }

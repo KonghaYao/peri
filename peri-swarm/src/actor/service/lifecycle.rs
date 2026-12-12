@@ -15,7 +15,10 @@ use super::*;
 ///
 /// A free function because the scan is process-wide: it belongs to the keyed
 /// directory, not to one session's executor.
-pub(crate) async fn settle_ownerless_sessions(store: &dyn SwarmStore) -> Result<usize, SwarmError> {
+pub(crate) async fn settle_ownerless_sessions(
+    store: &dyn SwarmStore,
+    resources: Option<&dyn SessionResources>,
+) -> Result<usize, SwarmError> {
     const PAGE: u32 = 200;
     let mut after: Option<String> = None;
     let mut settled = 0usize;
@@ -32,6 +35,13 @@ pub(crate) async fn settle_ownerless_sessions(store: &dyn SwarmStore) -> Result<
                     "vault session left to its dedicated recovery"
                 );
                 continue;
+            }
+            // Persist in this order. Once the projection is closed, a later
+            // attach can no longer distinguish this turn from a clean idle root.
+            if let Some(resources) = resources {
+                AcpChild::settle_lost_root(resources, &row.root_session_id)
+                    .await
+                    .map_err(child_error)?;
             }
             crate::service::settle_ownerless_turns(
                 store,
@@ -62,6 +72,9 @@ impl AcpSwarmService {
     /// is about to be stopped.
     pub(super) async fn take_ordinary_runtimes(&self) -> Vec<Arc<SessionRuntime>> {
         let mut slot = self.slot.lock();
+        if let Some(stopping) = self.stopping.lock().take() {
+            return vec![stopping];
+        }
         let ordinary = slot.as_ref().is_some_and(|runtime| runtime.vault.is_none());
         if !ordinary {
             return Vec::new();

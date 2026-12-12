@@ -1,4 +1,4 @@
-//! Process-lifetime exclusion between Mini instances sharing one state database.
+//! PostgreSQL lock checks for database isolation and Mini process ownership.
 //!
 //! Two hosts must never dispatch the same session set (`design §1`). Mini uses
 //! the state database as the rendezvous point: a session-level PostgreSQL
@@ -19,8 +19,59 @@ use sqlx::postgres::{PgConnectOptions, PgConnection};
 use sqlx::Connection;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::PostgresLocator;
+
 use super::budget::REQUEST_BUDGET;
 use super::{SwarmStateError, SwarmStateStoreConfig};
+
+/// URL comparison cannot distinguish aliases or driver-level dbname
+/// overrides. Before either schema is initialized, open one transaction per
+/// target. Two independent backends can simultaneously hold the same random
+/// exclusive advisory lock only when they address different databases.
+///
+/// Neither connection accesses application tables. Successful probes release
+/// both locks and close both connections before the normal pools are opened.
+/// Failure or cancellation drops the dedicated sockets and aborts startup.
+pub(crate) async fn distinct_databases(
+    session: &PostgresLocator,
+    state: &PostgresLocator,
+) -> Result<bool, String> {
+    const PROBE: &str = "SELECT pg_catalog.pg_try_advisory_xact_lock($1)";
+    let check = async {
+        let (mut left, mut right) = tokio::try_join!(
+            PgConnection::connect(session.as_str()),
+            PgConnection::connect(state.as_str()),
+        )?;
+        let (mut a, mut b) = tokio::try_join!(left.begin(), right.begin())?;
+        let key = uuid::Uuid::now_v7().as_u64_pair().1 as i64;
+        let (first, second) = tokio::try_join!(
+            sqlx::query_scalar::<_, bool>(PROBE)
+                .bind(key)
+                .fetch_one(&mut *a),
+            sqlx::query_scalar::<_, bool>(PROBE)
+                .bind(key)
+                .fetch_one(&mut *b),
+        )?;
+        tokio::try_join!(a.rollback(), b.rollback())?;
+        tokio::try_join!(left.close(), right.close())?;
+        Ok::<_, sqlx::Error>(first && second)
+    };
+    match peri_time::timeout(REQUEST_BUDGET, check).await {
+        Ok(Ok(distinct)) => Ok(distinct),
+        Ok(Err(error)) => {
+            let code = error.as_database_error().and_then(|db| db.code());
+            // Driver errors may quote DSN options. Only SQLSTATE and the
+            // sanitized targets can leave the database boundary.
+            Err(format!(
+                "lock probe failed for {} and {} (SQLSTATE {})",
+                session.target(),
+                state.target(),
+                code.as_deref().unwrap_or("unavailable")
+            ))
+        }
+        Err(_) => Err(format!("lock probe exceeded {REQUEST_BUDGET:?}")),
+    }
+}
 
 /// Advisory lock key for the Mini process guard.
 ///
@@ -35,14 +86,28 @@ pub(crate) const PROCESS_LOCK_KEY: i64 = 0x7065_7269_7377_6d36;
 /// must stop admission promptly, not after the old 30s window.
 pub(crate) const PROCESS_LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// A hung check must be reported promptly instead of waiting for the TCP
-/// retransmission budget; a 1s interval plus this budget bounds detection at ~11s.
-const CHECK_BUDGET: Duration = Duration::from_secs(10);
+/// Mini is a single-machine deployment. A stalled PostgreSQL session must
+/// fail admission before the next process finishes its takeover delay.
+const CHECK_BUDGET: Duration = Duration::from_secs(2);
+/// Detection plus time for the old process to start draining. This delay
+/// mitigates accidental overlap, but cannot fence a paused process.
+pub(crate) const TAKEOVER_GRACE: Duration =
+    Duration::from_secs(PROCESS_LOCK_CHECK_INTERVAL.as_secs() + CHECK_BUDGET.as_secs() + 2);
 /// Closing the dedicated session must not hold up shutdown.
 const RELEASE_BUDGET: Duration = Duration::from_secs(5);
 
 const TRY_LOCK_SQL: &str = "SELECT pg_catalog.pg_try_advisory_lock($1)";
-const CHECK_SQL: &str = "SELECT 1";
+// A healthy socket alone is insufficient: an advisory unlock or session
+// reset can leave the backend alive. The single-bigint lock space uses
+// high/low 32-bit words in classid/objid and objsubid=1.
+const CHECK_SQL: &str = "
+    SELECT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_locks
+      WHERE pid = pg_catalog.pg_backend_pid() AND locktype = 'advisory'
+        AND granted AND mode = 'ExclusiveLock' AND objsubid = 1
+        AND classid::bigint = (($1::bigint >> 32) & 4294967295)
+        AND objid::bigint = ($1::bigint & 4294967295)
+    )";
 
 /// The held Mini process lock and the dedicated connection that owns it.
 ///
@@ -55,18 +120,24 @@ pub(crate) struct ProcessLock {
 }
 
 impl ProcessLock {
-    /// Prove the server still answers on the lock session.
+    /// Verify this backend still holds the exact advisory lock.
     ///
     /// Any failure means the lock may be gone; the caller must stop admitting
     /// work. The message names only [`crate::config::PostgresLocator::target`].
     pub(crate) async fn check(&mut self) -> Result<(), SwarmStateError> {
         match peri_time::timeout(
             CHECK_BUDGET,
-            sqlx::query_scalar::<_, i32>(CHECK_SQL).fetch_one(&mut self.connection),
+            sqlx::query_scalar::<_, bool>(CHECK_SQL)
+                .bind(self.key)
+                .fetch_one(&mut self.connection),
         )
         .await
         {
-            Ok(Ok(_)) => Ok(()),
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(SwarmStateError::ProcessLock(format!(
+                "{}: the Mini backend no longer owns the advisory lock",
+                self.target
+            ))),
             Ok(Err(error)) => Err(SwarmStateError::ProcessLock(format!(
                 "{}: {error}",
                 self.target
@@ -115,9 +186,11 @@ pub(crate) async fn try_process_lock(
 ) -> Result<Option<ProcessLock>, SwarmStateError> {
     let locator = &config.locator;
     let target = locator.target();
-    let options: PgConnectOptions = locator.as_str().parse().map_err(|error| {
-        SwarmStateError::Connect(format!("{target}: unusable PostgreSQL DSN: {error}"))
-    })?;
+    // Parse errors may echo arbitrary query option values.
+    let options: PgConnectOptions = locator
+        .as_str()
+        .parse()
+        .map_err(|_| SwarmStateError::Connect(format!("{target}: unusable PostgreSQL DSN")))?;
     let mut connection =
         match peri_time::timeout(REQUEST_BUDGET, PgConnection::connect_with(&options)).await {
             Ok(Ok(connection)) => connection,
@@ -190,7 +263,8 @@ async fn monitor_with_interval(
                         error = %error,
                         "mini process lock check failed; stopping new admission"
                     );
-                    lock.release().await;
+                    // Drop the failed socket now. A graceful release attempt
+                    // could block admission shutdown for another five seconds.
                     return Err(error.to_string());
                 }
             }

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// S9a1 end-to-end driver: the official `openai@7.60.0` Agents API against the
-// local `peri-swarm` gateway (real Loom session/state databases, real Rivet
-// engine, local deterministic model stub).
+// S9a1 end-to-end driver: the official `openai@7.73.0` Agents API against the
+// local `peri-swarm` gateway (real PostgreSQL databases, Mini or Rivet,
+// local deterministic model stub).
 //
 // Covered official methods:
-//   1. create   POST /v1/agents/sessions?stream=true   client.beta.agents.sessions.create
+//   1. create   POST /v1/agents/sessions   client.beta.agents.sessions.create
 //   2. get      GET  /v1/agents/sessions/{id}          client.beta.agents.sessions.retrieve
 //   3. event    POST /v1/agents/sessions/{id}/events   client.beta.agents.sessions.events.create
 //   4. events   GET  /v1/agents/sessions/{id}/events   client.beta.agents.sessions.events.stream
@@ -29,7 +29,7 @@
 // recorded under `differences` instead of being asserted as cancelled.
 //
 // Requirements (no dependency is vendored in this repository):
-//   npm install --prefix /tmp/peri-s9a1-sdk openai@7.60.0
+//   npm install --prefix /tmp/peri-s9a1-sdk openai@7.73.0
 //   NODE_PATH=/tmp/peri-s9a1-sdk/node_modules node peri-swarm/scripts/sdk_sessions_e2e.mjs
 //
 // Environment:
@@ -46,7 +46,7 @@
 //
 // Exit code 0 only when every assertion in `assertions` passes. The JSON
 // summary on stdout is the evidence record; no credential is ever printed.
-// Observed gaps (for example `usage` is always null) are recorded under
+// Observed compatibility differences and measurement limits are recorded under
 // `differences` and never asserted as correct.
 
 import crypto from 'node:crypto';
@@ -57,24 +57,24 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  CONTRACT_HEADERS, assertAssistantFinal, assertNoRawGap, assertOfficialItems,
-  assertTerminalTurnIds, assertTurnIdentity, assertTurnStartOrder, check, checks, collectStream,
-  countFrames, differences, eventBelongsToTurn, findOfficial, isGapFrame, isHeartbeat, isItemFrame,
-  isOfficialEvent, isSessionFrame, isTurnFrame, itemText, officialEventTurnId, officialIndex,
-  officialTypes, rawFrameSample, recordDifference, summarizeItems, turnTerminalReached,
+  STUB_URL, TIMEOUT_MS, CONTRACT_HEADERS, rawFrameSample, stubStats, summarizeItems,
+  isSessionFrame, countFrames, officialTypes, findOfficial, officialIndex, collectStream,
   waitForSession,
 } from './sdk_session_events.mjs';
 import {
-  checkRejectedBatch, checkItemPaging, checkCancellationAndTurns,
+  checks, check, differences, recordDifference, assertNoRawGap, assertTurnStartOrder,
+  assertTurnIdentity, assertTerminalTurnIds, assertAssistantFinal, assertOfficialItems,
+  checkRejectedBatch,
 } from './sdk_session_checks.mjs';
+import { checkContinuation } from './sdk_sessions/follow_up.mjs';
+import { checkPagination } from './sdk_sessions/items.mjs';
+import { checkCancellation } from './sdk_sessions/cancel.mjs';
 
 const require = createRequire(import.meta.url);
 
 const BASE_URL = process.env.PERI_SWARM_BASE_URL ?? 'http://127.0.0.1:8080/v1';
 const API_KEY = process.env.PERI_SWARM_API_KEY ?? '';
 const MODEL = process.env.PERI_SWARM_MODEL ?? 'stub-model';
-const STUB_URL = process.env.PERI_MODEL_STUB_URL ?? 'http://127.0.0.1:9496';
-const TIMEOUT_MS = Number(process.env.PERI_E2E_TIMEOUT_MS ?? '180000');
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -82,14 +82,18 @@ function scriptSha256() {
   return crypto.createHash('sha256').update(fs.readFileSync(SCRIPT_PATH)).digest('hex');
 }
 
-function helperHashes() {
-  return Object.fromEntries(['sdk_session_events.mjs', 'sdk_session_checks.mjs'].map((name) => {
+const HELPERS = ['sdk_session_events.mjs', 'sdk_session_checks.mjs'];
+const SCENARIOS = ['follow_up', 'items', 'cancel'].map(name => `sdk_sessions/${name}.mjs`);
+
+function moduleHashes(files) {
+  return Object.fromEntries(files.map(name => {
     const bytes = fs.readFileSync(new URL(name, import.meta.url));
     return [name, crypto.createHash('sha256').update(bytes).digest('hex')];
   }));
 }
 
 function gitParentCommit() {
+  if (!fs.existsSync(path.join(REPO_ROOT, '.git'))) return null;
   try {
     return execFileSync('git', ['rev-parse', 'HEAD'], {
       cwd: REPO_ROOT,
@@ -106,12 +110,6 @@ function sdkVersion() {
   return JSON.parse(raw).version;
 }
 
-async function stubStats(signal) {
-  const response = await fetch(`${STUB_URL}/__stats`, { signal });
-  if (!response.ok) throw new Error(`model stub /__stats returned ${response.status}`);
-  return response.json();
-}
-
 let summary = null;
 
 async function main() {
@@ -123,6 +121,7 @@ async function main() {
   const version = sdkVersion();
   const scriptShaAtStart = scriptSha256();
   const parentCommitAtStart = gitParentCommit();
+  const sourceArchive = !fs.existsSync(path.join(REPO_ROOT, '.git'));
   summary = {
     sdk: { package: 'openai', version },
     baseUrl: BASE_URL,
@@ -133,12 +132,14 @@ async function main() {
     script: {
       path: SCRIPT_PATH,
       sha256AtStart: scriptShaAtStart,
+      helpersAtStart: moduleHashes(HELPERS),
+      modulesAtStart: moduleHashes(SCENARIOS),
       sha256AtEnd: null,
-      helpersAtStart: helperHashes(),
       sha256Stable: null,
     },
     git: {
       parentCommitAtStart,
+      sourceArchive,
       parentCommitAtEnd: null,
       parentCommitStable: null,
     },
@@ -163,7 +164,7 @@ async function main() {
   recordDifference(
     '模型 stub 的失败注入能力',
     { directives: stubAtStart.directives },
-    'stub 没有独立失败开关；未知 [[tool:<name>]] 指令会返回 400，但真实 host 将其折叠为 completed 空 turn（见末尾差异）。取消路径使用 agent.session.input.cancel。',
+    '本用例用 agent.session.input.cancel 验证可控的取消路径，没有注入上游 400。',
   );
 
   const verificationCode = crypto.randomBytes(16).toString('hex');
@@ -181,6 +182,7 @@ async function main() {
       },
       input: initialInput,
       stream: true,
+      stream_options: { include_obfuscation: false },
     },
     { headers: CONTRACT_HEADERS },
   );
@@ -218,6 +220,10 @@ async function main() {
     createdEvent?.type === 'agent.session.created',
     { first: createdEvent, eventTypes: summary.createStream.eventTypes },
   );
+  check('explicitly disabled stream obfuscation', create.events.every((event) => !('obfuscation' in event)));
+  check('local gateway makes no billing claim',
+    createdEvent?.session?.spend_control?.consumed === null
+      && createdEvent.session.spend_control.limit === null);
   const createdSessionId = createdEvent?.session?.id;
   check(
     'agent.session.created carries the session id',
@@ -420,7 +426,7 @@ async function main() {
   recordDifference(
     '会话 usage',
     { session_usage: fetched.usage ?? null },
-    '网关不做 token 记账，官方 AgentSession.usage 恒为 null；这里是记录差异，不是通过断言。',
+    '会话用量按有记录的调用汇总，桩模型不提供可用于结算的账单。',
   );
 
   // Initial items (asc) prove the first answer is in the log. `data` is the
@@ -489,383 +495,34 @@ async function main() {
     items: summarizeItems(initialItems),
   };
 
-  await checkRejectedBatch({
-    client, createdSessionId, summary, stubStats, initialStats, fetched,
-  });
+  await checkRejectedBatch({ client, createdSessionId, summary, initialStats, fetched });
 
   // 4. A fresh SDK client subscribes before posting to the existing session.
   const continuingClient = new OpenAI(clientOptions);
-  const sessionEvents = continuingClient.beta.agents.sessions.events;
-  const streamStarted = performance.now();
-  const inputId = crypto.randomUUID();
-  const expectedFollowUpTurnId = `turn_input_${inputId}`;
-  const stream = await sessionEvents.stream(createdSessionId, { headers: CONTRACT_HEADERS });
-  const streamOpenedAt = performance.now();
-  summary.timings.sseOpenMs = streamOpenedAt - streamStarted;
-  const followUpReader = collectStream(
-    stream,
-    (event) => turnTerminalReached(event, expectedFollowUpTurnId),
-    TIMEOUT_MS,
-  );
-  const postStarted = performance.now();
-  summary.timings.ssePostGapMs = postStarted - streamOpenedAt;
-  const submitFollowUp = () => sessionEvents.create(
-    createdSessionId,
-    {
-      'Idempotency-Key': inputId,
-      events: [{
-        type: 'agent.session.input.message',
-        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: followUp }] }],
-      }],
-    },
-    { headers: CONTRACT_HEADERS },
-  ).asResponse();
-  const acceptedResponse = await submitFollowUp();
-  check('SDK events.create returned HTTP 202', acceptedResponse.status === 202, acceptedResponse.status);
-  const accepted = await acceptedResponse.json();
-  summary.timings.eventsPostMs = performance.now() - postStarted;
-  summary.accepted = accepted;
-  check('events POST accepted the input', accepted?.accepted === true, accepted);
-  check('events POST echoes the input id', accepted?.inputId === inputId, accepted);
-  check('events POST disposition inserted', accepted?.disposition === 'inserted', accepted);
-  check('events POST reports turn mode', accepted?.mode === 'turn', accepted?.mode);
-  check(
-    'events POST receipt advances lastItemSeq by the user item',
-    accepted?.lastItemSeq === fetched.lastItemSeq + 1,
-    { receipt: accepted?.lastItemSeq, before: fetched.lastItemSeq },
-  );
-
-  const followUpRun = await followUpReader;
-  const followUpRawGaps = assertNoRawGap(followUpRun.events, 'follow-up stream (raw)');
-  const followUpEvents = followUpRun.events.filter(
-    (event) => eventBelongsToTurn(event, expectedFollowUpTurnId, accepted.lastItemSeq),
-  );
-  const unexpectedTurnIds = [
-    ...new Set(
-      followUpRun.events
-        .filter(isOfficialEvent)
-        .map(officialEventTurnId)
-        .filter((turnId) => turnId !== null && turnId !== expectedFollowUpTurnId),
-    ),
-  ];
-  summary.timings.sseMs = performance.now() - streamStarted;
-  summary.followUpStream = {
-    rawEventCount: followUpRun.events.length,
-    rawEventTypes: countFrames(followUpRun.events),
-    unexpectedTurnIds,
-    turnEventCount: followUpEvents.length,
-    eventTypes: countFrames(followUpEvents),
-    officialTypes: officialTypes(followUpEvents),
-    outcome: followUpRun.outcome,
-    error: followUpRun.error?.message ?? null,
-  };
-  check('SSE stream reached a terminal official frame', followUpRun.outcome === 'terminal', {
-    outcome: followUpRun.outcome,
-    error: followUpRun.error?.message ?? null,
+  const {
+    sessionEvents, followUpTurnId, sseComplete, followUpTurn, afterFollowUp,
+    followUpRun, followUpRawGaps, replayRun, replayRawGaps,
+  } = await checkContinuation({
+    summary, client, continuingClient, createdSessionId, verificationCode,
+    followUp, fetched, initialStats, initialTurn,
   });
-  check('follow-up stream emitted no error frame', officialIndex(followUpEvents, 'error') === -1);
-  check('follow-up stream emitted no failure frame', officialIndex(followUpEvents, 'agent.session.failed') === -1);
-  summary.followUpStream.rawGapCount = followUpRawGaps.length;
-  summary.followUpStream.rawGapFrames = followUpRawGaps;
-  summary.followUpStream.rawFrameSamples = rawFrameSample(followUpRun.events);
-  check(
-    'follow-up stream observed the submitted turn',
-    followUpEvents.length > 0,
-    { expectedTurnId: expectedFollowUpTurnId, rawEventTypes: summary.followUpStream.rawEventTypes },
-  );
-  check('SDK tail subscription skipped earlier turns', unexpectedTurnIds.length === 0, unexpectedTurnIds);
-
-  assertTurnStartOrder(followUpEvents, 'follow-up stream');
-  const followUpTurnId = assertTurnIdentity(followUpEvents, 'follow-up stream');
-  assertTerminalTurnIds(followUpEvents, followUpTurnId, 'follow-up stream');
-  check(
-    'follow-up turn id derives from the submitted input id',
-    followUpTurnId === expectedFollowUpTurnId,
-    { observed: followUpTurnId, expected: expectedFollowUpTurnId },
-  );
-  const userAddedEvents = followUpEvents.filter(
-    (event) => event?.type === 'agent.session.turn.item.added' && event.item?.role === 'user',
-  );
-  check('follow-up stream carries one user item', userAddedEvents.length === 1, officialTypes(followUpEvents));
-  const [userAdded] = userAddedEvents;
-  check('follow-up user item text is the submitted text', itemText(userAdded?.item) === followUp, {
-    item: itemText(userAdded?.item),
-    submitted: followUp,
+  await checkPagination({
+    summary, client, createdSessionId, verificationCode, initialInput, followUp,
+    createFinal, followUpTurnId, sseComplete, followUpTurn, afterFollowUp,
   });
-  check('follow-up user item shares the turn id', userAdded?.turn_id === followUpTurnId);
-  const followUpFinal = assertAssistantFinal(followUpEvents, 'follow-up stream');
-  check('follow-up recalled the verification code from the first turn', followUpFinal.text === verificationCode, {
-    expected: verificationCode,
-    actual: followUpFinal.text,
-  });
-  const followUpCompleted = findOfficial(followUpEvents, 'agent.session.turn.completed');
-  check(
-    'follow-up stream reports a completed turn',
-    followUpCompleted?.turn?.status === 'completed',
-    followUpCompleted?.turn,
-  );
-  const followUpIdle = findOfficial(followUpEvents, 'agent.session.idle');
-  check('follow-up stream ends with agent.session.idle', Boolean(followUpIdle), officialTypes(followUpEvents));
-  check('follow-up idle session id matches', followUpIdle?.session?.id === createdSessionId);
-  check('follow-up idle status is idle', followUpIdle?.session?.status === 'idle', followUpIdle?.session?.status);
-
-  const sseItems = followUpEvents.filter(isItemFrame);
-  const sseTurns = followUpEvents.filter(isTurnFrame);
-  const sseOther = followUpEvents.filter(
-    (event) => !isItemFrame(event) && !isTurnFrame(event) && !isOfficialEvent(event),
-  );
-  summary.sse = {
-    eventCount: followUpEvents.length,
-    turnStates: sseTurns.map((event) => event.state),
-    seqs: sseItems.map((item) => item.seq),
-    items: summarizeItems(sseItems),
-    other: sseOther.map((event) => {
-      if (event?.fromSeq !== undefined) return { gap: event };
-      if (isHeartbeat(event)) return { heartbeat: event };
-      if (isSessionFrame(event)) return { session: { id: event.logicalId, created: event.created } };
-      return { unknown: event };
-    }),
-  };
-
-  check(
-    'SSE reported the gateway turn started and completed',
-    sseTurns.length === 2
-      && sseTurns[0]?.state === 'started'
-      && sseTurns[1]?.state === 'completed',
-    sseTurns,
-  );
-  check(
-    'SSE turn events share one request id',
-    typeof sseTurns[0]?.requestId === 'string'
-      && typeof sseTurns[1]?.requestId === 'string'
-      && sseTurns[0].requestId === sseTurns[1].requestId,
-    sseTurns,
-  );
-  check(
-    'SSE item seq starts at the accepted user item',
-    typeof sseItems[0]?.seq === 'number'
-      && typeof accepted.lastItemSeq === 'number'
-      && sseItems[0].seq === accepted.lastItemSeq,
-    { first: sseItems[0]?.seq, receipt: accepted.lastItemSeq },
-  );
-  for (let index = 1; index < sseItems.length; index += 1) {
-    if (sseItems[index].seq !== sseItems[index - 1].seq + 1) {
-      check('SSE item seq is contiguous', false, {
-        previous: sseItems[index - 1].seq,
-        current: sseItems[index].seq,
-      });
-    }
-  }
-  // 实时 delta 没有持久游标；只有 item 行参与 seq 和回放比较。
-  const sseDeltas = followUpEvents.filter((event) => event?.type === 'agent.session.turn.output_text.delta');
-  const sseComplete = sseItems.find((item) => item.kind === 'message' && item.payload?.complete === true);
-  const sseDeltaText = sseDeltas.map((event) => event.delta).join('');
-  summary.sse.textDeltaCount = sseDeltas.length;
-  check('SSE streamed at least two text deltas', sseDeltas.length >= 2, sseDeltas.length);
-  check('SSE ended with a complete message', Boolean(sseComplete), summarizeItems(sseItems));
-  check('SSE deltas concatenate to the complete text', sseDeltaText === sseComplete?.payload?.text, {
-    delta: sseDeltaText,
-    complete: sseComplete?.payload?.text,
-  });
-  check(
-    'SSE deltas and the complete item share one item id',
-    sseDeltas.every((event) => event.item_id === sseComplete?.itemId && event.turn_id === followUpTurnId),
-    { complete: sseComplete?.itemId, deltas: sseDeltas.map((event) => event.item_id) },
-  );
-  check(
-    'assistant item.done id matches the gateway complete item',
-    typeof followUpFinal.item?.id === 'string'
-      && typeof sseComplete?.itemId === 'string'
-      && followUpFinal.item.id === sseComplete.itemId,
-    { official: followUpFinal.item?.id, gateway: sseComplete?.itemId },
-  );
-  check(
-    'assistant item.done seq matches the gateway complete row',
-    followUpFinal.event?.event_id === `evt_item_${sseComplete?.seq}_done`,
-    { event_id: followUpFinal.event?.event_id, seq: sseComplete?.seq },
-  );
-  check(
-    'assistant item.done text matches the gateway complete text',
-    followUpFinal.text === sseComplete?.payload?.text,
-    { official: followUpFinal.text, gateway: sseComplete?.payload?.text },
-  );
-
-  const finalStats = await stubStats();
-  const newModelCalls = finalStats.turns.filter((turn) => turn.n > initialTurn.n);
-  check(
-    'model stub received exactly one follow-up call',
-    finalStats.mainCalls === initialStats.mainCalls + 1
-      && newModelCalls.length === 1
-      && newModelCalls[0].kind === 'final'
-      && newModelCalls[0].lastUserText === followUp,
-    newModelCalls,
-  );
-  const [followUpTurn] = newModelCalls;
-  check('SSE complete text equals the stub reply', sseComplete?.payload?.text === followUpTurn.reply, {
-    item: sseComplete?.payload?.text,
-    stub: followUpTurn.reply,
-  });
-  summary.modelStub = {
-    mainCalls: finalStats.mainCalls,
-    helperCalls: finalStats.helperCalls,
-    otherCalls: finalStats.otherCalls,
-    turns: finalStats.turns,
-  };
-  recordDifference(
-    'turn 用量',
-    {
-      item_done_usage: followUpFinal.event?.usage ?? null,
-      turn_completed_usage: followUpCompleted?.usage ?? null,
-      turn_usage: followUpCompleted?.turn?.usage ?? null,
-    },
-    '网关不做 token 记账，官方 turn 的 usage 恒为 null；这里是记录差异。',
-  );
-  recordDifference(
-    'item.added.output_index',
-    { output_index: userAdded?.output_index ?? null },
-    '当前只有 turn.item.done 携带 output_index；item.added 仍为 null。',
-  );
-  recordDifference(
-    '官方文本 delta 帧',
-    { officialTypes: officialTypes(followUpEvents) },
-    '回放为单条全文 delta，实时为逐 chunk delta；实时与回放 delta 的 event_id 不保证一致。',
-  );
-
-  const afterFollowUpWait = await waitForSession(
-    client,
-    createdSessionId,
-    (session) => session.state === 'idle' && session.status === 'idle',
-  );
-  const afterFollowUp = afterFollowUpWait.session;
-  summary.afterFollowUp = {
-    state: afterFollowUp.state,
-    status: afterFollowUp.status,
-    statusSettleMs: afterFollowUpWait.settleMs,
-    lastItemSeq: afterFollowUp.lastItemSeq,
-    rootSessionId: afterFollowUp.rootSessionId,
-    created_at: afterFollowUp.created_at,
-    last_active_at: afterFollowUp.last_active_at,
-  };
-  check('follow-up status settles to idle', afterFollowUpWait.settleMs !== null, afterFollowUpWait.observed);
-  check('follow-up turn left the session idle', afterFollowUp.state === 'idle', afterFollowUp.state);
-  check('follow-up status is idle', afterFollowUp.status === 'idle', afterFollowUp.status);
-  check(
-    'follow-up advanced lastItemSeq to the SSE tail',
-    typeof afterFollowUp.lastItemSeq === 'number'
-      && typeof sseItems[sseItems.length - 1]?.seq === 'number'
-      && afterFollowUp.lastItemSeq === sseItems[sseItems.length - 1].seq,
-    { session: afterFollowUp.lastItemSeq, sse: sseItems[sseItems.length - 1]?.seq },
-  );
-  check('same session across every call', afterFollowUp.id === createdSessionId);
-  check('follow-up kept the root session id', afterFollowUp.rootSessionId === fetched.rootSessionId, {
-    before: fetched.rootSessionId,
-    after: afterFollowUp.rootSessionId,
-  });
-  check(
-    'follow-up advanced last_active_at',
-    afterFollowUp.last_active_at >= fetched.last_active_at,
-    { before: fetched.last_active_at, after: afterFollowUp.last_active_at },
-  );
-
-  // Resume from the live user item's seq, as a client that missed the answer would.
-  const checkpoint = sseItems[0].seq;
-  const replayStream = await sessionEvents.stream(createdSessionId, {
-    headers: { ...CONTRACT_HEADERS, 'Last-Event-ID': String(checkpoint) },
-  });
-  const replayRun = await collectStream(
-    replayStream,
-    (event) => turnTerminalReached(event, followUpTurnId) || isGapFrame(event),
-    TIMEOUT_MS,
-  );
-  const replayRawGaps = assertNoRawGap(replayRun.events, 'reconnect stream (raw)');
-  const replayItems = replayRun.events.filter(isItemFrame);
-  const replayDeltas = replayRun.events.filter((event) => event?.type === 'agent.session.turn.output_text.delta');
-  const remainingItems = sseItems.slice(1);
-  summary.reconnect = {
-    lastEventId: checkpoint,
-    outcome: replayRun.outcome,
-    rawEventTypes: countFrames(replayRun.events),
-    itemSeqs: replayItems.map((item) => item.seq),
-  };
-  check('SDK reconnect reached the follow-up terminal', replayRun.outcome === 'terminal', {
-    ...summary.reconnect,
-    error: replayRun.error?.message,
-  });
-  check(
-    'SDK reconnect replayed exactly the rows after the checkpoint',
-    isDeepStrictEqual(replayItems, remainingItems),
-    { replayed: summarizeItems(replayItems), expected: summarizeItems(remainingItems) },
-  );
-  assertTerminalTurnIds(replayRun.events, followUpTurnId, 'reconnect stream');
-  check(
-    'SDK reconnect replayed exactly one full-text delta',
-    replayDeltas.length === 1
-      && replayDeltas[0].turn_id === followUpTurnId
-      && replayDeltas[0].item_id === sseComplete?.itemId
-      && replayDeltas[0].delta === sseComplete?.payload?.text,
-    replayDeltas,
-  );
-  const replayFinal = assertAssistantFinal(replayRun.events, 'reconnect stream');
-  check(
-    'SDK reconnect replayed the same assistant item and answer',
-    replayFinal.event.turn_id === followUpTurnId
-      && replayFinal.event.event_id === followUpFinal.event.event_id
-      && replayFinal.item.id === followUpFinal.item.id
-      && replayFinal.text === verificationCode,
-    replayFinal,
-  );
-  check(
-    'SDK reconnect reached idle for the same session',
-    findOfficial(replayRun.events, 'agent.session.idle')?.session?.id === createdSessionId,
-    officialTypes(replayRun.events),
-  );
-
-  const retriedResponse = await submitFollowUp();
-  check('repeated SDK events.create returned HTTP 202', retriedResponse.status === 202, retriedResponse.status);
-  const retried = await retriedResponse.json();
-  summary.retried = retried;
-  check(
-    'repeated SDK events.create preserved the receipt and the item cursor',
-    retried?.accepted === true
-      && retried.inputId === inputId
-      && retried.disposition === 'existing'
-      && retried.lastItemSeq === afterFollowUp.lastItemSeq,
-    retried,
-  );
-  const afterRetry = await continuingClient.beta.agents.sessions.retrieve(createdSessionId, {
-    headers: CONTRACT_HEADERS,
-  });
-  check(
-    'repeated SDK events.create left the session idle and history unchanged',
-    afterRetry.status === 'idle' && afterRetry.lastItemSeq === afterFollowUp.lastItemSeq,
-    { status: afterRetry.status, lastItemSeq: afterRetry.lastItemSeq },
-  );
-  const statsAfterRetry = await stubStats();
-  check(
-    'SDK reconnect and repeated events.create started no additional model call',
-    statsAfterRetry.mainCalls === finalStats.mainCalls,
-    { before: finalStats.mainCalls, after: statsAfterRetry.mainCalls },
-  );
-
-  await checkItemPaging({
-    client, createdSessionId, afterFollowUp, summary, followUpTurn, initialInput, createFinal,
-    followUp, followUpTurnId, verificationCode, sseComplete,
-  });
-
-  const { cancelled, cancelRawGaps } = await checkCancellationAndTurns({
-    client, createdSessionId, afterFollowUp, TIMEOUT_MS, stubStats, sessionEvents, summary,
-    createTurnId, followUpTurnId,
+  const { cancelled, cancelRawGaps } = await checkCancellation({
+    summary, client, sessionEvents, createdSessionId, createTurnId, followUpTurnId, afterFollowUp,
   });
 
   // Evidence chain: the same script blob and git HEAD must hold across the run.
+  summary.script.helpersAtEnd = moduleHashes(HELPERS);
+  summary.script.modulesAtEnd = moduleHashes(SCENARIOS);
+  check('session helpers are unchanged during the run',
+    isDeepStrictEqual(summary.script.helpersAtStart, summary.script.helpersAtEnd));
+  check('SDK driver modules are unchanged during the run',
+    isDeepStrictEqual(summary.script.modulesAtStart, summary.script.modulesAtEnd));
   summary.script.sha256AtEnd = scriptSha256();
   summary.script.sha256Stable = summary.script.sha256AtEnd === summary.script.sha256AtStart;
-  summary.script.helpersAtEnd = helperHashes();
-  check('session helpers are unchanged during the run',
-    isDeepStrictEqual(summary.script.helpersAtStart, summary.script.helpersAtEnd), {
-      start: summary.script.helpersAtStart,
-      end: summary.script.helpersAtEnd,
-    });
   summary.git.parentCommitAtEnd = gitParentCommit();
   summary.git.parentCommitStable = typeof summary.git.parentCommitAtStart === 'string'
     && summary.git.parentCommitAtStart.length > 0
@@ -874,10 +531,16 @@ async function main() {
     start: summary.script.sha256AtStart,
     end: summary.script.sha256AtEnd,
   });
-  check('git parent commit is available and unchanged during the run', summary.git.parentCommitStable, {
-    start: summary.git.parentCommitAtStart,
-    end: summary.git.parentCommitAtEnd,
-  });
+  if (sourceArchive) {
+    summary.git.parentCommitStable = null;
+    check('archive run stayed independent of Git metadata',
+      !fs.existsSync(path.join(REPO_ROOT, '.git')));
+  } else {
+    check('git parent commit is available and unchanged during the run', summary.git.parentCommitStable, {
+      start: summary.git.parentCommitAtStart,
+      end: summary.git.parentCommitAtEnd,
+    });
+  }
 
   summary.ok = true;
   summary.exitCode = 0;

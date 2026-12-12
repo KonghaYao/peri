@@ -301,3 +301,147 @@ async fn usage_observations_touch_only_usage_json() {
     store.close().await.expect("close");
     fixture.close().await;
 }
+
+/// Independent connections race the same immutable input key, its disposition
+/// and finally the actual turn claim. The winning value may vary on each run.
+async fn receipt_race(first: &dyn SwarmStore, second: &dyn SwarmStore) {
+    use crate::domain::InputState;
+    use crate::store::InputPut;
+
+    first
+        .swarm_upsert_session(session("race", "/workspace"))
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(
+        first.swarm_put_input(input("race", "key", "left")),
+        second.swarm_put_input(input("race", "key", "right")),
+    );
+    let existing = match (a.unwrap(), b.unwrap()) {
+        (InputPut::Inserted, InputPut::Existing(row)) => {
+            assert_eq!(row.fingerprint, "left");
+            row
+        }
+        (InputPut::Existing(row), InputPut::Inserted) => {
+            assert_eq!(row.fingerprint, "right");
+            row
+        }
+        pair => panic!("expected one winning receipt, got {pair:?}"),
+    };
+    let (ack, fail) = tokio::join!(
+        first.swarm_set_input_state("race", "key", InputState::HandedOff),
+        second.swarm_set_input_state("race", "key", InputState::Failed)
+    );
+    let ack = ack.unwrap();
+    assert_ne!(ack, fail.unwrap(), "one settlement wins");
+    let expected = if ack {
+        InputState::HandedOff
+    } else {
+        InputState::Failed
+    };
+    assert!(first
+        .swarm_set_input_state("race", "key", expected)
+        .await
+        .unwrap());
+    assert!(!second
+        .swarm_set_input_state("race", "key", InputState::Accepted)
+        .await
+        .unwrap());
+    let current = second
+        .swarm_get_input("race", "key")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.state, expected);
+    assert_eq!(current.fingerprint, existing.fingerprint);
+    assert_eq!(current.created_at, existing.created_at);
+}
+
+async fn turn_race(first: &dyn SwarmStore, second: &dyn SwarmStore) {
+    first
+        .swarm_upsert_session(session("race", "/workspace"))
+        .await
+        .unwrap();
+    first
+        .swarm_reserve_turn(turn("race", "t", TurnStatus::Queued, 10))
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(
+        first.swarm_claim_turn("race", "t", 11),
+        second.swarm_claim_turn("race", "t", 12),
+    );
+    assert!(matches!(
+        (a.unwrap(), b.unwrap()),
+        (TurnClaim::Claimed, TurnClaim::AlreadyRunning)
+            | (TurnClaim::AlreadyRunning, TurnClaim::Claimed)
+    ));
+    assert!(matches!(
+        first
+            .swarm_upsert_turn(turn("race", "t", TurnStatus::Queued, 13))
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        first
+            .swarm_close_open_turns("race", TurnStatus::Queued, 13, None)
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        second
+            .swarm_close_open_turns("race", TurnStatus::Failed, 14, None)
+            .await
+            .unwrap(),
+        1
+    );
+    for late in [
+        TurnStatus::Queued,
+        TurnStatus::InProgress,
+        TurnStatus::Waiting,
+    ] {
+        assert!(matches!(
+            first.swarm_upsert_turn(turn("race", "t", late, 15)).await,
+            Err(StoreError::Conflict(_))
+        ));
+    }
+    assert!(!second.swarm_has_open_turn("race").await.unwrap());
+    assert_eq!(
+        first.swarm_claim_turn("race", "t", 16).await.unwrap(),
+        TurnClaim::Finished(TurnStatus::Failed)
+    );
+}
+
+#[tokio::test]
+async fn memory_receipt_race_is_monotonic() {
+    let store = crate::store::MemorySwarmStore::new();
+    receipt_race(&store, &store).await;
+}
+
+#[tokio::test]
+async fn memory_turn_race_cannot_reopen_a_terminal_row() {
+    let store = crate::store::MemorySwarmStore::new();
+    turn_race(&store, &store).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn postgres_two_pools_receipt_race_is_monotonic() {
+    let fixture = TestSchema::create_required().await;
+    let a = fixture.store().await;
+    let b = fixture.store().await;
+    receipt_race(&a, &b).await;
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn postgres_two_pools_turn_race_cannot_reopen_a_terminal_row() {
+    let fixture = TestSchema::create_required().await;
+    let a = fixture.store().await;
+    let b = fixture.store().await;
+    turn_race(&a, &b).await;
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+    fixture.close().await;
+}

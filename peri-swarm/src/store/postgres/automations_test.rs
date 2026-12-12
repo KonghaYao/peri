@@ -629,3 +629,6 @@ async fn an_update_from_a_stale_read_conflicts_without_changing_the_row() {
     );
     close(fixture, store).await;
 }
+
+#[path = "automation_races_test.rs"]
+mod races;

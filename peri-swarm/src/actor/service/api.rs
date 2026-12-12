@@ -13,9 +13,7 @@ impl SessionCommands for AcpSwarmService {
         &self,
         command: CreateSessionCommand,
     ) -> Result<CreateSessionResult, SwarmError> {
-        self.ensure_key(command.logical_id.as_str())?;
-        self.activate().await?;
-        self.create_session_command(command).await
+        self.create_session_command(command, None).await
     }
 
     async fn get_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
@@ -53,6 +51,7 @@ impl SessionCommands for AcpSwarmService {
         self.ensure_key(logical_id.as_str())?;
         self.activate().await?;
         let _structure = self.structure.lock().await;
+        self.confirm_pending_stop(logical_id).await?;
         // #732: settle a stale open turn this process cannot own before the
         // resume-required gate; a failure that only lost its terminal write must
         // not block updates forever. A live turn is untouched (the slot check
@@ -119,6 +118,13 @@ impl SessionCommands for AcpSwarmService {
             // subscribers follow the replacement unless the next attach fails
             // or the session is removed (S3 gap semantics).
             if let Some(shutdown) = self.shutdown_for_replacement(logical_id).await {
+                if let Some(reason) =
+                    super::retirement::first_incomplete_report(std::slice::from_ref(&shutdown))
+                {
+                    return Err(super::retirement::stop_unconfirmed_error(
+                        logical_id, None, reason,
+                    ));
+                }
                 tracing::info!(
                     logical_id = logical_id.as_str(),
                     report = shutdown.report,
@@ -137,6 +143,7 @@ impl SessionCommands for AcpSwarmService {
         self.ensure_key(logical_id.as_str())?;
         self.activate().await?;
         let _structure = self.structure.lock().await;
+        self.confirm_pending_stop(logical_id).await?;
         // Same stale-turn reconciliation as `update_session` (#732).
         self.reconcile_ownerless_turns(logical_id).await?;
         let row = self.require_row(logical_id).await?;
@@ -612,24 +619,41 @@ impl AcpSwarmService {
             .as_ref()
             .filter(|_| cancel)
             .map(|slot| slot.request_id.clone());
-        // 取消下发会重新取准入锁；普通用户输入则要持锁到 user item 占住待运行的 turn。
+        // A queued cancellation is decided under the same admission guard that
+        // observed the slot. Dropping it and cancelling "whatever is current"
+        // could let a later turn become the target.
+        if cancel {
+            if let Some(runtime) = &runtime {
+                if let Some(outcome) = Self::existing_input(
+                    store,
+                    logical_id,
+                    &submission,
+                    &fingerprint,
+                    &self.inflight_commits,
+                )
+                .await?
+                {
+                    drop(admission.take());
+                    self.redeliver_cancel(logical_id, &submission.input_id)
+                        .await?;
+                    return Ok(outcome);
+                }
+                if let Some(target) = cancel_target.as_deref() {
+                    drop(admission.take());
+                    self.cancel_turn(logical_id, Some(target))
+                        .await
+                        .map_err(cancel_delivery_failure)?;
+                } else if let Some(turn_id) = runtime.log.accepted_turn_id() {
+                    runtime
+                        .log
+                        .cancel_unstarted_turn(&turn_id)
+                        .await
+                        .map_err(cancel_delivery_failure)?;
+                }
+            }
+        }
         if submission.kind != InputKind::User {
             drop(admission.take());
-        }
-
-        // 取消先下发、后写收据：未送达的取消不能留下“已受理”的持久事实，
-        // 否则同键重试会命中收据，再也不会发第二次 `session/cancel`。
-        if let Some(target) = cancel_target.as_deref() {
-            self.cancel_turn(logical_id, Some(target))
-                .await
-                .map_err(cancel_delivery_failure)?;
-        } else if cancel && runtime.is_some() {
-            // No running slot: the accepted-but-unstarted turn is the target.
-            // `cancel_turn(None)` closes its queued reservation as cancelled so
-            // the runner's `claim_turn` exits without prompting.
-            self.cancel_turn(logical_id, None)
-                .await
-                .map_err(cancel_delivery_failure)?;
         }
 
         let vault = runtime

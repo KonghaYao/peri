@@ -101,6 +101,64 @@ async fn a_failed_reservation_replays_as_503_and_a_new_key_runs_once() {
         .expect("a new key is accepted");
     assert_eq!(accepted.disposition, Disposition::Inserted);
     let new_turn = fresh_turn;
+    complete_queued_prompt(&fixture).await;
+    assert_eq!(
+        fixture
+            .service
+            .get_turn(&id, &new_turn)
+            .await
+            .unwrap()
+            .status,
+        "completed"
+    );
+    assert!(
+        fixture
+            .store
+            .swarm_get_turn(LOGICAL_ID, &failed_turn)
+            .await
+            .unwrap()
+            .is_none(),
+        "the failed key never runs"
+    );
+}
+
+#[tokio::test]
+async fn failed_queued_cancellation_cannot_acknowledge_an_executable_turn() {
+    let f = fixture(false).await;
+    let id = logical_id();
+    let mut user = steer_submission("before-cancel", "hello");
+    user.mode = InputMode::Turn;
+    f.service.accept_input(&id, user).await.unwrap();
+    let mut cancel = steer_submission("cancel-retry", "cancel");
+    cancel.kind = InputKind::Control;
+    cancel.mode = InputMode::Turn;
+    f.store.fail_next_terminal_writes(1);
+    f.service
+        .accept_input(&id, cancel.clone())
+        .await
+        .expect_err("the durable cancellation failed");
+    assert!(f.log.has_open_turn());
+    assert!(f
+        .store
+        .swarm_get_input(LOGICAL_ID, &cancel.input_id)
+        .await
+        .unwrap()
+        .is_none());
+    f.service.accept_input(&id, cancel).await.unwrap();
+    assert!(!f.log.has_open_turn());
+    f.handoff.run_next().await.unwrap().unwrap();
+    assert_no_host_request(&f.server);
+    let turn_id = crate::domain::turn_id_for_input("before-cancel");
+    let turn = f
+        .store
+        .swarm_get_turn(LOGICAL_ID, &turn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.status, crate::domain::TurnStatus::Cancelled);
+}
+
+async fn complete_queued_prompt(fixture: &Fixture) {
     assert_eq!(fixture.handoff.pending(), 1);
     let handoff = Arc::clone(&fixture.handoff);
     let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
@@ -125,22 +183,70 @@ async fn a_failed_reservation_replays_as_503_and_a_new_key_runs_once() {
         .await;
     running.await.unwrap().unwrap();
     assert_no_host_request(&fixture.server);
+    assert_eq!(fixture.handoff.pending(), 0);
+}
+
+#[tokio::test]
+async fn lost_reservation_reply_still_executes_once_and_releases_the_turn() {
+    let f = fixture(false).await;
+    let id = logical_id();
+    let mut input = steer_submission("lost-reply", "run once");
+    input.mode = InputMode::Turn;
+    let turn_id = crate::domain::turn_id_for_input(&input.input_id);
+    f.store.lose_next_reservation_reply();
+    let accepted = f.service.accept_input(&id, input.clone()).await.unwrap();
+    assert_eq!(accepted.disposition, Disposition::Inserted);
+    assert_written(&f.store, &input).await;
+    let replay = f.service.accept_input(&id, input.clone()).await.unwrap();
+    assert_eq!(replay.disposition, Disposition::Existing);
+    complete_queued_prompt(&f).await;
+    assert!(!f.log.has_open_turn());
     assert_eq!(
-        fixture
-            .service
-            .get_turn(&id, &new_turn)
-            .await
-            .unwrap()
-            .status,
+        f.service.get_turn(&id, &turn_id).await.unwrap().status,
         "completed"
     );
-    assert!(
-        fixture
-            .store
-            .swarm_get_turn(LOGICAL_ID, &failed_turn)
+    assert_eq!(
+        f.store
+            .swarm_get_input(LOGICAL_ID, &input.input_id)
             .await
             .unwrap()
-            .is_none(),
-        "the failed key never runs"
+            .unwrap()
+            .state,
+        InputState::HandedOff
     );
+    let mut next = steer_submission("after-lost-reply", "next input");
+    next.mode = InputMode::Turn;
+    assert_eq!(
+        f.service.accept_input(&id, next).await.unwrap().disposition,
+        Disposition::Inserted
+    );
+}
+
+#[tokio::test]
+async fn existing_terminal_drops_only_the_local_pending_turn() {
+    let f = fixture(false).await;
+    let mut input = steer_submission("already-done", "do not prompt again");
+    input.mode = InputMode::Turn;
+    let previous = crate::store::SwarmTurnRow {
+        logical_id: LOGICAL_ID.to_owned(),
+        turn_id: crate::domain::turn_id_for_input(&input.input_id),
+        status: crate::domain::TurnStatus::Completed,
+        created_at: 1,
+        started_at: Some(2),
+        completed_at: Some(3),
+        error: None,
+        usage: None,
+        subagent_id: None,
+    };
+    f.store.swarm_upsert_turn(previous.clone()).await.unwrap();
+    f.service.accept_input(&logical_id(), input).await.unwrap();
+    assert!(!f.log.has_open_turn());
+    assert_eq!(f.handoff.pending(), 0);
+    assert_no_host_request(&f.server);
+    let stored = f
+        .store
+        .swarm_get_turn(LOGICAL_ID, &previous.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(previous));
 }

@@ -30,6 +30,20 @@ use crate::actor::vault_mount::{VaultHostEntry, VaultRun};
 use crate::domain::escalation_servers;
 
 impl AcpChild {
+    /// Only the Peri session store can distinguish a dead synchronous prompt
+    /// from durable EnsureProcessing work. Settle it before closing the Swarm
+    /// turn, so a crash between databases can safely repeat the operation.
+    pub(crate) async fn settle_lost_root(
+        resources: &dyn peri_acp_types::session_resources::SessionResources,
+        root_id: &peri_acp_types::thread::ThreadId,
+    ) -> Result<(), ChildError> {
+        resources
+            .settle_work_state_after_turn(root_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| ChildError::Local(format!("settle interrupted root: {error}")))
+    }
+
     #[cfg(unix)]
     pub(crate) async fn open_vault(
         config: ChildConfig,
@@ -113,12 +127,7 @@ impl AcpChild {
             // transaction preserves stopped and pending EnsureProcessing MQ
             // work, including a result which arrives concurrently.
             let settlement = async {
-                session_resources
-                    .settle_work_state_after_turn(&config.root_session_id)
-                    .await
-                    .map_err(|error| {
-                        ChildError::Local(format!("settle interrupted root: {error}"))
-                    })?;
+                Self::settle_lost_root(session_resources.as_ref(), &config.root_session_id).await?;
                 log.settle_interrupted_turn().await.map_err(|error| {
                     ChildError::Local(format!("persist interrupted turn: {error}"))
                 })
@@ -310,7 +319,7 @@ impl AcpChild {
             .map_err(ChildError::rpc)
     }
 
-    async fn root_is_absent(&self, root: &String) -> bool {
+    async fn root_is_absent(&self, root: &peri_acp_types::thread::ThreadId) -> bool {
         let Some(resources) = &self.session_resources else {
             return false;
         };

@@ -5,7 +5,9 @@ use peri_resources::{
     RemoteWorkspaceEnvironment, Resources, SessionStorePoolPolicy, SessionStoreShutdownOwner,
 };
 
-use super::{vaults, BootstrapConfig, BootstrapError};
+use super::{vaults, BootstrapConfig, BootstrapError, STATE_STORE_ENV};
+use crate::config::ConfigError;
+use crate::store::process_lock::distinct_databases;
 use crate::store::SwarmStateStore;
 
 /// The two remote stores one process owns: the session facade with its single
@@ -28,6 +30,16 @@ impl Stores {
             config.workspace_root.clone(),
         )
         .map_err(|error| BootstrapError::Environment(error.to_string()))?;
+        if !distinct_databases(&config.session_store_locator, &config.state_store_locator)
+            .await
+            .map_err(BootstrapError::StoreIsolation)?
+        {
+            return Err(ConfigError::invalid(
+                STATE_STORE_ENV,
+                "both connections resolve to the same database; provision a dedicated PostgreSQL database for the Swarm state store",
+            )
+            .into());
+        }
         tracing::info!(
             bind = %config.bind_addr,
             engine = %config.store_engine,
@@ -58,23 +70,13 @@ impl Stores {
         }
     }
 
-    /// Close in reverse order: the session facade first, then the state store.
-    /// The state close still runs when the session close fails, and a startup
+    /// Close in reverse order: state store then the session facade.
+    /// The session close still runs if state closure fails. A startup
     /// error (the reason this process is stopping) outranks both close errors.
     pub(super) async fn close(
         self,
         outcome: Result<(), BootstrapError>,
     ) -> Result<(), BootstrapError> {
-        let session_result = match self.session.shutdown().await {
-            Ok(()) => {
-                tracing::info!("remote Peri session store closed");
-                Ok(())
-            }
-            Err(error) => {
-                tracing::error!(error = %error, "remote Peri session store close failed");
-                Err(BootstrapError::StoreClose(error.to_string()))
-            }
-        };
         let state_result = match self.state.close().await {
             Ok(()) => {
                 tracing::info!("swarm state store closed");
@@ -85,6 +87,16 @@ impl Stores {
                 Err(BootstrapError::StateStoreClose(error.to_string()))
             }
         };
-        outcome.and(session_result).and(state_result)
+        let session_result = match self.session.shutdown().await {
+            Ok(()) => {
+                tracing::info!("remote Peri session store closed");
+                Ok(())
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "remote Peri session store close failed");
+                Err(BootstrapError::StoreClose(error.to_string()))
+            }
+        };
+        outcome.and(state_result).and(session_result)
     }
 }

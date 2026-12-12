@@ -355,7 +355,7 @@ async fn events_stream_replays_after_the_cursor() {
 }
 
 #[tokio::test]
-async fn include_obfuscation_is_accepted_and_ignored() {
+async fn include_obfuscation_changes_only_official_padding() {
     let harness = harness(60_000);
     create_session(&harness).await;
     submit(&harness, "first").await;
@@ -376,7 +376,21 @@ async fn include_obfuscation_is_accepted_and_ignored() {
         assert_eq!(response.status(), StatusCode::OK);
         read_complete(response.into_body(), "event: agent.session.idle").await
     };
-    let baseline_frames = frames(&baseline);
+    let strip_padding = |text: &str, enabled: bool| {
+        let mut values = frames(text);
+        for (kind, body) in &mut values {
+            let padding = body.as_object_mut().unwrap().remove("obfuscation");
+            if enabled && kind.starts_with("agent.session.") {
+                let padding = padding.as_ref().and_then(Value::as_str).expect("padding");
+                assert!((1..=32).contains(&padding.len()));
+                assert!(padding.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+            } else {
+                assert!(padding.is_none(), "{kind}");
+            }
+        }
+        values
+    };
+    let baseline_frames = strip_padding(&baseline, true);
     assert!(!baseline_frames.is_empty(), "{baseline}");
 
     for flag in ["false", "true"] {
@@ -395,9 +409,9 @@ async fn include_obfuscation_is_accepted_and_ignored() {
         );
         let text = read_complete(response.into_body(), "event: agent.session.idle").await;
         assert_eq!(
-            frames(&text),
+            strip_padding(&text, flag == "true"),
             baseline_frames,
-            "the gateway emits no padding, so `{flag}` changes nothing: {text}"
+            "padding must not change replayed event identities or content"
         );
     }
 }

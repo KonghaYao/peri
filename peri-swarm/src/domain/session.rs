@@ -350,6 +350,14 @@ pub struct SandboxView {
     pub workspace_path: Option<String>,
 }
 
+/// Official spending projection. Without a billing authority, the only
+/// supported configuration is unlimited and recorded spend is unknown.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SpendControl {
+    pub consumed: Option<u64>,
+    pub limit: Option<u64>,
+}
+
 /// Response body for `GET /sessions/{logicalId}` and the `session` SSE event.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -391,6 +399,8 @@ pub struct SessionView {
     /// `sessions.list` (which does not scan turns).
     #[serde(default)]
     pub usage: Option<Value>,
+    #[serde(rename = "spend_control", default)]
+    pub spend_control: SpendControl,
     /// Official `AgentSession.error`; `null` while the session is not failed.
     #[serde(default)]
     pub error: Option<String>,

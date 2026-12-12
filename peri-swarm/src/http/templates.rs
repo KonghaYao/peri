@@ -5,9 +5,10 @@
 //! `422`. `environments.create` still rejects any `environment_template_id`
 //! (`plan §4.3`); this module never applies a template.
 
+use super::error::Path;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;

@@ -1,4 +1,4 @@
-//! Process entry for the Swarm gateway (S6b/S6c1a).
+//! Process assembly and configuration for the Swarm gateway.
 //!
 //! One process owns **two** PostgreSQL databases:
 //!
@@ -12,20 +12,14 @@
 //!    different databases (the same instance is fine); a failure to open either
 //!    one stops the process instead of reusing the other.
 //!
-//! The installed [`StaticDeployment`] carries the Swarm state store and the
-//! deployment's session-store business handle, so the gateway and every actor
-//! read and write Swarm facts there and every ACP child shares one session
-//! store facade and PostgreSQL pool. The process holds the only close right;
-//! children never close the shared store.
+//! A transaction-scoped advisory lock probe verifies database isolation
+//! before schema initialization. Each process owns both pools and the sole
+//! session-store close right. Executors reuse those handles across sessions.
 //!
-//! 3. the **Rivet registry** that serves [`crate::actor::SwarmActor`] and the
-//!    **axum gateway** ([`crate::http::build_router`]). Both run on one shared
-//!    [`CancellationToken`]; either failing stops the process with a
-//!    diagnosable error.
-//!
-//! This stage does not require a contactable database or a real model: the entry
-//! must fail visibly when either remote configuration is missing, and every
-//! actor child shares the deployment's remote session-store handle.
+//! Mini settles previous turns under exclusive process ownership. Cluster
+//! starts a supervised registry and verifies a read-only directory lookup.
+//! Only then can the gateway serve or the scheduler claim work. Shutdown
+//! stops ingress and subscriptions before closing session hosts and pools.
 //!
 //! `--mini` and the Cluster entry share the `launch` runner; mode-specific
 //! services, tasks, startup settlement and host stop are assembled in `modes`.
@@ -89,11 +83,13 @@ use crate::sandbox::SandboxClientConfig;
 pub(crate) mod vaults;
 pub use vaults::{vault_drain_from_env, vault_rekey_from_env};
 pub mod cli;
+#[cfg(feature = "rivet")]
+mod engine;
+mod ingress;
 mod launch;
 mod maintenance;
 mod mini;
 mod modes;
-mod profile_slots;
 mod signal;
 mod stores;
 mod supervise;
@@ -102,7 +98,6 @@ pub use mini::run_mini;
 #[cfg(feature = "rivet")]
 pub use modes::ClusterStatsSource;
 pub use modes::MiniStatsSource;
-pub(crate) use profile_slots::parse_settings_profiles;
 
 /// PostgreSQL DSN for the Peri session store.
 pub const SESSION_STORE_ENV: &str = "PERI_SWARM_SESSION_STORE";
@@ -117,7 +112,7 @@ pub const STORE_ENGINE_ENV: &str = "PERI_SWARM_STORE_ENGINE";
 /// Stable machine UUID persisted for the virtual workspace identity.
 pub const MACHINE_ID_ENV: &str = "PERI_SWARM_MACHINE_ID";
 /// Optional trusted settings document handed to every child host.
-pub const SETTINGS_JSON_ENV: &str = "PERI_SWARM_SETTINGS_JSON";
+pub use crate::config::SETTINGS_JSON_ENV;
 
 pub const DEFAULT_BOOTSTRAP_BIND: &str = "127.0.0.1:8080";
 pub const DEFAULT_STORE_ENGINE: &str = "postgres";
@@ -282,6 +277,8 @@ pub enum BootstrapError {
     /// the process does not run against the session store instead.
     #[error("cannot open the swarm state store: {0}")]
     StateStoreOpen(String),
+    #[error("cannot verify PostgreSQL database isolation: {0}")]
+    StoreIsolation(String),
     /// Another Mini process already holds this state database. Raised after the
     /// gateway address is bound and before either store is opened, so a
     /// mis-start leaves no pool behind.
@@ -309,6 +306,10 @@ pub enum BootstrapError {
     /// The automation scheduler stopped while the process was still serving.
     #[error("automation scheduler failed: {0}")]
     Scheduler(String),
+    #[error("swarm shutdown incomplete: {0}")]
+    Shutdown(String),
+    #[error("session idle scheduler failed: {0}")]
+    SessionIdle(String),
     #[error("cannot close the remote Peri session store: {0}")]
     StoreClose(String),
     #[error("cannot close the swarm state store: {0}")]
@@ -317,7 +318,7 @@ pub enum BootstrapError {
 
 /// Validated process configuration. Every remote field is mandatory: a
 /// partially configured entry is a startup error, not a local deployment.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BootstrapConfig {
     pub bind_addr: SocketAddr,
     pub api_key: DeploymentApiKey,
@@ -349,6 +350,24 @@ pub struct BootstrapConfig {
     /// Automations switch and scheduler tuning; parsed once with the rest of
     /// the process configuration so a typo fails startup.
     pub automations: crate::config::AutomationsConfig,
+}
+
+// Provider settings may carry tokens and complete request templates. Keep
+// diagnostics opt-in by field so newly added configuration stays private.
+impl std::fmt::Debug for BootstrapConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("machine_id", &self.machine_id)
+            .field("rivet", &self.rivet)
+            .field("settings_configured", &self.settings_json.is_some())
+            .field("sandbox_configured", &self.sandbox.is_some())
+            .field("vaults", &self.vaults)
+            .field("automations", &self.automations)
+            .field("session_idle", &self.session_idle)
+            .field("stats_interval", &self.stats_interval)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BootstrapConfig {
@@ -696,7 +715,18 @@ async fn run_cluster(
     config: BootstrapConfig,
     env: launch::LaunchEnv,
 ) -> Result<(), BootstrapError> {
-    launch::run_process(config, launch::LaunchMode::Cluster, env).await
+    let token = config
+        .rivet
+        .resolve_token(|name| std::env::var(name).ok())?;
+    tracing::info!(
+        endpoint = %config.rivet.endpoint_string(),
+        namespace = %config.rivet.namespace,
+        pool = %config.rivet.pool,
+        engine_spawn = config.rivet.engine_spawn.as_str(),
+        "rivet engine configuration"
+    );
+    preflight_external_engine(&config.rivet).await?;
+    launch::run_process(config, launch::LaunchMode::Cluster { token }, env).await
 }
 
 /// Claim the gateway address before any store is opened, so a conflict leaves

@@ -37,11 +37,12 @@ const EXTERNAL_ENDPOINT: &str = "http://10.20.30.40:6420";
 const NON_LOOPBACK_SANDBOX_URL: &str = "http://peri-sandbox:8081";
 const MACHINE_ID: &str = "0192f0c4-0000-7000-8000-0000000000aa";
 const ROOT_NAME: &str = "peri-swarm-bootstrap-test";
-/// Platform-absolute workspace root; `/tmp/...` is not absolute on Windows.
+/// Virtual workspace identity, without a shared filesystem fixture.
 fn workspace_root() -> String {
-    let dir = std::env::temp_dir().join(ROOT_NAME);
-    let _ = std::fs::create_dir_all(&dir);
-    dir.to_string_lossy().into_owned()
+    std::env::temp_dir()
+        .join(ROOT_NAME)
+        .to_string_lossy()
+        .into_owned()
 }
 
 const SESSION_STORE_VALUE: &str = "postgresql://alice:private-pg-password@127.0.0.1:5432/session";
@@ -239,7 +240,7 @@ fn stats_interval_defaults_to_one_minute_and_zero_disables_it() {
 
 #[test]
 fn invalid_stats_interval_fails_the_start() {
-    for value in ["abc", "-1", ""] {
+    for value in ["abc", "-1", "", "18446744073709551615"] {
         let reason = expect_invalid(
             parse(&[(STATS_INTERVAL_SECS_ENV, Some(value))]),
             STATS_INTERVAL_SECS_ENV,
@@ -250,7 +251,7 @@ fn invalid_stats_interval_fails_the_start() {
 
 #[test]
 fn invalid_session_idle_fails_the_start() {
-    for value in ["abc", "-1", ""] {
+    for value in ["abc", "-1", "", "18446744073709551615"] {
         let reason = expect_invalid(
             parse(&[(SESSION_IDLE_SECS_ENV, Some(value))]),
             SESSION_IDLE_SECS_ENV,
@@ -452,8 +453,10 @@ fn actor_configuration_carries_the_remote_deployment() {
 
 #[test]
 fn debug_output_never_renders_the_api_key_or_a_dsn_credential() {
-    let config = parse(&[]).expect("configuration");
+    let config = parse(&[(SETTINGS_JSON_ENV, Some(r#"{"apiKey":"provider-secret"}"#))])
+        .expect("configuration");
     let rendered = format!("{config:?}");
+    assert!(!rendered.contains("provider-secret"));
     assert!(!rendered.contains("deployment-key"), "{rendered}");
     assert!(!rendered.contains("private-pg-password"), "{rendered}");
     assert!(rendered.contains(MACHINE_ID), "{rendered}");

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::{stream, StreamExt};
 
 use crate::domain::{
     AgentMetrics, EnvironmentFilePage, EnvironmentFileRequest, EnvironmentFilesWindow,
@@ -21,11 +22,11 @@ use crate::sandbox::SandboxClient;
 use crate::service::{environments, usage};
 use crate::store::{store_failure, SwarmStore};
 
-use super::session_port::SessionCommands;
 use super::{
     ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
     SessionUpdateCommand, SwarmService,
 };
+use crate::dispatch::SessionCommands;
 
 /// One production service for HTTP and Automation.
 pub struct ProductionSwarmService<C> {
@@ -35,6 +36,20 @@ pub struct ProductionSwarmService<C> {
 }
 
 impl<C> ProductionSwarmService<C> {
+    /// The executor rechecks the row under its own lock, including a delete
+    /// concurrent with this read. Pre-create streaming deliberately skips this.
+    async fn require_persisted(&self, logical_id: &LogicalId) -> Result<(), SwarmError> {
+        let row = self
+            .store
+            .swarm_get_session(logical_id.as_str())
+            .await
+            .map_err(|error| store_failure("get_session", error))?;
+        if row.is_none() {
+            return Err(SwarmError::unknown_agent(logical_id.as_str()));
+        }
+        Ok(())
+    }
+
     /// `commands` is the deployment's executor access: a local directory or a
     /// remote dispatcher. `store` and `sandbox` are the same deployment
     /// resources both use.
@@ -87,6 +102,10 @@ impl<C: SessionCommands + 'static> SwarmService for ProductionSwarmService<C> {
     }
 
     async fn get_session(&self, logical_id: &LogicalId) -> Result<SessionView, SwarmError> {
+        // An absent key must not create a new actor or directory generation.
+        // In particular a completed DELETE can still be deregistering on a
+        // different replica. A lookup failure is never proof of absence.
+        self.require_persisted(logical_id).await?;
         self.commands.get_session(logical_id).await
     }
 
@@ -99,42 +118,42 @@ impl<C: SessionCommands + 'static> SwarmService for ProductionSwarmService<C> {
     async fn list_sessions(&self, window: SessionsWindow) -> Result<SessionPage, SwarmError> {
         let mut page =
             crate::service::list_sessions_from_store(self.store.as_ref(), &window).await?;
-        // The page reads rows; a pending approval or a recovering host lives in
-        // the executor. Overlay those live facts so list is never stale for the
-        // one state the caller must act on.
-        //
-        // A probe failure only loses the live half of that row: one unreachable
-        // actor must never turn the page into a 503.
-        let mut probes = 0usize;
-        for view in &mut page.data {
-            if probes >= MAX_LIST_OVERLAY || !overlay_candidate(view.state) {
-                continue;
-            }
-            let Ok(logical_id) = LogicalId::parse(&view.logical_id) else {
-                continue;
-            };
-            probes += 1;
-            let overlay = match tokio::time::timeout(
-                LIST_OVERLAY_TIMEOUT,
-                self.commands.live_overlay(&logical_id),
-            )
-            .await
-            {
+        // A page owns a single deadline. Slow replicas must not multiply the
+        // public latency by the number of sessions. Futures borrow the service
+        // and are cancelled when the request is dropped.
+        let deadline = tokio::time::Instant::now() + LIST_OVERLAY_TIMEOUT;
+        let candidates: Vec<_> = page
+            .data
+            .iter()
+            .enumerate()
+            .filter(|(_, view)| overlay_candidate(view.state))
+            .filter_map(|(index, view)| {
+                LogicalId::parse(&view.logical_id)
+                    .ok()
+                    .map(|id| (index, id))
+            })
+            .take(MAX_LIST_OVERLAY)
+            .collect();
+        let mut probes = stream::iter(candidates)
+            .map(|(index, id)| async move {
+                let result =
+                    tokio::time::timeout_at(deadline, self.commands.live_overlay(&id)).await;
+                (index, id, result)
+            })
+            .buffer_unordered(MAX_LIST_OVERLAY);
+        while let Some((index, id, result)) = probes.next().await {
+            let view = &mut page.data[index];
+            let overlay = match result {
                 Ok(Ok(overlay)) => overlay,
                 Ok(Err(error)) => {
-                    tracing::warn!(
-                        logical_id = logical_id.as_str(),
-                        code = error.code().as_str(),
-                        error = %error,
-                        "swarm list overlay probe failed; keeping the row projection"
-                    );
+                    tracing::warn!(logical_id = id.as_str(), code = error.code().as_str(), %error,
+                        "list overlay failed; keeping persisted projection");
                     continue;
                 }
                 Err(_) => {
                     tracing::warn!(
-                        logical_id = logical_id.as_str(),
-                        timeout_ms = LIST_OVERLAY_TIMEOUT.as_millis() as u64,
-                        "swarm list overlay probe timed out; keeping the row projection"
+                        logical_id = id.as_str(),
+                        "list overlay reached page deadline"
                     );
                     continue;
                 }
@@ -234,14 +253,7 @@ impl<C: SessionCommands + 'static> SwarmService for ProductionSwarmService<C> {
         logical_id: &LogicalId,
         start: EventCursor,
     ) -> Result<EventSubscription, SwarmError> {
-        let row = self
-            .store
-            .swarm_get_session(logical_id.as_str())
-            .await
-            .map_err(|error| store_failure("get_session", error))?;
-        if row.is_none() {
-            return Err(SwarmError::unknown_agent(logical_id.as_str()));
-        }
+        self.require_persisted(logical_id).await?;
         self.commands.subscribe(logical_id, start).await
     }
 

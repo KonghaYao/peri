@@ -90,3 +90,15 @@ fn invalid_stored_json_is_reported_instead_of_becoming_an_empty_list() {
     assert!(McpToolSpec::decode_declaration(Some("not json")).is_err());
     assert!(McpToolSpec::decode_declaration(Some(r#"[{"type":"function"}]"#)).is_err());
 }
+
+#[test]
+fn debug_does_not_disclose_declaration_values() {
+    let mut tool = spec();
+    tool.server_url.push_str("?key=private-url");
+    tool.extra
+        .insert("extension".into(), json!("private-extension"));
+    let rendered = format!("{tool:?} {:?}", tool.headers);
+    assert!(!rendered.contains("private"));
+    assert!(!rendered.contains("caller-token"));
+    assert!(rendered.contains("header_count: 2"));
+}

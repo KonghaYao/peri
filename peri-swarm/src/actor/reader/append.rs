@@ -70,18 +70,11 @@ impl ItemLog {
                         if chunk == 1 {
                             // The item is introduced before its first text
                             // delta; the completion row will only close it.
-                            events.push(OfficialEvent::turn_assistant_item_added(
-                                &item_id,
-                                &self.logical_id,
-                                &turn_id,
-                                OfficialMessageItem::assistant(&item_id, &turn_id, &text),
-                            ));
-                            events.push(OfficialEvent::turn_content_part_added(
+                            events.extend(OfficialEvent::assistant_start(
                                 &item_id,
                                 &self.logical_id,
                                 &turn_id,
                                 output_index,
-                                &text,
                             ));
                         }
                         events.push(OfficialEvent::turn_output_text_delta_live(

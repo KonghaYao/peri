@@ -108,6 +108,10 @@ impl SessionFactory {
         }
     }
 
+    pub(crate) fn session_resources(&self) -> Option<&dyn SessionResources> {
+        self.session_resources.as_deref()
+    }
+
     /// Stop Vault admission for every executor this factory assembles.
     ///
     /// The directory owns the shared Mini ledger, so retirement belongs here
@@ -137,8 +141,18 @@ impl SessionFactory {
     /// assembly then runs in one managed task, so a caller that is cancelled
     /// (HTTP drop, actor stop) cannot cancel the assembly other waiters share.
     pub(crate) fn shared_executor(&self, key: LogicalId) -> Arc<AcpSwarmService> {
+        self.owned_executor(key, std::convert::identity)
+    }
+
+    /// Install adapter hooks before publishing the weak self reference. Both
+    /// schedulers use the same single-flight activation and attachment tasks.
+    pub(crate) fn owned_executor(
+        &self,
+        key: LogicalId,
+        configure: impl FnOnce(AcpSwarmService) -> AcpSwarmService,
+    ) -> Arc<AcpSwarmService> {
         Arc::new_cyclic(|weak| {
-            AcpSwarmService::assemble(
+            configure(AcpSwarmService::assemble(
                 Arc::clone(&self.store),
                 Arc::clone(&self.config),
                 self.session_resources.as_ref().map(Arc::clone),
@@ -147,7 +161,7 @@ impl SessionFactory {
                 Some(key),
                 Some(weak.clone()),
                 self.counters.clone(),
-            )
+            ))
         })
     }
 }

@@ -1,8 +1,8 @@
 # peri-swarm
 
-本地单机 Agent 网关：HTTP 客户端 → Rivet actor → 进程内 Peri ACP Host。Hosted 工具经
-Rust `peri-sandbox` 服务托管的 workspace MCP 执行。Peri 会话与 Swarm 状态分别保存在两个 PostgreSQL 数据库
-（同一实例、不同数据库即可），只部署 PostgreSQL 就能同时支撑「会话库 + 状态库」。
+peri-swarm 提供 OpenAI Managed Agents 兼容的 HTTP 和 SSE 接口。Mini 通过本地目录调度会话，Cluster 使用 Rivet 寻址。两者都经同一套应用服务、会话执行器和进程内 Peri ACP Host 执行。已有 Peri 的模型解析、工具策略、消息和子 Agent 能力沿用原有实现。
+
+Peri 会话与 Swarm 状态分别保存在两个 PostgreSQL 数据库中，可由同一实例承载。Hosted 工具另需 Rust `peri-sandbox` 托管的 workspace MCP。使用 `environment=none` 的本地模拟可直接参阅[多副本故障测试](scripts/distributed/README.md)与[两版 SDK 回归](scripts/sdk_sessions/README.md)。接口范围与错误约定见[兼容性说明](../docs/design/61-swarm-managed-api.md)。
 
 - **接入**：[启动顺序](#启动顺序)、[Node SDK 示例](#node-sdk-同会话追问与续读)；使用者视角的单一入口见 [外部 Agent 接入指南](../docs/reference/swarm-agent-integration.md)。
 - **实现契约**：[Peri Swarm 设计](../docs/design/60-swarm-host.md)；[生产拓扑](#生产部署拓扑目标)仅为目标。
@@ -47,7 +47,7 @@ Rust 二进制必须经补丁脚本构建；直接 `cargo run -p peri-swarm` 会
 | `PERI_SWARM_BIND` | 否 | `src/bootstrap.rs` → `src/config.rs::parse_bind` | 默认 `127.0.0.1:8080`；非 loopback 需同时开 `PERI_SWARM_BIND_ALLOW_NON_LOOPBACK` |
 | `PERI_SWARM_BIND_ALLOW_NON_LOOPBACK` | 否 | `src/config.rs::parse_bind_allow_non_loopback` → `parse_bind`（`BootstrapConfig` 与 `SwarmConfig` 共用）；启动日志 | 默认关；`1/true/yes/on` / `0/false/no/off`，其他值启动失败；开启后 WARN：Bearer 是唯一鉴权、TLS 由入口终止 |
 | `PERI_SWARM_SESSION_STORE` | 是 | `src/bootstrap.rs` → `src/actor/runtime.rs::SessionStoreDeployment` | PostgreSQL DSN，可包含用户名、密码和 TLS 参数 |
-| `PERI_SWARM_STATE_STORE` | 是 | `src/bootstrap.rs` → `src/store/postgres/mod.rs::SwarmStateStore` | Swarm 状态库 PostgreSQL DSN；必须与会话库指向**不同数据库**（同实例允许）；库须为空或具有可识别的 `swarm_meta` 状态库 v1/v2/v3，否则启动失败 |
+| `PERI_SWARM_STATE_STORE` | 是 | `src/bootstrap.rs` → `src/store/postgres/mod.rs::SwarmStateStore` | Swarm 状态库 PostgreSQL DSN；必须与会话库指向**不同数据库**（同实例允许）；库须为空或具有可识别的 `swarm_meta` 状态库 v1/v2/v3/v4，否则启动失败 |
 | `PERI_SWARM_STORE_ENGINE` | 否 | `src/bootstrap.rs` → `src/actor/runtime.rs::SessionStoreDeployment` | 默认 `postgres`；只影响会话库 |
 | `PERI_SWARM_RIVET_ENDPOINT` | 否 | `src/bootstrap.rs::rivet_config` → `rivetkit::ServeConfig.endpoint` | 默认 `http://127.0.0.1:6420`；只接受明文 `http`、显式端口（写出的默认端口如 `:80` 也算），无 userinfo/query/fragment，path 为空或 `/`；字面 IP 只接受环回/RFC1918/ULA/link-local，域名不解析；`https` 拒绝 |
 | `PERI_SWARM_RIVET_TOKEN_ENV` | 视 endpoint | `src/bootstrap.rs::rivet_config` 校验变量名；`RivetConfig::resolve_token`（`run()` 一次取值）→ `ServeConfig.token` | **变量名**，不是 token 值；非 loopback endpoint 必填 |
@@ -182,9 +182,9 @@ export PERI_SWARM_STATE_STORE='postgresql://peri:peri@127.0.0.1:55432/peri_swarm
 
 状态库的要求：
 
-- **空库**：首次启动建 13 张表与 8 个索引，并写入
-  `swarm_meta(version=3, engine='postgres', contract='peri.swarm.postgres/v1')`。
-- **已有 v1/v2**：保持原表语义，只补 Vault/v3 表与索引；形状检查、DDL 和版本更新在同一事务内，功能关闭时也升级。切换前须按下文停写、备份，不可滚升。
+- **空库**首次启动时按 [v4 schema](src/store/postgres/schema.rs) 建表、建索引并写入
+  `swarm_meta(version=4, engine='postgres', contract='peri.swarm.postgres/v1')`。
+- **已有 v1/v2/v3** 按版本补齐 Vault 和注册表对象，回填会话 Agent 快照并升级到 v4。形状检查、DDL 和版本更新在同一事务内，功能关闭时也升级。切换前须按下文停写、备份，不可滚升。
 - **非空但没有 `swarm_meta`**：拒绝初始化。误把会话库填进
   `PERI_SWARM_STATE_STORE` 会得到「这是 Peri 会话库」的专门错误。
 - **形状不符**：缺权威表、必需列或关键约束、索引定义不符、版本未知或引擎/契约不符均拒绝启动，不能用空表接管原库。
@@ -193,14 +193,18 @@ export PERI_SWARM_STATE_STORE='postgresql://peri:peri@127.0.0.1:55432/peri_swarm
 账号权限：会话库需要可建表/读写；状态库初始化或 v1/v2 升级需可建表/索引并更新 `swarm_meta`，
 运行时需要表的读写权限。两个库的 DSN 都不要写进日志或工单。
 
-### 2. Rivet
+### 2. 选择调度模式
+
+Mini 可直接执行下一步，启动网关时加 `--mini`。该模式通过状态库专用连接持有进程锁。仅运行 Mini 的部署可以用 `--no-default-features` 构建。切换模式前，应先停止旧部署，确保没有宿主继续占用会话。
+
+Cluster 模式需要 Rivet。启动时网关会用随机键执行不创建对象的目录查询。该步骤只检查目录访问，实际跨副本通路由会话测试验证。多进程部署请使用外置 Engine 并统一 namespace、pool 和部署身份。
 
 本地 engine 为 Rivet 3.1.1，默认 endpoint `http://127.0.0.1:6420`
 （`PERI_SWARM_RIVET_ENDPOINT` 可改）。首次运行设置 `RIVETKIT_ENGINE_AUTO_DOWNLOAD=1`，
 网关会按需拉起（`~/.rivetkit/engine/v3`）；预装 engine 时无需额外步骤。外置 engine 时
 设 `PERI_SWARM_RIVET_ENGINE_SPAWN=never`，并给出 endpoint、token 变量与 namespace/pool。
 engine 是 Rivet 官方组件，不归 Peri 代码所有。
-**6420 是共享 engine 进程，不归网关所有**：网关停止后它可能继续运行。确认占用用
+开发模式由 RivetKit 拉起的 Engine 可能随所属网关一起退出。独立部署的 Engine 可在网关停止后继续运行。确认端口占用可用
 `lsof -nP -iTCP:6420 -sTCP:LISTEN`，再用 `ps -p <pid> -o pid,command` 核对；不要为
 释放端口杀无关进程。
 
@@ -221,6 +225,8 @@ export PERI_SWARM_WORKSPACE_ROOT=/private/tmp/peri-swarm-workspace
 # export PERI_SWARM_MODEL='<model>'
 # export PERI_SWARM_SETTINGS_JSON='<providers/profiles JSON>'
 
+# Mini 运行 ./target/debug/peri-swarm --mini
+# 以下为本地 Cluster 的启动命令
 export RIVETKIT_ENGINE_AUTO_DOWNLOAD=1
 ./target/debug/peri-swarm
 ```
@@ -263,18 +269,18 @@ export PERI_SWARM_BUN_TOKEN='<与沙箱服务相同的 token>'
 
 ## 升级与回退（状态库）
 
-### PostgreSQL v1/v2 → v3
+### PostgreSQL v1/v2/v3 → v4
 
-停写、排空并停下所有旧版 gateway/actor 与专用 runs，先演练会话库、状态库及工作区的一致备份；如已有 Vault 密文，主密钥另行受控保管。新版首次打开独立状态库时，在同一 advisory lock 事务内补 Vault/v3 表并把 `swarm_meta.version` 单步升到 3；功能关闭也会迁移。确认 `swarm_meta.version=3` 后再启动其他同版进程，不允许混用旧版二进制。
+停写、排空并停下所有旧版 gateway/actor 与专用 runs，先演练会话库、状态库及工作区的一致备份；如已有 Vault 密文，主密钥另行受控保管。新版首次打开独立状态库时，在持有 advisory lock 的同一事务内完成结构迁移和版本更新。旧会话按[默认 root 属性](src/store/postgres/swarm_v4_schema.sql)回填 `agent_id` 和 `agent_json`。确认 `swarm_meta.version=4` 后再启动其他同版进程，不允许混用旧版二进制。
 
-迁移未提交，完整旧库可由旧版继续使用。v3 已提交则优先同版修复；回旧版只能在获批后恢复配对的备份和旧二进制，会丢失备份点之后的提交。不要删除新表或手改版本号降级。
+迁移未提交，完整旧库可由旧版继续使用。v4 已提交则优先同版修复；回旧版只能在获批后恢复配对的备份和旧二进制，会丢失备份点之后的提交。不要删除新表或手改版本号降级。
 
 ### Vault 主密钥维护
 
 开关和密钥选择器见[环境变量控制表](../docs/standards/environment-variables.md#swarm-vaults)。开启时，缺失、非法或与状态库任一非空密文不匹配的主密钥都会阻止启动。请勿将密钥写入 `name`、`metadata`、业务输入或诊断输出。
 
 1. 停所有写入，排空并停止专用 runs；留存配对备份与旧密钥。只给维护进程注入状态库定位与当前、下一把密钥，不注入网关或会话库配置。
-2. 运行 `peri-swarm vault-rekey`（无参数）。命令要求现存 v3，只打开 Swarm 状态库，在同一维护锁和事务内重封凭据与挂载快照，不改变内容 revision 或挂载 generation。
+2. 运行 `peri-swarm vault-rekey`（无参数）。命令要求现存 v4，只打开 Swarm 状态库，在同一维护锁和事务内重封凭据与挂载快照，不改变内容 revision 或挂载 generation。
 3. 确认成功后，所有副本统一切换到新密钥再恢复写入。若库没有密文，命令明确报告无需重封，只切换部署配置；结果确认未应用时保留旧配置。若报告 COMMIT 结果不能确认，不重试或切换，先隔离并核对状态。
 
 旧密钥隔离保存到相关备份过期。回退使用反向换钥或恢复成对的备份与密钥；遗失密钥无法恢复原值。按所有副本合计在 `2^24` 次 seal 前换钥（含失败尝试）。
@@ -296,7 +302,7 @@ export PERI_SWARM_BUN_TOKEN='<与沙箱服务相同的 token>'
 
 首版 credential `auth.type` 只接受 `environment_variable`；`static_bearer` 与 `mcp_oauth` 固定 `422 unsupported_credential_auth`，没有 MCP 刷新或共享/环境级 Vault 装配。没有归档实体，`status=archived` 是空页。挂载快照持久化后不随 credential 更新热轮换；删除 Vault 不删除既有会话快照，删除会话才级联快照。
 
-备份/回退：状态库、会话库、沙箱工作区与主密钥分别成对备份；密文备份不能脱离对应密钥恢复。v3 已提交后不 DROP 新表或手改版本号降级；需要回退旧版时按[升级与回退](#postgresql-v1v2--v3)恢复成对备份和旧二进制，接受备份点之后的数据丢失。
+备份/回退：状态库、会话库、沙箱工作区与主密钥分别成对备份；密文备份不能脱离对应密钥恢复。v4 已提交后不 DROP 新表或手改版本号降级；需要回退旧版时按[升级与回退](#postgresql-v1v2v3--v4)恢复成对备份和旧二进制，接受备份点之后的数据丢失。
 
 ### Vault 部署 overlay 与 TLS（候选，未部署）
 
@@ -338,7 +344,7 @@ export PERI_SWARM_BUN_TOKEN='<与沙箱服务相同的 token>'
 
 离线排空步骤：
 
-1. 冻结写入和自动重启，确认所有 Swarm 网关、副本及拥有该会话的 actor/宿主进程均已退出，旧 ACP host 和 reader 无存活句柄。不要混跑旧版或其他不参加锁协议的进程。保留沙箱私桥、原预留、工作区和 v2 状态库；从停写到命令结束，所有参与者必须看到同一稳定的 socket 父目录 inode，不更换目录或卷。目录锁只排斥使用同一 inode 的合规 writers，不能代替进程退出核验。
+1. 冻结写入和自动重启，确认所有 Swarm 网关、副本及拥有该会话的 actor/宿主进程均已退出，旧 ACP host 和 reader 无存活句柄。不要混跑旧版或其他不参加锁协议的进程。保留沙箱私桥、原预留、工作区和 v4 状态库；从停写到命令结束，所有参与者必须看到同一稳定的 socket 父目录 inode，不更换目录或卷。目录锁只排斥使用同一 inode 的合规 writers，不能代替进程退出核验。
 2. 在可访问私桥的同 UID 维护进程中，注入 `PERI_SWARM_STATE_STORE`、`PERI_SWARM_BUN_TOKEN` 和指向沙箱服务同一私桥的 `PERI_SANDBOX_VAULT_SOCKET`，运行 `peri-swarm vault-drain <logical-id>`。命令不启动网关、Rivet 或 ACP，不需要主密钥、会话库或普通 TCP 桥地址，也不迁移库。
 3. 命令在独占目录锁内撤销旧许可，按原预留回读同 boot 的停止状态，确认没有 run、未终态操作或活动代理/hold；再结清孤儿审批，把未结 turn 写为失败终态并回读。只有确认后才把会话恢复到可重新装配的状态；原 root、工作区和挂载 `generation` 不变。收到成功确认后才恢复受理；若报错、结果不明、私桥不能证明上一 boot 停止或原预留已非 Live，保持停写和隔离，先核对状态，不手改记录、删除工作区或改走普通 sandbox。
 
@@ -358,7 +364,7 @@ export PERI_SWARM_BUN_TOKEN='<与沙箱服务相同的 token>'
    `createdb peri_swarm_state`，或 `psql "$PG_ADMIN_DSN" -c 'CREATE DATABASE peri_swarm_state'`。
 3. 用新镜像 + `PERI_SWARM_STATE_STORE=<新库 DSN>` 启动。启动日志出现
    `opening the independent swarm state store` / `postgres://host:port/peri_swarm_state`；
-   库内出现 `swarm_meta(version=3, engine=postgres, contract=peri.swarm.postgres/v1)`。
+   库内出现 `swarm_meta(version=4, engine=postgres, contract=peri.swarm.postgres/v1)`。
 4. 旧 Loom 库原样保留（只读，供事后核对）。新 build 从不连接它。
 
 影响：旧 Loom 会话对新部署不可见（`sessions.list` 从空开始，旧 `logicalId` 的 `GET`
@@ -367,9 +373,9 @@ turns / bindings 游标）。
 
 **B. 保留旧状态（离线导入，一次性）**
 
-[`scripts/import_loom_state.py`](scripts/import_loom_state.py) 是 Python 3 标准库脚本：
-读取旧库的**只读 SQLite 快照**，生成写 PostgreSQL 的 SQL（由 `psql` 执行），再对账。它不运行网关，
-也不给网关增加任何 Loom/Turso 依赖。
+使用 [`scripts/import_loom_state.py`](scripts/import_loom_state.py) 时，请保留同目录的
+[`loom_import/`](scripts/loom_import/) 包。工具仅使用 Python 3 标准库，读取旧库的**只读 SQLite 快照**，
+生成由 `psql` 执行的 PostgreSQL 导入和对账 SQL。网关运行时无需 Loom/Turso 依赖。
 
 1. **停写并取快照**。停掉旧网关后，用存储方提供的只读备份/导出得到 SQLite 格式文件；
    若拿到的是 `.dump` 文本，先还原成普通 SQLite 文件：
@@ -393,7 +399,8 @@ turns / bindings 游标）。
    产出 `01-schema.sql`（PostgreSQL v1 schema + `swarm_meta` 身份行）、
    `02-data.sql`（按主键顺序的 INSERT，单事务）、`03-verify.sql`（对账查询）、
    `expected.json`（期望值 + manifest）。目标 schema 非空时，生成的 SQL 在执行阶段
-   直接 `RAISE EXCEPTION`（不会覆盖已有数据）。
+   直接 `RAISE EXCEPTION`（不会覆盖已有数据）。仅已预建且没有业务行的 v1 目标库可用
+   `--no-ddl` 跳过第一份 SQL。新版网关会建成 v4，请在完成导入和对账后再启动。
 4. **导入空库并核对**：
    ```bash
    psql "$PERI_SWARM_STATE_STORE" -v ON_ERROR_STOP=1 -f out/01-schema.sql
@@ -405,7 +412,7 @@ turns / bindings 游标）。
    对账项：五表行数、`swarm_meta` 身份、`last_item_seq = MAX(seq)`、`seq` 从 1 起且无洞、
    重复 `(logical_id, seq)` / 重复 `inputId` / 重复 `root_session_id`、悬挂行、枚举与
    JSON 可解码、JSON/TEXT 字节总量。
-5. **启动新 build**。首次打开按前述流程把导入的 v1 状态库迁移到 v3；补 Vault/v3 对象并推进版本，不重写导入行。
+5. **启动新版网关**。首次打开会按[状态库升级流程](#postgresql-v1v2v3--v4)将导入的 v1 状态库迁移到 v4，回填旧会话的 root Agent 快照。
    旧 `rootSessionId`、items、`lastItemSeq`、`inputId` 收据和 SSE 游标都按原值恢复。
 
 列映射由旧 DDL（`9332fae19:peri-swarm/src/store/turso.rs`）推导，工具内置同一份 DDL
@@ -471,19 +478,24 @@ SELECT logical_id, MIN(seq), MAX(seq), COUNT(*) FROM swarm_items GROUP BY logica
 `PERI_SWARM_API_KEY`。
 
 - **官方**：Node 包 `openai` 的 `beta.agents.sessions` 客户端。下表的契约对照以
-  `7.60.0` 为基线；本地追问和续读还记录了 `7.62.0`，不代表所有官方资源均兼容。
+  `7.60.0` 为历史基线，追问和续读记录包含 `7.62.0`。本次按 `7.73.0` 核对创建、流式订阅、结果收集、错误与预算字段。
 - **我们**：Peri Swarm 网关的实际行为。
-- 下表只列两者不一致的地方；一致的官方字段和流程不再重复。
+- 流式创建可传 `{stream: true, stream_options: {include_obfuscation: false}}`。订阅可传
+  `{include_obfuscation: false}`。官方事件默认带连接内随机填充，重放时请按事件 ID 比对。
+- SDK 可直接读取 `error.type` 和 `error.param`，原有 `error.code`、`error.details` 保留。
+  请求细节见[托管会话设计](../docs/design/61-swarm-managed-api.md)。
+- [双版本官方 SDK 验收](scripts/sdk_sessions/README.md)可在隔离的本地双库上复跑首轮、追问、订阅、幂等、续读、分页和取消。
 
 定级判据：`P0` 是官方 SDK 默认调用失败或返回错误结果（当前无此类差异）；`P1` 是官方必需字段或文档能力缺失，主流程可走但兼容性不完整；`P2` 是可选能力、扩展或边缘语义差异，不影响官方默认调用。
 
 | 优先级 | 项目 | 官方 | 我们 | 不能同步的难点 |
 | --- | --- | --- | --- | --- |
+| P1 | 支出与访问控制 | `spend_control.limit` 以美分计，`access_programs` 选择访问计划 | 仅接受无上限支出配置。会话返回 `{"limit":null,"consumed":null}`，指定正整数限额或访问计划返回 `422 unsupported_contract` | 本地按 turn 计量 token，未接入计费或访问计划服务 |
 | P1 | 输入事件 | `events.create({events:[...]})` 接受多条事件，支持取消、工具结果及审批响应 | 单条 message、`agent.session.input.cancel` 和 `agent.session.input.mcp_approval_request_result` 可受理（`202`）；cancel 的 `InputOutcome` 是网关扩展。多条事件、`tool_result`、`computer_use_approval_request_result` 仍返回 `400 invalid_input` | 取消复用单条控制收据；批量需要多事件原子受理、排队及部分失败语义 |
 | P1 | 会话状态 | `requires_action`（等待一个或多个必需动作；四类：`mcp_approval_request`、`computer_use_approval_request`、`function_call`、`environment_connection`） | 只有声明了 `require_approval` 的 MCP 绑定产生 `requires_action`：`required_actions` 每条为官方嵌套形状 `{type:"mcp_approval_request",request_id,turn_id,request:{type:"mcp_tool_call",server_label,name,arguments,message}}`（`name`/`arguments` 缺失时为 `null`，host 给空工具名也投影 `null`；来源无法归属时 `server_label` 为 `""`，`message` 说明来源未知）；答复接受官方 `{request_id,response:{type:"mcp_tool_call",decision}}`（保留顶层 `decision`/`requestId` 扩展别名），回到原挂起 `session/prompt`、不新建 turn；待办结算/过期/turn 结束/actor 丢失后快照清空，硬崩溃遗留的 pending 行在恢复时结算为 `actor_lost`（turn 已结束则 `turn_ended`）；ACP `subscribe` 与生产 actor `GET /events` 共用同一 backlog 装配（先结算过期、再回放、最后追加当前快照，同一 `event_id` 幂等）；结算行落库失败返回 `503 required_action_settlement_failed` 且待办保持可答复；子 agent 继承父会话声明的审批范围，来源无法归属且无审批通道时 `PolicyDenied`，范围存在但子链无 broker 时同样 `PolicyDenied`，不静默执行。`AskUserQuestion` 仍走 ACP `elicitation/create`，不映射官方动作 | `require_approval` 只有网关扩展接受，纯官方 SDK 客户端无法声明审批，因此该状态不会被纯官方入参触发；其余三类动作（`computer_use`/`function_call`/`environment_connection`）本地没有事实；`AskUserQuestion` 没有官方类型 |
 | P1 | agent 子字段 | `agent` 是嵌套对象，必需字段含 `id`、`name`、`tools`、`multi_agent`、`reasoning`、`service_tier`、`text`（`compaction` / `experimental` 可选）；`model` 是 string | REST 与 SSE 的 `agent` 都是同一 11 键 `SessionAgentResource`（`id` 为 `root` 或保存 Agent 的 `agent_<uuidv7>`）。顶层 `agent_id` 选择保存 Agent 并可在 inline `agent` 中覆盖本会话字段；快照创建时固化，JSON/list/SSE/live/replay 共用。`model` 行内为 `NULL` 时投影空串；`name` 可为 `null`。非默认 reasoning/text/service_tier、`multi_agent.enabled`、异步 compaction、time awareness 在应用时 `422 unsupported_contract` | `model` 不保证非空 string；subagent 调度、多 agent 配置、推理与 service tier 仍缺运行时事实，因此只能接受官方默认值；嵌套 `agent.agent_id`/`agent.id`/`agent.name` 不是创建字段（顶层 `agent_id` 见下一条） |
 | P1 | 保存 Agent 会话 | `agent_id` 可选择保存 Agent，与 inline `agent` 合并；同 logical id 可 attach | `POST /v1/agents/sessions` 接受顶层 `agent_id`（字符串、1..=64、区分大小写）；`agent_id:"root"` 不是根会话选择器，始终 `404 unknown_agent`（不会 attach 已有 root 行）；未命中 `404 unknown_agent`、registry 不可用 `503 registry_unavailable`；带 `agent_id` 时 legacy 顶层 `model`/`instructions`/`tools` → `422`（`reason="legacy_agent_alias_with_agent_id"`）；同 logical id 换绑 → `409 identity_conflict`。inline `agent.tools` 覆盖按请求原样写入会话行（含受支持形状的 `allowed_tools`、`require_approval`、`defer_loading`），公开投影仍只回显历史数组形式（对象形式投影为 `null`，该回显不是执行策略）。注册表后续改名/删除不影响已建会话。automation `new_session` 的 saved target 复用同一选择器：首次投递读 live 并冻结，同一 invocation 重试 attach 已存快照，下一 invocation 读编辑后的定义 | inline 默认路径仍是 Peri 差异（不强制 model）；automation 应用错误只有 `target.agent` 前缀的 contract/tool 422 映射为 `agent_config_unsupported`，下游 422 保留原码；两库 host 级 C3 用例仍需隔离 DSN 才可运行 |
-| P1 | `sessions.update` 未支持字段 | `agent.reasoning`、`agent.service_tier`、`review`，以及 `agent.tools` 中的函数/内置工具 | 形状合法的 `agent.reasoning`/`agent.service_tier`（含 `null` 重置）→ `422 unsupported_contract`（`details.param` 指向字段，reason 为 `reasoning_policy_unavailable`/`service_tier_unavailable`）；非法形状仍 `400`；`review` → `400 invalid_request`；`agent.instructions`（任意形式）→ `422`（`details.reason="frozen_at_session_create"`）；函数/内置工具 → `422 unsupported_tool`；`agent.model:null`、`agent_id`/`agent.id`/`agent.name` → `400` | 本地没有 reasoning、service tier 与 review 的执行语义；instructions 只在创建时冻结，update 拒绝而不是静默忽略或重写快照；`agent.tools` 只有 MCP 注入通道，没有函数或内置工具运行时 |
+| P1 | `sessions.update` 未支持字段 | `agent.reasoning`、`agent.service_tier`、`review`，以及 `agent.tools` 中的函数/内置工具 | 形状合法的 `agent.reasoning`/`agent.service_tier`（含 `null` 重置）→ `422 unsupported_contract`（`details.param` 指向字段，reason 为 `reasoning_policy_unavailable`/`service_tier_unavailable`）；非法形状仍 `400`；`review:"none"` 可接受，其他值 → `400 invalid_request`；`agent.instructions`（任意形式）→ `422`（`details.reason="frozen_at_session_create"`）；函数/内置工具 → `422 unsupported_tool`；`agent.model:null`、`agent_id`/`agent.id`/`agent.name` → `400` | 本地没有 reasoning、service tier 与 review 的执行语义；instructions 只在创建时冻结，update 拒绝而不是静默忽略或重写快照；`agent.tools` 只有 MCP 注入通道，没有函数或内置工具运行时 |
 | P1 | 会话本地 Agent 更新 | `UpdateSessionAgentParam` 可改局部会话配置 | `agent.model` 写 `model`；`agent.tools` 走同一 MCP 规范化（`null`/`[]` 清空）；`id`/`name`/`instructions` 不变；model/tools 与快照同一提交点。改动 model/tools 会立即 shutdown 旧 host 并清空 live 通道，下一次交互按行重新 attach：`allowed_tools` 因此按新声明重建，不会在 turn 之间放宽 | 不重读、不重继承保存定义；不能换绑或重新继承；更新前已在旧 host 上进行的调用按旧声明完成 |
 | P1 | items 形状 | `AgentSessionItem` 联合包含消息、推理、多种工具与 subagent 调用 | `data` 投影 `message`、`reasoning`、`function_call`、`function_call_output`；`items` 保留原始行（新数据每条目一行，历史数据可能包含逐帧 delta）。原始页无投影时继续扫描，`items` 与原始游标一起前进到首个有投影的页或末尾 | 不伪造审批、子 agent 等条目；MCP 调用与结果以 `call_id` 关联，不发 `mcp_call`。完整的原始行遍历应使用 `nextCursor`，不要用 SDK 的 `data` 游标 |
 | P1 | 官方事件覆盖 | `AgentSessionEvent` 共 33 种；`turn.item.done` 是官方 SDK 读取最终文本的来源 | 发 16 种：`turn.created` / `turn.in_progress` / `turn.item.added` / `turn.item.done` / `turn.completed` / `turn.failed` / `content_part.added` / `content_part.done` / `output_text.delta` / `output_text.done` / `session.created`（仅 create 流）/ `session.in_progress` / `session.idle` / `session.failed` / `error` / `requires_action`（仅当前 MCP 待办）；取消在 live 折叠为 `turn.completed(status="cancelled")`，持久行同为 `cancelled`，回放原样发该状态（不改写为 `completed`）；`turn.subagent_id` 恒 `null` | 仍缺 17 种：8 种环境生命周期、工具输出增量、subagent 3 种、`turn.cancelled`、reasoning 4 种；文本 delta 已实现但**不持久化**：实时逐 chunk，回放只有一条全文，事件 id 跨投递不一致；reasoning delta 尚未实现；环境与工具增量没有运行时事实 |

@@ -524,25 +524,11 @@ impl OfficialReplay {
         output_index: u32,
         out: &mut Vec<StreamEvent>,
     ) {
-        let message =
-            OfficialMessageItem::assistant(&item.item_id, turn_id, text).with_phase(Some(phase));
-        out.push(StreamEvent::Official(
-            OfficialEvent::turn_assistant_item_added(
-                &item.item_id,
-                &self.logical_id,
-                turn_id,
-                message.clone(),
-            ),
-        ));
-        out.push(StreamEvent::Official(
-            OfficialEvent::turn_content_part_added(
-                &item.item_id,
-                &self.logical_id,
-                turn_id,
-                output_index,
-                text,
-            ),
-        ));
+        out.extend(
+            OfficialEvent::assistant_start(&item.item_id, &self.logical_id, turn_id, output_index)
+                .into_iter()
+                .map(StreamEvent::Official),
+        );
         out.push(StreamEvent::Official(
             OfficialEvent::turn_output_text_delta_replay(
                 item.seq,
@@ -553,31 +539,19 @@ impl OfficialReplay {
                 text,
             ),
         ));
-        out.push(StreamEvent::Official(OfficialEvent::turn_output_text_done(
-            item.seq,
-            &self.logical_id,
-            turn_id,
-            &item.item_id,
-            output_index,
-            text,
-        )));
-        out.push(StreamEvent::Official(
-            OfficialEvent::turn_content_part_done(
+        out.extend(
+            OfficialEvent::assistant_done(
                 item.seq,
                 &self.logical_id,
                 turn_id,
                 &item.item_id,
                 output_index,
                 text,
-            ),
-        ));
-        out.push(StreamEvent::Official(OfficialEvent::turn_item_done(
-            item.seq,
-            &self.logical_id,
-            turn_id,
-            output_index,
-            message,
-        )));
+                phase,
+            )
+            .into_iter()
+            .map(StreamEvent::Official),
+        );
     }
 }
 

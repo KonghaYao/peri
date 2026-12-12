@@ -22,6 +22,30 @@ use super::{
 const PID: u32 = 4242;
 const VALID_ENDPOINT: &str = "http://collector:4318";
 
+#[test]
+fn filtered_database_notice_cannot_suppress_the_shutdown_snapshot() {
+    use tracing::callsite::Callsite;
+    use tracing::metadata::Kind;
+    use tracing::Level;
+
+    let subscriber = super::console_subscriber(tracing_subscriber::EnvFilter::new(
+        "warn,peri_swarm::maintenance=info",
+    ));
+    let dispatch = tracing::Dispatch::new(subscriber);
+    let notice = tracing::callsite! {
+        name: "notice", kind: Kind::EVENT, target: "sqlx::postgres::notice",
+        level: Level::INFO, fields: message
+    };
+    let snapshot = tracing::callsite! {
+        name: "snapshot", kind: Kind::EVENT, target: "peri_swarm::maintenance",
+        level: Level::INFO, fields: phase
+    };
+    // LogTracer checks Dispatch directly. A disabled notice produces no
+    // on_event callback to clear a per-layer decision.
+    assert!(!dispatch.enabled(notice.metadata()));
+    assert!(dispatch.enabled(snapshot.metadata()));
+}
+
 fn config_from(entries: &[(&str, &str)]) -> TelemetryConfig {
     let env: HashMap<String, String> = entries
         .iter()

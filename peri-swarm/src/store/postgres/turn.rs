@@ -176,6 +176,7 @@ impl SwarmStateStore {
         .rows_affected();
         match affected {
             1 => Ok(()),
+            0 => Err(crate::store::turn_regression()),
             other => Err(unexplained("upsert_turn", other)),
         }
     }
@@ -412,6 +413,7 @@ impl SwarmStateStore {
         completed_at: i64,
         error: Option<serde_json::Value>,
     ) -> Result<u64, StoreError> {
+        crate::store::require_terminal_status(status)?;
         let error = match error {
             Some(error) => Some(encode(&error, "turn error")?),
             None => None,
