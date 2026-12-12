@@ -107,8 +107,7 @@ pub struct ChildConfig {
     pub model: Option<String>,
     pub instructions: Option<String>,
     /// Caller-declared MCP tools (`agent.tools`). Each one becomes an HTTP entry
-    /// in `session/new.mcpServers`; approval and tool filtering are recorded in
-    /// the entry `_meta`, not enforced here (S8a2).
+    /// in `session/new.mcpServers`. The host enforces the validated policy.
     pub mcp_tools: Vec<McpToolSpec>,
     /// Internal sandbox workspace binding (S8a3a). When present it becomes the
     /// single `workspace` entry and a caller entry with the same name is
@@ -128,21 +127,18 @@ impl std::fmt::Debug for ChildConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ChildConfig")
-            .field("cwd", &self.cwd)
-            .field("session_store", &self.session_store)
-            .field("machine_id", &self.machine_id)
-            .field("workspace_root", &self.workspace_root)
-            .field("settings_json", &self.settings_json)
-            .field("model", &self.model)
-            .field("instructions", &self.instructions)
-            .field("mcp_tools", &self.mcp_tools)
-            .field("workspace", &self.workspace)
-            .field("root_session_id", &self.root_session_id)
+            .field("has_machine_id", &self.machine_id.is_some())
+            .field("has_workspace_root", &self.workspace_root.is_some())
+            .field("has_settings_json", &self.settings_json.is_some())
+            .field("has_model", &self.model.is_some())
+            .field("has_instructions", &self.instructions.is_some())
+            .field("mcp_tool_count", &self.mcp_tools.len())
+            .field("has_workspace", &self.workspace.is_some())
             .field(
                 "shared_session_resources",
                 &self.session_resources.is_some(),
             )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -225,46 +221,6 @@ pub struct PromptReply {
     pub pending_tasks: u32,
 }
 
-/// `_meta` value for one stored `allowed_tools` declaration.
-///
-/// New requests are validated at the HTTP edge, so an uninterpretable value can
-/// only come from a row written before enforcement. Hard-failing would brick
-/// every attach/recovery path that carries such a row (including callers with no
-/// HTTP surface); the value is therefore downgraded to `[]` — the same
-/// fail-closed outcome without rewriting the row (idempotent, and
-/// `compare_attach` keeps comparing the original value). The server still
-/// connects and is still discovered, only its tools become unreachable.
-fn forwarded_allowed_tools(tool: &McpToolSpec) -> Option<Value> {
-    let value = tool.allowed_tools.as_ref()?;
-    match peri_acp_types::mcp_tool_policy::ToolAllowlist::parse(value) {
-        Ok(_) => Some(value.clone()),
-        Err(error) => {
-            tracing::warn!(
-                target: "mcp.tool_policy",
-                server = %tool.server_label,
-                reason = error.reason,
-                path = %error.path,
-                declared = %truncated_declaration(value),
-                "stored allowed_tools cannot be interpreted; forwarding an empty list \
-                 (migration: rewrite agent.tools with a supported shape)"
-            );
-            Some(Value::Array(Vec::new()))
-        }
-    }
-}
-
-/// 日志用的有界声明文本：只截断，不解析、不改写。
-fn truncated_declaration(value: &Value) -> String {
-    const LIMIT: usize = 256;
-    let rendered = value.to_string();
-    if rendered.chars().count() <= LIMIT {
-        return rendered;
-    }
-    let mut truncated: String = rendered.chars().take(LIMIT).collect();
-    truncated.push('…');
-    truncated
-}
-
 /// One ACP `mcpServers` entry for a caller-declared MCP tool.
 ///
 /// The transport is always HTTP (the OpenAI Agents API MCP tool shape has no
@@ -281,7 +237,7 @@ fn mcp_server_entry(tool: &McpToolSpec) -> Value {
     if let Some(value) = &tool.require_approval {
         meta.insert(META_REQUIRE_APPROVAL.to_owned(), value.clone());
     }
-    if let Some(value) = forwarded_allowed_tools(tool) {
+    if let Some(value) = crate::mcp_policy::forwarded_allowed_tools(tool) {
         meta.insert(META_ALLOWED_TOOLS.to_owned(), value);
     }
     if !tool.extra.is_empty() {
@@ -387,7 +343,7 @@ fn mcp_servers(workspace: Option<&SandboxMcpBinding>, tools: &[McpToolSpec]) -> 
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SessionEntry {
+pub(super) enum SessionEntry {
     New,
     Load,
     Interrupted,
@@ -508,13 +464,14 @@ impl AcpChild {
         Self::build(config, log, SessionEntry::Load, None).await
     }
 
-    /// Restore a root whose Swarm turn lost its host. Only durable outstanding
-    /// messages or working children may initiate ACP recovery.
-    pub(super) async fn attach_interrupted(
+    /// Common path for non-Vault hosts. A validated interrupted creation may
+    /// use the reserved root only after an explicit NotFound from Peri.
+    pub(super) async fn open_session(
         config: ChildConfig,
         log: Arc<ItemLog>,
+        entry: SessionEntry,
     ) -> Result<Self, ChildError> {
-        Self::build(config, log, SessionEntry::Interrupted, None).await
+        Self::build(config, log, entry, None).await
     }
 
     pub(super) fn recovering(&self) -> bool {

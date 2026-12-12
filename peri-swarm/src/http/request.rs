@@ -32,6 +32,9 @@ mod events;
 mod mcp;
 mod metadata;
 mod pages;
+mod session;
+pub(crate) use pages::query_fields;
+pub(crate) use session::{resolve_create, StreamOptions};
 
 pub use environments::{
     resolve_create_environment, resolve_environment, resolve_environment_file_create,
@@ -95,6 +98,14 @@ pub struct CreateSessionBody {
     pub prompt_cache_options: UpdateField<Value>,
     #[serde(default)]
     pub stream: bool,
+    #[serde(default)]
+    pub stream_options: UpdateField<Value>,
+    #[serde(default)]
+    pub review: UpdateField<Value>,
+    #[serde(default)]
+    pub spend_control: UpdateField<Value>,
+    #[serde(default)]
+    pub access_programs: UpdateField<Value>,
 }
 
 /// The official `SessionAgentConfigParam` overrides plus the historical
@@ -162,6 +173,10 @@ pub struct UpdateSessionBody {
     #[serde(default)]
     pub review: UpdateField<Value>,
     #[serde(default)]
+    pub spend_control: UpdateField<Value>,
+    #[serde(default)]
+    pub access_programs: UpdateField<Value>,
+    #[serde(default)]
     pub vault_ids: UpdateField<Value>,
 }
 
@@ -197,9 +212,10 @@ pub fn resolve_logical_id(
     body: &CreateSessionBody,
     headers: &HeaderMap,
 ) -> Result<LogicalId, SwarmError> {
+    let key = pages::idempotency_key(headers)?;
     match body.logical_id.as_deref() {
         Some(value) => LogicalId::parse(value),
-        None => match pages::idempotency_key(headers)? {
+        None => match key {
             Some(key) => Ok(LogicalId::derived_from_idempotency_key(&key)),
             None => Ok(LogicalId::generate()),
         },
@@ -589,11 +605,11 @@ pub fn parse_update_body(
             "content-type must be application/json",
         ));
     }
-    let value: Value = serde_json::from_slice(bytes).map_err(|error| {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| {
         SwarmError::new(
             ErrorKind::BadRequest,
             ErrorCode::InvalidRequest,
-            format!("failed to parse the JSON body: {error}"),
+            "invalid JSON request body",
         )
     })?;
     if value.is_null() {
@@ -605,11 +621,18 @@ pub fn parse_update_body(
         return Ok(None);
     }
     serde_json::from_value(value).map(Some).map_err(|error| {
-        let message = format!("failed to deserialize the update body: {error}");
-        if message.contains("unknown field") {
-            SwarmError::new(ErrorKind::BadRequest, ErrorCode::UnknownField, message)
+        if error.to_string().contains("unknown field") {
+            SwarmError::new(
+                ErrorKind::BadRequest,
+                ErrorCode::UnknownField,
+                "unknown update field",
+            )
         } else {
-            SwarmError::new(ErrorKind::BadRequest, ErrorCode::InvalidRequest, message)
+            SwarmError::new(
+                ErrorKind::BadRequest,
+                ErrorCode::InvalidRequest,
+                "invalid session update",
+            )
         }
     })
 }
@@ -620,9 +643,7 @@ pub fn resolve_update(body: UpdateSessionBody) -> Result<SessionUpdateCommand, S
     if !body.agent_id.is_keep() {
         return Err(super::agent_request::unknown_field("agent_id"));
     }
-    if !body.review.is_keep() {
-        return Err(unsupported_official_field("review"));
-    }
+    session::check_controls(&body.review, &body.spend_control, &body.access_programs)?;
     let model = match agent.as_ref().map(|agent| &agent.model) {
         None | Some(UpdateField::Keep) => None,
         Some(UpdateField::Clear) => return Err(agent_model_not_string()),
@@ -695,21 +716,8 @@ pub fn resolve_update(body: UpdateSessionBody) -> Result<SessionUpdateCommand, S
         Some(UpdateField::Clear) => Some(Vec::new()),
         Some(UpdateField::Set(value)) => Some(resolve_tools_value(value, "agent.tools")?),
     };
-    let metadata = match body.metadata {
-        UpdateField::Keep => UpdateField::Keep,
-        UpdateField::Clear => UpdateField::Clear,
-        UpdateField::Set(value) => UpdateField::Set(resolve_metadata(&value, "metadata")?),
-    };
-    let prompt_cache_options = match body.prompt_cache_options {
-        UpdateField::Keep => UpdateField::Keep,
-        UpdateField::Clear => UpdateField::Clear,
-        UpdateField::Set(value) => match resolve_prompt_cache_options(&value)? {
-            Some(options) => UpdateField::Set(options),
-            // Only `null` resolves to `None`; `{}` resolves to the official
-            // default TTL (`30m`).
-            None => UpdateField::Clear,
-        },
-    };
+    let metadata = session::metadata(body.metadata)?;
+    let prompt_cache_options = session::prompt_cache(body.prompt_cache_options)?;
     Ok(SessionUpdateCommand {
         model,
         mcp_tools,
@@ -734,3 +742,8 @@ mod tests;
 
 #[cfg(test)]
 mod session_agent_tests;
+
+#[cfg(test)]
+mod events_tests;
+#[cfg(test)]
+mod mcp_tests;

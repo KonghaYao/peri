@@ -14,6 +14,9 @@ use super::{
     SwarmTurnUsageRow, TurnClaim, TurnReservation, MAX_BINDING_PAGE,
 };
 
+#[cfg(test)]
+#[path = "memory_faults.rs"]
+mod faults;
 #[path = "memory_session_agent.rs"]
 mod session_agent;
 #[path = "memory_v3.rs"]
@@ -42,6 +45,8 @@ pub struct MemorySwarmStore {
     /// modelling the 202's reservation failing while later writes succeed.
     #[cfg(test)]
     turn_reservation_failures: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    lost_reservation_replies: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     binding_write_failure: std::sync::atomic::AtomicBool,
     /// Test-only: the next hosted create persists its rows and then reports an
@@ -142,161 +147,6 @@ impl MemorySwarmStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Test-only: make the next `count` approval settlement appends fail.
-    #[cfg(test)]
-    pub(crate) fn fail_next_settlement_appends(&self, count: usize) {
-        self.settlement_failures
-            .store(count, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Test-only: make the next `count` item batches fail before any write.
-    #[cfg(test)]
-    pub(crate) fn fail_next_appends(&self, count: usize) {
-        self.append_failures
-            .store(count, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Test-only: make the next `count` terminal turn writes fail before the row
-    /// is touched. Opening writes (queued/in_progress) still succeed, so a test
-    /// can fail only the close and then let a later read reconcile it (#732).
-    #[cfg(test)]
-    pub(crate) fn fail_next_terminal_writes(&self, count: usize) {
-        self.terminal_write_failures
-            .store(count, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Test-only: make the next `count` `queued` reservations fail before the
-    /// row is touched. The input receipt is written first, so the failed receipt
-    /// can be replayed and the store keeps serving the next (new-key) input.
-    #[cfg(test)]
-    pub(crate) fn fail_next_turn_reservations(&self, count: usize) {
-        self.turn_reservation_failures
-            .store(count, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_next_binding_write(&self) {
-        self.binding_write_failure
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Test-only: persist the next hosted create, then return an error, as when
-    /// the COMMIT lands but the response is lost.
-    #[cfg(test)]
-    pub(crate) fn fail_next_binding_write_after_commit(&self) {
-        self.binding_write_after_commit
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Test-only: make the next hosted create fail with a deterministic
-    /// conflict before any row is written.
-    #[cfg(test)]
-    pub(crate) fn fail_next_binding_write_with_conflict(&self) {
-        self.binding_write_conflict
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Test-only: make the next hosted create persist this other session's row
-    /// and binding, then fail — the identity race winner's state.
-    #[cfg(test)]
-    pub(crate) fn fail_next_binding_write_with_foreign_commit(
-        &self,
-        row: SwarmSessionRow,
-        binding: SwarmBindingRow,
-    ) {
-        *self
-            .foreign_commit
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((row, binding));
-    }
-
-    /// Test-only: let the next `skips` session reads succeed, then fail every
-    /// read (used to exercise an unreadable post-failure recheck).
-    #[cfg(test)]
-    pub(crate) fn fail_session_reads_after(&self, skips: usize) {
-        *self
-            .session_read_fault
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(skips);
-    }
-
-    /// Test-only: re-insert this session row and binding immediately after the
-    /// next session delete, modelling a same-id replacement create racing the
-    /// deletion.
-    #[cfg(test)]
-    pub(crate) fn replace_session_after_next_delete(
-        &self,
-        row: SwarmSessionRow,
-        binding: SwarmBindingRow,
-    ) {
-        *self
-            .replacement_after_delete
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((row, binding));
-    }
-
-    #[cfg(test)]
-    fn check_session_read(&self) -> Result<(), StoreError> {
-        let mut fault = self
-            .session_read_fault
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match *fault {
-            Some(0) => Err(StoreError::Unavailable(
-                "injected session read failure".to_owned(),
-            )),
-            Some(skips) => {
-                *fault = Some(skips - 1);
-                Ok(())
-            }
-            None => Ok(()),
-        }
-    }
-
-    #[cfg(test)]
-    fn check_turn_write(&self, status: TurnStatus) -> Result<(), StoreError> {
-        if status == TurnStatus::Queued {
-            let remaining = self
-                .turn_reservation_failures
-                .load(std::sync::atomic::Ordering::SeqCst);
-            if remaining > 0 {
-                self.turn_reservation_failures
-                    .store(remaining - 1, std::sync::atomic::Ordering::SeqCst);
-                return Err(StoreError::Unavailable(
-                    "injected turn reservation failure".to_owned(),
-                ));
-            }
-            return Ok(());
-        }
-        if status.is_open() {
-            return Ok(());
-        }
-        let remaining = self
-            .terminal_write_failures
-            .load(std::sync::atomic::Ordering::SeqCst);
-        if remaining > 0 {
-            self.terminal_write_failures
-                .store(remaining - 1, std::sync::atomic::Ordering::SeqCst);
-            return Err(StoreError::Unavailable(
-                "injected terminal turn write failure".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn check_binding_write(&self) -> Result<(), StoreError> {
-        if self
-            .binding_write_failure
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(StoreError::Unavailable(
-                "injected binding write failure".into(),
-            ));
-        }
-        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, MemoryState> {
@@ -564,18 +414,7 @@ impl SwarmStore for MemorySwarmStore {
 
     async fn swarm_append_item(&self, row: SwarmItemRow) -> Result<(), StoreError> {
         #[cfg(test)]
-        if row.payload.get("state").and_then(Value::as_str) == Some("settled") {
-            let remaining = self
-                .settlement_failures
-                .load(std::sync::atomic::Ordering::SeqCst);
-            if remaining > 0 {
-                self.settlement_failures
-                    .store(remaining - 1, std::sync::atomic::Ordering::SeqCst);
-                return Err(StoreError::Unavailable(
-                    "injected approval settlement append failure".to_owned(),
-                ));
-            }
-        }
+        self.check_append(std::slice::from_ref(&row), false)?;
         let mut state = self.lock();
         let items = state.items.entry(row.logical_id.clone()).or_default();
         if items.contains_key(&row.seq) {
@@ -593,43 +432,8 @@ impl SwarmStore for MemorySwarmStore {
         rows: &[SwarmItemRow],
         progress: Option<SwarmSessionUpdate>,
     ) -> Result<(), StoreError> {
-        // Test-only fault injection: one batch counts as one append, and it
-        // rejects before any row is written.
         #[cfg(test)]
-        if self
-            .append_failures
-            .load(std::sync::atomic::Ordering::SeqCst)
-            > 0
-        {
-            let remaining = self
-                .append_failures
-                .load(std::sync::atomic::Ordering::SeqCst);
-            self.append_failures
-                .store(remaining - 1, std::sync::atomic::Ordering::SeqCst);
-            return Err(StoreError::Unavailable(
-                "injected append failure".to_owned(),
-            ));
-        }
-        // Test-only fault injection: a settlement row rejects the batch before
-        // any row is written.
-        #[cfg(test)]
-        if self
-            .settlement_failures
-            .load(std::sync::atomic::Ordering::SeqCst)
-            > 0
-            && rows
-                .iter()
-                .any(|row| row.payload.get("state").and_then(Value::as_str) == Some("settled"))
-        {
-            let remaining = self
-                .settlement_failures
-                .load(std::sync::atomic::Ordering::SeqCst);
-            self.settlement_failures
-                .store(remaining - 1, std::sync::atomic::Ordering::SeqCst);
-            return Err(StoreError::Unavailable(
-                "injected approval settlement append failure".to_owned(),
-            ));
-        }
+        self.check_append(rows, true)?;
         // One lock scope for validation and mutation: the caller retries a
         // conflict with a reloaded `MAX(seq)`, which is only sound if a
         // rejected run left no row behind, and a missing progress session must
@@ -820,11 +624,11 @@ impl SwarmStore for MemorySwarmStore {
             .inputs
             .get_mut(&(logical_id.to_owned(), input_id.to_owned()))
         {
-            Some(row) => {
+            Some(row) if row.state == InputState::Accepted || row.state == state => {
                 row.state = state;
                 Ok(true)
             }
-            None => Ok(false),
+            _ => Ok(false),
         }
     }
 
@@ -898,6 +702,8 @@ impl SwarmStore for MemorySwarmStore {
             return Ok(TurnReservation::Existing(existing.status));
         }
         turns.insert((row.created_at, row.turn_id.clone()), row);
+        #[cfg(test)]
+        self.check_reservation_reply()?;
         Ok(TurnReservation::Inserted)
     }
 
@@ -933,23 +739,25 @@ impl SwarmStore for MemorySwarmStore {
         let turns = state.turns.entry(row.logical_id.clone()).or_default();
         // Keep the opening `created_at`: a terminal write carries the same
         // value, but the store must not re-key the row if a caller omits it.
-        let existing = turns
-            .iter()
-            .find(|((_, turn_id), _)| turn_id == &row.turn_id)
-            .map(|((created_at, _), existing)| (*created_at, existing.usage.clone()));
-        let (created_at, stored_usage) = match existing {
-            Some((created_at, usage)) => (created_at, usage),
-            None => (row.created_at, None),
-        };
-        turns.retain(|(_, turn_id), _| turn_id != &row.turn_id);
         let mut row = row;
-        row.created_at = created_at;
-        // Same rule as the PostgreSQL `COALESCE`: an absent usage keeps the
-        // stored value instead of erasing an earlier observation.
-        if row.usage.is_none() {
-            row.usage = stored_usage;
+        if let Some(existing) = turns
+            .values_mut()
+            .find(|stored| stored.turn_id == row.turn_id)
+        {
+            if row.status.is_open()
+                && (!existing.status.is_open()
+                    || (row.status == TurnStatus::Queued && existing.status != TurnStatus::Queued))
+            {
+                return Err(super::turn_regression());
+            }
+            row.created_at = existing.created_at;
+            if row.usage.is_none() {
+                row.usage = existing.usage.take();
+            }
+            *existing = row;
+        } else {
+            turns.insert((row.created_at, row.turn_id.clone()), row);
         }
-        turns.insert((created_at, row.turn_id.clone()), row);
         Ok(())
     }
 
@@ -1055,6 +863,7 @@ impl SwarmStore for MemorySwarmStore {
         completed_at: i64,
         error: Option<Value>,
     ) -> Result<u64, StoreError> {
+        crate::store::require_terminal_status(status)?;
         let mut state = self.lock();
         let Some(turns) = state.turns.get_mut(logical_id) else {
             return Ok(0);

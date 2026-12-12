@@ -255,60 +255,49 @@ pub fn build_router(state: AppState) -> Router {
     let registry_routes: Router<AppState> = Router::new()
         .route(
             "/v1/agents",
-            get(agents::list_agents)
-                .post(agents::create_agent)
-                .fallback(agents::method_not_allowed),
+            get(agents::list_agents).post(agents::create_agent),
         )
         .route(
             "/v1/agents/environments/templates",
-            get(templates::list_templates)
-                .post(templates::create_template)
-                .fallback(agents::method_not_allowed),
+            get(templates::list_templates).post(templates::create_template),
         )
         .route(
             "/v1/agents/environments/templates/{environment_template_id}",
             get(templates::get_template)
                 .post(templates::update_template)
-                .delete(templates::delete_template)
-                .fallback(agents::method_not_allowed),
+                .delete(templates::delete_template),
         )
         .route(
             "/v1/agents/automations",
-            get(automations::list_automations)
-                .post(automations::create_automation)
-                .fallback(agents::method_not_allowed),
+            get(automations::list_automations).post(automations::create_automation),
         )
         .route(
             "/v1/agents/automations/{automation_id}",
             get(automations::get_automation)
                 .post(automations::update_automation)
-                .delete(automations::delete_automation)
-                .fallback(agents::method_not_allowed),
+                .delete(automations::delete_automation),
         )
         .route(
             "/v1/agents/automations/{automation_id}/pause",
-            post(automations::pause_automation).fallback(agents::method_not_allowed),
+            post(automations::pause_automation),
         )
         .route(
             "/v1/agents/automations/{automation_id}/resume",
-            post(automations::resume_automation).fallback(agents::method_not_allowed),
+            post(automations::resume_automation),
         )
         .route(
             "/v1/agents/automations/{automation_id}/invocations",
-            get(automations::list_invocations)
-                .post(automations::trigger_invocation)
-                .fallback(agents::method_not_allowed),
+            get(automations::list_invocations).post(automations::trigger_invocation),
         )
         .route(
             "/v1/agents/automations/{automation_id}/invocations/{invocation_id}",
-            get(automations::get_invocation).fallback(agents::method_not_allowed),
+            get(automations::get_invocation),
         )
         .route(
             "/v1/agents/{agent_id}",
             get(agents::get_agent)
                 .post(agents::update_agent)
-                .delete(agents::delete_agent)
-                .fallback(agents::method_not_allowed),
+                .delete(agents::delete_agent),
         );
     let sessions = Router::new()
         .merge(vault_routes)
@@ -402,6 +391,7 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/agents/sessions/{logical_id}/subagents/{subagent_id}/turns/{turn_id}/items",
             get(handlers::unsupported_resource),
         )
+        .method_not_allowed_fallback(error::method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), auth::guard));
     // OpenAI-compatible passthrough (opt-in): the same Bearer gate as every
@@ -410,6 +400,7 @@ pub fn build_router(state: AppState) -> Router {
     let openai_compat = Router::new()
         .route("/v1/chat/completions", post(openai::chat_completions))
         .route("/v1/models", get(openai::list_models))
+        .method_not_allowed_fallback(error::method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), auth::guard));
     #[cfg(feature = "telemetry")]
@@ -418,6 +409,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(handlers::healthz))
         .merge(sessions)
         .merge(openai_compat)
+        .fallback(error::unknown_route)
         .with_state(state);
     #[cfg(feature = "telemetry")]
     let router = if layer_state.telemetry().is_some() {

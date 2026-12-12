@@ -240,46 +240,23 @@ impl ItemLog {
                     (turn_id, phase, output_index)
                 };
                 let (turn_id, phase, output_index) = facts;
-                let item = OfficialMessageItem::assistant(&view.item_id, &turn_id, text)
-                    .with_phase(Some(&phase));
                 let mut events = Vec::with_capacity(if emit_added { 5 } else { 3 });
                 if emit_added {
-                    events.push(OfficialEvent::turn_assistant_item_added(
-                        &view.item_id,
-                        &self.logical_id,
-                        &turn_id,
-                        item.clone(),
-                    ));
-                    events.push(OfficialEvent::turn_content_part_added(
+                    events.extend(OfficialEvent::assistant_start(
                         &view.item_id,
                         &self.logical_id,
                         &turn_id,
                         output_index,
-                        text,
                     ));
                 }
-                events.push(OfficialEvent::turn_output_text_done(
+                events.extend(OfficialEvent::assistant_done(
                     view.seq,
                     &self.logical_id,
                     &turn_id,
                     &view.item_id,
                     output_index,
                     text,
-                ));
-                events.push(OfficialEvent::turn_content_part_done(
-                    view.seq,
-                    &self.logical_id,
-                    &turn_id,
-                    &view.item_id,
-                    output_index,
-                    text,
-                ));
-                events.push(OfficialEvent::turn_item_done(
-                    view.seq,
-                    &self.logical_id,
-                    &turn_id,
-                    output_index,
-                    item,
+                    &phase,
                 ));
                 events
             }

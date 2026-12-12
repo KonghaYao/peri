@@ -222,10 +222,14 @@ impl CommitJob {
             }
         };
         match reserved {
-            TurnReservation::Inserted => {}
+            // This commit inserted the receipt. A lost reservation reply can
+            // make its own retry observe an existing queued row. Hand it off
+            // and let the runner's durable claim choose the only prompt.
+            TurnReservation::Inserted | TurnReservation::Existing(TurnStatus::Queued) => {}
             TurnReservation::Existing(_) => {
-                // Another acceptance already registered this turn. Never hand
-                // it off twice; the first owner keeps the execution.
+                // Already claimed or terminal. Drop only our pending item so
+                // the local gate cannot remain occupied by a phantom turn.
+                runtime.log.abandon_unstarted_turn(&turn_id);
                 let outcome = AcpSwarmService::input_outcome(
                     store_ref,
                     &prepared.logical_id,
@@ -289,7 +293,6 @@ impl CommitJob {
                 turn_id,
                 input_id: Some(prepared.submission.input_id.clone()),
                 vault_hold,
-                require_reservation: true,
             },
         );
         if prepared.wait_terminal {

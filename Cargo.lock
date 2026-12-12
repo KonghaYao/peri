@@ -4438,6 +4438,7 @@ dependencies = [
  "parking_lot",
  "peri-acp",
  "peri-acp-types",
+ "peri-config",
  "peri-resources",
  "peri-sandbox-protocol",
  "peri-time",

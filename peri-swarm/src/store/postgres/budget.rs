@@ -71,6 +71,19 @@ pub(super) fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
     )
 }
 
+/// Keep COMMIT outside the cancellable preparation window. Otherwise a
+/// timeout while the server is acknowledging COMMIT looks like a rollback
+/// and the caller could replay an already committed operation.
+pub(super) async fn commit_batch<'a, T>(
+    operation: &'static str,
+    statements: usize,
+    prepare: impl Future<Output = Result<(sqlx::Transaction<'a, sqlx::Postgres>, T), StoreError>>,
+) -> Result<T, StoreError> {
+    let (transaction, result) = within_batch(operation, statements, prepare).await?;
+    super::commit(operation, transaction).await?;
+    Ok(result)
+}
+
 /// Run the pre-commit part of one explicit transaction under the batch budget.
 ///
 /// The future must return the transaction **uncommitted**: the caller commits it

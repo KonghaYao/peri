@@ -578,7 +578,7 @@ fn model_check(config: &BootstrapConfig, env: &CheckEnv) -> ModelCheck {
             configured: false,
         };
     };
-    match crate::bootstrap::parse_settings_profiles(&document) {
+    match crate::config::parse_settings_profiles(&document) {
         Ok(profiles) => ModelCheck {
             check: CheckEntry::new(
                 "config.model_settings",

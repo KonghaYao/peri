@@ -375,11 +375,11 @@ fn init_subscriber(tracer: Option<SdkTracer>) {
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER));
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_target(false)
-        .with_filter(filter);
     match tracer {
         Some(tracer) => {
+            let fmt_layer = tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .with_filter(filter);
             let telemetry_layer = tracing_opentelemetry::layer()
                 .with_tracer(tracer)
                 .with_filter(filter_fn(|metadata| {
@@ -391,9 +391,22 @@ fn init_subscriber(tracer: Option<SdkTracer>) {
                 .try_init();
         }
         None => {
-            let _ = tracing_subscriber::registry().with(fmt_layer).try_init();
+            let _ = console_subscriber(filter).try_init();
         }
     }
+}
+
+fn console_subscriber(
+    filter: tracing_subscriber::EnvFilter,
+) -> impl tracing::Subscriber + Send + Sync {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    // With a single output the filter belongs to the entire subscriber.
+    // Otherwise a rejected log::log_enabled! probe (e.g. a PostgreSQL NOTICE)
+    // can leave a per-layer disabled bit for the next event on this thread.
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_target(false))
+        .with(filter)
 }
 
 /// Recording handle for the HTTP middleware. Construction is cheap; a no-op

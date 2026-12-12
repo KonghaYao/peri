@@ -4,9 +4,10 @@
 //! registry is optional in [`AppState`]: without one every route fails closed
 //! with `503 registry_unavailable` instead of serving an empty list.
 
+use super::error::Path;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -14,7 +15,7 @@ use axum::Json;
 use super::agent_request;
 use super::error::from_bytes_rejection;
 use super::AppState;
-use crate::domain::{ErrorCode, ErrorKind, SwarmError, MAX_AGENT_LIMIT};
+use crate::domain::{SwarmError, MAX_AGENT_LIMIT};
 use crate::service::agents as agents_service;
 
 /// `POST /v1/agents`: `201 Agent`.
@@ -68,14 +69,4 @@ pub(crate) async fn delete_agent(
 ) -> Result<Response, SwarmError> {
     let deleted = agents_service::delete_agent(state.registry()?.agents()?, &agent_id).await?;
     Ok(Json(deleted).into_response())
-}
-
-/// Unsupported method on a registered Agents path: JSON envelope, not an
-/// empty-body `405`.
-pub(crate) async fn method_not_allowed() -> Result<Response, SwarmError> {
-    Err(SwarmError::new(
-        ErrorKind::MethodNotAllowed,
-        ErrorCode::MethodNotAllowed,
-        "method not allowed",
-    ))
 }

@@ -265,6 +265,17 @@ async fn deliver_existing_session(
 }
 
 fn classify(error: SwarmError, pause_on_missing_target: bool) -> DeliveryResult {
+    // A spent input key cannot be retried. Minting a replacement key would
+    // silently turn the same invocation into a second execution.
+    if error.code() == ErrorCode::QueueUnavailable
+        && error
+            .details()
+            .get("receipt")
+            .and_then(serde_json::Value::as_str)
+            == Some("failed")
+    {
+        return permanent(&error);
+    }
     match error.kind() {
         ErrorKind::NotFound if pause_on_missing_target => target_session_failed(),
         ErrorKind::Conflict => {
@@ -347,6 +358,21 @@ fn is_target_agent_rejection(error: &SwarmError) -> bool {
 mod tests {
     use super::{agent_failure, classify};
     use crate::domain::{ErrorCode, ErrorKind, SwarmError};
+
+    #[test]
+    fn spent_receipts_fail_without_retrying_or_pausing_the_target() {
+        let error = SwarmError::queue_unavailable("reserve_turn")
+            .with_details(serde_json::json!({"receipt": "failed"}));
+        assert!(matches!(
+            classify(error, true),
+            super::DeliveryResult::Failed { pause: false, .. }
+        ));
+        let transient = SwarmError::queue_unavailable("put_input");
+        assert!(matches!(
+            classify(transient, true),
+            super::DeliveryResult::Retry { .. }
+        ));
+    }
 
     #[test]
     fn transient_deployment_errors_retry_and_other_422_do_not_pause() {

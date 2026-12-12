@@ -9,7 +9,17 @@
 3. `POST .../{id}/events` 接受一条消息、取消或 MCP 审批回复。消息的 `202` 表示已持久化输入收据、用户 item 和 turn 预留。模型的输出和终态从 SSE、items 或 turns 读取。官方 events 信封只受理一条，不提供整批原子提交。
 4. 重试同一输入需复用同一 `inputId` 或 `Idempotency-Key` 字节串。相同内容返回已有回执，不重复执行；不同内容为 `409 input_conflict`。无键的官方消息生成一次性 ID。创建用的幂等键稳定的是 logical ID；对已空闲会话再次提交带初始输入的 create 可能发起新 turn。要保证追问去重，请使用 events 的输入键。
 
+普通输入先登记不可撤销的收据，再记录用户条目并预留 turn。每条收据从 `accepted` 走向 `handed_off` 或 `failed`，重复写同一状态安全，迟到的相反结算不能改写结果。预留或启动失败的收据再次提交返回 `503 queue_unavailable`，确认失败后可用新键重提。已启动的 turn 不能再排队，已结束的 turn 不能被迟到的启动写入重新打开。恢复时仍以 turn 记录判定执行结果。[收据提交](../../peri-swarm/src/actor/service/commit.rs) · [持久化并发测试](../../peri-swarm/src/store/postgres/contract_test/turns.rs)
+
 会话同一时刻只准入一个普通 turn，已持久化但尚未启动的 turn 也占位。冲突返回 `409 turn_in_progress`。取消只向已取得 slot 的 turn 投递，空闲取消可成为 no-op；取消收到 202 不证明执行已停止。首次下发失败不写成功收据，同键重试下发失败会标示原收据已受理。actor 重启后不会把同一取消键误投给新的 turn。[准入与控制](../../peri-swarm/src/actor/service) · [HTTP 契约测试](../../peri-swarm/tests/it/http_contract)
+
+## SDK 请求边界
+
+兼容基线包含官方 Node `openai@7.73.0` 的 `client.beta.agents.sessions`。HTTP 层把 SDK 请求、旧版别名和流选项转换为服务命令。对声明不一致的 `tools` 与 `agent.tools` 返回 400，包括一侧明确传入空列表或 `null` 而另一侧授予工具的情况。工具准入及旧会话恢复共用 Peri 的允许列表解析规则。已存声明不可解释时，当前连接的工具列表关闭，原始记录保持不变。
+
+鉴权头、协议期望头、beta 头和幂等键各至多一份。会话、环境和文件列表按解码后的参数名拒绝重复键。事件游标的多个来源必须一致，序号范围为 0 到有符号 64 位整数上限。错误对象 `error` 包含 `type`、`message`、`param`、`code` 和 `details`。已知的字段路径放入 `param`，其他情况为 `null`。原有 Peri 错误码和详情继续可读。
+
+创建或更新支持 `review: "none"`，其他 review 配置返回 400。当前网关没有计费和访问计划执行能力，`spend_control` 返回 `{"limit":null,"consumed":null}`。请求可省略预算，或用 `null` 和 `{"limit":null}` 表示无限额。正整数分限额和 `access_programs` 返回 422。验证在创建工作目录和启动执行前完成。
 
 ## 保存的 Agent 如何绑定到会话
 
@@ -31,6 +41,10 @@ list 的 `agent_id` 按会话快照精确过滤后才分页。`root` 只匹配 i
 发送审批答复时须给出当前 request ID，决策支持 approve、deny、cancel。禁止将旧 turn 的审批重定向到新 turn。先交付给活动请求，再持久化结算，最后从内存待办移除。送达失败返回 502；结算写入失败返回 `503 required_action_settlement_failed` 并保留待办。重连时先结算过期项，回放按 pending/settled 折叠，再补当前有效快照，覆盖申请早于游标但仍待答复的情况。审批结算本身不会结束 turn。更新会话可替换支持的模型、工具、metadata 与 prompt cache 选项，修改 instructions 不受支持。更新和删除在 live turn 存在时返回冲突；无 live runtime 但持久 turn 仍开放时，返回 `session_resume_required`，先完成恢复判定。[审批验证](../verification/peri-swarm-requires-action-2026-11-21.md) · [子线程投影](../verification/peri-swarm-subagents-2026-11-27.md)
 
 ## 事件日志与续读
+
+流式创建在 JSON 请求体中传 `stream: true`，可选 `stream_options.include_obfuscation`。独立订阅使用 `GET .../{id}/events?include_obfuscation=false` 关闭填充。两者默认在官方事件加随机字母数字 `obfuscation`，仅影响当前连接。自定义帧、持久行、事件身份与续读游标都不包含填充。非流式创建附带 `stream_options` 返回 400。
+
+实时和回放用同一个事件构造器。助手开始时，`item.added` 的状态为 `in_progress` 且内容为空，`content_part.added` 开始一个空文本块。完成时按顺序发 `output_text.done`、`content_part.done` 和带完整文本的 `item.done`，SDK 通过最终条目收集 `finalResult()`。
 
 `GET .../{id}/events` 无游标时从当前末尾监听；指定 `afterSeq=0` 才从头回放。有游标时先补读 `seq > after` 的 backlog，再接实时广播。网关重启后，即使尚未重新附着 ACP 宿主，已登记的会话也可从持久化日志订阅；当新输入重新附着宿主时，同一订阅继续收到事件。`Last-Event-ID`、`?afterSeq=`、`?after=` 同时给出时必须相等，否则返回 `400 conflicting_cursor`。持久化 item 的 SSE `id` 等于递增的 `seq`。实时 delta、turn、官方事件和 gap 都不推进持久游标。收到 gap 或断流时，用最后一个已处理持久 item 的序号补读；只按实时 delta 的数量续读会遗漏或重复内容。
 

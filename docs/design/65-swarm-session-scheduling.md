@@ -1,6 +1,6 @@
 # Swarm 会话调度与共享运行时
 
-> **状态**　已批准目标。Mini 用于单机开发与本地验证，Cluster 承担正式部署。本文规定两者的代码边界、故障语义和等价条件。当前实现见[托管宿主](60-swarm-host.md)与[代码索引](../code-index/peri-swarm.md)，通过情况以[验收映射](../verification/feature-acceptance.md)为准。
+> **状态**　现行架构与验收约束。Mini 用于单机开发与本地验证，Cluster 承担正式部署。本文规定两者的代码边界、故障语义和等价条件。当前实现见[托管宿主](60-swarm-host.md)与[代码索引](../code-index/peri-swarm.md)，通过情况以[验收映射](../verification/feature-acceptance.md)为准。
 
 **两种部署执行同一份会话代码。唯一可替换的运行时组件是会话调度器。** 它决定请求送到哪里、怎样保持执行者存活、何时通知它退役。会话是否有权执行、能否休眠、怎样恢复、客户端看到什么，由共享代码决定。
 
@@ -16,7 +16,7 @@
 
 Mini 不安装或启动 Rivet，不派生 Swarm worker，不提供多进程模式、负载均衡、选主或水平扩容。完整二进制的 `--mini` 也不连接 Engine。PostgreSQL、`peri-sandbox` 和工具进程保留已有边界。单机测试使用本机端点，既有普通 Sandbox 服务可自行组织执行池，Swarm 无需感知其拓扑。
 
-两种调度器互斥。一个部署的活动会话集合只交给一种调度器。禁止让两套宿主同时写同一批会话。Mini 对同一状态库的重复启动应尽早拒绝，部署可用专用 PostgreSQL 连接持有进程期 advisory lock，单独划分锁名，失联即停止新准入并排空。该保护只防误启。切换模式仍须停旧宿主、核对停止证明。数据库锁、机器 UUID 和 Automation 租约都不能证明外部工具已经退出。
+两种调度器互斥。一个部署的活动会话集合只交给一种调度器。禁止让两套宿主同时写同一批会话。Mini 用专用 PostgreSQL 连接持有状态库进程锁（advisory lock），拒绝同库重复启动。失联触发停止新准入和排空。Cluster 不获取这把独占锁。该保护只防误启。切换模式仍须停旧宿主、核对停止证明。数据库锁、机器 UUID 和 Automation 租约都不能证明外部工具已经退出。
 
 ## 2. 一条调用链
 
@@ -40,13 +40,13 @@ flowchart TD
 
 ### 代码所有权
 
-沿用 `peri-swarm` crate 和现有领域类型。下表的名称表示职责。搬移已有实现时删除旧入口，避免用两份相似的实现维持一致性。
+`peri-swarm` 在同一 crate 中复用领域类型、服务端口和 Peri 运行时。下表规定各层职责。
 
 | 责任 | 单一实现 | 调度器可做的事 |
 | --- | --- | --- |
 | 进程装配 | 配置校验、双库与共享池、TLS、鉴权、Vault、路由、自动化、观测、信号和排空 | 选择并启动本地目录或 Rivet 注册表，报告就绪或故障 |
 | 公开服务 | 一份生产 `SwarmService` 面向 HTTP 和自动化。列表、聚合、环境与资源 CRUD 走已有共享服务。注册表继续使用同一状态库 | 对需要会话归属的操作按键转交 |
-| 单会话执行者 | 从 `AcpSwarmService` 提取。一次激活只对应一个 ID，持有至多一个活动 ACP Host、准入状态、订阅通道、取消收据缓存及受管任务 | 创建并定位该对象，安排任务，传递停止信号 |
+| 单会话执行者 | `AcpSwarmService` 的一次激活只对应一个 ID，持有至多一个活动 ACP Host、准入状态、订阅通道、取消收据缓存及受管任务 | 创建并定位该对象，安排任务，传递停止信号 |
 | 会话恢复 | 校验根身份、冻结配置、工作区、开放 turn、孤立审批和 Vault 停止证明 | 在激活、休眠、销毁时调用共享逻辑 |
 | 事件与错误 | 统一回放和实时衔接、分页、审批快照、背压、错误码、HTTP 投影和脱敏 | 本地传递类型化值，或编解码 Rivet action 和流。传输故障保留来源 |
 | 业务执行 | Peri Agent、ACP、子 Agent、MCP、工具策略、消息、MQ、usage 与终态 | 无业务分支 |
@@ -55,18 +55,18 @@ flowchart TD
 
 `src/scheduler/` 继续负责 **Automation 定时投递**。会话调度单列为 `src/dispatch/`，避免混用两种租约。HTTP、Automation、Store、ACP、Sandbox、Vault 和投影代码均不读取运行模式。Rivet SDK 类型、actor context、网络信封只出现在 Cluster 适配器及其装配与测试边界。测试替身可以实现公开端口，不能成为第三条生产路径。
 
-### 现有代码如何收敛
+### 实现边界
 
-| 现有边界 | 目标归属 | 允许移除旧路径的条件 |
-| --- | --- | --- |
-| [Mini 启动](../../peri-swarm/src/bootstrap/mini.rs)和[完整启动](../../peri-swarm/src/bootstrap.rs)各自装配服务 | 一套部署装配和关闭过程，注入调度器。保留命令行兼容入口 | 两端启动失败和信号排空均无遗留资源 |
-| [本地服务](../../peri-swarm/src/actor/service.rs)与[远端服务](../../peri-swarm/src/gateway/rivet_service.rs)都实现业务端口 | 跨会话查询收归共享服务。按键操作进入同一个单会话处理器 | 公开命令、错误和资源副作用均通过同一套断言 |
-| Mini 的多会话表和全局锁，Cluster 的每 actor 服务 | 本地目录和 Rivet 各自找到同一类型的执行者。创建、恢复、取消和订阅归单个 ID | 同键唯一、异键可并行、跨键共享环境保护有效 |
-| [HTTP](../../peri-swarm/src/http/handlers.rs)、[定时投递](../../peri-swarm/src/scheduler/delivery.rs)与 [Actor](../../peri-swarm/src/actor/swarm.rs)分别启动待执行工作 | 执行者在受理时取得执行责任，调度器只提供托管机制 | 受理后立即断开也能完成或明确中断，外部调用无重复 |
-| Rivet 回调中的恢复、回放和关闭 | 公共激活、订阅、退役代码。回调只转发通知 | 两端的冷读、重启、审批、流中断、Vault 和空闲回收一致 |
-| [完整构建特性](../../peri-swarm/Cargo.toml)绑定调度与遥测 | 启动时只选调度器，构建时可独立选择依赖 | 精简、仅遥测、仅 Rivet、完整构建均能独立验收 |
+| 边界 | 执行路径 |
+| --- | --- |
+| 进程 | [启动与排空](../../peri-swarm/src/bootstrap/launch.rs)统一掌管进程生命周期。[模式装配](../../peri-swarm/src/bootstrap/modes.rs)选择适配器、必要任务和统计源。[构建特性](../../peri-swarm/Cargo.toml)分别控制 Rivet 与 OTLP |
+| 业务入口 | [HTTP](../../peri-swarm/src/http/handlers.rs) 与 [Automation](../../peri-swarm/src/scheduler/delivery.rs) 通过 [`ProductionSwarmService`](../../peri-swarm/src/service/production.rs) 进入 [`SessionCommands`](../../peri-swarm/src/dispatch/port.rs)。跨会话查询由共享服务执行，列表只探测已有执行者的活动视图 |
+| Mini | [`LocalSessionDirectory`](../../peri-swarm/src/dispatch/local/directory.rs) 查找当前代次，取得命令租约后直接调用执行者。按键准入、等待、空闲期限和代次移除由 [`dispatch/local/`](../../peri-swarm/src/dispatch/local/) 管理 |
+| Cluster | [`RivetDispatch`](../../peri-swarm/src/dispatch/cluster/client.rs) 按键定位 [`SwarmActor`](../../peri-swarm/src/dispatch/cluster/actor.rs)。Actor 核对键与负载，调用同一执行者。Action 保留领域回执和错误，[内层事件流](../../peri-swarm/src/dispatch/wire.rs) 传递游标与终止原因 |
+| 执行者 | [`SessionFactory`](../../peri-swarm/src/actor/service/factory.rs) 构造按键的 [`AcpSwarmService`](../../peri-swarm/src/actor/service.rs)。[激活](../../peri-swarm/src/actor/service/activation.rs)、[宿主附着](../../peri-swarm/src/actor/service/host.rs)、[订阅](../../peri-swarm/src/actor/service/subscription.rs) 与[退役](../../peri-swarm/src/actor/service/retirement.rs)均由它协调 |
+| 执行交接 | [提交](../../peri-swarm/src/actor/service/commit.rs)与[移交](../../peri-swarm/src/actor/service/handoff.rs)绑定到所属会话。Mini 通过受管任务集托管，Cluster 先取得保活，再由 `wait_until` 托管异步 turn。同步创建在 action 内等待首轮完成 |
 
-共享执行者必须先掌握所有后台工作和订阅的生命周期，Mini 才能安全启用自动退役。先建立可比较的契约场景，再替换每条调用路径。切换时同一请求只有一条执行路径，禁止向两套实现重复发送带副作用的命令。
+`service::SessionCommands`、`actor::service::LocalSessionDirectory` 以及启用 Rivet 时的 `actor::swarm` 和 `gateway` 保留为兼容导出。每个请求只进入一个适配器。有副作用的命令不得重复投递到两个执行者。
 
 ### 调度器的最小职责
 
@@ -118,24 +118,14 @@ flowchart TD
 
 Sandbox worker 的空闲计时和工作区保留由 [67](67-sandbox-instance.md) 管理。Swarm 休眠不隐式删除环境。普通环境可以共享。Vault 走专用关闭、证明与恢复路径。
 
-### 实现入口
+### 准入和退出的实现
 
-Mini 的按键代次、命令租约、单飞初始化、有界准入与空闲期限在
-[`actor/service/local/`](../../peri-swarm/src/actor/service/local/)；共享阻断判定与停止证明在
-[`actor/service/retirement.rs`](../../peri-swarm/src/actor/service/retirement.rs)；分类活动凭证在
-[`actor/service/activity.rs`](../../peri-swarm/src/actor/service/activity.rs)。空闲关闭前经
-`session/bg-tasks` 向宿主核对仍未结算的后台任务，turn 回复里的 `pendingTasks` 只作提示。
-宿主探测只在缓存的 `pendingTasks`（`pending_background`）非零时执行；为 `0` 时跳过探测，
-直接进入其他阻断判定，因此 `0` 表示「无需核对」而不是永久事实——新 turn 会清空该快照，
-探测返回的旧值也不得覆盖更晚的 turn 快照。
-Mini 由
-`PERI_SWARM_SESSION_IDLE_SECS` 装配空闲期限（默认 300，`0` 关闭），Cluster 的
-`on_sleep`/`on_destroy` 只调用同一套退役规则，不新增计时器。
-
-`Idle` 只关闭静默代次且不结算 open turn；仍有持有者时保持原状并稍后复审。停止未确认时保留
-该代次的阻断依据，拒绝重建并返回可定位的 502，直到确认关闭或删除证明。Cluster 的引擎空闲
-属于宿主即将失去：静默代次按空闲关闭，仍有持有者（含 Vault 专用宿主）时改按宿主丢失强制
-收尾，不能报告为空闲成功；销毁回调无法返回错误，但保留未确认结局并记录最小阻断信息。
+- [共享初始化门](../../peri-swarm/src/actor/service/init.rs)按代次合并同一阶段的初始化。等待者共享结果，各自计算超时。等待者离开，受管任务仍可完成。发布者异常消失会唤醒等待者，下一次调用可以重新发起。激活成功的事实可缓存，附着后以执行者持有的宿主为准。
+- Mini [冷键准入](../../peri-swarm/src/dispatch/local/admission.rs)默认允许 32 个键并行，另有 128 个键按 FIFO 等待。并发调用同一键共享名额。取消、超时和关闭都会释放相应等待位置。新建或预订阅新键先取得许可再发布目录项。创建的许可覆盖身份预留与宿主装配，在提交首轮输入前释放。取消、审批答复不排在冷键之后。
+- Mini [命令租约](../../peri-swarm/src/dispatch/local/entry.rs)与[执行活动凭证](../../peri-swarm/src/actor/service/activity.rs)分别保护正在调用的命令和可跨请求存活的工作。只读命令在执行中阻止退役，结束后不续期。新活动、最后一次释放和关闭按代次复核。已进入删除事务的工作独立于 HTTP 请求继续运行，持有关闭权直至结局明确。不可逆操作中断且缺少停止证明时保留阻断。
+- Mini [空闲调度器](../../peri-swarm/src/dispatch/local/idle.rs)使用单调时钟，每键至多一条待触发期限，同代续期替换旧值，删除随代撤销。到期时最多并行复核 4 个键。持久状态或后台任务探测超时则重排复核。启用时由进程作为必要任务监督。环境变量 `PERI_SWARM_SESSION_IDLE_SECS` 默认 300，设为 `0` 可禁用。Cluster 使用 Rivet 的 300 秒休眠与保活机制。
+- 共享[退役规则](../../peri-swarm/src/actor/service/retirement.rs)区分空闲、删除、进程退出和宿主丢失。空闲关闭前仅在缓存的 `pendingTasks` 非零时通过 `session/bg-tasks` 向宿主核对后台任务。新 turn 清空旧快照，旧探测的返回值不得覆盖更新的快照。空闲关闭不结算 open turn。
+- 停止未确认时，目录保留阻断依据，拒绝重建并返回可定位的 502。进程排空会检查仍在关闭或未确认的目录项。Cluster 的 `on_sleep` 对静默代次执行空闲关闭，仍有持有者或专用 Vault 宿主时按宿主丢失处理。`on_destroy` 无法返回错误，需保留未确认结局并记录最小诊断信息。
 
 ## 4. 输入、流和故障语义
 
@@ -162,7 +152,7 @@ Mini 由
 | 开放 turn 丢失宿主 | 按原恢复契约标记无法确认的旧执行。保留已知结果和未知边界。未完成判定前，冲突的更新、删除或控制返回既有错误。禁止自动重放有副作用的命令 |
 | Vault | 遵循 [63](63-swarm-environments.md)、[64](64-remote-execution-identity.md)、[68](68-sandbox-vault-runtime.md)。停止证明缺失则保持未确认并拒绝重新执行，保留排空和核对入口。不得降级为普通沙箱或把未确认的审批当作孤儿 |
 
-Cluster 允许重新寻址和重建执行者。跨机在途工具无缝接管、生产多租户和特定吞吐量需要各自独立的设计与证据。
+Mini 在独占启动时[逐页核对旧宿主遗留的普通会话](../../peri-swarm/src/actor/service/lifecycle.rs)，先处理 Peri 根会话，再结算 Swarm 的开放 turn。Vault 使用专用恢复路径。Cluster 不执行跨副本的全库孤儿判定，允许按键重新寻址和重建执行者。跨机在途工具无缝接管、生产多租户和特定吞吐量需要各自独立的设计与证据。
 
 ## 5. 统一装配、观测和部署转换
 
@@ -208,8 +198,8 @@ Cluster 允许重新寻址和重建执行者。跨机在途工具无缝接管、
 ### 设计与证据入口
 
 - [60 宿主现状](60-swarm-host.md) · [61 公开 API](61-swarm-managed-api.md) · [62 注册表与投递](62-swarm-registry.md) · [63 环境](63-swarm-environments.md) · [64 身份](64-remote-execution-identity.md)
-- [Mini 入口](../../peri-swarm/src/bootstrap/mini.rs) · [完整入口](../../peri-swarm/src/bootstrap.rs) · [单会话业务来源](../../peri-swarm/src/actor/service/) · [Rivet 入口](../../peri-swarm/src/actor/swarm.rs) · [远端转发](../../peri-swarm/src/gateway/rivet_service.rs)
-- [集成测试](../../peri-swarm/tests/it/) · [功能目录](../reference/feature-catalog.md) · [验收映射](../verification/feature-acceptance.md) · [测试标准](../standards/testing.md)
+- [共享启动](../../peri-swarm/src/bootstrap/launch.rs) · [命令端口](../../peri-swarm/src/dispatch/port.rs) · [单会话执行](../../peri-swarm/src/actor/service/) · [本地调度](../../peri-swarm/src/dispatch/local/) · [集群调度](../../peri-swarm/src/dispatch/cluster/)
+- [集成测试](../../peri-swarm/tests/it/) · [双副本与故障恢复场景](../../peri-swarm/scripts/distributed/README.md) · [功能目录](../reference/feature-catalog.md) · [验收映射](../verification/feature-acceptance.md) · [测试标准](../standards/testing.md)
 
 本章负责两种部署的边界。公开 API、环境、自动化与身份细节由各专题维护。新增业务能力必须在共享实现和同一套契约场景中出现。只有部署机制的差异可单独验收。
 

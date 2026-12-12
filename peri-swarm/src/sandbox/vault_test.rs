@@ -8,7 +8,6 @@ use axum::http::header::{HOST, LOCATION};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use tempfile::TempDir;
-use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -48,19 +47,12 @@ struct Fixture {
     _dir: TempDir,
 }
 
+#[path = "../../tests/support/vault_socket.rs"]
+mod vault_socket;
+
 impl Fixture {
     async fn new(exchanges: impl IntoIterator<Item = Exchange>) -> Self {
-        // Darwin 的 Unix socket 路径很短，测试不能依赖 TMPDIR 的长度。
-        let dir = tempfile::Builder::new()
-            .prefix("pv-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let parent = dir.path().canonicalize().unwrap();
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let path = parent.join("v.sock");
-        assert!(path.as_os_str().as_encoded_bytes().len() < 100);
-        let listener = UnixListener::bind(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (dir, path, listener) = vault_socket::private_socket();
         let authorization = Zeroizing::new(Uuid::new_v4().to_string());
         let client = NativeVaultClient::new(path.clone(), authorization.as_str()).unwrap();
         let expected = client.bearer.clone();

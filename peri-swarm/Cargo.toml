@@ -29,12 +29,12 @@ full = ["rivet", "telemetry"]
 [dependencies]
 peri-time = { path = "../peri-time" }
 peri-sandbox-protocol = { path = "../peri-sandbox-protocol" }
-# S4 runtime boundary: only `src/actor/runtime/`, `src/store/remote.rs` and
-# the `bootstrap` process entry may import `peri-acp` / `peri-acp-types` /
-# `peri-resources` (design §1.2). The rest of the crate consumes their own
-# types: `store` owns the persistence port, `bootstrap` owns the process store.
+# ACP hosts are built in actor/runtime. The stateless mcp_policy adapter
+# shares Peri's declaration parser with admission and host recovery. HTTP,
+# domain projections and session scheduling do not import ACP types.
 peri-acp = { path = "../peri-acp" }
 peri-acp-types = { path = "../peri-acp-types" }
+peri-config.workspace = true
 peri-resources = { path = "../peri-resources" }
 # The Swarm state database is its own PostgreSQL database. Only
 # `src/store/postgres/` uses the driver directly; it never goes through the

@@ -120,6 +120,10 @@ jobs:
               if: runner.os == 'Linux'
               run: python3 scripts/test-ci-test-inventory.py
 
+            - name: Check Swarm adapter boundaries
+              if: runner.os == 'Linux'
+              run: python3 peri-swarm/scripts/check_architecture.py
+
             - name: Test Loom state import tool
               if: runner.os == 'Linux'
               run: python3 peri-swarm/scripts/test-import-loom-state.py

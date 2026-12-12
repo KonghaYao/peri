@@ -91,8 +91,7 @@ impl TurnGate {
 
     /// 发布由 `claim_turn` 取得的 turn；调用方必须持有 [`Self::admission`]。
     pub(crate) fn publish(&self, slot: TurnSlot) {
-        let was_idle = self.slot.borrow().is_none();
-        self.slot.send_replace(Some(slot));
+        let was_idle = self.slot.send_replace(Some(slot)).is_none();
         if was_idle {
             self.turn_started();
         }
@@ -100,10 +99,18 @@ impl TurnGate {
 
     /// 只清除指定 turn 的 slot：迟到的旧 lease 不得释放后来的 turn。
     pub(crate) fn clear_if(&self, request_id: &str) -> bool {
-        if self.current_target().as_deref() != Some(request_id) {
+        // Compare and remove under one watch write lock. A second late
+        // completion must not clear a newer slot or decrement the gauge again.
+        let cleared = self.slot.send_if_modified(|slot| {
+            if slot.as_ref().is_none_or(|s| s.request_id != request_id) {
+                return false;
+            }
+            *slot = None;
+            true
+        });
+        if !cleared {
             return false;
         }
-        self.slot.send_replace(None);
         self.forget_target(request_id);
         self.turn_finished();
         true
@@ -112,12 +119,9 @@ impl TurnGate {
     /// 清除当前 slot（无指定目标的关闭路径与测试用）。
     #[cfg(test)]
     pub(crate) fn clear(&self) {
-        let Some(target) = self.current_target() else {
-            return;
-        };
-        self.slot.send_replace(None);
-        self.forget_target(&target);
-        self.turn_finished();
+        if let Some(target) = self.current_target() {
+            self.clear_if(&target);
+        }
     }
 
     fn turn_started(&self) {
@@ -145,9 +149,8 @@ impl TurnGate {
 
     /// 记录一个已送达取消的目标；目标已离开 slot 时只清理旧条目。
     pub(crate) fn note_cancel(&self, input_id: &str, target: &str) {
-        let live = self.is_current(target);
         let mut cancels = self.cancels.lock();
-        if live {
+        if self.is_current(target) {
             cancels.insert(input_id.to_owned(), target.to_owned());
         } else {
             cancels.remove(input_id);
@@ -156,11 +159,12 @@ impl TurnGate {
 
     /// 重发前读取取消目标；只返回仍然当前的目标。
     pub(crate) fn cancel_target(&self, input_id: &str) -> Option<String> {
-        let target = self.cancels.lock().get(input_id).cloned()?;
+        let mut cancels = self.cancels.lock();
+        let target = cancels.get(input_id).cloned()?;
         if self.is_current(&target) {
             return Some(target);
         }
-        self.cancels.lock().remove(input_id);
+        cancels.remove(input_id);
         None
     }
 
@@ -179,7 +183,7 @@ impl TurnGate {
             return true;
         }
         let waited = tokio::time::timeout(timeout, receiver.wait_for(closed)).await;
-        waited.is_ok()
+        matches!(waited, Ok(Ok(_)))
     }
 
     /// 把 Vault steer 保活挂到指定 turn；turn 已关闭时不接收。

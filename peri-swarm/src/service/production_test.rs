@@ -19,6 +19,7 @@ use parking_lot::Mutex;
 use serde_json::json;
 use tokio::sync::broadcast;
 
+use crate::dispatch::{SessionCommands, SessionOverlay};
 use crate::domain::{
     ApprovalDecision, EventCursor, InputOutcome, InputSubmission, ItemOrder, ItemPage, ItemsWindow,
     LogicalId, OfficialSubagent, OfficialTurn, SandboxState, SandboxView, SessionState,
@@ -26,7 +27,6 @@ use crate::domain::{
     TurnPage, TurnsWindow,
 };
 use crate::sandbox::{SandboxClient, SandboxClientConfig};
-use crate::service::session_port::{SessionCommands, SessionOverlay};
 use crate::service::{
     project_session, ApprovalReceipt, CreateSessionCommand, CreateSessionResult, EventSubscription,
     ProductionSwarmService, SessionUpdateCommand, SwarmService,
@@ -39,6 +39,7 @@ struct Recording {
     probed: Mutex<Vec<String>>,
     /// One id whose probe fails, to pin the page-level failure rule.
     fail_overlay_for: Option<String>,
+    stall: bool,
     overlay: Option<SessionOverlay>,
     row: SwarmSessionRow,
     sandbox: Option<SandboxView>,
@@ -50,6 +51,7 @@ impl Default for Recording {
             calls: Mutex::new(Vec::new()),
             probed: Mutex::new(Vec::new()),
             fail_overlay_for: None,
+            stall: false,
             overlay: None,
             row: row("agent-recording"),
             sandbox: None,
@@ -211,6 +213,9 @@ impl SessionCommands for Recording {
     async fn live_overlay(&self, id: &LogicalId) -> Result<Option<SessionOverlay>, SwarmError> {
         self.record("live_overlay");
         self.probed.lock().push(id.as_str().to_owned());
+        if self.stall {
+            std::future::pending::<()>().await;
+        }
         if self.fail_overlay_for.as_deref() == Some(id.as_str()) {
             return Err(unused());
         }
@@ -352,6 +357,21 @@ async fn list_probes_only_live_rows_and_survives_one_failed_probe() {
         SessionStatus::InProgress,
         "the failed probe leaves the row projection intact"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_replicas_share_one_page_deadline() {
+    let store = store_with_state(&["agent-a", "agent-b", "agent-c"], SessionState::Running).await;
+    let commands = Arc::new(Recording {
+        stall: true,
+        ..Recording::default()
+    });
+    let service = ProductionSwarmService::with_commands(store, None, Arc::clone(&commands));
+    let start = tokio::time::Instant::now();
+    let page = service.list_sessions(window(10)).await.unwrap();
+    assert_eq!(page.data.len(), 3);
+    assert_eq!(commands.probed().len(), 3);
+    assert!(start.elapsed() < std::time::Duration::from_millis(1100));
 }
 
 #[tokio::test]

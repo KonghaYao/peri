@@ -2,7 +2,7 @@
 
 use axum::http::HeaderMap;
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::metadata::check_len;
@@ -18,7 +18,7 @@ use crate::http::MAX_TEXT_BYTES;
 pub struct SubmitEventBody {
     /// Official Agents API envelope. When present, the native fields are
     /// rejected instead of being interpreted (`design §4.4`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub events: Option<Value>,
     #[serde(rename = "inputId", default)]
     pub input_id: Option<String>,
@@ -32,20 +32,20 @@ pub struct SubmitEventBody {
     /// envelope can reject any native field, including an empty one. The
     /// deserializer still rejects an explicit `null` exactly like the previous
     /// `Vec` field did.
-    #[serde(default, deserialize_with = "present_vec")]
+    #[serde(default, deserialize_with = "present")]
     pub attachments: Option<Vec<ContentBlock>>,
-    #[serde(rename = "pluginSelections", default, deserialize_with = "present_vec")]
+    #[serde(rename = "pluginSelections", default, deserialize_with = "present")]
     pub plugin_selections: Option<Vec<String>>,
     #[serde(rename = "originalDraft", default)]
     pub original_draft: Option<String>,
 }
 
-fn present_vec<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    Vec::<T>::deserialize(deserializer).map(Some)
+    T::deserialize(deserializer).map(Some)
 }
 
 /// The official message input event.
@@ -71,18 +71,6 @@ pub struct ApprovalAnswer {
     /// `Idempotency-Key` of this answer (optional); a replay returns the same
     /// receipt instead of a conflict.
     pub input_id: Option<String>,
-}
-
-/// One entry of the official envelope. `type` stays a plain string so an
-/// unsupported official event kind is reported by name instead of collapsing
-/// into a serde enum rejection.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OfficialEventBody {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    input: Option<Value>,
 }
 
 /// Approval result entry. The public id is opaque and is not parsed.
@@ -124,29 +112,6 @@ struct OfficialApprovalResponseBody {
     decision: Option<Value>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OfficialInputMessageBody {
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
-    #[serde(default)]
-    role: Option<String>,
-    #[serde(default)]
-    content: Option<Value>,
-}
-
-/// Content blocks are read as a flat object so an unsupported block type can be
-/// reported at its index before its fields are interpreted.
-#[derive(Debug, Deserialize)]
-struct OfficialContentBlockBody {
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(flatten)]
-    extra: Map<String, Value>,
-}
-
 pub fn resolve_event(
     logical_id: &LogicalId,
     body: SubmitEventBody,
@@ -173,8 +138,8 @@ pub fn resolve_event(
             "`events` cannot be combined with native submission fields",
         ));
     }
-    let entry: OfficialApprovalResultBody = serde_json::from_value(items[0].clone())
-        .map_err(|error| approval_shape_error(&items[0], error))?;
+    let entry = OfficialApprovalResultBody::deserialize(&items[0])
+        .map_err(|_| approval_shape_error(&items[0]))?;
     if entry.kind != OFFICIAL_APPROVAL_RESULT_EVENT {
         return Err(official_invalid(
             "events[0].type",
@@ -185,7 +150,7 @@ pub fn resolve_event(
         .request_id
         .as_ref()
         .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
+        .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
         .ok_or_else(|| {
             official_invalid(
                 "events[0].request_id",
@@ -337,10 +302,24 @@ fn resolve_official_envelope(
         ));
     }
 
-    let event: OfficialEventBody = serde_json::from_value(items[0].clone())
-        .map_err(|error| official_event_shape_error(&items[0], error))?;
-    if event.kind == OFFICIAL_CANCEL_EVENT {
-        if items[0].get("input").is_some() {
+    let event = items[0]
+        .as_object()
+        .ok_or_else(|| official_invalid("events[0]", "each event must be an object"))?;
+    let kind = event
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| official_invalid("events[0].type", "event must declare a string `type`"))?;
+    if let Some(extra) = event
+        .keys()
+        .find(|key| !matches!(key.as_str(), "type" | "input"))
+    {
+        return Err(official_invalid(
+            format!("events[0].{extra}"),
+            "this event field is not supported",
+        ));
+    }
+    if kind == OFFICIAL_CANCEL_EVENT {
+        if event.contains_key("input") {
             return Err(official_invalid(
                 "events[0].input",
                 "the cancel event does not accept `input`",
@@ -348,13 +327,13 @@ fn resolve_official_envelope(
         }
         return official_submission(logical_id, headers, InputKind::Control, "cancel".to_owned());
     }
-    if event.kind != OFFICIAL_INPUT_EVENT {
+    if kind != OFFICIAL_INPUT_EVENT {
         return Err(official_invalid(
             "events[0].type",
             "only `agent.session.input.message` and `agent.session.input.cancel` are supported by this path",
         ));
     }
-    let Some(input) = event.input else {
+    let Some(input) = event.get("input") else {
         return Err(official_invalid(
             "events[0].input",
             "the message event must carry `input` messages",
@@ -383,83 +362,71 @@ pub(super) fn resolve_official_input_text(
     };
 
     let message_path = format!("{field}[0]");
-    let message: OfficialInputMessageBody =
-        serde_json::from_value(message.clone()).map_err(|error| {
+    // Borrow the JSON tree until the final join. Large envelopes must not be
+    // duplicated for each validation level, or leak values in serde errors.
+    let message = message
+        .as_object()
+        .ok_or_else(|| official_invalid(&message_path, "input message must be an object"))?;
+    if let Some(extra) = message
+        .keys()
+        .find(|key| !matches!(key.as_str(), "type" | "role" | "content"))
+    {
+        return Err(official_invalid(
+            format!("{message_path}.{extra}"),
+            "this message field is not supported",
+        ));
+    }
+    if message.get("type").is_some_and(|kind| kind != "message") {
+        return Err(official_invalid(
+            format!("{message_path}.type"),
+            "only `message` input entries are supported",
+        ));
+    }
+    if message.get("role").and_then(Value::as_str) != Some("user") {
+        return Err(official_invalid(
+            format!("{message_path}.role"),
+            "only a `user` message is supported",
+        ));
+    }
+    let blocks = message
+        .get("content")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
             official_invalid(
-                &message_path,
-                &format!("unsupported input message shape: {error}"),
+                format!("{message_path}.content"),
+                "content must be an array of `input_text` blocks",
             )
         })?;
-    if let Some(kind) = message.kind.as_deref() {
-        if kind != "message" {
-            return Err(official_invalid(
-                format!("{message_path}.type"),
-                "only `message` input entries are supported",
-            ));
-        }
-    }
-    match message.role.as_deref() {
-        Some("user") => {}
-        Some(_) => {
-            return Err(official_invalid(
-                format!("{message_path}.role"),
-                "only a `user` message is supported",
-            ));
-        }
-        None => {
-            return Err(official_invalid(
-                format!("{message_path}.role"),
-                "the input message must declare `role: \"user\"`",
-            ));
-        }
-    }
-    let Some(content) = message.content else {
-        return Err(official_invalid(
-            format!("{message_path}.content"),
-            "the user message must carry `content`",
-        ));
-    };
-    let Some(blocks) = content.as_array() else {
-        return Err(official_invalid(
-            format!("{message_path}.content"),
-            "content must be an array of `input_text` blocks",
-        ));
-    };
-
     let mut texts = Vec::with_capacity(blocks.len());
     for (index, block) in blocks.iter().enumerate() {
-        let path = format!("{message_path}.content[{index}]");
-        let block: OfficialContentBlockBody =
-            serde_json::from_value(block.clone()).map_err(|error| {
-                official_invalid(
-                    path.clone(),
-                    &format!("unsupported content block shape: {error}"),
-                )
-            })?;
-        let Some(kind) = block.kind.as_deref() else {
-            return Err(official_invalid(
-                format!("{path}.type"),
+        let path = || format!("{message_path}.content[{index}]");
+        let block = block
+            .as_object()
+            .ok_or_else(|| official_invalid(path(), "content block must be an object"))?;
+        let kind = block.get("type").and_then(Value::as_str).ok_or_else(|| {
+            official_invalid(
+                format!("{}.type", path()),
                 "content block must declare `type`",
-            ));
-        };
+            )
+        })?;
         if kind != "input_text" {
-            return Err(official_invalid(
-                path,
-                "only `input_text` content blocks are supported; images and other content types are not accepted",
-            ));
+            return Err(official_invalid(path(),"only `input_text` content blocks are supported; images and other content types are not accepted"));
         }
-        if let Some(extra) = block.extra.keys().next() {
+        if let Some(extra) = block
+            .keys()
+            .find(|key| !matches!(key.as_str(), "type" | "text"))
+        {
             return Err(official_invalid(
-                format!("{path}.{extra}"),
+                format!("{}.{extra}", path()),
                 "this content field is not supported by `input_text`",
             ));
         }
-        let Some(text) = block.text else {
-            return Err(official_invalid(
-                format!("{path}.text"),
+        let text = block.get("text").and_then(Value::as_str).ok_or_else(|| {
+            official_invalid(
+                format!("{}.text", path()),
                 "`input_text` content must declare `text`",
-            ));
-        };
+            )
+        })?;
         texts.push(text);
     }
 
@@ -514,30 +481,8 @@ fn official_invalid(field: impl Into<String>, message: &str) -> SwarmError {
     SwarmError::invalid_input(message).with_details(json!({ "field": field.into() }))
 }
 
-/// `OfficialEventBody` keeps `deny_unknown_fields`; this maps its rejection to
-/// the event path so an unsupported official field or a non-string `type` is
-/// diagnosable instead of surfacing as a generic body error.
-fn official_event_shape_error(value: &Value, error: serde_json::Error) -> SwarmError {
-    let Some(object) = value.as_object() else {
-        return official_invalid("events[0]", "each event must be an object");
-    };
-    if !object.get("type").is_some_and(Value::is_string) {
-        return official_invalid("events[0].type", "event must declare a string `type`");
-    }
-    if let Some(extra) = object
-        .keys()
-        .find(|key| key.as_str() != "type" && key.as_str() != "input")
-    {
-        return official_invalid(
-            format!("events[0].{extra}"),
-            "this event field is not supported by the single-event compatibility path",
-        );
-    }
-    official_invalid("events[0]", &format!("unsupported event shape: {error}"))
-}
-
 /// Map an approval-result deserialization failure to the exact offending field.
-fn approval_shape_error(value: &Value, error: serde_json::Error) -> SwarmError {
+fn approval_shape_error(value: &Value) -> SwarmError {
     let Some(object) = value.as_object() else {
         return official_invalid("events[0]", "each event must be an object");
     };
@@ -569,10 +514,7 @@ fn approval_shape_error(value: &Value, error: serde_json::Error) -> SwarmError {
             "this approval result field is not supported",
         );
     }
-    official_invalid(
-        "events[0]",
-        &format!("unsupported approval result shape: {error}"),
-    )
+    official_invalid("events[0]", "unsupported approval result shape")
 }
 
 /// Read one official `decision` string at its exact field path.

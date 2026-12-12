@@ -258,22 +258,7 @@ async fn a_lost_sandbox_environment_is_404_on_the_file_surface() {
 #[tokio::test]
 async fn an_unreachable_sandbox_service_is_503_on_the_file_surface() {
     let harness = Harness::new(Some("http://127.0.0.1:9"));
-    let env_id = format!("env_{}", Uuid::now_v7());
-    harness
-        .store
-        .swarm_put_binding(peri_swarm::store::SwarmBindingRow {
-            logical_env_id: env_id.clone(),
-            logical_id: String::new(),
-            sandbox_id: "sbx_0123456789abcdef0123456789abcdef".to_owned(),
-            workspace_path: "/tmp/sandboxes/sbx_test/workspace".to_owned(),
-            sandbox_root: "/tmp/sandboxes/sbx_test".to_owned(),
-            settings_profile: None,
-            token_file: None,
-            last_run_id: None,
-            last_used_at: "2026-11-28T00:00:00Z".to_owned(),
-        })
-        .await
-        .expect("seed binding");
+    let env_id = harness.seed_unreachable_environment().await;
 
     for (status, value) in [
         harness

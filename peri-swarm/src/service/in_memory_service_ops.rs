@@ -466,46 +466,22 @@ impl InMemorySwarmService {
         phase: &str,
         output_index: u32,
     ) {
-        let message =
-            OfficialMessageItem::assistant(&view.item_id, turn_id, text).with_phase(Some(phase));
-        for event in [
-            OfficialEvent::turn_assistant_item_added(
-                &view.item_id,
-                logical_id.as_str(),
-                turn_id,
-                message.clone(),
-            ),
-            OfficialEvent::turn_content_part_added(
-                &view.item_id,
-                logical_id.as_str(),
-                turn_id,
-                output_index,
-                text,
-            ),
-            OfficialEvent::turn_output_text_done(
-                view.seq,
-                logical_id.as_str(),
-                turn_id,
-                &view.item_id,
-                output_index,
-                text,
-            ),
-            OfficialEvent::turn_content_part_done(
-                view.seq,
-                logical_id.as_str(),
-                turn_id,
-                &view.item_id,
-                output_index,
-                text,
-            ),
-            OfficialEvent::turn_item_done(
-                view.seq,
-                logical_id.as_str(),
-                turn_id,
-                output_index,
-                message,
-            ),
-        ] {
+        let start = OfficialEvent::assistant_start(
+            &view.item_id,
+            logical_id.as_str(),
+            turn_id,
+            output_index,
+        );
+        let done = OfficialEvent::assistant_done(
+            view.seq,
+            logical_id.as_str(),
+            turn_id,
+            &view.item_id,
+            output_index,
+            text,
+            phase,
+        );
+        for event in start.into_iter().chain(done) {
             self.broadcast(logical_id.as_str(), StreamEvent::Official(event));
         }
     }

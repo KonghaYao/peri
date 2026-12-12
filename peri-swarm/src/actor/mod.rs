@@ -15,7 +15,7 @@ pub mod reader;
 pub mod runtime;
 pub mod service;
 #[cfg(feature = "rivet")]
-pub mod swarm;
+pub use crate::dispatch::cluster::actor as swarm;
 pub mod vault_drain;
 mod vault_host;
 pub mod vault_mount;

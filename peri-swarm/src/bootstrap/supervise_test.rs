@@ -65,7 +65,7 @@ async fn signal_resolves_without_a_task_exit() {
     );
 
     shutdown.cancel();
-    tasks.drain_required().await;
+    tasks.drain_required().await.expect("gateway drained");
 }
 
 #[tokio::test]
@@ -82,7 +82,10 @@ async fn drain_aborts_a_task_that_ignores_cancellation() {
     let grace = Duration::from_millis(50);
 
     let started = Instant::now();
-    tasks.drain_all_with_grace(grace).await;
+    tasks
+        .drain_matching(|_| true, grace)
+        .await
+        .expect("optional task stopped");
 
     assert!(
         started.elapsed() >= grace,
@@ -122,4 +125,79 @@ async fn an_optional_task_exit_does_not_stop_the_process() {
         outcome.is_ok(),
         "an optional task exit must not fail the process"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn required_drain_shares_a_deadline_and_preserves_the_timeout() {
+    let mut tasks = TaskSet::new();
+    let mut flags = Vec::new();
+    for _ in 0..8 {
+        let dropped = Arc::new(AtomicBool::new(false));
+        flags.push(Arc::clone(&dropped));
+        let guard = DropFlag(dropped);
+        tasks.spawn(
+            "worker",
+            TaskRole::Required(BootstrapError::Gateway),
+            async move {
+                let _guard = guard;
+                std::future::pending::<Result<(), String>>().await
+            },
+        );
+    }
+    let start = tokio::time::Instant::now();
+    let error = tasks
+        .drain_required()
+        .await
+        .expect_err("timeout must be visible");
+    assert!(matches!(error, BootstrapError::Gateway(_)));
+    assert!(tokio::time::Instant::now() - start <= super::DRAIN_GRACE + super::ABORT_GRACE);
+    assert!(flags.iter().all(|flag| flag.load(Ordering::SeqCst)));
+    assert!(tasks.entries.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_lock_during_drain_is_an_exit_error() {
+    let mut tasks = TaskSet::new();
+    tasks.spawn("lock", TaskRole::Lock(BootstrapError::ProcessLock), async {
+        Err("ownership lost".to_owned())
+    });
+    tasks.spawn(
+        "gateway",
+        TaskRole::Required(BootstrapError::Gateway),
+        async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(())
+        },
+    );
+    assert!(matches!(
+        tasks.drain_required().await,
+        Err(BootstrapError::ProcessLock(_))
+    ));
+    tasks.drain_lock().await.expect("already joined");
+    assert!(tasks.entries.is_empty());
+}
+
+#[tokio::test]
+async fn draining_producers_does_not_abort_the_ownership_monitor() {
+    let mut tasks = TaskSet::new();
+    let lock = CancellationToken::new();
+    let waiting = lock.clone();
+    tasks.spawn(
+        "lock",
+        TaskRole::Lock(BootstrapError::ProcessLock),
+        async move {
+            waiting.cancelled().await;
+            Ok(())
+        },
+    );
+    tasks.spawn(
+        "gateway",
+        TaskRole::Required(BootstrapError::Gateway),
+        async { Ok(()) },
+    );
+    tasks.drain_required().await.expect("gateway drained");
+    assert_eq!(tasks.entries.len(), 1);
+    lock.cancel();
+    tasks.drain_lock().await.expect("ownership released");
+    assert!(tasks.entries.is_empty());
 }

@@ -571,3 +571,77 @@ async fn create_rejects_a_root_session_id_the_host_could_never_honor() {
         "an identity the host can never honor is not persisted"
     );
 }
+
+/// An Automation retry can find a committed opener after its executor died
+/// before claiming the queued turn. The spent key must not report a delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_keyed_create_retry_fails_an_unclaimed_opener_without_replaying_it() {
+    use peri_swarm::domain::{InputState, TurnStatus};
+
+    clear_telemetry_env();
+    let (base_url, stub) = start_stub().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
+    let logical = LogicalId::parse("agent-create-lost-opener").expect("logical id");
+    let input_id = uuid(7140);
+    let turn_id = peri_swarm::domain::turn_id_for_input(&input_id);
+    let mut command = create_command(&logical, tmp.path(), Some("deliver once"));
+    command.initial_input_id = Some(input_id.clone());
+    command.defer_initial_turn = true;
+
+    let first = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp))
+        .defer_turn_execution();
+    first.create_session(command.clone()).await.expect("create");
+    let items = items_of(&first, &logical).await;
+    assert_eq!(items.len(), 1);
+    let warm = first
+        .create_session(command.clone())
+        .await
+        .expect("live owner");
+    assert!(!warm.created);
+    assert_eq!(first.deferred_turns(), 1);
+    // Stop ACP without process-level settlement and drop the unpolled job.
+    assert!(first.shutdown_all().await[0].complete);
+    drop(first);
+    assert_eq!(
+        store
+            .swarm_get_turn(logical.as_str(), &turn_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Queued
+    );
+
+    let next = AcpSwarmService::new(Arc::clone(&store), service_config(&base_url, &tmp))
+        .defer_turn_execution();
+    let error = next
+        .create_session(command)
+        .await
+        .expect_err("the previous owner lost its job");
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    assert_eq!(error.code(), ErrorCode::QueueUnavailable);
+    assert_eq!(error.details()["operation"], json!("replay_failed_input"));
+    assert_eq!(
+        store
+            .swarm_get_turn(logical.as_str(), &turn_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Failed
+    );
+    assert_eq!(
+        store
+            .swarm_get_input(logical.as_str(), &input_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        InputState::Failed
+    );
+    assert_eq!(next.deferred_turns(), 0);
+    assert!(!next.is_live(&logical));
+    assert_eq!(items_of(&next, &logical).await, items);
+    assert_eq!(stub.main_calls(), 0);
+}

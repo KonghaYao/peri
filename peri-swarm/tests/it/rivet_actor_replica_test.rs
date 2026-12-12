@@ -6,10 +6,10 @@ use super::*;
 
 // ── M1: replica group with an external engine ───────────────────────────────
 
-/// Two registries on one engine, same namespace and pool:
-///
-/// - replica A serves with `engine_spawn = Always` and owns the engine process;
-/// - replica B serves with `engine_spawn = Never` and only attaches.
+/// Two registries attach to the same externally managed loopback Engine.
+/// Prepare the `peri-swarm-m1` pool in the default namespace on port 6420
+/// and export its disposable token as `PERI_TEST_RIVET_TOKEN`. Neither
+/// registry can own the Engine: shutting down its owner also stops routing.
 ///
 /// The test then stops A and proves that B alone reconstructs the actor from
 /// the shared store (`live = false`, the same `MAX(seq)`), replays items from a
@@ -25,7 +25,7 @@ use super::*;
 /// - because the deployment is process-wide, run this test alone in its own
 ///   process: `--test it --ignored --exact
 ///   rivet_actor_test::replica_tests::<this name>`.
-#[ignore = "requires a local Rivet engine; run alone with --ignored --exact"]
+#[ignore = "requires an independent local Rivet Engine with peri-swarm-m1 and PERI_TEST_RIVET_TOKEN"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_attaching_registry_recovers_actors_started_by_the_spawning_registry() {
     if std::env::var_os("SWARM_TRACE_LOG").is_some() {
@@ -65,8 +65,13 @@ async fn an_attaching_registry_recovers_actors_started_by_the_spawning_registry(
     let logical = LogicalId::parse("agent-m1-a").expect("logical id");
     let running = LogicalId::parse("agent-m1-running").expect("logical id");
 
-    // ── replica A starts the engine and runs the first turn ─────────────────
-    let replica_a = ServedRegistry::start_in(REPLICA_POOL, EngineSpawnMode::Always).await;
+    // The control plane must outlive both registries, including a graceful drain of A.
+    let token = std::env::var("PERI_TEST_RIVET_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .expect("run with a separate loopback Engine and a disposable PERI_TEST_RIVET_TOKEN");
+    let replica_a =
+        ServedRegistry::start_with_token(REPLICA_POOL, EngineSpawnMode::Never, &token).await;
     replica_a.wait_ready(logical.as_str()).await;
     let service_a = RivetSwarmService::new(
         replica_a.client.clone(),
@@ -121,7 +126,8 @@ async fn an_attaching_registry_recovers_actors_started_by_the_spawning_registry(
     assert_eq!(stub.main_calls(), 1, "exactly one model turn ran on A");
 
     // ── replica B attaches: same endpoint, namespace and pool ───────────────
-    let replica_b = ServedRegistry::start_in(REPLICA_POOL, EngineSpawnMode::Never).await;
+    let replica_b =
+        ServedRegistry::start_with_token(REPLICA_POOL, EngineSpawnMode::Never, &token).await;
     let attached = replica_b.wait_ready(logical.as_str()).await;
     assert!(
         attached.live,

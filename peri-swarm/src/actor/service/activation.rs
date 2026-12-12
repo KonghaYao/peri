@@ -89,14 +89,9 @@ impl AcpSwarmService {
         if is_vault_session(&row) {
             // 新实例没有旧 ACP 的停止证明，只能把行锁存为停止未确认；这不是
             // 审批结算，旧审批留在 Vault 的专用恢复路径里。
-            match self.latch_vault_stop(&row).await {
-                Ok(true) => row.state = SessionState::VaultStopUnconfirmed,
-                Ok(false) => {}
-                Err(error) => tracing::warn!(
-                    logical_id = key.as_str(),
-                    error = %error,
-                    "swarm activation could not record an unconfirmed Vault stop"
-                ),
+            // A failed fence must not become a cached successful activation.
+            if self.latch_vault_stop(&row).await? {
+                row.state = SessionState::VaultStopUnconfirmed;
             }
         } else if !matches!(
             row.state,
@@ -144,6 +139,12 @@ impl AcpSwarmService {
         // Ownership proof: an unstarted turn can only be owned by a live host
         // or a registered handoff in this process. Without either, the row is
         // from a previous generation (D5).
+        if self.slot.lock().is_some() {
+            return Ok(());
+        }
+        // A concurrent attach can publish the owner while the store is read.
+        // Serialize the absence proof with structural changes, then recheck.
+        let _structure = self.structure.lock().await;
         if self.slot.lock().is_some() || self.tasks.active() > 0 || self.deferred_turns() > 0 {
             return Ok(());
         }
@@ -181,18 +182,16 @@ impl AcpSwarmService {
                 "code": "internal_error",
                 "message": crate::service::TurnSettlement::Interrupted.message(),
             }));
-            if let Some(input_id) = failed.turn_id.strip_prefix("turn_input_") {
-                let _ = self
-                    .store
+            let turn_id = failed.turn_id.clone();
+            self.store
+                .swarm_upsert_turn(failed)
+                .await
+                .map_err(|error| store_failure("settle_unstarted_turn", error))?;
+            if let Some(input_id) = turn_id.strip_prefix("turn_input_") {
+                self.store
                     .swarm_set_input_state(key.as_str(), input_id, InputState::Failed)
-                    .await;
-            }
-            if let Err(error) = self.store.swarm_upsert_turn(failed).await {
-                tracing::warn!(
-                    logical_id = key.as_str(),
-                    error = %error,
-                    "swarm could not fail an unstarted turn"
-                );
+                    .await
+                    .map_err(|error| store_failure("settle_unstarted_receipt", error))?;
             }
         }
         Ok(())

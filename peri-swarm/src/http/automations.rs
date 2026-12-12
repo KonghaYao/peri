@@ -5,9 +5,10 @@
 //! `503 automations_disabled` and the process runs no scheduler, while Agents
 //! and environment templates stay available (`plan §5.6`).
 
+use super::error::Path;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;

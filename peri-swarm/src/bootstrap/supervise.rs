@@ -6,11 +6,13 @@
 //! first required task exit. Cancellation stays in the runner: the token is
 //! cancelled once, after supervision ends, and the runner then drains in order.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
+use tokio::time::Instant;
 
 use super::signal::signal_error;
 use super::tasks::{log_task_end, task_end, TaskResult, DRAIN_GRACE};
@@ -59,16 +61,16 @@ impl NamedTask {
     }
 }
 
-/// Every server task the process owns, kept in registration order.
+/// The task id is the identity. A label is only diagnostic metadata, so two
+/// registrations with the same label cannot hide or abort each other.
 pub(super) struct TaskSet {
     /// Joining one entry yields `Result<Result<(), String>, JoinError>`, i.e.
     /// [`TaskResult`].
     tasks: JoinSet<Result<(), String>>,
-    entries: Vec<TaskEntry>,
+    entries: HashMap<Id, TaskEntry>,
 }
 
 struct TaskEntry {
-    id: Id,
     component: &'static str,
     role: TaskRole,
     abort: AbortHandle,
@@ -78,27 +80,22 @@ struct TaskEntry {
 type TaskCompletion = Result<(Id, Result<(), String>), JoinError>;
 
 /// One outcome of [`TaskSet::supervise`].
-enum SupervisionEvent {
+enum SupervisionEvent<T> {
     /// The injected stop future resolved.
-    Signal(std::io::Result<()>),
+    Trigger(Result<T, BootstrapError>),
     /// A task joined; `None` means the set is empty.
     Exit(Option<TaskCompletion>),
 }
 
-/// One outcome of waiting for a specific task to join.
-enum Joined {
-    Target(TaskResult),
-    /// The task set is empty, so the target can no longer be awaited.
-    Gone,
-    /// The grace period elapsed before the target joined.
-    TimedOut,
-}
+/// Cancellation is cooperative. Do not trade the normal shutdown budget
+/// for an unbounded wait on a task that has stopped yielding.
+const ABORT_GRACE: Duration = Duration::from_secs(1);
 
 impl TaskSet {
     pub(super) fn new() -> Self {
         Self {
             tasks: JoinSet::new(),
-            entries: Vec::new(),
+            entries: HashMap::new(),
         }
     }
 
@@ -111,12 +108,14 @@ impl TaskSet {
         F: Future<Output = Result<(), String>> + Send + 'static,
     {
         let abort = self.tasks.spawn(task);
-        self.entries.push(TaskEntry {
-            id: abort.id(),
-            component,
-            role,
-            abort,
-        });
+        self.entries.insert(
+            abort.id(),
+            TaskEntry {
+                component,
+                role,
+                abort,
+            },
+        );
     }
 
     /// Register a task a launch mode contributed.
@@ -132,17 +131,27 @@ impl TaskSet {
     where
         F: Future<Output = std::io::Result<()>>,
     {
-        let mut stop = std::pin::pin!(stop);
+        self.supervise_until(async { signal_outcome(stop.await) })
+            .await
+    }
+
+    /// Startup and normal operation observe the same required-task exits.
+    pub(super) async fn supervise_until<T>(
+        &mut self,
+        trigger: impl Future<Output = Result<T, BootstrapError>>,
+    ) -> Result<T, BootstrapError> {
+        let mut trigger = std::pin::pin!(trigger);
         loop {
             let event = tokio::select! {
-                result = &mut stop => SupervisionEvent::Signal(result),
+                biased;
                 exit = self.tasks.join_next_with_id() => SupervisionEvent::Exit(exit),
+                result = &mut trigger => SupervisionEvent::Trigger(result),
             };
             match event {
-                SupervisionEvent::Signal(result) => return signal_outcome(result),
+                SupervisionEvent::Trigger(result) => return result,
                 SupervisionEvent::Exit(Some(exit)) => {
                     let (id, result) = joined_result(exit);
-                    let Some(entry) = self.take_entry(id) else {
+                    let Some(entry) = self.entries.remove(&id) else {
                         tracing::warn!(task = %id, "joined a task outside the supervised set");
                         continue;
                     };
@@ -162,136 +171,86 @@ impl TaskSet {
                 }
                 SupervisionEvent::Exit(None) => {
                     // No task can end the run now; the signal is the only exit.
-                    return signal_outcome((&mut stop).await);
+                    return trigger.await;
                 }
             }
         }
     }
 
-    /// Drain every required task except the Mini ownership lock.
-    pub(super) async fn drain_required(&mut self) {
+    /// Stop the ingress and producers before stopping session hosts.
+    pub(super) async fn drain_required(&mut self) -> Result<(), BootstrapError> {
         self.drain_matching(|role| role.is_required() && !role.is_lock(), DRAIN_GRACE)
-            .await;
+            .await
     }
 
-    /// Drain the Mini ownership lock after hosts have stopped and settled.
-    pub(super) async fn drain_lock(&mut self) {
-        self.drain_matching(TaskRole::is_lock, DRAIN_GRACE).await;
+    pub(super) async fn drain_lock(&mut self) -> Result<(), BootstrapError> {
+        self.drain_matching(TaskRole::is_lock, DRAIN_GRACE).await
     }
 
-    /// Drain every task still registered, in registration order.
-    pub(super) async fn drain_all(&mut self) {
-        self.drain_matching(|_| true, DRAIN_GRACE).await;
+    pub(super) async fn drain_all(&mut self) -> Result<(), BootstrapError> {
+        self.drain_matching(|_| true, DRAIN_GRACE).await
     }
 
-    #[cfg(test)]
-    pub(super) async fn drain_all_with_grace(&mut self, grace: Duration) {
-        self.drain_matching(|_| true, grace).await;
-    }
-
-    async fn drain_matching(&mut self, keep: impl Fn(&TaskRole) -> bool, grace: Duration) {
-        // Component labels are unique per process; the gateway label is chosen
-        // by the mode, so one set never registers the same label twice.
-        let components: Vec<&'static str> = self
-            .entries
-            .iter()
-            .filter(|entry| keep(&entry.role))
-            .map(|entry| entry.component)
-            .collect();
-        for component in components {
-            self.drain(component, grace).await;
-        }
-    }
-
-    /// Wait for one task to stop, then abort it if the grace period elapses.
-    async fn drain(&mut self, component: &'static str, grace: Duration) {
-        let Some(index) = self
-            .entries
-            .iter()
-            .position(|entry| entry.component == component)
-        else {
-            // Joined while an earlier component was draining; already reported.
-            return;
-        };
-        let entry = self.entries.remove(index);
-        let deadline = tokio::time::Instant::now() + grace;
-        match self.join_until(entry.id, deadline).await {
-            Joined::Target(result) => log_task_end(entry.component, result),
-            Joined::TimedOut => {
-                tracing::warn!(
-                    component = entry.component,
-                    "task did not stop within the grace period; aborting"
-                );
-                entry.abort.abort();
-                // Abort only takes effect at the task's next yield point;
-                // awaiting the join proves it is reclaimed before teardown.
-                self.join_aborted(entry.id, entry.component).await;
-            }
-            Joined::Gone => tracing::warn!(
-                component = entry.component,
-                "task set drained before this task was joined"
-            ),
-        }
-    }
-
-    /// Join tasks until `id` finishes or `deadline` passes. Other completions
-    /// are reported immediately so a shared cancellation does not hide them.
-    async fn join_until(&mut self, id: Id, deadline: tokio::time::Instant) -> Joined {
-        loop {
+    /// Each phase has one absolute deadline. Collect every completion,
+    /// including a lock failure racing the signal, and keep the first required
+    /// failure for the process exit status. Other phases are still attempted.
+    async fn drain_matching(
+        &mut self,
+        keep: impl Fn(&TaskRole) -> bool,
+        grace: Duration,
+    ) -> Result<(), BootstrapError> {
+        let mut deadline = Instant::now() + grace;
+        let mut aborting = false;
+        let mut outcome = Ok(());
+        while self.entries.values().any(|entry| keep(&entry.role)) {
             match tokio::time::timeout_at(deadline, self.tasks.join_next_with_id()).await {
-                Ok(Some(Ok((joined, output)))) => {
-                    if joined == id {
-                        return Joined::Target(Ok(output));
+                Ok(Some(exit)) => {
+                    let (id, result) = joined_result(exit);
+                    let Some(entry) = self.entries.remove(&id) else {
+                        tracing::warn!(task = %id, "joined an unregistered task during drain");
+                        continue;
+                    };
+                    if matches!(result, Ok(Ok(()))) {
+                        log_task_end(entry.component, result);
+                    } else {
+                        outcome = outcome.and(entry.failure(task_end(entry.component, result)));
                     }
-                    self.report(joined, Ok(output));
                 }
-                Ok(Some(Err(error))) => {
-                    let joined = error.id();
-                    if joined == id {
-                        return Joined::Target(Err(error));
+                Ok(None) => {
+                    return outcome.and(Err(BootstrapError::Shutdown(
+                        "lost supervision of outstanding tasks".to_owned(),
+                    )));
+                }
+                Err(_) if aborting => {
+                    tracing::error!("tasks did not acknowledge abort before the deadline");
+                    return outcome.and(Err(BootstrapError::Shutdown(
+                        "task cancellation was not confirmed".to_owned(),
+                    )));
+                }
+                Err(_) => {
+                    for entry in self.entries.values().filter(|entry| keep(&entry.role)) {
+                        entry.abort.abort();
+                        outcome = outcome.and(entry.failure(format!(
+                            "{} exceeded its {grace:?} drain budget",
+                            entry.component
+                        )));
                     }
-                    self.report(joined, Err(error));
+                    aborting = true;
+                    deadline = Instant::now() + ABORT_GRACE;
                 }
-                Ok(None) => return Joined::Gone,
-                Err(_) => return Joined::TimedOut,
             }
         }
+        outcome
     }
+}
 
-    /// Await an aborted task so the entry never tears down a running task.
-    async fn join_aborted(&mut self, id: Id, component: &'static str) {
-        loop {
-            match self.tasks.join_next_with_id().await {
-                Some(Ok((joined, output))) => {
-                    if joined == id {
-                        log_task_end(component, Ok(output));
-                        return;
-                    }
-                    self.report(joined, Ok(output));
-                }
-                Some(Err(error)) => {
-                    let joined = error.id();
-                    if joined == id {
-                        log_task_end(component, Err(error));
-                        return;
-                    }
-                    self.report(joined, Err(error));
-                }
-                None => return,
-            }
+impl TaskEntry {
+    fn failure(&self, reason: String) -> Result<(), BootstrapError> {
+        tracing::warn!(component = self.component, %reason, "task drain failed");
+        match self.role {
+            TaskRole::Required(failure) | TaskRole::Lock(failure) => Err(failure(reason)),
+            TaskRole::Optional => Ok(()),
         }
-    }
-
-    fn report(&mut self, id: Id, result: TaskResult) {
-        match self.take_entry(id) {
-            Some(entry) => log_task_end(entry.component, result),
-            None => tracing::warn!(task = %id, "joined a task that is no longer registered"),
-        }
-    }
-
-    fn take_entry(&mut self, id: Id) -> Option<TaskEntry> {
-        let index = self.entries.iter().position(|entry| entry.id == id)?;
-        Some(self.entries.remove(index))
     }
 }
 
@@ -304,7 +263,7 @@ fn joined_result(exit: TaskCompletion) -> (Id, TaskResult) {
 }
 
 /// Keep the signal branch's existing error and log semantics.
-fn signal_outcome(result: std::io::Result<()>) -> Result<(), BootstrapError> {
+pub(super) fn signal_outcome(result: std::io::Result<()>) -> Result<(), BootstrapError> {
     match result {
         Ok(()) => {
             tracing::info!("shutdown signal received");

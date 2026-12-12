@@ -13,17 +13,21 @@ use sqlx::types::Json;
 use sqlx::Row;
 
 use super::budget::{
-    is_foreign_key_violation, unexplained, unreadable, within_batch, within_budget,
+    commit_batch, is_foreign_key_violation, unexplained, unreadable, within_budget,
     within_budget_mapped,
 };
-use super::{commit, SwarmStateStore};
+use super::SwarmStateStore;
 use crate::domain::{
     AutomationCreatedBy, AutomationKind, AutomationPatch, AutomationRow, AutomationSchedule,
     AutomationStatus, AutomationTarget, AutomationWindow, ClaimAutomation, InvocationDone,
     InvocationError, InvocationRow, InvocationSource, InvocationStatus, PauseReason,
     ResourceWindow, SkipReason,
 };
-use crate::store::{AutomationStore, StoreError};
+use crate::store::automations::{
+    apply_patch, constraint_violation, matches_occurrence, should_resume, target_digest,
+    validate_automation, validate_claim, validate_finish, validate_invocation,
+};
+use crate::store::{AutomationStore, DeliveryBinding, StoreError};
 
 const INSERT_AUTOMATION_SQL: &str = "INSERT INTO swarm_automations (id, created_at, name, type,
         status, pause_reason, created_by, metadata, expression, timezone, run_at, next_run_at,
@@ -67,7 +71,11 @@ const PAUSE_AUTOMATION_IF_TARGET_SQL: &str = "UPDATE swarm_automations
        AND (status = 'active'
             OR (type = 'once' AND status = 'completed' AND $2 = 'target_session_failed'))";
 const RESUME_AUTOMATION_SQL: &str = "UPDATE swarm_automations
-     SET status = 'active', next_run_at = $2, pause_reason = NULL
+     SET status = 'active', pause_reason = NULL,
+         next_run_at = CASE WHEN type = 'once' THEN GREATEST($2::bigint,
+             (SELECT MAX(scheduled_at) + 1 FROM swarm_automation_invocations
+              WHERE automation_id = $1 AND scheduled_at IS NOT NULL))
+             ELSE $2 END
      WHERE id = $1 AND status = 'paused'
      RETURNING id, created_at, name, type, status, pause_reason, created_by, metadata,
         expression, timezone, run_at, next_run_at, target_json, target_agent_id,
@@ -85,7 +93,8 @@ const DUE_AUTOMATIONS_SQL: &str = "SELECT id, created_at, name, type, status, pa
      FROM swarm_automations
      WHERE status = 'active' AND next_run_at IS NOT NULL AND next_run_at <= $1
      ORDER BY next_run_at, id LIMIT $2";
-const AGENT_EXISTS_SQL: &str = "SELECT EXISTS (SELECT 1 FROM swarm_agents WHERE id = $1)";
+const AGENT_EXISTS_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM swarm_agents WHERE id = $1 FOR KEY SHARE)";
 
 const INSERT_INVOCATION_SQL: &str = "INSERT INTO swarm_automation_invocations (automation_id, id,
         created_at, scheduled_at, status, source_json, session_id, error_json, skip_reason,
@@ -102,15 +111,15 @@ const LIST_INVOCATIONS_SQL: &str = "SELECT automation_id, id, created_at, schedu
      FROM swarm_automation_invocations
      WHERE automation_id = $1 AND ($2 = '' OR CASE WHEN $3 THEN id > $2 ELSE id < $2 END)
      ORDER BY CASE WHEN $3 THEN id END ASC, CASE WHEN NOT $3 THEN id END DESC LIMIT $4";
-const CLAIM_AUTOMATION_SQL: &str = "WITH candidate AS (
-        SELECT id FROM swarm_automations
-        WHERE id = $1 AND status = 'active' AND next_run_at = $2
-        FOR UPDATE SKIP LOCKED
-     )
-     UPDATE swarm_automations a
+const LOCK_OCCURRENCE_SQL: &str = "SELECT id, created_at, name, type, status, pause_reason,
+        created_by, metadata, expression, timezone, run_at, next_run_at, target_json,
+        target_agent_id, target_session_id
+     FROM swarm_automations
+     WHERE id = $1 AND status = 'active' AND next_run_at = $2
+     FOR UPDATE SKIP LOCKED";
+const CLAIM_AUTOMATION_SQL: &str = "UPDATE swarm_automations
      SET next_run_at = $3, status = $4, pause_reason = NULL
-     FROM candidate c WHERE a.id = c.id
-     RETURNING a.type";
+     WHERE id = $1 AND status = 'active' AND next_run_at = $2";
 const CLAIM_INVOCATIONS_SQL: &str = "WITH candidate AS (
         SELECT automation_id, id FROM swarm_automation_invocations
         WHERE status = 'queued' AND (lease_expires_at IS NULL OR lease_expires_at <= $1)
@@ -132,10 +141,6 @@ const FINISH_INVOCATION_SQL: &str = "UPDATE swarm_automation_invocations
 const RELEASE_INVOCATION_SQL: &str = "UPDATE swarm_automation_invocations
      SET claimed_by = NULL, lease_expires_at = NULL
      WHERE automation_id = $1 AND id = $2 AND status = 'queued' AND claimed_by = $3";
-
-fn constraint_violation(detail: &str) -> StoreError {
-    StoreError::Unavailable(format!("swarm automation constraint: {detail}"))
-}
 
 fn json_value<T: Serialize>(value: &T, field: &'static str) -> Result<Value, StoreError> {
     serde_json::to_value(value).map_err(|error| {
@@ -242,8 +247,9 @@ fn decode_invocation(row: &PgRow) -> Result<InvocationRow, StoreError> {
 #[async_trait::async_trait]
 impl AutomationStore for SwarmStateStore {
     async fn create_automation(&self, row: AutomationRow) -> Result<(), StoreError> {
+        validate_automation(&row)?;
         let agent_id = row.target.agent_id().map(str::to_owned);
-        within_batch("create_automation", 3, async {
+        commit_batch("create_automation", 3, async {
             let mut transaction = self.begin("create_automation").await?;
             if let Some(agent_id) = agent_id.as_deref() {
                 require_agent(&mut transaction, agent_id).await?;
@@ -275,7 +281,7 @@ impl AutomationStore for SwarmStateStore {
             if affected != 1 {
                 return Err(unexplained("create_automation", affected));
             }
-            commit("create_automation", transaction).await
+            Ok((transaction, ()))
         })
         .await
     }
@@ -342,7 +348,7 @@ impl AutomationStore for SwarmStateStore {
             .as_ref()
             .and_then(AutomationTarget::agent_id)
             .map(str::to_owned);
-        within_batch("update_automation", 3, async {
+        commit_batch("update_automation", 4, async {
             let mut transaction = self.begin("update_automation").await?;
             if let Some(agent_id) = agent_id.as_deref() {
                 require_agent(&mut transaction, agent_id).await?;
@@ -357,17 +363,33 @@ impl AutomationStore for SwarmStateStore {
                 .map(decode_automation)
                 .transpose()?
                 .ok_or_else(|| StoreError::NotFound(format!("automation {id}")))?;
-            if let Some(expected) = &patch.expected {
-                if row.schedule != expected.schedule
-                    || row.next_run_at != expected.next_run_at
-                    || row.target != expected.target
-                {
-                    return Err(StoreError::Conflict(format!(
-                        "automation {id} changed since it was read"
-                    )));
-                }
+            // A failed one-time delivery may have been resumed and paused
+            // again. Neither the current status nor pause_reason proves that
+            // the original occurrence is still editable.
+            let has_history = if patch.schedule.is_some() && row.schedule.run_at().is_some() {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (
+                    SELECT 1 FROM swarm_automation_invocations
+                    WHERE automation_id = $1 AND scheduled_at IS NOT NULL)",
+                )
+                .bind(id)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(|error| super::budget::classify("update_automation", error))?
+            } else {
+                false
+            };
+            if let Err(error) = apply_patch(&mut row, &patch, has_history) {
+                // A rejected edit still holds the schedule's row lock. Wait
+                // for PostgreSQL to release it before reporting the conflict.
+                // A rollback queued by Drop can hide the occurrence from a
+                // subsequent SKIP LOCKED claim on another connection.
+                transaction
+                    .rollback()
+                    .await
+                    .map_err(|e| super::budget::classify("update_automation", e))?;
+                return Err(error);
             }
-            patch.apply_to(&mut row);
             let updated =
                 bind_update(sqlx::query(UPDATE_AUTOMATION_SQL).bind(id.to_owned()), &row)?
                     .fetch_optional(&mut *transaction)
@@ -378,8 +400,7 @@ impl AutomationStore for SwarmStateStore {
                 .map(decode_automation)
                 .transpose()?
                 .ok_or_else(|| unexplained("update_automation", 0))?;
-            commit("update_automation", transaction).await?;
-            Ok(updated)
+            Ok((transaction, updated))
         })
         .await
     }
@@ -408,7 +429,7 @@ impl AutomationStore for SwarmStateStore {
         if reason.is_some_and(|reason| reason != "target_session_failed") {
             return Err(constraint_violation("unknown pause_reason"));
         }
-        within_batch("pause_automation", 2, async {
+        commit_batch("pause_automation", 2, async {
             let mut transaction = self.begin("pause_automation").await?;
             let updated = sqlx::query(PAUSE_AUTOMATION_SQL)
                 .bind(id.to_owned())
@@ -418,8 +439,7 @@ impl AutomationStore for SwarmStateStore {
                 .map_err(|error| super::budget::classify("pause_automation", error))?;
             if let Some(row) = updated.as_ref() {
                 let row = decode_automation(row)?;
-                commit("pause_automation", transaction).await?;
-                return Ok(row);
+                return Ok((transaction, row));
             }
             let current = sqlx::query(SELECT_AUTOMATION_SQL)
                 .bind(id.to_owned())
@@ -436,35 +456,24 @@ impl AutomationStore for SwarmStateStore {
                     "automation {id} is completed"
                 )));
             }
-            commit("pause_automation", transaction).await?;
-            Ok(current)
+            Ok((transaction, current))
         })
         .await
     }
 
-    async fn resume_automation(
+    async fn resume_if_unchanged(
         &self,
-        id: &str,
+        expected: &AutomationRow,
         next_run_at: i64,
     ) -> Result<AutomationRow, StoreError> {
+        let id = expected.id.as_str();
         if next_run_at < 0 {
             return Err(constraint_violation("next_run_at must be non-negative"));
         }
-        within_batch("resume_automation", 2, async {
+        commit_batch("resume_automation", 2, async {
             let mut transaction = self.begin("resume_automation").await?;
-            let updated = sqlx::query(RESUME_AUTOMATION_SQL)
-                .bind(id.to_owned())
-                .bind(next_run_at)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(|error| super::budget::classify("resume_automation", error))?;
-            if let Some(row) = updated.as_ref() {
-                let row = decode_automation(row)?;
-                commit("resume_automation", transaction).await?;
-                return Ok(row);
-            }
-            let current = sqlx::query(SELECT_AUTOMATION_SQL)
-                .bind(id.to_owned())
+            let current = sqlx::query(LOCK_AUTOMATION_SQL)
+                .bind(id)
                 .fetch_optional(&mut *transaction)
                 .await
                 .map_err(|error| super::budget::classify("resume_automation", error))?;
@@ -473,40 +482,48 @@ impl AutomationStore for SwarmStateStore {
                 .map(decode_automation)
                 .transpose()?
                 .ok_or_else(|| StoreError::NotFound(format!("automation {id}")))?;
-            if current.status == AutomationStatus::Completed {
-                return Err(StoreError::Conflict(format!(
-                    "automation {id} is completed"
-                )));
+            if !should_resume(&current, expected)? {
+                return Ok((transaction, current));
             }
-            commit("resume_automation", transaction).await?;
-            Ok(current)
+            let updated = sqlx::query(RESUME_AUTOMATION_SQL)
+                .bind(id)
+                .bind(next_run_at)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(|error| super::budget::classify("resume_automation", error))?
+                .ok_or_else(|| unexplained("resume_automation", 0))?;
+            Ok((transaction, decode_automation(&updated)?))
         })
         .await
     }
 
     async fn claim_automation(&self, claim: ClaimAutomation) -> Result<bool, StoreError> {
-        if claim.invocation.automation_id != claim.id
-            || claim.invocation.scheduled_at != Some(claim.expected_next_run_at)
-        {
-            return Err(constraint_violation(
-                "the claimed invocation must match the automation occurrence",
-            ));
-        }
-        if claim.invocation.status != InvocationStatus::Queued {
-            return Err(constraint_violation("a claimed invocation must be queued"));
-        }
-        within_batch("claim_automation", 3, async {
+        validate_claim(&claim)?;
+        commit_batch("claim_automation", 3, async {
             let mut transaction = self.begin("claim_automation").await?;
-            let won = sqlx::query_scalar::<_, String>(CLAIM_AUTOMATION_SQL)
+            let candidate = sqlx::query(LOCK_OCCURRENCE_SQL)
+                .bind(&claim.id)
+                .bind(claim.expected_next_run_at)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(|error| super::budget::classify("claim_automation", error))?;
+            let Some(candidate) = candidate else {
+                return Ok((transaction, false));
+            };
+            if !matches_occurrence(&decode_automation(&candidate)?, &claim) {
+                return Ok((transaction, false));
+            }
+            let affected = sqlx::query(CLAIM_AUTOMATION_SQL)
                 .bind(&claim.id)
                 .bind(claim.expected_next_run_at)
                 .bind(claim.next_run_at)
                 .bind(claim.next_status.as_str())
-                .fetch_optional(&mut *transaction)
+                .execute(&mut *transaction)
                 .await
-                .map_err(|error| super::budget::classify("claim_automation", error))?;
-            if won.is_none() {
-                return Ok(false);
+                .map_err(|error| super::budget::classify("claim_automation", error))?
+                .rows_affected();
+            if affected != 1 {
+                return Err(unexplained("claim_automation", affected));
             }
             let inserted = bind_invocation(sqlx::query(INSERT_INVOCATION_SQL), &claim.invocation)?
                 .execute(&mut *transaction)
@@ -519,13 +536,13 @@ impl AutomationStore for SwarmStateStore {
                     claim.expected_next_run_at, claim.id
                 )));
             }
-            commit("claim_automation", transaction).await?;
-            Ok(true)
+            Ok((transaction, true))
         })
         .await
     }
 
     async fn create_invocation(&self, row: InvocationRow) -> Result<(), StoreError> {
+        validate_invocation(&row)?;
         let automation_id = row.automation_id.clone();
         let affected = within_budget_mapped(
             "create_invocation",
@@ -567,16 +584,66 @@ impl AutomationStore for SwarmStateStore {
         rows.iter().map(decode_invocation).collect()
     }
 
+    async fn bind_delivery(&self, claim: &InvocationRow) -> Result<DeliveryBinding, StoreError> {
+        const OP: &str = "bind_delivery";
+        const LOCK_CLAIM: &str = "SELECT source_json->>'peri_target_sha256_v1'
+            FROM swarm_automation_invocations
+            WHERE automation_id = $1 AND id = $2 AND status = 'queued'
+              AND claimed_by = $3 AND attempts = $4
+            FOR UPDATE";
+        const BIND: &str = "UPDATE swarm_automation_invocations
+            SET source_json = source_json || jsonb_build_object('peri_target_sha256_v1', $3::text)
+            WHERE automation_id = $1 AND id = $2";
+        let attempts = i32::try_from(claim.attempts)
+            .map_err(|_| constraint_violation("attempts exceed the column range"))?;
+        commit_batch(OP, 3, async {
+            let mut transaction = self.begin(OP).await?;
+            // Parent first, the same lock order as delete + ON DELETE CASCADE.
+            let row = sqlx::query(LOCK_AUTOMATION_SQL)
+                .bind(&claim.automation_id)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(|error| super::budget::classify(OP, error))?;
+            let Some(row) = row else {
+                return Ok((transaction, DeliveryBinding::LostClaim));
+            };
+            let automation = decode_automation(&row)?;
+            let digest = target_digest(&automation.target)?;
+            let existing = sqlx::query_scalar::<_, Option<String>>(LOCK_CLAIM)
+                .bind(&claim.automation_id)
+                .bind(&claim.id)
+                .bind(claim.claimed_by.as_deref())
+                .bind(attempts)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(|error| super::budget::classify(OP, error))?;
+            match existing {
+                None => return Ok((transaction, DeliveryBinding::LostClaim)),
+                Some(Some(saved)) if saved != digest => {
+                    return Ok((transaction, DeliveryBinding::TargetChanged));
+                }
+                Some(Some(_)) => {}
+                Some(None) => {
+                    let affected = sqlx::query(BIND)
+                        .bind(&claim.automation_id)
+                        .bind(&claim.id)
+                        .bind(digest)
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(|error| super::budget::classify(OP, error))?
+                        .rows_affected();
+                    if affected != 1 {
+                        return Err(unexplained(OP, affected));
+                    }
+                }
+            }
+            Ok((transaction, DeliveryBinding::Ready(Box::new(automation))))
+        })
+        .await
+    }
+
     async fn finish_invocation(&self, done: InvocationDone) -> Result<bool, StoreError> {
-        if done.status == InvocationStatus::Queued {
-            return Err(constraint_violation("a finished invocation is terminal"));
-        }
-        if done.error.is_some() && done.status != InvocationStatus::Failed {
-            return Err(constraint_violation("error requires failed"));
-        }
-        if done.skip_reason.is_some() && done.status != InvocationStatus::Skipped {
-            return Err(constraint_violation("skip_reason requires skipped"));
-        }
+        validate_finish(&done)?;
         let error = done
             .error
             .as_ref()
@@ -589,8 +656,20 @@ impl AutomationStore for SwarmStateStore {
             .as_ref()
             .map(|pause| json_value(&pause.expected_target, "target_json").map(Json))
             .transpose()?;
-        within_batch("finish_invocation", 3, async {
+        commit_batch("finish_invocation", 3, async {
             let mut transaction = self.begin("finish_invocation").await?;
+            if pause_reason.is_some() {
+                // Avoid a child/parent lock inversion with delete or delivery.
+                let locked =
+                    sqlx::query("SELECT id FROM swarm_automations WHERE id = $1 FOR UPDATE")
+                        .bind(&done.automation_id)
+                        .fetch_optional(&mut *transaction)
+                        .await
+                        .map_err(|error| super::budget::classify("finish_invocation", error))?;
+                if locked.is_none() {
+                    return Ok((transaction, false));
+                }
+            }
             let affected = sqlx::query(FINISH_INVOCATION_SQL)
                 .bind(&done.automation_id)
                 .bind(&done.id)
@@ -606,7 +685,7 @@ impl AutomationStore for SwarmStateStore {
                 .rows_affected();
             match affected {
                 1 => {}
-                0 => return Ok(false),
+                0 => return Ok((transaction, false)),
                 other => return Err(unexplained("finish_invocation", other)),
             }
             if let (Some(reason), Some(target)) = (pause_reason, expected_target) {
@@ -620,8 +699,7 @@ impl AutomationStore for SwarmStateStore {
                 // Zero rows is not an error: the target changed or the stored
                 // status does not allow pausing.
             }
-            commit("finish_invocation", transaction).await?;
-            Ok(true)
+            Ok((transaction, true))
         })
         .await
     }

@@ -6,16 +6,16 @@
 
 | 现行入口 | 请求如何到达会话 |
 | --- | --- |
-| [Mini 单机开发](../../deploy/peri-swarm-mini/README.md) | [本机入口](../../peri-swarm/src/bootstrap/mini.rs)直接使用进程共享的 `AcpSwarmService`，按 ID 保存活动会话。跳过 Rivet。 |
-| [Cluster 正式部署](../../deploy/README.md) | [完整入口](../../peri-swarm/src/bootstrap.rs)通过 Rivet 定位会话，每个 actor 持有自己的 `AcpSwarmService`。完整 Compose 可在单机演练。 |
+| [Mini 单机开发](../../deploy/peri-swarm-mini/README.md) | [本机入口](../../peri-swarm/src/bootstrap/mini.rs)使用[本地目录](../../peri-swarm/src/dispatch/local/directory.rs)，同一 `logicalId` 在活动代次内共用一个执行者。 |
+| [Cluster 正式部署](../../deploy/README.md) | [集群入口](../../peri-swarm/src/dispatch/cluster/client.rs)通过 Rivet 寻址，每个 actor 以同一工厂创建会话执行者。 |
 
-[65 会话调度与共享运行时](65-swarm-session-scheduling.md)规定两种部署的目标边界和等价条件。下文的 Rivet 寻址、保活和休眠描述 Cluster 的现行机制。当前 Mini 的并发与回收仍有差异。运行入口见 [Swarm 使用说明](../../peri-swarm/README.md)。
+[65 会话调度与共享运行时](65-swarm-session-scheduling.md)规定两种部署的边界和等价条件。两种部署都经[共享服务](../../peri-swarm/src/service/production.rs)和[会话命令端口](../../peri-swarm/src/dispatch/port.rs)进入同一执行逻辑。Mini 用本地定时器发起回收，Cluster 由 Rivet 通知休眠。执行者共同决定是否允许退役。运行入口见 [Swarm 使用说明](../../peri-swarm/README.md)。
 
 ## 一次请求的归属
 
 | 阶段 | 决定者 | 稳定约定 |
 | --- | --- | --- |
-| 寻址 | HTTP 网关与 Rivet | 客户端用 `logicalId`；actor 名称为 `swarm-session`，key 为 `["agent", logicalId]`。副本共享 engine、namespace 和 pool。 |
+| 寻址 | 会话调度器 | 本地目录按 `logicalId` 查找。Cluster 的 actor 名称为 `swarm-session`，key 为 `["agent", logicalId]`。副本共享 engine、namespace 和 pool。 |
 | 创建 | 会话 actor | 先持久化 `logicalId → rootSessionId` 与 `creating`，再用预留的 UUIDv7 调用 ACP `session/new`。成功后写 `idle`。创建中断可用原身份核对。 |
 | 执行 | ACP Host 与 Peri Agent | actor 管一次会话的准入、在途 turn 和事件订阅；Agent 内部处理 subagent。一个子线程不会另占一个供外部调度的 Rivet actor。 |
 | 工作区 | 沙箱服务 | 普通 hosted 会话创建时只预留环境并保存绑定，重新附着只核对原绑定。沙箱服务在首个 MCP 请求到达后启动 worker，并发请求共用一次启动。多会话可显式共享普通环境；挂载 Vault 的会话需要独占环境。 |
@@ -23,11 +23,15 @@
 
 首个 MCP 请求包括 `initialize` 和 `tools/list`。ACP 若在会话装配时发起发现，worker 仍可能在创建响应前启动；要把启动推迟到首个工具调用，还需把发现与执行分开。Vault 不走普通沙箱的冷启动路径。
 
-Rivet actor 的活动状态在内存，允许空闲休眠。长会话可以跨多次激活保持相同的逻辑身份与历史。actor 睡眠、数据库事务锁、自动化任务的投递租约分别解决不同的生命周期问题，没有其中任意一项能证明另一个宿主的在途工具已经停止。[会话 actor](../../peri-swarm/src/actor/swarm.rs) · [执行环境身份](64-remote-execution-identity.md)
+Rivet actor 的活动状态在内存，允许空闲休眠。长会话可以跨多次激活保持相同的逻辑身份与历史。actor 睡眠、数据库事务锁、自动化任务的投递租约分别解决不同的生命周期问题，没有其中任意一项能证明另一个宿主的在途工具已经停止。[会话 actor](../../peri-swarm/src/dispatch/cluster/actor.rs) · [执行环境身份](64-remote-execution-identity.md)
 
 ## 持久化与故障
 
 Peri 会话库拥有 thread、消息、执行绑定和持久 MQ。Swarm 状态库拥有会话映射、环境绑定、输入收据、turn/item、注册表、调度和 Vault。网关启动要求两个 PostgreSQL DSN 指向不同数据库；同一实例可承载两库。当前 Swarm schema v4 将 Agent 身份与配置快照写入会话行，旧行在迁移时回填为 root。初始化与迁移使用事务级 advisory lock，未知 schema 或非空无身份库会拒绝启动。每个网关进程共享一份会话存储连接池，部署持有关闭权。[部署资源](../../peri-swarm/src/actor/deployment.rs) · [状态库](../../peri-swarm/src/store/postgres)
+
+内部事件流建立时，执行副本通过 `x-peri-swarm-last-item-seq` 传递注册时的持久尾序号。它仅供心跳报告进度。断线补读、去重与缺口范围仍按客户端实际收到的持久条目计算。旧执行副本缺少该响应头时，初始进度沿用请求的游标。无游标订阅的初始值在这种混合版本下可能为零。
+
+普通同步 turn 失去宿主后，执行者先通过 Peri 的会话资源接口核对工作状态，保留需要处理的持久消息，再将 Swarm 中遗留的 turn 收敛到终态。两次写入分属不同数据库，重复恢复仍按该顺序执行。该逻辑不能代替外部工具自身的幂等保护。
 
 宿主重启时，普通会话的只读请求可以从持久视图回答。新输入先查重，再按原 root ID、cwd 与 MCP 配置核对运行状态。遇到未完成的 `creating`，先尝试 load，确认会话缺失才按原 ID 创建。若上次执行的工具结果无法确认，旧 turn 记为中断；历史命令不重发。已持久化的异步结果由 Peri MQ 按自身契约恢复。Vault 绑定还需独立的旧运行停止证明。[宿主中断验证](../verification/peri-swarm-local-followup-2026-11-23.md) · [异步任务](16-session-async-tasks.md)
 

@@ -28,6 +28,12 @@ pub fn resolve_metadata(
     let mut metadata = BTreeMap::new();
     for (key, value) in map {
         let path = format!("{field}.{key}");
+        if key.contains('\0') {
+            return Err(metadata_invalid(
+                field,
+                "metadata keys must not contain NUL",
+            ));
+        }
         if key.is_empty() || key.chars().count() > MAX_METADATA_KEY_CHARS {
             return Err(metadata_invalid(
                 &path,
@@ -37,6 +43,12 @@ pub fn resolve_metadata(
         let Some(text) = value.as_str() else {
             return Err(metadata_invalid(&path, "metadata values must be strings"));
         };
+        if text.contains('\0') {
+            return Err(metadata_invalid(
+                &path,
+                "metadata values must not contain NUL",
+            ));
+        }
         if text.chars().count() > MAX_METADATA_VALUE_CHARS {
             return Err(metadata_invalid(
                 &path,
@@ -110,6 +122,9 @@ pub fn resolve_prompt_cache_options(
 
 /// Reject a value above the contract size limit, naming its field.
 pub(super) fn check_len(field: &str, value: &str, max: usize) -> Result<(), SwarmError> {
+    if value.contains('\0') {
+        return Err(metadata_invalid(field, "field must not contain NUL"));
+    }
     if value.len() > max {
         return Err(
             SwarmError::invalid_input("field exceeds the contract size limit").with_details(

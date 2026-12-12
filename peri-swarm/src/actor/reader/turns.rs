@@ -327,7 +327,7 @@ impl ItemLog {
     /// The queued reservation is the execution's only durable identity; a
     /// cancel that arrives before the runner claims it must turn that row
     /// terminal so `claim_turn` sees `Finished(Cancelled)` and never prompts.
-    pub async fn cancel_unstarted_turn(&self, turn_id: &str) {
+    pub async fn cancel_unstarted_turn(&self, turn_id: &str) -> Result<(), SwarmError> {
         let created_at = self.state.lock().turn_created_at.unwrap_or_else(unix_now);
         let row = TerminalTurnRow {
             turn_id: turn_id.to_owned(),
@@ -338,15 +338,13 @@ impl ItemLog {
             error: None,
             usage: None,
         };
-        if let Err(error) = self.persist_terminal_turn(row).await {
-            tracing::warn!(
-                logical_id = %self.logical_id,
-                turn_id,
-                error = %error,
-                "swarm cancelled turn could not be closed; read-side reconciliation owes it"
-            );
-        }
+        // Under turn admission the durable transition is the cancellation.
+        // If it fails, preserve the queued owner and never acknowledge success.
+        self.persist_terminal_turn(row)
+            .await
+            .map_err(|error| crate::store::store_failure("cancel_queued_turn", error))?;
         self.abandon_unstarted_turn(turn_id);
+        Ok(())
     }
 
     pub(in crate::actor) async fn interrupt_turn(

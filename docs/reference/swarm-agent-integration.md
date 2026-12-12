@@ -400,9 +400,9 @@ curl -sS -o /tmp/ack.json -w '%{http_code}\n' \
   （`peri-swarm/src/domain/input.rs` 的 `InputState`）。
 - **执行权只在会话执行者**：Mini 的 HTTP 受理把 turn 交给进程内的 `LocalHandoff`；Cluster 的
   `Submit` action 在收据、用户 item 与 turn 预留完成后返回“已移交”，`RivetHandoff` 在 action
-  reply 之后用 `wait_until` 执行 turn（`peri-swarm/src/actor/swarm.rs`）。网关侧没有可执行的
+  reply 之后用 `wait_until` 执行 turn（`peri-swarm/src/dispatch/cluster/actor.rs`）。网关侧没有可执行的
   turn 句柄，`submit_input` 在 Cluster 也只返回回执；要等终态必须读 SSE，或用
-  `turns.retrieve` / `turns.list` 轮询（`peri-swarm/src/gateway/rivet_service.rs`）。
+  `turns.retrieve` / `turns.list` 轮询（`peri-swarm/src/dispatch/cluster/client.rs`）。
 - 接受后宿主崩溃（或预留后未开始执行）：turn 停在 `queued`，恢复（§7.3）把它置 `failed`。
 - 要观察本轮，**先开流再 POST**；`lastItemSeq` 已包含用户输入，不能用它开流补看本轮。
 - 可重试的**官方消息**必须在首次请求就带 `Idempotency-Key`，重试复用同一字节串。官方
@@ -961,7 +961,7 @@ provider/profile 的解析发生在配置加载与子宿主装配两处：前者
   `provider.type` 决定协议，`profile.model` 决定上游模型字符串。例如 `sonnet` 槽完全可以
   指向 `id="codex-host"` 的 provider。
 - **`/v1/models` 与 Managed Agents 共用 profile 解析**：开启直通时，模型列表不再用独立的
-  map 解析器，而是经 `peri-swarm/src/bootstrap/profile_slots.rs` 读取同一份类型化
+  map 解析器，而是经 `peri-swarm/src/config/profile_slots.rs` 读取同一份类型化
   `Profiles`。未知槽 warn 后被过滤，不会出现在 `/v1/models`；`POST /v1/chat/completions`
   对它返回 404 `model_not_found`。若 settings 只剩未知槽，直通启动失败并同时列出被忽略键与
   合法槽。`PERI_SWARM_SETTINGS_PATH` 与托管 Agent 的 settings 是两份来源时，仍需操作者保证
@@ -1089,6 +1089,6 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
   [`peri-swarm/src/actor/service/turn_job.rs`](../../peri-swarm/src/actor/service/turn_job.rs)、
   [`peri-swarm/src/actor/service/control.rs`](../../peri-swarm/src/actor/service/control.rs)。
 - 事件订阅与 Rivet 转发：[`peri-swarm/src/actor/service/subscription.rs`](../../peri-swarm/src/actor/service/subscription.rs)、
-  [`peri-swarm/src/gateway/rivet_service.rs`](../../peri-swarm/src/gateway/rivet_service.rs)、
+  [`peri-swarm/src/dispatch/cluster/client.rs`](../../peri-swarm/src/dispatch/cluster/client.rs)、
   [`peri-swarm/src/stream.rs`](../../peri-swarm/src/stream.rs)。
 - 逐文件入口与测试套件：**[peri-swarm 代码索引](../code-index/peri-swarm.md)**。

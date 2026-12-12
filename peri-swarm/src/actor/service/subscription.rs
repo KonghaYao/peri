@@ -136,21 +136,6 @@ impl AcpSwarmService {
         }
     }
 
-    /// The actor's `GET /events` entry: a cursor replays an existing session,
-    /// no cursor subscribes to the tail and is allowed before the row exists.
-    #[cfg(feature = "rivet")]
-    pub(crate) async fn open_actor_stream(
-        &self,
-        logical_id: &LogicalId,
-        start: EventCursor,
-    ) -> Result<EventSubscription, SwarmError> {
-        let mode = match start.cursor() {
-            Some(_) => RegisterMode::Existing,
-            None => RegisterMode::PreSubscribe,
-        };
-        self.open_subscription(logical_id, start, mode).await
-    }
-
     /// Register one subscription, then read its backlog.
     ///
     /// Receiver first, start fixed by the caller, budget checked before any
@@ -163,6 +148,9 @@ impl AcpSwarmService {
         mode: RegisterMode,
     ) -> Result<EventSubscription, SwarmError> {
         self.ensure_key(logical_id.as_str())?;
+        if self.is_retired() {
+            return Err(Self::generation_closed());
+        }
         // A cold-key subscription shares the bounded admission with create and
         // attach; a live key never queues behind a burst.
         let _admission = self.admit_cold_key(logical_id).await?;
@@ -172,6 +160,9 @@ impl AcpSwarmService {
                 // 删除与新宿主装配互斥；未知会话在分配通道前失败，注册也
                 // 在同一段排斥内完成，避免返回一个刚被结束的代次。
                 let _structure = self.structure.lock().await;
+                if self.is_retired() {
+                    return Err(Self::generation_closed());
+                }
                 self.require_row(logical_id).await?;
                 let hub = self.hub_for(logical_id.as_str());
                 let live =
@@ -192,14 +183,7 @@ impl AcpSwarmService {
                     .fetch_max(self.last_seq(logical_id).await?, Ordering::Relaxed);
                 backlog
             }
-            RegisterMode::PreSubscribe => {
-                // Best effort: a new session has no items; an existing one may
-                // have history from before this stream was opened.
-                if let Ok(last_seq) = self.store.swarm_last_seq(logical_id.as_str()).await {
-                    hub.tail.fetch_max(last_seq, Ordering::Relaxed);
-                }
-                Vec::new()
-            }
+            RegisterMode::PreSubscribe => Vec::new(),
         };
         Ok(EventSubscription::starting_at(
             backlog,

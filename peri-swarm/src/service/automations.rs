@@ -254,9 +254,8 @@ pub async fn update_automation(
     }
 }
 
-/// A once schedule may change only while no occurrence was scheduled: an active
-/// row has not fired yet, and a paused row with no pause reason was paused by
-/// the caller before delivery. A target failure means an invocation exists.
+/// Reject known terminal or failed one-time schedules early. A resumed row
+/// can look new, so the store also checks occurrence history under the lock.
 fn once_schedule_is_editable(row: &AutomationRow) -> bool {
     row.status == AutomationStatus::Active
         || (row.status == AutomationStatus::Paused && row.pause_reason.is_none())
@@ -304,7 +303,7 @@ pub async fn resume_automation(
         } => next_occurrence(expression, timezone, now)?,
         AutomationSchedule::Once { run_at } => resumed_next_run_at(*run_at, now),
     };
-    match store.resume_automation(id, next_run_at).await {
+    match store.resume_if_unchanged(&current, next_run_at).await {
         Ok(row) => Ok(row.object()),
         Err(StoreError::NotFound(_)) => Err(SwarmError::unknown_automation(id)),
         Err(StoreError::Conflict(_)) => Err(SwarmError::automation_state_conflict(id, "resume")),

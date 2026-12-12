@@ -27,6 +27,9 @@ pub use wiring::{run_once, spawn};
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::{timeout_at, Instant};
 
 use crate::config::AutomationsConfig;
 use crate::domain::official::unix_now;
@@ -35,7 +38,7 @@ use crate::domain::{
     InvocationDone, InvocationError, InvocationPause, InvocationRow, InvocationSource,
     InvocationStatus, PauseReason, SwarmError, AUTOMATION_INVOCATION_ID_PREFIX,
 };
-use crate::store::{AutomationStore, StoreError, SwarmStore};
+use crate::store::{AutomationStore, DeliveryBinding, StoreError, SwarmStore};
 
 use delivery::{deliver_invocation, DeliveryResult, DeliveryTargets};
 
@@ -45,8 +48,6 @@ pub(crate) struct Scheduler {
     store: Arc<dyn SwarmStore>,
     workspace_root: PathBuf,
     config: AutomationsConfig,
-    /// Stable per-process claim identity; `finish`/`release` compare it.
-    worker: String,
 }
 
 impl Scheduler {
@@ -61,7 +62,6 @@ impl Scheduler {
             store,
             workspace_root,
             config,
-            worker: format!("automation-{}", uuid::Uuid::now_v7()),
         }
     }
 
@@ -72,8 +72,10 @@ impl Scheduler {
     /// aborts the tick and is retried; a per-row race is logged and skipped.
     pub(crate) async fn run_once(&self, now: i64) -> Result<(), SwarmError> {
         let automations = self.automations()?;
+        let tick = Instant::now();
         self.enqueue_due(automations, now).await?;
-        self.deliver_claimed(automations, now).await
+        self.deliver_claimed(automations, elapsed_seconds(now, tick))
+            .await
     }
 
     fn automations(&self) -> Result<&dyn AutomationStore, SwarmError> {
@@ -157,57 +159,107 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Step 3+4 of `plan §5.4`: lease queued invocations and deliver each one.
+    /// One token per batch. A late finish or release from the same process
+    /// cannot match a newer lease on the same invocation.
     async fn deliver_claimed(
         &self,
         store: &dyn AutomationStore,
         now: i64,
     ) -> Result<(), SwarmError> {
+        let worker = format!("automation-{}", uuid::Uuid::now_v7());
+        let started = Instant::now();
         let lease_until =
             now.saturating_add(i64::try_from(self.config.lease.as_secs()).unwrap_or(i64::MAX));
+        // Unix tick time and elapsed seconds are both truncated. Reserve
+        // those two seconds and include the claim SQL in the shared budget.
+        let deadline = started + self.config.lease.saturating_sub(Duration::from_secs(2));
         let claimed = store
-            .claim_invocations(now, self.config.batch, &self.worker, lease_until)
+            .claim_invocations(now, self.config.batch, &worker, lease_until)
             .await
             .map_err(|error| unavailable("claim_invocations", error))?;
-        if claimed.is_empty() {
-            return Ok(());
-        }
-        for invocation in claimed {
-            let automation = match store.get_automation(&invocation.automation_id).await {
-                Ok(Some(row)) => row,
-                Ok(None) => {
-                    // Deleted after the occurrence was enqueued: the delivery
-                    // is abandoned, never replayed.
-                    let result = DeliveryResult::Failed {
-                        error: InvocationError::new(
-                            "automation_not_found",
-                            "the automation was deleted before delivery",
-                        ),
-                        pause: false,
-                    };
-                    self.finish(store, &invocation, None, result, now).await;
-                    continue;
+        // The store caps this to the configured batch (at most 64). No detached
+        // tasks: a slow session cannot consume every other invocation's lease.
+        futures::future::join_all(claimed.iter().map(|invocation| {
+            self.deliver_one(store, invocation, &worker, now, started, deadline)
+        }))
+        .await;
+        Ok(())
+    }
+
+    async fn deliver_one(
+        &self,
+        store: &dyn AutomationStore,
+        invocation: &InvocationRow,
+        worker: &str,
+        now: i64,
+        started: Instant,
+        deadline: Instant,
+    ) {
+        let attempt = async {
+            if Instant::now() >= deadline {
+                return Some((None, delivery_timeout()));
+            }
+            let automation = match store.bind_delivery(invocation).await {
+                Ok(DeliveryBinding::Ready(row)) => row,
+                Ok(DeliveryBinding::LostClaim) => return None,
+                Ok(DeliveryBinding::TargetChanged) => {
+                    return Some((
+                        None,
+                        DeliveryResult::Failed {
+                            error: InvocationError::new(
+                                "target_changed",
+                                "the automation target changed after delivery began",
+                            ),
+                            pause: false,
+                        },
+                    ));
                 }
                 Err(error) => {
                     tracing::warn!(
-                        automation_id = %invocation.automation_id,
+                        invocation_id = %invocation.id,
                         error = %error,
-                        "cannot read the automation; leaving the invocation to its lease"
+                        "cannot bind the delivery target"
                     );
-                    continue;
+                    return Some((
+                        None,
+                        DeliveryResult::Retry {
+                            error: InvocationError::new(
+                                "registry_unavailable",
+                                "the automation target could not be verified",
+                            ),
+                        },
+                    ));
                 }
             };
+            if Instant::now() >= deadline {
+                return Some((None, delivery_timeout()));
+            }
             let result = deliver_invocation(
                 self.targets.as_ref(),
                 &self.workspace_root,
                 &automation,
-                &invocation,
+                invocation,
             )
             .await;
-            self.finish(store, &invocation, Some(&automation.target), result, now)
-                .await;
-        }
-        Ok(())
+            Some((Some(automation), result))
+        };
+        let (automation, result) = match timeout_at(deadline, attempt).await {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => return,
+            Err(_) => {
+                tracing::warn!(invocation_id = %invocation.id, "automation delivery exceeded its lease budget; acceptance is unknown");
+                (None, delivery_timeout())
+            }
+        };
+        self.finish(
+            store,
+            invocation,
+            worker,
+            automation.as_ref().map(|row| &row.target),
+            result,
+            elapsed_seconds(now, started),
+        )
+        .await;
     }
 
     /// Honours the current claim. `false` means the lease was already taken
@@ -222,6 +274,7 @@ impl Scheduler {
         &self,
         store: &dyn AutomationStore,
         invocation: &InvocationRow,
+        worker: &str,
         expected_target: Option<&AutomationTarget>,
         result: DeliveryResult,
         now: i64,
@@ -251,7 +304,7 @@ impl Scheduler {
                         "retryable delivery failure; released for the next tick"
                     );
                     if let Err(error) = store
-                        .release_invocation(&invocation.automation_id, &invocation.id, &self.worker)
+                        .release_invocation(&invocation.automation_id, &invocation.id, worker)
                         .await
                     {
                         tracing::warn!(
@@ -276,7 +329,7 @@ impl Scheduler {
         let done = InvocationDone {
             automation_id: invocation.automation_id.clone(),
             id: invocation.id.clone(),
-            worker: self.worker.clone(),
+            worker: worker.to_owned(),
             status,
             session_id,
             error,
@@ -303,15 +356,36 @@ impl Scheduler {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                biased;
                 () = shutdown.cancelled() => return Ok(()),
-                _ = ticker.tick() => {
-                    if let Err(error) = self.run_once(unix_now()).await {
+                _ = ticker.tick() => {}
+            }
+            // Stop taking work immediately. Unfinished leases expire and the
+            // accepting session owns any work already handed off.
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return Ok(()),
+                result = self.run_once(unix_now()) => {
+                    if let Err(error) = result {
                         tracing::warn!(error = %error, "automation scheduler tick failed");
                     }
                 }
             }
         }
     }
+}
+
+fn delivery_timeout() -> DeliveryResult {
+    DeliveryResult::Retry {
+        error: InvocationError::new(
+            "delivery_timeout",
+            "delivery was not confirmed within the lease budget",
+        ),
+    }
+}
+
+fn elapsed_seconds(now: i64, since: Instant) -> i64 {
+    now.saturating_add(i64::try_from(since.elapsed().as_secs()).unwrap_or(i64::MAX))
 }
 
 fn unavailable(operation: &'static str, error: StoreError) -> SwarmError {

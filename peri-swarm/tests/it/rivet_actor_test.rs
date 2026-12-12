@@ -213,9 +213,13 @@ impl ServedRegistry {
     /// mode. `Never` is how a replica attaches to an engine another process
     /// owns; nothing in the harness spawns in that case.
     async fn start_in(pool: &str, engine_spawn: EngineSpawnMode) -> Self {
+        Self::start_with_token(pool, engine_spawn, TOKEN).await
+    }
+
+    async fn start_with_token(pool: &str, engine_spawn: EngineSpawnMode, token: &str) -> Self {
         let config = ServeConfig {
             endpoint: ENDPOINT.to_owned(),
-            token: Some(TOKEN.to_owned()),
+            token: Some(token.to_owned()),
             namespace: NAMESPACE.to_owned(),
             pool_name: pool.to_owned(),
             engine_spawn,
@@ -231,7 +235,7 @@ impl ServedRegistry {
         });
         let client = Client::new(
             ClientConfig::new(ENDPOINT)
-                .token(TOKEN)
+                .token(token)
                 .namespace(NAMESPACE)
                 .pool_name(pool),
         );

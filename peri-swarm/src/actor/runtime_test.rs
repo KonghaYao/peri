@@ -509,3 +509,23 @@ fn reattach_without_servers_keeps_the_load_request_minimal() {
         })
     );
 }
+
+#[test]
+fn child_config_debug_reports_presence_without_exposing_configuration() {
+    use crate::domain::{McpHeader, McpToolSpec};
+    let mut cfg = config(None, None, SessionStoreDeployment::default_local(), None);
+    cfg.settings_json = Some(r#"{"api_key":"sensitive-key"}"#.to_owned());
+    cfg.instructions = Some("sensitive-instructions".to_owned());
+    cfg.model = Some("sensitive-model".to_owned());
+    let mut tool = McpToolSpec::new("sensitive-label", "https://example.org/?key=sensitive");
+    tool.headers.push(McpHeader {
+        name: "authorization".to_owned(),
+        value: "sensitive-token".to_owned(),
+    });
+    cfg.mcp_tools.push(tool);
+    let debug = format!("{cfg:?}");
+    assert!(!debug.contains("sensitive"));
+    assert!(debug.contains("mcp_tool_count: 1"));
+    assert!(debug.contains("has_settings_json: true"));
+    assert!(debug.contains("has_instructions: true"));
+}

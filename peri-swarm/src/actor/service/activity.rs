@@ -64,6 +64,8 @@ impl ActivityKind {
 
 /// 一个执行者的活动凭证账本。
 pub(crate) struct ActivityLedger {
+    /// 跨类别移交期间，分别累加多个原子快照可能漏掉交接双方。
+    active: AtomicUsize,
     counts: [AtomicUsize; ActivityKind::ALL.len()],
     /// 每次释放都唤醒；空闲调度器用它重算期限。
     released: Notify,
@@ -85,6 +87,7 @@ impl std::fmt::Debug for ActivityLedger {
 impl Default for ActivityLedger {
     fn default() -> Self {
         Self {
+            active: AtomicUsize::new(0),
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             released: Notify::new(),
             on_release: Mutex::new(None),
@@ -112,6 +115,7 @@ impl ActivityLedger {
 
     /// 取得一份凭证；调用方必须在登记工作之前完成。
     pub(crate) fn acquire(self: &Arc<Self>, kind: ActivityKind) -> ActivityLease {
+        self.active.fetch_add(1, Ordering::SeqCst);
         self.counts[kind.index()].fetch_add(1, Ordering::SeqCst);
         if let Some(counters) = &self.counters {
             record_start(counters, kind);
@@ -124,10 +128,7 @@ impl ActivityLedger {
 
     /// 所有类别的凭证总数；退役判定的 `activity` 项。
     pub(crate) fn total(&self) -> usize {
-        self.counts
-            .iter()
-            .map(|count| count.load(Ordering::SeqCst))
-            .sum()
+        self.active.load(Ordering::SeqCst)
     }
 
     /// 单一类别的凭证数；测试与诊断用。
@@ -168,12 +169,20 @@ impl Drop for ActivityLease {
         if let Some(counters) = &self.ledger.counters {
             record_finish(counters, self.kind);
         }
-        self.ledger.released.notify_waiters();
         // 先取出回调再调用：hook 可能再次登记活动，不能持有锁。
         let hook = self.ledger.on_release.lock().clone();
         if let Some(hook) = hook {
             hook();
         }
+        // 归零前先刷新期限，防止最后一次释放与空闲关闭之间丢失续期。
+        self.ledger.active.fetch_sub(1, Ordering::SeqCst);
+        self.ledger.released.notify_waiters();
+    }
+}
+
+impl super::AcpSwarmService {
+    pub(crate) fn has_activity(&self) -> bool {
+        self.activity.total() != 0 || self.tasks.active() != 0
     }
 }
 

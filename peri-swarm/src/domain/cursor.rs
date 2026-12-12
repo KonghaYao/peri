@@ -62,17 +62,8 @@ impl Cursor {
         after: Option<u64>,
         last_event_id: Option<u64>,
     ) -> Result<EventCursor, SwarmError> {
-        let candidates = [after_seq, after, last_event_id];
-        let mut resolved: Option<u64> = None;
-        for candidate in candidates.into_iter().flatten() {
-            match resolved {
-                None => resolved = Some(candidate),
-                Some(existing) if existing != candidate => {
-                    return Err(SwarmError::conflicting_cursor());
-                }
-                Some(_) => {}
-            }
-        }
+        let query = Self::reconcile_optional(after_seq, after)?;
+        let resolved = Self::reconcile_optional(query, last_event_id)?;
         Ok(resolved.map_or(EventCursor::Tail, EventCursor::after))
     }
 
@@ -84,6 +75,11 @@ impl Cursor {
     ) -> Result<Option<u64>, SwarmError> {
         match (after_seq, after) {
             (Some(left), Some(right)) if left != right => Err(SwarmError::conflicting_cursor()),
+            // The durable event sequence is a signed 64-bit integer. Reject
+            // unrepresentable positions at admission, including on Mini.
+            (Some(value), _) | (None, Some(value)) if value > i64::MAX as u64 => Err(
+                SwarmError::invalid_query("cursor exceeds the supported sequence range"),
+            ),
             (Some(value), _) | (None, Some(value)) => Ok(Some(value)),
             (None, None) => Ok(None),
         }

@@ -168,11 +168,20 @@ pub(crate) fn ensure_agent_config_applicable(
     Ok(())
 }
 
+/// Apply Peri's allowlist policy at admission, keeping the original
+/// declaration for the actor, persisted snapshot and idempotent retries.
+pub(crate) fn validate_allowed_tools(
+    value: Option<&serde_json::Value>,
+    field: &str,
+) -> Result<Option<serde_json::Value>, SwarmError> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    crate::mcp_policy::check(value, field)?;
+    Ok(Some(value.clone()))
+}
+
 /// Official MCP fields whose non-default values this deployment cannot execute.
-///
-/// Shared by the persisted registry declaration and the inline session tool
-/// parser. `allowed_tools` is deliberately absent: this deployment forwards it
-/// as a historical declaration (design §5.1) instead of failing closed.
 pub(crate) struct McpApplicability<'a> {
     pub credential_id: Option<&'a str>,
     pub connection_origin: crate::domain::McpConnectionOrigin,
@@ -245,6 +254,9 @@ pub fn ensure_agent_applicable(definition: &AgentDefinition, path: &str) -> Resu
                 &format!("{base}.transport.type"),
             ));
         }
+        if let Some(names) = &mcp.allowed_tools {
+            crate::mcp_policy::check(&serde_json::json!(names), &format!("{base}.allowed_tools"))?;
+        }
         ensure_mcp_applicable(
             McpApplicability {
                 credential_id: mcp.credential_id.as_deref(),
@@ -300,6 +312,18 @@ mod tests {
         let mut definition = AgentDefinition::new("gpt-5");
         definition.tools.push(mcp());
         ensure_agent_applicable(&definition, "target.agent").expect("http mcp is applicable");
+    }
+
+    #[test]
+    fn saved_tools_obey_the_same_admission_policy_as_inline_tools() {
+        let mut definition = AgentDefinition::new("gpt-5");
+        let PersistedAgentTool::Mcp(mut tool) = mcp() else {
+            unreachable!()
+        };
+        tool.allowed_tools = Some(vec!["".into()]);
+        definition.tools.push(PersistedAgentTool::Mcp(tool));
+        let error = ensure_agent_applicable(&definition, "agent").unwrap_err();
+        assert_eq!(error.details()["field"], "agent.tools[0].allowed_tools[0]");
     }
 
     #[test]

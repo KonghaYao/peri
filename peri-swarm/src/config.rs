@@ -6,12 +6,15 @@ use url::Url;
 
 #[path = "config_automations.rs"]
 mod automations;
+mod profile_slots;
 #[path = "config_vaults.rs"]
 mod vaults;
 pub use automations::AutomationsConfig;
+pub(crate) use profile_slots::parse_settings_profiles;
 pub(crate) use vaults::load_rekey_keys;
 pub use vaults::VaultConfig;
 
+pub const SETTINGS_JSON_ENV: &str = "PERI_SWARM_SETTINGS_JSON";
 pub const API_KEY_ENV: &str = "PERI_SWARM_API_KEY";
 pub const BIND_ENV: &str = "PERI_SWARM_BIND";
 /// Explicit opt-in for a non-loopback gateway bind (M1). Bearer is still the
@@ -327,16 +330,11 @@ pub(crate) fn parse_session_idle<F>(lookup: &F) -> Result<Option<Duration>, Conf
 where
     F: Fn(&str) -> Option<String>,
 {
-    let Some(value) = lookup(SESSION_IDLE_SECS_ENV) else {
-        return Ok(Some(Duration::from_secs(DEFAULT_SESSION_IDLE_SECS)));
-    };
-    let seconds = value.trim().parse::<u64>().map_err(|_| {
-        ConfigError::invalid(
-            SESSION_IDLE_SECS_ENV,
-            "expected a non-negative number of seconds; 0 disables idle retirement",
-        )
-    })?;
-    Ok((seconds > 0).then(|| Duration::from_secs(seconds)))
+    parse_timer(
+        lookup(SESSION_IDLE_SECS_ENV),
+        SESSION_IDLE_SECS_ENV,
+        DEFAULT_SESSION_IDLE_SECS,
+    )
 }
 
 /// 周期快照间隔；`0` 关闭周期日志，最终关闭快照仍输出。
@@ -344,16 +342,37 @@ pub(crate) fn parse_stats_interval<F>(lookup: &F) -> Result<Option<Duration>, Co
 where
     F: Fn(&str) -> Option<String>,
 {
-    let Some(value) = lookup(STATS_INTERVAL_SECS_ENV) else {
-        return Ok(Some(Duration::from_secs(DEFAULT_STATS_INTERVAL_SECS)));
+    parse_timer(
+        lookup(STATS_INTERVAL_SECS_ENV),
+        STATS_INTERVAL_SECS_ENV,
+        DEFAULT_STATS_INTERVAL_SECS,
+    )
+}
+
+/// Both timers add the interval to a monotonic timestamp. Parsing as u64
+/// alone permits a value which panics on the first deadline calculation.
+fn parse_timer(
+    value: Option<String>,
+    variable: &'static str,
+    default_seconds: u64,
+) -> Result<Option<Duration>, ConfigError> {
+    let seconds = match value {
+        None => default_seconds,
+        Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
+            ConfigError::invalid(
+                variable,
+                "expected a non-negative number of seconds; 0 disables the timer",
+            )
+        })?,
     };
-    let seconds = value.trim().parse::<u64>().map_err(|_| {
-        ConfigError::invalid(
-            STATS_INTERVAL_SECS_ENV,
-            "expected a non-negative number of seconds; 0 disables periodic snapshots",
-        )
-    })?;
-    Ok((seconds > 0).then(|| Duration::from_secs(seconds)))
+    let duration = Duration::from_secs(seconds);
+    if std::time::Instant::now().checked_add(duration).is_none() {
+        return Err(ConfigError::invalid(
+            variable,
+            "seconds exceed the monotonic timer range",
+        ));
+    }
+    Ok((seconds > 0).then_some(duration))
 }
 
 /// The one gateway-bind decision. `BootstrapConfig` and [`SwarmConfig`] both

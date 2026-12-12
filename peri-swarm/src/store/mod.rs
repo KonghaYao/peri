@@ -18,7 +18,7 @@ mod templates;
 mod vaults;
 
 pub use agents::AgentStore;
-pub use automations::AutomationStore;
+pub use automations::{AutomationStore, DeliveryBinding};
 pub use templates::TemplateStore;
 pub use vaults::VaultStore;
 
@@ -64,6 +64,19 @@ pub enum StoreError {
     Unsupported(String),
     #[error("swarm row not found: {0}")]
     NotFound(String),
+}
+
+fn turn_regression() -> StoreError {
+    StoreError::Conflict("a late turn write cannot reopen or requeue an existing turn".to_owned())
+}
+
+fn require_terminal_status(status: TurnStatus) -> Result<(), StoreError> {
+    if status.is_open() {
+        return Err(StoreError::Conflict(
+            "turn closure requires a terminal status".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Log once and return a transport-neutral upstream failure.
@@ -552,9 +565,8 @@ pub trait SwarmStore: Send + Sync {
     /// `failed`).
     ///
     /// Receipts themselves are insert-only, so this is the only writer of the
-    /// two later states. Returns `false` when the receipt no longer exists (the
-    /// session was deleted while the turn ran); callers treat that as
-    /// best-effort and never resurrect the row.
+    /// two later states. Repeating the same state succeeds. A deleted receipt or
+    /// a late writer trying to change a settled receipt returns `false`.
     async fn swarm_set_input_state(
         &self,
         logical_id: &str,
@@ -592,6 +604,7 @@ pub trait SwarmStore: Send + Sync {
     /// `started_at`/`completed_at`, `error`, `usage` and `subagent_id` while
     /// keeping the opening `created_at`. A `None` usage keeps the stored value:
     /// a later write cannot erase usage an earlier observation persisted.
+    /// Reopening a terminal row or requeuing a claimed turn is a conflict.
     async fn swarm_upsert_turn(&self, row: SwarmTurnRow) -> Result<(), StoreError>;
 
     /// Register an accepted turn exactly once (`INSERT ... ON CONFLICT DO NOTHING`).

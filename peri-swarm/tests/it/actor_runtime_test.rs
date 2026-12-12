@@ -771,6 +771,7 @@ async fn turns_update_and_delete_round_trip_through_the_actor_service() {
 
 #[tokio::test]
 async fn a_persisted_unfinished_turn_refuses_update_and_delete_without_a_runtime() {
+    let workspace = tempfile::tempdir().expect("workspace");
     let store = Arc::new(MemorySwarmStore::new());
     let store_port: Arc<dyn SwarmStore> = Arc::clone(&store) as Arc<dyn SwarmStore>;
     let service = AcpSwarmService::new(store_port, ActorServiceConfig::default());
@@ -787,7 +788,7 @@ async fn a_persisted_unfinished_turn_refuses_update_and_delete_without_a_runtime
         let logical = LogicalId::parse(logical).expect("logical id");
         let mut row = creating_row(
             &logical,
-            std::path::Path::new("/tmp"),
+            workspace.path(),
             &format!("0192f0c5-0000-7000-8000-0000000000c{index}"),
         );
         row.state = state;

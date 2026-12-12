@@ -28,6 +28,18 @@ pub const MCP_TOOL_CALL: &str = "mcp_tool_call";
 /// Prefix of the opaque public approval id.
 pub const APPROVAL_ID_PREFIX: &str = "appr_";
 
+/// Projection of a settled approval returned to the HTTP layer.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalReceipt {
+    pub request_id: String,
+    pub decision: Option<String>,
+    pub reason: String,
+    pub input_id: Option<String>,
+    /// `duplicate` only when the same idempotency key replayed the answer.
+    pub disposition: String,
+}
+
 /// One decision accepted for a pending approval.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

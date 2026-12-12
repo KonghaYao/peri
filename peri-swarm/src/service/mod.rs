@@ -14,7 +14,7 @@ mod production;
 #[path = "replay.rs"]
 mod replay;
 pub(crate) mod session_agent;
-mod session_port;
+pub use crate::dispatch::{SessionCommands, SessionOverlay};
 pub(crate) mod session_vaults;
 pub(crate) mod subagents;
 pub(crate) mod templates;
@@ -28,7 +28,6 @@ pub use replay::{replay_backlog, resolve_window_after};
 pub(crate) use replay::{
     settle_orphan_approvals, turn_at_cursor, user_opens_turn, TURN_LOOKBACK_LIMIT,
 };
-pub use session_port::{SessionCommands, SessionOverlay};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -40,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::broadcast;
 
-pub use crate::actor::reader::ApprovalReceipt;
+pub use crate::domain::approval::ApprovalReceipt;
 
 use crate::domain::{
     AgentMetrics, EnvironmentFilePage, EnvironmentFileRequest, EnvironmentFilesWindow,
@@ -471,6 +470,7 @@ pub(crate) fn project_session(
         sandbox,
         required_actions,
         vault_ids,
+        spend_control: Default::default(),
         usage: None,
         error: None,
         metadata: row.metadata.clone(),
@@ -651,7 +651,7 @@ impl TurnSettlement {
 /// Close every open turn of one session and, when the row was left `running`,
 /// return it to `idle`.
 ///
-/// This is the single settlement rule shared by `attach_interrupted`, read-side
+/// This is the single settlement rule shared by interrupted host attachment, read-side
 /// reconciliation, and the Mini startup/shutdown scans. Ownership proof stays
 /// with the caller: call this only when the process can show that no live turn
 /// owns the rows (a single-process restart, a closed host, or a runtime whose

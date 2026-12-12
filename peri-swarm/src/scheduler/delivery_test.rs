@@ -851,3 +851,6 @@ fn the_id_prefixes_are_the_official_ones() {
 
 #[path = "delivery_saved_test.rs"]
 mod saved;
+
+#[path = "delivery_races_test.rs"]
+mod races;

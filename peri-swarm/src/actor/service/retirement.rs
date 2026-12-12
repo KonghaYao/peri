@@ -17,7 +17,29 @@ use super::activity::ActivityKind;
 use super::*;
 use crate::observability::{StopOutcome, StopReason};
 
-pub(crate) use super::local::CloseReason as RetirementReason;
+/// 条目关闭的原因；`Idle` 由 Mini 的空闲退役使用，`HostLost` 由 Cluster 的
+/// 宿主丢失回调使用。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CloseReason {
+    Idle,
+    Delete,
+    ProcessExit,
+    HostLost,
+}
+
+impl CloseReason {
+    #[must_use]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Delete => "delete",
+            Self::ProcessExit => "process_exit",
+            Self::HostLost => "host_lost",
+        }
+    }
+}
+
+pub(crate) use self::CloseReason as RetirementReason;
 
 /// 引擎回调确认停止的宽限；Rivet 自己的 sleep grace 另计。
 #[cfg_attr(not(feature = "rivet"), allow(dead_code))]
@@ -193,7 +215,7 @@ pub(crate) fn first_incomplete_report(reports: &[ChildShutdown]) -> Option<&'sta
 /// Vault 的 `vault_runtime_unavailable` 在停止路径上只有未确认一种含义
 /// （`stop_unconfirmed()`），因此与 Mini 的 502 一并归类。
 #[must_use]
-pub(crate) fn is_stop_unconfirmed(error: &SwarmError) -> bool {
+fn is_stop_unconfirmed(error: &SwarmError) -> bool {
     if error.code() == ErrorCode::VaultRuntimeUnavailable {
         return true;
     }
@@ -204,7 +226,7 @@ pub(crate) fn is_stop_unconfirmed(error: &SwarmError) -> bool {
 
 /// 从错误 details 取出可展示的停止报告。
 #[must_use]
-pub(crate) fn stop_report_from_error(error: &SwarmError) -> String {
+fn stop_report_from_error(error: &SwarmError) -> String {
     error
         .details()
         .get("report")
@@ -213,7 +235,48 @@ pub(crate) fn stop_report_from_error(error: &SwarmError) -> String {
         .to_owned()
 }
 
+/// The scheduler only handles ownership. Translate partial delete outcomes here,
+/// where the durable row/host and environment stop contracts are known.
+pub(crate) enum DeleteDisposition {
+    Removed,
+    StopUnconfirmed(String),
+    Reopen,
+}
+
+impl DeleteDisposition {
+    pub(crate) fn from_result(result: &Result<(), SwarmError>) -> Self {
+        match result {
+            Ok(()) => Self::Removed,
+            Err(error) if is_stop_unconfirmed(error) => {
+                Self::StopUnconfirmed(stop_report_from_error(error))
+            }
+            Err(error)
+                if error.code() == ErrorCode::SandboxBridgeUnavailable
+                    && error.details().get("sandbox_stop").and_then(Value::as_str)
+                        == Some("pending") =>
+            {
+                // Host and row are gone. Only the environment remains retryable.
+                Self::Removed
+            }
+            Err(error)
+                if error.details().get("reason").and_then(Value::as_str)
+                    == Some("delete_blocked") =>
+            {
+                // The blocked proof arrived after the row had been removed.
+                Self::StopUnconfirmed("delete_blocked".to_owned())
+            }
+            Err(_) => Self::Reopen,
+        }
+    }
+}
+
 impl AcpSwarmService {
+    /// Shutdown may retry a previous incomplete stop while this executor still
+    /// holds the child. A missing handle alone cannot prove it stopped.
+    pub(crate) fn owns_shutdown_handle(&self) -> bool {
+        self.slot.lock().is_some() || self.stopping.lock().is_some()
+    }
+
     /// Collect every holder that must keep this generation alive.
     ///
     /// `durable` adds the two persisted facts an idle expiry needs: a
@@ -271,7 +334,7 @@ impl AcpSwarmService {
         grace: Duration,
     ) -> Result<RetirementOutcome, SwarmError> {
         let outcome = match reason {
-            RetirementReason::Idle => self.close_idle(logical_id).await?,
+            RetirementReason::Idle => self.close_idle(logical_id, grace).await?,
             RetirementReason::Delete => self.close_delete(logical_id).await?,
             RetirementReason::ProcessExit | RetirementReason::HostLost => {
                 self.close_process_exit(logical_id, grace).await
@@ -471,9 +534,24 @@ impl AcpSwarmService {
     /// The Vault runtime is deliberately left running until delete or process
     /// exit (approved P4 default): re-opening a fenced Vault host in the same
     /// process is not proven yet, and an idle turn must never settle a turn.
-    async fn close_idle(&self, logical_id: &LogicalId) -> Result<RetirementOutcome, SwarmError> {
-        self.refresh_background_holders(logical_id).await;
-        let blockers = self.retirement_blockers(logical_id, true).await?;
+    async fn close_idle(
+        &self,
+        logical_id: &LogicalId,
+        grace: Duration,
+    ) -> Result<RetirementOutcome, SwarmError> {
+        // Only the read-only preflight is cancellable. Once a host is taken out
+        // of its slot the caller must receive its actual shutdown report.
+        let probe = async {
+            self.refresh_background_holders(logical_id).await;
+            self.retirement_blockers(logical_id, true).await
+        };
+        let blockers = if grace.is_zero() {
+            probe.await?
+        } else {
+            tokio::time::timeout(grace, probe)
+                .await
+                .map_err(|_| SwarmError::upstream_unavailable("idle_probe_timeout"))??
+        };
         if !blockers.all_clear() {
             return Ok(RetirementOutcome::Blocked(blockers));
         }
@@ -557,7 +635,11 @@ impl AcpSwarmService {
             runtime.log.retire();
         }
         for runtime in &runtimes {
-            reports.push(runtime.child.shutdown().await);
+            let report = runtime.child.shutdown().await;
+            if !report_confirmed(&report) {
+                *self.stopping.lock() = Some(Arc::clone(runtime));
+            }
+            reports.push(report);
         }
         // Let the prompt tasks observe the closed transport and write their own
         // terminal; a timed-out turn is settled below instead of being lost.
@@ -614,6 +696,9 @@ impl AcpSwarmService {
                 ),
             }
         }
+        // The executor may still be held by observers after it leaves the
+        // directory. Explicitly close every stream, including pre-subscriptions.
+        self.end_hub(logical_id.as_str(), crate::domain::GapReason::HostGone);
         if reports_complete(&reports) {
             RetirementOutcome::Retired { reports }
         } else {

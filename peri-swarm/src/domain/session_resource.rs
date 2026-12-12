@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::domain::session::{EnvironmentRef, PromptCacheOptions, SessionStatus, SessionView};
+use crate::domain::session::{
+    EnvironmentRef, PromptCacheOptions, SessionStatus, SessionView, SpendControl,
+};
 use crate::domain::session_agent::SessionAgentResource;
 
 /// Official `AgentSession` carried by `agent.session.*` frames.
@@ -34,6 +36,8 @@ pub struct OfficialSession {
     pub prompt_cache_options: Option<PromptCacheOptions>,
     pub required_actions: Vec<Value>,
     pub usage: Option<Value>,
+    #[serde(default)]
+    pub spend_control: SpendControl,
     #[serde(default)]
     pub vault_ids: Vec<String>,
 }
@@ -62,6 +66,7 @@ impl OfficialSession {
             prompt_cache_options: None,
             required_actions: Vec::new(),
             usage: None,
+            spend_control: SpendControl::default(),
             vault_ids: Vec::new(),
         }
     }
@@ -131,6 +136,7 @@ impl OfficialSession {
             prompt_cache_options: view.prompt_cache_options,
             required_actions: view.required_actions.clone(),
             usage: view.usage.clone(),
+            spend_control: view.spend_control,
             vault_ids: view.vault_ids.clone(),
         }
     }

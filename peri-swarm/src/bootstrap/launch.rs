@@ -14,26 +14,25 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::maintenance::{self, Maintenance, MaintenanceOptions};
-use super::modes::{self, Assembly, SessionHostStartup, SessionHostStop};
-use super::supervise::{NamedTask, TaskRole, TaskSet};
+use super::modes::{self, Assembly, SessionHostStop, StartupCheck};
+use super::supervise::{signal_outcome, NamedTask, TaskRole, TaskSet};
 use super::{bind_listener, signal, stores, vaults, BootstrapConfig, BootstrapError};
 use crate::http::{build_router, AppState};
 use crate::store::process_lock::{self, ProcessLock};
 use crate::store::{SwarmStateStoreConfig, SwarmStore};
 
-/// After a Mini acquires the state-store lock, wait out the previous owner's
-/// fail-close window before opening stores or settling. The old owner checks
-/// its lock every second and then stops hosts/settles; this grace keeps a
-/// successor from scanning that shutdown window. It is a bounded mitigation,
-/// not a fencing lease: a paused old process can still exceed it.
-const LOCK_TAKEOVER_GRACE: Duration = Duration::from_secs(5);
+/// A host can wait for a final store round trip after the turn grace.
+/// Each database pool applies its own independent close budget.
+const HOST_STOP_BUDGET: Duration = Duration::from_secs(30);
 
-/// Which deployment assembly the runner should build.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The entry resolves deployment secrets before opening any pool. Keep
+/// the credential on the Cluster variant and out of Debug output.
 pub(super) enum LaunchMode {
     Mini,
     #[cfg(feature = "rivet")]
-    Cluster,
+    Cluster {
+        token: String,
+    },
 }
 
 /// Per-process inputs that are not part of [`BootstrapConfig`].
@@ -94,13 +93,8 @@ where
     F: Future<Output = std::io::Result<()>>,
 {
     warn_non_loopback(&config);
+    let mut stop = std::pin::pin!(stop);
 
-    // [Cluster] Resolve the engine token and probe an external engine before any
-    // database connection exists. Neither step applies to Mini.
-    #[cfg(feature = "rivet")]
-    let rivet_token = resolve_engine(&config, mode).await?;
-    #[cfg(not(feature = "rivet"))]
-    resolve_engine(&config, mode).await?;
     #[cfg(not(feature = "telemetry"))]
     let _ = env;
 
@@ -109,19 +103,30 @@ where
     // Mini owns the state database for the process lifetime; Cluster keeps
     // replicas and never takes this exclusive lock. The guard is taken before
     // either store opens, so a second Mini fails at the bind→store boundary.
-    let process_lock = acquire_process_lock(&config, mode).await?;
+    let mini = matches!(mode, LaunchMode::Mini);
+    let process_lock = if mini {
+        Some(acquire_process_lock(&config).await?)
+    } else {
+        None
+    };
     // The lock gets its own token: release only after host_stop and settlement.
     let lock_shutdown = CancellationToken::new();
-    // Cancelled by the lock monitor when the session dies, so startup settlement
-    // can abort before it writes anything.
+    // Loss of ownership interrupts startup or running Mini prompts immediately.
+    // On a clean exit the monitor stops only after all hosts have drained.
     let lock_failed = CancellationToken::new();
     let process_lock = match process_lock {
         Some(mut lock) => {
             tracing::info!(
-                grace_ms = LOCK_TAKEOVER_GRACE.as_millis() as u64,
+                grace_ms = process_lock::TAKEOVER_GRACE.as_millis() as u64,
                 "waiting for the previous Mini owner to stop before opening stores"
             );
-            tokio::time::sleep(LOCK_TAKEOVER_GRACE).await;
+            tokio::select! {
+                result = &mut stop => {
+                    lock.release().await;
+                    return signal_outcome(result);
+                },
+                () = tokio::time::sleep(process_lock::TAKEOVER_GRACE) => {}
+            }
             // The grace is not proof: verify the session survived it before
             // opening stores or settling.
             lock.check()
@@ -135,15 +140,21 @@ where
     let shutdown = CancellationToken::new();
 
     let assembly = match mode {
-        LaunchMode::Mini => modes::assemble_mini(&config, &stores, vault_runtime, shutdown.clone()),
-        #[cfg(feature = "rivet")]
-        LaunchMode::Cluster => modes::assemble_cluster(
+        LaunchMode::Mini => modes::assemble_mini(
             &config,
             &stores,
             vault_runtime,
-            rivet_token.expect("cluster mode resolves the engine token"),
             shutdown.clone(),
+            lock_failed.clone(),
         ),
+        #[cfg(feature = "rivet")]
+        LaunchMode::Cluster { token } => {
+            match modes::assemble_cluster(&config, &stores, vault_runtime, token, shutdown.clone())
+            {
+                Ok(assembly) => assembly,
+                Err(error) => return stores.close(Err(error)).await,
+            }
+        }
     };
     let Assembly {
         service,
@@ -173,16 +184,31 @@ where
             "mini process lock",
             TaskRole::Lock(BootstrapError::ProcessLock),
             async move {
-                let result = process_lock::monitor(lock, monitor_shutdown).await;
-                if result.is_err() {
-                    failed.cancel();
-                }
-                result
+                // Panics and cancellation are also a loss of ownership.
+                let _on_exit = failed.drop_guard();
+                process_lock::monitor(lock, monitor_shutdown).await
             },
         );
     }
-    if let Err(error) = settle_before_serving(startup.as_deref(), &lock_failed).await {
-        return stores.close(Err(error)).await;
+    // The registry may start an engine itself. Supervise that work while
+    // waiting for readiness, before admitting HTTP or claiming automation.
+    for task in mode_tasks {
+        tasks.add(task);
+    }
+    let ready = tasks
+        .supervise_until(async {
+            tokio::select! {
+                biased;
+                result = &mut stop => signal_outcome(result).map(|_| false),
+                result = check_before_serving(startup, &lock_failed) => result.map(|_| true),
+            }
+        })
+        .await;
+    if !matches!(ready, Ok(true)) {
+        shutdown.cancel();
+        let outcome = ready.map(|_| ()).and(tasks.drain_required().await);
+        lock_shutdown.cancel();
+        return stores.close(outcome.and(tasks.drain_all().await)).await;
     }
 
     // The gateway and the automation scheduler share one service handle and one
@@ -200,9 +226,9 @@ where
     }
     #[cfg(feature = "telemetry")]
     let state = state.with_optional_telemetry(env.telemetry);
-    let router = build_router(state);
+    let router = super::ingress::with_drain(build_router(state), shutdown.clone());
 
-    let gateway_component = if matches!(mode, LaunchMode::Mini) {
+    let gateway_component = if mini {
         "swarm mini gateway"
     } else {
         "swarm gateway"
@@ -212,9 +238,6 @@ where
         TaskRole::Required(BootstrapError::Gateway),
         vaults::serve_gateway(listener, router, gateway_tls, shutdown.clone()),
     );
-    for task in mode_tasks {
-        tasks.add(task);
-    }
     // Automations are enabled by default; the same switch gates the HTTP
     // routes, so a disabled deployment never spawns this task.
     if swarm_config.automations.enabled {
@@ -253,39 +276,35 @@ where
         async move { maintenance.run(shutdown).await }
     }));
 
-    match mode {
-        LaunchMode::Mini => {
-            tracing::info!(addr = %bound, "peri-swarm mini gateway is listening");
-        }
-        #[cfg(feature = "rivet")]
-        LaunchMode::Cluster => {
-            tracing::info!(
-                addr = %bound,
-                rivet = %config.rivet.endpoint_string(),
-                namespace = %config.rivet.namespace,
-                pool = %config.rivet.pool,
-                engine_spawn = config.rivet.engine_spawn.as_str(),
-                "peri-swarm gateway is listening"
-            );
-        }
+    if mini {
+        tracing::info!(addr = %bound, "peri-swarm mini gateway is listening");
+    } else {
+        tracing::info!(
+            addr = %bound,
+            rivet = %config.rivet.endpoint_string(),
+            namespace = %config.rivet.namespace,
+            pool = %config.rivet.pool,
+            engine_spawn = config.rivet.engine_spawn.as_str(),
+            "peri-swarm gateway is listening"
+        );
     }
 
     let outcome = tasks.supervise(stop).await;
 
     shutdown.cancel();
-    // No automation delivery is cancelled mid-flight: the invocation lease and
-    // the deterministic session/input identity make a replica restart idempotent.
-    tasks.drain_required().await;
+    // Do not short circuit cleanup. Preserve the first failure while still
+    // joining producers, stopping hosts and releasing ownership in order.
+    let mut outcome = outcome.and(tasks.drain_required().await);
     if let Some(host_stop) = host_stop.as_deref() {
-        stop_hosts(host_stop).await;
+        outcome = outcome.and(stop_hosts(host_stop).await);
     }
     // Post-stop, pre-drain: hosts are gone, and the state pool is still
     // readable. `live_hosts` therefore reports 0 or the unconfirmed remainder.
     maintenance.log_snapshot("shutdown");
     // Release Mini ownership only after hosts stopped and settled their turns.
     lock_shutdown.cancel();
-    tasks.drain_lock().await;
-    tasks.drain_all().await;
+    outcome = outcome.and(tasks.drain_lock().await);
+    outcome = outcome.and(tasks.drain_all().await);
 
     stores.close(outcome).await
 }
@@ -308,13 +327,7 @@ fn warn_non_loopback(config: &BootstrapConfig) {
 /// Cluster allows replicas and must not serialize on a database lock. Mini has
 /// exactly one host per state database: a second process is refused with the
 /// redacted target instead of racing on the same session set.
-async fn acquire_process_lock(
-    config: &BootstrapConfig,
-    mode: LaunchMode,
-) -> Result<Option<ProcessLock>, BootstrapError> {
-    if mode != LaunchMode::Mini {
-        return Ok(None);
-    }
+async fn acquire_process_lock(config: &BootstrapConfig) -> Result<ProcessLock, BootstrapError> {
     let locator = &config.state_store_locator;
     let target = locator.target();
     let lock = process_lock::try_process_lock(
@@ -325,84 +338,54 @@ async fn acquire_process_lock(
     )
     .await
     .map_err(|error| BootstrapError::ProcessLock(error.to_string()))?;
-    match lock {
-        Some(lock) => Ok(Some(lock)),
-        None => Err(BootstrapError::DuplicateInstance { target }),
-    }
+    lock.ok_or(BootstrapError::DuplicateInstance { target })
 }
 
-/// [Cluster] Resolve the engine token and probe an engine this process must not
-/// spawn. The token value is never logged.
-#[cfg(feature = "rivet")]
-async fn resolve_engine(
-    config: &BootstrapConfig,
-    mode: LaunchMode,
-) -> Result<Option<String>, BootstrapError> {
-    if mode == LaunchMode::Mini {
-        return Ok(None);
-    }
-    let token = config
-        .rivet
-        .resolve_token(|name| std::env::var(name).ok())?;
-    tracing::info!(
-        endpoint = %config.rivet.endpoint_string(),
-        namespace = %config.rivet.namespace,
-        pool = %config.rivet.pool,
-        engine_spawn = config.rivet.engine_spawn.as_str(),
-        "rivet engine configuration"
-    );
-    super::preflight_external_engine(&config.rivet).await?;
-    Ok(Some(token))
-}
-
-/// Mini has no engine configuration to resolve or probe.
-#[cfg(not(feature = "rivet"))]
-async fn resolve_engine(config: &BootstrapConfig, mode: LaunchMode) -> Result<(), BootstrapError> {
-    let _ = (config, mode);
-    Ok(())
-}
-
-/// Run the mode's pre-serve settlement, if it has one.
-///
-/// A failure closes the stores instead of serving: continuing would expose
-/// turns no host can execute.
-async fn settle_startup(startup: Option<&dyn SessionHostStartup>) -> Result<(), BootstrapError> {
-    match startup {
-        Some(startup) => startup
-            .settle_previous_host()
-            .await
-            .map_err(BootstrapError::StaleTurnSettlement),
-        None => Ok(()),
-    }
-}
-
-/// Run the mode's pre-serve settlement, aborting if the ownership lock is lost.
-///
-/// Settlement writes assume this process owns the state database; once the lock
-/// session dies, any write could race a successor.
-async fn settle_before_serving(
-    startup: Option<&dyn SessionHostStartup>,
+/// A lock failure takes precedence even if another thread reports readiness
+/// in the same poll.
+async fn check_before_serving(
+    startup: StartupCheck,
     lock_failed: &CancellationToken,
 ) -> Result<(), BootstrapError> {
-    tokio::select! {
-        result = settle_startup(startup) => result,
-        _ = lock_failed.cancelled() => Err(BootstrapError::ProcessLock(
+    let lost = || {
+        BootstrapError::ProcessLock(
             "the Mini ownership lock was lost before startup settlement".to_owned(),
-        )),
+        )
+    };
+    tokio::select! {
+        biased;
+        _ = lock_failed.cancelled() => Err(lost()),
+        result = startup => {
+            if lock_failed.is_cancelled() { Err(lost()) } else { result }
+        },
     }
 }
 
-/// Stop every in-process session host and report unconfirmed stops.
-async fn stop_hosts(host_stop: &dyn SessionHostStop) {
-    for report in host_stop.stop_all().await {
-        if !report.complete {
-            tracing::warn!(
-                session_id = %report.session_id,
-                report = report.report,
-                "session stop is unconfirmed"
-            );
-        }
+/// An unconfirmed stop must remain visible in the process exit code.
+async fn stop_hosts(host_stop: &dyn SessionHostStop) -> Result<(), BootstrapError> {
+    let reports = tokio::time::timeout(HOST_STOP_BUDGET, host_stop.stop_all())
+        .await
+        .map_err(|_| {
+            tracing::error!("session host stop timed out");
+            BootstrapError::Shutdown(format!("host stop exceeded {HOST_STOP_BUDGET:?}"))
+        })?;
+    let mut remaining = 0;
+    for report in reports.into_iter().filter(|report| !report.complete) {
+        remaining += 1;
+        tracing::warn!(
+            session_id = %report.session_id,
+            report = report.report,
+            "session stop is unconfirmed"
+        );
     }
+    let resident = host_stop.remaining_generations();
+    if remaining != 0 || resident != 0 {
+        tracing::error!(remaining, resident, "session shutdown incomplete");
+        return Err(BootstrapError::Shutdown(format!(
+            "{remaining} unconfirmed session stops, {resident} resident generations"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -132,6 +132,27 @@ impl Harness {
         }
     }
 
+    async fn seed_unreachable_environment(&self) -> String {
+        let env_id = format!("env_{}", Uuid::now_v7());
+        let sandbox = self.workspace.path().join("sandboxes").join("sbx_test");
+        let binding = peri_swarm::store::SwarmBindingRow {
+            logical_env_id: env_id.clone(),
+            logical_id: String::new(),
+            sandbox_id: "sbx_0123456789abcdef0123456789abcdef".to_owned(),
+            workspace_path: sandbox.join("workspace").to_string_lossy().into_owned(),
+            sandbox_root: sandbox.to_string_lossy().into_owned(),
+            settings_profile: None,
+            token_file: None,
+            last_run_id: None,
+            last_used_at: "2026-11-28T00:00:00Z".to_owned(),
+        };
+        self.store
+            .swarm_put_binding(binding)
+            .await
+            .expect("seed binding");
+        env_id
+    }
+
     async fn request(&self, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
         let mut builder = Request::builder()
             .method(method)
@@ -801,23 +822,7 @@ async fn a_lost_sandbox_environment_is_failed_with_sandbox_not_found() {
 #[tokio::test]
 async fn an_unreachable_sandbox_service_is_503_for_retrieve_list_and_delete() {
     let harness = Harness::new(Some("http://127.0.0.1:9"));
-    let env_id = format!("env_{}", Uuid::now_v7());
-    let binding = peri_swarm::store::SwarmBindingRow {
-        logical_env_id: env_id.clone(),
-        logical_id: String::new(),
-        sandbox_id: "sbx_0123456789abcdef0123456789abcdef".to_owned(),
-        workspace_path: "/tmp/sandboxes/sbx_test/workspace".to_owned(),
-        sandbox_root: "/tmp/sandboxes/sbx_test".to_owned(),
-        settings_profile: None,
-        token_file: None,
-        last_run_id: None,
-        last_used_at: "2026-11-28T00:00:00Z".to_owned(),
-    };
-    harness
-        .store
-        .swarm_put_binding(binding)
-        .await
-        .expect("seed binding");
+    let env_id = harness.seed_unreachable_environment().await;
 
     let (status, value) = harness
         .request(

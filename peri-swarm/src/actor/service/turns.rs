@@ -151,15 +151,6 @@ impl AcpSwarmService {
         runtime.ready_for_input().await?;
         let prepared = {
             let admission = Arc::clone(runtime.gate.admission()).lock_owned().await;
-            // Same rule as `accept_input`: a running turn owns the session.
-            if runtime.is_running() {
-                return Err(SwarmError::turn_in_progress());
-            }
-            // A turn accepted earlier but not started yet owns it too; a second
-            // opener would race its user item into that turn.
-            if runtime.log.has_open_turn() {
-                return Err(SwarmError::turn_in_progress());
-            }
             self.require_current_runtime(logical_id, runtime)?;
             let key = input_id
                 .map(str::to_owned)
@@ -177,6 +168,11 @@ impl AcpSwarmService {
             .is_some()
             {
                 return Ok(());
+            }
+            // A retry of the same opener observes its receipt even while its
+            // own turn is queued or running. Only a fresh key needs the slot.
+            if runtime.is_running() || runtime.log.has_open_turn() {
+                return Err(SwarmError::turn_in_progress());
             }
             PreparedInput {
                 logical_id: logical_id.clone(),
@@ -414,7 +410,7 @@ impl AcpSwarmService {
                 // accepted turn.
                 if expected.is_none() {
                     if let Some(turn_id) = runtime.log.accepted_turn_id() {
-                        runtime.log.cancel_unstarted_turn(&turn_id).await;
+                        runtime.log.cancel_unstarted_turn(&turn_id).await?;
                     }
                 }
                 return Ok(());

@@ -75,11 +75,17 @@ pub fn resolve_environment(
         if environment.fields.contains_key("env") {
             return Err(SwarmError::unsupported_environment_field("env"));
         }
-        if let Some((field, value)) = environment.fields.iter().next() {
-            return Err(unknown_environment_field(field, value));
+        if let Some(field) = environment.fields.keys().next() {
+            return Err(unknown_environment_field(field));
         }
     }
     if let Some(id) = &environment.environment_id {
+        if id.chars().any(char::is_control) {
+            return Err(super::metadata::metadata_invalid(
+                "environment.environment_id",
+                "invalid environment identifier",
+            ));
+        }
         if id.trim().is_empty() {
             return Err(SwarmError::invalid_input(
                 "environment.environment_id must not be empty",
@@ -126,7 +132,7 @@ pub fn resolve_create_environment(body: CreateEnvironmentBody) -> Result<(), Swa
     }
     for (field, value) in &body.environment.fields {
         if !ENVIRONMENT_CREATE_FIELDS.contains(&field.as_str()) {
-            return Err(unknown_environment_field(field, value));
+            return Err(unknown_environment_field(field));
         }
         if !is_empty_environment_value(value) {
             return Err(SwarmError::unsupported_environment_field(field));
@@ -135,14 +141,14 @@ pub fn resolve_create_environment(body: CreateEnvironmentBody) -> Result<(), Swa
     Ok(())
 }
 
-fn unknown_environment_field(field: &str, received: &Value) -> SwarmError {
+fn unknown_environment_field(field: &str) -> SwarmError {
     let path = format!("environment.{field}");
     SwarmError::new(
         ErrorKind::BadRequest,
         ErrorCode::UnknownField,
         "unknown environment field",
     )
-    .with_details(json!({ "field": path, "received": received }))
+    .with_details(json!({ "field": path }))
 }
 
 /// `[]`, `{}` and `null` are the official "nothing to apply" spellings.

@@ -580,3 +580,70 @@ async fn a_process_exit_stop_is_counted_by_its_reason() {
         0
     );
 }
+
+#[tokio::test]
+async fn a_replacement_must_not_lose_its_unconfirmed_child() {
+    let fixture = fixture(false, false, false, Vec::new()).await;
+    let id = logical_id();
+    let service = &fixture.service;
+    let report = service.shutdown_for_replacement(&id).await.unwrap();
+    assert!(!report.complete);
+    assert!(!service.is_live(&id));
+    for _ in 0..2 {
+        let err = service.ensure_live(&id).await.unwrap_err();
+        assert_eq!(err.details()["reason"], "stop_unconfirmed");
+        assert!(service.stopping.lock().is_some());
+        assert!(!service.is_live(&id));
+    }
+    assert_eq!(service.shutdown_all().await, vec![report]);
+}
+
+#[tokio::test]
+async fn opener_retry_uses_the_receipt_before_rejecting_a_busy_turn() {
+    let fixture = fixture(true, false, true, Vec::new()).await;
+    let id = logical_id();
+    for _ in 0..3 {
+        fixture
+            .service
+            .accept_initial_input(&fixture.runtime, &id, "first", Some("same"), true)
+            .await
+            .unwrap();
+    }
+    let conflict = fixture
+        .service
+        .accept_initial_input(&fixture.runtime, &id, "changed", Some("same"), true)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code(), SwarmError::input_conflict("same").code());
+    let busy = fixture
+        .service
+        .accept_initial_input(&fixture.runtime, &id, "new", Some("different"), true)
+        .await
+        .unwrap_err();
+    assert_eq!(busy.code(), SwarmError::turn_in_progress().code());
+    assert_eq!(fixture.handoff.unwrap().pending(), 1);
+}
+
+impl AcpSwarmService {
+    /// Connect a test host with a known shutdown report to an existing executor.
+    pub(crate) fn install_test_host(&self, id: &LogicalId, confirmed: bool) -> Arc<ItemLog> {
+        let hub = self.hub_for(id.as_str());
+        let log = Arc::new(ItemLog::new(
+            id.as_str(),
+            Arc::clone(&self.store),
+            hub.sender(),
+            hub.tail(),
+        ));
+        let (client, _server) = mpsc_transport_pair();
+        let child = if confirmed {
+            AcpChild::for_test_complete(Arc::new(client), "sess-confirmed")
+        } else {
+            AcpChild::for_test_unconfirmed(Arc::new(client), "sess-unconfirmed")
+        };
+        self.publish_runtime(Arc::new(SessionRuntime::new(
+            Arc::new(child),
+            Arc::clone(&log),
+        )));
+        log
+    }
+}
