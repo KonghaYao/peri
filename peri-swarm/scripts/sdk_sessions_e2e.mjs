@@ -55,19 +55,22 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import {
-  STUB_URL, TIMEOUT_MS, CONTRACT_HEADERS, checks, check, differences, recordDifference,
-  assertNoRawGap, rawFrameSample, sleep, stubStats, summarizeItems, isSessionFrame,
-  countFrames, officialTypes, findOfficial, officialIndex, collectStream,
-  waitForSession, assertTurnStartOrder, assertTurnIdentity, assertTerminalTurnIds,
-  assertAssistantFinal, assertOfficialItems,
-} from './sdk_sessions/checks.mjs';
+  STUB_URL, TIMEOUT_MS, CONTRACT_HEADERS, rawFrameSample, stubStats, summarizeItems,
+  isSessionFrame, countFrames, officialTypes, findOfficial, officialIndex, collectStream,
+  waitForSession,
+} from './sdk_session_events.mjs';
+import {
+  checks, check, differences, recordDifference, assertNoRawGap, assertTurnStartOrder,
+  assertTurnIdentity, assertTerminalTurnIds, assertAssistantFinal, assertOfficialItems,
+  checkRejectedBatch,
+} from './sdk_session_checks.mjs';
 import { checkContinuation } from './sdk_sessions/follow_up.mjs';
 import { checkPagination } from './sdk_sessions/items.mjs';
 import { checkCancellation } from './sdk_sessions/cancel.mjs';
 
 const require = createRequire(import.meta.url);
-const OpenAI = require('openai');
 
 const BASE_URL = process.env.PERI_SWARM_BASE_URL ?? 'http://127.0.0.1:8080/v1';
 const API_KEY = process.env.PERI_SWARM_API_KEY ?? '';
@@ -79,10 +82,13 @@ function scriptSha256() {
   return crypto.createHash('sha256').update(fs.readFileSync(SCRIPT_PATH)).digest('hex');
 }
 
-function moduleHashes() {
-  return Object.fromEntries(['checks', 'follow_up', 'items', 'cancel'].map((name) => {
-    const url = new URL(`./sdk_sessions/${name}.mjs`, import.meta.url);
-    return [name, crypto.createHash('sha256').update(fs.readFileSync(url)).digest('hex')];
+const HELPERS = ['sdk_session_events.mjs', 'sdk_session_checks.mjs'];
+const SCENARIOS = ['follow_up', 'items', 'cancel'].map(name => `sdk_sessions/${name}.mjs`);
+
+function moduleHashes(files) {
+  return Object.fromEntries(files.map(name => {
+    const bytes = fs.readFileSync(new URL(name, import.meta.url));
+    return [name, crypto.createHash('sha256').update(bytes).digest('hex')];
   }));
 }
 
@@ -111,6 +117,7 @@ async function main() {
     console.error('PERI_SWARM_API_KEY is required');
     process.exit(2);
   }
+  const OpenAI = require('openai');
   const version = sdkVersion();
   const scriptShaAtStart = scriptSha256();
   const parentCommitAtStart = gitParentCommit();
@@ -125,7 +132,8 @@ async function main() {
     script: {
       path: SCRIPT_PATH,
       sha256AtStart: scriptShaAtStart,
-      modulesAtStart: moduleHashes(),
+      helpersAtStart: moduleHashes(HELPERS),
+      modulesAtStart: moduleHashes(SCENARIOS),
       sha256AtEnd: null,
       sha256Stable: null,
     },
@@ -164,7 +172,7 @@ async function main() {
   const followUp = 'What verification code did I give you? Reply with the code only.';
 
   // 1. create (official streaming create) -----------------------------------
-  const createStarted = Date.now();
+  const createStarted = performance.now();
   const createStream = await client.beta.agents.sessions.create(
     {
       environment: { type: 'none' },
@@ -178,7 +186,7 @@ async function main() {
     },
     { headers: CONTRACT_HEADERS },
   );
-  summary.timings.createOpenMs = Date.now() - createStarted;
+  summary.timings.createOpenMs = performance.now() - createStarted;
   // Collecting the result requires enabling the collector before iteration.
   createStream.withResultCollection();
   const create = await collectStream(
@@ -188,7 +196,7 @@ async function main() {
       || event?.type === 'error',
     TIMEOUT_MS,
   );
-  summary.timings.createStreamMs = Date.now() - createStarted;
+  summary.timings.createStreamMs = performance.now() - createStarted;
   summary.createStream = {
     eventCount: create.events.length,
     eventTypes: countFrames(create.events),
@@ -354,14 +362,14 @@ async function main() {
   };
 
   // 2. get ------------------------------------------------------------------
-  const getStarted = Date.now();
+  const getStarted = performance.now();
   const fetchedWait = await waitForSession(
     client,
     createdSessionId,
     (session) => session.state === 'idle' && session.status === 'idle',
   );
   const fetched = fetchedWait.session;
-  summary.timings.retrieveMs = Date.now() - getStarted;
+  summary.timings.retrieveMs = performance.now() - getStarted;
   summary.statusSettle = {
     note: 'agent.session.idle 在 turn lease 释放前发出；紧随其后的 GET 可能短暂看到 in_progress',
     settleMs: fetchedWait.settleMs,
@@ -487,62 +495,7 @@ async function main() {
     items: summarizeItems(initialItems),
   };
 
-  // 3. Official batch envelope: rejected without creating a turn ------------
-  const rejectStarted = Date.now();
-  let batchProbe;
-  try {
-    await client.beta.agents.sessions.events.create(
-      createdSessionId,
-      {
-        events: [
-          {
-            type: 'agent.session.input.message',
-            input: [{ role: 'user', content: [{ type: 'input_text', text: 'S9a1 rejected batch A' }] }],
-          },
-          {
-            type: 'agent.session.input.message',
-            input: [{ role: 'user', content: [{ type: 'input_text', text: 'S9a1 rejected batch B' }] }],
-          },
-        ],
-      },
-      { headers: CONTRACT_HEADERS },
-    );
-    batchProbe = { accepted: true };
-  } catch (error) {
-    batchProbe = {
-      accepted: false,
-      status: error?.status,
-      name: error?.name,
-      message: error?.message,
-      body: error?.error ?? null,
-    };
-  }
-  summary.timings.batchRejectMs = Date.now() - rejectStarted;
-  summary.batchEnvelopeProbe = batchProbe;
-  check(
-    'official multi-event batch is rejected (recorded, no turn)',
-    batchProbe.accepted === false && batchProbe.status === 400,
-    batchProbe,
-  );
-  await sleep(150);
-  const statsAfterReject = await stubStats();
-  const afterReject = await client.beta.agents.sessions.retrieve(createdSessionId, {
-    headers: CONTRACT_HEADERS,
-  });
-  check(
-    'rejected batch started no model call',
-    typeof statsAfterReject.mainCalls === 'number'
-      && typeof initialStats.mainCalls === 'number'
-      && statsAfterReject.mainCalls === initialStats.mainCalls,
-    { before: initialStats.mainCalls, after: statsAfterReject.mainCalls },
-  );
-  check(
-    'rejected batch left lastItemSeq unchanged',
-    typeof afterReject.lastItemSeq === 'number'
-      && typeof fetched.lastItemSeq === 'number'
-      && afterReject.lastItemSeq === fetched.lastItemSeq,
-    { before: fetched.lastItemSeq, after: afterReject.lastItemSeq },
-  );
+  await checkRejectedBatch({ client, createdSessionId, summary, initialStats, fetched });
 
   // 4. A fresh SDK client subscribes before posting to the existing session.
   const continuingClient = new OpenAI(clientOptions);
@@ -562,9 +515,12 @@ async function main() {
   });
 
   // Evidence chain: the same script blob and git HEAD must hold across the run.
-  summary.script.modulesAtEnd = moduleHashes();
+  summary.script.helpersAtEnd = moduleHashes(HELPERS);
+  summary.script.modulesAtEnd = moduleHashes(SCENARIOS);
+  check('session helpers are unchanged during the run',
+    isDeepStrictEqual(summary.script.helpersAtStart, summary.script.helpersAtEnd));
   check('SDK driver modules are unchanged during the run',
-    JSON.stringify(summary.script.modulesAtEnd) === JSON.stringify(summary.script.modulesAtStart));
+    isDeepStrictEqual(summary.script.modulesAtStart, summary.script.modulesAtEnd));
   summary.script.sha256AtEnd = scriptSha256();
   summary.script.sha256Stable = summary.script.sha256AtEnd === summary.script.sha256AtStart;
   summary.git.parentCommitAtEnd = gitParentCommit();

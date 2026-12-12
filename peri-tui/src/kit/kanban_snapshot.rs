@@ -11,6 +11,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use peri_acp_types::kanban::KanbanSnapshot;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -34,10 +35,12 @@ pub enum KanbanPanelState {
     Disabled,
 }
 
+#[derive(Clone)]
 struct Poller {
     generation: u64,
     alive: Arc<AtomicBool>,
     cancel: CancellationToken,
+    refresh: Arc<Notify>,
 }
 
 static KANBAN_POLLER: Mutex<Option<Poller>> = Mutex::new(None);
@@ -47,30 +50,25 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 /// 则复用，否则启动新任务。
 pub fn ensure_poller(client: Arc<AcpTuiClient>) {
     let mut poller = KANBAN_POLLER.lock();
-    if poller
-        .as_ref()
-        .is_some_and(|poller| poller.alive.load(Ordering::SeqCst))
-    {
-        // 复用的任务可能正在两次 tick 之间；重新需要快照时仍要立即看到一次新结果。
-        drop(poller);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move { request_once(&client).await });
-        }
+    if let Some(current) = poller.as_ref().filter(|p| p.alive.load(Ordering::SeqCst)) {
+        // 只唤醒原循环；请求进行中收到的多次刷新合并为下一轮。
+        current.refresh.notify_one();
         return;
     }
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         // `element!` 构造（无运行时）不启动后台任务；真实挂载一定有 runtime。
         return;
     };
-    let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst);
-    let alive = Arc::new(AtomicBool::new(true));
-    let cancel = CancellationToken::new();
-    *poller = Some(Poller {
-        generation,
-        alive: Arc::clone(&alive),
-        cancel: cancel.clone(),
-    });
-    handle.spawn(poll_loop(client, generation, alive, cancel));
+    let current = Poller {
+        generation: NEXT_GENERATION.fetch_add(1, Ordering::SeqCst),
+        alive: Arc::new(AtomicBool::new(true)),
+        cancel: CancellationToken::new(),
+        refresh: Arc::new(Notify::new()),
+    };
+    // 首轮也走同一信号，任务首次被调度前的重复挂载只产生一次请求。
+    current.refresh.notify_one();
+    *poller = Some(current.clone());
+    handle.spawn(poll_loop(client, current));
 }
 
 /// 会话边界/面板关闭时立即停止轮询；请求中的一轮返回后不再发布。
@@ -109,28 +107,21 @@ pub(crate) fn set_panel_state(state: KanbanPanelState) {
     }
 }
 
-async fn poll_loop(
-    client: Arc<AcpTuiClient>,
-    generation: u64,
-    alive: Arc<AtomicBool>,
-    cancel: CancellationToken,
-) {
-    let mut interval = peri_time::interval(POLL_INTERVAL);
-    interval.set_missed_tick_behavior(peri_time::MissedTickBehavior::Delay);
-    loop {
-        if !poller_should_run(generation, &alive) {
-            break;
-        }
-        request_once(&client).await;
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = interval.tick() => {}
-        }
-        if !alive.load(Ordering::SeqCst) {
-            break;
-        }
+async fn poll_loop(client: Arc<AcpTuiClient>, poller: Poller) {
+    while wait_for_refresh(&poller).await && poller_should_run(poller.generation, &poller.alive) {
+        request_once(&client, poller.generation).await;
     }
-    alive.store(false, Ordering::SeqCst);
+    poller.alive.store(false, Ordering::SeqCst);
+}
+
+// 每轮从上一请求结束起等待，避免首 tick 或慢请求造成连发。
+async fn wait_for_refresh(poller: &Poller) -> bool {
+    tokio::select! {
+        biased;
+        _ = poller.cancel.cancelled() => false,
+        _ = poller.refresh.notified() => true,
+        _ = peri_time::sleep(POLL_INTERVAL) => true,
+    }
 }
 
 /// 退出判定与 poller 退休必须在 `KANBAN_POLLER` 锁下重新检查面板：
@@ -160,19 +151,20 @@ fn poller_should_run(generation: u64, alive: &AtomicBool) -> bool {
     false
 }
 
-async fn request_once(client: &AcpTuiClient) {
+async fn request_once(client: &AcpTuiClient, generation: u64) {
     let Some(identity) = client.stable_session_identity() else {
         // load/attach 期间会话处于 Transitioning：稳定身份尚未发布，等下一 tick。
         // 此时写 no-session 会在 footer 上闪一次持续到下次轮询的假错误。
         if client.current_session_id().is_some() {
             return;
         }
-        if consumer_active() {
-            set_panel_state(KanbanPanelState::Error {
+        publish_if_current(
+            generation,
+            KanbanPanelState::Error {
                 message: i18n::tr("panel-kanban-no-session"),
                 path: None,
-            });
-        }
+            },
+        );
         return;
     };
     let result = client
@@ -186,10 +178,22 @@ async fn request_once(client: &AcpTuiClient) {
         debug!("kanban snapshot dropped: session identity changed");
         return;
     }
-    if !consumer_active() {
+    publish_if_current(generation, state_from_result(result));
+}
+
+fn publish_if_current(generation: u64, state: KanbanPanelState) {
+    // 与 stop/替换共用临界区。同一会话也可能先关闭再重开面板。
+    let poller = KANBAN_POLLER.lock();
+    if !poller.as_ref().is_some_and(|current| {
+        current.generation == generation && current.alive.load(Ordering::SeqCst)
+    }) || !consumer_active()
+    {
         return;
     }
-    set_panel_state(state_from_result(result));
+    // revision 是内容哈希，不能按大小排序。相同投影不唤醒 footer。
+    if *KANBAN_PANEL.state().read() != state {
+        set_panel_state(state);
+    }
 }
 
 fn panel_active() -> bool {
@@ -334,6 +338,62 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn kanban_refresh_is_delayed_coalesced_and_cancellable() {
+        let poller = Poller {
+            generation: 1,
+            alive: Arc::new(AtomicBool::new(true)),
+            cancel: CancellationToken::new(),
+            refresh: Arc::new(Notify::new()),
+        };
+        let started = tokio::time::Instant::now();
+        poller.refresh.notify_one(); // 首轮
+        poller.refresh.notify_one(); // 首次调度前重开
+        assert!(wait_for_refresh(&poller).await);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(wait_for_refresh(&poller).await);
+        assert!(started.elapsed() >= POLL_INTERVAL);
+        let now = tokio::time::Instant::now();
+        poller.refresh.notify_one();
+        poller.refresh.notify_one();
+        assert!(wait_for_refresh(&poller).await);
+        assert_eq!(now.elapsed(), Duration::ZERO);
+        assert!(wait_for_refresh(&poller).await);
+        assert!(now.elapsed() >= POLL_INTERVAL);
+        poller.refresh.notify_one();
+        poller.cancel.cancel();
+        assert!(!wait_for_refresh(&poller).await);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kanban_only_current_changed_snapshot_wakes_footer() {
+        use crate::kit::atoms::{COORDINATOR_ACTIVE, KANBAN_FOOTER_REVISION};
+
+        let saved_coordinator = COORDINATOR_ACTIVE.get();
+        let saved_revision = KANBAN_FOOTER_REVISION.get();
+        let saved_kanban = KANBAN_PANEL.state().read().clone();
+        let saved_poller = KANBAN_POLLER.lock().replace(Poller {
+            generation: 2,
+            alive: Arc::new(AtomicBool::new(true)),
+            cancel: CancellationToken::new(),
+            refresh: Arc::new(Notify::new()),
+        });
+        COORDINATOR_ACTIVE.set(true);
+        KANBAN_PANEL.set(KanbanPanelState::Loading);
+        let ready = state_from_result(Ok(snapshot_json()));
+        publish_if_current(2, ready.clone());
+        publish_if_current(1, KanbanPanelState::Disabled);
+        publish_if_current(2, ready.clone());
+        assert_eq!(*KANBAN_PANEL.state().read(), ready);
+        assert_eq!(KANBAN_FOOTER_REVISION.get(), saved_revision.wrapping_add(1));
+
+        *KANBAN_POLLER.lock() = saved_poller;
+        KANBAN_PANEL.set(saved_kanban);
+        COORDINATOR_ACTIVE.set(saved_coordinator);
+        KANBAN_FOOTER_REVISION.set(saved_revision);
+    }
+
     #[test]
     #[serial_test::serial]
     fn kanban_poller_gate_rechecks_active_panel_under_lock() {
@@ -342,6 +402,7 @@ mod tests {
             generation: 1,
             alive: Arc::new(AtomicBool::new(true)),
             cancel: CancellationToken::new(),
+            refresh: Arc::new(Notify::new()),
         });
         let alive = AtomicBool::new(true);
 
@@ -377,6 +438,7 @@ mod tests {
             generation: 3,
             alive: Arc::new(AtomicBool::new(true)),
             cancel: CancellationToken::new(),
+            refresh: Arc::new(Notify::new()),
         });
         let alive = AtomicBool::new(true);
 
@@ -407,6 +469,7 @@ mod tests {
             generation: 4,
             alive: Arc::new(AtomicBool::new(true)),
             cancel: cancel.clone(),
+            refresh: Arc::new(Notify::new()),
         });
 
         *ACTIVE_PANEL.state().write() = Some(PanelKind::Kanban);
@@ -467,6 +530,7 @@ mod tests {
             generation: 2,
             alive: Arc::new(AtomicBool::new(true)),
             cancel: replacement_cancel.clone(),
+            refresh: Arc::new(Notify::new()),
         });
         let old_alive = AtomicBool::new(true);
 
@@ -511,6 +575,7 @@ mod tests {
             generation: 9,
             alive: Arc::new(AtomicBool::new(true)),
             cancel: cancel.clone(),
+            refresh: Arc::new(Notify::new()),
         });
         let alive = AtomicBool::new(true);
         assert!(!poller_should_run(9, &alive));

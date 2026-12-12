@@ -16,6 +16,7 @@ use crate::application::operations::OperationTicket;
 use crate::i18n;
 use crate::kit::atoms::{ACP_CLIENT_HANDLE, MCP_SERVERS};
 use crate::kit::panels::mcp::actions::current_scope;
+use crate::kit::panels::mcp::registry_actions::{persist_change, persist_failure};
 
 const SHORT_SEARCH_LIMIT: usize = 3;
 
@@ -274,7 +275,10 @@ pub(crate) fn dispatch_install(market: State<MarketState>) {
     drop(guard);
 
     tokio::spawn(async move {
-        let persist = persist_install(&local_name, plan.config.clone());
+        let persist = persist_change(&GlobalMcpServerChange::Install {
+            name: local_name.clone(),
+            config: plan.config.clone(),
+        });
         let apply = match &persist {
             Ok(()) => {
                 // 与 CLI 一致：落盘后再读合并视图。同名项目级条目仍优先时置 true，
@@ -305,19 +309,8 @@ pub(crate) fn dispatch_install(market: State<MarketState>) {
                     &[("detail".into(), message.into())],
                 ));
             }
-            (Err(message), _)
-                if message.contains("already exists") || message.contains("Conflict") =>
-            {
-                state.feedback = Some(i18n::tr_args(
-                    "panel-mcp-market-conflict",
-                    &[("detail".into(), message.into())],
-                ));
-            }
-            (Err(message), _) => {
-                state.feedback = Some(i18n::tr_args(
-                    "panel-mcp-market-install-failed",
-                    &[("detail".into(), message.into())],
-                ));
+            (Err(error), _) => {
+                state.feedback = Some(persist_failure(&error, "panel-mcp-market-install-failed"));
             }
         }
     });
@@ -368,29 +361,6 @@ fn existing_server_source(name: &str) -> Option<ConfigSource> {
         .mcp_servers
         .get(name)
         .and_then(|config| config.source.clone())
-}
-
-fn persist_install(
-    name: &str,
-    config: peri_acp_types::plugin::McpServerConfig,
-) -> Result<(), String> {
-    // 落盘层再次校验保留名；Market 不得依赖 UI 闸门单独守住。
-    validate_global_mcp_instance_name(name).map_err(|error| error.to_string())?;
-    let source = crate::kit::atoms::CONFIG_SOURCE_HANDLE
-        .get()
-        .ok_or_else(|| i18n::tr("panel-mcp-market-config-unavailable"))?;
-    let revision = source
-        .snapshot()
-        .map(|snapshot| snapshot.revision())
-        .ok_or_else(|| i18n::tr("panel-mcp-market-config-unavailable"))?;
-    let change = GlobalMcpServerChange::Install {
-        name: name.to_string(),
-        config,
-    };
-    source
-        .apply_global_mcp_server(revision, &change)
-        .map(|_| ())
-        .map_err(|error| error.to_string())
 }
 
 async fn reconcile_upsert(

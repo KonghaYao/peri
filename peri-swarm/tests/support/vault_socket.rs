@@ -4,11 +4,15 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 use tokio::net::UnixListener;
 
-// Keep the canonical path below Darwin's sockaddr_un limit. A long TMPDIR
-// can be replaced by a short private directory in the checkout. Neither
-// fallback uses a symlink or changes the process-wide working directory.
+// Check the canonical path against Darwin's sockaddr_un limit. A short /tmp
+// still works when both TMPDIR and the checkout are deeply nested, while
+// minimal environments may only have TMPDIR or a writable checkout.
 pub fn private_socket() -> (TempDir, PathBuf, UnixListener) {
-    for base in [std::env::temp_dir(), PathBuf::from(".")] {
+    for base in [
+        std::env::temp_dir(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("."),
+    ] {
         let Ok(dir) = tempfile::Builder::new()
             .prefix("pv-")
             .permissions(std::fs::Permissions::from_mode(0o700))

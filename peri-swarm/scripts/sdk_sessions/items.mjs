@@ -1,14 +1,13 @@
 import { isDeepStrictEqual } from 'node:util';
-import {
-  CONTRACT_HEADERS, check, summarizeItems, assertOfficialItems,
-} from './checks.mjs';
+import { CONTRACT_HEADERS, summarizeItems } from '../sdk_session_events.mjs';
+import { check, assertOfficialItems } from '../sdk_session_checks.mjs';
 
 export async function checkPagination({
   summary, client, createdSessionId, verificationCode, initialInput, followUp,
   createFinal, followUpTurnId, sseComplete, followUpTurn, afterFollowUp,
 }) {
   // 5. items GET (asc and desc, cursor paging) ------------------------------
-  const itemsStarted = Date.now();
+  const itemsStarted = performance.now();
   const paginate = async (order, limit) => {
     const pages = [];
     let after;
@@ -82,7 +81,7 @@ export async function checkPagination({
 
   const ascPages = await paginate('asc', 1);
   const descPages = await paginate('desc', 1);
-  summary.timings.itemsMs = Date.now() - itemsStarted;
+  summary.timings.itemsMs = performance.now() - itemsStarted;
   summary.items = { ascPages, descPages };
 
   const ascItems = [];
