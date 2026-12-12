@@ -143,6 +143,9 @@ impl<T: Clone + Send + Sync + 'static> InitGate<T> {
                 complete(&gate, &sender, cache_success, result);
             });
             spawn(start(), publish);
+        } else {
+            // 加入者不启动任务，立刻释放闭包捕获的同键准入引用。
+            drop(start);
         }
         wait(self, receiver, budget).await
     }

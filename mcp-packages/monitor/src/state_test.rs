@@ -575,6 +575,35 @@ async fn owner_scoped_tasks_are_hidden_from_other_sessions() {
 }
 
 #[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn cancellation_during_cleanup_preserves_the_first_stop_reason() {
+    let state = MonitorState::new(temp_cwd());
+    let started = state.start(request("sleep 30"), None).await.expect("start");
+    let task = state.task(&started.task_id, None).expect("task");
+
+    // No await between requests: the cleanup task cannot finalize in this window.
+    assert!(task.request_stop("explicit monitor_stop reason"));
+    let pending = task.snapshot();
+    state
+        .request_cancel(&started.task_id, None, "MCP task cancellation requested.")
+        .expect("duplicate cancellation is acknowledged");
+    let repeated = task.snapshot();
+    let finished = wait_terminal(&state, &started.task_id).await;
+
+    assert_eq!(pending.status, MonitorStatus::Working);
+    assert_eq!(
+        pending.status_message.as_deref(),
+        Some("explicit monitor_stop reason")
+    );
+    assert_eq!(repeated.status_message, pending.status_message);
+    assert_eq!(repeated.last_updated_at, pending.last_updated_at);
+    assert_eq!(finished.status, MonitorStatus::Cancelled);
+    assert_eq!(finished.status_message, pending.status_message);
+    assert!(finished.cleanup.requested);
+    assert!(finished.cleanup.process_terminated);
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn mcp_cancel_acknowledges_before_terminal_commit() {
     let state = MonitorState::new(temp_cwd());

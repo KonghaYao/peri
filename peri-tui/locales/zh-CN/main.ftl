@@ -1149,7 +1149,6 @@ bg-task-cron-enabled-count = { $count } 已启用
 bg-task-cron-paused-count = { $count } 暂停
 bg-task-cron-next = 下次 { $time }
 bg-task-cron-no-next = 无下次时间
-bg-task-cron-loading = 读取计划中…
 bg-task-cron-unavailable = 计划暂不可用
 bg-task-cron-failed = 计划读取失败：{ $detail }
 bg-task-cron-stale = 计划读取失败，显示上次成功结果：{ $detail }

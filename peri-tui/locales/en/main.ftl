@@ -1163,7 +1163,6 @@ bg-task-cron-enabled-count = { $count } enabled
 bg-task-cron-paused-count = { $count } paused
 bg-task-cron-next = next { $time }
 bg-task-cron-no-next = no next time
-bg-task-cron-loading = reading plans…
 bg-task-cron-unavailable = plans unavailable
 bg-task-cron-failed = plan read failed: { $detail }
 bg-task-cron-stale = plan read failed, showing last successful result: { $detail }

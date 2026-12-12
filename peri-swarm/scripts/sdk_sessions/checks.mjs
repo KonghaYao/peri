@@ -52,8 +52,8 @@ export function sleep(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-export async function stubStats() {
-  const response = await fetch(`${STUB_URL}/__stats`);
+export async function stubStats(signal = AbortSignal.timeout(TIMEOUT_MS)) {
+  const response = await fetch(`${STUB_URL}/__stats`, { signal });
   if (!response.ok) throw new Error(`model stub /__stats returned ${response.status}`);
   return response.json();
 }
@@ -216,79 +216,8 @@ function assistantDoneEvents(events) {
   );
 }
 
-/**
- * Consume one SSE stream until `terminal(event)`.
- *
- * The iteration promise settles only after the async iterator has been closed,
- * so a later `AgentSessionCreateStream.finalResult()` observes the collected
- * events. A timeout aborts the local request and returns `outcome=timeout`
- * without claiming a terminal was observed.
- */
-export async function collectStream(stream, terminal, timeoutMs, onEvent) {
-  const events = [];
-  let error = null;
-  let timer;
-  const timedOut = new Promise((resolve) => {
-    timer = setTimeout(() => resolve('timeout'), timeoutMs);
-  });
-  try {
-    const iteration = (async () => {
-      try {
-        for await (const event of stream) {
-          events.push(event);
-          onEvent?.(event, events);
-          if (terminal(event, events)) return 'terminal';
-        }
-        return 'closed';
-      } catch (streamError) {
-        error = streamError;
-        return 'error';
-      }
-    })();
-    const outcome = await Promise.race([iteration, timedOut]);
-    if (outcome === 'timeout') {
-      try {
-        stream.controller.abort();
-      } catch {
-        // best effort: the local request may already be closed
-      }
-    }
-    return { events, outcome, error };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/**
- * Poll `sessions.retrieve` until the projection settles.
- *
- * `agent.session.idle` is broadcast before the in-process turn lease is
- * dropped, so a retrieve issued immediately after the terminal can still see
- * `status: in_progress` while the persisted `state` is already `idle`. Polling
- * records that window instead of hiding it or asserting a lucky timing.
- */
-export async function waitForSession(client, sessionId, predicate, timeoutMs = 5000) {
-  const started = Date.now();
-  const observed = [];
-  for (;;) {
-    const session = await client.beta.agents.sessions.retrieve(sessionId, {
-      headers: CONTRACT_HEADERS,
-    });
-    observed.push({
-      atMs: Date.now() - started,
-      state: session.state,
-      status: session.status,
-      lastItemSeq: session.lastItemSeq,
-    });
-    if (predicate(session)) {
-      return { session, settleMs: Date.now() - started, observed };
-    }
-    if (Date.now() - started >= timeoutMs) {
-      return { session, settleMs: null, observed };
-    }
-    await sleep(50);
-  }
-}
+// Reuse the mainline timeout implementation exercised by sdk_session_events.test.mjs.
+export { collectStream, waitForCondition, waitForSession } from '../sdk_session_events.mjs';
 
 export function assertTurnStartOrder(events, label) {
   const types = officialTypes(events);

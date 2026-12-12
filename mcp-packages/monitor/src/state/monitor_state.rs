@@ -306,13 +306,13 @@ impl MonitorTask {
 
     pub(super) fn request_stop(&self, reason: &str) -> bool {
         let mut inner = self.inner.lock();
-        if inner.terminal {
+        // Only the first stop owns the reason and timestamp. A host tasks/cancel
+        // can arrive while monitor_stop is still waiting for process cleanup.
+        if inner.state != TaskState::Working {
             return false;
         }
         inner.cleanup.requested = true;
-        if inner.state == TaskState::Working {
-            inner.state = TaskState::Cancelling;
-        }
+        inner.state = TaskState::Cancelling;
         inner.status_message = Some(reason.to_string());
         inner.last_updated_at = peri_time::now_utc_rfc3339();
         drop(inner);

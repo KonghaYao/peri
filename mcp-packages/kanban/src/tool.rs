@@ -570,7 +570,7 @@ struct TaskView {
 }
 
 impl TaskView {
-    fn new(goal: &Goal, task: &Task) -> Self {
+    fn new(goal: &Goal, task: &Task, done: &HashSet<&str>) -> Self {
         let (stale, unverified) = dispatch_flags(task);
         Self {
             goal_id: goal.id.clone(),
@@ -581,7 +581,7 @@ impl TaskView {
             assignee: task.assignee.clone(),
             depends_on: task.depends_on.clone(),
             attempts: task.attempts,
-            blocked_by: task.blocked_by(goal),
+            blocked_by: task.blocked_by_in(done),
             stale_dispatch: stale,
             unverified_dispatch: unverified,
             item_counts: ItemCounts::new(&task.items),
@@ -606,9 +606,9 @@ struct TaskDetail {
 }
 
 impl TaskDetail {
-    fn new(goal: &Goal, task: &Task) -> Self {
+    fn new(goal: &Goal, task: &Task, done: &HashSet<&str>) -> Self {
         Self {
-            summary: TaskView::new(goal, task),
+            summary: TaskView::new(goal, task, done),
             description: task.description.clone(),
             notes: task.notes.clone(),
             items: task.items.iter().map(ItemView::new).collect(),
@@ -759,7 +759,7 @@ fn next_item_id(goal: &Goal) -> String {
     }
 }
 
-fn ready_candidates(goal: &Goal) -> Vec<ReadyCandidate> {
+fn ready_candidates(goal: &Goal, done: &HashSet<&str>) -> Vec<ReadyCandidate> {
     if goal.status != GoalStatus::Active {
         return Vec::new();
     }
@@ -770,7 +770,7 @@ fn ready_candidates(goal: &Goal) -> Vec<ReadyCandidate> {
                 task.status,
                 TaskStatus::Pending | TaskStatus::Blocked | TaskStatus::Failed
             ) && task.has_acceptance()
-                && task.blocked_by(goal).is_empty()
+                && task.depends_on.iter().all(|id| done.contains(id.as_str()))
         })
         .map(|task| ReadyCandidate {
             goal_id: goal.id.clone(),

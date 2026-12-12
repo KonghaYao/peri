@@ -173,11 +173,7 @@ async fn rivet(config: &BootstrapConfig, mode: CheckMode) -> CheckEntry {
             "this process spawns the engine",
         );
     }
-    let host = config
-        .rivet
-        .endpoint
-        .host_str()
-        .map(|host| host.trim_start_matches('[').trim_end_matches(']'));
+    let host = config.rivet.endpoint.host_str();
     let port = config.rivet.endpoint.port_or_known_default();
     let (Some(host), Some(port)) = (host, port) else {
         return CheckEntry::new(
@@ -207,6 +203,8 @@ async fn rivet(config: &BootstrapConfig, mode: CheckMode) -> CheckEntry {
 }
 
 async fn tcp_reachable(host: &str, port: u16) -> bool {
+    // URL hosts retain IPv6 brackets; tuple socket addresses require a bare host.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     matches!(
         tokio::time::timeout(
             TCP_PROBE_TIMEOUT,
@@ -233,8 +231,11 @@ async fn telemetry(env: &CheckEnv) -> CheckEntry {
         let config = crate::telemetry::TelemetryConfig::from_env_map(|name| env.get(name));
         let endpoint = [&config.traces, &config.metrics, &config.logs]
             .into_iter()
-            .find_map(|signal| signal.endpoint.as_deref());
-        let Some(endpoint) = endpoint else {
+            .find_map(|signal| {
+                let url = signal.endpoint.as_deref()?;
+                Some((url, signal.endpoint_variable.unwrap_or(variable)))
+            });
+        let Some((endpoint, variable)) = endpoint else {
             return CheckEntry::new(
                 TELEMETRY_ID,
                 CheckStatus::Skipped,
@@ -366,5 +367,36 @@ async fn vault(config: &BootstrapConfig, env: &CheckEnv) -> CheckEntry {
             crate::config::SANDBOX_TOKEN_ENV,
             "the private vault bridge requires a Unix host",
         )
+    }
+}
+
+#[cfg(all(test, feature = "telemetry"))]
+mod tests {
+    use super::*;
+    use crate::telemetry_env::{ENV_ENDPOINT, ENV_TRACES_ENDPOINT};
+
+    #[tokio::test]
+    async fn telemetry_probe_reports_the_signal_override_it_dialed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback");
+        let endpoint = format!("http://{}/v1/traces", listener.local_addr().unwrap());
+        let env = CheckEnv::from_pairs([
+            (ENV_ENDPOINT, "http://127.0.0.1:0"),
+            (ENV_TRACES_ENDPOINT, endpoint.as_str()),
+        ]);
+        let entry = telemetry(&env).await;
+        assert_eq!(entry.status, CheckStatus::Ok);
+        assert_eq!(entry.source, ENV_TRACES_ENDPOINT);
+        assert!(!entry.detail.contains(&endpoint));
+    }
+
+    #[tokio::test]
+    async fn telemetry_probe_dials_an_ipv6_url() {
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            return; // IPv6 disabled on this host.
+        };
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let entry = telemetry(&CheckEnv::from_pairs([(ENV_ENDPOINT, endpoint)])).await;
+        assert_eq!(entry.status, CheckStatus::Ok);
+        assert_eq!(entry.source, ENV_ENDPOINT);
     }
 }

@@ -335,6 +335,14 @@ jobs:
                   path: peri-e2e
                   persist-credentials: false
 
+            - name: Verify replay checkout and run local driver regressions
+              env:
+                  EXPECTED_REVISION: ${{ steps.e2e.outputs.sha }}
+              run: |
+                  test "$(git -C peri-e2e rev-parse HEAD)" = "$EXPECTED_REVISION"
+                  node --test peri-swarm/scripts/sdk_session_events.test.mjs peri-acp/tests/fixtures/run_0728_acp_e2e.test.mjs
+                  PERI_E2E_CONTRACT_SELF_TEST=clean node peri-swarm/scripts/sdk_sessions_e2e.mjs
+
             - name: Setup fast linker (Linux - mold)
               run: |
                   mise -y --env ci bootstrap packages apply --manager apt
@@ -402,31 +410,39 @@ jobs:
                   PERI_SOURCE_ROOT: ${{ github.workspace }}
               run: npm --prefix peri-e2e run e2e:replay:verify
 
-            - name: Check replay catalog
+            - name: Check replay catalog and allocate clean results
+              id: replay_paths
               working-directory: peri-e2e
               run: |
-                  rm -rf results/replay-v2/ci
                   node scripts/check-replay-catalog.mjs
+                  results="$(mktemp -d "$RUNNER_TEMP/peri-replay.XXXXXXXX")"
+                  echo "results=$results" >> "$GITHUB_OUTPUT"
 
-            - name: Run offline replay (30 scenarios)
+            - name: Run offline replay
+              id: replay
               env:
                   PERI_BINARY: ${{ github.workspace }}/target/debug/peri
-                  PERI_E2E_REPLAY_RESULTS: ${{ github.workspace }}/peri-e2e/results/replay-v2/ci
                   PERI_SOURCE_ROOT: ${{ github.workspace }}
+                  PERI_E2E_REPLAY_RESULTS: ${{ steps.replay_paths.outputs.results }}
+                  PERI_E2E_REPLAY_INVOCATION: ci-${{ github.run_id }}-${{ github.run_attempt }}
+                  TMPDIR: ${{ runner.temp }}
               run: npm --prefix peri-e2e run e2e:replay
 
             - name: Check replay results catalog
+              if: ${{ !cancelled() && (steps.replay.outcome == 'success' || steps.replay.outcome == 'failure') }}
               working-directory: peri-e2e
-              run: node scripts/check-replay-catalog.mjs --results results/replay-v2/ci
+              env:
+                  RESULTS: ${{ steps.replay_paths.outputs.results }}
+              run: node scripts/check-replay-catalog.mjs --results "$RESULTS"
 
             - name: Upload replay evidence on failure
-              if: failure()
+              if: failure() && steps.replay_paths.outputs.results != ''
               uses: actions/upload-artifact@v4
               with:
-                  name: e2e-replay-results
-                  path: peri-e2e/results/replay-v2
+                  name: e2e-replay-results-${{ github.run_id }}-${{ github.run_attempt }}
+                  path: ${{ steps.replay_paths.outputs.results }}
                   retention-days: 7
-                  if-no-files-found: ignore
+                  if-no-files-found: warn
 
             - name: Print pinned peri-e2e revision
               if: always()

@@ -413,6 +413,15 @@ pub struct Goal {
 }
 
 impl Goal {
+    /// 批量投影按目标构建一次，避免每条依赖都线性扫描任务列表。
+    pub(crate) fn completed_task_ids(&self) -> HashSet<&str> {
+        self.tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Done)
+            .map(|task| task.id.as_str())
+            .collect()
+    }
+
     #[must_use]
     pub fn task(&self, task_id: &str) -> Option<&Task> {
         self.tasks.iter().find(|task| task.id == task_id)
@@ -496,12 +505,16 @@ impl Task {
     /// 未完成的依赖 task id（保持依赖声明顺序）。
     #[must_use]
     pub fn blocked_by(&self, goal: &Goal) -> Vec<String> {
+        if self.depends_on.is_empty() {
+            return Vec::new();
+        }
+        self.blocked_by_in(&goal.completed_task_ids())
+    }
+
+    pub(crate) fn blocked_by_in(&self, done: &HashSet<&str>) -> Vec<String> {
         self.depends_on
             .iter()
-            .filter(|dependency| {
-                goal.task(dependency)
-                    .is_none_or(|task| task.status != TaskStatus::Done)
-            })
+            .filter(|dependency| !done.contains(dependency.as_str()))
             .cloned()
             .collect()
     }
@@ -726,53 +739,43 @@ pub fn find_dependency_cycle(goal: &Goal) -> Option<Vec<String>> {
         .enumerate()
         .map(|(index, task)| (task.id.as_str(), index))
         .collect();
-    let mut marks: HashMap<&str, u8> = HashMap::new();
-    let mut stack: Vec<&str> = Vec::new();
-    for task in &goal.tasks {
-        if let Some(cycle) = visit_dependency(
-            task.id.as_str(),
-            &index,
-            &goal.tasks,
-            &mut marks,
-            &mut stack,
-        ) {
-            return Some(cycle);
+    // 显式栈记录节点和下一条待访问的边。长依赖链不能耗尽调用栈。
+    let mut marks = vec![0_u8; goal.tasks.len()];
+    let mut stack = Vec::new();
+    for root in 0..goal.tasks.len() {
+        if marks[root] != 0 {
+            continue;
         }
-    }
-    None
-}
-
-fn visit_dependency<'a>(
-    id: &'a str,
-    index: &HashMap<&'a str, usize>,
-    tasks: &'a [Task],
-    marks: &mut HashMap<&'a str, u8>,
-    stack: &mut Vec<&'a str>,
-) -> Option<Vec<String>> {
-    match marks.get(id) {
-        Some(1) => {
-            let start = stack.iter().position(|item| *item == id).unwrap_or(0);
-            let mut cycle: Vec<String> = stack[start..]
-                .iter()
-                .map(|item| (*item).to_string())
-                .collect();
-            cycle.push(id.to_string());
-            return Some(cycle);
-        }
-        Some(2) => return None,
-        _ => {}
-    }
-    marks.insert(id, 1);
-    stack.push(id);
-    if let Some(&task_index) = index.get(id) {
-        for dependency in &tasks[task_index].depends_on {
-            if let Some(cycle) = visit_dependency(dependency, index, tasks, marks, stack) {
-                return Some(cycle);
+        marks[root] = 1;
+        stack.push((root, 0));
+        while let Some((node, next)) = stack.last_mut() {
+            let Some(dependency) = goal.tasks[*node].depends_on.get(*next) else {
+                marks[*node] = 2;
+                stack.pop();
+                continue;
+            };
+            *next += 1;
+            let Some(&child) = index.get(dependency.as_str()) else {
+                continue; // 缺失引用由结构校验独立报告。
+            };
+            match marks[child] {
+                0 => {
+                    marks[child] = 1;
+                    stack.push((child, 0));
+                }
+                1 => {
+                    let mut cycle: Vec<_> = stack
+                        .iter()
+                        .skip_while(|(node, _)| *node != child)
+                        .map(|(node, _)| goal.tasks[*node].id.clone())
+                        .collect();
+                    cycle.push(dependency.clone());
+                    return Some(cycle);
+                }
+                _ => {}
             }
         }
     }
-    stack.pop();
-    marks.insert(id, 2);
     None
 }
 

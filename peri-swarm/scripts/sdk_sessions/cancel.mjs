@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import {
   TIMEOUT_MS, CONTRACT_HEADERS, check, recordDifference, assertNoRawGap, rawFrameSample,
-  sleep, stubStats, isTurnFrame, frameLabel, countFrames, officialTypes, findOfficial,
+  stubStats, isTurnFrame, frameLabel, countFrames, officialTypes, findOfficial,
   officialIndex, officialEventTurnId, eventBelongsToTurn, turnTerminalReached,
-  collectStream, waitForSession, assertTerminalTurnIds,
+  collectStream, waitForCondition, waitForSession, assertTerminalTurnIds,
 } from './checks.mjs';
 
 export async function checkCancellation({
@@ -20,7 +20,7 @@ export async function checkCancellation({
   // returned a normal stop reason with no assistant output (observed while
   // developing this driver). The cancellation path is the contract-defined
   // terminal this script can drive without killing a process mid-run.
-  const cancelStreamStarted = Date.now();
+  const cancelStreamStarted = performance.now();
   const cancelInputId = crypto.randomUUID();
   const cancelControlId = crypto.randomUUID();
   const expectedCancelTurnId = `turn_input_${cancelInputId}`;
@@ -42,13 +42,13 @@ export async function checkCancellation({
     (event) => {
       if (cancelTiming.firstFrames.length < 8) {
         cancelTiming.firstFrames.push({
-          atMs: Date.now() - cancelStreamStarted,
+          atMs: performance.now() - cancelStreamStarted,
           label: frameLabel(event),
           turnId: officialEventTurnId(event),
         });
       }
       if (event?.type === 'agent.session.turn.created' && event.turn?.id === expectedCancelTurnId) {
-        cancelTiming.turnStartedAtMs = Date.now() - cancelStreamStarted;
+        cancelTiming.turnStartedAtMs = performance.now() - cancelStreamStarted;
         resolveCancelStarted(true);
       }
     },
@@ -64,35 +64,27 @@ export async function checkCancellation({
     headers: CONTRACT_HEADERS,
   });
   check('cancel probe input was accepted', cancelAccepted?.accepted === true, cancelAccepted);
-  const cancelTurnStarted = await Promise.race([
-    cancelStarted,
-    sleep(5000).then(() => false),
-  ]);
+  const cancelTurnStarted = await waitForCondition(() => cancelStarted, Boolean, 5000);
   check('cancel probe turn started before the cancel', cancelTurnStarted === true, {
     expectedTurnId: expectedCancelTurnId,
     input: cancelAccepted,
   });
   // turn.created 先于宿主开始 provider 请求；确认 stub 已收到该轮，才测试在途取消。
-  let providerStarted = false;
-  const providerDeadline = Date.now() + 5000;
-  while (Date.now() < providerDeadline) {
-    const stats = await stubStats();
-    if (stats.turns.some((turn) => turn.lastUserText === cancelText)) {
-      providerStarted = true;
-      break;
-    }
-    await sleep(50);
-  }
+  const providerStarted = await waitForCondition(
+    (signal) => stubStats(signal),
+    (stats) => stats.turns.some((turn) => turn.lastUserText === cancelText),
+    5000,
+  );
   check('cancel probe reached the model before cancellation', providerStarted);
-  cancelTiming.controlSentAtMs = Date.now() - cancelStreamStarted;
+  cancelTiming.controlSentAtMs = performance.now() - cancelStreamStarted;
   const cancelResponse = await sessionEvents.create(createdSessionId, {
     'Idempotency-Key': cancelControlId,
     events: [{ type: 'agent.session.input.cancel' }],
   }, { headers: CONTRACT_HEADERS }).asResponse();
   check('SDK cancel returned HTTP 202', cancelResponse.status === 202, cancelResponse.status);
   const cancelControl = await cancelResponse.json();
-  cancelTiming.controlReturnedAtMs = Date.now() - cancelStreamStarted;
-  summary.timings.cancelPostMs = Date.now() - cancelStreamStarted;
+  cancelTiming.controlReturnedAtMs = performance.now() - cancelStreamStarted;
+  summary.timings.cancelPostMs = performance.now() - cancelStreamStarted;
   summary.cancelAccepted = { input: cancelAccepted, control: cancelControl };
   check('control cancel was accepted', cancelControl?.accepted === true, cancelControl);
   check('control cancel echoes the control input id', cancelControl?.inputId === cancelControlId, cancelControl);
@@ -100,8 +92,8 @@ export async function checkCancellation({
   const cancelEvents = cancelled.events.filter(
     (event) => eventBelongsToTurn(event, expectedCancelTurnId, cancelAccepted.lastItemSeq),
   );
-  cancelTiming.terminalAtMs = Date.now() - cancelStreamStarted;
-  summary.timings.cancelStreamMs = Date.now() - cancelStreamStarted;
+  cancelTiming.terminalAtMs = performance.now() - cancelStreamStarted;
+  summary.timings.cancelStreamMs = performance.now() - cancelStreamStarted;
   summary.cancelTiming = cancelTiming;
   summary.cancelStream = {
     rawEventCount: cancelled.events.length,
@@ -175,13 +167,13 @@ export async function checkCancellation({
   check('cancelled turn status is idle', afterCancel.status === 'idle', afterCancel.status);
 
   // 7. official turns list --------------------------------------------------
-  const turnsStarted = Date.now();
+  const turnsStarted = performance.now();
   const turnsPage = await client.beta.agents.sessions.turns.list(
     createdSessionId,
     { order: 'asc', limit: 10 },
     { headers: CONTRACT_HEADERS },
   );
-  summary.timings.turnsMs = Date.now() - turnsStarted;
+  summary.timings.turnsMs = performance.now() - turnsStarted;
   const turns = turnsPage.data ?? [];
   summary.turns = {
     count: turns.length,

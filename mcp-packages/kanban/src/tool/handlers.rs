@@ -40,6 +40,7 @@ impl KanbanTool {
         };
         self.save_goal(&goal)?;
         Ok(to_json(json!({
+            "updated": goal.updated,
             "goal": GoalView::new(&goal),
             "path": path.display().to_string(),
         })))
@@ -109,10 +110,12 @@ impl KanbanTool {
         goal.updated = peri_time::now_utc_rfc3339();
         self.save_goal(&goal)?;
 
+        let done = goal.completed_task_ids();
         let task = goal.tasks.last().expect("task was just pushed");
         Ok(to_json(json!({
-            "task": TaskView::new(&goal, task),
-            "ready_candidates": ready_candidates(&goal),
+            "updated": goal.updated,
+            "task": TaskView::new(&goal, task, &done),
+            "ready_candidates": ready_candidates(&goal, &done),
             "path": self.path(&goal)?,
         })))
     }
@@ -137,10 +140,12 @@ impl KanbanTool {
         goal.tasks[task_index].items.push(item.clone());
         goal.updated = peri_time::now_utc_rfc3339();
         self.save_goal(&goal)?;
+        let done = goal.completed_task_ids();
         let task = &goal.tasks[task_index];
         Ok(to_json(json!({
             "item": ItemView::new(&item),
-            "task": TaskView::new(&goal, task),
+            "updated": goal.updated,
+            "task": TaskView::new(&goal, task, &done),
         })))
     }
 
@@ -233,6 +238,7 @@ impl KanbanTool {
         goal.updated = peri_time::now_utc_rfc3339();
         self.save_goal(&goal)?;
         Ok(to_json(json!({
+            "updated": goal.updated,
             "goal": GoalView::new(&goal),
             "cancelled_tasks": cancelled_tasks,
         })))
@@ -471,13 +477,10 @@ impl KanbanTool {
             if next == TaskStatus::Running && current != TaskStatus::Running {
                 task.attempts = task.attempts.saturating_add(1);
             }
-            // 失败意味着上一轮验收结论失效：已通过/跳过的 item 重开，下一次
-            // verifying → done 必须重新 pass。
+            // 失败后所有验收项都要重开，包括仍在进行的检查。
             if next == TaskStatus::Failed && current != TaskStatus::Failed {
                 for item in &mut task.items {
-                    if matches!(item.status, ItemStatus::Done | ItemStatus::Skipped) {
-                        item.status = ItemStatus::Pending;
-                    }
+                    item.status = ItemStatus::Pending;
                 }
             }
             task.status = next;
@@ -485,10 +488,12 @@ impl KanbanTool {
         goal.updated = peri_time::now_utc_rfc3339();
         self.save_goal(&goal)?;
 
+        let done = goal.completed_task_ids();
         let task = &goal.tasks[index];
         Ok(to_json(json!({
-            "task": TaskView::new(&goal, task),
-            "ready_candidates": ready_candidates(&goal),
+            "updated": goal.updated,
+            "task": TaskView::new(&goal, task, &done),
+            "ready_candidates": ready_candidates(&goal, &done),
             "auto_pending": dependency_reset,
             "path": self.path(&goal)?,
         })))
@@ -551,11 +556,13 @@ impl KanbanTool {
         goal.tasks[task_index].items[item_index].status = next;
         goal.updated = peri_time::now_utc_rfc3339();
         self.save_goal(&goal)?;
+        let done = goal.completed_task_ids();
         let task = &goal.tasks[task_index];
         let item = &task.items[item_index];
         Ok(to_json(json!({
             "item": ItemView::new(item),
-            "task": TaskView::new(&goal, task),
+            "updated": goal.updated,
+            "task": TaskView::new(&goal, task, &done),
         })))
     }
 
@@ -569,9 +576,10 @@ impl KanbanTool {
             ));
         }
 
+        let done = goal.completed_task_ids();
         let mut response = json!({
             "goal": GoalView::new(&goal),
-            "ready_candidates": ready_candidates(&goal),
+            "ready_candidates": ready_candidates(&goal, &done),
             "stale_dispatches": stale_dispatches(&goal),
             "unverified_dispatches": unverified_dispatches(&goal),
         });
@@ -580,7 +588,7 @@ impl KanbanTool {
                 let tasks: Vec<TaskView> = goal
                     .tasks
                     .iter()
-                    .map(|task| TaskView::new(&goal, task))
+                    .map(|task| TaskView::new(&goal, task, &done))
                     .collect();
                 response["tasks"] = json!(tasks);
             }
@@ -588,7 +596,7 @@ impl KanbanTool {
                 let tasks: Vec<TaskDetail> = goal
                     .tasks
                     .iter()
-                    .map(|task| TaskDetail::new(&goal, task))
+                    .map(|task| TaskDetail::new(&goal, task, &done))
                     .collect();
                 response["tasks"] = json!(tasks);
             }
@@ -598,7 +606,7 @@ impl KanbanTool {
                     .as_deref()
                     .ok_or_else(|| KanbanError::invalid_argument("view=task requires task_id"))?;
                 let index = find_task_index(&goal, task_id)?;
-                response["task"] = json!(TaskDetail::new(&goal, &goal.tasks[index]));
+                response["task"] = json!(TaskDetail::new(&goal, &goal.tasks[index], &done));
             }
         }
         Ok(to_json(response))
@@ -631,6 +639,7 @@ impl KanbanTool {
         let mut tasks = Vec::new();
         let mut candidates = Vec::new();
         for goal in &goals {
+            let done = goal.completed_task_ids();
             for task in &goal.tasks {
                 if let Some(status) = args.status {
                     if task.status != status {
@@ -645,9 +654,9 @@ impl KanbanTool {
                 if ready_only && task.status != TaskStatus::Ready {
                     continue;
                 }
-                tasks.push(TaskView::new(goal, task));
+                tasks.push(TaskView::new(goal, task, &done));
             }
-            candidates.extend(ready_candidates(goal));
+            candidates.extend(ready_candidates(goal, &done));
         }
         let total = tasks.len();
         Ok(to_json(json!({

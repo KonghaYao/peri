@@ -166,6 +166,21 @@ fn test_kanban_store_operation_lock_is_shared_per_workspace_root() {
 }
 
 #[test]
+fn operation_lock_lives_only_as_long_as_its_users() {
+    use std::sync::Arc;
+
+    let directory = tempfile::tempdir().unwrap();
+    let handle = KanbanStore::new(directory.path()).operation_lock();
+    let weak = Arc::downgrade(&handle);
+    let other = KanbanStore::new(directory.path().join("."));
+    assert!(Arc::ptr_eq(&handle, &other.operation_lock()));
+    drop(handle);
+    assert!(weak.upgrade().is_some());
+    drop(other);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
 fn test_kanban_store_commit_check_cancels_before_rename() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

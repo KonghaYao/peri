@@ -67,7 +67,6 @@ import { checkPagination } from './sdk_sessions/items.mjs';
 import { checkCancellation } from './sdk_sessions/cancel.mjs';
 
 const require = createRequire(import.meta.url);
-const OpenAI = require('openai');
 
 const BASE_URL = process.env.PERI_SWARM_BASE_URL ?? 'http://127.0.0.1:8080/v1';
 const API_KEY = process.env.PERI_SWARM_API_KEY ?? '';
@@ -83,7 +82,9 @@ function moduleHashes() {
   return Object.fromEntries(['checks', 'follow_up', 'items', 'cancel'].map((name) => {
     const url = new URL(`./sdk_sessions/${name}.mjs`, import.meta.url);
     return [name, crypto.createHash('sha256').update(fs.readFileSync(url)).digest('hex')];
-  }));
+  }).concat([['sdk_session_events', crypto.createHash('sha256').update(
+    fs.readFileSync(new URL('./sdk_session_events.mjs', import.meta.url)),
+  ).digest('hex')]]));
 }
 
 function gitParentCommit() {
@@ -111,6 +112,7 @@ async function main() {
     console.error('PERI_SWARM_API_KEY is required');
     process.exit(2);
   }
+  const OpenAI = require('openai');
   const version = sdkVersion();
   const scriptShaAtStart = scriptSha256();
   const parentCommitAtStart = gitParentCommit();
