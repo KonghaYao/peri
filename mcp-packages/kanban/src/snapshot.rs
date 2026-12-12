@@ -44,6 +44,7 @@ pub(crate) fn error_envelope(error: &KanbanError) -> Value {
 }
 
 fn goal_to_dto(goal: &Goal) -> KanbanGoal {
+    let done = goal.completed_task_ids();
     KanbanGoal {
         id: goal.id.clone(),
         title: goal.title.clone(),
@@ -54,12 +55,12 @@ fn goal_to_dto(goal: &Goal) -> KanbanGoal {
         tasks: goal
             .tasks
             .iter()
-            .map(|task| task_to_dto(goal, task))
+            .map(|task| task_to_dto(&done, task))
             .collect(),
     }
 }
 
-fn task_to_dto(goal: &Goal, task: &Task) -> KanbanTask {
+fn task_to_dto(done: &std::collections::HashSet<&str>, task: &Task) -> KanbanTask {
     KanbanTask {
         id: task.id.clone(),
         title: task.title.clone(),
@@ -68,7 +69,7 @@ fn task_to_dto(goal: &Goal, task: &Task) -> KanbanTask {
         assignee: task.assignee.clone(),
         depends_on: task.depends_on.clone(),
         attempts: task.attempts,
-        blocked_by: task.blocked_by(goal),
+        blocked_by: task.blocked_by_in(done),
         stale_dispatch: stale_dispatch(task),
         items: task
             .items

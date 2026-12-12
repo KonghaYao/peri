@@ -47,18 +47,15 @@ pub fn KanbanPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let _ = hooks.use_atom(&ACTIVE_SESSION_ID);
     let _ = hooks.use_atom(&BRIDGE_RESET_COUNTER);
 
-    // 面板每次挂载都会重开一次投影：旧会话的棋盘不能继续显示。轮询单例由
-    // kanban_snapshot 保证不重复；关闭后由 tick 自行退出。
+    // 会话边界负责清空投影。同会话重开面板只请求刷新，保留 footer 已有的
+    // 快照和 Disabled 终态，避免回到 Loading。
     hooks.use_effect(
-        move || {
-            set_panel_state(KanbanPanelState::Loading);
-            match ACP_CLIENT_HANDLE.get().cloned() {
-                Some(client) => ensure_poller(client),
-                None => set_panel_state(KanbanPanelState::Error {
-                    message: i18n::tr("panel-kanban-no-client"),
-                    path: None,
-                }),
-            }
+        move || match ACP_CLIENT_HANDLE.get().cloned() {
+            Some(client) => ensure_poller(client),
+            None => set_panel_state(KanbanPanelState::Error {
+                message: i18n::tr("panel-kanban-no-client"),
+                path: None,
+            }),
         },
         (),
     );

@@ -603,7 +603,7 @@ fn composed_layout_keeps_three_transcript_rows_with_a_multiline_composer() {
     );
     assert_eq!(bottom_rows, 2, "两条计划占两行");
 
-    let render = |bottom_rows: u16| {
+    let render = |bottom_rows: u16, max_height: u16| {
         buffer_text(&ratatui_kit::test_util::render_frames(
             element! {
                 View(
@@ -615,7 +615,7 @@ fn composed_layout_keeps_three_transcript_rows_with_a_multiline_composer() {
                     View(height: Constraint::Length(status_rows)) {
                         Text(text: Paragraph::new(Line::from("status")))
                     }
-                    BgTaskArea(max_width: 78usize, max_height: budget)
+                    BgTaskArea(max_width: 78usize, max_height: max_height)
                 }
             },
             80,
@@ -624,7 +624,7 @@ fn composed_layout_keeps_three_transcript_rows_with_a_multiline_composer() {
         ))
     };
 
-    let text = render(bottom_rows);
+    let text = render(bottom_rows, bottom_rows);
     let rows_kept = transcript_rows(&text);
     assert!(
         rows_kept >= 3,
@@ -637,7 +637,7 @@ fn composed_layout_keeps_three_transcript_rows_with_a_multiline_composer() {
     assert!(text.contains("5 1 * * *"), "底部计划行必须可见：\n{text}");
 
     // 反向证明：预算使用上一帧的 0 时，多行输入区会把 transcript 压到 3 行以下。
-    let stale = render(0);
+    let stale = render(0, budget);
     assert!(
         transcript_rows(&stale) < 3,
         "陈旧预算（0）应当暴露本帧滞后问题：\n{stale}"
@@ -646,6 +646,14 @@ fn composed_layout_keeps_three_transcript_rows_with_a_multiline_composer() {
         stale.contains("queued-"),
         "陈旧预算下队列仍占行（这正是被修复的滞后）：\n{stale}"
     );
+
+    // 父组件算完首读 0 行后，子组件读到刚到达的两条计划；本帧仍按 0 行绘制。
+    let late = render(0, 0);
+    assert!(
+        transcript_rows(&late) >= 3,
+        "迟到快照不能挤压消息：\n{late}"
+    );
+    assert!(!late.contains("5 1 * * *"), "迟到快照应等下一帧：\n{late}");
 
     *VIEW_MODELS.state().write() = previous_vms;
     *INPUT_BUFFER.state().write() = previous_input;

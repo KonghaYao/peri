@@ -50,11 +50,15 @@ struct Fixture {
 
 impl Fixture {
     async fn new(exchanges: impl IntoIterator<Item = Exchange>) -> Self {
-        // Darwin 的 Unix socket 路径很短，测试不能依赖 TMPDIR 的长度。
-        let dir = tempfile::Builder::new()
-            .prefix("pv-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        // Darwin 的 Unix socket 路径很短，优先使用 /tmp。极简运行环境
+        // 可能只有 TMPDIR；仍保留下方的路径长度和权限检查。
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("pv-");
+        let dir = match builder.tempdir_in("/tmp") {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => builder.tempdir(),
+            result => result,
+        }
+        .unwrap();
         let parent = dir.path().canonicalize().unwrap();
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = parent.join("v.sock");

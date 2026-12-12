@@ -135,6 +135,13 @@ impl LocalAdmission {
                         let is_head = state.queue.front().is_some_and(|w| w.id == current.id);
                         if is_head && state.claim_queued(key, self.capacity) {
                             current.grant();
+                            // 下一位可能已先于队首被唤醒并再次休眠。新队首若同键
+                            // 或仍有空位，应立即重试，不必等到本次初始化结束。
+                            let more = !state.queue.is_empty();
+                            drop(state);
+                            if more {
+                                self.changed.notify_waiters();
+                            }
                             return Ok(self.permit(key));
                         }
                     }

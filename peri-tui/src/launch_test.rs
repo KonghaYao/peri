@@ -16,6 +16,7 @@ async fn attach_acp_rejects_second_attachment_before_spawning_host() {
             .env_clear()
             .env(CHILD_ENV, "1")
             .env("HOME", temp.path())
+            .env("TMPDIR", temp.path())
             .current_dir(temp.path());
         #[cfg(windows)]
         for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {

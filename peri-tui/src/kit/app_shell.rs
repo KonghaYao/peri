@@ -278,7 +278,8 @@ pub fn AppShell(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         CenterBand(grid: grid) {
                             BgTaskArea(
                                 max_width: grid.line_width() as usize,
-                                max_height: bottom_budget,
+                                // 预算后 atom 可能刚收到新快照。新增行留给下一帧，避免挤占 transcript。
+                                max_height: bottom_rows,
                                 now: Some(bottom_now),
                             )
                         }

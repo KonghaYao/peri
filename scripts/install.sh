@@ -124,7 +124,24 @@ github_api() {
 # 布尔值非法、括号越界/不匹配、顶层非数组）一律 fail-closed：退出码 2，调用方报错退出，
 # 绝不回退到第一个 release。退出码 1 仅表示结构合法但没有合格的 stable release。
 select_latest_stable_tag() {
-    awk '
+    LC_ALL=C awk '
+        # 比较十进制分量时保留原始精度；前缀强制 awk 按字符串比较等长数字。
+        function decimal_cmp(a, b) {
+            sub(/^0+/, "", a)
+            sub(/^0+/, "", b)
+            if (length(a) != length(b)) return length(a) - length(b)
+            if ("x" a == "x" b) return 0
+            return ("x" a > "x" b) ? 1 : -1
+        }
+        function newer(candidate, current,    a, b, i, cmp) {
+            split(substr(candidate, 8), a, ".")
+            split(substr(current, 8), b, ".")
+            for (i = 1; i <= 3; i++) {
+                cmp = decimal_cmp(a[i], b[i])
+                if (cmp != 0) return cmp > 0
+            }
+            return 0
+        }
         function bool_value(line,   value) {
             value = line
             sub(/^[^:]*:[[:space:]]*/, "", value)
@@ -158,11 +175,26 @@ select_latest_stable_tag() {
             release_level = (sp == 2 && stack[1] == "[" && stack[2] == "{")
             for (i = 1; i <= length(line); i++) {
                 char = substr(line, i, 1)
+                # 顶层只接受对象列表；错误页、标量或多余逗号不能冒充正常的短页。
+                if (sp == 1 && char !~ /[[:space:]]/) {
+                    if (char == ",") {
+                        if (!after_object) { broken = 1; break }
+                        after_object = 0
+                        continue
+                    }
+                    if (char == "{") {
+                        if (after_object) { broken = 1; break }
+                        have_object = 1
+                    } else if (char != "]" || (have_object && !after_object)) {
+                        broken = 1; break
+                    }
+                }
                 if (in_string) {
                     if (escaped) escaped = 0
                     else if (char == "\\") escaped = 1
                     else if (char == "\"") in_string = 0
                 } else if (char == "\"") {
+                    if (sp == 0) { broken = 1; break }
                     in_string = 1
                 } else if (char == " " || char == "\t" || char == "\r") {
                     continue
@@ -191,23 +223,15 @@ select_latest_stable_tag() {
                     if (sp == 0 || stack[sp] != want) { broken = 1; break }
                     if (char == "}" && sp == 2) {
                         # 对象在同一行内开合（如压缩 JSON）无法按行可靠解析
+                        after_object = 1
                         if (opened_on == NR) broken = 1
                         if (!seen_tag || !seen_draft || !seen_prerelease) {
                             broken = 1
                         } else if (draft == "false" && prerelease == "false" &&
                                    tag ~ /^agent-v[0-9]+\.[0-9]+\.[0-9]+$/) {
-                            split(substr(tag, 8), parts, ".")
-                            major = parts[1] + 0
-                            minor = parts[2] + 0
-                            patch = parts[3] + 0
-                            if (!found || major > best_major ||
-                                (major == best_major && minor > best_minor) ||
-                                (major == best_major && minor == best_minor && patch > best_patch)) {
+                            if (!found || newer(tag, best)) {
                                 found = 1
                                 best = tag
-                                best_major = major
-                                best_minor = minor
-                                best_patch = patch
                             }
                         }
                     }
@@ -225,7 +249,7 @@ select_latest_stable_tag() {
                     if (seen_tag) broken = 1
                     seen_tag = 1
                     tag = string_value(line)
-                    if (tag == "") broken = 1
+                    if (tag ~ /^[[:space:]]*$/) broken = 1
                 } else if (line ~ /^[[:space:]]*"draft"[[:space:]]*:/) {
                     if (seen_draft) broken = 1
                     seen_draft = 1

@@ -105,14 +105,21 @@ function Select-LatestStableTag {
     $bestTag = $null
     $bestVersion = $null
     foreach ($release in @($Releases)) {
-        if ($release.draft -eq $true -or $release.prerelease -eq $true) { continue }
-        $match = [regex]::Match([string]$release.tag_name, '^agent-v([0-9]+)\.([0-9]+)\.([0-9]+)$')
+        if ($release.draft -isnot [bool] -or $release.draft -or
+            $release.prerelease -isnot [bool] -or $release.prerelease) { continue }
+        $match = [regex]::Match([string]$release.tag_name, '^agent-v([0-9]+)\.([0-9]+)\.([0-9]+)\z')
         if (-not $match.Success) { continue }
-        $major = [int]$match.Groups[1].Value
-        $minor = [int]$match.Groups[2].Value
-        $patch = [int]$match.Groups[3].Value
-        $version = New-Object System.Version -ArgumentList @($major, $minor, $patch)
-        if ($null -eq $bestVersion -or $version -gt $bestVersion) {
+        # System.Version 只接受 Int32。按三段任意精度整数逐段比较，等值时保留第一条。
+        $version = @(foreach ($i in 1..3) { [bigint]::Parse($match.Groups[$i].Value) })
+        $newer = $null -eq $bestVersion
+        if (-not $newer) {
+            for ($i = 0; $i -lt 3; $i++) {
+                if ($version[$i] -eq $bestVersion[$i]) { continue }
+                $newer = $version[$i] -gt $bestVersion[$i]
+                break
+            }
+        }
+        if ($newer) {
             $bestVersion = $version
             $bestTag = [string]$release.tag_name
         }
@@ -223,23 +230,23 @@ function Main {
             $PageReleases = Invoke-GitHubApiOrNull $ReleasesUrl
             # `@($null)` 在 PowerShell 中是一个元素，不能靠 Count 判断请求失败。
             if ($null -eq $PageReleases) {
-                if ($Page -eq 1) {
-                    error "Failed to fetch releases from GitHub."
-                    Write-ApiHint
-                    exit 1
-                }
-                # 后续页失败无法继续翻页；保留已收集的版本（现有短页语义）。
-                warn "Failed to fetch release page $Page; keeping the versions collected so far."
-                break
+                # 后续页仍可能有更高版本；读取失败不能用不完整的候选集安装。
+                error "Failed to fetch releases from GitHub (page $Page)."
+                Write-ApiHint
+                exit 1
             }
-            $PageReleases = @($PageReleases)
-            if ($PageReleases.Count -eq 0) {
-                if ($Page -eq 1) {
-                    error "Failed to fetch releases from GitHub."
-                    Write-ApiHint
+            if ($PageReleases -isnot [array]) {
+                error "Invalid release list on page $Page."
+                exit 1
+            }
+            if ($PageReleases.Count -eq 0) { break }
+            foreach ($Entry in $PageReleases) {
+                if ($Entry -isnot [pscustomobject] -or $Entry.tag_name -isnot [string] -or
+                    [string]::IsNullOrWhiteSpace($Entry.tag_name) -or
+                    $Entry.draft -isnot [bool] -or $Entry.prerelease -isnot [bool]) {
+                    error "Invalid release entry on page $Page."
                     exit 1
                 }
-                break
             }
             $Releases += $PageReleases
             if ($PageReleases.Count -lt $ReleasePageSize) { break }

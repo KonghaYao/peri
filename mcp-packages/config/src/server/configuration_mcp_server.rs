@@ -58,7 +58,15 @@ impl ConfigurationMcpServer {
                 expected,
                 content,
             } => {
-                let _guard = write_lock(&path)?;
+                // 对 CAS，另一写者长期占用与版本失配一样，都没有取得提交权。
+                // 沿用已有冲突响应；无条件写入及其他 I/O 错误仍按错误返回。
+                let _guard = match write_lock(&path) {
+                    Ok(guard) => guard,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        return Ok(ConfigurationValue::Bool(false));
+                    }
+                    Err(error) => return Err(error),
+                };
                 let current = match std::fs::read(&path) {
                     Ok(current) => Some(current),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -181,9 +189,7 @@ pub(super) fn write_lock(path: &Path) -> io::Result<WriteLockGuard> {
 }
 
 fn write_lock_with_wait(path: &Path, wait: std::time::Duration) -> io::Result<WriteLockGuard> {
-    let guard = WRITE_LOCK
-        .lock()
-        .expect("configuration write state must remain consistent after a panic");
+    let deadline = std::time::Instant::now() + wait;
     let lock_path = write_lock_path(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -193,26 +199,33 @@ fn write_lock_with_wait(path: &Path, wait: std::time::Duration) -> io::Result<Wr
         options.mode(0o600);
     }
     let lock_file = options.open(lock_path)?;
-    let deadline = std::time::Instant::now() + wait;
     loop {
-        match FileExt::try_lock(&lock_file) {
-            Ok(()) => break,
-            Err(fs4::TryLockError::WouldBlock) => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "configuration write lock is busy",
-                    ));
+        // 两层锁共享一个截止时间。等待其他进程时释放进程内锁，避免阻塞无关路径。
+        match WRITE_LOCK.try_lock() {
+            Ok(guard) => match FileExt::try_lock(&lock_file) {
+                Ok(()) => {
+                    return Ok(WriteLockGuard {
+                        _process: guard,
+                        _file: lock_file,
+                    })
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                Err(fs4::TryLockError::WouldBlock) => {}
+                Err(fs4::TryLockError::Error(error)) => return Err(error),
+            },
+            Err(std::sync::TryLockError::WouldBlock) => {}
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                panic!("configuration write state must remain consistent after a panic");
             }
-            Err(fs4::TryLockError::Error(error)) => return Err(error),
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "configuration write lock is busy",
+            ));
         }
     }
-    Ok(WriteLockGuard {
-        _process: guard,
-        _file: lock_file,
-    })
 }
 
 fn write_lock_path(path: &Path) -> io::Result<PathBuf> {
@@ -299,6 +312,48 @@ pub(super) fn canonical_path(path: &Path) -> io::Result<Option<PathBuf>> {
 #[cfg(test)]
 mod write_lock_test {
     use super::*;
+
+    #[test]
+    fn process_contention_respects_the_same_deadline_and_releases_cleanly() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        let held = write_lock(&target).unwrap();
+        let path = target.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = write_lock_with_wait(&path, Duration::from_millis(50));
+            send.send(result.err().map(|e| e.kind())).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), Some(io::ErrorKind::WouldBlock));
+        drop(write_lock(&target).expect("retry after release"));
+        let _ = std::fs::remove_file(write_lock_path(&target).unwrap());
+    }
+
+    #[test]
+    fn busy_cas_reports_conflict_without_changing_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "old").unwrap();
+        let lock_path = write_lock_path(&path).unwrap();
+        let held = std::fs::File::create(&lock_path).unwrap();
+        FileExt::lock(&held).unwrap();
+        let client = crate::ConfigurationClient::local().unwrap();
+        let written = client
+            .write_text_if_unchanged(&path, Some("old"), "new")
+            .unwrap();
+        assert!(!written);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        drop(held);
+        assert!(client
+            .write_text_if_unchanged(&path, Some("old"), "new")
+            .unwrap());
+        let _ = std::fs::remove_file(lock_path);
+    }
 
     #[test]
     fn a_held_file_lock_times_out_instead_of_blocking_forever() {

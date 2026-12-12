@@ -34,12 +34,9 @@ impl AcpSwarmService {
         };
         // 先在本调用方的栈上等名额：若调用方在排队时全部离开，队列位置随 future
         // 一起释放。取得的名额再移交共享初始化任务，调用方放弃不会提前释放容量。
-        // 已加入共享初始化的等待者不再排队，避免同键并发命令挤占队列位置。
-        let admission = if this.live_init.is_running() {
-            None
-        } else {
-            self.admit_cold_key(logical_id).await?
-        };
+        // 同键共享已有名额。不能先看 gate 是否运行再跳过准入：在加入前，
+        // 上一轮可能已经失败，当前调用者就会成为新一轮的 leader。
+        let admission = self.admit_cold_key(logical_id).await?;
         let gate = Arc::clone(&this.live_init);
         let tasks = Arc::clone(&this.tasks);
         let budget = this.init_wait_budget();
