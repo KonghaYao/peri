@@ -1,0 +1,308 @@
+import { expect, open, test, type App, type OpenOptions } from "nsh/test";
+import type { Workspace } from "../domain";
+
+function launch(options: OpenOptions = {}) {
+  return open("../App.tsx", { width: 1365, height: 1022, platform: "linux", clock: {}, ...options });
+}
+async function saved(a: App): Promise<Workspace> {
+  await a.wait(250);
+  return JSON.parse(a.storage()["peri.nsh.demo.v1"]);
+}
+async function manage(a: App) {
+  await a.press("项目选项");
+  await a.press("管理项目来源");
+}
+async function writeNote(a: App, title: string, text: string) {
+  await a.type("名称", title);
+  await a.type("正文", text);
+  await a.press("保存来源");
+}
+async function upload(a: App) {
+  await a.press("添加附件");
+  await a.press("上传文件或图片");
+}
+
+test("管理项目来源只保存资料，文件入口才选择附件", async () => {
+  const a = await launch();
+  await manage(a);
+  await a.press("文字");
+  await writeNote(a, "评审记录", "不自动加入草稿");
+  const w = await saved(a);
+  const source = w.sources.find((s) => s.title === "评审记录")!;
+  expect(source.project).toBe("super");
+  expect(w.drafts["p:super"].sources).toEqual([]);
+  await manage(a);
+  await a.press("评审记录");
+  expect(a.shows("编辑来源")).toBe(true);
+  await a.press("关闭");
+  await a.press("文件");
+  await a.press("评审记录");
+  await a.press("完成 · 已选 1 项");
+  expect((await saved(a)).drafts["p:super"].sources).toEqual([source.id]);
+});
+
+test("在管理面板上传也不改草稿，附件入口可直接写入草稿", async () => {
+  const a = await launch();
+  a.onPick(() => [{ name: "log.txt", data: new TextEncoder().encode("昨日记录") }]);
+  await manage(a);
+  await a.press("上传");
+  const w = await saved(a);
+  expect(w.sources[0].title).toBe("log.txt");
+  expect(w.drafts["p:super"].sources).toEqual([]);
+  await a.press("添加附件");
+  await a.press("从资料空间选择");
+  await a.press("文字");
+  await writeNote(a, "问卷", "调查问题");
+  const next = await saved(a);
+  expect(next.drafts["p:super"].sources).toEqual([next.sources[0].id]);
+});
+
+test("添加来源从个人空间复制独立副本，原件和草稿不变，避免重复添加", async () => {
+  const a = await launch();
+  await a.press("聊天");
+  await a.press("添加附件");
+  await a.press("粘贴文字");
+  await writeNote(a, "个人笔记", "重要摘要");
+  const original = (await saved(a)).sources[0];
+  expect(original.project).toBe("");
+  await a.press("工作");
+  await a.press("项目来源");
+  await a.press("添加来源");
+  await a.press("从资料空间选择");
+  await a.press("个人笔记");
+  const w = await saved(a);
+  expect(w.sources[0].id).not.toBe(original.id);
+  expect(w.sources[0]).toMatchObject({ project: "super", body: original.body, title: original.title });
+  expect(w.sources[1]).toEqual(original);
+  expect(w.drafts["p:super"].sources).toEqual([]);
+  expect(w.drafts.new.sources).toEqual([original.id]);
+  await manage(a);
+  await a.press("从资料空间选择");
+  await a.press("label:个人笔记 >> nth=0");
+  expect(a.shows("项目中已有这份资料")).toBe(true);
+  expect((await saved(a)).sources).toHaveLength(w.sources.length);
+  await a.press("关闭");
+  await a.press("个人笔记");
+  await a.press("删除来源");
+  await a.press("确认删除这份本地资料");
+  await saved(a);
+  const b = await launch({ storage: a.storage() });
+  await b.press("聊天");
+  expect(b.shows("label:个人笔记")).toBe(true);
+});
+
+test("修改已引用资料后，现有草稿保持引用，失败恢复不自动带上新版", async () => {
+  const a = await launch();
+  await a.press("聊天");
+  await a.press("添加附件");
+  await a.press("粘贴文字");
+  await writeNote(a, "报告", "第一次报告");
+  await a.type("消息", "请核对");
+  await a.press("发送");
+  await a.waitFor("停止生成");
+  await a.press("停止生成");
+  await a.waitFor("恢复输入");
+  await a.press("工作");
+  await a.press("资料空间");
+  await a.press("报告");
+  await a.press("在当前消息中引用");
+  await a.press("资料空间");
+  await a.press("label:报告 >> nth=0");
+  await a.press("编辑来源");
+  await a.type("正文", "第二次报告");
+  await a.press("保存来源");
+  const w = await saved(a);
+  expect(w.sources[0].body).toContain("第二次报告");
+  expect(w.drafts["p:super"].sources).toEqual([w.sources[0].id]);
+  await a.press("请核对");
+  await a.press("恢复输入");
+  expect(a.value("消息")).toBe("请核对");
+  expect(a.shows("label:报告")).toBe(false);
+});
+
+test("运行期间归档和移动被拒绝时不跳转，停止后能归档和恢复", async () => {
+  const a = await launch();
+  await a.press("聊天");
+  await a.type("消息", "运行中");
+  await a.press("发送");
+  await a.waitFor("停止生成");
+  await a.press("聊天选项");
+  await a.press("归档聊天");
+  expect(a.shows("保存名称")).toBe(true);
+  await a.press("label:SuperAgent >> nth=0");
+  expect(a.shows("保存名称")).toBe(true);
+  await a.press("关闭");
+  await a.press("停止生成");
+  await a.waitFor("恢复输入");
+  await a.press("聊天选项");
+  await a.press("归档聊天");
+  const t = (await saved(a)).threads.find((t) => t.title === "运行中");
+  expect(t).toMatchObject({ project: "", archived: true });
+  const b = await launch({ storage: a.storage() });
+  await b.press("更多");
+  await b.press("已归档");
+  await b.press("运行中");
+  expect(b.shows("恢复输入")).toBe(true);
+});
+
+// 1x1 PNG. A file picker and pasted files pass through the same importer.
+const png = new Uint8Array([
+  137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0, 0, 0, 181,
+  28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5, 1, 1, 39, 24, 227, 102, 0, 0,
+  0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+]);
+
+test("文件名及 MIME 缺失或错误时从实际字节识别 PNG", async () => {
+  const a = await launch();
+  a.onPick(() => [
+    { name: "剪贴板", data: png },
+    { name: "图.jpg", type: "image/jpeg", data: png },
+    { name: "图.bin", type: "application/octet-stream", data: png },
+  ]);
+  await upload(a);
+  const w = await saved(a);
+  expect(w.drafts["p:super"].sources).toHaveLength(3);
+  for (const s of w.sources.slice(0, 3)) {
+    expect(s.kind).toBe("image");
+    expect(s.mime).toBe("image/png");
+    expect(s.body.startsWith("iVBORw0KGgo")).toBe(true);
+  }
+});
+
+test("图片内容不受支持时报告文件名，批量导入不留下部分记录", async () => {
+  const a = await launch();
+  a.onPick(() => [
+    { name: "good.txt", data: new TextEncoder().encode("正常") },
+    { name: "bad.png", type: "image/png", data: new TextEncoder().encode("bad") },
+  ]);
+  await upload(a);
+  expect(a.texts().join(" ")).toContain("bad.png 的图片格式无法识别");
+  await a.press("关闭");
+  await a.press("项目来源");
+  expect(a.shows("good.txt")).toBe(false);
+  expect(a.shows("bad.png")).toBe(false);
+});
+
+test("选择九个文件不会静默截断，多批附件也受每条八张图片限制", async () => {
+  const a = await launch();
+  const image = (i: number) => ({ name: "image" + i + ".png", type: "image/png", data: png });
+  a.onPick(() => Array.from({ length: 9 }, (_, i) => image(i)));
+  await upload(a);
+  expect(a.texts().join(" ")).toContain("一次最多选择 8 个文件");
+  await a.press("关闭");
+  a.onPick(() => Array.from({ length: 8 }, (_, i) => image(i)));
+  await upload(a);
+  expect((await saved(a)).drafts["p:super"].sources).toHaveLength(8);
+  a.onPick(() => [image(8)]);
+  await upload(a);
+  expect(a.texts().join(" ")).toContain("每条消息最多附带 8 张图片");
+  await a.press("关闭");
+  await manage(a);
+  await a.press("上传");
+  const w = await saved(a);
+  expect(w.sources.filter((s) => s.kind === "image")).toHaveLength(9);
+  await a.press("文件");
+  await a.press("image8.png");
+  expect(a.shows("完成 · 已选 8 项")).toBe(true);
+  expect(a.texts().join(" ")).toContain("每条消息最多附带 8 张图片");
+});
+
+test("真实会话列表为无标题会话显示本地日期和会话标识", async () => {
+  const key = "POST http://127.0.0.1:49168/api/";
+  const a = await launch({
+    network: {
+      [key + "info"]: { body: { version: "1", cwd: "/tmp/hist", instanceId: "demo", desktop: true } },
+      [key + "list"]: {
+        body: {
+          sessions: [
+            { sessionId: "a-01", title: "新聊天", updatedAt: "2026-05-23T15:35:00" },
+            { sessionId: "a-02", title: "", updatedAt: "无法解析" },
+          ],
+        },
+      },
+    },
+  });
+  await a.press("Peri 连接");
+  await a.type("桌面配对码", "temporary-test");
+  await a.press("连接本机 Peri");
+  await a.waitFor("消息");
+  await a.press("更多");
+  await a.press("Peri 会话");
+  const labels = a.texts().join(" ");
+  expect(labels).toContain("2026年5月23日 15:35 · a-01");
+  expect(labels).toContain("a-02");
+  expect(labels).not.toContain("NaN");
+});
+
+test("大文件、批次超额和错误编码均给出针对性提示，已有草稿保持不变", async () => {
+  const a = await launch();
+  await a.press("聊天");
+  await a.type("消息", "保留这份草稿");
+  const MiB = 1024 * 1024;
+  a.onPick(() => [{ name: "large.txt", data: new Uint8Array(MiB + 1) }]);
+  await upload(a);
+  expect(a.texts().join(" ")).toContain("large.txt 超过单文件 1 MiB 限额");
+  await a.press("关闭");
+  a.onPick(() =>
+    Array.from({ length: 3 }, (_, i) => ({ name: i + ".txt", data: new Uint8Array(768 * 1024) })),
+  );
+  await upload(a);
+  expect(a.texts().join(" ")).toContain("合计 2 MiB。请分批添加");
+  await a.press("关闭");
+  a.onPick(() => [{ name: "bad.txt", data: new Uint8Array([0xff, 0xfe, 0xff]) }]);
+  await upload(a);
+  expect(a.texts().join(" ")).toContain("bad.txt 无法读取");
+  await a.press("关闭");
+  const w = await saved(a);
+  expect(w.drafts.new.text).toBe("保留这份草稿");
+  expect(w.drafts.new.sources).toEqual([]);
+  expect(w.sources).toHaveLength(2);
+});
+
+test("移除项目仅删除项目草稿，个人草稿、会话草稿和资料重启后仍可用", async () => {
+  const a = await launch();
+  await a.press("聊天");
+  await a.type("消息", "个人草稿");
+  await a.press("工作");
+  await a.press("打开 Peri登录对接问题");
+  await a.type("消息", "会话草稿");
+  await a.press("添加附件");
+  await a.press("从资料空间选择");
+  await a.press("Native Shell");
+  await a.press("完成 · 已选 1 项");
+  await a.press("返回项目");
+  await a.press("项目选项");
+  await a.press("移除项目");
+  await a.press("确认移除项目");
+  const w = await saved(a);
+  expect(w.drafts["p:super"]).toBe(undefined);
+  expect(w.threads.some((t) => t.project === "super")).toBe(false);
+  expect(w.sources.some((s) => s.project === "super")).toBe(false);
+  const b = await launch({ storage: a.storage() });
+  expect(b.value("消息")).toBe("个人草稿");
+  await b.press("Peri登录对接问题");
+  expect(b.value("消息")).toBe("会话草稿");
+  expect(b.shows("label:Native Shell")).toBe(true);
+  await b.press("工作");
+  expect(b.shows("项目选项")).toBe(true);
+});
+
+test("移除聊天要先确认，只清理目标聊天和它的草稿", async () => {
+  const a = await open("../App.tsx", { width: 1365, height: 1022, clock: {} });
+  await a.press("Greeting response");
+  await a.type("消息", "保留到确认");
+  await a.press("聊天选项");
+  await a.press("从本机移除聊天");
+  await a.press("保留聊天");
+  await a.press("关闭");
+  expect(a.value("消息")).toBe("保留到确认");
+  await a.press("聊天选项");
+  await a.press("从本机移除聊天");
+  await a.press("确认移除本机记录");
+  await a.wait(350);
+  const raw = a.storage()["peri.nsh.demo.v1"];
+  expect(raw).not.toContain("保留到确认");
+  expect(raw).not.toContain("Greeting response");
+  expect(raw).toContain("Greeting exchange");
+  expect(raw).toContain("Native Shell");
+});

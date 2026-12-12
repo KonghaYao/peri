@@ -1,0 +1,92 @@
+import { cleanup, signal, View } from "nsh";
+import { Speech, type SpeechSession } from "nsh-extra";
+import { close, draft, edit } from "../store";
+import { Action, Explain, Field, Primary } from "./form";
+
+const errors: Record<string, string> = {
+  "not-allowed": "未获授权。请检查麦克风和语音识别权限。在 Windows 上还需开启联机语音识别。",
+  "no-speech": "没有听到声音，请重试。",
+  "audio-capture": "麦克风未连接或正被占用。",
+  "language-not-supported": "系统暂不支持普通话听写，请检查语言包。",
+  network: "语音识别服务连接失败，请检查网络。",
+  unavailable: "系统语音识别暂不可用，可直接输入文字。",
+};
+
+export function Voice() {
+  const ready = signal(false), error = signal("");
+  const value = signal(""), partial = signal("");
+  const phase = signal<"idle"|"starting"|"listening"|"stopping">("idle");
+  let current: SpeechSession | undefined;
+  let closed = false;
+
+  // Availability does not ask for microphone access. Only a press starts listening.
+  void Speech.available().then(available => {
+    if (closed) return;
+    ready.set(available);
+    if (!available) error.set(errors.unavailable);
+  }).catch(reason => { if (!closed) error.set(String(reason)); });
+
+  function cancel() {
+    const old = current;
+    current = undefined;
+    old?.abort();
+    partial.set("");
+    phase.set("idle");
+  }
+  cleanup(() => { closed = true; cancel(); });
+
+  function start() {
+    if (!ready() || current || closed) return;
+    error.set("");
+    try {
+      const session = Speech.start({ lang: "zh-CN", interim: true });
+      current = session;
+      phase.set("starting");
+      session.on("start", () => {
+        if (session === current && phase() === "starting") phase.set("listening");
+      });
+      session.on("result", result => {
+        if (session === current) partial.set(result.text);
+      });
+      session.on("end", end => {
+        if (session !== current) return;
+        current = undefined;
+        // Results are cumulative. Append once, preserving any earlier edits.
+        if (end.error) error.set(errors[end.error] || "听写未完成 · " + end.error);
+        else value.update(previous => previous + end.text);
+        partial.set("");
+        phase.set("idle");
+      });
+    } catch (reason) {
+      cancel();
+      error.set(String(reason));
+    }
+  }
+  function stop() {
+    if (!current || phase() !== "listening") return;
+    phase.set("stopping");
+    current.stop();
+  }
+  function insert() {
+    if (current || !value().trim()) return;
+    edit({text: draft().text + value()});
+    close();
+  }
+
+  return <View>
+    <Explain>点击开始后才使用麦克风。系统可能将音频发给语音识别服务。确认后只插入草稿。</Explain>
+    <If when={error()}><Explain>{error()}</Explain></If>
+    <If when={phase() === "idle"} else={
+      <View>
+        <Explain>{partial() || (phase() === "starting" ? "正在请求听写权限…" : "请说话…")}</Explain>
+        <Action label={phase() === "stopping" ? "正在完成听写…" : phase() === "starting" ? "等待授权" : "停止听写"}
+          disabled={phase() !== "listening"} icon="square" on={stop}/>
+        <Action label="取消本段" on={cancel}/>
+      </View>
+    }>
+      <If when={ready()}><Action label="开始中文听写" icon="mic" on={start}/></If>
+      <Field label="听写结果" multiline value={value()} set={value.set} placeholder="在这里确认文字"/>
+      <Primary label="插入草稿" disabled={!value().trim()} on={insert}/>
+    </If>
+  </View>
+}

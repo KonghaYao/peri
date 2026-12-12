@@ -1,0 +1,14 @@
+{
+  "name": "peri-nsh",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "check": "nsh check",
+    "build": "nsh package --target web",
+    "desktop": "nsh run",
+    "start": "node bridge/server.mjs",
+    "test": "nsh test && node --test --test-concurrency=1 tests/*.test.mjs"
+  }
+}

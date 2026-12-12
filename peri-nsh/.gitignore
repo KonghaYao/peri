@@ -1,0 +1,5 @@
+target/
+out-linux/
+__pycache__/
+!tests/browser.py
+!tests/browser_local.py
