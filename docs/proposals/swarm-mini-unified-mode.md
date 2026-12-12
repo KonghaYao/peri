@@ -1,5 +1,7 @@
 # Mini 单机统一运行模式实施方案
 
+> 引用基线：origin/main `b644c5155`（#765 合入前）。main 已前进到 `96ac607e9`，合并本提案前需 rebase 并刷新行号。
+
 > 状态：提案，待裁决。日期：2026-12-13。
 > 范围：`peri-swarm` 的 Mini 部署形态、`deploy/peri-swarm-mini/`、mise 编排、能力 profile、PostgreSQL 与 Sandbox 依赖、验收口径。
 > 交付边界：本提案 PR 只新增 `docs/proposals/` 下的提案与审计整理，不修改代码、不修改现有权威文档、不实现功能。文中标「设计判断」的结论没有直接代码证据，需要裁决或后续运行时验证。
