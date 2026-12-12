@@ -1,9 +1,7 @@
 //! 有界准入：唯一键洪峰、FIFO、等待者放弃、控制命令旁路。
 //!
-//! 前四条直接驱动 [`LocalAdmission`]（不涉及 ACP）；后三条把池子灌满后走真实的
-//! 目录与执行者入口，证明饱和错误含 `reason`、不落身份行也不建宿主，且控制命令
-//! 不受满许可影响。最后一条把初始化任务卡在存储读取上，证明名额随任务而不是
-//! 调用栈存活。
+//! 直接驱动准入池，控制排队、释放和轮询顺序。通过目录与执行者入口检查
+//! 过载拒绝、控制命令旁路、初始化取消和名额释放。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -56,27 +54,55 @@ async fn grant_task(
     let _ = granted.send(permit);
 }
 
-#[tokio::test]
-async fn queued_same_key_can_join_before_the_first_waiter_repolls() {
-    let pool = admission(1, 2, 5_000);
+#[tokio::test(start_paused = true)]
+async fn queued_same_key_can_join_after_waking_before_the_head() {
+    let pool = admission(1, 1, 5_000);
     let held = pool.acquire("other").await.expect("occupy the only slot");
     let head = pool.acquire("same");
     let follower = pool.acquire("same");
     tokio::pin!(head, follower);
     assert!(futures::poll!(&mut head).is_pending());
     assert!(futures::poll!(&mut follower).is_pending());
+    assert_eq!(pool.stats(), (1, 1), "one queue position for both callers");
     drop(held);
-    // Force the follower to observe the shared grant before the first waiter.
+    // A grant reserves the entire key. Poll the follower first and leave the
+    // head unpolled until its sibling has acquired a share of the same slot.
     let joined = tokio::time::timeout(Duration::from_secs(1), follower)
         .await
-        .expect("join before the leader releases its slot")
+        .expect("follower must not depend on polling the head")
         .expect("same key admitted");
-    let leader = head.await.expect("first waiter admitted");
+    let leader = head.await.expect("head admitted");
     assert_eq!(pool.stats(), (1, 0));
     drop(leader);
     assert_eq!(pool.stats(), (1, 0));
     drop(joined);
     assert_eq!(pool.stats(), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_joiner_does_not_pin_the_slot_after_shared_initialization_finishes() {
+    let (directory, _) = directory(LocalOptions {
+        max_initializing: 1,
+        max_init_waiters: 0,
+        ..LocalOptions::default()
+    });
+    let id = key("agent-joined");
+    let executor = directory.executor(&id);
+    let leader = executor.ensure_live(&id);
+    let joiner = executor.ensure_live(&id);
+    tokio::pin!(leader, joiner);
+    // Enter both calls before the spawned initialization gets its first poll.
+    assert!(futures::poll!(&mut leader).is_pending());
+    assert!(futures::poll!(&mut joiner).is_pending());
+    assert_eq!(directory.admission().stats(), (1, 0));
+    assert!(!leader.await.expect("no stored session"));
+    // A parked HTTP caller may not poll its result for an arbitrary time.
+    assert_eq!(directory.admission().stats(), (0, 0));
+    let other = directory.admission().acquire("other").await.unwrap();
+    assert!(!joiner.await.expect("same initialization result"));
+    assert_eq!(directory.admission().stats(), (1, 0));
+    drop(other);
+    assert_eq!(directory.admission().stats(), (0, 0));
 }
 
 #[tokio::test]

@@ -1,31 +1,33 @@
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  TIMEOUT_MS, CONTRACT_HEADERS, check, recordDifference, isGapFrame, assertNoRawGap,
-  rawFrameSample, stubStats, summarizeItems, isOfficialEvent, isItemFrame, isTurnFrame,
-  isSessionFrame, isHeartbeat, countFrames, officialTypes, findOfficial, officialIndex,
-  officialEventTurnId, eventBelongsToTurn, turnTerminalReached, itemText, collectStream,
-  waitForSession, assertTurnStartOrder, assertTurnIdentity, assertTerminalTurnIds,
-  assertAssistantFinal,
-} from './checks.mjs';
+  TIMEOUT_MS, CONTRACT_HEADERS, isGapFrame, rawFrameSample, stubStats, summarizeItems,
+  isOfficialEvent, isItemFrame, isTurnFrame, isSessionFrame, isHeartbeat, countFrames,
+  officialTypes, findOfficial, officialIndex, officialEventTurnId, eventBelongsToTurn,
+  turnTerminalReached, itemText, collectStream, waitForSession,
+} from '../sdk_session_events.mjs';
+import {
+  check, recordDifference, assertNoRawGap, assertTurnStartOrder, assertTurnIdentity,
+  assertTerminalTurnIds, assertAssistantFinal,
+} from '../sdk_session_checks.mjs';
 
 export async function checkContinuation({
   summary, client, continuingClient, createdSessionId, verificationCode,
   followUp, fetched, initialStats, initialTurn,
 }) {
   const sessionEvents = continuingClient.beta.agents.sessions.events;
-  const streamStarted = Date.now();
+  const streamStarted = performance.now();
   const inputId = crypto.randomUUID();
   const expectedFollowUpTurnId = `turn_input_${inputId}`;
   const stream = await sessionEvents.stream(createdSessionId, { headers: CONTRACT_HEADERS });
-  const streamOpenedAt = Date.now();
+  const streamOpenedAt = performance.now();
   summary.timings.sseOpenMs = streamOpenedAt - streamStarted;
   const followUpReader = collectStream(
     stream,
     (event) => turnTerminalReached(event, expectedFollowUpTurnId),
     TIMEOUT_MS,
   );
-  const postStarted = Date.now();
+  const postStarted = performance.now();
   summary.timings.ssePostGapMs = postStarted - streamOpenedAt;
   const submitFollowUp = () => sessionEvents.create(
     createdSessionId,
@@ -41,7 +43,7 @@ export async function checkContinuation({
   const acceptedResponse = await submitFollowUp();
   check('SDK events.create returned HTTP 202', acceptedResponse.status === 202, acceptedResponse.status);
   const accepted = await acceptedResponse.json();
-  summary.timings.eventsPostMs = Date.now() - postStarted;
+  summary.timings.eventsPostMs = performance.now() - postStarted;
   summary.accepted = accepted;
   check('events POST accepted the input', accepted?.accepted === true, accepted);
   check('events POST echoes the input id', accepted?.inputId === inputId, accepted);
@@ -66,7 +68,7 @@ export async function checkContinuation({
         .filter((turnId) => turnId !== null && turnId !== expectedFollowUpTurnId),
     ),
   ];
-  summary.timings.sseMs = Date.now() - streamStarted;
+  summary.timings.sseMs = performance.now() - streamStarted;
   summary.followUpStream = {
     rawEventCount: followUpRun.events.length,
     rawEventTypes: countFrames(followUpRun.events),

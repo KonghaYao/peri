@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import {
-  TIMEOUT_MS, CONTRACT_HEADERS, check, recordDifference, assertNoRawGap, rawFrameSample,
-  stubStats, isTurnFrame, frameLabel, countFrames, officialTypes, findOfficial,
-  officialIndex, officialEventTurnId, eventBelongsToTurn, turnTerminalReached,
-  collectStream, waitForCondition, waitForSession, assertTerminalTurnIds,
-} from './checks.mjs';
+  TIMEOUT_MS, CONTRACT_HEADERS, rawFrameSample, sleep, stubStats, isTurnFrame,
+  frameLabel, countFrames, officialTypes, findOfficial, officialIndex, officialEventTurnId,
+  eventBelongsToTurn, turnTerminalReached, collectStream, waitForCondition, waitForSession,
+} from '../sdk_session_events.mjs';
+import {
+  check, recordDifference, assertNoRawGap, assertTerminalTurnIds,
+} from '../sdk_session_checks.mjs';
 
 export async function checkCancellation({
   summary, client, sessionEvents, createdSessionId, createTurnId, followUpTurnId, afterFollowUp,
