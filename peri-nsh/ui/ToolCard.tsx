@@ -220,7 +220,7 @@ export function ToolCard(p: { tool: () => ToolEntry; planVisible?: boolean }) {
   return (
     <View style={{
       gap: 7, paddingHorizontal: 11, paddingVertical: 7, borderRadius: 11, borderWidth: 1,
-      backgroundColor: failed() ? "#FFF9F7" : "#FBFCFA", borderColor: failed() ? "#F1D6CF" : line,
+      backgroundColor: failed() ? "#FFF9F7" : rail, borderColor: failed() ? "#F1D6CF" : line,
     }}>
       <View role="button" accessibilityLabel={"工具 " + displayName(tool().name) + " · " + state()}
         class={hover} onPress={() => open.update((value) => !value)}

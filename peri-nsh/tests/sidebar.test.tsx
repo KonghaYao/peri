@@ -100,3 +100,24 @@ test("Escape 撤销拖动预览，松开鼠标不会继续提交", async () => {
   await a.drop();
   expect(bounds(a, "工作台侧栏").width).toBe(width);
 });
+
+test("侧栏最窄时仍能折叠项目、打开会话并从同一项目新建聊天", async () => {
+  const a = await openWeb({ ...setup(), width: 840, height: 660 });
+  await a.drag("调整侧栏宽度", { x: -160 });
+  const rail = bounds(a, "工作台侧栏");
+  expect(rail.width).toBe(224);
+  expect(a.shows("text:Ki")).toBe(true);
+  await a.press("折叠 研发");
+  expect(a.shows("label:需求记录")).toBe(false);
+  await a.press("展开 研发");
+  await a.press("label:需求记录");
+  await a.waitFor("分享聊天");
+  for (const name of ["更多", "搜索会话", "收起侧栏", "会话工具", "资料空间", "新建项目", "连接设置", "个人设置"]) {
+    const item = bounds(a, name);
+    expect(item.clipped).toBe(false);
+    expect(item.x + item.width <= rail.x + rail.width).toBe(true);
+  }
+  await a.press("新建会话");
+  expect(a.shows("分享聊天")).toBe(false);
+  expect(a.shows("打开 需求记录")).toBe(true);
+});

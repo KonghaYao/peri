@@ -18,10 +18,10 @@ function Action(p: { title: string; icon: Glyph; click: () => void; disabled?: b
       disabled={p.disabled}
       onPress={p.click}
       class={p.disabled ? "" : hover}
-      style={{ ...row, borderRadius: 7, height: 34, gap: 9, paddingHorizontal: 9, opacity: p.disabled ? 0.4 : 1 }}
+      style={{ ...row, borderRadius: 7, height: 38, gap: 9, paddingHorizontal: 9, opacity: p.disabled ? 0.4 : 1 }}
     >
       <Icon name={p.icon} size={15} color={gray} />
-      <Text style={{ fontSize: 13, flex: 1, numberOfLines: 1, color: ink }}>{p.title}</Text>
+      <Text style={{ fontSize: 14, flex: 1, numberOfLines: 1, color: ink }}>{p.title}</Text>
     </View>
   );
 }
@@ -49,7 +49,7 @@ export function SidebarMenu(p: {
       accessibilityLabel={"移动 " + p.item.title}
       style={{
         width: 206, padding: 5, borderRadius: 12, borderWidth: 1, borderColor: line,
-        backgroundColor: paper, boxShadow: "0px 6px 22px #1C32231A",
+        backgroundColor: paper, boxShadow: "0px 6px 22px #0000001A",
       }}
     >
       <Action title="上移" icon="arrow-up" disabled={!adjacent(p.item, -1)} click={() => shift(-1)} />

@@ -78,8 +78,8 @@ test("流式思考、待办、用量及代码块在回复收尾后仍可核对",
   expect(a.clipboard()).toBe(text);
 });
 
-test("当前聊天查找可定位已折叠的早期历史", async () => {
-  const messages = Array.from({ length: 50 }, (_, i) => ({
+test("当前聊天查找可定位尚未挂载的早期历史", async () => {
+  const messages = Array.from({ length: 100 }, (_, i) => ({
     role: i % 2 ? "assistant" : "user", text: "构建任务 " + (i + 1),
   }));
   const a = await openWeb({
@@ -88,7 +88,7 @@ test("当前聊天查找可定位已折叠的早期历史", async () => {
     }),
   });
   await a.press("打开 架构审查报告");
-  await a.waitFor("构建任务 50");
+  await a.waitFor("构建任务 100");
   expect(a.shows("text:构建任务 25")).toBe(false);
   await a.keyboard.press("mod+f");
   await a.type("查找聊天内容", "任务 25");
@@ -98,7 +98,7 @@ test("当前聊天查找可定位已折叠的早期历史", async () => {
   expect(a.shows("查找聊天内容")).toBe(false);
   await a.press("回到底部");
   await a.wait(100);
-  expect(a.layout("text:构建任务 50")?.clipped).toBe(false);
+  expect(a.layout("text:构建任务 100")?.clipped).toBe(false);
 });
 
 test("生成时回车保留草稿，显式排队后取回不会覆盖后续编辑", async () => {

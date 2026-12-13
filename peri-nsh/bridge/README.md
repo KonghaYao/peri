@@ -65,7 +65,7 @@ unset PERI_SWARM_API_KEY PERI_NSH_MINI_URL
 | `/api/info` | 返回 `cwd`、`version`、`instanceId`、`desktop`、`dotSessionId`、`backend: "mini"` 和 `miniMode`。后者为 `managed`（含复用）或 `external`。 |
 | `/api/list` | 可传 `cursor`，列出当前工作目录分区内的会话。 |
 | `/api/prepare` | 新建可传 `title` 和 `model`，后者为至多 256 字节的提供方模型 ID。省略即用默认模型。恢复会话只传 `sessionId`。 |
-| `/api/load` | 传 `sessionId` 读取历史及活动回合。 |
+| `/api/load` | 传 `sessionId` 读取完整历史及活动回合。服务逐页请求 Mini，每页最多 500 项。多帧条目触发 `items_scan_limit` 时，在同一游标缩至 100 重试一次，后续沿用较小页。 |
 | `/api/dot` | 获取当前分区的 dot 会话。首次打开时创建，已有会话失效时重新创建并标记 `recovered`。 |
 | `/api/tools` | 传 `sessionId` 读取该会话的工具信息。 |
 | `/api/send` | 传 `turnId`、`sessionId` 和非空 `text`，返回 NDJSON。消息上限为 UTF-8 1 MiB。 |

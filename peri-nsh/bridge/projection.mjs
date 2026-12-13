@@ -148,7 +148,8 @@ export async function toolsFor(client, sessionId) {
 // already includes the submission and can also include later output.
 export async function turnCursor(client, sessionId, turnId, signal) {
   const expected = turnId.replace(/^turn_/, 'itim_')
-  for await (const page of client.pages(sessionId, 'items', signal)) {
+  for await (const page of client.pages(sessionId, 'items', signal, undefined, 'desc')) {
+    if (!Array.isArray(page.items)) throw protocolError()
     const row = page.items.find((item) => item.itemId === expected &&
       item.source?.agentId === 'root' && item.payload?.role === 'user')
     if (row && Number.isSafeInteger(row.seq) && row.seq > 0) return row.seq - 1

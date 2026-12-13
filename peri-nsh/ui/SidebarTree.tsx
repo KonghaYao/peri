@@ -9,6 +9,9 @@ import { adjacent, SidebarMenu } from "./SidebarMenu";
 import { sidebarDrag } from "./sidebarDrag";
 import { sidebarRows, type Insertion, type SidebarRow } from "./sidebarOrder";
 
+const foldWidth = () => compact() ? 44 : 36;
+const threadInset = () => 3 + foldWidth();
+
 function Row(p: {
   item: SidebarRow;
   drag: ReturnType<typeof sidebarDrag>;
@@ -25,7 +28,7 @@ function Row(p: {
   const target = () => project() && p.drag.target()?.project === p.item.id && p.drag.target()?.line === undefined;
   const selected = () => target() || active();
   const dragging = () => p.drag.source()?.key === p.item.key;
-  const controls = () => over() || focus() || compact() || menu() || active();
+  const controls = () => over() || focus() || compact() || menu();
   const move = (to: Insertion) => {
     menu.set(false);
     p.move(p.item, to);
@@ -42,16 +45,17 @@ function Row(p: {
       onMouseLeave={() => over.set(false)}
       onContextMenu={() => menu.set(true)}
       style={{
-        ...row, height: p.item.height, paddingLeft: project() ? 0 : 44, paddingRight: 3,
-        borderRadius: 8, opacity: dragging() ? 0.48 : 1,
-        backgroundColor: target() ? "#D2E9DC" : active() ? tint : over() ? "#EAEFE9" : undefined,
+        ...row, height: p.item.height, paddingLeft: project() ? 3 : threadInset(), paddingRight: 3,
+        borderRadius: 9, opacity: dragging() ? 0.48 : 1,
+        backgroundColor: target() ? line : active() || over() ? tint : undefined,
       }}
     >
       <If when={project()}>
         <Btn
           name={(p.item.folded ? "展开 " : "折叠 ") + p.item.title}
-          icon={p.item.folded ? "chevron-right" : "chevron-down"}
-          width={24} height={28} size={13} color={muted}
+          icon={target() ? "folder-input" : controls() ? (p.item.folded ? "chevron-right" : "chevron-down")
+            : p.item.folded ? "folder" : "folder-open"}
+          width={foldWidth()} height={p.item.height} size={19} color={selected() ? ink : gray}
           click={p.fold}
         />
       </If>
@@ -61,7 +65,7 @@ function Row(p: {
         testID={project() ? "sidebar-project" : "sidebar-session"}
         accessibilityState={{ selected: active() }}
         accessibilityHint="拖动排序，或按 Alt 加上下方向键移动"
-        class="focus-visible:bg-[#D8EDE2]"
+        focusVisibleStyle={{ backgroundColor: line }}
         style={{ ...row, height: "100%", flex: 1, gap: 9, borderRadius: 6, cursor: dragging() ? "grabbing" : "grab" }}
         onPress={open}
         onFocus={() => focus.set(true)}
@@ -76,29 +80,15 @@ function Row(p: {
         onTouchMove={(e) => p.drag.track(e.pageX, e.pageY)}
         onPanEnd={p.drag.end}
       >
-        <If when={project()} else={
-          <View style={{ width: 17, alignItems: "center" }}>
-            <If when={running()} else={
-              <Icon
-                name={over() ? "grip-vertical" : "message-square"}
-                color={selected() ? accent : muted} size={14} stroke={over() ? 2.9 : 1.6}
-              />
-            }>
-              <View accessibilityLabel="生成中" style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: accent }} />
-            </If>
-          </View>
-        }>
-          <Icon
-            name={target() ? "folder-input" : p.item.folded ? "folder" : "folder-open"}
-            color={selected() ? accent : gray} size={17}
-          />
-        </If>
         <Text style={{
-          color: selected() ? accent : project() ? ink : gray, fontSize: project() ? 13.8 : 13,
-          fontWeight: project() || selected() ? 560 : 400, flex: 1, numberOfLines: 1,
+          color: selected() ? ink : gray, fontSize: 15,
+          fontWeight: selected() ? 540 : 400, flex: 1, numberOfLines: 1,
         }}>
           {p.item.title}
         </Text>
+        <If when={running()}>
+          <View accessibilityLabel="生成中" style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: accent }} />
+        </If>
       </View>
       <View
         ref={(v) => { anchor = v; }}
@@ -108,11 +98,11 @@ function Row(p: {
         onFocus={() => focus.set(true)}
         onBlur={() => focus.set(false)}
         class={hover}
-        style={{ ...row, justifyContent: "center", width: 28, height: 28, borderRadius: 6 }}
+        style={{ ...row, justifyContent: "center", width: compact() ? 44 : 30, height: compact() ? 44 : 30, borderRadius: 8 }}
       >
         <If when={controls()} else={
           <If when={project()}>
-            <Text style={{ fontSize: 11.5, color: muted }}>{p.item.count}</Text>
+            <Text style={{ fontSize: 12, color: muted }}>{p.item.count}</Text>
           </If>
         }>
           <Icon name="ellipsis" size={16} color={gray} />
@@ -135,7 +125,7 @@ function toggle(set: Set<string>, id: string) {
 export function SidebarTree() {
   const folded = signal(new Set<string>());
   const expanded = signal(new Set<string>());
-  const rows = computed(() => sidebarRows(allProjects(), sidebarThreads(), folded(), expanded()));
+  const rows = computed(() => sidebarRows(allProjects(), sidebarThreads(), folded(), expanded(), compact()));
   function move(item: SidebarRow, to: Insertion) {
     if (item.kind === "project") {
       moveSidebarProject(item.id, to.before);
@@ -153,7 +143,7 @@ export function SidebarTree() {
       role="list"
       accessibilityLabel="项目和会话"
       style={{ flex: 1 }}
-      contentStyle={{ paddingHorizontal: 10, paddingBottom: 14 }}
+      contentStyle={{ paddingHorizontal: 8, paddingBottom: 14 }}
       onLayout={(e) => drag.layout(e.bounds)}
       onScroll={drag.scrolled}
     >
@@ -165,10 +155,10 @@ export function SidebarTree() {
                 role="button"
                 accessibilityLabel={entry().title}
                 onPress={() => expanded.update((set) => toggle(set, entry().project))}
-                style={{ ...row, height: entry().height, paddingLeft: 69, borderRadius: 6 }}
+                style={{ ...row, height: entry().height, paddingLeft: threadInset(), borderRadius: 9 }}
                 class={hover}
               >
-                <Text style={{ fontSize: 12, color: muted }}>{entry().title}</Text>
+                <Text style={{ fontSize: 14, color: muted }}>{entry().title}</Text>
               </View>
             }>
               <Row
@@ -189,7 +179,7 @@ export function SidebarTree() {
             accessibilityLabel="插入位置"
             testID="sidebar-insertion"
             style={{
-              position: "absolute", pointerEvents: "none", left: drag.source()?.kind === "thread" ? 44 : 0,
+              position: "absolute", pointerEvents: "none", left: drag.source()?.kind === "thread" ? threadInset() : 0,
               right: 3, top: Math.max(0, (drag.target()?.line ?? 0) - 1), height: 2,
               borderRadius: 1, backgroundColor: accent,
             }}

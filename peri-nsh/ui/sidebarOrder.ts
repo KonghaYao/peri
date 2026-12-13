@@ -26,7 +26,9 @@ export function sidebarRows(
   groups: Map<string, Thread[]>,
   folded: Set<string>,
   expanded: Set<string>,
+  compact: boolean,
 ) {
+  const height = compact ? 44 : 40;
   const rows: SidebarRow[] = [];
   let top = 0;
   const push = (item: Omit<SidebarRow, "top" | "key">) => {
@@ -38,7 +40,7 @@ export function sidebarRows(
     const threads = groups.get(id) ?? [];
     const closed = folded.has(id);
     push({
-      kind: "project", project: id, id, title, height: 38, folded: closed,
+      kind: "project", project: id, id, title, height, folded: closed,
       count: threads.length, next: projects[index + 1]?.id,
     });
     if (closed) continue;
@@ -46,13 +48,13 @@ export function sidebarRows(
     for (let i = 0; i < visible; i++) {
       const t = threads[i];
       push({
-        kind: "thread", id: t.id, title: t.title || "新会话", project: id, height: 34,
+        kind: "thread", id: t.id, title: t.title || "新会话", project: id, height,
         next: threads[i + 1]?.id,
       });
     }
     if (threads.length > 6) {
       push({
-        kind: "more", project: id, id, height: 30,
+        kind: "more", project: id, id, height,
         title: visible < threads.length ? "另有 " + (threads.length - visible) + " 个会话" : "收起列表",
       });
     }

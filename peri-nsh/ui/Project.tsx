@@ -104,8 +104,8 @@ function ProjectBody() {
   return (
     <View style={{ flex: 1 }}>
       <View style={{ ...row, gap: 9, paddingHorizontal: phone() ? 15 : 26, height: 62 }}>
-        <Icon name="folder" color={gray} size={18} />
-        <Text style={{ fontSize: 15, fontWeight: 550, color: ink, numberOfLines: 1, flex: 1 }}>
+        <Icon name="folder" color={ink} size={21} />
+        <Text style={{ fontSize: 16, fontWeight: 600, color: ink, numberOfLines: 1, flex: 1 }}>
           {project()?.title}
         </Text>
         <Btn name="管理项目来源" icon="files" label={phone() ? undefined : "来源"} color={gray} size={17} click={() => show("manage")} />
@@ -115,8 +115,7 @@ function ProjectBody() {
         <View style={{ ...maxWidth,
           paddingTop: Math.max(12, (windowSize().height - (populated() ? 560 : 434)) * (phone() ? 0.18 : 0.38)) }}>
           <View style={{ alignItems: "center", gap: 16, marginBottom: phone() ? 22 : 30 }}>
-            <Brand size={phone() ? 42 : 50} />
-            <Text style={{ color: ink, fontSize: phone() ? 24 : 30, fontWeight: 600, textAlign: "center" }}>
+            <Text style={{ color: ink, fontSize: phone() ? 24 : 30, fontWeight: 550, textAlign: "center" }}>
               今天想一起完成什么？
             </Text>
           </View>

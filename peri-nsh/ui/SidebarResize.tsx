@@ -1,6 +1,6 @@
 import { cleanup, createAnimatedValue, signal, View, windowSize } from "nsh";
 import { setSidebarWidth } from "../store";
-import { accent, tint } from "./controls";
+import { accent, line, tint } from "./controls";
 import { beginSidebarDrag, endSidebarDrag } from "./sidebarDrag";
 import { railWidth } from "./sidebarOrder";
 
@@ -55,7 +55,7 @@ export function SidebarResize(p: { width: number; preview: (width: number | unde
         cursor: "col-resize", justifyContent: "center", alignItems: "flex-end",
       }}
     >
-      <View style={{ height: dragging() ? "100%" : 32, width: 2, backgroundColor: dragging() ? accent : "#C9D1CB" }} />
+      <View style={{ height: dragging() ? "100%" : 32, width: 2, backgroundColor: dragging() ? accent : line }} />
     </View>
   );
 }

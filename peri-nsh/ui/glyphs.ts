@@ -1,5 +1,6 @@
 // Lucide 1.90.0, converted to NSH canvas paths. See LUCIDE-LICENSE.
 export const glyphs = {
+  "bolt": "M13 2 4 14h7l-1 8 10-13h-8Z",
   "terminal": "m4 5 7 7-7 7 M12 19h8",
   "chevron-up": "m6 15 6-6 6 6",
   "slash": "M22 2 2 22",

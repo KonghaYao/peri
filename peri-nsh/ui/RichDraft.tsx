@@ -16,7 +16,7 @@ export function RichDraft(p: {
 }) {
   const h = signal(0);
   const editing = signal(false);
-  const height = () => Math.min(p.home ? 204 : 164, Math.max(p.home && !phone() ? 74 : 48, h() + 2));
+  const height = () => Math.min(p.home ? 204 : 164, Math.max(p.home && !phone() ? 52 : 36, h() + 2));
   const link = () => {
     const text = draft().text;
     if (editing() || text.length > 1024) return "";
@@ -27,7 +27,7 @@ export function RichDraft(p: {
     p.focus(active);
   }
   return (
-    <View style={{ gap: 6, marginHorizontal: 6 }}>
+    <View style={{ gap: 6, marginHorizontal: 10 }}>
       <Input
         multiline
         value={draft().text}
@@ -35,7 +35,7 @@ export function RichDraft(p: {
         ref={(ref) => p.register(ref)}
         accessibilityLabel="消息"
         style={{
-          height: height(), fontSize: 15.5, color: ink, lineHeight: 24, padding: 0,
+          height: height(), fontSize: 16, color: ink, lineHeight: 25, padding: 0,
           textAlignVertical: "top", placeholderColor: muted,
         }}
         pasteMaxSize={1048576}
@@ -56,7 +56,7 @@ export function RichDraft(p: {
           style={{ ...row, gap: 5, paddingVertical: 4, alignSelf: "flex-start" }}
           onPress={() => void browse(link()).catch(fail)}>
           <Icon name="external-link" color={accent} size={13} />
-          <Text style={{ color: accent, fontSize: 12.5, flexShrink: 1, numberOfLines: 1 }}>{link()}</Text>
+          <Text style={{ color: accent, fontSize: 13, flexShrink: 1, numberOfLines: 1 }}>{link()}</Text>
         </View>
       </If>
     </View>

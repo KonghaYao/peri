@@ -69,12 +69,12 @@ export function Field(p: {
         masked={p.masked}
         onSubmit={() => p.submit?.()}
         multiline={p.multiline}
-        class="focus:border-[#176B55]"
+        class="focus:border-[#171717]"
         style={{
           color: ink,
           fontSize: 15,
           borderWidth: 1,
-          borderColor: "#CBD4CD",
+          borderColor: "#D1D1D1",
           borderRadius: 12,
           backgroundColor: rail,
           paddingHorizontal: 12,

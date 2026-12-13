@@ -6,13 +6,13 @@ import { ask, recover } from "../turn";
 import {
   fail, livePlan, liveStartedAt, liveThought, liveTools, liveUsage, panel, phone, status, streaming,
 } from "../store";
-import { Brand, Btn, Icon, accent, danger, gray, hover, ink, line, muted, rail, row, tint, warning } from "./controls";
+import { Btn, Icon, accent, danger, gray, hover, ink, line, muted, rail, row, warning } from "./controls";
 import { PlanRows, ToolCard } from "./ToolCard";
 import { focusDraft } from "./Composer";
 
 const mono = "Menlo, ui-monospace, monospace";
 const rich = (text: string) => /[\x60*_[\]#>|$~]|^(?:- |\d+[.)] )|https?:\/\//m.test(text);
-const body = { fontSize: 15.5, lineHeight: 26, color: ink };
+const body = { fontSize: 16, lineHeight: 27, color: ink };
 
 function MessageBody(p: { text: string; live?: boolean }) {
   return (
@@ -35,17 +35,17 @@ function MessageBody(p: { text: string; live?: boolean }) {
         ]}
         streamingCaret={p.live ? <Text style={{ color: accent }}>▍</Text> : undefined}
         styles={{
-          root: { ...body, gap: 11 },
+          root: { ...body, gap: 14 },
           paragraph: body,
           heading: { fontWeight: 600, color: ink, marginTop: 5 },
-          heading1: { fontSize: 22, lineHeight: 32 },
-          heading2: { fontSize: 19, lineHeight: 29 },
-          heading3: { fontSize: 17, lineHeight: 26 },
-          link: { color: accent },
-          blockquote: { borderLeftColor: "#A6C9BA", paddingLeft: 14, color: gray },
+          heading1: { fontSize: 24, lineHeight: 34 },
+          heading2: { fontSize: 21, lineHeight: 31 },
+          heading3: { fontSize: 18, lineHeight: 28 },
+          link: { color: "#245AA5" },
+          blockquote: { borderLeftColor: "#D1D1D1", paddingLeft: 14, color: gray },
           listMarker: { color: accent },
           tableHeaderCell: { backgroundColor: rail, color: ink, fontWeight: 550 },
-          codeBlock: { borderRadius: 11, borderColor: line, borderWidth: 1, backgroundColor: "#F6F8F5" },
+          codeBlock: { borderRadius: 11, borderColor: line, borderWidth: 1, backgroundColor: "#F7F7F7" },
           codeBlockHeader: { color: muted, fontSize: 12 },
           codeBlockCode: { fontSize: 13, lineHeight: 21, fontFamily: mono },
           code: { fontSize: 13.5, backgroundColor: rail, fontFamily: mono },
@@ -69,8 +69,12 @@ function Elapsed() {
   return <Text style={{ color: muted, fontSize: 12 }}>{text()}</Text>;
 }
 
-function Thought(p: { text: string; live: boolean }) {
+function Thought(p: { text: string; live: boolean; owner?: Message }) {
   const open = signal(false);
+  // Historical cells can change owners without leaving the view.
+  effect(() => {
+    if (p.owner) open.set(false);
+  });
   return (
     <View style={{ gap: 5, borderLeftWidth: 2, borderLeftColor: line, paddingLeft: 12 }}>
       <View class={hover} role="button" accessibilityLabel={open() ? "收起思考" : "查看思考"}
@@ -111,16 +115,14 @@ function Reply(p: { message: () => Message; live?: boolean; retry?: () => void }
   const state = () => ask() ? "等待你的确认" : status() || (m().text ? "正在回复" : "处理中");
   return (
     <View style={{ gap: 10 }}>
-      <View style={{ ...row, gap: 8 }}>
-        <Brand size={21} />
-        <Text style={{ color: ink, fontWeight: 600, fontSize: 14.5 }}>Peri</Text>
-        <If when={p.live}>
-          <Text style={{ fontSize: 13, color: accent, flexShrink: 1, numberOfLines: 2 }}>{state()}</Text>
+      <If when={p.live}>
+        <View style={{ ...row, gap: 8 }}>
+          <Text style={{ fontSize: 14, color: gray, flexShrink: 1, numberOfLines: 2 }}>{state()}</Text>
           <If when={liveStartedAt()}><Elapsed /></If>
-        </If>
-      </View>
+        </View>
+      </If>
       <If when={m().thought}>
-        <Thought text={m().thought ?? ""} live={!!p.live && !m().text && !ask()} />
+        <Thought owner={p.live ? undefined : m()} text={m().thought ?? ""} live={!!p.live && !m().text && !ask()} />
       </If>
       <If when={plan().length}>
         <View style={{ gap: 9, borderRadius: 10, borderWidth: 1, borderColor: line, padding: 12 }}>
@@ -134,7 +136,7 @@ function Reply(p: { message: () => Message; live?: boolean; retry?: () => void }
       </If>
       <If when={m().tools?.length}>
         <View style={{ gap: 6 }}>
-          <Each of={m().tools ?? []} key={(t) => t.id}>{(t) => <ToolCard tool={t} planVisible={!!plan().length} />}</Each>
+          <Each of={m().tools ?? []} key={(t) => p.live ? t.id : t}>{(t) => <ToolCard tool={t} planVisible={!!plan().length} />}</Each>
         </View>
       </If>
       <If when={m().text}>
@@ -178,8 +180,8 @@ export function ChatMessage(p: { message: () => Message; retry?: () => void }) {
     <If when={m().role === "user"} else={<Reply message={m} retry={p.retry} />}>
       <View style={{ alignItems: "flex-end", gap: 4 }}>
         <View style={{
-          backgroundColor: tint, paddingVertical: 11, paddingHorizontal: 16,
-          borderRadius: 18, borderBottomRightRadius: 6, maxWidth: phone() ? "93%" : "85%", gap: 5,
+          backgroundColor: "#F3F3F3", paddingVertical: 10, paddingHorizontal: 17,
+          borderRadius: 22, maxWidth: phone() ? "93%" : "78%", gap: 5,
         }}>
           <Each of={m().files ?? []}>
             {(file) => (

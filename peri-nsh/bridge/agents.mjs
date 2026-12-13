@@ -18,6 +18,7 @@ const errors = new Map([
 ])
 
 function failure(status, code) {
+  if (code === 'items_scan_limit') return new HttpError(502, '历史消息超出单页读取上限', 'ITEMS_SCAN_LIMIT')
   if (status === 404 && code === 'unknown_agent') return scopeError()
   if (status === 401) return new HttpError(502, 'Mini 鉴权失败，请检查服务端密钥')
   // Gateway/provider messages can contain connection details or user input.
@@ -129,12 +130,21 @@ export function createAgentClient({ cwd, baseUrl, apiKey, fetch: request = globa
     return { sessionId: row.id, ...(row.agent?.model && { model: row.agent.model }) }
   }
 
-  async function* pages(id, resource, signal, after) {
-    const query = new URLSearchParams({ order: 'asc', limit: '100' })
+  async function* pages(id, resource, signal, after, order = 'asc') {
+    // Mini caps both resources at 500. Older multi-frame items also have a
+    // separate raw-row budget. Reduce the page once at the same cursor.
+    const query = new URLSearchParams({ order, limit: '500' })
     const seen = new Set()
     for (;;) {
       if (after != null) query.set('after', String(after))
-      const page = await call(path(id) + '/' + resource + '?' + query, { signal })
+      let page
+      try {
+        page = await call(path(id) + '/' + resource + '?' + query, { signal })
+      } catch (error) {
+        if (resource !== 'items' || error.code !== 'ITEMS_SCAN_LIMIT' || query.get('limit') !== '500') throw error
+        query.set('limit', '100')
+        continue
+      }
       if (!Array.isArray(page?.data) || typeof page.has_more !== 'boolean') throw protocolError()
       if (resource === 'items' && page.logicalId !== id) throw protocolError()
       if (resource === 'turns' && page.data.some((turn) => turn.session_id !== id)) throw protocolError()

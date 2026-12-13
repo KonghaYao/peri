@@ -21,7 +21,7 @@ import {
 import { openHistorySession, openThread, refreshSessions } from "../history";
 import { discardProject, forgetThread, saveProject, updateThread, shared, copy } from "../actions";
 import { guarded } from "../api";
-import { Empty, ink, rail } from "./controls";
+import { Btn, Empty, ink, rail, row } from "./controls";
 import { Action, Explain, Field, Primary, Rule, Section } from "./form";
 export function Search() {
   const query = signal("");
@@ -204,6 +204,33 @@ export function Archive() {
     </View>
   );
 }
+// Bound layout work in the dialog. Copy, download and system sharing always
+// receive the entire snapshot, including the parts outside the current page.
+function SharePreview(p: { text: string }) {
+  const size = 2400;
+  const pages = Math.ceil(p.text.length / size);
+  const page = signal(0);
+  const boundary = (n: number) => {
+    const i = n * size;
+    const code = p.text.charCodeAt(i);
+    return code >= 0xdc00 && code <= 0xdfff ? i + 1 : i;
+  };
+  return (
+    <View style={{ backgroundColor: rail, margin: 8, padding: 15, borderRadius: 15, gap: 8 }}>
+      <If when={pages > 1}>
+        <View style={{ ...row, gap: 6 }}>
+          <Text style={{ flex: 1, color: ink, fontSize: 13 }}>{"预览 " + (page() + 1) + " / " + pages + " · 导出全文"}</Text>
+          <Btn name="上一页预览" icon="chevron-left" disabled={!page()} click={() => page.update((n) => n - 1)} />
+          <Btn name="下一页预览" icon="chevron-right" disabled={page() + 1 >= pages} click={() => page.update((n) => n + 1)} />
+        </View>
+      </If>
+      <Text style={{ fontSize: 13.5, lineHeight: 23, color: ink, userSelect: "text" }}>
+        {p.text.slice(boundary(page()), boundary(page() + 1))}
+      </Text>
+    </View>
+  );
+}
+
 export function Share() {
   const text = shared();
   type ShareHost = { navigator?: { share?: (data: { title: string; text: string }) => Promise<void> } };
@@ -228,9 +255,7 @@ export function Share() {
           : "将分享项目名称、未归档聊天的标题和来源名称及链接。"}
         请检查预览，确认不含敏感信息。
       </Explain>
-      <View style={{ backgroundColor: rail, margin: 8, padding: 15, borderRadius: 15 }}>
-        <Text style={{ fontSize: 13.5, lineHeight: 23, color: ink, userSelect: "text" }}>{text}</Text>
-      </View>
+      <SharePreview text={text} />
       <Primary label="复制 Markdown" on={() => void copy(text).catch(fail)} />
       <If when={typeof system?.share === "function"}>
         <Action label="系统分享" icon="upload" on={() => void shareSystem()} />

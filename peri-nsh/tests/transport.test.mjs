@@ -344,3 +344,52 @@ test('a terminal SSE frame racing the control receipt does not abort an accepted
   assert.deepEqual(await cancelled, { ok: true })
   await assert.rejects(turns.control('cancel', { turnId: 'run' }), { status: 409 })
 })
+
+test('history stays on the same cursor if multi-frame items exceed the raw page budget', async (t) => {
+  const { api, state, sessionId } = await setup(t)
+  const requests = []
+  state.items = (query) => {
+    const limit = query.get('limit')
+    const cursor = query.get('after')
+    requests.push([query.get('order'), limit, cursor])
+    if (!cursor) {
+      return page([user(state.turnId, 'before')], { logicalId: sessionId, nextCursor: 500, has_more: true })
+    }
+    if (limit === '500') return json({ error: { code: 'items_scan_limit' } }, 422)
+    return page([{ turn_id: state.turnId, role: 'assistant', type: 'message', content: [{ text: 'after' }] }],
+      { logicalId: sessionId })
+  }
+  const { messages } = await api.load(sessionId)
+  assert.deepEqual(messages.map(m => m.text), ['before', 'after'])
+  assert.deepEqual(requests, [['asc', '500', null], ['asc', '500', '500'], ['asc', '100', '500']])
+})
+
+test('a persistent scan limit fails after the single bounded retry', async (t) => {
+  const { api, state, sessionId } = await setup(t)
+  let count = 0
+  state.items = () => {
+    count++
+    return json({ error: { code: 'items_scan_limit' } }, 422)
+  }
+  await assert.rejects(api.load(sessionId), { code: 'ITEMS_SCAN_LIMIT' })
+  assert.equal(count, 2)
+})
+
+test('resume locates the durable user input from the newest page then reads the turn forwards', async (t) => {
+  const { api, state, send, sessionId } = await setup(t)
+  const calls = []
+  state.items = (query) => {
+    calls.push([query.get('order'), query.get('after')])
+    if (query.get('order') === 'desc') {
+      return page([user(state.turnId, 'go')], {
+        logicalId: sessionId, has_more: true, nextCursor: 11501,
+        items: [item('message', 'itim_input_' + state.token, { role: 'user' }, 11999).data],
+      })
+    }
+    return page([{ type: 'message', role: 'assistant', turn_id: state.turnId, content: [{ text: 'ok' }] }],
+      { logicalId: sessionId })
+  }
+  const response = await api.resume({ ...send, turnId: state.turnId })
+  assert.equal(response.text, 'ok')
+  assert.deepEqual(calls, [['desc', null], ['asc', '11998']])
+})
