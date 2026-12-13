@@ -2,10 +2,12 @@ import { expect, test } from "nsh/test";
 import {
   done,
   endpoint,
+  fixture,
   frame,
   network,
   openWeb,
   started,
+  storageOf,
   workspaceKey,
 } from "./helpers";
 
@@ -162,7 +164,10 @@ test("历史工具条目可回放，本地旧消息不再显示", async () => {
       },
     ],
   };
+  const w = fixture();
+  w.sessions["old"] = { project: "super" };
   const a = await openWeb({
+    storage: storageOf(w),
     network: network({
       ["POST " + endpoint + "list"]: { body: { sessions: [{ sessionId: "old", title: "旧会话" }] } },
       ["POST " + endpoint + "load"]: { body: history },

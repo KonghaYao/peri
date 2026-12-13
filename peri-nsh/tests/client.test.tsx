@@ -10,6 +10,7 @@ import {
   choices,
   done,
   endpoint,
+  fixture,
   frame,
   info,
   network,
@@ -172,6 +173,11 @@ test("模型", async () => {
 
 async function connected(send: StubResponse = answer, storage = storageOf(), extra: Fixtures = {}) {
   return openWeb({ storage, network: network({ ["POST " + endpoint + "send"]: send, ...extra }) });
+}
+function storageWith(...ids: string[]) {
+  const w = fixture();
+  for (const id of ids) w.sessions[id] = { project: "super" };
+  return storageOf(w);
 }
 
 test("同源 web 自动连接并进入真实工作区", async () => {
@@ -542,7 +548,7 @@ test("删除未发送的来源时同时取消引用", async () => {
 });
 
 test("历史会话直接恢复同一会话标识，不创建分支", async () => {
-  const a = await connected(answer, undefined, {
+  const a = await connected(answer, storageWith("original"), {
     ["POST " + endpoint + "list"]: { body: { sessions: [{ sessionId: "original", title: "旧会话" }] } },
     ["POST " + endpoint + "load"]: { body: { messages: [{ role: "user", text: "原始记录" }] } },
     ["POST " + endpoint + "prepare"]: { body: { ...choices, sessionId: "original" } },
@@ -564,7 +570,7 @@ test("历史会话直接恢复同一会话标识，不创建分支", async () =>
 });
 
 test("历史会话恢复失败时保留只读历史并显示错误", async () => {
-  const a = await connected(answer, undefined, {
+  const a = await connected(answer, storageWith("original"), {
     ["POST " + endpoint + "list"]: { body: { sessions: [{ sessionId: "original", title: "旧会话" }] } },
     ["POST " + endpoint + "load"]: { body: { messages: [{ role: "user", text: "原始记录" }] } },
     ["POST " + endpoint + "prepare"]: { status: 502, body: { error: "会话不存在或工作目录不匹配" } },
@@ -707,7 +713,7 @@ test("迟到的恢复失败不会打开分支弹窗或发送", async () => {
 });
 
 test("再次打开 Peri 会话以远端历史为准，本地只保留失败草稿", async () => {
-  const a = await connected({ status: 502, body: { error: "暂时不可用" } }, undefined, {
+  const a = await connected({ status: 502, body: { error: "暂时不可用" } }, storageWith("session-a"), {
     ["POST " + endpoint + "list"]: { body: { sessions: [{ sessionId: "session-a", title: "旧会话" }] } },
     ["POST " + endpoint + "load"]: { body: { messages: [{ role: "user", text: "原始记录" }] } },
   });

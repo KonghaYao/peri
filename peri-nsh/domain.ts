@@ -90,8 +90,15 @@ export type Options = { models: Choice[]; efforts: Choice[]; model: string; effo
 
 // Read-only projection of Peri's `mcp/list`; the host bounds every text field
 // and list. Values are displayed as received, including URLs and nulls.
-export type McpTool = { name: string; description?: string | null };
-export type McpResource = { uri: string; name?: string | null; description?: string | null };
+// `inputSchema`/`mimeType` 是向前兼容的可选字段：当前宿主投影不含它们，
+// 新宿主补上后界面无需再改类型。
+export type McpTool = { name: string; description?: string | null; inputSchema?: unknown };
+export type McpResource = {
+  uri: string;
+  name?: string | null;
+  description?: string | null;
+  mimeType?: string | null;
+};
 export type McpSubscriptions = {
   resources: string[];
   toolsListChanged?: boolean;
@@ -105,6 +112,7 @@ export type McpServer = {
   transport: string;
   connectionStatus: string;
   oauthStatus: string;
+  activeFlowId?: string | null;
   toolsCount: number;
   tools?: McpTool[];
   resourcesCount: number;

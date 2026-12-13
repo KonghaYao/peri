@@ -40,7 +40,7 @@ node bridge/server.mjs --cwd /absolute/path/to/project
 | `/api/dot` | 无参数。按当前工作目录读取或创建 dot 专用会话，返回 `{sessionId, recovered}`。首次调用新建并立即写入服务端配置；已有标识时以 `session/load` 附着。标识失效（`PERI_SCOPE` 或会话不存在）时新建并返回 `recovered: true`，旧 Peri 会话保留。并发请求共享同一次解析。 |
 | `/api/load` | 传 `sessionId` 只读获取历史。返回的 `attached` 表示是否已连接该会话。历史包含用户/助手文本与工具条目文本；不恢复图片二进制或内部推理。 |
 | `/api/plugins` | 准备会话后，传入 `sessionId` 获取仅用于本轮的插件选项。同一 ID 合并为一项。网页工作台已不再提供按轮选择入口，此端点保留给其他客户端。 |
-| `/api/mcp` | 传入当前活动会话的 `sessionId`，只读返回 Peri `mcp/list` 投影 `{servers: [...]}`。每项含 `name`、`transport`、`connectionStatus`、`oauthStatus`、`toolsCount`、`tools`、`resourcesCount`、`resources`、`subscriptions`、`version`、`connectedAt`、`protocolVersion`、`errorSummary`、`url`、`registry`、`control`。缺少会话或会话未在宿主中打开时返回 HTTP 409 与 `PERI_SESSION`，不会新建会话。`url` 可能包含凭据，只允许返回给界面，不得写入日志。 |
+| `/api/mcp` | 传入当前活动会话的 `sessionId`，只读返回 Peri `mcp/list` 投影 `{servers: [...]}`。每项含 `name`、`transport`、`connectionStatus`、`oauthStatus`、`activeFlowId`、`toolsCount`、`tools`、`resourcesCount`、`resources`、`subscriptions`、`version`、`connectedAt`、`protocolVersion`、`errorSummary`、`url`、`registry`、`control`。缺少会话或会话未在宿主中打开时返回 HTTP 409 与 `PERI_SESSION`，不会新建会话。`url` 可能包含凭据，只允许返回给界面，不得写入日志。 |
 | `/api/installations` | 必传 `sessionId`，获取当前会话可见的安装记录数组，分别列出各安装范围。 |
 | `/api/configurePlugin` | 必传 `sessionId`、`id`、`scope` 和布尔值 `enabled`。请求 Peri 写入该范围的开关，确认成功后返回 `{id, enabled, scope}`。 |
 | `/api/send` | 传入唯一 `turnId`、`text`，可带 `sessionId`、`model`、`effort`、`images`、`pluginIds`。返回 NDJSON 流。 |

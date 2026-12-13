@@ -61,7 +61,7 @@ export function discardProject() {
     drafts,
   });
   navigate(next);
-  tell("聊天归属和资料已保留为未分组");
+  tell("项目已移除，项目聊天不再显示，资料保留为未分组");
   flush();
 }
 export function updateThread(t: Thread, fields: Partial<Pick<Thread, "project" | "archived">>) {

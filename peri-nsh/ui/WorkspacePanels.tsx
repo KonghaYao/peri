@@ -5,7 +5,6 @@ import {
   busy,
   close,
   data,
-  dotSession,
   navigate,
   panel,
   project,
@@ -16,7 +15,6 @@ import {
   change,
   flush,
   fail,
-  remote,
   cursor,
   threads,
 } from "../store";
@@ -136,8 +134,8 @@ export function Delete() {
   return (
     <View>
       <Explain>
-        将移除「{project()?.title}」和项目说明及未发送的项目草稿。聊天和来源会保留为未分组，Peri
-        中的会话也会保留。
+        将移除「{project()?.title}」和项目说明及未发送的项目草稿。项目中的聊天不再显示，来源保留为未分组，Peri
+        中的会话仍保留。
       </Explain>
       <Primary label="确认移除项目" danger on={discardProject} />
     </View>
@@ -162,14 +160,6 @@ export function ThreadPanel() {
           />
         )}
       </Each>
-      <Action
-        icon="folder"
-        label="设为未归属"
-        selected={!t.project}
-        on={() => {
-          if (updateThread(t, { project: "" })) openThread(t.id);
-        }}
-      />
       <Rule />
       <Action
         label="归档聊天"
@@ -183,8 +173,7 @@ export function ThreadPanel() {
         else={<Action label="移除本地归属" danger icon="x" on={() => removing.set(true)} />}
       >
         <Explain>
-          将移除本机的「{t.title}」归属和它的未发送草稿。Peri 中的会话和消息会保留，之后可在
-          「未归属」中重新打开。
+          将移除本机的「{t.title}」归属和它的未发送草稿。Peri 中的会话和消息会保留。
         </Explain>
         <Primary label="确认移除本地归属" danger on={() => forgetThread(t.id)} />
         <Action label="保留归属" on={() => removing.set(false)} />
@@ -253,35 +242,34 @@ export function Share() {
     </View>
   );
 }
-function historyDetail(item: { sessionId: string; title: string; updatedAt?: string }) {
-  const d = new Date(item.updatedAt || "");
+function historyDetail(item: { sessionId: string; title: string; updated: number }) {
+  const d = new Date(item.updated);
   const pad = (n: number) => String(n).padStart(2, "0");
-  const local = Number.isFinite(d.getTime())
-    ? d.getFullYear() +
-      "年" +
-      (d.getMonth() + 1) +
-      "月" +
-      d.getDate() +
-      "日 " +
-      pad(d.getHours()) +
-      ":" +
-      pad(d.getMinutes())
-    : "";
+  const local =
+    item.updated > 0 && Number.isFinite(d.getTime())
+      ? d.getFullYear() +
+        "年" +
+        (d.getMonth() + 1) +
+        "月" +
+        d.getDate() +
+        "日 " +
+        pad(d.getHours()) +
+        ":" +
+        pad(d.getMinutes())
+      : "";
   const id = !item.title?.trim() || item.title === "新聊天" ? item.sessionId : "";
   return [local, id].filter(Boolean).join(" · ");
 }
 export function History() {
   const sync = () => void guarded(() => refreshSessions());
-  const unowned = (id: string) => !data().sessions[id]?.project;
-  // dot has its own entry in the sidebar; opening it here must not link it to a project.
-  const sessions = () => remote().filter((t) => !dotSession() || t.sessionId !== dotSession());
-  const detail = (item: { sessionId: string; title: string; updatedAt?: string }) =>
-    [historyDetail(item), unowned(item.sessionId) ? "未归属" : ""].filter(Boolean).join(" · ");
+  // The history picker shows the same owned set as every other list; dot has
+  // its own sidebar entry and must not be linked to a project here.
+  const sessions = () => threads().filter((t) => !t.dot);
   return (
     <View>
       <Action
         label="刷新 Peri 会话"
-        detail="会话列表来自 Peri；打开后按需读取历史，不写入本地。"
+        detail="仅显示已归属项目的 Peri 会话；打开后按需读取历史，不写入本地。"
         icon="refresh-cw"
         disabled={busy()}
         on={sync}
@@ -291,7 +279,7 @@ export function History() {
         {(t) => (
           <Action
             label={t().title?.trim() || "未命名会话"}
-            detail={detail(t())}
+            detail={historyDetail(t())}
             icon="square-pen"
             disabled={busy()}
             on={() => openHistorySession(t().sessionId)}
@@ -307,7 +295,7 @@ export function History() {
         />
       </If>
       <If when={!busy() && !sessions().length}>
-        <Empty icon="folder" title="没有远端会话" detail="从项目中新建聊天开始使用 Peri。" />
+        <Empty icon="folder" title="没有可显示的会话" detail="从项目中新建聊天开始使用 Peri。" />
       </If>
     </View>
   );

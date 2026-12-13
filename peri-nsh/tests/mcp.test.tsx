@@ -7,13 +7,25 @@ const server = {
   transport: "http",
   connectionStatus: "connected",
   oauthStatus: "authorized",
+  activeFlowId: "flow-1",
   toolsCount: 2,
   tools: [
-    { name: "search", description: "搜索仓库" },
+    {
+      name: "search",
+      description: "搜索仓库",
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "搜索关键词" },
+          limit: { type: "integer", description: "返回数量" },
+        },
+        required: ["query"],
+      },
+    },
     { name: "read", description: null },
   ],
   resourcesCount: 1,
-  resources: [{ uri: "repo://readme", name: "README", description: "项目说明" }],
+  resources: [{ uri: "repo://readme", name: "README", description: "项目说明", mimeType: "text/markdown" }],
   subscriptions: {
     resources: ["repo://readme"],
     toolsListChanged: true,
@@ -27,6 +39,7 @@ const server = {
   url: "https://user:pass@example.test/mcp?token=secret",
   registry: { registry: "https://registry.example", name: "github", version: "1.2.3" },
   control: { restart: true, stop: false, unavailableReason: "session_policy" },
+  extension: { label: "扩展字段", nested: { level: 2 }, tags: ["alpha", "beta"] },
   source: "plugin-source-marker",
 };
 
@@ -43,54 +56,118 @@ function mcp() {
   });
 }
 
-test("MCP 服务器列表完整展示宿主字段且只读", async () => {
+test("MCP 服务器列表结构化展示宿主字段且只读", async () => {
   const w = withSession();
   const a = await openWeb({ storage: storageOf(w), network: mcp() });
   await a.press("MCP 会话 >> nth=0");
   await a.press("MCP 服务器");
-  await a.waitFor("服务器 1");
+  await a.waitFor("github");
   expect(payload(a, "mcp")).toEqual({ sessionId: "session-a" });
   const text = a.texts().join(" ");
   for (const name of [
-    "name",
-    "transport",
-    "connectionStatus",
-    "oauthStatus",
-    "toolsCount",
-    "tools",
-    "resourcesCount",
-    "resources",
-    "subscriptions",
-    "version",
-    "connectedAt",
-    "protocolVersion",
-    "errorSummary",
-    "url",
-    "registry",
-    "control",
+    "版本",
+    "协议版本",
+    "连接时间",
+    "URL",
+    "上次错误",
+    "工具 · 2",
+    "资源 · 1",
+    "订阅",
+    "服务器控制（只读）",
+    "Registry",
   ])
     expect(text).toContain(name);
   for (const value of [
-    "github",
+    "已连接",
+    "已授权",
     "http",
-    "connected",
-    "authorized",
-    "搜索仓库",
-    "repo://readme",
-    "2026-12-12T00:00:00Z",
+    "1.2.3",
     "2026-07-28",
+    "2026-12-12T00:00:00Z",
     "上次连接失败",
     "https://user:pass@example.test/mcp?token=secret",
+    "search",
+    "搜索仓库",
+    "参数 · 2",
+    "query",
+    "string",
+    "必填",
+    "limit",
+    "integer",
+    "可选",
+    "搜索关键词",
+    "返回数量",
+    "repo://readme",
+    "README",
+    "text/markdown",
+    "资源更新",
+    "已订阅",
+    "未订阅",
+    "重启",
+    "可用",
+    "停止",
+    "不可用",
+    "当前会话策略禁止（session_policy）",
+    "github",
     "https://registry.example",
-    '"restart":true',
-    '"stop":false',
-    "session_policy",
   ])
     expect(text).toContain(value);
   expect(text).toContain("只读");
   expect(text).not.toContain("plugin-source-marker");
+  for (const raw of ['{"', '"restart":', '"tools":[', '"properties":', '"resources":'])
+    expect(text).not.toContain(raw);
+  await a.press("更多信息");
+  await a.waitFor("flow-1");
+  const detail = a.texts().join(" ");
+  expect(detail).toContain("flow-1");
+  expect(detail).toContain("扩展字段");
+  expect(detail).toContain("level");
+  expect(detail).toContain("alpha");
+  expect(detail).toContain("beta");
+  expect(detail).not.toContain('{"');
   expect(sent(a, "plugins")).toHaveLength(0);
   expect(sent(a, "installations")).toHaveLength(0);
+});
+
+test("MCP 服务器缺失可选数据时显示明确空状态", async () => {
+  const w = withSession();
+  const a = await openWeb({
+    storage: storageOf(w),
+    network: network({
+      ["POST " + endpoint + "list"]: { body: { sessions: [{ sessionId: "session-a", title: "MCP 会话" }] } },
+      ["POST " + endpoint + "mcp"]: {
+        body: {
+          servers: [
+            {
+              name: "local",
+              transport: "stdio",
+              connectionStatus: "disconnected",
+              oauthStatus: "none",
+              toolsCount: 0,
+              resourcesCount: 0,
+            },
+          ],
+        },
+      },
+    }),
+  });
+  await a.press("MCP 会话 >> nth=0");
+  await a.press("MCP 服务器");
+  await a.waitFor("local");
+  const text = a.texts().join(" ");
+  for (const value of [
+    "已断开",
+    "无需授权",
+    "stdio",
+    "尚未连接",
+    "未协商",
+    "未声明工具",
+    "未声明资源",
+    "未配置订阅",
+    "宿主未提供控制信息",
+    "未通过 Registry 安装",
+  ])
+    expect(text).toContain(value);
 });
 
 test("MCP 空列表显示明确空状态", async () => {
@@ -130,19 +207,21 @@ test("MCP 无会话时显示明确错误并可重试", async () => {
   expect(text).not.toContain("没有 MCP 服务器");
   expect(JSON.parse(sent(a, "mcp")[0].body ?? "null")).toEqual({});
   await a.press("重试");
-  await a.waitFor("服务器 1");
+  await a.waitFor("github");
   expect(calls).toBe(2);
   expect(a.texts().join(" ")).not.toContain("请先准备会话");
 });
 
-test("窄屏仍能打开 MCP 服务器列表并读到字段", async () => {
+test("窄屏仍能打开 MCP 服务器列表并读到结构化字段", async () => {
   const w = withSession();
   const a = await openWeb({ width: 390, height: 844, storage: storageOf(w), network: mcp() });
   await a.press("打开侧栏");
   await a.press("MCP 服务器");
-  await a.waitFor("服务器 1");
+  await a.waitFor("github");
   const text = a.texts().join(" ");
-  expect(text).toContain("control");
+  expect(text).toContain("工具 · 2");
+  expect(text).toContain("参数 · 2");
+  expect(text).toContain("服务器控制（只读）");
   expect(text).toContain("https://user:pass@example.test/mcp?token=secret");
 });
 

@@ -11,7 +11,6 @@ import {
   recents,
   show,
   toggleSide,
-  unassigned,
 } from "../store";
 import { openThread } from "../history";
 import { openDot } from "../dot";
@@ -119,13 +118,6 @@ export function Sidebar() {
         </Each>
         <If when={recents().length > counts()}>
           <Item title="查看更多" click={() => counts.update((n) => n + 20)} />
-        </If>
-        <If when={unassigned().length}>
-          <Heading title="未归属" />
-          <View style={{ height: 3 }} />
-          <Each of={unassigned().slice(0, counts())} key={(t) => t.id}>
-            {(t) => <Item title={t().title} selected={current() === t().id} click={() => openThread(t().id)} />}
-          </Each>
         </If>
         <Heading title="项目" add />
         <View style={{ height: 3 }} />

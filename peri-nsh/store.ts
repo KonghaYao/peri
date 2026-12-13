@@ -67,16 +67,26 @@ export const threads = computed(() => {
   const links = data().sessions;
   const states = histories();
   const dot = dotSession();
+  const projects = new Set(allProjects().map((p) => p.id));
+  // Local ownership is the only way a Peri session becomes visible. Unassigned
+  // sessions and links to removed projects are dropped here, before any list or
+  // selector derives from this projection; dot is owned by the bridge config.
+  const owned = (id: string) => {
+    const project = links[id]?.project;
+    return !!project && projects.has(project);
+  };
   const list: Thread[] = [];
   const seen = new Set<string>();
   for (const item of remote()) {
+    const isDot = item.sessionId === dot;
+    if (!isDot && !owned(item.sessionId)) continue;
     seen.add(item.sessionId);
     const state = states[item.sessionId];
     const link = links[item.sessionId];
     list.push({
       id: item.sessionId,
       sessionId: item.sessionId,
-      project: link?.project ?? "",
+      project: isDot ? "" : (link?.project ?? ""),
       archived: link?.archived,
       title: item.title,
       updated: Date.parse(item.updatedAt || "") || state?.updated || 0,
@@ -84,16 +94,18 @@ export const threads = computed(() => {
       loading: state?.loading,
       error: state?.error ?? "",
       pendingTasks: state?.pendingTasks,
-      dot: item.sessionId === dot,
+      dot: isDot,
     });
   }
   for (const [id, state] of Object.entries(states)) {
     if (seen.has(id)) continue;
+    const isDot = id === dot;
+    if (!isDot && !owned(id)) continue;
     const link = links[id];
     list.push({
       id,
       sessionId: id,
-      project: link?.project ?? "",
+      project: isDot ? "" : (link?.project ?? ""),
       archived: link?.archived,
       title: state.title || "新会话",
       updated: state.updated || 0,
@@ -101,7 +113,7 @@ export const threads = computed(() => {
       loading: state.loading,
       error: state.error ?? "",
       pendingTasks: state.pendingTasks,
-      dot: id === dot,
+      dot: isDot,
     });
   }
   // The dot session is reachable before its first history load.
@@ -127,11 +139,6 @@ export const thread = computed(() => threads().find((t) => t.id === current()));
 export const recents = computed(() =>
   threads()
     .filter((t) => !t.archived && !!t.project && !t.dot)
-    .sort((a, b) => b.updated - a.updated),
-);
-export const unassigned = computed(() =>
-  threads()
-    .filter((t) => !t.archived && !t.project && !t.dot)
     .sort((a, b) => b.updated - a.updated),
 );
 // Index sidebar previews once per thread list. Draft changes must not refilter the

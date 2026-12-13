@@ -4,10 +4,8 @@ import {
   close,
   current,
   cursor,
-  data,
   dotSession,
   histories,
-  linkSession,
   mergeHistory,
   navigate,
   remote,
@@ -68,20 +66,9 @@ export function openThread(id: string) {
   void loadHistory(id, true);
 }
 
-// Sessions are discovered through Peri. Choosing one only records local
-// ownership, then the conversation itself is read from `/api/load`.
+// Sessions are discovered through Peri. The picker only exposes sessions that
+// already have a valid project link, so opening one never records ownership.
 export function openHistorySession(id: string) {
-  const target = threads().find((t) => t.id === id);
-  if (!target) {
-    tell("找不到这个 Peri 会话");
-    return;
-  }
-  if (target.dot || dotSession() === id) {
-    openThread(id);
-    return;
-  }
-  const project = target.project || data().project || data().projects[0]?.id || "";
-  if (!target.project && project) linkSession(id, project);
   openThread(id);
 }
 

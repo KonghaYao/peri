@@ -122,7 +122,7 @@ test("运行期间归档和移动被拒绝时不跳转，停止后能归档和�
   await a.waitFor("停止生成");
   await a.press("聊天选项");
   await a.press("归档聊天");
-  expect(a.shows("设为未归属")).toBe(true);
+  expect(a.shows("移除本地归属")).toBe(true);
   await a.press("label:SuperAgent >> nth=0");
   expect(a.shows("移动聊天")).toBe(true);
   await a.press("关闭");
@@ -208,7 +208,11 @@ test("选择九个文件不会静默截断，多批附件也受每条八张图�
 });
 
 test("真实会话列表为无标题会话显示本地日期和会话标识", async () => {
+  const w = fixture();
+  w.sessions["a-01"] = { project: "super" };
+  w.sessions["a-02"] = { project: "super" };
   const a = await launch({
+    storage: storageOf(w),
     network: network({
       ["POST " + endpoint + "list"]: {
         body: {
@@ -252,7 +256,7 @@ test("大文件、批次超额和错误编码均给出针对性提示，已有�
   expect(w.sources).toHaveLength(2);
 });
 
-test("移除项目只删除项目草稿，聊天和资料保留为未分组", async () => {
+test("移除项目后聊天不再显示，资料保留为未分组", async () => {
   const a = await launch();
   await a.type("消息", "项目草稿");
   await a.press("打开 Peri登录对接问题");
@@ -274,9 +278,15 @@ test("移除项目只删除项目草稿，聊天和资料保留为未分组", as
   expect(w.sources.find((s) => s.title === "Native Shell")).toMatchObject({ project: "" });
   expect(w.drafts["t:" + sid].sources).toHaveLength(1);
   const b = await launch({ storage: a.storage() });
+  expect(b.shows("打开 Peri登录对接问题")).toBe(false);
   await b.press("资料空间");
   expect(b.shows("Native Shell")).toBe(true);
   expect((await saved(b)).sources.find((s) => s.title === "Native Shell")).toMatchObject({ project: "" });
+  await b.press("关闭");
+  await b.press("更多");
+  await b.press("Peri 会话");
+  expect(b.shows("Peri登录对接问题")).toBe(false);
+  expect(b.shows("未归属")).toBe(false);
 });
 
 test("移除本地归属要先确认，只清理归属和草稿", async () => {
@@ -299,4 +309,9 @@ test("移除本地归属要先确认，只清理归属和草稿", async () => {
   expect(w.sessions[sid]).toBe(undefined);
   expect(w.drafts["t:" + sid]).toBe(undefined);
   expect(raw).toContain("Native Shell");
+  expect(a.shows("Peri登录对接问题")).toBe(false);
+  await a.press("更多");
+  await a.press("Peri 会话");
+  expect(a.shows("Peri登录对接问题")).toBe(false);
+  expect(a.shows("未归属")).toBe(false);
 });
