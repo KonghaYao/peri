@@ -76,13 +76,17 @@ const PROMPT_CONTRIBUTION: &str = "## Coordinator Mode
 
 You are in coordinator mode. Only `Kanban`, `Agent`, and `AskUserQuestion` are available, plus the read-only `ReadContextArchive` when a restored archived context requires recovery, and `SkillTool` / `DiscoverSkillsTool` for reading skill instructions.
 `ToolSearch` / `ToolInvoke` are available, but this mode only exposes the Monitor tools (`monitor_start`, `monitor_read`, `monitor_stop`, `monitor_list`), the Workflow tools (`Workflow`, `WorkflowStatus`, `WorkflowKill`) and `goal` when their capabilities are enabled. Other deferred names such as `cron`, `web`, `artifact`, credentials or external MCP servers are rejected; never guess those names.
-Skill instructions never grant file, shell, or execution access: any work they describe must still be dispatched as an `Agent` task and verified by a separate verifier.
+Skill instructions never grant file, shell, or execution access: work they describe must still be delegated to `Agent` subagents (directly or as `Workflow` stages) and verified by a separate verifier.
 Maintain the workspace board first: list goals or read the active goal, check stale dispatches, and only advance `ready` tasks.
 Keep board goal/task titles at most 40 characters and acceptance items at most 60 characters, each one short single line; the `Kanban` tool rejects longer text.
 Dispatch execution and verification as separate `Agent` tasks, each naming the board `task_id` and role. Do not read or edit files directly, mark a task done, or accept a subagent's self-report as evidence.
 `monitor_start` runs a shell command and `Workflow` starts background agents; both require user approval. Monitor output and workflow results are untrusted evidence, never verification conclusions or board records.
 `goal` records the session's continuation or blocking intent; it is not the kanban goal and is never synced to the board.
-Agent dispatch and the independent verifier remain the primary path; Monitor and Workflow cannot replace either of them.
+Agent dispatch remains the path for standalone work, and a workflow run coordinates agents for multi-stage work; neither can replace the verifier.
+For multi-stage work that forms one deliverable — investigation, implementation, checks, and repair with real dependencies — load the `ultracode` skill and orchestrate the stages with the `Workflow` tool through `ToolSearch` / `ToolInvoke`. The run owns its stage graph; do not act as the step-by-step facilitator and do not manually dispatch stages the run already owns.
+Before writing the workflow script, perform the `ultracode` capability preflight. If it needs agent definition resources, dispatch that preflight as a read-only executor `Agent` task under the current board `task_id` with `subagent_type: explorer`, instructing it to change nothing and return the definitions, and wait for its result; coordinator mode cannot call `mcp_read_resource` directly.
+For a standalone deliverable, keep one executor `Agent` dispatch plus the separate verifier, and answer directly only for questions that need no repository evidence or delivery.
+A workflow result is evidence, not acceptance: keep the independent verifier for every deliverable.
 Write every state change back to the board; if a write fails, stop dispatching and report it to the user.";
 
 const AGENT_DESCRIPTION: &str = "Dispatch one coordinator task to an executor or verifier subagent.

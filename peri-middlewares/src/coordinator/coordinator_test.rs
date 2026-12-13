@@ -416,6 +416,40 @@ fn active_mode_keeps_whitelist_and_replaces_agent_description() {
         contribution.contains("never synced to the board"),
         "提示词必须声明会话 Goal 与看板 goal 不自动同步"
     );
+    assert!(
+        contribution.contains("ultracode") && contribution.contains("orchestrate the stages"),
+        "提示词必须声明流程化工作走 ultracode + Workflow 编排: {contribution}"
+    );
+    assert!(
+        contribution.contains("step-by-step facilitator"),
+        "提示词必须声明 coordinator 不逐段担任引导助理: {contribution}"
+    );
+    assert!(
+        contribution.contains("evidence, not acceptance"),
+        "提示词必须声明 workflow 结果仍需独立 verifier: {contribution}"
+    );
+    assert!(
+        contribution.contains("a workflow run coordinates agents")
+            && contribution.contains("neither can replace the verifier"),
+        "提示词必须声明 workflow 只编排 Agent、不能替代 verifier: {contribution}"
+    );
+    assert!(
+        contribution.contains("one executor `Agent` dispatch plus the separate verifier"),
+        "提示词必须声明单交付物是一次 executor 分派加独立 verifier: {contribution}"
+    );
+    assert!(
+        contribution.contains("read-only executor `Agent` task")
+            && contribution.contains("cannot call `mcp_read_resource` directly"),
+        "提示词必须声明 ultracode 预检使用只读 executor Agent 且不直接调用 mcp_read_resource: {contribution}"
+    );
+    assert!(
+        contribution.contains("directly or as `Workflow` stages"),
+        "提示词必须允许 skill 工作经 Workflow 阶段执行: {contribution}"
+    );
+    assert!(
+        contribution.contains("Agent dispatch remains the path for standalone work"),
+        "提示词必须区分 standalone Agent 与多阶段 Workflow: {contribution}"
+    );
 
     // 同一 turn 的后续 Reason 步复用本地视图：不得嵌套第二层包装。
     let wrapped = catalog.tools.read().get("Agent").cloned().unwrap();

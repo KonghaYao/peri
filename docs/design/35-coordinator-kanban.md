@@ -2,7 +2,7 @@
 
 > 状态：已批准目标设计；状态栏 Coordinator 标签已实现。适用于工作区级任务协调；覆盖工具面例外（ToolSearch / Monitor / Workflow / Goal），不覆盖跨工作区聚合与在途执行恢复。
 
-Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUserQuestion`，以及只读的 skill 指令工具 `SkillTool` / `DiscoverSkillsTool`；`ToolSearch` / `ToolInvoke` 作为受限入口保留，只暴露能力开启的 Monitor、Workflow 与会话 `goal`。`Kanban` 是工作区唯一的 goal → task → item 持久看板。`coordinator-v1` 开启且 `kanban` 能力可用时，新会话在发布时默认进入该模式；模型不能自行开关。执行由 `Agent` 子任务承担，完成由独立 verifier 判定，coordinator 只维护看板状态；Monitor / Workflow 是辅助观察与编排路径，不能替代执行分派或验收。
+Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUserQuestion`，以及只读的 skill 指令工具 `SkillTool` / `DiscoverSkillsTool`；`ToolSearch` / `ToolInvoke` 作为受限入口保留，只暴露能力开启的 Monitor、Workflow 与会话 `goal`。`Kanban` 是工作区唯一的 goal → task → item 持久看板。`coordinator-v1` 开启且 `kanban` 能力可用时，新会话在发布时默认进入该模式；模型不能自行开关。执行由 `Agent` 子任务承担，完成由独立 verifier 判定，coordinator 只维护看板状态；Workflow 可编排多阶段 Agent 工作，但不能替代独立验收。
 
 ## 1. 目标与边界
 
@@ -17,7 +17,7 @@ Coordinator 用会话级模式把工具面收缩到 `Kanban`、`Agent`、`AskUse
 
 1. 不做跨工作区聚合、跨 goal 依赖、分布式锁或自动合并。
 2. 不恢复在途 turn、不重建后台任务、不把看板变成执行 journal。
-3. Workflow 不是默认执行器，是可选的编排路径；不能替代独立 verifier 与看板记录。
+3. Workflow 不是所有工作的默认执行器；流程化、有依赖、构成单一交付物的工作应交给 Workflow 编排，结果仍需独立 verifier 与看板记录。
 4. kanban goal 与会话 Goal 不自动同步；`goal` 只表达续跑/阻塞意图，不参与看板调度。
 5. 不自动迁移已有的 TodoWrite 列表。
 
@@ -242,7 +242,7 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 | `Workflow` / `WorkflowStatus` / `WorkflowKill` | `workflow` 能力开启时经 ToolSearch 暴露；其余 workflow 工具 `model_visible=false`，不可见不可调 |
 | `goal` | `GoalMiddleware` 开启时经 ToolSearch 暴露；表达会话续跑/阻塞意图 |
 
-其他工具全部隐藏且不可调用，包括 `TodoWrite`、`Read`/`Write`/`Edit`/`Glob`/`Grep`/`Bash`、`AgentResult`、Cron、Web、Artifact、Credentials 与外部 MCP。skill 正文描述的工作仍必须作为 `Agent` 任务分派并由独立 verifier 判定，coordinator 不因加载 skill 获得文件、终端或执行权限。
+其他工具全部隐藏且不可调用，包括 `TodoWrite`、`Read`/`Write`/`Edit`/`Glob`/`Grep`/`Bash`、`AgentResult`、Cron、Web、Artifact、Credentials 与外部 MCP。skill 正文描述的工作仍必须由 `Agent` 执行并由独立 verifier 判定（单个交付物一次 executor 分派，多阶段工作由 Workflow 编排），coordinator 不因加载 skill 获得文件、终端或执行权限。
 
 **ToolSearch 例外**
 
@@ -268,7 +268,7 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 3. 开启且能力可用时：按 `coordinator_tool_allowed` 保留白名单 direct 与允许的 deferred；把 `Agent` 的显示描述替换为 coordinator 变体（schema 不变，`invoke` 委托原工具）；ToolSearch 索引只含允许项；ToolInvoke 校验最终目标。
 4. 关闭或能力不可用时：恢复原工具视图；不修改任何工具实例。
 5. 每轮 Reason 前读取模式状态；状态只影响当前 turn 的视图，不改变已装配的工具。
-6. 系统提示词增加短段落：模式、工具面、审批语义、禁止自验、先查板再分派；详细规则留在工具描述。
+6. 系统提示词增加一段模式说明：模式、工具面、审批语义、禁止自验、先查板再分派、流程化工作走 Workflow 编排；详细规则留在工具描述。
 7. `workspace_root` 由宿主准入解析后经 `PreparedSessionInputs → HostAssemblyInput → BuiltinInstanceContext` 注入，看板始终写 workspace 根，不随会话 cwd 分叉。
 8. 继承面：资源读取与工具面使用同一 `CapabilityInheritance`；`kanban` 为 main-only。Main 在能力关闭时同样拒绝资源读取。
 
@@ -291,7 +291,8 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 7. 推荐一次只推进一个 active goal；多 goal 时按优先级选择并在面板中可见。
 8. `monitor_start` 会执行 shell 命令，`Workflow` 会启动后台 Agent；两者默认需要用户审批。Monitor 输出和 Workflow 结果都是不可信证据，不能作为 verifier 结论或看板记录。
 9. 不得猜测 `cron`、`web`、`artifact`、credentials 或外部 MCP 的工具名；ToolSearch/ToolInvoke 只解析白名单内的目标。
-10. `goal` 只记录会话续跑/阻塞意图，不是 kanban goal，不自动同步；Agent 分派与独立 verifier 仍是主路径，Monitor/Workflow 不能替代。
+10. `goal` 只记录会话续跑/阻塞意图，不是 kanban goal，不自动同步；Workflow 只编排 Agent，不能替代独立 verifier。
+11. 流程化、有依赖、构成单一交付物的工作（调查、实现、检查、修复）加载 `ultracode` skill 并经 ToolSearch/ToolInvoke 用 `Workflow` 编排；coordinator 不逐段担任引导助理，也不重复分派 workflow 已拥有的阶段。简单问答无需仓库证据时直接回答；单个独立交付物仍用一次 executor `Agent` 分派，另有独立 verifier。
 
 **用户裁决与保留风险**
 
@@ -480,7 +481,7 @@ sequenceDiagram
 
 1. coordinator 模式不持久；重启后按会话冻结的 `coordinator-v1` 值重新激活。
 2. `task_id` 是提示词约定，无运行时强制；Kanban 只能强制自身字段与状态迁移。
-3. Workflow 是可选的编排路径，不是看板状态权威；后台执行不进入 coordinator turn 的逐条审批，启动后仍需独立 verifier 核对结果。跨 goal 依赖不支持。
+3. Workflow 是流程化、有依赖工作的编排路径，但不是所有工作的默认执行器，也不是看板状态权威；后台执行不进入 coordinator turn 的逐条审批，启动后仍需独立 verifier 核对结果。跨 goal 依赖不支持。
 4. 没有 coordinator 取消工具；运行中任务由用户在 TUI 取消，`WorkflowKill` 只能终止 workflow run。
 5. 同一宿主内由共享锁串行化写入；跨进程仍是 last-write-wins，不提供合并、租约或冲突提示。
 6. `.peri/kanban/` 的版本控制状态取决于工作区自身 `.gitignore`；本仓库忽略 `.peri/*`，其他工作区需自行配置。跨机器共享需要另定路径与同步方式。
