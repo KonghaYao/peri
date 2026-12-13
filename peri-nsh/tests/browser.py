@@ -4,7 +4,6 @@ import base64
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 from time import monotonic
 from playwright.sync_api import expect, sync_playwright
@@ -157,21 +156,18 @@ def check(browser, url, screens):
         initial = last("send")["sessionId"]
         shot("message")
         done("图片、文本和插件进入模型请求")
+        # prepare 强制 mode=bypass，Peri Bypass 不产生审批请求，工具直接执行。
         message("审批演练")
-        expect(btn("拒绝本次请求")).to_be_visible()
-        shot("permission")
-        click("拒绝本次请求")
-        expect(text("文件未写入")).to_be_visible()
+        expect(text("已在临时工作区写入")).to_be_visible()
+        shot("write")
         idle()
-        assert last("permission")["optionId"] is None
-        done("拒绝临时目录写入")
+        assert not any(method == "permission" for method, _ in requests)
+        done("bypass 直接写入临时目录，无审批弹窗")
         message("审批演练")
-        expect(btn("拒绝本次请求")).to_be_visible()
-        page.get_by_text(re.compile(r"^(Allow once|仅允许这一次|本次允许)$")).first.click()
         expect(text("已在临时工作区写入")).to_be_visible()
         idle()
-        assert last("permission")["optionId"] == "allow_once"
-        done("明确允许单次写入")
+        assert not any(method == "permission" for method, _ in requests)
+        done("再次 bypass 直接写入")
         message("停止演练")
         expect(text("可以随时停止")).to_be_visible()
         shot("stream")
@@ -195,17 +191,14 @@ def check(browser, url, screens):
         shot("history")
         click("关闭")
         click(first)
-        message("重回旧话题")
-        expect(btn("创建分支并继续")).to_be_visible()
-        shot("fork")
         assert last("send")["text"] == "第二个会话"
-        click("创建分支并继续")
+        message("重回旧话题")
         expect(text("第 7 次模型请求")).to_be_visible(timeout=15000)
         idle()
-        assert last("send")["sessionId"] != initial
-        assert last("prepare").get("allowFork") is True
+        assert last("send")["sessionId"] == initial
+        assert "allowFork" not in last("prepare")
         shot("resumed")
-        done("明确确认后创建历史分支并继承上下文")
+        done("直接恢复历史会话，标识不变")
         click("插件")
         expect(btn("sample")).to_be_visible()
         click("管理已安装插件")

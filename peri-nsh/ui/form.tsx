@@ -32,11 +32,11 @@ export function Action(p: {
     >
       <If when={p.icon}>{(name) => <Icon name={name()} color={p.danger ? "#b52b22" : ink} size={19} />}</If>
       <View style={{ flex: 1, gap: 4 }}>
-        <Text style={{ fontSize: 15.7, color: p.danger ? "#b52b22" : ink, lineHeight: 21, numberOfLines: 2 }}>
+        <Text style={{ fontSize: 14.7, color: p.danger ? "#b52b22" : ink, lineHeight: 21, numberOfLines: 2 }}>
           {p.label}
         </Text>
         <If when={p.detail}>
-          <Text style={{ fontSize: 13.5, lineHeight: 20, color: gray, numberOfLines: 3 }}>{p.detail}</Text>
+          <Text style={{ fontSize: 12.5, lineHeight: 20, color: gray, numberOfLines: 3 }}>{p.detail}</Text>
         </If>
       </View>
       <If when={p.selected}>
@@ -57,7 +57,7 @@ export function Field(p: {
 }) {
   return (
     <View style={{ marginHorizontal: 8, gap: 6, marginVertical: 5 }}>
-      <Text style={{ color: gray, fontSize: 13.5 }}>{p.label}</Text>
+      <Text style={{ color: gray, fontSize: 12.5 }}>{p.label}</Text>
       <Input
         accessibilityLabel={p.label}
         value={p.value}
@@ -71,7 +71,7 @@ export function Field(p: {
         class="focus:border-[#9a9a9a]"
         style={{
           color: ink,
-          fontSize: 16,
+          fontSize: 15,
           borderWidth: 1,
           borderColor: "#dddddd",
           borderRadius: 12,
@@ -107,7 +107,7 @@ export function Primary(p: { label: string; on: () => void; disabled?: boolean; 
 export function Section(p: { title: string }) {
   return (
     <Text
-      style={{ fontSize: 13, fontWeight: 500, color: muted, paddingLeft: 12, marginTop: 15, marginBottom: 5 }}
+      style={{ fontSize: 12, fontWeight: 500, color: muted, paddingLeft: 12, marginTop: 15, marginBottom: 5 }}
     >
       {p.title}
     </Text>
@@ -115,7 +115,7 @@ export function Section(p: { title: string }) {
 }
 export function Explain(p: { children: JSX.Element }) {
   return (
-    <Text style={{ fontSize: 14, lineHeight: 22, color: gray, marginVertical: 7, marginHorizontal: 10 }}>
+    <Text style={{ fontSize: 13, lineHeight: 22, color: gray, marginVertical: 7, marginHorizontal: 10 }}>
       {p.children}
     </Text>
   );

@@ -2,9 +2,7 @@ import { untracked, mount, View, Text, keymap } from "nsh";
 import { Window } from "nsh/desktop";
 import {
   observe,
-  openThread,
   activeThread,
-  data,
   collapsed,
   compact,
   drawer,
@@ -12,17 +10,20 @@ import {
   current,
   show,
   close,
-  work,
   start,
   ready,
   toast,
   storageError,
+  threads,
 } from "./store";
+import { openThread } from "./history";
 import { Btn, paper, row, fill, maxWidth, ink } from "./ui/controls";
 import { Sidebar, Topbar } from "./ui/Sidebar";
 import { Project } from "./ui/Project";
-import { Chat } from "./ui/Chat";
+import { ThreadView } from "./ui/Thread";
+import { Welcome } from "./ui/Welcome";
 import { Dialog, dismiss } from "./ui/Dialog";
+import { autoConnect, web } from "./api";
 import { ask, stop } from "./turn";
 function App() {
   untracked(() => {
@@ -31,6 +32,7 @@ function App() {
       storageError.set(String(e));
       show("storage");
     });
+    if (web) void autoConnect();
   });
   keymap.bind(
     "mod+k",
@@ -48,7 +50,9 @@ function App() {
             <Sidebar />
           </If>
           <View style={{ flex: 1, height: "100%" }}>
-            <Topbar />
+            <If when={collapsed() || compact()}>
+              <Topbar />
+            </If>
             <If when={activeThread() && activeThread() !== current()}>
               <View
                 style={{
@@ -61,15 +65,15 @@ function App() {
               >
                 <Btn
                   name="返回运行中的聊天"
-                  label={"生成中 · " + (data().threads.find((t) => t.id === activeThread())?.title || "Peri")}
+                  label={"生成中 · " + (threads().find((t) => t.id === activeThread())?.title || "Peri")}
                   click={() => openThread(activeThread())}
                   style={{ flex: 1 }}
                 />
                 <Btn name="停止生成" icon="square" size={15} click={stop} />
               </View>
             </If>
-            <If when={work() && !current()} else={<Chat />}>
-              <Project />
+            <If when={current()} else={<Project />}>
+              <ThreadView />
             </If>
           </View>
         </View>
@@ -83,14 +87,8 @@ function App() {
       <If when={panel() || ask()}>
         <Dialog />
       </If>
-      <If when={!ready() && !panel()}>
-        <View class="flex-1 items-center justify-center">
-          <Btn
-            name="查看本地数据"
-            label={storageError() ? "查看本地数据" : "正在打开工作区…"}
-            click={() => show("storage")}
-          />
-        </View>
+      <If when={!ready()}>
+        <Welcome />
       </If>
       <If when={!panel() && (toast() || storageError())}>
         <View
@@ -110,7 +108,7 @@ function App() {
             borderRadius: 14,
           }}
         >
-          <Text style={{ color: "white", fontSize: 14 }}>{toast() || storageError()}</Text>
+          <Text style={{ color: "white", fontSize: 13 }}>{toast() || storageError()}</Text>
         </View>
       </If>
     </View>

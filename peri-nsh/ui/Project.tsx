@@ -1,9 +1,30 @@
 import { Scroll, Text, View, signal } from "nsh";
 import { dateLabel, preview } from "../domain";
-import { adding, chats, openThread, phone, project, show, sourceId, sources, tab } from "../store";
-import { Btn, Empty, Icon, gray, hover, ink, line, maxWidth, muted, row } from "./controls";
+import { adding, chats, phone, project, show, sourceId, sources, tab } from "../store";
+import { openThread } from "../history";
+import { Btn, BypassBadge, Empty, Icon, gray, hover, ink, line, maxWidth, muted, row } from "./controls";
 import { Composer } from "./Composer";
 export function Project() {
+  return (
+    <If
+      when={project()}
+      else={
+        <View style={{ flex: 1, justifyContent: "center" }}>
+          <Empty
+            icon="folder"
+            title="还没有项目"
+            detail="新建项目后，聊天和资料都会归到项目中。"
+            label="新建项目"
+            click={() => show("project")}
+          />
+        </View>
+      }
+    >
+      <ProjectBody />
+    </If>
+  );
+}
+function ProjectBody() {
   const take = signal(36);
   return (
     <Scroll style={{ flex: 1 }} contentStyle={{ paddingHorizontal: phone() ? 14 : 30, paddingBottom: 48 }}>
@@ -21,7 +42,7 @@ export function Project() {
           <Text
             style={{
               flex: 1,
-              fontSize: phone() ? 22 : 26.5,
+              fontSize: phone() ? 21 : 25.5,
               letterSpacing: -0.22,
               fontWeight: 570,
               color: ink,
@@ -30,11 +51,12 @@ export function Project() {
           >
             {project()?.title}
           </Text>
+          <BypassBadge />
           <Btn
             name="分享"
             icon="upload"
             size={20}
-            font={15.5}
+            font={14.5}
             label={phone() ? undefined : "分享"}
             click={() => show("share")}
             height={40}
@@ -72,7 +94,7 @@ export function Project() {
                     style={{
                       color: tab() === key() ? ink : muted,
                       fontWeight: tab() === key() ? 550 : 400,
-                      fontSize: 15.5,
+                      fontSize: 14.5,
                     }}
                   >
                     {s()}
@@ -116,10 +138,10 @@ export function Project() {
                       color={gray}
                     />
                     <View style={{ flex: 1, gap: 4 }}>
-                      <Text style={{ fontSize: 16, fontWeight: 500, color: ink, numberOfLines: 1 }}>
+                      <Text style={{ fontSize: 15, fontWeight: 500, color: ink, numberOfLines: 1 }}>
                         {s().title}
                       </Text>
-                      <Text style={{ fontSize: 14, color: gray, numberOfLines: 1 }}>
+                      <Text style={{ fontSize: 13, color: gray, numberOfLines: 1 }}>
                         {s().kind === "image" ? s().mime : s().body.slice(0, 120)}
                       </Text>
                     </View>
@@ -159,7 +181,7 @@ export function Project() {
                 <View style={{ flex: 1, gap: 2 }}>
                   <Text
                     style={{
-                      fontSize: 16,
+                      fontSize: 15,
                       letterSpacing: -0.04,
                       fontWeight: 550,
                       lineHeight: 21,
@@ -171,7 +193,7 @@ export function Project() {
                   </Text>
                   <Text
                     style={{
-                      fontSize: 15.5,
+                      fontSize: 14.5,
                       lineHeight: 21,
                       letterSpacing: -0.045,
                       color: "#666666",
@@ -181,7 +203,7 @@ export function Project() {
                     {preview(t())}
                   </Text>
                 </View>
-                <Text style={{ fontSize: phone() ? 13 : 15.5, color: muted }}>{dateLabel(t().updated)}</Text>
+                <Text style={{ fontSize: phone() ? 12 : 14.5, color: muted }}>{dateLabel(t().updated)}</Text>
               </View>
             )}
           </Each>

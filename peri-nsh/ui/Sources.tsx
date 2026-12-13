@@ -11,7 +11,6 @@ import {
   sourceId,
   sources,
   tab,
-  work,
   fail,
 } from "../store";
 import {
@@ -30,7 +29,7 @@ const kind = signal<Source["kind"]>("note");
 const attachNew = signal(true);
 const limits =
   "单个文件最多 1 MiB，每次最多 8 个、合计 2 MiB。每条消息最多附带 8 张图片。工作区资料总上限为 3 MiB，图片按编码后的大小计算。";
-const location = (id: string) => data().projects.find((p) => p.id === id)?.title || "个人空间";
+const location = (id: string) => data().projects.find((p) => p.id === id)?.title || "未分组";
 function startNote(link: boolean, attach: boolean) {
   kind.set(link ? "link" : "note");
   attachNew.set(attach);
@@ -51,9 +50,6 @@ export function Add() {
       <Action label="粘贴文字" icon="text-quote" on={() => startNote(false, attach())} />
       <Rule />
       <Action label="从资料空间选择" icon="files" on={() => show(attach() ? "files" : "collect")} />
-      <If when={attach()}>
-        <Action label="选择插件" icon="plugin" on={() => show("plugins")} />
-      </If>
       <Explain>
         {attach() ? "文件保存在本机，选中的内容会随消息一起发送。" : "添加到项目的资料不会自动附到消息中。"}
       </Explain>
@@ -70,7 +66,7 @@ export function Note() {
     saveSource(
       {
         id: old?.id || uid(),
-        project: old?.project ?? (work() ? data().project : ""),
+        project: old?.project ?? data().project,
         kind: kind(),
         title: name() || (link ? content().trim() : ""),
         body: content().trim(),
@@ -134,7 +130,7 @@ export function Files() {
             label="上传"
             icon="paperclip"
             size={16}
-            font={14}
+            font={13}
             click={() => void addFiles(pick).catch(fail)}
           />
           <Btn
@@ -142,7 +138,7 @@ export function Files() {
             label="链接"
             icon="globe"
             size={16}
-            font={14}
+            font={13}
             click={() => startNote(true, pick)}
           />
           <Btn
@@ -150,7 +146,7 @@ export function Files() {
             label="文字"
             icon="text-quote"
             size={16}
-            font={14}
+            font={13}
             click={() => startNote(false, pick)}
           />
         </View>
@@ -186,7 +182,7 @@ export function Files() {
       <If when={!items().length}>
         <Empty
           title="还没有匹配的资料"
-          detail={collect ? "这里会列出个人空间和其他项目中的资料。" : "可从本机上传，或新建一条笔记。"}
+          detail={collect ? "这里会列出其他项目和未归组的资料。" : "可从本机上传，或新建一条笔记。"}
           icon="files"
         />
       </If>
@@ -202,7 +198,7 @@ export function SourceView() {
   const used = () => draft().sources.includes(s.id);
   return (
     <View>
-      <Text style={{ color: ink, fontSize: 19, fontWeight: 550, margin: 10 }}>{s.title}</Text>
+      <Text style={{ color: ink, fontSize: 18, fontWeight: 550, margin: 10 }}>{s.title}</Text>
       <If when={s.project !== data().project}>
         <Explain>
           这份资料来自「{location(s.project)}」，当前消息属于「{location(data().project)}」。
@@ -211,7 +207,7 @@ export function SourceView() {
       <If
         when={s.kind === "image"}
         else={
-          <Text style={{ margin: 10, color: gray, fontSize: 15, lineHeight: 24, userSelect: "text" }}>
+          <Text style={{ margin: 10, color: gray, fontSize: 14, lineHeight: 24, userSelect: "text" }}>
             {s.body.slice(0, 5000) + (s.body.length > 5000 ? "\n… 仅预览前 5000 字" : "")}
           </Text>
         }

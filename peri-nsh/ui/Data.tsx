@@ -1,28 +1,35 @@
 import { Text, View, signal } from "nsh";
-import { close, data, flush, ready, storageError, switchWorkspace } from "../store";
-import { exportText, originalSample } from "../saved";
+import { close, data, flush, ready, show, storageError, unreadable } from "../store";
+import { exportText } from "../saved";
+import { autoConnect, web } from "../api";
 import { Action, Explain, Primary, Rule } from "./form";
 import { ink } from "./controls";
 
 export function LocalData() {
   const status = signal("");
   const bytes = ready() ? new TextEncoder().encode(JSON.stringify(data())).length : 0;
+  const projectThreads = () => Object.values(data().sessions).filter((s) => !!s.project).length;
   const label = () => (ready() ? "备份当前工作区" : "导出未读取的记录");
   const save = async () => {
     try {
-      const text = ready() ? JSON.stringify(data()) : await originalSample();
+      const text = ready() ? JSON.stringify(data()) : unreadable() || "";
       status.set(await exportText(text, "json"));
     } catch (e) {
       status.set(String(e));
     }
   };
   async function retry() {
-    try {
-      if (!ready()) await switchWorkspace(true);
-      else if (!(await flush())) return;
+    if (ready()) {
+      if (!(await flush())) return;
       close();
-    } catch (e) {
-      status.set(String(e));
+      return;
+    }
+    if (web) {
+      await autoConnect();
+      if (ready()) close();
+    } else {
+      close();
+      show("connect");
     }
   }
   return (
@@ -31,18 +38,18 @@ export function LocalData() {
         <Explain>{storageError()}</Explain>
       </If>
       <If when={ready()}>
-        <Text style={{ fontSize: 16, color: ink, margin: 10 }}>
-          {data().threads.length} 条聊天 · {data().sources.length} 份资料 · {(bytes / 1048576).toFixed(2)} MiB
+        <Text style={{ fontSize: 15, color: ink, margin: 10 }}>
+          {projectThreads()} 条聊天 · {data().sources.length} 份资料 · {(bytes / 1048576).toFixed(2)} MiB
         </Text>
         <Explain>
-          全部工作区合用 NSH 本地存储，额度约 5
-          MB。聊天和附件以明文留在此设备。可先备份，再从聊天选项移除本地记录。
+          本地只保存项目、来源、草稿、显示名和会话归属；消息与工具历史只从 Peri
+          读取，刷新或重开后重新拉取。
         </Explain>
       </If>
-      <Explain>备份包含聊天、项目说明、草稿和附件正文，不含本机配对码。请妥善保管。</Explain>
+      <Explain>备份只包含本地设置、草稿和附件正文，不含聊天消息、工具记录和本机配对码。请妥善保管。</Explain>
       <Primary label={label()} on={() => void save()} />
       <If when={status()}>
-        <Text style={{ fontSize: 14, margin: 10, color: ink, userSelect: "text" }}>{status()}</Text>
+        <Text style={{ fontSize: 13, margin: 10, color: ink, userSelect: "text" }}>{status()}</Text>
       </If>
       <If when={storageError()}>
         <Rule />

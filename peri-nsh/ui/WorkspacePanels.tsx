@@ -5,9 +5,8 @@ import {
   busy,
   close,
   data,
-  demo,
+  dotSession,
   navigate,
-  openThread,
   panel,
   project,
   recents,
@@ -17,11 +16,13 @@ import {
   change,
   flush,
   fail,
-  edit,
-  draft,
+  remote,
+  cursor,
+  threads,
 } from "../store";
+import { openHistorySession, openThread, refreshSessions } from "../history";
 import { discardProject, forgetThread, saveProject, updateThread, shared, copy } from "../actions";
-import { importThread, guarded, historyPage, remote, cursor } from "../api";
+import { guarded, web } from "../api";
 import { Empty, ink } from "./controls";
 import { Action, Explain, Field, Primary, Rule, Section } from "./form";
 export function Search() {
@@ -75,7 +76,7 @@ export function Search() {
       <If when={groups().length}>
         <Section title="项目" />
         <Each of={groups()} key={(p) => p.id}>
-          {(p) => <Action icon="folder" label={p().title} on={() => navigate(p().id, true)} />}
+          {(p) => <Action icon="folder" label={p().title} on={() => navigate(p().id)} />}
         </Each>
       </If>
       <If when={docs().length}>
@@ -122,7 +123,7 @@ export function ProjectForm() {
 export function ProjectMenu() {
   return (
     <View>
-      <Action label="在项目中新建聊天" icon="square-pen" on={() => navigate(data().project, true)} />
+      <Action label="在项目中新建聊天" icon="square-pen" on={() => navigate(data().project)} />
       <Action label="项目设置" icon="settings-2" detail="编辑名称和项目说明" on={() => show("settings")} />
       <Action label="管理项目来源" icon="files" on={() => show("manage")} />
       <Action label="分享项目摘要" icon="upload" on={() => show("share")} />
@@ -135,7 +136,8 @@ export function Delete() {
   return (
     <View>
       <Explain>
-        将移除「{project()?.title}」和项目说明及未发送的项目草稿。聊天和来源将保留在个人空间。
+        将移除「{project()?.title}」和项目说明及未发送的项目草稿。聊天和来源会保留为未分组，Peri
+        中的会话也会保留。
       </Explain>
       <Primary label="确认移除项目" danger on={discardProject} />
     </View>
@@ -144,17 +146,11 @@ export function Delete() {
 export function ThreadPanel() {
   const t = thread()!;
   const removing = signal(false);
-  const name = signal(t.title);
-  function save() {
-    if (!name().trim()) return;
-    updateThread(t, { title: name().trim() });
-  }
   return (
     <View>
-      <Field label="聊天名称" value={name()} set={name.set} submit={save} />
-      <Primary label="保存名称" on={save} />
+      <Explain>会话标题和消息保存在 Peri。这里只调整本地归属与归档状态。</Explain>
       <Section title="移动聊天" />
-      <Each of={[{ id: "", title: "个人聊天" }, ...data().projects]}>
+      <Each of={data().projects}>
         {(p) => (
           <Action
             icon="folder"
@@ -166,31 +162,38 @@ export function ThreadPanel() {
           />
         )}
       </Each>
+      <Action
+        icon="folder"
+        label="设为未归属"
+        selected={!t.project}
+        on={() => {
+          if (updateThread(t, { project: "" })) openThread(t.id);
+        }}
+      />
       <Rule />
       <Action
         label="归档聊天"
         icon="archive"
         on={() => {
-          if (updateThread(t, { archived: true })) navigate(t.project, !!t.project);
+          if (updateThread(t, { archived: true })) navigate(t.project);
         }}
       />
-      <Explain>名称、项目归属与归档状态仅保存在此客户端。</Explain>
       <If
         when={removing()}
-        else={<Action label="从本机移除聊天" danger icon="x" on={() => removing.set(true)} />}
+        else={<Action label="移除本地归属" danger icon="x" on={() => removing.set(true)} />}
       >
         <Explain>
-          将永久删除本机的「{t.title}」和它的未发送草稿。资料空间和 Peri
-          中的会话会保留。需要备份时，请先导出聊天。
+          将移除本机的「{t.title}」归属和它的未发送草稿。Peri 中的会话和消息会保留，之后可在
+          「未归属」中重新打开。
         </Explain>
-        <Primary label="确认移除本机记录" danger on={() => forgetThread(t.id)} />
-        <Action label="保留聊天" on={() => removing.set(false)} />
+        <Primary label="确认移除本地归属" danger on={() => forgetThread(t.id)} />
+        <Action label="保留归属" on={() => removing.set(false)} />
       </If>
     </View>
   );
 }
 export function Archive() {
-  const items = () => data().threads.filter((t) => t.archived);
+  const items = () => threads().filter((t) => t.archived);
   return (
     <View>
       <If when={!items().length}>
@@ -232,12 +235,12 @@ export function Share() {
     <View>
       <Explain>
         {thread()
-          ? "将导出完整聊天。导入的历史可能含项目说明、工具输出和附件正文。"
+          ? "将导出当前会话。历史由 Peri 提供，可能含项目说明、工具输出和附件正文。"
           : "将分享项目名称、未归档聊天的标题和来源名称及链接。"}
         请检查预览，确认不含敏感信息。
       </Explain>
       <View style={{ backgroundColor: "#f5f5f5", margin: 8, padding: 15, borderRadius: 15 }}>
-        <Text style={{ fontSize: 14.5, lineHeight: 23, color: ink, userSelect: "text" }}>{text}</Text>
+        <Text style={{ fontSize: 13.5, lineHeight: 23, color: ink, userSelect: "text" }}>{text}</Text>
       </View>
       <Primary label="复制 Markdown" on={() => void copy(text).catch(fail)} />
       <If when={typeof system?.share === "function"}>
@@ -268,25 +271,30 @@ function historyDetail(item: { sessionId: string; title: string; updatedAt?: str
   return [local, id].filter(Boolean).join(" · ");
 }
 export function History() {
-  const sync = () => void guarded(() => historyPage());
+  const sync = () => void guarded(() => refreshSessions());
+  const unowned = (id: string) => !data().sessions[id]?.project;
+  // dot has its own entry in the sidebar; opening it here must not link it to a project.
+  const sessions = () => remote().filter((t) => !dotSession() || t.sessionId !== dotSession());
+  const detail = (item: { sessionId: string; title: string; updatedAt?: string }) =>
+    [historyDetail(item), unowned(item.sessionId) ? "未归属" : ""].filter(Boolean).join(" · ");
   return (
     <View>
       <Action
         label="刷新 Peri 会话"
-        detail="首次打开时导入历史。已有的本地记录发生冲突时，可选择保留或更新。"
+        detail="会话列表来自 Peri；打开后按需读取历史，不写入本地。"
         icon="refresh-cw"
         disabled={busy()}
         on={sync}
       />
       <Rule />
-      <Each of={remote()} key={(t) => t.sessionId}>
+      <Each of={sessions()} key={(t) => t.sessionId}>
         {(t) => (
           <Action
-            label={t().title?.trim() || "新聊天"}
-            detail={historyDetail(t())}
+            label={t().title?.trim() || "未命名会话"}
+            detail={detail(t())}
             icon="square-pen"
             disabled={busy()}
-            on={() => void importThread(t().sessionId)}
+            on={() => openHistorySession(t().sessionId)}
           />
         )}
       </Each>
@@ -295,11 +303,11 @@ export function History() {
           label="加载下一页"
           icon="chevron-down"
           disabled={busy()}
-          on={() => void guarded(() => historyPage(true))}
+          on={() => void guarded(() => refreshSessions(true))}
         />
       </If>
-      <If when={!busy() && !remote().length}>
-        <Empty icon="folder" title="没有远端会话" detail="从新聊天开始使用 Peri。" />
+      <If when={!busy() && !sessions().length}>
+        <Empty icon="folder" title="没有远端会话" detail="从项目中新建聊天开始使用 Peri。" />
       </If>
     </View>
   );
@@ -318,7 +326,9 @@ export function Profile() {
       <Field label="本地显示名" value={name()} set={name.set} submit={submit} />
       <Primary label="保存" on={submit} />
       <Rule />
-      <Action label={demo() ? "连接 Peri" : "连接管理"} on={() => show("connect")} icon="plug" />
+      <If when={!web}>
+        <Action label="连接管理" on={() => show("connect")} icon="plug" />
+      </If>
       <Action label="归档聊天" on={() => show("archive")} icon="archive" />
       <Action label="本地数据" on={() => show("storage")} icon="files" />
       <Action label="快捷键与帮助" on={() => show("help")} icon="book-open" />
@@ -330,39 +340,14 @@ export function More() {
     <View>
       <Action label="新建项目" icon="folder-plus" on={() => show("project")} />
       <Action label="搜索聊天" icon="search" on={() => show("search")} />
-      <If when={!demo()}>
-        <Action label="Peri 会话" icon="clock-3" on={() => show("history")} />
-      </If>
+      <Action label="Peri 会话" icon="clock-3" on={() => show("history")} />
       <Action label="已归档" icon="archive" on={() => show("archive")} />
       <Rule />
-      <Action label="连接管理" icon="plug" on={() => show("connect")} />
+      <If when={!web}>
+        <Action label="连接管理" icon="plug" on={() => show("connect")} />
+      </If>
       <Action label="打开桌面应用" icon="monitor" on={() => show("desktop")} />
       <Action label="快捷键与帮助" icon="book-open" on={() => show("help")} />
-    </View>
-  );
-}
-export function Dot() {
-  return (
-    <View>
-      <Explain>我可以帮你起草一个任务。选好后在输入框里补充细节，确认后再发送。</Explain>
-      <Each
-        of={[
-          "审查最近的改动，按优先级列出发现与验证步骤。",
-          "先制定实现计划，标出 各阶段的验收标准。",
-          "根据已选来源整理摘要，标明暂时没有证据的结论。",
-        ]}
-      >
-        {(value) => (
-          <Action
-            label={value()}
-            icon="sparkles"
-            on={() => {
-              edit({ text: [draft().text, value()].filter(Boolean).join("\n") });
-              close();
-            }}
-          />
-        )}
-      </Each>
     </View>
   );
 }

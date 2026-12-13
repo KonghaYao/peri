@@ -1,4 +1,3 @@
-import { PluginSettings } from "./PluginSettings";
 import { LocalData } from "./Data";
 import { Scroll, Text, View, windowSize } from "nsh";
 import { toast, close, panel, phone, type Sheet } from "../store";
@@ -7,12 +6,12 @@ import { Btn, ink, row } from "./controls";
 import { Explain, Rule } from "./form";
 import { Add, Files, Note, SourceView } from "./Sources";
 import { Dialog as Modal } from "nsh/base";
-import { Sync, Fork, Restore, Approval, Connect, Desktop, Models, Plugins } from "./Connection";
+import { Restore, Approval, Connect, Desktop, Models } from "./Connection";
+import { Mcp } from "./Mcp";
 import { Voice } from "./Voice";
 import {
   Archive,
   Delete,
-  Dot,
   History,
   More,
   Profile,
@@ -39,12 +38,9 @@ function Help() {
   );
 }
 const sheets = {
-  pluginSettings: ["管理已安装插件", PluginSettings],
   manage: ["管理项目来源", Files],
   collect: ["从资料空间添加", Files],
-  sync: ["更新本地聊天", Sync],
   storage: ["本地数据", LocalData],
-  fork: ["从历史继续", Fork],
   restore: ["恢复输入", Restore],
   profile: ["个人设置", Profile],
   connect: ["连接 Peri", Connect],
@@ -54,7 +50,7 @@ const sheets = {
   more: ["更多", More],
   share: ["分享", Share],
   files: ["选择文件和来源", Files],
-  plugins: ["插件", Plugins],
+  mcp: ["Peri MCP 服务器列表", Mcp],
   add: ["添加", Add],
   model: ["模型与思考力度", Models],
   options: ["项目选项", ProjectMenu],
@@ -64,7 +60,6 @@ const sheets = {
   desktop: ["打开桌面应用", Desktop],
   archive: ["已归档", Archive],
   thread: ["聊天选项", ThreadPanel],
-  dot: ["dot · 任务助手", Dot],
   help: ["快捷键与帮助", Help],
   delete: ["移除项目", Delete],
   libraries: ["资料空间", Files],
@@ -93,7 +88,7 @@ function Card(p: { which: Exclude<Sheet, ""> | "permission" }) {
       }}
     >
       <View style={{ ...row, height: 46, paddingLeft: 12, paddingRight: 3, marginBottom: 4 }}>
-        <Text style={{ flex: 1, color: ink, fontSize: 20, fontWeight: 600 }}>{title}</Text>
+        <Text style={{ flex: 1, color: ink, fontSize: 19, fontWeight: 600 }}>{title}</Text>
         <Btn name="关闭" icon="x" click={dismiss} size={20} />
       </View>
       <Scroll style={{ flexShrink: 1 }} contentStyle={{ paddingBottom: 9 }}>
@@ -131,7 +126,7 @@ export function Dialog() {
             pointerEvents: "none",
           }}
         >
-          <Text style={{ fontSize: 14, color: "#ffffff", numberOfLines: 3 }}>{toast()}</Text>
+          <Text style={{ fontSize: 13, color: "#ffffff", numberOfLines: 3 }}>{toast()}</Text>
         </View>
       </If>
     </Modal>

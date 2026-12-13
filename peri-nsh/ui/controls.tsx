@@ -69,7 +69,7 @@ export function Btn(p: {
     >
       <If when={p.icon}>{(i) => <Icon name={i()} size={p.size} color={p.color} stroke={p.stroke} />}</If>
       <If when={p.label}>
-        <Text style={{ fontSize: p.font ?? 15, color: p.color ?? ink, numberOfLines: 1, flexShrink: 1 }}>
+        <Text style={{ fontSize: p.font ?? 14, color: p.color ?? ink, numberOfLines: 1, flexShrink: 1 }}>
           {p.label}
         </Text>
       </If>
@@ -77,6 +77,27 @@ export function Btn(p: {
     </View>
   );
 }
+export function BypassBadge() {
+  return (
+    <View
+      accessibilityLabel="审批模式 Bypass"
+      style={{
+        ...row,
+        gap: 5,
+        paddingHorizontal: 7,
+        height: 24,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: "#ecd8b8",
+        backgroundColor: "#fff8ec",
+      }}
+    >
+      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: "#c77c00" }} />
+      <Text style={{ fontSize: 11.5, fontWeight: 550, color: "#8a5a00" }}>Bypass</Text>
+    </View>
+  );
+}
+
 export function Chip(p: { label: string; icon?: Glyph; click: () => void; selected?: boolean }) {
   return (
     <Btn
@@ -84,7 +105,7 @@ export function Chip(p: { label: string; icon?: Glyph; click: () => void; select
       size={16}
       name={p.label}
       label={p.label}
-      font={14}
+      font={13}
       click={p.click}
       height={32}
       style={{
@@ -97,14 +118,14 @@ export function Chip(p: { label: string; icon?: Glyph; click: () => void; select
   );
 }
 export function Hint(p: { children: JSX.Element }) {
-  return <Text style={{ fontSize: 14, lineHeight: 22, color: gray }}>{p.children}</Text>;
+  return <Text style={{ fontSize: 13, lineHeight: 22, color: gray }}>{p.children}</Text>;
 }
 export function Empty(p: { icon: Glyph; title: string; detail: string; label?: string; click?: () => void }) {
   return (
     <View class="gap-3 items-center justify-center p-6" style={{ minHeight: 180 }}>
       <Icon name={p.icon} color={muted} size={30} stroke={1.45} />
-      <Text style={{ fontSize: 17, fontWeight: 500, color: ink }}>{p.title}</Text>
-      <Text style={{ fontSize: 14, lineHeight: 22, color: gray, textAlign: "center" }}>{p.detail}</Text>
+      <Text style={{ fontSize: 16, fontWeight: 500, color: ink }}>{p.title}</Text>
+      <Text style={{ fontSize: 13, lineHeight: 22, color: gray, textAlign: "center" }}>{p.detail}</Text>
       <If when={p.label}>
         <Btn
           name={p.label!}

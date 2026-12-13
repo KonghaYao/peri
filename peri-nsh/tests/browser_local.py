@@ -1,4 +1,4 @@
-"""Offline NSH Web interactions. Browser speech and OS sharing use explicit test doubles."""
+"""Same-origin NSH Web interactions. Browser speech and OS sharing use explicit test doubles."""
 import argparse
 import json
 import subprocess
@@ -49,17 +49,32 @@ def check(browser, url, screens):
         print("✓", name, flush=True)
 
     try:
+        # The web client opens on the welcome card and attaches to its origin
+        # automatically. Fail the first info request so the card stays visible.
+        page.route("**/api/info", lambda route: route.abort())
         page.goto(url)
+        expect(page.get_by_text("连接本机 Peri 后进入真实工作区", exact=False)).to_be_visible()
+        expect(page.get_by_role("button", name="重试连接", exact=True)).to_be_visible()
+        shot("welcome")
+        page.unroute("**/api/info")
+        click("重试连接")
+        expect(page.get_by_text("还没有项目", exact=False)).to_be_visible(timeout=10000)
+        ok("欢迎卡显示连接状态，重试后同源自动连接")
+        click("新建项目")
+        textbox("项目名称").fill("本地验收")
+        click("创建项目")
+        expect(page.get_by_role("button", name="分享", exact=True).first).to_be_visible()
+        ok("空工作区新建项目后进入项目工作台")
         click("分享")
         # NSH hosts application globals in a same-origin runtime frame.
         app = next(frame for frame in page.frames if frame.url=="about:blank")
         assert app.evaluate("typeof testShare==='undefined'")
         click("系统分享")
         content = app.evaluate("testShare.text")
-        assert "SuperAgent" in content and "dogfood" not in content
+        assert "本地验收" in content and "dogfood" not in content
         click("关闭")
         ok("系统分享需手动触发，预览排除草稿")
-        click("聊天")
+        click("项目聊天")
         textbox("消息").fill("草稿。")
         click("语音输入")
         for width in [390, 840, 1365]:
@@ -102,7 +117,7 @@ def check(browser, url, screens):
         with page.expect_download() as info:
             click("备份当前工作区")
         backup = json.loads(info.value.path().read_text())
-        assert backup["drafts"]["new"]["text"] == "草稿。先检查。再回复。"
+        assert any(d["text"] == "草稿。先检查。再回复。" for d in backup["drafts"].values())
         assert "pairing" not in backup and "instance" not in backup
         click("关闭")
         ok("导出 JSON 内容可读且不含连接凭据")
@@ -118,9 +133,10 @@ def check(browser, url, screens):
         second.reload()
         expect(other).to_have_value("第二个窗口中的文字")
         ok("跨窗口收到更新后保护已有保存")
-        assert not requests, requests
         assert not errors, errors
-        ok("演示模式全程无本地模型或 ACP 请求")
+        assert requests, "同源 web 应当在欢迎卡之后自动连接"
+        assert all(url.endswith("/api/info") or url.endswith("/api/list") for url in requests), requests
+        ok("全程只读连接信息与会话列表，不调用模型或准备会话")
     finally:
         ctx.close()
     return checks

@@ -9,6 +9,7 @@ import { parseArgs } from 'node:util'
 import { HttpError, authorize, readBody, messageOf, errorBody, validate } from './http-input.mjs'
 import { staticFile } from './http-static.mjs'
 import { createTurns } from './http-turn.mjs'
+import { createDot, defaultConfigFile } from './dot.mjs'
 
 const DEFAULT_PORT = 49168
 const DEFAULT_DIST = fileURLToPath(new URL('../.nsh/out/Peri/', import.meta.url))
@@ -42,9 +43,10 @@ function launcher(desktop) {
   }
 }
 
-function createApi({ cwd, desktop, transport, turns, instanceId, launch }) {
+function createApi({ cwd, desktop, transport, turns, dots, instanceId, launch }) {
   let busy = false
   let reading = false
+  let dotTask
   return async (req, res) => {
     const method = req.url.slice('/api/'.length)
     const send = method === 'send'
@@ -60,13 +62,34 @@ function createApi({ cwd, desktop, transport, turns, instanceId, launch }) {
     if (res.destroyed) return
     validate(method, body)
     switch (method) {
-      case 'info':
-        return json(res, { cwd, version: '1', desktop: Boolean(desktop), instanceId })
+      case 'info': {
+        // The saved dot id lets the client keep that session out of project
+        // ownership. A broken config must not block the rest of the workbench;
+        // opening dot reports it in full.
+        let dotSessionId = ''
+        try {
+          dotSessionId = await dots.saved()
+        } catch {}
+        return json(res, { cwd, version: '1', desktop: Boolean(desktop), instanceId, dotSessionId })
+      }
       case 'desktop':
         return json(res, await launch())
       case 'cancel':
       case 'permission':
         return json(res, turns.control(method, body))
+    }
+    // dot resolves one session per working directory. Concurrent opens wait on
+    // the same task instead of creating a second session or failing each other.
+    if (method === 'dot') {
+      if (!dotTask) {
+        if (busy || reading) throw new HttpError(409, 'Peri 正在处理其他请求，请稍后重试')
+        busy = true
+        dotTask = dots.get().finally(() => {
+          busy = false
+          dotTask = undefined
+        })
+      }
+      return json(res, await dotTask)
     }
     // Only a single ACP action owns the stdio connection at a time.
     // A cancellation or approval above must still be able to reach it.
@@ -80,14 +103,24 @@ function createApi({ cwd, desktop, transport, turns, instanceId, launch }) {
           return json(res, await transport.list(body))
         case 'plugins':
           return json(res, await transport.plugins(body.sessionId))
+        case 'mcp':
+          // MCP is scoped to an open session. A read must not create one.
+          if (!body.sessionId) throw new HttpError(409, '请先准备会话，再查询 MCP 服务器', 'PERI_SESSION')
+          return json(res, await transport.mcp(body.sessionId))
         case 'installations':
           return json(res, await transport.installations(body.sessionId))
         case 'configurePlugin':
           return json(res, await transport.setPlugin(body))
         case 'load':
+          // A dot id saved by this bridge is trusted even before its first
+          // message; an empty session is absent from `session/list`.
+          if (await dots.matches(body.sessionId))
+            await (transport.restore ?? transport.prepare)(body.sessionId)
           return json(res, await transport.load(body.sessionId))
         case 'prepare':
-          return json(res, await transport.prepare(body.sessionId, { allowFork: body.allowFork }))
+          if (await dots.matches(body.sessionId))
+            return json(res, await (transport.restore ?? transport.prepare)(body.sessionId))
+          return json(res, await transport.prepare(body.sessionId))
       }
     } finally {
       busy = false
@@ -101,6 +134,7 @@ export async function startBridge({
   dist = DEFAULT_DIST,
   peri = 'peri',
   desktop,
+  dotFile,
   transport,
 } = {}) {
   cwd = await realpath(cwd)
@@ -113,8 +147,9 @@ export async function startBridge({
   const pairingCode = randomBytes(18).toString('base64url')
   const instanceId = randomUUID()
   const turns = createTurns(transport)
+  const dots = createDot({ cwd, transport, file: dotFile ?? defaultConfigFile() })
   const launch = launcher(desktop)
-  const api = createApi({ cwd, desktop, transport, turns, instanceId, launch })
+  const api = createApi({ cwd, desktop, transport, turns, dots, instanceId, launch })
   let host, origin, shutdown
 
   const server = createServer(
@@ -146,11 +181,20 @@ export async function startBridge({
         if (res.destroyed || res.writableEnded) return
         if (res.headersSent) return res.destroy()
         if (!req.readableEnded) res.setHeader('Connection', 'close')
+        const missingSession =
+          req.url === '/api/mcp' &&
+          error?.code === 'PERI_RPC' &&
+          (error?.reason === 'session_not_found' || error?.rpcCode === -32001)
+        // A session known to the workspace may not be open in this host process.
+        // Report that state without echoing any server URL or creating a session.
+        const reported = missingSession
+          ? new HttpError(409, '该会话尚未在 Peri 中打开，请先发送一条消息，再查看 MCP 服务器', 'PERI_SESSION')
+          : error
         const conflict =
-          ['PERI_BUSY', 'PERI_FORK_REQUIRED', 'PERI_SCOPE', 'PERI_SESSION'].includes(error?.code) ||
-          (req.url === '/api/configurePlugin' && error?.code === 'PERI_INVALID')
-        const status = error instanceof HttpError ? error.status : conflict ? 409 : 502
-        json(res, errorBody(error), status)
+          ['PERI_BUSY', 'PERI_SCOPE', 'PERI_SESSION'].includes(reported?.code) ||
+          (req.url === '/api/configurePlugin' && reported?.code === 'PERI_INVALID')
+        const status = reported instanceof HttpError ? reported.status : conflict ? 409 : 502
+        json(res, errorBody(reported), status)
       }
     },
   )

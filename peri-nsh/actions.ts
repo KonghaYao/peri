@@ -22,10 +22,12 @@ import {
   sources,
   sourceId,
   flush,
-  work,
   attached,
-  toggleEntry,
+  toggleDraftSource,
   tab,
+  archiveSession,
+  linkSession,
+  unlinkSession,
 } from "./store";
 export const selected = () => data().sources.find((s) => s.id === sourceId());
 export function saveProject(title: string, instructions: string, create: boolean) {
@@ -37,7 +39,7 @@ export function saveProject(title: string, instructions: string, create: boolean
   change({
     projects: create ? [...data().projects, next] : data().projects.map((p) => (p.id === id ? next : p)),
   });
-  navigate(id, true);
+  navigate(id);
   flush();
 }
 export function discardProject() {
@@ -45,22 +47,30 @@ export function discardProject() {
   const id = data().project;
   const drafts = { ...data().drafts };
   delete drafts["p:" + id];
+  const next = data().projects.find((p) => p.id !== id)?.id ?? "";
+  const sessions = Object.fromEntries(
+    Object.entries(data().sessions).map(([session, link]) => [
+      session,
+      link.project === id ? { ...link, project: "" } : link,
+    ]),
+  );
   change({
     projects: data().projects.filter((p) => p.id !== id),
-    threads: data().threads.map((t) => (t.project === id ? { ...t, project: "" } : t)),
+    sessions,
     sources: data().sources.map((s) => (s.project === id ? { ...s, project: "" } : s)),
     drafts,
   });
-  navigate("", false);
-  tell("聊天和资料已移到个人空间");
+  navigate(next);
+  tell("聊天归属和资料已保留为未分组");
   flush();
 }
-export function updateThread(t: Thread, fields: Partial<Thread>) {
+export function updateThread(t: Thread, fields: Partial<Pick<Thread, "project" | "archived">>) {
   if (activeThread() === t.id) {
     tell("请先停止生成");
     return false;
   }
-  change({ threads: data().threads.map((v) => (v.id === t.id ? { ...v, ...fields } : v)) });
+  if (fields.project !== undefined) linkSession(t.id, fields.project);
+  if (fields.archived !== undefined) archiveSession(t.id, fields.archived);
   close();
   flush();
   return true;
@@ -87,7 +97,7 @@ export function toggleSource(s: Source) {
     tell(imageLimit);
     return false;
   }
-  toggleEntry("sources", s.id);
+  toggleDraftSource(s.id);
   return true;
 }
 export function saveSource(s: Source, attach: boolean) {
@@ -168,7 +178,7 @@ export async function addFiles(attach: boolean, files?: File[]) {
   const start = epoch(),
     key = draftKey(),
     page = visit();
-  const group = work() ? data().project : "";
+  const group = data().project;
   // Ask for one beyond the limit so an oversized selection cannot silently lose files.
   const records =
     files ??
@@ -180,7 +190,7 @@ export async function addFiles(attach: boolean, files?: File[]) {
   if (records.length > 8 || records.reduce((sum, f) => sum + f.size, 0) > 2 * MiB)
     throw Error("一次最多选择 8 个文件，合计 2 MiB。请分批添加");
   const added = await Promise.all(records.map((file) => fileSource(file, group)));
-  if (epoch() !== start || key !== draftKey() || group !== (work() ? data().project : ""))
+  if (epoch() !== start || key !== draftKey() || group !== data().project)
     throw Error("项目已切换，请重新添加");
   if (!files && page !== visit()) throw Error("文件面板已关闭，请重新添加");
   if (attach && countImages(attached()) + countImages(added) > 8) throw Error(imageLimit);
@@ -219,17 +229,18 @@ export function shared() {
   ].join("\n\n");
 }
 
-// Only the local conversation and its unsent draft are removed. The ACP
-// session belongs to Peri and is not a client deletion target.
+// Only local ownership and its unsent draft are removed. The ACP session
+// belongs to Peri and is not a client deletion target.
 export function forgetThread(id: string) {
   const current = thread();
   if (!current || current.id !== id) return;
   if (activeThread() === id || busy()) return tell("请先结束当前操作");
   const drafts = { ...data().drafts };
   delete drafts["t:" + id];
-  change({ threads: data().threads.filter((item) => item.id !== id), drafts });
-  navigate(current.project, !!current.project);
+  unlinkSession(id);
+  change({ drafts });
+  navigate(current.project);
   void flush().then((saved) => {
-    if (saved) tell("已从本机移除聊天");
+    if (saved) tell("已移除本地归属，Peri 会话仍保留");
   });
 }

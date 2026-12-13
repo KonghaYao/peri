@@ -1,22 +1,21 @@
 import { batch, cleanup, computed, effect, lifecycle, signal, Storage, untracked, windowSize } from "nsh";
-import { locationKey, sampleKey, readWorkspace } from "./saved";
+import { demoKey, locationKey, readLast, readWorkspace, snapshot } from "./saved";
 import {
   defaultOptions,
-  demoOptions,
-  demoPlugins,
   emptyDraft,
   workspace,
   type Workspace,
   type Draft,
   type Options,
-  type Plugin,
+  type SessionInfo,
+  type Thread,
+  type ThreadState,
+  type ToolEntry,
 } from "./domain";
 export type Sheet =
   | ""
-  | "pluginSettings"
   | "manage"
   | "collect"
-  | "sync"
   | "profile"
   | "connect"
   | "search"
@@ -25,7 +24,7 @@ export type Sheet =
   | "more"
   | "share"
   | "files"
-  | "plugins"
+  | "mcp"
   | "add"
   | "model"
   | "options"
@@ -35,12 +34,10 @@ export type Sheet =
   | "desktop"
   | "archive"
   | "thread"
-  | "dot"
   | "help"
   | "delete"
   | "libraries"
   | "history"
-  | "fork"
   | "restore"
   | "storage";
 export const compact = () => windowSize().width < 840;
@@ -48,23 +45,93 @@ export const phone = () => windowSize().width < 560;
 export const collapsed = signal(false);
 export const drawer = signal(false);
 export const panel = signal<Sheet>("");
-export const work = signal(true);
 export const tab = signal<"chats" | "sources">("chats");
 export const current = signal("");
+// The dot session id comes from the bridge config, never from local storage.
+export const dotSession = signal("");
+export const dotLoading = signal(false);
+export const dotActive = computed(() => !!dotSession() && current() === dotSession());
 export const sourceId = signal("");
-export const demo = signal(true);
-export const data = signal(workspace(true));
+export const data = signal(workspace());
 export const hostOptions = signal<Record<string, Options>>({});
-export const plugins = signal<Plugin[]>(demoPlugins);
-const allThreads = computed(() => data().threads);
-const allSources = computed(() => data().sources);
+// Peri's `session/list` projection and the loaded messages both live only in
+// memory. Local storage keeps projects, sources, drafts and session ownership.
+export const remote = signal<SessionInfo[]>([]);
+export const cursor = signal("");
+export const histories = signal<Record<string, ThreadState>>({});
 export const allProjects = computed(() => data().projects);
+const allSources = computed(() => data().sources);
 export const group = computed(() => data().project);
 export const project = computed(() => allProjects().find((p) => p.id === group()));
-export const thread = computed(() => allThreads().find((t) => t.id === current()));
+export const threads = computed(() => {
+  const links = data().sessions;
+  const states = histories();
+  const dot = dotSession();
+  const list: Thread[] = [];
+  const seen = new Set<string>();
+  for (const item of remote()) {
+    seen.add(item.sessionId);
+    const state = states[item.sessionId];
+    const link = links[item.sessionId];
+    list.push({
+      id: item.sessionId,
+      sessionId: item.sessionId,
+      project: link?.project ?? "",
+      archived: link?.archived,
+      title: item.title,
+      updated: Date.parse(item.updatedAt || "") || state?.updated || 0,
+      messages: state?.messages ?? [],
+      loading: state?.loading,
+      error: state?.error ?? "",
+      pendingTasks: state?.pendingTasks,
+      dot: item.sessionId === dot,
+    });
+  }
+  for (const [id, state] of Object.entries(states)) {
+    if (seen.has(id)) continue;
+    const link = links[id];
+    list.push({
+      id,
+      sessionId: id,
+      project: link?.project ?? "",
+      archived: link?.archived,
+      title: state.title || "新会话",
+      updated: state.updated || 0,
+      messages: state.messages,
+      loading: state.loading,
+      error: state.error ?? "",
+      pendingTasks: state.pendingTasks,
+      dot: id === dot,
+    });
+  }
+  // The dot session is reachable before its first history load.
+  if (dot && !list.some((t) => t.id === dot)) {
+    const state = states[dot];
+    list.push({
+      id: dot,
+      sessionId: dot,
+      project: "",
+      title: state?.title || "dot",
+      updated: state?.updated || 0,
+      messages: state?.messages ?? [],
+      loading: state?.loading,
+      error: state?.error ?? "",
+      pendingTasks: state?.pendingTasks,
+      dot: true,
+    });
+  }
+  return list;
+});
+export const thread = computed(() => threads().find((t) => t.id === current()));
+// The workbench has no personal chat mode: only threads kept in a project are reachable.
 export const recents = computed(() =>
-  allThreads()
-    .filter((t) => !t.archived)
+  threads()
+    .filter((t) => !t.archived && !!t.project && !t.dot)
+    .sort((a, b) => b.updated - a.updated),
+);
+export const unassigned = computed(() =>
+  threads()
+    .filter((t) => !t.archived && !t.project && !t.dot)
     .sort((a, b) => b.updated - a.updated),
 );
 // Index sidebar previews once per thread list. Draft changes must not refilter the
@@ -83,13 +150,14 @@ export const previews = computed(() => {
   return grouped;
 });
 export const chats = computed(() => recents().filter((t) => t.project === group()));
-export const sources = computed(() => allSources().filter((s) => s.project === group()));
-export const draftKey = () => (current() ? "t:" + current() : work() ? "p:" + group() : "new");
+export const sources = computed(() => data().sources.filter((s) => s.project === group()));
+// The dot draft is keyed by name, not by session id, so no dot identity reaches
+// the local workspace snapshot.
+export const draftKey = () => (dotActive() ? "dot" : current() ? "t:" + current() : "p:" + group());
 export const draft = computed(() => data().drafts[draftKey()] ?? emptyDraft());
 // Text edits leave the references on the draft unchanged. Select them before
 // deriving any arrays so each keystroke only invalidates the text input.
 const fileIds = computed(() => draft().sources);
-export const selectedPluginIds = computed(() => draft().plugins);
 const preferredModel = computed(() => draft().model);
 const preferredEffort = computed(() => draft().effort);
 export const attached = computed(() => {
@@ -98,7 +166,7 @@ export const attached = computed(() => {
   return allSources().filter((s) => ids.has(s.id));
 });
 export const options = computed(() => {
-  const defaults = hostOptions()[draftKey()] ?? (demo() ? demoOptions : defaultOptions());
+  const defaults = hostOptions()[draftKey()] ?? defaultOptions();
   return {
     ...defaults,
     model: preferredModel() || defaults.model,
@@ -110,6 +178,7 @@ export const ready = signal(false);
 export const unreadable = signal<string | null>(null);
 export const busy = signal(false);
 export const streaming = signal("");
+export const liveTools = signal<ToolEntry[]>([]);
 export const status = signal("");
 export const activeThread = signal("");
 export const lastError = signal("");
@@ -144,54 +213,102 @@ export function adding(attach: boolean) {
 export function close() {
   show("");
 }
-export function navigate(id: string, mode: boolean, t = "") {
+export function navigate(id: string, t = "") {
   batch(() => {
     if (data().project !== id)
       change({ project: id, lastProject: id || data().project || data().lastProject });
     current.set(t);
-    work.set(mode);
     tab.set("chats");
     lastError.set("");
     close();
   });
 }
-export function openThread(id: string) {
-  const t = data().threads.find((t) => t.id === id);
-  if (t) navigate(t.project, !!t.project, t.id);
-}
-export function newChat() {
-  navigate("", false);
-}
-export function goWork() {
-  const id =
-    data().project || data().projects.find((p) => p.id === data().lastProject)?.id || data().projects[0]?.id;
-  if (id) navigate(id, true);
-  else show("project");
-}
 export function toggleSide() {
   if (compact()) drawer.update((v) => !v);
   else collapsed.update((v) => !v);
 }
+export function mergeHistory(id: string, delta: Partial<ThreadState>) {
+  histories.update((all) => {
+    const old = all[id] ?? { messages: [] };
+    return { ...all, [id]: { ...old, ...delta } };
+  });
+}
+export function updateHistory(id: string, fn: (old: ThreadState) => Partial<ThreadState>) {
+  histories.update((all) => {
+    const old = all[id] ?? { messages: [] };
+    return { ...all, [id]: { ...old, ...fn(old) } };
+  });
+}
+export function linkSession(id: string, projectId: string) {
+  // dot stays outside project ownership, so its id never enters the snapshot.
+  if (dotSession() === id) return;
+  const old = data().sessions[id];
+  if (old?.project === projectId) return;
+  change({ sessions: { ...data().sessions, [id]: { ...old, project: projectId } } });
+}
+export function archiveSession(id: string, archived: boolean) {
+  if (dotSession() === id) return;
+  const old = data().sessions[id];
+  if (old?.archived === archived) return;
+  change({ sessions: { ...data().sessions, [id]: { ...old, project: old?.project ?? "", archived } } });
+}
+export function unlinkSession(id: string) {
+  if (dotSession() === id) return;
+  const sessions = { ...data().sessions };
+  delete sessions[id];
+  change({ sessions });
+}
+// A prepared empty session can be replaced when a retry gets a new identity.
+export function moveThread(from: string, to: string) {
+  if (!from || from === to) return;
+  const sessions = { ...data().sessions };
+  if (sessions[from]) {
+    sessions[to] = sessions[to] ?? sessions[from];
+    delete sessions[from];
+  }
+  const drafts = { ...data().drafts };
+  const previous = drafts["t:" + from];
+  if (previous && !drafts["t:" + to]) {
+    drafts["t:" + to] = previous;
+    delete drafts["t:" + from];
+  }
+  histories.update((all) => {
+    const old = all[from];
+    if (!old) return all;
+    const next = { ...all };
+    if (!next[to]) next[to] = { ...old, messages: [...old.messages] };
+    delete next[from];
+    return next;
+  });
+  if (current() === from) current.set(to);
+  if (activeThread() === from) activeThread.set(to);
+  if (dotSession() === from) dotSession.set(to);
+  change({ sessions, drafts });
+}
 let flushTimer: number | undefined;
 let dirty = false;
-let storeKey = sampleKey;
+let storeKey = "";
 let previous: string | null = null;
 let writing = Promise.resolve(true);
 let changedElsewhere = false;
+// A migrated record must be written over the v1 snapshot once. This bypasses
+// only the "someone else changed the file" guard for that first write.
+let adopt = false;
 export function flush(): Promise<boolean> {
   clearTimeout(flushTimer);
   if (!dirty || !ready()) return writing;
   dirty = false;
   const key = storeKey,
-    snapshot = JSON.stringify(data());
+    body = snapshot(data());
   writing = writing.then(async () => {
     try {
-      if (changedElsewhere || (await Storage.getItem(key)) !== previous) {
+      if (!adopt && (changedElsewhere || (await Storage.getItem(key)) !== previous)) {
         changedElsewhere = true;
         throw Error("其他窗口已修改数据。请先备份当前内容，再重新打开。");
       }
-      await Storage.setItem(key, snapshot);
-      previous = snapshot;
+      await Storage.setItem(key, body);
+      previous = body;
+      adopt = false;
       storageError.set("");
       return true;
     } catch (e) {
@@ -223,56 +340,81 @@ export function change(delta: Partial<Workspace>) {
 export function edit(delta: Partial<Draft>) {
   change({ drafts: { ...data().drafts, [draftKey()]: { ...draft(), ...delta } } });
 }
-export function toggleEntry(field: "plugins" | "sources", id: string) {
-  const old = draft()[field];
-  edit({ [field]: old.includes(id) ? old.filter((x) => x !== id) : [...old, id] });
+export function toggleDraftSource(id: string) {
+  const old = draft().sources;
+  edit({ sources: old.includes(id) ? old.filter((x) => x !== id) : [...old, id] });
 }
 export async function start() {
   const lastPort = await Storage.getItem(locationKey);
-  await switchWorkspace(true);
-  if (lastPort && /^\d{1,5}$/.test(lastPort) && +lastPort > 0 && +lastPort <= 65535) {
-    port.set(lastPort);
-    show("connect");
-  }
+  if (lastPort && /^\d{1,5}$/.test(lastPort) && +lastPort > 0 && +lastPort <= 65535) port.set(lastPort);
 }
-export async function remember(sample: boolean) {
+export async function remember() {
   // Save only a hint. Opening the app never sends a pairing code or starts Peri.
   try {
-    await Storage.setItem(locationKey, sample ? "" : port());
+    await Storage.setItem(locationKey, port());
   } catch (e) {
     tell("连接偏好未保存 · " + String(e));
   }
 }
-export async function switchWorkspace(sample: boolean, path = "", expected = visit()) {
+export async function switchWorkspace(path = "", expected = visit()) {
   if (activeThread()) throw Error("请先结束当前任务");
   if (!(await flush())) throw Error("当前工作区未保存，无法切换");
-  const key = sample ? sampleKey : "peri.nsh.acp.v1:" + path;
+  const key = "peri.nsh.acp.v1:" + path;
   const raw = await Storage.getItem(key);
+  const last = await Storage.getItem(locationKey);
   if (expected !== visit()) return false;
-  let saved: Workspace;
+  const legacy = readLast(last);
+  let read: ReturnType<typeof readWorkspace>;
   try {
-    saved = readWorkspace(raw, sample);
+    read = raw === null && legacy ? { workspace: legacy, migrated: true } : readWorkspace(raw);
   } catch (e) {
-    if (!sample) unreadable.set(raw);
+    unreadable.set(raw);
     throw e;
   }
   unreadable.set(null);
+  const saved = read.workspace;
+  let base = raw;
+  let migrationError = "";
+  let cleanupError = "";
+  adopt = false;
+  if (read.migrated) {
+    if ((await Storage.getItem(key)) !== raw) throw Error("其他窗口已修改本地记录，请重新打开");
+    const next = snapshot(saved);
+    try {
+      await Storage.setItem(key, next);
+      base = next;
+    } catch (e) {
+      adopt = true;
+      migrationError = "本地记录已升级，但尚未保存 · " + String(e);
+    }
+  }
+  // The location key only keeps a port hint. A migrated snapshot there must
+  // not leave its history behind, but a failed adoption keeps its only copy.
+  if (legacy && (raw !== null || !adopt)) {
+    try {
+      await Storage.setItem(locationKey, "");
+    } catch (e) {
+      cleanupError = "旧位置记录未能清除 · " + String(e);
+    }
+  }
+  try {
+    await Storage.removeItem(demoKey);
+  } catch (e) {
+    cleanupError = cleanupError || "旧演示记录未能清除 · " + String(e);
+  }
   batch(() => {
     storeKey = key;
-    previous = raw;
+    previous = base;
     changedElsewhere = false;
-    storageError.set("");
-    demo.set(sample);
+    storageError.set(migrationError || cleanupError);
     cwd.set(path);
     data.set(saved);
+    histories.set({});
+    remote.set([]);
+    cursor.set("");
     epoch.update((n) => n + 1);
     hostOptions.set({});
-    plugins.set(sample ? demoPlugins : []);
-    if (sample) {
-      pairing.set("");
-      instance.set("");
-    }
-    navigate(saved.project, !!saved.project);
+    navigate(saved.project || saved.projects[0]?.id || "");
     ready.set(true);
   });
   return true;

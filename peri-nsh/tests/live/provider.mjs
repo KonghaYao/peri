@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 
 export const requestTestWrite = Symbol('testWrite')
+export const requestTestBash = Symbol('testBash')
 
 async function stream(reply, model, chunks, id) {
   const send = (type, fields = {}) => {
@@ -21,11 +22,15 @@ async function stream(reply, model, chunks, id) {
       usage: { input_tokens: 12, output_tokens: 0 },
     },
   })
-  if (chunks === requestTestWrite) {
-    const partial_json = JSON.stringify({ file_path: 'test-write.txt', content: 'test only' })
+  if (chunks === requestTestWrite || chunks === requestTestBash) {
+    const tool =
+      chunks === requestTestWrite
+        ? { name: 'Write', input: { file_path: 'test-write.txt', content: 'test only' } }
+        : { name: 'Bash', input: { command: 'printf bypass-ok' } }
+    const partial_json = JSON.stringify(tool.input)
     send('content_block_start', {
       index: 0,
-      content_block: { type: 'tool_use', id: 'call_fixture_' + id, name: 'Write', input: {} },
+      content_block: { type: 'tool_use', id: 'call_fixture_' + id, name: tool.name, input: {} },
     })
     send('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json } })
   } else {
@@ -36,7 +41,7 @@ async function stream(reply, model, chunks, id) {
     }
   }
   send('content_block_stop', { index: 0 })
-  const stop_reason = chunks === requestTestWrite ? 'tool_use' : 'end_turn'
+  const stop_reason = chunks === requestTestWrite || chunks === requestTestBash ? 'tool_use' : 'end_turn'
   send('message_delta', { delta: { stop_reason }, usage: { output_tokens: 7 } })
   send('message_stop')
   reply.end()
@@ -115,7 +120,14 @@ export async function isolatedPeri(command, answer = () => ['你好，', 'Peri�
     }
     await writeFile(settings, JSON.stringify({ config: { providers: [provider] } }), { mode: 0o600 })
     const args = ['--config-file', settings, '--db-path', join(root, 'threads.db'), 'acp', '--cwd', cwd]
-    return { options: { command, cwd, args, env }, calls, close, baseUrl }
+    return {
+      options: { command, cwd, args, env },
+      calls,
+      close,
+      baseUrl,
+      // Keep bridge state inside the fixture, never the real user config.
+      config: join(root, 'peri-nsh', 'workspaces.json'),
+    }
   } catch (error) {
     await close()
     throw error

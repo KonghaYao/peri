@@ -9,8 +9,11 @@ import { startBridge } from '../bridge/server.mjs'
 const content = { 'Content-Type': 'application/json' }
 
 async function setup(t, transport = {}, args = {}) {
+  const config = await mkdtemp(join(tmpdir(), 'peri-nsh-config-'))
+  t.after(() => rm(config, { force: true, recursive: true }))
   const bridge = await startBridge({
     port: 0,
+    dotFile: join(config, 'workspaces.json'),
     transport: { async close() {}, ...transport },
     ...args,
   })
@@ -188,8 +191,73 @@ test('typed methods forward only the arguments each action needs', async (t) => 
   await status(post('plugins', { sessionId: '' }), 400)
 })
 
-test('plugin management requires the exact session, installation, scope and boolean target', async (t) => {
+test('MCP directory is read-only, needs an open session and never logs the URL', async (t) => {
+  const secret = 'https://user:secret@example.test/mcp?token=TOPSECRET'
+  const logs = []
+  const log = console.log,
+    errorLog = console.error
+  console.log = (...args) => logs.push(args.join(' '))
+  console.error = (...args) => logs.push(args.join(' '))
+  t.after(() => {
+    console.log = log
+    console.error = errorLog
+  })
   const calls = []
+  const { post } = await setup(t, {
+    async mcp(sessionId) {
+      calls.push(sessionId)
+      return {
+        servers: [
+          {
+            name: 'docs',
+            transport: 'http',
+            connectionStatus: 'connected',
+            oauthStatus: 'none',
+            toolsCount: 0,
+            tools: [],
+            resourcesCount: 0,
+            resources: [],
+            subscriptions: null,
+            version: null,
+            connectedAt: null,
+            protocolVersion: null,
+            errorSummary: null,
+            url: secret,
+            registry: null,
+            control: { restart: true, stop: true, unavailableReason: null },
+          },
+        ],
+      }
+    },
+  })
+  const directory = await status(post('mcp', { sessionId: 'session' }), 200)
+  assert.equal(directory.servers[0].url, secret)
+  assert.deepEqual(calls, ['session'])
+  const missing = await status(post('mcp'), 409)
+  assert.equal(missing.code, 'PERI_SESSION')
+  assert.match(missing.error, /请先准备会话/)
+  assert.equal(missing.error.includes(secret), false)
+  await status(post('mcp', { sessionId: '' }), 400)
+  await status(post('mcp', { cwd: '/' }), 400)
+  assert.equal(logs.join(' ').includes(secret), false)
+})
+
+test('MCP maps a closed host session to a recoverable conflict without the URL', async (t) => {
+  const { post } = await setup(t, {
+    async mcp() {
+      throw Object.assign(new Error('mcp/list · session not found'), {
+        code: 'PERI_RPC',
+        rpcCode: -32001,
+      })
+    },
+  })
+  const result = await status(post('mcp', { sessionId: 'closed' }), 409)
+  assert.equal(result.code, 'PERI_SESSION')
+  assert.match(result.error, /该会话尚未在 Peri 中打开/)
+  assert.equal(result.error.includes('https://'), false)
+})
+
+test('plugin management requires the exact session, installation, scope and boolean target', async (t) => {  const calls = []
   const { post, headers } = await setup(t, {
     async installations(sessionId) {
       calls.push(sessionId)
@@ -219,7 +287,6 @@ test('plugin management requires the exact session, installation, scope and bool
     { enabled: 'false' },
     { enabled: 1 },
     { cwd: 'workspace' },
-    { allowFork: true },
   ])
     await status(post('configurePlugin', { ...setting, ...invalid }), 400)
   await status(post('configurePlugin', setting, { headers: content }), 401)
@@ -483,7 +550,7 @@ test('a restart on the same port cannot redirect a stale tab to a new workspace'
   const current = await status(next.post('info', {}, { headers: stale }), 200)
   assert.notEqual(current.instanceId, prior.instanceId)
   assert.notEqual(current.cwd, prior.cwd)
-  for (const path of ['list', 'load', 'send', 'prepare', 'plugins', 'cancel', 'permission', 'desktop']) {
+  for (const path of ['list', 'load', 'send', 'prepare', 'plugins', 'mcp', 'cancel', 'permission', 'desktop']) {
     for (const headers of [stale, client]) {
       const error = await status(next.post(path, {}, { headers }), 409)
       assert.match(error.error, /重新连接/)
@@ -581,49 +648,33 @@ test('a prompt upload reserves the ACP slot until its body is read', { timeout: 
   await status(post('prepare'), 200)
 })
 
-test('continuing detached history requires explicit boolean fork consent', async (t) => {
+test('continuing detached history loads the same session without a fork', async (t) => {
   const attempts = []
-  const fail = () => {
-    throw Object.assign(new Error('需要先确认分支'), { code: 'PERI_FORK_REQUIRED' })
-  }
   const { post } = await setup(t, {
-    async prepare(sessionId, { allowFork }) {
-      attempts.push(['prepare', sessionId, allowFork])
-      if (allowFork !== true) fail()
-      return { sessionId: 'new', forkedFrom: sessionId }
+    async prepare(sessionId) {
+      attempts.push(['prepare', sessionId])
+      return { sessionId: sessionId ?? 'new', models: [], efforts: [], model: '', effort: '' }
     },
-    async send({ sessionId, allowFork, onEvent }) {
-      attempts.push(['send', sessionId, allowFork])
-      if (allowFork !== true) fail()
-      onEvent({ type: 'session', sessionId: 'next', forkedFrom: sessionId })
-      return { sessionId: 'next', text: 'ok', stopReason: 'end_turn' }
+    async send({ sessionId, onEvent }) {
+      attempts.push(['send', sessionId])
+      onEvent({ type: 'session', sessionId })
+      return { sessionId, text: 'ok', stopReason: 'end_turn' }
     },
   })
   const existing = { sessionId: 'saved' }
-  const body = { ...existing, turnId: 'unconfirmed', text: 'go' }
-  for (const allowFork of ['true', 1, null, {}]) {
-    await status(post('prepare', { ...existing, allowFork }), 400)
-    await status(post('send', { ...body, allowFork }), 400)
-  }
-  await status(post('load', { ...existing, allowFork: true }), 400)
-  assert.equal(attempts.length, 0)
-  const error = await status(post('prepare', existing), 409)
-  assert.equal(error.code, 'PERI_FORK_REQUIRED')
-  const denied = frames(await post('send', { ...body, allowFork: false }))
-  assert.deepEqual((await denied.next()).value, { ...error, type: 'error' })
-  assert.ok((await denied.next()).done)
-  const forked = await status(post('prepare', { ...existing, allowFork: true }), 200)
-  assert.deepEqual(forked, { sessionId: 'new', forkedFrom: 'saved' })
-  const accepted = frames(await post('send', { ...body, turnId: 'confirmed', allowFork: true }))
-  assert.deepEqual((await accepted.next()).value, { type: 'session', sessionId: 'next', forkedFrom: 'saved' })
+  const prepared = await status(post('prepare', existing), 200)
+  assert.equal(prepared.sessionId, 'saved')
+  assert.equal('forkedFrom' in prepared, false)
+  const accepted = frames(await post('send', { ...existing, turnId: 'continued', text: 'go' }))
+  assert.deepEqual((await accepted.next()).value, { type: 'session', sessionId: 'saved' })
   assert.equal((await accepted.next()).value.type, 'done')
   assert.ok((await accepted.next()).done)
   assert.deepEqual(attempts, [
-    ['prepare', 'saved', undefined],
-    ['send', 'saved', false],
-    ['prepare', 'saved', true],
-    ['send', 'saved', true],
+    ['prepare', 'saved'],
+    ['send', 'saved'],
   ])
+  await status(post('prepare', { ...existing, allowFork: true }), 400)
+  await status(post('send', { ...existing, turnId: 'legacy', text: 'go', allowFork: true }), 400)
 })
 
 test('stale preparation and plugin context return recoverable conflicts', async (t) => {

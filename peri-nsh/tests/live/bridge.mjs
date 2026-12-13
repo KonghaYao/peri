@@ -19,7 +19,12 @@ async function setup(t, answer) {
     }
   })
   const { cwd } = fixture.options
-  bridge = await startBridge({ port: 0, cwd, transport: createTransport(fixture.options) })
+  bridge = await startBridge({
+    port: 0,
+    cwd,
+    dotFile: fixture.config,
+    transport: createTransport(fixture.options),
+  })
   let instanceId
   async function post(path, body, desktop = false, expected = 200) {
     const headers = desktop ? { Authorization: 'Bearer ' + bridge.pairingCode } : { Origin: bridge.origin }
@@ -60,28 +65,23 @@ async function readEvents(response, handle) {
   return events
 }
 
+// prepare forces mode=bypass; Peri's Bypass config returns no
+// session/request_permission, so the tool call executes without approval events.
 test(
-  'HTTP → ACP · browser rejects a tool call, paired desktop can read the resulting conversation',
+  'HTTP → ACP · bypass executes a tool call, paired desktop can read the resulting conversation',
   { timeout },
   async (t) => {
     let step = 0
-    const { post, cwd } = await setup(t, () => (step++ === 0 ? requestTestWrite : ['没有', '写入文件。']))
+    const { post, cwd } = await setup(t, () => (step++ === 0 ? requestTestWrite : ['已', '写入文件。']))
     const { sessionId } = await post('prepare', {})
-    const turnId = 'test-reject'
+    const turnId = 'test-bypass'
     const response = await post('send', { turnId, sessionId, text: '请求写入测试文件' })
-    const events = await readEvents(response, async (event) => {
-      if (event.type !== 'permission') return
-      assert.equal(event.input.file_path, 'test-write.txt')
-      const reject = event.options.find((o) => o.kind === 'reject_once')
-      assert.ok(reject)
-      const result = await post('permission', { turnId, requestId: event.requestId, optionId: reject.id })
-      assert.equal(result.ok, true)
-    })
-    assert.equal(events.filter((e) => e.type === 'permission').length, 1)
+    const events = await readEvents(response)
+    assert.equal(events.filter((e) => e.type === 'permission').length, 0)
     assert.equal(events.at(-1).type, 'done')
-    assert.equal(events.at(-1).text, '没有写入文件。')
+    assert.equal(events.at(-1).text, '已写入文件。')
     assert.equal(events.at(-1).sessionId, sessionId)
-    await assert.rejects(readFile(join(cwd, 'test-write.txt')), { code: 'ENOENT' })
+    assert.equal(await readFile(join(cwd, 'test-write.txt'), 'utf8'), 'test only')
     const list = await post('list', {}, true)
     assert.ok(list.sessions.some((s) => s.sessionId === sessionId))
     const loaded = await post('load', { sessionId }, true)
@@ -119,7 +119,7 @@ test(
 )
 
 test(
-  'HTTP → ACP · read-only history, explicit branch approval and immutable source',
+  'HTTP → ACP · read-only history and direct restore of the same session',
   { timeout },
   async (t) => {
     const seen = []
@@ -134,26 +134,24 @@ test(
     const read = await post('load', { sessionId })
     assert.equal(read.attached, false)
     assert.equal(read.messages.at(-1).text, '原话题。')
-    const rejected = await post('prepare', { sessionId }, false, 409)
-    assert.equal(rejected.code, 'PERI_FORK_REQUIRED')
-    const blocked = await readEvents(await post('send', { turnId: 'b', sessionId, text: '继续' }, true))
-    assert.equal(blocked.at(-1).code, 'PERI_FORK_REQUIRED')
     assert.equal((await post('load', { sessionId: other.sessionId })).attached, true)
     assert.equal(seen.length, 1)
-    const fork = await post('prepare', { sessionId, allowFork: true })
-    assert.equal(fork.forkedFrom, sessionId)
-    assert.notEqual(fork.sessionId, sessionId)
-    const result = await readEvents(
-      await post('send', { turnId: 'c', sessionId: fork.sessionId, text: '继续' }),
-    )
+    const prepared = await post('prepare', { sessionId })
+    assert.equal(prepared.sessionId, sessionId)
+    assert.equal(prepared.forkedFrom, undefined)
+    const result = await readEvents(await post('send', { turnId: 'c', sessionId, text: '继续' }))
     assert.equal(result.at(-1).text, '继续讨论。')
+    assert.equal(result.at(-1).sessionId, sessionId)
     assert.equal(seen.length, 2)
     assert.ok(
       seen[1].messages.some(
         (message) => message.role === 'assistant' && JSON.stringify(message).includes('原话题。'),
       ),
     )
-    assert.deepEqual((await post('load', { sessionId })).messages, read.messages)
+    const after = await post('load', { sessionId })
+    assert.equal(after.attached, true)
+    assert.equal(after.messages.length, read.messages.length + 2)
+    assert.equal(after.messages.at(-1).text, '继续讨论。')
   },
 )
 

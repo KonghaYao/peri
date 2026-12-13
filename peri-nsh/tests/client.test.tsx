@@ -2,15 +2,31 @@ import {
   expect,
   open,
   test,
-  type App,
   type OpenOptions,
   type StubResponse,
-  type StubRequest,
 } from "nsh/test";
+import {
+  answer,
+  choices,
+  done,
+  endpoint,
+  frame,
+  info,
+  network,
+  openDesktop,
+  openWeb,
+  payload,
+  sent,
+  started,
+  storageOf,
+  testCode,
+  workspaceKey,
+  type Fixtures,
+} from "./helpers";
 
 // Manual time drives timers and streamed responses without real services or sleeps.
-async function launch(options: OpenOptions = {}) {
-  return open("../App.tsx", { width: 1365, height: 1022, platform: "linux", clock: {}, ...options });
+function launch(options: OpenOptions = {}) {
+  return openWeb(options);
 }
 
 test("项目工作台和侧栏", async () => {
@@ -31,7 +47,7 @@ test("快捷键搜索与打开聊天", async () => {
   const a = await launch();
   await a.press("收起侧栏");
   await a.keyboard.press("mod+k");
-  await a.type("搜索内容", "H01");
+  await a.type("搜索内容", "测试修复");
   await a.press("测试修复计划");
   expect(a.shows("分享聊天")).toBe(true);
   expect(a.texts().join(" ")).toContain("H01");
@@ -39,7 +55,6 @@ test("快捷键搜索与打开聊天", async () => {
 
 test("发消息、查看回复和分享", async () => {
   const a = await launch();
-  await a.press("新聊天");
   await a.type("消息", "验收消息");
   await a.submit("消息");
   await a.waitFor("复制回复");
@@ -96,7 +111,6 @@ test("来源增加、引用和移除", async () => {
 test("附件不在纯文字分享里泄漏", async () => {
   const a = await launch();
   a.onPick(() => [{ name: "notes.txt", type: "text/plain", data: new TextEncoder().encode("仅本次引用") }]);
-  await a.press("新聊天");
   await a.press("添加附件");
   await a.press("上传文件或图片");
   expect(a.shows("notes.txt")).toBe(true);
@@ -110,10 +124,14 @@ test("附件不在纯文字分享里泄漏", async () => {
 });
 
 test("停止后仍可继续发送", async () => {
-  const a = await launch();
-  await a.press("新聊天");
+  const a = await launch({
+    network: network({
+      ["POST " + endpoint + "send"]: { body: started, parts: [{ body: done("第一段内容"), delay: 5000 }] },
+    }),
+  });
   await a.type("消息", "第一轮");
   await a.press("发送");
+  await a.waitFor("停止生成");
   await a.press("停止生成");
   await a.waitFor("恢复输入");
   await a.press("恢复输入");
@@ -123,16 +141,6 @@ test("停止后仍可继续发送", async () => {
   await a.keyboard.press("mod+enter");
   await a.waitUntil(() => a.count("复制回复") === 2);
   expect(a.shows("停止生成")).toBe(false);
-});
-
-test("聊天和工作切换恢复上一个项目", async () => {
-  const a = await launch();
-  await a.press("label:聊天");
-  await a.type("消息", "个人草稿");
-  await a.press("label:工作");
-  expect(a.shows("打开 Peri登录对接问题")).toBe(true);
-  await a.press("label:聊天");
-  expect(a.value("消息")).toBe("个人草稿");
 });
 
 test("窄屏侧栏与搜索关闭", async () => {
@@ -145,83 +153,128 @@ test("窄屏侧栏与搜索关闭", async () => {
   expect(a.shows("打开侧栏")).toBe(true);
 });
 
-test("模型和插件", async () => {
+test("模型", async () => {
   const a = await launch();
-  await a.press("新聊天");
   await a.press("选择模型");
-  await a.press("Peri Local");
+  await a.press("Beta");
   await a.press("High");
   await a.press("确定");
-  expect(a.shows("Peri Local")).toBe(true);
+  expect(a.shows("Beta")).toBe(true);
   expect(a.shows("High")).toBe(true);
-  await a.press("插件");
-  await a.press("文本统计");
-  await a.press("完成 · 已选 1 个插件");
   await a.type("消息", "字数");
   await a.press("发送");
   await a.waitFor("复制回复");
+  expect(payload(a, "send").pluginIds).toBeUndefined();
+  expect(payload(a, "send").model).toBe("beta");
   await a.press("复制回复");
-  expect(a.clipboard()).toContain("2 个字符");
+  expect(a.clipboard()).toContain("第一段内容");
 });
 
-const endpoint = "http://127.0.0.1:49168/api/";
-const testCode = "temporary-test-token";
-const choices = {
-  model: "alpha",
-  effort: "low",
-  models: [
-    { id: "alpha", name: "Alpha" },
-    { id: "beta", name: "Beta" },
-  ],
-  efforts: [
-    { id: "low", name: "Low" },
-    { id: "high", name: "High" },
-  ],
-};
-const info = { version: "1", cwd: "/tmp/peri-nsh-test", desktop: true, instanceId: "test-instance-a" };
-const frame = (value: object) => JSON.stringify(value) + "\n";
-const started = frame({ type: "session", sessionId: "session-a" });
-const done = (text: string) => frame({ type: "done", sessionId: "session-a", stopReason: "end_turn", text });
-const answer = { body: started + frame({ type: "delta", text: "第一" }) + done("第一段内容") };
+async function connected(send: StubResponse = answer, storage = storageOf(), extra: Fixtures = {}) {
+  return openWeb({ storage, network: network({ ["POST " + endpoint + "send"]: send, ...extra }) });
+}
 
-type Fixtures = Record<string, StubResponse | ((r: StubRequest) => StubResponse)>;
-async function connected(
-  send: StubResponse = answer,
-  storage?: Record<string, string>,
-  extra: Fixtures = {},
-) {
-  const key = "POST " + endpoint;
-  const a = await launch({
-    storage,
+test("同源 web 自动连接并进入真实工作区", async () => {
+  const a = await openWeb();
+  expect(a.shows("SuperAgent")).toBe(true);
+  expect(a.shows("演示预览 · 非真实工作区")).toBe(false);
+  expect(sent(a, "info")).toHaveLength(1);
+  expect(sent(a, "list")).toHaveLength(1);
+});
+
+test("同源 web 自动连接失败后可在欢迎卡片重试", async () => {
+  let tries = 0;
+  const a = await open("../App.tsx", {
+    width: 1365,
+    height: 1022,
+    platform: "web",
+    clock: {},
+    storage: storageOf(),
     network: {
-      [key + "info"]: { body: info },
-      [key + "list"]: { body: { sessions: [] } },
-      [key + "prepare"]: { body: { ...choices, sessionId: "session-a" } },
-      [key + "plugins"]: { body: [{ id: "calc", name: "统计插件", description: "测试用例", enabled: true }] },
-      [key + "send"]: send,
-      [key + "permission"]: { body: { ok: true } },
-      [key + "cancel"]: { body: { ok: true } },
-      ...extra,
+      ["POST " + endpoint + "info"]: () => {
+        tries++;
+        return tries === 1 ? { status: 503, body: { error: "服务未就绪" } } : { body: info };
+      },
+      ["POST " + endpoint + "list"]: { body: { sessions: [] } },
     },
   });
-  await a.press("Peri 连接");
+  await a.waitFor("重试连接");
+  expect(a.shows("演示预览 · 非真实工作区")).toBe(true);
+  expect(a.shows("服务未就绪")).toBe(true);
+  await a.press("重试连接");
+  await a.waitFor("消息");
+  expect(a.shows("SuperAgent")).toBe(true);
+  expect(sent(a, "info")).toHaveLength(2);
+});
+
+test("桌面启动不自动连接，保留配对入口", async () => {
+  const a = await open("../App.tsx", {
+    width: 1365,
+    height: 1022,
+    platform: "linux",
+    clock: {},
+    storage: storageOf(),
+    network: network(),
+  });
+  expect(a.shows("演示预览 · 非真实工作区")).toBe(true);
+  expect(a.requests()).toHaveLength(0);
+  await a.press("连接 Peri");
+  expect(a.shows("桌面配对码")).toBe(true);
   await a.type("桌面配对码", testCode);
   await a.press("连接本机 Peri");
-  await a.waitFor("消息", { timeout: 1000 });
-  return a;
-}
-const sent = (a: App, route: string) => a.requests().filter((r) => r.url === endpoint + route);
-const payload = (a: App, route: string) => JSON.parse(sent(a, route).at(-1)?.body ?? "null");
-test("模拟 ACP 连接在演示与本机间隔离草稿与配对码", async () => {
-  const a = await connected();
-  expect(a.shows("SuperAgent")).toBe(false);
-  await a.type("消息", "本机草稿");
-  await a.press("Peri 连接");
-  await a.press("切换到演示模式");
+  await a.waitFor("消息");
   expect(a.shows("SuperAgent")).toBe(true);
+});
+
+test("欢迎卡片不写入演示存储或伪造连接", async () => {
+  const a = await open("../App.tsx", {
+    width: 1365,
+    height: 1022,
+    platform: "web",
+    clock: {},
+    network: {
+      ["POST " + endpoint + "info"]: { status: 502, body: { error: "Peri 未运行" } },
+    },
+  });
+  await a.waitFor("重试连接");
+  expect(a.shows("演示预览 · 非真实工作区")).toBe(true);
+  expect(a.shows("Peri 未运行")).toBe(true);
+  expect(a.storage()["peri.nsh.demo.v1"]).toBe(undefined);
+  expect(a.storage()[workspaceKey]).toBe(undefined);
+});
+
+test("web 不保留手动连接入口", async () => {
+  const a = await openWeb();
+  expect(a.shows("Peri 连接")).toBe(false);
+  await a.press("更多");
+  expect(a.shows("连接管理")).toBe(false);
+  await a.press("关闭");
+  await a.press("个人设置");
+  expect(a.shows("连接管理")).toBe(false);
+});
+
+test("欢迎卡片在手机宽度内完整显示", async () => {
+  const a = await open("../App.tsx", {
+    width: 390,
+    height: 844,
+    platform: "web",
+    clock: {},
+    network: {
+      ["POST " + endpoint + "info"]: { status: 502, body: { error: "Peri 未运行" } },
+    },
+  });
+  await a.waitFor("重试连接");
+  expect(a.layout("text:演示预览 · 非真实工作区")?.clipped).toBe(false);
+  expect(a.layout("text:重试连接")?.clipped).toBe(false);
+  expect(a.layout("text:SuperAgent")?.clipped).toBe(false);
+});
+
+test("同源 web 自动连接保留工作区草稿，不保存配对码", async () => {
+  const a = await openWeb();
+  await a.type("消息", "本机草稿");
+  await a.waitUntil(() => JSON.stringify(a.storage()).includes("本机草稿"));
   expect(JSON.stringify(a.storage())).not.toContain(testCode);
-  expect(a.texts().join(" ")).not.toContain("本机草稿");
-  const b = await connected(answer, a.storage());
+  const b = await openWeb({ storage: a.storage() });
   expect(b.value("消息")).toBe("本机草稿");
 });
 
@@ -291,7 +344,7 @@ test("同意审批必须携带当前回合标识", async () => {
 });
 
 test("关闭连接设置不改变活动请求地址与认证", async () => {
-  const a = await connected();
+  const a = await openDesktop();
   await a.press("Peri 连接");
   await a.clear("本机端口");
   await a.type("本机端口", "49169");
@@ -307,23 +360,19 @@ test("关闭连接设置不改变活动请求地址与认证", async () => {
   expect(Object.values(headers)).toContain(info.instanceId);
 });
 
-test("失败输入能恢复已引用的文件与插件", async () => {
+test("失败输入能恢复已引用的文件", async () => {
   const a = await connected({ status: 503, body: { error: "服务离线" } });
   a.onPick(() => [{ name: "test.txt", type: "text/plain", data: new TextEncoder().encode("文件内容") }]);
   await a.press("添加附件");
   await a.press("上传文件或图片");
-  await a.press("插件");
-  await a.waitFor("统计插件");
-  await a.press("统计插件");
-  await a.press("完成 · 已选 1 个插件");
   await a.press("发送");
   await a.waitFor("恢复输入");
-  expect(payload(a, "send").pluginIds).toEqual(["calc"]);
+  expect(payload(a, "send").pluginIds).toBeUndefined();
   expect(payload(a, "send").text).toContain("文件内容");
   await a.press("恢复输入");
   await a.press("收起侧栏");
   expect(a.shows("label:test.txt")).toBe(true);
-  expect(a.shows("label:统计插件")).toBe(true);
+  expect(a.shows("选择插件")).toBe(false);
 });
 
 test("在模型菜单重新确认时保留已选模型", async () => {
@@ -371,7 +420,6 @@ test("无效链接不写入工作区", async () => {
 test("取消选择文件不修改草稿", async () => {
   const a = await launch();
   a.onPick(() => null);
-  await a.press("新聊天");
   await a.type("消息", "临时草稿");
   await a.press("添加附件");
   await a.press("上传文件或图片");
@@ -399,7 +447,6 @@ test("个人显示名重启保留，项目分享只含标题和来源", async ()
 
 test("前后台切换立即保存待发草稿", async () => {
   const a = await launch();
-  await a.press("新聊天");
   await a.type("消息", "尚未发送");
   await a.setLifecycle("background");
   const b = await launch({ storage: a.storage() });
@@ -438,7 +485,7 @@ test("模型只发送已明确指定的变更", async () => {
   await a.press("发送");
   await a.waitFor("复制回复");
   expect(payload(a, "send").model).toBe("beta");
-  await a.press("新聊天");
+  await a.press("返回项目");
   await a.type("消息", "应用默认配置");
   await a.press("发送");
   await a.waitUntil(() => sent(a, "send").length === 2);
@@ -448,7 +495,6 @@ test("模型只发送已明确指定的变更", async () => {
 
 test("系统听写文字先进入草稿，不自动发送", async () => {
   const a = await launch();
-  await a.press("新聊天");
   await a.type("消息", "摘要");
   await a.press("语音输入");
   await a.type("听写结果", "测试一段话");
@@ -459,7 +505,7 @@ test("系统听写文字先进入草稿，不自动发送", async () => {
 });
 
 test("桌面端可从入口打开本机网页", async () => {
-  const a = await launch();
+  const a = await openDesktop();
   await a.press("打开桌面应用");
   await a.press("打开网页版");
   expect(a.openedUrls()).toEqual(["http://127.0.0.1:49168/"]);
@@ -470,6 +516,7 @@ test("Web 启动已配置桌面程序时不传可执行路径", async () => {
     platform: "web",
     network: {
       ["POST " + endpoint + "info"]: { body: info },
+      ["POST " + endpoint + "list"]: { body: { sessions: [] } },
       ["POST " + endpoint + "desktop"]: { body: { opened: true } },
     },
   });
@@ -494,36 +541,45 @@ test("删除未发送的来源时同时取消引用", async () => {
   expect(a.shows("label:Native Shell")).toBe(false);
 });
 
-test("只读导入历史，再确认创建分支后才发送", async () => {
+test("历史会话直接恢复同一会话标识，不创建分支", async () => {
   const a = await connected(answer, undefined, {
     ["POST " + endpoint + "list"]: { body: { sessions: [{ sessionId: "original", title: "旧会话" }] } },
     ["POST " + endpoint + "load"]: { body: { messages: [{ role: "user", text: "原始记录" }] } },
-    ["POST " + endpoint + "prepare"]: (req) => {
-      const body = JSON.parse(req.body ?? "{}");
-      return body.allowFork
-        ? { body: { ...choices, sessionId: "session-a" } }
-        : { status: 409, body: { code: "PERI_FORK_REQUIRED", error: "需确认" } };
-    },
+    ["POST " + endpoint + "prepare"]: { body: { ...choices, sessionId: "original" } },
   });
   await a.press("更多");
   await a.press("Peri 会话");
-  await a.press("旧会话");
+  await a.press("label:旧会话 >> nth=0");
   await a.waitFor("原始记录");
   expect(payload(a, "load")).toMatchObject({ sessionId: "original" });
   expect(sent(a, "prepare")).toHaveLength(0);
   await a.type("消息", "继续旧话题");
   await a.press("发送");
-  await a.waitFor("仅查看历史");
-  await a.press("仅查看历史");
-  expect(a.value("消息")).toBe("继续旧话题");
-  expect(sent(a, "send")).toHaveLength(0);
-  await a.press("发送");
-  await a.waitFor("创建分支并继续");
-  await a.press("创建分支并继续");
   await a.waitFor("复制回复");
-  expect(payload(a, "prepare")).toMatchObject({ sessionId: "original", allowFork: true });
+  expect(a.shows("创建分支并继续")).toBe(false);
+  expect(a.shows("仅查看历史")).toBe(false);
+  expect(payload(a, "prepare")).toEqual({ sessionId: "original" });
   expect(sent(a, "send")).toHaveLength(1);
-  expect(payload(a, "send")).toMatchObject({ sessionId: "session-a", text: "继续旧话题" });
+  expect(payload(a, "send")).toMatchObject({ sessionId: "original", text: "继续旧话题" });
+});
+
+test("历史会话恢复失败时保留只读历史并显示错误", async () => {
+  const a = await connected(answer, undefined, {
+    ["POST " + endpoint + "list"]: { body: { sessions: [{ sessionId: "original", title: "旧会话" }] } },
+    ["POST " + endpoint + "load"]: { body: { messages: [{ role: "user", text: "原始记录" }] } },
+    ["POST " + endpoint + "prepare"]: { status: 502, body: { error: "会话不存在或工作目录不匹配" } },
+  });
+  await a.press("更多");
+  await a.press("Peri 会话");
+  await a.press("label:旧会话 >> nth=0");
+  await a.waitFor("原始记录");
+  await a.type("消息", "继续旧话题");
+  await a.press("发送");
+  await a.waitFor("会话不存在或工作目录不匹配");
+  expect(a.shows("原始记录")).toBe(true);
+  expect(a.shows("创建分支并继续")).toBe(false);
+  expect(a.shows("仅查看历史")).toBe(false);
+  expect(sent(a, "send")).toHaveLength(0);
 });
 
 test("恢复失败输入前要确认是否覆盖新草稿", async () => {
@@ -531,6 +587,7 @@ test("恢复失败输入前要确认是否覆盖新草稿", async () => {
   await a.type("消息", "失败消息");
   await a.press("发送");
   await a.waitFor("恢复输入");
+  await a.clear("消息");
   await a.type("消息", "另一条消息");
   await a.press("恢复输入");
   await a.press("保留现有草稿");
@@ -559,45 +616,62 @@ test("会话准备期间移除附件会取消本次发送", async () => {
 });
 
 test("损坏的存储不会触发以示例覆盖", async () => {
-  const key = "peri.nsh.demo.v1";
-  const a = await launch({ storage: { [key]: "{" } });
+  const a = await open("../App.tsx", {
+    width: 1365,
+    height: 1022,
+    platform: "web",
+    clock: {},
+    storage: { [workspaceKey]: "{" },
+    network: network(),
+  });
   await a.waitFor("导出未读取的记录");
-  expect(a.storage()[key]).toBe("{");
-  await a.press("重试存储");
-  expect(a.storage()[key]).toBe("{");
+  expect(a.storage()[workspaceKey]).toBe("{");
+  expect(a.storage()["peri.nsh.demo.v1"]).toBe(undefined);
+  await a.press("导出未读取的记录");
   await a.press("关闭");
-  expect(a.shows("查看本地数据")).toBe(true);
+  expect(a.shows("导出未读取的记录")).toBe(true);
 });
 
 test("备份不需要连接模型或读取桌面配对码", async () => {
   const a = await launch();
+  const before = a.requests().length;
   await a.press("个人设置");
   await a.press("本地数据");
   expect(a.shows("备份当前工作区")).toBe(true);
-  expect(a.requests()).toHaveLength(0);
+  expect(a.requests()).toHaveLength(before);
 });
 
 test("项目重命名后回到正确的项目和草稿", async () => {
   const a = await launch();
+  await a.type("消息", "项目草稿");
   await a.press("项目选项");
   await a.press("项目设置");
   await a.type("项目名称", " 桌面版");
   await a.press("保存更改");
   expect(a.texts().join(" ")).toContain("桌面版");
-  expect(a.shows("编辑消息")).toBe(true);
-  await a.press("聊天");
-  await a.press("工作");
-  expect(a.shows("编辑消息")).toBe(true);
+  expect(a.value("消息")).toBe("项目草稿");
+  await a.press("Math Agent");
+  await a.press("SuperAgent 桌面版");
+  expect(a.value("消息")).toBe("项目草稿");
+  expect(a.shows("消息")).toBe(true);
 });
 
 test("重开本机工作区先确认连接，不保存密钥或自动联网", async () => {
-  const a = await connected();
+  const a = await openDesktop();
   await a.type("消息", "上次的草稿");
   await a.wait(300);
-  const b = await launch({ storage: a.storage() });
-  await b.waitFor("连接本机 Peri");
+  const b = await open("../App.tsx", {
+    width: 1365,
+    height: 1022,
+    platform: "linux",
+    clock: {},
+    storage: a.storage(),
+    network: network(),
+  });
+  expect(b.shows("演示预览 · 非真实工作区")).toBe(true);
+  expect(b.requests()).toHaveLength(0);
+  await b.press("连接 Peri");
   expect(b.value("桌面配对码")).toBe("");
-  expect(b.requests().length).toBe(0);
   expect(JSON.stringify(a.storage())).not.toContain(testCode);
 });
 
@@ -615,11 +689,11 @@ test("发送前可取消准备，迟到的会话不能发出消息", async () =>
   expect(a.shows("发送")).toBe(true);
 });
 
-test("关掉模型选择后不会因迟到的请求重新出现分支确认", async () => {
+test("迟到的恢复失败不会打开分支弹窗或发送", async () => {
   const a = await connected(answer, undefined, {
     ["POST " + endpoint + "prepare"]: {
-      status: 409,
-      body: { code: "PERI_FORK_REQUIRED", error: "需要确认" },
+      status: 502,
+      body: { error: "恢复失败" },
       delay: 1000,
     },
   });
@@ -628,36 +702,39 @@ test("关掉模型选择后不会因迟到的请求重新出现分支确认", as
   await a.press("关闭");
   await a.wait(1200);
   expect(a.shows("创建分支并继续")).toBe(false);
+  expect(a.shows("仅查看历史")).toBe(false);
   expect(sent(a, "send")).toHaveLength(0);
 });
 
-test("再次导入不会覆盖本地失败消息，允许保留或将原消息存档", async () => {
+test("再次打开 Peri 会话以远端历史为准，本地只保留失败草稿", async () => {
   const a = await connected({ status: 502, body: { error: "暂时不可用" } }, undefined, {
     ["POST " + endpoint + "list"]: { body: { sessions: [{ sessionId: "session-a", title: "旧会话" }] } },
     ["POST " + endpoint + "load"]: { body: { messages: [{ role: "user", text: "原始记录" }] } },
   });
   await a.press("更多");
   await a.press("Peri 会话");
-  await a.press("旧会话");
+  await a.press("label:旧会话 >> nth=0");
   await a.waitFor("原始记录");
   await a.type("消息", "失败消息");
   await a.press("发送");
   await a.waitFor("恢复输入");
   await a.wait(500);
-  expect(a.storage()["peri.nsh.acp.v1:" + info.cwd]).toContain("失败消息");
+  const raw = a.storage()["peri.nsh.acp.v1:" + info.cwd];
+  const stored = JSON.parse(raw);
+  expect(stored.threads).toBe(undefined);
+  expect(stored.messages).toBe(undefined);
+  expect(JSON.stringify(stored.sessions)).not.toContain("失败消息");
+  expect(stored.drafts["t:session-a"].text).toBe("失败消息");
   await a.press("更多");
   await a.press("Peri 会话");
   await a.press("label:旧会话 >> nth=0");
-  await a.waitFor("备份到归档并更新");
-  await a.press("备份到归档并更新");
   await a.waitFor("原始记录");
-  await a.wait(500);
-  expect(a.storage()["peri.nsh.acp.v1:" + info.cwd]).toContain("失败消息");
-  const records = JSON.parse(a.storage()["peri.nsh.acp.v1:" + info.cwd]).threads;
-  expect(records.length).toBe(2);
-  expect(records[0].sessionId).toBe("session-a");
-  expect(records[1].archived).toBe(true);
-  expect(records[1].sessionId).toBe(undefined);
+  expect(a.shows("备份到归档并更新")).toBe(false);
+  expect(a.value("消息")).toBe("失败消息");
+  const saved = JSON.parse(a.storage()["peri.nsh.acp.v1:" + info.cwd]);
+  expect(saved.sessions["session-a"]).toMatchObject({ project: "super" });
+  expect(JSON.stringify(saved)).not.toContain("原始记录");
+  expect(saved.drafts["t:session-a"].text).toBe("失败消息");
 });
 
 test("审批期间保留正在编辑的资料", async () => {
@@ -684,7 +761,6 @@ test("审批期间保留正在编辑的资料", async () => {
 
 test("窄屏侧栏中的快捷键不会发出隐藏的草稿", async () => {
   const a = await launch({ width: 390, height: 844 });
-  await a.press("聊天");
   await a.type("消息", "窄屏消息");
   await a.press("打开侧栏");
   await a.keyboard.press("mod+enter");
@@ -694,51 +770,67 @@ test("窄屏侧栏中的快捷键不会发出隐藏的草稿", async () => {
 });
 
 test("存储异常时不能用快捷键打开示例", async () => {
-  const a = await launch({ storage: { ["peri.nsh.demo.v1"]: "{" } });
-  await a.waitFor("导出未读取的记录");
-  await a.press("关闭");
+  const a = await open("../App.tsx", {
+    width: 1365,
+    height: 1022,
+    platform: "web",
+    clock: {},
+    storage: { [workspaceKey]: "{" },
+    network: network(),
+  });
+  await a.waitFor("重试连接");
   await a.keyboard.press("mod+k");
   expect(a.shows("搜索内容")).toBe(false);
 });
 
-test("生成中关闭可恢复附件和模型", async () => {
-  const a = await launch();
-  await a.press("聊天");
-  await a.press("添加附件");
-  await a.press("粘贴文字");
-  await a.type("名称", "报告");
-  await a.type("正文", "第一次报告");
-  await a.press("保存来源");
-  await a.press("选择模型");
-  await a.press("Peri Local");
-  await a.press("确定");
+test("生成中关闭后重开从 Peri 拉取历史，不保留本地发送副本", async () => {
+  const list = {
+    ["POST " + endpoint + "list"]: {
+      body: { sessions: [{ sessionId: "session-a", title: "中途退出" }] },
+    },
+  };
+  const a = await launch({
+    network: network({
+      ...list,
+      ["POST " + endpoint + "send"]: { body: started, parts: [{ body: done("第一段内容"), delay: 5000 }] },
+    }),
+  });
   await a.type("消息", "中途退出");
   await a.press("发送");
   await a.waitFor("停止生成");
   await a.setLifecycle("background");
-  const b = await launch({ storage: a.storage() });
-  await b.press("中途退出");
-  expect(b.shows("恢复输入")).toBe(true);
-  await b.press("恢复输入");
-  expect(b.shows("报告")).toBe(true);
-  expect(b.shows("Peri Local")).toBe(true);
-  expect(b.value("消息")).toBe("中途退出");
+  const before = a.storage()["peri.nsh.acp.v1:" + info.cwd];
+  expect(before).not.toContain("中途退出");
+  const b = await launch({
+    storage: a.storage(),
+    network: network({
+      ...list,
+      ["POST " + endpoint + "load"]: {
+        body: {
+          messages: [
+            { role: "user", text: "中途退出" },
+            { role: "assistant", text: "Peri 已保存的部分" },
+          ],
+        },
+      },
+    }),
+  });
+  await b.press("label:中途退出 >> nth=0");
+  await b.waitFor("Peri 已保存的部分");
+  expect(b.value("消息")).toBe("");
 });
 
 test("真实工作区解析失败时保留原数据备份入口", async () => {
-  const key = "POST " + endpoint;
-  const a = await launch({
-    storage: { ["peri.nsh.acp.v1:" + info.cwd]: "{" },
-    network: {
-      [key + "info"]: { body: info },
-      [key + "list"]: { body: { sessions: [] } },
-    },
+  const a = await open("../App.tsx", {
+    width: 1365,
+    height: 1022,
+    platform: "web",
+    clock: {},
+    storage: { [workspaceKey]: "{" },
+    network: network(),
   });
-  await a.press("Peri 连接");
-  await a.type("桌面配对码", testCode);
-  await a.press("连接本机 Peri");
-  await a.wait(1000);
-  expect(a.shows("导出未读取的记录")).toBe(true);
+  await a.waitFor("导出未读取的记录");
+  expect(a.storage()[workspaceKey]).toBe("{");
 });
 
 test("仅设置模型的新草稿也需要确认替换", async () => {
@@ -772,16 +864,15 @@ test("跨项目预览模型不会复用已经释放的空会话", async () => {
   await a.press("选择模型");
   await a.waitFor("Beta");
   await a.press("关闭");
-  await a.press("聊天");
-  await a.type("消息", "个人提问");
+  await a.type("消息", "新项目提问");
   await a.press("发送");
   await a.waitFor("复制回复");
-  expect(sent(a, "prepare")).toHaveLength(3);
+  expect(sent(a, "prepare")).toHaveLength(4);
   expect(payload(a, "send").sessionId).toBe("new-3");
 });
 
-test("插件预检失败后重新发送，不会引用已释放的空会话", async () => {
-  const a = await connected({ body: started + frame({ type: "error", error: "插件不可用" }) });
+test("发送失败后重新发送，不会引用已释放的空会话", async () => {
+  const a = await connected({ body: started + frame({ type: "error", error: "服务不可用" }) });
   await a.type("消息", "请重试");
   await a.press("发送");
   await a.waitFor("恢复输入");
@@ -789,13 +880,6 @@ test("插件预检失败后重新发送，不会引用已释放的空会话", as
   await a.press("发送");
   await a.waitUntil(() => sent(a, "send").length === 2);
   expect(payload(a, "prepare").sessionId).toBe(undefined);
-});
-
-test("预览插件时传递准备好的会话标识", async () => {
-  const a = await connected();
-  await a.press("插件");
-  await a.waitFor("统计插件");
-  expect(payload(a, "plugins").sessionId).toBe("session-a");
 });
 
 test("取消连接失败时不会误报已停止", async () => {
@@ -808,79 +892,4 @@ test("取消连接失败时不会误报已停止", async () => {
   await a.press("停止生成");
   await a.wait(9100);
   expect(a.texts().join(" ")).toContain("未确认停止");
-});
-
-test("插件按轮选择和修改安装配置分开，确认前不写入", async () => {
-  const base = {
-    id: "calc",
-    name: "统计插件",
-    enabled: true,
-    nextEnabled: true,
-    toggleSupported: true,
-    version: "0.1",
-  };
-  const a = await connected(answer, undefined, {
-    ["POST " + endpoint + "installations"]: {
-      body: [
-        { ...base, scope: "user" },
-        { ...base, scope: "project" },
-      ],
-    },
-    ["POST " + endpoint + "configurePlugin"]: { body: { id: "calc", scope: "project", enabled: false } },
-  });
-  await a.press("插件");
-  await a.waitFor("统计插件");
-  await a.press("统计插件");
-  await a.press("管理已安装插件");
-  await a.waitFor("统计插件 · 用户");
-  expect(payload(a, "installations")).toMatchObject({ sessionId: "session-a" });
-  await a.press("统计插件 · 用户");
-  await a.press("保持不变");
-  expect(sent(a, "configurePlugin")).toHaveLength(0);
-  await a.press("统计插件 · 项目");
-  await a.press("确认停用");
-  await a.waitFor("返回本轮插件");
-  expect(sent(a, "configurePlugin")).toHaveLength(1);
-  expect(payload(a, "configurePlugin")).toMatchObject({
-    sessionId: "session-a",
-    id: "calc",
-    scope: "project",
-    enabled: false,
-  });
-  expect(a.texts().join(" ")).toContain("重载后停用");
-  await a.press("返回本轮插件");
-  await a.waitFor("完成 · 已选 1 个插件");
-});
-
-test("本地示例不接触插件配置，服务拒绝修改后不虚报成功", async () => {
-  const example = await launch();
-  await example.press("插件");
-  expect(example.shows("管理已安装插件")).toBe(false);
-  const a = await connected(answer, undefined, {
-    ["POST " + endpoint + "installations"]: {
-      body: [
-        {
-          id: "calc",
-          name: "统计插件",
-          scope: "local",
-          enabled: true,
-          nextEnabled: true,
-          toggleSupported: true,
-        },
-      ],
-    },
-    ["POST " + endpoint + "configurePlugin"]: {
-      status: 409,
-      body: { error: "当前会话已切换", code: "PERI_SESSION" },
-    },
-  });
-  await a.press("插件");
-  await a.waitFor("统计插件");
-  await a.press("管理已安装插件");
-  await a.waitFor("统计插件 · 本地");
-  await a.press("统计插件 · 本地");
-  await a.press("确认停用");
-  await a.waitFor("重新读取");
-  expect(a.texts().join(" ")).toContain("当前会话已切换");
-  expect(a.texts().join(" ")).not.toContain("已保存");
 });

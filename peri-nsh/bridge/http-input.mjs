@@ -2,9 +2,10 @@ import { timingSafeEqual } from 'node:crypto'
 import { pluginScope } from './plugins.mjs'
 
 export class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code) {
     super(message)
     this.status = status
+    this.code = code
   }
 }
 
@@ -15,7 +16,7 @@ export function messageOf(error) {
 // Only expose error codes with a defined client recovery path.
 export function errorBody(error) {
   const result = { error: messageOf(error) }
-  if (['PERI_FORK_REQUIRED', 'PERI_SCOPE', 'PERI_SESSION'].includes(error?.code)) result.code = error.code
+  if (['PERI_SCOPE', 'PERI_SESSION'].includes(error?.code)) result.code = error.code
   return result
 }
 
@@ -127,11 +128,13 @@ const schemas = new Map([
   ['desktop', []],
   ['plugins', ['sessionId']],
   ['installations', ['sessionId']],
+  ['mcp', ['sessionId']],
   ['configurePlugin', ['sessionId', 'id', 'scope', 'enabled']],
   ['list', ['cursor']],
   ['load', ['sessionId']],
-  ['prepare', ['sessionId', 'allowFork']],
-  ['send', ['turnId', 'sessionId', 'text', 'model', 'effort', 'images', 'pluginIds', 'allowFork']],
+  ['prepare', ['sessionId']],
+  ['dot', []],
+  ['send', ['turnId', 'sessionId', 'text', 'model', 'effort', 'images', 'pluginIds']],
   ['cancel', ['turnId']],
   ['permission', ['turnId', 'requestId', 'optionId']],
 ])
@@ -140,9 +143,6 @@ export function validate(method, body) {
   const allowed = schemas.get(method)
   if (!allowed) throw new HttpError(404, '未知接口')
   fields(body, allowed)
-  if ('allowFork' in body && typeof body.allowFork !== 'boolean') {
-    throw new HttpError(400, 'allowFork 必须是布尔值')
-  }
   if (allowed.includes('turnId')) id(body.turnId, 'turnId', 128)
   switch (method) {
     case 'list':
@@ -160,6 +160,7 @@ export function validate(method, body) {
       break
     case 'plugins':
     case 'prepare':
+    case 'mcp':
       if ('sessionId' in body) id(body.sessionId, 'sessionId')
       break
     case 'send':

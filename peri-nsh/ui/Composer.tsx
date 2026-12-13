@@ -1,18 +1,16 @@
-import { computed, Scroll, Text, View, signal, type InputRef, keymap } from "nsh";
+import { Scroll, Text, View, signal, type InputRef, keymap } from "nsh";
 import { Input } from "nsh/base";
 import {
   adding,
   drawer,
-  selectedPluginIds,
   draft,
   edit,
   attached,
   options,
   phone,
-  plugins,
   show,
   tell,
-  toggleEntry,
+  toggleDraftSource,
   activeThread,
   current,
   fail,
@@ -33,9 +31,6 @@ export function Composer(p: { home?: boolean }) {
   const model = () =>
     options().models.find((m) => m.id === options().model)?.name || options().model || "Peri 默认";
   const effort = () => options().efforts.find((m) => m.id === options().effort)?.name || options().effort;
-  const selected = computed(() =>
-    selectedPluginIds().map((id) => ({ id, name: plugins().find((pl) => pl.id === id)?.name || id })),
-  );
   const placeholder = () => (p.home ? "给项目发送消息" : "发消息给 Peri");
   const rich = () => !editing() && draft().text.length < 280 && hasLink(draft().text) && !phone();
   const submit = () => {
@@ -62,7 +57,7 @@ export function Composer(p: { home?: boolean }) {
           zIndex: 1,
         }}
       >
-        <If when={attached().length + selected().length > 0}>
+        <If when={attached().length > 0}>
           <Scroll
             horizontal
             scrollbar={false}
@@ -70,12 +65,7 @@ export function Composer(p: { home?: boolean }) {
             contentStyle={{ ...row, gap: 6, paddingHorizontal: 8 }}
           >
             <Each of={attached()} key={(s) => s.id}>
-              {(s) => <Chip label={s().title} icon="x" click={() => toggleEntry("sources", s().id)} />}
-            </Each>
-            <Each of={selected()} key={(s) => s.id}>
-              {(s) => (
-                <Chip label={s().name} icon="x" selected click={() => toggleEntry("plugins", s().id)} />
-              )}
+              {(s) => <Chip label={s().title} icon="x" click={() => toggleDraftSource(s().id)} />}
             </Each>
           </Scroll>
         </If>
@@ -123,7 +113,7 @@ export function Composer(p: { home?: boolean }) {
           <Btn name="添加附件" icon="plus" size={25} width={39} height={39} click={() => adding(true)} />
           <View style={{ flex: 1 }} />
           <If when={preparing()}>
-            <Text style={{ fontSize: 13, flexShrink: 1, numberOfLines: 1, color: gray }}>正在准备会话…</Text>
+            <Text style={{ fontSize: 12, flexShrink: 1, numberOfLines: 1, color: gray }}>正在准备会话…</Text>
           </If>
           <Btn
             name="选择模型"
@@ -133,7 +123,7 @@ export function Composer(p: { home?: boolean }) {
             <Text
               style={{
                 color: ink,
-                fontSize: phone() ? 14 : 17.9,
+                fontSize: phone() ? 13 : 16.9,
                 letterSpacing: phone() ? 0 : 0.24,
                 flexShrink: 1,
                 numberOfLines: 1,
@@ -143,7 +133,7 @@ export function Composer(p: { home?: boolean }) {
             </Text>
             <If when={effort()}>
               <Text
-                style={{ fontSize: phone() ? 14 : 17.9, letterSpacing: phone() ? 0 : 0.24, color: "#984ae2" }}
+                style={{ fontSize: phone() ? 13 : 16.9, letterSpacing: phone() ? 0 : 0.24, color: "#984ae2" }}
               >
                 {effort()}
               </Text>
@@ -181,15 +171,7 @@ export function Composer(p: { home?: boolean }) {
             gap: phone() ? 0 : 10,
           }}
         >
-          <Btn name="文件" label="文件" icon="files" click={() => show("files")} color={gray} font={15.5} />
-          <Btn
-            name="项目插件"
-            label="插件"
-            icon="plugin"
-            click={() => show("plugins")}
-            color={gray}
-            font={15.5}
-          />
+          <Btn name="文件" label="文件" icon="files" click={() => show("files")} color={gray} font={14.5} />
           <View style={{ flex: 1 }} />
           <Btn
             name="打开桌面应用"
@@ -198,7 +180,7 @@ export function Composer(p: { home?: boolean }) {
             size={16}
             click={() => show("desktop")}
             color={gray}
-            font={15.5}
+            font={14.5}
           />
         </View>
       </If>

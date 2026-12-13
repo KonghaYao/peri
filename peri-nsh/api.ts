@@ -1,39 +1,49 @@
 import { batch, platform, UrlScheme, signal } from "nsh";
 import {
-  demo,
   draftKey,
-  data,
   thread,
   hostOptions,
-  plugins,
   switchWorkspace,
   port,
   pairing,
   instance,
   busy,
   activeThread,
+  ready,
   tell,
   fail,
-  change,
-  openThread,
-  show,
-  panel,
   epoch,
   visit,
   remember,
+  remote,
+  cursor,
+  dotSession,
 } from "./store";
-import { uid, type Message, type Options, type Plugin, type Thread } from "./domain";
+import { type McpServer, type Options, type SessionInfo } from "./domain";
 export const web = platform.os === "web";
 export const pending = signal("");
-export const remote = signal<{ sessionId: string; title: string; updatedAt?: string }[]>([]);
-export const cursor = signal("");
+export const connecting = signal(false);
+export const connectError = signal("");
 const prepared = new Map<string, string>();
-export const session = () => prepared.get(draftKey()) || thread()?.sessionId;
+const unconfirmed = new Set<string>();
+export const session = () => {
+  const key = draftKey();
+  const preparedId = prepared.get(key);
+  if (preparedId) return preparedId;
+  const id = thread()?.sessionId;
+  return id && !unconfirmed.has(id) ? id : undefined;
+};
 export function usedSession(key: string) {
   prepared.delete(key);
 }
+export function confirmSession(id: string) {
+  unconfirmed.delete(id);
+}
+export function unconfirmedSession(id: string) {
+  unconfirmed.add(id);
+}
 type Address = { port: string; pairing: string; instance: string };
-type HistoryPage = { sessions: ReturnType<typeof remote>; nextCursor?: string };
+type HistoryPage = { sessions: SessionInfo[]; nextCursor?: string };
 const live = (): Address => ({ port: port(), pairing: pairing(), instance: instance() });
 export function origin(target = live()) {
   if (web) {
@@ -46,7 +56,7 @@ export function origin(target = live()) {
     throw Error("请填写本地服务端口");
   return "http://127.0.0.1:" + target.port;
 }
-class ServerError extends Error {
+export class ServerError extends Error {
   constructor(
     message: string,
     readonly code?: string,
@@ -103,174 +113,98 @@ export async function guarded(f: () => Promise<void>) {
     busy.set(false);
   }
 }
-export async function connect(sample: boolean, newPort = port(), secret = pairing()) {
+async function attach(newPort: string, secret: string, page: number) {
+  let path = "",
+    history: HistoryPage = {
+      sessions: [],
+    };
+  const next = { port: newPort.trim(), pairing: secret.trim(), instance: "" };
+  if (!web && !next.pairing) throw Error("请输入终端显示的桌面配对码");
+  const info = await api<{ cwd: string; version: string; instanceId: string; dotSessionId?: string }>(
+    "info",
+    {},
+    next,
+  );
+  if (info.version !== "1" || !info.cwd || !info.instanceId) throw Error("当前服务版本不兼容");
+  path = info.cwd;
+  next.instance = info.instanceId;
+  history = await api<HistoryPage>("list", {}, next);
+  if (!(await switchWorkspace(path, page))) return false;
+  batch(() => {
+    prepared.clear();
+    unconfirmed.clear();
+    port.set(next.port);
+    pairing.set(next.pairing);
+    instance.set(next.instance);
+    dotSession.set(typeof info.dotSessionId === "string" ? info.dotSessionId : "");
+    remote.set(history.sessions);
+    cursor.set(history.nextCursor || "");
+  });
+  return true;
+}
+export async function connect(newPort = port(), secret = pairing()) {
+  connectError.set("");
   await guarded(async () => {
     const page = visit();
-    let path = "",
-      history: HistoryPage = { sessions: [] };
-    const next = { port: newPort.trim(), pairing: secret.trim(), instance: "" };
-    if (!sample) {
-      if (!web && !next.pairing) throw Error("请输入终端显示的桌面配对码");
-      const info = await api<{ cwd: string; version: string; instanceId: string }>("info", {}, next);
-      if (info.version !== "1" || !info.cwd || !info.instanceId) throw Error("当前服务版本不兼容");
-      path = info.cwd;
-      next.instance = info.instanceId;
-      history = await api<HistoryPage>("list", {}, next);
-    }
-    if (panel() !== "connect" || page !== visit()) return;
-    if (!(await switchWorkspace(sample, path, page))) return;
-    batch(() => {
-      prepared.clear();
-      if (!sample) {
-        port.set(next.port);
-        pairing.set(next.pairing);
-        instance.set(next.instance);
-      }
-      remote.set(history.sessions);
-      cursor.set(history.nextCursor || "");
-    });
-    tell(sample ? "已切换到演示模式" : "已连接 Peri");
-    void remember(sample);
+    if (await attach(newPort, secret, page)) {
+      tell("已连接 Peri");
+      void remember();
+    } else throw Error("连接已取消，请重试");
   });
+  if (!busy() && !ready() && pending()) connectError.set(pending());
 }
-export async function historyPage(more = false) {
-  const res = await api<HistoryPage>("list", more ? { cursor: cursor() } : {});
-  const items = more ? remote().slice() : [];
-  const seen = new Set(items.map((t) => t.sessionId));
-  for (const t of res.sessions)
-    if (!seen.has(t.sessionId)) {
-      items.push(t);
-      seen.add(t.sessionId);
-    }
-  remote.set(items);
-  cursor.set(res.nextCursor || "");
+// The bridge-served page is same-origin with its API; no manual pairing step is needed there.
+export async function autoConnect() {
+  if (!web) return;
+  connecting.set(true);
+  connectError.set("");
+  try {
+    const page = visit();
+    if (await attach(port(), "", page)) tell("已连接 Peri");
+    else throw Error("连接已取消，请重试");
+  } catch (e) {
+    connectError.set(e instanceof Error ? e.message : String(e));
+  } finally {
+    connecting.set(false);
+  }
 }
 export function useOptions(v: Options, key = draftKey()) {
   const { models, efforts, model, effort } = v;
   if (models) hostOptions.update((old) => ({ ...old, [key]: { models, efforts, model, effort } }));
 }
-export const conflict = signal<{ local: Thread; incoming: Thread } | null>(null);
-function acceptImport(t: Thread, copy?: Thread) {
-  const threads = data().threads.filter((item) => item.id !== t.id);
-  if (copy)
-    threads.push({
-      ...copy,
-      id: uid(),
-      title: copy.title + " · 本机副本",
-      sessionId: undefined,
-      archived: true,
-      localSnapshot: true,
-      pendingTasks: undefined,
-    });
-  change({ threads: [t, ...threads] });
-  openThread(t.id);
-}
-export function resolveImport(update: boolean) {
-  const result = conflict();
-  if (!result) return;
-  conflict.set(null);
-  if (update) acceptImport(result.incoming, result.local);
-  else openThread(result.local.id);
-}
-function sameHistory(local: Message[], incoming: Message[]) {
-  return (
-    local.length === incoming.length &&
-    local.every((m, i) => {
-      const other = incoming[i];
-      return (
-        !m.failed &&
-        !m.retry &&
-        m.role === other.role &&
-        m.text === other.text &&
-        JSON.stringify(m.files ?? []) === JSON.stringify(other.files ?? [])
-      );
-    })
-  );
-}
-export async function importThread(id: string) {
-  await guarded(async () => {
-    const page = visit();
-    const r = await api<{ messages: Message[] }>("load", { sessionId: id });
-    const old = data().threads.find((t) => t.sessionId === id);
-    const info = remote().find((t) => t.sessionId === id);
-    const t: Thread = {
-      archived: old?.archived,
-      id: old?.id || uid(),
-      project: old?.project || "",
-      title: old?.title || info?.title || "Peri 会话",
-      messages: r.messages.map((m) => ({ ...m, imported: true })),
-      updated: Date.parse(info?.updatedAt || "") || Date.now(),
-      sessionId: id,
-    };
-    if (panel() !== "history" || page !== visit()) return;
-    if (old && !sameHistory(old.messages, t.messages)) {
-      conflict.set({ local: old, incoming: t });
-      show("sync");
-      return;
-    }
-    if (old) openThread(old.id);
-    else acceptImport(t);
-  });
-}
-let resume: (() => void) | undefined;
-export function authorizeFork() {
-  const action = resume;
-  resume = undefined;
-  action?.();
-}
-export async function ensureSession(
-  allowFork: boolean,
-  retry: () => void,
-  signal?: AbortSignal,
-): Promise<boolean> {
+export async function ensureSession(retry: () => void, signal?: AbortSignal): Promise<boolean> {
   const key = draftKey(),
     instanceAtStart = epoch();
   const valid = () => key === draftKey() && instanceAtStart === epoch();
   const original = session(),
     page = visit();
   try {
-    const res = await post("prepare", { sessionId: original, ...(allowFork ? { allowFork } : {}) }, signal);
+    const res = await post("prepare", { sessionId: original }, signal);
     const r = (await res.json()) as Options & { sessionId: string };
     if (!valid() || visit() !== page || signal?.aborted) return false;
+    if (original && original !== r.sessionId) throw Error("Peri 未保持同一会话标识");
     // The host releases its prior empty session on a workspace change. Such
-    // sessions have no ACP history and cannot be looked up or forked.
+    // sessions have no ACP history and cannot be looked up.
     prepared.clear();
     prepared.set(key, r.sessionId);
-    if (original && original !== r.sessionId) {
-      const id = thread()?.id;
-      change({ threads: data().threads.map((t) => (t.id === id ? { ...t, sessionId: r.sessionId } : t)) });
-      tell("已从历史创建续聊分支");
-    }
+    confirmSession(r.sessionId);
     useOptions(r, key);
     return true;
   } catch (e) {
     if (!valid() || visit() !== page || signal?.aborted) return false;
     if (e instanceof ServerError && e.code === "PERI_SCOPE" && original && !thread()?.sessionId) {
       prepared.delete(key);
-      return await ensureSession(false, retry, signal);
-    }
-    if (e instanceof ServerError && e.code === "PERI_FORK_REQUIRED" && valid() && !allowFork) {
-      const before = panel();
-      resume = () => {
-        batch(() => {
-          show(before);
-          if (valid()) retry();
-        });
-      };
-      show("fork");
-      return false;
+      return await ensureSession(retry, signal);
     }
     throw e;
   }
 }
-export async function prepare(withPlugins: boolean, allowFork = false) {
-  if (demo() || busy()) return;
+export async function prepare() {
+  if (busy()) return;
   await guarded(async () => {
-    const key = draftKey();
-    if (!(await ensureSession(allowFork, () => void prepare(withPlugins, true)))) return;
-    if (withPlugins) {
-      const list = await api<Plugin[]>("plugins", { sessionId: session() });
-      if (draftKey() === key) plugins.set(list);
-    }
+    if (!(await ensureSession(() => void prepare()))) return;
   });
+}
+export async function mcpServers(sessionId?: string) {
+  return api<{ servers: McpServer[] }>("mcp", sessionId ? { sessionId } : {});
 }

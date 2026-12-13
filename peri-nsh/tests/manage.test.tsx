@@ -1,12 +1,13 @@
-import { expect, open, test, type App, type OpenOptions } from "nsh/test";
+import { expect, test, type App, type OpenOptions } from "nsh/test";
 import type { Workspace } from "../domain";
+import { done, endpoint, fixture, network, openWeb, sampleSessions, started, storageOf, workspaceKey } from "./helpers";
 
 function launch(options: OpenOptions = {}) {
-  return open("../App.tsx", { width: 1365, height: 1022, platform: "linux", clock: {}, ...options });
+  return openWeb(options);
 }
 async function saved(a: App): Promise<Workspace> {
   await a.wait(250);
-  return JSON.parse(a.storage()["peri.nsh.demo.v1"]);
+  return JSON.parse(a.storage()[workspaceKey]);
 }
 async function manage(a: App) {
   await a.press("项目选项");
@@ -57,55 +58,44 @@ test("在管理面板上传也不改草稿，附件入口可直接写入草稿",
   expect(next.drafts["p:super"].sources).toEqual([next.sources[0].id]);
 });
 
-test("添加来源从个人空间复制独立副本，原件和草稿不变，避免重复添加", async () => {
-  const a = await launch();
-  await a.press("聊天");
-  await a.press("添加附件");
-  await a.press("粘贴文字");
-  await writeNote(a, "个人笔记", "重要摘要");
-  const original = (await saved(a)).sources[0];
-  expect(original.project).toBe("");
-  await a.press("工作");
-  await a.press("项目来源");
-  await a.press("添加来源");
-  await a.press("从资料空间选择");
-  await a.press("个人笔记");
-  const w = await saved(a);
-  expect(w.sources[0].id).not.toBe(original.id);
-  expect(w.sources[0]).toMatchObject({ project: "super", body: original.body, title: original.title });
-  expect(w.sources[1]).toEqual(original);
-  expect(w.drafts["p:super"].sources).toEqual([]);
-  expect(w.drafts.new.sources).toEqual([original.id]);
+test("从其他项目复制资料副本，原件和草稿不变，避免重复添加", async () => {
+  const w = fixture();
+  w.sources.push({ id: "math-note", project: "math", kind: "note", title: "数学笔记", body: "重要摘要" });
+  const a = await launch({ storage: storageOf(w) });
+  const original = w.sources.find((s) => s.id === "math-note")!;
   await manage(a);
   await a.press("从资料空间选择");
-  await a.press("label:个人笔记 >> nth=0");
+  await a.press("数学笔记");
+  const next = await saved(a);
+  expect(next.sources[0]).toMatchObject({ project: "super", body: original.body, title: original.title });
+  expect(next.sources[0].id).not.toBe(original.id);
+  expect(next.sources.some((s) => s.id === original.id && s.project === "math")).toBe(true);
+  expect(next.drafts["p:super"].sources).toEqual([]);
+  await manage(a);
+  await a.press("从资料空间选择");
+  await a.press("label:数学笔记 >> nth=0");
   expect(a.shows("项目中已有这份资料")).toBe(true);
-  expect((await saved(a)).sources).toHaveLength(w.sources.length);
+  expect((await saved(a)).sources).toHaveLength(w.sources.length + 1);
   await a.press("关闭");
-  await a.press("个人笔记");
+  await a.press("数学笔记");
   await a.press("删除来源");
   await a.press("确认删除这份本地资料");
-  await saved(a);
-  const b = await launch({ storage: a.storage() });
-  await b.press("聊天");
-  expect(b.shows("label:个人笔记")).toBe(true);
+  const after = await saved(a);
+  expect(after.sources.some((s) => s.id === original.id && s.project === "math")).toBe(true);
 });
 
 test("修改已引用资料后，现有草稿保持引用，失败恢复不自动带上新版", async () => {
-  const a = await launch();
-  await a.press("聊天");
+  const a = await launch({
+    network: network({
+      ["POST " + endpoint + "send"]: { status: 502, body: { error: "暂时不可用" } },
+    }),
+  });
   await a.press("添加附件");
   await a.press("粘贴文字");
   await writeNote(a, "报告", "第一次报告");
   await a.type("消息", "请核对");
   await a.press("发送");
-  await a.waitFor("停止生成");
-  await a.press("停止生成");
   await a.waitFor("恢复输入");
-  await a.press("工作");
-  await a.press("资料空间");
-  await a.press("报告");
-  await a.press("在当前消息中引用");
   await a.press("资料空间");
   await a.press("label:报告 >> nth=0");
   await a.press("编辑来源");
@@ -113,36 +103,46 @@ test("修改已引用资料后，现有草稿保持引用，失败恢复不自�
   await a.press("保存来源");
   const w = await saved(a);
   expect(w.sources[0].body).toContain("第二次报告");
-  expect(w.drafts["p:super"].sources).toEqual([w.sources[0].id]);
-  await a.press("请核对");
+  expect(w.sessions["session-a"]).toMatchObject({ project: "super" });
+  expect(w.drafts["t:session-a"].sources).toEqual([w.sources[0].id]);
   await a.press("恢复输入");
+  await a.press("替换当前草稿");
   expect(a.value("消息")).toBe("请核对");
   expect(a.shows("label:报告")).toBe(false);
 });
 
 test("运行期间归档和移动被拒绝时不跳转，停止后能归档和恢复", async () => {
-  const a = await launch();
-  await a.press("聊天");
+  const a = await launch({
+    network: network({
+      ["POST " + endpoint + "send"]: { body: started, parts: [{ body: done("结果"), delay: 5000 }] },
+    }),
+  });
   await a.type("消息", "运行中");
   await a.press("发送");
   await a.waitFor("停止生成");
   await a.press("聊天选项");
   await a.press("归档聊天");
-  expect(a.shows("保存名称")).toBe(true);
+  expect(a.shows("设为未归属")).toBe(true);
   await a.press("label:SuperAgent >> nth=0");
-  expect(a.shows("保存名称")).toBe(true);
+  expect(a.shows("移动聊天")).toBe(true);
   await a.press("关闭");
   await a.press("停止生成");
   await a.waitFor("恢复输入");
   await a.press("聊天选项");
   await a.press("归档聊天");
-  const t = (await saved(a)).threads.find((t) => t.title === "运行中");
-  expect(t).toMatchObject({ project: "", archived: true });
-  const b = await launch({ storage: a.storage() });
+  expect((await saved(a)).sessions["session-a"]).toMatchObject({ project: "super", archived: true });
+  const b = await launch({
+    storage: a.storage(),
+    network: network({
+      ["POST " + endpoint + "list"]: {
+        body: { sessions: [...sampleSessions, { sessionId: "session-a", title: "运行中" }] },
+      },
+    }),
+  });
   await b.press("更多");
   await b.press("已归档");
-  await b.press("运行中");
-  expect(b.shows("恢复输入")).toBe(true);
+  await b.press("label:运行中 >> nth=0");
+  expect(b.shows("分享聊天")).toBe(true);
 });
 
 // 1x1 PNG. A file picker and pasted files pass through the same importer.
@@ -208,11 +208,9 @@ test("选择九个文件不会静默截断，多批附件也受每条八张图�
 });
 
 test("真实会话列表为无标题会话显示本地日期和会话标识", async () => {
-  const key = "POST http://127.0.0.1:49168/api/";
   const a = await launch({
-    network: {
-      [key + "info"]: { body: { version: "1", cwd: "/tmp/hist", instanceId: "demo", desktop: true } },
-      [key + "list"]: {
+    network: network({
+      ["POST " + endpoint + "list"]: {
         body: {
           sessions: [
             { sessionId: "a-01", title: "新聊天", updatedAt: "2026-05-23T15:35:00" },
@@ -220,12 +218,8 @@ test("真实会话列表为无标题会话显示本地日期和会话标识", as
           ],
         },
       },
-    },
+    }),
   });
-  await a.press("Peri 连接");
-  await a.type("桌面配对码", "temporary-test");
-  await a.press("连接本机 Peri");
-  await a.waitFor("消息");
   await a.press("更多");
   await a.press("Peri 会话");
   const labels = a.texts().join(" ");
@@ -236,7 +230,6 @@ test("真实会话列表为无标题会话显示本地日期和会话标识", as
 
 test("大文件、批次超额和错误编码均给出针对性提示，已有草稿保持不变", async () => {
   const a = await launch();
-  await a.press("聊天");
   await a.type("消息", "保留这份草稿");
   const MiB = 1024 * 1024;
   a.onPick(() => [{ name: "large.txt", data: new Uint8Array(MiB + 1) }]);
@@ -254,16 +247,14 @@ test("大文件、批次超额和错误编码均给出针对性提示，已有�
   expect(a.texts().join(" ")).toContain("bad.txt 无法读取");
   await a.press("关闭");
   const w = await saved(a);
-  expect(w.drafts.new.text).toBe("保留这份草稿");
-  expect(w.drafts.new.sources).toEqual([]);
+  expect(w.drafts["p:super"].text).toBe("保留这份草稿");
+  expect(w.drafts["p:super"].sources).toEqual([]);
   expect(w.sources).toHaveLength(2);
 });
 
-test("移除项目仅删除项目草稿，个人草稿、会话草稿和资料重启后仍可用", async () => {
+test("移除项目只删除项目草稿，聊天和资料保留为未分组", async () => {
   const a = await launch();
-  await a.press("聊天");
-  await a.type("消息", "个人草稿");
-  await a.press("工作");
+  await a.type("消息", "项目草稿");
   await a.press("打开 Peri登录对接问题");
   await a.type("消息", "会话草稿");
   await a.press("添加附件");
@@ -275,34 +266,37 @@ test("移除项目仅删除项目草稿，个人草稿、会话草稿和资料�
   await a.press("移除项目");
   await a.press("确认移除项目");
   const w = await saved(a);
+  const sid = sampleSessions.find((s) => s.title === "Peri登录对接问题")!.sessionId;
   expect(w.drafts["p:super"]).toBe(undefined);
-  expect(w.threads.some((t) => t.project === "super")).toBe(false);
+  expect(Object.values(w.sessions).some((s) => s.project === "super")).toBe(false);
   expect(w.sources.some((s) => s.project === "super")).toBe(false);
+  expect(w.sessions[sid]).toMatchObject({ project: "" });
+  expect(w.sources.find((s) => s.title === "Native Shell")).toMatchObject({ project: "" });
+  expect(w.drafts["t:" + sid].sources).toHaveLength(1);
   const b = await launch({ storage: a.storage() });
-  expect(b.value("消息")).toBe("个人草稿");
-  await b.press("Peri登录对接问题");
-  expect(b.value("消息")).toBe("会话草稿");
-  expect(b.shows("label:Native Shell")).toBe(true);
-  await b.press("工作");
-  expect(b.shows("项目选项")).toBe(true);
+  await b.press("资料空间");
+  expect(b.shows("Native Shell")).toBe(true);
+  expect((await saved(b)).sources.find((s) => s.title === "Native Shell")).toMatchObject({ project: "" });
 });
 
-test("移除聊天要先确认，只清理目标聊天和它的草稿", async () => {
-  const a = await open("../App.tsx", { width: 1365, height: 1022, clock: {} });
-  await a.press("Greeting response");
+test("移除本地归属要先确认，只清理归属和草稿", async () => {
+  const a = await launch();
+  const sid = sampleSessions.find((s) => s.title === "Peri登录对接问题")!.sessionId;
+  await a.press("打开 Peri登录对接问题");
   await a.type("消息", "保留到确认");
   await a.press("聊天选项");
-  await a.press("从本机移除聊天");
-  await a.press("保留聊天");
+  await a.press("移除本地归属");
+  await a.press("保留归属");
   await a.press("关闭");
   expect(a.value("消息")).toBe("保留到确认");
   await a.press("聊天选项");
-  await a.press("从本机移除聊天");
-  await a.press("确认移除本机记录");
+  await a.press("移除本地归属");
+  await a.press("确认移除本地归属");
   await a.wait(350);
-  const raw = a.storage()["peri.nsh.demo.v1"];
+  const raw = a.storage()[workspaceKey];
+  const w = JSON.parse(raw);
   expect(raw).not.toContain("保留到确认");
-  expect(raw).not.toContain("Greeting response");
-  expect(raw).toContain("Greeting exchange");
+  expect(w.sessions[sid]).toBe(undefined);
+  expect(w.drafts["t:" + sid]).toBe(undefined);
   expect(raw).toContain("Native Shell");
 });

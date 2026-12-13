@@ -6,7 +6,7 @@ import { Icon, ink } from "./controls";
 const linkColor = "#1d68b9";
 const matcher = /(https?:\/\/[^\s，。？！；、（）【】「」《》<>"]+)/gi;
 export const hasLink = (s: string) => /https?:\/\/[^\s]/i.test(s);
-export const draftFont = () => (phone() ? 16 : 17.55);
+export const draftFont = () => (phone() ? 15 : 16.55);
 
 export function RichDraft(p: { text: string; edit: () => void }) {
   return (

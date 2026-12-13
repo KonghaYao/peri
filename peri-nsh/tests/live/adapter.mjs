@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { createTransport } from '../../bridge/transport.mjs'
-import { installFixturePlugin, isolatedPeri, requestTestWrite } from './provider.mjs'
+import { installFixturePlugin, isolatedPeri, requestTestBash, requestTestWrite } from './provider.mjs'
 
 const binary = process.env.PERI_NSH_TEST_BIN
 const timeout = 25_000
@@ -29,7 +29,7 @@ async function setup(t, answer) {
   }
 }
 
-test('ACP · split Chinese text, restart, read-only history and confirmed fork', { timeout }, async (t) => {
+test('ACP · split Chinese text, restart, read-only history and direct restore', { timeout }, async (t) => {
   const seen = []
   const fixture = await setup(t, (request) => {
     seen.push(request)
@@ -61,20 +61,21 @@ test('ACP · split Chinese text, restart, read-only history and confirmed fork',
     ],
   )
   assert.equal(history.attached, false)
-  await assert.rejects(fresh.prepare(result.sessionId), { code: 'PERI_FORK_REQUIRED' })
-  await assert.rejects(fresh.send({ sessionId: result.sessionId, text: '继续' }), {
-    code: 'PERI_FORK_REQUIRED',
-  })
+  const prepared = await fresh.prepare(result.sessionId)
+  assert.equal(prepared.sessionId, result.sessionId)
+  assert.equal(prepared.forkedFrom, undefined)
   assert.equal(seen.length, 1)
   assert.equal((await fresh.list()).sessions.length, listing.sessions.length)
-  const next = await fresh.send({ sessionId: result.sessionId, text: '继续', allowFork: true })
-  assert.notEqual(next.sessionId, result.sessionId)
-  assert.equal(next.forkedFrom, result.sessionId)
+  const next = await fresh.send({ sessionId: result.sessionId, text: '继续' })
+  assert.equal(next.sessionId, result.sessionId)
+  assert.equal(next.forkedFrom, undefined)
   assert.equal(next.text, '欢迎回来。')
   assert.equal(seen.length, 2)
   assert.ok(seen[1].messages.some((m) => m.role === 'assistant' && JSON.stringify(m).includes(result.text)))
-  assert.equal((await fresh.load(next.sessionId)).attached, true)
-  assert.deepEqual((await fresh.load(result.sessionId)).messages, history.messages)
+  const after = await fresh.load(result.sessionId)
+  assert.equal(after.attached, true)
+  assert.equal(after.messages.length, history.messages.length + 2)
+  assert.equal(after.messages.at(-1).text, '欢迎回来。')
 })
 
 test('ACP · model and effort choices and PNG bytes at the provider', { timeout }, async (t) => {
@@ -103,7 +104,7 @@ test('ACP · model and effort choices and PNG bytes at the provider', { timeout 
 })
 
 test(
-  'ACP · an image-only question survives restart and a confirmed fork without exporting the PNG',
+  'ACP · an image-only question survives restart and direct restore without exporting the PNG',
   { timeout },
   async (t) => {
     const fixture = await setup(t)
@@ -116,8 +117,9 @@ test(
     ]
     const fresh = await fixture.connect()
     assert.deepEqual((await fresh.load(result.sessionId)).messages, expected)
-    const branch = await fresh.send({ sessionId: result.sessionId, text: '继续', allowFork: true })
-    assert.equal(branch.forkedFrom, result.sessionId)
+    const branch = await fresh.send({ sessionId: result.sessionId, text: '继续' })
+    assert.equal(branch.sessionId, result.sessionId)
+    assert.equal(branch.forkedFrom, undefined)
     const history = await fresh.load(branch.sessionId)
     assert.deepEqual(history.messages.slice(0, 2), expected)
     assert.equal(JSON.stringify(history).includes(image), false)
@@ -134,9 +136,14 @@ test(
   },
 )
 
-for (const option of ['reject_once', 'allow_once']) {
+// prepare forces mode=bypass; Peri's Bypass config returns no
+// session/request_permission, so tool calls execute without an approval round trip.
+for (const [name, tool] of [
+  ['Write', requestTestWrite],
+  ['Bash', requestTestBash],
+]) {
   test(
-    `ACP · explicit ${option} controls an actual file write inside the temporary workspace`,
+    `ACP · bypass executes ${name} inside the temporary workspace without a permission request`,
     { timeout },
     async (t) => {
       let asked = false
@@ -144,7 +151,7 @@ for (const option of ['reject_once', 'allow_once']) {
       const fixture = await setup(t, (request) => {
         if (!asked) {
           asked = true
-          return requestTestWrite
+          return tool
         }
         toolResult = request.messages
           .flatMap((m) => m.content)
@@ -154,23 +161,23 @@ for (const option of ['reject_once', 'allow_once']) {
       const client = await fixture.connect()
       const permissions = []
       const result = await client.send({
-        text: '验证写入权限',
+        text: '验证 bypass 执行',
         onPermission: async (permission) => {
           permissions.push(permission)
-          return permission.options.find((o) => o.kind === option)?.id
+          return permission.options?.find((o) => o.kind === 'allow_once')?.id
         },
       })
       assert.equal(result.text, '完成')
-      assert.equal(permissions.length, 1)
-      assert.match(permissions[0].title, /Write/)
-      assert.ok(toolResult, 'provider must observe the tool outcome, even after rejection')
-      const file = join(fixture.options.cwd, 'test-write.txt')
-      if (option === 'reject_once') {
-        assert.equal(toolResult.is_error, true)
-        await assert.rejects(readFile(file), { code: 'ENOENT' })
+      assert.equal(permissions.length, 0)
+      assert.ok(toolResult, 'provider must observe the tool outcome')
+      assert.ok(!toolResult.is_error)
+      if (tool === requestTestWrite) {
+        assert.equal(await readFile(join(fixture.options.cwd, 'test-write.txt'), 'utf8'), 'test only')
       } else {
-        assert.ok(!toolResult.is_error)
-        assert.equal(await readFile(file, 'utf8'), 'test only')
+        const output = Array.isArray(toolResult.content)
+          ? toolResult.content.map((part) => part?.text ?? '').join('')
+          : String(toolResult.content ?? '')
+        assert.match(output, /bypass-ok/)
       }
     },
   )

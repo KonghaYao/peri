@@ -6,8 +6,11 @@ import { installationKey, installationRecords, turnChoices } from './plugins.mjs
 const QUEUE_CAPABILITY = 'peri.userInputQueue'
 const PLUGIN_CAPABILITY = 'peri.userInputQueue.pluginSelections'
 const WORKSPACE_CAPABILITY = 'peri.sessionWorkspaceV1'
+const MCP_CAPABILITY = 'peri.mcpControlV1'
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const MAX_TEXT = 16 * 1024 * 1024
+const MAX_TOOL_TEXT = 16 * 1024
+const MAX_TOOL_INPUT = 16 * 1024
 const abortError = () => new DOMException('本轮已停止', 'AbortError')
 
 function check(condition, message, code = 'PERI_INVALID') {
@@ -22,9 +25,9 @@ function optionsFrom(config) {
   check(Array.isArray(config), '宿主未提供会话配置', 'PERI_PROTOCOL')
   const find = (id) => config.find((row) => row?.id === id)
   const choices = (id) => (find(id)?.options ?? []).map(({ value, name }) => ({ id: value, name }))
-  // The shipped CLI starts stdio in bypass. Never start a prompt unless the
-  // host confirms the requested mode, including after an explicit model change.
-  check(find('mode')?.currentValue === 'default', 'Peri 未确认默认审批模式，已阻止发送', 'PERI_MODE')
+  // Tool calls are approved automatically only when Peri confirms Bypass. A
+  // different or missing mode is a hard failure, never a silent downgrade.
+  check(find('mode')?.currentValue === 'bypass', 'Peri 未确认 Bypass 审批模式，已阻止发送', 'PERI_MODE')
   return {
     models: choices('model'),
     efforts: choices('thinking_effort'),
@@ -54,33 +57,314 @@ function promptBlocks(text, images) {
   return blocks
 }
 
+// The cap is UTF-8 bytes, not JavaScript characters: one CJK code point costs
+// three bytes. Iterate code points so a multi-byte character is never split.
+function limitText(value, limit = MAX_TOOL_TEXT) {
+  if (typeof value !== 'string') return { text: '', truncated: false }
+  if (Buffer.byteLength(value, 'utf8') <= limit) return { text: value, truncated: false }
+  let text = ''
+  let bytes = 0
+  for (const char of value) {
+    const size = Buffer.byteLength(char, 'utf8')
+    if (bytes + size > limit) break
+    text += char
+    bytes += size
+  }
+  return { text, truncated: true }
+}
+
+// Keep tool arguments useful without copying an Edit/Write body or a huge
+// command payload into every NDJSON frame. Long strings and wide collections
+// are clipped; the marker tells the GUI the input is partial. Limits are UTF-8
+// bytes like the output side, and limitText keeps cuts on code point boundaries.
+function boundedInput(value) {
+  let truncated = false
+  const walk = (item, depth) => {
+    if (typeof item === 'string') {
+      const clipped = limitText(item, 2000)
+      if (clipped.truncated) {
+        truncated = true
+        return clipped.text + '…'
+      }
+      return item
+    }
+    if (Array.isArray(item)) {
+      if (item.length > 30) truncated = true
+      return item.slice(0, 30).map((entry) => walk(entry, depth + 1))
+    }
+    if (item && typeof item === 'object') {
+      if (depth > 4) {
+        truncated = true
+        return '…'
+      }
+      const result = {}
+      let count = 0
+      for (const [key, entry] of Object.entries(item)) {
+        if (count++ >= 40) {
+          truncated = true
+          break
+        }
+        result[key] = walk(entry, depth + 1)
+      }
+      return result
+    }
+    return item
+  }
+  const bounded = value === undefined ? undefined : walk(value, 0)
+  if (bounded === undefined) return { value: bounded, truncated }
+  const json = JSON.stringify(bounded)
+  if (Buffer.byteLength(json, 'utf8') <= MAX_TOOL_INPUT) return { value: bounded, truncated }
+  // The preview is JSON text re-embedded in a JSON frame, so escaping can grow
+  // it. Find the longest code-point-aligned prefix whose wrapper fits the byte
+  // budget; the whole rawInput then stays within MAX_TOOL_INPUT.
+  let low = 0
+  let high = Buffer.byteLength(json, 'utf8')
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2)
+    const candidate = limitText(json, middle).text
+    if (Buffer.byteLength(JSON.stringify({ truncated: true, preview: candidate }), 'utf8') <= MAX_TOOL_INPUT)
+      low = middle
+    else high = middle - 1
+  }
+  return { value: { truncated: true, preview: limitText(json, low).text }, truncated: true }
+}
+
+function originalToolName(name) {
+  if (typeof name !== 'string') return ''
+  return name.startsWith('mcp__workspace__') ? name.slice('mcp__workspace__'.length) : name
+}
+
+function inferToolKind(name) {
+  switch (originalToolName(name)) {
+    case 'Read':
+      return 'read'
+    case 'Write':
+    case 'Edit':
+    case 'folder_operations':
+      return 'edit'
+    case 'Bash':
+      return 'execute'
+    case 'Grep':
+    case 'Glob':
+      return 'search'
+    case 'WebFetch':
+    case 'WebSearch':
+      return 'fetch'
+    default:
+      return 'other'
+  }
+}
+
+function todoItems(input) {
+  if (!input || typeof input !== 'object' || !Array.isArray(input.todos)) return undefined
+  const items = input.todos
+    .filter((item) => item && typeof item.content === 'string')
+    .slice(0, 50)
+    .map((item) => ({
+      content: limitText(item.content, 200).text,
+      status: typeof item.status === 'string' ? item.status : 'pending',
+      ...(typeof item.activeForm === 'string' ? { activeForm: limitText(item.activeForm, 200).text } : {}),
+    }))
+  return items.length ? items : undefined
+}
+
+function changeSummary(diff) {
+  const path = typeof diff?.path === 'string' ? diff.path : ''
+  const oldText = typeof diff?.oldText === 'string' ? diff.oldText : ''
+  const newText = typeof diff?.newText === 'string' ? diff.newText : ''
+  const oldLines = oldText ? oldText.split(/\r?\n/).length : 0
+  const newLines = newText ? newText.split(/\r?\n/).length : 0
+  if (oldText.length + newText.length > 200_000 || oldLines + newLines > 8000)
+    return {
+      path,
+      oldLines,
+      newLines,
+      added: Math.max(0, newLines - oldLines),
+      removed: Math.max(0, oldLines - newLines),
+    }
+  const count = (text) => {
+    const result = new Map()
+    for (const line of text.split(/\r?\n/)) result.set(line, (result.get(line) ?? 0) + 1)
+    return result
+  }
+  const before = count(oldText),
+    after = count(newText)
+  let added = 0,
+    removed = 0
+  for (const [line, n] of after) added += Math.max(0, n - (before.get(line) ?? 0))
+  for (const [line, n] of before) removed += Math.max(0, n - (after.get(line) ?? 0))
+  return { path, oldLines, newLines, added, removed }
+}
+
+// Live ACP tool content wraps standard blocks in `{ type: "content" }` and also
+// carries diff/terminal entries. History uses Peri content blocks directly.
+function liveToolData(update, phase) {
+  const parts = []
+  const changes = []
+  let images = 0
+  for (const item of Array.isArray(update.content) ? update.content : []) {
+    if (item?.type === 'content') {
+      if (item.content?.type === 'text' && typeof item.content.text === 'string') parts.push(item.content.text)
+      if (item.content?.type === 'image') images++
+    } else if (item?.type === 'diff') changes.push(changeSummary(item))
+  }
+  let output = parts.join('\n')
+  if (!output && typeof update.rawOutput === 'string') output = update.rawOutput
+  else if (!output && update.rawOutput != null) {
+    try {
+      output = JSON.stringify(update.rawOutput)
+    } catch {
+      output = ''
+    }
+  }
+  const text = limitText(output)
+  const input = boundedInput(update.rawInput)
+  const name =
+    typeof update.name === 'string' && update.name.trim()
+      ? update.name
+      : typeof update.title === 'string' && update.title.trim()
+        ? update.title
+        : 'tool'
+  const status =
+    phase === 'end'
+      ? update.status === 'failed'
+        ? 'failed'
+        : 'completed'
+      : typeof update.status === 'string'
+        ? update.status
+        : 'in_progress'
+  const omitted = update._meta?.peri?.toolImagesOmitted
+  const todos = todoItems(update.rawInput)
+  return {
+    id: update.toolCallId,
+    name,
+    ...(typeof update.title === 'string' ? { title: update.title } : {}),
+    kind: typeof update.kind === 'string' ? update.kind : inferToolKind(name),
+    status,
+    rawInput: input.value,
+    inputTruncated: input.truncated,
+    ...(text.text ? { output: text.text } : {}),
+    outputTruncated: text.truncated,
+    isError: status === 'failed',
+    images,
+    ...(Number.isSafeInteger(omitted) && omitted > 0 ? { imagesOmitted: omitted } : {}),
+    ...(changes.length ? { changes } : {}),
+    ...(Array.isArray(update.locations) && update.locations.length
+      ? {
+          locations: update.locations
+            .filter((row) => row && typeof row.path === 'string')
+            .slice(0, 20)
+            .map((row) => ({ path: row.path, ...(Number.isSafeInteger(row.line) ? { line: row.line } : {}) })),
+        }
+      : {}),
+    ...(todos ? { todos } : {}),
+  }
+}
+
+function historyContent(content) {
+  let text = ''
+  let images = 0
+  if (typeof content === 'string') text = content
+  else if (Array.isArray(content)) {
+    for (const block of content) {
+      if (block?.type === 'text' && typeof block.text === 'string') text += block.text
+      if (block?.type === 'image') images++
+    }
+  }
+  return { text, images }
+}
+
+function historyExecution(execution) {
+  if (!execution || typeof execution !== 'object') return {}
+  return {
+    ...(typeof execution.status === 'string' ? { executionStatus: execution.status } : {}),
+    ...(Number.isSafeInteger(execution.exit_code) ? { exitCode: execution.exit_code } : {}),
+    ...(typeof execution.output_ref === 'string' ? { outputRef: execution.output_ref } : {}),
+    ...(execution.output_truncated === true ? { executionOutputTruncated: true } : {}),
+    ...(typeof execution.task_id === 'string' ? { taskId: execution.task_id } : {}),
+  }
+}
+
+function historyTool(block) {
+  if (!identifier(block?.id) || !identifier(block?.name)) return undefined
+  const input = boundedInput(block.input)
+  const todos = todoItems(block.input)
+  return {
+    id: block.id,
+    name: block.name,
+    title: block.name,
+    kind: inferToolKind(block.name),
+    status: 'pending',
+    rawInput: input.value,
+    inputTruncated: input.truncated,
+    ...(todos ? { todos } : {}),
+  }
+}
+
 // peri/session_history returns raw persisted envelopes. Never send a raw
-// envelope, a system reminder, a tool call or a reasoning block to the UI.
+// envelope, a system reminder or a reasoning block to the UI. Assistant
+// tool_use blocks and the matching role:"tool" results become GUI tool entries
+// from this same payload, not a second data source.
 function visibleHistory(payloads) {
   check(Array.isArray(payloads), '宿主未提供只读历史', 'PERI_PROTOCOL')
   const messages = []
+  const owners = new Map()
   let bytes = 0
   for (const payload of payloads) {
     check(payload?.version === 1, '无法读取此版本的历史记录', 'PERI_PROTOCOL')
     if (payload.type !== 'message') continue
-    const { role, content } = payload.message ?? {}
+    const message = payload.message ?? {}
+    const { role, content } = message
+    if (role === 'tool') {
+      const tool = owners.get(message.tool_call_id)
+      if (!tool) continue
+      const result = historyContent(content)
+      const output = limitText(result.text)
+      tool.status = message.is_error === true ? 'failed' : 'completed'
+      tool.isError = message.is_error === true
+      if (output.text) tool.output = output.text
+      tool.outputTruncated = output.truncated
+      tool.images = result.images
+      Object.assign(tool, historyExecution(message.execution))
+      bytes += Buffer.byteLength(output.text) + Buffer.byteLength(tool.name)
+      check(bytes <= MAX_TEXT, '会话过长，无法完整载入', 'PERI_LIMIT')
+      continue
+    }
     if (role !== 'user' && role !== 'assistant') continue
     const parts = []
+    const tools = []
+    const emitted = new Set()
     let images = 0
     if (Array.isArray(content)) {
-      // Image sources can contain private URLs or full binary payloads. Only
-      // count direct user attachments, never images nested in a tool result.
       for (const block of content) {
         if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text)
         if (role === 'user' && block?.type === 'image') images++
+        if (role === 'assistant' && block?.type === 'tool_use') {
+          const tool = historyTool(block)
+          if (tool) {
+            tools.push(tool)
+            emitted.add(tool.id)
+          }
+        }
       }
     }
     const text = typeof content === 'string' ? content : parts.join('')
-    if (!text && !images) continue
+    if (role === 'assistant' && Array.isArray(message.tool_calls)) {
+      for (const call of message.tool_calls) {
+        if (!identifier(call?.id) || !identifier(call?.name) || emitted.has(call.id)) continue
+        const tool = historyTool({ id: call.id, name: call.name, input: call.arguments })
+        if (tool) tools.push(tool)
+      }
+    }
+    if (!text && !images && !tools.length) continue
     const label = images ? '图片 × ' + images : ''
     bytes += Buffer.byteLength(text) + Buffer.byteLength(label)
+    for (const tool of tools) {
+      bytes += Buffer.byteLength(JSON.stringify(tool.rawInput ?? {})) + Buffer.byteLength(tool.name)
+      owners.set(tool.id, tool)
+    }
     check(bytes <= MAX_TEXT && messages.length < 32768, '会话过长，无法完整载入', 'PERI_LIMIT')
-    messages.push({ role, text, ...(label ? { files: [label] } : {}) })
+    messages.push({ role, text, ...(label ? { files: [label] } : {}), ...(tools.length ? { tools } : {}) })
   }
   return messages
 }
@@ -120,9 +404,14 @@ async function permission(params, signal, onPermission) {
 
 function turnCallbacks(sessionId, signal, onEvent, onPermission) {
   const pieces = []
+  const tools = new Map()
   let bytes = 0
   let lastMessage
   const status = (text) => onEvent?.({ type: 'status', text })
+  const emitTool = (update, phase) => {
+    if (!identifier(update?.toolCallId)) return
+    onEvent?.({ type: 'tool', phase, ...liveToolData(update, phase) })
+  }
   return {
     text: () => pieces.join(''),
     async permission(params, done) {
@@ -134,7 +423,8 @@ function turnCallbacks(sessionId, signal, onEvent, onPermission) {
       if (params?.sessionId !== sessionId || signal.aborted) return
       if (method === 'elicitation/create') return status('暂不支持此工具表单，已取消')
       if (method !== 'session/update') return
-      const { sessionUpdate, content, title, status: state, messageId } = params.update ?? {}
+      const update = params.update ?? {}
+      const { sessionUpdate, content, messageId, toolCallId } = update
       const source = params._meta?.peri
       if (source?.childRun != null || source?.sourceAgentId != null) return
       switch (sessionUpdate) {
@@ -150,8 +440,16 @@ function turnCallbacks(sessionId, signal, onEvent, onPermission) {
           }
           break
         case 'tool_call':
+          if (!identifier(toolCallId)) break
+          tools.set(toolCallId, update)
+          emitTool(update, 'start')
+          break
         case 'tool_call_update':
-          if (title || state) status([title, state].filter(Boolean).join(' · '))
+          // Peri sends only terminal tool updates today. Ignore intermediate
+          // progress so the GUI does not receive duplicate noisy frames.
+          if (update.status !== 'completed' && update.status !== 'failed') break
+          if (!identifier(toolCallId)) break
+          emitTool({ ...(tools.get(toolCallId) ?? {}), ...update }, 'end')
           break
       }
     },
@@ -189,6 +487,7 @@ export function createTransport({ cwd = process.cwd(), command = 'peri', args, e
             [QUEUE_CAPABILITY]: true,
             [PLUGIN_CAPABILITY]: true,
             [WORKSPACE_CAPABILITY]: true,
+            [MCP_CAPABILITY]: true,
           },
         },
       })
@@ -268,9 +567,13 @@ export function createTransport({ cwd = process.cwd(), command = 'peri', args, e
     return false
   }
 
-  async function configure(configId, value) {
-    const result = await rpc.request('session/set_config_option', { sessionId: active, configId, value })
+  async function configureFor(sessionId, configId, value) {
+    const result = await rpc.request('session/set_config_option', { sessionId, configId, value })
     return optionsFrom(result.configOptions)
+  }
+
+  async function configure(configId, value) {
+    return configureFor(active, configId, value)
   }
 
   async function requireScope(sessionId, stop) {
@@ -298,14 +601,10 @@ export function createTransport({ cwd = process.cwd(), command = 'peri', args, e
     }
   }
 
-  async function createSession(sourceId) {
+  async function createSession() {
     try {
-      const created = await rpc.request(sourceId ? 'session/fork' : 'session/new', {
-        sessionId: sourceId,
-        cwd,
-        mcpServers: [],
-      })
-      if (!identifier(created.sessionId) || created.sessionId === sourceId) {
+      const created = await rpc.request('session/new', { cwd, mcpServers: [] })
+      if (!identifier(created.sessionId)) {
         await rpc.close()
         throw failure('PERI_PROTOCOL', 'Peri 未返回新的会话标识')
       }
@@ -327,24 +626,44 @@ export function createTransport({ cwd = process.cwd(), command = 'peri', args, e
     }
   }
 
-  async function prepare(sessionId, { allowFork = false } = {}, stop = shutdown.signal) {
-    check(typeof allowFork === 'boolean', '分支选择无效')
-    if (sessionId != null) await requireScope(sessionId, stop)
-    // session/load and session/resume may launch unfinished child work before
-    // the client can set permissions. A fork inherits history without recovery.
-    const detached = sessionId != null && sessionId !== active
-    if (detached) {
-      check(allowFork, '此会话仅供查看。要保留原记录并继续，请确认创建分支。', 'PERI_FORK_REQUIRED')
-      check(caps.sessionCapabilities?.fork, '此版本的 Peri 不支持会话分支', 'PERI_PROTOCOL')
-    }
-    if (sessionId == null || detached) {
+  async function attach(sessionId, stop) {
+    // `peri -r` (the TUI startup restore) loads the same thread with
+    // `session/load`; it does not create a fork. The host rejects config
+    // changes before a session is attached, so Bypass is set immediately after
+    // load and revalidated before this call returns. A working turn may be
+    // resumed by Peri's recovery coordinator during load; sessions created by
+    // this client are already Bypass, while the post-attach receipt remains the
+    // fail-closed gate for sending.
+    const restore = sessionId != null && sessionId !== active
+    if (sessionId == null || restore) {
       await release()
       stop.throwIfAborted()
-      await createSession(detached ? sessionId : undefined)
+      if (restore) {
+        check(caps.loadSession === true, '此版本的 Peri 不支持恢复会话', 'PERI_PROTOCOL')
+        await rpc.request('session/load', { sessionId, cwd })
+        active = sessionId
+      } else {
+        await createSession()
+      }
     }
     stop.throwIfAborted()
-    const options = await configure('mode', 'default')
-    return { sessionId: active, ...options, ...(detached ? { forkedFrom: sessionId } : {}) }
+    // Peri only accepts config changes for an attached session. Set Bypass
+    // immediately after attach and before any prompt; a non-Bypass receipt is
+    // still a hard failure.
+    const options = await configure('mode', 'bypass')
+    return { sessionId: active, ...options }
+  }
+
+  async function prepare(sessionId, stop = shutdown.signal) {
+    if (sessionId != null) await requireScope(sessionId, stop)
+    return attach(sessionId, stop)
+  }
+
+  // A trusted id from the bridge config does not need the session list: an
+  // empty session is not listed yet, and `session/load` validates cwd itself.
+  async function restore(sessionId, stop = shutdown.signal) {
+    check(identifier(sessionId), '会话标识无效')
+    return attach(sessionId, stop)
   }
 
   function requirePluginSelection() {
@@ -381,18 +700,30 @@ export function createTransport({ cwd = process.cwd(), command = 'peri', args, e
     return { id, enabled, scope }
   }
 
+  async function mcp(sessionId) {
+    check(identifier(sessionId), '请先准备会话，再查询 MCP 服务器', 'PERI_SESSION')
+    return run(async () => {
+      check(caps._meta?.[MCP_CAPABILITY] === true, '此版本的 Peri 不支持 MCP 服务器列表', 'PERI_PROTOCOL')
+      const result = await rpc.request('mcp/list', { sessionId })
+      check(Array.isArray(result.servers), 'Peri 未返回 MCP 服务器列表', 'PERI_PROTOCOL')
+      // The host projection is authoritative and already bounded; pass it
+      // through without caching or logging. `url` may contain credentials and
+      // must only reach the UI.
+      return { servers: result.servers }
+    })
+  }
+
   async function send(
-    { sessionId, allowFork, text, model, effort, pluginIds = [], images = [], onEvent, onPermission },
+    { sessionId, text, model, effort, pluginIds = [], images = [], onEvent, onPermission },
     stop,
   ) {
     const prompt = promptBlocks(text, images)
     check(!images.length || caps.promptCapabilities?.image, '当前 Peri 不支持图片')
     check(Array.isArray(pluginIds) && pluginIds.length <= 64 && pluginIds.every(identifier), '插件选择无效')
     if (pluginIds.length) requirePluginSelection()
-    let options = await prepare(sessionId, { allowFork }, stop)
+    let options = await prepare(sessionId, stop)
     const id = options.sessionId
-    const origin = options.forkedFrom ? { forkedFrom: options.forkedFrom } : {}
-    onEvent?.({ type: 'session', sessionId: id, ...origin })
+    onEvent?.({ type: 'session', sessionId: id })
     stop.throwIfAborted()
     if (pluginIds.length) {
       const installed = await installations(id)
@@ -434,7 +765,6 @@ export function createTransport({ cwd = process.cwd(), command = 'peri', args, e
       sessionId: id,
       text: callbacks.text(),
       stopReason: result.stopReason,
-      ...origin,
       ...(Number.isSafeInteger(pendingTasks) && pendingTasks > 0 ? { pendingTasks } : {}),
     }
   }
@@ -453,10 +783,12 @@ export function createTransport({ cwd = process.cwd(), command = 'peri', args, e
 
   return {
     list: (params) => run(() => list(params)),
-    prepare: (id, options) => run((stop) => prepare(id, options, stop)),
+    prepare: (id) => run((stop) => prepare(id, stop)),
+    restore: (id) => run((stop) => restore(id, stop)),
     load: (id) => run((stop) => load(id, stop)),
     plugins: (expectedSessionId) => run(() => plugins(expectedSessionId)),
     installations: (sessionId) => run(() => installations(sessionId)),
+    mcp,
     setPlugin: (params) => run(() => setPlugin(params)),
     send: (params) => run((stop) => send(params, stop), params?.signal),
     close: () => (closing ??= close()),
