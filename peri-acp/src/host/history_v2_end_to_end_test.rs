@@ -1,6 +1,6 @@
 //! H8：History V2 wire 端到端（真实 `ServerLoop` + MPSC transport + 临时 SQLite）。
 //!
-//! 本文件只补**同一条真实请求路径上的组合**：`initialize` 协商 → `session/load`
+//! 本文件只补**同一条真实请求路径上的组合**：`initialize` 协商 → `session/resume`
 //! initial → `_peri/history` page/seek/body → live `session/update` → `session/close`
 //! → 重复 load。各分层细节仍由 `history_v2_load_test`、`history_v2_adapter_*`、
 //! `history_service/*_test` 覆盖，这里不复制它们的断言矩阵。
@@ -23,8 +23,8 @@ const INITIAL_LIMIT: u32 = 2;
 
 fn initialize_params() -> Value {
     json!({
-        "protocolVersion": 1,
-        "clientCapabilities": {
+        "protocolVersion": 2, "info":{"name":"test", "version":"1"},
+        "capabilities": {
             "_meta": {
                 "peri.history": {
                     "versions": [2],
@@ -50,7 +50,7 @@ fn e2e_initial_meta(request_key: &str, limit: u32, target_bytes: u64) -> Value {
 }
 
 fn e2e_load_params(session_id: &str, meta: &Value) -> Value {
-    let mut params = json!({ "sessionId": session_id });
+    let mut params = json!({ "sessionId": session_id, "replayFrom":{"type":"start"} });
     params
         .as_object_mut()
         .unwrap()
@@ -98,7 +98,7 @@ async fn negotiate_v2(client: &crate::transport::mpsc::MpscClientTransport) {
         .send_request("initialize", initialize_params())
         .await
         .expect("本地 SQLite 已兑现 V2 读取端口，initialize 必须成功");
-    let meta = &reply["agentCapabilities"]["_meta"]["peri.history"];
+    let meta = &reply["capabilities"]["_meta"]["peri.history"];
     assert_eq!(meta["version"], 2, "服务端必须选择 V2：{reply}");
     assert_eq!(
         meta["selectedProfile"], "windowed",
@@ -299,7 +299,7 @@ async fn history_v2_end_to_end_initial_pages_seek_body_live_and_close() {
     // 2. 首屏：initial 携带 page、deliveryId 与 liveBoundary；V2 不发回放。
     let response = client
         .send_request(
-            "session/load",
+            "session/resume",
             e2e_load_params(
                 &sid,
                 &e2e_initial_meta("1", INITIAL_LIMIT, INITIAL_TARGET_BYTES),
@@ -569,7 +569,7 @@ async fn history_v2_end_to_end_initial_pages_seek_body_live_and_close() {
     task.abort();
 }
 
-/// 6. 同一连接重复 `session/load`：每次替换窗口，不触发 `capacity_exceeded`。
+/// 6. 同一连接重复 `session/resume`：每次替换窗口，不触发 `capacity_exceeded`。
 #[tokio::test]
 #[serial]
 async fn history_v2_end_to_end_repeated_loads_replace_window_without_capacity_error() {
@@ -588,7 +588,7 @@ async fn history_v2_end_to_end_repeated_loads_replace_window_without_capacity_er
     for key in 1..=3 {
         let response = client
             .send_request(
-                "session/load",
+                "session/resume",
                 e2e_load_params(
                     &sid,
                     &e2e_initial_meta(&key.to_string(), 2, INITIAL_TARGET_BYTES),

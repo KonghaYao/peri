@@ -15,7 +15,7 @@ function tools(docs: ChatDocument): Y.Map<Y.Map<unknown>> {
 test("live ACP tool cards keep public kind, arguments, and standard result content", () => {
     const docs = new ChatDocument();
     docs.accept(update("user_message_chunk", { messageId: "user-1", content: { type: "text", text: "read" } }));
-    docs.accept(update("tool_call", {
+    docs.accept(update("tool_call_update", {
         toolCallId: "call-1", title: "Read", kind: "read", status: "in_progress",
         arguments: { path: "README.md" },
     }));
@@ -31,7 +31,7 @@ test("live ACP tool cards keep public kind, arguments, and standard result conte
 test("terminal tool cards retain result and cannot regress on late updates", () => {
     const docs = new ChatDocument();
     docs.accept(update("user_message_chunk", { messageId: "user-1", content: { type: "text", text: "run" } }));
-    docs.accept(update("tool_call", { toolCallId: "call-1", title: "Bash", status: "in_progress" }));
+    docs.accept(update("tool_call_update", { toolCallId: "call-1", title: "Bash", status: "in_progress" }));
     docs.accept(update("tool_call_update", {
         toolCallId: "call-1", status: "failed", result: { contentText: "Tool execution failed" },
     }));
@@ -46,7 +46,7 @@ test("terminal tool cards retain result and cannot regress on late updates", () 
 test("permission-pending tool resumes and ACP replay uses the same public card fields", () => {
     const docs = new ChatDocument();
     docs.accept(update("user_message_chunk", { messageId: "user-1", content: { type: "text", text: "read" } }));
-    docs.accept(update("tool_call", {
+    docs.accept(update("tool_call_update", {
         toolCallId: "call-1", title: "Read", kind: "read", status: "pending",
         arguments: { path: "README.md" }, _meta: { periReplay: true },
     }));
@@ -69,13 +69,13 @@ test("permission-pending tool resumes and ACP replay uses the same public card f
 test("canonical rewind history reconstructs tool arguments and result content", () => {
     const docs = new ChatDocument();
     docs.accept({ jsonrpc: "2.0", method: "peri/agent_event", params: {
-        sessionId: "s1", event_json: JSON.stringify({ type: "rewind_completed", value: {
-            messages_json: JSON.stringify([
+        sessionId: "s1", event: { type: "rewind_completed", value: {
+            messages: [
                 { role: "user", id: "u1", content: "read" },
                 { role: "assistant", id: "a1", content: [{ type: "tool_use", id: "call-1", name: "Read", input: { path: "README.md" } }] },
                 { role: "tool", id: "t1", tool_call_id: "call-1", content: "file contents", is_error: false },
-            ]),
-        } }),
+            ],
+        } },
     } });
     const tool = tools(docs).get("call-1")!;
     expect(tool.get("arguments")).toEqual({ path: "README.md" });
@@ -87,7 +87,7 @@ test("completion remains attached to the assistant message that started the tool
     const docs = new ChatDocument();
     docs.accept(update("user_message_chunk", { messageId: "user-1", content: { type: "text", text: "read" } }));
     docs.accept(update("agent_message_chunk", { messageId: "assistant-1", content: { type: "text", text: "reading" } }));
-    docs.accept(update("tool_call", { toolCallId: "call-1", title: "Read", status: "in_progress" }));
+    docs.accept(update("tool_call_update", { toolCallId: "call-1", title: "Read", status: "in_progress" }));
     docs.accept(update("agent_message_chunk", { messageId: "assistant-2", content: { type: "text", text: "afterwards" } }));
     docs.accept(update("tool_call_update", { toolCallId: "call-1", status: "completed",
         result: { contentText: "done" } }));

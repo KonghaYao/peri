@@ -30,7 +30,7 @@ async fn live_updates_are_held_during_replay_and_flushed_after_the_reply() {
         )
         .await;
     let forwarded = harness.expect_forwarded().await;
-    assert_eq!(forwarded.method, "session/load");
+    assert_eq!(forwarded.method, "session/resume");
 
     // Replay-marked chunks stream, and each message gets one replacement
     // boundary before its first chunk.
@@ -142,7 +142,6 @@ async fn a_cursorless_resume_of_an_attached_session_only_snapshots_state() {
         .await;
     // No `replay_complete`: the request asked for no replay.
     expect_state(&harness, "A", "running").await;
-    harness.fetch_config("A", json!([])).await;
     let (answered, result) = harness.expect_out().await.response();
     assert_eq!(answered, id);
     assert!(result.is_ok());
@@ -213,7 +212,7 @@ async fn a_cancel_during_replay_still_stops_the_turn_and_converges_to_idle() {
         )
         .await;
     let forwarded = harness.expect_forwarded().await;
-    assert_eq!(forwarded.method, "session/load");
+    assert_eq!(forwarded.method, "session/resume");
 
     harness
         .notification("session/cancel", json!({"sessionId": "A"}))
@@ -275,7 +274,7 @@ async fn a_pending_resume_never_drops_the_turn_end() {
         )
         .await;
     // The host's turn lock rejection reaches a v2 client as the stable Peri
-    // busy code, not as the host's overloaded `-32010` (v1 surface only).
+    // busy code, not as the host's overloaded `-32010`.
     let error = expect_error(&harness, resume, -32020).await;
     let data = error.data.expect("busy data");
     assert_eq!(data["reason"], "session_busy");
@@ -292,7 +291,7 @@ async fn a_pending_resume_never_drops_the_turn_end() {
         )
         .await;
     let forwarded = harness.expect_forwarded().await;
-    assert_eq!(forwarded.method, "session/load");
+    assert_eq!(forwarded.method, "session/resume");
 }
 
 #[tokio::test]
@@ -303,7 +302,7 @@ async fn a_failed_replay_reports_the_busy_session_with_a_stable_code() {
     begin_turn(&harness, "A").await;
 
     // The adapter accepts the replay and holds live updates, but the host's
-    // per-session prompt lock refuses `session/load` while the turn runs. The
+    // per-session prompt lock refuses `session/resume` while the turn runs. The
     // client must see one stable Peri code and reason, not the host's `-32010`.
     let replay = RequestId::Number(4700);
     harness
@@ -314,7 +313,7 @@ async fn a_failed_replay_reports_the_busy_session_with_a_stable_code() {
         )
         .await;
     let forwarded = harness.expect_forwarded().await;
-    assert_eq!(forwarded.method, "session/load");
+    assert_eq!(forwarded.method, "session/resume");
     harness
         .respond(
             forwarded.id,
@@ -411,7 +410,7 @@ async fn a_failed_replay_publishes_the_state_transition_the_hold_swallowed() {
             )
             .await;
         let forwarded = harness.expect_forwarded().await;
-        assert_eq!(forwarded.method, "session/load");
+        assert_eq!(forwarded.method, "session/resume");
 
         // The turn ends while the replay holds the slot: the state transition is
         // suppressed (stale snapshots are not parked) and must not be lost when
@@ -560,7 +559,7 @@ async fn a_failed_takeover_keeps_the_pending_owner_attaching() {
         )
         .await;
     let b_forwarded = harness.expect_forwarded().await;
-    assert_eq!(b_forwarded.method, "session/load");
+    assert_eq!(b_forwarded.method, "session/resume");
 
     harness
         .respond(
@@ -590,7 +589,6 @@ async fn a_failed_takeover_keeps_the_pending_owner_attaching() {
     let info = harness.expect_out().await.update();
     assert_eq!(info["sessionUpdate"], "session_info_update");
     assert_eq!(info["title"], "Y");
-    harness.fetch_config("A", json!([])).await;
     let (answered, result) = harness.expect_out().await.response();
     assert_eq!(answered, a);
     assert!(result.is_ok());
@@ -813,7 +811,6 @@ async fn a_cancel_while_a_cursorless_resume_is_pending_still_reaches_the_turn() 
         .respond(forwarded.id, Ok(json!({"sessionId": "A"})))
         .await;
     expect_state(&harness, "A", "idle").await;
-    harness.fetch_config("A", json!([])).await;
     let (answered, result) = harness.expect_out().await.response();
     assert_eq!(answered, resume);
     assert!(result.is_ok());
@@ -837,7 +834,6 @@ async fn a_cancel_while_a_cursorless_resume_is_pending_still_reaches_the_turn() 
         .respond(idle_forwarded.id, Ok(json!({"sessionId": "A"})))
         .await;
     expect_state(&harness, "A", "idle").await;
-    harness.fetch_config("A", json!([])).await;
     let (answered, result) = harness.expect_out().await.response();
     assert_eq!(answered, idle_resume);
     assert!(result.is_ok());
@@ -847,23 +843,30 @@ async fn a_cancel_while_a_cursorless_resume_is_pending_still_reaches_the_turn() 
 fn a_replayed_broadcast_keeps_only_the_newest_metadata_snapshot_per_kind() {
     let mut deferred = super::Deferred::default();
     deferred.begin();
-    deferred.hold(json!({"sessionUpdate": "available_commands_update",
-                         "availableCommands": [{"name": "stale"}]}));
-    deferred.hold(json!({"sessionUpdate": "config_option_update", "configOptions": []}));
-    deferred.hold(json!({"sessionUpdate": "available_commands_update",
-                         "availableCommands": [{"name": "fresh"}]}));
+    deferred.hold(
+        json!({"sessionId":"A","update":{"sessionUpdate": "available_commands_update",
+                         "availableCommands": [{"name": "stale"}]}}),
+    );
+    deferred.hold(json!({"sessionId":"A","update":{"sessionUpdate": "config_option_update", "configOptions": []}}));
+    deferred.hold(
+        json!({"sessionId":"A","update":{"sessionUpdate": "available_commands_update",
+                         "availableCommands": [{"name": "fresh"}]}}),
+    );
     let flushed = deferred.finish();
     assert_eq!(
         flushed
             .iter()
-            .map(|update| update["sessionUpdate"].clone())
+            .map(|update| update["update"]["sessionUpdate"].clone())
             .collect::<Vec<_>>(),
         vec![
             json!("config_option_update"),
             json!("available_commands_update")
         ]
     );
-    assert_eq!(flushed[1]["availableCommands"][0]["name"], "fresh");
+    assert_eq!(
+        flushed[1]["update"]["availableCommands"][0]["name"],
+        "fresh"
+    );
 }
 
 #[test]
@@ -873,18 +876,24 @@ fn session_info_patches_are_all_kept_in_arrival_order() {
     // or the title and the timestamp below would overwrite each other.
     let mut deferred = super::Deferred::default();
     deferred.begin();
-    deferred.hold(json!({"sessionUpdate": "session_info_update", "title": "First"}));
-    deferred.hold(json!({"sessionUpdate": "available_commands_update",
-                         "availableCommands": [{"name": "stale"}]}));
-    deferred.hold(json!({"sessionUpdate": "session_info_update",
-                         "updatedAt": "2026-01-02T03:04:05Z"}));
-    deferred.hold(json!({"sessionUpdate": "available_commands_update",
-                         "availableCommands": [{"name": "fresh"}]}));
+    deferred.hold(json!({"sessionId":"A","update":{"sessionUpdate": "session_info_update", "title": "First"}}));
+    deferred.hold(
+        json!({"sessionId":"A","update":{"sessionUpdate": "available_commands_update",
+                         "availableCommands": [{"name": "stale"}]}}),
+    );
+    deferred.hold(
+        json!({"sessionId":"A","update":{"sessionUpdate": "session_info_update",
+                         "updatedAt": "2026-01-02T03:04:05Z"}}),
+    );
+    deferred.hold(
+        json!({"sessionId":"A","update":{"sessionUpdate": "available_commands_update",
+                         "availableCommands": [{"name": "fresh"}]}}),
+    );
     let flushed = deferred.finish();
     assert_eq!(
         flushed
             .iter()
-            .map(|update| update["sessionUpdate"].clone())
+            .map(|update| update["update"]["sessionUpdate"].clone())
             .collect::<Vec<_>>(),
         vec![
             json!("session_info_update"),
@@ -894,12 +903,58 @@ fn session_info_patches_are_all_kept_in_arrival_order() {
         "both patches survive, in arrival order; the stale whole table is dropped \
          and the fresh one keeps its own arrival position"
     );
-    assert_eq!(flushed[0]["title"], "First");
-    assert!(flushed[0].get("updatedAt").is_none());
-    assert_eq!(flushed[1]["updatedAt"], "2026-01-02T03:04:05Z");
-    assert!(flushed[1].get("title").is_none());
+    assert_eq!(flushed[0]["update"]["title"], "First");
+    assert!(flushed[0]["update"].get("updatedAt").is_none());
+    assert_eq!(flushed[1]["update"]["updatedAt"], "2026-01-02T03:04:05Z");
+    assert!(flushed[1]["update"].get("title").is_none());
     assert_eq!(
-        flushed[2]["availableCommands"][0]["name"], "fresh",
+        flushed[2]["update"]["availableCommands"][0]["name"], "fresh",
         "replace-whole tables still keep only the newest"
     );
+}
+
+#[tokio::test]
+async fn replay_preserves_the_only_correlated_idle_envelope() {
+    for succeeds in [true, false] {
+        let mut sdk = Harness::start();
+        sdk.negotiate_with(json!({"_meta":{"peri.extensions":true}}))
+            .await;
+        sdk.open("A").await;
+        begin_turn(&sdk, "A").await;
+        let id = RequestId::Number(4501);
+        sdk.request(
+            id.clone(),
+            "session/resume",
+            json!({
+                "sessionId":"A","cwd":CWD,"replayFrom":replay_start()
+            }),
+        )
+        .await;
+        let forwarded = sdk.expect_forwarded().await;
+        sdk.send_done("A", "error").await;
+        sdk.expect_quiet().await;
+        if succeeds {
+            sdk.respond(forwarded.id, Ok(json!({"sessionId":"A"})))
+                .await;
+            assert_eq!(
+                sdk.expect_out().await.update()["sessionUpdate"],
+                "replay_complete"
+            );
+        } else {
+            sdk.respond(forwarded.id, Err(AcpError::new(-32010, "busy")))
+                .await;
+            assert!(sdk.expect_out().await.response().1.is_err());
+        }
+        let (method, params) = sdk.expect_out().await.notification();
+        assert_eq!(method, "session/update");
+        assert_eq!(params["_meta"]["peri.requestId"], "run-id");
+        assert_eq!(
+            params["update"],
+            crate::session::event_sink::idle_update("error")
+        );
+        if succeeds {
+            assert!(sdk.expect_out().await.response().1.is_ok());
+        }
+        sdk.expect_quiet().await;
+    }
 }

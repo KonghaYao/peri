@@ -140,13 +140,13 @@ fn test_handle_plan_update_multiple_entries() {
     crate::kit::atoms::init_atoms();
     *crate::kit::atoms::TODO_ITEMS.state().write() = Vec::new();
 
-    let plan_json = json!({
+    let plan_json = json!({ "plan":{"type":"items","planId":"test",
         "entries": [
             {"content": "Task 1", "status": "in_progress", "priority": "medium"},
             {"content": "Task 2", "status": "pending", "priority": "medium"},
             {"content": "Task 3", "status": "completed", "priority": "medium"}
         ]
-    });
+    }});
 
     super::handle_plan_update(&plan_json);
 
@@ -163,9 +163,9 @@ fn test_handle_plan_update_empty_entries() {
     crate::kit::atoms::init_atoms();
     *crate::kit::atoms::TODO_ITEMS.state().write() = Vec::new();
 
-    let plan_json = json!({
+    let plan_json = json!({ "plan":{"type":"items","planId":"test",
         "entries": []
-    });
+    }});
 
     super::handle_plan_update(&plan_json);
 

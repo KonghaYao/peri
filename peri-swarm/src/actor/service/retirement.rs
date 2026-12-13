@@ -71,6 +71,10 @@ pub(crate) struct RetirementBlockers {
     pub(crate) recovering: bool,
     /// 由宿主报告（或最近一次核对）的后台工作数；不是续期凭证。
     pub(crate) pending_background: u32,
+    /// 仍有下一次触发、等待交付或正在处理的定时任务。
+    pub(crate) active_cron: bool,
+    /// 本次无法证明定时任务已结束，下次空闲检查重新查询。
+    pub(crate) cron_unconfirmed: bool,
     /// 持久行仍为 `running`。
     pub(crate) durable_running: bool,
     /// 持久 turn 仍为 open。
@@ -92,6 +96,8 @@ impl RetirementBlockers {
             && self.subscriptions == 0
             && !self.recovering
             && self.pending_background == 0
+            && !self.active_cron
+            && !self.cron_unconfirmed
             && !self.durable_running
             && !self.durable_open_turn
             && !self.vault_live
@@ -115,6 +121,8 @@ impl RetirementBlockers {
             "subscriptions": self.subscriptions,
             "recovering": self.recovering,
             "pendingBackground": self.pending_background,
+            "activeCron": self.active_cron,
+            "cronUnconfirmed": self.cron_unconfirmed,
             "durableRunning": self.durable_running,
             "durableOpenTurn": self.durable_open_turn,
             "vaultLive": self.vault_live,
@@ -318,6 +326,28 @@ impl AcpSwarmService {
                 .swarm_has_open_turn(logical_id.as_str())
                 .await
                 .map_err(|error| store_failure("retirement_open_turn", error))?;
+            // Only Mini drives a cron clock. Check it on every otherwise idle
+            // generation, even if the prompt reported zero background tasks.
+            // slot_for cloned the runtime, so no actor lock spans the RPC.
+            if self.config.capability_profile.drive_cron_tick() && blockers.all_clear() {
+                if let Some(runtime) = runtime {
+                    match peri_time::timeout(
+                        BACKGROUND_PROBE_TIMEOUT,
+                        runtime.child.has_active_cron(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(active)) => blockers.active_cron = active,
+                        Ok(Err(_)) | Err(_) => {
+                            blockers.cron_unconfirmed = true;
+                            tracing::warn!(
+                                logical_id = logical_id.as_str(),
+                                "could not confirm cron inactivity; keeping the host"
+                            );
+                        }
+                    }
+                }
+            }
         }
         Ok(blockers)
     }

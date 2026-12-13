@@ -404,7 +404,7 @@ async fn live_child_instance_is_reused() {
     let root = harness.thread_id.clone();
     harness.add_child(&root, "child-b", &root).await;
     harness.set_working("child-b").await;
-    // `session/load` 先装配 child，并把它标记为正在执行。
+    // `session/resume` 先装配 child，并把它标记为正在执行。
     harness.load_session("child-b").await;
     {
         let mut states = harness.sessions.lock().await;
@@ -466,7 +466,7 @@ async fn child_assembly_failure_is_reported_as_skip_without_failing_the_entry() 
     let root = harness.thread_id.clone();
     harness.add_child(&root, "child-b", &root).await;
     harness.set_working("child-b").await;
-    // 执行目录不可用：`session/load` 同款准入会拒绝该 child（WorkspaceUnavailable）。
+    // 执行目录不可用：`session/resume` 同款准入会拒绝该 child（WorkspaceUnavailable）。
     set_cwd(
         &harness.db_path,
         "child-b",

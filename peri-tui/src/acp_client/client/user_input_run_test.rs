@@ -14,6 +14,22 @@ use super::{
 
 use crate::acp_client::interaction_lifecycle::TransitionKind;
 
+fn running_start(session: &str, generation: &str, request: &str, kind: &str) -> serde_json::Value {
+    json!({
+        "sessionId":session,
+        "update":{"sessionUpdate":"state_update", "state":"running"},
+        "_meta":{"peri.requestId":request,"peri.generation":generation,"peri.runKind":kind},
+    })
+}
+
+fn idle_terminal(request_id: &str) -> serde_json::Value {
+    json!({
+        "sessionId":"s1",
+        "update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"},
+        "_meta":{"peri.requestId":request_id}
+    })
+}
+
 fn bound_lifecycle() -> InteractionLifecycle {
     let lifecycle = InteractionLifecycle::new();
     lifecycle.force_stable("s1", false);
@@ -30,10 +46,8 @@ async fn test_external_execution_stop_does_not_target_user_input_ticket() {
     client.spawn_pump(tx);
     server
         .send_notification(
-            "peri/agent_event",
-            json!({"sessionId":"s1", "event": AcpEvent::ExecutionStarted {
-                generation:"g1".into(), request_id:"internal".into(),
-            }}),
+            "session/update",
+            running_start("s1", "g1", "internal", "execution"),
         )
         .await
         .expect("external execution stop does not target user input ticket: fixture task and request must complete successfully");
@@ -60,12 +74,10 @@ async fn test_execution_started_rejects_duplicate_generation_and_switched_sessio
     client.lifecycle.force_stable("s1", false);
     client.spawn_pump(tx);
     let started = |session: &str, generation: &str, request: &str| {
-        json!({"sessionId":session,"event":AcpEvent::ExecutionStarted {
-            generation: generation.into(), request_id: request.into(),
-        }})
+        running_start(session, generation, request, "execution")
     };
     server
-        .send_notification("peri/agent_event", started("s1", "g1", "A"))
+        .send_notification("session/update", started("s1", "g1", "A"))
         .await
         .expect("execution started rejects duplicate generation and switched session: fixture task and request must complete successfully");
     assert!(matches!(rx.recv().await, Some(AcpNotification::AgentEvent {
@@ -77,7 +89,7 @@ async fn test_execution_started_rejects_duplicate_generation_and_switched_sessio
         started("s2", "g1", "B"),
     ] {
         server
-            .send_notification("peri/agent_event", event)
+            .send_notification("session/update", event)
             .await
             .expect("execution started rejects duplicate generation and switched session: fixture task and request must complete successfully");
     }
@@ -90,17 +102,14 @@ async fn test_execution_started_rejects_duplicate_generation_and_switched_sessio
         Some(AcpNotification::SessionUpdate { .. })
     ));
     server
-        .send_notification(
-            "peri/agent_event_done",
-            json!({"sessionId":"s1","requestId":"A"}),
-        )
+        .send_notification("session/update", idle_terminal("A"))
         .await
         .expect("execution started rejects duplicate generation and switched session: fixture task and request must complete successfully");
     assert!(
         matches!(rx.recv().await, Some(AcpNotification::AgentDone { request_id: Some(id), .. }) if id == "A")
     );
     server
-        .send_notification("peri/agent_event", started("s1", "g1", "A"))
+        .send_notification("session/update", started("s1", "g1", "A"))
         .await
         .expect("execution started rejects duplicate generation and switched session: fixture task and request must complete successfully");
     server
@@ -124,11 +133,11 @@ async fn test_execution_started_rejects_duplicate_generation_and_switched_sessio
     // commit 后要等初始化结束才 flush；本用例直接提交路由，需显式排空以恢复即时转发。
     client.flush_buffered();
     server
-        .send_notification("peri/agent_event", started("s1", "g1", "C"))
+        .send_notification("session/update", started("s1", "g1", "C"))
         .await
         .expect("execution started rejects duplicate generation and switched session: fixture task and request must complete successfully");
     server
-        .send_notification("peri/agent_event", started("s2", "g2", "D"))
+        .send_notification("session/update", started("s2", "g2", "D"))
         .await
         .expect("execution started rejects duplicate generation and switched session: fixture task and request must complete successfully");
     assert!(matches!(rx.recv().await, Some(AcpNotification::AgentEvent {
@@ -146,12 +155,8 @@ async fn test_execution_started_before_initial_snapshot_opens_lease() {
     client.spawn_pump(tx);
     server
         .send_notification(
-            "peri/agent_event",
-            json!({
-                "sessionId":"s1", "event":AcpEvent::ExecutionStarted {
-                    generation:"g1".into(), request_id:"internal".into(),
-                },
-            }),
+            "session/update",
+            running_start("s1", "g1", "internal", "execution"),
         )
         .await
         .expect("execution started before initial snapshot opens lease: fixture task and request must complete successfully");
@@ -184,12 +189,8 @@ async fn test_execution_started_opens_first_permission_and_ask_until_matching_do
     let server = Arc::new(server);
     server
         .send_notification(
-            "peri/agent_event",
-            json!({
-                "sessionId": "s1", "event_json": serde_json::to_string(&AcpEvent::ExecutionStarted {
-                    generation: "mailbox-1".into(), request_id: "run-1".into(),
-                }).expect("execution started opens first permission and ask until matching done: fixture data must serialize to JSON"),
-            }),
+            "session/update",
+            running_start("s1", "mailbox-1", "run-1", "execution"),
         )
         .await
         .expect("execution started opens first permission and ask until matching done: fixture must serialize to JSON");
@@ -256,10 +257,7 @@ async fn test_execution_started_opens_first_permission_and_ask_until_matching_do
         panic!("matching done 前应接纳 AskUser")
     };
     server
-        .send_notification(
-            "peri/agent_event_done",
-            json!({"sessionId":"s1","requestId":"old-run"}),
-        )
+        .send_notification("session/update", idle_terminal("old-run"))
         .await
         .expect("execution started opens first permission and ask until matching done: fixture task and request must complete successfully");
     server
@@ -275,10 +273,7 @@ async fn test_execution_started_opens_first_permission_and_ask_until_matching_do
         "旧 done 不得取消新 AskUser"
     );
     server
-        .send_notification(
-            "peri/agent_event_done",
-            json!({"sessionId":"s1","requestId":"run-1"}),
-        )
+        .send_notification("session/update", idle_terminal("run-1"))
         .await
         .expect("execution started opens first permission and ask until matching done: fixture task and request must complete successfully");
     assert!(
@@ -318,8 +313,8 @@ async fn test_user_input_run_snapshot_before_old_done_keeps_new_run_active() {
     };
     server
         .send_notification(
-            "peri/agent_event",
-            json!({"sessionId":"s1", "event":started("A")}),
+            "session/update",
+            running_start("s1", "mailbox-1", "A", "queued"),
         )
         .await
         .expect("user input run snapshot before old done keeps new run active: fixture task and request must complete successfully");
@@ -329,10 +324,7 @@ async fn test_user_input_run_snapshot_before_old_done_keeps_new_run_active() {
     ));
     let gate = client.lifecycle.operation_gate().lock().await;
     server
-        .send_notification(
-            "peri/agent_event_done",
-            json!({"sessionId":"s1", "requestId":"A"}),
-        )
+        .send_notification("session/update", idle_terminal("A"))
         .await
         .expect("user input run snapshot before old done keeps new run active: fixture task and request must complete successfully");
     client
@@ -349,8 +341,8 @@ async fn test_user_input_run_snapshot_before_old_done_keeps_new_run_active() {
     drop(gate);
     server
         .send_notification(
-            "peri/agent_event",
-            json!({"sessionId":"s1", "event":started("B")}),
+            "session/update",
+            running_start("s1", "mailbox-1", "B", "queued"),
         )
         .await
         .expect("user input run snapshot before old done keeps new run active: fixture task and request must complete successfully");
@@ -564,4 +556,110 @@ fn test_user_input_generation_can_change_only_after_session_boundary() {
             .open_execution("s1", "mailbox-2", "run-1", true)
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn running_without_complete_identity_does_not_bind_or_replace_an_execution() {
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, tx, mut rx) = AcpTuiClient::new_interactive(transport);
+    client.lifecycle.force_stable("s1", false);
+    client.spawn_pump(tx);
+
+    for params in [
+        running_start("s1", "g1", "other", "unknown"),
+        running_start("s1", "g1", "", "execution"),
+        running_start("s1", "", "other", "execution"),
+    ] {
+        server
+            .send_notification("session/update", params)
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(AcpNotification::SessionUpdate { .. })
+        ));
+        assert!(
+            client
+                .lifecycle
+                .user_input_snapshot_identity("s1")
+                .is_none()
+        );
+    }
+    server
+        .send_notification(
+            "session/update",
+            running_start("s1", "g2", "current", "execution"),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(AcpNotification::AgentEvent {
+            event: AcpEvent::ExecutionStarted { .. },
+            ..
+        })
+    ));
+    server
+        .send_notification(
+            "session/update",
+            json!({
+                "sessionId":"s1",
+                "update":{"sessionUpdate":"state_update","state":"running"}
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(AcpNotification::SessionUpdate { .. })
+    ));
+    assert_eq!(
+        client.lifecycle.active_execution(false),
+        Some(("s1".into(), "g2".into(), "current".into()))
+    );
+    client.close();
+}
+
+#[tokio::test]
+async fn replayed_running_and_idle_never_take_over_the_live_execution() {
+    let (transport, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let (client, tx, mut rx) = AcpTuiClient::new_interactive(transport);
+    client.lifecycle.force_stable("s1", false);
+    client.spawn_pump(tx);
+    server
+        .send_notification(
+            "session/update",
+            running_start("s1", "g1", "live", "execution"),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(AcpNotification::AgentEvent { .. })
+    ));
+    for on_update in [true, false] {
+        for mut params in [
+            running_start("s1", "g1", "old", "execution"),
+            idle_terminal("live"),
+        ] {
+            if on_update {
+                params["update"]["_meta"]["periReplay"] = json!(true);
+            } else {
+                params["_meta"]["periReplay"] = json!(true);
+            }
+            server
+                .send_notification("session/update", params)
+                .await
+                .unwrap();
+            assert!(matches!(
+                rx.recv().await,
+                Some(AcpNotification::SessionUpdate { .. })
+            ));
+            assert_eq!(
+                client.lifecycle.active_execution(false),
+                Some(("s1".into(), "g1".into(), "live".into()))
+            );
+        }
+    }
+    client.close();
 }

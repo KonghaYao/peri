@@ -81,3 +81,26 @@ async fn real_transport_send_failures_propagate_for_delivery_and_reminder() {
         "system reminder send failure must propagate"
     );
 }
+
+#[tokio::test]
+async fn completion_waits_for_settlement_and_reports_late_failure_once() {
+    let (transport, sink) = super::compact_test_sink();
+    sink.caps_registry.insert(
+        "s1".into(),
+        PeriCaps {
+            user_input_queue: true,
+            ..PeriCaps::default()
+        },
+    );
+    let completion = crate::session::event_sink::TurnCompletion::default();
+    let sink = sink.with_completion(Some(completion.clone()));
+    sink.push_done("s1", "end_turn", Some("ticket")).await;
+    assert!(transport.notifications.lock().unwrap().is_empty());
+    completion.clone().publish(transport.as_ref(), true).await;
+    completion.publish(transport.as_ref(), false).await;
+    let messages = transport.notifications.lock().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].0, "session/update");
+    assert_eq!(messages[0].1["update"]["stopReason"], "error");
+    assert_eq!(messages[0].1["_meta"]["peri.requestId"], "ticket");
+}

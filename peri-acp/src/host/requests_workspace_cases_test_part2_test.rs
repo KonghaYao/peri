@@ -236,8 +236,7 @@ async fn cold_load_derives_builtin_closed_set_from_persisted_frozen() {
         crate::host::requests::tests::make_provider_config("test", "openai", "key", "model");
     let mut frozen_off =
         crate::host::requests::tests::make_peri_config_with_provider(provider_config.clone());
-    frozen_off.config.meta_harness =
-        Some(HashMap::from([("workspace".to_string(), false)]));
+    frozen_off.config.meta_harness = Some(HashMap::from([("workspace".to_string(), false)]));
     let provider = LlmProvider::from_config(&frozen_off).unwrap();
     let mut cfg =
         crate::host::requests::tests::make_server_config(frozen_off, provider.clone(), &tmp).await;
@@ -295,8 +294,7 @@ async fn cold_load_derives_builtin_closed_set_from_persisted_frozen() {
     // 重启时把同一个键改成相反取值。当轮配置投影为空，持久 blob 投影仍含该关闭项。
     let mut frozen_on =
         crate::host::requests::tests::make_peri_config_with_provider(provider_config);
-    frozen_on.config.meta_harness =
-        Some(HashMap::from([("workspace".to_string(), true)]));
+    frozen_on.config.meta_harness = Some(HashMap::from([("workspace".to_string(), true)]));
     let mut restarted =
         crate::host::requests::tests::make_server_config(frozen_on, provider, &tmp).await;
     restarted.workspace_assembly = Some(crate::host::assemble::WorkspaceAssembly {
@@ -308,8 +306,8 @@ async fn cold_load_derives_builtin_closed_set_from_persisted_frozen() {
     });
     let mut restored = HashMap::new();
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId": id, "cwd": cwd}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId": id, "cwd": cwd}),
         &restarted,
         &mut restored,
         &transport,
@@ -482,11 +480,11 @@ async fn prompt_without_frozen_snapshot_fails_closed() {
     // 但不给它 frozen —— 这正是本用例要触发的状态。
     cfg.session_manager
         .ensure_session_with_task_manager(&id, cwd.to_str().unwrap(), None);
-    // 生产入口（`session/prompt` 的执行体）：同源守卫在这里，早于任何模型/工具路径。
+    // 生产入口（`_peri/turn` 的执行体）：同源守卫在这里，早于任何模型/工具路径。
     let error = crate::host::prompt::run_prompt(
         json!({
             "sessionId": id,
-            "prompt": [{"type": "text", "text": "hello"}],
+            "message":{"role":"user","content":"hello"},
         }),
         &Arc::new(tokio::sync::Mutex::new(sessions)),
         &cfg,

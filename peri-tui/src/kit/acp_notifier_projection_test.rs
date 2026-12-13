@@ -338,12 +338,12 @@ async fn test_handle_session_update_parses_plan() {
     let payload = json!({
         "sessionId": "s1",
         "update": {
-            "sessionUpdate": "plan",
+            "sessionUpdate": "plan_update", "plan":{"type":"items","planId":"test",
             "entries": [
                 {"content": "Fix bug", "status": "in_progress", "priority": "medium"},
                 {"content": "Write tests", "status": "pending", "priority": "medium"},
                 {"content": "Document", "status": "completed", "priority": "medium"}
-            ]
+            ]}
         }
     });
 

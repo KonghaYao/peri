@@ -181,7 +181,7 @@ impl AcpTuiClient {
 
         let mut params = json!({ "cwd": cwd, "model": model });
         // 只有交互式 TUI 冻结专属指令：`-p/--print`（Headless）与 `acp` 子命令
-        // 不建这个 client，`session/load` 恢复旧会话时也沿用服务端已冻结的值。
+        // 不建这个 client，`session/resume` 恢复旧会话时也沿用服务端已冻结的值。
         // 重试路径同样走本函数，因此每次 `session/new` 都带同一份指令。
         if self.projection_mode == ClientProjectionMode::Interactive {
             params["_meta"] = json!({
@@ -202,9 +202,8 @@ impl AcpTuiClient {
         // ACP protocol uses camelCase: {"sessionId": "..."}
         let session_id = result
             .get("sessionId")
-            .or_else(|| result.get("session_id"))
             .and_then(|v| v.as_str())
-            .ok_or_else(|| AcpError::new(-32603, "no session_id in response"))?
+            .ok_or_else(|| AcpError::new(-32603, "no sessionId in response"))?
             .to_string();
         let effective_cwd = result
             .pointer("/_meta/peri.sessionWorkspaceV1/workspace/cwd")
@@ -397,6 +396,7 @@ impl AcpTuiClient {
             crate::kit::history_v2::outbound::submit_load(|request_key| {
                 json!({
                     "sessionId": session_id,
+                    "replayFrom": {"type":"start"},
                     "cwd": effective_cwd,
                     "model": model,
                     "_meta": {
@@ -411,8 +411,8 @@ impl AcpTuiClient {
                 None,
                 self.transport
                     .send_request(
-                        "session/load",
-                        json!({ "sessionId": session_id, "cwd": effective_cwd, "model": model }),
+                        "session/resume",
+                        json!({ "sessionId": session_id, "replayFrom":{"type":"start"}, "cwd": effective_cwd, "model": model }),
                     )
                     .await,
             ),
@@ -426,7 +426,7 @@ impl AcpTuiClient {
             }
             Some(Ok((request_key, crate::kit::history_v2::outbound::Submit::Direct(params)))) => (
                 Some(request_key),
-                self.transport.send_request("session/load", params).await,
+                self.transport.send_request("session/resume", params).await,
             ),
             Some(Err(crate::kit::history_v2::outbound::SubmitError::Closed)) => (
                 None,

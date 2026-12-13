@@ -101,7 +101,7 @@ pub struct AcpSession {
     pub(crate) recovery_launch_failed: std::sync::atomic::AtomicBool,
     /// 恢复准备失败且分类为不可执行时的执行阻断（仅内存，不持久化）。
     ///
-    /// 每次 `session/load|resume` 重新尝试恢复：成功清除，失败按当前分类重设。
+    /// 每次 `session/resume` 重新尝试恢复：成功清除，失败按当前分类重设。
     pub(crate) recovery_execution_block:
         parking_lot::Mutex<Option<peri_acp_types::recovery::RecoveryFailureView>>,
     pub(crate) task_events_cancel: CancellationToken,
@@ -396,7 +396,7 @@ impl SessionManager {
         // would disconnect MCP registrations and broadcast across sessions.
     }
 
-    /// 使用指定 session_id 创建会话（用于 session/load 和 session/resume）
+    /// 使用指定 session_id 创建会话（用于 session/resume）
     pub async fn new_session_with_id(&self, session_id: &str, cwd: &str) -> anyhow::Result<()> {
         if self.inner.sessions.contains_key(session_id) {
             return Ok(());

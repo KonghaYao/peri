@@ -1,4 +1,4 @@
-//! `session/list` pagination for the ACP v2 stdio preview.
+//! `session/list` pagination for the ACP v2 stdio transport.
 //!
 //! The pinned cursor is opaque to the client; this module owns its only
 //! encoding: `base64url(json({"u": updatedAt, "i": threadId}))`, exactly the
@@ -11,14 +11,14 @@
 //! last raw page consumed, never of the last match, so an entry filtered out of
 //! one response is never skipped.
 //!
-//! The query is a preview-only internal request (`_peri/stdio-v2/session-list`):
-//! the v1 `session/list` handler keeps its existing shape and pagination
-//! extension untouched.
+//! Only this adapter can issue the decoded storage query.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use agent_client_protocol_schema::v1::{ListSessionsResponse, SessionId, SessionInfo};
+use agent_client_protocol_schema::v2::{
+    ListSessionsResponse, SessionId, SessionInfo, SessionListCursor,
+};
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
@@ -35,9 +35,9 @@ use crate::transport::types::{AcpError, RequestId};
 use super::state::{Connection, Reply, Routed};
 use super::{errors, SESSION_LIST};
 
-/// Page size used when the client sends no preview `limit`.
+/// Page size used when the client sends no `limit`.
 pub(super) const DEFAULT_LIMIT: u32 = 100;
-/// Largest page size the preview serves.
+/// Largest page size the adapter serves.
 pub(super) const MAX_LIMIT: u32 = 500;
 
 #[derive(Serialize, Deserialize)]
@@ -76,7 +76,7 @@ pub(super) fn decode_cursor(text: &str) -> Result<ThreadListCursor, AcpError> {
     })
 }
 
-/// Admit one `session/list` request and forward the preview-only internal query.
+/// Admit one `session/list` request and forward the private internal query.
 pub(super) fn request(connection: &mut Connection, id: RequestId, params: &Value) -> Routed {
     let cwd = match params.get("cwd").filter(|value| !value.is_null()) {
         None => None,
@@ -99,7 +99,7 @@ pub(super) fn request(connection: &mut Connection, id: RequestId, params: &Value
             return Routed::Answered(Err(errors::invalid_params("Invalid session list cursor")))
         }
     };
-    // The pinned request has no page-size field; the preview accepts `limit`
+    // The pinned request has no page-size field; the adapter accepts `limit`
     // as a documented extension so probes can exercise every page boundary.
     let limit = match params.get("limit").filter(|value| !value.is_null()) {
         None => DEFAULT_LIMIT,
@@ -158,7 +158,8 @@ pub(in crate::host) async fn handle(
         async move { resources.list_sessions(&query).await }
     })
     .await?;
-    let response = ListSessionsResponse::new(page.sessions).next_cursor(page.next_cursor);
+    let response = ListSessionsResponse::new(page.sessions)
+        .next_cursor(page.next_cursor.map(SessionListCursor::new));
     serde_json::to_value(response)
         .map_err(|error| AcpError::new(errors::INTERNAL, error.to_string()))
 }

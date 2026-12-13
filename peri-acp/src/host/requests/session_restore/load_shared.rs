@@ -1,4 +1,4 @@
-//! `session/load` 的分阶段（短锁）实现。
+//! `session/resume` 的分阶段（短锁）实现。
 //!
 //! 生产路径不持有 `SharedSessions` 全局锁做 DB I/O：
 //! 1. 短锁读取 live 事实 / 清理拒绝条件；
@@ -32,15 +32,12 @@ use crate::transport::types::AcpError;
 use super::shared_preparation::{
     prepare_shared, rollback_after_restore_error, PreparedShared, RestorePublication,
 };
-use super::{
-    LoadGeneration, LoadSessionResponse, RestoreContext, ResumeSessionResponse, SessionState,
-    TuiReplaySender,
-};
+use super::{LoadGeneration, RestoreContext, SessionState, TuiReplaySender};
 
 /// initial 沿用独立的可取消恢复期限（设计 §12.4）：分页 10 秒总期限会误杀合法冷启动。
 const LOAD_INITIAL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// `session/load` 的生产入口：调用方**不得**持有 sessions 全局锁。
+/// `session/resume` 的生产入口：调用方**不得**持有 sessions 全局锁。
 pub(crate) async fn handle_load_shared(
     params: &Value,
     cfg: &AcpServerConfig,
@@ -83,7 +80,7 @@ pub(crate) async fn handle_load_shared(
     let mut restored = false;
     let outcome: Result<Value, AcpError> = async {
         // 窗口连接的首屏不是 load 响应里的回放：声明 `peri.historyWindowV1` 后，
-        // `session/load` 只装配会话，历史由随后的 `history.open` 提供。判据取本连接
+        // `session/resume` 只装配会话，历史由随后的 `history.open` 提供。判据取本连接
         // 的协商事实，不能用 `history_pagination` 代替——两者独立。
         // History V2 initial 同样自行交付首屏，不再执行 V1 回放；所有权检查仍保留。
         let environment = replay_after_load(
@@ -150,7 +147,7 @@ fn publication_for(
     }
 }
 
-/// 在 standard `session/load` 响应上挂载 `_meta["peri.history"]`。
+/// 在 standard `session/resume` 响应上挂载 `_meta["peri.history"]`。
 ///
 /// 顺序保证：
 /// 1. 先量出完整响应的固定部分（配置、模式、身份与 JSON-RPC 包络），把剩余预算交给
@@ -285,12 +282,12 @@ async fn attach_load_history(
 fn response_meta(response: &mut Value) -> Result<&mut serde_json::Map<String, Value>, AcpError> {
     let object = response
         .as_object_mut()
-        .ok_or_else(|| AcpError::new(-32603, "session/load response is not an object"))?;
+        .ok_or_else(|| AcpError::new(-32603, "session/resume response is not an object"))?;
     object
         .entry("_meta")
         .or_insert_with(|| json!({}))
         .as_object_mut()
-        .ok_or_else(|| AcpError::new(-32603, "session/load response _meta is not an object"))
+        .ok_or_else(|| AcpError::new(-32603, "session/resume response _meta is not an object"))
 }
 
 /// 执行准入由实例状态决定；可从存储按需取得上下文的窗口会话也能接受 prompt。
@@ -343,7 +340,7 @@ async fn saved_context_usage(
 /// 回放（锁外读热态快照）；成功后 live 路径才刷新 generation（G3）。
 ///
 /// `skip_replay` 为窗口连接的协议契约：load 只装配会话、不交付历史，首屏由随后
-/// 的 `session/load history.open` 窗口页提供。**声明能力后必须 open，否则首屏为空**；
+/// 的 `session/resume history.open` 窗口页提供。**声明能力后必须 open，否则首屏为空**；
 /// 这不是可选优化。跳过回放不等于跳过所有权检查：`HandedOff` 仍必须拒绝。
 async fn replay_after_load(
     cfg: &AcpServerConfig,
@@ -444,11 +441,11 @@ async fn replay_after_load(
         tracing::error!(
             session_id,
             error = %error,
-            "session/load: history replay failed"
+            "session/resume: history replay failed"
         );
         AcpError::new(
             -32603,
-            format!("session/load: history replay failed: {error}"),
+            format!("session/resume: history replay failed: {error}"),
         )
     })?;
     // warm load 只推进该连接自己的 loadGeneration（由调用方持有），不得刷新共享
@@ -664,7 +661,7 @@ async fn serve_view_only_resume(
         .ok()
         .flatten();
     let mut response = super::identity_response(
-        serde_json::to_value(ResumeSessionResponse::new())
+        serde_json::to_value(super::resume_response(cfg))
             .map_err(|error| AcpError::new(-32603, error.to_string()))?,
         identity,
     )?;
@@ -686,19 +683,7 @@ async fn finish_load_response(
 ) -> Result<Value, AcpError> {
     let session_caps = cfg.session_manager.ensure_session_caps(session_id);
     crate::host::notify::send_config_option_update(transport.as_ref(), session_id, cfg).await;
-    let modes = crate::session::state_builders::build_mode_state(&cfg.permission_mode);
-    let config_options = {
-        let c = cfg.peri_config.read();
-        let p = cfg.provider.read();
-        crate::host::requests::session_lifecycle::config_update::make_config_options(
-            &c,
-            &p,
-            cfg.permission_mode.load(),
-        )
-    };
-    let resp = LoadSessionResponse::new()
-        .modes(modes)
-        .config_options(config_options);
+    let resp = super::resume_response(cfg);
     crate::host::notify::send_available_commands_update(
         transport,
         session_id,
@@ -784,7 +769,7 @@ pub(crate) async fn handle_resume_shared(
             local,
             &prepared.id,
         );
-        let resp = ResumeSessionResponse::new();
+        let resp = super::resume_response(local);
         let mut response = super::identity_response(
             serde_json::to_value(resp).map_err(|e| AcpError::new(-32603, e.to_string()))?,
             prepared.identity,

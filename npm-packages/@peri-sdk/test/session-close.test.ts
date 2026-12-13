@@ -18,7 +18,7 @@ class CloseTransport implements Transport {
     this.calls.push({ method, params });
     if (method === "initialize") {
       await this.startupGate;
-      return { protocolVersion: 1 } as Response;
+      return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true } } } as Response;
     }
     if (method === "session/new") return { sessionId: "session-1" } as Response;
     if (method === "session/input/snapshot") {

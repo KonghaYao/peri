@@ -95,7 +95,7 @@ export class HistoryBrowser {
     /** 相同 cursor + 相同 limit 的并发翻页合并为一次请求。 */
     private readonly pendingPages = new Map<string, Promise<HistoryPageLoad>>();
 
-    /** 用 `session/load` 响应初始化浏览窗口；响应未协商分页时窗口为空。 */
+    /** 用 `session/resume` 响应初始化浏览窗口；响应未协商分页时窗口为空。 */
     seed(response: unknown): void {
         const value = record(response);
         const snapshotToken = nonEmpty(value?.snapshotToken);
@@ -173,7 +173,7 @@ export class HistoryBrowser {
         const value = record(response);
         const items = decodeHistoryPageItems(value?.items);
         if (!value || items === null)
-            throw new HistoryPageMalformedError("session/load returned a malformed history page");
+            throw new HistoryPageMalformedError("_peri/history/read returned a malformed history page");
         const responseSession = nonEmpty(value.sessionId);
         if (responseSession !== null && responseSession !== sessionId)
             throw new StaleHistoryPageError("session", "History page belongs to another session");

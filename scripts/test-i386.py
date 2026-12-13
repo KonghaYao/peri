@@ -94,11 +94,14 @@ def check_runtime(binary, image):
                             return response
 
                 try:
-                    response = rpc(1, "initialize", {"protocolVersion": 1})
+                    response = rpc(1, "initialize", {
+                        "protocolVersion": 2,
+                        "info": {"name": "i386-smoke", "version": "1"},
+                    })
                     assert "result" in response, response
-                    assert response["result"]["protocolVersion"] == 1, response
-                    assert isinstance(response["result"]["agentCapabilities"], dict), response
-                    response = rpc(2, "session/new", {"cwd": "/smoke", "mcpServers": []})
+                    assert response["result"]["protocolVersion"] == 2, response
+                    assert isinstance(response["result"]["capabilities"]["session"], dict), response
+                    response = rpc(2, "session/new", {"cwd": "/smoke"})
                     assert "result" in response, response
                     session_id = response["result"]["sessionId"]
                     assert isinstance(session_id, str) and session_id, response
@@ -108,7 +111,7 @@ def check_runtime(binary, image):
                     assert process.wait(timeout=30) == 0, "ACP failed on EOF shutdown"
                     reader.join(timeout=5)
                     assert (fixture / "threads.db").stat().st_size > 0, "SQLite database missing"
-                    print("PASS: ACP initialize, session/new, method-not-found, SQLite, EOF shutdown")
+                    print("PASS: ACP v2 initialize, session/new, method-not-found, SQLite, EOF shutdown")
                 except BaseException:
                     stderr.flush()
                     stderr.seek(0)

@@ -2,7 +2,7 @@
 //!
 //! 三个方向各自一段：
 //!
-//! - **声明解析**：会话 setup（`session/new|load|resume|fork`）的 `mcpServers`
+//! - **声明解析**：会话 setup（`session/new|resume|fork`）的 `mcpServers`
 //!   里筛出 acp 型条目，转成契约规格交给该会话的服务
 //!   （[`attach_session_servers`]，由 `ServerLoop` 在 setup 响应写入后调用）；
 //! - **入站通知**：client 经 `mcp/message` 反向下发的通知按 `serverId` 定位
@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use agent_client_protocol_schema::v1::McpServer;
+use agent_client_protocol_schema::v2::{McpServer, MessageMcpNotification};
 use peri_acp_types::acp_mcp::{AcpMcpError, AcpMcpInbound, AcpMcpRegistry, AcpMcpServerSpec};
 use peri_acp_types::ports::{AcpMcpGatewayPort, AcpMcpServerPort};
 use serde_json::Value;
@@ -69,7 +69,7 @@ fn transport_error(error: AcpError) -> AcpMcpError {
 
 /// 从会话 setup 参数里筛出 acp 型 MCP 声明。
 ///
-/// 其它传输形态（stdio / http / sse）不归本路径：它们是 agent 自行启动的外部
+/// 其它传输形态（stdio / http）不归本路径：它们是 agent 自行启动的外部
 /// 进程 / 端点，与 ACP 通道无关。
 ///
 /// 逐条解析：单条畸形（未知传输形态、缺 `serverId`、无法反序列化）只丢该条并记
@@ -178,32 +178,28 @@ pub(crate) fn validate_declarations(
 
 /// 反序列化入站 `mcp/message` 载荷。
 fn inbound(params: &Value) -> Result<AcpMcpInbound, AcpError> {
-    let server_id = params
-        .get("serverId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| AcpError::new(-32602, "missing serverId"))?;
-    let request_id = params
-        .get("requestId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| AcpError::new(-32602, "missing requestId"))?;
-    let method = params
-        .get("method")
-        .and_then(Value::as_str)
-        .filter(|method| !method.is_empty())
-        .ok_or_else(|| AcpError::new(-32602, "missing method"))?
-        .to_string();
-    let params = match params.get("params") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(map)) => Some(map.clone()),
-        Some(_) => return Err(AcpError::new(-32602, "params must be an object")),
-    };
+    if !params.is_object() {
+        return Err(AcpError::new(
+            -32602,
+            "mcp/message requires named parameters",
+        ));
+    }
+    let message: MessageMcpNotification = serde_json::from_value(params.clone())
+        .map_err(|error| AcpError::new(-32602, format!("Invalid mcp/message: {error}")))?;
+    if message.server_id.0.is_empty()
+        || message.request_id.0.is_empty()
+        || message.method.is_empty()
+    {
+        return Err(AcpError::new(
+            -32602,
+            "mcp/message requires non-empty serverId, requestId and method",
+        ));
+    }
     Ok(AcpMcpInbound {
-        server_id: server_id.to_string(),
-        request_id: request_id.to_string(),
-        method,
-        params,
+        server_id: message.server_id.to_string(),
+        request_id: message.request_id.to_string(),
+        method: message.method,
+        params: message.params,
     })
 }
 

@@ -5,7 +5,7 @@
 
 use crate::broker::transport_broker::tests::CausalFixture;
 use crate::broker::transport_broker::AcpTransportBroker;
-use agent_client_protocol::schema::v1::SessionId;
+use agent_client_protocol_schema::v2::SessionId;
 use peri_acp_types::interaction::InteractionResponse;
 use peri_acp_types::interaction::UserInteractionBroker;
 use std::sync::Arc;

@@ -158,6 +158,9 @@ pub struct CronContinuationRequest {
     pub session_id: String,
     pub inbox: crate::session::MessageQueue,
     pub trigger: CronTrigger,
+    /// Held from delivery until the scheduled turn completes or is dropped.
+    /// The bridge owns the only other strong reference when no turn is live.
+    pub activity: Arc<()>,
 }
 
 /// Cron 调度器端口（装配注入面，`peri-middlewares::cron::CronScheduler` 实现）。

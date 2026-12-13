@@ -14,30 +14,59 @@ if (path.basename(process.argv[1] ?? "") === "acp") {
     stdio: ["pipe", "pipe", "inherit"],
   });
 
-  let promptId;
+  const sessionId = "driver-test";
+  const update = (update) => send({ method: "session/update", params: { sessionId, update } });
+  const state = (state, stopReason) => update({ sessionUpdate: "state_update", state, stopReason });
+  const receipt = (id) => send({ id, result: { messageId: "fixture-message" } });
   for await (const line of readline.createInterface({ input: process.stdin })) {
-    const { id, method, result, error } = JSON.parse(line);
+    const { id, method, params, result, error } = JSON.parse(line);
     if (method === "initialize") {
-      send({ id, result: { protocolVersion: 1 } });
+      if (params.protocolVersion !== 2 || !params.info?.name || !params.info?.version) {
+        throw new Error("expected ACP v2 initialize");
+      }
+      const interactive = !["noninteractive", "unadvertised"].includes(mode);
+      if (Boolean(params.capabilities?.elicitation?.form) !== interactive ||
+          Boolean(params.capabilities?.elicitation?.url) !== interactive) {
+        throw new Error("unexpected elicitation capabilities");
+      }
+      send({ id, result: {
+        protocolVersion: mode === "wrong-version" ? 1 : 2,
+        info: { name: "fixture", version: "1" },
+      } });
     } else if (method === "session/new") {
       // The lookalike message verifies that a substring in params does not indicate readiness.
       if (mode === "no-list") callToolServer("notifications/test", { label: "tools/list" });
       else if (mode !== "builtin") callToolServer("tools/list", {});
-      send({ id, result: { sessionId: "driver-test" } });
+      send({ id, result: { sessionId } });
     } else if (method === "session/prompt") {
+      if (params.sessionId !== sessionId) throw new Error("unexpected session");
+      if (!["prompt-error", "late-receipt", "bad-receipt"].includes(mode)) receipt(id);
+      state("running");
       if (mode !== "builtin") callToolServer("tools/call", { name: "plain_echo", arguments: { action: "deploy" } });
-      if (mode === "builtin" || mode === "noninteractive") {
-        promptId = id;
-        send({ id: "permission", method: "elicitation/create", params: { mode: "form" } });
+      if (mode === "noninteractive" || mode === "unadvertised") {
+        callToolServer("tools/call", { name: "request_approval", arguments: { action: "deploy" } });
+      }
+      if (mode === "builtin" || mode === "unadvertised") {
+        state("requires_action");
+        send({ id: "permission", method: "elicitation/create", params: {
+          sessionId, mode: "form", message: "Deploy where?",
+          requestedSchema: { type: "object", properties: { ask_user_question_0: { type: "string" } } },
+        } });
       } else {
         // Exceeds pipe capacity, exercising output delivery on both success and failure.
-        send({ method: "session/update", params: { update: {
-          sessionUpdate: "tool_call_update", content: "x".repeat(256 * 1024),
-        } } });
+        update({
+          sessionUpdate: "tool_call_update", toolCallId: "fixture",
+          content: [{ type: "content", content: { type: "text", text: "x".repeat(256 * 1024) } }],
+        });
         if (mode === "malformed") send({ id: "stray", result: {} });
         if (mode === "prompt-error") send({ id, error: { code: -32603, message: "prompt failed after tool" } });
-        else send({ id, result: { stopReason: "end_turn" } });
+        if (mode === "bad-receipt") send({ id, result: { stopReason: "end_turn" } });
+        state("idle", mode === "cancelled" ? "cancelled" : "end_turn");
+        if (mode === "late-receipt") receipt(id);
       }
+    } else if (method === "session/close") {
+      if (params.sessionId !== sessionId) throw new Error("unexpected session");
+      send({ id, result: {} });
     } else if (id === "permission") {
       if (mode === "builtin") {
         if (result?.action !== "accept") throw new Error("expected accepted answer");
@@ -50,7 +79,7 @@ if (path.basename(process.argv[1] ?? "") === "acp") {
       } else if (error?.code !== -32601) {
         throw new Error("expected unsupported elicitation");
       }
-      send({ id: promptId, result: { stopReason: "end_turn" } });
+      state("idle", "end_turn");
     }
   }
   // Prevent Node from trying to resolve the synthetic "acp" entry point after EOF.

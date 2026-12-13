@@ -327,7 +327,7 @@ async fn a_cleanup_incomplete_setup_mapping_is_internal_and_keeps_the_host_data(
 }
 
 #[test]
-fn preview_only_handlers_name_the_session_they_could_not_serve() {
+fn internal_handlers_name_the_session_they_could_not_serve() {
     let error = super::errors::session_unavailable("A", "Session not active");
     assert_eq!(error.code, -32002);
     assert_eq!(error.message, "Session not active");

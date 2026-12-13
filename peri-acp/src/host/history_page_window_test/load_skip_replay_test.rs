@@ -1,4 +1,4 @@
-//! F04：声明 `peri.historyWindowV1` 的连接，`session/load` 不交付历史回放。
+//! F04：声明 `peri.historyWindowV1` 的连接，`session/resume` 不交付历史回放。
 //!
 //! 首屏由随后的 `history.open` 提供；跳过回放不能绕过所有权检查。非窗口连接
 //! 保持现有回放行为（本文件用旧分页连接验证“不跳过”）。
@@ -6,8 +6,8 @@
 use crate::host::requests::tests::history_page_wire_tests::PageFixture;
 use crate::transport::AcpTransport;
 use peri_acp_types::PeriCaps;
-use serde_json::Value;
 use serde_json::json;
+use serde_json::Value;
 use serial_test::serial;
 use std::sync::Arc;
 
@@ -53,7 +53,10 @@ async fn window_connection_load_skips_replay_and_open_provides_the_first_screen(
         .await;
 
     client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .expect("window connection load must succeed");
     assert!(
@@ -64,7 +67,7 @@ async fn window_connection_load_skips_replay_and_open_provides_the_first_screen(
             .await
         )
         .is_empty(),
-        "声明 historyWindowV1 的连接，session/load 不得交付任何历史回放"
+        "声明 historyWindowV1 的连接，session/resume 不得交付任何历史回放"
     );
     assert!(
         !sessions.lock().await[&sid].history_window.has_ticket(),
@@ -87,7 +90,10 @@ async fn window_connection_load_skips_replay_and_open_provides_the_first_screen(
         "首屏内容来自 open，而不是 load 的回放"
     );
     client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .expect("reopening an idle window must also stay deferred");
     {
@@ -99,17 +105,15 @@ async fn window_connection_load_skips_replay_and_open_provides_the_first_screen(
         );
         assert!(state.history_payloads.is_empty());
     }
-    assert!(
-        crate::host::prompt::ensure_resident_context(
-            &sessions,
-            &sid,
-            &cfg.controller,
-            cfg.session_resources.as_ref(),
-        )
-        .await
-        .expect("the first execution must load the active transcript")
-        .is_some()
-    );
+    assert!(crate::host::prompt::ensure_resident_context(
+        &sessions,
+        &sid,
+        &cfg.controller,
+        cfg.session_resources.as_ref(),
+    )
+    .await
+    .expect("the first execution must load the active transcript")
+    .is_some());
     let states = sessions.lock().await;
     let state = &states[&sid];
     assert_eq!(
@@ -166,7 +170,10 @@ async fn deferred_window_retries_failed_context_read_without_publishing_empty_hi
         )
         .await;
     client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .unwrap();
     let load = || {
@@ -214,13 +221,15 @@ async fn stop_and_close_interrupt_blocked_first_context_read() {
             fixture.sessions,
             Some(PeriCaps {
                 history_window_v1: true,
-                agent_event_done: true,
                 ..Default::default()
             }),
         )
         .await;
     client
-        .send_request("session/load", json!({"sessionId":sid}))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"},"sessionId":sid}),
+        )
         .await
         .unwrap();
     let generation = sessions.lock().await[&sid].session_generation;
@@ -234,8 +243,8 @@ async fn stop_and_close_interrupt_blocked_first_context_read() {
                 "{sid}:context-read"
             ));
             let prompt = tokio::spawn(async move {
-                client.send_request("session/prompt", json!({
-                    "sessionId":sid, "requestId":request_id, "prompt":[{"type":"text","text":"resume"}],
+                client.send_request("_peri/turn", json!({
+                    "sessionId":sid, "requestId":request_id, "message":{"role":"user","content":"resume"},
                 })).await
             });
             timeout(Duration::from_secs(5), gate.entered.notified())
@@ -291,8 +300,17 @@ async fn stop_and_close_interrupt_blocked_first_context_read() {
             .await;
     let terminals: Vec<_> = notifications
         .iter()
-        .filter(|(method, _)| method == "peri/agent_event_done")
-        .map(|(_, value)| (value["requestId"].as_str(), value["stopReason"].as_str()))
+        .filter(|(method, params)| {
+            method == "session/update"
+                && params["update"]["sessionUpdate"] == "state_update"
+                && params["update"]["state"] == "idle"
+        })
+        .map(|(_, value)| {
+            (
+                value["_meta"]["peri.requestId"].as_str(),
+                value["update"]["stopReason"].as_str(),
+            )
+        })
         .collect();
     assert_eq!(
         terminals,
@@ -303,7 +321,10 @@ async fn stop_and_close_interrupt_blocked_first_context_read() {
     );
 
     client
-        .send_request("session/load", json!({"sessionId":sid}))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"},"sessionId":sid}),
+        )
         .await
         .unwrap();
     let states = sessions.lock().await;
@@ -334,9 +355,9 @@ async fn late_context_read_cannot_populate_a_replacement_window() {
             }),
         )
         .await;
-    let params = json!({"sessionId":sid});
+    let params = json!({"sessionId":sid,"replayFrom":{"type":"start"}});
     client
-        .send_request("session/load", params.clone())
+        .send_request("session/resume", params.clone())
         .await
         .unwrap();
     let generation = sessions.lock().await[&sid].session_generation;
@@ -351,10 +372,10 @@ async fn late_context_read_cannot_populate_a_replacement_window() {
     let replace = async {
         gate.entered.notified().await;
         client
-            .send_request("session/close", params.clone())
+            .send_request("session/close", json!({"sessionId":sid}))
             .await
             .unwrap();
-        client.send_request("session/load", params).await.unwrap();
+        client.send_request("session/resume", params).await.unwrap();
         gate.release.notify_one();
     };
     let (stale, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -390,7 +411,10 @@ async fn non_window_connection_load_keeps_full_replay() {
         .await;
 
     client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .expect("non-window connection load must succeed");
     assert_eq!(
@@ -431,7 +455,10 @@ async fn window_connection_load_still_rejects_handed_off_context() {
     }
 
     let error = client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .expect_err("HandedOff must reject the load even for a window connection");
     assert_eq!(error.code, -32010, "HandedOff：错误码");

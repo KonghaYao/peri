@@ -92,7 +92,8 @@ pub(super) async fn run_until<F>(
 where
     F: Future<Output = std::io::Result<()>>,
 {
-    warn_non_loopback(&config);
+    let mini = matches!(mode, LaunchMode::Mini);
+    warn_non_loopback(&config, mini);
     let mut stop = std::pin::pin!(stop);
 
     #[cfg(not(feature = "telemetry"))]
@@ -103,7 +104,6 @@ where
     // Mini owns the state database for the process lifetime; Cluster keeps
     // replicas and never takes this exclusive lock. The guard is taken before
     // either store opens, so a second Mini fails at the bind→store boundary.
-    let mini = matches!(mode, LaunchMode::Mini);
     let process_lock = if mini {
         Some(acquire_process_lock(&config).await?)
     } else {
@@ -311,8 +311,18 @@ where
 
 /// The shared bind warning: without a Vault key, a non-loopback gateway has no
 /// TLS of its own and the deployment Bearer is the only authentication.
-fn warn_non_loopback(config: &BootstrapConfig) {
-    if !config.bind_addr.ip().is_loopback() && config.vaults.key().is_none() {
+fn warn_non_loopback(config: &BootstrapConfig, mini: bool) {
+    if config.bind_addr.ip().is_loopback() {
+        return;
+    }
+    if mini {
+        tracing::warn!(
+            bind = %config.bind_addr,
+            "Mini enables host file access, plugins, hooks and local command execution. \
+             Restrict this listener to the trusted operator, including when publishing container ports."
+        );
+    }
+    if config.vaults.key().is_none() {
         tracing::warn!(
             bind = %config.bind_addr,
             "gateway binds a non-loopback address: the deployment Bearer token is the only \

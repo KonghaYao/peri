@@ -182,7 +182,7 @@ async fn test_create_session_keeps_sandbox_when_absence_cannot_prove_the_commit_
         store.clone(),
         ActorServiceConfig {
             sandbox: Some(client),
-            ..ActorServiceConfig::default()
+            ..ActorServiceConfig::cluster_closed()
         },
     );
     let workspace = tempfile::tempdir().unwrap();
@@ -233,7 +233,7 @@ fn hosted_service(store: &Arc<MemorySwarmStore>, client: SandboxClient) -> AcpSw
         store.clone(),
         ActorServiceConfig {
             sandbox: Some(client),
-            ..ActorServiceConfig::default()
+            ..ActorServiceConfig::cluster_closed()
         },
     )
 }

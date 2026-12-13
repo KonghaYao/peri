@@ -57,7 +57,7 @@ const UNREACHABLE_STATE_STORE: &str =
 
 fn base_env() -> Vec<(&'static str, String)> {
     vec![
-        (API_KEY_ENV, "deployment-key".to_owned()),
+        (API_KEY_ENV, "test-deployment-key".to_owned()),
         (SESSION_STORE_ENV, SESSION_STORE_VALUE.to_owned()),
         (STATE_STORE_ENV, STATE_STORE_VALUE.to_owned()),
         (MACHINE_ID_ENV, MACHINE_ID.to_owned()),
@@ -119,7 +119,10 @@ async fn disabled_vault_runtime_preserves_the_actor_ordinary_bridge() {
     .unwrap();
     let (vaults, tls) = super::vaults::runtime_config(&config).await.unwrap();
     assert!(tls.is_none());
-    let actor = config.actor_config(vaults);
+    let actor = config.actor_config(
+        vaults,
+        crate::actor::DeploymentCapabilityProfile::ClusterClosed,
+    );
     assert!(actor.sandbox.is_some());
     assert!(format!("{:?}", actor.vaults).contains("bridge: false"));
 }
@@ -298,7 +301,10 @@ fn a_configured_sandbox_service_carries_the_url_and_outer_token() {
     let sandbox = config.sandbox.as_ref().expect("sandbox service");
     assert_eq!(sandbox.base_url.as_str(), "http://127.0.0.1:8081/");
     assert_eq!(sandbox.token.as_deref(), Some("outer-secret"));
-    let actor = config.actor_config(Default::default());
+    let actor = config.actor_config(
+        Default::default(),
+        crate::actor::DeploymentCapabilityProfile::ClusterClosed,
+    );
     assert!(actor.sandbox.is_some());
     let rendered = format!("{actor:?}");
     assert!(!rendered.contains("outer-secret"), "{rendered}");
@@ -333,7 +339,13 @@ fn the_named_token_variable_is_accepted() {
 fn an_unconfigured_bridge_leaves_hosted_requests_to_fail_at_session_creation() {
     let config = parse(&[]).expect("configuration");
     assert!(config.sandbox.is_none());
-    assert!(config.actor_config(Default::default()).sandbox.is_none());
+    assert!(config
+        .actor_config(
+            Default::default(),
+            crate::actor::DeploymentCapabilityProfile::ClusterClosed
+        )
+        .sandbox
+        .is_none());
 }
 
 #[test]
@@ -428,7 +440,10 @@ fn an_opted_in_non_loopback_sandbox_service_carries_the_token_without_rendering_
 #[test]
 fn actor_configuration_carries_the_remote_deployment() {
     let config = parse(&[]).expect("configuration");
-    let actor = config.actor_config(Default::default());
+    let actor = config.actor_config(
+        Default::default(),
+        crate::actor::DeploymentCapabilityProfile::ClusterClosed,
+    );
     assert!(actor.session_store_path.is_none());
     let deployment = actor.session_store.expect("remote deployment");
     assert_eq!(deployment.engine_name(), Some(DEFAULT_STORE_ENGINE));

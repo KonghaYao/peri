@@ -504,3 +504,19 @@ fn a_postgres_locator_rejects_non_dsn_shapes() {
         );
     }
 }
+
+#[test]
+fn deployment_bearer_requires_sixteen_header_safe_bytes() {
+    for bad in [
+        "",
+        "canary123456789",
+        "canary123456789 ",
+        "canary1234567890\n",
+    ] {
+        let err = DeploymentApiKey::new(bad).expect_err("invalid bearer");
+        assert!(err.to_string().contains(API_KEY_ENV));
+        assert!(!format!("{err:?}").contains("canary"));
+    }
+    let key = DeploymentApiKey::new("0123456789abcdef").expect("16 bytes");
+    assert!(key.verify("0123456789abcdef"));
+}

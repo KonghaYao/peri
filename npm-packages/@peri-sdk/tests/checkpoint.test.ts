@@ -23,13 +23,13 @@ function completedConversation(): ChatDocument {
     const docs = create();
     docs.acceptDeliveredUserInput("u1", "read README");
     docs.accept(update("agent_message_chunk", { content: { type: "text", text: "Working" } }));
-    docs.accept(update("tool_call", {
+    docs.accept(update("tool_call_update", {
         toolCallId: "t1", title: "Read", status: "in_progress", arguments: { path: "README.md" },
     }));
     docs.accept(update("tool_call_update", {
         toolCallId: "t1", status: "completed", result: { contentText: "file body" },
     }));
-    docs.accept(update("plan", { entries: [{ content: "Inspect", status: "in_progress", _meta: { activeForm: "Inspecting" } }] }));
+    docs.accept(update("plan_update", { plan: { planId: "session-plan", type: "items", entries: [{ content: "Inspect", status: "in_progress", _meta: { activeForm: "Inspecting" } }] } }));
     docs.applyFact({ kind: "input-queue", snapshot: { generation: "g1", revision: 3, items: [{ inputId: "i1", state: "delivered" }] } });
     docs.applyFact({ kind: "task-snapshot", snapshot: { revision: 1, tasks: [
         { task_id: "task-1", status: "completed", kind: "shell", summary: "Checked" },
@@ -68,7 +68,7 @@ test("导入把活动 turn/interactions 收敛为中断与失效，且不伪造�
     const docs = create();
     docs.acceptDeliveredUserInput("u1", "read");
     docs.accept(update("agent_message_chunk", { content: { type: "text", text: "partial" } }));
-    docs.accept(update("tool_call", { toolCallId: "t1", title: "Read", status: "in_progress", arguments: { path: "README.md" } }));
+    docs.accept(update("tool_call_update", { toolCallId: "t1", title: "Read", status: "in_progress", arguments: { path: "README.md" } }));
     docs.applyFact({ kind: "interaction-began", record: {
         id: "interaction:permission", kind: "permission", sessionId: "s1", toolCallId: "t1", title: "Read",
         options: [{ optionId: "allow_once", name: "Allow" }],

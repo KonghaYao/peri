@@ -99,7 +99,10 @@ async fn wait_for_cancelled_done(harness: &ActivationHarness) {
                 .notifications()
                 .iter()
                 .any(|(method, params)| {
-                    method == "peri/agent_event_done" && params["stopReason"] == "cancelled"
+                    method == "session/update"
+                        && params["update"]["sessionUpdate"] == "state_update"
+                        && params["update"]["state"] == "idle"
+                        && params["update"]["stopReason"] == "cancelled"
                 });
             if done {
                 return;
@@ -170,7 +173,9 @@ async fn explicit_stop_after_failure_does_not_release_a_new_child_error() {
             .recorded
             .notifications()
             .iter()
-            .filter(|(method, _)| method == "peri/agent_event_done")
+            .filter(|(method, params)| method == "session/update"
+                && params["update"]["sessionUpdate"] == "state_update"
+                && params["update"]["state"] == "idle")
             .count(),
         1
     );
@@ -272,7 +277,9 @@ async fn stopped_user_turn_allows_exactly_one_automatic_independent_child_turn()
             .recorded
             .notifications()
             .iter()
-            .filter(|(method, _)| method == "peri/agent_event_done")
+            .filter(|(method, params)| method == "session/update"
+                && params["update"]["sessionUpdate"] == "state_update"
+                && params["update"]["state"] == "idle")
             .count(),
         2
     );
@@ -317,7 +324,8 @@ async fn stop_suppression_blocks_defer_until_the_next_user_prompt_restores_it() 
             .recorded
             .notifications()
             .iter()
-            .all(|(method, _)| method != "peri/agent_event_done"),
+            .all(|(method, params)| method != "session/update"
+                || params["update"]["state"] != "idle"),
         "a suppressed defer must not start a turn"
     );
     assert!(
@@ -452,7 +460,9 @@ async fn stop_on_steered_managed_turn_suppresses_activation_and_continuation() {
             .recorded
             .notifications()
             .iter()
-            .filter(|(method, _)| method == "peri/agent_event_done")
+            .filter(|(method, params)| method == "session/update"
+                && params["update"]["sessionUpdate"] == "state_update"
+                && params["update"]["state"] == "idle")
             .count(),
         1,
         "Stop 后不得被 steer continuation 续跑"

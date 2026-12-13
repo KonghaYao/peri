@@ -34,7 +34,7 @@ fn s9_recheck_all_keys(value: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// 跑一次未协商分页的**真实 ServerLoop** `session/load`：返回（回放文本序列，通知 + 响应
+/// 跑一次未协商分页的**真实 ServerLoop** `session/resume`：返回（回放文本序列，通知 + 响应
 /// 里出现过的全部键，响应体）。
 ///
 /// 会话级 caps 注册表的值由调用方决定（模拟「这条会话此前被谁写过」）；连接级事实一律是
@@ -70,7 +70,10 @@ async fn s9_recheck_unnegotiated_load(
     let for_load = Arc::clone(&client);
     let load = tokio::spawn(async move {
         for_load
-            .send_request("session/load", json!({ "sessionId": sid }))
+            .send_request(
+                "session/resume",
+                json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+            )
             .await
     });
 
@@ -102,13 +105,13 @@ async fn s9_recheck_unnegotiated_load(
     let reply = load
         .await
         .expect("load 任务不得 panic")
-        .expect("标准客户端的 session/load 必须成功");
+        .expect("标准客户端的 session/resume 必须成功");
     s9_recheck_all_keys(&reply, &mut keys);
     task.abort();
     (texts, keys, reply)
 }
 
-/// 未协商分页的连接（标准 ACP 客户端）经真实 `ServerLoop` 的 `session/load`：
+/// 未协商分页的连接（标准 ACP 客户端）经真实 `ServerLoop` 的 `session/resume`：
 /// 必须交付完整 canonical 历史（含 Full 归档原文），且响应与通知里不得出现分页私有字段。
 #[tokio::test]
 #[serial]
@@ -190,7 +193,7 @@ async fn s9_recheck_session_caps_do_not_leak_peri_private_fields_to_an_unnegotia
     );
 }
 
-/// 跑一次**协商过 peri 能力**的**真实 ServerLoop** `session/load`：返回（回放通知上出现过的
+/// 跑一次**协商过 peri 能力**的**真实 ServerLoop** `session/resume`：返回（回放通知上出现过的
 /// 代次，通知 + 响应里出现过的全部键，响应体）。
 ///
 /// 与 [`s9_recheck_unnegotiated_load`] 只差连接声明。通知读取用 `biased` 的 `select!`：只要
@@ -219,7 +222,10 @@ async fn s9_recheck_negotiated_load(
     let for_load = Arc::clone(&client);
     let mut load = Box::pin(tokio::spawn(async move {
         for_load
-            .send_request("session/load", json!({ "sessionId": sid }))
+            .send_request(
+                "session/resume",
+                json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+            )
             .await
     }));
 
@@ -247,7 +253,7 @@ async fn s9_recheck_negotiated_load(
             done = &mut load => break done.expect("load 任务不得 panic"),
         }
     };
-    let reply = reply.expect("协商连接的 session/load 必须成功");
+    let reply = reply.expect("协商连接的 session/resume 必须成功");
     s9_recheck_all_keys(&reply, &mut keys);
     task.abort();
     (generations, keys, reply)
@@ -312,16 +318,16 @@ const S9C_PRIVATE_FIELDS: [&str; 6] = [
 /// 标准 ACP 客户端的 `initialize` 声明：带客户端能力字段，但**没有任何** peri 扩展。
 fn s9c_standard_initialize_params() -> Value {
     json!({
-        "protocolVersion": 1,
-        "clientCapabilities": { "fs": { "readTextFile": true, "writeTextFile": false } },
+        "protocolVersion": 2, "info":{"name":"test", "version":"1"},
+        "capabilities": { "fs": { "readTextFile": true, "writeTextFile": false } },
     })
 }
 
 /// peri 客户端的 `initialize` 声明：回放标记 + 历史分页（TUI / SDK 的形状）。
 fn s9c_peri_initialize_params() -> Value {
     json!({
-        "protocolVersion": 1,
-        "clientCapabilities": {
+        "protocolVersion": 2, "info":{"name":"test", "version":"1"},
+        "capabilities": {
             "_meta": { "peri.replay": true, "peri.historyPagination": true },
         },
     })
@@ -423,9 +429,12 @@ async fn s9c_verification_an_initialize_without_peri_extensions_yields_no_privat
         .await
         .expect("标准客户端的 initialize 必须成功");
     let reply = client
-        .send_request("session/load", json!({ "sessionId": fixture.sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": fixture.sid }),
+        )
         .await
-        .expect("未协商 peri 扩展的连接，session/load 必须成功");
+        .expect("未协商 peri 扩展的连接，session/resume 必须成功");
     let (texts, keys, _metas) = s9c_wire_facts(&client, &reply).await;
     task.abort();
 
@@ -470,9 +479,12 @@ async fn s9c_verification_an_initialize_with_peri_extensions_keeps_every_replay_
         .await
         .expect("peri 客户端的 initialize 必须成功");
     let reply = client
-        .send_request("session/load", json!({ "sessionId": fixture.sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": fixture.sid }),
+        )
         .await
-        .expect("协商过 peri 能力的连接，session/load 必须成功");
+        .expect("协商过 peri 能力的连接，session/resume 必须成功");
     let (texts, keys, metas) = s9c_wire_facts(&client, &reply).await;
     task.abort();
 
@@ -509,75 +521,30 @@ async fn s9c_verification_an_initialize_with_peri_extensions_keeps_every_replay_
     }
 }
 
-/// 用例 C（复核者新增）：连接**从未 `initialize`**（进程内 TUI / MPSC 路径），会话级注册表
-/// 是 `PeriCaps::default()`——即历史语义完全靠连接兜底决定。
-///
-/// 断言：回放标记照旧（历史全能力语义不缩水），且分页准入仍失败关闭（一个分页字段都没有）。
+/// A connection without a handshake has no authority to read a session.
 #[tokio::test]
 #[serial]
-async fn s9c_verification_a_never_initialized_in_process_connection_keeps_the_replay_marks() {
+async fn uninitialized_connection_cannot_replay() {
     let tmp = tempfile::TempDir::new().unwrap();
     let fixture = PageFixture::new(&tmp).await;
-    fixture.archive(1).await;
-    let canonical: Vec<String> = fixture
-        .cfg
-        .session_resources
-        .load_session_history(&fixture.sid)
+    let (client, _, task) = crate::host::requests::tests::history_page_wire_tests::spawn_loop(
+        Arc::clone(&fixture.cfg),
+        Arc::clone(&fixture.sessions),
+        None,
+    )
+    .await;
+    let params = json!({"sessionId":fixture.sid,"replayFrom":{"type":"start"}});
+    let error = client
+        .send_request("session/resume", params.clone())
         .await
-        .unwrap()
-        .iter()
-        .filter_map(|payload| payload.as_message().map(|message| message.content()))
-        .collect();
-    // 注册表刻意留空能力：本用例的标记若出现，只可能来自连接的兜底全能力。
-    fixture
-        .cfg
-        .session_manager
-        .caps_registry()
-        .insert(fixture.sid.clone(), PeriCaps::default());
-
-    let cfg = Arc::clone(&fixture.cfg);
-    let (client, _sessions, task) =
-        crate::host::requests::tests::history_page_wire_tests::spawn_loop(
-            Arc::clone(&cfg),
-            Arc::clone(&fixture.sessions),
-            None,
-        )
-        .await;
-
-    let reply = client
-        .send_request("session/load", json!({ "sessionId": fixture.sid }))
+        .unwrap_err();
+    assert_eq!(error.code, -32600);
+    client
+        .send_request("initialize", s9c_standard_initialize_params())
         .await
-        .expect("进程内路径的 session/load 必须成功");
-    let (texts, keys, metas) = s9c_wire_facts(&client, &reply).await;
+        .unwrap();
+    client.send_request("session/resume", params).await.unwrap();
     task.abort();
-
-    let generation = reply["_meta"]["periLoadGeneration"]
-        .as_str()
-        .expect("未 initialize 的进程内路径保持历史全能力语义：响应仍带代次")
-        .to_owned();
-    assert!(
-        metas
-            .iter()
-            .any(|meta| meta["periReplay"] == Value::Bool(true)),
-        "未 initialize 的进程内路径仍必须收到 periReplay: {metas:?}"
-    );
-    for meta in &metas {
-        assert_eq!(
-            meta["periLoadGeneration"],
-            Value::String(generation.clone()),
-            "通知与响应必须同源代次: {meta}"
-        );
-    }
-    for forbidden in ["nextCursor", "snapshotToken", "periEntryId", "periPosition"] {
-        assert!(
-            !keys.iter().any(|key| key == forbidden),
-            "未协商分页的连接不得出现分页字段 {forbidden}: {keys:?}"
-        );
-    }
-    assert_eq!(
-        texts, canonical,
-        "未协商分页的进程内路径仍走完整 canonical 回放"
-    );
 }
 
 /// History V2 的 wire 级门控（设计 §4.7/§4.8、§14.1）：
@@ -599,8 +566,8 @@ async fn history_v2_initialize_negotiates_on_local_sqlite_and_legacy_still_works
         .send_request(
             "initialize",
             json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {
+                "protocolVersion": 2, "info":{"name":"test", "version":"1"},
+                "capabilities": {
                     "_meta": {
                         "peri.history": {
                             "versions": [2],
@@ -613,7 +580,7 @@ async fn history_v2_initialize_negotiates_on_local_sqlite_and_legacy_still_works
         .await
         .expect("本地 SQLite 已声明 V2 能力，initialize 必须成功");
     task.abort();
-    let meta = &reply["agentCapabilities"]["_meta"];
+    let meta = &reply["capabilities"]["_meta"];
     assert_eq!(meta["peri.history"]["version"], 2, "{reply}");
     assert_eq!(
         meta["peri.history"]["selectedProfile"], "windowed",
@@ -631,8 +598,8 @@ async fn history_v2_initialize_negotiates_on_local_sqlite_and_legacy_still_works
         .send_request(
             "initialize",
             json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {
+                "protocolVersion": 2, "info":{"name":"test", "version":"1"},
+                "capabilities": {
                     "_meta": {
                         "peri.replay": true,
                         "peri.historyWindowV1": true,
@@ -645,14 +612,12 @@ async fn history_v2_initialize_negotiates_on_local_sqlite_and_legacy_still_works
     task.abort();
 
     assert_eq!(
-        reply["agentCapabilities"]["_meta"]["peri.historyWindowV1"],
+        reply["capabilities"]["_meta"]["peri.historyWindowV1"],
         Value::Bool(true),
         "SQLite 后端声明窗口能力时仍按旧规则回显: {reply}"
     );
     assert!(
-        reply["agentCapabilities"]["_meta"]
-            .get("peri.history")
-            .is_none(),
+        reply["capabilities"]["_meta"].get("peri.history").is_none(),
         "未成功协商 V2 时不得提前宣告 peri.history: {reply}"
     );
 }

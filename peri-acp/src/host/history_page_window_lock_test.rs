@@ -1,4 +1,4 @@
-//! G5：`session/load` 生产路径不得在 `SharedSessions` 全局锁内做资源/DB I/O。
+//! G5：`session/resume` 生产路径不得在 `SharedSessions` 全局锁内做资源/DB I/O。
 //!
 //! 用一个在 `inspect_availability` 处阻塞的资源实现：load 阻塞期间主线程仍能
 //! `try_lock` 成功，证明 load 没有持有全局 sessions 锁。

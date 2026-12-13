@@ -210,7 +210,7 @@ async fn local_list_overlays_a_live_approval_on_the_production_service() {
     .await;
     let executor = Arc::new(AcpSwarmService::new(
         Arc::clone(&store),
-        ActorServiceConfig::default(),
+        ActorServiceConfig::cluster_closed(),
     ));
     let commands = Arc::new(LocalOverlay {
         inner: Arc::clone(&executor),
@@ -401,6 +401,7 @@ async fn cluster_overlay_reads_the_live_actor_without_creating_one() {
             session_store: None,
             channel_capacity: 256,
             sandbox: None,
+            capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
             vaults: Default::default(),
         },
     ));

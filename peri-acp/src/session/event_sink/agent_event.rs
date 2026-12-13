@@ -1,10 +1,8 @@
-//! TUI legacy AcpEvent 投影与发送；调用方完成 agent_event capability 门控。
+//! Peri 扩展事件 投影与发送；调用方完成 agent_event capability 门控。
 
 use super::TransportEventSink;
 use crate::event::AcpEvent;
 use peri_acp_types::event::{EventSinkError, ExecutorEvent};
-use serde_json::json;
-use tracing::error;
 
 /// Serializes a serde `Serialize` value into its string wire representation.
 /// The output follows the input type's serde rename form: CompactStrategy/
@@ -17,8 +15,18 @@ fn to_serde_str<T: serde::Serialize>(value: &T) -> String {
         .to_string()
 }
 
+fn project_messages(
+    messages: &[peri_acp_types::messages::BaseMessage],
+) -> Result<Vec<serde_json::Value>, EventSinkError> {
+    messages
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()
+        .map_err(|e| EventSinkError::new(format!("serialize agent messages failed: {e}")))
+}
+
 impl TransportEventSink {
-    pub(super) async fn push_legacy_event(
+    pub(super) async fn push_agent_event(
         &self,
         session_id: &str,
         event: &ExecutorEvent,
@@ -26,13 +34,7 @@ impl TransportEventSink {
         let origin = event.child_origin();
         let event = event.payload();
         let acp_event = match event {
-            ExecutorEvent::UserInputRunStarted {
-                generation,
-                request_id,
-            } => Some(AcpEvent::UserInputRunStarted {
-                generation: generation.clone(),
-                request_id: request_id.clone(),
-            }),
+            ExecutorEvent::UserInputRunStarted { .. } => None, // standard running state
             ExecutorEvent::UserInputQueueChanged(snapshot) => {
                 Some(AcpEvent::UserInputQueueChanged {
                     snapshot: snapshot.clone(),
@@ -81,33 +83,22 @@ impl TransportEventSink {
                 estimated_tokens_saved,
                 files,
                 skills,
-            } => {
-                let messages_json = match serde_json::to_string(messages) {
-                    Ok(json) => json,
-                    Err(e) => {
-                        error!(error = %e, "EventSink: serialize CompactCompleted messages failed");
-                        return Err(EventSinkError::new(format!(
-                            "serialize compact messages failed: {e}"
-                        )));
-                    }
-                };
-                Some(AcpEvent::CompactCompleted {
-                    summary: summary.clone(),
-                    messages_json,
-                    trigger: to_serde_str(trigger),
-                    strategy: to_serde_str(strategy),
-                    affected_count: *affected_count,
-                    estimated_tokens_saved: *estimated_tokens_saved,
-                    files: files
-                        .iter()
-                        .map(|file| crate::event::CompactFileInfoDto {
-                            path: file.path.clone(),
-                            lines: file.lines,
-                        })
-                        .collect(),
-                    skills: skills.clone(),
-                })
-            }
+            } => Some(AcpEvent::CompactCompleted {
+                summary: summary.clone(),
+                messages: project_messages(messages)?,
+                trigger: to_serde_str(trigger),
+                strategy: to_serde_str(strategy),
+                affected_count: *affected_count,
+                estimated_tokens_saved: *estimated_tokens_saved,
+                files: files
+                    .iter()
+                    .map(|file| crate::event::CompactFileInfoDto {
+                        path: file.path.clone(),
+                        lines: file.lines,
+                    })
+                    .collect(),
+                skills: skills.clone(),
+            }),
             ExecutorEvent::AgentExecutionFailed { message } => {
                 Some(AcpEvent::AgentExecutionFailed {
                     message: message.clone(),
@@ -117,18 +108,9 @@ impl TransportEventSink {
             // TUI 侧 acp_notifier 转换为 AcpEventData::RewindCompleted 驱动
             // 弹窗关闭 + 消息区重建 + 输入框回填。
             ExecutorEvent::RewindCompleted { summary, messages } => {
-                let messages_json = match serde_json::to_string(messages) {
-                    Ok(json) => json,
-                    Err(e) => {
-                        error!(error = %e, "EventSink: serialize RewindCompleted messages failed");
-                        return Err(EventSinkError::new(format!(
-                            "serialize rewind messages failed: {e}"
-                        )));
-                    }
-                };
                 Some(AcpEvent::RewindCompleted {
                     summary: summary.clone(),
-                    messages_json,
+                    messages: project_messages(messages)?,
                 })
             }
             // SystemNotification：MCP 上下线等连接状态变化经 peri/agent_event
@@ -210,7 +192,7 @@ impl TransportEventSink {
             }
             // TurnCommitted：messages 载荷（全量消息快照）在本链路无消费者——
             // TUI 仅用 steps 做 ReAct 迭代边界刷新检查点（acp_events/mod.rs:331
-            // 丢弃 messages_json），Langfuse bridge 亦不读取（bridge.rs:319）。
+            // 丢弃 messages），Langfuse bridge 亦不读取（bridge.rs:319）。
             // 序列化该载荷是纯浪费；`{ .. }` 通配字段绑定，兼容 peri-agent 侧
             // messages 改 Arc<Vec<BaseMessage>> 传递，本分支无需再改。
             ExecutorEvent::TurnCommitted { .. } => None,
@@ -238,16 +220,9 @@ impl TransportEventSink {
             _ => None,
         };
         if let Some(acp_event) = acp_event {
-            let event_json = match serde_json::to_string(&acp_event) {
-                Ok(json) => json,
-                Err(e) => {
-                    error!(error = %e, "EventSink: serialize AcpEvent failed");
-                    return Err(EventSinkError::new(format!(
-                        "serialize agent event failed: {e}"
-                    )));
-                }
-            };
-            let mut payload = json!({ "sessionId": session_id, "event_json": event_json });
+            let mut payload = acp_event
+                .into_notification(session_id)
+                .map_err(|e| EventSinkError::new(format!("serialize agent event failed: {e}")))?;
             super::attach_child_origin(&mut payload, origin);
             self.transport
                 .send_notification("peri/agent_event", payload)

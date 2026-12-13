@@ -38,6 +38,7 @@ class FakeTransport implements Transport {
   readonly startupError = new Error("input queue startup failed");
   failStartup = false;
   failInitialize = false;
+  initializeReply: unknown = { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true } } };
   startupGate?: Promise<void>;
   loadResponse: unknown = {};
   loadEvents: JsonRpcNotification[] = [];
@@ -56,7 +57,7 @@ class FakeTransport implements Transport {
     if (method === "initialize") {
       await this.startupGate;
       if (this.failInitialize) throw this.startupError;
-      return { protocolVersion: 1 } as Response;
+      return this.initializeReply as Response;
     }
     if (method === "session/input/snapshot") {
       if (this.failStartup || this.failSnapshot) throw this.startupError;
@@ -66,7 +67,7 @@ class FakeTransport implements Transport {
       await this.newGate;
       return { sessionId: "existing" } as Response;
     }
-    if (method === "session/load") {
+    if (method === "session/resume") {
       await this.loadGate;
       const generation = (params as { loadGeneration?: string } | undefined)?.loadGeneration;
       for (const text of this.replayTexts) this.emit(replayEvent(text, generation));
@@ -129,6 +130,44 @@ test("startup failure preserves the original cause, removes the listener and can
   await replacement.close();
 });
 
+test("session requires ACP v2 with Peri extensions before creating a session", async () => {
+  for (const reply of [
+    { protocolVersion: 1, capabilities: { _meta: { "peri.extensions": true } } },
+    { protocolVersion: 2, capabilities: {} },
+    { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": false } } },
+  ]) {
+    const transport = new FakeTransport();
+    transport.initializeReply = reply;
+    const session = sessionFor(transport);
+    await expect(session.start({ path: "/workspace" })).rejects.toMatchObject({
+      stage: "initialize",
+      message: expect.stringContaining(reply.protocolVersion === 2 ? "peri --setup" : "Unsupported ACP protocol"),
+    });
+    expect(transport.calls.map((call) => call.method)).toEqual(["initialize"]);
+    await session.cleanupStartup();
+  }
+});
+
+test("ACP v2 initialization and select option use the negotiated wire shapes", async () => {
+  const transport = new FakeTransport();
+  const session = sessionFor(transport);
+  await session.start({ path: "/workspace" });
+  expect(transport.calls[0]?.params).toEqual({
+    protocolVersion: 2,
+    info: { name: "peri-sdk", version: "0.0.0" },
+    capabilities: {
+      _meta: expect.objectContaining({ "peri.extensions": true, "peri.userInputQueue": true }),
+      elicitation: { form: {}, url: {} },
+    },
+  });
+  await session.setConfigOption("mode", "default");
+  expect(transport.calls.at(-1)).toEqual({
+    method: "session/set_config_option",
+    params: { sessionId: "existing", configId: "mode", type: "id", value: "default" },
+  });
+  await session.close();
+});
+
 test("startup cleanup cannot race an active startup", async () => {
   const transport = new FakeTransport();
   const starting = gate();
@@ -153,10 +192,11 @@ test("load uses the persisted path, forwards declarations and carries the load g
     mcpServers: [{ name: "workspace", type: "http", url: "https://example.test/mcp", headers: [] }],
   });
   expect(session.path).toBe("/persisted/workspace");
-  expect(transport.calls.find((call) => call.method === "session/load")?.params).toEqual({
+  expect(transport.calls.find((call) => call.method === "session/resume")?.params).toEqual({
     cwd: "/persisted/workspace",
     mcpServers: [{ name: "workspace", type: "http", url: "https://example.test/mcp", headers: [] }],
     sessionId: "existing",
+    replayFrom: { type: "start" },
     loadGeneration: expect.any(String),
   });
   await session.close();
@@ -167,7 +207,7 @@ test("a load response from a superseded generation is rejected", async () => {
   transport.loadResponse = { _meta: { periLoadGeneration: "someone-else" } };
   const session = sessionFor(transport);
   await expect(session.start({ path: "/workspace", sessionId: "existing" }))
-    .rejects.toMatchObject({ name: "SessionStartError", stage: "session/load" });
+    .rejects.toMatchObject({ name: "SessionStartError", stage: "session/resume" });
   expect(transport.listeners.size).toBe(0);
 });
 
@@ -187,14 +227,14 @@ test("history replay is staged until the load response and duplicate replay is d
   expect(delivered.map((event) =>
     (event.params as { update: { content: { text: string } } }).update.content.text))
     .toEqual(["live"]);
-  const request = transport.calls.find((call) => call.method === "session/load");
+  const request = transport.calls.find((call) => call.method === "session/resume");
   const generation = (request?.params as { loadGeneration?: string }).loadGeneration;
   transport.emit(replayEvent("duplicate", generation));
   expect(delivered).toHaveLength(1);
   await session.close();
 });
 
-test("legacy replay without a load generation reports replayTurnPending", async () => {
+test("replay with no generation cannot enter the live stream", async () => {
   const transport = new FakeTransport();
   const session = sessionFor(transport);
   transport.loadEvents = [{
@@ -209,7 +249,8 @@ test("legacy replay without a load generation reports replayTurnPending", async 
     },
   }];
   const started = await session.start({ path: "/workspace", sessionId: "existing" });
-  expect(started.replayTurnPending).toBe(true);
+  session.beginLive();
+  expect(transport.notifications).toHaveLength(0);
   expect(started.historyBatch).toHaveLength(0);
   await session.close();
 });
@@ -230,6 +271,34 @@ test("reverse requests are routed through the injected handler", async () => {
   await session.close();
 });
 
+test("agent events reject the legacy field and stringified payloads before dispatch", async () => {
+  const transport = new FakeTransport();
+  const notices: unknown[] = [];
+  const delivered: string[] = [];
+  const session = new Session(transport, {
+    requestHandler: async () => ({}),
+    onNotification: (notice) => notices.push(notice),
+    onDelivered: (inputId) => delivered.push(inputId),
+  });
+  await session.start({ path: "/workspace", sessionId: null });
+  session.beginLive();
+  session.trackInput("input-1", "hello");
+  const event = {
+    type: "user_input_delivered",
+    value: { input_id: "input-1", generation: "generation-1" },
+  };
+  const encoded = JSON.stringify(event);
+  for (const fields of [{ event_json: encoded }, { event: encoded }, { event: { ...event, value: encoded } }]) {
+    transport.emit({ method: "peri/agent_event", params: { sessionId: "existing", ...fields } });
+  }
+  expect(notices).toHaveLength(0);
+  expect(delivered).toEqual([]);
+  transport.emit({ method: "peri/agent_event", params: { sessionId: "existing", event } });
+  expect(notices).toHaveLength(1);
+  expect(delivered).toEqual(["input-1"]);
+  await session.close();
+});
+
 test("delivery resolves waiters, reports text and rejects on close", async () => {
   const transport = new FakeTransport();
   const delivered: Array<{ inputId: string; text: string }> = [];
@@ -245,10 +314,10 @@ test("delivery resolves waiters, reports text and rejects on close", async () =>
     method: "peri/agent_event",
     params: {
       sessionId: "existing",
-      event_json: JSON.stringify({
+      event: {
         type: "user_input_delivered",
         value: { input_id: "input-1", generation: "generation-1" },
-      }),
+      },
     },
   });
   await waiting;
@@ -279,7 +348,7 @@ test("aborting initialize stops the wait and leaves the transport to its owner",
   expect(session.isClosed).toBe(true);
 });
 
-test("aborting session/load reports the load stage and keeps cleanup retryable", async () => {
+test("aborting session/resume reports the load stage and keeps cleanup retryable", async () => {
   const transport = new FakeTransport();
   const loading = gate();
   transport.loadGate = loading.promise;
@@ -291,7 +360,7 @@ test("aborting session/load reports the load stage and keeps cleanup retryable",
   await Bun.sleep(0);
   controller.abort();
   await expect(starting).rejects.toMatchObject({
-    name: "SessionStartError", stage: "session/load", createdSessionId: null,
+    name: "SessionStartError", stage: "session/resume", createdSessionId: null,
   });
   expect(transport.listeners.size).toBe(0);
   await session.cleanupStartup();

@@ -22,7 +22,7 @@ async fn actor_stop_settles_the_open_turn_before_releasing_the_slot() {
     let turn_id = pending.clone();
     let handoff = Arc::clone(&fixture.handoff);
     let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
-    host_request(&fixture.server, "session/prompt").await;
+    host_request(&fixture.server, "_peri/turn").await;
     assert_eq!(
         fixture
             .service
@@ -48,7 +48,7 @@ async fn actor_stop_settles_the_open_turn_before_releasing_the_slot() {
     let service = ProductionSwarmService::with_commands(
         fixture.store.clone(),
         None,
-        AcpSwarmService::new(fixture.store.clone(), ActorServiceConfig::default()),
+        AcpSwarmService::new(fixture.store.clone(), ActorServiceConfig::cluster_closed()),
     );
     let session = service.retrieve_session(&logical_id()).await.unwrap();
     assert_eq!(session.status, SessionStatus::Failed);

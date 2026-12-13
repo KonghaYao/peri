@@ -28,10 +28,9 @@ pub enum AcpNotification {
         view_epoch: u64,
         notification: Box<AcpNotification>,
     },
-    /// A `notifications/agent_event` notification carrying an AcpEvent DTO.
-    /// The TUI converts this to its own AgentEvent via `map_acp_event`.
+    /// A `peri/agent_event` notification with an AcpEvent object in `params.event`.
     AgentEvent { session_id: String, event: AcpEvent },
-    /// A `notifications/session_update` notification from the ACP server.
+    /// A `session/update` notification from the ACP server.
     SessionUpdate { session_id: String, params: Value },
     /// A `RequestPermission` request requiring HITL interaction.
     RequestPermission {
@@ -52,9 +51,8 @@ pub enum AcpNotification {
     },
     /// An unrecognized notification or request.
     Other { msg: String },
-    /// Agent execution completed (synthetic notification from ACP server).
-    /// `request_id` 为被结束 turn 的 prompt requestId（服务器回带，可选）——
-    /// TUI 用它识别事件所属 turn（Issue 2026-08-05 stale 判定）。
+    /// An idle state update ended foreground work. The optional request ID
+    /// distinguishes this turn from a delayed notification for an earlier one.
     AgentDone {
         session_id: String,
         stop_reason: String,
@@ -201,7 +199,7 @@ impl AcpTuiClient {
 
     /// initialize 结果落账：能力与服务端预算同时写入连接事实与 UI 投影。
     ///
-    /// 连接事实用于本连接的 `session/load` 决策，不受其他连接或测试改写 atom 影响；
+    /// 连接事实用于本连接的 `session/resume` 决策，不受其他连接或测试改写 atom 影响；
     /// `HISTORY_V2_CAPABLE` / `HISTORY_V2_LIMITS` 是进程级 UI 投影。未协商到 V2 时
     /// 预算回落到协议默认值，避免沿用上一条连接的协商结果。
     pub(crate) fn set_history_v2_negotiation(

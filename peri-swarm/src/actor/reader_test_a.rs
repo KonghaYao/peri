@@ -572,11 +572,11 @@ async fn one_row_per_stream_per_turn() {
             &json!(7),
             &json!({
                 "_meta": { "peri.mcp": { "server": "server-a", "tool": "search" } },
-                "toolCall": {
+                "subject": {"type":"tool_call", "toolCall": {
                     "toolCallId": "call-1",
                     "title": "search",
                     "rawInput": { "q": "x" },
-                },
+                }},
             }),
         )
         .await

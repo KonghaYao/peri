@@ -1,5 +1,7 @@
 # peri-swarm 状态库迁移到 PostgreSQL（验收记录 2026-11-24）
 
+> **历史基线**　本文保留验收当日的环境和操作。当前 Cluster 使用 PostgreSQL 18，Mini 使用 PGX（PGBoxDB），Swarm 状态库采用 schema v4。构建特性、配置和复现步骤见 [Mini 启动指南](../reference/swarm-mini.md) 与 [Cluster 部署手册](../../deploy/README.md)。
+
 - 分支：`feat/swarm-pg-state`，基线 `origin/main` @ `9332fae19`
 - 本轮验收的代码：`34bc0f4b6`（含复核修复 `adcb9fe4d` / `6d67059e7` / `34bc0f4b6`）
 - 范围：`peri-swarm` 状态库从 Loom/Turso 换成独立 PostgreSQL 库；`SwarmStore` 端口与

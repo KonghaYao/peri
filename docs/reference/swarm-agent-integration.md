@@ -7,7 +7,7 @@
 > [环境、MCP 与 Vault](../design/63-swarm-environments.md)（工具声明与沙箱）、
 > [注册表与自动化](../design/62-swarm-registry.md)、[模型网关](../design/66-swarm-llm-gateway.md)。
 > 部署步骤见 [Cluster 部署手册](../../deploy/README.md) 与
-> [Mini 部署手册](../../deploy/peri-swarm-mini/README.md)；源码定位见
+> [本机启动](swarm-mini.md)和 [Mini Compose](../../deploy/peri-swarm-mini/README.md)；源码定位见
 > [peri-swarm 代码索引](../code-index/peri-swarm.md)。
 
 本文只描述**已经实现的接口形状**，不预设尚未交付的能力；文末集中列出限制与未验证项。
@@ -28,6 +28,7 @@
 
 ### 1.2 鉴权与健康检查
 
+- 部署密钥至少 16 个可见 ASCII 字节，不含空格。Mini 客户端可执行本机命令，密钥仅限可信操作者使用。
 - 所有数据请求带 `Authorization: Bearer <PERI_SWARM_API_KEY>`。scheme 大小写不敏感，
   比较是常量时间（`peri-swarm/src/http/auth.rs` 的 `authorized`、`peri-swarm/src/config.rs`
   的 `DeploymentApiKey::verify`）。失败返回 `401 unauthorized` 并附 `WWW-Authenticate: Bearer`。
@@ -468,6 +469,30 @@ curl -sS -X POST "$BASE/v1/agents/sessions/agent-demo-01/events" \
 `peri-swarm/src/domain/approval.rs` 的 `SettlementReason`、
 `peri-swarm/src/actor/service/turns.rs` 的 `respond_required_action`。
 
+### 5.4 回答 Mini 或 Cluster 的 AskUserQuestion
+
+根会话的原生 AskUserQuestion 通过 `GET /v1/agents/sessions/{id}` 或 SSE 的 `agent.session.requires_action` 暴露。读取 `session.required_actions[]` 中 `type=peri_elicitation_request` 的 `request_id`、`turn_id` 和 `request`。表单的 `request.message` 提供提示，`request.requestedSchema.properties` 提供 1 至 4 道题。使用返回的属性名提交全部答案。单选和文本题用非空字符串，多选用非空字符串数组，可以自填选项。
+
+向同一会话的 `POST /v1/agents/sessions/{id}/events` 提交下列形式的请求。将示例 ID 和题目键换成本次实际值。重试时复用同一 `Idempotency-Key`。
+
+```json
+{
+  "events": [{
+    "type": "agent.session.input.peri_elicitation_request_result",
+    "request_id": "elicit_<uuidv7>",
+    "response": {
+      "action": "accept",
+      "content": {
+        "ask_user_question_0": "上海",
+        "ask_user_question_1": ["火车", "步行"]
+      }
+    }
+  }]
+}
+```
+
+拒绝或取消时只传 `response.action` 为 `decline` 或 `cancel`。成功返回 202，`disposition` 标明首次答复或重放。问题答复与 MCP 审批不能混用，格式不符返回 400，问题仍待回答。请求撤回、回合结束或宿主丢失都会清除待答项。外部 MCP 表单、URL 模式及未知题型不开放。
+
 ## 6. 查询 turn 与用量
 
 **没有 `/usage` 路由**。用量只在三处：`turns.list` / `turns.retrieve` 的每个 turn、`sessions.retrieve`
@@ -659,7 +684,7 @@ TypeScript 调用方需要类型扩展（见 §7.6 与 `examples/swarm-mini-ops`
    会话置 `idle`（`peri-swarm/src/actor/reader.rs` 的 `settle_interrupted_turn`）。其中
    `queued` 行正是 `202` 时写入的预留：接受后宿主退出时它从未执行，恢复会把这一事实公开为
    `failed`（#731）。
-3. ACP 用 `session/resume`（不是 `session/load`）附着持久 root。
+3. ACP 用 `session/resume`（省略 `replayFrom`）附着持久 root。
 4. 新 turn 由新 `inputId` 派生（`turn_input_<inputId>`），与旧 turn **没有** parent/attempt
    字段；两者只有时间顺序和旧行的 `failed` 终态。
 
@@ -766,8 +791,7 @@ HTTP MCP server，`stdio` 与未知 transport 返回 `422 unsupported_tool`。
   （`peri-swarm/src/domain/approval.rs` 的 `ApprovalPolicy`）。
 - 对象中未命中且无 `default` 的工具按 **always** 处理（fail-closed）；无法解释的形状同样按
   `always`，不会降级为「无需审批」（`ApprovalPolicy::requires_approval`）。
-- 只有声明的 MCP 绑定会产生 `requires_action`。纯官方 SDK 入参无法声明审批，因此不会触发
-  这一状态（见 §11）。
+- 只有声明的 MCP 绑定会产生 MCP 审批。根会话主动提问也会触发 `requires_action`，请根据待办的 `type` 选择回答方式（见 §5.4）。
 - `deny` / `cancel` 只结算当前工具调用，不结束 turn。
 
 ### 8.3 `defer_loading`（Peri 扩展）
@@ -815,11 +839,7 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 会话读取里的 `agent.tools` 是**声明**，不是已生效权限。没有能力查询端点，也没有
 `/v1/agents/capabilities` 之类的路由；调用方只能从部署事实与声明推导生效面：
 
-- **部署闭包**：Swarm 宿主固定关闭全部 v5 builtin 能力、stdio MCP、cron、插件与
-  settings hooks（`peri-swarm/src/actor/runtime/host_open.rs` 的 `build` 传入的
-  `HostCapabilities` 全为 `false`；`peri-acp/src/host/assemble/host_capabilities.rs` 的
-  `frozen_closures`）。会话级权限模式固定为 `Bypass`；只有**声明过的 MCP 绑定**被纳入
-  审批通道（同一文件的 `set_mcp_approval_servers`）。
+- **部署策略**由启动模式确定。Mini 允许内置能力、stdio MCP、Cron、插件及 settings hooks，Cluster 关闭这五类来源。两者共用会话冻结策略，按关闭集的并集收窄。Mini 的 `type=none` 使用会话 cwd。托管会话通过绑定的远端 workspace 使用文件与终端。网关按 `Bypass` 运行，只有显式声明的 MCP 绑定进入工具审批。HTTP API 不能声明 stdio 命令或提高部署权限。
 - **读模型只投影一部分**：`allowed_tools` 只在历史字符串数组形状下回显，过滤对象形状投影为
   `null`（`peri-swarm/src/domain/session_agent.rs` 的 `SessionAgentToolResource`）。
   `require_approval`、`defer_loading`、`headers`、`authorization` 与
@@ -908,11 +928,11 @@ server 级布尔：`false` → 该 server 全部工具 direct；缺省或 `true`
 
 | 项 | Mini | Cluster |
 | --- | --- | --- |
-| 启动 | `peri-swarm --mini` | `docker compose up -d --build` |
+| 启动 | `mise run mini up` 或手工 `peri-swarm --mini` | `docker compose up -d --build` |
 | 会话执行 | 本机 `AcpSwarmService`，无 Rivet | 网关 + Rivet actor |
 | 受理回执 | 进程内 `LocalHandoff` 登记后执行；`submit_input` 等终态 | actor action 返回“已移交”；`submit_input` 不等模型，终态走 SSE/`turns` |
 | 订阅 | 进程内 hub，预订阅失败返回 503 JSON | actor `/events` 转发；actor 流异常以 `gap(transport)` 结束 |
-| 状态库 | pgx 本地 PostgreSQL 18 | Compose `postgres`（会话库 + 状态库分离） |
+| 状态库 | [PGX（PGBoxDB）](swarm-mini.md#数据库选择) 本地双库 | Compose PostgreSQL 18（会话库 + 状态库分离） |
 | 入口 | 网关自身 `127.0.0.1:8080` | nginx，默认 `${PERI_SWARM_PORT:-8080}` |
 | 沙箱 | `127.0.0.1:8081` | Compose 内网 `peri-sandbox:8081`，由 nginx 后的网关访问 |
 | 遥测 | 默认无 OTLP；可用 `--no-default-features --features telemetry` 编入，与 Cluster 同一 `telemetry::init` | OpenObserve（OTLP/HTTP），`telemetry` feature |
@@ -992,9 +1012,9 @@ provider/profile 的解析发生在配置加载与子宿主装配两处：前者
 - **Mini 默认 300 秒空闲退役**：最后一份活动释放后计时，`PERI_SWARM_SESSION_IDLE_SECS`
   调整秒数，`0` 关闭（保持进程退出前常驻）。冷读、列表、指标和健康检查**不**续期。
   提交与 turn 执行、可答复审批、已建立订阅、受管提交、恢复中的宿主、持久 `running` 行或
-  open turn、宿主最后报告的后台任务、Vault 宿主任一存在都阻断退役。
+  open turn、宿主最后报告的后台任务、待答表单或 Vault 宿主任一存在都阻断退役。启用且仍有下次触发时间的 Cron、待交付及在途触发也会阻止退役。查询失败时保留宿主。
 - 退役只关闭这一代的 ACP 宿主与转发通道，不写 session/turn 行；root、cwd、环境绑定、
-  历史、游标与冻结配置保留。下一次输入按原身份重新附着（普通 `session/load`，不走
+  历史、游标与冻结配置保留。下一次输入按原身份重新附着（普通 `session/resume`，不走
   `attach_interrupted`），不重放已持久化的工具或 item。公开 `state` 不新增 `sleeping`。
 - 退役后再次读取是冷读：不启动 ACP，`sessions.retrieve` 的 `turn` 为空；订阅从游标回放
   持久 item。
@@ -1040,8 +1060,7 @@ Mini 的边界见其 README：SRT 依赖宿主工具，Vault 仅在本机/契约
   `turn.completed(status="cancelled")` 表达（官方核验见
   [事件核验](../verification/peri-swarm-official-events-2026-11-21.md)）。
 - **stdio MCP**：`422 unsupported_tool`；只支持 HTTP transport。
-- **纯官方 SDK 触发审批**：`require_approval` 是 Peri 扩展，官方入参无法声明，因此
-  `requires_action` 不会被纯官方调用触发。
+- **纯官方 SDK 触发审批**：`require_approval` 是 Peri 扩展，官方入参无法声明。客户端仍需识别主动提问产生的 `requires_action`。
 - **没有能力/存活端点**：没有 `/readyz`、`/livez` 或 capabilities 路由；存活判定与生效权限
   只能按 §7.2、§8.5 推导。
 - **真实 provider 全链路**：仓库内验收使用确定性 stub；真实模型需要部署注入

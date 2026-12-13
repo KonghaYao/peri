@@ -4,9 +4,7 @@ use crate::event::AcpEvent;
 use crate::session::event_sink::transport_event_sink::TransportEventSink;
 use crate::transport::types::{AcpError, IncomingMessage, RequestId};
 use crate::transport::AcpTransport;
-use agent_client_protocol::schema::v1::SessionId as SdkSessionId;
-use agent_client_protocol::schema::v1::SessionNotification;
-use agent_client_protocol::schema::v1::SessionUpdate;
+use agent_client_protocol_schema::v2::UpdateSessionNotification;
 use async_trait::async_trait;
 use dashmap::DashMap;
 use peri_acp_types::event::EventSink;
@@ -117,12 +115,10 @@ async fn test_user_input_events_use_queue_capability_without_duplicate_chat_proj
         notifications
             .iter()
             .all(|(method, _)| method == "peri/agent_event"),
-        "专属能力可独立于 legacy agent_event 能力使用"
+        "专属能力可独立于 agent_event 能力使用"
     );
-    let changed: AcpEvent =
-        serde_json::from_str(notifications[0].1["event_json"].as_str().unwrap()).unwrap();
-    let delivered: AcpEvent =
-        serde_json::from_str(notifications[1].1["event_json"].as_str().unwrap()).unwrap();
+    let changed: AcpEvent = serde_json::from_value(notifications[0].1["event"].clone()).unwrap();
+    let delivered: AcpEvent = serde_json::from_value(notifications[1].1["event"].clone()).unwrap();
     assert!(
         matches!(changed, AcpEvent::UserInputQueueChanged { snapshot } if snapshot.revision == 7 && snapshot.generation == "generation-1"),
         "快照 wire 保留顺序与实例身份"
@@ -143,6 +139,9 @@ async fn test_user_input_events_fail_closed_without_queue_capability() {
     };
     let _ = sink.push_event("s1", &event, 0).await;
     let _ = sink.push_event("unregistered", &event, 0).await;
+    sink.push_done("unregistered", "end_turn", Some("late"))
+        .await;
+    EventSink::push_unstable_event(&sink, "unregistered", "late".into(), Value::Null).await;
     assert!(
         transport.notifications.lock().unwrap().is_empty(),
         "legacy 能力或缺失 session caps 均不得隐式开启队列正文事件"
@@ -169,9 +168,9 @@ async fn test_user_input_queue_capability_includes_paired_done() {
         2,
         "仅声明队列能力也必须收到启动与结束配对"
     );
-    assert_eq!(notifications[1].0, "peri/agent_event_done");
+    assert_eq!(notifications[1].0, "session/update");
     assert_eq!(
-        notifications[1].1["requestId"], "ticket-1",
+        notifications[1].1["_meta"]["peri.requestId"], "ticket-1",
         "终态必须使用同一执行身份"
     );
 }
@@ -194,8 +193,7 @@ async fn push_event_forwards_compact_started() {
         .await;
 
     let notifications = transport.notifications.lock().unwrap();
-    let event_json = notifications[0].1["event_json"].as_str().unwrap();
-    let event: AcpEvent = serde_json::from_str(event_json).unwrap();
+    let event: AcpEvent = serde_json::from_value(notifications[0].1["event"].clone()).unwrap();
     assert!(matches!(event, AcpEvent::CompactStarted));
 }
 
@@ -220,8 +218,7 @@ async fn push_event_forwards_compact_completed_details() {
         .await;
 
     let notifications = transport.notifications.lock().unwrap();
-    let event_json = notifications[0].1["event_json"].as_str().unwrap();
-    let event: AcpEvent = serde_json::from_str(event_json).unwrap();
+    let event: AcpEvent = serde_json::from_value(notifications[0].1["event"].clone()).unwrap();
     assert!(matches!(
         event,
         AcpEvent::CompactCompleted {
@@ -263,8 +260,7 @@ async fn push_event_forwards_goal_snapshot_details() {
         .await;
 
     let notifications = transport.notifications.lock().unwrap();
-    let event_json = notifications[0].1["event_json"].as_str().unwrap();
-    let event: AcpEvent = serde_json::from_str(event_json).unwrap();
+    let event: AcpEvent = serde_json::from_value(notifications[0].1["event"].clone()).unwrap();
     assert!(matches!(
         event,
         AcpEvent::GoalSnapshot {
@@ -312,17 +308,13 @@ async fn push_event_forwards_rewind_completed() {
     let (method, params) = &notifications[0];
     assert_eq!(method, "peri/agent_event");
 
-    let event_json = params
-        .get("event_json")
-        .and_then(|v| v.as_str())
-        .expect("event_json 缺失");
-    let parsed: serde_json::Value = serde_json::from_str(event_json).unwrap();
+    let parsed = &params["event"];
     // AcpEvent 是 internally-tagged 枚举：{"type":"rewind_completed","value":{...}}
     let value = parsed.get("value").unwrap();
     assert_eq!(value.get("summary").unwrap(), "已回滚 2 条消息");
-    let messages_json = value.get("messages_json").and_then(|v| v.as_str()).unwrap();
-    let msgs: Vec<BaseMessage> = serde_json::from_str(messages_json).unwrap();
-    assert_eq!(msgs.len(), 1, "messages_json 应可反序列化回 BaseMessage");
+    assert!(value["messages"].is_array());
+    let msgs: Vec<BaseMessage> = serde_json::from_value(value["messages"].clone()).unwrap();
+    assert_eq!(msgs.len(), 1, "messages 应可反序列化回 BaseMessage");
 }
 
 /// LLM retry 必须经 peri/agent_event 通道送达 TUI，否则客户端无法展示
@@ -358,13 +350,8 @@ async fn push_event_forwards_llm_retrying() {
     assert_eq!(notifications.len(), 1);
     let (method, params) = &notifications[0];
     assert_eq!(method, "peri/agent_event");
-    let event_json = params
-        .get("event_json")
-        .and_then(|value| value.as_str())
-        .expect("event_json 缺失");
-    let parsed: serde_json::Value = serde_json::from_str(event_json).unwrap();
     assert_eq!(
-        parsed,
+        params["event"],
         serde_json::json!({
             "type": "llm_retrying",
             "value": {
@@ -439,13 +426,8 @@ async fn push_event_forwards_command_feedback_wire() {
     let (method, params) = &notifications[0];
     assert_eq!(method, "peri/agent_event");
 
-    let event_json = params
-        .get("event_json")
-        .and_then(|v| v.as_str())
-        .expect("event_json 缺失");
-    let parsed: serde_json::Value = serde_json::from_str(event_json).unwrap();
     assert_eq!(
-        parsed,
+        params["event"],
         serde_json::json!({
             "type": "command_feedback",
             "value": {
@@ -484,13 +466,8 @@ async fn push_event_forwards_coordinator_mode_wire() {
     );
     let (method, params) = &notifications[0];
     assert_eq!(method, "peri/agent_event");
-    let event_json = params
-        .get("event_json")
-        .and_then(|v| v.as_str())
-        .expect("event_json 缺失");
-    let parsed: serde_json::Value = serde_json::from_str(event_json).unwrap();
     assert_eq!(
-        parsed,
+        params["event"],
         serde_json::json!({
             "type": "coordinator_mode",
             "value": { "active": true }
@@ -578,8 +555,7 @@ async fn test_subagent_completion_keeps_activity_safe_before_legacy_output() {
         activity.contains("private-instance-id"),
         "摘要必须保留与启动事件配对的实例标识"
     );
-    let event: AcpEvent =
-        serde_json::from_str(notifications[1].1["event_json"].as_str().unwrap()).unwrap();
+    let event: AcpEvent = serde_json::from_value(notifications[1].1["event"].clone()).unwrap();
     assert!(
         matches!(event, AcpEvent::SubagentStopped { result, instance_id, .. }
             if result == "PRIVATE_RESULT_SENTINEL" && instance_id == "private-instance-id"),
@@ -624,8 +600,7 @@ async fn subagent_stopped_wire_carries_only_safe_failure_facts() {
 
     let notifications = transport.notifications.lock().unwrap();
     assert_eq!(notifications.len(), 1);
-    let event_json = notifications[0].1["event_json"].as_str().unwrap();
-    let event: AcpEvent = serde_json::from_str(event_json).unwrap();
+    let event: AcpEvent = serde_json::from_value(notifications[0].1["event"].clone()).unwrap();
     let AcpEvent::SubagentStopped {
         subagent_failure: Some(failure),
         ..
@@ -667,30 +642,6 @@ async fn push_event_does_not_emit_activity_without_exact_cap() {
     assert!(transport.notifications.lock().unwrap().is_empty());
 }
 
-#[test]
-fn session_notification_preserves_source_identity_through_typed_roundtrip() {
-    let update = SessionUpdate::ToolCall(agent_client_protocol::schema::v1::ToolCall::new(
-        "call-1", "Read",
-    ));
-    let notification = crate::session::event_sink::stdio::session_notification(
-        SdkSessionId::from("s1"),
-        update,
-        Some("child-agent-1"),
-    );
-
-    let wire = serde_json::to_value(notification).unwrap();
-    let decoded: SessionNotification = serde_json::from_value(wire).unwrap();
-    assert_eq!(
-        decoded
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get("peri"))
-            .and_then(|peri| peri.get("sourceAgentId"))
-            .and_then(Value::as_str),
-        Some("child-agent-1")
-    );
-}
-
 #[tokio::test]
 async fn push_event_places_source_identity_in_acp_meta() {
     let transport = Arc::new(MockTransport::default());
@@ -716,6 +667,12 @@ async fn push_event_places_source_identity_in_acp_meta() {
         "child-agent-1"
     );
     assert!(notifications[0].1.get("_peri").is_none());
+    let decoded: UpdateSessionNotification =
+        serde_json::from_value(notifications[0].1.clone()).unwrap();
+    assert_eq!(
+        decoded.meta.unwrap()["peri"]["sourceAgentId"],
+        "child-agent-1"
+    );
 }
 
 #[tokio::test]

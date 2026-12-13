@@ -1,9 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1::{
-    LoadSessionResponse, ResumeSessionResponse, SessionNotification,
-};
+use agent_client_protocol_schema::v2::{ResumeSessionResponse, UpdateSessionNotification};
 use peri_acp_types::session_resources::{BindingRecheck, BindingState, FrozenState};
 use peri_acp_types::thread::ThreadId;
 use serde_json::Value;
@@ -21,6 +19,20 @@ use crate::host::SessionState;
 use crate::host::{AcpServerConfig, ContextOwnership};
 use crate::session::frozen_snapshot;
 use crate::transport::types::AcpError;
+
+/// Only the availability lookup establishes that the requested session is
+/// missing. Failures of its workspace, snapshot or history keep their own errors.
+fn availability_error(
+    session_id: &str,
+    error: peri_acp_types::session_resources::SessionResourceError,
+) -> AcpError {
+    use peri_acp_types::session_resources::SessionResourceErrorKind;
+
+    if matches!(error.kind(), SessionResourceErrorKind::NotFound) {
+        return host::stdio::v2::errors::session_unavailable(session_id, error.to_string());
+    }
+    workspace::resource_error(error)
+}
 
 /// Window browsing reads display pages from storage. Legacy load, resume and fork
 /// retain their existing eager execution-context semantics.
@@ -96,3 +108,13 @@ mod replay_tests;
 
 #[path = "session_restore/session_restore_dispatch.rs"]
 mod session_restore_dispatch;
+
+/// Replay changes the stream, not the session configuration returned on attach.
+fn resume_response(cfg: &AcpServerConfig) -> ResumeSessionResponse {
+    let options = config_update::make_config_options(
+        &cfg.peri_config.read(),
+        &cfg.provider.read(),
+        cfg.permission_mode.load(),
+    );
+    ResumeSessionResponse::new().config_options(options)
+}

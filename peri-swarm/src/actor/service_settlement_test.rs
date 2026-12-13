@@ -70,7 +70,7 @@ async fn mini_startup_settles_running_sessions_and_open_turns() {
         .await
         .expect("running session");
 
-    let service = AcpSwarmService::new(store.clone(), ActorServiceConfig::default());
+    let service = AcpSwarmService::new(store.clone(), ActorServiceConfig::cluster_closed());
     let settled = super::super::settle_ownerless_sessions(store.as_ref(), None)
         .await
         .expect("startup settlement");
@@ -105,7 +105,7 @@ async fn shutdown_settles_the_inflight_turn() {
     let turn_id = pending.clone();
     let handoff = Arc::clone(&fixture.handoff);
     let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
-    host_request(&fixture.server, "session/prompt").await;
+    host_request(&fixture.server, "_peri/turn").await;
 
     let reports = fixture
         .service
@@ -152,7 +152,7 @@ async fn shutdown_writes_a_retained_terminal_before_settling_as_host_exited() {
     let turn_id = pending.clone();
     let handoff = Arc::clone(&fixture.handoff);
     let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
-    let (prompt, params) = host_request(&fixture.server, "session/prompt").await;
+    let (prompt, params) = host_request(&fixture.server, "_peri/turn").await;
     let request_id = params["requestId"]
         .as_str()
         .expect("prompt names its turn request")
@@ -161,15 +161,15 @@ async fn shutdown_writes_a_retained_terminal_before_settling_as_host_exited() {
     // outcome is retained in memory and the row stays `in_progress`.
     fixture.store.fail_next_terminal_writes(3);
     host_ok(&fixture.server, prompt, json!({ "stopReason": "end_turn" })).await;
-    // The prompt reply is not the terminal: `peri/agent_event_done` is.
+    // The prompt reply is not the terminal: an idle `session/update` is.
     fixture
         .log
         .ingest(
-            "peri/agent_event_done",
+            "session/update",
             &json!({
                 "sessionId": LOGICAL_ID,
-                "stopReason": "end_turn",
-                "requestId": request_id,
+                "update": {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"},
+                "_meta": {"peri.requestId": request_id},
             }),
         )
         .await;

@@ -7,9 +7,7 @@ use tracing::debug;
 
 /// 将 `peri/agent_event` 通道的 `AcpEvent` DTO 转换为 kit 层的 `AcpEventData`。
 ///
-/// 当前映射列表（需与后续 S5+ 迭代同步扩展）：
-/// - `SubagentStarted` / `SubagentStopped` / `LlmRetrying` → 对应的 `AcpEventData` 变体
-/// - 其他变体返回 `None`（不存在对应的 `AcpEventData` 或以其他通道覆盖）
+/// 提交、压缩和回退事件将消息数组直接移交给 UI。未投影的变体返回 `None`。
 pub(super) fn decode_agent_event(event: AcpEvent) -> Option<AcpEventData> {
     match event {
         AcpEvent::ExecutionStarted { request_id, .. } => {
@@ -52,17 +50,13 @@ pub(super) fn decode_agent_event(event: AcpEvent) -> Option<AcpEventData> {
             is_error,
         }),
         // ── §4.8 Agent Event Extensions (P1-5) ──
-        AcpEvent::TurnCommitted {
-            messages_json,
-            steps,
-        } => Some(AcpEventData::TurnCommitted {
-            messages_json,
-            steps,
-        }),
+        AcpEvent::TurnCommitted { messages, steps } => {
+            Some(AcpEventData::TurnCommitted { messages, steps })
+        }
         AcpEvent::CompactStarted => Some(AcpEventData::CompactStarted),
         AcpEvent::CompactCompleted {
             summary,
-            messages_json,
+            messages,
             trigger,
             strategy,
             affected_count,
@@ -71,7 +65,7 @@ pub(super) fn decode_agent_event(event: AcpEvent) -> Option<AcpEventData> {
             skills,
         } => Some(AcpEventData::CompactCompleted {
             summary,
-            messages_json,
+            messages,
             trigger,
             strategy,
             affected_count,
@@ -136,10 +130,9 @@ pub(super) fn decode_agent_event(event: AcpEvent) -> Option<AcpEventData> {
             run_status,
             message,
         }),
-        AcpEvent::RewindCompleted {
-            messages_json,
-            summary: _,
-        } => Some(AcpEventData::RewindCompleted { messages_json }),
+        AcpEvent::RewindCompleted { messages, .. } => {
+            Some(AcpEventData::RewindCompleted { messages })
+        }
         // SystemNotification：MCP 上下线等连接状态变化（peri/agent_event 通道
         // 送达），转换为 AcpEventData::SystemNotification 显示系统通知。
         AcpEvent::SystemNotification { text, level } => {
@@ -222,6 +215,43 @@ use peri_acp_types::event_data::SystemNotification;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_events_preserve_structured_messages() {
+        let expected = vec![serde_json::json!({
+            "id": "m1",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "a \"quoted\" reply"}]
+        })];
+        for (kind, mut value) in [
+            ("turn_committed", serde_json::json!({"steps": 1})),
+            (
+                "rewind_completed",
+                serde_json::json!({"summary": "rewound"}),
+            ),
+            (
+                "compact_completed",
+                serde_json::json!({
+                    "summary": "compacted", "trigger": "manual", "strategy": "full",
+                    "affected_count": 2, "estimated_tokens_saved": 10, "files": [], "skills": []
+                }),
+            ),
+        ] {
+            value["messages"] = serde_json::json!(expected);
+            let mut payload = serde_json::json!({"type": kind, "value": value});
+            let event = serde_json::from_value(payload.clone()).expect("structured event");
+            match decode_agent_event(event) {
+                Some(AcpEventData::TurnCommitted { messages, .. })
+                | Some(AcpEventData::RewindCompleted { messages })
+                | Some(AcpEventData::CompactCompleted { messages, .. }) => {
+                    assert_eq!(messages, expected);
+                }
+                _ => panic!("missing transcript for {kind}"),
+            }
+            payload["value"]["messages"] = serde_json::json!("[]");
+            assert!(serde_json::from_value::<AcpEvent>(payload).is_err());
+        }
+    }
 
     #[test]
     fn test_execution_started_projects_loading_with_actual_request_identity() {

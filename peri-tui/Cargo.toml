@@ -73,8 +73,7 @@ peri-config.workspace = true
 peri-mcp-core.workspace = true
 peri-acp = { path = "../peri-acp" }
 peri-acp-types = { path = "../peri-acp-types" }
-agent-client-protocol = { version = "3.5", features = ["unstable"] }
-agent-client-protocol-schema = { version = "=1.12.0" }
+agent-client-protocol-schema = { version = "=1.12.0", features = ["unstable_protocol_v2", "unstable_mcp_over_acp"] }
 unicode-width = "0.2"
 unicode-segmentation = "1"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }

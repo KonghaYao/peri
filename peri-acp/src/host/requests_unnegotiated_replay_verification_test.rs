@@ -287,7 +287,7 @@ fn observed_wire_facts(fixture: &ReplayFixture) -> Vec<String> {
                 let text = update["content"]["text"].as_str().unwrap_or_default();
                 facts.push(format!("text|{id}|{text}"));
             }
-            Some("tool_call") => facts.push(format!(
+            Some("tool_call_update") if update["status"] == "in_progress" => facts.push(format!(
                 "tool|{}",
                 update["toolCallId"].as_str().expect("tool_call 必须带身份")
             )),

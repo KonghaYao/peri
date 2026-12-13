@@ -34,8 +34,7 @@ pub struct ContinuationRequest {
 ///
 /// 必须与 stages 层保持同一语义。用 `is_empty()`（按 content block 判空）而非
 /// `text_content().trim()`——后者会把 `Blocks([Image])` 这类纯附件消息误判为
-/// keepgoing（图片接入后即触发），且畸形请求经 `extract_prompt_params` 默认值
-/// （空文本）落入 keepgoing 路径时行为一致。
+/// keepgoing。缺少消息正文的请求在协议层拒绝。
 ///
 /// 协议约定（见 docs/standards/architecture-contracts.md ARC-KEEPGOING-001）：
 /// 空白 user prompt = "继续跑 loop"，唯一生产者为 TUI keepgoing 按钮。

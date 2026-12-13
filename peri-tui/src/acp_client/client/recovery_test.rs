@@ -150,7 +150,7 @@ async fn next_request_or_task(
     }
 }
 
-/// 协商到 `session/load` 请求按其结果回答为止，返回 load 的请求参数。
+/// 协商到 `session/resume` 请求按其结果回答为止，返回 load 的请求参数。
 async fn reach_load(server: &MpscServerTransport, response: Result<Value, AcpError>) -> Value {
     let (id, method, params) = next_request(server).await;
     assert_eq!(method, "peri/session_context");
@@ -160,7 +160,8 @@ async fn reach_load(server: &MpscServerTransport, response: Result<Value, AcpErr
         .await
         .expect("reach load: fixture task and request must complete successfully");
     let (id, method, params) = next_request(server).await;
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
+    assert_eq!(params["replayFrom"], json!({"type":"start"}));
     server
         .send_response(id, response)
         .await
@@ -342,7 +343,7 @@ async fn cleanup_incomplete_same_id_retry_closes_owner_first() {
     assert_eq!(params["sessionId"], TARGET, "同 ID 重试也必须先关闭 owner");
     server.send_response(id, Ok(json!({}))).await.expect("cleanup incomplete same id retry closes owner first: fixture task and request must complete successfully");
     let (id, method, params) = next_request(&server).await;
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
     assert_eq!(params["sessionId"], TARGET);
     server.send_response(id, Ok(json!({}))).await.expect("cleanup incomplete same id retry closes owner first: fixture task and request must complete successfully");
     assert_eq!(next.await.expect("cleanup incomplete same id retry closes owner first: the fixture operation must finish without an inner failure").expect("cleanup incomplete same id retry closes owner first: the fixture operation must finish without an inner failure"), TARGET);
@@ -479,7 +480,7 @@ async fn incomplete_close_keeps_pending_load_target() {
     server.send_response(id, Ok(json!({}))).await.expect("incomplete close keeps pending load target: fixture task and request must complete successfully");
     let (id, method, params) = next_request_or_task(&server, &mut resumed).await;
     assert_eq!(
-        method, "session/load",
+        method, "session/resume",
         "必须完成被打断的加载，而不是新建空会话"
     );
     assert_eq!(params["sessionId"], TARGET);
@@ -637,7 +638,7 @@ async fn startup_load_failure_is_retried_by_next_ensure() {
         .await
         .expect("startup load failure is retried by next ensure: fixture task and request must complete successfully");
     let (id, method, _) = next_request(&server).await;
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
     server
         .send_response(id, Err(AcpError::new(-32603, "load failed")))
         .await
@@ -659,7 +660,7 @@ async fn startup_load_failure_is_retried_by_next_ensure() {
         .await
         .expect("startup load failure is retried by next ensure: fixture task and request must complete successfully");
     let (id, method, params) = next_request(&server).await;
-    assert_eq!(method, "session/load", "重试不得变成 session/new");
+    assert_eq!(method, "session/resume", "重试不得变成 session/new");
     assert_eq!(params["sessionId"], TARGET);
     server.send_response(id, Ok(json!({}))).await.expect("startup load failure is retried by next ensure: fixture task and request must complete successfully");
     assert_eq!(retry.await.expect("startup load failure is retried by next ensure: the fixture operation must finish without an inner failure").expect("startup load failure is retried by next ensure: the fixture operation must finish without an inner failure"), TARGET);
@@ -685,7 +686,7 @@ async fn startup_load_failure_retry_does_not_create_a_new_session() {
         .await
         .expect("startup load failure retry does not create a new session: fixture task and request must complete successfully");
     let (id, method, _) = next_request(&server).await;
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
     server
         .send_response(id, Err(AcpError::new(-32603, "load failed")))
         .await
@@ -701,7 +702,7 @@ async fn startup_load_failure_retry_does_not_create_a_new_session() {
         .await
         .expect("startup load failure retry does not create a new session: fixture task and request must complete successfully");
     let (id, method, _) = next_request(&server).await;
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
     server
         .send_response(id, Err(AcpError::new(-32603, "still failing")))
         .await
@@ -728,7 +729,7 @@ async fn clear_after_startup_failure_creates_new_session() {
         .await
         .expect("clear after startup failure creates new session: fixture task and request must complete successfully");
     let (id, method, _) = next_request(&server).await;
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
     server
         .send_response(id, Err(AcpError::new(-32603, "load failed")))
         .await

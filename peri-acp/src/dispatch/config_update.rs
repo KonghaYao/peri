@@ -4,7 +4,7 @@
 //! `ConfigOptionUpdate` values from the same trio of `(PeriConfig, LlmProvider, PermissionMode)`.
 //! This module centralises that construction to avoid duplication.
 
-use agent_client_protocol::schema::v1::{ConfigOptionUpdate, SessionConfigOption};
+use agent_client_protocol_schema::v2::{ConfigOptionUpdate, SessionConfigOption};
 use peri_acp_types::permission::PermissionMode;
 
 use crate::provider::{LlmProvider, PeriConfig};

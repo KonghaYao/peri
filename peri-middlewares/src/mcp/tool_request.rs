@@ -1,5 +1,6 @@
 //! Own one MCP request until completion. Dropping an invocation sends cancellation
 //! instead of silently leaving server-side work running.
+use peri_acp_types::tasks::ExternalExecutionGuard;
 use rmcp::model::CallToolRequest;
 use rmcp::model::CallToolRequestParams;
 use rmcp::model::CallToolResponse;
@@ -89,12 +90,26 @@ impl Drop for PendingRequest {
     }
 }
 
+/// The server has answered this round with input_required, without creating a
+/// task. Only the local answer is pending. If the broker fails or its future is
+/// dropped here, no remote execution remains to block session shutdown.
+struct AwaitingInput<'a>(Option<&'a mut dyn ExternalExecutionGuard>);
+
+impl Drop for AwaitingInput<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.0.take() {
+            guard.confirm_stopped();
+        }
+    }
+}
+
 pub(super) async fn call_tool(
     peer: &Peer<RoleClient>,
     params: CallToolRequestParams,
     timeout: Option<Duration>,
     interaction: Option<&InteractionRoute>,
     request_capabilities: Option<&ClientCapabilities>,
+    mut execution: Option<&mut dyn ExternalExecutionGuard>,
 ) -> Result<CallToolResponse, ServiceError> {
     // 每轮尝试独立 deadline；跨轮只保留 inputResponses 与 server 的 requestState。
     let mut input_responses: Option<InputResponses> = None;
@@ -113,6 +128,7 @@ pub(super) async fn call_tool(
         .await?;
         match result {
             ServerResult::InputRequiredResult(required) => {
+                let mut waiting = AwaitingInput(execution.take());
                 if round == DEFAULT_MRTR_MAX_ROUNDS {
                     return Err(ServiceError::InputRequiredRoundsExceeded {
                         max_rounds: DEFAULT_MRTR_MAX_ROUNDS,
@@ -155,6 +171,9 @@ pub(super) async fn call_tool(
                 input_responses = Some(responses);
                 // requestState 逐字回传；该轮省略时下一轮也随之省略。
                 request_state = required.request_state;
+                // The next tools/call can create a task. A timeout or lost reply
+                // there must leave execution unconfirmed.
+                execution = waiting.0.take();
             }
             ServerResult::CallToolResult(result) => {
                 return Ok(CallToolResponse::Complete(result));

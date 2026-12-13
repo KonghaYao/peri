@@ -38,6 +38,22 @@ fn unsettled_tasks(snapshot: &Value) -> u32 {
 }
 
 impl AcpChild {
+    /// Cron jobs live in the host across turns and are absent from pendingTasks.
+    pub(crate) async fn has_active_cron(&self) -> Result<bool, ChildError> {
+        let snapshot = self
+            .client
+            .send_request(
+                "_peri/cron_activity",
+                json!({ "sessionId": self.session_id }),
+            )
+            .await
+            .map_err(ChildError::rpc)?;
+        snapshot
+            .get("active")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| ChildError::Local("invalid cron activity response".into()))
+    }
+
     /// Ask the owning host how much background work it still holds.
     ///
     /// A failed request is the caller's decision: the last reported snapshot is

@@ -90,13 +90,12 @@ fn test_decode_file_suggestions() {
 }
 
 #[test]
-fn test_decode_rewind_preview() {
-    let data = serde_json::json!({"files": [], "messages": []});
-    let decoded = AcpEventData::decode("rewind-preview", data);
-    match decoded {
-        AcpEventData::RewindPreview(rp) => assert!(rp.files.is_empty()),
-        _ => panic!("expected RewindPreview"),
-    }
+fn rewind_requires_a_structured_agent_event() {
+    let data = serde_json::json!({"messages": []});
+    assert!(matches!(
+        AcpEventData::decode("rewind-completed", data),
+        AcpEventData::Unknown { .. }
+    ));
 }
 
 #[test]

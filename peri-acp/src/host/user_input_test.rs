@@ -44,6 +44,14 @@ async fn make_user_input_session(
     (cfg, sessions, sid)
 }
 
+fn queue_initialize_params() -> Value {
+    json!({
+        "protocolVersion": 2,
+        "info": {"name": "queue-tests", "version": "1"},
+        "capabilities": {"_meta": {"peri.extensions": true, "peri.userInputQueue": true}}
+    })
+}
+
 fn make_user_input_request(sid: &str, generation: &str, input_id: &str, text: &str) -> Value {
     json!({
         "sessionId": sid,
@@ -321,6 +329,15 @@ async fn test_user_input_wire_control_responds_while_prompt_lock_is_held() {
         .run()
         .await;
     });
+    let initialized = client
+        .send_request("initialize", queue_initialize_params())
+        .await
+        .expect("队列控制测试必须先完成 ACP v2 握手");
+    assert_eq!(initialized["protocolVersion"], 2);
+    assert_eq!(
+        initialized["capabilities"]["_meta"]["peri.userInputQueue"],
+        true
+    );
     let id = "00000000-0000-0000-0000-000000000001";
     let reply = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -404,26 +421,20 @@ async fn test_user_input_run_started_is_delivered_before_execution_can_continue(
     let started: Vec<_> = transport
         .notifications()
         .into_iter()
-        .filter_map(|(method, payload)| {
-            if method != "peri/agent_event" {
-                return None;
-            }
-            serde_json::from_str::<crate::event::AcpEvent>(payload["event_json"].as_str()?).ok()
+        .filter(|(method, payload)| {
+            method == "session/update" && payload["update"]["state"] == "running"
         })
-        .filter(|event| matches!(event, crate::event::AcpEvent::UserInputRunStarted { .. }))
         .collect();
     assert_eq!(
         started.len(),
         1,
         "await 返回前必须有且仅有一个启动通知写入 transport"
     );
-    assert!(
-        matches!(
-            &started[0],
-            crate::event::AcpEvent::UserInputRunStarted { generation, request_id }
-                if generation == mailbox.generation() && request_id == &ticket.id
-        ),
-        "启动通知与后续 done 共享 ticket 身份"
+    assert_eq!(
+        started[0].1["_meta"],
+        json!({
+            "peri.runKind": "queued", "peri.generation":mailbox.generation(), "peri.requestId":ticket.id
+        })
     );
 }
 
@@ -473,38 +484,63 @@ async fn test_user_input_stdio_uses_same_short_control_requests() {
         .run()
         .await;
     });
-    let request = json!({
-        "jsonrpc": "2.0",
-        "id": 101,
-        "method": "session/input/enqueue",
-        "params": make_user_input_request(
+    async fn exchange(
+        input: &mut tokio::io::DuplexStream,
+        lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        input
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        input.flush().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let line = lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("stdout 不应提前结束");
+                let response: Value = serde_json::from_str(&line).unwrap();
+                if response.get("id") == Some(&json!(id)) {
+                    assert!(response.get("error").is_none(), "{method}: {response}");
+                    break response;
+                }
+            }
+        })
+        .await
+        .expect("stdio 控制请求必须及时回复")
+    }
+    let mut lines = BufReader::new(output).lines();
+    let initialized = exchange(
+        &mut input,
+        &mut lines,
+        100,
+        "initialize",
+        queue_initialize_params(),
+    )
+    .await;
+    assert_eq!(initialized["result"]["protocolVersion"], 2);
+    assert_eq!(
+        initialized["result"]["capabilities"]["_meta"]["peri.userInputQueue"],
+        true
+    );
+    let response = exchange(
+        &mut input,
+        &mut lines,
+        101,
+        "session/input/enqueue",
+        make_user_input_request(
             &sid,
             &generation,
             "00000000-0000-0000-0000-000000000001",
             "stdio 原文\n第二行",
         ),
-    });
-    input
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .unwrap();
-    input.flush().await.unwrap();
-    let mut lines = BufReader::new(output).lines();
-    let response = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let line = lines
-                .next_line()
-                .await
-                .unwrap()
-                .expect("stdout 不应提前结束");
-            let response: Value = serde_json::from_str(&line).unwrap();
-            if response.get("id") == Some(&json!(101)) {
-                break response;
-            }
-        }
-    })
-    .await
-    .expect("stdio 控制请求必须及时回复");
+    )
+    .await;
     assert_eq!(
         response["result"]["results"][0]["state"], "queued",
         "stdio 与 MPSC 保持相同入队行为"
@@ -578,7 +614,7 @@ async fn test_user_input_cancel_rejects_stale_ticket_without_cancelling_current_
     sessions.get_mut(&sid).unwrap().cancel_token = Some(current_cancel.clone());
     let _ = crate::host::notify::handle_notification(
         "session/cancel",
-        &json!({"sessionId":sid,"generation":generation,"requestId":old.id}),
+        &json!({"sessionId":sid,"_meta":{"peri.generation":generation,"peri.requestId":old.id}}),
         &mut sessions,
         &cfg,
     )
@@ -589,7 +625,7 @@ async fn test_user_input_cancel_rejects_stale_ticket_without_cancelling_current_
     );
     let _ = crate::host::notify::handle_notification(
         "session/cancel",
-        &json!({"sessionId":sid,"generation":generation,"requestId":current.id}),
+        &json!({"sessionId":sid,"_meta":{"peri.generation":generation,"peri.requestId":current.id}}),
         &mut sessions,
         &cfg,
     )

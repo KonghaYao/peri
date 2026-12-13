@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ChatFact } from "../src/contracts/chat";
+import { TOOL_PAYLOAD_PREVIEW_CHARS } from "../src/state/tool-payloads";
 import { InteractionAnswerError } from "../src/agent/interaction-broker";
 import {
   PeriHostCleanupError,
@@ -65,21 +66,22 @@ class FakeTransport implements Transport {
     this.calls.push({ method, params });
     if (method === "initialize") {
       await this.initializeGate;
-      return { protocolVersion: 1 } as Response;
+      return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true } } } as Response;
     }
     if (method === "session/new") {
       await this.newGate;
       if (this.failNew) throw this.failNew;
       return { sessionId: "session-new", configOptions: [] } as Response;
     }
-    if (method === "session/load") {
-      const value = params as { loadGeneration?: string; cursor?: string } | undefined;
-      if (value?.cursor !== undefined) {
-        await this.pageGate;
-        const page = this.historyPages.get(value.cursor);
-        if (page === undefined) throw new Error(`unexpected cursor: ${value.cursor}`);
-        return page as Response;
-      }
+    if (method === "_peri/history/read") {
+      const { cursor } = params as { cursor: string };
+      await this.pageGate;
+      const page = this.historyPages.get(cursor);
+      if (page === undefined) throw new Error(`unexpected cursor: ${cursor}`);
+      return page as Response;
+    }
+    if (method === "session/resume") {
+      const value = params as { loadGeneration?: string } | undefined;
       await this.loadGate;
       if (this.failLoad) throw this.failLoad;
       for (const text of this.replayTexts) {
@@ -204,17 +206,28 @@ async function waitForCall(transport: FakeTransport, method: string): Promise<vo
 function agentEvent(type: string, value: Record<string, unknown>): JsonRpcNotification {
   return {
     method: "peri/agent_event",
-    params: { sessionId: "session-new", event_json: JSON.stringify({ type, value }) },
+    params: { sessionId: "session-new", event: { type, value } },
   };
 }
 
-function agentDone(stopReason: string, requestId?: string): JsonRpcNotification {
+function runningUpdate(requestId: string, kind = "queued", generation = "generation-1"): JsonRpcNotification {
   return {
-    method: "peri/agent_event_done",
+    jsonrpc: "2.0", method: "session/update",
     params: {
       sessionId: "session-new",
-      stopReason,
-      ...(requestId ? { requestId } : {}),
+      update: { sessionUpdate: "state_update", state: "running" },
+      _meta: { "peri.requestId": requestId, "peri.generation": generation, "peri.runKind": kind },
+    },
+  };
+}
+
+function idleUpdate(stopReason: string, requestId?: string): JsonRpcNotification {
+  return {
+    method: "session/update",
+    params: {
+      sessionId: "session-new",
+      update: { sessionUpdate: "state_update", state: "idle", stopReason },
+      ...(requestId ? { _meta: { "peri.requestId": requestId } } : {}),
     },
   };
 }
@@ -243,7 +256,7 @@ test("new session: seed config, queue, send, delivery, turn completion and close
   const waiting = instance.waitForDelivery("input-1");
   await instance.send("input-1", "hello");
   expect(instance.pendingInputCount).toBe(1);
-  transport.emit(agentEvent("user_input_run_started", { request_id: "request-1" }));
+  transport.emit(runningUpdate("request-1"));
   transport.emit(agentEvent("user_input_delivered", { input_id: "input-1", generation: "generation-1" }));
   await waiting;
   expect(instance.pendingInputCount).toBe(0);
@@ -256,10 +269,12 @@ test("new session: seed config, queue, send, delivery, turn completion and close
   expect(transport.calls.some((call) => call.method === "session/input/takeback")).toBe(true);
 
   expect(await instance.cancel()).toBe("requested");
-  expect(transport.calls.some((call) => call.method === "session/cancel")).toBe(true);
+  expect(transport.calls.find((call) => call.method === "session/cancel")?.params).toEqual({
+    sessionId: "session-new", _meta: { "peri.requestId": "request-1", "peri.generation": "generation-1" },
+  });
   expect(facts).toContainEqual({ kind: "turn-cancel", restore: false });
 
-  transport.emit(agentDone("end_turn", "request-1"));
+  transport.emit(idleUpdate("end_turn", "request-1"));
   expect(instance.running).toBe(false);
   expect(facts).toContainEqual({ kind: "turn-complete", status: "completed", stopReason: "end_turn" });
   expect(await instance.cancel()).toBe("idle");
@@ -316,7 +331,7 @@ test("load: history batch precedes live notices and pages use the runtime cursor
   transport.replayTexts = ["old answer"];
   const bound = await instance.bindExisting("loaded");
   expect(bound.sessionId).toBe("loaded");
-  expect(transport.calls.find((call) => call.method === "session/load")?.params).toMatchObject({
+  expect(transport.calls.find((call) => call.method === "session/resume")?.params).toMatchObject({
     cwd: "/persisted/loaded",
     sessionId: "loaded",
     mcpServers: [],
@@ -356,7 +371,7 @@ test("load: history batch precedes live notices and pages use the runtime cursor
   ]);
   expect(first).toEqual(second);
   expect(transport.calls.filter((call) =>
-    call.method === "session/load" && (call.params as { cursor?: string }).cursor === "cursor-0"))
+    call.method === "_peri/history/read" && (call.params as { cursor?: string }).cursor === "cursor-0"))
     .toHaveLength(1);
   await instance.close();
 });
@@ -379,7 +394,7 @@ test("history pages reject another session and an invalidated window", async () 
     method: "peri/agent_event",
     params: {
       sessionId: "loaded",
-      event_json: JSON.stringify({ type: "rewind_completed", value: { messages_json: "[]" } }),
+      event: { type: "rewind_completed", value: { messages: [] } },
     },
   });
   await expect(instance.loadEarlierHistory()).rejects.toMatchObject({
@@ -465,10 +480,23 @@ test("session close failure blocks close, keeps the host for retry and then conf
   expect(facts).toContainEqual({ kind: "closed" });
 });
 
-test("binding an unknown session fails at the load stage", async () => {
+test("binding an unknown session fails at the resume stage", async () => {
   const { instance } = setup();
   const failure = await instance.bindExisting("missing").catch((error) => error);
-  expect(failure).toMatchObject({ name: "PeriInstanceBindError", stage: "session/load", createdSessionId: null });
+  expect(failure).toMatchObject({ name: "PeriInstanceBindError", stage: "session/resume", createdSessionId: null });
+  await instance.close();
+});
+
+test("a permission without a typed tool subject never opens a pending interaction", async () => {
+  const { transport, instance, facts } = setup();
+  await instance.bindNew({ path: "/workspace" });
+  await expect(transport.reverseHandler!("session/request_permission", {
+    sessionId: "session-new",
+    toolCall: { toolCallId: "unwrapped" },
+    options: [{ optionId: "allow_once", name: "Allow once" }],
+  })).rejects.toThrow("toolCallId");
+  expect(instance.pendingInteractionCount).toBe(0);
+  expect(facts.some((fact) => fact.kind === "interaction-began")).toBe(false);
   await instance.close();
 });
 
@@ -478,7 +506,8 @@ test("permission answers settle the ACP request; turn end aborts with a safe def
   const handler = transport.reverseHandler!;
   const permission = handler("session/request_permission", {
     sessionId: "session-new",
-    toolCall: { toolCallId: "tool-1", title: "Run command" },
+    title: "Run command",
+    subject: { type: "tool_call", toolCall: { toolCallId: "tool-1", title: "Run command" } },
     options: [
       { optionId: "allow_once", name: "Allow once" },
       { optionId: "reject_once", name: "Reject" },
@@ -498,7 +527,8 @@ test("permission answers settle the ACP request; turn end aborts with a safe def
 
   const pending = handler("session/request_permission", {
     sessionId: "session-new",
-    toolCall: { toolCallId: "tool-2", title: "Write" },
+    title: "Write",
+    subject: { type: "tool_call", toolCall: { toolCallId: "tool-2", title: "Write" } },
     options: [{ optionId: "allow_once", name: "Allow once" }],
   });
   const second = facts.filter((fact) => fact.kind === "interaction-began").at(-1) as {
@@ -506,8 +536,8 @@ test("permission answers settle the ACP request; turn end aborts with a safe def
   };
   await expect(instance.answer(second.record.id, { kind: "elicitation", decision: { action: "decline" } }))
     .rejects.toBeInstanceOf(InteractionAnswerError);
-  transport.emit(agentEvent("user_input_run_started", { request_id: "request-1" }));
-  transport.emit(agentDone("end_turn", "request-1"));
+  transport.emit(runningUpdate("request-1"));
+  transport.emit(idleUpdate("end_turn", "request-1"));
   expect(await pending).toEqual({ outcome: { outcome: "selected", optionId: "reject_once" } });
   expect(facts).toContainEqual({ kind: "interactions-expired" });
   await instance.close();
@@ -645,7 +675,7 @@ test("tool payloads are externalized by content-addressed refs and stay readable
   await instance.bindNew({ path: "/workspace" });
   const argumentsValue = { command: "x".repeat(5000) };
   transport.emit(sessionUpdate({
-    sessionUpdate: "tool_call",
+    sessionUpdate: "tool_call_update",
     toolCallId: "tool-1",
     title: "Shell",
     rawInput: argumentsValue,
@@ -669,7 +699,7 @@ test("tool payloads are externalized by content-addressed refs and stay readable
     .rejects.toMatchObject({ name: "PayloadReadError", code: "integrity_error" });
 
   transport.emit(sessionUpdate({
-    sessionUpdate: "tool_call",
+    sessionUpdate: "tool_call_update",
     toolCallId: "tool-2",
     title: "Small",
     rawInput: { ok: true },
@@ -702,7 +732,7 @@ test("payload budget rejection omits the field and marks the notice", async () =
   });
   await instance.bindNew({ path: "/workspace" });
   transport.emit(sessionUpdate({
-    sessionUpdate: "tool_call",
+    sessionUpdate: "tool_call_update",
     toolCallId: "tool-1",
     title: "Huge",
     rawInput: { text: "x".repeat(100) },
@@ -726,6 +756,8 @@ test("run-state follows external user messages and maps stop reasons", async () 
     content: { type: "text", text: "external" },
   }));
   expect(instance.running).toBe(true);
+  transport.emit(idleUpdate("end_turn", "unrelated-request"));
+  expect(instance.running).toBe(true);
   // 同一 messageId 的后续 chunk 不重复开轮。
   transport.emit(sessionUpdate({
     sessionUpdate: "user_message_chunk",
@@ -733,24 +765,73 @@ test("run-state follows external user messages and maps stop reasons", async () 
     content: { type: "text", text: " continued" },
   }));
   expect(facts.filter((fact) => fact.kind === "turn-cancel")).toHaveLength(0);
-  transport.emit(agentDone("cancelled"));
+  await instance.cancel();
+  expect(transport.calls.find((call) => call.method === "session/cancel")?.params).toEqual({
+    sessionId: "session-new",
+  });
+  transport.emit(idleUpdate("cancelled"));
   expect(facts).toContainEqual({ kind: "turn-complete", status: "cancelled", stopReason: "cancelled" });
 
-  transport.emit(agentEvent("user_input_run_started", { request_id: "request-2" }));
-  transport.emit(agentDone("max_tokens", "request-2"));
+  transport.emit(runningUpdate("request-2"));
+  transport.emit(idleUpdate("max_tokens", "request-2"));
   expect(facts).toContainEqual({ kind: "turn-complete", status: "error", stopReason: "max_tokens" });
   await instance.close();
 });
 
-test("a late done for another request does not terminate the current run", async () => {
+test("a non-queued execution is identified by running metadata and cancelled session-wide", async () => {
   const { transport, instance, facts } = setup();
   await instance.bindNew({ path: "/workspace" });
-  transport.emit(agentEvent("user_input_run_started", { request_id: "request-1" }));
-  transport.emit(agentEvent("user_input_run_started", { request_id: "request-2" }));
-  transport.emit(agentDone("end_turn", "request-1"));
+  transport.emit(sessionUpdate({ sessionUpdate: "state_update", state: "running" }));
+  transport.emit(runningUpdate("unknown", "other"));
+  expect(instance.running).toBe(false);
+  transport.emit(runningUpdate("execution-1", "execution", "execution-generation"));
+  expect(instance.running).toBe(true);
+  transport.emit(sessionUpdate({ sessionUpdate: "state_update", state: "requires_action" }));
+  transport.emit(sessionUpdate({ sessionUpdate: "state_update", state: "running" }));
+  expect(facts.filter((fact) => fact.kind === "turn-cancel")).toHaveLength(0);
+  await instance.cancel();
+  expect(transport.calls.find((call) => call.method === "session/cancel")?.params).toEqual({
+    sessionId: "session-new",
+  });
+  transport.emit(idleUpdate("cancelled", "execution-1"));
+  expect(instance.running).toBe(false);
+  await instance.close();
+});
+
+test("child lifecycle and anonymous idle updates cannot replace or close the queued attempt", async () => {
+  const { transport, instance } = setup();
+  await instance.bindNew({ path: "/workspace" });
+  const child = (frame: JsonRpcNotification): JsonRpcNotification => {
+    const params = frame.params as { _meta?: Record<string, unknown> };
+    return { ...frame, params: { ...params, _meta: { ...params._meta, peri: { sourceAgentId: "child" } } } };
+  };
+  transport.emit(child(runningUpdate("child-request")));
+  expect(instance.running).toBe(false);
+  transport.emit(runningUpdate("parent", "queued", "original"));
+  transport.emit(child(runningUpdate("child-request")));
+  transport.emit(child(idleUpdate("end_turn", "parent")));
+  transport.emit(idleUpdate("end_turn"));
+  expect(instance.running).toBe(true);
+  await instance.cancel();
+  expect(transport.calls.find((call) => call.method === "session/cancel")?.params).toEqual({
+    sessionId: "session-new", _meta: { "peri.requestId": "parent", "peri.generation": "original" },
+  });
+  transport.emit(idleUpdate("cancelled", "parent"));
+  expect(instance.running).toBe(false);
+  await instance.close();
+});
+
+test("an idle snapshot and a stale terminal update cannot end the current run", async () => {
+  const { transport, instance, facts } = setup();
+  await instance.bindNew({ path: "/workspace" });
+  transport.emit(runningUpdate("request-1"));
+  transport.emit(runningUpdate("request-2"));
+  transport.emit(sessionUpdate({ sessionUpdate: "state_update", state: "idle" }));
+  transport.emit(sessionUpdate({ sessionUpdate: "state_update", state: "requires_action" }));
+  transport.emit(idleUpdate("end_turn", "request-1"));
   expect(instance.running).toBe(true);
   expect(facts.some((fact) => fact.kind === "turn-complete")).toBe(false);
-  transport.emit(agentDone("end_turn", "request-2"));
+  transport.emit(idleUpdate("end_turn", "request-2"));
   expect(instance.running).toBe(false);
   await instance.close();
 });
@@ -760,10 +841,10 @@ test("a detached sink stops receiving facts but the instance keeps running", asy
   await instance.bindNew({ path: "/workspace" });
   detach();
   const before = facts.length;
-  transport.emit(agentEvent("user_input_run_started", { request_id: "request-1" }));
+  transport.emit(runningUpdate("request-1"));
   expect(facts.length).toBe(before);
   expect(instance.running).toBe(true);
-  transport.emit(agentDone("end_turn", "request-1"));
+  transport.emit(idleUpdate("end_turn", "request-1"));
   await instance.close();
 });
 
@@ -845,15 +926,13 @@ test("rewind tool arguments become payload refs before the notice is emitted", a
     },
     { id: "t", role: "tool", tool_call_id: "call-1", content: "ok" },
   ];
-  transport.emit(agentEvent("rewind_completed", { messages_json: JSON.stringify(messages) }));
+  transport.emit(agentEvent("rewind_completed", { messages }));
 
   const notice = facts.filter((fact) => fact.kind === "notice").at(-1) as {
-    notification: { params: { event_json: string } };
+    notification: { params: { event: { value: { messages: Array<Record<string, unknown>> } } } };
   };
-  const event = JSON.parse(notice.notification.params.event_json) as {
-    value: { messages_json: string };
-  };
-  const decoded = JSON.parse(event.value.messages_json) as Array<Record<string, unknown>>;
+  const event = notice.notification.params.event;
+  const decoded = event.value.messages;
   const block = (decoded[1]!.content as Array<Record<string, unknown>>)[0]!;
   const call = (decoded[1]!.tool_calls as Array<Record<string, unknown>>)[0]!;
   const blockRef = block.argumentsRef as { id: string; bytes: number; preview: string };
@@ -861,13 +940,37 @@ test("rewind tool arguments become payload refs before the notice is emitted", a
   expect(block.input).toBeUndefined();
   expect(call.arguments).toBeUndefined();
   expect(typeof blockRef.bytes).toBe("number");
-  expect(typeof blockRef.preview).toBe("string");
+  expect(blockRef.preview).toHaveLength(TOOL_PAYLOAD_PREVIEW_CHARS);
+  expect(callRef.preview).toHaveLength(TOOL_PAYLOAD_PREVIEW_CHARS);
+  expect(messages[1]!.content).toMatchObject([{ input: { command: big } }]);
+  expect(messages[1]!.tool_calls).toMatchObject([{ arguments: { path: big } }]);
   expect(blockRef.bytes).toBeGreaterThan(12_000);
   expect(typeof callRef.bytes).toBe("number");
-  expect(event.value.messages_json).not.toContain("x".repeat(1_000));
-  expect(event.value.messages_json.length).toBeLessThan(3_000);
+  expect(JSON.stringify(decoded)).not.toContain("x".repeat(1_000));
+  expect(JSON.stringify(decoded).length).toBeLessThan(3_000);
 
   expect(JSON.parse((await instance.readPayload(blockRef)).json)).toEqual({ command: big });
+  await instance.close();
+});
+
+test("all snapshot notices use arrays, bound preexisting previews and remove duplicate arguments", async () => {
+  const { transport, instance, facts } = setup();
+  await instance.bindNew({ path: "/workspace" });
+  const big = "x".repeat(12_000);
+  const messages = [{
+    role: "assistant", id: "assistant-1", content: [],
+    tool_calls: [{ id: "call-1", arguments: big, argumentsRef: { id: "ref", bytes: 12_000, preview: big } }],
+  }];
+  for (const type of ["compact_completed", "state_snapshot", "turn_committed", "rewind_completed"]) {
+    transport.emit(agentEvent(type, { messages }));
+    const notice = facts.filter((fact) => fact.kind === "notice").at(-1);
+    expect(notice?.notification.params).toMatchObject({
+      event: { type, value: { messages: [{ tool_calls: [{ argumentsRef: { preview: big.slice(0, TOOL_PAYLOAD_PREVIEW_CHARS) } }] }] } },
+    });
+    expect(JSON.stringify(notice)).not.toContain(big);
+  }
+  expect(messages[0]!.tool_calls[0]!.argumentsRef.preview).toBe(big);
+  expect(messages[0]!.tool_calls[0]!.arguments).toBe(big);
   await instance.close();
 });
 
@@ -884,19 +987,17 @@ test("rewind tool arguments over budget keep the fact and expose payload_too_lar
       content: [{ type: "tool_use", id: "call-1", name: "Bash", input: { text: "z".repeat(200) } }],
     },
   ];
-  transport.emit(agentEvent("rewind_completed", { messages_json: JSON.stringify(messages) }));
+  transport.emit(agentEvent("rewind_completed", { messages }));
   const notice = facts.filter((fact) => fact.kind === "notice").at(-1) as {
-    notification: { params: { event_json: string } };
+    notification: { params: { event: { value: { messages: Array<Record<string, unknown>> } } } };
   };
-  const event = JSON.parse(notice.notification.params.event_json) as {
-    value: { messages_json: string };
-  };
-  const decoded = JSON.parse(event.value.messages_json) as Array<Record<string, unknown>>;
+  const event = notice.notification.params.event;
+  const decoded = event.value.messages;
   const block = (decoded[1]!.content as Array<Record<string, unknown>>)[0]!;
   expect(block.input).toBeUndefined();
   expect(block.argumentsRef).toBeUndefined();
   expect(block.argumentsError).toBe("payload_too_large");
-  expect(event.value.messages_json).not.toContain("z".repeat(50));
+  expect(JSON.stringify(decoded)).not.toContain("z".repeat(50));
   await instance.close();
 });
 

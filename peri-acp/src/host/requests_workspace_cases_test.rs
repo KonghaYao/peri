@@ -94,10 +94,10 @@ async fn worktree_binding_hot_cold_resume_ignore_caller_cwd_and_keep_saved_facts
     );
     let frozen = crate::host::requests::tests::frozen_snapshot_bytes(&cfg, &id).await;
     crate::host::requests::tests::append_human_message(&cfg, &id, "visible project session").await;
-    for method in ["session/load", "session/resume"] {
+    for replay in [json!({"type":"start"}), serde_json::Value::Null] {
         crate::host::requests::handle_request(
-            method,
-            &json!({"sessionId": id, "cwd": linked}),
+            "session/resume",
+            &json!({"replayFrom":replay,"sessionId": id, "cwd": linked}),
             &cfg,
             &mut sessions,
             &transport,
@@ -183,8 +183,8 @@ async fn worktree_binding_hot_cold_resume_ignore_caller_cwd_and_keep_saved_facts
     .unwrap();
     let mut cold = HashMap::new();
     let loaded = crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId": id, "cwd": sub}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId": id, "cwd": sub}),
         &second,
         &mut cold,
         &transport,
@@ -272,10 +272,10 @@ async fn worktree_missing_directory_keeps_history_but_rejects_execution() {
     .unwrap();
     assert_eq!(history["payloads"].as_array().unwrap().len(), 1);
     assert!(sessions.is_empty());
-    for method in ["session/load", "session/resume"] {
+    for replay in [json!({"type":"start"}), serde_json::Value::Null] {
         assert!(crate::host::requests::handle_request(
-            method,
-            &json!({"sessionId": id}),
+            "session/resume",
+            &json!({"replayFrom":replay,"sessionId": id}),
             &cfg,
             &mut sessions,
             &transport

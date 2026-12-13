@@ -1,15 +1,26 @@
 # Peri Swarm 托管宿主
 
-> 状态：现行设计。Rust 网关、Rivet 会话 actor、进程内 ACP Host、PostgreSQL 与 hosted 沙箱均有实现。生产多租户、跨机在途执行接管和千个 Agent 同时推理属于独立的目标与验收范围。
+> 状态：现行设计。Rust 网关支持 Mini 本地调度和 Cluster 的 Rivet 会话 actor。两种模式都使用进程内 ACP v2 Host、PostgreSQL 协议的双库与可选的 hosted 沙箱。生产多租户、跨机在途执行接管和千个 Agent 同时推理属于独立的目标与验收范围。
 
 客户端用 OpenAI Managed Agents HTTP 接口操作会话。两种部署都通过进程内 ACP Host 调用同一个 Peri Agent。模型选择、工具策略、子 Agent 和持久消息的语义仍由 Peri 负责。
 
 | 现行入口 | 请求如何到达会话 |
 | --- | --- |
-| [Mini 单机开发](../../deploy/peri-swarm-mini/README.md) | [本机入口](../../peri-swarm/src/bootstrap/mini.rs)使用[本地目录](../../peri-swarm/src/dispatch/local/directory.rs)，同一 `logicalId` 在活动代次内共用一个执行者。 |
+| [Mini 本机单人使用](../reference/swarm-mini.md) | [本机入口](../../peri-swarm/src/bootstrap/mini.rs)使用[本地目录](../../peri-swarm/src/dispatch/local/directory.rs)，同一 `logicalId` 在活动代次内共用一个执行者。 |
 | [Cluster 正式部署](../../deploy/README.md) | [集群入口](../../peri-swarm/src/dispatch/cluster/client.rs)通过 Rivet 寻址，每个 actor 以同一工厂创建会话执行者。 |
 
 [65 会话调度与共享运行时](65-swarm-session-scheduling.md)规定两种部署的边界和等价条件。两种部署都经[共享服务](../../peri-swarm/src/service/production.rs)和[会话命令端口](../../peri-swarm/src/dispatch/port.rs)进入同一执行逻辑。Mini 用本地定时器发起回收，Cluster 由 Rivet 通知休眠。执行者共同决定是否允许退役。运行入口见 [Swarm 使用说明](../../peri-swarm/README.md)。
+
+## 部署能力
+
+[部署配置](../../peri-swarm/src/actor/runtime/capabilities.rs)决定新建和重新附着会话时的宿主能力上限。HTTP 请求不能选择或扩展该配置。
+
+| 模式 | 本机能力 | 工作区 |
+| --- | --- | --- |
+| Mini 的 `MiniFull` | 允许内置 MCP、stdio MCP、插件、settings hooks 和内存 cron。会话仍可通过冻结策略关闭其中一部分。 | `type=none` 默认使用宿主的会话目录。普通 hosted 会话使用 Sandbox 提供的工作区。 |
+| Cluster 的 `ClusterClosed` | 关闭上述本机能力。调用方声明的 HTTP MCP 仍按会话策略装配。 | `type=none` 不自动获得本机工作区工具。hosted 会话使用 Sandbox 提供的工作区。 |
+
+**Mini 只适用于单一可信操作者。** 网关和 Sandbox 的宿主端口应只发布到回环地址。宿主使用 `Bypass`，声明了审批要求的 MCP 仍走审批通道。本机命令、插件和 hooks 可使用网关进程的系统权限。持有网关密钥的人可能读取或修改本机文件。即使启用 hosted 工作区，宿主侧插件和 hooks 仍需信任。
 
 ## 一次请求的归属
 
@@ -17,7 +28,7 @@
 | --- | --- | --- |
 | 寻址 | 会话调度器 | 本地目录按 `logicalId` 查找。Cluster 的 actor 名称为 `swarm-session`，key 为 `["agent", logicalId]`。副本共享 engine、namespace 和 pool。 |
 | 创建 | 会话 actor | 先持久化 `logicalId → rootSessionId` 与 `creating`，再用预留的 UUIDv7 调用 ACP `session/new`。成功后写 `idle`。创建中断可用原身份核对。 |
-| 执行 | ACP Host 与 Peri Agent | actor 管一次会话的准入、在途 turn 和事件订阅；Agent 内部处理 subagent。一个子线程不会另占一个供外部调度的 Rivet actor。 |
+| 执行 | ACP Host 与 Peri Agent | 会话执行者管理准入、在途 turn 和订阅。Peri Agent 可以调度内部 SubAgent。`sessions.subagents` 提供只读子线程树。网关不提供 OpenAI `multi_agent` 外部编排，子线程没有独立的 Rivet actor。 |
 | 工作区 | 沙箱服务 | 普通 hosted 会话创建时只预留环境并保存绑定，重新附着只核对原绑定。沙箱服务在首个 MCP 请求到达后启动 worker，并发请求共用一次启动。多会话可显式共享普通环境；挂载 Vault 的会话需要独占环境。 |
 | 观察 | 网关 | 客户端断线后执行继续。查询会话、翻页与重连依赖已持久化的身份和游标。 |
 
@@ -27,13 +38,13 @@ Rivet actor 的活动状态在内存，允许空闲休眠。长会话可以跨�
 
 ## 持久化与故障
 
-Peri 会话库拥有 thread、消息、执行绑定和持久 MQ。Swarm 状态库拥有会话映射、环境绑定、输入收据、turn/item、注册表、调度和 Vault。网关启动要求两个 PostgreSQL DSN 指向不同数据库；同一实例可承载两库。当前 Swarm schema v4 将 Agent 身份与配置快照写入会话行，旧行在迁移时回填为 root。初始化与迁移使用事务级 advisory lock，未知 schema 或非空无身份库会拒绝启动。每个网关进程共享一份会话存储连接池，部署持有关闭权。[部署资源](../../peri-swarm/src/actor/deployment.rs) · [状态库](../../peri-swarm/src/store/postgres)
+Peri 会话库拥有 thread、消息、执行绑定和持久 MQ。Swarm 状态库拥有会话映射、环境绑定、输入收据、turn/item、注册表、调度和 Vault。网关启动要求两个 PostgreSQL DSN 指向不同数据库；同一实例可承载两库。Cluster 使用 PostgreSQL 18，[Mini](../reference/swarm-mini.md) 使用 PGX（PGBoxDB）。Swarm schema v4 将 Agent 身份与配置快照写入会话行。全新状态库须为空，已有合法 v1、v2 或 v3 库在事务内校验并迁移到 v4，旧会话回填为 root。初始化与迁移使用事务级 advisory lock，未知 schema 或非空无身份库会拒绝启动。每个网关进程共享一份会话存储连接池，部署持有关闭权。[部署资源](../../peri-swarm/src/actor/deployment.rs) · [状态库](../../peri-swarm/src/store/postgres)
 
 内部事件流建立时，执行副本通过 `x-peri-swarm-last-item-seq` 传递注册时的持久尾序号。它仅供心跳报告进度。断线补读、去重与缺口范围仍按客户端实际收到的持久条目计算。旧执行副本缺少该响应头时，初始进度沿用请求的游标。无游标订阅的初始值在这种混合版本下可能为零。
 
 普通同步 turn 失去宿主后，执行者先通过 Peri 的会话资源接口核对工作状态，保留需要处理的持久消息，再将 Swarm 中遗留的 turn 收敛到终态。两次写入分属不同数据库，重复恢复仍按该顺序执行。该逻辑不能代替外部工具自身的幂等保护。
 
-宿主重启时，普通会话的只读请求可以从持久视图回答。新输入先查重，再按原 root ID、cwd 与 MCP 配置核对运行状态。遇到未完成的 `creating`，先尝试 load，确认会话缺失才按原 ID 创建。若上次执行的工具结果无法确认，旧 turn 记为中断；历史命令不重发。已持久化的异步结果由 Peri MQ 按自身契约恢复。Vault 绑定还需独立的旧运行停止证明。[宿主中断验证](../verification/peri-swarm-local-followup-2026-11-23.md) · [异步任务](16-session-async-tasks.md)
+宿主重启时，普通会话的只读请求可以从持久视图回答。新输入先查重，再按原 root ID、cwd 与 MCP 配置核对运行状态。遇到未完成的 `creating`，先尝试 `session/resume`，确认会话缺失才按原 ID 创建。若上次执行的工具结果无法确认，旧 turn 记为中断；历史命令不重发。已持久化的异步结果由 Peri MQ 按自身契约恢复。Vault 绑定还需独立的旧运行停止证明。[宿主中断验证](../verification/peri-swarm-local-followup-2026-11-23.md) · [异步任务](16-session-async-tasks.md)
 
 ## 专题与验收边界
 

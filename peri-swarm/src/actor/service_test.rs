@@ -39,6 +39,8 @@ mod admission_tests;
 mod cancel_tests;
 #[path = "service_control_test.rs"]
 mod control_tests;
+#[path = "service_elicitation_test.rs"]
+mod elicitation_tests;
 #[path = "service_settlement_test.rs"]
 mod settlement_tests;
 #[path = "service_subscription_test.rs"]
@@ -85,11 +87,11 @@ fn session_row(tools: Vec<McpToolSpec>) -> SwarmSessionRow {
 fn permission(server: &str, tool_name: &str) -> serde_json::Value {
     json!({
         "_meta": { "peri.mcp": { "server": server, "tool": tool_name } },
-        "toolCall": {
+        "subject": {"type":"tool_call", "toolCall": {
             "toolCallId": "call-1",
             "title": tool_name,
             "rawInput": { "query": "x" },
-        },
+        }},
     })
 }
 
@@ -119,7 +121,7 @@ async fn fixture(closed_transport: bool) -> Fixture {
     let service = Arc::new(
         AcpSwarmService::new(
             Arc::clone(&store) as Arc<dyn SwarmStore>,
-            ActorServiceConfig::default(),
+            ActorServiceConfig::cluster_closed(),
         )
         .with_manual_handoff(Arc::clone(&handoff)),
     );
@@ -699,15 +701,18 @@ async fn assert_written(store: &MemorySwarmStore, submission: &InputSubmission) 
 
 async fn finish_steered_turn(runtime: &SessionRuntime) {
     let request_id = "queued-run";
-    runtime.log.ingest("peri/agent_event", &json!({
-        "event_json": json!({"type": "user_input_run_started", "value": {"request_id": request_id}}).to_string()
+    runtime.log.ingest("session/update", &json!({
+        "sessionId": LOGICAL_ID, "update":{"sessionUpdate":"state_update","state":"running"},
+        "_meta":{"peri.requestId":request_id, "peri.generation":"gen-2","peri.runKind":"queued"}
     })).await;
     runtime
         .log
         .ingest(
-            "peri/agent_event_done",
+            "session/update",
             &json!({
-                "sessionId": LOGICAL_ID, "stopReason": "end_turn", "requestId": request_id
+                "sessionId": LOGICAL_ID,
+                "update": {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"},
+                "_meta": {"peri.requestId": request_id},
             }),
         )
         .await;

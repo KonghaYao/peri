@@ -55,7 +55,7 @@ async fn handed_off_and_reload_required_allow_read_only_window() {
     assert!(!fetched["items"].as_array().unwrap().is_empty());
     let sought = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": sid,
                 "history": {
@@ -99,7 +99,7 @@ async fn handed_off_and_reload_required_allow_read_only_window() {
     .expect("ReloadRequired must allow read-only page");
     client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": sid,
                 "history": {

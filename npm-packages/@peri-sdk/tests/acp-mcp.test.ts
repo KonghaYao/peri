@@ -19,7 +19,12 @@ describe("mcpServers serialization", () => {
         expect(JSON.stringify(serialized)).not.toContain("connect");
     });
 
-    test("http and stdio declarations keep their existing wire shape", () => {
+    test("untyped server declarations are rejected", () => {
+        const untyped = { command: "node" } as AcpMcpServer;
+        expect(() => acpMcpServers({ untyped })).toThrow("explicit ACP v2 MCP server type");
+    });
+
+    test("http and stdio declarations include the ACP v2 type", () => {
         const serialized = acpMcpServers({
             remote: { type: "http", url: "https://example.test/mcp", headers: { Authorization: "Bearer x" } },
             local: { type: "stdio", command: "node", args: ["server.js"], env: { TOKEN: "secret" } },

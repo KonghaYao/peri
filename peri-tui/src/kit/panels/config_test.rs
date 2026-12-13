@@ -474,7 +474,7 @@ fn missing_active_profile_reports_failure() {
     }
 }
 
-/// 权限模式行改的是当前会话运行权限（`session/set_mode`），不写宿主持久配置：
+/// 权限模式行改的是当前会话运行权限（`session/set_config_option`），不写宿主持久配置：
 /// 不得调用保存入口（单测进程无 ACP client，`permission_mode::request` 为空操作）。
 #[test]
 #[serial]

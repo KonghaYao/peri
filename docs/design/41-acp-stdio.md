@@ -1,8 +1,6 @@
-# ACP v2 stdio 预览
+# ACP v2 stdio
 
-> 状态：现行预览，默认关闭。仅为已配置 provider 的 stdio 部署提供 v2 适配。基础宿主、会话与执行边界见 [ACP 协议](40-acp-protocol.md)。
-
-以 `PERI_ACP_V2_PREVIEW=1 peri acp --cwd /absolute/project` 启动。客户端在 `initialize` 职责范围内请求 v2；不请求 v2 的现有客户端仍可使用该入口。适配器投影协议并关联请求，实际执行和持久事实沿用 Host、Agent mailbox 与 transcript。兼容目标由[仓库固定的协议 schema](../../scripts/verification/fixtures/acp-v2-schema.json)界定。
+以 `peri acp --cwd /absolute/project` 启动，无需协议开关。客户端按 [ACP 协议](40-acp-protocol.md) 完成握手。适配器负责请求关联与流状态，实际执行和持久化沿用 Host、Agent mailbox 与 transcript。帧结构见[固定的协议 schema](../../scripts/verification/fixtures/acp-v2-schema.json)。
 
 ## 连接与会话
 
@@ -11,13 +9,13 @@
 | 操作 | 语义 |
 | --- | --- |
 | `session/new`、`session/resume` | 分别创建、附着；resume 未提供 replayFrom 时只刷新当前状态与元信息。 |
-| `session/list` | 支持精确 cwd 与 opaque cursor。默认 100 项，预览 limit 上限 500；继续位置基于最后消费的原始页。 |
+| `session/list` | 支持精确 cwd 与 opaque cursor。默认 100 项，limit 上限 500；继续位置基于最后消费的原始页。 |
 | `session/prompt` | 接受文本、图片和仅作为文本引用的 resource_link。成功表示消息已写入 transcript；后续执行结果看状态通知。 |
 | `session/set_config_option` | 按该 slot 最近一次收到的选项与合法值验证。 |
 | `session/cancel`、`$/cancel_request` | 前者作用于整个 turn，后者只处理可以确认撤回的单个 prompt 请求。 |
 | `session/close`、`session/delete` | 都转发给宿主。close 释放附着，delete 提交持久删除。确认撤回的 prompt 应逐项结算，即便后续清理失败。 |
 
-协商只公布实际支持的图片、stdio/HTTP MCP 和 session delete。permission 为基础反向请求；只有客户端声明 `elicitation.form` 后才发送表单。fork、provider 变更、鉴权方法和 MCP-over-ACP 均不由这个适配器提供。对 terminal/tool 单对象取消返回 invalid params；其他未支持方法返回 method not found。[能力声明](../../peri-acp/src/host/stdio/v2/capabilities.rs)
+协商只公布实际支持的图片、stdio/HTTP MCP 和 session delete。permission 为基础反向请求；只有客户端声明 `elicitation.form` 后才发送表单。声明 URL 模式后才可接收 URL 交互。协商 Peri 扩展后可接入 MCP over ACP、输入队列、历史分页和会话改名。stdio 不提供 fork、provider 变更或鉴权方法。对 terminal/tool 单对象取消返回 invalid params；其他未支持方法返回 method not found。[能力声明](../../peri-acp/src/host/stdio/v2/capabilities.rs)
 
 ## 重试与取消
 
@@ -31,6 +29,6 @@
 
 回放时按 session 有界暂存 live 更新（最多 1024 条）。全量命令表与配置可合并，增量 session-info patch 保序；超限丢弃最新 live 更新并记诊断，客户端可重新同步。前台状态继续演进，失败的回放也应向客户端交还被暂缓的终态。Host 对正在执行的会话保留 setup 互斥；收到 `session_busy` 时等 idle 再 resume。目前不能承诺运行途中完整重放。
 
-协议适配、replay、slot 所有权和外部 SDK 烟测分别有可复查入口。[适配器实现](../../peri-acp/src/host/stdio/v2/) · [兼容性验证记录](../verification/acp-v2-stdio-preview.md)
+协议适配、replay、slot 所有权和外部 SDK 烟测分别有可复查入口。[适配器实现](../../peri-acp/src/host/stdio/v2/) · [验证方法](../verification/acp-v2-stdio.md)
 
 [返回 40 ACP 连接与会话协议](40-acp-protocol.md) · [设计目录](README.md)

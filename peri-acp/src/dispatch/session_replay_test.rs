@@ -2,10 +2,11 @@
 //! 写入标准 `content`（失败空文本用稳定 fallback），同时保留 rawOutput 与
 //! replay meta。
 
-use agent_client_protocol_schema::v1::{
-    ContentBlock, SessionNotification, SessionUpdate, ToolCallContent, ToolCallStatus,
-    ToolCallUpdateFields,
+use agent_client_protocol_schema::v2::{
+    ContentBlock, SessionUpdate, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    UpdateSessionNotification,
 };
+use agent_client_protocol_schema::MaybeUndefined;
 use peri_acp_types::messages::BaseMessage;
 use peri_acp_types::store::PersistedPayload;
 use peri_acp_types::system_reminder::{
@@ -30,7 +31,7 @@ struct CollectSender {
 
 #[async_trait::async_trait]
 impl ReplaySender for CollectSender {
-    async fn send(&self, notif: SessionNotification) -> Result<(), ReplayError> {
+    async fn send(&self, notif: UpdateSessionNotification) -> Result<(), ReplayError> {
         self.updates.lock().unwrap().push(notif.update);
         Ok(())
     }
@@ -117,7 +118,7 @@ async fn responses_provider_state_is_hidden_but_tool_call_survives_history_repla
         let calls: Vec<_> = updates
             .iter()
             .filter_map(|update| match update {
-                SessionUpdate::ToolCall(call) => Some(call),
+                SessionUpdate::ToolCallUpdate(call) => Some(call),
                 _ => None,
             })
             .collect();
@@ -129,7 +130,7 @@ async fn responses_provider_state_is_hidden_but_tool_call_survives_history_repla
         assert_eq!(calls[0].tool_call_id.to_string(), "call_history");
         assert_eq!(
             calls[0].raw_input,
-            Some(serde_json::json!({"path": "a.rs"}))
+            MaybeUndefined::Value(serde_json::json!({"path": "a.rs"}))
         );
     }
 }
@@ -309,11 +310,11 @@ async fn persisted_reminder_is_not_replayed_as_user_content() {
     assert!(matches!(updates[1], SessionUpdate::AgentMessageChunk(_)));
 }
 
-/// 提取 `ToolCallUpdateFields.content` 中唯一 Text block 的文本。
-fn tool_call_output_text(fields: &ToolCallUpdateFields) -> String {
+/// 提取 `ToolCallUpdate.content` 中唯一 Text block 的文本。
+fn tool_call_output_text(fields: &ToolCallUpdate) -> String {
     let content = fields
         .content
-        .as_deref()
+        .value()
         .expect("标准 output content 必须存在");
     assert_eq!(content.len(), 1, "标准 output 应为单个文本块");
     match &content[0] {
@@ -333,13 +334,13 @@ async fn test_replay_tool_failure_writes_standard_output_raw_and_meta() {
     assert_eq!(updates.len(), 1);
     match &updates[0] {
         SessionUpdate::ToolCallUpdate(update) => {
-            assert_eq!(update.fields.status, Some(ToolCallStatus::Failed));
-            assert_eq!(tool_call_output_text(&update.fields), "some error");
+            assert_eq!(update.status, MaybeUndefined::Value(ToolCallStatus::Failed));
+            assert_eq!(tool_call_output_text(update), "some error");
             assert_eq!(
-                update.fields.raw_output,
-                Some(serde_json::Value::String("some error".to_string()))
+                update.raw_output,
+                MaybeUndefined::Value(serde_json::Value::String("some error".to_string()))
             );
-            let meta = update.meta.as_ref().expect("replay meta 必须存在");
+            let meta = update.meta.value().expect("replay meta 必须存在");
             assert_eq!(meta.get("periReplay"), Some(&serde_json::Value::Bool(true)));
         }
         other => panic!("预期 ToolCallUpdate，实际: {other:?}"),
@@ -367,7 +368,7 @@ async fn test_replay_tool_failure_keeps_safe_subagent_diagnostic_meta() {
     let SessionUpdate::ToolCallUpdate(update) = &updates[0] else {
         panic!("expected ToolCallUpdate");
     };
-    let meta = update.meta.as_ref().expect("replay meta must exist");
+    let meta = update.meta.value().expect("replay meta must exist");
     assert_eq!(meta["periReplay"], serde_json::Value::Bool(true));
     assert_eq!(
         meta["peri"]["subagentFailure"]["child_thread_id"],
@@ -404,7 +405,7 @@ async fn test_replay_tool_message_never_emits_image_blocks() {
     let SessionUpdate::ToolCallUpdate(update) = &updates[0] else {
         panic!("expected ToolCallUpdate");
     };
-    let content = update.fields.content.as_deref().expect("content");
+    let content = update.content.value().expect("content");
     assert!(
         content.iter().all(|block| !matches!(
             block,
@@ -414,13 +415,13 @@ async fn test_replay_tool_message_never_emits_image_blocks() {
         "回放不得重新下发图片块：{content:?}"
     );
     assert_eq!(
-        tool_call_output_text(&update.fields),
+        tool_call_output_text(update),
         text,
         "文本占位仍在，回放不丢语义"
     );
     assert_eq!(
-        update.fields.raw_output,
-        Some(serde_json::Value::String(text.to_string()))
+        update.raw_output,
+        MaybeUndefined::Value(serde_json::Value::String(text.to_string()))
     );
 }
 
@@ -430,10 +431,13 @@ async fn test_replay_tool_success_writes_standard_output() {
     let updates = collect_replay(vec![BaseMessage::tool_result("tc-2", "ok")]).await;
     match &updates[0] {
         SessionUpdate::ToolCallUpdate(update) => {
-            assert_eq!(update.fields.status, Some(ToolCallStatus::Completed));
-            assert_eq!(tool_call_output_text(&update.fields), "ok");
+            assert_eq!(
+                update.status,
+                MaybeUndefined::Value(ToolCallStatus::Completed)
+            );
+            assert_eq!(tool_call_output_text(update), "ok");
             assert!(
-                update.fields.raw_output.is_some(),
+                update.raw_output.is_value(),
                 "raw_output 必须保留以维持机器消费兼容"
             );
         }
@@ -458,11 +462,11 @@ async fn test_replay_typed_execution_message_keeps_bounded_text_and_failure_stat
     let updates = collect_replay(vec![message]).await;
     match &updates[0] {
         SessionUpdate::ToolCallUpdate(update) => {
-            assert_eq!(update.fields.status, Some(ToolCallStatus::Failed));
-            assert!(tool_call_output_text(&update.fields).contains("status: failed"));
+            assert_eq!(update.status, MaybeUndefined::Value(ToolCallStatus::Failed));
+            assert!(tool_call_output_text(update).contains("status: failed"));
             assert_eq!(
-                update.fields.raw_output,
-                Some(serde_json::Value::String(
+                update.raw_output,
+                MaybeUndefined::Value(serde_json::Value::String(
                     "head\n[Execution status: failed, exit_code: 7, output_ref: /tmp/full-output.txt]"
                         .into()
                 ))
@@ -489,13 +493,13 @@ async fn test_replay_typed_execution_facts_project_summary_when_body_has_none() 
     let updates = collect_replay(vec![message]).await;
     match &updates[0] {
         SessionUpdate::ToolCallUpdate(update) => {
-            let output = tool_call_output_text(&update.fields);
+            let output = tool_call_output_text(update);
             assert!(output.contains("status: running_after_timeout"));
             assert!(output.contains("task_id: shell-1"));
             assert_eq!(output.matches("status: running_after_timeout").count(), 1);
             assert_eq!(
-                update.fields.raw_output,
-                Some(serde_json::Value::String(output))
+                update.raw_output,
+                MaybeUndefined::Value(serde_json::Value::String(output))
             );
         }
         other => panic!("预期 ToolCallUpdate，实际: {other:?}"),
@@ -509,15 +513,15 @@ async fn test_replay_tool_failure_empty_text_uses_fallback() {
     let updates = collect_replay(vec![BaseMessage::tool_error("tc-3", "")]).await;
     match &updates[0] {
         SessionUpdate::ToolCallUpdate(update) => {
-            assert_eq!(update.fields.status, Some(ToolCallStatus::Failed));
+            assert_eq!(update.status, MaybeUndefined::Value(ToolCallStatus::Failed));
             assert_eq!(
-                tool_call_output_text(&update.fields),
+                tool_call_output_text(update),
                 "Tool execution failed",
                 "fallback 文案必须与 live mapper 一致且非空"
             );
             assert_eq!(
-                update.fields.raw_output,
-                Some(serde_json::Value::String(String::new()))
+                update.raw_output,
+                MaybeUndefined::Value(serde_json::Value::String(String::new()))
             );
         }
         other => panic!("预期 ToolCallUpdate，实际: {other:?}"),
@@ -539,7 +543,7 @@ async fn test_investigation_compact_file_must_not_be_user_bubble() {
 /// [回归测试] 历史工具的三个入口过去省略 kind，导致恢复后 Bash/Read 变为 Other。
 #[tokio::test]
 async fn test_replay_tool_start_kind_matches_live_across_history_encodings() {
-    use agent_client_protocol_schema::v1::ToolKind;
+    use agent_client_protocol_schema::v2::ToolKind;
     use peri_acp_types::event::ExecutorEvent;
     use peri_acp_types::messages::{MessageId, ToolCallRequest};
     for (name, kind) in [
@@ -572,20 +576,20 @@ async fn test_replay_tool_start_kind_matches_live_across_history_encodings() {
             200_000,
             &PeriCaps::default(),
         );
-        let SessionUpdate::ToolCall(live_call) = &live[0].updates[0] else {
-            panic!("预期 live ToolCall");
+        let SessionUpdate::ToolCallUpdate(live_call) = &live[0].updates[0] else {
+            panic!("预期 live ToolCallUpdate");
         };
         for message in messages {
             let updates = collect_replay(vec![message]).await;
             let calls: Vec<_> = updates
                 .iter()
                 .filter_map(|update| match update {
-                    SessionUpdate::ToolCall(call) => Some(call),
+                    SessionUpdate::ToolCallUpdate(call) => Some(call),
                     _ => None,
                 })
                 .collect();
             assert_eq!(calls.len(), 1, "历史工具不能重复发射");
-            assert_eq!(calls[0].kind, kind);
+            assert_eq!(calls[0].kind.value(), Some(&kind));
             let mut replay = serde_json::to_value(calls[0]).unwrap();
             assert_eq!(replay["_meta"]["periReplay"], true);
             replay.as_object_mut().unwrap().remove("_meta");
@@ -654,9 +658,12 @@ async fn test_replay_tool_completion_keeps_raw_output_compatibility_and_failure_
             let SessionUpdate::ToolCallUpdate(replay_update) = &updates[0] else {
                 panic!("预期 replay ToolCallUpdate");
             };
-            assert_eq!(replay_update.fields.status, Some(ToolCallStatus::Failed));
-            let text = tool_call_output_text(&replay_update.fields);
-            assert_eq!(text, tool_call_output_text(&live_update.fields));
+            assert_eq!(
+                replay_update.status,
+                MaybeUndefined::Value(ToolCallStatus::Failed)
+            );
+            let text = tool_call_output_text(replay_update);
+            assert_eq!(text, tool_call_output_text(live_update));
             assert_eq!(
                 text,
                 if output.trim().is_empty() {
@@ -665,18 +672,23 @@ async fn test_replay_tool_completion_keeps_raw_output_compatibility_and_failure_
                     output
                 }
             );
-            assert_eq!(replay_update.fields.title, None);
-            assert_eq!(live_update.fields.title.as_deref(), Some("delegate"));
+            assert!(replay_update.title.is_undefined());
             assert_eq!(
-                replay_update.fields.raw_output,
-                Some(serde_json::json!(output))
+                live_update.title.value().map(String::as_str),
+                Some("delegate")
             );
             assert_eq!(
-                live_update.fields.raw_output,
-                Some(serde_json::from_str(output).unwrap_or_else(|_| serde_json::json!(output)))
+                replay_update.raw_output,
+                MaybeUndefined::Value(serde_json::json!(output))
             );
-            let meta = replay_update.meta.as_ref().unwrap();
-            assert_eq!(meta["peri"], live_update.meta.as_ref().unwrap()["peri"]);
+            assert_eq!(
+                live_update.raw_output,
+                MaybeUndefined::Value(
+                    serde_json::from_str(output).unwrap_or_else(|_| serde_json::json!(output))
+                )
+            );
+            let meta = replay_update.meta.value().unwrap();
+            assert_eq!(meta["peri"], live_update.meta.value().unwrap()["peri"]);
             assert_eq!(
                 meta["peri"]["subagentFailure"]["child_thread_id"],
                 "child-1"

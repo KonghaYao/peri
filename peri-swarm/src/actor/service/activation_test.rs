@@ -47,7 +47,8 @@ fn row(state: SessionState, last_item_seq: u64) -> SwarmSessionRow {
 }
 
 fn executor(store: Arc<dyn SwarmStore>) -> AcpSwarmService {
-    SessionFactory::per_activation(store, ActorServiceConfig::default(), None).executor(logical())
+    SessionFactory::per_activation(store, ActorServiceConfig::cluster_closed(), None)
+        .executor(logical())
 }
 
 async fn seed_open_approval(store: &dyn SwarmStore, state: SessionState) {

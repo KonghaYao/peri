@@ -17,15 +17,13 @@ use super::ExecutionFailure;
 use super::ExecutionFailureKind;
 use super::InteractionContext;
 use super::InteractionResponse;
-use super::Meta;
 use super::PermissionMode;
-use super::PromptResponse;
 use super::SharedPermissionMode;
 use super::SharedSessions;
-use super::StopReason;
 use super::ThreadId;
 use super::TransportEventSink;
 use super::TrustedInteractionOwner;
+use super::TurnResult;
 use super::UserInteractionBroker;
 use super::Value;
 use super::WorkState;
@@ -92,7 +90,7 @@ pub(crate) fn execution_failure_to_acp_error(failure: &ExecutionFailure) -> AcpE
 ///
 /// - `failure=Some` → `Err(AcpError)`：fatal turn failure 由统一 host 与
 ///   transport 生成标准 JSON-RPC error response（mpsc 与 stdio 共用同一路径）；
-/// - `failure=None` → 现有成功 `PromptResponse`（cancel / max-iterations /
+/// - `failure=None` → 现有成功 `TurnResult`（cancel / max-iterations /
 ///   end-turn 各有对应 `StopReason`，不得升级为请求失败）。
 ///
 /// 调用方（`run_prompt`）必须完成全部后处理（历史保存 / session state /
@@ -106,23 +104,7 @@ pub(super) fn prompt_wire_response(
     if let Some(failure) = failure {
         return Err(execution_failure_to_acp_error(failure));
     }
-    let acp_stop_reason = match stop_reason {
-        executor::PromptStopReason::Cancelled => StopReason::Cancelled,
-        executor::PromptStopReason::MaxTurnRequests => StopReason::MaxTurnRequests,
-        executor::PromptStopReason::MaxTokens => StopReason::MaxTokens,
-        executor::PromptStopReason::EndTurn => StopReason::EndTurn,
-    };
-    let mut resp = PromptResponse::new(acp_stop_reason);
-    // §7.3 有界等待摘要：turn 退出时仍有未结算任务才附加标记，
-    // 无未结算任务时响应保持原形（不产生 `_meta`）。
-    if pending_tasks > 0 {
-        let mut meta = Meta::new();
-        meta.insert(
-            "peri".to_owned(),
-            serde_json::json!({ "pendingTasks": pending_tasks }),
-        );
-        resp.meta = Some(meta);
-    }
+    let resp = TurnResult::new(stop_reason, pending_tasks);
     serde_json::to_value(resp).map_err(|e| AcpError::new(-32603, format!("Serialize failed: {e}")))
 }
 
@@ -200,7 +182,7 @@ pub(crate) async fn approve_scheduled_trigger(
 mod test_entry;
 #[cfg(test)]
 pub(crate) use test_entry::run_prompt;
-/// legacy `session/prompt` 的插件选择准入。
+/// `_peri/turn` 的插件选择准入。
 ///
 /// 未协商 `peri.userInputQueue.pluginSelections` 的会话不得接受非空选择：
 /// 能力关闭时该路径必须不可达。缺省/null 解析为空选择，仍按原语义接受。
@@ -242,6 +224,7 @@ pub(super) async fn run_prompt_attempt(
     cont_tx: Option<tokio::sync::mpsc::UnboundedSender<executor::ContinuationRequest>>,
     continuation: bool,
     input_ticket: Option<super::super::user_input::UserInputRun>,
+    completion: Option<crate::session::event_sink::TurnCompletion>,
     notifications: &super::super::execution::ExecutionNotifications,
     attempt_activation: Option<&(
         Arc<crate::session::SessionActivation>,
@@ -267,9 +250,8 @@ pub(super) async fn run_prompt_attempt(
     let langfuse_session = deployment.langfuse_session.clone();
     let session_manager = deployment.session_manager.clone();
     let stdio_command_filter = deployment.stdio_command_filter;
-    let (session_id, content, _attachments) =
-        crate::dispatch::prompt::extract_and_validate_run_prompt_params(&params)?;
-    // 旧 prompt 路径的插件选择：只解析插件 ID 并随本轮携带；指引生成在 Reason
+    let (session_id, content) = crate::dispatch::prompt::extract_prompt_params(&params)?;
+    // 当前回合的插件选择：只解析插件 ID 并随本轮携带；指引生成在 Reason
     // 准备阶段消费这一事实，客户端不能提交可信指引或 Loader 绑定。
     let plugin_selections = crate::dispatch::prompt::extract_plugin_selections(&params)?;
     // 能力未协商时必须与队列路径同样 fail-closed：旧客户端不能绕过协商把选择
@@ -285,7 +267,7 @@ pub(super) async fn run_prompt_attempt(
         .unwrap_or_default();
 
     // Issue 2026-08-05 返工：requestId 透传——TUI 提交时生成、随 prompt RPC 到达，
-    // 服务器随 turn 结束事件（peri/agent_event_done）原样回带，供 TUI 侧 stale
+    // 服务器随 turn 结束事件（session/update state_update idle）原样回带，供 TUI 侧 stale
     // TurnInterrupted 的 request_id 配对判定。缺失时由
     // `ExecutionNotifications::from_params` 生成 uuid 并写入 params（continuation
     // 同样如此），因此本轮始终携带 wire 身份。
@@ -369,6 +351,7 @@ pub(super) async fn run_prompt_attempt(
         if let Some(run) = &input_ticket {
             use peri_acp_types::event::EventSink;
             TransportEventSink::new(Arc::clone(transport), session_manager.caps_registry())
+                .with_completion(completion)
                 .push_done(&session_id, "cancelled", Some(&input_attempt.id))
                 .await;
             run.mark_terminal_delivered();
@@ -514,6 +497,7 @@ pub(super) async fn run_prompt_attempt(
             }
             None => TransportEventSink::new(Arc::clone(transport), session_manager.caps_registry()),
         }
+        .with_completion(completion)
         .with_session_title(naming.clone())
         .with_compact_commit_observer(Arc::new(
             super::super::history_window::StoreCompactCommitObserver::new(
@@ -932,14 +916,14 @@ pub(in super::super) async fn finish_prompt_turn(
             if !recovery_settlement_pending {
                 let written = match work_state {
                     WorkState::Stopped => {
-                        super::super::prompt_dispatch::set_work_state_with_retry(
+                        super::super::work_state::set_work_state_with_retry(
                             resources,
                             &thread_id,
                             WorkState::Stopped,
                         )
                         .await
                     }
-                    _ => super::super::prompt_dispatch::settle_work_state_with_retry(
+                    _ => super::super::work_state::settle_work_state_with_retry(
                         resources, &thread_id,
                     )
                     .await
@@ -962,7 +946,7 @@ pub(in super::super) async fn finish_prompt_turn(
         }
     }
     // Fatal failures still use the standard JSON-RPC error; cancellation/max-iterations
-    // retain their existing PromptResponse stop reasons after state cleanup.
+    // retain their existing TurnResult stop reasons after state cleanup.
     prompt_wire_response(
         result.failure.as_ref(),
         result.stop_reason,

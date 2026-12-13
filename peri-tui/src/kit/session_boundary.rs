@@ -12,7 +12,7 @@ pub fn project_session_boundary(target_session_id: Option<&str>) {
     project_session_boundary_inner(target_session_id, true);
 }
 
-/// 候选 `session/load` 的边界：本地状态照常清空，但不关闭当前 V2 窗口。
+/// 候选 `session/resume` 的边界：本地状态照常清空，但不关闭当前 V2 窗口。
 ///
 /// initial 只是窗口替换的候选；旧窗口的服务端票据必须活到候选发布成功。失败后
 /// 恢复快照时若票据已被关闭，page/body 只会得到 `window_closed`。暂存登记跨越
@@ -24,7 +24,7 @@ pub(crate) fn project_session_boundary_retaining_history(target_session_id: Opti
 fn project_session_boundary_inner(target_session_id: Option<&str>, retire_history: bool) {
     let previous_session_id = atoms::ACTIVE_SESSION_ID.state().read().clone();
     atoms::ACTIVE_SESSION_ID.set(target_session_id.unwrap_or_default().to_string());
-    // 每次会话边界都从「未标记只读」开始：标记由准入方（`session/load` 响应）在本次
+    // 每次会话边界都从「未标记只读」开始：标记由准入方（`session/resume` 响应）在本次
     // 准入落定后写入，边界本身不知道下一条会话是否可写。
     atoms::BRIDGE_RESET_COUNTER.set(atoms::BRIDGE_RESET_COUNTER.get().wrapping_add(1));
     withdraw_cron_session_state(

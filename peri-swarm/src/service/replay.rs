@@ -238,6 +238,17 @@ fn fold_approval(open: &mut BTreeMap<String, serde_json::Value>, item: &crate::d
                 .get("turnId")
                 .and_then(|turn| turn.as_str())
                 .unwrap_or_default();
+            if item.payload["type"] == crate::domain::elicitation::REQUEST_TYPE {
+                open.insert(
+                    request_id.to_owned(),
+                    crate::domain::elicitation::action(
+                        request_id,
+                        turn_id,
+                        &item.payload["request"],
+                    ),
+                );
+                return;
+            }
             open.insert(
                 request_id.to_owned(),
                 crate::domain::required_action_json(
@@ -707,7 +718,7 @@ pub(crate) async fn settle_orphan_approvals(
                 kind: crate::domain::ItemKind::Approval,
                 source: crate::domain::ItemSource::root(),
                 payload: json!({
-                    "type": crate::domain::MCP_APPROVAL_REQUEST,
+                    "type": crate::domain::elicitation::request_type(request_id),
                     "state": "settled",
                     "requestId": request_id,
                     "decision": null,

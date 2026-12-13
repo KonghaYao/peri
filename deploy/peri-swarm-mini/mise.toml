@@ -1,3 +1,0 @@
-# Official native archives (the pgx npm launcher downloads these same assets).
-[tools]
-"github:usecontextlayer/pgx" = "0.3.0"

@@ -1,4 +1,4 @@
-//! Map stdio Preview submissions onto the existing durable user input mailbox.
+//! Map ACP v2 stdio submissions onto the existing durable user input mailbox.
 
 use serde_json::{json, Value};
 
@@ -12,17 +12,12 @@ use crate::host::stdio::v2::errors;
 use crate::transport::types::{AcpError, RequestId};
 
 impl ServerLoop<'_> {
-    pub(super) async fn handle_stdio_preview_input(
-        &self,
-        id: RequestId,
-        method: &str,
-        params: Value,
-    ) {
-        let result = self.stdio_preview_input(method, &params).await;
+    pub(super) async fn handle_stdio_input(&self, id: RequestId, method: &str, params: Value) {
+        let result = self.stdio_input(method, &params).await;
         let _ = self.transport.send_response(id, result).await;
     }
 
-    pub(super) async fn handle_stdio_preview_close(&self, id: RequestId, params: Value) {
+    pub(super) async fn handle_stdio_close(&self, id: RequestId, params: Value) {
         let sid = params
             .get("sessionId")
             .and_then(Value::as_str)
@@ -34,7 +29,7 @@ impl ServerLoop<'_> {
             .is_some_and(|ids| !ids.is_empty())
         {
             match self
-                .stdio_preview_input(crate::host::stdio::v2::CLOSE, &params)
+                .stdio_input(crate::host::stdio::v2::CLOSE, &params)
                 .await
             {
                 Ok(value) => {
@@ -59,7 +54,7 @@ impl ServerLoop<'_> {
         .await;
     }
 
-    async fn stdio_preview_input(&self, method: &str, params: &Value) -> Result<Value, AcpError> {
+    async fn stdio_input(&self, method: &str, params: &Value) -> Result<Value, AcpError> {
         let sid = params
             .get("sessionId")
             .and_then(Value::as_str)
@@ -76,7 +71,7 @@ impl ServerLoop<'_> {
         if !cfg.session_manager.get_caps(sid).user_input_queue {
             return Err(errors::session_unavailable(
                 sid,
-                "Session has no ACP Preview input endpoint",
+                "Session has no ACP v2 input endpoint",
             ));
         }
         crate::host::session_endpoint::register_session_endpoint(
@@ -158,7 +153,7 @@ impl ServerLoop<'_> {
             return Err(errors::invalid_params("Prompt is no longer withdrawable"));
         }
 
-        let (_, content, _) = crate::dispatch::extract_prompt_params(params)?;
+        let (_, content) = crate::dispatch::extract_prompt_params(params)?;
         crate::host::workspace::reassert_expected(cfg, sid, None).await?;
         let enqueued = mailbox
             .enqueue(&EnqueueUserInputRequest {
@@ -284,7 +279,7 @@ fn withdrawn() -> AcpError {
 }
 
 fn invalid() -> AcpError {
-    errors::invalid_params("Invalid internal ACP Preview input")
+    errors::invalid_params("Invalid internal ACP v2 input")
 }
 
 /// How a failed dispatch whose handoff could not be confirmed must reply.
@@ -333,7 +328,7 @@ fn close_error(error: AcpError, withdrawn: &[String]) -> AcpError {
     error.with_data(json!({"withdrawn": withdrawn}))
 }
 
-/// Inputs a Preview withdrawal reply confirmed.
+/// Inputs confirmed by a stdio withdrawal reply.
 ///
 /// A successful close reply is the bare array of input ids; a failed one keeps
 /// the same list under `withdrawn` (see [`close_error`]). Both shapes decode
@@ -371,7 +366,7 @@ async fn settle_failed_close(
 }
 
 #[cfg(test)]
-#[path = "stdio_preview_input_test.rs"]
+#[path = "stdio_input_test.rs"]
 mod tests;
 
 fn mailbox_error(error: impl std::fmt::Display) -> AcpError {

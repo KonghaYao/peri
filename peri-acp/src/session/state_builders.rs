@@ -1,28 +1,28 @@
 //! ACP protocol state builders.
 //!
 //! Converts internal agent state into ACP protocol types
-//! (modes, models, config options) for `session/new` and `session/set_*` responses.
+//! (modes, models, config options) for `session/new` and `session/set_config_option` responses.
 
 // [TRAP] build_config_options 必须按优先级顺序返回（mode → model → thinking_effort）
-// Session Config Options 覆盖旧的 Session Modes API，顺序错乱会导致 UI 显示异常。
 
-pub use agent_client_protocol_schema::v1::{
+pub use agent_client_protocol_schema::v2::{
     SessionConfigId, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionConfigValueId, SessionMode, SessionModeId, SessionModeState,
+    SessionConfigSelectOptions, SessionConfigValueId,
 };
 use parking_lot::RwLock;
-use peri_acp_types::permission::{PermissionMode, SharedPermissionMode};
+use peri_acp_types::permission::PermissionMode;
 
 use crate::provider::{LlmProvider, PeriConfig, Profiles};
 
 /// Parse a mode ID string into a `PermissionMode`.
-pub fn parse_permission_mode(mode_id: &str) -> PermissionMode {
-    match mode_id {
+pub fn parse_permission_mode(mode_id: &str) -> Option<PermissionMode> {
+    Some(match mode_id {
         "accept_edit" => PermissionMode::AcceptEdit,
         "auto" => PermissionMode::AutoMode,
         "bypass" => PermissionMode::Bypass,
-        _ => PermissionMode::Default,
-    }
+        "default" => PermissionMode::Default,
+        _ => return None,
+    })
 }
 
 /// Apply a thinking effort level to the active profile (Profile 唯一事实源)。
@@ -34,35 +34,16 @@ pub fn apply_profile_effort(peri_config: &RwLock<PeriConfig>, effort: &str) {
     }
 }
 
-/// 兼容 ACP 旧协议消息的薄包装（新代码请用 `apply_profile_effort`）
-pub fn apply_thinking_effort(peri_config: &RwLock<PeriConfig>, effort: &str) {
-    apply_profile_effort(peri_config, effort);
-}
-
-/// Build ACP `SessionModeState` from the current permission mode.
-pub fn build_mode_state(pm: &SharedPermissionMode) -> SessionModeState {
-    let current = pm.load();
-    let current_id = match current {
+/// The selected permission mode in ACP session configuration.
+pub fn permission_mode_id(mode: PermissionMode) -> &'static str {
+    match mode {
         PermissionMode::Default => "default",
         PermissionMode::AcceptEdit => "accept_edit",
         PermissionMode::AutoMode => "auto",
         PermissionMode::Bypass => "bypass",
-    };
-    let all_modes = vec![
-        SessionMode::new(SessionModeId::new("default"), "Default")
-            .description("All sensitive tools require approval"),
-        SessionMode::new(SessionModeId::new("accept_edit"), "Accept Edit")
-            .description("Allow filesystem edits"),
-        SessionMode::new(SessionModeId::new("auto"), "Auto Mode")
-            .description("LLM decides approval"),
-        SessionMode::new(SessionModeId::new("bypass"), "Bypass").description("Allow everything"),
-    ];
-    SessionModeState::new(SessionModeId::new(current_id), all_modes)
+    }
 }
 
-/// Build ACP `SessionConfigOption` list from config.
-///
-/// Per ACP spec, config options supersede the older Session Modes API.
 /// Returns mode, model, and thinking_effort in priority order (higher priority first).
 pub fn build_config_options(
     peri_config: &PeriConfig,
@@ -72,12 +53,7 @@ pub fn build_config_options(
     let mut options = Vec::with_capacity(3);
 
     // ── Mode (category: mode) ──
-    let current_mode_id = match current_mode {
-        PermissionMode::Default => "default",
-        PermissionMode::AcceptEdit => "accept_edit",
-        PermissionMode::AutoMode => "auto",
-        PermissionMode::Bypass => "bypass",
-    };
+    let current_mode_id = permission_mode_id(current_mode);
     let mode_options = vec![
         SessionConfigSelectOption::new(SessionConfigValueId::new("default"), "Default"),
         SessionConfigSelectOption::new(SessionConfigValueId::new("accept_edit"), "Accept Edit"),
@@ -153,4 +129,23 @@ pub fn build_config_options(
     );
 
     options
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_mode_selection_accepts_only_advertised_ids() {
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdit,
+            PermissionMode::AutoMode,
+            PermissionMode::Bypass,
+        ] {
+            assert_eq!(parse_permission_mode(permission_mode_id(mode)), Some(mode));
+        }
+        assert_eq!(parse_permission_mode(""), None);
+        assert_eq!(parse_permission_mode("unknown"), None);
+    }
 }

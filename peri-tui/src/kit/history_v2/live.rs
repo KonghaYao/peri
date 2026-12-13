@@ -148,7 +148,6 @@ pub(crate) fn is_transcript_update_tag(tag: Option<&str>) -> bool {
             "agent_message_chunk"
                 | "agent_thought_chunk"
                 | "user_message_chunk"
-                | "tool_call"
                 | "tool_call_update"
         )
     )

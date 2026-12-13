@@ -1,4 +1,4 @@
-//! History V2 `session/load` 首屏契约（设计 §6.1、§6.2）。
+//! History V2 `session/resume` 首屏契约（设计 §6.1、§6.2）。
 //!
 //! 扩展请求与结果都放在 `_meta["peri.history"]`。initial 只允许最新窗口；旧顶层
 //! `cursor`/`limit`/`loadGeneration`/`history` 混入时必须显式失败，不能回落到全量回放。

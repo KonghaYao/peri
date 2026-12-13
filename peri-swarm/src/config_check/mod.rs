@@ -277,7 +277,10 @@ fn inspect(
         CheckStatus::Ok,
         false,
         BIND_ENV,
-        format!("gateway bind is {}", config.bind_addr),
+        match mode {
+            CheckMode::Mini => format!("gateway bind is {}. Mini enables host files, plugins and local command execution for a single trusted operator", config.bind_addr),
+            CheckMode::Cluster => format!("gateway bind is {}", config.bind_addr),
+        },
     ));
     checks.push(CheckEntry::new(
         "config.store_engine",

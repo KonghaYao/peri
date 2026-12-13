@@ -182,7 +182,7 @@ async fn test_available_commands_update_mcp_callback_resend() {
     }
 }
 
-/// session/load 与 session/new 同构（决策 B 扩展）：同样预热 MCP skill
+/// session/resume 与 session/new 同构（决策 B 扩展）：同样预热 MCP skill
 /// 发现。pool 存在但无已连接 server（pending）时 prewarm 空跑不 panic、
 /// 广播正常发出；已连接 server 的发现行为由 middleware 层单测覆盖
 /// （`prewarm_discovery_triggers_idempotent_discovery`）。
@@ -204,7 +204,7 @@ async fn test_session_load_prewarms_mcp_discovery_smoke() {
     let pool = Arc::new(peri_middlewares::mcp::McpClientPool::new_pending());
     // 夹具补生产步骤：生产装配给每个池 spawn `run_initialize`
     // （`peri-acp/src/host/assemble.rs`），初始化收口即发布「零 server」的目录事实；
-    // 手工造的 pending 池没有这一代，session/load 的 workspace task scope 对账
+    // 手工造的 pending 池没有这一代，session/resume 的 workspace task scope 对账
     // （`wait_for_task_owner_catalog`）会一直等到超时。`mark_initialized` 正是生产
     // 「空配置」终态（`peri-middlewares/src/mcp/initialize.rs` 的空集合分支），
     // 池本身仍无任何已连接 server（本用例的 prewarm 空跑面不变）。
@@ -221,30 +221,28 @@ async fn test_session_load_prewarms_mcp_discovery_smoke() {
     let transport_dyn: Arc<dyn crate::transport::AcpTransport> = transport.clone();
 
     let result = crate::host::requests::handle_request(
-        "session/load",
-        &json!({ "sessionId": "s1", "cwd": tmp.path().to_str().unwrap() }),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"}, "sessionId": "s1", "cwd": tmp.path().to_str().unwrap() }),
         &cfg,
         &mut sessions,
         &transport_dyn,
     )
     .await
     .unwrap();
-    assert!(
-        result.get("modes").is_some(),
-        "session/load 应返回 modes/configOptions"
-    );
+    assert!(result.get("modes").is_none());
+    assert!(result["configOptions"].is_array());
     // prewarm 空跑路径（pending pool 无已连接 server）不 panic，广播正常发出
     assert!(
         transport.notifications().iter().any(|(m, p)| {
             m == "session/update" && p["update"]["sessionUpdate"] == "available_commands_update"
         }),
-        "session/load 应广播 available_commands_update"
+        "session/resume 应广播 available_commands_update"
     );
 }
 
 /// [回归测试] 冷启动加载同一 session 必须恢复创建时的 frozen prompt。
 ///
-/// 历史问题：`session/load` 只恢复消息，却重新扫描当前 CLAUDE.md/skills/date；
+/// 历史问题：`session/resume` 只恢复消息，却重新扫描当前 CLAUDE.md/skills/date；
 /// OpenAI/Cursor 因而在恢复后的首请求看到“新 system + 旧 history”，首轮重建
 /// cache prefix、后续轮才恢复命中。
 /// 核对点 8 覆盖缺口（P2-3）：`set_pending_caps` 带 `ui_commands` 明细 →

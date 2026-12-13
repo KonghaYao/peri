@@ -1,6 +1,10 @@
 //! Adapter-level tests: the v2 state machine, routing, protocol gating and
 //! configuration driven through an in-process fake transport.
 
+use agent_client_protocol_schema::v2::{
+    CreateElicitationRequest, CreateElicitationResponse, ElicitationAction, ElicitationFormMode,
+    ElicitationId, ElicitationSchema, ElicitationSessionScope, ElicitationUrlMode, SessionId,
+};
 use serde_json::json;
 
 use super::harness::{
@@ -119,6 +123,9 @@ async fn a_completion_from_an_ended_turn_cannot_publish_running() {
     });
     let peer = harness.fake().next_peer().await;
     assert_eq!(peer.method, "session/request_permission");
+    assert_eq!(peer.params["subject"]["type"], "tool_call");
+    assert_eq!(peer.params["subject"]["toolCall"]["toolCallId"], "call");
+    assert!(peer.params.get("toolCall").is_none());
     let update = harness.expect_out().await.update();
     assert_eq!(update["state"], "requires_action");
 
@@ -206,7 +213,10 @@ async fn metadata_pushed_while_resuming_precedes_the_reply() {
     assert_eq!(live["sessionUpdate"], "tool_call_update");
 
     harness
-        .respond(forwarded.id, Ok(json!({"sessionId": "A"})))
+        .respond(
+            forwarded.id,
+            Ok(json!({"sessionId": "A", "configOptions":config_options("default")})),
+        )
         .await;
     // v2 hands the client the state snapshot and the session metadata before the
     // resume reply, so it can route them without racing the response.
@@ -214,9 +224,6 @@ async fn metadata_pushed_while_resuming_precedes_the_reply() {
     let held = harness.expect_out().await.update();
     assert_eq!(held["sessionUpdate"], "session_info_update");
     assert_eq!(held["title"], "restored");
-    // The reply itself waits for the session's configuration snapshot, which v1
-    // resume does not return.
-    harness.fetch_config("A", config_options("default")).await;
     let (answered, result) = harness.expect_out().await.response();
     assert_eq!(answered, id);
     let result = result.expect("resume");
@@ -280,7 +287,7 @@ async fn replayed_chunks_get_a_replacement_boundary() {
         )
         .await;
     let forwarded = harness.expect_forwarded().await;
-    assert_eq!(forwarded.method, "session/load");
+    assert_eq!(forwarded.method, "session/resume");
     harness
         .send_update(
             "A",
@@ -306,16 +313,28 @@ async fn replayed_chunks_get_a_replacement_boundary() {
 }
 
 #[tokio::test]
-async fn preview_only_internal_methods_are_rejected_on_v1_connections() {
+async fn internal_and_obsolete_methods_are_rejected_even_with_extensions() {
     let mut harness = Harness::start();
-    harness.negotiate_v1().await;
+    harness
+        .negotiate_with(json!({"_meta":{"peri.extensions":true}}))
+        .await;
     for (offset, method) in [
         super::SESSION_LIST,
         super::INPUT,
         super::WITHDRAW,
         super::CANCEL,
         super::CLOSE,
-        super::CONFIG,
+        "_peri/stdio-v2/config",
+        "peri/mcp/apps/unrecognized",
+        "peri/mcp/open",
+        "peri/mcp/resource",
+        "peri/mcp/app",
+        "peri/mcp/invoke",
+        "peri/mcp/tools/call",
+        "session/load",
+        "session/set_mode",
+        "session/set_model",
+        "_peri/turn",
     ]
     .into_iter()
     .enumerate()
@@ -337,27 +356,83 @@ async fn a_v2_initialize_without_client_info_is_invalid_params() {
     let error = expect_error(&harness, id, -32602).await;
     assert!(error.message.contains("info"), "{error}");
     harness.expect_quiet().await;
+    harness.negotiate().await;
+    harness.open("retry").await;
 }
 
 #[tokio::test]
-async fn a_version_zero_initialize_keeps_the_v1_negotiation() {
+async fn failed_initialization_never_commits_peer_capabilities_and_can_be_retried() {
     let mut harness = Harness::start();
-    let id = RequestId::Number(2301);
+    for failure in [
+        Err(AcpError::new(-32603, "host failure")),
+        Ok(json!({"protocolVersion":1})),
+    ] {
+        let id = RequestId::Number(2340);
+        harness
+            .request(
+                id.clone(),
+                "initialize",
+                json!({
+                    "protocolVersion": 2, "info":{"name":"probe","version":"1"},
+                    "capabilities":{"_meta":{"peri.extensions":true},"elicitation":{"url":{}}}
+                }),
+            )
+            .await;
+        let forwarded = harness.expect_forwarded().await;
+        harness.respond(forwarded.id, failure).await;
+        expect_error(&harness, id.clone(), -32603).await;
+        harness
+            .request(id.clone(), "session/new", json!({"cwd":CWD}))
+            .await;
+        expect_error(&harness, id, -32600).await;
+        let err = harness
+            .v2()
+            .send_request("mcp/message", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32600);
+    }
+    harness.negotiate().await;
+    harness.open("retry").await;
+}
+
+#[tokio::test]
+async fn pre_handshake_traffic_and_old_handshakes_never_reach_the_host() {
+    let mut harness = Harness::start();
+    harness
+        .notification("session/cancel", json!({"sessionId":"A"}))
+        .await;
+    let id = RequestId::Number(2300);
     harness
         .request(
             id.clone(),
             "initialize",
-            json!({"protocolVersion": 0, "clientCapabilities": {}}),
+            json!({"protocolVersion":1, "clientCapabilities": {}}),
         )
         .await;
-    let forwarded = harness.expect_forwarded().await;
-    assert_eq!(forwarded.method, "initialize");
-    harness
-        .respond(forwarded.id, Ok(json!({"protocolVersion": 1})))
-        .await;
-    let (answered, result) = harness.expect_out().await.response();
-    assert_eq!(answered, id);
-    assert_eq!(result.expect("v1 reply")["protocolVersion"], 1);
+    let unsupported = expect_error(&harness, id, -32022).await;
+    assert_eq!(
+        unsupported.data,
+        Some(json!({"requested":1,"supported":[2]}))
+    );
+    for params in [
+        json!({}),
+        json!({"info":{"name":"probe","version":"1"}}),
+        json!({"protocolVersion":2, "info":{"name":"probe","version":"1"}, "clientInfo":{}}),
+        json!({"protocolVersion":2, "info":{"name":"probe","version":"1"}, "clientCapabilities":{}}),
+    ] {
+        let id = RequestId::Number(2301);
+        harness.request(id.clone(), "initialize", params).await;
+        expect_error(&harness, id, -32602).await;
+        let id = RequestId::Number(2302);
+        harness
+            .request(id.clone(), "session/new", json!({"cwd": CWD}))
+            .await;
+        expect_error(&harness, id, -32600).await;
+    }
+    harness.expect_quiet().await;
+    harness.negotiate().await;
+    harness.open("ok").await;
 }
 
 #[tokio::test]
@@ -415,7 +490,11 @@ async fn elicitation_is_gated_on_the_client_form_capability() {
         .await;
     expect_error(&harness, repeat, -32603).await;
 
-    let params = json!({"sessionId": "A", "mode": "form", "message": "pick one"});
+    let scope = ElicitationSessionScope::new(SessionId::new("A"));
+    let params = json!(CreateElicitationRequest::new(
+        ElicitationFormMode::new(scope, ElicitationSchema::new()),
+        "pick one"
+    ));
     let error = harness
         .v2()
         .send_request("elicitation/create", params.clone())
@@ -432,6 +511,8 @@ async fn elicitation_is_gated_on_the_client_form_capability() {
     declared
         .negotiate_with(json!({"elicitation": {"form": {}}}))
         .await;
+    declared.open("A").await;
+    begin_turn(&declared, "A").await;
     let request = {
         let v2 = declared.v2();
         tokio::spawn(async move { v2.send_request("elicitation/create", params).await })
@@ -439,8 +520,13 @@ async fn elicitation_is_gated_on_the_client_form_capability() {
     let peer = declared.fake().next_peer().await;
     assert_eq!(peer.method, "elicitation/create");
     assert_eq!(peer.params["mode"], "form");
-    peer.respond(Ok(json!({"action": {"action": "accept", "content": {}}})));
-    assert!(request.await.expect("task").is_ok());
+    assert!(peer.params["requestedSchema"].is_object());
+    expect_state(&declared, "A", "requires_action").await;
+    peer.respond(Ok(json!({"action":"accept","content":{}})));
+    let answer = request.await.expect("task").unwrap();
+    let reply: CreateElicitationResponse = serde_json::from_value(answer).unwrap();
+    assert!(matches!(reply.action, ElicitationAction::Accept(_)));
+    expect_state(&declared, "A", "running").await;
 
     // Permission requests are baseline and never gated.
     let mut plain = Harness::start();
@@ -458,6 +544,46 @@ async fn elicitation_is_gated_on_the_client_form_capability() {
 }
 
 #[tokio::test]
+async fn url_elicitation_requires_its_own_capability_and_blocks_its_turn() {
+    let scope = ElicitationSessionScope::new(SessionId::new("A"));
+    let params = json!(CreateElicitationRequest::new(
+        ElicitationUrlMode::new(scope, ElicitationId::new("e"), "https://example.org/login"),
+        "Sign in"
+    ));
+    let mut forms = Harness::start();
+    forms
+        .negotiate_with(json!({"elicitation":{"form":{}}}))
+        .await;
+    forms.open("A").await;
+    let error = forms
+        .v2()
+        .send_request("elicitation/create", params.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), -32601);
+    assert_eq!(forms.fake().peer_count().await, 0);
+
+    let mut urls = Harness::start();
+    urls.negotiate_with(json!({"elicitation":{"url":{}}})).await;
+    urls.open("A").await;
+    begin_turn(&urls, "A").await;
+    let v2 = urls.v2();
+    let request = tokio::spawn(async move { v2.send_request("elicitation/create", params).await });
+    let peer = urls.fake().next_peer().await;
+    assert_eq!(peer.params["mode"], "url");
+    assert_eq!(peer.params["elicitationId"], "e");
+    expect_state(&urls, "A", "requires_action").await;
+    peer.respond(Ok(json!(CreateElicitationResponse::new(
+        ElicitationAction::Decline
+    ))));
+    assert_eq!(
+        request.await.expect("task").unwrap(),
+        json!({"action":"decline"})
+    );
+    expect_state(&urls, "A", "running").await;
+}
+
+#[tokio::test]
 async fn a_keyed_retry_of_an_inserted_prompt_reuses_the_persisted_identity() {
     let mut harness = Harness::start();
     harness.negotiate().await;
@@ -467,6 +593,11 @@ async fn a_keyed_retry_of_an_inserted_prompt_reuses_the_persisted_identity() {
     let (request, forwarded) = harness
         .send_prompt_with("A", "same input", Some("key"))
         .await;
+    assert!(forwarded.params.get("prompt").is_none());
+    assert_eq!(
+        forwarded.params["message"]["content"],
+        json!([{"type":"text","text":"same input"}])
+    );
     let input = forwarded.params["inputId"]
         .as_str()
         .expect("input id")
@@ -606,7 +737,6 @@ async fn a_new_session_reports_its_config_options_in_the_v2_shape() {
             forwarded.id,
             Ok(json!({
                 "sessionId": "A",
-                "modes": {"currentModeId": "default"},
                 "configOptions": config_options("default"),
                 "_meta": {"peri.identity": "opaque"}
             })),
@@ -627,7 +757,7 @@ async fn a_new_session_reports_its_config_options_in_the_v2_shape() {
 }
 
 #[tokio::test]
-async fn set_config_option_round_trips_through_the_v1_request_shape() {
+async fn set_config_option_keeps_the_v2_request_shape() {
     let mut harness = Harness::start();
     harness.negotiate().await;
     harness
@@ -646,7 +776,7 @@ async fn set_config_option_round_trips_through_the_v1_request_shape() {
     assert_eq!(forwarded.method, "session/set_config_option");
     assert_eq!(
         forwarded.params,
-        json!({"sessionId": "A", "configId": "mode", "value": "bypass"})
+        json!({"sessionId": "A", "configId": "mode", "type":"id", "value": "bypass"})
     );
     // The host pushes the new list and returns it in the reply; both reach the
     // client with the v2 identity field.

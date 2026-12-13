@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::atoms::{CONTEXT_USAGE, ContextUsage, RENDER_HEARTBEAT};
 
-/// 从 `session/load` 响应读取服务端已保存的占用快照。
+/// 从 `session/resume` 响应读取服务端已保存的占用快照。
 ///
 /// 旧服务端没有该字段，按未知处理（缺失即未知）。
 pub(crate) fn from_load_response(response: &Value) -> ContextUsage {

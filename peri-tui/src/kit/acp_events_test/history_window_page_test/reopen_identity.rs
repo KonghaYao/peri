@@ -611,7 +611,7 @@ fn same_identity_open_retry_does_not_duplicate_tool_cards() {
         sub_items: vec![WindowSubItem {
             position: 0,
             update: serde_json::json!({
-                "sessionUpdate": "tool_call",
+                "sessionUpdate": "tool_call_update",
                 "toolCallId": "tool-live",
                 "title": "Read",
                 "rawInput": { "file_path": "/tmp/x" },
@@ -772,7 +772,7 @@ fn same_identity_open_keeps_page_text_around_adopted_tool_card() {
             WindowSubItem {
                 position: 1,
                 update: serde_json::json!({
-                    "sessionUpdate": "tool_call",
+                    "sessionUpdate": "tool_call_update",
                     "toolCallId": "tool-mixed",
                     "title": "Read",
                     "rawInput": { "file_path": "/tmp/x" },

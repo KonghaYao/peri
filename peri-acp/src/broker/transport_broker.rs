@@ -1,16 +1,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1::{
-    PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields,
-};
-use agent_client_protocol_schema::v1::{
+use agent_client_protocol_schema::v2::{
     CreateElicitationRequest, CreateElicitationResponse, ElicitationAction,
     ElicitationContentValue, ElicitationFormMode, ElicitationId, ElicitationPropertySchema,
     ElicitationSchema, ElicitationSessionScope, ElicitationUrlMode, EnumOption,
-    MultiSelectPropertySchema, StringPropertySchema,
+    MultiSelectPropertySchema, PermissionOption, PermissionOptionKind, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, RequestPermissionSubject,
+    SelectedPermissionOutcome, SessionId, StringPropertySchema, ToolCallStatus, ToolCallUpdate,
 };
 use async_trait::async_trait;
 use peri_acp_types::interaction::{
@@ -165,21 +162,23 @@ impl AcpTransportBroker {
         let mut decisions = Vec::with_capacity(items.len());
 
         for item in &items {
-            let tool_update = ToolCallUpdate::new(
-                item.tool_call_id.clone(),
-                ToolCallUpdateFields::new()
-                    .title(item.tool_name.clone())
-                    .status(ToolCallStatus::Pending)
-                    .raw_input(item.tool_input.clone()),
-            );
+            let tool_update = ToolCallUpdate::new(item.tool_call_id.clone())
+                .name(item.tool_name.clone())
+                .title(item.tool_name.clone())
+                .status(ToolCallStatus::Pending)
+                .raw_input(item.tool_input.clone());
 
             let options = vec![
                 PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce),
                 PermissionOption::new("reject_once", "Reject", PermissionOptionKind::RejectOnce),
             ];
 
-            let request =
-                RequestPermissionRequest::new(self.session_id.clone(), tool_update, options);
+            let request = RequestPermissionRequest::new(
+                self.session_id.clone(),
+                item.tool_name.clone(),
+                options,
+            )
+            .subject(RequestPermissionSubject::from(tool_update));
             let mut params = serde_json::to_value(&request).unwrap_or_default();
             // Binding identity travels with the request (non-MCP approvals omit
             // it). A gateway that scopes approvals by declared MCP server must
@@ -266,7 +265,7 @@ impl AcpTransportBroker {
                     }
                 };
                 (
-                    agent_client_protocol_schema::v1::ElicitationMode::Form(
+                    agent_client_protocol_schema::v2::ElicitationMode::Form(
                         ElicitationFormMode::new(
                             ElicitationSessionScope::new(self.session_id.clone()),
                             schema,
@@ -286,7 +285,7 @@ impl AcpTransportBroker {
                 // 本地生成，确保同一 ACP 连接内唯一。
                 let elicitation_id = uuid::Uuid::now_v7().to_string();
                 (
-                    agent_client_protocol_schema::v1::ElicitationMode::Url(
+                    agent_client_protocol_schema::v2::ElicitationMode::Url(
                         ElicitationUrlMode::new(
                             ElicitationSessionScope::new(self.session_id.clone()),
                             ElicitationId::new(elicitation_id),
@@ -532,7 +531,7 @@ fn map_permission_response(resp: RequestPermissionResponse) -> ApprovalDecision 
         RequestPermissionOutcome::Selected(selected) => {
             let SelectedPermissionOutcome { option_id, .. } = selected;
             match option_id.0.as_ref() {
-                "allow_once" | "allow_always" => ApprovalDecision::Approve { source: None },
+                "allow_once" => ApprovalDecision::Approve { source: None },
                 _ => ApprovalDecision::Reject {
                     reason: format!("User selected {option_id}"),
                     source: None,

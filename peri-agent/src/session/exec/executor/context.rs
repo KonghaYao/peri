@@ -260,7 +260,7 @@ pub struct SessionContext {
     pub session_start_source: Option<String>,
 
     /// 本轮 prompt RPC 的 requestId（TUI 提交时生成、随 `session/prompt`
-    /// params 传入）。turn 结束（push_done → `peri/agent_event_done`）时透传
+    /// params 传入）。turn 结束（push_done → `session/update state_update idle`）时透传
     /// 回带，供 TUI 侧 stale `TurnInterrupted` 的 request_id 配对判定
     /// （Issue 2026-08-05）。缺失时由 `ExecutionNotifications::from_params`
     /// 生成 uuid；Immediate 命令经 `InterceptRequest` 继承该 id 并在命令
@@ -290,7 +290,7 @@ pub struct SessionContext {
 /// Separated from session-level fields to clarify lifecycle: these values are
 /// specific to a single prompt invocation and are not reused across turns.
 pub struct TurnInput {
-    /// 事件出口（TUI 用 TransportEventSink，stdio 用 StdioEventSink）。
+    /// 事件出口（TUI 与 stdio 共用 TransportEventSink）。
     pub event_sink: Arc<dyn peri_acp_types::event::EventSink>,
     /// 用户本轮输入。
     pub content: MessageContent,

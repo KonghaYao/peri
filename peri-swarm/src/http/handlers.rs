@@ -302,7 +302,7 @@ pub async fn submit_event(
     let submission = match request::resolve_event(&logical_id, body, &headers)? {
         request::SubmitEvent::Input(submission) => submission,
         request::SubmitEvent::Approval(answer) => {
-            // The answer goes back to the still-suspended `session/prompt`; it
+            // The answer goes back to the still-suspended `_peri/turn`; it
             // never creates or queues a turn.
             let receipt = state
                 .service()

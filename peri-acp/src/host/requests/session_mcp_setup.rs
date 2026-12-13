@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1::McpServer;
+use agent_client_protocol_schema::v2::McpServer;
 use peri_acp_types::mcp_tool_policy::ToolAllowlist;
 use peri_acp_types::plugin::{ConfigSource, McpServerConfig};
 use serde_json::{Map, Value};
@@ -84,7 +84,8 @@ fn allowed_tools_from_meta(
 pub(super) fn session_mcp_servers(
     params: &Value,
 ) -> Result<HashMap<String, McpServerConfig>, AcpError> {
-    let Some(entries) = params.get("mcpServers") else {
+    // ACP v2 applies DefaultOnNull to mcpServers on both new and resume.
+    let Some(entries) = params.get("mcpServers").filter(|value| !value.is_null()) else {
         return Ok(HashMap::new());
     };
     let entries = entries
@@ -309,6 +310,26 @@ mod acp_setup_tests {
                 servers["workspace"].workspace_path.is_none(),
                 "hint {hint} must fall back to the session cwd"
             );
+        }
+    }
+
+    #[test]
+    fn stdio_declaration_requires_a_transport_type() {
+        let error = session_mcp_servers(&serde_json::json!({"mcpServers": [
+            {"name":"local", "command":"/bin/echo", "args": [], "env":[]}
+        ]}))
+        .unwrap_err();
+        assert_eq!(error.code, -32602);
+    }
+
+    #[test]
+    fn omitted_null_and_empty_mcp_servers_declare_no_servers() {
+        for params in [
+            serde_json::json!({}),
+            serde_json::json!({"mcpServers": null}),
+            serde_json::json!({"mcpServers": []}),
+        ] {
+            assert!(session_mcp_servers(&params).unwrap().is_empty());
         }
     }
 

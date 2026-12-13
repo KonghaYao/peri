@@ -9,7 +9,7 @@
     "get-time": "bunx tsx server.ts",
     "get-time:stdio": "bunx tsx stdio-server.ts",
     "check": "npm run build && bunx tsx check.ts",
-    "check:peri": "npm run build && bunx tsx check-peri.ts",
+    "check:peri": "npm run build && node --import tsx check-peri.ts",
     "typecheck": "bunx tsc --noEmit",
     "build": "INPUT=mcp-app.html bunx vite build"
   },

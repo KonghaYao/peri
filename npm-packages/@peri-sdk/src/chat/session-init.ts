@@ -19,6 +19,7 @@ function copyMcpServer(server: AcpMcpServer): AcpMcpServer {
             ...(server.env === undefined ? {} : { env: { ...server.env } }),
         };
     }
+    if (server.type !== "acp") throw new TypeError("Expected an explicit ACP v2 MCP server type");
     // `server` 可能是调用方持有的实例或工厂，不可克隆；只复制描述对象本身。
     return {
         type: "acp",

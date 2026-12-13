@@ -1,10 +1,13 @@
 //! Deployment configuration and session-store resolution for the ACP host.
 
 use super::*;
+use crate::actor::DeploymentCapabilityProfile;
 
 /// Configuration of the in-process runtime.
 #[derive(Clone)]
 pub struct ActorServiceConfig {
+    /// Immutable deployment policy shared by creation and reattachment.
+    pub capability_profile: DeploymentCapabilityProfile,
     /// Trusted settings document (tests / SDK). `None` loads the layered
     /// configuration from `cwd`; either way credentials come from the
     /// deployment configuration, never from a request.
@@ -36,6 +39,7 @@ impl std::fmt::Debug for ActorServiceConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ActorServiceConfig")
+            .field("capability_profile", &self.capability_profile)
             .field(
                 "settings_json",
                 &self.settings_json.as_ref().map(|_| "<redacted>"),
@@ -48,9 +52,15 @@ impl std::fmt::Debug for ActorServiceConfig {
     }
 }
 
-impl Default for ActorServiceConfig {
-    fn default() -> Self {
+impl ActorServiceConfig {
+    /// Explicitly request the restricted deployment without any optional sources.
+    pub fn cluster_closed() -> Self {
+        Self::new(DeploymentCapabilityProfile::ClusterClosed)
+    }
+
+    pub fn new(capability_profile: DeploymentCapabilityProfile) -> Self {
         Self {
+            capability_profile,
             settings_json: None,
             session_store_path: None,
             session_store: None,
@@ -92,7 +102,7 @@ mod tests {
         let cfg = ActorServiceConfig {
             settings_json: Some("credential-marker".to_owned()),
             session_store_path: Some(PathBuf::from("/workspace/secret-marker")),
-            ..ActorServiceConfig::default()
+            ..ActorServiceConfig::cluster_closed()
         };
         assert!(!format!("{cfg:?}").contains("marker"));
     }

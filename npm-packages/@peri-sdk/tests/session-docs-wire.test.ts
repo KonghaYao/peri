@@ -12,7 +12,7 @@ function unstable(event: string, data: Record<string, unknown>): JsonRpcNotifica
 function agentEvent(type: string, value: Record<string, unknown>): JsonRpcNotification {
   return {
     jsonrpc: "2.0", method: "peri/agent_event",
-    params: { sessionId: "s1", event_json: JSON.stringify({ type, value }) },
+    params: { sessionId: "s1", event: { type, value } },
   };
 }
 
@@ -114,9 +114,9 @@ describe("Peri ACP wire aggregation", () => {
   test("plan preserves ACP activeForm and usage preserves token metadata", () => {
     const docs = new ChatDocument();
     docs.accept(update("user_message_chunk", { content: { type: "text", text: "Implement it" } }));
-    docs.accept(update("plan", { entries: [
+    docs.accept(update("plan_update", { plan: { planId: "session-plan", type: "items", entries: [
       { content: "Run checks", priority: "medium", status: "in_progress", _meta: { activeForm: "Running checks" } },
-    ] }));
+    ] } }));
     expect(session(docs).get("plan")).toEqual([
       { content: "Run checks", status: "in_progress", activeForm: "Running checks" },
     ]);
@@ -137,13 +137,15 @@ describe("Peri ACP wire aggregation", () => {
   test("configuration state follows load response and live config option updates", () => {
     const docs = new ChatDocument();
     docs.seedConfig({
-      modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] },
-      configOptions: [{ id: "model", name: "Model", type: "select", category: "model", currentValue: "fast", options: [{ value: "fast", name: "Fast" }] }],
+      configOptions: [
+        { configId: "model", name: "Model", type: "select", category: "model", currentValue: "fast", options: [{ value: "fast", name: "Fast" }] },
+        { configId: "mode", name: "Mode", type: "select", category: "mode", currentValue: "default", options: [{ value: "default", name: "Default" }] },
+      ],
     });
     expect((session(docs).get("configOptions") as Array<Record<string, unknown>>)[0]?.currentValue).toBe("fast");
     expect((session(docs).get("modeState") as Record<string, unknown>).currentModeId).toBe("default");
     docs.accept(update("config_option_update", { configOptions: [
-      { id: "model", name: "Model", type: "select", currentValue: "quality", options: [{ value: "quality", name: "Quality" }] },
+      { configId: "model", name: "Model", type: "select", currentValue: "quality", options: [{ value: "quality", name: "Quality" }] },
     ] }));
     expect((session(docs).get("configOptions") as Array<Record<string, unknown>>)[0]?.currentValue).toBe("quality");
   });
@@ -151,10 +153,10 @@ describe("Peri ACP wire aggregation", () => {
   test("plans retain the turn that produced them", () => {
     const docs = new ChatDocument();
     docs.accept(update("user_message_chunk", { content: { type: "text", text: "First" } }));
-    docs.accept(update("plan", { entries: [{ content: "Build", status: "in_progress" }] }));
+    docs.accept(update("plan_update", { plan: { planId: "session-plan", type: "items", entries: [{ content: "Build", status: "in_progress" }] } }));
     const firstTurn = session(docs).get("activeTurnId") as string;
     docs.accept(update("user_message_chunk", { content: { type: "text", text: "Second" } }));
-    docs.accept(update("plan", { entries: [{ content: "Test", status: "in_progress" }] }));
+    docs.accept(update("plan_update", { plan: { planId: "session-plan", type: "items", entries: [{ content: "Test", status: "in_progress" }] } }));
     const plans = docs.session.getMap("root").get("plansByTurn") as Y.Map<unknown>;
     expect(plans.get(firstTurn)).toEqual([{ content: "Build", status: "in_progress" }]);
     expect(plans.get(session(docs).get("activeTurnId") as string)).toEqual([{ content: "Test", status: "in_progress" }]);
@@ -163,7 +165,8 @@ describe("Peri ACP wire aggregation", () => {
   test("available command input hint follows the ACP object shape", () => {
     const docs = new ChatDocument();
     docs.accept(update("available_commands_update", { availableCommands: [
-      { name: "review", description: "Review code", input: { hint: "path" } },
+      { type: "command", name: "review", description: "Review code", input: { type: "text", hint: "path" } },
+      { name: "missing-type", description: "Ignored" },
     ] }));
     expect(session(docs).get("availableCommands")).toEqual([
       { name: "review", description: "Review code", input: { hint: "path" } },

@@ -51,15 +51,6 @@ pub(super) fn resume_session(connection: &mut Connection, id: RequestId, params:
         Some(cursor) if cursor.get("type").and_then(Value::as_str) == Some("start") => true,
         _ => return Routed::Answered(Err(errors::invalid_params("Unsupported replay cursor"))),
     };
-    // The adapter can hold live updates until the reply and report the current
-    // foreground state, but the shared host still refuses `session/load` while
-    // this session's turn holds the per-session prompt lock. The v2 client sees
-    // a stable busy server error with `reason = "session_busy"` and should retry after
-    // `idle`; replay during an active turn is not supported end to end today.
-    let mut forwarded = params.clone();
-    if let Some(object) = forwarded.as_object_mut() {
-        object.remove("replayFrom");
-    }
     let owner = match connection.slots.get_mut(&session_id) {
         Some(slot) => {
             slot.setup += 1;
@@ -88,13 +79,8 @@ pub(super) fn resume_session(connection: &mut Connection, id: RequestId, params:
     );
     Routed::Forward {
         id,
-        method: if replay {
-            "session/load"
-        } else {
-            "session/resume"
-        }
-        .into(),
-        params: forwarded,
+        method: "session/resume".into(),
+        params: params.clone(),
     }
 }
 
@@ -182,7 +168,7 @@ pub(super) fn prompt(connection: &mut Connection, id: RequestId, params: &Value)
             return Routed::Answered(Err(errors::session_not_found(&session_id)));
         };
         slot.prompts
-            .admit(&session_id, key, blocks.clone(), id.clone())
+            .admit(&session_id, key, blocks.echo, id.clone())
     };
     match admission {
         Ok(super::prompts::Admission::Submit(input)) => {
@@ -193,30 +179,12 @@ pub(super) fn prompt(connection: &mut Connection, id: RequestId, params: &Value)
             Routed::Forward {
                 id: internal_id,
                 method: INPUT.into(),
-                params: json!({"sessionId": session_id, "inputId": input, "prompt": blocks}),
+                params: json!({"sessionId": session_id, "inputId": input, "message":{"content":blocks.content}}),
             }
         }
         Ok(super::prompts::Admission::Pending) => Routed::Parked,
         Err(error) => Routed::Answered(Err(error)),
     }
-}
-
-/// Project a v1 lifecycle result into its v2 shape.
-///
-/// v2 replaced the mode/model surfaces with `configOptions`, so the legacy
-/// `modes`/`models` blocks and the v1 `_meta` never reach the client; the option
-/// list itself is kept with the v2 identity field (`session/load` and
-/// `session/new` already return it).
-pub(super) fn lifecycle_result(method: &str, mut result: Value) -> Value {
-    if method == "session/new" || method == "session/resume" {
-        if let Some(object) = result.as_object_mut() {
-            for key in ["modes", "models"] {
-                object.remove(key);
-            }
-            super::config::project_options(object);
-        }
-    }
-    result
 }
 
 #[cfg(test)]

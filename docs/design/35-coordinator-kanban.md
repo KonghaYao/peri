@@ -222,7 +222,7 @@ task 依赖只允许同一 goal 内。跨 goal 顺序由 coordinator 用优先�
 
 1. `coordinator-v1` 是**新会话是否激活**的冻结开关：开启且 kanban 能力未被关闭集（显式关闭、workspace 依赖关闭、`McpMiddleware=false`、`builtin_mcp=false`、远端/Vault/bare）关闭时，会话发布即激活；关闭时不激活。
 2. 模式不是命令，不进入模型；模型没有切换工具。
-3. 模式是会话内状态，不持久化；新进程或冷恢复按会话冻结的 flag 重新激活。同一宿主内的 warm `session/load`/attach 保留当前值，并重新向 TUI 发送一次当前模式，避免 footer 与宿主状态不一致。
+3. 模式是会话内状态，不持久化；新进程或冷恢复按会话冻结的 flag 重新激活。同一宿主内的 warm `session/resume`/attach 保留当前值，并重新向 TUI 发送一次当前模式，避免 footer 与宿主状态不一致。
 4. 会话发布后立即生效；宿主在 `session/new`、fork、load、resume 发布后发送 `CoordinatorMode` 事件，TUI 据此切换 footer 与状态栏标签。
 5. 进入模式不修改现有会话 Goal；Goal 仍是会话执行意图，kanban goal 是工作区调度目标。
 6. 不提供 slash 命令；beta 关闭时没有可显式启用的入口。

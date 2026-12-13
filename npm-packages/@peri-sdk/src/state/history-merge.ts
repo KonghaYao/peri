@@ -126,9 +126,9 @@ export class HistoryMerge {
             const content = object(update.content);
             return typeof content?.text === "string" && content.text.length > 0;
         }
-        if (kind === "tool_call" || kind === "tool_call_update") {
+        if (kind === "tool_call_update") {
             const sourceAgentId = string(object(object(update._meta)?.peri)?.sourceAgentId);
-            return !sourceAgentId && !!(string(update.toolCallId) ?? string(update.id));
+            return !sourceAgentId && !!(string(update.toolCallId));
         }
         return false;
     }
@@ -144,7 +144,7 @@ export class HistoryMerge {
             if (kind === "user_message_chunk" || kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
                 return true;
             }
-            const id = string(sub.update.toolCallId) ?? string(sub.update.id);
+            const id = string(sub.update.toolCallId);
             if (!id) continue;
             const tool = this.docs.tools().get(id);
             if (!tool) return true;
@@ -309,7 +309,7 @@ export class HistoryMerge {
     /** 工具块：按调用实例身份合并；终态不可回退（与实时路径同一规则）。 */
     private mergeTool(entry: Y.Map<unknown> | null, sub: HistorySubItem): boolean {
         const update = sub.update;
-        const id = string(update.toolCallId) ?? string(update.id);
+        const id = string(update.toolCallId);
         if (!id) return false;
         const name = string(update.title) ?? string(update.name);
         const status = historyToolStatus(string(update.status));
@@ -419,7 +419,7 @@ export class HistoryMerge {
 /** wire 状态 → 历史投影状态：没有结果的工具不是「正在运行」，而是「结果未加载」。 */
 function historyToolStatus(raw: string | null): string {
     if (raw === "completed") return "completed";
-    if (raw === "failed" || raw === "error") return "error";
+    if (raw === "failed") return "error";
     if (raw === "cancelled") return "cancelled";
     return AWAITING_RESULT_STATUS;
 }

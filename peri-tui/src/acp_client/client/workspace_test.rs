@@ -39,7 +39,7 @@ async fn legacy_history_context_without_binding_can_restore_saved_directory() {
     let mut legacy = context("/saved/project");
     legacy["binding"] = Value::Null;
     server.send_response(id, Ok(legacy)).await.expect("legacy history context without binding can restore saved directory: fixture task and request must complete successfully");
-    let (id, params) = request(&server, "session/load").await;
+    let (id, params) = request(&server, "session/resume").await;
     assert_eq!(params["cwd"], "/saved/project");
     server.send_response(id, Ok(json!({}))).await.expect("legacy history context without binding can restore saved directory: fixture task and request must complete successfully");
     assert_eq!(load.await.expect("legacy history context without binding can restore saved directory: the fixture operation must finish without an inner failure").expect("legacy history context without binding can restore saved directory: the fixture operation must finish without an inner failure"), "legacy");
@@ -108,7 +108,7 @@ async fn resume_uses_saved_execution_directory_and_commits_it_after_load() {
     let (id, params) = request(&server, "session/close").await;
     assert_eq!(params["sessionId"], "old");
     server.send_response(id, Ok(json!({}))).await.expect("resume uses saved execution directory and commits it after load: fixture task and request must complete successfully");
-    let (id, params) = request(&server, "session/load").await;
+    let (id, params) = request(&server, "session/resume").await;
     assert_eq!(params["cwd"], "/worktrees/feature/src");
     assert_eq!(client.current_execution_cwd(), None);
     server.send_response(id, Ok(json!({}))).await.expect("resume uses saved execution directory and commits it after load: fixture task and request must complete successfully");
@@ -135,7 +135,7 @@ async fn failed_startup_load_leaves_no_session_and_does_not_create_a_new_one() {
         .send_response(id, Ok(context("/worktrees/feature/src")))
         .await
         .expect("failed startup load leaves no session and does not create a new one: fixture task and request must complete successfully");
-    let (id, _) = request(&server, "session/load").await;
+    let (id, _) = request(&server, "session/resume").await;
     server
         .send_response(
             id,
@@ -160,7 +160,7 @@ async fn failed_startup_load_leaves_no_session_and_does_not_create_a_new_one() {
         .send_response(id, Ok(context("/worktrees/feature/src")))
         .await
         .expect("failed startup load leaves no session and does not create a new one: fixture task and request must complete successfully");
-    let (id, _) = request(&server, "session/load").await;
+    let (id, _) = request(&server, "session/resume").await;
     server
         .send_response(
             id,
@@ -275,7 +275,7 @@ async fn failed_input_initialization_closes_loaded_session_and_blocks_prompt() {
         .send_response(id, Ok(context("/worktrees/feature/src")))
         .await
         .expect("failed input initialization closes loaded session and blocks prompt: fixture task and request must complete successfully");
-    let (id, _) = request(&server, "session/load").await;
+    let (id, _) = request(&server, "session/resume").await;
     server.send_response(id, Ok(json!({}))).await.expect("failed input initialization closes loaded session and blocks prompt: fixture task and request must complete successfully");
     let (id, _) = request(&server, "session/input/snapshot").await;
     server
@@ -310,10 +310,10 @@ async fn permission_changes_address_active_session_not_startup_shared_mode() {
     client.lifecycle.force_stable("worktree-session", false);
     let changer = client.clone();
     let change = tokio::spawn(async move { changer.set_mode("accept-edit").await });
-    let (id, params) = request(&server, "session/set_mode").await;
+    let (id, params) = request(&server, "session/set_config_option").await;
     assert_eq!(
         params,
-        json!({"sessionId":"worktree-session","modeId":"accept_edit"})
+        json!({"sessionId":"worktree-session","type":"id", "configId":"mode", "value":"accept_edit"})
     );
     server.send_response(id, Ok(json!({}))).await.expect("permission changes address active session not startup shared mode: fixture task and request must complete successfully");
     change.await.expect("permission changes address active session not startup shared mode: fixture task and request must complete successfully").expect("permission changes address active session not startup shared mode: fixture task and request must complete successfully");
@@ -344,7 +344,7 @@ async fn model_changes_use_host_supported_session_config_rpc() {
     let (id, params) = request(&server, "session/set_config_option").await;
     assert_eq!(
         params,
-        json!({"sessionId":"feature-session", "configId":"model", "value":"strong"})
+        json!({"sessionId":"feature-session", "type":"id", "configId":"model", "value":"strong"})
     );
     server.send_response(id, Ok(json!({}))).await.expect("model changes use host supported session config rpc: fixture task and request must complete successfully");
     task.await.expect("model changes use host supported session config rpc: fixture task and request must complete successfully").expect("model changes use host supported session config rpc: fixture task and request must complete successfully");
@@ -357,10 +357,10 @@ async fn permission_labels_translate_to_acp_mode_identifiers() {
     for (label, wire) in [("accept-edit", "accept_edit"), ("auto-mode", "auto")] {
         let change = client.clone();
         let task = tokio::spawn(async move { change.set_mode(label).await });
-        let (id, params) = request(&server, "session/set_mode").await;
+        let (id, params) = request(&server, "session/set_config_option").await;
         assert_eq!(
             params,
-            json!({"sessionId":"feature-session", "modeId":wire})
+            json!({"sessionId":"feature-session", "type":"id", "configId":"mode", "value":wire})
         );
         server.send_response(id, Ok(json!({}))).await.expect("permission labels translate to acp mode identifiers: fixture task and request must complete successfully");
         task.await.expect("permission labels translate to acp mode identifiers: fixture task and request must complete successfully").expect("permission labels translate to acp mode identifiers: fixture task and request must complete successfully");
@@ -384,7 +384,7 @@ async fn cancelled_load_clears_the_target_published_for_replay() {
         .send_response(id, Ok(context("/worktrees/feature/src")))
         .await
         .expect("cancelled load clears the target published for replay: fixture task and request must complete successfully");
-    let (_id, _) = request(&server, "session/load").await;
+    let (_id, _) = request(&server, "session/resume").await;
     assert_eq!(&*ACTIVE_SESSION_ID.state().read(), "target");
     load.abort();
     assert!(load.await.expect_err("cancelled load clears the target published for replay: the invalid fixture must be rejected").is_cancelled());

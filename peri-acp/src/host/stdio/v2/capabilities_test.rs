@@ -1,4 +1,4 @@
-use super::{initialize_response, ClientCapabilities};
+use super::ClientCapabilities;
 use serde_json::json;
 
 #[test]
@@ -8,15 +8,17 @@ fn elicitation_modes_require_an_explicit_declaration() {
     }));
     assert!(form.elicitation_form);
     assert!(!form.elicitation_url);
-    assert!(form.supports_form_elicitation());
+    assert!(form.supports_peer("elicitation/create", &json!({"mode":"form"})));
+    assert!(!form.supports_peer("elicitation/create", &json!({})));
 
     let url = ClientCapabilities::capture(&json!({
         "capabilities": {"elicitation": {"url": {}}}
     }));
     assert!(!url.elicitation_form);
     assert!(url.elicitation_url);
+    assert!(url.supports_peer("elicitation/create", &json!({"mode":"url"})));
     assert!(
-        !url.supports_form_elicitation(),
+        !url.supports_peer("elicitation/create", &json!({"mode":"form"})),
         "url-only clients cannot answer form elicitations"
     );
 
@@ -38,19 +40,50 @@ fn elicitation_modes_require_an_explicit_declaration() {
 }
 
 #[test]
-fn initialize_response_advertises_only_what_the_preview_honours() {
-    let response = initialize_response();
-    assert_eq!(response["protocolVersion"], 2);
-    assert_eq!(response["info"]["name"], "peri");
-    let session = &response["capabilities"]["session"];
-    assert_eq!(session["prompt"]["image"], json!({}));
-    assert_eq!(session["mcp"]["stdio"], json!({}));
-    assert_eq!(session["mcp"]["http"], json!({}));
-    assert_eq!(session["delete"], json!({}), "S1 lands session/delete");
-    // Not advertised: auth, extra roots, system prompts, config controls.
-    assert!(response.get("authMethods").is_none());
-    assert!(session.get("additionalDirectories").is_none());
-    assert!(session.get("systemPrompt").is_none());
-    assert!(session.get("configOptions").is_none());
-    assert!(response["capabilities"].get("_meta").is_none());
+fn stdio_advertises_the_intersection_of_declared_and_supported_methods() {
+    for requested in [false, true] {
+        for echoed in [false, true] {
+            let mut client = ClientCapabilities::capture(&json!({
+                "capabilities":{"_meta":{"peri.extensions":requested}}
+            }));
+            let mut response =
+                crate::dispatch::build_initialize_response(&Default::default(), None);
+            response["capabilities"]["_meta"]["peri.extensions"] = json!(echoed);
+            client.negotiate(&mut response);
+            assert_eq!(client.extensions, requested && echoed);
+            let session = &response["capabilities"]["session"];
+            assert!(session.get("fork").is_none());
+            assert_eq!(session["mcp"]["acp"].is_object(), client.extensions);
+            assert!(session["mcp"]["http"].is_object());
+            assert!(session["mcp"]["stdio"].is_object());
+            assert!(session["prompt"]["image"].is_object());
+            assert!(session["delete"].is_object());
+            assert_eq!(
+                response["capabilities"]["_meta"].is_object(),
+                client.extensions
+            );
+            assert_eq!(response["protocolVersion"], 2);
+            assert!(response["info"]["name"].is_string());
+        }
+    }
+}
+
+#[test]
+fn stdio_keeps_server_app_capabilities_and_omits_unavailable_peer_routes() {
+    let mut client = ClientCapabilities::capture(&json!({
+        "capabilities":{"_meta":{"peri.extensions":true}}
+    }));
+    let mut response = json!({"capabilities":{"_meta":{
+        "peri.extensions":true, "peri.mcpApps":{"version":1}, "peri.historyWindowV1":true,
+        "peri.history":{"version":2}, "peri.mcpControlV1":true, "peri.agentActivity":true,
+        "peri.unstableEvent":true, "peri.historyPagination":true
+    }}});
+    client.negotiate(&mut response);
+    assert_eq!(
+        response["capabilities"]["_meta"],
+        json!({
+            "peri.extensions":true,"peri.mcpApps":{"version":1},
+            "peri.unstableEvent":true,"peri.historyPagination":true
+        })
+    );
 }

@@ -61,7 +61,7 @@ async fn test_update_config_refreshes_existing_owner_environments() {
     }
     crate::host::requests::handle_request(
         "session/set_config_option",
-        &json!({"sessionId": ids[1], "configId": "model", "value": "opus"}),
+        &json!({"sessionId": ids[1], "type":"id","configId": "model", "value": "opus"}),
         &cfg,
         &mut sessions,
         &transport,

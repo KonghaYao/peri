@@ -59,7 +59,6 @@ pub(super) async fn handle_rewind_candidates(
 ) -> Result<Value, AcpError> {
     let session_id = params
         .get("sessionId")
-        .or_else(|| params.get("session_id"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| AcpError::new(-32602, "missing sessionId"))?;
     require_rewind_cap(&cfg.session_manager.get_caps(session_id))?;
@@ -85,7 +84,6 @@ pub(super) async fn handle_rewind_preview(
 ) -> Result<Value, AcpError> {
     let session_id = params
         .get("sessionId")
-        .or_else(|| params.get("session_id"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| AcpError::new(-32602, "missing sessionId"))?
         .to_string();
@@ -273,7 +271,6 @@ pub(super) async fn handle_rewind(
 ) -> Result<Value, AcpError> {
     let session_id = params
         .get("sessionId")
-        .or_else(|| params.get("session_id"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| AcpError::new(-32602, "missing sessionId"))?
         .to_string();

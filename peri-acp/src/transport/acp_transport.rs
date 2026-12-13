@@ -1,4 +1,4 @@
-//! ACP transport contracts and SDK adapters.
+//! ACP transport contracts.
 
 use super::router;
 use super::types::{AcpError, IncomingMessage, RequestId};
@@ -12,16 +12,16 @@ use std::sync::Arc;
 /// to/from the underlying transport (mpsc channels, stdio, WebSocket, etc.).
 #[async_trait]
 pub trait AcpTransport: Send + Sync {
-    /// Only the opt-in stdio version adapter may issue internal input requests.
-    fn owns_stdio_preview_requests(&self) -> bool {
+    /// Only the ACP v2 stdio adapter may issue internal input requests.
+    fn owns_stdio_requests(&self) -> bool {
         false
     }
 
     /// Whether this connection's protocol addresses every session by id, so a
     /// single connection may keep several sessions attached at once.
     ///
-    /// The ACP v1 surface (and the in-process transports) keep the historical
-    /// one-session-per-connection rule; only the v2 stdio preview opts in.
+    /// In-process connections serve a single interactive session. The stdio
+    /// adapter tracks independent attachment slots per session.
     fn allows_concurrent_sessions(&self) -> bool {
         false
     }
@@ -75,11 +75,11 @@ pub(super) async fn wait_cancellable(
     pending: router::PendingRequest,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<Value, AcpError> {
-    use agent_client_protocol_schema::v1::{
+    use agent_client_protocol_schema::v2::{
         CancelRequestNotification, PROTOCOL_LEVEL_METHOD_NAMES,
     };
     let notification = CancelRequestNotification::new(
-        agent_client_protocol_schema::v1::RequestId::Number(pending.id()),
+        agent_client_protocol_schema::v2::RequestId::Number(pending.id()),
     );
     tokio::select! {
         biased;
@@ -97,12 +97,7 @@ pub(super) async fn wait_cancellable(
 }
 
 /// Minimal send-only transport contract (server→client request round-trip).
-///
-/// This is the narrowest slice the interaction broker needs. It exists because
-/// the ACP SDK `ConnectionTo<Client>` handle (stdio production path) is a
-/// callback/push model and cannot implement the full pull-model
-/// [`AcpTransport`] (`recv`/`send_response`); the broker therefore depends on
-/// this trait so both mpsc and stdio paths share one broker.
+/// The interaction broker only needs this part of the transport.
 #[async_trait]
 pub trait RequestTransport: Send + Sync {
     /// Send a request and wait for a response.
@@ -127,26 +122,5 @@ pub struct AcpRequestBridge(pub Arc<dyn AcpTransport>);
 impl RequestTransport for AcpRequestBridge {
     async fn send_request(&self, method: &str, params: Value) -> Result<Value, AcpError> {
         AcpTransport::send_request(self.0.as_ref(), method, params).await
-    }
-}
-
-/// ACP SDK stdio 模式的 `ConnectionTo<Client>` 适配：直接复用 SDK 的
-/// server→client request 通道（`send_request` + `block_task`，dispatch loop
-/// 之外使用），与 mpsc 路径的 [`AcpTransport`] 实现共享同一 broker。
-#[async_trait]
-impl RequestTransport for agent_client_protocol::ConnectionTo<agent_client_protocol::Client> {
-    async fn send_request(&self, method: &str, params: Value) -> Result<Value, AcpError> {
-        let message = agent_client_protocol::UntypedMessage::new(method, params)
-            .map_err(|e| AcpError::new(-32600, format!("Invalid request: {e}")))?;
-        let response = self
-            .send_request(message)
-            .block_task()
-            .await
-            // 保留 JSON-RPC 错误码：调用方（如 elicitation 的 -32601 能力判定）
-            // 依赖协议码区分「方法不支持」与传输失败，不能一律抹平为 -32603。
-            .map_err(|e| {
-                AcpError::new(i64::from(i32::from(e.code)), format!("Request failed: {e}"))
-            })?;
-        Ok(response)
     }
 }

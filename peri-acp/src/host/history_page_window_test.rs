@@ -32,7 +32,7 @@ async fn open(
 ) -> Result<Value, AcpError> {
     client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "history": history }),
         )
         .await
@@ -49,7 +49,7 @@ async fn page(
 ) -> Result<Value, AcpError> {
     client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": sid,
                 "history": {
@@ -269,7 +269,7 @@ async fn schema_and_budget_bounds_are_rejected_before_storage() {
     // history 与旧顶层字段互斥。
     let mixed = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": sid,
                 "cursor": "old-cursor",
@@ -307,7 +307,7 @@ async fn schema_and_budget_bounds_are_rejected_before_storage() {
     .unwrap();
     let both = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": sid,
                 "history": {
@@ -490,7 +490,7 @@ async fn fixed_tail_keeps_later_appends_out_of_an_open_snapshot() {
     .unwrap();
     let sought = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": sid,
                 "history": {

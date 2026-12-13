@@ -21,6 +21,34 @@ fn running(request_id: &str) -> TurnSlot {
 }
 
 #[tokio::test]
+async fn targeted_cancel_uses_v2_session_metadata() {
+    let fixture = fixture(false).await;
+    fixture
+        .runtime
+        .child
+        .cancel(Some(&crate::actor::CancelTarget {
+            request_id: "req-1".to_owned(),
+            generation: "gen-1".to_owned(),
+        }))
+        .await
+        .unwrap();
+    let message = bounded(fixture.server.recv(), "expected a targeted cancel")
+        .await
+        .unwrap();
+    let IncomingMessage::Notification { method, params } = message else {
+        panic!("expected a cancellation notification, got {message:?}");
+    };
+    assert_eq!(method, "session/cancel");
+    assert_eq!(
+        params,
+        json!({
+            "sessionId": "sess-approval-test",
+            "_meta": {"peri.requestId": "req-1", "peri.generation": "gen-1"}
+        })
+    );
+}
+
+#[tokio::test]
 async fn cancel_sends_acp_notification_and_the_terminal_settles_pending_approvals() {
     let fixture = fixture(false).await;
     let approval_id = pending_approval(&fixture).await;

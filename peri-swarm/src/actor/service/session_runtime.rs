@@ -156,7 +156,7 @@ impl SessionRuntime {
     }
 }
 
-/// A history page read back from the ACP host (`session/load`).
+/// A history page read back from the ACP host (`_peri/history/read`).
 ///
 /// Paging is read-only and never becomes `swarm_items`; `swarm_items` stays the
 /// single replayable record (`design §6.1`, §6.5).

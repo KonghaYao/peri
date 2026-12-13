@@ -69,6 +69,7 @@ pub(crate) use builtin_registry::is_local_resource_source;
 pub(crate) use builtin_registry::is_resource_closed;
 pub(crate) use builtin_registry::is_tool_closed;
 pub(crate) use builtin_registry::is_workspace_source;
+pub(crate) use builtin_registry::reconcile_remote_workspace;
 pub(crate) use builtin_registry::visible_required_tools;
 pub(crate) use builtin_registry::visible_subscription_resources;
 pub(crate) use builtin_registry::BuiltinInjectionPolicy;

@@ -163,7 +163,7 @@ fn test_unknown_and_empty_compact_strategy_use_full_unmeasured_detail() {
     }
 }
 
-/// REQ-C02 / A12: Compact 完成后 TurnDone **不再**触发 session/load 重放。
+/// REQ-C02 / A12: Compact 完成后 TurnDone **不再**触发 session/resume 重放。
 ///
 /// 场景 A：命令 compact（Immediate）后无流事件 → TurnDone 只清标志与桥接 note，
 /// 已加载窗口与 Compact 提示原地保留，THREAD_LOAD_TX 保持空闲。
@@ -253,7 +253,7 @@ async fn test_compact_turndone_keeps_window_without_reload() {
 
     assert!(
         rx_a.try_recv().is_err(),
-        "场景 A: 手动 Compact 完成后不得再触发 session/load（REQ-C02）"
+        "场景 A: 手动 Compact 完成后不得再触发 session/resume（REQ-C02）"
     );
     assert!(!state.compact_just_completed, "场景 A: flag 应清除");
     // 已加载窗口保留：旧消息仍在原位，Compact 提示按既有文案落在同一视图里。
@@ -321,7 +321,7 @@ async fn test_compact_turndone_keeps_window_without_reload() {
         &mut state,
         &AcpEventData::CompactCompleted {
             summary: "compact summary".into(),
-            messages_json: String::new(),
+            messages: Vec::new(),
             trigger: "auto".into(),
             strategy: "micro".into(),
             affected_count: 2,
@@ -349,7 +349,7 @@ async fn test_compact_turndone_keeps_window_without_reload() {
         "场景 B: 流事件到达后标志仍不应置位"
     );
 
-    // ③ turn 结束——不得触发 session/load 重放
+    // ③ turn 结束——不得触发 session/resume 重放
     super::dispatch_and_notify(&mut state, &AcpEventData::TurnDone);
 
     assert!(!state.compact_just_completed, "场景 B: flag 应清除");
@@ -386,7 +386,7 @@ async fn test_compact_turndone_keeps_window_without_reload() {
         &mut state,
         &AcpEventData::CompactCompleted {
             summary: "manual compact summary".into(),
-            messages_json: String::new(),
+            messages: Vec::new(),
             trigger: "manual".into(),
             strategy: "full".into(),
             affected_count: 4,

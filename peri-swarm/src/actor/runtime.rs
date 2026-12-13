@@ -6,27 +6,28 @@
 //!
 //! Lifecycle contract (`design §7.2-S4`):
 //!
-//! 1. [`AcpChild::spawn`] assembles a host with every optional capability
-//!    closed (`design §0.4-5`: `bare = false` so a future remote `workspace`
-//!    injection keeps the non-bare merge path, but builtin MCP, stdio MCP, cron,
-//!    plugins, and settings hooks are all off), spawns it over
-//!    `mpsc_transport_pair`, negotiates `initialize`, and creates the session
-//!    with the caller-reserved root session id (S1).
+//! 1. [`AcpChild::spawn`] assembles a non-bare host under its deployment
+//!    profile. Mini can run local tools, while Cluster closes local sources.
+//!    Both accept a host-appointed remote workspace, negotiate `initialize`
+//!    over `mpsc_transport_pair`, and use the caller-reserved root session id.
 //! 2. A single reader task drains host notifications into [`ItemLog`] for as
-//!    long as the transport is open. Server→client requests are answered with an
-//!    explicit refusal: S4 negotiates no client filesystem/terminal/permission
-//!    surface, and a silent drop would hang the host.
+//!    long as the transport is open. Permission and question requests use the
+//!    pending-action registry. Unsupported requests fail explicitly.
 //! 3. [`AcpChild::shutdown`] closes the client admission, joins the reader and
 //!    then consumes [`peri_acp::host::AcpHostHandle::shutdown`]; dropping the
 //!    handle would only detach the host task.
 
+mod capabilities;
 mod history;
 mod host_open;
+mod incoming;
 mod session_open;
 mod spawn_guard;
 mod subagents;
 mod tasks;
 
+pub use capabilities::DeploymentCapabilityProfile;
+use incoming::read_loop;
 pub(crate) use subagents::{records_from, SubagentReader};
 
 use std::path::PathBuf;
@@ -90,6 +91,8 @@ const META_WORKSPACE_PATH: &str = "peri.workspacePath";
 /// Everything one child needs that the service already validated.
 #[derive(Clone)]
 pub struct ChildConfig {
+    /// Selected at deployment startup. No session or agent request can change it.
+    pub capability_profile: DeploymentCapabilityProfile,
     /// Canonical absolute working directory; also the host `startup_cwd`.
     pub cwd: PathBuf,
     /// Peri session store used by the ACP host (threads/history).
@@ -127,6 +130,7 @@ impl std::fmt::Debug for ChildConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ChildConfig")
+            .field("capability_profile", &self.capability_profile)
             .field("has_machine_id", &self.machine_id.is_some())
             .field("has_workspace_root", &self.workspace_root.is_some())
             .field("has_settings_json", &self.settings_json.is_some())
@@ -216,7 +220,7 @@ pub struct PromptReply {
     /// `None` means the host answered the attempt without closing the turn
     /// (for example a prompt injected into an idle-suspended turn, or an
     /// attempt superseded before it attached). Such a reply is **not** a turn
-    /// terminal: the caller must wait for `peri/agent_event_done`.
+    /// terminal: the caller must wait for an idle `session/update`.
     pub stop_reason: Option<String>,
     pub pending_tasks: u32,
 }
@@ -311,20 +315,21 @@ fn session_new_params(
     params
 }
 
-/// `session/load` parameters for a persisted session (S9a4b reattach).
+/// `session/resume` parameters for a persisted session (S9a4b reattach).
 ///
-/// Initial load is the only ACP entry that restores an existing session into a
-/// fresh host; `cwd` and `mcpServers` are the setup fields that make the
-/// restored environment executable again (`peri-acp-protocol §2.1`). The
-/// session id is the persisted root id, not a new one: reattach must not mint
-/// a second identity.
-fn session_load_params(
+/// Reattach uses the persisted root and the original MCP configuration.
+/// Interrupted turns resume in place without replaying historical events.
+fn session_resume_params(
+    entry: SessionEntry,
     cwd: &str,
     root_session_id: &str,
     workspace: Option<&SandboxMcpBinding>,
     tools: &[McpToolSpec],
 ) -> Value {
     let mut params = json!({ "sessionId": root_session_id, "cwd": cwd });
+    if entry != SessionEntry::Interrupted {
+        params["replayFrom"] = json!({"type":"start"});
+    }
     let servers = mcp_servers(workspace, tools);
     if !servers.is_empty() {
         params["mcpServers"] = Value::Array(servers);
@@ -345,7 +350,7 @@ fn mcp_servers(workspace: Option<&SandboxMcpBinding>, tools: &[McpToolSpec]) -> 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SessionEntry {
     New,
-    Load,
+    Resume,
     Interrupted,
     RecoverCreating,
 }
@@ -361,6 +366,7 @@ pub struct AcpChild {
     retry_recovery: AsyncMutex<bool>,
     shutdown: AsyncMutex<Option<ChildShutdown>>,
     session_id: String,
+    cwd: String,
     /// Clone of the handle moved into the host assembly. Kept so the actor can
     /// read child-thread metadata without reopening the store.
     session_resources: Option<Arc<dyn SessionResources>>,
@@ -394,6 +400,7 @@ impl AcpChild {
             retry_recovery: AsyncMutex::new(false),
             shutdown: AsyncMutex::new(None),
             session_id: session_id.into(),
+            cwd: String::new(),
             session_resources: None,
         }
     }
@@ -418,6 +425,7 @@ impl AcpChild {
                 report: "complete",
             })),
             session_id,
+            cwd: String::new(),
             session_resources: None,
         }
     }
@@ -456,12 +464,12 @@ impl AcpChild {
 
     /// Assemble a host and attach it to the **persisted** session id (S9a4b).
     ///
-    /// This is `initialize` → `session/load` with the stored root id, `cwd` and
+    /// This is `initialize` → `session/resume` with the stored root id, `cwd` and
     /// `mcpServers`. ACP handles eligible durable work under this identity.
     /// Swarm never resubmits the original input, and replayed notifications
     /// are discarded by [`super::projection`].
     pub async fn attach(config: ChildConfig, log: Arc<ItemLog>) -> Result<Self, ChildError> {
-        Self::build(config, log, SessionEntry::Load, None).await
+        Self::build(config, log, SessionEntry::Resume, None).await
     }
 
     /// Common path for non-Vault hosts. A validated interrupted creation may
@@ -493,7 +501,10 @@ impl AcpChild {
         if *retry {
             let response = self
                 .client
-                .send_request("session/resume", json!({ "sessionId": self.session_id }))
+                .send_request(
+                    "session/resume",
+                    json!({ "sessionId": self.session_id, "cwd": self.cwd }),
+                )
                 .await
                 .map_err(ChildError::rpc)?;
             check_recovery_result(&response)?;
@@ -552,44 +563,49 @@ impl AcpChild {
         // `token_stats`; both are already on through `all_enabled()`, and stating
         // them here keeps the contract visible if the defaults change.
         caps.usage_coverage = true;
+        let mut meta = caps.to_agent_meta();
+        meta.insert("peri.extensions".into(), Value::Bool(true));
         let response = self
             .client
             .send_request(
                 "initialize",
                 json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {
-                        "fs": { "readTextFile": false, "writeTextFile": false },
-                        "terminal": false,
-                        "_meta": caps.to_agent_meta(),
+                    "protocolVersion": 2,
+                    "info": {"name":"peri-swarm","version":env!("CARGO_PKG_VERSION")},
+                    "capabilities": {
+                        "_meta": meta,
+                        "elicitation": {"form": {}},
                     },
                 }),
             )
             .await
             .map_err(ChildError::rpc)?;
+        if response.get("protocolVersion").and_then(Value::as_u64) != Some(2) {
+            return Err(ChildError::Local("ACP v2 is required".to_owned()));
+        }
         if response
-            .get("protocolVersion")
-            .and_then(Value::as_u64)
-            .is_none()
+            .pointer("/capabilities/_meta/peri.extensions")
+            .and_then(Value::as_bool)
+            != Some(true)
         {
             return Err(ChildError::Local(
-                "initialize returned no protocolVersion".to_owned(),
+                "ACP host did not negotiate Peri extensions".to_owned(),
             ));
         }
         Ok(())
     }
 
-    /// Run one `session/prompt` turn. `request_id` is echoed by the host in
-    /// `peri/agent_event_done`, which is what binds the SSE terminal to this call.
+    /// Run one `_peri/turn` turn. `request_id` is echoed by the host in
+    /// an idle `session/update`, which is what binds the SSE terminal to this call.
     pub async fn prompt(&self, text: &str, request_id: &str) -> Result<PromptReply, ChildError> {
         let response = self
             .client
             .send_request(
-                "session/prompt",
+                "_peri/turn",
                 json!({
                     "sessionId": self.session_id,
                     "requestId": request_id,
-                    "prompt": [{ "type": "text", "text": text }],
+                    "message": {"role":"user", "content":text},
                 }),
             )
             .await
@@ -613,7 +629,7 @@ impl AcpChild {
             request_id,
             stop_reason = ?stop_reason,
             pending_tasks,
-            "session/prompt replied"
+            "_peri/turn replied"
         );
         Ok(PromptReply {
             stop_reason,
@@ -621,13 +637,13 @@ impl AcpChild {
         })
     }
 
-    /// Answer the still-open `session/request_permission` with its original
+    /// Answer the still-open approval or question with its original
     /// JSON-RPC id. The id never leaves the child boundary; the public approval
     /// id is independent of it.
     pub async fn respond_permission(
         &self,
         acp_request_id: &Value,
-        decision: ApprovalDecision,
+        decision: &ApprovalDecision,
     ) -> Result<(), ChildError> {
         let id: peri_acp::transport::types::RequestId =
             serde_json::from_value(acp_request_id.clone()).map_err(|error| {
@@ -645,8 +661,10 @@ impl AcpChild {
     pub async fn cancel(&self, target: Option<&CancelTarget>) -> Result<(), ChildError> {
         let mut params = json!({ "sessionId": self.session_id });
         if let Some(target) = target {
-            params["requestId"] = json!(target.request_id);
-            params["generation"] = json!(target.generation);
+            params["_meta"] = json!({
+                "peri.requestId": target.request_id,
+                "peri.generation": target.generation,
+            });
         }
         self.client
             .send_notification("session/cancel", params)
@@ -848,107 +866,6 @@ const READ_BATCH: usize = 128;
 /// round trip behind per chunk. A queue that already holds frames is never
 /// delayed.
 const READ_COALESCE: Duration = Duration::from_millis(60);
-
-/// Drain host notifications into the item log.
-///
-/// Server→client requests are refused explicitly: S4 advertises no filesystem,
-/// terminal, or permission surface (`initialize` sets `fs.*=false`,
-/// `terminal=false`), so a request here means a host path outside the S4
-/// contract — answering keeps the host from blocking forever.
-async fn read_loop(
-    client: Arc<MpscClientTransport>,
-    log: Arc<ItemLog>,
-    root: &str,
-    root_done: watch::Sender<bool>,
-    recovered_root: oneshot::Receiver<bool>,
-) {
-    let mut recovered_root = Some(recovered_root);
-    while let Some(messages) = client.recv_batch(READ_BATCH, READ_COALESCE).await {
-        // Notifications are staged per burst; a host request or the root's
-        // terminal is a barrier that must see everything before it (and be seen
-        // after it) in host order.
-        let mut pending: Vec<(String, Value)> = Vec::new();
-        for message in messages {
-            match message {
-                IncomingMessage::Notification { method, params } => {
-                    if method == super::projection::AGENT_EVENT_DONE {
-                        // A subagent's done event is its own lifecycle fact; the
-                        // turn terminal is the root's.
-                        if params.get("sessionId").and_then(Value::as_str) != Some(root) {
-                            continue;
-                        }
-                        pending.push((method, params));
-                        log.ingest_batch(std::mem::take(&mut pending)).await;
-                        if let Some(expected) = recovered_root.take() {
-                            if expected.await.unwrap_or(false) {
-                                log.finish_recovered_root().await;
-                            }
-                            root_done.send_replace(true);
-                        }
-                        continue;
-                    }
-                    pending.push((method, params));
-                }
-                IncomingMessage::Request { id, method, params } => {
-                    if !pending.is_empty() {
-                        log.ingest_batch(std::mem::take(&mut pending)).await;
-                    }
-                    if method == "session/request_permission" {
-                        let request_id = serde_json::to_value(&id).unwrap_or(Value::Null);
-                        match log.begin_permission(&request_id, &params).await {
-                            Ok(PermissionStart::Pending) => {
-                                // Answered later through `AcpChild::respond_permission`
-                                // with this same JSON-RPC id; the reader never blocks.
-                            }
-                            Ok(PermissionStart::Refuse) => {
-                                tracing::warn!(
-                                    "swarm approval request has no open turn; refusing the call"
-                                );
-                                let refusal = Ok(json!({ "outcome": { "outcome": "cancelled" } }));
-                                if let Err(error) = client.send_response(id, refusal).await {
-                                    tracing::warn!(%error, "swarm approval refusal delivery failed");
-                                }
-                            }
-                            Ok(PermissionStart::AutoApprove) => {
-                                if let Err(error) = client
-                                    .send_response(id, Ok(ApprovalDecision::Approve.acp_response()))
-                                    .await
-                                {
-                                    tracing::warn!(%error, "swarm auto-approval delivery failed");
-                                }
-                            }
-                            Err(error) => {
-                                // The approval fact could not be persisted. Refuse the
-                                // call explicitly instead of leaving the host waiting;
-                                // this is a gateway failure, not a user rejection.
-                                tracing::warn!(
-                                    %error,
-                                    "swarm approval could not be recorded; refusing the call"
-                                );
-                                let refusal = Ok(json!({ "outcome": { "outcome": "cancelled" } }));
-                                if let Err(error) = client.send_response(id, refusal).await {
-                                    tracing::warn!(%error, "swarm approval refusal delivery failed");
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    let refusal = Err(AcpError::new(
-                        -32601,
-                        format!("{method} is not supported by the Swarm gateway"),
-                    ));
-                    if let Err(error) = client.send_response(id, refusal).await {
-                        tracing::warn!(%error, "swarm ACP refusal delivery failed");
-                    }
-                }
-                IncomingMessage::Response { .. } => {}
-            }
-        }
-        if !pending.is_empty() {
-            log.ingest_batch(pending).await;
-        }
-    }
-}
 
 #[cfg(test)]
 #[path = "runtime_test.rs"]

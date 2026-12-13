@@ -284,11 +284,7 @@
         const notification = entry.notification;
         if (notification.method !== "peri/agent_event")
           return notification.params?.update;
-        try {
-          return JSON.parse(notification.params.event_json);
-        } catch {
-          return notification.params;
-        }
+        return notification.params?.event;
       }
 
       function formatToolValue(value) {

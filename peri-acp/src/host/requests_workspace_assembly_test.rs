@@ -113,8 +113,8 @@ async fn worktree_failed_assembly_retains_resources_until_cleanup_retry() {
     crate::host::requests::tests::append_human_message(&cfg, &id, "retained runtime handle").await;
     // A closing owner cannot mutate session configuration or restart execution.
     assert!(crate::host::requests::handle_request(
-        "session/set_mode",
-        &json!({"sessionId": id, "modeId": "ask"}),
+        "session/set_config_option",
+        &json!({"sessionId": id, "type":"id", "configId":"mode", "value":"ask"}),
         &cfg,
         &mut sessions,
         &transport,

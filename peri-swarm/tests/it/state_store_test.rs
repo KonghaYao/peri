@@ -174,6 +174,7 @@ async fn postgres_carries_peri_session_history_mq_and_separate_swarm_state() {
         .expect("open the swarm turn on the remote store");
     let child = AcpChild::spawn(
         ChildConfig {
+            capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
             cwd: cwd.clone(),
             session_store: store.clone(),
             machine_id: Some(machine),

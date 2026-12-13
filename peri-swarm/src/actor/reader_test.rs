@@ -109,7 +109,7 @@ fn tool_call(call_id: &str, input: &str) -> serde_json::Value {
     json!({
         "sessionId": "agent-1",
         "update": {
-            "sessionUpdate": "tool_call",
+            "sessionUpdate": "tool_call_update",
             "toolCallId": call_id,
             "title": "read",
             "status": "pending",
@@ -424,18 +424,34 @@ async fn terminal_for_another_turn_is_ignored() {
 }
 
 #[tokio::test]
-async fn agent_event_done_terminal_is_the_active_turn() {
+async fn idle_error_fails_only_its_matching_turn() {
+    let Fixture { log, store, .. } = fixture().await;
+    log.begin_turn("req-1", "turn_1").await.expect("turn");
+    let mut failed = run_terminal("req-old", "error");
+    failed["update"]["error"] = json!({"code":-32603, "message":"Peri execution failed"});
+    log.ingest("session/update", &failed).await;
+    assert_eq!(log.active_turn().as_deref(), Some("req-1"));
+    failed["_meta"]["peri.requestId"] = json!("req-1");
+    log.ingest("session/update", &failed).await;
+    let row = store
+        .swarm_get_turn("agent-1", "turn_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, crate::domain::TurnStatus::Failed);
+    assert_eq!(row.error.unwrap()["message"], "Peri execution failed");
+}
+
+#[tokio::test]
+async fn idle_state_update_terminal_is_the_active_turn() {
     let Fixture {
         log,
         store,
         mut events,
     } = fixture().await;
     log.begin_turn("req-1", "turn_1").await.expect("turn");
-    log.ingest(
-        "peri/agent_event_done",
-        &json!({ "sessionId": "agent-1", "stopReason": "cancelled", "requestId": "req-1" }),
-    )
-    .await;
+    log.ingest("session/update", &run_terminal("req-1", "cancelled"))
+        .await;
 
     let seen = drain(&mut events);
     assert!(seen.iter().any(|event| matches!(
@@ -583,7 +599,7 @@ async fn child_receipts_keep_their_own_source_and_identity() {
         "peri/agent_event",
         &json!({
             "sessionId": "agent-1",
-            "event_json": json!({
+            "event": {
                 "type": "subagent_stopped",
                 "value": {
                     "agent_name": "explorer",
@@ -591,8 +607,7 @@ async fn child_receipts_keep_their_own_source_and_identity() {
                     "is_error": false,
                     "instance_id": "child-1",
                 },
-            })
-            .to_string(),
+            },
         }),
     )
     .await;
@@ -855,15 +870,16 @@ async fn assistant_completion_reports_item_parts_and_final_phase() {
 /// continuation.
 fn queued_run_started(request_id: &str) -> serde_json::Value {
     json!({
-        "event_json": json!({
-            "type": "user_input_run_started",
-            "value": { "request_id": request_id },
-        })
-        .to_string(),
+        "sessionId":"agent-1", "update":{"sessionUpdate":"state_update","state":"running"},
+        "_meta":{"peri.requestId":request_id,"peri.generation":"gen-1","peri.runKind":"queued"}
     })
 }
 
-/// `peri/agent_event_done` for a run (or the prompt attempt) of the open turn.
+/// An idle state update for a run (or the prompt attempt) of the open turn.
 fn run_terminal(request_id: &str, stop_reason: &str) -> serde_json::Value {
-    json!({ "sessionId": "agent-1", "stopReason": stop_reason, "requestId": request_id })
+    json!({
+        "sessionId": "agent-1",
+        "update": {"sessionUpdate": "state_update", "state": "idle", "stopReason": stop_reason},
+        "_meta": {"peri.requestId": request_id}
+    })
 }

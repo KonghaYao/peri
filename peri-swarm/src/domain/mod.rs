@@ -4,6 +4,7 @@ pub mod agents;
 pub mod approval;
 pub mod automation;
 pub mod cursor;
+pub mod elicitation;
 pub mod environment;
 pub mod environment_template;
 pub mod error;

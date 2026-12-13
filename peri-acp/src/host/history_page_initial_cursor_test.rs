@@ -176,7 +176,10 @@ async fn a_failed_initial_replay_fails_the_load_instead_of_answering_a_cursor() 
     let sid = fixture.sid.clone();
 
     let error = client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .expect_err("回放投递失败必须让初始 load 失败");
     assert_eq!(error.code, -32603, "回放失败按内部错误上报：{error:?}");
@@ -214,7 +217,10 @@ async fn cold_replay_failure_does_not_leave_state_or_manager() {
         )
         .await;
     let error = client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .expect_err("cold replay 投递失败必须使 load 失败");
     assert!(error.message.contains("history replay failed"), "{error:?}");
@@ -291,7 +297,10 @@ async fn session_switch_cleanup_incomplete_owner_blocks_switch_until_close() {
         .await;
 
     let cleanup = client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .expect_err("replay + incomplete shutdown 必须返回 cleanup error");
     assert_eq!(cleanup.code, -32010, "{cleanup:?}");
@@ -368,7 +377,10 @@ async fn a_negotiated_initial_load_marks_the_first_screen_with_page_comparable_i
         let sid = sid.clone();
         tokio::spawn(async move {
             client
-                .send_request("session/load", json!({ "sessionId": sid }))
+                .send_request(
+                    "session/resume",
+                    json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+                )
                 .await
         })
     };

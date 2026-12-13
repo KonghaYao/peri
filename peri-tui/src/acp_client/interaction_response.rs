@@ -1,9 +1,18 @@
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol_schema::v2::{CreateElicitationResponse, ElicitationAction};
+use agent_client_protocol_schema::v2::{
     RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome,
 };
-use agent_client_protocol_schema::v1::{CreateElicitationResponse, ElicitationAction};
 use peri_acp_types::interaction::UnansweredCause;
 use serde_json::Value;
+
+/// Only a v2 tool-call subject is actionable by Peri's permission UI.
+pub fn permission_tool_call(params: &Value) -> Option<&Value> {
+    let subject = params.get("subject")?;
+    if subject.get("type")?.as_str()? != "tool_call" {
+        return None;
+    }
+    subject.get("toolCall").filter(|call| call.is_object())
+}
 
 /// Build a schema-valid permission response selecting the one-shot allow option.
 pub fn permission_selected_allow_once_response() -> Value {
@@ -39,10 +48,23 @@ pub fn elicitation_unanswered_response(cause: UnansweredCause) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use agent_client_protocol::schema::v1::{RequestPermissionOutcome, RequestPermissionResponse};
-    use agent_client_protocol_schema::v1::{CreateElicitationResponse, ElicitationAction};
+    use agent_client_protocol_schema::v2::{CreateElicitationResponse, ElicitationAction};
+    use agent_client_protocol_schema::v2::{RequestPermissionOutcome, RequestPermissionResponse};
 
     use super::*;
+
+    #[test]
+    fn only_tool_call_subjects_are_actionable() {
+        use serde_json::json;
+
+        let call = json!({"title":"Read", "toolCallId":"read-1"});
+        assert!(permission_tool_call(&json!({"toolCall":call})).is_none());
+        assert!(
+            permission_tool_call(&json!({"subject":{"type":"other","toolCall":call}})).is_none()
+        );
+        let request = json!({"subject":{"type":"tool_call","toolCall":call}});
+        assert_eq!(permission_tool_call(&request), Some(&call));
+    }
 
     #[test]
     fn test_permission_selected_response_matches_sdk_schema() {

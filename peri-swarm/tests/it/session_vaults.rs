@@ -88,7 +88,7 @@ impl Fixture {
             }}).to_string()),
             session_store_path: Some(workspace.path().join("threads.db")),
             vaults: VaultRuntimeConfig::new(key.clone(), Some(bridge.clone())),
-            ..ActorServiceConfig::default()
+            ..ActorServiceConfig::cluster_closed()
         };
         let actor = Arc::new(AcpSwarmService::new(store.clone(), config.clone()));
         let served: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(

@@ -163,6 +163,11 @@ claude-blog-cn
 !scripts/ci_test_inventory.py
 !scripts/test-ci-test-inventory.py
 !scripts/test-mise-dev.py
+!scripts/mini.py
+!scripts/mini_pg.py
+!scripts/test-mini.py
+!scripts/verification/swarm_mini.py
+!scripts/swarm-mini-image-smoke.py
 !scripts/test-i386.py
 !scripts/test-loongarch64.py
 !scripts/test-install-beta.py

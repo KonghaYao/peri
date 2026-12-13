@@ -443,7 +443,7 @@ async fn failed_open_keeps_the_old_ticket_usable() {
 
     let sought = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": sid,
                 "history": {

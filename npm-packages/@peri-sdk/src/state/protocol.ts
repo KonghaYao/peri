@@ -1,3 +1,5 @@
+import { TOOL_PAYLOAD_PREVIEW_CHARS } from "./tool-payloads";
+
 export type RecordValue = Record<string, unknown>;
 type SnapshotToolRef = { id: string; bytes: number; preview: string };
 type SnapshotBlock = { type: "text" | "reasoning"; text: string }
@@ -26,6 +28,40 @@ export const string = (value: unknown): string | null =>
 export const finite = (value: unknown): number | null =>
     typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 
+/** Child runs and history never advance the foreground lifecycle. */
+function liveState(params: RecordValue | null, state: "running" | "idle") {
+    const update = object(params?.update);
+    if (update?.sessionUpdate !== "state_update" || update.state !== state) return null;
+    const meta = object(params?._meta);
+    for (const source of [meta, object(update._meta)]) {
+        if (source?.periReplay === true || string(object(source?.peri)?.sourceAgentId)) return null;
+    }
+    return { update, meta };
+}
+
+/** A plain running notification also occurs on return from an interaction. */
+export function turnStart(params: RecordValue | null) {
+    const meta = liveState(params, "running")?.meta;
+    const kind = meta?.["peri.runKind"];
+    if (kind !== "queued" && kind !== "execution") return null;
+    const requestId = string(meta?.["peri.requestId"]);
+    const generation = string(meta?.["peri.generation"]);
+    return requestId && generation ? { kind, requestId, generation } as const : null;
+}
+
+/** The initial idle snapshot has no stop reason and cannot end a turn. */
+export function turnCompletion(params: RecordValue | null) {
+    const live = liveState(params, "idle");
+    const stopReason = string(live?.update.stopReason);
+    return stopReason ? { stopReason, requestId: string(live?.meta?.["peri.requestId"]) } : null;
+}
+
+export function turnExitStatus(stopReason: string): "completed" | "cancelled" | "error" {
+    if (stopReason === "cancelled") return "cancelled";
+    return stopReason === "max_tokens" || stopReason === "max_turn_requests" || stopReason === "error"
+        ? "error" : "completed";
+}
+
 /** Keep only displayable text from standard ACP ToolCallContent wrappers. */
 export function toolContentText(raw: unknown): string | null {
     if (!Array.isArray(raw)) return null;
@@ -40,11 +76,12 @@ export function toolContentText(raw: unknown): string | null {
 }
 
 /** Normalized external payload reference supplied by the runtime. */
-function snapshotToolRef(raw: unknown): SnapshotToolRef | null {
+export function snapshotToolRef(raw: unknown): SnapshotToolRef | null {
     const ref = object(raw);
     const id = string(ref?.id);
-    return ref && id && typeof ref.bytes === "number" && Number.isFinite(ref.bytes) && typeof ref.preview === "string"
-        ? { id, bytes: ref.bytes, preview: ref.preview } : null;
+    return ref && id && typeof ref.bytes === "number" && Number.isSafeInteger(ref.bytes) && ref.bytes >= 0
+        && typeof ref.preview === "string"
+        ? { id, bytes: ref.bytes, preview: ref.preview.slice(0, TOOL_PAYLOAD_PREVIEW_CHARS) } : null;
 }
 
 /** Only the frozen budget-error marker is admitted; other runtime text stays out of the document. */
@@ -62,18 +99,26 @@ function snapshotContentText(raw: unknown): string {
     }).join("");
 }
 
+const SNAPSHOT_EVENTS = new Set(["state_snapshot", "turn_committed", "compact_completed", "rewind_completed"]);
+
+type WireMessage = RecordValue & { id: string; role: SnapshotMessage["role"] | "system" };
+
+/** Reject incomplete snapshots before they can invalidate history or consume payload budgets. */
+function isWireMessage(item: unknown): item is WireMessage {
+    const message = object(item);
+    if (!message || !string(message.id)) return false;
+    const { role, content } = message;
+    return (role === "user" || role === "assistant" || role === "system" || role === "tool")
+        && (typeof content === "string" || Array.isArray(content));
+}
+
 /** Admit only public message fields; raw provider blocks and tool payloads stay out of Y.Doc. */
-export function decodeMessagesJson(raw: unknown): SnapshotMessage[] | null {
-    if (typeof raw !== "string") return null;
-    let parsed: unknown;
-    try { parsed = JSON.parse(raw); } catch { return null; }
-    if (!Array.isArray(parsed)) return null;
+export function decodeSnapshotMessages(raw: unknown): SnapshotMessage[] | null {
+    if (!Array.isArray(raw)) return null;
     const messages: SnapshotMessage[] = [];
-    for (const item of parsed) {
-        const message = object(item);
-        const id = string(message?.id);
-        const role = message?.role;
-        if (!message || !id || (role !== "user" && role !== "assistant" && role !== "system" && role !== "tool")) return null;
+    for (const message of raw) {
+        if (!isWireMessage(message)) return null;
+        const { id, role } = message;
         if (role === "system") continue;
         const blocks: SnapshotBlock[] = [];
         if (typeof message.content === "string") {
@@ -95,7 +140,7 @@ export function decodeMessagesJson(raw: unknown): SnapshotMessage[] | null {
                         ...(argsError ? { argumentsError: argsError } : {}) });
                 }
             }
-        } else return null;
+        }
         if (role === "assistant" && Array.isArray(message.tool_calls)) {
             const toolIds = new Set(blocks.flatMap((block) => block.type === "tool" ? [block.id] : []));
             for (const rawCall of message.tool_calls) {
@@ -121,10 +166,13 @@ export function decodeMessagesJson(raw: unknown): SnapshotMessage[] | null {
 }
 
 export function decodeAgentEvent(raw: unknown): { type: string; value: RecordValue | null } | null {
-    if (typeof raw !== "string") return null;
-    let parsed: unknown;
-    try { parsed = JSON.parse(raw); } catch { return null; }
-    const event = object(parsed);
+    const event = object(raw);
     const type = string(event?.type);
-    return type ? { type, value: object(event?.value) } : null;
+    const value = object(event?.value);
+    // Unit variants such as compact_started carry only a type.
+    if (!type || (event?.value !== undefined && !value)) return null;
+    if (SNAPSHOT_EVENTS.has(type)) {
+        if (!Array.isArray(value?.messages) || !value.messages.every(isWireMessage)) return null;
+    }
+    return { type, value };
 }

@@ -240,7 +240,7 @@ fn activate_base_row_with(
                 ROW_ACTIVE_ALIAS => {
                     candidate.peri.config.active_alias = new_val.to_string();
                 }
-                // 权限模式改的是当前会话运行权限（session/set_mode），不写宿主持久配置。
+                // 权限模式改的是当前会话运行权限（session/set_config_option），不写宿主持久配置。
                 ROW_PERMISSION_MODE => {
                     if let Some(mode) = super::rows::parse_permission_mode(new_val) {
                         crate::kit::permission_mode::request(super::rows::permission_mode_label(

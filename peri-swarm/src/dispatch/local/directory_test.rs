@@ -22,8 +22,11 @@ fn key(value: &str) -> LogicalId {
 
 fn directory(options: LocalOptions) -> (Arc<LocalSessionDirectory>, Arc<dyn SwarmStore>) {
     let store: Arc<dyn SwarmStore> = Arc::new(MemorySwarmStore::new());
-    let factory =
-        SessionFactory::per_activation(Arc::clone(&store), ActorServiceConfig::default(), None);
+    let factory = SessionFactory::per_activation(
+        Arc::clone(&store),
+        ActorServiceConfig::cluster_closed(),
+        None,
+    );
     (
         Arc::new(LocalSessionDirectory::with_options(
             factory,

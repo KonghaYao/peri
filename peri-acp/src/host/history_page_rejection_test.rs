@@ -45,7 +45,7 @@ async fn a_page_request_is_answered_while_the_session_holds_the_execution_lock()
     let reply = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         client.send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": cursor, "limit": 50 }),
         ),
     )
@@ -108,7 +108,7 @@ async fn pagination_fields_from_an_unnegotiated_connection_are_rejected() {
 
     let error = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": cursor }),
         )
         .await
@@ -245,7 +245,7 @@ async fn a_rejected_page_request_never_runs_an_initial_load() {
 
     for (label, params, code, reason) in cases {
         let error = client
-            .send_request("session/load", params)
+            .send_request("_peri/history/read", params)
             .await
             .err()
             .unwrap_or_else(|| panic!("{label}：必须被拒绝，实际返回了成功响应"));
@@ -278,7 +278,7 @@ async fn a_rejected_page_request_never_runs_an_initial_load() {
     // 对照：同一连接上，合法历史页仍然成功（否则上面的「全被拒绝」可能只是连接坏了）。
     let page = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": cursor }),
         )
         .await
@@ -329,7 +329,7 @@ async fn a_page_request_without_a_session_id_is_rejected_without_an_initial_load
         .len();
 
     let error = client
-        .send_request("session/load", json!({ "cursor": cursor }))
+        .send_request("_peri/history/read", json!({ "cursor": cursor }))
         .await
         .err()
         .unwrap_or_else(|| panic!("缺 sessionId 的历史页请求必须被拒绝，实际返回了成功响应"));
@@ -362,7 +362,7 @@ async fn a_page_request_without_a_session_id_is_rejected_without_an_initial_load
     // 对照：补上 sessionId 后，同一连接上同一个 cursor 照常出页（否则「被拒」可能只是连接坏了）。
     let page = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": cursor }),
         )
         .await
@@ -406,7 +406,7 @@ async fn a_page_request_for_a_session_outside_the_live_set_is_rejected_without_c
     // 先决条件：会话还在热态集合里时该游标确实能出页（拒绝不能来自「游标本就无效」）。
     let page = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": cursor }),
         )
         .await
@@ -433,7 +433,7 @@ async fn a_page_request_for_a_session_outside_the_live_set_is_rejected_without_c
 
     let error = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": cursor }),
         )
         .await
@@ -503,7 +503,7 @@ async fn a_page_request_for_a_closing_session_is_rejected_without_a_replay() {
     // 先决条件：关闭之前该游标确实能出页（拒绝不能来自「游标本就无效」）。
     let page = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": cursor }),
         )
         .await
@@ -534,7 +534,7 @@ async fn a_page_request_for_a_closing_session_is_rejected_without_a_replay() {
 
     let error = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": cursor }),
         )
         .await
@@ -597,7 +597,10 @@ async fn a_paginated_initial_load_for_a_handed_off_session_is_rejected_without_r
     }
 
     let error = client
-        .send_request("session/load", json!({ "sessionId": sid }))
+        .send_request(
+            "session/resume",
+            json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
+        )
         .await
         .err()
         .unwrap_or_else(|| panic!("HandedOff 会话的初始 load 必须被拒绝，实际返回了成功响应"));

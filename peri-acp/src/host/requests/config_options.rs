@@ -1,12 +1,12 @@
-//! Session 配置命令 handler：set_mode / set_config_option / update_config
+//! Session 配置命令 handler：set_config_option / update_config
 //! 与配置持久化辅助（自 requests.rs 拆出，请求分发见 `host/requests.rs`）。
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1::{SetSessionConfigOptionResponse, SetSessionModeResponse};
+use agent_client_protocol_schema::v2::SetSessionConfigOptionResponse;
 use serde_json::Value;
-use tracing::{debug, info};
+use tracing::info;
 
 use super::super::notify;
 use super::super::AcpServerConfig;
@@ -24,30 +24,15 @@ fn expected_revision(
         .ok_or_else(|| AcpError::new(-32603, "Configuration authority unavailable"))
 }
 
-pub(crate) async fn handle_set_mode(
-    params: &Value,
-    cfg: &AcpServerConfig,
-    transport: &Arc<dyn crate::transport::AcpTransport>,
-) -> Result<Value, AcpError> {
-    let mode_id = params
-        .get("modeId")
-        .and_then(|v| v.as_str())
-        .unwrap_or("default");
-    let session_id = notify::extract_session_id(params, "");
-    let mode = super::super::parse_permission_mode(mode_id);
-    cfg.permission_mode.store(mode);
-    info!(mode_id = %mode_id, "Permission mode changed");
-    let resp = SetSessionModeResponse::new();
-    notify::send_config_option_update(transport.as_ref(), session_id, cfg).await;
-    serde_json::to_value(resp).map_err(|e| AcpError::new(-32603, format!("Serialize failed: {e}")))
-}
-
 pub(crate) async fn handle_set_config_option(
     params: &Value,
     cfg: &AcpServerConfig,
     sessions: &mut HashMap<String, SessionState>,
     transport: &Arc<dyn crate::transport::AcpTransport>,
 ) -> Result<Value, AcpError> {
+    if params["type"] != "id" || !params["value"].is_string() {
+        return Err(AcpError::new(-32602, "Expected a configuration id value"));
+    }
     let revision = if matches!(
         params.get("configId").and_then(Value::as_str),
         Some("model" | "thinking_effort" | "context_1m")
@@ -64,7 +49,8 @@ pub(crate) async fn handle_set_config_option(
     let value = params.get("value").and_then(|v| v.as_str()).unwrap_or("");
     match config_id {
         "mode" => {
-            let mode = super::super::parse_permission_mode(value);
+            let mode = super::super::parse_permission_mode(value)
+                .ok_or_else(|| AcpError::new(-32602, "Unknown permission mode"))?;
             cfg.permission_mode.store(mode);
             info!(mode = %value, "Permission mode changed via configOption");
         }
@@ -114,7 +100,7 @@ pub(crate) async fn handle_set_config_option(
             info!(config_id = %config_id, value = %value, "Configuration option persisted");
         }
         _ => {
-            debug!(config_id = %config_id, "Unknown config option");
+            return Err(AcpError::new(-32602, "Unknown config option"));
         }
     }
     let config_options = {

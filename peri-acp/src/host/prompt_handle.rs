@@ -1,6 +1,6 @@
 //! ACP 侧执行薄壳的 `SessionHandle` 实现（3.0 批 2：执行发起经 Controller）。
 //!
-//! 每轮 `session/prompt` 的执行发起路径：
+//! 每轮 `_peri/turn` 的执行发起路径：
 //! `Controller::run_session(session_id)` → Runtime 查映射 → 本句柄 `run()` →
 //! `run_session_loop`（执行本体，L5 时随 executor 拆分迁入 peri-agent）。
 //!

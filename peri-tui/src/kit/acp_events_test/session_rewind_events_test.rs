@@ -11,7 +11,7 @@ use super::TuiUserBubble;
 use super::serial;
 use crate::kit::acp_events::dispatch_and_notify;
 
-/// H3: RewindCompleted 反序列化 messages_json 替换 state.committed，
+/// H3: RewindCompleted 使用结构化消息替换 state.committed，
 /// 并同步重建 REWIND_PREVIEW（支持 rewind 后连续回滚）。
 #[test]
 #[serial]
@@ -48,13 +48,12 @@ fn test_rewind_completed_replaces_committed() {
         window: Default::default(),
     };
 
-    let messages_json = serde_json::json!([
-        {"role": "user", "id": "msg-1", "content": "rewound user msg"},
-        {"role": "assistant", "id": "msg-2", "content": [{"type": "text", "text": "rewound assistant"}]}
-    ])
-    .to_string();
+    let messages = vec![
+        serde_json::json!({"role": "user", "id": "msg-1", "content": "rewound user msg"}),
+        serde_json::json!({"role": "assistant", "id": "msg-2", "content": [{"type": "text", "text": "rewound assistant"}]}),
+    ];
 
-    super::dispatch_and_notify(&mut state, &AcpEventData::RewindCompleted { messages_json });
+    super::dispatch_and_notify(&mut state, &AcpEventData::RewindCompleted { messages });
 
     // committed 应被替换为 2 条（user + assistant）
     assert_eq!(state.committed.len(), 2, "rewind 后 committed 应有 2 条 VM");
@@ -115,20 +114,19 @@ fn test_rewind_completed_rebuild_preview_strips_reminder() {
         folded_history: Default::default(),
         window: Default::default(),
     };
-    let messages_json = serde_json::json!([
-        {
+    let messages = vec![
+        serde_json::json!({
             "role": "user",
             "id": "msg-1",
             "content": "请用 Write 工具创建文件\n<system-reminder>\nCurrent permission mode: Bypass: All tool calls are allowed without approval.\n</system-reminder>",
-        },
-        {
+        }),
+        serde_json::json!({
             "role": "user",
             "id": "msg-2",
             "content": "<system-reminder>后台任务完成通知</system-reminder>",
-        },
-    ])
-    .to_string();
-    super::dispatch_and_notify(&mut state, &AcpEventData::RewindCompleted { messages_json });
+        }),
+    ];
+    super::dispatch_and_notify(&mut state, &AcpEventData::RewindCompleted { messages });
 
     let preview = crate::kit::atoms::REWIND_PREVIEW.state().read().clone();
     let preview = preview.expect("rewind 后 REWIND_PREVIEW 应被重建");
@@ -183,11 +181,9 @@ fn test_rewind_completed_restores_target_text_to_input() {
         folded_history: Default::default(),
         window: Default::default(),
     };
-    let messages_json = serde_json::json!([
-        {"role": "user", "id": "msg-1", "content": "历史用户消息"},
-    ])
-    .to_string();
-    super::dispatch_and_notify(&mut state, &AcpEventData::RewindCompleted { messages_json });
+    let messages =
+        vec![serde_json::json!({"role": "user", "id": "msg-1", "content": "历史用户消息"})];
+    super::dispatch_and_notify(&mut state, &AcpEventData::RewindCompleted { messages });
 
     // 回填通道被写入
     let restore = crate::kit::atoms::INPUT_RESTORE_TEXT
@@ -246,8 +242,8 @@ fn test_rewind_completed_without_target_text_no_restore() {
         folded_history: Default::default(),
         window: Default::default(),
     };
-    let messages_json = serde_json::json!([]).to_string();
-    super::dispatch_and_notify(&mut state, &AcpEventData::RewindCompleted { messages_json });
+    let messages = Vec::new();
+    super::dispatch_and_notify(&mut state, &AcpEventData::RewindCompleted { messages });
 
     let restore = crate::kit::atoms::INPUT_RESTORE_TEXT
         .get()
@@ -452,12 +448,10 @@ fn test_rewind_completed_invalidates_v2_window() {
         publication_intent: Default::default(),
         folded_history: Default::default(),
     };
-    let messages_json = serde_json::json!([
-        {"role": "user", "id": "msg-1", "content": "回退后的消息"},
-    ])
-    .to_string();
+    let messages =
+        vec![serde_json::json!({"role": "user", "id": "msg-1", "content": "回退后的消息"})];
 
-    dispatch_and_notify(&mut state, &AcpEventData::RewindCompleted { messages_json });
+    dispatch_and_notify(&mut state, &AcpEventData::RewindCompleted { messages });
 
     let rewound = crate::kit::history_v2::snapshot();
     assert!(!rewound.is_ready(), "rewind 后旧 V2 窗口必须作废");

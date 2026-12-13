@@ -28,7 +28,7 @@ async fn test_remote_command_without_session_creates_it() {
     server
         .send_response(
             init_id,
-            Ok(json!({"agentCapabilities": {"_meta": {"peri.userInputQueue": true}}})),
+            Ok(json!({"protocolVersion": 2, "capabilities": {"_meta": {"peri.extensions":true, "peri.userInputQueue": true}}})),
         )
         .await
         .expect("remote command without session creates it: fixture task and request must complete successfully");
@@ -88,7 +88,7 @@ async fn test_keepgoing_bypasses_lane_when_server_queues_input() {
     server
         .send_response(
             init_id,
-            Ok(json!({"agentCapabilities": {"_meta": {"peri.userInputQueue": true}}})),
+            Ok(json!({"protocolVersion": 2, "capabilities": {"_meta": {"peri.extensions":true, "peri.userInputQueue": true}}})),
         )
         .await
         .expect("keepgoing bypasses lane when server queues input: fixture task and request must complete successfully");

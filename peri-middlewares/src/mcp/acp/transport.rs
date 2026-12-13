@@ -8,7 +8,9 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol_schema::v1::MessageMcpResponse;
+use agent_client_protocol_schema::v2::{
+    MessageMcpRequest, MessageMcpResponse, CLIENT_METHOD_NAMES,
+};
 use agent_client_protocol_schema::MaybeUndefined;
 use parking_lot::Mutex;
 use peri_acp_types::acp_mcp::AcpMcpError;
@@ -230,6 +232,35 @@ impl BridgeRunner {
             };
             let request_id = format!("peri-{next_id}");
             next_id += 1;
+            let payload = match value.get("params") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(params)) => Some(params.clone()),
+                Some(_) => {
+                    send_response(
+                        &self.inbound_tx,
+                        &rmcp_id,
+                        Err(ErrorData::invalid_params(
+                            "MCP params must be an object",
+                            None,
+                        )),
+                    );
+                    continue;
+                }
+            };
+            let request =
+                MessageMcpRequest::new(self.server_id.clone(), request_id.clone(), method)
+                    .params(payload);
+            let params = match serde_json::to_value(request) {
+                Ok(params) => params,
+                Err(error) => {
+                    send_response(
+                        &self.inbound_tx,
+                        &rmcp_id,
+                        Err(ErrorData::internal_error(error.to_string(), None)),
+                    );
+                    continue;
+                }
+            };
             let cancellation = CancellationToken::new();
             {
                 let mut requests = self.requests.lock();
@@ -245,12 +276,11 @@ impl BridgeRunner {
             let gateway = self.gateway.clone();
             let requests = self.requests.clone();
             let inbound_tx = self.inbound_tx.clone();
-            let params = json!({"serverId": self.server_id, "requestId": request_id, "method": method, "params": value.get("params")});
             let subscription = method == "subscriptions/listen";
             tasks.spawn(async move {
                 // 网关先获得取消机会以发出官方取消；不合作的实现也不能阻塞关闭。
                 let response = tokio::select! {
-                    result = gateway.request("mcp/message", params, cancellation.clone()) => result.map_err(inner_error).and_then(parse_message_response),
+                    result = gateway.request(CLIENT_METHOD_NAMES.mcp_message, params, cancellation.clone()) => result.map_err(inner_error).and_then(parse_message_response),
                     () = async { cancellation.cancelled().await; tokio::time::sleep(Duration::from_secs(2)).await; } => {
                         tracing::error!(request_id, "MCP over ACP 网关取消超时，终止转发");
                         Err(connection_closed())

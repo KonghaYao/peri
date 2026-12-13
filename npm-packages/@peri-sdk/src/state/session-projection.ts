@@ -27,7 +27,7 @@ export class SessionProjection {
         if (kind === "usage_update") return sourceAgentId ? false : this.acceptUsage(update);
         if (kind === "session_info_update") return this.acceptSessionInfo(update);
         if (kind === "available_commands_update") return this.acceptCommands(update);
-        if (kind === "plan") return this.acceptPlan(update);
+        if (kind === "plan_update") return this.acceptPlan(update);
         if (kind === "config_option_update") return this.acceptConfigOptions(update.configOptions);
         return false;
     }
@@ -46,23 +46,13 @@ export class SessionProjection {
         const value = object(response);
         if (!value) return;
         this.acceptConfigOptions(value.configOptions);
-        const modes = object(value.modes);
-        if (!modes) return;
-        const currentModeId = string(modes.currentModeId);
-        const availableModes = Array.isArray(modes.availableModes)
-            ? modes.availableModes.flatMap((raw) => {
-                const mode = object(raw);
-                const id = string(mode?.id);
-                return id ? [{ id, name: string(mode?.name) ?? id, description: string(mode?.description) }] : [];
-            }) : [];
-        this.docs.info().set("modeState", { currentModeId, availableModes });
     }
 
     private acceptConfigOptions(raw: unknown): boolean {
         if (!Array.isArray(raw)) return false;
         const options = raw.flatMap((item) => {
             const value = object(item);
-            const id = string(value?.id);
+            const id = string(value?.configId);
             const type = string(value?.type);
             if (!value || !id || (type !== "select" && type !== "boolean")) return [];
             const choices = Array.isArray(value.options) ? value.options.flatMap((choice) => {
@@ -70,13 +60,26 @@ export class SessionProjection {
                 const choiceId = string(option?.value);
                 return choiceId ? [{ value: choiceId, name: string(option?.name) ?? choiceId }] : [];
             }) : [];
-            return [{ id, name: string(value.name) ?? id, type,
+            return [{ configId: id, name: string(value.name) ?? id, type,
                 category: string(value.category),
                 currentValue: type === "boolean" ? value.currentValue === true : string(value.currentValue),
                 ...(type === "select" ? { options: choices } : {}),
             }];
         });
-        this.docs.info().set("configOptions", options);
+        const info = this.docs.info();
+        info.set("configOptions", options);
+        for (const id of ["mode", "model"] as const) {
+            const option = options.find((item) => item.configId === id && item.type === "select");
+            const key = id === "mode" ? "modeState" : "modelState";
+            if (!option) {
+                info.delete(key);
+                continue;
+            }
+            const choices = option.options?.map(({ value, name }) => ({ id: value, name })) ?? [];
+            info.set(key, id === "mode"
+                ? { currentModeId: option.currentValue, availableModes: choices }
+                : { currentModelId: option.currentValue, availableModels: choices });
+        }
         return true;
     }
 
@@ -104,17 +107,8 @@ export class SessionProjection {
 
     private acceptSessionInfo(update: RecordValue): boolean {
         const patch: RecordValue = {};
-        for (const key of ["title", "model", "mode", "updatedAt"] as const) {
+        for (const key of ["title", "updatedAt"] as const) {
             if (typeof update[key] === "string") patch[key] = update[key];
-        }
-        for (const key of ["modelState", "modeState"] as const) {
-            const source = object(update[key]);
-            if (!source) continue;
-            const safe: RecordValue = {};
-            for (const field of ["currentModelId", "currentModeId"] as const) {
-                if (typeof source[field] === "string") safe[field] = source[field];
-            }
-            if (Object.keys(safe).length) patch[key] = safe;
         }
         if (!Object.keys(patch).length) return false;
         this.docs.session.transact(() => {
@@ -127,8 +121,10 @@ export class SessionProjection {
         if (!Array.isArray(update.availableCommands)) return false;
         const safe = update.availableCommands.flatMap((raw) => {
             const command = object(raw);
-            const name = string(command?.name);
-            const hint = string(object(command?.input)?.hint);
+            if (command?.type !== "command") return [];
+            const name = string(command.name);
+            const input = object(command.input);
+            const hint = input?.type === "text" ? string(input.hint) : null;
             return name ? [{ name, description: typeof command?.description === "string" ? command.description : null,
                 input: hint ? { hint } : null }] : [];
         });
@@ -137,8 +133,9 @@ export class SessionProjection {
     }
 
     private acceptPlan(update: RecordValue): boolean {
-        if (!Array.isArray(update.entries)) return false;
-        const entries = update.entries.flatMap((raw) => {
+        const plan = object(update.plan);
+        if (plan?.type !== "items" || !Array.isArray(plan.entries)) return false;
+        const entries = plan.entries.flatMap((raw) => {
             const entry = object(raw);
             const content = string(entry?.content);
             if (!content) return [];

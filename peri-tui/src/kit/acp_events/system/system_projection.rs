@@ -1,5 +1,5 @@
 //! System event handlers — BudgetWarning, SystemNotification, Prediction,
-//! FileSuggestions, Interaction events (HitlPending, AskUser, RewindPreview,
+//! FileSuggestions, Interaction events (HitlPending, AskUser,
 //! RewindCompleted, OauthNeeded), Background Tasks, Plugin events, WorkflowProgress,
 //! Unknown.
 //!
@@ -274,7 +274,7 @@ pub(in super::super) fn handle_command_feedback(state: &mut BridgeState, fb: &Tu
     // PENDING_COMPACT_NOTE 桥接在文案移交 CommandFeedback 渲染时曾丢失该机制
     // （e2e compact-command waitFor 完成提示 120s 超时），这里恢复写入。仅 UiOnly
     // 且 compact 完成场景写入：其它命令不写，防残留串到后续 thread 切换的 reset。
-    // （REQ-C02 / A12 之后 manual compact 不再触发 session/load replay，但 reset
+    // （REQ-C02 / A12 之后 manual compact 不再触发 session/resume replay，但 reset
     // 边界仍然存在。）
     if fb.channel == FeedbackChannel::UiOnly
         && state.compact_just_completed
@@ -331,7 +331,7 @@ pub(in super::super) fn handle_prediction(p: &Prediction) {
 
 pub(in super::super) fn handle_file_suggestions() {}
 
-pub(in super::super) fn handle_rewind_completed(state: &mut BridgeState, messages_json: &str) {
+pub(in super::super) fn handle_rewind_completed(state: &mut BridgeState, messages: &[Value]) {
     // rewind 改变了会话的有效范围：旧 `nextCursor` / `snapshotToken` / 区间索引 /
     // 在途认领在新窗口下都不再对应任何条目。先失效浏览状态，rewind 时刻已在途、
     // 之后才返回的页会在消费侧与桥接侧都被判为过期（REQ-C01-5、A11；
@@ -346,105 +346,89 @@ pub(in super::super) fn handle_rewind_completed(state: &mut BridgeState, message
     crate::kit::history_window::clear_window_viewport();
     crate::kit::atoms::FOCUSED_ENTRY.set(None);
     crate::kit::atoms::HISTORY_DETAIL.set(None);
-    // H3: rewind 完成——反序列化 messages_json 为 Vec<Value>，按 role
-    // 映射为 TuiRenderUnit，替换 state.committed。
-    let messages: Result<Vec<Value>, _> = serde_json::from_str(messages_json);
-    match messages {
-        Ok(msgs) => {
-            // rewind 改变了会话有效范围：旧窗口、在途请求与投影前缀全部作废，
-            // 再重新 open 最新窗口。旧页/旧 open 响应由会话与窗口身份及
-            // consumer epoch 拦截，不能回写到回退后的历史。连接级投递事实
-            // （stream/delivery/已接纳 seq）必须保留，否则 open 完成前的新
-            // transcript 更新会因窗口未就绪被丢弃。
-            crate::kit::history_v2::consumer::request_close_current();
-            crate::kit::history_v2::reset_for_rewind();
-            crate::kit::history_v2::consumer::reset_consumer_state();
-            let session_id = crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone();
-            if !session_id.is_empty() {
-                // open 完成前的更新先进入暂存，接纳成功后按 seq 重放。
-                crate::kit::history_v2::live::begin_pending(&session_id);
-                crate::kit::history_v2::consumer::request_open_latest(&session_id);
+    // rewind 改变了会话有效范围：旧窗口、在途请求与投影前缀全部作废，
+    // 再重新 open 最新窗口。旧页/旧 open 响应由会话与窗口身份及
+    // consumer epoch 拦截，不能回写到回退后的历史。连接级投递事实
+    // （stream/delivery/已接纳 seq）必须保留，否则 open 完成前的新
+    // transcript 更新会因窗口未就绪被丢弃。
+    crate::kit::history_v2::consumer::request_close_current();
+    crate::kit::history_v2::reset_for_rewind();
+    crate::kit::history_v2::consumer::reset_consumer_state();
+    let session_id = crate::kit::atoms::ACTIVE_SESSION_ID.state().read().clone();
+    if !session_id.is_empty() {
+        // open 完成前的更新先进入暂存，接纳成功后按 seq 重放。
+        crate::kit::history_v2::live::begin_pending(&session_id);
+        crate::kit::history_v2::consumer::request_open_latest(&session_id);
+    }
+    state.committed.clear();
+    for msg in messages {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        match role {
+            "user" => {
+                let text = extract_message_text(msg);
+                state.committed.push_back(TuiRenderUnit::TuiUserBubble(
+                    crate::kit::tui_render_unit::TuiUserBubble::new(text),
+                ));
             }
-            state.committed.clear();
-            for msg in &msgs {
-                let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-                match role {
-                    "user" => {
-                        let text = extract_message_text(msg);
-                        state.committed.push_back(TuiRenderUnit::TuiUserBubble(
-                            crate::kit::tui_render_unit::TuiUserBubble::new(text),
-                        ));
+            "assistant" | "ai" => {
+                let text = extract_message_text(msg);
+                let content_hash = crate::kit::tui_render_unit::tui_hash_str(&format!("{}|", text));
+                state.committed.push_back(TuiRenderUnit::TuiAssistantBubble(
+                    crate::kit::tui_render_unit::TuiAssistantBubble {
+                        text,
+                        reasoning: None,
+                        // 重放消息无 message_id 来源——不作为折叠覆盖目标。
+                        message_id: None,
+                        // 重放路径无流式时长起点——不显示 `12.4s`（G-Tokens）。
+                        started_at: None,
+                        duration_ms: None,
+                        content_hash,
                     }
-                    "assistant" | "ai" => {
-                        let text = extract_message_text(msg);
-                        let content_hash =
-                            crate::kit::tui_render_unit::tui_hash_str(&format!("{}|", text));
-                        state.committed.push_back(TuiRenderUnit::TuiAssistantBubble(
-                            crate::kit::tui_render_unit::TuiAssistantBubble {
-                                text,
-                                reasoning: None,
-                                // 重放消息无 message_id 来源——不作为折叠覆盖目标。
-                                message_id: None,
-                                // 重放路径无流式时长起点——不显示 `12.4s`（G-Tokens）。
-                                started_at: None,
-                                duration_ms: None,
-                                content_hash,
-                            }
-                            .into(),
-                        ));
-                    }
-                    _ => {}
-                }
+                    .into(),
+                ));
             }
-            // 回填内容是「窗口前缀」：新 open 页整体替换它；open 完成前追加的
-            // live 单元位于其后，仍作为尾部保留。
-            crate::kit::atoms::HISTORY_V2_PREFIX_LEN.set(state.committed.len());
-            // 同步重建 REWIND_PREVIEW：rewind 后消息列表已变，旧 preview 中的
-            // 消息 id 已从服务端 history 删除——不重建会导致连续第二次回滚
-            // 时 target 找不到（服务端 emit_rewind_not_found）。从回滚后的
-            // 消息 JSON 直接提取 id/role/preview，保证候选列表与消息区一致。
-            // P1：只保留 user 消息且排除系统注入（与 rewind-candidates 口径
-            // 一致），并逆序（最新在前）——弹窗第一条 = 回退一步。
-            // 口径统一：剥离 `<system-reminder>` 注入块后为空（纯系统注入）
-            // 的消息不进候选；带尾部注入的用户输入剥离后保留（与服务端
-            // rewind-candidates 行为一致，避免多轮场景候选不一致）。
-            let preview = RewindPreview {
-                files: vec![],
-                messages: msgs
-                    .iter()
-                    .rev()
-                    .filter_map(|msg| {
-                        let id = msg.get("id").and_then(|v| v.as_str())?.to_string();
-                        let role = msg
-                            .get("role")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let text = peri_acp_types::messages::strip_system_reminders(
-                            &extract_message_text(msg),
-                        );
-                        let text = text.trim();
-                        if role != "user" || text.is_empty() {
-                            return None;
-                        }
-                        Some(RewindMessage {
-                            id,
-                            role,
-                            preview: text.chars().take(200).collect(),
-                        })
-                    })
-                    .collect(),
-            };
-            *crate::kit::atoms::REWIND_PREVIEW.state().write() = Some(preview);
-        }
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "RewindCompleted: failed to deserialize messages_json, \
-                 committed cleared; UI will show empty message list"
-            );
+            _ => {}
         }
     }
+    // 回填内容是「窗口前缀」：新 open 页整体替换它；open 完成前追加的
+    // live 单元位于其后，仍作为尾部保留。
+    crate::kit::atoms::HISTORY_V2_PREFIX_LEN.set(state.committed.len());
+    // 同步重建 REWIND_PREVIEW：rewind 后消息列表已变，旧 preview 中的
+    // 消息 id 已从服务端 history 删除——不重建会导致连续第二次回滚
+    // 时 target 找不到（服务端 emit_rewind_not_found）。从回滚后的
+    // 消息 JSON 直接提取 id/role/preview，保证候选列表与消息区一致。
+    // P1：只保留 user 消息且排除系统注入（与 rewind-candidates 口径
+    // 一致），并逆序（最新在前）——弹窗第一条 = 回退一步。
+    // 口径统一：剥离 `<system-reminder>` 注入块后为空（纯系统注入）
+    // 的消息不进候选；带尾部注入的用户输入剥离后保留（与服务端
+    // rewind-candidates 行为一致，避免多轮场景候选不一致）。
+    let preview = RewindPreview {
+        files: vec![],
+        messages: messages
+            .iter()
+            .rev()
+            .filter_map(|msg| {
+                let id = msg.get("id").and_then(|v| v.as_str())?.to_string();
+                let role = msg
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let text =
+                    peri_acp_types::messages::strip_system_reminders(&extract_message_text(msg));
+                let text = text.trim();
+                if role != "user" || text.is_empty() {
+                    return None;
+                }
+                Some(RewindMessage {
+                    id,
+                    role,
+                    preview: text.chars().take(200).collect(),
+                })
+            })
+            .collect(),
+    };
+    *crate::kit::atoms::REWIND_PREVIEW.state().write() = Some(preview);
     state.phase = SessionPhase::Idle;
     state.publish_barrier();
 

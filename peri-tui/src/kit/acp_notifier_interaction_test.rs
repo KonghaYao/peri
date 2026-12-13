@@ -33,10 +33,10 @@ async fn test_request_permission_forwards_hitl_pending_event() {
             request_id_json: "\"req-123\"".into(),
             params: json!({
                 "sessionId": "s1",
-                "toolCall": {
+                "subject": {"type":"tool_call", "toolCall": {
                     "title": "Bash",
                     "rawInput": {"command": "rm -rf /"}
-                },
+                }},
                 "options": []
             }),
         })
@@ -73,7 +73,7 @@ async fn test_request_permission_queued_events_keep_number_and_string_ids_atomic
                 request_id_json: serde_json::to_string(&id).expect("request permission queued events keep number and string ids atomic: fixture must serialize to JSON"),
                 params: json!({
                     "sessionId": "s1",
-                    "toolCall": {"title": title, "rawInput": {"marker": title}},
+                    "subject": {"type":"tool_call", "toolCall": {"title": title, "rawInput": {"marker": title}}},
                     "options": []
                 }),
             })
@@ -182,7 +182,7 @@ async fn test_interaction_notifier_has_no_pending_atom_side_effect() {
         .send(AcpNotification::RequestPermission {
             owner: Default::default(),
             request_id_json: "1".into(),
-            params: json!({"sessionId":"s1","toolCall":{"title":"new","rawInput":null}}),
+            params: json!({"sessionId":"s1","subject": {"type":"tool_call", "toolCall":{"title":"new","rawInput":null}}}),
         })
         .await
         .expect("interaction notifier has no pending atom side effect: fixture task and request must complete successfully");

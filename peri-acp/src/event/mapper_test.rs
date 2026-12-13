@@ -1,10 +1,11 @@
-use agent_client_protocol::schema::v1::ContentBlock;
-use agent_client_protocol::schema::v1::PlanEntryPriority;
-use agent_client_protocol::schema::v1::PlanEntryStatus;
-use agent_client_protocol::schema::v1::SessionUpdate;
-use agent_client_protocol_schema::v1::{
-    ToolCallContent, ToolCallStatus, ToolCallUpdateFields, ToolKind,
+use agent_client_protocol_schema::v2::ContentBlock;
+use agent_client_protocol_schema::v2::PlanEntryPriority;
+use agent_client_protocol_schema::v2::PlanEntryStatus;
+use agent_client_protocol_schema::v2::SessionUpdate;
+use agent_client_protocol_schema::v2::{
+    PlanUpdate, PlanUpdateContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
+use agent_client_protocol_schema::MaybeUndefined;
 use peri_acp_types::command::{CommandFeedback, FeedbackChannel, FeedbackLevel};
 use peri_acp_types::event::{
     BackgroundTaskResult, CompactStrategy, CompactTrigger, ExecutorEvent, TodoEntry, TodoStatus,
@@ -324,7 +325,7 @@ fn test_tool_end_carries_title() {
         SessionUpdate::ToolCallUpdate(update) => {
             assert_eq!(update.tool_call_id.0.as_ref(), "tc-123");
             // title 必须携带工具名，不能为空
-            let title = update.fields.title.as_deref().unwrap_or("");
+            let title = update.title.value().map(String::as_str).unwrap_or("");
             assert_eq!(title, "Bash", "ToolCallUpdate.title 应为工具名");
         }
         other => panic!("预期 ToolCallUpdate，实际: {:?}", other),
@@ -355,10 +356,7 @@ fn test_tool_end_projects_safe_subagent_failure_allowlist() {
     let SessionUpdate::ToolCallUpdate(update) = &mapped[0].updates[0] else {
         panic!("expected ToolCallUpdate");
     };
-    let meta = update
-        .meta
-        .as_ref()
-        .expect("safe facts should be projected");
+    let meta = update.meta.value().expect("safe facts should be projected");
     assert_eq!(
         meta["peri"]["subagentFailure"]["child_thread_id"],
         "child-1"
@@ -388,13 +386,13 @@ fn test_tool_end_success_writes_standard_output_content() {
     match &mapped[0].updates[0] {
         SessionUpdate::ToolCallUpdate(update) => {
             assert_eq!(
-                update.fields.status,
-                Some(ToolCallStatus::Completed),
+                update.status,
+                MaybeUndefined::Value(ToolCallStatus::Completed),
                 "成功状态应为 completed"
             );
-            assert_eq!(tool_call_output_text(&update.fields), "done");
+            assert_eq!(tool_call_output_text(update), "done");
             assert!(
-                update.fields.raw_output.is_some(),
+                update.raw_output.is_value(),
                 "raw_output 必须保留以维持机器消费兼容"
             );
         }
@@ -422,7 +420,7 @@ fn test_tool_end_images_use_standard_content_and_keep_raw_output_text() {
     let mapped = crate::event::mapper::map_event(&event, 200_000, &PeriCaps::default());
     match &mapped[0].updates[0] {
         SessionUpdate::ToolCallUpdate(update) => {
-            let content = update.fields.content.as_ref().expect("content 必须存在");
+            let content = update.content.value().expect("content 必须存在");
             assert!(
                 matches!(
                     &content[0],
@@ -440,15 +438,15 @@ fn test_tool_end_images_use_standard_content_and_keep_raw_output_text() {
             });
             let image = image.expect("图片必须以标准 content 块透传");
             assert_eq!(image.data, "AQID");
-            assert_eq!(image.mime_type, "image/png");
+            assert_eq!(image.mime_type.as_ref(), "image/png");
             assert_eq!(
-                tool_call_output_text(&update.fields),
+                tool_call_output_text(update),
                 "Image read\n[image: image/png]",
                 "文本投影不得重复图片载荷"
             );
             assert_eq!(
-                update.fields.raw_output,
-                Some(serde_json::Value::String(
+                update.raw_output,
+                MaybeUndefined::Value(serde_json::Value::String(
                     "Image read\n[image: image/png]".to_string()
                 )),
                 "rawOutput 保持字符串（旧消费方兼容）"
@@ -474,11 +472,11 @@ fn test_tool_end_typed_projection_keeps_status_summary_in_raw_output() {
     let mapped = crate::event::mapper::map_event(&event, 200_000, &PeriCaps::default());
     match &mapped[0].updates[0] {
         SessionUpdate::ToolCallUpdate(update) => {
-            assert_eq!(update.fields.status, Some(ToolCallStatus::Failed));
-            assert!(tool_call_output_text(&update.fields).contains("status: failed"));
+            assert_eq!(update.status, MaybeUndefined::Value(ToolCallStatus::Failed));
+            assert!(tool_call_output_text(update).contains("status: failed"));
             assert_eq!(
-                update.fields.raw_output,
-                Some(serde_json::Value::String(output.to_string()))
+                update.raw_output,
+                MaybeUndefined::Value(serde_json::Value::String(output.to_string()))
             );
         }
         other => panic!("预期 ToolCallUpdate，实际: {other:?}"),
@@ -502,10 +500,10 @@ fn test_tool_end_preserves_read_truncation_metadata_in_standard_content() {
     let mapped = crate::event::mapper::map_event(&event, 200_000, &PeriCaps::default());
     match &mapped[0].updates[0] {
         SessionUpdate::ToolCallUpdate(update) => {
-            assert_eq!(tool_call_output_text(&update.fields), output);
+            assert_eq!(tool_call_output_text(update), output);
             assert_eq!(
-                update.fields.raw_output,
-                Some(serde_json::Value::String(output.to_string()))
+                update.raw_output,
+                MaybeUndefined::Value(serde_json::Value::String(output.to_string()))
             );
         }
         other => panic!("预期 ToolCallUpdate，实际: {other:?}"),
@@ -528,10 +526,10 @@ fn test_tool_end_failure_writes_standard_output_content() {
     let mapped = crate::event::mapper::map_event(&event, 200_000, &PeriCaps::default());
     match &mapped[0].updates[0] {
         SessionUpdate::ToolCallUpdate(update) => {
-            assert_eq!(update.fields.status, Some(ToolCallStatus::Failed));
-            assert_eq!(tool_call_output_text(&update.fields), "command not found");
+            assert_eq!(update.status, MaybeUndefined::Value(ToolCallStatus::Failed));
+            assert_eq!(tool_call_output_text(update), "command not found");
             assert!(
-                update.fields.raw_output.is_some(),
+                update.raw_output.is_value(),
                 "raw_output 必须保留以维持机器消费兼容"
             );
         }
@@ -556,15 +554,15 @@ fn test_tool_end_failure_empty_output_uses_stable_fallback() {
     let mapped = crate::event::mapper::map_event(&event, 200_000, &PeriCaps::default());
     match &mapped[0].updates[0] {
         SessionUpdate::ToolCallUpdate(update) => {
-            assert_eq!(update.fields.status, Some(ToolCallStatus::Failed));
-            let text = tool_call_output_text(&update.fields);
+            assert_eq!(update.status, MaybeUndefined::Value(ToolCallStatus::Failed));
+            let text = tool_call_output_text(update);
             assert_eq!(text, "Tool execution failed", "fallback 文案必须稳定非空");
             assert!(
                 !text.contains("SECRET") && !text.contains("panic"),
                 "fallback 不得携带内部细节"
             );
             assert!(
-                update.fields.raw_output.is_some(),
+                update.raw_output.is_value(),
                 "raw_output 必须保留以维持机器消费兼容"
             );
         }
@@ -602,13 +600,13 @@ fn test_tool_end_failure_wire_shape() {
     assert!(obj.contains_key("rawOutput"), "rawOutput 必须保留");
 }
 
-/// 提取 `ToolCallUpdateFields.content` 中唯一 Text block 的文本。
+/// 提取 `ToolCallUpdate.content` 中唯一 Text block 的文本。
 ///
 /// 图片块可以追加在文本之后（工具结果图片），但文本块必须恰好一个。
-fn tool_call_output_text(fields: &ToolCallUpdateFields) -> String {
+fn tool_call_output_text(fields: &ToolCallUpdate) -> String {
     let content = fields
         .content
-        .as_deref()
+        .value()
         .expect("标准 output content 必须存在");
     let texts: Vec<&str> = content
         .iter()
@@ -737,7 +735,7 @@ fn test_tool_end_images_follow_display_byte_budget() {
     let SessionUpdate::ToolCallUpdate(update) = &mapped[0].updates[0] else {
         panic!("expected ToolCallUpdate");
     };
-    let content = update.fields.content.as_deref().expect("content");
+    let content = update.content.value().expect("content");
     let images: Vec<_> = content
         .iter()
         .filter_map(|block| match block {
@@ -752,13 +750,13 @@ fn test_tool_end_images_follow_display_byte_budget() {
     assert_eq!(
         update
             .meta
-            .as_ref()
+            .value()
             .and_then(|meta| meta["peri"].get(peri_acp_types::tools::TOOL_IMAGES_OMITTED_META_KEY)),
         Some(&serde_json::json!(1)),
         "单张超限必须报告省略数"
     );
     assert_eq!(
-        tool_call_output_text(&update.fields),
+        tool_call_output_text(update),
         text,
         "文本占位 `[image: mime]` 不受展示预算影响"
     );
@@ -798,7 +796,7 @@ fn test_tool_end_images_respect_cumulative_display_budget() {
     let SessionUpdate::ToolCallUpdate(update) = &mapped[0].updates[0] else {
         panic!("expected ToolCallUpdate");
     };
-    let content = update.fields.content.as_deref().expect("content");
+    let content = update.content.value().expect("content");
     let image_count = content
         .iter()
         .filter(|block| {
@@ -813,7 +811,7 @@ fn test_tool_end_images_respect_cumulative_display_budget() {
     assert_eq!(
         update
             .meta
-            .as_ref()
+            .value()
             .and_then(|meta| meta["peri"].get(peri_acp_types::tools::TOOL_IMAGES_OMITTED_META_KEY)),
         Some(&serde_json::json!(1))
     );

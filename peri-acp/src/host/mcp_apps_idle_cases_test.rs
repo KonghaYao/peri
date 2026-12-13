@@ -44,14 +44,14 @@ async fn idle_app_callback_is_approved_by_session_router_and_runs_once() {
     );
     let frames = transport.permission_frames();
     assert_eq!(frames.len(), 1, "审批帧必须送达在线 endpoint");
-    assert_eq!(frames[0]["sessionId"], SESSION);
-    assert!(
-        frames[0]["toolCall"]["title"]
-            .as_str()
-            .is_some_and(|title| title.contains(APP_TOOL)),
-        "审批帧必须携带被审批的目标，实际: {}",
-        frames[0]
-    );
+    let frame = &frames[0];
+    assert_eq!(frame["sessionId"], SESSION);
+    assert!(frame.get("toolCall").is_none());
+    assert_eq!(frame["subject"]["type"], "tool_call");
+    let tool = &frame["subject"]["toolCall"];
+    assert_eq!(tool["name"], format!("mcp__{SERVER}__{APP_TOOL}"));
+    assert_eq!(frame["title"], tool["name"]);
+    assert_eq!(tool["status"], "pending");
     assert_eq!(
         raw.into_value()["content"][0]["text"],
         json!("canvas ready"),

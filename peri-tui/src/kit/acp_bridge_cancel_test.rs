@@ -10,7 +10,6 @@ use crate::acp_client::AcpTuiClient;
 
 use crate::kit::acp_notifier::spawn_kit_notifier;
 use crate::kit::tui_render_unit::TuiRenderUnit;
-use peri_acp::event::AcpEvent;
 use peri_acp::transport::AcpTransport;
 use peri_acp::transport::types::IncomingMessage;
 use serde_json::json;
@@ -33,10 +32,12 @@ async fn cancel_streaming_output(chunk_kinds: &[&str]) {
 
     server
         .send_notification(
-            "peri/agent_event",
-            json!({"sessionId":"s1", "event": AcpEvent::ExecutionStarted {
-                generation:"generation-1".into(), request_id:"streaming-1".into(),
-            }}),
+            "session/update",
+            json!({
+                "sessionId":"s1",
+                "update":{"sessionUpdate":"state_update","state":"running"},
+                "_meta":{"peri.requestId":"streaming-1","peri.generation":"generation-1","peri.runKind":"execution"},
+            }),
         )
         .await
         .expect("cancel streaming output: fixture task and request must complete successfully");
@@ -82,8 +83,12 @@ async fn cancel_streaming_output(chunk_kinds: &[&str]) {
     );
     server
         .send_notification(
-            "peri/agent_event_done",
-            json!({"sessionId":"s1", "requestId":"streaming-1", "stopReason":"cancelled"}),
+            "session/update",
+            json!({
+                "sessionId":"s1",
+                "update":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"},
+                "_meta":{"peri.requestId":"streaming-1"}
+            }),
         )
         .await
         .expect("cancel streaming output: fixture task and request must complete successfully");

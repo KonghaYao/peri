@@ -27,9 +27,9 @@
 //! dropped late chunk or a second row, and both break "one row is the item".
 //!
 //! Turn lifecycle (`turn: started/completed/failed`) is owned here as well:
-//! the gateway opens the turn before `session/prompt` and closes it from the
+//! the gateway opens the turn before `_peri/turn` and closes it from the
 //! prompt response, or — after a steer handoff — from the queued run that
-//! continues the turn (`user_input_run_started` … `peri/agent_event_done`).
+//! continues the turn (running and idle `session/update` frames).
 //!
 //! A steer does not open a second Swarm turn: the host cancels the in-flight
 //! attempt and runs the handed-off input as a queued run. The prompt resolves
@@ -73,7 +73,7 @@ pub enum PermissionStart {
     /// A current pending approval exists; the caller answers it later through
     /// [`ItemLog::respond_approval`] and the original ACP JSON-RPC id.
     Pending,
-    /// The request cannot belong to a gateway turn (no open `session/prompt`).
+    /// The request cannot belong to a gateway turn (no open `_peri/turn`).
     /// There is no one to answer it, so the caller refuses it explicitly
     /// instead of leaving a dangling approval forever.
     Refuse,
@@ -82,23 +82,22 @@ pub enum PermissionStart {
 /// One pending approval, kept only in this actor generation.
 #[derive(Clone, Debug)]
 struct PendingApproval {
-    action: RequiredAction,
-    /// Original `session/request_permission` JSON-RPC id; never public.
+    action: Value,
+    /// Original ACP request id; never public.
     acp_request_id: Value,
-    /// ACP `session/prompt` request id that owned the tool call (execution
+    /// ACP `_peri/turn` request id that owned the tool call (execution
     /// generation). An answer from a later turn cannot match it.
     turn_request_id: String,
     /// `seq` of the persisted `approval` item that opened it.
     item_seq: u64,
-    /// Unix seconds after which the host no longer accepts an answer
-    /// (`peri_acp_types::interaction::APPROVAL_WAIT`).
+    /// Unix deadline for the host wait, or i64::MAX if disabled.
     deadline_unix: i64,
 }
 
 /// Terminal fact of one approval, kept for idempotent retries and diagnostics.
 #[derive(Clone, Debug)]
 struct SettledApproval {
-    decision: Option<ApprovalDecision>,
+    decision: Option<&'static str>,
     reason: SettlementReason,
     /// `InputSubmission` idempotency key of the accepted answer, if any.
     input_id: Option<String>,
@@ -110,7 +109,7 @@ impl SettledApproval {
     fn receipt(&self, request_id: &str, disposition: &'static str) -> ApprovalReceipt {
         ApprovalReceipt {
             request_id: request_id.to_owned(),
-            decision: self.decision.map(|decision| decision.as_str().to_owned()),
+            decision: self.decision.map(str::to_owned),
             reason: self.reason.as_str().to_owned(),
             input_id: self.input_id.clone(),
             disposition: disposition.to_owned(),
@@ -402,7 +401,7 @@ struct LogState {
     /// turn the first one still owns.
     ///
     /// A queued run claims the smallest generation left here when its
-    /// `user_input_run_started` is ingested. Run starts arrive in claim order:
+    /// a queued running state is ingested. Run starts arrive in claim order:
     /// the service serializes each steer's reservation with its enqueue and
     /// dispatch on one per-session lock, and the host starts a queued run in
     /// enqueue order, so the oldest unclaimed steer is the one that run was

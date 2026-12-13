@@ -90,18 +90,13 @@ pub struct DeploymentApiKey(String);
 impl DeploymentApiKey {
     pub fn new(value: impl Into<String>) -> Result<Self, ConfigError> {
         let value = value.into();
-        if value.is_empty() {
-            return Err(ConfigError::invalid(API_KEY_ENV, "must not be empty"));
+        if value.len() < 16 || !value.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(ConfigError::invalid(
+                API_KEY_ENV,
+                "use at least 16 visible ASCII bytes without spaces, e.g. openssl rand -hex 32",
+            ));
         }
         Ok(Self(value))
-    }
-
-    /// The raw value, **only** for constructing an outbound `Authorization`
-    /// header towards the internal LLM gateway. Never log it, serialize it or
-    /// include it in an error message or a test assertion.
-    #[must_use]
-    pub(crate) fn expose(&self) -> &str {
-        &self.0
     }
 
     /// Constant-time comparison for the `Authorization: Bearer` value.

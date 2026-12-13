@@ -492,8 +492,18 @@ async fn bad_mount_tag_rolls_back_credential_changes_and_public_queries_do_not_o
     fixture.close().await;
 }
 
+#[test]
+fn rekey_diagnostic_reports_the_required_schema_version() {
+    assert_eq!(
+        VaultRekeyError::SchemaUnavailable.to_string(),
+        format!(
+            "vault rekey requires an accessible Swarm state schema v{SWARM_STATE_SCHEMA_VERSION}"
+        )
+    );
+}
+
 #[tokio::test]
-async fn rekey_does_not_initialize_a_schema_and_an_empty_v2_has_no_new_key_pin() {
+async fn rekey_does_not_initialize_a_schema_and_an_empty_current_schema_has_no_new_key_pin() {
     let Some(fixture) = TestSchema::create().await else {
         return;
     };

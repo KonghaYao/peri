@@ -1,4 +1,4 @@
-//! 历史页消费者——HISTORY_PAGES_TX channel → `session/load`（带 cursor 的历史页）。
+//! 历史页消费者——HISTORY_PAGES_TX channel → `_peri/history/read`（带 cursor 的历史页）。
 //!
 //! ## 设计
 //!

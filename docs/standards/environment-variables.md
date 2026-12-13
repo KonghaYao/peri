@@ -32,7 +32,6 @@ Compact 的三项环境变量在宿主装配时覆盖 `config.compact`；Agent �
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
-| `PERI_ACP_SETUP` | 首次配置向导开关；去首尾空白后按 ASCII 大小写不敏感接受 `1` / `true` / `on` / `yes`，在 `peri` 与 `peri acp` 入口都进入同一个一次性向导；其他值（含空串）不启用，显式 `--setup` 优先。向导保存成功退出 0，取消或未完成退出非零。缺省不启用；与 `--settings-stdin` 同时请求向导（无论 CLI 还是环境来源）按参数错误拒绝。 | `peri-tui/src/startup.rs` |
 
 ## MCP、工具与会话
 
@@ -138,7 +137,7 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
-| `PERI_SWARM_VAULTS_ENABLED` | Vaults 启动门控，默认 `false`；接受 `1/true/yes/on`、`0/false/no/off`，非法值拒绝启动。开启时核验非空密文的 key ID、强制现有 gateway listener 使用 TLS，并要求在打开数据库前通过 TLS 配置与上一运行周期停止探针。关闭时不读主密钥值或 TLS 文件、不访问私桥，状态库仍初始化或升级到当前 schema 版本（v3）。 | `peri-swarm/src/config_vaults.rs`、`peri-swarm/src/bootstrap_vaults.rs` |
+| `PERI_SWARM_VAULTS_ENABLED` | Vaults 启动门控，默认 `false`；接受 `1/true/yes/on`、`0/false/no/off`，非法值拒绝启动。开启时核验非空密文的 key ID、强制现有 gateway listener 使用 TLS，并要求在打开数据库前通过 TLS 配置与上一运行周期停止探针。关闭时不读主密钥值或 TLS 文件、不访问私桥，状态库仍初始化或升级到 schema v4。网关在事务内校验并迁移已有的 v1、v2、v3 库。离线 `vault-rekey` 要求库已是 v4。 | `peri-swarm/src/config_vaults.rs`、`peri-swarm/src/bootstrap_vaults.rs` |
 | `PERI_SWARM_VAULT_KEY_ENV` | 当前主密钥的变量**名**，默认 `PERI_SWARM_VAULT_KEY`；目标值仅在启用启动或离线 `vault-rekey` 时读取。 | `peri-swarm/src/config_vaults.rs` |
 | `PERI_SWARM_VAULT_NEXT_KEY_ENV` | 下一把主密钥的变量**名**，无默认；仅离线 `vault-rekey` 读取，必须与当前目标不同。 | `peri-swarm/src/config_vaults.rs` |
 | `PERI_SWARM_VAULT_TLS_CERT_FILE` | 仅在启用时读取。网关证书链的绝对 PEM 文件路径；部署以只读文件提供，缺失或非法拒绝启动，不退回明文。 | `peri-swarm/src/bootstrap_vaults/tls.rs` |
@@ -163,6 +162,9 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
+| `PERI_SWARM_API_KEY` | 网关 Bearer 密钥，直接启动时必填，至少 16 个可见 ASCII 字节，不允许空白。旧密钥过短时须先轮换并更新调用方。[Mini 本机启动器](../reference/swarm-mini.md)首次启动可生成并保存独立的网关与 Sandbox 凭据。 | `peri-swarm/src/config.rs`、`scripts/mini.py` |
+| `PERI_MINI_DATA` | 本机启动器的专用数据目录，默认 `~/.local/state/peri-mini`。自定义值须为绝对路径，不能使用符号链接。 | `scripts/mini.py` |
+| `PERI_SWARM_SESSION_IDLE_SECS` | Mini 的会话空闲回收周期，单位为秒，默认 300，设为 `0` 可关闭。到期时仍有活动 cron、在途任务或订阅的宿主保留到后续复核。Cluster 使用 Rivet 休眠机制。 | `peri-swarm/src/config.rs`、`peri-swarm/src/actor/service/retirement.rs` |
 | `PERI_SWARM_STATS_INTERVAL_SECS` | 周期运行状态快照的秒数，默认 `60`；非负整数，`0` 关闭周期日志，非法值拒绝启动。关闭周期日志时仍在进程 `host_stop` 之后输出一次 `shutdown` 快照；快照只含计数、枚举与进程事实，不含会话 ID、工具名、URL 或凭据。完整网关变量表见 [peri-swarm 运维说明](../../peri-swarm/README.md#环境变量网关)。 | `peri-swarm/src/config.rs`、`peri-swarm/src/bootstrap/maintenance.rs`、`peri-swarm/src/observability/snapshot.rs` |
 
 `peri-swarm check-config` **不新增环境变量**。它读取与启动入口相同的网关、Vault、Rivet 与

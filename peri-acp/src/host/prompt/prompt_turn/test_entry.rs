@@ -1,4 +1,4 @@
-//! 测试入口：保留 `session/prompt` 的 response-only 宿主契约。
+//! 测试入口：保留 `_peri/turn` 的 response-only 宿主契约。
 
 use std::sync::Arc;
 
@@ -31,6 +31,7 @@ pub(crate) async fn run_prompt(
         cont_tx,
         continuation,
         input_ticket,
+        None,
     )
     .await
     .map(|outcome| outcome.response)

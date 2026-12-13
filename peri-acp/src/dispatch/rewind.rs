@@ -245,7 +245,6 @@ pub async fn rewind_execute(
 
     let session_id = params
         .get("sessionId")
-        .or_else(|| params.get("session_id"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| AcpError::new(-32602, "missing sessionId"))?
         .to_string();

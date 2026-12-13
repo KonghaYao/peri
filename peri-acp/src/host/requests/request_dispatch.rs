@@ -44,10 +44,7 @@ pub(crate) async fn handle_request_for_connection(
     transport: &Arc<dyn crate::transport::AcpTransport>,
     connection: ConnectionFacts,
 ) -> Result<Value, AcpError> {
-    let session_id = params
-        .get("sessionId")
-        .or_else(|| params.get("session_id"))
-        .and_then(Value::as_str);
+    let session_id = params.get("sessionId").and_then(Value::as_str);
     if method == "peri/mcp/control" {
         let prepared = mcp_control::prepare(params, &connection, sessions)?;
         return mcp_control::execute(prepared).await;
@@ -62,12 +59,7 @@ pub(crate) async fn handle_request_for_connection(
     };
     let lifecycle = matches!(
         method,
-        "session/new"
-            | "session/load"
-            | "session/resume"
-            | "session/fork"
-            | "session/close"
-            | "session/delete"
+        "session/new" | "session/resume" | "session/fork" | "session/close" | "session/delete"
     );
     let environment = session_id
         .and_then(|id| sessions.get(id))
@@ -82,7 +74,6 @@ pub(crate) async fn handle_request_for_connection(
     if matches!(
         method,
         "session/rewind"
-            | "session/set_mode"
             | "session/set_config_option"
             | "session/rename"
             | "workflow/resume"
@@ -111,16 +102,15 @@ pub(crate) async fn handle_request_for_connection(
     let result = match method {
         "initialize" => session_lifecycle::handle_initialize(params, cfg),
         "session/new" => session_lifecycle::handle_new(params, cfg, sessions).await,
-        "session/set_mode" => config_options::handle_set_mode(params, cfg, transport).await,
         "session/set_config_option" => {
             config_options::handle_set_config_option(params, cfg, sessions, transport).await
         }
-        // 生产 `ServerLoop` 在进入本分派前已把 session/load、session/resume、
+        // 生产 `ServerLoop` 在进入本分派前已把 session/resume、
         // session/fork 分流到 `*_shared` 路径；以下三个分支只服务进程内/测试入口，
         // 因此旧 `prepare_existing` 的锁内 I/O 不在生产路径上。
         // 初始 load 的回放标记与代次戳按**当前连接**的协商结果决定（REQ §5.3）：
         // 分页准入（`history_pagination`）与回放能力集（`caps`）都来自本连接的事实快照。
-        "session/load" => {
+        "session/resume" if super::super::replay_requested(params)? => {
             session_lifecycle::handle_load(params, cfg, sessions, transport, connection).await
         }
         "session/list" => session_lifecycle::handle_list(params, cfg).await,
@@ -188,13 +178,10 @@ pub(crate) async fn handle_request_for_connection(
         "mcp/oauth_cancel" => mcp_oauth::handle_oauth_cancel(params, cfg, &connection),
         _ => Err(AcpError::new(-32601, format!("Method not found: {method}"))),
     };
-    if matches!(
-        method,
-        "session/new" | "session/load" | "session/resume" | "session/fork"
-    ) {
+    if matches!(method, "session/new" | "session/resume" | "session/fork") {
         if let Ok(value) = &result {
             let id = value.get("sessionId").and_then(Value::as_str).or_else(|| {
-                matches!(method, "session/load" | "session/resume")
+                matches!(method, "session/resume")
                     .then(|| params.get("sessionId").and_then(Value::as_str))
                     .flatten()
             });
@@ -213,7 +200,7 @@ pub(crate) async fn handle_request_for_connection(
 
 /// 把会话 `TaskManager` 与任务事件订阅接到本会话的 MCP 池。
 ///
-/// 生产 `session/load` / `session/resume` / `session/fork` 走 `ServerLoop` 的
+/// 生产 `session/resume` / `session/fork` 走 `ServerLoop` 的
 /// 分阶段恢复路径，不经过 [`handle_request_for_connection`]；它们同样必须在
 /// 会话发布后调用本函数，否则 MCP 工具调用会被 `begin_external_task_execution`
 /// 以 "session task manager unavailable" 拒绝。

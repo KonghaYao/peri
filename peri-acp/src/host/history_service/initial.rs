@@ -5,7 +5,7 @@
 //! 幂等表，因此 requestKey 在 initial/open 之间共享高水位；initial 的过期语义是
 //! `delivery_expired`，不是普通操作的 `operation_expired`。
 //!
-//! 本模块不解析 `session/load` 的 wire 参数（由 `host::history_v2_load` 在装配前完成）；
+//! 本模块不解析 `session/resume` 的 wire 参数（由 `host::history_v2_load` 在装配前完成）；
 //! executionReady 的真实值由调用方计算，服务只透传并在失败 effect 中如实表达。
 
 use std::sync::Arc;
@@ -26,32 +26,32 @@ use super::{build_page, AttemptGuard, HistoryV2Service, ServiceState};
 use crate::host::live_delivery::{LiveCandidate, LiveDelivery};
 use crate::transport::types::AcpError;
 
-/// 路由层交给 initial 的连接事实。`session_id` 来自外层 `session/load` 参数。
+/// 路由层交给 initial 的连接事实。`session_id` 来自外层 `session/resume` 参数。
 pub(crate) struct HistoryInitialContext {
     pub(crate) session_id: String,
     pub(crate) backend: Option<Arc<dyn HistoryV2Backend>>,
     pub(crate) negotiated: bool,
     pub(crate) limits: HistoryLimits,
     pub(crate) runtime_generation: String,
-    /// 由 `session/load` 在恢复装配后计算：正文仍驻留 Host 且会话未关闭。
+    /// 由 `session/resume` 在恢复装配后计算：正文仍驻留 Host 且会话未关闭。
     pub(crate) execution_ready: bool,
     /// 本连接的实时投递注册表。生产 V2 load 必须提供；只有服务层单元测试退化为
     /// 使用 `live_boundary` 的固定边界。
     pub(crate) live: Option<Arc<LiveDelivery>>,
     /// 无实时注册表时的固定边界（测试/无连接上下文）。
     pub(crate) live_boundary: HistoryLiveBoundary,
-    /// 完整 `session/load` 响应中除 initial 结果本身以外的字节数（标准配置字段、
+    /// 完整 `session/resume` 响应中除 initial 结果本身以外的字节数（标准配置字段、
     /// JSON-RPC 包络与 `_meta` 键）。预算复核必须把它计入 `maxResponseBytes`。
     pub(crate) reserved_response_bytes: u64,
 }
 
 impl HistoryV2Service {
-    /// 构建 `session/load` 首屏。成功时返回与 open 共用快照/票据的 initial 结果。
+    /// 构建 `session/resume` 首屏。成功时返回与 open 共用快照/票据的 initial 结果。
     ///
     /// FIX-05：先准备、后提交。准备阶段（窗口候选、候选实时流、页面、bodyRef、校验、
     /// 预算）不撤销旧窗口或旧实时流；只有单锁提交成功后才关闭旧窗口并切换候选流。
     ///
-    /// 总期限使用独立的 `initial_timeout`（生产 60s，与 `session/load` 冷启动一致）；
+    /// 总期限使用独立的 `initial_timeout`（生产 60s，与 `session/resume` 冷启动一致）；
     /// 超时 drop 内部 future 会触发窗口/候选 guard，旧状态保持不变。
     pub(crate) async fn initial(
         &self,

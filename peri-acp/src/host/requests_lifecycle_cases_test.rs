@@ -163,8 +163,8 @@ async fn test_rename_persists_title_and_pushes_session_info_update() {
     // 真实创建线程（id 即 session id），与 session/new 后的持久层状态一致
     let sid = crate::host::requests::tests::create_bound_fixture(&cfg, cwd, None).await;
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({ "sessionId": sid }),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"}, "sessionId": sid }),
         &cfg,
         &mut sessions,
         &transport,

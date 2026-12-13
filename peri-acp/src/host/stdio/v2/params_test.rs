@@ -3,30 +3,18 @@ use super::{initialize_params, prompt_blocks, setup_params};
 use serde_json::json;
 
 #[test]
-fn v2_negotiation_never_inherits_v1_client_tool_capabilities() {
-    let params = initialize_params(&json!({
-        "info":{"name":"client","version":"1"}, "capabilities": {"terminal":true}
-    }))
-    .unwrap();
-    assert!(params["clientCapabilities"].get("terminal").is_none());
-    assert_eq!(params["protocolVersion"], 1);
-    assert!(initialize_params(&json!({"info":{"name":"client"}})).is_err());
-}
-
-#[test]
-fn initialize_keeps_the_client_elicitation_declaration_and_internal_caps() {
-    let params = initialize_params(&json!({
+fn initialize_keeps_v2_peer_declarations_and_adds_internal_capabilities() {
+    let params = initialize_params(json!({
         "protocolVersion": 2,
         "info": {"name": "client", "version": "1"},
-        "capabilities": {"elicitation": {"form": {}}, "auth": {"terminal": {}}}
+        "capabilities": {"elicitation": {"form": {}}, "_meta":{"peri.extensions":true}}
     }))
     .unwrap();
-    let capabilities = &params["clientCapabilities"];
+    assert_eq!(params["protocolVersion"], 2);
+    assert_eq!(params["info"]["name"], "client");
+    let capabilities = &params["capabilities"];
     assert_eq!(capabilities["elicitation"], json!({"form": {}}));
-    assert!(
-        capabilities.get("auth").is_none(),
-        "v2 has no authentication to forward"
-    );
+    assert_eq!(capabilities["_meta"]["peri.extensions"], true);
     assert_eq!(capabilities["_meta"]["peri.userInputQueue"], true);
     assert_eq!(capabilities["_meta"]["peri.replay"], true);
 }
@@ -71,9 +59,20 @@ fn prompt_content_accepts_text_image_and_resource_links_only() {
         {"type": "resource_link", "uri": "file:///notes.md", "name": "notes.md"}
     ]}))
     .unwrap();
-    let blocks = accepted.as_array().unwrap();
+    assert_eq!(
+        json!(accepted.content),
+        json!([
+            {"type":"text","text":"hello"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},
+            {"type":"text","text":"notes.md: file:///notes.md"}
+        ])
+    );
+    let blocks = accepted.echo.as_array().unwrap();
     assert_eq!(blocks[0]["type"], "text");
-    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(
+        blocks[1],
+        json!({"type":"image","mimeType":"image/png","data":"AA=="})
+    );
     assert_eq!(blocks[2]["type"], "text");
     assert_eq!(blocks[2]["text"], "notes.md: file:///notes.md");
 
@@ -90,4 +89,49 @@ fn prompt_content_accepts_text_image_and_resource_links_only() {
             "{unsupported}"
         );
     }
+}
+
+#[test]
+fn individual_peri_flags_do_not_negotiate_the_extension_surface() {
+    let params = initialize_params(json!({
+        "protocolVersion":2, "info":{"name":"client","version":"1"},
+        "capabilities": {"_meta":{
+            "peri.history":{"versions":[2]}, "peri.agentEvent":true,
+            "peri.historyPagination":true, "other.example/cap":1
+        }}
+    }))
+    .unwrap();
+    assert_eq!(
+        params["capabilities"]["_meta"],
+        json!({
+            "other.example/cap":1,"peri.userInputQueue":true,"peri.replay":true
+        })
+    );
+}
+
+#[test]
+fn extensions_negotiate_only_routes_supported_over_stdio() {
+    let mut params = json!({
+        "protocolVersion":2,"info":{"name":"sdk","version":"1"},
+        "capabilities":{"_meta":{
+            "peri.extensions":true, "peri.historyWindowV1":true, "peri.historyPagination":true,
+            "peri.agentActivity":true, "peri.oauth":true,"peri.mcpControlV1":true,
+            "peri.rewind":true, "peri.prediction":true, "peri.agentEvent":true,
+            "peri.sessionWorkspaceV1":true,"peri.tokenStats":true,"peri.planEntryActiveForm":true,
+            "peri.systemReminder":true,"peri.unstableEvent":true, "other/cap":1
+        }}
+    });
+    let forwarded = initialize_params(params.clone()).unwrap();
+    assert_eq!(
+        forwarded["capabilities"]["_meta"],
+        json!({
+            "peri.extensions":true,"peri.userInputQueue":true,"peri.replay":true,
+            "peri.historyPagination":true,"peri.agentEvent":true,"peri.sessionWorkspaceV1":true,
+            "peri.tokenStats":true,"peri.planEntryActiveForm":true,
+            "peri.systemReminder":true,"peri.unstableEvent":true,"other/cap":1
+        })
+    );
+    params["capabilities"]["_meta"]["peri.history"] =
+        json!({"versions":[2],"requestedProfile":"windowed"});
+    assert_eq!(initialize_params(params).unwrap_err().code, -32602);
 }

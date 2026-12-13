@@ -1,6 +1,6 @@
 //! ACP request wrappers for capabilities, prompts, configuration, and cancellation.
 
-use agent_client_protocol::schema::v1::PromptResponse;
+use peri_acp::host::TurnResult;
 use peri_acp::transport::AcpTransport;
 use peri_acp::transport::types::AcpError;
 use peri_acp_types::PeriCaps;
@@ -80,11 +80,54 @@ impl AcpTuiClient {
         self.transport.send_request(method, params).await
     }
 
-    /// 上送 ui 域命令明细（设计 §88 / Phase 3 caps 通道：`clientCapabilities._meta.
+    /// Print has no UI, history window or command registry to populate.
+    pub async fn initialize_print(&self) -> Result<(), AcpError> {
+        let meta = PeriCaps {
+            token_stats: true,
+            usage_coverage: true,
+            ..PeriCaps::default()
+        }
+        .to_agent_meta();
+        self.initialize_v2("peri-print", meta).await.map(|_| ())
+    }
+
+    async fn initialize_v2(
+        &self,
+        name: &str,
+        mut meta: serde_json::Map<String, Value>,
+    ) -> Result<Value, AcpError> {
+        meta.insert("peri.extensions".into(), Value::Bool(true));
+        let params = json!({
+            "protocolVersion": 2,
+            "info": {"name":name,"version":env!("CARGO_PKG_VERSION")},
+            "capabilities": {
+                // ACP elicitation modes this client can render. Declared independently
+                // of the MCP server capability (Peri only renders what the host shows).
+                "elicitation": { "form": {}, "url": {} },
+                "_meta": meta,
+            },
+        });
+        let result = self.transport.send_request("initialize", params).await?;
+        if result.get("protocolVersion").and_then(Value::as_u64) != Some(2) {
+            return Err(AcpError::new(-32602, "ACP v2 is required"));
+        }
+        if result
+            .pointer("/capabilities/_meta/peri.extensions")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            return Err(AcpError::new(
+                -32602,
+                "ACP host did not negotiate Peri extensions",
+            ));
+        }
+        Ok(result)
+    }
+
+    /// 上送 ui 域命令明细（设计 §88 / Phase 3 caps 通道：`capabilities._meta.
     /// peri.uiCommands` 明细数组）。
     ///
-    /// TUI 走进程内 MPSC 传输，没有传输层握手，但同样显式发 initialize——本方法就是那次
-    /// 协商；在它之前 host 请求面以 [`PeriCaps::all_enabled`] 兜底（含 11 条旧兜底 ui 明细）。
+    /// 进程内 MPSC 与 stdio 都先协商 ACP v2。
     /// 本方法以 all_enabled 为基座、关闭 TUI 不消费的 `peri.oauth` 专用通道、
     /// 替换 `ui_commands` 为 TUI 实时明细，经 initialize 请求送达 host
     /// （`handle_request` "initialize" 分支 → `set_pending_caps`
@@ -92,16 +135,15 @@ impl AcpTuiClient {
     /// 把明细注册进注册表，投影回推刷新补全缓存）。
     ///
     /// **时序契约**：必须在首个 `session/new` 之前调用（initialize 是进程级
-    /// 一次性协商）；失败仅 warn 不阻断——host 回退 all_enabled 兜底明细，
-    /// 首 session 仍可用（R2 双写窗口防御）。
+    /// 一次性协商）。协商失败时中止启动。
     ///
     /// `peri.historyWindowV1` 按 TUI 本地 beta 开关声明：host 把该声明当作
     /// 「首屏由窗口 open 交付」的连接契约，声明 true 却因本地开关关闭而不发 open
-    /// 会让 `session/load` 跳过回放、恢复会话首屏缺失。因此本地关闭时必须声明
+    /// 会让 `session/resume` 跳过回放、恢复会话首屏缺失。因此本地关闭时必须声明
     /// false，让 host 走原来的历史回放路径。
     pub async fn register_ui_commands(&self, specs: &[UiCommandSpec]) -> Result<(), AcpError> {
         let mut caps = PeriCaps::all_enabled();
-        // TUI 的 MCP OAuth 交互走 legacy `peri/agent_event` 通道
+        // TUI 的 MCP OAuth 交互走 `peri/agent_event` 通道
         // （OauthNeeded/OauthCompleted…）+ `mcp/oauth_callback` 授权码回传，
         // 不消费专用 `peri/oauth` 通道。声明 oauth=true 会让 host 请求面切到
         // safe 契约：`mcp/oauth_start` 强制要求 flow_id、`mcp/oauth_callback`
@@ -135,32 +177,23 @@ impl AcpTuiClient {
             );
         }
         meta.insert("peri.mcpControlV1".into(), Value::Bool(true));
-        let params = json!({
-            "protocolVersion": 1,
-            "clientCapabilities": {
-                // ACP elicitation modes this client can render. Declared independently
-                // of the MCP server capability (Peri only renders what the host shows).
-                "elicitation": { "form": {}, "url": {} },
-                "_meta": meta,
-            },
-        });
-        let result = self.transport.send_request("initialize", params).await?;
+        let result = self.initialize_v2("peri-tui", meta).await?;
         self.mcp_control.store(
             result
-                .pointer("/agentCapabilities/_meta/peri.mcpControlV1")
+                .pointer("/capabilities/_meta/peri.mcpControlV1")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             std::sync::atomic::Ordering::Release,
         );
         self.session_workspace.store(
             result
-                .pointer("/agentCapabilities/_meta/peri.sessionWorkspaceV1")
+                .pointer("/capabilities/_meta/peri.sessionWorkspaceV1")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             std::sync::atomic::Ordering::Release,
         );
         let supported = result
-            .pointer("/agentCapabilities/_meta/peri.userInputQueue")
+            .pointer("/capabilities/_meta/peri.userInputQueue")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         self.user_input_queue
@@ -169,7 +202,7 @@ impl AcpTuiClient {
         // pluginSelections；缺失/非布尔一律 fail-closed。
         let plugin_selections_supported = supported
             && result
-                .pointer("/agentCapabilities/_meta/peri.userInputQueue.pluginSelections")
+                .pointer("/capabilities/_meta/peri.userInputQueue.pluginSelections")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
         self.user_input_queue_plugin_selections.store(
@@ -179,7 +212,7 @@ impl AcpTuiClient {
         // fail-closed：只有服务端在 initialize 响应中明确回显 true 才启用。
         // 客户端请求值不是服务端能力事实，缺失/非布尔一律按不支持处理。
         let history_window = result
-            .pointer("/agentCapabilities/_meta/peri.historyWindowV1")
+            .pointer("/capabilities/_meta/peri.historyWindowV1")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         crate::kit::atoms::HISTORY_WINDOW_CAPABLE.set(history_window);
@@ -237,9 +270,8 @@ impl AcpTuiClient {
     /// Note: prompt() is called from the spawned async task that already
     /// has a session via new_session(), so current_session_id is guaranteed Some.
     ///
-    /// `request_id` 为本轮 prompt 的唯一标识（submit_consumer 生成）——服务器
-    /// 随 turn 结束事件（peri/agent_event_done）回带，供 stale 事件配对判定
-    /// （Issue 2026-08-05）。None = 缺失路径（不注入 params）。
+    /// `request_id` 在本轮 idle 更新的 `_meta["peri.requestId"]` 中回传，
+    /// 让界面区分当前执行与迟到的旧通知。
     pub async fn prompt(
         &self,
         content: &peri_acp_types::messages::MessageContent,
@@ -274,11 +306,10 @@ impl AcpTuiClient {
         &self,
         content: &peri_acp_types::messages::MessageContent,
         request_id: Option<String>,
-    ) -> Result<PromptResponse, AcpError> {
+    ) -> Result<TurnResult, AcpError> {
         let response = self.send_prompt(content, request_id, None, &[]).await?;
-        serde_json::from_value(response).map_err(|error| {
-            AcpError::new(-32603, format!("invalid session/prompt response: {error}"))
-        })
+        serde_json::from_value(response)
+            .map_err(|error| AcpError::new(-32603, format!("invalid _peri/turn response: {error}")))
     }
 
     async fn send_prompt(
@@ -303,9 +334,9 @@ impl AcpTuiClient {
         }
         let session_id = params.get("sessionId").cloned();
         let request_id = params.get("requestId").cloned();
-        let result = self.transport.send_request("session/prompt", params).await;
+        let result = self.transport.send_request("_peri/turn", params).await;
         if let Err(error) = &result {
-            tracing::warn!(session_id = ?session_id, request_id = ?request_id, code = error.code, error = %error.message, data = ?error.data, "session/prompt RPC failed");
+            tracing::warn!(session_id = ?session_id, request_id = ?request_id, code = error.code, error = %error.message, data = ?error.data, "_peri/turn RPC failed");
         }
         let _operation = self.lifecycle.operation_gate().lock().await;
         let claims = lease.finish();
@@ -339,9 +370,9 @@ impl AcpTuiClient {
         }
         let session_id = params.get("sessionId").cloned();
         let request_id = params.get("requestId").cloned();
-        let result = self.transport.send_request("session/prompt", params).await;
+        let result = self.transport.send_request("_peri/turn", params).await;
         if let Err(error) = &result {
-            tracing::warn!(session_id = ?session_id, request_id = ?request_id, code = error.code, error = %error.message, data = ?error.data, "session/prompt RPC failed");
+            tracing::warn!(session_id = ?session_id, request_id = ?request_id, code = error.code, error = %error.message, data = ?error.data, "_peri/turn RPC failed");
         }
         let _operation = self.lifecycle.operation_gate().lock().await;
         let claims = lease.finish();
@@ -357,7 +388,8 @@ impl AcpTuiClient {
             .lifecycle
             .current_session_id()
             .ok_or_else(|| AcpError::new(-32603, "no active session"))?;
-        let params = json!({ "sessionId": session_id, "configId": "model", "value": alias });
+        let params =
+            json!({ "sessionId": session_id, "type": "id", "configId": "model", "value": alias });
         peri_time::timeout(
             CONFIG_REQUEST_TIMEOUT,
             self.transport
@@ -381,10 +413,12 @@ impl AcpTuiClient {
             "auto-mode" => "auto",
             mode => mode,
         };
-        let params = json!({ "sessionId": session_id, "modeId": wire_mode });
+        let params =
+            json!({ "sessionId": session_id, "type": "id", "configId":"mode", "value": wire_mode });
         peri_time::timeout(
             CONFIG_REQUEST_TIMEOUT,
-            self.transport.send_request("session/set_mode", params),
+            self.transport
+                .send_request("session/set_config_option", params),
         )
         .await
         .map_err(|_| AcpError::new(-32603, "set mode timed out"))??;
@@ -404,8 +438,7 @@ impl AcpTuiClient {
         let session_id = self.lifecycle.current_session_id();
         match session_id {
             Some(session_id) => {
-                let params =
-                    json!({ "sessionId": session_id, "configId": config_id, "value": value });
+                let params = json!({ "sessionId": session_id, "type": "id", "configId": config_id, "value": value });
                 let _ = self
                     .transport
                     .send_request("session/set_config_option", params)
@@ -414,7 +447,7 @@ impl AcpTuiClient {
             None => {
                 // No session yet — send via notification so ACP server updates its
                 // peri_config/provider before any session is created.
-                let params = json!({ "configId": config_id, "value": value });
+                let params = json!({ "type": "id", "configId": config_id, "value": value });
                 self.transport
                     .send_notification("session/config_update", params)
                     .await?;
@@ -455,8 +488,10 @@ impl AcpTuiClient {
         self.settle_claims_owned(claims).await;
         let mut params = json!({ "sessionId": session_id });
         if let Some((_, generation, request_id)) = managed_run {
-            params["generation"] = json!(generation);
-            params["requestId"] = json!(request_id);
+            params["_meta"] = json!({
+                "peri.generation": generation,
+                "peri.requestId": request_id,
+            });
         }
         self.transport
             .send_notification("session/cancel", params)

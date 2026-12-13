@@ -94,7 +94,7 @@ async fn deleting_a_none_session_succeeds_and_the_session_becomes_404() {
     let service: Arc<dyn SwarmService> = Arc::new(ProductionSwarmService::with_commands(
         Arc::clone(&store) as Arc<dyn SwarmStore>,
         None,
-        AcpSwarmService::new(store.clone(), ActorServiceConfig::default()),
+        AcpSwarmService::new(store.clone(), ActorServiceConfig::cluster_closed()),
     ));
     let workspace = tempfile::tempdir().expect("workspace root");
     let env = HashMap::from([

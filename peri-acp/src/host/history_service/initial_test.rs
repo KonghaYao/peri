@@ -550,7 +550,7 @@ async fn initial_response_budget_failure_removes_window() {
 async fn initial_response_budget_includes_outer_load_response_bytes() {
     let (service, _clock, fake) = setup(snap_with_entries());
     let mut context = context(&fake, true);
-    // 页面本身很小；外层 session/load 固定字段已占满预算时仍必须整体拒绝。
+    // 页面本身很小；外层 session/resume 固定字段已占满预算时仍必须整体拒绝。
     context.reserved_response_bytes = context.limits.max_response_bytes;
 
     let error = service

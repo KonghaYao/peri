@@ -229,7 +229,7 @@ fn test_update_all_enabled_includes_default_ui_details() {
 }
 
 /// P1-1 回归：register_ui_entries 幂等——同 fullname 已存在即跳过（不 warn、
-/// 不触发 on_change、不重复登记）。session/load 复用进程内 registry 重放
+/// 不触发 on_change、不重复登记）。session/resume 复用进程内 registry 重放
 /// 注册时不再刷「命令注册冲突」warn。
 #[test]
 fn test_register_ui_entries_idempotent() {
@@ -248,7 +248,7 @@ fn test_register_ui_entries_idempotent() {
     );
     let n1 = names.len();
 
-    // 重放（session/load 路径）：已注册条目全部跳过，注册表不变
+    // 重放（session/resume 路径）：已注册条目全部跳过，注册表不变
     commands::register_ui_entries(&caps, &reg);
     let n2 = reg.snapshot().len();
     assert_eq!(n1, n2, "重放注册不得改变注册表内容");

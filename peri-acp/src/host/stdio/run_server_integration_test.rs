@@ -1,22 +1,4 @@
-//! 批 3 先导集成测试：`StdioTransport`（from_reader_writer + duplex）承载
-//! `run_acp_server` 的完整「initialize → session/new → 通知」链路。
-//!
-//! 目标（批 3 Step 1）：wire 兼容的 **live 证明**——stdin 写入 initialize /
-//! session/new 的 JSON-RPC 报文，stdout 侧断言 `protocolVersion` /
-//! `agentCapabilities` / AvailableCommandsUpdate 通知（`{"method":
-//! "session/update"}` 行含 `available_commands_update`。若本文件证明
-//! wire/lifecycle 不兼容（initialize 顺序、通知时序、RequestId 往返），批 3
-//! 按 §4 差异列停止并报告 blockers。
-//!
-//! 另含 `session/prompt` 的 wire 形态验证（未知 session 错误响应 + 通知收尾），
-//! 证明 stdio `PromptRequest` 的 `prompt` 块数组（ACP v1 ContentBlock 形态）
-//! 与统一 prompt 路径兼容（§7 #1/#2 合并分支）。
-//!
-//! 批 3 Step 5 测试迁移：原 `host/stdio/session/create_test.rs` 的
-//! session/new MCP 发现预热 smoke 迁入本文件——经 `run_acp_server_with_sessions`
-//! （外部注入共享 session map）驱动统一路径，断言从「handler 直调 + StdioContext
-//! 内窥」改为「wire 驱动 + 共享 map 内窥」（`test_delete_removes_thread_*` 与 prewarm
-//! smoke 的 load 变体在 `host/requests_test.rs` 已有等价覆盖，不重复）。
+//! Shared host dispatch over a duplex JSON-RPC transport.
 
 use std::sync::Arc;
 
@@ -280,7 +262,7 @@ async fn test_config_with_empty_mcp_pool(tmp: &tempfile::TempDir) -> AcpServerCo
     make_server_config_with(peri_config, provider, tmp, Some(pool), None).await
 }
 
-/// 发送 initialize（id=1）并读取响应，断言 protocolVersion/agentCapabilities。
+/// 发送 initialize（id=1）并读取响应，断言 protocolVersion/capabilities。
 /// 迁移测试的统一前置：统一路径由 run_acp_server 自身保证 initialize 先于
 /// 其余请求（§4）；load/resume/fork 依赖 caps registry 已协商。
 async fn send_initialize(input: &mut DuplexStream, output: &mut DuplexStream) {
@@ -290,7 +272,7 @@ async fn send_initialize(input: &mut DuplexStream, output: &mut DuplexStream) {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": { "protocolVersion": 1 }
+            "params": { "protocolVersion": 2, "info":{"name":"test", "version":"1"} }
         })
         .to_string(),
     )
@@ -300,7 +282,7 @@ async fn send_initialize(input: &mut DuplexStream, output: &mut DuplexStream) {
     assert_eq!(v["id"], 1, "initialize RequestId 往返: {v}");
     assert!(v.get("error").is_none(), "initialize 不应报错: {v}");
     assert_eq!(
-        v["result"]["protocolVersion"], 1,
+        v["result"]["protocolVersion"], 2,
         "protocolVersion 基线: {v}"
     );
 }
@@ -391,13 +373,14 @@ async fn test_rejected_prompt_task_returns_terminal_error() {
     let (transport, mut input_write, mut output_read) = duplex_transport();
     let server_task = tokio::spawn(host::run_acp_server(Arc::new(transport), cfg));
 
+    send_initialize(&mut input_write, &mut output_read).await;
     write_line(
         &mut input_write,
         &json!({
             "jsonrpc": "2.0",
             "id": "prompt-rejected",
-            "method": "session/prompt",
-            "params": { "sessionId": "missing", "prompt": [] }
+            "method": "_peri/turn",
+            "params": { "sessionId": "missing", "message":{"role":"user","content":""} }
         })
         .to_string(),
     )
@@ -430,7 +413,7 @@ async fn test_initialize_and_session_new_over_stdio_transport() {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": { "protocolVersion": 1 }
+            "params": { "protocolVersion": 2, "info":{"name":"test", "version":"1"} }
         })
         .to_string(),
     )
@@ -442,15 +425,12 @@ async fn test_initialize_and_session_new_over_stdio_transport() {
     assert!(v.get("method").is_none(), "响应不应含 method: {v}");
     assert!(v.get("error").is_none(), "initialize 不应报错: {v}");
     assert_eq!(
-        v["result"]["protocolVersion"], 1,
+        v["result"]["protocolVersion"], 2,
         "protocolVersion 基线: {v}"
     );
-    let caps = &v["result"]["agentCapabilities"];
-    assert!(caps["sessionCapabilities"]["list"].is_object());
-    assert!(caps["sessionCapabilities"]["close"].is_object());
-    assert!(caps["sessionCapabilities"]["resume"].is_object());
-    assert!(caps["sessionCapabilities"]["fork"].is_object());
-    assert!(caps["sessionCapabilities"]["delete"].is_object());
+    let caps = &v["result"]["capabilities"];
+    assert!(caps["session"]["fork"].is_object());
+    assert!(caps["session"]["delete"].is_object());
 
     // ── session/new ──
     let cwd = tmp.path().to_str().unwrap();
@@ -477,7 +457,7 @@ async fn test_initialize_and_session_new_over_stdio_transport() {
         .filter(|s| !s.is_empty())
         .expect("session/new 返回非空 sessionId")
         .to_string();
-    assert!(resp["result"]["modes"].is_object(), "modes 存在: {resp}");
+    assert!(resp["result"].get("modes").is_none());
     assert!(
         resp["result"]["configOptions"].is_array(),
         "configOptions 存在: {resp}"
@@ -515,7 +495,7 @@ async fn test_initialize_and_session_new_over_stdio_transport() {
         .expect("server task 不应 panic");
 }
 
-/// `session/prompt` wire 形态（stdio `PromptRequest`：`prompt` 块数组）在统一
+/// `_peri/turn` wire 形态（stdio `PromptRequest`：`prompt` 块数组）在统一
 /// 路径下可用：未知 session → -32602 error envelope；响应后随一条
 /// `session/update`（SessionInfoUpdate）收尾（与 TUI 路径同款通知序列）。
 #[tokio::test]
@@ -526,15 +506,16 @@ async fn test_prompt_wire_shape_unknown_session_returns_error() {
     let transport: Arc<dyn AcpTransport> = Arc::new(transport);
     let server_task = tokio::spawn(host::run_acp_server(transport, cfg));
 
+    send_initialize(&mut input_write, &mut output_read).await;
     write_line(
         &mut input_write,
         &json!({
             "jsonrpc": "2.0",
             "id": 7,
-            "method": "session/prompt",
+            "method": "_peri/turn",
             "params": {
                 "sessionId": "no-such-session",
-                "prompt": [ { "type": "text", "text": "hi" } ]
+                "message":{"role":"user","content":"hi"}
             }
         })
         .to_string(),
@@ -568,74 +549,62 @@ async fn test_prompt_wire_shape_unknown_session_returns_error() {
     await_server_exit(server_task, input_write).await;
 }
 
-/// 正常宿主（已配置 provider）的 initialize 认证广告：只有认证能力标记
-/// （ACP v1 `auth.terminal`、Registry `_meta["terminal-auth"]` 或顶层同键）
-/// 才产生恰好一个 `peri-setup` terminal 方法；`clientCapabilities.terminal`
-/// 是 `terminal/*` 工具能力，不得触发。
 #[tokio::test]
-async fn test_initialize_advertises_terminal_auth_for_declared_capabilities() {
+async fn resume_of_missing_session_reports_its_id_with_or_without_replay() {
     let tmp = tempfile::TempDir::new().unwrap();
     let cfg = test_config(&tmp).await;
-    let (transport, mut input_write, mut output_read) = duplex_transport();
-    let transport: Arc<dyn AcpTransport> = Arc::new(transport);
-    let server_task = tokio::spawn(host::run_acp_server(transport, cfg));
+    let (transport, mut input, mut output) = duplex_transport();
+    let wire = super::v2::V2Stdio::new(Arc::new(transport), Arc::clone(&cfg.permission_mode));
+    let task = tokio::spawn(host::run_acp_server(Arc::new(wire), cfg));
+    send_initialize(&mut input, &mut output).await;
+    let sid = "00000000-0000-7000-8000-000000000000";
+    for (id, replay) in [(2, Value::Null), (3, json!({"type":"start"}))] {
+        let request = json!({
+            "jsonrpc":"2.0", "id": id, "method":"session/resume",
+            "params":{"sessionId":sid,"cwd":tmp.path(),"replayFrom":replay}
+        });
+        write_line(&mut input, &request.to_string()).await;
+        let response: Value = serde_json::from_str(&read_line(&mut output).await).unwrap();
+        assert_eq!(response["id"], id);
+        assert_eq!(response["error"]["code"], -32002, "{response}");
+        assert_eq!(response["error"]["data"], json!({"sessionId":sid}));
+    }
+    await_server_exit(task, input).await;
+}
 
-    let cases = [
-        (
-            1,
-            json!({ "clientCapabilities": { "auth": { "terminal": true } } }),
-            true,
-        ),
-        (
-            2,
-            json!({ "clientCapabilities": { "_meta": { "terminal-auth": true } } }),
-            true,
-        ),
-        (3, json!({ "_meta": { "terminal-auth": true } }), true),
-        (
-            4,
-            json!({ "clientCapabilities": { "terminal": true } }),
-            false,
-        ),
-        (5, json!({}), false),
-    ];
-    for (id, extra, expected) in cases {
-        let mut params = json!({ "protocolVersion": 1 });
-        if let Some(object) = params.as_object_mut() {
-            for (key, value) in extra.as_object().expect("case parameters are objects") {
-                object.insert(key.clone(), value.clone());
-            }
-        }
+#[tokio::test]
+async fn configured_host_rejects_old_or_uninitialized_peers() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = test_config(&tmp).await;
+    let (transport, mut input, mut output) = duplex_transport();
+    let wire = super::v2::V2Stdio::new(Arc::new(transport), Arc::clone(&cfg.permission_mode));
+    let task = tokio::spawn(host::run_acp_server(Arc::new(wire), cfg));
+    for (method, params, expected) in [
+        ("initialize", json!({"protocolVersion": 1}), -32022),
+        ("session/new", json!({"cwd":tmp.path()}), -32600),
+    ] {
         write_line(
-            &mut input_write,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "initialize",
-                "params": params
-            })
-            .to_string(),
+            &mut input,
+            &json!({"jsonrpc":"2.0","id":7,"method":method,"params":params}).to_string(),
         )
         .await;
-        let v: Value = serde_json::from_str(&read_line(&mut output_read).await).unwrap();
-        assert_eq!(v["id"], id, "initialize RequestId 往返: {v}");
-        let methods = v["result"]["authMethods"]
-            .as_array()
-            .unwrap_or_else(|| panic!("initialize 必须返回 authMethods 数组: {v}"));
-        if expected {
-            assert_eq!(methods.len(), 1, "应恰好广告一个认证方法: {v}");
-            assert_eq!(methods[0]["type"], "terminal", "认证方法类型: {v}");
-            assert_eq!(methods[0]["id"], "peri-setup", "认证方法 ID: {v}");
-            assert_eq!(methods[0]["args"], json!(["--setup"]), "认证参数: {v}");
-            assert_eq!(methods[0]["env"]["PERI_ACP_SETUP"], "1", "认证环境: {v}");
-        } else {
-            assert!(methods.is_empty(), "未声明认证能力时 authMethods 为空: {v}");
+        let v: Value = serde_json::from_str(&read_line(&mut output).await).unwrap();
+        assert_eq!(v["error"]["code"], expected);
+        if method == "initialize" {
+            assert_eq!(v["error"]["data"], json!({"requested":1,"supported":[2]}));
         }
-        // 正常宿主的既有能力形状不因认证广告改变。
-        assert_eq!(v["result"]["agentCapabilities"]["loadSession"], true);
     }
-
-    await_server_exit(server_task, input_write).await;
+    send_initialize(&mut input, &mut output).await;
+    for method in ["session/load", "session/set_mode", "_peri/stdio-v2/input"] {
+        write_line(
+            &mut input,
+            &json!({"jsonrpc":"2.0","id":9,"method":method,"params":{}}).to_string(),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&read_line(&mut output).await).unwrap();
+        assert_eq!(v["error"]["code"], -32601);
+    }
+    await_server_exit(task, input).await;
 }
 
 #[path = "run_server_rename_test.rs"]

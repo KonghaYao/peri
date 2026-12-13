@@ -17,7 +17,7 @@
 //!
 //! ## 与旧分页的关系
 //!
-//! 旧 `session/load` 的 `cursor` 仍使用 [`crate::history_page::HistoryCursor`] 与
+//! 旧 `_peri/history/read` 的 `cursor` 仍使用 [`crate::history_page::HistoryCursor`] 与
 //! [`crate::history_page::HistoryCursorEnvelope`]；V1 不复用旧游标的字段，也不把
 //! before/after 混进旧 `nextCursor`。条目投影复用
 //! [`crate::history_page::HistoryPageItem`]，不另写第三套投影。

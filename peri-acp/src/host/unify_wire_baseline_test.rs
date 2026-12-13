@@ -5,11 +5,11 @@
 //! 协议出口（见 `docs/design/40-acp-protocol.md`）：`dispatch::build_available_commands_update`
 //! 与 `dispatch::build_initialize_response` 是 TUI/notify 与 stdio **共享**的
 //! 单一实现（统一后 stdio 经 `StdioTransport` 走同一发射面）。通知外层封装的
-//! 唯一参照是 schema typed `SessionNotification` 序列化（agent-client-protocol-
+//! 唯一参照是 schema typed `UpdateSessionNotification` 序列化（agent-client-protocol-
 //! schema，camelCase + skip_serializing_none）：
 //! - 统一宿主发射面（`host/notify.rs`）：`AcpTransport::send_notification("session/update",
 //!   {sessionId, update} payload)`——Value 直发，无 typed 中间层；
-//! - 参照线：同一业务数据经 `serde_json::to_value(SessionNotification::new(...))`
+//! - 参照线：同一业务数据经 `serde_json::to_value(UpdateSessionNotification::new(...))`
 //!   序列化，断言逐字段一致。
 //!
 //! schema 侧 `SESSION_UPDATE_NOTIFICATION = "session/update"`（v1/client.rs:2282）。
@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1::{SessionId, SessionNotification, SessionUpdate};
+use agent_client_protocol_schema::v2::{SessionId, SessionUpdate, UpdateSessionNotification};
 use async_trait::async_trait;
 use peri_acp_types::command::command_handler::{CommandHandler, CommandOutcome};
 use peri_acp_types::command::command_route::{
@@ -124,7 +124,7 @@ fn mask_updated_at(mut v: Value) -> Value {
 
 /// 同一业务数据（注册表 snapshot 投影）经统一宿主通知发射面
 /// （`send_available_commands_update`）发出的 payload 与 schema typed
-/// `SessionNotification` 序列化产出的**最终 wire JSON 逐字段相同**（批 3 后
+/// `UpdateSessionNotification` 序列化产出的**最终 wire JSON 逐字段相同**（批 3 后
 /// stdio 与 TUI 共用同一发射面，无第二路径；本测试锁外层封装作回归基线：
 /// `{sessionId, update}` 结构、`sessionUpdate` 判别字符串、`_meta` 省略
 /// 规则、camelCase 字段命名）。
@@ -165,13 +165,13 @@ async fn test_available_commands_update_wire_identical_between_paths() {
         "发射面 method 与 schema 侧 SESSION_UPDATE_NOTIFICATION 一致"
     );
 
-    // —— 参照线：同一 snapshot 投影重建 → schema typed SessionNotification 序列化 ——
+    // —— 参照线：同一 snapshot 投影重建 → schema typed UpdateSessionNotification 序列化 ——
     let update = commands::build_available_commands_update(&reg.snapshot(), &caps);
-    let typed_wire = serde_json::to_value(SessionNotification::new(
+    let typed_wire = serde_json::to_value(UpdateSessionNotification::new(
         SessionId::new("s-wire"),
         SessionUpdate::AvailableCommandsUpdate(update),
     ))
-    .expect("SessionNotification 序列化不应失败");
+    .expect("UpdateSessionNotification 序列化不应失败");
 
     assert_eq!(
         notify_payload, &typed_wire,
@@ -306,10 +306,10 @@ async fn test_session_info_update_wire_identical_between_paths() {
     assert_eq!(notify_payload["sessionId"], "s-info");
 
     // —— 参照线：schema typed 同款构造（updated_at(now)，可选 title）——
-    let info = agent_client_protocol::schema::v1::SessionInfoUpdate::new()
+    let info = agent_client_protocol_schema::v2::SessionInfoUpdate::new()
         .updated_at("FIXED-TS")
         .title("新标题".to_string());
-    let typed_wire = serde_json::to_value(SessionNotification::new(
+    let typed_wire = serde_json::to_value(UpdateSessionNotification::new(
         SessionId::new("s-info"),
         SessionUpdate::SessionInfoUpdate(info),
     ))
@@ -357,11 +357,6 @@ async fn test_session_info_update_title_omitted_when_unset() {
 /// initialize 响应基线（统一宿主 `build_initialize_response` 产物经
 /// `serde_json::to_value(resp)` 序列化；stdio 侧经 `StdioTransport::send_response`
 /// 以同一 Value 直发）：
-/// - 顶层仅 `{protocolVersion, agentCapabilities}`（authMethods/agentInfo/_meta
-///   空时省略，`skip_serializing_none`）；
-/// - `protocolVersion` = 数字 1；
-/// - `_meta.peri.*` 完整回显协商 caps；
-/// - 全部 session 生命周期能力声明（list/close/resume/fork/delete）。
 #[test]
 fn test_initialize_response_wire_baseline() {
     let caps = PeriCaps {
@@ -375,37 +370,15 @@ fn test_initialize_response_wire_baseline() {
     let resp = crate::dispatch::build_initialize_response(&caps, Some(&apps));
     let v = serde_json::to_value(resp).expect("InitializeResponse 序列化不应失败");
 
-    // 顶层键（空值省略规则）
-    let mut top_keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-    top_keys.sort_unstable();
-    assert_eq!(
-        top_keys, ["agentCapabilities", "authMethods", "protocolVersion"],
-        "顶层为 agentCapabilities + authMethods + protocolVersion（agentInfo/_meta 为 None 时省略）"
-    );
-    assert_eq!(
-        v["protocolVersion"], 1,
-        "ProtocolVersion::V1 序列化为数字 1"
-    );
-
-    let caps_v = &v["agentCapabilities"];
-    assert_eq!(caps_v["loadSession"], true);
-    assert_eq!(caps_v["promptCapabilities"]["image"], true);
-    for k in [
-        "promptCapabilities",
-        "mcpCapabilities",
-        "sessionCapabilities",
-        "auth",
-    ] {
-        assert!(
-            caps_v[k].is_object(),
-            "agentCapabilities.{k} 应声明（非 Option 恒序列化）"
-        );
+    assert_eq!(v["protocolVersion"], 2);
+    assert_eq!(v["info"]["name"], "peri");
+    let caps_v = &v["capabilities"];
+    assert!(caps_v["session"]["prompt"]["image"].is_object());
+    for name in ["stdio", "http", "acp"] {
+        assert!(caps_v["session"]["mcp"][name].is_object());
     }
-    for k in ["list", "close", "resume", "fork", "delete"] {
-        assert!(
-            caps_v["sessionCapabilities"][k].is_object(),
-            "sessionCapabilities.{k} 应声明全部生命周期能力"
-        );
+    for name in ["fork", "delete"] {
+        assert!(caps_v["session"][name].is_object());
     }
 
     // `_meta.peri.*` 回显（to_agent_meta 全量）
@@ -459,7 +432,7 @@ fn test_initialize_response_wire_baseline() {
     let without_apps =
         serde_json::to_value(crate::dispatch::build_initialize_response(&caps, None)).unwrap();
     assert!(
-        without_apps["agentCapabilities"]["_meta"]["peri.mcpApps"].is_null(),
+        without_apps["capabilities"]["_meta"]["peri.mcpApps"].is_null(),
         "未装配 Apps 后端不得声明 peri.mcpApps: {without_apps}"
     );
 }
@@ -470,7 +443,7 @@ fn test_initialize_response_wire_baseline() {
 /// `TuiReplaySender`）经 `AcpTransport::send_notification("session/update",
 /// payload)` 发出的 payload 是 `{sessionId, update}`（`update` = `SessionUpdate`
 /// 序列化值）；stdio 侧（`StdioTransport`）以同一 Value 直发，**无 typed 中间层**。
-/// 本测试锁定该 payload 与 `SessionNotification`（schema typed 参照）往返后
+/// 本测试锁定该 payload 与 `UpdateSessionNotification`（schema typed 参照）往返后
 /// **wire JSON 逐字段不变**——Value↔typed 转换不引入外层封装差异。
 #[tokio::test]
 async fn test_stdio_notify_adapter_payload_roundtrip_preserves_wire() {
@@ -495,10 +468,10 @@ async fn test_stdio_notify_adapter_payload_roundtrip_preserves_wire() {
         "update": update_value,
     });
 
-    // Value payload → SessionNotification（schema typed 参照）→ 重新序列化
-    let notif: SessionNotification =
-        serde_json::from_value(payload.clone()).expect("payload 应可还原为 SessionNotification");
-    let rebuilt = serde_json::to_value(&notif).expect("SessionNotification 序列化不应失败");
+    // Value payload → UpdateSessionNotification（schema typed 参照）→ 重新序列化
+    let notif: UpdateSessionNotification = serde_json::from_value(payload.clone())
+        .expect("payload 应可还原为 UpdateSessionNotification");
+    let rebuilt = serde_json::to_value(&notif).expect("UpdateSessionNotification 序列化不应失败");
 
     assert_eq!(
         rebuilt, payload,
@@ -516,7 +489,7 @@ async fn test_stdio_notify_adapter_payload_roundtrip_preserves_wire() {
 #[tokio::test]
 async fn test_stdio_notify_adapter_info_payload_roundtrip_preserves_wire() {
     let info_update = serde_json::to_value(SessionUpdate::SessionInfoUpdate(
-        agent_client_protocol::schema::v1::SessionInfoUpdate::new()
+        agent_client_protocol_schema::v2::SessionInfoUpdate::new()
             .updated_at("FIXED-TS")
             .title("新标题".to_string()),
     ))
@@ -526,9 +499,9 @@ async fn test_stdio_notify_adapter_info_payload_roundtrip_preserves_wire() {
         "update": info_update,
     });
 
-    let notif: SessionNotification =
-        serde_json::from_value(payload.clone()).expect("payload 应可还原为 SessionNotification");
-    let rebuilt = serde_json::to_value(&notif).expect("SessionNotification 序列化不应失败");
+    let notif: UpdateSessionNotification = serde_json::from_value(payload.clone())
+        .expect("payload 应可还原为 UpdateSessionNotification");
+    let rebuilt = serde_json::to_value(&notif).expect("UpdateSessionNotification 序列化不应失败");
 
     assert_eq!(
         rebuilt, payload,

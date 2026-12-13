@@ -50,7 +50,8 @@ async fn test_two_reserved_loads_keep_single_lane() {
     server.send_response(close_a, Ok(json!({}))).await.expect(
         "two reserved loads keep single lane: fixture task and request must complete successfully",
     );
-    let (load_b_id, load_b_params) = super::support::expect_request(&server, "session/load").await;
+    let (load_b_id, load_b_params) =
+        super::support::expect_request(&server, "session/resume").await;
     assert_eq!(load_b_params["sessionId"], "session-b");
     server
         .send_response(load_b_id, Ok(json!({"sessionId": "session-b"})))
@@ -73,7 +74,8 @@ async fn test_two_reserved_loads_keep_single_lane() {
     server.send_response(close_b, Ok(json!({}))).await.expect(
         "two reserved loads keep single lane: fixture task and request must complete successfully",
     );
-    let (load_c_id, load_c_params) = super::support::expect_request(&server, "session/load").await;
+    let (load_c_id, load_c_params) =
+        super::support::expect_request(&server, "session/resume").await;
     assert_eq!(load_c_params["sessionId"], "session-c");
 
     tx.send(super::support::agent_text("reserved-m1")).expect(
@@ -180,7 +182,7 @@ async fn test_claimed_reservation_is_atomic_with_route_switch() {
     let (close_id, close_params) = super::support::expect_request(&server, "session/close").await;
     assert_eq!(close_params["sessionId"], "session-a");
     server.send_response(close_id, Ok(json!({}))).await.expect("claimed reservation is atomic with route switch: fixture task and request must complete successfully");
-    let (load_id, load_params) = super::support::expect_request(&server, "session/load").await;
+    let (load_id, load_params) = super::support::expect_request(&server, "session/resume").await;
     assert_eq!(load_params["sessionId"], "session-b");
     server
         .send_response(load_id, Ok(json!({"sessionId": "session-b"})))

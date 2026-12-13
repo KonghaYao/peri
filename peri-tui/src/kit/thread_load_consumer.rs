@@ -12,7 +12,7 @@
 //!
 //! ## 加载成功后 UI 怎么刷新？
 //!
-//! ACP host 端 `session/load` 会通过 `peri/unstable_event` 推送 ViewCommit
+//! ACP host 端 `session/resume` 会通过 `peri/unstable_event` 推送 ViewCommit
 //! 通知（见 peri-acp/src/host/requests.rs:241-260），由 kit_notifier → acp_bridge
 //! 转化为 `AcpEventData::ViewCommit`，自动覆写 `VIEW_MODELS` atom——面板会
 //! 自然关闭（Enter 后由 panel_overlay 处理），消息流自动刷新。
@@ -154,7 +154,7 @@ pub fn spawn_thread_load_consumer(
 
                             let result = tokio::select! {
                                 _ = shutdown.cancelled() => {
-                                    info!("kit thread_load_consumer: shutdown cancelled in-flight session/load");
+                                    info!("kit thread_load_consumer: shutdown cancelled in-flight session/resume");
                                     drop(request);
                                     break;
                                 }
@@ -187,7 +187,7 @@ async fn handle_load(
     if thread_id.trim().is_empty() {
         return Ok(());
     }
-    info!(thread_id = %thread_id, cwd = %cwd, "kit thread_load_consumer: calling session/load");
+    info!(thread_id = %thread_id, cwd = %cwd, "kit thread_load_consumer: calling session/resume");
 
     // Client-owned session boundary projects the target before the load RPC so
     // pre-response replay is accepted without a split atom/client fact source.

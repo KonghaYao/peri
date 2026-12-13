@@ -15,9 +15,17 @@
 
 Manager 可服务多个工作区。每次 `createChat` 提供自己的 `workspace` 与 `agent`，SDK 从绝对 `runtimePath` 派生 cwd；`hostPath` 对远程环境可省略。单 Chat 不可覆盖 Store 的 `storage` 或 `machineId`。会话参数按整份覆盖默认值；激活已存 Session 时读取其持久 cwd，并验证仍在同一工作区。[绑定与装配](../../npm-packages/@peri-sdk/src/chat)
 
+## ACP v2 连接
+
+每次激活先用 `initialize` 发送版本 2、`info` 和 `capabilities`。SDK 依赖 Peri 的队列、历史和事件扩展，只有宿主选择版本 2 且在 `capabilities._meta` 回显 `"peri.extensions": true` 后才进入会话。失败时终止本次启动，不尝试降级。[握手实现](../../npm-packages/@peri-sdk/src/agent/acp-handshake.ts) · [启动测试](../../npm-packages/@peri-sdk/test/session-start-cleanup.test.ts)
+
+新会话调用 `session/new`。恢复时用 `session/resume` 发送持久 cwd、`replayFrom: { type: "start" }` 和本次 `loadGeneration`。SDK 在成功响应前暂存带有匹配代次的回放，失败时丢弃。首屏返回的 `snapshotToken` 与 `nextCursor` 绑定浏览窗口，后续用 `_peri/history/read` 读取更早的历史。翻页不触发会话装配。[分页测试](../../npm-packages/@peri-sdk/tests/history-pagination.test.ts)
+
+工具以 `tool_call_update` 按 `toolCallId` 创建和更新，审批从 `subject.toolCall` 取得同一身份。计划读取 `plan_update.plan` 的条目，模式和模型从 `configOptions` 的 `configId` 派生。选择项通过 `session/set_config_option` 发送 `type: "id"` 与所选值。
+
 ## 用户动作与停止证明
 
-`send` 的 accepted 表示输入被接收，后续投递回执才表示 Peri 已接手。取消的 requested 表示通知已写出，turn 的终态另行观察。动作失败需区分明确拒绝与结果未知；后一种不能自动重试。待决输入、在途 turn、交互或清理未确认时，旧绑定继续占有执行位置。
+`send` 的 accepted 表示输入被接收，后续投递回执才表示 Peri 已接手。只有在 `state_update` 的 `running` 通知上收到 `peri.runKind`（`queued` 或 `execution`）与请求 ID、代次时才登记本次执行。无元数据的 `running` 只表示交互结束后继续运行。取消的 requested 表示已写出 `session/cancel` 通知。仅 `queued` 执行在 `_meta` 附上 `peri.requestId` 和 `peri.generation`，由宿主核对。`execution` 未注册队列票据，按会话取消。回合结束由 `session/update` 下带 `stopReason` 的 `state_update` 空闲通知确认，`_meta["peri.requestId"]` 用于识别迟到通知。动作失败需区分明确拒绝与结果未知；后一种不能自动重试。待决输入、在途 turn、交互或清理未确认时，旧绑定继续占有执行位置。
 
 Manager 使用 `ownership:<base64url(sessionId)>` 记录 owner。KV 协议是读后写，跨进程并非 CAS；部署必须让同一 Session 的绑定串行进入同一个 owner。没有 TTL 续租，只有在旧实例被确认停止或已隔离后才能清理孤立标记。关闭超时时保留 ownership、索引与待清理资源，不发布 closed，可重试。关闭逻辑 transport 成功的意义由宿主 adapter 的停止契约决定。[归属实现](../../npm-packages/@peri-sdk/src/chat/ownership.ts) · [关闭测试](../../npm-packages/@peri-sdk/tests/chat-close-bounded.test.ts)
 

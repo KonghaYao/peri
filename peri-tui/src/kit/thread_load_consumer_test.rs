@@ -15,7 +15,7 @@ use serial_test::serial;
 use std::time::Duration;
 
 /// Global atoms can leak across parallel lib tests; thread switch must not see
-/// stale background tasks (consumer would open confirm and skip session/load).
+/// stale background tasks (consumer would open confirm and skip session/resume).
 fn clear_thread_load_isolation_atoms() {
     crate::kit::atoms::init_atoms();
     crate::kit::atoms::BG_TASKS.state().write().clear();
@@ -103,7 +103,7 @@ async fn test_confirmed_history_switch_loads_once_with_running_tasks() {
         .unwrap();
     let request = recv_session_load(&server, Duration::from_secs(5)).await;
     let IncomingMessage::Request { id, params, .. } = request else {
-        panic!("expected session/load")
+        panic!("expected session/resume")
     };
     assert_eq!(params["sessionId"], "target");
     server
@@ -147,7 +147,7 @@ async fn test_confirmation_for_previous_session_does_not_authorize_new_session()
         tokio::spawn(async move { switcher.load_session("another-session", "/tmp", None).await });
     let request = recv_session_load(&server, Duration::from_secs(5)).await;
     let IncomingMessage::Request { id, .. } = request else {
-        panic!("expected session/load")
+        panic!("expected session/resume")
     };
     server
         .send_response(id, Ok(serde_json::json!({})))
@@ -208,10 +208,10 @@ async fn recv_session_load(server: &MpscServerTransport, timeout: Duration) -> I
     tokio::time::timeout(timeout, async {
         loop {
             let Some(message) = server.recv().await else {
-                panic!("server transport closed before session/load");
+                panic!("server transport closed before session/resume");
             };
             match &message {
-                IncomingMessage::Request { method, .. } if method == "session/load" => {
+                IncomingMessage::Request { method, .. } if method == "session/resume" => {
                     return message;
                 }
                 IncomingMessage::Request { id, method, .. } if method == "session/close" => {
@@ -224,7 +224,7 @@ async fn recv_session_load(server: &MpscServerTransport, timeout: Duration) -> I
         }
     })
     .await
-    .expect("session/load should become in-flight")
+    .expect("session/resume should become in-flight")
 }
 
 fn make_client_without_pump() -> (AcpTuiClient, MpscServerTransport) {
@@ -287,14 +287,14 @@ async fn test_shutdown_cancels_inflight_load_and_releases_reservation() {
     let request = recv_session_load(&server, Duration::from_secs(5)).await;
     assert!(matches!(
         request,
-        IncomingMessage::Request { ref method, .. } if method == "session/load"
+        IncomingMessage::Request { ref method, .. } if method == "session/resume"
     ));
     assert_eq!(client.pending_session_load_count(), 1);
 
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(5), handle)
         .await
-        .expect("consumer must stop while session/load is in-flight")
+        .expect("consumer must stop while session/resume is in-flight")
         .expect("shutdown cancels inflight load and releases reservation: fixture task and request must complete successfully");
     assert_eq!(
         client.pending_session_load_count(),
@@ -339,7 +339,7 @@ async fn test_handle_load_resets_popup_todo_history_atoms() {
     let (client, _server) = make_interactive_client_without_pump();
     let cwd = ".".to_string();
 
-    // Act：load_session 会在 session/load 上挂起；轮询直到 boundary 投影完成。
+    // Act：load_session 会在 session/resume 上挂起；轮询直到 boundary 投影完成。
     let reservation = client.reserve_session_load();
     let load_task = {
         let client = client.clone();

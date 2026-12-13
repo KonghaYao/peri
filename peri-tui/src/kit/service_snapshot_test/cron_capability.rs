@@ -192,7 +192,7 @@ async fn late_reread_capability_error_cannot_poison_the_periodic_view() {
         while let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await {
             let result = match method.as_str() {
                 "initialize" => {
-                    json!({"agentCapabilities":{"_meta":{"peri.sessionWorkspaceV1":true}}})
+                    json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.sessionWorkspaceV1":true}}})
                 }
                 "peri/session_context" => {
                     json!({"version":1,"workspace":workspace_json(&fixture_cwd),

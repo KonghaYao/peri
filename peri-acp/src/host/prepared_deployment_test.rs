@@ -188,3 +188,99 @@ async fn restored_deployment_source_limits_keep_plugin_hooks_and_builtin_mcp() {
         assert!(env.shutdown().await);
     }
 }
+
+#[tokio::test]
+#[serial]
+async fn restored_deployment_builtin_policy_can_only_narrow_a_persisted_session() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let _home = PreparedHomeGuard::set(&home);
+    let cwd = canonical_workspace_dir(&tmp, "workspace");
+    let mut host = host_with_plugin_face(&tmp, &cwd, false).await;
+    let workspace = host
+        .session_resources
+        .resolve_workspace(Path::new(&cwd))
+        .await
+        .unwrap();
+    let full = assemble::HostCapabilities::default();
+    let restricted = assemble::HostCapabilities {
+        builtin_mcp: false,
+        cron: false,
+        plugins: false,
+        settings_hooks: false,
+        stdio_mcp: false,
+        closed_builtin: &[],
+    };
+    let no_cron = assemble::HostCapabilities {
+        closed_builtin: &["cron"],
+        ..full
+    };
+    let no_monitor = assemble::HostCapabilities {
+        closed_builtin: &["monitor"],
+        ..full
+    };
+    for (original, reopening, workspace_enabled) in [
+        (restricted, full, false),
+        (full, restricted, false),
+        (no_cron, no_monitor, true),
+        (no_monitor, no_cron, true),
+    ] {
+        host.workspace_assembly.as_mut().unwrap().capabilities = original;
+        let inputs = PreparedSessionInputs::prepare_new_deferred(&host, &cwd).unwrap();
+        let mut sessions = HashMap::new();
+        let created = requests::session_lifecycle::new_session_from_prepared(
+            &host,
+            &workspace,
+            inputs,
+            &mut sessions,
+        )
+        .await
+        .unwrap();
+        let id = created["sessionId"].as_str().unwrap().to_owned();
+        let snapshot = host
+            .session_resources
+            .load_session_snapshot(&id)
+            .await
+            .unwrap();
+        let persisted = match snapshot.frozen {
+            peri_acp_types::session_resources::FrozenState::Present(bytes) => bytes.into_string(),
+            other => panic!("expected a persisted frozen snapshot: {other:?}"),
+        };
+        let original_env = sessions.remove(&id).unwrap().environment.unwrap();
+        assert_eq!(
+            original_env.builtin_closed().contains("workspace"),
+            !original.builtin_mcp
+        );
+        assert_eq!(
+            original_env.cfg.cron_scheduler.is_some(),
+            original.cron && !original.closed_builtin.contains(&"cron")
+        );
+        assert!(original_env.shutdown().await);
+
+        host.workspace_assembly.as_mut().unwrap().capabilities = reopening;
+        let prepared = PreparedSessionInputs::prepare_restore(&host, &cwd, &persisted).unwrap();
+        assert_eq!(prepared.frozen_encoded.as_deref(), Some(persisted.as_str()));
+        let disabled = &prepared
+            .frozen
+            .as_ref()
+            .unwrap()
+            .meta_harness()
+            .disabled_middlewares;
+        for name in ["cron", "monitor", "kanban"] {
+            assert!(disabled.contains(name), "missing frozen closure {name}");
+        }
+        let env = workspace::SessionEnvironment::assemble_prepared(&host, &prepared, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            env.builtin_closed().contains("workspace"),
+            !workspace_enabled
+        );
+        assert!(env.builtin_closed().contains("monitor"));
+        assert!(env.builtin_closed().contains("cron"));
+        assert!(env.cfg.cron_scheduler.is_none());
+        assert!(env.shutdown().await);
+    }
+}

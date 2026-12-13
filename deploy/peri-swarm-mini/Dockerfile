@@ -1,10 +1,9 @@
 # syntax=docker/dockerfile:1
 # peri-swarm-mini: one container for a single-node gateway.
 #
-#   * peri-swarm gateway (local Mini scheduler and PostgreSQL stores)
-#   * PostgreSQL 18 through the external `pgx` CLI (installed by
-#     mise at build time; PostgreSQL and pg_search are downloaded on first
-#     start into the data volume)
+#   * peri-swarm gateway (local Mini scheduler and PGBoxDB stores)
+#   * verified workflow sidecar and its Node runtime
+#   * PGBoxDB CLI, engine and base cluster, installed at build time
 #
 # Build from the repository root:
 #   docker build -f deploy/peri-swarm-mini/Dockerfile -t peri-swarm-mini:local .
@@ -24,7 +23,7 @@ FROM ghcr.io/jdx/mise:2026.12.1@sha256:df1e7a7765524120a3a86ae2902181f2fa0eccdc3
 FROM ${RUST_IMAGE} AS build-peri-swarm
 COPY --from=mise /usr/local/bin/mise /usr/local/bin/mise
 ENV CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup \
-    MISE_ENABLE_TOOLS=rust,python,cmake MISE_TRUSTED_CONFIG_PATHS=/src
+    MISE_ENABLE_TOOLS=rust,python,cmake,bun,node MISE_TRUSTED_CONFIG_PATHS=/src
 WORKDIR /src
 COPY mise.toml mise.lock rust-toolchain.toml ./
 RUN --mount=type=bind,source=deploy/images/apt.conf,target=/etc/apt/apt.conf.d/99peri \
@@ -32,6 +31,11 @@ RUN --mount=type=bind,source=deploy/images/apt.conf,target=/etc/apt/apt.conf.d/9
     && rm -rf /var/lib/apt/lists/* \
     && mise install --locked
 COPY . .
+
+# Reuse the release's frozen Bun build and Rust-side digest check. Runtime
+# resolution looks next to the executable, including on a completely new HOME.
+RUN mise exec -- ./scripts/build-workflow-sidecar.sh --out-dir /out \
+    && install -m0755 "$(mise which node)" /out/node
 
 # Mini compiles without Rivet and (by default) without OTLP; override with
 # `--build-arg PERI_SWARM_BUILD_FEATURES="--no-default-features --features telemetry"`.
@@ -43,19 +47,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     mise exec -- ./scripts/cargo-rmcp-patched.sh build --locked --release -p peri-swarm $PERI_SWARM_BUILD_FEATURES \
     && mkdir -p /out \
     && cp target/release/peri-swarm /out/
-
-# ---------------------------------------------------------------------------
-# pgx's native release is shared with bare-metal installs. Only the verified
-# executable goes into the gateway image. PostgreSQL is fetched on first use.
-# ---------------------------------------------------------------------------
-FROM debian:trixie-slim AS build-pgx
-COPY --from=mise /usr/local/bin/mise /usr/local/bin/mise
-COPY --from=mise /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-WORKDIR /tools
-COPY deploy/peri-swarm-mini/mise.toml deploy/peri-swarm-mini/mise.lock ./
-RUN mise trust && mise install --locked \
-    && install -Dm0755 "$(mise which pgx)" /out/pgx \
-    && /out/pgx --help >/dev/null
 
 # ---------------------------------------------------------------------------
 # Runtime: one container, one user.
@@ -74,25 +65,38 @@ RUN --mount=from=mise,source=/usr/local/bin/mise,target=/usr/local/bin/mise \
     && chown -R peri:peri /var/lib/peri-swarm-mini \
     && chmod 700 /var/lib/peri-swarm-mini /var/lib/peri-swarm-mini/.peri
 
+# Install the same pinned, native distribution used on bare metal. Keep
+# the engine, share files, license and notices alongside the CLI.
+RUN --mount=type=bind,source=deploy/peri-swarm-mini/install-pgboxdb.sh,target=/tmp/install-pgboxdb.sh \
+    --mount=type=bind,source=deploy/peri-swarm-mini/pgboxdb.sha256,target=/tmp/pgboxdb.sha256 \
+    bash /tmp/install-pgboxdb.sh /opt/pgboxdb \
+    && chmod -R a+rX /opt/pgboxdb \
+    && ln -s /opt/pgboxdb/bin/pgboxdb /usr/local/bin/pgboxdb
+
 COPY --from=build-peri-swarm /out/peri-swarm /usr/local/bin/peri-swarm
-COPY --from=build-pgx /out/pgx /usr/local/bin/pgx
+COPY --from=build-peri-swarm /out/node /usr/local/bin/node
+COPY --from=build-peri-swarm /out/peri-resources/ /usr/local/bin/peri-resources/
 COPY deploy/peri-swarm-mini/entrypoint.sh /usr/local/bin/peri-swarm-mini-entrypoint.sh
 
 RUN chmod 0755 \
         /usr/local/bin/peri-swarm \
-        /usr/local/bin/pgx \
         /usr/local/bin/peri-swarm-mini-entrypoint.sh
 
 USER 10001:10001
 ENV HOME=/var/lib/peri-swarm-mini \
+    PGBOXDB_HOME=/var/lib/peri-swarm-mini/pgboxdb \
     PERI_SWARM_WORKSPACE_ROOT=/var/lib/peri-swarm-mini/workspace \
     PERI_SWARM_BIND=0.0.0.0:8080 \
     PERI_SWARM_BIND_ALLOW_NON_LOOPBACK=1 \
     PERI_SWARM_STORE_ENGINE=postgres
 
+# Check the actual runtime libraries with the same UID as the service.
+RUN pgboxdb version >/dev/null \
+    && node /usr/local/bin/peri-resources/workflow/*/dist/peri-workflow.js --help >/dev/null
+
 EXPOSE 8080
 
-HEALTHCHECK --interval=10s --timeout=5s --start-period=120s --retries=12 \
-    CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
+HEALTHCHECK --interval=10s --timeout=5s --start-period=300s --retries=3 \
+    CMD test -f "$HOME/.gateway-ready" && curl --noproxy '*' -fsS http://127.0.0.1:8080/healthz || exit 1
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/peri-swarm-mini-entrypoint.sh"]

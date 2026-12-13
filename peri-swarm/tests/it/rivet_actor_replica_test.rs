@@ -57,6 +57,7 @@ async fn an_attaching_registry_recovers_actors_started_by_the_spawning_registry(
             model: None,
             channel_capacity: 512,
             sandbox: None,
+            capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
             vaults: Default::default(),
         },
     ));

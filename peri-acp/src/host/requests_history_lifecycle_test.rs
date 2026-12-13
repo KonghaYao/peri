@@ -123,7 +123,11 @@ impl Fixture {
 #[serial]
 async fn test_clean_load_resume_and_fork_ignore_caller_cwd_and_keep_saved_facts() {
     for caps in [PeriCaps::default(), PeriCaps::all_enabled()] {
-        for method in ["session/load", "session/resume", "session/fork"] {
+        for (method, replay) in [
+            ("session/resume", json!({"type":"start"})),
+            ("session/resume", Value::Null),
+            ("session/fork", Value::Null),
+        ] {
             let mut fixture = Fixture::new().await;
             let binding = binding_state(&fixture.cfg, &fixture.id).await;
             let frozen = frozen_state(&fixture.cfg, &fixture.id).await;
@@ -131,7 +135,7 @@ async fn test_clean_load_resume_and_fork_ignore_caller_cwd_and_keep_saved_facts(
             fixture.close(&id).await;
             fixture.cfg.session_manager.set_pending_caps(caps.clone());
             let other = tempfile::tempdir().unwrap();
-            let params = json!({"sessionId":fixture.id,"cwd":other.path()});
+            let params = json!({"replayFrom":replay,"sessionId":fixture.id,"cwd":other.path()});
             let response = fixture.request(method, &params).await.unwrap();
             assert!(response
                 .pointer("/_meta/peri.sessionWorkspaceV1/read_only")
@@ -176,14 +180,17 @@ async fn fork_rejects_current_prompt_without_persistent_execution_state() {
 #[tokio::test]
 #[serial]
 async fn load_and_resume_after_runtime_loss_preserve_session_history() {
-    for method in ["session/load", "session/resume"] {
+    for (method, replay) in [
+        ("session/resume", json!({"type":"start"})),
+        ("session/resume", Value::Null),
+    ] {
         let mut fixture = Fixture::new().await;
         let id = fixture.id.clone();
         let binding = binding_state(&fixture.cfg, &id).await;
         let frozen = frozen_state(&fixture.cfg, &id).await;
         fixture.sessions.clear();
         let response = fixture
-            .request(method, &json!({"sessionId":id}))
+            .request(method, &json!({"replayFrom":replay,"sessionId":id}))
             .await
             .unwrap();
         fixture.assert_restored_history(&id);
@@ -251,7 +258,10 @@ async fn cold_load_publishes_effective_history_only() {
     fixture.sessions.clear();
 
     fixture
-        .request("session/load", &json!({"sessionId":id}))
+        .request(
+            "session/resume",
+            &json!({"replayFrom":{"type":"start"},"sessionId":id}),
+        )
         .await
         .unwrap();
 
@@ -291,8 +301,8 @@ async fn another_host_handle_can_restore_without_peri_execution_exclusion() {
     .await;
     let mut other_sessions = HashMap::new();
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({"sessionId":id}),
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},"sessionId":id}),
         &other,
         &mut other_sessions,
         &fixture.transport,
@@ -372,9 +382,13 @@ async fn persisted_closing_intent_blocks_restore_until_close_drains() {
         .await
         .unwrap();
     fixture.sessions.clear();
-    for method in ["session/load", "session/resume", "session/fork"] {
+    for (method, replay) in [
+        ("session/resume", json!({"type":"start"})),
+        ("session/resume", Value::Null),
+        ("session/fork", Value::Null),
+    ] {
         let error = fixture
-            .request(method, &json!({"sessionId":id}))
+            .request(method, &json!({"replayFrom":replay,"sessionId":id}))
             .await
             .unwrap_err();
         assert!(error.message.contains("close incomplete"));
@@ -382,7 +396,10 @@ async fn persisted_closing_intent_blocks_restore_until_close_drains() {
     }
     fixture.close(&id).await;
     fixture
-        .request("session/load", &json!({"sessionId":id}))
+        .request(
+            "session/resume",
+            &json!({"replayFrom":{"type":"start"},"sessionId":id}),
+        )
         .await
         .unwrap();
     fixture.assert_restored_history(&id);
@@ -442,10 +459,14 @@ async fn read_only_store_closes_views_without_mutating_history() {
     .unwrap();
     assert_eq!(history["payloads"].as_array().unwrap().len(), 1);
     // 只读视图的 close 是幂等的本地回收，不写 closing；load/resume/delete 仍需写权限。
-    for method in ["session/load", "session/resume", "session/delete"] {
+    for (method, replay) in [
+        ("session/resume", json!({"type":"start"})),
+        ("session/resume", Value::Null),
+        ("session/delete", Value::Null),
+    ] {
         assert!(crate::host::requests::handle_request(
             method,
-            &json!({"sessionId":id}),
+            &json!({"replayFrom":replay,"sessionId":id}),
             &readonly,
             &mut sessions,
             &fixture.transport
@@ -476,6 +497,6 @@ async fn read_only_store_closes_views_without_mutating_history() {
 }
 
 // 中 3① 回归（会话级端点注册）与本节同模块树：复用上面的 `Fixture`（真实 session/new
-// 装配 + 持久 stored 会话，供 `session/load` 恢复）。
+// 装配 + 持久 stored 会话，供 `session/resume` 恢复）。
 #[path = "requests_session_endpoint_test.rs"]
 mod session_endpoint;

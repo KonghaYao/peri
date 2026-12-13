@@ -1,55 +1,43 @@
-//! Parameter translation between the ACP v2 wire and the shared v1 host.
+//! ACP v2 request validation and host input preparation.
 
 use std::path::Path;
 
+use peri_acp_types::messages::ContentBlock;
 use serde_json::{json, Value};
 
 use crate::transport::types::AcpError;
 
-use super::errors;
+use super::{capabilities, errors};
 
-/// Translate a v2 `initialize` request into the v1 host's parameter shape.
-///
-/// v2 grants no v1 client filesystem/terminal execution capabilities. The
-/// client's elicitation declaration (`capabilities.elicitation` on the v2 wire)
-/// is carried through as the v1 `clientCapabilities` field the host reads, so
-/// the host-side broker sees the same facts; everything the adapter needs itself
-/// (`peri.*`) is added under the internal `_meta`. `peri.replay` is set because
-/// the preview always serves replay; `peri.userInputQueue` because prompts go
-/// through the durable mailbox.
-pub(super) fn initialize_params(params: &Value) -> Result<Value, AcpError> {
-    let Some(info) = params.get("info") else {
-        return Err(errors::invalid_params("ACP v2 initialize requires info"));
-    };
-    if !["name", "version"].into_iter().all(|key| {
-        info.get(key)
-            .and_then(Value::as_str)
-            .is_some_and(|text| !text.is_empty())
-    }) {
-        return Err(errors::invalid_params("Invalid ACP client info"));
-    }
-    let mut capabilities = serde_json::Map::new();
-    if let Some(elicitation) = params
-        .get("capabilities")
-        .and_then(|capabilities| capabilities.get("elicitation"))
-        .filter(|elicitation| elicitation.is_object())
+/// The shared host supplies the replay marks and durable delivery events this
+/// transport needs, even for clients that only use standard v2 methods.
+pub(super) fn initialize_params(mut params: Value) -> Result<Value, AcpError> {
+    crate::dispatch::validate_initialize(&params)?;
+    if let Some(meta) = params
+        .pointer_mut("/capabilities/_meta")
+        .and_then(Value::as_object_mut)
     {
-        capabilities.insert("elicitation".to_owned(), elicitation.clone());
+        if meta.get("peri.extensions").and_then(Value::as_bool) == Some(true) {
+            // The history profile requires explicit rejection when unavailable.
+            // Silently ignoring it would deliver a different history contract.
+            if meta.contains_key("peri.history") {
+                return Err(errors::invalid_params(
+                    "The peri.history profile is unavailable over stdio",
+                ));
+            }
+            meta.retain(|name, _| capabilities::supports_meta(name));
+        } else {
+            meta.retain(|name, _| !name.starts_with("peri."));
+        }
     }
-    capabilities.insert(
-        "_meta".to_owned(),
-        json!({"peri.userInputQueue": true, "peri.replay": true}),
-    );
-    Ok(json!({
-        "protocolVersion": 1,
-        "clientInfo": info,
-        "clientCapabilities": Value::Object(capabilities)
-    }))
+    params["capabilities"]["_meta"]["peri.userInputQueue"] = json!(true);
+    params["capabilities"]["_meta"]["peri.replay"] = json!(true);
+    Ok(params)
 }
 
 /// Validate the setup parameters both session entry points share.
 ///
-/// `cwd` is required and must be absolute (pinned `AbsolutePath`). The preview
+/// `cwd` is required and must be absolute (pinned `AbsolutePath`). The adapter
 /// advertises neither `additionalDirectories` nor `systemPrompt`, so a client
 /// that sends them is told so rather than having them silently dropped.
 pub(super) fn setup_params(params: &Value) -> Result<(), AcpError> {
@@ -66,7 +54,7 @@ pub(super) fn setup_params(params: &Value) -> Result<(), AcpError> {
         .is_some_and(|roots| !roots.is_empty())
     {
         return Err(errors::invalid_params(
-            "additionalDirectories is not advertised by Peri ACP v2 Preview",
+            "additionalDirectories is not advertised by Peri ACP v2",
         ));
     }
     if params
@@ -74,18 +62,26 @@ pub(super) fn setup_params(params: &Value) -> Result<(), AcpError> {
         .is_some_and(|prompt| !prompt.is_null())
     {
         return Err(errors::invalid_params(
-            "systemPrompt is not advertised by Peri ACP v2 Preview",
+            "systemPrompt is not advertised by Peri ACP v2",
         ));
     }
     Ok(())
 }
 
-/// Translate the v2 prompt content blocks the preview accepts.
+/// The durable input uses Peri message content. The delivery echo and the
+/// idempotency signature use the accepted ACP v2 representation.
+#[derive(Debug)]
+pub(super) struct PromptBlocks {
+    pub content: Vec<ContentBlock>,
+    pub echo: Value,
+}
+
+/// Translate the v2 prompt content blocks the adapter accepts.
 ///
 /// `resource_link` is passed as a text reference (never fetched); `audio` and
 /// embedded `resource` blocks are rejected with Invalid params, matching the
 /// agent capabilities advertised in `initialize`.
-pub(super) fn prompt_blocks(params: &Value) -> Result<Value, AcpError> {
+pub(super) fn prompt_blocks(params: &Value) -> Result<PromptBlocks, AcpError> {
     let invalid = || errors::invalid_params("Invalid or unsupported prompt content");
     let blocks = params
         .get("prompt")
@@ -94,6 +90,7 @@ pub(super) fn prompt_blocks(params: &Value) -> Result<Value, AcpError> {
     if blocks.is_empty() {
         return Err(invalid());
     }
+    let mut content = Vec::with_capacity(blocks.len());
     let mut accepted = Vec::with_capacity(blocks.len());
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
@@ -102,6 +99,7 @@ pub(super) fn prompt_blocks(params: &Value) -> Result<Value, AcpError> {
                     .get("text")
                     .and_then(Value::as_str)
                     .ok_or_else(invalid)?;
+                content.push(ContentBlock::text(text));
                 accepted.push(json!({"type":"text","text":text}));
             }
             Some("image") => {
@@ -113,6 +111,7 @@ pub(super) fn prompt_blocks(params: &Value) -> Result<Value, AcpError> {
                     .get("data")
                     .and_then(Value::as_str)
                     .ok_or_else(invalid)?;
+                content.push(ContentBlock::image_base64(mime, data));
                 accepted.push(json!({"type":"image","mimeType":mime,"data":data}));
             }
             Some("resource_link") => {
@@ -125,35 +124,17 @@ pub(super) fn prompt_blocks(params: &Value) -> Result<Value, AcpError> {
                     .and_then(Value::as_str)
                     .ok_or_else(invalid)?;
                 // A link is a reference, not an instruction to fetch it.
-                accepted.push(json!({"type":"text","text":format!("{name}: {uri}")}));
+                let text = format!("{name}: {uri}");
+                accepted.push(json!({"type":"text","text":text}));
+                content.push(ContentBlock::text(text));
             }
             _ => return Err(invalid()),
         }
     }
-    Ok(Value::Array(accepted))
-}
-
-/// Translate an agent-initiated peer request into its v2 shape.
-pub(super) fn peer_request(method: &str, mut params: Value) -> Result<Value, AcpError> {
-    match method {
-        "session/request_permission" => {
-            let tool = params
-                .as_object_mut()
-                .and_then(|params| params.remove("toolCall"))
-                .ok_or_else(|| AcpError::new(errors::INTERNAL, "Missing permission tool call"))?;
-            params["title"] = json!(tool
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("Approve tool call"));
-            params["subject"] = json!({"type":"tool_call","toolCall":tool});
-            Ok(params)
-        }
-        "elicitation/create" => Ok(params),
-        _ => Err(AcpError::new(
-            errors::METHOD_NOT_FOUND,
-            "Peer method is unavailable over ACP v2 Preview",
-        )),
-    }
+    Ok(PromptBlocks {
+        content,
+        echo: Value::Array(accepted),
+    })
 }
 
 #[cfg(test)]

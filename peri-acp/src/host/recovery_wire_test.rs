@@ -15,6 +15,19 @@ use std::sync::Arc;
 
 /// 真实 server loop；transport 的收件箱由用例提前填充。
 pub(super) async fn run_server_loop(harness: &RecoveryHarness) {
+    // Each invocation opens a fresh connection, including a second entry into
+    // the same session. Preserve tests that queue their own negotiation.
+    {
+        let mut incoming = harness.recorded.incoming.lock().unwrap();
+        if !matches!(incoming.front(), Some(IncomingMessage::Request {method, ..}) if method == "initialize")
+        {
+            incoming.push_front(IncomingMessage::Request {
+                id: RequestId::Number(0),
+                method: "initialize".into(),
+                params: json!({"protocolVersion":2,"info":{"name":"recovery-test","version":"1"}}),
+            });
+        }
+    }
     let connection = Arc::new(tokio::sync::Mutex::new(
         crate::host::connection::ConnectionContext::new(false),
     ));
@@ -78,7 +91,7 @@ async fn session_new_does_not_trigger_recovery() {
     );
 }
 
-/// 11. `session/load` 的响应先于恢复 turn 的任何通知：启动门在响应之后。
+/// 11. `session/resume` 的响应先于恢复 turn 的任何通知：启动门在响应之后。
 #[tokio::test]
 async fn load_response_precedes_the_recovery_turn() {
     let mut harness = RecoveryHarness::new().await;
@@ -89,9 +102,14 @@ async fn load_response_precedes_the_recovery_turn() {
         &harness,
         1,
         "initialize",
-        json!({"protocolVersion": 1, "clientCapabilities": {"_meta": {}}}),
+        json!({"protocolVersion": 2, "info":{"name":"test", "version":"1"}, "capabilities": {"_meta": {}}}),
     );
-    push_request(&harness, 2, "session/load", json!({"sessionId": thread_id}));
+    push_request(
+        &harness,
+        2,
+        "session/resume",
+        json!({"replayFrom":{"type":"start"},"sessionId": thread_id}),
+    );
     run_server_loop(&harness).await;
 
     let responses = harness.recorded.responses();
@@ -153,8 +171,8 @@ async fn corrupt_scope_returns_success_with_failed_recovery_meta_after_history_r
     push_request(
         &harness,
         2,
-        "session/load",
-        json!({"sessionId": "orphan-child"}),
+        "session/resume",
+        json!({"replayFrom":{"type":"start"},"sessionId": "orphan-child"}),
     );
     run_server_loop(&harness).await;
 
@@ -214,17 +232,17 @@ async fn blocked_session_prompt_returns_recovery_execution_blocked() {
     push_request(
         &harness,
         2,
-        "session/load",
-        json!({"sessionId": "orphan-child"}),
+        "session/resume",
+        json!({"replayFrom":{"type":"start"},"sessionId": "orphan-child"}),
     );
     run_server_loop(&harness).await;
     push_request(
         &harness,
         3,
-        "session/prompt",
+        "_peri/turn",
         json!({
             "sessionId": "orphan-child",
-            "prompt": [{"type": "text", "text": "continue"}],
+            "message":{"role":"user","content":"continue"},
         }),
     );
     run_server_loop(&harness).await;
@@ -251,7 +269,12 @@ async fn blocked_session_prompt_returns_recovery_execution_blocked() {
 async fn idle_load_has_no_recovery_meta() {
     let harness = RecoveryHarness::new().await;
     let thread_id = harness.thread_id.clone();
-    push_request(&harness, 2, "session/load", json!({"sessionId": thread_id}));
+    push_request(
+        &harness,
+        2,
+        "session/resume",
+        json!({"replayFrom":{"type":"start"},"sessionId": thread_id}),
+    );
     run_server_loop(&harness).await;
 
     let responses = harness.recorded.responses();
@@ -273,7 +296,12 @@ async fn recovery_wire_root_only_load_skips_session_tree_query() {
     let root = harness.thread_id.clone();
     harness.set_working(&root).await;
     crate::host::recovery::HostSessionRecovery::install_tree_query_probe(&root);
-    push_request(&harness, 2, "session/load", json!({"sessionId": root}));
+    push_request(
+        &harness,
+        2,
+        "session/resume",
+        json!({"replayFrom":{"type":"start"},"sessionId": root}),
+    );
     run_server_loop(&harness).await;
     let response = response_for(&harness, 2, "root-only load");
     assert_eq!(
@@ -293,7 +321,12 @@ async fn working_load_meta_reports_recovered_threads() {
     let harness = RecoveryHarness::new().await;
     let thread_id = harness.thread_id.clone();
     harness.set_working(&thread_id).await;
-    push_request(&harness, 2, "session/load", json!({"sessionId": thread_id}));
+    push_request(
+        &harness,
+        2,
+        "session/resume",
+        json!({"replayFrom":{"type":"start"},"sessionId": thread_id}),
+    );
     run_server_loop(&harness).await;
 
     let responses = harness.recorded.responses();
@@ -317,7 +350,12 @@ async fn cold_child_recovery_binds_task_manager_and_registers_endpoint() {
     let root = harness.thread_id.clone();
     harness.add_child(&root, "child-b", &root).await;
     harness.set_working("child-b").await;
-    push_request(&harness, 2, "session/load", json!({"sessionId": root}));
+    push_request(
+        &harness,
+        2,
+        "session/resume",
+        json!({"replayFrom":{"type":"start"},"sessionId": root}),
+    );
     run_server_loop(&harness).await;
 
     let responses = harness.recorded.responses();
@@ -371,7 +409,7 @@ async fn cold_child_recovery_binds_task_manager_and_registers_endpoint() {
     assert!(!harness._mock.matched(), "父级不因 child 恢复而启动模型");
 }
 
-/// 12. `session/load` 载荷带已保存占用与当前有效 window；NULL 如实为 null。
+/// 12. `session/resume` 载荷带已保存占用与当前有效 window；NULL 如实为 null。
 ///
 /// 客户端按「缺失/null 即未知」展示，服务端不把未知写成 0。
 #[tokio::test]
@@ -465,7 +503,12 @@ async fn load_and_check_usage(
     expected: Value,
     window: u64,
 ) {
-    push_request(harness, id, "session/load", json!({"sessionId": thread_id}));
+    push_request(
+        harness,
+        id,
+        "session/resume",
+        json!({"replayFrom":{"type":"start"},"sessionId": thread_id}),
+    );
     run_server_loop(harness).await;
     let response = response_for(harness, id, "load");
     assert_usage(&response, "load", &expected, window);

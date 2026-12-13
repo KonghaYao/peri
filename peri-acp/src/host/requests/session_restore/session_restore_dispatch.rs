@@ -1,6 +1,5 @@
 //! Implementation of the APIs re-exported by the parent module.
 
-use super::config_update;
 use super::dispatch;
 use super::frozen_snapshot;
 use super::host;
@@ -19,18 +18,16 @@ use super::ContextOwnership;
 use super::FrozenState;
 use super::HashMap;
 use super::LoadGeneration;
-use super::LoadSessionResponse;
 use super::PreparedSessionInputs;
 use super::ReplaySender;
 use super::RestoreContext;
 use super::RestorePublication;
-use super::ResumeSessionResponse;
-use super::SessionNotification;
 use super::SessionState;
 use super::ThreadId;
+use super::UpdateSessionNotification;
 use super::Value;
 
-/// 冷 child 恢复的会话装配：与 `session/load` 同一条路径（含可用性、绑定、frozen
+/// 冷 child 恢复的会话装配：与 `session/resume` 同一条路径（含可用性、绑定、frozen
 /// 与运行登记），但不回放历史、不发会话响应。
 ///
 /// 调用方必须已经确认该 thread 仍为 `working` 且投递目标有效，并持有它的父 thread；
@@ -104,14 +101,14 @@ pub(crate) struct PreparedSession {
 
 /// 只读/不可执行 store 的装配错误带上视图态标记。
 ///
-/// `session/load|resume` 识别该标记后改为「历史与会话占用可展示、执行阻断」的
+/// `session/resume` 识别该标记后改为「历史与会话占用可展示、执行阻断」的
 /// 只读视图生命周期，而不是把整次 load 变成错误（设计 §3）。
 pub(in super::super) fn view_only_error(kind: &'static str, error: AcpError) -> AcpError {
     error.with_data(serde_json::json!({ "reason": "view_only", "kind": kind }))
 }
 
 /// 进程内/测试入口：调用方持有的是本地 map 引用，不是生产 `SharedSessions` 锁。
-/// 生产 `ServerLoop` 的 `session/load` 走 [`super::load_shared::handle_load_shared`]
+/// 生产 `ServerLoop` 的 `session/resume` 走 [`super::load_shared::handle_load_shared`]
 /// （短锁读取 → 锁外 I/O → 短锁写回），不得从生产路径调用本函数。
 pub(crate) async fn prepare_existing(
     params: &Value,
@@ -136,7 +133,7 @@ pub(super) async fn prepare_existing_with_context(
         .session_resources
         .inspect_availability(Some(&id.to_owned()))
         .await
-        .map_err(crate::host::workspace::resource_error)?;
+        .map_err(|error| super::availability_error(id, error))?;
     use peri_acp_types::session_resources::{
         AccessMode, ExecutionAvailability, SessionResourceError, SessionResourceErrorKind,
     };
@@ -266,12 +263,10 @@ pub(super) async fn prepare_existing_with_context(
         // 绑定失败按会话初始化失败处理（design §6.2）：环境已定稿且由本作用域唯一持有，
         // 失败必须排空它（`shutdown_bootstrapped_environment` 保留原错误原因），不发布
         // 半可用会话。
+        if let Some(environment) = &environment {
+            environment.activate_restored().await;
+        }
         if let Some(chain) = workflow_chain.as_ref() {
-            // 消费者接线等待 MCP 初始化终态；激活必须先于 attach（与 session/new
-            // 同序），否则池初始化永远等不到 activation。
-            if let Some(environment) = &environment {
-                environment.activate();
-            }
             if let Err(error) =
                 super::super::attach_session_workflow(environment.as_ref(), chain).await
             {
@@ -321,9 +316,6 @@ pub(super) async fn prepare_existing_with_context(
     match outcome {
         Ok(RestoreOutcome::Publish { state, identity }) => {
             let state = *state;
-            if let Some(environment) = &state.environment {
-                environment.activate();
-            }
             sessions.insert(id.to_owned(), state);
             Ok(PreparedSession {
                 id: id.to_owned(),
@@ -523,7 +515,7 @@ pub(crate) async fn handle_metadata(
         .load_session_meta(&id)
         .await
         .map_err(crate::host::workspace::resource_error)?;
-    let mut response = serde_json::json!({ "sessionId": id, "title": meta.title, "cwd": meta.cwd, "permissionMode": host::build_mode_state(&cfg.permission_mode).current_mode_id.to_string(), "modelAlias": cfg.peri_config.read().config.active_alias });
+    let mut response = serde_json::json!({ "sessionId": id, "title": meta.title, "cwd": meta.cwd, "permissionMode": host::permission_mode_id(cfg.permission_mode.load()), "modelAlias": cfg.peri_config.read().config.active_alias });
     {
         let provider = cfg.provider.read();
         response["modelName"] = Value::String(provider.model_name().to_owned());
@@ -621,7 +613,7 @@ pub(crate) async fn handle_load(
     let generation = crate::host::history_page::initial_load_generation(params)?
         .unwrap_or_else(LoadGeneration::generate);
 
-    // ── ACP v1 spec: replay history via session/update BEFORE responding ──
+    // ── ACP v2: replay history via session/update BEFORE responding ──
     let replay_sender = TuiReplaySender {
         transport: transport.as_ref(),
     };
@@ -703,11 +695,11 @@ pub(crate) async fn handle_load(
         tracing::error!(
             session_id = %req_session_id,
             error = %error,
-            "session/load: history replay failed"
+            "session/resume: history replay failed"
         );
         AcpError::new(
             -32603,
-            format!("session/load: history replay failed: {error}"),
+            format!("session/resume: history replay failed: {error}"),
         )
     })?;
     // 回放成功也不刷新共享 session generation：warm load 只推进本连接自己的
@@ -718,15 +710,7 @@ pub(crate) async fn handle_load(
     // (notification for async update, response body for immediate availability)
     notify::send_config_option_update(transport.as_ref(), req_session_id, cfg).await;
 
-    let modes = host::build_mode_state(&cfg.permission_mode);
-    let config_options = {
-        let c = cfg.peri_config.read();
-        let p = cfg.provider.read();
-        config_update::make_config_options(&c, &p, cfg.permission_mode.load())
-    };
-    let resp = LoadSessionResponse::new()
-        .modes(modes)
-        .config_options(config_options);
+    let resp = super::resume_response(cfg);
     // Push AvailableCommandsUpdate notification（Phase 6 A4：投影 =
     // 注册表 snapshot；本地 skills / ui / 插件条目已在会话创建时注册）
     //
@@ -753,7 +737,7 @@ pub(crate) async fn handle_load(
         .await;
     }
     // 与 session/new 同构（决策 B 扩展）：恢复会话同样预热 MCP skill
-    // 发现——stdio 宿主 session/load 后无需等首 turn before_agent
+    // 发现——stdio 宿主 session/resume 后无需等首 turn before_agent
     // 装配即有 mcp 命令（广播首发无 mcp 条目属预期，发现完成经注册表
     // on_change 重发）。幂等（Started 去重）；pool/registry 缺失或
     // 连接中 → 空跑，由首 turn 装配与连接完成事件兜底。
@@ -791,7 +775,7 @@ pub(crate) async fn handle_resume(
     let caps = cfg.session_manager.ensure_session_caps(req_session_id);
 
     // Push AvailableCommandsUpdate notification + 预热 MCP skill 发现
-    // （决策 B 扩展，与 session/load 同构；stdio 装配面同款行为——恢复会话
+    // （决策 B 扩展，与 session/resume 同构；stdio 装配面同款行为——恢复会话
     // 后无需等首 turn before_agent 装配即有 mcp 命令）。幂等（Started 去重）；
     // pool/registry 缺失或连接中 → 空跑，由首 turn 装配兜底。
     notify::send_available_commands_update(
@@ -808,7 +792,7 @@ pub(crate) async fn handle_resume(
     }
     super::super::prewarm_session_mcp_discovery(cfg, req_session_id);
 
-    let resp = ResumeSessionResponse::new();
+    let resp = super::resume_response(cfg);
     let response = identity_response(
         serde_json::to_value(resp).map_err(|e| AcpError::new(-32603, e.to_string()))?,
         prepared.identity,
@@ -843,7 +827,10 @@ pub(super) struct TuiReplaySender<'transport> {
 
 #[async_trait::async_trait]
 impl ReplaySender for TuiReplaySender<'_> {
-    async fn send(&self, notif: SessionNotification) -> Result<(), crate::dispatch::ReplayError> {
+    async fn send(
+        &self,
+        notif: UpdateSessionNotification,
+    ) -> Result<(), crate::dispatch::ReplayError> {
         let payload = serde_json::to_value(&notif)
             .map_err(|e| crate::dispatch::ReplayError::SendFailed(e.to_string()))?;
         self.transport

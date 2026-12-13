@@ -1,7 +1,7 @@
 //! rmcp service 适配与连接能力声明。
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 // Logging 类型按 SEP-2577 已废弃，但门控回调仍需保留。
 #[allow(deprecated)]
@@ -49,6 +49,8 @@ pub(crate) struct McpServiceOwner {
     service: tokio::sync::Mutex<McpServiceWrapper>,
     cancellation: parking_lot::Mutex<Option<rmcp::service::RunningServiceCancellationToken>>,
     stopped: std::sync::atomic::AtomicBool,
+    // Present only between shutdown admission and close of a committed builtin.
+    draining: parking_lot::Mutex<Option<Vec<rmcp::service::Subscription>>>,
 }
 
 impl McpServiceOwner {
@@ -61,6 +63,13 @@ impl McpServiceOwner {
             service: tokio::sync::Mutex::new(service),
             cancellation: parking_lot::Mutex::new(cancellation),
             stopped: std::sync::atomic::AtomicBool::new(false),
+            draining: Default::default(),
+        }
+    }
+
+    pub(super) fn begin_pool_shutdown(&self) {
+        if self.draining.lock().is_none() {
+            self.begin_close();
         }
     }
 
@@ -78,8 +87,29 @@ impl McpServiceOwner {
         &self,
         timeout: std::time::Duration,
     ) -> Result<Option<QuitReason>, tokio::task::JoinError> {
-        self.begin_close();
         let mut service = self.service.lock().await;
+        let subscriptions = self.draining.lock().take();
+        if let Some(subscriptions) = subscriptions {
+            // Subscription::drop uses try_send. Closing the rmcp worker immediately
+            // can strand server-side listen handlers in its EOF drain. Await the
+            // writes to the local transport, never an unbounded peer response.
+            let cancel =
+                futures::future::join_all(subscriptions.into_iter().map(|mut sub| async move {
+                    if let Err(error) = sub.cancel().await {
+                        tracing::debug!(%error, "builtin MCP subscription already closed");
+                    }
+                }));
+            if peri_time::timeout(
+                timeout.min(super::super::builtin::runtime::BUILTIN_CONVERGE_TIMEOUT),
+                cancel,
+            )
+            .await
+            .is_err()
+            {
+                tracing::warn!("builtin MCP subscription cancellation timed out");
+            }
+        }
+        self.begin_close();
         if self.is_stopped() {
             return Ok(Some(QuitReason::Closed));
         }
@@ -290,6 +320,19 @@ impl ControlledMcpService {
 }
 
 impl McpServiceWrapper {
+    pub(super) fn defer_builtin_close(&self) {
+        if let Self::Shared(handle) = self {
+            handle.owner.draining.lock().get_or_insert_default();
+        }
+    }
+
+    pub(super) fn subscription_owner(&self) -> Weak<McpServiceOwner> {
+        match self {
+            Self::Shared(handle) => Arc::downgrade(&handle.owner),
+            _ => Weak::new(),
+        }
+    }
+
     pub(crate) fn shared(owner: Arc<McpServiceOwner>, peer: Peer<RoleClient>) -> Self {
         Self::Shared(McpServiceHandle { owner, peer })
     }
@@ -447,3 +490,38 @@ pub(crate) fn peer_declares_skills(peer: &Peer<RoleClient>) -> bool {
 #[cfg(test)]
 #[path = "service_test.rs"]
 mod tests;
+
+/// An aborted subscription task can hand its live stream back to the owner of
+/// the exact connection generation. Normal drops retain rmcp's default behavior.
+pub(super) struct OwnedSubscription {
+    stream: Option<rmcp::service::Subscription>,
+    owner: Weak<McpServiceOwner>,
+}
+
+impl OwnedSubscription {
+    pub(super) fn new(stream: rmcp::service::Subscription, owner: Weak<McpServiceOwner>) -> Self {
+        Self {
+            stream: Some(stream),
+            owner,
+        }
+    }
+
+    pub(super) fn stream(&mut self) -> &mut rmcp::service::Subscription {
+        self.stream
+            .as_mut()
+            .expect("subscription is moved only in Drop")
+    }
+}
+
+impl Drop for OwnedSubscription {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        if let Some(subscriptions) = owner.draining.lock().as_mut() {
+            if let Some(stream) = self.stream.take() {
+                subscriptions.push(stream);
+            }
+        };
+    }
+}

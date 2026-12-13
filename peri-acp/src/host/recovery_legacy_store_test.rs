@@ -163,19 +163,19 @@ async fn read_shape(db_path: &std::path::Path) -> (i64, Vec<String>) {
     (version, columns.into_iter().map(|(name,)| name).collect())
 }
 
-/// 经真实 `ServerLoop` 发 `initialize` + `session/load`。
+/// 经真实 `ServerLoop` 发 `initialize` + `session/resume`。
 fn load_through_server_loop(harness: &RecoveryHarness, thread_id: &str, cwd: &str) {
     super::wire_tests::push_request(
         harness,
         1,
         "initialize",
-        json!({"protocolVersion": 1, "clientCapabilities": {"_meta": {}}}),
+        json!({"protocolVersion": 2, "info":{"name":"test", "version":"1"}, "capabilities": {"_meta": {}}}),
     );
     super::wire_tests::push_request(
         harness,
         2,
-        "session/load",
-        json!({"sessionId": thread_id, "cwd": cwd}),
+        "session/resume",
+        json!({"replayFrom":{"type":"start"},"sessionId": thread_id, "cwd": cwd}),
     );
 }
 
@@ -185,7 +185,7 @@ fn load_result(harness: &RecoveryHarness) -> bool {
         .responses()
         .iter()
         .find(|(id, _)| *id == RequestId::Number(2))
-        .expect("session/load 必须有响应")
+        .expect("session/resume 必须有响应")
         .1
         .is_ok()
 }
@@ -300,7 +300,7 @@ async fn schema_v13_read_only_entry_serves_history_with_execution_block() {
     let (_, result) = responses
         .iter()
         .find(|(id, _)| *id == RequestId::Number(2))
-        .expect("session/load 必须有响应");
+        .expect("session/resume 必须有响应");
     let response = result
         .as_ref()
         .expect("只读 Store 必须返回可浏览的视图，而不是失败整次 load");
@@ -332,10 +332,10 @@ async fn schema_v13_read_only_entry_serves_history_with_execution_block() {
     super::wire_tests::push_request(
         &harness,
         3,
-        "session/prompt",
+        "_peri/turn",
         json!({
             "sessionId": thread_id,
-            "prompt": [{"type": "text", "text": "continue"}],
+            "message":{"role":"user","content":"continue"},
         }),
     );
     super::wire_tests::run_server_loop(&harness).await;
@@ -360,8 +360,8 @@ async fn schema_v13_read_only_entry_serves_history_with_execution_block() {
     super::wire_tests::push_request(
         &harness,
         4,
-        "session/load",
-        json!({"sessionId": thread_id.clone(), "cwd": cwd.clone()}),
+        "session/resume",
+        json!({"replayFrom":{"type":"start"},"sessionId": thread_id.clone(), "cwd": cwd.clone()}),
     );
     super::wire_tests::run_server_loop(&harness).await;
     let responses = harness.recorded.responses();

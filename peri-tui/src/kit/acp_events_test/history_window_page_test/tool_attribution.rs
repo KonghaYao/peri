@@ -71,7 +71,7 @@ fn open_page_binds_unattributed_tool_card_to_page_entry() {
             sub_items: vec![WindowSubItem {
                 position: 0,
                 update: serde_json::json!({
-                    "sessionUpdate": "tool_call",
+                    "sessionUpdate": "tool_call_update",
                     "toolCallId": "tool-page",
                     "title": "Read",
                     "rawInput": { "file_path": "/tmp/x" },
@@ -183,7 +183,7 @@ fn open_page_backfill_keeps_trailing_text_slot_and_layout_order() {
                 sub_items: vec![WindowSubItem {
                     position: 0,
                     update: serde_json::json!({
-                        "sessionUpdate": "tool_call",
+                        "sessionUpdate": "tool_call_update",
                         "toolCallId": "tool-late",
                         "title": "Read",
                         "rawInput": { "file_path": "/tmp/x" },
@@ -535,7 +535,7 @@ fn bridge_event_attribution_then_budget_pressure_admits_page() {
                 sub_items: vec![WindowSubItem {
                     position: 0,
                     update: serde_json::json!({
-                        "sessionUpdate": "tool_call",
+                        "sessionUpdate": "tool_call_update",
                         "toolCallId": "tool-big",
                         "title": "Read",
                         "rawInput": {},
@@ -712,7 +712,7 @@ fn open_page_does_not_extend_already_attributed_tool_card() {
                 WindowSubItem {
                     position: 1,
                     update: serde_json::json!({
-                        "sessionUpdate": "tool_call",
+                        "sessionUpdate": "tool_call_update",
                         "toolCallId": "tool-attr",
                         "title": "Read",
                         "rawInput": { "file_path": "/tmp/x" },
@@ -766,9 +766,7 @@ fn rewind_forgets_live_tool_links() {
 
     super::dispatch_for_bridge(
         &mut state,
-        &AcpEventData::RewindCompleted {
-            messages_json: "[]".into(),
-        },
+        &AcpEventData::RewindCompleted { messages: vec![] },
     );
     assert!(
         crate::kit::acp_events::live_tool_links::owner_for_tool("s1", "tool-rewind").is_none(),
@@ -799,7 +797,7 @@ fn open_removing_displayed_tool_card_forgets_live_link() {
             sub_items: vec![WindowSubItem {
                 position: 0,
                 update: serde_json::json!({
-                    "sessionUpdate": "tool_call",
+                    "sessionUpdate": "tool_call_update",
                     "toolCallId": "tool-page-removed",
                     "title": "Read",
                     "rawInput": {},

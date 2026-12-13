@@ -712,7 +712,7 @@ fn mounted_same_session_reload_isolates_real_client_generation() {
                     .load_session("plugin-operation-session", "/tmp", None)
                     .await
             });
-            let load_id = mutation_request(&server, "session/load").await;
+            let load_id = mutation_request(&server, "session/resume").await;
             server.send_response(load_id, Ok(json!({}))).await.expect("mounted same session reload isolates real client generation: fixture task and request must complete successfully");
             load.await.expect("mounted same session reload isolates real client generation: fixture task and request must complete successfully").expect("mounted same session reload isolates real client generation: fixture task and request must complete successfully");
             assert_ne!(client.stable_session_identity().expect("mounted same session reload isolates real client generation: the stable_session_identity fixture operation uses valid inputs"), original);

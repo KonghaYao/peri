@@ -5,11 +5,8 @@
 # its own Dockerfile and compose file, so it gets a tag-triggered job (plus
 # workflow_dispatch for backfilling an existing release tag).
 #
-# The sandbox image is published for linux/amd64 and linux/arm64 from native
-# runners. Under emulation bwrap's mount syscalls return ENOSYS on arm64 hosts,
-# so an amd64-only sandbox image cannot start a worker there. The gateway stays
-# amd64-only: it runs under emulation and this fix only needs native sandbox
-# images.
+# Build both images on each native architecture. Emulation cannot exercise
+# bwrap's mount syscalls or prove that the PGBoxDB CLI and engine run natively.
 name: Release Mini images
 
 on:
@@ -83,7 +80,13 @@ jobs:
                     - image: peri-swarm-mini
                       arch: amd64
                       platform: linux/amd64
-                      runner: ubuntu-latest
+                      runner: ubuntu-24.04
+                      dockerfile: deploy/peri-swarm-mini/Dockerfile
+                      target: peri-swarm-mini
+                    - image: peri-swarm-mini
+                      arch: arm64
+                      platform: linux/arm64
+                      runner: ubuntu-24.04-arm
                       dockerfile: deploy/peri-swarm-mini/Dockerfile
                       target: peri-swarm-mini
                     - image: peri-sandbox-mini
@@ -188,9 +191,55 @@ jobs:
                   if-no-files-found: error
                   retention-days: 1
 
+    smoke-mini:
+        name: Smoke Mini Compose (linux/${{ matrix.arch }})
+        needs: [meta, build]
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 35
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - arch: amd64
+                      runner: ubuntu-24.04
+                    - arch: arm64
+                      runner: ubuntu-24.04-arm
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  ref: ${{ github.sha }}
+                  persist-credentials: false
+
+            - uses: docker/login-action@v3
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - uses: actions/download-artifact@v4
+              with:
+                  path: ${{ runner.temp }}/digests
+                  pattern: digest-*-${{ matrix.arch }}
+                  merge-multiple: true
+
+            - name: Start PGBoxDB, probe the gateway and create a type=none session
+              shell: bash
+              env:
+                  OWNER: ${{ needs.meta.outputs.owner }}
+                  ARCH: ${{ matrix.arch }}
+              run: |
+                  refs=()
+                  for image in peri-swarm-mini peri-sandbox-mini; do
+                      digest="$(cat "$RUNNER_TEMP/digests/$image-$ARCH")"
+                      ref="ghcr.io/$OWNER/$image@$digest"
+                      docker pull "$ref"
+                      refs+=("$ref")
+                  done
+                  python3 scripts/swarm-mini-image-smoke.py "${refs[@]}" "$ARCH"
+
     merge:
         name: Merge manifest lists
-        needs: [meta, build]
+        needs: [meta, build, smoke-mini]
         runs-on: ubuntu-latest
         steps:
             - name: Set up Docker Buildx
@@ -221,14 +270,11 @@ jobs:
                   for image in peri-swarm-mini peri-sandbox-mini; do
                       ref="ghcr.io/${OWNER}/${image}"
                       sources=()
-                      for digest_file in "$RUNNER_TEMP"/digests/"${image}"-*; do
-                          [ -f "$digest_file" ] || continue
-                          sources+=("${ref}@$(cat "$digest_file")")
+                      for arch in amd64 arm64; do
+                          digest="$(cat "$RUNNER_TEMP/digests/$image-$arch")"
+                          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+                          sources+=("${ref}@$digest")
                       done
-                      if [ "${#sources[@]}" -eq 0 ]; then
-                          echo "no digests found for ${image}" >&2
-                          exit 1
-                      fi
                       tags=(-t "${ref}:${VERSION}")
                       if [ "$TAG_PUSH" = "true" ]; then
                           tags+=(-t "${ref}:latest")
@@ -239,16 +285,18 @@ jobs:
                       docker buildx imagetools create "${tags[@]}" "${sources[@]}"
                   done
 
-            - name: Verify sandbox manifest list
+            - name: Verify both manifest lists
               shell: bash
               env:
                   OWNER: ${{ needs.meta.outputs.owner }}
                   VERSION: ${{ needs.meta.outputs.version }}
               run: |
-                  ref="ghcr.io/${OWNER}/peri-sandbox-mini:${VERSION}"
-                  manifest="$(docker buildx imagetools inspect "$ref")"
-                  grep -q 'linux/amd64' <<< "$manifest"
-                  grep -q 'linux/arm64' <<< "$manifest"
+                  for image in peri-swarm-mini peri-sandbox-mini; do
+                      ref="ghcr.io/${OWNER}/${image}:${VERSION}"
+                      manifest="$(docker buildx imagetools inspect "$ref")"
+                      grep -q 'linux/amd64' <<< "$manifest"
+                      grep -q 'linux/arm64' <<< "$manifest"
+                  done
 
             - name: Summarize tags and digests
               shell: bash

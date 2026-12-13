@@ -1,15 +1,6 @@
-//! ACP Stdio 模式：通过 stdin/stdout JSON-RPC 与 IDE client 通信。
-//!
-//! 批 3（acp-host-unify）：stdio 业务处理整体切换到统一宿主
-//! [`super::run_acp_server`]——删除 typed handler 层（`stdio/session/*`）与
-//! `StdioContext`，[`StdioTransport`] 作为 [`AcpTransport`] 多态实现接入。
-//! 装配（`assemble_server_config`，与 TUI/print 同源）收拢在
-//! [`super::assemble`]，本模块只做部署装配点职责：协议面输入 → 装配 →
-//! transport 挂载；无身份的 legacy cancel 不具有控制权限。
-//!
-//! stdio host 位于 ACP 层（部署装配点，`docs/top-level.md` §7/§19）；外部
-//! 系统通道（会话资源门面）由部署单元（cli）打开后经 `session_resources` 注入，
-//! ACP 层不直接依赖 Resources（§0 依赖方向）。
+//! ACP v2 over stdio. Both configured and unconfigured hosts validate the
+//! handshake before processing any session operation. Settings bootstrap, when
+//! requested, finishes before the JSON-RPC reader takes ownership of stdin.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,7 +13,6 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::provider::LlmProvider;
 use crate::transport::stdio::StdioTransport;
-use crate::transport::AcpTransport;
 
 /// stdio 宿主装配输入（M-TUI 收口：middlewares 具体实现由装配面内部
 /// 构造——「ACP Host = 部署单元」；cli 只提供协议面输入）。
@@ -123,26 +113,21 @@ pub async fn run_acp_stdio(input: StdioInput) -> anyhow::Result<()> {
     // stdin 读取，装配失败时 runtime 关闭可能要等这次读取结束。
     let assembly = assemble_stdio_config(input, injected_settings.as_deref()).await?;
     let stdio = StdioTransport::from_reader_writer(stdin, tokio::io::stdout());
-    let transport: Arc<dyn AcpTransport> = match &assembly {
-        StdioAssembly::Configured(cfg)
-            if std::env::var("PERI_ACP_V2_PREVIEW").as_deref() == Ok("1") =>
-        {
-            Arc::new(v2::V2Stdio::new(
-                Arc::new(stdio),
-                Arc::clone(&cfg.permission_mode),
-            ))
-        }
-        _ => Arc::new(stdio),
-    };
     match assembly {
         StdioAssembly::Configured(cfg) => {
+            let transport = Arc::new(v2::V2Stdio::new(
+                Arc::new(stdio),
+                Arc::clone(&cfg.permission_mode),
+            ));
             let sessions: super::SharedSessions = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
             super::run_acp_server_with_sessions(transport, *cfg, sessions).await;
         }
         // 无 provider 的常规配置路径：在正常业务 dispatch 之前进入显式降级
         // 宿主。它复用同一 stdio transport，只应答 initialize 与明确的
         // AUTH_REQUIRED，不打开 session store、资源或凭证。
-        StdioAssembly::NeedsSetup => auth_required_gate::run_auth_required_gate(transport).await,
+        StdioAssembly::NeedsSetup => {
+            auth_required_gate::run_auth_required_gate(Arc::new(stdio)).await
+        }
     }
     Ok(())
 }
@@ -200,7 +185,7 @@ async fn assemble_stdio_config(
         Some(provider) => provider,
         None if injected_settings.is_none() => {
             // 常规配置路径（未被可信宿主注入 settings）缺少 provider：先启动
-            // 降级宿主，让 ACP client 能拿到 initialize/authMethods 与可操作的
+            // 降级宿主，让 ACP client 能拿到 initialize 与可操作的
             // AUTH_REQUIRED，而不是在握手前静默退出。只提示一次，标准错误输出
             // 不与 stdout 的 JSON-RPC 帧混流。
             eprintln!(

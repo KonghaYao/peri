@@ -30,9 +30,9 @@ fn history_v2_opens_only_after_a_successful_negotiation() {
     assert!(negotiated.history_v2());
     assert!(negotiated.facts().history_v2);
 
-    // 只认第一次 initialize：后一次不能把已建立的 V2 抹掉。
+    // 业务请求开始前允许重新协商，能力按最新一次成功握手更新。
     negotiated.commit_initialize(PeriCaps::default());
-    assert!(negotiated.history_v2());
+    assert!(!negotiated.history_v2());
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn deployment_capability_is_immutable_and_close_invalidates_sessions() {
     connection.commit_initialize(PeriCaps::default());
     connection.commit_initialize(PeriCaps::all_enabled());
     assert!(connection.apps_enabled());
-    assert_eq!(connection.caps(), PeriCaps::default());
+    assert_eq!(connection.caps(), PeriCaps::all_enabled());
 
     // 关闭期间能力门必须立即失效；关闭完成后保持失效。
     // （旧 lease 表已随 S8 删除：别名与新方法的附件身份都由 router 分配，
@@ -60,12 +60,12 @@ fn absent_deployment_capability_stays_disabled() {
     assert!(!connection.apps_enabled());
 }
 
-/// 未调用 `initialize` 的进程内路径（MpscTransport / TUI）保持历史全能力语义；
-/// 显式协商的连接只拿到本连接声明的那一份，且不受后一次 initialize 覆盖。
+/// 本连接只能使用成功协商的能力。
 #[test]
-fn connection_caps_fall_back_to_all_enabled_only_before_initialize() {
+fn connection_caps_are_empty_until_initialize() {
     let in_process = ConnectionContext::new(false);
-    assert_eq!(in_process.caps(), PeriCaps::all_enabled());
+    assert_eq!(in_process.caps(), PeriCaps::default());
+    assert!(!in_process.is_initialized());
 
     let mut negotiated = ConnectionContext::new(false);
     negotiated.commit_initialize(PeriCaps {
@@ -82,12 +82,11 @@ fn connection_caps_fall_back_to_all_enabled_only_before_initialize() {
     assert_eq!(negotiated.snapshot_for_request().caps(), negotiated.caps());
 }
 
-/// 分页准入与 `caps()` 的兜底**刻意不同**（REQ §5.3 / A25）：`caps()` 在未协商时给出
-/// 全能力兜底，分页准入却必须失败关闭，否则「从未协商」会被读成「默认获得分页语义」。
+/// 分页只能使用本连接当前已协商的能力。
 #[test]
 fn history_pagination_stays_closed_until_this_connection_negotiates_it() {
     let mut unnegotiated = ConnectionContext::new(false);
-    assert!(unnegotiated.caps().history_pagination);
+    assert!(!unnegotiated.caps().history_pagination);
     assert!(!unnegotiated.history_pagination());
     assert!(!unnegotiated.snapshot_for_request().history_pagination());
 
@@ -101,9 +100,9 @@ fn history_pagination_stays_closed_until_this_connection_negotiates_it() {
     });
     assert!(negotiated.history_pagination());
 
-    // 只认**第一次** initialize：后一次不能把准入从关改成开，也不能把它改回去。
+    // 后续成功的握手可以收回分页能力。
     negotiated.commit_initialize(PeriCaps::default());
-    assert!(negotiated.history_pagination());
+    assert!(!negotiated.history_pagination());
 }
 
 #[test]
@@ -118,7 +117,7 @@ fn connection_context_remains_send_and_sync() {
 #[test]
 fn mcp_control_requires_current_connection_initialize_and_open_lifecycle() {
     let mut absent = ConnectionContext::new(false);
-    assert!(absent.caps().mcp_control_v1);
+    assert!(!absent.caps().mcp_control_v1);
     assert_eq!(absent.admission_caps(), PeriCaps::default());
     assert!(!absent.mcp_control_v1());
     absent.commit_initialize(PeriCaps::default());

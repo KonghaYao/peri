@@ -389,7 +389,7 @@ mod swarm_p5_stats;
 
 /// Poll `turns.list` until the host's terminal is visible.
 ///
-/// `session/prompt` can answer before the terminal notification is ingested,
+/// `_peri/turn` can answer before the terminal notification is ingested,
 /// so the terminal is asynchronous from the caller's point of view.
 async fn wait_turn(
     service: &AcpSwarmService,
@@ -428,7 +428,7 @@ fn service_config(base_url: &str, tmp: &tempfile::TempDir) -> ActorServiceConfig
         settings_json: Some(settings_json(base_url)),
         session_store_path: Some(session_store_path(tmp)),
         channel_capacity: 64,
-        ..ActorServiceConfig::default()
+        ..ActorServiceConfig::cluster_closed()
     }
 }
 
@@ -635,7 +635,7 @@ async fn turns_update_and_delete_round_trip_through_the_actor_service() {
         .await
         .expect("turn");
 
-    // `session/prompt` may answer before the host's terminal notification, so
+    // `_peri/turn` may answer before the host's terminal notification, so
     // wait for the reader to close the turn instead of assuming the reply is
     // the terminal.
     let turn_id = "turn_input_0192f0c5-0000-7000-8000-0000000000a1";
@@ -774,7 +774,7 @@ async fn a_persisted_unfinished_turn_refuses_update_and_delete_without_a_runtime
     let workspace = tempfile::tempdir().expect("workspace");
     let store = Arc::new(MemorySwarmStore::new());
     let store_port: Arc<dyn SwarmStore> = Arc::clone(&store) as Arc<dyn SwarmStore>;
-    let service = AcpSwarmService::new(store_port, ActorServiceConfig::default());
+    let service = AcpSwarmService::new(store_port, ActorServiceConfig::cluster_closed());
 
     // `running` is the ordinary crash window; an `idle` row with an open turn
     // row is the case the session state alone cannot see.

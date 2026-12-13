@@ -641,7 +641,7 @@ async fn child_config_propagates_the_shared_handle_to_both_child_paths() {
         .0;
     let service = AcpSwarmService::new_with_session_resources(
         Arc::new(MemorySwarmStore::new()) as Arc<dyn SwarmStore>,
-        ActorServiceConfig::default(),
+        ActorServiceConfig::cluster_closed(),
         Some(Arc::clone(&shared)),
     );
 
@@ -694,7 +694,7 @@ async fn subagent_reads_use_the_shared_facade_instead_of_opening_per_actor() {
                 blocker.join("unreachable.db"),
             ),
         ),
-        ..ActorServiceConfig::default()
+        ..ActorServiceConfig::cluster_closed()
     };
     let service = AcpSwarmService::new_with_session_resources(
         Arc::new(MemorySwarmStore::new()) as Arc<dyn SwarmStore>,
@@ -719,7 +719,7 @@ async fn create_identity_includes_instructions_on_the_actor_path() {
     store.swarm_upsert_session(row).await.expect("seed row");
     let service = AcpSwarmService::new(
         Arc::clone(&store) as Arc<dyn SwarmStore>,
-        ActorServiceConfig::default(),
+        ActorServiceConfig::cluster_closed(),
     );
 
     let command = crate::service::CreateSessionCommand {

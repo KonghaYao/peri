@@ -94,7 +94,7 @@ async fn harness() -> P3Harness {
             settings_json: Some(settings_json(&format!("http://{address}/v1"))),
             session_store_path: Some(tmp.path().join("threads.db")),
             channel_capacity: 512,
-            ..ActorServiceConfig::default()
+            ..ActorServiceConfig::cluster_closed()
         },
     ));
     let served = ServedRegistry::start_in(P3_POOL, EngineSpawnMode::Always).await;

@@ -196,7 +196,7 @@ pub(crate) fn initial_error(
     domain_error_with(failure, effect)
 }
 
-/// `session/load` initial 的恢复期限耗尽：执行/交付事实未改变，历史未发布。
+/// `session/resume` initial 的恢复期限耗尽：执行/交付事实未改变，历史未发布。
 pub(crate) fn initial_timeout_error(execution_ready: bool, runtime_generation: &str) -> AcpError {
     initial_error(
         ServiceFailure::timeout(),

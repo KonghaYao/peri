@@ -1,4 +1,4 @@
-# Peri Swarm 单机 Compose。
+# Peri Swarm Cluster 单机演练 Compose。
 #
 # postgres：Peri 会话库 + Swarm 状态库（同实例、不同库）
 # rivet-engine：独立运行的 Rivet 控制面
@@ -16,7 +16,7 @@ name: ${COMPOSE_PROJECT_NAME:-peri-swarm}
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:18-alpine
     environment:
       # initdb 超级用户；下面两个库都由它持有。
       POSTGRES_USER: peri
@@ -27,7 +27,8 @@ services:
     volumes:
       # 首次初始化时执行 10-create-state-db.sql，创建 peri_swarm_state。
       - ./init/postgres:/docker-entrypoint-initdb.d:ro
-      - postgres-data:/var/lib/postgresql/data
+      # 18 起官方镜像将 PGDATA 放在 18/docker 子目录。旧卷请先按 README 迁移。
+      - postgres-data:/var/lib/postgresql
     ports:
       # 宿主 loopback 的发布地址/端口；只给 DBX、DBeaver 这类 GUI 客户端直连调试，
       # 容器网络内仍走 5432。不填就用 127.0.0.1:5432。

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::continuation;
+use super::work_state::{set_work_state_with_retry, settle_work_state_with_retry};
 use crate::dispatch::prompt;
 use peri_acp_types::messages::BaseMessage;
 use peri_acp_types::thread::{ThreadId, WorkState};
@@ -151,7 +152,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     // bgResults（该 RPC 仅 stdio 会话使用，allow_await_wake=false 永不挂起）。
     if !is_continuation && cfg.session_manager.is_idle_suspended(&prompt_session_id) {
         super::workspace::validate_expected(cfg, &prompt_session_id, None).await?;
-        let (_, content, _attachments) = prompt::extract_and_validate_run_prompt_params(&params)?;
+        let (_, content) = prompt::extract_prompt_params(&params)?;
         if let Some(inbox) = cfg.session_manager.session_inbox_for(&prompt_session_id) {
             if let Err(error) = inbox
                 .handle()
@@ -641,6 +642,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         Arc::new(parking_lot::Mutex::new(pool))
     };
 
+    let completion = crate::session::event_sink::TurnCompletion::default();
     let outcome = super::prompt::run_prompt_with_outcome(
         params,
         sessions,
@@ -650,6 +652,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         Some(cont_tx.clone()),
         is_continuation,
         input_ticket,
+        Some(completion.clone()),
     )
     .await;
     let (result, prediction_execution, unstarted) = match outcome {
@@ -839,6 +842,12 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         }
         Some((super::activation::PendingRequest::Idle, _)) | None => {}
     }
+    // This is the final await under the lock: the next turn must not
+    // publish running before this turn publishes idle.
+    completion
+        .publish(transport.as_ref(), result.is_err())
+        .await;
+    drop(_guard);
     result
 }
 
@@ -972,37 +981,6 @@ async fn rollback_turn_admission(
         if is_continuation {
             state.continuation_in_flight = false;
         }
-    }
-}
-
-/// 收尾写入的有限重试：turn 已执行并提交正文，失败不能再拒绝执行，只能重试一次
-/// 并让调用方记录可诊断错误。
-pub(super) async fn set_work_state_with_retry(
-    resources: &Arc<dyn peri_acp_types::session_resources::SessionResources>,
-    thread_id: &ThreadId,
-    state: WorkState,
-) -> Result<(), String> {
-    match resources.set_work_state(thread_id, state).await {
-        Ok(()) => Ok(()),
-        Err(first) => match resources.set_work_state(thread_id, state).await {
-            Ok(()) => Ok(()),
-            Err(second) => Err(format!("{second} (first attempt: {first})")),
-        },
-    }
-}
-
-/// [`SessionResources::settle_work_state_after_turn`] 的有限重试；语义同
-/// [`set_work_state_with_retry`]，返回是否真的写入 `idle`。
-pub(super) async fn settle_work_state_with_retry(
-    resources: &Arc<dyn peri_acp_types::session_resources::SessionResources>,
-    thread_id: &ThreadId,
-) -> Result<bool, String> {
-    match resources.settle_work_state_after_turn(thread_id).await {
-        Ok(written) => Ok(written),
-        Err(first) => match resources.settle_work_state_after_turn(thread_id).await {
-            Ok(written) => Ok(written),
-            Err(second) => Err(format!("{second} (first attempt: {first})")),
-        },
     }
 }
 

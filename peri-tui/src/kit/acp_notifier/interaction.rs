@@ -54,10 +54,10 @@ pub(super) async fn handle_elicitation(
 
 /// 处理 RequestPermission：原子封装 RequestId + HITL payload 后推入 bridge。
 ///
-/// JSON 结构（CreatePermissionRequest ACP schema）:
+/// JSON 结构（ACP v2 RequestPermissionRequest）:
 /// ```json
-/// {"sessionId": "sess_1", "toolCall": {"title": "Bash", "rawInput": {...}},
-///  "options": [{"id": "allow_once", ...}, ...]}
+/// {"sessionId":"sess_1","title":"Bash","subject":{"type":"tool_call","toolCall":{"title":"Bash","rawInput":{...}}},
+///  "options": [{"optionId": "allow_once", ...}, ...]}
 /// ```
 pub(super) async fn handle_request_permission(
     owner: crate::acp_client::InteractionOwner,
@@ -67,13 +67,16 @@ pub(super) async fn handle_request_permission(
 ) -> bool {
     let session_id = params
         .get("sessionId")
-        .or_else(|| params.get("session_id"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
 
-    // 从 params.toolCall 提取 tool_name + tool_input
-    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+    // 从 params.subject.toolCall 提取 tool_name + tool_input
+    let Some(tool_call) = crate::acp_client::interaction_response::permission_tool_call(params)
+    else {
+        warn!("kit ACP notifier: rejected an unsupported permission subject");
+        return false;
+    };
     let tool_name = tool_call
         .get("title")
         .and_then(|v| v.as_str())

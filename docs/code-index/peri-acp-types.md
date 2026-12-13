@@ -187,7 +187,7 @@ typed schema、默认值、领域合并、scope/revision/explain/update 归
 | 回归 | `src/history_v2_test.rs`（`history_v2::tests`：解码、预算、page/subItem 形状、协商）与其中的 `body_and_opaque_tests`（`src/history_v2_body_test.rs`：body 形状与 `totalBytes`）；宿主层回归见 `peri-acp` 的 `history_service/*_test`、`history_v2_adapter*_test`、`history_v2_load_test`、`history_v2_end_to_end_test` |
 
 
-`session_resources.rs` 的 `SessionAvailability` 只提供存储访问、持久化与执行环境事实，不提供 unreleased owner。`session/load` / `session/resume` 不返回 ownership 只读准入；执行唯一性与接管由 `peri-sdk` 负责。
+`session_resources.rs` 的 `SessionAvailability` 只提供存储访问、持久化与执行环境事实，不提供 unreleased owner。`session/resume` 不返回 ownership 只读准入；执行唯一性与接管由 `peri-sdk` 负责。
 
 | 功能 | 入口/关键点 |
 | --- | --- |

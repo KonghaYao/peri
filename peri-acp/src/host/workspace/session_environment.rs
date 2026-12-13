@@ -50,6 +50,7 @@ pub(crate) struct SessionEnvironment {
     pub(super) mcp_owner: tokio::sync::Mutex<Box<dyn peri_acp_types::ports::McpTaskOwnerPort>>,
     pub(super) session_id: String,
     pub(crate) mcp_control_enabled: bool,
+    local_workspace_enabled: bool,
     /// `SkillsMiddleware` 关闭位：显式功能关闭，不是按 server 名过滤。
     pub(super) skills_face_closed: bool,
     pub(super) cwd: String,
@@ -157,36 +158,14 @@ impl SessionEnvironment {
     pub(crate) async fn read_workspace_instructions(
         &self,
     ) -> Result<crate::session::executor::FrozenInstructions, AcpError> {
-        let Some(pool) = self.cfg.mcp_pool.as_ref() else {
+        let Some(pool) = self.connected_workspace_pool().await else {
             return Ok(Default::default());
         };
-        let deadline = peri_time::monotonic_now() + std::time::Duration::from_secs(10);
-        loop {
-            match pool.builtin_workspace_state() {
-                McpBuiltinWorkspaceState::Connected => {
-                    let (main, local) = pool
-                        .read_builtin_workspace_instructions()
-                        .await
-                        .map_err(|error| AcpError::new(-32603, error))?;
-                    return Ok(crate::session::executor::FrozenInstructions { main, local });
-                }
-                McpBuiltinWorkspaceState::Unavailable | McpBuiltinWorkspaceState::NotConnected => {
-                    return Ok(Default::default());
-                }
-                McpBuiltinWorkspaceState::Absent => {}
-            }
-            let phase = pool.snapshot()["systemPhase"]
-                .as_str()
-                .unwrap_or("pending")
-                .to_owned();
-            if phase != "pending" {
-                return Ok(Default::default());
-            }
-            if peri_time::monotonic_now() >= deadline {
-                return Ok(Default::default());
-            }
-            peri_time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        let (main, local) = pool
+            .read_builtin_workspace_instructions()
+            .await
+            .map_err(|error| AcpError::new(-32603, error))?;
+        Ok(crate::session::executor::FrozenInstructions { main, local })
     }
 
     /// 测试夹具入口：按当前目录状态**新构建**一份准备输入再装配。
@@ -306,6 +285,9 @@ impl SessionEnvironment {
                 .disabled_middlewares
             }
         };
+        // The MCP pool starts before a new session has a durable snapshot. Apply
+        // the same deployment ceiling here, including on direct snapshot restores.
+        disabled_middlewares.extend(source.capabilities.session_closures(source.bare));
         // 新会话的 MCP 环境早于 frozen 构建；这里必须应用同一 beta 策略，否则
         // flag 关闭时首个模型请求仍会看到 kanban 工具。远端 / Vault / bare 在
         // 冻结期关闭 kanban，装配期先按同一事实注入关闭位。
@@ -372,6 +354,10 @@ impl SessionEnvironment {
         }
         let builtin_closed =
             peri_middlewares::assembly::builtin_closed_instances(&disabled_middlewares);
+        let local_workspace_enabled = mcp_enabled
+            && capabilities.builtin_mcp
+            && !workspace_remote
+            && !builtin_closed.contains("workspace");
         // ── beta flag（设计 §消费契约）──
         //
         // 恢复 / fork 复用持久 blob 的字节；**新建**会话此时 frozen 尚未构建
@@ -645,6 +631,7 @@ impl SessionEnvironment {
             mcp_owner: tokio::sync::Mutex::new(mcp_owner),
             session_id: session_id.to_owned(),
             mcp_control_enabled: !source.bare && mcp_enabled,
+            local_workspace_enabled,
             skills_face_closed,
             cwd,
             end_hooks: tokio::sync::Mutex::new(SessionEndState::Pending),
@@ -710,35 +697,43 @@ impl SessionEnvironment {
         &self,
         enabled_sections: &std::collections::HashSet<String>,
     ) -> Result<std::collections::HashMap<String, String>, AcpError> {
-        let Some(pool) = self.cfg.mcp_pool.as_ref() else {
+        let Some(pool) = self.connected_workspace_pool().await else {
             return Ok(Default::default());
         };
+        pool.read_builtin_workspace_meta(enabled_sections)
+            .await
+            .map_err(|error| AcpError::new(-32603, error))
+    }
+
+    /// Cold resume and fork reuse frozen content. They still need a live local
+    /// workspace before publication, even when no workflow consumer is started.
+    /// Leave remote workspaces on their own discovery and lazy activation paths.
+    pub(crate) async fn activate_restored(&self) {
+        self.activate();
+        if self.local_workspace_enabled {
+            let _ = self.connected_workspace_pool().await;
+        }
+    }
+
+    /// Wait only for workspace registration. Stop as soon as the system set is
+    /// settled, even when unrelated optional servers are still connecting.
+    async fn connected_workspace_pool(&self) -> Option<&dyn peri_acp_types::ports::McpPoolPort> {
+        let pool = self.cfg.mcp_pool.as_deref()?;
         let deadline = peri_time::monotonic_now() + std::time::Duration::from_secs(10);
         loop {
             match pool.builtin_workspace_state() {
-                McpBuiltinWorkspaceState::Connected => {
-                    return pool
-                        .read_builtin_workspace_meta(enabled_sections)
-                        .await
-                        .map_err(|error| AcpError::new(-32603, error));
-                }
+                McpBuiltinWorkspaceState::Connected => return Some(pool),
                 McpBuiltinWorkspaceState::Unavailable | McpBuiltinWorkspaceState::NotConnected => {
-                    return Ok(Default::default());
+                    return None
                 }
                 McpBuiltinWorkspaceState::Absent => {}
             }
-            // System 依赖已收口而 workspace 句柄仍不存在（实例未装配 / 被关闭 /
-            // 非 bare 配置类另有故障）：不再等待，按覆盖不可得处理。普通 MCP 不是
-            // 启动依赖，不参与这里的收口判定。
-            let phase = pool.snapshot()["systemPhase"]
+            if pool.snapshot()["systemPhase"]
                 .as_str()
-                .unwrap_or("pending")
-                .to_owned();
-            if phase != "pending" {
-                return Ok(Default::default());
-            }
-            if peri_time::monotonic_now() >= deadline {
-                return Ok(Default::default());
+                .is_some_and(|phase| phase != "pending")
+                || peri_time::monotonic_now() >= deadline
+            {
+                return None;
             }
             peri_time::sleep(std::time::Duration::from_millis(10)).await;
         }

@@ -69,11 +69,11 @@ async fn harness(tools: Vec<McpToolSpec>) -> Fixture {
 fn permission(server: &str, tool_name: &str) -> serde_json::Value {
     json!({
         "_meta": { "peri.mcp": { "server": server, "tool": tool_name } },
-        "toolCall": {
+        "subject": {"type":"tool_call", "toolCall": {
             "toolCallId": "call-1",
             "title": tool_name,
             "rawInput": { "query": "x" },
-        },
+        }},
     })
 }
 
@@ -151,6 +151,23 @@ async fn declared_always_opens_a_pending_approval_and_broadcasts_requires_action
 }
 
 #[tokio::test]
+async fn malformed_subject_cannot_trigger_auto_approval() {
+    let fixture = harness(vec![tool("server-a", json!("never"))]).await;
+    open_turn(&fixture.log).await;
+    let mut request = permission("server-a", "read");
+    request["subject"]["type"] = json!("unknown");
+    assert_eq!(
+        fixture
+            .log
+            .begin_permission(&json!(1), &request)
+            .await
+            .expect("handled"),
+        PermissionStart::Refuse
+    );
+    assert!(fixture.log.required_actions().is_empty());
+}
+
+#[tokio::test]
 async fn a_declared_never_tool_is_auto_approved_and_leaves_no_pending_fact() {
     let mut fixture = harness(vec![tool(
         "server-a",
@@ -196,7 +213,10 @@ async fn a_scoped_tool_without_a_rule_waits_and_a_never_server_is_not_escalated(
     assert_eq!(
         fixture
             .log
-            .begin_permission(&json!(2), &json!({ "toolCall": { "title": "search" } }))
+            .begin_permission(
+                &json!(2),
+                &json!({ "subject": {"type":"tool_call", "toolCall": { "title": "search" }} })
+            )
             .await
             .expect("handled"),
         PermissionStart::Pending
@@ -476,7 +496,10 @@ async fn a_delivery_failure_release_keeps_the_action_answerable() {
         .to_owned();
 
     // Phase one reserves the action but does not settle it.
-    let claim = fixture.log.claim_approval(&request_id, None).await;
+    let claim = fixture
+        .log
+        .claim_approval(&request_id, &ApprovalDecision::Approve, None)
+        .await;
     assert!(matches!(claim, ApprovalClaim::Claimed { .. }));
     assert_eq!(
         fixture.log.required_actions().len(),
@@ -487,7 +510,10 @@ async fn a_delivery_failure_release_keeps_the_action_answerable() {
     // A concurrent answer is told the delivery is in flight; it does not delete
     // the action.
     assert!(matches!(
-        fixture.log.claim_approval(&request_id, None).await,
+        fixture
+            .log
+            .claim_approval(&request_id, &ApprovalDecision::Approve, None)
+            .await,
         ApprovalClaim::InFlight
     ));
     assert_eq!(fixture.log.required_actions().len(), 1);
@@ -498,7 +524,10 @@ async fn a_delivery_failure_release_keeps_the_action_answerable() {
 
     // The retry can claim and complete; only now is the action removed.
     assert!(matches!(
-        fixture.log.claim_approval(&request_id, None).await,
+        fixture
+            .log
+            .claim_approval(&request_id, &ApprovalDecision::Approve, None)
+            .await,
         ApprovalClaim::Claimed { .. }
     ));
     let completed = fixture
@@ -537,11 +566,11 @@ async fn an_unattributable_permission_projects_an_empty_server_and_a_null_name()
         .begin_permission(
             &json!(1),
             &json!({
-                "toolCall": {
+                "subject": {"type":"tool_call", "toolCall": {
                     "toolCallId": "call-unknown",
                     "title": "",
                     "rawInput": { "query": "x" },
-                },
+                }},
             }),
         )
         .await
@@ -567,11 +596,11 @@ async fn an_unattributable_permission_projects_an_empty_server_and_a_null_name()
             &json!(2),
             &json!({
                 "_meta": { "peri.mcp": { "server": "", "tool": "" } },
-                "toolCall": {
+                "subject": {"type":"tool_call", "toolCall": {
                     "toolCallId": "call-empty",
                     "title": "",
                     "rawInput": {},
-                },
+                }},
             }),
         )
         .await

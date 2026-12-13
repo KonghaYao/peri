@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 use peri_acp::host::assemble::{
-    assemble_server_config_with_capabilities, HostAssemblyInput, HostCapabilities,
-    VaultWorkspaceConnector,
+    assemble_server_config_with_capabilities, HostAssemblyInput, VaultWorkspaceConnector,
 };
 use peri_acp::host::spawn_acp_server;
 use peri_acp::provider::LlmProvider;
@@ -21,8 +20,8 @@ use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use super::session_open::resolve_session_resources;
 use super::spawn_guard::SpawnGuard;
 use super::{
-    build_config_source, check_recovery_result, read_loop, session_load_params, session_new_params,
-    AcpChild, ChildConfig, ChildError, ItemLog, SessionEntry,
+    build_config_source, check_recovery_result, read_loop, session_new_params,
+    session_resume_params, AcpChild, ChildConfig, ChildError, ItemLog, SessionEntry,
 };
 use crate::actor::vault_mount::VaultHostHandoff;
 #[cfg(unix)]
@@ -72,7 +71,7 @@ impl AcpChild {
         .map_err(|_| vault_workspace_unavailable())?;
         let entry = match entry {
             VaultHostEntry::New => SessionEntry::New,
-            VaultHostEntry::Load => SessionEntry::Load,
+            VaultHostEntry::Load => SessionEntry::Resume,
             VaultHostEntry::RecoverCreating => SessionEntry::RecoverCreating,
         };
         Self::build(config, log, entry, Some((workspace, handoff))).await
@@ -166,7 +165,7 @@ impl AcpChild {
                 workspace_remote: false,
                 // 普通沙箱服务冷代理可以延迟发现；Vault 必须探测已启动的当前 run。
                 lazy_workspace: !dedicated,
-                drive_cron_tick: false,
+                drive_cron_tick: config.capability_profile.drive_cron_tick(),
                 builtin_assembly_mode: None,
                 workspace_input: None,
                 workspace_resources: None,
@@ -178,15 +177,10 @@ impl AcpChild {
                 session_mcp_servers: None,
                 reserved_root_session_id: true,
             },
-            HostCapabilities {
-                builtin_mcp: false,
-                stdio_mcp: false,
-                cron: false,
-                plugins: false,
-                settings_hooks: false,
-            },
+            config.capability_profile.host_capabilities(),
         )
-        .await;
+        .await
+        .map_err(ChildError::rpc)?;
         let handoff = if let Some((connector, handoff)) = vault {
             host_config
                 .bind_vault_workspace(config.root_session_id.clone(), connector)
@@ -220,6 +214,7 @@ impl AcpChild {
                 retry_recovery: AsyncMutex::new(false),
                 shutdown: AsyncMutex::new(None),
                 session_id: String::new(),
+                cwd: cwd.to_owned(),
                 session_resources: child_session_resources,
             },
             handoff,
@@ -258,18 +253,14 @@ impl AcpChild {
         let (response, attached) = if entry == SessionEntry::New {
             (self.create_session(config, cwd).await?, false)
         } else {
-            let method = if entry == SessionEntry::Interrupted {
-                "session/resume"
-            } else {
-                "session/load"
-            };
-            let result = self
-                .client
-                .send_request(
-                    method,
-                    session_load_params(cwd, root, config.workspace.as_ref(), &config.mcp_tools),
-                )
-                .await;
+            let params = session_resume_params(
+                entry,
+                cwd,
+                root,
+                config.workspace.as_ref(),
+                &config.mcp_tools,
+            );
+            let result = self.client.send_request("session/resume", params).await;
             match result {
                 Ok(response) => (response, true),
                 Err(_)

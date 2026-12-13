@@ -61,7 +61,7 @@ fn config(tmp: &tempfile::TempDir) -> ActorServiceConfig {
         settings_json: Some(settings_json()),
         session_store_path: Some(tmp.path().join("threads.db")),
         channel_capacity: 64,
-        ..ActorServiceConfig::default()
+        ..ActorServiceConfig::cluster_closed()
     }
 }
 

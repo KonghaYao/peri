@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use agent_client_protocol_schema::v1::{AvailableCommand, AvailableCommandsUpdate};
+use agent_client_protocol_schema::v2::{AvailableCommand, AvailableCommandsUpdate};
 use async_trait::async_trait;
 use peri_acp_types::command::command_handler::{CommandHandler, CommandOutcome};
 use peri_acp_types::command::command_name::CommandLevel;
@@ -67,7 +67,7 @@ pub(crate) fn ui_route_entries(caps: &PeriCaps) -> Vec<RouteEntry> {
 /// 投影重建）**不得**调用本函数。
 ///
 /// 幂等：同 fullname 已存在视为已注册，跳过（不 warn、不触发 on_change）——
-/// session/load 复用进程内 registry 重放时不刷「命令注册冲突」warn（P1-1）；
+/// session/resume 复用进程内 registry 重放时不刷「命令注册冲突」warn（P1-1）；
 /// 真实冲突（不同条目抢占同键，如 `ui:clear` 与 `core:clear` 第一等级裸名
 /// 互斥）仍由注册表纯拒绝裁决。
 pub(crate) fn register_ui_entries(caps: &PeriCaps, command_registry: &CommandRegistry) {

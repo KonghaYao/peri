@@ -88,7 +88,7 @@ async fn wire_requests_follow_enqueue_order_across_all_v2_rpcs() {
     let load = tokio::spawn(async move { loader.load_session("s1", "/tmp", None).await });
 
     let (id, method, params) = next_wire_request(&server).await;
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
     let initial_key = wire_key(&params["_meta"]["peri.history"]["requestKey"]);
     assert_eq!(initial_key, 1, "initial 是第一个操作");
     respond_wire(
@@ -296,7 +296,7 @@ fn page_and_seek_send_failure_roll_back_in_flight_state() {
     }
 }
 
-/// 窗口响应阻塞消费队列时，body 与 `session/load` 都不得越过已入队请求。
+/// 窗口响应阻塞消费队列时，body 与 `session/resume` 都不得越过已入队请求。
 ///
 /// 顺序由「requestKey 分配 + 入队」同一临界区保证；这个用例覆盖生产调用点
 /// （load 走 `submit_load`，详情走 `submit_body`），而不仅是队列辅助函数。
@@ -380,7 +380,7 @@ async fn blocked_queue_keeps_body_and_load_in_enqueue_order() {
 
     respond_wire(&server, id, json!({})).await;
     let (id, method, params) = next_wire_request(&server).await;
-    assert_eq!(method, "session/load", "load 必须排在 K 之后");
+    assert_eq!(method, "session/resume", "load 必须排在 K 之后");
     assert_eq!(
         wire_key(&params["_meta"]["peri.history"]["requestKey"]),
         load_key.get()
@@ -411,7 +411,7 @@ async fn blocked_queue_keeps_body_and_load_in_enqueue_order() {
     client.close();
 }
 
-/// 生产 `load_session` 走同一出站 FIFO：队列被占用时不得直发 `session/load`。
+/// 生产 `load_session` 走同一出站 FIFO：队列被占用时不得直发 `session/resume`。
 #[tokio::test]
 #[serial]
 async fn load_session_waits_behind_a_blocked_queue() {
@@ -455,7 +455,7 @@ async fn load_session_waits_behind_a_blocked_queue() {
 
     respond_wire(&server, id, json!({})).await;
     let (id, method, params) = next_wire_request(&server).await;
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
     let load_key = wire_key(&params["_meta"]["peri.history"]["requestKey"]);
     assert_eq!(load_key, blocking.get() + 1, "load 的 key 紧接队列前序");
     respond_wire(
@@ -505,7 +505,7 @@ async fn load_timeout_releases_the_serial_dispatcher() {
         crate::kit::history_v2::outbound::Submit::Direct(_) => panic!("load must be queued"),
     };
     let (_id, method, params) = next_wire_request(&server).await;
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
     assert_eq!(
         wire_key(&params["_meta"]["peri.history"]["requestKey"]),
         load_key.get()

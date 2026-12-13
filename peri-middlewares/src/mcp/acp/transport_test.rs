@@ -44,7 +44,9 @@ impl AcpMcpGatewayPort for FakeGateway {
         assert_eq!(method, "mcp/message");
         self.active.fetch_add(1, Ordering::SeqCst);
         let _active = Active(self.active.clone());
-        let id = params["requestId"].as_str().unwrap().to_owned();
+        let request: agent_client_protocol_schema::v2::MessageMcpRequest =
+            serde_json::from_value(params.clone()).expect("expected a v2 mcp/message request");
+        let id = request.request_id.to_string();
         let (reply, rx) = oneshot::channel();
         self.calls.send(Call { params, reply }).unwrap();
         tokio::select! {

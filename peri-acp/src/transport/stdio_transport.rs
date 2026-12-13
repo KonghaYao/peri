@@ -34,10 +34,6 @@ use super::AcpTransport;
 /// 一致，按单连接交互突发设置。
 const STDIO_INCOMING_CAPACITY: usize = 256;
 
-/// JSON-RPC 2.0 保留的 server error 段（-32000..=-32099）中表达「传输层背压」
-/// 的首值，与进程内 mpsc 传输的 `TRANSPORT_BACKPRESSURE_CODE` 同义。
-const STDIO_BACKPRESSURE_CODE: i64 = -32000;
-
 const STDIO_BACKPRESSURE_MESSAGE: &str = "ACP transport backpressure: inbound queue is full";
 
 /// pump 等待 writer 锁或入站容量时暂存 stdin 行的上限。暂存让 EOF 不被等待
@@ -60,10 +56,6 @@ struct JsonRpcEnvelope {
     error: Option<AcpError>,
 }
 
-/// legacy `{"type":"cancel"}` 行拦截回调（批 3 §7 #10 移植；pump 逐行精确
-/// trim 匹配后调用，host 侧实现遍历全部 session 的 cancel_token）。
-pub type CancelHook = Arc<dyn Fn(&str) + Send + Sync>;
-
 /// Stdio-based ACP transport.
 ///
 /// Communicates with an external client (IDE) over stdin/stdout using
@@ -74,11 +66,6 @@ pub struct StdioTransport {
     incoming_rx: tokio::sync::Mutex<mpsc::Receiver<IncomingMessage>>,
     router: RequestRouter,
     writer: Arc<Mutex<BufWriter<Box<dyn AsyncWrite + Send + Unpin>>>>,
-    /// legacy `{"type":"cancel"}` 逐行拦截回调（全 session 兜底中断，移植自
-    /// `host/stdio/transport.rs::cancel_debug_hook`，批 3 §7 #10）。pump 读到
-    /// 原始行为该 JSON（精确 trim 匹配）时调用之；消费后不产生 IncomingMessage。
-    /// `None` = 不拦截（type:cancel 行按非 JSON 行静默跳过，pump 解析不中断）。
-    cancel_hook: Arc<std::sync::Mutex<Option<CancelHook>>>,
 }
 
 impl Default for StdioTransport {
@@ -91,21 +78,6 @@ impl StdioTransport {
     /// Create a new stdio transport. Must be called within a tokio runtime.
     pub fn new() -> Self {
         Self::from_reader_writer(tokio::io::stdin(), tokio::io::stdout())
-    }
-
-    /// 注入 legacy `{"type":"cancel"}` 拦截回调（构造后可调用；pump 在遇到
-    /// type:cancel 行时经由共享槽位读取，构造完成后写入的 hook 同样生效）。
-    ///
-    /// 语义（批 3 §7 #10，与标准 `session/cancel` 并存）：type:cancel 是无
-    /// sessionId 的全 session 兜底中断——host 侧回调负责遍历全部 SessionState
-    /// 对所有 `cancel_token.cancel()`。标准 `session/cancel`（按 sessionId +
-    /// continuation 武装）行为不受影响。
-    pub fn with_cancel_hook(self, hook: Option<CancelHook>) -> Self {
-        *self
-            .cancel_hook
-            .lock()
-            .expect("cancel hook mutex must remain unpoisoned") = hook;
-        self
     }
 
     /// Create a transport reading from `reader` and writing to `writer`.
@@ -121,29 +93,12 @@ impl StdioTransport {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::from_reader_writer_with_cancel_hook(reader, writer, None)
-    }
-
-    /// 同 [`Self::from_reader_writer`]，另注入 legacy `{"type":"cancel"}` 拦截回调
-    /// （等价构造期注入；`with_cancel_hook` 亦可事后设置）。
-    pub fn from_reader_writer_with_cancel_hook<R, W>(
-        reader: R,
-        writer: W,
-        cancel_hook: Option<CancelHook>,
-    ) -> Self
-    where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
         let (incoming_tx, incoming_rx) = mpsc::channel(STDIO_INCOMING_CAPACITY);
         let router = RequestRouter::new();
         let pump_router = router.clone();
         let writer: Arc<Mutex<BufWriter<Box<dyn AsyncWrite + Send + Unpin>>>> =
             Arc::new(Mutex::new(BufWriter::new(Box::new(writer))));
         let pump_writer = Arc::clone(&writer);
-        let cancel_hook = Arc::new(std::sync::Mutex::new(cancel_hook));
-        let pump_cancel_hook = Arc::clone(&cancel_hook);
-
         // Background pump: read stdin → dispatch responses / forward messages
         tokio::spawn(async move {
             let mut lines = BufReader::new(reader).lines();
@@ -175,27 +130,6 @@ impl StdioTransport {
                     continue;
                 }
 
-                // legacy `{"type":"cancel"}` 兜底中断（非 JSON-RPC 行）：
-                // 在 JSON parse 失败分支之前拦截——精确 trim 匹配（与迁移前
-                // `host/stdio/transport.rs::cancel_debug_hook` 一致）。hook
-                // 消费该行后不产生 IncomingMessage；未注入 hook 时该行静默
-                // 跳过（不误报 invalid JSON），其余非法行仍走 error 日志跳过。
-                if line.trim() == r#"{"type":"cancel"}"# {
-                    let hook = {
-                        pump_cancel_hook
-                            .lock()
-                            .expect("cancel hook mutex must remain unpoisoned")
-                            .clone()
-                    };
-                    if let Some(hook) = hook {
-                        let raw = line.clone();
-                        hook(&raw);
-                    } else {
-                        tracing::debug!("type:cancel line ignored (no cancel hook installed)");
-                    }
-                    continue;
-                }
-
                 let raw: Value = match serde_json::from_str(&line) {
                     Ok(value) => value,
                     Err(error) => {
@@ -206,8 +140,7 @@ impl StdioTransport {
                             &pump_writer,
                             &pump_router,
                             Value::Null,
-                            -32700,
-                            "Parse error",
+                            AcpError::new(-32700, "Parse error"),
                         )
                         .await
                         {
@@ -235,8 +168,7 @@ impl StdioTransport {
                             &pump_writer,
                             &pump_router,
                             invalid_id,
-                            -32600,
-                            "Invalid Request",
+                            AcpError::new(-32600, "Invalid Request"),
                         )
                         .await
                         {
@@ -267,8 +199,7 @@ impl StdioTransport {
                         &pump_writer,
                         &pump_router,
                         id,
-                        -32600,
-                        "Invalid Request",
+                        AcpError::new(-32600, "Invalid Request"),
                     )
                     .await
                     {
@@ -335,8 +266,7 @@ impl StdioTransport {
                                 &pump_writer,
                                 &pump_router,
                                 Value::Null,
-                                -32600,
-                                "Invalid Request",
+                                AcpError::new(-32600, "Invalid Request"),
                             )
                             .await
                             {
@@ -367,8 +297,7 @@ impl StdioTransport {
                                     &pump_writer,
                                     &pump_router,
                                     id,
-                                    STDIO_BACKPRESSURE_CODE,
-                                    STDIO_BACKPRESSURE_MESSAGE,
+                                    AcpError::transport_capacity(STDIO_BACKPRESSURE_MESSAGE),
                                 )
                                 .await
                                 {
@@ -419,7 +348,6 @@ impl StdioTransport {
             incoming_rx: tokio::sync::Mutex::new(incoming_rx),
             router,
             writer,
-            cancel_hook,
         }
     }
 }
@@ -507,8 +435,7 @@ async fn send_protocol_error(
     writer: &Arc<Mutex<BufWriter<Box<dyn AsyncWrite + Send + Unpin>>>>,
     router: &RequestRouter,
     id: Value,
-    code: i64,
-    message: &'static str,
+    error: AcpError,
 ) -> Result<(), AcpError> {
     let envelope = JsonRpcEnvelope {
         jsonrpc: "2.0".to_string(),
@@ -516,7 +443,7 @@ async fn send_protocol_error(
         method: None,
         params: None,
         result: None,
-        error: Some(AcpError::new(code, message)),
+        error: Some(error),
     };
     write_envelope(writer, router, &envelope).await
 }
@@ -578,8 +505,7 @@ async fn send_protocol_error_while_reading<R>(
     writer: &Arc<Mutex<BufWriter<Box<dyn AsyncWrite + Send + Unpin>>>>,
     router: &RequestRouter,
     id: Value,
-    code: i64,
-    message: &'static str,
+    error: AcpError,
 ) -> bool
 where
     R: AsyncRead + Unpin,
@@ -589,7 +515,7 @@ where
             lines,
             deferred,
             router,
-            send_protocol_error(writer, router, id, code, message),
+            send_protocol_error(writer, router, id, error),
         )
         .await,
         PumpWait::Done(Ok(()))

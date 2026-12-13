@@ -1,10 +1,10 @@
-# Peri Swarm（单机 Compose）
+# Peri Swarm Cluster 单机演练 Compose
 
 这里在单机演练 Cluster 的 Rivet 副本部署。单进程开发与本地测试见 [Mini](peri-swarm-mini/README.md)。两种部署的目标边界和分别需要验证的行为见[会话调度与共享运行时](../docs/design/65-swarm-session-scheduling.md)。
 
 一个 compose 拉起 Peri Swarm core、OpenObserve 遥测栈和 LLM 网关：
 
-- `postgres`：`peri_session`（Peri 会话库）+ `peri_swarm_state`（Swarm 状态库）
+- `postgres:18-alpine` 承载 `peri_session`（Peri 会话库）和 `peri_swarm_state`（Swarm 状态库）
 - `rivet-engine`：独立运行的 Rivet 3.x 控制面，filesystem 存储
 - `rivet-init`：一次性创建 `peri-swarm` node pool
 - `openobserve`：单节点 OpenObserve v1.2.0，接收 OTLP 并提供查询 UI/API
@@ -16,7 +16,8 @@
 - `peri-sandbox`：独立、单副本、有状态的沙箱执行服务（Rust + 内嵌 SRT）
 - `nginx`：副本组前面的入口，负责 HTTP 转发与 SSE 透传
 
-> 本机已按下面步骤启动并完成检查（2 副本 + nginx + 一次建/删会话）；
+> 以下历史检查使用升级前的数据库。PG18 整栈仍需重新验收。
+> 本机曾按下面步骤启动并完成检查（2 副本 + nginx + 一次建/删会话）；
 > OpenObserve 的健康、账号与写入检查见「检查」。
 > `peri-sandbox` 是独立镜像：healthz、预留、真实启动、经 MCP 代理的 Bash/文件工具、
 > 容器重启持久化都已验证；本轮还把整个栈拉起来跑通了
@@ -28,6 +29,46 @@
 - Docker + Docker Compose v2
 - 磁盘至少 4 GiB 空闲，且保留 10% 以上（Rivet engine 的硬性要求）
 - 一个上游模型 provider 的 API key；只用 `mock-upstream` 自检时不需要
+
+### 从旧 PostgreSQL 卷升级
+
+全新部署可以跳过这一步。官方 PostgreSQL 18 镜像将卷挂载在
+`/var/lib/postgresql`，默认把数据写进 `18/docker`。旧示例的 PostgreSQL 16 卷
+直接包含数据目录。**请先备份两个库，再切换镜像和卷，勿直接复用旧卷或执行
+`docker compose down -v`。**
+
+先在旧版本的 `deploy/` 目录停止写入，保持旧数据库运行。将两份备份保存在受保护的仓库外目录。
+
+```bash
+umask 077
+backup="$(mktemp -d "$HOME/peri-pg-backup.XXXXXXXX")"
+docker compose stop nginx peri-swarm
+for db in peri_session peri_swarm_state; do
+  docker compose exec -T postgres pg_dump -U peri -Fc "$db" > "$backup/$db.dump" || exit 1
+  docker compose exec -T postgres pg_restore --list < "$backup/$db.dump" >/dev/null || exit 1
+done
+docker compose down
+```
+
+切换到新版配置后，在相同 Compose 项目中给 `postgres-data` 指定一个全新的、该项目独占的
+卷名，例如在 `docker-compose.override.yml` 中合并以下内容。后续启动都要加载这份覆盖配置，
+其他卷和凭据保持不变。
+
+```yaml
+volumes:
+  postgres-data:
+    name: peri-swarm-pg18-data
+```
+
+先单独拉起数据库，确认新卷和两个空库正确，再在同一终端恢复备份。恢复成功后按下文启动其余
+服务，核对会话与状态。保留原卷和备份，直到确认恢复完整。
+
+```bash
+docker compose up -d --wait postgres
+for db in peri_session peri_swarm_state; do
+  docker compose exec -T postgres pg_restore -U peri --exit-on-error -d "$db" < "$backup/$db.dump" || exit 1
+done
+```
 
 ## 准备
 
@@ -795,7 +836,7 @@ docker compose exec -T --index=1 peri-swarm sh -c \
 - 扩副本：`docker compose up -d --scale peri-swarm=3`（会覆盖 `deploy.replicas`），
   端口范围要留够空闲端口。
 - 在途 turn 的跨实例接管是设计非目标：杀掉承载 actor 的副本，该 turn 会 502，
-  行保持 `running`；下一次输入触发只读恢复 + `session/load`。网络分区下的双写
+  行保持 `running`；下一次输入触发只读恢复 + `session/resume`。网络分区下的双写
   没有 fencing，不能按高可用验收。
 - `peri-sandbox` 是**单副本有状态**服务，不能 `--scale`。两个网关副本共用它；
   同一个 logical environment 在它内部只对应一个 sandbox 进程。

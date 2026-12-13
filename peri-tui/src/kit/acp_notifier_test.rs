@@ -188,7 +188,7 @@ async fn test_session_update_tool_call_to_tool_started() {
             params: json!({
                 "sessionId": "s1",
                 "update": {
-                    "sessionUpdate": "tool_call",
+                    "sessionUpdate": "tool_call_update",
                     "toolCallId": "tc-1",
                     "title": "Read",
                     "rawInput": {"file_path": "/tmp/foo.rs"}
@@ -231,7 +231,7 @@ async fn test_session_update_tool_call_reads_origin_message_id_from_meta() {
             params: json!({
                 "sessionId": "s1",
                 "update": {
-                    "sessionUpdate": "tool_call",
+                    "sessionUpdate": "tool_call_update",
                     "toolCallId": "tc-pure",
                     "title": "Read",
                     "rawInput": {"file_path": "/tmp/foo.rs"},
@@ -280,7 +280,7 @@ async fn test_session_update_tool_call_reads_unreadable_origin_from_meta() {
             params: json!({
                 "sessionId": "s1",
                 "update": {
-                    "sessionUpdate": "tool_call",
+                    "sessionUpdate": "tool_call_update",
                     "toolCallId": "tc-nested",
                     "title": "Read",
                     "rawInput": {"file_path": "/tmp/nested.rs"},
@@ -424,41 +424,21 @@ async fn test_session_update_tool_call_update_carries_omitted_image_count() {
     shutdown.cancel();
 }
 
-/// 验证 tool_call_update 的 fields 嵌套格式（fallback 兼容路径）：
-/// rawOutput/status 在 fields 子对象内。
-#[tokio::test]
-async fn test_session_update_tool_call_update_nested_fields_fallback() {
-    let (notif_tx, mut bridge_rx, shutdown) = spawn_test_notifier();
-
-    notif_tx
-        .send(AcpNotification::SessionUpdate {
-            session_id: "s1".into(),
-            params: json!({
-                "sessionId": "s1",
-                "update": {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": "tc-2",
-                    "fields": {
-                        "rawOutput": "nested output",
-                        "status": "failed"
-                    }
-                }
-            }),
-        })
-        .await
-        .expect("session update tool call update nested fields fallback: fixture task and request must complete successfully");
-
-    let ev = bridge_rx.recv().await.expect("expected one event");
-    match ev.event {
-        AcpEventData::ToolEnded(te) => {
-            assert_eq!(te.tool_id, "tc-2");
-            assert!(te.output_summary.contains("nested output"));
-            assert!(te.is_error);
+#[test]
+fn nested_tool_fields_are_not_acp_updates() {
+    let params = json!({
+        "sessionId": "s1",
+        "update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-2",
+            "fields": {"rawOutput": "nested output", "status":"failed"}
         }
-        other => panic!("expected ToolEnded from nested fields, got {other:?}"),
-    }
-
-    shutdown.cancel();
+    });
+    assert!(
+        super::session_update::decode_stream_update(&params, "s1")
+            .event
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -535,7 +515,7 @@ async fn test_session_replay_tool_call_retains_raw_input_for_semantic_card() {
             params: json!({
                 "sessionId": "s1",
                 "update": {
-                    "sessionUpdate": "tool_call",
+                    "sessionUpdate": "tool_call_update",
                     "toolCallId": "skill-1",
                     "title": "Skill",
                     "rawInput": raw_input,

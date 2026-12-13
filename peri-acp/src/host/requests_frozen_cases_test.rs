@@ -188,8 +188,8 @@ async fn test_session_load_cold_host_restores_original_frozen_prompt() {
     let mut restored_sessions = HashMap::new();
     // Act
     crate::host::requests::handle_request(
-        "session/load",
-        &json!({
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},
             "sessionId": session_id,
             "cwd": tmp.path().to_str().unwrap(),
         }),
@@ -394,8 +394,8 @@ async fn test_session_load_future_frozen_snapshot_fails_without_overwrite() {
             .await;
     let mut restored_sessions = HashMap::new();
     let error = crate::host::requests::handle_request(
-        "session/load",
-        &json!({
+        "session/resume",
+        &json!({"replayFrom":{"type":"start"},
             "sessionId": session_id,
             "cwd": tmp.path().to_str().unwrap(),
         }),

@@ -3,270 +3,24 @@
 
 use serde_json::json;
 
-use peri_acp_types::history_page::{HistoryCursor, HistoryCursorEnvelope};
-use peri_acp_types::messages::MessageId;
-use peri_acp_types::thread::ThreadId;
-
-use super::harness::{
-    begin_turn, config_options, expect_error, expect_state, permission, Harness, CWD,
-};
+use super::harness::{begin_turn, expect_error, expect_state, permission, Harness, CWD};
 use crate::transport::types::{AcpError, RequestId};
 use crate::transport::AcpTransport;
 
-/// A cursor the host's `classify` accepts as a history page position.
-fn cursor_for(thread: &str) -> String {
-    HistoryCursorEnvelope::new(
-        0,
-        format!("{thread}-snapshot"),
-        HistoryCursor::new(
-            ThreadId::from(thread.to_string()),
-            MessageId::new(),
-            format!("{thread}-head"),
-        ),
-    )
-    .encode()
-}
-
 #[tokio::test]
-async fn v1_connections_keep_the_hosts_one_session_gate() {
-    // The preview wrapper reports multi-session support before the version is
-    // known, so the shared host skips its one-session gate for every connection
-    // through it. A v1 client must keep the historical rule at the adapter.
-    // (v2 connections are covered by `a_connection_may_hold_several_sessions`.)
+async fn invalid_versions_leave_the_connection_uninitialized() {
     let mut harness = Harness::start();
-    harness.negotiate_v1().await;
-    harness.open("A").await;
-
-    let second = RequestId::Number(900);
-    harness
-        .request(second.clone(), "session/new", json!({"cwd": CWD}))
-        .await;
-    let error = expect_error(&harness, second, -32010).await;
-    assert_eq!(
-        error.data.expect("switch reason")["reason"],
-        "session_switch_requires_close"
-    );
-
-    // A different session may not be restored either.
-    let other = RequestId::Number(901);
-    harness
-        .request(
-            other.clone(),
-            "session/resume",
-            json!({"sessionId": "B", "cwd": CWD}),
-        )
-        .await;
-    let error = expect_error(&harness, other, -32010).await;
-    assert_eq!(
-        error.data.expect("switch reason")["reason"],
-        "session_switch_requires_close"
-    );
-
-    // Re-attaching the current session is the host's `Reuse` case and still
-    // reaches the host.
-    let reuse = RequestId::Number(902);
-    harness
-        .request(
-            reuse.clone(),
-            "session/resume",
-            json!({"sessionId": "A", "cwd": CWD}),
-        )
-        .await;
-    let forwarded = harness.expect_forwarded().await;
-    assert_eq!(forwarded.method, "session/resume");
-    harness
-        .respond(forwarded.id, Ok(json!({"sessionId": "A"})))
-        .await;
-    let (answered, result) = harness.expect_out().await.response();
-    assert_eq!(answered, reuse);
-    assert!(result.is_ok());
-
-    // A successful close releases the binding.
-    let close = RequestId::Number(903);
-    harness
-        .request(close.clone(), "session/close", json!({"sessionId": "A"}))
-        .await;
-    let forwarded = harness.expect_forwarded().await;
-    assert_eq!(forwarded.method, "session/close");
-    harness.respond(forwarded.id, Ok(json!({}))).await;
-    let (answered, result) = harness.expect_out().await.response();
-    assert_eq!(answered, close);
-    assert!(result.is_ok());
-
-    let fresh = RequestId::Number(904);
-    harness
-        .request(fresh.clone(), "session/new", json!({"cwd": CWD}))
-        .await;
-    let forwarded = harness.expect_forwarded().await;
-    assert_eq!(forwarded.method, "session/new");
-    harness
-        .respond(forwarded.id, Ok(json!({"sessionId": "C"})))
-        .await;
-    let (answered, result) = harness.expect_out().await.response();
-    assert_eq!(answered, fresh);
-    assert!(result.is_ok());
-}
-
-#[tokio::test]
-async fn a_v1_setup_reservation_clears_on_failure() {
-    let mut harness = Harness::start();
-    harness.negotiate_v1().await;
-
-    let first = RequestId::Number(910);
-    harness
-        .request(first.clone(), "session/new", json!({"cwd": CWD}))
-        .await;
-    let forwarded = harness.expect_forwarded().await;
-
-    // Only one setup may be in flight on a v1 connection.
-    let blocked = RequestId::Number(911);
-    harness
-        .request(blocked.clone(), "session/new", json!({"cwd": CWD}))
-        .await;
-    let error = expect_error(&harness, blocked, -32010).await;
-    assert_eq!(
-        error.data.expect("setup reason")["reason"],
-        "session_setup_in_progress"
-    );
-
-    // A failed setup binds nothing, so the next one is admitted.
-    harness
-        .respond(forwarded.id, Err(AcpError::new(-32603, "host failure")))
-        .await;
-    expect_error(&harness, first, -32603).await;
-    let retry = RequestId::Number(912);
-    harness
-        .request(retry.clone(), "session/new", json!({"cwd": CWD}))
-        .await;
-    let forwarded = harness.expect_forwarded().await;
-    assert_eq!(forwarded.method, "session/new");
-    harness
-        .respond(forwarded.id, Ok(json!({"sessionId": "A"})))
-        .await;
-    let (answered, result) = harness.expect_out().await.response();
-    assert_eq!(answered, retry);
-    assert!(result.is_ok());
-}
-
-#[tokio::test]
-async fn a_v1_history_page_for_another_session_does_not_bind_it() {
-    let mut harness = Harness::start();
-    harness.negotiate_v1().await;
-    harness.open("A").await;
-
-    // A read-only page for B is not a setup: it reaches the host instead of the
-    // wrapper's session-switch gate.
-    let page = RequestId::Number(940);
-    harness
-        .request(
-            page.clone(),
-            "session/load",
-            json!({"sessionId": "B", "cursor": cursor_for("B")}),
-        )
-        .await;
-    let forwarded = harness.expect_forwarded().await;
-    assert_eq!(forwarded.method, "session/load");
-    harness
-        .respond(forwarded.id, Ok(json!({"sessionId": "B", "items": []})))
-        .await;
-    let (answered, result) = harness.expect_out().await.response();
-    assert_eq!(answered, page);
-    assert!(result.is_ok());
-
-    // The successful read did not bind B: the connection still holds A, so a
-    // new setup is refused.
-    let second = RequestId::Number(941);
-    harness
-        .request(second.clone(), "session/new", json!({"cwd": CWD}))
-        .await;
-    let error = expect_error(&harness, second, -32010).await;
-    assert_eq!(
-        error.data.expect("switch reason")["reason"],
-        "session_switch_requires_close"
-    );
-}
-
-#[tokio::test]
-async fn a_v1_setup_that_cannot_drain_a_close_stays_bound_until_that_close() {
-    let mut harness = Harness::start();
-    harness.negotiate_v1().await;
-
-    let resume = RequestId::Number(930);
-    harness
-        .request(
-            resume.clone(),
-            "session/resume",
-            json!({"sessionId": "A", "cwd": CWD}),
-        )
-        .await;
-    let forwarded = harness.expect_forwarded().await;
-    harness
-        .respond(
-            forwarded.id,
-            Err(AcpError::new(
-                -32010,
-                "Session A cleanup incomplete: manager=busy, environment_drained=false",
-            )
-            .with_data(json!({
-                "reason": "session_cleanup_incomplete",
-                "sessionId": "A",
-            }))),
-        )
-        .await;
-    // The v1 error response keeps its host shape.
-    let error = expect_error(&harness, resume, -32010).await;
-    assert_eq!(
-        error.data.expect("cleanup data")["reason"],
-        "session_cleanup_incomplete"
-    );
-
-    // The host retained A's reservation until an explicit close drains it, so
-    // this connection may not set up B yet.
-    let other = RequestId::Number(931);
-    harness
-        .request(other.clone(), "session/new", json!({"cwd": CWD}))
-        .await;
-    let error = expect_error(&harness, other, -32010).await;
-    assert_eq!(
-        error.data.expect("switch reason")["reason"],
-        "session_switch_requires_close"
-    );
-
-    // The explicit close releases the binding.
-    let close = RequestId::Number(932);
-    harness
-        .request(close.clone(), "session/close", json!({"sessionId": "A"}))
-        .await;
-    let forwarded = harness.expect_forwarded().await;
-    assert_eq!(forwarded.method, "session/close");
-    harness.respond(forwarded.id, Ok(json!({}))).await;
-    let (answered, result) = harness.expect_out().await.response();
-    assert_eq!(answered, close);
-    assert!(result.is_ok());
-
-    let fresh = RequestId::Number(933);
-    harness
-        .request(fresh.clone(), "session/new", json!({"cwd": CWD}))
-        .await;
-    let forwarded = harness.expect_forwarded().await;
-    assert_eq!(forwarded.method, "session/new");
-    harness
-        .respond(forwarded.id, Ok(json!({"sessionId": "C"})))
-        .await;
-    let (answered, result) = harness.expect_out().await.response();
-    assert_eq!(answered, fresh);
-    assert!(result.is_ok());
-}
-
-#[tokio::test]
-async fn an_unusable_protocol_version_never_binds_the_connection_to_v1() {
-    let mut harness = Harness::start();
-    // Each of these is a present `protocolVersion` that the pinned uint16 type
-    // rejects. Treating it as absent would fall through to the v1 negotiation
-    // and make the v2 attempt impossible.
-    for (offset, version) in [json!(-1), json!(1.5), json!("2"), json!(65536)]
-        .into_iter()
-        .enumerate()
+    for (offset, version) in [
+        json!(-1),
+        json!(0),
+        json!(1),
+        json!(1.5),
+        json!("2"),
+        json!(65536),
+        json!(null),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let id = RequestId::Number(950 + offset as i64);
         harness
@@ -276,15 +30,21 @@ async fn an_unusable_protocol_version_never_binds_the_connection_to_v1() {
                 json!({"protocolVersion": version, "info": {"name": "probe", "version": "1"}}),
             )
             .await;
-        let error = expect_error(&harness, id, -32602).await;
-        assert_eq!(error.message, "Invalid protocolVersion", "{version}");
+        if matches!(version.as_u64(), Some(0 | 1)) {
+            let error = expect_error(&harness, id, -32022).await;
+            assert_eq!(
+                error.data,
+                Some(json!({"requested":version,"supported":[2]}))
+            );
+        } else {
+            let error = expect_error(&harness, id, -32602).await;
+            assert!(error.message.contains("protocolVersion"), "{version}");
+        }
     }
     // No version above or below the pinned range reached the host, and the
     // connection state is untouched.
     harness.expect_quiet().await;
 
-    // The same connection still negotiates v2. (`protocolVersion: 1` keeps the
-    // v1 path; `negotiate_v1` covers it, and a plain `2` is what follows.)
     harness.negotiate().await;
 }
 
@@ -317,7 +77,6 @@ async fn a_stale_failed_resume_keeps_the_newer_attach() {
         .respond(newer_forwarded.id, Ok(json!({"sessionId": "A"})))
         .await;
     expect_state(&harness, "A", "idle").await;
-    harness.fetch_config("A", config_options("default")).await;
     let (answered, result) = harness.expect_out().await.response();
     assert_eq!(answered, newer);
     assert!(result.is_ok());
@@ -361,7 +120,7 @@ async fn a_stale_success_keeps_the_newer_replay() {
         )
         .await;
     let stale_forwarded = harness.expect_forwarded().await;
-    assert_eq!(stale_forwarded.method, "session/load");
+    assert_eq!(stale_forwarded.method, "session/resume");
 
     // The second load takes the slot over while the first is still in flight.
     let newer = RequestId::Number(621);
@@ -373,7 +132,7 @@ async fn a_stale_success_keeps_the_newer_replay() {
         )
         .await;
     let newer_forwarded = harness.expect_forwarded().await;
-    assert_eq!(newer_forwarded.method, "session/load");
+    assert_eq!(newer_forwarded.method, "session/resume");
 
     // The newer attempt owns the replay: its chunk gets the replacement
     // boundary that replay streaming installs.
@@ -476,7 +235,6 @@ async fn a_stale_success_keeps_the_metadata_parked_for_the_takeover() {
         .respond(stale_forwarded.id, Ok(json!({"sessionId": "A"})))
         .await;
     expect_state(&harness, "A", "idle").await;
-    harness.fetch_config("A", config_options("default")).await;
     let (answered, result) = harness.expect_out().await.response();
     assert_eq!(answered, stale);
     assert!(result.is_ok());
@@ -504,7 +262,6 @@ async fn a_stale_success_keeps_the_metadata_parked_for_the_takeover() {
     let late = harness.expect_out().await.update();
     assert_eq!(late["sessionUpdate"], "session_info_update");
     assert_eq!(late["title"], "late");
-    harness.fetch_config("A", config_options("default")).await;
     let (answered, result) = harness.expect_out().await.response();
     assert_eq!(answered, newer);
     assert!(result.is_ok());
@@ -635,7 +392,6 @@ async fn a_failed_takeover_without_a_completed_attach_keeps_the_slot_attaching()
     let held = harness.expect_out().await.update();
     assert_eq!(held["sessionUpdate"], "session_info_update");
     assert_eq!(held["title"], "early");
-    harness.fetch_config("A", config_options("default")).await;
     let (answered, result) = harness.expect_out().await.response();
     assert_eq!(answered, first);
     assert!(result.is_ok());
@@ -685,7 +441,6 @@ async fn a_completion_from_a_replaced_slot_cannot_publish_running() {
         .respond(forwarded.id, Ok(json!({"sessionId": "A"})))
         .await;
     expect_state(&harness, "A", "idle").await;
-    harness.fetch_config("A", config_options("default")).await;
     let (answered, result) = harness.expect_out().await.response();
     assert_eq!(answered, RequestId::Number(701));
     assert!(result.is_ok());
@@ -731,9 +486,9 @@ async fn metadata_held_while_resuming_is_projected_before_the_reply() {
     for update in [
         json!({"sessionUpdate": "available_commands_update",
                "availableCommands": [{"name": "verify", "description": "run the probe",
-                                      "input": {"hint": "what to verify"}}]}),
+                                      "input": {"type":"text","hint": "what to verify"}}]}),
         json!({"sessionUpdate": "config_option_update",
-               "configOptions": [{"id": "mode", "name": "Session Mode", "type": "select",
+               "configOptions": [{"configId":"mode", "name": "Session Mode", "type": "select",
                                   "currentValue": "default", "options": []}]}),
         json!({"sessionUpdate": "current_mode_update", "currentModeId": "default",
                "_meta": {"private": true}}),
@@ -762,11 +517,199 @@ async fn metadata_held_while_resuming_is_projected_before_the_reply() {
     assert_eq!(options["sessionUpdate"], "config_option_update");
     assert_eq!(options["configOptions"][0]["configId"], "mode");
     assert!(options["configOptions"][0].get("id").is_none());
-    // `current_mode_update` has no v2 equivalent and is dropped; the reply waits
-    // for the option snapshot v1 resume does not return.
-    harness.fetch_config("A", config_options("default")).await;
     let (answered, result) = harness.expect_out().await.response();
     assert_eq!(answered, id);
     assert!(result.is_ok());
     harness.expect_quiet().await;
+}
+
+#[tokio::test]
+async fn sdk_extensions_require_a_successful_negotiation() {
+    let mut plain = Harness::start();
+    plain.negotiate().await;
+    let mut sdk = Harness::start();
+    sdk.negotiate_with(json!({"_meta":{"peri.extensions":true,"peri.agentEvent":true}}))
+        .await;
+    let id = RequestId::Number(2600);
+    let setup = json!({"cwd":CWD, "_meta":{"peri.instructions":"seed"},
+        "mcpServers":[{"type":"acp","serverId":"tools","name":"tools"}]});
+    plain
+        .request(id.clone(), "session/new", setup.clone())
+        .await;
+    expect_error(&plain, id.clone(), -32602).await;
+    sdk.request(id.clone(), "session/new", setup.clone()).await;
+    let forwarded = sdk.expect_forwarded().await;
+    assert_eq!(forwarded.params, setup);
+    sdk.respond(forwarded.id, Ok(json!({"sessionId":"A"})))
+        .await;
+    assert!(sdk.expect_out().await.response().1.is_ok());
+
+    for method in [
+        "session/input/snapshot",
+        "session/input/enqueue",
+        "session/input/dispatch",
+        "session/input/takeback",
+        "session/bg-tasks",
+        "session/rename",
+        "_peri/history/read",
+        "peri/mcp/apps/list",
+        "peri/mcp/apps/attach",
+        "peri/mcp/apps/request",
+        "peri/mcp/apps/cancel",
+        "peri/mcp/apps/detach",
+        "peri/mcp/apps/close",
+        "peri/mcp/apps/rerun",
+    ] {
+        let params = json!({"sessionId":"A", "_meta":{"test":true}});
+        plain.request(id.clone(), method, params.clone()).await;
+        expect_error(&plain, id.clone(), -32601).await;
+        sdk.request(id.clone(), method, params.clone()).await;
+        let forwarded = sdk.expect_forwarded().await;
+        assert_eq!(forwarded.method, method);
+        assert_eq!(forwarded.params, params);
+        sdk.respond(forwarded.id, Ok(json!({"ack":true}))).await;
+        assert_eq!(sdk.expect_out().await.response().1.unwrap()["ack"], true);
+    }
+    {
+        let method = "mcp/message";
+        let params = json!({"sessionId":"A","serverId":"tools"});
+        plain.notification(method, params.clone()).await;
+        sdk.notification(method, params.clone()).await;
+        sdk.expect_forwarded_notification(method, params).await;
+    }
+    let mcp = json!({"serverId":"tools","requestId":"1","method":"tools/list"});
+    assert_eq!(
+        plain
+            .v2()
+            .send_request("mcp/message", mcp.clone())
+            .await
+            .unwrap_err()
+            .code,
+        -32601
+    );
+    let v2 = sdk.v2();
+    let rpc = mcp.clone();
+    let pending = tokio::spawn(async move { v2.send_request("mcp/message", rpc).await });
+    let request = sdk.fake().next_peer().await;
+    assert_eq!(request.params, mcp);
+    request.respond(Ok(json!({"result":{}})));
+    assert!(pending.await.unwrap().is_ok());
+    plain.expect_quiet().await;
+}
+
+#[tokio::test]
+async fn sdk_history_and_deferred_live_updates_preserve_both_metadata_locations() {
+    let mut sdk = Harness::start();
+    sdk.negotiate_with(json!({"_meta":{"peri.extensions":true, "peri.historyPagination":true}}))
+        .await;
+    let resume =
+        json!({"cwd":CWD, "sessionId":"A","replayFrom":{"type":"start"},"loadGeneration":"load"});
+    sdk.request(RequestId::Number(2700), "session/resume", resume.clone())
+        .await;
+    let forwarded = sdk.expect_forwarded().await;
+    assert_eq!(forwarded.params, resume);
+    let replay = json!({"sessionUpdate":"agent_message_chunk", "messageId":"m",
+        "content":{"type":"text","text":"hello"},
+        "_meta":{"periReplay":true,"periLoadGeneration":"load","periEntryId":"entry"}});
+    sdk.send_update("A", replay.clone()).await;
+    let reset = sdk.expect_out().await.update();
+    assert_eq!(reset["_meta"], replay["_meta"]);
+    assert_eq!(sdk.expect_out().await.update(), replay);
+    let live = json!({"sessionId":"A","_meta":{"peri":{"sourceAgentId":"child"}},
+        "update":{"sessionUpdate":"usage_update","used":3,"size":500,"_meta":{"inputTokens":3}}});
+    sdk.v2()
+        .send_notification("session/update", live.clone())
+        .await
+        .unwrap();
+    let result =
+        json!({"snapshotToken":"s","nextCursor":"n","_meta":{"periLoadGeneration":"load"}});
+    sdk.respond(forwarded.id, Ok(result.clone())).await;
+    assert_eq!(
+        sdk.expect_out().await.update()["sessionUpdate"],
+        "replay_complete"
+    );
+    expect_state(&sdk, "A", "idle").await;
+    assert_eq!(sdk.expect_out().await.response().1.unwrap(), result);
+    assert_eq!(sdk.expect_out().await.notification().1, live);
+    sdk.start_turn("A").await;
+    let (method, start) = sdk.expect_out().await.notification();
+    assert_eq!(method, "session/update");
+    assert_eq!(start["update"]["state"], "running");
+    assert_eq!(start["_meta"]["peri.requestId"], "run-id");
+    sdk.send_done("A", "end_turn").await;
+    expect_state(&sdk, "A", "idle").await;
+    sdk.expect_quiet().await;
+}
+
+#[tokio::test]
+async fn a_negotiated_queue_cannot_address_an_unattached_or_closed_slot() {
+    let mut sdk = Harness::start();
+    sdk.negotiate_with(json!({"_meta":{"peri.extensions":true}}))
+        .await;
+    sdk.open("live").await;
+    let id = RequestId::Number(2800);
+    sdk.request(id.clone(), "session/close", json!({"sessionId":"live"}))
+        .await;
+    let close = sdk.expect_forwarded().await;
+    sdk.respond(close.id, Ok(json!({}))).await;
+    assert!(sdk.expect_out().await.response().1.is_ok());
+    for sid in ["live", "missing"] {
+        let params = json!({"sessionId":sid});
+        sdk.notification("session/cancel", params.clone()).await;
+        sdk.request(id.clone(), "session/input/enqueue", params)
+            .await;
+        expect_error(&sdk, id.clone(), -32002).await;
+    }
+    sdk.expect_quiet().await;
+}
+
+#[tokio::test]
+async fn correlated_sdk_completion_matches_the_final_state_on_failure() {
+    let mut sdk = Harness::start();
+    sdk.negotiate_with(json!({"_meta":{"peri.extensions":true}}))
+        .await;
+    sdk.open("A").await;
+    for (reason, expected) in [("end_turn", "error"), ("cancelled", "cancelled")] {
+        sdk.start_turn("A").await;
+        expect_state(&sdk, "A", "running").await;
+        sdk.v2().observe_execution_failure("A").await;
+        sdk.send_done("A", reason).await;
+        let (method, params) = sdk.expect_out().await.notification();
+        assert_eq!(method, "session/update");
+        assert_eq!(params["_meta"]["peri.requestId"], "run-id");
+        assert_eq!(
+            params["update"],
+            crate::session::event_sink::idle_update(expected)
+        );
+        sdk.expect_quiet().await;
+    }
+}
+
+#[tokio::test]
+async fn attempt_cancellation_cannot_widen_to_session_scope() {
+    for extensions in [false, true] {
+        let mut client = Harness::start();
+        client
+            .negotiate_with(json!({"_meta":{"peri.extensions":extensions}}))
+            .await;
+        client.open("A").await;
+        for bad in [
+            json!({"sessionId":"A","_meta":{"peri.requestId":"id"}}),
+            json!({"sessionId":"A","_meta":{"peri.generation":"g"}}),
+            json!({"sessionId":"A","_meta":{"peri.requestId":123,"peri.generation":"g"}}),
+            json!({"sessionId":"A","requestId":"id","generation":"g"}),
+        ] {
+            client.notification("session/cancel", bad).await;
+        }
+        client.expect_quiet().await;
+        let target = json!({"sessionId":"A","_meta":{"peri.requestId":"id","peri.generation":"g"}});
+        client.notification("session/cancel", target.clone()).await;
+        if extensions {
+            client
+                .expect_forwarded_notification("session/cancel", target)
+                .await;
+        } else {
+            client.expect_quiet().await;
+        }
+    }
 }

@@ -21,14 +21,7 @@ async fn steer_config_timeout_releases_gate_and_ignores_late_responses() {
         let Some(IncomingMessage::Request { id, method, .. }) = server.recv().await else {
             panic!("配置请求未发出")
         };
-        assert_eq!(
-            method,
-            if model {
-                "session/set_config_option"
-            } else {
-                "session/set_mode"
-            }
-        );
+        assert_eq!(method, "session/set_config_option");
         assert!(client.lifecycle.operation_gate().try_lock().is_err());
         tokio::time::advance(CONFIG_REQUEST_TIMEOUT + std::time::Duration::from_millis(1)).await;
         let error = request.await.expect("steer config timeout releases gate and ignores late responses: fixture task and request must complete successfully").expect_err("steer config timeout releases gate and ignores late responses: the invalid fixture must be rejected");

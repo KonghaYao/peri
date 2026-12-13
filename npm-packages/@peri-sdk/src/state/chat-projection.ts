@@ -1,7 +1,7 @@
 import * as Y from "yjs";
 import { DocModel, isPublicErrorCode, isTerminal, publicError } from "./doc-model";
 import { TurnMachine } from "./turn-machine";
-import { decodeMessagesJson, object, string, type RecordValue } from "./protocol";
+import { decodeSnapshotMessages, object, string, type RecordValue } from "./protocol";
 
 function jsonCopy(value: unknown): unknown {
     const json = JSON.stringify(value);
@@ -68,10 +68,10 @@ export class ChatProjection {
         const kind = string(update.sessionUpdate);
         if (!kind) return false;
         const sourceAgentId = string(object(object(params._meta)?.peri)?.sourceAgentId);
-        if (sourceAgentId && ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(kind)) return false;
+        if (sourceAgentId && ["agent_message_chunk", "agent_thought_chunk", "tool_call_update"].includes(kind)) return false;
         if (kind === "user_message_chunk") return this.acceptUser(update);
         if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") return this.acceptAssistant(update, kind);
-        if (kind === "tool_call" || kind === "tool_call_update") return this.acceptTool(update);
+        if (kind === "tool_call_update") return this.acceptTool(update);
         return false;
     }
 
@@ -147,22 +147,18 @@ export class ChatProjection {
     }
 
     private acceptTool(update: RecordValue): boolean {
-        const id = string(update.toolCallId) ?? string(update.id);
+        const id = string(update.toolCallId);
         const turnId = this.turns.activeTurn();
         if (!id || !turnId || !this.turns.writable()) return false;
         const replay = object(update._meta)?.periReplay === true;
         const existing = this.docs.tools().get(id);
-        if (existing && existing.get("turnId") !== turnId) {
-            if (update.sessionUpdate === "tool_call") throw new Error("tool_id_reused");
-            return false;
-        }
-        // 无所属调用的补丁不能构造工具；新调用显式接纳，缺省状态保持 pending。
-        if (!existing && update.sessionUpdate === "tool_call_update") return false;
+        // v2 工具首次出现与后续补丁共用 tool_call_update。跨回合的迟到帧不得重绑。
+        if (existing && existing.get("turnId") !== turnId) return false;
         const oldStatus = existing?.get("status");
         const rawStatus = string(update.status);
         const status = rawStatus === null ? String(oldStatus ?? "pending")
             : rawStatus === "completed" ? "completed"
-            : rawStatus === "failed" || rawStatus === "error" ? "error"
+            : rawStatus === "failed" ? "error"
             : rawStatus === "cancelled" ? "cancelled"
             : rawStatus === "pending" || rawStatus === "awaiting_permission" ? rawStatus
             : rawStatus === "in_progress" ? "running" : null;
@@ -202,7 +198,7 @@ export class ChatProjection {
      * 重建后原样恢复——历史范围变化不等于当前 turn 结束（REQ-C02）。
      */
     replaceHistory(raw: unknown, mode: HistoryReplaceMode = "reset-execution"): boolean {
-        const messages = decodeMessagesJson(raw);
+        const messages = decodeSnapshotMessages(raw);
         if (!messages) return false;
         const preserveExecution = mode === "preserve-execution";
         this.replayEpoch++;

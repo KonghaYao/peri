@@ -1,5 +1,7 @@
 # Peri Swarm hosted 沙箱工具执行验收（S9a2）
 
+> **历史基线**　本文保留验收当日的环境和操作。当前 Cluster 使用 PostgreSQL 18，Mini 使用 PGX（PGBoxDB），Swarm 状态库采用 schema v4。构建特性、配置和复现步骤见 [Mini 启动指南](../reference/swarm-mini.md) 与 [Cluster 部署手册](../../deploy/README.md)。 当前 Rust Sandbox 使用自身二进制启动 worker，已无需 `PERI_PATH`。
+
 - 状态：验收记录（一次真实本地运行）
 - 日期：2026-11-20
 - 历史说明：Bun 旧服务已移除；文中的 `PERI_SWARM_BUN_URL` 已删除，现用

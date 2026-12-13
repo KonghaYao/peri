@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use agent_client_protocol_schema::v1::{McpServer, McpServerAcp, McpServerAcpId, McpServerHttp};
+use agent_client_protocol_schema::v2::{McpServer, McpServerAcp, McpServerAcpId, McpServerHttp};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use peri_acp_types::acp_mcp::AcpMcpError;
@@ -157,6 +157,15 @@ fn inbound_routing_rejects_malformed_and_unknown_servers() {
     let missing_method = reject(&json!({"serverId": "srv-1", "requestId": "r-1"}));
     assert_eq!(missing_method.code, -32602);
 
+    for invalid in [
+        json!(["srv-1", "r-1", "progress", null, null]),
+        json!({"serverId": "srv-1", "requestId": "", "method": "progress"}),
+        json!({"serverId": "srv-1", "requestId": 12, "method": "progress"}),
+        json!({"serverId": "srv-1", "requestId": "r-1", "method": "progress", "params": []}),
+    ] {
+        assert_eq!(reject(&invalid).code, -32602);
+    }
+
     // 未知 server 用「资源不存在」而非内部错误：对端据此区分「声明已结束」与
     // 「本节点故障」，与内层 MCP 的 -32601 语义也不混同。
     let unknown = reject(&json!({
@@ -237,7 +246,7 @@ async fn gateway_forwards_mcp_message_requests() {
 #[tokio::test]
 async fn acp_mcp_gateway_cancel_targets_outer_request_and_settles_without_reply() {
     use crate::transport::mpsc;
-    use agent_client_protocol_schema::v1::{
+    use agent_client_protocol_schema::v2::{
         CancelRequestNotification, PROTOCOL_LEVEL_METHOD_NAMES,
     };
     let (client, server) = mpsc::mpsc_transport_pair();
@@ -286,7 +295,7 @@ async fn acp_mcp_gateway_cancel_targets_outer_request_and_settles_without_reply(
 
 #[tokio::test]
 async fn acp_mcp_stdio_cancel_uses_official_envelope() {
-    use agent_client_protocol_schema::v1::{
+    use agent_client_protocol_schema::v2::{
         CancelRequestNotification, PROTOCOL_LEVEL_METHOD_NAMES,
     };
     use tokio::io::{AsyncBufReadExt, BufReader};

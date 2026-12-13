@@ -14,6 +14,7 @@ pub(in crate::host) fn handles(method: &str) -> bool {
             | "session/input/dispatch"
             | "session/input/takeback"
             | "session/input/snapshot"
+            | "_peri/cron_activity"
     )
 }
 
@@ -22,15 +23,15 @@ pub(in crate::host) fn prepare(
     params: &Value,
     sessions: &HashMap<String, SessionState>,
 ) -> Result<Option<Arc<super::super::workspace::SessionEnvironment>>, AcpError> {
-    let session_id = params
-        .get("sessionId")
-        .or_else(|| params.get("session_id"))
-        .and_then(Value::as_str);
+    let session_id = params.get("sessionId").and_then(Value::as_str);
     let state = session_id.and_then(|session_id| sessions.get(session_id));
-    if method.starts_with("session/input/") {
+    if handles(method) {
         let state = state.ok_or_else(|| AcpError::new(-32602, "session not found"))?;
         if method != "session/input/snapshot" && state.closing {
             return Err(AcpError::new(-32010, "Session is closing"));
+        }
+        if method == "_peri/cron_activity" && state.environment.is_none() {
+            return Err(AcpError::new(-32603, "session environment unavailable"));
         }
     }
     Ok(state.and_then(|state| state.environment.clone()))
@@ -43,6 +44,14 @@ pub(in crate::host) async fn handle(
     transport: &Arc<dyn AcpTransport>,
 ) -> Result<Value, AcpError> {
     match method {
+        "_peri/cron_activity" => {
+            let id = params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AcpError::new(-32602, "missing sessionId"))?;
+            let active = super::cron::has_active_work(cfg, id).await?;
+            Ok(serde_json::json!({ "active": active }))
+        }
         "session/input/enqueue"
         | "session/input/dispatch"
         | "session/input/takeback"

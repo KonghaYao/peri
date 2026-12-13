@@ -1,10 +1,6 @@
 //! 无配置降级宿主的 wire 回归：经真实 [`StdioTransport`] 帧驱动
 //! [`super::auth_required_gate::run_auth_required_gate`]。
 //!
-//! 覆盖：initialize 的最小能力形状与认证广告（两种能力标记 + 顶层标记 +
-//! 无标记 + 非认证 `terminal` 能力）、`session/*` 的 `-32000`
-//! `AUTH_REQUIRED` 数据、未知方法 `-32601`、通知不回包与 EOF 干净退出。
-
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -77,7 +73,7 @@ async fn initialize(
     id: i64,
     extra: Value,
 ) -> Value {
-    let mut params = json!({ "protocolVersion": 1 });
+    let mut params = json!({"protocolVersion":2,"info":{"name":"peer","version":"1"}});
     if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
         for (key, value) in extra {
             params.insert(key.clone(), value.clone());
@@ -102,108 +98,41 @@ async fn await_exit(task: tokio::task::JoinHandle<()>, input: DuplexStream) {
 }
 
 #[tokio::test]
-async fn test_gate_initialize_is_minimal_and_advertises_terminal_auth() {
+async fn test_gate_enforces_v2_even_when_unconfigured() {
     let (task, mut input, mut output) = spawn_gate().await;
-    let v = initialize(
+    let unsupported = request(
         &mut input,
         &mut output,
         1,
-        json!({ "clientCapabilities": { "auth": { "terminal": true } } }),
+        "initialize",
+        json!({"protocolVersion":1}),
     )
     .await;
-
-    assert!(v.get("error").is_none(), "initialize 不应报错: {v}");
-    let result = &v["result"];
-    assert_eq!(result["protocolVersion"], 1, "protocolVersion 基线: {v}");
+    assert_eq!(unsupported["error"]["code"], -32022);
     assert_eq!(
-        result["authMethods"].as_array().map(Vec::len),
-        Some(1),
-        "恰好一个 terminal 认证方法: {v}"
+        unsupported["error"]["data"],
+        json!({"requested":1,"supported":[2]})
     );
-    let method = &result["authMethods"][0];
-    assert_eq!(method["type"], "terminal", "认证方法类型: {v}");
-    assert_eq!(method["id"], "peri-setup", "认证方法 ID: {v}");
-    assert_eq!(method["name"], "Configure Peri", "认证方法名称: {v}");
-    assert!(
-        method["description"]
-            .as_str()
-            .is_some_and(|description| !description.is_empty()),
-        "认证方法必须有可操作描述: {v}"
-    );
-    assert_eq!(method["args"], json!(["--setup"]), "认证参数: {v}");
-    assert_eq!(method["env"]["PERI_ACP_SETUP"], "1", "认证环境: {v}");
-
-    // 最小且诚实：不宣称 loadSession / session 生命周期 / MCP / prompt 能力。
-    let caps = &result["agentCapabilities"];
-    assert_eq!(caps["loadSession"], false, "不宣称 loadSession: {v}");
-    for key in ["list", "close", "resume", "fork", "delete"] {
-        assert!(
-            caps["sessionCapabilities"].get(key).is_none(),
-            "不宣称 sessionCapabilities.{key}: {v}"
-        );
+    for params in [json!({}), json!({"protocolVersion":2})] {
+        let v = request(&mut input, &mut output, 1, "initialize", params).await;
+        assert_eq!(v["error"]["code"], -32602);
     }
-    assert_ne!(
-        caps["mcpCapabilities"]["acp"], true,
-        "不宣称 MCP over ACP: {v}"
-    );
-    assert_ne!(
-        caps["promptCapabilities"]["image"], true,
-        "不宣称 prompt 能力: {v}"
-    );
-    assert_eq!(
-        caps["_meta"]["peri.replay"], false,
-        "PeriCaps 默认关闭状态回显: {v}"
-    );
-    assert!(result.get("agentInfo").is_none(), "不广告 agentInfo: {v}");
-
+    let v = request(&mut input, &mut output, 2, "session/new", json!({})).await;
+    assert_eq!(v["error"]["code"], -32600);
+    let v = initialize(&mut input, &mut output, 3, json!({})).await;
+    assert_eq!(v["result"]["protocolVersion"], 2);
+    assert_eq!(v["result"]["info"]["name"], "peri");
+    assert_eq!(v["result"]["capabilities"], json!({}));
+    assert!(v["result"].get("authMethods").is_none());
+    let v = request(&mut input, &mut output, 4, "session/load", json!({})).await;
+    assert_eq!(v["error"]["code"], -32601);
     await_exit(task, input).await;
-}
-
-#[tokio::test]
-async fn test_gate_initialize_accepts_registry_and_top_level_markers() {
-    for extra in [
-        json!({ "clientCapabilities": { "_meta": { "terminal-auth": true } } }),
-        json!({ "_meta": { "terminal-auth": true } }),
-    ] {
-        let (task, mut input, mut output) = spawn_gate().await;
-        let v = initialize(&mut input, &mut output, 1, extra.clone()).await;
-        assert_eq!(
-            v["result"]["authMethods"].as_array().map(Vec::len),
-            Some(1),
-            "标记 {extra} 应广告一个认证方法: {v}"
-        );
-        await_exit(task, input).await;
-    }
-}
-
-#[tokio::test]
-async fn test_gate_initialize_requires_an_auth_capability_marker() {
-    for extra in [
-        json!({}),
-        // `clientCapabilities.terminal` 是 terminal/* 工具能力，不是认证能力。
-        json!({ "clientCapabilities": { "terminal": true } }),
-    ] {
-        let (task, mut input, mut output) = spawn_gate().await;
-        let v = initialize(&mut input, &mut output, 1, extra.clone()).await;
-        assert_eq!(
-            v["result"]["authMethods"],
-            json!([]),
-            "标记 {extra} 不得广告认证方法: {v}"
-        );
-        await_exit(task, input).await;
-    }
 }
 
 #[tokio::test]
 async fn test_gate_session_new_returns_auth_required_with_operation_hint() {
     let (task, mut input, mut output) = spawn_gate().await;
-    initialize(
-        &mut input,
-        &mut output,
-        1,
-        json!({ "clientCapabilities": { "auth": { "terminal": true } } }),
-    )
-    .await;
+    initialize(&mut input, &mut output, 1, json!({})).await;
 
     let v = request(
         &mut input,
@@ -235,31 +164,14 @@ async fn test_gate_session_new_returns_auth_required_with_operation_hint() {
             .is_some_and(|hint| !hint.is_empty()),
         "必须提供操作提示: {v}"
     );
-    assert_eq!(
-        error["data"]["authMethods"][0]["id"], "peri-setup",
-        "AUTH_REQUIRED 复用 initialize 广告的认证方法: {v}"
-    );
-
-    await_exit(task, input).await;
-}
-
-#[tokio::test]
-async fn test_gate_session_new_before_initialize_has_no_auth_methods() {
-    let (task, mut input, mut output) = spawn_gate().await;
-    let v = request(&mut input, &mut output, 1, "session/load", json!({})).await;
-    assert_eq!(v["error"]["code"], -32000, "session/* 降级错误码: {v}");
-    assert_eq!(v["error"]["data"]["reason"], "auth_required", "{v}");
-    assert_eq!(
-        v["error"]["data"]["authMethods"],
-        json!([]),
-        "未 initialize 前不猜测认证方法: {v}"
-    );
+    assert!(error["data"].get("authMethods").is_none());
     await_exit(task, input).await;
 }
 
 #[tokio::test]
 async fn test_gate_unknown_method_reports_peri_not_configured() {
     let (task, mut input, mut output) = spawn_gate().await;
+    initialize(&mut input, &mut output, 0, json!({})).await;
     let v = request(&mut input, &mut output, 1, "foo/bar", json!({})).await;
     assert_eq!(v["error"]["code"], -32601, "未知方法错误码: {v}");
     assert!(

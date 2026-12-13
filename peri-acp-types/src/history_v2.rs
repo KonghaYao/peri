@@ -3,7 +3,7 @@
 //! 本模块只放**纯类型与纯校验**，不接运行路径、不读数据库、不修改 V1 类型：
 //!
 //! - 协商：`_meta["peri.history"]` 的 client/server capability 与预算；
-//! - 首屏：`session/load` 的 `initial` 请求与结果；
+//! - 首屏：`session/resume` 的 `initial` 请求与结果；
 //! - 只读 RPC：`_peri/history` 的 open/page/seek/body/close；
 //! - 页面：`WindowPage`、条目、subItem、coverage 与 progress；
 //! - 错误：JSON-RPC `-32000` 的 `data` 形状。

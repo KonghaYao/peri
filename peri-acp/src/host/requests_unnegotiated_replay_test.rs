@@ -375,12 +375,12 @@ impl ReplayFixture {
             caps: self.connection_caps.clone(),
             admission_caps: PeriCaps::default(),
         };
-        self.request("session/load", facts).await
+        self.request("session/resume", facts).await
     }
 
     async fn request(&mut self, method: &str, facts: ConnectionFacts) -> Result<Value, AcpError> {
         let transport: Arc<dyn crate::transport::AcpTransport> = self.transport.clone();
-        let params = json!({ "sessionId": self.id });
+        let params = json!({ "sessionId": self.id, "replayFrom":{"type":"start"} });
         crate::host::requests::handle_request_for_connection(
             method,
             &params,

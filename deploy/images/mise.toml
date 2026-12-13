@@ -6,7 +6,8 @@
 "apt:util-linux" = { env = "gateway" } # flock for shared-volume identity initialization
 "apt:bash" = { env = ["mini", "sandbox"] }
 "apt:bubblewrap" = { env = "sandbox" }
-"apt:git" = { env = "sandbox" }
-"apt:ripgrep" = { env = "sandbox" }
+"apt:git" = { env = ["mini", "sandbox"] }
+"apt:ripgrep" = { env = ["mini", "sandbox"] }
 "apt:socat" = { env = "sandbox" }
-"apt:openssl" = { env = "vault" }
+"apt:openssl" = { env = ["mini", "vault"] }
+"apt:libstdc++6" = { env = "mini" } # Node runtime for the bundled workflow sidecar

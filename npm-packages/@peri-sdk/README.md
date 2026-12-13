@@ -1,6 +1,11 @@
 # @peri-code/sdk
 
-在宿主提供的 ACP transport 上运行 Peri，并给应用一套可读的 Chat 控制面、事实流和只读视图。
+SDK 仅使用 ACP v2。宿主在 `initialize` 中选择协议版本 2，并在 `capabilities._meta` 回显 `"peri.extensions": true`，SDK 才会创建或恢复会话。
+
+- 会话恢复使用 `session/resume` 和 `replayFrom: { type: "start" }`，更早的历史页通过 `_peri/history/read` 读取。
+- 输入队列和 Peri 事件使用上述扩展。`peri/agent_event` 在 `params.event` 中直接传递事件对象，包含 `type` 和可选的 `value`。回退、压缩及其他快照事件的 `value.messages` 是消息数组，只有 `rewind_completed` 会重建当前历史窗口。
+- 带 `peri.runKind`（`queued` 或 `execution`）、`peri.requestId` 和 `peri.generation` 的 `running` 通知标识一次执行，普通 `running` 不会创建新回合。
+- 取消通过 `session/cancel` 发送。排队输入携带请求 ID 和代次，其他执行按会话取消。回合结束由带有 `stopReason` 的 `state_update` 空闲通知确认，已登记执行还要匹配请求 ID。
 
 SDK 主入口不启动或停止 Peri CLI、Workspace 进程，也不提供本地 SQLite 后端。可选的 `@peri-code/sdk/sandbox` server-side 子入口按宿主显式注入的 adapter 管理 sandbox 生命周期。宿主负责提供 transport、持久化 Store，并在路由层保证同一 Session 只落在一个实例上。
 
@@ -251,7 +256,7 @@ const chat = manager.createChat({
 ```
 
 1. 官方 `McpServer` 负责 tools/resources/prompts；桥接只依赖实例的 `connect(transport)`，把实例或工厂放进 `type:"acp"` 的 `server` 即可，不需要适配层。
-2. 不要手动 `connect()`：SDK 在 `session/new|load` 前连接。工厂实例由激活拥有并在结束时 `close()`；直接传入的实例由调用方持有、SDK 不关闭，且 bridge 关闭后不能安全重连，跨 reload 或多个 Chat 必须用工厂。
+2. 不要手动 `connect()`：SDK 在 `session/new|resume` 前连接。工厂实例由激活拥有并在结束时 `close()`；直接传入的实例由调用方持有、SDK 不关闭，且 bridge 关闭后不能安全重连，跨 reload 或多个 Chat 必须用工厂。
 3. 边界：ACP 只承载 `{serverId, requestId, method, params}`，不重新定义 MCP；sampling/roots 等 server→client 请求返回 `-32601`。
 
 `@peri-code/sdk` 不自带官方 MCP 包，使用方自行安装：v2 用 `bun add @modelcontextprotocol/server`；v1 单包路径为 `@modelcontextprotocol/sdk/server/mcp.js`，两版都可直接传入。

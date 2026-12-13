@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
 
+use crate::domain::elicitation::{self, ElicitationResponse};
 use crate::domain::McpToolSpec;
 
 /// Official item type carried by one `required_actions[]` entry.
@@ -41,22 +42,24 @@ pub struct ApprovalReceipt {
 }
 
 /// One decision accepted for a pending approval.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     Approve,
     Deny,
     Cancel,
+    Elicitation(ElicitationResponse),
 }
 
 impl ApprovalDecision {
     /// Official `decision` spelling.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Approve => "approve",
             Self::Deny => "deny",
             Self::Cancel => "cancel",
+            Self::Elicitation(response) => response.as_str(),
         }
     }
 
@@ -70,13 +73,22 @@ impl ApprovalDecision {
         }
     }
 
-    /// ACP `session/request_permission` response body.
+    pub(crate) fn matches_action(&self, action: &Value) -> bool {
+        match self {
+            Self::Elicitation(response) => {
+                action["type"] == elicitation::REQUEST_TYPE && response.matches(&action["request"])
+            }
+            _ => action["type"] == MCP_APPROVAL_REQUEST,
+        }
+    }
+
+    /// ACP `session/request_permission` or `elicitation/create` response body.
     ///
     /// `deny` and `cancel` both settle only this tool call. `cancel` keeps the
     /// ACP `cancelled` outcome so the host does not report a user rejection for
     /// an answer nobody gave.
     #[must_use]
-    pub fn acp_response(self) -> Value {
+    pub fn acp_response(&self) -> Value {
         match self {
             Self::Approve => {
                 json!({ "outcome": { "outcome": "selected", "optionId": "allow_once" } })
@@ -85,6 +97,7 @@ impl ApprovalDecision {
                 json!({ "outcome": { "outcome": "selected", "optionId": "reject_once" } })
             }
             Self::Cancel => json!({ "outcome": { "outcome": "cancelled" } }),
+            Self::Elicitation(response) => json!(response),
         }
     }
 }
@@ -96,6 +109,8 @@ pub enum SettlementReason {
     Answered,
     /// The host's approval wait expired (`APPROVAL_WAIT`).
     Expired,
+    /// The ACP host withdrew its JSON-RPC request.
+    Withdrawn,
     /// The turn that owned the tool call reached its terminal.
     TurnEnded,
     /// The host/transport was lost, so no answer can reach the caller.
@@ -108,6 +123,7 @@ impl SettlementReason {
         match self {
             Self::Answered => "answered",
             Self::Expired => "expired",
+            Self::Withdrawn => "withdrawn",
             Self::TurnEnded => "turn_ended",
             Self::ActorLost => "actor_lost",
         }

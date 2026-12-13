@@ -37,10 +37,22 @@ async fn child_origin_survives_wire_pump_and_notifier_queues() {
         },
     );
     let origin = event.child_origin().expect("child origin survives wire pump and notifier queues: the child_origin fixture operation uses valid inputs").clone();
-    server.send_notification("peri/agent_event", json!({
-        "sessionId": "s1", "_meta": {"peri": {"childRun": origin}},
-        "event": AcpEvent::SubagentStarted { agent_name: "worker".into(), instance_id: "child".into(), is_background: false, parent_tool_call_id: None },
-    })).await.expect("child origin survives wire pump and notifier queues: fixture task and request must complete successfully");
+    server
+        .send_notification(
+            "peri/agent_event",
+            json!({
+                "sessionId": "s1",
+                "_meta": {"peri": {"childRun": origin}},
+                "event": AcpEvent::SubagentStarted {
+                    agent_name: "worker".into(),
+                    instance_id: "child".into(),
+                    is_background: false,
+                    parent_tool_call_id: None,
+                },
+            }),
+        )
+        .await
+        .expect("send child event with its origin");
     let delivered = bridge_rx.recv().await.expect("child origin survives wire pump and notifier queues: fixture task and request must complete successfully");
     assert_eq!(delivered.child_origin, Some(origin));
     assert_eq!(delivered.active_session_id, "s1");

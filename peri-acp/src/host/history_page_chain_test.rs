@@ -41,7 +41,7 @@ async fn the_same_cursor_replays_equivalent_pages_and_limit_only_changes_page_bo
 
     let first = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": cursor, "limit": 2 }),
         )
         .await
@@ -56,7 +56,7 @@ async fn the_same_cursor_replays_equivalent_pages_and_limit_only_changes_page_bo
     for attempt in 2..=3 {
         let again = client
             .send_request(
-                "session/load",
+                "_peri/history/read",
                 json!({ "sessionId": sid, "cursor": cursor, "limit": 2 }),
             )
             .await
@@ -142,7 +142,7 @@ async fn a_cursor_survives_appends_and_another_full_without_moving_its_page_memb
 
     let first = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": cursor.clone(), "limit": 2 }),
         )
         .await
@@ -150,7 +150,7 @@ async fn a_cursor_survives_appends_and_another_full_without_moving_its_page_memb
     let next = first["nextCursor"].clone();
     let second = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": next.clone(), "limit": 2 }),
         )
         .await
@@ -162,7 +162,7 @@ async fn a_cursor_survives_appends_and_another_full_without_moving_its_page_memb
 
     let first_again = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": cursor, "limit": 2 }),
         )
         .await
@@ -178,7 +178,7 @@ async fn a_cursor_survives_appends_and_another_full_without_moving_its_page_memb
 
     let second_again = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({ "sessionId": sid, "cursor": next, "limit": 2 }),
         )
         .await
@@ -231,7 +231,7 @@ async fn legacy_pages_keep_complete_cross_page_tool_output_with_window_beta_off(
         // 向前翻页先见结果，再见更早的工具起点。
         let result_page = client
             .send_request(
-                "session/load",
+                "_peri/history/read",
                 json!({"sessionId":fixture.sid,"cursor":initial["nextCursor"],"limit":1}),
             )
             .await
@@ -250,7 +250,7 @@ async fn legacy_pages_keep_complete_cross_page_tool_output_with_window_beta_off(
         );
         let start_page = client
             .send_request(
-                "session/load",
+                "_peri/history/read",
                 json!({"sessionId":fixture.sid,"cursor":result_page["nextCursor"],"limit":1}),
             )
             .await
@@ -264,13 +264,14 @@ async fn legacy_pages_keep_complete_cross_page_tool_output_with_window_beta_off(
             .unwrap()
             .iter()
             .any(|item| {
-                item["update"]["sessionUpdate"] == "tool_call"
+                item["update"]["sessionUpdate"] == "tool_call_update"
+                    && item["update"]["status"] == "in_progress"
                     && item["update"]["toolCallId"] == "cross-page"
             }));
         // 起点到达后可按原请求游标补读结果，不需要启用 historyWindowV1。
         let reread = client
             .send_request(
-                "session/load",
+                "_peri/history/read",
                 json!({
                     "sessionId":fixture.sid,"cursor":initial["nextCursor"],"limit":1
                 }),

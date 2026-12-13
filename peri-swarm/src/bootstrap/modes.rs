@@ -20,7 +20,7 @@ use crate::actor::deployment::{install_deployment, ActorDeployment, StaticDeploy
 use crate::actor::runtime::ChildShutdown;
 use crate::actor::service::SessionFactory;
 use crate::actor::vault_mount::VaultRuntimeConfig;
-use crate::actor::VaultHostStops;
+use crate::actor::{DeploymentCapabilityProfile, VaultHostStops};
 #[cfg(feature = "rivet")]
 use crate::dispatch::cluster::{actor, RivetServiceConfig, RivetSwarmService};
 use crate::dispatch::local::{LocalOptions, LocalSessionDirectory, LocalStats};
@@ -171,7 +171,7 @@ pub(super) fn assemble_mini(
 ) -> Assembly {
     let store: Arc<dyn SwarmStore> = stores.state.clone();
     let counters = LifecycleCounters::new();
-    let actor_config = config.actor_config(vault_runtime);
+    let actor_config = config.actor_config(vault_runtime, DeploymentCapabilityProfile::MiniFull);
     let channel_capacity = actor_config.channel_capacity;
     // The shared service owns list/metrics/environments; session commands go
     // through the keyed directory, one single-key executor per logicalId. The
@@ -263,7 +263,8 @@ pub(super) fn assemble_cluster(
     shutdown: CancellationToken,
 ) -> Result<Assembly, BootstrapError> {
     let store: Arc<dyn SwarmStore> = stores.state.clone();
-    let actor_config = config.actor_config(vault_runtime);
+    let actor_config =
+        config.actor_config(vault_runtime, DeploymentCapabilityProfile::ClusterClosed);
     let sandbox = actor_config.sandbox.clone();
     let channel_capacity = actor_config.channel_capacity;
     let deployment: Arc<dyn ActorDeployment> = StaticDeployment::new_with_session_resources(

@@ -234,19 +234,19 @@ impl RecoveryHarness {
         self.thread_id = created["sessionId"].as_str().unwrap().to_owned();
     }
 
-    /// 生产同款 `session/load`：让已持久化的 thread 在本进程内取得运行实例。
+    /// 生产同款 `session/resume`：让已持久化的 thread 在本进程内取得运行实例。
     async fn load_session(&mut self, thread_id: &str) {
         let cwd = self.cwd.clone();
         let mut states = self.sessions.lock().await;
         crate::host::requests::handle_request(
-            "session/load",
-            &json!({"sessionId": thread_id, "cwd": cwd}),
+            "session/resume",
+            &json!({"replayFrom":{"type":"start"},"sessionId": thread_id, "cwd": cwd}),
             &self.cfg,
             &mut states,
             &self.transport,
         )
         .await
-        .expect("session/load 必须成功");
+        .expect("session/resume 必须成功");
         self.thread_id = thread_id.to_owned();
     }
 

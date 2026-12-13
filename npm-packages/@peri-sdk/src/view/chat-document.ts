@@ -12,7 +12,7 @@ import { DocModel, type ProjectionClock, type PublicError } from "../state/doc-m
 import { HistoryMerge, historyEntryRefOf, type HistoryPageItem } from "../state/history-merge";
 import { InputQueueProjection } from "../state/input-queue-projection";
 import { InteractionProjection, type FormField } from "../state/interaction-projection";
-import { decodeAgentEvent, object, string } from "../state/protocol";
+import { decodeAgentEvent, object, string, turnCompletion, turnExitStatus, turnStart } from "../state/protocol";
 import { SessionProjection } from "../state/session-projection";
 import { TaskProjection } from "../state/task-projection";
 import { TurnMachine, type TurnExitStatus } from "../state/turn-machine";
@@ -228,23 +228,24 @@ export class ChatDocument {
             const update = object(params.update);
             if (!update) return;
             const entryRef = historyEntryRefOf(update);
-            if (entryRef) {
+            const attempt = turnStart(params);
+            const completion = turnCompletion(params);
+            if (attempt) {
+                this.model.info().set("pendingRequestId", attempt.requestId);
+                accepted = true;
+            } else if (completion) {
+                if (!this.turns.acceptsCompletion(completion.requestId)) return;
+                accepted = this.completeTurn(turnExitStatus(completion.stopReason), completion.stopReason);
+            } else if (entryRef) {
                 accepted = this.historyMerge.applyEntry(entryRef, [{ position: null, update }]);
             } else {
                 accepted = this.chatProjection.accept(update, params)
                     || this.sessionProjection.acceptUpdate(update, params);
             }
         } else if (notification.method === "peri/agent_event") {
-            const event = decodeAgentEvent(params.event_json);
+            const event = decodeAgentEvent(params.event);
             if (!event) return;
             accepted = this.acceptAgentEvent(event.type, event.value);
-        } else if (notification.method === "peri/agent_event_done") {
-            const requestId = string(params.requestId);
-            if (!this.turns.acceptsDone(requestId)) return;
-            const reason = string(params.stopReason);
-            const status: TurnExitStatus = reason === "cancelled" ? "cancelled"
-                : reason === "max_tokens" || reason === "max_turn_requests" || reason === "error" ? "error" : "completed";
-            accepted = this.completeTurn(status, reason ?? undefined);
         } else if (notification.method === "peri/unstable_event") {
             accepted = this.taskProjection.acceptBackground(string(params.event), object(params.data));
         }
@@ -252,21 +253,15 @@ export class ChatDocument {
     }
 
     private acceptAgentEvent(type: string, value: Record<string, unknown> | null): boolean {
-        if (type === "user_input_run_started" && value) {
-            const requestId = string(value.request_id);
-            if (!requestId) return false;
-            this.model.info().set("pendingRequestId", requestId);
-            return true;
-        }
         if (type === "compact_completed" && value) {
             return this.sessionProjection.acceptAgentEvent(type, value);
         }
         if (type === "rewind_completed" && value) {
             // 展示范围变了：重建历史窗口；执行身份与交互终态由运行侧后续事实给出。
-            const refreshed = this.chatProjection.replaceHistory(value.messages_json, "preserve-execution");
+            if (!this.chatProjection.replaceHistory(value.messages, "preserve-execution")) return false;
             this.historyMerge.reset();
-            const observed = this.sessionProjection.acceptAgentEvent(type, value);
-            return refreshed || observed;
+            this.sessionProjection.acceptAgentEvent(type, value);
+            return true;
         }
         return this.inputQueue.acceptAgentEvent(type, value)
             || this.sessionProjection.acceptAgentEvent(type, value)

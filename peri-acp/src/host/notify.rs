@@ -8,7 +8,7 @@ use super::continuation;
 use crate::dispatch::commands;
 use crate::dispatch::config_update;
 use crate::session::executor::ContinuationRequest;
-use agent_client_protocol::schema::v1::SessionUpdate;
+use agent_client_protocol_schema::v2::SessionUpdate;
 use peri_acp_types::command::command_route::RouteEntry;
 use peri_acp_types::command_registry::CommandRegistry;
 use peri_acp_types::session::MessageSource;
@@ -37,6 +37,34 @@ pub(crate) struct NotificationOutcome {
     pub(crate) context_usage_invalidations: Vec<ThreadId>,
 }
 
+/// ACP cancels a session unless a negotiated client narrows the target
+/// to one attempt. An invalid target must never widen to session scope.
+pub(crate) enum CancelTarget<'a> {
+    Session,
+    Attempt {
+        request_id: &'a str,
+        generation: &'a str,
+    },
+}
+
+pub(crate) fn cancel_target(params: &Value) -> Option<CancelTarget<'_>> {
+    if params.get("requestId").is_some() || params.get("generation").is_some() {
+        return None;
+    }
+    let Some(meta) = params.get("_meta").filter(|value| !value.is_null()) else {
+        return Some(CancelTarget::Session);
+    };
+    let meta = meta.as_object()?;
+    match (meta.get("peri.requestId"), meta.get("peri.generation")) {
+        (None, None) => Some(CancelTarget::Session),
+        (Some(id), Some(generation)) => Some(CancelTarget::Attempt {
+            request_id: id.as_str().filter(|id| !id.is_empty())?,
+            generation: generation.as_str().filter(|g| !g.is_empty())?,
+        }),
+        _ => None,
+    }
+}
+
 /// 返回 [`NotificationOutcome`]：调用方需在 **sessions 锁外** 补发 continuation，
 /// 并对 `stop_targets` 持久化停止意图。
 pub(crate) async fn handle_notification(
@@ -52,15 +80,14 @@ pub(crate) async fn handle_notification(
             if let Some(state) = sessions.get_mut(session_id) {
                 let environment = state.environment.clone();
                 let cfg = environment.as_ref().map(|env| &env.cfg).unwrap_or(cfg);
-                let targeted =
-                    params.get("requestId").is_some() || params.get("generation").is_some();
-                if targeted {
-                    let (Some(request_id), Some(generation)) = (
-                        params.get("requestId").and_then(Value::as_str),
-                        params.get("generation").and_then(Value::as_str),
-                    ) else {
-                        return outcome;
-                    };
+                let Some(target) = cancel_target(params) else {
+                    return outcome;
+                };
+                if let CancelTarget::Attempt {
+                    request_id,
+                    generation,
+                } = target
+                {
                     let Some(mailbox) = cfg.session_manager.user_input_mailbox_for(session_id)
                     else {
                         return outcome;
@@ -71,7 +98,7 @@ pub(crate) async fn handle_notification(
                     }
                 } else if let Some(mailbox) = cfg.session_manager.user_input_mailbox_for(session_id)
                 {
-                    // Legacy cancellation also revokes a ticket still waiting for its prompt lock.
+                    // Session-wide cancellation also revokes a ticket still waiting for its prompt lock.
                     mailbox.stop().await;
                 }
                 state.continuation_epoch += 1;
@@ -278,7 +305,6 @@ pub(crate) async fn persist_notification_effects(
 pub(crate) fn extract_session_id<'a>(params: &'a Value, default_value: &'a str) -> &'a str {
     params
         .get("sessionId")
-        .or_else(|| params.get("session_id"))
         .and_then(|v| v.as_str())
         .unwrap_or(default_value)
 }
@@ -312,13 +338,8 @@ pub(crate) async fn send_config_option_update(
         "sessionId": session_id,
         "update": update_value,
     });
-    super::diagnostics::send_session_update(
-        transport,
-        session_id,
-        "config_options_update",
-        payload,
-    )
-    .await;
+    super::diagnostics::send_session_update(transport, session_id, "config_option_update", payload)
+        .await;
 }
 
 /// 命令投影的部署过滤：stdio 隐藏 rewind/clear。命令本身仍注册。
@@ -361,7 +382,7 @@ pub(crate) async fn send_available_commands_update(
     };
     // 时序契约（P2-6）：广播入口先摘除旧 on_change，再执行 ui 注册（一次性、
     // 幂等），最后挂新回调。首次广播时旧回调不存在（防双发约束不变）；
-    // session/load 对同一 session 重广播时，ui 注册动作不再触发旧回调
+    // session/resume 对同一 session 重广播时，ui 注册动作不再触发旧回调
     // （发往旧连接捕获的 transport/cx 快照）。
     command_registry.set_on_change(None);
     // 时序（防双发）：ui 注册（一次性、幂等）必须在 set_on_change 挂载之前
@@ -455,17 +476,13 @@ pub(crate) async fn send_coordinator_mode_event(
         return;
     }
     let event = crate::event::AcpEvent::CoordinatorMode { active };
-    let event_json = match serde_json::to_string(&event) {
-        Ok(event_json) => event_json,
+    let payload = match event.into_notification(session_id) {
+        Ok(payload) => payload,
         Err(error) => {
             tracing::warn!(session_id, error = %error, "coordinator mode event serialize failed");
             return;
         }
     };
-    let payload = serde_json::json!({
-        "sessionId": session_id,
-        "event_json": event_json,
-    });
     if let Err(error) = transport
         .send_notification("peri/agent_event", payload)
         .await
@@ -490,7 +507,7 @@ pub(crate) async fn send_session_info_update_with_title(
     session_id: &str,
     title: Option<&str>,
 ) {
-    use agent_client_protocol::schema::v1::SessionInfoUpdate;
+    use agent_client_protocol_schema::v2::SessionInfoUpdate;
     let mut info = SessionInfoUpdate::new().updated_at(peri_time::now_utc_rfc3339());
     if let Some(t) = title {
         info = info.title(t.to_string());
@@ -583,10 +600,8 @@ mod tests {
             let (method, params) = &notifications[index];
             assert_eq!(method, "peri/agent_event");
             assert_eq!(params["sessionId"], "s1");
-            let event: Value =
-                serde_json::from_str(params["event_json"].as_str().unwrap()).unwrap();
             assert_eq!(
-                event,
+                params["event"],
                 json!({
                     "type": "coordinator_mode",
                     "value": { "active": expected }

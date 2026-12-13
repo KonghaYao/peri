@@ -2,7 +2,6 @@
 
 use super::activity;
 use super::async_trait;
-use super::debug;
 use super::error;
 use super::event;
 use super::json;
@@ -39,28 +38,16 @@ pub trait CompactCommitObserver: Send + Sync {
     async fn on_compact_committed(&self, session_id: &str);
 }
 
-/// Receives [`ExecutorEvent`]s produced during agent execution and routes them
-/// to the appropriate transport.
-///
-/// v1 `ExecutorEvent` 中间态已退役（批 2「v1-retire」）：本 trait 是 ACP 协议
-/// 序列化面入口——输入为协议化载体事件（由 v2 事件经
-/// `event_v2::*_event_to_executor` 转换而来，或命令/bg 等无 v2 等价物的
-/// 功能载体事件），输出为 ACP wire 通知（SessionUpdate / AcpEvent）。
-/// （L5：trait 定义契约化至 peri-acp-types，实现见下方。）
-// ── TUI transport-backed EventSink ──────────────────────────────────────────
-/// [`EventSink`] backed by an [`AcpTransport`]. Sends two notification types:
-/// - `session/update` — standard ACP SessionUpdate (with ACP `_meta` routing metadata)
-/// - `peri/agent_event` — AcpEvent DTO 序列化（TUI-only events，categories ②③）
-///
-/// Additionally, each event is routed through the event router to emit
-/// `peri/unstable_event` notifications for new-protocol consumers.
+/// The shared ACP v2 transport sends standard updates and negotiated Peri
+/// notifications to both in-process and stdio clients.
 pub struct TransportEventSink {
     pub(super) transport: std::sync::Arc<dyn AcpTransport>,
     pub(super) caps_registry: Arc<DashMap<String, PeriCaps>>,
     title: Option<crate::host::session_title::SessionTitle>,
+    completion: Option<super::TurnCompletion>,
     /// 宿主注入的 Full Compact 提交观察者；None 时保持纯事件转发。
     pub(super) compact_commit_observer: Option<Arc<dyn CompactCommitObserver>>,
-    /// History V2 实时投递注册表（连接级）；None 时 wire 与 V1 完全一致。
+    /// History V2 实时投递注册表（连接级）；缺省不附加历史事件序号。
     pub(super) live_delivery: Option<Arc<LiveDelivery>>,
 }
 
@@ -71,25 +58,31 @@ impl TransportEventSink {
         generation: String,
         request_id: String,
     ) -> Result<(), crate::transport::types::AcpError> {
-        let caps = self.caps_registry.get(session_id).map(|caps| caps.clone());
-        if !caps.is_some_and(|caps| caps.agent_event || caps.user_input_queue) {
+        if !self.caps_registry.contains_key(session_id) {
             return Ok(());
         }
-        let event = crate::event::AcpEvent::ExecutionStarted {
-            generation,
-            request_id,
-        };
-        let event_json = serde_json::to_string(&event).map_err(|error| {
-            crate::transport::types::AcpError::new(
-                -32603,
-                format!("execution start serialization failed: {error}"),
-            )
-        })?;
+        self.push_running(session_id, &generation, &request_id, "execution")
+            .await
+    }
+
+    async fn push_running(
+        &self,
+        session_id: &str,
+        generation: &str,
+        request_id: &str,
+        kind: &str,
+    ) -> Result<(), crate::transport::types::AcpError> {
         self.transport
             .send_notification(
-                "peri/agent_event",
+                "session/update",
                 json!({
-                    "sessionId": session_id, "event_json": event_json,
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate":"state_update", "state":"running"},
+                    "_meta": {
+                        "peri.runKind": kind,
+                        "peri.requestId": request_id,
+                        "peri.generation": generation,
+                    }
                 }),
             )
             .await
@@ -111,21 +104,7 @@ impl TransportEventSink {
                 "user input queue capability not negotiated",
             ));
         }
-        let event = crate::event::AcpEvent::UserInputRunStarted {
-            generation,
-            request_id,
-        };
-        let event_json = serde_json::to_string(&event).map_err(|_| {
-            crate::transport::types::AcpError::new(-32603, "user input start serialization failed")
-        })?;
-        self.transport
-            .send_notification(
-                "peri/agent_event",
-                json!({
-                    "sessionId": session_id,
-                    "event_json": event_json,
-                }),
-            )
+        self.push_running(session_id, &generation, &request_id, "queued")
             .await
     }
 
@@ -139,8 +118,14 @@ impl TransportEventSink {
             caps_registry,
             compact_commit_observer: None,
             title: None,
+            completion: None,
             live_delivery: None,
         }
+    }
+
+    pub(crate) fn with_completion(mut self, completion: Option<super::TurnCompletion>) -> Self {
+        self.completion = completion;
+        self
     }
 
     pub(crate) fn with_session_title(
@@ -153,7 +138,7 @@ impl TransportEventSink {
 
     /// 注入本连接/本会话的 History V2 实时投递注册表。
     ///
-    /// 只有 V2 `session/load` 成功装配的会话才有注册表；其余会话不调用本方法，
+    /// 只有 V2 `session/resume` 成功装配的会话才有注册表；其余会话不调用本方法，
     /// `session/update` 的 wire 形状保持不变。
     pub(crate) fn with_live_delivery(mut self, live: Arc<LiveDelivery>) -> Self {
         self.live_delivery = Some(live);
@@ -307,22 +292,25 @@ impl EventSink for TransportEventSink {
             .unwrap_or_else(|| {
                 tracing::error!(
                     session_id = %session_id,
-                    "event_sink: session not found in caps_registry, falling back to all_enabled"
+                    "session has no registered capabilities; suppressing Peri extensions"
                 );
-                PeriCaps::all_enabled()
+                PeriCaps::default()
             });
+        // The mailbox publishes the start before execution is allowed to
+        // continue. A later event-pump observation must not start a second turn.
+        if matches!(event, ExecutorEvent::UserInputRunStarted { .. }) {
+            return Ok(());
+        }
         if matches!(
             event,
-            ExecutorEvent::UserInputQueueChanged(_)
-                | ExecutorEvent::UserInputRunStarted { .. }
-                | ExecutorEvent::UserInputDelivered { .. }
+            ExecutorEvent::UserInputQueueChanged(_) | ExecutorEvent::UserInputDelivered { .. }
         ) {
             if self
                 .caps_registry
                 .get(session_id)
                 .is_some_and(|caps| caps.user_input_queue)
             {
-                self.push_legacy_event(session_id, original_event).await?;
+                self.push_agent_event(session_id, original_event).await?;
             }
             return Ok(());
         }
@@ -426,46 +414,31 @@ impl EventSink for TransportEventSink {
         // SubagentStarted/SubagentStopped 等事件不产生 SessionUpdate，
         // 但必须通过 peri/agent_event 通道送达 TUI 以创建/销毁 SubAgentGroup 容器。
         if caps.agent_event {
-            self.push_legacy_event(session_id, original_event).await?;
+            self.push_agent_event(session_id, original_event).await?;
         }
         Ok(())
     }
 
-    // 设计决策：ACP v1 无 turn_done SessionUpdate tag，TurnDone 信号通过
-    // peri/agent_event_done 传输层通知传递。TUI 侧 acp_client/client.rs:188 将
-    // transport 层 "peri/agent_event_done" method 映射为 AcpNotification::AgentDone，
-    // acp_notifier.rs:127 再将 AgentDone 转换为 AcpEventData::TurnDone 推入双 bridge。
-    // 若未来 ACP 标准协议新增 turn_done tag，应迁移至 session/update 标准通道。
+    // Foreground completion is a standard ACP state transition. Only the
+    // correlation id is Peri-specific. Never resurrect a detached session.
     async fn push_done(&self, session_id: &str, stop_reason: &str, request_id: Option<&str>) {
-        let caps = self
-            .caps_registry
-            .get(session_id)
-            .map(|r| r.clone())
-            .unwrap_or_else(|| {
-                tracing::error!(
-                    session_id = %session_id,
-                    "event_sink: session not found in caps_registry, falling back to all_enabled"
-                );
-                PeriCaps::all_enabled()
-            });
-        if caps.agent_event_done || caps.user_input_queue {
-            debug!(session_id = %session_id, "EventSink: sending agent_event_done");
-            let mut payload = json!({ "sessionId": session_id, "stopReason": stop_reason });
-            // requestId 为可选字段：有则回带（TUI stale TurnInterrupted 配对），
-            // 无则省略（无 request 绑定的路径）。Immediate 命令与 continuation
-            // 均携带本轮 wire id。
-            if let Some(rid) = request_id {
-                payload["requestId"] = json!(rid);
-            }
-            if let Err(e) = self
-                .transport
-                .send_notification("peri/agent_event_done", payload)
-                .await
-            {
-                error!(session_id = %session_id, error = %e, "EventSink: agent_event_done send failed")
-            }
-        } else {
-            debug!(session_id = %session_id, "EventSink: agent_event_done suppressed (cap not declared)");
+        if !self.caps_registry.contains_key(session_id) {
+            return;
+        }
+        let mut payload = json!({"sessionId":session_id, "update":super::idle_update(stop_reason)});
+        if let Some(id) = request_id {
+            payload["_meta"] = json!({"peri.requestId":id});
+        }
+        if let Some(completion) = &self.completion {
+            *completion.0.lock() = Some(payload);
+            return;
+        }
+        if let Err(error) = self
+            .transport
+            .send_notification("session/update", payload)
+            .await
+        {
+            error!(%session_id, %error, "failed to publish idle state");
         }
     }
 
@@ -477,9 +450,9 @@ impl EventSink for TransportEventSink {
             .unwrap_or_else(|| {
                 tracing::error!(
                     session_id = %session_id,
-                    "event_sink: session not found in caps_registry, falling back to all_enabled"
+                    "session has no registered capabilities; suppressing Peri extensions"
                 );
-                PeriCaps::all_enabled()
+                PeriCaps::default()
             });
         if !caps.unstable_event {
             tracing::warn!(
@@ -541,7 +514,6 @@ fn is_transcript_update(update: &SessionUpdate) -> bool {
         SessionUpdate::AgentMessageChunk(_)
             | SessionUpdate::AgentThoughtChunk(_)
             | SessionUpdate::UserMessageChunk(_)
-            | SessionUpdate::ToolCall(_)
             | SessionUpdate::ToolCallUpdate(_)
     )
 }

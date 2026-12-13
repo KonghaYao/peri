@@ -165,7 +165,7 @@ async fn inherited_open_page_seek_and_chunks_use_the_frozen_snapshot() {
     // A26：段释放后按同一 entryId 重新 seek，内容逐字节一致。
     let first_seek = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": sid,
                 "history": {
@@ -182,7 +182,7 @@ async fn inherited_open_page_seek_and_chunks_use_the_frozen_snapshot() {
         .expect("inherited seek");
     let second_seek = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": sid,
                 "history": {
@@ -223,7 +223,7 @@ async fn inherited_open_page_seek_and_chunks_use_the_frozen_snapshot() {
         .unwrap();
     let after_change = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": sid,
                 "history": {
@@ -303,7 +303,7 @@ async fn inherited_open_page_seek_and_chunks_use_the_frozen_snapshot() {
     }
     let stale = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": sid,
                 "history": {
@@ -495,7 +495,7 @@ async fn rewind_invalidates_old_inherited_ticket_but_frozen_prefix_remains_reada
 
     let stale = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": sid,
                 "history": {
@@ -582,7 +582,7 @@ async fn close_invalidates_old_inherited_ticket() {
     crate::host::requests::tests::history_page_wire_tests::s9c_drain_notifications(&client).await;
     let stale = client
         .send_request(
-            "session/load",
+            "_peri/history/read",
             json!({
                 "sessionId": sid,
                 "history": {

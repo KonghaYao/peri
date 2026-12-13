@@ -162,22 +162,22 @@ async fn complete_queued_prompt(fixture: &Fixture) {
     assert_eq!(fixture.handoff.pending(), 1);
     let handoff = Arc::clone(&fixture.handoff);
     let running = tokio::spawn(async move { handoff.run_next().await.expect("queued turn") });
-    let (prompt, params) = host_request(&fixture.server, "session/prompt").await;
+    let (prompt, params) = host_request(&fixture.server, "_peri/turn").await;
     let request_id = params["requestId"]
         .as_str()
         .expect("prompt names its turn request")
         .to_owned();
     host_ok(&fixture.server, prompt, json!({ "stopReason": "end_turn" })).await;
     // The prompt reply is not the terminal: the host reports it as
-    // `peri/agent_event_done` for the same request id.
+    // an idle `session/update` for the same request id.
     fixture
         .log
         .ingest(
-            "peri/agent_event_done",
+            "session/update",
             &json!({
                 "sessionId": LOGICAL_ID,
-                "stopReason": "end_turn",
-                "requestId": request_id,
+                "update": {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"},
+                "_meta": {"peri.requestId": request_id},
             }),
         )
         .await;

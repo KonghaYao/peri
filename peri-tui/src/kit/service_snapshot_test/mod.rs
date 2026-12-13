@@ -94,7 +94,7 @@ async fn snapshot_client(cwd: &str) -> (AcpTuiClient, tokio::sync::mpsc::Unbound
         while let Some(IncomingMessage::Request { id, method, params }) = server.recv().await {
             let result = match method.as_str() {
                 "initialize" => {
-                    json!({"agentCapabilities":{"_meta":{"peri.sessionWorkspaceV1":true}}})
+                    json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.sessionWorkspaceV1":true}}})
                 }
                 "peri/session_context" => json!({"version":1,"workspace":workspace_json(&cwd),
                     "binding":entry_json(&cwd,"title")["binding"],"title":"Session title"}),
@@ -185,7 +185,7 @@ async fn snapshot_client_with_cron(
         while let Some(IncomingMessage::Request { id, method, params }) = server.recv().await {
             let result = match method.as_str() {
                 "initialize" => {
-                    json!({"agentCapabilities":{"_meta":{"peri.sessionWorkspaceV1":true}}})
+                    json!({"protocolVersion": 2, "capabilities":{"_meta":{"peri.extensions":true, "peri.sessionWorkspaceV1":true}}})
                 }
                 "peri/session_context" => json!({"version":1,"workspace":workspace_json(&cwd),
                     "binding":entry_json(&cwd,"title")["binding"],"title":"Session title"}),

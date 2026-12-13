@@ -777,7 +777,6 @@ pub(crate) async fn handle_body_chunk(
 ) -> Result<Value, AcpError> {
     let session_id = params
         .get("sessionId")
-        .or_else(|| params.get("session_id"))
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| invalid("missing sessionId"))?

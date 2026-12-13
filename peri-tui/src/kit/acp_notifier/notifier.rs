@@ -2,7 +2,7 @@
 //!
 //! 直接在 notifier 内完成 DTO 转换，产出的 `AcpEventData` 立即送入 `spawn_acp_bridge`。
 //! - **以 session/update 为流式主通道**：ACP 服务端的高频流式事件
-//!   （agent_message_chunk / agent_thought_chunk / tool_call / tool_call_update）
+//!   （agent_message_chunk / agent_thought_chunk / tool_call_update）
 //!   通过标准 `session/update` 携带，在 `handle_session_update` 中转换为
 //!   `AcpEventData` 变体推入双 bridge channel。
 //! - **usage_update**：token 消耗通过标准 session/update 的 `usage_update` tag
@@ -149,7 +149,7 @@ pub(super) fn spawn_kit_notifier_inner(
 
 /// 把单条 `AcpNotification` 转换并推入 bridge channel。
 ///
-/// 设计决策：session/update 是流式主通道（agent_message_chunk / tool_call 等），
+/// 设计决策：session/update 是流式主通道（agent_message_chunk / tool_call_update 等），
 /// AgentDone 保留已有 requestId，AgentEvent 通过 `convert_agent_event` 转换。
 pub(super) async fn forward_notification(
     sink: &BridgeSink,
@@ -364,7 +364,7 @@ pub(super) async fn handle_session_update(
             );
             None
         }
-        Some("plan") => {
+        Some("plan_update") => {
             debug!(update = %update, "handle_session_update: plan tag matched");
             crate::kit::acp_events::handle_plan_update(update);
             None

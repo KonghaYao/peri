@@ -1,4 +1,3 @@
-use crate::event::AcpEvent;
 use crate::host::requests::tests::activation_tests::ActivationHarness;
 use crate::host::requests::tests::MockTransport;
 use crate::transport::types::AcpError;
@@ -14,25 +13,30 @@ use std::sync::Arc;
 fn execution_identity(events: &[(String, Value)]) -> String {
     let starts = events
         .iter()
-        .filter_map(|(method, params)| {
-            if method != "peri/agent_event" {
-                return None;
-            }
-            let event: AcpEvent = serde_json::from_str(params["event_json"].as_str()?).ok()?;
-            match event {
-                AcpEvent::ExecutionStarted { request_id, .. } => Some(request_id),
-                _ => None,
-            }
+        .filter(|(method, params)| {
+            method == "session/update"
+                && params["update"]["state"] == "running"
+                && params["_meta"]["peri.runKind"] == "execution"
+        })
+        .map(|(_, params)| {
+            params["_meta"]["peri.requestId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
         })
         .collect::<Vec<_>>();
     assert_eq!(starts.len(), 1);
     assert!(!starts[0].is_empty());
     let terminals = events
         .iter()
-        .filter(|(method, _)| method == "peri/agent_event_done")
+        .filter(|(method, params)| {
+            method == "session/update"
+                && params["update"]["sessionUpdate"] == "state_update"
+                && params["update"]["state"] == "idle"
+        })
         .collect::<Vec<_>>();
     assert_eq!(terminals.len(), 1);
-    assert_eq!(terminals[0].1["requestId"], starts[0]);
+    assert_eq!(terminals[0].1["_meta"]["peri.requestId"], starts[0]);
     starts[0].clone()
 }
 
@@ -157,6 +161,7 @@ async fn idle_schedule_approval_is_bracketed_by_its_own_identity() {
         recorded: harness.recorded.clone(),
     });
     let request = peri_acp_types::cron::CronContinuationRequest {
+        activity: Arc::new(()),
         session_id: harness.session_id.clone(),
         inbox: harness
             .cfg
@@ -183,11 +188,9 @@ async fn idle_schedule_approval_is_bracketed_by_its_own_identity() {
     let start = events
         .iter()
         .position(|(method, params)| {
-            method == "peri/agent_event"
-                && params["event_json"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("execution_started")
+            method == "session/update"
+                && params["update"]["state"] == "running"
+                && params["_meta"]["peri.runKind"] == "execution"
         })
         .unwrap();
     let approval = events
@@ -196,7 +199,11 @@ async fn idle_schedule_approval_is_bracketed_by_its_own_identity() {
         .unwrap();
     let terminal = events
         .iter()
-        .position(|(method, _)| method == "peri/agent_event_done")
+        .position(|(method, params)| {
+            method == "session/update"
+                && params["update"]["sessionUpdate"] == "state_update"
+                && params["update"]["state"] == "idle"
+        })
         .unwrap();
     assert!(start < approval && approval < terminal);
     let sessions = harness.sessions.lock().await;

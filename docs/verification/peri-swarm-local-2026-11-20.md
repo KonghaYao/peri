@@ -1,5 +1,7 @@
 # Peri Swarm 本地端到端文本会话验收（S9a1）
 
+> **历史基线**　本文保留验收当日的环境和操作。当前 Cluster 使用 PostgreSQL 18，Mini 使用 PGX（PGBoxDB），Swarm 状态库采用 schema v4。构建特性、配置和复现步骤见 [Mini 启动指南](../reference/swarm-mini.md) 与 [Cluster 部署手册](../../deploy/README.md)。
+
 - 状态：验收记录（一次真实本地运行）
 - 日期：2026-11-20
 - 工作树：`/Users/konghayao/code/ai/peri/.worktrees/peri-swarm-local-dev`

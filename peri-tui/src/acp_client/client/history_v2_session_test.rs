@@ -50,7 +50,7 @@ async fn successful_v2_load_forwards_live_notifications_after_initial() {
     let IncomingMessage::Request { id, method, params } = request else {
         panic!("expected load")
     };
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
     server
         .send_response(id, Ok(initial_response(&params, true)))
         .await
@@ -101,7 +101,7 @@ async fn view_only_initial_keeps_history_readable_without_execution_cwd() {
     let IncomingMessage::Request { id, method, params } = request else {
         panic!("expected load")
     };
-    assert_eq!(method, "session/load");
+    assert_eq!(method, "session/resume");
     server
         .send_response(id, Ok(initial_response(&params, false)))
         .await

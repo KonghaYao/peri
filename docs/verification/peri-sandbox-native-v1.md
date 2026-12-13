@@ -1,5 +1,7 @@
 # Rust Sandbox 本地实例、v1 与 Mini 验收
 
+> **历史基线**　本文的 Mini 联测使用 PostgreSQL 17.12。当前 [Mini 启动指南](../reference/swarm-mini.md) 使用 PGX（PGBoxDB），本文的结果仅适用于记录的环境，不覆盖新版 pgx、容器入口或 Compose 启动链路。
+
 ## 2026-12-03 本地 CLI 与 TypeScript SDK
 
 本节针对 `2dbf7cbb2` 上的[本地实例迁移](../design/67-sandbox-instance.md)。旧 npm 实现的测试仅保留为[历史记录](sandbox-compatibility.md)。下方 Swarm、Mini 和 Vault 的早期记录各有自己的基线。
@@ -69,4 +71,4 @@ Linux x86_64 本地验证使用 Node 24.22.3、Bun 1.4.5 和 TypeScript 7.0.2。
 
 Vault 私桥与凭据交接见更新后的 [Rust Vault 验收](peri-sandbox-native-vault.md)。普通导入命令对登记和目录做离线检查，迁移前仍需核对 PG 绑定。Swarm 的新环境目前沿用现有的先预留、后写绑定顺序。
 
-[Sandbox v1 契约](../design/peri-sandbox-v1.openapi.yaml) · [裸机启动](../../deploy/peri-swarm-mini/README.md#裸机启动)
+[Sandbox v1 契约](../design/peri-sandbox-v1.openapi.yaml) · [Mini 本机启动](../reference/swarm-mini.md)

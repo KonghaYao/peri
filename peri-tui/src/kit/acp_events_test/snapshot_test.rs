@@ -552,7 +552,7 @@ fn text_only_hash_stable_across_rebuild() {
     super::dispatch_and_notify(
         &mut state,
         &AcpEventData::TurnCommitted {
-            messages_json: "[]".into(),
+            messages: Vec::new(),
             steps: 1,
         },
     );
@@ -604,7 +604,7 @@ fn test_assistant_duration_frozen_on_turn_done() {
     super::dispatch_and_notify(
         &mut state,
         &AcpEventData::TurnCommitted {
-            messages_json: "[]".into(),
+            messages: Vec::new(),
             steps: 1,
         },
     );

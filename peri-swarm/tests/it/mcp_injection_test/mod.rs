@@ -304,6 +304,7 @@ impl Harness {
                 model: None,
                 channel_capacity: 256,
                 sandbox: None,
+                capability_profile: peri_swarm::actor::DeploymentCapabilityProfile::ClusterClosed,
                 vaults: Default::default(),
             },
         ));

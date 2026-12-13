@@ -196,7 +196,7 @@ fn test_edit_plain_output_same_group_across_archive() {
     super::dispatch_and_notify(
         &mut state,
         &AcpEventData::TurnCommitted {
-            messages_json: "[]".into(),
+            messages: Vec::new(),
             steps: 2,
         },
     );

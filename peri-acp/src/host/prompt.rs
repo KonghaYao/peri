@@ -7,7 +7,8 @@ use crate::broker::AcpTransportBroker;
 use crate::session::event_sink::TransportEventSink;
 use crate::session::executor;
 use crate::transport::types::AcpError;
-use agent_client_protocol::schema::v1::{Meta, PromptResponse, StopReason};
+use agent_client_protocol_schema::v2::{Meta, StopReason};
+
 use peri_acp_types::interaction::{
     ApprovalDecision, ApprovalItem, InteractionContext, InteractionResponse,
     TrustedInteractionOwner, UserInteractionBroker,
@@ -19,6 +20,34 @@ use serde_json::Value;
 use tracing::info;
 
 use peri_agent::session::exec::executor_helpers::CommandLookupFn;
+
+/// Final outcome of the in-process `_peri/turn` operation. Standard ACP prompts
+/// acknowledge insertion and report completion separately through state updates.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TurnResult {
+    #[serde(flatten)]
+    pub stop_reason: StopReason,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Meta>,
+}
+
+impl TurnResult {
+    fn new(reason: executor::PromptStopReason, pending_tasks: u32) -> Self {
+        let stop_reason = match reason {
+            executor::PromptStopReason::Cancelled => StopReason::Cancelled,
+            executor::PromptStopReason::MaxTurnRequests => StopReason::MaxTurnRequests,
+            executor::PromptStopReason::MaxTokens => StopReason::MaxTokens,
+            executor::PromptStopReason::EndTurn => StopReason::EndTurn,
+        };
+        let meta = (pending_tasks > 0).then(|| {
+            Meta::from_iter([(
+                "peri".to_owned(),
+                serde_json::json!({"pendingTasks":pending_tasks}),
+            )])
+        });
+        Self { stop_reason, meta }
+    }
+}
 
 mod effective_context;
 mod model_factories;

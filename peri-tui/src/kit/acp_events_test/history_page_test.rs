@@ -69,7 +69,7 @@ fn user_update(text: &str) -> serde_json::Value {
 
 fn tool_start(tool_id: &str, tool_name: &str) -> serde_json::Value {
     json!({
-        "sessionUpdate": "tool_call",
+        "sessionUpdate": "tool_call_update",
         "toolCallId": tool_id,
         "title": tool_name,
         "rawInput": { "file_path": "/tmp/x" },
@@ -480,7 +480,7 @@ fn test_history_page_pairs_tool_end_across_pages() {
         )],
     );
     dispatch_landing_page(&mut state, "tok", newer);
-    // 更早的一页给出 tool_call 起点。
+    // 更早的一页给出 tool_call_update 起点。
     let older = page(
         "tok",
         None,
@@ -621,7 +621,7 @@ fn test_history_page_keeps_prefix_before_reminder_only_own_entry() {
     );
 }
 
-/// 同会话 rewind：旧范围的在途页不得并入按 `messages_json` 重建的窗口
+/// 同会话 rewind：旧范围的在途页不得并入按 `messages` 重建的窗口
 /// （REQ-C01-5、A11）。rewind 时刻页 RPC 已认领、之后才返回——客户端侧
 /// 会话与快照 token 都还对得上，唯一能兜住它的是 rewind 时本地失效浏览状态。
 #[test]
@@ -642,7 +642,7 @@ fn test_history_page_is_dropped_after_same_session_rewind() {
     super::dispatch_for_bridge(
         &mut state,
         &AcpEventData::RewindCompleted {
-            messages_json: json!([{"id": "m1", "role": "user", "content": "kept"}]).to_string(),
+            messages: vec![json!({"id": "m1", "role": "user", "content": "kept"})],
         },
     );
     let texts_after_rewind = unit_texts(&state);

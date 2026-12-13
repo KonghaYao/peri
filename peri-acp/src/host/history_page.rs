@@ -1,10 +1,7 @@
-//! `session/load` 的模式分流与历史页出口（REQ §5.1~§5.3、REQ-H01~H03）。
-//!
-//! `session/load` 保持**唯一**入口：没有 `cursor`/`history` = 初始 load（现有会话装配
-//! 路径，行为不变），有合法非空 `cursor` = 旧历史页（只读一页），有 `history` =
-//! `peri.historyWindowV1` 的 open/page/seek（只读窗口，不装配、不广播、不取执行锁）。
-//! 模式在进入生命周期路由**之前**解析：锁策略与响应后的 setup 都由模式决定，只看方法名
-//! 无法区分三者（REQ §5.1）。旧分页与窗口能力独立协商、互不推导。
+//! 会话回放与只读历史查询共用参数校验。服务端在 setup 前分流。
+//! `session/resume` 使用 `replayFrom: {type: "start"}` 请求回放。
+//! `_peri/history/read` 必须提供分页游标或窗口操作，不能装配会话。
+//! 分页与窗口按连接独立协商。
 //!
 //! ## 参数规则（唯一，且全部失败关闭）
 //!
@@ -101,7 +98,7 @@ pub(crate) const PAGE_BYTE_BUDGET: usize = 512 * 1024;
 /// 存储契约看不见投影与预算，所以这半截身份只能由 ACP 铸（[`browsing_snapshot_token`]）。
 const HISTORY_SNAPSHOT_VERSION: u16 = 1;
 
-/// `session/load` 的模式（REQ §5.1）。
+/// 初始回放、分页与历史窗口查询。
 #[derive(Clone, Debug)]
 pub(crate) enum SessionLoadMode {
     /// 无 `cursor` 字段：恢复会话及当前有效 Transcript 的展示。
@@ -125,7 +122,7 @@ pub(crate) struct HistoryPageRequest {
 /// 初始 load 的参数里会改绑定或装配资源的字段：历史页请求不得携带。
 const SETUP_PARAMS: [&str; 2] = ["cwd", "mcpServers"];
 
-/// 解析 `session/load` 的模式。
+/// 根据参数区分回放和只读历史查询。
 ///
 /// `pagination` / `window_v1` 是**当前连接**分别协商出的旧分页与 `historyWindowV1`
 /// 能力。未协商却带对应字段是明确拒绝，不降级为初始 load（REQ §5.2/§5.3 与验收 A25）。
@@ -181,13 +178,13 @@ pub(crate) fn classify(
             let raw = raw.as_str().ok_or_else(|| {
                 reject(
                     "invalid_cursor",
-                    "cursor must be a non-empty string produced by a previous session/load",
+                    "cursor must be a non-empty string produced by a previous history page or session/resume",
                 )
             })?;
             if raw.is_empty() {
                 return Err(reject(
                     "invalid_cursor",
-                    "cursor must be a non-empty string produced by a previous session/load",
+                    "cursor must be a non-empty string produced by a previous history page or session/resume",
                 ));
             }
             reject_setup_params(params)?;
@@ -196,7 +193,7 @@ pub(crate) fn classify(
                 // （不静默忽略：否则客户端会拿一个永远等不到标记的暂存代次）。
                 return Err(reject(
                     "load_generation_on_history_page",
-                    "loadGeneration is only valid on an initial session/load",
+                    "loadGeneration is only valid on an initial session/resume",
                 ));
             }
             let session_id = session_id(params)?;
@@ -320,7 +317,7 @@ pub(crate) async fn attach_initial_cursor(
             .ok_or_else(|| {
                 AcpError::new(
                     -32603,
-                    "session/load produced no live session state for the initial cursor",
+                    "session/resume produced no live session state for the initial cursor",
                 )
             })?
     };
@@ -328,7 +325,7 @@ pub(crate) async fn attach_initial_cursor(
     let Some(object) = response.as_object_mut() else {
         return Err(AcpError::new(
             -32603,
-            "session/load response is not a JSON object",
+            "session/resume response is not a JSON object",
         ));
     };
     object.insert(
@@ -395,7 +392,6 @@ fn sub_item(update: ProjectedUpdate, position: usize) -> Option<Value> {
 fn session_id(params: &Value) -> Result<String, AcpError> {
     params
         .get("sessionId")
-        .or_else(|| params.get("session_id"))
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_owned)

@@ -44,7 +44,7 @@ test("subagent lifecycle preserves background identity and rejects terminal roll
   const document = new ChatDocument();
   const send = (type: string, value: Record<string, unknown>) => document.accept({
     jsonrpc: "2.0", method: "peri/agent_event",
-    params: { sessionId: "s1", event_json: JSON.stringify({ type, value }) },
+    params: { sessionId: "s1", event: { type, value } },
   });
   send("subagent_started", { instance_id: "sub-1", agent_name: "Research", is_background: true });
   send("subagent_stopped", { instance_id: "sub-1", agent_name: "Research", is_error: false, result: "private result" });
@@ -61,8 +61,8 @@ test("PeriInstance asks Peri for a task snapshot after a missed notification", a
     private listeners = new Set<(event: JsonRpcNotification) => void>();
     snapshotCalls = 0;
     async request<T>(method: string, _params?: unknown): Promise<T> {
-      if (method === "initialize") return { protocolVersion: 1 } as T;
-      if (method === "session/load") return {} as T;
+      if (method === "initialize") return { protocolVersion: 2, capabilities: { _meta: { "peri.extensions": true } } } as T;
+      if (method === "session/resume") return {} as T;
       if (method === "session/input/snapshot") return { generation: "g1" } as T;
       if (method === "session/close") return {} as T;
       if (method === "session/bg-tasks") {
