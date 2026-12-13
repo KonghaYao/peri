@@ -550,6 +550,7 @@ async fn sdk_extensions_require_a_successful_negotiation() {
         "session/input/dispatch",
         "session/input/takeback",
         "session/bg-tasks",
+        "session/cancel-bg-task",
         "session/rename",
         "_peri/history/read",
         "peri/mcp/apps/list",
@@ -656,9 +657,10 @@ async fn a_negotiated_queue_cannot_address_an_unattached_or_closed_slot() {
     for sid in ["live", "missing"] {
         let params = json!({"sessionId":sid});
         sdk.notification("session/cancel", params.clone()).await;
-        sdk.request(id.clone(), "session/input/enqueue", params)
-            .await;
-        expect_error(&sdk, id.clone(), -32002).await;
+        for method in ["session/input/enqueue", "session/cancel-bg-task"] {
+            sdk.request(id.clone(), method, params.clone()).await;
+            expect_error(&sdk, id.clone(), -32002).await;
+        }
     }
     sdk.expect_quiet().await;
 }

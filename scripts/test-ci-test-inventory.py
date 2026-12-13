@@ -84,6 +84,18 @@ class InventoryEvaluationTests(unittest.TestCase):
         targets = ci.load_targets(self.metadata)
         return {target.ident for target in ci.select_targets(ci.parse_expression(expression), targets)}
 
+    def test_only_nextest_commands_contribute_filters(self):
+        workflow = self.normal_text + """
+            - name: Verify PostgreSQL
+              run: |
+                  psql -Atqc 'SHOW server_version_num' | grep -Ex '18[0-9]{4}'
+                  grep -E 'package(=unrelated)' output
+        """
+        self.assertEqual(ci.extract_expressions(workflow), self.normal_expressions)
+        self.assertEqual(self.evaluate(workflow).errors, [])
+        with self.assertRaises(ci.FilterSyntaxError):
+            ci.extract_expressions(workflow.replace("-E 'not", "-E'not"))
+
     def test_normal_workflow_executes_every_target(self):
         result = self.evaluate()
         self.assertEqual(result.errors, [])

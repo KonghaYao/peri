@@ -98,6 +98,7 @@ pub(super) fn extension_request(method: &str) -> bool {
             | "session/input/dispatch"
             | "session/input/takeback"
             | "session/bg-tasks"
+            | "session/cancel-bg-task"
             | "session/rename"
             | "_peri/history/read"
             | "peri/mcp/apps/list"
